@@ -559,7 +559,8 @@ ${materialLighting}
     costSlice === "G" && profile.physicalSun && !profile.unlit
       ? /* wgsl */ `
   if (vsm_constants.identity.z != 0u) {
-    output_radiance = oengine_linear_rec709_to_rec2020(vsm_debug_color(resolved_position, native_face_normal(resolved.world_plane.xyz, resolved_position), native_physical_sun.sun_direction_world, (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u, pixel));
+    output_radiance = oengine_linear_rec709_to_rec2020(vsm_debug_color(resolved_position,
+      (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u, sun_visibility));
   }
 `
       : "";
@@ -895,7 +896,8 @@ ${
   var sun_visibility = 1.0;
   ${
     costSlice === "G" || costSlice === "K"
-      ? `if ((${directEnabled}) && direct_physical_can_contribute(sun_response) &&
+      ? `if ((((${directEnabled}) && direct_physical_can_contribute(sun_response)) ||
+      vsm_constants.identity.z == 1u) &&
       (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u) {
     let face = native_face_normal(resolved.world_plane.xyz, resolved_position);
     var incident: GpuPrimitiveTypeTable;

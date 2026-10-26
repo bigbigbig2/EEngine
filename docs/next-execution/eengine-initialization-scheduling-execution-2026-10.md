@@ -18,6 +18,8 @@ verifies:
     - OEngine/src/render/vsm
     - OEngine/src/render/pipeline/RendererCore.ts
     - OEngine/src/render/program/FrameProgramLowering.ts
+    - OEngine/src/shaders/vsm_sampling.ts
+    - OEngine/src/shaders/native_surface.ts
     - examples/integrated/bistro-texture-compression
     - OEngine/tests/contract
     - OEngine/tests/oracle
@@ -153,3 +155,43 @@ Bistro至少保留一次原配置基线与一次新配置完整运行，条件�
 以下保留设计轮当时检查；后续实施结果只读各INIT记录。当前INIT-1～3实现与相关验证已收口，停在Local Probes边界；不自动跨到VT或页面物理ABI重构，不把文档通过当成性能资格。
 
 设计轮已执行：`node --test tools/tests/document-system.test.mjs` 7/7通过，`git diff --check`通过；`vibe context`对geometry streaming返回本轮唯一authority一对，`vibe doctor`无errors/warnings且registry一致。全库及changed `docs-verify`均仍有既有1个finding：Git忽略的`docs/status.generated.md`缺frontmatter，以及81条historical warnings；本轮没有新增finding，未修改生成状态文件来掩盖该结果。仅文档/导航改动，未运行production build、GPU或新性能测试；前述启动与对照数字保留原诊断条件，不当作新方案收益。
+
+## 4. 2026-10-26：Dungeon 启动编译回退修复
+
+用户授权定位并修复后续 VSM/AO 提交后的分钟级启动。瓶颈是 `5af85a16`
+引入的 VSM Castano/PCSS 采样代码进入 Native Surface 后的两个 `Appearance/program`，
+本次长等待不在 AO 管线。默认完整 Playground 原始首帧 182.203s；逐管线复测
+90.687s，两条材质管线各 87.068/86.242s；纹理必需集合约 5.850s、几何 roots
+约 4.288s 已 ready。阶段采用页面 performance.now，首帧采用示例 started，原点不同。
+
+Local 工程改动：九个手写 Castano tap 改为固定九次、原 row-major 顺序的循环；
+跨页 bilinear 四角共用一个调用点；PCSS 超界回退与 stable 共用完整 Castano；
+两个 fine transition endpoint 条件执行同一采样调用。阴影可见度调试复用当前采样结果，
+模式 1 仍显式要求采样，即使材质直射贡献为零。Dungeon roots ready 后显示等待材质管线/关键纹理。
+复用/移植点仍为既有 Bevy `fd98063564218bd210308675602a3e9643014c31`
+Castano/Jimenez/PCSS（MIT OR Apache-2.0），完整映射沿用 VSM 设计与来源账本；
+本次只整理调用结构，保留全部 tap、权重、偏移、接收面校正、跨页和缺页语义。
+
+Cost Card：新增 GPU bytes、绑定、dispatch、pipeline、submit、cache/history 均为 0；
+管线数量仍为 94，86,875 triangles、33 materials、24 个 unique texture products 不变。
+理想/一般/最坏采样数量不增加：Castano 9 tap，每 tap 仍为 gather 或完整四深度跨页路径；
+PCSS 保留 8 blocker、8 Jimenez tap、原无 blocker/超界回退；过渡按原条件计算第二端点。
+增加有界循环索引和局部向量访问，删除重复调用树；不宣称稳定帧 GPU 时间改善。
+
+NVIDIA Turing / Chrome155、1280×720、完整默认场景与效果、新建隔离 Chrome，
+最终首帧两次为 12.635/8.635s；两条材质管线分别为 8.883/8.200s 和 5.106/4.591s。
+最后一次另验证 stable/soft 两档实际阴影可见度调试，均出画面且无错误。
+原始 182s 与复测 90s 的波动保留，不视为正式 P50/P95；没有关闭 VSM/AO、缩场景或
+使用持久缓存替代修复。完整 VT/Geometry/VSM view-settled 不属于本次首帧检查完成条件。
+
+集中验证：新鲜 build:test、引擎 typecheck；新增 `vsm-filter-loop` 在真实 GPU
+对照独立 scalar patterned-atlas sampler，315 输入、3780 比较，最大误差 1.473e-7
+（阈值 2e-5），覆盖 point、九 tap stable、PCSS 无 blocker/受限回退/Jimenez、
+接收面、gutter、跨页及缺页。既有 `vsm-quality-contract` 通过两种裁剪、真实 Product、
+MASK 梯度、CSR、多 chunk、fine/fine transition、邻级/粗级 fallback、abort/retry/reset。
+完整默认 Dungeon 真实出画面，无 HTTP/页面/WebGPU 错误，无源 GLB/WebCook 请求，
+release 后纹理 owner 为零。中间 Native Surface 条件的 WGSL 括号错误保留于本地
+`dungeon-startup-shared/report.json`，修正后才采用 `dungeon-startup-shared-final` / `dungeon-startup-verified`。
+诊断数据在 `.local/validation/dungeon-startup-*`、`vsm-filter-loop-full.json` 和
+`vsm-startup-quality-contract.json`。Dungeon production build、docs-verify（0 findings、
+71 historical warnings）和 diff 检查通过；未做跨设备或整 Renderer FPS 资格。

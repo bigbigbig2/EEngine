@@ -11,6 +11,13 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "vsm-filter-loop",
+    file: "OEngine/tests/oracle/vsm-filter-loop-gpu.mjs",
+    url: "/OEngine/tests/oracle/vsm-filter-loop-gpu.mjs",
+    entry: "runVsmFilterLoopGpuOracle",
+    description: "Looped PCF/bilinear and PCSS against an independent scalar patterned-atlas sampler."
+  }),
+  Object.freeze({
     name: "xegtao-sampling",
     file: "OEngine/tests/oracle/xegtao-sampling-gpu.mjs",
     url: "/OEngine/tests/oracle/xegtao-sampling-gpu.mjs",

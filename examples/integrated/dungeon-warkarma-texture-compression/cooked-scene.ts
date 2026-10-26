@@ -299,6 +299,7 @@ export async function loadCookedScene(
       }
     }
     initialization.rootsReadyAtMs = performance.now();
+    phase("Waiting for material pipelines / critical texture residency");
     const combined = mergeVirtualGeometryProductSceneSourcesV1(parts);
     if (!first) throw new Error("Offline scene has no admitted geometry");
     const preparedMaterials = await textureReady;
