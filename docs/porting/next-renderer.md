@@ -3,6 +3,8 @@ id: porting/next-renderer
 state: current
 verifies:
   files:
+    - docs/next-design/EEngine-DevTools-System-Spec.md
+    - docs/next-execution/EEngine-DevTools-Execution-Plan.md
     - docs/next-design/eengine-vsm-quality-2026-10.md
     - docs/next-execution/eengine-vsm-quality-execution-2026-10.md
     - docs/next-design/eengine-extreme-web-asset-compression-2026-10.md
@@ -2113,3 +2115,34 @@ Kooch当前All Rights Reserved不可直接移植；Quasar/NullGraph/Render-Tech-
 - **证据**：
   `vsm-quality-contract` 真实 GPU fixture 在 Turing/Chrome155 顺利通过（包含 directConsumerShaderCompile、生产 FrameGraph、全描述符发布、管线编译）；
   `vsm-settings.test.mjs`、`vsm-e9.test.mjs`、`vsm-v4-r1.test.mjs` 等 20 项 CPU 测试通过。
+
+### 2026-10-26 DevTools 源码复审核注
+
+以上步骤3的历史实现/验证记录保留。当前 `vsmTimingDiagnostics()` 虽读取 GPU timestamp，
+但以 label 包含关系将整个 Native Surface 归为 filter，其 Geometry/Setup 分类也不是完整 scope 合同。
+硬件计时来源不证明该分项归因准确；不得把这段记录当作独立 VSM filter GPU 时间已受验证的依据。
+新 DevTools 将在原子切换时退休该 API，以真实 native scope 与工作指标替代，未声称已完成代码修复。
+
+## R08 — DevTools / Profiling：本地机制复用与工具参考
+
+2026-10-26，仅完成源码审评与目标设计，未实施、未提升 adoption/性能资格。
+唯一设计与阶段责任见[System Spec](../next-design/EEngine-DevTools-System-Spec.md)和[Execution Plan](../next-execution/EEngine-DevTools-Execution-Plan.md)。
+
+| 来源 / 固定 revision / license | 已检查入口 | 计划本地映射、保留与排除 |
+|---|---|---|
+| GPUWeb `0ba4e22611c995abd3077e422cb82e5ad203974b`，W3C Software and Document License | [spec/index.bs](https://github.com/gpuweb/gpuweb/blob/0ba4e22611c995abd3077e422cb82e5ad203974b/spec/index.bs)：Timestamp Query、query creation/resolve、mapping、GPUQueue.writeBuffer | **Specification reference** → timing/readback/upload 约束；保留feature协商、4096-query上限、256B resolve对齐、u64 ns/任意timestamp处理、TypedArray元素单位；不假定CPU/GPU校准或per-dispatch API |
+| Tracy v0.14.1 `30997d5ca6bb632cc10807a1da8a6d3de0aeeb3c`，BSD-3-Clause | [TracyOpenGL.hpp](https://github.com/wolfpld/tracy/blob/30997d5ca6bb632cc10807a1da8a6d3de0aeeb3c/public/tracy/TracyOpenGL.hpp)：GpuCtx::Collect / NextQueryId | **Reference** → 显式异步查询/有界池与结果身份思路；不移植GL查询API、64k容量、同步校准、native线程/socket或整个框架 |
+| Perfetto v50.1 `2c4d2ffa7ff300e0b0feb8b8553e42afc7945870`，Apache-2.0 | [json_trace_parser_impl.cc](https://github.com/google/perfetto/blob/2c4d2ffa7ff300e0b0feb8b8553e42afc7945870/src/trace_processor/importers/json/json_trace_parser_impl.cc)：ParseJsonPacket X/C/M；同目录json_trace_tokenizer.cc读取ts/dur | **Format compatibility reference** → 离线TraceExport；numeric pid/tid、numeric counters、microseconds、分离CPU/GPU未校准clock文件；不移植trace processor，不凭tid制造时钟对齐 |
+| Dear ImGui v1.92.0 `85b2fe8486190fa9326565a2fb5fccb6caea4396`，MIT | [imgui.h](https://github.com/ocornut/imgui/blob/85b2fe8486190fa9326565a2fb5fccb6caea4396/imgui.h)：BeginTable、TreeNode、CollapsingHeader、PlotLines | **Interaction reference** → DOM+Canvas2D表格/树/折叠/图表；不引入ImGui WASM、GPU backend或拷贝框架 |
+
+**Local / direct refactor**：`debug/GpuReadbackRing` 的 encoded/mapping/idle、slot generation、full drop、unmap/destroy；
+`framegraph/GPUFrameTiming/GPUTimer` 的分页query/resolve/map/BigInt duration；`profiling/ResourceAccounting` 的物理生命周期账本；
+现有geometry/VSM/Surface/SSSR真实header与Geometry/VT生产feedback。新Runtime/Store消费这些事实，不新增平行机制。
+移除frameIndex-only关联、活跃encode扩池、label regex与多份history，保留所有正式fence/abort/retire语义。
+
+**Local / experimental diagnostics**：保留`native_surface.ts`已有costSlice防DCE语义和`vsm_receiver_demand.ts`完整predicate/publication实验统计；
+由统一显式实验profile准备/预算，不冒充production分项时间，不迁入dungeon-gpu-audit的原型修改/私有账本。
+普通G shader、正式VSM/streaming算法不为诊断降质或省步骤。
+
+没有完整外部算法port，故不把Reference称为Adopt/忠实移植；未来若直接引入代码，须再补具体函数、license notice和实际验证。
+本轮未运行新production GPU闭包；identity/query/ring/capture/资源生命周期与实景overhead验证归执行计划，不以来源阅读代替。

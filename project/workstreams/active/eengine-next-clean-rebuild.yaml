@@ -11,8 +11,8 @@ roadmap:
   execution: docs/next-execution/eengine-feature-expansion-execution-2026-10.md
 # Only the selected module pair is the current authority; roadmap remains stable.
 authority:
-  design: docs/next-design/eengine-xegtao-quality-2026-10.md
-  execution: docs/next-execution/eengine-xegtao-quality-execution-2026-10.md
+  design: docs/next-design/EEngine-DevTools-System-Spec.md
+  execution: docs/next-execution/EEngine-DevTools-Execution-Plan.md
 goal: >-
   Build an extreme-performance GPU-driven WebGPU-native AAA renderer for
   scalable GPUs, including measured low-memory profiles without a 4GB large-scene guarantee. Follow global V4 invariants
@@ -25,14 +25,14 @@ goal: >-
   historical measurements retain their original device and thermal-state identity.
 
 currentSlice:
-  id: xegtao-denoise-temporal-quality
-  title: XeGTAO residual grain and actual temporal accumulation
-  status: complete
+  id: devtools-source-review-and-design
+  title: DevTools source audit and authoritative system design
+  status: design-complete
   goal: >-
-    Follow the user's 2026-10-25 quality continuation: diagnose residual grain
-    against pinned spatial denoise and the actual color temporal consumer,
-    including history rejection, reprojection and sharpening. Preserve detail,
-    samples and filter strength; fix proven implementation errors in their owners.
+    Close the user's source-driven DevTools review with one system specification
+    and one execution plan. This is a design-only boundary; implementation stages
+    remain unstarted and require later user authorization. Previous XeGTAO work
+    retains its completed units and unresolved qualification in its own execution record.
 
 pausedModules:
   - id: extreme-web-asset-compression
