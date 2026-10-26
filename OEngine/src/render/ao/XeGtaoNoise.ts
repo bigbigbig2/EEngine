@@ -1,3 +1,12 @@
+/** XeGTAO.h::GTAOUpdateConstants: only a real color temporal consumer may
+ * accumulate changing AO samples. The submitted frame index is stable on retry. */
+export function xeGtaoNoiseIndex(frameIndex: number, temporalConsumer: boolean, denoisePasses: number): number {
+  if (!Number.isSafeInteger(frameIndex) || frameIndex < 0) {
+    throw new RangeError("XeGTAO noise requires a non-negative submitted frame index");
+  }
+  return temporalConsumer && denoisePasses > 0 ? frameIndex % 64 : 0;
+}
+
 /** XeGTAO.h::HilbertIndex, fixed revision a5b1686c7ea37788eeb3576b5be47f7c03db532c. */
 export function buildXeGtaoHilbertLut(): Uint32Array {
   const table = new Uint32Array(64 * 64);

@@ -35,6 +35,43 @@ import { GBUFFER_ENCODE_WGSL } from "./gbuffer_encode.js";
 
 export const RENDER_DEBUG_VIEW_FORMAT = GPU_HDR_FORMAT;
 
+/** Reads the effect's real products. One diagnostic triangle; no production work. */
+export function xeGtaoIntermediateDebugWgsl(mode: "raw" | "edges" | "normal" | "depth", mip = 0): string {
+  const decode = mode === "normal"
+    ? `let bits = textureLoad(source, at, 0).x;
+  let normal = normalize(vec3f(f32(bits & 2047u) / 2047.0,
+    f32((bits >> 11u) & 2047u) / 2047.0,
+    f32((bits >> 22u) & 1023u) / 1023.0) * 2.0 - 1.0);
+  return vec4f(normal * 0.5 + 0.5, 1.0);`
+    : mode === "edges"
+      ? `let bits = u32(round(textureLoad(source, at, 0).x * 255.0));
+  let edges = vec4f(f32((bits >> 6u) & 3u), f32((bits >> 4u) & 3u),
+    f32((bits >> 2u) & 3u), f32(bits & 3u)) / 3.0;
+  return vec4f(edges.xyz * 0.75 + vec3f(edges.w * 0.25), 1.0);`
+      : mode === "depth"
+        ? `let z = textureLoad(source, at, ${mip}).x;
+  return vec4f(vec3f(z / (1.0 + z)), 1.0);`
+        : `return vec4f(vec3f(clamp(textureLoad(source, at, 0).x * 1.5, 0.0, 1.0)), 1.0);`;
+  return /* wgsl */ `
+${FULLSCREEN_PASS_VERTEX_WGSL}
+@group(0) @binding(0) var source: texture_2d<${mode === "normal" ? "u32" : "f32"}>;
+@group(0) @binding(1) var depth: texture_depth_2d;
+@group(0) @binding(2) var<uniform> settings: vec4u;
+@fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let size = textureDimensions(depth);
+  let uv = position.xy / vec2f(max(settings.xy, vec2u(1u)));
+  let screen_at = vec2i(min(vec2u(uv * vec2f(size)), size - vec2u(1u)));
+  if (textureLoad(depth, screen_at, 0) <= 0.0) {
+    return vec4f(0.15, 0.15, 0.15, 1.0);
+  }
+  // Real source mip extent is floor-halved, not the padded scratch extent.
+  let logical_size = max(vec2u(1u), size / ${1 << mip}u);
+  let at = vec2i(min(vec2u(uv * vec2f(logical_size)), logical_size - vec2u(1u)));
+  ${decode}
+}
+`;
+}
+
 /** Reads the final scalar product, with no lighting, exposure or material AO. */
 export function ambientOcclusionDebugWgsl(active: boolean): string {
   return /* wgsl */ `

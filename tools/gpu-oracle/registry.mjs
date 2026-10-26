@@ -11,6 +11,15 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "xegtao-sampling",
+    file: "OEngine/tests/oracle/xegtao-sampling-gpu.mjs",
+    url: "/OEngine/tests/oracle/xegtao-sampling-gpu.mjs",
+    entry: "runXeGtaoSamplingGpu",
+    requiredFeatures: ["texture-formats-tier1"],
+    timeoutMs: 60000,
+    description: "XeGTAO production Main and denoise vs pinned independent scalar source fixtures.",
+  }),
+  Object.freeze({
     name: "image-texture-residency",
     file: "OEngine/tests/oracle/image-texture-residency-gpu.mjs",
     url: "/OEngine/tests/oracle/image-texture-residency-gpu.mjs",

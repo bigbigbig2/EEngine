@@ -21,7 +21,7 @@ verifies:
     - OEngine/tests/contract/virtual-texture-residency.test.mjs
     - OEngine/tests/oracle/scgi-query-vt-gpu.mjs
     - examples/integrated/dungeon-warkarma-texture-compression/cooked-scene.ts
-    - examples/integrated/bistro-texture-compression/cooked-scene.ts
+    - examples/lib/cooked-scene.ts
     - project/workstreams/active/eengine-next-clean-rebuild.yaml
 ---
 

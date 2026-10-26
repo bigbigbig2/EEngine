@@ -6,7 +6,7 @@ import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
-import { bistroLocalModel } from "./integrated/bistro-texture-compression/local-model";
+import { bistroLocalModel } from "./lib/bistro-local-model";
 import { dungeonLocalModel } from "./integrated/dungeon-warkarma-texture-compression/local-model";
 
 const examplesRoot = fileURLToPath(new URL(".", import.meta.url));

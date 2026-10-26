@@ -1,38 +1,38 @@
-import { loadAssetBatch } from "../../../OEngine/src/assets/AssetLoadBatch.ts";
-import { uniqueCookedTextures } from "../../../OEngine/src/assets/CookedTextureCatalog.ts";
-import { cookedAssetPreparation } from "../../../OEngine/src/assets/codec/CookedAssetPreparation.ts";
-import type { Renderer, Scene } from "../../../OEngine/src/index.ts";
+import { loadAssetBatch } from "../../OEngine/src/assets/AssetLoadBatch.ts";
+import { uniqueCookedTextures } from "../../OEngine/src/assets/CookedTextureCatalog.ts";
+import { cookedAssetPreparation } from "../../OEngine/src/assets/codec/CookedAssetPreparation.ts";
+import type { Renderer, Scene } from "../../OEngine/src/index.ts";
 import {
   load_oegpack_product,
   type OegPackProductAsset,
-} from "../../../OEngine/src/assets/geometry-product/OegPackProductAsset.ts";
-import { parseOegPackSceneManifestV4 } from "../../../OEngine/src/assets/geometry-product/OegPackSceneManifestV4.ts";
+} from "../../OEngine/src/assets/geometry-product/OegPackProductAsset.ts";
+import { parseOegPackSceneManifestV4 } from "../../OEngine/src/assets/geometry-product/OegPackSceneManifestV4.ts";
 import {
   buildVirtualGeometrySceneSourceV1,
   mergeVirtualGeometryProductSceneSourcesV1,
   type VirtualGeometryProductScenePartV1,
-} from "../../../OEngine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts";
+} from "../../OEngine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts";
 import {
   GeometryProductMultiRuntimeV1,
   type GeometryProductShardHandleV1,
-} from "../../../OEngine/src/gpu/GeometryProductMultiRuntime.ts";
-import { GeometryPageStreamingRuntimeV1 } from "../../../OEngine/src/gpu/GeometryPageStreamingRuntime.ts";
+} from "../../OEngine/src/gpu/GeometryProductMultiRuntime.ts";
+import { GeometryPageStreamingRuntimeV1 } from "../../OEngine/src/gpu/GeometryPageStreamingRuntime.ts";
 import type {
   VirtualGeometryGeometryProfile,
   VirtualGeometrySceneSource,
-} from "../../../OEngine/src/gpu/GpuRenderWorld.ts";
-import { MATERIAL_TEXTURE_PROPERTIES } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
-import { imageTextureHash } from "../../../OEngine/src/assets/ImageTextureProduct.ts";
-import { parseGltfMaterial } from "../../../OEngine/src/loaders/gltf/gltfMaterials.ts";
+} from "../../OEngine/src/gpu/GpuRenderWorld.ts";
+import { MATERIAL_TEXTURE_PROPERTIES } from "../../OEngine/src/assets/PcMaterialTextures.ts";
+import { imageTextureHash } from "../../OEngine/src/assets/ImageTextureProduct.ts";
+import { parseGltfMaterial } from "../../OEngine/src/loaders/gltf/gltfMaterials.ts";
 import {
   textureFromGltf,
   type GltfTextureDef,
   type GltfSamplerDef,
-} from "../../../OEngine/src/loaders/gltf/gltfTextures.ts";
-import type { GltfMaterial } from "../../../OEngine/src/loaders/gltf/GltfLoader.ts";
-import { ShadeImage } from "../../../OEngine/src/texture/ShadeImage.ts";
-import { ShadeTexture } from "../../../OEngine/src/texture/ShadeTexture.ts";
-import { ImageTextureSource } from "../../../OEngine/src/assets/ImageTextureSource.ts";
+} from "../../OEngine/src/loaders/gltf/gltfTextures.ts";
+import type { GltfMaterial } from "../../OEngine/src/loaders/gltf/GltfLoader.ts";
+import { ShadeImage } from "../../OEngine/src/texture/ShadeImage.ts";
+import { ShadeTexture } from "../../OEngine/src/texture/ShadeTexture.ts";
+import { ImageTextureSource } from "../../OEngine/src/assets/ImageTextureSource.ts";
 
 const COOKED_TEXTURE_FETCH_CONCURRENCY = 8;
 
@@ -248,6 +248,7 @@ export async function loadCookedScene(
     const parts: VirtualGeometryProductScenePartV1[] = [];
     let first: GeometryProductShardHandleV1 | undefined;
     for (const [packIndex, pack] of geometryManifest.packs.entries()) {
+      phase(`Loading geometry pack ${packIndex + 1}/${geometryManifest.packs.length}`);
       signal.throwIfAborted();
       const asset = openedAssets[packIndex]!;
       if (
@@ -294,6 +295,7 @@ export async function loadCookedScene(
     const combined = mergeVirtualGeometryProductSceneSourcesV1(parts);
     if (!first) throw new Error("Offline scene has no admitted geometry");
     const preparedMaterials = await textureReady;
+    phase("Waiting for material pipelines and mandatory texture residency");
     await preparedMaterials.ready;
     phase("Publishing GPU Render World / critical texture residency");
     await renderer.uploadVirtualGeometryScene(

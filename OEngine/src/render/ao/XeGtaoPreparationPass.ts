@@ -37,10 +37,10 @@ export interface XeGtaoPreparedFields {
   readonly constants: ResourceId;
   /** XeGTAO private packed view-space normal, not a material normal sidecar. */
   readonly normal: ResourceId;
-  /** Five separate r32float views of source-equivalent weighted view depth.
-   * Their physical extents include the final 16x16 tile's clamped gutter; consumers
+  /** One r32float texture with five source-equivalent weighted depth mips.
+   * Physical extents include the final 16x16 tile's clamped gutter; consumers
    * must use the viewport-derived, floor-halved donor mip extent for point samples. */
-  readonly viewDepth: readonly [ResourceId, ResourceId, ResourceId, ResourceId, ResourceId];
+  readonly viewDepth: ResourceId;
 }
 
 /** Production depth normals and complete source-equivalent weighted depth mips. */
@@ -207,9 +207,12 @@ export class XeGtaoPreparationPass {
         entries: [
           { binding: 0, resource: { buffer: resources.get(currentUniform) as GPUBuffer } },
           { binding: 1, resource: resolveTextureView(resources.get(input.depth)) },
-          ...mips.slice(0, this.firstMipCount).map((id, index) => ({
+          ...Array.from({ length: this.firstMipCount }, (_, index) => ({
             binding: index + 2,
-            resource: resolveTextureView(resources.get(id)),
+            resource: resolveTextureView(resources.get(firstDepth), {
+              baseMipLevel: index,
+              mipLevelCount: 1,
+            }),
           })),
         ],
       });
@@ -224,29 +227,40 @@ export class XeGtaoPreparationPass {
     });
     first.read(input.depth);
     first.read(currentUniform);
-    const mips: ResourceId[] = [];
     // Preserve the donor's scratch values outside the logical viewport at the
     // last tile. Cropping intermediate mips before a later dispatch changes
     // weighted reduction at odd-size right/bottom edges.
     const size = (mip: number) => ({ width: paddedWidth / 2 ** mip, height: paddedHeight / 2 ** mip });
-    const descriptor = (mip: number) => ({
+    const firstDepth = first.create("XeGTAO/weighted view depth", {
       kind: "transient_texture" as const,
-      ...size(mip),
+      width: paddedWidth,
+      height: paddedHeight,
+      mipLevelCount: 5,
       format: "r32float",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
     });
-    for (let mip = 0; mip < this.firstMipCount; mip++) {
-      mips.push(first.create(`XeGTAO/weighted depth mip ${mip}`, descriptor(mip)));
-    }
+    let depthMips = firstDepth;
     for (let mip = this.firstMipCount; mip < 5; mip++) {
-      const previous = mips[mip - 1]!;
+      const previous = depthMips;
       const stage = graph.add(`XeGTAO/weighted depth mip ${mip}`, {}, (_data, resources, context) => {
         const group = this.device.createBindGroup({
           layout: this.reduceLayout,
           entries: [
             { binding: 0, resource: { buffer: resources.get(currentUniform) as GPUBuffer } },
-            { binding: 1, resource: resolveTextureView(resources.get(previous)) },
-            { binding: 2, resource: resolveTextureView(resources.get(output)) },
+            {
+              binding: 1,
+              resource: resolveTextureView(resources.get(previous), {
+                baseMipLevel: mip - 1,
+                mipLevelCount: 1,
+              }),
+            },
+            {
+              binding: 2,
+              resource: resolveTextureView(resources.get(output), {
+                baseMipLevel: mip,
+                mipLevelCount: 1,
+              }),
+            },
           ],
         });
         const dimensions = size(mip);
@@ -261,8 +275,8 @@ export class XeGtaoPreparationPass {
       });
       stage.read(previous);
       stage.read(currentUniform);
-      const output = stage.create(`XeGTAO/weighted depth mip ${mip}`, descriptor(mip));
-      mips.push(output);
+      const output = stage.write(previous);
+      depthMips = output;
     }
     return {
       width: input.width,
@@ -270,7 +284,7 @@ export class XeGtaoPreparationPass {
       depth: input.depth,
       constants: currentUniform,
       normal,
-      viewDepth: mips as unknown as XeGtaoPreparedFields["viewDepth"],
+      viewDepth: depthMips,
     };
   }
 

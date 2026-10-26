@@ -1,0 +1,12 @@
+{
+  "id": "xegtao-lab",
+  "title": "XeGTAO · Bistro 门口",
+  "description": "完整 Bistro 场景的屏幕空间 AO 诊断：原始可见性、边缘、重建法线与深度金字塔。",
+  "tags": [
+    "AO",
+    "XeGTAO",
+    "Bistro",
+    "WebGPU",
+    "diagnostics"
+  ]
+}

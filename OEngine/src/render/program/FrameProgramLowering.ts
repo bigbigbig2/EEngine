@@ -25,6 +25,7 @@ import type { AerialPerspectivePass } from "../passes/AerialPerspectivePass.js";
 import type { XeGtaoPreparationPass } from "../ao/XeGtaoPreparationPass.js";
 import type { XeGtaoMainPass } from "../ao/XeGtaoMainPass.js";
 import type { XeGtaoDenoisePass } from "../ao/XeGtaoDenoisePass.js";
+import { xeGtaoNoiseIndex } from "../ao/XeGtaoNoise.js";
 import type { VsmDepthBoundsPass } from "../vsm/VsmDepthBoundsPass.js";
 import type { VsmReceiverDemandPass } from "../vsm/VsmReceiverDemandPass.js";
 import type { VsmAllocatePagesPass } from "../vsm/VsmAllocatePagesPass.js";
@@ -505,7 +506,9 @@ function compileSceneGraph(
     observed.write(sink);
     observed.make_side_effect();
   }
-  const scalarAo =
+  const temporalAoConsumer = temporalFilterEnabled &&
+    (plan.request.debugView === undefined || plan.request.debugView === RenderDebugViewValue.None);
+  const aoProducts =
     plan.request.aoProfile !== "off"
       ? (() => {
           if (!plan.stages.includes("xe-gtao") || !plan.products.includes("indirect-visibility")) {
@@ -521,7 +524,11 @@ function compileSceneGraph(
               metersPerWorldUnit: bindings.ambientOcclusion.metersPerWorldUnit,
               strength: bindings.ambientOcclusion.strength,
               tuning: { finalValuePower: bindings.ambientOcclusion.finalValuePower },
-              noiseIndex: 0
+              noiseIndex: xeGtaoNoiseIndex(
+                bindings.frameIndex,
+                temporalAoConsumer,
+                bindings.ambientOcclusion.denoisePasses,
+              )
             }))
           });
           const main = owners.xeGtaoMain.addToGraph(graph, {
@@ -542,9 +549,10 @@ function compileSceneGraph(
           ) {
             throw new Error("XeGTAO final visibility has an invalid packed buffer shape");
           }
-          return visibility.scalarTexture;
+          return { prepared, main, visibility };
         })()
       : undefined;
+  const scalarAo = aoProducts?.visibility.scalarTexture;
   const bindRadiometry = (
     name: string,
     resolve: (runtime: import("../temporal/GpuRadiometryPass.js").GpuRadiometryPass) => GPUBuffer
@@ -1326,6 +1334,7 @@ function compileSceneGraph(
             packedVisibility: result.debugResolve,
             depth: result.frame.depth,
             ambientOcclusion: scalarAo ?? null,
+            aoIntermediates: aoProducts,
             velocity: seed,
             gPbr: null,
             gNormal: null,

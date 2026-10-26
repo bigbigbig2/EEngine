@@ -852,6 +852,65 @@ R02 的当前边界：[Surface Kernel Binding V1](../specs/surface-kernel-bindin
 
 ### R05 · XeGTAO：首选 AO 来源
 
+2026-10-25 AO-4来源核对：相同XeGTAO revision/MIT，重读空间 `XeGTAO_Denoise` 与README的外部TAA依赖，
+另取该revision的 `Source/Rendering/Shaders/IntelTAA.hlsli`、`IntelTAA.h`、`vaTAA.hlsl` 和
+`Source/Rendering/Effects/vaTAA.cpp/.h`，版权/MIT notice已核对；没有引入生产源码或新运行依赖。
+`IntelTAA::GetFinalColour/LerpFactor/ClipHistoryColour` → **Reference only**，
+用于解释演示的history confidence、bicubic/YCoCg方差裁剪与host参数；不是本地新owner或已adopt的移植。
+host默认FP16=false、LerpMul0.99、LerpPow1、variance gamma0.75–6（不能误用shader单独默认max12）。
+本地消费者仍是AMD SDK `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` / MIT的
+`NativeTemporalV2`、`native_temporal_amd`，对照原 `ffx_fsr3upscaler_accumulate.h` 的
+`ComputeBaseAccumulationWeight/RectifyHistory/Accumulate` 与 `ffx_fsr3upscaler_upsample.h` 完整重建链。
+没有把Intel权重、gamma或更弱拒绝拼进AMD profile；也没有把XeGTAO的空间filter称为内置时域降噪。
+本轮诊断是Local validation integration：实际Raw/Final AO→Native输入/Analyze→pre/post RCAS，
+同帧bindings的只读Resolve ROI重放与独立源CPU降噪对照；结果及范围只读[AO执行 AO-4](../next-execution/eengine-xegtao-quality-execution-2026-10.md#ao-4残余颗粒与真实时域诊断)。
+
+2026-10-25 AO-3续记：相同revision/MIT，继续忠实移植scalar FP32的Main执行，
+详见[AO执行 AO-3](../next-execution/eengine-xegtao-quality-execution-2026-10.md#ao-3main源执行与实际瓶颈)。
+`XeGTAO_MainPass::valuesUL/valuesBR` 的两次 `GatherRed` → `xegtao_main` 的edge_ul/edge_br；
+双侧 `sourceViewspaceDepth.SampleLevel` → Main device期nearest sampler/binding7。
+对齐域source UV直接采样；非对齐域仅把floor-halved逻辑footprint映射到既有padded mip，
+夹到逻辑最后texel中心，保留原UV用于位置重建。删除旧整数textureLoad取址helper。
+默认thin=0复用source的distance weight，非零thin以frame-uniform if保留完整公式；
+这是避免WGSL select双侧预先求值的Local执行适配，没有新质量档/PSO或丢弃动态tuning。
+source默认常量平方特化、step/全展开及workgroup候选经实测没有进入生产；
+pow保持动态原操作，避免本轮4个像素的采样位置舍入变化。
+source slices/steps/双侧、falloff/horizon/arc integral、FP32与量化保持。
+108条小型独立CPU source↔production GPU对照（含动态参数）、真实Renderer生命周期，
+以及完整Bistro同输入旧shader↔新production逐像素一致已验证；GPU成本见执行，
+没有运行上游D3D或提升整个donor/跨GPU/移动时域画质adoption。
+以下AO-2的textureLoad描述保留当时执行身份，当前Main取样以本段为准。
+
+2026-10-25 AO-2续记：仍固定 `a5b1686c7ea37788eeb3576b5be47f7c03db532c`、MIT，
+notice保留在 `OEngine/src/render/ao/LICENSE-XeGTAO.txt`。本次是选定scalar FP32内核的
+忠实移植修正与WebGPU执行适配，完整结果只读[AO执行 AO-2](../next-execution/eengine-xegtao-quality-execution-2026-10.md#ao-2后续源内核质量与成本修正)。
+
+| 固定源具体阶段 | 当前本地owner / 产品 / consumer | 保留与适配 |
+| --- | --- | --- |
+| `XeGTAO_PrefilterDepths16x16`、`XeGTAO_DepthMIPFilter` | `XeGtaoPreparationPass` + `xegtao_preparation` → 一张五级r32float → Main/debug | max-depth/falloff权重与完整tile gutter保留；2/4 storage档分拆dispatch，非重叠mip view、同physical resource的Graph version；替换五张独立纹理 |
+| `XeGTAO_MainPass`、`SpatioTemporalNoise` | `XeGtaoMainPass` + `xegtao_main` → raw r8/edges r8 → Denoise/debug | Medium2×2×双边、High3×3×双边与FP32积分不变；动态mip `textureLoad`取代五路switch，按逻辑floor-halved extent定位/clamp；源point sampler布局作整数坐标适配 |
+| `XeGTAO_Denoise`、`XeGTAO_Output` | `XeGtaoDenoisePass` + `xegtao_denoise` → final scalar r8 → Native/debug；无消费者的pack裁掉 | 源一lane两像素、3 edge+4 AO gather、对称边缘/四对角/受限leak/逐遍量化与1.5恢复保留；修正saturate顺序，odd最后store guard；strength是完整源输出之后的Local policy |
+| `XeGTAO.h::GTAOUpdateConstants` NoiseIndex、`vaGTAO.hlsl::SpatioTemporalNoise` | `XeGtaoNoise` + `FrameProgramLowering` → 既有96B常量 → Main → Native Temporal/FSR | 只有实际color temporal consumer且denoise>0时submitted frameIndex%64；debug/bypass/denoise0固定0；提交/中止/重试复用既有事务，无AO history |
+
+新增 `tests/oracle/xegtao-reference.mjs` 是固定源的独立scalar CPU表达，
+`xegtao-sampling-gpu.mjs` 运行production WGSL；92条结果覆盖Main/edges/weighted mip、
+denoise边界与phase，最多1LSB、edges一致。实际Renderer验证temporal/debug/abort-retry、
+容量与生命周期，完整Bistro无减样/降分辨率对比。仅提升这些具名阶段/输入的验证覆盖；
+未运行上游D3D、完整normal逐像素oracle、移动时域画质或跨GPU资格，
+不提升整个donor工程的完整adoption。High Main未测出提速，gather降噪实测收益见执行计划。
+以下2026-10-24和C阶段保留各自历史实现/环境身份，五纹理、单像素denoise和固定phase已由本段替代。
+
+2026-10-24 真实场景诊断续记：重新 fetch 相同 revision 的 `XeGTAO.hlsli`、`XeGTAO.h`、
+`vaGTAO.hlsl`、`vaGTAO.cpp`，与本地参考规范换行后完全一致，许可仍为 MIT。
+本轮是 Local diagnostic integration：`FrameProgramLowering` 保留实际 prepared/main 产品供
+`RenderDebugViewPass` 显示 raw、LRTB、view normal 与 weighted depth mip 0–4；未改写算法。
+保持源 profile 的所有 horizon、边缘拒绝/泄漏与最终量化阶段。
+执行差异重核：五张独立 FP32 mip/switch；storage-limit 分拆 prefilter；denoise 一 lane 一像素
+取代源两像素/gather 复用。没有据此证明瓶颈、优化收益或完整数值 adoption。
+详细结果只读[AO 执行](../next-execution/eengine-xegtao-quality-execution-2026-10.md)。
+本轮 Chrome 已取得真实 NVIDIA/Turing adapter 并完成场景诊断，下面 C 阶段“未取得 adapter”
+保留其原历史环境身份；完整 donor 逐阶段数值差分仍未闭合，当前不提升完整 port adoption。
+
 2026-10-14 AO参数化续记：设计重核相同固定revision的settings/constants、Medium/High、noise、prefilter及host denoise调度后，已扩展现有三个owner的有限变体、96B常量与逐帧设置。Reference/Adapt继续是下述原scalar算法；Local是末遍量化后的艺术strength混合、设置/图/颜色reset/debug/recovery接线。当前生产Native读取最终scalar，未消费pack裁掉；下述C阶段packed/旧Surface措辞保留原记录身份。新增小型真实Renderer GPU用例已验证当前设置/输出/生命周期，范围见[AO执行](../next-execution/eengine-ao-functionality-execution-2026-10.md#5-ao-1-实施与核对2026-10-14)；不是完整Main/normal/weighted-depth对上游逐阶段数值差分，不把旧缺项追认为修复，不提升完整port adoption。
 
 - **Upstream / Revision**：[GameTechDev/XeGTAO](https://github.com/GameTechDev/XeGTAO/tree/a5b1686c7ea37788eeb3576b5be47f7c03db532c)，`a5b1686c7ea37788eeb3576b5be47f7c03db532c`；项目已 archived，不能假设上游继续维护。

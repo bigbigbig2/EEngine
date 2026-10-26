@@ -2,7 +2,8 @@
  * Scalar XeGTAO MainPass port from GameTechDev/XeGTAO
  * a5b1686c7ea37788eeb3576b5be47f7c03db532c, MIT.
  * Source: XeGTAO.hlsli::XeGTAO_MainPass and vaGTAO.hlsl::SpatioTemporalNoise.
- * 8x8 compute, five point-loaded FP32 depth levels, no atomics or barriers.
+ * 8x8 compute, source point-clamped FP32 depth mip sampling and edge gathers.
+ * No atomics or barriers; logical mip footprints exclude padded reduction tiles.
  */
 import {
   XE_GTAO_OCCLUSION_TERM_SCALE,
@@ -25,14 +26,11 @@ const XE_SLICES: u32 = ${slices}u;
 const XE_STEPS: u32 = ${steps}u;
 @group(0) @binding(1) var raw_depth: texture_depth_2d;
 @group(0) @binding(2) var view_normals: texture_2d<u32>;
-@group(0) @binding(3) var depth_mip0: texture_2d<f32>;
-@group(0) @binding(4) var depth_mip1: texture_2d<f32>;
-@group(0) @binding(5) var depth_mip2: texture_2d<f32>;
-@group(0) @binding(6) var depth_mip3: texture_2d<f32>;
-@group(0) @binding(7) var depth_mip4: texture_2d<f32>;
-@group(0) @binding(8) var hilbert_lut: texture_2d<u32>;
-@group(0) @binding(9) var out_raw_ao: texture_storage_2d<r8unorm, write>;
-@group(0) @binding(10) var out_edges: texture_storage_2d<r8unorm, write>;
+@group(0) @binding(3) var depth_mips: texture_2d<f32>;
+@group(0) @binding(4) var hilbert_lut: texture_2d<u32>;
+@group(0) @binding(5) var out_raw_ao: texture_storage_2d<r8unorm, write>;
+@group(0) @binding(6) var out_edges: texture_storage_2d<r8unorm, write>;
+@group(0) @binding(7) var depth_point_clamp: sampler;
 
 fn xe_normal_unpack(packed: u32) -> vec3f {
   let decoded = vec3f(f32(packed & 2047u) / 2047.0,
@@ -65,20 +63,18 @@ fn xe_logical_size(mip: u32) -> vec2u {
   // but point sampling must address only the donor's real mip footprint.
   return max(vec2u(1u), vec2u(xe.viewport.xy) / divisor);
 }
-fn xe_depth_at(coord: vec2i, mip: u32) -> f32 {
-  let hi = vec2i(xe_logical_size(mip)) - vec2i(1);
-  let at = clamp(coord, vec2i(0), hi);
-  switch (mip) {
-    case 0u: { return textureLoad(depth_mip0, at, 0).x; }
-    case 1u: { return textureLoad(depth_mip1, at, 0).x; }
-    case 2u: { return textureLoad(depth_mip2, at, 0).x; }
-    case 3u: { return textureLoad(depth_mip3, at, 0).x; }
-    default: { return textureLoad(depth_mip4, at, 0).x; }
-  }
-}
 fn xe_depth_sample(uv: vec2f, mip: u32) -> f32 {
-  let at = vec2i(floor(uv * vec2f(xe_logical_size(mip))));
-  return xe_depth_at(at, mip);
+  // With a complete 16x16 domain, every physical mip is the donor footprint.
+  // Otherwise map its logical footprint into the clamped reduction gutter.
+  // Keep the original UV for sample position reconstruction in the caller.
+  if (all((vec2u(xe.viewport.xy) & vec2u(15u)) == vec2u(0u))) {
+    return textureSampleLevel(depth_mips, depth_point_clamp, uv, f32(mip)).x;
+  }
+  let logical = vec2f(xe_logical_size(mip));
+  let inverse_physical = vec2f(f32(1u << mip)) /
+    vec2f((vec2u(xe.viewport.xy) + vec2u(15u)) & ~vec2u(15u));
+  let sample_uv = min(uv * (logical * inverse_physical), (logical - 0.5) * inverse_physical);
+  return textureSampleLevel(depth_mips, depth_point_clamp, sample_uv, f32(mip)).x;
 }
 fn xe_raw_output(visibility: f32) -> f32 {
   return floor(clamp(visibility / ${XE_GTAO_OCCLUSION_TERM_SCALE}, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
@@ -94,11 +90,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     textureStore(out_edges, at, vec4f(1.0, 0.0, 0.0, 0.0));
     return;
   }
-  let center_depth = xe_depth_at(at, 0u);
-  let left_depth = xe_depth_at(at + vec2i(-1, 0), 0u);
-  let right_depth = xe_depth_at(at + vec2i(1, 0), 0u);
-  let top_depth = xe_depth_at(at + vec2i(0, -1), 0u);
-  let bottom_depth = xe_depth_at(at + vec2i(0, 1), 0u);
+  // XeGTAO_MainPass valuesUL/valuesBR. Mip0 gutter replicates the logical edge.
+  let edge_uv = vec2f(pixel) / vec2f(textureDimensions(depth_mips, 0));
+  let edge_ul = textureGather(0, depth_mips, depth_point_clamp, edge_uv);
+  let edge_br = textureGather(0, depth_mips, depth_point_clamp, edge_uv, vec2i(1, 1));
+  let center_depth = edge_ul.y;
+  let left_depth = edge_ul.x;
+  let right_depth = edge_br.z;
+  let top_depth = edge_ul.z;
+  let bottom_depth = edge_br.x;
   let edges = xe_edges(center_depth, left_depth, right_depth, top_depth, bottom_depth);
   textureStore(out_edges, at, vec4f(f32(xe_pack_edges(edges)) / 255.0, 0.0, 0.0, 0.0));
 
@@ -153,10 +153,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let distance1 = max(length(delta1), 1.0e-20);
       let horizon_vec0 = delta0 / distance0;
       let horizon_vec1 = delta1 / distance1;
-      let falloff_dist0 = select(distance0,
-        length(vec3f(delta0.xy, delta0.z * (1.0 + xe.main.y))), xe.main.y > 0.0);
-      let falloff_dist1 = select(distance1,
-        length(vec3f(delta1.xy, delta1.z * (1.0 + xe.main.y))), xe.main.y > 0.0);
+      // Preserve dynamic thin compensation, without eagerly evaluating both
+      // lengths when its frame-uniform value is zero (the donor default).
+      var falloff_dist0 = distance0;
+      var falloff_dist1 = distance1;
+      if (xe.main.y > 0.0) {
+        falloff_dist0 = length(vec3f(delta0.xy, delta0.z * (1.0 + xe.main.y)));
+        falloff_dist1 = length(vec3f(delta1.xy, delta1.z * (1.0 + xe.main.y)));
+      }
       let weight0 = clamp(falloff_dist0 * falloff_mul + falloff_add, 0.0, 1.0);
       let weight1 = clamp(falloff_dist1 * falloff_mul + falloff_add, 0.0, 1.0);
       let sample_cos0 = mix(low0, dot(horizon_vec0, view_vec), weight0);

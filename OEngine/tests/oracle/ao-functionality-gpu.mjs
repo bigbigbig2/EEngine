@@ -59,6 +59,7 @@ export async function runAoFunctionalityGpuOracle() {
     const shader = (isScalar) => /* wgsl */ `
 @group(0) @binding(0) var source: texture_2d<f32>;
 ${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @binding(2) var raw: texture_2d<f32>;" : ""}
+${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;" : ""}
 @group(0) @binding(${isScalar ? 3 : 1}) var<storage, read_write> output: array<vec4f>;
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
   let size = textureDimensions(source);
@@ -66,7 +67,7 @@ ${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @bind
   let p = vec2i(id.xy);
   output[id.y * size.x + id.x] = ${
     isScalar
-      ? "vec4f(textureLoad(source, p, 0).r, textureLoad(depth, p, 0), textureLoad(raw, p, 0).r, 1.0)"
+      ? "vec4f(textureLoad(source, p, 0).r, textureLoad(depth, p, 0), textureLoad(raw, p, 0).r, ao_constants[3].w)"
       : "textureLoad(source, p, 0)"
   };
 }`;
@@ -79,7 +80,7 @@ ${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @bind
       compute: { module: device.createShaderModule({ code: shader(true) }), entryPoint: "main" }
     });
   };
-  const observe = (graph, name, product, depth, rawAo) => {
+  const observe = (graph, name, product, depth, rawAo, constants) => {
     const pipeline = depth === undefined ? observerPipeline : scalarPipeline;
     const pass = graph.add(`AO oracle/${name}`, {}, (_data, resources, execution) => {
       if (!observations) return;
@@ -103,6 +104,7 @@ ${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @bind
           { binding: 2, resource: resolveTextureView(resources.get(rawAo)) }
         );
       entries.push({ binding: depth === undefined ? 1 : 3, resource: { buffer: pair.gpu } });
+      if (constants !== undefined) entries.push({ binding: 4, resource: { buffer: resources.get(constants) } });
       const command = execution.encoder;
       const encode = command.beginComputePass({ label: `AO oracle/${name}` });
       encode.setPipeline(pipeline);
@@ -115,6 +117,7 @@ ${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @bind
     if (depth !== undefined) {
       pass.read(depth);
       pass.read(rawAo);
+      pass.read(constants);
     }
     pass.make_side_effect();
   };
@@ -124,7 +127,7 @@ ${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @bind
     const denoise = renderer._xeGtaoDenoise.addToGraph.bind(renderer._xeGtaoDenoise);
     renderer._xeGtaoDenoise.addToGraph = (graph, input) => {
       const result = denoise(graph, input);
-      observe(graph, "scalar", result.scalarTexture, input.prepared.depth, input.main.rawAo);
+      observe(graph, "scalar", result.scalarTexture, input.prepared.depth, input.main.rawAo, input.prepared.constants);
       return result;
     };
     const debugPass = renderer._renderDebugViewPass.addToGraph.bind(renderer._renderDebugViewPass);
@@ -216,6 +219,7 @@ ${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @bind
   const snapshot = async () => {
     await tick();
     scalar = await read("scalar");
+    check(scalar[3] === 0, "Independent AO debug must retain a stable source noise phase");
     debug = await read("debug");
     for (let p = 0; p < scalar.length; p += 4) {
       const expected = scalar[p + 1] > 0 ? scalar[p] : 1;
@@ -463,6 +467,35 @@ ${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @bind
     renderer.setAmbientOcclusionSettings({ enabled: true });
     await snapshot();
     renderer.setAmbientOcclusionSettings(defaults);
+    renderer.render_debug_view = RenderDebugView.None;
+    await tick();
+    let phase = (await read("scalar"))[3];
+    check(phase === (renderer.frame_count - 1) % 64, "Native temporal consumer did not receive the source AO phase");
+    const phaseBeforeAbort = renderer.frame_count;
+    abortNext = true;
+    try {
+      await tick();
+      throw new Error("Expected AO phase abort");
+    } catch (error) {
+      check(error.message.includes("AO injected abort"), error.message);
+    }
+    check(renderer.frame_count === phaseBeforeAbort, "Aborted temporal AO advanced submitted frame phase");
+    await tick();
+    check((await read("scalar"))[3] === phaseBeforeAbort % 64, "AO retry skipped the source noise phase");
+    renderer.fsr3_enabled = false;
+    await tick();
+    check((await read("scalar"))[3] === 0, "Bypass rotated AO without an accumulation consumer");
+    renderer.fsr3_enabled = true;
+    renderer.setResolutionScale(0.73);
+    await tick();
+    check((await read("scalar"))[3] === (renderer.frame_count - 1) % 64, "Upscale consumer lost the source noise phase");
+    renderer.setResolutionScale(1);
+    renderer.setAmbientOcclusionSettings({ denoisePasses: 0 });
+    await tick();
+    check((await read("scalar"))[3] === 0, "Source denoise0 must freeze noise even with TAA");
+    renderer.setAmbientOcclusionSettings(defaults);
+    renderer.render_debug_view = RenderDebugView.AmbientOcclusion;
+    await snapshot();
     observations = false;
     renderer.resize(1920, 1080);
     placeCamera();
@@ -479,12 +512,20 @@ ${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @bind
         .flatMap((pass) => pass.writes)
     );
     let logicalBytes = 0;
+    const physicalTextures = new Set();
     for (const id of liveWrites) {
       const descriptor = costGraph.getDescriptor(id);
       if (descriptor?.kind === "transient_texture") {
-        logicalBytes += descriptor.width * descriptor.height * (descriptor.format === "r8unorm" ? 1 : 4);
+        const physical = costGraph.getResourceNode(id).resource_id;
+        if (physicalTextures.has(physical)) continue;
+        physicalTextures.add(physical);
+        for (let mip = 0; mip < (descriptor.mipLevelCount ?? 1); mip++) {
+          logicalBytes += Math.max(1, descriptor.width >> mip) * Math.max(1, descriptor.height >> mip) *
+            (descriptor.format === "r8unorm" ? 1 : 4);
+        }
       }
     }
+    check(physicalTextures.size === 5, "AO did not retire the five independent depth textures");
     const expectedBytes = 7 * 1920 * 1080 + (4 * 1920 * 1088 * 341) / 256;
     check(
       logicalBytes === expectedBytes,
@@ -556,6 +597,7 @@ ${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @bind
       oddResize: true,
       upscale: true,
       recovery: true,
+      sourceNoiseConsumers: ["debug-fixed", "native", "abort-retry", "bypass-fixed", "upscale", "denoise0-fixed"],
       unlitEmpty: true,
       cost: {
         output: [1920, 1080],

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>XeGTAO · Bistro 门口</title>
+  <link rel="icon" href="data:," />
+  <style>
+    * { box-sizing: border-box; } html, body { width: 100%; height: 100%; overflow: hidden; } body { margin: 0; background: #111; color: #e8edf1; font: 13px/1.55 system-ui, sans-serif; }
+    canvas { position: fixed; inset: 0; display: block; width: 100vw; height: 100vh; touch-action: none; }
+    aside { position: fixed; top: 16px; right: 16px; width: 310px; max-height: calc(100vh - 40px); overflow: auto; padding: 18px; background: #111a23ed; border: 1px solid #516271; border-radius: 12px; }
+    h1 { margin: 0 0 5px; font-size: 19px; } p { color: #aabbcb; margin: 7px 0 14px; }
+    label { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 10px 0; }
+    select, button, input[type=number] { color: #e8edf1; background: #253240; border: 1px solid #54677a; border-radius: 5px; padding: 6px; }
+    select { max-width: 190px; } input[type=number] { width: 85px; } button { cursor: pointer; margin: 5px 5px 0 0; }
+    #error { color: #ff9494; white-space: pre-wrap; } #metrics { white-space: pre-wrap; font: 11px/1.6 ui-monospace, monospace; }
+    #hint { min-height: 44px; } #phase { color: #8fdcbe; } details { border-top: 1px solid #384858; margin-top: 12px; padding-top: 8px; }
+  </style>
+</head>
+<body>
+  <canvas id="viewport" aria-label="Bistro AO 场景"></canvas>
+  <aside>
+    <h1>XeGTAO / Bistro</h1>
+    <div id="phase">初始化</div>
+    <p>门口接触遮蔽观察。左键旋转，右键平移，滚轮缩放。使用完整已 cook 场景。</p>
+    <label>显示 <select id="view"><option value="none">完整画面</option><option value="ambient-occlusion" selected>最终 AO</option><option value="ao-raw">原始 AO（降噪前）</option><option value="ao-edges">边缘连通性</option><option value="ao-normal">AO 重建视空间法线</option><option value="ao-view-depth">线性深度 mip 0</option><option value="ao-depth-mip1">线性深度 mip 1</option><option value="ao-depth-mip2">线性深度 mip 2</option><option value="ao-depth-mip3">线性深度 mip 3</option><option value="ao-depth-mip4">线性深度 mip 4</option></select></label>
+    <p id="hint"></p>
+    <label>启用 AO <input id="enabled" type="checkbox" checked /></label>
+    <label>质量 <select id="quality"><option value="high">High · 3×3×2</option><option value="medium">Medium · 2×2×2</option></select></label>
+    <label>半径（米）<input id="radius" type="number" value="1" min="0.01" max="10" step="0.05" /></label>
+    <label>米 / 世界单位 <input id="scale" type="number" value="1" min="0.001" max="100" step="0.1" /></label>
+    <label>强度 <input id="strength" type="number" value="1" min="0" max="1" step="0.05" /></label>
+    <label>最终幂 <input id="power" type="number" value="2.2" min="0.5" max="5" step="0.1" /></label>
+    <label>降噪次数 <select id="denoise"><option value="0">0 · 仅输出转换</option><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option></select></label>
+    <label>照明 <select id="lighting"><option value="all">完整照明</option><option value="diffuse-only">仅间接漫反射</option></select></label>
+    <label>固定曝光（完整画面）<input id="exposure" type="number" min="0.01" max="64" step="1" value="16" /></label>
+    <label>时域抗锯齿（完整画面）<input id="temporal" type="checkbox" /></label>
+    <p>AO 调试显示单帧噪声。开启时域抗锯齿后，切到完整画面观察累积；原始 AO 保持固定相位。</p>
+    <label>GPU 分段计时 <input id="profile" type="checkbox" /></label>
+    <button id="reset">重置门口视角</button><button id="capture">导出诊断 JSON</button><button id="dispose">释放场景</button>
+    <details><summary>诊断数据</summary><div id="metrics">等待场景</div></details>
+    <p>VSM、SSR、GI、Bloom 关闭；时域抗锯齿默认关闭。AO 只作用于间接光；材质自带 AO 独立存在。调试视图绕过照明与曝光。</p>
+    <div id="error" role="alert"></div>
+  </aside>
+  <script type="module" src="./main.ts"></script>
+</body>
+</html>

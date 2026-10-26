@@ -32,7 +32,7 @@ verifies:
     - OEngine/src/shaders/virtual_geometry_work.ts
     - OEngine/src/shaders/vsm_depth_bounds.ts
     - OEngine/src/shaders/vsm_caster_invalidation.ts
-    - examples/integrated/bistro-texture-compression/cooked-scene.ts
+    - examples/lib/cooked-scene.ts
     - examples/integrated/bistro-texture-compression/main.ts
 ---
 

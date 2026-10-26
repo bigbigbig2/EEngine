@@ -30,6 +30,7 @@ export class XeGtaoMainPass {
   private readonly layout: GPUBindGroupLayout;
   private readonly pipelines: Readonly<Record<XeGtaoScalarQuality, PreparedComputePipeline>>;
   private readonly hilbertLut: GPUTexture;
+  private readonly pointClamp: GPUSampler;
 
   constructor(private readonly device: GPUDevice) {
     if (!device.features.has("texture-formats-tier1")) {
@@ -37,10 +38,18 @@ export class XeGtaoMainPass {
     }
     if (
       Number(device.limits.maxStorageTexturesPerShaderStage) < 2 ||
-      Number(device.limits.maxSampledTexturesPerShaderStage) < 8
+      Number(device.limits.maxSampledTexturesPerShaderStage) < 4
     ) {
-      throw new RangeError("XeGTAO MainPass requires two storage and eight sampled textures");
+      throw new RangeError("XeGTAO MainPass requires two storage and four sampled textures");
     }
+    this.pointClamp = device.createSampler({
+      label: "XeGTAO/Main depth point clamp",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge",
+      minFilter: "nearest",
+      magFilter: "nearest",
+      mipmapFilter: "nearest"
+    });
     this.hilbertLut = device.createTexture({
       label: "XeGTAO/Hilbert 64x64",
       size: { width: 64, height: 64 },
@@ -69,10 +78,11 @@ export class XeGtaoMainPass {
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         sampled(1, "depth"),
         sampled(2, "uint"),
-        ...Array.from({ length: 5 }, (_, mip) => sampled(3 + mip, "unfilterable-float")),
-        sampled(8, "uint"),
-        storage(9),
-        storage(10)
+        sampled(3, "unfilterable-float"),
+        sampled(4, "uint"),
+        storage(5),
+        storage(6),
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "non-filtering" } }
       ]
     });
     const pipeline = (quality: XeGtaoScalarQuality): PreparedComputePipeline =>
@@ -120,13 +130,11 @@ export class XeGtaoMainPass {
           { binding: 0, resource: { buffer: resources.get(prepared.constants) as GPUBuffer } },
           { binding: 1, resource: resolveTextureView(resources.get(depth)) },
           { binding: 2, resource: resolveTextureView(resources.get(prepared.normal)) },
-          ...prepared.viewDepth.map((id, mip) => ({
-            binding: 3 + mip,
-            resource: resolveTextureView(resources.get(id))
-          })),
-          { binding: 8, resource: resolveTextureView(resources.get(lut)) },
-          { binding: 9, resource: resolveTextureView(resources.get(rawAo)) },
-          { binding: 10, resource: resolveTextureView(resources.get(edges)) }
+          { binding: 3, resource: resolveTextureView(resources.get(prepared.viewDepth)) },
+          { binding: 4, resource: resolveTextureView(resources.get(lut)) },
+          { binding: 5, resource: resolveTextureView(resources.get(rawAo)) },
+          { binding: 6, resource: resolveTextureView(resources.get(edges)) },
+          { binding: 7, resource: this.pointClamp }
         ]
       });
       const command = context.encoder as ShadeGPUCommandContext;
@@ -139,7 +147,7 @@ export class XeGtaoMainPass {
     pass.read(depth);
     pass.read(input.prepared.constants);
     pass.read(input.prepared.normal);
-    for (const mip of input.prepared.viewDepth) pass.read(mip);
+    pass.read(input.prepared.viewDepth);
     pass.read(lut);
     const descriptor = (format: GPUTextureFormat) => ({
       kind: "transient_texture" as const,

@@ -14,9 +14,12 @@ import {
 } from "../../gpu/GpuComputeMaterialAbi.js";
 import { GPU_VISIBILITY_DEBUG_SETTINGS_SIZE } from "../../gpu/GpuVisibilityDebugResolve.js";
 import type { PackedVisibilityDebugSource } from "./PackedVisibilityPass.js";
+import type { XeGtaoPreparedFields } from "../ao/XeGtaoPreparationPass.js";
+import type { XeGtaoMainProducts } from "../ao/XeGtaoMainPass.js";
 import {
   DEPTH_DEBUG_WGSL,
   ambientOcclusionDebugWgsl,
+  xeGtaoIntermediateDebugWgsl,
   MESHLET_ID_DEBUG_WGSL,
   PACKED_VISIBILITY_DEBUG_RESOLVE_WGSL,
   RENDER_DEBUG_VIEW_FORMAT,
@@ -38,6 +41,7 @@ export type RenderDebugViewResources = {
   packedVisibility: PackedVisibilityDebugSource | null;
   depth: ResourceId;
   ambientOcclusion: ResourceId | null;
+  aoIntermediates?: { prepared: XeGtaoPreparedFields; main: XeGtaoMainProducts };
   velocity: ResourceId | null;
   gPbr: ResourceId | null;
   gNormal: ResourceId | null;
@@ -87,6 +91,14 @@ export class RenderDebugViewPass {
       throw new Error("RenderDebugViewPass: GraphicsContext has no device");
     }
     this.pipelines = new Map([
+      ...aoDiagnosticModes.map(({ view, mode, mip }) => [
+        view,
+        createPipeline(`Render debug/${view}`, xeGtaoIntermediateDebugWgsl(mode, mip), [
+          mode === "normal" ? uintTextureEntry(0) : floatTextureEntry(0),
+          depthTextureEntry(1),
+          uniformEntry(2),
+        ]),
+      ] as [RenderDebugView, CachedRenderPipelineDescriptor]),
       [
         RenderDebugViewValue.AmbientOcclusion,
         createPipeline("Render debug/Screen AO", ambientOcclusionDebugWgsl(true), [
@@ -370,6 +382,21 @@ function inputResourceIds(
   resources: RenderDebugViewResources,
   packedVisibility: boolean,
 ): ResourceId[] {
+  const diagnostic = aoDiagnosticModes.find((entry) => entry.view === view);
+  if (diagnostic) {
+    const products = resources.aoIntermediates;
+    if (!products) {
+      throw new Error(`RenderDebugViewPass '${view}' requires enabled XeGTAO`);
+    }
+    const source = diagnostic.mode === "raw"
+      ? products.main.rawAo
+      : diagnostic.mode === "edges"
+        ? products.main.edges
+        : diagnostic.mode === "normal"
+          ? products.prepared.normal
+          : products.prepared.viewDepth;
+    return [source, resources.depth];
+  }
   switch (view) {
     case RenderDebugViewValue.VisibilityKey:
     case RenderDebugViewValue.MeshletId:
@@ -426,6 +453,21 @@ function inputResourceIds(
       throw new Error(`RenderDebugViewPass has no resource contract for '${view}'`);
   }
 }
+
+const aoDiagnosticModes: readonly {
+  view: RenderDebugView;
+  mode: "raw" | "edges" | "normal" | "depth";
+  mip: number;
+}[] = [
+  { view: RenderDebugViewValue.AoRaw, mode: "raw", mip: 0 },
+  { view: RenderDebugViewValue.AoEdges, mode: "edges", mip: 0 },
+  { view: RenderDebugViewValue.AoNormal, mode: "normal", mip: 0 },
+  { view: RenderDebugViewValue.AoViewDepth, mode: "depth", mip: 0 },
+  { view: RenderDebugViewValue.AoDepthMip1, mode: "depth", mip: 1 },
+  { view: RenderDebugViewValue.AoDepthMip2, mode: "depth", mip: 2 },
+  { view: RenderDebugViewValue.AoDepthMip3, mode: "depth", mip: 3 },
+  { view: RenderDebugViewValue.AoDepthMip4, mode: "depth", mip: 4 },
+];
 
 function requireOptionalTexture(view: RenderDebugView, resource: ResourceId | null): ResourceId {
   if (resource === null) throw new Error(`RenderDebugViewPass requires '${view}' producer output`);

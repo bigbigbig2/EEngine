@@ -13,7 +13,7 @@ verifies:
     - OEngine/src/gpu/TextureResidency.ts
     - OEngine/src/render/SceneRefinement.ts
     - OEngine/src/gpu/GpuNativeMaterialScene.ts
-    - examples/integrated/bistro-texture-compression/cooked-scene.ts
+    - examples/lib/cooked-scene.ts
     - OEngine/src/render/ShadowGeometryWork.ts
     - OEngine/src/render/vsm
     - OEngine/src/render/pipeline/RendererCore.ts

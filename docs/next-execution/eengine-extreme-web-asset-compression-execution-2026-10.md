@@ -18,7 +18,7 @@ verifies:
     - tools/test-build.mjs
     - examples/modules/hello-hdr-gltf/main.ts
     - examples/integrated/dungeon-warkarma-texture-compression/cooked-scene.ts
-    - examples/integrated/bistro-texture-compression/cooked-scene.ts
+    - examples/lib/cooked-scene.ts
 ---
 
 # 极致 Web 资产压缩：移植与 Clean-Cut 执行文档

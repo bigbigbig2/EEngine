@@ -27,7 +27,11 @@
     "build:hello-hdr-gltf": "vite build --config modules/hello-hdr-gltf/vite.config.ts",
     "demo:sky": "vite --config modules/sky-atmosphere/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/sky-atmosphere/index.html",
     "typecheck:sky": "tsc --noEmit -p modules/sky-atmosphere/tsconfig.json",
-    "build:sky": "vite build --config modules/sky-atmosphere/vite.config.ts"
+    "build:sky": "vite build --config modules/sky-atmosphere/vite.config.ts",
+    "demo:ao": "vite --config integrated/xegtao-lab/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/xegtao-lab/",
+    "typecheck:ao": "tsc --noEmit -p integrated/xegtao-lab/tsconfig.json",
+    "build:ao": "vite build --config integrated/xegtao-lab/vite.config.ts",
+    "test:ao": "node ../validation/labs/xegtao-lab/chrome.mjs"
   },
   "dependencies": {
     "@tweakpane/core": "^2.0.5",

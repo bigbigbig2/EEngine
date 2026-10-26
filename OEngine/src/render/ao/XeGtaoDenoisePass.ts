@@ -35,6 +35,7 @@ export class XeGtaoDenoisePass {
   }
 
   private readonly denoiseLayout: GPUBindGroupLayout;
+  private readonly pointClamp: GPUSampler;
   private readonly intermediatePipeline: PreparedComputePipeline;
   private readonly finalPipeline: PreparedComputePipeline;
   private readonly disabledPipeline: PreparedComputePipeline;
@@ -54,6 +55,14 @@ export class XeGtaoDenoisePass {
         "XeGTAO denoise requires two sampled textures, one storage texture and one storage buffer"
       );
     }
+    this.pointClamp = device.createSampler({
+      label: "XeGTAO/point clamp",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge",
+      minFilter: "nearest",
+      magFilter: "nearest",
+      mipmapFilter: "nearest",
+    });
     this.denoiseLayout = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
@@ -63,7 +72,8 @@ export class XeGtaoDenoisePass {
           binding: 3,
           visibility: GPUShaderStage.COMPUTE,
           storageTexture: { access: "write-only", format: "r8unorm" }
-        }
+        },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: "non-filtering" } }
       ]
     });
     const denoiseLayout = device.createPipelineLayout({ bindGroupLayouts: [this.denoiseLayout] });
@@ -140,7 +150,8 @@ export class XeGtaoDenoisePass {
               { binding: 0, resource: { buffer: resources.get(constants) as GPUBuffer } },
               { binding: 1, resource: resolveTextureView(resources.get(sourceId)) },
               { binding: 2, resource: resolveTextureView(resources.get(input.main.edges)) },
-              { binding: 3, resource: resolveTextureView(resources.get(output)) }
+              { binding: 3, resource: resolveTextureView(resources.get(output)) },
+              { binding: 4, resource: this.pointClamp }
             ]
           });
           const pass = (context.encoder as ShadeGPUCommandContext).beginComputePass({
@@ -148,7 +159,7 @@ export class XeGtaoDenoisePass {
           });
           pass.setPipeline(pipeline.requirePrepared());
           pass.setBindGroup(0, group);
-          pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+          pass.dispatchWorkgroups(Math.ceil(width / 16), Math.ceil(height / 8));
           pass.end();
         }
       );

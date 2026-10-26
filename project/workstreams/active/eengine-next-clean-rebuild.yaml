@@ -11,8 +11,8 @@ roadmap:
   execution: docs/next-execution/eengine-feature-expansion-execution-2026-10.md
 # Only the selected module pair is the current authority; roadmap remains stable.
 authority:
-  design: docs/next-design/eengine-vsm-quality-2026-10.md
-  execution: docs/next-execution/eengine-vsm-quality-execution-2026-10.md
+  design: docs/next-design/eengine-xegtao-quality-2026-10.md
+  execution: docs/next-execution/eengine-xegtao-quality-execution-2026-10.md
 goal: >-
   Build an extreme-performance GPU-driven WebGPU-native AAA renderer for
   scalable GPUs, including measured low-memory profiles without a 4GB large-scene guarantee. Follow global V4 invariants
@@ -25,17 +25,14 @@ goal: >-
   historical measurements retain their original device and thermal-state identity.
 
 currentSlice:
-  id: vsm-quality-reconstruction
-  title: Directional VSM quality and GPU work reconstruction
-  status: completed
+  id: xegtao-denoise-temporal-quality
+  title: XeGTAO residual grain and actual temporal accumulation
+  status: complete
   goal: >-
-    Follow the user's 2026-10-23 revised source-led design: three complete closures
-    for page/quality resources, shared geometry and page-confined hardware raster
-    with precise updates, then stable PCF/complete PCSS and final integration.
-    No dual-backend competition or repeated intermediate test campaigns.
-    Preserve complete-page correctness and bounded work; final parameter tuning
-    is user-led. Three closures are completed and verified; module boundaries closed.
-    Detailed states and retained old Q1 results live only in execution.
+    Follow the user's 2026-10-25 quality continuation: diagnose residual grain
+    against pinned spatial denoise and the actual color temporal consumer,
+    including history rejection, reprojection and sharpening. Preserve detail,
+    samples and filter strength; fix proven implementation errors in their owners.
 
 pausedModules:
   - id: extreme-web-asset-compression

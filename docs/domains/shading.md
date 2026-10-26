@@ -34,6 +34,7 @@ verifies:
     - OEngine/src/render/pipeline/RendererCore.ts
     - OEngine/src/render/RendererConfig.ts
     - OEngine/src/shaders/xegtao_denoise.ts
+    - OEngine/src/shaders/xegtao_main.ts
     - OEngine/src/render/program/FrameProgram.ts
     - OEngine/src/material/CanonicalMaterial.ts
     - OEngine/src/material/NativeMaterialMutation.ts
@@ -88,6 +89,21 @@ NativeVisibilityPass 和 VSM native alpha caster 消费同一 native material pu
 2026-10-18 SCGI estimator批处理：`ScgiEstimator`以GPU selected前缀组织patch×sample窗口，`scgi_estimator`用独占radiance、工作组prefix shadow队列、固定directional/sample顺序两级reduce产生原raw cohort；Native hit/完整MASK仍走R1 query。全局point/spot灯按稳定page/slot生成CDF，固定no-hit池、PDF/Jacobian、previous A0和abort/serial语义保留。示例batch1024不改变U128/hemi8/connect2/16方向；B7/64多patch及不同pool/shadow窗口真实GPU检查通过，默认1080p接通。R3 source仍全半屏准备；实际成本和验证边界见执行§8.5，不据R2关闭宣称整体实时或AAA画质合格。
 
 2026-10-18 SCGI Gather请求驱动切换：pre-Surface的geometry-only query经完整身份/双plane验证后，以GPU bitset产生exact anchor/sourcePixel请求。Native复用当前真实graph/VT/derivatives结果，只写请求的48B preparation；world-only SH独立于residual/IBL，invalid world仍保留emission/direct。`FinalPixelAbi` ranges当前128B，lighting binding2为read_write；world112B+residual32B+request8B+preparation48B组成200B/window half-pixel。full/stripe/remap在每窗口Native后drain到GI紧凑队列，再覆盖窗口，旧全H source材质分类/重求值已删除。Unlit可发布emission，无lighting owner时使用disabled ranges。post仅对真实缺失的非零visibility贡献compact软件shadow，太阳只复用实际合法fine/coarse VSM及有效receiver depth；source填充后保留原固定N/PDF/Gram/signed residual数学和下一帧消费。FrameProgram显式发布requests与preparation，GI仍拥有source/history；4 storage textures/16 sampled/16 SSBO最满route保持。实际资源增加、局部GPU验证、1080p成本及画质限制只读执行§8.6；前面96/112B与全H准备描述为各自历史时点，当前以本段为准。下一单元为SCGI-10。
+
+2026-10-25 XeGTAO源对齐：Preparation以单一padded r32float五级mip产品替换五纹理，
+Main/debug读取同一产品，保持逻辑floor-halved采样域与2/4输出能力档。
+Denoise使用源两像素lane与七次gather，修正受限leak的saturate顺序，完整边缘/对角/量化与末遍strength保留。
+实际Native Temporal/FSR颜色消费者且denoise>0时使用submitted frameIndex%64，
+debug/bypass/denoise0固定0；AO不拥有独立history，既有abort/retry事务保持。
+原2026-10-14段的noise0为当时事实。中间debug显示实际raw/edges/normal/depth0–4，
+无消费者不延长产品寿命。数值覆盖、残余单帧噪声与实测成本见[AO执行](../next-execution/eengine-xegtao-quality-execution-2026-10.md#ao-2后续源内核质量与成本修正)。
+
+2026-10-25 Main执行优化：`xegtao_main`以source两次gather取得中心/四邻深度，
+双侧horizon使用设备期nearest point-clamp sampler；对齐16域用源UV，
+非对齐域映射logical/padded footprint并保留原UV用于几何重建。
+thin=0跳过额外length，动态thin公式完整保留；仍为8×8、原Medium/High采样数、FP32与96B常量。
+没有新增GPU图像、history、stage或PSO族，整数取样helper已删除。
+本轮实际成本、未采纳候选与数值覆盖只读[AO-3执行](../next-execution/eengine-xegtao-quality-execution-2026-10.md#ao-3main源执行与实际瓶颈)。
 
 ## 仍需验证
 

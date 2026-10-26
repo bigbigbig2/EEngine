@@ -34,7 +34,7 @@ import {
   StepForward
 } from "lucide";
 import "./style.css";
-import { loadCookedScene } from "./cooked-scene.ts";
+import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { setupVsmControls } from "./vsm-controls.ts";
 import { setupAoControls } from "./ao-controls.ts";
 import { setupSsrControls } from "./ssr-controls.ts";

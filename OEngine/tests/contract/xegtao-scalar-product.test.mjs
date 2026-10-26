@@ -20,7 +20,8 @@ function build(consumer, denoisePasses = 1) {
     createBindGroupLayout: (descriptor) => descriptor,
     createPipelineLayout: (descriptor) => descriptor,
     createComputePipeline: (descriptor) => descriptor,
-    createShaderModule: (descriptor) => descriptor
+    createShaderModule: (descriptor) => descriptor,
+    createSampler: (descriptor) => descriptor
   };
   const graph = new FrameGraph("XeGTAO scalar consumer contract");
   const imported = (name) => graph.import_resource(name, { kind: "imported" }, {});
