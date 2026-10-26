@@ -11,6 +11,13 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "image-data-decode",
+    file: "OEngine/tests/oracle/image-data-decode-gpu.mjs",
+    url: "/OEngine/tests/oracle/image-data-decode-gpu.mjs",
+    entry: "runImageDataDecodeGpu",
+    description: "Production identity-matrix AVIF decode/upload vs authored numeric RGB, in window and Worker."
+  }),
+  Object.freeze({
     name: "vsm-filter-loop",
     file: "OEngine/tests/oracle/vsm-filter-loop-gpu.mjs",
     url: "/OEngine/tests/oracle/vsm-filter-loop-gpu.mjs",

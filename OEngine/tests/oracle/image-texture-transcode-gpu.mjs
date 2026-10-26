@@ -136,7 +136,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   check(values.every(Number.isFinite), "Sampled BC material data must be finite");
   return values;
 }
-async function nativePngPixels(url) {
+async function bitmapPixels(url) {
   const bitmap = await createImageBitmap(await (await fetch(url)).blob(), {
     colorSpaceConversion: "none",
     premultiplyAlpha: "none"
@@ -229,17 +229,7 @@ export async function runImageTextureTranscodeGpu(device, precision = "f32") {
       }
       const destinations = targets(device, directory, item);
       let readUpload, readCanonical;
-      const decoder = new ImageDecoder({
-        data: await (await fetch(new URL(item.uri, baseUrl))).arrayBuffer(),
-        type: "image/avif",
-        colorSpaceConversion: "none",
-        preferAnimation: false
-      });
-      const decodedFrame = (await decoder.decode({ frameIndex: 0, completeFramesOnly: true })).image;
-      const decoded = new Uint8Array(decodedFrame.allocationSize({ format: "RGBA" }));
-      await decodedFrame.copyTo(decoded, { format: "RGBA" });
-      decodedFrame.close();
-      decoder.close();
+      const decoded = await bitmapPixels(new URL(item.uri, baseUrl));
       check(
         transcoder.record(cmd, lease, destinations, (encoder, upload, mips) => {
           readUpload = textureRead(device, encoder, upload);
@@ -276,7 +266,9 @@ export async function runImageTextureTranscodeGpu(device, precision = "f32") {
       await cmd.submit();
       const upload = await readUpload(),
         canonical = await readCanonical();
-      // Decode->external copy must not alter any byte. Independent browser VideoFrame copyTo.
+      // Upload byte identity uses RGBA VideoFrame readback of the Blob bitmap.
+      // Encoded AVIF -> VideoFrame loses identity-matrix metadata in Chromium.
+      // image-data-decode separately checks authored numeric bytes, independent of this decoder.
       if (plane.semantic !== "color-rgba") {
         assert.deepEqual([...upload], [...decoded], fixture.name + " decoded/upload byte identity");
       } else {

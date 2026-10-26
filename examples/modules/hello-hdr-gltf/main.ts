@@ -55,6 +55,7 @@ orbit.dampingFactor = 0.08;
 orbit.enablePan = false;
 orbit.minDistance = 0.025;
 orbit.maxDistance = 0.2;
+orbit.reset();
 
 let renderer: Renderer | undefined;
 let running = false;
@@ -292,10 +293,12 @@ async function start(): Promise<void> {
   }
   pendingMaterials = prepared;
   markStartup("materials-started");
+  void prepared.texturesReady.then(() => markStartup("textures-ready"), fail);
+  void prepared.programsReady.then(() => markStartup("material-pipelines-ready"), fail);
   const asset = await geometryReady;
   scene.lights.environment = await environmentReady;
   loadAbort.signal.throwIfAborted();
-  setPhase("发布 Virtual Geometry");
+  setPhase("等待材质着色器 / GPU 纹理就绪");
   const mask = asset.pack.vertexFormats.reduce((value, format) => value | format.attributeMask, 0);
   const profile = {
     hasAuthoredVertexColor: (mask & (1 << 5)) !== 0,

@@ -289,52 +289,15 @@ export async function prepareImageTextureTask(task: ImageTextureTask): Promise<I
     if (item.codec === "avif") validateImageAvif(encoded, item, task.plane.semantic);
     const mime = item.codec === "avif" ? "image/avif" : "image/png";
     const blob = new Blob([encoded], { type: mime });
-    // ImageDecoder is absent from older DOM declarations. Its surface stays local and checked.
-    const Decoder = (
-      globalThis as unknown as {
-        ImageDecoder?: {
-          isTypeSupported(type: string): Promise<boolean>;
-          new (options: {
-            data: ArrayBuffer;
-            type: string;
-            colorSpaceConversion: "none";
-            preferAnimation: false;
-          }): {
-            decode(options: { frameIndex: number; completeFramesOnly: true }): Promise<{ image: VideoFrame }>;
-            close(): void;
-          };
-        };
-      }
-    ).ImageDecoder;
-    if (Decoder && (await Decoder.isTypeSupported(mime))) {
-      const decoder = new Decoder({
-        data: encoded.buffer,
-        type: mime,
-        colorSpaceConversion: "none",
-        preferAnimation: false
-      });
-      let frame: VideoFrame | undefined;
-      try {
-        frame = (await decoder.decode({ frameIndex: 0, completeFramesOnly: true })).image;
-        if (frame.displayWidth !== item.width || frame.displayHeight !== item.height) {
-          throw new Error("Decoded AVIF frame exceeds admitted owner dimensions");
-        }
-        image = await createImageBitmap(frame, {
-          imageOrientation: "none",
-          colorSpaceConversion: "none",
-          premultiplyAlpha: "none"
-        });
-      } finally {
-        frame?.close();
-        decoder.close();
-      }
-    } else {
-      image = await createImageBitmap(blob, {
-        imageOrientation: "none",
-        colorSpaceConversion: "none",
-        premultiplyAlpha: "none"
-      });
-    }
+    // Decode the encoded image directly. Chromium exposes identity-matrix AVIF
+    // as I444P10 VideoFrames with matrix=null; converting those frames to a
+    // bitmap applies a YUV matrix to RGB data, corrupting roughness and normals.
+    // The Blob decoder retains the AVIF matrix and preserves numeric channels.
+    image = await createImageBitmap(blob, {
+      imageOrientation: "none",
+      colorSpaceConversion: "none",
+      premultiplyAlpha: "none"
+    });
     if (image.width !== item.width || image.height !== item.height) {
       throw new Error("Decoded AVIF bitmap differs from admitted owner");
     }

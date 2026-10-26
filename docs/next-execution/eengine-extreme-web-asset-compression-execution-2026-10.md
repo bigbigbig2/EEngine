@@ -17,6 +17,7 @@ verifies:
     - tools/gpu-oracle/registry.mjs
     - tools/test-build.mjs
     - examples/modules/hello-hdr-gltf/main.ts
+    - examples/modules/hello-hdr-gltf/index.html
     - examples/integrated/dungeon-warkarma-texture-compression/cooked-scene.ts
     - examples/lib/cooked-scene.ts
 ---
@@ -563,3 +564,55 @@ Dungeon High全量25图/1500候选已用最终工具恢复，日志`e5-dungeon-h
 - 未完成：hello完整20候选搜索未完成（1-worker启动后被中断，未发布半成品）；`scene-package`仍要求真实20/60候选报告。query section可选/独立压缩（5.5MB）与normal-xy量化未实施：前者是格式/reader单元，后者会改变与three.js一致的XYZ语义；本轮不做。当前不宣称E5通过或正式质量/性能资格。
 
 进一步逐页运行当前production `openOegPackV4.readPage`和原WASM decoder：Bistro全部6040页均解压、CRC/完整decoded SHA及结构校验通过，decoded共1583349760B分批释放，并非同时驻留（`e5-bistro-geometry-all-pages.json`）。另用源GLB POSITION/index独立构建保留绕序的三角形F32位模式多重集，与新包全部LOD0 leaf按scene实例倍数还原后比对；Bistro2829226、Dungeon72137、hello295600三角形均精确匹配且剩余0（`e5-{bistro,dungeon,hello}-geometry-source-exact*.{json,log}`）。每个位置分量按u32位模式比较，不用浮点容差，也不以同decoder自往返当source expected；检查不证明UV/normal、transform或GPU reader质量。最初Bistro诊断脚本按唯一资产而非1591实例计数，得到2796810并失败；修正脚本按manifest实例倍数后通过，原日志保留，未修改生产几何或放宽断言。该source multiset检查只针对上述完整固定源，Node helper未定义test条目，不能把输出的0tests计成额外contract测试数。
+
+
+## 13. 2026-10-26 hello 材质数据解码修复与启动定位
+
+用户报告的 Venice Mask 过光滑有真实 runtime 数值错误，不能归因于曝光或 cook 质量。
+E1 提交 eddb8669 引入的 ImageDecoder → VideoFrame → ImageBitmap 路径在本机
+Chrome155 将 identity-matrix、10-bit AVIF 暴露为 I444P10、matrix=null；bitmap
+转换据此走 YUV 而非 RGB。独立 libavif 解码的源/AVIF 粗糙度通道平均误差仅
+0.76–1.32/255，但实际生产 BC7 在每材质 64×64 固定格点采样后如下：
+
+| 材质 | 原始 GLB G 均值 | 修复前 GPU G | 修复后 GPU G |
+|---|---:|---:|---:|
+| 0 | 0.663455 | 0.303049 | 0.663096 |
+| 1 | 0.670394 | 0.314484 | 0.670399 |
+| 2 | 0.607649 | 0.246754 | 0.607747 |
+| 3 | 0.506747 | 0.061870 | 0.507336 |
+| 4 | 0.371594 | 0.012761 | 0.371852 |
+
+法线也被同一转换破坏。production 改为已有 Blob createImageBitmap 解码机制，
+显式 none 色彩转换/alpha 预乘；原 AVIF admission、SHA、尺寸、Worker lease、
+BC7 encoder、mip、提交/中止与退休不变，无需 recook。Local glue，不新增/移植算法；
+Cost Card：新增长期 GPU bytes、dispatch、pipeline、submit、cache 均为 0，
+删除一次 VideoFrame 中转；浏览器 decoder 内部峰值未单独量测，不宣称启动净提速。
+既有 transcode oracle 不再使用损坏的 AVIF VideoFrame 作为 byte expected；其
+bitmap→RGBA readback 只证明 upload identity。新增 image-data-decode 使用作者给定
+四条 RGB 色带及固定 libavif/aom 10-bit 1/8/0 AVIF，与 production decode→实际 GPU
+copy/readback 独立比对；窗口与 dedicated Worker、data-rgb/moment-xyz/normal-xy
+共 12,288 比较，最大误差 0（容差 1/255）。
+
+同一 hardware Turing、Chrome155、1280×720 新建隔离浏览器观察：首次初始化到首帧
+8.201s，单条 Appearance/program 编译 5.947s；最终 production 复测首帧 7.703s、
+view-settled 8.362s，HDR ready 1.041s、目录 1.143s、Renderer 1.407s、
+纹理 ready 4.435s、材质管线 ready 6.820s，Appearance/program 编译 4.667s。
+页面 navigation 的 JS 模块加载另约 1.223s。各时间均相对示例 start，阶段并行，
+不能相加；编译为 CPU/驱动墙钟，非 GPU timestamp。纹理仍是 AVIF→BC7，
+50 个 runtime mip dispatch、165 个 BC encode dispatch，首帧前约 28MB copy。
+源 295,600 triangles、5 材质、15 张 1024 图，不是单个低面占位物体。
+关闭无光场景 direct-light profile 的候选未见启动收益（7.154s 编译），未采用。
+此轮只定位编译关键路径，未解决 PSO 长尾、未声称性能资格或完整浏览器矩阵。
+
+示例新增 textures/material-pipelines ready marks，等待阶段显示真实原因；首次
+设置 orbit target 后 reset，修正初始轨道仍沿用原点的相机偏移；UI 改为 Offline
+Product，保留仅 IBL、GT7 默认和现有采样/画质。对照部署的 three.js r186 示例
+另有暖色 DirectionalLight 强度3、Neutral、MSAA；两边 equirectangular 方位约差
+四分之一周，单散射 IBL 与 three.js profile 也不同，纹理修复不代表像素完全一致。
+
+验证：fresh build:test、新 numeric GPU oracle、hello typecheck/production build、
+最终真实页面无 HTTP/page/WebGPU 错误，GPU BC7 source 数值检查与画面均执行。
+旧 image-texture-transcode 全矩阵本机缺 e1-fixtures 未运行，不冒称通过；临时
+切换旧 roughness/metallic debug view 触发缺 producer 失败，原诊断保留，不将这些
+debug 截图计为验证。记录在 .local/validation/hello-startup-{before,after,final}、
+hello-three-reference、hello-startup-no-local-candidate。
