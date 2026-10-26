@@ -1,4 +1,4 @@
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import type { AppearanceAssetField } from "../assets/AppearanceAssetPackage.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";

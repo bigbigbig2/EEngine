@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { scgiCacheScanWgsl, scgiCacheWgsl } from "../../shaders/scgi_cache.js";
 import type { ScgiFrameTransaction } from "./ScgiRuntime.js";
@@ -277,7 +278,7 @@ export class ScgiCache {
       byScratchArgs.set(scratch, argsGroup);
     }
     const dispatch = (entry: (typeof ENTRIES)[number], count: number, indirect?: number): void => {
-      const pass = command.beginComputePass({ label: `SCGI/cache/${entry}` });
+      const pass = beginNativeComputePass(command, 142, { label: `SCGI/cache/${entry}` });
       pass.setPipeline(this.pipelines[entry]);
       pass.setBindGroup(0, entry === "begin" || entry === "quotas" ? argsGroup! : group!);
       if (indirect === undefined) {
@@ -293,14 +294,14 @@ export class ScgiCache {
     const scan = (name: string): void => {
       const record = this.scans.get(name)!;
       for (let level = 0; level < record.up.length; level++) {
-        const pass = command.beginComputePass({ label: `SCGI/${name}/scan/${level}` });
+        const pass = beginNativeComputePass(command, 143, { label: `SCGI/${name}/scan/${level}` });
         pass.setPipeline(record.up[level]!);
         pass.setBindGroup(0, scanGroup!);
         pass.dispatchWorkgroups(Math.ceil(record.counts[level]! / W));
         pass.end();
       }
       for (let level = record.down.length - 1; level >= 0; level--) {
-        const pass = command.beginComputePass({ label: `SCGI/${name}/add/${level}` });
+        const pass = beginNativeComputePass(command, 144, { label: `SCGI/${name}/add/${level}` });
         pass.setPipeline(record.down[level]!);
         pass.setBindGroup(0, scanGroup!);
         pass.dispatchWorkgroups(Math.ceil(record.counts[level]! / W));

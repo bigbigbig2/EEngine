@@ -2,7 +2,7 @@ import type { AppearanceAssetPackage, AppearanceAssetField } from "../assets/App
 import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
 import { stageAppearanceAssetUpload, type AppearanceAssetDestination } from "./AppearanceAssetUpload.js";
 import type { AppearanceProgramRegistry } from "./AppearanceProgramRegistry.js";
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 
 export interface AppearanceStaticBudget {
   readonly maxAssets: number;

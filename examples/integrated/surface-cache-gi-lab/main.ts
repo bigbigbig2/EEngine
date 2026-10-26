@@ -13,7 +13,7 @@ import {
   surfaceCacheGiSettings,
   type SurfaceCacheGiSettings
 } from "../../../OEngine/src/render/gi/SurfaceCacheGiSettings.ts";
-import type { FrameProfileSnapshot } from "../../../OEngine/src/debug/FrameProfiler.ts";
+import { readDevToolsFrames, nativeScopeSummary, prepareRendererProfile, type CapturedFrame } from "../../../OEngine/src/devtools/index.ts";
 import {
   CAMERAS,
   createLabScene,
@@ -150,13 +150,13 @@ let busy = false;
 let simulationTick = 0;
 let settledFrame: Promise<void> | null = null;
 let operations: Promise<void> = Promise.resolve();
-let lastProfile: FrameProfileSnapshot | undefined;
+let lastProfile: CapturedFrame | undefined;
 let sampledGpu: {
   frame: number;
-  commandSpanMs: number | null;
-  passSumMs: number | null;
+  nativeScopeSumMs: number | null;
+
   complete: boolean;
-  segments: FrameProfileSnapshot["gpu"]["segments"];
+  segments: CapturedFrame["timings"];
 } | null = null;
 let unsubscribeProfile: (() => void) | undefined;
 const errors: string[] = [];
@@ -658,27 +658,8 @@ async function createRenderer(): Promise<void> {
       fail(new Error(`GPU device lost: ${info.reason} ${info.message}。请刷新示例重新初始化。`));
     }
   });
-  renderer.profiler.configure({
-    enabled: true,
-    gpuSampleInterval: 8,
-    gpuCounterSampleInterval: 32,
-    historyCapacity: 128,
-    readbackRingSlots: 4,
-    cpuPassTimings: false,
-    gpuTimingMode: launchParameters.get("timing") === "stage" ? "stage" : "coarse"
-  });
-  unsubscribeProfile = renderer.profiler.subscribe((profile) => {
-    lastProfile = profile;
-    if (profile.gpu.sampled && !profile.gpu.pending && profile.gpu.available) {
-      sampledGpu = {
-        frame: profile.frameIndex,
-        commandSpanMs: profile.gpu.cost?.commandSpanMs ?? null,
-        passSumMs: profile.gpu.cost?.passSumMs ?? null,
-        complete: profile.gpu.cost?.complete ?? false,
-        segments: profile.gpu.segments
-      };
-    }
-  });
+  renderer.devtools.selectProfile(prepareRendererProfile(renderer.devtools,{mode:"live",timestampEveryAttempts:8}));
+  renderer.devtools.setMode("live");
   if (productUploaded) {
     // Admission owns a single-use provider and retires its pages with the old
     // Renderer. Rebuild from the authored scene, never reuse a consumed provider.
@@ -918,7 +899,7 @@ function snapshot() {
     limitations: [
       "Memory accounting is explicit engine allocation, not total driver VRAM; see owner exclusions.",
       "Ray and dispatch bounds are theoretical encoded upper bounds, not executed counts.",
-      "GPU command span, if available, is a sampled timestamp interval; not a P50/P95 benchmark or queue latency.",
+      "GPU native scope sum, if available, is a sampled timestamp interval; not a P50/P95 benchmark or queue latency.",
       "Local point main-view shadows are incomplete; default point intensity is zero.",
       "No cache-age/AS-unknown GPU readback is invented; these require further instrumentation.",
       "Comparison images are independent equal-frame warmups, not frozen identical cache samples."
@@ -926,7 +907,18 @@ function snapshot() {
   };
 }
 
+let lastMetricsAt=0;
 function updateMetrics(): void {
+  if(document.hidden||performance.now()-lastMetricsAt<200){return;}
+  lastMetricsAt=performance.now();
+  const frames=readDevToolsFrames(renderer.devtools,32);
+  lastProfile=frames.at(-1);
+  for(let index=frames.length-1;index>=0;index--){
+    const frame=frames[index]!,scopes=nativeScopeSummary(renderer.devtools,frame);
+    if(scopes.complete){sampledGpu={frame:frame.context.rendererFrameIndex,nativeScopeSumMs:scopes.scopeSumMs,complete:true,segments:frame.timings};break;}
+  }
+  const graphEncodeMs=lastProfile?.timings.find(timing=>timing.scopeId===14&&timing.status==="available")?.durationMs;
+
   const resolution = renderer.resolutionEvidence();
   const scgi = renderer.surfaceCacheGiEvidence();
   const mib = (value: number) => `${(value / 1024 ** 2).toFixed(1)} MiB`;
@@ -940,8 +932,8 @@ function updateMetrics(): void {
     ],
     [
       "CPU 主图编码",
-      lastProfile?.cpuMs["graph-execute"] != null
-        ? `${lastProfile.cpuMs["graph-execute"].toFixed(2)} ms`
+      graphEncodeMs != null
+        ? `${graphEncodeMs.toFixed(2)} ms`
         : "等待采样"
     ],
     [
@@ -957,9 +949,9 @@ function updateMetrics(): void {
       scgi?.gather ? scgi.gather.maximumEncodedDispatches.toLocaleString() : "关闭 / 未分配"
     ],
     [
-      "采样 GPU command span*",
-      sampledGpu?.commandSpanMs != null && sampledGpu.complete
-        ? `${sampledGpu.commandSpanMs.toFixed(2)} ms · f${sampledGpu.frame}`
+      "采样 GPU native scope sum*",
+      sampledGpu?.nativeScopeSumMs != null && sampledGpu.complete
+        ? `${sampledGpu.nativeScopeSumMs.toFixed(2)} ms · f${sampledGpu.frame}`
         : "不可用 / 等待采样"
     ]
   ];

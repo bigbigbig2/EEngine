@@ -4,7 +4,7 @@ import test from "node:test";
 import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook.js";
 import { ImageTexturePages } from "../../.test-dist/assets/ImageTexturePages.js";
 import { VirtualTextureResidency } from "../../.test-dist/gpu/VirtualTextureResidency.js";
-import { ResourceAccounting } from "../../.test-dist/debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 globalThis.GPUBufferUsage ??= { COPY_SRC: 1, COPY_DST: 2, STORAGE: 4, MAP_READ: 8, INDIRECT: 16 };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 function deferred() {

@@ -5,7 +5,6 @@ verifies:
   files:
     - OEngine/src/debug
     - OEngine/src/devtools
-    - OEngine/src/addons
     - OEngine/src/framegraph
     - OEngine/src/gpu
     - OEngine/src/render
@@ -22,7 +21,7 @@ verifies:
 
 唯一系统设计依据：[System Spec](../next-design/EEngine-DevTools-System-Spec.md)。
 审计基线：`2e7b9f047bff3ff3c5543b2a7ec4a2bc650cc93d`，2026-10-26。
-设计审评已完成；用户随后授权实施 Stage 0–1，结果见第 6–7 节。**Stage 2–6 未开始，生产 ownership 尚未切换。**
+设计审评与 Stage 0–1 已完成；Stage 2 生产实现已切换，核心验证通过，但三个完整 validation 宿主的 measurement 接线验证仍受前置阻断，阶段验收未全部关闭，详见第 8 节。**Stage 2 已发生 Hard Cutover，Stage 3–6 未开始。**
 本计划不重复所有数据合同；身份、模式、采集状态、Store、Capture 与成本约束以 Spec 为准。
 阶段表同时记录实施顺序与实际关闭边界；后续阶段不能从前置核心通过验证推定完成。
 
@@ -37,7 +36,7 @@ Stage 3–6 是新系统的域能力/UI/分析补全，不允许旧系统为“�
 |---|---|---|---|
 | 0 | 固定基线、调用闭包、切换与成本准备 | 本轮审计结论 | 已完成；真实小场景与 Dungeon 启动/旧采样基线保留 |
 | 1 | 完整但未接生产的 identity/Store/timing/readback/capture 核心 | 0 | 已完成；类型检查、27 项定向检查与真实 GPU oracle 通过 |
-| 2 | 原子切换所有直接生产/消费端，删除旧 profiler/history/Inspector | 1 | 未开始 |
+| 2 | 原子切换所有直接生产/消费端，删除旧 profiler/history/Inspector | 1 | 生产实现已切换；核心验证通过，完整宿主 measurement 验证尚未全部闭合，见 §8.1–8.3 |
 | 3 | Geometry/Visibility/Surface/Material/Lighting/VSM/效果工作指标 | 2 | 未开始 |
 | 4 | 资源、Geometry/VT streaming、启动 job 诊断闭合 | 2；复用 3 的指标语义 | 未开始 |
 | 5 | 显式 Controls、真实 Debug Views、完整被动 UI | 3、4 | 未开始 |
@@ -364,6 +363,76 @@ Controls/experiments/reducers、TraceExport/Compare/UI与整 Renderer overhead �
 
 **Exit Criteria**：`Old system OFF / New system authoritative`；编译与直接接线成立；所有旧 owner 已删；无桥、无双写、无第二 history；必要的新identity/query/ring测试通过。
 
+### 8.1 实施结果（2026-10-27）
+
+本阶段以 `29324ddc` 的 Stage 0–1 闭包为起点，一次切换 production ownership。下列新模块各司其职，只有 Runtime 的 FrameStore 保存权威帧数据：
+
+| 实际代码 | 已关闭的责任 |
+|---|---|
+| `devtools/RendererInstrumentation.ts` | Renderer 的静态 catalog/profile、诊断 GPU 资源与冷准备；不保存 history。持有同一 Runtime，模式退出后沿真实 fence/map retirement 释放资源 |
+| `devtools/CommandDiagnostics.ts`、`NativeScopes.ts`、`NativeScopeCatalog.ts` | 显式 command/frame receipt、数值 scope id、topology/node/occurrence、counter copy 与 issued token。Off 直接取得原生 pass；删除通用 encoder/pass Proxy |
+| `RendererCore.ts`、`FrameCoordinator.ts` | admitted attempt、普通/empty/abort/retry/submitted-with-error；command 创建/attach 失败也终结 attempt。renderer 成功帧计数与 temporal 事务保持原义；coordinator 两套历史数组已删 |
+| `GpuQueueEvidence.ts`、`ShadeGPUCommandContext.ts` | 每个 queue 在 `submit()` 正常返回后分配 serial。先 resolve、后 finish/submit、捕获原 fence、再 publication/异步 download。同步 submit throw 不推进 serial；提交后 observer throw 保留已发出的 work 与 fence |
+| `FrameProgramLowering.ts`、`FrameGraph.ts` | 显式 stage/owner/role、冷注册且冻结的 topology、执行 node 关联。VSM receiver 的结构诊断 key 进入 graph cache；timestamp cadence/capture id 不进入 cache key |
+| 全部原生 begin 调用点 | hierarchy、meshlet、Surface、VSM、SSSR、XeGTAO、SCGI、temporal/post，以及图外 maintenance/environment 已接同一 scope seam；不创建第二 encoder/submit，也不拆 fused shader 虚构分项时间 |
+| `gpu/ResourceAccounting.ts` | 原物理资源账本迁入中立层，所有 src/test/validation import 同批迁移；旧路径没有 re-export。资源语义/覆盖补全仍归 Stage 4 |
+| `devtools/FrameQueries.ts`、`Statistics.ts` | 显式冷查询与 nearest-rank 离线统计；native duration sum 不冒称 elapsed GPU Frame；无 timing/未覆盖工作保持缺口 |
+| `debug/BenchmarkHarness.ts`、`BenchmarkRunController.ts` 等 | 控制 canonical capture，结束后离线汇总；保留环境/场景/比较政策，删除第二 measuredFrames/history 和旧标签归因 |
+| examples、validation、tools | 原 profile/history/通知入口全部改为新 Runtime/Store/Capture。`examples/shared/devtools-host.ts` 是显式 automation glue；`status()` 初始化前返回未就绪，不能意外终止等待 |
+
+本次实际删除：`FrameProfiler`、`debug/profiling/**`（账本迁出）、`GpuFramePhase`、`SurfacePhaseTiming`、`GpuTimingCost`、`GPUPerformanceTimer`、`GPUStatisticsHistory`、`addons/inspector/**`、`RendererDebugConfig`、旧 capability 声明/trace exporter、package/index/build 旧入口，以及已无消费者的 Tweakpane 依赖。没有 legacy bridge、alias 或运行时双写。
+
+`GpuFrameCounters.ts` 保留仍被正式 shader 使用的 848B v30 ABI。Stage 2 只接真实 VSM invalidated/dirty/selected/pending 四个 header；未选 VSM group 不选择这些 metric rows，也不创建 counter buffer/readback；选中但无 producer 执行明确 `not-applicable`。Geometry/Surface 深层 reducer 不在此阶段补假值。正式 Geometry/VT feedback ring、算法与工作控制保持原 owner。
+
+诊断实验从 `RendererConfig.diagnosticExperiment` 显式传入；普通 shader profile 为 G，VSM receiver 额外输出默认关闭。`dungeon-gpu-audit` 已退出活跃性能采集链，只保留独立 GPU 正确性 oracle 所需入口；固定旧 artifact 的离线报告仍是历史格式读取器，不能恢复 runtime history。Bistro cost-map 的独立 untimed entropy/kernel 断言保留，并改接实际 FirstPersonControls 与 canonical capture。
+
+### 8.2 验证、原失败与修复
+
+主要验证批次的生产源码 build identity：`fb21719a409d5325fc90d5a3490a37924f3e56298ef0b38e4c09966f2b90a2d2`（source SHA-256）。提交前格式整理后重新 `npm ci --ignore-scripts --no-audit --no-fund`、`build:test` 和完整 package build，最终 source SHA-256 为 `c30940b9ae67a95ae6e73c3f407cadfc0c5d7d7e6a1c0be95cbd9c420181324c`；对这一新鲜产物合并重跑下列十个 unit/contract 文件 **72/72 通过**，并重跑实际 Renderer `devtools-cutover` oracle 通过（`gpu-cutover-commit.json`）。其余 GPU / authored smoke 对应前一批次，不冒称已全部在新 hash 重跑。实际设备为 NVIDIA / Turing 硬件 adapter，Chrome 155.0.8059.86；没有据此推定具体 GPU 型号或其他设备资格。结果保留在忽略目录 `.local/devtools-stage2/`，不提交生成报告。
+
+| 实际检查 | 结果与边界 |
+|---|---|
+| `npm run build:test`、`npm run build`（OEngine） | 通过；包括主库 typecheck、Vite package 与 declaration build；旧 Inspector 产物入口已撤销 |
+| examples / validation `tsc -p tsconfig.json --noEmit` | 通过；机械迁移后的直接 TS 消费者接线成立 |
+| 修改的 `.mjs` 与文档检查 | 52 个脚本 `node --check` 通过；`docs-verify` 为 0 finding / 72 historical warnings，`git diff --check` 通过；历史 warnings 未冒称已修复 |
+| 六个定向 unit/contract 文件 | **59/59 通过**：Runtime/Store、timer ring、queue/upload 单位、FrameGraph executor、completion/admission、RenderWorld publication；没有跑全套无关测试 |
+| 四个直接事务合同文件 | **13/13 通过**：command completion、submission fence、renderer submission count、view frame transaction；过时的全 scene mock 由真实 Renderer oracle 替代 |
+| `gpu-oracle devtools-core` | 通过；真实 headers/timestamps、满 ring、u64、无 timestamp feature、device destruction/map failure、账本退役 |
+| `gpu-oracle devtools-cutover` | 通过；实际 Renderer 普通/empty、中止与同 renderer index 重试、提交后 observer throw、topology 复用、resize、command 尚未 finish 时 Capture 独立超时、晚到 map 不修改冻结 capture、Off/On 退役、**实际 Renderer 换 device 恢复并建立新 session** |
+| `gpu-oracle framegraph-lifecycle` | 通过；真实执行数值 `[1,1]`、alias/transient lifetime、node/scope 与 cache 关系；不代表完整 Surface 画质验收 |
+| `gpu-oracle frame-timing` | 通过；Off/native 两模式均完成八次依赖写入并精确 readback，无额外空 marker pass；只验证后端及真实 GPU 结果 |
+| Dungeon 完整 authored 离线 playground，1920×1080 | 新 Live 与四帧 Capture 跑通，四帧 complete，每帧 71 个 native GPU intervals，无页面异常；这是接线 smoke，不是正式 P50/P95 / overhead 资格 |
+| AO 完整 Dungeon / SCGI lab / sky module | AO Live 与共用 validation Capture helper 的两帧实际捕获通过；SCGI 能从唯一 Store 读到 complete native sample；sky 新 diagnostics 查询可运行。Hello HDR 小场景另做启动 smoke，不据此作材质画质结论 |
+| Bistro 宿主 API | 原完整 cooked 目录缺失返回404；现有旧 smoke 包 schema 不匹配。保留失败，以测试期网络路由将**现有完整 Dungeon cooked 包**作为外部输入，实际执行 Bistro 宿主 Live/四帧 Capture 全部 complete，无页面异常。此项仅验证宿主与控制/捕获接线，**不计 Bistro 原始场景通过**；没有改生产资产路径、缩场景冒称通过或运行时 cook |
+
+关键原失败保留而非覆盖：
+
+- 默认 profile 选择了未启用 VSM group 的 metric，真实 FrameGraph oracle 报 `Metric is outside profile groups`；已按选中 producer group 构造 metric rows，并使无 producer 的状态写入也只作用于真实 ticket。
+- 实际 Renderer oracle 暴露 `temporal_jitter.frame_index` 只有 setter，读取为 undefined；改为 TemporalFabric 实际使用的 `frameIndex` 与 history revision，重试身份仍由 attemptSerial 区分。
+- GPU core 最初的 fixture 将 timestamp+header 共享预算写为16B；明确改成该输入所需的32B，未放宽 production profile。
+- 旧表示测试依赖 regex/旧 phase，已迁真实 metadata；RenderWorld fixture 缺当前 `uploadImages` / `preparePipelines`，只补无纹理 fixture 的最小入口，原 PSO failure、atomic publication、abort/retire 断言保留。
+- `local-light-native` 扩展检查先被旧 fixture 缺显式 kernels 阻住，接入既有 pinned evaluation helper 后暴露原模式覆盖中的 `LocalLightWork target must be the complete aligned lookup segment`。保留两次失败；未改正式光照算法、缩输入或放宽断言。该旧 light-mode counterfactual 的范围/目标段修复属于对应光照验证 owner，**不宣称此 oracle 或光照性能资格已通过**。
+
+活跃完整 validation 宿主也实际尝试了协议启动，原失败保存在 `validation-host-original-failures.json`，修复宿主前置后重跑结果为 `validation-host-protocol-smoke.json`，均位于上述忽略目录：
+
+- `texture-compression-acceptance` 原挂载旧 schema1 包，已改挂载 examples 中现有的同源完整离线包；重跑在采集前仍报 `Complete image publication absent`。保留原完整发布断言，未按 VT 现状擅自放宽，未宣称 authored acceptance 通过。
+- `geometry-scale-acceptance` / `renderer-cpu-host` 显式接入既有 pinned image kernels；CPU measure 迁到真实 `_temporalSeed` owner。两宿主重跑均在 `Published 1 Products (not yet settled)` 超时，尚未进入 measurement，不计完整宿主采集通过。
+- 共用 `captureRendererFrames` 已在完整 Dungeon 的 AO 真实 Renderer 上独立执行并得到两帧 complete capture；上述前置失败与此 API 接线检查分开记录。完整场景发布/settlement 前置仍需对应资产/宿主 owner 排查，不能笼统当作 Stage 6 性能测试延期或声称已修复。
+- 旧 `renderer-submission-count` 中模拟全部 scene owners 的重复 fixture 已退休；同一 pre-submit failure / retry / frame count / identity 语义由实际 Renderer 的 `devtools-cutover` oracle 直接覆盖。保留局部 empty-frame、submit 前后失败、notification 与 admission 合同；未恢复旧 profiler 或增加 fake owner 来维持旧表示测试。
+
+共用采集 API 的真实输入检查不等于每个完整 authored acceptance 均已通过；完整 validation 宿主运行到新 measurement 路径这一验证项仍未闭合。生产 Hard Cutover 与核心生命周期结果独立成立，Stage 2 的本项验证缺口明确保留，不作无条件全验收声明。正式比较、全场景画质与对称成本仍归 Stage 6，不能由以上 smoke 推定。
+
+### 8.3 成本与关闭边界
+
+Stage 2 的成本卡为实现上界，**没有同条件 Off/Live/Capture 性能改善声明**：
+
+- Off：不创建 FrameStore/history、诊断 query/resolve/readback/counter 资源。native seam 只有显式调用与 WeakMap 查询；queue serial/生产 feedback 是独立生产责任。已有资源只在真正 fence/map settle 后退休。
+- Live/Capture：query pool 冷准备3槽，每槽384 native intervals、每interval两query；resolve+readback 已知 buffer 上界 `3 × 384 × (16+16) = 36,864 B`，query implementation footprint 不计为已知字节。采样帧 timestamp readback 上界6,144B；显式选 VSM 另加848B payload、一个848B源buffer与三槽848B readback。没有新 full-resolution scan/atomic shader；CPU scope/receipt/object 与查询/UI开销仍需 Stage 6 做实测。
+- Store：预协商 live/capture/frame/sample/directory 容量，按需分配；Capture 保留同一 Store handles，逻辑超时冻结不等于物理 GPU 资源可复用。JSON 保守字节上限可拒绝过大的 capture；宿主不得把 frame-slot 上限当作任意 sample/JSON 组合都可成立的承诺。
+- 本轮 actual Renderer oracle 验证 settled Off 的 profiler category GPU bytes 为0。该值只表示 DevTools 专属已知 allocations 被释放，不是物理 VRAM 为0，也不涵盖未登记资源。
+
+Hard Cutover 已生效：`Old system OFF / New system authoritative`。生产实现已切换不等于完整宿主验证已通过；上述 measurement 前置阻断使 Stage 2 仍保留验收缺口。Stage 3 未启动，Stage 4–6 的资源完整 coverage、域工作指标、controls/UI/trace/compare 与正式组合/overhead 资格没有提前完成。
+
 ## 9. Stage 3 — 工作量与解释能力
 
 **Goal**：能从真实 scope 走到真实工作量，特别是近距离 Surface、GPU-driven geometry 和 VSM；不能只展示 ms。
@@ -519,8 +588,8 @@ query markers/reducers引入的scope可分辨；UI/browser compositing不能忽�
 没有引入新依赖或移植新GPU算法；不得把Reference升级为adopted或性能证明。
 
 本轮文档交付检查：源码审计与全树调用闭包、A/B/C冲突分类、单一最终架构、早期HardCutover、逐阶段删除、真实场景/正确性/成本安排、docs验证与diff检查。
-本轮不运行完整build/GPU/实景benchmark：未改TypeScript/WGSL/运行时逻辑，新系统尚未实施，跑旧系统不能验证新设计。
+原设计审评轮次未运行完整build/GPU/实景benchmark：当时未改TypeScript/WGSL/运行时逻辑，不能用旧系统验证新设计。后续实施验证见第6–8节。
 2026-10-26实际文档检查：`node tools/docs-verify.mjs`及changed检查均为0 findings、71 historical warnings；两份新authority无warning，代码围栏闭合且无行尾空白。
 `git diff --check`通过；`vibe context OEngine/src/debug/FrameProfiler.ts`已返回本规范/执行计划这一对authority。
 这些结果仅验证文档结构/依赖/导航与差异格式，不验证新系统实现或性能。
-本轮结束停在此处；后续需用户授权实施，按已授权Stage连续闭合，不自动跨模块。
+原设计审评轮次止于文档；后续按用户授权已连续实施至Stage 2，当前停在Stage 3边界，不自动跨模块。

@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
@@ -144,7 +145,7 @@ export class AnalyticTemporalBaselinePass {
             { binding: 8, resource: { buffer: resources.get(data.parameters) as GPUBuffer } },
           ],
         });
-        const pass = command.beginComputePass({ label: "EEngine Analytic Temporal Baseline" });
+        const pass = beginNativeComputePass(command, 165, { label: "EEngine Analytic Temporal Baseline" });
         pass.setPipeline(this.pipeline);
         pass.setBindGroup(0, bind);
         pass.dispatchWorkgroups(Math.ceil(input.history.width / 8), Math.ceil(input.history.height / 8));

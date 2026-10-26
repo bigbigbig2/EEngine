@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 ﻿import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GeometryQueryInstanceSnapshot } from "../../gpu/GeometryQueryInstanceSnapshot.js";
 import type { ScgiFrameTransaction } from "./ScgiRuntime.js";
@@ -117,7 +118,7 @@ export class ScgiInvalidation {
         { binding: 5, resource: { buffer: settings, size: 48 } },
       ],
     });
-    const pass = command.beginComputePass({ label: "SCGI/old new bounds invalidation" });
+    const pass = beginNativeComputePass(command, 151, { label: "SCGI/old new bounds invalidation" });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(Math.ceil(this.capacity / 64));

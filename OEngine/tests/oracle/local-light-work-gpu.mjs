@@ -6,7 +6,6 @@ import { Scene } from "../../.test-dist/scene/Scene.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
 import { SpotLight } from "../../.test-dist/light/SpotLight.js";
 import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
-import { FrameProfiler } from "../../.test-dist/debug/FrameProfiler.js";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 
 const check = (condition, message) => {
@@ -15,7 +14,7 @@ const check = (condition, message) => {
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
 export async function runLocalLightWorkGpuOracle(device) {
-  const graphics = new GraphicsContext(device, new FrameProfiler({ enabled: false }));
+  const graphics = new GraphicsContext(device);
   const scene = new Scene();
   const lights = new GPULightCollection(graphics, scene.lights);
   await GPUDatabase.preparePipelines(graphics);
@@ -316,7 +315,7 @@ export async function runLocalLightWorkGpuOracle(device) {
     lights.destroy();
     visibility.destroy();
     depth.destroy();
-    graphics.profiler.destroy();
+
     graphics.destroy();
   }
 }

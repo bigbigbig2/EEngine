@@ -1,4 +1,5 @@
-import type { ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import {
   GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE,
@@ -304,7 +305,7 @@ export class NativeRasterWorkPartitions {
     if (this.destroyed || this.retiring || this.pipelines === null) {
       throw new Error("Native raster partitions are not ready");
     }
-    const pass = encoder.beginComputePass({ label: "Native raster/partitions" });
+    const pass = beginNativeComputePass(encoder, 187, { label: "Native raster/partitions" });
     pass.setBindGroup(0, recovery ? this.recoveryGroup : this.group);
     for (let stage = 0; stage < 4; stage++) {
       pass.setPipeline(this.pipelines[stage]!);

@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import {
   VSM_DIMENSIONS_WORD,
   VSM_CONTROL_WORD,
@@ -56,12 +57,6 @@ export interface VsmDemandFrame {
 }
 
 const CONSTANT_BYTES = VSM_PROJECTION_CONSTANT_BYTES;
-declare const __EENGINE_PERFORMANCE_DIAGNOSTICS__: boolean;
-const DEMAND_DIAGNOSTICS =
-  typeof __EENGINE_PERFORMANCE_DIAGNOSTICS__ !== "undefined" &&
-  __EENGINE_PERFORMANCE_DIAGNOSTICS__ &&
-  new URLSearchParams(globalThis.location.search).get("vsmDemandDiagnostics") === "1";
-
 export function vsmReceiverDispatch(width: number, height: number): readonly [number, number] {
   if (!Number.isSafeInteger(width) || width < 1 || !Number.isSafeInteger(height) || height < 1) {
     throw new RangeError("VSM receiver demand extent is invalid");
@@ -140,12 +135,12 @@ export class VsmReceiverDemandPass {
   private readonly bindGroups = new GpuBindGroupCache(8);
   private diagnosticWorkgroups: GPUBuffer | null = null;
 
-  constructor(private readonly device: GPUDevice) {
+  constructor(private readonly device: GPUDevice, private readonly demandDiagnostics=false) {
     this.constants = device.createBuffer({
       label: "VSM/receiver demand constants",
       size: CONSTANT_BYTES,
       usage:
-        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | (DEMAND_DIAGNOSTICS ? GPUBufferUsage.COPY_SRC : 0),
+        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | (this.demandDiagnostics ? GPUBufferUsage.COPY_SRC : 0),
     });
     this.layout = device.createBindGroupLayout({
       entries: [
@@ -157,7 +152,7 @@ export class VsmReceiverDemandPass {
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        ...(DEMAND_DIAGNOSTICS
+        ...(this.demandDiagnostics
           ? [{ binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" as const } }]
           : []),
       ],
@@ -167,7 +162,7 @@ export class VsmReceiverDemandPass {
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
       compute: {
         module: device.createShaderModule({
-          code: DEMAND_DIAGNOSTICS ? vsmReceiverDemandDiagnosticWgsl() : VSM_RECEIVER_DEMAND_WGSL,
+          code: this.demandDiagnostics ? vsmReceiverDemandDiagnosticWgsl() : VSM_RECEIVER_DEMAND_WGSL,
         }),
         entryPoint: "main",
       },
@@ -206,7 +201,7 @@ export class VsmReceiverDemandPass {
       throw new Error("VSM demand buffer is unavailable");
     }
     let diagnostic: ResourceId | undefined;
-    if (DEMAND_DIAGNOSTICS) {
+    if (this.demandDiagnostics) {
       const [groupsX, groupsY] = vsmReceiverDispatch(input.width, input.height);
       const size = 16 + groupsX * groupsY * 16;
       if (size > this.device.limits.maxStorageBufferBindingSize || size > this.device.limits.maxBufferSize) {
@@ -304,7 +299,7 @@ export class VsmReceiverDemandPass {
             : [{ binding: 7, resource: { buffer: resources.get(diagnostic) as GPUBuffer } }]),
         ],
       });
-      const pass = command.beginComputePass({ label: "VSM/receiver demand" });
+      const pass = beginNativeComputePass(command, 209, { label: "VSM/receiver demand" });
       pass.setPipeline(this.pipeline.requirePrepared());
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(...vsmReceiverDispatch(input.width, input.height));

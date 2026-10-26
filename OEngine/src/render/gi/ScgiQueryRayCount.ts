@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 
@@ -160,13 +161,13 @@ fn initialize(@builtin(global_invocation_id) id: vec3u) {
   }
 
   encode(command: ShadeGPUCommandContext): void {
-    const pass = command.gpu_encoder.beginComputePass({ label: "SCGI/validate GPU ray count" });
+    const pass = beginNativeComputePass(command.gpu_encoder, 158, { label: "SCGI/validate GPU ray count" });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.group);
     pass.dispatchWorkgroups(1);
     pass.end();
     command.copyBufferToBuffer(this.buffer, 0, this.indirect, 0, 48);
-    const initialize = command.beginComputePass({ label: "SCGI/initialize active query results" });
+    const initialize = beginNativeComputePass(command, 159, { label: "SCGI/initialize active query results" });
     initialize.setPipeline(this.initialize);
     initialize.setBindGroup(0, this.group);
     initialize.dispatchWorkgroupsIndirect(this.indirect, 16);

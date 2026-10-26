@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { FrameCoordinator } from "../../.test-dist/render/FrameCoordinator.js";
 
-function harness(profiled = false) {
+function harness() {
   const pending = [];
-  const coordinator = new FrameCoordinator({ profiler: { enabled: profiled } }, (_, label) => {
+  const coordinator = new FrameCoordinator({}, (_, label) => {
     let resolve, reject;
     const gpuDone = new Promise((yes, no) => {
       resolve = yes;
@@ -30,24 +30,19 @@ function harness(profiled = false) {
 }
 
 test("completion evidence observes the existing two-frame fence and separates failures", async () => {
-  const { coordinator, pending } = harness(true);
+  const { coordinator, pending } = harness();
   coordinator.submitFrame(coordinator.beginFrame(0, "frame"));
   coordinator.submitFrame(coordinator.beginFrame(1, "frame"));
   assert.equal(coordinator.canBeginFrame, false);
   assert.equal(coordinator.evidence().inFlight, 2);
-  assert.equal(coordinator.evidence().completionSamples.length, 0);
+  assert.equal("completionSamples" in coordinator.evidence(), false);
   pending[0].resolve();
   await Promise.resolve();
   assert.equal(coordinator.canBeginFrame, true);
   const evidence = coordinator.evidence();
   assert.equal(evidence.submittedCount, 2);
   assert.equal(evidence.completedCount, 1);
-  assert.equal(evidence.completionSamples[0].frameIndex, 0);
-  assert.equal(evidence.completionSamples[0].profiled, true);
-  assert.ok(evidence.completionSamples[0].elapsedMs >= 0);
-  assert.throws(() => {
-    evidence.completionSamples[0].frameIndex = 9;
-  }, TypeError);
+  assert.equal("completionSamples" in evidence, false);
   pending[1].reject(new Error("device lost"));
   await Promise.resolve();
   assert.equal(coordinator.evidence().inFlight, 0);
@@ -64,11 +59,11 @@ test("abort and destruction do not publish successful completion samples", async
   pending[1].resolve();
   await Promise.resolve();
   assert.equal(coordinator.evidence().inFlight, 0);
-  assert.equal(coordinator.evidence().completionSamples.length, 0);
+  assert.equal("completionSamples" in coordinator.evidence(), false);
   assert.equal(coordinator.canBeginFrame, false);
 });
 
-test("completion samples remain bounded without retaining frame commands", async () => {
+test("coordinator retains admission facts without a second diagnostic history", async () => {
   const { coordinator, pending } = harness();
   for (let frame = 0; frame < 650; frame++) {
     coordinator.submitFrame(coordinator.beginFrame(frame, "frame"));
@@ -77,9 +72,8 @@ test("completion samples remain bounded without retaining frame commands", async
   }
   const evidence = coordinator.evidence();
   assert.equal(evidence.completedCount, 650);
-  assert.equal(evidence.completionSamples.length, 600);
-  assert.equal(evidence.completionSamples[0].frameIndex, 50);
-  assert.equal(evidence.completionSamples.at(-1).profiled, false);
+  assert.equal(evidence.inFlight, 0);
+  assert.equal("completionSamples" in evidence, false);
 });
 
 test("bounded two/three policy retains pending frames and rejects unbounded admission", async () => {
@@ -102,13 +96,8 @@ test("bounded two/three policy retains pending frames and rejects unbounded admi
   assert.equal(coordinator.canBeginFrame, true);
   const evidence = coordinator.evidence();
   assert.equal(evidence.peakInFlight, 3);
-  assert.equal(evidence.submissionSamples.length, 3);
-  assert.throws(() => {
-    evidence.submissionSamples[0].inFlight = 99;
-  }, TypeError);
-  assert.throws(() => evidence.submissionSamples.push({}), TypeError);
-  assert.ok(evidence.submissionSamples[1].intervalMs >= 0);
-  assert.ok(evidence.completionSamples[0].observedAtMs >= evidence.submissionSamples[0].submittedAtMs);
+  assert.equal("submissionSamples" in evidence, false);
+  assert.equal("completionSamples" in evidence, false);
   pending[2].resolve();
   coordinator.destroy();
 });

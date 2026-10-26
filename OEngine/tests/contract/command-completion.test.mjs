@@ -22,7 +22,6 @@ function fixture() {
   };
   const graphics = {
     device,
-    profiler: { enabled: false, attachGpuTimingContext() {} },
     buffer_allocator_main: {},
     buffer_allocator_staging: {}
   };

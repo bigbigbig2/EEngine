@@ -1,6 +1,7 @@
+import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
-import type { ResourceAccounting, ResourceHandle } from "../../../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../../../gpu/ResourceAccounting.js";
 import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
 import type { ShadeGPUCommandContext } from "../../../framegraph/ShadeGPUCommandContext.js";
@@ -486,7 +487,7 @@ export class Fsr3UpscalerRuntime {
           { binding: 3, resource: { buffer: valid } },
         ],
       });
-      const pass = command.beginComputePass({ label: "FSR3/GPU pre-exposure ratio" });
+      const pass = beginNativeComputePass(command, 181, { label: "FSR3/GPU pre-exposure ratio" });
       pass.setPipeline(this.ratioPipeline.requirePrepared());
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(1);

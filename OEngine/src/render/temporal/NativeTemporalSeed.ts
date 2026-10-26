@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -7,7 +8,7 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { packNativeTemporalSeedView, NATIVE_TEMPORAL_ALLOCATION_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL } from "../../shaders/native_temporal_seed.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
-import type { ResourceAccounting, ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
 export interface NativeTemporalSeedCamera {
   readonly view: ArrayLike<number>;
@@ -386,7 +387,7 @@ export class NativeTemporalSeed {
           { binding: 4, resource: resolveTextureView(resources.get(output)) },
         ],
       });
-      const compute = encoder.beginComputePass({ label: "Temporal/Seed classification" });
+      const compute = beginNativeComputePass(encoder, 196, { label: "Temporal/Seed classification" });
       compute.setPipeline(this.pipeline.requirePrepared());
       compute.setBindGroup(0, group);
       compute.dispatchWorkgroups(Math.ceil(this.pending!.width / 8), Math.ceil(this.pending!.height / 8));

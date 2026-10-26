@@ -23,7 +23,7 @@ const repetitions = Number(option("repetitions", "3"));
 const timeoutMs = Number(option("timeout", "180000"));
 await mkdir(out, { recursive: true });
 const sourcePaths = execFileSync("git", [
-  "ls-files", "OEngine/src", "examples/integrated/14-integrated", "examples/vite.config.ts",
+  "ls-files", "OEngine/src", "examples/integrated", "examples/vite.config.ts",
 ], { cwd: root, encoding: "utf8" }).trim().split(/\r?\n/).sort();
 sourcePaths.push("validation/tools/run-geometry-startup.mjs");
 const sourceHash = createHash("sha256");
@@ -49,50 +49,13 @@ if (!args.includes("--skip-build")) {
   await build({
     ...loaded.config,
     configFile: false,
-    plugins: [...loaded.config.plugins, {
-      name: "grs-startup-observation",
-      enforce: "pre",
-      transform(code, id) {
-        if (!Object.values(names).some(name => id.replaceAll("\\", "/").endsWith(`/${name}/main.ts`))) {
-          return;
-        }
-        const anchor = "renderer.profiler.configure({ enabled: false });";
-        if (!code.includes(anchor)) throw new Error(`Missing preparation anchor: ${id}`);
-        const setup = `${anchor}
-          renderer.fsr3_enabled = true;
-          renderer.temporal_jitter_enabled = true;
-          renderer.internal_resolution_scale = 1;
-          renderer.setAmbientOcclusionSettings({enabled:true});
-          renderer.setScreenSpaceReflectionsSettings({enabled:true, quality:"balanced"});
-          window.__grs = {
-            report() { return {...report(), workerPreparation: grsAssetPreparation().evidence()}; },
-            release,
-            capture() {
-              renderer.profiler.configure({enabled:true,gpuTimingMode:"full",
-                gpuSampleInterval:1,historyCapacity:256,warmupFrames:0});
-              renderer.profiler.clear();
-            },
-            history() { return renderer.profiler.history; },
-            closeView() {
-              const c=framing.center, r=framing.radius;
-              camera.transform.position.set(c[0]+r*.08,c[1]+r*.08,c[2]+r*.22);
-              camera.transform.lookAt({x:c[0],y:c[1],z:c[2]});
-              controls?.target?.set(c[0],c[1],c[2]);
-              camera.update();
-            }
-          };`;
-        const observationImport = `import { cookedAssetPreparation as grsAssetPreparation } from
-          "../../../../OEngine/src/assets/codec/CookedAssetPreparation.ts";\n`;
-        return { code: observationImport + code.replace(anchor, setup), map: null };
-      },
-    }],
     build: {
       outDir: dist,
       emptyOutDir: true,
       sourcemap: false,
       rollupOptions: {
         input: Object.values(names).map(name =>
-          resolve(root, `examples/integrated/14-integrated/${name}/index.html`)),
+          resolve(root, `examples/integrated/${name}/index.html`)),
       },
     },
   });
@@ -209,15 +172,17 @@ try {
         const filename = resolve(out, `${scene}-${repetition}-${cache}.json`);
         const save = () => writeFile(filename, JSON.stringify(row, null, 2));
         try {
-          const query = scene === "dungeon" ? "?cookedBase=/assets/local-dungeon/cooked/" : "";
+          const query = "?devtools=1";
           await page.goto(`${origin}/integrated/${names[scene]}/index.html${query}`,
             { waitUntil: "domcontentloaded", timeout: 60000 });
+          await page.waitForFunction(()=>window.rendererDevTools?.status().frame>0,null,{timeout:timeoutMs});
+          await page.evaluate(()=>window.rendererDevTools.setEffects({ao:true,sssr:true,temporal:true,renderScale:1}));
           const until = Date.now() + timeoutMs;
           let closeView = false;
           while (Date.now() < until) {
             await page.waitForTimeout(2000);
             const value = await page.evaluate(() => ({
-              now: performance.now(), report: window.__grs?.report(),
+              now: performance.now(), report: window.rendererDevTools?.report(),
               errors: window.__grsGpuErrors,
             }));
             row.samples.push(value);
@@ -226,7 +191,7 @@ try {
             }
             if (!closeView && value.report?.load?.rendererInitialization?.firstCompletedAtMs != null) {
               row.firstCompleted = value;
-              await page.evaluate(() => window.__grs.closeView());
+              await page.evaluate(() => window.rendererDevTools.closeView());
               closeView = true;
             } else if (closeView && value.report?.load?.refinement?.phase === "view-settled") {
               row.settled = value;
@@ -241,13 +206,15 @@ try {
           }
           if (!row.settled) throw new Error("Full target view did not settle before timeout");
           await page.waitForTimeout(2500);
-          row.normal = await page.evaluate(() => window.__grs.report());
-          await page.evaluate(() => window.__grs.capture());
-          await page.waitForTimeout(4500);
+          row.normal = await page.evaluate(() => window.rendererDevTools.report());
+          await page.evaluate(() => window.rendererDevTools.beginCapture({frames:32}));
+          await page.waitForFunction(()=>['finalized','partial'].includes(window.rendererDevTools.status().capture?.state),null,{timeout:timeoutMs});
           row.steady = await page.evaluate(() => ({
-            report: window.__grs.report(), frames: window.__grs.history(),
+            report: window.rendererDevTools.report(), capture: window.rendererDevTools.capture(),
             longtasks: window.__grsEvents, gpuErrors: window.__grsGpuErrors,
           }));
+          if(row.steady.capture.capture.state!=="finalized"||row.steady.capture.frames.length!==32){throw new Error("Incomplete canonical startup capture");}
+          await page.evaluate(()=>window.rendererDevTools.releaseCapture());
           const state = row.steady.report.renderState;
           if (state.temporal?.temporalPolicy !== "native" || !state.jitter ||
               !state.gtao || !state.ssr?.enabled || !state.vsm ||
@@ -257,8 +224,8 @@ try {
             throw new Error("Actual production configuration differs from GRS full-scene profile");
           }
           await page.screenshot({ path: resolve(out, `${scene}-${repetition}-${cache}.png`) });
-          await page.evaluate(() => window.__grs.release());
-          row.release = await page.evaluate(() => window.__grs.report().teardown);
+          await page.evaluate(() => window.rendererDevTools.release());
+          row.release = await page.evaluate(() => window.rendererDevTools.report().teardown);
           if (!row.release?.textureOwnerZero || row.release?.geometry?.totalBytes !== 0) {
             throw new Error("Scene owners did not reach zero after release");
           }
@@ -266,8 +233,8 @@ try {
           row.passed = true;
         } catch (error) {
           row.error = String(error.stack ?? error);
-          row.last = await page.evaluate(() => window.__grs?.report()).catch(() => null);
-          await page.evaluate(() => window.__grs?.release()).catch(e => row.errors.push(String(e)));
+          row.last = await page.evaluate(() => window.rendererDevTools?.report()).catch(() => null);
+          await page.evaluate(() => window.rendererDevTools?.release()).catch(e => row.errors.push(String(e)));
         } finally {
           row.longtasks = await page.evaluate(() => window.__grsEvents).catch(() => null);
           await save();

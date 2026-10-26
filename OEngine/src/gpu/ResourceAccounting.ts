@@ -300,7 +300,7 @@ function block(width: number, height: number, bytes: number): TextureBlockInfo {
   return Object.freeze({ width, height, bytes, compressed: true });
 }
 
-function textureBlockInfo(format: string): TextureBlockInfo | undefined {
+export function textureBlockInfo(format: string): TextureBlockInfo | undefined {
   const bytes = FORMAT_BYTES[format];
   if (bytes !== undefined) return { width: 1, height: 1, bytes };
   const compressed = COMPRESSED_FORMAT_BLOCKS[format];

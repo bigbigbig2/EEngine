@@ -5,7 +5,7 @@ globalThis.GPUBufferUsage = { UNIFORM: 64, STORAGE: 128, INDIRECT: 256, COPY_SRC
 import { FrameGeometryVertices } from "../../.test-dist/render/FrameGeometryVertices.js";
 import { FrameGeometryArena } from "../../.test-dist/render/FrameGeometryArena.js";
 import { TemporalOcclusionWork } from "../../.test-dist/render/TemporalOcclusionWork.js";
-import { ResourceAccounting } from "../../.test-dist/debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 function fixture(filtered = true) {
   const accounting = new ResourceAccounting(),
     buffers = [],

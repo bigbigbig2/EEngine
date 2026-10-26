@@ -1,3 +1,6 @@
+import { prepareCommandDiagnostics, attachDiagnosticAttempt, settleDiagnosticAttempt } from "./diagnostic-fixture.mjs";
+import { nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
+import { beginNativeComputePass } from "../../.test-dist/devtools/NativeScopes.js";
 import {
   FrameGraph,
   FrameGraphBindingLayout,
@@ -7,28 +10,20 @@ import {
 import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
-import { FrameProfiler } from "../../.test-dist/debug/FrameProfiler.js";
-import { ResourceAccounting } from "../../.test-dist/debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 const check = (condition, message) => {
   if (!condition) throw new Error(message);
 };
 export async function runFrameGraphLifecycleGpuOracle(device) {
-  const ledger = new ResourceAccounting(),
-    profiler = new FrameProfiler({
-      enabled: true,
-      gpuTimingMode: "full",
-      gpuSampleInterval: 1,
-      gpuTimestampAvailable: true,
-    });
-  profiler.attachResourceAccounting(ledger);
-  profiler.attachGpuDevice(device);
+  const ledger=new ResourceAccounting();
   const graphics = {
     device,
-    profiler,
+    resource_accounting:ledger,
     buffer_allocator_main: new GPUBufferAllocator(device, ledger),
     buffer_allocator_staging: { release() {} },
     allocator_textures: new GPUTextureAllocator(device, ledger),
   };
+  const runtime=prepareCommandDiagnostics(graphics);
   const output = device.createBuffer({ size: 8, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
   const pipeline = device.createComputePipeline({
     layout: "auto",
@@ -46,7 +41,7 @@ export async function runFrameGraphLifecycleGpuOracle(device) {
     const graph = new FrameGraph("A1 real lifetimes");
     let first, second;
     function increment(command, buffer, label) {
-      const pass = command.beginComputePass({ label });
+      const pass = beginNativeComputePass(command,1,{ label });
       pass.setPipeline(pipeline);
       pass.setBindGroup(
         0,
@@ -88,8 +83,8 @@ export async function runFrameGraphLifecycleGpuOracle(device) {
     );
     readB.read(second);
     readB.make_side_effect();
-    profiler.beginFrame(1);
     const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const receipt=attachDiagnosticAttempt(command,runtime,1);
     command.encodeGraph(graph);
     check(made[0] === made[1], "nonoverlap transient scopes must alias one physical buffer");
     check(
@@ -97,24 +92,16 @@ export async function runFrameGraphLifecycleGpuOracle(device) {
       "encoded buffer must remain pending before submission",
     );
     command.finish();
-    profiler.endFrame();
+    const frame=await settleDiagnosticAttempt(command,runtime,receipt);
     await command.gpuDone;
     await output.mapAsync(GPUMapMode.READ);
     const values = Array.from(new Uint32Array(output.getMappedRange()));
     output.unmap();
     check(values[0] === 1 && values[1] === 1, `clear/producer/copy consumer mismatch: ${values}`);
-    for (let i = 0; i < 100 && profiler.latest.gpu.pending; i++)
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    const frame = profiler.latest;
-    check(!frame.gpu.pending, "timer readback must finish");
-    check(frame.gpu.cost.commandSpanMs !== null, "production context did not publish same-command span");
-    check(frame.counters["gpu.commands.copyBytes"] === 8, "copy bytes must be actual consumer ranges");
-    check(
-      frame.counters["gpu.commands.clearBytes"] === 4,
-      "new WebGPU buffer zero init needs no clear; aliased allocation must clear exactly four bytes",
-    );
-    check(frame.counters["gpu.timing.queries"] > 0, "production profiler must record query tax");
-
+    const scopes=nativeScopeSummary(runtime,frame);
+    check(scopes.complete&&scopes.count===2,"Actual native query pairs did not settle");
+    check(frame.metrics.find(metric=>metric.metricId==="command.bufferCopyBytes").value===8,"Wrong consumer copy range");
+    check(frame.metrics.find(metric=>metric.metricId==="command.bufferClearBytes").value===4,"Alias clear range changed");
     // A graph built at one extent is reused after another extent and returning.
     const cache = new Map();
     const physical = [];
@@ -142,11 +129,11 @@ export async function runFrameGraphLifecycleGpuOracle(device) {
         compiled = g.compile();
         cache.set(width, compiled);
       }
-      profiler.beginFrame(index);
+
       const ctx = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
       ctx.encodeCompiledGraph(compiled, {});
       ctx.finish();
-      profiler.endFrame();
+
       await ctx.gpuDone;
     }
     check(physical[0] !== physical[2], "returned recipe must not pin the retired first extent");
@@ -196,9 +183,9 @@ export async function runFrameGraphLifecycleGpuOracle(device) {
       values,
       physicalTransientAllocations: new Set(made).size,
       cachedResizePhysicalIdentities: new Set(physical).size,
-      cpuEncodeMs: frame.cpuMs["graph-execute"],
-      timingCost: frame.gpu.cost,
-      timingTax: frame.counters,
+      cpuEncodeMs: frame.timings.find(timing=>timing.scopeId===14)?.durationMs,
+      nativeScopes: scopes,
+      samples: frame.metrics,
       scope:
         "real compiled executor/command owner/resource lifetime; not full Surface or historical performance acceptance",
     };
@@ -207,7 +194,7 @@ export async function runFrameGraphLifecycleGpuOracle(device) {
     scratchBuffers.splice(0).forEach((buffer) => buffer.destroy());
     graphics.buffer_allocator_main.destroy();
     graphics.allocator_textures.destroy();
-    profiler.destroy();
+    graphics.instrumentation.destroy();
     output.destroy();
   }
 }

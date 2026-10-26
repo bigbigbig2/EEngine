@@ -3,7 +3,6 @@ import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUComm
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
-import { FrameProfiler } from "../../.test-dist/debug/FrameProfiler.js";
 import {
   planFinalPixelLightingDirectory,
   FINAL_PIXEL_SOLAR_SAMPLING_WGSL,
@@ -21,7 +20,7 @@ const check = (condition, message) => {
 export async function runFinalPixelSolarGpuOracle(device) {
   const graphics = {
     device,
-    profiler: new FrameProfiler({ enabled: false }),
+
     buffer_allocator_main: new GPUBufferAllocator(device),
     buffer_allocator_staging: new GPUStagingBufferAllocator(device),
     allocator_textures: new GPUTextureAllocator(device),

@@ -1,3 +1,5 @@
+import { beginRendererCapture, finishRendererCapture, ORACLE_DEVTOOLS_BUDGET } from "./diagnostic-fixture.mjs";
+import { nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
 import { GeometryProductBytePool } from "../../.test-dist/gpu/GeometryProductBytePool.js";
 import { selectGeometryProductResidencyProfileV1 } from "../../.test-dist/gpu/GeometryProductResidencyProfile.js";
@@ -1922,52 +1924,27 @@ export async function runNativeSurfaceProductionGpuOracle(
       filterReadback.unmap();
     }
     // Small diagnostic cost sample, not the large-scene acceptance matrix.
-    renderer.profiler.setMode("record");
-    renderer.profiler.configure({
-      enabled: true,
-      gpuSampleInterval: 1,
-      gpuTimingMode: "full",
-      historyCapacity: 128
-    });
-    const timingBegin = renderer.frame_count;
-    for (let i = 0; i < 16; i++) await tick();
-    for (let wait = 0; wait < 100; wait++) {
-      const ready = renderer.profiler.history.filter(
-        (p) =>
-          p.frameIndex >= timingBegin && p.frameIndex < timingBegin + 16 && p.gpu.sampled && !p.gpu.pending
-      );
-      if (ready.length === 16) break;
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    const timingProfiles = renderer.profiler.history.filter(
-      (p) => p.frameIndex >= timingBegin && p.frameIndex < timingBegin + 16 && p.gpu.sampled && !p.gpu.pending
-    );
-    check(
-      timingProfiles.length === 16 &&
-        timingProfiles.every((p) => !p.counters["gpu.timing.truncated"] && p.submits.count === 1),
-      "Missing complete single-submit diagnostic timestamps"
-    );
-    check(
-      timingProfiles.every((profile) => profile.gpu.cost.surfaceEvaluationMs !== null),
-      "Current production winner shading was not attributed to Surface evaluation"
-    );
-    check(
-      timingProfiles.every((profile) => profile.graph.cacheHits === 1 && profile.graph.cacheMisses === 0),
-      "Stable production FrameGraph was rebuilt after Lighting cutover"
-    );
+    beginRendererCapture(renderer,16);
+    for(let i=0;i<16;i++){await tick();}
+    const timingCapture=await finishRendererCapture(renderer),timingProfiles=timingCapture.frames;
+    check(timingProfiles.length===16&&timingProfiles.every(frame=>frame.outcome==="submitted"&&nativeScopeSummary(renderer.devtools,frame).complete),"Incomplete native diagnostic timestamps");
+    check(timingProfiles.every(frame=>nativeScopeSummary(renderer.devtools,frame).stageScopeSumMs.surface!==undefined),"Native Surface physical scope association missing");
+    check(timingProfiles.every(frame=>frame.metrics.find(metric=>metric.metricId==="framegraph.cacheHit")?.value===1&&frame.metrics.find(metric=>metric.metricId==="framegraph.cacheMiss")?.value===0),"Stable production FrameGraph rebuilt");
+    const scopeById=new Map(timingCapture.catalogs.scopes.map(scope=>[scope.id,scope]));
+    const nativeTimings=frame=>frame.timings.filter(timing=>scopeById.get(timing.scopeId).domain==="gpu");
     const localEpochOwner = renderer._localLightWork;
     check(localEpochOwner.allocatedBytes > 0, "Production Lighting owner has no frame products");
     const passLabels = [
       ...new Set(
-        timingProfiles.flatMap((p) => p.gpu.segments.filter((s) => s.scope === "pass").map((s) => s.label))
+        timingProfiles.flatMap(frame=>nativeTimings(frame).map(timing=>scopeById.get(timing.scopeId).name))
       )
     ];
     const diagnosticPassMs = Object.fromEntries(
       passLabels.map((label) => {
         const values = timingProfiles
           .map((p) =>
-            p.gpu.segments
-              .filter((s) => s.scope === "pass" && s.label === label)
+            nativeTimings(p)
+              .filter(timing=>scopeById.get(timing.scopeId).name===label)
               .reduce((sum, s) => sum + s.durationMs, 0)
           )
           .sort((a, b) => a - b);

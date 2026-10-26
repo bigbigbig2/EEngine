@@ -80,8 +80,17 @@ export type {
 } from "./assets/Brick4LightMapPackage.js";
 export type { Brick4LightMapEvidence } from "./gpu/Brick4LightMap.js";
 export { ImageTextureSource } from "./assets/ImageTextureSource.js";
-export { readImageTextureDirectory, writeImageTextureDirectory, validateImageTextureDirectory } from "./assets/ImageTextureProduct.js";
-export type { ImageTextureDirectory, ImageTexturePlane, ImageTextureItem, ImageTextureSemantic } from "./assets/ImageTextureProduct.js";
+export {
+  readImageTextureDirectory,
+  writeImageTextureDirectory,
+  validateImageTextureDirectory
+} from "./assets/ImageTextureProduct.js";
+export type {
+  ImageTextureDirectory,
+  ImageTexturePlane,
+  ImageTextureItem,
+  ImageTextureSemantic
+} from "./assets/ImageTextureProduct.js";
 export type { ImageKernelSource } from "./gpu/ImageTextureTranscoder.js";
 export { RuntimeAssetResidencyState } from "./assets/RuntimeAssetResidency.js";
 export {
@@ -410,11 +419,10 @@ export type { RendererConfig } from "./render/RendererConfig.js";
 export {
   AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   resolveAmbientOcclusionSettings,
-  type AmbientOcclusionSettings,
+  type AmbientOcclusionSettings
 } from "./render/ao/AmbientOcclusionSettings.js";
 export { DEFAULT_EXPOSURE_SETTINGS } from "./render/temporal/ExposureSettings.js";
 export type { ExposureSettings, ExposureDiagnostics } from "./render/temporal/ExposureSettings.js";
-export type { RendererDebugConfig, ResolvedRendererDebugConfig } from "./addons/debug/RendererDebugConfig.js";
 export { createRenderFrameContract } from "./render/RenderFrameContract.js";
 export type { RenderFrameContract } from "./render/RenderFrameContract.js";
 export {
@@ -510,28 +518,12 @@ export type {
   BenchmarkRunEnvironmentInput,
   BenchmarkWebGpuEnvironmentInput
 } from "./debug/EnvironmentManifest.js";
-export { FrameProfiler } from "./debug/FrameProfiler.js";
+
 export {
   validateBenchmarkEvidence,
   validateIndependentBenchmarkRunGroup
 } from "./debug/BenchmarkEvidenceGate.js";
-export {
-  BENCHMARK_CAPABILITY_EVIDENCE_SCHEMA_VERSION,
-  BENCHMARK_FEATURE_SET_EVIDENCE,
-  BENCHMARK_GPU_COUNTER_EVIDENCE,
-  createBenchmarkCapabilityEvidence
-} from "./debug/BenchmarkCapabilityEvidence.js";
-export type {
-  BenchmarkCapabilityEvidence,
-  BenchmarkFeatureSetName,
-  CapabilityEvidenceStatus,
-  CounterEvidenceDeclaration,
-  FeatureSetEvidenceDeclaration,
-  SupportedCounterEvidence,
-  SupportedFeatureSetEvidence,
-  UnsupportedCounterEvidence,
-  UnsupportedFeatureSetEvidence
-} from "./debug/BenchmarkCapabilityEvidence.js";
+
 export type {
   BenchmarkCapabilityBlocker,
   BenchmarkEvidenceIssue,
@@ -540,8 +532,7 @@ export type {
   BenchmarkRunIdentityEvidence,
   IndependentBenchmarkRunGroupReport
 } from "./debug/BenchmarkEvidenceGate.js";
-export { GPU_FRAME_PHASES, classifyGpuFramePhase } from "./debug/GpuFramePhase.js";
-export type { GpuFramePhase } from "./debug/GpuFramePhase.js";
+
 export {
   RENDER_DEBUG_VIEW_OPTIONS,
   RenderDebugView,
@@ -552,48 +543,8 @@ export type {
   RenderDebugViewStatus,
   RenderDebugView as RenderDebugViewName
 } from "./debug/RenderDebugView.js";
-export type {
-  FrameCountEvidence,
-  FrameGpuEvidence,
-  FrameGpuCounterEvidence,
-  FrameGpuPassType,
-  FrameGpuSegment,
-  FrameGpuTimingInput,
-  FrameGraphEvidence,
-  FrameProfileListener,
-  FrameProfileSnapshot,
-  FrameProfilerOptions,
-  FrameProfilerMode,
-  FrameProfilerDiagnostics,
-  FrameReadbackEvidence,
-  FrameUploadEvidence
-} from "./debug/FrameProfiler.js";
-export {
-  MetricRegistry,
-  DEFAULT_METRIC_DESCRIPTORS,
-  summarizeProfileSeries
-} from "./debug/profiling/MetricRegistry.js";
-export { summarizeMetricCoverage } from "./debug/profiling/ProfileStatistics.js";
-export type { ProfileCoverageSummary, ProfileSeriesSummary } from "./debug/profiling/ProfileStatistics.js";
-export type {
-  MetricDescriptor,
-  MetricSample,
-  MetricSampleAvailability,
-  MetricSource,
-  MetricUnit,
-  MetricMeasurement,
-  MetricCost,
-  MetricScope,
-  MetricAggregation
-} from "./debug/profiling/Metric.js";
-export { ProfileHistory } from "./debug/profiling/ProfileHistory.js";
-export type { ProfileFrame, ProfileFramePatch } from "./debug/profiling/ProfileFrame.js";
-export type { ProfileSpan, ProfileClockDomain } from "./debug/profiling/ProfileSpan.js";
-export {
-  ResourceAccounting,
-  estimateBufferBytes,
-  estimateTextureBytes
-} from "./debug/profiling/ResourceAccounting.js";
+
+export { ResourceAccounting, estimateBufferBytes, estimateTextureBytes } from "./gpu/ResourceAccounting.js";
 export type {
   AccountedResourceCategory,
   AccountedResourceKind,
@@ -601,7 +552,7 @@ export type {
   ResourceAccountedInput,
   ResourceAccountingSnapshot,
   ResourceHandle
-} from "./debug/profiling/ResourceAccounting.js";
+} from "./gpu/ResourceAccounting.js";
 export {
   GPU_COUNTER_BYTE_SIZE,
   GPU_COUNTER_FIELDS,
@@ -609,7 +560,11 @@ export {
   decodeGpuCounterValues
 } from "./debug/GpuFrameCounters.js";
 export type { GpuCounterFieldName, GpuCounterValues } from "./debug/GpuFrameCounters.js";
-export { BenchmarkHarness, serializeBenchmarkResult, summarizeSeries } from "./debug/BenchmarkHarness.js";
+export {
+  summarizeBenchmarkCapture,
+  serializeBenchmarkResult,
+  summarizeSeries
+} from "./debug/BenchmarkHarness.js";
 export { compareBenchmarkResults } from "./debug/BenchmarkComparison.js";
 export type {
   BenchmarkCaseManifest,
@@ -622,12 +577,7 @@ export type {
   BenchmarkDeltaStatus,
   BenchmarkMetricDelta
 } from "./debug/BenchmarkComparison.js";
-export {
-  SURFACE_TIMING_PHASES,
-  classifySurfaceTimingPhase,
-  surfaceTimingTotalsForFrame
-} from "./debug/SurfacePhaseTiming.js";
-export type { SurfaceTimingPhase, SurfaceTimingSegment } from "./debug/SurfacePhaseTiming.js";
+
 export { BenchmarkRunController } from "./debug/BenchmarkRunController.js";
 export type {
   BenchmarkRunOptions,
@@ -670,6 +620,10 @@ export {
   FrameIdentity,
   MetricCatalog,
   DevToolsRuntime,
+  readDevToolsFrames,
+  nativeScopeSummary,
+  prepareRendererProfile,
+  DEFAULT_RENDERER_DEVTOOLS_BUDGET,
   GpuTimingRuntime,
   GpuTimingFrame,
   GpuMetricReadback,
@@ -677,7 +631,7 @@ export {
   CAPTURE_SCHEMA_VERSION,
   parseCaptureJson,
   validateCaptureDocument,
-  storeAllocationBytes,
+  storeAllocationBytes
 } from "./devtools/index.js";
 export type {
   FrameContext,
@@ -685,7 +639,7 @@ export type {
   FrameKey,
   IssuedSubmission,
   InstrumentationProfile,
-  MetricDescriptor as DevToolsMetricDescriptor,
+  MetricDescriptor,
   MetricSelection,
   PreparedProfile,
   SampleStatus,
@@ -717,5 +671,7 @@ export type {
   RuntimeFrame,
   GpuNativeScope,
   GpuMetricField,
-  GpuMetricReadbackOptions,
+  GpuMetricReadbackOptions
 } from "./devtools/index.js";
+
+export { summarizeMetricCoverage } from "./devtools/Statistics.js";

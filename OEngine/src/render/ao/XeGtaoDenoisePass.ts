@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -154,7 +155,7 @@ export class XeGtaoDenoisePass {
               { binding: 4, resource: this.pointClamp }
             ]
           });
-          const pass = (context.encoder as ShadeGPUCommandContext).beginComputePass({
+          const pass = beginNativeComputePass((context.encoder as ShadeGPUCommandContext), 131, {
             label: `XeGTAO/denoise ${index + 1}`
           });
           pass.setPipeline(pipeline.requirePrepared());
@@ -186,7 +187,7 @@ export class XeGtaoDenoisePass {
           { binding: 2, resource: { buffer: resources.get(packed) as GPUBuffer } }
         ]
       });
-      const pass = (context.encoder as ShadeGPUCommandContext).beginComputePass({
+      const pass = beginNativeComputePass((context.encoder as ShadeGPUCommandContext), 132, {
         label: "XeGTAO/pack indirect visibility"
       });
       pass.setPipeline(this.packPipeline.requirePrepared());

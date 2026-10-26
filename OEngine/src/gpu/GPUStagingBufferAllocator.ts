@@ -1,7 +1,7 @@
 import type {
   ResourceAccounting,
   ResourceHandle as AccountingResourceHandle,
-} from "../debug/profiling/ResourceAccounting.js";
+} from "./ResourceAccounting.js";
 
 /**
  * GPUStagingBufferAllocator：负责 GPU 资源、数据上传或 GPU 驱动渲染基础设施。

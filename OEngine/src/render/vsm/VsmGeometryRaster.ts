@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type {
   CachedComputePipelineDescriptor,
@@ -14,7 +15,7 @@ import {
   vsmAttributeLayout,
   vsmPreparedRasterShader
 } from "../../shaders/vsm_prepared_raster.js";
-import type { ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
 const storage = (binding: number, type: GPUBufferBindingType): GPUBindGroupLayoutEntry => ({
   binding,
@@ -453,7 +454,7 @@ export class VsmGeometryRaster {
     command.clearBuffer(this.input.status);
     command.copyBufferToBuffer(camera, 128, this.coverageView, 0, 64);
     command.copyBufferToBuffer(camera, 240, this.coverageView, 64, 12);
-    let computePass = command.beginComputePass({ label: "VSM/source and triangle/page scheduling" });
+    let computePass = beginNativeComputePass(command, 205, { label: "VSM/source and triangle/page scheduling" });
     const dispatch = (entry: string, chunk: number, indirectOffset?: number) => {
       const pass = computePass;
       pass.setPipeline(this.compute.get(entry)!);
@@ -481,7 +482,7 @@ export class VsmGeometryRaster {
     clear(clearPass, this.indirect);
     clearPass.end();
     for (let chunk = 0; chunk < this.plan.chunkCount; chunk++) {
-      computePass = command.beginComputePass({ label: "VSM/source and triangle/page scheduling" });
+      computePass = beginNativeComputePass(command, 206, { label: "VSM/source and triangle/page scheduling" });
       if (chunk !== 0) {
         dispatch("finish_chunk", chunk - 1);
       }
@@ -500,7 +501,7 @@ export class VsmGeometryRaster {
       });
       pass.end();
     }
-    computePass = command.beginComputePass({ label: "VSM/finish source chunks" });
+    computePass = beginNativeComputePass(command, 207, { label: "VSM/finish source chunks" });
     dispatch("finish_chunk", this.plan.chunkCount - 1);
     computePass.end();
     // No submit, map, per-page encoder loop or CPU-visible work selection.

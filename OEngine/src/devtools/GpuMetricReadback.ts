@@ -4,7 +4,7 @@ import {
   type GpuReadbackResult,
   type GpuReadbackFailure
 } from "../debug/GpuReadbackRing.js";
-import type { ResourceAccounting } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting } from "../gpu/ResourceAccounting.js";
 import type { FrameHandle, IssuedSubmission } from "./FrameIdentity.js";
 import type { AsyncSampleTicket } from "./FrameStore.js";
 import type { DevToolsRuntime } from "./DevToolsRuntime.js";

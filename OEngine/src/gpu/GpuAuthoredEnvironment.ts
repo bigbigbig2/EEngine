@@ -2,7 +2,7 @@ import type { GraphicsContext } from "./GraphicsContext.js";
 import type { CachedComputePipelineDescriptor } from "./GPUDescriptorCaches.js";
 import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
 import type { ShadeTexture } from "../texture/ShadeTexture.js";
-import type { ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceHandle } from "./ResourceAccounting.js";
 import { requireShadeImage, shadeImageTextureFormat, uploadShadeImage } from "./GPUTextureUpload.js";
 import { textureMipLevelCount } from "./GPUTextureContext.js";
 import {
@@ -262,7 +262,7 @@ export class GpuAuthoredEnvironment {
           label: pipeline.label,
           pipeline,
           bindings: [bindings],
-        });
+        }, 213);
         pass.dispatchWorkgroups(Math.ceil(size / 8), Math.ceil(size / 8));
         pass.end();
       };

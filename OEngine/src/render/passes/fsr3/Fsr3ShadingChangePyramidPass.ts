@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
@@ -300,7 +301,7 @@ export class Fsr3ShadingChangePyramidPass {
       layout: pair.layout,
       entries: resources.map((resource, binding) => ({ binding, resource })),
     });
-    const pass = command.beginComputePass({ label: "FSR3 Shading SPD" });
+    const pass = beginNativeComputePass(command, 180, { label: "FSR3 Shading SPD" });
     pass.setPipeline(pair.pipeline.requirePrepared());
     pass.setBindGroup(0, bind);
     pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));

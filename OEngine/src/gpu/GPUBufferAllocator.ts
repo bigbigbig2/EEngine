@@ -4,7 +4,7 @@
 import type {
   ResourceAccounting,
   ResourceHandle as AccountingResourceHandle,
-} from "../debug/profiling/ResourceAccounting.js";
+} from "./ResourceAccounting.js";
 
 export type GPUBufferPoolDescriptor = {
   size: number;

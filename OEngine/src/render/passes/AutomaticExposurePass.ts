@@ -196,7 +196,7 @@ export class AutomaticExposurePass {
       label: "Automatic exposure histogram eC",
       pipeline: this.histogramPipeline,
       bindings: [[input, { buffer: histogram }]],
-    });
+    }, 216);
     pass.dispatchWorkgroups(Math.ceil(width / 16), Math.ceil(height / 16), 1);
     pass.end();
   }
@@ -206,7 +206,7 @@ export class AutomaticExposurePass {
       label: "Automatic exposure percentile _C",
       pipeline: this.reducePipeline,
       bindings: [[{ buffer: histogram }, { buffer: output }]],
-    });
+    }, 217);
     pass.dispatchWorkgroups(1, 1, 1);
     pass.end();
   }
@@ -245,7 +245,7 @@ export class AutomaticExposurePass {
           { buffer: multiplier },
         ],
       ],
-    });
+    }, 218);
     pass.dispatchWorkgroups(1, 1, 1);
     pass.end();
   }

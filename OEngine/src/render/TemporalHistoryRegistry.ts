@@ -264,6 +264,8 @@ export class TemporalHistoryRegistry {
           : this.currentPreExposureScale(state),
     });
   }
+  /** Read-only identity for diagnostics; querying it never advances or invalidates history. */
+  revision(name:string):number {return this.require(name).revision;}
 
   descriptors(): readonly TemporalHistoryDescriptor[] {
     return Object.freeze([...this.histories.values()].map((state) => state.descriptor));

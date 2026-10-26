@@ -13,7 +13,6 @@ test("publication failure retains submitted admission and settles pre-submit obs
         onSubmittedWorkDone: () => new Promise((resolve) => fences.push(resolve)),
       },
     },
-    profiler: { attachGpuTimingContext() {} },
   };
   const coordinator = new FrameCoordinator(graphics);
   const error = new Error("publication failed after submit");
@@ -59,7 +58,6 @@ test("each submit captures one fence before publication callbacks submit later w
         },
       },
     },
-    profiler: { attachGpuTimingContext() {} },
   };
   const a = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
   const b = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");

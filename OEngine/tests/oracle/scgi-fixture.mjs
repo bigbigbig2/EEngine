@@ -14,14 +14,13 @@ export const scgiProfile = {
   rayBatch: 8,
 };
 
-/** Real command context and real pooled staging; profiler only disables timing.
+/** Real command context and real pooled staging with diagnostics absent.
  * This is a transaction fixture, not a substitute renderer or GI producer. */
 export function scgiGraphics(device) {
   return {
     device,
     buffer_allocator_main: new GPUBufferAllocator(device),
     buffer_allocator_staging: new GPUStagingBufferAllocator(device),
-    profiler: { enabled: false, attachGpuTimingContext() {}, recordUpload() {} }
   };
 }
 

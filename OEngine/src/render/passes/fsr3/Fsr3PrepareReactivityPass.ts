@@ -1,3 +1,4 @@
+import { beginNativeRenderPass, beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
@@ -298,7 +299,7 @@ export class Fsr3PrepareReactivityPass {
     const builder = graph.add("FSR3/Prepare Reactivity", input, (data, resources, context) => {
       const command = context.encoder as ShadeGPUCommandContext;
       const locks = resolveTextureView(resources.get(newLocks));
-      const clear = command.gpu_encoder.beginRenderPass({
+      const clear = beginNativeRenderPass(command.gpu_encoder, 176, {
         label: "FSR3 Clear New Locks",
         colorAttachments: [
           { view: locks, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
@@ -325,7 +326,7 @@ export class Fsr3PrepareReactivityPass {
           { binding: 14, resource: resolveTextureView(resources.get(data.validityMask)) },
         ],
       });
-      const pass = command.beginComputePass({ label: "FSR3 Prepare Reactivity" });
+      const pass = beginNativeComputePass(command, 177, { label: "FSR3 Prepare Reactivity" });
       pass.setPipeline(this.pipeline.requirePrepared());
       pass.setBindGroup(0, bind);
       pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));

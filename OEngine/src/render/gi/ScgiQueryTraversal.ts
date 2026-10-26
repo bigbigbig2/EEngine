@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { geometryQueryPipelines } from "../../gpu/GeometryQueryPipelines.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
@@ -385,7 +386,7 @@ export class ScgiQueryTraversal {
       command.copyBufferToBuffer(this.rayWork.buffer, 0, this.settings, 0, 4);
     }
     this.routing?.work.encode(command, this.routing.route);
-    const pass = command.beginComputePass({ label: "SCGI/complete scene query" });
+    const pass = beginNativeComputePass(command, 161, { label: "SCGI/complete scene query" });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.group);
     if (this.coverageGroup !== undefined) {

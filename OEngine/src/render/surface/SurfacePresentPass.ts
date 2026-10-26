@@ -1,3 +1,4 @@
+import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -248,7 +249,7 @@ export class SurfacePresentPass {
           entries.map((entry) => entry.resource),
           () => this.device.createBindGroup({ layout, entries }),
         );
-        const pass = command.beginRenderPass({
+        const pass = beginNativeRenderPass(command, 190, {
           label: debug ? "Surface/present debug color" : "Surface/present radiance",
           colorAttachments: [
             {

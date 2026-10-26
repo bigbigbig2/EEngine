@@ -1,6 +1,7 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
-import type { ResourceAccounting, ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { ScgiAllocationPlan } from "./ScgiCapacity.js";
 import type { ScgiFrameTransaction } from "./ScgiRuntime.js";
 import type { ScgiEstimator } from "./ScgiEstimator.js";
@@ -551,7 +552,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // Source read and write bindings share one texture in the layout, but only
     // source_finish statically uses storage, only fill statically uses sampled.
     const group = this.device.createBindGroup({ layout: this.layout, entries });
-    const pass = command.beginComputePass({ label: `SCGI/gather/${entry}` });
+    const pass = beginNativeComputePass(command, 147, { label: `SCGI/gather/${entry}` });
     pass.setPipeline(this.pipelines[entry]);
     pass.setBindGroup(0, group);
     if (indirectOffset === undefined) {
@@ -603,13 +604,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       this.postEncoded.add(frame.transaction);
       return;
     }
-    command.enterTimingStage("scgi-gather-source");
     for (let first = 0; first < this.plan.work.capacity; first += this.plan.batch) {
       this.dispatch(frame, "source_count", 0, 1, first);
       command.clearBuffer(this.sourceHits);
       for (let segment = 0; segment < publication.anchors.length; segment++) {
         const parameters = this.parameters(frame, segment, first);
-        const pass = command.beginComputePass({ label: "SCGI/unpack exact source anchors" });
+        const pass = beginNativeComputePass(command, 148, { label: "SCGI/unpack exact source anchors" });
         pass.setPipeline(this.preparation);
         pass.setBindGroup(
           0,
@@ -640,7 +640,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       }
       this.dispatch(frame, "source_finish", 0, 0, first, 0, 0, 0, true, 0, 16);
     }
-    command.enterTimingStage("scgi-gather-probes");
     for (let firstProbe = 0; firstProbe < this.plan.probes; firstProbe += this.plan.probeBatch) {
       const probeCount = Math.min(this.plan.probeBatch, this.plan.probes - firstProbe);
       const rays = probeCount * this.plan.directions;
@@ -669,7 +668,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     for (const query of [this.closest, this.shadow]) {
       query.updateView(command, view.camera.view_matrix, frame.camera, 0, this.estimator.input.coneSpread);
     }
-    command.enterTimingStage("scgi-gather-probes");
     for (let segment = 0; segment < publication.anchors.length; segment++) {
       this.dispatch(frame, "spawn", segment, this.plan.probes);
     }
@@ -690,7 +688,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     ranges: GPUBuffer,
     count: number,
   ): void {
-    const pass = command.beginComputePass({ label: "SCGI/save Native preparation before window reuse" });
+    const pass = beginNativeComputePass(command, 149, { label: "SCGI/save Native preparation before window reuse" });
     pass.setPipeline(this.drain);
     pass.setBindGroup(
       0,
@@ -718,7 +716,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const { command } = frame.transaction;
     const parameters = command.allocateTransientBufferAndLoad(new ArrayBuffer(16));
     command.copyBufferToBuffer(exposure, 0, parameters, 0, 4);
-    const pass = command.beginComputePass({ label: "SCGI/diffuse-only source debug" });
+    const pass = beginNativeComputePass(command, 150, { label: "SCGI/diffuse-only source debug" });
     pass.setPipeline(this.debugPipeline);
     pass.setBindGroup(
       0,

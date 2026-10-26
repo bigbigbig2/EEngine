@@ -12,7 +12,7 @@ import {
 } from "../../.test-dist/gpu/GPUDescriptorCaches.js";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 import { GPUSamplerCache } from "../../.test-dist/gpu/GPUSamplerCache.js";
-import { ResourceAccounting } from "../../.test-dist/debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";

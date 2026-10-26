@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { virtualGeometryShadowWorkWgsl } from "../shaders/virtual_geometry_work.js";
 import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
 import { GPU_COUNTER_BYTE_SIZE } from "../debug/GpuFrameCounters.js";
@@ -5,7 +6,7 @@ import { HIERARCHY_LOD_ANCHOR_BYTES } from "../shaders/hierarchy_lod.js";
 import type {
   ResourceAccounting,
   ResourceHandle as AccountingResourceHandle
-} from "../debug/profiling/ResourceAccounting.js";
+} from "../gpu/ResourceAccounting.js";
 import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
 import type { GpuAssetBindings } from "../gpu/GpuAssetStore.js";
 import { planBoundedGpuWorkStream } from "../gpu/BoundedGpuWorkProtocol.js";
@@ -608,7 +609,7 @@ export class MeshletWorkCandidate {
     bindGroup: GPUBindGroup,
     dispatch: GPUBuffer
   ): void {
-    const pass = encoder.beginComputePass({
+    const pass = beginNativeComputePass(encoder, 123, {
       label: "ADR-0008 MeshletWork/selective projection-risk classification"
     });
     pass.setPipeline(pipeline.requirePrepared());
@@ -668,7 +669,7 @@ export class MeshletWorkCandidate {
     indirect: boolean,
     dispatch?: GPUBuffer
   ): void {
-    const pass = encoder.beginComputePass({
+    const pass = beginNativeComputePass(encoder, 124, {
       label: `ADR-0008 MeshletWork candidate/${phase}`
     });
     pass.setPipeline(pipeline.requirePrepared());
@@ -1036,7 +1037,7 @@ export class VirtualGeometryMeshletWorkCandidate {
     shadowTiles?: GPUBuffer
   ): void {
     const state = this.requireState(prepared);
-    const prepare = command.gpu_encoder.beginComputePass({ label: "S1 Product MeshletWork prepare" });
+    const prepare = beginNativeComputePass(command.gpu_encoder, 125, { label: "S1 Product MeshletWork prepare" });
     prepare.setPipeline(this.preparePipeline.requirePrepared());
     prepare.setBindGroup(0, state.bindGroup);
     prepare.setBindGroup(1, state.dispatchGroup);
@@ -1049,7 +1050,7 @@ export class VirtualGeometryMeshletWorkCandidate {
       0,
       GPU_DISPATCH_INDIRECT_ARGS_SIZE
     );
-    const pass = command.gpu_encoder.beginComputePass({ label: "S1 Product MeshletWork expansion" });
+    const pass = beginNativeComputePass(command.gpu_encoder, 126, { label: "S1 Product MeshletWork expansion" });
     pass.setPipeline(this.pipeline.requirePrepared());
     pass.setBindGroup(0, state.bindGroup);
     if (this.shadow) {

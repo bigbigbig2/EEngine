@@ -1,3 +1,4 @@
+import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -106,7 +107,7 @@ export class PhysicalSkyPass {
     const pass = graph.add("Environment/Physical Sky radiance", input, (data, resources, context) => {
       const encoder = context.gpu_encoder;
       if (!encoder || !this.pipeline) throw new Error("PhysicalSkyPass is not initialized");
-      const render = encoder.beginRenderPass({
+      const render = beginNativeRenderPass(encoder, 171, {
         label: "Environment/Physical Sky radiance",
         colorAttachments: [
           { view: resolveTextureView(resources.get(output)), loadOp: "load", storeOp: "store" },

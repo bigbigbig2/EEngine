@@ -1,9 +1,10 @@
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "./GpuInstanceAbi.js";
 import type { GeometryQueryGeometryLease } from "./VirtualGeometryResidency.js";
 import type { GeometryQueryInstanceSnapshot } from "./GeometryQueryInstanceSnapshot.js";
 import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import {
   GEOMETRY_QUERY_DOMAIN_WGSL,
   geometryQueryDomainWords,
@@ -220,7 +221,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (this.source.count === 0) {
       return;
     }
-    const pass = command.gpu_encoder.beginComputePass({ label: "Geometry/query coverage" });
+    const pass = beginNativeComputePass(command.gpu_encoder, 100, { label: "Geometry/query coverage" });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.group);
     pass.dispatchWorkgroups(Math.ceil(this.source.count / 128));

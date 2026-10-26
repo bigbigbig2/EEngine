@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Fsr3UpscalerRuntime } from "../../.test-dist/render/passes/fsr3/Fsr3UpscalerRuntime.js";
 import { FrameGraph } from "../../.test-dist/framegraph/FrameGraph.js";
-import { ResourceAccounting } from "../../.test-dist/debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 
 globalThis.GPUShaderStage = { COMPUTE: 1 };
 globalThis.GPUBufferUsage = { UNIFORM: 1, COPY_DST: 2, STORAGE: 4 };

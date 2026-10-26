@@ -2,7 +2,7 @@ import type {
   AccountedResourceCategory,
   ResourceAccounting,
   ResourceHandle as AccountingResourceHandle
-} from "./profiling/ResourceAccounting.js";
+} from "../gpu/ResourceAccounting.js";
 
 export interface GpuReadbackRingOptions {
   byteLength: number;

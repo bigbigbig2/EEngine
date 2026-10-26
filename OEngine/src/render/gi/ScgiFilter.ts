@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 ﻿import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ScgiAllocationPlan } from "./ScgiCapacity.js";
 import { scgiInteger } from "./ScgiCapacity.js";
@@ -234,7 +235,7 @@ export class ScgiFilter {
           { binding: 5, resource: { buffer: field.buffer } }
         ]
       });
-      const pass = command.beginComputePass({ label: `SCGI/filter/${entry}` });
+      const pass = beginNativeComputePass(command, 146, { label: `SCGI/filter/${entry}` });
       pass.setPipeline(this.pipelines[entry]);
       pass.setBindGroup(0, bindings);
       pass.dispatchWorkgroups(entry === "publish" ? 1 : Math.ceil(count / 64));

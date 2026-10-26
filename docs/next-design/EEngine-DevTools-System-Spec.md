@@ -5,7 +5,6 @@ verifies:
   files:
     - OEngine/src/debug
     - OEngine/src/devtools
-    - OEngine/src/addons
     - OEngine/src/framegraph
     - OEngine/src/gpu/GraphicsContext.ts
     - OEngine/src/gpu/GpuQueueEvidence.ts
@@ -20,7 +19,7 @@ verifies:
 # EEngine DevTools 系统规范
 
 审计基线：`2e7b9f047bff3ff3c5543b2a7ec4a2bc650cc93d`，2026-10-26。
-本文是**最终目标规范，不是全系统已实现声明**。Stage 0–1基础核心已落地且未接生产；逐阶段结果只读执行计划，不能由本文推定Hard Cutover已完成。
+本文是**最终目标规范，不是全系统已实现声明**。Stage 0–1 已完成；Stage 2 生产采集与直接消费者已切换至唯一 Runtime / FrameStore，旧 profiler/history/Inspector 已删除，核心验证通过，但完整 validation 宿主的 measurement 验证尚未全部闭合。Stage 3–6 的深层工作指标、资源覆盖、Controls/UI 与完整分析仍未完成；逐阶段验证及限制只读执行计划。
 唯一配套实施依据为[执行计划](../next-execution/EEngine-DevTools-Execution-Plan.md)。
 [原提案](../reviews/EEngine-DevTools-Final-Architecture-Design.md)保留为历史输入；冲突时以本次源码核对后的决策为准。
 `verifies.files` 表示本规范的源码依赖，不表示这些文件已经实现本规范。
@@ -53,7 +52,7 @@ publication/pipeline/admission 的等待发生在 profiler begin 之前；被推
 TemporalFabric 的 begin/commit/abort 负责 jitter/history，不是诊断身份分配器。
 completion fence 负责 admission、retirement 和异步反馈的安全点，不代表硬件 GPU 执行耗时，也不证明已经 scanout。
 
-### 2.2 当前到底有几套系统
+### 2.2 审计基线中存在的系统（Stage 2 已替换）
 
 | 真实模块 | 写入与消费者 | 审计发现 / 最终处理 |
 |---|---|---|

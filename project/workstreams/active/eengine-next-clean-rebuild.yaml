@@ -25,13 +25,14 @@ goal: >-
   historical measurements retain their original device and thermal-state identity.
 
 currentSlice:
-  id: devtools-stage0-1-foundation
-  title: DevTools baseline and unconnected core
-  status: complete
+  id: devtools-stage2-production-cutover
+  title: DevTools atomic production ownership cutover
+  status: in_progress
   goal: >-
-    Close the authorized Stage 0-1 baseline and unconnected diagnostics core.
-    Stop before Stage 2 production ownership cutover; detailed results and later
-    stages remain in the execution authority. Previous XeGTAO work
+    Stage 2 production writer and consumer ownership is cut over; replaced
+    profiler/history/Inspector systems are retired. Required full-host measurement
+    validation retains explicit prerequisite failures in the execution authority.
+    Stop at the Stage 3 boundary. Previous XeGTAO work
     retains its completed units and unresolved qualification in its own execution record.
 
 pausedModules:

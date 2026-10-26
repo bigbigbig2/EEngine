@@ -1,5 +1,6 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import type { ResourceAccounting, ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import {
   NATIVE_EXECUTION_BIN_STRIDE,
@@ -566,7 +567,7 @@ export class NativeExecutionBins {
       dimensions: readonly [number, number],
       label: string,
     ): void => {
-      const pass = encoder.beginComputePass({ label: `SurfaceV4/bins ${label}` });
+      const pass = beginNativeComputePass(encoder, 186, { label: `SurfaceV4/bins ${label}` });
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(dimensions[0], dimensions[1]);

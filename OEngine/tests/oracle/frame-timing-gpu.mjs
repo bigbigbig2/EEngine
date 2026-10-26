@@ -1,5 +1,4 @@
 import { GPUFrameTimingRing } from "../../.test-dist/framegraph/GPUFrameTiming.js";
-import { GPUTimer } from "../../.test-dist/framegraph/GPUTimer.js";
 const check = (condition, message) => {
   if (!condition) throw new Error(message);
 };
@@ -20,17 +19,15 @@ export async function runFrameTimingGpuOracle(device) {
   const ring = new GPUFrameTimingRing(device, 3, 64),
     reports = [];
   try {
-    for (const mode of ["production", "coarse", "stage", "full", "legacy-full"]) {
+    ring.prepare();
+    for (const mode of ["off", "native"]) {
       device.queue.writeBuffer(buffer, 0, new Uint32Array([0]));
       const encoder = device.createCommandEncoder(),
-        session = mode === "legacy-full" ? null : ring.acquire(mode);
-      const legacy = mode === "legacy-full" ? new GPUTimer(device) : null;
+        session = mode === "native" ? ring.acquire("native") : null;
       const start = performance.now();
-      session?.begin(encoder);
       for (let i = 0; i < 8; i++) {
-        session?.enterStage(encoder, i < 4 ? "Surface" : "Post");
         if (i === 4) encoder.copyBufferToBuffer(buffer, 0, output, 0, 4); // pass-external copy inside the measured span
-        const writes = session?.writes("kernel" + i, "compute") ?? legacy?.getComputeWrites("kernel" + i);
+        const writes = session?.writes("kernel" + i, "compute");
         const pass = encoder.beginComputePass({
           label: "kernel" + i,
           ...(writes ? { timestampWrites: writes } : {}),
@@ -41,36 +38,32 @@ export async function runFrameTimingGpuOracle(device) {
         pass.end();
       }
       session?.resolve(encoder);
-      legacy?.resolve(encoder);
       encoder.copyBufferToBuffer(buffer, 0, output, 0, 4);
       const cpuEncodeMs = performance.now() - start;
       device.queue.submit([encoder.finish()]);
+      session?.markIssued(0,1);
       const results = session
         ? await session.download()
-        : legacy
-          ? (await legacy.download_results(), legacy.results_to_console_table())
-          : [];
+        : [];
       await output.mapAsync(GPUMapMode.READ);
       const value = new Uint32Array(output.getMappedRange())[0];
       output.unmap();
       check(value === 8, `${mode}: actual producer/consumer result ${value} != 8`);
       const evidence = session?.evidence() ?? {
         mode,
-        queries: mode === "legacy-full" ? 16 : 0,
+        queries: 0,
         markerPasses: 0,
-        resolveCommands: legacy ? 1 : 0,
-        copyCommands: legacy ? 1 : 0,
-        readbackBytes: legacy ? 128 : 0,
+        resolveCommands: 0,
+        copyCommands: 0,
+        readbackBytes: 0,
       };
       check(
-        evidence.queries === { production: 0, coarse: 2, stage: 6, full: 22, "legacy-full": 16 }[mode],
+        evidence.queries === (mode === "native" ? 16 : 0),
         `${mode}: query count`,
       );
       if (session) {
-        const span = results.find((r) => r.scope === "span");
-        check(span && span.end >= span.start, `${mode}: missing/invalid span`);
-        for (const r of results)
-          check(r.start >= span.start && r.end <= span.end, `${mode}: interval outside same-command span`);
+        check(results.length===8, "Native interval coverage");
+        for (const r of results) check(r.end>=r.start, "Invalid native duration");
       }
       reports.push({
         mode,
@@ -83,10 +76,9 @@ export async function runFrameTimingGpuOracle(device) {
         })),
         value,
       });
-      legacy?.destroy();
     }
     const stable = ring.evidence();
-    check(stable.slots === 1, "completed slots should be reused across modes");
+    check(stable.slots === 3 && stable.pending === 0, "Prepared slots settled and reusable");
     return {
       passed: true,
       scope:

@@ -1443,7 +1443,7 @@ export class GPUDatabase {
         pipeline: GPU_DATABASE_UPLOAD_PIPELINE,
         prepared: preparedPipelines,
         bindings: [[{ buffer: uploadBuffer }, { buffer: this.buffer }, { buffer: settingsBuffer }]],
-      });
+      }, 214);
       pass.dispatchWorkgroups(Math.ceil(batchCount / GPU_DATABASE_UPLOAD_WORKGROUP_SIZE));
       pass.end();
       recordOffset += batchCount;

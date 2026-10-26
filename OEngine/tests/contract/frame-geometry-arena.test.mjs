@@ -6,7 +6,7 @@ import {
   frameGeometryArenaBudgetForWork
 } from "../../.test-dist/gpu/GpuFrameGeometryArenaAbi.js";
 import { FrameGeometryArena } from "../../.test-dist/render/FrameGeometryArena.js";
-import { ResourceAccounting } from "../../.test-dist/debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import { mergeRendererConfig, validateRendererConfig } from "../../.test-dist/render/RendererConfig.js";
 
 globalThis.GPUBufferUsage = { STORAGE: 128, COPY_SRC: 4, COPY_DST: 8 };

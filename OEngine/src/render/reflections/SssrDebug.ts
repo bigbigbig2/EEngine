@@ -1,3 +1,4 @@
+import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
 import { FULLSCREEN_TRIANGLE_VERTEX_WGSL } from "../../shaders/fullscreen_triangle.js";
 import { RenderDebugView } from "../../debug/RenderDebugView.js";
@@ -82,7 +83,7 @@ ${declarations}
             : runtime.frame.coat;
     const index = runtime === null ? 0 : diagnostic ? 2 : 1;
     const pipeline = this.pipelines[index]!;
-    const pass = command.gpu_encoder.beginRenderPass({
+    const pass = beginNativeRenderPass(command.gpu_encoder, 183, {
       label: "SSSR/debug selected lobe",
       colorAttachments: [{ view: resolveTextureView(output), loadOp: "clear", storeOp: "store" }]
     });

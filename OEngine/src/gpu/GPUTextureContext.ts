@@ -18,7 +18,7 @@ import {
   type AccountedResourceCategory,
   type ResourceAccounting,
   type ResourceHandle,
-} from "../debug/profiling/ResourceAccounting.js";
+} from "./ResourceAccounting.js";
 
 let nextTextureContextId = 0;
 

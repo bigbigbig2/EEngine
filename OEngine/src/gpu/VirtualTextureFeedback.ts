@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
 import {
@@ -9,7 +10,7 @@ import {
   VT_PAGE_MASK
 } from "./VirtualTextureAbi.js";
 import { VIRTUAL_TEXTURE_FINALIZE_WGSL } from "../shaders/virtual_texture.js";
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 
 interface Slot<T> {
   readonly gpu: GPUBuffer;
@@ -225,7 +226,7 @@ export class VirtualTextureFeedback<T> {
     if (!slot) {
       return;
     }
-    const argumentsPass = command.gpu_encoder.beginComputePass({ label: "VT/feedback actual count" });
+    const argumentsPass = beginNativeComputePass(command.gpu_encoder, 112, { label: "VT/feedback actual count" });
     argumentsPass.setPipeline(this.prepare);
     argumentsPass.setBindGroup(0, slot.group);
     argumentsPass.dispatchWorkgroups(1);
@@ -233,7 +234,7 @@ export class VirtualTextureFeedback<T> {
     // A writable-storage buffer cannot also be an indirect source in the
     // same usage scope. Keep arguments in a separate 12-byte resource.
     command.copyBufferToBuffer(slot.gpu, 12 * 4, slot.indirect, 0, 12);
-    const flagPass = command.gpu_encoder.beginComputePass({ label: "VT/feedback wanted and used" });
+    const flagPass = beginNativeComputePass(command.gpu_encoder, 113, { label: "VT/feedback wanted and used" });
     flagPass.setPipeline(this.finalize);
     flagPass.setBindGroup(0, slot.group);
     flagPass.dispatchWorkgroupsIndirect(slot.indirect, 0);

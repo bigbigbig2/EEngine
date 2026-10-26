@@ -12,7 +12,7 @@ import {
   FrameGraphBindingLayout,
   FrameGraphContext
 } from "../../.test-dist/framegraph/FrameGraph.js";
-import { ResourceAccounting } from "../../.test-dist/debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import { scgiProfile, scgiGraphics, scgiCommand, scgiWriteKnown } from "./scgi-fixture.mjs";
 
 const check = (value, message) => {

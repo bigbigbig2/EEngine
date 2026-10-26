@@ -257,7 +257,7 @@ export class SharedColorPyramidPass {
           storeOp: "store",
         },
       ],
-    });
+    }, 223);
     pass.draw(3, 1, 0, 0);
     pass.end();
   }

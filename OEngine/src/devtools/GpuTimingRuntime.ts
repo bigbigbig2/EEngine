@@ -78,8 +78,13 @@ export class GpuTimingFrame {
       );
       return undefined;
     }
+    if (!this.runtime.reserveGpuReadback(this.frame, 16)) {
+      this.runtime.completeGpuTiming(ticket, null, null, "dropped", "readback-profile-capacity-exceeded");
+      return undefined;
+    }
     const writes = this.session.writes(this.runtime.catalog.scope(scope.scopeId).name, type);
     if (!writes) {
+      this.runtime.cancelGpuReadbackReservation(this.frame, 16);
       this.runtime.completeGpuTiming(ticket, null, null, "dropped", "query-page-capacity-exceeded");
       return undefined;
     }

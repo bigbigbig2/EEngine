@@ -3,7 +3,7 @@
  */
 
 import { GPUTextureContext } from "./GPUTextureContext.js";
-import type { ResourceAccounting } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting } from "./ResourceAccounting.js";
 
 export type GPUTexturePoolDescriptor = {
   width: number;

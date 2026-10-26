@@ -1,10 +1,10 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import {
   VSM_DIMENSIONS_WORD,
   VSM_CONTROL_WORD,
   VSM_PROJECTION_CONSTANT_BYTES as VSM_ABI_BYTES
 } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
-import type { FrameProfiler } from "../../debug/FrameProfiler.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
@@ -60,10 +60,7 @@ export class VsmDepthBoundsPass {
   private readonly boundsPipeline: PreparedComputePipeline;
   private readonly publishPipeline: PreparedComputePipeline;
   constructor(
-    private readonly device: GPUDevice,
-    /** Optional sampled GPU-counter owner. Without it this pass still produces
-     * damage, but publication amplification is not observable. */
-    private readonly profiler?: FrameProfiler
+    private readonly device: GPUDevice
   ) {
     this.constants = device.createBuffer({
       label: "VSM/depth bounds constants",
@@ -396,13 +393,13 @@ export class VsmDepthBoundsPass {
           { binding: 7, resource: { buffer: this.influences } }
         ]
       });
-      const bounds = command.beginComputePass({ label: "VSM/complete caster bounds" });
+      const bounds = beginNativeComputePass(command, 202, { label: "VSM/complete caster bounds" });
       bounds.setPipeline(this.boundsPipeline.requirePrepared());
       bounds.setBindGroup(0, group);
       bounds.dispatchWorkgroups(groups);
       bounds.end();
       if (rebuildRange) {
-        const publish = command.beginComputePass({ label: "VSM/publish stable depth" });
+        const publish = beginNativeComputePass(command, 203, { label: "VSM/publish stable depth" });
         publish.setPipeline(this.publishPipeline.requirePrepared());
         publish.setBindGroup(0, group);
         publish.dispatchWorkgroups(1);
@@ -419,7 +416,7 @@ export class VsmDepthBoundsPass {
         VSM_CONTROL_WORD
       );
       command.writeBuffer(this.dirtyConstants, 0, projection, 0, projection.byteLength);
-      const dirty = command.beginComputePass({ label: "VSM/dirty changed caster slots" });
+      const dirty = beginNativeComputePass(command, 204, { label: "VSM/dirty changed caster slots" });
       dirty.setPipeline(this.dirtyPipeline.requirePrepared());
       dirty.setBindGroup(
         0,
@@ -439,7 +436,7 @@ export class VsmDepthBoundsPass {
       dirty.end();
       // Publication amplification numerator: pages invalidated by caster damage.
       // Caster invalidation writes word 3 of the damage header in this pass.
-      this.profiler?.copyGpuCounter(command, "vsmDirtyPagesInvalidated", this.damages, 12);
+      command.diagnostics?.copyCounter( "vsmDirtyPagesInvalidated", this.damages, 12);
     });
     produce.read(input.instances);
     produce.write(mutation);

@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
@@ -194,7 +195,7 @@ export class Fsr3LumaInstabilityPass {
           { binding: 9, resource: resolveTextureView(resources.get(output)) },
         ],
       });
-      const pass = command.beginComputePass({ label: "FSR3 Luma Instability" });
+      const pass = beginNativeComputePass(command, 173, { label: "FSR3 Luma Instability" });
       pass.setPipeline(this.pipeline.requirePrepared());
       pass.setBindGroup(0, bind);
       pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));

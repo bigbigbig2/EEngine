@@ -58,6 +58,9 @@ export interface DevToolsRuntimeOptions {
   readonly now?: () => number;
   /** Independent tests may drive poll explicitly; normal runtimes own a single deadline timer. */
   readonly automaticDeadlines?: boolean;
+  /** Composition hooks run outside encoding; a single GPU owner prepares/retires its bounded resources. */
+  readonly onProfilePrepare?: (profile: InstrumentationProfile) => void;
+  readonly onInstrumentationIdle?: () => void;
 }
 export type RuntimeFrame = FrameHandle;
 export interface CaptureReceipt {
@@ -94,12 +97,14 @@ export class DevToolsRuntime {
   private readonly budget: StoreBudget;
   private readonly clock: () => number;
   private readonly automaticDeadlines: boolean;
-  private readonly environment: CaptureDocument["environment"];
-  private readonly engine: CaptureDocument["engine"];
+  private environment: CaptureDocument["environment"];
+  private engine: CaptureDocument["engine"];
   private readonly maxCaptureBytes: number;
   private readonly profiles = new Map<string, PreparedProfile>();
   private readonly topologies = new Map<number, CapturedTopology>();
   private readonly configurations = new Map<number, CapturedConfiguration>();
+  private readonly usedTopologies = new Set<number>();
+  private readonly usedConfigurations = new Set<number>();
   private readonly observations = new Map<number, CapturedObservation>();
   private readonly jobs = new Map<number, CapturedJob>();
   private readonly listeners = new Set<(revision: number) => void>();
@@ -107,6 +112,7 @@ export class DevToolsRuntime {
   private capture: CaptureSession | null = null;
   private capturedMetadata: CaptureMetadata | null = null;
   private captureId = 0;
+  private jobSequence = 0;
   private baseMode: "off" | "live" = "off";
   private liveProfileId: string | null = null;
   private disposed = false;
@@ -117,6 +123,9 @@ export class DevToolsRuntime {
   private rejected = 0;
   private deadlineTimer: ReturnType<typeof setTimeout> | null = null;
   private scheduledDeadline: number | null = null;
+  private readonly prepareInstrumentation: DevToolsRuntimeOptions["onProfilePrepare"];
+  private readonly retireInstrumentation: DevToolsRuntimeOptions["onInstrumentationIdle"];
+  private instrumentationActive = false;
 
   constructor(options: DevToolsRuntimeOptions) {
     this.sessionId = options.sessionId;
@@ -126,6 +135,8 @@ export class DevToolsRuntime {
     storeAllocationBytes(this.budget);
     this.clock = options.now ?? (() => performance.now());
     this.automaticDeadlines = options.automaticDeadlines ?? true;
+    this.prepareInstrumentation = options.onProfilePrepare;
+    this.retireInstrumentation = options.onInstrumentationIdle;
     this.environment = freezeRecord(
       options.environment ?? { browser: null, adapter: null, features: [], limits: {} }
     );
@@ -147,8 +158,33 @@ export class DevToolsRuntime {
   get captureState(): CaptureState | null {
     return this.capture?.state ?? null;
   }
+  get captureProgress(): Readonly<{
+    id: number;
+    state: CaptureState;
+    recordedFrames: number;
+    pendingFrames: number;
+  }> | null {
+    if (!this.capture) {
+      return null;
+    }
+    let pendingFrames = 0;
+    for (const frame of this.capture.handles) {
+      if (!this.store?.isSettled(frame)) {
+        pendingFrames++;
+      }
+    }
+    return {
+      id: this.capture.id,
+      state: this.capture.state,
+      recordedFrames: this.capture.handles.length,
+      pendingFrames
+    };
+  }
   get profileId(): string | null {
     return this.mode === "capture" ? this.capture!.profileId : this.liveProfileId;
+  }
+  profile(id: string): InstrumentationProfile | null {
+    return this.profiles.get(id)?.descriptor ?? null;
   }
   get revision(): number {
     return this.publication;
@@ -176,6 +212,29 @@ export class DevToolsRuntime {
     const now = this.clock();
     finiteTime(now);
     return now;
+  }
+
+  setCaptureMetadata(metadata: Pick<DevToolsRuntimeOptions, "engine" | "environment">): void {
+    this.assertAlive();
+    if (this.store || this.capture) {
+      throw new Error("Capture metadata must be prepared before frame storage is activated");
+    }
+    const previousEngine = this.engine,
+      previousEnvironment = this.environment;
+    try {
+      if (metadata.engine) {
+        this.engine = freezeRecord(metadata.engine);
+      }
+      if (metadata.environment) {
+        this.environment = freezeRecord(metadata.environment);
+      }
+      this.checkDirectoryBytes();
+    } catch (error) {
+      this.engine = previousEngine;
+      this.environment = previousEnvironment;
+      throw error;
+    }
+    this.publish();
   }
 
   registerProfile(descriptor: InstrumentationProfile, metrics: readonly MetricSelection[]): void {
@@ -210,6 +269,10 @@ export class DevToolsRuntime {
     if (!profile || profile.descriptor.mode !== "live") {
       throw new Error("Select a prepared Live profile");
     }
+    if (this.baseMode === "live") {
+      this.prepareInstrumentation?.(profile.descriptor);
+      this.instrumentationActive = true;
+    }
     this.liveProfileId = id;
     this.publish();
   }
@@ -223,6 +286,8 @@ export class DevToolsRuntime {
       throw new Error("Select a Live profile first");
     }
     if (mode === "live") {
+      this.prepareInstrumentation?.(this.profiles.get(this.liveProfileId!)!.descriptor);
+      this.instrumentationActive = true;
       this.activateStore();
     }
     if (mode === "off" && this.capture && !this.capture.terminal) {
@@ -259,6 +324,10 @@ export class DevToolsRuntime {
     );
     if (retained) {
       capture!.record(frame);
+    }
+    this.usedConfigurations.add(context.configRevision);
+    if (context.topologyId !== null) {
+      this.usedTopologies.add(context.topologyId);
     }
     this.syncStore();
     return frame;
@@ -340,6 +409,9 @@ export class DevToolsRuntime {
   }
 
   isGpuScopeSelected(frame: FrameHandle, scopeId: number): boolean {
+    if (!this.isAttemptOpen(frame)) {
+      return false;
+    }
     const profileId = this.store?.profileId(frame);
     return (
       this.gpuIntervalLimit(frame) > 0 &&
@@ -347,6 +419,14 @@ export class DevToolsRuntime {
       profileId !== undefined &&
       this.profiles.get(profileId)!.descriptor.timestampScopes.includes(scopeId)
     );
+  }
+  isAttemptOpen(frame: FrameHandle): boolean {
+    return !this.disposed && (this.store?.isOpen(frame) ?? false);
+  }
+  markIncomplete(frame: FrameHandle, reason: string): void {
+    this.assertFrame(frame);
+    this.store!.markIncomplete(frame, reason);
+    this.syncStore();
   }
 
   gpuIntervalLimit(frame: FrameHandle): number {
@@ -469,6 +549,27 @@ export class DevToolsRuntime {
     validateTopology(topology);
     this.insertDirectory(this.topologies, topology.id, topology, this.budget.maxTopologyVersions);
   }
+  topology(id: number): CapturedTopology | null {
+    return this.topologies.get(id) ?? null;
+  }
+  configuration(id: number): CapturedConfiguration | null {
+    return this.configurations.get(id) ?? null;
+  }
+
+  associateTopology(frame: FrameHandle, topologyId: number): void {
+    this.assertFrame(frame);
+    if (!this.topologies.has(topologyId)) {
+      throw new Error("Unregistered topology");
+    }
+    this.store!.associateTopology(frame, topologyId);
+    this.usedTopologies.add(topologyId);
+    this.syncStore();
+  }
+  associateTemporal(frame: FrameHandle, revision: number, index: number): void {
+    this.assertFrame(frame);
+    this.store!.associateTemporal(frame, revision, index);
+    this.syncStore();
+  }
 
   registerConfiguration(configuration: CapturedConfiguration): void {
     this.assertAlive();
@@ -494,9 +595,21 @@ export class DevToolsRuntime {
     this.syncStore();
   }
 
+  allocateJobId(): number {
+    this.assertAlive();
+    return (this.jobSequence = incrementSerial(this.jobSequence));
+  }
+  job(id: number): CapturedJob | null {
+    return this.jobs.get(id) ?? null;
+  }
+  jobRecords(): readonly CapturedJob[] {
+    return [...this.jobs.values()];
+  }
+
   recordJob(job: CapturedJob, frame: FrameHandle | null = null): void {
     this.assertAlive();
     validateJob(job, this.catalog, this.sessionId);
+    this.jobSequence = Math.max(this.jobSequence, job.id);
     if (this.jobs.has(job.id)) {
       throw new Error("Use updateJob for an existing job");
     }
@@ -562,7 +675,14 @@ export class DevToolsRuntime {
     }
     const capture = new CaptureSession(incrementSerial(this.captureId), options, this.now());
     this.checkCaptureByteReservation(capture);
-    this.activateStore().reserveCaptureFrames(options.limits.maxFrames);
+    this.prepareInstrumentation?.(profile.descriptor);
+    this.instrumentationActive = true;
+    try {
+      this.activateStore().reserveCaptureFrames(options.limits.maxFrames);
+    } catch (error) {
+      this.poll();
+      throw error;
+    }
     this.captureId = capture.id;
     this.capture = capture;
     this.publish();
@@ -694,6 +814,18 @@ export class DevToolsRuntime {
       this.publish();
     }
     this.scheduleDeadline();
+    if (
+      this.instrumentationActive &&
+      this.baseMode === "off" &&
+      !this.capture?.needsAttempts &&
+      this.capture?.state !== "preparing" &&
+      !this.store?.hasOpenAttempts() &&
+      !this.store?.hasUnsettledLive() &&
+      this.capture?.state !== "draining"
+    ) {
+      this.instrumentationActive = false;
+      this.retireInstrumentation?.();
+    }
   }
 
   dispose(): void {
@@ -767,6 +899,11 @@ export class DevToolsRuntime {
       return;
     }
     if (map.size >= capacity) {
+      if (map === this.topologies || map === this.configurations) {
+        this.reclaimDirectories();
+      }
+    }
+    if (map.size >= capacity) {
       throw new RangeError("Diagnostics directory capacity exceeded");
     }
     map.set(id, freezeRecord(value));
@@ -777,6 +914,21 @@ export class DevToolsRuntime {
       throw error;
     }
     this.publish();
+  }
+  private reclaimDirectories(): void {
+    const references = this.store?.directoryReferences();
+    for (const id of this.topologies.keys()) {
+      if (this.usedTopologies.has(id) && !references?.topologies.has(id)) {
+        this.topologies.delete(id);
+        this.usedTopologies.delete(id);
+      }
+    }
+    for (const id of this.configurations.keys()) {
+      if (this.usedConfigurations.has(id) && !references?.configurations.has(id)) {
+        this.configurations.delete(id);
+        this.usedConfigurations.delete(id);
+      }
+    }
   }
 
   private directoryPayload(): object {

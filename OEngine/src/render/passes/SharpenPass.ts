@@ -108,7 +108,7 @@ export class SharpenPass {
           storeOp: "store",
         },
       ],
-    });
+    }, 224);
     pass.draw(3, 1, 0, 0);
     pass.end();
   }

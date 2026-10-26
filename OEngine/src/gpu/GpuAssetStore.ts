@@ -40,7 +40,7 @@ import { recordGpuQueueUpload, writeGpuBuffer } from "./GpuQueueEvidence.js";
 import type {
   ResourceAccounting,
   ResourceHandle as AccountingResourceHandle
-} from "../debug/profiling/ResourceAccounting.js";
+} from "./ResourceAccounting.js";
 
 declare const ASSET_HANDLE_BRAND: unique symbol;
 

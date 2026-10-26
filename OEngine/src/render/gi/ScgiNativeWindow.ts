@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { VSM_RECEIVER_DESCRIPTOR_REFERENCES } from "../../gpu/GpuVsmProjectionAbi.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import type { ScgiFramePublication } from "./ScgiPublication.js";
@@ -173,7 +174,7 @@ export function encodeScgiNativeWindow(
         }),
       );
     }
-    const pass = command.beginComputePass({ label: "SCGI/complete local VSM window gather" });
+    const pass = beginNativeComputePass(command, 152, { label: "SCGI/complete local VSM window gather" });
     pass.setPipeline(gather);
     groups.forEach((group, index) => pass.setBindGroup(index, group));
     pass.dispatchWorkgroups(Math.ceil((w * h) / 64));

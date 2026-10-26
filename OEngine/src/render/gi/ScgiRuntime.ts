@@ -1,4 +1,4 @@
-import type { ResourceAccounting, ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type {
   CommandSubmissionObserver,
   ShadeGPUCommandContext,

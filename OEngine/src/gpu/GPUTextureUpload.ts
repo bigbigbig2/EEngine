@@ -8,7 +8,7 @@ import type { ShadeTexture } from "../texture/ShadeTexture.js";
 import { ShadeTextureFlags } from "../texture/ShadeTextureFlags.js";
 import { textureMipLevelCount } from "./GPUTextureContext.js";
 import { id } from "./GPUTextureDescriptors.js";
-import { recordGpuQueueUpload, writeGpuTexture } from "./GpuQueueEvidence.js";
+import { recordGpuExternalImageUpload, writeGpuTexture } from "./GpuQueueEvidence.js";
 
 export type ShadeGpuImage = Pick<
   ShadeImage,
@@ -112,12 +112,8 @@ export function uploadShadeImage(image: ShadeGpuImage, texture: GPUTexture, queu
   } else if (source instanceof ArrayBuffer) {
     uploadRawShadeImage(image, source, queue, texture, premultipliedAlpha);
   } else if (isImageBitmapSource(source)) {
-    recordGpuQueueUpload(
-      queue,
-      "GPUTextureUpload/external-image",
-      image.width * image.height * image.depth * image.channel_count * dataTypeBytes(image.data_type),
-    );
     queue.copyExternalImageToTexture({ source }, { texture, premultipliedAlpha }, size);
+    recordGpuExternalImageUpload(queue,texture,size);
   } else {
     throw new Error("Unsupported image data");
   }

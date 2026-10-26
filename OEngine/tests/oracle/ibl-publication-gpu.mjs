@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { GpuAuthoredEnvironment } from "../../.test-dist/gpu/GpuAuthoredEnvironment.js";
 import { PhysicalEnvironmentRuntime } from "../../.test-dist/render/environment/PhysicalEnvironmentRuntime.js";
-import { ResourceAccounting } from "../../.test-dist/debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import { GPUSamplerCache } from "../../.test-dist/gpu/GPUSamplerCache.js";
 import { ShadeTexture, ShadeImage } from "../../.test-dist/texture/ShadeTexture.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../.test-dist/shaders/native_environment_sample.js";

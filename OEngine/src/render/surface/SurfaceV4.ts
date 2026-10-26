@@ -1,3 +1,4 @@
+import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { encodeScgiNativeWindow, type ScgiNativeWindowInput } from "../gi/ScgiNativeWindow.js";
 import { scgiLightingGatherWgsl } from "../../shaders/scgi_lighting_gather.js";
@@ -5,7 +6,7 @@ import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import { SSSR_RECEIVER_BYTES } from "../reflections/SssrAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import type { ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -1234,14 +1235,14 @@ export class SurfaceV4 {
       });
     }
     if (state.backgroundSeedGroup) {
-      const background = encoder.beginComputePass({ label: "Final Pixel/empty scene Seed" });
+      const background = beginNativeComputePass(encoder, 191, { label: "Final Pixel/empty scene Seed" });
       background.setPipeline(this.backgroundSeedPipeline!.requirePrepared());
       background.setBindGroup(0, state.backgroundSeedGroup);
       background.dispatchWorkgroups(Math.ceil(state.width / 8), Math.ceil(state.height / 8));
       background.end();
     }
     if (attachments.length !== 0) {
-      const initialize = encoder.beginRenderPass({
+      const initialize = beginNativeRenderPass(encoder, 192, {
         label: "SurfaceV4/HDR and Aux initialization",
         colorAttachments: attachments,
       });
@@ -1272,7 +1273,7 @@ export class SurfaceV4 {
           frame.scgi.command.writeBuffer(route.constants, 4, values.buffer, 0, values.byteLength);
         }
       }
-      const pass = encoder.beginComputePass({ label: "SurfaceV4/native winner shading" });
+      const pass = beginNativeComputePass(encoder, 193, { label: "SurfaceV4/native winner shading" });
       for (const [bin, route] of state.routes.entries()) {
         pass.setPipeline(route.pipeline);
         route.groups.forEach((group, index) => pass.setBindGroup(index, group));

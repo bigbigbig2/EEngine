@@ -20,7 +20,7 @@ import {
   type VirtualTextureMipRoute
 } from "./VirtualTextureAbi.js";
 import { VirtualTextureFeedback, type VirtualTextureObservation } from "./VirtualTextureFeedback.js";
-import type { ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceHandle } from "./ResourceAccounting.js";
 
 interface Pool {
   readonly texture: GPUTexture;

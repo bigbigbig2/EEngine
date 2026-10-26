@@ -1,3 +1,4 @@
+import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { authoredTexture } from "./native-surface-production-gpu.mjs";
 import { directReference, workingColor } from "./native-surface-reference.mjs";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
@@ -21,7 +22,12 @@ import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { createPackedSceneSourceFromScene } from "../../.test-dist/gpu/GpuSceneAdapter.js";
 import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
-import { summarizeGpuTimingCost } from "../../.test-dist/debug/GpuTimingCost.js";
+import {
+  beginRendererCapture,
+  finishRendererCapture,
+  ORACLE_DEVTOOLS_BUDGET
+} from "./diagnostic-fixture.mjs";
+import { nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
 import { lightSphereDistanceAttenuation } from "../../.test-dist/render/DirectLightingReference.js";
 
 const check = (condition, message) => {
@@ -104,6 +110,8 @@ export async function runCase({
   const cameraZ = lighting?.cameraZ ?? 6;
   const sampleCount = lighting?.correctnessOnly ? 1 : (lighting?.sampleCount ?? 120);
   const renderer = new Renderer({
+    imageTextureKernels: await evaluationImageKernels(),
+    devtoolsBudget: ORACLE_DEVTOOLS_BUDGET,
     autoExposure: false,
     fixedExposure: 1,
     requiredFeatures: ["timestamp-query"]
@@ -606,55 +614,22 @@ fn inspect(@builtin(local_invocation_index) index: u32) {
       addLights(count);
       lighting?.update?.(lights, count, scene);
       for (let i = 0; i < (lighting?.warmupFrames ?? 30); i++) await tick();
-      renderer.profiler.setMode("record");
-      renderer.profiler.configure({
-        enabled: true,
-        gpuSampleInterval: 1,
-        gpuCounterSampleInterval: 1,
-        gpuTimingMode: "full",
-        historyCapacity: 512
-      });
-      renderer.perf_gpu_counters_enabled = true;
-      const first = renderer.frame_count;
+      beginRendererCapture(renderer, sampleCount);
       const cpu = [];
       for (let i = 0; i < sampleCount; i++) {
-        // Full diagnostic capture has a bounded 120-frame window.
-        if (i > 0 && i % 120 === 0) renderer.profiler.configure({ gpuTimingMode: "full" });
         cpu.push(await tick());
       }
-      for (let wait = 0; wait < 100; wait++) {
-        const ready = renderer.profiler.history.filter(
-          (p) =>
-            p.frameIndex >= first && p.frameIndex < first + sampleCount && p.gpu.sampled && !p.gpu.pending
-        );
-        if (ready.length === sampleCount) break;
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
-      const profiles = renderer.profiler.history.filter(
-        (p) => p.frameIndex >= first && p.frameIndex < first + sampleCount
-      );
+      const capture = await finishRendererCapture(renderer);
+      const profiles = capture.frames;
+      const costs = profiles.map((frame) => nativeScopeSummary(renderer.devtools, frame));
       check(
-        profiles.length === sampleCount &&
-          profiles.every(
-            (p) =>
-              p.gpu.sampled && !p.gpu.pending && !p.counters["gpu.timing.truncated"] && p.submits.count === 1
-          ),
-        "Incomplete/ambiguous production timestamps or multiple submits"
+        profiles.length === sampleCount && costs.every((scope) => scope.complete),
+        "Incomplete native query coverage"
       );
-      const costs = profiles.map((p) => summarizeGpuTimingCost(p.gpu.segments));
-      const stage = profiles.map((p) =>
-        p.gpu.segments
-          .filter((s) => s.scope === "stage" && s.label.endsWith("/native-surface"))
-          .reduce((n, s) => n + s.durationMs, 0)
-      );
+      const stage = costs.map((scope) => scope.stageScopeSumMs.surface ?? null);
       check(
-        stage.every((v) => v > 0),
-        `Required native Surface stage scope missing: ${JSON.stringify(
-          profiles
-            .filter((_, index) => stage[index] <= 0)
-            .slice(0, 1)
-            .map((profile) => ({ frame: profile.frameIndex, segments: profile.gpu.segments }))
-        )}`
+        stage.every((value) => value !== null && value > 0),
+        "Required native Surface scope missing"
       );
       const outputs = await inspect();
       const collection = renderer._environments.get(scene).lights;
@@ -751,17 +726,14 @@ fn inspect(@builtin(local_invocation_index) index: u32) {
           );
         });
       }
-      const fields = [
-        "surfacePassSumMs",
-        "surfaceManagementMs",
-        "surfaceEvaluationMs",
-        "passSumMs",
-        "commandSpanMs"
-      ];
       const memory = renderer.memoryEvidence();
-      const passLabels = [
+      const scopeIds = [
         ...new Set(
-          profiles.flatMap((p) => p.gpu.segments.filter((s) => s.scope === "pass").map((s) => s.label))
+          profiles.flatMap((frame) =>
+            frame.timings
+              .filter((t) => renderer.devtools.catalog.scope(t.scopeId).domain === "gpu")
+              .map((t) => t.scopeId)
+          )
         )
       ];
       records.push({
@@ -783,14 +755,18 @@ fn inspect(@builtin(local_invocation_index) index: u32) {
         maxDirectDeltaError,
         inspectedSamples: outputs.samples.length,
         independentSamples: complex ? 0 : outputs.samples.length,
-        gpu: Object.fromEntries(fields.map((key) => [key, distribution(costs.map((c) => c[key] ?? 0))])),
-        nativeSpanMs: distribution(stage),
+        gpu: {
+          nativeScopeSumMs: distribution(costs.map((c) => c.scopeSumMs)),
+          elapsedFrameMs: null,
+          coverage: "Native pass queries; copy/clear/gaps are unmeasured"
+        },
+        surfaceNativeScopeSumMs: distribution(stage),
         cpuRenderMs: distribution(cpu),
         memory,
         diagnosticReferenceBytes: referenceSurface?.allocatedBytes ?? 0,
         clusterObservation: outputs.clusters,
         constructedLocalLighting: await construction?.record(profiles),
-        dispatches: distribution(profiles.map((p) => p.counters["gpu.commands.dispatch"] ?? 0)),
+        dispatches: { status: "not-instrumented", value: null },
         actualLights,
         actualDirectionals: collection.directionalLights.count,
         lightConfiguration: lighting
@@ -816,27 +792,15 @@ fn inspect(@builtin(local_invocation_index) index: u32) {
               }
             }
           : undefined,
-        raw: lighting
-          ? profiles.map((profile, i) => ({
-              frameIndex: profile.frameIndex,
-              cpuRenderMs: cpu[i],
-              segments: profile.gpu.segments,
-              counters: profile.counters,
-              submits: profile.submits,
-              cpuOwners: profile.cpuMs,
-              graph: profile.graph,
-              gpuCounters: profile.gpuCounters
-            }))
-          : undefined,
-        counters: profiles[0].counters,
+        capture,
         passes: Object.fromEntries(
-          passLabels.map((label) => [
-            label,
+          scopeIds.map((id) => [
+            renderer.devtools.catalog.scope(id).name,
             distribution(
-              profiles.map((p) =>
-                p.gpu.segments
-                  .filter((s) => s.scope === "pass" && s.label === label)
-                  .reduce((sum, s) => sum + s.durationMs, 0)
+              profiles.map((frame) =>
+                frame.timings
+                  .filter((t) => t.scopeId === id && t.status === "available")
+                  .reduce((sum, t) => sum + t.durationMs, 0)
               )
             )
           ])

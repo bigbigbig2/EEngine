@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { atmosphereLutStages } from "../../shaders/atmosphere/lut.js";
 
@@ -72,7 +73,7 @@ export class AtmosphereLutResources {
     if (this.state === "ready" && !replace) return null;
     const next = this.state === "ready" ? this.createSet() : this.active;
     for (const stage of next.stages) {
-      const pass = encoder.beginComputePass({ label: `Atmosphere/${stage.name}` });
+      const pass = beginNativeComputePass(encoder, 135, { label: `Atmosphere/${stage.name}` });
       pass.setPipeline(stage.pipeline.requirePrepared());
       stage.group ??= this.device.createBindGroup({
         layout: stage.pipeline.requirePrepared().getBindGroupLayout(0),

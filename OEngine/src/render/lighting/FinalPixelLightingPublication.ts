@@ -5,7 +5,7 @@ import {
 } from "../../gpu/FinalPixelAbi.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
-import type { ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
 export interface FinalPixelLightingFrame {
   readonly plan: FinalPixelLightingDirectoryPlan;

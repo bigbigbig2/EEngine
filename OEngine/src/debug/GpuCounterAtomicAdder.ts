@@ -72,7 +72,7 @@ export class GpuCounterAtomicAdder {
       label: `R0 GPU counter atomic add/${field}`,
       pipeline: PIPELINE,
       bindings: [[{ buffer: counters }, { buffer: paramsBuffer }]],
-    });
+    }, 211);
     pass.dispatchWorkgroups(1, 1, 1);
     pass.end();
   }

@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
@@ -122,7 +123,7 @@ export class AerialPerspectivePass {
           { binding: 9, resource: { buffer: resources.get(input.preExposure) as GPUBuffer } },
         ],
       });
-      const pass = command.beginComputePass({ label: "Environment/Aerial Perspective" });
+      const pass = beginNativeComputePass(command, 164, { label: "Environment/Aerial Perspective" });
       pass.setPipeline(this.pipeline.requirePrepared());
       pass.setBindGroup(0, bind);
       pass.dispatchWorkgroups(Math.ceil(input.width / 8), Math.ceil(input.height / 8));

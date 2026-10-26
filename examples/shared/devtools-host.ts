@@ -1,0 +1,205 @@
+import {
+  DEFAULT_RENDERER_DEVTOOLS_BUDGET,
+  prepareRendererProfile,
+  readDevToolsFrames,
+  type Renderer,
+  type RendererConfig
+} from "../../OEngine/src/index.ts";
+
+export const DEMO_CAPTURE_BUDGET = Object.freeze({
+  ...DEFAULT_RENDERER_DEVTOOLS_BUDGET,
+  captureFrames: 512,
+  maxBytes: 512 * 1024 * 1024
+});
+
+export function demoDiagnosticExperiment(query: URLSearchParams): RendererConfig["diagnosticExperiment"] {
+  const slice = query.get("nativeCostSlice");
+  if (slice !== null && !["A", "B0", "B", "C", "D", "E", "F", "G", "K"].includes(slice)) {
+    throw new Error("Unknown or retired diagnostic shader slice");
+  }
+  return Object.freeze({
+    nativeCostSlice:
+      (slice as NonNullable<RendererConfig["diagnosticExperiment"]>["nativeCostSlice"]) ?? undefined,
+    vsmReceiverDemand: query.get("vsmDemandDiagnostics") === "1"
+  });
+}
+
+/** Demo automation glue only. Every frame/capture read comes from the Renderer Runtime. */
+export function createDevToolsHost(options: {
+  renderer: () => Renderer | undefined;
+  report: () => unknown;
+  release: () => Promise<void>;
+  setCamera: (
+    position: readonly [number, number, number],
+    target: readonly [number, number, number],
+    cut: boolean
+  ) => void;
+  closeView: () => void;
+  observations?: () => unknown;
+}) {
+  const owner = () => {
+    const renderer = options.renderer();
+    if (!renderer?.device) {
+      throw new Error("Renderer is not initialized");
+    }
+    return renderer;
+  };
+  return {
+    status() {
+      const renderer = options.renderer();
+      if (!renderer?.device) {
+        return {
+          ready: false,
+          frame: 0,
+          deviceLost: false,
+          diagnosticFailure: null,
+          mode: "off",
+          capture: null,
+          capacities: null,
+          deviceMonitor: null
+        };
+      }
+      return {
+        ready: true,
+        frame: renderer.frame_count,
+        deviceLost: renderer.deviceLost,
+        diagnosticFailure: renderer.devtoolsFailure,
+        mode: renderer.devtools.mode,
+        capture: renderer.devtools.captureProgress,
+        capacities: renderer.devtools.capacities,
+        deviceMonitor: renderer.devtools.jobRecords().find((job) => job.kind === "device-monitor") ?? null
+      };
+    },
+    metadata(engine: { version: string | null; commit: string | null; dirty: boolean | null }) {
+      owner().devtools.setCaptureMetadata({ engine });
+    },
+    select(options: { enabled: boolean; timestampEveryAttempts?: number; vsmHeaders?: boolean }) {
+      const runtime = owner().devtools;
+      runtime.selectProfile(
+        prepareRendererProfile(runtime, {
+          mode: "live",
+          timestampEveryAttempts: options.timestampEveryAttempts ?? 4,
+          vsmHeaders: options.vsmHeaders
+        })
+      );
+      runtime.setMode(options.enabled ? "live" : "off");
+    },
+    beginCapture(options: {
+      frames: number;
+      warmup?: number;
+      timestampEveryAttempts?: number;
+      vsmHeaders?: boolean;
+    }) {
+      const runtime = owner().devtools,
+        capacity = runtime.capacities;
+      if (runtime.captureState === "finalized" || runtime.captureState === "partial") {
+        runtime.releaseCapture();
+      }
+      runtime.startCapture({
+        profileId: prepareRendererProfile(runtime, {
+          mode: "capture",
+          timestampEveryAttempts: options.timestampEveryAttempts ?? 1,
+          vsmHeaders: options.vsmHeaders
+        }),
+        warmupSuccessfulFrames: options.warmup ?? 0,
+        limits: {
+          maxFrames: options.frames,
+          maxBytes: capacity.budgetBytes,
+          maxSpansPerFrame: capacity.spansPerFrame,
+          maxMetricSamplesPerFrame: capacity.metricsPerFrame,
+          maxJobs: capacity.maxJobs,
+          maxTopologyVersions: capacity.maxTopologies,
+          prepareTimeoutMs: 120000,
+          warmupTimeoutMs: 120000,
+          maxRecordDurationMs: 120000,
+          drainTimeoutMs: 10000
+        }
+      });
+      runtime.capturePrepared();
+      return runtime.captureProgress;
+    },
+    capture() {
+      return owner().devtools.captureDocument();
+    },
+    releaseCapture() {
+      owner().devtools.releaseCapture();
+    },
+    frames() {
+      return readDevToolsFrames(owner().devtools);
+    },
+    observations() {
+      return options.observations?.() ?? null;
+    },
+    temporal() {
+      return owner().temporalHistoryEvidence();
+    },
+    vsm() {
+      return { capabilities: owner().vsmCapabilities, diagnostics: owner().vsmDiagnostics() };
+    },
+    setVsm(settings: Parameters<Renderer["setVsmSettings"]>[0]) {
+      owner().setVsmSettings(settings);
+    },
+    resources() {
+      return {
+        observedAtHostMs: performance.now(),
+        sourceFrame: null,
+        ledger: owner().graphics.resource_accounting.snapshot(),
+        coverage: "Tracked engine resources; not driver VRAM"
+      };
+    },
+    setEffects(settings: {
+      ao?: boolean;
+      sssr?: boolean;
+      temporal?: boolean;
+      bloom?: boolean;
+      shadows?: boolean;
+      hzb?: boolean;
+      lateHzb?: boolean;
+      renderScale?: number;
+      admissionProfile?: "latency" | "throughput";
+    }) {
+      const renderer = owner();
+      if (settings.ao !== undefined) {
+        renderer.setAmbientOcclusionSettings({ enabled: settings.ao });
+      }
+      if (settings.sssr !== undefined) {
+        renderer.setScreenSpaceReflectionsSettings({ enabled: settings.sssr });
+      }
+      if (settings.temporal !== undefined) {
+        renderer.fsr3_enabled = settings.temporal;
+        renderer.temporal_jitter_enabled = settings.temporal;
+      }
+      if (settings.bloom !== undefined) {
+        renderer.bloom_enabled = settings.bloom;
+      }
+      if (settings.shadows !== undefined) {
+        renderer.shadowVisibilityEnabled = settings.shadows;
+      }
+      if (settings.hzb !== undefined) {
+        renderer.packed_visibility_hzb_enabled = settings.hzb;
+      }
+      if (settings.lateHzb !== undefined) {
+        renderer.packed_visibility_current_hzb_late_recheck_enabled = settings.lateHzb;
+      }
+      if (settings.renderScale !== undefined) {
+        renderer.setResolutionScale(settings.renderScale);
+      }
+      if (settings.admissionProfile !== undefined) {
+        renderer.frameAdmissionProfile = settings.admissionProfile;
+      }
+      renderer.invalidateTemporalHistory();
+    },
+    setCamera(
+      position: readonly [number, number, number],
+      target: readonly [number, number, number],
+      cut = true
+    ) {
+      options.setCamera(position, target, cut);
+    },
+    closeView() {
+      options.closeView();
+    },
+    report: options.report,
+    release: options.release
+  };
+}

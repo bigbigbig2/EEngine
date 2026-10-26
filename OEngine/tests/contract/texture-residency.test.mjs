@@ -5,7 +5,7 @@ import { fixtureImageSource } from "../oracle/texture-fixture.mjs";
 import { TextureResidency } from "../../.test-dist/gpu/TextureResidency.js";
 import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
 import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
-import { ResourceAccounting } from "../../.test-dist/debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 const tick = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 function deferred() {
   let resolve, reject;

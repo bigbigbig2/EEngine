@@ -1,4 +1,5 @@
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
+import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 import type { GeometryQueryInstanceSnapshot } from "./GeometryQueryInstanceSnapshot.js";
@@ -112,7 +113,7 @@ export class GeometryQueryTransforms {
     if (this.source.count === 0) {
       return;
     }
-    const pass = command.gpu_encoder.beginComputePass({ label: "Geometry/shared query transforms" });
+    const pass = beginNativeComputePass(command.gpu_encoder, 101, { label: "Geometry/shared query transforms" });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.group);
     pass.dispatchWorkgroups(Math.ceil(this.source.count / 128));

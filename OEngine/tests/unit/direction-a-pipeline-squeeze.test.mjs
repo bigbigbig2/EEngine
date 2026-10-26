@@ -23,7 +23,7 @@ const { nativeTemporalSeedWgsl, NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL } =
   await import("../../.test-dist/shaders/native_temporal_seed.js");
 const { NATIVE_TEMPORAL_V2_ANALYZE_WGSL } = await import("../../.test-dist/shaders/native_temporal_amd.js");
 const { NativeTemporalSeed } = await import("../../.test-dist/render/temporal/NativeTemporalSeed.js");
-const { ResourceAccounting } = await import("../../.test-dist/debug/profiling/ResourceAccounting.js");
+const { ResourceAccounting } = await import("../../.test-dist/gpu/ResourceAccounting.js");
 const { buildFrameProgram } = await import("../../.test-dist/render/program/FrameProgram.js");
 
 test("A1: SurfaceV4 retains exact single-triangle broadcast in uniform control flow for compact and dense profiles", () => {

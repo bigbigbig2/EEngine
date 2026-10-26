@@ -1,10 +1,11 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import type { NativeTemporalSeed } from "./NativeTemporalSeed.js";
-import type { ResourceAccounting, ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { Fsr3RcasPass, packFsr3RcasConstants } from "../passes/fsr3/Fsr3RcasPass.js";
 import {
@@ -827,7 +828,7 @@ export class NativeTemporalV2 {
     if (!this.pending) {
       throw new Error("Native Temporal V2 has no pending frame");
     }
-    const pass = command.beginComputePass({ label: owner.pipeline.label });
+    const pass = beginNativeComputePass(command, 197, { label: owner.pipeline.label });
     pass.setPipeline(owner.pipeline.requirePrepared());
     pass.setBindGroup(0, this.groups.create(this.device, { layout: owner.layout, entries }));
     pass.dispatchWorkgroups(Math.ceil(width / divisor), Math.ceil(height / divisor));

@@ -1,5 +1,5 @@
 /** Version of the JSON contract shared by OEngine benchmark artifacts. */
-export const BENCHMARK_RESULT_SCHEMA_VERSION = 4;
+export const BENCHMARK_RESULT_SCHEMA_VERSION = 5;
 
 export type BenchmarkPowerPreference = GPUPowerPreference | "unknown";
 

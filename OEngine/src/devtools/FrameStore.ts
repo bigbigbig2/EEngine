@@ -103,6 +103,8 @@ export function storeAllocationBytes(budget: StoreBudget): number {
     frames *
       (H.Count * 8 +
         8 +
+        REASON_LIMIT * 2 +
+        8 +
         (budget.maxJobs + budget.maxObservations) * 8 +
         budget.metricsPerFrame * metricBytes +
         budget.spansPerFrame * timingBytes) +
@@ -129,6 +131,7 @@ export class FrameStore {
   private readonly timingReasons: (string | null)[];
   private readonly clocks: (string | null)[];
   private readonly profiles: (PreparedProfile | null)[];
+  private readonly frameReasons: (string | null)[];
   private readonly jobIds: number[][];
   private readonly observationIds: number[][];
   private liveCursor = 0;
@@ -160,6 +163,7 @@ export class FrameStore {
     this.timingReasons = new Array(count * budget.spansPerFrame).fill(null);
     this.clocks = new Array(count * budget.spansPerFrame).fill(null);
     this.profiles = new Array(count).fill(null);
+    this.frameReasons = new Array(count).fill(null);
     this.jobIds = Array.from({ length: count }, () => []);
     this.observationIds = Array.from({ length: count }, () => []);
     this.typedArrayBytes =
@@ -243,6 +247,7 @@ export class FrameStore {
     this.observationIds[slot]!.length = 0;
     this.put(slot, H.Outcome, 3);
     this.profiles[slot] = profile;
+    this.frameReasons[slot] = null;
     this.put(slot, H.MetricCount, profile.metrics.length);
     for (let index = 0; index < profile.metrics.length; index++) {
       const selection = profile.metrics[index]!;
@@ -670,7 +675,10 @@ export class FrameStore {
       metrics: [],
       observationIds: [...this.observationIds[slot]!],
       jobIds: [...this.jobIds[slot]!],
-      incompleteReasons: this.get(slot, H.Dropped) > 0 ? ["span-capacity-exceeded"] : []
+      incompleteReasons: [
+        ...(this.get(slot, H.Dropped) > 0 ? ["span-capacity-exceeded"] : []),
+        ...(this.frameReasons[slot] ? [this.frameReasons[slot]!] : [])
+      ]
     };
     for (let index = 0; index < this.get(slot, H.MetricCount); index++) {
       const sample = this.metricOffset(slot, index);
@@ -764,7 +772,13 @@ export class FrameStore {
   releaseCapture(): void {
     for (let slot = this.budget.liveFrames; slot < this.profiles.length; slot++) {
       this.profiles[slot] = null;
+      this.frameReasons[slot] = null;
+      this.jobIds[slot]!.length = 0;
+      this.observationIds[slot]!.length = 0;
     }
+    this.metricReasons.fill(null, this.budget.liveFrames * this.budget.metricsPerFrame);
+    this.timingReasons.fill(null, this.budget.liveFrames * this.budget.spansPerFrame);
+    this.clocks.fill(null, this.budget.liveFrames * this.budget.spansPerFrame);
     this.captureCount = 0;
     this.captureCursor = 0;
     this.captureReservations = 0;
@@ -779,6 +793,7 @@ export class FrameStore {
         changed = true;
       }
       this.profiles[slot] = null;
+      this.frameReasons[slot] = null;
       this.jobIds[slot]!.length = 0;
       this.observationIds[slot]!.length = 0;
     }
@@ -798,6 +813,38 @@ export class FrameStore {
       }
     }
     return false;
+  }
+  hasOpenAttempts(): boolean {
+    for (let slot = 0; slot < this.profiles.length; slot++) {
+      if (this.profiles[slot] && this.get(slot, H.Open) === 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+  markIncomplete(handle: FrameHandle, reason: string): void {
+    this.require(handle);
+    boundedText(reason);
+    if (!this.isOpen(handle)) {
+      throw new Error("Incomplete reason needs an open attempt");
+    }
+    this.frameReasons[handle.slot] ??= reason;
+    this.publish(handle.slot);
+  }
+  directoryReferences(): { topologies: Set<number>; configurations: Set<number> } {
+    const topologies = new Set<number>(),
+      configurations = new Set<number>();
+    for (let slot = 0; slot < this.profiles.length; slot++) {
+      if (!this.profiles[slot]) {
+        continue;
+      }
+      configurations.add(this.get(slot, H.Config));
+      const topology = this.get(slot, H.Topology);
+      if (topology >= 0) {
+        topologies.add(topology);
+      }
+    }
+    return { topologies, configurations };
   }
 
   attach(handle: FrameHandle, kind: "job" | "observation", id: number): void {
@@ -819,6 +866,30 @@ export class FrameStore {
 
   getAttemptOutcome(handle: FrameHandle): CapturedFrame["outcome"] | null {
     return this.matches(handle) ? OUTCOMES[this.get(handle.slot, H.Outcome)]! : null;
+  }
+
+  associateTopology(handle: FrameHandle, topologyId: number): void {
+    this.require(handle);
+    if (!this.isOpen(handle)) {
+      throw new Error("Topology association needs an open attempt");
+    }
+    const previous = this.get(handle.slot, H.Topology);
+    if (previous !== -1 && previous !== topologyId) {
+      throw new Error("Attempt already owns another topology");
+    }
+    this.put(handle.slot, H.Topology, topologyId);
+    this.publish(handle.slot);
+  }
+  associateTemporal(handle: FrameHandle, revision: number, index: number): void {
+    this.require(handle);
+    assertSerial(revision, "temporal revision");
+    assertSerial(index, "temporal index");
+    if (!this.isOpen(handle)) {
+      throw new Error("Temporal context needs an open attempt");
+    }
+    this.put(handle.slot, H.TemporalRevision, revision);
+    this.put(handle.slot, H.TemporalIndex, index);
+    this.publish(handle.slot);
   }
 
   getContext(handle: FrameHandle): FrameContext | null {

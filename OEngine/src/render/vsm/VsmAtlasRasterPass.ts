@@ -1,3 +1,4 @@
+import { beginNativeRenderPass, beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { VSM_DEFAULT_SETTINGS } from "./VsmSettings.js";
 import {
   VSM_DIMENSIONS_WORD,
@@ -281,7 +282,7 @@ export class VsmAtlasRasterPass {
         command,
         resolved.get(data.camera) as GPUBuffer,
         () =>
-          command.beginRenderPass({
+          beginNativeRenderPass(command, 199, {
             label: "VSM/page-confined triangle raster",
             colorAttachments: [],
             depthStencilAttachment: {
@@ -351,7 +352,7 @@ export class VsmAtlasRasterPass {
           { buffer: resolved.get(committedMutations) as GPUBuffer }
         ]
       });
-      const pass = command.beginComputePass({ label: "VSM/content commit" });
+      const pass = beginNativeComputePass(command, 200, { label: "VSM/content commit" });
       pass.setPipeline(this.commitPipeline.requirePrepared());
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(Math.ceil(data.resources.capabilities.residentSlots / 64));
@@ -360,11 +361,10 @@ export class VsmAtlasRasterPass {
       // pass wrote this frame's selection: word 0 is the dirty candidate count,
       // word 1 the bounded complete-page selection.
       const allocationBuffer = resolved.get(data.allocation) as GPUBuffer;
-      this.graphics.profiler.copyGpuCounter(command, "vsmDirtyPagesDirty", allocationBuffer, 0);
-      this.graphics.profiler.copyGpuCounter(command, "vsmDirtyPagesSelected", allocationBuffer, 4);
+      command.diagnostics?.copyCounter( "vsmDirtyPagesDirty", allocationBuffer, 0);
+      command.diagnostics?.copyCounter( "vsmDirtyPagesSelected", allocationBuffer, 4);
       if (data.resources.overflowCounters) {
-        this.graphics.profiler.copyGpuCounter(
-          command,
+        command.diagnostics?.copyCounter(
           "vsmDirtyPagesPending",
           data.resources.overflowCounters,
           28
@@ -393,7 +393,7 @@ export class VsmAtlasRasterPass {
             { buffer: resolved.get(data.contentVersion) as GPUBuffer }
           ]
         });
-        const pass = command.beginComputePass({ label: "VSM/publish sampled content version" });
+        const pass = beginNativeComputePass(command, 201, { label: "VSM/publish sampled content version" });
         pass.setPipeline(this.contentPipeline.requirePrepared());
         pass.setBindGroup(0, group);
         pass.dispatchWorkgroups(1);

@@ -45,39 +45,63 @@ function formalAssetPlugin() {
   return {
     name: "oengine-formal-local-assets",
     configureServer(server: import("vite").ViteDevServer) {
-      const cookedRoot = resolve(root, "../.local/models/dungeon-vt-cooked");
+      const cookedRoot = resolve(
+        root,
+        "../examples/integrated/dungeon-warkarma-texture-compression/assets/cooked"
+      );
       server.middlewares.use("/assets/texture-dungeon/cooked", async (request, response) => {
         try {
           const name = decodeURIComponent((request.url ?? "").split("?")[0]!.slice(1));
           const path = resolve(cookedRoot, name);
           const child = relative(cookedRoot, path);
-          if (!child || child.startsWith("..") || isAbsolute(child) || /[\\\x00]/.test(name) ||
-              !/\.(?:json|oescene|oegpack|bin|avif|png)$/u.test(name)) {
-            response.writeHead(403).end(); return;
+          if (
+            !child ||
+            child.startsWith("..") ||
+            isAbsolute(child) ||
+            /[\\\x00]/.test(name) ||
+            !/\.(?:json|oescene|oegpack|bin|avif|png)$/u.test(name)
+          ) {
+            response.writeHead(403).end();
+            return;
           }
-          if (request.method !== "GET" && request.method !== "HEAD") { response.writeHead(405).end(); return; }
+          if (request.method !== "GET" && request.method !== "HEAD") {
+            response.writeHead(405).end();
+            return;
+          }
           const size = statSync(path).size;
           const range = request.headers.range;
           const match = /^bytes=(\d+)-(\d*)$/u.exec(range ?? "");
           const start = match ? Number(match[1]) : 0;
           const end = match?.[2] ? Number(match[2]) : size - 1;
-          if ((range && !match) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
-              start < 0 || end < start || end >= size) {
-            response.writeHead(416, { "Content-Range": `bytes */${size}` }).end(); return;
+          if (
+            (range && !match) ||
+            !Number.isSafeInteger(start) ||
+            !Number.isSafeInteger(end) ||
+            start < 0 ||
+            end < start ||
+            end >= size
+          ) {
+            response.writeHead(416, { "Content-Range": `bytes */${size}` }).end();
+            return;
           }
           response.writeHead(match ? 206 : 200, {
-            "Accept-Ranges": "bytes", "Content-Length": end - start + 1,
+            "Accept-Ranges": "bytes",
+            "Content-Length": end - start + 1,
             "Content-Type": name.endsWith(".json") ? "application/json" : "application/octet-stream",
             "Cache-Control": "no-store",
             ...(match ? { "Content-Range": `bytes ${start}-${end}/${size}` } : {})
           });
-          if (request.method === "HEAD") { response.end(); return; }
+          if (request.method === "HEAD") {
+            response.end();
+            return;
+          }
           const stream = createReadStream(path, { start, end });
           response.on("close", () => stream.destroy());
           stream.on("error", (error) => response.destroy(error));
           stream.pipe(response);
         } catch (error) {
-          if (response.headersSent) response.destroy(error instanceof Error ? error : new Error(String(error)));
+          if (response.headersSent)
+            response.destroy(error instanceof Error ? error : new Error(String(error)));
           else response.writeHead(404).end("Final Dungeon product is not mounted");
         }
       });

@@ -1,3 +1,4 @@
+import { validationImageKernels } from "../../harness/image-kernels.ts";
 import {
   Renderer,
   Scene,
@@ -72,6 +73,7 @@ async function run() {
     });
     const started = performance.now();
     renderer = new Renderer({
+        imageTextureKernels: await validationImageKernels(),
       autoExposure: false,
       fixedExposure: 1,
       requiredFeatures: ["timestamp-query"],

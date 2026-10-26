@@ -28,7 +28,7 @@ try {
     const { FrameGeometryArena } = await import("/OEngine/.test-dist/render/FrameGeometryArena.js");
     const { WinnerPrimitiveInterpolation } = await import("/OEngine/.test-dist/render/surface/WinnerPrimitiveInterpolation.js");
     const { winnerPrimitiveArenaConsumerWgsl } = await import("/OEngine/.test-dist/shaders/winner_primitive_work.js");
-    const { ResourceAccounting } = await import("/OEngine/.test-dist/debug/profiling/ResourceAccounting.js");
+    const { ResourceAccounting } = await import("/OEngine/.test-dist/gpu/ResourceAccounting.js");
     const { homogeneousInterpolationReference } = await import("/OEngine/tests/helpers/homogeneous-interpolation-reference.mjs");
     const check = (condition, message) => { if (!condition) throw new Error(message); };
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });

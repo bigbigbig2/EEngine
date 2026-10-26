@@ -1,3 +1,5 @@
+import { validationImageKernels } from "../../harness/image-kernels.ts";
+import { captureRendererFrames, VALIDATION_DEVTOOLS_BUDGET } from "../../src/devtools-capture.ts";
 import {
   Renderer,
   Scene,
@@ -10,10 +12,9 @@ import {
   type MultiProductSceneHandles,
 } from "../../../OEngine/src/index.ts";
 import { decodeFloat16 } from "../../../OEngine/src/core/Float16.ts";
-import { summarizeGpuTimingCost } from "../../../OEngine/src/debug/GpuTimingCost.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
 import type { SurfaceV4, NativeSurfaceFrame } from "../../../OEngine/src/render/surface/SurfaceV4.ts";
-import type { LocalLightWorkGenerator } from "../../../OEngine/src/render/lighting/LocalLightWorkGenerator.ts";
+import type { LocalLightWorkGenerator, LocalLightWorkFrame } from "../../../OEngine/src/render/lighting/LocalLightWorkGenerator.ts";
 import type { GPULightCollection } from "../../../OEngine/src/gpu/LightDatabase.ts";
 import { createValidationController, attachGpuErrorCollection } from "../../harness/browser.ts";
 
@@ -110,6 +111,7 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
       });
       const started = performance.now();
       renderer = new Renderer({
+        imageTextureKernels: await validationImageKernels(),devtoolsBudget:VALIDATION_DEVTOOLS_BUDGET,
         autoExposure: false,
         fixedExposure: 1,
         requiredFeatures: ["timestamp-query"],
@@ -249,6 +251,8 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
       controller.transition("warming");
       let gpu = renderer.device;
       let currentCpu = { publication: 0, prepare: 0, encode: 0 };
+      let localLightFrame:LocalLightWorkFrame|undefined;
+      let lightHeaderCapture:GPUBuffer|undefined;
       const lightCpu = new Map<number, typeof currentCpu>();
       const hooked = new WeakSet<object>();
       const observeLightingCpu = () => {
@@ -260,7 +264,8 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
           owner.prepare = (request) => {
             const begin = performance.now();
             try {
-              return prepare(request);
+              localLightFrame=prepare(request);
+              return localLightFrame;
             } finally {
               currentCpu.prepare += performance.now() - begin;
             }
@@ -333,6 +338,11 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
         surface.encode = (encoder) => {
           encode(encoder);
           if (!inspectNext) return;
+          if(lighting){
+            check(localLightFrame,"Missing real local-light frame");
+            lightHeaderCapture=gpu.createBuffer({label:"Acceptance/local light admitted",size:4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+            encoder.copyBufferToBuffer(localLightFrame.data,24,lightHeaderCapture,0,4);
+          }
           check(prepared?.output, "Missing actual production HDR");
           const row = Math.ceil((prepared.width * 8) / 256) * 256;
           capture = gpu.createBuffer({
@@ -382,19 +392,15 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
         winnerCapture.unmap();
         winnerCapture.destroy();
         winnerCapture = undefined;
+        if(lighting){
+          check(lightHeaderCapture,"Missing local-light header copy");
+          await lightHeaderCapture.mapAsync(GPUMapMode.READ);
+          check(new Uint32Array(lightHeaderCapture.getMappedRange())[0]===32,"Production lighting lost authored local lights");
+          lightHeaderCapture.unmap();lightHeaderCapture.destroy();lightHeaderCapture=undefined;
+        }
         check(nonzero > 0 && visible > 0, "Authored scene produced empty HDR/Geometry winners");
         return { nonzero, visible, width: prepared.width, height: prepared.height };
       };
-      renderer.profiler.setMode("record");
-      renderer.profiler.configure({
-        enabled: true,
-        warmupFrames: 0,
-        gpuSampleInterval: 1,
-        gpuCounterSampleInterval: 1,
-        gpuTimingMode: "full",
-        historyCapacity: 512,
-      });
-      renderer.perf_gpu_counters_enabled = true;
       const records = [];
       controller.transition("sampling");
       for (const [name, distance] of [
@@ -407,60 +413,15 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
         const sampleFrames = lighting ? 120 : 48;
         const normalCpu: number[] = [];
         if (lighting) {
-          renderer.profiler.configure({ enabled: false });
-          renderer.perf_gpu_counters_enabled = false;
+          renderer.devtools.setMode("off");
           for (let frame = 0; frame < 30; frame++) await tick();
           for (let frame = 0; frame < sampleFrames; frame++) normalCpu.push(await tick());
-          renderer.profiler.setMode("record");
-          renderer.profiler.configure({
-            enabled: true,
-            gpuTimingMode: "full",
-            gpuSampleInterval: 1,
-            gpuCounterSampleInterval: 1,
-          });
-          renderer.perf_gpu_counters_enabled = true;
         }
-        // A full capture is deliberately bounded to 120 frames by the existing
-        // profiler. Rearm each segment so both 30+48 windows retain pass timings.
-        renderer.profiler.configure({ gpuTimingMode: "full" });
-        for (let frame = 0; frame < 30; ++frame) await tick();
-        if (lighting) renderer.profiler.configure({ gpuTimingMode: "full" });
-        const first = renderer.frame_count;
-        const cpu = [];
-        for (let frame = 0; frame < sampleFrames; ++frame) cpu.push(await tick());
-        for (let attempt = 0; attempt < 100; ++attempt) {
-          const count = renderer.profiler.history.filter(
-            (p) =>
-              p.frameIndex >= first && p.frameIndex < first + sampleFrames && p.gpu.sampled && !p.gpu.pending,
-          ).length;
-          if (count === sampleFrames) break;
-          await new Promise((resolve) => setTimeout(resolve, 5));
-        }
-        const profiles = renderer.profiler.history.filter(
-          (p) => p.frameIndex >= first && p.frameIndex < first + sampleFrames,
-        );
-        check(
-          profiles.length === sampleFrames &&
-            profiles.every(
-              (p) =>
-                p.gpu.sampled &&
-                !p.gpu.pending &&
-                !p.counters["gpu.timing.truncated"] &&
-                p.submits.count === 1 &&
-                p.gpu.mode === "full" &&
-                p.gpu.segments.some(
-                  (segment) => segment.scope === "pass" && segment.label.includes("Geometry/frame_"),
-                ),
-            ),
-          "Incomplete production timing or extra submit",
-        );
-        const costs = profiles.map((p) => summarizeGpuTimingCost(p.gpu.segments));
-        if (lighting) {
-          check(
-            profiles.every((p) => p.gpuCounters?.values.localLightAdmitted === 32),
-            "Production lighting lost authored local lights",
-          );
-        }
+        const sampled=await captureRendererFrames(renderer,{frames:sampleFrames,warmup:30,tick,vsmHeaders:true});
+        const profiles=sampled.capture.frames,cpu=sampled.hostSamples,costs=sampled.scopeSummaries;
+        const scopes=new Map(sampled.capture.catalogs.scopes.map(scope=>[scope.id,scope]));
+        check(profiles.every(frame=>frame.outcome==="submitted"&&frame.timings.some(timing=>timing.status==="available"&&scopes.get(timing.scopeId)?.owner==="FrameGeometryVertices")),"Missing real geometry reconstruction scope");
+        check(new Set(profiles.map(frame=>frame.context.submissionSerial)).size===sampleFrames,"Submitted frame identity repeated");
         records.push({
           name,
           cpuEncodeMs: distribution(cpu),
@@ -472,18 +433,18 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
                 ["publication", "prepare", "encode"].map((key) => [
                   key,
                   distribution(
-                    profiles.map((p) => lightCpu.get(p.frameIndex)![key as keyof typeof currentCpu]),
+                    profiles.map((p) => lightCpu.get(p.context.rendererFrameIndex)![key as keyof typeof currentCpu]),
                   ),
                 ]),
               )
             : null,
-          gpuFrameMs: distribution(
+          nativeScopeSumMs: distribution(
             costs.map((c) => {
-              check(c.commandSpanMs !== null, "No frame span");
-              return c.commandSpanMs;
+              check(c.scopeSumMs !== null, "No native scope duration sum");
+              return c.scopeSumMs;
             }),
           ),
-          profiles,
+          capture:sampled.capture,
           output: await inspect(),
           memory: renderer.memoryEvidence(),
           productCapacity: geometryProductGpuBudgetEvidence(gpu),

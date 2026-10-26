@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { geometryQueryPipelines } from "../../gpu/GeometryQueryPipelines.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import type { ScgiQueryScene } from "./ScgiQueryScene.js";
@@ -173,7 +174,7 @@ fn finalize() {
       throw new Error("Query route is outside its admitted scene");
     }
     for (const pipeline of [this.pipeline, this.finalize]) {
-      const pass = command.beginComputePass({ label: pipeline.label });
+      const pass = beginNativeComputePass(command, 160, { label: pipeline.label });
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, group);
       if (pipeline === this.pipeline) {

@@ -1,3 +1,4 @@
+import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import { PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
 import { GpuBindGroupResourceCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -117,7 +118,7 @@ export class AuthoredEnvironmentBackgroundPass {
         outputView = outputTexture.createView();
         this.views.set(outputTexture, outputView);
       }
-      const render = command.gpu_encoder.beginRenderPass({
+      const render = beginNativeRenderPass(command.gpu_encoder, 166, {
         label: "Environment/Authored HDR background",
         colorAttachments: [{ view: outputView, loadOp: "load", storeOp: "store" }],
         depthStencilAttachment: {

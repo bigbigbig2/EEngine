@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
@@ -288,7 +289,7 @@ fn scatter(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) gr
       Math.ceil(this.rayCount / 128),
     ];
     for (let index = 0; index < this.pipelines.length; index++) {
-      const pass = command.gpu_encoder.beginComputePass({ label: this.pipelines[index]!.label });
+      const pass = beginNativeComputePass(command.gpu_encoder, 157, { label: this.pipelines[index]!.label });
       pass.setPipeline(this.pipelines[index]!);
       pass.setBindGroup(0, this.group);
       if (this.rayWork !== undefined && (index === 0 || index === this.pipelines.length - 1)) {

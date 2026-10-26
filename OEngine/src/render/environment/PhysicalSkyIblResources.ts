@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { AtmosphereLutName } from "./AtmosphereLutResources.js";
 import {
@@ -186,7 +187,7 @@ export class PhysicalSkyIblResources {
         layout: pipeline.requirePrepared().getBindGroupLayout(0),
         entries: resources.map((resource, binding) => ({ binding, resource })),
       });
-      const pass = encoder.beginComputePass({ label });
+      const pass = beginNativeComputePass(encoder, 136, { label });
       pass.setPipeline(pipeline.requirePrepared());
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(Math.ceil(size / 8), Math.ceil(size / 8));

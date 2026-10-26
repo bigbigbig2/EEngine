@@ -14,20 +14,7 @@ const sourcePackage = JSON.parse(readFileSync(path.resolve(root, "package.json")
   exports: Record<string, string>;
 };
 
-const distributableExports = Object.fromEntries(
-  Object.entries(sourcePackage.exports).map(([subpath, sourceTarget]) => {
-    if (sourceTarget.endsWith(".css")) {
-      return [subpath, "./addons/inspector/inspector.css"];
-    }
-    return [
-      subpath,
-      {
-        types: sourceTarget.replace(/^\.\/src\//, "./types/").replace(/\.ts$/, ".d.ts"),
-        import: subpath === "." ? "./shade-reconstructed.js" : "./addons/inspector/index.js",
-      },
-    ];
-  }),
-);
+const distributableExports = { ".": { types: "./types/index.d.ts", import: "./shade-reconstructed.js" } };
 
 const distributablePackage = {
   name: sourcePackage.name,
@@ -38,7 +25,7 @@ const distributablePackage = {
   module: "./shade-reconstructed.js",
   types: "./types/index.d.ts",
   exports: distributableExports,
-  sideEffects: ["./shade-reconstructed.js"],
+  sideEffects: ["./shade-reconstructed.js"]
 };
 
 const nativeAssets = [
@@ -47,11 +34,11 @@ const nativeAssets = [
   ["avif_dec.wasm", "src/loaders/avif_dec.wasm"],
   [
     "web-cook/oengine-web-geometry-cooker.mjs",
-    "src/assets/web-cook/wasm/vendor/oengine-web-geometry-cooker.mjs",
+    "src/assets/web-cook/wasm/vendor/oengine-web-geometry-cooker.mjs"
   ],
   [
     "web-cook/oengine-web-geometry-cooker.wasm",
-    "src/assets/web-cook/wasm/vendor/oengine-web-geometry-cooker.wasm",
+    "src/assets/web-cook/wasm/vendor/oengine-web-geometry-cooker.wasm"
   ],
   ["assets/textures/stbn_unitvec1.bin", "src/render/assets/textures/stbn_unitvec1.bin"],
   ["assets/textures/stbn_unitvec2.bin", "src/render/assets/textures/stbn_unitvec2.bin"],
@@ -59,7 +46,7 @@ const nativeAssets = [
   ["assets/textures/stbn_vec1.bin", "src/render/assets/textures/stbn_vec1.bin"],
   ["assets/textures/stbn_vec2.bin", "src/render/assets/textures/stbn_vec2.bin"],
   ["assets/textures/stbn_vec3.bin", "src/render/assets/textures/stbn_vec3.bin"],
-  ["assets/textures/split_sum.bin", "src/render/assets/textures/split_sum.bin"],
+  ["assets/textures/split_sum.bin", "src/render/assets/textures/split_sum.bin"]
 ] as const;
 
 const textureAssetUrlSource = "new URL(`./assets/textures/${name}`, import.meta.url).href";
@@ -96,13 +83,12 @@ const preserveConsumerAssetUrls = {
     const texturePattern = /globalThis\.__shade_re_texture_asset_url__\(([^)]+)\)/g;
     let restored = code.replace(
       texturePattern,
-      (_match, name: string) => `new URL(\`./assets/textures/\${${name}}\`, import.meta.url).href`,
+      (_match, name: string) => `new URL(\`./assets/textures/\${${name}}\`, import.meta.url).href`
     );
     restored = restored.replaceAll(avifWasmUrlPlaceholder, avifWasmUrlSource);
     return restored === code ? null : { code: restored, map: null };
-  },
+  }
 };
-
 
 export default defineConfig({
   root,
@@ -117,33 +103,26 @@ export default defineConfig({
         this.emitFile({
           type: "asset",
           fileName: "package.json",
-          source: `${JSON.stringify(distributablePackage, null, 2)}\n`,
-        });
-        this.emitFile({
-          type: "asset",
-          fileName: "addons/inspector/inspector.css",
-          source: readFileSync(path.resolve(root, "src/addons/inspector/inspector.css")),
+          source: `${JSON.stringify(distributablePackage, null, 2)}\n`
         });
         for (const [fileName, sourcePath] of nativeAssets) {
           this.emitFile({
             type: "asset",
             fileName,
-            source: readFileSync(path.resolve(root, sourcePath)),
+            source: readFileSync(path.resolve(root, sourcePath))
           });
         }
-      },
-    },
+      }
+    }
   ],
   build: {
     lib: {
       entry: {
-        index: path.resolve(root, "src/index.ts"),
-        "addons/inspector/index": path.resolve(root, "src/addons/inspector/index.ts"),
+        index: path.resolve(root, "src/index.ts")
       },
       name: "ShadeReconstructed",
       formats: ["es"],
-      fileName: (_format, entryName) =>
-        entryName === "index" ? "shade-reconstructed.js" : `${entryName}.js`,
+      fileName: (_format, entryName) => (entryName === "index" ? "shade-reconstructed.js" : `${entryName}.js`)
     },
     outDir: "dist",
     emptyOutDir: true,
@@ -156,8 +135,8 @@ export default defineConfig({
           if (name === "avif_dec.wasm") return "avif_dec.wasm";
           if (name.endsWith(".bin")) return "assets/textures/[name][extname]";
           return "assets/[name]-[hash][extname]";
-        },
-      },
-    },
-  },
+        }
+      }
+    }
+  }
 });

@@ -21,6 +21,8 @@ export {
 } from "./CaptureValidation.js";
 export type { CaptureParseLimits } from "./CaptureValidation.js";
 export { DevToolsRuntime } from "./DevToolsRuntime.js";
+export { readDevToolsFrames, nativeScopeSummary } from "./FrameQueries.js";
+export { prepareRendererProfile, DEFAULT_RENDERER_DEVTOOLS_BUDGET } from "./RendererInstrumentation.js";
 export { GpuTimingRuntime, GpuTimingFrame } from "./GpuTimingRuntime.js";
 export { GpuMetricReadback } from "./GpuMetricReadback.js";
 export type { GpuMetricField, GpuMetricReadbackOptions } from "./GpuMetricReadback.js";

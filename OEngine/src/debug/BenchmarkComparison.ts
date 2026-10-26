@@ -35,10 +35,9 @@ export interface BenchmarkComparison {
 const SUMMARY_GROUPS = [
   "cpuMs",
   "gpuMs",
-  "gpuPhaseMs",
-  "surfacePhaseMs",
+  "gpuStageScopeSumMs",
   "counters",
-  "gpuCounters",
+  "gpuCounters"
 ] as const satisfies readonly (keyof BenchmarkSummary)[];
 
 /**
@@ -49,7 +48,7 @@ const SUMMARY_GROUPS = [
 export function compareBenchmarkResults(
   baseline: BenchmarkResult,
   variants: readonly BenchmarkResult[],
-  minimumCoverage = 0.8,
+  minimumCoverage = 0.8
 ): BenchmarkComparison {
   if (!Number.isFinite(minimumCoverage) || minimumCoverage <= 0 || minimumCoverage > 1) {
     throw new RangeError("minimumCoverage must be in (0, 1]");
@@ -61,17 +60,17 @@ export function compareBenchmarkResults(
       variants.map((variant) =>
         Object.freeze({
           caseId: variant.case.id,
-          deltas: Object.freeze(comparePair(baseline, variant, minimumCoverage)),
-        }),
-      ),
-    ),
+          deltas: Object.freeze(comparePair(baseline, variant, minimumCoverage))
+        })
+      )
+    )
   });
 }
 
 function comparePair(
   baseline: BenchmarkResult,
   variant: BenchmarkResult,
-  minimumCoverage: number,
+  minimumCoverage: number
 ): BenchmarkMetricDelta[] {
   const metrics = new Set<string>();
   for (const group of SUMMARY_GROUPS) {
@@ -79,7 +78,7 @@ function comparePair(
     for (const metric of Object.keys(variant.summary[group])) metrics.add(`${group}.${metric}`);
   }
   metrics.add("submits");
-  metrics.add("readbacks");
+  metrics.add("readbackBytes");
   metrics.add("uploadBytes");
   return [...metrics]
     .sort((a, b) => a.localeCompare(b))
@@ -93,7 +92,7 @@ function comparePair(
         variantSeries,
         baselineCoverage,
         variantCoverage,
-        minimumCoverage,
+        minimumCoverage
       );
       return Object.freeze({
         metric,
@@ -109,13 +108,13 @@ function comparePair(
         p50Percent: status === "available" ? percentDelta(variantSeries!.p50, baselineSeries!.p50) : null,
         p95Percent: status === "available" ? percentDelta(variantSeries!.p95, baselineSeries!.p95) : null,
         p99Percent: status === "available" ? percentDelta(variantSeries!.p99, baselineSeries!.p99) : null,
-        status,
+        status
       });
     });
 }
 
 function readSeries(summary: BenchmarkSummary, metric: string): SeriesSummary | null {
-  if (metric === "submits" || metric === "readbacks" || metric === "uploadBytes") {
+  if (metric === "submits" || metric === "readbackBytes" || metric === "uploadBytes") {
     return summary[metric];
   }
   const separator = metric.indexOf(".");
@@ -123,7 +122,7 @@ function readSeries(summary: BenchmarkSummary, metric: string): SeriesSummary | 
   const group = metric.slice(0, separator) as keyof BenchmarkSummary;
   const name = metric.slice(separator + 1);
   const value = summary[group];
-  if (value === undefined || Array.isArray(value) || typeof value !== "object") return null;
+  if (value === undefined || value === null || Array.isArray(value) || typeof value !== "object") return null;
   return (value as Record<string, SeriesSummary>)[name] ?? null;
 }
 
@@ -136,7 +135,7 @@ function resolveStatus(
   variant: SeriesSummary | null,
   baselineCoverage: number,
   variantCoverage: number,
-  minimumCoverage: number,
+  minimumCoverage: number
 ): BenchmarkDeltaStatus {
   if (baseline === null) return "baseline-missing";
   if (variant === null) return "variant-missing";

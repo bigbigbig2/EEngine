@@ -1,3 +1,5 @@
+import { createDevToolsHost, DEMO_CAPTURE_BUDGET, demoDiagnosticExperiment } from "../../shared/devtools-host.ts";
+import { readDevToolsFrames, nativeScopeSummary, prepareRendererProfile } from "../../../OEngine/src/devtools/index.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { materialTextureLeaves } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
 import {
@@ -23,7 +25,6 @@ import { DungeonFramePacing } from "./frame-pacing.ts";
 import { createTextureQualityReader } from "./texture-quality.ts";
 import { dungeonResourceBudget } from "./resource-budget.ts";
 import { ShadeTransparencyMode } from "../../../OEngine/src/material/enums.ts";
-import { summarizeGpuTimingCost } from "../../../OEngine/src/debug/GpuTimingCost.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
 import {
   createElement,
@@ -192,18 +193,12 @@ function snapshot() {
   };
   const gpu: number[] = [],
     surface: number[] = [];
-  for (const p of renderer?.profiler.history ?? []) {
-    if (
-      p.frameIndex < Math.max(fullFrame, sampleResetFrame) + 60 ||
-      !p.gpu.sampled ||
-      p.gpu.pending ||
-      p.gpu.mode !== "full" ||
-      p.counters["gpu.timing.truncated"]
-    )
-      continue;
-    const cost = summarizeGpuTimingCost(p.gpu.segments);
-    if (cost.commandSpanMs !== null) gpu.push(cost.commandSpanMs);
-    if (cost.surfacePassSumMs !== null) surface.push(cost.surfacePassSumMs);
+  for(const frame of renderer?readDevToolsFrames(renderer.devtools,32):[]) {
+    if(frame.context.rendererFrameIndex<Math.max(fullFrame,sampleResetFrame)+60){continue;}
+    const scopes=nativeScopeSummary(renderer!.devtools,frame);
+    if(scopes.complete&&scopes.scopeSumMs!==null){gpu.push(scopes.scopeSumMs);}
+    const surfaceMs=scopes.stageScopeSumMs.surface;
+    if(surfaceMs!==undefined){surface.push(surfaceMs);}
   }
   const distribution = texture?.formatDistribution ?? [];
   const count = (format: string) =>
@@ -224,9 +219,9 @@ function snapshot() {
   const submittedCallbacks = sampledCallbacks.reduce((sum, sample) => sum + Number(sample.submitted), 0);
   const submission = renderer?.frameSubmissionEvidence() ?? null;
   const completion = { normal: [] as number[], profiled: [] as number[] };
-  for (const sample of submission?.completionSamples ?? []) {
-    if (sample.frameIndex >= Math.max(fullFrame, sampleResetFrame) + 60) {
-      completion[sample.profiled ? "profiled" : "normal"].push(sample.elapsedMs);
+  for(const frame of renderer?readDevToolsFrames(renderer.devtools,32):[]) {
+    if(frame.context.rendererFrameIndex>=Math.max(fullFrame,sampleResetFrame)+60&&frame.completionObservedAtHostMs!==null&&frame.issuedAtHostMs!==null){
+      completion.profiled.push(frame.completionObservedAtHostMs-frame.issuedAtHostMs);
     }
   }
   const geometryPages =
@@ -327,8 +322,8 @@ function snapshot() {
       normal: { cpuFrameMs: percentile(cpu.normal), gpuFrameMs: null, surfaceMs: null },
       profiled: {
         cpuFrameMs: percentile(cpu.profiled),
-        gpuCommandSpanMs: percentile(gpu),
-        surfacePassSumMs: percentile(surface)
+        nativeScopeSumMs: percentile(gpu),
+        surfaceScopeSumMs: percentile(surface)
       },
       rafIntervalMs: percentile(
         rafCallbacks.slice(1).map((sample, index) => sample.atMs - rafCallbacks[index]!.atMs)
@@ -417,7 +412,7 @@ function snapshot() {
         renderer?.geometryStreamingError() ?? streaming?.lastError ?? streaming?.scheduler.lastError ?? null,
       visualStability: "NOT VERIFIED: full texture mips do not establish geometry or lighting stability"
     },
-    diagnostics: renderer?.profiler.diagnostics ?? null,
+    diagnostics: renderer?{deviceLost:renderer.deviceLost,rejectedCallbacks:renderer.devtools.rejectedCallbacks,observerErrors:renderer.devtools.observerErrors}:null,
     scope,
     teardown,
     acceptance: fixture
@@ -570,8 +565,8 @@ function refresh(): void {
   const activeCpu = profiled ? s.stable.profiled.cpuFrameMs : s.stable.normal.cpuFrameMs;
   element("quick-cpu").textContent = activeCpu ? `${activeCpu.p50.toFixed(1)} ms` : "--";
   element("quick-gpu").textContent =
-    profiled && s.stable.profiled.gpuCommandSpanMs
-      ? `${s.stable.profiled.gpuCommandSpanMs.p50.toFixed(1)} ms`
+    profiled && s.stable.profiled.nativeScopeSumMs
+      ? `${s.stable.profiled.nativeScopeSumMs.p50.toFixed(1)} ms`
       : "--";
   element("fsr3-generation").textContent = String(state.temporal?.fsr3Generation ?? 0);
   const vsm = renderer.vsmCapabilities;
@@ -704,8 +699,8 @@ function refresh(): void {
     profiledCompletion: pair(s.stable.completionLatencyMs.profiled),
     inFlight: `${s.stable.submission?.inFlight ?? 0} / ${s.stable.submission?.inFlightLimit ?? 0}`,
     deferrals: `${s.stable.submission?.completionDeferredTicks ?? 0} / ${s.stable.submission?.publicationDeferredTicks ?? 0}`,
-    gpu: pair(s.stable.profiled.gpuCommandSpanMs),
-    surface: pair(s.stable.profiled.surfacePassSumMs),
+    gpu: pair(s.stable.profiled.nativeScopeSumMs),
+    surface: pair(s.stable.profiled.surfaceScopeSumMs),
     total: bytes(s.memory?.allocatedBytes)
   };
   for (const [key, value] of Object.entries(values)) cells.get(key)!.textContent = value;
@@ -731,6 +726,8 @@ async function start(): Promise<void> {
     sourceBytes = Number(head.headers.get("content-length"));
   }
   renderer = new Renderer({
+    devtoolsBudget:query.get("devtools")==="1"||query.get("performanceCapture")==="1"?DEMO_CAPTURE_BUDGET:undefined,
+    diagnosticExperiment:query.get("devtools")==="1"||query.get("performanceCapture")==="1"?demoDiagnosticExperiment(query):undefined,
     imageTextureKernels: await exampleImageKernels(),
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: true,
@@ -749,7 +746,7 @@ async function start(): Promise<void> {
   if (closing) return;
   renderer.setVsmSettings(DUNGEON_VSM_PRESET);
   vsmControls.sync();
-  renderer.profiler.configure({ enabled: false });
+  renderer.devtools.setMode("off");
   applySunControls();
   scene.physical_environment.setSkyLuminanceScale(Number(element<HTMLInputElement>("sky").value));
   setPhase("Reading / parsing GLB range catalog");
@@ -851,6 +848,7 @@ async function start(): Promise<void> {
   const draw = (now: number, submittedFrameDelta: number, source: "raf" | "ready"): boolean => {
     if (closing || !renderer) return false;
     try {
+      profiled = renderer.devtools.mode !== "off";
       const begin = performance.now();
       const beforeFrame = renderer.frame_count;
       renderer.render(camera, scene, submittedFrameDelta);
@@ -909,7 +907,7 @@ async function start(): Promise<void> {
           })
           .catch(fail);
       }
-      if (renderer.profiler.diagnostics.deviceLostCount) throw new Error("WebGPU device lost");
+      if (renderer.deviceLost) throw new Error("WebGPU device lost");
       return submitted;
     } catch (error) {
       fail(error);
@@ -1510,13 +1508,7 @@ function failCleanup(error: unknown): void {
 element<HTMLInputElement>("profile").addEventListener("change", (event) => {
   profiled = (event.target as HTMLInputElement).checked;
   resetFrameSamples();
-  renderer?.profiler.configure({
-    enabled: profiled,
-    gpuTimingMode: profiled ? "full" : "production",
-    gpuSampleInterval: 1,
-    historyCapacity: 512,
-    warmupFrames: 0
-  });
+  if(renderer){renderer.devtools.selectProfile(prepareRendererProfile(renderer.devtools,{mode:"live",timestampEveryAttempts:1}));renderer.devtools.setMode(profiled?"live":"off");};
 });
 function report() {
   return closing ? { ...lastSnapshot, teardown, failure } : snapshot();
@@ -1533,72 +1525,25 @@ element("export").addEventListener("click", () => {
 });
 // Read-only browser inspection and the same lifecycle action as the Release button.
 Object.assign(window, { dungeonDemo: { report, release } });
-// Explicit diagnostic host only. Raw samples and existing profiler controls do
-// not change the ordinary example or add a frame submission/readback owner.
-if (performanceCapture) {
-  Object.assign(window, {
-    dungeonPerformance: {
-      configure(
-        mode: "production" | "coarse" | "stage" | "full",
-        cpuPassTimings = false,
-        counters = false,
-        gpuSampleInterval = 4
-      ) {
-        if (!renderer) throw new Error("Renderer is not initialized");
-        profiled = mode !== "production";
-        element<HTMLInputElement>("profile").checked = profiled;
-        resetFrameSamples();
-        renderer.perf_gpu_counters_enabled = counters;
-        renderer.profiler.clear();
-        renderer.profiler.setMode(counters || gpuSampleInterval < 4 ? "record" : "live");
-        renderer.profiler.configure({
-          enabled: profiled,
-          gpuTimingMode: mode,
-          gpuSampleInterval,
-          gpuCounterSampleInterval: 4,
-          cpuPassTimings,
-          historyCapacity: 512,
-          warmupFrames: 0
-        });
-        return renderer.frame_count;
-      },
-      vsmDiagnostics: () => renderer?.vsmDiagnostics() ?? null,
-      historyEvidence: () => renderer?.temporalHistoryEvidence() ?? null,
-      samples: () => ({
-        cpu,
-        intervals,
-        callbacks,
-        frames: renderer?.profiler.history ?? [],
-        resetFrame: sampleResetFrame,
-        graph: renderer?.mainFrameGraphEvidence() ?? null,
-        vsmCapabilities: renderer?.vsmCapabilities ?? null,
-        deviceFeatures: renderer ? [...renderer.device.features] : [],
-        gpuSampleInterval: renderer?.profiler.gpuSampleInterval ?? null,
-        instanceBegin: renderer?.graphics?.render_world.runtime(scene)?.instanceBegin ?? null,
-        instanceCount: renderer?.graphics?.render_world.runtime(scene)?.instanceCount ?? null,
-        deviceLimits: renderer
-          ? Object.fromEntries(
-              Object.keys(GPUSupportedLimits.prototype).map((key) => [
-                key,
-                renderer!.device.limits[key as keyof GPUSupportedLimits]
-              ])
-            )
-          : {}
-      }),
-      setCamera(
-        position: readonly [number, number, number],
-        target: readonly [number, number, number],
-        cut = true
-      ) {
-        camera.transform.position.set(...position);
-        controls?.target.set(...target);
-        controls?.reset();
-        camera.transform.lookAt({ x: target[0], y: target[1], z: target[2] });
-        camera.update();
-        if (cut) renderer?.invalidateTemporalHistory();
-      }
+
+if(query.get("devtools")==="1"||query.get("performanceCapture")==="1") {
+  const host=createDevToolsHost({
+    renderer:()=>renderer,report,release,
+    observations:()=>({cpu,intervals,callbacks,resetFrame:sampleResetFrame}),
+    setCamera(position,target,cut){
+      camera.transform.position.set(...position);controls?.target.set(...target);controls?.reset();
+      camera.transform.lookAt({x:target[0],y:target[1],z:target[2]});camera.update();
+      if(cut){renderer?.invalidateTemporalHistory();}
+    },
+    closeView(){
+      if(!framing){throw new Error("Scene framing is not ready");}
+      const c=framing.center,r=framing.radius;
+      camera.transform.position.set(c[0]+r*.08,c[1]+r*.08,c[2]+r*.22);
+      camera.transform.lookAt({x:c[0],y:c[1],z:c[2]});controls?.target.set(c[0],c[1],c[2]);camera.update();
+      renderer?.invalidateTemporalHistory();
     }
   });
+  Object.assign(window,{rendererDevTools:host});
 }
 window.addEventListener("pagehide", () => {
   void release().catch(failCleanup);

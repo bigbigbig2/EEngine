@@ -18,7 +18,7 @@ import {
   nextTextureHandleGeneration,
   TEXTURE_HANDLE_MAX_SLOT,
 } from "./TextureHandleAbi.js";
-import type { ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceHandle } from "./ResourceAccounting.js";
 import { textureBindingSetPolicy } from "./TextureBindingSetPolicy.js";
 import { encodeSamplerClass, GPU_MATERIAL_VISIBILITY_SAMPLER } from "./GpuMaterialVisibilityAbi.js";
 import { selectAppearanceProductProgram } from "../material/AppearanceGraphCompiler.js";

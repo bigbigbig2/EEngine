@@ -1,135 +1,121 @@
-import { BenchmarkHarness, type BenchmarkCaseManifest, type BenchmarkResult } from "./BenchmarkHarness.js";
+import type { DevToolsRuntime } from "../devtools/DevToolsRuntime.js";
 import type { BenchmarkEnvironmentManifest } from "./EnvironmentManifest.js";
-import type { FrameProfileSnapshot, FrameProfiler } from "./FrameProfiler.js";
+import {
+  summarizeBenchmarkCapture,
+  type BenchmarkCaseManifest,
+  type BenchmarkResult
+} from "./BenchmarkHarness.js";
 
 export type BenchmarkRunState = "idle" | "running" | "settling" | "completed" | "failed";
-
 export interface BenchmarkRunProgress {
   scheduledFrames: number;
   totalFrames: number;
   measuredFrames: number;
   pendingGpuFrames: number;
 }
-
 export interface BenchmarkRunOptions {
   frame: (ordinal: number) => void | Promise<void>;
   scheduleFrame?: (ordinal: number) => void | Promise<void>;
   settle?: () => void | Promise<void>;
   gpuWaitTimeoutMs?: number;
   onProgress?: (progress: BenchmarkRunProgress) => void;
+  profileId?: string;
+  diagnostics?: BenchmarkResult["diagnostics"];
 }
 
-/**
- * Owns one reproducible warm-up/sample cadence around a FrameProfiler seam.
- * The frame callback remains responsible for driving Renderer.render() or an
- * explicitly documented smoke path that begins and ends profiler frames.
- */
+/** Drives one Runtime capture. It stores no frame arrays, history, copies or async sample maps. */
 export class BenchmarkRunController {
-  private readonly harness: BenchmarkHarness;
   private stateValue: BenchmarkRunState = "idle";
-  private scheduledFramesValue = 0;
-
+  private scheduled = 0;
   constructor(
-    private readonly profiler: FrameProfiler,
+    private readonly runtime: DevToolsRuntime,
     private readonly environment: BenchmarkEnvironmentManifest,
-    caseManifest: BenchmarkCaseManifest,
-  ) {
-    this.harness = new BenchmarkHarness(environment, caseManifest);
-  }
-
+    private readonly manifest: BenchmarkCaseManifest
+  ) {}
   get state(): BenchmarkRunState {
     return this.stateValue;
   }
-
   get progress(): BenchmarkRunProgress {
+    const capture = this.runtime.captureProgress;
     return {
-      scheduledFrames: this.scheduledFramesValue,
-      totalFrames: this.totalFrames,
-      measuredFrames: this.harness.completeFrameCount,
-      pendingGpuFrames: this.harness.pendingGpuFrameCount,
+      scheduledFrames: this.scheduled,
+      totalFrames: this.environment.run.warmupFrames + this.environment.run.sampleFrames,
+      measuredFrames: capture?.recordedFrames ?? 0,
+      pendingGpuFrames: capture?.pendingFrames ?? 0
     };
   }
-
   async run(options: BenchmarkRunOptions): Promise<BenchmarkResult> {
     if (this.stateValue !== "idle") {
-      throw new Error(`BenchmarkRunController cannot run from '${this.stateValue}'`);
+      throw new Error("Benchmark controller already used");
     }
-    const gpuWaitTimeoutMs = positiveFinite(options.gpuWaitTimeoutMs ?? 5000, "gpuWaitTimeoutMs");
-    let finishPendingWait: (() => void) | null = null;
-    const emitProgress = (): void => options.onProgress?.(this.progress);
-    const onSnapshot = (snapshot: FrameProfileSnapshot): void => {
-      this.harness.recordFrame(snapshot);
-      emitProgress();
-      if (this.harness.isComplete && this.harness.pendingGpuFrameCount === 0) {
-        finishPendingWait?.();
+    const capacity = this.runtime.capacities;
+    const timeout = options.gpuWaitTimeoutMs ?? 5000;
+    if (!Number.isFinite(timeout) || timeout <= 0) {
+      throw new RangeError("Invalid benchmark drain timeout");
+    }
+    this.runtime.startCapture({
+      profileId: options.profileId ?? "capture",
+      warmupSuccessfulFrames: this.environment.run.warmupFrames,
+      limits: {
+        maxFrames: this.environment.run.sampleFrames,
+        maxBytes: capacity.budgetBytes,
+        maxSpansPerFrame: capacity.spansPerFrame,
+        maxMetricSamplesPerFrame: capacity.metricsPerFrame,
+        maxJobs: capacity.maxJobs,
+        maxTopologyVersions: capacity.maxTopologies,
+        prepareTimeoutMs: Math.ceil(timeout),
+        warmupTimeoutMs: 60000,
+        maxRecordDurationMs: 120000,
+        drainTimeoutMs: Math.ceil(timeout)
       }
-    };
-    const unsubscribe = this.profiler.subscribe(onSnapshot);
-
+    });
+    this.runtime.capturePrepared();
     this.stateValue = "running";
     try {
-      emitProgress();
-      for (let ordinal = 0; ordinal < this.totalFrames; ordinal++) {
-        if (options.scheduleFrame === undefined) {
-          await scheduleAnimationFrame();
-        } else {
-          await options.scheduleFrame(ordinal);
+      const limit = this.progress.totalFrames * 32;
+      while (this.runtime.captureState === "warmup" || this.runtime.captureState === "recording") {
+        if (this.scheduled >= limit) {
+          throw new Error("Benchmark admission did not produce the required samples");
         }
-        await options.frame(ordinal);
-        this.scheduledFramesValue++;
-        emitProgress();
+        if (options.scheduleFrame) {
+          await options.scheduleFrame(this.scheduled);
+        } else if (typeof requestAnimationFrame !== "undefined") {
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        }
+        await options.frame(this.scheduled++);
+        options.onProgress?.(this.progress);
       }
-      if (!this.harness.isComplete) {
-        throw new Error(
-          `Benchmark frame callback produced ${this.harness.completeFrameCount} measured frames; expected ${this.environment.run.sampleFrames}`,
-        );
-      }
-
       this.stateValue = "settling";
       await options.settle?.();
-      if (this.harness.pendingGpuFrameCount > 0) {
+      if (this.runtime.captureState === "draining") {
         await new Promise<void>((resolve, reject) => {
+          const unsubscribe = this.runtime.subscribe(() => {
+            if (this.runtime.captureState !== "draining") {
+              clearTimeout(timer);
+              unsubscribe();
+              resolve();
+            }
+          });
           const timer = setTimeout(() => {
-            finishPendingWait = null;
-            reject(
-              new Error(
-                `Timed out waiting for ${this.harness.pendingGpuFrameCount} delayed GPU evidence frame(s)`,
-              ),
-            );
-          }, gpuWaitTimeoutMs);
-          finishPendingWait = () => {
-            clearTimeout(timer);
-            finishPendingWait = null;
-            resolve();
-          };
+            unsubscribe();
+            reject(new Error("Benchmark capture drain timed out"));
+          }, timeout + 50);
         });
       }
-
-      const result = this.harness.complete(this.profiler.diagnostics);
+      const capture = this.runtime.captureDocument();
+      if (capture.capture.state !== "finalized") {
+        throw new Error("Benchmark capture is partial: " + capture.capture.reasons.join(","));
+      }
+      const result = summarizeBenchmarkCapture(capture, this.environment, this.manifest, options.diagnostics);
       this.stateValue = "completed";
-      emitProgress();
+      options.onProgress?.(this.progress);
       return result;
     } catch (error) {
       this.stateValue = "failed";
+      if (this.runtime.captureState && !["finalized", "partial"].includes(this.runtime.captureState)) {
+        this.runtime.stopCapture("benchmark-failed");
+      }
       throw error;
-    } finally {
-      unsubscribe();
     }
   }
-
-  private get totalFrames(): number {
-    return this.environment.run.warmupFrames + this.environment.run.sampleFrames;
-  }
-}
-
-function scheduleAnimationFrame(): Promise<void> {
-  if (typeof requestAnimationFrame !== "function") return Promise.resolve();
-  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
-}
-
-function positiveFinite(value: number, name: string): number {
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new RangeError(`${name} must be a finite positive number`);
-  }
-  return value;
 }

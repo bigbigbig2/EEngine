@@ -57,9 +57,10 @@ import {
   type SceneFrameBindings,
   type EmptyFrameBindings
 } from "../program/FrameProgramBindings.js";
-import { VisibilityCounterPass } from "../passes/VisibilityCounterPass.js";
 import { lowerFrameProgram, type FrameProgramOwners } from "../program/FrameProgramLowering.js";
-import { FrameProfiler } from "../../debug/FrameProfiler.js";
+import { RendererInstrumentation, RendererMetric } from "../../devtools/RendererInstrumentation.js";
+import type { FrameHandle } from "../../devtools/FrameIdentity.js";
+import type { CapturedConfiguration } from "../../devtools/CaptureSchema.js";
 import { NativeTemporalV2 } from "../temporal/NativeTemporalV2.js";
 import { frameTemporalPolicy } from "../program/FrameProgram.js";
 import { TemporalFabric } from "../TemporalFabric.js";
@@ -71,7 +72,11 @@ import {
   RenderDebugView as RenderDebugViewValue,
   type RenderDebugView
 } from "../../debug/RenderDebugView.js";
-import { captureGpuAdapterIdentity, type BenchmarkAdapterIdentity } from "../../debug/EnvironmentManifest.js";
+import {
+  captureGpuAdapterIdentity,
+  captureWebGpuLimits,
+  type BenchmarkAdapterIdentity
+} from "../../debug/EnvironmentManifest.js";
 import { HierarchicalZBuffer } from "../HierarchicalZBuffer.js";
 import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
@@ -477,7 +482,7 @@ export class Renderer {
       this._screenSpaceReflectionsSettings.strength > 0;
     const compact = native.publication.bins.length > 1;
     const lightRecords = lit && scene.lights.elements.length > 0;
-    const key = `${native.revision}/${this._render_resolution.x}x${this._render_resolution.y}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.quality}/${ao.denoisePasses}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/${this.perf_gpu_counters_enabled}/${lightRecords}`;
+    const key = `${native.revision}/${this._render_resolution.x}x${this._render_resolution.y}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.quality}/${ao.denoisePasses}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}`;
     const current = this.pipelineReadiness.get(runtime);
     if (current?.key === key) {
       if (current.error !== undefined) {
@@ -581,9 +586,6 @@ export class Renderer {
     } else if (debug !== RenderDebugViewValue.None) {
       jobs.push(this._renderDebugViewPass.preparePipelines(debug, aoEnabled));
     }
-    if (this.perf_gpu_counters_enabled) {
-      jobs.push(this._visibilityCounters.preparePipelines(this._graphics));
-    }
     void Promise.all(jobs).then(
       () => {
         if (!this._destroyed && !this._deviceLost && this.pipelineReadiness.get(runtime) === candidate) {
@@ -651,7 +653,6 @@ export class Renderer {
   private _screenSpaceReflectionsSettings = SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS;
   private _committedReflectionColorKey: string | null = null;
   private _reflectionDebugLobe: 0 | 1 = 0;
-  private readonly _visibilityCounters = new VisibilityCounterPass();
   private _environmentRuntime: PhysicalEnvironmentRuntime | null = null;
   private readonly _temporal = new TemporalFabric();
   private _temporalSeed!: NativeTemporalSeed;
@@ -665,7 +666,117 @@ export class Renderer {
   private _sceneHistoryEpoch = 0;
   private readonly _radiometry = new RadiometryRuntime();
   private readonly _renderTargets = new RenderTargets();
-  private readonly _profiler = new FrameProfiler();
+  private readonly _instrumentation: RendererInstrumentation;
+  private readonly diagnosticContext = {
+    rendererFrameIndex: 0,
+    submissionSerial: null,
+    topologyId: null,
+    configRevision: 0,
+    outputRevision: 0,
+    temporalRevision: 0,
+    temporalFrameIndex: null as number | null
+  };
+  private diagnosticInput: Omit<CapturedConfiguration, "revision" | "outputRevision"> = {
+    outputWidth: 1,
+    outputHeight: 1,
+    internalWidth: 1,
+    internalHeight: 1,
+    cssWidth: null,
+    cssHeight: null,
+    pixelRatio: 1,
+    renderScale: 1,
+    admissionProfile: "latency",
+    temporalPolicy: "bypass",
+    debugViewId: "none",
+    values: [],
+    alteredWorkload: false,
+    alteredReasons: []
+  };
+  private diagnosticSettings: readonly object[] = [];
+  private beginDiagnostics(index: number): FrameHandle | null {
+    const context = this.diagnosticContext;
+    context.rendererFrameIndex = index;
+    context.temporalFrameIndex = null;
+    context.topologyId = null;
+    if (this.devtools.mode !== "off") {
+      context.temporalRevision = this._temporal.histories.revision("identity");
+      const input = this.diagnosticInput;
+      input.outputWidth = this._output_resolution.x;
+      input.outputHeight = this._output_resolution.y;
+      input.internalWidth = this._render_resolution.x;
+      input.internalHeight = this._render_resolution.y;
+      input.pixelRatio = this.pixel_ratio;
+      input.renderScale = this.resolutionScale;
+      input.admissionProfile = this._frameCoordinator.admissionProfile;
+      input.debugViewId = this._render_debug_view;
+      input.temporalPolicy = frameTemporalPolicy({
+        internalWidth: input.internalWidth,
+        internalHeight: input.internalHeight,
+        outputWidth: input.outputWidth,
+        outputHeight: input.outputHeight,
+        fsr3Enabled: this.fsr3_enabled
+      });
+      const settings = [
+        this._ambientOcclusionSettings,
+        this._vsmSettings,
+        this._screenSpaceReflectionsSettings,
+        this._scgiSettings
+      ];
+      const ids = ["ao", "vsm", "sssr", "scgi"];
+      if (input.values.length === 0 || settings.some((value, i) => value !== this.diagnosticSettings[i])) {
+        input.values = settings.map((value, i) => ({
+          id: ids[i]!,
+          value: JSON.stringify(value),
+          status: "available"
+        }));
+        input.values.push(
+          { id: "bloom", value: this.bloom_enabled, status: "available" },
+          { id: "hzb", value: this.packed_visibility_hzb_enabled, status: "available" },
+          { id: "toneMapping", value: this._displayToneMapping, status: "available" },
+          {
+            id: "experiment",
+            value: JSON.stringify(this._rendererConfig.diagnosticExperiment ?? {}),
+            status: "available"
+          }
+        );
+        this.diagnosticSettings = settings;
+      }
+      input.values[4]!.value = this.bloom_enabled;
+      input.values[5]!.value = this.packed_visibility_hzb_enabled;
+      input.values[6]!.value = this._displayToneMapping;
+      const experiment = this._rendererConfig.diagnosticExperiment;
+      const alteredShader =
+        Boolean(experiment?.nativeCostSlice && experiment.nativeCostSlice !== "G") ||
+        Boolean(experiment?.vsmReceiverDemand);
+      input.alteredWorkload =
+        this._render_debug_view !== RenderDebugViewValue.None ||
+        this._vsmSettings.debugView !== "none" ||
+        this._scgiSettings.debug !== "off" ||
+        alteredShader;
+      input.alteredReasons.length = 0;
+      if (input.alteredWorkload) {
+        input.alteredReasons.push(alteredShader ? "selected diagnostic shader" : "selected debug view");
+      }
+      let revision: number;
+      try {
+        revision = this._instrumentation.configurationRevision(input);
+      } catch (error) {
+        if (!(error instanceof RangeError) || !error.message.includes("capacity")) {
+          throw error;
+        }
+        this.diagnosticFailure = error.message;
+        if (this.devtools.captureState && !["finalized", "partial"].includes(this.devtools.captureState)) {
+          this.devtools.stopCapture("configuration-capacity-exceeded");
+        }
+        this.devtools.setMode("off");
+        return this.devtools.beginAttempt(context);
+      }
+      context.configRevision = revision;
+      context.outputRevision = this._instrumentation.outputRevision;
+      this.diagnosticFailure = null;
+    }
+    return this.devtools.beginAttempt(context);
+  }
   private readonly _virtualProductScenes = new Map<
     Scene,
     {
@@ -843,7 +954,6 @@ export class Renderer {
   fsr3_enabled = true;
   bloom_enabled = true;
   /** Diagnostic counter sampling; the normal production frame keeps shader atomics off. */
-  perf_gpu_counters_enabled = false;
   packed_visibility_current_hzb_late_recheck_enabled = true;
   packed_meshlet_work_candidate_capacity: number | undefined;
   packed_meshlet_work_compaction: "auto" | "portable" | "subgroup" = "auto";
@@ -853,6 +963,7 @@ export class Renderer {
   constructor(config: RendererConfig = {}) {
     this._rendererConfig = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, config);
     validateRendererConfig(this._rendererConfig);
+    this._instrumentation = new RendererInstrumentation(this._rendererConfig.devtoolsBudget);
     this.setSurfaceCacheGiSettings(this._rendererConfig.surfaceCacheGi ?? {});
     this.setAmbientOcclusionSettings(this._rendererConfig.ambientOcclusion ?? {});
     this.setScreenSpaceReflectionsSettings(this._rendererConfig.screenSpaceReflections ?? {});
@@ -860,8 +971,15 @@ export class Renderer {
   get graphics(): GraphicsContext {
     return this._graphics;
   }
-  get profiler(): FrameProfiler {
-    return this._profiler;
+  get devtools() {
+    return this._instrumentation.runtime;
+  }
+  get deviceLost(): boolean {
+    return this._deviceLost;
+  }
+  private diagnosticFailure: string | null = null;
+  get devtoolsFailure(): string | null {
+    return this.diagnosticFailure;
   }
   get frame_count(): number {
     return this._frame_count;
@@ -942,55 +1060,7 @@ export class Renderer {
     return this._vsm?.diagnostics() ?? null;
   }
   /** GPU VSM pass timings from hardware timestamp queries. Reports null when timestamp-query is unavailable. */
-  vsmTimingDiagnostics(): {
-    gpuTimestampsAvailable: boolean;
-    geometryMs: number | null;
-    setupMs: number | null;
-    rasterMs: number | null;
-    filterMs: number | null;
-  } {
-    if (!this.device.features.has("timestamp-query")) {
-      return {
-        gpuTimestampsAvailable: false,
-        geometryMs: null,
-        setupMs: null,
-        rasterMs: null,
-        filterMs: null
-      };
-    }
-    const last = this._profiler.latest;
-    if (!last || !last.gpu.sampled || last.gpu.pending) {
-      return {
-        gpuTimestampsAvailable: true,
-        geometryMs: null,
-        setupMs: null,
-        rasterMs: null,
-        filterMs: null
-      };
-    }
-    let geometryMs = 0;
-    let setupMs = 0;
-    let rasterMs = 0;
-    let filterMs = 0;
-    for (const s of last.gpu.segments) {
-      if (s.label.includes("VSM/caster content invalidation") || s.label.includes("geometry")) {
-        geometryMs += s.durationMs;
-      } else if (s.label.includes("VSM/receiver demand") || s.label.includes("VSM/update") || s.label.includes("VSM/allocate")) {
-        setupMs += s.durationMs;
-      } else if (s.label.includes("VSM/partitioned") || s.label.includes("VSM/commit")) {
-        rasterMs += s.durationMs;
-      } else if (s.label.includes("Native Surface") || s.label.includes("sampling")) {
-        filterMs += s.durationMs;
-      }
-    }
-    return {
-      gpuTimestampsAvailable: true,
-      geometryMs,
-      setupMs,
-      rasterMs,
-      filterMs
-    };
-  }
+
   /** GPU-driven geometry residency evidence for a published Scene. */
   geometryStreamingEvidence(scene: Scene): ReturnType<GeometryPageStreamingRuntimeV1["evidence"]> | null {
     return this._virtualProductScenes.get(scene)?.streamingRuntime?.evidence() ?? null;
@@ -2343,18 +2413,29 @@ export class Renderer {
         for (const state of this._virtualProductScenes.values()) {
           state.streamingRuntime?.destroy();
         }
+        this.devtools.replaceDevice();
+        this._instrumentation.retire();
         if (info.reason !== "destroyed") console.error("GPUDevice lost", info);
       }
     });
     this._graphics = new GraphicsContext(
       device,
-      this._profiler,
+      this._instrumentation,
       config.geometryResidency,
       config.frameGeometry?.ownerMaxBytes,
       config.virtualTextures,
-      config.imageTextureKernels
+      config.imageTextureKernels,
+      config.diagnosticExperiment
     );
     await this._graphics.initialize();
+    this.devtools.setCaptureMetadata({
+      environment: {
+        browser: typeof navigator === "undefined" ? null : navigator.userAgent,
+        adapter: captureGpuAdapterIdentity(adapter.info),
+        features: [...device.features],
+        limits: captureWebGpuLimits(device.limits)
+      }
+    });
     const canvas = context.canvas as HTMLCanvasElement;
     this._width = Math.max(1, canvas.clientWidth || canvas.width);
     this._height = Math.max(1, canvas.clientHeight || canvas.height);
@@ -2374,8 +2455,11 @@ export class Renderer {
         }
       }
       this._vsm = VsmResources.create(device, vsmCapabilities);
-      this._vsmDepthBounds = new VsmDepthBoundsPass(device, this._profiler);
-      this._vsmReceiverDemand = new VsmReceiverDemandPass(device);
+      this._vsmDepthBounds = new VsmDepthBoundsPass(device);
+      this._vsmReceiverDemand = new VsmReceiverDemandPass(
+        device,
+        config.diagnosticExperiment?.vsmReceiverDemand
+      );
       this._vsmAllocatePages = new VsmAllocatePagesPass(device);
       this._vsmAtlasRaster = new VsmAtlasRasterPass(this._graphics);
       this._vsmInvalidation = new VsmInvalidationPass(device);
@@ -2518,13 +2602,19 @@ export class Renderer {
     });
   }
 
+  private get diagnosticLayoutKey(): string {
+    return this._rendererConfig.diagnosticExperiment?.vsmReceiverDemand
+      ? "vsm-receiver-workgroups-v1"
+      : "none";
+  }
+
   private frameProgramOwners(): FrameProgramOwners {
     return {
+      diagnosticLayoutKey: this.diagnosticLayoutKey,
       visibility: this._visibilityFeature,
       temporalSeed: this._temporalSeed,
       surface: this._surface,
       sssrDebug: this._sssrDebug,
-      visibilityCounters: this._visibilityCounters,
       radiometry: this._gpuRadiometry,
       bloom: this._bloom,
       debug: this._renderDebugViewPass,
@@ -2798,11 +2888,20 @@ export class Renderer {
         cameraState: delta > 0.25 ? "cut" : delta > 1e-5 ? "moving" : "stable"
       });
     }
-    this._profiler.beginFrame(frameIndex);
-    const frame = this._frameCoordinator.beginFrame(frameIndex, "Renderer/visibility-frame");
+    const diagnosticFrame = this.beginDiagnostics(frameIndex);
+    let frame;
+    try {
+      frame = this._frameCoordinator.beginFrame(frameIndex, "Renderer/visibility-frame", diagnosticFrame);
+    } catch (error) {
+      if (diagnosticFrame && this.devtools.isAttemptOpen(diagnosticFrame)) {
+        this.devtools.endAttempt(diagnosticFrame, "aborted");
+      }
+      throw error;
+    }
     const command = frame.command;
-    const sampleGeometryCounters = this.perf_gpu_counters_enabled && this._profiler.shouldSampleGpuCounters();
-    if (sampleGeometryCounters) this._profiler.encodeGpuCounterClear(command);
+    let diagnosticsFailed = false;
+    // Geometry header semantics are enabled per real producer in Stage 3.
+    const sampleGeometryCounters = false;
     let temporalActive = false;
     let activeHzb: HierarchicalZBuffer | null = null;
     let environmentGeneration: number | null | undefined;
@@ -2828,7 +2927,7 @@ export class Renderer {
       // Include publication failures in the same frame abort boundary.
       GeometryProductBytePool.prepareDeviceFrame(this.device, command);
       const publishedGeometryPages = streaming?.preparePublication(command) ?? 0;
-      this._profiler.recordCounter("geometry.streaming.pagesPublished", publishedGeometryPages);
+      command.diagnostics?.add(RendererMetric.PublishedGeometryPages, publishedGeometryPages);
       if (
         ambientOcclusionKey !== this._committedAmbientOcclusionKey ||
         reflectionColorKey !== this._committedReflectionColorKey
@@ -2837,7 +2936,7 @@ export class Renderer {
         this._nativeTemporal.invalidate();
         this._fsr3.invalidate();
       }
-      const finishScenePrepare = this._profiler.beginCpuSection("scene-prepare");
+      const scenePrepare = command.diagnostics?.beginCpu(10);
       const canRetainColor =
         temporalPolicy === this._temporalPolicy &&
         (temporalPolicy === "native"
@@ -2878,6 +2977,7 @@ export class Renderer {
         taaJitter: this.temporalJitterActive ? undefined : [0, 0]
       });
       temporalActive = true;
+      command.diagnostics?.temporal(this._temporal.histories.revision("identity"), frameIndex);
       if (!canRetainColor) {
         this._temporal.histories.invalidateNames(["color"], "internal-resize");
       }
@@ -2899,8 +2999,8 @@ export class Renderer {
       if (hasLit) {
         environment.lights.update(command);
       }
-      finishScenePrepare();
-      const finishViewPrepare = this._profiler.beginCpuSection("view-prepare");
+      if (scenePrepare) command.diagnostics!.endCpu(scenePrepare);
+      const viewPrepare = command.diagnostics?.beginCpu(11);
       const view = this._views.obtain(GPUViewKey.from(camera, scene), environment);
       const width = this._render_resolution.x;
       const height = this._render_resolution.y;
@@ -3048,11 +3148,11 @@ export class Renderer {
       });
       command.onFinished.addOne(() => this._vsmGeneration.commit(vsmGeneration));
       command.onAborted.addOne(() => this._vsmGeneration.abort());
-      this._profiler.recordCounter("vsm.invalidation.reasonMask", vsmGeneration.reasonMask);
-      this._profiler.recordCounter("vsm.invalidation.full", Number(vsmGeneration.fullInvalidate));
-      this._profiler.recordCounter("vsm.invalidation.rebuildDepth", Number(vsmGeneration.rebuildDepth));
-      this._profiler.recordCounter("vsm.invalidation.sourceRevision", vsmSourceRevision);
-      this._profiler.recordCounter("vsm.invalidation.casterRevision", this._vsmCasterPublicationRevision);
+      command.diagnostics?.add(RendererMetric.VsmReasonMask, vsmGeneration.reasonMask);
+      command.diagnostics?.add(RendererMetric.VsmFullInvalidation, Number(vsmGeneration.fullInvalidate));
+      command.diagnostics?.add(RendererMetric.VsmRebuildDepth, Number(vsmGeneration.rebuildDepth));
+      command.diagnostics?.add(RendererMetric.VsmSourceRevision, vsmSourceRevision);
+      command.diagnostics?.add(RendererMetric.VsmCasterRevision, this._vsmCasterPublicationRevision);
       if (vsmEnabled) {
         this._vsmDepthBounds.prepareFrame(
           runtime.instanceCount,
@@ -3156,13 +3256,14 @@ export class Renderer {
         ...prepareJob,
         prepared: this._visibilityFeature.prepare(
           prepareJob,
-          sampleGeometryCounters ? this._profiler.gpuCounterBuffer! : runtime.counterSink,
+          runtime.counterSink,
           view.gpu_camera_state.buffer,
           command
         )
       };
       let finalPixelLighting:
-        import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame | null = null;
+        | import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame
+        | null = null;
       if (hasLit) {
         const publication = localLightPublication(environment.lights);
         const lookupCount =
@@ -3249,7 +3350,7 @@ export class Renderer {
         lightingLightRevision: environment.lights.publicationRevision,
         localLightWork,
         finalPixelLighting,
-        localLightCounters: sampleGeometryCounters ? this._profiler.gpuCounterBuffer! : runtime.counterSink,
+        localLightCounters: runtime.counterSink,
         lightingSunRevision:
           environmentGeneration ?? this._environmentRuntime?.state.active?.snapshot.generation ?? 0,
         environment: this._environmentRuntime,
@@ -3264,7 +3365,7 @@ export class Renderer {
               },
         vsmGeneration
       };
-      finishViewPrepare();
+      if (viewPrepare) command.diagnostics!.endCpu(viewPrepare);
       if (firstFrame) {
         this.startup.firstSceneViewPrepareMs = performance.now() - firstPrepareStartedAt;
       }
@@ -3305,7 +3406,7 @@ export class Renderer {
       // The compiled Surface recipe captures immutable code/layout ownership.
       // Numeric edits remain late-bound; a replacement publication must never
       // reuse the previous owner's code buffers or liveness capacity.
-      const graphKey = `${program.key}|appearance:${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}`;
+      const graphKey = `${program.key}|appearance:${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey}`;
       const compiled = this._graphCache.getOrCreate(
         graphKey,
         () => {
@@ -3317,9 +3418,9 @@ export class Renderer {
           return compiled;
         },
         {
-          hit: () => this._profiler.recordGraphCacheHit(),
-          miss: () => this._profiler.recordGraphCacheMiss(),
-          evict: () => this._profiler.recordGraphCacheEviction()
+          hit: () => command.diagnostics?.add(RendererMetric.GraphCacheHit, 1),
+          miss: () => command.diagnostics?.add(RendererMetric.GraphCacheMiss, 1),
+          evict: () => command.diagnostics?.add(RendererMetric.GraphCacheEviction, 1)
         }
       );
       this._lastFrameGraph = Object.freeze({
@@ -3346,48 +3447,6 @@ export class Renderer {
           this._vsm!.overflowCounters!
         );
       }
-      if (sampleGeometryCounters) {
-        if (localLightWork !== null) {
-          this._profiler.registerGpuCounterFields([
-            "localLightAbi",
-            "localLightMode",
-            "localLightFlags",
-            "localLightEpoch",
-            "localLightFrame",
-            "localLightPublication",
-            "localLightAdmitted",
-            "localLightAllOffset",
-            "localLightGlobalCount",
-            "localLightGlobalOffset",
-            "localLightClusters",
-            "localLightIndexCapacity",
-            "localLightIndicesOffset",
-            "localLightIndicesWritten",
-            "localLightRegionTasks",
-            "localLightTaskBudget"
-          ]);
-        }
-        this._profiler.registerGpuCounterFields([
-          "geometryNodesTested",
-          "geometryClustersAccepted",
-          "geometryMeshletsSelected",
-          "geometryMeshletWorksProduced",
-          "geometryRasterTriangles",
-          "geometryPaddedVertices",
-          "meshletQueueAttempted",
-          "meshletQueueWritten",
-          "meshletQueueConsumed",
-          "meshletQueueOverflow",
-          "meshletQueueInvalid",
-          "meshletRasterTriangles",
-          "queueOverflowMask",
-          "geometryVisiblePixels",
-          "shadedPixels",
-          "emptyVisibilityPixels",
-          "invalidVisibilityKeys"
-        ]);
-        this._profiler.encodeGpuCounterReadback(command);
-      }
       this._temporalSeed.assertCompleteFrame();
       if (temporalPolicy === "native") {
         this._nativeTemporal.assertCompleteFrame();
@@ -3402,7 +3461,7 @@ export class Renderer {
         this._committedAmbientOcclusionKey = ambientOcclusionKey;
         this._committedReflectionColorKey = reflectionColorKey;
       });
-      this._profiler.measure("submit", () => this._frameCoordinator.submitFrame(frame));
+      this._frameCoordinator.submitFrame(frame);
       if (firstFrame) {
         this.startup.firstFinishMs = command.finishCpuMs;
         this.startup.firstSubmitMs = command.submitCpuMs;
@@ -3505,6 +3564,7 @@ export class Renderer {
       this.onFrameFinished.send1(this._frame_count);
       return true;
     } catch (error) {
+      diagnosticsFailed = true;
       if (!command.closed) this._frameCoordinator.abortFrame(frame, error);
       if (temporalActive) {
         try {
@@ -3537,7 +3597,9 @@ export class Renderer {
       }
       throw error;
     } finally {
-      this._profiler.endFrame();
+      command.diagnostics?.end(
+        command.wasSubmitted ? (diagnosticsFailed ? "submitted-with-error" : "submitted") : "aborted"
+      );
     }
   }
 
@@ -3545,9 +3607,18 @@ export class Renderer {
     // Empty frames do not write Temporal histories. Invalidate and retire
     // only after their replacement submit succeeds; abort retains the scene.
     const frameIndex = this._frame_count;
-    this._profiler.beginFrame(frameIndex);
-    const frame = this._frameCoordinator.beginFrame(frameIndex, "Renderer/visibility-frame");
+    const diagnosticFrame = this.beginDiagnostics(frameIndex);
+    let frame;
+    try {
+      frame = this._frameCoordinator.beginFrame(frameIndex, "Renderer/visibility-frame", diagnosticFrame);
+    } catch (error) {
+      if (diagnosticFrame && this.devtools.isAttemptOpen(diagnosticFrame)) {
+        this.devtools.endAttempt(diagnosticFrame, "aborted");
+      }
+      throw error;
+    }
     const command = frame.command;
+    let diagnosticsFailed = false;
     try {
       this._graphics.encodeFrameMaintenance(command);
       const bindings: EmptyFrameBindings = {
@@ -3567,9 +3638,9 @@ export class Renderer {
       assertFrameProgramBindings(program, bindings);
       const graphKey = program.key;
       const compiled = this._graphCache.getOrCreate(graphKey, () => lowerFrameProgram(program, bindings), {
-        hit: () => this._profiler.recordGraphCacheHit(),
-        miss: () => this._profiler.recordGraphCacheMiss(),
-        evict: () => this._profiler.recordGraphCacheEviction()
+        hit: () => command.diagnostics?.add(RendererMetric.GraphCacheHit, 1),
+        miss: () => command.diagnostics?.add(RendererMetric.GraphCacheMiss, 1),
+        evict: () => command.diagnostics?.add(RendererMetric.GraphCacheEviction, 1)
       });
       this._lastFrameGraph = Object.freeze({
         cacheKey: graphKey,
@@ -3609,6 +3680,7 @@ export class Renderer {
       this.onFrameFinished.send1(this._frame_count);
       return true;
     } catch (error) {
+      diagnosticsFailed = true;
       if (!command.closed) this._frameCoordinator.abortFrame(frame, error);
       if (command.wasSubmitted && this._frame_count === frameIndex) {
         this._frame_count++;
@@ -3616,7 +3688,9 @@ export class Renderer {
       }
       throw error;
     } finally {
-      this._profiler.endFrame();
+      command.diagnostics?.end(
+        command.wasSubmitted ? (diagnosticsFailed ? "submitted-with-error" : "submitted") : "aborted"
+      );
     }
   }
 

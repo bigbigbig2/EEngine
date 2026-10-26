@@ -1,7 +1,8 @@
+import {prepareRendererProfile} from "../../../OEngine/src/devtools/RendererInstrumentation.ts";
 // Diagnostic host only. Hooks are restored before disposal; no producer uses
 // these readbacks to schedule rendering. Entropy runs after timing has stopped.
 import { Renderer } from "../../../OEngine/src/render/Renderer.ts";
-import { OrbitControls } from "../../../OEngine/src/camera/OrbitControls.ts";
+import { FirstPersonControls } from "../../../OEngine/src/camera/FirstPersonControls.ts";
 import { GPU_MESHLET_RASTER_WORK_WGSL } from "../../../OEngine/src/gpu/GpuMeshletRasterWorkAbi.ts";
 import { GPU_VISIBILITY_KEY_WGSL } from "../../../OEngine/src/gpu/GpuVisibilityKeyAbi.ts";
 import { GPU_FRAME_INSTANCE_WGSL } from "../../../OEngine/src/gpu/GpuFrameInstanceAbi.ts";
@@ -19,19 +20,23 @@ const summarize = values => {
 export async function install() {
   let renderer, camera, scene, controls, latestSurface, paused = false;
   const originalRender = Renderer.prototype.render;
-  const originalUpdate = OrbitControls.prototype.update;
+  const originalUpdate = FirstPersonControls.prototype.update;
   Renderer.prototype.render = function (view, world, ...args) {
     renderer = this; camera = view; scene = world;
     Renderer.prototype.render = originalRender;
     return originalRender.call(this, view, world, ...args);
   };
-  OrbitControls.prototype.update = function (...args) {
+  FirstPersonControls.prototype.update = function (...args) {
     controls = this;
-    OrbitControls.prototype.update = originalUpdate;
+    FirstPersonControls.prototype.update = originalUpdate;
     return originalUpdate.apply(this, args);
   };
   for (let attempt = 0; (!renderer || !controls) && attempt < 300; attempt++) await frame();
-  if (!renderer || !controls) throw new Error("Bistro did not provide a live renderer/camera");
+  if (!renderer || !controls) {
+    Renderer.prototype.render = originalRender;
+    FirstPersonControls.prototype.update = originalUpdate;
+    throw new Error("Bistro did not provide a live renderer/camera");
+  }
   const render = renderer.render;
   const prepare = renderer._surface.prepareFrameNow;
   const update = controls.update;
@@ -52,7 +57,8 @@ export async function install() {
   controls.update = function () {
     const progress = renderer.frame_count - startFrame;
     const angle = progress * (trajectory === "slow" ? 0.002 : trajectory === "fast" ? 0.012 : 0);
-    this.look({ x: 20 + Math.sin(angle) * 50, y: 5, z: 5 - Math.cos(angle) * 50 }, { x: 20, y: 5, z: 5 });
+    camera.transform.position.set(20 + Math.sin(angle) * 50, 5, 5 - Math.cos(angle) * 50);
+    this.lookAt({ x: 20, y: 5, z: 5 });
     camera.update();
   };
 
@@ -64,8 +70,7 @@ export async function install() {
     camera.aspect = width / height;
     trajectory = "static";
     startFrame = renderer.frame_count;
-    renderer.profiler.configure({ enabled: false });
-    renderer.perf_gpu_counters_enabled = false;
+    renderer.devtools.setMode("off");
     paused = false;
     const deadline = performance.now() + 180000;
     let previous, stable = 0, lastPoll = 0;
@@ -99,33 +104,32 @@ export async function install() {
     renderer.invalidateTemporalHistory();
     trajectory = motion;
     startFrame = renderer.frame_count;
-    const profiler = renderer.profiler;
-    profiler.setMode(timing ? "record" : "live");
-    profiler.configure({ enabled: timing, gpuTimingMode: timing ? "full" : "production",
-      gpuSampleInterval: 1, gpuCounterSampleInterval: 8, historyCapacity: 512, warmupFrames: 0 });
-    renderer.perf_gpu_counters_enabled = timing;
-    const targetStart = startFrame + warmup, targetEnd = targetStart + samples;
-    const gpu = new Map();
-    const unsubscribe = profiler.subscribe(snapshot => {
-      if (snapshot.frameIndex >= targetStart && snapshot.frameIndex < targetEnd &&
-          snapshot.gpu.sampled && !snapshot.gpu.pending) gpu.set(snapshot.frameIndex, snapshot);
-    });
-    const beforeAdmission = renderer.frameSubmissionEvidence();
-    cpu = []; callbacks = 0; paused = false;
-    const deadline = performance.now() + 120000;
-    while (renderer.frame_count < targetEnd || (timing && gpu.size < samples)) {
-      if (performance.now() > deadline) throw new Error(`Incomplete capture: frame ${renderer.frame_count}, GPU ${gpu.size}/${samples}`);
-      if (renderer.frame_count >= targetEnd) paused = true;
+    const runtime=renderer.devtools;
+    const targetStart=startFrame+warmup,targetEnd=targetStart+samples;
+    if(timing){
+      const capacity=runtime.capacities;
+      runtime.startCapture({profileId:prepareRendererProfile(runtime,{mode:"capture",timestampEveryAttempts:1}),warmupSuccessfulFrames:warmup,limits:{maxFrames:samples,maxBytes:capacity.budgetBytes,maxSpansPerFrame:capacity.spansPerFrame,maxMetricSamplesPerFrame:capacity.metricsPerFrame,maxJobs:capacity.maxJobs,maxTopologyVersions:capacity.maxTopologies,prepareTimeoutMs:120000,warmupTimeoutMs:120000,maxRecordDurationMs:120000,drainTimeoutMs:10000}});
+      runtime.capturePrepared();
+    }else{runtime.setMode("off");}
+    const beforeAdmission=renderer.frameSubmissionEvidence();
+    cpu=[];callbacks=0;paused=false;
+    const deadline=performance.now()+120000;
+    while(renderer.frame_count<targetEnd||(timing&&!['finalized','partial'].includes(runtime.captureState))){
+      if(performance.now()>deadline){throw new Error("Canonical cost-map capture timed out");}
+      if(renderer.frame_count>=targetEnd){paused=true;}
       await frame();
     }
-    paused = true;
+    paused=true;
     await renderer.device.queue.onSubmittedWorkDone();
-    unsubscribe();
-    const normalCpu = cpu.filter(sample => sample.frame >= targetStart && sample.frame < targetEnd);
-    const snapshots = [...gpu.values()];
-    const labels = new Set(snapshots.flatMap(sample => sample.gpu.segments.filter(segment => segment.scope === "pass").map(segment => segment.label)));
-    const passes = Object.fromEntries([...labels].map(label => [label, summarize(snapshots.map(sample =>
-      sample.gpu.segments.filter(segment => segment.scope === "pass" && segment.label === label).reduce((sum, segment) => sum + segment.durationMs, 0)))]));
+    const canonical=timing?runtime.captureDocument():null;
+    if(canonical&&(canonical.capture.state!=="finalized"||canonical.frames.length!==samples)){throw new Error("Incomplete canonical cost-map capture");}
+    const normalCpu=cpu.filter(sample=>sample.frame>=targetStart&&sample.frame<targetEnd);
+    const gpuScopes=new Map(canonical?.catalogs.scopes.filter(scope=>scope.domain==="gpu").map(scope=>[scope.id,scope.name])??[]);
+    const passes=Object.fromEntries([...gpuScopes].flatMap(([id,name])=>{
+      const values=canonical.frames.flatMap(sample=>{const entries=sample.timings.filter(t=>t.scopeId===id);return entries.length&&entries.every(t=>t.status==="available")?[entries.reduce((sum,t)=>sum+t.durationMs,0)]:[];});
+      return values.length?[[name,summarize(values)]]:[];
+    }));
+    if(canonical){runtime.releaseCapture();}
     const entropy = await inspect(renderer, latestSurface, scene);
     const report = window.bistroDemo.report();
     const intervals = normalCpu.slice(1).map((sample, index) => sample.at - normalCpu[index].at);
@@ -135,25 +139,21 @@ export async function install() {
         submissionIntervalsMs: summarize(intervals), intervalsOver25Ms: intervals.filter(value => value > 25).length,
         completionDeferrals: renderer.frameSubmissionEvidence().completionDeferredTicks - beforeAdmission.completionDeferredTicks,
         historyDeferrals: renderer.frameSubmissionEvidence().historyDeferredTicks - beforeAdmission.historyDeferredTicks },
-      gpuCommandSpan: summarize(snapshots.map(sample => sample.gpu.cost.commandSpanMs)), passes,
-      gpuCounters: snapshots.filter(sample => sample.gpuCounters.sampled && !sample.gpuCounters.pending).map(sample => ({ frame: sample.frameIndex, values: sample.gpuCounters.values })),
+      elapsedGpuFrameMs: null, passes, canonical,
       callbacks, submitted: cpu.length, admissionBefore: beforeAdmission, admissionAfter: renderer.frameSubmissionEvidence(),
       conditions: { adapter: renderer.adapter_info, userAgent: navigator.userAgent, resolution: renderer.resolutionEvidence(),
         sse: renderer.packed_visibility_sse_threshold, camera: { start: [20, 5, -45], target: [20, 5, 5], motion, radiansPerFrame: motion === "slow" ? 0.002 : motion === "fast" ? 0.012 : 0 },
         effects: { fsr3: renderer.fsr3_enabled, bloom: renderer.bloom_enabled, gtao: renderer.ambientOcclusionSettings.enabled,
           vsm: renderer.shadowVisibilityEnabled, previousHzb: renderer.packed_visibility_hzb_enabled,
           hzbRecovery, admissionProfile },
-        asset: report.asset, quality: report.quality }, entropy, diagnostics: renderer.profiler.diagnostics,
-      raw: snapshots.map(sample => ({ frameIndex: sample.frameIndex, gpu: sample.gpu, counters: sample.counters, gpuCounters: sample.gpuCounters })) };
+        asset: report.asset, quality: report.quality }, entropy, coverage: "Native pass timestamps; entropy is a separate untimed GPU inspection" };
   }
   return { settle, capture, dispose() {
     paused = true;
     renderer.render = render;
     renderer._surface.prepareFrameNow = prepare;
     controls.update = update;
-    renderer.perf_gpu_counters_enabled = false;
-    renderer.profiler.setMode("live");
-    renderer.profiler.configure({ enabled: false, gpuTimingMode: "production" });
+    renderer.devtools.setMode("off");
   } };
 }
 

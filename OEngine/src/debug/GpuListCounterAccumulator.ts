@@ -179,7 +179,7 @@ export class GpuListCounterAccumulator {
       label: `R0 GPU list counters/${options.primary ?? "overflow-only"}`,
       pipeline: GPU_LIST_COUNTER_PIPELINE,
       bindings: [[{ buffer: source }, { buffer: counters }, { buffer: paramsBuffer }]],
-    });
+    }, 212);
     pass.dispatchWorkgroups(1, 1, 1);
     pass.end();
   }

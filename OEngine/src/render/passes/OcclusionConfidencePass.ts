@@ -134,7 +134,7 @@ export class OcclusionConfidencePass {
           storeOp: "store",
         },
       ],
-    });
+    }, 221);
     pass.draw(3, 1, 0, 0);
     pass.end();
     this.lastRan = true;

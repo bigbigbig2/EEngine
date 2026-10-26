@@ -157,7 +157,7 @@ export class GPUIndexedRecordTable<T> {
     const pass = command.constructComputePass({
       pipeline: GPU_INDEXED_RECORD_UPLOAD_PIPELINE,
       bindings: [[{ buffer: settings }, { buffer: records }, { buffer: this.buffer }]],
-    });
+    }, 215);
     pass.dispatchWorkgroups(Math.ceil(count / 128), 1, 1);
     pass.end();
 

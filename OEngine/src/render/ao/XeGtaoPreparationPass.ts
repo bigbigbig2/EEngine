@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -296,7 +297,7 @@ export class XeGtaoPreparationPass {
     x: number,
     y: number,
   ): void {
-    const pass = command.beginComputePass({ label });
+    const pass = beginNativeComputePass(command, 134, { label });
     pass.setPipeline(pipeline.requirePrepared());
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(x, y);

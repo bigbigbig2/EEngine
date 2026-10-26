@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { geometryQueryPipelines } from "../../gpu/GeometryQueryPipelines.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import {
@@ -8,7 +9,7 @@ import {
 } from "../../shaders/scgi_bvh_build.js";
 import { scgiInteger } from "./ScgiCapacity.js";
 import { SCGI_BVH_MAX_DEPTH, SCGI_BVH_WORKGROUP_SIZE as W, type ScgiBvhPlan } from "./ScgiBvhLayout.js";
-import type { ResourceAccounting, ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
 const ENTRIES = [
   "initialize",
@@ -370,7 +371,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         ["update_policy", primitiveGroups],
         ["update_decide", 1],
       ] as const) {
-        const pass = command.gpu_encoder.beginComputePass({ label: `SCGI/BVH/${entry}` });
+        const pass = beginNativeComputePass(command.gpu_encoder, 139, { label: `SCGI/BVH/${entry}` });
         pass.setPipeline(this.buildPipelines[entry]);
         pass.setBindGroup(0, buildGroup, [0]);
         pass.dispatchWorkgroups(groups);
@@ -496,7 +497,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         });
         this.countGroups.set(scratch, group);
       }
-      const pass = command.gpu_encoder.beginComputePass({ label: "SCGI/BVH/resolve compact count" });
+      const pass = beginNativeComputePass(command.gpu_encoder, 140, { label: "SCGI/BVH/resolve compact count" });
       pass.setPipeline(this.countPipeline);
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(4);
@@ -514,7 +515,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         );
         continue;
       }
-      const pass = command.gpu_encoder.beginComputePass({ label: record.pipeline.label });
+      const pass = beginNativeComputePass(command.gpu_encoder, 141, { label: record.pipeline.label });
       pass.setPipeline(record.pipeline);
       pass.setBindGroup(0, record.group, record.offset === undefined ? [] : [record.offset]);
       if (record.indirectOffset === undefined) {

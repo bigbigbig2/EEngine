@@ -35,7 +35,6 @@ import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUComm
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
-import { FrameProfiler } from "../../.test-dist/debug/FrameProfiler.js";
 import { PACKED_CAMERA_TYPE } from "../../.test-dist/shaders/packed_camera.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_OFFSETS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { encodeFloat16 } from "../../.test-dist/core/Float16.js";
@@ -58,7 +57,7 @@ export async function runFinalPixelSeedEpochGpuOracle() {
     const device = await adapter.requestDevice();
     const graphics = {
       device,
-      profiler: new FrameProfiler({ enabled: false }),
+
       buffer_allocator_main: new GPUBufferAllocator(device),
       buffer_allocator_staging: new GPUStagingBufferAllocator(device),
       allocator_textures: new GPUTextureAllocator(device)
@@ -227,7 +226,7 @@ export async function runFinalPixelTemporalWriterGpuOracle(device) {
 export async function runFinalPixelPhase1GpuOracle(device, temporalV2 = false) {
   const graphics = {
     device,
-    profiler: new FrameProfiler({ enabled: false }),
+
     buffer_allocator_main: new GPUBufferAllocator(device),
     buffer_allocator_staging: new GPUStagingBufferAllocator(device),
     allocator_textures: new GPUTextureAllocator(device),

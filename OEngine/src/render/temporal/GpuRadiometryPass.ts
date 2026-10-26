@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
@@ -424,7 +425,7 @@ export class GpuRadiometryPass {
           { binding: 3, resource: { buffer: resources.get(previousExposure) as GPUBuffer } },
         ],
       });
-      const pass = command.beginComputePass({ label: "Radiometry/HDR histogram" });
+      const pass = beginNativeComputePass(command, 194, { label: "Radiometry/HDR histogram" });
       pass.setPipeline(this.histogramPipeline.requirePrepared());
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(Math.ceil(data.width / 32), Math.ceil(data.height / 32));
@@ -450,7 +451,7 @@ export class GpuRadiometryPass {
           { binding: 3, resource: { buffer: constants } },
         ],
       });
-      const pass = command.beginComputePass({ label: "Radiometry/adapt exposure" });
+      const pass = beginNativeComputePass(command, 195, { label: "Radiometry/adapt exposure" });
       pass.setPipeline(this.reducePipeline.requirePrepared());
       pass.setBindGroup(1, group);
       pass.dispatchWorkgroups(1);

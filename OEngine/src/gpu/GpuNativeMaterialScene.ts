@@ -42,15 +42,6 @@ import {
   type NativeMaterialPhysicalBankProfile
 } from "./NativeMaterialPhysicalBanks.js";
 
-// Undefined outside an explicitly enabled diagnostic bundle. Evaluated once at
-// module initialization; the resulting shader has no diagnostic runtime branch.
-declare const __EENGINE_PERFORMANCE_DIAGNOSTICS__: boolean;
-const NATIVE_COST_SLICE =
-  typeof __EENGINE_PERFORMANCE_DIAGNOSTICS__ !== "undefined" && __EENGINE_PERFORMANCE_DIAGNOSTICS__
-    ? ((new URLSearchParams(globalThis.location.search).get("nativeCostSlice") ??
-        "G") as NativeSurfaceCostSlice)
-    : undefined;
-
 export interface NativeSceneMaterialSource {
   readonly materialSlot: number;
   readonly material: StandardShadeMaterial;
@@ -680,7 +671,7 @@ export class GpuNativeMaterialScene {
           surfaceCacheGi: this.queryProjection,
           localLights: this.localLights,
           physicalSun: this.physicalSun && !this.materialSources[index]!.material.is_unlit,
-          costSlice: NATIVE_COST_SLICE
+          costSlice: this.graphics.diagnosticExperiment.nativeCostSlice
         },
         this.graphics.device.limits
       )

@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import type { GeometryProductDescriptorV1 } from "../assets/geometry-product/GeometryProductV1.js";
 import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "./GpuInstanceAbi.js";
@@ -329,13 +330,13 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
       },
     });
     for (const window of this.windows) {
-      const pass = command.gpu_encoder.beginComputePass({ label: "Geometry/query working-set reset" });
+      const pass = beginNativeComputePass(command.gpu_encoder, 102, { label: "Geometry/query working-set reset" });
       pass.setPipeline(this.initialize);
       pass.setBindGroup(0, window.group);
       pass.dispatchWorkgroups(Math.ceil(window.count / 128));
       pass.end();
       if (this.source.count > 0) {
-        const reduction = command.gpu_encoder.beginComputePass({ label: "Geometry/query world demand" });
+        const reduction = beginNativeComputePass(command.gpu_encoder, 103, { label: "Geometry/query world demand" });
         reduction.setPipeline(this.reduce);
         reduction.setBindGroup(0, window.group);
         reduction.dispatchWorkgroups(Math.ceil(this.source.count / 128));

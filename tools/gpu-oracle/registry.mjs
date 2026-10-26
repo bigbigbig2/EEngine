@@ -11,6 +11,15 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name:"devtools-cutover",
+    file:"OEngine/tests/oracle/devtools-cutover-gpu.mjs",
+    url:"/OEngine/tests/oracle/devtools-cutover-gpu.mjs",
+    entry:"runDevToolsCutoverGpu",
+    requiredFeatures:["timestamp-query"],
+    timeoutMs:120000,
+    description:"Actual Renderer normal/empty/abort/retry/submitted error, topology reuse, capture deadline and physical retirement."
+  }),
+  Object.freeze({
     name: "devtools-core",
     file: "OEngine/tests/oracle/devtools-core-gpu.mjs",
     url: "/OEngine/tests/oracle/devtools-core-gpu.mjs",
@@ -726,7 +735,7 @@ export const oracles = Object.freeze([
     file: "OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
     url: "/OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
     entry: "runLightingDynamicsGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/"],
+    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredFeatures: ["timestamp-query"],
     description: "Targeted retained light parameter updates, add/remove/reorder and independent colored HDR.",
     timeoutMs: 180000
@@ -736,7 +745,7 @@ export const oracles = Object.freeze([
     file: "OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
     url: "/OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
     entry: "runLightingAcceptanceGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/"],
+    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredFeatures: ["timestamp-query"],
     description:
       "L3.3 same-workload production local light matrix, low coverage, dynamic publication and independent HDR.",
@@ -771,7 +780,7 @@ export const oracles = Object.freeze([
     url: "/OEngine/tests/oracle/local-light-native-gpu.mjs",
     entry: "runLocalLightNativeGpuOracle",
     requiredFeatures: ["timestamp-query"],
-    allowPrefixes: ["OEngine/src/render/assets/"],
+    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
     description:
       "L3.2 sole production generator/product/native consumer on real winner/material/Sun/VSM/IBL/AO/Temporal providers.",
     timeoutMs: 240000
@@ -782,7 +791,7 @@ export const oracles = Object.freeze([
     url: "/OEngine/tests/oracle/local-light-native-gpu.mjs",
     entry: "runLocalLightCostGpuOracle",
     requiredFeatures: ["timestamp-query"],
-    allowPrefixes: ["OEngine/src/render/assets/"],
+    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
     description: "L3.1 alternating same-work DIRECT/SPARSE generator+native Surface 1080p cost.",
     timeoutMs: 900000
   }),
@@ -800,7 +809,7 @@ export const oracles = Object.freeze([
     file: "OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
     url: "/OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
     entry: "runLightingSupportGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/"],
+    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredFeatures: ["timestamp-query"],
     description:
       "L3.0 actual production HDR support at finite-radius, offscreen, unbounded, huge Spot and near crossings.",
@@ -811,7 +820,7 @@ export const oracles = Object.freeze([
     file: "OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
     url: "/OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
     entry: "runLightingLowCoverageGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/"],
+    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredFeatures: ["timestamp-query"],
     description:
       "L3.0 same 1080p production scene/material/quality at far camera, 0/1/4/8/16/32 raw 120-frame baseline.",
@@ -822,7 +831,7 @@ export const oracles = Object.freeze([
     file: "OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
     url: "/OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
     entry: "runLightingBaselineGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/"],
+    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredFeatures: ["timestamp-query"],
     description:
       "L3.0 unchanged production Lighting, 1080p, 0..1024 Point/Spot/mixed sparse/overlap, independent HDR and raw timestamps.",
@@ -880,7 +889,7 @@ export const oracles = Object.freeze([
     file: "OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
     url: "/OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
     entry: "runNativeSurfaceAcceptanceGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/"],
+    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredFeatures: ["timestamp-query"],
     description:
       "S3 actual Renderer 1080p high coverage Standard/coat/custom/Unlit, 4/8/32 lights and 1/8/32 native programs, HDR oracle and timings.",
@@ -1039,7 +1048,7 @@ export const oracles = Object.freeze([
     url: "/OEngine/tests/oracle/frame-timing-gpu.mjs",
     entry: "runFrameTimingGpuOracle",
     requiredFeatures: ["timestamp-query"],
-    description: "A0 persistent timer modes, query/marker tax and real GPU span/result assertions.",
+    description: "Prepared native timestamp slots, Off/native parity and actual GPU producer/readback assertions.",
     timeoutMs: 60000,
     note: "Production timer components, not a full-frame benchmark."
   }),

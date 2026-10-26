@@ -5,7 +5,7 @@ import { PackedVisibilityPass } from "../../.test-dist/render/passes/PackedVisib
 import { FrameInstanceTransforms } from "../../.test-dist/render/FrameInstanceTransforms.js";
 import { FrameGeometryArena } from "../../.test-dist/render/FrameGeometryArena.js";
 import { FrameGeometryVertices } from "../../.test-dist/render/FrameGeometryVertices.js";
-import { ResourceAccounting } from "../../.test-dist/debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 globalThis.GPUBufferUsage = { UNIFORM: 64, STORAGE: 128, INDIRECT: 256, COPY_SRC: 4, COPY_DST: 8 };
 async function fixture() {
   const buffers = [],

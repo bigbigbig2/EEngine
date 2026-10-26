@@ -17,9 +17,20 @@ import {
 import { virtualTextureSettings, type VirtualTextureSettings } from "../gpu/VirtualTextureAbi.js";
 import { surfaceCacheGiSettings, type SurfaceCacheGiSettings } from "./gi/SurfaceCacheGiSettings.js";
 import type { ImageKernelSource } from "../gpu/ImageTextureTranscoder.js";
+import type { StoreBudget } from "../devtools/FrameStore.js";
+import type { NativeSurfaceCostSlice } from "../shaders/native_surface.js";
+
+export interface RendererDiagnosticExperiment {
+  readonly nativeCostSlice?: Exclude<NativeSurfaceCostSlice,"Q0">;
+  readonly vsmReceiverDemand?: boolean;
+}
 
 /** Immutable Renderer capability and execution configuration. */
 export interface RendererConfig {
+  /** CPU diagnostics reservation only; no query/readback resources exist until enabled. */
+  readonly devtoolsBudget?: StoreBudget;
+  /** Explicit immutable diagnostic shader selection; results must be marked altered-workload. */
+  readonly diagnosticExperiment?: RendererDiagnosticExperiment;
   /** Pinned kernels supplied under the caller's applicable Spark rights. The engine
    * does not download evaluation shaders or imply production redistribution rights. */
   readonly imageTextureKernels?: ImageKernelSource;
@@ -73,6 +84,8 @@ export function mergeRendererConfig(base: RendererConfig, override?: RendererCon
   return Object.freeze({
     ...base,
     ...override,
+    diagnosticExperiment:Object.freeze({...base.diagnosticExperiment,...override.diagnosticExperiment}),
+    devtoolsBudget:override.devtoolsBudget?Object.freeze({...override.devtoolsBudget}):base.devtoolsBudget,
     surfaceCacheGi: Object.freeze({ ...base.surfaceCacheGi, ...override.surfaceCacheGi }),
     virtualTextures: Object.freeze({ ...base.virtualTextures, ...override.virtualTextures }),
     screenSpaceReflections: Object.freeze({
@@ -92,6 +105,9 @@ export function mergeRendererConfig(base: RendererConfig, override?: RendererCon
 }
 
 export function validateRendererConfig(config: RendererConfig): void {
+  if(config.diagnosticExperiment?.nativeCostSlice!==undefined&&!['A','B0','B','C','D','E','F','G','K'].includes(config.diagnosticExperiment.nativeCostSlice)){
+    throw new RangeError("Unknown or retired Native diagnostic kernel slice");
+  }
   surfaceCacheGiSettings(config.surfaceCacheGi ?? {});
   virtualTextureSettings(config.virtualTextures);
   resolveScreenSpaceReflectionsSettings(

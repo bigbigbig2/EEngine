@@ -40,7 +40,7 @@ try {
   const page = await context.newPage();
   page.on("pageerror", error => report.errors.push(String(error)));
   page.on("console", event => { if (event.type() === "error") report.errors.push(event.text()); });
-  await page.goto(`${server.resolvedUrls.local[0]}integrated/bistro-texture-compression/`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${server.resolvedUrls.local[0]}integrated/bistro-texture-compression/?devtools=1`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => {
     const report = window.bistroDemo?.report();
     return !!report && (report.failure || report.load.fullQualityMs !== null);
@@ -60,7 +60,7 @@ try {
         hzbRecovery: variant.startsWith("on-"), admissionProfile: variant.includes("throughput") ? "throughput" : "latency" });
       report.captures.push(capture); sensor();
       await writeFile(resolve(out, `${variant}-${motion}-${timing ? "gpu" : "cpu"}.json`), JSON.stringify(capture, null, 2));
-      console.log(JSON.stringify({ motion, timing, cpu: capture.cpu, gpu: capture.gpuCommandSpan, entropy: { ...capture.entropy, materialPrograms: undefined }, diagnostics: capture.diagnostics }));
+      console.log(JSON.stringify({ motion, timing, cpu: capture.cpu, canonicalFrames: capture.canonical?.frames.length??null, entropy: { ...capture.entropy, materialPrograms: undefined }, coverage: capture.coverage }));
     }
   }
   }

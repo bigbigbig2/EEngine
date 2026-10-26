@@ -144,7 +144,7 @@ export class VisibilityCounterPass {
               { buffer: resolveBuffer(resources.get(inputs.counters)) },
             ],
           ],
-        });
+        }, 225);
         pass.dispatchWorkgroups(data.dispatch[0], data.dispatch[1], 1);
         pass.end();
       },

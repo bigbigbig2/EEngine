@@ -229,7 +229,7 @@ function report(): Record<string, unknown> {
     resolution: renderer?.resolutionEvidence() ?? null,
     submission: renderer?.frameSubmissionEvidence() ?? null,
     frame: renderer?.frame_count ?? frameCount,
-    profiler: renderer?.profiler?.diagnostics ?? null
+    devtools: renderer?{deviceLost:renderer.deviceLost,rejectedCallbacks:renderer.devtools.rejectedCallbacks}:null
   };
 }
 

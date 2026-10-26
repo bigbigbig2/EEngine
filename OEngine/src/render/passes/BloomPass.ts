@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { FrameGraph, type PassBuilder } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -239,7 +240,7 @@ export class BloomPass {
             { binding: 4, resource: this.sampler },
           ],
         });
-        const p = c.beginComputePass({ label: "Bloom/extract threshold" });
+        const p = beginNativeComputePass(c, 167, { label: "Bloom/extract threshold" });
         p.setPipeline(this.extractPipeline.requirePrepared());
         p.setBindGroup(0, g);
         p.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
@@ -271,7 +272,7 @@ export class BloomPass {
               { binding: 4, resource: this.sampler },
             ],
           });
-          const p = c.beginComputePass({ label: `Bloom/downsample ${level - 1}` });
+          const p = beginNativeComputePass(c, 168, { label: `Bloom/downsample ${level - 1}` });
           p.setPipeline(this.downPipeline.requirePrepared());
           p.setBindGroup(0, g);
           p.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
@@ -306,7 +307,7 @@ export class BloomPass {
               { binding: 4, resource: this.sampler },
             ],
           });
-          const p = c.beginComputePass({ label: `Bloom/upsample ${level}` });
+          const p = beginNativeComputePass(c, 169, { label: `Bloom/upsample ${level}` });
           p.setPipeline(this.upPipeline.requirePrepared());
           p.setBindGroup(1, g);
           p.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
@@ -338,7 +339,7 @@ export class BloomPass {
             { binding: 4, resource: this.sampler },
           ],
         });
-        const p = c.beginComputePass({ label: "Bloom/composite HDR" });
+        const p = beginNativeComputePass(c, 170, { label: "Bloom/composite HDR" });
         p.setPipeline(this.compositePipeline.requirePrepared());
         p.setBindGroup(2, g);
         p.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));

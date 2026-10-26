@@ -5,7 +5,7 @@ import { FrameGeometryArena } from '../../../OEngine/.test-dist/render/FrameGeom
 import { FrameGeometryVertices } from '../../../OEngine/.test-dist/render/FrameGeometryVertices.js';
 import { CurrentHzbLateRecheckGpu } from '../../../OEngine/.test-dist/render/CurrentHzbLateRecheck.js';
 import { WinnerPrimitiveInterpolation } from '../../../OEngine/.test-dist/render/surface/WinnerPrimitiveInterpolation.js';
-import { ResourceAccounting } from '../../../OEngine/.test-dist/debug/profiling/ResourceAccounting.js';
+import { ResourceAccounting } from '../../../OEngine/.test-dist/gpu/ResourceAccounting.js';
 import { packGpuInstanceRecords } from '../../../OEngine/.test-dist/gpu/GpuInstanceAbi.js';
 import { GPU_COUNTER_BYTE_SIZE } from '../../../OEngine/.test-dist/debug/GpuFrameCounters.js';
 import { GPU_SHADING_MATERIAL_RECORD_STRIDE, GPU_SHADING_MATERIAL_HEADER_STRIDE } from '../../../OEngine/.test-dist/gpu/GpuShadingMaterialAbi.js';

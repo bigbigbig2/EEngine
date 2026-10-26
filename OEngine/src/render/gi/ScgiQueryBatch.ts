@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import { ScgiQueryHitWork } from "./ScgiQueryHitWork.js";
@@ -495,7 +496,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       if (this.rayWork !== undefined) {
         command.copyBufferToBuffer(this.rayWork.buffer, 0, this.emptyScene.settings, 0, 4);
       }
-      const pass = command.gpu_encoder.beginComputePass({ label: "SCGI/empty covered query" });
+      const pass = beginNativeComputePass(command.gpu_encoder, 154, { label: "SCGI/empty covered query" });
       pass.setPipeline(this.emptyScene.pipeline);
       pass.setBindGroup(0, this.emptyScene.group);
       if (this.rayWork !== undefined) {
@@ -524,7 +525,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         diffuse.encode(command, feedback);
       }
     }
-    const pass = command.gpu_encoder.beginComputePass({ label: "SCGI/query final status" });
+    const pass = beginNativeComputePass(command.gpu_encoder, 155, { label: "SCGI/query final status" });
     pass.setPipeline(this.resolve!.pipeline);
     pass.setBindGroup(0, this.resolve!.group);
     if (this.rayWork !== undefined) {

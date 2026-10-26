@@ -1,4 +1,4 @@
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import type { NativeMaterialProgram } from "../shaders/native_material.js";
 import { nativeMaterialParameters } from "../shaders/native_material.js";
 import { AppearanceProgramRegistry } from "./AppearanceProgramRegistry.js";

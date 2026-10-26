@@ -21,15 +21,18 @@ import {
   type CachedRenderPipelineDescriptor
 } from "./GPUDescriptorCaches.js";
 import { GPUBufferWrapper } from "./GPUBufferWrapper.js";
-import { FrameProfiler } from "../debug/FrameProfiler.js";
-import { registerGpuQueueProfiler, unregisterGpuQueueProfiler } from "./GpuQueueEvidence.js";
+import { RendererInstrumentation } from "../devtools/RendererInstrumentation.js";
+import type { RendererDiagnosticExperiment } from "../render/RendererConfig.js";
 import { GpuAssetStore, type GpuAssetStoreOptions } from "./GpuAssetStore.js";
 import { GpuScene } from "./GpuScene.js";
 import { GpuRenderWorld } from "./GpuRenderWorld.js";
 import { GpuMaterialStore } from "./GpuMaterialStore.js";
 import { AppearanceProgramRegistry } from "./AppearanceProgramRegistry.js";
 import { AppearanceStaticResidency } from "./AppearanceStaticResidency.js";
-import { FrameInstanceTransforms, DEFAULT_FRAME_INSTANCE_MAX_BYTES } from "../render/FrameInstanceTransforms.js";
+import {
+  FrameInstanceTransforms,
+  DEFAULT_FRAME_INSTANCE_MAX_BYTES
+} from "../render/FrameInstanceTransforms.js";
 import { FrameGeometryVertices } from "../render/FrameGeometryVertices.js";
 import { FrameGeometryArena } from "../render/FrameGeometryArena.js";
 import { TemporalOcclusionWork } from "../render/TemporalOcclusionWork.js";
@@ -38,10 +41,7 @@ import { ImageTextureTranscoder, type ImageKernelSource } from "./ImageTextureTr
 import { geometryProductGpuBudgetEvidence } from "./GeometryProductGpuBudget.js";
 import type { VirtualTextureSettings } from "./VirtualTextureAbi.js";
 import { GPU_MATERIAL_VISIBILITY_RECORD_STRIDE } from "./GpuMaterialVisibilityAbi.js";
-import {
-  ResourceAccounting,
-  type ResourceAccountingSnapshot
-} from "../debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting, type ResourceAccountingSnapshot } from "./ResourceAccounting.js";
 
 export interface GraphicsMemoryEvidence {
   readonly schemaVersion: 1;
@@ -82,7 +82,7 @@ export class GraphicsContext {
   readonly render_pipelines: RenderPipelineCache;
   readonly compute_pipelines: ComputePipelineCache;
   readonly samplers: GPUSamplerCache;
-  readonly profiler: FrameProfiler;
+  readonly instrumentation: RendererInstrumentation;
   readonly resource_accounting = new ResourceAccounting();
   private assetStoreValue: GpuAssetStore | undefined;
   private gpuSceneValue: GpuScene | undefined;
@@ -103,21 +103,17 @@ export class GraphicsContext {
 
   constructor(
     device: GPUDevice,
-    profiler = new FrameProfiler(),
+    instrumentation = new RendererInstrumentation(),
     assetStoreOptions: Readonly<GpuAssetStoreOptions> = {},
     private readonly frameGeometryOwnerMaxBytes?: number,
     private readonly virtualTextureSettings?: Partial<VirtualTextureSettings>,
-    private readonly imageKernelSource?: ImageKernelSource
+    private readonly imageKernelSource?: ImageKernelSource,
+    readonly diagnosticExperiment: RendererDiagnosticExperiment = {}
   ) {
     this.device = device;
-    this.profiler = profiler;
+    this.instrumentation = instrumentation;
     this.assetStoreOptions = assetStoreOptions;
-    this.profiler.configure({
-      gpuTimestampAvailable: device.features.has("timestamp-query")
-    });
-    this.profiler.attachResourceAccounting(this.resource_accounting);
-    this.profiler.attachGpuDevice(device);
-    registerGpuQueueProfiler(device, profiler);
+    instrumentation.attach(device, this.resource_accounting);
     this.collectionLimitsValue = new GPUCollectionLimits(device);
     this.buffer_allocator_main = new GPUBufferAllocator(device, this.resource_accounting);
     this.buffer_allocator_native = new GPUNativeBufferAllocator(device);
@@ -126,26 +122,17 @@ export class GraphicsContext {
     this.shader_modules = new ShaderModuleCache(device);
     this.pipeline_layouts = new PipelineLayoutCache(device);
     this.bind_groups = new BindGroupCache(device, this.pipeline_layouts);
-    const pipelineObserver: PipelineCacheObserver = {
-      onPipelineCacheHit: (kind) => profiler.addCounter(`pipeline.${kind}.cacheHits`, 1),
-      onPipelineCacheMiss: (kind) => profiler.addCounter(`pipeline.${kind}.cacheMisses`, 1),
-      onPipelineCreated: (kind, hostCallMs) => {
-        profiler.addCounter(`pipeline.${kind}.createCount`, 1);
-        profiler.addCounter(`pipeline.${kind}.hostCallMs`, hostCallMs);
-      },
-      onPipelineFirstUse: (kind) => profiler.addCounter(`pipeline.${kind}.firstUseCount`, 1)
-    };
     this.render_pipelines = new RenderPipelineCache(
       device,
       this.pipeline_layouts,
       this.shader_modules,
-      pipelineObserver
+      undefined
     );
     this.compute_pipelines = new ComputePipelineCache(
       device,
       this.pipeline_layouts,
       this.shader_modules,
-      pipelineObserver
+      undefined
     );
     this.textures = new GPUTextureManager(this);
     this.samplers = new GPUSamplerCache(device);
@@ -266,7 +253,15 @@ export class GraphicsContext {
   }
 
   get frame_instances(): FrameInstanceTransforms {
-    this.frameInstancesValue ??= new FrameInstanceTransforms(this.device, this.resource_accounting, false, Math.max(DEFAULT_FRAME_INSTANCE_MAX_BYTES, Math.min(2 * 1024 * 1024 * 1024, Number(this.device.limits.maxBufferSize) * 2)));
+    this.frameInstancesValue ??= new FrameInstanceTransforms(
+      this.device,
+      this.resource_accounting,
+      false,
+      Math.max(
+        DEFAULT_FRAME_INSTANCE_MAX_BYTES,
+        Math.min(2 * 1024 * 1024 * 1024, Number(this.device.limits.maxBufferSize) * 2)
+      )
+    );
     return this.frameInstancesValue;
   }
 
@@ -307,17 +302,21 @@ export class GraphicsContext {
 
   prepareImageTranscoder(): Promise<ImageTextureTranscoder> {
     if (!this.imageKernelSource) {
-      return Promise.reject(new Error("Image texture encoding requires explicitly scoped pinned Spark kernels"));
+      return Promise.reject(
+        new Error("Image texture encoding requires explicitly scoped pinned Spark kernels")
+      );
     }
     if (!this.imageTranscoderValue) {
-      const pending = ImageTextureTranscoder.create(this.device, this.imageKernelSource).then((transcoder) => {
-        this.imageTranscoderResolved = transcoder;
-        if (this.destroyed) {
-          transcoder.dispose();
-          throw new Error("Image encoder initialization outlived GraphicsContext");
+      const pending = ImageTextureTranscoder.create(this.device, this.imageKernelSource).then(
+        (transcoder) => {
+          this.imageTranscoderResolved = transcoder;
+          if (this.destroyed) {
+            transcoder.dispose();
+            throw new Error("Image encoder initialization outlived GraphicsContext");
+          }
+          return transcoder;
         }
-        return transcoder;
-      });
+      );
       this.imageTranscoderValue = pending;
       void pending.catch(() => {
         if (this.imageTranscoderValue === pending) this.imageTranscoderValue = undefined;
@@ -546,7 +545,7 @@ export class GraphicsContext {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    unregisterGpuQueueProfiler(this.device, this.profiler);
+    this.instrumentation.destroy();
     this.renderWorldValue?.destroy();
     this.renderWorldValue = undefined;
     this.frameInstancesValue?.destroy();
@@ -564,7 +563,10 @@ export class GraphicsContext {
     this.materialStoreValue?.destroy();
     this.materialStoreValue = undefined;
     this.textureResidencyValue?.destroy();
-    void this.imageTranscoderValue?.then((transcoder) => transcoder.dispose(), () => undefined);
+    void this.imageTranscoderValue?.then(
+      (transcoder) => transcoder.dispose(),
+      () => undefined
+    );
     this.textureResidencyValue = undefined;
     this.gpuSceneValue?.destroy();
     this.gpuSceneValue = undefined;
@@ -576,6 +578,5 @@ export class GraphicsContext {
     this.allocator_textures.destroy();
     this.textures.destroy();
     this.collectionLimitsValue.destroy();
-    this.profiler.detachGpuDevice(this.device);
   }
 }

@@ -1,3 +1,4 @@
+// Historical offline report for immutable 2026-10-10 artifacts only. Not a current DevTools consumer.
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 

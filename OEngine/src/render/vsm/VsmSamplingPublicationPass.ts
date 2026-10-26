@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { VsmResources } from "./VsmResources.js";
 import { VSM_MAX_CLIP_LEVELS, VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
@@ -137,7 +138,7 @@ export class VsmSamplingPublicationPass {
           { binding: 3, resource: { buffer: resources.get(data.mutations) as GPUBuffer } }
         ]
       });
-      const pass = (context.encoder as ShadeGPUCommandContext).beginComputePass({
+      const pass = beginNativeComputePass((context.encoder as ShadeGPUCommandContext), 210, {
         label: "VSM/sampling descriptor publication"
       });
       const descriptorBuffer = resources.get(output) as GPUBuffer;

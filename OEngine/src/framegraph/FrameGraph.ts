@@ -8,14 +8,15 @@ import type {
   ResourceDescriptor,
   ResourceEntry,
   ResourceId,
-  ResourceNode,
+  ResourceNode
 } from "./ResourceHandle.js";
 import { isTransientEntry } from "./ResourceHandle.js";
 import type { GPUBufferAllocator, GPUBufferClearEncoder } from "../gpu/GPUBufferAllocator.js";
 import type { GPUTextureAllocator } from "../gpu/GPUTextureAllocator.js";
 import type { GPUTextureContext } from "../gpu/GPUTextureContext.js";
 import { createNativeTexture } from "../gpu/GPUTextureDescriptors.js";
-import { classifyGpuFramePhase } from "../debug/GpuFramePhase.js";
+import type { CapturedTopology } from "../devtools/CaptureSchema.js";
+import type { AsyncSampleTicket } from "../devtools/FrameStore.js";
 
 export type FrameGraphCommandEncoder = {
   readonly gpu_encoder: GPUCommandEncoder;
@@ -24,7 +25,6 @@ export type FrameGraphCommandEncoder = {
   beginRenderPass?(descriptor: GPURenderPassDescriptor): GPURenderPassEncoder;
   beginComputePass?(descriptor?: GPUComputePassDescriptor): GPUComputePassEncoder;
   clearBuffer?(buffer: GPUBuffer, offset?: number, size?: number): void;
-  enterTimingStage?(label: string): void;
 };
 
 export type FrameGraphGraphicsResources = {
@@ -34,7 +34,10 @@ export type FrameGraphGraphicsResources = {
 };
 
 /** Optional deep-capture hook for attributing CPU command-encoding cost per pass. */
-export type FrameGraphPassCpuProfiler = (label: string, callback: () => void) => void;
+export interface FrameGraphDiagnostics {
+  beginPass(passId: number): AsyncSampleTicket | null;
+  endPass(ticket: AsyncSampleTicket | null): void;
+}
 
 /** 帧图执行期间共享的设备、命令编码器和资源管理上下文。 */
 export class FrameGraphContext {
@@ -42,7 +45,7 @@ export class FrameGraphContext {
   device?: GPUDevice;
   graphics?: unknown;
   resource_manager: FrameGraphResourceManager;
-  readonly pass_cpu_profiler?: FrameGraphPassCpuProfiler;
+  readonly diagnostics?: FrameGraphDiagnostics;
 
   constructor(
     opts: {
@@ -51,15 +54,15 @@ export class FrameGraphContext {
       graphics?: unknown;
       resource_manager?: FrameGraphResourceManager;
       completion?: Promise<void>;
-      passCpuProfiler?: FrameGraphPassCpuProfiler;
-    } = {},
+      diagnostics?: FrameGraphDiagnostics;
+    } = {}
   ) {
     this.encoder = opts.encoder ?? null;
     this.device = opts.device;
     this.graphics = opts.graphics;
     this.resource_manager =
       opts.resource_manager ?? new FrameGraphResourceManager(opts.device ?? null, opts.completion);
-    this.pass_cpu_profiler = opts.passCpuProfiler;
+    this.diagnostics = opts.diagnostics;
     if (isFrameGraphGraphicsResources(opts.graphics)) {
       this.resource_manager.attachGraphics(opts.graphics, this.encoder);
     }
@@ -107,7 +110,7 @@ export function resolveGpuEncoder(ctx: FrameGraphContext): GPUCommandEncoder | u
 export type PassExecuteFn<TData = unknown> = (
   data: TData,
   resources: PassResources,
-  ctx: FrameGraphContext,
+  ctx: FrameGraphContext
 ) => void;
 
 type BindingResolver = (bindings: unknown) => unknown;
@@ -131,7 +134,7 @@ export class FrameGraphBindingLayout<TBindings> {
   slot<TValue extends object>(
     name: string,
     initialBindings: TBindings,
-    resolve: (bindings: TBindings) => TValue,
+    resolve: (bindings: TBindings) => TValue
   ): TValue {
     if (this.names.has(name)) {
       throw new Error(`FrameGraph binding slot '${name}' is duplicated`);
@@ -153,7 +156,7 @@ export class FrameGraphBindingLayout<TBindings> {
       // A Pass often wraps a bound job inside another data object. Releasing the
       // complete layout here also clears those nested proxies when any imported
       // resource or directly-bound Pass registers this layout with the graph.
-      releaseInitial: () => this.releaseInitialBindings(),
+      releaseInitial: () => this.releaseInitialBindings()
     };
     const resolveCurrent = (): object => {
       const currentBindings =
@@ -185,7 +188,7 @@ export class FrameGraphBindingLayout<TBindings> {
       },
       set(): boolean {
         throw new Error(`FrameGraph binding slot '${name}' is read-only`);
-      },
+      }
     });
     FRAME_GRAPH_BINDING_SLOTS.set(proxy, binding);
     return proxy;
@@ -204,6 +207,9 @@ export class FrameGraphBindingLayout<TBindings> {
 export type CompiledFrameGraphPassDump = {
   readonly id: number;
   readonly name: string;
+  readonly stage: string;
+  readonly owner: string;
+  readonly role: "production" | "instrumentation";
   readonly culled: boolean;
   readonly reads: readonly number[];
   readonly writes: readonly number[];
@@ -276,7 +282,7 @@ export class PassBuilder {
       renderPasses: nonNegativeInteger(work.renderPasses ?? 0, "renderPasses"),
       computePasses: nonNegativeInteger(work.computePasses ?? 0, "computePasses"),
       dispatches: nonNegativeInteger(work.dispatches ?? 0, "dispatches"),
-      draws: nonNegativeInteger(work.draws ?? 0, "draws"),
+      draws: nonNegativeInteger(work.draws ?? 0, "draws")
     });
   }
 
@@ -336,7 +342,7 @@ export class PassResources {
     const entry = this.nodes[id];
     if (!entry || !this.slots.has(entry)) {
       throw new Error(
-        `FrameGraph pass '${this.pass.name}' accessed undeclared resource ${id} (${this.graph.getResourceNode(id).name})`,
+        `FrameGraph pass '${this.pass.name}' accessed undeclared resource ${id} (${this.graph.getResourceNode(id).name})`
       );
     }
     return entry.resource;
@@ -356,7 +362,9 @@ class PassNode {
   readonly release_after: ResourceEntry[] = [];
   readonly resource_slots: ResourceEntry[] = [];
   resources: PassResources | null = null;
-  timing_stage = "unclassified";
+  stage = "external";
+  owner = "external";
+  role: "production" | "instrumentation" = "production";
   id = 0;
   name = "";
   version = 0;
@@ -399,7 +407,7 @@ class PassNode {
   readDomain(id: ResourceId, expected: FrameGraphResourceDomain, conversionOwner?: string): void {
     this.domain_reads.set(id, {
       expected,
-      ...(conversionOwner === undefined ? {} : { conversionOwner }),
+      ...(conversionOwner === undefined ? {} : { conversionOwner })
     });
   }
   can_execute(): boolean {
@@ -423,7 +431,7 @@ export class FrameGraphResourceManager {
 
   constructor(
     device?: GPUDevice | null,
-    private readonly reuseAfter?: Promise<void>,
+    private readonly reuseAfter?: Promise<void>
   ) {
     this.device = device ?? null;
   }
@@ -439,7 +447,7 @@ export class FrameGraphResourceManager {
 
   attachGraphics(
     graphics: FrameGraphGraphicsResources,
-    encoder: FrameGraphCommandEncoder | GPUCommandEncoder | null,
+    encoder: FrameGraphCommandEncoder | GPUCommandEncoder | null
   ): void {
     this.graphics = graphics;
     this.device = graphics.device;
@@ -467,7 +475,7 @@ export class FrameGraphResourceManager {
     }
     if (this.graphics === null) {
       const index = this.availableFallback.findIndex((entry) =>
-        compatibleFallback(entry.descriptor, descriptor),
+        compatibleFallback(entry.descriptor, descriptor)
       );
       if (index >= 0) {
         const reused = this.availableFallback.splice(index, 1)[0]!;
@@ -510,7 +518,7 @@ export class FrameGraphResourceManager {
           (candidate) =>
             candidate.size >= size &&
             (candidate.usage & usage) === usage &&
-            !(candidate.size > 2 * size && candidate.size - size > 1024),
+            !(candidate.size > 2 * size && candidate.size - size > 1024)
         );
         if (localIndex >= 0) {
           buf = this.availableBuffers.splice(localIndex, 1)[0]!;
@@ -526,16 +534,16 @@ export class FrameGraphResourceManager {
             {
               size,
               usage,
-              ensure_cleared: descriptor.ensure_cleared,
+              ensure_cleared: descriptor.ensure_cleared
             },
-            this.encoder ?? undefined,
+            this.encoder ?? undefined
           );
         }
       } else {
         buf = this.device.createBuffer({
           label: descriptor.label ?? "FrameGraph/transient_buffer",
           size,
-          usage,
+          usage
         });
         const clear = descriptor.ensure_cleared;
         if (clear && clear[1] > 0) {
@@ -574,7 +582,7 @@ export class FrameGraphResourceManager {
           dimension: descriptor.dimension ?? "2d",
           format,
           usage,
-          mipLevelCount: Math.max(1, descriptor.mipLevelCount ?? 1),
+          mipLevelCount: Math.max(1, descriptor.mipLevelCount ?? 1)
         };
         const localIndex = this.availableTextures.findIndex(
           (candidate) =>
@@ -584,7 +592,7 @@ export class FrameGraphResourceManager {
             candidate.dimension === textureDescriptor.dimension &&
             candidate.format === textureDescriptor.format &&
             candidate.usage === textureDescriptor.usage &&
-            candidate.mipLevelCount === textureDescriptor.mipLevelCount,
+            candidate.mipLevelCount === textureDescriptor.mipLevelCount
         );
         const context =
           localIndex >= 0
@@ -599,7 +607,7 @@ export class FrameGraphResourceManager {
         dimension: descriptor.dimension ?? "2d",
         format,
         usage,
-        mipLevelCount: Math.max(1, descriptor.mipLevelCount ?? 1),
+        mipLevelCount: Math.max(1, descriptor.mipLevelCount ?? 1)
       });
       this.fallbackOwned.add(tex);
       this.fallbackActive.add(tex);
@@ -646,7 +654,7 @@ export class FrameGraphResourceManager {
       if (this.reuseAfter) {
         void this.reuseAfter.then(
           () => resource.destroy?.(),
-          () => resource.destroy?.(),
+          () => resource.destroy?.()
         );
       } else {
         resource.destroy?.();
@@ -710,6 +718,30 @@ function compatibleFallback(a: ResourceDescriptor, b: ResourceDescriptor): boole
  * 构建阶段声明读写关系，编译阶段计算引用和生命周期，执行阶段按顺序运行有效阶段。
  */
 export class FrameGraph {
+  private diagnosticStage = "external";
+  private diagnosticOwner = "external";
+  private diagnosticRole: "production" | "instrumentation" = "production";
+  programKey = "external";
+  diagnosticLayoutKey = "none";
+  /** Cold construction context only; never schedules GPU work or classifies labels. */
+  setStage(stage: string, owner: string, role: "production" | "instrumentation" = "production"): void {
+    this.assertBuilding();
+    this.diagnosticStage = stage;
+    this.diagnosticOwner = owner;
+    this.diagnosticRole = role;
+  }
+  withStage<T>(stage: string, owner: string, build: () => T): T {
+    const previousStage = this.diagnosticStage;
+    const previousOwner = this.diagnosticOwner;
+    const previousRole = this.diagnosticRole;
+    this.setStage(stage, owner);
+    try {
+      return build();
+    } finally {
+      this.setStage(previousStage, previousOwner, previousRole);
+    }
+  }
+
   /** @internal Immutable logical-node to physical-entry table, resolved at compile. */
   compiledResourceSlots: readonly ResourceEntry[] = [];
   name: string;
@@ -746,7 +778,7 @@ export class FrameGraph {
     const executable = this.__execution_order.length;
     const transientResources = this.__resource_registry.reduce(
       (count, entry) => count + (isTransientEntry(entry) ? 1 : 0),
-      0,
+      0
     );
     return Object.freeze({
       builds: this.__build_count,
@@ -756,7 +788,7 @@ export class FrameGraph {
       culledPasses: Math.max(0, this.__pass_nodes.length - executable),
       resources: this.__resource_registry.length,
       transientResources,
-      transientResourcePeak: this.transientResourcePeak(),
+      transientResourcePeak: this.transientResourcePeak()
     });
   }
 
@@ -836,7 +868,7 @@ export class FrameGraph {
       version: entry.resource_version,
       ref_count: 0,
       producer: null,
-      isResourceNode: true,
+      isResourceNode: true
     };
     this.__resource_nodes.push(n);
     return n.id;
@@ -853,6 +885,9 @@ export class FrameGraph {
     const pass = new PassNode();
     pass.id = this.__pass_nodes.length;
     pass.name = name;
+    pass.stage = this.diagnosticStage;
+    pass.owner = this.diagnosticOwner;
+    pass.role = this.diagnosticRole;
     const binding = objectBindingSlot(data);
     if (binding === null) pass.data = data;
     else pass.data_binding = binding;
@@ -881,7 +916,7 @@ export class FrameGraph {
       const entry = this.__resource_registry[node.resource_id]!;
       if (node.version < 0 || node.version > entry.resource_version) {
         throw new Error(
-          `FrameGraph '${this.name}' resource '${node.name}' has invalid version ${node.version}`,
+          `FrameGraph '${this.name}' resource '${node.name}' has invalid version ${node.version}`
         );
       }
     }
@@ -909,7 +944,7 @@ export class FrameGraph {
         const node = resources[w];
         if (node !== undefined && node.producer !== null && node.producer !== p) {
           throw new Error(
-            `FrameGraph '${this.name}' resource '${node.name}' v${node.version} has multiple producers`,
+            `FrameGraph '${this.name}' resource '${node.name}' v${node.version} has multiple producers`
           );
         }
         if (node) {
@@ -977,7 +1012,7 @@ export class FrameGraph {
         if (actual !== requirement.expected && !requirement.conversionOwner) {
           throw new Error(
             `FrameGraph '${this.name}' pass '${p.name}' reads ${actual ?? "untyped"} ` +
-              `resource '${resources[id]!.name}' as ${requirement.expected} without a conversion owner`,
+              `resource '${resources[id]!.name}' as ${requirement.expected} without a conversion owner`
           );
         }
       }
@@ -988,7 +1023,7 @@ export class FrameGraph {
         if (!entry.imported && producer === null) {
           throw new Error(
             `FrameGraph '${this.name}' pass '${p.name}' reads transient resource ` +
-              `'${node.name}' v${node.version} before it is written`,
+              `'${node.name}' v${node.version} before it is written`
           );
         }
         if (producer !== null && producer !== p && producer.can_execute()) {
@@ -1053,7 +1088,7 @@ export class FrameGraph {
     }
     this.__execution_order = stableTopologicalOrder(this.name, executable);
     this.compiledResourceSlots = this.__resource_nodes.map(
-      (node) => this.__resource_registry[node.resource_id]!,
+      (node) => this.__resource_registry[node.resource_id]!
     );
 
     for (const p of this.__execution_order) {
@@ -1082,7 +1117,6 @@ export class FrameGraph {
         }
       }
       p.resources = new PassResources(this, p);
-      p.timing_stage = frameGraphTimingStage(p.name);
     }
     for (const entry of this.__resource_registry) {
       if (isTransientEntry(entry) && entry.producer && entry.last) {
@@ -1132,12 +1166,12 @@ export class FrameGraph {
   private assertPassResources(
     pass: PassNode,
     usage: "create" | "read" | "write",
-    resourceIds: readonly ResourceId[],
+    resourceIds: readonly ResourceId[]
   ): void {
     for (const id of resourceIds) {
       if (!Number.isInteger(id) || this.__resource_nodes[id] === undefined) {
         throw new Error(
-          `FrameGraph '${this.name}' pass '${pass.name}' declares invalid ${usage} resource ${String(id)}`,
+          `FrameGraph '${this.name}' pass '${pass.name}' declares invalid ${usage} resource ${String(id)}`
         );
       }
     }
@@ -1173,29 +1207,20 @@ export class FrameGraph {
         entry.resource = binding.resolve(bindings);
       }
       for (const pass of this.__execution_order) {
-        if (ctx.encoder && "enterTimingStage" in ctx.encoder) {
-          ctx.encoder.enterTimingStage?.(pass.timing_stage);
-        }
         for (const entry of pass.acquire_before) {
           entry.resource = rm.get(entry.resource_descriptor);
           this.acquired.add(entry);
         }
         const resources = pass.resources!;
-        const executePass = (): void => {
-          try {
-            const data = pass.data_binding === null ? pass.data : pass.data_binding.resolve(bindings);
-            pass.execute(data, resources, ctx);
-          } catch (cause) {
-            const detail = cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
-            const err = new Error(`RenderPass '${pass.name}' failed to execute: ${detail}`);
-            (err as Error & { cause?: unknown }).cause = cause;
-            throw err;
-          }
-        };
-        if (ctx.pass_cpu_profiler === undefined) {
-          executePass();
-        } else {
-          ctx.pass_cpu_profiler(`FrameGraph/${pass.name}`, executePass);
+        const cpuScope = ctx.diagnostics?.beginPass(pass.id) ?? null;
+        try {
+          const data = pass.data_binding === null ? pass.data : pass.data_binding.resolve(bindings);
+          pass.execute(data, resources, ctx);
+        } catch (cause) {
+          const detail = cause instanceof Error ? cause.name + ": " + cause.message : String(cause);
+          throw new Error("RenderPass '" + pass.name + "' failed to execute: " + detail, { cause });
+        } finally {
+          ctx.diagnostics?.endPass(cpuScope);
         }
 
         for (const entry of pass.release_after) {
@@ -1232,7 +1257,7 @@ export class FrameGraph {
         if (executionFailure !== undefined) {
           throw new AggregateError(
             [executionFailure, cleanupFailure],
-            "FrameGraph execute and cleanup failed",
+            "FrameGraph execute and cleanup failed"
           );
         }
         throw cleanupFailure;
@@ -1256,7 +1281,7 @@ export class FrameGraph {
     return this.__pass_nodes.map((p) => ({
       id: p.id,
       name: p.name,
-      culled: !p.can_execute(),
+      culled: !p.can_execute()
     }));
   }
 
@@ -1281,7 +1306,7 @@ export class FrameGraph {
       const resource = {
         id,
         name: this.__resource_nodes.find((node) => node.resource_id === id)?.name ?? `resource-${id}`,
-        transient: isTransientEntry(entry),
+        transient: isTransientEntry(entry)
       } as {
         id: number;
         name: string;
@@ -1304,9 +1329,9 @@ export class FrameGraph {
         name: p.name,
         culled: !p.can_execute(),
         reads: [...p.resource_reads],
-        writes: [...p.resource_writes],
+        writes: [...p.resource_writes]
       })),
-      resources,
+      resources
     };
   }
 
@@ -1321,7 +1346,7 @@ export class FrameGraph {
 
     for (const pass of this.__pass_nodes) {
       output.add(
-        `P${pass.id} [label=<{ {<B>${pass.name}</B>} | {${pass.has_side_effects ? "&#x2605; " : ""} Refs: ${pass.ref_count}<BR/> Index: ${pass.id}} }> style="rounded,filled", fillcolor=${pass.ref_count > 0 || pass.has_side_effects ? "orange" : "lightgray"}]`,
+        `P${pass.id} [label=<{ {<B>${pass.name}</B>} | {${pass.has_side_effects ? "&#x2605; " : ""} Refs: ${pass.ref_count}<BR/> Index: ${pass.id}} }> style="rounded,filled", fillcolor=${pass.ref_count > 0 || pass.has_side_effects ? "orange" : "lightgray"}]`
       );
     }
 
@@ -1333,7 +1358,7 @@ export class FrameGraph {
       const name = `${entry.imported ? "↪" : ""}${node.name}`;
       const tooltip = escapeDotRecord(resourceDescriptorToString(entry.resource_descriptor));
       output.add(
-        `R${entry.resource_id}_${node.version} [label=<{ {<B>${name}</B>${node.version > 0 ? ` <FONT>v${node.version + 1}</FONT>` : ""}<BR/>${descriptorType}} | {Index: ${entry.resource_id}<BR/> Refs : ${node.ref_count} } }> style=filled, fillcolor="${frameGraphResourceColor(entry)}" tooltip="${tooltip}"]`,
+        `R${entry.resource_id}_${node.version} [label=<{ {<B>${name}</B>${node.version > 0 ? ` <FONT>v${node.version + 1}</FONT>` : ""}<BR/>${descriptorType}} | {Index: ${entry.resource_id}<BR/> Refs : ${node.ref_count} } }> style=filled, fillcolor="${frameGraphResourceColor(entry)}" tooltip="${tooltip}"]`
       );
     }
 
@@ -1379,7 +1404,7 @@ export class FrameGraph {
       resource: null,
       imported: false,
       producer: null,
-      last: null,
+      last: null
     };
     this.__resource_registry.push(entry);
     return entry;
@@ -1393,7 +1418,7 @@ export class FrameGraph {
       version: 0,
       ref_count: 0,
       producer: null,
-      isResourceNode: true,
+      isResourceNode: true
     };
     this.__resource_nodes.push(node);
     return node;
@@ -1434,12 +1459,12 @@ export class FrameGraph {
           ? {}
           : {
               firstUsePass: use.first,
-              lastUsePass: use.last,
+              lastUsePass: use.last
             }),
         ...(description ? { description } : {}),
         ...(entry.resource_descriptor?.domain === undefined
           ? {}
-          : { domain: entry.resource_descriptor.domain }),
+          : { domain: entry.resource_descriptor.domain })
       };
       return Object.freeze(dump);
     });
@@ -1451,6 +1476,9 @@ export class FrameGraph {
           Object.freeze({
             id: pass.id,
             name: pass.name,
+            stage: pass.stage,
+            owner: pass.owner,
+            role: pass.role,
             culled: !pass.can_execute(),
             reads: Object.freeze([...pass.resource_reads]),
             writes: Object.freeze([...pass.resource_writes]),
@@ -1459,11 +1487,11 @@ export class FrameGraph {
             acquireBefore: Object.freeze(pass.acquire_before.map((entry) => entry.resource_id)),
             releaseAfter: Object.freeze(pass.release_after.map((entry) => entry.resource_id)),
             ...(scheduleIndex.has(pass.id) ? { scheduleIndex: scheduleIndex.get(pass.id) } : {}),
-            ...(pass.encoder_work === null ? {} : { encoderWork: pass.encoder_work }),
-          }),
-        ),
+            ...(pass.encoder_work === null ? {} : { encoderWork: pass.encoder_work })
+          })
+        )
       ),
-      resources: Object.freeze(resources),
+      resources: Object.freeze(resources)
     });
   }
 
@@ -1494,10 +1522,29 @@ export class FrameGraph {
 /** Immutable compiled topology with late-bound per-frame inputs. */
 export class CompiledFrameGraph {
   private readonly compiledDump: CompiledFrameGraphDump;
+  private readonly diagnosticDescriptor: Omit<CapturedTopology, "id">;
   private destroyed = false;
 
   constructor(private readonly graph: FrameGraph) {
     this.compiledDump = graph.createCompiledDump();
+    const passes = this.compiledDump.passes.map((pass) => ({
+      id: pass.id,
+      logicalId: pass.stage + "/" + pass.name + "/" + pass.id,
+      stage: pass.stage,
+      owner: pass.owner,
+      role: pass.role,
+      dependencies: [...pass.dependencies]
+    }));
+    for (const pass of passes) {
+      Object.freeze(pass.dependencies);
+      Object.freeze(pass);
+    }
+    Object.freeze(passes);
+    this.diagnosticDescriptor = Object.freeze({
+      programKey: graph.programKey,
+      diagnosticLayoutKey: graph.diagnosticLayoutKey,
+      passes
+    });
   }
 
   execute(ctx: FrameGraphContext, bindings: unknown): void {
@@ -1505,6 +1552,10 @@ export class CompiledFrameGraph {
       throw new Error(`CompiledFrameGraph '${this.compiledDump.name}' is destroyed`);
     }
     this.graph.executeCompiled(ctx, bindings);
+  }
+
+  diagnostics(): Omit<CapturedTopology, "id"> {
+    return this.diagnosticDescriptor;
   }
 
   dump(): CompiledFrameGraphDump {
@@ -1584,13 +1635,6 @@ function stableTopologicalOrder(name: string, passes: readonly PassNode[]): Pass
     throw new Error(`FrameGraph '${name}' contains a resource dependency cycle: ${cycle.join(" -> ")}`);
   }
   return result;
-}
-
-function frameGraphTimingStage(label: string): string {
-  if (label.startsWith("SurfaceV4/")) {
-    return "native-surface";
-  }
-  return classifyGpuFramePhase(label);
 }
 
 function nonNegativeInteger(value: number, label: string): number {
@@ -1737,7 +1781,7 @@ function frameGraphOklchToRgb(out: number[], hue: number, chroma: number): void 
   const maxChannel = Math.max(
     FRAME_GRAPH_OKLAB_RGB[0]!,
     FRAME_GRAPH_OKLAB_RGB[1]!,
-    FRAME_GRAPH_OKLAB_RGB[2]!,
+    FRAME_GRAPH_OKLAB_RGB[2]!
   );
   const lightnessAtCusp = Math.cbrt(1 / maxChannel);
   FRAME_GRAPH_CUSP[0] = lightnessAtCusp;
@@ -1759,7 +1803,7 @@ function frameGraphOklchToRgb(out: number[], hue: number, chroma: number): void 
 
   oklabToLinearSrgb(FRAME_GRAPH_GAMUT_RGB, toeLightness, a * toeChroma, b * toeChroma);
   const gamutScale = Math.cbrt(
-    1 / Math.max(FRAME_GRAPH_GAMUT_RGB[0]!, FRAME_GRAPH_GAMUT_RGB[1]!, FRAME_GRAPH_GAMUT_RGB[2]!, 0),
+    1 / Math.max(FRAME_GRAPH_GAMUT_RGB[0]!, FRAME_GRAPH_GAMUT_RGB[1]!, FRAME_GRAPH_GAMUT_RGB[2]!, 0)
   );
   mappedLightness *= gamutScale;
   mappedSaturation *= gamutScale;

@@ -21,7 +21,7 @@ import { recordGpuQueueUpload } from "./GpuQueueEvidence.js";
 import type {
   ResourceAccounting,
   ResourceHandle as AccountingResourceHandle,
-} from "../debug/profiling/ResourceAccounting.js";
+} from "./ResourceAccounting.js";
 
 declare const INSTANCE_SET_HANDLE_BRAND: unique symbol;
 

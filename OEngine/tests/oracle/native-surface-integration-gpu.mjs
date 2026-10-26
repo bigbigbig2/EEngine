@@ -1,3 +1,4 @@
+import {prepareCommandDiagnostics,attachDiagnosticAttempt,settleDiagnosticAttempt} from "./diagnostic-fixture.mjs";
 import { FinalPixelSeedReference } from "./final-pixel-seed-reference.mjs";
 import { GPUCameraState } from "../../.test-dist/render/GPUCameraState.js";
 import { GPUViewContext } from "../../.test-dist/render/ViewContext.js";
@@ -27,7 +28,6 @@ import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
 import { GPUSamplerCache } from "../../.test-dist/gpu/GPUSamplerCache.js";
-import { FrameProfiler } from "../../.test-dist/debug/FrameProfiler.js";
 import { PACKED_CAMERA_TYPE } from "../../.test-dist/shaders/packed_camera.js";
 import { LocalLightWorkGenerator } from "../../.test-dist/render/lighting/LocalLightWorkGenerator.js";
 import { FinalPixelLightingPublication } from "../../.test-dist/render/lighting/FinalPixelLightingPublication.js";
@@ -67,7 +67,8 @@ export async function runNativeSurfaceIntegrationGpuOracle(
 ) {
   const graphics = {
     device,
-    profiler: new FrameProfiler({ enabled: false }),
+    diagnosticExperiment: {},
+
     buffer_allocator_main: new GPUBufferAllocator(device),
     buffer_allocator_staging: new GPUStagingBufferAllocator(device),
     allocator_textures: new GPUTextureAllocator(device),
@@ -389,19 +390,8 @@ export async function runNativeSurfaceIntegrationGpuOracle(
       const timed = cost && !aborted;
       const verifyOutputs = !phase3Matrix && (!cost || index < 2);
       const prepareStart = performance.now();
-      const timingReady = timed
-        ? new Promise((resolve, reject) =>
-            command.enable_debug_timers(
-              (results) => {
-                timingResults = results;
-                resolve();
-              },
-              (error) => {
-                reject(error);
-              }
-            )
-          )
-        : null;
+      const diagnostics=timed?(graphics.instrumentation?.runtime??prepareCommandDiagnostics(graphics)):null;
+      const diagnosticFrame=diagnostics?attachDiagnosticAttempt(command,diagnostics,index):null;
       const seedView = [...identity],
         seedProjection = [...identity],
         seedInverseProjection = [...identity];
@@ -786,7 +776,10 @@ export async function runNativeSurfaceIntegrationGpuOracle(
         fsr.commit(command.gpuDone);
       }
       await command.gpuDone;
-      if (timingReady) await timingReady;
+      if(diagnosticFrame){
+        const snapshot=await settleDiagnosticAttempt(command,diagnostics,diagnosticFrame);
+        timingResults=snapshot.timings.filter(t=>diagnostics.catalog.scope(t.scopeId).domain==="gpu").map(t=>({label:diagnostics.catalog.scope(t.scopeId).name,scope:"pass",duration_ms:t.durationMs}));
+      }
       if (exposureUpdate) exposureValue = exposureTarget;
       if (seedReference) {
         const metrics = await seedReference.measure();
@@ -1220,7 +1213,7 @@ export async function runNativeSurfaceIntegrationGpuOracle(
     for (const geometry of geometryFixtures) geometry.destroy();
     for (const fixture of materialFixtures) fixture.destroy();
     for (const resource of resources) resource.destroy();
-    graphics.profiler.destroy();
+
     graphics.buffer_allocator_main.destroy();
     graphics.buffer_allocator_staging.destroy();
     graphics.allocator_textures.destroy();

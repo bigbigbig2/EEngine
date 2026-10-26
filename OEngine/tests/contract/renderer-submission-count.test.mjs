@@ -47,14 +47,8 @@ function harness(failure) {
     context: { getCurrentTexture: () => ({ createView: () => ({}) }) },
     _programCache: new FrameProgramCache(),
     _graphCache: { getOrCreate: () => ({}) },
-    _profiler: {
-      beginFrame() {},
-      endFrame() {},
-      measure(_label, callback) {
-        return callback();
-      },
-      recordCounter() {},
-    },
+    _instrumentation: { runtime: { mode: "off", beginAttempt: () => null } },
+    diagnosticContext: { rendererFrameIndex: 0, temporalFrameIndex: null, topologyId: null },
     _frameCoordinator: {
       beginFrame: () => ({ command }),
       abortFrame() {
@@ -69,6 +63,7 @@ function harness(failure) {
       },
     },
     onFrameFinished: new ChangeSignal(),
+    _scgiSettings: { enabled: false },
     _screenSpaceReflectionsSettings: { enabled: false },
     _ambientOcclusionSettings: { enabled: false },
     _temporal: { invalidate() {}, histories: { invalidateNames() {} } },
@@ -113,36 +108,10 @@ test("post-submit failure after counter update does not double-count a frame", (
   assert.equal(renderer.frame_count, 1);
 });
 
-test("production scene encoding abort does not count a submitted frame", () => {
-  const { renderer } = harness("none");
-  const runtime = { nativeMaterials: { canPrepareFrame: () => true, setReflectionProfile() {} } };
-  Object.assign(renderer, {
-    // This fixture targets encoding abort after admission. Pipeline preparation
-    // has its own contracts and needs a real native publication, absent here.
-    canPreparePipelines: () => true,
-    startup: { firstSubmittedAtMs: null },
-    pixelRatioOverride: 1,
-    appliedPixelRatio: 1,
-    _historyRuntime: runtime,
-    _virtualProductScenes: new Map(),
-    _surface: { canPrepareFrame: () => true, abort() {} },
-    _fsr3: { invalidate() {}, abort() {} },
-    _nativeTemporal: { abort() {}, invalidate() {} },
-    _temporalSeed: { abort() {} },
-    _gpuRadiometry: { abort() {} },
-    _graphics: {
-      render_world_if_created: { runtime: () => runtime },
-      texture_residency: {
-        promote() {
-          throw new Error("encode failure");
-        },
-      },
-    },
-  });
-  renderer._frameCoordinator.canBeginFrame = true;
-  assert.throws(() => renderer.render({}, {}, 0.02), /encode failure/);
-  assert.equal(renderer.frame_count, 0);
-});
+// Production scene pre-submit failure and retry are checked with an actual
+// Renderer in tests/oracle/devtools-cutover-gpu.mjs. Keep this local harness
+// focused on empty-frame submission and admission rather than faking every
+// scene owner to reach the same transaction boundary.
 
 test("scene admission defer does not advance frame count or any history owner", () => {
   const { renderer } = harness("none");

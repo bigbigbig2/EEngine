@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -138,7 +139,7 @@ export class XeGtaoMainPass {
         ]
       });
       const command = context.encoder as ShadeGPUCommandContext;
-      const encoder = command.beginComputePass({ label: `XeGTAO/Main scalar ${quality}` });
+      const encoder = beginNativeComputePass(command, 133, { label: `XeGTAO/Main scalar ${quality}` });
       encoder.setPipeline(this.pipelines[quality].requirePrepared());
       encoder.setBindGroup(0, group);
       encoder.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));

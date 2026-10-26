@@ -255,7 +255,7 @@ function draw(
     colorAttachments: [
       { view: output, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: "clear", storeOp: "store" },
     ],
-  });
+  }, 220);
   pass.draw(3, 1, 0, 0);
   pass.end();
 }

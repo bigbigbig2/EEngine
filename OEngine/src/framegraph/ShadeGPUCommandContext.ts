@@ -1,3 +1,7 @@
+import { beginNativeComputePass, beginNativeRenderPass } from "../devtools/NativeScopes.js";
+import { CommandDiagnostics } from "../devtools/CommandDiagnostics.js";
+import { RendererMetric } from "../devtools/RendererInstrumentation.js";
+import type { FrameHandle } from "../devtools/FrameIdentity.js";
 /**
  * GPU 命令上下文：封装命令编码器、渲染/计算通道和调试计时，作为帧图执行层的统一入口。
  */
@@ -11,16 +15,14 @@ import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import { submitGpuCommands } from "../gpu/GpuQueueEvidence.js";
 import type {
   CachedComputePipelineDescriptor,
-  CachedRenderPipelineDescriptor,
+  CachedRenderPipelineDescriptor
 } from "../gpu/GPUDescriptorCaches.js";
 import {
   CompiledFrameGraph,
   FrameGraph,
   FrameGraphContext,
-  FrameGraphResourceManager,
+  FrameGraphResourceManager
 } from "./FrameGraph.js";
-import type { GPUTimerResult } from "./GPUTimer.js";
-import { GPUFrameTimingRing, type GPUFrameTimingMode, type GPUFrameTimingSession } from "./GPUFrameTiming.js";
 
 type ConstructComputePassOptions = {
   pipeline: CachedComputePipelineDescriptor;
@@ -52,19 +54,15 @@ let openContextWarningCount = 0;
 const openContexts: ShadeGPUCommandContext[] = [];
 const transientBufferDescriptor: GPUBufferPoolDescriptor = {
   size: 0,
-  usage: 0,
+  usage: 0
 };
 
 export class ShadeGPUCommandContext {
   readonly #id = nextContextId++;
   #encoder: GPUCommandEncoder | undefined;
-  #timedEncoderFacade: GPUCommandEncoder | undefined;
   #graphics!: GraphicsContext;
   #transientBuffers: GPUBuffer[] = [];
   #stagingBuffers: GPUBuffer[] = [];
-  #gpuTimer: GPUFrameTimingSession | undefined;
-  #debugTimersCallbacks = new Set<(results: GPUTimerResult[]) => void>();
-  #debugTimerErrorCallbacks = new Set<(error: unknown) => void>();
   #finished = false;
   #submitted = false;
   #submittedAtMs: number | null = null;
@@ -77,6 +75,13 @@ export class ShadeGPUCommandContext {
   #submissionFence: Promise<void> | undefined;
   #abortCause: unknown | undefined;
   #label = "";
+  diagnostics: CommandDiagnostics | null = null;
+  attachDiagnostics(frame: FrameHandle): void {
+    if (this.diagnostics || this.#finished) {
+      throw new Error("Command diagnostics already attached or command closed");
+    }
+    this.diagnostics = new CommandDiagnostics(this.#graphics.instrumentation, frame, this.#encoder!);
+  }
   readonly #submissionObservers: CommandSubmissionObserver[] = [];
 
   observeSubmission(observer: CommandSubmissionObserver): void {
@@ -109,53 +114,7 @@ export class ShadeGPUCommandContext {
   }
 
   get gpu_encoder(): GPUCommandEncoder {
-    const encoder = this.#encoder!;
-    if (this.#gpuTimer === undefined && !this.#graphics.profiler.enabled) {
-      return encoder;
-    }
-    if (this.#timedEncoderFacade !== undefined) {
-      return this.#timedEncoderFacade;
-    }
-
-    const context = this;
-    const boundMethods = new Map<PropertyKey, Function>();
-    this.#timedEncoderFacade = new Proxy(encoder, {
-      get(target, property): unknown {
-        if (property === "beginComputePass") {
-          return (descriptor?: GPUComputePassDescriptor) => context.beginComputePass(descriptor);
-        }
-        if (property === "beginRenderPass") {
-          return (descriptor: GPURenderPassDescriptor) => context.beginRenderPass(descriptor);
-        }
-        if (property === "clearBuffer") {
-          return context.clearBuffer.bind(context);
-        }
-        if (property === "copyBufferToBuffer") {
-          return context.copyBufferToBuffer.bind(context);
-        }
-        if (property === "copyTextureToTexture") {
-          return context.copyTextureToTexture.bind(context);
-        }
-        if (property === "copyBufferToTexture") {
-          return context.copyBufferToTexture.bind(context);
-        }
-        const value = Reflect.get(target, property, target) as unknown;
-        if (typeof value !== "function") {
-          return value;
-        }
-        let bound = boundMethods.get(property);
-        if (bound === undefined) {
-          const created = value.bind(target) as Function;
-          boundMethods.set(property, created);
-          bound = created;
-        }
-        return bound;
-      },
-      set(target, property, value): boolean {
-        return Reflect.set(target, property, value, target);
-      },
-    }) as GPUCommandEncoder;
-    return this.#timedEncoderFacade;
+    return this.#encoder!;
   }
 
   get device(): GPUDevice {
@@ -214,7 +173,7 @@ export class ShadeGPUCommandContext {
     context.#encoder = graphics.device!.createCommandEncoder({ label });
     openContextCount++;
     openContexts.push(context);
-    graphics.profiler.attachGpuTimingContext(context, label);
+
     if (openContextCount > 1024 && openContextWarningCount < 20) {
       console.warn("Too many open GPU contexts");
       openContextWarningCount++;
@@ -222,62 +181,40 @@ export class ShadeGPUCommandContext {
     return context;
   }
 
-  enable_debug_timers(
-    callback: (results: GPUTimerResult[]) => void,
-    onError?: (error: unknown) => void,
-    ring = this.#graphics.profiler.getGpuTimingRing(this.device),
-    mode: GPUFrameTimingMode = "full",
-  ): void {
-    if (this.#gpuTimer === undefined) {
-      const session = ring.acquire(mode);
-      if (session === null) {
-        onError?.(new Error("GPU timestamps unavailable or readback ring saturated"));
-        return;
-      }
-      this.#gpuTimer = session;
-      session.begin(this.#encoder!);
-    }
-    this.#debugTimersCallbacks.add(callback);
-    if (onError !== undefined) {
-      this.#debugTimerErrorCallbacks.add(onError);
-    }
-  }
-
-  enterTimingStage(label: string): void {
-    this.#gpuTimer?.enterStage(this.#encoder!, label);
-  }
-
   createFrameGraphContext(): FrameGraphContext {
-    const profiler = this.#graphics.profiler;
     return new FrameGraphContext({
       encoder: this,
       device: this.device,
       graphics: this.#graphics,
       resource_manager: new FrameGraphResourceManager(this.device, this.gpuDone),
-      passCpuProfiler: profiler.shouldSampleCpuPasses()
-        ? (label, callback) => profiler.measure(label, callback)
-        : undefined,
+      diagnostics: this.diagnostics ?? undefined
     });
   }
 
   encodeGraph(graph: FrameGraph): void {
-    const context = this.createFrameGraphContext();
-    const profiler = this.#graphics.profiler;
-    profiler.recordGraphCompile();
-    const compiled = profiler.measure("graph-compile", () => graph.compile());
-    profiler.recordGraphExecute();
-    profiler.measure("graph-execute", () => compiled.execute(context, undefined));
+    const ticket = this.diagnostics?.beginCpu(13);
+    let compiled: CompiledFrameGraph;
+    try {
+      compiled = graph.compile();
+    } finally {
+      if (ticket) this.diagnostics!.endCpu(ticket);
+    }
+    this.encodeCompiledGraph(compiled, undefined);
   }
 
   encodeCompiledGraph(graph: CompiledFrameGraph, bindings: unknown): void {
-    const context = this.createFrameGraphContext();
-    const profiler = this.#graphics.profiler;
-    profiler.recordGraphExecute();
-    profiler.measure("graph-execute", () => graph.execute(context, bindings));
+    this.diagnostics?.associateGraph(graph);
+    const ticket = this.diagnostics?.beginCpu(14);
+    try {
+      graph.execute(this.createFrameGraphContext(), bindings);
+    } finally {
+      this.diagnostics?.leavePass();
+      if (ticket) this.diagnostics!.endCpu(ticket);
+    }
   }
 
-  recordReadback(label: string, bytes: number): void {
-    this.#graphics.profiler.recordReadback(label, bytes);
+  recordReadback(_label: string, bytes: number): void {
+    this.diagnostics?.add(RendererMetric.ReadbackBytes, bytes);
   }
 
   /** Keeps an encoded resource alive until this command is submitted or aborted. */
@@ -304,16 +241,9 @@ export class ShadeGPUCommandContext {
     });
   }
 
-  recordGraphBuild(): void {
-    this.#graphics.profiler.recordGraphBuild();
-  }
-
   clearBuffer(buffer: GPUBuffer, offset = 0, size?: number): void {
-    if (this.#graphics.profiler.enabled) {
-      this.#graphics.profiler.addCounter("gpu.commands.clearBuffer", 1);
-      this.#graphics.profiler.addCounter("gpu.commands.clearBytes", size ?? buffer.size - offset);
-    }
     this.#encoder!.clearBuffer(buffer, offset, size);
+    this.diagnostics?.add(RendererMetric.BufferClearBytes, size ?? buffer.size - offset);
   }
 
   clearTexture(): void {
@@ -325,26 +255,20 @@ export class ShadeGPUCommandContext {
     sourceOffset: number,
     destination: GPUBuffer,
     destinationOffset: number,
-    size?: number,
+    size?: number
   ): void {
-    if (this.#graphics.profiler.enabled) {
-      this.#graphics.profiler.addCounter("gpu.commands.copyBuffer", 1);
-      this.#graphics.profiler.addCounter(
-        "gpu.commands.copyBytes",
-        size ?? Math.min(source.size - sourceOffset, destination.size - destinationOffset),
-      );
-    }
     this.#encoder!.copyBufferToBuffer(source, sourceOffset, destination, destinationOffset, size);
+    this.diagnostics?.add(
+      RendererMetric.BufferCopyBytes,
+      size ?? Math.min(source.size - sourceOffset, destination.size - destinationOffset)
+    );
   }
 
   copyTextureToTexture(
     source: GPUImageCopyTexture,
     destination: GPUImageCopyTexture,
-    copySize: GPUExtent3DStrict,
+    copySize: GPUExtent3DStrict
   ): void {
-    if (this.#graphics.profiler.enabled) {
-      this.#graphics.profiler.addCounter("gpu.commands.textureCopy", 1);
-    }
     this.#encoder!.copyTextureToTexture(source, destination, copySize);
   }
 
@@ -352,40 +276,22 @@ export class ShadeGPUCommandContext {
   copyBufferToTexture(
     source: GPUTexelCopyBufferInfo,
     destination: GPUTexelCopyTextureInfo,
-    copySize: GPUExtent3DStrict,
+    copySize: GPUExtent3DStrict
   ): void {
-    if (this.#graphics.profiler.enabled) {
-      this.#graphics.profiler.addCounter("gpu.commands.textureCopy", 1);
-    }
     this.#encoder!.copyBufferToTexture(source, destination, copySize);
   }
 
-  beginComputePass(descriptor?: GPUComputePassDescriptor): GPUComputePassEncoder {
-    const resolved: GPUComputePassDescriptor = descriptor === undefined ? {} : { ...descriptor };
-    if (this.#gpuTimer !== undefined && this.device.features.has("timestamp-query")) {
-      const writes = this.#gpuTimer.writes(descriptor?.label, "compute");
-      if (writes) {
-        resolved.timestampWrites = writes;
-      }
-    }
-    const pass = this.#encoder!.beginComputePass(resolved);
-    const profiler = this.#graphics.profiler;
-    if (!profiler.enabled) {
-      return pass;
-    }
-    profiler.recordGpuCommand("computePass");
-    return profileComputePass(pass, profiler);
+  beginComputePass(descriptor?: GPUComputePassDescriptor, scopeId = 1): GPUComputePassEncoder {
+    return beginNativeComputePass(this.#encoder!, scopeId, descriptor);
   }
 
-  constructComputePass({
-    pipeline,
-    label,
-    bindings = [],
-    prepared = false,
-  }: ConstructComputePassOptions): GPUComputePassEncoder {
+  constructComputePass(
+    { pipeline, label, bindings = [], prepared = false }: ConstructComputePassOptions,
+    scopeId = 1
+  ): GPUComputePassEncoder {
     const descriptor: GPUComputePassDescriptor = { label };
     if (label === undefined) descriptor.label = pipeline.label;
-    const pass = this.beginComputePass(descriptor);
+    const pass = this.beginComputePass(descriptor, scopeId);
     const nativePipeline = prepared
       ? this.#graphics.compute_pipelines.requirePrepared(pipeline)
       : this.#graphics.compute_pipelines.obtain(pipeline);
@@ -404,43 +310,34 @@ export class ShadeGPUCommandContext {
     this.#encoder!.insertDebugMarker(label);
   }
 
-  constructRenderPass({
-    label,
-    pipeline,
-    bindings,
-    colorAttachments,
-    depthStencilAttachment,
-    prepared = false,
-  }: ConstructRenderPassOptions): GPURenderPassEncoder {
+  constructRenderPass(
+    {
+      label,
+      pipeline,
+      bindings,
+      colorAttachments,
+      depthStencilAttachment,
+      prepared = false
+    }: ConstructRenderPassOptions,
+    scopeId = 2
+  ): GPURenderPassEncoder {
     const descriptor: GPURenderPassDescriptor = {
       label,
       colorAttachments,
-      depthStencilAttachment,
+      depthStencilAttachment
     };
     if (label === undefined) descriptor.label = pipeline.label;
     const nativePipeline = prepared
       ? this.#graphics.render_pipelines.requirePrepared(pipeline)
       : this.#graphics.render_pipelines.obtain(pipeline);
-    const pass = this.beginRenderPass(descriptor);
+    const pass = this.beginRenderPass(descriptor, scopeId);
     pass.setPipeline(nativePipeline);
     this.#graphics.setPipelineBindings(pass, pipeline, bindings!);
     return pass;
   }
 
-  beginRenderPass(descriptor: GPURenderPassDescriptor): GPURenderPassEncoder {
-    if (this.#gpuTimer !== undefined && this.device.features.has("timestamp-query")) {
-      const writes = this.#gpuTimer.writes(descriptor.label, "render");
-      if (writes) {
-        descriptor = { ...descriptor, timestampWrites: writes };
-      }
-    }
-    const pass = this.#encoder!.beginRenderPass(descriptor);
-    const profiler = this.#graphics.profiler;
-    if (!profiler.enabled) {
-      return pass;
-    }
-    profiler.recordGpuCommand("renderPass");
-    return profileRenderPass(pass, profiler);
+  beginRenderPass(descriptor: GPURenderPassDescriptor, scopeId = 2): GPURenderPassEncoder {
+    return beginNativeRenderPass(this.#encoder!, scopeId, descriptor);
   }
 
   resolveQuerySet(
@@ -448,7 +345,7 @@ export class ShadeGPUCommandContext {
     firstQuery: number,
     queryCount: number,
     destination: GPUBuffer,
-    destinationOffset: number,
+    destinationOffset: number
   ): void {
     this.#encoder!.resolveQuerySet(querySet, firstQuery, queryCount, destination, destinationOffset);
   }
@@ -471,7 +368,7 @@ export class ShadeGPUCommandContext {
     data: ArrayBuffer,
     usage: GPUBufferUsageFlags = GPUBufferUsage.UNIFORM,
     offset = 0,
-    size = data.byteLength,
+    size = data.byteLength
   ): GPUBuffer {
     const buffer = this.allocateTransientBuffer(usage, size);
     this.writeBuffer(buffer, 0, data, offset, size);
@@ -496,12 +393,12 @@ export class ShadeGPUCommandContext {
     buffer_offset: number,
     data: ArrayBuffer,
     data_offset: number,
-    size: number,
+    size: number
   ): void {
     const staging = this.#graphics.buffer_allocator_staging.get(size);
     this.device.queue.writeBuffer(staging, 0, data, data_offset, size);
     this.#stagingBuffers.push(staging);
-    this.#graphics.profiler.recordUpload("staging-copy", size);
+    this.diagnostics?.add(RendererMetric.BufferUploadBytes, size);
     this.copyBufferToBuffer(staging, 0, buffer, buffer_offset, size);
   }
 
@@ -516,7 +413,7 @@ export class ShadeGPUCommandContext {
       readonly destination: GPUBuffer;
       readonly destinationOffset: number;
       readonly bytes: Uint8Array;
-    }[],
+    }[]
   ): void {
     if (regions.length === 0) {
       return;
@@ -540,7 +437,7 @@ export class ShadeGPUCommandContext {
     }
     this.device.queue.writeBuffer(staging, 0, packed);
     this.#stagingBuffers.push(staging);
-    this.#graphics.profiler.recordUpload("staging-copy", total);
+    this.diagnostics?.add(RendererMetric.BufferUploadBytes, total);
     let source = 0;
     for (const region of regions) {
       this.copyBufferToBuffer(
@@ -548,7 +445,7 @@ export class ShadeGPUCommandContext {
         source,
         region.destination,
         region.destinationOffset,
-        region.bytes.byteLength,
+        region.bytes.byteLength
       );
       source += region.bytes.byteLength;
     }
@@ -559,7 +456,7 @@ export class ShadeGPUCommandContext {
     const staging = this.#graphics.buffer_allocator_staging.get(data.byteLength);
     this.device.queue.writeBuffer(staging, 0, data);
     this.#stagingBuffers.push(staging);
-    this.#graphics.profiler.recordUpload("staging-copy", data.byteLength);
+    this.diagnostics?.add(RendererMetric.BufferUploadBytes, data.byteLength);
     return staging;
   }
 
@@ -570,34 +467,24 @@ export class ShadeGPUCommandContext {
     }
 
     const encoder = this.#encoder!;
-    const timer = this.#gpuTimer;
+    const diagnostic = this.diagnostics;
     let failure: { cause: unknown } | undefined;
     try {
       this.onBeforeFinish.send1Checked(this);
-      if (timer !== undefined) {
-        timer.resolve(encoder);
-        const evidence = timer.evidence();
-        const readbackByteLength = evidence.readbackBytes;
-        const profiler = this.#graphics.profiler;
-        profiler.addCounter("gpu.timing.queries", evidence.queries);
-        profiler.addCounter("gpu.timing.markerPasses", evidence.markerPasses);
-        profiler.addCounter("gpu.timing.resolveCommands", evidence.resolveCommands);
-        profiler.addCounter("gpu.timing.copyCommands", evidence.copyCommands);
-        profiler.addCounter("gpu.timing.truncated", evidence.truncated ? 1 : 0);
-        if (readbackByteLength > 0) {
-          this.#graphics.profiler.recordReadback("gpu-timestamps", readbackByteLength);
-        }
-      }
+      diagnostic?.resolve(encoder);
       const finishStartedAtMs = performance.now();
       const commandBuffer = encoder.finish();
       this.#finishCpuMs = performance.now() - finishStartedAtMs;
       const submittedAtMs = performance.now();
-      submitGpuCommands(this.#graphics.device!, this.#label || "unlabeled-command-context", [commandBuffer]);
+      const issued = submitGpuCommands(this.#graphics.device!, this.#label || "unlabeled-command-context", [
+        commandBuffer
+      ]);
       this.#submitted = true;
       this.#submitCpuMs = performance.now() - submittedAtMs;
       this.#submittedAtMs = submittedAtMs;
       // Capture before publication callbacks or another command can submit.
       this.#submissionFence = this.device.queue.onSubmittedWorkDone();
+      diagnostic?.issued(issued);
     } catch (cause) {
       if (!this.#submitted) {
         try {
@@ -610,11 +497,12 @@ export class ShadeGPUCommandContext {
       }
       // Submission already happened. A fence acquisition error cannot undo it.
       failure = { cause };
-      this.#submissionFence = Promise.reject(cause);
+      this.#submissionFence ??= Promise.reject(cause);
       void this.#submissionFence.catch(() => {});
     }
 
     openContextCount--;
+    diagnostic?.retain(this.#submissionFence!);
     arrayRemoveFirst(openContexts, this);
     this.#finished = true;
     this.#submitted = true;
@@ -622,7 +510,6 @@ export class ShadeGPUCommandContext {
     this.#resolveSubmitted = undefined;
     this.#rejectSubmitted = undefined;
     this.#encoder = undefined;
-    this.#timedEncoderFacade = undefined;
     this.#releaseBuffers(this.#submissionFence!);
 
     for (const observer of this.#submissionObservers) {
@@ -633,37 +520,7 @@ export class ShadeGPUCommandContext {
       }
     }
 
-    if (timer !== undefined) {
-      const callbacks = [...this.#debugTimersCallbacks];
-      const errorCallbacks = [...this.#debugTimerErrorCallbacks];
-      this.#debugTimersCallbacks.clear();
-      this.#debugTimerErrorCallbacks.clear();
-      void timer
-        .download()
-        .then((results) => {
-          for (const callback of callbacks) {
-            try {
-              callback(results);
-            } catch (error) {
-              console.error("GPU timer callback failed", error);
-            }
-          }
-        })
-        .catch((error: unknown) => {
-          if (errorCallbacks.length === 0) {
-            console.error("GPU timer readback failed", error);
-            return;
-          }
-          for (const callback of errorCallbacks) {
-            try {
-              callback(error);
-            } catch (callbackError) {
-              console.error("GPU timer error callback failed", callbackError);
-            }
-          }
-        });
-      this.#gpuTimer = undefined;
-    }
+    diagnostic?.readback();
 
     try {
       this.onFinished.send1Checked(this);
@@ -705,7 +562,6 @@ export class ShadeGPUCommandContext {
     this.#resolveSubmitted = undefined;
     this.#rejectSubmitted = undefined;
     this.#encoder = undefined;
-    this.#timedEncoderFacade = undefined;
     this.#releaseBuffers();
     let failure: { cause: unknown } | undefined;
     for (const observer of this.#submissionObservers) {
@@ -716,21 +572,7 @@ export class ShadeGPUCommandContext {
       }
     }
 
-    const timer = this.#gpuTimer;
-    this.#gpuTimer = undefined;
-    if (timer !== undefined) {
-      timer.abort();
-    }
-    const errorCallbacks = [...this.#debugTimerErrorCallbacks];
-    this.#debugTimersCallbacks.clear();
-    this.#debugTimerErrorCallbacks.clear();
-    for (const callback of errorCallbacks) {
-      try {
-        callback(cause);
-      } catch (callbackError) {
-        console.error("GPU timer abort callback failed", callbackError);
-      }
-    }
+    this.diagnostics?.abort(cause);
     try {
       this.onAborted.send2Checked(this, cause);
     } catch (error) {
@@ -751,56 +593,4 @@ export class ShadeGPUCommandContext {
       stagingAllocator.release(buffer, reuseAfter);
     }
   }
-}
-
-type GpuCommandCounter = Pick<import("../debug/FrameProfiler.js").FrameProfiler, "recordGpuCommand">;
-
-function profileComputePass(pass: GPUComputePassEncoder, profiler: GpuCommandCounter): GPUComputePassEncoder {
-  return proxyEncoderMethods(pass, {
-    dispatchWorkgroups: () => profiler.recordGpuCommand("dispatch"),
-    dispatchWorkgroupsIndirect: () => profiler.recordGpuCommand("dispatch"),
-  });
-}
-
-function profileRenderPass(pass: GPURenderPassEncoder, profiler: GpuCommandCounter): GPURenderPassEncoder {
-  return proxyEncoderMethods(pass, {
-    draw: () => profiler.recordGpuCommand("draw"),
-    drawIndexed: () => profiler.recordGpuCommand("draw"),
-    drawIndirect: () => profiler.recordGpuCommand("draw"),
-    drawIndexedIndirect: () => profiler.recordGpuCommand("draw"),
-    executeBundles: (args) => {
-      const bundles = args[0] as Iterable<GPURenderBundle> | undefined;
-      profiler.recordGpuCommand("bundleExecution", bundles === undefined ? 0 : Array.from(bundles).length);
-    },
-  });
-}
-
-function proxyEncoderMethods<T extends object>(
-  target: T,
-  before: Record<string, (args: unknown[]) => void>,
-): T {
-  const boundMethods = new Map<PropertyKey, Function>();
-  return new Proxy(target, {
-    get(value, property): unknown {
-      const member = Reflect.get(value, property, value) as unknown;
-      if (typeof member !== "function") return member;
-      let bound = boundMethods.get(property);
-      if (bound === undefined) {
-        const invoke = before[String(property)];
-        const created =
-          invoke === undefined
-            ? member.bind(value)
-            : (...args: unknown[]) => {
-                invoke(args);
-                return member.apply(value, args);
-              };
-        boundMethods.set(property, created);
-        bound = created;
-      }
-      return bound;
-    },
-    set(value, property, member): boolean {
-      return Reflect.set(value, property, member, value);
-    },
-  });
 }

@@ -46,7 +46,7 @@ import type {
   InstanceVisibilityPatch,
   InstanceTransformPatch
 } from "./GpuScene.js";
-import type { ResourceHandle as AccountingResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceHandle as AccountingResourceHandle } from "./ResourceAccounting.js";
 import type { GeometryProductGpuBindingsV1 } from "./VirtualGeometryResidency.js";
 import { residentSamplingProfile } from "./PhysicalSamplingProfile.js";
 import { GpuNativeMaterialScene, type NativeSceneMaterialSource } from "./GpuNativeMaterialScene.js";

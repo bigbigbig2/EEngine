@@ -1,4 +1,5 @@
-import type { ResourceAccounting, ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type {
   GeometryQueryGeometryLease,
@@ -160,7 +161,7 @@ export class ScgiQueryGeometry {
     ) {
       throw new Error("Query geometry requires its live immutable publication");
     }
-    const pass = command.gpu_encoder.beginComputePass({ label: "SCGI/shared Product triangle bounds" });
+    const pass = beginNativeComputePass(command.gpu_encoder, 156, { label: "SCGI/shared Product triangle bounds" });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.bindings);
     pass.dispatchWorkgroups(Math.ceil(this.primitiveCount / 128));

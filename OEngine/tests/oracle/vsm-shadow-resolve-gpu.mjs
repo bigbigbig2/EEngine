@@ -3,7 +3,6 @@ import { VSM_SAMPLING_WGSL } from "./fixtures/vsm-sampling-s3.mjs";
 import { VSM_SHADOW_VISIBILITY_WGSL } from "./reference/s3/vsm_shadow_visibility.mjs";
 import { VsmShadowResolvePass } from "./reference/s3/VsmShadowResolvePass.mjs";
 import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
-import { FrameProfiler } from "../../.test-dist/debug/FrameProfiler.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
@@ -25,7 +24,7 @@ const check = (ok, message) => {
 export async function runVsmShadowResolveGpuOracle(device) {
   const graphics = {
     device,
-    profiler: new FrameProfiler({ enabled: false }),
+
     buffer_allocator_main: new GPUBufferAllocator(device),
     buffer_allocator_staging: new GPUStagingBufferAllocator(device),
     allocator_textures: new GPUTextureAllocator(device),
@@ -319,7 +318,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     await device.queue.onSubmittedWorkDone();
     candidate.destroy();
     fixture.destroy();
-    graphics.profiler.destroy();
+
     graphics.buffer_allocator_main.destroy();
     graphics.buffer_allocator_staging.destroy();
     graphics.allocator_textures.destroy();

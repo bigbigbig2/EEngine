@@ -1,5 +1,6 @@
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../gpu/PipelineCompilationQueue.js";
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../gpu/ResourceAccounting.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_STRIDE } from "../gpu/GpuFrameInstanceAbi.js";
 import {
@@ -271,7 +272,7 @@ export class FrameInstanceTransforms {
     encoder.clearBuffer(s.markers);
     encoder.clearBuffer(s.control);
     for (let i = 0; i < ENTRIES.length; i++) {
-      const pass = encoder.beginComputePass({ label: `Geometry/${ENTRIES[i]}` });
+      const pass = beginNativeComputePass(encoder, 116, { label: `Geometry/${ENTRIES[i]}` });
       pass.setPipeline(pipelines[i]!);
       pass.setBindGroup(0, s.group);
       if (i % 2 === 0) {

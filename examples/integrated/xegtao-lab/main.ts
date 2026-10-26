@@ -1,3 +1,4 @@
+import { readDevToolsFrames, prepareRendererProfile } from "../../../OEngine/src/devtools/index.ts";
 import { OrbitControls, PerspectiveCamera, Renderer, Scene, RenderDebugView } from "../../../OEngine/src/index.ts";
 import { getRenderDebugViewStatus } from "../../../OEngine/src/debug/RenderDebugView.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
@@ -109,9 +110,9 @@ function report() {
     camera: { position: camera.transform.position.toArray(), target: orbit.target.toArray() },
     ao: renderer?.ambientOcclusionSettings ?? null,
     refinement: initialized && !disposed ? renderer?.sceneRefinementEvidence(scene) ?? null : null,
-    diagnostics: renderer?.profiler.diagnostics ?? null,
+    diagnostics: renderer?{deviceLost:renderer.deviceLost,rejectedCallbacks:renderer.devtools.rejectedCallbacks}:null,
     memory: initialized && !disposed ? renderer?.memoryEvidence() ?? null : null,
-    frames: renderer?.profiler.history.filter((frame) => frame.frameIndex > settingsFrame + 30) ?? [],
+    frames: renderer?readDevToolsFrames(renderer.devtools).filter(frame=>frame.context.rendererFrameIndex>settingsFrame+30):[],
   };
 }
 
@@ -161,7 +162,7 @@ function frame(time: number): void {
     lastTime = time;
     orbit.update(delta);
     renderer.render(camera, scene, delta);
-    if (renderer.profiler.diagnostics.deviceLostCount > 0) throw new Error("WebGPU device lost");
+    if (renderer.deviceLost) throw new Error("WebGPU device lost");
     if (!ready && renderer.sceneRefinementEvidence(scene)?.phase === "view-settled") {
       ready = true;
       element("phase").textContent = "就绪 · 完整 Dungeon 场景";
@@ -195,7 +196,7 @@ async function start(): Promise<void> {
   renderer.pixel_ratio = 1;
   renderer.temporal_jitter_enabled = false;
   renderer.bloom_enabled = false;
-  renderer.profiler.configure({ enabled: false });
+  renderer.devtools.setMode("off");
   resize();
   applySettings();
   loading = loadCookedScene(renderer, scene, new URL("/integrated/dungeon-warkarma-texture-compression/assets/cooked/", location.href).href,
@@ -213,8 +214,7 @@ for (const id of ["view", "enabled", "quality", "radius", "scale", "strength", "
 }
 input("profile").addEventListener("change", () => {
   const enabled = input("profile").checked;
-  renderer?.profiler.configure({ enabled, gpuTimingMode: enabled ? "full" : "production",
-    gpuSampleInterval: 1, historyCapacity: 256, warmupFrames: 30 });
+  if(renderer){renderer.devtools.selectProfile(prepareRendererProfile(renderer.devtools,{mode:"live",timestampEveryAttempts:1}));renderer.devtools.setMode(enabled?"live":"off");}
   settingsFrame = renderer?.frame_count ?? 0;
 });
 element("reset").addEventListener("click", resetCamera);

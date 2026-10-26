@@ -1,3 +1,4 @@
+import { beginNativeComputePass, beginNativeRenderPass } from "../devtools/NativeScopes.js";
 import {
   imageTarget,
   checkedImageInteger,
@@ -564,7 +565,7 @@ export class ImageTextureTranscoder {
       this.#device.queue.writeBuffer(held.params, 0, params);
       const encoder = command.gpu_encoder;
       if (page) {
-        const assembly = encoder.beginComputePass({ label: "Image unique-owner page assembly" });
+        const assembly = beginNativeComputePass(encoder, 104, { label: "Image unique-owner page assembly" });
         const assemblyPipeline = this.#assembly.requirePrepared();
         assembly.setPipeline(assemblyPipeline);
         for (let index = 0; index < leases.length; index++) {
@@ -587,7 +588,7 @@ export class ImageTextureTranscoder {
         }
         assembly.end();
       } else {
-        const restore = encoder.beginComputePass({ label: "Image canonical restore" });
+        const restore = beginNativeComputePass(encoder, 105, { label: "Image canonical restore" });
         const restorePipeline = this.#restore.requirePrepared();
         restore.setPipeline(restorePipeline);
         restore.setBindGroup(
@@ -612,7 +613,7 @@ export class ImageTextureTranscoder {
         if (this.#mipProfile === "fragment") {
           const format = mode & 1 ? "rgba8unorm-srgb" : "rgba8unorm";
           const pipeline = this.#fragmentMips[format].requirePrepared();
-          const pass = encoder.beginRenderPass({
+          const pass = beginNativeRenderPass(encoder, 106, {
             label: "Spark fragment logical mip",
             colorAttachments: [
               {
@@ -647,7 +648,7 @@ export class ImageTextureTranscoder {
           continue;
         }
         const pipeline = this.#mips[plane.semantic === "color-rgba" ? "box" : "magic"].requirePrepared();
-        const pass = encoder.beginComputePass({ label: "Spark logical mip" });
+        const pass = beginNativeComputePass(encoder, 107, { label: "Spark logical mip" });
         pass.setPipeline(pipeline);
         pass.setBindGroup(
           0,
@@ -675,7 +676,7 @@ export class ImageTextureTranscoder {
         this.#mipDispatches++;
       }
       const pipeline = (exactPage ? this.#pageExact : this.#encoders[plane.target as ImageEncoderVariant]).requirePrepared();
-      const pass = encoder.beginComputePass({
+      const pass = beginNativeComputePass(encoder, 108, {
         label: exactPage ? "Image exact page packing" : `Spark ${plane.target}/${this.precision}`
       });
       pass.setPipeline(pipeline);

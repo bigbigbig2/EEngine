@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 /**
  * MeshletGpuPool：负责 GPU 资源、数据上传或 GPU 驱动渲染基础设施。
  */
@@ -257,7 +258,7 @@ export class MeshletGpuPool {
         layout: PATCH_ADDRESSES_GROUP,
         entries: [{ buffer: this._bufferMetadata }, { buffer: patchBuffer }, { buffer: countBuffer }],
       });
-      const pass = command.beginComputePass({
+      const pass = beginNativeComputePass(command, 109, {
         label: "MeshletGpuPool/patch-addresses",
       });
       pass.setPipeline(patchPipeline);
@@ -450,7 +451,7 @@ export class MeshletGpuPool {
       layout: COPY_WORDS_GROUP,
       entries: [{ buffer: target }, { buffer: args }],
     });
-    const pass = command.beginComputePass({ label: `MeshletGpuPool/${label}` });
+    const pass = beginNativeComputePass(command, 110, { label: `MeshletGpuPool/${label}` });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(workgroups);

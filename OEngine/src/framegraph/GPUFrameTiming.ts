@@ -1,7 +1,7 @@
 import { GPUTimer, type GPUTimerResult, type GPUTimerTimestampWrites } from "./GPUTimer.js";
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../gpu/ResourceAccounting.js";
 
-export type GPUFrameTimingMode = "production" | "coarse" | "stage" | "full" | "native";
+export type GPUFrameTimingMode = "native";
 export interface GPUFrameTimingEvidence {
   readonly mode: GPUFrameTimingMode;
   readonly queries: number;
@@ -72,16 +72,14 @@ export class GPUFrameTimingRing {
     slot.timer.onAllocationChanged = () => this.updateAccounting(slot);
     return slot;
   }
-  acquire(mode: GPUFrameTimingMode): GPUFrameTimingSession | null {
-    if (this.destroyed || mode === "production" || !this.device.features.has("timestamp-query")) {
+  acquire(mode: GPUFrameTimingMode = "native"): GPUFrameTimingSession | null {
+    if (this.destroyed || !this.device.features.has("timestamp-query")) {
       return null;
     }
-    let slot = this.slots.find((entry) => !entry.busy);
-    if (slot === undefined && !this.prepared && this.slots.length < this.capacity) {
-      slot = this.createSlot();
-      this.slots.push(slot);
-      this.updateAccounting(slot);
+    if (!this.prepared) {
+      throw new Error("Prepare native timestamp resources before encoding");
     }
+    const slot = this.slots.find((entry) => !entry.busy);
     if (slot === undefined) {
       this.dropped++;
       return null;
@@ -159,15 +157,9 @@ export class GPUFrameTimingRing {
   }
 }
 
-/** Uses baseline pass-boundary timestamps only. Coarse/stage marker tax is explicit.
- * Stage scopes are opened by the graph executor, outside native passes. */
+/** One native-only session. No marker passes, label classification or per-dispatch API. */
 export class GPUFrameTimingSession {
-  private span: GPUTimerTimestampWrites | null = null;
-  private stage: GPUTimerTimestampWrites | null = null;
-  private stageLabel: string | null = null;
-  private readonly scopes: Array<"pass" | "stage" | "span"> = [];
-  private markerPasses = 0;
-  private stageCount = 0;
+  private intervals = 0;
   private truncated = false;
   private sealed = false;
   private released = false;
@@ -179,112 +171,70 @@ export class GPUFrameTimingSession {
     private readonly maxIntervals: number,
     private readonly release: () => void
   ) {}
-
   get intervalBudget(): number {
     return this.maxIntervals;
   }
-
   bindSourceReceipt(receipt: object): void {
     if (this.released || this.sealed) {
       throw new Error("Timing session is closed");
     }
     this.timer.bindSourceReceipt(receipt);
   }
-
-  markIssued(deviceEpoch: number, submissionSerial: number): void {
+  markIssued(deviceEpoch: number, serial: number): void {
     if (!this.sealed || this.issued || this.released) {
       throw new Error("Invalid timing issuance boundary");
     }
-    this.timer.markIssued(deviceEpoch, submissionSerial);
+    this.timer.markIssued(deviceEpoch, serial);
     this.issued = true;
   }
-  begin(encoder: GPUCommandEncoder): void {
-    if (this.released || this.sealed) {
-      throw new Error("Timing session is closed");
-    }
-    if (this.mode === "native") {
-      return;
-    }
-    this.span = this.allocate("frame-span", "compute", "span");
-    if (this.span) {
-      this.marker(encoder, this.span, false);
-    }
-  }
-  enterStage(encoder: GPUCommandEncoder, label: string): void {
-    if (
-      (this.mode !== "stage" && this.mode !== "full") ||
-      label === this.stageLabel ||
-      this.sealed ||
-      this.released
-    ) {
-      return;
-    }
-    if (this.stage) {
-      this.marker(encoder, this.stage, true);
-    }
-    this.stageLabel = label;
-    // Finite semantic regions, independent of material/batch count. Extra regions
-    // remain inside frame-span, explicitly incomplete rather than fake zeroes.
-    this.stage = ++this.stageCount <= 32 ? this.allocate(label, "compute", "stage") : null;
-    if (this.stage) {
-      this.marker(encoder, this.stage, false);
-    } else {
-      this.truncated = true;
-    }
-  }
   writes(label: string | undefined, type: "compute" | "render"): GPUTimerTimestampWrites | undefined {
-    if ((this.mode !== "full" && this.mode !== "native") || this.sealed || this.released) {
+    if (this.sealed || this.released) {
       return undefined;
     }
-    return this.allocate(label, type, "pass") ?? undefined;
+    if (this.intervals >= this.maxIntervals) {
+      this.truncated = true;
+      return undefined;
+    }
+    this.intervals++;
+    return type === "compute" ? this.timer.getComputeWrites(label) : this.timer.getRenderWrites(label);
   }
   resolve(encoder: GPUCommandEncoder): void {
     if (this.sealed || this.released) {
       throw new Error("Timer session already resolved");
     }
-    if (this.stage) {
-      this.marker(encoder, this.stage, true);
-    }
-    if (this.span) {
-      this.marker(encoder, this.span, true);
-    }
     this.sealed = true;
     this.timer.resolve(encoder);
   }
   evidence(): GPUFrameTimingEvidence {
-    const bytes = this.scopes.length * 16;
-    const pages = Math.ceil(this.scopes.length / Math.min(1024, this.maxIntervals));
+    const pages = Math.ceil(this.intervals / Math.min(1024, this.maxIntervals));
     return {
-      mode: this.mode,
-      queries: this.scopes.length * 2,
-      markerPasses: this.markerPasses,
+      mode: "native",
+      queries: this.intervals * 2,
+      markerPasses: 0,
       resolveCommands: this.sealed ? pages : 0,
       copyCommands: this.sealed ? pages : 0,
-      readbackBytes: bytes,
+      readbackBytes: this.intervals * 16,
       truncated: this.truncated
     };
   }
   async download(): Promise<GPUTimerResult[]> {
-    if (!this.sealed || this.released || this.mappingStarted) {
+    if (!this.sealed || this.released || this.mappingStarted || !this.issued) {
       throw new Error("Timer session is not readable");
     }
     this.mappingStarted = true;
     try {
       await this.timer.download_results();
-      return this.timer
-        .results_to_console_table()
-        .map((result, index) => ({ ...result, scope: this.scopes[index]! }));
+      return this.timer.results_to_console_table().map((result) => ({ ...result, scope: "pass" as const }));
     } finally {
       this.releaseOnce();
     }
   }
-  /** Encoder finish/submit failure may occur after resolve was encoded. */
   abort(): void {
     if (this.mappingStarted) {
       return;
     }
     if (this.issued) {
-      throw new Error("Submitted GPU timing must settle its readback before release");
+      throw new Error("Submitted GPU timing must settle before release");
     }
     this.releaseOnce();
   }
@@ -293,29 +243,5 @@ export class GPUFrameTimingSession {
       this.released = true;
       this.release();
     }
-  }
-  private allocate(
-    label: string | undefined,
-    type: "compute" | "render",
-    scope: "pass" | "stage" | "span"
-  ): GPUTimerTimestampWrites | null {
-    if (this.scopes.length >= this.maxIntervals) {
-      this.truncated = true;
-      return null;
-    }
-    this.scopes.push(scope);
-    return type === "compute" ? this.timer.getComputeWrites(label) : this.timer.getRenderWrites(label);
-  }
-  private marker(encoder: GPUCommandEncoder, writes: GPUTimerTimestampWrites, end: boolean): void {
-    encoder
-      .beginComputePass({
-        label: "Profiler/timestamp marker",
-        timestampWrites: {
-          querySet: writes.querySet,
-          beginningOfPassWriteIndex: end ? writes.endOfPassWriteIndex : writes.beginningOfPassWriteIndex
-        }
-      })
-      .end();
-    this.markerPasses++;
   }
 }

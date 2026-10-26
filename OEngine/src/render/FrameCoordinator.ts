@@ -1,3 +1,4 @@
+import type { FrameHandle } from "../devtools/FrameIdentity.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
 import { ChangeSignal } from "../core/Signal.js";
@@ -39,17 +40,6 @@ export class FrameCoordinator {
   private completedCount = 0;
   private failedCompletionCount = 0;
   private peakInFlight = 0;
-  private lastSubmittedAtMs: number | null = null;
-  private readonly submissionSamples: Array<{
-    frameIndex: number;
-    submittedAtMs: number;
-    intervalMs: number | null;
-    encodeMs: number;
-    submitMs: number;
-    inFlight: number;
-  }> = [];
-  private encodeStartedAtMs = 0;
-
   /** Bounded desktop admission policy; changing it never releases resources. */
   get maxFramesInFlight(): number {
     return FRAME_ADMISSION_LIMITS[this.profile];
@@ -60,13 +50,6 @@ export class FrameCoordinator {
     }
     this.admissionProfile = value === 2 ? "latency" : "throughput";
   }
-  private readonly completionSamples: Array<{
-    frameIndex: number;
-    elapsedMs: number;
-    profiled: boolean;
-    observedAtMs: number;
-  }> = [];
-
   /** Browser-observed queue completion latency, not a GPU timestamp duration.
    * Bounded CPU samples reuse the existing fence; no readback or extra submit. */
   evidence() {
@@ -78,9 +61,7 @@ export class FrameCoordinator {
       inFlightLimit: FRAME_ADMISSION_LIMITS[this.profile],
       admissionProfile: this.profile,
       frameContextCapacity: this.slots.length,
-      peakInFlight: this.peakInFlight,
-      submissionSamples: Object.freeze(this.submissionSamples.slice()),
-      completionSamples: Object.freeze(this.completionSamples.slice()),
+      peakInFlight: this.peakInFlight
     });
   }
 
@@ -110,10 +91,14 @@ export class FrameCoordinator {
 
   constructor(
     private readonly graphics: GraphicsContext,
-    private readonly createCommand: FrameCommandFactory = ShadeGPUCommandContext.create,
+    private readonly createCommand: FrameCommandFactory = ShadeGPUCommandContext.create
   ) {}
 
-  beginFrame(frameIndex: number, submitLabel: string): FrameEncoding {
+  beginFrame(
+    frameIndex: number,
+    submitLabel: string,
+    diagnosticFrame: FrameHandle | null = null
+  ): FrameEncoding {
     if (this.destroyed) throw new Error("FrameCoordinator has been destroyed");
     if (this.active !== null) {
       throw new Error(`FrameCoordinator frame ${this.active.frameIndex} is still active`);
@@ -125,15 +110,22 @@ export class FrameCoordinator {
     if (submitLabel.length === 0) {
       throw new Error("render-frame submit label must not be empty");
     }
-    this.encodeStartedAtMs = performance.now();
     this.admissionDeferred = false;
     const slotIndex = this.slots.findIndex((slot) => slot === null);
     if (slotIndex < 0) throw new Error("Bounded frame context capacity is exhausted");
     const frame: FrameEncoding = {
       slotIndex,
       frameIndex,
-      command: this.createCommand(this.graphics, submitLabel),
+      command: this.createCommand(this.graphics, submitLabel)
     };
+    try {
+      if (diagnosticFrame) {
+        frame.command.attachDiagnostics(diagnosticFrame);
+      }
+    } catch (error) {
+      frame.command.abort(error);
+      throw error;
+    }
     this.slots[frame.slotIndex] = frame;
     this.active = frame;
     return frame;
@@ -141,14 +133,13 @@ export class FrameCoordinator {
 
   submitFrame(frame: FrameEncoding): FrameExecutionEvidence {
     this.assertActive(frame);
-    const profiled = this.graphics.profiler?.enabled ?? false;
     try {
       frame.command.finish();
-      this.retainSubmittedFrame(frame, profiled);
+      this.retainSubmittedFrame(frame);
     } catch (cause) {
       // Publication may throw after queue submission. Such a frame still owns
       // its admission slot until the captured GPU fence settles.
-      if (frame.command.wasSubmitted) this.retainSubmittedFrame(frame, profiled);
+      if (frame.command.wasSubmitted) this.retainSubmittedFrame(frame);
       else {
         this.slots[frame.slotIndex] = null;
         if (!frame.command.closed) {
@@ -167,45 +158,20 @@ export class FrameCoordinator {
       frameIndex: frame.frameIndex,
       submitLabel: frame.command.label,
       closed: true,
-      submitted: true,
+      submitted: true
     };
   }
 
-  private retainSubmittedFrame(frame: FrameEncoding, profiled: boolean): void {
+  private retainSubmittedFrame(frame: FrameEncoding): void {
     if (this.inFlight.has(frame)) return;
-    const startedAt = frame.command.submittedAtMs ?? performance.now();
     this.submittedCount++;
     this.inFlight.add(frame);
     this.peakInFlight = Math.max(this.peakInFlight, this.inFlight.size);
-    this.submissionSamples.push(
-      Object.freeze({
-        frameIndex: frame.frameIndex,
-        submittedAtMs: startedAt,
-        intervalMs: this.lastSubmittedAtMs === null ? null : startedAt - this.lastSubmittedAtMs,
-        encodeMs: startedAt - this.encodeStartedAtMs,
-        submitMs: frame.command.submitCpuMs ?? 0,
-        inFlight: this.inFlight.size,
-      }),
-    );
-    this.lastSubmittedAtMs = startedAt;
-    if (this.submissionSamples.length > 600) {
-      this.submissionSamples.shift();
-    }
     const completed = () => {
       this.inFlight.delete(frame);
       if (this.slots[frame.slotIndex] === frame) this.slots[frame.slotIndex] = null;
       if (this.destroyed) return;
       this.completedCount++;
-      const observedAtMs = performance.now();
-      this.completionSamples.push(
-        Object.freeze({
-          frameIndex: frame.frameIndex,
-          elapsedMs: observedAtMs - startedAt,
-          profiled,
-          observedAtMs,
-        }),
-      );
-      if (this.completionSamples.length > 600) this.completionSamples.shift();
       if (this.admissionDeferred) {
         // Let all same-fence retirement observers run before waking the host.
         // An intervening RAF or teardown cancels this coalesced notification.

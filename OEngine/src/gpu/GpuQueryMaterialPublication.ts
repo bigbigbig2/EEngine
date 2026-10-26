@@ -1,4 +1,4 @@
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import type { NativeSceneQueryLease, NativeSceneQueryMaterial } from "./GpuNativeMaterialScene.js";
 import { validateScgiDescriptors } from "../render/gi/ScgiCapacity.js";
 

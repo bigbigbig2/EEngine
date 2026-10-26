@@ -1,4 +1,5 @@
-import type { ResourceAccounting, ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { geometryQueryPipelines } from "../../gpu/GeometryQueryPipelines.js";
 import type {
   GeometryQueryGeometryLease,
@@ -379,7 +380,7 @@ export class ScgiQueryArena {
     for (let routeIndex = 0; routeIndex < this.routes.length; routeIndex++) {
       const route = this.routes[routeIndex]!;
       for (let phase = 0; phase < 3; phase++) {
-        const pass = command.beginComputePass({ label: "SCGI/scene TLAS selection" });
+        const pass = beginNativeComputePass(command, 153, { label: "SCGI/scene TLAS selection" });
         pass.setPipeline(this.pipelines[phase]!);
         pass.setBindGroup(0, route.group);
         pass.dispatchWorkgroups(phase === 1 ? 1 : Math.ceil(this.plan.primitiveCapacity / 128));

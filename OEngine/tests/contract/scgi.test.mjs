@@ -14,7 +14,7 @@ const {
   scgiExecutionProfile,
 } = await import("../../.test-dist/render/gi/ScgiCapacity.js");
 const { ScgiRuntime } = await import("../../.test-dist/render/gi/ScgiRuntime.js");
-const { ResourceAccounting } = await import("../../.test-dist/debug/profiling/ResourceAccounting.js");
+const { ResourceAccounting } = await import("../../.test-dist/gpu/ResourceAccounting.js");
 const { scgiProfile, scgiGraphics, scgiCommand, scgiWriteKnown } = await import("../oracle/scgi-fixture.mjs");
 
 const limits = {

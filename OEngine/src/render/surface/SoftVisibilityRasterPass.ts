@@ -1,4 +1,5 @@
-import type { ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import type { NativeSurfaceGeometry } from "./SurfaceV4.js";
@@ -269,7 +270,7 @@ export class SoftVisibilityRasterPass {
         { binding: 3, resource: visibilityView },
       ],
     });
-    const pass = encoder.beginComputePass({ label: "SoftVisibility/micro-polygon-raster" });
+    const pass = beginNativeComputePass(encoder, 189, { label: "SoftVisibility/micro-polygon-raster" });
     pass.setBindGroup(2, this.routeGroup);
     for (const pipeline of [this.depthPipeline, this.keyPipeline]) {
       pass.setPipeline(pipeline);

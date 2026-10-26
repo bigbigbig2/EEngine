@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
@@ -78,7 +79,7 @@ export class Fsr3AccumulatePass {
           { binding: 10, resource: resolveTextureView(resources.get(currentHistory)) },
         ],
       });
-      const pass = command.beginComputePass({ label: "FSR3 Accumulate" });
+      const pass = beginNativeComputePass(command, 172, { label: "FSR3 Accumulate" });
       pass.setPipeline(this.pipeline.requirePrepared());
       pass.setBindGroup(0, bind);
       pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));

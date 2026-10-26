@@ -6,7 +6,7 @@ import {
   parseCaptureJson
 } from "../../.test-dist/devtools/index.js";
 import { GPUFrameTimingRing } from "../../.test-dist/framegraph/GPUFrameTiming.js";
-import { ResourceAccounting } from "../../.test-dist/debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 
 const check = (condition, message) => {
   if (!condition) {
@@ -103,7 +103,7 @@ function makeRuntime(id) {
         groups: ["cpu", "work"],
         timestampScopes: [7],
         maxGpuIntervals: 4,
-        maxReadbackBytesPerSample: 16,
+        maxReadbackBytesPerSample: 32,
         experimentId: null
       },
       [0, 1, 2].map((metric) => ({ metric, capability: "supported", everyAttempts: 1, reason: null }))

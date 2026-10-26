@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 /** Compute HZB owner：持有 per-view ping-pong history、编码金字塔并输出真实工作量证据。 */
 
 import {
@@ -223,7 +224,7 @@ export class HierarchicalZBuffer {
       }),
     );
     const writeIndex = this.history.writeTextureIndex;
-    const pass = encoder.beginComputePass({ label: "HZB/compute-pyramid" });
+    const pass = beginNativeComputePass(encoder, 122, { label: "HZB/compute-pyramid" });
     pass.setPipeline(this.pipelineFromDepth);
     pass.setBindGroup(
       0,

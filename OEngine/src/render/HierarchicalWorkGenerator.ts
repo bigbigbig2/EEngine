@@ -1,10 +1,11 @@
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
 import type { GeometryHierarchyView } from "../geometry/GeometryHierarchy.js";
 import { counterByteOffset } from "../debug/GpuFrameCounters.js";
 import type {
   ResourceAccounting,
   ResourceHandle as AccountingResourceHandle
-} from "../debug/profiling/ResourceAccounting.js";
+} from "../gpu/ResourceAccounting.js";
 import type { FrameGraph } from "../framegraph/FrameGraph.js";
 import { resolveGpuEncoder } from "../framegraph/FrameGraph.js";
 import type { GpuAssetBindings } from "../gpu/GpuAssetStore.js";
@@ -1131,7 +1132,7 @@ export class HierarchicalWorkGenerator {
     }
 
     if (state.implementation === "fused-leaf") {
-      const leafPass = encoder.beginComputePass({
+      const leafPass = beginNativeComputePass(encoder, 117, {
         label: "R3-D/Fused leaf work generation"
       });
       leafPass.setPipeline((hzbEnabled ? this.obtainHzbLeafPipeline() : this.leafPipeline).requirePrepared());
@@ -1150,7 +1151,7 @@ export class HierarchicalWorkGenerator {
         if (dispatch !== null) encoder.clearBuffer(dispatch, 0, 12);
       }
 
-      const rootPass = encoder.beginComputePass({
+      const rootPass = beginNativeComputePass(encoder, 118, {
         label: "R3-D/Fused root hierarchy work generation"
       });
       rootPass.setPipeline(
@@ -1188,7 +1189,7 @@ export class HierarchicalWorkGenerator {
         const traversalGroups = hzbEnabled
           ? this.obtainHzbTraversalBindGroups(state, features.previousHzb!.view)
           : state.traversalBindGroups!;
-        const traversalPass = encoder.beginComputePass({
+        const traversalPass = beginNativeComputePass(encoder, 119, {
           label: `R3-B/Hierarchy round ${round}`
         });
         traversalPass.setPipeline(
@@ -1213,14 +1214,14 @@ export class HierarchicalWorkGenerator {
       }
 
       if (state.rasterExpansionEnabled) {
-        const dispatchPreparationPass = encoder.beginComputePass({
+        const dispatchPreparationPass = beginNativeComputePass(encoder, 120, {
           label: "R3-C/prepare RasterWork dispatch"
         });
         dispatchPreparationPass.setPipeline(this.dispatchPreparationPipeline.requirePrepared());
         dispatchPreparationPass.setBindGroup(2, state.dispatchPreparationBindGroup!);
         dispatchPreparationPass.dispatchWorkgroups(1, 1, 1);
         dispatchPreparationPass.end();
-        const expansionPass = encoder.beginComputePass({
+        const expansionPass = beginNativeComputePass(encoder, 121, {
           label: "R3-C/VisibleCluster → RasterWork"
         });
         expansionPass.setPipeline(this.expansionPipeline.requirePrepared());

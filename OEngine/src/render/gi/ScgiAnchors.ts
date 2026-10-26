@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GpuScene } from "../../gpu/GpuScene.js";
 import type { NativeSceneQueryLease } from "../../gpu/GpuNativeMaterialScene.js";
@@ -239,7 +240,7 @@ export class ScgiAnchors {
         layout: this.anchorPipeline.getBindGroupLayout(0),
         entries
       });
-      const pass = command.beginComputePass({ label: "SCGI/anchors" });
+      const pass = beginNativeComputePass(command, 137, { label: "SCGI/anchors" });
       pass.setPipeline(this.anchorPipeline);
       pass.setBindGroup(0, group);
       if (productGroup !== undefined) {
@@ -304,7 +305,7 @@ export class ScgiAnchors {
               { binding: 5, resource: { buffer: publication.activeWorld.buffer } }
             ]
           });
-          const pass = command.beginComputePass({ label: "SCGI/new-patch-seed" });
+          const pass = beginNativeComputePass(command, 138, { label: "SCGI/new-patch-seed" });
           pass.setPipeline(this.seedPipeline);
           pass.setBindGroup(0, group);
           pass.dispatchWorkgroups(Math.ceil(this.plan.profile.patches / 64));

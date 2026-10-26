@@ -97,7 +97,7 @@ test("new View seeds previous camera from the uploaded current camera within its
     }
   };
   view.update_uniforms = () => order.push("upload-view");
-  view.graphics = { profiler: { addCounter() {} } };
+  view.graphics = {};
   const frame = command([]);
   frame.gpu_encoder.copyBufferToBuffer = (...args) => {
     assert.deepEqual(args, [current, 0, previous, 0, 64]);

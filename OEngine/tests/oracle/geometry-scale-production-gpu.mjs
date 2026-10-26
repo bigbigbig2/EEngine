@@ -1,3 +1,5 @@
+import { beginRendererCapture, finishRendererCapture, ORACLE_DEVTOOLS_BUDGET } from "./diagnostic-fixture.mjs";
+import { nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
 import { triangleProductFixture } from "../helpers/geometry-product-fixture.mjs";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
@@ -13,7 +15,6 @@ import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
-import { summarizeGpuTimingCost } from "../../.test-dist/debug/GpuTimingCost.js";
 
 function check(value, message) {
   if (!value) throw new Error(message);
@@ -34,7 +35,7 @@ function distribution(values) {
 async function runCase(count, productCount) {
   const width = 1920,
     height = 1080;
-  const renderer = new Renderer({
+  const renderer = new Renderer({devtoolsBudget:ORACLE_DEVTOOLS_BUDGET,
     autoExposure: false,
     fixedExposure: 1,
     requiredFeatures: ["timestamp-query"]
@@ -50,7 +51,6 @@ async function runCase(count, productCount) {
     await renderer.initialize({ context });
     renderer.resize(width, height);
     renderer.temporal_jitter_enabled = false;
-    renderer.perf_gpu_counters_enabled = true;
     const device = renderer.device;
     device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
     runtime = new GeometryProductMultiRuntimeV1(device, {
@@ -202,16 +202,11 @@ async function runCase(count, productCount) {
       throw new Error("Scale Scene never became renderable");
     };
     for (let frame = 0; frame < 16; frame++) await tick();
-    renderer.profiler.setMode("record");
-    renderer.profiler.configure({
-      enabled: true,
-      gpuSampleInterval: 1,
-      gpuTimingMode: "full",
-      historyCapacity: 128
-    });
+    beginRendererCapture(renderer,16);
     const first = renderer.frame_count,
       cpu = [];
     for (let frame = 0; frame < 16; frame++) cpu.push(await tick());
+    const timingCapture=await finishRendererCapture(renderer);
     inspectNext = true;
     await tick();
     inspectNext = false;
@@ -246,35 +241,20 @@ async function runCase(count, productCount) {
       }
     check(visibleInstances.size === count, `Raster lost ${count - visibleInstances.size} accepted instances`);
     for (const buffer of [captures.work, captures.hdr, captures.winner]) buffer.unmap();
-    for (let attempt = 0; attempt < 100; attempt++) {
-      const ready = renderer.profiler.history.filter(
-        (p) => p.frameIndex >= first && p.frameIndex < first + 16 && !p.gpu.pending
-      );
-      if (ready.length === 16) break;
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    const profiles = renderer.profiler.history.filter(
-      (p) => p.frameIndex >= first && p.frameIndex < first + 16
-    );
-    check(
-      profiles.length === 16 &&
-        profiles.every(
-          (p) =>
-            p.gpu.sampled && !p.gpu.pending && !p.counters["gpu.timing.truncated"] && p.submits.count === 1
-        ),
-      "Incomplete scale timing/extra submit"
-    );
-    const costs = profiles.map((p) => summarizeGpuTimingCost(p.gpu.segments));
+    const profiles=timingCapture.frames;
+    check(profiles.length===16&&profiles.every(frame=>frame.outcome==="submitted"&&frame.incompleteReasons.length===0),"Incomplete scale timing");
+    const costs=profiles.map(frame=>nativeScopeSummary(renderer.devtools,frame));
+    check(costs.every(scope=>scope.complete),"Incomplete scale native scope coverage");
     const result = {
       count,
       productCount,
       visiblePixels,
       uniqueWinnerInstances: visibleInstances.size,
       cpuEncodeMs: distribution(cpu),
-      frameGpuMs: distribution(costs.map((c) => c.commandSpanMs)),
+      nativeScopeSumMs: distribution(costs.map((c) => c.scopeSumMs)),
       memory: renderer.memoryEvidence(),
       productCapacity: geometryProductGpuBudgetEvidence(device),
-      profiles,
+      capture:timingCapture,
       sourceProfile:
         "Resident procedural position-only triangle; Unlit; no authored textures/streaming/shadow casters"
     };

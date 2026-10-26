@@ -1,4 +1,5 @@
-import type { ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
+import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { CachedRenderPipelineDescriptor } from "../../gpu/GPUDescriptorCaches.js";
 import type { NativeSurfaceGeometry } from "./SurfaceV4.js";
@@ -388,7 +389,7 @@ export class NativeVisibilityPass {
       throw new Error("Native visibility is not ready");
     }
     this.prepareEncoding(encoder, recovery);
-    const pass = encoder.beginRenderPass(attachments);
+    const pass = beginNativeRenderPass(encoder, 188, attachments);
     this.draw(pass);
     pass.end();
   }

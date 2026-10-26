@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import {
   VSM_DIMENSIONS_WORD,
   VSM_CONTROL_WORD,
@@ -135,7 +136,7 @@ export class VsmInvalidationPass {
             { binding: 4, resource: { buffer: data.resources.getBuffer("descriptorMutations")! } }
           ]
         });
-        const pass = command.beginComputePass({ label: "VSM/revoke departed world pages" });
+        const pass = beginNativeComputePass(command, 208, { label: "VSM/revoke departed world pages" });
         pass.setPipeline(this.pipeline.requirePrepared());
         pass.setBindGroup(0, group);
         pass.dispatchWorkgroups(Math.ceil(capabilities.virtualEntryCount / 64));

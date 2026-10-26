@@ -1,3 +1,4 @@
+import { RendererInstrumentation } from "../../.test-dist/devtools/RendererInstrumentation.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -539,4 +540,51 @@ test("an idle runtime finalizes capture through its deadline timer without a new
   assert.equal(runtime.captureState, "partial");
   assert.deepEqual(exported(runtime).capture.reasons, ["prepare-timeout"]);
   runtime.dispose();
+});
+
+test("directory reclamation preserves prepared versions and frozen capture references", () => {
+  const { runtime } = fixture();
+  for (const revision of [2, 3, 4]) {
+    runtime.registerConfiguration(configuration(revision));
+  }
+  start(runtime, { limits: { ...limits, maxFrames: 1 } });
+  const retained = runtime.beginAttempt(context(0, 1));
+  runtime.endAttempt(retained, "aborted");
+  runtime.setMode("live");
+  for (const revision of [3, 4]) {
+    const frame = runtime.beginAttempt(context(revision, revision));
+    runtime.endAttempt(frame, "aborted");
+  }
+  assert.throws(() => runtime.registerConfiguration(configuration(5)), /capacity/);
+  assert.ok(runtime.configuration(1), "Capture keeps its configuration");
+  assert.ok(runtime.configuration(2), "Unused prepared configuration is not reclaimed");
+  runtime.releaseCapture();
+  runtime.registerConfiguration(configuration(5));
+  assert.equal(runtime.configuration(1), null);
+  assert.ok(runtime.configuration(2));
+  assert.ok(runtime.configuration(3));
+  assert.ok(runtime.configuration(4));
+  runtime.dispose();
+});
+
+test("renderer configuration versions preserve pixel ratio, state identity and altered workload", () => {
+  const owner = new RendererInstrumentation();
+  const { revision: _revision, outputRevision: _output, ...input } = configuration();
+  try {
+    const first = owner.configurationRevision(input);
+    assert.equal(owner.configurationRevision(structuredClone(input)), first);
+    input.pixelRatio = 2;
+    const second = owner.configurationRevision(input);
+    assert.equal(second, first + 1);
+    assert.equal(owner.runtime.configuration(first).pixelRatio, 1);
+    input.alteredWorkload = true;
+    input.alteredReasons = ["explicit view"];
+    const third = owner.configurationRevision(input);
+    assert.equal(third, second + 1);
+    input.alteredReasons = ["explicit shader"];
+    assert.equal(owner.configurationRevision(input), third + 1);
+    assert.equal(owner.runtime.configuration(third).alteredReasons[0], "explicit view");
+  } finally {
+    owner.destroy();
+  }
 });

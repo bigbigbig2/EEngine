@@ -1,5 +1,6 @@
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../gpu/PipelineCompilationQueue.js";
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../gpu/ResourceAccounting.js";
 import type { GeometryProductGpuBindingsV1 } from "../gpu/VirtualGeometryResidency.js";
 import { gpuStorageRange } from "../gpu/GpuStorageRange.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../gpu/GpuInstanceAbi.js";
@@ -251,7 +252,7 @@ export class TemporalOcclusionWork {
       state.groups.set(hzb, group);
     }
     for (let index = begin; index < begin + 2; index++) {
-      const pass = encoder.beginComputePass({
+      const pass = beginNativeComputePass(encoder, 130, {
         label: `Visibility/${["prediction begin", "previous-HZB predict", "recovery begin", "current-HZB recover"][index]}`,
       });
       pass.setPipeline(this.pipelines![index]!);

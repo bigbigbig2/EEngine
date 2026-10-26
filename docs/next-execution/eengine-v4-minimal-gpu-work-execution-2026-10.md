@@ -20,8 +20,6 @@ verifies:
     - OEngine/src/render/pipeline/RendererCore.ts
     - OEngine/src/render/program/FrameProgramBindings.ts
     - OEngine/src/render/passes/fsr3/Fsr3ShadingChangePyramidPass.ts
-    - OEngine/src/debug/SurfacePhaseTiming.ts
-    - OEngine/src/debug/GpuFramePhase.ts
     - validation/labs/bistro-cost-map/capture.mjs
     - validation/tools/run-bistro-cost-map.mjs
 ---

@@ -1,10 +1,11 @@
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../gpu/PipelineCompilationQueue.js";
 import type { GpuAssetBindings } from "../gpu/GpuAssetStore.js";
 import type { PreparedFrameGeometryArena } from "./FrameGeometryArena.js";
 import type { PreparedFrameInstances } from "./FrameInstanceTransforms.js";
 import type { GeometryProductGpuBindingsV1 } from "../gpu/VirtualGeometryResidency.js";
 import { gpuStorageRange, requireDisjointStorageRanges } from "../gpu/GpuStorageRange.js";
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../gpu/ResourceAccounting.js";
 import { writeGpuBuffer } from "../gpu/GpuQueueEvidence.js";
 import {
   GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE,
@@ -354,7 +355,7 @@ export class FrameGeometryVertices {
     const s = this.require(p),
       pipelines = this.requireReady(s.product);
     for (let stage = 0; stage < 3; stage++) {
-      const pass = encoder.beginComputePass({ label: `Geometry/${ENTRIES[stage]}` });
+      const pass = beginNativeComputePass(encoder, 114, { label: `Geometry/${ENTRIES[stage]}` });
       pass.setPipeline(pipelines[stage]!);
       pass.setBindGroup(0, stage === 1 ? s.group : s.publicationGroup);
       if (stage === 0) {
@@ -378,7 +379,7 @@ export class FrameGeometryVertices {
       this.recoveryGroups.set(deferred, group);
     }
     for (const stage of [3, 4, 2]) {
-      const pass = encoder.beginComputePass({ label: `Geometry/${ENTRIES[stage]}` });
+      const pass = beginNativeComputePass(encoder, 115, { label: `Geometry/${ENTRIES[stage]}` });
       pass.setPipeline(pipelines[stage]!);
       pass.setBindGroup(0, stage === 4 ? s.group : s.publicationGroup);
       if (stage !== 2) pass.setBindGroup(2, group);

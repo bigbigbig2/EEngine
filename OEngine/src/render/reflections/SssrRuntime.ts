@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -926,7 +927,7 @@ export class SssrRuntime {
       layout: this.stageLayouts.get(stage)!,
       entries: resources.map((resource, binding) => ({ binding, resource }))
     });
-    const pass = encoder.beginComputePass({ label: `SSSR/${stage}` });
+    const pass = beginNativeComputePass(encoder, 184, { label: `SSSR/${stage}` });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(Math.ceil(width / workgroupSize), Math.ceil(height / workgroupSize));
@@ -948,7 +949,7 @@ export class SssrRuntime {
       layout: this.stageLayouts.get(stage)!,
       entries: bindings.map(([binding, resource]) => ({ binding, resource }))
     });
-    const pass = encoder.beginComputePass({ label: `SSSR/${stage}` });
+    const pass = beginNativeComputePass(encoder, 185, { label: `SSSR/${stage}` });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, common);
     pass.setBindGroup(1, group);

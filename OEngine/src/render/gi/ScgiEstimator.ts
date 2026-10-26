@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
@@ -527,7 +528,7 @@ export class ScgiEstimator {
           { binding: 14, resource: this.sampler }
         ]
       });
-      const pass = command.beginComputePass({ label: `SCGI/estimator/${entry}` });
+      const pass = beginNativeComputePass(command, 145, { label: `SCGI/estimator/${entry}` });
       pass.setPipeline(this.pipelines[entry]);
       pass.setBindGroup(0, group);
       if (indirect) {

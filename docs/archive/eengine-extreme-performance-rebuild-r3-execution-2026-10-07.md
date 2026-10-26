@@ -7,7 +7,6 @@ verifies:
     - OEngine/src/render/FrameGeometryVertices.ts
     - OEngine/src/framegraph/FrameGraph.ts
     - OEngine/src/framegraph/GPUFrameTiming.ts
-    - OEngine/src/debug/GpuTimingCost.ts
     - OEngine/tests/unit/framegraph-executor.test.mjs
     - OEngine/tests/unit/gpu-frame-timing.test.mjs
     - OEngine/tests/contract/frame-program.test.mjs

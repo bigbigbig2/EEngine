@@ -64,19 +64,26 @@ function construction(mode, capacities = {}, fault = null) {
         readback.destroy();
       }
       const raw = profiles.map((profile) => {
-        check(profile.submits.count === 1, "Production encoded multiple submits");
-        check(profile.graph.cacheMisses === 0 && profile.graph.cacheHits === 1, "Stable graph rebuilt");
-        const passes = profile.gpu.segments.filter((segment) => segment.scope === "pass");
+        check(profile.context.submissionSerial !== null, "Missing actual issued submission");
+        const metric = (id) =>
+          profile.metrics.find((sample) => sample.metricId === id && sample.status === "available")?.value;
+        check(
+          metric("framegraph.cacheMiss") === 0 && metric("framegraph.cacheHit") === 1,
+          "Stable graph rebuilt"
+        );
+        const passes = profile.timings.filter(
+          (timing) => renderer.devtools.catalog.scope(timing.scopeId).domain === "gpu"
+        );
         const work = passes
-          .filter((segment) => segment.label.includes("/LocalLightWork/"))
-          .reduce((sum, segment) => sum + segment.durationMs, 0);
+          .filter((t) => renderer.devtools.catalog.scope(t.scopeId).owner === "LocalLightWorkGenerator")
+          .reduce((sum, t) => sum + t.durationMs, 0);
         const native = passes
-          .filter((segment) => segment.label.includes("/SurfaceV4/") && !segment.label.includes("/bins "))
-          .reduce((sum, segment) => sum + segment.durationMs, 0);
+          .filter((t) => renderer.devtools.catalog.scope(t.scopeId).owner === "SurfaceV4")
+          .reduce((sum, t) => sum + t.durationMs, 0);
         check(native > 0, "Missing actual production Surface timestamps");
         return {
-          frameIndex: profile.frameIndex,
-          requestedMode: requestedMode(profile.frameIndex),
+          frameIndex: profile.context.rendererFrameIndex,
+          requestedMode: requestedMode(profile.context.rendererFrameIndex),
           work,
           native,
           total: work + native

@@ -4,25 +4,50 @@ import {
   FrameGraph,
   FrameGraphBindingLayout,
   FrameGraphContext,
-  FrameGraphResourceManager,
+  FrameGraphResourceManager
 } from "../../.test-dist/framegraph/FrameGraph.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
-import { ResourceAccounting } from "../../.test-dist/debug/profiling/ResourceAccounting.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import "../webgpu-test-globals.mjs";
 globalThis.GPUBufferUsage = { STORAGE: 128, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64 };
 
-test("native Surface stage does not include the downstream radiance presentation", () => {
+test("explicit stage and owner metadata associate passes without classifying labels", () => {
   const graph = new FrameGraph("native timing ownership");
-  for (const label of ["SurfaceV4/native opaque", "Surface/present radiance"]) {
-    graph.add(label, {}, () => {}).make_side_effect();
-  }
-  const stages = [];
-  graph.compile().execute(
-    new FrameGraphContext({ encoder: { enterTimingStage: (label) => stages.push(label) } }),
-    undefined,
+  graph.withStage("surface", "SurfaceV4", () =>
+    graph.add("arbitrary label", {}, () => {}).make_side_effect()
   );
-  assert.equal(stages[0], "native-surface");
-  assert.notEqual(stages[1], "native-surface");
+  graph.withStage("present", "Display", () =>
+    graph.add("same arbitrary label", {}, () => {}).make_side_effect()
+  );
+  const compiled = graph.compile(),
+    executed = [];
+  compiled.execute(
+    new FrameGraphContext({
+      diagnostics: {
+        beginPass(id) {
+          executed.push(id);
+          return null;
+        },
+        endPass() {}
+      }
+    }),
+    undefined
+  );
+  const passes = compiled.diagnostics().passes;
+  assert.ok(Object.isFrozen(compiled.diagnostics()) && Object.isFrozen(passes));
+  assert.ok(passes.every((pass) => Object.isFrozen(pass) && Object.isFrozen(pass.dependencies)));
+  assert.deepEqual(
+    passes.map((pass) => pass.stage),
+    ["surface", "present"]
+  );
+  assert.deepEqual(
+    passes.map((pass) => pass.owner),
+    ["SurfaceV4", "Display"]
+  );
+  assert.deepEqual(
+    executed,
+    passes.map((pass) => pass.id)
+  );
 });
 
 test("execute touches only compiled references/events when cold resources or commands scale", () => {
@@ -30,7 +55,7 @@ test("execute touches only compiled references/events when cold resources or com
     [8, 0],
     [8, 4096],
     [256, 0],
-    [256, 4096],
+    [256, 4096]
   ]) {
     const graph = new FrameGraph("scaling"),
       hot = graph.import_resource("hot", { kind: "imported" }, {});
@@ -54,7 +79,7 @@ test("execute touches only compiled references/events when cold resources or com
         get() {
           lastReads++;
           return last;
-        },
+        }
       });
     }
     graph.getResourceEntry = () => {
@@ -66,7 +91,7 @@ test("execute touches only compiled references/events when cold resources or com
     const live = compiled.dump().passes.filter((p) => !p.culled);
     assert.equal(
       live.reduce((sum, p) => sum + p.resourceSlots.length, 0),
-      commands,
+      commands
     );
   }
 });
@@ -137,11 +162,11 @@ test("compiled lifetime events alias nonoverlap, retain overlap, and finish behi
           destroyed: false,
           destroy() {
             this.destroyed = true;
-          },
+          }
         };
         made.push(b);
         return b;
-      },
+      }
     };
   const allocator = new GPUBufferAllocator(device, ledger),
     graphics = { device, buffer_allocator_main: allocator, allocator_textures: { release() {} } };
@@ -169,7 +194,7 @@ test("compiled lifetime events alias nonoverlap, retain overlap, and finish behi
     device,
     graphics,
     resource_manager: manager,
-    encoder: { clearBuffer() {} },
+    encoder: { clearBuffer() {} }
   });
   graph.compile().execute(ctx, undefined);
   assert.equal(made.length, 2);
@@ -179,7 +204,7 @@ test("compiled lifetime events alias nonoverlap, retain overlap, and finish behi
   allocator.destroy();
   assert(
     made.every((b) => !b.destroyed),
-    "pending buffers survive owner destruction",
+    "pending buffers survive owner destruction"
   );
   done();
   await Promise.resolve();
@@ -211,13 +236,13 @@ test("throw and cleanup failure preserve original cause and do not poison the ne
     },
     finish() {
       finishes++;
-    },
+    }
   };
   const compiled = graph.compile(),
     ctx = new FrameGraphContext({ resource_manager: manager });
   assert.throws(
     () => compiled.execute(ctx, undefined),
-    (error) => error instanceof AggregateError && error.errors[0].message.includes("original producer error"),
+    (error) => error instanceof AggregateError && error.errors[0].message.includes("original producer error")
   );
   fail = false;
   compiled.execute(ctx, undefined);
@@ -237,12 +262,12 @@ test("cached bindings refresh history roles; dead bindings never resolve; destro
     layout.slot("dead", initial, () => {
       deadResolves++;
       return {};
-    }),
+    })
   );
   const handle = graph.import_resource(
     "history",
     { kind: "imported" },
-    layout.slot("history", initial, (b) => b.buffer),
+    layout.slot("history", initial, (b) => b.buffer)
   );
   const p = graph.add("read", {}, (_, r) => seen.push(r.get(handle)));
   p.read(handle);
@@ -258,11 +283,11 @@ test("cached bindings refresh history roles; dead bindings never resolve; destro
   assert.equal(
     deadResolves,
     1,
-    "binding layout evaluates the initial shape once; execute never resolves a dead import",
+    "binding layout evaluates the initial shape once; execute never resolves a dead import"
   );
   assert.throws(
     () => compiled.execute(new FrameGraphContext({ device: {} }), { buffer: first }),
-    /device changed/,
+    /device changed/
   );
   compiled.destroy();
   assert.throws(() => compiled.execute(new FrameGraphContext(), {}), /destroyed/);
@@ -276,12 +301,12 @@ test("equal binding names in different layouts retain separate owners and resour
   const first = graph.import_resource(
     "left",
     { kind: "imported" },
-    a.slot("buffer", initial, (x) => x.left),
+    a.slot("buffer", initial, (x) => x.left)
   );
   const second = graph.import_resource(
     "right",
     { kind: "imported" },
-    b.slot("buffer", initial, (x) => x.right),
+    b.slot("buffer", initial, (x) => x.right)
   );
   const p = graph.add("consume both", {}, (_, r) => assert.notEqual(r.get(first), r.get(second)));
   p.read(first);

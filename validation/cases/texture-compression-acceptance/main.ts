@@ -1,3 +1,4 @@
+import { captureRendererFrames, VALIDATION_DEVTOOLS_BUDGET } from "../../src/devtools-capture.ts";
 import {
   Renderer,
   Scene,
@@ -17,7 +18,6 @@ import { parseGltfMaterial } from "../../../OEngine/src/loaders/gltf/gltfMateria
 import { textureFromGltf } from "../../../OEngine/src/loaders/gltf/gltfTextures.ts";
 import { validationImageKernels } from "../../harness/image-kernels.ts";
 import { materialTextureLeaves } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
-import { summarizeGpuTimingCost } from "../../../OEngine/src/debug/GpuTimingCost.ts";
 import { decodeFloat16 } from "../../../OEngine/src/core/Float16.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
 import type { TextureResidencyEvidence } from "../../../OEngine/src/gpu/TextureResidency.ts";
@@ -205,74 +205,27 @@ async function inspect() {
   return { width: prepared.width, height: prepared.height, visible, nonzero, hdrSum: sum };
 }
 async function costs() {
-  const profiler = renderer!.profiler;
-  profiler.configure({ enabled: false, gpuTimingMode: "production" });
-  renderer!.perf_gpu_counters_enabled = false;
-  for (let i = 0; i < 30; i++) await tick();
-  const normal = [];
-  for (let i = 0; i < 120; i++) normal.push(await tick());
-  profiler.setMode("record");
-  profiler.configure({
-    enabled: true,
-    warmupFrames: 0,
-    gpuTimingMode: "full",
-    gpuSampleInterval: 1,
-    gpuCounterSampleInterval: 1,
-    historyCapacity: 512
-  });
-  renderer!.perf_gpu_counters_enabled = true;
-  for (let i = 0; i < 30; i++) await tick();
-  profiler.configure({ gpuTimingMode: "full" });
-  const first = renderer!.frame_count;
-  const full = [];
-  for (let i = 0; i < 120; i++) full.push(await tick());
-  for (let attempt = 0; attempt < 100; attempt++) {
-    if (
-      profiler.history.filter(
-        (p) => p.frameIndex >= first && p.frameIndex < first + 120 && p.gpu.sampled && !p.gpu.pending
-      ).length === 120
-    )
-      break;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  const profiles = profiler.history.filter((p) => p.frameIndex >= first && p.frameIndex < first + 120);
-  check(
-    profiles.length === 120 &&
-      profiles.every(
-        (p) =>
-          p.gpu.sampled &&
-          !p.gpu.pending &&
-          p.gpu.mode === "full" &&
-          !p.counters["gpu.timing.truncated"] &&
-          p.submits.count === 1
-      ),
-    "Incomplete full GPU timing or extra frame submit"
-  );
-  const measured = profiles.map((p) => summarizeGpuTimingCost(p.gpu.segments));
-  const stages = Object.keys(measured[0]!.stageMs);
-  check(
-    measured.every((p) => p.commandSpanMs !== null && p.surfacePassSumMs !== null),
-    "No GPU frame/Surface cost"
-  );
+  renderer!.devtools.setMode("off");
+  for(let i=0;i<30;i++){await tick();}
+  const normal=[];
+  for(let i=0;i<120;i++){normal.push(await tick());}
+  const measured=await captureRendererFrames(renderer!,{frames:120,warmup:30,tick,vsmHeaders:true});
+  const profiles=measured.capture.frames,full=measured.hostSamples;
+  check(profiles.every(frame=>frame.outcome==="submitted"&&frame.context.submissionSerial!==null),"Incomplete submitted frame identity");
+  check(new Set(profiles.map(frame=>frame.context.submissionSerial)).size===120,"Submission identities reused");
+  const measuredScopes=measured.scopeSummaries;
+  check(measuredScopes.every(scope=>scope.scopeSumMs!==null&&scope.stageScopeSumMs.surface!==undefined),"No native scope/Surface evidence");
+  const stages=Object.keys(measuredScopes[0]!.stageScopeSumMs);
   return {
-    normalCpuMs: distribution(normal.map((p) => p.cpuMs)),
-    profilingCpuMs: distribution(full.map((p) => p.cpuMs)),
-    completionWaitMs: distribution(normal.map((p) => p.completionWaitMs)),
-    gpuFrameMs: distribution(measured.map((p) => p.commandSpanMs!)),
-    surfaceMs: distribution(measured.map((p) => p.surfacePassSumMs!)),
-    stagesMs: Object.fromEntries(
-      stages.map((label) => [label, distribution(measured.map((p) => p.stageMs[label]!))])
-    ),
-    normalSamples: normal,
-    profilingSamples: full,
-    gpuSamples: measured,
-    gpuCounters: profiles.map((p) => p.gpuCounters),
-    frameSubmits: profiles.map((p) => p.submits.count),
-    output: await inspect()
+    normalCpuMs:distribution(normal.map(sample=>sample.cpuMs)),profilingCpuMs:distribution(full.map(sample=>sample.cpuMs)),
+    completionWaitMs:distribution(normal.map(sample=>sample.completionWaitMs)),
+    nativeScopeSumMs:distribution(measuredScopes.map(scope=>scope.scopeSumMs!)),surfaceScopeSumMs:distribution(measuredScopes.map(scope=>scope.stageScopeSumMs.surface!)),
+    stageScopeSumMs:Object.fromEntries(stages.map(stage=>[stage,distribution(measuredScopes.map(scope=>scope.stageScopeSumMs[stage]!))])),
+    normalSamples:normal,profilingSamples:full,capture:measured.capture,output:await inspect()
   };
 }
 async function initialize() {
-  renderer = new Renderer({ imageTextureKernels: await validationImageKernels(), autoExposure: false, fixedExposure: 1, requiredFeatures: ["timestamp-query"] });
+  renderer = new Renderer({ devtoolsBudget:VALIDATION_DEVTOOLS_BUDGET, imageTextureKernels: await validationImageKernels(), autoExposure: false, fixedExposure: 1, requiredFeatures: ["timestamp-query"] });
   await renderer.initialize({ context: canvas.getContext("webgpu")! });
   renderer.resize(1920, 1080);
   observeDeviceErrors();

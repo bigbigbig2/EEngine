@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import {
@@ -17,7 +18,7 @@ import { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { localLightWorkProduct, type LocalLightWorkProduct } from "../pipeline/FrameProducts.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
-import type { ResourceHandle } from "../../debug/profiling/ResourceAccounting.js";
+import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
@@ -578,7 +579,7 @@ export class LocalLightWorkGenerator {
       ],
     });
     const dispatch = (entry: string, groups: number, y = 1, indirect = false): void => {
-      const pass = encoder.beginComputePass({ label: `LocalLightWork/${entry}` });
+      const pass = beginNativeComputePass(encoder, 162, { label: `LocalLightWork/${entry}` });
       pass.setPipeline(this.pipelines.get(entry)!);
       pass.setBindGroup(0, indirect ? state.pairGroup! : group);
       if (indirect) {
@@ -591,7 +592,7 @@ export class LocalLightWorkGenerator {
     const scan = (start: number, end: number): void => {
       for (let index = start; index < end; index++) {
         const step = state.scans[index]!;
-        const pass = encoder.beginComputePass({ label: `LocalLightWork/${step.stage.entry}` });
+        const pass = beginNativeComputePass(encoder, 163, { label: `LocalLightWork/${step.stage.entry}` });
         pass.setPipeline(this.pipelines.get(step.stage.entry)!);
         pass.setBindGroup(0, step.group);
         pass.dispatchWorkgroups(step.stage.groups);

@@ -1,3 +1,4 @@
+import { RendererMetric } from "../devtools/RendererInstrumentation.js";
 /**
  * ViewContext：负责渲染管线编排、视图状态或渲染目标管理。
  */
@@ -154,7 +155,7 @@ export class GPUViewContext {
       this.gpu_previous_camera_state.copyCpu(this.camera);
     }
     this.update_uniforms(command);
-    this.graphics.profiler.addCounter("runtime.viewPrepareCount", 1);
+    command.diagnostics?.add(RendererMetric.ViewPrepareCount, 1);
   }
 
   finish_frame(command: ShadeGPUCommandContext, hzbFrameIndex = this.frame_index): void {

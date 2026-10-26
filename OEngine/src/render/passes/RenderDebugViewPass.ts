@@ -357,7 +357,7 @@ export class RenderDebugViewPass {
               storeOp: "store",
             },
           ],
-        });
+        }, 222);
         pass.draw(3, 1, 0, 0);
         pass.end();
       },

@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
 import {
   GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE,
@@ -7,7 +8,7 @@ import { SHADOW_BOUNDS_HEADER_BYTES, SHADOW_BOUNDS_STRIDE } from "../gpu/GpuShad
 import { shadowMeshletBoundsWgsl } from "../shaders/shadow_meshlet_bounds.js";
 import type { PreparedMeshletWorkCandidate } from "./MeshletWorkCandidate.js";
 import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../gpu/ResourceAccounting.js";
 
 const boundsPipelines = new WeakMap<GPUDevice, Map<boolean, ReturnType<typeof createBoundsPipelines>>>();
 function createBoundsPipelines(device: GPUDevice, product: boolean) {
@@ -204,13 +205,13 @@ export class ShadowMeshletBounds {
     }
     this.values.set(lightView, 0);
     command.writeBuffer(this.constants, 0, this.values.buffer, 0, 80);
-    const begin = command.beginComputePass({ label: "Shadow Geometry/prepare bounds" });
+    const begin = beginNativeComputePass(command, 127, { label: "Shadow Geometry/prepare bounds" });
     begin.setPipeline(this.begin.requirePrepared());
     begin.setBindGroup(0, this.group);
     begin.setBindGroup(1, dispatchGroup);
     begin.dispatchWorkgroups(1);
     begin.end();
-    const produce = command.beginComputePass({ label: "Shadow Geometry/meshlet bounds" });
+    const produce = beginNativeComputePass(command, 128, { label: "Shadow Geometry/meshlet bounds" });
     produce.setPipeline(this.produce.requirePrepared());
     produce.setBindGroup(0, this.group);
     produce.dispatchWorkgroupsIndirect(this.dispatch, 0);

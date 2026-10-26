@@ -8,7 +8,6 @@ import { AppearanceProgramRegistry } from "../../.test-dist/gpu/AppearanceProgra
 installWebGpuConstants();
 
 const [
-  { FrameProfiler },
   { FrameCoordinator },
   { ResourceAccounting },
   { GpuRenderWorld },
@@ -29,9 +28,8 @@ const [
   { Scene },
   { SkinnedMesh },
 ] = await Promise.all([
-  import("../../.test-dist/debug/FrameProfiler.js"),
   import("../../.test-dist/render/FrameCoordinator.js"),
-  import("../../.test-dist/debug/profiling/ResourceAccounting.js"),
+  import("../../.test-dist/gpu/ResourceAccounting.js"),
   import("../../.test-dist/gpu/GpuRenderWorld.js"),
   import("../../.test-dist/gpu/GpuSceneAdapter.js"),
   import("../../.test-dist/gpu/TextureResidency.js"),
@@ -366,7 +364,7 @@ test("RenderWorld async Appearance pipeline failure aborts without publishing a 
 
 function installAppearanceDevice(graphics, failure) {
   graphics.frame_instances = { ready: failure ? Promise.reject(failure) : Promise.resolve() };
-  graphics.frame_vertices = { ready: Promise.resolve() };
+  graphics.frame_vertices = { preparePipelines: () => Promise.resolve() };
   graphics.current_hzb_recheck = { ready: Promise.resolve() };
   graphics.render_pipelines ??= {};
   graphics.render_pipelines.prepare = async () => ({});
@@ -814,38 +812,6 @@ test("Ordinary Scene shadow patch retries after abort and does not reclassify ma
   enabled.finish();
 });
 
-test("Frame evidence detects extra submit, stable-graph rebuild, IO, and feature-off resources", () => {
-  const profiler = new FrameProfiler({ enabled: true, now: () => 0 });
-  profiler.beginFrame(7);
-  profiler.recordSubmit("main");
-  profiler.recordSubmit("injected-private-submit");
-  profiler.recordGraphBuild();
-  profiler.recordGraphCompile();
-  profiler.recordGraphExecute();
-  profiler.recordGraphCacheMiss();
-  profiler.recordUpload("injected-upload", 64);
-  profiler.recordReadback("injected-readback", 32);
-  const profile = profiler.endFrame();
-  assert.notEqual(profile, undefined);
-
-  const accounting = new ResourceAccounting();
-  accounting.created({
-    kind: "texture",
-    category: "history",
-    owner: "disabled-feature",
-    bytes: 256,
-  });
-  const issues = stableFrameContractIssues(profile, accounting.snapshot());
-
-  assert.deepEqual(issues, [
-    "expected exactly one main submit",
-    "stable frame rebuilt or missed the graph cache",
-    "unexpected stable-frame upload",
-    "unexpected stable-frame readback",
-    "disabled feature retained resources",
-  ]);
-});
-
 function createPackedRegistryFixture() {
   const accounting = new ResourceAccounting();
   const buffers = [];
@@ -883,6 +849,7 @@ function createPackedRegistryFixture() {
   };
   const instanceHandle = {};
   const graphics = {
+    diagnosticExperiment: {},
     device: {
       limits: {
         maxBufferSize: 256 * 1024 * 1024,
@@ -913,6 +880,7 @@ function createPackedRegistryFixture() {
     resource_accounting: accounting,
     texture_residency: {
       async uploadTiled() {},
+      async uploadImages() {},
       stage(materials, command) {
         calls.stages.push("texture");
         command.onAborted.addOne(() => calls.stages.push("texture-abort"));
@@ -1170,27 +1138,6 @@ function translatedMatrix(x, y, z) {
   matrix[13] = y;
   matrix[14] = z;
   return matrix;
-}
-
-function stableFrameContractIssues(profile, resources) {
-  const issues = [];
-  if (profile.submits.count !== 1 || profile.submits.labels.main !== 1) {
-    issues.push("expected exactly one main submit");
-  }
-  if (
-    profile.graph.builds !== 0 ||
-    profile.graph.compiles !== 0 ||
-    profile.graph.cacheMisses !== 0 ||
-    profile.graph.cacheHits !== 1
-  ) {
-    issues.push("stable frame rebuilt or missed the graph cache");
-  }
-  if (profile.uploads.bytes !== 0) issues.push("unexpected stable-frame upload");
-  if (profile.readbacks.bytes !== 0) issues.push("unexpected stable-frame readback");
-  if (resources.owners["disabled-feature"] !== undefined) {
-    issues.push("disabled feature retained resources");
-  }
-  return issues;
 }
 
 class OneShotSignal {

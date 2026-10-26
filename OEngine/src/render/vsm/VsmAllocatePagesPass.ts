@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
@@ -249,7 +250,7 @@ export class VsmAllocatePagesPass {
         command.clearBuffer(owner.getBuffer("admissionStatistics")!);
         command.clearBuffer(owner.overflowCounters!, 0, 16);
         const wordGroups = Math.ceil(Math.ceil(owner.capabilities.virtualEntryCount / 32) / 64);
-        const pass = command.beginComputePass({ label: "VSM/complete demand and ordered residency" });
+        const pass = beginNativeComputePass(command, 198, { label: "VSM/complete demand and ordered residency" });
         const encode = (stage: Stage, misses: boolean, indirect = false) => {
           pass.setPipeline(this.pipelines.get(stage)!.requirePrepared());
           pass.setBindGroup(0, this.group(stage, owner, misses));

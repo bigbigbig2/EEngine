@@ -1,3 +1,4 @@
+import { beginNativeRenderPass } from "../devtools/NativeScopes.js";
 /**
  * MipmapGenerator：负责 GPU 资源、数据上传或 GPU 驱动渲染基础设施。
  */
@@ -351,7 +352,7 @@ export class MipmapGenerator {
     params: GPUBuffer,
     paramsOffset: number,
   ): void {
-    const pass = encoder.beginRenderPass({
+    const pass = beginNativeRenderPass(encoder, 111, {
       label: "",
       colorAttachments: [
         {

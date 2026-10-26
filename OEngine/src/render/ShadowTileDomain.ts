@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import {
   VSM_DIMENSIONS_WORD,
   VSM_SHADOW_DOMAIN_HEADER_BYTES,
@@ -9,7 +10,7 @@ import { SHADOW_TILE_BUILD_WGSL, SHADOW_TILE_DOMAIN_BYTES } from "../shaders/sha
 import { VSM_VIRTUAL_PAGES_PER_AXIS, VSM_PAGE_SIZE, VSM_BORDER } from "./vsm/VsmCapabilities.js";
 import type { VsmDirectionalFrameConstants } from "./vsm/VsmProjection.js";
 import { VSM_PAGE_WORK_WORDS, vsmEntriesPerClipLevel } from "./vsm/VsmPageState.js";
-import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle } from "../gpu/ResourceAccounting.js";
 
 const tilePipelines = new WeakMap<GPUDevice, PreparedComputePipeline>();
 function obtainTilePipeline(device: GPUDevice): PreparedComputePipeline {
@@ -120,7 +121,7 @@ export class ShadowTileDomain {
       });
       this.groups.set(allocation, group);
     }
-    const pass = command.beginComputePass({ label: "Shadow geometry/build tile domains" });
+    const pass = beginNativeComputePass(command, 129, { label: "Shadow geometry/build tile domains" });
     pass.setPipeline(this.pipeline.requirePrepared());
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(Math.ceil((allocation.size - 16) / (VSM_PAGE_WORK_WORDS * 4) / 64));

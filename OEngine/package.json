@@ -5,9 +5,7 @@
   "description": "A WebGPU renderer focused on GPU-driven visibility and modern real-time rendering",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./addons/inspector": "./src/addons/inspector/index.ts",
-    "./addons/inspector/style.css": "./src/addons/inspector/inspector.css"
+    ".": "./src/index.ts"
   },
   "scripts": {
     "build": "tsc --noEmit && vite build && tsc -p tsconfig.build.json",
@@ -35,9 +33,7 @@
     "vite": "^6.3.5"
   },
   "dependencies": {
-    "@tweakpane/core": "^2.0.5",
     "gl-matrix": "3.4.4",
-    "meshoptimizer": "1.0.0",
-    "tweakpane": "^4.0.5"
+    "meshoptimizer": "1.0.0"
   }
 }
