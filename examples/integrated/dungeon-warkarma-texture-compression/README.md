@@ -1,6 +1,6 @@
 # Dungeon Warkarma: Texture Compression
 
-当前默认`assets/playground-cooked/`已接入修复后的`dungeon-fixed-high-r2`并重新组合playground；`assets/cooked/`是同一新版Dungeon本体。固定High产物明确未执行完整质量选优，不把成功加载视为画质或性能验收。
+当前默认`assets/playground-cooked/`组合完整离线 Dungeon 与 playground；`assets/cooked/`是同一份 Dungeon 本体。固定High产物明确未执行完整质量选优，不把成功加载视为画质或性能验收。
 
 独立复制 `bistro-texture-compression` 的页面、样式、太阳日历、控制项和场景加载代码，
 默认加载本目录 `assets/playground-cooked/` 中的组合场景，包含 Dungeon Warkarma
@@ -28,10 +28,15 @@ caster 深度或物体不接收阴影。颜色经过现有显示映射；调试�
 在 `examples` 目录运行：
 
 ```powershell
+npm run cook:dungeon
 yarn typecheck:dungeon
 yarn build:dungeon
 yarn demo:dungeon
 ```
+
+`cook:dungeon` 先以 fixed High / VT 配置生成并发布 Dungeon 本体，再离线生成、组合和发布 playground。
+它依赖已准备的原生几何 cooker、AVIF 工具、canonical resampler 和新鲜 `build:test` 输出。
+`cook:dungeon-base` 只生成本体，供 AO 示例复用；两个页面都直接读取发布的 cooked 包。
 
 页面：`http://localhost:5176/integrated/dungeon-warkarma-texture-compression/index.html`。
 独立构建输出到 `examples-static/integrated/dungeon-warkarma-texture-compression/`，只包含已发布场景引用的几何、图片/精确段、目录和收据，不包含源 GLB 或搜索中间文件。
@@ -62,7 +67,7 @@ $env:CXX = (Resolve-Path .local/toolchains/llvm-mingw-20261006-ucrt-x86_64/bin/c
 node OEngine/tools/build-native-cooker.mjs
 node OEngine/tools/build-image-resampler-native.mjs
 $env:EENGINE_IMAGE_QUALITY = "high"
-node OEngine/tools/cook-offline-scene.mjs examples/assets/three/rendering-lab/dungeon_warkarma.glb .local/models/dungeon-warkarma-cooked 1 --vt
+node OEngine/tools/cook-offline-scene.mjs examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb .local/models/dungeon-warkarma-cooked 1 --vt
 node OEngine/tools/verify-offline-scene.mjs .local/models/dungeon-warkarma-cooked
 node OEngine/tools/extreme-web-asset/scene-package.mjs .local/models/dungeon-warkarma-cooked examples/integrated/dungeon-warkarma-texture-compression/assets/cooked
 node examples/integrated/dungeon-warkarma-texture-compression/build-playground.mjs

@@ -4,14 +4,14 @@ import { imageKernelsPlugin } from "../../shared/image-kernels-plugin";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
-import { bistroLocalModel } from "../../lib/bistro-local-model";
+import { dungeonLocalModel } from "../dungeon-warkarma-texture-compression/local-model";
 
 const examplesRoot = fileURLToPath(new URL("../../", import.meta.url));
 
 export default defineConfig({
   root: examplesRoot,
   worker: { format: "es", plugins: () => [imageWorkerAssets()] },
-  plugins: [imageWorkerAssets(), imageKernelsPlugin(examplesRoot), bistroLocalModel(examplesRoot)],
+  plugins: [imageWorkerAssets(), imageKernelsPlugin(examplesRoot), dungeonLocalModel(examplesRoot, ["cooked"])],
   server: {
     port: 5177,
     headers: {

@@ -12,7 +12,7 @@ const require = createRequire(resolve(root, "OEngine/package.json"));
 const { mat4, vec3 } = require("gl-matrix");
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
-const sourceBytes = await readFile(resolve(root, "examples/assets/three/rendering-lab/dungeon_warkarma.glb"));
+const sourceBytes = await readFile(resolve(demo, "assets/dungeon_warkarma.glb"));
 const source = JSON.parse(sourceBytes.subarray(20, 20 + sourceBytes.readUInt32LE(12)));
 const min = [Infinity, Infinity, Infinity],
   max = [-Infinity, -Infinity, -Infinity];

@@ -14,6 +14,8 @@
     "typecheck:bistro": "tsc --noEmit -p integrated/bistro-texture-compression/tsconfig.json",
     "build:bistro": "vite build --config integrated/bistro-texture-compression/vite.config.ts",
     "demo:dungeon": "vite --config integrated/dungeon-warkarma-texture-compression/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/dungeon-warkarma-texture-compression/index.html",
+    "cook:dungeon-base": "node ../OEngine/tools/cook-offline-scene.mjs integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb ../.local/extreme-web-asset/ao-dungeon-high 4 --vt --fixed && node ../OEngine/tools/extreme-web-asset/scene-package.mjs ../.local/extreme-web-asset/ao-dungeon-high integrated/dungeon-warkarma-texture-compression/assets/cooked",
+    "cook:dungeon": "npm run cook:dungeon-base && node integrated/dungeon-warkarma-texture-compression/build-playground.mjs",
     "typecheck:dungeon": "tsc --noEmit -p integrated/dungeon-warkarma-texture-compression/tsconfig.json",
     "build:dungeon": "vite build --config integrated/dungeon-warkarma-texture-compression/vite.config.ts",
     "demo:scgi": "vite --config integrated/surface-cache-gi-lab/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/surface-cache-gi-lab/index.html",
@@ -29,6 +31,7 @@
     "typecheck:sky": "tsc --noEmit -p modules/sky-atmosphere/tsconfig.json",
     "build:sky": "vite build --config modules/sky-atmosphere/vite.config.ts",
     "demo:ao": "vite --config integrated/xegtao-lab/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/xegtao-lab/",
+    "cook:ao": "npm run cook:dungeon-base",
     "typecheck:ao": "tsc --noEmit -p integrated/xegtao-lab/tsconfig.json",
     "build:ao": "vite build --config integrated/xegtao-lab/vite.config.ts",
     "test:ao": "node ../validation/labs/xegtao-lab/chrome.mjs"

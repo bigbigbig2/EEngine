@@ -2,6 +2,7 @@ import { OrbitControls, PerspectiveCamera, Renderer, Scene, RenderDebugView } fr
 import { getRenderDebugViewStatus } from "../../../OEngine/src/debug/RenderDebugView.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { loadCookedScene } from "../../lib/cooked-scene";
+import { dungeonResourceBudget } from "../dungeon-warkarma-texture-compression/resource-budget";
 
 const element = <T extends HTMLElement>(id: string): T => {
   const value = document.getElementById(id);
@@ -35,12 +36,21 @@ let releasePromise: Promise<void> | undefined;
 let settingsFrame = 0;
 
 function resetCamera(): void {
-  // Cooked Bistro dOORS_2 centre: (-1.273, 2.651, -1.518).
-  camera.transform.position.set(3, 2.5, -7);
-  orbit.target.set(-1.273, 2.1, -1.518);
+  if (!cooked) return;
+  const { center: c, radius: r } = cooked.framing;
+  const halfFov = Math.atan(Math.tan(camera.fov_degrees * Math.PI / 360) * Math.min(1, camera.aspect));
+  const distance = r / Math.sin(halfFov) * 1.12;
+  camera.near = Math.max(0.01, r / 5000);
+  camera.far = r * 20;
+  orbit.minDistance = r / 1000;
+  orbit.maxDistance = r * 15;
+  camera.transform.position.set(c[0] + distance * 0.6, c[1] + distance * 0.5,
+    c[2] + distance * Math.sqrt(0.39));
+  orbit.target.set(c[0], c[1], c[2]);
   camera.transform.lookAt(orbit.target);
   orbit.reset();
   camera.update();
+  renderer?.invalidateTemporalHistory();
 }
 
 function resize(): void {
@@ -84,7 +94,9 @@ function applySettings(): void {
 function report() {
   return {
     ready, disposed, failure,
-    source: "BistroExterior_static_fixed_occlusion / bistro-fixed-high-r2",
+    source: "dungeon_warkarma.glb / offline cooked",
+    sceneSource: cooked?.manifest.source ?? null,
+    cook: cooked?.manifest.evidence ?? null,
     frame: renderer?.frame_count ?? 0,
     settingsFrame,
     view: select("view").value,
@@ -152,7 +164,7 @@ function frame(time: number): void {
     if (renderer.profiler.diagnostics.deviceLostCount > 0) throw new Error("WebGPU device lost");
     if (!ready && renderer.sceneRefinementEvidence(scene)?.phase === "view-settled") {
       ready = true;
-      element("phase").textContent = "就绪 · 完整 Bistro / 门口视角";
+      element("phase").textContent = "就绪 · 完整 Dungeon 场景";
     }
     raf = requestAnimationFrame(frame);
   } catch (error) { fail(error); }
@@ -169,7 +181,7 @@ async function start(): Promise<void> {
     enableVsm: false,
     enablePhysicalEnvironment: true,
     autoExposure: false,
-    fixedExposure: 16,
+    fixedExposure: 5,
     renderScale: 1,
     ambientOcclusion: { enabled: true, quality: "high", denoisePasses: 1 },
     screenSpaceReflections: { enabled: false },
@@ -184,13 +196,14 @@ async function start(): Promise<void> {
   renderer.temporal_jitter_enabled = false;
   renderer.bloom_enabled = false;
   renderer.profiler.configure({ enabled: false });
-  resetCamera();
   resize();
   applySettings();
-  loading = loadCookedScene(renderer, scene, new URL("/assets/local-bistro/cooked/", location.href).href,
-    abort.signal, (message) => { element("phase").textContent = message; });
+  loading = loadCookedScene(renderer, scene, new URL("/integrated/dungeon-warkarma-texture-compression/assets/cooked/", location.href).href,
+    abort.signal, (message) => { element("phase").textContent = message; },
+    dungeonResourceBudget(null).geometryCapacityBytes);
   cooked = await loading;
   if (disposed) return;
+  resetCamera();
   lastTime = performance.now();
   raf = requestAnimationFrame(frame);
 }

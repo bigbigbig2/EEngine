@@ -16,6 +16,8 @@ verifies:
     - OEngine/src/shaders/render_debug_view.ts
     - examples/integrated/xegtao-lab
     - examples/lib/cooked-scene.ts
+    - examples/package.json
+    - examples/integrated/dungeon-warkarma-texture-compression/local-model.ts
     - validation/labs/xegtao-lab/chrome.mjs
     - validation/labs/xegtao-lab/temporal-study.mjs
     - validation/labs/xegtao-lab/temporal-study-browser.mjs
@@ -37,6 +39,23 @@ npm run demo:ao
 npm run typecheck:ao
 npm run test:ao
 ```
+
+2026-10-26 本地示例按用户要求由缺失资源的 Bistro 切换为完整 Dungeon Warkarma，
+先离线 cook，再读取 Dungeon `assets/cooked/`，不使用运行时 WebCook。
+`npm run cook:ao` 复用现有离线 cooker 的 fixed High / VT profile 与原子 publisher；
+源 GLB SHA-256 为 `cac0fc8c16d107e7ac4e69efde89c2cb6ef4bc66c34456a4dd0923218e5aafb1`，
+保留 72,137 三角形、798 实例、25 材质/纹理产品。固定 profile 保留未执行完整画质搜索的事实。
+缺失的原生 AVIF 工具以既有 source manifest 的固定 revision 重建，保持 libavif 1.3.0 / libaom 3.12.0、
+NASM 2.16.03 与原编码参数，仅将不可用的 MSVC 构建宿主适配为 LLVM MinGW/Ninja；
+本地 recipe、revision、命令与二进制哈希记在 `.local/extreme-web-asset/native-build.json`。
+canonical resampler 与几何 cooker 使用仓库既有构建脚本重建。
+publisher 完整核验 828 个依赖文件/15,071,025 字节；生成目录的 geometry-only 核验通过。
+旧 `verify-offline-scene.mjs` 全包核验仍假定必须存在 search report，在 fixed 包的
+`entry.searchReport` 处失败；本轮采用 publisher 已有 fixed 分支核验真实 receipt、命令及全部 payload，
+不将旧 verifier 记作通过。AO 类型检查与独立构建通过。
+真实 Chrome / NVIDIA Turing 定向检查通过：完整场景进入 view-settled，AO 有实际遮蔽、
+关闭 AO 为全白、完整画面非恒定、无页面/HTTP 错误，释放正常；网络未请求原始 GLB，未启动 WebCook。
+本地原始截图、请求与结果保存在 `.local/validation/ao-dungeon-offline/`，不替代下文历史 Bistro 结果或正式性能资格。
 
 `test:ao` 自动启动独立 Vite 与安装的 Chrome；也可使用
 `node validation/labs/xegtao-lab/chrome.mjs --url http://127.0.0.1:5177/integrated/xegtao-lab/`。

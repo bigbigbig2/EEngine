@@ -8,7 +8,10 @@ import { scenePackageFiles } from "../../../OEngine/tools/extreme-web-asset/scen
 const assetRoute = "/integrated/dungeon-warkarma-texture-compression/assets/";
 
 /** The dungeon owns its assets in both development and static builds. */
-export function dungeonLocalModel(examplesRoot: string): Plugin {
+export function dungeonLocalModel(
+  examplesRoot: string,
+  packages: readonly string[] = ["cooked", "playground-cooked"],
+): Plugin {
   const root = resolve(examplesRoot, "integrated/dungeon-warkarma-texture-compression/assets");
   // SCGI-10 validation may point at a generated cooked package under .local.
   // Keep that package outside the repository and mount it read-only only for
@@ -82,7 +85,7 @@ export function dungeonLocalModel(examplesRoot: string): Plugin {
       });
     },
     async generateBundle() {
-      for (const packageName of ["cooked", "playground-cooked"]) {
+      for (const packageName of packages) {
         const { files } = await scenePackageFiles(resolve(root, packageName));
         for (const [uri, record] of files) {
           this.emitFile({ type: "asset", fileName: assetRoute.slice(1) + packageName + "/" + uri,
