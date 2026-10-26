@@ -25,13 +25,13 @@ goal: >-
   historical measurements retain their original device and thermal-state identity.
 
 currentSlice:
-  id: devtools-source-review-and-design
-  title: DevTools source audit and authoritative system design
-  status: design-complete
+  id: devtools-stage0-1-foundation
+  title: DevTools baseline and unconnected core
+  status: complete
   goal: >-
-    Close the user's source-driven DevTools review with one system specification
-    and one execution plan. This is a design-only boundary; implementation stages
-    remain unstarted and require later user authorization. Previous XeGTAO work
+    Close the authorized Stage 0-1 baseline and unconnected diagnostics core.
+    Stop before Stage 2 production ownership cutover; detailed results and later
+    stages remain in the execution authority. Previous XeGTAO work
     retains its completed units and unresolved qualification in its own execution record.
 
 pausedModules:

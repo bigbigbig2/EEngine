@@ -11,6 +11,15 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "devtools-core",
+    file: "OEngine/tests/oracle/devtools-core-gpu.mjs",
+    url: "/OEngine/tests/oracle/devtools-core-gpu.mjs",
+    entry: "runDevToolsCoreGpu",
+    requiredFeatures: ["timestamp-query"],
+    timeoutMs: 60000,
+    description: "Canonical frame identity, actual GPU header/timestamps, saturated rings, capture drain and resource retirement.",
+  }),
+  Object.freeze({
     name: "image-data-decode",
     file: "OEngine/tests/oracle/image-data-decode-gpu.mjs",
     url: "/OEngine/tests/oracle/image-data-decode-gpu.mjs",

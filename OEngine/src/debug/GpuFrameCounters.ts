@@ -1,4 +1,4 @@
-import { GpuReadbackRing, type GpuReadbackRingStats, type GpuReadbackTicket } from "./GpuReadbackRing.js";
+import { GpuReadbackRing, type GpuReadbackRingStats, type GpuReadbackIssuance, type GpuReadbackTicket } from "./GpuReadbackRing.js";
 import type {
   ResourceAccounting,
   ResourceHandle as AccountingResourceHandle
@@ -520,9 +520,15 @@ export type GpuCounterValues = Record<GpuCounterFieldName, number>;
 
 export interface GpuFrameCounterBufferOptions {
   slotCount?: number;
-  onResult: (frameIndex: number, values: GpuCounterValues) => void;
-  onError?: (frameIndex: number, error: unknown) => void;
+  onResult: (frameIndex: number, values: GpuCounterValues, identity: GpuFrameCounterReadbackIdentity) => void;
+  onError?: (frameIndex: number, error: unknown, identity: GpuFrameCounterReadbackIdentity) => void;
   resourceAccounting?: ResourceAccounting;
+}
+
+export interface GpuFrameCounterReadbackIdentity {
+  readonly generation: number;
+  readonly sourceReceipt: object | undefined;
+  readonly issuance: GpuReadbackIssuance | undefined;
 }
 
 /** Owner of the fixed GPU counter ABI and its sampled readback ring. */
@@ -537,14 +543,14 @@ export class GpuFrameCounterBuffer {
     this.buffer = device.createBuffer({
       label: "FrameProfiler/GPU counters v1",
       size: GPU_COUNTER_BYTE_SIZE,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
     this.accountingHandle = options.resourceAccounting?.created({
       kind: "buffer",
       category: "profiler",
       owner: "FrameProfiler/GPU counters",
       bytes: GPU_COUNTER_BYTE_SIZE,
-      label: "FrameProfiler/GPU counters v1"
+      label: "FrameProfiler/GPU counters v1",
     });
     this.ring = new GpuReadbackRing(device, {
       byteLength: GPU_COUNTER_BYTE_SIZE,
@@ -553,10 +559,15 @@ export class GpuFrameCounterBuffer {
       resourceAccounting: options.resourceAccounting,
       resourceCategory: "readback",
       resourceOwner: "FrameProfiler/GPU counter readback",
-      onResult: ({ frameIndex, data }) => {
-        options.onResult(frameIndex, decodeGpuCounterValues(new Uint32Array(data)));
+      onResult: ({ frameIndex, data, generation, sourceReceipt, issuance }) => {
+        options.onResult(frameIndex, decodeGpuCounterValues(new Uint32Array(data)), {
+          generation,
+          sourceReceipt,
+          issuance,
+        });
       },
-      onError: ({ frameIndex, error }) => options.onError?.(frameIndex, error)
+      onError: ({ frameIndex, error, generation, sourceReceipt, issuance }) =>
+        options.onError?.(frameIndex, error, { generation, sourceReceipt, issuance }),
     });
   }
 
@@ -572,26 +583,31 @@ export class GpuFrameCounterBuffer {
     encoder: Pick<GPUCommandEncoder, "copyBufferToBuffer">,
     field: GpuCounterFieldName,
     source: GPUBuffer,
-    sourceOffset = 0
+    sourceOffset = 0,
   ): void {
     encoder.copyBufferToBuffer(
       source,
       sourceOffset,
       this.buffer,
       counterByteOffset(field),
-      Uint32Array.BYTES_PER_ELEMENT
+      Uint32Array.BYTES_PER_ELEMENT,
     );
   }
 
   encodeReadback(
     encoder: Pick<GPUCommandEncoder, "copyBufferToBuffer">,
-    frameIndex: number
+    frameIndex: number,
+    identity: {
+      readonly runId?: string;
+      readonly deviceEpoch?: number;
+      readonly sourceReceipt?: object;
+    } = {},
   ): GpuReadbackTicket | null {
-    return this.ring.encodeCopy(encoder, this.buffer, 0, frameIndex);
+    return this.ring.encodeCopy(encoder, this.buffer, 0, frameIndex, identity);
   }
 
-  markSubmitted(ticket: GpuReadbackTicket): void {
-    this.ring.markSubmitted(ticket);
+  markSubmitted(ticket: GpuReadbackTicket, issuance?: GpuReadbackIssuance): void {
+    this.ring.markSubmitted(ticket, issuance);
   }
 
   cancel(ticket: GpuReadbackTicket, error: unknown): void {

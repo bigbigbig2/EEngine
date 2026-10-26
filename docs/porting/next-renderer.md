@@ -2125,7 +2125,7 @@ Kooch当前All Rights Reserved不可直接移植；Quasar/NullGraph/Render-Tech-
 
 ## R08 — DevTools / Profiling：本地机制复用与工具参考
 
-2026-10-26，仅完成源码审评与目标设计，未实施、未提升 adoption/性能资格。
+2026-10-26，源码审评与目标设计后，已按授权完成Stage 0–1本地核心重构；尚未接生产、未提升外部adoption/性能资格。
 唯一设计与阶段责任见[System Spec](../next-design/EEngine-DevTools-System-Spec.md)和[Execution Plan](../next-execution/EEngine-DevTools-Execution-Plan.md)。
 
 | 来源 / 固定 revision / license | 已检查入口 | 计划本地映射、保留与排除 |
@@ -2145,4 +2145,7 @@ Kooch当前All Rights Reserved不可直接移植；Quasar/NullGraph/Render-Tech-
 普通G shader、正式VSM/streaming算法不为诊断降质或省步骤。
 
 没有完整外部算法port，故不把Reference称为Adopt/忠实移植；未来若直接引入代码，须再补具体函数、license notice和实际验证。
-本轮未运行新production GPU闭包；identity/query/ring/capture/资源生命周期与实景overhead验证归执行计划，不以来源阅读代替。
+Stage 1实际映射：本地基线`29ee355263d0cd92a2b9a7c454d60d359ea9b539`的`GpuReadbackRing`原位补full source receipt/issued serial与retired map清理，`GpuFrameCounters`传递完整identity且保持848B v30布局；`GPUFrameTiming/GPUTimer`原位补固定页prepare/native scope模式，保留resolve/map/BigInt duration与query上限。`devtools/GpuMetricReadback`和`GpuTimingRuntime`只适配这两套原有底层，不复制ring或timer。
+新`DevToolsRuntime/FrameStore/Capture`是本地集成，不是Tracy/Perfetto/ImGui算法移植；静态catalog、H+C列存与capture handles遵守唯一writer/store。
+实际GPU fixture `tests/oracle/devtools-core-gpu.mjs`验证完整source→u32/u64 header/timestamp→原ring→Store→Capture，包含满槽、无feature与真实device destruction/map reject；账本释放0B。27项定向检查通过，详细命令、hash与原失败保留于执行计划Stage 0–1。
+未运行新production Renderer闭包；production接线、controls/UI/trace与实景overhead仍归后续阶段，不以组件oracle或来源阅读代替。

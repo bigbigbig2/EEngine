@@ -4,6 +4,7 @@ state: current
 verifies:
   files:
     - OEngine/src/debug
+    - OEngine/src/devtools
     - OEngine/src/addons
     - OEngine/src/framegraph
     - OEngine/src/gpu/GraphicsContext.ts
@@ -19,7 +20,7 @@ verifies:
 # EEngine DevTools 系统规范
 
 审计基线：`2e7b9f047bff3ff3c5543b2a7ec4a2bc650cc93d`，2026-10-26。
-本文是**目标规范，不是已实现声明**。本轮只完成源码审评与设计。
+本文是**最终目标规范，不是全系统已实现声明**。Stage 0–1基础核心已落地且未接生产；逐阶段结果只读执行计划，不能由本文推定Hard Cutover已完成。
 唯一配套实施依据为[执行计划](../next-execution/EEngine-DevTools-Execution-Plan.md)。
 [原提案](../reviews/EEngine-DevTools-Final-Architecture-Design.md)保留为历史输入；冲突时以本次源码核对后的决策为准。
 `verifies.files` 表示本规范的源码依赖，不表示这些文件已经实现本规范。
@@ -148,8 +149,9 @@ mode 与 UI 可见性分离。打开 UI 不隐式开始 Capture；UI dispose 不
 Off 接受控制请求，Debug View 可以独立开启；如果视图改变渲染工作，必须记录这种测量条件。
 “Off 无 readback”严格指**无新增诊断 readback**；退出 Capture/Live 的 drain 和正式 feedback 分别列出。
 检验 settled Off 时应先等诊断 drain 完成；不得在 render loop 等待它。
-Off drain 结束后退休/释放 DevTools 独占的 query、staging、counter/reducer GPU 资源以及未保留的 Live 数据区。
-已冻结 capture 可在唯一 Store 的 CPU 保留区等候导出/release，必须仍显示其内存占用；生产绑定所需 counter sink、feedback 与资源账本不在释放范围内。
+Off drain 结束后退休/释放 DevTools 独占的 query、staging、counter/reducer GPU 资源，清除未保留的 Live 记录和动态引用。
+CPU Store使用单个H+C平坦列池：无Capture时释放整个池；有已保留Capture时池保留到release，允许空Live前缀继续占用，避免packing/copy和第二Store，必须如实计入reservedTypedArrayBytes。
+已冻结 capture 等候导出/release不产生新frame采集；生产绑定所需counter sink、feedback与资源账本不在释放范围内。GPU ring生命周期由composition接线负责，不能仅凭CPU mode字段认为已释放。
 
 ## 5. Frame Identity 与提交协议
 
@@ -557,6 +559,7 @@ type CaptureDocument = {
       groups: string[]; timestampScopes: number[];
       maxGpuIntervals: number; maxReadbackBytesPerSample: number;
       experimentId: string | null;
+      timestampEveryAttempts?: number; // 正整数；省略为1，独立于counter组采样
     }[];
     experiments: { id: string; shaderSignatures: string[];
       changedWork: string[]; diagnosticLayoutKey: string }[];

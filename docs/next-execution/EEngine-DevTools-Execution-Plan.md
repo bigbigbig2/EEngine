@@ -4,6 +4,7 @@ state: current
 verifies:
   files:
     - OEngine/src/debug
+    - OEngine/src/devtools
     - OEngine/src/addons
     - OEngine/src/framegraph
     - OEngine/src/gpu
@@ -21,9 +22,9 @@ verifies:
 
 唯一系统设计依据：[System Spec](../next-design/EEngine-DevTools-System-Spec.md)。
 审计基线：`2e7b9f047bff3ff3c5543b2a7ec4a2bc650cc93d`，2026-10-26。
-本轮只审查源码、研究来源和写文档，**未启动以下代码实施阶段**。
+设计审评已完成；用户随后授权实施 Stage 0–1，结果见第 6–7 节。**Stage 2–6 未开始，生产 ownership 尚未切换。**
 本计划不重复所有数据合同；身份、模式、采集状态、Store、Capture 与成本约束以 Spec 为准。
-阶段表是后续授权实施顺序，不是“已完成”状态声明。
+阶段表同时记录实施顺序与实际关闭边界；后续阶段不能从前置核心通过验证推定完成。
 
 ## 1. 执行策略与原子切换边界
 
@@ -34,8 +35,8 @@ Stage 3–6 是新系统的域能力/UI/分析补全，不允许旧系统为“�
 
 | Stage | 架构进展 | 依赖 | 当前状态 |
 |---|---|---|---|
-| 0 | 固定基线、调用闭包、切换与成本准备 | 本轮审计结论 | 审计完成；实施前基线测量未运行 |
-| 1 | 完整但未接生产的 identity/Store/timing/readback/capture 核心 | 0 | 未开始 |
+| 0 | 固定基线、调用闭包、切换与成本准备 | 本轮审计结论 | 已完成；真实小场景与 Dungeon 启动/旧采样基线保留 |
+| 1 | 完整但未接生产的 identity/Store/timing/readback/capture 核心 | 0 | 已完成；类型检查、27 项定向检查与真实 GPU oracle 通过 |
 | 2 | 原子切换所有直接生产/消费端，删除旧 profiler/history/Inspector | 1 | 未开始 |
 | 3 | Geometry/Visibility/Surface/Material/Lighting/VSM/效果工作指标 | 2 | 未开始 |
 | 4 | 资源、Geometry/VT streaming、启动 job 诊断闭合 | 2；复用 3 的指标语义 | 未开始 |
@@ -78,11 +79,11 @@ Stage 3–6 是新系统的域能力/UI/分析补全，不允许旧系统为“�
 | `ResourceAccounting.ts` / `GraphicsContext.ts` | 账本可保留；memory getter 多次扫描/组合；部分 raw create 未接入 | 修语义/覆盖，不声称真 VRAM；UI 不自己扫描 |
 | `RenderDebugView.ts` / lowering / debug pass | enum supported 与 null 产品不符 | 接真实 product 后才开放视图 |
 
-以上是源码审计，不是新系统运行验收。本轮没有运行 renderer/GPU benchmark，没有给这些缺陷估算未经测量的 ms 或收益。
+以上表格是设计时源码审计，不是新系统运行验收。后续 Stage 0–1 的实际基线与组件验证单独记于第 6–7 节；没有给这些缺陷估算未经测量的 ms 或收益。
 
 ## 3. Migration Matrix：核心、底层与公共入口
 
-路径前缀除特别标记外为 `OEngine/src/`。Target 是计划代码位置/责任，不表示文件已存在。
+路径前缀除特别标记外为 `OEngine/src/`。Target 是最终代码位置/责任，已落地范围以阶段记录为准，不能据该列推定生产已切换。
 
 | Current / class 或模块 | Action | Target / 新责任 | 原因 / 依赖与删除时点 |
 |---|---|---|---|
@@ -241,9 +242,25 @@ Stage 2 同批只改依赖位置/必要签名，Stage 4 才集中修账本语义
 **Migration**：明确旧 reader 需要的最小新 query/capture 能力，作为 Stage 1 闭包范围；不用临时 LegacyAdapter 保持工具接口。
 
 **Validation**：源码扫描、资源/工作成本计算、当前最小实际场景是否能启动、固定视角/配置是否可复用。
-本轮尚未运行这些实施前 runtime baseline，不能把此前任意 GPU 测量改名为 DevTools baseline。
+实际 baseline 结果见下，不把此前其他模块测量改名为 DevTools baseline。
 
 **Exit Criteria**：所有活跃 writer/reader/package 入口列明；容量可协商；原缺陷/原失败保留，测量条件可复现；不要求旧 profiler 自证数据正确。
+
+### Stage 0 实施结果（2026-10-26，完成）
+
+- 开工 HEAD `29ee355263d0cd92a2b9a7c454d60d359ea9b539`；重新扫描 src、examples、validation、tools，37 个源码/宿主/工具命中文件保存在 `.local/devtools-stage01/consumers.txt`，第 3–5 节仍是 Stage 2 全闭包清单；命中不是 37 个独立 owner。
+- baseline 使用本 checkout 的 Vite、Chrome `155.0.8059.86` headless、1920×1080、DPR1；本地 NVIDIA GTX 1650 Ti 4GB / driver `581.42`。初始读到温度82°C/P0，不满足正式稳定性能条件，不据此声称 overhead 或性能改善。
+- 小场景 `/modules/hello-hdr-gltf/` 成功显示，无 page error；首个完成帧标记约9573ms、textures-ready约4803ms、material-pipelines-ready约8696ms、首帧编码约11.26ms。它们是启动/host 观测，不是 GPU execution time。
+- Dungeon `/integrated/dungeon-warkarma-texture-compression/?performanceCapture=1` 采用 demo 默认固定视图/真实离线产品。corrected baseline 等待 `report().renderState.frame > 3` 且 `report().load.refinement.phase === "view-settled"` 后收集24个旧 profiler 样本，约15.0s结束；firstUseful约8550ms、fullQuality约10318ms。33个 executable graph nodes，84–85个旧 intervals 中实际 native pass scopes 为69–70，其余包括 marker；旧标签、frameIndex归属和counter能力不作为正确性依据。
+- 原脚本误读 `report().frame`，场景已运行却等满240s；原失败保存在 `.local/devtools-stage01/baseline.json`，修正脚本/结果为 `baseline-retry.mjs` / `baseline-retry.json`。两次结果和截图均保留，不把脚本错误改写成引擎超时。
+- 当前样本 query readback 为1344B（84×16），counter采样帧为2208B（85×16+848）；记录原模式 full、CPU scopes、counter interval4与原 features，不能把混合粒度误称全是 native scope。
+
+**容量与 Cost Card（显式示例，不是 runtime 默认值）**：`H=120,C=32,S=128,M=256,J=16,observations=16,topologies=8,configurations=16,directoryBytes=1MiB,B=64MiB`。
+实际 `storeAllocationBytes()` 计算44,930,368B保守payload预算，平坦 typed arrays 为3,373,184B；JS对象头、GC/allocator和字符串编码临时内存不可冒称精确heap上界。
+128 intervals仅覆盖本次69–70 native scopes配置，不承诺其他route/window/profile也够；每device三个query slots按 `3×S×32` 为12,288B resolve/staging，QuerySet底层内存 unknown。
+若读取完整旧848B内部header，三个staging为2544B；不因此将所有ABI字段标为supported。
+新核心不新增shader、ALU、sample、atomic/barrier、dispatch或submit；选中GPU计时每native scope增加2queries、16B resolve和16B readback，counter copy按固定payload计费。0/50/100%采样对应被选attempt的0/一半/全部请求，不声称浏览器时延线性；busy/drop时不扩容。
+baseline不是新机制break-even测量；Off/Live/Capture扰动与正式同条件P50/P95仍归Stage 2接线及Stage 6集成。
 
 ## 7. Stage 1 — 新核心闭包（尚不接生产）
 
@@ -274,6 +291,41 @@ Stage 2 同批只改依赖位置/必要签名，Stage 4 才集中修账本语义
 - 最小真实 GPU query/counter 输入→map→源 FrameKey；GPU 作业串行，不能以 fake GPU 证明 WebGPU 行为。
 
 **Exit Criteria**：新核心能处理完整事务与旧消费者所需最小数据，不只是通过类型检查；生产未切换或已开始连续 Stage 2，绝不双写诊断事实。
+
+### Stage 1 实施结果（2026-10-26，完成）
+
+| 源码 | 已落地责任 |
+|---|---|
+| `devtools/FrameIdentity.ts` | session/deviceEpoch/独立attemptSerial与slot generation；renderer index和issued serial是上下文，abort/retry不复用诊断身份 |
+| `devtools/MetricCatalog.ts` | 静态metric/scope描述、numeric索引、profile capability、组采样；timestampEveryAttempts可独立于counter采样 |
+| `devtools/FrameStore.ts` | 唯一可变typed列；H+C有界slots、u64/raw timestamp独立列、pending计数、sample serial/producer/issued校验；不公开可变Store |
+| `devtools/DevToolsRuntime.ts` | 唯一writer；Off惰性分配、事务/提交/晚到结果、只读按需snapshot、合并revision通知、版本化topology/config/job/observation、device更换/dispose |
+| `devtools/Capture.ts`、`CaptureSchema.ts`、`CaptureValidation.ts` | 准备/成功提交warmup/录制/异步drain/终态；只保留Store handles；固定schema1 JSON流式逐frame导出与严格冷解析 |
+| `devtools/GpuTimingRuntime.ts` | 使用现有GPUFrameTimingRing；native pass边界，无marker/regex；逻辑deadline后仍完成物理map/unmap |
+| `devtools/GpuMetricReadback.ts` | 使用现有GpuReadbackRing；固定u32/f32/u64 ABI解码，完整source receipt与issued身份，逐attempt累计readback预算 |
+| `debug/GpuReadbackRing.ts`、`GpuFrameCounters.ts` | 原ring单机制补完整receipt/issuance、exact ticket与generation、map/observer错误分离、retired清理；848B v30 ABI不重排 |
+| `framegraph/GPUFrameTiming.ts`、`GPUTimer.ts` | 同一分页query后端支持cold prepare固定页预算/native模式；满槽drop，已issued session不得abort释放，全部map settle才复用/销毁；保留旧调用端尚在使用的模式直到Stage 2 |
+| `src/index.ts`、`devtools/index.ts` | 导出新最小公开API和生命周期类型；没有导出可变FrameStore/CaptureSession，也没有LegacyAdapter |
+
+**所有权与边界**：RendererCore、FrameCoordinator、FrameGraph/queue production seam、Inspector、examples和validation消费端均未切换，新Runtime未被生产实例化/双写。底层query/readback是原位重构，不是第二套机制。
+ResourceAccounting仍在原物理账本owner，neutral relocation的全部imports已在第5.4节列出，实际移动和coupling删除在Stage 2一起完成，不预建重导出兼容层。
+queue issued token已提供类型/校验；本阶段oracle在真实submit返回后绑定，生产queue seam的serial生成、同步submit失败与submit后回调异常接线仍属Stage 2。
+
+**模式/内存实际合同**：Off不新建frame样本，不读frame clock；已申请结果可drain，未保留Live记录和动态引用清除。无Capture时Store释放；有Capture时同一H+C数值缓冲池保留到release，`capacities.reservedTypedArrayBytes`如实含空Live前缀，不做packing/copy或第二Store。
+Capture停录后Live可以继续，Capture只保存handles及不可变目录版本；prepare/warmup/record/drain各有有限deadline，runtime自有一个timer，停止渲染也能终态化。GPU资源关闭由调用方拥有的现有ring负责，Stage 2把模式变化与生产composition接起来；CPU逻辑超时不提前释放物理map槽。
+目录、job、observation、profile与导出byte预算显式有限，超限拒绝且回滚；调用方须将诊断容量失败转为诊断缺口，不能截断生产工作。未实现无限目录积累或自动轮换，后续接线按有界会话准备目录。
+snapshot/JSON/目录版本冻结是显式冷读取或低频登记成本；frame写入不构建不可变对象树。每attempt仍有少量handle/ticket对象，未声称Live零分配或零GC。`exportJsonChunks()`逐frame物化；`captureDocument()`是明确会物化整份JSON的冷便利API。
+Controls/experiments/reducers、TraceExport/Compare/UI与整 Renderer overhead 尚未交付，分别归Stage 3–6。
+
+**集中验证**：
+
+- `npm run build:test`：新鲜TypeScript测试产物构建通过；`npm run typecheck`通过。
+- `node --test tests/unit/devtools-runtime.test.mjs tests/unit/gpu-frame-timing.test.mjs tests/unit/gpu-timer.test.mjs`：27/27通过，其中13项新runtime语义测试；包含abort/retry、乱序/重复/slot复用、Off drain、capture/Live并行、空闲timer超时、device epoch、所有终态/u64、JSON损坏/引用/容量、CPU嵌套、通知异常与旧session迟到写入。
+- `node tools/gpu-oracle.mjs devtools-core --json`：真实硬件WebGPU通过。相同renderer index4、attempt1/2/3、issued1/2/3精确回读3/11/29；u64为`2^63+signature`，未经JS浮点截断。每frame2queries、0marker、16Bheader+16Btimestamp；fixture预备3slots×4intervals的buffer为384B。
+- query/counter各满槽drop1次，无扩容；保留Capture不被后续Live覆盖；secondary真实device不启用timestamp-query时unavailable且query分配0；销毁secondary device使pending map实际reject，旧epoch保持终态；retire/destroy后账本0B，validation/device错误为空。
+- 新鲜GPU结果 `.local/devtools-stage01/gpu-oracle-closed.json`，source SHA256 `d86f2e0048dc48d6004d90ae3f26a2cea73b51182cc0ff94a1c95ecb2f07ca78`，oracle SHA256 `3095ab61331e1f41ef949b38af674a6946a0d815b9a305eaeba52d1a0beb9b7b`。`.local`是本地忽略的原始证据，不是已提交可复现产物；命令、fixture与合同测试在源码中。
+
+**退出结论**：Stage 0–1关闭，停在Stage 2前。未运行新DevTools整Renderer接线、package UI build、画质/同条件P50/P95或正式性能资格；这些不是本阶段组件oracle的结论。
 
 ## 8. Stage 2 — 全闭包 Hard Cutover
 

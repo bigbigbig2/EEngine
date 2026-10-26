@@ -1,7 +1,7 @@
 import { GPUTimer, type GPUTimerResult, type GPUTimerTimestampWrites } from "./GPUTimer.js";
 import type { ResourceAccounting, ResourceHandle } from "../debug/profiling/ResourceAccounting.js";
 
-export type GPUFrameTimingMode = "production" | "coarse" | "stage" | "full";
+export type GPUFrameTimingMode = "production" | "coarse" | "stage" | "full" | "native";
 export interface GPUFrameTimingEvidence {
   readonly mode: GPUFrameTimingMode;
   readonly queries: number;
@@ -17,30 +17,69 @@ export interface GPUFrameTimingEvidence {
 export class GPUFrameTimingRing {
   private readonly slots: Array<{ timer: GPUTimer; busy: boolean; handle?: ResourceHandle }> = [];
   private destroyed = false;
+  private prepared = false;
   private dropped = 0;
   constructor(
     private readonly device: GPUDevice,
     private readonly capacity = 3,
     private readonly maxIntervals = 8192,
-    private readonly accounting?: ResourceAccounting,
+    private readonly accounting?: ResourceAccounting
   ) {
     if (!Number.isSafeInteger(capacity) || capacity < 1) {
       throw new RangeError("Invalid timer ring capacity");
     }
-    if (!Number.isSafeInteger(maxIntervals) || maxIntervals < 2) {
+    if (!Number.isSafeInteger(maxIntervals) || maxIntervals < 2 || maxIntervals > 65536) {
       throw new RangeError("Invalid query budget");
     }
+  }
+
+  /** Allocate every query/readback page before enabling a sampled frame. */
+  prepare(): void {
+    if (this.destroyed) {
+      throw new Error("Timer ring is destroyed");
+    }
+    if (this.prepared) {
+      return;
+    }
+    if (this.slots.length !== 0) {
+      throw new Error("Prepare timing pages before acquiring sessions");
+    }
+    this.prepared = true;
+    if (!this.device.features.has("timestamp-query")) {
+      return;
+    }
+    try {
+      for (let index = 0; index < this.capacity; index++) {
+        const slot = this.createSlot();
+        this.slots.push(slot);
+        slot.timer.reserveIntervals(this.maxIntervals);
+      }
+    } catch (error) {
+      this.destroy();
+      throw error;
+    }
+  }
+
+  get isPrepared(): boolean {
+    return this.prepared;
+  }
+  get timestampSupported(): boolean {
+    return this.device.features.has("timestamp-query");
+  }
+
+  private createSlot(): { timer: GPUTimer; busy: boolean; handle?: ResourceHandle } {
+    const slot = { timer: new GPUTimer(this.device, Math.min(1024, this.maxIntervals)), busy: false };
+    slot.timer.onAllocationChanged = () => this.updateAccounting(slot);
+    return slot;
   }
   acquire(mode: GPUFrameTimingMode): GPUFrameTimingSession | null {
     if (this.destroyed || mode === "production" || !this.device.features.has("timestamp-query")) {
       return null;
     }
     let slot = this.slots.find((entry) => !entry.busy);
-    if (slot === undefined && this.slots.length < this.capacity) {
-      slot = { timer: new GPUTimer(this.device, Math.min(1024, this.maxIntervals)), busy: false };
+    if (slot === undefined && !this.prepared && this.slots.length < this.capacity) {
+      slot = this.createSlot();
       this.slots.push(slot);
-      const allocated = slot;
-      slot.timer.onAllocationChanged = () => this.updateAccounting(allocated);
       this.updateAccounting(slot);
     }
     if (slot === undefined) {
@@ -76,7 +115,7 @@ export class GPUFrameTimingRing {
       resolveBytes: this.slots.reduce((sum, slot) => sum + slot.timer.allocatedBytes / 2, 0),
       readbackBytes: this.slots.reduce((sum, slot) => sum + slot.timer.allocatedBytes / 2, 0),
       queryStorageBytes: null,
-      queryCapacity: this.slots.reduce((sum, slot) => sum + slot.timer.queryCapacity, 0),
+      queryCapacity: this.slots.reduce((sum, slot) => sum + slot.timer.queryCapacity, 0)
     };
   }
   destroy(): void {
@@ -104,7 +143,7 @@ export class GPUFrameTimingRing {
       kind: "buffer",
       category: "profiler",
       owner: "GPUFrameTimingRing",
-      bytes: slot.timer.allocatedBytes,
+      bytes: slot.timer.allocatedBytes
     });
   }
   private destroySlot(slot: { timer: GPUTimer; handle?: ResourceHandle }): void {
@@ -132,20 +171,52 @@ export class GPUFrameTimingSession {
   private truncated = false;
   private sealed = false;
   private released = false;
+  private mappingStarted = false;
+  private issued = false;
   constructor(
     private readonly timer: GPUTimer,
     readonly mode: GPUFrameTimingMode,
     private readonly maxIntervals: number,
-    private readonly release: () => void,
+    private readonly release: () => void
   ) {}
+
+  get intervalBudget(): number {
+    return this.maxIntervals;
+  }
+
+  bindSourceReceipt(receipt: object): void {
+    if (this.released || this.sealed) {
+      throw new Error("Timing session is closed");
+    }
+    this.timer.bindSourceReceipt(receipt);
+  }
+
+  markIssued(deviceEpoch: number, submissionSerial: number): void {
+    if (!this.sealed || this.issued || this.released) {
+      throw new Error("Invalid timing issuance boundary");
+    }
+    this.timer.markIssued(deviceEpoch, submissionSerial);
+    this.issued = true;
+  }
   begin(encoder: GPUCommandEncoder): void {
+    if (this.released || this.sealed) {
+      throw new Error("Timing session is closed");
+    }
+    if (this.mode === "native") {
+      return;
+    }
     this.span = this.allocate("frame-span", "compute", "span");
     if (this.span) {
       this.marker(encoder, this.span, false);
     }
   }
   enterStage(encoder: GPUCommandEncoder, label: string): void {
-    if ((this.mode !== "stage" && this.mode !== "full") || label === this.stageLabel || this.sealed) {
+    if (
+      (this.mode !== "stage" && this.mode !== "full") ||
+      label === this.stageLabel ||
+      this.sealed ||
+      this.released
+    ) {
       return;
     }
     if (this.stage) {
@@ -162,13 +233,13 @@ export class GPUFrameTimingSession {
     }
   }
   writes(label: string | undefined, type: "compute" | "render"): GPUTimerTimestampWrites | undefined {
-    if (this.mode !== "full" || this.sealed) {
+    if ((this.mode !== "full" && this.mode !== "native") || this.sealed || this.released) {
       return undefined;
     }
     return this.allocate(label, type, "pass") ?? undefined;
   }
   resolve(encoder: GPUCommandEncoder): void {
-    if (this.sealed) {
+    if (this.sealed || this.released) {
       throw new Error("Timer session already resolved");
     }
     if (this.stage) {
@@ -181,7 +252,7 @@ export class GPUFrameTimingSession {
     this.timer.resolve(encoder);
   }
   evidence(): GPUFrameTimingEvidence {
-    const bytes = this.timer.readbackByteLength;
+    const bytes = this.scopes.length * 16;
     const pages = Math.ceil(this.scopes.length / Math.min(1024, this.maxIntervals));
     return {
       mode: this.mode,
@@ -190,13 +261,14 @@ export class GPUFrameTimingSession {
       resolveCommands: this.sealed ? pages : 0,
       copyCommands: this.sealed ? pages : 0,
       readbackBytes: bytes,
-      truncated: this.truncated,
+      truncated: this.truncated
     };
   }
   async download(): Promise<GPUTimerResult[]> {
-    if (!this.sealed || this.released) {
+    if (!this.sealed || this.released || this.mappingStarted) {
       throw new Error("Timer session is not readable");
     }
+    this.mappingStarted = true;
     try {
       await this.timer.download_results();
       return this.timer
@@ -208,6 +280,12 @@ export class GPUFrameTimingSession {
   }
   /** Encoder finish/submit failure may occur after resolve was encoded. */
   abort(): void {
+    if (this.mappingStarted) {
+      return;
+    }
+    if (this.issued) {
+      throw new Error("Submitted GPU timing must settle its readback before release");
+    }
     this.releaseOnce();
   }
   private releaseOnce(): void {
@@ -219,7 +297,7 @@ export class GPUFrameTimingSession {
   private allocate(
     label: string | undefined,
     type: "compute" | "render",
-    scope: "pass" | "stage" | "span",
+    scope: "pass" | "stage" | "span"
   ): GPUTimerTimestampWrites | null {
     if (this.scopes.length >= this.maxIntervals) {
       this.truncated = true;
@@ -234,8 +312,8 @@ export class GPUFrameTimingSession {
         label: "Profiler/timestamp marker",
         timestampWrites: {
           querySet: writes.querySet,
-          beginningOfPassWriteIndex: end ? writes.endOfPassWriteIndex : writes.beginningOfPassWriteIndex,
-        },
+          beginningOfPassWriteIndex: end ? writes.endOfPassWriteIndex : writes.beginningOfPassWriteIndex
+        }
       })
       .end();
     this.markerPasses++;

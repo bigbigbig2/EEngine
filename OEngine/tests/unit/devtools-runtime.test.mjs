@@ -1,0 +1,542 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  DevToolsRuntime,
+  MetricCatalog,
+  SAMPLE_STATUSES,
+  parseCaptureJson
+} from "../../.test-dist/devtools/index.js";
+
+const baseMetrics = [
+  { id: "cpu.encode", scalar: "f64", origin: "cpu", group: "cpu" },
+  { id: "gpu.work", scalar: "u32", origin: "gpu", group: "gpu" }
+];
+const descriptor = (metric) => ({
+  semanticVersion: 1,
+  unit: "count",
+  owner: "fixture",
+  coverage: "fixture input",
+  aggregation: "last",
+  definition: "Independent diagnostic lifecycle fixture",
+  source: "devtools-runtime fixture",
+  ...metric
+});
+const budget = {
+  liveFrames: 2,
+  captureFrames: 3,
+  spansPerFrame: 8,
+  metricsPerFrame: 16,
+  maxJobs: 4,
+  maxObservations: 4,
+  maxTopologyVersions: 4,
+  maxConfigurationVersions: 4,
+  maxDirectoryBytes: 128 * 1024,
+  maxBytes: 2 * 1024 * 1024
+};
+const limits = {
+  maxFrames: 3,
+  maxBytes: 512 * 1024,
+  maxSpansPerFrame: 8,
+  maxMetricSamplesPerFrame: 16,
+  maxJobs: 4,
+  maxTopologyVersions: 4,
+  prepareTimeoutMs: 100,
+  warmupTimeoutMs: 100,
+  maxRecordDurationMs: 200,
+  drainTimeoutMs: 30
+};
+const configuration = (revision = 1) => ({
+  revision,
+  outputRevision: revision,
+  outputWidth: 64,
+  outputHeight: 64,
+  internalWidth: 64,
+  internalHeight: 64,
+  cssWidth: null,
+  cssHeight: null,
+  pixelRatio: 1,
+  renderScale: 1,
+  admissionProfile: "latency",
+  temporalPolicy: "none",
+  debugViewId: "none",
+  values: [],
+  alteredWorkload: false,
+  alteredReasons: []
+});
+const context = (index = 4, revision = 1) => ({
+  rendererFrameIndex: index,
+  submissionSerial: null,
+  topologyId: null,
+  configRevision: revision,
+  outputRevision: revision,
+  temporalRevision: revision,
+  temporalFrameIndex: index
+});
+const parseLimits = {
+  maxBytes: 2 * 1024 * 1024,
+  maxFrames: 4,
+  maxMetrics: 32,
+  maxScopes: 8,
+  maxFrameSamples: 32,
+  maxAuxiliaryRecords: 8,
+  maxDirectoryVersions: 8
+};
+function fixture({ metrics = baseMetrics, selections, ...options } = {}) {
+  let now = 10;
+  const catalog = new MetricCatalog(metrics.map(descriptor), [
+    { id: 1, owner: "fixture", name: "CPU scope", domain: "cpu", role: "production" },
+    { id: 7, owner: "fixture", name: "GPU kernel", domain: "gpu", role: "production" }
+  ]);
+  const runtime = new DevToolsRuntime({
+    sessionId: "session",
+    budget,
+    catalog,
+    automaticDeadlines: false,
+    now: () => now,
+    ...options
+  });
+  const groups = [...new Set(metrics.map((metric) => metric.group))];
+  for (const mode of ["live", "capture"]) {
+    runtime.registerProfile(
+      {
+        id: mode,
+        mode,
+        groups,
+        timestampScopes: [7],
+        maxGpuIntervals: 8,
+        maxReadbackBytesPerSample: 32,
+        experimentId: null
+      },
+      selections ??
+        metrics.map((_, metric) => ({ metric, capability: "supported", everyAttempts: 1, reason: null }))
+    );
+  }
+  runtime.registerConfiguration(configuration());
+  runtime.selectProfile("live");
+  return {
+    runtime,
+    catalog,
+    advance(ms) {
+      now += ms;
+    },
+    setTime(value) {
+      now = value;
+    }
+  };
+}
+function submitted(runtime, frame, serial = frame.attemptSerial) {
+  const issue = runtime.issueSubmission(frame, serial);
+  runtime.endAttempt(frame, "submitted");
+  return issue;
+}
+function closeCpu(runtime, frame) {
+  runtime.recordMetric(frame, "cpu.encode", "available", 0);
+}
+function start(runtime, overrides = {}) {
+  runtime.startCapture({ profileId: "capture", limits, ...overrides });
+  runtime.capturePrepared();
+}
+function exported(runtime) {
+  return parseCaptureJson([...runtime.exportJsonChunks()].join(""), parseLimits);
+}
+
+test("settled Off creates no frame storage or clock reads, and safe attempts are never reused", () => {
+  let reads = 0;
+  const { runtime } = fixture({
+    now: () => {
+      reads++;
+      return 10;
+    }
+  });
+  reads = 0;
+  for (let index = 0; index < 100; index++) {
+    assert.equal(runtime.beginAttempt(context()), null);
+  }
+  assert.equal(reads, 0);
+  assert.equal(runtime.capacities.reservedTypedArrayBytes, 0);
+  runtime.setMode("live");
+  const frame = runtime.beginAttempt(context());
+  assert.equal(frame.attemptSerial, 101);
+  runtime.endAttempt(frame, "aborted");
+  runtime.setMode("off");
+  assert.equal(runtime.capacities.reservedTypedArrayBytes, 0);
+  runtime.dispose();
+});
+
+test("abort/retry, out-of-order completion, duplicate callbacks and slot reuse preserve source identity", () => {
+  const { runtime } = fixture();
+  runtime.setMode("live");
+  const aborted = runtime.beginAttempt(context());
+  const cancelled = runtime.requestMetric(aborted, "gpu.work");
+  runtime.endAttempt(aborted, "aborted");
+  const retry = runtime.beginAttempt(context());
+  assert.notEqual(aborted.attemptSerial, retry.attemptSerial);
+  assert.equal(
+    runtime.snapshot(aborted).context.rendererFrameIndex,
+    runtime.snapshot(retry).context.rendererFrameIndex
+  );
+  closeCpu(runtime, retry);
+  const ticket = runtime.requestMetric(retry, "gpu.work");
+  const issue = submitted(runtime, retry, 7);
+  const bound = runtime.bindTicket(ticket, issue);
+  assert.equal(runtime.completeMetric({ ...cancelled, issuedSerial: 7 }, "available", 99), false);
+  assert.equal(runtime.completeMetric({ ...bound, issuedSerial: 8 }, "available", 99), false);
+  assert.equal(runtime.completeMetric(bound, "available", 17), true);
+  assert.equal(runtime.completeMetric(bound, "available", 18), false);
+  const next = runtime.beginAttempt(context(5));
+  runtime.endAttempt(next, "aborted");
+  const reused = runtime.beginAttempt(context(6));
+  closeCpu(runtime, reused);
+  const newTicket = runtime.requestMetric(reused, "gpu.work");
+  const newIssue = submitted(runtime, reused, 9);
+  assert.equal(runtime.snapshot(retry), null);
+  assert.equal(runtime.completeMetric(bound, "available", 1000), false);
+  assert.equal(runtime.completeMetric(runtime.bindTicket(newTicket, newIssue), "available", 33), true);
+  assert.equal(runtime.snapshot(reused).metrics[1].value, 33);
+  runtime.dispose();
+});
+
+test("Off drains already issued samples without allocating another frame", () => {
+  const { runtime } = fixture();
+  runtime.setMode("live");
+  const frame = runtime.beginAttempt(context());
+  closeCpu(runtime, frame);
+  const ticket = runtime.requestMetric(frame, "gpu.work");
+  const issue = submitted(runtime, frame);
+  const bound = runtime.bindTicket(ticket, issue);
+  runtime.setMode("off");
+  assert.ok(runtime.capacities.reservedTypedArrayBytes > 0);
+  assert.equal(runtime.beginAttempt(context(5)), null);
+  assert.equal(runtime.completeMetric(bound, "available", 21), true);
+  assert.equal(runtime.capacities.reservedTypedArrayBytes, 0);
+  assert.equal(runtime.completeMetric(bound, "available", 22), false);
+  runtime.dispose();
+});
+
+test("capture warmup counts successful submits, stops at its bound and drains while Live continues", () => {
+  const { runtime, advance } = fixture();
+  runtime.setMode("live");
+  start(runtime, { limits: { ...limits, maxFrames: 1 }, warmupSuccessfulFrames: 1 });
+  assert.equal(runtime.captureState, "warmup");
+  const aborted = runtime.beginAttempt(context());
+  runtime.endAttempt(aborted, "aborted");
+  assert.equal(runtime.captureState, "warmup");
+  const warm = runtime.beginAttempt(context());
+  closeCpu(runtime, warm);
+  runtime.recordMetric(warm, "gpu.work", "not-sampled");
+  submitted(runtime, warm);
+  assert.equal(runtime.captureState, "recording");
+  const frame = runtime.beginAttempt(context(5));
+  closeCpu(runtime, frame);
+  const ticket = runtime.requestMetric(frame, "gpu.work");
+  const issue = submitted(runtime, frame, 20);
+  assert.equal(runtime.captureState, "draining");
+  for (let index = 0; index < 5; index++) {
+    const live = runtime.beginAttempt(context(6 + index));
+    runtime.endAttempt(live, "aborted");
+  }
+  advance(5);
+  assert.equal(runtime.completeMetric(runtime.bindTicket(ticket, issue), "available", 57), true);
+  assert.equal(runtime.captureState, "finalized");
+  const document = exported(runtime);
+  assert.equal(document.frames.length, 1);
+  assert.equal(document.capture.warmupSuccessfulFrames, 1);
+  assert.equal(document.frames[0].metrics[1].value, 57);
+  assert.equal(runtime.snapshot(frame).metrics[1].value, 57);
+  assert.throws(() => runtime.startCapture({ profileId: "capture", limits }), /Release/);
+  const frozen = [...runtime.exportJsonChunks()].join("");
+  runtime.setMode("live");
+  const later = runtime.beginAttempt(context(20));
+  runtime.endAttempt(later, "aborted");
+  assert.equal([...runtime.exportJsonChunks()].join(""), frozen);
+  const reserved = runtime.capacities.reservedTypedArrayBytes;
+  runtime.setMode("off");
+  assert.equal(runtime.capacities.reservedTypedArrayBytes, reserved);
+  assert.deepEqual(runtime.cursor().keys, [document.frames[0].key]);
+  assert.equal([...runtime.exportJsonChunks()].join(""), frozen);
+  runtime.releaseCapture();
+  assert.equal(runtime.capacities.reservedTypedArrayBytes, 0);
+  assert.equal(runtime.snapshot(frame), null);
+  assert.equal(runtime.completeMetric({ ...ticket, issuedSerial: issue.serial }, "available", 999), false);
+  runtime.dispose();
+});
+
+test("capture deadlines terminalize pending fields without accepting a late callback", () => {
+  const { runtime, advance } = fixture();
+  start(runtime);
+  const frame = runtime.beginAttempt(context());
+  closeCpu(runtime, frame);
+  const ticket = runtime.requestMetric(frame, "gpu.work");
+  const issue = submitted(runtime, frame, 4);
+  runtime.stopCapture();
+  advance(31);
+  assert.equal(runtime.completeMetric(runtime.bindTicket(ticket, issue), "available", 98), false);
+  assert.equal(runtime.captureState, "partial");
+  const document = exported(runtime);
+  assert.equal(document.frames[0].metrics[1].status, "dropped");
+  assert.equal(document.frames[0].metrics[1].value, null);
+  assert.ok(document.capture.reasons.includes("drain-timeout"));
+  runtime.dispose();
+});
+
+test("prepare, warmup, record duration and device replacement are bounded independent phases", () => {
+  for (const phase of ["preparing", "warmup", "recording"]) {
+    const { runtime, advance } = fixture();
+    runtime.startCapture({
+      profileId: "capture",
+      limits,
+      warmupSuccessfulFrames: phase === "warmup" ? 3 : 0
+    });
+    if (phase !== "preparing") {
+      runtime.capturePrepared();
+    }
+    advance(phase === "recording" ? 201 : 101);
+    runtime.poll();
+    assert.ok(["finalized", "partial"].includes(runtime.captureState));
+    runtime.dispose();
+  }
+  const { runtime } = fixture();
+  start(runtime);
+  const old = runtime.beginAttempt(context());
+  closeCpu(runtime, old);
+  const ticket = runtime.requestMetric(old, "gpu.work");
+  const issue = submitted(runtime, old);
+  const bound = runtime.bindTicket(ticket, issue);
+  runtime.replaceDevice();
+  assert.equal(runtime.completeMetric(bound, "available", 123), false);
+  assert.equal(exported(runtime).frames[0].metrics[1].status, "unavailable");
+  runtime.releaseCapture();
+  runtime.setMode("live");
+  const replacement = runtime.beginAttempt(context());
+  assert.equal(replacement.deviceEpoch, 1);
+  runtime.endAttempt(replacement, "aborted");
+  runtime.dispose();
+});
+
+test("all terminal statuses and u64 survive JSON; null/numeric and reference corruption is rejected", () => {
+  const terminal = SAMPLE_STATUSES.filter((status) => status !== "pending");
+  const metrics = terminal.map((status) => ({ id: status, scalar: "f64", origin: "cpu", group: "cpu" }));
+  metrics.push({ id: "wide", scalar: "u64", origin: "cpu", group: "cpu" });
+  const { runtime } = fixture({ metrics });
+  start(runtime, { limits: { ...limits, maxFrames: 1 } });
+  const frame = runtime.beginAttempt(context());
+  for (const status of terminal) {
+    runtime.recordMetric(
+      frame,
+      status,
+      status,
+      status === "available" ? 0 : null,
+      ["invalid", "dropped", "unavailable", "unknown"].includes(status) ? status : null
+    );
+  }
+  runtime.recordMetric(frame, "wide", "available", "18446744073709551615");
+  runtime.endAttempt(frame, "aborted");
+  const document = exported(runtime);
+  assert.deepEqual(
+    document.frames[0].metrics.slice(0, terminal.length).map((sample) => sample.status),
+    terminal
+  );
+  assert.equal(document.frames[0].metrics.at(-1).value, "18446744073709551615");
+  const corruptions = [
+    (copy) => {
+      copy.frames[0].metrics[0].value = null;
+    },
+    (copy) => {
+      copy.frames[0].metrics[1].value = 0;
+    },
+    (copy) => {
+      copy.frames[0].metrics.at(-1).value = "18446744073709551616";
+    },
+    (copy) => {
+      copy.frames[0].context.configRevision = 77;
+    },
+    (copy) => {
+      copy.frames.push(copy.frames[0]);
+      copy.capture.frameKeys.push(copy.capture.frameKeys[0]);
+    },
+    (copy) => {
+      copy.frames[0].metrics[0].source.key.attemptSerial = 999;
+    },
+    (copy) => {
+      delete copy.frames[0].cpuEndMs;
+    },
+    (copy) => {
+      copy.frames[0].metrics[0].status = "pending";
+      copy.frames[0].metrics[0].value = null;
+    }
+  ];
+  for (const corrupt of corruptions) {
+    const copy = structuredClone(document);
+    corrupt(copy);
+    assert.throws(() => parseCaptureJson(JSON.stringify(copy), parseLimits));
+  }
+  assert.throws(() => parseCaptureJson(JSON.stringify(document), { ...parseLimits, maxBytes: 12 }), /byte/);
+  runtime.dispose();
+});
+
+test("catalog capabilities and sampled groups never fabricate available zeroes", () => {
+  const { runtime } = fixture({
+    selections: [
+      { metric: 0, capability: "not-applicable", everyAttempts: 1, reason: null },
+      { metric: 1, capability: "unavailable", everyAttempts: 1, reason: "feature missing" }
+    ]
+  });
+  start(runtime, { limits: { ...limits, maxFrames: 1 } });
+  const frame = runtime.beginAttempt(context());
+  runtime.endAttempt(frame, "aborted");
+  const samples = exported(runtime).frames[0].metrics;
+  assert.deepEqual(
+    samples.map(({ status, value }) => [status, value]),
+    [
+      ["not-applicable", null],
+      ["unavailable", null]
+    ]
+  );
+  runtime.dispose();
+});
+
+test("CPU timing nesting and frame topology are explicit, with rejected writes publishing nothing", () => {
+  const { runtime, advance } = fixture();
+  runtime.registerTopology({
+    id: 1,
+    programKey: "real-program",
+    diagnosticLayoutKey: "none",
+    passes: [
+      {
+        id: 6,
+        logicalId: "real-pass",
+        stage: "surface",
+        owner: "fixture",
+        role: "production",
+        dependencies: []
+      }
+    ]
+  });
+  runtime.setMode("live");
+  const frame = runtime.beginAttempt({ ...context(), topologyId: 1 });
+  const outer = runtime.beginCpuScope(frame, 1);
+  advance(2);
+  const inner = runtime.beginCpuScope(frame, 1, outer.index, 6);
+  advance(3);
+  runtime.endCpuScope(inner);
+  advance(1);
+  runtime.endCpuScope(outer);
+  assert.equal(runtime.endCpuScope(outer), false);
+  const revision = runtime.revision;
+  assert.throws(() => runtime.recordMetric(frame, "cpu.encode", "available", null), /Invalid f64/);
+  assert.equal(runtime.revision, revision);
+  runtime.endAttempt(frame, "aborted");
+  const snapshot = runtime.snapshot(frame);
+  assert.deepEqual(
+    snapshot.timings.map((timing) => timing.durationMs),
+    [6, 3]
+  );
+  assert.equal(snapshot.timings[1].passId, 6);
+  runtime.dispose();
+});
+
+test("notifications carry a coalesced revision; consumer exceptions cannot roll back data", async () => {
+  const { runtime } = fixture();
+  let count = 0;
+  runtime.subscribe((revision) => {
+    assert.ok(revision > 0);
+    count++;
+  });
+  runtime.subscribe(() => {
+    throw new Error("UI failed");
+  });
+  runtime.setMode("live");
+  const frame = runtime.beginAttempt(context());
+  closeCpu(runtime, frame);
+  runtime.endAttempt(frame, "aborted");
+  await Promise.resolve();
+  assert.equal(count, 1);
+  assert.equal(runtime.observerErrors, 1);
+  assert.equal(runtime.snapshot(frame).metrics[0].value, 0);
+  runtime.dispose();
+});
+
+test("observations keep source semantics and immutable job versions remain exportable after Live updates", () => {
+  const { runtime } = fixture();
+  const job = {
+    id: 1,
+    parentJobId: null,
+    owner: "pipeline",
+    kind: "compile",
+    state: "queued",
+    queuedAtHostMs: 1,
+    startedAtHostMs: null,
+    endedAtHostMs: null,
+    reason: null,
+    sourceFrame: null,
+    metrics: []
+  };
+  runtime.recordJob(job);
+  runtime.updateJob({ ...job, state: "running", startedAtHostMs: 2 });
+  start(runtime, { limits: { ...limits, maxFrames: 1 } });
+  const frame = runtime.beginAttempt(context());
+  runtime.recordObservation(
+    {
+      id: 1,
+      kind: "resources",
+      sourceFrame: null,
+      sourceRevision: null,
+      observedAtHostMs: 10,
+      complete: false,
+      coverageGaps: ["driver memory unavailable"],
+      metrics: [],
+      resources: [
+        {
+          owner: "shader",
+          category: "pipeline",
+          kind: "pipeline",
+          liveCount: 1,
+          retiredCount: 0,
+          knownLogicalBytes: 0,
+          estimatedFootprintBytes: 0,
+          unknownSizeCount: 1
+        }
+      ]
+    },
+    frame
+  );
+  runtime.endAttempt(frame, "aborted");
+  const before = exported(runtime);
+  runtime.updateJob({ ...job, state: "succeeded", startedAtHostMs: 2, endedAtHostMs: 11 });
+  const after = exported(runtime);
+  assert.equal(before.jobs[0].state, "running");
+  assert.equal(after.jobs[0].state, "running");
+  assert.equal(after.observations[0].sourceFrame, null);
+  assert.deepEqual(after.frames[0].observationIds, [1]);
+  runtime.dispose();
+});
+
+test("capacity rejection is atomic and dispose terminalizes an issued pending sample", () => {
+  const { runtime } = fixture();
+  assert.throws(
+    () => runtime.startCapture({ profileId: "capture", limits: { ...limits, maxBytes: 100 } }),
+    /byte/
+  );
+  assert.equal(runtime.captureState, null);
+  start(runtime);
+  const frame = runtime.beginAttempt(context());
+  closeCpu(runtime, frame);
+  const ticket = runtime.requestMetric(frame, "gpu.work");
+  const issue = submitted(runtime, frame);
+  const bound = runtime.bindTicket(ticket, issue);
+  runtime.dispose();
+  assert.equal(runtime.completeMetric(bound, "available", 1), false);
+  assert.equal(exported(runtime).frames[0].metrics[1].status, "dropped");
+});
+
+test("an idle runtime finalizes capture through its deadline timer without a new frame", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { runtime, advance } = fixture({ automaticDeadlines: true });
+  runtime.startCapture({ profileId: "capture", limits });
+  assert.equal(runtime.captureState, "preparing");
+  advance(limits.prepareTimeoutMs);
+  t.mock.timers.tick(limits.prepareTimeoutMs);
+  assert.equal(runtime.captureState, "partial");
+  assert.deepEqual(exported(runtime).capture.reasons, ["prepare-timeout"]);
+  runtime.dispose();
+});

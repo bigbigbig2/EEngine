@@ -1,7 +1,7 @@
 import type {
   AccountedResourceCategory,
   ResourceAccounting,
-  ResourceHandle as AccountingResourceHandle,
+  ResourceHandle as AccountingResourceHandle
 } from "./profiling/ResourceAccounting.js";
 
 export interface GpuReadbackRingOptions {
@@ -14,69 +14,63 @@ export interface GpuReadbackRingOptions {
   resourceCategory?: AccountedResourceCategory;
   resourceOwner?: string;
 }
-
 export interface GpuReadbackIdentity {
   readonly runId?: string;
   readonly deviceEpoch?: number;
+  readonly sourceReceipt?: object;
 }
-
-export interface GpuReadbackResult {
-  frameIndex: number;
-  data: ArrayBuffer;
-  runId?: string;
-  deviceEpoch?: number;
+export interface GpuReadbackIssuance {
+  readonly deviceEpoch: number;
+  readonly serial: number;
+  readonly issuedAtHostMs: number;
 }
-
-export interface GpuReadbackFailure {
-  frameIndex: number;
-  error: unknown;
-  runId?: string;
-  deviceEpoch?: number;
+export interface GpuReadbackResult extends GpuReadbackIdentity {
+  readonly frameIndex: number;
+  readonly generation: number;
+  readonly data: ArrayBuffer;
+  readonly issuance?: GpuReadbackIssuance;
 }
-
+export interface GpuReadbackFailure extends GpuReadbackIdentity {
+  readonly frameIndex: number;
+  readonly generation: number;
+  readonly error: unknown;
+  readonly issuance?: GpuReadbackIssuance;
+}
 export interface GpuReadbackRingStats {
   slotCount: number;
   pending: number;
   completed: number;
   dropped: number;
   failed: number;
+  observerErrors: number;
 }
-
-export interface GpuReadbackTicket {
+export interface GpuReadbackTicket extends GpuReadbackIdentity {
   readonly slotIndex: number;
   readonly generation: number;
   readonly frameIndex: number;
-  readonly runId?: string;
-  readonly deviceEpoch?: number;
 }
-
-type SlotState = "idle" | "encoded" | "mapping";
-
 interface GpuReadbackSlot {
-  buffer: GPUBuffer;
-  accountingHandle?: AccountingResourceHandle;
-  state: SlotState;
+  readonly buffer: GPUBuffer;
+  readonly accountingHandle?: AccountingResourceHandle;
+  state: "idle" | "encoded" | "mapping" | "destroyed";
   generation: number;
-  frameIndex: number;
-  runId?: string;
-  deviceEpoch?: number;
+  ticket: GpuReadbackTicket | null;
+  issuance: GpuReadbackIssuance | undefined;
 }
 
-/**
- * Fixed-capacity non-blocking MAP_READ ring. A full ring drops the new sample;
- * it never waits on the render frame or allocates another staging buffer.
- */
+/** Fixed existing MAP_READ ring. Saturation drops diagnosis; only settlement releases a mapping slot. */
 export class GpuReadbackRing {
   readonly byteLength: number;
   readonly slotCount: number;
-  private readonly slots: GpuReadbackSlot[];
+  private readonly slots: GpuReadbackSlot[] = [];
   private readonly onResult: GpuReadbackRingOptions["onResult"];
-  private readonly onError: NonNullable<GpuReadbackRingOptions["onError"]>;
-  private readonly resourceAccounting?: ResourceAccounting;
+  private readonly onError: GpuReadbackRingOptions["onError"];
+  private readonly resourceAccounting: ResourceAccounting | undefined;
   private cursor = 0;
   private completedCount = 0;
   private droppedCount = 0;
   private failedCount = 0;
+  private observerErrorCount = 0;
   private destroyed = false;
 
   constructor(device: GPUDevice, options: GpuReadbackRingOptions) {
@@ -85,40 +79,59 @@ export class GpuReadbackRing {
     if (this.slotCount < 3) {
       throw new RangeError("GpuReadbackRing requires at least three slots");
     }
+    if (device.limits && this.byteLength > device.limits.maxBufferSize) {
+      throw new RangeError("Readback exceeds maxBufferSize");
+    }
     this.onResult = options.onResult;
-    this.onError = options.onError ?? (() => {});
+    this.onError = options.onError;
     this.resourceAccounting = options.resourceAccounting;
     const label = options.label ?? "gpu-readback";
-    this.slots = Array.from({ length: this.slotCount }, (_, index) => {
-      const buffer = device.createBuffer({
-        label: `${label}/slot-${index}`,
-        size: this.byteLength,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-      });
-      const accountingHandle = options.resourceAccounting?.created({
-        kind: "buffer",
-        category: options.resourceCategory ?? "readback",
-        owner: options.resourceOwner ?? label,
-        bytes: this.byteLength,
-        label: `${label}/slot-${index}`,
-      });
-      return {
-        buffer,
-        ...(accountingHandle === undefined ? {} : { accountingHandle }),
-        state: "idle" as const,
-        generation: 0,
-        frameIndex: -1,
-      };
-    });
+    try {
+      for (let index = 0; index < this.slotCount; index++) {
+        const buffer = device.createBuffer({
+          label: label + "/slot-" + index,
+          size: this.byteLength,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+        });
+        const accountingHandle = this.resourceAccounting?.created(
+          {
+            kind: "buffer",
+            category: options.resourceCategory ?? "readback",
+            owner: options.resourceOwner ?? label,
+            bytes: this.byteLength,
+            label: label + "/slot-" + index
+          },
+          buffer
+        );
+        this.slots.push({
+          buffer,
+          accountingHandle,
+          state: "idle",
+          generation: 0,
+          ticket: null,
+          issuance: undefined
+        });
+      }
+    } catch (error) {
+      this.destroy();
+      throw error;
+    }
   }
 
   get stats(): GpuReadbackRingStats {
+    let pending = 0;
+    for (const slot of this.slots) {
+      if (slot.state === "encoded" || slot.state === "mapping") {
+        pending++;
+      }
+    }
     return {
       slotCount: this.slotCount,
-      pending: this.slots.reduce((count, slot) => count + (slot.state === "idle" ? 0 : 1), 0),
+      pending,
       completed: this.completedCount,
       dropped: this.droppedCount,
       failed: this.failedCount,
+      observerErrors: this.observerErrorCount
     };
   }
 
@@ -127,161 +140,194 @@ export class GpuReadbackRing {
     source: GPUBuffer,
     sourceOffset: number,
     frameIndex: number,
-    identity: GpuReadbackIdentity = {},
+    identity: GpuReadbackIdentity = {}
   ): GpuReadbackTicket | null {
     this.assertAlive();
-    assertNonNegativeInteger(frameIndex, "frameIndex");
-    assertAlignedOffset(sourceOffset);
-    if (sourceOffset + this.byteLength > source.size) {
-      throw new RangeError("Readback source range exceeds the source buffer");
+    nonNegativeInteger(frameIndex, "frameIndex");
+    nonNegativeInteger(sourceOffset, "sourceOffset");
+    if (sourceOffset % 4 !== 0 || sourceOffset + this.byteLength > source.size) {
+      throw new RangeError("Invalid readback source range");
     }
-    const slotIndex = this.findIdleSlot();
+    let slotIndex = -1;
+    for (let offset = 0; offset < this.slotCount; offset++) {
+      const candidate = (this.cursor + offset) % this.slotCount;
+      if (this.slots[candidate]!.state === "idle") {
+        slotIndex = candidate;
+        break;
+      }
+    }
     if (slotIndex < 0) {
       this.droppedCount++;
       return null;
     }
     const slot = this.slots[slotIndex]!;
-    slot.state = "encoded";
-    slot.frameIndex = frameIndex;
-    slot.runId = identity.runId;
-    slot.deviceEpoch = identity.deviceEpoch;
-    slot.generation++;
+    if (slot.generation === Number.MAX_SAFE_INTEGER) {
+      throw new RangeError("Readback generation exhausted");
+    }
+    // A synchronous encoding error must leave the slot reusable.
     encoder.copyBufferToBuffer(source, sourceOffset, slot.buffer, 0, this.byteLength);
-    this.cursor = (slotIndex + 1) % this.slotCount;
-    return {
+    const ticket = Object.freeze({
       slotIndex,
-      generation: slot.generation,
+      generation: ++slot.generation,
       frameIndex,
       runId: identity.runId,
       deviceEpoch: identity.deviceEpoch,
-    };
+      sourceReceipt: identity.sourceReceipt
+    });
+    slot.ticket = ticket;
+    slot.issuance = undefined;
+    slot.state = "encoded";
+    this.cursor = (slotIndex + 1) % this.slotCount;
+    return ticket;
   }
 
-  markSubmitted(ticket: GpuReadbackTicket): void {
-    if (this.destroyed) return;
-    const slot = this.slots[ticket.slotIndex];
-    if (
-      slot === undefined ||
-      slot.generation !== ticket.generation ||
-      slot.frameIndex !== ticket.frameIndex ||
-      slot.state !== "encoded"
-    ) {
-      throw new Error("GpuReadbackTicket is stale or was not encoded");
+  markSubmitted(ticket: GpuReadbackTicket, issuance?: GpuReadbackIssuance): void {
+    if (this.destroyed) {
+      return;
     }
+    const slot = this.slots[ticket.slotIndex];
+    if (!slot || slot.ticket !== ticket || slot.state !== "encoded") {
+      throw new Error("Stale readback ticket or duplicate submission");
+    }
+    if (issuance) {
+      nonNegativeInteger(issuance.deviceEpoch, "device epoch");
+      nonNegativeInteger(issuance.serial, "submission serial");
+      if (
+        !Number.isFinite(issuance.issuedAtHostMs) ||
+        issuance.issuedAtHostMs < 0 ||
+        (ticket.deviceEpoch !== undefined && ticket.deviceEpoch !== issuance.deviceEpoch)
+      ) {
+        throw new Error("Invalid readback submission identity");
+      }
+    }
+    slot.issuance = issuance ? Object.freeze({ ...issuance }) : undefined;
     slot.state = "mapping";
     void this.mapSlot(slot, ticket);
   }
 
   cancel(ticket: GpuReadbackTicket, error: unknown): void {
-    if (this.destroyed) return;
+    if (this.destroyed) {
+      return;
+    }
     const slot = this.slots[ticket.slotIndex];
-    if (
-      slot === undefined ||
-      slot.generation !== ticket.generation ||
-      slot.frameIndex !== ticket.frameIndex ||
-      slot.state !== "encoded"
-    ) {
+    if (!slot || slot.ticket !== ticket || slot.state !== "encoded") {
       return;
     }
     slot.state = "idle";
+    slot.ticket = null;
     this.failedCount++;
-    this.onError({
-      frameIndex: ticket.frameIndex,
-      error,
-      runId: ticket.runId,
-      deviceEpoch: ticket.deviceEpoch,
-    });
+    this.deliverFailure(ticket, error, slot.issuance);
   }
 
   destroy(): void {
-    if (this.destroyed) return;
+    if (this.destroyed) {
+      return;
+    }
     this.destroyed = true;
     for (const slot of this.slots) {
-      if (slot.buffer.mapState === "mapped") slot.buffer.unmap();
-      slot.buffer.destroy();
-      if (slot.accountingHandle !== undefined) {
-        this.resourceAccounting!.destroyed(slot.accountingHandle);
+      if (slot.state === "mapping") {
+        if (slot.accountingHandle) {
+          this.resourceAccounting!.setRetired(slot.accountingHandle, true);
+        }
+      } else {
+        const ticket = slot.ticket;
+        this.destroySlot(slot);
+        if (ticket) {
+          this.failedCount++;
+          this.deliverFailure(ticket, "readback-ring-destroyed", undefined);
+        }
       }
-      slot.state = "idle";
     }
   }
 
   private async mapSlot(slot: GpuReadbackSlot, ticket: GpuReadbackTicket): Promise<void> {
+    const issuance = slot.issuance;
+    let data: ArrayBuffer | null = null;
+    let failure: unknown;
+    let failed = false;
     try {
       await slot.buffer.mapAsync(GPUMapMode.READ, 0, this.byteLength);
-      if (this.destroyed || !this.ticketMatches(slot, ticket)) {
-        if (slot.buffer.mapState === "mapped") slot.buffer.unmap();
-        return;
+      try {
+        if (!this.destroyed) {
+          data = slot.buffer.getMappedRange(0, this.byteLength).slice(0);
+        }
+      } finally {
+        slot.buffer.unmap();
       }
-      const mapped = slot.buffer.getMappedRange(0, this.byteLength);
-      const data = mapped.slice(0);
-      slot.buffer.unmap();
-      slot.state = "idle";
-      this.completedCount++;
-      this.onResult({
-        frameIndex: ticket.frameIndex,
-        data,
-        runId: ticket.runId,
-        deviceEpoch: ticket.deviceEpoch,
-      });
     } catch (error) {
-      if (slot.buffer.mapState === "mapped") slot.buffer.unmap();
-      if (!this.ticketMatches(slot, ticket)) return;
-      slot.state = "idle";
-      if (this.destroyed) return;
+      failed = true;
+      failure = error;
+    }
+    if (this.destroyed) {
+      this.destroySlot(slot);
+      return;
+    }
+    slot.state = "idle";
+    slot.ticket = null;
+    slot.issuance = undefined;
+    if (failed) {
       this.failedCount++;
-      this.onError({
-        frameIndex: ticket.frameIndex,
-        error,
-        runId: ticket.runId,
-        deviceEpoch: ticket.deviceEpoch,
-      });
+      this.deliverFailure(ticket, failure, issuance);
+    } else if (data) {
+      this.completedCount++;
+      // Consumer errors cannot be mistaken for a second GPU mapping failure.
+      try {
+        this.onResult({ ...ticket, data, issuance });
+      } catch {
+        this.observerErrorCount++;
+      }
     }
   }
 
-  private ticketMatches(slot: GpuReadbackSlot, ticket: GpuReadbackTicket): boolean {
-    return (
-      slot.generation === ticket.generation &&
-      slot.frameIndex === ticket.frameIndex &&
-      slot.runId === ticket.runId &&
-      slot.deviceEpoch === ticket.deviceEpoch
-    );
-  }
-
-  private findIdleSlot(): number {
-    for (let offset = 0; offset < this.slotCount; offset++) {
-      const index = (this.cursor + offset) % this.slotCount;
-      if (this.slots[index]!.state === "idle") return index;
+  private deliverFailure(
+    ticket: GpuReadbackTicket,
+    error: unknown,
+    issuance: GpuReadbackIssuance | undefined
+  ): void {
+    try {
+      this.onError?.({ ...ticket, error, issuance });
+    } catch {
+      this.observerErrorCount++;
     }
-    return -1;
   }
-
+  private destroySlot(slot: GpuReadbackSlot): void {
+    if (slot.state === "destroyed") {
+      return;
+    }
+    if (slot.buffer.mapState === "mapped") {
+      slot.buffer.unmap();
+    }
+    slot.buffer.destroy();
+    if (slot.accountingHandle) {
+      this.resourceAccounting!.destroyed(slot.accountingHandle);
+    }
+    slot.state = "destroyed";
+    slot.ticket = null;
+    slot.issuance = undefined;
+  }
   private assertAlive(): void {
-    if (this.destroyed) throw new Error("GpuReadbackRing has been destroyed");
+    if (this.destroyed) {
+      throw new Error("GpuReadbackRing is destroyed");
+    }
   }
 }
-
 function alignedByteLength(value: number): number {
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new RangeError("byteLength must be a positive integer");
+  positiveInteger(value, "byteLength");
+  const aligned = Math.ceil(value / 4) * 4;
+  if (!Number.isSafeInteger(aligned)) {
+    throw new RangeError("Readback byte size overflow");
   }
-  return Math.ceil(value / 4) * 4;
+  return aligned;
 }
-
 function positiveInteger(value: number, name: string): number {
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new RangeError(`${name} must be a positive integer`);
+  nonNegativeInteger(value, name);
+  if (value < 1) {
+    throw new RangeError("Invalid " + name);
   }
   return value;
 }
-
-function assertNonNegativeInteger(value: number, name: string): void {
-  if (!Number.isInteger(value) || value < 0) {
-    throw new RangeError(`${name} must be a non-negative integer`);
+function nonNegativeInteger(value: number, name: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError("Invalid " + name);
   }
-}
-
-function assertAlignedOffset(value: number): void {
-  assertNonNegativeInteger(value, "sourceOffset");
-  if (value % 4 !== 0) throw new RangeError("sourceOffset must be 4-byte aligned");
 }

@@ -1,0 +1,964 @@
+import {
+  FrameIdentity,
+  assertSerial,
+  incrementSerial,
+  type FrameContext,
+  type FrameHandle,
+  type FrameKey,
+  type IssuedSubmission
+} from "./FrameIdentity.js";
+import {
+  FrameStore,
+  finiteTime,
+  storeAllocationBytes,
+  type AsyncSampleTicket,
+  type StoreBudget,
+  type SubmittedSampleTicket
+} from "./FrameStore.js";
+import {
+  MetricCatalog,
+  type PreparedProfile,
+  type SampleStatus,
+  type SampleValue,
+  type InstrumentationProfile,
+  type MetricSelection
+} from "./MetricCatalog.js";
+import type {
+  CaptureDocument,
+  CapturedConfiguration,
+  CapturedFrame,
+  CapturedJob,
+  CapturedObservation,
+  CapturedTiming,
+  CapturedTopology
+} from "./CaptureSchema.js";
+import {
+  parseCaptureJson,
+  validateConfiguration,
+  validateTopology,
+  validateJob,
+  validateObservation
+} from "./CaptureValidation.js";
+import {
+  CaptureSession,
+  captureFitsBudget,
+  validateCaptureLimits,
+  type CaptureStart,
+  type CaptureState
+} from "./Capture.js";
+
+export type DevToolsMode = "off" | "live" | "capture";
+export interface DevToolsRuntimeOptions {
+  readonly sessionId: string;
+  readonly budget: StoreBudget;
+  readonly catalog: MetricCatalog;
+  readonly environment?: CaptureDocument["environment"];
+  readonly engine?: CaptureDocument["engine"];
+  readonly maxCaptureBytes?: number;
+  readonly now?: () => number;
+  /** Independent tests may drive poll explicitly; normal runtimes own a single deadline timer. */
+  readonly automaticDeadlines?: boolean;
+}
+export type RuntimeFrame = FrameHandle;
+export interface CaptureReceipt {
+  readonly id: number;
+  readonly state: CaptureState;
+}
+export interface ReadonlyFrameCursor {
+  readonly revision: number;
+  readonly keys: readonly FrameKey[];
+}
+export interface RuntimeCapacities {
+  readonly frameSlots: number;
+  readonly metricsPerFrame: number;
+  readonly spansPerFrame: number;
+  readonly maxJobs: number;
+  readonly maxObservations: number;
+  readonly maxTopologies: number;
+  readonly maxConfigurations: number;
+  readonly reservedTypedArrayBytes: number;
+  readonly budgetBytes: number;
+}
+type CaptureMetadata = Omit<CaptureDocument, "frames" | "capture">;
+type TimingRequest = Omit<CapturedTiming, "status" | "durationMs" | "rawStartNs" | "rawEndNs" | "reason">;
+
+/**
+ * Sole diagnostics writer. No renderer/queue/UI dependency.
+ * Prepare profiles/directories cold, then write bounded numeric frame columns.
+ * snapshots allocate only on explicit reads; notifications contain revisions only.
+ */
+export class DevToolsRuntime {
+  readonly catalog: MetricCatalog;
+  readonly sessionId: string;
+  private readonly identity: FrameIdentity;
+  private readonly budget: StoreBudget;
+  private readonly clock: () => number;
+  private readonly automaticDeadlines: boolean;
+  private readonly environment: CaptureDocument["environment"];
+  private readonly engine: CaptureDocument["engine"];
+  private readonly maxCaptureBytes: number;
+  private readonly profiles = new Map<string, PreparedProfile>();
+  private readonly topologies = new Map<number, CapturedTopology>();
+  private readonly configurations = new Map<number, CapturedConfiguration>();
+  private readonly observations = new Map<number, CapturedObservation>();
+  private readonly jobs = new Map<number, CapturedJob>();
+  private readonly listeners = new Set<(revision: number) => void>();
+  private store: FrameStore | null = null;
+  private capture: CaptureSession | null = null;
+  private capturedMetadata: CaptureMetadata | null = null;
+  private captureId = 0;
+  private baseMode: "off" | "live" = "off";
+  private liveProfileId: string | null = null;
+  private disposed = false;
+  private publication = 0;
+  private lastStoreRevision = 0;
+  private notificationQueued = false;
+  private notificationErrors = 0;
+  private rejected = 0;
+  private deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  private scheduledDeadline: number | null = null;
+
+  constructor(options: DevToolsRuntimeOptions) {
+    this.sessionId = options.sessionId;
+    this.catalog = options.catalog;
+    this.identity = new FrameIdentity(options.sessionId);
+    this.budget = Object.freeze({ ...options.budget });
+    storeAllocationBytes(this.budget);
+    this.clock = options.now ?? (() => performance.now());
+    this.automaticDeadlines = options.automaticDeadlines ?? true;
+    this.environment = freezeRecord(
+      options.environment ?? { browser: null, adapter: null, features: [], limits: {} }
+    );
+    this.engine = freezeRecord(options.engine ?? { version: null, commit: null, dirty: null });
+    this.maxCaptureBytes = options.maxCaptureBytes ?? this.budget.maxBytes;
+    if (
+      !Number.isSafeInteger(this.maxCaptureBytes) ||
+      this.maxCaptureBytes < 1 ||
+      this.maxCaptureBytes > this.budget.maxBytes
+    ) {
+      throw new RangeError("Invalid capture byte limit");
+    }
+    this.checkDirectoryBytes();
+  }
+
+  get mode(): DevToolsMode {
+    return this.capture?.needsAttempts || this.capture?.state === "preparing" ? "capture" : this.baseMode;
+  }
+  get captureState(): CaptureState | null {
+    return this.capture?.state ?? null;
+  }
+  get profileId(): string | null {
+    return this.mode === "capture" ? this.capture!.profileId : this.liveProfileId;
+  }
+  get revision(): number {
+    return this.publication;
+  }
+  get rejectedCallbacks(): number {
+    return this.rejected + (this.store?.rejectedCallbacks ?? 0);
+  }
+  get observerErrors(): number {
+    return this.notificationErrors;
+  }
+  get capacities(): RuntimeCapacities {
+    return {
+      frameSlots: this.budget.liveFrames + this.budget.captureFrames,
+      metricsPerFrame: this.budget.metricsPerFrame,
+      spansPerFrame: this.budget.spansPerFrame,
+      maxJobs: this.budget.maxJobs,
+      maxObservations: this.budget.maxObservations,
+      maxTopologies: this.budget.maxTopologyVersions,
+      maxConfigurations: this.budget.maxConfigurationVersions,
+      reservedTypedArrayBytes: this.store?.typedArrayBytes ?? 0,
+      budgetBytes: storeAllocationBytes(this.budget)
+    };
+  }
+  now(): number {
+    const now = this.clock();
+    finiteTime(now);
+    return now;
+  }
+
+  registerProfile(descriptor: InstrumentationProfile, metrics: readonly MetricSelection[]): void {
+    this.assertAlive();
+    if (this.profiles.has(descriptor.id)) {
+      throw new Error("Duplicate instrumentation profile");
+    }
+    if (
+      this.profiles.size >= this.budget.maxConfigurationVersions ||
+      metrics.length > this.budget.metricsPerFrame ||
+      descriptor.maxGpuIntervals > this.budget.spansPerFrame
+    ) {
+      throw new RangeError("Profile exceeds negotiated capacity");
+    }
+    if (descriptor.experimentId !== null) {
+      throw new Error("Experimental workload profiles require Stage 3 registration");
+    }
+    const profile = this.catalog.prepare(descriptor, metrics);
+    this.profiles.set(descriptor.id, profile);
+    try {
+      this.checkDirectoryBytes();
+    } catch (error) {
+      this.profiles.delete(descriptor.id);
+      throw error;
+    }
+    this.publish();
+  }
+
+  selectProfile(id: string): void {
+    this.assertAlive();
+    const profile = this.profiles.get(id);
+    if (!profile || profile.descriptor.mode !== "live") {
+      throw new Error("Select a prepared Live profile");
+    }
+    this.liveProfileId = id;
+    this.publish();
+  }
+
+  setMode(mode: "off" | "live"): void {
+    this.assertAlive();
+    if (mode !== "off" && mode !== "live") {
+      throw new Error("Use startCapture for Capture mode");
+    }
+    if (mode === "live" && !this.liveProfileId) {
+      throw new Error("Select a Live profile first");
+    }
+    if (mode === "live") {
+      this.activateStore();
+    }
+    if (mode === "off" && this.capture && !this.capture.terminal) {
+      this.capture.stop("mode-off", this.now());
+    }
+    this.baseMode = mode;
+    this.poll();
+    this.publish();
+  }
+
+  beginAttempt(context: FrameContext): RuntimeFrame | null {
+    this.assertAlive();
+    const attemptSerial = this.identity.nextAttempt();
+    if (this.baseMode === "off" && !this.capture?.needsAttempts && !this.capture) {
+      return null;
+    }
+    const now = this.now();
+    this.poll(now);
+    const capture = this.capture;
+    const capturing = capture?.needsAttempts === true;
+    if (!capturing && this.baseMode === "off") {
+      return null;
+    }
+    const profileId = capturing ? capture!.profileId : this.liveProfileId!;
+    const profile = this.profiles.get(profileId)!;
+    this.checkContext(context);
+    const retained = capture?.recordsAttempts === true;
+    const frame = this.activateStore().begin(
+      { sessionId: this.sessionId, deviceEpoch: this.identity.deviceEpoch, attemptSerial },
+      context,
+      profile,
+      now,
+      retained
+    );
+    if (retained) {
+      capture!.record(frame);
+    }
+    this.syncStore();
+    return frame;
+  }
+
+  recordMetric(
+    frame: RuntimeFrame,
+    metric: number | string,
+    status: SampleStatus,
+    value: SampleValue = null,
+    reason: string | null = null
+  ): void {
+    this.assertFrame(frame);
+    this.store!.recordMetric(frame, this.resolveMetric(metric), status, value, reason, this.now());
+    this.syncStore();
+  }
+
+  requestMetric(frame: RuntimeFrame, metric: number | string): AsyncSampleTicket | null {
+    return this.store?.metricTicket(frame, this.resolveMetric(metric)) ?? null;
+  }
+
+  requestGpuTiming(frame: RuntimeFrame, timing: TimingRequest): AsyncSampleTicket | null {
+    if (!this.isGpuScopeSelected(frame, timing.scopeId)) {
+      return null;
+    }
+    this.checkTimingParent(frame, timing);
+    const ticket = this.store!.timingTicket(frame, timing);
+    this.syncStore();
+    return ticket;
+  }
+
+  beginCpuScope(
+    frame: RuntimeFrame,
+    scopeId: number,
+    parentTimingIndex: number | null = null,
+    passId: number | null = null,
+    occurrence = 0
+  ): AsyncSampleTicket | null {
+    this.assertFrame(frame);
+    if (this.catalog.scope(scopeId).domain !== "cpu") {
+      throw new Error("Not a CPU scope");
+    }
+    const context = this.store!.getContext(frame)!;
+    const now = this.now();
+    const timing: TimingRequest = {
+      scopeId,
+      occurrence,
+      topologyId: passId === null ? null : context.topologyId,
+      passId,
+      parentTimingIndex,
+      clockDomain: "performance.now-ms",
+      startMs: now,
+      observedAtHostMs: now
+    };
+    this.checkTimingParent(frame, timing);
+    const ticket = this.store!.timingTicket(frame, timing);
+    this.syncStore();
+    return ticket;
+  }
+
+  endCpuScope(ticket: AsyncSampleTicket): boolean {
+    const scopeId = this.store?.timingScopeId(ticket);
+    if (scopeId === null || scopeId === undefined) {
+      this.rejected++;
+      return false;
+    }
+    if (ticket.kind !== "timing" || this.catalog.scope(scopeId).domain !== "cpu") {
+      throw new Error("Not a CPU timing receipt");
+    }
+    const now = this.now();
+    const start = this.store!.timingStart(ticket);
+    if (start === null) {
+      this.rejected++;
+      return false;
+    }
+    const result = this.store!.completeTiming(ticket, "available", now - start, null, null, now);
+    this.poll(now);
+    return result;
+  }
+
+  isGpuScopeSelected(frame: FrameHandle, scopeId: number): boolean {
+    const profileId = this.store?.profileId(frame);
+    return (
+      this.gpuIntervalLimit(frame) > 0 &&
+      profileId !== null &&
+      profileId !== undefined &&
+      this.profiles.get(profileId)!.descriptor.timestampScopes.includes(scopeId)
+    );
+  }
+
+  gpuIntervalLimit(frame: FrameHandle): number {
+    const id = this.store?.profileId(frame);
+    if (!id) {
+      return 0;
+    }
+    const profile = this.profiles.get(id)!.descriptor;
+    return (frame.attemptSerial - 1) % (profile.timestampEveryAttempts ?? 1) === 0
+      ? profile.maxGpuIntervals
+      : 0;
+  }
+  gpuReadbackLimit(frame: FrameHandle): number {
+    const id = this.store?.profileId(frame);
+    return id ? this.profiles.get(id)!.descriptor.maxReadbackBytesPerSample : 0;
+  }
+  reserveGpuReadback(frame: FrameHandle, bytes: number): boolean {
+    return this.store?.reserveReadback(frame, bytes, this.gpuReadbackLimit(frame)) ?? false;
+  }
+  cancelGpuReadbackReservation(frame: FrameHandle, bytes: number): void {
+    this.store?.cancelReadbackReservation(frame, bytes);
+  }
+
+  issueSubmission(frame: RuntimeFrame, serial: number, issuedAtHostMs = this.now()): IssuedSubmission {
+    this.assertFrame(frame);
+    const issuance = Object.freeze({ deviceEpoch: frame.deviceEpoch, serial, issuedAtHostMs });
+    this.store!.issued(frame, issuance);
+    this.syncStore();
+    return issuance;
+  }
+
+  bindTicket(ticket: AsyncSampleTicket, submission: IssuedSubmission): SubmittedSampleTicket {
+    if (!this.store) {
+      throw new Error("Sample no longer has retained storage");
+    }
+    return this.store.bind(ticket, submission);
+  }
+
+  completeMetric(
+    ticket: SubmittedSampleTicket | AsyncSampleTicket,
+    status: SampleStatus,
+    value: SampleValue = null,
+    reason: string | null = null,
+    observedAtHostMs = this.now()
+  ): boolean {
+    if (this.disposed || !this.store) {
+      this.rejected++;
+      return false;
+    }
+    this.poll(observedAtHostMs);
+    if (!this.store) {
+      this.rejected++;
+      return false;
+    }
+    const result = this.store.completeMetric(ticket, status, value, reason, observedAtHostMs);
+    this.poll(observedAtHostMs);
+    return result;
+  }
+
+  completeGpuTiming(
+    ticket: SubmittedSampleTicket | AsyncSampleTicket,
+    durationMs: number | null,
+    raw: readonly [bigint, bigint] | null,
+    status: SampleStatus = "available",
+    reason: string | null = null,
+    observedAtHostMs = this.now()
+  ): boolean {
+    if (ticket.kind !== "timing") {
+      throw new Error("Not a GPU timing receipt");
+    }
+    if (this.disposed || !this.store) {
+      this.rejected++;
+      return false;
+    }
+    this.poll(observedAtHostMs);
+    if (!this.store) {
+      this.rejected++;
+      return false;
+    }
+    const result = this.store.completeTiming(ticket, status, durationMs, raw, reason, observedAtHostMs);
+    this.poll(observedAtHostMs);
+    return result;
+  }
+
+  endAttempt(
+    frame: RuntimeFrame,
+    outcome: "aborted" | "submitted" | "submitted-with-error",
+    at = this.now()
+  ): void {
+    this.assertFrame(frame);
+    const retained = frame.slot >= this.budget.liveFrames;
+    this.store!.end(frame, outcome, at);
+    this.capture?.endAttempt(outcome, retained, at);
+    this.poll(at);
+  }
+
+  observeCompletion(frame: RuntimeFrame, submissionSerial: number, at = this.now()): boolean {
+    const result = this.store?.observeCompletion(frame, submissionSerial, at) ?? false;
+    this.syncStore();
+    return result;
+  }
+
+  replaceDevice(): number {
+    this.assertAlive();
+    const now = this.now();
+    this.capture?.stop("device-replaced", now);
+    if (this.store) {
+      for (const handle of this.store.handles()) {
+        this.store.interrupt(handle, now, "device-replaced", "unavailable");
+        this.store.terminatePending(handle, "unavailable", "device-replaced", now);
+      }
+    }
+    this.identity.replaceDevice();
+    this.poll(now);
+    return this.identity.deviceEpoch;
+  }
+
+  registerTopology(topology: CapturedTopology): void {
+    this.assertAlive();
+    validateTopology(topology);
+    this.insertDirectory(this.topologies, topology.id, topology, this.budget.maxTopologyVersions);
+  }
+
+  registerConfiguration(configuration: CapturedConfiguration): void {
+    this.assertAlive();
+    validateConfiguration(configuration);
+    this.insertDirectory(
+      this.configurations,
+      configuration.revision,
+      configuration,
+      this.budget.maxConfigurationVersions
+    );
+  }
+
+  recordObservation(observation: CapturedObservation, frame: FrameHandle | null = null): void {
+    this.assertAlive();
+    validateObservation(observation, this.catalog, this.sessionId);
+    if (frame) {
+      this.assertFrame(frame);
+    }
+    this.insertDirectory(this.observations, observation.id, observation, this.budget.maxObservations);
+    if (frame) {
+      this.store!.attach(frame, "observation", observation.id);
+    }
+    this.syncStore();
+  }
+
+  recordJob(job: CapturedJob, frame: FrameHandle | null = null): void {
+    this.assertAlive();
+    validateJob(job, this.catalog, this.sessionId);
+    if (this.jobs.has(job.id)) {
+      throw new Error("Use updateJob for an existing job");
+    }
+    if (job.parentJobId !== null && !this.jobs.has(job.parentJobId)) {
+      throw new Error("Missing parent job");
+    }
+    if (frame) {
+      this.assertFrame(frame);
+    }
+    this.insertDirectory(this.jobs, job.id, job, this.budget.maxJobs);
+    if (frame) {
+      this.store!.attach(frame, "job", job.id);
+    }
+    this.syncStore();
+  }
+
+  updateJob(job: CapturedJob): void {
+    this.assertAlive();
+    const previous = this.jobs.get(job.id);
+    if (
+      !previous ||
+      ["succeeded", "failed", "cancelled"].includes(previous.state) ||
+      previous.owner !== job.owner ||
+      previous.kind !== job.kind ||
+      previous.parentJobId !== job.parentJobId ||
+      previous.queuedAtHostMs !== job.queuedAtHostMs ||
+      (previous.startedAtHostMs !== null && previous.startedAtHostMs !== job.startedAtHostMs) ||
+      job.state === "queued"
+    ) {
+      throw new Error("Invalid job transition");
+    }
+    validateJob(job, this.catalog, this.sessionId);
+    const next = freezeRecord(job);
+    this.jobs.set(job.id, next);
+    try {
+      this.checkDirectoryBytes();
+    } catch (error) {
+      this.jobs.set(job.id, previous);
+      throw error;
+    }
+    this.publish();
+  }
+
+  startCapture(options: CaptureStart): CaptureReceipt {
+    this.assertAlive();
+    if (this.capture) {
+      throw new Error("Release the previous capture before starting another");
+    }
+    const profile = this.profiles.get(options.profileId);
+    if (!profile || profile.descriptor.mode !== "capture") {
+      throw new Error("Capture profile is not prepared");
+    }
+    validateCaptureLimits(options.limits);
+    if (
+      !captureFitsBudget(options.limits, this.budget) ||
+      options.limits.maxBytes > this.maxCaptureBytes ||
+      profile.metrics.length > options.limits.maxMetricSamplesPerFrame ||
+      profile.descriptor.maxGpuIntervals > options.limits.maxSpansPerFrame ||
+      this.jobs.size > options.limits.maxJobs ||
+      this.topologies.size > options.limits.maxTopologyVersions
+    ) {
+      throw new RangeError("Capture limits exceed prepared capacity");
+    }
+    const capture = new CaptureSession(incrementSerial(this.captureId), options, this.now());
+    this.checkCaptureByteReservation(capture);
+    this.activateStore().reserveCaptureFrames(options.limits.maxFrames);
+    this.captureId = capture.id;
+    this.capture = capture;
+    this.publish();
+    this.scheduleDeadline();
+    return Object.freeze({ id: capture.id, state: capture.state });
+  }
+
+  capturePrepared(): void {
+    this.assertAlive();
+    this.requireCapture().prepared(this.now());
+    this.publish();
+    this.scheduleDeadline();
+  }
+
+  stopCapture(reason: string | null = null): void {
+    this.assertAlive();
+    this.requireCapture().stop(reason, this.now());
+    this.poll();
+  }
+
+  releaseCapture(): void {
+    this.assertAlive();
+    const capture = this.requireCapture();
+    if (!capture.terminal) {
+      throw new Error("Capture has not drained");
+    }
+    this.store!.releaseCapture();
+    this.capture = null;
+    this.capturedMetadata = null;
+    this.poll();
+  }
+
+  snapshot(key: FrameKey): CapturedFrame | null {
+    return this.store?.snapshotKey(key) ?? null;
+  }
+
+  cursor(): ReadonlyFrameCursor {
+    const keys = (this.store?.handles() ?? []).map(({ sessionId, deviceEpoch, attemptSerial }) =>
+      Object.freeze({ sessionId, deviceEpoch, attemptSerial })
+    );
+    return Object.freeze({ revision: this.revision, keys: Object.freeze(keys) });
+  }
+
+  subscribe(listener: (revision: number) => void): () => void {
+    this.assertAlive();
+    if (this.listeners.size >= 16) {
+      throw new RangeError("DevTools observer capacity exceeded");
+    }
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** Explicit cold materialization. Large exports should consume exportJsonChunks instead. */
+  captureDocument(id = this.capture?.id): CaptureDocument {
+    const json = [...this.exportJsonChunks(id)].join("");
+    return parseCaptureJson(json, {
+      maxBytes: this.maxCaptureBytes,
+      maxFrames: this.budget.captureFrames,
+      maxMetrics: this.catalog.metrics.length,
+      maxScopes: this.catalog.scopes.length,
+      maxFrameSamples: this.budget.metricsPerFrame + this.budget.spansPerFrame,
+      maxAuxiliaryRecords: Math.max(this.budget.maxJobs, this.budget.maxObservations),
+      maxDirectoryVersions: Math.max(this.budget.maxTopologyVersions, this.budget.maxConfigurationVersions)
+    });
+  }
+
+  /** Each chunk is one metadata value or one frame. No whole-frame-array copy or whole-file string. */
+  *exportJsonChunks(id = this.capture?.id): IterableIterator<string> {
+    const capture = this.requireCapture();
+    if (id !== capture.id || !capture.terminal || !this.capturedMetadata) {
+      throw new Error("Capture is not finalized");
+    }
+    const metadata = this.capturedMetadata;
+    const range = capture.range(this.captureSampling(capture.profileId));
+    const store = this.store!;
+    const chunks = function* (): IterableIterator<string> {
+      yield "{";
+      let comma = "";
+      for (const [key, value] of Object.entries(metadata)) {
+        yield comma + JSON.stringify(key) + ":" + JSON.stringify(value);
+        comma = ",";
+      }
+      yield ',"capture":' + JSON.stringify(range) + ',"frames":[';
+      comma = "";
+      for (const handle of capture.handles) {
+        const frame = store.snapshot(handle);
+        if (!frame || frame.finalization !== "complete") {
+          throw new Error("Capture frame is missing or pending");
+        }
+        yield comma + JSON.stringify(frame);
+        comma = ",";
+      }
+      yield "]}";
+    };
+    let bytes = 0;
+    const encoder = new TextEncoder();
+    for (const chunk of chunks()) {
+      bytes += encoder.encode(chunk).byteLength;
+    }
+    if (bytes > capture.options.limits.maxBytes) {
+      throw new RangeError("Capture exceeds serialized byte budget");
+    }
+    for (const chunk of chunks()) {
+      if (this.capture !== capture) {
+        throw new Error("Capture was released during export");
+      }
+      yield chunk;
+    }
+  }
+
+  poll(at = this.now()): void {
+    finiteTime(at);
+    const capture = this.capture;
+    if (capture && this.store && capture.poll(at, this.store)) {
+      this.capturedMetadata = this.freezeCaptureMetadata(capture);
+      this.publish();
+    }
+    this.syncStore();
+    if (this.baseMode === "off" && capture && this.store && !this.store.hasUnsettledLive()) {
+      this.store.clearLive();
+      this.syncStore();
+    }
+    if (this.baseMode === "off" && !capture && this.store && !this.store.hasUnsettledLive()) {
+      this.rejected += this.store.rejectedCallbacks;
+      this.store = null;
+      this.lastStoreRevision = 0;
+      this.publish();
+    }
+    this.scheduleDeadline();
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    const now = this.now();
+    this.baseMode = "off";
+    this.capture?.stop("runtime-disposed", now);
+    if (this.store) {
+      for (const handle of this.store.handles()) {
+        this.store.interrupt(handle, now, "runtime-disposed", "dropped");
+        this.store.terminatePending(handle, "dropped", "runtime-disposed", now);
+      }
+    }
+    this.poll(now);
+    this.disposed = true;
+    this.clearDeadline();
+    this.listeners.clear();
+  }
+
+  private activateStore(): FrameStore {
+    if (!this.store) {
+      this.store = new FrameStore(this.sessionId, this.budget, this.catalog);
+    }
+    return this.store;
+  }
+
+  private resolveMetric(metric: number | string): number {
+    if (typeof metric === "string") {
+      return this.catalog.metricIndex(metric);
+    }
+    if (!Number.isSafeInteger(metric) || !this.catalog.metrics[metric]) {
+      throw new Error("Unknown numeric metric id");
+    }
+    return metric;
+  }
+
+  private checkContext(context: FrameContext): void {
+    const configuration = this.configurations.get(context.configRevision);
+    if (!configuration || configuration.outputRevision !== context.outputRevision) {
+      throw new Error("Unregistered frame configuration");
+    }
+    if (context.topologyId !== null && !this.topologies.has(context.topologyId)) {
+      throw new Error("Unregistered topology");
+    }
+  }
+
+  private checkTimingParent(frame: FrameHandle, timing: TimingRequest): void {
+    this.assertFrame(frame);
+    if (timing.passId !== null) {
+      const topology = timing.topologyId === null ? undefined : this.topologies.get(timing.topologyId);
+      if (
+        !topology?.passes.some((pass) => pass.id === timing.passId) ||
+        this.store!.getContext(frame)!.topologyId !== timing.topologyId
+      ) {
+        throw new Error("Invalid physical pass parent");
+      }
+    } else if (timing.topologyId !== null) {
+      throw new Error("Topology needs a physical pass id");
+    }
+  }
+
+  private insertDirectory<T>(map: Map<number, T>, id: number, value: T, capacity: number): void {
+    assertSerial(id, "directory id");
+    const previous = map.get(id);
+    if (previous) {
+      if (JSON.stringify(previous) !== JSON.stringify(value)) {
+        throw new Error("Directory id reused with different contents");
+      }
+      return;
+    }
+    if (map.size >= capacity) {
+      throw new RangeError("Diagnostics directory capacity exceeded");
+    }
+    map.set(id, freezeRecord(value));
+    try {
+      this.checkDirectoryBytes();
+    } catch (error) {
+      map.delete(id);
+      throw error;
+    }
+    this.publish();
+  }
+
+  private directoryPayload(): object {
+    return {
+      metrics: this.catalog.metrics,
+      scopes: this.catalog.scopes,
+      profiles: [...this.profiles.values()].map((profile) => profile.descriptor),
+      topologies: [...this.topologies.values()],
+      configurations: [...this.configurations.values()],
+      observations: [...this.observations.values()],
+      jobs: [...this.jobs.values()],
+      environment: this.environment,
+      engine: this.engine,
+      retainedMetadata: this.capturedMetadata
+    };
+  }
+
+  private checkDirectoryBytes(): void {
+    const bytes = new TextEncoder().encode(JSON.stringify(this.directoryPayload())).byteLength;
+    if (bytes > this.budget.maxDirectoryBytes) {
+      throw new RangeError("Diagnostics directory byte capacity exceeded");
+    }
+    if (this.capture && !this.capture.terminal) {
+      if (
+        this.jobs.size > this.capture.options.limits.maxJobs ||
+        this.topologies.size > this.capture.options.limits.maxTopologyVersions
+      ) {
+        throw new RangeError("Capture directory count capacity exceeded");
+      }
+      this.checkCaptureByteReservation(this.capture, bytes);
+    }
+  }
+
+  private checkCaptureByteReservation(capture: CaptureSession, directoryBytes?: number): void {
+    // Bound JSON escaping and nullable/source fields as well as numeric storage.
+    const limits = capture.options.limits;
+    const frameBound =
+      4096 +
+      limits.maxMetricSamplesPerFrame * (4096 + this.sessionId.length * 6) +
+      limits.maxSpansPerFrame * 4096 +
+      (this.budget.maxJobs + this.budget.maxObservations) * 20;
+    const directories =
+      directoryBytes ?? new TextEncoder().encode(JSON.stringify(this.directoryPayload())).byteLength;
+    if (directories + 8192 + limits.maxFrames * frameBound > limits.maxBytes) {
+      throw new RangeError("Capture byte ceiling cannot hold its negotiated frame/sample limits");
+    }
+  }
+
+  private freezeCaptureMetadata(capture: CaptureSession): CaptureMetadata {
+    const epochs = new Set<number>();
+    const clocks = new Set<string>();
+    for (const frame of capture.handles) {
+      epochs.add(frame.deviceEpoch);
+      for (const timing of this.store!.snapshot(frame)!.timings) {
+        if (this.catalog.scope(timing.scopeId).domain === "gpu") {
+          clocks.add(timing.clockDomain);
+        }
+      }
+    }
+    // These are immutable row references in the same runtime, not metric/history copies.
+    return {
+      format: "eengine-devtools-capture",
+      schemaVersion: 1,
+      engine: this.engine,
+      environment: this.environment,
+      session: {
+        id: this.sessionId,
+        deviceEpochs: [...epochs],
+        cpuClock: "performance.now-ms",
+        cpuGpuClockAligned: false,
+        gpuClockDomains: [...clocks]
+      },
+      catalogs: {
+        metrics: this.catalog.metrics,
+        scopes: this.catalog.scopes,
+        topologies: [...this.topologies.values()],
+        instrumentationProfiles: [...this.profiles.values()].map((profile) => profile.descriptor),
+        experiments: []
+      },
+      configurations: [...this.configurations.values()],
+      observations: [...this.observations.values()],
+      jobs: [...this.jobs.values()],
+      controls: [],
+      overhead: []
+    };
+  }
+
+  private captureSampling(profileId: string): { groupId: string; everyAttempts: number }[] {
+    const groups = new Map<string, number>();
+    for (const selection of this.profiles.get(profileId)!.metrics) {
+      const group = this.catalog.metrics[selection.metric]!.group;
+      const previous = groups.get(group);
+      if (previous !== undefined && previous !== selection.everyAttempts) {
+        throw new Error("Sampling must be uniform within a counter group");
+      }
+      groups.set(group, selection.everyAttempts);
+    }
+    return [...groups].map(([groupId, everyAttempts]) => ({ groupId, everyAttempts }));
+  }
+
+  private syncStore(): void {
+    const revision = this.store?.revision ?? 0;
+    if (revision !== this.lastStoreRevision) {
+      this.lastStoreRevision = revision;
+      this.publish();
+    }
+  }
+  private publish(): void {
+    this.publication = incrementSerial(this.publication);
+    if (this.listeners.size === 0 || this.notificationQueued) {
+      return;
+    }
+    this.notificationQueued = true;
+    queueMicrotask(() => {
+      this.notificationQueued = false;
+      for (const listener of this.listeners) {
+        try {
+          listener(this.publication);
+        } catch {
+          this.notificationErrors++;
+        }
+      }
+    });
+  }
+
+  private scheduleDeadline(): void {
+    if (!this.automaticDeadlines || this.disposed) {
+      return;
+    }
+    const deadline = this.capture?.deadline ?? null;
+    if (deadline === this.scheduledDeadline) {
+      return;
+    }
+    this.clearDeadline();
+    if (deadline !== null) {
+      this.scheduledDeadline = deadline;
+      this.deadlineTimer = setTimeout(
+        () => {
+          this.deadlineTimer = null;
+          this.scheduledDeadline = null;
+          this.poll();
+        },
+        Math.max(0, Math.min(0x7fffffff, deadline - this.now()))
+      );
+    }
+  }
+  private clearDeadline(): void {
+    if (this.deadlineTimer !== null) {
+      clearTimeout(this.deadlineTimer);
+    }
+    this.deadlineTimer = null;
+    this.scheduledDeadline = null;
+  }
+  private requireCapture(): CaptureSession {
+    if (!this.capture) {
+      throw new Error("No capture session");
+    }
+    return this.capture;
+  }
+  private assertFrame(frame: FrameHandle): void {
+    this.assertAlive();
+    if (!this.store?.matches(frame)) {
+      throw new Error("Frame receipt is expired");
+    }
+  }
+  private assertAlive(): void {
+    if (this.disposed) {
+      throw new Error("DevTools runtime is disposed");
+    }
+  }
+}
+
+function freezeRecord<T>(value: T): T {
+  const copy = structuredClone(value);
+  const freeze = (object: unknown): void => {
+    if (object && typeof object === "object") {
+      for (const child of Object.values(object)) {
+        freeze(child);
+      }
+      Object.freeze(object);
+    }
+  };
+  freeze(copy);
+  return copy;
+}

@@ -99,6 +99,26 @@ test("production and unsupported timestamp devices allocate nothing; bounded sta
   s.abort();
   ring.destroy();
 });
+
+test("released timing sessions cannot write into a reused physical slot", () => {
+  const f = fixture();
+  const ring = new GPUFrameTimingRing(f.device, 1, 4);
+  ring.prepare();
+  const old = ring.acquire("native");
+  old.writes("old", "compute");
+  old.abort();
+  const next = ring.acquire("native");
+  assert.equal(old.writes("stale", "compute"), undefined);
+  assert.throws(() => old.resolve(f.encoder), /resolved/);
+  assert.throws(() => old.bindSourceReceipt({}), /closed/);
+  assert.throws(() => old.begin(f.encoder), /closed/);
+  assert.equal(next.writes("next", "compute").intervalIndex, 0);
+  next.writes("next-2", "compute");
+  assert.equal(old.evidence().readbackBytes, 16);
+  assert.equal(next.evidence().readbackBytes, 32);
+  next.abort();
+  ring.destroy();
+});
 test("destroy while mapping defers physical destruction and resolves one sample", async () => {
   const f = fixture(),
     ledger = new ResourceAccounting(),
