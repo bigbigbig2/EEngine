@@ -8,6 +8,7 @@ import { SSSR_RECEIVER_BYTES } from "../reflections/SssrAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
+import { recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { resolveGpuEncoder } from "../../framegraph/FrameGraph.js";
@@ -1307,6 +1308,8 @@ export class SurfaceV4 {
       }
     }
     this.encoded = true;
+    recordNativeFact(encoder, "surface.programRoutes", state.routes.length);
+    recordNativeFact(encoder, "surface.dispatchCommands", windowCount * state.routes.length);
   }
 
   /** Macro dependency seam; callers declare every upstream product, including provider writes. */

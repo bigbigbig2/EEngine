@@ -244,6 +244,8 @@ Scope 225 和对应 FrameGraph pass 的 role 均为 `instrumentation`，只包�
 - Trace：可导出 Chrome Trace/Perfetto JSON；CPU 和 GPU 为独立 clock-domain 文件，未校准不画跨时钟 flow。
 - Compare：只读取两个已完成 capture，先校验 device/browser/features/limits/resolution/DPR/config/debug/coverage/warmup，再输出 nearest-rank p50/p95/p99、delta、样本质量和缺失原因。比较结果是证据整理，不自动宣布瓶颈或优化。
 
+B3 已接通的窄范围事实：Surface prepared route数/实际encode dispatch命令数（不是有效GPU lane），LocalLight admitted IDs（不是逐光求值），SCGI query revision/输入history有效和NativeTemporalSeed输入history有效（不是cache命中/像素接受率）。仅显式work profile采集。VSM invalidated为caster damages[3]，dirty/selected为allocation[0/1]，pending为overflowCounters[7]；稳定caster跳过producer为not-applicable，不能读旧header冒充本帧零值。
+
 ## 6. 独立 UI 方案
 
 ### 6.1 形态和边界

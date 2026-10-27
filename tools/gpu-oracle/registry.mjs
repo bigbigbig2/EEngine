@@ -11,6 +11,15 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "devtools-work",
+    file: "OEngine/tests/oracle/devtools-work-gpu.mjs",
+    url: "/OEngine/tests/oracle/devtools-work-gpu.mjs",
+    entry: "runDevToolsWorkGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description: "Actual VSM headers and Surface/LocalLight/SCGI/Temporal encode facts to query and Capture."
+  }),
+  Object.freeze({
     name: "devtools-resources",
     file: "OEngine/tests/oracle/devtools-resources-gpu.mjs",
     url: "/OEngine/tests/oracle/devtools-resources-gpu.mjs",

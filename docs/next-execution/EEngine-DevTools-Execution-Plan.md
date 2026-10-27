@@ -38,8 +38,8 @@ verifies:
 ## 1. 当前状态和推进规则
 
 - Stage A（审计、核心闭包、Hard Cutover）已完成。`DevToolsRuntime -> FrameStore` 已是唯一诊断 writer；Renderer、FrameCoordinator、FrameGraph、native scope、GPU timing/readback、queue issued serial、ResourceAccounting 和 device-loss 入口已经接通。
-- Stage B（工作证据）进行中，B1 Geometry、B2 Visibility 已闭合，已提交 `b867b707`；B3 尚未启动。用户随后明确授权 Stage C，按其只依赖 source/coverage 规则的边界先闭合，不把 B3 伪报完成。
-- Stage C 资源/驻留与启动观察已完成本节声明的 owner-local 闭环和集中局部验证；Stage D/E 尚未开始。当前返回 B3 未启动边界，D 仍依赖 B 全部完成；独立 UI/controls/debug views、Compare/正式成本资格和整合收口不得提前宣称完成。
+- Stage B（工作证据）进行中，B1 Geometry、B2 Visibility 已闭合，已提交 `b867b707`；B3 已完成下述窄范围事实闭环。用户随后明确授权 Stage C，按其只依赖 source/coverage 规则的边界先闭合，不把 B3 伪报完成。
+- Stage C 资源/驻留与启动观察已完成本节声明的 owner-local 闭环和集中局部验证；Stage D/E 尚未开始。B3 已补齐，当前进入 D；独立 UI/controls/debug views、Compare/正式成本资格和整合收口不得提前宣称完成。
 - 不恢复旧 profiler、Inspector、旧 history 或永久 adapter；不新建第二 Store、第二 readback ring、第二 feedback ring 或测试专用 production path。
 - 阶段内可暂时断链；阶段边界只允许一套 production ownership。每个大阶段结束后集中验证，未运行的实景、GPU、成本和性能项明确归属后续阶段。
 
@@ -48,7 +48,7 @@ verifies:
 | 阶段 | 交付闭环 | 依赖 | 状态 |
 |---|---|---|---|
 | A | 审计、唯一 identity/Store、GPU 异步机制、生产 Hard Cutover、旧系统删除 | 源码审计 | 已完成 |
-| B | 真实 Work Evidence：Geometry → Visibility → VSM → Surface/Lighting/Temporal | A | 当前进行 |
+| B | 真实 Work Evidence：Geometry → Visibility → VSM → Surface/Lighting/Temporal | A | 已完成 |
 | C | ResourceAccounting、Residency/Streaming、启动 jobs 与 device/recovery 观察 | B 的 source/coverage 规则，不等待 B3 效果指标 | 已完成（见第5节覆盖边界） |
 | D | 独立 DOM+Canvas2D UI、Controls、Debug Views | B、C | 未开始 |
 | E | Capture/Export/Compare、实景解释、Off/Live/Capture 成本和最终集成 | B、C、D | 未开始 |
@@ -174,6 +174,16 @@ RendererCore.beginDiagnostics
 
 **Stage B 删除边界**：删除重复 catalog ordinal、假 producer、零值填充、旧 counter consumer 和临时兼容字段；保留仍被正式 Geometry/VT/VSM owner 使用的生产反馈与资源生命周期。
 
+### B3 实现与集中验证（2026-10-27）
+
+真实 VSM caster damage word3、allocation words0/1、overflowCounters word7 经既有 counter copy/readback 接同一 Store。caster 源未变化而主动跳过时显式 not-applicable；禁用/empty 不补零，预期 producer 漏接保持 not-instrumented。invalidatedPages 仅指 caster damage，不代表全部失效原因。
+
+新增6个显式选择的 work facts：Surface prepared routes/实际编码dispatch命令数（含零工作indirect）、LocalLight admitted ID数、SCGI query revision/输入history有效、NativeTemporalSeed输入history有效。都来自真实encode owner，不是材质实例数、GPU有效lane、逐光求值、cache命中或像素接受率；不增加pass、GPU buffer、submit、扫描或readback。沿用 NativeScopes encoder binding 送入唯一Runtime，Off不分配事实记录。追加CPU descriptor不改变既有GPU ordinal，全部选择44项仍在默认48 slots内。GI/VSM禁用和empty给出明确状态。
+
+Cost Card：GPU bytes/ALU/samples/dispatch/atomic/barrier/readback/submit增量均0；CPU每个已编码owner至多2次有界catalog查询/写入，只有显式work profile增加6个既有frame slots，无独立history。保留现有VSM四字header copy；没有宣称净提速。使用现有本地producer（Local integration），无新算法移植。
+
+集中验证：typecheck、新鲜build:test通过；真实GPU `devtools-work`通过（.local/devtools-b3-close.json），覆盖实际SCGI/点光/Surface/VSM强制失效→稳定跳过、关闭GI/VSM、empty、2帧Capture。原fixture API错误和稳定跳过状态失败保存在 .local/devtools-b3-*，未改容差/伪造零值。source SHA256 fabce9b738a01bc8419d34ed25f6c1866a641cc91ecb1f0a22fdba189d697b40。GPU/scoped/page errors为空；另有403 console项，非全console无错误。未验证完整组合性能/复杂场景，归E。无旧producer/临时桥待删。
+
 ## 5. Stage C — 资源、驻留、流送与启动观察（已完成）
 
 ### 目标
@@ -288,6 +298,4 @@ RendererCore.beginDiagnostics
 
 ## 9. 当前下一步
 
-当前已按用户追加授权完成 Stage C，返回 Stage B3 未启动边界。下一轮获授权后先追踪 VSM invalidation/allocation/raster 的真实 header、copy/reset 与 pending/selected/dirty 语义，再依本节 B3 顺序闭合其他已有 owner；C的Product streaming receipt只提供延迟观察，不替代这些生产工作指标。不并行预建所有效果指标，不将 B1/B2/C 局部通过当作 Stage B、UI 或全 Renderer 验收。
-
-2026-10-27 文档重构轮次仅改文档的历史限制保持原义；随后用户授权B1/B2与提交，再追加C实现。实际生产代码改动、验证和未运行项见各自小节；B3/D/E尚未启动。
+B1/B2/C复核及B3闭合后，按用户授权实现Stage D独立UI/Controls/Debug Views；不启动E的Compare和正式成本资格。

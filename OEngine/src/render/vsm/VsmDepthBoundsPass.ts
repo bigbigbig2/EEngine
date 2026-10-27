@@ -315,6 +315,10 @@ export class VsmDepthBoundsPass {
     );
     const produce = graph.add("VSM/caster content invalidation", input, (data, resolved, context) => {
       if (!data.state.rebuildDepth && data.instanceCount === this.submittedInstanceCount) {
+        (context.encoder as ShadeGPUCommandContext).diagnostics?.counterNotApplicable(
+          "vsmDirtyPagesInvalidated",
+          "Unchanged caster source: invalidation producer intentionally skipped"
+        );
         return;
       }
       const command = context.encoder as ShadeGPUCommandContext;

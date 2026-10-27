@@ -516,6 +516,8 @@ export class ScgiRenderer {
       coneSpread: 2 / (transaction.publication.extent[1] * Math.abs(view.camera.projection_matrix[5]!)),
     });
     this.filter.encode(transaction, surfaceCacheGiFilter(settings, serial, frame.queryRevision));
+    transaction.command.diagnostics?.hostFact("gi.queryRevision", frame.queryRevision);
+    transaction.command.diagnostics?.hostFact("gi.historyInputValid", Number(frame.previousValid));
     if (frame.gather !== null) {
       frame.gather.owner.encodePrevious(frame.gather);
       frame.gather.owner.encodeRequests(frame.gather);

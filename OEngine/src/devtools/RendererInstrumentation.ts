@@ -1,5 +1,6 @@
 import { DevToolsRuntime } from "./DevToolsRuntime.js";
 import { RendererObservations, OBSERVATION_METRICS } from "./RendererObservations.js";
+import { WORK_FACTS } from "./WorkFacts.js";
 import { MetricCatalog, type InstrumentationProfile, type MetricSelection } from "./MetricCatalog.js";
 import type { CapturedConfiguration, CapturedTopology } from "./CaptureSchema.js";
 import type { FrameHandle } from "./FrameIdentity.js";
@@ -115,7 +116,7 @@ export const VSM_COUNTERS = [
     field: "vsmDirtyPagesPending",
     metric: RendererMetric.VsmPendingPages,
     id: "vsm.pendingPages",
-    source: "VsmAtlasRasterPass allocation[2]"
+    source: "VsmAtlasRasterPass overflowCounters[7]"
   }
 ] as const;
 export const GEOMETRY_COUNTERS = [
@@ -318,6 +319,7 @@ export function prepareRendererProfile(
           return (
             metric.group !== "device" &&
             metric.group !== "observation" &&
+            (metric.group !== "work" || selectedGroups.includes("work")) &&
             (metric.origin !== "gpu" ||
               (options.vsmHeaders && metric.group === "vsm") ||
               (options.geometryHeaders && metric.group === "geometry") ||
@@ -456,7 +458,8 @@ export class RendererInstrumentation {
         semanticVersion: 1,
         source: "GPUDevice event monitor"
       })),
-      ...OBSERVATION_METRICS
+      ...OBSERVATION_METRICS,
+      ...WORK_FACTS
     ];
     const catalog = new MetricCatalog(metrics, NATIVE_SCOPE_CATALOG);
     assertRendererMetricCatalogOrder(catalog);

@@ -3194,6 +3194,7 @@ export class Renderer {
         this._vsm !== null &&
         this._vsm.profile !== "shadow-disabled";
       const refinement = this._sceneRefinement.get(scene);
+      command.diagnostics?.expectVsm(vsmEnabled);
       const virtualTextures = materialPublication.bindings.some((binding) => binding.program.virtualTextures)
         ? this._graphics.texture_residency.virtualTextures
         : null;
@@ -3554,6 +3555,13 @@ export class Renderer {
       });
       const firstEncodeStartedAt = firstFrame ? performance.now() : 0;
       command.encodeCompiledGraph(compiled, graphBindings);
+      if (!localLightWork) {
+        command.diagnostics?.hostFact("lighting.admittedLocalLights", null);
+      }
+      if (!scgiFrame) {
+        command.diagnostics?.hostFact("gi.queryRevision", null);
+        command.diagnostics?.hostFact("gi.historyInputValid", null);
+      }
       if (firstFrame) {
         this.startup.firstEncodeMs = performance.now() - firstEncodeStartedAt;
       }
@@ -3567,6 +3575,7 @@ export class Renderer {
         );
       }
       this._temporalSeed.assertCompleteFrame();
+      command.diagnostics?.hostFact("temporal.historyInputValid", Number(this._temporalSeed.inputHistoryValid));
       if (temporalPolicy === "native") {
         this._nativeTemporal.assertCompleteFrame();
       }

@@ -20,6 +20,7 @@ import {
   RendererMetric
 } from "./RendererInstrumentation.js";
 import { NATIVE_SCOPE_CATALOG } from "./NativeScopeCatalog.js";
+import { WORK_FACTS } from "./WorkFacts.js";
 
 const SCOPE_CAPACITY = 1 + Math.max(...NATIVE_SCOPE_CATALOG.map((scope) => scope.id));
 
@@ -38,6 +39,7 @@ export class CommandDiagnostics {
   private ended = false;
   private issuedSerial: number | null = null;
   private released = false;
+  private vsmExpected = false;
 
   constructor(
     readonly owner: RendererInstrumentation,
@@ -57,7 +59,8 @@ export class CommandDiagnostics {
       occurrences: new Uint32Array(SCOPE_CAPACITY),
       clockDomain: frame.sessionId + "/device-" + frame.deviceEpoch,
       topologyId: null,
-      passId: null
+      passId: null,
+      fact: (id, value) => this.hostFact(id, value)
     });
     if (owner.sampleCounters(frame) || this.visibilityCountersEnabled) {
       encoder.clearBuffer(owner.counterBuffer!);
@@ -115,6 +118,23 @@ export class CommandDiagnostics {
   }
   add(metric: RendererMetric, value: number): void {
     this.sums[metric]! += value;
+  }
+  expectVsm(enabled: boolean): void {
+    this.vsmExpected = enabled;
+  }
+  counterNotApplicable(field: GpuCounterFieldName, reason: string): void {
+    const counter = VSM_COUNTERS.find((candidate) => candidate.field === field);
+    if (counter && this.owner.runtime.requestMetric(this.frame, counter.metric)) {
+      this.owner.runtime.recordMetric(this.frame, counter.metric, "not-applicable", null, reason);
+    }
+  }
+  hostFact(id: string, value: number | null): void {
+    if (this.owner.runtime.requestMetric(this.frame, id)) {
+      this.owner.runtime.recordMetric(
+        this.frame, id, value === null ? "not-applicable" : "available", value,
+        value === null ? "This attempt did not encode this owner product" : null
+      );
+    }
   }
   visibilityProduced(): void {
     if (this.visibilityCountersEnabled) {
@@ -297,7 +317,7 @@ export class CommandDiagnostics {
           this.owner.runtime.recordMetric(
             this.frame,
             counter.metric,
-            "not-applicable",
+            this.vsmExpected ? "not-instrumented" : "not-applicable",
             null,
             "Selected production branch did not execute this counter producer"
           );
@@ -367,6 +387,14 @@ export class CommandDiagnostics {
     }
     for (let metric = 0; metric < RendererMetric.VsmInvalidatedPages; metric++) {
       this.owner.runtime.recordMetric(this.frame, metric, "available", this.sums[metric]!);
+    }
+    for (const fact of WORK_FACTS) {
+      if (this.owner.runtime.requestMetric(this.frame, fact.id)) {
+        this.owner.runtime.recordMetric(
+          this.frame, fact.id, this.geometryProductPath === null ? "not-applicable" : "not-instrumented",
+          null, "No completed encode receipt for this owner fact"
+        );
+      }
     }
     this.owner.runtime.endAttempt(this.frame, outcome);
   }

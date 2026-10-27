@@ -2125,6 +2125,8 @@ Kooch当前All Rights Reserved不可直接移植；Quasar/NullGraph/Render-Tech-
 
 ## R08 — DevTools / Profiling：本地机制复用与工具参考
 
+2026-10-27 B3：Local integration，直接复用本仓库VsmDepthBoundsPass damages[3]、VsmAtlasRasterPass allocation[0/1]/overflowCounters[7] → CommandDiagnostics → 既有GPU counter readback → Store。SurfaceV4、LocalLightWorkGenerator、ScgiRenderer、NativeTemporalSeed真实encode事实 → NativeScopes/hostFact → Store/Capture；无外部算法移植，无新增GPU工作。稳定caster显式跳过不读陈旧header。覆盖与验证仅按执行计划B3。
+
 2026-10-27 Stage C（**Local integration / direct reuse**）：固定本地基线`b867b707`，沿本仓库现有许可，不引入新外部代码或adoption。`gpu/ResourceAccounting::created/setRetired/destroyed/snapshot` → 显式分组checkpoint；`GeometryPageStreamingRuntime::consumeAfterCompletion/evidence`、`VirtualTextureResidency::observe/reconcileDemand`、`TextureResidency::evidence`及纹理准备completed callback → `devtools/RendererObservations` → 原`DevToolsRuntime`目录 → cold query/Capture/JSON。`PipelineCompilationQueue::run/pump/stop`与`RendererCore`真实prepare/admission/hidden-image/first-scene-submit/feedback边界 → 同目录job records。保留原16-credit编译、串行image batch、既有生产feedback identity/view校验、submit/fence/retire、缺页/失败/恢复语义；无新ring、readback、shader或submit。旧feedback未暴露exact FrameKey/issued serial时如实保留null和producer index/view，不迁出或简化生产算法。真实Renderer和VT primary/query接线局部验证已通过，cost、未覆盖的多Product/eviction/故障压力与正式性能责任只见执行计划Stage C；独立VSM工作证据仍属B3，UI/Compare/正式资格仍属D/E。
 
 2026-10-27，源码审评与目标设计后，已按授权完成Stage 0–2本地重构与生产切换；未提升外部adoption/性能资格。

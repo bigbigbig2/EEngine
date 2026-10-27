@@ -549,6 +549,7 @@ export class LocalLightWorkGenerator {
       void command.gpuDone.then(completed, completed);
     });
     const encoder = command.gpu_encoder;
+    command.diagnostics?.hostFact("lighting.admittedLocalLights", frame.request.publication.ids.length);
     encoder.clearBuffer(allocation.scratch);
     encoder.clearBuffer(allocation.indirect);
     encoder.clearBuffer(
