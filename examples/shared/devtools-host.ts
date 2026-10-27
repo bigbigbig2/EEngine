@@ -128,6 +128,7 @@ export function createDevToolsHost(options: {
         }
       });
       runtime.capturePrepared();
+      owner().observeDevToolsResources();
       return runtime.captureProgress;
     },
     capture() {
@@ -152,11 +153,12 @@ export function createDevToolsHost(options: {
       owner().setVsmSettings(settings);
     },
     resources() {
+      const renderer = owner();
+      const id = renderer.observeDevToolsResources();
       return {
-        observedAtHostMs: performance.now(),
-        sourceFrame: null,
-        ledger: owner().graphics.resource_accounting.snapshot(),
-        coverage: "Tracked engine resources; not driver VRAM"
+        id,
+        records: renderer.devtools.observationRecords(),
+        dropped: renderer.devtools.droppedAuxiliaryRecords
       };
     },
     setEffects(settings: {

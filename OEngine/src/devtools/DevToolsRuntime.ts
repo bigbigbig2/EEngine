@@ -113,6 +113,11 @@ export class DevToolsRuntime {
   private capturedMetadata: CaptureMetadata | null = null;
   private captureId = 0;
   private jobSequence = 0;
+  private observationSequence = 0;
+  private auxiliaryDrops = 0;
+  private captureAuxiliaryBegin = 0;
+  private capturedAuxiliaryDrops = 0;
+  private readonly observedJobs = new Set<number>();
   private baseMode: "off" | "live" = "off";
   private liveProfileId: string | null = null;
   private disposed = false;
@@ -297,6 +302,9 @@ export class DevToolsRuntime {
     }
     if (mode === "off" && this.capture && !this.capture.terminal) {
       this.capture.stop("mode-off", this.now());
+    }
+    if (mode === "off") {
+      this.cancelObservedJobs("observation-mode-off", this.now());
     }
     this.baseMode = mode;
     this.poll();
@@ -537,6 +545,7 @@ export class DevToolsRuntime {
   replaceDevice(): number {
     this.assertAlive();
     const now = this.now();
+    this.cancelObservedJobs("device-replaced", now);
     this.capture?.stop("device-replaced", now);
     if (this.store) {
       for (const handle of this.store.handles()) {
@@ -590,6 +599,7 @@ export class DevToolsRuntime {
   recordObservation(observation: CapturedObservation, frame: FrameHandle | null = null): void {
     this.assertAlive();
     validateObservation(observation, this.catalog, this.sessionId);
+    this.observationSequence = Math.max(this.observationSequence, observation.id);
     if (frame) {
       this.assertFrame(frame);
     }
@@ -598,6 +608,175 @@ export class DevToolsRuntime {
       this.store!.attach(frame, "observation", observation.id);
     }
     this.syncStore();
+  }
+
+  observationRecords(): readonly CapturedObservation[] {
+    return [...this.observations.values()];
+  }
+  get droppedAuxiliaryRecords(): number {
+    return this.auxiliaryDrops;
+  }
+  get deviceEpoch(): number {
+    return this.identity.deviceEpoch;
+  }
+  get acceptsObservations(): boolean {
+    return (
+      !this.disposed && !this.capture?.terminal && (this.mode !== "off" || this.capture?.state === "draining")
+    );
+  }
+
+  /** Cold/event path. Capacity drops diagnostics, never the production operation. */
+  observe(
+    input: Omit<CapturedObservation, "id" | "metrics">,
+    facts: Readonly<Record<string, number | null>>
+  ): number | null {
+    if (
+      !this.acceptsObservations ||
+      (input.provenance && input.provenance.deviceEpoch !== this.deviceEpoch)
+    ) {
+      return null;
+    }
+    const id = (this.observationSequence = incrementSerial(this.observationSequence));
+    const observation: CapturedObservation = {
+      ...input,
+      id,
+      metrics: Object.entries(facts).map(([metricId, value]) => ({
+        metricId,
+        source: { kind: "observation", id },
+        status: value === null ? "unknown" : "available",
+        value,
+        reason: value === null ? "Producer does not expose this fact" : null,
+        observedAtHostMs: input.observedAtHostMs
+      }))
+    };
+    validateObservation(observation, this.catalog, this.sessionId);
+    this.reclaimAuxiliary();
+    try {
+      this.recordObservation(observation);
+      return id;
+    } catch (error) {
+      if (!(error instanceof RangeError)) {
+        throw error;
+      }
+      this.auxiliaryDrops++;
+      this.publish();
+      return null;
+    }
+  }
+
+  beginObservedJob(
+    owner: string,
+    kind: string,
+    sourceFrame: FrameKey | null = null,
+    queued = false
+  ): { id: number; deviceEpoch: number } | null {
+    if (!this.acceptsObservations || this.capture?.state === "draining") {
+      return null;
+    }
+    this.reclaimAuxiliary();
+    const id = this.allocateJobId(),
+      now = this.now();
+    try {
+      this.recordJob({
+        id,
+        deviceEpoch: this.deviceEpoch,
+        parentJobId: null,
+        owner,
+        kind,
+        state: queued ? "queued" : "running",
+        queuedAtHostMs: now,
+        startedAtHostMs: queued ? null : now,
+        endedAtHostMs: null,
+        reason: null,
+        sourceFrame: sourceFrame
+          ? {
+              sessionId: sourceFrame.sessionId,
+              deviceEpoch: sourceFrame.deviceEpoch,
+              attemptSerial: sourceFrame.attemptSerial
+            }
+          : null,
+        metrics: []
+      });
+      this.observedJobs.add(id);
+      return { id, deviceEpoch: this.deviceEpoch };
+    } catch (error) {
+      if (!(error instanceof RangeError)) {
+        throw error;
+      }
+      this.auxiliaryDrops++;
+      this.publish();
+      return null;
+    }
+  }
+  startObservedJob(receipt: { id: number; deviceEpoch: number } | null): void {
+    if (!receipt || this.disposed || receipt.deviceEpoch !== this.deviceEpoch) {
+      return;
+    }
+    const job = this.jobs.get(receipt.id);
+    if (job?.state === "queued") {
+      this.updateJob({ ...job, state: "running", startedAtHostMs: this.now() });
+    }
+  }
+  endObservedJob(
+    receipt: { id: number; deviceEpoch: number } | null,
+    state: "succeeded" | "failed" | "cancelled",
+    reason: string | null = null
+  ): void {
+    if (!receipt || this.disposed || receipt.deviceEpoch !== this.deviceEpoch) {
+      return;
+    }
+    const job = this.jobs.get(receipt.id);
+    if (!job || (job.state !== "running" && job.state !== "queued")) {
+      return;
+    }
+    this.updateJob({
+      ...job,
+      state,
+      reason: reason?.slice(0, 256) ?? null,
+      endedAtHostMs: this.now()
+    });
+    this.observedJobs.delete(job.id);
+    this.poll();
+  }
+  private cancelObservedJobs(reason: string, now: number): void {
+    for (const job of this.jobs.values()) {
+      if (job.owner !== "GPUDevice" && (job.state === "running" || job.state === "queued")) {
+        this.updateJob({
+          ...job,
+          state: "cancelled",
+          reason,
+          endedAtHostMs: now
+        });
+        this.observedJobs.delete(job.id);
+      }
+    }
+  }
+  private reclaimAuxiliary(): void {
+    // A Capture pins its complete directory until release. Live keeps a bounded tail.
+    if (this.capture) {
+      return;
+    }
+    const references = this.store?.directoryReferences();
+    if (this.observations.size >= this.budget.maxObservations) {
+      for (const id of this.observations.keys()) {
+        if (!references?.observations.has(id)) {
+          this.observations.delete(id);
+          break;
+        }
+      }
+    }
+    if (this.jobs.size >= this.budget.maxJobs) {
+      for (const [id, job] of this.jobs) {
+        if (
+          !references?.jobs.has(id) &&
+          ["succeeded", "failed", "cancelled"].includes(job.state) &&
+          ![...this.jobs.values()].some((child) => child.parentJobId === id)
+        ) {
+          this.jobs.delete(id);
+          break;
+        }
+      }
+    }
   }
 
   allocateJobId(): number {
@@ -639,6 +818,7 @@ export class DevToolsRuntime {
       ["succeeded", "failed", "cancelled"].includes(previous.state) ||
       previous.owner !== job.owner ||
       previous.kind !== job.kind ||
+      previous.deviceEpoch !== job.deviceEpoch ||
       previous.parentJobId !== job.parentJobId ||
       previous.queuedAtHostMs !== job.queuedAtHostMs ||
       (previous.startedAtHostMs !== null && previous.startedAtHostMs !== job.startedAtHostMs) ||
@@ -668,6 +848,7 @@ export class DevToolsRuntime {
       throw new Error("Capture profile is not prepared");
     }
     validateCaptureLimits(options.limits);
+    this.captureAuxiliaryBegin = this.auxiliaryDrops;
     if (
       !captureFitsBudget(options.limits, this.budget) ||
       options.limits.maxBytes > this.maxCaptureBytes ||
@@ -748,8 +929,8 @@ export class DevToolsRuntime {
     return parseCaptureJson(json, {
       maxBytes: this.maxCaptureBytes,
       maxFrames: this.budget.captureFrames,
-      maxMetrics: this.catalog.metrics.length,
-      maxScopes: this.catalog.scopes.length,
+      maxMetrics: Math.max(1, this.catalog.metrics.length),
+      maxScopes: Math.max(1, this.catalog.scopes.length),
       maxFrameSamples: this.budget.metricsPerFrame + this.budget.spansPerFrame,
       maxAuxiliaryRecords: Math.max(this.budget.maxJobs, this.budget.maxObservations),
       maxDirectoryVersions: Math.max(this.budget.maxTopologyVersions, this.budget.maxConfigurationVersions)
@@ -764,6 +945,7 @@ export class DevToolsRuntime {
     }
     const metadata = this.capturedMetadata;
     const range = capture.range(this.captureSampling(capture.profileId));
+    range.auxiliaryDroppedRecords = this.capturedAuxiliaryDrops;
     const store = this.store!;
     const chunks = function* (): IterableIterator<string> {
       yield "{";
@@ -803,7 +985,13 @@ export class DevToolsRuntime {
   poll(at = this.now()): void {
     finiteTime(at);
     const capture = this.capture;
-    if (capture && this.store && capture.poll(at, this.store)) {
+    const jobsPending = capture?.state === "draining" && this.observedJobs.size > 0;
+    if (jobsPending && at >= capture!.deadline!) {
+      capture!.stop("capture-job-drain-timeout", at);
+      this.cancelObservedJobs("capture-job-drain-timeout", at);
+    }
+    if (capture && this.store && (!jobsPending || at >= capture.deadline!) && capture.poll(at, this.store)) {
+      this.capturedAuxiliaryDrops = this.auxiliaryDrops - this.captureAuxiliaryBegin;
       this.capturedMetadata = this.freezeCaptureMetadata(capture);
       this.publish();
     }
@@ -838,6 +1026,7 @@ export class DevToolsRuntime {
       return;
     }
     const now = this.now();
+    this.cancelObservedJobs("runtime-disposed", now);
     this.baseMode = "off";
     this.capture?.stop("runtime-disposed", now);
     if (this.store) {
@@ -952,7 +1141,11 @@ export class DevToolsRuntime {
   }
 
   private checkDirectoryBytes(): void {
-    const bytes = new TextEncoder().encode(JSON.stringify(this.directoryPayload())).byteLength;
+    const reserve = [...this.jobs.values()].reduce(
+      (sum, job) => sum + (job.state === "queued" ? 4096 : job.state === "running" ? 2048 : 0),
+      0
+    );
+    const bytes = new TextEncoder().encode(JSON.stringify(this.directoryPayload())).byteLength + reserve;
     if (bytes > this.budget.maxDirectoryBytes) {
       throw new RangeError("Diagnostics directory byte capacity exceeded");
     }
@@ -985,6 +1178,22 @@ export class DevToolsRuntime {
   private freezeCaptureMetadata(capture: CaptureSession): CaptureMetadata {
     const epochs = new Set<number>();
     const clocks = new Set<string>();
+    for (const observation of this.observations.values()) {
+      if (observation.provenance) {
+        epochs.add(observation.provenance.deviceEpoch);
+      }
+      if (observation.sourceFrame) {
+        epochs.add(observation.sourceFrame.deviceEpoch);
+      }
+    }
+    for (const job of this.jobs.values()) {
+      if (job.deviceEpoch !== undefined) {
+        epochs.add(job.deviceEpoch);
+      }
+      if (job.sourceFrame) {
+        epochs.add(job.sourceFrame.deviceEpoch);
+      }
+    }
     for (const frame of capture.handles) {
       epochs.add(frame.deviceEpoch);
       for (const timing of this.store!.snapshot(frame)!.timings) {

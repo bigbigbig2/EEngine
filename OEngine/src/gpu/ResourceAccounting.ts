@@ -29,6 +29,17 @@ export interface ResourceCategorySnapshot {
 }
 
 export interface ResourceAccountingSnapshot {
+  readonly revision: number;
+  readonly resources: readonly {
+    owner: string;
+    category: string;
+    kind: string;
+    liveCount: number;
+    retiredCount: number;
+    knownLogicalBytes: number;
+    estimatedFootprintBytes: number;
+    unknownSizeCount: number;
+  }[];
   readonly totalBytes: number;
   readonly peakBytes: number;
   readonly liveBytes: number;
@@ -43,6 +54,7 @@ export interface ResourceAccountingSnapshot {
 }
 
 export class ResourceAccounting {
+  private revision = 0;
   private nextId = 1;
   private currentBytes = 0;
   private peakBytes = 0;
@@ -67,15 +79,21 @@ export class ResourceAccounting {
         if (
           existing.bytes !== input.bytes ||
           existing.owner !== input.owner ||
-          existing.kind !== input.kind
+          existing.kind !== input.kind ||
+          existing.category !== (input.category ?? "resident")
         ) {
           throw new Error("Physical resource has conflicting accounting owners");
         }
         return existing;
       }
     }
-    const handle = Object.freeze({ ...input, category: input.category ?? "resident", id: this.nextId++ });
+    const handle = Object.freeze({
+      ...input,
+      category: input.category ?? "resident",
+      id: this.nextId++
+    });
     this.resources.set(handle.id, handle);
+    this.revision++;
     if (physical) {
       this.physical.set(physical, handle);
     }
@@ -83,7 +101,11 @@ export class ResourceAccounting {
     this.peakBytes = Math.max(this.peakBytes, this.currentBytes);
     this.livePeakBytes = Math.max(this.livePeakBytes, this.currentBytes - this.retiredBytes);
     this.createdCount++;
-    const category = this.categoryStats.get(handle.category) ?? { bytes: 0, peakBytes: 0, count: 0 };
+    const category = this.categoryStats.get(handle.category) ?? {
+      bytes: 0,
+      peakBytes: 0,
+      count: 0
+    };
     category.bytes += handle.bytes;
     category.count++;
     category.peakBytes = Math.max(category.peakBytes, category.bytes);
@@ -97,6 +119,7 @@ export class ResourceAccounting {
       throw new Error(`Resource ${handle.id} is already released, unknown, or belongs to another ledger`);
     }
     this.resources.delete(handle.id);
+    this.revision++;
     this.currentBytes -= current.bytes;
     if (this.retired.delete(handle.id)) {
       this.retiredBytes -= current.bytes;
@@ -112,37 +135,72 @@ export class ResourceAccounting {
       throw new Error("Unknown accounting resource");
     }
     if (retired && !this.retired.has(handle.id)) {
+      this.revision++;
       this.retired.add(handle.id);
       this.retiredBytes += handle.bytes;
     }
     if (!retired && this.retired.delete(handle.id)) {
+      this.revision++;
       this.retiredBytes -= handle.bytes;
     }
     this.retiredPeakBytes = Math.max(this.retiredPeakBytes, this.retiredBytes);
     this.livePeakBytes = Math.max(this.livePeakBytes, this.currentBytes - this.retiredBytes);
   }
 
-  snapshot(): ResourceAccountingSnapshot {
+  snapshot(includeResourceRows = false): ResourceAccountingSnapshot {
     const counts: Record<AccountedResourceKind, number> = {
       buffer: 0,
       texture: 0,
       sampler: 0,
       bindGroup: 0,
-      pipeline: 0,
+      pipeline: 0
     };
     const ownerBytes: Record<string, Record<AccountedResourceKind, number>> = {};
+    const rows = includeResourceRows
+      ? new Map<string, ResourceAccountingSnapshot["resources"][number]>()
+      : null;
     for (const resource of this.resources.values()) {
+      if (rows) {
+        const key = JSON.stringify([resource.owner, resource.category, resource.kind]);
+        let row = rows.get(key);
+        if (!row) {
+          row = {
+            owner: resource.owner,
+            category: resource.category,
+            kind: resource.kind,
+            liveCount: 0,
+            retiredCount: 0,
+            knownLogicalBytes: 0,
+            estimatedFootprintBytes: 0,
+            unknownSizeCount: 0
+          };
+          rows.set(key, row);
+        }
+        row.liveCount++;
+        row.retiredCount += Number(this.retired.has(resource.id));
+        if (resource.kind === "buffer") {
+          row.knownLogicalBytes += resource.bytes;
+        } else if (resource.kind === "texture" && resource.bytes > 0) {
+          row.estimatedFootprintBytes += resource.bytes;
+        } else {
+          row.unknownSizeCount++;
+        }
+      }
       counts[resource.kind]++;
       const owner = (ownerBytes[resource.owner] ??= {
         buffer: 0,
         texture: 0,
         sampler: 0,
         bindGroup: 0,
-        pipeline: 0,
+        pipeline: 0
       });
       owner[resource.kind] += resource.bytes;
     }
     return Object.freeze({
+      revision: this.revision,
+      resources: rows
+        ? Object.freeze([...rows.values()].map((row) => Object.freeze(row)))
+        : EMPTY_RESOURCE_ROWS,
       totalBytes: this.currentBytes,
       peakBytes: this.peakBytes,
       liveBytes: this.currentBytes - this.retiredBytes,
@@ -156,21 +214,23 @@ export class ResourceAccounting {
         Object.fromEntries(
           [...this.categoryStats.entries()].map(([category, values]) => [
             category,
-            Object.freeze({ ...values }),
-          ]),
-        ),
+            Object.freeze({ ...values })
+          ])
+        )
       ),
       owners: Object.freeze(
         Object.fromEntries(
           Object.entries(ownerBytes).map(([owner, values]) => [
             owner,
-            Object.freeze(Object.fromEntries(Object.entries(values).filter(([, bytes]) => bytes > 0))),
-          ]),
-        ),
-      ),
+            Object.freeze(Object.fromEntries(Object.entries(values).filter(([, bytes]) => bytes > 0)))
+          ])
+        )
+      )
     });
   }
 }
+
+const EMPTY_RESOURCE_ROWS: ResourceAccountingSnapshot["resources"] = Object.freeze([]);
 
 interface TextureBlockInfo {
   readonly width: number;
@@ -220,7 +280,7 @@ const FORMAT_BYTES: Readonly<Record<string, number>> = {
   depth24plus: 4,
   "depth24plus-stencil8": 4,
   depth32float: 4,
-  "depth32float-stencil8": 8,
+  "depth32float-stencil8": 8
 };
 
 const COMPRESSED_FORMAT_BLOCKS: Readonly<Record<string, TextureBlockInfo>> = {
@@ -247,7 +307,7 @@ const COMPRESSED_FORMAT_BLOCKS: Readonly<Record<string, TextureBlockInfo>> = {
   "eac-r11unorm": block(4, 4, 8),
   "eac-r11snorm": block(4, 4, 8),
   "eac-rg11unorm": block(4, 4, 16),
-  "eac-rg11snorm": block(4, 4, 16),
+  "eac-rg11snorm": block(4, 4, 16)
 };
 
 export function estimateBufferBytes(input: { readonly size: number }): number {

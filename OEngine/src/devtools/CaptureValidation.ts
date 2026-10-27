@@ -162,6 +162,9 @@ export function validateCaptureDocument(
   }
   uniqueStrings(array(document.capture.reasons, "capture reasons", 16), "capture reason");
   assertSerial(document.capture.warmupSuccessfulFrames, "warmup count");
+  if (document.capture.auxiliaryDroppedRecords !== undefined) {
+    assertSerial(document.capture.auxiliaryDroppedRecords, "dropped auxiliary records");
+  }
   time(document.capture.beginHostMs);
   time(document.capture.stopHostMs);
   time(document.capture.finalizedHostMs);
@@ -556,6 +559,17 @@ export function validateObservation(
     validateFrameKey(observation.sourceFrame, sessionId);
   }
   nullableSerial(observation.sourceRevision);
+  if (observation.provenance !== undefined) {
+    const source = observation.provenance;
+    text(source.owner, "observation owner");
+    assertSerial(source.deviceEpoch, "observation device epoch");
+    nullableSerial(source.rendererFrameIndex);
+    nullableSerial(source.submissionSerial);
+    nullableSerial(source.viewRevision);
+    if (observation.sourceFrame && observation.sourceFrame.deviceEpoch !== source.deviceEpoch) {
+      throw new Error("Observation provenance belongs to another device epoch");
+    }
+  }
   time(observation.observedAtHostMs);
   if (typeof observation.complete !== "boolean") {
     throw new Error("Invalid observation completeness");
@@ -609,6 +623,9 @@ export function validateJob(job: CapturedJob, catalog: MetricCatalog, sessionId:
     "metrics"
   ]);
   assertSerial(job.id, "job id");
+  if (job.deviceEpoch !== undefined) {
+    assertSerial(job.deviceEpoch, "job device epoch");
+  }
   nullableSerial(job.parentJobId);
   text(job.owner, "job owner");
   text(job.kind, "job kind");
@@ -629,6 +646,9 @@ export function validateJob(job: CapturedJob, catalog: MetricCatalog, sessionId:
   }
   if (job.sourceFrame !== null) {
     validateFrameKey(job.sourceFrame, sessionId);
+    if (job.deviceEpoch !== undefined && job.sourceFrame.deviceEpoch !== job.deviceEpoch) {
+      throw new Error("Job source belongs to another device epoch");
+    }
   }
   for (const sample of array(job.metrics, "job samples", 4096)) {
     validateMetricSample(sample, catalog, sessionId);

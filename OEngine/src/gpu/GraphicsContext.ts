@@ -22,6 +22,7 @@ import {
 } from "./GPUDescriptorCaches.js";
 import { GPUBufferWrapper } from "./GPUBufferWrapper.js";
 import { RendererInstrumentation } from "../devtools/RendererInstrumentation.js";
+import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 import type { RendererDiagnosticExperiment } from "../render/RendererConfig.js";
 import { GpuAssetStore, type GpuAssetStoreOptions } from "./GpuAssetStore.js";
 import { GpuScene } from "./GpuScene.js";
@@ -114,6 +115,7 @@ export class GraphicsContext {
     this.instrumentation = instrumentation;
     this.assetStoreOptions = assetStoreOptions;
     instrumentation.attach(device, this.resource_accounting);
+    PipelineCompilationQueue.forDevice(device).diagnostics = instrumentation.runtime;
     this.collectionLimitsValue = new GPUCollectionLimits(device);
     this.buffer_allocator_main = new GPUBufferAllocator(device, this.resource_accounting);
     this.buffer_allocator_native = new GPUNativeBufferAllocator(device);

@@ -138,6 +138,7 @@ export class VirtualTextureResidency {
   private queryGrantEpoch = -1;
   private readonly queryGrants = new Set<Page>();
   private readonly lastQueryGrant = new Map<Page, number>();
+  private readonly diagnosticDeviceEpoch: number;
   private mappingCandidate: { command: ShadeGPUCommandContext; generation: number } | null = null;
 
   constructor(
@@ -145,6 +146,7 @@ export class VirtualTextureResidency {
     private readonly transcoder: ImageTextureTranscoder,
     settings?: Partial<VirtualTextureSettings>
   ) {
+    this.diagnosticDeviceEpoch = graphics.instrumentation.runtime.deviceEpoch;
     this.settings = virtualTextureSettings(settings);
     const device = graphics.device;
     if (
@@ -169,7 +171,10 @@ export class VirtualTextureResidency {
     device.queue.writeTexture(
       { texture: this.table },
       initial,
-      { bytesPerRow: VT_TABLE_WIDTH * 8, rowsPerImage: VT_PAGE_CAPACITY / VT_TABLE_WIDTH },
+      {
+        bytesPerRow: VT_TABLE_WIDTH * 8,
+        rowsPerImage: VT_PAGE_CAPACITY / VT_TABLE_WIDTH
+      },
       [VT_TABLE_WIDTH, VT_PAGE_CAPACITY / VT_TABLE_WIDTH, 1]
     );
     this.feedback = new VirtualTextureFeedback(
@@ -740,6 +745,30 @@ export class VirtualTextureResidency {
       }
     }
     this.reconcileDemand();
+    const observations = this.graphics.instrumentation.observations;
+    if (
+      this.diagnosticDeviceEpoch === observations.runtime.deviceEpoch &&
+      observations.runtime.acceptsObservations &&
+      (observations.runtime.mode === "capture" || value.frame % 30 === 0)
+    ) {
+      observations.facts(
+        query ? "VirtualTextureResidency/query" : "VirtualTextureResidency/primary",
+        this.residencyRevision,
+        {
+          "vt.wanted": value.wanted.length,
+          "vt.used": value.used.length,
+          "vt.missing": query ? null : this.lastDemand.missing,
+          "vt.uploadBytes": this.uploadedBytes,
+          "vt.evictions": this.evictions
+        },
+        value.frame,
+        true,
+        value.view,
+        [
+          "Accepted feedback only; snapshot identity checked by owner; exact FrameKey/issued serial unavailable"
+        ]
+      );
+    }
   }
 
   private reconcileDemand(): void {

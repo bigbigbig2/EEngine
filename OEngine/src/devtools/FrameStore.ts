@@ -831,20 +831,33 @@ export class FrameStore {
     this.frameReasons[handle.slot] ??= reason;
     this.publish(handle.slot);
   }
-  directoryReferences(): { topologies: Set<number>; configurations: Set<number> } {
+  directoryReferences(): {
+    topologies: Set<number>;
+    configurations: Set<number>;
+    jobs: Set<number>;
+    observations: Set<number>;
+  } {
     const topologies = new Set<number>(),
       configurations = new Set<number>();
+    const jobs = new Set<number>(),
+      observations = new Set<number>();
     for (let slot = 0; slot < this.profiles.length; slot++) {
       if (!this.profiles[slot]) {
         continue;
       }
       configurations.add(this.get(slot, H.Config));
+      for (const id of this.jobIds[slot]!) {
+        jobs.add(id);
+      }
+      for (const id of this.observationIds[slot]!) {
+        observations.add(id);
+      }
       const topology = this.get(slot, H.Topology);
       if (topology >= 0) {
         topologies.add(topology);
       }
     }
-    return { topologies, configurations };
+    return { topologies, configurations, jobs, observations };
   }
 
   attach(handle: FrameHandle, kind: "job" | "observation", id: number): void {

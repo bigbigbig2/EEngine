@@ -1,4 +1,5 @@
 import { DevToolsRuntime } from "./DevToolsRuntime.js";
+import { RendererObservations, OBSERVATION_METRICS } from "./RendererObservations.js";
 import { MetricCatalog, type InstrumentationProfile, type MetricSelection } from "./MetricCatalog.js";
 import type { CapturedConfiguration, CapturedTopology } from "./CaptureSchema.js";
 import type { FrameHandle } from "./FrameIdentity.js";
@@ -316,6 +317,7 @@ export function prepareRendererProfile(
           const metric = runtime.catalog.metrics[selection.metric]!;
           return (
             metric.group !== "device" &&
+            metric.group !== "observation" &&
             (metric.origin !== "gpu" ||
               (options.vsmHeaders && metric.group === "vsm") ||
               (options.geometryHeaders && metric.group === "geometry") ||
@@ -331,6 +333,7 @@ export function prepareRendererProfile(
 /** Renderer producer/resource owner, never a second profiler or history. Runtime is the only writer/store. */
 export class RendererInstrumentation {
   readonly runtime: DevToolsRuntime;
+  readonly observations: RendererObservations;
   readonly metricCount =
     CPU_METRICS.length +
     VSM_COUNTERS.length +
@@ -452,7 +455,8 @@ export class RendererInstrumentation {
         aggregation: "last" as const,
         semanticVersion: 1,
         source: "GPUDevice event monitor"
-      }))
+      })),
+      ...OBSERVATION_METRICS
     ];
     const catalog = new MetricCatalog(metrics, NATIVE_SCOPE_CATALOG);
     assertRendererMetricCatalogOrder(catalog);
@@ -463,6 +467,7 @@ export class RendererInstrumentation {
       onProfilePrepare: (profile) => this.prepare(profile),
       onInstrumentationIdle: () => this.retire()
     });
+    this.observations = new RendererObservations(this.runtime);
     for (const mode of ["live", "capture"] as const) {
       // Prepare only the host defaults. Optional counter combinations are
       // negotiated on demand by prepareRendererProfile against this Store.

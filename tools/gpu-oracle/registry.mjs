@@ -11,6 +11,17 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "devtools-resources",
+    file: "OEngine/tests/oracle/devtools-resources-gpu.mjs",
+    url: "/OEngine/tests/oracle/devtools-resources-gpu.mjs",
+    entry: "runDevToolsResourcesGpu",
+    allowPrefixes: [".local/extreme-web-asset/"],
+    requiredFeatures: ["texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description: "Physical resource retirement and existing primary/query VT feedback to canonical observations and Capture."
+  }),
+  Object.freeze({
     name: "devtools-visibility",
     file: "OEngine/tests/oracle/devtools-visibility-gpu.mjs",
     url: "/OEngine/tests/oracle/devtools-visibility-gpu.mjs",

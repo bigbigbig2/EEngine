@@ -8,6 +8,10 @@ verifies:
     - OEngine/src/framegraph
     - OEngine/src/gpu/GpuQueueEvidence.ts
     - OEngine/src/gpu/ResourceAccounting.ts
+    - OEngine/src/gpu/PipelineCompilationQueue.ts
+    - OEngine/src/gpu/VirtualTextureResidency.ts
+    - OEngine/src/gpu/GeometryPageStreamingRuntime.ts
+    - OEngine/src/gpu/TextureResidency.ts
     - OEngine/src/render/FrameCoordinator.ts
     - OEngine/src/render/pipeline/RendererCore.ts
     - OEngine/src/render/program/FrameProgramLowering.ts
@@ -20,6 +24,8 @@ verifies:
     - OEngine/src/shaders/virtual_geometry_work.ts
     - OEngine/tests/oracle/devtools-geometry-gpu.mjs
     - OEngine/tests/oracle/devtools-visibility-gpu.mjs
+    - OEngine/tests/oracle/devtools-resources-gpu.mjs
+    - OEngine/tests/unit/devtools-observations.test.mjs
     - OEngine/src/debug/RenderDebugView.ts
     - examples/shared/devtools-host.ts
     - validation
@@ -32,8 +38,8 @@ verifies:
 ## 1. 当前状态和推进规则
 
 - Stage A（审计、核心闭包、Hard Cutover）已完成。`DevToolsRuntime -> FrameStore` 已是唯一诊断 writer；Renderer、FrameCoordinator、FrameGraph、native scope、GPU timing/readback、queue issued serial、ResourceAccounting 和 device-loss 入口已经接通。
-- Stage B（工作证据）进行中，B1 Geometry、B2 Visibility 已闭合；用户追加授权 B2 后完成下述局部验证，当前停在 B3 未启动边界。
-- Stage C–E 尚未开始：资源/驻留与启动观察、独立 UI/controls/debug views、Capture/Compare/成本资格和整合收口均不得提前宣称完成。
+- Stage B（工作证据）进行中，B1 Geometry、B2 Visibility 已闭合，已提交 `b867b707`；B3 尚未启动。用户随后明确授权 Stage C，按其只依赖 source/coverage 规则的边界先闭合，不把 B3 伪报完成。
+- Stage C 资源/驻留与启动观察已完成本节声明的 owner-local 闭环和集中局部验证；Stage D/E 尚未开始。当前返回 B3 未启动边界，D 仍依赖 B 全部完成；独立 UI/controls/debug views、Compare/正式成本资格和整合收口不得提前宣称完成。
 - 不恢复旧 profiler、Inspector、旧 history 或永久 adapter；不新建第二 Store、第二 readback ring、第二 feedback ring 或测试专用 production path。
 - 阶段内可暂时断链；阶段边界只允许一套 production ownership。每个大阶段结束后集中验证，未运行的实景、GPU、成本和性能项明确归属后续阶段。
 
@@ -43,7 +49,7 @@ verifies:
 |---|---|---|---|
 | A | 审计、唯一 identity/Store、GPU 异步机制、生产 Hard Cutover、旧系统删除 | 源码审计 | 已完成 |
 | B | 真实 Work Evidence：Geometry → Visibility → VSM → Surface/Lighting/Temporal | A | 当前进行 |
-| C | ResourceAccounting、Residency/Streaming、启动 jobs 与 device/recovery 观察 | B 的 source/coverage 规则 | 未开始 |
+| C | ResourceAccounting、Residency/Streaming、启动 jobs 与 device/recovery 观察 | B 的 source/coverage 规则，不等待 B3 效果指标 | 已完成（见第5节覆盖边界） |
 | D | 独立 DOM+Canvas2D UI、Controls、Debug Views | B、C | 未开始 |
 | E | Capture/Export/Compare、实景解释、Off/Live/Capture 成本和最终集成 | B、C、D | 未开始 |
 
@@ -168,7 +174,7 @@ RendererCore.beginDiagnostics
 
 **Stage B 删除边界**：删除重复 catalog ordinal、假 producer、零值填充、旧 counter consumer 和临时兼容字段；保留仍被正式 Geometry/VT/VSM owner 使用的生产反馈与资源生命周期。
 
-## 5. Stage C — 资源、驻留、流送与启动观察
+## 5. Stage C — 资源、驻留、流送与启动观察（已完成）
 
 ### 目标
 
@@ -176,7 +182,7 @@ RendererCore.beginDiagnostics
 
 ### 主要模块与步骤
 
-1. 以 `ResourceAccounting.snapshot()` 为当前观察源，核对 physical dedup、retire/fence、abort/retry、resize、device loss、double destroy；未知 driver bytes 保持 unknown。
+1. 以 `ResourceAccounting.snapshot(true)` 为显式冷 checkpoint 源，核对 physical dedup、retire/fence、abort/retry、resize、device loss、double destroy；未知 driver bytes 保持 unknown。默认 snapshot 不构建新增分组行。
 2. 在已有 Geometry/VT/VSM/texture feedback 消费点记录 source identity/revision/complete/age；不新增 readback ring，不把 delayed observation 归属到当前 frame。
 3. 将 pipeline/texture preparation、decode/compile/upload/admission/first submit/first complete 等真实异步 job 接入有限 job records；并行 wall time 与 host API time 分开。
 4. 让 device recovery 终止旧 epoch 的 pending observation，且新设备重新协商 profile/limits；保留生产 owner 的 recovery 语义。
@@ -188,6 +194,31 @@ RendererCore.beginDiagnostics
 ### 集中验证与退出
 
 完成后集中验证 create→borrow→retire→fence→release、abort/retry、resize、device loss、late feedback、missing/upload/evict 和 job cancel/fail；确认 Off 与诊断开启时正式 feedback/admission 行为一致。只有所有声明 coverage 的 owner 接入后，Stage C 才关闭。
+
+### 实现与实际覆盖（2026-10-27）
+
+开工基线 `master @ b867b707`，B1/B2 已按用户要求提交后再启动 C。C 沿用唯一 Runtime/FrameStore，不改变生产 shader、GPU work、submit/queue credit、feedback/admission 或恢复算法；无需新的外部算法 port。
+
+- **资源**：ResourceAccounting physical dedup 现在连 category 冲突也拒绝，实际创建/释放/retire 变化递增 revision；显式 true 的 checkpoint 按 owner/category/kind 给出 logical buffer、estimated texture、unknown object 行。Renderer 的 `observeDevToolsResources` 先检查 Off/device，再枚举账本，不懒创建 TextureResidency；宿主 resources 查询改读 canonical observation，Capture prepare 后显式请求一次。driver/borrowed/unregistered coverage 未知，不补零、不宣称物理 VRAM。
+- **Geometry/VSM streaming**：仅在原 `consumeAfterCompletion` 成功后读 evidence；scheduler、Product resident/eviction、main/shadow completeness 和既有 VSM cost receipt 进入 observation。每个 index 独立保留，混合快照 complete=false、sourceFrame=null；独立 VSM invalidation/allocation/raster 工作量仍属 B3，未接线或无 Product receipt 为 unknown，不借 C 提前完成 B3。
+- **VT/texture**：既有 `VirtualTextureResidency.observe` 接受 identity/view 后发布 primary/query facts，保留 epoch、producer index/view/residency revision；query missing 未提供保持 unknown。TextureResidency 已创建时的 checkpoint 以及 completed preparation task 的 decodeMs/encodeMs 接同一目录。没有新 readback/ring/observer scheduler，没有把消费时刻冒充 GPU 生产帧。CPU wall time 与 GPU scope 分开。
+- **任务**：实际 pipeline queue credit、scene preparation、texture batch、hidden image submit→complete、Product activation、first scene submit→complete、采样 feedback consume 接 `begin/start/endObservedJob`；同步 throw、reject、cancel、旧 epoch、显式 Off 和 dispose 收口。诊断 cancel 不取消正式工作；PipelineCompilationQueue 原16 credits和image串行尾链不变。decode/encode 只有真实 completed task durations，没有伪造独立 worker start/子任务时间线；first scene 不宣称全部 asset startup complete。
+- **容量/Capture**：27个 observation-only descriptor 在已有 device metrics 后追加，不占 frame metric slot，不改 GPU ordinal/868B ABI。Live 有界回收无 frame 引用 observation/terminal job；Capture 整份目录 pin 到 release，容量只 drop，新字段 auxiliaryDroppedRecords 导出范围丢失量。queued/running预留4096/2048B用于安全终态，reason最多256字符。drain等自动准入任务，deadline取消记录且partial；旧epoch回调不复活，纯observation/job Capture也记录来源epochs。JSON schema1保留可选 provenance/job epoch/drop 字段；修复无scope Capture parser零容量错误。
+
+**Cost Card**：没有新增 GPU buffer/query/ring/dispatch/atomic/barrier/readback/submit，默认 frame typed columns 和 GPU 诊断上界沿 B2。Off 没有新增资源扫描/观察 clock/record allocation；Live Geometry/VT 使用producer index %30==0，Capture每个既有accepted receipt。显式资源 checkpoint O(resources)，目录 clone/freeze/序列化检查为有界 O(directory)，terminal job回收最坏 O(J²)，cold query分配有界引用数组。Capture满不扩容；没有CPU/GPU净成本或性能改善声明，正式对称成本仍归E。
+
+### 集中局部验证与保留缺口
+
+- `npm run typecheck`、新鲜 `npm run build:test`；`node --test tests/unit/devtools-runtime.test.mjs tests/unit/devtools-observations.test.mjs tests/unit/framegraph-executor.test.mjs`：34/34通过。覆盖物理去重/冲突/double release、retired/estimated/unknown/revision、Off不枚举、Live回收、Capture pin/drop/JSON、queued→running→终态、任务失败/超时/旧epoch/晚到/饱和，以及原frame abort/retry和FrameGraph生命周期语义。
+- `node tools/gpu-oracle.mjs devtools-visibility --json`：真实ordinary/Product Renderer接线通过；新增检查真实compile和first-scene-complete任务、checkpoint不增加submit、Product stream facts/feedback-consume任务进入Capture。原B2的计数、resize、profile冻结、Off退休与ordinary device destruction→recovery保留。未称Product独立device recovery已验证。
+- `node tools/gpu-oracle.mjs devtools-resources --json`：真实64Bbuffer物理去重→原命令fence retirement→release；既有texture upload→VT primary/query demand→细页mapping，各2帧，6条accepted feedback进入同一Capture。checkpoint/export额外submit为0，Off不新增观察；原生产release/fence继续有效。GPU/scoped GPU/page errors为空。
+- 验证设备Chrome156.0.8078.48、NVIDIA Turing hardware；沿B1同机RTX2060 SUPER 8192MiB/driver610.88身份，不冒称跨设备或整Renderer性能资格。原始产物保留于忽略目录`.local/devtools-c-*`，是本机diagnostic-only，不是formal evidence。
+
+最终产物：`.local/devtools-c-typecheck-close.txt`、`.local/devtools-c-build-close.txt`、`.local/devtools-c-unit-close.txt`、`.local/devtools-c-renderer-close.json`、`.local/devtools-c-resources-close.json`。两项GPU均使用新鲜source SHA256 `ab454fe98596828f61d3770c88f958989be59e716b5d20ef66094cb8e4016f3e`；Renderer oracle SHA256 `1d9cca1f956e467fa4a890d440aaac6d90c1b583e0e7dd9b732ec8b4bf2372a4`，resources oracle SHA256 `a1f19253812eea9455123b59b5f9ac6e2abdb682d3b1b99de0dfa84f000e53cd`。
+
+**失败分类**：初次CPU检查发现无Scope的observation-only Capture传入parser capacity=0，是实际实现错误，已修复。VT首次fixture没有显式配置既有授权evaluation kernels，随后static server未放行其已有`.local/extreme-web-asset/`路径，分别为fixture配置/宿主允许路径问题；只补配置与registry的限定allowPrefix，未改codec/shader/算法或放宽数值断言。原始unit-first/second、resources-first/kernels与后续结果均保留。Renderer oracle保留一条浏览器403 console项（功能断言、GPU/API、page errors均通过），不描述成console全空，不为此扩张无关服务器权限。
+
+本阶段不运行整场景基准/画质、正式Off/Live/Capture对称成本、跨设备资格、真实worker/网络故障注入或多Product eviction压力。累计eviction/missing/upload facts已接现有producer，但局部fixture未制造所有owner的驱逐/缺页组合；每个owner原有正确性不因本次观察接线重新宣称全面验证。旧反馈exact attempt/issued serial仍未暴露，明确null与coverage gap，不是要靠推断补齐的TODO。UI/Compare留D/E，独立VSM工作证据留B3。C没有新增旧consumer/临时bridge待删；正式streaming rings、texture preparation和资源owner均保留。
 
 ## 6. Stage D — 独立 UI、Controls 与 Debug Views
 
@@ -255,6 +286,6 @@ RendererCore.beginDiagnostics
 
 ## 9. 当前下一步
 
-当前已停在 Stage B3 未启动边界。下一轮获授权后先追踪 VSM invalidation/allocation/raster 的真实 header、copy/reset 与 pending/selected/dirty 语义，再依本节 B3 顺序闭合其他已有 owner；不并行预建所有效果指标，不将 B1/B2 局部通过当作 Stage B、UI 或全 Renderer 验收。
+当前已按用户追加授权完成 Stage C，返回 Stage B3 未启动边界。下一轮获授权后先追踪 VSM invalidation/allocation/raster 的真实 header、copy/reset 与 pending/selected/dirty 语义，再依本节 B3 顺序闭合其他已有 owner；C的Product streaming receipt只提供延迟观察，不替代这些生产工作指标。不并行预建所有效果指标，不将 B1/B2/C 局部通过当作 Stage B、UI 或全 Renderer 验收。
 
-2026-10-27 文档重构轮次仅改文档的历史限制保持原义；随后用户授权 B1 并追加 B2 实施，实际改动与局部验证见各自小节；B3 尚未启动。
+2026-10-27 文档重构轮次仅改文档的历史限制保持原义；随后用户授权B1/B2与提交，再追加C实现。实际生产代码改动、验证和未运行项见各自小节；B3/D/E尚未启动。

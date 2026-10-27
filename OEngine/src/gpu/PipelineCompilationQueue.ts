@@ -1,4 +1,4 @@
-interface CompileJob {
+import type { DevToolsRuntime } from "../devtools/DevToolsRuntime.js";interface CompileJob {
   readonly start: () => void;
   readonly reject: (reason: Error) => void;
 }
@@ -9,6 +9,7 @@ const deviceQueues = new WeakMap<GPUDevice, PipelineCompilationQueue>();
  * Cache/material jobs also create modules/layouts inside their credit. Pass-owned
  * explicit layouts may already exist; the driver PSO call always uses a credit. */
 export class PipelineCompilationQueue {
+  diagnostics?: DevToolsRuntime;
   private readonly waiting: CompileJob[] = [];
   private readonly activeRejections = new Set<(reason: Error) => void>();
   private active = 0;
@@ -40,14 +41,22 @@ export class PipelineCompilationQueue {
       return Promise.reject(this.failure);
     }
     const queuedAt = performance.now();
+    const diagnostics = this.diagnostics;
+    const receipt =
+      diagnostics?.beginObservedJob("PipelineCompilationQueue", "pipeline-compile", null, true) ?? null;
     return new Promise<T>((resolve, reject) => {
+      const cancel = (error: Error) => {
+        diagnostics?.endObservedJob(receipt, "cancelled", error.message);
+        reject(error);
+      };
       this.waiting.push({
-        reject,
+        reject: cancel,
         start: () => {
+          diagnostics?.startObservedJob(receipt);
           const startedAt = performance.now();
           this.queueMs += startedAt - queuedAt;
           this.active++;
-          this.activeRejections.add(reject);
+          this.activeRejections.add(cancel);
           let result: Promise<T>;
           try {
             result = compile();
@@ -58,24 +67,31 @@ export class PipelineCompilationQueue {
             .then(
               (value) => {
                 if (this.failure) {
+                  diagnostics?.endObservedJob(receipt, "cancelled", this.failure.message);
                   reject(this.failure);
                 } else {
+                  diagnostics?.endObservedJob(receipt, "succeeded");
                   this.completed++;
                   resolve(value);
                 }
               },
               (error) => {
+                diagnostics?.endObservedJob(
+                  receipt,
+                  "failed",
+                  error instanceof Error ? error.message : String(error)
+                );
                 this.failed++;
                 reject(error);
-              },
+              }
             )
             .finally(() => {
               this.compileMs += performance.now() - startedAt;
               this.active--;
-              this.activeRejections.delete(reject);
+              this.activeRejections.delete(cancel);
               this.pump();
             });
-        },
+        }
       });
       this.pump();
     });
@@ -90,7 +106,7 @@ export class PipelineCompilationQueue {
       queueMs: this.queueMs,
       compileMs: this.compileMs,
       concurrency: 16,
-      stopped: this.failure !== null,
+      stopped: this.failure !== null
     });
   }
 

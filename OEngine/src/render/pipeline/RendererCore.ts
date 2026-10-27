@@ -493,115 +493,136 @@ export class Renderer {
       return current.ready;
     }
     const candidate = { key, ready: false, error: undefined as unknown };
+    const preparationJob = this.devtools.beginObservedJob("Renderer", "scene-pipeline-prepare");
     this.pipelineReadiness.set(runtime, candidate);
     this.startup.firstPrepareStartedAtMs ??= performance.now();
-    const jobs: Promise<unknown>[] = [
-      this.initialPipelinePreparation,
-      this._visibilityFeature.preparePipelines(
-        { product: runtime.virtualGeometry !== null, hierarchyMaxDepth: runtime.hierarchyMaxDepth },
-        this.packed_visibility_hzb_enabled,
-        this.packed_visibility_current_hzb_late_recheck_enabled,
-        shadow
-      ),
-      NativeRasterWorkPartitions.preparePipelines(this._graphics),
-      this._surface.preparePipelines(native.publication.bins.length === 0),
-      this._present.preparePipelines(debug !== RenderDebugViewValue.None),
-      this._gpuRadiometry.preparePipelines()
-    ];
-    if (visibilityDiagnostics) {
-      jobs.push(this._visibilityCounter.preparePipelines(this._graphics));
-    }
-    if (
-      this.packed_visibility_hzb_enabled ||
-      (this.packed_visibility_current_hzb_late_recheck_enabled && runtime.virtualGeometry !== null)
-    ) {
-      jobs.push(HierarchicalZBuffer.preparePipelines(this._graphics));
-    }
-    if (compact) {
-      jobs.push(NativeExecutionBins.preparePipelines(this._graphics, true));
-    }
-    if (
-      lit &&
-      scene.lights.elements.some(
-        (light) =>
-          (light as import("../../light/PointLight.js").PointLight).isPointLight ||
-          (light as import("../../light/SpotLight.js").SpotLight).isSpotLight
-      )
-    ) {
-      jobs.push(this._localLightWork.ready);
-    }
-    if (lightRecords) {
-      jobs.push(GPUDatabase.preparePipelines(this._graphics));
-    }
-    if (aoEnabled) {
+    const jobs: Promise<unknown>[] = [this.initialPipelinePreparation];
+    try {
       jobs.push(
-        this._xeGtaoPreparation.preparePipelines(),
-        this._xeGtaoMain.preparePipelines(ao.quality),
-        this._xeGtaoDenoise.preparePipelines(ao.denoisePasses)
-      );
-    }
-    if (policy === "native") {
-      jobs.push(this._nativeTemporal.preparePipelines());
-    }
-    if (policy === "upscale") {
-      jobs.push(this._fsr3.preparePipelines(this._render_resolution.x, this._render_resolution.y));
-    }
-    if (policy === "upscale" || temporalDebug) {
-      jobs.push(this._temporalSeed.preparePipelines());
-    }
-    if (this.bloom_enabled) {
-      jobs.push(this._bloom.preparePipelines());
-    }
-    if (this._environmentRuntime) {
-      jobs.push(
-        this._environmentRuntime.preparePipelines(),
-        this._physicalSky!.preparePipelines(),
-        this._aerialPerspective!.preparePipelines()
-      );
-    }
-    if (lit && scene.lights.environment) {
-      jobs.push(
-        prepareAuthoredEnvironmentPipelines(this._graphics),
-        this._authoredBackground.preparePipelines()
-      );
-    }
-    if (shadow) {
-      jobs.push(
-        native.prepareShadowPipelines(
-          Math.min(this._vsm!.capabilities.residentSlots, this._vsmSettings.dirtyPageBudget)
+        this._visibilityFeature.preparePipelines(
+          {
+            product: runtime.virtualGeometry !== null,
+            hierarchyMaxDepth: runtime.hierarchyMaxDepth
+          },
+          this.packed_visibility_hzb_enabled,
+          this.packed_visibility_current_hzb_late_recheck_enabled,
+          shadow
         ),
-        this._vsmDepthBounds.preparePipelines(),
-        this._vsmReceiverDemand.preparePipelines(),
-        this._vsmAllocatePages.preparePipelines(),
-        this._vsmAtlasRaster.preparePipelines(),
-        this._vsmInvalidation.preparePipelines()
+        NativeRasterWorkPartitions.preparePipelines(this._graphics),
+        this._surface.preparePipelines(native.publication.bins.length === 0),
+        this._present.preparePipelines(debug !== RenderDebugViewValue.None),
+        this._gpuRadiometry.preparePipelines()
       );
-    }
-    if (isSssrDebug(debug)) {
-      jobs.push(
-        this._sssrDebug.preparePipelines(
-          !reflectionEnabled
-            ? 0
-            : debug === RenderDebugViewValue.ScreenSpaceReflectionHitMiss ||
-                debug === RenderDebugViewValue.ScreenSpaceReflectionHistoryConfidence
-              ? 2
-              : 1
-        )
-      );
-    } else if (debug !== RenderDebugViewValue.None) {
-      jobs.push(this._renderDebugViewPass.preparePipelines(debug, aoEnabled));
-    }
-    void Promise.all(jobs).then(
-      () => {
-        if (!this._destroyed && !this._deviceLost && this.pipelineReadiness.get(runtime) === candidate) {
-          candidate.ready = true;
-          this.startup.firstPrepareReadyAtMs ??= performance.now();
-        }
-      },
-      (error: unknown) => {
-        candidate.error = error;
+      if (visibilityDiagnostics) {
+        jobs.push(this._visibilityCounter.preparePipelines(this._graphics));
       }
-    );
+      if (
+        this.packed_visibility_hzb_enabled ||
+        (this.packed_visibility_current_hzb_late_recheck_enabled && runtime.virtualGeometry !== null)
+      ) {
+        jobs.push(HierarchicalZBuffer.preparePipelines(this._graphics));
+      }
+      if (compact) {
+        jobs.push(NativeExecutionBins.preparePipelines(this._graphics, true));
+      }
+      if (
+        lit &&
+        scene.lights.elements.some(
+          (light) =>
+            (light as import("../../light/PointLight.js").PointLight).isPointLight ||
+            (light as import("../../light/SpotLight.js").SpotLight).isSpotLight
+        )
+      ) {
+        jobs.push(this._localLightWork.ready);
+      }
+      if (lightRecords) {
+        jobs.push(GPUDatabase.preparePipelines(this._graphics));
+      }
+      if (aoEnabled) {
+        jobs.push(
+          this._xeGtaoPreparation.preparePipelines(),
+          this._xeGtaoMain.preparePipelines(ao.quality),
+          this._xeGtaoDenoise.preparePipelines(ao.denoisePasses)
+        );
+      }
+      if (policy === "native") {
+        jobs.push(this._nativeTemporal.preparePipelines());
+      }
+      if (policy === "upscale") {
+        jobs.push(this._fsr3.preparePipelines(this._render_resolution.x, this._render_resolution.y));
+      }
+      if (policy === "upscale" || temporalDebug) {
+        jobs.push(this._temporalSeed.preparePipelines());
+      }
+      if (this.bloom_enabled) {
+        jobs.push(this._bloom.preparePipelines());
+      }
+      if (this._environmentRuntime) {
+        jobs.push(
+          this._environmentRuntime.preparePipelines(),
+          this._physicalSky!.preparePipelines(),
+          this._aerialPerspective!.preparePipelines()
+        );
+      }
+      if (lit && scene.lights.environment) {
+        jobs.push(
+          prepareAuthoredEnvironmentPipelines(this._graphics),
+          this._authoredBackground.preparePipelines()
+        );
+      }
+      if (shadow) {
+        jobs.push(
+          native.prepareShadowPipelines(
+            Math.min(this._vsm!.capabilities.residentSlots, this._vsmSettings.dirtyPageBudget)
+          ),
+          this._vsmDepthBounds.preparePipelines(),
+          this._vsmReceiverDemand.preparePipelines(),
+          this._vsmAllocatePages.preparePipelines(),
+          this._vsmAtlasRaster.preparePipelines(),
+          this._vsmInvalidation.preparePipelines()
+        );
+      }
+      if (isSssrDebug(debug)) {
+        jobs.push(
+          this._sssrDebug.preparePipelines(
+            !reflectionEnabled
+              ? 0
+              : debug === RenderDebugViewValue.ScreenSpaceReflectionHitMiss ||
+                  debug === RenderDebugViewValue.ScreenSpaceReflectionHistoryConfidence
+                ? 2
+                : 1
+          )
+        );
+      } else if (debug !== RenderDebugViewValue.None) {
+        jobs.push(this._renderDebugViewPass.preparePipelines(debug, aoEnabled));
+      }
+      void Promise.all(jobs).then(
+        () => {
+          this.devtools.endObservedJob(preparationJob, "succeeded");
+          if (!this._destroyed && !this._deviceLost && this.pipelineReadiness.get(runtime) === candidate) {
+            candidate.ready = true;
+            this.startup.firstPrepareReadyAtMs ??= performance.now();
+          }
+        },
+        (error: unknown) => {
+          this.devtools.endObservedJob(
+            preparationJob,
+            "failed",
+            error instanceof Error ? error.message : String(error)
+          );
+          candidate.error = error;
+        }
+      );
+    } catch (error) {
+      void Promise.all(jobs).catch(() => undefined);
+      this.devtools.endObservedJob(
+        preparationJob,
+        "failed",
+        error instanceof Error ? error.message : String(error)
+      );
+      candidate.error = error;
+      throw error;
+    }
     return false;
   }
 
@@ -851,6 +872,7 @@ export class Renderer {
       ? AbortSignal.any([signal, this.texturePreparationAbort.signal])
       : this.texturePreparationAbort.signal;
     const started = performance.now();
+    const preparationJob = this.devtools.beginObservedJob("Renderer", "texture-prepare");
     const batch = { started };
     this.texturePreparationStarts.add(batch);
     this.texturePreparationStats.activeBatches++;
@@ -859,6 +881,12 @@ export class Renderer {
         this.texturePreparationStats.cookedTasks++;
         this.texturePreparationStats.decodeMs += evidence.decodeMs;
         this.texturePreparationStats.encodeMs += evidence.encodeMs;
+        if (epoch === this.deviceEpoch && !this._deviceLost && !this._destroyed) {
+          this._instrumentation.observations.facts("TexturePreparation", null, {
+            "texture.decodeMs": evidence.decodeMs,
+            "texture.encodeMs": evidence.encodeMs
+          });
+        }
       });
       await Promise.all([
         imagesReady,
@@ -870,7 +898,13 @@ export class Renderer {
         throw new Error("Texture preparation belongs to an expired Renderer device");
       }
       this.texturePreparationStats.completedBatches++;
+      this.devtools.endObservedJob(preparationJob, "succeeded");
     } catch (error) {
+      this.devtools.endObservedJob(
+        preparationJob,
+        combined.aborted ? "cancelled" : "failed",
+        error instanceof Error ? error.message : String(error)
+      );
       this.texturePreparationStats.failure = error instanceof Error ? error.message : String(error);
       throw error;
     } finally {
@@ -886,8 +920,11 @@ export class Renderer {
   private recordImageBatch = (
     record: (command: import("../../gpu/ImageTextureTranscoder.js").ImageRecordCommand) => void
   ): Promise<void> => {
+    const uploadJob = this.devtools.beginObservedJob("Renderer", "image-upload-submit-complete", null, true);
     const ready = this.imagePreparationTail.then(async () => {
+      this.devtools.startObservedJob(uploadJob);
       if (this._destroyed || this._deviceLost) {
+        this.devtools.endObservedJob(uploadJob, "cancelled", "Renderer device unavailable");
         throw new Error("Image preparation belongs to an expired Renderer device");
       }
       const command = ShadeGPUCommandContext.create(this._graphics, "Renderer/hidden-image-batch");
@@ -895,7 +932,13 @@ export class Renderer {
         record(command);
         command.finish();
         await command.gpuDone;
+        this.devtools.endObservedJob(uploadJob, "succeeded");
       } catch (error) {
+        this.devtools.endObservedJob(
+          uploadJob,
+          "failed",
+          error instanceof Error ? error.message : String(error)
+        );
         if (!command.closed) command.abort(error);
         throw error;
       }
@@ -1070,6 +1113,26 @@ export class Renderer {
   /** GPU-driven geometry residency evidence for a published Scene. */
   geometryStreamingEvidence(scene: Scene): ReturnType<GeometryPageStreamingRuntimeV1["evidence"]> | null {
     return this._virtualProductScenes.get(scene)?.streamingRuntime?.evidence() ?? null;
+  }
+
+  /** Explicit cold checkpoint; never scans resources in the render loop. Off returns null. */
+  observeDevToolsResources(): number | null {
+    if (!this.devtools.acceptsObservations || this._deviceLost || this._destroyed) {
+      return null;
+    }
+    const id = this._instrumentation.observations.resources(this._graphics.resource_accounting);
+    const textures = this._graphics.texture_residency_if_created;
+    if (!textures) {
+      return id;
+    }
+    const value = textures.evidence();
+    this._instrumentation.observations.facts("TextureResidency", textures.publicationRevision, {
+      "texture.resident": value.residentTextureCount,
+      "texture.pending": value.pendingTextureCount,
+      "texture.retiring": value.retiringTextureCount,
+      "texture.uploadBytes": value.committedUploadBytes
+    });
+    return id;
   }
   /** Completed-frame progress, not a claim of display scanout or all-asset loading. */
   sceneRefinementEvidence(scene: Scene): ReturnType<SceneRefinement["evidence"]> | null {
@@ -1650,7 +1713,12 @@ export class Renderer {
               }
             );
             candidate.markSceneSubmitted();
-            state = { residency, streaming, source: mapped.source, materials: mapped.materials };
+            state = {
+              residency,
+              streaming,
+              source: mapped.source,
+              materials: mapped.materials
+            };
           } catch (error) {
             streaming?.destroy();
             if (this._graphics.render_world.runtime(scene) !== null) {
@@ -1670,7 +1738,10 @@ export class Renderer {
           const previousGeneration = state.residency.productGeneration;
           const publication = publicationTail.then(() =>
             this.swapProductScene(scene, state!, candidate, mapSource, options, (completion) => {
-              retirementBoundaries.set(candidate.generation, { previousGeneration, completion });
+              retirementBoundaries.set(candidate.generation, {
+                previousGeneration,
+                completion
+              });
             })
           );
           publicationTail = publication;
@@ -1692,9 +1763,16 @@ export class Renderer {
     });
     const consuming = admission.consume(provider, options.signal);
     consuming.catch(() => undefined);
+    const admissionJob = this.devtools.beginObservedJob("Renderer", "product-activation-admission");
     try {
       await waitForActiveProduct(admission, options.signal);
+      this.devtools.endObservedJob(admissionJob, "succeeded");
     } catch (error) {
+      this.devtools.endObservedJob(
+        admissionJob,
+        options.signal?.aborted ? "cancelled" : "failed",
+        error instanceof Error ? error.message : String(error)
+      );
       options.materials?.cancel();
       admission.cancel(error instanceof Error ? error : new Error(String(error)));
       throw error;
@@ -2337,7 +2415,10 @@ export class Renderer {
     }
     const adapter =
       options.adapter ??
-      (await gpu.requestAdapter({ powerPreference: "high-performance", featureLevel: "core" }));
+      (await gpu.requestAdapter({
+        powerPreference: "high-performance",
+        featureLevel: "core"
+      }));
     if (!adapter) throw new Error("No WebGPU adapter");
     if (!gpu.wgslLanguageFeatures.has("unrestricted_pointer_parameters")) {
       throw new Error("Next Surface requires WGSL unrestricted_pointer_parameters");
@@ -2361,7 +2442,9 @@ export class Renderer {
       maxSampledTexturesPerShaderStage: Math.min(19, Number(adapter.limits.maxSampledTexturesPerShaderStage)),
       ...(config.requiredLimits?.maxColorAttachmentBytesPerSample === undefined
         ? {}
-        : { maxColorAttachmentBytesPerSample: config.requiredLimits.maxColorAttachmentBytesPerSample })
+        : {
+            maxColorAttachmentBytesPerSample: config.requiredLimits.maxColorAttachmentBytesPerSample
+          })
     };
     for (const feature of [
       "primitive-index",
@@ -2447,7 +2530,11 @@ export class Renderer {
     this._height = Math.max(1, canvas.clientHeight || canvas.height);
     // Reject an unsupported initial extent before VSM, Surface pipelines, or
     // extent-dependent stores are created. Resize repeats this preflight.
-    planNativeExecutionBins(device.limits, { width: this._width, height: this._height, bins: [] });
+    planNativeExecutionBins(device.limits, {
+      width: this._width,
+      height: this._height,
+      bins: []
+    });
     // E2 freezes the device-epoch profile and owns persistent resources. E4/E5
     // publish demand and residency work through the same Frame Program submit.
     // The raster pass needs the initialized GraphicsContext; constructing it
@@ -2582,7 +2669,11 @@ export class Renderer {
     this.cancelScgiPreparation();
     const outputWidth = Math.max(1, Math.round(nextWidth * ratio));
     const outputHeight = Math.max(1, Math.round(nextHeight * ratio));
-    planNativeExecutionBins(this.device.limits, { width: outputWidth, height: outputHeight, bins: [] });
+    planNativeExecutionBins(this.device.limits, {
+      width: outputWidth,
+      height: outputHeight,
+      bins: []
+    });
     this.appliedPixelRatio = ratio;
     this._width = nextWidth;
     this._height = nextHeight;
@@ -2604,15 +2695,19 @@ export class Renderer {
       format: this._format,
       alphaMode: "opaque",
       ...(this._displayProfile === "hdr"
-        ? { colorSpace: "display-p3" as const, toneMapping: { mode: "extended" as const } }
+        ? {
+            colorSpace: "display-p3" as const,
+            toneMapping: { mode: "extended" as const }
+          }
         : {})
     });
   }
 
   private diagnosticLayoutKey(visibilityDiagnostics: boolean): string {
-    return (this._rendererConfig.diagnosticExperiment?.vsmReceiverDemand
-      ? "vsm-receiver-workgroups-v1"
-      : "none") + `/visibility-${visibilityDiagnostics ? "key-shape-v2" : "off"}`;
+    return (
+      (this._rendererConfig.diagnosticExperiment?.vsmReceiverDemand ? "vsm-receiver-workgroups-v1" : "none") +
+      `/visibility-${visibilityDiagnostics ? "key-shape-v2" : "off"}`
+    );
   }
 
   private frameProgramOwners(visibilityDiagnostics: boolean): FrameProgramOwners {
@@ -2910,6 +3005,8 @@ export class Renderer {
     const command = frame.command;
     command.diagnostics?.setGeometryProductPath(runtime.virtualGeometry !== null);
     let diagnosticsFailed = false;
+    let firstCompletionJob: ReturnType<typeof this.devtools.beginObservedJob> = null;
+    let feedbackJob: ReturnType<typeof this.devtools.beginObservedJob> = null;
     // Geometry header semantics are enabled per real producer in Stage 3.
     const sampleGeometryCounters = command.diagnostics?.geometryCountersEnabled ?? false;
     let temporalActive = false;
@@ -3259,7 +3356,11 @@ export class Renderer {
         demandFrameIndex: frameIndex,
         currentHzbLateRecheck:
           this.packed_visibility_current_hzb_late_recheck_enabled && runtime.virtualGeometry !== null
-            ? { width: hzb.width, height: hzb.height, mipLevelCount: hzb.mipLevelCount }
+            ? {
+                width: hzb.width,
+                height: hzb.height,
+                mipLevelCount: hzb.mipLevelCount
+              }
             : null
       };
       const job: PackedVisibilityJob = {
@@ -3272,8 +3373,7 @@ export class Renderer {
         )
       };
       let finalPixelLighting:
-        | import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame
-        | null = null;
+        import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame | null = null;
       if (hasLit) {
         const publication = localLightPublication(environment.lights);
         const lookupCount =
@@ -3423,7 +3523,11 @@ export class Renderer {
         graphKey,
         () => {
           const startedAt = firstFrame ? performance.now() : 0;
-          const compiled = lowerFrameProgram(program, graphBindings, this.frameProgramOwners(visibilityDiagnostics));
+          const compiled = lowerFrameProgram(
+            program,
+            graphBindings,
+            this.frameProgramOwners(visibilityDiagnostics)
+          );
           if (firstFrame) {
             this.startup.firstGraphLowerMs = performance.now() - startedAt;
           }
@@ -3473,6 +3577,17 @@ export class Renderer {
         this._committedAmbientOcclusionKey = ambientOcclusionKey;
         this._committedReflectionColorKey = reflectionColorKey;
       });
+      firstCompletionJob = firstFrame
+        ? this.devtools.beginObservedJob(
+            "Renderer",
+            "first-scene-submit-complete",
+            command.diagnostics?.frame ?? null
+          )
+        : null;
+      feedbackJob =
+        streaming && (this.devtools.mode === "capture" || frameIndex % 30 === 0)
+          ? this.devtools.beginObservedJob("GeometryPageStreamingRuntime", "feedback-consume")
+          : null;
       this._frameCoordinator.submitFrame(frame);
       if (firstFrame) {
         this.startup.firstFinishMs = command.finishCpuMs;
@@ -3483,8 +3598,9 @@ export class Renderer {
             const now = performance.now();
             this.startup.firstCompletedAtMs ??= now;
             this.startup.firstQueueCompletionMs ??= now - command.submittedAtMs!;
+            this.devtools.endObservedJob(firstCompletionJob, "succeeded");
           },
-          () => undefined
+          (error) => this.devtools.endObservedJob(firstCompletionJob, "failed", String(error))
         );
       }
       if (temporalPolicy === "upscale") {
@@ -3534,6 +3650,16 @@ export class Renderer {
         void streaming
           .consumeAfterCompletion(frameIndex, command.gpuDone, Date.now())
           .then(() => {
+            if (
+              feedbackJob &&
+              feedbackJob.deviceEpoch === this.devtools.deviceEpoch &&
+              this.devtools.acceptsObservations &&
+              !this._deviceLost &&
+              !this._destroyed
+            ) {
+              this._instrumentation.observations.geometry(streaming.evidence());
+            }
+            this.devtools.endObservedJob(feedbackJob, "succeeded");
             if (!refinement || this._sceneRefinement.get(scene) !== refinement) {
               return;
             }
@@ -3565,6 +3691,11 @@ export class Renderer {
             );
           })
           .catch((error) => {
+            this.devtools.endObservedJob(
+              feedbackJob,
+              "failed",
+              error instanceof Error ? error.message : String(error)
+            );
             if (!this._deviceLost && !this._destroyed) {
               this._geometryStreamingError = error instanceof Error ? error.message : String(error);
               refinement?.fail(error);
@@ -3577,6 +3708,16 @@ export class Renderer {
       return true;
     } catch (error) {
       diagnosticsFailed = true;
+      this.devtools.endObservedJob(
+        firstCompletionJob,
+        "failed",
+        error instanceof Error ? error.message : String(error)
+      );
+      this.devtools.endObservedJob(
+        feedbackJob,
+        "failed",
+        error instanceof Error ? error.message : String(error)
+      );
       if (!command.closed) this._frameCoordinator.abortFrame(frame, error);
       if (temporalActive) {
         try {

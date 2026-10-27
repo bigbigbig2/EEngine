@@ -31,6 +31,7 @@ import {
 } from "./diagnostic-fixture.mjs";
 import { triangleProductFixture } from "../helpers/geometry-product-fixture.mjs";
 import { gpuQueueFacts } from "../../.test-dist/gpu/GpuQueueEvidence.js";
+import { GeometryPageStreamingRuntimeV1 } from "../../.test-dist/gpu/GeometryPageStreamingRuntime.js";
 
 const delay = () => new Promise((resolve) => setTimeout(resolve, 5));
 const ids = ["visibility.validKeyPixels", "visibility.emptyPixels", "visibility.invalidKeyPixels"];
@@ -214,6 +215,7 @@ async function rendererCase(product) {
     const scene = new Scene(),
       camera = new PerspectiveCamera(),
       material = new StandardShadeMaterial();
+    renderer.devtools.setMode("live");
     material.is_unlit = true;
     camera.aspect = 13 / 11;
     camera.transform.position.set(0, 0, 4);
@@ -268,7 +270,8 @@ async function rendererCase(product) {
           assetReferenceBegin: shard.assetReferenceBegin
         }
       ]);
-      await renderer.uploadVirtualGeometryScene(scene, source, shard.residency, null, undefined, {
+      const streaming = new GeometryPageStreamingRuntimeV1(device, shard.residency);
+      await renderer.uploadVirtualGeometryScene(scene, source, shard.residency, streaming, undefined, {
         bindings: multi.bindings(),
         assetCount: source.assetCount,
         multiRuntime: multi
@@ -298,6 +301,29 @@ async function rendererCase(product) {
     };
     await tick();
     const runtime = renderer.devtools;
+    assert.ok(
+      runtime.jobRecords().some((job) => job.kind === "pipeline-compile" && job.state === "succeeded")
+    );
+    assert.ok(
+      runtime
+        .jobRecords()
+        .some((job) => job.kind === "first-scene-submit-complete" && job.state === "succeeded")
+    );
+    const checkpointSerial = gpuQueueFacts(device.queue).serial;
+    assert.ok(renderer.observeDevToolsResources() !== null);
+    assert.equal(gpuQueueFacts(device.queue).serial, checkpointSerial);
+    assert.ok(
+      runtime
+        .observationRecords()
+        .some(
+          (row) =>
+            row.kind === "resources" &&
+            !row.complete &&
+            row.metrics.some(
+              (sample) => sample.metricId === "resources.driverBytes" && sample.status === "unknown"
+            )
+        )
+    );
     runtime.selectProfile(prepareRendererProfile(runtime, { mode: "live", timestampEveryAttempts: 1 }));
     runtime.setMode("live");
     await tick();
@@ -358,6 +384,17 @@ async function rendererCase(product) {
     await tick();
     await tick();
     const capture = await finishCapture(runtime);
+    if (product) {
+      assert.ok(
+        capture.observations.some(
+          (row) =>
+            row.provenance?.owner === "GeometryPageStreamingRuntime" &&
+            row.sourceFrame === null &&
+            row.metrics.some((sample) => sample.metricId === "geometry.streaming.pending")
+        )
+      );
+      assert.ok(capture.jobs.some((job) => job.kind === "feedback-consume" && job.state === "succeeded"));
+    }
     assert.equal(capture.frames[0].context.topologyId, capture.frames[1].context.topologyId);
     assert.equal(capture.frames[2].context.topologyId, capture.frames[3].context.topologyId);
     assert.notEqual(capture.frames[0].context.topologyId, capture.frames[2].context.topologyId);

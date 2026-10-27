@@ -85,6 +85,14 @@ export interface CapturedObservation {
   kind: "resources" | "streaming";
   sourceFrame: FrameKey | null;
   sourceRevision: number | null;
+  /** Original producer clock; null FrameKey is deliberate when a feedback owner only retains an index. */
+  provenance?: {
+    owner: string;
+    deviceEpoch: number;
+    rendererFrameIndex: number | null;
+    submissionSerial: number | null;
+    viewRevision: number | null;
+  };
   observedAtHostMs: number;
   complete: boolean;
   coverageGaps: string[];
@@ -101,6 +109,7 @@ export interface CapturedObservation {
   }[];
 }
 export interface CapturedJob {
+  deviceEpoch?: number;
   id: number;
   parentJobId: number | null;
   owner: string;
@@ -137,6 +146,7 @@ export interface CaptureLimits {
   drainTimeoutMs: number;
 }
 export interface CapturedRange {
+  auxiliaryDroppedRecords?: number;
   id: number;
   createdAt: string;
   state: "finalized" | "partial";

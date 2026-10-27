@@ -10,6 +10,10 @@ verifies:
     - OEngine/src/gpu/GpuQueueEvidence.ts
     - OEngine/src/gpu/GraphicsContext.ts
     - OEngine/src/gpu/ResourceAccounting.ts
+    - OEngine/src/gpu/PipelineCompilationQueue.ts
+    - OEngine/src/gpu/VirtualTextureResidency.ts
+    - OEngine/src/gpu/GeometryPageStreamingRuntime.ts
+    - OEngine/src/gpu/TextureResidency.ts
     - OEngine/src/render/FrameCoordinator.ts
     - OEngine/src/render/pipeline/RendererCore.ts
     - OEngine/src/render/program/FrameProgramLowering.ts
@@ -57,6 +61,7 @@ RendererCore.beginDiagnostics
 - `GpuReadbackRing` 和 `GPUFrameTimingRing` 是实际 slot/query/map owner；忙槽只丢诊断，不等待、不扩容、不影响正式提交。
 - `RendererCore` 在 `device.lost` 时调用 `devtools.replaceDevice()` 并退休 instrumentation；新设备拥有新 `deviceEpoch`。
 - `ResourceAccounting` 以 physical object 去重，区分 live/retired/category/owner，但其快照是当前资源观察，不是过去帧的生产结果。
+- 资源、Geometry/Product streaming、VT primary/query 和 texture preparation 的 CPU 观察经无历史的 `RendererObservations` 写入同一 Runtime 目录；异步任务也使用同一目录。只有能证明 exact FrameKey 的任务才带 `sourceFrame`，不能用 consumption frame 替代旧反馈的 producer frame。
 - 当前 UI 事实只有 runtime 查询和 `examples/shared/devtools-host.ts` 的宿主控制，没有独立 DevTools UI 包；`RenderDebugView` 只提供 capability/产品状态，不是 UI。
 
 ### 1.2 设计漂移和最终裁决
@@ -116,7 +121,7 @@ type FrameKey = {
 1. `beginDiagnostics` 生成 FrameKey 和冻结的 profile/config/output/temporal context。
 2. encode 期间 ticket 记录 FrameKey、producer、scope/metric id 和 Store generation。
 3. `queue.submit` 成功返回后，`GpuQueueEvidence` 分配 issued serial；同步 throw 没有 issued。
-4. GPU readback 只在原 issued serial 和 epoch 匹配时 patch 原 frame；乱序、重复、旧 epoch、过期 slot 都变成 `invalid`/`dropped`，不能写当前帧。
+4. 诊断 GPU readback 只在原 issued serial 和 epoch 匹配时 patch 原 frame；乱序、重复、旧 epoch、过期 slot 都变成 `invalid`/`dropped`，不能写当前帧。复用旧生产 feedback 的 CPU observation 不适用 frame patch：保留 owner 验证后的 producer index/view/revision，缺少 exact attempt/issued serial 就留 null，详见7.2。
 5. `onSubmittedWorkDone` 仅表示 completion observation 和资源退休，不表示 GPU scope duration。
 6. abort、submit 后 observer error、device loss、dispose 分别终止对应 attempt；已提交资源按 fence/map settle 后退休。
 
@@ -131,6 +136,8 @@ type FrameKey = {
 - capture：同一 slots 的 retained handles，不复制第二份 history。
 
 进入 Live/Capture 前协商 `H/C/S/M/J/T/B`（live/capture frames、spans/metrics per frame、jobs、topologies、configs、总字节）。超限时降低诊断范围或拒绝 profile，并保留原因；绝不截断正式渲染工作。通知只发送 revision/range，UI 按需 snapshot，不能每帧深拷贝历史。
+
+实现上 frame columns 由 FrameStore 持有，小型目录由 Runtime 持有，合为一个权威存储闭包，不要求为形式统一另造 Store 层。`RendererObservations` 只转换 producer facts，没有缓存或第二历史。`observation` catalog group 不进入 frame metric slots，不改变既有 GPU ordinal/payload；UI 和 Capture 查询同一不可变目录记录。
 
 ### 2.4 状态和准确性
 
@@ -232,6 +239,7 @@ Scope 225 和对应 FrameGraph pass 的 role 均为 `instrumentation`，只包�
 
 - Query API：`cursor -> FrameKey -> snapshot`；提供冷读取 `readDevToolsFrames`，不让 UI 直接访问 Store columns。
 - Capture：`start -> prepare/warmup -> record -> stop -> drain -> finalized/partial`，只持有同一 Store handle；超时、device loss、容量和 map 失败带 reason。
+- Capture drain 同时等待已准入的自动观察任务，draining 不再准入新任务；deadline 取消未完成诊断记录并标记 `capture-job-drain-timeout`/partial，不取消正式编译、上传或流送。观察目录满只丢诊断，以 `auxiliaryDroppedRecords` 导出本次范围的丢失量；finalized 不意味着零丢失或全引擎覆盖。
 - Export：以当前 schema 的流式 JSON 为稳定 runtime 产物；未知 major schema 拒绝，u64/status/coverage round-trip 无损。
 - Trace：可导出 Chrome Trace/Perfetto JSON；CPU 和 GPU 为独立 clock-domain 文件，未校准不画跨时钟 flow。
 - Compare：只读取两个已完成 capture，先校验 device/browser/features/limits/resolution/DPR/config/debug/coverage/warmup，再输出 nearest-rank p50/p95/p99、delta、样本质量和缺失原因。比较结果是证据整理，不自动宣布瓶颈或优化。
@@ -250,6 +258,8 @@ interface DevToolsReadPort {
   snapshot(key: FrameKey): CapturedFrame | null;
   catalog(): MetricCatalogView;
   captureState(): CaptureView;
+  observations(): readonly CapturedObservation[];
+  jobs(): readonly CapturedJob[];
   subscribe(listener: (revision: number) => void): () => void;
 }
 interface DevToolsControlPort {
@@ -308,7 +318,45 @@ UI 后续扩展按同一 read/control port 展示显式 Capture 的 Visibility �
 
 视图若增加 attachment、全屏 pass 或 altered shader，必须在 prepare 阶段形成结构 profile revision，声明额外资源 consumer 和成本；不把 debug texture 永久留在所有帧。Controls 只调用现有 typed setter/command（AO、SSSR、temporal、bloom、shadow、HZB、render scale、admission profile、VSM/debug view），并记录 next-frame/history-reset/graph-rebuild 影响。
 
-Resource 页面显示 `ResourceAccounting.snapshot()` 的 tracked logical bytes、live/retired/category/owner/count/peak 和 unknown coverage；文案明确不是物理 VRAM。Streaming/启动数据只有在 owner 已有 feedback/job/queue 事实时接入；不新增重复 feedback ring 或每帧扫描。
+### 7.1 资源 checkpoint
+
+Resource 页面由宿主显式调用 `Renderer.observeDevToolsResources()` 请求冷 checkpoint，再读取 Runtime 的 observation。`ResourceAccounting.snapshot(true)` 是 producer，不是 UI 的第二查询 authority；UI 不扫描 live ledger，不推断选中旧帧的历史资源量。宿主开始 Capture 后请求一次 checkpoint；自动 per-frame memory history 不实现。需要观察退休前后变化时再次显式请求。
+
+- 物理对象登记去重；owner/kind/bytes/category 冲突拒绝，不因 alias 重复计费。borrow/import 不自动新增长期 physical owner。revision 只在 create/destroy/retirement 实际变化时前进。
+- 行按 owner/category/kind 聚合；`liveCount` 是尚未 release 的数量，包含 `retiredCount`；liveBytes 不含 retiredBytes。buffer 是 known logical bytes，正 footprint texture 是 estimated bytes，未知纹理/其他 GPU 对象进入 unknownSizeCount。estimated 不是 driver VRAM，也不是实际驻留页。
+- GPU owner 继续管理 abort/retry、retire fence、destroy、resize 和 device loss；观察只读账本，既不 release 也不提前复用。未登记、borrowed、driver/allocator 内部存储大小无法证明，coverageGaps 与 `resources.driverBytes = unknown/null` 持续显示，资源 observation 的 complete=false。
+- 默认 `snapshot()` 保持既有轻量输出，不为老 consumer 构造新增聚合行；只有显式 true 才构造行。checkpoint 不懒创建 TextureResidency、VT 或其他 GPU owner，Off 在枚举/读 clock 之前返回。
+
+### 7.2 驻留与流送 observation
+
+保留 `sourceFrame/sourceRevision/observedAtHostMs/complete/coverageGaps`，增加可选 provenance `{ owner, deviceEpoch, rendererFrameIndex, submissionSerial, viewRevision }`。schema major 仍为1，老记录可缺少可选字段；新自动记录显式写 epoch，sourceFrame 与 provenance epoch 冲突拒绝。
+
+| producer → 消费点 | 保留的事实、身份与限制 |
+|---|---|
+| `GeometryPageStreamingRuntime.consumeAfterCompletion` → `evidence()` | scheduler pending/staged/requested/resident/uploadedBytes、已登记 Product 的累计 evictedPages、main/shadow feedback indices 与 completeness、既有 VSM publication cost receipt。混合异步快照 complete=false；main/shadow/costFrame 分别保留，不伪造一个 sourceFrame；移除 Product 后不声称其历史 eviction 仍在累计中 |
+| `VirtualTextureResidency.observe` → owner identity/view 检查与 reconcile 后 | primary/query wanted/used，消费时primary wanted尚缺mapping数；累计recorded input uploadBytes（含后续abort命令）与已提交evictions；保留 owner epoch、producer index、view 与 residencyRevision。query 未提供 missing 为 unknown；complete=true 只表示该 accepted owner payload 完整，不表示渲染引擎或所有 feedback 完整 |
+| 已创建的 `TextureResidency.evidence` → 显式 checkpoint | resident/pending/retiring 与累计 committedUploadBytes；publicationRevision，CPU 当前观察，无 sourceFrame。没有 owner 不造全零样本 |
+| `prepareMaterialTextureProducts` completed callback → texture preparation observation | 实际返回的 decodeMs/encodeMs，表示完成 task 的 wall time；没有独立 start receipt，不伪造 worker 子任务时间线，不把多 task 累计相加当作 batch elapsed |
+
+旧 Geometry/VT feedback 没有可证明的 exact FrameKey/issued serial，不修改正式 ring 协议来补全诊断。其 sourceFrame/submissionSerial 留 null，UI 只能显示同 epoch producer index 与观察时刻；没有 producer host timestamp 就不伪造毫秒 age，最多展示可比 producer index 差。当前 VSM streaming receipt 只来自 Product publication，不替代 B3 的独立 VSM allocation/raster 工作量，也不是 VSM 分段 GPU 时间。
+
+Live 仅在 producer index %30==0 的既有消费点记录 Geometry/VT 观察；Capture 记录每次已接受的反馈消费。不是每30个 accepted event 保证采样一次，缺反馈时允许无新观察，UI 显示陈旧来源。Geometry 完整 evidence 只在诊断任务准入后构建；Off 不为这些记录扫描/分配，不改变正式 consume/admission。VT/texture/Geometry 回调检查生产 epoch；旧设备回调不能写新 epoch。
+
+### 7.3 启动和异步任务
+
+`beginObservedJob/startObservedJob/endObservedJob` 返回 `{id, deviceEpoch}` receipt，值仅在 Runtime 的 immutable job record 中，Set 只跟踪待结束 ID。当前接入：pipeline queue admission/实际 credit start/compile settle、scene pipeline preparation、texture preparation batch、既有 hidden image upload submit→complete、Product activation admission、首个 scene submit→complete、采样 Geometry feedback consume。原 PipelineCompilationQueue 16 credits、image batch 串行尾链、正式 submit/fence 均不变。
+
+queued/running/succeeded/failed/cancelled 足够表达记录，不引入通用 job scheduler。queuedAt→startedAt 是等待，startedAt→endedAt 是异步 wall duration；并行任务不相加当 CPU busy。compile 包含实际 API Promise 等待，first-scene-submit-complete 包含队列前缀/提交/回调，image job 包含该正式隐藏提交；都不是 GPU 时间或 submit API time，也不代表全部资产已加载。首次 scene job 在已知时携带 FrameKey，其他没有 exact attempt 就为 null；任务无精确 issued serial 时不补猜值。
+
+同步 prepare throw、异步 reject、abort 和 device loss 必须收口任务。device replacement/dispose/显式 Off 终止未完成自动观察记录；这仅取消诊断记录，不向 production scheduler 发取消。晚到完成不能复活 terminal/旧 epoch。Off 下无 receipt 不读诊断 clock。device recovery 仍由原 Renderer/owner 重建并协商资源，DevTools 不增加第二恢复流程。
+
+### 7.4 有界保留与查询
+
+Live 达 maxObservations/maxJobs 时回收最旧、没有 frame 引用的 observation 或无 child 的 terminal job，不回收 pending job；Capture 期间整份目录 pin 到 release，容量不足 drop 新记录。除数量上限，还有 maxDirectoryBytes 与 Capture 序列化预算；queued/running job 分别保留4096/2048B增长余量，reason 截至256字符，确保已准入记录可终态化。容量拒绝是可见 drop，不能抛出容量异常中断正常渲染/编译。
+
+`observationRecords()/jobRecords()` 是冷查询，返回有界数组与冻结记录；revision/subscribe 通知后再按需读，不在每帧扫描和拷贝全部目录。Capture freeze 后阻止自动观察继续发布，导出保留同一目录与 drop delta；release 后 Live 才能继续回收。UI 只维护 selection/filter，未来 Streaming/Startup 页从这些目录展示，不建第二 memory/job history。
+
+**Cost Card**：本接线增加0 GPU buffer/query/ring/dispatch/atomic/barrier/readback/submit，不改变868B counter payload、时间戳池或默认 frame typed columns。资源 checkpoint O(已登记资源)枚举与分组，只有显式请求；Live Geometry/VT 为上述低频 event，Capture 每个既有 receipt，texture/compile 为任务事件。每次目录写入会 structuredClone/freeze 新记录并做有界 O(directory)序列化预算检查，job 回收最坏 O(J²)查 child（J 固定），不是零 CPU 成本；查询 O(J/O) 数组分配、export O(保留数据)留冷路径。Off 稳态仅有少量模式/epoch分支，没有新增观察枚举、job clock 或 GPU 工作；保留旧结果/drain 不等于删除既有 Capture。容量满 drop 而非增长；0/50/100%采样的观察成本随准入事件数变化，不减少正式生产 feedback 成本。尚无对称成本实测，不声称净提速。
 
 ## 8. 成本、容量和禁止项
 
@@ -328,13 +376,13 @@ Resource 页面显示 `ResourceAccounting.snapshot()` 的 tracked logical bytes�
 
 当前必须实现：唯一 Store/identity、native timing、真实 work evidence、resource observation、Capture/JSON、首期 UI 和状态/覆盖显示。
 
-允许后置：更深的 Visibility 引用有效性检查、Smoothing reducer、更多 GI/VT/局部阴影指标、Streaming jobs、Perfetto compare、更多 debug products；每次扩展从真实 owner source 开始。
+允许后置：更深的 Visibility 引用有效性检查、Smoothing reducer、更多 GI/VT/局部阴影指标、Streaming/Startup 专页与更细的真实任务 receipt、Perfetto compare、更多 debug products；既有第7节观察/任务闭包不是这些未来页面的前置重写项目。每次扩展从真实 owner source 开始。
 
 不实现：通用 telemetry 平台、任意对象 inspector、统一 effect history/cache/proof store、GPU hardware counters（WebGPU 未提供）、CPU/GPU 校准时间线、每 dispatch timestamp、为未来模块预建 generic plugin framework。
 
 ## 10. 设计完成判定
 
-设计只有在以下条件同时满足时才算闭合：每个 producer 有 owner/source/coverage；每个异步结果有 FrameKey+issued identity；Store 是唯一 writer；Off 不产生新增诊断 GPU 工作；Live/Capture 有固定容量和明确 drop；UI 只读端口/typed controls；比较和导出复用同一 Store；未实现能力显示缺失而非零值；执行计划只保留一条实现顺序。
+设计只有在以下条件同时满足时才算闭合：每个 producer 有 owner/source/coverage；每个 frame GPU 异步结果有 FrameKey+issued identity，非 frame observation 明确保留原 owner 身份和缺口而不 patch frame；Runtime/FrameStore 是唯一 writer；Off 不产生新增诊断 GPU 工作；Live/Capture 有固定容量和明确 drop；UI 只读端口/typed controls；比较和导出复用同一 Store；未实现能力显示缺失而非零值；执行计划只保留一条实现顺序。
 
 ## 11. 来源与复用边界
 
