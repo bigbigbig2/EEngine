@@ -716,3 +716,72 @@ test("frameProfile stays frozen across mode changes and expires with its Store r
   assert.equal(runtime.frameProfile(frame), null);
   runtime.dispose();
 });
+
+
+test("rail queries do not materialize samples and only add root GPU scopes", () => {
+  const { runtime } = fixture(); runtime.setMode("live");
+  const frame = runtime.beginAttempt(context());
+  const timing = (parentTimingIndex, occurrence) => ({ scopeId: 7, occurrence, topologyId: null, passId: null,
+    parentTimingIndex, clockDomain: "gpu-0", startMs: null, observedAtHostMs: 10 });
+  const root = runtime.requestGpuTiming(frame, timing(null, 0));
+  const child = runtime.requestGpuTiming(frame, timing(0, 1));
+  const issue = submitted(runtime, frame);
+  runtime.completeGpuTiming(runtime.bindTicket(root, issue), 4, [10000000n, 14000000n]);
+  runtime.completeGpuTiming(runtime.bindTicket(child, issue), 2, [11000000n, 13000000n]);
+  const rows = runtime.frameOverviews(2);
+  assert.equal(rows[0].gpuScopeSumMs, 4);
+  assert.equal(rows[0].key.attemptSerial, frame.attemptSerial);
+  assert.equal(Object.hasOwn(rows[0], "metrics"), false);
+  assert.throws(() => runtime.frameOverviews(0), RangeError);
+  runtime.dispose();
+});
+
+test("bounded canonical controls retain original Live identity through Capture and reject stale phases", () => {
+  const { runtime } = fixture(); runtime.setMode("live");
+  const id = runtime.requestControl("bloom", false, ["next-frame"]);
+  runtime.controlPhase(id, "accepted"); runtime.controlPhase(id, "accepted");
+  const frame = runtime.beginAttempt(context()); closeCpu(runtime, frame); submitted(runtime, frame);
+  runtime.controlPhase(id, "applied", null, frame);
+  runtime.controlPhase(id, "rejected", "late callback");
+  assert.deepEqual(runtime.controlRecords().map((event) => event.phase), ["requested", "accepted", "applied"]);
+  start(runtime, { limits: { ...limits, maxFrames: 1 } });
+  const captured = runtime.beginAttempt(context()); closeCpu(runtime, captured); submitted(runtime, captured);
+  runtime.stopCapture(); runtime.poll(1000);
+  const document = runtime.captureDocument();
+  assert.equal(document.controls[2].appliedFrame.attemptSerial, frame.attemptSerial);
+  assert.notEqual(document.controls[2].appliedFrame.attemptSerial, document.frames[0].key.attemptSerial);
+  runtime.releaseCapture();
+  for (let index = 0; index < 100; index++) {
+    const request = runtime.requestControl("bloom", false, []); assert.notEqual(request, null);
+    runtime.controlPhase(request, "rejected", "invalid");
+  }
+  assert.ok(runtime.controlRecords().length <= budget.maxJobs * 4);
+  const pending = runtime.requestControl("bloom", true, []);
+  runtime.controlPhase(pending, "accepted"); runtime.replaceDevice();
+  assert.equal(runtime.controlRecords().findLast((event) => event.requestId === pending).reason, "device-replaced");
+  assert.throws(() => runtime.requestControl("bad", NaN, []), TypeError);
+  runtime.dispose();
+});
+
+
+test("Capture control saturation preserves terminal capacity and frozen metadata", () => {
+  const { runtime } = fixture(); start(runtime, { limits: { ...limits, maxFrames: 1 } });
+  const requests = [];
+  for (let i = 0; i < 100; i++) {
+    const id = runtime.requestControl("bloom", false, ["next-frame"]);
+    if (id === null) break;
+    runtime.controlPhase(id, "accepted"); requests.push(id);
+  }
+  assert.ok(requests.length > 0 && requests.length < 100);
+  for (const id of requests) runtime.controlPhase(id, "rejected", "cancelled before encode");
+  assert.ok(runtime.controlRecords().length <= budget.maxJobs * 4);
+  assert.ok(runtime.controlRecords().filter((event) => event.phase === "rejected").length === requests.length);
+  const frame = runtime.beginAttempt(context()); closeCpu(runtime, frame); submitted(runtime, frame);
+  runtime.poll(1000);
+  const before = runtime.captureDocument();
+  assert.ok(before.capture.auxiliaryDroppedRecords > 0);
+  const id = runtime.requestControl("bloom", true, []); runtime.controlPhase(id, "rejected", "after freeze");
+  assert.deepEqual(runtime.captureDocument().controls, before.controls);
+  assert.throws(() => runtime.requestControl("bloom", undefined, []), TypeError);
+  runtime.dispose();
+});

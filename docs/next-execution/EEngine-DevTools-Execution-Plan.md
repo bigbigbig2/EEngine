@@ -4,6 +4,10 @@ state: current
 verifies:
   files:
     - OEngine/src/devtools
+    - OEngine/src/devtools-ui
+    - OEngine/tests/oracle/devtools-ui-gpu.mjs
+    - OEngine/tests/oracle/devtools-work-gpu.mjs
+    - examples/modules/hello-cube/main.ts
     - OEngine/src/debug/GpuReadbackRing.ts
     - OEngine/src/framegraph
     - OEngine/src/gpu/GpuQueueEvidence.ts
@@ -38,8 +42,8 @@ verifies:
 ## 1. 当前状态和推进规则
 
 - Stage A（审计、核心闭包、Hard Cutover）已完成。`DevToolsRuntime -> FrameStore` 已是唯一诊断 writer；Renderer、FrameCoordinator、FrameGraph、native scope、GPU timing/readback、queue issued serial、ResourceAccounting 和 device-loss 入口已经接通。
-- Stage B（工作证据）进行中，B1 Geometry、B2 Visibility 已闭合，已提交 `b867b707`；B3 已完成下述窄范围事实闭环。用户随后明确授权 Stage C，按其只依赖 source/coverage 规则的边界先闭合，不把 B3 伪报完成。
-- Stage C 资源/驻留与启动观察已完成本节声明的 owner-local 闭环和集中局部验证；Stage D/E 尚未开始。B3 已补齐，当前进入 D；独立 UI/controls/debug views、Compare/正式成本资格和整合收口不得提前宣称完成。
+- Stage B已闭合：B1/B2提交`b867b707`，B3补齐后提交`bb5f4792`。C先按用户追加授权完成，随后本轮复核返工并补齐B3，不把先前C完成追认为当时B3已完成。
+- Stage C owner-local闭环已完成；本轮复核修复Capture自动超时任务排空缺口（`0fc73aab`）。Stage D独立UI/controls/debug views已完成下述集中局部验证；停在E未启动边界。Compare/正式成本资格和复杂场景收口尚未完成。
 - 不恢复旧 profiler、Inspector、旧 history 或永久 adapter；不新建第二 Store、第二 readback ring、第二 feedback ring 或测试专用 production path。
 - 阶段内可暂时断链；阶段边界只允许一套 production ownership。每个大阶段结束后集中验证，未运行的实景、GPU、成本和性能项明确归属后续阶段。
 
@@ -50,7 +54,7 @@ verifies:
 | A | 审计、唯一 identity/Store、GPU 异步机制、生产 Hard Cutover、旧系统删除 | 源码审计 | 已完成 |
 | B | 真实 Work Evidence：Geometry → Visibility → VSM → Surface/Lighting/Temporal | A | 已完成 |
 | C | ResourceAccounting、Residency/Streaming、启动 jobs 与 device/recovery 观察 | B 的 source/coverage 规则，不等待 B3 效果指标 | 已完成（见第5节覆盖边界） |
-| D | 独立 DOM+Canvas2D UI、Controls、Debug Views | B、C | 未开始 |
+| D | 独立 DOM+Canvas2D UI、Controls、Debug Views | B、C | 已完成（见第6节边界） |
 | E | Capture/Export/Compare、实景解释、Off/Live/Capture 成本和最终集成 | B、C、D | 未开始 |
 
 Stage E 是本模块的最终集成边界，不自动进入其他渲染模块或全 Renderer 性能重构。
@@ -161,7 +165,7 @@ RendererCore.beginDiagnostics
 
 新鲜source SHA256 `1e5a89dc9b1ca5f25edac0cb5a3f36345ed9aa7a4e6a9a5028b35609ed05a6c4`；oracle SHA256 `e343674523a6206c351c8ff4bc6503930fd5dbc38f87deb605180543168d74c7`。Chrome156.0.8078.48 / NVIDIA Turing hardware（本机RTX2060 SUPER 8192MiB、driver610.88，沿B1同机身份）；`.local`为忽略的diagnostic-only产物，不是正式性能证据。未运行整场景画质/性能基准、正式Off/Live/Capture对称成本、跨设备资格、B3或UI；分别留B/E对应集成，不宣称Stage B整体或性能资格完成。
 
-#### B3 VSM、Lighting/GI、Surface/Material、Temporal/Post
+#### B3 VSM、Lighting/GI、Surface/Material、Temporal/Post（已完成）
 
 按实际 producer 顺序连续接入，不并行铺开未来效果：
 
@@ -241,15 +245,15 @@ Cost Card：GPU bytes/ALU/samples/dispatch/atomic/barrier/readback/submit增量�
 ### 形态与主要模块
 
 - 新建可选 `OEngine/src/devtools-ui/`，沿用 OEngine TypeScript/Vite 工具链；同仓库模块，不引入第二 WebGPU device、ImGui WASM、第三方 store 或新通信协议。
-- Runtime 提供只读 query port（cursor/snapshot/catalog/capture/revision/subscribe）和 typed control port（mode/profile/capture/export/renderer controls/debug view）。examples/validation 通过 host adapter 挂载，不能把宿主对象模型变成 UI authority。
+- Runtime唯一数据经Renderer composition adapter提供只读query port（status/frames/snapshot/catalog/topology/configuration/observations/controls/subscribe）和typed control port（mode/profile/capture/stop/release/export/checkpoint/request）。examples/validation 通过 host adapter 挂载，不能把宿主对象模型变成 UI authority。
 - DOM 负责 toolbar、表格、树、筛选、折叠和 controls；Canvas2D 负责固定缓存 timeline/chart。dirty revision 限频，隐藏 UI 停止绘图和 snapshot，但不停止 runtime drain。
 
 ### 首期交付
 
-1. Overview 与有界 frame rail：FrameKey、CPU/GPU summary、coverage、pending/drop/partial、采集开销。
+1. Overview与最多180行frame rail：FrameKey、CPU attempt/GPU根scope sum、coverage、pending/drop/partial；旧帧过期不自动跳当前。
 2. Timeline：Stage → FrameGraph Pass → Native Scope，下钻时显示真实 topology/pass/occurrence；父子 scope 默认不相加。
 3. Evidence drawer：metric value、unit、owner/source、coverage、status/reason、observed age 和关联 work。
-4. Live/Capture 控制、容量/终止原因、JSON 流式导出。
+4. Live/Capture控制、容量/终止原因、Runtime JSON chunk export；File System Access逐chunk sink，非支持/无activation为明确告知分配的Blob下载。
 5. Geometry、VSM、Resources 三个真实数据页；Surface/Material/Lighting 只显示已有 scope/fact，缺失项 disabled。
 6. Debug Views capability 页：只开放 `RenderDebugView` 中真实 supported 产品；altered workload、额外 consumer、history reset 影响可见。
 
@@ -260,6 +264,29 @@ Cost Card：GPU bytes/ALU/samples/dispatch/atomic/barrier/readback/submit增量�
 ### 集中验证与退出
 
 验证 query revision/旧帧选择、断开 UI、隐藏 UI、快速控制请求、invalid/unsupported controls、debug view 资源退休和恢复正常图；确认 UI 无 history、无每帧全量 snapshot、无诊断数据伪造。
+
+### 已实现的闭包与删除边界（2026-10-27）
+
+- `devtools/DevToolsPort.ts`为公共窄端口；`RendererDevToolsPort`只作composition（readonly query绑定/已有setter/真实command observer），UI模块不import Renderer、不访问GPU对象。可选`mountDevTools`公开导出；hello-cube用`?devtools=1`动态mount，pagehide销毁。恢复返回新Renderer/session，旧panel必须dispose，新port重新mount。
+- DOM/ShadowRoot + 一个复用Canvas2D：Overview、最大真实GPU scope入口、Stage→Pass→Scope树、按同owner筛选work、可点击source/unit/coverage/status/reason drawer、Geometry/Visibility/Surface/VSM/Resources/Views页。只画同GPU clock域raw ticks，BigInt减原点；根scope sum排除instrumentation和被GPU父scope包含的子项，不伪称elapsed GPU frame；CPU单独标attempt encode。UI不把相关性升级成瓶颈证明。
+- rail每页≤180个轻量Store概要，不全历史snapshot；可切Retained Capture并Older/Newer翻页，不丢大Capture的早期帧入口。选中frame独立于latest，Live过期显示expired而不是跳帧。dirty≤10Hz、隐藏/后台/CSS隐藏/断开DOM不snapshot/draw；固定canvas、最多256个展开状态、resource页最近4个canonical checkpoint，无第二history或pin。Runtime drain与UI连接/visibility无关。
+- daily/work/visibility三个预设；work仅显式请求B1/B3现有证据，visibility在Live不加reducer、Capture才加。mode/profile错误在UI展示，不自动恢复旧路径。Capture显示容量/终态原因/pending/dropped，JSON沿同一Runtime chunk export。真实File System Access sink逐chunk await write/close，失败abort并保留错误；无支持/activation用Blob并告知整文件分配，峰值/人工picker仍未资格验证。
+- typed controls：AO/SSSR/temporal/bloom/shadows/HZB/late-HZB、scale、admission、VSM预算、supported debug view；invalid/unsupported/容量失败不改Renderer。AO中间view额外要求开启、strength>0和保留的lit-scene XeGTAO topology证据，无证据disabled（先Live）；选中时拒绝直接关闭AO，先none。不新建debug产品；条件是当前已观察scene，不承诺未来任意外部换scene后的产品仍存在，正式consumer仍负责真实请求合法性。
+- Runtime唯一目录记录控制requested→accepted→applied/rejected。只有原command真实submit才applied，带原FrameKey/config；abort保留accepted供retry，同control superseded显式rejected。Off用户控制允许有界冷CPU记录，Off submit的frame/config可null；dispose/device replacement不复活旧请求。count≤4J，pending预留terminal空间和8192B目录容量，Capture pin/freeze，Live按整组回收；不新造通用状态机/调度器。
+
+**Cost Card**：新UI/query/control接线本身新增GPU buffer/pass/query/dispatch/submit/readback均0；用户明确切view/effect/profile时使用原owner的真实成本，不能混为UI绘图成本。未mount无DOM/interval/subscription；无pending时Renderer仅可选binding检查，无submit closure。mount可见时O(min(H+C,180)×S + S + M)冷投影/DOM更新，canvas900×110约396000B像素（不含浏览器额外copy），资源冷checkpoint沿C的O(resources)，导出Blob最坏整份maxBytes且JS/浏览器峰值未知。原frame typed allocation不扩张；控制目录沿既有B上界预留，拒绝满容量，不阻塞正式render。没有净提速/固定毫秒/跨设备资格声明。
+
+### 集中验证、原失败与未运行范围
+
+- typecheck、新鲜build:test通过；`devtools-runtime / devtools-observations / framegraph-executor`集中38/38通过。新增根/子GPU scope不重复求和、rail无sample materialization、control重入/late phase、Live原帧进入Capture、count饱和仍能终态、旧epoch拒绝和freeze不被后续control改变。结果`.local/devtools-d-unit-close.txt`。
+- 真实`devtools-ui`通过：ordinary生产Renderer、DOM/Canvas、旧帧选择与覆盖过期、隐藏/CSS隐藏/脱离DOM不snapshot、work/visibility profile、invalid/unsupported/AO前置控制、supersede、真实pre-submit abort→retry applied、AO raw/depth→none图切换、resize、3帧Capture和原FrameKey/control JSON、资源checkpoint额外submit0、Blob下载、device destruction→新Renderer/新port重新mount。具体最后source/oracle身份记录见本节末尾；没有通过mock替代提交。
+- 集成复核串行运行`devtools-geometry`、`devtools-visibility`、`devtools-work`全部通过（`.local/devtools-d-{geometry,visibility,work}-close.json`），包含ordinary/Product、最终像素计数、B1 reset/overflow/abort、B2 profile/resize/recovery和B3真实SCGI/VSM/点光事实；这些使用当时新鲜source `1abd71ed6a457617346911c0fa0cd3cd288d6e30c2b7e17f649b2e7542f824f6`。随后UI的AO capability/rail分页修正不改GPU算法/ABI，不反复重跑未受影响数值。C的原resources GPU结果保留，本轮CPU deadline修复与control目录由定向生命周期检查覆盖，不宣称已重新运行全部VT压力。
+- hello-cube宿主独立TypeScript检查通过。真实Renderer截图用同一公共port，1280px桌面和390px移动端视觉检查通过；修复初次截图暴露的grid超长溢出与raw timestamp未画出问题，移动documentWidth=390无横向溢出。截图`.local/devtools-d-desktop.png`、`.local/devtools-d-mobile.png`；这是视觉/功能诊断，不是UI性能资格。原生file picker人工交互未运行；UIquery+render显示的是单次wall观测，不是正式P50/P95。
+- 原失败保留`.local/devtools-d-*`：浏览器assert shim不支持throws、静态capability label大小写和topology owner错误期望分别属fixture合同，改为真实try/catch/精确descriptor/显式debug-view stage断言，未放宽生产语义。真实export成功消息被通用action清空、async action类型错误、grid滚动与raw tick缺失分别属实现错误，已修复并重跑受影响UI/编译/截图。没有为测试恢复旧Profiler/Inspector或增加生产fallback。
+
+最终Stage D产物：`.local/devtools-d-delivery-typecheck.txt`、`devtools-d-delivery-build.txt`、`devtools-d-delivery-ui.json`、`devtools-d-delivery-example.txt`、`devtools-d-delivery-visual.json`（均在.local）。最终UI新鲜source SHA256 `16768ce3c5bd761df564baa5292535ffeeea9b78295df1c27cafd82f0a2995f4`，oracle SHA256 `e293d262e8af3738e005c9fd3505565166c5fc3cf1905d26fa6f1efdad4a8054`；Chrome156.0.8078.48 / NVIDIA Turing hardware，本机RTX2060 SUPER 8192MiB/driver610.88同机身份，不冒称跨设备。GPU/scoped/page errors为空；保留403 console项和Deliberate pre-submit abort原错误，不能称console全空。
+
+不运行复杂场景画质、formal Off/Live hidden/Live visible/Capture CPU/GPU/GC成本、导出峰值、跨设备、原生picker人工操作或Compare/Perfetto，归E。没有新增临时迁移桥/第二数据链待删；原GPU/效果资源owner保留。Stage D关闭的是声明的独立UI闭包，不是整个DevTools模块的最终资格。
 
 ## 7. Stage E — Capture、Compare 与集成收口
 
@@ -298,4 +325,4 @@ Cost Card：GPU bytes/ALU/samples/dispatch/atomic/barrier/readback/submit增量�
 
 ## 9. 当前下一步
 
-B1/B2/C复核及B3闭合后，按用户授权实现Stage D独立UI/Controls/Debug Views；不启动E的Compare和正式成本资格。
+本轮已复核并提交C返工与B3补齐，完成Stage D，停在E未启动边界。下一步获得授权后，从E的两份已完成Capture条件校验/共同available Compare闭环开始，再集中进行实景与Off/Live hidden/Live visible/Capture成本资格；不自动跨到下一个渲染模块。

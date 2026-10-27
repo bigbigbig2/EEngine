@@ -307,8 +307,9 @@ export function validateCaptureDocument(
     }
     if (control.appliedFrame !== null) {
       validateFrameKey(control.appliedFrame, document.session.id);
-      if (!frameKeys.has(frameKeyString(control.appliedFrame))) {
-        throw new Error("Dangling applied control frame");
+      // An applied Live request may precede the captured range; retain its original identity.
+      if (!document.session.deviceEpochs.includes(control.appliedFrame.deviceEpoch)) {
+        throw new Error("Unknown applied control epoch");
       }
     }
   }

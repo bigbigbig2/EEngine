@@ -4,6 +4,9 @@ state: current
 verifies:
   files:
     - OEngine/src/devtools
+    - OEngine/src/devtools-ui
+    - OEngine/tests/oracle/devtools-ui-gpu.mjs
+    - OEngine/tests/oracle/devtools-work-gpu.mjs
     - OEngine/src/debug/GpuReadbackRing.ts
     - OEngine/src/debug/RenderDebugView.ts
     - OEngine/src/framegraph
@@ -62,7 +65,7 @@ RendererCore.beginDiagnostics
 - `RendererCore` 在 `device.lost` 时调用 `devtools.replaceDevice()` 并退休 instrumentation；新设备拥有新 `deviceEpoch`。
 - `ResourceAccounting` 以 physical object 去重，区分 live/retired/category/owner，但其快照是当前资源观察，不是过去帧的生产结果。
 - 资源、Geometry/Product streaming、VT primary/query 和 texture preparation 的 CPU 观察经无历史的 `RendererObservations` 写入同一 Runtime 目录；异步任务也使用同一目录。只有能证明 exact FrameKey 的任务才带 `sourceFrame`，不能用 consumption frame 替代旧反馈的 producer frame。
-- 当前 UI 事实只有 runtime 查询和 `examples/shared/devtools-host.ts` 的宿主控制，没有独立 DevTools UI 包；`RenderDebugView` 只提供 capability/产品状态，不是 UI。
+- 独立 `devtools-ui` 只接 `Renderer.devtoolsPort` 暴露的 read/control 端口；`examples/shared/devtools-host.ts` 的可选挂载只是宿主。`RenderDebugView` 提供静态 capability，composition 端口再校验 AO 中间产品前置，不从旧 Inspector 取数据。
 
 ### 1.2 设计漂移和最终裁决
 
@@ -255,26 +258,15 @@ B3 已接通的窄范围事实：Surface prepared route数/实际encode dispatch
 UI 只依赖两个窄端口：
 
 ```ts
-interface DevToolsReadPort {
-  cursor(): ReadonlyFrameCursor;
-  snapshot(key: FrameKey): CapturedFrame | null;
-  catalog(): MetricCatalogView;
-  captureState(): CaptureView;
-  observations(): readonly CapturedObservation[];
-  jobs(): readonly CapturedJob[];
-  subscribe(listener: (revision: number) => void): () => void;
-}
-interface DevToolsControlPort {
-  setMode(mode: "off" | "live"): void;
-  startCapture(request: CaptureRequest): void;
-  stopCapture(): void;
-  setRendererControl(request: TypedControlRequest): ControlReceipt;
-  selectDebugView(view: RenderDebugView): ControlReceipt;
-  exportCapture(): AsyncIterable<string>;
+// 实际公共类型见 devtools/DevToolsPort.ts；下列为职责索引，不另造接口合同。
+interface DevToolsPort {
+  read: DevToolsReadPort;     // status / frames(limit) / snapshot(key) / catalog
+                             // topology / configuration / observations / controls / subscribe / debugViews
+  control: DevToolsControlPort; // mode / profile / capture / stop / release / exportJson / checkpoint / request
 }
 ```
 
-实际实现可由 `DevToolsRuntime` 和 Renderer composition adapter 提供，但 UI 不读取 `RendererCore`、GPUBuffer、query、readback ring、ResourceAccounting 内部对象，也不持有第二历史。控制返回 `requested/accepted/applied` revision、影响（next-frame/history-reset/graph-rebuild/device-recreate）和失败原因；UI 不直接改字段。
+实际实现可由 `DevToolsRuntime` 和 Renderer composition adapter 提供，但 UI 不读取 `RendererCore`、GPUBuffer、query、readback ring、ResourceAccounting 内部对象，也不持有第二历史。请求返回 typed accepted/rejected receipt、requestId、effects和reason；Runtime唯一目录记录 requested/accepted/rejected/applied 的host时刻，applied关联真实提交的FrameKey/configRevision。UI不直接改字段。没有device recreate control，不把受理当成应用。
 
 ### 6.2 信息架构（首期最小可用）
 
@@ -283,7 +275,7 @@ interface DevToolsControlPort {
 | toolbar: mode | profile | capture | frame selector | export |
 +----------------------+---------------------------------------+
 | frame rail           | Overview                              |
-| p50/p95, status      | CPU/GPU summary, coverage, cost       |
+| frame/status list   | CPU/GPU summary, coverage, cost       |
 | [older] [newer]      +---------------------------------------+
 |                      | Timeline: stage > pass > native scope |
 |                      +---------------------------------------+
@@ -306,13 +298,25 @@ UI 后续扩展按同一 read/control port 展示显式 Capture 的 Visibility �
 
 ### 6.3 关键交互
 
-**异常帧定位**：发现异常 -> 选择 FrameKey -> Overview 显示 coverage -> 按真实 GPU duration 排序 scope -> 展开其 topology/pass -> 查看匹配 work evidence -> 检查 pending/drop/not-instrumented -> 形成候选假设。父 scope 与子 scope 默认分组而非相加；未完成 scope 显示 partial。
+**异常帧定位**：发现异常 -> 选择 FrameKey -> Overview 显示 coverage -> 按真实 GPU duration 排序 scope -> 展开其 topology/pass -> 查看匹配 work evidence -> 检查 pending/drop/not-instrumented -> 形成候选假设。父 scope 与子 scope 默认分组而非相加；未完成 scope 显示partial/status。Overview列出最大的真实GPU intervals，点击后仅筛选同owner证据，不自动归因、不把owner不同的语义产品当成已证明对应关系；其余证据由domain tab检索。
 
 **比较**：选择两个完整 capture/frame -> 显示条件差异 -> 仅比较共同 available metric/scope -> 分开显示 delta、coverage 和 dropped/invalid -> 提供 export，不把相关性改写成因果。
 
-**长时间运行**：Live 只保留 H 帧；选中旧帧时提示“冻结为 Capture”而不是无限 pin。UI dirty 更新限频，隐藏/后台停止绘图和 snapshot，不停止 runtime drain。
+**长时间运行**：Live只保留H帧；rail每页最多180行，可选择Retained Capture并前后翻页，选中旧帧过期明确提示，保留selection key，不静默跳最新、不无限pin。Capture在采集前启动，不承诺追溯保存已过期Live帧。UI dirty更新最多10Hz，隐藏/后台/CSS display:none/断开DOM不snapshot/draw，Runtime drain不依赖UI。
 
-**开销透明**：Overview 展示 query count、readback bytes/maps、counter/reducer bytes、Store reserved bytes、UI/export wall time；Off/Live/Capture 的正式对照留集成阶段测量。
+**开销透明**：现有frame overhead metrics与其采样状态在Evidence显示；footer展示Store typed reservation、总预算、auxiliary drops、上次UI query+render wall time。query/readback/maps仅显示真实producer已有样本，未采集项不补零。export展示真实bytes/wall time；Off/Live/Capture、导出峰值和完整诊断总成本资格留E。
+
+### 6.4 端口、控制与查询成本合同
+
+- 可选入口为 `mountDevTools(container, renderer.devtoolsPort)`，返回panel；显式`dispose()`释放interval/subscription/DOM。`setVisible(false)`隐藏UI不改变模式。模块顶层不访问document、不创建device；不mount就没有UI循环。Renderer恢复会返回新实例/新session，宿主必须dispose旧panel再mount新port，不把旧selection映射到新设备。
+- DOM/ShadowRoot隔离样式，Canvas2D只绘真实raw GPU tick interval。先用BigInt减同clock-domain原点，再转number；CPU/GPU不对齐，没有raw/pending时画明确缺失提示，不以scope耗时顺序拼假时间线。一个固定900×110 backing canvas，不创建WebGPU context；树和指标由DOM展示。
+- rail从Store typed columns投影CPU attempt时长、GPU production根scope和status，不materialize所有frame.metrics/timings。每次dirty更新最多读180个header/timing概要和一个选中snapshot（AO capability页另外查询1个最新topology概要）；不轮询所有完整帧。复杂度O(min(H+C,180)×S + S + M)，资源页最多最近4条canonical checkpoint，展开状态最多256项。当前有界DOM重建与绘图仍有CPU成本，不称为零成本/性能资格。
+- profile只有daily、work、visibility三种预设；Live默认每4 attempts timestamps，Capture每帧，work显式选择Geometry/VSM和6个CPU facts。visibility仅Capture执行完整reducer；选择该预设时Live仍是无reducer的daily采集，UI名称明确Capture only。每个attempt冻结profile，切profile不回写旧帧。
+- typed Renderer controls开放AO/SSSR/temporal/bloom/shadow/HZB/late-HZB、scale(0,1]、latency/throughput、VSM dirty预算1..2048、supported debug views；仅调用已有setter。AO中间view需开启非零强度AO且有保留的lit-scene XeGTAO producer topology（无证据先Live），选中时拒绝直接关闭AO，先切none；不会自动增加缺失shader产品或静默打开效果。其他外部直接setter不经过本控制口的变化只能由frame config体现，不伪造control receipt。
+- accepted指setter已成功更新下一次encode配置，不表示GPU已应用。composition仅在有待应用请求时给真实admitted command挂submit observer；successful submit才写applied(FrameKey,configRevision)。abort保留accepted供retry；同control快速请求将前一accepted终态为rejected/superseded。device replacement/dispose终结旧请求，不重放到新renderer。Off显式用户控制允许有界CPU记录，实际提交没有诊断FrameKey时appliedFrame/configRevision为null；它不是虚构attempt。
+- controls也归Runtime唯一目录，不属于UI第二history。最多4×maxJobs个event，准入为accepted/terminal预留记录数与每pending 8192B保守目录余量；byte/count满则拒绝新控制，不能修改Renderer后才报告容量失败。Capture recording/draining不回收其事件；freeze后保留不可变版本，Live按完整request组回收终态。config被事件引用时保留；需要回收旧无frame引用config时同时回收相应终态control组，不能留下dangling revision。Capture可能包含此前Live应用事件，保留原session/epoch/attempt，不要求其帧也在range内，不改成capture首帧。
+- export使用Runtime `exportJsonChunks()`。用户激活且浏览器支持File System Access时逐chunk写file sink；不支持或无user activation用有界Blob下载，明确提示整文件sink分配与wall time。不增加格式/第二history，异步sink错误报告并abort文件；capture release中断导出不吞错。原生file picker人工交互/峰值资格未验证，不能以Blob通过冒称已验证。
+- 首期示例入口为hello-cube的`?devtools=1`；可选toggle，pagehide显式dispose。它与validation/oracle都消费同一公共port；不移植旧Inspector、不改变宿主对象模型。
 
 ## 7. Debug Views、Controls 和资源诊断
 

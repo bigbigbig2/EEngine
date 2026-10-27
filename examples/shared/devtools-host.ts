@@ -12,6 +12,24 @@ export const DEMO_CAPTURE_BUDGET = Object.freeze({
   maxBytes: 512 * 1024 * 1024
 });
 
+/** Optional DOM host. A recovered Renderer must dispose this binding and mount its new port. */
+export async function mountDemoDevTools(renderer: Renderer): Promise<() => void> {
+  if (new URLSearchParams(location.search).get("devtools") !== "1") {
+    return () => {};
+  }
+  const { mountDevTools } = await import("../../OEngine/src/devtools-ui/index.ts");
+  const host = document.createElement("div");
+  host.style.cssText = "position:fixed;right:12px;bottom:12px;width:min(1100px,calc(100vw - 24px));z-index:1000";
+  const toggle = document.createElement("button");
+  toggle.textContent = "Show / hide EEngine Tools";
+  host.append(toggle);
+  document.body.append(host);
+  const panel = mountDevTools(host, renderer.devtoolsPort);
+  let visible = true;
+  toggle.onclick = () => { visible = !visible; panel.setVisible(visible); };
+  return () => { panel.dispose(); host.remove(); };
+}
+
 export function demoDiagnosticExperiment(query: URLSearchParams): RendererConfig["diagnosticExperiment"] {
   const slice = query.get("nativeCostSlice");
   if (slice !== null && !["A", "B0", "B", "C", "D", "E", "F", "G", "K"].includes(slice)) {

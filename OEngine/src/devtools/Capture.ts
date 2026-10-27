@@ -38,6 +38,10 @@ export class CaptureSession {
     this.startedAt = this.phaseStartedAt = now;
   }
 
+  get stopReasons(): readonly string[] {
+    return this.reasons.slice();
+  }
+
   get state(): CaptureState {
     return this.phase;
   }

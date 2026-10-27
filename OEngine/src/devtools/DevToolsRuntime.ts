@@ -11,6 +11,7 @@ import {
   FrameStore,
   finiteTime,
   storeAllocationBytes,
+  type FrameOverview,
   type AsyncSampleTicket,
   type StoreBudget,
   type SubmittedSampleTicket
@@ -24,7 +25,9 @@ import {
   type MetricSelection
 } from "./MetricCatalog.js";
 import type {
+  CaptureLimits,
   CaptureDocument,
+  CapturedControlEvent,
   CapturedConfiguration,
   CapturedFrame,
   CapturedJob,
@@ -73,6 +76,8 @@ export interface ReadonlyFrameCursor {
 }
 export interface RuntimeCapacities {
   readonly frameSlots: number;
+  readonly liveFrameSlots: number;
+  readonly captureFrameSlots: number;
   readonly metricsPerFrame: number;
   readonly spansPerFrame: number;
   readonly maxJobs: number;
@@ -106,6 +111,9 @@ export class DevToolsRuntime {
   private readonly usedTopologies = new Set<number>();
   private readonly usedConfigurations = new Set<number>();
   private readonly observations = new Map<number, CapturedObservation>();
+  private readonly controls: CapturedControlEvent[] = [];
+  private readonly pendingControls = new Set<number>();
+  private controlSequence = 0;
   private readonly jobs = new Map<number, CapturedJob>();
   private readonly listeners = new Set<(revision: number) => void>();
   private store: FrameStore | null = null;
@@ -168,6 +176,8 @@ export class DevToolsRuntime {
     state: CaptureState;
     recordedFrames: number;
     pendingFrames: number;
+    reasons: readonly string[];
+    limits: Readonly<CaptureLimits>;
   }> | null {
     if (!this.capture) {
       return null;
@@ -182,7 +192,9 @@ export class DevToolsRuntime {
       id: this.capture.id,
       state: this.capture.state,
       recordedFrames: this.capture.handles.length,
-      pendingFrames
+      pendingFrames,
+      reasons: this.capture.stopReasons,
+      limits: this.capture.options.limits
     };
   }
   get profileId(): string | null {
@@ -208,6 +220,8 @@ export class DevToolsRuntime {
   get capacities(): RuntimeCapacities {
     return {
       frameSlots: this.budget.liveFrames + this.budget.captureFrames,
+      liveFrameSlots: this.budget.liveFrames,
+      captureFrameSlots: this.budget.captureFrames,
       metricsPerFrame: this.budget.metricsPerFrame,
       spansPerFrame: this.budget.spansPerFrame,
       maxJobs: this.budget.maxJobs,
@@ -545,6 +559,9 @@ export class DevToolsRuntime {
   replaceDevice(): number {
     this.assertAlive();
     const now = this.now();
+    for (const id of this.pendingControls) {
+      this.controlPhase(id, "rejected", "device-replaced");
+    }
     this.cancelObservedJobs("device-replaced", now);
     this.capture?.stop("device-replaced", now);
     if (this.store) {
@@ -901,6 +918,126 @@ export class DevToolsRuntime {
     this.poll();
   }
 
+  frameOverviews(
+    limit = Math.min(180, this.budget.liveFrames + this.budget.captureFrames),
+    captureOnly = false,
+    offset = 0
+  ): readonly FrameOverview[] {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > this.capacities.frameSlots) {
+      throw new RangeError("Invalid frame overview limit");
+    }
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= this.capacities.frameSlots) {
+      throw new RangeError("Invalid frame overview offset");
+    }
+    return this.store?.overviews(limit, captureOnly, offset) ?? [];
+  }
+
+  controlRecords(): readonly CapturedControlEvent[] {
+    return this.controls.slice();
+  }
+
+  /** Explicit user requests are cold and bounded, even while frame collection is Off. */
+  requestControl(controlId: string, value: CapturedControlEvent["value"], effects: string[]): number | null {
+    this.assertAlive();
+    if (
+      (value !== null && !["boolean", "number", "string"].includes(typeof value)) ||
+      new Set(effects).size !== effects.length ||
+      !controlId ||
+      controlId.length > 64 ||
+      (typeof value === "number" && !Number.isFinite(value)) ||
+      (typeof value === "string" && value.length > 128) ||
+      effects.length > 4 ||
+      effects.some((effect) => effect.length > 64)
+    ) {
+      throw new TypeError("Invalid control request");
+    }
+    const capacity = this.budget.maxJobs * 4;
+    if (!this.capture || this.capture.terminal) {
+      while (this.controls.length + this.pendingControls.size * 3 + 4 > capacity) {
+        const expired = this.controls.find((event) => !this.pendingControls.has(event.requestId));
+        if (!expired) {
+          break;
+        }
+        for (let i = this.controls.length - 1; i >= 0; i--) {
+          if (this.controls[i]!.requestId === expired.requestId) {
+            this.controls.splice(i, 1);
+          }
+        }
+      }
+    }
+    if (this.controls.length + this.pendingControls.size * 3 + 4 > capacity) {
+      this.auxiliaryDrops++;
+      this.publish();
+      return null;
+    }
+    const id = (this.controlSequence = incrementSerial(this.controlSequence));
+    this.pendingControls.add(id);
+    this.controls.push(
+      freezeRecord({
+        requestId: id,
+        controlId,
+        value,
+        effects,
+        phase: "requested",
+        atHostMs: this.now(),
+        configRevision: null,
+        appliedFrame: null,
+        reason: null
+      })
+    );
+    try {
+      this.checkDirectoryBytes();
+    } catch {
+      this.controls.pop();
+      this.pendingControls.delete(id);
+      this.auxiliaryDrops++;
+      this.publish();
+      return null;
+    }
+    this.publish();
+    return id;
+  }
+
+  controlPhase(
+    requestId: number,
+    phase: "accepted" | "rejected" | "applied",
+    reason: string | null = null,
+    appliedFrame: RuntimeFrame | null = null
+  ): void {
+    if (!this.pendingControls.has(requestId)) {
+      return;
+    }
+    if (
+      phase === "accepted" &&
+      this.controls.some((event) => event.requestId === requestId && event.phase === "accepted")
+    ) {
+      return;
+    }
+    const original = this.controls.find((event) => event.requestId === requestId)!;
+    const context = appliedFrame ? this.store?.getContext(appliedFrame) : null;
+    const key = appliedFrame
+      ? {
+          sessionId: appliedFrame.sessionId,
+          deviceEpoch: appliedFrame.deviceEpoch,
+          attemptSerial: appliedFrame.attemptSerial
+        }
+      : null;
+    this.controls.push(
+      freezeRecord({
+        ...original,
+        phase,
+        atHostMs: this.now(),
+        reason: reason?.slice(0, 256) ?? null,
+        appliedFrame: key,
+        configRevision: context?.configRevision ?? null
+      })
+    );
+    if (phase !== "accepted") {
+      this.pendingControls.delete(requestId);
+    }
+    this.publish();
+  }
+
   snapshot(key: FrameKey): CapturedFrame | null {
     return this.store?.snapshotKey(key) ?? null;
   }
@@ -932,7 +1069,7 @@ export class DevToolsRuntime {
       maxMetrics: Math.max(1, this.catalog.metrics.length),
       maxScopes: Math.max(1, this.catalog.scopes.length),
       maxFrameSamples: this.budget.metricsPerFrame + this.budget.spansPerFrame,
-      maxAuxiliaryRecords: Math.max(this.budget.maxJobs, this.budget.maxObservations),
+      maxAuxiliaryRecords: Math.max(this.budget.maxJobs * 4, this.budget.maxObservations),
       maxDirectoryVersions: Math.max(this.budget.maxTopologyVersions, this.budget.maxConfigurationVersions)
     });
   }
@@ -1037,6 +1174,9 @@ export class DevToolsRuntime {
       return;
     }
     const now = this.now();
+    for (const id of this.pendingControls) {
+      this.controlPhase(id, "rejected", "runtime-disposed");
+    }
     this.cancelObservedJobs("runtime-disposed", now);
     this.baseMode = "off";
     this.capture?.stop("runtime-disposed", now);
@@ -1049,7 +1189,8 @@ export class DevToolsRuntime {
     this.poll(now);
     this.disposed = true;
     this.clearDeadline();
-    this.listeners.clear();
+    this.publish();
+    queueMicrotask(() => this.listeners.clear());
   }
 
   private activateStore(): FrameStore {
@@ -1128,8 +1269,26 @@ export class DevToolsRuntime {
         this.usedTopologies.delete(id);
       }
     }
+    if (!this.capture || this.capture.terminal) {
+      for (let index = this.controls.length - 1; index >= 0; index--) {
+        const event = this.controls[index]!;
+        if (event.configRevision !== null && !references?.configurations.has(event.configRevision)) {
+          const requestId = event.requestId;
+          for (let i = this.controls.length - 1; i >= 0; i--) {
+            if (this.controls[i]!.requestId === requestId) {
+              this.controls.splice(i, 1);
+            }
+          }
+          index = Math.min(index, this.controls.length);
+        }
+      }
+    }
     for (const id of this.configurations.keys()) {
-      if (this.usedConfigurations.has(id) && !references?.configurations.has(id)) {
+      if (
+        this.usedConfigurations.has(id) &&
+        !references?.configurations.has(id) &&
+        !this.controls.some((event) => event.configRevision === id)
+      ) {
         this.configurations.delete(id);
         this.usedConfigurations.delete(id);
       }
@@ -1145,6 +1304,7 @@ export class DevToolsRuntime {
       configurations: [...this.configurations.values()],
       observations: [...this.observations.values()],
       jobs: [...this.jobs.values()],
+      controls: this.controls,
       environment: this.environment,
       engine: this.engine,
       retainedMetadata: this.capturedMetadata
@@ -1156,7 +1316,10 @@ export class DevToolsRuntime {
       (sum, job) => sum + (job.state === "queued" ? 4096 : job.state === "running" ? 2048 : 0),
       0
     );
-    const bytes = new TextEncoder().encode(JSON.stringify(this.directoryPayload())).byteLength + reserve;
+    const bytes =
+      new TextEncoder().encode(JSON.stringify(this.directoryPayload())).byteLength +
+      reserve +
+      this.pendingControls.size * 8192;
     if (bytes > this.budget.maxDirectoryBytes) {
       throw new RangeError("Diagnostics directory byte capacity exceeded");
     }
@@ -1205,6 +1368,11 @@ export class DevToolsRuntime {
         epochs.add(job.sourceFrame.deviceEpoch);
       }
     }
+    for (const event of this.controls) {
+      if (event.appliedFrame) {
+        epochs.add(event.appliedFrame.deviceEpoch);
+      }
+    }
     for (const frame of capture.handles) {
       epochs.add(frame.deviceEpoch);
       for (const timing of this.store!.snapshot(frame)!.timings) {
@@ -1236,7 +1404,7 @@ export class DevToolsRuntime {
       configurations: [...this.configurations.values()],
       observations: [...this.observations.values()],
       jobs: [...this.jobs.values()],
-      controls: [],
+      controls: this.controls.slice(),
       overhead: []
     };
   }

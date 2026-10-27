@@ -675,3 +675,8 @@ export type {
 } from "./devtools/index.js";
 
 export { summarizeMetricCoverage } from "./devtools/Statistics.js";
+
+// Optional DOM UI; mounting/subscription is explicit and never part of rendering.
+export { mountDevTools, DevToolsPanel } from "./devtools-ui/index.js";
+export type { DevToolsPort, DevToolsReadPort, DevToolsControlPort, RendererControlRequest, ControlReceipt, DevToolsProfile } from "./devtools/DevToolsPort.js";
+export type { FrameOverview } from "./devtools/FrameStore.js";

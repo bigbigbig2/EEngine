@@ -29,6 +29,17 @@ export interface StoreBudget {
   readonly maxBytes: number;
 }
 
+export interface FrameOverview {
+  readonly key: FrameKey;
+  readonly topologyId: number | null;
+  readonly revision: number;
+  readonly cpuMs: number | null;
+  readonly gpuScopeSumMs: number | null;
+  readonly pending: number;
+  readonly dropped: number;
+  readonly open: boolean;
+}
+
 export interface AsyncSampleTicket extends FrameHandle {
   readonly kind: "metric" | "timing";
   readonly index: number;
@@ -719,6 +730,46 @@ export class FrameStore {
       });
     }
     return result;
+  }
+
+  /** Cold bounded rail query: no metric/timing snapshots or raw timestamp strings. */
+  overviews(limit: number, captureOnly = false, offset = 0): FrameOverview[] {
+    const handles = this.handles(captureOnly);
+    const end = Math.max(0, handles.length - offset);
+    return handles.slice(Math.max(0, end - limit), end).map((handle) => {
+      const slot = handle.slot;
+      let sum = 0,
+        count = 0,
+        complete = true;
+      for (let index = 0; index < this.get(slot, H.TimingCount); index++) {
+        const sample = this.timingOffset(slot, index),
+          base = sample * T.Count;
+        const scope = this.catalog.scope(this.timings[base + T.Scope]!);
+        if (scope.domain !== "gpu" || scope.role !== "production") {
+          continue;
+        }
+        const parentIndex = this.timings[base + T.Parent]!;
+        if (parentIndex >= 0) {
+          const parentBase = this.timingOffset(slot, parentIndex) * T.Count;
+          if (this.catalog.scope(this.timings[parentBase + T.Scope]!).domain === "gpu") {
+            continue;
+          }
+        }
+        count++;
+        complete &&= SAMPLE_STATUSES[this.timingStatus[sample]!] === "available";
+        sum += this.timings[base + T.Duration]!;
+      }
+      return {
+        key: this.key(slot),
+        topologyId: nullable(this.get(slot, H.Topology)),
+        revision: this.get(slot, H.Revision),
+        cpuMs: this.get(slot, H.End) < 0 ? null : this.get(slot, H.End) - this.get(slot, H.Begin),
+        gpuScopeSumMs: count && complete ? sum : null,
+        pending: this.get(slot, H.Pending),
+        dropped: this.get(slot, H.Dropped),
+        open: this.get(slot, H.Open) !== 0
+      };
+    });
   }
 
   snapshotKey(key: FrameKey): CapturedFrame | null {

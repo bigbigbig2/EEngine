@@ -6,6 +6,7 @@ import {
   Renderer
 } from "../../../OEngine/src/index.ts";
 import { createBasicCubeScene } from "./scene.ts";
+import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 
 const element = <T extends HTMLElement>(id: string): T => {
   const value = document.getElementById(id);
@@ -39,6 +40,7 @@ camera.update();
 orbit.reset();
 
 let renderer: Renderer | undefined;
+let disposeDevTools = () => {};
 let running = false;
 let disposed = false;
 let lastTime = performance.now();
@@ -148,6 +150,7 @@ async function start(): Promise<void> {
   sceneState.textContent = `${metadata.instances} meshes · ${metadata.triangles} triangles`;
   setPhase("就绪 · 拖动旋转，滚轮缩放");
   running = true;
+  disposeDevTools = await mountDemoDevTools(renderer);
   submittedFrameAtSample = renderer.frame_count;
   lastTime = performance.now();
   lastFpsTime = lastTime;
@@ -162,6 +165,7 @@ window.addEventListener(
     disposed = true;
     running = false;
     orbit.dispose();
+    disposeDevTools();
     renderer?.destroy();
   },
   { once: true }

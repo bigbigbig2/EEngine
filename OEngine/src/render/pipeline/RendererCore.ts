@@ -1,3 +1,4 @@
+import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
 import { ScgiRenderer } from "../gi/ScgiRenderer.js";
 import type { ScgiRendererFrame } from "../gi/ScgiRenderer.js";
 import { surfaceCacheGiSettings, type SurfaceCacheGiSettings } from "../gi/SurfaceCacheGiSettings.js";
@@ -1022,6 +1023,10 @@ export class Renderer {
   }
   get graphics(): GraphicsContext {
     return this._graphics;
+  }
+  private _devtoolsPort: RendererDevToolsPort | null = null;
+  get devtoolsPort() {
+    return (this._devtoolsPort ??= new RendererDevToolsPort(this)).port;
   }
   get devtools() {
     return this._instrumentation.runtime;
@@ -3006,6 +3011,7 @@ export class Renderer {
       throw error;
     }
     const command = frame.command;
+    this._devtoolsPort?.observeCommand(command, diagnosticFrame);
     command.diagnostics?.setGeometryProductPath(runtime.virtualGeometry !== null);
     let diagnosticsFailed = false;
     let firstCompletionJob: ReturnType<typeof this.devtools.beginObservedJob> = null;
@@ -3783,6 +3789,7 @@ export class Renderer {
       throw error;
     }
     const command = frame.command;
+    this._devtoolsPort?.observeCommand(command, diagnosticFrame);
     let diagnosticsFailed = false;
     try {
       this._graphics.encodeFrameMaintenance(command);

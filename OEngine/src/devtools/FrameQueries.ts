@@ -39,6 +39,10 @@ export function nativeScopeSummary(
     if (scope.domain !== "gpu" || scope.role !== "production") {
       continue;
     }
+    const parent = timing.parentTimingIndex === null ? null : frame.timings[timing.parentTimingIndex];
+    if (parent && runtime.catalog.scope(parent.scopeId).domain === "gpu") {
+      continue;
+    }
     count++;
     const available = timing.status === "available" && timing.durationMs !== null;
     complete &&= available;

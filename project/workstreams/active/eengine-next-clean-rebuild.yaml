@@ -25,8 +25,8 @@ goal: >-
   historical measurements retain their original device and thermal-state identity.
 
 currentSlice:
-  id: devtools-b3-render-work-evidence
-  title: DevTools B3 VSM Surface Lighting Temporal work evidence
+  id: devtools-e-integration
+  title: DevTools E Capture Compare and concentrated integration
   status: not_started
   goal: >-
     Execute only the current owner slice in the execution authority, close its
