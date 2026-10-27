@@ -327,7 +327,8 @@ Capture级比较使用Compare页的A/B两个显式artifact槽（各≤32MiB JSON
 - accepted指setter已成功更新下一次encode配置，不表示GPU已应用。composition仅在有待应用请求时给真实admitted command挂submit observer；successful submit才写applied(FrameKey,configRevision)。abort保留accepted供retry；同control快速请求将前一accepted终态为rejected/superseded。device replacement/dispose终结旧请求，不重放到新renderer。Off显式用户控制允许有界CPU记录，实际提交没有诊断FrameKey时appliedFrame/configRevision为null；它不是虚构attempt。
 - controls也归Runtime唯一目录，不属于UI第二history。最多4×maxJobs个event，准入为accepted/terminal预留记录数与每pending 8192B保守目录余量；byte/count满则拒绝新控制，不能修改Renderer后才报告容量失败。Capture recording/draining不回收其事件；freeze后保留不可变版本，Live按完整request组回收终态。config被事件引用时保留；需要回收旧无frame引用config时同时回收相应终态control组，不能留下dangling revision。Capture可能包含此前Live应用事件，保留原session/epoch/attempt，不要求其帧也在range内，不改成capture首帧。
 - export使用Runtime `exportJsonChunks()`。用户激活且浏览器支持File System Access时逐chunk写file sink；不支持或无user activation用有界Blob下载，明确提示整文件sink分配与wall time。不增加格式/第二history，异步sink错误报告并abort文件；capture release中断导出不吞错。原生file picker人工交互/峰值资格未验证，不能以Blob通过冒称已验证。
-- `viewStats.lastExport`只记录最近一次成功sink的bytes/wall/sink类型和可用的JS heap观测峰值；浏览器/GPU/native sink总峰值保持null。wall含picker等待，不记入frame GPU时间；JS heap是全页观测、不是工具净分配量。Blob和offline parser存在整份文本/对象开销，32MiB文件上限不是32MiB总内存保证；较大Capture应使用runtime streaming sink，不在UI强行materialize。测试通过不授予低开销资格。
+- `viewStats.lastExport`记录最近一次attempt（running/succeeded/cancelled/failed），新attempt立即替换旧成功，保留错误而不伪造成功。file成功必须await close，分列picker等待、chunk生产/UTF-8计数、write等待和close wall；生产时间包含Runtime现有全份字节预算预检，不是单遍序列化时间。取消picker不降级Blob；panel在picker期间dispose后不得createWritable，生产/写入失败或dispose必须关闭iterator并abort，清理失败连同原错误保留。Blob成功只表示已发起下载，不等于用户已完成原生保存。
+- JS heap观测峰值为全页离散采样，浏览器/GPU/native sink总峰值保持null；wall含picker等待，不记入frame GPU时间。Blob和offline parser存在整份文本/对象开销，32MiB文件上限不是32MiB总内存保证；较大Capture应使用runtime streaming sink，不在UI强行materialize。`viewStats.totalViewMs`是O(1)累计query+DOM构造wall，用差值归因可见刷新，不覆盖layout/paint/compositor，也不是第二history；hidden刷新增量必须为0。测试通过不授予低开销资格。
 - 首期示例入口为hello-cube的`?devtools=1`；可选toggle，pagehide显式dispose。它与validation/oracle都消费同一公共port；不移植旧Inspector、不改变宿主对象模型。
 - Bistro/Dungeon宿主同样支持`?devtools=1`及显式show/hide，`?performanceCapture=1`只安装自动化宿主，不自动mount面板。宿主release/pagehide销毁UI，不让面板延长GPU owner生命周期；自动化`.ui(visible)`只挂载相同公共port，没有第二性能历史。
 
@@ -402,6 +403,7 @@ A–E功能关闭不等于工具成本或画质资格。继续复用同一Runtim
 - Timing主窗口不同时启用allocation sampling/GC tracing。GC/allocation/导出峰值另作归因实验，不能将带不同observer税的数据直接配对。窗口前后冷查询和100ms轮询仍有观察开销，必须声明。
 - 几何/纹理未settled、驻留变化、样本环满/缺失、条件不等或传感器不可用时，窗口保留但相应配对delta为空。端点温差≤2°C、GPU clock跨度≤5%只是本机配对筛查，不证明全程热稳定或后台GPU负载相等，也不是性能通过阈值。
 - 同机测量、原生文件保存、内存、画质与跨设备各自结论独立。没有硬件/权限/人工操作的项保持未验证；Windows进程working set、JS heap、逻辑资源账本均不得冒称浏览器/native/GPU总峰值或DevTools净增量。
+- Q2将实际完整场景暂停、关闭采集后单独测显式离线动作，保留原资源与artifact；同一artifact逐字节核对OPFS/File System Access stream与UI Blob，OPFS不冒充原生picker。页内validate/compare/trace目录调用与文件导入/自动化传输分开归因；Compare当前仍重新验证双方，不为好看数字跳校验或加trusted缓存。CPU profiler的timeDeltas只是按leaf归属的采样wall interval，不是精确CPU self time；allocation sample是累计分配估计，不是同时存活峰值。首次动作不冒称全新V8/JIT冷启动，反复动作不冒称独立热稳态样本。Windows只读本次CDP拥有的进程，checkpoint与总峰值/净增量分开。
 - 指标扩展逐个从真实owner生产者闭合。先回答实际诊断问题并写必要成本，再决定是否增加Capture计数；不承诺补齐所有硬件/有效lane/逐像素接受率，不新增虚构Shader细分时间。
 
 ### 仍保留的扩展边界

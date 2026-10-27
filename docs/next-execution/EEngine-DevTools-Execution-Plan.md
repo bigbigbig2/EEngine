@@ -31,6 +31,7 @@ verifies:
     - OEngine/tests/oracle/devtools-resources-gpu.mjs
     - OEngine/tests/unit/devtools-observations.test.mjs
     - OEngine/tests/unit/devtools-offline.test.mjs
+    - OEngine/tests/unit/devtools-export.test.mjs
     - OEngine/src/debug/RenderDebugView.ts
     - examples/shared/devtools-host.ts
     - examples/integrated/bistro-texture-compression/main.ts
@@ -374,7 +375,7 @@ Off reservedTypedArrayBytes=0，账本无GPUFrameTimingRing/DevTools独占资源
 | 顺序 | 功能闭环与退出边界 | 当前状态 |
 | --- | --- | --- |
 | Q1 完整输入与配对成本 | 完整Dungeon发布闭包→实景Capture/Compare/释放；Bistro/Dungeon同目标帧数、四轮交错四模式，保留原样本/无效原因；条件满足的本机差值才可显示 | 实验闭环完成；不是正式性能资格，结果见下文 |
-| Q2 导出和成本归因 | 原生Save成功/取消/失败、同一artifact的流式file与Blob对照、冷/热Compare和UI归因；记录支持的进程/JS内存范围和未测总峰值 | 未开始；不与Q1 timing窗口混用GC/allocation观察器 |
+| Q2 导出和成本归因 | 原生Save成功/取消/失败、同一artifact的流式file与Blob对照、冷/热Compare和UI归因；记录支持的进程/JS内存范围和未测总峰值 | 自动化闭包与本机归因已验证；原生picker、OS失败和总峰值仍未验证，不宣称Q2全部关闭；见下文 |
 | Q3 持续运行与画质组合 | 真实hello-hdr、明确近景相机/材质/MASK/VSM/mip、效果组合、持续运行与恢复，保留截图/错误/资源上界；其他设备独立执行相同输入 | 未开始；跨设备需要可用的其他实际硬件，不以软件adapter代替 |
 | Q4 有价值的生产者补证 | 依据前述具体异常选择最少新增指标，逐个完成producer/reset/容量/identity/readback/Store/UI/Capture；没有问题与必要成本依据不加计数 | 未开始；不是承诺把所有后置指标都实现 |
 
@@ -411,6 +412,38 @@ Dungeon12/12配对通过本轮端点/样本筛查；Bistro仅6/12通过，其他
 
 本轮没有独立控制外部CPU/GPU后台负载，也没有全程热/clock采样、allocation/GC归因、实际presentation或Off GPU elapsed；Dungeon温度端点总体63–69°C。短窗口端点筛查不能消除JIT/调度/热漂移。已有数据提示详细Capture的同步CPU更高、Bistro Capture interval有增加，仍只是候选线索；不将Live visible较低的局部CPU值解释为UI带来加速。UI自身异步query/render需要Q2结合CDP task/显式冷动作归因。跨设备、正式净开销、长期稳态与完整画质仍未取得资格，不用`accepted`或12个有效配对升级性能claim。
 
-### 当前下一步
+### Q2实施与集中结果（2026-10-28）
 
-Q1关闭后只进入Q2的原生保存与内存/CPU归因，不自动扩张渲染算法或增加细粒度GPU扫描。正式整帧GPU elapsed、全程热稳态、净开销和跨设备资格仍需对应证据；四轮脚本成功不自动授予。未获取的人工/设备条件明确留下具体操作与输入要求。
+开工基线`master @ 32b91e51`。仅改独立UI导出sink、单次attempt统计、demo公共chunk出口、定向测试和归因lab；没有改Renderer/shader/生产GPU资源、query/ring/readback/submit。完整Dungeon输入沿Q1，不重建资产、不降效果。新增`ExportDownload::streamExport`复用浏览器顺序write/close/abort；iterator创建/生产/写入/close失败与dispose统一收口，abort/return失败保留原错误。picker取消不触发Blob，新attempt立即覆盖旧成功；picker返回前panel已dispose时不得createWritable。UI只增O(1)累计query+DOM wall，未建第二history。
+
+**Cost Card**：新增GPU工作与资源均0；stream仍逐chunk等待、不聚合整文件，沿Runtime现有完整字节预算预检后再次产chunk，UTF-8计数增加每chunk短暂编码buffer；一个TextEncoder/一个stats record、每chunk clock和一次whole-page heap采样，不保留chunk数组。Blob沿既有整文件parts/Blob；离线validate/Compare保留全部校验和现有容量，未为了降低数字添加trusted缓存/旁路。可见refresh每次加一个累计值，hidden不query/draw；采样器与OS查询仅在lab，不进入Runtime正常路径。容量有界不意味着低分配或低峰值。
+
+`validation/labs/devtools-integration/export-cost.mjs`沿原Chrome launcher/公共host，完整86,875 triangles Dungeon、1920×1080/DPR1、默认相机/效果、RTX2060 SUPER / driver610.88 / Chrome156.0.8078.48硬件。最终自动化产物`.local/validation/devtools-q2/cost-final/`，source fingerprint在运行末重新核对；128帧finalized Capture、5,762,267B，SHA256 `9b8b96a4a5038bd5b45b542a4dc4b9c90934842f00c3ffab84e1666cfb2d4e76`，auxiliaryDroppedRecords=242照实保留。五次真实OPFS stream与五次真实UI Blob下载均与同一artifact逐字节hash一致，142 chunks；GPU场景只在首段UI观察中持续运行，随后使用原pause control暂停、mode Off，保留资源做离线归因，不能冒称Q1稳态或GPU性能比较。
+
+| 显式动作（各5次） | 页内调用wall范围 ms | CDP采样累计分配范围 B | 归因范围 |
+| --- | ---: | ---: | --- |
+| materialize Capture | 84.61–96.40 | 36,537,744–39,200,920 | 原chunk预检/生产、snapshot、join、parse及验证 |
+| OPFS stream | produce 35.72–46.15；write等待167.00–209.95；close 1.49–2.69 | 17,726,564–20,303,308 | 真实browser file sink，另含读取/hash；不是原生picker |
+| UI Blob生产/发起下载 | 38.84–47.04 | 17,061,376–20,115,204 | 未包含下载落盘完成；自动化端到端157.92–178.14ms含等待/读取 |
+| 页内validate | 33.66–47.04 | 10,181,760–10,854,372 | 同一已materialize artifact，含序列化字节上限和完整校验 |
+| 页内Compare | 242.23–272.03 | 149,872,908–155,837,932 | 含双方重新validate、canonical/collect及排序，145 rows |
+| 页内Trace目录 | 36.44–48.57 | 11,562,860–13,835,976 | 含重新validate和clock目录，不含事件chunk导出 |
+| UI两文件导入→Compare | 端到端2435.51–2597.45 | 654,090,100–675,218,240 | 含Playwright文件payload传输，绝非UI净分配 |
+
+首次动作不是新V8/JIT冷启动，后四次只是同页重复；CPU100µs/heap16KiB采样有observer税，raw profiles保留，不当无观察器P50/P95。单独不启用这些采样器的公开Compare调用五次213.26–238.63ms仍含双方校验，也不当独立CPU净成本。allocation sample是累计分配估计而非同时存活峰值；CPU profile timeDeltas是按leaf归属的采样wall interval，不是精确CPU self time。页内profile将Compare主要热点定位到`canonical/collect`及反复验证，将materialization/stream主要分配定位到`chunks/snapshot`，没有将GPU/驱动时间或自动化传输归给UI。Compare的真实分配偏大是已识别成本，不以“只在冷路径”宣称已优化或低内存达标；本轮不因此扩张新cache/store架构。
+
+Live UI先hidden→visible→visible→hidden，各约2s；hidden两段refresh/queryDOM增量均0，可见21/20次刷新分别累计70.87/65.12ms query+DOM（约3.37/3.26ms每次）。它排除layout/paint/compositor；全页TaskDuration分别368.31/589.89/564.25/341.41ms，包含Renderer和浏览器其他工作，不相减冒称精确UI净税。UI观察未启CPU/heap profiler，与离线profile分开。
+
+**内存与失败**：逐chunk记录的全页JS heap观测最高OPFS223,568,174B、Blob224,051,520B，materialize动作后checkpoint最高252,403,840B；clear/dispose/强制GC后91,396,504B。Windows仅记录本次CDP拥有的browser/renderer/GPU/service进程working set/private bytes，并有暂停离线前baseline、结束checkpoint；共享页/驱动native/已保留Capture/场景资源/GC时机未隔离，不把差值当DevTools净内存，不把checkpoint称总峰值，`totalBrowserNativeGpuPeakBytes=null`。没有据一次GC后的下降证明长期无泄漏。真实OPFS向已close sink写入得到TypeError；生产中途dispose触发abort，原文件内容不变。OS权限拒绝、磁盘满和原生picker失败不是这些OPFS测试的等价覆盖。
+
+自动实验accepted=true仅表示hash/错误聚合/源码一致/释放检查通过；page/console/network错误为空，release后textureOwnerZero=true、geometry totalBytes=0。原失败`cost-first`是隐藏折叠区的pause checkbox不可由Playwright check点击，lab改为触发原DOM change；不改生产暂停或放宽断言。`cost-second`是较早通过结果，最终以`cost-final`为准，不混用artifact hash。
+
+集中typecheck、新鲜build:test、`devtools-export + devtools-offline`共11/11通过；两个实景宿主独立TypeScript检查通过。6项新export测试覆盖UTF-8/order、write失败关闭producer/abort、末次write后dispose、producer+abort双错、iterator创建失败仍abort、producer触发dispose不继续write。原`devtools-ui`首次在旧文案`Export Blob`大小写断言失败，GPU/scoped/page errors为空；新文案为`Export blob`，测试同步文字并增加真实attempt/status/sink断言，不改产品路径来迁就旧断言。首失败保留`ui-final.json`，集中复跑结果单列，不覆盖原失败。
+
+最终`devtools-ui`真实GPU复跑通过（`.local/validation/devtools-q2/ui-close.json`），source SHA256 `f7023272d4e680269a4ba6e68ac82b1b7f64e1f94ee56049cffb2f7baade375d`、oracle SHA256 `fa4b0ab263b0d742c7ec2b2d40c70eace4c92949392f51d61521d9fd639057a9`；覆盖原DOM/旧帧/hidden/controls abort-retry/Debug Views/resize/3帧Capture/真实Blob/离线导入Compare与Trace/device recovery新port，checkpoint额外submit=0。GPU/scoped/page errors为空；保留原403 console项与Deliberate pre-submit abort记录，不称console全空。没有重跑未受影响shader数值或Q1配对实验。`docs-verify`为0 findings、87既有历史warnings；格式和diff whitespace检查通过。
+
+### Q2尚未获得的资格与下一步
+
+- **原生Save**：先前headless/CDP launcher隐藏窗口，改用已有headed launch；Windows UI工具因不能可靠确定浏览器URL而停止，未发生真实Save或cancel，不能以OPFS/Blob冒充。lab `--native`使用隔离Chrome和真实按钮/系统picker，`ready.json`给出目标路径；必须实际保存后读取`native-capture.json`与同次Capture hash/字段一致，再实际取消下一attempt，核对cancelled/0 bytes/no Blob。待该交互真实完成才更新状态。
+- **OS故障与总峰值**：未制造受控原生权限拒绝/磁盘满；没有覆盖整个export间隔的浏览器/native/GPU联合内存峰值或干净对照净增量。保持明确未验证，不伪造数值或通过标记。`--native`的report始终单独保留accepted=false直到真实动作与释放等检查完成。
+- 本轮停在Q3边界，不自动启动hello-hdr/长时间/画质、跨设备或新增GPU扫描。下一实际动作是完成隔离浏览器的原生Save成功/取消，并补有条件的OS失败与进程内存观测；无法取得设备/交互条件时按具体阻塞保留Q2部分完成。正式整帧GPU elapsed、全程热稳态、净成本与跨设备资格不因本轮自动实验通过而提升。

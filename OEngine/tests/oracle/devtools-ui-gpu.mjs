@@ -268,7 +268,10 @@ export async function runDevToolsUiGpu() {
     await delay(5100);
     click("Export JSON");
     await delay();
-    assert.ok(root.textContent.includes("Export Blob"));
+    assert.ok(root.textContent.includes("Export blob"));
+    assert.equal(panel.viewStats.lastExport.status, "succeeded");
+    assert.equal(panel.viewStats.lastExport.sink, "blob");
+    assert.equal(panel.viewStats.lastExport.attempt, 1);
     assert.ok(panel.viewStats.lastExport.bytes > 0);
     assert.equal(panel.viewStats.lastExport.totalPeakBytes, null);
     click("Compare");
@@ -293,7 +296,10 @@ export async function runDevToolsUiGpu() {
     assert.equal(snapshots, compareSnapshots);
     click("Export trace A");
     await delay();
-    assert.ok(root.textContent.includes("Export Blob"));
+    assert.ok(root.textContent.includes("Export blob"));
+    assert.equal(panel.viewStats.lastExport.status, "succeeded");
+    assert.equal(panel.viewStats.lastExport.sink, "blob");
+    assert.equal(panel.viewStats.lastExport.attempt, 2);
     click("Clear offline artifacts");
     await delay();
     assert.equal(root.querySelector('select[aria-label="Trace clock A"]'), null);

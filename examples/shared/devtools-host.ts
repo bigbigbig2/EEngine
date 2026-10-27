@@ -198,6 +198,9 @@ export function createDevToolsHost(options: {
     capture() {
       return owner().devtools.captureDocument();
     },
+    exportJson() {
+      return owner().devtoolsPort.control.exportJson();
+    },
     releaseCapture() {
       owner().devtools.releaseCapture();
     },

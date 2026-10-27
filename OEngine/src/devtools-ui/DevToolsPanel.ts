@@ -5,6 +5,7 @@ import { frameKeyString } from "../devtools/FrameIdentity.js";
 import { validateCaptureDocument } from "../devtools/CaptureValidation.js";
 import { compareCaptures, type CaptureComparison } from "../devtools/CaptureCompare.js";
 import { exportCaptureTraces, type CaptureTraceFile } from "../devtools/TraceExport.js";
+import { streamExport, type ExportFileSink, type ExportWriteStats } from "./ExportDownload.js";
 
 const OFFLINE_BYTES = 32 * 1024 * 1024;
 
@@ -258,6 +259,7 @@ export class DevToolsPanel {
   private scopeOwner: string | null = null;
   private lastViewMs = 0;
   private refreshes = 0;
+  private totalViewMs = 0;
   private expanded = new Set<string>();
   // Explicit offline artifacts only, never a second Live history. Clear/dispose releases both.
   private offline: (CaptureDocument | null)[] = [null, null];
@@ -268,12 +270,18 @@ export class DevToolsPanel {
   private exporting = false;
   private importing = false;
   private lastExport: {
+    attempt: number;
+    status: "running" | "succeeded" | "cancelled" | "failed";
     bytes: number;
     wallMs: number;
     sink: "file" | "blob";
+    pickerMs: number | null;
+    write: ExportWriteStats | null;
+    error: string | null;
     observedJsHeapPeakBytes: number | null;
     totalPeakBytes: null;
   } | null = null;
+  private exportAttempts = 0;
 
   constructor(
     container: HTMLElement,
@@ -467,7 +475,10 @@ export class DevToolsPanel {
     return {
       refreshes: this.refreshes,
       lastViewMs: this.lastViewMs,
-      lastExport: this.lastExport ? { ...this.lastExport } : null
+      totalViewMs: this.totalViewMs,
+      lastExport: this.lastExport
+        ? { ...this.lastExport, write: this.lastExport.write ? { ...this.lastExport.write } : null }
+        : null
     };
   }
   private node<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string): HTMLElementTagNameMap[K] {
@@ -669,6 +680,7 @@ export class DevToolsPanel {
       replacement?.focus({ preventScroll: true });
     }
     this.lastViewMs = performance.now() - start;
+    this.totalViewMs += this.lastViewMs;
   }
   private ms(value: number | null): string {
     return value === null ? "unavailable" : value.toFixed(3) + " ms";
@@ -1174,80 +1186,79 @@ export class DevToolsPanel {
     const picker = (
       window as Window & {
         showSaveFilePicker?: (options: { suggestedName: string }) => Promise<{
-          createWritable(): Promise<{
-            write(chunk: string): Promise<void>;
-            close(): Promise<void>;
-            abort(reason: unknown): Promise<void>;
-          }>;
+          createWritable(): Promise<ExportFileSink>;
         }>;
       }
     ).showSaveFilePicker;
-    if (picker && navigator.userActivation?.isActive) {
-      const file = await picker.call(window, { suggestedName: fileName });
-      const sink = await file.createWritable();
-      let bytes = 0;
-      const encoder = new TextEncoder();
-      try {
-        for (const chunk of chunks) {
-          if (this.disposed) {
-            throw new Error("DevTools disposed during export");
-          }
-          bytes += encoder.encode(chunk).byteLength;
-          await sink.write(chunk);
-          observeHeap();
-        }
-        await sink.close();
-        observeHeap();
-      } catch (error) {
-        try {
-          await sink.abort(error);
-        } catch (abortError) {
-          throw new AggregateError([error, abortError], "Export and file abort failed");
-        }
-        throw error;
-      }
-      this.error.textContent =
-        "Export streamed " +
-        bytes +
-        " B / " +
-        (performance.now() - start).toFixed(2) +
-        " ms (includes picker wait); total sink peak unavailable.";
-      this.lastExport = {
-        bytes,
-        wallMs: performance.now() - start,
-        sink: "file",
-        observedJsHeapPeakBytes: heapPeak,
-        totalPeakBytes: null
-      };
-      return;
-    }
-    // Runtime streams one metadata/frame chunk; Blob is a bounded browser download sink, not history.
-    const parts: string[] = [];
-    for (const chunk of chunks) {
-      parts.push(chunk);
-      observeHeap();
-    }
-    const blob = new Blob(parts, { type: "application/json" });
-    observeHeap();
-    const url = URL.createObjectURL(blob),
-      link = this.node("a");
-    link.href = url;
-    link.download = fileName;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    this.error.textContent =
-      "Export Blob " +
-      blob.size +
-      " B / " +
-      (performance.now() - start).toFixed(2) +
-      " ms; browser sink may allocate full file. Observed JS heap is not total browser/GPU peak.";
-    this.lastExport = {
-      bytes: blob.size,
-      wallMs: performance.now() - start,
-      sink: "blob",
+    const useFile = Boolean(picker && navigator.userActivation?.isActive);
+    const attempt = {
+      attempt: ++this.exportAttempts,
+      status: "running" as "running" | "succeeded" | "cancelled" | "failed",
+      bytes: 0,
+      wallMs: 0,
+      sink: useFile ? ("file" as const) : ("blob" as const),
+      pickerMs: null as number | null,
+      write: null as ExportWriteStats | null,
+      error: null as string | null,
       observedJsHeapPeakBytes: heapPeak,
       totalPeakBytes: null
     };
+    this.lastExport = attempt;
+    try {
+      if (useFile) {
+        const file = await picker!.call(window, { suggestedName: fileName });
+        attempt.pickerMs = performance.now() - start;
+        // A picker can outlive the panel. Do not open/truncate a file after dispose.
+        if (this.disposed) {
+          throw new Error("DevTools disposed during file selection");
+        }
+        const sink = await file.createWritable();
+        attempt.write = await streamExport(chunks, sink, () => this.disposed, observeHeap);
+        attempt.bytes = attempt.write.bytes;
+      } else {
+        // Runtime streams one metadata/frame chunk; Blob is a bounded browser download sink, not history.
+        const parts: string[] = [];
+        for (const chunk of chunks) {
+          parts.push(chunk);
+          observeHeap();
+        }
+        const blob = new Blob(parts, { type: "application/json" });
+        observeHeap();
+        const url = URL.createObjectURL(blob),
+          link = this.node("a");
+        link.href = url;
+        link.download = fileName;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        attempt.bytes = blob.size;
+      }
+      attempt.status = "succeeded";
+      attempt.wallMs = performance.now() - start;
+      this.error.textContent =
+        "Export " +
+        attempt.sink +
+        " " +
+        attempt.bytes +
+        " B / " +
+        attempt.wallMs.toFixed(2) +
+        " ms; picker " +
+        (attempt.pickerMs?.toFixed(2) ?? "n/a") +
+        " ms. Observed JS heap is whole-page sampling, not total browser/GPU peak.";
+    } catch (error) {
+      attempt.status =
+        error instanceof DOMException && error.name === "AbortError" && attempt.pickerMs === null
+          ? "cancelled"
+          : "failed";
+      attempt.error = error instanceof Error ? error.name + ": " + error.message : String(error);
+      if (attempt.status === "cancelled") {
+        this.error.textContent = "Export cancelled; no Blob fallback or successful result.";
+        return;
+      }
+      throw error;
+    } finally {
+      attempt.wallMs = performance.now() - start;
+      attempt.observedJsHeapPeakBytes = heapPeak;
+    }
   }
 }
 
