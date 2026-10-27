@@ -255,3 +255,17 @@ test("pending jobs saturate bounded capacity without blocking production or term
   assert.ok(runtime.jobRecords().every((job) => !["queued", "running"].includes(job.state)));
   runtime.dispose();
 });
+
+test("an idle recording deadline enters drain before finalizing outstanding producer jobs", () => {
+  const { runtime, advance } = fixture();
+  capture(runtime);
+  const job = runtime.beginObservedJob("compiler", "delayed");
+  advance();
+  runtime.poll();
+  assert.equal(runtime.captureState, "draining");
+  runtime.endObservedJob(job, "succeeded");
+  assert.equal(runtime.captureState, "finalized");
+  assert.equal(runtime.captureDocument().jobs[0].state, "succeeded");
+  runtime.releaseCapture();
+  runtime.dispose();
+});

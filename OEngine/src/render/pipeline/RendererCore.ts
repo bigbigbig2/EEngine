@@ -927,8 +927,9 @@ export class Renderer {
         this.devtools.endObservedJob(uploadJob, "cancelled", "Renderer device unavailable");
         throw new Error("Image preparation belongs to an expired Renderer device");
       }
-      const command = ShadeGPUCommandContext.create(this._graphics, "Renderer/hidden-image-batch");
+      let command: ShadeGPUCommandContext | undefined;
       try {
+        command = ShadeGPUCommandContext.create(this._graphics, "Renderer/hidden-image-batch");
         record(command);
         command.finish();
         await command.gpuDone;
@@ -939,7 +940,9 @@ export class Renderer {
           "failed",
           error instanceof Error ? error.message : String(error)
         );
-        if (!command.closed) command.abort(error);
+        if (command && !command.closed) {
+          command.abort(error);
+        }
         throw error;
       }
     });

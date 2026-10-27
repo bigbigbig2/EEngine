@@ -985,6 +985,17 @@ export class DevToolsRuntime {
   poll(at = this.now()): void {
     finiteTime(at);
     const capture = this.capture;
+    // Enter drain before checking jobs, including idle recording/warmup deadlines.
+    if (capture && !capture.terminal && capture.state !== "draining" && at >= capture.deadline!) {
+      capture.stop(
+        capture.state === "preparing"
+          ? "prepare-timeout"
+          : capture.state === "warmup"
+            ? "warmup-timeout"
+            : "max-record-duration",
+        at
+      );
+    }
     const jobsPending = capture?.state === "draining" && this.observedJobs.size > 0;
     if (jobsPending && at >= capture!.deadline!) {
       capture!.stop("capture-job-drain-timeout", at);

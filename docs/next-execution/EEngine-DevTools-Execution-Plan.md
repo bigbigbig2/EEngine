@@ -220,6 +220,8 @@ RendererCore.beginDiagnostics
 
 本阶段不运行整场景基准/画质、正式Off/Live/Capture对称成本、跨设备资格、真实worker/网络故障注入或多Product eviction压力。累计eviction/missing/upload facts已接现有producer，但局部fixture未制造所有owner的驱逐/缺页组合；每个owner原有正确性不因本次观察接线重新宣称全面验证。旧反馈exact attempt/issued serial仍未暴露，明确null与coverage gap，不是要靠推断补齐的TODO。UI/Compare留D/E，独立VSM工作证据留B3。C没有新增旧consumer/临时bridge待删；正式streaming rings、texture preparation和资源owner均保留。
 
+**后续复核返工**（基线`b4151084`）：发现idle recording/warmup/preparing deadline在进入draining前计算jobsPending，可能提前冻结尚未完成的自动任务；现统一先进入drain，再等待/超时终态，增加idle recording deadline回归。hidden image command创建也纳入任务的try/catch，避免创建同步失败遗留running记录。typecheck、新鲜build:test和同组35/35定向测试通过（`.local/devtools-recheck-*`）；没有改变GPU算法/ABI，本次CPU生命周期返工不重跑未受影响GPU数值，后续B3/D集中接线检查另记。
+
 ## 6. Stage D — 独立 UI、Controls 与 Debug Views
 
 ### 目标
