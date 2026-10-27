@@ -1,6 +1,7 @@
 import type { Renderer } from "../render/pipeline/RendererCore.js";
 import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
 import type { FrameHandle } from "./FrameIdentity.js";
+import { validateCaptureConditions, type CaptureStart } from "./Capture.js";
 import {
   RENDER_DEBUG_VIEW_OPTIONS,
   getRenderDebugViewStatus,
@@ -50,6 +51,7 @@ export class RendererDevToolsPort {
         frames: (limit: number, captureOnly = false, offset = 0) =>
           runtime.frameOverviews(Math.min(limit, runtime.capacities.frameSlots), captureOnly, offset),
         snapshot: runtime.snapshot.bind(runtime),
+        capture: (maxBytes?: number) => runtime.captureDocument(undefined, maxBytes),
         topology: runtime.topology.bind(runtime),
         configuration: runtime.configuration.bind(runtime),
         observations: runtime.observationRecords.bind(runtime),
@@ -85,16 +87,25 @@ export class RendererDevToolsPort {
           }
           this.profile = profile;
         },
-        capture: (frames: number) => {
+        capture: (frames: number, options?: Pick<CaptureStart, "conditions" | "warmupSuccessfulFrames">) => {
           const c = runtime.capacities;
           if (!Number.isSafeInteger(frames) || frames < 1 || frames > c.captureFrameSlots) {
             throw new RangeError("Capture frame count exceeds configured capacity");
+          }
+          if (options?.conditions) {
+            validateCaptureConditions(options.conditions);
+          }
+          const warmup = options?.warmupSuccessfulFrames ?? 0;
+          if (!Number.isSafeInteger(warmup) || warmup < 0) {
+            throw new RangeError("Invalid capture warmup frame target");
           }
           const profileId = this.prepare("capture");
           if (runtime.captureState === "finalized" || runtime.captureState === "partial") {
             runtime.releaseCapture();
           }
           runtime.startCapture({
+            conditions: options?.conditions,
+            warmupSuccessfulFrames: options?.warmupSuccessfulFrames,
             profileId,
             limits: {
               maxFrames: frames,

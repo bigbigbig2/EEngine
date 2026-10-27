@@ -1061,10 +1061,24 @@ export class DevToolsRuntime {
   }
 
   /** Explicit cold materialization. Large exports should consume exportJsonChunks instead. */
-  captureDocument(id = this.capture?.id): CaptureDocument {
-    const json = [...this.exportJsonChunks(id)].join("");
+  captureDocument(id = this.capture?.id, maxBytes = this.maxCaptureBytes): CaptureDocument {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+      throw new RangeError("Invalid Capture materialization byte ceiling");
+    }
+    maxBytes = Math.min(maxBytes, this.maxCaptureBytes);
+    const chunks: string[] = [];
+    const encoder = new TextEncoder();
+    let bytes = 0;
+    for (const chunk of this.exportJsonChunks(id)) {
+      bytes += encoder.encode(chunk).byteLength;
+      if (bytes > maxBytes) {
+        throw new RangeError("Capture exceeds materialization byte ceiling; use streaming export");
+      }
+      chunks.push(chunk);
+    }
+    const json = chunks.join("");
     return parseCaptureJson(json, {
-      maxBytes: this.maxCaptureBytes,
+      maxBytes,
       maxFrames: this.budget.captureFrames,
       maxMetrics: Math.max(1, this.catalog.metrics.length),
       maxScopes: Math.max(1, this.catalog.scopes.length),
@@ -1344,7 +1358,10 @@ export class DevToolsRuntime {
       (this.budget.maxJobs + this.budget.maxObservations) * 20;
     const directories =
       directoryBytes ?? new TextEncoder().encode(JSON.stringify(this.directoryPayload())).byteLength;
-    if (directories + 8192 + limits.maxFrames * frameBound > limits.maxBytes) {
+    const conditionBytes = new TextEncoder().encode(
+      JSON.stringify(capture.options.conditions ?? null)
+    ).byteLength;
+    if (directories + conditionBytes + 8192 + limits.maxFrames * frameBound > limits.maxBytes) {
       throw new RangeError("Capture byte ceiling cannot hold its negotiated frame/sample limits");
     }
   }

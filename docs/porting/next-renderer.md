@@ -2125,6 +2125,8 @@ Kooch当前All Rights Reserved不可直接移植；Quasar/NullGraph/Render-Tech-
 
 ## R08 — DevTools / Profiling：本地机制复用与工具参考
 
+2026-10-28 Stage E：**Local integration / format compatibility reference**，本地基线`af424f68`。原`CaptureSession.range`/Runtime handles→严格schema1 JSON→`CaptureCompare`复用`Statistics.summarizeSeries`；新增有界宿主conditions，精确u64 nearest-rank/delta为本地BigInt glue，不宣称移植统计框架。固定Perfetto v50.1 `2c4d2ffa7ff300e0b0feb8b8553e42afc7945870`、Apache-2.0，重新读取下表`json_trace_parser_impl.cc::ParseJsonPacket`的pid/tid、X/dur、M语义→`TraceExport`，只实现格式兼容，不拷贝parser/trace processor或引入依赖。CPU与GPU(epoch,clock)独立文件，保留原始ticks/身份、不移植同步校准。官方同revision Windows trace_processor实际导入复杂Bistro导出，slice完整且无解析/data-loss stats；二进制仅在.local（zip SHA256 `fc8da574993c52a2615c727ca779bce4a0bf0b49bd07743be627c034a0aa3ee3`），不进入产品/构建。UI A/B导入/Compare/Trace继续消费同一artifact，无第二Live Store。实际成本、Dungeon缺输入与未授予的正式资格仅见执行计划E，不升级外部adoption或渲染算法性能声明。
+
 2026-10-27 Stage D：**Local integration**，基线`bb5f4792`。复用FrameStore typed headers/timing columns→frameOverviews、Runtime snapshot/catalog/topology/config/observation/Capture chunk export→DevToolsReadPort→可选devtools-ui DOM/Canvas；已有Renderer typed setters和ShadeGPUCommandContext.observeSubmission→Runtime controls目录。保留submit/abort/retry/epoch/freeze/容量语义，不创建第二Store/ring/GPU device/提交。Dear ImGui仅沿下表固定revision的交互参考，没有拷贝算法/框架、无新增第三方依赖或adoption声明。旧Inspector不复活；新UI不管理GPU资源，实际覆盖和未运行资格只见执行计划D。
 
 2026-10-27 B3：Local integration，直接复用本仓库VsmDepthBoundsPass damages[3]、VsmAtlasRasterPass allocation[0/1]/overflowCounters[7] → CommandDiagnostics → 既有GPU counter readback → Store。SurfaceV4、LocalLightWorkGenerator、ScgiRenderer、NativeTemporalSeed真实encode事实 → NativeScopes/hostFact → Store/Capture；无外部算法移植，无新增GPU工作。稳定caster显式跳过不读陈旧header。覆盖与验证仅按执行计划B3。

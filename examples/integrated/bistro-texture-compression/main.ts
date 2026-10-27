@@ -99,6 +99,7 @@ const callbacks: Array<{ atMs: number; submitted: boolean; source: "raf" | "read
 let resumeFrame: (() => void) | undefined;
 let lastSubmittedAt: number | null = null;
 let renderer: Renderer | undefined;
+let devtoolsHost: ReturnType<typeof createDevToolsHost> | null = null;
 let asset: WebCookRuntimeAsset | undefined;
 let handles: { settled: () => Promise<unknown> } | undefined;
 const coldMaterialBatches = new Set<readonly import("../../../OEngine/src/material/StandardShadeMaterial.ts").StandardShadeMaterial[]>();
@@ -702,6 +703,7 @@ async function start(): Promise<void> {
   // Apply the initial effect switches; VSM starts enabled in this demo.
   for (const [id, set] of effectSwitches) set(renderer, element<HTMLInputElement>(id).checked);
   renderer.devtools.setMode("off");
+  if (query.get("devtools") === "1") await devtoolsHost?.ui(true);
   applySunControls();
   scene.physical_environment.setSkyLuminanceScale(Number(element<HTMLInputElement>("sky").value));
   setPhase("Reading / parsing GLB range catalog");
@@ -941,6 +943,7 @@ function fail(error: unknown): void {
 
 async function release(): Promise<void> {
   if (closing) return;
+  devtoolsHost?.disposeUi();
   lastSnapshot = renderer ? snapshot() : undefined;
   closing = true;
   exposureDiagnostic = null;
@@ -1434,6 +1437,7 @@ if(query.get("devtools")==="1"||query.get("performanceCapture")==="1") {
       renderer?.invalidateTemporalHistory();
     }
   });
+  devtoolsHost = host;
   Object.assign(window,{rendererDevTools:host});
 }
 window.addEventListener("pagehide", () => {

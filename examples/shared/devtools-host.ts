@@ -2,8 +2,10 @@ import {
   DEFAULT_RENDERER_DEVTOOLS_BUDGET,
   prepareRendererProfile,
   readDevToolsFrames,
+  mountDevTools,
   type Renderer,
-  type RendererConfig
+  type RendererConfig,
+  type CaptureConditions
 } from "../../OEngine/src/index.ts";
 
 export const DEMO_CAPTURE_BUDGET = Object.freeze({
@@ -19,15 +21,22 @@ export async function mountDemoDevTools(renderer: Renderer): Promise<() => void>
   }
   const { mountDevTools } = await import("../../OEngine/src/devtools-ui/index.ts");
   const host = document.createElement("div");
-  host.style.cssText = "position:fixed;right:12px;bottom:12px;width:min(1100px,calc(100vw - 24px));z-index:1000";
+  host.style.cssText =
+    "position:fixed;right:12px;bottom:12px;width:min(1100px,calc(100vw - 24px));z-index:1000";
   const toggle = document.createElement("button");
   toggle.textContent = "Show / hide EEngine Tools";
   host.append(toggle);
   document.body.append(host);
   const panel = mountDevTools(host, renderer.devtoolsPort);
   let visible = true;
-  toggle.onclick = () => { visible = !visible; panel.setVisible(visible); };
-  return () => { panel.dispose(); host.remove(); };
+  toggle.onclick = () => {
+    visible = !visible;
+    panel.setVisible(visible);
+  };
+  return () => {
+    panel.dispose();
+    host.remove();
+  };
 }
 
 export function demoDiagnosticExperiment(query: URLSearchParams): RendererConfig["diagnosticExperiment"] {
@@ -55,6 +64,8 @@ export function createDevToolsHost(options: {
   closeView: () => void;
   observations?: () => unknown;
 }) {
+  let panel: import("../../OEngine/src/devtools-ui/DevToolsPanel.ts").DevToolsPanel | null = null;
+  let panelHost: HTMLElement | null = null;
   const owner = () => {
     const renderer = options.renderer();
     if (!renderer?.device) {
@@ -62,7 +73,37 @@ export function createDevToolsHost(options: {
     }
     return renderer;
   };
+  const disposeUi = () => {
+    panel?.dispose();
+    panel = null;
+    panelHost?.remove();
+    panelHost = null;
+  };
   return {
+    disposeUi,
+    async ui(visible: boolean) {
+      const renderer = owner();
+      if (!panel) {
+        panelHost = document.createElement("div");
+        panelHost.style.cssText =
+          "position:fixed;right:12px;bottom:12px;width:min(1100px,calc(100vw - 24px));z-index:1000";
+        const toggle = document.createElement("button");
+        toggle.textContent = "Show / hide EEngine Tools";
+        toggle.onclick = () => {
+          if (panel) {
+            panel.setVisible(panel.element.hidden);
+          }
+        };
+        panelHost.append(toggle);
+        document.body.append(panelHost);
+        panel = mountDevTools(panelHost, renderer.devtoolsPort);
+      }
+      panel.setVisible(visible);
+      return panel.viewStats;
+    },
+    uiStats() {
+      return panel?.viewStats ?? null;
+    },
     status() {
       const renderer = options.renderer();
       if (!renderer?.device) {
@@ -116,6 +157,8 @@ export function createDevToolsHost(options: {
       geometryHeaders?: boolean;
       visibilityCounters?: boolean;
       counterEveryAttempts?: number;
+      workFacts?: boolean;
+      conditions?: CaptureConditions;
     }) {
       const runtime = owner().devtools,
         capacity = runtime.capacities;
@@ -129,9 +172,11 @@ export function createDevToolsHost(options: {
           vsmHeaders: options.vsmHeaders,
           geometryHeaders: options.geometryHeaders,
           visibilityCounters: options.visibilityCounters,
-          counterEveryAttempts: options.counterEveryAttempts
+          counterEveryAttempts: options.counterEveryAttempts,
+          producerGroups: options.workFacts ? ["work"] : []
         }),
         warmupSuccessfulFrames: options.warmup ?? 0,
+        conditions: options.conditions,
         limits: {
           maxFrames: options.frames,
           maxBytes: capacity.budgetBytes,
@@ -232,6 +277,9 @@ export function createDevToolsHost(options: {
       options.closeView();
     },
     report: options.report,
-    release: options.release
+    async release() {
+      disposeUi();
+      await options.release();
+    }
   };
 }

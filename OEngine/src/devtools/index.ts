@@ -25,6 +25,16 @@ export { readDevToolsFrames, nativeScopeSummary } from "./FrameQueries.js";
 export { prepareRendererProfile, DEFAULT_RENDERER_DEVTOOLS_BUDGET } from "./RendererInstrumentation.js";
 export { GpuTimingRuntime, GpuTimingFrame } from "./GpuTimingRuntime.js";
 export { GpuMetricReadback } from "./GpuMetricReadback.js";
+export { compareCaptures } from "./CaptureCompare.js";
+export type {
+  CaptureComparison,
+  CaptureComparisonRow,
+  CaptureDistribution,
+  ComparisonCondition,
+  ComparisonSide
+} from "./CaptureCompare.js";
+export { exportCaptureTraces } from "./TraceExport.js";
+export type { CaptureTraceFile } from "./TraceExport.js";
 export type { GpuMetricField, GpuMetricReadbackOptions } from "./GpuMetricReadback.js";
 export type {
   CaptureReceipt,
@@ -37,6 +47,7 @@ export type {
 export type { GpuNativeScope } from "./GpuTimingRuntime.js";
 export type {
   CaptureDocument,
+  CaptureConditions,
   CaptureLimits,
   CapturedConfiguration,
   CapturedControlEvent,

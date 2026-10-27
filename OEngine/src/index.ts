@@ -631,6 +631,8 @@ export {
   CAPTURE_SCHEMA_VERSION,
   parseCaptureJson,
   validateCaptureDocument,
+  compareCaptures,
+  exportCaptureTraces,
   storeAllocationBytes
 } from "./devtools/index.js";
 export type {
@@ -652,6 +654,13 @@ export type {
   CaptureState,
   CaptureParseLimits,
   CaptureDocument,
+  CaptureConditions,
+  CaptureComparison,
+  CaptureComparisonRow,
+  CaptureDistribution,
+  ComparisonCondition,
+  ComparisonSide,
+  CaptureTraceFile,
   CaptureLimits,
   CapturedConfiguration,
   CapturedControlEvent,

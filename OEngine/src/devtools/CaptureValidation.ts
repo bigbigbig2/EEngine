@@ -6,7 +6,7 @@ import {
   type MetricDescriptor,
   type SampleStatus
 } from "./MetricCatalog.js";
-import { validateCaptureLimits } from "./Capture.js";
+import { validateCaptureConditions, validateCaptureLimits } from "./Capture.js";
 import type {
   CaptureDocument,
   CapturedConfiguration,
@@ -162,6 +162,9 @@ export function validateCaptureDocument(
   }
   uniqueStrings(array(document.capture.reasons, "capture reasons", 16), "capture reason");
   assertSerial(document.capture.warmupSuccessfulFrames, "warmup count");
+  if (document.capture.conditions !== undefined) {
+    validateCaptureConditions(document.capture.conditions);
+  }
   if (document.capture.auxiliaryDroppedRecords !== undefined) {
     assertSerial(document.capture.auxiliaryDroppedRecords, "dropped auxiliary records");
   }

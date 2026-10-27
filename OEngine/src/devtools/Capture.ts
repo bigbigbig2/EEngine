@@ -1,5 +1,5 @@
 import type { FrameHandle } from "./FrameIdentity.js";
-import type { CaptureLimits, CapturedFrame, CapturedRange } from "./CaptureSchema.js";
+import type { CaptureConditions, CaptureLimits, CapturedFrame, CapturedRange } from "./CaptureSchema.js";
 import { finiteTime, type FrameStore, type StoreBudget } from "./FrameStore.js";
 
 export type CaptureState = "preparing" | "warmup" | "recording" | "draining" | "finalized" | "partial";
@@ -7,6 +7,7 @@ export interface CaptureStart {
   readonly profileId: string;
   readonly limits: CaptureLimits;
   readonly warmupSuccessfulFrames?: number;
+  readonly conditions?: CaptureConditions;
 }
 
 /** Selection and Store receipts only. Sample values are never copied into Capture. */
@@ -34,7 +35,14 @@ export class CaptureSession {
     if (!Number.isSafeInteger(this.warmupTarget) || this.warmupTarget < 0) {
       throw new RangeError("Invalid capture warmup frame target");
     }
-    this.options = Object.freeze({ ...options, limits: Object.freeze({ ...options.limits }) });
+    if (options.conditions) {
+      validateCaptureConditions(options.conditions);
+    }
+    this.options = Object.freeze({
+      ...options,
+      conditions: options.conditions ? Object.freeze({ ...options.conditions }) : undefined,
+      limits: Object.freeze({ ...options.limits })
+    });
     this.startedAt = this.phaseStartedAt = now;
   }
 
@@ -170,6 +178,7 @@ export class CaptureSession {
       throw new Error("Capture has not drained");
     }
     return {
+      ...(this.options.conditions ? { conditions: { ...this.options.conditions } } : {}),
       id: this.id,
       createdAt: this.createdAt,
       state: this.phase as "finalized" | "partial",
@@ -186,6 +195,28 @@ export class CaptureSession {
       limits: { ...this.options.limits },
       sampling
     };
+  }
+}
+
+export function validateCaptureConditions(conditions: CaptureConditions): void {
+  if (!conditions || typeof conditions !== "object" || Array.isArray(conditions)) {
+    throw new Error("Invalid capture conditions");
+  }
+  for (const key of ["scene", "camera", "residency", "thermal"] as const) {
+    const value = conditions[key];
+    if (value !== null && (typeof value !== "string" || value.length === 0 || value.length > 2048)) {
+      throw new Error("Invalid capture condition: " + key);
+    }
+  }
+  for (const key of ["device", "driver"] as const) {
+    const value = conditions[key];
+    if (
+      value !== undefined &&
+      value !== null &&
+      (typeof value !== "string" || value.length === 0 || value.length > 2048)
+    ) {
+      throw new Error("Invalid capture condition: " + key);
+    }
   }
 }
 

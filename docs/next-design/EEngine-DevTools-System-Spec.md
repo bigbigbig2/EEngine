@@ -247,6 +247,15 @@ Scope 225 和对应 FrameGraph pass 的 role 均为 `instrumentation`，只包�
 - Trace：可导出 Chrome Trace/Perfetto JSON；CPU 和 GPU 为独立 clock-domain 文件，未校准不画跨时钟 flow。
 - Compare：只读取两个已完成 capture，先校验 device/browser/features/limits/resolution/DPR/config/debug/coverage/warmup，再输出 nearest-rank p50/p95/p99、delta、样本质量和缺失原因。比较结果是证据整理，不自动宣布瓶颈或优化。
 
+### 5.1 离线消费者合同
+
+- `CaptureStart.conditions` 是显式宿主声明：scene、camera、residency、thermal 为 string/null，可补精确 device/driver。每字段最多2048字符，入场冻结并计入Capture字节预留；缺失不是相同条件。浏览器只给vendor/architecture、隐藏device/driver时不能据此证明两次采集在相同物理设备上。UI可以填写，自动宿主只写自己能够证明的条件，不从帧号、温度瞬时读数或“full mips”推导稳定驻留/热状态。
+- `compareCaptures(a,b,limits)` 是显式冷查询；复用现有严格schema parser和`Statistics` nearest-rank，不持有Runtime引用。接收terminal finalized/partial artifacts；partial仍展示分布与原因，但不产生可信delta。未知major、非法引用/status/u64、parser容量失败直接报错。旧schema1可不含可选conditions；字段缺失显示unknown，不增加迁移adapter。
+- 比较首先输出equal/different/unknown的逐项条件。忽略仅用于版本身份的config revision/output revision/profile id/topology id，比较实际输出/内部尺寸、DPR、renderScale、admission、temporal/debug、typed values、altered workload、采样频率/组、scope集合/容量、实际topology和experiment。多种实际config混在同一Capture时不做混合delta，即使两次混合集合相同。语义版本、scalar、unit、source/coverage等descriptor不同的metric不共同比较。
+- 共同series按metric id或真实scope+pass logical id+occurrence匹配，不按label猜测、不把父子scope求和、不用一次dispatch的平均值伪造其他scope。仅submitted且frame终态完整的available样本进入各自分布；两边样本数不必相同，**不是按frame位置配对**。其他status、缺项missing、排除frame和reason计数始终可见；空集合返回null。所有条件equal且series兼容才给candidate-minus-baseline的p50/p95/p99 delta，否则给null及原因。u64用BigInt排序/相减、输出十进制字符串；f64溢出的delta拒绝，绝不回落到0或Infinity。
+- `exportCaptureTraces(document,limits)` 只读取同一artifact。每个CPU clock一个JSON文件，每个GPU(epoch,clockDomain)一个JSON文件，均为numeric pid/tid、微秒ts/dur的Chrome Trace X/M格式；参考固定Perfetto v50.1 parser，不引入它的运行时。GPU必须有原始raw pair：BigInt减域内最小ns原点再转换，保留原raw字符串和FrameKey/submission/topology/pass/parent args；relative ns超出JS安全整数范围时报错。缺raw不能按duration顺序拼接。CPU attempt/scope与异步job wall分轨，不把并行job相加当CPU busy；CPU/GPU文件不合并、不画flow、不声称已校准。
+- Trace是有损的**视图**，只包含真实available interval；缺失/丢弃/coverage的完整解释继续由canonical JSON提供。Trace与Compare不回写Store、不创建另一采集器。调用者不得在导出迭代期间修改输入artifact；runtime JSON在release后继续迭代会显式失败。
+
 B3 已接通的窄范围事实：Surface prepared route数/实际encode dispatch命令数（不是有效GPU lane），LocalLight admitted IDs（不是逐光求值），SCGI query revision/输入history有效和NativeTemporalSeed输入history有效（不是cache命中/像素接受率）。仅显式work profile采集。VSM invalidated为caster damages[3]，dirty/selected为allocation[0/1]，pending为overflowCounters[7]；稳定caster跳过producer为not-applicable，不能读旧header冒充本帧零值。
 
 ## 6. 独立 UI 方案
@@ -261,7 +270,7 @@ UI 只依赖两个窄端口：
 // 实际公共类型见 devtools/DevToolsPort.ts；下列为职责索引，不另造接口合同。
 interface DevToolsPort {
   read: DevToolsReadPort;     // status / frames(limit) / snapshot(key) / catalog
-                             // topology / configuration / observations / controls / subscribe / debugViews
+                             // capture (explicit cold) / topology / configuration / observations / controls / subscribe / debugViews
   control: DevToolsControlPort; // mode / profile / capture / stop / release / exportJson / checkpoint / request
 }
 ```
@@ -300,7 +309,9 @@ UI 后续扩展按同一 read/control port 展示显式 Capture 的 Visibility �
 
 **异常帧定位**：发现异常 -> 选择 FrameKey -> Overview 显示 coverage -> 按真实 GPU duration 排序 scope -> 展开其 topology/pass -> 查看匹配 work evidence -> 检查 pending/drop/not-instrumented -> 形成候选假设。父 scope 与子 scope 默认分组而非相加；未完成 scope 显示partial/status。Overview列出最大的真实GPU intervals，点击后仅筛选同owner证据，不自动归因、不把owner不同的语义产品当成已证明对应关系；其余证据由domain tab检索。
 
-**比较**：选择两个完整 capture/frame -> 显示条件差异 -> 仅比较共同 available metric/scope -> 分开显示 delta、coverage 和 dropped/invalid -> 提供 export，不把相关性改写成因果。
+**比较**：选取两个terminal Capture -> 显示条件差异 -> 展示共同语义series的available分布 -> 分开显示delta资格、coverage和dropped/invalid -> 提供export，不把相关性改写成因果。
+
+Capture级比较使用Compare页的A/B两个显式artifact槽（各≤32MiB JSON、其余parser计数上限仍生效），可导入文件或从公共`read.capture()`取得当前terminal Capture。它们是用户选定的离线文件，不是第二份Live历史；Clear/dispose释放。一次最多一个异步import、一个export，失败保留原artifact并显示原因。采集条件在toolbar的折叠区填写；Compare显示逐条件详情、每页≤60行series、两侧p50/p95/p99/数量/status/reason/coverage及delta不可用原因，提供report与独立clock Trace导出。artifact验证、trace目录构造和统计只在用户动作时执行，不在每次dirty refresh重新计算；Compare页不读选中frame snapshot。首期不增加frame-to-frame配对统计或自动归因，单帧仍由既有rail/timeline查询。
 
 **长时间运行**：Live只保留H帧；rail每页最多180行，可选择Retained Capture并前后翻页，选中旧帧过期明确提示，保留selection key，不静默跳最新、不无限pin。Capture在采集前启动，不承诺追溯保存已过期Live帧。UI dirty更新最多10Hz，隐藏/后台/CSS display:none/断开DOM不snapshot/draw，Runtime drain不依赖UI。
 
@@ -316,7 +327,9 @@ UI 后续扩展按同一 read/control port 展示显式 Capture 的 Visibility �
 - accepted指setter已成功更新下一次encode配置，不表示GPU已应用。composition仅在有待应用请求时给真实admitted command挂submit observer；successful submit才写applied(FrameKey,configRevision)。abort保留accepted供retry；同control快速请求将前一accepted终态为rejected/superseded。device replacement/dispose终结旧请求，不重放到新renderer。Off显式用户控制允许有界CPU记录，实际提交没有诊断FrameKey时appliedFrame/configRevision为null；它不是虚构attempt。
 - controls也归Runtime唯一目录，不属于UI第二history。最多4×maxJobs个event，准入为accepted/terminal预留记录数与每pending 8192B保守目录余量；byte/count满则拒绝新控制，不能修改Renderer后才报告容量失败。Capture recording/draining不回收其事件；freeze后保留不可变版本，Live按完整request组回收终态。config被事件引用时保留；需要回收旧无frame引用config时同时回收相应终态control组，不能留下dangling revision。Capture可能包含此前Live应用事件，保留原session/epoch/attempt，不要求其帧也在range内，不改成capture首帧。
 - export使用Runtime `exportJsonChunks()`。用户激活且浏览器支持File System Access时逐chunk写file sink；不支持或无user activation用有界Blob下载，明确提示整文件sink分配与wall time。不增加格式/第二history，异步sink错误报告并abort文件；capture release中断导出不吞错。原生file picker人工交互/峰值资格未验证，不能以Blob通过冒称已验证。
+- `viewStats.lastExport`只记录最近一次成功sink的bytes/wall/sink类型和可用的JS heap观测峰值；浏览器/GPU/native sink总峰值保持null。wall含picker等待，不记入frame GPU时间；JS heap是全页观测、不是工具净分配量。Blob和offline parser存在整份文本/对象开销，32MiB文件上限不是32MiB总内存保证；较大Capture应使用runtime streaming sink，不在UI强行materialize。测试通过不授予低开销资格。
 - 首期示例入口为hello-cube的`?devtools=1`；可选toggle，pagehide显式dispose。它与validation/oracle都消费同一公共port；不移植旧Inspector、不改变宿主对象模型。
+- Bistro/Dungeon宿主同样支持`?devtools=1`及显式show/hide，`?performanceCapture=1`只安装自动化宿主，不自动mount面板。宿主release/pagehide销毁UI，不让面板延长GPU owner生命周期；自动化`.ui(visible)`只挂载相同公共port，没有第二性能历史。
 
 ## 7. Debug Views、Controls 和资源诊断
 

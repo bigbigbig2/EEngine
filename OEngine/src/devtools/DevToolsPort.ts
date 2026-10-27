@@ -1,8 +1,9 @@
 import type { DevToolsRuntime } from "./DevToolsRuntime.js";
 import type { FrameOverview } from "./FrameStore.js";
 import type { FrameKey } from "./FrameIdentity.js";
-import type { CapturedFrame, CapturedControlEvent } from "./CaptureSchema.js";
+import type { CaptureDocument, CapturedFrame, CapturedControlEvent } from "./CaptureSchema.js";
 import type { RenderDebugViewStatus } from "../debug/RenderDebugView.js";
+import type { CaptureStart } from "./Capture.js";
 
 export type RendererControlRequest =
   | { id: "ao" | "sssr" | "bloom" | "shadows" | "hzb" | "temporal" | "lateHzb"; value: boolean }
@@ -29,6 +30,8 @@ export interface DevToolsReadPort {
   };
   frames(limit: number, captureOnly?: boolean, offset?: number): readonly FrameOverview[];
   snapshot(key: FrameKey): CapturedFrame | null;
+  /** Cold, terminal Capture only; materializes one bounded offline artifact on explicit action. */
+  capture(maxBytes?: number): CaptureDocument;
   topology: DevToolsRuntime["topology"];
   configuration: DevToolsRuntime["configuration"];
   observations: DevToolsRuntime["observationRecords"];
@@ -39,7 +42,7 @@ export interface DevToolsReadPort {
 export interface DevToolsControlPort {
   mode(mode: "off" | "live"): void;
   profile(profile: DevToolsProfile): void;
-  capture(frames: number): void;
+  capture(frames: number, options?: Pick<CaptureStart, "conditions" | "warmupSuccessfulFrames">): void;
   stop(): void;
   release(): void;
   exportJson(): Iterable<string>;

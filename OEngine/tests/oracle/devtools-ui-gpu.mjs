@@ -62,7 +62,8 @@ export async function runDevToolsUiGpu() {
       }
       throw new Error("UI Renderer not ready");
     };
-    let snapshots = 0;
+    let snapshots = 0,
+      captureReads = 0;
     const port = renderer.devtoolsPort;
     const observedPort = {
       control: port.control,
@@ -71,6 +72,10 @@ export async function runDevToolsUiGpu() {
         snapshot(key) {
           snapshots++;
           return port.read.snapshot(key);
+        },
+        capture(maxBytes) {
+          captureReads++;
+          return port.read.capture(maxBytes);
         }
       }
     };
@@ -264,6 +269,34 @@ export async function runDevToolsUiGpu() {
     click("Export JSON");
     await delay();
     assert.ok(root.textContent.includes("Export Blob"));
+    assert.ok(panel.viewStats.lastExport.bytes > 0);
+    assert.equal(panel.viewStats.lastExport.totalPeakBytes, null);
+    click("Compare");
+    await delay();
+    click("Retained Capture → A");
+    await delay();
+    const input = root.querySelector('input[aria-label="Import Capture B"]');
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([json], "capture-b.json", { type: "application/json" }));
+    input.files = transfer.files;
+    input.dispatchEvent(new Event("change"));
+    await delay();
+    click("Compare A → B");
+    await delay();
+    assert.ok(root.textContent.includes("Unknown/different conditions disable deltas"));
+    assert.ok(root.textContent.includes("p95"));
+    const reads = captureReads,
+      compareSnapshots = snapshots;
+    await tick();
+    await delay();
+    assert.equal(captureReads, reads);
+    assert.equal(snapshots, compareSnapshots);
+    click("Export trace A");
+    await delay();
+    assert.ok(root.textContent.includes("Export Blob"));
+    click("Clear offline artifacts");
+    await delay();
+    assert.equal(root.querySelector('select[aria-label="Trace clock A"]'), null);
     panel.dispose();
     const beforeDisposed = snapshots;
     renderer.device.destroy();
@@ -288,6 +321,7 @@ export async function runDevToolsUiGpu() {
       controlsSupersedeAbortRetry: true,
       debugRestoreAndResize: true,
       streamedCaptureFrames: 3,
+      offlineImportCompareTrace: true,
       checkpointExtraSubmits: 0,
       deviceRecoveryNewPort: true,
       uiCostNotQualified: true,

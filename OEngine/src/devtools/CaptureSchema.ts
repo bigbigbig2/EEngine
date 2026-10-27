@@ -146,6 +146,8 @@ export interface CaptureLimits {
   drainTimeoutMs: number;
 }
 export interface CapturedRange {
+  /** Host attestations, not inferred by the diagnostic runtime. Missing remains unknown. */
+  conditions?: CaptureConditions;
   auxiliaryDroppedRecords?: number;
   id: number;
   createdAt: string;
@@ -158,6 +160,15 @@ export interface CapturedRange {
   frameKeys: FrameKey[];
   limits: CaptureLimits;
   sampling: { groupId: string; everyAttempts: number }[];
+}
+export interface CaptureConditions {
+  /** Exact host attestation when browser adapter identity is intentionally coarse. */
+  device?: string | null;
+  driver?: string | null;
+  scene: string | null;
+  camera: string | null;
+  residency: string | null;
+  thermal: string | null;
 }
 export interface CaptureDocument {
   format: "eengine-devtools-capture";

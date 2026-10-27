@@ -27,7 +27,7 @@ goal: >-
 currentSlice:
   id: devtools-e-integration
   title: DevTools E Capture Compare and concentrated integration
-  status: not_started
+  status: complete
   goal: >-
     Execute only the current owner slice in the execution authority, close its
     producer-to-consumer path and focused verification, then stop at the next

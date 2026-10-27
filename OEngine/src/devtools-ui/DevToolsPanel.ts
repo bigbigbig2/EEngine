@@ -1,7 +1,12 @@
 import type { DevToolsPort, RendererControlRequest } from "../devtools/DevToolsPort.js";
 import type { FrameKey } from "../devtools/FrameIdentity.js";
-import type { CapturedFrame, CapturedMetricSample } from "../devtools/CaptureSchema.js";
+import type { CaptureDocument, CapturedFrame, CapturedMetricSample } from "../devtools/CaptureSchema.js";
 import { frameKeyString } from "../devtools/FrameIdentity.js";
+import { validateCaptureDocument } from "../devtools/CaptureValidation.js";
+import { compareCaptures, type CaptureComparison } from "../devtools/CaptureCompare.js";
+import { exportCaptureTraces, type CaptureTraceFile } from "../devtools/TraceExport.js";
+
+const OFFLINE_BYTES = 32 * 1024 * 1024;
 
 const STYLE = `
 :host([hidden]) { display: none; }
@@ -100,6 +105,10 @@ main {
   overflow: auto;
   padding: 16px;
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+input[type="file"], select {
+  max-width: 100%;
 }
 .rail {
   display: grid;
@@ -180,6 +189,10 @@ td button {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .error {
   color: #982d18;
 }
@@ -246,6 +259,21 @@ export class DevToolsPanel {
   private lastViewMs = 0;
   private refreshes = 0;
   private expanded = new Set<string>();
+  // Explicit offline artifacts only, never a second Live history. Clear/dispose releases both.
+  private offline: (CaptureDocument | null)[] = [null, null];
+  private comparison: CaptureComparison | null = null;
+  private offlineTraces: (readonly CaptureTraceFile[])[] = [[], []];
+  private comparisonOffset = 0;
+  private importSequence = [0, 0];
+  private exporting = false;
+  private importing = false;
+  private lastExport: {
+    bytes: number;
+    wallMs: number;
+    sink: "file" | "blob";
+    observedJsHeapPeakBytes: number | null;
+    totalPeakBytes: null;
+  } | null = null;
 
   constructor(
     container: HTMLElement,
@@ -287,10 +315,42 @@ export class DevToolsPanel {
     count.value = String(Math.min(16, captureSlots));
     count.style.width = "64px";
     count.setAttribute("aria-label", "Capture frame count");
+    const conditions = this.node("details");
+    conditions.append(this.node("summary", "Capture conditions (host attestations)"));
+    const fields = new Map<string, HTMLInputElement>();
+    for (const id of ["device", "driver", "scene", "camera", "residency", "thermal", "warmup"] as const) {
+      const input = this.node("input"),
+        label = this.node("label", id);
+      input.setAttribute("aria-label", "Capture " + id);
+      input.maxLength = 2048;
+      if (id === "warmup") {
+        input.type = "number";
+        input.min = "0";
+        input.value = "0";
+      } else {
+        input.placeholder = "unknown";
+      }
+      fields.set(id, input);
+      label.append(input);
+      conditions.append(label);
+    }
     toolbar.append(
       profile,
       count,
-      this.button("Capture", () => port.control.capture(Number(count.value))),
+      conditions,
+      this.button("Capture", () =>
+        port.control.capture(Number(count.value), {
+          warmupSuccessfulFrames: Number(fields.get("warmup")!.value),
+          conditions: {
+            device: fields.get("device")!.value || null,
+            driver: fields.get("driver")!.value || null,
+            scene: fields.get("scene")!.value || null,
+            camera: fields.get("camera")!.value || null,
+            residency: fields.get("residency")!.value || null,
+            thermal: fields.get("thermal")!.value || null
+          }
+        })
+      ),
       this.button("Stop", () => port.control.stop()),
       this.button("Export JSON", () => this.download()),
       this.button("Release", () => port.control.release())
@@ -346,7 +406,16 @@ export class DevToolsPanel {
     const main = this.node("main"),
       tabs = this.node("nav");
     tabs.className = "tabs";
-    for (const tab of ["Overview", "Geometry", "Visibility", "Surface", "VSM", "Resources", "Views"]) {
+    for (const tab of [
+      "Overview",
+      "Geometry",
+      "Visibility",
+      "Surface",
+      "VSM",
+      "Resources",
+      "Views",
+      "Compare"
+    ]) {
       tabs.append(
         this.button(tab, () => {
           this.tab = tab;
@@ -385,6 +454,9 @@ export class DevToolsPanel {
       return;
     }
     this.disposed = true;
+    this.offline = [null, null];
+    this.offlineTraces = [[], []];
+    this.comparison = null;
     clearInterval(this.timer);
     this.unsubscribe();
     document.removeEventListener("visibilitychange", this.visibilityChanged);
@@ -392,7 +464,11 @@ export class DevToolsPanel {
   }
   /** UI-only counters, not a diagnostic history or renderer timing claim. */
   get viewStats() {
-    return { refreshes: this.refreshes, lastViewMs: this.lastViewMs };
+    return {
+      refreshes: this.refreshes,
+      lastViewMs: this.lastViewMs,
+      lastExport: this.lastExport ? { ...this.lastExport } : null
+    };
   }
   private node<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string): HTMLElementTagNameMap[K] {
     const node = document.createElement(tag);
@@ -492,15 +568,18 @@ export class DevToolsPanel {
       this.rail.append(button);
     }
     this.content.replaceChildren();
-    const frame = this.selected ? this.port.read.snapshot(this.selected) : null;
-    if (this.selected && !frame) {
+    const needsFrame = !["Compare", "Resources", "Views"].includes(this.tab);
+    const frame = needsFrame && this.selected ? this.port.read.snapshot(this.selected) : null;
+    if (needsFrame && this.selected && !frame) {
       this.content.append(
         this.notice(
           "Selected frame expired from bounded Live storage. Selection is unchanged; use Capture to retain frames."
         )
       );
     }
-    if (this.tab === "Views") {
+    if (this.tab === "Compare") {
+      this.compareView();
+    } else if (this.tab === "Views") {
       this.views();
     } else if (this.tab === "Resources") {
       this.resources();
@@ -582,7 +661,7 @@ export class DevToolsPanel {
       state.dropped +
       " · prior UI query+render " +
       this.lastViewMs.toFixed(2) +
-      " ms · max 10 Hz; hidden/detached: no queries/draw. Export peak/total and Off/Live costs: not qualified (E).";
+      " ms · max 10 Hz; hidden/detached: no queries/draw. Cost observations are not a performance qualification; total browser/GPU export peak unavailable.";
     if (focusedAction && focused && !focused.isConnected) {
       const replacement = [...this.root.querySelectorAll<HTMLButtonElement>("button")].find(
         (button) => button.dataset.action === focusedAction
@@ -920,11 +999,178 @@ export class DevToolsPanel {
     this.controlLog();
   }
   private async download(): Promise<void> {
-    const start = performance.now();
     const capture = this.port.read.status().capture;
     if (!capture || (capture.state !== "finalized" && capture.state !== "partial")) {
       throw new Error("Capture has not finalized");
     }
+    await this.downloadChunks("eengine-capture.json", this.port.control.exportJson());
+  }
+  private compareView(): void {
+    this.content.append(
+      this.node("h2", "Offline Compare / Trace"),
+      this.notice(
+        "Two explicit artifacts, at most 32 MiB JSON each; not Live history. Import/validation allocates text + parsed objects. Conditions are host attestations, not inferred. Unknown/different conditions disable deltas. Clear releases artifacts."
+      )
+    );
+    const controls = this.node("div");
+    controls.className = "controls";
+    for (let index = 0; index < 2; index++) {
+      const name = index === 0 ? "A" : "B";
+      const input = this.node("input");
+      input.type = "file";
+      input.accept = ".json,application/json";
+      input.setAttribute("aria-label", "Import Capture " + name);
+      input.onchange = () =>
+        this.act(async () => {
+          const file = input.files?.[0];
+          if (!file) {
+            return;
+          }
+          if (file.size > OFFLINE_BYTES) {
+            throw new RangeError("Offline Capture exceeds 32 MiB import capacity");
+          }
+          if (this.importing) {
+            throw new Error("A Capture import is already running");
+          }
+          this.importing = true;
+          try {
+            const sequence = ++this.importSequence[index]!;
+            const json = await file.text();
+            if (this.disposed || sequence !== this.importSequence[index]) {
+              return;
+            }
+            this.setOffline(index, validateCaptureDocument(JSON.parse(json), { maxBytes: OFFLINE_BYTES }));
+          } finally {
+            this.importing = false;
+          }
+        });
+      controls.append(
+        this.node("label", "Import " + name),
+        input,
+        this.button("Retained Capture → " + name, () => {
+          ++this.importSequence[index]!;
+          this.setOffline(
+            index,
+            validateCaptureDocument(this.port.read.capture(OFFLINE_BYTES), { maxBytes: OFFLINE_BYTES })
+          );
+        })
+      );
+      const artifact = this.offline[index];
+      if (artifact) {
+        controls.append(
+          this.node("small", name + ": " + artifact.frames.length + " frames / " + artifact.capture.state)
+        );
+        const files = this.offlineTraces[index]!;
+        const select = this.node("select");
+        select.setAttribute("aria-label", "Trace clock " + name);
+        for (const [i, file] of files.entries()) {
+          const option = this.node("option", file.fileName + " / " + file.clockDomain);
+          option.value = String(i);
+          select.append(option);
+        }
+        controls.append(
+          select,
+          this.button("Export trace " + name, async () => {
+            const file = files[Number(select.value)]!;
+            await this.downloadChunks(file.fileName, file.chunks());
+          })
+        );
+      }
+    }
+    controls.append(
+      this.button("Compare A → B", () => {
+        const [baseline, candidate] = this.offline;
+        if (!baseline || !candidate) {
+          throw new Error("Select or import two terminal Captures first");
+        }
+        this.comparison = compareCaptures(baseline, candidate, { maxBytes: OFFLINE_BYTES });
+        this.comparisonOffset = 0;
+      }),
+      this.button("Clear offline artifacts", () => {
+        this.importSequence = this.importSequence.map((value) => value + 1);
+        this.offline = [null, null];
+        this.offlineTraces = [[], []];
+        this.comparison = null;
+      })
+    );
+    this.content.append(controls);
+    const comparison = this.comparison;
+    if (!comparison) {
+      return;
+    }
+    this.content.append(this.notice(comparison.note));
+    for (const condition of comparison.conditions) {
+      const detail = this.node("details");
+      detail.append(
+        this.node("summary", condition.name + ": " + condition.status),
+        this.node("p", "A " + condition.baseline),
+        this.node("p", "B " + condition.candidate)
+      );
+      this.content.append(detail);
+    }
+    this.content.append(
+      this.button("Previous comparison rows", () => {
+        this.comparisonOffset = Math.max(0, this.comparisonOffset - 60);
+      }),
+      this.button("Next comparison rows", () => {
+        this.comparisonOffset = Math.min(
+          Math.max(0, comparison.rows.length - 60),
+          this.comparisonOffset + 60
+        );
+      }),
+      this.button("Export comparison", () =>
+        this.downloadChunks("eengine-compare.json", [JSON.stringify(comparison)])
+      )
+    );
+    for (const row of comparison.rows.slice(this.comparisonOffset, this.comparisonOffset + 60)) {
+      const detail = this.node("details");
+      const base = row.baseline.distribution,
+        next = row.candidate.distribution;
+      detail.append(
+        this.node(
+          "summary",
+          row.label +
+            " / " +
+            row.unit +
+            " · p95 " +
+            (base?.p95 ?? "missing") +
+            " → " +
+            (next?.p95 ?? "missing") +
+            " · delta " +
+            (row.delta?.p95 ?? "unavailable")
+        ),
+        this.node("pre", JSON.stringify(row, null, 2))
+      );
+      this.content.append(detail);
+    }
+  }
+  private setOffline(index: number, artifact: CaptureDocument): void {
+    const traces = exportCaptureTraces(artifact, { maxBytes: OFFLINE_BYTES });
+    this.offline[index] = artifact;
+    this.offlineTraces[index] = traces;
+    this.comparison = null;
+  }
+  private async downloadChunks(fileName: string, chunks: Iterable<string>): Promise<void> {
+    if (this.exporting) {
+      throw new Error("An export is already running");
+    }
+    this.exporting = true;
+    try {
+      await this.writeDownload(fileName, chunks);
+    } finally {
+      this.exporting = false;
+    }
+  }
+  private async writeDownload(fileName: string, chunks: Iterable<string>): Promise<void> {
+    const start = performance.now();
+    let heapPeak: number | null = null;
+    const observeHeap = () => {
+      const memory = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
+      if (memory && Number.isFinite(memory.usedJSHeapSize)) {
+        heapPeak = Math.max(heapPeak ?? 0, memory.usedJSHeapSize);
+      }
+    };
+    observeHeap();
     const picker = (
       window as Window & {
         showSaveFilePicker?: (options: { suggestedName: string }) => Promise<{
@@ -937,16 +1183,21 @@ export class DevToolsPanel {
       }
     ).showSaveFilePicker;
     if (picker && navigator.userActivation?.isActive) {
-      const file = await picker.call(window, { suggestedName: "eengine-capture.json" });
+      const file = await picker.call(window, { suggestedName: fileName });
       const sink = await file.createWritable();
       let bytes = 0;
       const encoder = new TextEncoder();
       try {
-        for (const chunk of this.port.control.exportJson()) {
+        for (const chunk of chunks) {
+          if (this.disposed) {
+            throw new Error("DevTools disposed during export");
+          }
           bytes += encoder.encode(chunk).byteLength;
           await sink.write(chunk);
+          observeHeap();
         }
         await sink.close();
+        observeHeap();
       } catch (error) {
         try {
           await sink.abort(error);
@@ -960,15 +1211,28 @@ export class DevToolsPanel {
         bytes +
         " B / " +
         (performance.now() - start).toFixed(2) +
-        " ms; file sink peak not qualified (E).";
+        " ms (includes picker wait); total sink peak unavailable.";
+      this.lastExport = {
+        bytes,
+        wallMs: performance.now() - start,
+        sink: "file",
+        observedJsHeapPeakBytes: heapPeak,
+        totalPeakBytes: null
+      };
       return;
     }
     // Runtime streams one metadata/frame chunk; Blob is a bounded browser download sink, not history.
-    const blob = new Blob([...this.port.control.exportJson()], { type: "application/json" });
+    const parts: string[] = [];
+    for (const chunk of chunks) {
+      parts.push(chunk);
+      observeHeap();
+    }
+    const blob = new Blob(parts, { type: "application/json" });
+    observeHeap();
     const url = URL.createObjectURL(blob),
       link = this.node("a");
     link.href = url;
-    link.download = "eengine-capture.json";
+    link.download = fileName;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     this.error.textContent =
@@ -976,7 +1240,14 @@ export class DevToolsPanel {
       blob.size +
       " B / " +
       (performance.now() - start).toFixed(2) +
-      " ms; browser sink may allocate full file. Browser sink peak qualification: E.";
+      " ms; browser sink may allocate full file. Observed JS heap is not total browser/GPU peak.";
+    this.lastExport = {
+      bytes: blob.size,
+      wallMs: performance.now() - start,
+      sink: "blob",
+      observedJsHeapPeakBytes: heapPeak,
+      totalPeakBytes: null
+    };
   }
 }
 
