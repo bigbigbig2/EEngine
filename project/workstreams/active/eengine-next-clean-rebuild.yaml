@@ -25,15 +25,16 @@ goal: >-
   historical measurements retain their original device and thermal-state identity.
 
 currentSlice:
-  id: devtools-stage2-production-cutover
-  title: DevTools atomic production ownership cutover
+  id: devtools-stage3-work-metrics
+  title: DevTools work metrics and explanation
   status: in_progress
   goal: >-
     Stage 2 production writer and consumer ownership is cut over; replaced
-    profiler/history/Inspector systems are retired. Required full-host measurement
-    validation retains explicit prerequisite failures in the execution authority.
-    Stop at the Stage 3 boundary. Previous XeGTAO work
-    retains its completed units and unresolved qualification in its own execution record.
+    profiler/history/Inspector systems are retired, and all three complete
+    validation hosts pass against pre-cooked authored inputs. Implement Stage 3
+    producer-backed work metrics from the execution authority; stop at the next
+    module boundary. Previous XeGTAO work retains its completed units and
+    unresolved qualification in its own execution record.
 
 pausedModules:
   - id: extreme-web-asset-compression

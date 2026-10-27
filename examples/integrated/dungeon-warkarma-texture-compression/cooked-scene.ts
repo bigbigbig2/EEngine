@@ -21,7 +21,10 @@ import type {
   VirtualGeometryGeometryProfile,
   VirtualGeometrySceneSource,
 } from "../../../OEngine/src/gpu/GpuRenderWorld.ts";
-import { MATERIAL_TEXTURE_PROPERTIES } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
+import {
+  MATERIAL_TEXTURE_PROPERTIES,
+  materialTextureLeaves,
+} from "../../../OEngine/src/assets/PcMaterialTextures.ts";
 import { imageTextureHash } from "../../../OEngine/src/assets/ImageTextureProduct.ts";
 import { parseGltfMaterial } from "../../../OEngine/src/loaders/gltf/gltfMaterials.ts";
 import {
@@ -74,6 +77,7 @@ export async function loadCookedScene(
   signal: AbortSignal,
   phase: (value: string) => void,
   geometryCapacityBytes = 1024 * 1024 ** 2,
+  fitHeight?: number,
 ) {
   const initialization = {
     catalogStartedAtMs: performance.now(),
@@ -175,10 +179,16 @@ export async function loadCookedScene(
     });
     for (const [index, material] of materials.entries()) {
       const bindings = manifest.bindings[index]!;
+      const liveTextures = new Set(materialTextureLeaves(material));
       for (const property of MATERIAL_TEXTURE_PROPERTIES) {
+        if (!liveTextures.has(material[property]!)) {
+          continue;
+        }
         const binding = bindings[property];
         if (!binding) {
-          if (material[property]) throw new Error(`Offline material ${index} missing ${property}`);
+          // The cooker's compiled material graph is authoritative: properties
+          // that have no product binding are not part of the cooked graph.
+          material[property] = undefined;
           continue;
         }
         const product = products.get(entries.get(binding.uri)!);
@@ -239,6 +249,40 @@ export async function loadCookedScene(
     phase("Opening offline Geometry Products (no geometry cook)");
     const openedAssets = await geometryAssets;
     assets.push(...openedAssets);
+    const boundsMin = [Infinity, Infinity, Infinity];
+    const boundsMax = [-Infinity, -Infinity, -Infinity];
+    let sourceTriangles = 0;
+    for (const instance of geometryManifest.instances) {
+      const reference = geometryManifest.assets[instance.asset]!;
+      const record = openedAssets[reference.pack]!.pack.assets[reference.assetRecordIndex];
+      if (!record || record.assetId !== reference.assetId) {
+        throw new Error("Offline instance references a different immutable asset");
+      }
+      sourceTriangles += record.sourceTriangleCount;
+      const m = instance.transform;
+      for (let corner = 0; corner < 8; corner++) {
+        const x = (corner & 1 ? record.boundsMax : record.boundsMin)[0];
+        const y = (corner & 2 ? record.boundsMax : record.boundsMin)[1];
+        const z = (corner & 4 ? record.boundsMax : record.boundsMin)[2];
+        for (let axis = 0; axis < 3; axis++) {
+          const value = m[axis]! * x + m[4 + axis]! * y + m[8 + axis]! * z + m[12 + axis]!;
+          boundsMin[axis] = Math.min(boundsMin[axis]!, value);
+          boundsMax[axis] = Math.max(boundsMax[axis]!, value);
+        }
+      }
+    }
+    if (sourceTriangles !== manifest.source.triangles) {
+      throw new Error("Offline source triangle union is incomplete");
+    }
+    if (fitHeight !== undefined && (!Number.isFinite(fitHeight) || fitHeight <= 0)) {
+      throw new RangeError("Offline scene fitHeight must be positive and finite");
+    }
+    const scale = fitHeight === undefined ? 1 : fitHeight / Math.max(1e-5, boundsMax[1]! - boundsMin[1]!);
+    const offset: [number, number, number] = fitHeight === undefined ? [0, 0, 0] : [
+      -(boundsMin[0]! + boundsMax[0]!) * 0.5 * scale,
+      -boundsMin[1]! * scale,
+      -(boundsMin[2]! + boundsMax[2]!) * 0.5 * scale,
+    ];
     runtime = new GeometryProductMultiRuntimeV1(renderer.device, {
       descriptors: openedAssets.map((asset) => asset.descriptor),
       residency: {
@@ -283,7 +327,7 @@ export async function loadCookedScene(
       if (profiles.some((profile) => !profile) || profiles.filter(Boolean).length !== profiles.length) {
         throw new Error("Offline Product has an uninstantiated geometry profile");
       }
-      const mapped = buildVirtualGeometrySceneSourceV1(asset.descriptor, profiles, instances, materials);
+      const mapped = buildVirtualGeometrySceneSourceV1(asset.descriptor, profiles, instances, materials, { scale, offset });
       for await (const source of asset.revisions(signal)) {
         const shard = await runtime.load(source);
         first ??= shard;
@@ -329,7 +373,10 @@ export async function loadCookedScene(
       dispose,
       settled: () => renderer.whenSceneSettled(scene, signal),
       runtime,
+      streaming,
       initialization: Object.freeze(initialization),
+      geometry: Object.freeze({ sourceTriangles, instances: geometryManifest.instances.length,
+        assets: geometryManifest.assets.length, packs: geometryManifest.packs.length }),
     };
   } catch (error) {
     localAbort.abort(error);

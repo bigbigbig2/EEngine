@@ -1,30 +1,22 @@
 import { validationImageKernels } from "../../harness/image-kernels.ts";
+import { AUTHORED_SOURCE, loadAuthoredOfflineScene, type AuthoredOfflineScene } from "../../src/authored-offline-scene.ts";
+import { VALIDATION_DEVTOOLS_BUDGET } from "../../src/devtools-capture.ts";
 import {
   Renderer,
   Scene,
   PerspectiveCamera,
-  createDefaultWebCookWorker,
-  load_gltf,
-  type WebCookRuntimeAsset,
-  type MultiProductSceneHandles,
 } from "../../../OEngine/src/index.ts";
 import { runCpuHostMeasurement } from "./measure.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
 import { createValidationController, attachGpuErrorCollection } from "../../harness/browser.ts";
 
 const MiB = 1024 * 1024;
-const frozen = {
-  url: "/assets/web-authored-large/large.glb",
-  bytes: 477591060,
-  triangles: 4871612,
-  primitives: 1920,
-  sha256: "54b608872aec11ce07b26fad6c0ad14a662314e6480bf8d833e5088b59c9851f",
-};
+const frozen = AUTHORED_SOURCE;
 const canvas = document.querySelector<HTMLCanvasElement>("#output")!;
 const status = document.querySelector<HTMLPreElement>("#status")!;
 let renderer: Renderer | undefined;
-let asset: WebCookRuntimeAsset | undefined;
-let handles: MultiProductSceneHandles | undefined;
+let handles: AuthoredOfflineScene | undefined;
+let releaseScene: (() => Promise<void>) | undefined;
 let errors: ReturnType<typeof attachGpuErrorCollection> | undefined;
 let disposed = false;
 let intentionalLoss = false;
@@ -37,14 +29,14 @@ function check(value: unknown, message: string): asserts value {
 }
 async function dispose() {
   if (!disposed) {
-    await handles?.release();
+    await releaseScene?.();
+    handles?.dispose();
     errors?.remove();
     intentionalLoss = true;
     renderer?.destroy();
-    await asset?.disposeAsync();
     disposed = true;
   }
-  return { disposed, producer: asset?.evidence() ?? null };
+  return { disposed, offline: handles?.geometry ?? null };
 }
 void run();
 async function run() {
@@ -73,7 +65,8 @@ async function run() {
     });
     const started = performance.now();
     renderer = new Renderer({
-        imageTextureKernels: await validationImageKernels(),
+      imageTextureKernels: await validationImageKernels(),
+      devtoolsBudget: VALIDATION_DEVTOOLS_BUDGET,
       autoExposure: false,
       fixedExposure: 1,
       requiredFeatures: ["timestamp-query"],
@@ -85,100 +78,22 @@ async function run() {
     errors = attachGpuErrorCollection(renderer.device, controller, () => intentionalLoss);
     controller.addEvidence("capability", renderer.capabilities);
     const scene = new Scene();
+    releaseScene = () => renderer!.releaseScene(scene);
     const camera = new PerspectiveCamera();
     camera.aspect = 1920 / 1080;
     camera.fov_degrees = 60;
-    const publications: unknown[] = [];
-    asset = load_gltf(frozen.url, {
-      worker: createDefaultWebCookWorker({
-        runtimeProfile: "portable-single",
-        maxSourceWindowBytes: 64 * MiB,
-        maxCanonicalInputBytes: 32 * MiB,
-        maxDecodedProductBytes: 128 * MiB,
-        maxSessionSpillBytes: 1024 * MiB,
-        maxTrianglesPerProduct: 131072,
-        maxVerticesPerProduct: 524288,
-        maxDomainsPerProduct: 64,
-      }),
-      runtimeProfile: "portable-single",
-      sessionId: `renderer-cpu-host-${crypto.randomUUID()}`,
-      sessionGeneration: 1,
-      budgets: {
-        maxConcurrentWorkers: 1,
-        maxSourceBytes: 128 * MiB,
-        maxWasmBytes: 512 * MiB,
-        maxOutputBytes: 128 * MiB,
-        maxQueuedEvents: 2048,
-      },
-      initialOutputPageCredits: 128,
-      maxBufferedPages: 128,
-      maxBufferedBytes: 32 * MiB,
-      onProductTaskTrace: (trace) => controller.addEvidence("currentTask", trace),
-    });
-    handles = await renderer.uploadWebCookedMultiProductScene(scene, asset, {
-      fitHeight: 10,
-      fitBase: [0, 0, 0],
-      stream: true,
-      residency: { configuredCapacityBytes: geometryCapacityBytes },
-      onProductPublicationTiming: (timing) => {
-        publications.push(timing);
-        status.textContent = `Published ${timing.shardIndex} Products (not yet settled)`;
-      },
-    });
-    await handles.settled();
-    const catalog = asset.catalog;
-    check(catalog && catalog.primitiveCount === frozen.primitives, "Incomplete authored catalog");
-    const traces = asset.evidence().productTaskTrace;
-    const completed = traces.filter((event) => event.kind === "completed");
-    const covered = new Map<number, number>();
-    const shards = new Map<number, Set<number>>();
-    for (const { task } of completed) {
-      if (task.spatial) {
-        check(
-          task.sceneAssetIndices.length === 1 && task.shardOrdinal !== undefined && task.shardCount,
-          "Missing spatial task identity",
-        );
-        const index = task.sceneAssetIndices[0]!;
-        const set = shards.get(index) ?? new Set<number>();
-        check(!set.has(task.shardOrdinal), "Duplicate authored spatial shard");
-        set.add(task.shardOrdinal);
-        shards.set(index, set);
-        covered.set(index, (covered.get(index) ?? 0) + task.triangles);
-      } else {
-        let triangles = 0;
-        for (const index of task.sceneAssetIndices) {
-          check(!covered.has(index) && catalog.primitives[index], "Duplicate ordinary primitive");
-          const count = catalog.primitives[index]!.triangleCount;
-          covered.set(index, count);
-          triangles += count;
-        }
-        check(triangles === task.triangles, "Ordinary triangle count differs from source");
-      }
-    }
-    for (const { task } of completed.filter((event) => event.task.spatial)) {
-      check(shards.get(task.sceneAssetIndices[0]!)?.size === task.shardCount, "Missing planned shard");
-    }
-    check(
-      covered.size === frozen.primitives &&
-        [...covered.values()].reduce((a, b) => a + b, 0) === frozen.triangles &&
-        catalog.primitives.every((p) => covered.get(p.catalogIndex) === p.triangleCount),
-      "Authored source triangle union incomplete",
-    );
-    check(
-      completed.length === 66 &&
-        handles.current().shardCount === completed.length &&
-        handles.runtime.evidence().active === completed.length,
-      "Not every cooked Product is active",
-    );
+    handles = await loadAuthoredOfflineScene(renderer, scene,
+      (phase) => { status.textContent = phase; }, geometryCapacityBytes);
     controller.addEvidence("publication", {
+      route: "native-offline",
       settledMs: performance.now() - started,
-      products: completed.length,
-      coveredPrimitives: covered.size,
-      triangles: frozen.triangles,
-      instanceCount: handles.current().source.count,
-      timings: publications,
+      products: handles.geometry.packs,
+      coveredPrimitives: handles.geometry.instances,
+      triangles: handles.geometry.sourceTriangles,
+      instanceCount: handles.source.count,
       runtime: handles.runtime.evidence(),
-      producer: asset.evidence(),
+      offline: handles.geometry,
+      initialization: handles.initialization,
     });
     controller.transition("ready");
     controller.transition("warming");

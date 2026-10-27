@@ -393,7 +393,22 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
         await mkdir(dirname(task.output), { recursive: true });
         await writeJson(path, task);
         try {
-          await run(process.execPath, [self, "--texture-task", path], (line) => process.stdout.write(line));
+          let reused = false;
+          if (process.argv.includes("--resume")) {
+            try {
+              const receipt = await json(task.output + ".receipt.json");
+              const bytes = await readFile(join(dirname(task.output), `directory-${receipt.identity}.json`));
+              reused = receipt.encodedHash === hash(await range(input, task.offset, task.length)) &&
+                receipt.identity === hash(bytes) && receipt.directory.quality === task.quality &&
+                receipt.directory.planes[0].mode === (task.virtual ? "virtual" : "resident") &&
+                receipt.cookMode === task.cookMode;
+            } catch (error) {
+              if (error.code !== "ENOENT") throw error;
+            }
+          }
+          if (!reused) {
+            await run(process.execPath, [self, "--texture-task", path], (line) => process.stdout.write(line));
+          }
         } catch (error) {
           textureFailure ??= error;
           return;

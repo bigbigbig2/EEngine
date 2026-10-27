@@ -45,11 +45,13 @@ function formalAssetPlugin() {
   return {
     name: "oengine-formal-local-assets",
     configureServer(server: import("vite").ViteDevServer) {
-      const cookedRoot = resolve(
-        root,
-        "../examples/integrated/dungeon-warkarma-texture-compression/assets/cooked"
-      );
-      server.middlewares.use("/assets/texture-dungeon/cooked", async (request, response) => {
+      const cookedAssets = [
+        { route: "/assets/texture-dungeon/cooked", directory: "../examples/integrated/dungeon-warkarma-texture-compression/assets/cooked" },
+        { route: "/assets/web-authored-large/cooked", directory: "../.local/devtools-stage2/authored-cooked" }
+      ];
+      for (const asset of cookedAssets) {
+      const cookedRoot = resolve(root, asset.directory);
+      server.middlewares.use(asset.route, async (request, response) => {
         try {
           const name = decodeURIComponent((request.url ?? "").split("?")[0]!.slice(1));
           const path = resolve(cookedRoot, name);
@@ -105,6 +107,7 @@ function formalAssetPlugin() {
           else response.writeHead(404).end("Final Dungeon product is not mounted");
         }
       });
+      }
       for (const asset of localAssets)
         server.middlewares.use(asset.route, async (request, response, next) => {
           if (!existsSync(asset.path)) {

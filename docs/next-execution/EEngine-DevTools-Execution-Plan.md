@@ -21,7 +21,7 @@ verifies:
 
 唯一系统设计依据：[System Spec](../next-design/EEngine-DevTools-System-Spec.md)。
 审计基线：`2e7b9f047bff3ff3c5543b2a7ec4a2bc650cc93d`，2026-10-26。
-设计审评与 Stage 0–1 已完成；Stage 2 生产实现已切换，核心验证通过，但三个完整 validation 宿主的 measurement 接线验证仍受前置阻断，阶段验收未全部关闭，详见第 8 节。**Stage 2 已发生 Hard Cutover，Stage 3–6 未开始。**
+设计审评与 Stage 0–1 已完成；Stage 2 生产实现已切换，三个完整 validation 宿主均已实际走通新采集/measurement 路径并通过，Stage 2 已关闭。正式对称成本、全 renderer 画质/性能资格仍属 Stage 6；Stage 3 已进入授权边界。
 本计划不重复所有数据合同；身份、模式、采集状态、Store、Capture 与成本约束以 Spec 为准。
 阶段表同时记录实施顺序与实际关闭边界；后续阶段不能从前置核心通过验证推定完成。
 
@@ -36,8 +36,8 @@ Stage 3–6 是新系统的域能力/UI/分析补全，不允许旧系统为“�
 |---|---|---|---|
 | 0 | 固定基线、调用闭包、切换与成本准备 | 本轮审计结论 | 已完成；真实小场景与 Dungeon 启动/旧采样基线保留 |
 | 1 | 完整但未接生产的 identity/Store/timing/readback/capture 核心 | 0 | 已完成；类型检查、27 项定向检查与真实 GPU oracle 通过 |
-| 2 | 原子切换所有直接生产/消费端，删除旧 profiler/history/Inspector | 1 | 生产实现已切换；核心验证通过，完整宿主 measurement 验证尚未全部闭合，见 §8.1–8.3 |
-| 3 | Geometry/Visibility/Surface/Material/Lighting/VSM/效果工作指标 | 2 | 未开始 |
+| 2 | 原子切换所有直接生产/消费端，删除旧 profiler/history/Inspector | 1 | 已完成；离线 authored 输入、三个完整宿主及新 measurement 接线通过，见 §8.1–8.3 |
+| 3 | Geometry/Visibility/Surface/Material/Lighting/VSM/效果工作指标 | 2 | 当前阶段；按 §9 推进 |
 | 4 | 资源、Geometry/VT streaming、启动 job 诊断闭合 | 2；复用 3 的指标语义 | 未开始 |
 | 5 | 显式 Controls、真实 Debug Views、完整被动 UI | 3、4 | 未开始 |
 | 6 | 完整 Capture/Export/Compare 与实景/生命周期/overhead 验证 | 3、4、5 | 未开始 |
@@ -413,14 +413,10 @@ Controls/experiments/reducers、TraceExport/Compare/UI与整 Renderer overhead �
 - 旧表示测试依赖 regex/旧 phase，已迁真实 metadata；RenderWorld fixture 缺当前 `uploadImages` / `preparePipelines`，只补无纹理 fixture 的最小入口，原 PSO failure、atomic publication、abort/retire 断言保留。
 - `local-light-native` 扩展检查先被旧 fixture 缺显式 kernels 阻住，接入既有 pinned evaluation helper 后暴露原模式覆盖中的 `LocalLightWork target must be the complete aligned lookup segment`。保留两次失败；未改正式光照算法、缩输入或放宽断言。该旧 light-mode counterfactual 的范围/目标段修复属于对应光照验证 owner，**不宣称此 oracle 或光照性能资格已通过**。
 
-活跃完整 validation 宿主也实际尝试了协议启动，原失败保存在 `validation-host-original-failures.json`，修复宿主前置后重跑结果为 `validation-host-protocol-smoke.json`，均位于上述忽略目录：
-
-- `texture-compression-acceptance` 原挂载旧 schema1 包，已改挂载 examples 中现有的同源完整离线包；重跑在采集前仍报 `Complete image publication absent`。保留原完整发布断言，未按 VT 现状擅自放宽，未宣称 authored acceptance 通过。
-- `geometry-scale-acceptance` / `renderer-cpu-host` 显式接入既有 pinned image kernels；CPU measure 迁到真实 `_temporalSeed` owner。两宿主重跑均在 `Published 1 Products (not yet settled)` 超时，尚未进入 measurement，不计完整宿主采集通过。
-- 共用 `captureRendererFrames` 已在完整 Dungeon 的 AO 真实 Renderer 上独立执行并得到两帧 complete capture；上述前置失败与此 API 接线检查分开记录。完整场景发布/settlement 前置仍需对应资产/宿主 owner 排查，不能笼统当作 Stage 6 性能测试延期或声称已修复。
+先前失败只作历史基线保留，不覆盖或改写。按用户要求改为预先 cook 的完整离线输入，cook 得到完整 authored scene（477,591,060B、4,871,612 triangles、1,920 primitives、518 source images/521 cooked products）；浏览器不运行 WebCook。修复离线材质图装配的 cooker/consumer 语义后，三套宿主在当前工作树分别通过：`renderer-cpu-host`、`geometry-scale-acceptance`、`texture-compression-acceptance`。Texture acceptance 保留完整 Dungeon 发布、VT/geometry 收敛、影像覆盖、设备恢复和资源退休断言；冷/热画面相同覆盖，HDR 浮点汇总以绝对/相对容差比较，记录 delta 与 tolerance，不再要求跨帧 GPU 运算的浮点和逐位一致。运行报告在 `.local/validation/2026-10-27T05-33-21-913Z-renderer-cpu-host-b7ad5b88-190a-4c87-ad1e-c3e296325a4e`、`.local/validation/2026-10-27T05-34-40-217Z-geometry-scale-acceptance-ff11c01a-ebbf-45fb-84f2-208e642507f5`、`.local/validation/2026-10-27T05-38-54-293Z-texture-compression-acceptance-d49cd574-356c-4ef5-bf1d-9992d18dad39`；均为当前 dirty tree 的 diagnostic-only validation artifacts，不是性能资格或 claim promotion。
 - 旧 `renderer-submission-count` 中模拟全部 scene owners 的重复 fixture 已退休；同一 pre-submit failure / retry / frame count / identity 语义由实际 Renderer 的 `devtools-cutover` oracle 直接覆盖。保留局部 empty-frame、submit 前后失败、notification 与 admission 合同；未恢复旧 profiler 或增加 fake owner 来维持旧表示测试。
 
-共用采集 API 的真实输入检查不等于每个完整 authored acceptance 均已通过；完整 validation 宿主运行到新 measurement 路径这一验证项仍未闭合。生产 Hard Cutover 与核心生命周期结果独立成立，Stage 2 的本项验证缺口明确保留，不作无条件全验收声明。正式比较、全场景画质与对称成本仍归 Stage 6，不能由以上 smoke 推定。
+**Stage 2 关闭结论**：硬切换、旧 owner 退休、完整离线数据与三个完整 validation 宿主均闭合。`renderer-cpu-host` 的 authored measurement 已产出 CPU host 分布及真实 scope/Store capture；geometry acceptance 覆盖近/远视角、扩缩分辨率、controlled device loss/recovery 和产品/资源 teardown；texture acceptance 覆盖完整 frozen Dungeon、VT+geometry 达到 view-settled、冷/热相同像素覆盖与容差内 HDR、resize、device loss/recovery 和 owner 清零。完成的是 Stage 2 接线/正确性验证，不据此宣称正式 Off/Live/Capture overhead、跨设备资格或性能改善；这些保留至 Stage 6。验证环境的 Vite 偶发无响应根因是后台残留 Vite 仍占 4178，且裸启动无 validation `vite.config.ts` 时 custom asset middleware 未加载；结束冲突进程后使用 `npm run dev` 的配置入口恢复。此前一次 typecheck 还揭示离线 helper 导入遗漏，已补并通过。
 
 ### 8.3 成本与关闭边界
 
@@ -431,7 +427,7 @@ Stage 2 的成本卡为实现上界，**没有同条件 Off/Live/Capture 性能�
 - Store：预协商 live/capture/frame/sample/directory 容量，按需分配；Capture 保留同一 Store handles，逻辑超时冻结不等于物理 GPU 资源可复用。JSON 保守字节上限可拒绝过大的 capture；宿主不得把 frame-slot 上限当作任意 sample/JSON 组合都可成立的承诺。
 - 本轮 actual Renderer oracle 验证 settled Off 的 profiler category GPU bytes 为0。该值只表示 DevTools 专属已知 allocations 被释放，不是物理 VRAM 为0，也不涵盖未登记资源。
 
-Hard Cutover 已生效：`Old system OFF / New system authoritative`。生产实现已切换不等于完整宿主验证已通过；上述 measurement 前置阻断使 Stage 2 仍保留验收缺口。Stage 3 未启动，Stage 4–6 的资源完整 coverage、域工作指标、controls/UI/trace/compare 与正式组合/overhead 资格没有提前完成。
+Hard Cutover 已生效：`Old system OFF / New system authoritative`。Stage 2 的完整宿主测量/接线验收已通过。Stage 3 仅按下一节启动域工作指标；Stage 4–6 的资源完整 coverage、controls/UI/trace/compare 与正式组合/overhead 资格没有提前完成。
 
 ## 9. Stage 3 — 工作量与解释能力
 

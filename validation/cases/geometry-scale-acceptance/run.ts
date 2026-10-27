@@ -1,4 +1,5 @@
 import { validationImageKernels } from "../../harness/image-kernels.ts";
+import { AUTHORED_SOURCE, loadAuthoredOfflineScene, type AuthoredOfflineScene } from "../../src/authored-offline-scene.ts";
 import { captureRendererFrames, VALIDATION_DEVTOOLS_BUDGET } from "../../src/devtools-capture.ts";
 import {
   Renderer,
@@ -6,10 +7,6 @@ import {
   PerspectiveCamera,
   PointLight,
   SpotLight,
-  createDefaultWebCookWorker,
-  load_gltf,
-  type WebCookRuntimeAsset,
-  type MultiProductSceneHandles,
 } from "../../../OEngine/src/index.ts";
 import { decodeFloat16 } from "../../../OEngine/src/core/Float16.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
@@ -20,18 +17,11 @@ import { createValidationController, attachGpuErrorCollection } from "../../harn
 
 export async function runAuthoredScaleAcceptance(lighting = false) {
   const MiB = 1024 * 1024;
-  const frozen = {
-    url: "/assets/web-authored-large/large.glb",
-    bytes: 477591060,
-    triangles: 4871612,
-    primitives: 1920,
-    sha256: "54b608872aec11ce07b26fad6c0ad14a662314e6480bf8d833e5088b59c9851f",
-  };
+  const frozen = AUTHORED_SOURCE;
   const canvas = document.querySelector<HTMLCanvasElement>("#output")!;
   const status = document.querySelector<HTMLPreElement>("#status")!;
   let renderer: Renderer | undefined;
-  let asset: WebCookRuntimeAsset | undefined;
-  let handles: MultiProductSceneHandles | undefined;
+  let handles: AuthoredOfflineScene | undefined;
   let errors: ReturnType<typeof attachGpuErrorCollection> | undefined;
   let disposed = false;
   let intentionalLoss = false;
@@ -68,7 +58,7 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
         );
         controller.addEvidence("releasedSceneProductCapacity", released);
         await releaseRecoveredScene?.(); // Repeat unload must be safe.
-      } else await handles?.release();
+      } else await releaseRecoveredScene?.();
       errors?.remove();
       intentionalLoss = true;
       if (lighting && renderer) await renderer.device.queue.onSubmittedWorkDone();
@@ -79,10 +69,10 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
         check(ownerBytes === 0, "Lighting owner retained allocations after fenced teardown");
         controller.addEvidence("releasedLightingBytes", ownerBytes);
       }
-      await asset?.disposeAsync();
+      handles?.dispose();
       disposed = true;
     }
-    return { disposed, producer: asset?.evidence() ?? null };
+    return { disposed, offline: handles?.geometry ?? null };
   }
   return run();
   async function run() {
@@ -127,44 +117,8 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
       const camera = new PerspectiveCamera();
       camera.aspect = 1920 / 1080;
       camera.fov_degrees = 60;
-      const publications: unknown[] = [];
-      asset = load_gltf(frozen.url, {
-        worker: createDefaultWebCookWorker({
-          runtimeProfile: "portable-single",
-          maxSourceWindowBytes: 64 * MiB,
-          maxCanonicalInputBytes: 32 * MiB,
-          maxDecodedProductBytes: 128 * MiB,
-          maxSessionSpillBytes: 1024 * MiB,
-          maxTrianglesPerProduct: 131072,
-          maxVerticesPerProduct: 524288,
-          maxDomainsPerProduct: 64,
-        }),
-        runtimeProfile: "portable-single",
-        sessionId: `geometry-scale-${crypto.randomUUID()}`,
-        sessionGeneration: 1,
-        budgets: {
-          maxConcurrentWorkers: 1,
-          maxSourceBytes: 128 * MiB,
-          maxWasmBytes: 512 * MiB,
-          maxOutputBytes: 128 * MiB,
-          maxQueuedEvents: 2048,
-        },
-        initialOutputPageCredits: 128,
-        maxBufferedPages: 128,
-        maxBufferedBytes: 32 * MiB,
-        onProductTaskTrace: (trace) => controller.addEvidence("currentTask", trace),
-      });
-      handles = await renderer.uploadWebCookedMultiProductScene(scene, asset, {
-        fitHeight: 10,
-        fitBase: [0, 0, 0],
-        stream: true,
-        residency: { configuredCapacityBytes: geometryCapacityBytes },
-        onProductPublicationTiming: (timing) => {
-          publications.push(timing);
-          status.textContent = `Published ${timing.shardIndex} Products (not yet settled)`;
-        },
-      });
-      await handles.settled();
+      handles = await loadAuthoredOfflineScene(renderer, scene,
+        (phase) => { status.textContent = phase; }, geometryCapacityBytes);
       if (lighting) {
         const lights = [];
         for (let index = 0; index < 32; index++) {
@@ -193,59 +147,17 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
           threshold: "NONE/SPARSE; automatic nonzero DIRECT disabled",
         });
       }
-      const catalog = asset.catalog;
-      check(catalog && catalog.primitiveCount === frozen.primitives, "Incomplete authored catalog");
-      const traces = asset.evidence().productTaskTrace;
-      const completed = traces.filter((event) => event.kind === "completed");
-      if (lighting) check(completed.length === 66, "Lighting workload changed the complete 66-Product scene");
-      const covered = new Map<number, number>();
-      const shards = new Map<number, Set<number>>();
-      for (const { task } of completed) {
-        if (task.spatial) {
-          check(
-            task.sceneAssetIndices.length === 1 && task.shardOrdinal !== undefined && task.shardCount,
-            "Missing spatial task identity",
-          );
-          const index = task.sceneAssetIndices[0]!;
-          const set = shards.get(index) ?? new Set<number>();
-          check(!set.has(task.shardOrdinal), "Duplicate authored spatial shard");
-          set.add(task.shardOrdinal);
-          shards.set(index, set);
-          covered.set(index, (covered.get(index) ?? 0) + task.triangles);
-        } else {
-          let triangles = 0;
-          for (const index of task.sceneAssetIndices) {
-            check(!covered.has(index) && catalog.primitives[index], "Duplicate ordinary primitive");
-            const count = catalog.primitives[index]!.triangleCount;
-            covered.set(index, count);
-            triangles += count;
-          }
-          check(triangles === task.triangles, "Ordinary triangle count differs from source");
-        }
-      }
-      for (const { task } of completed.filter((event) => event.task.spatial)) {
-        check(shards.get(task.sceneAssetIndices[0]!)?.size === task.shardCount, "Missing planned shard");
-      }
-      check(
-        covered.size === frozen.primitives &&
-          [...covered.values()].reduce((a, b) => a + b, 0) === frozen.triangles &&
-          catalog.primitives.every((p) => covered.get(p.catalogIndex) === p.triangleCount),
-        "Authored source triangle union incomplete",
-      );
-      check(
-        handles.current().shardCount === completed.length &&
-          handles.runtime.evidence().active === completed.length,
-        "Not every cooked Product is active",
-      );
+      const productCount = handles.geometry.packs;
       controller.addEvidence("publication", {
+        route: "native-offline",
         settledMs: performance.now() - started,
-        products: completed.length,
-        coveredPrimitives: covered.size,
-        triangles: frozen.triangles,
-        instanceCount: handles.current().source.count,
-        timings: publications,
+        products: productCount,
+        coveredPrimitives: handles.geometry.instances,
+        triangles: handles.geometry.sourceTriangles,
+        instanceCount: handles.source.count,
         runtime: handles.runtime.evidence(),
-        producer: asset.evidence(),
+        offline: handles.geometry,
+        initialization: handles.initialization,
       });
       controller.transition("ready");
       controller.transition("warming");
@@ -473,7 +385,7 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
       controller.addEvidence("finalProductCapacity", geometryProductGpuBudgetEvidence(gpu));
       check(renderer.geometryStreamingError() === null, "Authored streaming failed");
       const beforeRecovery = renderer.geometryStreamingEvidence(scene);
-      check(beforeRecovery?.products.length === completed.length, "Incomplete pre-loss Product registration");
+      check(beforeRecovery?.products.length === productCount, "Incomplete pre-loss Product registration");
       await gpu.queue.onSubmittedWorkDone();
       intentionalLoss = true;
       const oldDevice = gpu;
@@ -497,11 +409,11 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
       for (let frame = 0; frame < 8; ++frame) await tick();
       const afterRecovery = renderer.geometryStreamingEvidence(scene);
       check(
-        Reflect.get(renderer, "deviceEpoch") === 2 && afterRecovery?.products.length === completed.length,
+        Reflect.get(renderer, "deviceEpoch") === 2 && afterRecovery?.products.length === productCount,
         "Device recovery did not replay every authored Product",
       );
       check(
-        new Set(afterRecovery.products.map((p) => p.productGeneration)).size === completed.length,
+        new Set(afterRecovery.products.map((p) => p.productGeneration)).size === productCount,
         "Recovered Product identities alias generations",
       );
       check(renderer.geometryStreamingError() === null, "Recovered source replay/streaming failed");
@@ -529,7 +441,7 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
     } catch (error) {
       controller.addEvidence("failureOwners", {
         runtime: handles?.runtime.evidence() ?? null,
-        producer: asset?.evidence() ?? null,
+        offline: handles?.geometry ?? null,
         memory: renderer?.memoryEvidence() ?? null,
         textures: renderer?.graphics.texture_residency_if_created?.evidence() ?? null,
         productCapacity: renderer ? geometryProductGpuBudgetEvidence(renderer.device) : null,

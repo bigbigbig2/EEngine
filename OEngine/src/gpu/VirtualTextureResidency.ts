@@ -44,6 +44,7 @@ interface Source {
   retirement: Promise<void> | null;
 }
 interface Batch {
+  readonly view: number;
   readonly controller: AbortController;
   readonly pages: Page[];
   leases: readonly ImageTextureLease[] | null;
@@ -435,6 +436,14 @@ export class VirtualTextureResidency {
     if (key !== this.viewKey) {
       this.viewKey = key;
       this.view++;
+      for (const batch of this.batches) {
+        for (const page of batch.pages) {
+          this.discard(page);
+        }
+      }
+      this.primaryDemand.clear();
+      this.queryDemand.clear();
+      this.reconcileDemand();
       this.limited = false;
     }
     this.encoded = command;
@@ -746,7 +755,11 @@ export class VirtualTextureResidency {
       if (!refs.has(page)) {
         page.refs = 0;
         this.desired.delete(page);
-        this.discard(page);
+        // Intel's queued loads may be abandoned, but dispatched Loading work
+        // completes into residency. Subpixel feedback must not restart its IO.
+        if (!page.pending) {
+          this.discard(page);
+        }
       }
     }
     for (const [page, count] of refs) {
@@ -758,6 +771,16 @@ export class VirtualTextureResidency {
     const capacity = new Map<Pool, number>();
     for (const pool of this.pools.values()) {
       capacity.set(pool, pool.generations.length - pool.pinned);
+    }
+    // At most four dispatched batches retain their existing physical admission
+    // until publication. Include them in the same pool quota as current demand.
+    for (const batch of this.batches) {
+      for (const page of batch.pages) {
+        if (batch.view === this.view && page.pending === batch && page.source.live) {
+          this.admitted.add(page);
+          capacity.set(page.pool, capacity.get(page.pool)! - 1);
+        }
+      }
     }
     const priority = [...this.desired]
       .filter((page) => !page.pinned)
@@ -873,7 +896,7 @@ export class VirtualTextureResidency {
     while (this.batches.size < 4 && pending.length) {
       const first = pending.shift()!;
       const pages = [first];
-      const batch: Batch = { controller: new AbortController(), pages, leases: null, remaining: 1 };
+      const batch: Batch = { view: this.view, controller: new AbortController(), pages, leases: null, remaining: 1 };
       this.batches.add(batch);
       first.pending = batch;
       void first.source.source.readPage(first.plan, batch.controller.signal)

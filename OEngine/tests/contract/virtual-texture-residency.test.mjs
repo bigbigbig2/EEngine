@@ -6,6 +6,7 @@ import { ImageTexturePages } from "../../.test-dist/assets/ImageTexturePages.js"
 import { VirtualTextureResidency } from "../../.test-dist/gpu/VirtualTextureResidency.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 globalThis.GPUBufferUsage ??= { COPY_SRC: 1, COPY_DST: 2, STORAGE: 4, MAP_READ: 8, INDIRECT: 16 };
+globalThis.GPUMapMode ??= { READ: 1, WRITE: 2 };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 function deferred() {
   let resolve;
@@ -246,4 +247,59 @@ test("new image VT NPOT parent closure and failed encoder return free slots", as
     assert.equal(pool.free.length, before);
     assert.equal(vt.mappingGeneration(), 1);
   } finally { vt.destroy(); await tick(); }
+});
+
+test("dispatched image loads survive transient feedback and cancel on a new view", async () => {
+  const cold = await source(2048, 2048);
+  const f = fixture(cold);
+  const vt = new VirtualTextureResidency(f.graphics, f.transcoder);
+  const requests = [];
+  try {
+    const boot = f.command();
+    vt.stage(cold, boot);
+    await vt.bootstrap(cold, boot, f.batch);
+    boot.finish(); boot.complete();
+    const read = cold.readPage.bind(cold);
+    cold.readPage = (plan, signal) => {
+      const gate = deferred();
+      requests.push({ gate, signal });
+      return gate.promise.then(() => read(plan, signal));
+    };
+    const pages = vt.snapshot.filter((page) => page && !page.pinned &&
+      page.parents.every((id) => vt.snapshot[id].pinned));
+    assert.ok(pages.length >= 1);
+    const observe = (wanted, frame) => vt.observe({ frame, view: 0,
+      snapshot: vt.snapshot, wanted: wanted.map((page) => page.id), used: [] });
+    observe([pages[0]], 1);
+    await tick();
+    assert.equal(requests.length, 1);
+    observe([], 2);
+    assert.equal(requests[0].signal.aborted, false);
+    assert.ok(vt.admitted.has(pages[0]), "in-flight physical reservation stays in the pool quota");
+    requests[0].gate.resolve();
+    await tick();
+    const upload = f.command();
+    vt.prepareFrame(upload, 3, "");
+    vt.encodeUploads(upload);
+    upload.finish(); upload.complete();
+    assert.notEqual(pages[0].slot, 0xffffffff, "completed IO becomes reusable residency");
+    const next = vt.snapshot.find((page) => page && !page.pinned && page.slot === 0xffffffff &&
+      page.parents.every((id) => vt.snapshot[id].slot !== 0xffffffff));
+    assert.ok(next);
+    observe([next], 4);
+    await tick();
+    assert.equal(requests.length, 2);
+    const moved = f.command();
+    vt.prepareFrame(moved, 5, "new-view");
+    assert.equal(requests[1].signal.aborted, true);
+    moved.abort();
+    requests[1].gate.resolve();
+    await tick();
+    assert.equal(vt.batches.size, 0);
+  } finally {
+    requests.forEach(({ gate }) => gate.resolve());
+    vt.destroy();
+    await tick();
+    assert.ok(cold.leases.every((lease) => lease.closed));
+  }
 });

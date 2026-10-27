@@ -1,4 +1,4 @@
-import { mkdir, writeFile, rename } from "node:fs/promises";
+import { mkdir, writeFile, link, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { contentHash, stableJson } from "./search.mjs";
@@ -48,7 +48,18 @@ export class ImageSearchCache {
     await mkdir(this.directory, { recursive: true });
     const temporary = path + "." + randomUUID() + ".tmp";
     await writeFile(temporary, data, { flag: "wx" });
-    await rename(temporary, path);
+    try {
+      // Parallel cooks may finish the same content key. Publish once without
+      // replacing a file another process can currently have open on Windows.
+      try {
+        await link(temporary, path);
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        await this.read(key);
+      }
+    } finally {
+      await unlink(temporary);
+    }
   }
 
   path(key) {

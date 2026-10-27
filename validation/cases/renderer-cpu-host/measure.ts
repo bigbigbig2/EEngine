@@ -1,3 +1,4 @@
+import type { AuthoredOfflineScene } from "../../src/authored-offline-scene.ts";
 import {
   prepareRendererProfile,
   readDevToolsFrames,
@@ -7,7 +8,6 @@ import type {
   Renderer,
   Scene,
   PerspectiveCamera,
-  MultiProductSceneHandles
 } from "../../../OEngine/src/index.ts";
 import {
   FrameGraph,
@@ -51,7 +51,7 @@ export async function runCpuHostMeasurement(
   renderer: Renderer,
   camera: PerspectiveCamera,
   scene: Scene,
-  handles: MultiProductSceneHandles,
+  handles: Pick<AuthoredOfflineScene, "runtime" | "streaming">,
   controller: ReturnType<typeof createValidationController>
 ) {
   const timing = createCpuAttribution();
@@ -180,7 +180,7 @@ export async function runCpuHostMeasurement(
       );
       wrap(owner, `pass${key}`, methods);
     }
-    wrap(privateOwner("_vsmGeneration"), "vsm", ["begin"]);
+    wrap(privateOwner("_vsmGeneration"), "vsm", ["prepare", "commit", "abort"]);
     wrap(GPUDevice.prototype, "webgpu", [
       "createCommandEncoder",
       "createBindGroup",

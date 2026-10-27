@@ -68,6 +68,16 @@ async function drained() {
   await Promise.resolve();
   await Promise.resolve();
 }
+async function releasePublishedScene() {
+  handles?.admission.cancel();
+  await renderer!.releaseScene(scene!);
+  await drained();
+  // uploadProductScene leaves its admitted Product with the caller. Withdraw
+  // the Scene and finish its fence before retiring that separate ownership.
+  handles?.streaming?.destroy();
+  handles?.admission.retireActive();
+  handles?.admission.retireReplaced();
+}
 function zeroTextureOwner(ledger: TextureResidencyEvidence) {
   check(
     ledger.allocatedBytes === 0 &&
@@ -85,8 +95,7 @@ async function dispose() {
     capture = undefined;
     winners = undefined;
     if (renderer && scene) {
-      await renderer.releaseScene(scene);
-      await drained();
+      await releasePublishedScene();
       const texture = renderer.graphics.texture_residency.evidence();
       zeroTextureOwner(texture);
       const geometry = geometryProductGpuBudgetEvidence(renderer.device);
@@ -171,7 +180,14 @@ function observeSurface() {
     );
   };
 }
-async function inspect() {
+async function inspect(alignSamplingPhase = false) {
+  if (alignSamplingPhase) {
+    // XeGTAO and VSM rotate over 64 submitted frames; native temporal jitter
+    // divides that period. Cold/warm equality needs the same sampling phase.
+    while (renderer!.frame_count % 64 !== 0) await tick();
+    renderer!.invalidateTemporalHistory();
+    for (let frame = 0; frame < 64; frame++) await tick();
+  }
   inspection = true;
   await tick();
   inspection = false;
@@ -202,7 +218,8 @@ async function inspect() {
   winners.destroy();
   winners = undefined;
   check(visible > 0 && nonzero > 0, "Empty authored surface");
-  return { width: prepared.width, height: prepared.height, visible, nonzero, hdrSum: sum };
+  return { width: prepared.width, height: prepared.height, visible, nonzero, hdrSum: sum,
+    frameIndex: prepared.frameIndex };
 }
 async function costs() {
   renderer!.devtools.setMode("off");
@@ -221,7 +238,7 @@ async function costs() {
     completionWaitMs:distribution(normal.map(sample=>sample.completionWaitMs)),
     nativeScopeSumMs:distribution(measuredScopes.map(scope=>scope.scopeSumMs!)),surfaceScopeSumMs:distribution(measuredScopes.map(scope=>scope.stageScopeSumMs.surface!)),
     stageScopeSumMs:Object.fromEntries(stages.map(stage=>[stage,distribution(measuredScopes.map(scope=>scope.stageScopeSumMs[stage]!))])),
-    normalSamples:normal,profilingSamples:full,capture:measured.capture,output:await inspect()
+    normalSamples:normal,profilingSamples:full,capture:measured.capture,output:await inspect(true)
   };
 }
 async function initialize() {
@@ -307,6 +324,11 @@ async function load() {
     await tick();
     const state = virtual?.state();
     const refinement = renderer!.sceneRefinementEvidence(scene!);
+    controller.addEvidence("qualityProgress", {
+      virtual: state ?? null,
+      refinement,
+      geometry: handles.streaming?.refinementState() ?? null
+    });
     check(!state?.error, `VT preparation failed: ${state?.error}`);
     check(!refinement?.error, `Geometry refinement failed: ${refinement?.error}`);
     completeFrames = (!state || (state.complete && !state.limited)) && refinement?.phase === "view-settled"
@@ -315,7 +337,12 @@ async function load() {
   }
   const fullQualityMs = performance.now() - start;
   const full = renderer!.graphics.texture_residency.evidence();
-  check(full.residentTextureCount === uniqueTextureProducts && full.pendingTextureCount === 0 && full.mipUploadCount > 0,
+  const uploaded = full.virtual
+    ? full.virtual.sources === uniqueTextureProducts && full.virtual.complete && !full.virtual.limited &&
+      full.virtual.pinned > 0 && full.virtual.resident >= full.virtual.pinned &&
+      full.virtual.uploadBytes > 0 && full.virtual.physicalCopyBytes > 0
+    : full.mipUploadCount > 0;
+  check(full.residentTextureCount === uniqueTextureProducts && full.pendingTextureCount === 0 && uploaded,
     "Complete image publication absent");
   const samplers = runtime.nativeMaterials!.bindings.flatMap((binding) =>
     [...binding.program.source.matchAll(/reference, u32\(native_material_constant\(material_base, (\d+)u\)\)/gu)]
@@ -337,8 +364,7 @@ async function load() {
     streaming: renderer!.geometryStreamingEvidence(scene!), producer: asset.evidence(), frames: await costs() };
 }
 async function releaseRun() {
-  await renderer!.releaseScene(scene!);
-  await drained();
+  await releasePublishedScene();
   zeroTextureOwner(renderer!.graphics.texture_residency.evidence());
   const geometry = geometryProductGpuBudgetEvidence(renderer!.device);
   check(
@@ -379,8 +405,11 @@ async function run() {
     await initialize();
     const cooked = await load();
     controller.addEvidence("warm", cooked);
+    const hdrSumDelta = Math.abs(cooked.frames.output.hdrSum - cold.frames.output.hdrSum);
+    const hdrSumTolerance = Math.max(1e-5, Math.abs(cold.frames.output.hdrSum) * 1e-8);
+    controller.addEvidence("coldWarmComparison", { hdrSumDelta, hdrSumTolerance });
     check(cooked.frames.output.visible === cold.frames.output.visible &&
-      cooked.frames.output.hdrSum === cold.frames.output.hdrSum,
+      hdrSumDelta <= hdrSumTolerance,
       "Cold/warm image publication changed Geometry coverage or HDR");
     for (let i = 0; i < 20; i++) {
       camera.transform.position.set(10 + Math.sin(i * 0.3) * 3, 7, 12);

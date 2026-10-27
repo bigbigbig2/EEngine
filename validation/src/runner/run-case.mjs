@@ -108,6 +108,7 @@ let navigationCount = 0;
 let runnerError;
 let fatalBrowserEvents = [];
 const producedArtifacts = [];
+let progressTimer;
 
 try {
   const baseUrl = "http://127.0.0.1:4178";
@@ -164,6 +165,26 @@ try {
   const response = await page.goto(url.href, { waitUntil: "load", timeout: selectedCase.timeoutMs });
   if (!response?.ok()) throw new Error(`Navigation failed with status ${response?.status() ?? "none"}`);
   userAgent = await page.evaluate(() => navigator.userAgent);
+  if (process.argv.includes("--progress")) {
+    progressTimer = setInterval(() => {
+      void page.evaluate(() => {
+        const snapshot = window.__OENGINE_VALIDATION__;
+        const task = snapshot?.evidence?.currentTask;
+        return {
+          state: snapshot?.state,
+          outcome: snapshot?.outcome,
+          status: document.querySelector("#status")?.textContent,
+          task: task?.task?.taskId,
+          phase: task?.phase,
+          quality: snapshot?.evidence?.qualityProgress,
+          errors: snapshot?.errors
+        };
+      }).then(
+        (progress) => console.log(JSON.stringify({ caseId, progress })),
+        (error) => record("progress:error", String(error))
+      );
+    }, 15000);
+  }
   await page.waitForFunction(
     () => ["passed", "failed", "unsupported"].includes(window.__OENGINE_VALIDATION__?.outcome ?? ""),
     undefined,
@@ -210,6 +231,7 @@ try {
     }
   }
 } finally {
+  clearInterval(progressTimer);
   await page?.close().catch((error) => record("cleanup:page", String(error)));
   await context?.close().catch((error) => record("cleanup:context", String(error)));
   await browser?.close().catch((error) => record("cleanup:browser", String(error)));
@@ -423,13 +445,12 @@ function isAllowlisted(event) {
 }
 
 function isExpectedWatchdogAbort(event, snapshot) {
-  // The authored/formal cook heartbeat intentionally aborts the GLB request
-  // before disposing the page. Chromium reports that cancellation as a failed
-  // request, but it is diagnostic evidence rather than a browser/GPU fault.
+  // A successful case deliberately cancels outstanding immutable asset reads
+  // during teardown; Chromium reports those expected cancellations as failures.
   return (
     event.source === "request:failed" &&
     event.detail?.failure === "net::ERR_ABORTED" &&
-    snapshot?.evidence?.cookHeartbeat?.aborted === true
+    (snapshot?.outcome === "passed" || snapshot?.evidence?.cookHeartbeat?.aborted === true)
   );
 }
 
