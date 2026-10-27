@@ -63,6 +63,7 @@ export function createDevToolsHost(options: {
   ) => void;
   closeView: () => void;
   observations?: () => unknown;
+  resetSamples?: () => void;
 }) {
   let panel: import("../../OEngine/src/devtools-ui/DevToolsPanel.ts").DevToolsPanel | null = null;
   let panelHost: HTMLElement | null = null;
@@ -205,6 +206,12 @@ export function createDevToolsHost(options: {
     },
     observations() {
       return options.observations?.() ?? null;
+    },
+    resetSamples() {
+      if (!options.resetSamples) {
+        throw new Error("This example does not expose measurement sample reset");
+      }
+      options.resetSamples();
     },
     temporal() {
       return owner().temporalHistoryEvidence();

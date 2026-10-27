@@ -83,3 +83,29 @@ receipt 和完整 search report 后复制不可变依赖，最后原子替换 `s
 
 模型来源与历史许可记录见 `assets/SOURCE.md` 和 `assets/LICENSE.txt`。
 本示例与原例一样不构成整套 renderer 的画质或性能验收。
+
+## DevTools 实景与成本复现
+
+先启动上述Vite宿主，再从仓库根目录串行运行（不要与其他GPU任务并行）：
+
+```powershell
+node validation/labs/devtools-integration/run.mjs --scene dungeon --frames 64 --out .local/validation/devtools-dungeon-integration
+node validation/labs/devtools-integration/cost.mjs --scene dungeon --frames 128 --rounds 4 --out .local/validation/devtools-dungeon-cost
+```
+
+`cost.mjs`固定1920×1080和默认相机/效果，四模式各有120帧warmup，四轮交错。
+保存原始同步draw CPU和submitted interval样本、P50/P95/P99、条件和传感器；
+`accepted`只表示实验执行/错误/释放/源码新鲜度检查通过，具体配对仍以`pairs.valid/reasons`为准，
+不是低开销、整帧GPU时间、画质或跨设备资格。完整状态以DevTools执行计划第9节为准。
+
+本地大型资源按既有规则不入Git。只有`scene.materials.json`存在不代表包完整。
+若已有**完整且与目标场景身份一致**的发布源，先检查其`source`、geometry hash和framing，
+再用现有publisher完整校验hash/receipt/payload并原子发布；不要逐个复制清单或拼旧目录：
+
+```powershell
+node OEngine/tools/extreme-web-asset/scene-package.mjs <完整组合发布源目录> examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked
+```
+
+2026-10-28本机曾从`.local/models/dungeon-playground-cooked/composed`恢复829个对象的完整闭包；
+这个缓存路径不是其他机器的必需依赖。无完整发布源时应按上面的`cook:dungeon`生成全包，
+不能用占位资源、smoke模型或放宽加载校验替代。fixed High仍未取得完整质量选优资格。

@@ -33,6 +33,9 @@ verifies:
     - OEngine/tests/unit/devtools-offline.test.mjs
     - OEngine/src/debug/RenderDebugView.ts
     - examples/shared/devtools-host.ts
+    - examples/integrated/bistro-texture-compression/main.ts
+    - examples/integrated/dungeon-warkarma-texture-compression/main.ts
+    - examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked/scene.materials.json
     - validation
 ---
 
@@ -45,6 +48,7 @@ verifies:
 - Stage A（审计、核心闭包、Hard Cutover）已完成。`DevToolsRuntime -> FrameStore` 已是唯一诊断 writer；Renderer、FrameCoordinator、FrameGraph、native scope、GPU timing/readback、queue issued serial、ResourceAccounting 和 device-loss 入口已经接通。
 - Stage B已闭合：B1/B2提交`b867b707`，B3补齐后提交`bb5f4792`。C先按用户追加授权完成，随后本轮复核返工并补齐B3，不把先前C完成追认为当时B3已完成。
 - Stage C owner-local闭环已完成；复核修复Capture自动超时任务排空缺口（`0fc73aab`）。Stage D独立UI/controls/debug views已提交`af424f68`。Stage E已完成离线消费者和本机复杂场景闭环，停在DevTools模块边界；正式whole-renderer成本/画质资格仍未授予，不能把本轮观察提升为性能结论。
+- 2026-10-28用户追加授权继续资格与覆盖补全：Q1完整Dungeon及两场景交错成本实验已闭合，Q2–Q4按第9节串行推进；A–E功能完成不等于这些资格全部完成。
 - 不恢复旧 profiler、Inspector、旧 history 或永久 adapter；不新建第二 Store、第二 readback ring、第二 feedback ring 或测试专用 production path。
 - 阶段内可暂时断链；阶段边界只允许一套 production ownership。每个大阶段结束后集中验证，未运行的实景、GPU、成本和性能项明确归属后续阶段。
 
@@ -363,6 +367,50 @@ Off reservedTypedArrayBytes=0，账本无GPUFrameTimingRing/DevTools独占资源
 - 不吞异常、不补零、不放宽容差、不缩场景、不恢复 retired owner、不混接新旧 ABI、不增加测试专用 production fallback。
 - 新增 reducer/counter/control 先记录 Cost Card（bytes、ALU、samples、dispatch、atomics/barriers、readback/map、working set、ideal/expected/worst）；为省工作引入的优化另行测量 0/50/100% 采样收益与 break-even。
 
-## 9. 当前下一步
+## 9. 追加授权：资格与覆盖逐步补全（2026-10-28）
 
-DevTools A–E功能和上述本机集成已闭合，停在模块边界；不自动启动Local Specular或全Renderer优化。后续若授权做工具成本资格，先修复/提供完整Dungeon输入包，并固定实际device/driver、camera、residency/thermal条件，再复用本轮host/artifact做多轮对照；先定位已观察到的可见UI与离线materialization成本，不盲目加cache/第二Store。若用户启动下一效果模块，依据届时源码重新设计该模块，仍保留本节所有未授予的资格与原失败。
+用户已授权继续完善正式成本、Dungeon、导出/原生保存、长时间/画质组合和有价值的细粒度指标。A–E功能状态不回滚，也不虚构Stage F或自动启动其他渲染模块；当前先闭合完整输入与可复现配对成本实验，再串行推进后续单元。所有资格按实际结果分别授予，不用单机功能成功替代全部完成。
+
+| 顺序 | 功能闭环与退出边界 | 当前状态 |
+| --- | --- | --- |
+| Q1 完整输入与配对成本 | 完整Dungeon发布闭包→实景Capture/Compare/释放；Bistro/Dungeon同目标帧数、四轮交错四模式，保留原样本/无效原因；条件满足的本机差值才可显示 | 实验闭环完成；不是正式性能资格，结果见下文 |
+| Q2 导出和成本归因 | 原生Save成功/取消/失败、同一artifact的流式file与Blob对照、冷/热Compare和UI归因；记录支持的进程/JS内存范围和未测总峰值 | 未开始；不与Q1 timing窗口混用GC/allocation观察器 |
+| Q3 持续运行与画质组合 | 真实hello-hdr、明确近景相机/材质/MASK/VSM/mip、效果组合、持续运行与恢复，保留截图/错误/资源上界；其他设备独立执行相同输入 | 未开始；跨设备需要可用的其他实际硬件，不以软件adapter代替 |
+| Q4 有价值的生产者补证 | 依据前述具体异常选择最少新增指标，逐个完成producer/reset/容量/identity/readback/Store/UI/Capture；没有问题与必要成本依据不加计数 | 未开始；不是承诺把所有后置指标都实现 |
+
+**Q1实施边界**：只改验证lab、既有demo观测reset接口与必要资产发布/文档；不改Renderer/shader/队列。新统计helper为本地glue，复用现有Chrome/Playwright launcher、publisher和原demo bounded CPU/interval采样，不新建benchmark框架或第二诊断history。32条auxiliary目录drop按原容量暴露，不为得到好看结果扩容。先完成工具，再集中运行统计回归、两个宿主类型检查、完整实景与串行多轮；失败分类定位，不恢复旧路径。
+
+### Q1输入修复与原失败
+
+原始Dungeon的404仍保留在第7节。进一步核实：组合清单的25份纹理目录全部缺失，不能把只有geometry文件当完整包。本地`.local/models/dungeon-playground-cooked/composed`经现有`scenePackageFiles`完整hash/receipt/payload检查，源场景hash `30ac593f992901bea095adf76d8ef11ee724415ed562a20c5883ecd48442c306`、geometry hash `c702d3efeeee916f2d5d78088b1599d9c30d61c61de392ca6a7537731ad7a1de`、triangles86875、842 primitives、33 materials、framing/playground均与原目标一致。使用既有`publishScenePackage`先发布不可变依赖、最后替换清单；没有重编码纹理、占位资源、缩场景或关闭效果。新包829个对象、15,352,306B；仍是原fixed High且qualityEvaluated=false，不提升纹理质量资格。原清单备份`.local/validation/devtools-qualification/dungeon-original-manifest.json`。
+
+初次修复后实景`run.mjs --scene dungeon --frames 64`已通过且view-settled；随后在最终源码下重跑通过，结果见下节。发布产物仍按既有政策本地使用，清单入Git不代表忽略的大型依赖已经远程分发。
+
+成本实验首次256帧Capture被`checkCaptureByteReservation`正确拒绝：默认512 spans/frame与48 metrics/frame的JSON最坏预留超过当前budgetBytes387,631,232；原失败`.local/validation/devtools-qualification/dungeon-cost/report.json`。不放宽生产容量，改为四模式共同使用128帧目标窗口、120帧warmup、四轮Williams交错顺序；实际超出目标的帧数/CPU样本/interval全部保存，不宣称边界恰好128帧。样本环600满或缺失使窗口无效。Capture终态/导出及冷查询不放进计时窗口；Capture中的实际recording/terminal转换仍按真实帧区间声明，不将其冒称恒定稳态GPU成本。
+
+### Q1集中结果与不能提升的结论
+
+- 新增`validation/labs/devtools-integration/cost.mjs`及小型统计helper；回归放`tools/tests/devtools-cost-statistics.test.mjs`，由既有tooling-suites自动发现。3/3检查覆盖交错表位置/有向carryover、nearest-rank空/坏样本、未知sensor/条件变化/热漂移拒绝delta。两个demo独立TypeScript检查通过；Engine源码未改，`verifyTestBuild`确认既有source SHA256 `41e4e536647123226a51ce651c9a1f413b530473d1a00dfa22b70dd334d705b0`仍新鲜，不重跑未受影响shader/ABI。docs-verify为0 findings、87既有历史warnings。
+- 最终Dungeon全链路`.local/validation/devtools-qualification/dungeon-final/`：1920×1080/DPR1、完整86,875源triangles、842 primitives、33 materials、默认VSM/native temporal/HZB和原效果；实际view-settled，A64帧/B32帧均finalized，A每帧69个native GPU scopes、6,592条timing全部available；metrics available2240、not-applicable256、not-instrumented128；owner readback1972B/frame。auxiliary drops134照实保留，资源/streaming observation齐备。真实UI Blob下载JSON与retained B逐字段一致，文件导入/Compare/Trace导出通过；未知device/driver/residency/thermal时Compare仍禁用delta，没有伪填。page/console/network错误数组为空，释放textureOwnerZero=true、geometry totalBytes=0。实际场景/UI/Compare截图已检查；不是近景材质或完整画质验收。
+- 本机RTX2060 SUPER / driver610.88 / Chrome156.0.8078.48硬件，两场景串行，各16窗口、四份128帧Capture及完整source fingerprint；结果目录`.local/validation/devtools-qualification/{dungeon,bistro}-cost-128/`。窗口实际Dungeon129–134帧、Bistro129–131帧，均保留原样本而非截取最好的128帧。两场景执行/错误/释放/源码检查通过；`accepted=true`仅表示这些检查，不代表所有窗口有效或性能通过。
+
+下表是**四个独立窗口分位数的范围**（ms），不是池化的全局分位数或净诊断税；CPU只含同步demo draw，interval是submitted interval，不是GPU elapsed或presentation。
+
+| 场景/模式 | 每窗口CPU P50范围 | 每窗口CPU P95范围 | 每窗口submitted interval P95范围 |
+| --- | --- | --- | --- |
+| Dungeon Off | 1.050–1.455 | 1.495–2.135 | 18.060–18.370 |
+| Dungeon Live hidden | 1.305–1.595 | 2.065–2.515 | 18.100–18.240 |
+| Dungeon Live visible | 1.140–1.365 | 1.650–2.345 | 18.130–18.210 |
+| Dungeon Capture | 1.530–1.885 | 2.195–2.940 | 18.080–18.310 |
+| Bistro Off | 1.365–1.595 | 1.945–2.480 | 18.165–18.375 |
+| Bistro Live hidden | 1.470–1.770 | 2.015–3.185 | 18.225–18.965 |
+| Bistro Live visible | 1.460–1.620 | 2.055–2.580 | 18.375–18.565 |
+| Bistro Capture | 2.015–2.385 | 2.680–4.300 | 19.280–19.850 |
+
+Dungeon12/12配对通过本轮端点/样本筛查；Bistro仅6/12通过，其他delta为null。Bistro round2 Live hidden实际推进129帧，但host只保留118份CPU/interval有效样本；源码的stableView/stableFrames/visibility采样门控并非每个提交都记录，当前原样本不足以唯一确定是哪一个条件瞬变，不补造漏样、不把两端settled当全程稳定。其他拒绝包含graphics clock跨度>5%。无效窗口也保留在表中，用于识别实验局限，不参与有效配对。Capture四份均finalized，但Dungeon auxiliary drops243/258/258/258、Bistro244/258/258/257；这些是辅助目录丢弃，不冒称全事件覆盖。
+
+本轮没有独立控制外部CPU/GPU后台负载，也没有全程热/clock采样、allocation/GC归因、实际presentation或Off GPU elapsed；Dungeon温度端点总体63–69°C。短窗口端点筛查不能消除JIT/调度/热漂移。已有数据提示详细Capture的同步CPU更高、Bistro Capture interval有增加，仍只是候选线索；不将Live visible较低的局部CPU值解释为UI带来加速。UI自身异步query/render需要Q2结合CDP task/显式冷动作归因。跨设备、正式净开销、长期稳态与完整画质仍未取得资格，不用`accepted`或12个有效配对升级性能claim。
+
+### 当前下一步
+
+Q1关闭后只进入Q2的原生保存与内存/CPU归因，不自动扩张渲染算法或增加细粒度GPU扫描。正式整帧GPU elapsed、全程热稳态、净开销和跨设备资格仍需对应证据；四轮脚本成功不自动授予。未获取的人工/设备条件明确留下具体操作与输入要求。

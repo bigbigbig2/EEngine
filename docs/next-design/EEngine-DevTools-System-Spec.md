@@ -393,6 +393,19 @@ Live 达 maxObservations/maxJobs 时回收最旧、没有 frame 引用的 observ
 
 ## 9. 未来扩展边界
 
+### 已授权的资格补全边界（2026-10-28）
+
+A–E功能关闭不等于工具成本或画质资格。继续复用同一Runtime/Store、完整场景宿主和既有publisher；不为验证引入第二采集链、独立submit或生产fallback。验证推进顺序与实际结果只记执行计划第9节。
+
+- 成本实验使用相同目标帧数、至少四轮交错顺序，按轮配对，不把相关的逐帧样本冒充独立试验。日常Live和详细Capture分别声明profile；whole-mode差值不冒称query、UI或readback单项归因。
+- 保存同步draw CPU、实际submitted interval原样本及P50/P95/P99、实际帧区间、效果/相机/分辨率、资源驻留和真实adapter/driver/热状态。submitted interval不等于presented frame time；native scope之和不等于整帧GPU elapsed，Off不为测量临时开启timestamp。
+- Timing主窗口不同时启用allocation sampling/GC tracing。GC/allocation/导出峰值另作归因实验，不能将带不同observer税的数据直接配对。窗口前后冷查询和100ms轮询仍有观察开销，必须声明。
+- 几何/纹理未settled、驻留变化、样本环满/缺失、条件不等或传感器不可用时，窗口保留但相应配对delta为空。端点温差≤2°C、GPU clock跨度≤5%只是本机配对筛查，不证明全程热稳定或后台GPU负载相等，也不是性能通过阈值。
+- 同机测量、原生文件保存、内存、画质与跨设备各自结论独立。没有硬件/权限/人工操作的项保持未验证；Windows进程working set、JS heap、逻辑资源账本均不得冒称浏览器/native/GPU总峰值或DevTools净增量。
+- 指标扩展逐个从真实owner生产者闭合。先回答实际诊断问题并写必要成本，再决定是否增加Capture计数；不承诺补齐所有硬件/有效lane/逐像素接受率，不新增虚构Shader细分时间。
+
+### 仍保留的扩展边界
+
 当前必须实现：唯一 Store/identity、native timing、真实 work evidence、resource observation、Capture/JSON、首期 UI 和状态/覆盖显示。
 
 允许后置：更深的 Visibility 引用有效性检查、Smoothing reducer、更多 GI/VT/局部阴影指标、Streaming/Startup 专页与更细的真实任务 receipt、Perfetto compare、更多 debug products；既有第7节观察/任务闭包不是这些未来页面的前置重写项目。每次扩展从真实 owner source 开始。

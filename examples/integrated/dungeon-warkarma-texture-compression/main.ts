@@ -1533,6 +1533,7 @@ if(query.get("devtools")==="1"||query.get("performanceCapture")==="1") {
   const host=createDevToolsHost({
     renderer:()=>renderer,report,release,
     observations:()=>({cpu,intervals,callbacks,resetFrame:sampleResetFrame}),
+    resetSamples:resetFrameSamples,
     setCamera(position,target,cut){
       camera.transform.position.set(...position);controls?.target.set(...target);controls?.reset();
       camera.transform.lookAt({x:target[0],y:target[1],z:target[2]});camera.update();

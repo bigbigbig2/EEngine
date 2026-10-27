@@ -25,9 +25,9 @@ goal: >-
   historical measurements retain their original device and thermal-state identity.
 
 currentSlice:
-  id: devtools-e-integration
-  title: DevTools E Capture Compare and concentrated integration
-  status: complete
+  id: devtools-qualification
+  title: DevTools controlled cost and real-scene qualification
+  status: active
   goal: >-
     Execute only the current owner slice in the execution authority, close its
     producer-to-consumer path and focused verification, then stop at the next
