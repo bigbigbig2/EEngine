@@ -28,6 +28,7 @@ export type SceneFrameBindings = Readonly<{
   scgi?: ScgiRendererFrame | null;
   virtualTextures?: VirtualTextureResidency | null;
   deviceEpoch: number;
+  diagnosticsCounterBuffer?: GPUBuffer;
   frameIndex: number;
   cameraRevision: number;
   sceneRevision: number;

@@ -8,7 +8,6 @@ import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
 
 export const VISIBILITY_COUNTER_WORKGROUP_SIZE = 8;
 const WORKGROUP_ELEMENT_COUNT = VISIBILITY_COUNTER_WORKGROUP_SIZE * VISIBILITY_COUNTER_WORKGROUP_SIZE;
-const SHADED_PIXEL_INDEX = counterByteOffset("shadedPixels") / 4;
 const EMPTY_PIXEL_INDEX = counterByteOffset("emptyVisibilityPixels") / 4;
 const INVALID_KEY_INDEX = counterByteOffset("invalidVisibilityKeys") / 4;
 const GEOMETRY_VISIBLE_PIXEL_INDEX = counterByteOffset("geometryVisiblePixels") / 4;
@@ -58,7 +57,6 @@ fn count_visibility(
   }
 
   if (local_index == 0u) {
-    atomicAdd(&frame_counters[${SHADED_PIXEL_INDEX}u], local_counts[0].x);
     atomicAdd(&frame_counters[${GEOMETRY_VISIBLE_PIXEL_INDEX}u], local_counts[0].x);
     atomicAdd(&frame_counters[${EMPTY_PIXEL_INDEX}u], local_counts[0].y);
     atomicAdd(&frame_counters[${INVALID_KEY_INDEX}u], local_counts[0].z);
@@ -132,8 +130,10 @@ export class VisibilityCounterPass {
       `R0 visibility pixel counters/${contract}`,
       { dispatch, contract },
       (data, resources, context) => {
-        if (!sampling.enabled) return;
         const command = requireCommandContext(context.encoder);
+        if (!sampling.enabled || !command.diagnostics?.visibilityCountersEnabled) {
+          return;
+        }
         const pass = command.constructComputePass({
           prepared: true,
           label: "R0 visibility pixel counters",
@@ -147,6 +147,7 @@ export class VisibilityCounterPass {
         }, 225);
         pass.dispatchWorkgroups(data.dispatch[0], data.dispatch[1], 1);
         pass.end();
+        command.diagnostics.producedCounter("geometryVisiblePixels");
       },
     );
     builder.read(inputs.visibility);

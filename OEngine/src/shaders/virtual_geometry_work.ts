@@ -14,6 +14,7 @@ import { GEOMETRY_LAYOUT_V4 as L } from "../assets/GeometryLayoutV4.generated.js
 
 const COUNTER_MESHLET_WORKS = counterByteOffset("geometryMeshletWorksProduced") / 4;
 const COUNTER_QUEUE_BYTES = counterByteOffset("geometryQueueBytes") / 4;
+const COUNTER_PRODUCT_QUEUE_BYTES = counterByteOffset("geometryProductQueueBytes") / 4;
 const COUNTER_INVALID = counterByteOffset("meshletQueueInvalid") / 4;
 const COUNTER_OVERFLOW = counterByteOffset("meshletQueueOverflow") / 4;
 
@@ -271,7 +272,7 @@ fn finalize_virtual_geometry_work() {
   }
   if ((product_settings.flags & ${GPU_PRODUCT_MESHLET_WORK_SETTINGS_FLAGS.Counters}u) != 0u) {
     atomicAdd(&product_counters[${COUNTER_MESHLET_WORKS}u], written);
-    atomicAdd(&product_counters[${COUNTER_QUEUE_BYTES}u], written * 24u);
+    atomicAdd(&product_counters[${COUNTER_PRODUCT_QUEUE_BYTES}u], written * 24u);
     atomicAdd(&product_counters[${COUNTER_INVALID}u], invalid);
     atomicAdd(&product_counters[${COUNTER_OVERFLOW}u], overflow);
   }

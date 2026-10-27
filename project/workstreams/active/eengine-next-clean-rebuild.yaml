@@ -25,17 +25,14 @@ goal: >-
   historical measurements retain their original device and thermal-state identity.
 
 currentSlice:
-  id: devtools-stage3-work-metrics
-  title: DevTools work metrics and explanation
+  id: devtools-stage3-geometry-work-metrics
+  title: DevTools Stage 3 Geometry work metrics
   status: in_progress
   goal: >-
-    Stage 2 production writer and consumer ownership is cut over; replaced
-    profiler/history/Inspector systems are retired, and all three complete
-    validation hosts pass against pre-cooked authored inputs. Implement Stage 3
-    producer-backed work metrics from the execution authority; stop at the next
-    module boundary. Previous XeGTAO work retains its completed units and
-    unresolved qualification in its own execution record.
-
+    Execute only the current owner slice in the execution authority, close its
+    producer-to-consumer path and focused verification, then stop at the next
+    owner boundary. Stage and unit status live in the execution authority; this
+    route file is not a progress report.
 pausedModules:
   - id: extreme-web-asset-compression
     design: docs/next-design/eengine-extreme-web-asset-compression-2026-10.md

@@ -19,7 +19,7 @@ verifies:
 # EEngine DevTools 系统规范
 
 审计基线：`2e7b9f047bff3ff3c5543b2a7ec4a2bc650cc93d`，2026-10-26。
-本文是**最终目标规范，不是全系统已实现声明**。Stage 0–1 已完成；Stage 2 生产采集与直接消费者已切换至唯一 Runtime / FrameStore，旧 profiler/history/Inspector 已删除，核心验证通过，但完整 validation 宿主的 measurement 验证尚未全部闭合。Stage 3–6 的深层工作指标、资源覆盖、Controls/UI 与完整分析仍未完成；逐阶段验证及限制只读执行计划。
+本文是**目标架构合同，不是实现状态声明**。各阶段进度、当前单元与验证边界只记于[执行计划](../next-execution/EEngine-DevTools-Execution-Plan.md)。
 唯一配套实施依据为[执行计划](../next-execution/EEngine-DevTools-Execution-Plan.md)。
 [原提案](../reviews/EEngine-DevTools-Final-Architecture-Design.md)保留为历史输入；冲突时以本次源码核对后的决策为准。
 `verifies.files` 表示本规范的源码依赖，不表示这些文件已经实现本规范。
@@ -37,74 +37,13 @@ DevTools 要回答：一帧实际执行了什么、花费在哪里、处理了�
 设计遵循五条规则：源码决定事实；正式 owner 提供事实；诊断不决定本帧 GPU 工作；未知显式保留；替代闭包切换时立即删除旧 owner。
 开发工具数据的完整性与渲染 publication 的完整性同等重要，但工具容量不足只能丢诊断，不能丢正式像素/页面/工作。
 
-## 2. 当前源码事实与审评结论
+## 2. 架构边界
 
-### 2.1 一帧的真实路径
+旧系统源码审计与迁移取舍已完成，历史依据见[最终架构审评](../reviews/EEngine-DevTools-Final-Architecture-Design.md)及执行计划中 Stage 0–2 的关闭记录；此处不重复审计表或迁移清单。
 
-关键入口是 `render/pipeline/RendererCore.ts::render`，不是 Inspector。
-publication/pipeline/admission 的等待发生在 profiler begin 之前；被推迟的调用可能根本没有进入帧事务。
-`FrameCoordinator.beginFrame` 分配现有三个 command slot，latency/throughput 分别限制 2/3 个 in-flight frame。
-`FrameProgramLowering` 构图，`CompiledFrameGraphCache` 持有已编译拓扑，`FrameGraph.execute` 绑定当帧数据并执行。
-`ShadeGPUCommandContext.finish` 依次执行 finish 前回调、query resolve、encoder finish、queue submit、捕获 completion fence、publication/finished 回调和异步 timing download。
-渲染主帧保持一个主要 encoder/submit；资产、环境准备等已有 one-shot submit 不能伪称不存在。
+诊断身份独立于 renderer frame index；提交前 abort/retry 不能串帧，提交后的异步结果必须回到原始 ticket。completion fence 仅用于生命周期/admission，不代表 GPU 执行时间或 scanout。
 
-`RendererCore._frame_count` 只在成功提交或异常但已提交时递增。提交前 abort 后重试会重用 renderer frame index。
-TemporalFabric 的 begin/commit/abort 负责 jitter/history，不是诊断身份分配器。
-completion fence 负责 admission、retirement 和异步反馈的安全点，不代表硬件 GPU 执行耗时，也不证明已经 scanout。
-
-### 2.2 审计基线中存在的系统（Stage 2 已替换）
-
-| 真实模块 | 写入与消费者 | 审计发现 / 最终处理 |
-|---|---|---|
-| `debug/FrameProfiler.ts` | Renderer、GraphicsContext、command、VSM、ViewContext 写；示例/benchmark/Inspector 读 | snapshot 数组与 maps；再生成 ProfileHistory；异步 counter 仅传 frameIndex。整体替换 |
-| `debug/profiling/ProfileHistory.ts`、`ProfileFrame.ts` | FrameProfiler 写、UI/capture 读 | Map、排序、深拷贝/冻结；第二份权威历史。删除 |
-| `addons/inspector/LiveProfilerStore.ts` | snapshot 通知写、各 panel 读 | 第三份 timeline；另有 `Inspector.domainEvidenceByFrame`。删除采集与存储职责 |
-| `render/FrameCoordinator.ts` | submit/completion 时写、evidence() 读 | 即使 profiler 关闭仍 push/freeze/shift 两套 600 项样本。保留 admission/fence，历史迁入唯一 Store |
-| `debug/BenchmarkHarness.ts`、`BenchmarkRunController.ts` | measuredFrames、record 模式和 capture | 独立克隆/统计；迁为 capture 驱动。保留离线比较与证据策略 |
-| `GpuNativeMaterialScene.ts` / `native_surface.ts` cost slices；VSM receiver diagnostics | 编译期 flag + 各模块 URL 参数；validation runner 使用 | 真实实验能力，改变 shader/工作；纳入显式实验 profile，不能当普通生产计时 |
-| `validation/tools/dungeon-gpu-audit.mjs` | 浏览器原型拦截、自建资源记录/编译调用历史、暂停式 readback | 有独立验证用途，也有旧字段/产品假设；退出 active performance 数据链，oracle 语义迁实际 fixture |
-| `profiling/PerformanceCapture.ts`、`ChromeTraceExporter.ts` | 序列化 ProfileFrame | schema1 状态表遗漏 not-sampled/not-applicable；trace 把 frameIndex 当时间。重写 |
-| `framegraph/GPUFrameTiming.ts`、`GPUTimer.ts` | command encode→resolve→延迟 map | 有价值的 query 页/有界并发基础；重构保留 |
-| `framegraph/GPUPerformanceTimer.ts`、`gpu/GPUStatisticsHistory.ts` | 前者有旧单测，未发现生产调用；后者未发现外部消费者 | 另一 timer/history，删除；不扩建 |
-| `debug/GpuReadbackRing.ts`、`GpuFrameCounters.ts` | 固定 ring / counter ABI；VSM/geometry 等写 | 保留 ring 机制与真实 producer，补身份与能力语义 |
-| `profiling/ResourceAccounting.ts` | 各 GPU owner create/retire/destroy 写 | 有用的物理资源账本，不是另一帧历史；迁至中立资源层并修复覆盖/unknown |
-| Geometry/VT production feedback | streaming/residency 自有 ring/状态机 | 正式算法输入，必须保留，Off 也正常运行 |
-| `RenderDebugView.ts` / `RendererDebugConfig.ts` | 静态能力与旧 UI 配置 | 一些视图无产品却声称 supported；配置未发现活跃接线，退休旧接口 |
-
-这不是简单叠加 profiler UI 的任务。重复主要在**帧存储、历史、模式和归因**，不在所有带 readback 字样的代码。
-额外审计发现：上述 audit 脚本给部分 descriptor 添加 COPY_SRC，按 label 追踪资源；其 vsmHeaders 仍读取当前接口已无的 casterRecords，query-key 读取也依赖不再有的产品。
-不能用这条脚本能导出 JSON 来证明它仍准确；不得把它的私有资源表或全量 descriptor monkeypatch 搬入新 Runtime。
-
-### 2.3 与原提案的冲突及最终选择
-
-| 分类 | 原决策 / 假设 | 当前事实与最终决定 | 代价 |
-|---|---|---|---|
-| A：方向正确，代码未达到 | 一套 Store、被动 UI、严格 identity | 保持；替换三份以上历史和异步 current-frame 推测 | 必须同时迁移所有直接消费者 |
-| B：设计理解需修正 | rendererFrameIndex 可作 frame 主键 | abort/retry 重用；改为独立 attempt identity，submission/temporal 是上下文 | 新增小型身份协议 |
-| B | VT 尚属未来接入 | `VirtualTextureResidency/Feedback` 已在生产；纳入本模块，保留正式反馈 owner | 审计两个现有 streaming 域 |
-| B | Surface/Material/Lighting 可逐层计时 | 重建/材质/光照/VSM sampling 融合；只报告真实 native pass 时间，内部成本用工作量或模型解释 | 不再显示虚假的细分 ms |
-| B | VSM filter 分项已经真实 | `vsmTimingDiagnostics()` 字符串包含规则将整个 Native Surface 计为 filter | 删除该归因 API，由真实 scope/counter 替换 |
-| B | 有指标名/视图名即支持 | 旧 AO/SSR capability 与当前 shader 不符，若干 surfaceFlags 传 null | 必须按实际 profile/product 宣告能力 |
-| C：双方优化 | 多层 registry、通用 evidence 对象、每帧不可变快照 | 收敛为静态 catalog + owner 显式采集函数 + 一个数值 Store，按需物化只读视图 | 需制定固定容量与版本协议 |
-| C | 后期最后一波统一 Hard Cutover | 新核心闭包完成后早期原子切换，替代后立即删除；余下阶段增加域能力/UI | 切换阶段允许暂时断链，边界不能双系统 |
-| C | 阶段时间之和代表 GPU Frame | 只能称 measured scope sum；command copy/gap 和重叠语义不在和中 | UI 必须显示覆盖范围与计时类型 |
-
-总体判断：**方向成立，需要中度架构调整，部分数据正确性协议必须重设计**。
-这不是要求把优秀的 FrameGraph、Temporal 或 residency 重写来迎合工具。
-
-### 2.4 GC、CPU 与 GPU 扰动证据
-
-当前 `FrameProfiler.begin/endFrame` 反复创建 record/set/span，结束时克隆并冻结 ProfileFrame、通知快照；history getter 再克隆。
-`ProfileHistory.values/latest` 排序，patch 再复制，Inspector 再缓存并读取当前域 evidence；晚到第 N 帧通知可能配上 N+2 的资源/驻留状态。
-`ShadeGPUCommandContext` 用 Proxy/Map/闭包/rest args 观察 raw encoder/pass，FrameGraph 每 pass 创建执行闭包；诊断关闭也存在部分 descriptor/closure 构造。
-GraphicsContext memory 聚合会调用多个较重 evidence getter，并多次扫描 ResourceAccounting。
-`GpuQueueEvidence.writeGpuBuffer` 还把 typed-array 的 offset/size 当字节计，未按 API 的元素单位换算；writeTexture 则把剩余 source byteLength 当上传量，未证明等于所写 region。
-上述是分配/数据流事实，**没有在本轮测量它们各自耗时或宣称净提速**。
-
-GPU 当前有 timestamp marker、query 页、counter 清零/复制/readback 与额外 VisibilityCounter 全屏扫描。
-VisibilityCounter 统计 syntactically valid VisibilityKey，不等于真正 shaded pixels 或硬件 fragments。
-关闭 Live 必须删除这些可选工作，不能删除正式 hierarchy/VT feedback 工作；更多 counter 也不能无条件进 steady shader。
-
+Renderer/FrameGraph 是 composition 与真实执行边界；正式子系统拥有生产数据和算法生命周期；DevTools 负责有界采样、唯一 Store 与离线保留；UI 被动消费事实。DevTools 不新增 frame submit、不控制正式工作、不以缺失值伪装零。下文各章是架构合同，不表示对应能力已实现。
 ## 3. 最终架构与命名
 
 ```mermaid
@@ -757,6 +696,4 @@ timestamp-query 设备创建 feature 本身若影响后端，记录设备 profil
 保留原理但拒绝 native 框架移植的具体原因是平台时钟/API/线程和资源调度不匹配，并非个人偏好。
 精确来源与计划 owner 映射同时记录在[既有来源账本](../porting/next-renderer.md)。未实施前不宣称 upstream adoption 或性能采用。
 
-本轮完成源码与固定源核对、引用扫描、设计与 docs 验证；不声称通过新系统 GPU correctness、实景性能或画质验收。
-后续必须验证 identity/abort-retry、query resolve/map、ring reuse、capture drain、resource lifetime、topology association；实际场景与同条件 overhead 由执行计划安排。
-两文档签定后停止，实施各 Stage 需后续授权。
+本文定义目标合同，不记录代码完成状态或当前阶段待办；实施顺序、单元状态和验证结果只见执行计划。

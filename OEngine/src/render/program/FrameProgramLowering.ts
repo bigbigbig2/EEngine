@@ -39,6 +39,8 @@ import { counterByteOffset } from "../../debug/GpuFrameCounters.js";
 
 export type FrameProgramOwners = Readonly<{
   diagnosticLayoutKey?: string;
+  visibilityCounter?: VisibilityCounterPass;
+  visibilityDiagnostics?: boolean;
   sssrDebug: SssrDebug;
   visibility: VisibilityFeature;
   temporalSeed: NativeTemporalSeed;
@@ -146,6 +148,25 @@ function compileSceneGraph(
   graph.programKey = plan.key;
   graph.diagnosticLayoutKey = owners.diagnosticLayoutKey ?? "none";
   const { result, cameraBuffer, builtHzb } = lowerVisibility(plan, graph, bind, owners);
+  if (owners.visibilityDiagnostics) {
+    if (!owners.visibilityCounter) throw new Error("Visibility diagnostic reducer owner is unavailable");
+    const visibilityCounters = graph.import_resource(
+      "DevTools/visibility counters",
+      { kind: "imported", label: "Visibility diagnostics ABI" },
+      bind("visibility-counter-buffer", (bindings) => {
+        const buffer = (bindings as SceneFrameBindings & { diagnosticsCounterBuffer?: GPUBuffer }).diagnosticsCounterBuffer;
+        if (!buffer) throw new Error("Visibility diagnostics buffer is not bound");
+        return buffer;
+      })
+    );
+    owners.visibilityCounter.addToGraph(
+      graph,
+      { width: plan.request.internalWidth, height: plan.request.internalHeight },
+      { visibility: result.frame.visibilityKey, counters: visibilityCounters },
+      "visibility-key",
+      { enabled: true }
+    );
+  }
   if (initial.runtime.nativeMaterials === null) {
     throw new Error("Native material publication is missing");
   }

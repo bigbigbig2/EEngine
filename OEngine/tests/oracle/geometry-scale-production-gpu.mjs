@@ -14,6 +14,7 @@ import {
 import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
+import { GPU_MESHLET_RASTER_WORK_RECORD_STRIDE } from "../../.test-dist/gpu/GpuMeshletRasterWorkAbi.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 
 function check(value, message) {
@@ -173,12 +174,20 @@ async function runCase(count, productCount) {
       const winnerRow = Math.ceil((width * 4) / 256) * 256;
       captures = {
         work: read(frame.geometry.meshletWork.size),
+        counters: read(848),
         hdr: read(hdrRow * height),
         winner: read(winnerRow * height),
         hdrRow,
         winnerRow
       };
       encoder.copyBufferToBuffer(frame.geometry.meshletWork, 0, captures.work, 0, captures.work.size);
+      encoder.copyBufferToBuffer(
+        renderer._instrumentation.counterBuffer,
+        0,
+        captures.counters,
+        0,
+        captures.counters.size
+      );
       encoder.copyTextureToBuffer({ texture: frame.output }, { buffer: captures.hdr, bytesPerRow: hdrRow }, [
         width,
         height
@@ -202,17 +211,24 @@ async function runCase(count, productCount) {
       throw new Error("Scale Scene never became renderable");
     };
     for (let frame = 0; frame < 16; frame++) await tick();
-    beginRendererCapture(renderer,16);
+    beginRendererCapture(renderer,16, { geometryHeaders: true });
     const first = renderer.frame_count,
       cpu = [];
-    for (let frame = 0; frame < 16; frame++) cpu.push(await tick());
-    const timingCapture=await finishRendererCapture(renderer);
-    inspectNext = true;
-    await tick();
+    for (let frame = 0; frame < 16; frame++) {
+      inspectNext = frame === 15;
+      cpu.push(await tick());
+    }
     inspectNext = false;
-    await Promise.all([captures.work, captures.hdr, captures.winner].map((b) => b.mapAsync(GPUMapMode.READ)));
-    const work = new Uint32Array(captures.work.getMappedRange());
-    check(work[1] === count && work[4] === 0 && work[6] === 0, `Scale work incomplete: ${work[1]}/${count}`);
+    const timingCapture=await finishRendererCapture(renderer);
+    await Promise.all([captures.work, captures.counters, captures.hdr, captures.winner].map((b) => b.mapAsync(GPUMapMode.READ)));
+    const workBytes = new Uint8Array(captures.work.getMappedRange());
+    const workHeader = new DataView(workBytes.buffer, workBytes.byteOffset, 32);
+    const workWritten = workHeader.getUint32(4, true);
+    const work = new Uint32Array(workBytes.buffer, workBytes.byteOffset, workBytes.byteLength / 4);
+    const sampledCounterBytes = captures.counters.getMappedRange().slice(0);
+    const sampledCounters = new Uint32Array(sampledCounterBytes);
+    check(workWritten === count && workHeader.getUint32(16, true) === 0 && workHeader.getUint32(24, true) === 0,
+      `Scale work incomplete: ${workWritten}/${count}`);
     const workInstances = new Set();
     const instanceBegin = renderer.graphics.render_world.runtime(scene).instanceBegin;
     for (let slot = 0; slot < count; slot++) {
@@ -240,9 +256,22 @@ async function runCase(count, productCount) {
           check(Number.isFinite(decodeFloat16(colors[pixel + c])), "Nonfinite scale HDR");
       }
     check(visibleInstances.size === count, `Raster lost ${count - visibleInstances.size} accepted instances`);
-    for (const buffer of [captures.work, captures.hdr, captures.winner]) buffer.unmap();
+    for (const buffer of [captures.work, captures.counters, captures.hdr, captures.winner]) buffer.unmap();
     const profiles=timingCapture.frames;
     check(profiles.length===16&&profiles.every(frame=>frame.outcome==="submitted"&&frame.incompleteReasons.length===0),"Incomplete scale timing");
+    const geometryMetrics = profiles.at(-1).metrics.filter((metric) => metric.metricId.startsWith("geometry."));
+    check(geometryMetrics.length >= 10, "Selected geometry profile did not publish its work metrics");
+    check(geometryMetrics.filter((metric) => metric.status === "available").length >= 6, "Selected geometry profile produced no useful GPU counters");
+    if (productCount > 0) {
+      const productBytes = geometryMetrics.find((metric) => metric.metricId === "geometry.productQueueBytes");
+      const rawProductBytes = sampledCounters[127];
+      const expectedProductBytes = workWritten * GPU_MESHLET_RASTER_WORK_RECORD_STRIDE;
+      check(productBytes?.status === "available", "Product queue payload bytes were not observed");
+      check(
+        rawProductBytes === expectedProductBytes && productBytes.value === rawProductBytes,
+        `Product queue bytes mismatch: raw=${rawProductBytes} metric=${productBytes.value} written=${workWritten} stride=${GPU_MESHLET_RASTER_WORK_RECORD_STRIDE}`
+      );
+    }
     const costs=profiles.map(frame=>nativeScopeSummary(renderer.devtools,frame));
     check(costs.every(scope=>scope.complete),"Incomplete scale native scope coverage");
     const result = {

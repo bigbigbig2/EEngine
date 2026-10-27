@@ -1,12 +1,12 @@
 
 
-export const GPU_COUNTER_SCHEMA_VERSION = 30;
+export const GPU_COUNTER_SCHEMA_VERSION = 31;
 export const GPU_COUNTER_BYTE_SIZE = 848;
 
 /** Stable schema holes; indices are never silently reused across ABI revisions. */
 export const GPU_COUNTER_RESERVED_INDICES = Object.freeze([
   16, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 9, 10, 12, 88, 89, 90, 91,
-  92, 93, 94, 95, 96, 97, 125, 126, 127, 128, 129, 130, 131
+  92, 93, 94, 95, 96, 97, 125, 126, 128, 129, 130, 131
 ] as const);
 
 /** Stable queueOverflowMask bits; material/light bits are reserved until wired. */
@@ -303,6 +303,11 @@ export const GPU_COUNTER_FIELDS = [
     index: 113,
     semantic:
       "ADR-0008 payload bytes safely published to geometry traversal/selection/raster/exact queues; headers and indirect records excluded"
+  },
+  {
+    name: "geometryProductQueueBytes",
+    index: 127,
+    semantic: "Product MeshletRasterWork record payload bytes safely published; headers and indirect records excluded"
   },
   {
     name: "meshletQueueAttempted",

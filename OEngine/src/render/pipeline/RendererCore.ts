@@ -59,6 +59,7 @@ import {
 } from "../program/FrameProgramBindings.js";
 import { lowerFrameProgram, type FrameProgramOwners } from "../program/FrameProgramLowering.js";
 import { RendererInstrumentation, RendererMetric } from "../../devtools/RendererInstrumentation.js";
+import { VisibilityCounterPass } from "../passes/VisibilityCounterPass.js";
 import type { FrameHandle } from "../../devtools/FrameIdentity.js";
 import type { CapturedConfiguration } from "../../devtools/CaptureSchema.js";
 import { NativeTemporalV2 } from "../temporal/NativeTemporalV2.js";
@@ -632,6 +633,7 @@ export class Renderer {
   private _cameraStates!: GPUCameraStateManager;
   private _views!: ViewManager;
   private _visibilityFeature!: VisibilityFeature;
+  private _visibilityCounter!: VisibilityCounterPass;
   private _xeGtaoPreparation!: XeGtaoPreparationPass;
   private _xeGtaoMain!: XeGtaoMainPass;
   private _xeGtaoDenoise!: XeGtaoDenoisePass;
@@ -2469,6 +2471,7 @@ export class Renderer {
     this._cameraStates = new GPUCameraStateManager(device);
     this._views = new ViewManager(this._graphics, this._cameraStates);
     this._visibilityFeature = new VisibilityFeature(this._graphics);
+    this._visibilityCounter = new VisibilityCounterPass();
     this._format = gpu.getPreferredCanvasFormat();
     this._displayProfile = "sdr";
     if (config.displayProfile === "hdr-auto" && globalThis.matchMedia?.("(dynamic-range: high)").matches) {
@@ -2536,6 +2539,7 @@ export class Renderer {
     this.initialPipelinePreparation = Promise.all([
       this._present.preparePipelines(this._render_debug_view !== RenderDebugViewValue.None),
       this._gpuRadiometry.preparePipelines(),
+      this._visibilityCounter.preparePipelines(this._graphics),
       ...(this.bloom_enabled ? [this._bloom.preparePipelines()] : []),
       ...(this._environmentRuntime
         ? [
@@ -2603,14 +2607,16 @@ export class Renderer {
   }
 
   private get diagnosticLayoutKey(): string {
-    return this._rendererConfig.diagnosticExperiment?.vsmReceiverDemand
+    return (this._rendererConfig.diagnosticExperiment?.vsmReceiverDemand
       ? "vsm-receiver-workgroups-v1"
-      : "none";
+      : "none") + `/visibility-${this._instrumentation.visibilityDiagnostics ? "capture" : "off"}`;
   }
 
   private frameProgramOwners(): FrameProgramOwners {
     return {
       diagnosticLayoutKey: this.diagnosticLayoutKey,
+      visibilityCounter: this._visibilityCounter,
+      visibilityDiagnostics: this._instrumentation.visibilityDiagnostics,
       visibility: this._visibilityFeature,
       temporalSeed: this._temporalSeed,
       surface: this._surface,
@@ -2899,9 +2905,10 @@ export class Renderer {
       throw error;
     }
     const command = frame.command;
+    command.diagnostics?.setGeometryProductPath(runtime.virtualGeometry !== null);
     let diagnosticsFailed = false;
     // Geometry header semantics are enabled per real producer in Stage 3.
-    const sampleGeometryCounters = false;
+    const sampleGeometryCounters = command.diagnostics?.geometryCountersEnabled ?? false;
     let temporalActive = false;
     let activeHzb: HierarchicalZBuffer | null = null;
     let environmentGeneration: number | null | undefined;
@@ -3256,7 +3263,7 @@ export class Renderer {
         ...prepareJob,
         prepared: this._visibilityFeature.prepare(
           prepareJob,
-          runtime.counterSink,
+          sampleGeometryCounters ? this._instrumentation.counterBuffer! : runtime.counterSink,
           view.gpu_camera_state.buffer,
           command
         )
@@ -3315,6 +3322,7 @@ export class Renderer {
       }
       const graphBindings: SceneFrameBindings = {
         kind: "scene",
+        diagnosticsCounterBuffer: this._instrumentation.counterBuffer ?? runtime.counterSink,
         scgi: scgiFrame,
         virtualTextures,
         ambientOcclusion,
@@ -3406,7 +3414,7 @@ export class Renderer {
       // The compiled Surface recipe captures immutable code/layout ownership.
       // Numeric edits remain late-bound; a replacement publication must never
       // reuse the previous owner's code buffers or liveness capacity.
-      const graphKey = `${program.key}|appearance:${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey}`;
+    const graphKey = `${program.key}|appearance:${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey}`;
       const compiled = this._graphCache.getOrCreate(
         graphKey,
         () => {

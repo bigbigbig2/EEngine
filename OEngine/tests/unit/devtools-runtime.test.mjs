@@ -1,6 +1,10 @@
-import { RendererInstrumentation } from "../../.test-dist/devtools/RendererInstrumentation.js";
+import { RendererInstrumentation, prepareRendererProfile } from "../../.test-dist/devtools/RendererInstrumentation.js";
 import assert from "node:assert/strict";
 import test from "node:test";
+import {
+  GPU_COUNTER_FIELDS,
+  counterByteOffset
+} from "../../.test-dist/debug/GpuFrameCounters.js";
 import {
   DevToolsRuntime,
   MetricCatalog,
@@ -584,6 +588,48 @@ test("renderer configuration versions preserve pixel ratio, state identity and a
     input.alteredReasons = ["explicit shader"];
     assert.equal(owner.configurationRevision(input), third + 1);
     assert.equal(owner.runtime.configuration(third).alteredReasons[0], "explicit view");
+  } finally {
+    owner.destroy();
+  }
+});
+
+test("renderer geometry counter profiles are opt-in and bounded to one ABI readback", () => {
+  const owner = new RendererInstrumentation();
+  try {
+    assert.ok(!owner.runtime.profile("live").groups.includes("geometry"));
+    const id = prepareRendererProfile(owner.runtime, {
+      mode: "live",
+      timestampEveryAttempts: 4,
+      counterEveryAttempts: 4,
+      geometryHeaders: true
+    });
+    assert.match(id, /false-true-false$/);
+    const profile = owner.runtime.profile(id);
+    assert.ok(profile.groups.includes("geometry"));
+    assert.ok(profile.maxReadbackBytesPerSample >= 384 * 16 + 848);
+    const nodes = owner.runtime.catalog.metrics[owner.runtime.catalog.metricIndex("geometry.nodesTested")];
+    assert.equal(nodes.group, "geometry");
+    assert.equal(nodes.origin, "gpu");
+    for (const id of ["geometry.queueAttempted", "geometry.queueWritten", "geometry.queueOverflow", "geometry.workProduced"]) {
+      const metric = owner.runtime.catalog.metrics[owner.runtime.catalog.metricIndex(id)];
+      assert.equal(metric.group, "geometry");
+      assert.equal(metric.origin, "gpu");
+    }
+    assert.equal(owner.runtime.catalog.metrics[owner.runtime.catalog.metricIndex("vsm.dirtyPages")].group, "vsm");
+    assert.throws(
+      () => prepareRendererProfile(owner.runtime, { mode: "live", visibilityCounters: true }),
+      /Capture-only/
+    );
+    const visibilityProfile = owner.runtime.profile(
+      prepareRendererProfile(owner.runtime, { mode: "capture", visibilityCounters: true })
+    );
+    assert.ok(visibilityProfile.groups.includes("visibility"));
+    const geometryBytes = GPU_COUNTER_FIELDS.find((field) => field.name === "geometryQueueBytes");
+    const productBytes = GPU_COUNTER_FIELDS.find((field) => field.name === "geometryProductQueueBytes");
+    assert.equal(productBytes.index, 127);
+    assert.equal(counterByteOffset("geometryProductQueueBytes"), productBytes.index * 4);
+    assert.notEqual(productBytes.index, geometryBytes.index);
+    assert.equal(counterByteOffset("geometryProductQueueBytes") + 4 <= 848, true);
   } finally {
     owner.destroy();
   }

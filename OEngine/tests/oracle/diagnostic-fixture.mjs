@@ -8,11 +8,11 @@ export const ORACLE_DEVTOOLS_BUDGET = {
   maxBytes: 512 * 1024 * 1024
 };
 
-export function beginRendererCapture(renderer, frames, { warmup = 0, vsmHeaders = false } = {}) {
+export function beginRendererCapture(renderer, frames, { warmup = 0, vsmHeaders = false, geometryHeaders = false } = {}) {
   const runtime = renderer.devtools,
     capacity = runtime.capacities;
   runtime.startCapture({
-    profileId: prepareRendererProfile(runtime, { mode: "capture", timestampEveryAttempts: 1, vsmHeaders }),
+    profileId: prepareRendererProfile(runtime, { mode: "capture", timestampEveryAttempts: 1, vsmHeaders, geometryHeaders }),
     warmupSuccessfulFrames: warmup,
     limits: {
       maxFrames: frames,

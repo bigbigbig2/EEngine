@@ -5,7 +5,12 @@ import type { GpuCounterFieldName } from "../debug/GpuFrameCounters.js";
 import type { GpuReadbackTicket } from "../debug/GpuReadbackRing.js";
 import { counterByteOffset } from "../debug/GpuFrameCounters.js";
 import { bindNativeScopes, enterNativePass, unbindNativeScopes } from "./NativeScopes.js";
-import { RendererInstrumentation, VSM_COUNTERS, RendererMetric } from "./RendererInstrumentation.js";
+import {
+  GEOMETRY_COUNTERS,
+  RendererInstrumentation,
+  VSM_COUNTERS,
+  RendererMetric
+} from "./RendererInstrumentation.js";
 import { NATIVE_SCOPE_CATALOG } from "./NativeScopeCatalog.js";
 
 const SCOPE_CAPACITY = 1 + Math.max(...NATIVE_SCOPE_CATALOG.map((scope) => scope.id));
@@ -13,7 +18,10 @@ const SCOPE_CAPACITY = 1 + Math.max(...NATIVE_SCOPE_CATALOG.map((scope) => scope
 /** One command's producer receipts and running sums, never history or a second frame authority. */
 export class CommandDiagnostics {
   private readonly sums: Float64Array;
-  private readonly writtenCounters = new Set<GpuCounterFieldName>();
+  private readonly producedCounters = new Set<GpuCounterFieldName>();
+  readonly geometryCountersEnabled: boolean;
+  readonly visibilityCountersEnabled: boolean;
+  private geometryProductPath: boolean | null = null;
   private readonly timer;
   private readonly counterReadback;
   private counterTicket: GpuReadbackTicket | null = null;
@@ -30,6 +38,8 @@ export class CommandDiagnostics {
     this.sums = new Float64Array(owner.metricCount);
     this.timer = owner.timing!.beginFrame(frame);
     this.counterReadback = owner.readback;
+    this.geometryCountersEnabled = owner.sampleGeometryCounters(frame);
+    this.visibilityCountersEnabled = owner.sampleVisibilityCounters(frame);
     owner.beginCommand();
     bindNativeScopes(encoder, {
       timing: this.timer,
@@ -38,7 +48,7 @@ export class CommandDiagnostics {
       topologyId: null,
       passId: null
     });
-    if (owner.sampleCounters(frame)) {
+    if (owner.sampleCounters(frame) || this.visibilityCountersEnabled) {
       encoder.clearBuffer(owner.counterBuffer!);
     }
   }
@@ -53,6 +63,12 @@ export class CommandDiagnostics {
     } else {
       this.owner.runtime.markIncomplete(this.frame, "topology-capacity-exceeded");
     }
+  }
+  setGeometryProductPath(productPath: boolean): void {
+    if (this.geometryProductPath !== null && this.geometryProductPath !== productPath) {
+      throw new Error("Geometry producer path changed within one command");
+    }
+    this.geometryProductPath = productPath;
   }
   temporal(revision: number, index: number): void {
     if (this.owner.runtime.isAttemptOpen(this.frame)) {
@@ -94,22 +110,70 @@ export class CommandDiagnostics {
       return;
     }
     const counter = VSM_COUNTERS.find((counter) => counter.field === field);
+    if (!counter || !this.owner.counterBuffer || !this.owner.runtime.requestMetric(this.frame, counter.metric)) {
+      return;
+    }
+    this.producedCounters.add(field);
+    this.encoder.copyBufferToBuffer(source, offset, this.owner.counterBuffer, counterByteOffset(field), 4);
+  }
+
+  copyGeometryCounter(field: GpuCounterFieldName, source: GPUBuffer, offset: number): void {
+    const counter = GEOMETRY_COUNTERS.find((counter) => counter.field === field);
     if (
       !counter ||
+      !this.geometryCountersEnabled ||
       !this.owner.counterBuffer ||
       !this.owner.runtime.requestMetric(this.frame, counter.metric)
     ) {
       return;
     }
+    this.producedCounters.add(field);
     this.encoder.copyBufferToBuffer(source, offset, this.owner.counterBuffer, counterByteOffset(field), 4);
-    this.writtenCounters.add(field);
   }
 
   resolve(encoder: GPUCommandEncoder): void {
     if (this.owner.runtime.isAttemptOpen(this.frame)) {
+      if (this.geometryCountersEnabled && this.geometryProductPath !== null) {
+        const commonGeometryFields: GpuCounterFieldName[] = [
+          "geometryNodesTested",
+          "geometryClustersAccepted",
+          "geometryMeshletsSelected",
+          "geometryQueueBytes",
+          "geometryMeshletWorksProduced",
+          "meshletQueueOverflow",
+          "meshletQueueInvalid"
+        ];
+        const pathFields: GpuCounterFieldName[] = this.geometryProductPath
+          ? ["geometryProductQueueBytes"]
+          : [
+              "geometryCandidateTriangles",
+              "meshletQueueAttempted",
+              "meshletQueueWritten",
+              "meshletQueueConsumed"
+            ];
+        for (const field of [...commonGeometryFields, ...pathFields]) {
+          this.producedCounters.add(field);
+        }
+        for (const counter of GEOMETRY_COUNTERS) {
+          if (
+            !this.producedCounters.has(counter.field) &&
+            this.owner.runtime.requestMetric(this.frame, counter.metric)
+          ) {
+            this.owner.runtime.recordMetric(
+              this.frame,
+              counter.metric,
+              "not-applicable",
+              null,
+              this.geometryProductPath
+                ? "No equivalent producer on the selected Product geometry path"
+                : "Product MeshletRasterWork is not used on the selected ordinary geometry path"
+            );
+          }
+        }
+      }
       for (const counter of VSM_COUNTERS) {
         if (
-          !this.writtenCounters.has(counter.field) &&
+          !this.producedCounters.has(counter.field) &&
           this.owner.runtime.requestMetric(this.frame, counter.metric)
         ) {
           this.owner.runtime.recordMetric(
@@ -117,7 +181,7 @@ export class CommandDiagnostics {
             counter.metric,
             "not-applicable",
             null,
-            "No selected VSM header producer executed"
+            "Selected production branch did not execute this counter producer"
           );
         }
       }
