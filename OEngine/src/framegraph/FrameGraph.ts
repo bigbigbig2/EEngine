@@ -730,11 +730,16 @@ export class FrameGraph {
     this.diagnosticOwner = owner;
     this.diagnosticRole = role;
   }
-  withStage<T>(stage: string, owner: string, build: () => T): T {
+  withStage<T>(
+    stage: string,
+    owner: string,
+    build: () => T,
+    role: "production" | "instrumentation" = "production"
+  ): T {
     const previousStage = this.diagnosticStage;
     const previousOwner = this.diagnosticOwner;
     const previousRole = this.diagnosticRole;
-    this.setStage(stage, owner);
+    this.setStage(stage, owner, role);
     try {
       return build();
     } finally {

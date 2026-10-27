@@ -73,13 +73,19 @@ export function createDevToolsHost(options: {
     metadata(engine: { version: string | null; commit: string | null; dirty: boolean | null }) {
       owner().devtools.setCaptureMetadata({ engine });
     },
-    select(options: { enabled: boolean; timestampEveryAttempts?: number; vsmHeaders?: boolean }) {
+    select(options: {
+      enabled: boolean;
+      timestampEveryAttempts?: number;
+      vsmHeaders?: boolean;
+      geometryHeaders?: boolean;
+    }) {
       const runtime = owner().devtools;
       runtime.selectProfile(
         prepareRendererProfile(runtime, {
           mode: "live",
           timestampEveryAttempts: options.timestampEveryAttempts ?? 4,
-          vsmHeaders: options.vsmHeaders
+          vsmHeaders: options.vsmHeaders,
+          geometryHeaders: options.geometryHeaders
         })
       );
       runtime.setMode(options.enabled ? "live" : "off");
@@ -89,6 +95,9 @@ export function createDevToolsHost(options: {
       warmup?: number;
       timestampEveryAttempts?: number;
       vsmHeaders?: boolean;
+      geometryHeaders?: boolean;
+      visibilityCounters?: boolean;
+      counterEveryAttempts?: number;
     }) {
       const runtime = owner().devtools,
         capacity = runtime.capacities;
@@ -99,7 +108,10 @@ export function createDevToolsHost(options: {
         profileId: prepareRendererProfile(runtime, {
           mode: "capture",
           timestampEveryAttempts: options.timestampEveryAttempts ?? 1,
-          vsmHeaders: options.vsmHeaders
+          vsmHeaders: options.vsmHeaders,
+          geometryHeaders: options.geometryHeaders,
+          visibilityCounters: options.visibilityCounters,
+          counterEveryAttempts: options.counterEveryAttempts
         }),
         warmupSuccessfulFrames: options.warmup ?? 0,
         limits: {

@@ -4,11 +4,19 @@ import type { CompiledFrameGraph } from "../framegraph/FrameGraph.js";
 import type { GpuCounterFieldName } from "../debug/GpuFrameCounters.js";
 import type { GpuReadbackTicket } from "../debug/GpuReadbackRing.js";
 import { counterByteOffset } from "../debug/GpuFrameCounters.js";
+import {
+  GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS,
+  GPU_MESHLET_RASTER_WORK_RECORD_STRIDE
+} from "../gpu/GpuMeshletRasterWorkAbi.js";
+import { GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE } from "./GeometryMetrics.js";
+import { GPU_TRAVERSAL_WORK_SCHEMA, GPU_VISIBLE_CLUSTER_RECORD_SCHEMA } from "../gpu/GpuWorkGenerationAbi.js";
 import { bindNativeScopes, enterNativePass, unbindNativeScopes } from "./NativeScopes.js";
 import {
   GEOMETRY_COUNTERS,
+  SHADOW_GEOMETRY_COUNTERS,
   RendererInstrumentation,
   VSM_COUNTERS,
+  VISIBILITY_COUNTERS,
   RendererMetric
 } from "./RendererInstrumentation.js";
 import { NATIVE_SCOPE_CATALOG } from "./NativeScopeCatalog.js";
@@ -21,6 +29,7 @@ export class CommandDiagnostics {
   private readonly producedCounters = new Set<GpuCounterFieldName>();
   readonly geometryCountersEnabled: boolean;
   readonly visibilityCountersEnabled: boolean;
+  readonly visibilityDiagnostics: boolean;
   private geometryProductPath: boolean | null = null;
   private readonly timer;
   private readonly counterReadback;
@@ -40,6 +49,8 @@ export class CommandDiagnostics {
     this.counterReadback = owner.readback;
     this.geometryCountersEnabled = owner.sampleGeometryCounters(frame);
     this.visibilityCountersEnabled = owner.sampleVisibilityCounters(frame);
+    const profile = owner.runtime.frameProfile(frame)!;
+    this.visibilityDiagnostics = profile.mode === "capture" && profile.groups.includes("visibility");
     owner.beginCommand();
     bindNativeScopes(encoder, {
       timing: this.timer,
@@ -105,19 +116,30 @@ export class CommandDiagnostics {
   add(metric: RendererMetric, value: number): void {
     this.sums[metric]! += value;
   }
+  visibilityProduced(): void {
+    if (this.visibilityCountersEnabled) {
+      for (const { field } of VISIBILITY_COUNTERS) {
+        this.producedCounters.add(field);
+      }
+    }
+  }
   copyCounter(field: GpuCounterFieldName, source: GPUBuffer, offset: number): void {
     if (!this.owner.runtime.isAttemptOpen(this.frame)) {
       return;
     }
     const counter = VSM_COUNTERS.find((counter) => counter.field === field);
-    if (!counter || !this.owner.counterBuffer || !this.owner.runtime.requestMetric(this.frame, counter.metric)) {
+    if (
+      !counter ||
+      !this.owner.counterBuffer ||
+      !this.owner.runtime.requestMetric(this.frame, counter.metric)
+    ) {
       return;
     }
     this.producedCounters.add(field);
     this.encoder.copyBufferToBuffer(source, offset, this.owner.counterBuffer, counterByteOffset(field), 4);
   }
 
-  copyGeometryCounter(field: GpuCounterFieldName, source: GPUBuffer, offset: number): void {
+  private copyGeometryCounter(field: GpuCounterFieldName, source: GPUBuffer, offset: number): void {
     const counter = GEOMETRY_COUNTERS.find((counter) => counter.field === field);
     if (
       !counter ||
@@ -131,29 +153,110 @@ export class CommandDiagnostics {
     this.encoder.copyBufferToBuffer(source, offset, this.owner.counterBuffer, counterByteOffset(field), 4);
   }
 
+  /** Called after the actual main-view hierarchy has encoded, never from the selected profile. */
+  geometryHierarchyProduced(bounds: {
+    traversalCapacity: number;
+    visibleClusterCapacity: number;
+    rounds: number;
+    meshletCapacity: number;
+    product: boolean;
+  }): void {
+    if (!this.geometryCountersEnabled) {
+      return;
+    }
+    for (const field of ["geometryNodesTested", "geometryClustersAccepted", "geometryQueueBytes"] as const) {
+      this.producedCounters.add(field);
+    }
+    const nodes = bounds.traversalCapacity * bounds.rounds;
+    this.boundGeometryMetric(RendererMetric.GeometryNodesTested, nodes);
+    this.boundGeometryMetric(RendererMetric.GeometryClustersAccepted, bounds.visibleClusterCapacity);
+    this.boundGeometryMetric(
+      RendererMetric.GeometryQueueBytes,
+      nodes * GPU_TRAVERSAL_WORK_SCHEMA.stride +
+        bounds.visibleClusterCapacity * GPU_VISIBLE_CLUSTER_RECORD_SCHEMA.stride +
+        (bounds.product ? 0 : bounds.meshletCapacity * GPU_MESHLET_RASTER_WORK_RECORD_STRIDE)
+    );
+  }
+
+  /** Observe final work headers before temporal prediction or the next frame can reuse them. */
+  geometryWorkProduced(
+    queue: GPUBuffer,
+    product: boolean,
+    view: "main" | "shadow",
+    maxMeshlets: number
+  ): void {
+    if (!this.geometryCountersEnabled) {
+      return;
+    }
+    if (view === "shadow") {
+      for (const { metric, headerOffset, byteOffset } of SHADOW_GEOMETRY_COUNTERS) {
+        if (!this.owner.runtime.requestMetric(this.frame, metric)) {
+          continue;
+        }
+        if (product && metric === RendererMetric.ShadowQueueConsumed) {
+          this.owner.runtime.recordMetric(
+            this.frame,
+            metric,
+            "not-instrumented",
+            null,
+            "Product raster does not update a per-record consumed counter"
+          );
+          continue;
+        }
+        this.encoder.copyBufferToBuffer(queue, headerOffset, this.owner.counterBuffer!, byteOffset, 4);
+      }
+      this.shadowGeometryProduced = true;
+      return;
+    }
+    this.geometryProductPath = product;
+    this.boundGeometryMetric(RendererMetric.GeometryMeshletsSelected, maxMeshlets);
+    if (product) {
+      this.boundGeometryMetric(
+        RendererMetric.GeometryProductQueueBytes,
+        maxMeshlets * GPU_MESHLET_RASTER_WORK_RECORD_STRIDE
+      );
+    } else {
+      this.boundGeometryMetric(RendererMetric.GeometryCandidateTriangles, maxMeshlets * 128);
+    }
+    const offsets = GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS;
+    this.copyGeometryCounter("geometryMeshletWorksProduced", queue, offsets.writtenCount);
+    this.copyGeometryCounter("meshletQueueAttempted", queue, offsets.attemptedCount);
+    this.copyGeometryCounter("meshletQueueWritten", queue, offsets.writtenCount);
+    this.copyGeometryCounter("meshletQueueOverflow", queue, offsets.overflowCount);
+    this.copyGeometryCounter("meshletQueueInvalid", queue, offsets.invalidCount);
+    if (product) {
+      this.owner.runtime.recordMetric(
+        this.frame,
+        RendererMetric.MeshletQueueConsumed,
+        "not-instrumented",
+        null,
+        "Product raster does not update a per-record consumed counter"
+      );
+      this.producedCounters.add("geometryProductQueueBytes");
+    } else {
+      this.copyGeometryCounter("meshletQueueConsumed", queue, offsets.consumedCount);
+      this.producedCounters.add("geometryCandidateTriangles");
+    }
+    this.producedCounters.add("geometryMeshletsSelected");
+  }
+
+  private shadowGeometryProduced = false;
+
+  private boundGeometryMetric(metric: RendererMetric, upperBound: number): void {
+    if (!Number.isSafeInteger(upperBound) || upperBound > 0xffffffff) {
+      this.owner.runtime.recordMetric(
+        this.frame,
+        metric,
+        "unavailable",
+        null,
+        "Admitted work exceeds the proven u32 diagnostic accumulation bound"
+      );
+    }
+  }
+
   resolve(encoder: GPUCommandEncoder): void {
     if (this.owner.runtime.isAttemptOpen(this.frame)) {
-      if (this.geometryCountersEnabled && this.geometryProductPath !== null) {
-        const commonGeometryFields: GpuCounterFieldName[] = [
-          "geometryNodesTested",
-          "geometryClustersAccepted",
-          "geometryMeshletsSelected",
-          "geometryQueueBytes",
-          "geometryMeshletWorksProduced",
-          "meshletQueueOverflow",
-          "meshletQueueInvalid"
-        ];
-        const pathFields: GpuCounterFieldName[] = this.geometryProductPath
-          ? ["geometryProductQueueBytes"]
-          : [
-              "geometryCandidateTriangles",
-              "meshletQueueAttempted",
-              "meshletQueueWritten",
-              "meshletQueueConsumed"
-            ];
-        for (const field of [...commonGeometryFields, ...pathFields]) {
-          this.producedCounters.add(field);
-        }
+      if (this.geometryCountersEnabled) {
         for (const counter of GEOMETRY_COUNTERS) {
           if (
             !this.producedCounters.has(counter.field) &&
@@ -162,11 +265,26 @@ export class CommandDiagnostics {
             this.owner.runtime.recordMetric(
               this.frame,
               counter.metric,
-              "not-applicable",
+              this.geometryProductPath === null ||
+                (this.geometryProductPath && counter.field === "geometryCandidateTriangles") ||
+                (!this.geometryProductPath && counter.field === "geometryProductQueueBytes")
+                ? "not-applicable"
+                : "not-instrumented",
               null,
               this.geometryProductPath
-                ? "No equivalent producer on the selected Product geometry path"
-                : "Product MeshletRasterWork is not used on the selected ordinary geometry path"
+                ? "This field was not produced on the selected Product geometry path"
+                : "This field was not produced on the selected ordinary geometry path"
+            );
+          }
+        }
+        if (!this.shadowGeometryProduced) {
+          for (const { metric } of SHADOW_GEOMETRY_COUNTERS) {
+            this.owner.runtime.recordMetric(
+              this.frame,
+              metric,
+              "not-applicable",
+              null,
+              "This attempt did not encode a shadow geometry producer"
             );
           }
         }
@@ -185,13 +303,25 @@ export class CommandDiagnostics {
           );
         }
       }
+      for (const { field, metric } of VISIBILITY_COUNTERS) {
+        if (!this.producedCounters.has(field)) {
+          this.owner.runtime.recordMetric(
+            this.frame,
+            metric,
+            this.geometryProductPath === null ? "not-applicable" : "not-instrumented",
+            null,
+            "This attempt did not encode the final VisibilityKey reducer"
+          );
+        }
+      }
       this.counterTicket =
         this.counterReadback?.encode(encoder, this.owner.counterBuffer!, this.frame) ?? null;
     }
     this.timer.resolve(encoder);
     this.add(
       RendererMetric.ReadbackBytes,
-      (this.timer.evidence()?.readbackBytes ?? 0) + (this.counterTicket ? 848 : 0)
+      (this.timer.evidence()?.readbackBytes ?? 0) +
+        (this.counterTicket ? GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE : 0)
     );
   }
 

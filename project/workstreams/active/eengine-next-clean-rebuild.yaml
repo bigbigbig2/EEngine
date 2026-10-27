@@ -25,9 +25,9 @@ goal: >-
   historical measurements retain their original device and thermal-state identity.
 
 currentSlice:
-  id: devtools-stage3-geometry-work-metrics
-  title: DevTools Stage 3 Geometry work metrics
-  status: in_progress
+  id: devtools-b3-render-work-evidence
+  title: DevTools B3 VSM Surface Lighting Temporal work evidence
+  status: not_started
   goal: >-
     Execute only the current owner slice in the execution authority, close its
     producer-to-consumer path and focused verification, then stop at the next

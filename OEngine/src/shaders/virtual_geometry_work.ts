@@ -13,7 +13,7 @@ import { VIRTUAL_GEOMETRY_PRODUCT_WGSL } from "./virtual_geometry_product.js";
 import { GEOMETRY_LAYOUT_V4 as L } from "../assets/GeometryLayoutV4.generated.js";
 
 const COUNTER_MESHLET_WORKS = counterByteOffset("geometryMeshletWorksProduced") / 4;
-const COUNTER_QUEUE_BYTES = counterByteOffset("geometryQueueBytes") / 4;
+const COUNTER_MESHLETS_SELECTED = counterByteOffset("geometryMeshletsSelected") / 4;
 const COUNTER_PRODUCT_QUEUE_BYTES = counterByteOffset("geometryProductQueueBytes") / 4;
 const COUNTER_INVALID = counterByteOffset("meshletQueueInvalid") / 4;
 const COUNTER_OVERFLOW = counterByteOffset("meshletQueueOverflow") / 4;
@@ -245,6 +245,9 @@ fn generate_virtual_geometry_work(@builtin(workgroup_id) group: vec3u,
       count += product_selected[local];
     }
     product_group_base = 0xffffffffu;
+    if ((product_settings.flags & ${GPU_PRODUCT_MESHLET_WORK_SETTINGS_FLAGS.Counters}u) != 0u) {
+      atomicAdd(&product_counters[${COUNTER_MESHLETS_SELECTED}u], count);
+    }
     if (count != 0u) { product_group_base = product_reserve(count); }
   }
   workgroupBarrier();
@@ -271,8 +274,9 @@ fn finalize_virtual_geometry_work() {
     atomicStore(&product_draw.instance_count, written);
   }
   if ((product_settings.flags & ${GPU_PRODUCT_MESHLET_WORK_SETTINGS_FLAGS.Counters}u) != 0u) {
-    atomicAdd(&product_counters[${COUNTER_MESHLET_WORKS}u], written);
-    atomicAdd(&product_counters[${COUNTER_PRODUCT_QUEUE_BYTES}u], written * 24u);
+    let published = select(0u, written, invalid == 0u && overflow == 0u);
+    atomicAdd(&product_counters[${COUNTER_MESHLET_WORKS}u], published);
+    atomicAdd(&product_counters[${COUNTER_PRODUCT_QUEUE_BYTES}u], published * 24u);
     atomicAdd(&product_counters[${COUNTER_INVALID}u], invalid);
     atomicAdd(&product_counters[${COUNTER_OVERFLOW}u], overflow);
   }

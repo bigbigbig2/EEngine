@@ -1,16 +1,24 @@
-import { RendererInstrumentation, prepareRendererProfile } from "../../.test-dist/devtools/RendererInstrumentation.js";
+import "../webgpu-test-globals.mjs";
+import {
+  RendererInstrumentation,
+  prepareRendererProfile,
+  DEFAULT_RENDERER_DEVTOOLS_BUDGET
+} from "../../.test-dist/devtools/RendererInstrumentation.js";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { GPU_COUNTER_FIELDS, counterByteOffset } from "../../.test-dist/debug/GpuFrameCounters.js";
 import {
-  GPU_COUNTER_FIELDS,
-  counterByteOffset
-} from "../../.test-dist/debug/GpuFrameCounters.js";
+  GEOMETRY_SHADOW_SAMPLE_OFFSET,
+  GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE,
+  SHADOW_GEOMETRY_HEADER_FIELDS
+} from "../../.test-dist/devtools/GeometryMetrics.js";
 import {
   DevToolsRuntime,
   MetricCatalog,
   SAMPLE_STATUSES,
   parseCaptureJson
 } from "../../.test-dist/devtools/index.js";
+import { visibilityCounterDispatchSize } from "../../.test-dist/render/passes/VisibilityCounterPass.js";
 
 const baseMetrics = [
   { id: "cpu.encode", scalar: "f64", origin: "cpu", group: "cpu" },
@@ -593,6 +601,28 @@ test("renderer configuration versions preserve pixel ratio, state identity and a
   }
 });
 
+test("counter profiles negotiate selected capacity without prebuilding every combination", () => {
+  const owner = new RendererInstrumentation({ ...DEFAULT_RENDERER_DEVTOOLS_BUDGET, metricsPerFrame: 32 });
+  try {
+    assert.ok(owner.runtime.profile("live"));
+    assert.equal(owner.runtime.profile("live-geometry"), null);
+    const geometry = prepareRendererProfile(owner.runtime, { mode: "capture", geometryHeaders: true });
+    assert.ok(owner.runtime.profile(geometry).groups.includes("geometry"));
+    assert.throws(
+      () =>
+        prepareRendererProfile(owner.runtime, {
+          mode: "capture",
+          geometryHeaders: true,
+          vsmHeaders: true
+        }),
+      /capacity/
+    );
+    assert.equal(owner.runtime.capacities.reservedTypedArrayBytes, 0);
+  } finally {
+    owner.destroy();
+  }
+});
+
 test("renderer geometry counter profiles are opt-in and bounded to one ABI readback", () => {
   const owner = new RendererInstrumentation();
   try {
@@ -603,34 +633,86 @@ test("renderer geometry counter profiles are opt-in and bounded to one ABI readb
       counterEveryAttempts: 4,
       geometryHeaders: true
     });
-    assert.match(id, /false-true-false$/);
     const profile = owner.runtime.profile(id);
+    assert.equal(profile.mode, "live");
     assert.ok(profile.groups.includes("geometry"));
-    assert.ok(profile.maxReadbackBytesPerSample >= 384 * 16 + 848);
+    assert.equal(profile.maxReadbackBytesPerSample, 384 * 16 + GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE);
     const nodes = owner.runtime.catalog.metrics[owner.runtime.catalog.metricIndex("geometry.nodesTested")];
     assert.equal(nodes.group, "geometry");
     assert.equal(nodes.origin, "gpu");
-    for (const id of ["geometry.queueAttempted", "geometry.queueWritten", "geometry.queueOverflow", "geometry.workProduced"]) {
+    for (const id of [
+      "geometry.queueAttempted",
+      "geometry.queueWritten",
+      "geometry.queueOverflow",
+      "geometry.workProduced"
+    ]) {
       const metric = owner.runtime.catalog.metrics[owner.runtime.catalog.metricIndex(id)];
       assert.equal(metric.group, "geometry");
       assert.equal(metric.origin, "gpu");
     }
-    assert.equal(owner.runtime.catalog.metrics[owner.runtime.catalog.metricIndex("vsm.dirtyPages")].group, "vsm");
+    assert.equal(
+      owner.runtime.catalog.metrics[owner.runtime.catalog.metricIndex("vsm.dirtyPages")].group,
+      "vsm"
+    );
     assert.throws(
       () => prepareRendererProfile(owner.runtime, { mode: "live", visibilityCounters: true }),
+      /Capture-only/
+    );
+    assert.throws(
+      () => prepareRendererProfile(owner.runtime, { mode: "live", producerGroups: ["visibility"] }),
       /Capture-only/
     );
     const visibilityProfile = owner.runtime.profile(
       prepareRendererProfile(owner.runtime, { mode: "capture", visibilityCounters: true })
     );
     assert.ok(visibilityProfile.groups.includes("visibility"));
+    const visibilityMetric =
+      owner.runtime.catalog.metrics[owner.runtime.catalog.metricIndex("visibility.validKeyPixels")];
+    assert.equal(visibilityMetric.semanticVersion, 2);
+    assert.match(visibilityMetric.coverage, /shape only/);
+    for (const id of ["visibility.emptyPixels", "visibility.invalidKeyPixels"]) {
+      const descriptor = owner.runtime.catalog.metrics[owner.runtime.catalog.metricIndex(id)];
+      assert.equal(descriptor.origin, "gpu");
+      assert.equal(descriptor.group, "visibility");
+    }
     const geometryBytes = GPU_COUNTER_FIELDS.find((field) => field.name === "geometryQueueBytes");
     const productBytes = GPU_COUNTER_FIELDS.find((field) => field.name === "geometryProductQueueBytes");
     assert.equal(productBytes.index, 127);
     assert.equal(counterByteOffset("geometryProductQueueBytes"), productBytes.index * 4);
     assert.notEqual(productBytes.index, geometryBytes.index);
     assert.equal(counterByteOffset("geometryProductQueueBytes") + 4 <= 848, true);
+    assert.equal(GEOMETRY_SHADOW_SAMPLE_OFFSET, 848);
+    assert.equal(GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE, 868);
+    for (const { id } of SHADOW_GEOMETRY_HEADER_FIELDS) {
+      const descriptor = owner.runtime.catalog.metrics[owner.runtime.catalog.metricIndex(id)];
+      assert.equal(descriptor.owner, "ShadowGeometryWork");
+      assert.equal(descriptor.group, "geometry");
+      assert.equal(descriptor.origin, "gpu");
+    }
+    assert.equal(nodes.semanticVersion, 2);
+    assert.match(nodes.coverage, /excludes shadow/);
   } finally {
     owner.destroy();
   }
+});
+
+test("visibility reduction bounds its complete pixel and dispatch domain before encoding", () => {
+  assert.deepEqual(visibilityCounterDispatchSize(13, 11), [2, 2]);
+  assert.deepEqual(visibilityCounterDispatchSize(1, 1), [1, 1]);
+  assert.throws(() => visibilityCounterDispatchSize(0, 1), /positive/);
+  assert.throws(() => visibilityCounterDispatchSize(1.5, 8), /positive/);
+  assert.throws(() => visibilityCounterDispatchSize(65536, 65536), /u32/);
+  assert.throws(() => visibilityCounterDispatchSize(17, 8, 2), /dispatch/);
+});
+
+test("frameProfile stays frozen across mode changes and expires with its Store receipt", () => {
+  const { runtime } = fixture();
+  runtime.setMode("live");
+  const frame = runtime.beginAttempt(context());
+  assert.equal(runtime.frameProfile(frame).id, "live");
+  runtime.setMode("off");
+  assert.equal(runtime.frameProfile(frame).id, "live");
+  runtime.endAttempt(frame, "aborted");
+  assert.equal(runtime.frameProfile(frame), null);
+  runtime.dispose();
 });

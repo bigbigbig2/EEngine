@@ -11,6 +11,21 @@ import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import "../webgpu-test-globals.mjs";
 globalThis.GPUBufferUsage = { STORAGE: 128, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64 };
 
+test("instrumentation stages keep their role without changing the following production pass", () => {
+  const graph = new FrameGraph("diagnostic stage role");
+  graph.withStage(
+    "visibility",
+    "VisibilityCounterPass",
+    () => graph.add("diagnostic", {}, () => {}).make_side_effect(),
+    "instrumentation"
+  );
+  graph.withStage("surface", "SurfaceV4", () => graph.add("production", {}, () => {}).make_side_effect());
+  const passes = graph.compile().diagnostics().passes;
+  assert.equal(passes[0].role, "instrumentation");
+  assert.equal(passes[0].stage, "visibility");
+  assert.equal(passes[1].role, "production");
+});
+
 test("explicit stage and owner metadata associate passes without classifying labels", () => {
   const graph = new FrameGraph("native timing ownership");
   graph.withStage("surface", "SurfaceV4", () =>

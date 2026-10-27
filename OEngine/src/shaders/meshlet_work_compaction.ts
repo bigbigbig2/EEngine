@@ -4,7 +4,7 @@ import {
   GPU_GEOMETRY_RECORD_WGSL,
   GPU_GEOMETRY_VERTEX_DECODE_WGSL,
   GPU_MESHLET_RECORD_WGSL,
-  GPU_POSITION_FORMAT,
+  GPU_POSITION_FORMAT
 } from "../gpu/GpuGeometryAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import {
@@ -14,7 +14,7 @@ import {
   GPU_MESHLET_RASTER_FLAGS,
   GPU_MESHLET_RISK_BUCKET_OFFSET,
   GPU_MESHLET_RASTER_WORK_RECORD_STRIDE,
-  GPU_MESHLET_RASTER_WORK_WGSL,
+  GPU_MESHLET_RASTER_WORK_WGSL
 } from "../gpu/GpuMeshletRasterWorkAbi.js";
 import { GPU_VISIBLE_CLUSTER_RECORD_SCHEMA, GPU_WORK_GENERATION_WGSL } from "../gpu/GpuWorkGenerationAbi.js";
 import { PACKED_CAMERA_TYPE } from "./packed_camera.js";
@@ -529,6 +529,7 @@ fn publish_meshlet_work_candidate_counters() {
     }
   }
   if candidate_settings.counters_enabled == 0u { return; }
+  atomicAdd(&candidate_counters[${COUNTER_GEOMETRY_MESHLETS_SELECTED}u], attempted);
   atomicAdd(&candidate_counters[${COUNTER_MESHLET_WORKS}u], written);
   atomicAdd(&candidate_counters[${COUNTER_QUEUE_BYTES}u],
     written * ${GPU_MESHLET_RASTER_WORK_RECORD_STRIDE}u);

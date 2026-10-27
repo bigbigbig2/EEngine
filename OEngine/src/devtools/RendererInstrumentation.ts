@@ -6,13 +6,14 @@ import type { ResourceAccounting } from "../gpu/ResourceAccounting.js";
 import { GPUFrameTimingRing } from "../framegraph/GPUFrameTiming.js";
 import { GpuTimingRuntime } from "./GpuTimingRuntime.js";
 import { GpuMetricReadback } from "./GpuMetricReadback.js";
-import {
-  GPU_COUNTER_BYTE_SIZE,
-  counterByteOffset,
-  type GpuCounterFieldName
-} from "../debug/GpuFrameCounters.js";
+import { counterByteOffset, type GpuCounterFieldName } from "../debug/GpuFrameCounters.js";
 import { NATIVE_SCOPE_CATALOG } from "./NativeScopeCatalog.js";
 import type { StoreBudget } from "./FrameStore.js";
+import {
+  GEOMETRY_SHADOW_SAMPLE_OFFSET,
+  GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE,
+  SHADOW_GEOMETRY_HEADER_FIELDS
+} from "./GeometryMetrics.js";
 
 export const enum RendererMetric {
   PublishedGeometryPages,
@@ -45,7 +46,14 @@ export const enum RendererMetric {
   MeshletQueueConsumed,
   MeshletQueueOverflow,
   MeshletQueueInvalid,
-  GeometryVisiblePixels
+  GeometryVisiblePixels,
+  ShadowQueueAttempted,
+  ShadowQueueWritten,
+  ShadowQueueConsumed,
+  ShadowQueueOverflow,
+  ShadowQueueInvalid,
+  VisibilityEmptyPixels,
+  VisibilityInvalidKeyPixels
 }
 const CPU_METRICS = [
   ["geometry.publishedPages", "GeometryPageStreamingRuntime", "Published pages this attempt", "count"],
@@ -110,24 +118,123 @@ export const VSM_COUNTERS = [
   }
 ] as const;
 export const GEOMETRY_COUNTERS = [
-  { field: "geometryNodesTested", metric: RendererMetric.GeometryNodesTested, id: "geometry.nodesTested", unit: "node", coverage: "selected main-view hierarchy root/traversal/leaf producers" },
-  { field: "geometryClustersAccepted", metric: RendererMetric.GeometryClustersAccepted, id: "geometry.clustersAccepted", unit: "cluster", coverage: "selected main-view hierarchy root/traversal/leaf producers" },
-  { field: "geometryMeshletsSelected", metric: RendererMetric.GeometryMeshletsSelected, id: "geometry.meshletsSelected", unit: "meshlet", coverage: "selected main-view hierarchy leaf and raster-expansion producers" },
-  { field: "geometryQueueBytes", metric: RendererMetric.GeometryQueueBytes, id: "geometry.queueBytes", unit: "byte", coverage: "main-view hierarchy traversal/selection plus ordinary RasterWork payloads; excludes Product MeshletRasterWork payloads" },
-  { field: "geometryProductQueueBytes", metric: RendererMetric.GeometryProductQueueBytes, id: "geometry.productQueueBytes", unit: "byte", coverage: "Product MeshletRasterWork records safely published; payload bytes only" },
-  { field: "geometryMeshletWorksProduced", metric: RendererMetric.GeometryWorkProduced, id: "geometry.workProduced", unit: "record", coverage: "ordinary candidate and Product MeshletRasterWork records successfully published" },
-  { field: "geometryCandidateTriangles", metric: RendererMetric.GeometryCandidateTriangles, id: "geometry.candidateTriangles", unit: "triangle", coverage: "ordinary candidate classifier; Product path not applicable" },
-  { field: "meshletQueueAttempted", metric: RendererMetric.MeshletQueueAttempted, id: "geometry.queueAttempted", unit: "record", coverage: "ordinary candidate reservation; Product path not applicable" },
-  { field: "meshletQueueWritten", metric: RendererMetric.MeshletQueueWritten, id: "geometry.queueWritten", unit: "record", coverage: "ordinary candidate publication; Product path not applicable" },
-  { field: "meshletQueueConsumed", metric: RendererMetric.MeshletQueueConsumed, id: "geometry.queueConsumed", unit: "record", coverage: "ordinary validator consumer; Product path not applicable" },
-  { field: "meshletQueueOverflow", metric: RendererMetric.MeshletQueueOverflow, id: "geometry.queueOverflow", unit: "record", coverage: "ordinary bounded candidate reservation overflow or Product work reservation overflow" },
-  { field: "meshletQueueInvalid", metric: RendererMetric.MeshletQueueInvalid, id: "geometry.queueInvalid", unit: "record", coverage: "ordinary candidate identity/generation rejects or Product work identity rejects" }
+  {
+    field: "geometryNodesTested",
+    metric: RendererMetric.GeometryNodesTested,
+    id: "geometry.nodesTested",
+    unit: "node",
+    coverage: "selected main-view hierarchy root/traversal/leaf producers"
+  },
+  {
+    field: "geometryClustersAccepted",
+    metric: RendererMetric.GeometryClustersAccepted,
+    id: "geometry.clustersAccepted",
+    unit: "cluster",
+    coverage: "selected main-view hierarchy root/traversal/leaf producers"
+  },
+  {
+    field: "geometryMeshletsSelected",
+    metric: RendererMetric.GeometryMeshletsSelected,
+    id: "geometry.meshletsSelected",
+    unit: "meshlet",
+    coverage:
+      "valid meshlets selected by ordinary candidate validation or Product complementary LOD, before bounded reservation"
+  },
+  {
+    field: "geometryQueueBytes",
+    metric: RendererMetric.GeometryQueueBytes,
+    id: "geometry.queueBytes",
+    unit: "byte",
+    coverage:
+      "published hierarchy traversal/selection payloads plus ordinary MeshletRasterWork payloads; excludes Product MeshletRasterWork, staging/scatter traffic, headers and indirect records"
+  },
+  {
+    field: "geometryProductQueueBytes",
+    metric: RendererMetric.GeometryProductQueueBytes,
+    id: "geometry.productQueueBytes",
+    unit: "byte",
+    coverage: "Product MeshletRasterWork records safely published; payload bytes only"
+  },
+  {
+    field: "geometryMeshletWorksProduced",
+    metric: RendererMetric.GeometryWorkProduced,
+    id: "geometry.workProduced",
+    unit: "record",
+    coverage: "final main-view MeshletRasterWork header written count; not executed raster or pixel count"
+  },
+  {
+    field: "geometryCandidateTriangles",
+    metric: RendererMetric.GeometryCandidateTriangles,
+    id: "geometry.candidateTriangles",
+    unit: "triangle",
+    coverage: "ordinary candidate classifier; Product path not applicable"
+  },
+  {
+    field: "meshletQueueAttempted",
+    metric: RendererMetric.MeshletQueueAttempted,
+    id: "geometry.queueAttempted",
+    unit: "record",
+    coverage: "final main-view ordinary or Product work header attempted reservations"
+  },
+  {
+    field: "meshletQueueWritten",
+    metric: RendererMetric.MeshletQueueWritten,
+    id: "geometry.queueWritten",
+    unit: "record",
+    coverage: "final main-view ordinary or Product work header written count, same fact as workProduced"
+  },
+  {
+    field: "meshletQueueConsumed",
+    metric: RendererMetric.MeshletQueueConsumed,
+    id: "geometry.queueConsumed",
+    unit: "record",
+    coverage: "ordinary validator consumer; Product path not applicable"
+  },
+  {
+    field: "meshletQueueOverflow",
+    metric: RendererMetric.MeshletQueueOverflow,
+    id: "geometry.queueOverflow",
+    unit: "record",
+    coverage: "ordinary bounded candidate reservation overflow or Product work reservation overflow"
+  },
+  {
+    field: "meshletQueueInvalid",
+    metric: RendererMetric.MeshletQueueInvalid,
+    id: "geometry.queueInvalid",
+    unit: "record",
+    coverage: "ordinary candidate identity/generation rejects or Product work identity rejects"
+  }
+] as const;
+export const SHADOW_GEOMETRY_COUNTERS = SHADOW_GEOMETRY_HEADER_FIELDS.map((field, index) => ({
+  ...field,
+  metric: RendererMetric.ShadowQueueAttempted + index,
+  byteOffset: GEOMETRY_SHADOW_SAMPLE_OFFSET + index * 4
+}));
+export const VISIBILITY_COUNTERS = [
+  {
+    field: "geometryVisiblePixels",
+    metric: RendererMetric.GeometryVisiblePixels,
+    id: "visibility.validKeyPixels",
+    definition: "Pixels with a shape-valid VisibilityKey (primitive 0..127, excluding sentinels)"
+  },
+  {
+    field: "emptyVisibilityPixels",
+    metric: RendererMetric.VisibilityEmptyPixels,
+    id: "visibility.emptyPixels",
+    definition: "Pixels with the empty VisibilityKey sentinel"
+  },
+  {
+    field: "invalidVisibilityKeys",
+    metric: RendererMetric.VisibilityInvalidKeyPixels,
+    id: "visibility.invalidKeyPixels",
+    definition: "Non-empty pixels with invalid sentinel or primitive outside 0..127"
+  }
 ] as const;
 export const DEFAULT_RENDERER_DEVTOOLS_BUDGET: StoreBudget = Object.freeze({
   liveFrames: 120,
   captureFrames: 64,
   spansPerFrame: 512,
-  metricsPerFrame: 32,
+  metricsPerFrame: 48,
   maxJobs: 32,
   maxObservations: 32,
   maxTopologyVersions: 128,
@@ -149,9 +256,6 @@ export function prepareRendererProfile(
     producerGroups?: readonly string[];
   }
 ): string {
-  if (options.visibilityCounters && options.mode !== "capture") {
-    throw new Error("VisibilityKey full-resolution reducers are Capture-only");
-  }
   const timestamps = options.timestampEveryAttempts ?? (options.mode === "live" ? 4 : 1);
   const counters = options.counterEveryAttempts ?? timestamps;
   const selectedGroups = [
@@ -160,6 +264,9 @@ export function prepareRendererProfile(
     ...(options.visibilityCounters ? ["visibility"] : []),
     ...(options.producerGroups ?? [])
   ];
+  if (selectedGroups.includes("visibility") && options.mode !== "capture") {
+    throw new Error("VisibilityKey full-resolution reducers are Capture-only");
+  }
   if (new Set(selectedGroups).size !== selectedGroups.length) {
     throw new Error("Metric profile producer groups must be unique");
   }
@@ -189,31 +296,32 @@ export function prepareRendererProfile(
         timestampEveryAttempts: timestamps,
         maxGpuIntervals: 384,
         maxReadbackBytesPerSample:
-          384 * 16 + (options.vsmHeaders || options.geometryHeaders || options.visibilityCounters ? GPU_COUNTER_BYTE_SIZE : 0),
+          384 * 16 +
+          (selectedGroups.some((group) => ["vsm", "geometry", "visibility"].includes(group))
+            ? GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE
+            : 0),
         experimentId: null
       },
       runtime.catalog.metrics
         .map((metric, index): MetricSelection => {
-          const enabled =
-            selectedGroups.includes(metric.group);
+          const enabled = selectedGroups.includes(metric.group);
           return {
             metric: index,
             capability: metric.origin === "gpu" && !enabled ? "not-instrumented" : "supported",
             everyAttempts: metric.origin === "gpu" ? counters : 1,
-            reason:
-              metric.origin === "gpu" && !enabled
-                ? "GPU counter group not enabled"
-                : null
+            reason: metric.origin === "gpu" && !enabled ? "GPU counter group not enabled" : null
           };
         })
         .filter((selection) => {
           const metric = runtime.catalog.metrics[selection.metric]!;
-          return metric.group !== "device" &&
+          return (
+            metric.group !== "device" &&
             (metric.origin !== "gpu" ||
               (options.vsmHeaders && metric.group === "vsm") ||
               (options.geometryHeaders && metric.group === "geometry") ||
               (options.visibilityCounters && metric.group === "visibility") ||
-              (options.producerGroups?.includes(metric.group) ?? false));
+              (options.producerGroups?.includes(metric.group) ?? false))
+          );
         })
     );
   }
@@ -223,7 +331,12 @@ export function prepareRendererProfile(
 /** Renderer producer/resource owner, never a second profiler or history. Runtime is the only writer/store. */
 export class RendererInstrumentation {
   readonly runtime: DevToolsRuntime;
-  readonly metricCount = CPU_METRICS.length + VSM_COUNTERS.length + GEOMETRY_COUNTERS.length + 1;
+  readonly metricCount =
+    CPU_METRICS.length +
+    VSM_COUNTERS.length +
+    GEOMETRY_COUNTERS.length +
+    VISIBILITY_COUNTERS.length +
+    SHADOW_GEOMETRY_COUNTERS.length;
   private device: GPUDevice | null = null;
   private accounting: ResourceAccounting | undefined;
   private ring: GPUFrameTimingRing | null = null;
@@ -272,32 +385,61 @@ export class RendererInstrumentation {
         semanticVersion: 1,
         source
       })),
-      ...GEOMETRY_COUNTERS.map(({ id, field, unit }) => ({
+      ...GEOMETRY_COUNTERS.map(({ id, field, unit, coverage }) => ({
         id,
-        owner: GEOMETRY_COUNTERS.find((counter) => counter.id === id)!.coverage.includes("Product") ? "GeometryProductMeshletWork" : "GPUDrivenGeometry",
-        definition: field,
+        owner: "GPUDrivenGeometry",
+        definition: coverage,
         unit,
         scalar: "u32" as const,
         origin: "gpu" as const,
         group: "geometry",
-        coverage: `Selected main-view ${GEOMETRY_COUNTERS.find((counter) => counter.id === id)!.coverage}; not hardware raster totals`,
+        coverage: `Main view only: ${coverage}; excludes shadow work and hardware raster totals`,
         aggregation: "last" as const,
-        semanticVersion: 1,
-        source: field
+        semanticVersion: 2,
+        source: `HierarchicalWorkGenerator / MeshletWorkCandidate / VirtualGeometryMeshletWorkCandidate: ${field}`
       })),
-      {
-        id: "visibility.validKeyPixels",
+      ...VISIBILITY_COUNTERS.slice(0, 1).map(({ id, definition, field }) => ({
+        id,
         owner: "VisibilityCounterPass",
-        definition: "Capture-only VisibilityKey shape-valid pixel count; not generation-valid coverage",
+        definition,
         unit: "pixel",
         scalar: "u32" as const,
         origin: "gpu" as const,
         group: "visibility",
-        coverage: "Main-view VisibilityKey shape scan, selected Capture profile only",
+        coverage:
+          "Final main-view R32Uint from ordinary/Product native winner raster including enabled current-HZB recovery; shape only, no queue generation/identity/triangle validation; Capture-only",
+        aggregation: "last" as const,
+        semanticVersion: 2,
+        source: `VisibilityCounterPass/count_visibility_keys -> ${field}`
+      })),
+      ...SHADOW_GEOMETRY_COUNTERS.map(({ id, headerOffset }) => ({
+        id,
+        owner: "ShadowGeometryWork",
+        definition: `Final shadow MeshletRasterWork header at byte ${headerOffset}`,
+        unit: "record",
+        scalar: "u32" as const,
+        origin: "gpu" as const,
+        group: "geometry",
+        coverage:
+          "Shadow selection/work expansion only; consumed counts ordinary validation, not VSM raster; Product consumed is not instrumented",
         aggregation: "last" as const,
         semanticVersion: 1,
-        source: "geometryVisiblePixels"
-      },
+        source: `ShadowGeometryWork.work.queue[${headerOffset / 4}] before reuse`
+      })),
+      ...VISIBILITY_COUNTERS.slice(1).map(({ id, definition, field }) => ({
+        id,
+        owner: "VisibilityCounterPass",
+        definition,
+        unit: "pixel",
+        scalar: "u32" as const,
+        origin: "gpu" as const,
+        group: "visibility",
+        coverage:
+          "Final main-view R32Uint shape classification; valid + empty + invalid equals internal pixel count; Capture-only",
+        aggregation: "last" as const,
+        semanticVersion: 1,
+        source: `VisibilityCounterPass/count_visibility_keys -> ${field}`
+      })),
       ...["uncapturedErrorCount", "deviceLostCount"].map((name) => ({
         id: "device." + name,
         owner: "GPUDevice",
@@ -322,61 +464,28 @@ export class RendererInstrumentation {
       onInstrumentationIdle: () => this.retire()
     });
     for (const mode of ["live", "capture"] as const) {
-      for (const counters of [false, true]) {
-        for (const geometry of [false, true]) {
-          for (const visibility of [false, true]) {
-          // VisibilityKey reduction scans the full internal-resolution image;
-          // it is an explicitly prepared Capture workload, never a Live profile.
-          if (mode === "live" && visibility) continue;
-          const descriptor: InstrumentationProfile = {
-            id: mode + (counters ? "-vsm" : "") + (geometry ? "-geometry" : "") + (visibility ? "-visibility" : ""),
-            mode,
-            groups: ["host", ...(counters ? ["vsm"] : []), ...(geometry ? ["geometry"] : []), ...(visibility ? ["visibility"] : [])],
-            timestampScopes: NATIVE_SCOPE_CATALOG.filter((scope) => scope.domain === "gpu").map(
-              (scope) => scope.id
-            ),
-            maxGpuIntervals: 384,
-            maxReadbackBytesPerSample: 384 * 16 + (counters || geometry || visibility ? GPU_COUNTER_BYTE_SIZE : 0),
-            timestampEveryAttempts: mode === "live" ? 4 : 1,
-            experimentId: null
-          };
-          this.runtime.registerProfile(
-            descriptor,
-            metrics
-              .map(
-                (metric, index): MetricSelection => {
-                  return {
-                  metric: index,
-                  capability:
-                    metric.origin === "gpu" &&
-                    !((counters && metric.group === "vsm") ||
-                      (geometry && metric.group === "geometry") ||
-                      (visibility && metric.group === "visibility"))
-                      ? "not-instrumented"
-                      : "supported",
-                  everyAttempts: mode === "live" ? 4 : 1,
-                  reason:
-                    metric.origin === "gpu" &&
-                    !((counters && metric.group === "vsm") ||
-                      (geometry && metric.group === "geometry") ||
-                      (visibility && metric.group === "visibility"))
-                      ? "GPU counter group not enabled"
-                      : null
-                  };
-                }
-              )
-              .filter(
-                (selection) =>
-                  metrics[selection.metric]!.group !== "device" &&
-                  (metrics[selection.metric]!.origin !== "gpu" ||
-                    (counters && metrics[selection.metric]!.group === "vsm") ||
-                    (geometry && metrics[selection.metric]!.group === "geometry") ||
-                    (visibility && metrics[selection.metric]!.group === "visibility"))
-              )
-          );
-          }
-        }
-      }
+      // Prepare only the host defaults. Optional counter combinations are
+      // negotiated on demand by prepareRendererProfile against this Store.
+      this.runtime.registerProfile(
+        {
+          id: mode,
+          mode,
+          groups: ["host"],
+          timestampScopes: NATIVE_SCOPE_CATALOG.filter((scope) => scope.domain === "gpu").map(
+            (scope) => scope.id
+          ),
+          maxGpuIntervals: 384,
+          maxReadbackBytesPerSample: 384 * 16,
+          timestampEveryAttempts: mode === "live" ? 4 : 1,
+          experimentId: null
+        },
+        CPU_METRICS.map((_, metric) => ({
+          metric,
+          capability: "supported",
+          everyAttempts: mode === "live" ? 4 : 1,
+          reason: null
+        }))
+      );
     }
     this.runtime.selectProfile("live");
     const liveProfile = this.runtime.profile("live")!;
@@ -534,15 +643,22 @@ export class RendererInstrumentation {
     for (const counter of GEOMETRY_COUNTERS) {
       if (this.runtime.requestMetric(frame, counter.metric) !== null) return true;
     }
-    return this.runtime.requestMetric(frame, RendererMetric.GeometryVisiblePixels) !== null;
+    return VISIBILITY_COUNTERS.some(({ metric }) => this.runtime.requestMetric(frame, metric) !== null);
   }
   sampleGeometryCounters(frame: FrameHandle | null): boolean {
-    return frame !== null && this.counterBuffer !== null &&
-      GEOMETRY_COUNTERS.some(({ metric }) => this.runtime.requestMetric(frame, metric) !== null);
+    return (
+      frame !== null &&
+      this.counterBuffer !== null &&
+      GEOMETRY_COUNTERS.some(({ metric }) => this.runtime.requestMetric(frame, metric) !== null)
+    );
   }
   sampleVisibilityCounters(frame: FrameHandle | null): boolean {
-    return frame !== null && this.counterBuffer !== null &&
-      this.runtime.requestMetric(frame, RendererMetric.GeometryVisiblePixels) !== null;
+    return (
+      frame !== null &&
+      this.counterBuffer !== null &&
+      this.runtime.frameProfile(frame)?.mode === "capture" &&
+      VISIBILITY_COUNTERS.some(({ metric }) => this.runtime.requestMetric(frame, metric) !== null)
+    );
   }
 
   get visibilityDiagnostics(): boolean {
@@ -570,11 +686,20 @@ export class RendererInstrumentation {
   }
 
   private prepare(profile: InstrumentationProfile): void {
+    if (profile.groups.includes("visibility") && profile.mode !== "capture") {
+      throw new Error("VisibilityKey full-resolution reducers are Capture-only");
+    }
     if (!this.device || !this.accounting) {
       throw new Error("Initialize the Renderer before enabling DevTools");
     }
     if (profile.maxGpuIntervals > 384) {
       throw new RangeError("Renderer timestamp profile exceeds its prepared 384 interval capacity");
+    }
+    if (
+      GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE > this.device.limits.maxBufferSize ||
+      GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE > this.device.limits.maxStorageBufferBindingSize
+    ) {
+      throw new RangeError("GPU diagnostics sample exceeds device buffer limits");
     }
     if ((this.retiringRing?.evidence().slots ?? 0) > 0 || (this.retiringReadback?.stats.pending ?? 0) > 0) {
       throw new RangeError(
@@ -590,37 +715,54 @@ export class RendererInstrumentation {
       this.ring = ring;
       this.timing = new GpuTimingRuntime(this.runtime, ring);
     }
-    if ((profile.groups.includes("vsm") || profile.groups.includes("geometry") || profile.groups.includes("visibility")) && !this.counterBuffer) {
+    if (
+      (profile.groups.includes("vsm") ||
+        profile.groups.includes("geometry") ||
+        profile.groups.includes("visibility")) &&
+      !this.counterBuffer
+    ) {
       const buffer = this.device.createBuffer({
-        label: "DevTools/VSM header sample",
-        size: GPU_COUNTER_BYTE_SIZE,
+        label: "DevTools/GPU counter sample",
+        size: GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | GPUBufferUsage.STORAGE
       });
       try {
         this.readback = new GpuMetricReadback(this.device, this.runtime, {
-          byteLength: GPU_COUNTER_BYTE_SIZE,
+          byteLength: GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE,
           label: "DevTools/GPU counters",
           accounting: this.accounting,
-        fields: [...VSM_COUNTERS, ...GEOMETRY_COUNTERS, { field: "geometryVisiblePixels" as const, metric: RendererMetric.GeometryVisiblePixels }].map(({ field, metric }) => ({
-            metric,
-            byteOffset: counterByteOffset(field),
-            encoding: "u32" as const
-          }))
+          fields: [
+            ...[...VSM_COUNTERS, ...GEOMETRY_COUNTERS, ...VISIBILITY_COUNTERS].map(({ field, metric }) => ({
+              metric,
+              byteOffset: counterByteOffset(field),
+              encoding: "u32" as const
+            })),
+            ...SHADOW_GEOMETRY_COUNTERS.map(({ metric, byteOffset }) => ({
+              metric,
+              byteOffset,
+              encoding: "u32" as const
+            }))
+          ]
         });
         this.counterHandle = this.accounting.created(
-          { kind: "buffer", category: "profiler", owner: "DevTools/GPU counters", bytes: GPU_COUNTER_BYTE_SIZE },
+          {
+            kind: "buffer",
+            category: "profiler",
+            owner: "DevTools/GPU counters",
+            bytes: GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE
+          },
           buffer
         );
         this.counterBuffer = buffer;
       } catch (error) {
         buffer.destroy();
-    if (createdRing) {
-      this.ring?.destroy();
-      this.retiringRing = this.ring;
-      this.ring = null;
-      this.timing = null;
-    }
-    throw error;
+        if (createdRing) {
+          this.ring?.destroy();
+          this.retiringRing = this.ring;
+          this.ring = null;
+          this.timing = null;
+        }
+        throw error;
       }
     }
   }
@@ -697,5 +839,16 @@ function assertRendererMetricCatalogOrder(catalog: MetricCatalog): void {
     catalog.metricIndex("visibility.validKeyPixels") !== expected
   ) {
     throw new Error("Visibility metric ordinal does not match catalog order");
+  }
+  expected++;
+  for (const { id, metric } of SHADOW_GEOMETRY_COUNTERS) {
+    if (metric !== expected || catalog.metricIndex(id) !== expected++) {
+      throw new Error(`Shadow geometry metric ordinal does not match catalog order for '${id}'`);
+    }
+  }
+  for (const { id, metric } of VISIBILITY_COUNTERS.slice(1)) {
+    if (metric !== expected || catalog.metricIndex(id) !== expected++) {
+      throw new Error(`Visibility metric ordinal does not match catalog order for '${id}'`);
+    }
   }
 }

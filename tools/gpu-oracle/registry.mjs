@@ -11,6 +11,23 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "devtools-visibility",
+    file: "OEngine/tests/oracle/devtools-visibility-gpu.mjs",
+    url: "/OEngine/tests/oracle/devtools-visibility-gpu.mjs",
+    entry: "runDevToolsVisibilityGpu",
+    timeoutMs: 120000,
+    description: "Actual VisibilityKey reduction and ordinary/Product final pixels, frozen Capture profiles, resize, missing producer and device recovery."
+  }),
+  Object.freeze({
+    name: "devtools-geometry",
+    file: "OEngine/tests/oracle/devtools-geometry-gpu.mjs",
+    url: "/OEngine/tests/oracle/devtools-geometry-gpu.mjs",
+    entry: "runDevToolsGeometryGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description: "Actual ordinary/Product main/shadow Geometry headers, selection, Live/Capture, abort/retry, empty frame and retirement."
+  }),
+  Object.freeze({
     name:"devtools-cutover",
     file:"OEngine/tests/oracle/devtools-cutover-gpu.mjs",
     url:"/OEngine/tests/oracle/devtools-cutover-gpu.mjs",

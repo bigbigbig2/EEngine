@@ -1,7 +1,7 @@
 import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { virtualGeometryShadowWorkWgsl } from "../shaders/virtual_geometry_work.js";
 import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
-import { GPU_COUNTER_BYTE_SIZE } from "../debug/GpuFrameCounters.js";
+import { GPU_COUNTER_BYTE_SIZE, counterByteOffset } from "../debug/GpuFrameCounters.js";
 import { HIERARCHY_LOD_ANCHOR_BYTES } from "../shaders/hierarchy_lod.js";
 import type {
   ResourceAccounting,
@@ -468,6 +468,11 @@ export class MeshletWorkCandidate {
 
   encode(command: ShadeGPUCommandContext, prepared: PreparedMeshletWorkCandidate): void {
     const state = this.requireState(prepared);
+    // Hierarchy leaf/triangle expansion has its own selection count. The native
+    // meshlet route replaces it with validated candidates before reservation.
+    if (state.countersEnabled) {
+      command.gpu_encoder.clearBuffer(state.counterBuffer, counterByteOffset("geometryMeshletsSelected"), 4);
+    }
     const pipelines = this.pipelines.get(state.compactionPath)!;
     this.encodeDirect(command.gpu_encoder, "prepare", pipelines.prepare, state.writeBindGroup, false);
     this.encodeDirect(
@@ -1037,7 +1042,12 @@ export class VirtualGeometryMeshletWorkCandidate {
     shadowTiles?: GPUBuffer
   ): void {
     const state = this.requireState(prepared);
-    const prepare = beginNativeComputePass(command.gpu_encoder, 125, { label: "S1 Product MeshletWork prepare" });
+    if (state.countersEnabled) {
+      command.gpu_encoder.clearBuffer(state.counterBuffer, counterByteOffset("geometryMeshletsSelected"), 4);
+    }
+    const prepare = beginNativeComputePass(command.gpu_encoder, 125, {
+      label: "S1 Product MeshletWork prepare"
+    });
     prepare.setPipeline(this.preparePipeline.requirePrepared());
     prepare.setBindGroup(0, state.bindGroup);
     prepare.setBindGroup(1, state.dispatchGroup);
@@ -1050,7 +1060,9 @@ export class VirtualGeometryMeshletWorkCandidate {
       0,
       GPU_DISPATCH_INDIRECT_ARGS_SIZE
     );
-    const pass = beginNativeComputePass(command.gpu_encoder, 126, { label: "S1 Product MeshletWork expansion" });
+    const pass = beginNativeComputePass(command.gpu_encoder, 126, {
+      label: "S1 Product MeshletWork expansion"
+    });
     pass.setPipeline(this.pipeline.requirePrepared());
     pass.setBindGroup(0, state.bindGroup);
     if (this.shadow) {

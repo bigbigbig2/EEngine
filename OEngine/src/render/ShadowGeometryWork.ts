@@ -267,6 +267,12 @@ export class ShadowGeometryWork {
     } else {
       this.ordinary.encode(command, prepared.work);
     }
+    command.diagnostics?.geometryWorkProduced(
+      prepared.work.queue,
+      prepared.work.productMode === true,
+      "shadow",
+      job.runtime.hierarchyRasterWorkCapacity
+    );
     this.graphics.frame_instances.encode(command.gpu_encoder, prepared.instances);
     prepared.bounds.encode(command, job.shadowFrame.lightView, allocation);
   }

@@ -13,6 +13,14 @@ verifies:
     - OEngine/src/render/FrameCoordinator.ts
     - OEngine/src/render/pipeline/RendererCore.ts
     - OEngine/src/render/program/FrameProgramLowering.ts
+    - OEngine/src/render/passes/PackedVisibilityPass.ts
+    - OEngine/src/render/passes/VisibilityCounterPass.ts
+    - OEngine/src/gpu/GpuVisibilityKeyAbi.ts
+    - OEngine/src/render/ShadowGeometryWork.ts
+    - OEngine/src/render/MeshletWorkCandidate.ts
+    - OEngine/src/shaders/hierarchical_work_generation.ts
+    - OEngine/src/shaders/meshlet_work_compaction.ts
+    - OEngine/src/shaders/virtual_geometry_work.ts
     - examples/shared/devtools-host.ts
     - validation
 ---
@@ -163,10 +171,52 @@ CPU 只使用 `performance.now()` host clock，分别记录 scene/view prepare�
 - CPU/host：geometry published pages、view prepare、FrameGraph cache、command upload/copy/clear/readback bytes、VSM generation revisions。
 - VSM：invalidation/dirty/selected/pending pages（来自 VSM depth/allocation/raster producer；无执行分支时不可写 0）。
 - Geometry：nodes tested、clusters accepted、meshlets selected、queue bytes、Product queue bytes、work produced、candidate triangles、attempted/written/consumed/overflow/invalid；ordinary 与 Product path 的不适用项必须分开。
-- Visibility：`visibility.validKeyPixels` 仅在真实 reducer/product 写入且 profile 明确覆盖时 available；Live 不自动启动 full-resolution reducer。
+- Visibility：最终主视图 VisibilityKey 的 shape-valid、empty、invalid 三类像素；仅显式 Capture profile 的真实 reducer 写入后 available；Live 禁止 full-resolution reducer。
 - Surface/Material、Lighting/GI、Temporal/Post：当前以真实 native scopes 和已有 owner facts 为主；没有独立 producer 时明确 `not-instrumented`，不伪造 shader 子阶段或 cache miss。
 
 未来 owner（VT、更多 GI、局部阴影等）只在启动模块时从真实 source 设计接入，不预建通用 effect framework。
+
+### 3.3 Geometry 指标的精确合同
+
+`geometry.*` 的既有十二项 GPU 指标只覆盖 main view；`geometry.shadow.queue*` 单独覆盖 shadow work。两者不得相加后称为整个 Renderer 的工作总量。
+
+| 指标 | 真实来源与边界 |
+|---|---|
+| `nodesTested / clustersAccepted` | hierarchy root/traversal 的访问节点及成功发布的 VisibleCluster；不包含未通过 instance 过滤的所有原始节点 |
+| `meshletsSelected` | ordinary candidate 有效性验证或 Product complementary LOD 后、bounded reservation 前选中的 meshlets；不从 hierarchy triangle expansion、容量或最终 written 数猜测 |
+| `queueBytes` | 成功发布的 hierarchy traversal/selection payload 加 ordinary MeshletRasterWork payload；不含 Product MeshletRasterWork、staging/scatter 的重复流量、header、indirect 或硬件带宽 |
+| `productQueueBytes` | Product finalize 后有效发布的 MeshletRasterWork payload；失败 cut 为 0；ordinary 为 `not-applicable` |
+| `workProduced / queueWritten` | 同一 final main work header 的 written count，两者是同源事实，不是不同阶段可相加的工作量 |
+| `queueAttempted / queueOverflow / queueInvalid` | final main work header 的 reservation、overflow、invalid 事实；不是 culling ratio，也不是 raster/像素计数 |
+| `queueConsumed` | ordinary GPU validation consumer 的读记录数；Product raster 没有同义 writer，明确 `not-instrumented` |
+| `candidateTriangles` | ordinary risk classifier 处理的实际候选 triangle 总数；Product 为 `not-applicable` |
+| `geometry.shadow.queueAttempted/Written/Consumed/Overflow/Invalid` | ShadowGeometryWork 完成 expansion/validation 后、复用前的独立 header。Product consumed 仍为 `not-instrumented`；无 shadow producer 为 `not-applicable` |
+
+main 的十二项 descriptor 使用 semanticVersion 2，保留稳定 id；离线比较必须检查版本。Shadow 只登记这五项实际 header，不为补全表格制造 shadow hierarchy、triangle 或 pixel 指标。StickyFailure header 的 overflow/invalid 是该 workset 保留的失败状态，可跨帧持续；不是每帧新增失败的累计和。
+
+producer receipt 仅在真实 encode 完成后登记，不能根据 profile 或 geometry path 预填 available。没有执行 main producer 的 empty frame 显示 `not-applicable`；声明了路径却漏生产显示 `not-instrumented`；abort 由统一 attempt 合同使 pending 终态化。所协商工作上界不能证明 u32 累计不会溢出时，该累计指标返回 `unavailable`，不把可能回卷的数值当事实。
+
+所有指标仍走既有 `GpuMetricReadback -> FrameStore -> FrameQueries/Capture`。原 848B counter ABI 保持原 offset；同一个诊断缓冲尾部另放 20B shadow header sample，总 payload 868B，仍用一套三槽 readback。默认仅注册 host Live/Capture；可选 counter profile 按请求与 Store 容量协商，不预注册各 group 的笛卡尔组合。
+
+### 3.4 Visibility 指标的精确合同
+
+唯一输入为 `lowerVisibility` 返回的最终 internal-resolution、单 mip/layer/sample 的完整 R32Uint VisibilityKey 纹理：ordinary/Product native winner raster，以及启用时的 Product current-HZB late recovery 后版本。不声称覆盖未接入的独立软件 raster、shadow、透明或全 Renderer 像素。
+
+| 指标 | GPU 分类条件与含义 |
+|---|---|
+| `visibility.validKeyPixels`（semanticVersion 2） | 不是下面两类的 key，且高8位 primitive index ≤127；只是编码形状有效，不验证 work slot 是否存在、generation/identity、真实 triangle 或材质引用 |
+| `visibility.emptyPixels` | key 为 `0xffffffff` 的背景像素 |
+| `visibility.invalidKeyPixels` | key 为 `0xfffffffe`，或非 empty key 的高8位 primitive index >127；不是所有潜在坏引用的总数 |
+
+三项互斥且完整覆盖输入，available 时总和等于 internal width × height。`validKeyPixels` 是最终胜出像素的形状覆盖，不是执行过的 fragments、overdraw、Surface lanes 或 shading 工作量；与耗时相关不能直接证明瓶颈。
+
+数据链为最终纹理 → 原 `VisibilityCounterPass/count_visibility_keys` → 原 counter buffer 三个固定 offset → 同一868B readback → 原 FrameKey/issued receipt → Store → query/Capture。每个采样 attempt 开头清整个诊断 buffer，实际 reducer encode 成功后才登记三项 producer receipt，复制采样后才允许后帧复用。没有主视图产品为 `not-applicable`；有 geometry route 却漏 reducer 为 `not-instrumented`；未选 group 不产生该组样本，未到采样期为 `not-sampled`；丢槽/map/device 失败沿统一 dropped/unavailable 合同，不把 clear 后的零当产出。
+
+Profile 在 attempt begin 冻结；图布局和 cache key 从该 frame 的 profile 读取，不读取可能在异步准备期间改变的全局模式。Capture visibility selection 进入图身份，采样频率只控制执行，不逐帧编译；resize 使用新尺寸图，恢复使用新 session/device owner。Off/Live 图不包含 reducer；管线仅在显式选中时冷准备，不在 Renderer 初始化无条件编译。`visibilityCounters` 和 `producerGroups` 两个请求入口均拒绝 Live visibility。
+
+Scope 225 和对应 FrameGraph pass 的 role 均为 `instrumentation`，只包围这次 compute pass；计入可见采集开销，从 production native scope sum 排除。clear/header copy/resolve 等未被独立 timestamp 包围的成本不包含在225中，不能称为诊断总成本。无 timestamp feature 时三项计数仍可 available，225 时间为 unavailable。
+
+**Cost Card**：复用已有8×8树归约，读取4B × internal pixels；每组64 lanes、1KiB workgroup shared storage、初始同步加6轮 reduction/barrier、3次全局 atomicAdd；一条 dispatch，无新增 submit、纹理、counter buffer、ring 或868B payload 增量。像素总量超过u32或dispatch尺寸超过 device limit 时拒绝，不截断；绑定时检查完整纹理尺寸/格式和 attempt-owned counter buffer。采样0/50/100%分别无 scan/半数 attempts scan/全部 attempts scan，最坏每采样帧一个全分辨率 scan；忙槽仍 drop 不扩容。额外 empty/invalid 输出复用原归约，不增加扫描；实际净成本在集成期对称测量，不预报性能收益。
 
 ## 4. Off / Live / Capture
 
@@ -240,7 +290,7 @@ interface DevToolsControlPort {
 5. Geometry/VSM/Resources 三个真实数据页；Surface/Material/Lighting 先显示 scope 和已存在事实，缺失明确 disabled。
 6. Debug Views 页只显示 `RenderDebugView` capability；选择视图时提示 altered workload 和额外资源 consumer。
 
-后续扩展按同一 read/control port 增加 Visibility reducer、Streaming/Startup jobs、Compare、Perfetto 链接，不改 runtime ownership。
+UI 后续扩展按同一 read/control port 展示显式 Capture 的 Visibility 三类证据、Streaming/Startup jobs、Compare、Perfetto 链接，不改 runtime ownership；Visibility reducer 是采集层 owner，不由 UI 管理。
 
 ### 6.3 关键交互
 
@@ -278,7 +328,7 @@ Resource 页面显示 `ResourceAccounting.snapshot()` 的 tracked logical bytes�
 
 当前必须实现：唯一 Store/identity、native timing、真实 work evidence、resource observation、Capture/JSON、首期 UI 和状态/覆盖显示。
 
-允许后置：Visibility/Smoothing reducer、更多 GI/VT/局部阴影指标、Streaming jobs、Perfetto compare、更多 debug products；每次扩展从真实 owner source 开始。
+允许后置：更深的 Visibility 引用有效性检查、Smoothing reducer、更多 GI/VT/局部阴影指标、Streaming jobs、Perfetto compare、更多 debug products；每次扩展从真实 owner source 开始。
 
 不实现：通用 telemetry 平台、任意对象 inspector、统一 effect history/cache/proof store、GPU hardware counters（WebGPU 未提供）、CPU/GPU 校准时间线、每 dispatch timestamp、为未来模块预建 generic plugin framework。
 

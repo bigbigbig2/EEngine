@@ -930,6 +930,6 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     owner: "VisibilityCounterPass",
     name: "VisibilityCounterPass/constructComputePass/225",
     domain: "gpu",
-    role: "production"
+    role: "instrumentation"
   }
 ];

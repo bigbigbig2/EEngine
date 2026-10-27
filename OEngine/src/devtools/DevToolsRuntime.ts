@@ -186,6 +186,11 @@ export class DevToolsRuntime {
   profile(id: string): InstrumentationProfile | null {
     return this.profiles.get(id)?.descriptor ?? null;
   }
+  /** Frozen sampling contract for this receipt; expired frames return null. */
+  frameProfile(frame: FrameHandle): InstrumentationProfile | null {
+    const id = this.store?.profileId(frame);
+    return id ? this.profiles.get(id)!.descriptor : null;
+  }
   get revision(): number {
     return this.publication;
   }

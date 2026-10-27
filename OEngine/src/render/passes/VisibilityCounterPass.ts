@@ -5,14 +5,13 @@ import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { CachedComputePipelineDescriptor } from "../../gpu/GPUDescriptorCaches.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
+import { resolveTextureView } from "../RenderTargetViews.js";
 
 export const VISIBILITY_COUNTER_WORKGROUP_SIZE = 8;
 const WORKGROUP_ELEMENT_COUNT = VISIBILITY_COUNTER_WORKGROUP_SIZE * VISIBILITY_COUNTER_WORKGROUP_SIZE;
 const EMPTY_PIXEL_INDEX = counterByteOffset("emptyVisibilityPixels") / 4;
 const INVALID_KEY_INDEX = counterByteOffset("invalidVisibilityKeys") / 4;
 const GEOMETRY_VISIBLE_PIXEL_INDEX = counterByteOffset("geometryVisiblePixels") / 4;
-
-export type VisibilityCounterContract = "visibility-key";
 
 export const VISIBILITY_COUNTER_WGSL = /* wgsl */ `
 ${GPU_VISIBILITY_KEY_WGSL}
@@ -78,77 +77,76 @@ const VISIBILITY_COUNTER_LAYOUT: GPUBindGroupLayoutDescriptor = {
     {
       binding: 0,
       visibility: GPUShaderStage.COMPUTE,
-      texture: { sampleType: "uint", viewDimension: "2d" },
+      texture: { sampleType: "uint", viewDimension: "2d" }
     },
     {
       binding: 1,
       visibility: GPUShaderStage.COMPUTE,
-      buffer: { type: "storage" },
-    },
-  ],
+      buffer: { type: "storage" }
+    }
+  ]
 };
 
-const VISIBILITY_COUNTER_PIPELINES: Readonly<
-  Record<VisibilityCounterContract, CachedComputePipelineDescriptor>
-> = Object.freeze({
-  "visibility-key": createPipeline("count_visibility_keys", "VisibilityKey"),
-});
-
-function createPipeline(
-  entryPoint: "count_visibility_keys",
-  contractLabel: string,
-): CachedComputePipelineDescriptor {
-  return {
-    label: `R0 visibility pixel counters/${contractLabel}`,
-    layout: {
-      label: `R0 visibility counters/${contractLabel}/layout`,
-      bindGroupLayouts: [VISIBILITY_COUNTER_LAYOUT],
+const VISIBILITY_COUNTER_PIPELINE: CachedComputePipelineDescriptor = {
+  label: "DevTools/VisibilityKey shape reduction",
+  layout: {
+    label: "DevTools/VisibilityKey shape reduction/layout",
+    bindGroupLayouts: [VISIBILITY_COUNTER_LAYOUT]
+  },
+  compute: {
+    module: {
+      label: "DevTools/VisibilityKey shape reduction",
+      code: VISIBILITY_COUNTER_WGSL
     },
-    compute: {
-      module: {
-        label: `R0 visibility pixel counters/${contractLabel}`,
-        code: VISIBILITY_COUNTER_WGSL,
-      },
-      entryPoint,
-    },
-  };
-}
+    entryPoint: "count_visibility_keys"
+  }
+};
 
 export class VisibilityCounterPass {
   async preparePipelines(graphics: GraphicsContext): Promise<void> {
-    await graphics.compute_pipelines.prepare(VISIBILITY_COUNTER_PIPELINES["visibility-key"]);
+    await graphics.compute_pipelines.prepare(VISIBILITY_COUNTER_PIPELINE);
   }
   addToGraph(
     graph: FrameGraph,
     size: { width: number; height: number },
-    inputs: { visibility: ResourceId; counters: ResourceId },
-    contract: VisibilityCounterContract = "visibility-key",
-    sampling: Readonly<{ enabled: boolean }> = { enabled: true },
+    inputs: { visibility: ResourceId; counters: ResourceId }
   ): ResourceId {
     const dispatch = visibilityCounterDispatchSize(size.width, size.height);
     const builder = graph.add(
-      `R0 visibility pixel counters/${contract}`,
-      { dispatch, contract },
+      "DevTools/VisibilityKey shape reduction",
+      { dispatch, width: size.width, height: size.height },
       (data, resources, context) => {
         const command = requireCommandContext(context.encoder);
-        if (!sampling.enabled || !command.diagnostics?.visibilityCountersEnabled) {
+        if (!command.diagnostics?.visibilityCountersEnabled) {
           return;
         }
-        const pass = command.constructComputePass({
-          prepared: true,
-          label: "R0 visibility pixel counters",
-          pipeline: VISIBILITY_COUNTER_PIPELINES[data.contract],
-          bindings: [
-            [
-              resolveTextureView(resources.get(inputs.visibility)),
-              { buffer: resolveBuffer(resources.get(inputs.counters)) },
-            ],
-          ],
-        }, 225);
+        visibilityCounterDispatchSize(
+          data.width,
+          data.height,
+          command.device.limits.maxComputeWorkgroupsPerDimension
+        );
+        const texture = requireFullVisibilityTexture(
+          resources.get(inputs.visibility),
+          data.width,
+          data.height
+        );
+        const counters = resolveBuffer(resources.get(inputs.counters));
+        if (counters !== command.diagnostics.owner.counterBuffer) {
+          throw new Error("Visibility diagnostics must write the attempt-owned counter buffer");
+        }
+        const pass = command.constructComputePass(
+          {
+            prepared: true,
+            label: "DevTools/VisibilityKey shape reduction",
+            pipeline: VISIBILITY_COUNTER_PIPELINE,
+            bindings: [[resolveTextureView(texture), { buffer: counters }]]
+          },
+          225
+        );
         pass.dispatchWorkgroups(data.dispatch[0], data.dispatch[1], 1);
         pass.end();
-        command.diagnostics.producedCounter("geometryVisiblePixels");
-      },
+        command.diagnostics.visibilityProduced();
+      }
     );
     builder.read(inputs.visibility);
     const nextCounters = builder.write(inputs.counters);
@@ -157,13 +155,25 @@ export class VisibilityCounterPass {
   }
 }
 
-export function visibilityCounterDispatchSize(width: number, height: number): [number, number] {
+export function visibilityCounterDispatchSize(
+  width: number,
+  height: number,
+  maxWorkgroupsPerDimension = 65535
+): [number, number] {
   assertPositiveInteger(width, "width");
   assertPositiveInteger(height, "height");
-  return [
+  assertPositiveInteger(maxWorkgroupsPerDimension, "maxWorkgroupsPerDimension");
+  if (!Number.isSafeInteger(width * height) || width * height > 0xffffffff) {
+    throw new RangeError("Visibility pixel count exceeds the u32 counter capacity");
+  }
+  const dispatch: [number, number] = [
     Math.ceil(width / VISIBILITY_COUNTER_WORKGROUP_SIZE),
-    Math.ceil(height / VISIBILITY_COUNTER_WORKGROUP_SIZE),
+    Math.ceil(height / VISIBILITY_COUNTER_WORKGROUP_SIZE)
   ];
+  if (dispatch[0] > maxWorkgroupsPerDimension || dispatch[1] > maxWorkgroupsPerDimension) {
+    throw new RangeError("Visibility reduction exceeds the device dispatch dimensions");
+  }
+  return dispatch;
 }
 
 function requireCommandContext(value: unknown): ShadeGPUCommandContext {
@@ -185,18 +195,27 @@ function resolveBuffer(value: unknown): GPUBuffer {
   throw new Error("VisibilityCounterPass expected a GPUBuffer");
 }
 
-function resolveTextureView(value: unknown): GPUTextureView {
-  if (!value || typeof value !== "object") {
-    throw new Error("VisibilityCounterPass expected a texture resource");
+function requireFullVisibilityTexture(value: unknown, width: number, height: number): GPUTexture {
+  const context = value as { isGPUTextureContext?: boolean; gpu_texture?: GPUTexture } | null;
+  const texture = (context?.isGPUTextureContext ? context.gpu_texture : value) as GPUTexture | null;
+  if (
+    !texture ||
+    texture.width !== width ||
+    texture.height !== height ||
+    texture.format !== "r32uint" ||
+    texture.dimension !== "2d" ||
+    texture.depthOrArrayLayers !== 1 ||
+    texture.mipLevelCount !== 1 ||
+    texture.sampleCount !== 1 ||
+    (texture.usage & GPUTextureUsage.TEXTURE_BINDING) === 0
+  ) {
+    throw new Error("Visibility reduction requires the complete internal-resolution R32Uint texture");
   }
-  if ("createView" in value && typeof (value as { createView?: unknown }).createView === "function") {
-    return (value as { createView: () => GPUTextureView }).createView();
-  }
-  return value as GPUTextureView;
+  return texture;
 }
 
 function assertPositiveInteger(value: number, name: string): void {
-  if (!Number.isInteger(value) || value <= 0) {
+  if (!Number.isSafeInteger(value) || value <= 0) {
     throw new RangeError(`${name} must be a positive integer`);
   }
 }

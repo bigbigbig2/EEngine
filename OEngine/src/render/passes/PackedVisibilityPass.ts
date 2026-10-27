@@ -468,6 +468,13 @@ export class PackedVisibilityPass {
         demandFrameRevisionLow: job.demandFrameRevisionLow,
       },
     );
+    command.diagnostics?.geometryHierarchyProduced({
+      traversalCapacity: job.runtime.hierarchyTraversalCapacity,
+      visibleClusterCapacity: job.runtime.hierarchyVisibleClusterCapacity,
+      rounds: generated.encodedRoundCount,
+      meshletCapacity: job.runtime.hierarchyRasterWorkCapacity,
+      product: job.virtualGeometry !== undefined
+    });
     if (job.streamingRuntime !== undefined) {
       if (generated.pageDemand === null) {
         throw new Error("Geometry page streaming requires virtual geometry work");
@@ -490,6 +497,12 @@ export class PackedVisibilityPass {
     } else {
       this.meshletCandidate.encode(command, meshletWork);
     }
+    command.diagnostics?.geometryWorkProduced(
+      meshletWork.queue,
+      meshletWork.productMode === true,
+      "main",
+      job.runtime.hierarchyRasterWorkCapacity
+    );
     if (prepared.currentHzbLateRecheck) {
       if (!predictionHzb || !this.currentHzbLateRecheck)
         throw new Error("Temporal occlusion requires its prediction resource");

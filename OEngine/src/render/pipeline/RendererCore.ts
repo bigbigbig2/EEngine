@@ -483,7 +483,8 @@ export class Renderer {
       this._screenSpaceReflectionsSettings.strength > 0;
     const compact = native.publication.bins.length > 1;
     const lightRecords = lit && scene.lights.elements.length > 0;
-    const key = `${native.revision}/${this._render_resolution.x}x${this._render_resolution.y}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.quality}/${ao.denoisePasses}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}`;
+    const visibilityDiagnostics = this._instrumentation.visibilityDiagnostics;
+    const key = `${native.revision}/${this._render_resolution.x}x${this._render_resolution.y}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.quality}/${ao.denoisePasses}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/visibility-${visibilityDiagnostics}`;
     const current = this.pipelineReadiness.get(runtime);
     if (current?.key === key) {
       if (current.error !== undefined) {
@@ -507,6 +508,9 @@ export class Renderer {
       this._present.preparePipelines(debug !== RenderDebugViewValue.None),
       this._gpuRadiometry.preparePipelines()
     ];
+    if (visibilityDiagnostics) {
+      jobs.push(this._visibilityCounter.preparePipelines(this._graphics));
+    }
     if (
       this.packed_visibility_hzb_enabled ||
       (this.packed_visibility_current_hzb_late_recheck_enabled && runtime.virtualGeometry !== null)
@@ -2539,7 +2543,6 @@ export class Renderer {
     this.initialPipelinePreparation = Promise.all([
       this._present.preparePipelines(this._render_debug_view !== RenderDebugViewValue.None),
       this._gpuRadiometry.preparePipelines(),
-      this._visibilityCounter.preparePipelines(this._graphics),
       ...(this.bloom_enabled ? [this._bloom.preparePipelines()] : []),
       ...(this._environmentRuntime
         ? [
@@ -2606,17 +2609,17 @@ export class Renderer {
     });
   }
 
-  private get diagnosticLayoutKey(): string {
+  private diagnosticLayoutKey(visibilityDiagnostics: boolean): string {
     return (this._rendererConfig.diagnosticExperiment?.vsmReceiverDemand
       ? "vsm-receiver-workgroups-v1"
-      : "none") + `/visibility-${this._instrumentation.visibilityDiagnostics ? "capture" : "off"}`;
+      : "none") + `/visibility-${visibilityDiagnostics ? "key-shape-v2" : "off"}`;
   }
 
-  private frameProgramOwners(): FrameProgramOwners {
+  private frameProgramOwners(visibilityDiagnostics: boolean): FrameProgramOwners {
     return {
-      diagnosticLayoutKey: this.diagnosticLayoutKey,
+      diagnosticLayoutKey: this.diagnosticLayoutKey(visibilityDiagnostics),
       visibilityCounter: this._visibilityCounter,
-      visibilityDiagnostics: this._instrumentation.visibilityDiagnostics,
+      visibilityDiagnostics,
       visibility: this._visibilityFeature,
       temporalSeed: this._temporalSeed,
       surface: this._surface,
@@ -3414,12 +3417,13 @@ export class Renderer {
       // The compiled Surface recipe captures immutable code/layout ownership.
       // Numeric edits remain late-bound; a replacement publication must never
       // reuse the previous owner's code buffers or liveness capacity.
-    const graphKey = `${program.key}|appearance:${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey}`;
+      const visibilityDiagnostics = command.diagnostics?.visibilityDiagnostics ?? false;
+      const graphKey = `${program.key}|appearance:${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey(visibilityDiagnostics)}`;
       const compiled = this._graphCache.getOrCreate(
         graphKey,
         () => {
           const startedAt = firstFrame ? performance.now() : 0;
-          const compiled = lowerFrameProgram(program, graphBindings, this.frameProgramOwners());
+          const compiled = lowerFrameProgram(program, graphBindings, this.frameProgramOwners(visibilityDiagnostics));
           if (firstFrame) {
             this.startup.firstGraphLowerMs = performance.now() - startedAt;
           }
