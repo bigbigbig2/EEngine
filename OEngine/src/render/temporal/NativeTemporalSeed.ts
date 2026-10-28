@@ -41,7 +41,7 @@ export interface NativeTemporalSeedFrame {
 
 export type NativeTemporalSeedGraphBinder = <T extends object>(
   name: string,
-  resolve: (runtime: NativeTemporalSeed) => T,
+  resolve: (runtime: NativeTemporalSeed) => T
 ) => T;
 
 /** V5 Temporal owner shared by production Native and its direct consumers.
@@ -51,7 +51,7 @@ export type NativeTemporalSeedGraphBinder = <T extends object>(
  * with GPU Radiometry and FSR; this owner's CPU multiplier is not GPU exposure.
  * Queue-ordered reuse is
  * legal with three submitted frames; resize/destroy retire at last-use fence.
- * Native V2 joins its color/depth histories to the same command transaction. */
+ * FSR3 consumes classification in Native AA and upscale modes on that command. */
 export class NativeTemporalSeed {
   async preparePipelines(): Promise<void> {
     await Promise.all([this.pipeline.prepare()]);
@@ -74,7 +74,7 @@ export class NativeTemporalSeed {
   private destroyed = false;
   private attached: ShadeGPUCommandContext | null = null;
   private classified = false;
-  private consumer: "classification" | "native-resolve" | "surface-writer" = "classification";
+  private consumer: "classification" | "surface-writer" = "classification";
   private submittedPreviousValid = false;
 
   /** Input validity of the prepared or most recently submitted frame. */
@@ -84,7 +84,7 @@ export class NativeTemporalSeed {
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly accounting?: ResourceAccounting,
+    private readonly accounting?: ResourceAccounting
   ) {
     if (
       device.limits.maxStorageTexturesPerShaderStage < 4 ||
@@ -101,17 +101,17 @@ export class NativeTemporalSeed {
         {
           binding: 4,
           visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { format: "rgba8unorm", access: "write-only" },
-        },
-      ],
+          storageTexture: { format: "rgba8unorm", access: "write-only" }
+        }
+      ]
     });
     this.pipeline = new PreparedComputePipeline(device, {
       label: "Temporal/Seed classification",
       layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: {
         module: device.createShaderModule({ code: NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL }),
-        entryPoint: "main",
-      },
+        entryPoint: "main"
+      }
     });
     void device.lost.then(() => this.destroy());
   }
@@ -121,7 +121,7 @@ export class NativeTemporalSeed {
     height: number,
     policy: "native" | "upscale",
     camera: NativeTemporalSeedCamera,
-    cut = false,
+    cut = false
   ): NativeTemporalSeedFrame {
     if (this.destroyed || this.pending) {
       throw new Error("Seed owner is stopped or already prepared");
@@ -151,14 +151,14 @@ export class NativeTemporalSeed {
       inverseView: Float32Array.from(camera.inverseView),
       inverseProjection: Float32Array.from(camera.inverseProjection),
       jitter: Object.freeze([...camera.jitter]) as readonly [number, number],
-      preExposure: camera.preExposure,
+      preExposure: camera.preExposure
     });
     // Validate every camera before resources; matrices are already jittered.
     packNativeTemporalSeedView(width, height, false, [
       current.inverseProjection,
       current.inverseView,
       current.view,
-      current.projection,
+      current.projection
     ]);
     const reusable = this.active?.width === width && this.active.height === height && this.policy === policy;
     const previousValid = reusable && !this.invalid && !cut && this.previous !== null;
@@ -177,11 +177,11 @@ export class NativeTemporalSeed {
         current.inverseProjection,
         current.inverseView,
         previous.view,
-        previous.projection,
+        previous.projection
       ]),
       previousValid,
       historyReadIndex: this.readIndex,
-      jitter: current.jitter,
+      jitter: current.jitter
     });
     return this.prepared;
   }
@@ -198,7 +198,7 @@ export class NativeTemporalSeed {
           GPUTextureUsage.TEXTURE_BINDING |
           GPUTextureUsage.STORAGE_BINDING |
           GPUTextureUsage.COPY_SRC |
-          GPUTextureUsage.COPY_DST,
+          GPUTextureUsage.COPY_DST
       });
       textures.push(texture);
       const handle = this.accounting?.created(
@@ -207,9 +207,9 @@ export class NativeTemporalSeed {
           category: "resident",
           owner: "NativeTemporalSeed",
           bytes: width * height * (format === "rgba8unorm" ? 4 : 16),
-          label: texture.label,
+          label: texture.label
         },
-        texture,
+        texture
       );
       if (handle !== undefined) {
         handles.push(handle);
@@ -223,7 +223,7 @@ export class NativeTemporalSeed {
         seed: create("rgba32float", "frame"),
         response: create("rgba8unorm", "response"),
         identities: [create("rgba32uint", "identity 0"), create("rgba32uint", "identity 1")],
-        handles,
+        handles
       };
     } catch (error) {
       for (const texture of textures) {
@@ -240,13 +240,10 @@ export class NativeTemporalSeed {
    * from advancing roles on encoding, abort or a deferred frame. */
   attach(
     command: ShadeGPUCommandContext,
-    consumer: "classification" | "native-resolve" | "surface-writer" = "classification",
+    consumer: "classification" | "surface-writer" = "classification"
   ): void {
     if (!this.prepared || this.attached || command.closed || command.device !== this.device) {
       throw new Error("Seed transaction requires one open command on its device");
-    }
-    if (consumer === "native-resolve" && this.pendingPolicy !== "native") {
-      throw new Error("Native Resolve cannot consume an upscale Seed transaction");
     }
     this.attached = command;
     this.consumer = consumer;
@@ -263,20 +260,11 @@ export class NativeTemporalSeed {
     }
   }
 
-  /** Native V2 consumes exact Seed roles on this command instead of a separate
-   * classification dispatch. Encoding alone never advances the history role. */
-  acceptNativeResolve(
-    command: ShadeGPUCommandContext,
-    products: Pick<NativeTemporalSeedFrame, "seed" | "response" | "identity" | "previousIdentity">,
-  ): void {
-    this.acceptProducts(command, products, "native-resolve");
-  }
-
   /** With AA disabled, the complete Surface writer proves identity publication.
    * No unused full-screen classification or color history is needed. */
   acceptSurfaceWrite(
     command: ShadeGPUCommandContext,
-    products: Pick<NativeTemporalSeedFrame, "seed" | "response" | "identity">,
+    products: Pick<NativeTemporalSeedFrame, "seed" | "response" | "identity">
   ): void {
     this.acceptProducts(command, products, "surface-writer");
   }
@@ -285,7 +273,7 @@ export class NativeTemporalSeed {
     command: ShadeGPUCommandContext,
     products: Pick<NativeTemporalSeedFrame, "seed" | "response" | "identity"> &
       Partial<Pick<NativeTemporalSeedFrame, "previousIdentity">>,
-    consumer: "native-resolve" | "surface-writer",
+    consumer: "surface-writer"
   ): void {
     if (
       !this.prepared ||
@@ -300,9 +288,6 @@ export class NativeTemporalSeed {
       if (products[name] !== this.prepared[name]) {
         throw new Error("Seed publication consumed a stale or mismatched role");
       }
-    }
-    if (consumer === "native-resolve" && products.previousIdentity !== this.prepared.previousIdentity) {
-      throw new Error("Native Resolve consumed a stale or mismatched Seed role");
     }
     this.classified = true;
   }
@@ -322,7 +307,7 @@ export class NativeTemporalSeed {
 
   importProducts(
     graph: FrameGraph,
-    bind: NativeTemporalSeedGraphBinder = (_name, resolve) => resolve(this),
+    bind: NativeTemporalSeedGraphBinder = (_name, resolve) => resolve(this)
   ): { seed: ResourceId; response: ResourceId; identity: ResourceId } {
     if (!this.prepared) {
       throw new Error("Seed products require preparation");
@@ -332,16 +317,16 @@ export class NativeTemporalSeed {
     return {
       seed: importTexture(
         "Temporal/Seed",
-        bind("seed", (runtime) => runtime.frame.seed),
+        bind("seed", (runtime) => runtime.frame.seed)
       ),
       response: importTexture(
         "Temporal/Native response",
-        bind("response", (runtime) => runtime.frame.response),
+        bind("response", (runtime) => runtime.frame.response)
       ),
       identity: importTexture(
         "Temporal/current identity",
-        bind("identity", (runtime) => runtime.frame.identity),
-      ),
+        bind("identity", (runtime) => runtime.frame.identity)
+      )
     };
   }
 
@@ -354,7 +339,7 @@ export class NativeTemporalSeed {
       previousIdentity?: ResourceId;
     },
     bind: NativeTemporalSeedGraphBinder = (_name, resolve) => resolve(this),
-    debugOnly = false,
+    debugOnly = false
   ): ResourceId {
     if (!this.prepared || !this.pending) {
       throw new Error("Seed classification requires a prepared transaction");
@@ -364,7 +349,7 @@ export class NativeTemporalSeed {
       graph.import_resource(
         "Temporal/previous identity",
         { kind: "imported", domain: "internal-full" },
-        bind("previous-identity", (runtime) => runtime.frame.previousIdentity),
+        bind("previous-identity", (runtime) => runtime.frame.previousIdentity)
       );
     let output = -1;
     const pass = graph.add("Temporal/Seed classification", {}, (_data, resources, context) => {
@@ -384,8 +369,8 @@ export class NativeTemporalSeed {
           { binding: 1, resource: resolveTextureView(resources.get(products.response)) },
           { binding: 2, resource: resolveTextureView(resources.get(products.identity)) },
           { binding: 3, resource: resolveTextureView(resources.get(previous)) },
-          { binding: 4, resource: resolveTextureView(resources.get(output)) },
-        ],
+          { binding: 4, resource: resolveTextureView(resources.get(output)) }
+        ]
       });
       const compute = beginNativeComputePass(encoder, 196, { label: "Temporal/Seed classification" });
       compute.setPipeline(this.pipeline.requirePrepared());
@@ -410,7 +395,7 @@ export class NativeTemporalSeed {
       width: this.pending.width,
       height: this.pending.height,
       format: "rgba8unorm",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
     });
     return output;
   }

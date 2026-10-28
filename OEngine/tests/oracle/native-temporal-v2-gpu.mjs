@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/FrameGraph.js";
-import { Fsr3UpscalerRuntime } from "./reference/phase4/Fsr3UpscalerRuntime.mjs";
+import { Fsr3UpscalerRuntime } from "../../.test-dist/render/passes/fsr3/Fsr3UpscalerRuntime.js";
 import { Fsr3UpscalerRuntime as BeforeRuntime } from "./fixtures/native-temporal-before-c6e8d31d.mjs";
 import { floatToHalf } from "../../.test-dist/loaders/float16.js";
 
 // One actual chain per encoder. The reference is test-only; inputs are analytic
 // in unjittered screen space and independent of either temporal implementation.
-export async function runNativeTemporalV2GpuOracle(device) {
+export async function runFsr3NativeAaQualityGpuOracle(device) {
   const depthPipeline = await device.createRenderPipelineAsync({
     layout: "auto",
     vertex: {
@@ -85,6 +85,11 @@ export async function runNativeTemporalV2GpuOracle(device) {
     });
     const runtimes = [new BeforeRuntime(device), new Fsr3UpscalerRuntime(device)];
     await runtimes[1].preparePipelines(width, height);
+    // The historical runtime uses current stage owners, whose asynchronous
+    // pipeline preparation is now explicit. Its algorithm/constants stay frozen.
+    await runtimes[0].lumaPyramid.preparePipelines(width, height);
+    await Promise.all(["prepareInputs", "shadingPyramid", "shadingChange", "prepareReactivity", "lumaInstability", "accumulate", "rcas"]
+      .map((name) => runtimes[0][name].preparePipelines()));
     const errors = [[], []],
       outputs = [[], []],
       frameSummaries = [],

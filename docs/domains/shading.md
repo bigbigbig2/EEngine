@@ -30,7 +30,6 @@ verifies:
     - OEngine/src/render/vsm/VsmFilterNoise.ts
     - OEngine/src/render/ao
     - OEngine/src/render/reflections
-    - OEngine/src/render/gi
     - OEngine/src/render/pipeline/RendererCore.ts
     - OEngine/src/render/RendererConfig.ts
     - OEngine/src/shaders/xegtao_denoise.ts

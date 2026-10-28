@@ -35,7 +35,7 @@ test("one production Renderer delegates topology to Frame Program and owns submi
   const lowering = read("render", "program", "FrameProgramLowering.ts");
   assert.match(entry, /RendererCore\.js/u);
   assert.doesNotMatch(entry, /extends|MainRenderPipeline/u);
-  assert.match(core, /lowerFrameProgram\(program, graphBindings/u);
+  assert.match(core, /lowerFrameProgram\(\s*program,\s*graphBindings/u);
   assert.match(core, /encodeCompiledGraph\(/u);
   assert.match(core, /_frameCoordinator\.submitFrame\(/u);
   assert.match(core, /new SurfaceV4\(/u);
@@ -66,10 +66,12 @@ test("Final Pixel production has one Native reconstruction/Temporal owner and no
     ["render", "temporal", "NativeTemporalFactsPass.ts"],
     ["render", "temporal", "NativeTemporalPasses.ts"],
     ["shaders", "native_temporal.ts"],
+    ["shaders", "native_temporal_amd.ts"],
+    ["render", "temporal", "NativeTemporalV2.ts"],
   ]) {
     assert.equal(existsSync(path.join(sourceRoot, ...relative)), false, relative.join("/"));
   }
-  assert.match(lowering, /initial\.nativeTemporal\.addToGraph/u);
-  const native = read("render", "temporal", "NativeTemporalV2.ts");
-  assert.doesNotMatch(native, /Fsr3PrepareInputsPass|reconstructedDepth|clearBuffer|NativeTemporalFacts/u);
+  assert.match(lowering, /initial\.fsr3\.addToGraph/u);
+  assert.doesNotMatch(lowering + core, /NativeTemporalV2|_nativeTemporal/u);
+
 });

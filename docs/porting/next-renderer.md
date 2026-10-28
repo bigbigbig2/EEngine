@@ -1,4 +1,4 @@
-﻿---
+---
 id: porting/next-renderer
 state: current
 verifies:
@@ -46,11 +46,10 @@ verifies:
     - OEngine/src/gpu/NativeMaterialBindings.ts
     - OEngine/src/gpu/NativeMaterialProducts.ts
     - OEngine/src/render/temporal/NativeTemporalSeed.ts
-    - OEngine/src/shaders/native_temporal_amd.ts
-    - OEngine/src/render/temporal/NativeTemporalV2.ts
+    - OEngine/src/render/passes/fsr3/Fsr3PrepareInputsPass.ts
+    - OEngine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
     - OEngine/tests/oracle/final-pixel-temporal-pull-gpu.mjs
     - OEngine/tests/oracle/final-pixel-temporal-pull-semantics-gpu.mjs
-    - OEngine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
     - OEngine/src/shaders/native_execution_bins.ts
     - OEngine/src/shaders/native_material_products.ts
     - OEngine/src/shaders/native_surface.ts
@@ -2176,3 +2175,10 @@ Stage 1 当时未运行 production Renderer 闭包；Stage 2 已以 `RendererIns
 真实 `devtools-geometry` oracle 已验证 ordinary/Product main/shadow → query/Capture/JSON、overflow/invalid/reset/abort/sticky、缺 producer/u32 bound/满槽；未覆盖的 shadow hierarchy/triangle/hardware raster counts 和 Product consumed 明确未埋点，成本、原失败及结果只记于执行计划 B1。未宣称整 Renderer 性能、跨设备资格或 B2 Visibility 完成。
 
 2026-10-27 B2 Visibility（**Local integration / direct reuse**）：复用同一基线 `7a3589a4191a5c5e68d5f0428f8634374defefc1` 的 `VisibilityCounterPass::classify_visibility/count_visibility/count_visibility_keys` 与 `GpuVisibilityKeyAbi` sentinel/primitive分类；保留完整8×8树归约、越界lane零贡献、全部barrier和三个atomic，不重写或引入外部算法。`FrameProgramLowering.lowerVisibility` 的最终ordinary/Product native/current-HZB recovery纹理 → 原三个counter offset → 同一868B `GpuMetricReadback/GpuReadbackRing` → Store/query/Capture；补冻结profile/cache、完整写域/容量检查和实际producer receipt，scope225改为instrumentation。真实 `devtools-visibility` GPU fixture与独立CPU分类覆盖三类像素、采样/reset、最终纹理、resize/profile、缺producer和ordinary设备恢复；无queue generation/triangle引用验证、未接线SW raster与完整性能资格。没有新外部port/license/adoption变化；成本、结果与原失败见执行计划B2。
+
+
+## 2026-10-29 统一 Native AA / Upscaling
+
+用户批准以现存 FidelityFX SDK 1.1.4 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`（MIT）完整 FSR3 chain 扩展1:1并替代 Native V2；实际 source/local 映射沿用 PrepareInputs/各SPD/Reactivity/Instability/Accumulate/RCAS 对应 passes/fsr3。前景motion、scatter+clear、accept/reject、half/unorm、锁与曝光保留；本地 validity/hard-identity 是集成扩展。Native V2 的 previous-depth pull 不再属于生产，旧数学归档到 tests/oracle/reference/native-v2。当前 source/验证边界以统一重建执行记录为准，不升级为 AMD 官方实现或净性能改善。
+
+XeGTAO `a5b1686c7ea37788eeb3576b5be47f7c03db532c`（MIT），`ambient_occlusion.va.fs::gtaoMultiBounce` → `shaders/ambient_occlusion_composition.ts` → `native_surface` 的环境 diffuse；`vaMaterialInteraction.hlsl` 的材质/屏幕AO min策略采用。多项式只应用一次，SCGI覆盖分支、镜面和直接光不拼接屏幕AO。XeGTAO README/vaGTAO.cpp/IntelTAA 作为外部TAA合同参考，没有复制 Intel TAA 或新增独立 AO temporal algorithm。源函数核对、24组实际WGSL/独立CPU多项式、实际Renderer AO功能组合及完整Dungeon/客厅消费已验证，采用边界仅限此合成函数与min策略；没有上升为整XeGTAO效果/性能资格。结果与原失败见 [统一重建执行](../next-execution/temporal-fsr3-unification.md)。

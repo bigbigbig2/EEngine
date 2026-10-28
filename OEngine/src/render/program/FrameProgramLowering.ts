@@ -163,11 +163,12 @@ function compileSceneGraph(
     graph.withStage(
       "visibility",
       "VisibilityCounterPass",
-      () => counter.addToGraph(
-        graph,
-        { width: request.internalWidth, height: request.internalHeight },
-        { visibility: result.frame.visibilityKey, counters: visibilityCounters }
-      ),
+      () =>
+        counter.addToGraph(
+          graph,
+          { width: request.internalWidth, height: request.internalHeight },
+          { visibility: result.frame.visibilityKey, counters: visibilityCounters }
+        ),
       "instrumentation"
     );
   }
@@ -529,7 +530,9 @@ function compileSceneGraph(
         );
   const temporalAoConsumer =
     temporalFilterEnabled &&
-    (request.debugView === undefined || request.debugView === RenderDebugViewValue.None);
+    (request.debugView === undefined ||
+      request.debugView === RenderDebugViewValue.None ||
+      request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal);
   const aoProducts =
     request.aoProfile !== "off"
       ? (() => {
@@ -1058,13 +1061,13 @@ function compileSceneGraph(
         )
       : undefined;
   const temporalMask =
-    temporalPolicy === "upscale" || temporalDebug
+    temporalPolicy !== "bypass" || temporalDebug
       ? graph.withStage("temporal-classification", "temporalSeed", () =>
           owners.temporalSeed.addClassification(
             graph,
             { seed, response: reactive, identity, previousIdentity },
             bindSeed,
-            temporalPolicy !== "upscale"
+            temporalPolicy === "bypass"
           )
         )
       : null;
@@ -1272,37 +1275,68 @@ function compileSceneGraph(
           blur: initial.authoredBackground?.blur ?? 0
         })
       );
-  let reconstructedRadiance = authoredBackgroundRadiance;
-  if (temporalPolicy === "native") {
-    reconstructedRadiance = graph.withStage("native-temporal", "NativeTemporalV2", () =>
-      initial.nativeTemporal.addToGraph(
+  const aoTemporalPreview = request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal;
+  let reconstructionInput = authoredBackgroundRadiance;
+  let reconstructionExposure = gpuPreviousExposure;
+  let reconstructionPriorExposure = gpuPriorExposure;
+  if (aoTemporalPreview) {
+    // This is a diagnostic color input, not an AO history. Its exposure is
+    // exactly one; scene metering below continues to observe real scene HDR.
+    reconstructionInput = graph.withStage("debug-view", "ao-temporal-input", () =>
+      owners.debug.addToGraph(
         graph,
+        RenderDebugViewValue.AmbientOcclusion,
         {
-          color: authoredBackgroundRadiance,
-          seed,
-          response: reactive,
-          identity,
-          previousIdentity: previousIdentity!,
-          preExposure: gpuPreviousExposure,
-          priorExposure: gpuPriorExposure,
-          width: result.frame.domain.width,
-          height: result.frame.domain.height
+          visibilityKey: result.frame.visibilityKey,
+          packedVisibility: null,
+          depth: result.frame.depth,
+          ambientOcclusion: scalarAo ?? null,
+          velocity: null,
+          gPbr: null,
+          gNormal: null,
+          gAlbedo: null,
+          gEmissive: null,
+          surfaceFlags: null,
+          temporalMask: null,
+          indirectDiffuse: null,
+          indirectSpecular: null,
+          linearHdr: null
         },
-        (name, resolve) => bind(`native-temporal/${name}`, (bindings) => resolve(bindings.nativeTemporal))
+        request.internalWidth,
+        request.internalHeight
       )
     );
-  } else if (temporalPolicy === "upscale") {
+    const unit = graph.add("AO preview/unit exposure", {}, (_data, resources, context) => {
+      (context.encoder as ShadeGPUCommandContext).writeBuffer(
+        resources.get(unitExposure) as GPUBuffer,
+        0,
+        new Float32Array([1]).buffer,
+        0,
+        4
+      );
+    });
+    const unitExposure = unit.create("AO preview/unit exposure", {
+      kind: "transient_buffer",
+      size: 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    });
+    reconstructionExposure = unitExposure;
+    reconstructionPriorExposure = unitExposure;
+    assertTextureProduct(plan, graph, "ao-preview-radiance", reconstructionInput);
+  }
+  let reconstructedRadiance = reconstructionInput;
+  if (temporalPolicy !== "bypass") {
     reconstructedRadiance = graph.withStage("fsr3", "Fsr3", () =>
       initial.fsr3.addToGraph(
         graph,
         {
-          color: authoredBackgroundRadiance,
+          color: reconstructionInput,
           depth: result.frame.depth,
           motion: seed,
           reactiveMask: temporalMask!,
           validityMask: temporalMask!,
-          preExposure: gpuPreviousExposure,
-          priorExposure: gpuPriorExposure,
+          preExposure: reconstructionExposure,
+          priorExposure: reconstructionPriorExposure,
           width: result.frame.domain.width,
           height: result.frame.domain.height,
           outputWidth: request.outputWidth,
@@ -1316,9 +1350,9 @@ function compileSceneGraph(
     owners.radiometry.addToGraph(
       graph,
       {
-        scene: reconstructedRadiance,
-        width: request.outputWidth,
-        height: request.outputHeight,
+        scene: aoTemporalPreview ? authoredBackgroundRadiance : reconstructedRadiance,
+        width: aoTemporalPreview ? request.internalWidth : request.outputWidth,
+        height: aoTemporalPreview ? request.internalHeight : request.outputHeight,
         previousExposure: gpuPreviousExposure,
         priorExposure: gpuPriorExposure
       },
@@ -1331,7 +1365,7 @@ function compileSceneGraph(
       preExposure: gpuPreviousExposure,
       width: request.outputWidth,
       height: request.outputHeight,
-      enabled: request.bloomEnabled
+      enabled: request.bloomEnabled && !aoTemporalPreview
     })
   );
   const swapchain = graph.import_resource(
@@ -1370,6 +1404,7 @@ function compileSceneGraph(
     reflectionDebugColor = output;
   }
   const debugColor =
+    (aoTemporalPreview ? reconstructedRadiance : null) ??
     reflectionDebugColor ??
     (request.debugView !== undefined && request.debugView !== RenderDebugViewValue.None
       ? graph.withStage("debug-view", "debug", () =>

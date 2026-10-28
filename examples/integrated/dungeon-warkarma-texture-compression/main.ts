@@ -629,7 +629,7 @@ function refresh(): void {
     effects: [
       state.vsm && "VSM",
       state.gtao && (state.ambientOcclusionSettings?.strength ?? 0) > 0 && "GTAO",
-      state.fsr3 && "FSR3",
+      state.fsr3 && (state.temporal?.temporalPolicy === "native" ? "FSR3 Native AA" : "FSR3 Upscaling"),
       state.bloom && "Bloom",
       state.jitter && "Jitter",
       "Sun / Sky / IBL / Atmosphere"
@@ -1246,6 +1246,7 @@ const effectSwitches = [
     "fsr3",
     (r: Renderer, v: boolean) => {
       r.fsr3_enabled = v;
+      if (v) { element<HTMLInputElement>("jitter").checked = r.temporal_jitter_enabled; }
     }
   ],
   [

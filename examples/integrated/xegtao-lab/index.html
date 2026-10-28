@@ -23,7 +23,7 @@
     <h1>XeGTAO / Dungeon</h1>
     <div id="phase">初始化</div>
     <p>观察地牢墙角、台阶与地面的接触遮蔽。左键旋转，右键平移，滚轮缩放。加载完整离线 cook 场景。</p>
-    <label>显示 <select id="view"><option value="none">完整画面</option><option value="ambient-occlusion" selected>最终 AO</option><option value="ao-raw">原始 AO（降噪前）</option><option value="ao-edges">边缘连通性</option><option value="ao-normal">AO 重建视空间法线</option><option value="ao-view-depth">线性深度 mip 0</option><option value="ao-depth-mip1">线性深度 mip 1</option><option value="ao-depth-mip2">线性深度 mip 2</option><option value="ao-depth-mip3">线性深度 mip 3</option><option value="ao-depth-mip4">线性深度 mip 4</option></select></label>
+    <label>显示 <select id="view"><option value="none">完整画面</option><option value="ambient-occlusion" selected>AO · 单帧空间降噪</option><option value="ambient-occlusion-temporal">AO · FSR3 时域重建</option><option value="ao-raw">原始 AO（降噪前）</option><option value="ao-edges">边缘连通性</option><option value="ao-normal">AO 重建视空间法线</option><option value="ao-view-depth">线性深度 mip 0</option><option value="ao-depth-mip1">线性深度 mip 1</option><option value="ao-depth-mip2">线性深度 mip 2</option><option value="ao-depth-mip3">线性深度 mip 3</option><option value="ao-depth-mip4">线性深度 mip 4</option></select></label>
     <p id="hint"></p>
     <label>启用 AO <input id="enabled" type="checkbox" checked /></label>
     <label>质量 <select id="quality"><option value="high">High · 3×3×2</option><option value="medium">Medium · 2×2×2</option></select></label>
@@ -34,8 +34,8 @@
     <label>降噪次数 <select id="denoise"><option value="0">0 · 仅输出转换</option><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option></select></label>
     <label>照明 <select id="lighting"><option value="all">完整照明</option><option value="diffuse-only">仅间接漫反射</option></select></label>
     <label>固定曝光（完整画面）<input id="exposure" type="number" min="0.01" max="64" step="1" value="5" /></label>
-    <label>时域抗锯齿（完整画面）<input id="temporal" type="checkbox" /></label>
-    <p>AO 调试显示单帧噪声。开启时域抗锯齿后，切到完整画面观察累积；原始 AO 保持固定相位。</p>
+    <label>FSR3 时域（完整画面 / AO 时域预览）<input id="temporal" type="checkbox" /></label>
+    <p>开启 FSR3 后可在完整画面或 AO 时域预览观察累积；单帧 AO 和中间视图保持固定相位。</p>
     <label>GPU 分段计时 <input id="profile" type="checkbox" /></label>
     <button id="reset">查看完整地牢</button><button id="capture">导出诊断 JSON</button><button id="dispose">释放场景</button>
     <details><summary>诊断数据</summary><div id="metrics">等待场景</div></details>

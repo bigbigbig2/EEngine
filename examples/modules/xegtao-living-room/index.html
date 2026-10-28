@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>XeGTAO · Living Room</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+      }
+      body {
+        background: #141719;
+        color: #e2e8ec;
+        font:
+          13px/1.6 system-ui,
+          sans-serif;
+      }
+      #viewport {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        display: block;
+        touch-action: none;
+        outline: none;
+      }
+      aside {
+        position: fixed;
+        right: 14px;
+        top: 14px;
+        width: 292px;
+        padding: 17px;
+        max-height: calc(100vh - 28px);
+        overflow-y: auto;
+        background: #151b20ef;
+        border: 1px solid #46535d;
+        border-radius: 9px;
+      }
+      h1 {
+        font-size: 18px;
+        margin: 0 0 3px;
+      }
+      p {
+        color: #b2bec6;
+        margin: 8px 0;
+      }
+      label {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        margin: 10px 0;
+      }
+      select,
+      button,
+      input[type="number" required] {
+        color: inherit;
+        background: #28323a;
+        border: 1px solid #53616d;
+        border-radius: 4px;
+        padding: 5px 7px;
+      }
+      select {
+        width: 176px;
+      }
+      input[type="number" required] {
+        width: 75px;
+      }
+      input[type="range"] {
+        width: 180px;
+        accent-color: #94c9b2;
+      }
+      button {
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      .buttons {
+        display: flex;
+        gap: 5px;
+        flex-wrap: wrap;
+        margin: 8px 0;
+      }
+      .buttons button {
+        flex: 1;
+        white-space: nowrap;
+      }
+      #phase {
+        color: #9ed7bb;
+      }
+      #hint {
+        font-size: 12px;
+        min-height: 40px;
+      }
+      details {
+        border-top: 1px solid #3a4650;
+        margin-top: 12px;
+        padding-top: 9px;
+      }
+      summary {
+        cursor: pointer;
+      }
+      #metrics,
+      #error {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font-size: 11px;
+      }
+      #error {
+        color: #ffa7a7;
+      }
+      kbd {
+        color: #e6edf1;
+      }
+      #toggle-panel {
+        position: fixed;
+        right: 14px;
+        bottom: 14px;
+      }
+      .hidden {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="viewport" tabindex="0" aria-label="XeGTAO 客厅，自由相机"></canvas>
+    <aside id="panel">
+      <h1>XeGTAO / Living Room</h1>
+      <div id="phase">初始化</div>
+      <p>
+        拖动鼠标环顾；<kbd>WASD</kbd> 移动，<kbd>Q/E</kbd> 升降，<kbd>Shift</kbd> 加速，<kbd>Ctrl</kbd>
+        慢行。点击画面后操作。
+      </p>
+      <fieldset id="settings" disabled style="border: 0; padding: 0; margin: 0">
+        <label
+          >显示
+          <select id="view">
+            <option value="clay">白模 + AO</option>
+            <option value="ambient-occlusion">纯 AO · 单帧空间降噪</option>
+            <option value="ambient-occlusion-temporal">纯 AO · FSR3 时域重建</option>
+            <option value="material">原材质 + AO</option>
+            <optgroup label="算法输入 / 输出">
+              <option value="ao-normal">AO 重建视空间法线</option>
+              <option value="ao-view-depth">线性深度 mip 0</option>
+              <option value="ao-depth-mip1">线性深度 mip 1</option>
+              <option value="ao-depth-mip2">线性深度 mip 2</option>
+              <option value="ao-depth-mip3">线性深度 mip 3</option>
+              <option value="ao-depth-mip4">线性深度 mip 4</option>
+              <option value="ao-raw">Raw AO · 降噪前</option>
+              <option value="ao-edges">Edges · 边缘连通性</option>
+            </optgroup>
+          </select></label
+        >
+        <p id="hint">白模采用均匀中性环境光，专注观察遮蔽形状。</p>
+        <label>启用 AO <input id="enabled" type="checkbox" checked /></label>
+        <label>半径 <output id="radius-value">0.50 m</output></label>
+        <input
+          id="radius"
+          aria-label="AO 半径（米）"
+          type="range"
+          min="0.05"
+          max="2"
+          step="0.01"
+          value="0.5"
+        />
+        <div class="buttons" id="radii">
+          <button data-radius="0.25">0.25 m</button><button data-radius="0.5">0.5 m</button>
+          <button data-radius="1">1 m</button><button data-radius="2">2 m</button>
+        </div>
+        <label
+          >质量
+          <select id="quality">
+            <option value="high">High · 18 样本</option>
+            <option value="medium">Medium · 8 样本</option>
+          </select></label
+        >
+        <label
+          >降噪
+          <select id="denoise">
+            <option value="0">0 · 仅输出转换</option>
+            <option value="1" selected>1 次</option>
+            <option value="2">2 次</option>
+            <option value="3">3 次</option>
+          </select></label
+        >
+        <label>时域重建 <input id="temporal" type="checkbox" /></label>
+        <p id="temporal-note">关闭 · 原生分辨率 / 无抖动</p>
+        <div class="buttons">
+          <button id="reset-camera">恢复初始相机</button><button id="reset-settings">恢复参数</button>
+        </div>
+        <div class="buttons">
+          <button id="capture">保存画面 PNG</button><button id="export">导出参数 JSON</button>
+        </div>
+        <details>
+          <summary>高级参数</summary>
+          <label
+            >米 / 世界单位
+            <input id="scale" type="number" required min="0.001" max="100" step="any" value="1"
+          /></label>
+          <label
+            >强度 <input id="strength" type="number" required min="0" max="1" step="0.05" value="1"
+          /></label>
+          <label
+            >最终幂 <input id="power" type="number" required min="0.5" max="5" step="0.1" value="2.2"
+          /></label>
+          <label
+            >固定曝光 <input id="exposure" type="number" required min="0.1" max="16" step="0.1" value="1"
+          /></label>
+          <p>Raw 已包含最终幂，显示时解码内部 ×1.5 缩放；纯 AO 视图显示单帧结果。</p>
+        </details>
+      </fieldset>
+      <details>
+        <summary>场景与渲染状态</summary>
+        <pre id="metrics">等待场景</pre>
+        <button id="dispose">释放场景</button>
+      </details>
+      <p>完整离线模型 · VSM / SSR / GI / Bloom / 自动曝光关闭。</p>
+      <div id="error" role="alert"></div>
+    </aside>
+    <button id="toggle-panel">隐藏面板 · H</button>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

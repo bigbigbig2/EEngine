@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { NATIVE_TEMPORAL_V2_SHADING_CHANGE_WGSL } from "../../.test-dist/shaders/native_temporal_amd.js";
+import { NATIVE_TEMPORAL_V2_SHADING_CHANGE_WGSL } from "./reference/native-v2/shader.mjs";
 import { FSR3_SHADING_CHANGE_WGSL } from "../../.test-dist/render/passes/fsr3/Fsr3ShadingChangePass.js";
 import { FSR3_UPSCALER_CONSTANTS_BYTES } from "../../.test-dist/render/passes/fsr3/Fsr3UpscalerConstants.js";
 import { floatToHalf } from "../../.test-dist/loaders/float16.js";

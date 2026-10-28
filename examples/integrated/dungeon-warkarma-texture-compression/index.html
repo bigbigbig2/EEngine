@@ -82,7 +82,8 @@
                   <option value="meshlet-id">Meshlet ID</option>
                   <option value="material-id">Material ID</option>
                   <option value="depth">Reverse-Z depth</option>
-                  <option value="ambient-occlusion">Screen AO (white = unoccluded)</option>
+                  <option value="ambient-occlusion">AO · 单帧空间降噪（无时域）</option>
+                  <option value="ambient-occlusion-temporal">AO · 经 FSR3 时域重建</option>
                   <option value="velocity">Temporal motion (UV)</option>
                   <option value="history-validity">Temporal validity / hard replacement</option>
                   <option value="reactive">Soft reactive</option>
@@ -236,7 +237,7 @@
           </section>
           <section class="effect section">
             <label class="effect-heading" for="fsr3"
-              ><span>FSR3 <small>Temporal reconstruction</small></span
+              ><span>FSR3 <small>100% Native AA / Upscaling</small></span
               ><input
                 id="fsr3"
                 class="switch"
@@ -251,7 +252,7 @@
                 ><input id="render-scale" type="range" min="0.5" max="1" step="0.001" value="1"
               /></label>
               <label class="toggle-row"
-                >Camera jitter<input id="jitter" class="switch" type="checkbox" role="switch" checked
+                >Camera jitter（诊断）<input id="jitter" class="switch" type="checkbox" role="switch" checked
               /></label>
               <dl>
                 <dt>RCAS sharpness (fixed)</dt>

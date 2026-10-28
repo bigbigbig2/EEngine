@@ -1,0 +1,73 @@
+{
+  "source": "examples/assets/living_room_2_extended.glb",
+  "sourceSha256": "ca63016604a24a317ed452c7194bbcc3fb7f7c3af2f233a933ba9027aa7e758e",
+  "cookedSourceSha256": "127191b7594f9e5733e821f006baaa9eec725bdfe714d583e1f67abd52a230be",
+  "materialAdaptations": [
+    {
+      "index": 23,
+      "name": "TvBevel",
+      "transmissionFactor": 1
+    },
+    {
+      "index": 44,
+      "name": "CandleHolders",
+      "transmissionFactor": 1
+    },
+    {
+      "index": 45,
+      "name": "RadioGlass",
+      "transmissionFactor": 1
+    },
+    {
+      "index": 55,
+      "name": "BlackMarble",
+      "transmissionFactor": 1
+    }
+  ],
+  "metersPerWorldUnit": 1,
+  "scaleBasis": "glTF metre convention; no normalization or instance rescaling",
+  "bounds": {
+    "min": [
+      -2.5835061073303223,
+      -0.16644500195980072,
+      0.3702099919319153
+    ],
+    "max": [
+      3.150222063064575,
+      3.2250900268554688,
+      8.182829856872559
+    ],
+    "size": [
+      5.7337281703948975,
+      3.3915350288152695,
+      7.812619864940643
+    ]
+  },
+  "camera": {
+    "position": [
+      2.250087022781372,
+      1.3117115497589111,
+      6.17871618270874
+    ],
+    "target": [
+      1.8159117102622986,
+      1.2750811129808426,
+      5.278632879257202
+    ],
+    "fovDegrees": 58.715508,
+    "near": 0.01,
+    "far": 100
+  },
+  "cookProfile": "existing full geometry + schema4 virtual images / fixed High",
+  "imageEncoder": {
+    "path": ".local/ao-setup/libavif/avifenc.exe",
+    "sha256": "c3182e2babfa691bea22646713e6167f679cc8ad093441418fabc5070fdaca92",
+    "version": "Version: 1.3.0 (dav1d [dec]:1.5.1-0-g42b2b24, aom [enc]:3.12.1)\r\nlibyuv : available (1909)"
+  },
+  "imageEncoderDifference": "Official release bundles aom 3.12.1, rather than E0 aom 3.12.0; fixed High q80/s4 arguments unchanged; no bit-identity or quality-search claim",
+  "publication": {
+    "products": 17,
+    "files": 306,
+    "bytes": 26013733
+  }
+}

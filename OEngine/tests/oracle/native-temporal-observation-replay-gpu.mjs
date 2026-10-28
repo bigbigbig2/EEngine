@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/FrameGraph.js";
 import { NativeTemporalV2 as Before } from "./fixtures/native-temporal-observation/before.mjs";
-import { NativeTemporalV2 as Candidate } from "../../.test-dist/render/temporal/NativeTemporalV2.js";
+import { NativeTemporalV2 as Candidate } from "./reference/native-v2/runtime.mjs";
 
 // One captured real Dungeon frame. Capture copies happen after each input's
 // last writer, before alias/reuse; they never participate in production control.

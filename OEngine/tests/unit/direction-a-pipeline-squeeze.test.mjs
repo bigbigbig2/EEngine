@@ -21,7 +21,6 @@ const { VSM_DEMAND_SCAN_WGSL } = await import("../../.test-dist/shaders/vsm_dema
 const { VSM_TRIANGLE_PAGE_MATH_WGSL } = await import("../../.test-dist/shaders/vsm_geometry.js");
 const { nativeTemporalSeedWgsl, NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL } =
   await import("../../.test-dist/shaders/native_temporal_seed.js");
-const { NATIVE_TEMPORAL_V2_ANALYZE_WGSL } = await import("../../.test-dist/shaders/native_temporal_amd.js");
 const { NativeTemporalSeed } = await import("../../.test-dist/render/temporal/NativeTemporalSeed.js");
 const { ResourceAccounting } = await import("../../.test-dist/gpu/ResourceAccounting.js");
 const { buildFrameProgram } = await import("../../.test-dist/render/program/FrameProgram.js");
@@ -78,8 +77,8 @@ test("A3: TemporalIdentity preserves all four words in rgba32uint (52 B/px total
   assert.ok(seedWgsl.includes("var temporal_identity: texture_storage_2d<rgba32uint, write>;"));
   assert.doesNotMatch(seedWgsl, /seed_pack_identity|% 4094u|% 63u/);
   assert.doesNotMatch(NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL, /seed_unpack_identity/);
-  assert.doesNotMatch(NATIVE_TEMPORAL_V2_ANALYZE_WGSL, /unpack_identity/);
-  assert.ok(NATIVE_TEMPORAL_V2_ANALYZE_WGSL.includes("if (native.z > 0.5 && reactive < 0.1)"));
+  assert.doesNotMatch(NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL, /unpack_identity/);
+  assert.ok(NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL.includes("current_response.z > 0.5"));
 
   const groups = nativeSurfaceBindingGroups([], {
     compact: true,

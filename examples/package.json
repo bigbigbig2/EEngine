@@ -34,7 +34,11 @@
     "cook:ao": "npm run cook:dungeon-base",
     "typecheck:ao": "tsc --noEmit -p integrated/xegtao-lab/tsconfig.json",
     "build:ao": "vite build --config integrated/xegtao-lab/vite.config.ts",
-    "test:ao": "node ../validation/labs/xegtao-lab/chrome.mjs"
+    "test:ao": "node ../validation/labs/xegtao-lab/chrome.mjs",
+    "demo:ao-room": "vite --config modules/xegtao-living-room/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/xegtao-living-room/index.html",
+    "cook:ao-room": "node modules/xegtao-living-room/cook.mjs",
+    "typecheck:ao-room": "tsc --noEmit -p modules/xegtao-living-room/tsconfig.json",
+    "build:ao-room": "vite build --config modules/xegtao-living-room/vite.config.ts"
   },
   "dependencies": {
     "astronomy-engine": "2.1.19",

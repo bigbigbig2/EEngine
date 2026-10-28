@@ -1,5 +1,5 @@
 import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/FrameGraph.js";
-import { NativeTemporalV2 } from "../../.test-dist/render/temporal/NativeTemporalV2.js";
+import { NativeTemporalV2 } from "./reference/native-v2/runtime.mjs";
 import { Fsr3UpscalerRuntime as BeforeRuntime } from "./reference/phase4/Fsr3UpscalerRuntime.mjs";
 import { floatToHalf } from "../../.test-dist/loaders/float16.js";
 

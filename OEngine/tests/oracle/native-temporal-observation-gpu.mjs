@@ -1,4 +1,4 @@
-import { NativeTemporalV2 as Candidate } from "../../.test-dist/render/temporal/NativeTemporalV2.js";
+import { NativeTemporalV2 as Candidate } from "./reference/native-v2/runtime.mjs";
 import { runFinalPixelTemporalPullGpuOracle } from "./final-pixel-temporal-pull-gpu.mjs";
 import { runFinalPixelTemporalMatrixGpuOracle } from "./final-pixel-temporal-matrix-gpu.mjs";
 

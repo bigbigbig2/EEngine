@@ -26,6 +26,7 @@ examples/
 | `integrated/surface-cache-gi-lab` | 程序化连通房间与 SCGI 近场残差调试实验屋，不依赖外部模型 | `yarn demo:scgi` | 5173 |
 | `modules/hello-cube` | 最小 GeometryProduct + Virtual Geometry 场景；薄地台、立方体、单个平行光和轨道控制 | `yarn demo:hello-cube` | 5177 |
 | `modules/hello-hdr-gltf` | Venice Mask glTF + Venice Sunset authored HDR IBL / 可见背景，含运行时输出控制 | `yarn demo:hello-hdr-gltf` | 5178 |
+| `modules/xegtao-living-room` | 完整离线客厅；白模 / 原材质 / XeGTAO 诊断视图，自由第一人称观察 | `yarn demo:ao-room` | 5179 |
 | `modules/sky-atmosphere` | Mesa Commons 程序化户外场景；Physical Sky + VSM + FSR3 时域抗锯齿 | `yarn demo:sky` | 5175 |
 
 每个示例目录里的 `example.json` 只描述该示例本身（`id`/`title`/`description`/`tags`），不再有数字分类或全局排序字段。

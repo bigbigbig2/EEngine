@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/FrameGraph.js";
 import { NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL } from "../../.test-dist/shaders/native_temporal_seed.js";
-import { NativeTemporalV2 } from "../../.test-dist/render/temporal/NativeTemporalV2.js";
+import { Fsr3UpscalerRuntime } from "../../.test-dist/render/passes/fsr3/Fsr3UpscalerRuntime.js";
 import { Fsr3UpscalerRuntime as Reference } from "./reference/phase4/Fsr3UpscalerRuntime.mjs";
 
 // Frozen, algorithm-independent scene stimuli. Analytic box integrals are used
@@ -206,7 +206,7 @@ const CAPTURE =
 }
 `;
 
-export async function runFinalPixelTemporalMatrixGpuOracle(device, diagnostic = false, NativeRuntime = NativeTemporalV2) {
+export async function runFinalPixelTemporalMatrixGpuOracle(device, diagnostic = false, NativeRuntime = Fsr3UpscalerRuntime) {
   const width = 1920,
     height = 1080,
     frames = diagnostic ? 80 : 256;
@@ -406,6 +406,7 @@ export async function runFinalPixelTemporalMatrixGpuOracle(device, diagnostic = 
   try {
     for (let family = 0; family < (diagnostic ? 1 : families.length); family++) {
       runtimes = [new Reference(device), new NativeRuntime(device)];
+      await runtimes[1].preparePipelines(width, height);
       const series = [[], []];
       let previousJitter = [0, 0],
         previousExposure = 1;

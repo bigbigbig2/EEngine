@@ -36,7 +36,6 @@ verifies:
     - OEngine/src/render/MomentOitReference.ts
     - OEngine/src/gpu/GPUVolumetrics.ts
     - OEngine/src/render/temporal/NativeTemporalSeed.ts
-    - OEngine/src/render/temporal/NativeTemporalV2.ts
     - OEngine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
     - OEngine/src/render/DynamicResolutionScaling.ts
     - OEngine/src/render/FrameCoordinator.ts

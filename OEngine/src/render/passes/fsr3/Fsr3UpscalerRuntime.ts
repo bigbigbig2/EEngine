@@ -34,7 +34,7 @@ fn main() {
 `;
 
 interface Fsr3HistoryTextures {
-  readonly policy: "upscale";
+  readonly policy: "fsr3";
   readonly color: [GPUTexture, GPUTexture];
   readonly luma: [GPUTexture, GPUTexture];
   readonly lumaHistory: [GPUTexture, GPUTexture];
@@ -62,10 +62,10 @@ export interface Fsr3FrameInput {
 /** Resolve physical resources from the active frame, never from graph creation. */
 export type Fsr3GraphResourceBinder = <T extends object>(
   name: string,
-  resolve: (runtime: Fsr3UpscalerRuntime) => T,
+  resolve: (runtime: Fsr3UpscalerRuntime) => T
 ) => T;
 
-/** True upscaling only. Native 1:1 reconstruction belongs to NativeTemporalV2.
+/** One SDK reconstruction owner for Native AA (1:1) and upscaling.
  * Histories are checkpointed until the same Renderer command submits. */
 export class Fsr3UpscalerRuntime {
   async preparePipelines(width: number, height: number): Promise<void> {
@@ -78,8 +78,8 @@ export class Fsr3UpscalerRuntime {
         this.prepareReactivity,
         this.lumaInstability,
         this.accumulate,
-        this.rcas,
-      ].map((owner) => owner.preparePipelines()),
+        this.rcas
+      ].map((owner) => owner.preparePipelines())
     );
     await this.ratioPipeline.prepare();
   }
@@ -116,7 +116,7 @@ export class Fsr3UpscalerRuntime {
       committed: this.previousJitter,
       pending: this.pending?.jitter ?? null,
       phaseCount: fsr3JitterPhaseCount(this.size[0], this.size[2]),
-      committedFrame: this.frameIndex,
+      committedFrame: this.frameIndex
     };
   }
   private pending: { jitter: readonly [number, number]; frameIndex: number } | null = null;
@@ -252,11 +252,10 @@ export class Fsr3UpscalerRuntime {
     renderWidth: number,
     renderHeight: number,
     outputWidth: number,
-    outputHeight: number,
+    outputHeight: number
   ): boolean {
     return (
       this.histories !== null &&
-      (renderWidth !== outputWidth || renderHeight !== outputHeight) &&
       renderWidth <= this.internalCapacity[0] &&
       renderHeight <= this.internalCapacity[1] &&
       outputWidth === this.size[2] &&
@@ -269,7 +268,7 @@ export class Fsr3UpscalerRuntime {
     renderWidth: number,
     renderHeight: number,
     outputWidth: number,
-    outputHeight: number,
+    outputHeight: number
   ): void {
     if (
       !this.pending ||
@@ -283,7 +282,7 @@ export class Fsr3UpscalerRuntime {
     }
     for (const [name, pair] of Object.entries(this.histories) as [
       keyof Fsr3HistoryTextures,
-      [GPUTexture, GPUTexture],
+      [GPUTexture, GPUTexture]
     ][]) {
       if (name === "policy") continue;
       if (pair[0] === pair[1]) throw new Error(`FSR3 ${name} read/write history aliases`);
@@ -299,7 +298,7 @@ export class Fsr3UpscalerRuntime {
               : "rgba32float";
       if (
         pair.some(
-          (texture) => texture.width !== width || texture.height !== height || texture.format !== format,
+          (texture) => texture.width !== width || texture.height !== height || texture.format !== format
         )
       ) {
         throw new Error(`FSR3 ${name} history descriptor changed`);
@@ -317,7 +316,7 @@ export class Fsr3UpscalerRuntime {
       index: this.index,
       generation: this.generationValue,
       frameIndex: this.frameIndex,
-      jitter: this.previousJitter,
+      jitter: this.previousJitter
     };
     try {
       this.prepareFrameCandidate(command, frame);
@@ -350,9 +349,6 @@ export class Fsr3UpscalerRuntime {
       (frame.historyReadIndex !== undefined && frame.historyReadIndex !== 0 && frame.historyReadIndex !== 1)
     ) {
       throw new RangeError("FSR3 requires finite perspective camera and frame context");
-    }
-    if (frame.renderWidth === frame.outputWidth && frame.renderHeight === frame.outputHeight) {
-      throw new RangeError("FSR3 requires a true upscale domain; Native 1:1 has its own owner");
     }
     if (frame.renderWidth > frame.outputWidth || frame.renderHeight > frame.outputHeight) {
       throw new RangeError("FSR3 does not downsample");
@@ -398,7 +394,7 @@ export class Fsr3UpscalerRuntime {
           -1.1920928955078125e-7,
           near,
           (Math.tan(frame.cameraFovY / 2) * width) / height,
-          Math.tan(frame.cameraFovY / 2),
+          Math.tan(frame.cameraFovY / 2)
         ]
       : [-q, q * far, (Math.tan(frame.cameraFovY / 2) * width) / height, Math.tan(frame.cameraFovY / 2)];
     const phaseCount = fsr3JitterPhaseCount(width, outputWidth);
@@ -420,7 +416,7 @@ export class Fsr3UpscalerRuntime {
       downscaleFactor: [width / outputWidth, height / outputHeight],
       motionVectorJitterCancellation: [
         (previousJitter[0] - jitter[0]) / width,
-        (previousJitter[1] - jitter[1]) / height,
+        (previousJitter[1] - jitter[1]) / height
       ],
       tanHalfFOV: (Math.tan(frame.cameraFovY / 2) * width) / height,
       jitterPhaseCount: phaseCount,
@@ -433,7 +429,7 @@ export class Fsr3UpscalerRuntime {
       reactivenessScale: 1,
       shadingChangeScale: 1,
       accumulationAddedPerFrame: 1 / 3,
-      minDisocclusionAccumulation: -1 / 3,
+      minDisocclusionAccumulation: -1 / 3
     });
     command.writeBuffer(this.constants, 0, constants, 0, constants.byteLength);
     this.pending = { jitter, frameIndex: nextFrameIndex };
@@ -454,29 +450,29 @@ export class Fsr3UpscalerRuntime {
       outputWidth: number;
       outputHeight: number;
     },
-    bind: Fsr3GraphResourceBinder,
+    bind: Fsr3GraphResourceBinder
   ): ResourceId {
     if (!this.histories || !this.pending) throw new Error("FSR3 frame must be prepared before graph build");
     const imported = (
       name: string,
       resolve: (runtime: Fsr3UpscalerRuntime) => GPUTexture,
-      domain?: "internal-full" | "output-full",
+      domain?: "internal-full" | "output-full"
     ) =>
       graph.import_resource(
         name,
         { kind: "imported", label: name, ...(domain ? { domain } : {}) },
-        bind(name, resolve),
+        bind(name, resolve)
       );
     const importedConstants = graph.import_resource(
       "FSR3/constants",
       { kind: "imported", label: "FSR3 constants" },
-      bind("constants", (runtime) => runtime.constants),
+      bind("constants", (runtime) => runtime.constants)
     );
     const ratio = graph.add("FSR3/GPU pre-exposure ratio", {}, (_data, resources, context) => {
       const command = context.encoder as ShadeGPUCommandContext;
       const valid = command.allocateTransientBufferAndLoad(
         new Uint32Array([this.frameIndex >= 0 ? 1 : 0]).buffer,
-        GPUBufferUsage.UNIFORM,
+        GPUBufferUsage.UNIFORM
       );
       const group = this.bindGroups.create(this.device, {
         layout: this.ratioLayout,
@@ -484,8 +480,8 @@ export class Fsr3UpscalerRuntime {
           { binding: 0, resource: { buffer: resources.get(input.preExposure) as GPUBuffer } },
           { binding: 1, resource: { buffer: resources.get(input.priorExposure) as GPUBuffer } },
           { binding: 2, resource: { buffer: resources.get(importedConstants) as GPUBuffer } },
-          { binding: 3, resource: { buffer: valid } },
-        ],
+          { binding: 3, resource: { buffer: valid } }
+        ]
       });
       const pass = beginNativeComputePass(command, 181, { label: "FSR3/GPU pre-exposure ratio" });
       pass.setPipeline(this.ratioPipeline.requirePrepared());
@@ -499,34 +495,34 @@ export class Fsr3UpscalerRuntime {
     const rcasConstants = graph.import_resource(
       "FSR3/RCAS constants",
       { kind: "imported", label: "FSR3 RCAS constants" },
-      bind("rcas-constants", (runtime) => runtime.rcasConstants),
+      bind("rcas-constants", (runtime) => runtime.rcasConstants)
     );
     const defaultMask = imported("FSR3/default mask", (runtime) => runtime.defaultMask);
     const previousColor = imported(
       "FSR3/previous color",
       (runtime) => runtime.graphHistory("color", "read"),
-      "output-full",
+      "output-full"
     );
     const currentColor = imported(
       "FSR3/current color",
       (runtime) => runtime.graphHistory("color", "write"),
-      "output-full",
+      "output-full"
     );
     const previousLuma = imported(
       "FSR3/previous luma",
       (runtime) => runtime.graphHistory("luma", "read"),
-      "internal-full",
+      "internal-full"
     );
     const currentLuma = imported(
       "FSR3/current luma",
       (runtime) => runtime.graphHistory("luma", "write"),
-      "internal-full",
+      "internal-full"
     );
     const previousFrameInfo = imported("FSR3/previous frame info", (runtime) =>
-      runtime.graphHistory("frameInfo", "read"),
+      runtime.graphHistory("frameInfo", "read")
     );
     const currentFrameInfo = imported("FSR3/current frame info", (runtime) =>
-      runtime.graphHistory("frameInfo", "write"),
+      runtime.graphHistory("frameInfo", "write")
     );
     const prepared = this.prepareInputs.addToGraph(graph, {
       color: input.color,
@@ -536,7 +532,7 @@ export class Fsr3UpscalerRuntime {
       constants,
       currentLuma,
       width: input.width,
-      height: input.height,
+      height: input.height
     });
     const luma = this.lumaPyramid.addToGraph(graph, {
       currentLuma: prepared.currentLuma,
@@ -545,27 +541,27 @@ export class Fsr3UpscalerRuntime {
       previousFrameInfo,
       currentFrameInfo,
       width: input.width,
-      height: input.height,
+      height: input.height
     });
     const previousLumaHistory = imported(
       "FSR3/previous luma history",
       (runtime) => runtime.graphHistory("lumaHistory", "read"),
-      "internal-full",
+      "internal-full"
     );
     const currentLumaHistory = imported(
       "FSR3/current luma history",
       (runtime) => runtime.graphHistory("lumaHistory", "write"),
-      "internal-full",
+      "internal-full"
     );
     const previousAccumulation = imported(
       "FSR3/previous accumulation",
       (runtime) => runtime.graphHistory("accumulation", "read"),
-      "internal-full",
+      "internal-full"
     );
     const currentAccumulation = imported(
       "FSR3/current accumulation",
       (runtime) => runtime.graphHistory("accumulation", "write"),
-      "internal-full",
+      "internal-full"
     );
     const spdMips = this.shadingPyramid.addToGraph(graph, {
       dilatedMotion: prepared.dilatedMotion,
@@ -574,13 +570,13 @@ export class Fsr3UpscalerRuntime {
       exposure: luma.frameInfo,
       constants,
       width: input.width,
-      height: input.height,
+      height: input.height
     });
     const shadingChange = this.shadingChange.addToGraph(graph, {
       spdMips,
       constants,
       width: input.width,
-      height: input.height,
+      height: input.height
     });
     const reactivity = this.prepareReactivity.addToGraph(graph, {
       reconstructedDepth: prepared.reconstructedDepth,
@@ -598,7 +594,7 @@ export class Fsr3UpscalerRuntime {
       width: input.width,
       height: input.height,
       outputWidth: input.outputWidth,
-      outputHeight: input.outputHeight,
+      outputHeight: input.outputHeight
     });
     const instability = this.lumaInstability.addToGraph(graph, {
       dilatedMotion: prepared.dilatedMotion,
@@ -610,7 +606,7 @@ export class Fsr3UpscalerRuntime {
       exposure: luma.frameInfo,
       constants,
       width: input.width,
-      height: input.height,
+      height: input.height
     });
     const accumulatedHistory = this.accumulate.addToGraph(graph, {
       color: input.color,
@@ -624,14 +620,14 @@ export class Fsr3UpscalerRuntime {
       exposure: luma.frameInfo,
       constants,
       width: input.outputWidth,
-      height: input.outputHeight,
+      height: input.outputHeight
     });
     return this.rcas.addToGraph(graph, {
       color: accumulatedHistory,
       exposure: luma.frameInfo,
       constants: rcasConstants,
       width: input.outputWidth,
-      height: input.outputHeight,
+      height: input.outputHeight
     });
   }
 
@@ -723,7 +719,7 @@ export class Fsr3UpscalerRuntime {
           usage:
             GPUTextureUsage.TEXTURE_BINDING |
             GPUTextureUsage.STORAGE_BINDING |
-            (label === "frame info" ? GPUTextureUsage.COPY_DST : 0),
+            (label === "frame info" ? GPUTextureUsage.COPY_DST : 0)
         });
         candidates.push(texture);
         const stride =
@@ -733,19 +729,19 @@ export class Fsr3UpscalerRuntime {
       }) as [GPUTexture, GPUTexture];
     try {
       const histories: Fsr3HistoryTextures = {
-        policy: "upscale",
+        policy: "fsr3",
         color: pair("color", "rgba16float", outputWidth, outputHeight),
         luma: pair("luma", "r16float", width, height),
         lumaHistory: pair("luma history", "rgba16float", width, height),
         accumulation: pair("accumulation", "r8unorm", width, height),
-        frameInfo: pair("frame info", "rgba32float", 1, 1),
+        frameInfo: pair("frame info", "rgba32float", 1, 1)
       };
       for (const texture of histories.frameInfo) {
         this.device.queue.writeTexture(
           { texture },
           new Float32Array([-1, 1, 0, 0]),
           { bytesPerRow: 16 },
-          [1, 1],
+          [1, 1]
         );
       }
       this.histories = histories;

@@ -424,15 +424,6 @@ export const oracles = Object.freeze([
     timeoutMs: 120000
   }),
   Object.freeze({
-    name: "final-pixel-temporal-probe",
-    file: "OEngine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
-    url: "/OEngine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
-    entry: "runFinalPixelTemporalProbeGpuOracle",
-    requiredFeatures: ["texture-formats-tier1"],
-    timeoutMs: 300000,
-    description: "Diagnostic 80-frame thin-feature intermediate probes; no quality qualification."
-  }),
-  Object.freeze({
     name: "final-pixel-temporal-matrix",
     file: "OEngine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
     url: "/OEngine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
@@ -441,39 +432,6 @@ export const oracles = Object.freeze([
     timeoutMs: 1800000,
     description:
       "Six frozen 1080p 256-frame dynamic families, bounded GPU metrics and 8phase history, HDR/display/peak/energy/trail/settling."
-  }),
-  Object.freeze({
-    name: "final-pixel-temporal-pull",
-    file: "OEngine/tests/oracle/final-pixel-temporal-pull-gpu.mjs",
-    url: "/OEngine/tests/oracle/final-pixel-temporal-pull-gpu.mjs",
-    entry: "runFinalPixelTemporalPullGpuOracle",
-    requiredFeatures: ["texture-formats-tier1"],
-    timeoutMs: 300000,
-    description:
-      "Isolated complete V5 pull candidate versus production 015548 and independent 8x8 goldens; no production selector."
-  }),
-  Object.freeze({
-    name: "final-pixel-temporal-pull-semantics",
-    file: "OEngine/tests/oracle/final-pixel-temporal-pull-semantics-gpu.mjs",
-    url: "/OEngine/tests/oracle/final-pixel-temporal-pull-semantics-gpu.mjs",
-    entry: "runFinalPixelTemporalPullSemanticsGpuOracle",
-    requiredFeatures: ["texture-formats-tier1"],
-    timeoutMs: 120000,
-    description:
-      "Complete AMD Resolve profile differential, own Seed reprojection, previous-depth pull and cached submission lifecycle."
-  }),
-  Object.freeze({
-    name: "final-pixel-temporal-writer",
-    file: "OEngine/tests/oracle/final-pixel-phase1-gpu.mjs",
-    url: "/OEngine/tests/oracle/final-pixel-phase1-gpu.mjs",
-    entry: "runFinalPixelTemporalWriterGpuOracle",
-    allowPrefixes: [".local/extreme-web-asset/"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
-    timeoutMs: 180000,
-    description:
-      "Actual Native Surface Seed -> V2 graph with joint ShadeGPUCommandContext submission, abort and fence retirement.",
-    note: "Nonproduction component closure; existing upscale classification fixtures remain, not a Renderer policy/quality acceptance."
   }),
   Object.freeze({
     name: "native-temporal-identity",
@@ -485,84 +443,21 @@ export const oracles = Object.freeze([
     timeoutMs: 60000
   }),
   Object.freeze({
-    name: "native-temporal-v2",
+    name: "ao-composition",
+    file: "OEngine/tests/oracle/ao-composition-gpu.mjs",
+    url: "/OEngine/tests/oracle/ao-composition-gpu.mjs",
+    entry: "runAoCompositionGpuOracle",
+    description: "Production diffuse multi-bounce WGSL against independent polynomial and neutral/energy bounds."
+  }),
+  Object.freeze({
+    name: "fsr3-native-aa-quality",
     file: "OEngine/tests/oracle/native-temporal-v2-gpu.mjs",
     url: "/OEngine/tests/oracle/native-temporal-v2-gpu.mjs",
-    entry: "runNativeTemporalV2GpuOracle",
+    entry: "runFsr3NativeAaQualityGpuOracle",
     requiredFeatures: ["texture-formats-tier1"],
     timeoutMs: 300000,
     description:
-      "Native-resolution chain versus frozen FSR and analytic HDR/motion sequences, per-frame ROI response and partial domains."
-  }),
-  Object.freeze({
-    name: "native-temporal-observation-quality",
-    file: "OEngine/tests/oracle/native-temporal-observation-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-temporal-observation-gpu.mjs",
-    entry: "runNativeTemporalObservationQualityGpuOracle",
-    requiredFeatures: ["texture-formats-tier1"],
-    timeoutMs: 300000,
-    description:
-      "Production Native observation owner against unchanged independent analytic quality contracts."
-  }),
-  Object.freeze({
-    name: "native-temporal-observation-matrix",
-    file: "OEngine/tests/oracle/native-temporal-observation-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-temporal-observation-gpu.mjs",
-    entry: "runNativeTemporalObservationMatrixGpuOracle",
-    requiredFeatures: ["texture-formats-tier1"],
-    timeoutMs: 1800000,
-    description: "Production observation graph with unchanged six-family 1080p dynamic quality matrix."
-  }),
-  Object.freeze({
-    name: "native-temporal-observation-cost",
-    file: "OEngine/tests/oracle/native-temporal-observation-cost-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-temporal-observation-cost-gpu.mjs",
-    entry: "runNativeTemporalObservationCostGpuOracle",
-    requiredFeatures: ["texture-formats-tier1", "timestamp-query"],
-    timeoutMs: 300000,
-    description:
-      "Frozen pre-rework Native chain versus production observation graph, all eight jitter phases; synthetic cost only."
-  }),
-  Object.freeze({
-    name: "native-temporal-observation-replay",
-    file: "OEngine/tests/oracle/native-temporal-observation-replay-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-temporal-observation-replay-gpu.mjs",
-    entry: "runNativeTemporalObservationReplayGpuOracle",
-    requiredFeatures: ["texture-formats-tier1", "timestamp-query"],
-    allowPrefixes: [".local/native-temporal-observation-20261012/A1-v2/temporal-inputs/"],
-    timeoutMs: 300000,
-    description:
-      "Same captured actual Dungeon color/Seed/identity/previous histories, complete Native chain ABBA with pass timestamps."
-  }),
-  Object.freeze({
-    name: "native-temporal-observation-boundary",
-    file: "OEngine/tests/oracle/native-temporal-observation-boundary-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-temporal-observation-boundary-gpu.mjs",
-    entry: "runNativeTemporalObservationBoundaryGpuOracle",
-    requiredFeatures: ["texture-formats-tier1"],
-    timeoutMs: 120000,
-    description:
-      "Actual R8 stores and filtered RG16 producer versus pinned SDK, all eight phases, odd/tiny/full domains."
-  }),
-  Object.freeze({
-    name: "native-temporal-observation-measure",
-    file: "OEngine/tests/oracle/native-temporal-observation-measure-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-temporal-observation-measure-gpu.mjs",
-    entry: "runNativeTemporalObservationMeasureGpuOracle",
-    requiredFeatures: ["texture-formats-tier1"],
-    timeoutMs: 300000,
-    description:
-      "Exact Measure/Exposure products against frozen original, tiny/odd/tile seams/1080p/full 4096 limit."
-  }),
-  Object.freeze({
-    name: "native-temporal-v2-cost",
-    file: "OEngine/tests/oracle/native-temporal-v2-cost-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-temporal-v2-cost-gpu.mjs",
-    entry: "runNativeTemporalV2CostGpuOracle",
-    requiredFeatures: ["texture-formats-tier1", "timestamp-query"],
-    timeoutMs: 300000,
-    description:
-      "ABBA complete native-resolution temporal chains at 1080p against frozen before; raw timestamps, not a gain assertion."
+      "Production FSR3 Native AA versus frozen FSR and analytic HDR/motion sequences, per-frame ROI response and partial domains."
   }),
   Object.freeze({
     name: "vsm-shadow-receiver",
@@ -1046,17 +941,6 @@ export const oracles = Object.freeze([
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     description: "S1 native pixel execution bins, complete tails, capacity and unique-writer coverage.",
     timeoutMs: 60000
-  }),
-  Object.freeze({
-    name: "native-surface-integration",
-    file: "OEngine/tests/oracle/native-surface-integration-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-integration-gpu.mjs",
-    entry: "runNativeSurfaceIntegrationGpuOracle",
-    allowPrefixes: [".local/extreme-web-asset/"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
-    description: "S1 isolated native winner/material/HDR/Temporal/FSR chain; no production cutover.",
-    timeoutMs: 120000
   }),
   Object.freeze({
     name: "native-material",

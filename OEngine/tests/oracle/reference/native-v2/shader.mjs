@@ -1,3 +1,4 @@
+// Frozen pre-unification reference; never imported by production. HEAD 69bd4fa1.
 /** Native-resolution temporal execution, retaining the SDK 1.1.4 reconstruction,
  * locks, four-frame luminance response, sixteen-point history and RCAS contract.
  * Native receiver classification and fused reconstruction are local
@@ -83,22 +84,20 @@ fn bilinear(image: texture_2d<f32>, uv: vec2f) -> vec4f {
 // The native-only 3x3 domain is fixed. Emit each tap in its own scope, with
 // constant uniform addresses; dynamic array indexing regressed on the target.
 const NATIVE_CURRENT_TAPS_WGSL = Array.from({ length: 9 }, (_, index) => {
-  const row = Math.floor(index / 3);
-  const col = index % 3;
-  const component = (field: string, r: number, c: number): string => {
-    const i = r * 3 + c;
-    return `filter_weights.${field}[${Math.floor(i / 4)}].${"xyzw"[i % 4]}`;
-  };
-  const weight = (field: string): string => {
-    const atRow = (r: number): string =>
-      col === 1
-        ? component(field, r, col)
-        : `select(${component(field, r, col)}, ${component(field, r, 2 - col)}, flip_col)`;
-    return row === 1 ? atRow(row) : `select(${atRow(row)}, ${atRow(2 - row)}, flip_row)`;
-  };
-  const coordinate = (value: number, flip: string): string =>
-    value === 1 ? "0" : `select(${value - 1}, ${1 - value}, ${flip})`;
-  return `
+    const row = Math.floor(index / 3);
+    const col = index % 3;
+    const component = (field, r, c) => {
+        const i = r * 3 + c;
+        return `filter_weights.${field}[${Math.floor(i / 4)}].${"xyzw"[i % 4]}`;
+    };
+    const weight = (field) => {
+        const atRow = (r) => col === 1
+            ? component(field, r, col)
+            : `select(${component(field, r, col)}, ${component(field, r, 2 - col)}, flip_col)`;
+        return row === 1 ? atRow(row) : `select(${atRow(row)}, ${atRow(2 - row)}, flip_row)`;
+    };
+    const coordinate = (value, flip) => value === 1 ? "0" : `select(${value - 1}, ${1 - value}, ${flip})`;
+    return `
   {
     let offset = vec2i(${coordinate(col, "flip_col")}, ${coordinate(row, "flip_row")});
     let source = pixel + offset;
@@ -119,9 +118,8 @@ const NATIVE_CURRENT_TAPS_WGSL = Array.from({ length: 9 }, (_, index) => {
     }
   }`;
 }).join("\n");
-export const NATIVE_TEMPORAL_V2_MEASURE_WGSL =
-  FRAME +
-  /* wgsl */ `
+export const NATIVE_TEMPORAL_V2_MEASURE_WGSL = FRAME +
+    /* wgsl */ `
 @group(0) @binding(1) var input_color: texture_2d<f32>;
 @group(0) @binding(2) var output_luma: texture_storage_2d<r16float, write>;
 @group(0) @binding(3) var log_tiles: texture_storage_2d<r32float, write>;
@@ -237,9 +235,8 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
   }
 }
 `;
-export const NATIVE_TEMPORAL_V2_EXPOSURE_WGSL =
-  FRAME +
-  /* wgsl */ `
+export const NATIVE_TEMPORAL_V2_EXPOSURE_WGSL = FRAME +
+    /* wgsl */ `
 @group(0) @binding(1) var log_tiles: texture_2d<f32>;
 @group(0) @binding(2) var previous_info: texture_2d<f32>;
 @group(0) @binding(3) var current_info: texture_storage_2d<rgba32float, write>;
@@ -290,9 +287,8 @@ fn main(@builtin(local_invocation_index) lane: u32) {
   }
 }
 `;
-export const NATIVE_TEMPORAL_V2_SHADING_PYRAMID_WGSL =
-  FRAME +
-  `
+export const NATIVE_TEMPORAL_V2_SHADING_PYRAMID_WGSL = FRAME +
+    `
 
 @group(0) @binding(1) var current_luma: texture_2d<f32>;
 @group(0) @binding(2) var seed: texture_2d<f32>;
@@ -399,9 +395,8 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) lane:
   }
 }
 `;
-export const NATIVE_TEMPORAL_V2_SHADING_CHANGE_WGSL =
-  FRAME +
-  /* wgsl */ `
+export const NATIVE_TEMPORAL_V2_SHADING_CHANGE_WGSL = FRAME +
+    /* wgsl */ `
 // AMD ShadingChange: one three-scale observation per half-domain pixel.
 @group(0) @binding(1) var mip2: texture_2d<f32>;
 @group(0) @binding(2) var mip4: texture_2d<f32>;
@@ -427,9 +422,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   textureStore(shading_change, vec2i(id.xy), vec4f(clamp(change, 0.0, 1.0), 0.0, 0.0, 0.0));
 }
 `;
-export const NATIVE_TEMPORAL_V2_ANALYZE_WGSL =
-  FRAME +
-  /* wgsl */ `
+export const NATIVE_TEMPORAL_V2_ANALYZE_WGSL = FRAME +
+    /* wgsl */ `
 @group(0) @binding(2) var seed: texture_2d<f32>;
 @group(0) @binding(4) var input_exposure: texture_2d<f32>;
 @group(0) @binding(7) var response: texture_2d<f32>;
@@ -562,9 +556,8 @@ fn main(@builtin(global_invocation_id) id3: vec3u) {
   }
 }
 `;
-export const NATIVE_TEMPORAL_V2_RESOLVE_WGSL =
-  FRAME +
-  `
+export const NATIVE_TEMPORAL_V2_RESOLVE_WGSL = FRAME +
+    `
 
 @group(0) @binding(1) var input_color: texture_2d<f32>;
 @group(0) @binding(2) var dilated_motion: texture_2d<f32>;

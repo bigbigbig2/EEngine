@@ -14,7 +14,6 @@ import type { GpuRadiometryPass } from "../temporal/GpuRadiometryPass.js";
 import type { PhysicalEnvironmentRuntime } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { PreExposureContract } from "../RadiometryContract.js";
 import { frameTemporalPolicy, type FrameProgram } from "./FrameProgram.js";
-import type { NativeTemporalV2 } from "../temporal/NativeTemporalV2.js";
 import type { LocalLightWorkFrame } from "../lighting/LocalLightWorkGenerator.js";
 import type { VsmResources } from "../vsm/VsmResources.js";
 import type { VsmDirectionalFrameConstants } from "../vsm/VsmReceiverDemandPass.js";
@@ -46,7 +45,6 @@ export type SceneFrameBindings = Readonly<{
   reflectionReset: boolean;
   reflectionDebugLobe: 0 | 1;
   fsr3: Fsr3UpscalerRuntime;
-  nativeTemporal: NativeTemporalV2;
   temporalSeed: NativeTemporalSeed;
   radiometry: GpuRadiometryPass;
   /** Visible authored HDR background controls; independent from material IBL. */
@@ -230,7 +228,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   }
   const summary = bindings.runtime.activeShadingSummary;
   const activeSets = Array.from(summary.standardSetRefCounts, (_, setId) => setId).filter(
-    (setId) => summary.standardSetRefCounts[setId]! + summary.coatedSetRefCounts[setId]! > 0,
+    (setId) => summary.standardSetRefCounts[setId]! + summary.coatedSetRefCounts[setId]! > 0
   );
   if (bindings.runtime.nativeMaterials === null) {
     throw new Error("Frame Program requires a native material publication");
@@ -302,14 +300,12 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
     }
   }
   const temporalPolicy = frameTemporalPolicy(request);
-  if (temporalPolicy === "native") {
-    bindings.nativeTemporal.assertPreparedFrame(request.internalWidth, request.internalHeight);
-  } else if (temporalPolicy === "upscale") {
+  if (temporalPolicy !== "bypass") {
     bindings.fsr3.assertPreparedFrame(
       request.internalWidth,
       request.internalHeight,
       request.outputWidth,
-      request.outputHeight,
+      request.outputHeight
     );
   }
   bindings.temporalSeed.assertPreparedFrame(request.internalWidth, request.internalHeight);

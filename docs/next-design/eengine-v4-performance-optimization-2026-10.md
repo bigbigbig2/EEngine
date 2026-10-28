@@ -35,7 +35,6 @@ verifies:
     - OEngine/tests/oracle/reference/s3/native_surface_aux.mjs
     - OEngine/tests/oracle/reference/phase4/NativeTemporalPasses.mjs
     - OEngine/tests/oracle/reference/phase4/native_temporal.mjs
-    - OEngine/tests/oracle/reference/s3/native_surface_aux.mjs
     - OEngine/src/render/TemporalFabric.ts
     - OEngine/src/render/passes/fsr3
     - OEngine/src/gpu/GeometryPageStreamingRuntime.ts

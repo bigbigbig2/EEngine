@@ -737,13 +737,6 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     role: "production"
   },
   {
-    id: 197,
-    owner: "NativeTemporalV2",
-    name: "NativeTemporalV2/dispatch/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
     id: 198,
     owner: "VsmAllocatePagesPass",
     name: "VsmAllocatePagesPass/addToGraph/compute-1",

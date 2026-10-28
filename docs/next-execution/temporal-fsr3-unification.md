@@ -1,0 +1,42 @@
+---
+id: temporal-fsr3-unification-execution
+state: current
+verifies:
+  files:
+    - OEngine/src/render/passes/fsr3
+    - OEngine/src/render/temporal/NativeTemporalSeed.ts
+    - OEngine/src/render/program
+    - OEngine/src/render/pipeline/RendererCore.ts
+    - OEngine/src/shaders/ambient_occlusion_composition.ts
+    - OEngine/src/shaders/native_surface.ts
+    - OEngine/src/debug/RenderDebugView.ts
+---
+
+# 统一重建实施
+
+用户授权一次完成架构闭包后集中测试。
+
+1. 统一 FSR3 owner、1:1 支持、FrameProgram/Bindings/Renderer/Seed 与退休：完成。
+2. AO source composition、jitter 开关、单帧/时域观察与示例：完成。
+3. 原 owner contract 退休，生命周期与独立质量迁到统一 owner；旧算法只留测试参考：完成。
+4. 集中编译、真实 GPU 数值/生命周期、完整示例检查与收口复查：完成，结果如下。
+
+来源、成本与拒绝新 AO history 的理由见唯一设计 [temporal-fsr3-unification](../next-design/temporal-fsr3-unification.md)。
+
+## 2026-10-29 实施与检查结果
+
+架构复查：生产不再导入 NativeTemporalV2/native_temporal_amd；Native AA 和 Upscaling 只选择尺寸模式，均使用 FSR3 stage、同一 classification 和 history owner。修复原 `canRetainHistory` 排除1:1造成的逐帧失效；普通帧不重分配或重置。保留单 command、提交后换槽、abort/retry、空场景退休、三在途和实际 fence。没有 AO 专用历史、算法简化或第二生产 backend。multi-bounce 仅施加于环境 diffuse fallback 一次，min策略不改已有 SCGI 覆盖分支；没有向直接光/镜面重复施加 AO。
+
+观察闭包：原 `ambient-occlusion` 仍为单帧空间输出，新增 `ambient-occlusion-temporal` 在 FSR3 前输入 unit-exposure 灰度。视图切换失效原颜色历史；测光保留真实 scene HDR，并在 FrameProgram 声明实际 radiance 依赖。FSR3 重新启用恢复 jitter，显式 jitter 修改会使历史失效。正常场景不生成预览纹理或 unit-exposure 产品。客厅完整离线 cooked 场景保留；Vite dev 服务补齐包的 Content-Length/Range。4个材质关闭透射沿用用户批准范围。
+
+集中验证环境：Windows、Chrome 156.0.8078.73、WebGPU 实际 NVIDIA/Turing 非 fallback adapter。最终 test build 的 source SHA256 为 `76600e58ce71c3c85854baae09f5c7703e569559de8ba90d34f8b1a104e499d1`，output SHA256 为 `dbcce01f6c6d85a5b2c74d338339724fd0898954d3580e6d96e6618c5ca79603`。原始报告位于忽略的 `.local/validation/temporal-unification/`；GPU 作业串行。
+
+- `OEngine` 的 `npm run build:test`、`npm run build` 通过；Dungeon、客厅、AO lab 类型检查通过；Dungeon、客厅静态 build 通过。
+- 五个明确选择的 Node 文件共33项通过：`fsr3-frame-lifetime`、`frame-program`、`temporal-fabric`、`render-layer-ownership`、`direction-a-pipeline-squeeze`。覆盖1:1保持、resize abort、角色/量化常量、candidate/退休容量、fence释放和图产品接线。
+- 最终新鲜 build 的真实 GPU `ao-composition`、`fsr3-native-aa-quality`、`native-surface-production` 全通过。AO 多项式24组，最大绝对误差约 `3.41e-7`，保留源拟合1.0001轻微超界；FSR3 保留原16组独立解析刺激及原容差，包括静态薄线、慢/快运动、光照/曝光变化、HDR、遮挡揭露、替换、外部 jitter/部分域及1080p数值。实际 Renderer 验证功能组合、AA/超分/旁路、abort/retry、resize、相机、空场景、三在途、释放/退休、device恢复与异步pipeline准备。测试刻意注入的提交失败作为预期异常保留，没有吞错。
+- `node validation/labs/temporal-fsr3/chrome.mjs` 完整场景6项通过，错误列表为空：Dungeon 1280×720 Native AA、AO预览、960×540→1280×720超分、1001×703切回原生；另检查关闭/再开启和单帧无jitter；客厅正常画面、AO预览。两种模式普通帧的 generation/invalidations 均稳定。截图已人工检查。
+- `--scene=living-room` 追加检查3项通过，实际控制器移动期间历史不reset，停止后稳定；释放后错误列表为空，保留移动画面截图。
+
+原失败保留并分类修复：初次类型检查的合同块误编辑/writeBuffer参数错误；旧ownership正则不接受真实多行调用；冻结质量参考新增异步pipeline预热；Renderer fixture硬编码旧VSM常量偏移导致越界；浏览器脚本只派发input未应用change。均局部修正并重跑受影响检查，没有放宽画质容差、缩小完整场景、恢复旧owner或增加production兼容桥。最终 GPU 报告前缀为 `final-`；浏览器初次失败保存为 `scenes/initial-report.json`。
+
+本轮闭合功能及必要成本/容量检查，没有进行整 Renderer 同条件FPS/P50/P95提速验收，也未运行六族256帧的完整1080p矩阵或跨设备资格。不能由统一owner或逻辑history容量减少推导净提速；directional-high、环境方向消费和SCGI组合研究不属于本轮授权的重建修复。模块在此关闭，停在下一模块边界。

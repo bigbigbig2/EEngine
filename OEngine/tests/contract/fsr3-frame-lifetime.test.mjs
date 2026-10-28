@@ -91,32 +91,28 @@ test("upscale allocation upload failure rolls back physical ledger; last-use fen
   assert.equal(accounting.snapshot().totalBytes, 0);
 });
 
-test("FSR3 rejects native 1:1 before histories; only upscale survives ordinary frames", () => {
+test("Native AA retains the same FSR3 histories across ordinary frames; resize abort preserves roles", () => {
   const h = harness();
   const runtime = new Fsr3UpscalerRuntime(h.device);
-  const count = h.textures.length;
-  assert.throws(
-    () =>
-      runtime.prepareFrame(h.command, {
-        ...frame,
-        outputWidth: frame.renderWidth,
-        outputHeight: frame.renderHeight,
-      }),
-    /true upscale domain/,
-  );
-  assert.equal(h.textures.length, count);
-  assert.equal(runtime.policy, null);
-  runtime.prepareFrame(h.command, frame);
+  const native = { ...frame, renderWidth: frame.outputWidth, renderHeight: frame.outputHeight };
+  runtime.prepareFrame(h.command, native);
   runtime.commit(Promise.resolve());
+  assert.equal(runtime.policy, "fsr3");
+  assert.equal(runtime.canRetainHistory(1280, 720, 1280, 720), true);
   const role = runtime.readIndex;
   const generation = runtime.generation;
-  runtime.prepareFrame(h.command, { ...frame, renderWidth: 320, reset: false });
+  const count = h.textures.length;
+  runtime.prepareFrame(h.command, { ...native, reset: false });
+  assert.equal(runtime.generation, generation);
+  assert.equal(h.textures.length, count, "Native AA must not reallocate or reset each frame");
+  assert.equal(h.writes.at(-1).getFloat32(124, true), 1);
+  runtime.commit(Promise.resolve());
+  runtime.prepareFrame(h.command, { ...frame, reset: false });
   runtime.abort();
-  assert.equal(runtime.readIndex, role);
+  assert.equal(runtime.readIndex, 1 - role);
   assert.equal(runtime.generation, generation);
   runtime.releaseHistory();
   assert.equal(runtime.policy, null);
-  assert.equal(runtime.canRetainHistory(640, 360, 1280, 720), false);
   runtime.destroy();
 });
 

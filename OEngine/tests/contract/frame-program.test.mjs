@@ -764,9 +764,9 @@ test("HZB history publishes only a built submitted frame and invalidates on abor
 test("Temporal policy publishes one demanded Native/upscale/bypass graph", () => {
   const nativeRequest = { ...scene, internalWidth: 1280, internalHeight: 720 };
   const native = buildFrameProgram(nativeRequest);
-  assert.ok(native.stages.includes("native-temporal"));
-  assert.ok(!native.stages.includes("fsr3"));
-  assert.ok(!native.products.includes("temporal-mask"));
+  assert.ok(!native.stages.includes("native-temporal"));
+  assert.ok(native.stages.includes("fsr3"));
+  assert.ok(native.products.includes("temporal-mask"));
   const bypass = buildFrameProgram({ ...nativeRequest, fsr3Enabled: false });
   assert.ok(bypass.stages.includes("temporal-bypass"));
   assert.ok(!bypass.products.includes("temporal-mask"));
@@ -802,4 +802,21 @@ test("SSSR declares finite opaque correction and selected debug dependencies", (
     () => buildFrameProgram({ ...scene, hasLit: false, reflectionProfile: "sssr-base-coat" }),
     /lit Native/,
   );
+});
+
+
+test("AO temporal preview declares an internal color producer before reconstruction, unlike single-frame debug", () => {
+  for (const internalWidth of [1280, 640]) {
+    const request = { ...scene, internalWidth, internalHeight: internalWidth * 9 / 16, aoProfile: "scalar-high" };
+    const preview = buildFrameProgram({ ...request, debugView: "ambient-occlusion-temporal" });
+    assert.ok(preview.products.includes("ao-preview-radiance"));
+    assert.deepEqual(preview.facts.find((f) => f.product === "ao-preview-radiance").extent,
+      [request.internalWidth, request.internalHeight]);
+    assert.deepEqual(preview.facts.find((f) => f.product === "ao-preview-radiance").consumers, ["fsr3"]);
+    assert.ok(preview.products.includes("temporal-mask"));
+    assert.ok(preview.facts.find((f) => f.product === "aerial-radiance").consumers.includes("radiometry"));
+    assert.ok(!preview.facts.find((f) => f.product === "reconstructed-color").consumers.includes("radiometry"));
+    const raw = buildFrameProgram({ ...request, debugView: "ambient-occlusion" });
+    assert.ok(!raw.products.includes("ao-preview-radiance"));
+  }
 });

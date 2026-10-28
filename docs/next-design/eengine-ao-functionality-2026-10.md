@@ -15,7 +15,6 @@ verifies:
     - OEngine/src/shaders/xegtao_main.ts
     - OEngine/src/shaders/xegtao_denoise.ts
     - OEngine/src/shaders/native_surface.ts
-    - OEngine/src/render/temporal/NativeTemporalV2.ts
     - OEngine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
     - OEngine/src/render/TemporalFabric.ts
     - OEngine/src/debug/RenderDebugView.ts

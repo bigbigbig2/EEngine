@@ -17,7 +17,7 @@ verifies:
     - OEngine/src/shaders/vsm_geometry.ts
     - OEngine/src/shaders/vsm_sampling.ts
     - OEngine/src/gpu/GpuNativeMaterialScene.ts
-    - OEngine/src/render/temporal/NativeTemporalV2.ts
+    - OEngine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
     - OEngine/tests/oracle/vsm-quality-contract-gpu.mjs
 ---
 

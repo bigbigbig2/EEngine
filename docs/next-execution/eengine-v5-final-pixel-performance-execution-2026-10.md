@@ -39,9 +39,9 @@ verifies:
     - OEngine/src/shaders/native_resolved_position.ts
     - OEngine/tests/oracle/final-pixel-shadow-quality-gpu.mjs
     - OEngine/tests/contract/final-pixel-shadow-cutover.test.mjs
-    - OEngine/src/shaders/native_temporal_amd.ts
-    - OEngine/src/render/temporal/NativeTemporalV2.ts
-    - OEngine/tests/contract/native-temporal-pull.test.mjs
+    - OEngine/src/render/passes/fsr3/Fsr3PrepareInputsPass.ts
+    - OEngine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
+    - OEngine/tests/contract/fsr3-frame-lifetime.test.mjs
     - OEngine/tests/oracle/final-pixel-temporal-pull-gpu.mjs
     - OEngine/tests/oracle/final-pixel-temporal-pull-semantics-gpu.mjs
     - OEngine/tests/oracle/reference/phase4

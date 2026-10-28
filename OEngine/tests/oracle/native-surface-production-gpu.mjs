@@ -1,3 +1,4 @@
+import { VSM_PROJECTION_CONSTANT_BYTES, VSM_CONTROL_WORD, VSM_PARAMETERS_WORD } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
 import { beginRendererCapture, finishRendererCapture, ORACLE_DEVTOOLS_BUDGET } from "./diagnostic-fixture.mjs";
 import { nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
@@ -13,7 +14,7 @@ import {
 } from "../../.test-dist/assets/geometry-product/VirtualGeometrySceneSourceV1.js";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { VSM_FILTER_DATA_BYTES, VSM_FILTER_MODES } from "../../.test-dist/gpu/GpuVsmFilterAbi.js";
-import { VSM_DEFAULT_SETTINGS } from "../../.test-dist/render/vsm/VsmSettings.js";
+import { VSM_DEFAULT_SETTINGS, effectiveVsmFilterMode } from "../../.test-dist/render/vsm/VsmSettings.js";
 import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
@@ -198,27 +199,27 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
         const program = renderer._lastFrameGraph.program;
         check(program.stages.includes("vsm") === physicalSun, "VSM stage has no Physical Sun consumer");
         check(program.products.includes("shadow-sampling") === physicalSun, "Shadow product demand mismatch");
-        check(program.stages.includes(scale === 1 ? "native-temporal" : "fsr3"), "Temporal domain mismatch");
+        check(program.stages.includes("fsr3"), "Temporal domain mismatch");
         domains.push({ scale, stages: program.stages });
       }
       // Pause/step belongs to the caller's render loop: no render call must
       // advance histories, and one resumed successful call advances once.
       const pausedCount = renderer.frame_count;
       const pausedSeed = renderer._temporalSeed.readIndex;
-      const pausedColor = renderer._nativeTemporal.readIndex;
+      const pausedColor = renderer._fsr3.readIndex;
       await actualDevice.queue.onSubmittedWorkDone();
       await new Promise((resolve) => setTimeout(resolve, 20));
       check(
         renderer.frame_count === pausedCount &&
           renderer._temporalSeed.readIndex === pausedSeed &&
-          renderer._nativeTemporal.readIndex === pausedColor,
+          renderer._fsr3.readIndex === pausedColor,
         "Paused caller advanced Temporal ownership"
       );
       await tick();
       check(
         renderer.frame_count === pausedCount + 1 &&
           renderer._temporalSeed.readIndex !== pausedSeed &&
-          renderer._nativeTemporal.readIndex !== pausedColor,
+          renderer._fsr3.readIndex !== pausedColor,
         "Single-step did not publish exactly one Temporal frame"
       );
       readback = actualDevice.createBuffer({
@@ -1231,7 +1232,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     const beforePreparationFailure = {
       frame: renderer.frame_count,
       publication: renderer.graphics.render_world.runtime(scene).nativeMaterials.active,
-      temporal: renderer._nativeTemporal.readIndex,
+      temporal: renderer._fsr3.readIndex,
       seed: renderer._temporalSeed.readIndex,
       ao: renderer._committedAmbientOcclusionKey
     };
@@ -1260,7 +1261,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         }
         check(
           renderer.frame_count === beforePreparationFailure.frame &&
-            renderer._nativeTemporal.readIndex === beforePreparationFailure.temporal &&
+            renderer._fsr3.readIndex === beforePreparationFailure.temporal &&
             renderer._temporalSeed.readIndex === beforePreparationFailure.seed &&
             renderer._committedAmbientOcclusionKey === beforePreparationFailure.ao &&
             renderer.graphics.render_world.runtime(scene).nativeMaterials.active ===
@@ -1656,41 +1657,25 @@ export async function runNativeSurfaceProductionGpuOracle(
     await tick();
     check(renderer._temporalSeed.inputHistoryValid, "Settled retry did not restore native Temporal identity");
     check(renderer._temporalPolicy === "native", "Actual 1:1 Renderer missed Native Temporal");
-    const nativePolicyGeneration = renderer._nativeTemporal.generation;
+    const nativePolicyGeneration = renderer._fsr3.generation;
     renderer.setResolutionScale(0.75);
     await tick();
-    check(renderer._fsr3.policy === "upscale", "Actual upscale frame used the native-only filter");
-    check(renderer._nativeTemporal.active === null, "Upscale retained active Native histories");
+    check(renderer._fsr3.policy === "fsr3", "Actual upscale frame used the native-only filter");
+    check(!("_nativeTemporal" in renderer), "Retired Native owner survived unification");
     const upscalePolicyGeneration = renderer._fsr3.generation;
     const upscaled = await inspect();
     renderer.setResolutionScale(1);
     await tick();
     check(renderer._temporalPolicy === "native", "Native policy was not restored after upscale");
     check(
-      renderer._nativeTemporal.generation > nativePolicyGeneration && renderer._fsr3.policy === null,
+      renderer._fsr3.generation > upscalePolicyGeneration && renderer._fsr3.policy === "fsr3",
       "Native return reused inactive upscale histories"
     );
     const nativeGraph = renderer._lastFrameGraph.compiled.dump();
-    check(
-      nativeGraph.passes.some((p) => p.name === "Native Temporal V2/Analyze"),
-      "Native graph lacks Analyze"
-    );
-    check(
-      nativeGraph.passes.some((p) => p.name === "Native Temporal V2/Shading Pyramid"),
-      "Native graph lacks its shading producer"
-    );
-    check(
-      nativeGraph.passes.some((p) => p.name === "Native Temporal V2/Shading Change" && !p.culled),
-      "Native graph lacks its half-domain shading-change producer"
-    );
-    check(
-      !nativeGraph.passes.some((p) =>
-        /FSR3\/(Prepare Inputs|Clear reconstructed|Luma Pyramid|Shading Change)|Temporal\/Seed classification|Native Temporal\/(Resolve|Depth Classification)/.test(
-          p.name
-        )
-      ),
-      "Retired native work remains in production"
-    );
+    for (const stage of ["FSR3/Prepare Inputs", "FSR3/Shading Change", "FSR3/Prepare Reactivity", "FSR3/Accumulate", "FSR3/RCAS", "Temporal/Seed classification"]) {
+      check(nativeGraph.passes.some((p) => p.name === stage && !p.culled), `Native AA lost ${stage}`);
+    }
+    check(!nativeGraph.passes.some((p) => p.name.startsWith("Native Temporal V2/")), "Retired Native graph survived");
     renderer.fsr3_enabled = false;
     await tick();
     check(
@@ -1698,7 +1683,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       "Bypass published phantom color history"
     );
     check(
-      renderer._nativeTemporal.active === null && renderer._fsr3.policy === null,
+      renderer._fsr3.histories === null && renderer._fsr3.policy === null,
       "Bypass retained active color domains"
     );
     check(
@@ -1716,7 +1701,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     await tick();
     check(
       renderer._temporalPolicy === "native" &&
-        renderer._nativeTemporal.readIndex === renderer._temporalSeed.readIndex,
+        renderer._fsr3.readIndex === renderer._temporalSeed.readIndex,
       "AA return misaligned Seed/color roles"
     );
     const nativeRestored = await inspect();
@@ -1728,8 +1713,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     );
     renderer.render_debug_view = RenderDebugView.None;
     const sceneRuntimeBeforeEmpty = renderer._historyRuntime;
-    const nativeBeforeEmpty = renderer._nativeTemporal.active;
-    const roleBeforeEmpty = renderer._nativeTemporal.readIndex;
+    const nativeBeforeEmpty = renderer._fsr3.histories;
+    const roleBeforeEmpty = renderer._fsr3.readIndex;
     const submitBeforeEmpty = renderer._frameCoordinator.submitFrame;
     renderer._frameCoordinator.submitFrame = () => {
       throw new Error("injected empty replacement abort");
@@ -1751,14 +1736,14 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
     check(
       renderer._historyRuntime === sceneRuntimeBeforeEmpty &&
-        renderer._nativeTemporal.active === nativeBeforeEmpty &&
-        renderer._nativeTemporal.readIndex === roleBeforeEmpty,
+        renderer._fsr3.histories === nativeBeforeEmpty &&
+        renderer._fsr3.readIndex === roleBeforeEmpty,
       "Failed empty replacement retired the committed scene"
     );
     await tick(new Scene());
     check(
       renderer._temporalPolicy === null &&
-        renderer._nativeTemporal.active === null &&
+        renderer._fsr3.histories === null &&
         renderer._fsr3.policy === null,
       "Empty scene retained active Temporal color domains"
     );
@@ -1774,8 +1759,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     await tick();
     const restoredSeedIndex = renderer._temporalSeed.readIndex;
     const restoredSeedBytes = renderer._temporalSeed.allocatedBytes;
-    const restoredReadIndex = renderer._nativeTemporal.readIndex;
-    const restoredGeneration = renderer._nativeTemporal.generation;
+    const restoredReadIndex = renderer._fsr3.readIndex;
+    const restoredGeneration = renderer._fsr3.generation;
     fail = true;
     let temporalAborted = false;
     try {
@@ -1790,8 +1775,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     fail = false;
     check(temporalAborted, "Native temporal abort was not exercised");
     check(
-      renderer._nativeTemporal.readIndex === restoredReadIndex &&
-        renderer._nativeTemporal.generation === restoredGeneration,
+      renderer._fsr3.readIndex === restoredReadIndex &&
+        renderer._fsr3.generation === restoredGeneration,
       "Aborted native frame advanced physical history"
     );
     check(
@@ -1810,13 +1795,13 @@ export async function runNativeSurfaceProductionGpuOracle(
     const burstAdmission = renderer.frameSubmissionEvidence();
     check(burstAdmission.inFlight === 3, "Production burst did not retain all three bounded slots");
     const deferredSeedIndex = renderer._temporalSeed.readIndex;
-    const deferredTemporalIndex = renderer._nativeTemporal.readIndex;
-    const deferredTemporalJitter = renderer._nativeTemporal.jitterEvidence();
+    const deferredTemporalIndex = renderer._fsr3.readIndex;
+    const deferredTemporalJitter = renderer._fsr3.jitterEvidence();
     renderer.render(camera, scene);
     check(renderer.frame_count === burstBegin + 3, "Fourth production frame bypassed bounded admission");
     check(
-      renderer._nativeTemporal.readIndex === deferredTemporalIndex &&
-        JSON.stringify(renderer._nativeTemporal.jitterEvidence()) === JSON.stringify(deferredTemporalJitter),
+      renderer._fsr3.readIndex === deferredTemporalIndex &&
+        JSON.stringify(renderer._fsr3.jitterEvidence()) === JSON.stringify(deferredTemporalJitter),
       "Admission-deferred frame advanced native history/jitter"
     );
     check(renderer._temporalSeed.readIndex === deferredSeedIndex, "Admission defer advanced Seed roles");
@@ -1852,7 +1837,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       );
       check(
         renderer._temporalSeed.readIndex ===
-          (scale === 1 ? renderer._nativeTemporal.readIndex : renderer._fsr3.readIndex),
+          renderer._fsr3.readIndex,
         "Feature combination published divergent Temporal roles"
       );
       featureCombinations.push({ shadow, ao, bloom, scale, passes: dump.passes.map((p) => p.name) });
@@ -1866,7 +1851,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       await tick();
       check(
         renderer._lastFrameGraph.program.stages.includes("temporal-classification") ===
-          (debugView === RenderDebugView.HistoryValidity),
+          true,
         "Identity debug added an unused classifier or lost validity"
       );
     }
@@ -1881,7 +1866,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
     const filterTransitions = [];
     const filterReadback = device.createBuffer({
-      size: 256,
+      size: VSM_PROJECTION_CONSTANT_BYTES,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     buffers.push(filterReadback);
@@ -1896,14 +1881,15 @@ export async function runNativeSurfaceProductionGpuOracle(
       renderer.fsr3_enabled = temporal;
       await tick();
       const encoder = device.createCommandEncoder({ label: "oracle/VSM filter publication" });
-      encoder.copyBufferToBuffer(renderer._vsm.pageConstants, 0, filterReadback, 0, 256);
+      encoder.copyBufferToBuffer(renderer._vsm.pageConstants, 0, filterReadback, 0, VSM_PROJECTION_CONSTANT_BYTES);
       device.queue.submit([encoder.finish()]);
       await filterReadback.mapAsync(GPUMapMode.READ);
       const words = new Uint32Array(filterReadback.getMappedRange()),
         floats = new Float32Array(words.buffer);
-      check(words[46] === VSM_FILTER_MODES[filterMode], "Cached graph retained the old VSM filter mode");
+      const effectiveMode = effectiveVsmFilterMode(renderer.vsmSettings);
+      check(words[VSM_CONTROL_WORD + 2] === VSM_FILTER_MODES[effectiveMode], "Cached graph retained the old VSM filter mode");
       check(
-        floats[48] === 1 && floats[49] === 1,
+        floats[VSM_PARAMETERS_WORD] === 1 && floats[VSM_PARAMETERS_WORD + 1] === 1,
         "Actual filter publication lost default bias"
       );
       const directory = actualFrame.lightingEntries.find((entry) => entry.binding === 2).resource.buffer;
@@ -1918,7 +1904,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         effectiveMode,
         radius,
         temporal,
-        phase: words[47],
+        temporalEnabled: words[VSM_CONTROL_WORD + 3],
         noiseBytes: allocation.plan.filterNoiseBytes
       });
       filterReadback.unmap();
@@ -2037,7 +2023,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       "LocalLightWork",
       "FinalPixelLighting"
     ];
-    const temporalOwners = ["NativeTemporalSeed", "NativeTemporalV2", "Fsr3UpscalerRuntime"];
+    const temporalOwners = ["NativeTemporalSeed", "Fsr3UpscalerRuntime"];
     const beforeDestroy = ledger.snapshot();
     check(
       nativeOwners.every((owner) => (beforeDestroy.owners[owner]?.buffer ?? 0) > 0),
@@ -2046,7 +2032,6 @@ export async function runNativeSurfaceProductionGpuOracle(
     const memory = renderer.graphics.memoryEvidence();
     for (const [name, owner] of [
       ["NativeTemporalSeed", renderer._temporalSeed],
-      ["NativeTemporalV2", renderer._nativeTemporal],
       ["Fsr3UpscalerRuntime", renderer._fsr3]
     ]) {
       const bytes = beforeDestroy.owners[name];

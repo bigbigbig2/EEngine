@@ -33,6 +33,7 @@ import type { GltfMaterial } from "../../OEngine/src/loaders/gltf/GltfLoader.ts"
 import { ShadeImage } from "../../OEngine/src/texture/ShadeImage.ts";
 import { ShadeTexture } from "../../OEngine/src/texture/ShadeTexture.ts";
 import { ImageTextureSource } from "../../OEngine/src/assets/ImageTextureSource.ts";
+import type { StandardShadeMaterial } from "../../OEngine/src/material/StandardShadeMaterial.ts";
 
 const COOKED_TEXTURE_FETCH_CONCURRENCY = 8;
 
@@ -73,6 +74,7 @@ export async function loadCookedScene(
   signal: AbortSignal,
   phase: (value: string) => void,
   geometryCapacityBytes = 1024 * 1024 ** 2,
+  configureMaterials?: (materials: readonly StandardShadeMaterial[]) => void,
 ) {
   const initialization = {
     catalogStartedAtMs: performance.now(),
@@ -203,6 +205,9 @@ export async function loadCookedScene(
 
     initialization.textureProductsReadyAtMs = performance.now();
     signal.throwIfAborted();
+    // Example-owned appearance authoring runs once, after cooked texture binding
+    // and before the immutable material/program publication.
+    configureMaterials?.(materials);
     initialization.materialPreparationStartedAtMs = performance.now();
     const prepared = await renderer.prepareVirtualGeometryMaterials(
       materials,

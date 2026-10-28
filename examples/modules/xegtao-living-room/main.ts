@@ -1,0 +1,466 @@
+import {
+  FirstPersonControls,
+  PerspectiveCamera,
+  Renderer,
+  Scene,
+  RenderDebugView,
+  ShadeImage,
+  ShadeTexture
+} from "../../../OEngine/src/index.ts";
+import { Sampler2D } from "../../../OEngine/src/texture/Sampler2D.ts";
+import { getRenderDebugViewStatus } from "../../../OEngine/src/debug/RenderDebugView.ts";
+import { loadCookedScene } from "../../lib/cooked-scene";
+import { exampleImageKernels } from "../../shared/image-kernels";
+import { configureLabMaterials } from "./materials";
+
+interface SceneInfo {
+  sourceSha256: string;
+  cookedSourceSha256: string;
+  metersPerWorldUnit: number;
+  bounds: { min: number[]; max: number[]; size: number[] };
+  camera: {
+    position: [number, number, number];
+    target: [number, number, number];
+    fovDegrees: number;
+    near: number;
+    far: number;
+  };
+}
+
+function element<T extends HTMLElement = HTMLElement>(id: string): T {
+  const value = document.getElementById(id);
+  if (!value) throw new Error(`Missing living-room element #${id}`);
+  return value as T;
+}
+const input = (id: string) => element<HTMLInputElement>(id);
+const select = (id: string) => element<HTMLSelectElement>(id);
+const canvas = element<HTMLCanvasElement>("viewport");
+const scene = new Scene();
+const camera = new PerspectiveCamera();
+const controls = new FirstPersonControls(camera, canvas);
+controls.dampingFactor = 1;
+controls.enableSpeedWheel = false;
+const abort = new AbortController();
+const events = new AbortController();
+let renderer: Renderer | undefined;
+let initializing: Promise<void> | undefined;
+let initialized = false;
+let loading: ReturnType<typeof loadCookedScene> | undefined;
+let cooked: Awaited<ReturnType<typeof loadCookedScene>> | undefined;
+let sceneInfo: SceneInfo | undefined;
+let setClay: ((value: boolean) => void) | undefined;
+let raf = 0;
+let lastTime = 0;
+let ready = false;
+let disposed = false;
+let failure: string | null = null;
+let releasePromise: Promise<void> | undefined;
+let disposeDevTools: (() => void) | undefined;
+let settingsFrame = 0;
+let pendingCapture = false;
+let lastCapture: ReturnType<typeof report> | undefined;
+const gpuErrors: string[] = [];
+const base = "/modules/xegtao-living-room/assets/";
+
+function neutralEnvironment(): ShadeTexture {
+  // A constant octahedral radiance field needs no external HDR or sky effect.
+  const sampler = Sampler2D.uint16(4, 16, 16);
+  sampler.data.fill(0x3c00); // binary16 1.0, including alpha.
+  const image = ShadeImage.fromSampler2D(sampler);
+  image.color_space = 2;
+  return ShadeTexture.from(image);
+}
+scene.lights.environment = neutralEnvironment();
+
+function resetCamera(): void {
+  if (!sceneInfo) return;
+  const initial = sceneInfo.camera;
+  camera.fov_degrees = initial.fovDegrees;
+  camera.near = initial.near;
+  camera.far = initial.far;
+  camera.transform.position.set(...initial.position);
+  controls.lookAt(...initial.target);
+  controls.stop();
+  controls.saveState();
+  camera.update();
+  renderer?.invalidateTemporalHistory();
+}
+
+function resize(): void {
+  if (!renderer || !initialized || disposed) return;
+  const width = document.documentElement.clientWidth;
+  const height = document.documentElement.clientHeight;
+  if (width < 1 || height < 1) return;
+  renderer.resize(width, height);
+  camera.aspect = width / height;
+  camera.update();
+}
+
+function applySettings(): void {
+  if (!renderer || disposed) return;
+  if (!element<HTMLFieldSetElement>("settings").reportValidity()) return;
+  const view = select("view").value;
+  const normalColor = view === "clay" || view === "material" || view === RenderDebugView.AmbientOcclusionTemporal;
+  const enabled = input("enabled").checked;
+  const active = enabled && Number(input("strength").value) > 0;
+  // Inputs/intermediates do not exist when AO is inactive. Final AO has a
+  // deliberate neutral-white path, which remains useful for ON/OFF checks.
+  if (!active && view.startsWith("ao-")) select("view").value = RenderDebugView.AmbientOcclusion;
+  for (const option of select("view").options) {
+    option.disabled = !active && option.value.startsWith("ao-");
+  }
+  const selectedView = select("view").value;
+  setClay?.(selectedView !== "material");
+  renderer.setAmbientOcclusionSettings({
+    enabled,
+    radiusMeters: Number(input("radius").value),
+    metersPerWorldUnit: Number(input("scale").value),
+    quality: select("quality").value as "medium" | "high",
+    denoisePasses: Number(select("denoise").value) as 0 | 1 | 2 | 3,
+    strength: Number(input("strength").value),
+    finalValuePower: Number(input("power").value)
+  });
+  const temporal = normalColor && input("temporal").checked;
+  renderer.fsr3_enabled = temporal;
+  renderer.temporal_jitter_enabled = temporal;
+  renderer.render_debug_view =
+    selectedView === "clay" || selectedView === "material"
+      ? RenderDebugView.None
+      : (selectedView as RenderDebugView);
+  renderer.setFixedExposure(Number(input("exposure").value));
+  renderer.invalidateTemporalHistory();
+  input("temporal").disabled = !normalColor;
+  element("temporal-note").textContent = !normalColor
+    ? "单帧诊断 · 固定 AO 相位 / 无时域重建"
+    : temporal
+      ? "FSR3 Native AA · 原生输入 / 输出分辨率，相机抖动开启"
+      : "关闭 · 原生分辨率 / 无抖动";
+  element("hint").textContent =
+    selectedView === "clay"
+      ? "浅灰白模 + 均匀中性环境光；无贴图纹理、高光或自发光干扰。"
+      : selectedView === "material"
+        ? "原材质观察：4 个不支持的透射材质已关闭透射。AO 仅影响间接漫反射。"
+        : getRenderDebugViewStatus(renderer.render_debug_view).reason;
+  element("radius-value").textContent = `${Number(input("radius").value).toFixed(2)} m`;
+  settingsFrame = renderer.frame_count;
+  ready = false;
+  element("phase").textContent = "正在准备当前视图";
+}
+
+function report() {
+  return {
+    ready,
+    disposed,
+    failure,
+    source: "living_room_2_extended.glb / offline cooked",
+    sourceInfo: sceneInfo ?? null,
+    sourceIdentity: cooked?.manifest.source ?? null,
+    cook: cooked?.manifest.evidence ?? null,
+    frame: renderer?.frame_count ?? 0,
+    settingsFrame,
+    view: select("view").value,
+    camera: {
+      position: camera.transform.position.toArray(),
+      forward: camera.transform.forward.toArray(),
+      matrix: Array.from(camera.transform.matrix),
+      fovDegrees: camera.fov_degrees,
+      near: camera.near,
+      far: camera.far
+    },
+    ao: renderer?.ambientOcclusionSettings ?? null,
+    fixedExposure: Number(input("exposure").value),
+    viewport: { width: canvas.width, height: canvas.height, devicePixelRatio },
+    resolution: initialized && !disposed ? (renderer?.resolutionEvidence() ?? null) : null,
+    temporal: initialized && !disposed ? (renderer?.temporalHistoryEvidence() ?? null) : null,
+    temporalRequested: input("temporal").checked,
+    adapter: initialized ? (renderer?.adapter_info ?? null) : null,
+    refinement: initialized && !disposed ? (renderer?.sceneRefinementEvidence(scene) ?? null) : null,
+    memory: initialized && !disposed ? (renderer?.memoryEvidence() ?? null) : null,
+    gpuErrors: [...gpuErrors]
+  };
+}
+
+function download(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function release(): Promise<void> {
+  return (releasePromise ??= (async () => {
+    disposed = true;
+    ready = false;
+    cancelAnimationFrame(raf);
+    clearInterval(metricsTimer);
+    abort.abort();
+    events.abort();
+    controls.dispose();
+    disposeDevTools?.();
+    disposeDevTools = undefined;
+    element<HTMLFieldSetElement>("settings").disabled = true;
+    if (initializing) await initializing.catch(() => undefined);
+    if (loading) await loading.catch(() => undefined);
+    try {
+      if (initialized) await renderer?.releaseScene(scene);
+    } finally {
+      cooked?.dispose();
+      cooked = undefined;
+      setClay = undefined;
+      renderer?.destroy();
+      renderer = undefined;
+      element("phase").textContent = failure ? "失败 · 已释放" : "已释放";
+    }
+  })());
+}
+
+function fail(error: unknown): void {
+  if (disposed) return;
+  failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
+  element("error").textContent = failure;
+  console.error(error);
+  void release().catch((releaseError) => {
+    element("error").textContent += `\n释放失败：${String(releaseError)}`;
+    console.error(releaseError);
+  });
+}
+
+function frame(time: number): void {
+  if (!renderer || disposed) return;
+  try {
+    const delta = lastTime === 0 ? 1 / 60 : Math.min(Math.max((time - lastTime) / 1000, 0), 0.1);
+    lastTime = time;
+    controls.update(delta);
+    const before = renderer.frame_count;
+    renderer.render(camera, scene, delta);
+    if (renderer.deviceLost) throw new Error("WebGPU device lost");
+    const submitted = renderer.frame_count > before;
+    if (
+      submitted &&
+      renderer.frame_count > settingsFrame + 2 &&
+      renderer.sceneRefinementEvidence(scene)?.phase === "view-settled"
+    ) {
+      ready = true;
+      element("phase").textContent = "就绪 · 完整客厅";
+    }
+    if (pendingCapture && ready && submitted) {
+      pendingCapture = false;
+      lastCapture = report();
+      const captureFrame = lastCapture.frame;
+      const captureView = lastCapture.view;
+      canvas.toBlob((blob) => {
+        if (disposed) return;
+        if (!blob) {
+          fail(new Error("PNG capture failed"));
+          return;
+        }
+        download(blob, `xegtao-${captureView}-frame-${captureFrame}.png`);
+      }, "image/png");
+    }
+    raf = requestAnimationFrame(frame);
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function start(): Promise<void> {
+  const context = canvas.getContext("webgpu");
+  if (!context) throw new Error("WebGPU canvas unavailable");
+  const infoResponse = await fetch(base + "scene-info.json", { signal: abort.signal });
+  if (!infoResponse.ok) throw new Error("缺少离线客厅资源，请先运行 npm run cook:ao-room");
+  sceneInfo = (await infoResponse.json()) as SceneInfo;
+  input("scale").value = String(sceneInfo.metersPerWorldUnit);
+  const imageTextureKernels = await exampleImageKernels();
+  if (disposed) return;
+  renderer = new Renderer({
+    imageTextureKernels,
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    enableVsm: false,
+    enablePhysicalEnvironment: false,
+    autoExposure: false,
+    fixedExposure: 1,
+    renderScale: 1,
+    ambientOcclusion: { enabled: true, quality: "high", radiusMeters: 0.5, denoisePasses: 1 },
+    screenSpaceReflections: { enabled: false },
+    surfaceCacheGi: { enabled: false }
+  });
+  initializing = renderer.initialize({ context }).then(() => {
+    initialized = true;
+  });
+  await initializing;
+  if (disposed) return;
+  renderer.device.addEventListener(
+    "uncapturederror",
+    (event) => {
+      if (gpuErrors.length < 64) gpuErrors.push(event.error.message);
+      fail(new Error(event.error.message));
+    },
+    { signal: events.signal }
+  );
+  renderer.pixel_ratio = 1;
+  renderer.bloom_enabled = false;
+  renderer.devtools.setMode("off");
+  resize();
+  resetCamera();
+  controls.movementSpeed = 1.5 / sceneInfo.metersPerWorldUnit;
+  applySettings();
+  loading = loadCookedScene(
+    renderer,
+    scene,
+    new URL(base + "cooked/", location.href).href,
+    abort.signal,
+    (message) => {
+      element("phase").textContent = message;
+    },
+    128 * 1024 ** 2,
+    (materials) => {
+      setClay = configureLabMaterials(materials);
+      setClay(select("view").value !== "material");
+    }
+  );
+  cooked = await loading;
+  if (disposed) return;
+  if (cooked.manifest.source.sha256 !== sceneInfo.cookedSourceSha256)
+    throw new Error("Camera metadata and cooked model source differ");
+  element<HTMLFieldSetElement>("settings").disabled = false;
+  applySettings();
+  // Heavy diagnostics are explicit; the observation page itself remains small.
+  if (new URLSearchParams(location.search).get("devtools") === "1") {
+    const { mountDemoDevTools } = await import("../../shared/devtools-host");
+    if (!disposed) {
+      const disposeUi = await mountDemoDevTools(renderer);
+      if (disposed) disposeUi();
+      else disposeDevTools = disposeUi;
+    }
+  }
+  if (!disposed) raf = requestAnimationFrame(frame);
+}
+
+function guarded(action: () => void): () => void {
+  return () => {
+    try {
+      action();
+    } catch (error) {
+      fail(error);
+    }
+  };
+}
+function on(id: string, action: () => void, type = "click"): void {
+  element(id).addEventListener(type, guarded(action), { signal: events.signal });
+}
+for (const id of [
+  "view",
+  "enabled",
+  "quality",
+  "denoise",
+  "temporal",
+  "scale",
+  "strength",
+  "power",
+  "exposure"
+]) {
+  on(id, applySettings, "change");
+}
+on("radius", applySettings, "input");
+for (const button of document.querySelectorAll<HTMLButtonElement>("[data-radius]")) {
+  button.addEventListener(
+    "click",
+    guarded(() => {
+      input("radius").value = button.dataset.radius!;
+      applySettings();
+    }),
+    { signal: events.signal }
+  );
+}
+on("reset-camera", resetCamera);
+on("reset-settings", () => {
+  select("view").value = "clay";
+  select("quality").value = "high";
+  select("denoise").value = "1";
+  input("enabled").checked = true;
+  input("temporal").checked = false;
+  for (const [id, value] of Object.entries({
+    radius: 0.5,
+    scale: sceneInfo?.metersPerWorldUnit ?? 1,
+    strength: 1,
+    power: 2.2,
+    exposure: 1
+  })) {
+    input(id).value = String(value);
+  }
+  applySettings();
+});
+on("capture", () => {
+  if (!ready) return;
+  controls.stop();
+  pendingCapture = true;
+});
+on("export", () => {
+  const snapshot = lastCapture ?? report();
+  download(
+    new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" }),
+    `xegtao-${snapshot.view}-frame-${snapshot.frame}.json`
+  );
+});
+on("dispose", () => {
+  void release().catch(console.error);
+});
+function togglePanel(): void {
+  const hidden = element("panel").classList.toggle("hidden");
+  element("toggle-panel").textContent = hidden ? "显示面板 · H" : "隐藏面板 · H";
+}
+on("toggle-panel", togglePanel);
+window.addEventListener(
+  "keydown",
+  (event) => {
+    if ((event.target as HTMLElement)?.matches("input, select, textarea")) return;
+    if (event.code === "KeyH" && !event.repeat) togglePanel();
+  },
+  { signal: events.signal }
+);
+canvas.addEventListener(
+  "pointerdown",
+  () => {
+    controls.enabled = true;
+    canvas.focus();
+  },
+  { capture: true, signal: events.signal }
+);
+element("panel").addEventListener(
+  "pointerdown",
+  () => {
+    controls.stop();
+    controls.enabled = false;
+  },
+  { signal: events.signal }
+);
+window.addEventListener("resize", resize, { signal: events.signal });
+window.addEventListener(
+  "pagehide",
+  () => {
+    void release().catch(console.error);
+  },
+  { once: true, signal: events.signal }
+);
+const metricsTimer = window.setInterval(() => {
+  if (!renderer || !initialized || disposed || !cooked) return;
+  const resolution = renderer.resolutionEvidence();
+  element("metrics").textContent = JSON.stringify(
+    {
+      frame: renderer.frame_count,
+      resolution,
+      source: cooked.manifest.source,
+      bounds: sceneInfo?.bounds,
+      geometryCapacityMiB: 128,
+      refinement: renderer.sceneRefinementEvidence(scene)?.phase,
+      gpuErrors
+    },
+    null,
+    2
+  );
+  element<HTMLButtonElement>("capture").disabled = !ready;
+}, 1000);
+Object.assign(window, { __aoRoom: { report, dispose: release } });
+void start().catch(fail);

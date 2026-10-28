@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { NATIVE_TEMPORAL_RESOLVE_WGSL as REFERENCE } from "./native_temporal.mjs";
-import { NATIVE_TEMPORAL_V2_RESOLVE_WGSL as CANDIDATE } from "../../../../.test-dist/shaders/native_temporal_amd.js";
+import { NATIVE_TEMPORAL_V2_RESOLVE_WGSL as CANDIDATE } from "../native-v2/shader.mjs";
 import { packFsr3UpscalerConstants } from "../../../../.test-dist/render/passes/fsr3/Fsr3UpscalerConstants.js";
 import { floatToHalf, halfToFloat } from "../../../../.test-dist/loaders/float16.js";
 

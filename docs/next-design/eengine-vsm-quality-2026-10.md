@@ -18,7 +18,7 @@ verifies:
     - OEngine/src/shaders/vsm_sampling.ts
     - OEngine/src/shaders/vsm_page_table.ts
     - OEngine/src/gpu/GpuNativeMaterialScene.ts
-    - OEngine/src/render/temporal/NativeTemporalV2.ts
+    - OEngine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
 ---
 
 # Directional VSM：源算法对齐与硬件光栅重构

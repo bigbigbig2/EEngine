@@ -23,6 +23,7 @@ export const RenderDebugView = {
   Metallic: "metallic",
   Occlusion: "occlusion",
   AmbientOcclusion: "ambient-occlusion",
+  AmbientOcclusionTemporal: "ambient-occlusion-temporal",
   AoRaw: "ao-raw",
   AoEdges: "ao-edges",
   AoNormal: "ao-normal",
@@ -41,7 +42,7 @@ export const RenderDebugView = {
   Reactive: "reactive",
   IndirectDiffuse: "indirect-diffuse",
   IndirectSpecular: "indirect-specular",
-  LinearHdr: "linear-hdr",
+  LinearHdr: "linear-hdr"
 } as const;
 
 export type RenderDebugView = (typeof RenderDebugView)[keyof typeof RenderDebugView];
@@ -59,69 +60,132 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
     RenderDebugView.VisibilityKey,
     "Visibility Key",
     "supported",
-    "回查 RasterWork/Cluster/Meshlet/Instance/Material 的统一 VisibilityKey",
+    "回查 RasterWork/Cluster/Meshlet/Instance/Material 的统一 VisibilityKey"
   ),
   descriptor(RenderDebugView.MeshletId, "Meshlet ID", "supported", "按当前可见 Meshlet 的几何与局部 ID 分色"),
   descriptor(
     RenderDebugView.Depth,
     "反向 Z Depth",
     "supported",
-    "显示 depth32float mip 0；近处为亮色，背景为黑色",
+    "显示 depth32float mip 0；近处为亮色，背景为黑色"
   ),
   descriptor(RenderDebugView.HzbMip, "HZB mip", "unsupported", "HZB 尚未提供稳定的 mip 选择与显示输入契约"),
   descriptor(
     RenderDebugView.RejectedFrustum,
     "Frustum reject",
     "unsupported",
-    "当前只统计拒绝数量，没有逐实例或逐 Cluster 原因缓冲",
+    "当前只统计拒绝数量，没有逐实例或逐 Cluster 原因缓冲"
   ),
   descriptor(
     RenderDebugView.RejectedCone,
     "Cone reject",
     "unsupported",
-    "当前没有可靠且互斥的 cone reject producer",
+    "当前没有可靠且互斥的 cone reject producer"
   ),
   descriptor(
     RenderDebugView.RejectedHzb,
     "HZB reject",
     "unsupported",
-    "当前没有逐实例或逐 Cluster 的 HZB reject 原因缓冲",
+    "当前没有逐实例或逐 Cluster 的 HZB reject 原因缓冲"
   ),
   descriptor(
     RenderDebugView.LodClusterLevel,
     "LOD / Cluster level",
     "unsupported",
-    "当前主链没有层次 LOD level 输出",
+    "当前主链没有层次 LOD level 输出"
   ),
   descriptor(
     RenderDebugView.RasterClassification,
     "SW / HW classification",
     "unsupported",
-    "当前只有硬件光栅，尚无统一分类输出",
+    "当前只有硬件光栅，尚无统一分类输出"
   ),
   descriptor(
     RenderDebugView.MaterialId,
     "Material ID",
     "supported",
-    "显示 Surface ABI v1 metadata 低 16 位 resident MaterialRecord slot",
+    "显示 Surface ABI v1 metadata 低 16 位 resident MaterialRecord slot"
   ),
-  descriptor(RenderDebugView.BaseColor, "Base color", "unsupported", "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"),
-  descriptor(RenderDebugView.ShadingNormal, "Shading normal", "unsupported", "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"),
-  descriptor(RenderDebugView.Roughness, "Roughness", "unsupported", "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"),
-  descriptor(RenderDebugView.Metallic, "Metallic", "unsupported", "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"),
-  descriptor(RenderDebugView.Occlusion, "Occlusion", "unsupported", "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"),
-  descriptor(RenderDebugView.AmbientOcclusion, "Screen AO", "supported", "最终屏幕空间可见性；白色表示无遮挡/关闭，独立于材质 AO"),
-  descriptor(RenderDebugView.AoRaw, "AO raw", "supported", "降噪前可见性 ×1.5 解码；已包含 finalValuePower，需开启 AO"),
-  descriptor(RenderDebugView.AoEdges, "AO edges", "supported", "边缘连通性：R=左，G=右，B=上，下方向白色混合；需开启 AO"),
-  descriptor(RenderDebugView.AoNormal, "AO view normal", "supported", "实际深度重建的 XeGTAO 视空间法线 ×0.5+0.5；需开启 AO"),
+  descriptor(
+    RenderDebugView.BaseColor,
+    "Base color",
+    "unsupported",
+    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+  ),
+  descriptor(
+    RenderDebugView.ShadingNormal,
+    "Shading normal",
+    "unsupported",
+    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+  ),
+  descriptor(
+    RenderDebugView.Roughness,
+    "Roughness",
+    "unsupported",
+    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+  ),
+  descriptor(
+    RenderDebugView.Metallic,
+    "Metallic",
+    "unsupported",
+    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+  ),
+  descriptor(
+    RenderDebugView.Occlusion,
+    "Occlusion",
+    "unsupported",
+    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+  ),
+  descriptor(
+    RenderDebugView.AmbientOcclusion,
+    "AO · 单帧空间降噪",
+    "supported",
+    "当前帧 AO，固定噪声相位；不经过颜色时域重建，白色表示无遮挡/关闭"
+  ),
+  descriptor(
+    RenderDebugView.AmbientOcclusionTemporal,
+    "AO · 颜色时域重建",
+    "supported",
+    "AO 灰度作为重建输入；使用同一 FSR3 Native AA/超分历史，不是独立 AO history"
+  ),
+  descriptor(
+    RenderDebugView.AoRaw,
+    "AO raw",
+    "supported",
+    "降噪前可见性 ×1.5 解码；已包含 finalValuePower，需开启 AO"
+  ),
+  descriptor(
+    RenderDebugView.AoEdges,
+    "AO edges",
+    "supported",
+    "边缘连通性：R=左，G=右，B=上，下方向白色混合；需开启 AO"
+  ),
+  descriptor(
+    RenderDebugView.AoNormal,
+    "AO view normal",
+    "supported",
+    "实际深度重建的 XeGTAO 视空间法线 ×0.5+0.5；需开启 AO"
+  ),
   ...[
     RenderDebugView.AoViewDepth,
     RenderDebugView.AoDepthMip1,
     RenderDebugView.AoDepthMip2,
     RenderDebugView.AoDepthMip3,
-    RenderDebugView.AoDepthMip4,
-  ].map((view, mip) => descriptor(view, `AO view depth mip ${mip}`, "supported", "线性世界单位深度：z/(1+z)，忽略 padding；需开启 AO")),
-  descriptor(RenderDebugView.Emissive, "Emissive", "unsupported", "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"),
+    RenderDebugView.AoDepthMip4
+  ].map((view, mip) =>
+    descriptor(
+      view,
+      `AO view depth mip ${mip}`,
+      "supported",
+      "线性世界单位深度：z/(1+z)，忽略 padding；需开启 AO"
+    )
+  ),
+  descriptor(
+    RenderDebugView.Emissive,
+    "Emissive",
+    "unsupported",
+    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+  ),
   descriptor(
     RenderDebugView.ScreenSpaceReflectionHitMiss,
     "SSR hit / miss",
@@ -151,27 +215,27 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
     RenderDebugView.HistoryValidity,
     "History validity",
     "supported",
-    "Native TemporalFacts：绿色 motion-valid，红色 invalid motion，蓝色 hard replacement",
+    "Native TemporalFacts：绿色 motion-valid，红色 invalid motion，蓝色 hard replacement"
   ),
   descriptor(RenderDebugView.Reactive, "Reactive", "supported", "显示软 reactive；不包含局部 hard rejection"),
   descriptor(
     RenderDebugView.IndirectDiffuse,
     "Diffuse IBL",
     "unsupported",
-    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放",
+    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
   ),
   descriptor(
     RenderDebugView.IndirectSpecular,
     "Specular IBL",
     "unsupported",
-    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放",
+    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
   ),
   descriptor(
     RenderDebugView.LinearHdr,
     "Linear HDR",
     "supported",
-    "显示 tonemap/exposure 前 working-linear scene color",
-  ),
+    "显示 tonemap/exposure 前 working-linear scene color"
+  )
 ] as const;
 
 const STATUS_BY_VIEW = new Map(RENDER_DEBUG_VIEW_OPTIONS.map((entry) => [entry.view, entry]));
@@ -192,7 +256,7 @@ function descriptor(
   view: RenderDebugView,
   label: string,
   status: RenderDebugViewStatus["status"],
-  reason: string,
+  reason: string
 ): RenderDebugViewStatus {
   return { view, label, status, reason };
 }

@@ -20,7 +20,7 @@ verifies:
     - OEngine/src/render/lighting/FinalPixelLightingPublication.ts
     - OEngine/src/shaders/vsm_receiver_demand.ts
     - OEngine/src/render/temporal
-    - OEngine/src/shaders/native_temporal_amd.ts
+    - OEngine/src/render/passes/fsr3/Fsr3PrepareInputsPass.ts
     - OEngine/src/render/passes/fsr3
     - OEngine/src/render/TemporalFabric.ts
     - OEngine/src/gpu/GpuInstanceAbi.ts

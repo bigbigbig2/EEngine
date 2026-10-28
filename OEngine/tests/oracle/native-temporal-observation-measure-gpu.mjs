@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import * as Before from "./fixtures/native-temporal-observation/before-shaders.mjs";
-import * as Candidate from "../../.test-dist/shaders/native_temporal_amd.js";
+import * as Candidate from "./reference/native-v2/shader.mjs";
 import { floatToHalf } from "../../.test-dist/loaders/float16.js";
 
 // Exact product comparison against the frozen original 64x64 reduction.

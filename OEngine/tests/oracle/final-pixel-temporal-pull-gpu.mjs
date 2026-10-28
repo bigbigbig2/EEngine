@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/FrameGraph.js";
-import { NativeTemporalV2 } from "../../.test-dist/render/temporal/NativeTemporalV2.js";
+import { NativeTemporalV2 } from "./reference/native-v2/runtime.mjs";
 import { Fsr3UpscalerRuntime as BeforeRuntime } from "./reference/phase4/Fsr3UpscalerRuntime.mjs";
 import {
   NATIVE_TEMPORAL_V2_MEASURE_WGSL,
   NATIVE_TEMPORAL_V2_EXPOSURE_WGSL,
   NATIVE_TEMPORAL_V2_ANALYZE_WGSL,
   NATIVE_TEMPORAL_V2_RESOLVE_WGSL,
-} from "../../.test-dist/shaders/native_temporal_amd.js";
+} from "./reference/native-v2/shader.mjs";
 import { NATIVE_TEMPORAL_RESOLVE_WGSL as BEFORE_RESOLVE } from "./reference/phase4/native_temporal.mjs";
 import { floatToHalf } from "../../.test-dist/loaders/float16.js";
 

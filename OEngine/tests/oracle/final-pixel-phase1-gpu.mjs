@@ -15,7 +15,7 @@ import { SurfaceV4 } from "../../.test-dist/render/surface/SurfaceV4.js";
 import { NativeExecutionBins } from "../../.test-dist/render/surface/NativeExecutionBins.js";
 import { NativeVisibilityPass } from "../../.test-dist/render/surface/NativeVisibilityPass.js";
 import { NativeTemporalSeed } from "../../.test-dist/render/temporal/NativeTemporalSeed.js";
-import { NativeTemporalV2 } from "../../.test-dist/render/temporal/NativeTemporalV2.js";
+import { NativeTemporalV2 } from "./reference/native-v2/runtime.mjs";
 import { NATIVE_TEMPORAL_BACKGROUND_WGSL } from "../../.test-dist/shaders/native_temporal_seed.js";
 import { LocalLightWorkGenerator } from "../../.test-dist/render/lighting/LocalLightWorkGenerator.js";
 import { VsmSamplingPublicationPass } from "../../.test-dist/render/vsm/VsmSamplingPublicationPass.js";

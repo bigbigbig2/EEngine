@@ -10,7 +10,7 @@ import { createNativeMaterialBindingFixture } from "./native-material-bindings-g
 import { SurfaceV4 } from "../../.test-dist/render/surface/SurfaceV4.js";
 import { NativeTemporalSeed } from "../../.test-dist/render/temporal/NativeTemporalSeed.js";
 import { Fsr3UpscalerRuntime as FrozenPhase3Temporal } from "./reference/phase4/Fsr3UpscalerRuntime.mjs";
-import { NativeTemporalV2 } from "../../.test-dist/render/temporal/NativeTemporalV2.js";
+import { NativeTemporalV2 } from "./reference/native-v2/runtime.mjs";
 import { nativeSurfacePublicationDescriptors } from "../../.test-dist/shaders/native_surface.js";
 import { NativeVisibilityPass } from "../../.test-dist/render/surface/NativeVisibilityPass.js";
 import { nativeSurfacePhysicalSunEntries } from "../../.test-dist/shaders/native_surface_lighting.js";
