@@ -2125,6 +2125,8 @@ Kooch当前All Rights Reserved不可直接移植；Quasar/NullGraph/Render-Tech-
 
 ## R08 — DevTools / Profiling：本地机制复用与工具参考
 
+2026-10-28 Q4：**Local observation integration / direct reuse**，固定本地基线`5add8768`，沿现有仓库许可。`RendererCore::renderFrame`原两处SCGI yield→既有`CommandDiagnostics/DevToolsRuntime::beginCpuScope/endCpuScope`→唯一FrameStore→query/UI/Capture/Compare/Trace；View prepare按同步段拆分、yield悬挂单独声明async wall，不移植新算法、不改变GI profile或GPU提交。Dungeon直接复用`onFrameFinished`真实提交事件→原FramePacing/有界interval采样，CPU调用样本明确排除异步恢复，不根据FPS推算GPU或CPU busy。没有第三方新代码、依赖或adoption提升；覆盖/成本与集中结果只见DevTools执行Q4。
+
 2026-10-28 资格补全Q3：**Local integration / direct reuse**，固定本地基线`2abd58f8`，沿本仓库现有许可，无第三方代码、算法port或新依赖。既有完整Dungeon/Bistro/hello-hdr、`launchChrome`、`createDevToolsHost`→`sustained.mjs`的真实场景/相机/效果组合/Capture/有界retention/原资源账本与截图；HDR沿原`Renderer::recoverAfterDeviceLoss`重建单Product及新port，不移植/简化恢复算法。Bistro相机glue改用原`FirstPersonControls::stop/lookAt`，不再reset回旧位置；Dungeon完成观测沿原`onFrameFinished`→原queue fence，不用同步render前后frame_count差漏掉SCGI异步submit，startup clock收齐后移除listener。正式Shader/GPU生产算法、ring/Store/FrameKey/submit ownership均保留。截图/metadata、持续时长、设备和恢复覆盖只按执行计划Q3授予，不提升AAA画质、长期热稳态、跨设备或净性能claim；Q2原生保存阻塞仍未验证。
 
 Q3实景释放失败返工仍为**Local lifecycle integration**：原`ScgiQueryScene::releaseAfter`已经具备consumer/feedback fence与NativeMaterial/Texture/Product lease释放语义；只将该真实完成promise经`ScgiQueryScenePublication/ScgiRenderer.releaseWorld`接回`Renderer.releasePackedScene`原withdrawal completion。保留失败quarantine、abort/retry和其他world publication，不改query/渲染算法、不加submit、无新外部算法adoption；失败与受影响复跑按执行计划Q3记录。

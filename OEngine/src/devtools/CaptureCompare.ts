@@ -275,15 +275,15 @@ function collect(document: CaptureDocument): Map<string, Series> {
   };
   for (const frame of document.frames) {
     add(
-      "cpu.attempt-encode",
-      "cpu.attempt-encode/v1",
+      "host.attempt-wall",
+      "host.attempt-wall/v1",
       "ms",
       "number",
       frame,
       frame.cpuEndMs === null ? "unavailable" : "available",
       frame.cpuEndMs === null ? null : frame.cpuEndMs - frame.cpuBeginMs,
       null,
-      "CPU attempt encode",
+      "Attempt host wall (includes suspension)",
       "Admitted attempt host wall interval; not GPU time or asynchronous CPU busy"
     );
     for (const sample of frame.metrics) {

@@ -896,14 +896,31 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.deepEqual(renderer.surfaceCacheGiSettings, desired);
     renderer.temporal_jitter_enabled = false;
     await tick();
+    renderer.devtools.setMode("live");
     const submitCountBeforeCancel = renderer.frame_count;
     renderer.render(camera, scene);
+    const cancelledKey = renderer.devtools.frameOverviews(1)[0].key;
+    const suspended = renderer.devtools.snapshot(cancelledKey);
+    assert.equal(suspended.cpuEndMs, null);
+    assert.ok(suspended.timings.some((timing) => timing.scopeId === 15 && timing.status === "pending"));
     renderer.resize(69, 53);
+    const cancelled = renderer.devtools.snapshot(cancelledKey);
+    assert.equal(cancelled.outcome, "aborted");
+    assert.notEqual(cancelled.cpuEndMs, null);
+    const cancelledWaits = cancelled.timings.filter((timing) => timing.scopeId === 15);
+    assert.equal(cancelledWaits.length, 1);
+    assert.equal(cancelledWaits[0].status, "available");
     camera.transform.position.x += 0.05;
     camera.aspect = 69 / 53;
     camera.update();
     await tick();
     assert.ok(renderer.frame_count > submitCountBeforeCancel);
+    const retried = renderer.devtools.snapshot(renderer.devtools.frameOverviews(1)[0].key);
+    assert.equal(retried.context.rendererFrameIndex, cancelled.context.rendererFrameIndex);
+    assert.notEqual(retried.key.attemptSerial, cancelled.key.attemptSerial);
+    assert.deepEqual(retried.timings.filter((timing) => timing.scopeId === 15).map((timing) => timing.occurrence), [0, 1]);
+    assert.deepEqual(renderer.devtools.snapshot(cancelledKey).timings.filter((timing) => timing.scopeId === 15), cancelledWaits);
+    renderer.devtools.setMode("off");
     const empty = new Scene();
     const emptyInitial = renderer.frame_count;
     while (renderer.frame_count === emptyInitial) {
@@ -951,6 +968,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       hdrMaterial: true,
       rigidMutation: true,
       pendingResize: true,
+      diagnosticSuspensionCancelRetry: true,
       queryLeaseRelease: true,
       errors,
     };

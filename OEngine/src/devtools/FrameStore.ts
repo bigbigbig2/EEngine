@@ -33,7 +33,8 @@ export interface FrameOverview {
   readonly key: FrameKey;
   readonly topologyId: number | null;
   readonly revision: number;
-  readonly cpuMs: number | null;
+  /** Admitted attempt wall interval, including suspension; not CPU busy or GPU elapsed. */
+  readonly attemptWallMs: number | null;
   readonly gpuScopeSumMs: number | null;
   readonly pending: number;
   readonly dropped: number;
@@ -763,7 +764,7 @@ export class FrameStore {
         key: this.key(slot),
         topologyId: nullable(this.get(slot, H.Topology)),
         revision: this.get(slot, H.Revision),
-        cpuMs: this.get(slot, H.End) < 0 ? null : this.get(slot, H.End) - this.get(slot, H.Begin),
+        attemptWallMs: this.get(slot, H.End) < 0 ? null : this.get(slot, H.End) - this.get(slot, H.Begin),
         gpuScopeSumMs: count && complete ? sum : null,
         pending: this.get(slot, H.Pending),
         dropped: this.get(slot, H.Dropped),

@@ -25,7 +25,7 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   {
     id: 11,
     owner: "Renderer",
-    name: "View prepare",
+    name: "View prepare (synchronous segment)",
     domain: "cpu",
     role: "production"
   },
@@ -47,6 +47,13 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     id: 14,
     owner: "FrameGraph",
     name: "Execute",
+    domain: "cpu",
+    role: "production"
+  },
+  {
+    id: 15,
+    owner: "Renderer",
+    name: "SCGI preparation wait (async wall, not CPU busy)",
     domain: "cpu",
     role: "production"
   },

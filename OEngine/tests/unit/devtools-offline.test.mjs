@@ -168,6 +168,18 @@ test("Compare rejects condition/semantic drift, reports missing and excludes fai
   assert.throws(() => compareCaptures(a, a, { maxBytes: 4 }), /byte/);
 });
 
+test("Compare and Trace describe admitted host wall, never CPU busy or GPU elapsed", () => {
+  const document = capture();
+  document.frames[0].cpuEndMs = document.frames[0].cpuBeginMs + 75;
+  const row = compareCaptures(document, document).rows.find((row) => row.id === "host.attempt-wall");
+  assert.ok(row);
+  assert.match(row.label, /host wall/i);
+  const trace = JSON.parse([...exportCaptureTraces(document)[0].chunks()].join(""));
+  const attempt = trace.traceEvents.find((event) => event.ph === "X" && event.tid === 1);
+  assert.equal(attempt.cat, "host-attempt-wall-not-cpu-busy");
+  assert.equal(attempt.dur, 75000);
+});
+
 test("Trace exports independent epochs/clocks, exact relative raw ticks and no flows", () => {
   const document = capture();
   const origin = 18446744000000000000n;

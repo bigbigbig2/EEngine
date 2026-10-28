@@ -33,6 +33,7 @@ verifies:
     - OEngine/src/shaders/meshlet_work_compaction.ts
     - OEngine/src/shaders/virtual_geometry_work.ts
     - examples/shared/devtools-host.ts
+    - examples/integrated/dungeon-warkarma-texture-compression
     - examples/modules/hello-hdr-gltf/main.ts
     - validation
 ---
@@ -174,6 +175,10 @@ Frame Program Stage -> FrameGraph Pass -> Native GPU Scope -> Work Evidence
 Stage/pass/scope 是实际执行层；Work Evidence 是 owner 计数/资源事实，可以关联多个 scope，不能强行组成可加树。Surface 中的 VSM sampling 仍属于 Surface physical scope，同时挂 VSM semantic evidence；UI 必须避免双计时。
 
 CPU 只使用 `performance.now()` host clock，分别记录 scene/view prepare、graph compile/execute/encode、finish、submit API 和 job wall time。GPU 只使用 negotiated `timestamp-query` 的真实 pass `timestampWrites`。没有该 feature 时 GPU timing 为 `unavailable`，CPU/work/resource 仍可用。不得用 FPS、queue completion 或 readback latency 代替 GPU 时间。
+
+**异步提交与CPU覆盖**：`onFrameFinished(count)`是实际Renderer提交后的通知，含SCGI generator异步恢复；不是GPU完成或presentation。宿主帧率/单步以该事件计数，`render()`前后同步frame delta只说明本次调用内是否提交，不能据其缺样显示“GPU 0 FPS”。Dungeon提交interval来自事件host clock，帧率窗口含最后提交后的空闲尾部；reset/隐藏或暂停边界重置采样。可见且未暂停的真实提交全部计入，不能因资源refinement未settled而漏掉真实推进；refinement状态另行显示，帧率不是settled-cost资格。同步call样本有自己的稳定条件、callback窗口和范围说明，不与提交窗口混称。
+
+`FrameOverview.attemptWallMs`、Compare `host.attempt-wall`和Trace attempt轨描述admitted attempt起止墙钟（包含异步悬挂），不是CPU busy。Capture保留原schema的`cpuBeginMs/cpuEndMs`字段，但仅具有上述host-wall语义；不增加重复字段/第二份历史。`View prepare` scope 11按同步segment记录，SCGI两处yield前后分段，occurrence 0/1/2；scope 15 occurrence 0/1分别记录GI pipeline与query-scene preparation的yield→resume/throw墙钟，不当作GPU时间或纯空闲，也不反推异步回调CPU。正常返回、拒绝和同步取消均经原generator finally关闭scope；slot/deadline失效按原Store规则丢弃，不将晚到结果归入重试帧。无SCGI分支不制造0ms wait。CPU scope与attempt墙钟不能相加，尚无全Renderer CPU busy总量。demo同步render()调用样本（含deferred tick，排除async resume/其他callback）与提交帧数分开；不能提升为逐提交CPU成本。
 
 `nativeScopeSummary` 只汇总完整且同一 scope 集合的 duration；没有 envelope 时不展示“GPU frame elapsed”。scope 数量按真实 native pass/profile 上限协商；不为细分而拆 fused pass、增加 submit 或 marker pass。
 

@@ -60,13 +60,20 @@ export class DungeonFramePacing {
     const delta = this.paused ? 1 / 60 : this.delta(now, this.submittedAt);
     const submitted = this.render(now, delta, source);
     this.renderDeferred = !submitted;
-    if (submitted) {
-      this.submittedAt = now;
-      this.submittedFrames++;
-      if (this.paused) {
-        this.steps--;
-        this.stepPending = false;
-      }
+  }
+
+  /** Called exactly once by the Renderer submit signal, including async resumes.
+   * The draw return value only controls retry scheduling, never frame accounting. */
+  submitted(now: number): void {
+    if (this.stopped) {
+      return;
+    }
+    this.submittedAt = now;
+    this.renderDeferred = false;
+    this.submittedFrames++;
+    if (this.paused && this.stepPending && this.steps > 0) {
+      this.steps--;
+      this.stepPending = false;
     }
   }
 

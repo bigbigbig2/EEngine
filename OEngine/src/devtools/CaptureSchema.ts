@@ -37,6 +37,7 @@ export interface CapturedFrame {
   revision: number;
   outcome: "aborted" | "submitted" | "submitted-with-error" | "interrupted";
   finalization: "complete" | "partial";
+  /** Historical wire names: admitted attempt host wall boundaries, not CPU busy time. */
   cpuBeginMs: number;
   cpuEndMs: number | null;
   issuedAtHostMs: number | null;

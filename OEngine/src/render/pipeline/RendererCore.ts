@@ -62,6 +62,7 @@ import { lowerFrameProgram, type FrameProgramOwners } from "../program/FrameProg
 import { RendererInstrumentation, RendererMetric } from "../../devtools/RendererInstrumentation.js";
 import { VisibilityCounterPass } from "../passes/VisibilityCounterPass.js";
 import type { FrameHandle } from "../../devtools/FrameIdentity.js";
+import type { AsyncSampleTicket } from "../../devtools/FrameStore.js";
 import type { CapturedConfiguration } from "../../devtools/CaptureSchema.js";
 import { NativeTemporalV2 } from "../temporal/NativeTemporalV2.js";
 import { frameTemporalPolicy } from "../program/FrameProgram.js";
@@ -1010,7 +1011,8 @@ export class Renderer {
   packed_visibility_current_hzb_late_recheck_enabled = true;
   packed_meshlet_work_candidate_capacity: number | undefined;
   packed_meshlet_work_compaction: "auto" | "portable" | "subgroup" = "auto";
-  /** Deprecated diagnostic knob; Module A forces full-rate Surface until Surface v2. */
+  /** Actual submitted Renderer frame count, including asynchronous SCGI resumes.
+   * Not a GPU-completion or presentation signal; observers must not throw. */
   onFrameFinished = new ChangeSignal<number>();
 
   constructor(config: RendererConfig = {}) {
@@ -3027,6 +3029,7 @@ export class Renderer {
     let diagnosticsFailed = false;
     let firstCompletionJob: ReturnType<typeof this.devtools.beginObservedJob> = null;
     let feedbackJob: ReturnType<typeof this.devtools.beginObservedJob> = null;
+    let viewPrepare: AsyncSampleTicket | null | undefined = null;
     // Geometry header semantics are enabled per real producer in Stage 3.
     const sampleGeometryCounters = command.diagnostics?.geometryCountersEnabled ?? false;
     let temporalActive = false;
@@ -3127,7 +3130,7 @@ export class Renderer {
         environment.lights.update(command);
       }
       if (scenePrepare) command.diagnostics!.endCpu(scenePrepare);
-      const viewPrepare = command.diagnostics?.beginCpu(11);
+      viewPrepare = command.diagnostics?.beginCpu(11);
       const view = this._views.obtain(GPUViewKey.from(camera, scene), environment);
       const width = this._render_resolution.x;
       const height = this._render_resolution.y;
@@ -3162,8 +3165,21 @@ export class Renderer {
         const products =
           productScene?.multiRuntime?.activeResidencies() ??
           (productScene === undefined ? [] : [productScene.residency]);
-        yield this._surface.prepareGiPipeline(runtime.virtualGeometry !== null);
-        yield this._scgi
+        const pipelinePreparation = this._surface.prepareGiPipeline(runtime.virtualGeometry !== null);
+        if (viewPrepare) {
+          command.diagnostics!.endCpu(viewPrepare);
+        }
+        viewPrepare = null;
+        const pipelineWait = command.diagnostics?.beginCpu(15, null, 0);
+        try {
+          yield pipelinePreparation;
+        } finally {
+          if (pipelineWait) {
+            command.diagnostics!.endCpu(pipelineWait);
+          }
+        }
+        viewPrepare = command.diagnostics?.beginCpu(11, null, 1);
+        const scenePreparation = this._scgi
           .prepare({
             command,
             settings: giSettings,
@@ -3183,6 +3199,19 @@ export class Renderer {
           .then((prepared) => {
             scgiFrame = prepared;
           });
+        if (viewPrepare) {
+          command.diagnostics!.endCpu(viewPrepare);
+        }
+        viewPrepare = null;
+        const sceneWait = command.diagnostics?.beginCpu(15, null, 1);
+        try {
+          yield scenePreparation;
+        } finally {
+          if (sceneWait) {
+            command.diagnostics!.endCpu(sceneWait);
+          }
+        }
+        viewPrepare = command.diagnostics?.beginCpu(11, null, 2);
         if (
           capturedCamera.some((value, index) => value !== camera.transform.matrix[index]) ||
           capturedProjection.some((value, index) => value !== camera.projection_matrix[index])
@@ -3497,7 +3526,10 @@ export class Renderer {
               },
         vsmGeneration
       };
-      if (viewPrepare) command.diagnostics!.endCpu(viewPrepare);
+      if (viewPrepare) {
+        command.diagnostics!.endCpu(viewPrepare);
+      }
+      viewPrepare = null;
       if (firstFrame) {
         this.startup.firstSceneViewPrepareMs = performance.now() - firstPrepareStartedAt;
       }
@@ -3779,6 +3811,9 @@ export class Renderer {
       }
       throw error;
     } finally {
+      if (viewPrepare) {
+        command.diagnostics!.endCpu(viewPrepare);
+      }
       command.diagnostics?.end(
         command.wasSubmitted ? (diagnosticsFailed ? "submitted-with-error" : "submitted") : "aborted"
       );

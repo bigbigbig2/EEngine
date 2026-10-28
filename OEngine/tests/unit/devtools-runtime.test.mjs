@@ -176,6 +176,31 @@ test("settled Off creates no frame storage or clock reads, and safe attempts are
   runtime.dispose();
 });
 
+test("suspended attempt preserves distinct synchronous segments and async wall in query and Capture", () => {
+  const { runtime, advance } = fixture();
+  start(runtime, { limits: { ...limits, maxFrames: 1 } });
+  const frame = runtime.beginAttempt(context());
+  const before = runtime.beginCpuScope(frame, 1, null, null, 0);
+  advance(2);
+  runtime.endCpuScope(before);
+  const wait = runtime.beginCpuScope(frame, 1, null, null, 1);
+  advance(75);
+  runtime.endCpuScope(wait);
+  const after = runtime.beginCpuScope(frame, 1, null, null, 2);
+  advance(3);
+  runtime.endCpuScope(after);
+  closeCpu(runtime, frame);
+  runtime.recordMetric(frame, "gpu.work", "not-sampled");
+  submitted(runtime, frame, 19);
+  const snapshot = runtime.snapshot(frame);
+  assert.equal(snapshot.context.submissionSerial, 19);
+  assert.equal(snapshot.cpuEndMs - snapshot.cpuBeginMs, 80);
+  assert.deepEqual(snapshot.timings.map((timing) => [timing.occurrence, timing.durationMs]), [[0, 2], [1, 75], [2, 3]]);
+  assert.equal(runtime.frameOverviews(1)[0].attemptWallMs, 80);
+  assert.deepEqual(exported(runtime).frames[0].timings, snapshot.timings);
+  runtime.dispose();
+});
+
 test("abort/retry, out-of-order completion, duplicate callbacks and slot reuse preserve source identity", () => {
   const { runtime } = fixture();
   runtime.setMode("live");

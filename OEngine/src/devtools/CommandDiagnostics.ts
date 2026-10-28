@@ -104,14 +104,14 @@ export class CommandDiagnostics {
     enterNativePass(this.encoder, null, null);
   }
 
-  beginCpu(scopeId: number, passId: number | null = null): AsyncSampleTicket | null {
+  beginCpu(scopeId: number, passId: number | null = null, occurrence = passId ?? 0): AsyncSampleTicket | null {
     if (!this.owner.runtime.isAttemptOpen(this.frame)) {
       return null;
     }
     if (scopeId === 12 && this.owner.runtime.gpuIntervalLimit(this.frame) === 0) {
       return null;
     }
-    return this.owner.runtime.beginCpuScope(this.frame, scopeId, null, passId, passId ?? 0);
+    return this.owner.runtime.beginCpuScope(this.frame, scopeId, null, passId, occurrence);
   }
   endCpu(ticket: AsyncSampleTicket): void {
     this.owner.runtime.endCpuScope(ticket);

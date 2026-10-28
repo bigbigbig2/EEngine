@@ -96,13 +96,16 @@ const callbacks: Array<{
   atMs: number;
   submitted: boolean;
   source: "raf" | "ready";
-  frameIndex: number;
+  frameIndex: number | null;
   cpuMs: number;
   temporal?: ReturnType<Renderer["temporalHistoryEvidence"]>;
 }> = [];
 let resumeFrame: (() => void) | undefined;
 let observeFrameCompletion: (() => void) | undefined;
+let observeSubmission: (() => void) | undefined;
 let lastSubmittedAt: number | null = null;
+let submissionWindowBegin: number | null = null;
+let sampledSubmissions = 0;
 let renderer: Renderer | undefined;
 let devtoolsHost: ReturnType<typeof createDevToolsHost> | null = null;
 let asset: WebCookRuntimeAsset | undefined;
@@ -144,6 +147,8 @@ function resetFrameSamples(): void {
   interactionCpu.length = 0;
   callbacks.length = 0;
   lastSubmittedAt = null;
+  submissionWindowBegin = null;
+  sampledSubmissions = 0;
   stableFrames = 0;
   sampleResetFrame = renderer?.frame_count ?? 0;
 }
@@ -215,7 +220,9 @@ function snapshot() {
       0
     ) ?? 0;
   const streaming = renderer?.geometryStreamingEvidence(scene) ?? null;
-  const sampleElapsedMs = callbacks.length > 1 ? callbacks.at(-1)!.atMs - callbacks[0]!.atMs : 0;
+  const callbackElapsedMs = callbacks.length > 1 ? callbacks.at(-1)!.atMs - callbacks[0]!.atMs : 0;
+  const sampleElapsedMs = submissionWindowBegin !== null && lastSubmittedAt !== null
+    ? performance.now() - submissionWindowBegin : 0;
   const sampledCallbacks = callbacks.slice(1);
   const rafCallbacks = callbacks.filter((sample) => sample.source === "raf");
   const submittedCallbacks = sampledCallbacks.reduce((sum, sample) => sum + Number(sample.submitted), 0);
@@ -313,7 +320,7 @@ function snapshot() {
     },
     stable: {
       cpuScope:
-        "Synchronous render attempt only; interaction ticks sampled separately; async CPU work excluded",
+        "Synchronous render() calls including deferred ticks, not submitted-frame CPU; interaction sampled separately; async resumes and preparation callbacks excluded. Canonical View prepare scopes cover admitted synchronous segments; SCGI wait scopes are async wall, not CPU busy.",
       interactionCpuMs: percentile(interactionCpu),
       pacing: {
         mode: framePacing?.mode ?? (performanceCapture ? "max-throughput" : "interactive"),
@@ -321,9 +328,9 @@ function snapshot() {
         readyWakeups: framePacing?.readyWakeups ?? 0,
         submittedFrames: framePacing?.submittedFrames ?? 0
       },
-      normal: { cpuFrameMs: percentile(cpu.normal), gpuFrameMs: null, surfaceMs: null },
+      normal: { renderCallMs: percentile(cpu.normal), gpuFrameMs: null, surfaceMs: null },
       profiled: {
-        cpuFrameMs: percentile(cpu.profiled),
+        renderCallMs: percentile(cpu.profiled),
         nativeScopeSumMs: percentile(gpu),
         surfaceScopeSumMs: percentile(surface)
       },
@@ -333,13 +340,18 @@ function snapshot() {
       submittedIntervalMs: percentile(intervals),
       submissions: {
         sampleElapsedMs,
+        callbackElapsedMs,
         callbacks: sampledCallbacks.length,
         rafCallbacks: sampledCallbacks.filter((sample) => sample.source === "raf").length,
         readyCallbacks: sampledCallbacks.filter((sample) => sample.source === "ready").length,
-        submitted: submittedCallbacks,
-        deferred: sampledCallbacks.length - submittedCallbacks,
-        framesPerSecond: sampleElapsedMs > 0 ? (submittedCallbacks * 1000) / sampleElapsedMs : null,
-        callbacksPerSecond: sampleElapsedMs > 0 ? (sampledCallbacks.length * 1000) / sampleElapsedMs : null,
+        submitted: sampledSubmissions,
+        synchronouslySubmittedCallbacks: submittedCallbacks,
+        lastSubmitAgeMs: lastSubmittedAt === null ? null : performance.now() - lastSubmittedAt,
+        noSynchronousSubmitCallbacks: sampledCallbacks.length - submittedCallbacks,
+        framesPerSecond: sampledSubmissions > 1 && sampleElapsedMs > 0
+          ? ((sampledSubmissions - 1) * 1000) / sampleElapsedMs : null,
+        scope: "All visible unpaused Renderer onFrameFinished notifications, including refinement; not a settled-cost qualification, GPU completion or presentation",
+        callbacksPerSecond: callbackElapsedMs > 0 ? (sampledCallbacks.length * 1000) / callbackElapsedMs : null,
         presentedFramesPerSecond: null
       },
       completionLatencyMs: {
@@ -454,10 +466,10 @@ const rows: Array<[string, string]> = [
   ["Submitted FPS / interval P50", "fps"],
   ["Presented FPS", "presented"],
   ["RAF interval P50/P95", "raf"],
-  ["RAF / ready / deferred", "callbacks"],
+  ["RAF / ready / no synchronous submit", "callbacks"],
   ["Interaction CPU P50/P95", "interactionCpu"],
-  ["Normal render CPU P50/P95", "cpu"],
-  ["Profiled render CPU P50/P95", "profiledCpu"],
+  ["Off render() call P50/P95 (excludes async resumes)", "cpu"],
+  ["Observed render() call P50/P95 (excludes async resumes)", "profiledCpu"],
   ["Normal submit/completion P50/P95", "completion"],
   ["Profiled submit/completion P50/P95", "profiledCompletion"],
   ["In-flight / limit", "inFlight"],
@@ -564,7 +576,7 @@ function refresh(): void {
   cells.get("raf")!.textContent = pair(s.stable.rafIntervalMs);
   cells.get("interactionCpu")!.textContent = pair(s.stable.interactionCpuMs);
   element("quick-fps").textContent = s.stable.submissions.framesPerSecond?.toFixed(1) ?? "--";
-  const activeCpu = profiled ? s.stable.profiled.cpuFrameMs : s.stable.normal.cpuFrameMs;
+  const activeCpu = profiled ? s.stable.profiled.renderCallMs : s.stable.normal.renderCallMs;
   element("quick-cpu").textContent = activeCpu ? `${activeCpu.p50.toFixed(1)} ms` : "--";
   element("quick-gpu").textContent =
     profiled && s.stable.profiled.nativeScopeSumMs
@@ -694,9 +706,9 @@ function refresh(): void {
       raf && s.stable.submissions.framesPerSecond !== null
         ? `${s.stable.submissions.framesPerSecond.toFixed(1)} / ${raf.p50.toFixed(2)} ms`
         : "PENDING",
-    callbacks: `${s.stable.submissions.rafCallbacks} / ${s.stable.submissions.readyCallbacks} / ${s.stable.submissions.deferred}`,
-    cpu: pair(s.stable.normal.cpuFrameMs),
-    profiledCpu: pair(s.stable.profiled.cpuFrameMs),
+    callbacks: `${s.stable.submissions.rafCallbacks} / ${s.stable.submissions.readyCallbacks} / ${s.stable.submissions.noSynchronousSubmitCallbacks}`,
+    cpu: pair(s.stable.normal.renderCallMs),
+    profiledCpu: pair(s.stable.profiled.renderCallMs),
     completion: pair(s.stable.completionLatencyMs.normal),
     profiledCompletion: pair(s.stable.completionLatencyMs.profiled),
     inFlight: `${s.stable.submission?.inFlight ?? 0} / ${s.stable.submission?.inFlightLimit ?? 0}`,
@@ -878,6 +890,28 @@ async function start(): Promise<void> {
   // SCGI can submit after render() returns. Observe the real submit signal,
   // rather than assuming a synchronous frame_count delta proves all submissions.
   renderer.onFrameFinished.add(observeFrameCompletion);
+  observeSubmission = () => {
+    if (closing || renderer !== completionOwner) return;
+    const now = performance.now();
+    framePacing?.submitted(now);
+    const stableView = !cookedMode || completionOwner.sceneRefinementEvidence(scene)?.phase === "view-settled";
+    if (!stableView) stableFrames = 0;
+    if (fullQualityMs !== null && stableView) stableFrames++;
+    // Submission throughput remains useful during refinement. Stable-cost
+    // eligibility only gates CPU call samples, never the real frame counter.
+    if (!paused && document.visibilityState === "visible") {
+      submissionWindowBegin ??= now;
+      sampledSubmissions++;
+      if (lastSubmittedAt !== null) append(intervals, now - lastSubmittedAt);
+      lastSubmittedAt = now;
+    } else {
+      submissionWindowBegin = null;
+      lastSubmittedAt = null;
+      sampledSubmissions = 0;
+      intervals.length = 0;
+    }
+  };
+  renderer.onFrameFinished.add(observeSubmission);
   const draw = (now: number, submittedFrameDelta: number, source: "raf" | "ready"): boolean => {
     if (closing || !renderer) return false;
     try {
@@ -888,8 +922,6 @@ async function start(): Promise<void> {
       const submitted = renderer.frame_count > beforeFrame;
       const duration = performance.now() - begin;
       const stableView = !cookedMode || renderer.sceneRefinementEvidence(scene)?.phase === "view-settled";
-      if (!stableView) stableFrames = 0;
-      if (submitted && fullQualityMs !== null && stableView) stableFrames++;
       const canSample =
         !paused && stableView && fullQualityMs !== null && document.visibilityState === "visible";
       if (canSample && (performanceCapture || stableFrames > 60)) {
@@ -897,7 +929,7 @@ async function start(): Promise<void> {
           atMs: now,
           submitted,
           source,
-          frameIndex: renderer.frame_count - 1,
+          frameIndex: submitted ? renderer.frame_count - 1 : null,
           cpuMs: duration,
           ...(performanceCapture && profiled && submitted
             ? { temporal: renderer.temporalHistoryEvidence() }
@@ -906,13 +938,7 @@ async function start(): Promise<void> {
         if (callbacks.length > (performanceCapture ? 8000 : 600)) callbacks.shift();
       }
       if (canSample && stableFrames > 60) {
-        if (submitted) {
-          append(cpu[profiled ? "profiled" : "normal"], duration);
-          if (lastSubmittedAt !== null) append(intervals, now - lastSubmittedAt);
-          lastSubmittedAt = now;
-        }
-      } else {
-        lastSubmittedAt = null;
+        append(cpu[profiled ? "profiled" : "normal"], duration);
       }
       if (renderer.deviceLost) throw new Error("WebGPU device lost");
       return submitted;
@@ -1032,6 +1058,8 @@ async function release(): Promise<void> {
   resumeFrame = undefined;
   if (observeFrameCompletion) renderer?.onFrameFinished.remove(observeFrameCompletion);
   observeFrameCompletion = undefined;
+  if (observeSubmission) renderer?.onFrameFinished.remove(observeSubmission);
+  observeSubmission = undefined;
   diagnosticControlsDisabled(true);
   cancelAnimationFrame(frameId);
   clearInterval(refreshId);
@@ -1539,7 +1567,9 @@ Object.assign(window, { dungeonDemo: { report, release } });
 if(query.get("devtools")==="1"||query.get("performanceCapture")==="1") {
   const host=createDevToolsHost({
     renderer:()=>renderer,report,release,
-    observations:()=>({cpu,intervals,callbacks,resetFrame:sampleResetFrame}),
+    observations:()=>({cpu,intervals,callbacks,resetFrame:sampleResetFrame,
+      cpuScope:"Synchronous render() calls including deferred ticks; excludes async resumes and preparation callbacks",
+      submissionScope:"Renderer onFrameFinished notifications; intervals are host submit notification intervals"}),
     resetSamples:resetFrameSamples,
     setCamera(position,target,cut){
       camera.transform.position.set(...position);controls?.target.set(...target);controls?.reset();

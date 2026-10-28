@@ -16,6 +16,7 @@ function harness(mode) {
     },
     (now, delta, source) => {
       attempts.push({ now, delta, source, camera, admitted });
+      if (admitted) pacing.submitted(now);
       return admitted;
     }
   );
@@ -27,6 +28,32 @@ function harness(mode) {
       admitted = value;
     }
   };
+}
+
+for (const mode of ["interactive", "max-throughput"]) {
+  test(`${mode}: async submit advances the real clock and consumes a paused step exactly once`, () => {
+    const h = harness(mode);
+    h.pacing.setPaused(true);
+    h.admit(false);
+    h.pacing.step();
+    h.pacing.raf(16);
+    h.pacing.ready(17);
+    assert.equal(h.pacing.submittedFrames, 0);
+    assert.equal(h.interactions.length, 1);
+    h.pacing.submitted(30);
+    h.pacing.ready(31);
+    h.pacing.raf(32);
+    assert.equal(h.pacing.submittedFrames, 1);
+    assert.equal(h.attempts.length, 2);
+    h.pacing.setPaused(false);
+    h.pacing.raf(48);
+    h.pacing.submitted(55);
+    h.pacing.raf(64);
+    assert.equal(h.attempts.at(-1).delta, 0.009);
+    h.pacing.dispose();
+    h.pacing.submitted(65);
+    assert.equal(h.pacing.submittedFrames, 2);
+  });
 }
 
 for (const mode of ["interactive", "max-throughput"]) {

@@ -73,13 +73,14 @@ export function exportCaptureTraces(
       chunks: () =>
         serialize(document.session.cpuClock, String(cpuOrigin), function* () {
           yield metadata("process_name", 0, { name: "EEngine CPU / host observations" });
-          yield metadata("thread_name", 1, { name: "Attempt encode (not GPU elapsed)" });
+          yield metadata("thread_name", 1, { name: "Attempt host wall (includes suspension; not CPU busy)" });
+          yield metadata("thread_name", 2, { name: "Host scopes (inclusive; inspect scope coverage)" });
           for (const frame of document.frames) {
             if (frame.cpuEndMs !== null) {
               yield {
                 name: "Attempt " + frame.key.attemptSerial,
                 ph: "X",
-                cat: "cpu-attempt",
+                cat: "host-attempt-wall-not-cpu-busy",
                 pid: 1,
                 tid: 1,
                 ts: (frame.cpuBeginMs - cpuOrigin) * 1000,

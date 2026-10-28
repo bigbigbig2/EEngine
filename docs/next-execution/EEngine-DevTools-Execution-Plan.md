@@ -45,6 +45,8 @@ verifies:
     - examples/shared/devtools-host.ts
     - examples/integrated/bistro-texture-compression/main.ts
     - examples/integrated/dungeon-warkarma-texture-compression/main.ts
+    - examples/integrated/dungeon-warkarma-texture-compression/frame-pacing.ts
+    - examples/tests/dungeon-frame-pacing.test.mjs
     - examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked/scene.materials.json
     - validation
 ---
@@ -386,7 +388,7 @@ Off reservedTypedArrayBytes=0，账本无GPUFrameTimingRing/DevTools独占资源
 | Q1 完整输入与配对成本 | 完整Dungeon发布闭包→实景Capture/Compare/释放；Bistro/Dungeon同目标帧数、四轮交错四模式，保留原样本/无效原因；条件满足的本机差值才可显示 | 实验闭环完成；不是正式性能资格，结果见下文 |
 | Q2 导出和成本归因 | 原生Save成功/取消/失败、同一artifact的流式file与Blob对照、冷/热Compare和UI归因；记录支持的进程/JS内存范围和未测总峰值 | 自动化闭包与本机归因已验证；原生picker、OS失败和总峰值仍未验证，不宣称Q2全部关闭；见下文 |
 | Q3 持续运行与画质组合 | 真实hello-hdr、明确近景相机/材质/MASK/VSM/mip、效果组合、持续运行与恢复，保留截图/错误/资源上界；其他设备独立执行相同输入 | 本机集中功能/有界持续运行/明确视图观察闭合；逐像素参考画质、小时级/热稳态及跨设备资格未取得，见下文；停在Q4边界 |
-| Q4 有价值的生产者补证 | 依据前述具体异常选择最少新增指标，逐个完成producer/reset/容量/identity/readback/Store/UI/Capture；没有问题与必要成本依据不加计数 | 未开始；不是承诺把所有后置指标都实现 |
+| Q4 有价值的生产者补证 | 依据前述具体异常选择最少新增指标，逐个完成producer/reset/容量/identity/readback/Store/UI/Capture；没有问题与必要成本依据不加计数 | 本轮SCGI异步提交观测闭环完成；集中结果见本节末，不扩展其他后置指标，不授予正式性能资格 |
 
 **Q1实施边界**：只改验证lab、既有demo观测reset接口与必要资产发布/文档；不改Renderer/shader/队列。新统计helper为本地glue，复用现有Chrome/Playwright launcher、publisher和原demo bounded CPU/interval采样，不新建benchmark框架或第二诊断history。32条auxiliary目录drop按原容量暴露，不为得到好看结果扩容。先完成工具，再集中运行统计回归、两个宿主类型检查、完整实景与串行多轮；失败分类定位，不恢复旧路径。
 
@@ -516,3 +518,33 @@ HDR收尾首次`hdr-final`由用户主动叫停，report未终态、accepted=fal
 **停在Q4边界**：未增加任何后置细粒度计数器；下一轮如获授权，先依据本次真实异常选择一个能由最少生产证据回答的问题，确认来源/覆盖/成本，再闭合producer→Store/query/UI/Capture。比如当前同步demo CPU/interval对SCGI异步提交不全，现有“0 FPS”不能作为全Renderer性能读数；是否补这一观测需在Q4内先定具体合同，不能把它当作所有GPU不推进，也不顺带实现所有设计后置指标。Q2与正式资格缺口保持各自owner，不成为新架构治理或永久兼容层。
 
 **提交前收口**：最后Final Pixel回调修复后的`scgi-production-final-lifecycle.json`再次真实GPU passed，queryLeaseRelease/recovery及原数值组合全部保留，GPU/scoped/page errors为空；仍有原403和powerPreference console项。最终source SHA256 `78623d1b6a6cf1f144b5b8df2ccfc75d55871811b275a0e9930d2c795f46c105`，oracle SHA256仍`5f0e55a8404ac1ec29a59a2cfd756762ad65bc50b401255ed732d0ce0ac19f0a`。该次取代“最后GPU结果待收齐”的临时状态，不改写任何原失败；最终docs-verify为0 findings/87既有历史warnings，diff whitespace检查通过。没有运行完整测试集合、正式性能基准、跨设备或新增GPU指标验证，原因是本轮仅Q3直接受影响闭环，剩余资格明确保留。
+
+### Q4：SCGI异步提交观测（2026-10-28，本轮授权）
+
+基线`5add8768`。本轮只解决Q3已证实的SCGI“同步调用未提交却被显示成零帧率/缺CPU样本”及attempt墙钟误标CPU encode；不是后置GPU指标大扩张，不启动下一渲染模块。最终合同见系统设计§3.1。
+
+**生产闭环**：Dungeon实际`onFrameFinished`通知更新pacing提交时钟/计数和暂停single step；callback同步delta仅用于当前调用内提交事实及retry，不推断异步帧失败。提交interval复用原≤600样本数组，FPS用独立标量窗口，不另建权威frame history；暂停/隐藏/reset边界不混样，release移除listener。可见、未暂停的提交含refinement全部计入FPS，不以资源是否settled来丢真实推进，也不把它授予稳定成本资格；CPU调用样本仍有独立稳定采样条件。同步render()调用样本包括deferred ticks、排除async resume/其他准备callback，改名`renderCallMs`并在快捷读数、详情和observations声明范围，无同步提交的callback frameIndex为null，不指向前一个已提交帧；旧成本脚本若假设每提交恰有一个CPU样本，按原coverage检查拒绝，不能将这些样本提升为whole-Renderer CPU。
+
+Renderer的原SCGI两处yield各记录scope15的async wall occurrence0/1，View prepare scope11按同步段0/1/2拆分；承诺边界是主generator同步段与yield悬挂区间，不覆盖所有准备callback CPU。正常、拒绝、取消经原finally结束，原FrameHandle/slot generation/Store容量与Capture deadline防止过期写入。CPU数据无需GPU清零/读回，不新增GPU资源或submit；无GI只保留一个view segment，不生成假零wait。FrameOverview直接改为`attemptWallMs`，UI/Compare/Trace不再称encode/CPU busy；Capture保留已有host边界wire字段，查询/导出仍由同一Store拥有。Compare scope描述变化不能与旧inclusive View prepare无条件作等义差值。
+
+**Cost Card / 来源**：Local integration，直接复用本地基线的ChangeSignal、FrameCoordinator计数、Runtime CPU scope ticket与既有Store/Capture/Compare/Trace，无新增第三方算法、依赖或移植。GPU ADD为0 bytes/ALU/samples/atomics/barriers/dispatch/pipeline/query/readback/submit；不修改Shader/渲染产品。Live/Capture每个GI admitted attempt最多比原来增加4个timing ticket（2个额外view segment+2个wait），沿原spansPerFrame上界，满时明确dropped，不扩预算；Off ticket为null，不新增scope计时/采集数组。Dungeon每次实际提交增加有限标量更新及原有有界采样；不增加GPU fence或timer。新增成本有界不等于已取得净开销资格。
+
+**集中验证与退出**：先engine typecheck/新鲜build:test、Runtime/Offline/FramePacing定点单测及Dungeon类型检查，再串行真实GPU：完整Dungeon gi=1吞吐模式、gi=1交互模式、gi=0对照；覆盖Off真实帧推进/无Store分配、Live帧率/interval/同步样本、暂停单步恰好一次、16帧Capture的scope occurrence/非重叠/host边界、JSON往返/Compare/Trace、UI语义、resize/release与来源一致。原SCGI生产oracle集中检查生成器取消/重试/恢复等受影响生命周期。不在每个patch后重复全套。真实结果收齐前不标通过；原生Save、OS失败、总峰值、小时级/跨设备/正式whole-Renderer成本和参考画质资格仍保持Q2/Q3原未验证边界。
+
+**实际集中结果**：engine typecheck、新鲜build:test、Dungeon独立类型检查通过；`devtools-runtime + devtools-offline + dungeon-frame-pacing` **37/37通过**。单测保留原identity/abort/retry/deadline/容量/设备epoch合同，新增80ms admitted wall与2/75/3ms分段的query/Capture一致性、Compare/Trace host-wall命名及异步单步/时钟验证。没有恢复旧profiler/history，也没有伪造whole-Renderer CPU。
+
+真实GPU串行，RTX2060 SUPER 8192MiB / driver610.88 / Chrome156.0.8078.48，1920×1080/DPR1，完整Dungeon+playground **86,875 triangles / 842 primitives / 33 materials**，非fixture。`.local/validation/devtools-q4/`下最终三组`accepted=true`，代码fingerprint逐文件完全相同：
+
+| 产物目录 | Off / Live窗口真实提交 | 同步提交callback计数（Off / Live） | 16帧Capture中View段 / wait段 | 其他结果 |
+|---|---|---|---|---|
+| `scgi-interactive-refinement` | 180 / 181 | 0 / 0 | 48 / 32 | 真实交互pacing；auxiliary drops32，阻止1次dev reload |
+| `no-gi-refinement` | 183 / 180 | 182 / 179 | 16 / 0 | 原无GI分支，不填假零wait；auxiliary drops12，dev reload0 |
+| `scgi-throughput-refinement` | 181 / 184 | 0 / 0 | 48 / 32 | 原吞吐pacing；auxiliary drops35，dev reload0 |
+
+同步callback列使用自身callback窗口（排除首个interval锚点），不等同提交窗口。三组提交采样数均独立核对等于实际Renderer frame delta，interval样本数等于提交数减1（原600上界内），无同步提交callback的frameIndex为null；修复后SCGI没有同步提交仍显示真实正帧率，refinement不能再抹掉提交。Off reservedTypedArrayBytes=0，Live沿原30,477,568B，样本CPU作用域仍不是逐提交总CPU。每组暂停稳定后Step恰好增加1帧；各16帧submitted/complete，全部timing available，分别4015/1648/4015条，View/wait按producer顺序不重叠且在原attempt host边界内。原JSON export经有界parser往返，Compare生成host-wall/原scope行，Trace明确host-attempt-wall-not-cpu-busy，UI真实截图已目视核对含rail与摘要的正确语义；未知条件不授予成本delta。resize→restore继续推进，最后textureOwnerZero=true / geometry.totalBytes=0；page/console/network errors为空。dev reload只在验证宿主过滤，保留Vite原模块/error通道，fingerprint不变；不把该运行方式或以上窗口提升为固定条件性能资格。
+
+`scgi-production.json`真实GPU **passed**：valid=800/positive=800、原10个sampling/window组合、abort/retry、16 storage/16 sampled bindings、内部4K、submitted notification失败、恢复/world切换/queryLease释放及新增`diagnosticSuspensionCancelRetry=true`。新增检查在实际第一处yield悬挂时resize同步取消：旧attempt为aborted、wait关闭，retry沿相同rendererFrameIndex但不同attemptSerial，旧wait不被晚到promise改写。GPU/scoped/page errors为空，保留既有403 console项与Windows powerPreference警告，不称console全空。最终source SHA256 `7afae2755e91b0ad17b83014a180bbe907b634014a947bb35f471f19de8432ec`，oracle SHA256 `50846000ef1de62b6e7fa02dfd50350b41fa2f6ca16319aebdafb39094f8015f`。
+
+**失败与返工保留**：早期脚本未打开Frame/profiling折叠区、交互模式的DevTools overlay遮挡原控件，均通过真实展开/原disposeUi修正验证动作，不修改生产可见性或强制点击。开始时间相同的0ms wait被脚本先拼View/wait再排序打乱，改按真实producer顺序检查，不放宽非重叠断言；parser缺少必需limits为调用错误，改传有界limits，不放宽生产parser。上述原产物与中间通过均保留，不追认为最终source结果。`scgi-interactive-final`另暴露**实际实现问题**：FPS错误沿用settled成本门槛，在真实refinement时提交继续但采样被清空；生产修复为吞吐与稳定成本资格分开，再独立完成上述三组最终验证。
+
+**Q4退出**：本轮选定的观测闭环完成，停在DevTools模块边界。仅增加必要host scope/事件接线，没有新GPU算法、Shader、counter/readback链、依赖或构建配置。系统设计仍为目标唯一authority，本计划仍为执行/结果唯一authority；来源账本只记本地复用。Q2人工原生Save/OS失败/总内存峰值、Q3小时级/跨设备/严格参考画质与正式成本资格继续未验证；它们不被本轮重标通过，也不是其他引擎模块统一启动前置。不启动新模块，不承诺把全部后置细粒度指标实现。

@@ -407,7 +407,7 @@ export class DevToolsPanel {
         this.follow = false;
       })
     );
-    aside.append(this.node("p", "Bounded frame rail · CPU encode / native GPU sum"));
+    aside.append(this.node("p", "Bounded frame rail · attempt host wall / native GPU sum"));
     this.rail = this.node("div");
     this.rail.className = "rail";
     aside.append(this.rail);
@@ -563,7 +563,7 @@ export class DevToolsPanel {
         "#" +
           row.key.attemptSerial +
           " · " +
-          this.ms(row.cpuMs) +
+          "wall " + this.ms(row.attemptWallMs) +
           " / " +
           this.ms(row.gpuScopeSumMs) +
           (row.pending ? " pending" : "") +
@@ -603,7 +603,7 @@ export class DevToolsPanel {
       const summary = this.node("div");
       summary.className = "summary";
       for (const [label, value] of [
-        ["CPU attempt encode", this.ms(row?.cpuMs ?? null)],
+        ["Attempt host wall²", this.ms(row?.attemptWallMs ?? null)],
         ["Native GPU scope sum¹", this.ms(row?.gpuScopeSumMs ?? null)],
         ["Submission", String(frame.context.submissionSerial ?? "not submitted")],
         ["Coverage", frame.finalization + " / " + frame.outcome]
@@ -616,7 +616,7 @@ export class DevToolsPanel {
       this.content.append(
         summary,
         this.notice(
-          "¹ Not elapsed GPU frame time. Copies, gaps and uncovered work are excluded. Parent/child scopes are never added together. CPU/GPU clocks are not aligned."
+          "¹ Not elapsed GPU frame time. Copies, gaps and uncovered work are excluded. Parent/child scopes are never added together. CPU/GPU clocks are not aligned. ² Includes asynchronous suspension; not CPU busy. View prepare scopes are synchronous segments; SCGI preparation wait is async wall and may include work on other callbacks, not idle time alone."
         )
       );
       this.content.append(
