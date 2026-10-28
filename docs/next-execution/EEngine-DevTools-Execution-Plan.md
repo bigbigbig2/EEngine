@@ -8,6 +8,7 @@ verifies:
     - OEngine/tests/oracle/devtools-ui-gpu.mjs
     - OEngine/tests/oracle/devtools-work-gpu.mjs
     - examples/modules/hello-cube/main.ts
+    - examples/modules/hello-hdr-gltf/main.ts
     - OEngine/src/debug/GpuReadbackRing.ts
     - OEngine/src/framegraph
     - OEngine/src/gpu/GpuQueueEvidence.ts
@@ -18,6 +19,14 @@ verifies:
     - OEngine/src/gpu/TextureResidency.ts
     - OEngine/src/render/FrameCoordinator.ts
     - OEngine/src/render/pipeline/RendererCore.ts
+    - OEngine/src/render/gi/ScgiRenderer.ts
+    - OEngine/src/render/gi/ScgiQueryScenePublication.ts
+    - OEngine/tests/contract/scgi-query-scene-publication.test.mjs
+    - OEngine/tests/oracle/scgi-production-gpu.mjs
+    - OEngine/src/assets/PcMaterialTextures.ts
+    - OEngine/tests/oracle/appearance-graph.test.mjs
+    - OEngine/src/render/lighting/FinalPixelLightingPublication.ts
+    - OEngine/tests/contract/final-pixel-phase1.test.mjs
     - OEngine/src/render/program/FrameProgramLowering.ts
     - OEngine/src/render/passes/PackedVisibilityPass.ts
     - OEngine/src/render/passes/VisibilityCounterPass.ts
@@ -376,7 +385,7 @@ Off reservedTypedArrayBytes=0，账本无GPUFrameTimingRing/DevTools独占资源
 | --- | --- | --- |
 | Q1 完整输入与配对成本 | 完整Dungeon发布闭包→实景Capture/Compare/释放；Bistro/Dungeon同目标帧数、四轮交错四模式，保留原样本/无效原因；条件满足的本机差值才可显示 | 实验闭环完成；不是正式性能资格，结果见下文 |
 | Q2 导出和成本归因 | 原生Save成功/取消/失败、同一artifact的流式file与Blob对照、冷/热Compare和UI归因；记录支持的进程/JS内存范围和未测总峰值 | 自动化闭包与本机归因已验证；原生picker、OS失败和总峰值仍未验证，不宣称Q2全部关闭；见下文 |
-| Q3 持续运行与画质组合 | 真实hello-hdr、明确近景相机/材质/MASK/VSM/mip、效果组合、持续运行与恢复，保留截图/错误/资源上界；其他设备独立执行相同输入 | 未开始；跨设备需要可用的其他实际硬件，不以软件adapter代替 |
+| Q3 持续运行与画质组合 | 真实hello-hdr、明确近景相机/材质/MASK/VSM/mip、效果组合、持续运行与恢复，保留截图/错误/资源上界；其他设备独立执行相同输入 | 本机集中功能/有界持续运行/明确视图观察闭合；逐像素参考画质、小时级/热稳态及跨设备资格未取得，见下文；停在Q4边界 |
 | Q4 有价值的生产者补证 | 依据前述具体异常选择最少新增指标，逐个完成producer/reset/容量/identity/readback/Store/UI/Capture；没有问题与必要成本依据不加计数 | 未开始；不是承诺把所有后置指标都实现 |
 
 **Q1实施边界**：只改验证lab、既有demo观测reset接口与必要资产发布/文档；不改Renderer/shader/队列。新统计helper为本地glue，复用现有Chrome/Playwright launcher、publisher和原demo bounded CPU/interval采样，不新建benchmark框架或第二诊断history。32条auxiliary目录drop按原容量暴露，不为得到好看结果扩容。先完成工具，再集中运行统计回归、两个宿主类型检查、完整实景与串行多轮；失败分类定位，不恢复旧路径。
@@ -446,4 +455,64 @@ Live UI先hidden→visible→visible→hidden，各约2s；hidden两段refresh/q
 
 - **原生Save**：先前headless/CDP launcher隐藏窗口，改用已有headed launch；Windows UI工具因不能可靠确定浏览器URL而停止，未发生真实Save或cancel，不能以OPFS/Blob冒充。lab `--native`使用隔离Chrome和真实按钮/系统picker，`ready.json`给出目标路径；必须实际保存后读取`native-capture.json`与同次Capture hash/字段一致，再实际取消下一attempt，核对cancelled/0 bytes/no Blob。待该交互真实完成才更新状态。
 - **OS故障与总峰值**：未制造受控原生权限拒绝/磁盘满；没有覆盖整个export间隔的浏览器/native/GPU联合内存峰值或干净对照净增量。保持明确未验证，不伪造数值或通过标记。`--native`的report始终单独保留accepted=false直到真实动作与释放等检查完成。
-- 本轮停在Q3边界，不自动启动hello-hdr/长时间/画质、跨设备或新增GPU扫描。下一实际动作是完成隔离浏览器的原生Save成功/取消，并补有条件的OS失败与进程内存观测；无法取得设备/交互条件时按具体阻塞保留Q2部分完成。正式整帧GPU elapsed、全程热稳态、净成本与跨设备资格不因本轮自动实验通过而提升。
+- Q2提交时停在Q3边界；后续用户已明确允许原生保存阻塞项保持未验证，先推进下文Q3。原生Save成功/取消、有条件的OS失败与总峰值仍是独立缺口，不因Q3启动或本机自动实验通过而提升。正式整帧GPU elapsed、全程热稳态、净成本与跨设备资格也保持原边界。
+
+### Q3追加授权与实施边界（2026-10-28）
+
+用户明确授权Q2原生保存受阻项先保持未验证，继续Q3；因此Q2人工/OS/总峰值缺口不作为Q3前置，也不追认为通过。开工基线`2abd58f8`，复用现有完整Dungeon/Bistro/hello-hdr与Chrome launcher，不移植新渲染算法，不启动Q4。`sustained.mjs`是同一公共Runtime的验证consumer，不是新性能框架；新增demo retention冷查询只读bounded概要/目录计数。hello-hdr只在`performanceCapture=1`暴露相同公共host，controlled device.destroy后调用Renderer现有recovery并使用新port，不模拟device lost或重写恢复算法。Bistro原自动相机glue调用FirstPersonControls.reset会恢复旧位置，近景实际未移动；改为stop/lookAt同步控制器，验证必须断言实际相机，不能仅因setCamera返回就声称近景完成。
+
+集中协议：每个完整实景先确认原输入/纹理与geometry refinement，默认视图→明确近景→实际已有效果组合（复杂场景AO/SSSR/native temporal/bloom/VSM/HZB；Dungeon另用既有balanced SCGI）→广景需求变化；每个关键视图保留32帧真实Capture、原配置/topology、shape-valid/invalid VisibilityKey计数和截图。HDR维持其真实authored IBL/temporal bypass配置并遍历4个已有tone mapper，不把名为Venice Mask的全opaque模型当AlphaTest MASK覆盖。持续阶段固定相机/效果，Live hidden每30秒记录实际提交、H帧回收、typed reservation/目录容量、原资源账本、streaming错误、全页JS heap与硬件sensor；不启allocation profiler/强制GC，不用短checkpoint授予热稳态/净性能/泄漏资格。结束集中resize→restore、UI重新连接、HDR真实单Product device recovery、终态Capture及fence释放检查。
+
+截图只支持明确视图的目视检查，完整mip目录/exact-R8 metadata不等于正确LOD/边缘数值，shape-valid key不等于三角身份正确。没有独立参考渲染/逐像素预期、实际第二硬件或小时级运行的部分必须保持未验证。不得因已有correctness/容量通过就把全部画质、跨设备或长期热稳定状态改成通过。实际结果在本节追加，不新增独立权威报告。
+
+**Q3 Cost Card**：采集机制没有新增正式GPU资源类型、Shader、query/readback ring、work dispatch或submit。关键视图的32帧Capture显式启用既有Visibility reducer（额外全屏scan的已有成本），只在Capture发生，持续Live不启；不得把这段额外工作算成正常渲染基线。retention只在checkpoint冷读≤H+C个frame概要及有界目录，不snapshot所有帧；lab每30秒读取原资源/streaming账本、JS heap和nvidia-smi，本身有CPU观察成本，产物仅在本地文件。HDR诊断host按显式query启用原512帧budget（Live/Capture typed reservation沿已有30,477,568B），正常入口不mount UI、不启采集；错误列表≤64。query退休promise只保存实际待退休generations，冷release扫描该world，成功立即移除、失败留原quarantine；不加逐帧查询。后续纹理叶子修复会让缺漏的自定义图真正分配其必要的原TextureProducts，不能将正确执行相对原失败路径的bytes算作“零GPU成本”或净提速；仍由原16本地slot/descriptor/驻留预算作创建前admission。没有新生产history、GPU算法、算法来源adoption或对照净提速声明。
+
+**保留原失败**：`dungeon-first`在`gi=1`的240s startup等待超时，但原始`diagnostic-loading.json/png`证明实际frame4570、owner view-settled/textureFull/geometryTarget/VSM valid、无page/console/network错误；demo的firstUsefulMs/fullQualityMs仍null。源码追踪确认SCGI的`renderFrame` generator在Promise后提交，demo仅凭同步render前后frame_count差触发完成观测，漏掉真实异步提交。修复为原onFrameFinished→原queue fence观察，完成后移除listener，release也移除；不是跳过原质量条件、放宽timeout、关闭GI或把原失败追认为通过。同步demo CPU/回调采样仍只覆盖同步attempt，不用其零样本/0FPS外推SCGI真实提交或整Renderer CPU；本轮真实帧推进只读Renderer计数与canonical Capture。正式timing采样扩展不在Q3顺手完成。
+
+`dungeon-close`真实持续600s及41,572个新增提交、32帧视图Capture、resize/UI操作完成，但最终release失败`TextureResidency did not reach zero after release fence`，accepted=false；保留原report/截图，不把固定账本当释放通过。源码追到SCGI query publication的`retainQuery`持有NativeMaterial→TextureResidency和Product页lease，而`releasePackedScene`只等待withdrawal GPU fence、未退出该world query consumer。已局部修复原owner：取消pending preparation，withdrawal submit后调用`ScgiRenderer/ScgiQueryScenePublication.releaseWorld`等待active及以前retiring query generations的consumer/feedback fences，再进入原Product销毁；其他world不被关闭。Renderer以weak scene key保留withdrawal后的query release promise至成功，普通/Product重试都不能把原失败抹成成功。没有empty render、新submit、强制destroy未完成lease或吞异常；实际GPU局部回归与实景释放复跑结果另记。新增CPU合同只验证publication/多代lease/其他world/失败重试，不冒充真实GPU释放。
+
+### Q3集中结果、返工与资格边界
+
+真实GPU作业串行，RTX2060 SUPER 8192MiB / driver610.88 / Chrome156.0.8078.48硬件adapter；完整输入、1920×1080/DPR1，未缩场景、降分辨率、替换纹理或关闭原场景必要工作。原始Capture/截图/错误/每30秒checkpoint及每次source fingerprint保留在`.local/validation/devtools-q3/`；产物不入Git。`accepted=true`只授予该脚本实际断言的功能、容量、无记录错误、源码一致与释放，不授予性能/参考图像/全部画质资格。
+
+| 持续实验 | 实际持续区间 / 新增提交 | Live历史 / typed reservation | 原资源账本观测 B | 全页JS heap checkpoint范围 B |
+| --- | --- | --- | --- | --- |
+| `dungeon-final`，balanced SCGI及AO/SSSR/native temporal/bloom/VSM/HZB | 600,374.63ms / 41,258帧 | 120 / 30,477,568B | 1,120,920,337恒定 | 75,605,840–120,367,464 |
+| `bistro-final`，同已有效果组合、不含SCGI | 600,355.41ms / 33,940帧 | 120 / 30,477,568B | 初始959,149,300；首30s后959,148,276恒定 | 118,297,376–176,502,740 |
+
+两个10分钟实验的hidden UI refresh/query+DOM累计值均未增长；每次真实提交继续推进，目录未超容量，结束Capture均32帧submitted/complete、timings全部available、validKeyPixels>0且invalidKeyPixels=0。Dungeon视图auxiliary drops101–122，Bistro58–82，按原容量暴露；不是完整observation覆盖。Bistro初始1024B差来自`VirtualTextureResidency/upload`退出，之后created/destroyed计数也固定，不能写成从首点所有资源绝对恒定。两者resize 1280×720→1920×1080、UI重连及最终textureOwnerZero=true/geometry totalBytes=0，page/console/network错误数组为空。温度/clock仍变化（例如Dungeon端点74→83°C、Bistro75→83°C），分钟级固定账本与heap波动不证明热稳态、无泄漏、工具净开销或物理VRAM上界。
+
+**近景补证而非追认旧截图**：首轮固定等待120/180帧后，Dungeon近景`texturesFull=false`、Bistro部分视图也仍refining。`sustained.mjs`增加只观察原owner的有界`--refinement-seconds`等待，超时如实记录`settled=false`，不跳质量条件、不把accepted当全mip通过。Bistro原MASK far坐标落在对面建筑内部，截图中树被遮挡；保留`bistro-final`原图，但该图不算MASK远景覆盖。`bistro-views-close`将far改为同视线1.4倍near距离、位于街道内，目标仍为原Italian_Cypress1、material #1 `Foliage_Leaves.DoubleSided`，near `[-4,5.02,-13]`、far `[-1.9596,5.02,-10.2096]`、target `[-9.101,5.02,-19.976]`。实际坐标断言及目视截图均确认原树可见，5个需求变化视图都view-settled（近景额外约4.80s、MASK near约5.91s、far约1.08s），原textureFull/geometryTarget/vsmValid=true；32帧Capture/resize/最终释放通过。该次仅60.34s/3283帧补证，不冒称另一次10分钟或独立参考图像对比。
+
+**SCGI GPU回归根因与集中修复**：保留`scgi-production-close.json`的scalar-r→data-rgb旧fixture合同失败；按现有occlusion槽要求用相同像素/mip的data-rgb输入，没有生产语义旁路。后续`scgi-production-final.json`在Product上传报`undefined[0]`；独立CDP exception暂停（仅本地debug产物`scgi-debug.json`）追到`TextureResidency.stage`描述符检查。真正实现错误是`PcMaterialTextures.materialTextureLeaves`仍只枚举Standard槽位，而custom Appearance Graph有8份真实color图纹理及2个VT sampler，未进入allocations。局部改为编译后`appearance.samples`唯一活跃叶子，原准备与驻留consumer统一使用；常量消除后无consumer的纹理不保留，不为fixture回填Standard槽位。新CPU回归验证自定义活跃叶子/重复采样去重/死图叶子及无关Standard纹理排除/返回Standard图。
+
+`scgi-production-close-final.json`继续发现旧oracle只复制256B VSM uniform、写旧word46，当前真实VSM投影ABI为432B；Dawn警告明确报告binding过小、整命令无效，后续零场值不是可以放宽的光照容差。测试改用既有`VSM_PROJECTION_CONSTANT_BYTES`完整复制/绑定及`VSM_CONTROL_WORD+2`滤波模式，保留全部原数值/曝光/条带/重映射/粗页采样断言。未改Shader、VSM算法、质量或生产ABI。
+
+最终`scgi-production-vsm-abi-close.json`真实硬件GPU **passed**：valid=800、positive=800，10个原sampling/window组合及abort/retry、16 storage/16 sampled bindings、内部4K、submitted notification失败、device recovery、pending resize、world切换、原HDR/rigid mutation和新增queryLeaseRelease=true均完成。source SHA256 `f8c1e30d2359031d343c63e2a44307f06b4240eab5139a2e7209ee81781eee62`，oracle SHA256 `5f0e55a8404ac1ec29a59a2cfd756762ad65bc50b401255ed732d0ce0ac19f0a`。GPU/scoped/page errors为空；仍保留既有403 console项和Windows powerPreference警告，不称console全空。它验证原小型生产路径，不代替完整实景或gather profile全部资格。
+
+Engine typecheck、新鲜build:test及`appearance-graph + scgi-query-scene-publication + devtools-runtime`集中43/43通过；HDR/Dungeon/Bistro三宿主独立类型检查通过。没有因patch反复运行完整测试、重跑Q1成本或新增benchmark/算法框架。该轮生产改动仅为暴露的活跃纹理清单与SCGI lease生命周期正确性修复，其余为demo观测/验证consumer和文档。
+
+HDR收尾首次`hdr-final`由用户主动叫停，report未终态、accepted=false，不计为完成。后续`hdr-close-final`在持续60s checkpoint发现frame2676→615、session改变、Live清空，正确失败；原Vite服务日志同时记录09:40:05的page reload。Engine `verifyTestBuild`仍确认相同source/output SHA，无device lost或page/console/network错误；这是开发宿主热刷新打断测量，不把重启前后帧拼接成持续窗口。lab仅对`/@vite/client`返回空ES模块以关闭开发HMR，并增加窗口session恒定断言；场景、Engine、Worker和资产请求未替换，未改Vite配置或Renderer。后续独立完整运行单列，不覆盖失败产物。
+
+上述HMR隔离首次尝试对`/@vite/client`返回空模块，Vite转换后的模块还依赖其`createHotContext`等导出，导致宿主未启动；该次`hdr-final-closed`已中止，无accepted结果，不当GPU失败或通过。最终lab保留原Vite模块和错误通道，仅在本机dev WebSocket中过滤`full-reload/update`消息并计数，原源码末端fingerprint检查和持续session恒定断言仍执行；不替换生产模块/资产/Worker，不修改构建配置。
+
+**HDR恢复原失败与返工**：`hdr-session-close`持续180.40s/10,780帧后真实device.destroy恢复、新session、32帧Capture、纹理/几何释放都已执行，但page error出现Resource137/164重复释放，accepted=false；不因资源终值为0而改写成功。60s定向复现`hdr-recovery-diagnose`通过，不能据此否定间歇失败；再跑`hdr-recovery-close-final`捕获完整stack，明确`FinalPixelLightingPublication.release ← completed`晚到callback。原device.lost先销毁allocation，fence成功callback随后无条件state=free，导致第二次销毁；失败callback也可能把destroyed复活为poisoned。局部补充两个callback对destroyed终态检查，原ResourceAccounting仍严格抛重复释放，不吞异常或改变Renderer恢复策略。CPU测试按实际lost→成功/失败晚到fence两种次序验证每个buffer只destroy一次、账本归零及重复owner.destroy安全。首次局部测试缺GPUBufferUsage测试常量，另有同文件旧ranges112B断言与当前128B ABI失配，均保留`unit-lifecycle.txt`；只补测试host常量、引用原`FINAL_PIXEL_LIGHTING_RANGES_BYTES`，7/7复跑通过，不改生产ABI/Shader/容差。该修复仅在fence冷回调增加终态分支，无新增GPU资源/work/submit。
+
+**最终HDR闭环**：`hdr-qualified-local`在最后生命周期修复后accepted=true，完整Venice Mask 295,600 triangles/5 materials/15份1024²全mip TextureProducts和真实Venice Sunset HDR，维持authored temporal bypass/HZB/AO/VSM/Bloom off（不是以关闭效果换通过），遍历neutral/aces/reinhard/engine四个原tone mapper。持续180,341.36ms、10,819个提交，Live保持120帧/30,477,568B reservation、hidden UI累计refresh/queryDOM不变；资源账本首点217,202,875B，首30s后192,319,675B固定，JS heap checkpoint36,529,832–42,729,500B。传感器59°C/1470MHz只是这些采样点，不是正式热稳态资格。默认/近景/持续结束/恢复后各32帧Capture全部submitted/complete，分别992条timing available，auxiliary drops15/42/42/17，valid pixels272,150/704,795、malformed0。近景原refinement=view-settled且texturesFull/geometryTarget/vsmValid=true；最后一项对该authored无VSM配置只作owner就绪，不当VSM效果测试。真实device.destroy→原recoverAfterDeviceLoss后session从`renderer-ee1ddfad-9fa6-455a-94a5-47d165ba1e9d`换为`renderer-87e7cccc-fa6a-4e3d-9666-faaf1c56a46c`，resize/UI重连、恢复后Capture、textureOwnerZero/geometry0均通过，page/console/network与gpuErrors均空，blockedHotReloads=0。目视检查近景及恢复后模型/材质/HDR实图，无明显空白或几何缺失；不提升source-reference、材质数值或AlphaTest资格，该模型仍全OPAQUE。原60s通过和两个恢复失败不覆盖/合并成此结果。
+
+**最终Dungeon近景闭环**：`dungeon-near-close --seconds 60 --refinement-seconds 120`在最终Engine上accepted=true；相机为原closeView真实坐标，仍是完整86,875 triangles/842 primitives/33 materials原Dungeon+playground输入、gi=1 balanced SCGI、原完整AO/SSSR/native temporal/bloom/VSM/HZB。近景120帧后原纹理需求仍未齐，继续只观察owner，实际额外等待51.32s才view-settled；近景组合与回广景随后也各自view-settled，texturesFull/geometryTarget/vsmValid=true、无error。这说明固定等120帧不足以证明细mip就绪，不将原未齐截图追认通过。默认/近景/组合/广景/结束各32帧submitted/complete，timing全部available、validKeyPixels>0/malformed0，auxiliary drops100/120/120/120/120；原截图已目视检查房间/道具/材质及投影，不是材质参考渲染或VSM边缘数值资格。该次补证固定窗口60.41s/760帧，Live120、hidden UI累计值不变，resize/重连、textureOwnerZero=true/geometry0、page/console/network为空、blockedHotReloads=0、末端source fingerprint一致；较慢的真实推进照实保存，不将其与先前10分钟/41,258帧拼成同条件性能分布。
+
+最终集中CPU检查50/50（4个直接相关文件），Engine typecheck/新鲜build:test通过；文档验证、最后GPU新鲜度和结果在提交前收齐。已有Bistro10分钟及MASK近/远景结果源码与本次两项后续修复的影响范围分开：Bistro没有custom Appearance Graph/SCGI，也未执行device loss；不为未受影响结果重复十分钟实验，不宣称其在每个中间revision都重跑。
+
+### Q3关闭范围和Q4边界
+
+本轮授权的本机持续/明确视图/组合/恢复/释放收尾完成，发现的生产错误在原owner返工，失败产物和后续独立通过均保留；没有新的GPU算法、Shader、指标、采集链、依赖或构建配置改动。以下仍**未验证/未取得资格**，不因Q3本机闭合升级：
+
+- 小时级连续运行、全程热稳态、多轮固定热/驻留配对和第二物理设备；本机唯一RTX硬件，远程/虚拟显示适配器不算跨设备。
+- 独立source-reference/逐像素材质、normal/LOD/mip选择、MASK边缘/VSM滤波质量、动态运动ghosting与完整质量组合的数值资格。当前明确截图/metadata/shape-valid只是观察证据；Bistro树近远景不是整套质量oracle，HDR全OPAQUE不算MASK。
+- 自发驱动reset、复杂多Product同次device recovery及全部容量/OS故障矩阵。只声称本次真实deliberate destroy/单Product恢复和原SCGI小型GPU回归覆盖。
+- Q2原生Save成功/取消、OS拒绝/磁盘满和browser/native/GPU总峰值仍受原条件限制；正式整Renderer GPU elapsed P50/P95、DevTools净CPU/GPU/内存开销仍未授予。
+
+**停在Q4边界**：未增加任何后置细粒度计数器；下一轮如获授权，先依据本次真实异常选择一个能由最少生产证据回答的问题，确认来源/覆盖/成本，再闭合producer→Store/query/UI/Capture。比如当前同步demo CPU/interval对SCGI异步提交不全，现有“0 FPS”不能作为全Renderer性能读数；是否补这一观测需在Q4内先定具体合同，不能把它当作所有GPU不推进，也不顺带实现所有设计后置指标。Q2与正式资格缺口保持各自owner，不成为新架构治理或永久兼容层。
+
+**提交前收口**：最后Final Pixel回调修复后的`scgi-production-final-lifecycle.json`再次真实GPU passed，queryLeaseRelease/recovery及原数值组合全部保留，GPU/scoped/page errors为空；仍有原403和powerPreference console项。最终source SHA256 `78623d1b6a6cf1f144b5b8df2ccfc75d55871811b275a0e9930d2c795f46c105`，oracle SHA256仍`5f0e55a8404ac1ec29a59a2cfd756762ad65bc50b401255ed732d0ce0ac19f0a`。该次取代“最后GPU结果待收齐”的临时状态，不改写任何原失败；最终docs-verify为0 findings/87既有历史warnings，diff whitespace检查通过。没有运行完整测试集合、正式性能基准、跨设备或新增GPU指标验证，原因是本轮仅Q3直接受影响闭环，剩余资格明确保留。

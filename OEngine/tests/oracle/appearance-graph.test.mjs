@@ -11,6 +11,7 @@ import {
 } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { evaluateCompiledAppearance } from "../../.test-dist/material/AppearanceGraphEvaluation.js";
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
+import { materialTextureLeaves } from "../../.test-dist/assets/PcMaterialTextures.js";
 import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
 import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
 import { ShadeImage } from "../../.test-dist/texture/ShadeImage.js";
@@ -20,6 +21,27 @@ import { lowerNativeMaterial as lowerAppearanceWgsl } from "../../.test-dist/sha
 const texture = () =>
   ShadeTexture.from(ShadeImage.fromSampler2D(new Sampler2D(new Uint8Array([128, 64, 220, 170]), 4, 1, 1)));
 const sampleValue = [0.2, 0.4, 0.7, 0.6];
+test("material residency inventories live compiled graph leaves, not unused standard slots", () => {
+  const material = new StandardShadeMaterial();
+  material.is_unlit = true;
+  const unusedStandard = texture();
+  material.texture_albedo = unusedStandard;
+  const first = texture();
+  const second = texture();
+  const dead = texture();
+  const graph = new AppearanceGraphBuilder();
+  const uv = graph.input("uv0", 2, "surface", undefined, "uv0");
+  const a = graph.texture(snapshotAppearanceTexture(first, "srgb-rgb"), uv);
+  const b = graph.texture(snapshotAppearanceTexture(second, "srgb-rgb"), uv);
+  graph.texture(snapshotAppearanceTexture(dead, "srgb-rgb"), uv);
+  graph.output("baseColor", graph.swizzle(graph.operation("add", a, b), [0, 1, 2]));
+  graph.output("alpha", graph.swizzle(a, [3]));
+  material.appearance_definition = { schemaVersion: 1, graph: graph.build() };
+  assert.deepEqual(new Set(materialTextureLeaves(material)), new Set([first, second]));
+  assert.equal(materialTextureLeaves(material).length, 2, "shared color/alpha sample owns one texture");
+  material.appearance_definition = undefined;
+  assert.deepEqual(materialTextureLeaves(material), [unusedStandard]);
+});
 const context = (sample = () => sampleValue) => ({
   inputs: { uv0: [0.2, 0.7], uv1: [0.3, 0.1], uv2: [0.9, 0.8], vertexColor: [0.3, 0.7, 0.9] },
   sample,

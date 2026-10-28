@@ -1,4 +1,6 @@
 import { exampleImageKernels } from "../../shared/image-kernels";
+import { createDevToolsHost, DEMO_CAPTURE_BUDGET } from "../../shared/devtools-host.ts";
+import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
 import {
   buildVirtualGeometrySceneSourceV1,
   load_oegpack_product,
@@ -68,6 +70,119 @@ let pendingMaterials: PreparedSceneMaterials | undefined;
 const imageSources = new Set<ImageTextureSource>();
 const loadAbort = new AbortController();
 const startupMarks: Record<string, number> = {};
+const diagnosticHost = new URLSearchParams(location.search).get("performanceCapture") === "1";
+let devtoolsHost: ReturnType<typeof createDevToolsHost> | undefined;
+let sourceEvidence: unknown = null;
+let failure: string | null = null;
+let teardown: unknown = null;
+let lastReport: ReturnType<typeof diagnosticReport> | undefined;
+const gpuErrors: string[] = [];
+
+function observeDevice(): void {
+  renderer!.device.addEventListener("uncapturederror", (event) => {
+    if (gpuErrors.length < 64) gpuErrors.push(event.error.message);
+  });
+}
+
+function diagnosticReport() {
+  return {
+    source: sourceEvidence,
+    failure,
+    gpuErrors: [...gpuErrors],
+    running,
+    disposed,
+    marks: { ...startupMarks },
+    frame: renderer?.frame_count ?? 0,
+    refinement: renderer?.sceneRefinementEvidence(scene) ?? null,
+    memory: renderer?.graphics ? renderer.memoryEvidence() : null,
+    accounting: renderer?.graphics?.resource_accounting.snapshot() ?? null,
+    geometry: renderer?.device ? geometryProductGpuBudgetEvidence(renderer.device) : null,
+    texture: renderer?.graphics?.texture_residency_if_created?.evidence() ?? null,
+    products: [...imageSources].map((source) => ({
+      identity: source.identity,
+      width: source.directory.width,
+      height: source.directory.height,
+      mipCount: source.directory.mipCount,
+      fullChain: source.directory.mipCount ===
+        Math.floor(Math.log2(Math.max(source.directory.width, source.directory.height))) + 1,
+      planes: source.directory.planes.map((plane) => ({ semantic: plane.semantic, target: plane.target }))
+    })),
+    camera: {
+      position: [camera.transform.position.x, camera.transform.position.y, camera.transform.position.z],
+      target: [orbit.target.x, orbit.target.y, orbit.target.z]
+    },
+    renderState: renderer
+      ? {
+          vsm: renderer.shadowVisibilityEnabled,
+          ao: renderer.ambientOcclusionSettings,
+          ssr: renderer.screenSpaceReflectionsSettings,
+          temporal: renderer.fsr3_enabled,
+          bloom: renderer.bloom_enabled,
+          resolution: renderer.resolutionEvidence(),
+          stages: renderer.mainFrameGraphEvidence()?.program.stages ?? []
+        }
+      : null,
+    teardown
+  };
+}
+
+async function releaseDiagnostic(): Promise<void> {
+  if (disposed) return;
+  devtoolsHost?.disposeUi();
+  running = false;
+  const owner = renderer;
+  if (owner?.device && activeAsset) {
+    await owner.releaseScene(scene);
+    await owner.device.queue.onSubmittedWorkDone();
+    await Promise.resolve();
+    const texture = owner.graphics.texture_residency_if_created?.evidence();
+    teardown = {
+      texture,
+      textureOwnerZero:
+        !texture ||
+        (texture.allocatedBytes === 0 &&
+          texture.residentTextureCount === 0 &&
+          texture.retiringTextureCount === 0 &&
+          texture.pendingTextureCount === 0 &&
+          texture.quarantinedTextureCount === 0 &&
+          (!texture.virtual ||
+            (texture.virtual.sources === 0 &&
+              texture.virtual.resident === 0 &&
+              texture.virtual.stagingBytes === 0))),
+      geometry: geometryProductGpuBudgetEvidence(owner.device)
+    };
+  }
+  lastReport = diagnosticReport();
+  disposed = true;
+  orbit.dispose();
+  releaseScene();
+}
+
+/** Explicit diagnostic action using the real Renderer recovery, not a simulated device callback. */
+async function recoverDiagnostic(): Promise<{ previousSession: string; session: string }> {
+  if (!renderer || disposed) throw new Error("HDR Renderer is not active");
+  running = false;
+  devtoolsHost?.disposeUi();
+  const previous = renderer;
+  const session = previous.devtoolsPort.read.sessionId;
+  previous.device.destroy();
+  await previous.device.lost;
+  renderer = await previous.recoverAfterDeviceLoss();
+  observeDevice();
+  // The example's authored profile is reapplied through the same public setters.
+  renderer.packed_visibility_hzb_enabled = false;
+  renderer.packed_visibility_current_hzb_late_recheck_enabled = false;
+  renderer.fsr3_enabled = false;
+  renderer.temporal_jitter_enabled = false;
+  renderer.bloom_enabled = false;
+  renderer.setToneMapping(toneMapping.value as "engine" | "neutral" | "aces" | "reinhard");
+  updateExposure();
+  updateBackground();
+  resize();
+  lastTime = performance.now();
+  running = true;
+  return { previousSession: session, session: renderer.devtoolsPort.read.sessionId };
+}
 
 function markStartup(name: string): void {
   startupMarks[name] = performance.now();
@@ -100,6 +215,7 @@ function resize(): void {
 function fail(reason: unknown): void {
   if (disposed) return;
   running = false;
+  failure = reason instanceof Error ? reason.message : String(reason);
   releaseScene();
   setPhase("初始化失败");
   errorOutput.textContent = reason instanceof Error ? reason.message : String(reason);
@@ -228,7 +344,8 @@ async function start(): Promise<void> {
     enableVsm: false,
     enablePhysicalEnvironment: false,
     ambientOcclusion: { enabled: false },
-    renderScale: 1
+    renderScale: 1,
+    ...(diagnosticHost ? { devtoolsBudget: DEMO_CAPTURE_BUDGET } : {})
   });
   renderer.packed_visibility_hzb_enabled = false;
   renderer.packed_visibility_current_hzb_late_recheck_enabled = false;
@@ -236,6 +353,7 @@ async function start(): Promise<void> {
   renderer.temporal_jitter_enabled = false;
   renderer.bloom_enabled = false;
   await renderer.initialize({ context });
+  if (diagnosticHost) observeDevice();
   markStartup("renderer-ready");
   if (loadAbort.signal.aborted) {
     renderer.destroy();
@@ -247,6 +365,15 @@ async function start(): Promise<void> {
 
   setPhase("打开离线 GeometryProduct / AVIF 纹理");
   const { manifest, sceneManifest } = await catalogReady;
+  if (diagnosticHost) {
+    sourceEvidence = {
+      ...manifest.source,
+      authoredHdr: "/modules/hello-hdr-gltf/assets/venice_sunset_1k.hdr",
+      alphaModes: manifest.gltf.materials.map(
+        (material: { alphaMode?: string }) => material.alphaMode ?? "OPAQUE"
+      )
+    };
+  }
   const images = Array.from({ length: manifest.source.images }, () =>
     ShadeImage.fromEncodedImage(new ArrayBuffer(0), "image/png")
   );
@@ -372,10 +499,34 @@ backgroundBlur.addEventListener("input", updateBackground);
 resetCamera.addEventListener("click", resetView);
 window.addEventListener("resize", resize);
 window.addEventListener("pagehide", () => {
+  devtoolsHost?.disposeUi();
   disposed = true;
   running = false;
   orbit.dispose();
   releaseScene();
 }, { once: true });
+
+if (diagnosticHost) {
+  devtoolsHost = createDevToolsHost({
+    renderer: () => renderer,
+    report: () => lastReport ? { ...lastReport, disposed, teardown, failure } : diagnosticReport(),
+    release: releaseDiagnostic,
+    setCamera(position, target, cut) {
+      camera.transform.position.set(...position);
+      orbit.target.set(...target);
+      orbit.reset();
+      camera.update();
+      if (cut) renderer?.invalidateTemporalHistory();
+    },
+    closeView() {
+      camera.transform.position.set(-0.024, 0.043, 0.034);
+      orbit.target.set(0, 0.033, 0);
+      orbit.reset();
+      camera.update();
+      renderer?.invalidateTemporalHistory();
+    }
+  });
+  Object.assign(window, { rendererDevTools: { ...devtoolsHost, recoverDevice: recoverDiagnostic } });
+}
 
 void start().catch(fail);

@@ -11,7 +11,8 @@ globalThis.GPUTextureUsage = {
   STORAGE_BINDING: 8,
   RENDER_ATTACHMENT: 16,
 };
-const { planFinalPixelLightingDirectory, packNativeTemporalSeedView } = await import(
+globalThis.GPUBufferUsage = { COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128 };
+const { planFinalPixelLightingDirectory, packNativeTemporalSeedView, FINAL_PIXEL_LIGHTING_RANGES_BYTES } = await import(
   "../../.test-dist/gpu/FinalPixelAbi.js"
 );
 const { NativeTemporalSeed } = await import("../../.test-dist/render/temporal/NativeTemporalSeed.js");
@@ -34,6 +35,56 @@ const deferred = () => {
   });
   return { resolve, promise };
 };
+
+test("lost-device lighting allocation cannot be resurrected by a late successful or failed fence", async () => {
+  const { FinalPixelLightingPublication } = await import(
+    "../../.test-dist/render/lighting/FinalPixelLightingPublication.js"
+  );
+  const { ResourceAccounting } = await import("../../.test-dist/gpu/ResourceAccounting.js");
+  for (const failed of [false, true]) {
+    const loss = deferred();
+    let finish, reject;
+    const fence = new Promise((resolve, fail) => {
+      finish = resolve;
+      reject = fail;
+    });
+    const accounting = new ResourceAccounting();
+    const buffers = [];
+    const device = {
+      limits,
+      lost: loss.promise,
+      queue: { writeBuffer() {} },
+      createBuffer(descriptor) {
+        const buffer = {
+          ...descriptor,
+          destroys: 0,
+          destroy() { this.destroys++; }
+        };
+        buffers.push(buffer);
+        return buffer;
+      }
+    };
+    const owner = new FinalPixelLightingPublication(device, { resource_accounting: accounting });
+    let observer;
+    owner.prepare(1, 1, {
+      device,
+      closed: false,
+      observeSubmission(value) { observer = value; }
+    });
+    observer.submitted(fence);
+    loss.resolve();
+    await loss.promise;
+    assert.equal(owner.allocatedBytes, 0);
+    assert.equal(accounting.snapshot().totalBytes, 0);
+    if (failed) reject(new Error("late device-loss fence"));
+    else finish();
+    await fence.catch(() => {});
+    await new Promise((resolve) => setImmediate(resolve));
+    owner.destroy();
+    assert.equal(accounting.snapshot().totalBytes, 0);
+    assert.ok(buffers.every((buffer) => buffer.destroys === 1));
+  }
+});
 
 test("complete Final Pixel removes the sampled-limit counterexample without a continuation", () => {
   const builder = new AppearanceGraphBuilder();
@@ -74,7 +125,7 @@ test("directory retains complete producer domains and rejects capacity overflow 
     assert.ok(plan.lookupOffset >= plan.solarOffset + plan.solarBytes);
     assert.ok(plan.lookupOffset - plan.solarOffset - plan.solarBytes + 16 <= 256);
     assert.equal(plan.bytes, plan.lookupOffset + lookupCount * 8);
-    assert.equal(plan.words.byteLength, 112);
+    assert.equal(plan.words.byteLength, FINAL_PIXEL_LIGHTING_RANGES_BYTES);
     assert.deepEqual([...plan.words.subarray(0, 4)], [plan.lookupOffset / 4, lookupCount, 0, 98688]);
     assert.equal(plan.words[4], plan.solarOffset / 4);
     assert.equal(plan.words[7], 0, "disabled GI has no directory segment");

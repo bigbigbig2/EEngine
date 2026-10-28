@@ -159,7 +159,7 @@ export class FinalPixelLightingPublication {
         current.state = "submitted";
         current.command = undefined;
         const completed = (): void => {
-          if (current.state === "poisoned") {
+          if (current.state === "poisoned" || current.state === "destroyed") {
             return;
           }
           current.state = "free";
@@ -168,6 +168,9 @@ export class FinalPixelLightingPublication {
           }
         };
         void fence.then(completed, () => {
+          if (current.state === "destroyed") {
+            return;
+          }
           current.state = "poisoned";
           if (this.deviceLost) {
             this.release(current);

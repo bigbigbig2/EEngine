@@ -106,7 +106,7 @@ export async function fixtureTexture(semantic, mips, exactAlpha = false) {
   return texture;
 }
 
-export async function sourceFixture() {
+export async function sourceFixture(semantic = "scalar-r") {
   const inputs = [];
   for (let size = 256; ; size = Math.max(1, Math.floor(size / 2))) {
     const rgba = new Uint8Array(size * size * 4);
@@ -119,5 +119,5 @@ export async function sourceFixture() {
     inputs.push({ width: size, height: size, rgba });
     if (size === 1) break;
   }
-  return fixtureImageSource("scalar-r", inputs, { virtual: true });
+  return fixtureImageSource(semantic, inputs, { virtual: true });
 }

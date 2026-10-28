@@ -130,6 +130,23 @@ export function createDevToolsHost(options: {
         deviceMonitor: renderer.devtools.jobRecords().find((job) => job.kind === "device-monitor") ?? null
       };
     },
+    retention() {
+      const renderer = owner();
+      const port = renderer.devtoolsPort;
+      const capacities = port.read.status().capacities;
+      const frames = port.read.frames(capacities.frameSlots);
+      return {
+        sessionId: port.read.sessionId,
+        capacities,
+        frames: frames.length,
+        oldest: frames[0]?.key ?? null,
+        latest: frames.at(-1)?.key ?? null,
+        observations: port.read.observations().length,
+        jobs: renderer.devtools.jobRecords().length,
+        controls: port.read.controls().length,
+        dropped: port.read.status().dropped
+      };
+    },
     metadata(engine: { version: string | null; commit: string | null; dirty: boolean | null }) {
       owner().devtools.setCaptureMetadata({ engine });
     },

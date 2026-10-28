@@ -19,6 +19,10 @@ verifies:
     - OEngine/src/gpu/TextureResidency.ts
     - OEngine/src/render/FrameCoordinator.ts
     - OEngine/src/render/pipeline/RendererCore.ts
+    - OEngine/src/render/gi/ScgiRenderer.ts
+    - OEngine/src/render/gi/ScgiQueryScenePublication.ts
+    - OEngine/src/assets/PcMaterialTextures.ts
+    - OEngine/src/render/lighting/FinalPixelLightingPublication.ts
     - OEngine/src/render/program/FrameProgramLowering.ts
     - OEngine/src/render/passes/PackedVisibilityPass.ts
     - OEngine/src/render/passes/VisibilityCounterPass.ts
@@ -29,6 +33,7 @@ verifies:
     - OEngine/src/shaders/meshlet_work_compaction.ts
     - OEngine/src/shaders/virtual_geometry_work.ts
     - examples/shared/devtools-host.ts
+    - examples/modules/hello-hdr-gltf/main.ts
     - validation
 ---
 
@@ -404,6 +409,10 @@ A–E功能关闭不等于工具成本或画质资格。继续复用同一Runtim
 - 几何/纹理未settled、驻留变化、样本环满/缺失、条件不等或传感器不可用时，窗口保留但相应配对delta为空。端点温差≤2°C、GPU clock跨度≤5%只是本机配对筛查，不证明全程热稳定或后台GPU负载相等，也不是性能通过阈值。
 - 同机测量、原生文件保存、内存、画质与跨设备各自结论独立。没有硬件/权限/人工操作的项保持未验证；Windows进程working set、JS heap、逻辑资源账本均不得冒称浏览器/native/GPU总峰值或DevTools净增量。
 - Q2将实际完整场景暂停、关闭采集后单独测显式离线动作，保留原资源与artifact；同一artifact逐字节核对OPFS/File System Access stream与UI Blob，OPFS不冒充原生picker。页内validate/compare/trace目录调用与文件导入/自动化传输分开归因；Compare当前仍重新验证双方，不为好看数字跳校验或加trusted缓存。CPU profiler的timeDeltas只是按leaf归属的采样wall interval，不是精确CPU self time；allocation sample是累计分配估计，不是同时存活峰值。首次动作不冒称全新V8/JIT冷启动，反复动作不冒称独立热稳态样本。Windows只读本次CDP拥有的进程，checkpoint与总峰值/净增量分开。
+- Q3复用真实完整场景/原效果owner做持续提交、明确相机/需求变化、效果组合、resize与恢复。宿主startup/完成观察依赖真实`onFrameFinished`及原queue fence；SCGI可在`render()`返回后提交，同步`frame_count`前后差只能描述同步attempt，不能代表所有提交或整Renderer CPU。相机操作必须核对实际坐标，避免控制器reset悄悄覆盖请求。Live只保留H帧，持续实验记录容量/回收/错误与原账本，不另建生产历史；截图、全mip目录、exact-R8 metadata、shape-valid像素各自只证明其真实范围，不能冒充参考图像/逐像素MASK/LOD/完整光照数值资格。单Product deliberate device destruction恢复不外推复杂多Product或自发驱动reset，分钟级运行不冒称小时级/热稳态/跨设备验证。
+- 持续/组合验证发现的实际生命周期错误必须闭合，不能归为“只欠资格”：`releaseScene`先取消异步SCGI准备，原withdrawal submit后等待该world的全部query generations consumer/feedback fences及原GPU完成，再释放正式Product owner。SCGI publication只保存实际未退休lease的promise；失败继续quarantine并向release caller传播，withdrawal后的retry不能丢失该失败。该机制属于原生产资源owner，不移入DevTools，不新增submit、GPU→CPU控制或诊断Store。
+- 材质纹理准备/驻留清单来自编译后`appearance.samples`的真实活跃texture叶子，不能用Standard槽位清单代替自定义图，也不能保留常量消除后的无消费者纹理。它是原publication冷路径的正确性约束，不是DevTools新增扫描或第二资源owner。
+- Device loss已销毁的Final Pixel directory allocation是终态：晚到的成功/失败fence均不能重新置为free/poisoned再销毁一次；ResourceAccounting继续严格拒绝重复释放，不靠吞异常或放宽账本合同处理恢复时序。
 - 指标扩展逐个从真实owner生产者闭合。先回答实际诊断问题并写必要成本，再决定是否增加Capture计数；不承诺补齐所有硬件/有效lane/逐像素接受率，不新增虚构Shader细分时间。
 
 ### 仍保留的扩展边界

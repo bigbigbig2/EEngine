@@ -1426,15 +1426,21 @@ if(query.get("devtools")==="1"||query.get("performanceCapture")==="1") {
     observations:()=>({cpu,intervals,callbacks,resetFrame:sampleResetFrame}),
     resetSamples:resetFrameSamples,
     setCamera(position,target,cut){
+      controls?.stop();
       camera.transform.position.set(...position);
-      camera.transform.lookAt({x:target[0],y:target[1],z:target[2]});camera.update();controls?.reset();
+      if(controls){controls.lookAt(...target);}
+      else{camera.transform.lookAt({x:target[0],y:target[1],z:target[2]});}
+      camera.update();
       if(cut){renderer?.invalidateTemporalHistory();}
     },
     closeView(){
       if(!framing){throw new Error("Scene framing is not ready");}
       const c=framing.center,r=framing.radius;
+      controls?.stop();
       camera.transform.position.set(c[0]+r*.08,c[1]+r*.08,c[2]+r*.22);
-      camera.transform.lookAt({x:c[0],y:c[1],z:c[2]});camera.update();controls?.reset();
+      if(controls){controls.lookAt(c[0],c[1],c[2]);}
+      else{camera.transform.lookAt({x:c[0],y:c[1],z:c[2]});}
+      camera.update();
       renderer?.invalidateTemporalHistory();
     }
   });

@@ -2125,6 +2125,14 @@ Kooch当前All Rights Reserved不可直接移植；Quasar/NullGraph/Render-Tech-
 
 ## R08 — DevTools / Profiling：本地机制复用与工具参考
 
+2026-10-28 资格补全Q3：**Local integration / direct reuse**，固定本地基线`2abd58f8`，沿本仓库现有许可，无第三方代码、算法port或新依赖。既有完整Dungeon/Bistro/hello-hdr、`launchChrome`、`createDevToolsHost`→`sustained.mjs`的真实场景/相机/效果组合/Capture/有界retention/原资源账本与截图；HDR沿原`Renderer::recoverAfterDeviceLoss`重建单Product及新port，不移植/简化恢复算法。Bistro相机glue改用原`FirstPersonControls::stop/lookAt`，不再reset回旧位置；Dungeon完成观测沿原`onFrameFinished`→原queue fence，不用同步render前后frame_count差漏掉SCGI异步submit，startup clock收齐后移除listener。正式Shader/GPU生产算法、ring/Store/FrameKey/submit ownership均保留。截图/metadata、持续时长、设备和恢复覆盖只按执行计划Q3授予，不提升AAA画质、长期热稳态、跨设备或净性能claim；Q2原生保存阻塞仍未验证。
+
+Q3实景释放失败返工仍为**Local lifecycle integration**：原`ScgiQueryScene::releaseAfter`已经具备consumer/feedback fence与NativeMaterial/Texture/Product lease释放语义；只将该真实完成promise经`ScgiQueryScenePublication/ScgiRenderer.releaseWorld`接回`Renderer.releasePackedScene`原withdrawal completion。保留失败quarantine、abort/retry和其他world publication，不改query/渲染算法、不加submit、无新外部算法adoption；失败与受影响复跑按执行计划Q3记录。
+
+Q3回归返工：`PcMaterialTextures::materialTextureLeaves`直接复用原`compileCanonicalMaterial().appearance.samples`，使原准备/`TextureResidency::stage`两个consumer取得同一真实活跃图叶子；不再读取仅描述Standard槽位的legacy samples，不新增资源owner或图算法。SCGI fixture按现有`data-rgb`语义和`GpuVsmProjectionAbi`完整常量范围/控制偏移接回原oracle，不降低断言、不改Shader或算法profile。属于本地接线/旧测试合同修复，不声明外部来源adoption。
+
+Q3 HDR恢复时序返工：原`FinalPixelLightingPublication`在device loss释放allocation后，晚到fence callback可能复活state并重复释放账本；原owner内对destroyed终态停止成功/失败callback，不改ResourceAccounting严格性、不加新生命周期框架。沿现有device.lost/fence，不新增GPU工作；独立CPU时序及真实HDR恢复复跑范围见执行计划。
+
 2026-10-28 资格补全Q2：**Local integration / direct reuse**，固定本地基线`32b91e51`，沿本仓库现有许可，无第三方代码/依赖或算法port。原`DevToolsRuntime::exportJsonChunks`预算预检/FrameStore快照→`devtools-ui/ExportDownload::streamExport`→浏览器原生`FileSystemWritableFileStream`顺序write/close/abort；`DevToolsPanel`只记录单次attempt与累计query+DOM wall，不增history/GPU工作。既有`launchChrome`、完整Dungeon公共host→`export-cost.mjs`，实际OPFS/Blob同artifact核对；原`validateCaptureDocument/compareCaptures/exportCaptureTraces`直接页内调用与UI文件导入分列。保留完整校验、drop、错误及资源释放，不引入trusted旁路/第二采集链。OPFS不等于Windows Save picker，原生人工交互、OS失败与总内存峰值的实际状态只按执行计划Q2记录；CDP采样不升级为净开销或正式性能资格。
 
 2026-10-28 资格补全Q1：**Local integration / direct reuse**，固定本地基线`0c0cff17`，沿本仓库现有许可，无新增第三方代码、依赖或算法adoption。`scene-package.mjs::scenePackageFiles/publishScenePackage`完整hash/receipt/payload闭包→Dungeon组合资产原子恢复；`tools/gpu-oracle/browser.mjs::launchChrome`、既有demo draw的有界CPU/interval采样和公共host→`validation/labs/devtools-integration/cost.mjs`交错窗口→原样本/条件筛查/配对差值。nearest-rank与四模式固定交错表是本地统计glue，不声称移植benchmark框架。保留原容量拒绝、partial/drop、释放与source fingerprint；不改正式GPU算法、timestamp/ring/submit或Runtime ownership，不补造Off GPU时间/物理VRAM/硬件counter。单机数据及跨设备/热稳定/画质未覆盖项只按执行计划Q1–Q4记录，不提升正式性能资格。

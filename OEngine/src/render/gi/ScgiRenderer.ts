@@ -543,6 +543,13 @@ export class ScgiRenderer {
     }
   }
 
+  async releaseWorld(world: GpuRenderWorldRuntime, completion: Promise<void>): Promise<void> {
+    if (this.scenes.current?.runtime === world) {
+      this.retireEstimator();
+    }
+    await this.scenes.releaseWorld(world, completion);
+  }
+
   retire(fence = this.lastFence): void {
     if (this.stopped) {
       return;

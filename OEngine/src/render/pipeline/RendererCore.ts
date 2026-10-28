@@ -2297,22 +2297,25 @@ export class Renderer {
     }
   }
 
+  private readonly _sceneQueryReleases = new WeakMap<Scene, Promise<void>>();
+
   /** Releases one Packed Scene and all Geometry residency owned by its upload. */
   async releasePackedScene(scene: Scene): Promise<void> {
     if (this._destroyed) {
       return;
     }
+    this.cancelScgiPreparation();
     this._sceneRefinement.get(scene)?.cancel();
     this._sceneRefinement.delete(scene);
     const product = this._virtualProductScenes.get(scene);
     const runtime = this._graphics.render_world.runtime(scene);
     if (runtime === null) {
-      if (product === undefined) {
+      if (product === undefined && !this._sceneQueryReleases.has(scene)) {
         return;
       }
       // A prior submitted withdrawal may have a rejected fence. Retain owner
       // registration until a retry proves completion; do not submit empty work.
-      await this.device.queue.onSubmittedWorkDone();
+      await Promise.all([this.device.queue.onSubmittedWorkDone(), this._sceneQueryReleases.get(scene)]);
       this.completeSceneProductRelease(scene, product);
       return;
     }
@@ -2334,11 +2337,18 @@ export class Renderer {
       if (product?.releaseWithScene) {
         product.streamingRuntime?.destroy();
       }
+      // Query publications borrow native materials and Product pages beyond a
+      // render frame. Their own consumer/feedback fences must settle before the
+      // scene's texture and geometry ownership can be considered released.
+      const queryRelease = this._scgi?.releaseWorld(runtime, command.gpuDone);
+      if (queryRelease) {
+        this._sceneQueryReleases.set(scene, queryRelease);
+      }
       // The release promise is the lifecycle boundary at which retired GPU
       // residency may be reused by a replacement scene. Waiting for queue
       // completion prevents immutable texture segments from becoming stranded
       // or being reused while an earlier frame still references them.
-      await command.gpuDone;
+      await Promise.all([command.gpuDone, queryRelease]);
       this.completeSceneProductRelease(scene, product);
     } catch (error) {
       command.abort(error);
@@ -2351,6 +2361,7 @@ export class Renderer {
     scene: Scene,
     product: ReturnType<Renderer["_virtualProductScenes"]["get"]>
   ): void {
+    this._sceneQueryReleases.delete(scene);
     if (product?.releaseWithScene) {
       product.streamingRuntime?.destroy();
       if (product.multiRuntime !== undefined) product.multiRuntime.destroy();

@@ -20,6 +20,7 @@ import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
 import { ShadeTransparencyMode } from "../../.test-dist/material/enums.js";
 import { sourceFixture, fixtureTexture, evaluationImageKernels } from "./texture-fixture.mjs";
 import { nativeSurfaceBindingGroups } from "../../.test-dist/shaders/native_surface.js";
+import { VSM_CONTROL_WORD, VSM_PROJECTION_CONSTANT_BYTES } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
 
 /** Exact public Renderer/config/upload/render entry. No alternate GI producer. */
 export async function runScgiProductionGpuOracle(options = {}) {
@@ -84,7 +85,7 @@ export async function runScgiProductionGpuOracle(options = {}) {
   device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
   let scene = new Scene();
   const materials = Array.from({ length: 4 }, () => new StandardShadeMaterial());
-  const tiled = await sourceFixture();
+  const tiled = await sourceFixture("data-rgb");
   materials[0].texture_occlusion = ShadeTexture.fromImageSource(tiled.source);
   materials[0].transparency_mode = ShadeTransparencyMode.AlphaTested;
   materials[1].clearcoat_factor = 0.5;
@@ -470,12 +471,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     });
     const sourceConstants = sourceFrame.lightingEntries.find((entry) => entry.binding === 8).resource;
     const constantRead = device.createBuffer({
-      size: 256,
+      size: VSM_PROJECTION_CONSTANT_BYTES,
       usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
     });
     const inspect = device.createCommandEncoder();
     inspect.copyBufferToBuffer(originalDirectory.buffer, 0, descriptorRead, 0, descriptorRead.size);
-    inspect.copyBufferToBuffer(sourceConstants.buffer, sourceConstants.offset ?? 0, constantRead, 0, 256);
+    inspect.copyBufferToBuffer(sourceConstants.buffer, sourceConstants.offset ?? 0, constantRead, 0, VSM_PROJECTION_CONSTANT_BYTES);
     device.queue.submit([inspect.finish()]);
     await descriptorRead.mapAsync(GPUMapMode.READ);
     const coarseDescriptors = new Uint32Array(descriptorRead.getMappedRange()).slice();
@@ -492,7 +493,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     assert.ok(coarsePages > 0, "Actual VSM publication must contain ready coarse pages");
     const modifiedConstants = device.createBuffer({
-      size: 256,
+      size: VSM_PROJECTION_CONSTANT_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     const exposureBuffer = device.createBuffer({
@@ -587,8 +588,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             0,
             coarseDescriptors.byteLength,
           );
-          samplingWords[46] = sampleCase.mode;
-          command.writeBuffer(modifiedConstants, 0, samplingWords.buffer, 0, 256);
+          samplingWords[VSM_CONTROL_WORD + 2] = sampleCase.mode;
+          command.writeBuffer(modifiedConstants, 0, samplingWords.buffer, 0, VSM_PROJECTION_CONSTANT_BYTES);
         }
         const entries = sourceFrame.lightingEntries.map((entry) =>
           entry.binding === 8 && sampleCase.mode !== null
@@ -926,6 +927,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     scene = alternate;
     await tick();
     assert.ok(renderer._scgi !== null);
+    await renderer.releaseScene(alternate);
+    assert.equal(renderer.graphics.render_world.runtime(alternate), null);
+    assert.equal(renderer._scgi.cost.queryBytes, 0, "scene release joins query publication leases");
+    assert.equal(renderer._sceneQueryReleases.has(alternate), false);
     assert.deepEqual(errors, []);
     return {
       frames: renderer.frame_count,
@@ -946,6 +951,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       hdrMaterial: true,
       rigidMutation: true,
       pendingResize: true,
+      queryLeaseRelease: true,
       errors,
     };
   } finally {

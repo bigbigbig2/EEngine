@@ -101,6 +101,7 @@ const callbacks: Array<{
   temporal?: ReturnType<Renderer["temporalHistoryEvidence"]>;
 }> = [];
 let resumeFrame: (() => void) | undefined;
+let observeFrameCompletion: (() => void) | undefined;
 let lastSubmittedAt: number | null = null;
 let renderer: Renderer | undefined;
 let devtoolsHost: ReturnType<typeof createDevToolsHost> | null = null;
@@ -847,6 +848,36 @@ async function start(): Promise<void> {
     camera.update();
     renderer.invalidateTemporalHistory();
   }
+  const completionOwner = renderer;
+  observeFrameCompletion = () => {
+    if (closing || completionPending || (firstUsefulMs !== null && fullQualityMs !== null)) return;
+    completionPending = true;
+    void completionOwner.device.queue.onSubmittedWorkDone().then(() => {
+      if (closing || renderer !== completionOwner) return;
+      if (firstUsefulMs === null) {
+        firstUsefulMs = performance.now() - started;
+        setPhase("First completed frame / refining");
+      }
+      const evidence = completionOwner.graphics.texture_residency_if_created?.evidence();
+      if (
+        evidence &&
+        (evidence.virtual?.sources
+          ? evidence.virtual.complete && !evidence.virtual.limited
+          : evidence.pendingTextureCount === 0) &&
+        !evidence.pendingTextureCount
+      ) {
+        fullQualityMs = performance.now() - started;
+        fullFrame = completionOwner.frame_count;
+        setPhase("Current-view texture demand ready / geometry and shadows refining");
+        if (observeFrameCompletion) completionOwner.onFrameFinished.remove(observeFrameCompletion);
+        observeFrameCompletion = undefined;
+      }
+      completionPending = false;
+    }).catch(fail);
+  };
+  // SCGI can submit after render() returns. Observe the real submit signal,
+  // rather than assuming a synchronous frame_count delta proves all submissions.
+  renderer.onFrameFinished.add(observeFrameCompletion);
   const draw = (now: number, submittedFrameDelta: number, source: "raf" | "ready"): boolean => {
     if (closing || !renderer) return false;
     try {
@@ -882,32 +913,6 @@ async function start(): Promise<void> {
         }
       } else {
         lastSubmittedAt = null;
-      }
-      if (submitted && !completionPending && (firstUsefulMs === null || fullQualityMs === null)) {
-        completionPending = true;
-        void renderer.device.queue
-          .onSubmittedWorkDone()
-          .then(() => {
-            if (closing) return;
-            if (firstUsefulMs === null) {
-              firstUsefulMs = performance.now() - started;
-              setPhase("First completed frame / refining");
-            }
-            const evidence = renderer!.graphics.texture_residency_if_created?.evidence();
-            if (
-              evidence &&
-              (evidence.virtual?.sources
-                ? evidence.virtual.complete && !evidence.virtual.limited
-                : evidence.pendingTextureCount === 0) &&
-              !evidence.pendingTextureCount
-            ) {
-              fullQualityMs = performance.now() - started;
-              fullFrame = renderer!.frame_count;
-              setPhase("Current-view texture demand ready / geometry and shadows refining");
-            }
-            completionPending = false;
-          })
-          .catch(fail);
       }
       if (renderer.deviceLost) throw new Error("WebGPU device lost");
       return submitted;
@@ -1025,6 +1030,8 @@ async function release(): Promise<void> {
   element("exposure-diagnostic").textContent = "Renderer released; previous exposure sample is stale";
   if (resumeFrame) renderer?.onFrameAvailable.remove(resumeFrame);
   resumeFrame = undefined;
+  if (observeFrameCompletion) renderer?.onFrameFinished.remove(observeFrameCompletion);
+  observeFrameCompletion = undefined;
   diagnosticControlsDisabled(true);
   cancelAnimationFrame(frameId);
   clearInterval(refreshId);

@@ -1,5 +1,6 @@
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import type { ScgiQueryScene } from "./ScgiQueryScene.js";
+import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 
 /** One query-scene publication point. Missing fine pages leave active intact;
  * a complete replacement is visible only in its build command until submit.
@@ -8,6 +9,7 @@ export class ScgiQueryScenePublication {
   private active: ScgiQueryScene | null = null;
   private candidate: { scene: ScgiQueryScene; command: ShadeGPUCommandContext } | null = null;
   private retiring = 0;
+  private readonly retirements = new Map<ScgiQueryScene, Promise<void>>();
   private failure: unknown;
   private poisoned = false;
   private closed = false;
@@ -32,8 +34,7 @@ export class ScgiQueryScenePublication {
   }
 
   stage(scene: ScgiQueryScene, command: ShadeGPUCommandContext): void {
-    if (this.closed || this.poisoned || this.candidate !== null ||
-        !scene.prepared || command.closed) {
+    if (this.closed || this.poisoned || this.candidate !== null || !scene.prepared || command.closed) {
       throw new Error("Query scene publication requires one complete unused candidate");
     }
     scene.encode(command);
@@ -62,7 +63,7 @@ export class ScgiQueryScenePublication {
         this.poisoned = true;
         this.failure = error;
         this.candidate = null;
-      },
+      }
     });
   }
 
@@ -80,14 +81,39 @@ export class ScgiQueryScenePublication {
     }
   }
 
+  /** Withdraw only this world's borrowed material/geometry leases and join all
+   * of its earlier query generations before the scene owner releases residency. */
+  async releaseWorld(world: GpuRenderWorldRuntime, completion: Promise<void>): Promise<void> {
+    if (this.candidate?.scene.runtime === world) {
+      throw new Error("Abort or submit the query candidate before releasing its world");
+    }
+    if (this.active?.runtime === world) {
+      const previous = this.active;
+      this.active = null;
+      this.retireScene(previous, completion);
+    }
+    await Promise.all(
+      [...this.retirements].filter(([scene]) => scene.runtime === world).map(([, pending]) => pending)
+    );
+    if (this.poisoned) {
+      throw this.failure;
+    }
+  }
+
   private retireScene(scene: ScgiQueryScene, completion: Promise<void>): void {
     this.retiring++;
-    void scene.releaseAfter(completion).then(() => {
-      this.retiring--;
-    }, (error) => {
-      // Failed leases remain quarantined and keep their retiring accounting.
-      this.poisoned = true;
-      this.failure = error;
-    });
+    const pending = scene.releaseAfter(completion);
+    this.retirements.set(scene, pending);
+    void pending.then(
+      () => {
+        this.retiring--;
+        this.retirements.delete(scene);
+      },
+      (error) => {
+        // Failed leases remain quarantined and keep their retiring accounting.
+        this.poisoned = true;
+        this.failure = error;
+      }
+    );
   }
 }

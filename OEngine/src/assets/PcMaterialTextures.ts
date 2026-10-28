@@ -46,7 +46,9 @@ export function materialTextureSemantic(property: Property): Exclude<ImageTextur
 /** All live graph leaves, including user-authored graphs. Constant-dead maps do
  * not consume layers. This is publication-time CPU work, never a frame scan. */
 export function materialTextureLeaves(material: StandardShadeMaterial): readonly ShadeTexture[] {
-  return [...new Set(compileCanonicalMaterial(material).samples.map((sample) => sample.texture))];
+  return [
+    ...new Set(compileCanonicalMaterial(material).appearance.samples.map((sample) => sample.binding.texture))
+  ];
 }
 
 /** Cold producer. It commits CPU material replacements only when the complete
