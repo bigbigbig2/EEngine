@@ -1,5 +1,6 @@
 import { readDevToolsFrames, prepareRendererProfile } from "../../../OEngine/src/devtools/index.ts";
 import { OrbitControls, PerspectiveCamera, Renderer, Scene, RenderDebugView } from "../../../OEngine/src/index.ts";
+import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { getRenderDebugViewStatus } from "../../../OEngine/src/debug/RenderDebugView.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { loadCookedScene } from "../../lib/cooked-scene";
@@ -197,6 +198,7 @@ async function start(): Promise<void> {
   renderer.temporal_jitter_enabled = false;
   renderer.bloom_enabled = false;
   renderer.devtools.setMode("off");
+  void mountDemoDevTools(renderer);
   resize();
   applySettings();
   loading = loadCookedScene(renderer, scene, new URL("/integrated/dungeon-warkarma-texture-compression/assets/cooked/", location.href).href,

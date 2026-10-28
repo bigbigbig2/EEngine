@@ -1,0 +1,1600 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EEngine / Next DevTools UI & Interaction Prototype (Light Glass)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+  <style>
+    /* ==========================================================================
+       1. 主题变量系统 (默认: 浅色半透明高级毛玻璃 Light Frosted Glass)
+       ========================================================================== */
+    :root, [data-theme="light"] {
+      --bg-base: #eef2f6;
+      --bg-glass-panel: rgba(255, 255, 255, 0.75);
+      --bg-surface: rgba(255, 255, 255, 0.85);
+      --bg-card: rgba(255, 255, 255, 0.92);
+      --bg-elevated: #ffffff;
+      --bg-canvas-inner: #f8fafc;
+      --bg-hover: rgba(0, 0, 0, 0.04);
+      --bg-active: rgba(0, 0, 0, 0.08);
+
+      --border-glass: rgba(255, 255, 255, 0.9);
+      --border-subtle: rgba(15, 23, 42, 0.08);
+      --border-medium: rgba(15, 23, 42, 0.14);
+      --border-focus: #059669;
+
+      --text-main: #0f172a;
+      --text-muted: #475569;
+      --text-subtle: #94a3b8;
+
+      /* 渲染管线语义色彩 (高纯度专色，兼顾浅色背景可读性) */
+      --color-primary: #059669;        /* 雅致翡翠绿 */
+      --color-primary-bg: rgba(5, 150, 105, 0.12);
+      --color-primary-glow: rgba(5, 150, 105, 0.25);
+      
+      --color-geometry: #2563eb;       /* 皇家克莱因蓝 */
+      --color-visibility: #0891b2;     /* 宝石天蓝 */
+      --color-surface: #ea580c;        /* 暖琥珀橙 */
+      --color-shadow: #9333ea;         /* 流光紫 */
+      --color-post: #16a34a;           /* 薄荷翠绿 */
+      --color-danger: #e11d48;         /* 玫瑰洋红 (Spike) */
+      --color-warning: #d97706;        /* 金黄 */
+
+      --shadow-panel: 0 24px 60px -12px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.85);
+      --shadow-card: 0 4px 16px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(15, 23, 42, 0.03);
+      --shadow-inset: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+
+      --scrollbar-thumb: rgba(15, 23, 42, 0.15);
+      --scrollbar-thumb-hover: rgba(15, 23, 42, 0.35);
+
+      --timeline-grid: rgba(15, 23, 42, 0.05);
+      --timeline-ruler: #64748b;
+    }
+
+    /* 兼容暗黑模式 (用于一键对比切换) */
+    [data-theme="dark"] {
+      --bg-base: #0b0d11;
+      --bg-glass-panel: rgba(18, 21, 27, 0.82);
+      --bg-surface: rgba(24, 29, 38, 0.7);
+      --bg-card: rgba(24, 29, 38, 0.9);
+      --bg-elevated: #1f2530;
+      --bg-canvas-inner: #0d1015;
+      --bg-hover: rgba(255, 255, 255, 0.06);
+      --bg-active: rgba(255, 255, 255, 0.1);
+
+      --border-glass: rgba(255, 255, 255, 0.12);
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-medium: rgba(255, 255, 255, 0.16);
+      --border-focus: #00f2c3;
+
+      --text-main: #f1f5f9;
+      --text-muted: #94a3b8;
+      --text-subtle: #64748b;
+
+      --color-primary: #00f2c3;
+      --color-primary-bg: rgba(0, 242, 195, 0.15);
+      --color-primary-glow: rgba(0, 242, 195, 0.35);
+      
+      --color-geometry: #38bdf8;
+      --color-visibility: #06b6d4;
+      --color-surface: #fb923c;
+      --color-shadow: #c084fc;
+      --color-post: #4ade80;
+      --color-danger: #f43f5e;
+      --color-warning: #eab308;
+
+      --shadow-panel: 0 24px 60px -12px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.1);
+      --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.25);
+      --shadow-inset: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+
+      --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+      --scrollbar-thumb-hover: rgba(255, 255, 255, 0.35);
+
+      --timeline-grid: rgba(255, 255, 255, 0.06);
+      --timeline-ruler: #94a3b8;
+    }
+
+    /* ==========================================================================
+       2. 全局通用与滚动条样式深度优化
+       ========================================================================== */
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+
+    /* 现代极窄半透明圆角药丸滚动条 */
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: var(--scrollbar-thumb) transparent;
+    }
+
+    *::-webkit-scrollbar {
+      width: 5px;
+      height: 5px;
+    }
+
+    *::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    *::-webkit-scrollbar-thumb {
+      background: var(--scrollbar-thumb);
+      border-radius: 9999px;
+      transition: background 0.2s ease;
+    }
+
+    *::-webkit-scrollbar-thumb:hover {
+      background: var(--scrollbar-thumb-hover);
+    }
+
+    body {
+      background-color: var(--bg-base);
+      color: var(--text-main);
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      transition: background-color 0.3s ease, color 0.3s ease;
+    }
+
+    /* 场景模拟视口底衬 */
+    #simulated-viewport {
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      background: radial-gradient(circle at 50% 35%, #dbeafe 0%, #cbd5e1 55%, #94a3b8 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.4s ease;
+    }
+
+    [data-theme="dark"] #simulated-viewport {
+      background: radial-gradient(circle at 50% 35%, #1e293b 0%, #0f172a 55%, #020617 100%);
+    }
+
+    .viewport-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      opacity: 0.45;
+    }
+
+    .viewport-overlay-hint {
+      position: absolute;
+      top: 24px;
+      left: 24px;
+      font-family: "JetBrains Mono", Consolas, monospace;
+      font-size: 12px;
+      color: var(--text-muted);
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: rgba(255, 255, 255, 0.65);
+      backdrop-filter: blur(16px);
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.8);
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+    }
+    [data-theme="dark"] .viewport-overlay-hint {
+      background: rgba(18, 21, 27, 0.65);
+      border-color: rgba(255, 255, 255, 0.1);
+    }
+    .viewport-overlay-hint span {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--color-primary);
+      box-shadow: 0 0 10px var(--color-primary);
+      animation: pulse-dot 2s infinite ease-in-out;
+    }
+
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 0.95; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.85); }
+    }
+
+    /* ==========================================================================
+       3. 主 DevTools 悬浮工作台 (Frosted Glass Panel)
+       ========================================================================== */
+    #devtools-container {
+      position: absolute;
+      bottom: 20px;
+      right: 20px;
+      width: min(1220px, calc(100vw - 40px));
+      height: min(790px, calc(100vh - 40px));
+      background: var(--bg-glass-panel);
+      backdrop-filter: blur(28px) saturate(190%);
+      -webkit-backdrop-filter: blur(28px) saturate(190%);
+      border: 1px solid var(--border-glass);
+      border-radius: 16px;
+      box-shadow: var(--shadow-panel);
+      display: flex;
+      flex-direction: column;
+      z-index: 100;
+      transition: height 0.3s cubic-bezier(0.16, 1, 0.3, 1), transform 0.25s ease, opacity 0.25s ease;
+      overflow: hidden;
+    }
+
+    #devtools-container.minimized {
+      height: 52px;
+    }
+
+    /* 顶部拖动与状态总控栏 (Top Header) */
+    .devtools-header {
+      height: 52px;
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+      background: rgba(255, 255, 255, 0.4);
+      flex-shrink: 0;
+      backdrop-filter: blur(10px);
+    }
+    [data-theme="dark"] .devtools-header {
+      background: rgba(24, 29, 38, 0.4);
+    }
+
+    .brand-section {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .brand-logo {
+      font-weight: 700;
+      letter-spacing: -0.4px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 14.5px;
+    }
+    .brand-logo span.accent {
+      color: var(--color-primary);
+    }
+    .brand-logo span.tag {
+      font-family: "JetBrains Mono", Consolas, monospace;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--color-primary-bg);
+      color: var(--color-primary);
+      border: 1px solid rgba(5, 150, 105, 0.25);
+      letter-spacing: 0.3px;
+    }
+
+    /* 模式切换 (Off / Live) */
+    .mode-switch-group {
+      display: flex;
+      background: rgba(15, 23, 42, 0.05);
+      padding: 2px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+    }
+    [data-theme="dark"] .mode-switch-group {
+      background: rgba(0, 0, 0, 0.3);
+    }
+    .mode-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      padding: 4px 13px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.15s ease;
+    }
+    .mode-btn:hover {
+      color: var(--text-main);
+    }
+    .mode-btn.active {
+      background: var(--bg-elevated);
+      color: var(--text-main);
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+      font-weight: 600;
+    }
+    .mode-btn.active.live {
+      color: var(--color-primary);
+    }
+    .live-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      box-shadow: 0 0 6px currentColor;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-action {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-main);
+      padding: 6px 13px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      box-shadow: var(--shadow-card);
+      transition: all 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .btn-action:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-medium);
+      transform: translateY(-1px);
+    }
+    .btn-action.primary {
+      background: var(--color-primary);
+      border-color: var(--color-primary);
+      color: #ffffff;
+      box-shadow: 0 4px 14px var(--color-primary-glow);
+    }
+    .btn-action.primary:hover {
+      filter: brightness(1.08);
+      transform: translateY(-1px);
+    }
+
+    .btn-icon {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: all 0.15s ease;
+    }
+    .btn-icon:hover {
+      background: var(--bg-hover);
+      color: var(--text-main);
+    }
+
+    /* ==========================================================================
+       4. 宏观帧直方图 Scrubber (Tracy-style Frame Graph)
+       ========================================================================== */
+    .macro-frame-strip {
+      height: 84px;
+      background: rgba(255, 255, 255, 0.3);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+    [data-theme="dark"] .macro-frame-strip {
+      background: rgba(14, 17, 22, 0.7);
+    }
+
+    .strip-meta {
+      height: 24px;
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-family: "JetBrains Mono", Consolas, monospace;
+      color: var(--text-subtle);
+      border-bottom: 1px dashed rgba(15, 23, 42, 0.06);
+      flex-shrink: 0;
+    }
+    [data-theme="dark"] .strip-meta {
+      border-bottom-color: rgba(255, 255, 255, 0.05);
+    }
+    .strip-meta .legend {
+      display: flex;
+      gap: 14px;
+    }
+    .strip-meta .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .legend-color {
+      width: 8px;
+      height: 4px;
+      border-radius: 2px;
+    }
+
+    .strip-canvas-wrapper {
+      height: 60px;
+      position: relative;
+      cursor: crosshair;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    #frame-histogram-canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    /* ==========================================================================
+       5. 主内容区（左右两栏自适应布局）
+       ========================================================================== */
+    .devtools-body {
+      flex: 1;
+      display: flex;
+      overflow: hidden;
+      min-height: 0;
+    }
+
+    /* 左侧控制与检查侧栏 (Left Rail) */
+    .devtools-sidebar {
+      width: 330px;
+      background: rgba(255, 255, 255, 0.45);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      flex-shrink: 0;
+    }
+    [data-theme="dark"] .devtools-sidebar {
+      background: rgba(16, 19, 25, 0.5);
+    }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-subtle);
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      padding: 14px 18px 8px;
+    }
+
+    /* 关键指标看板卡片 (Stat Cards) */
+    .quick-stats-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      padding: 0 18px 12px;
+    }
+    .stat-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      box-shadow: var(--shadow-card);
+      box-shadow: var(--shadow-inset);
+    }
+    .stat-card .lbl {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+    .stat-card .val {
+      font-family: "JetBrains Mono", Consolas, monospace;
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--text-main);
+    }
+    .stat-card .val.highlight {
+      color: var(--color-primary);
+    }
+    .stat-card .hint {
+      font-size: 10px;
+      color: var(--text-subtle);
+    }
+
+    /* 状态切换胶囊组 (Interactive Segmented Pills) */
+    .control-pills-list {
+      padding: 0 18px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .control-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+    }
+    .control-label {
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 500;
+    }
+    .pill-switch {
+      display: flex;
+      width: 92px;
+      height: 26px;
+      background: rgba(15, 23, 42, 0.06);
+      border: 1px solid var(--border-subtle);
+      border-radius: 9999px;
+      padding: 2px;
+      cursor: pointer;
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.05);
+      flex-shrink: 0;
+    }
+    [data-theme="dark"] .pill-switch {
+      background: rgba(0, 0, 0, 0.4);
+    }
+    .pill-opt {
+      flex: 1;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 2px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      border-radius: 9999px;
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+      white-space: nowrap;
+    }
+    .pill-opt.active {
+      background: var(--color-primary);
+      color: #ffffff;
+      box-shadow: 0 2px 8px var(--color-primary-glow);
+    }
+    .pill-opt.active.off-state {
+      background: var(--bg-hover);
+      color: var(--text-muted);
+      box-shadow: none;
+    }
+
+    /* 数据源证据表格 (Evidence Table) */
+    .evidence-table-container {
+      padding: 0 18px 16px;
+    }
+    .data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11px;
+      font-family: "JetBrains Mono", Consolas, monospace;
+    }
+    .data-table th {
+      text-align: left;
+      padding: 6px 8px;
+      color: var(--text-subtle);
+      font-weight: 500;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .data-table td {
+      padding: 6px 8px;
+      color: var(--text-muted);
+      border-bottom: 1px solid rgba(15, 23, 42, 0.03);
+    }
+    [data-theme="dark"] .data-table td {
+      border-bottom-color: rgba(255, 255, 255, 0.03);
+    }
+    .data-table td.val-col {
+      text-align: right;
+      color: var(--text-main);
+      font-weight: 600;
+    }
+    .status-badge-ok {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--color-primary);
+      font-weight: 600;
+    }
+
+    /* ==========================================================================
+       6. 右侧主工作区 (Main Workspace)
+       ========================================================================== */
+    .devtools-main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      background: rgba(255, 255, 255, 0.25);
+    }
+    [data-theme="dark"] .devtools-main {
+      background: rgba(18, 21, 27, 0.4);
+    }
+
+    /* 标签导航栏 (Tabs) */
+    .tabs-nav-bar {
+      height: 42px;
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: rgba(255, 255, 255, 0.3);
+      flex-shrink: 0;
+    }
+    [data-theme="dark"] .tabs-nav-bar {
+      background: rgba(24, 29, 38, 0.2);
+    }
+    .tab-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      padding: 8px 14px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      border-radius: 8px;
+      position: relative;
+      transition: all 0.15s ease;
+    }
+    .tab-btn:hover {
+      color: var(--text-main);
+      background: var(--bg-hover);
+    }
+    .tab-btn.active {
+      color: var(--color-primary);
+      font-weight: 600;
+      background: var(--color-primary-bg);
+    }
+    .tab-btn.active::after {
+      content: "";
+      position: absolute;
+      bottom: -7px;
+      left: 14px;
+      right: 14px;
+      height: 2px;
+      background: var(--color-primary);
+      border-radius: 2px;
+    }
+
+    /* 时间线交互容器 */
+    .timeline-view-container {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      padding: 16px 18px;
+      gap: 16px;
+      min-height: 0;
+    }
+
+    .timeline-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      position: relative;
+      box-shadow: var(--shadow-card);
+      box-shadow: var(--shadow-inset);
+      flex-shrink: 0;
+    }
+
+    .timeline-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .timeline-title {
+      font-size: 13px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .timeline-legend {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .legend-chip {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .chip-sq {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+    }
+
+    .canvas-timeline-viewport {
+      height: 140px;
+      background: var(--bg-canvas-inner);
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      position: relative;
+      overflow: hidden;
+      cursor: grab;
+      box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.03);
+    }
+    .canvas-timeline-viewport:active {
+      cursor: grabbing;
+    }
+    #interactive-flame-canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .timeline-instructions {
+      position: absolute;
+      bottom: 8px;
+      right: 12px;
+      font-size: 10px;
+      color: var(--text-subtle);
+      font-family: "JetBrains Mono", monospace;
+      background: rgba(255, 255, 255, 0.85);
+      padding: 3px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--border-subtle);
+      pointer-events: none;
+      backdrop-filter: blur(8px);
+    }
+    [data-theme="dark"] .timeline-instructions {
+      background: rgba(18, 21, 27, 0.85);
+    }
+
+    /* 耗时排行榜带微进度条 (Ranking Bars) */
+    .ranking-card {
+      flex: 1;
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow-y: auto;
+      box-shadow: var(--shadow-card);
+      box-shadow: var(--shadow-inset);
+      min-height: 0;
+    }
+    .ranking-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--text-subtle);
+      letter-spacing: 0.5px;
+    }
+    .ranking-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .ranking-item {
+      display: flex;
+      align-items: center;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: var(--bg-hover);
+      border: 1px solid transparent;
+      gap: 12px;
+      cursor: pointer;
+      position: relative;
+      overflow: hidden;
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .ranking-item:hover {
+      background: rgba(0, 0, 0, 0.05);
+      border-color: var(--border-medium);
+      transform: translateX(3px);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+    }
+    [data-theme="dark"] .ranking-item:hover {
+      background: rgba(255, 255, 255, 0.06);
+    }
+    .ranking-bar-bg {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      opacity: 0.12;
+      pointer-events: none;
+      transition: width 0.3s ease;
+    }
+    .ranking-order {
+      font-family: "JetBrains Mono", Consolas, monospace;
+      font-size: 11px;
+      color: var(--text-subtle);
+      width: 18px;
+      font-weight: 600;
+    }
+    .ranking-name {
+      flex: 1;
+      font-family: "JetBrains Mono", Consolas, monospace;
+      font-size: 12px;
+      color: var(--text-main);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      z-index: 1;
+      font-weight: 500;
+    }
+    .ranking-duration {
+      font-family: "JetBrains Mono", Consolas, monospace;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-main);
+      z-index: 1;
+    }
+    .ranking-percent {
+      font-size: 11px;
+      color: var(--text-muted);
+      width: 48px;
+      text-align: right;
+      z-index: 1;
+    }
+
+    /* 悬浮提示框 (Tooltip) */
+    #timeline-tooltip {
+      position: fixed;
+      z-index: 1000;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-medium);
+      padding: 10px 14px;
+      border-radius: 8px;
+      box-shadow: 0 12px 30px rgba(15, 23, 42, 0.18);
+      pointer-events: none;
+      font-size: 11px;
+      display: none;
+      flex-direction: column;
+      gap: 5px;
+      backdrop-filter: blur(12px);
+    }
+    #timeline-tooltip .tt-title {
+      font-weight: 700;
+      color: var(--text-main);
+      font-family: "JetBrains Mono", monospace;
+    }
+    #timeline-tooltip .tt-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      color: var(--text-muted);
+    }
+    #timeline-tooltip .tt-val {
+      font-family: "JetBrains Mono", monospace;
+      font-weight: 700;
+      color: var(--color-primary);
+    }
+
+    /* 底栏自省状态行 (Footer) */
+    .devtools-footer {
+      height: 30px;
+      background: rgba(255, 255, 255, 0.4);
+      border-top: 1px solid var(--border-subtle);
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-family: "JetBrains Mono", Consolas, monospace;
+      color: var(--text-subtle);
+      flex-shrink: 0;
+    }
+    [data-theme="dark"] .devtools-footer {
+      background: rgba(14, 17, 22, 0.8);
+    }
+    .footer-left {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+    .footer-status-pill {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* 悬浮唤出 HUD 药丸 */
+    #hud-trigger-btn {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--color-primary);
+      color: var(--color-primary);
+      padding: 11px 20px;
+      border-radius: 9999px;
+      box-shadow: 0 8px 30px rgba(5, 150, 105, 0.25);
+      cursor: pointer;
+      font-weight: 600;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      z-index: 90;
+      transition: all 0.2s ease;
+    }
+    #hud-trigger-btn:hover {
+      background: var(--color-primary);
+      color: #ffffff;
+      transform: translateY(-2px);
+    }
+  </style>
+</head>
+<body>
+
+  <!-- 模拟背景渲染视口 (Light Studio 风格漫射环境) -->
+  <div id="simulated-viewport">
+    <canvas id="bg-stars-canvas" class="viewport-canvas"></canvas>
+    <div class="viewport-overlay-hint">
+      <span><div class="badge-dot"></div> EEngine Native WebGPU Studio Viewport (Simulated)</span>
+      <span>Scene: Hello-HDR-GLTF · Resolution: 1920 × 945 · Reverse-Z Depth · Native Shading</span>
+    </div>
+  </div>
+
+  <!-- 独立悬浮收起唤出按钮 -->
+  <button id="hud-trigger-btn">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path></svg>
+    Open EEngine Tools
+  </button>
+
+  <!-- 主 DevTools 悬浮工作台 (Light Glassmorphism) -->
+  <div id="devtools-container">
+    
+    <!-- 顶部标题与模式切换栏 -->
+    <header class="devtools-header" id="panel-header">
+      <div class="brand-section">
+        <div class="brand-logo">
+          <span>EEngine</span>
+          <span class="accent">/</span>
+          <span>Tools</span>
+          <span class="tag">NEXT V4</span>
+        </div>
+        <div class="mode-switch-group">
+          <button class="mode-btn" id="btn-mode-off">Off</button>
+          <button class="mode-btn active live" id="btn-mode-live">
+            <span class="live-dot"></span> Live
+          </button>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button class="btn-action primary" id="btn-capture">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><circle cx="12" cy="12" r="3" fill="currentColor"></circle></svg>
+          Capture 16 Frames
+        </button>
+        <button class="btn-action" id="btn-export">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+          Export JSON
+        </button>
+        
+        <!-- 亮暗模式切换按钮 -->
+        <button class="btn-icon" id="btn-toggle-theme" title="Toggle Light / Dark Theme">
+          <svg id="theme-icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
+        </button>
+
+        <div style="width: 1px; height: 20px; background: var(--border-subtle); margin: 0 4px;"></div>
+        <button class="btn-icon" id="btn-minimize" title="Minimize / Expand">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+        </button>
+        <button class="btn-icon" id="btn-close" title="Close Panel">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- 宏观帧时间直方图 (Tracy-style Scrubber) -->
+    <div class="macro-frame-strip">
+      <div class="strip-meta">
+        <span>FRAME HISTOGRAM · CLICK TO INSPECT ANY ATTEMPT</span>
+        <div class="legend">
+          <div class="legend-item"><div class="legend-color" style="background: var(--color-primary)"></div> &lt; 8.3ms (120FPS+)</div>
+          <div class="legend-item"><div class="legend-color" style="background: var(--color-geometry)"></div> 8~16ms (60FPS+)</div>
+          <div class="legend-item"><div class="legend-color" style="background: var(--color-danger)"></div> &gt; 16.6ms (Spike)</div>
+        </div>
+      </div>
+      <div class="strip-canvas-wrapper" id="strip-wrapper">
+        <canvas id="frame-histogram-canvas"></canvas>
+      </div>
+    </div>
+
+    <!-- 主体区域：左侧控制，右侧可视化 -->
+    <div class="devtools-body">
+      
+      <!-- 左侧：控制开关与证据审查 -->
+      <aside class="devtools-sidebar">
+        
+        <div class="section-title">Current Attempt Stats</div>
+        <div class="quick-stats-grid">
+          <div class="stat-card">
+            <span class="lbl">CPU Encode</span>
+            <span class="val" id="stat-cpu">2.260 ms</span>
+            <span class="hint">Attempt #14898</span>
+          </div>
+          <div class="stat-card">
+            <span class="lbl">GPU Scope Sum</span>
+            <span class="val highlight" id="stat-gpu">1.435 ms</span>
+            <span class="hint">Hardware Timers</span>
+          </div>
+          <div class="stat-card">
+            <span class="lbl">Queue Submit</span>
+            <span class="val" id="stat-submit">#15069</span>
+            <span class="hint">WebGPU Serial</span>
+          </div>
+          <div class="stat-card">
+            <span class="lbl">Coverage</span>
+            <span class="val" style="color: var(--color-primary); font-size: 15px;">Complete</span>
+            <span class="hint">100% Resolved</span>
+          </div>
+        </div>
+
+        <div class="section-title">Pipeline Feature Controls</div>
+        <div class="control-pills-list">
+          
+          <div class="control-row">
+            <span class="control-label">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><path d="M12 2a10 10 0 0 0 0 20"></path></svg>
+              Ambient Occlusion (AO)
+            </span>
+            <div class="pill-switch" data-feature="ao">
+              <span class="pill-opt active">ON</span>
+              <span class="pill-opt">OFF</span>
+            </div>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
+              Screen Space Reflections
+            </span>
+            <div class="pill-switch" data-feature="sssr">
+              <span class="pill-opt">ON</span>
+              <span class="pill-opt active off-state">OFF</span>
+            </div>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+              Temporal Anti-Aliasing
+            </span>
+            <div class="pill-switch" data-feature="temporal">
+              <span class="pill-opt active">ON</span>
+              <span class="pill-opt">OFF</span>
+            </div>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>
+              HZB Occlusion Culling
+            </span>
+            <div class="pill-switch" data-feature="hzb">
+              <span class="pill-opt active">ON</span>
+              <span class="pill-opt">OFF</span>
+            </div>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><line x1="20" y1="4" x2="8.12" y2="15.88"></line><line x1="14.47" y1="14.48" x2="20" y2="20"></line><line x1="8.12" y1="8.12" x2="12" y2="12"></line></svg>
+              Render Scale
+            </span>
+            <div class="pill-switch" data-feature="scale">
+              <span class="pill-opt active">1.0×</span>
+              <span class="pill-opt">0.75×</span>
+            </div>
+          </div>
+
+        </div>
+
+        <div class="section-title">Work Evidence / Provenance</div>
+        <div class="evidence-table-container">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th style="text-align: right;">Value</th>
+                <th style="text-align: right;">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>FrameGraph Cache</td>
+                <td class="val-col">Hit (1)</td>
+                <td style="text-align: right;"><span class="status-badge-ok">● Active</span></td>
+              </tr>
+              <tr>
+                <td>VSM Invalidation</td>
+                <td class="val-col">0 bits</td>
+                <td style="text-align: right;"><span class="status-badge-ok">● Clean</span></td>
+              </tr>
+              <tr>
+                <td>VSM Revision</td>
+                <td class="val-col">rev 6</td>
+                <td style="text-align: right;"><span class="status-badge-ok">● Tracked</span></td>
+              </tr>
+              <tr>
+                <td>Published Pages</td>
+                <td class="val-col">0 count</td>
+                <td style="text-align: right;"><span class="status-badge-ok">● Resident</span></td>
+              </tr>
+              <tr>
+                <td>View Count</td>
+                <td class="val-col">1 main</td>
+                <td style="text-align: right;"><span class="status-badge-ok">● Ready</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+      </aside>
+
+      <!-- 右侧：时间线可视化与详细指标排行 -->
+      <main class="devtools-main">
+        
+        <!-- 标签页导航 -->
+        <nav class="tabs-nav-bar">
+          <button class="tab-btn active">Overview</button>
+          <button class="tab-btn">Geometry &amp; Meshlet</button>
+          <button class="tab-btn">Visibility</button>
+          <button class="tab-btn">Surface &amp; BRDF</button>
+          <button class="tab-btn">VSM Shadow</button>
+          <button class="tab-btn">Resources</button>
+          <button class="tab-btn">Compare (A/B)</button>
+        </nav>
+
+        <div class="timeline-view-container">
+          
+          <!-- 交互式甘特时间轴卡片 -->
+          <div class="timeline-card">
+            <div class="timeline-toolbar">
+              <div class="timeline-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg>
+                Physical GPU Work / Execution Timeline
+              </div>
+              <div class="timeline-legend">
+                <div class="legend-chip"><div class="chip-sq" style="background: var(--color-geometry)"></div> Geometry</div>
+                <div class="legend-chip"><div class="chip-sq" style="background: var(--color-visibility)"></div> Visibility</div>
+                <div class="legend-chip"><div class="chip-sq" style="background: var(--color-surface)"></div> SurfaceV4</div>
+                <div class="legend-chip"><div class="chip-sq" style="background: var(--color-post)"></div> Background/Present</div>
+              </div>
+            </div>
+
+            <div class="canvas-timeline-viewport" id="timeline-viewport">
+              <canvas id="interactive-flame-canvas"></canvas>
+              <div class="timeline-instructions">Scroll: Zoom · Drag: Pan · Hover: Inspect</div>
+            </div>
+          </div>
+
+          <!-- 阶段耗时排行榜卡片 -->
+          <div class="ranking-card">
+            <div class="ranking-header">
+              <span>LARGEST MEASURED GPU SCOPES (INCLUSIVE)</span>
+              <span>GPU SUM: 1.435 ms</span>
+            </div>
+            
+            <div class="ranking-list" id="ranking-list">
+              <!-- JS 动态注入排行 -->
+            </div>
+          </div>
+
+        </div>
+
+      </main>
+
+    </div>
+
+    <!-- 底部状态自省微标栏 -->
+    <footer class="devtools-footer">
+      <div class="footer-left">
+        <span class="footer-status-pill">
+          <span style="color: var(--color-primary)">●</span> WebGPU State: Healthy (epoch 0)
+        </span>
+        <span>Store TypedArray: 30.4 MB / 387.6 MB</span>
+        <span>UI Overhead: 0.30 ms (10 Hz capped)</span>
+      </div>
+      <div>
+        <span>EEngine Profiling Specification 2026-10</span>
+      </div>
+    </footer>
+
+  </div>
+
+  <!-- 浮动 Tooltip -->
+  <div id="timeline-tooltip">
+    <span class="tt-title" id="tt-title">SurfaceV4/compute-3</span>
+    <div class="tt-row"><span>Duration:</span><span class="tt-val" id="tt-duration">0.699 ms</span></div>
+    <div class="tt-row"><span>Share:</span><span class="tt-val" id="tt-share">48.7%</span></div>
+    <div class="tt-row"><span>Type:</span><span style="color: var(--text-main)" id="tt-type">GPU Compute</span></div>
+  </div>
+
+  <script>
+    // 渲染管线模拟数据源
+    const currentFrameScopes = [
+      { id: "vert-0", name: "FrameGeometryVertices/compute-1", duration: 0.045, color: "var(--color-geometry)", category: "Geometry" },
+      { id: "hwork-0", name: "HierarchicalWorkGenerator/compute-3", duration: 0.043, color: "var(--color-geometry)", category: "Geometry" },
+      { id: "inst-0", name: "FrameInstanceTransforms/compute-1", duration: 0.033, color: "var(--color-geometry)", category: "Geometry" },
+      { id: "part-0", name: "NativeRasterWorkPartitions/compute-1", duration: 0.032, color: "var(--color-geometry)", category: "Geometry" },
+      { id: "vis-0", name: "NativeVisibilityPass/render-1", duration: 0.080, color: "var(--color-visibility)", category: "Visibility" },
+      { id: "surf-0", name: "SurfaceV4/encode/compute-3", duration: 0.699, color: "var(--color-surface)", category: "Surface" },
+      { id: "sky-0", name: "AuthoredEnvironmentBackgroundPass/render-1", duration: 0.148, color: "var(--color-post)", category: "Background" },
+      { id: "present-0", name: "SurfacePresentPass/render-1", duration: 0.113, color: "var(--color-post)", category: "Present" }
+    ];
+
+    const totalGpuMs = currentFrameScopes.reduce((acc, cur) => acc + cur.duration, 0);
+
+    function getCssColor(varName) {
+      if (varName.startsWith("var(")) {
+        const clean = varName.replace("var(", "").replace(")", "");
+        return getComputedStyle(document.documentElement).getPropertyValue(clean).trim();
+      }
+      return varName;
+    }
+
+    // 1. 初始化耗时排行榜
+    const rankingContainer = document.getElementById("ranking-list");
+    function renderRankingList() {
+      rankingContainer.innerHTML = "";
+      const sortedScopes = [...currentFrameScopes].sort((a, b) => b.duration - a.duration);
+      sortedScopes.forEach((item, index) => {
+        const percent = ((item.duration / totalGpuMs) * 100).toFixed(1);
+        const row = document.createElement("div");
+        row.className = "ranking-item";
+        const realColor = getCssColor(item.color);
+        row.innerHTML = `
+          <div class="ranking-bar-bg" style="width: ${percent}%; background: ${realColor}; opacity: 0.16;"></div>
+          <span class="ranking-order">0${index + 1}</span>
+          <span class="ranking-name">${item.name}</span>
+          <span class="ranking-duration">${item.duration.toFixed(3)} ms</span>
+          <span class="ranking-percent">${percent}%</span>
+        `;
+        row.addEventListener("mouseenter", () => highlightScope(item.id));
+        row.addEventListener("mouseleave", () => highlightScope(null));
+        rankingContainer.appendChild(row);
+      });
+    }
+
+    // 2. 宏观帧直方图 Canvas 绘制 (Tracy Style Frame Scrubber)
+    const histCanvas = document.getElementById("frame-histogram-canvas");
+    const histCtx = histCanvas.getContext("2d");
+    let frameHistory = [];
+    const totalFrames = 120;
+    let selectedFrameIndex = 110;
+
+    for (let i = 0; i < totalFrames; i++) {
+      let base = 1.3 + Math.random() * 0.4;
+      if (i === 42 || i === 88 || i === 105) base += 14.5;
+      if (i === 60) base += 6.0;
+      frameHistory.push({
+        num: 14788 + i,
+        gpu: base,
+        cpu: 2.0 + Math.random() * 0.8
+      });
+    }
+
+    function renderHistogram() {
+      const rect = histCanvas.getBoundingClientRect();
+      histCanvas.width = rect.width * window.devicePixelRatio;
+      histCanvas.height = rect.height * window.devicePixelRatio;
+      histCtx.scale(window.devicePixelRatio, window.devicePixelRatio);
+
+      const w = rect.width;
+      const h = rect.height;
+      const barWidth = w / totalFrames;
+
+      histCtx.clearRect(0, 0, w, h);
+
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      const greenColor = isDark ? "#00f2c3" : "#059669";
+      const blueColor = isDark ? "#38bdf8" : "#2563eb";
+      const redColor = isDark ? "#f43f5e" : "#e11d48";
+
+      frameHistory.forEach((frame, idx) => {
+        const x = idx * barWidth;
+        const barH = Math.min(h - 8, (frame.gpu / 20) * h);
+        const y = h - barH;
+
+        let color = greenColor;
+        if (frame.gpu > 16.6) color = redColor;
+        else if (frame.gpu > 8.3) color = blueColor;
+
+        histCtx.fillStyle = color;
+        histCtx.fillRect(x + 1, y, Math.max(1, barWidth - 1), barH);
+
+        if (idx === selectedFrameIndex) {
+          histCtx.strokeStyle = isDark ? "#ffffff" : "#0f172a";
+          histCtx.lineWidth = 2;
+          histCtx.strokeRect(x, 2, Math.max(2, barWidth), h - 4);
+        }
+      });
+    }
+
+    histCanvas.addEventListener("click", (e) => {
+      const rect = histCanvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      selectedFrameIndex = Math.min(totalFrames - 1, Math.max(0, Math.floor((x / rect.width) * totalFrames)));
+      const chosen = frameHistory[selectedFrameIndex];
+      document.getElementById("stat-gpu").textContent = chosen.gpu.toFixed(3) + " ms";
+      document.getElementById("stat-cpu").textContent = chosen.cpu.toFixed(3) + " ms";
+      document.getElementById("stat-submit").textContent = "#" + (15000 + selectedFrameIndex);
+      renderHistogram();
+    });
+
+    // 3. 交互式甘特时间轴 Canvas 绘制与手势 (Zoom & Pan)
+    const flameCanvas = document.getElementById("interactive-flame-canvas");
+    const flameCtx = flameCanvas.getContext("2d");
+    let viewZoom = 1.0;
+    let viewPanX = 0;
+    let isDragging = false;
+    let dragStartX = 0;
+    let activeHighlightId = null;
+
+    function renderTimeline() {
+      const rect = flameCanvas.getBoundingClientRect();
+      flameCanvas.width = rect.width * window.devicePixelRatio;
+      flameCanvas.height = rect.height * window.devicePixelRatio;
+      flameCtx.scale(window.devicePixelRatio, window.devicePixelRatio);
+
+      const w = rect.width;
+      const h = rect.height;
+      flameCtx.clearRect(0, 0, w, h);
+
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+
+      // 细微网格背景刻度
+      flameCtx.strokeStyle = isDark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.06)";
+      flameCtx.lineWidth = 1;
+      const gridInterval = (w / 10) * viewZoom;
+      for (let x = viewPanX % gridInterval; x < w; x += gridInterval) {
+        flameCtx.beginPath();
+        flameCtx.moveTo(x, 0);
+        flameCtx.lineTo(x, h);
+        flameCtx.stroke();
+      }
+
+      // 绘制轨道色块
+      let currentX = viewPanX + 16;
+      const availableWidth = (w - 32) * viewZoom;
+      const trackY = 24;
+      const trackHeight = 36;
+
+      currentFrameScopes.forEach((scope) => {
+        const itemWidth = Math.max(2, (scope.duration / totalGpuMs) * availableWidth);
+        const isHighlight = activeHighlightId === scope.id;
+        const realColor = getCssColor(scope.color);
+
+        // 填充底色
+        flameCtx.fillStyle = realColor;
+        if (activeHighlightId && !isHighlight) {
+          flameCtx.globalAlpha = 0.22;
+        } else {
+          flameCtx.globalAlpha = 0.92;
+        }
+
+        flameCtx.beginPath();
+        flameCtx.roundRect(currentX, trackY, itemWidth - 2, trackHeight, 4);
+        flameCtx.fill();
+
+        if (isHighlight) {
+          flameCtx.strokeStyle = isDark ? "#ffffff" : "#0f172a";
+          flameCtx.lineWidth = 2;
+          flameCtx.stroke();
+        }
+
+        // 标签文字
+        if (itemWidth > 45) {
+          flameCtx.fillStyle = "#ffffff";
+          flameCtx.font = "600 11px Inter, sans-serif";
+          flameCtx.fillText(scope.name.split("/")[0], currentX + 6, trackY + 22);
+        }
+
+        scope._renderedBox = { x: currentX, y: trackY, w: itemWidth, h: trackHeight };
+        currentX += itemWidth;
+      });
+
+      flameCtx.globalAlpha = 1.0;
+
+      // 刻度时间指示
+      flameCtx.fillStyle = isDark ? "#94a3b8" : "#64748b";
+      flameCtx.font = "10px JetBrains Mono, monospace";
+      flameCtx.fillText("0.00 ms", viewPanX + 16, 14);
+      flameCtx.fillText((totalGpuMs).toFixed(3) + " ms (GPU Total)", viewPanX + availableWidth - 85, 14);
+    }
+
+    // 滚轮缩放
+    flameCanvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const rect = flameCanvas.getBoundingClientRect();
+      const mouseX = e.clientX - rect.left;
+      const zoomFactor = e.deltaY < 0 ? 1.15 : 0.85;
+      const newZoom = Math.min(8.0, Math.max(0.8, viewZoom * zoomFactor));
+
+      viewPanX = mouseX - (mouseX - viewPanX) * (newZoom / viewZoom);
+      viewZoom = newZoom;
+      renderTimeline();
+    });
+
+    // 拖拽平移
+    flameCanvas.addEventListener("mousedown", (e) => {
+      isDragging = true;
+      dragStartX = e.clientX - viewPanX;
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (isDragging) {
+        viewPanX = e.clientX - dragStartX;
+        renderTimeline();
+      }
+      handleTimelineHover(e);
+    });
+    window.addEventListener("mouseup", () => {
+      isDragging = false;
+    });
+
+    // Tooltip 与悬停联动
+    const tooltip = document.getElementById("timeline-tooltip");
+    function handleTimelineHover(e) {
+      const rect = flameCanvas.getBoundingClientRect();
+      if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+        if (!activeHighlightId) tooltip.style.display = "none";
+        return;
+      }
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      let matched = null;
+
+      for (const scope of currentFrameScopes) {
+        if (scope._renderedBox) {
+          const b = scope._renderedBox;
+          if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+            matched = scope;
+            break;
+          }
+        }
+      }
+
+      if (matched) {
+        tooltip.style.display = "flex";
+        tooltip.style.left = e.clientX + 14 + "px";
+        tooltip.style.top = e.clientY + 14 + "px";
+        document.getElementById("tt-title").textContent = matched.name;
+        document.getElementById("tt-duration").textContent = matched.duration.toFixed(3) + " ms";
+        document.getElementById("tt-share").textContent = ((matched.duration / totalGpuMs) * 100).toFixed(1) + "%";
+        document.getElementById("tt-type").textContent = matched.category;
+        activeHighlightId = matched.id;
+      } else {
+        tooltip.style.display = "none";
+        activeHighlightId = null;
+      }
+      renderTimeline();
+    }
+
+    function highlightScope(id) {
+      activeHighlightId = id;
+      renderTimeline();
+    }
+
+    // 4. 交互胶囊切换开关 (Segmented Switch Interaction)
+    document.querySelectorAll(".pill-switch").forEach((pill) => {
+      pill.addEventListener("click", (e) => {
+        const target = e.target.closest(".pill-opt");
+        if (!target) return;
+        pill.querySelectorAll(".pill-opt").forEach((opt) => opt.classList.remove("active", "off-state"));
+        target.classList.add("active");
+        if (target.textContent.trim() === "OFF") {
+          target.classList.add("off-state");
+        }
+      });
+    });
+
+    // 5. 亮暗主题切换
+    const themeBtn = document.getElementById("btn-toggle-theme");
+    themeBtn.addEventListener("click", () => {
+      const current = document.documentElement.getAttribute("data-theme");
+      const next = current === "light" ? "dark" : "light";
+      document.documentElement.setAttribute("data-theme", next);
+      renderHistogram();
+      renderTimeline();
+      renderRankingList();
+    });
+
+    // 6. 最小化与关闭/唤起交互
+    const container = document.getElementById("devtools-container");
+    const hudTrigger = document.getElementById("hud-trigger-btn");
+    
+    document.getElementById("btn-minimize").addEventListener("click", () => {
+      container.classList.toggle("minimized");
+    });
+
+    document.getElementById("btn-close").addEventListener("click", () => {
+      container.style.opacity = "0";
+      container.style.transform = "scale(0.96)";
+      setTimeout(() => {
+        container.style.display = "none";
+        hudTrigger.style.display = "inline-flex";
+      }, 250);
+    });
+
+    hudTrigger.addEventListener("click", () => {
+      hudTrigger.style.display = "none";
+      container.style.display = "flex";
+      setTimeout(() => {
+        container.style.opacity = "1";
+        container.style.transform = "scale(1)";
+      }, 10);
+    });
+
+    // 7. 背景星空环境微动效
+    const bgCanvas = document.getElementById("bg-stars-canvas");
+    const bgCtx = bgCanvas.getContext("2d");
+    let particles = Array.from({ length: 40 }, () => ({
+      x: Math.random() * window.innerWidth,
+      y: Math.random() * window.innerHeight,
+      vx: (Math.random() - 0.5) * 0.35,
+      vy: (Math.random() - 0.5) * 0.35,
+      size: Math.random() * 2 + 1
+    }));
+
+    function animBg() {
+      bgCanvas.width = window.innerWidth;
+      bgCanvas.height = window.innerHeight;
+      bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      bgCtx.fillStyle = isDark ? "rgba(0, 242, 195, 0.35)" : "rgba(37, 99, 235, 0.3)";
+      particles.forEach((p) => {
+        p.x += p.vx;
+        p.y += p.vy;
+        if (p.x < 0) p.x = bgCanvas.width;
+        if (p.x > bgCanvas.width) p.x = 0;
+        if (p.y < 0) p.y = bgCanvas.height;
+        if (p.y > bgCanvas.height) p.y = 0;
+        bgCtx.beginPath();
+        bgCtx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        bgCtx.fill();
+      });
+      requestAnimationFrame(animBg);
+    }
+    animBg();
+
+    // 窗口尺寸监听
+    window.addEventListener("resize", () => {
+      renderHistogram();
+      renderTimeline();
+    });
+
+    // 初始化渲染
+    setTimeout(() => {
+      renderRankingList();
+      renderHistogram();
+      renderTimeline();
+    }, 120);
+
+  </script>
+</body>
+</html>

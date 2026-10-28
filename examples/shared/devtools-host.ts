@@ -15,25 +15,40 @@ export const DEMO_CAPTURE_BUDGET = Object.freeze({
 });
 
 /** Optional DOM host. A recovered Renderer must dispose this binding and mount its new port. */
+/** Optional DOM host. Mounted by default across examples (starts hidden/collapsed). Pass ?devtools=0 to disable. */
 export async function mountDemoDevTools(renderer: Renderer): Promise<() => void> {
-  if (new URLSearchParams(location.search).get("devtools") !== "1") {
+  if (new URLSearchParams(location.search).get("devtools") === "0") {
     return () => {};
   }
   const { mountDevTools } = await import("../../OEngine/src/devtools-ui/index.ts");
   const host = document.createElement("div");
   host.style.cssText =
-    "position:fixed;right:12px;bottom:12px;width:min(1100px,calc(100vw - 24px));z-index:1000";
+    "position:fixed;right:16px;bottom:16px;z-index:10000;pointer-events:none;";
   const toggle = document.createElement("button");
-  toggle.textContent = "Show / hide EEngine Tools";
+  toggle.textContent = "⚙ EEngine Tools";
+  toggle.style.cssText =
+    "position:fixed;right:16px;bottom:16px;background:rgba(255,255,255,0.88);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid rgba(15,23,42,0.12);padding:6px 14px;border-radius:20px;font-family:Inter,-apple-system,sans-serif;font-size:11.5px;font-weight:600;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,0.1);color:#0f172a;transition:all 0.2s cubic-bezier(0.16,1,0.3,1);pointer-events:auto;z-index:10001;";
+  toggle.onmouseenter = () => { toggle.style.transform = "translateY(-2px)"; toggle.style.boxShadow = "0 8px 24px rgba(0,0,0,0.15)"; };
+  toggle.onmouseleave = () => { toggle.style.transform = "translateY(0)"; toggle.style.boxShadow = "0 6px 20px rgba(0,0,0,0.1)"; };
   host.append(toggle);
   document.body.append(host);
   const panel = mountDevTools(host, renderer.devtoolsPort);
-  let visible = true;
-  toggle.onclick = () => {
-    visible = !visible;
-    panel.setVisible(visible);
+  panel.element.style.pointerEvents = "auto";
+  panel.onVisibilityChange = (visible) => {
+    toggle.style.display = visible ? "none" : "block";
   };
+  toggle.onclick = () => {
+    panel.setVisible(true);
+  };
+  panel.setVisible(false);
+  const keyHandler = (e: KeyboardEvent) => {
+    if (e.key === "`" && !e.ctrlKey && !e.altKey && !e.metaKey && (e.target === document.body || (e.target as HTMLElement)?.tagName === "CANVAS")) {
+      panel.setVisible(panel.element.hidden);
+    }
+  };
+  window.addEventListener("keydown", keyHandler);
   return () => {
+    window.removeEventListener("keydown", keyHandler);
     panel.dispose();
     host.remove();
   };
@@ -80,24 +95,38 @@ export function createDevToolsHost(options: {
     panelHost?.remove();
     panelHost = null;
   };
-  return {
+  const host = {
     disposeUi,
     async ui(visible: boolean) {
       const renderer = owner();
       if (!panel) {
         panelHost = document.createElement("div");
         panelHost.style.cssText =
-          "position:fixed;right:12px;bottom:12px;width:min(1100px,calc(100vw - 24px));z-index:1000";
+          "position:fixed;right:16px;bottom:16px;z-index:10000;pointer-events:none;";
         const toggle = document.createElement("button");
-        toggle.textContent = "Show / hide EEngine Tools";
+        toggle.textContent = "⚙ EEngine Tools";
+        toggle.style.cssText =
+          "position:fixed;right:16px;bottom:16px;background:rgba(255,255,255,0.88);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid rgba(15,23,42,0.12);padding:6px 14px;border-radius:20px;font-family:Inter,-apple-system,sans-serif;font-size:11.5px;font-weight:600;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,0.1);color:#0f172a;transition:all 0.2s cubic-bezier(0.16,1,0.3,1);pointer-events:auto;z-index:10001;";
+        toggle.onmouseenter = () => { toggle.style.transform = "translateY(-2px)"; toggle.style.boxShadow = "0 8px 24px rgba(0,0,0,0.15)"; };
+        toggle.onmouseleave = () => { toggle.style.transform = "translateY(0)"; toggle.style.boxShadow = "0 6px 20px rgba(0,0,0,0.1)"; };
         toggle.onclick = () => {
           if (panel) {
-            panel.setVisible(panel.element.hidden);
+            panel.setVisible(true);
           }
         };
         panelHost.append(toggle);
         document.body.append(panelHost);
         panel = mountDevTools(panelHost, renderer.devtoolsPort);
+        panel.element.style.pointerEvents = "auto";
+        panel.onVisibilityChange = (v) => {
+          toggle.style.display = v ? "none" : "block";
+        };
+        const keyHandler = (e: KeyboardEvent) => {
+          if (e.key === "`" && !e.ctrlKey && !e.altKey && !e.metaKey && (e.target === document.body || (e.target as HTMLElement)?.tagName === "CANVAS")) {
+            if (panel) panel.setVisible(panel.element.hidden);
+          }
+        };
+        window.addEventListener("keydown", keyHandler);
       }
       panel.setVisible(visible);
       return panel.viewStats;
@@ -309,4 +338,16 @@ export function createDevToolsHost(options: {
       await options.release();
     }
   };
+  if (new URLSearchParams(location.search).get("devtools") !== "0") {
+    const timer = setInterval(() => {
+      try {
+        if (options.renderer()?.device) {
+          clearInterval(timer);
+          void host.ui(false);
+        }
+      } catch {}
+    }, 100);
+    setTimeout(() => clearInterval(timer), 15000);
+  }
+  return host;
 }

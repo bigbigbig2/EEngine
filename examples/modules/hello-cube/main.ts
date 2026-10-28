@@ -126,6 +126,7 @@ async function start(): Promise<void> {
     renderScale: 1
   });
   await renderer.initialize({ context });
+  void mountDemoDevTools(renderer);
 
   // Keep this example as a stable native baseline: no HZB, temporal
   // reconstruction, jitter, bloom, or post-process history.

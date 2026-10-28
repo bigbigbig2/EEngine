@@ -8,6 +8,7 @@ import {
   type VsmSettings,
   type RenderDebugViewName
 } from "../../../OEngine/src/index.ts";
+import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import {
   SURFACE_CACHE_GI_DEFAULTS,
   surfaceCacheGiSettings,
@@ -647,6 +648,7 @@ async function createRenderer(): Promise<void> {
   renderer.bloom_enabled = presentation.bloom;
   renderer.pixel_ratio = 1;
   await renderer.initialize({ context });
+  void mountDemoDevTools(renderer);
   const owner = renderer;
   owner.device.addEventListener("uncapturederror", (event) => {
     if (owner === renderer && !disposed) {
@@ -660,6 +662,7 @@ async function createRenderer(): Promise<void> {
   });
   renderer.devtools.selectProfile(prepareRendererProfile(renderer.devtools,{mode:"live",timestampEveryAttempts:8}));
   renderer.devtools.setMode("live");
+  void mountDemoDevTools(renderer);
   if (productUploaded) {
     // Admission owns a single-use provider and retires its pages with the old
     // Renderer. Rebuild from the authored scene, never reuse a consumed provider.

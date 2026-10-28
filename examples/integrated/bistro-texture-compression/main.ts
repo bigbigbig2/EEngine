@@ -1420,7 +1420,7 @@ element("export").addEventListener("click", () => {
 // Read-only browser inspection and the same lifecycle action as the Release button.
 Object.assign(window, { bistroDemo: { report, release } });
 
-if(query.get("devtools")==="1"||query.get("performanceCapture")==="1") {
+if(query.get("devtools")!=="0") {
   const host=createDevToolsHost({
     renderer:()=>renderer,report,release,
     observations:()=>({cpu,intervals,callbacks,resetFrame:sampleResetFrame}),

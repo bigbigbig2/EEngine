@@ -10,6 +10,7 @@ import {
   type RenderDebugViewName,
   type VsmSettings
 } from "../../../OEngine/src/index.ts";
+import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { createSkyScene, SKY_SCENE_DEFAULTS, type LightingDiagnostic, type SkySceneSettings } from "./scene.ts";
 import {
   createIcons,
@@ -393,6 +394,7 @@ async function start(): Promise<void> {
   });
   renderer.bloom_enabled = false;
   await renderer.initialize({ context });
+  void mountDemoDevTools(renderer);
   resize();
   applySettings();
   setPhase("准备程序化场景…");
