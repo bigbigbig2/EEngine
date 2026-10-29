@@ -27,7 +27,7 @@ examples/
 | `modules/hello-cube` | 最小 GeometryProduct + Virtual Geometry 场景；薄地台、立方体、单个平行光和轨道控制 | `yarn demo:hello-cube` | 5177 |
 | `modules/hello-hdr-gltf` | Venice Mask glTF + Venice Sunset authored HDR IBL / 可见背景，含运行时输出控制 | `yarn demo:hello-hdr-gltf` | 5178 |
 | `modules/xegtao-living-room` | 完整离线客厅；白模 / 原材质 / XeGTAO 诊断视图，自由第一人称观察 | `yarn demo:ao-room` | 5179 |
-| `modules/sssr-kitchen` | 纯程序几何 SSSR 实验场；Hit/Miss、Prefilter、Temporal 与材质 lobe 调试 | `yarn demo:sssr-kitchen` | 5182 |
+| `modules/sssr-kitchen` | 程序几何反射展厅；金属球、三档粗糙度地面、Clearcoat、移动目标与 SSSR 调试 | `yarn demo:sssr-kitchen` | 5182 |
 | `modules/sky-atmosphere` | Mesa Commons 程序化户外场景；Physical Sky + VSM + FSR3 时域抗锯齿 | `yarn demo:sky` | 5175 |
 
 每个示例目录里的 `example.json` 只描述该示例本身（`id`/`title`/`description`/`tags`），不再有数字分类或全局排序字段。

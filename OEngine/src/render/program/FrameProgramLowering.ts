@@ -1128,7 +1128,13 @@ function compileSceneGraph(
                     request.kind === "scene" &&
                     request.debugView === RenderDebugViewValue.ScreenSpaceReflectionHitMiss
                       ? ("hit-confidence" as const)
-                      : ("history-acceptance" as const),
+                      : request.kind === "scene" &&
+                          request.debugView === RenderDebugViewValue.ScreenSpaceReflectionSampling
+                        ? ("sampling" as const)
+                        : request.kind === "scene" &&
+                            request.debugView === RenderDebugViewValue.ScreenSpaceReflectionReprojectionReason
+                          ? ("reprojection-reason" as const)
+                          : ("history-acceptance" as const),
                   lobe: frame.reflectionDebugLobe,
                   buffer: resources.get(reflectionDiagnostic) as GPUBuffer
                 };
@@ -1198,7 +1204,9 @@ function compileSceneGraph(
     });
     if (
       request.debugView === RenderDebugViewValue.ScreenSpaceReflectionHitMiss ||
-      request.debugView === RenderDebugViewValue.ScreenSpaceReflectionHistoryConfidence
+      request.debugView === RenderDebugViewValue.ScreenSpaceReflectionHistoryConfidence ||
+      request.debugView === RenderDebugViewValue.ScreenSpaceReflectionSampling ||
+      request.debugView === RenderDebugViewValue.ScreenSpaceReflectionReprojectionReason
     ) {
       reflectionDiagnostic = reflectionPass.create("SSSR/selected diagnostic", {
         kind: "transient_buffer",
@@ -1405,6 +1413,8 @@ function compileSceneGraph(
       )
     );
     debug.read(reflectedHdr);
+    if (reflectionSurface >= 0) debug.read(reflectionSurface);
+    debug.read(gpuPreviousExposure);
     if (reflectionState >= 0) debug.read(reflectionState);
     if (reflectionDiagnostic >= 0) debug.read(reflectionDiagnostic);
     output = debug.create("SSSR/debug color", {

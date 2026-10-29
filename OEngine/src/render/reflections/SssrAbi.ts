@@ -87,7 +87,7 @@ export function planSssrCapacity(
   }
   if (
     limits.maxStorageTexturesPerShaderStage < 4 ||
-    limits.maxStorageBuffersPerShaderStage < 6 ||
+    limits.maxStorageBuffersPerShaderStage < 7 ||
     limits.maxSampledTexturesPerShaderStage < 11 ||
     limits.maxComputeWorkgroupStorageSize < 10240 ||
     limits.maxComputeInvocationsPerWorkgroup < 64 ||
@@ -98,7 +98,7 @@ export function planSssrCapacity(
     limits.maxTextureArrayLayers < 2
   ) {
     throw new RangeError(
-      "SSSR complete profile requires four storage textures, six buffers and 10 KiB shared memory"
+      "SSSR complete profile requires four storage textures, seven buffers and 10 KiB shared memory"
     );
   }
   const mipCount = Math.min(7, Math.floor(Math.log2(Math.max(width, height))) + 1);

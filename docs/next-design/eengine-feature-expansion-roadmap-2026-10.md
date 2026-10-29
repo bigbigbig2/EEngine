@@ -105,7 +105,7 @@ verifies:
 
 默认顺序为 **已落地AO/SSSR/Streaming VT与几何驻留基础 → Surface Cache GI → Local Specular Cache → Local Shadows → Transparency/Refraction → Media → 重建/显示/后处理 → 集中组合与性能优化**。旧F3/F4等编号仅用于追溯，不决定当前顺序。
 
-当前用户已选择[SCGI详细设计](eengine-surface-cache-gi-2026-10.md)和[执行计划](../next-execution/eengine-surface-cache-gi-execution-2026-10.md)。Geometry Residency专项已闭合，原结果和限制保留；本轮只启动SCGI设计及文档重构，不自动编码。SCGI提供自己的hit处world shadow query，不要求先建主表面local shadow maps；两者是不同consumer。4GB为可选低内存profile与实测对象，不承诺任意大场景。
+当前选中模块只由workstream.authority/currentSlice导航；用户2026-10-30优先启动[SSSR重构设计](eengine-sssr-reconstruction-2026-10.md)与[执行计划](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)，本轮不自动编码。Geometry Residency原结果和限制保留；SCGI、AO等已实现结果及未完成事项仍读各自执行记录，不据粗路线自动恢复。SCGI提供自己的hit处world shadow query，不要求先建主表面local shadow maps；两者是不同consumer。4GB为可选低内存profile与实测对象，不承诺任意大场景。
 
 ### 4.1 AO：完善已有 scalar 功能
 
@@ -113,7 +113,7 @@ verifies:
 
 ### 4.2 SSR：以第一个效果建立需要的屏幕空间合同
 
-目标为当前 Native 材质可用、运动稳定且边界诚实的屏幕反射，退屏/遮挡缺信息时使用已有环境补缺。已从当前源码与固定SDK形成[SSSR细设计](eengine-sssr-2026-10.md)和[执行计划](../next-execution/eengine-sssr-execution-2026-10.md)，算法/profile、产品与预算只由该对文档裁决；本粗路线不复制实施细节或状态。
+目标为当前 Native 材质可用、运动稳定且边界诚实的屏幕反射，退屏/遮挡缺信息时使用已有环境补缺。首次移植结果保留于[原执行记录](../next-execution/eengine-sssr-execution-2026-10.md)，当前新目标见[SSSR重构设计](eengine-sssr-reconstruction-2026-10.md)和[执行计划](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)。本粗路线不复制算法/profile、产品、预算或细单元状态，设计也不证明生产代码已经切换。
 
 细设计须裁决真实法线/roughness/响应、最终 Depth/HZB、可采样辐射及最小产品、主/coat lobe、trace/resolve/denoise/history/composition 和调试。receiver motion/identity 不能自动解决反射命中物体的运动和遮挡失效；SSR 自己管理可靠性与历史，不借用 Native AA 的内部 history 冒充反射 history。首个消费者所需的配置、需求声明、资源关闭/退休随本模块闭合，不另造基础设施大项目。
 

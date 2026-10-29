@@ -7,7 +7,7 @@ import { SceneRefinement } from "../SceneRefinement.js";
 import { GeometryProductBytePool } from "../../gpu/GeometryProductBytePool.js";
 import type { VirtualMaterialPreparation, VirtualGeometryGeometryProfile } from "../../gpu/GpuRenderWorld.js";
 
-import { SssrDebug, isSssrDebug } from "../reflections/SssrDebug.js";
+import { SssrDebug, isSssrDebug, sssrDebugPipeline } from "../reflections/SssrDebug.js";
 import { planSssrCapacity } from "../reflections/SssrAbi.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
@@ -583,12 +583,7 @@ export class Renderer {
       if (isSssrDebug(debug)) {
         jobs.push(
           this._sssrDebug.preparePipelines(
-            !reflectionEnabled
-              ? 0
-              : debug === RenderDebugViewValue.ScreenSpaceReflectionHitMiss ||
-                  debug === RenderDebugViewValue.ScreenSpaceReflectionHistoryConfidence
-                ? 2
-                : 1
+            sssrDebugPipeline(debug, reflectionEnabled)
           )
         );
       } else if (debug !== RenderDebugViewValue.None) {
@@ -3000,7 +2995,9 @@ export class Renderer {
       }
       const diagnostic =
         this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionHitMiss ||
-        this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionHistoryConfidence;
+        this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionHistoryConfidence ||
+        this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionSampling ||
+        this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionReprojectionReason;
       if (!this._reflections.canAdmit(this._render_resolution.x, this._render_resolution.y, diagnostic)) {
         this._lastFrameDeferral = "gpu-completion";
         this._frameCoordinator.deferFrame();

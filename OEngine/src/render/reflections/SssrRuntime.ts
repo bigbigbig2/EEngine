@@ -62,7 +62,7 @@ export interface SssrFrameInput {
   /** A real debug consumer supplies a transient 4P storage buffer. No optional
    * diagnostic allocation survives when that consumer disappears. */
   readonly diagnostic?: {
-    readonly mode: "hit-confidence" | "history-acceptance";
+    readonly mode: "hit-confidence" | "history-acceptance" | "sampling" | "reprojection-reason";
     readonly lobe: 0 | 1;
     readonly buffer: GPUBuffer;
   };
@@ -245,7 +245,8 @@ export class SssrRuntime {
           output(5, "rg16float"),
           output(6, "rgba16float"),
           output(7, "r32float"),
-          sampled(8)
+          sampled(8),
+          storage(9, true)
         ],
         true
       ],
@@ -490,7 +491,7 @@ export class SssrRuntime {
         (input.diagnostic.buffer.usage & (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST)) !==
           (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST) ||
         ![0, 1].includes(input.diagnostic.lobe) ||
-        !["hit-confidence", "history-acceptance"].includes(input.diagnostic.mode))
+        !["hit-confidence", "history-acceptance", "sampling", "reprojection-reason"].includes(input.diagnostic.mode))
     ) {
       throw new RangeError("SSSR diagnostic consumer must supply a full 4P buffer and valid mode/lobe");
     }
@@ -537,7 +538,11 @@ export class SssrRuntime {
         this.submittedPhase,
         input.settings.quality === "balanced" ? 1 : 4,
         Number(historyValid),
-        input.diagnostic ? (input.diagnostic.mode === "hit-confidence" ? 1 : 2) : 0
+        input.diagnostic
+          ? input.diagnostic.mode === "hit-confidence" ? 1
+            : input.diagnostic.mode === "history-acceptance" ? 2
+              : input.diagnostic.mode === "sampling" ? 3 : 4
+          : 0
       ],
       8
     );
@@ -755,7 +760,9 @@ export class SssrRuntime {
           [5, this.view(resources.statistics[write])],
           [6, this.view(resources.average[write])],
           [7, this.view(set.rayLength)],
-          [8, this.view(input.environment)]
+          [8, this.view(input.environment)],
+          [9, { buffer: input.diagnostic?.buffer ?? this.dummyDiagnostic,
+            size: input.diagnostic ? set.capacity.pixels * 4 : 4 }]
         ],
         set.capacity.tilesX,
         set.capacity.tilesY
@@ -1064,6 +1071,9 @@ export class SssrRuntime {
     readonly args: GPUBuffer;
     readonly historyValid: boolean;
     readonly capacity: SssrCapacity;
+    readonly receivers: GPUBuffer;
+    readonly uniforms: readonly [GPUBuffer, GPUBuffer];
+    readonly currentExposure: GPUBuffer;
   } {
     const pending = this.requirePending();
     const { set, write } = pending;
@@ -1080,7 +1090,10 @@ export class SssrRuntime {
       counts: set.counts,
       args: set.args,
       historyValid: pending.historyValid,
-      capacity: set.capacity
+      capacity: set.capacity,
+      receivers: pending.input.receivers,
+      uniforms: set.uniforms,
+      currentExposure: pending.input.currentExposure
     };
   }
 

@@ -14,6 +14,7 @@ ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 @group(1) @binding(6) var average: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(7) var ray_length: texture_storage_2d<r32float, write>;
 @group(1) @binding(8) var environment: texture_2d<f32>;
+@group(1) @binding(9) var<storage, read_write> debug_values: array<f32>;
 var<workgroup> eligible_lanes: array<u32, 64>;
 var<workgroup> copies: array<u32, 64>;
 var<workgroup> prefix: array<u32, 64>;
@@ -59,8 +60,13 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
   let base_ray = samples == 4u || (samples == 1u && (local.x & 1u) == 0u && (local.y & 1u) == 0u) ||
     (samples == 2u && (local.x & 1u) == (local.y & 1u));
   var needs_ray = eligible && (base_ray || alpha < 0.0001);
+  var sampling_reason = select(0u, 1u, needs_ray);
+  if (eligible && alpha < 0.0001) {
+    sampling_reason = 5u;
+  }
   if (eligible && !needs_ray && frame.state.z != 0u) {
     needs_ray = textureLoad(previous_statistics, vec2i(pixel), 0).x > 0.0;
+    sampling_reason = select(0u, 2u, needs_ray);
   }
   // A quad's designated base can be background/rough/unlit. Promote unserved
   // receivers rather than leaving a zero-valued hole at reflective boundaries.
@@ -70,6 +76,10 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
   }
   if (eligible && !needs_ray && eligible_lanes[sssr_lane(designated)] == 0u) {
     needs_ray = true;
+    sampling_reason = 3u;
+  }
+  if (valid && frame.state.w == 3u && frame.capacity.w == frame.dimensions.w) {
+    debug_values[sssr_index(pixel)] = f32(select(sampling_reason, 4u, eligible && !needs_ray));
   }
   copies[lane] = select(0u, 1u, eligible && !needs_ray);
   prefix[lane] = select(0u, 1u, needs_ray);

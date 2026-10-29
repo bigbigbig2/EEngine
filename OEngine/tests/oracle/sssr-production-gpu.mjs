@@ -603,7 +603,13 @@ export async function runSssrProductionGpuOracle() {
       RenderDebugView.ScreenSpaceReflectionHitMiss,
       RenderDebugView.ScreenSpaceReflectionResolve,
       RenderDebugView.ScreenSpaceReflectionTemporal,
-      RenderDebugView.ScreenSpaceReflectionHistoryConfidence
+      RenderDebugView.ScreenSpaceReflectionHistoryConfidence,
+      RenderDebugView.ScreenSpaceReflectionSamples,
+      RenderDebugView.ScreenSpaceReflectionVariance,
+      RenderDebugView.ScreenSpaceReflectionNormal,
+      RenderDebugView.ScreenSpaceReflectionRoughness,
+      RenderDebugView.ScreenSpaceReflectionSampling,
+      RenderDebugView.ScreenSpaceReflectionReprojectionReason
     ]) {
       renderer.render_debug_view = mode;
       renderer.screenSpaceReflectionDebugLobe = 1;
@@ -619,8 +625,19 @@ export async function runSssrProductionGpuOracle() {
         const expected = await read(
           mode === RenderDebugView.ScreenSpaceReflectionResolve ? "prefilterBase" : "Qbase"
         );
-        for (let p = 0; p < expected.length; p++)
-          if (p % 4 !== 3) check(debugValues[p] === expected[p], "debug exact selected stage");
+        // The diagnostic now decodes working Rec2020 and compresses scene-linear
+        // Rec709 as c/(1+c), rather than letting debug Present clip raw HDR.
+        // This fixture has fixed GPU pre-exposure 1. Allow one half storage ULP
+        // plus F32 matrix arithmetic, not a relaxed production energy bound.
+        for (let p = 0; p < expected.length; p += 4) {
+          const rgb = to709(expected.slice(p, p + 3));
+          for (let c = 0; c < 3; c++) {
+            const value = Math.max(rgb[c], 0);
+            const target = value / (1 + value);
+            check(Math.abs(debugValues[p + c] - target) <= Math.max(2 ** -24, target * 2 ** -10) + 2e-6,
+              "debug decoded/compressed selected stage");
+          }
+        }
       } else {
         check(
           debugValues.every((v, i) => i % 4 === 3 || (v >= 0 && v <= 1)),

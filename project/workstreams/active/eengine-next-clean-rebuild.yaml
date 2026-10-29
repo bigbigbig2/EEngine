@@ -11,8 +11,8 @@ roadmap:
   execution: docs/next-execution/eengine-feature-expansion-execution-2026-10.md
 # Only the selected module pair is the current authority; roadmap remains stable.
 authority:
-  design: docs/next-design/eengine-ao-lighting-consumption-2026-10.md
-  execution: docs/next-execution/eengine-ao-lighting-consumption-execution-2026-10.md
+  design: docs/next-design/eengine-sssr-reconstruction-2026-10.md
+  execution: docs/next-execution/eengine-sssr-reconstruction-execution-2026-10.md
 goal: >-
   Build an extreme-performance GPU-driven WebGPU-native AAA renderer for
   scalable GPUs, including measured low-memory profiles without a 4GB large-scene guarantee. Follow global V4 invariants
@@ -25,8 +25,8 @@ goal: >-
   historical measurements retain their original device and thermal-state identity.
 
 currentSlice:
-  id: ao-lighting-consumption
-  title: AO lighting consumption and reflection consistency
+  id: sssr-reconstruction
+  title: SSSR history, denoiser execution and demand-driven reconstruction
   status: active
   goal: >-
     Execute only the current owner slice in the execution authority, close its
@@ -34,6 +34,10 @@ currentSlice:
     owner boundary. Stage and unit status live in the execution authority; this
     route file is not a progress report.
 pausedModules:
+  - id: ao-lighting-consumption
+    design: docs/next-design/eengine-ao-lighting-consumption-2026-10.md
+    execution: docs/next-execution/eengine-ao-lighting-consumption-execution-2026-10.md
+    reason: User prioritized SSSR reconstruction design on 2026-10-30; preserve implemented AO consumption and all original incomplete work without declaring the overall contact-quality goal complete.
   - id: extreme-web-asset-compression
     design: docs/next-design/eengine-extreme-web-asset-compression-2026-10.md
     execution: docs/next-execution/eengine-extreme-web-asset-compression-execution-2026-10.md

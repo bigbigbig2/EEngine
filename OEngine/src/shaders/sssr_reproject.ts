@@ -17,6 +17,7 @@ struct SssrReprojection {
   radiance: vec3f,
   acceptance: f32,
   surface: u32,
+  reason: u32,
 }
 fn sssr_disocclusion(normal: vec3f, history_normal_value: vec3f, depth: f32, previous_depth: f32) -> f32 {
   if (depth <= 0.0 || previous_depth <= 0.0) {
@@ -87,6 +88,10 @@ fn sssr_pick_reprojection(pixel: vec2i, local: vec2i, alpha: f32, distance: f32)
   var result: SssrReprojection;
   let response = textureLoad(temporal_response, pixel, 0);
   if (frame.state.z == 0u || response.y < 0.5 || (u32(round(response.w * 255.0)) & 16u) != 0u) {
+    result.reason = select(2u, 1u, frame.state.z == 0u);
+    if (frame.state.z != 0u && (u32(round(response.w * 255.0)) & 16u) != 0u) {
+      result.reason = 3u;
+    }
     return result;
   }
   let uv = sssr_uv(pixel);
@@ -114,6 +119,7 @@ fn sssr_pick_reprojection(pixel: vec2i, local: vec2i, alpha: f32, distance: f32)
   } else {
     let difference = surface.radiance - moments.mean;
     if (!sssr_inside(surface_uv) || (surface.valid != 0u && dot(difference, difference) >= 1.5 * length(moments.variance))) {
+      result.reason = 4u;
       return result;
     }
     result.uv = surface_uv;
@@ -144,6 +150,7 @@ fn sssr_pick_reprojection(pixel: vec2i, local: vec2i, alpha: f32, distance: f32)
   if (result.acceptance < 0.9) {
     result.acceptance = 0.0;
   }
+  result.reason = select(select(7u, 6u, result.surface != 0u), 5u, result.acceptance < 0.9);
   return result;
 }
 
@@ -185,6 +192,9 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
       textureStore(output_statistics, pixel, vec4f(variance, samples, 0.0, 0.0));
       if (frame.state.w == 2u && frame.capacity.w == frame.dimensions.w) {
         debug_values[sssr_index(vec2u(pixel))] = reprojection.acceptance;
+      }
+      if (frame.state.w == 4u && frame.capacity.w == frame.dimensions.w) {
+        debug_values[sssr_index(vec2u(pixel))] = f32(reprojection.reason);
       }
     } else {
       textureStore(output_signal, pixel, vec4f(0.0));

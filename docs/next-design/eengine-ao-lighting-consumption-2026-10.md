@@ -25,6 +25,8 @@ verifies:
 
 # AO 产品与材质内消费
 
+> 2026-10-30用户优先启动SSSR重构设计，当前模块导航见workstream。本文保留AO消费合同，不是并行实施authority；已实现及未完成项仍以同名执行记录为准，不因模块切换追认整体接触观感完成。
+
 ## 当前授权与边界
 
 2026-10-29 用户授权方向性第一单元，取代此前仅补标量镜面 AO 的目标。第一单元完整切换 XeGTAO bent-normal Main、联合降噪、编码/解码、Native Surface 漫反射方向与 base/coat GTSO、SSSR receiver。同一生产路径，不留 scalar/directional A/B bridge。随后用户授权第二单元：逐光源 micro-shadow / visibility、SCGI 近场边界及最终画面闭包。第一单元合同保留；下文第二单元新增合同取代其中“本轮不改 direct/SCGI”的阶段性边界。VSM 关闭只是隔离观察条件，不是功能策略。

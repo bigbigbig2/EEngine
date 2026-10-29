@@ -1,6 +1,6 @@
 ---
 id: eengine-sssr-2026-10
-state: current
+state: history
 verifies:
   files:
     - project/workstreams/active/eengine-next-clean-rebuild.yaml
@@ -35,7 +35,7 @@ verifies:
 
 # SSSR：Native 材质的屏幕反射与完整反射去噪
 
-> 后续方向更新（2026-10-17）：本文保留本模块已实现合同与原验证结果；正文中的“下一模块/Local Probes边界”仅指当时停止点。当前模块由workstream导航至[Surface Cache GI设计](../next-design/eengine-surface-cache-gi-2026-10.md)与[执行](../next-execution/eengine-surface-cache-gi-execution-2026-10.md)，不再据旧停止点启动传统GI路线。
+> 2026-10-30：本文转为首次移植的历史设计，原结果与适配保留，不再作为当前重构 authority。后继是[SSSR重构设计](eengine-sssr-reconstruction-2026-10.md)与[执行计划](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)；新设计尚未编码，当前实现事实仍以源码为准。正文的Local Probes、Native/FSR及AO边界仅反映当时版本，不能据此恢复退休路径或覆盖后续AO消费。
 
 ## 1. 决定与范围
 

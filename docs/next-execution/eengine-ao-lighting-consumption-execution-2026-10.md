@@ -28,7 +28,9 @@ verifies:
 
 # AO 光照消费实施计划
 
-唯一目标/算法决策见[AO 光照消费设计](../next-design/eengine-ao-lighting-consumption-2026-10.md)。这是实施时的单一执行入口；阶段只按实际 owner 闭包组织，不建立过多小阶段或平行状态页。开始执行后按当时源码重新读取 owner 与 direct consumers；设计稿不证明代码已切换。
+> 2026-10-30用户优先启动SSSR重构设计，本模块暂停；当前authority从workstream读取。以下原始实施状态、失败与未完成项保留，不自动继续第二单元，也不追认整体接触观感完成。
+
+唯一目标/算法决策见[AO 光照消费设计](../next-design/eengine-ao-lighting-consumption-2026-10.md)。这是本模块实施时的单一执行入口；阶段只按实际 owner 闭包组织，不建立过多小阶段或平行状态页。开始执行后按当时源码重新读取 owner 与 direct consumers；设计稿不证明代码已切换。
 
 ## 单元 A · AO→间接镜面消费与 SSSR 闭包
 

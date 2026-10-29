@@ -32,7 +32,9 @@ try {
   assert.equal(initial.reflections.enabled, true);
   assert.equal(initial.reflections.quality, "balanced");
   assert.equal(initial.reflectionLobe, 0, "default should expose the base specular lobe");
-  assert.equal(initial.fsr3Enabled, false, "cost captures must not add final color reconstruction");
+  assert.equal(initial.fsr3Enabled, true, "the example defaults to FSR3 Native AA");
+  // This script isolates SSSR costs; explicitly turn off final color AA.
+  await page.locator("#fsr3").uncheck();
   assert.deepEqual(initial.gpuErrors, []);
 
   const settle = async (frames = 48) => {

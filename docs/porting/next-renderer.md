@@ -3,6 +3,8 @@ id: porting/next-renderer
 state: current
 verifies:
   files:
+    - docs/next-design/eengine-sssr-reconstruction-2026-10.md
+    - docs/next-execution/eengine-sssr-reconstruction-execution-2026-10.md
     - docs/next-design/EEngine-DevTools-System-Spec.md
     - docs/next-execution/EEngine-DevTools-Execution-Plan.md
     - docs/next-design/eengine-vsm-quality-2026-10.md
@@ -976,6 +978,22 @@ SSR-1实施映射：`sssr_prepare`对应depth/noise/args，`sssr_classify`对应
 正式source manifest位于`render/assets/sssr/source.json`，记录同一revision的具体文件/完整SHA256。固定noise为小端u32 Sobol65536项+scrambling131072项，786432B，SHA256 `11b613c467f85e4ad558dc7d3e5b046f0fc3207c607dbb289623fdff922cf612`；源CPP SHA256 `0fd62a8f00e6e59b8c9aa8c2b4236eb361fdd2deda6f3ddf4be74c5de59623bc`。AMD LICENSE与Playdead NOTICE入库，完整许可也保在生成WGSL字符串内。临时donor目录不参与build。
 
 Adapt验证：`sssr-algorithm`真实GPU闭包与独立CPU期望覆盖VNDF/NPOT/hit validation、三阶段数值/历史修复、双lobe/HDR/曝光、二维容量及submit/abort/退休，结果见[SSR-1记录](../next-execution/eengine-sssr-execution-2026-10.md#4-ssr-1-实施与逐项复核2026-10-15)。SSR-2再用`sssr-production`接真实Renderer Native dense/compact、ordinary/Product/MASK、authored/physical IBL、Seed/GPU曝光及Sky/Aerial/Native/FSR/bypass完整消费者；独立核对两lobe baseline replacement、四debug、移动亮物体及abort/resize/recovery，1080p实际分配和工作有界，结果/原失败只读[SSR-2记录](../next-execution/eengine-sssr-execution-2026-10.md#5-ssr-2-生产接入与逐项复核2026-10-15)。据此仅提升所选profile的生产Adapt；没有构建上游D3D样例、GTX1650Ti资格或速度优于原路径的结论。
+
+
+2026-10-30 观察扩展（Local integration，不提升 source adoption）：固定 R06 的 10 个 core 文件重新取回并逐项核对 manifest SHA；另核 sample .cpp/.h 默认值。`SssrDebug` 增加既有 statistics/receiver 的 samples、variance、normal/roughness；`sssr_classify` / `sssr_reproject` 向按需 4P buffer 写真实分类及最终拒绝/接受原因。只观察现有分支，不改 ray/候选/clip 数学。显示辐射时反曝光、Rec2020→Rec709 和 c/(1+c) 为本地诊断映射，不是 AMD production 算法；正常 radiance/history 不变。Classify 最大 storage buffers 从 6 到 7，创建前 capability 检查同步。参考、结果和尚未执行的候选重构只见[画质/成本评审](../performance/2026-10-30-sssr-quality-cost-review.md)，不是新的 authority。固定源默认 varianceThreshold=0、local 对 miss length=0 和 distance>0 候选门槛的差异均在评审内明确，不据旧 oracle 通过外推整场景质量。
+
+### R06 后续重构映射（2026-10-30，planned，尚未实施）
+
+当前目标转至[SSSR重构设计](../next-design/eengine-sssr-reconstruction-2026-10.md)与[执行](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)。固定donor与MIT/Playdead许可证不变；原移植、失败与数值记录不追认为新闭包通过。与附件分析结合的事实及新鲜诊断见[质量/成本评审](../performance/2026-10-30-sssr-quality-cost-review.md)。
+
+| Original source | 计划本地owner/产品/consumer | 保留 / 明确变更 |
+|---|---|---|
+| `ffx_sssr_intersect.h::Intersect` → `ffx_denoiser_reflections_reproject.h::PickReprojection` | Intersect的R32F endpoint length → Reproject候选 | 拆confidence与finite length；替换旧finite0/positive-distance防护适配，有限endpoint独立于命中radiance资格，invalid=-1；保源两候选与全部几何/辐射拒绝/repair，不假造hit |
+| reflections Reproject / Resolve的9×9 Gaussian及history callbacks | invocation-local candidate资格/值获取、workgroup协作moments → 三阶段历史 | 保81权重、F32、一/二阶矩、3×3/2×2、15邻居和clip；优化获取时机与shared生命周期，不减footprint或新增history |
+| SSSR Classify的variance/wave prefix、sample的可调VarianceThreshold | settings → Classify → bounded queues/indirect | 新Balanced初始threshold=.0016是Local profile选择，源sample默认0；保mirror/边界/copy。subgroup压缩不假设quad映射或wave64；portable同owner保相同工作 |
+| EEngine Native publication / energy / GPU frame transaction | capability → partitioned receiver → demanded lobes → fused finish | Local集成：24/32B按需receiver、独立base/coat、CompositeAndSnapshot；不是AMD框架源码移植。不增材质求值/GBuffer/submit/CPU visible loop |
+
+本轮明确不默认移植occupancy4提前退出、half-packed shared或跨组spin SPD：前者改变采样结果，后两者分别受现有宽HDR与WebGPU调度语义约束；保occupancy0、F32 shared及逐mip深度。source-supported profile变化、数学执行重排和本地集成分别验证。没有新production GPU证据前不提升adoption、不宣称性能改善。
 
 ## 4. Virtual Shadow 与世界 GI
 

@@ -1,56 +1,143 @@
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
 import { FULLSCREEN_TRIANGLE_VERTEX_WGSL } from "../../shaders/fullscreen_triangle.js";
+import { SSSR_COLOR_WGSL, SSSR_FRAME_WGSL } from "../../shaders/sssr_common.js";
+import { SSSR_RECEIVER_WGSL } from "./SssrAbi.js";
 import { RenderDebugView } from "../../debug/RenderDebugView.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import type { SssrRuntime } from "./SssrRuntime.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 
+type DebugPipeline = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+
 export function isSssrDebug(view: string | undefined): boolean {
-  return (
-    view === RenderDebugView.ScreenSpaceReflectionHitMiss ||
-    view === RenderDebugView.ScreenSpaceReflectionResolve ||
-    view === RenderDebugView.ScreenSpaceReflectionTemporal ||
-    view === RenderDebugView.ScreenSpaceReflectionHistoryConfidence
-  );
+  return view !== undefined && SSSR_DEBUG_VIEWS.has(view);
 }
 
-/** Debug owns only PSOs. Inputs remain with the effect until the frame fence. */
+const SSSR_DEBUG_VIEWS = new Set<string>([
+  RenderDebugView.ScreenSpaceReflectionHitMiss,
+  RenderDebugView.ScreenSpaceReflectionResolve,
+  RenderDebugView.ScreenSpaceReflectionTemporal,
+  RenderDebugView.ScreenSpaceReflectionHistoryConfidence,
+  RenderDebugView.ScreenSpaceReflectionSamples,
+  RenderDebugView.ScreenSpaceReflectionVariance,
+  RenderDebugView.ScreenSpaceReflectionNormal,
+  RenderDebugView.ScreenSpaceReflectionRoughness,
+  RenderDebugView.ScreenSpaceReflectionSampling,
+  RenderDebugView.ScreenSpaceReflectionReprojectionReason
+]);
+
+export function sssrDebugPipeline(view: string, enabled: boolean): DebugPipeline {
+  if (!enabled) {
+    return 0;
+  }
+  switch (view) {
+    case RenderDebugView.ScreenSpaceReflectionHitMiss:
+    case RenderDebugView.ScreenSpaceReflectionHistoryConfidence: return 2;
+    case RenderDebugView.ScreenSpaceReflectionSamples: return 3;
+    case RenderDebugView.ScreenSpaceReflectionVariance: return 4;
+    case RenderDebugView.ScreenSpaceReflectionNormal: return 5;
+    case RenderDebugView.ScreenSpaceReflectionRoughness: return 6;
+    case RenderDebugView.ScreenSpaceReflectionSampling: return 7;
+    case RenderDebugView.ScreenSpaceReflectionReprojectionReason: return 8;
+    default: return 1;
+  }
+}
+
+/** Debug borrows actual products. No history, readback or private submit. */
 export class SssrDebug {
-  async preparePipelines(mode: 0 | 1 | 2): Promise<void> {
+  async preparePipelines(mode: DebugPipeline): Promise<void> {
     await this.pipelines[mode]!.prepare();
   }
 
   private readonly pipelines: readonly PreparedRenderPipeline[];
-  private readonly groups = new GpuBindGroupCache(8);
+  private readonly groups = new GpuBindGroupCache(16);
   private readonly views = new WeakMap<GPUTexture, GPUTextureView>();
 
   releaseBindings(): void {
     this.groups.clear();
   }
+
   constructor(device: GPUDevice) {
-    this.pipelines = ["inactive", "signal", "diagnostic"].map((mode) => {
-      const declarations =
-        mode === "signal"
-          ? "@group(0) @binding(0) var signal: texture_2d<f32>;"
-          : mode === "diagnostic"
-            ? "@group(0) @binding(0) var signal: texture_2d<f32>;\n@group(0) @binding(1) var<storage, read> values: array<f32>;"
-            : "";
-      const expression =
-        mode === "signal"
-          ? "textureLoad(signal, coordinate, 0).rgb"
-          : "vec3f(values[u32(coordinate.y) * extent.x + u32(coordinate.x)])";
+    this.pipelines = ["inactive", "signal", "diagnostic", "samples", "variance", "normal", "roughness", "sampling", "reprojection-reason"].map((mode) => {
+      let declarations = "@group(0) @binding(0) var signal: texture_2d<f32>;";
+      let body = "let rgb = vec3f(values[u32(coordinate.y) * extent.x + u32(coordinate.x)]);";
+      let coordinates = `let extent = textureDimensions(signal);
+  let coordinate = vec2i(min(vec2u(uv * vec2f(extent)), extent - vec2u(1u)));`;
+      switch (mode) {
+        case "inactive":
+          declarations = "";
+          coordinates = "";
+          body = "let rgb = vec3f(0.0);";
+          break;
+        case "signal":
+          declarations += `
+@group(0) @binding(1) var<storage, read> exposure: array<f32>;
+${SSSR_COLOR_WGSL}`;
+          body = `let radiance = max(sssr_to709(textureLoad(signal, coordinate, 0).rgb) / max(exposure[0], 1e-20), vec3f(0.0));
+  let rgb = radiance / (vec3f(1.0) + radiance);`;
+          break;
+        case "diagnostic":
+        case "sampling":
+        case "reprojection-reason":
+          declarations += "\n@group(0) @binding(1) var<storage, read> values: array<f32>;";
+          if (mode === "sampling") {
+            body = `let reason = u32(values[u32(coordinate.y) * extent.x + u32(coordinate.x)]);
+  var rgb = vec3f(0.0);
+  switch (reason) {
+    case 1u: { rgb = vec3f(0.05, 0.25, 1.0); }
+    case 2u: { rgb = vec3f(1.0, 0.3, 0.02); }
+    case 3u: { rgb = vec3f(1.0, 0.05, 0.6); }
+    case 4u: { rgb = vec3f(0.05, 0.8, 0.15); }
+    case 5u: { rgb = vec3f(1.0); }
+    default: {}
+  }`;
+          } else if (mode === "reprojection-reason") {
+            body = `let reason = u32(values[u32(coordinate.y) * extent.x + u32(coordinate.x)]);
+  var rgb = vec3f(0.0);
+  switch (reason) {
+    case 1u: { rgb = vec3f(1.0, 0.0, 0.0); }
+    case 2u: { rgb = vec3f(1.0, 0.3, 0.02); }
+    case 3u: { rgb = vec3f(1.0, 0.05, 0.6); }
+    case 4u: { rgb = vec3f(1.0, 0.8, 0.0); }
+    case 5u: { rgb = vec3f(0.05, 0.25, 1.0); }
+    case 6u: { rgb = vec3f(0.05, 0.8, 0.15); }
+    case 7u: { rgb = vec3f(0.0, 1.0, 1.0); }
+    default: {}
+  }`;
+          }
+          break;
+        case "samples":
+          body = `let samples = textureLoad(signal, coordinate, 0).y;
+  let t = clamp((samples - 1.0) / 31.0, 0.0, 1.0);
+  let rgb = select(vec3f(0.0), vec3f(1.0 - t, min(2.0 * t, 1.0), max(2.0 * t - 1.0, 0.0)), samples > 0.0);`;
+          break;
+        case "variance":
+          body = "let rgb = vec3f(sqrt(clamp(textureLoad(signal, coordinate, 0).x, 0.0, 1.0)));";
+          break;
+        case "normal":
+        case "roughness":
+          declarations = `${SSSR_FRAME_WGSL}
+@group(0) @binding(0) var<storage, read> receivers: array<u32>;
+@group(0) @binding(1) var<uniform> frame: SssrFrame;
+${SSSR_RECEIVER_WGSL}`;
+          coordinates = `let extent = frame.dimensions.xy;
+  let coordinate = vec2u(min(vec2u(uv * vec2f(extent)), extent - vec2u(1u)));
+  let receiver = sssr_receiver(coordinate.y * extent.x + coordinate.x);
+  let lobe = select(receiver.base, receiver.coat, frame.dimensions.w == 1u);
+  let valid = (u32(receiver.baseline.w) & 1u) != 0u;`;
+          body = mode === "normal"
+            ? "let rgb = select(vec3f(0.0), lobe.xyz * inverseSqrt(max(dot(lobe.xyz, lobe.xyz), 1e-20)) * 0.5 + vec3f(0.5), valid);"
+            : "let rgb = select(vec3f(0.0), vec3f(sqrt(max(lobe.w, 0.0))), valid);";
+          break;
+      }
       const code = `${FULLSCREEN_TRIANGLE_VERTEX_WGSL.replace("fn main(", "fn vs_main(")}
 ${declarations}
 @fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
-  ${
-    mode === "inactive"
-      ? "return vec4f(0.0, 0.0, 0.0, 1.0);"
-      : `let extent = textureDimensions(signal);
-  let coordinate = vec2i(min(vec2u(uv * vec2f(extent)), extent - vec2u(1u)));
-  return vec4f(${expression}, 1.0);`
-  }
+  ${coordinates}
+  ${body}
+  return vec4f(rgb, 1.0);
 }`;
       const module = device.createShaderModule({ code, label: `SSSR/debug ${mode}` });
       return new PreparedRenderPipeline(device, {
@@ -63,47 +150,45 @@ ${declarations}
     });
   }
 
-  encode(
-    command: ShadeGPUCommandContext,
-    output: unknown,
-    view: string,
-    lobe: 0 | 1,
-    runtime: SssrRuntime | null,
-    diagnostic?: GPUBuffer
-  ): void {
-    const signal =
-      runtime === null
-        ? null
-        : view === RenderDebugView.ScreenSpaceReflectionResolve
-          ? lobe === 0
-            ? runtime.frame.basePrefilter
-            : runtime.frame.coatPrefilter
-          : lobe === 0
-            ? runtime.frame.base
-            : runtime.frame.coat;
-    const index = runtime === null ? 0 : diagnostic ? 2 : 1;
-    const pipeline = this.pipelines[index]!;
+  encode(command: ShadeGPUCommandContext, output: unknown, view: string, lobe: 0 | 1,
+    runtime: SssrRuntime | null, diagnostic?: GPUBuffer): void {
+    const index = sssrDebugPipeline(view, runtime !== null);
+    const pipeline = this.pipelines[index]!.requirePrepared();
     const pass = beginNativeRenderPass(command.gpu_encoder, 183, {
       label: "SSSR/debug selected lobe",
       colorAttachments: [{ view: resolveTextureView(output), loadOp: "clear", storeOp: "store" }]
     });
-    pass.setPipeline(pipeline.requirePrepared());
-    if (signal) {
-      let signalView = this.views.get(signal);
-      if (!signalView) {
-        signalView = signal.createView();
-        this.views.set(signal, signalView);
+    pass.setPipeline(pipeline);
+    if (runtime !== null) {
+      const frame = runtime.frame;
+      let entries: GPUBindGroupEntry[];
+      if (index === 5 || index === 6) {
+        entries = [
+          { binding: 0, resource: { buffer: frame.receivers } },
+          { binding: 1, resource: { buffer: frame.uniforms[lobe] } }
+        ];
+      } else {
+        const signal = index === 3 || index === 4
+          ? lobe === 0 ? frame.baseStatistics : frame.coatStatistics
+          : view === RenderDebugView.ScreenSpaceReflectionResolve
+            ? lobe === 0 ? frame.basePrefilter : frame.coatPrefilter
+            : lobe === 0 ? frame.base : frame.coat;
+        let signalView = this.views.get(signal);
+        if (!signalView) {
+          signalView = signal.createView();
+          this.views.set(signal, signalView);
+        }
+        entries = [{ binding: 0, resource: signalView }];
+        if (index === 2 || index === 7 || index === 8) {
+          if (!diagnostic) {
+            throw new Error("SSSR diagnostic view lacks its producer buffer");
+          }
+          entries.push({ binding: 1, resource: { buffer: diagnostic } });
+        } else if (index === 1) {
+          entries.push({ binding: 1, resource: { buffer: frame.currentExposure, size: 4 } });
+        }
       }
-      pass.setBindGroup(
-        0,
-        this.groups.create(command.device, {
-          layout: pipeline.requirePrepared().getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: signalView },
-            ...(diagnostic ? [{ binding: 1, resource: { buffer: diagnostic } }] : [])
-          ]
-        })
-      );
+      pass.setBindGroup(0, this.groups.create(command.device, { layout: pipeline.getBindGroupLayout(0), entries }));
     }
     pass.draw(3);
     pass.end();

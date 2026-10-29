@@ -1,6 +1,6 @@
 ---
 id: eengine-sssr-execution-2026-10
-state: current
+state: history
 verifies:
   files:
     - docs/next-design/eengine-sssr-2026-10.md
@@ -29,7 +29,7 @@ verifies:
 
 # SSSR 执行计划
 
-> 后续方向更新（2026-10-17）：本文保留本模块已实现合同与原验证结果；正文中的“下一模块/Local Probes边界”仅指当时停止点。当前模块由workstream导航至[Surface Cache GI设计](../next-design/eengine-surface-cache-gi-2026-10.md)与[执行](../next-execution/eengine-surface-cache-gi-execution-2026-10.md)，不再据旧停止点启动传统GI路线。
+> 2026-10-30：本记录转为历史，保留首次移植的实施、失败、验证及限制，不追认后续效果/性能完成。当前目标与待实施单元分别见[SSSR重构设计](../next-design/eengine-sssr-reconstruction-2026-10.md)和[执行计划](eengine-sssr-reconstruction-execution-2026-10.md)。新模块尚未编码；本文旧停止点不再调度未来模块。
 
 唯一细设计为[SSSR设计](../next-design/eengine-sssr-2026-10.md)，粗路线由workstream.roadmap导航。设计提交为`93fe6822`，SSR-1提交为`cfe39af5`；用户继续授权SSR-2，现已完成生产闭包和本模块集中验证。详细状态与实际结果只在这里维护；停在Local Probes模块边界，不预建Local Probes/SSGI细计划。
 
