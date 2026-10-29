@@ -1,0 +1,6 @@
+{
+  "id": "sssr-kitchen",
+  "title": "SSSR / Kitchen Lab",
+  "description": "纯程序几何 SSSR 实验场：最终画面、Hit/Miss、空间预滤波和时域反射观察。",
+  "tags": ["module", "sssr", "screen-space-reflections", "cooked", "webgpu"]
+}

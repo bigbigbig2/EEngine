@@ -27,6 +27,13 @@ ${SSSR_COMMON_WGSL}
 // Source 16x16 halo, four 8x8 loads. F32 shared deliberately avoids the
 // source's half-packed HDR reduction overflow; storage remains RGBA16F Rec2020.
 var<workgroup> shared_radiance: array<vec4f, 256>;
+const SSSR_LOCAL_NEIGHBORHOOD_KERNEL = array<f32, 5>(
+  1.0,
+  0.8869204521179199,
+  0.6187834143638611,
+  0.3395955264568329,
+  0.14660696685314178,
+);
 fn sssr_shared_index(pixel: vec2i) -> u32 {
   return u32(pixel.y * 16 + pixel.x);
 }
@@ -49,8 +56,9 @@ fn sssr_local_moments(center: vec2i) -> SssrMoments {
   var variance = vec3f(0.0);
   var total_weight = 0.0;
   for (var y = -4; y <= 4; y++) {
+    let weight_y = SSSR_LOCAL_NEIGHBORHOOD_KERNEL[u32(abs(y))];
     for (var x = -4; x <= 4; x++) {
-      let weight = exp(-3.0 * f32(x * x) / 25.0) * exp(-3.0 * f32(y * y) / 25.0);
+      let weight = SSSR_LOCAL_NEIGHBORHOOD_KERNEL[u32(abs(x))] * weight_y;
       let radiance = shared_radiance[sssr_shared_index(center + vec2i(x, y))].xyz;
       total_weight += weight;
       mean += radiance * weight;

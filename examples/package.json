@@ -38,7 +38,10 @@
     "demo:ao-room": "vite --config modules/xegtao-living-room/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/xegtao-living-room/index.html",
     "cook:ao-room": "node modules/xegtao-living-room/cook.mjs",
     "typecheck:ao-room": "tsc --noEmit -p modules/xegtao-living-room/tsconfig.json",
-    "build:ao-room": "vite build --config modules/xegtao-living-room/vite.config.ts"
+    "build:ao-room": "vite build --config modules/xegtao-living-room/vite.config.ts",
+    "demo:sssr-kitchen": "vite --config modules/sssr-kitchen/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/sssr-kitchen/index.html",
+    "typecheck:sssr-kitchen": "tsc --noEmit -p modules/sssr-kitchen/tsconfig.json",
+    "build:sssr-kitchen": "vite build --config modules/sssr-kitchen/vite.config.ts"
   },
   "dependencies": {
     "astronomy-engine": "2.1.19",
