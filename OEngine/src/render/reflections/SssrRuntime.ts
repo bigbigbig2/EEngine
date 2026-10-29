@@ -2,12 +2,12 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import { SSSR_CLASSIFY_WGSL } from "../../shaders/sssr_classify.js";
+import { sssrClassifyWgsl } from "../../shaders/sssr_classify.js";
 import { SSSR_INTERSECT_WGSL } from "../../shaders/sssr_intersect.js";
 import { SSSR_REPROJECT_WGSL } from "../../shaders/sssr_reproject.js";
 import { SSSR_PREFILTER_WGSL } from "../../shaders/sssr_prefilter.js";
 import { SSSR_RESOLVE_TEMPORAL_WGSL } from "../../shaders/sssr_resolve_temporal.js";
-import { SSSR_COMPOSITE_WGSL, SSSR_SNAPSHOT_WGSL } from "../../shaders/sssr_composite.js";
+import { SSSR_FINISH_WGSL } from "../../shaders/sssr_composite.js";
 import {
   SSSR_DEPTH_COPY_WGSL,
   SSSR_DEPTH_REDUCE_WGSL,
@@ -22,6 +22,8 @@ import {
   SSSR_UNIFORM_BYTES,
   type SssrCapacity,
   type SssrLobeCount,
+  type SssrDiagnosticMode,
+  type SssrSignalCaptureMode,
   type SssrMemorySettings
 } from "./SssrAbi.js";
 import {
@@ -64,9 +66,16 @@ export interface SssrFrameInput {
   /** A real debug consumer supplies a transient 4P storage buffer. No optional
    * diagnostic allocation survives when that consumer disappears. */
   readonly diagnostic?: {
-    readonly mode: "hit-confidence" | "history-acceptance" | "sampling" | "reprojection-reason";
+    readonly mode: SssrDiagnosticMode;
     readonly lobe: 0 | 1;
     readonly buffer: GPUBuffer;
+  };
+  /** FrameGraph-owned debug snapshot, copied before raw/scratch aliasing.
+   * Reprojected values are valid only on this lobe's current eligible domain. */
+  readonly capture?: {
+    readonly mode: SssrSignalCaptureMode;
+    readonly lobe: 0 | 1;
+    readonly texture: GPUTexture;
   };
 }
 
@@ -80,8 +89,7 @@ type Stage =
   | "reproject"
   | "prefilter"
   | "resolve"
-  | "composite"
-  | "snapshot";
+  | "finish";
 
 interface LobeResources {
   readonly radiance: readonly [GPUTexture, GPUTexture];
@@ -237,7 +245,7 @@ export class SssrRuntime {
       ["args", SSSR_INDIRECT_WGSL, [uniform(0), storage(1, false), storage(2, true)], false],
       [
         "classify",
-        SSSR_CLASSIFY_WGSL,
+        sssrClassifyWgsl(this.device.features.has("subgroups")),
         [
           sampled(0),
           storage(1, true),
@@ -323,12 +331,11 @@ export class SssrRuntime {
         true
       ],
       [
-        "composite",
-        SSSR_COMPOSITE_WGSL,
-        [sampled(0), sampled(1), sampled(2), output(3, "rgba16float")],
+        "finish",
+        SSSR_FINISH_WGSL,
+        [sampled(0), sampled(1), sampled(2), output(3, "rgba16float"), output(4, "rgba16float", "2d-array"), output(5, "r32float")],
         true
-      ],
-      ["snapshot", SSSR_SNAPSHOT_WGSL, [output(0, "rgba16float", "2d-array"), output(1, "r32float")], true]
+      ]
     ];
     const entries = await Promise.all(
       definitions.map(async ([stage, code, bindings, common]) => {
@@ -357,17 +364,18 @@ export class SssrRuntime {
 
   /** False means only fence-retired work prevents admission. A real capacity or
    * input error throws; no resolution/quality fallback hides it. */
-  canAdmit(width: number, height: number, diagnostic = false, lobeCount: SssrLobeCount = 2): boolean {
+  canAdmit(width: number, height: number, diagnostic = false, lobeCount: SssrLobeCount = 2, signalCapture = false): boolean {
     this.assertLive();
-    const capacity = planSssrCapacity(width, height, this.device.limits, this.memory, diagnostic, lobeCount);
+    const capacity = planSssrCapacity(width, height, this.device.limits, this.memory, diagnostic, lobeCount, signalCapture);
+    const debugBytes = ((diagnostic ? 4 : 0) + (signalCapture ? 8 : 0)) * capacity.pixels;
     const active = this.active;
     const replacement = !active || active.capacity.width !== width || active.capacity.height !== height || active.capacity.lobeCount !== lobeCount;
-    const charge = capacity.activeBytes - SSSR_NOISE_BYTES - (diagnostic ? capacity.pixels * 4 : 0);
+    const charge = capacity.activeBytes - SSSR_NOISE_BYTES - debugBytes;
     const required =
       SSSR_NOISE_BYTES +
       (active?.charge ?? 0) +
       (replacement ? charge : 0) +
-      (diagnostic ? capacity.pixels * 4 : 0);
+      debugBytes;
     if (required > this.memory.ownerMaxBytes) {
       throw new RangeError("SSSR owner cannot hold the complete active/candidate extent");
     }
@@ -389,9 +397,11 @@ export class SssrRuntime {
       this.device.limits,
       this.memory,
       input.diagnostic !== undefined,
-      input.lobeCount
+      input.lobeCount,
+      input.capture !== undefined
     );
     this.validateInputs(input, capacity);
+    const debugBytes = ((input.diagnostic ? 4 : 0) + (input.capture ? 8 : 0)) * capacity.pixels;
     const historyKey = screenSpaceReflectionsHistoryKey(settings);
     let set = this.active;
     if (
@@ -401,9 +411,9 @@ export class SssrRuntime {
       set.capacity.lobeCount !== input.lobeCount ||
       set.borrowedOutput !== (input.output !== undefined)
     ) {
-      const charge = capacity.activeBytes - SSSR_NOISE_BYTES - (input.diagnostic ? capacity.pixels * 4 : 0);
+      const charge = capacity.activeBytes - SSSR_NOISE_BYTES - debugBytes;
       const withoutRetired =
-        SSSR_NOISE_BYTES + (this.active?.charge ?? 0) + charge + (input.diagnostic ? capacity.pixels * 4 : 0);
+        SSSR_NOISE_BYTES + (this.active?.charge ?? 0) + charge + debugBytes;
       if (withoutRetired > this.memory.ownerMaxBytes) {
         throw new RangeError("SSSR owner cannot hold active and candidate worksets");
       }
@@ -412,11 +422,11 @@ export class SssrRuntime {
       }
       set = this.allocate(capacity, input.output);
     } else if (
-      this.reservedBytes + (input.diagnostic ? capacity.pixels * 4 : 0) >
+      this.reservedBytes + debugBytes >
       this.memory.ownerMaxBytes
     ) {
       if (
-        this.reservedBytes - this.retiredBytes + (input.diagnostic ? capacity.pixels * 4 : 0) >
+        this.reservedBytes - this.retiredBytes + debugBytes >
         this.memory.ownerMaxBytes
       ) {
         throw new RangeError("SSSR diagnostic consumer exceeds the owner memory ceiling");
@@ -446,6 +456,7 @@ export class SssrRuntime {
   private validateInputs(input: SssrFrameInput, capacity: SssrCapacity): void {
     const textures: readonly (readonly [GPUTexture, GPUTextureFormat])[] = [
       ...(input.output ? [[input.output, "rgba16float"] as const] : []),
+      ...(input.capture ? [[input.capture.texture, "rgba16float"] as const] : []),
       [input.depth, "depth32float"],
       [input.opaqueRadiance, "rgba16float"],
       [input.seed, "rgba32float"],
@@ -495,9 +506,18 @@ export class SssrRuntime {
         (input.diagnostic.buffer.usage & (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST)) !==
           (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST) ||
         ![0, 1].includes(input.diagnostic.lobe) ||
-        !["hit-confidence", "history-acceptance", "sampling", "reprojection-reason"].includes(input.diagnostic.mode))
+        !["hit-confidence", "history-acceptance", "sampling", "reprojection-reason", "endpoint-length"].includes(input.diagnostic.mode))
     ) {
       throw new RangeError("SSSR diagnostic consumer must supply a full 4P buffer and valid mode/lobe");
+    }
+    if (input.capture && (
+      !["raw", "reprojected"].includes(input.capture.mode) ||
+      !Number.isInteger(input.capture.lobe) || input.capture.lobe < 0 || input.capture.lobe >= input.lobeCount ||
+      input.capture.texture === input.output || input.capture.texture === input.opaqueRadiance ||
+      input.capture.texture === input.environment || input.capture.texture.mipLevelCount !== 1 ||
+      (input.capture.texture.usage & (GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING)) !==
+        (GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING))) {
+      throw new RangeError("SSSR signal capture requires a distinct complete writable texture and a demanded lobe");
     }
     for (const key of [
       "projection",
@@ -545,7 +565,8 @@ export class SssrRuntime {
         input.diagnostic
           ? input.diagnostic.mode === "hit-confidence" ? 1
             : input.diagnostic.mode === "history-acceptance" ? 2
-              : input.diagnostic.mode === "sampling" ? 3 : 4
+              : input.diagnostic.mode === "sampling" ? 3
+                : input.diagnostic.mode === "reprojection-reason" ? 4 : 5
           : 0
       ],
       8
@@ -798,6 +819,11 @@ export class SssrRuntime {
         set.args,
         0
       );
+      if (input.capture?.lobe === lobe && input.capture.mode === "raw") {
+        encoder.copyTextureToTexture(
+          { texture: resources.radiance[write] }, { texture: input.capture.texture }, [input.width, input.height]
+        );
+      }
       this.dispatchCommon(
         encoder,
         "reproject",
@@ -825,6 +851,11 @@ export class SssrRuntime {
         set.args,
         12
       );
+      if (input.capture?.lobe === lobe && input.capture.mode === "reprojected") {
+        encoder.copyTextureToTexture(
+          { texture: set.reprojected }, { texture: input.capture.texture }, [input.width, input.height]
+        );
+      }
       // Old history is dead only now. Initialize the complete prefilter image
       // from CURRENT raw radiance: inactive tiles still supply environment halo.
       encoder.copyTextureToTexture(
@@ -876,24 +907,15 @@ export class SssrRuntime {
     const common = this.commonGroup(set, input, 0);
     this.dispatchCommon(
       encoder,
-      "composite",
+      "finish",
       common,
       [
         [0, this.view(input.opaqueRadiance)],
         [1, this.view(set.lobes[0]!.radiance[write])],
         [2, this.view((set.lobes[1] ?? set.lobes[0]!).radiance[write])],
-        [3, this.view(input.output ?? set.output!)]
-      ],
-      Math.ceil(input.width / 8),
-      Math.ceil(input.height / 8)
-    );
-    this.dispatchCommon(
-      encoder,
-      "snapshot",
-      common,
-      [
-        [0, this.view(set.normalHistory, true)],
-        [1, this.view(set.depthHistory)]
+        [3, this.view(input.output ?? set.output!)],
+        [4, this.view(set.normalHistory, true)],
+        [5, this.view(set.depthHistory)]
       ],
       Math.ceil(input.width / 8),
       Math.ceil(input.height / 8)
@@ -1077,6 +1099,7 @@ export class SssrRuntime {
     readonly receivers: GPUBuffer;
     readonly uniforms: readonly GPUBuffer[];
     readonly currentExposure: GPUBuffer;
+    readonly capturedSignal: GPUTexture | undefined;
   } {
     const pending = this.requirePending();
     const { set, write } = pending;
@@ -1096,7 +1119,8 @@ export class SssrRuntime {
       capacity: set.capacity,
       receivers: pending.input.receivers,
       uniforms: set.uniforms,
-      currentExposure: pending.input.currentExposure
+      currentExposure: pending.input.currentExposure,
+      capturedSignal: pending.input.capture?.texture
     };
   }
 

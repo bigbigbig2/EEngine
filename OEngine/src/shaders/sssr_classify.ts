@@ -1,8 +1,52 @@
 import { SSSR_COMMON_WGSL } from "./sssr_common.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
 
-// AMD MIT, classify_tiles.h. Portable workgroup prefix replaces wave intrinsics.
-export const SSSR_CLASSIFY_WGSL = /* wgsl */ `
+// AMD MIT, classify_tiles.h. Both compaction executions preserve the same
+// explicit screen-quad qualification; subgroup lane IDs never encode a quad.
+export function sssrClassifyWgsl(subgroups: boolean): string {
+  const compaction = subgroups ? /* wgsl */ `
+  let count = subgroupAdd(select(0u, 1u, needs_ray));
+  let offset = subgroupExclusiveAdd(select(0u, 1u, needs_ray));
+  let leader = subgroupElect();
+  var range = 0u;
+  if (leader && count > 0u) {
+    range = atomicAdd(&counts[0], count);
+  }
+  let base = subgroupBroadcastFirst(range);
+  if (lane == 0u && atomicLoad(&tile_count) > 0u) {
+    let slot = atomicAdd(&counts[1], 1u);
+    tiles[slot] = group.y * frame.capacity.x + group.x;
+  }
+  if (needs_ray) {
+    rays[base + offset] = vec2u(sssr_index(pixel), flags);
+  }
+` : /* wgsl */ `
+  for (var offset = 1u; offset < 64u; offset *= 2u) {
+    var neighbor = 0u;
+    if (lane >= offset) {
+      neighbor = prefix[lane - offset];
+    }
+    workgroupBarrier();
+    prefix[lane] += neighbor;
+    workgroupBarrier();
+  }
+  if (lane == 0u) {
+    ray_base = 0u;
+    if (prefix[63] > 0u) {
+      ray_base = atomicAdd(&counts[0], prefix[63]);
+    }
+    if (atomicLoad(&tile_count) > 0u) {
+      let slot = atomicAdd(&counts[1], 1u);
+      tiles[slot] = group.y * frame.capacity.x + group.x;
+    }
+  }
+  workgroupBarrier();
+  if (needs_ray) {
+    rays[ray_base + prefix[lane] - 1u] = vec2u(sssr_index(pixel), flags);
+  }
+`;
+  return /* wgsl */ `
+${subgroups ? "enable subgroups;" : ""}
 ${SSSR_COMMON_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 @group(1) @binding(0) var previous_statistics: texture_2d<f32>;
@@ -17,8 +61,7 @@ ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 @group(1) @binding(9) var<storage, read_write> debug_values: array<f32>;
 var<workgroup> eligible_lanes: array<u32, 64>;
 var<workgroup> copies: array<u32, 64>;
-var<workgroup> prefix: array<u32, 64>;
-var<workgroup> ray_base: u32;
+${subgroups ? "" : "var<workgroup> prefix: array<u32, 64>;\nvar<workgroup> ray_base: u32;"}
 var<workgroup> tile_count: atomic<u32>;
 
 @compute @workgroup_size(64)
@@ -54,6 +97,9 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     // Negative means there is no finite endpoint. A valid zero length is
     // distinct and remains eligible for the donor's virtual reprojection.
     textureStore(ray_length, vec2i(pixel), vec4f(-1.0));
+    if (frame.state.w == 5u && frame.capacity.w == frame.dimensions.w) {
+      debug_values[index] = -2.0;
+    }
   }
   eligible_lanes[lane] = select(0u, 1u, eligible);
   if (lane == 0u) {
@@ -87,7 +133,7 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     debug_values[sssr_index(pixel)] = f32(select(sampling_reason, 4u, eligible && !needs_ray));
   }
   copies[lane] = select(0u, 1u, eligible && !needs_ray);
-  prefix[lane] = select(0u, 1u, needs_ray);
+  ${subgroups ? "" : "prefix[lane] = select(0u, 1u, needs_ray);"}
   if (eligible) {
     atomicAdd(&tile_count, 1u);
   }
@@ -100,28 +146,7 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
       flags |= copies[sssr_lane(local ^ vec2u(1u, 1u))] << 2u;
     }
   }
-  for (var offset = 1u; offset < 64u; offset *= 2u) {
-    var neighbor = 0u;
-    if (lane >= offset) {
-      neighbor = prefix[lane - offset];
-    }
-    workgroupBarrier();
-    prefix[lane] += neighbor;
-    workgroupBarrier();
-  }
-  if (lane == 0u) {
-    ray_base = 0u;
-    if (prefix[63] > 0u) {
-      ray_base = atomicAdd(&counts[0], prefix[63]);
-    }
-    if (atomicLoad(&tile_count) > 0u) {
-      let slot = atomicAdd(&counts[1], 1u);
-      tiles[slot] = group.y * frame.capacity.x + group.x;
-    }
-  }
-  workgroupBarrier();
-  if (needs_ray) {
-    rays[ray_base + prefix[lane] - 1u] = vec2u(sssr_index(pixel), flags);
-  }
+${compaction}
 }
 `;
+}

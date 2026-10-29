@@ -39,4 +39,10 @@ npm run build:sssr-kitchen
 
 Prefilter/Temporal 的入射辐射调试现在先反曝光并从 Rec2020 转为 Rec709，再以 c/(1+c) 显示；它是诊断亮度映射，不冒充最终 PBR 着色或源数据的无损编码。所有这些调试输出直接显示生产中间产品，不再经过最终颜色 FSR3。因此最终画面开启 Native AA，并不意味着 Sampling/History 调试也被颜色 AA 平滑。
 
+Raw 是实际追踪及quad copy之后、空间降噪之前的辐射；Reprojected 是本帧选中的真实历史候选。二者只显示当前有效receiver域，按当前所选lobe在scratch覆盖前复制到8P临时纹理，退出视图后不再创建或复制。Endpoint使用按需4P buffer：黑色未追踪、紫色无效、橙色有效零长度、绿色亮度为`log2(1+世界长度)/8`。有效endpoint不等于有效屏幕命中。无需求的coat视图保持inactive。
+
+新Balanced默认方差增发阈值`.0016`，是本地明确的质量/成本配置；源sample默认0。High仍为每quad4条、完整相同trace和denoiser。三条地面、真实coat和maxRoughness=.60不因性能采样缩减。
+
+`node validation/labs/sssr-kitchen/reconstruction.mjs --fixed-path --label=final`集中保存新闭包的总览/移动、High/Balanced、三个新增视图及开关/移动目标截图，并保存静止48帧/移动24帧GPU原始采样和温度/频率快照。`--baseline --cost-only --fixed-path --label=before-final`仅访问5183的历史验证checkout；两版使用同一按提交帧推进的真实相机路径，不是生产A/B后端。原控制器按键移动证据仍由`gallery/diagnose`及reconstruction默认模式提供。输出在`.local/validation/sssr-reconstruction-2026-10-30/`；不覆盖旧评审。`analyze-diagnostics.mjs <输出目录>`统计实际诊断PNG。温控/时钟没有锁定，详见模块执行记录，不能把任意两组FPS当严格收益。
+
 `node validation/labs/sssr-kitchen/diagnose.mjs` 保存 19 张诊断图和两段 24 帧采样，确认真实按键移动改变相机位置；`--reasons-only` 补充三张接受/拒绝原因图。`analyze-diagnostics.mjs` 在捕获后无损解码 PNG 并统计诊断颜色，不使用本帧 GPU→CPU 工作控制。输出位于 `.local/validation/sssr-review-2026-10-30/`。不同视图的 jitter phase 不同，跨图百分比是近似比较，不是同帧 MRT dump。`capture.mjs` 会显式关闭默认 Native AA，继续用于单独观察 SSSR 成本。

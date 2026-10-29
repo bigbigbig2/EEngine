@@ -52,6 +52,7 @@ let animationTime = 0;
 let previousMetricsTime = performance.now();
 let previousMetricsFrame = 0;
 let submittedFps = 0;
+let reflectionProfile: "off" | "base" | "base-coat" = "off";
 const gpuErrors: string[] = [];
 
 function neutralEnvironment(): ShadeTexture {
@@ -103,6 +104,9 @@ function applySettings(): void {
     "screen-space-reflection-roughness": "实际 Receiver 的感知粗糙度 sqrt(alpha)，越白越粗糙。",
     "screen-space-reflection-sampling": "蓝=基础射线，橙=方差增发，粉=边界补发，绿=quad 复制，白=镜面独立射线。",
     "screen-space-reflection-reprojection-reason": "红=全局 reset，橙=motion 无效，粉=hard replacement，黄=surface 辐射拒绝/出屏，蓝=几何拒绝，绿=surface 接受，青=virtual 接受。",
+    "screen-space-reflection-raw": "实际 Main 追踪后、降噪前的辐射；仅显示当前有效反射接收面，不经过 FSR3 显示累积。",
+    "screen-space-reflection-reprojected": "实际重投影历史候选；黑色有效面可能是历史拒绝，结合 Reason/Samples 观察。",
+    "screen-space-reflection-endpoint": "黑=未追踪，紫=无效终点，橙=有效零长度；绿亮度=log2(1+世界长度)/8。终点有效不等于屏幕命中。",
   };
   element("hint").textContent = notes[view] ?? notes.none;
   settingsFrame = renderer.frame_count;
@@ -141,6 +145,7 @@ function report() {
     camera: { position: camera.transform.position.toArray(), forward: camera.transform.forward.toArray() },
     reflections: renderer?.screenSpaceReflectionsSettings ?? null,
     reflectionLobe: renderer?.screenSpaceReflectionDebugLobe ?? 0,
+    reflectionProfile,
     lighting: scene.physical_environment.lightingDiagnostic,
     temporal: initialized && !disposed ? renderer?.temporalHistoryEvidence() ?? null : null,
     fsr3Enabled: input("fsr3").checked,
@@ -389,11 +394,20 @@ const metricsTimer = window.setInterval(() => {
   previousMetricsFrame = renderer.frame_count;
   previousMetricsTime = now;
   element("fps").textContent = `${submittedFps.toFixed(1)} FPS · ${canvas.width} × ${canvas.height}`;
+  reflectionProfile = renderer.graphics.render_world.runtime(scene)?.nativeMaterials?.reflectionProfile ?? "off";
+  const temporal = renderer.temporalHistoryEvidence();
+  const reconstruction = temporal.reconstruction === "fsr3"
+    ? temporal.temporalPolicy === "native" ? "FSR3 Native AA" : "FSR3 Upscaling"
+    : "颜色时域关闭";
+  const lobes = reflectionProfile === "base-coat" ? 2 : reflectionProfile === "base" ? 1 : 0;
+  element("pipeline").textContent = `${reconstruction} · ${lobes} 个反射 lobe · 方差阈值 ${renderer.screenSpaceReflectionsSettings.varianceThreshold}`;
   element("metrics").textContent = JSON.stringify({
     frame: renderer.frame_count,
     geometry: { primitives: ["BoxGeometry", "UV sphere"], meshCount },
     reflections: renderer.screenSpaceReflectionsSettings,
     reflectionDebugLobe: renderer.screenSpaceReflectionDebugLobe,
+    reflectionProfile,
+    temporal,
     resolution: renderer.resolutionEvidence(),
     submission: renderer.frameSubmissionEvidence(),
     gpuErrors

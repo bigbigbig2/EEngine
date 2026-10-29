@@ -36,7 +36,7 @@ verifies:
 |---|---|---|
 | SR1 历史资格与协作降噪内核 | 已完成，见§7 | endpoint→候选→重投影→完整矩/滤波→反射历史及对应数值/事务闭合 |
 | SR2 按需发布与自适应反射工作 | 已完成，见§8 | immutable capability→Native receiver→FrameProgram→全部 lobe consumers/capacity/profile 原子切换 |
-| SR3 GPU 执行、合成与场景收口 | 待实施 | subgroup compaction、融合 finish、debug/demo、全部组合生命周期与集中画面/成本结果 |
+| SR3 GPU 执行、合成与场景收口 | 已完成，见§9 | subgroup compaction、融合 finish、debug/demo、全部组合生命周期与集中画面/成本结果 |
 
 这三个单元按实际热路径与 ownership 分组，不按文件、pass 或每条测试建立小阶段。开始实施后先连续完成单元，必要 typecheck/compile 用于定位真实断链；不每个 patch 跑完整浏览器/benchmark，不靠 patch→测试→猜参数的循环实现设计。每单元结束做 architecture self-review 与直接相关的集中验证，GPU 作业串行；随后在已获实施授权范围内推进下一单元。
 
@@ -173,3 +173,58 @@ production原1080p High双lobe大覆盖fixture补按需timestamp：22个SSSR com
 ### 成本复核
 
 base-only比固定双lobe少`40P+16T`活动逻辑字节（含借用receiver），队列仍P/Tile完整上界，正常FrameGraph池可能保留更大物理buffer，不能据逻辑差额宣称等量显存已归还。双lobe总量同阶，1080p实际owner207,963,092B/reserved290,910,096B仍有界；本轮High fixture仍22 compute pass，finish融合与subgroup尚未执行。无新材质求值、全屏GBuffer、history、submit或GPU→CPU工作控制；profile proof仅dirty publication执行。完整展厅静止/运动与Balanced/High成本留SR3集中核对。
+
+## 9. SR3实施、返工与模块关闭 · 2026-10-30
+
+**SR1→SR2→SR3闭包已完成。** 基线`06f9dae9`、SR1`bc56f414`、SR2`0c62aa87`；本单元复核后独立提交。停在本模块边界，不自动开始Local Specular Cache、AO剩余工作、FSR3本体或全Renderer性能模块。这里的关闭指所选SSSR重构与必要验证，不意味着离屏反射、所有运动拖尾或跨设备正式性能资格完成。
+
+### 唯一生产ownership与成本复核
+
+- Classify仅对实际协商subgroups的device生成`enable subgroups`及Add/ExclusiveAdd/Elect/BroadcastFirst；所有调用在uniform流，OOB false参与。quad资格/复制仍按显式8×8屏幕坐标和shared交换，不假设lane映射或wave大小。每非空subgroup一次有界ray范围atomic，tile仍lane0唯一append；无能力device同owner执行portable完整prefix。
+- 删除独立Composite/Snapshot生产dispatch，唯一finish在两个Reproject旧guide读取之后写corrected HDR、完整L层normal/alpha和R32F depth。三storage textures合法，原能量replacement/alpha和写域不变；双lobe现21个compute pass，base-only不读不存在的coat。预热、bindings及计时消费者一起切换；完整raw→prefilter copy保留。
+- Raw在Intersect及quad copy之后、Reproject之前复制；Reprojected在scratch被下一lobe覆盖前复制。FrameGraph只为当前有效lobe消费者创建8P临时RGBA16F，退出即不再声明/复制；debug用当前guide/flags/alpha/depth资格屏蔽scratch旧域。capture必须是独立输出，不覆盖opaque/environment，容量/admission同步记8P；无需求coat仍inactive。
+- Endpoint仅按需4P诊断buffer，Classify写-2未追踪，Intersect/copy写-1无效、0有效零、正数世界长度；显示绿色log2(1+length)/8、紫色invalid、橙色zero。正常路径没有这些诊断产品/copy，没有新增history/submit/CPU控制回路。Raw/Reprojected不是Prefilter别名，也不再经过最终颜色FSR3。
+- 保54体、三条roughness地面、真实coat、maxRoughness=.60、曝光1、renderScale1和默认Native AA；增加实际Native publication的lobe需求、实际颜色重建模式及threshold显示。普通调试切换不作camera cut，颜色history仍按自己的观察模式合同失效。32提交帧仅表示观察预热。
+
+### 实际发现并返工的执行回退
+
+首轮展厅数值/生产检查通过，但High静止Reproject P50约20.906ms，旧checkout约6.300ms，不能据测试通过关闭单元。SR1对每个候选预计算四tap repair指数，并携带lower/weights/repair mask穿越搜索；协作矩还使用动态索引function-local数组。这些是无收益高税，**已在本单元返工**：
+
+1. 普通候选只做普通几何资格；最终选中后才重新获取4tap guide/depth，执行完全相同repair阈值与统计归一化。移除所有输掉候选的repair指数和repair-mask存活期，不改变接受/拒绝、曝光数值资格或源统计含义。
+2. candidate仅保普通mask/插值guide与radiance；lower/weights在值/统计获取处从UV廉价重建，减少六个scalar的跨循环存活。数值异常冷路仍重构精确合格tap混合。
+3. 两个水平中心使用四个显式vec3累计量，移除动态索引的function-local临时数组。每中心9项求和次序、81权重、F32、4.25KiB shared及全部同步不变。没有ISA数据，不声称已测出spill条数或单独分离每项原因。
+
+原首轮与仅lazy-repair结果分别保留于`.local/validation/sssr-reconstruction-2026-10-30/after-repair-precompute-regression/`和`after-lazy-repair/`，不追认为最终性能。随后compact-candidates同High静止Reproject4.714ms/Resolve2.140ms，FSR3为9.778ms；这个局部成本检查支持拒绝大临时结构，最终结果以下面的完整固定路径组为准。没有调高拒绝阈值、减少邻居、缩小场景或放宽数值容差。
+
+### 集中正确性、组合与失败分类
+
+最终新鲜build:test通过；SSSR/FrameProgram/Native-lighting合同28/28，独立algorithm GPU34项、最终production GPU28项通过，scoped/uncaptured GPU错误为空。报告为`.local/validation/sssr-sr3-algorithm-closed.json`、`sssr-sr3-full-composition-final.json`及`sssr-sr3-contract-closed.txt`。示例targeted typecheck/build通过；实际面板显示Native AA/2 lobes/.0016，SSSR关闭变0 lobe、FSR3关闭变颜色时域关闭，UI smoke及release无错误，见`sssr-sr3-ui-final.json`和`final/ui.png`。Vite保留既有WASM vendor node:module externalize与大chunk提示。
+
+production实际subgroup设备对65×49双lobe共6370个像素资格验证ray/copy唯一writer、NPOT尾、bounded counts及每个nonempty tile唯一append；portable由algorithm完整覆盖。保原独立能量/源Resolve/曝光/HDR/搜索修复/零无效endpoint、ordinary/Product/MASK、base-only→dual abort/retry、resize/退休/recovery。所有三个新debug逐像素与真实selected产品/长度的独立显示数学比较，沿原half/F32界，未放宽容差。
+
+增加真实第三device epoch的Product＋SCGI＋VSM＋AO＋SSSR＋FSR3 Native AA组合：正常Sun/VSM和AO均实际进入FrameProgram、SCGI world bank已commit、Native Product真实消费，finish HDR与独立replacement数学最大误差`.0002440752`、1739个receiver；关闭GI后owner退休，HDR与SSR保持有效。没有手写receiver或额外替代GI/阴影producer。
+
+原失败保留并分类：广义`scgi-production`在180秒超时，报告`sssr-sr3-scgi-combination.json`，没有数值结论，**不宣称该整个旧oracle通过**；其10纹理/VT/stripe/恢复资格仍不属于本次SSSR验证。改用上述真实最小组合验证本模块改变的ABI/finish/消费者边界。新增夹具首次误读不存在的`O`观察名，修为实际`corrected`；扩到第三device后暴露读回staging仅按extent/format复用，修为切epoch销毁/清空验证buffer，生产资源owner未改。原报告`sssr-sr3-combined-production-initial.json`、`sssr-sr3-full-composition-closed.json`保留。没有忽略GPU错误、跳断言或降低功能范围来通过。
+
+### 真实展厅、收敛与成本
+
+截图/报告位于`.local/validation/sssr-reconstruction-2026-10-30/index.html`；最终`final/`和历史checkout`before-final/`是新鲜串行浏览器组，历史代码固定`06f9dae9`，非生产A/B后端。1600×900、54体、曝光1、Native AA、AO/VSM/GI/Bloom off，Balanced默认及High各静止48帧/移动24帧，warmup8。两版近景沿每提交帧0.035单位的同一真实相机路径，最后位移均1.19；现有按键控制器移动及动画目标的原始记录也保留。截图已人工查看总览、近景、Raw/Temporal、Samples/Reason、Endpoint、coat与开关恢复；最终release成功、浏览器/GPU错误为空。
+
+| SSSR GPU逐帧整链 / ms | 旧P50 / P95 | 新P50 / P95 |
+|---|---:|---:|
+| Balanced 静止 | 27.904 / 53.048 | 8.961 / 47.721 |
+| Balanced 近景移动 | 46.756 / 49.573 | 16.421 / 33.231 |
+| High 静止 | 29.748 / 31.480 | 14.423 / 52.944 |
+| High 近景移动 | 49.266 / 60.444 | 29.513 / 30.251 |
+
+**温控限制是真实测量的一部分。** adapter为NVIDIA GTX1650Ti/Turing、Chrome156；采样GPU89–91°C，驱动`sw_thermal_slowdown=Active`，快照核心频率300–960MHz，显存6000MHz，未锁频。旧/新静止FSR3 P50分别9.330/4.685（Balanced）、10.711/6.854（High），因此不能把静止原始百分比全归因于代码，更不能宣布P95卡顿整体修复：High静止P95在本组反而上升。
+
+较可比较的High移动窗口中，Native Surface P50为11.684→11.390ms、FSR3为10.676→10.027ms，SSSR49.266→29.513ms（本窗口约40.1%下降）；同一路径全rate Intersect6.971→6.690ms，而Reproject12.487→6.775、Resolve11.567→3.558、Base Classify1.881→1.071、Coat Classify1.964→1.233ms，finish1.059ms替代旧composite.880＋snapshot1.117。这里逐阶段中位数不相加当整链。这个结果支持内核/调度收益，不是单靠Balanced降ray；也不是跨设备/锁频正式速度保证。
+
+High移动全部已计时GPU pass逐帧sum P50/P95为76.498/87.207→55.013/56.273ms；CPU frame窗口2.115/2.520→2.085/2.620ms，CPU encode桶1.055/1.255→1.050/1.395ms，submitted FPS短显示约12.0→17.0，仅供宿主状态。completion-observed latency P50/P95为162.170/168.370→111.625/113.435ms，含队列及两帧inflight，**不是GPU单帧时长或frame-ready最终资格**。完整原始scopes在报告；copy/clear及跨pass空隙未被这些GPU桶覆盖。所有组failed completion0、inflight上限/峰值2，不能据本组FPS推出引擎稳60。
+
+独立PNG统计使用相同总览368458个receiver：旧Balanced363862条独立ray（98.753%）→新164731（44.708%），quad copy增加；单样本29819（8.093%）→235（0.064%），近似平均samples22.93→26.31。surface辐射/出屏拒绝29852→223，virtual接受在新图占366874；有限endpoint368451、invalid7、zero0，零长度另有GPUfixture。不同视图噪声相位不同，以上是像素统计和近似跨图比较，不伪称同帧因果实验。正常最终画面反射可见，Raw颗粒和Temporal稳定信号明确分开；屏外/遮挡仍由环境补缺，镜墙仍有灰色缺失区，截图不证明全部动态拖尾消除。
+
+1080p完整双lobefixture：owner实际207963092B，reserved290910096B，receiver66355200B，transition owner208305634B/reserved291392326B，21 compute pass；没有因预期稀疏率缩队列上界。base-only24P及少`40P+16T`活动逻辑字节的真实publication/退休证明沿SR2保留，最终production重跑仍通过；本次双lobe性能表没有通过删coat制造收益。shared最大仍10KiB Prefilter；新增capture仅debug，正常常驻bytes不增。
+
+本模块已兑现历史资格、明显内核成本下降、按需资源与可解释观察闭包。没有把旧失败追认为修复，没有承诺高温设备的整帧稳定性；正式冷却/锁频长窗口、多GPU和完整动态画质资格继续留最终整链阶段，不影响这里已经完成的生产ownership切换。

@@ -90,6 +90,8 @@ test("SSSR complete viewport capacities include both lobes and skinny mip chains
     planSssrCapacity(17, 19, limits, {}, true).activeBytes - planSssrCapacity(17, 19, limits).activeBytes,
     17 * 19 * 4
   );
+  assert.equal(planSssrCapacity(17, 19, limits, {}, false, 2, true).activeBytes -
+    planSssrCapacity(17, 19, limits).activeBytes, 17 * 19 * 8);
   assert.throws(() => planSssrCapacity(3840, 2160, limits), /binding capacity/);
   const large = planSssrCapacity(
     3840,

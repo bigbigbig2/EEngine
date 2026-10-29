@@ -42,6 +42,7 @@
       <h1>反射材质展厅</h1>
       <div id="phase">初始化</div>
       <div id="fps">等待帧率</div>
+      <div id="pipeline">等待实际渲染路径</div>
       <p>鼠标拖动环顾；<kbd>WASD</kbd> 移动，<kbd>Q/E</kbd> 升降，<kbd>Shift</kbd> 加速，<kbd>Ctrl</kbd> 慢行。</p>
       <fieldset id="settings" disabled>
         <label>显示<select id="view">
@@ -56,6 +57,9 @@
           <option value="screen-space-reflection-roughness">Receiver · 实际粗糙度</option>
           <option value="screen-space-reflection-sampling">Sampling · 射线来源</option>
           <option value="screen-space-reflection-reprojection-reason">Reproject · 接受/拒绝原因</option>
+          <option value="screen-space-reflection-raw">Raw · 降噪前追踪辐射</option>
+          <option value="screen-space-reflection-reprojected">Reprojected · 实际历史候选</option>
+          <option value="screen-space-reflection-endpoint">Endpoint · 终点有效性/长度</option>
         </select></label>
         <p id="hint">纯程序几何 + SSSR；AO、VSM、GI、Bloom 与自动曝光关闭。</p>
         <label>启用 SSSR <input id="enabled" type="checkbox" checked /></label>

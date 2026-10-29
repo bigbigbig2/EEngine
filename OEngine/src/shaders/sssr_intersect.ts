@@ -170,6 +170,9 @@ fn sssr_store_ray(pixel: vec2u, radiance: vec3f, distance: f32, confidence: f32)
   if (frame.state.w == 1u && frame.capacity.w == frame.dimensions.w) {
     debug_values[sssr_index(pixel)] = confidence;
   }
+  if (frame.state.w == 5u && frame.capacity.w == frame.dimensions.w) {
+    debug_values[sssr_index(pixel)] = distance;
+  }
 }
 
 @compute @workgroup_size(64)

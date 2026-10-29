@@ -5,10 +5,7 @@ import { SSSR_DENOISER_COMMON_WGSL } from "./sssr_denoiser_common.js";
 export const SSSR_REPROJECT_WGSL = /* wgsl */ `
 ${SSSR_DENOISER_COMMON_WGSL}
 struct SssrHistory {
-  lower: vec2i,
-  weights: vec4f,
   mask: u32,
-  repair_mask: u32,
   radiance: vec3f,
   normal: vec3f,
   linear_depth: f32,
@@ -31,9 +28,9 @@ fn sssr_disocclusion(normal: vec3f, history_normal_value: vec3f, depth: f32, pre
     exp(-abs(previous_depth - depth) / depth);
 }
 
-// Geometry/identity qualification never fetches radiance or statistics. Cache
-// the four-bit repair qualification while its per-tap geometry is in registers,
-// rather than fetching and unprojecting those guides again for final samples.
+// Geometry/identity qualification never fetches radiance or statistics.
+// Ordinary search candidates do not evaluate per-tap repair exponentials:
+// only a repair or the final statistics consumer needs those qualifications.
 fn sssr_history_geometry(uv: vec2f, current_id: vec4u, surface: bool,
                          normal: vec3f, depth: f32, repair: bool, tap_mask: u32) -> SssrHistory {
   var result: SssrHistory;
@@ -42,13 +39,13 @@ fn sssr_history_geometry(uv: vec2f, current_id: vec4u, surface: bool,
     return result;
   }
   let texel = uv * vec2f(frame.dimensions.xy) - vec2f(0.5);
-  result.lower = vec2i(floor(texel));
-  result.weights = sssr_bilinear_weights(fract(texel));
+  let lower = vec2i(floor(texel));
+  let weights = sssr_bilinear_weights(fract(texel));
   var total_weight = 0.0;
   var complete = true;
   var alpha_sum = 0.0;
   for (var tap = 0u; tap < 4u; tap++) {
-    let raw_pixel = result.lower + vec2i(i32(tap & 1u), i32(tap >> 1u));
+    let raw_pixel = lower + vec2i(i32(tap & 1u), i32(tap >> 1u));
     let pixel = sssr_clamp(raw_pixel);
     let geometry = textureLoad(history_normal, pixel, i32(frame.dimensions.w), 0);
     let z = textureLoad(history_depth, pixel, 0).x;
@@ -60,15 +57,11 @@ fn sssr_history_geometry(uv: vec2f, current_id: vec4u, surface: bool,
     if (surface) {
       valid = valid && all(textureLoad(previous_identity, pixel, 0) == current_id);
     }
-    if (valid) {
-      let repair_valid = sssr_disocclusion(normal, geometry.xyz, depth, previous_depth) > 0.45;
-      if (repair_valid) {
-        result.repair_mask |= 1u << tap;
-      }
-      valid = valid && (!repair || repair_valid);
+    if (valid && repair) {
+      valid = sssr_disocclusion(normal, geometry.xyz, depth, previous_depth) > 0.45;
     }
-    let weight = select(0.0, result.weights[tap], valid);
-    if (!valid && result.weights[tap] > 0.0) {
+    let weight = select(0.0, weights[tap], valid);
+    if (!valid && weights[tap] > 0.0) {
       complete = false;
     }
     total_weight += weight;
@@ -95,15 +88,18 @@ fn sssr_history_radiance(uv: vec2f, geometry: SssrHistory, current_id: vec4u,
   var numeric_mask = 0u;
   var total_weight = 0.0;
   var radiance = vec3f(0.0);
+  let texel = uv * vec2f(frame.dimensions.xy) - vec2f(0.5);
+  let lower = vec2i(floor(texel));
+  let weights = sssr_bilinear_weights(fract(texel));
   let ratio = current_exposure[0] / previous_exposure[0];
   for (var tap = 0u; tap < 4u; tap++) {
     if ((geometry.mask & (1u << tap)) != 0u) {
-      let pixel = sssr_clamp(geometry.lower + vec2i(i32(tap & 1u), i32(tap >> 1u)));
+      let pixel = sssr_clamp(lower + vec2i(i32(tap & 1u), i32(tap >> 1u)));
       let rgb = textureLoad(history_signal, pixel, 0).rgb * ratio;
       if (sssr_finite3(rgb) && all(abs(rgb) <= vec3f(65504.0))) {
         numeric_mask |= 1u << tap;
-        total_weight += geometry.weights[tap];
-        radiance += sssr_to709(rgb) * geometry.weights[tap];
+        total_weight += weights[tap];
+        radiance += sssr_to709(rgb) * weights[tap];
       }
     }
   }
@@ -116,15 +112,22 @@ fn sssr_history_radiance(uv: vec2f, geometry: SssrHistory, current_id: vec4u,
   return result;
 }
 
-fn sssr_history_statistics(selected: SssrHistory) -> vec2f {
+fn sssr_history_statistics(uv: vec2f, selected: SssrHistory, normal: vec3f, depth: f32) -> vec2f {
   var statistics_value = vec2f(0.0);
   var total_weight = 0.0;
-  let mask = selected.mask & selected.repair_mask;
+  let texel = uv * vec2f(frame.dimensions.xy) - vec2f(0.5);
+  let lower = vec2i(floor(texel));
+  let weights = sssr_bilinear_weights(fract(texel));
   for (var tap = 0u; tap < 4u; tap++) {
-    if ((mask & (1u << tap)) != 0u) {
-      let pixel = sssr_clamp(selected.lower + vec2i(i32(tap & 1u), i32(tap >> 1u)));
-      statistics_value += textureLoad(history_statistics, pixel, 0).xy * selected.weights[tap];
-      total_weight += selected.weights[tap];
+    if ((selected.mask & (1u << tap)) != 0u) {
+      let pixel = sssr_clamp(lower + vec2i(i32(tap & 1u), i32(tap >> 1u)));
+      let geometry = textureLoad(history_normal, pixel, i32(frame.dimensions.w), 0);
+      let z = textureLoad(history_depth, pixel, 0).x;
+      let previous_depth = sssr_linear_depth(sssr_uv(pixel), z, frame.previous_inv_projection);
+      if (sssr_disocclusion(normal, geometry.xyz, depth, previous_depth) > 0.45) {
+        statistics_value += textureLoad(history_statistics, pixel, 0).xy * weights[tap];
+        total_weight += weights[tap];
+      }
     }
   }
   return statistics_value / max(total_weight, 0.001);
@@ -218,7 +221,7 @@ fn sssr_pick_reprojection(pixel: vec2i, alpha: f32, distance: f32,
   if (result.acceptance < 0.9) {
     result.acceptance = 0.0;
   } else {
-    result.statistics = sssr_history_statistics(selected);
+    result.statistics = sssr_history_statistics(result.uv, selected, normal, depth);
   }
   result.radiance = selected.radiance;
   result.reason = select(select(7u, 6u, result.surface != 0u), 5u, result.acceptance < 0.9);

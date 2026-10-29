@@ -601,7 +601,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
     const unpack = (p) => referenceSssrReceiver(fixture.packet, p);
     for (let lobe = 0; lobe < 2; lobe++) {
       const classification = image.stages.find((s) => s.stage === "classify" && s.lobe === lobe);
-      const coverage = new Uint8Array(width * height);
+      const coverage = new Uint32Array(width * height);
       const seen = new Set();
       for (let r = 0; r < classification.counts[0]; r++) {
         const pixel = classification.rays[r * 2],

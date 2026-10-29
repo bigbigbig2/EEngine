@@ -2,6 +2,8 @@ import { encodeFloat16 } from "../../core/Float16.js";
 
 export type SssrProfile = "off" | "base" | "base-coat";
 export type SssrLobeCount = 1 | 2;
+export type SssrDiagnosticMode = "hit-confidence" | "history-acceptance" | "sampling" | "reprojection-reason" | "endpoint-length";
+export type SssrSignalCaptureMode = "raw" | "reprojected";
 
 export function isSssrProfile(profile: SssrProfile | undefined): boolean {
   return profile === "base" || profile === "base-coat";
@@ -73,7 +75,8 @@ export function planSssrCapacity(
   >,
   memory: SssrMemorySettings = {},
   debug = false,
-  lobeCount: SssrLobeCount = 2
+  lobeCount: SssrLobeCount = 2,
+  signalCapture = false
 ): SssrCapacity {
   if (
     ![width, height].every(
@@ -126,7 +129,7 @@ export function planSssrCapacity(
   // L independent radiance/statistics/normal/average histories; queues and
   // 18P scratch are sequentially shared. Borrowed receiver is in admission.
   const ownedBytes = (32 * lobeCount + 38) * pixels + depthBytes + (16 * lobeCount + 4) * tiles + SSSR_NOISE_BYTES + 4096;
-  const activeBytes = ownedBytes + receiverBytes + (debug ? 4 * pixels : 0);
+  const activeBytes = ownedBytes + receiverBytes + (debug ? 4 * pixels : 0) + (signalCapture ? 8 * pixels : 0);
   if (activeBytes > resolveSssrMemorySettings(memory).maxBytes) {
     throw new RangeError("SSSR active working set exceeds its memory ceiling");
   }

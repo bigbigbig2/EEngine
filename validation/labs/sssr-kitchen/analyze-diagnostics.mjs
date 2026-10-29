@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { inflateSync } from 'node:zlib';
-const root = '.local/validation/sssr-review-2026-10-30';
+const root = process.argv[2] ?? '.local/validation/sssr-review-2026-10-30';
 // Lossless decode of Chrome's 8-bit RGB/RGBA screenshots. No GPU readback or
 // image resampling: count the debug shader's output pixels after capture.
 function png(name) {
@@ -32,7 +32,9 @@ for(const [name,kind] of [
  ['04-ray-classification','sampling'],['17-near-ray-classification','sampling'],
  ['08-reflection-samples','samples'],['16-near-samples','samples'],
  ['10-history-acceptance','history'],['14-history-during-motion','history'],['15-history-settled','history'],
- ['20-reprojection-reasons','reason'],['21-reprojection-reasons-moving','reason'],['22-reprojection-reasons-settled','reason']
+ ['20-reprojection-reasons','reason'],['21-reprojection-reasons-moving','reason'],['22-reprojection-reasons-settled','reason'],
+ ['sampling','sampling'],['near-sampling','sampling'],['samples','samples'],['near-samples','samples'],
+ ['reason','reason'],['near-reason','reason'],['endpoint','endpoint']
 ]) {
  if(!existsSync(`${root}/${name}.png`))continue;
  const im=png(name), counts=new Map();let active=0, reset=0, accepted=0, samples=0;
@@ -52,6 +54,12 @@ for(const [name,kind] of [
    const color=(r,g,b)=>[...counts].filter(([k])=>{const v=k.split(',').map(Number);return Math.abs(v[0]-r)<=1&&Math.abs(v[1]-g)<=1&&Math.abs(v[2]-b)<=1}).reduce((a,[k,n])=>a+n,0);
    const base=color(13,64,255), variance=color(255,76,5), boundary=color(255,13,153),copy=color(13,204,38),mirror=color(255,255,255);
    Object.assign(result,{baseRays:base,varianceRays:variance,boundaryRays:boundary,quadCopies:copy,mirrorRays:mirror,rays:base+variance+boundary+mirror,rayFractionOfEligible:(base+variance+boundary+mirror)/active,varianceFractionOfRays:variance/(base+variance+boundary+mirror)});
+ }
+ if(kind==='endpoint') {
+   const count = predicate => [...counts].filter(([k]) => predicate(...k.split(',').map(Number))).reduce((n, [,v]) => n+v,0);
+   Object.assign(result, { finitePositive: count((r,g,b) => Math.abs(r-13)<=1 && g>=50 && Math.abs(b-26)<=1),
+     invalid: count((r,g,b) => r===255 && g===0 && b===255),
+     finiteZero: count((r,g,b) => r===255 && Math.abs(g-102)<=1 && b===0) });
  }
  output[name]=result;
 }

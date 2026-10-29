@@ -129,9 +129,9 @@ GPU 帧内继续只使用自身 counters/indirect，不增加 GPU→CPU→GPU �
 
 删除万能 `sssr_history` 热路径，改为同一 shader 内的明确数据步骤：
 
-1. 四 tap 坐标/权重、normal/alpha、depth、surface identity 与每 tap 几何资格。缓存选中候选的 tap、线性深度与 mask。
+1. 四 tap 坐标/权重、normal/alpha、depth、surface identity 与每 tap 几何资格。仅保留插值guide与普通资格mask；用候选UV在值/统计获取处重建廉价texel坐标与权重，不让6个坐标/权重scalar穿越候选与搜索循环存活。SR3实际成本显示这项执行取舍优于SR1的大候选结构。
 2. 初始两候选按实际比较需要获取 radiance；3×3 搜索先比较几何 acceptance，仅可能改善最佳结果的候选再完成 radiance 数值资格。输掉的候选不读 statistics、不做颜色变换。
-3. 选中后获取 radiance / statistics；最终 statistics 保原逐 tap repair mask。该 mask 不必等于初次普通 bilinear mask，不能错误复用一份已插值结果改变 sample/variance 更新。
+3. 选中后获取 radiance / statistics；最终 statistics 保原逐 tap repair 资格。该资格不必等于初次普通 bilinear mask，不能错误复用一份已插值结果改变 sample/variance 更新。SR3真实展厅发现SR1对每个候选预计算repair mask导致明显Reproject成本回退，因此改为只对最终选中的四tap重新获取guide/depth并计算repair资格：用有界的4tap重读换掉所有输掉候选的指数运算和mask存活期，不改阈值、数学或历史接受规则。
 4. 2×2 repair 保半 disocclusion 阈值、有效权重重归一化和无有效 tap 的拒绝；搜索顺序、比较、UV 更新规则保持 donor/local 已声明语义。
 
 有限 RGB、曝光重标后 half 工作域可表示性仍是候选资格。没有已证明的 producer 不变量时，不能为了“只读几何”跳过必要 RGB 有效性读；可把昂贵的 Rec709 变换及统计推迟。新 helper 不生成常驻 proof/cache，不把这些 mask 写成另一张全屏纹理。
@@ -141,6 +141,8 @@ GPU 帧内继续只使用自身 counters/indirect，不增加 GPU→CPU→GPU �
 Reproject 和 Resolve 各在自己的 8×8 workgroup 内执行可分离 Gaussian。保留现有 16×16 halo、5 个一维权重、全部 81 个二维权重、一/二阶矩和 F32；不加全屏 moments texture 或额外 dispatch。
 
 密集 tile 中，64 lanes 各算两个水平中心，共 `8×16=128` 个水平 mean/second-moment 对。横向结果先存寄存器；全组读完原 halo 后 barrier，再复用原 `256×vec4f` shared 分别存 128 个 mean 和 128 个 second moment，barrier 后每 lane 做 9 点纵向组合。Resolve 的中心 radiance 先留寄存器；Reproject 结束后仍按原生命周期复用 shared 做 tile-average。所有 OOB lanes 继续参与组同步，边界 clamp 与原 16×16 覆盖一致。
+
+水平两个中心使用四个显式vec3累计量，不使用动态索引的function-local数组。每个中心的加权求和顺序不变；减少shader编译后潜在的临时寻址/寄存器压力。未获取ISA，不把实际加速归因于已证实的spill指令数量。
 
 一个 tile 原有 `64×81=5184` 次 raw neighborhood 贡献，改为 `128×9 + 64×9=1728` 次加权一/二阶矩对贡献；考虑纵向两份矩，逻辑 vec3 shared 读约 5184→2304，并非整个 pass 快三倍。代价是水平结果寄存器、shared 重写和同步。方差近零时求和顺序改变：按加权和与平方和的 F32 误差传播核对，保高 HDR/常量/尖峰输入，不靠放宽整图容差掩盖 cancellation。
 

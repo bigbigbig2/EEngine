@@ -137,7 +137,7 @@ export async function runSssrProductionGpuOracle() {
     texture = texture.gpu_texture ?? texture;
     const width = texture.width,
       height = texture.height,
-      bytesPerPixel = texture.format === "r8unorm" ? 1 : ["depth32float", "r32uint", "rg16float"].includes(texture.format) ? 4 : 8,
+      bytesPerPixel = texture.format === "r8unorm" ? 1 : ["depth32float", "r32float", "r32uint", "rg16float"].includes(texture.format) ? 4 : 8,
       row = Math.ceil((width * bytesPerPixel) / 256) * 256,
       size = row * height;
     let pair = observations.get(name);
@@ -178,6 +178,8 @@ export async function runSssrProductionGpuOracle() {
   };
   let departureOracle = false;
   let kernelTiming = null;
+  let captureQueues = false;
+  const queueReads = [];
   const instrumentOwner = () => {
     const owner = renderer._reflections;
     if (!owner || instrumented.has(owner)) return;
@@ -192,6 +194,19 @@ export async function runSssrProductionGpuOracle() {
       let lobe = 0;
       owner.dispatchCommon = function (...args) {
         originalCommon.apply(owner, args);
+        if (captureQueues && args[1] === "classify") {
+          const set = owner.pending.set;
+          const rays = device.createBuffer({ size: set.capacity.rayBytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          const counts = device.createBuffer({ size: 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          const tiles = device.createBuffer({ size: set.tiles.size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          encoder.copyBufferToBuffer(set.rays, 0, rays, 0, rays.size);
+          encoder.copyBufferToBuffer(set.counts, 0, counts, 0, 8);
+          encoder.copyBufferToBuffer(set.tiles, 0, tiles, 0, tiles.size);
+          queueReads.push({ lobe, rays, counts, tiles });
+        }
+        if (args[1] === "intersect" && input.diagnostic?.mode === "endpoint-length" && input.diagnostic.lobe === lobe) {
+          observe(encoder, "selectedEndpoint", owner.pending.set.rayLength);
+        }
         if (departureOracle && lobe === 0 && args[1] === "reproject") {
           observe(encoder, "departureHistory", owner.pending.set.reprojected);
           observe(encoder, "departureAverage", owner.pending.set.lobes[0].average[owner.pending.write]);
@@ -242,6 +257,7 @@ export async function runSssrProductionGpuOracle() {
         H: input.opaqueRadiance,
         Qbase: owner.frame.base,
         Qcoat: owner.frame.coat,
+        capturedSignal: input.capture?.texture,
         corrected: result,
         depth: input.depth,
         ao: texturesByView.get(captured.lightingEntries.find((entry) => entry.binding === 11)?.resource)
@@ -376,7 +392,55 @@ export async function runSssrProductionGpuOracle() {
     await tick();
     check(renderer._reflections === null, "off owner absent");
     renderer.setScreenSpaceReflectionsSettings({ enabled: true });
+    captureQueues = true;
     await tick();
+    captureQueues = false;
+    const queueReceivers = await receiver(), queueDepth = await read("depth");
+    let checkedQueuePixels = 0;
+    for (const queue of queueReads) {
+      await queue.counts.mapAsync(GPUMapMode.READ);
+      const counts = new Uint32Array(queue.counts.getMappedRange()).slice();
+      queue.counts.unmap();
+      await queue.rays.mapAsync(GPUMapMode.READ);
+      const rays = new Uint32Array(queue.rays.getMappedRange());
+      const width = reflectionInput.width, height = reflectionInput.height;
+      check(counts[0] <= width * height && counts[1] <= Math.ceil(width / 8) * Math.ceil(height / 8),
+        "bounded actual ray and tile counts");
+      const coverage = new Uint32Array(width * height);
+      const expectedTiles = new Set();
+      for (let ray = 0; ray < counts[0]; ray++) {
+        const pixel = rays[ray * 2], flags = rays[ray * 2 + 1];
+        check(pixel < coverage.length && flags <= 7, "bounded subgroup ray/copy record");
+        coverage[pixel]++;
+        const x = pixel % width, y = Math.floor(pixel / width);
+        for (const [flag, dx, dy] of [[1, 1, 0], [2, 0, 1], [4, 1, 1]]) {
+          if ((flags & flag) === 0) continue;
+          const cx = x ^ dx, cy = y ^ dy;
+          check(cx < width && cy < height, "subgroup quad copy preserves NPOT tails");
+          coverage[cy * width + cx]++;
+        }
+      }
+      queue.rays.unmap();
+      for (let pixel = 0; pixel < coverage.length; pixel++) {
+        const flags = queueReceivers[pixel * 16 + 15];
+        const alpha = queueReceivers[pixel * 16 + queue.lobe * 4 + 3];
+        const eligible = (flags & 1) && (flags & (2 << queue.lobe)) &&
+          alpha < Math.fround(renderer.screenSpaceReflectionsSettings.maxRoughness ** 2) && queueDepth[pixel] > 0;
+        check(coverage[pixel] === Number(Boolean(eligible)), "Native subgroup queue covers each eligible pixel exactly once");
+        if (eligible) expectedTiles.add(Math.floor(Math.floor(pixel / width) / 8) * Math.ceil(width / 8) + Math.floor((pixel % width) / 8));
+        checkedQueuePixels++;
+      }
+      await queue.tiles.mapAsync(GPUMapMode.READ);
+      const tiles = Array.from(new Uint32Array(queue.tiles.getMappedRange()).subarray(0, counts[1]));
+      queue.tiles.unmap();
+      check(tiles.length === expectedTiles.size && new Set(tiles).size === tiles.length && tiles.every(t => expectedTiles.has(t)),
+        "tile queue appends each nonempty logical tile exactly once");
+      queue.counts.destroy();
+      queue.rays.destroy();
+      queue.tiles.destroy();
+    }
+    queueReads.length = 0;
+    results.push({ name: "native-subgroup-or-portable-exact-quad-coverage", subgroups: device.features.has("subgroups"), checkedQueuePixels });
     const records = await receiver();
     let base = 0,
       coat = 0,
@@ -677,7 +741,10 @@ export async function runSssrProductionGpuOracle() {
       RenderDebugView.ScreenSpaceReflectionNormal,
       RenderDebugView.ScreenSpaceReflectionRoughness,
       RenderDebugView.ScreenSpaceReflectionSampling,
-      RenderDebugView.ScreenSpaceReflectionReprojectionReason
+      RenderDebugView.ScreenSpaceReflectionReprojectionReason,
+      RenderDebugView.ScreenSpaceReflectionRaw,
+      RenderDebugView.ScreenSpaceReflectionReprojected,
+      RenderDebugView.ScreenSpaceReflectionEndpoint
     ]) {
       renderer.render_debug_view = mode;
       renderer.screenSpaceReflectionDebugLobe = 1;
@@ -688,23 +755,42 @@ export async function runSssrProductionGpuOracle() {
       check(debugValues.every(Number.isFinite), "finite debug " + mode);
       if (
         mode === RenderDebugView.ScreenSpaceReflectionResolve ||
-        mode === RenderDebugView.ScreenSpaceReflectionTemporal
+        mode === RenderDebugView.ScreenSpaceReflectionTemporal ||
+        mode === RenderDebugView.ScreenSpaceReflectionRaw ||
+        mode === RenderDebugView.ScreenSpaceReflectionReprojected
       ) {
         const expected = await read(
-          mode === RenderDebugView.ScreenSpaceReflectionResolve ? "prefilterBase" : "Qbase"
+          mode === RenderDebugView.ScreenSpaceReflectionResolve ? "prefilterBase" :
+            mode === RenderDebugView.ScreenSpaceReflectionTemporal ? "Qbase" : "capturedSignal"
         );
         // The diagnostic now decodes working Rec2020 and compresses scene-linear
         // Rec709 as c/(1+c), rather than letting debug Present clip raw HDR.
         // This fixture has fixed GPU pre-exposure 1. Allow one half storage ULP
         // plus F32 matrix arithmetic, not a relaxed production energy bound.
+        const qualified = mode === RenderDebugView.ScreenSpaceReflectionRaw || mode === RenderDebugView.ScreenSpaceReflectionReprojected;
+        const guides = qualified ? await receiver() : null;
+        const depths = qualified ? await read("depth") : null;
         for (let p = 0; p < expected.length; p += 4) {
           const rgb = to709(expected.slice(p, p + 3));
+          const valid = !qualified || ((guides[p * 4 + 15] & 3) === 3 &&
+            guides[p * 4 + 3] < Math.fround(renderer.screenSpaceReflectionsSettings.maxRoughness ** 2) && depths[p / 4] > 0);
           for (let c = 0; c < 3; c++) {
             const value = Math.max(rgb[c], 0);
-            const target = value / (1 + value);
+            const target = valid ? value / (1 + value) : 0;
             check(Math.abs(debugValues[p + c] - target) <= Math.max(2 ** -24, target * 2 ** -10) + 2e-6,
               "debug decoded/compressed selected stage");
           }
+        }
+      } else if (mode === RenderDebugView.ScreenSpaceReflectionEndpoint) {
+        const lengths = await read("selectedEndpoint"), guides = await receiver(), depths = await read("depth");
+        for (let pixel = 0; pixel < lengths.length; pixel++) {
+          const valid = (guides[pixel * 16 + 15] & 3) === 3 &&
+            guides[pixel * 16 + 3] < Math.fround(renderer.screenSpaceReflectionsSettings.maxRoughness ** 2) && depths[pixel] > 0;
+          const length = lengths[pixel];
+          const expected = !valid ? [0, 0, 0] : length < 0 ? [1, 0, 1] : length === 0 ? [1, 0.4, 0] :
+            [0.05, 0.2 + 0.8 * Math.min(1, Math.max(0, Math.log2(1 + length) / 8)), 0.1];
+          expected.forEach((value, channel) => check(Math.abs(debugValues[pixel * 4 + channel] - value) <=
+            Math.max(2 ** -24, value * 2 ** -10) + 2e-6, "endpoint debug reads actual selected-lobe finite length"));
         }
       } else {
         check(
@@ -935,7 +1021,7 @@ export async function runSssrProductionGpuOracle() {
     const counters = Array.from(new Uint32Array(observation.staging.getMappedRange()));
     observation.staging.unmap();
     check(counters[0] <= 1920 * 1080 && counters[1] <= 240 * 135, "1080p full work capacity");
-    check(observation.dispatches === 22, "two full lobe chains plus depth/noise/snapshot/composite");
+    check(observation.dispatches === 21, "two full lobe chains plus depth/noise and one fused finish");
     check(
       reflectionOwner.allocatedBytes < reflectionOwner.reservedBytes,
       "actual owner excludes borrowed receiver/output"
@@ -1198,9 +1284,68 @@ export async function runSssrProductionGpuOracle() {
       directionalFixture=null;
       fixtureAo.destroy();gradient.destroy();
     }
+    // Focus the changed ABI/finish boundary on actual Product + SCGI + AO +
+    // FSR3. The broad SCGI oracle has unrelated texture/stripe/recovery work;
+    // this fixture must consume real new owners without replacing a producer.
+    renderer.destroy();
+    // Readback staging belongs to the validation device epoch too. Texture
+    // extent/format equality cannot permit reuse on the next real device.
+    for (const pair of observations.values()) pair.buffer.destroy();
+    observations.clear();
+    renderer = new Renderer({
+      autoExposure: false, fixedExposure: 1,
+      enablePhysicalEnvironment: true, enableVsm: true,
+      screenSpaceReflections: { enabled: true }
+    });
+    await renderer.initialize({ context });
+    device = renderer.device;
+    observeTextures();
+    device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
+    renderer.pixel_ratio = 1;
+    renderer.resize(65, 49);
+    renderer.bloom_enabled = false;
+    instrument();
+    const combinedScene = new Scene();
+    combinedScene.physical_environment.setSun(normalize3([1, 2, 1]), [1, 1, 1]);
+    for (const mesh of scene.instances.instances) combinedScene.add(mesh.clone());
+    const combinedProduct = await cookSceneGeometryProductV1(combinedScene, {
+      module: await createDefaultWebGeometryCookerModule(),
+      producerId: "sssr-combined-production",
+      producerVersion: "SR3",
+      maxDecodedProductBytes: 32 * 1024 * 1024
+    });
+    await renderer.uploadCookedSceneProduct(combinedScene, combinedProduct);
+    currentScene = combinedScene;
+    renderer.fsr3_enabled = true;
+    renderer.temporal_jitter_enabled = true;
+    renderer.setAmbientOcclusionSettings({ enabled: true });
+    renderer.setSurfaceCacheGiSettings({
+      enabled: true, resolution: 4, cascades: 2, patches: 128, updates: 64,
+      requests: 1024, bounceRequests: 64, voxelSize: 4, hemisphereSamples: 2,
+      connectionSamples: 1, lightSamples: 4, batchRays: 64, primitiveCapacity: 32,
+      queryMaximumBytes: 32 * 1024 * 1024
+    });
+    await tick();
+    await tick();
+    const combinedStages = renderer.mainFrameGraphEvidence().program.stages;
+    check(renderer._scgi.runtime.activeGeneration > 0 && renderer.surfaceCacheGiEvidence() !== null,
+      "real SCGI world history committed alongside SSR");
+    check(combinedStages.includes("sssr") && combinedStages.includes("fsr3") && captured.geometry.productHeap,
+      "combined Product Native/SSSR/FSR3 production stages");
+    check(renderer._vsm !== null && combinedStages.includes("xe-gtao") && combinedStages.includes("vsm"),
+      "real VSM and AO producers are enabled in the combined frame");
+    const combinedHdr = await read("corrected");
+    check(combinedHdr.every(Number.isFinite), "combined pre-FSR HDR is finite");
+    const combinedEnergy = await inspectEnergy();
+    renderer.setSurfaceCacheGiSettings({ enabled: false });
+    await tick();
+    check(renderer.surfaceCacheGiEvidence() === null && (await read("corrected")).every(Number.isFinite),
+      "GI retirement retains finite corrected HDR and the SSR owner");
+    results.push({ name: "Product-SCGI-VSM-AO-SSSR-native-AA-composition", combinedEnergy });
     check(errors.length===0,errors.join("\n"));
     return { ok: true, results, errors };
   } finally {
+    for (const queue of queueReads) { queue.rays.destroy(); queue.counts.destroy(); queue.tiles.destroy(); }
     for (const item of work) item.staging.destroy();
     for (const pair of observations.values()) pair.buffer.destroy();
     renderer.destroy();

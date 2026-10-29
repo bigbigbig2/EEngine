@@ -1,6 +1,6 @@
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { isSssrProfile, sssrReceiverStride } from "../reflections/SssrAbi.js";
-import { isSssrDebug, type SssrDebug } from "../reflections/SssrDebug.js";
+import { isSssrDebug, sssrDiagnosticMode, sssrSignalCaptureMode, type SssrDebug } from "../reflections/SssrDebug.js";
 import { addFinalPixelSolarPublication } from "../environment/FinalPixelSolarPublication.js";
 import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
 import { nativeWinnerGeometry } from "../MeshletBucketRaster.js";
@@ -658,6 +658,7 @@ function compileSceneGraph(
   const seedProducts = owners.temporalSeed.importProducts(graph, bindSeed);
   const nativeFrame = bind("native-surface-frame", (bindings) => ({ bindings }));
   let reflectionSurface = -1;
+  let reflectionCapture = -1;
   let nativeHdr = -1;
   let giResidual: ResourceId | undefined;
   let reactive = -1;
@@ -1125,17 +1126,7 @@ function compileSceneGraph(
             reflectionDiagnostic < 0 || frame.reflectionDebugLobe >= (request.reflectionProfile === "base" ? 1 : 2)
               ? undefined
               : {
-                  mode:
-                    request.kind === "scene" &&
-                    request.debugView === RenderDebugViewValue.ScreenSpaceReflectionHitMiss
-                      ? ("hit-confidence" as const)
-                      : request.kind === "scene" &&
-                          request.debugView === RenderDebugViewValue.ScreenSpaceReflectionSampling
-                        ? ("sampling" as const)
-                        : request.kind === "scene" &&
-                            request.debugView === RenderDebugViewValue.ScreenSpaceReflectionReprojectionReason
-                          ? ("reprojection-reason" as const)
-                          : ("history-acceptance" as const),
+                  mode: sssrDiagnosticMode(request.debugView)!,
                   lobe: frame.reflectionDebugLobe,
                   buffer: resources.get(reflectionDiagnostic) as GPUBuffer
                 };
@@ -1165,7 +1156,12 @@ function compileSceneGraph(
               },
               settings: frame.screenSpaceReflections,
               reset: frame.reflectionReset,
-              diagnostic
+              diagnostic,
+              capture: reflectionCapture < 0 ? undefined : {
+                texture: texture(reflectionCapture),
+                mode: sssrSignalCaptureMode(request.debugView)!,
+                lobe: frame.reflectionDebugLobe
+              }
             })
           ) {
             throw new Error("SSSR extent admission changed after frame preflight");
@@ -1205,10 +1201,7 @@ function compileSceneGraph(
         GPUTextureUsage.RENDER_ATTACHMENT
     });
     if (
-      request.debugView === RenderDebugViewValue.ScreenSpaceReflectionHitMiss ||
-      request.debugView === RenderDebugViewValue.ScreenSpaceReflectionHistoryConfidence ||
-      request.debugView === RenderDebugViewValue.ScreenSpaceReflectionSampling ||
-      request.debugView === RenderDebugViewValue.ScreenSpaceReflectionReprojectionReason
+      sssrDiagnosticMode(request.debugView) !== undefined
     ) {
       if (!(request.reflectionProfile === "base" && request.reflectionDebugLobe === 1)) {
         reflectionDiagnostic = reflectionPass.create("SSSR/selected diagnostic", {
@@ -1217,6 +1210,17 @@ function compileSceneGraph(
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
         });
       }
+    }
+    if (sssrSignalCaptureMode(request.debugView) !== undefined &&
+        !(request.reflectionProfile === "base" && request.reflectionDebugLobe === 1)) {
+      reflectionCapture = reflectionPass.create("SSSR/selected signal capture", {
+        kind: "transient_texture",
+        width: request.internalWidth,
+        height: request.internalHeight,
+        format: "rgba16float",
+        domain: "internal-full",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
+      });
     }
     reflectedHdr = corrected;
   }
@@ -1421,6 +1425,7 @@ function compileSceneGraph(
     debug.read(gpuPreviousExposure);
     if (reflectionState >= 0) debug.read(reflectionState);
     if (reflectionDiagnostic >= 0) debug.read(reflectionDiagnostic);
+    if (reflectionCapture >= 0) debug.read(reflectionCapture);
     output = debug.create("SSSR/debug color", {
       kind: "transient_texture",
       width: request.outputWidth,

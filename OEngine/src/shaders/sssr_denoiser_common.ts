@@ -89,29 +89,30 @@ fn sssr_compute_moments(local: vec2u, lane: u32, needed: bool) -> SssrMoments {
   let count = workgroupUniformLoad(&shared_moment_demand[0]);
   var result: SssrMoments;
   if (count >= 32u) {
-    var horizontal_mean: array<vec3f, 2>;
-    var horizontal_second: array<vec3f, 2>;
+    var mean0 = vec3f(0.0);
+    var mean1 = vec3f(0.0);
+    var second0 = vec3f(0.0);
+    var second1 = vec3f(0.0);
     var axis_weight = 0.0;
     for (var offset = -4; offset <= 4; offset++) {
       axis_weight += SSSR_LOCAL_NEIGHBORHOOD_KERNEL[u32(abs(offset))];
     }
-    for (var part = 0u; part < 2u; part++) {
-      let index = lane + part * 64u;
-      let center = vec2i(i32(index % 8u) + 4, i32(index / 8u));
-      for (var offset = -4; offset <= 4; offset++) {
-        let weight = SSSR_LOCAL_NEIGHBORHOOD_KERNEL[u32(abs(offset))];
-        let radiance = shared_radiance[sssr_shared_index(center + vec2i(offset, 0))].xyz;
-        horizontal_mean[part] += radiance * weight;
-        horizontal_second[part] += radiance * radiance * weight;
-      }
+    let center = vec2i(i32(lane % 8u) + 4, i32(lane / 8u));
+    for (var offset = -4; offset <= 4; offset++) {
+      let weight = SSSR_LOCAL_NEIGHBORHOOD_KERNEL[u32(abs(offset))];
+      let radiance0 = shared_radiance[sssr_shared_index(center + vec2i(offset, 0))].xyz;
+      let radiance1 = shared_radiance[sssr_shared_index(center + vec2i(offset, 8))].xyz;
+      mean0 += radiance0 * weight;
+      second0 += radiance0 * radiance0 * weight;
+      mean1 += radiance1 * weight;
+      second1 += radiance1 * radiance1 * weight;
     }
     // All original halo readers must finish before its storage is repurposed.
     workgroupBarrier();
-    for (var part = 0u; part < 2u; part++) {
-      let index = lane + part * 64u;
-      shared_radiance[index] = vec4f(horizontal_mean[part], 0.0);
-      shared_radiance[index + 128u] = vec4f(horizontal_second[part], 0.0);
-    }
+    shared_radiance[lane] = vec4f(mean0, 0.0);
+    shared_radiance[lane + 64u] = vec4f(mean1, 0.0);
+    shared_radiance[lane + 128u] = vec4f(second0, 0.0);
+    shared_radiance[lane + 192u] = vec4f(second1, 0.0);
     workgroupBarrier();
     if (needed) {
       var second = vec3f(0.0);

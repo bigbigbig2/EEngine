@@ -8,6 +8,12 @@ export function summarizeCosts(document, reflectionsEnabled) {
   for (const frame of document.frames) {
     const frameCosts = new Map();
     let commonCount = 0;
+    const commonPasses = frame.timings.filter(t => scopes.get(t.scopeId)?.name === "SssrRuntime/dispatchCommon/compute-2" &&
+      t.status === "available").length;
+    const lobeCount = Math.floor(commonPasses / 5);
+    const tailCount = commonPasses % 5;
+    if (reflectionsEnabled) assert.ok((lobeCount === 1 || lobeCount === 2) && (tailCount === 1 || tailCount === 2),
+      "incomplete SSSR timestamp coverage");
     for (const timing of frame.timings) {
       const scope = scopes.get(timing.scopeId);
       if (scope?.domain !== "gpu" || timing.status !== "available") continue;
@@ -17,15 +23,15 @@ export function summarizeCosts(document, reflectionsEnabled) {
       if (scope.name === "SssrRuntime/dispatch/compute-1") name = "SSSR depth/noise/args";
       if (scope.name === "SssrRuntime/dispatchCommon/compute-2") {
         commonCount++;
-        assert.ok(timing.occurrence < 12, "SSSR stage mapping needs revision");
-        name = timing.occurrence < 10
+        assert.ok(timing.occurrence < commonPasses, "SSSR stage mapping needs revision");
+        name = timing.occurrence < lobeCount * 5
           ? `SSSR ${timing.occurrence < 5 ? "base" : "coat"} ${stages[timing.occurrence % 5]}`
-          : `SSSR ${timing.occurrence === 10 ? "composite" : "snapshot"}`;
+          : tailCount === 1 ? "SSSR finish" : `SSSR ${timing.occurrence === lobeCount * 5 ? "composite" : "snapshot"}`;
       }
       if (name) frameCosts.set(name, (frameCosts.get(name) ?? 0) + timing.durationMs);
     }
     assert.ok(frameCosts.has("Native Surface"), "missing Surface timestamp");
-    assert.equal(commonCount, reflectionsEnabled ? 12 : 0, "incomplete SSSR timestamp coverage");
+    assert.equal(commonCount, reflectionsEnabled ? commonPasses : 0, "incomplete SSSR timestamp coverage");
     for (const [name, value] of frameCosts) {
       const samples = values.get(name) ?? [];
       samples.push(value);

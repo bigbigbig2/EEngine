@@ -7,7 +7,7 @@ import { SceneRefinement } from "../SceneRefinement.js";
 import { GeometryProductBytePool } from "../../gpu/GeometryProductBytePool.js";
 import type { VirtualMaterialPreparation, VirtualGeometryGeometryProfile } from "../../gpu/GpuRenderWorld.js";
 
-import { SssrDebug, isSssrDebug, sssrDebugPipeline } from "../reflections/SssrDebug.js";
+import { SssrDebug, isSssrDebug, sssrDebugPipeline, sssrDiagnosticMode, sssrSignalCaptureMode } from "../reflections/SssrDebug.js";
 import { planSssrCapacity, type SssrProfile } from "../reflections/SssrAbi.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
@@ -3001,12 +3001,9 @@ export class Renderer {
         return true;
       }
       const diagnostic =
-        this._reflectionDebugLobe < reflectionLobes && (
-        this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionHitMiss ||
-        this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionHistoryConfidence ||
-        this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionSampling ||
-        this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionReprojectionReason);
-      if (!this._reflections.canAdmit(this._render_resolution.x, this._render_resolution.y, diagnostic, reflectionLobes)) {
+        this._reflectionDebugLobe < reflectionLobes && sssrDiagnosticMode(this._render_debug_view) !== undefined;
+      const signalCapture = this._reflectionDebugLobe < reflectionLobes && sssrSignalCaptureMode(this._render_debug_view) !== undefined;
+      if (!this._reflections.canAdmit(this._render_resolution.x, this._render_resolution.y, diagnostic, reflectionLobes, signalCapture)) {
         this._lastFrameDeferral = "gpu-completion";
         this._frameCoordinator.deferFrame();
         return true;

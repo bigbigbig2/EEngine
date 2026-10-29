@@ -9,6 +9,8 @@ verifies:
     - OEngine/src/render/reflections
     - OEngine/src/shaders/sssr_intersect.ts
     - OEngine/src/shaders/sssr_reproject.ts
+    - OEngine/src/shaders/sssr_classify.ts
+    - OEngine/src/shaders/sssr_composite.ts
     - OEngine/src/shaders/sssr_denoiser_common.ts
     - OEngine/src/shaders/sssr_resolve_temporal.ts
     - OEngine/src/render/surface/SurfaceV4.ts
@@ -76,9 +78,11 @@ verifies:
 
 ## 直接消费者与边界
 
-2026-10-30 SSSR SR2：immutable编译图/range证明决定off/base/base-coat，live零参数不删coat。Native发布单buffer平面guide/response/baseline，base24P/dual32P；Surface、SSSR、debug按当前产品范围绑定，背景完整清理。SSR按L保独立历史与单层/双层guide、共享完整队列，变更遵守candidate/abort/retry/fence；不存在coat资源的debug明确inactive。Balanced默认normalized varianceThreshold=.0016，零值保压力配置、High保全采样，阈值进入实际UBO/history key。来源与实际验证/成本限制见[重构执行§8](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)；不宣称subgroup/融合finish已接入。
+2026-10-30 SSSR SR2：immutable编译图/range证明决定off/base/base-coat，live零参数不删coat。Native发布单buffer平面guide/response/baseline，base24P/dual32P；Surface、SSSR、debug按当前产品范围绑定，背景完整清理。SSR按L保独立历史与单层/双层guide、共享完整队列，变更遵守candidate/abort/retry/fence；不存在coat资源的debug明确inactive。Balanced默认normalized varianceThreshold=.0016，零值保压力配置、High保全采样，阈值进入实际UBO/history key。来源与实际验证/成本限制见[重构执行§8](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)。
 
-2026-10-30 SSSR SR1：有限追踪终点长度与hit confidence独立；R32F -1表示无endpoint、0是有效长度。Reproject先做逐tap几何/identity资格，可能胜出的候选再取radiance，最终用缓存repair mask获取statistics。Reproject/Resolve在同一owner内按实际需求使用完整9×9协作或稀疏标量执行，原4KiB halo复用、额外256B demand，全部barrier保持uniform。三阶段滤波/历史、32B receiver、双lobe顺序scratch、FrameProgram与事务不变。实际验证与源时间语义差异见[重构执行](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)；未声称整个模块画质/性能目标已完成。
+2026-10-30 SSSR SR1及SR3执行修正：有限追踪终点长度与hit confidence独立；R32F -1表示无endpoint、0是有效长度。Reproject先做逐tap几何/identity资格，可能胜出的候选再取radiance；最终选中后才重新获取4tap guide计算repair统计资格，不为搜索输掉的候选预计算repair指数。普通资格mask缓存，坐标/权重按UV廉价重建。Reproject/Resolve按真实需求使用完整9×9协作或稀疏标量，原4KiB halo复用、额外256B demand；水平两中心用显式vec3累计量，全部barrier保持uniform。完整三阶段滤波、独立lobe历史、顺序scratch及事务不变；实际数值、原失败与成本见[重构执行](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)。
+
+2026-10-30 SSSR SR3：Classify仅在已协商subgroups设备使用硬件prefix/count与每非空subgroup范围预留，无能力设备保同owner portable压缩；quad/copy使用显式屏幕坐标交换，不依赖wave大小或lane映射。最终颜色baseline replacement和全部normal/alpha/depth快照由唯一finish dispatch写入，排在两个Reproject读旧guide之后；独立Snapshot已删除。Raw/Reprojected仅在选择对应有效lobe视图时由FrameGraph创建8P临时纹理，在scratch覆盖前复制；Endpoint按需4P buffer区分未追踪/invalid/zero/finite。debug直接显示生产产品，不经过最终FSR3，不反馈材质；正常路径无这些capture/copy。
 
 2026-10-29 AO产品：Renderer 的不可变设置沿既有绑定晚绑定，FrameProgram 唯一启用 directional-medium/high/ultra 和0..3遍空间降噪。Dungeon示例采用 XeGTAO Ultra 9 slices×3 steps/side（54 taps）+3遍联合降噪（Soft）作为画质优先默认，通用Renderer默认仍为High18/1遍（Sharp）；配置与管线key包含实际profile，不是FSR temporal history。Preparation仍为深度重建法线+完整五级weighted深度；Main按上游Algorithm2积分 bent direction，所有工作/最终产品为RGB8方向+A8可见度打包r32uint，每一遍联合降噪均在方向空间加权后normalize/编码，最终仅visibility恢复1.5。无consumer时整链裁剪，中性binding11同为uint；旧四像素/u32 scalar pack和scalar生产profile退休。既有strength在最终源量化之后应用，并同步插值方向，strength0不生产AO。灰度debug只解码A字节，depth-normal debug不冒称bent。没有专属AO history，final颜色仍交FSR3重建，AO temporal preview不回流材质。late-Sun仍保持材质/local/IBL作用域结束后只携带RGB与sun_response，无二次材质求值。执行与验证范围见[AO光照消费执行](../next-execution/eengine-ao-lighting-consumption-execution-2026-10.md)。
 
