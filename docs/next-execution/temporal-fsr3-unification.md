@@ -40,3 +40,15 @@ verifies:
 原失败保留并分类修复：初次类型检查的合同块误编辑/writeBuffer参数错误；旧ownership正则不接受真实多行调用；冻结质量参考新增异步pipeline预热；Renderer fixture硬编码旧VSM常量偏移导致越界；浏览器脚本只派发input未应用change。均局部修正并重跑受影响检查，没有放宽画质容差、缩小完整场景、恢复旧owner或增加production兼容桥。最终 GPU 报告前缀为 `final-`；浏览器初次失败保存为 `scenes/initial-report.json`。
 
 本轮闭合功能及必要成本/容量检查，没有进行整 Renderer 同条件FPS/P50/P95提速验收，也未运行六族256帧的完整1080p矩阵或跨设备资格。不能由统一owner或逻辑history容量减少推导净提速；directional-high、环境方向消费和SCGI组合研究不属于本轮授权的重建修复。模块在此关闭，停在下一模块边界。
+
+## 2026-10-29 用户反馈后的实际输出补查
+
+前述合同/历史和截图检查不足以认定用户实际页面及最终AO可见性已验收，不能将“history valid”当作降噪效果。用户截图对应的存活标签页经实际状态读取仍为旧生产 `native-temporal`：`fsr3Generation=0`、`nativeTemporalGeneration=3`、`jitter=false`，DOM只有旧 Screen AO 单帧选项。服务器内容已经是新提交 `ff2d127a`，旧标签页未重新加载。重新加载后的实际标签页具有 `ambient-occlusion-temporal`，`reconstruction=fsr3`、`fsr3Generation=6`，提交jitter非零。此为运行版本与控件状态问题，未据此改写生产算法。
+
+新增 `validation/labs/temporal-fsr3/ao-output.mjs` 和像素指标helper，使用独立Chrome profile，现有5173服务、1920×842输出、完整Cooked Dungeon及两个实测机位。关闭VSM/SSSR/Bloom，保持源AO半径/18样本/1次空间降噪、同曝光和同机位；逐项比较最终着色AO开/关、纯环境漫反射AO开/关、单帧空间AO和64帧后FSR3 AO预览，另保存32帧后的预览。正式生产owner与正常图路径均未替换。两次共14张实际输出保存于 `.local/validation/temporal-output/` 及其 `contact/`，两次通过、页面/console错误列表为空。
+
+近景结果：最终着色采样域中约2.55%的像素因AO变暗超过2/255，纯环境漫反射约3.80%，证明AO并非没有进入最终consumer；当前照明下贡献仍然偏弱，不把此结果称为画质达标。相同平坦区域8709个采样像素的高通RMS由0.004154变为0.002475，比例0.59575，约降低40%；另一机位比例0.68313。该指标使用两张图平均低频信号选择同一mask，排除背景、深接触梯度和几何边缘；只是实际显示噪声代理，不是独立AO golden、整体质量或性能资格。新回归断言检查最终与diffuse实际像素变化、平坦区域高通能量降低、FSR3实际history与jitter，补齐此前仅看接线/历史的覆盖缺口。
+
+正常着色不会呈现纯灰度AO一样的压暗幅度：源策略仅对环境diffuse应用min(screenAO, materialAO)与multi-bounce，直接太阳光不乘屏幕AO；用户同时关闭VSM，因此未遮挡的直接光仍照亮地板/接缝。没有为制造更强观感而将AO错误地乘到所有光照。directional-high、方向环境消费与SCGI组合仍未在此模块实现，不能将本次统一重建收口表述成完整五步AO设计已完成。
+
+保留一次实验脚本隐藏面板后调用可见性selectOption失败，改为与控件相同的change事件后重新完成全链；没有放宽数值断言或改场景。普通版与 `--contact` 版的GPU作业顺序执行。新增内容只涉及实际输出验证及记录，没有生产源码变更。
