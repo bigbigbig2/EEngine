@@ -53,6 +53,7 @@ ${SSSR_VNDF_WGSL}
 struct SssrHit {
   position: vec3f,
   valid: u32,
+  endpoint_valid: u32,
 }
 
 // Same half-box progression as the source, with actual NPOT mip dimensions.
@@ -60,7 +61,7 @@ struct SssrHit {
 fn sssr_march(origin: vec3f, direction: vec3f) -> SssrHit {
   var position = origin;
   if (!sssr_finite3(direction) || all(direction.xy == vec2f(0.0))) {
-    return SssrHit(position, 0u);
+    return SssrHit(position, 0u, 0u);
   }
   let floor_offset = select(vec2f(1.0), vec2f(0.0), direction.xy < vec2f(0.0));
   let uv_offset = 0.005 / vec2f(frame.dimensions.xy) *
@@ -79,7 +80,7 @@ fn sssr_march(origin: vec3f, direction: vec3f) -> SssrHit {
   var mip = 0;
   for (var iteration = 0u; iteration < frame.capacity.z; iteration++) {
     if (!sssr_finite3(position) || !sssr_inside(position.xy) || position.z < 0.0 || position.z > 1.0) {
-      return SssrHit(position, 0u);
+      return SssrHit(position, 0u, select(0u, 1u, sssr_finite3(position)));
     }
     dimensions = vec2f(textureDimensions(depth_hierarchy, mip));
     let cell = position.xy * dimensions;
@@ -106,12 +107,12 @@ fn sssr_march(origin: vec3f, direction: vec3f) -> SssrHit {
       mip = min(mip + 1, i32(frame.dimensions.z));
     } else {
       if (mip == 0) {
-        return SssrHit(position, 1u);
+        return SssrHit(position, 1u, 1u);
       }
       mip--;
     }
   }
-  return SssrHit(position, 0u);
+  return SssrHit(position, 0u, select(0u, 1u, sssr_finite3(position)));
 }
 
 fn sssr_validate(hit: SssrHit, origin_uv: vec2f, world_direction: vec3f) -> f32 {
@@ -139,6 +140,25 @@ fn sssr_validate(hit: SssrHit, origin_uv: vec2f, world_direction: vec3f) -> f32 
     (1.0 - smoothstep(vec2f(1.0) - fov, vec2f(1.0), hit.position.xy));
   let confidence = 1.0 - smoothstep(0.0, frame.settings.y, error_distance);
   return border.x * border.y * confidence * confidence;
+}
+
+// Confidence authorizes screen radiance, not endpoint/parallax history.
+fn sssr_endpoint_length(hit: SssrHit, view_origin: vec3f) -> f32 {
+  if (hit.endpoint_valid == 0u || !sssr_finite3(hit.position)) {
+    return -1.0;
+  }
+  let world_endpoint = frame.inv_view_projection * vec4f(
+    hit.position.xy * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), hit.position.z, 1.0);
+  if (!sssr_finite3(world_endpoint.xyz) || !(abs(world_endpoint.w) > 0.0) ||
+      !(abs(world_endpoint.w) <= 3.402823466e38)) {
+    return -1.0;
+  }
+  let world_origin = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
+  let distance = length(world_endpoint.xyz / world_endpoint.w - world_origin);
+  if (!(distance >= 0.0) || !(distance <= 3.402823466e38)) {
+    return -1.0;
+  }
+  return distance;
 }
 
 fn sssr_store_ray(pixel: vec2u, radiance: vec3f, distance: f32, confidence: f32) {
@@ -178,19 +198,17 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
   let world_direction = sssr_normalize((frame.inv_view * vec4f(reflected, 0.0)).xyz);
   let hit = sssr_march(origin, direction);
   var confidence = sssr_validate(hit, uv, world_direction);
-  var distance = 0.0;
+  let distance = sssr_endpoint_length(hit, view_origin);
   var hit_radiance = vec3f(0.0);
+  // AMD stores endpoint length independently of ValidateHit confidence. A
+  // finite miss endpoint is useful for history, but never authorizes a color
+  // fetch. Reject a noninvertible endpoint instead of inventing a zero length.
+  if (distance < 0.0) {
+    confidence = 0.0;
+  }
   if (confidence > 0.0) {
-    let world_origin = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
-    let world_hit = sssr_unproject(hit.position, frame.inv_view_projection);
-    distance = length(world_hit - world_origin);
-    if (!(distance <= 3.402823466e38)) {
-      confidence = 0.0;
-      distance = 0.0;
-    } else {
-      hit_radiance = sssr_to709(textureLoad(opaque_radiance,
-        vec2i(hit.position.xy * vec2f(frame.dimensions.xy)), 0).rgb);
-    }
+    hit_radiance = sssr_to709(textureLoad(opaque_radiance,
+      vec2i(hit.position.xy * vec2f(frame.dimensions.xy)), 0).rgb);
   }
   let environment_radiance = sample_native_environment_mip(environment, world_direction, 0u) * current_exposure[0];
   let radiance = mix(environment_radiance, hit_radiance, confidence);

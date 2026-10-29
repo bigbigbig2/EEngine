@@ -5,6 +5,11 @@ owner: shading
 state: current
 verifies:
   files:
+    - OEngine/src/render/reflections
+    - OEngine/src/shaders/sssr_intersect.ts
+    - OEngine/src/shaders/sssr_reproject.ts
+    - OEngine/src/shaders/sssr_denoiser_common.ts
+    - OEngine/src/shaders/sssr_resolve_temporal.ts
     - OEngine/src/render/surface/SurfaceV4.ts
     - OEngine/src/gpu/GpuNativeMaterialScene.ts
     - OEngine/src/shaders/native_material.ts
@@ -69,6 +74,8 @@ verifies:
 生产 Native 使用完整 Final Pixel profile，单 invocation 共用 primary position 完成 Sun 与 Temporal Seed；不保留 Sun continuation/第二 HDR。完整资源 profile 在创建前按协商 limits 校验；超限明确拒绝，不恢复旧路径。FrameGraph 管宏依赖及借给 Surface 的最终 HDR；Surface 只拥有执行 scratch，不 submit。
 
 ## 直接消费者与边界
+
+2026-10-30 SSSR SR1：有限追踪终点长度与hit confidence独立；R32F -1表示无endpoint、0是有效长度。Reproject先做逐tap几何/identity资格，可能胜出的候选再取radiance，最终用缓存repair mask获取statistics。Reproject/Resolve在同一owner内按实际需求使用完整9×9协作或稀疏标量执行，原4KiB halo复用、额外256B demand，全部barrier保持uniform。三阶段滤波/历史、32B receiver、双lobe顺序scratch、FrameProgram与事务不变。实际验证与源时间语义差异见[重构执行](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)；未声称整个模块画质/性能目标已完成。
 
 2026-10-29 AO产品：Renderer 的不可变设置沿既有绑定晚绑定，FrameProgram 唯一启用 directional-medium/high/ultra 和0..3遍空间降噪。Dungeon示例采用 XeGTAO Ultra 9 slices×3 steps/side（54 taps）+3遍联合降噪（Soft）作为画质优先默认，通用Renderer默认仍为High18/1遍（Sharp）；配置与管线key包含实际profile，不是FSR temporal history。Preparation仍为深度重建法线+完整五级weighted深度；Main按上游Algorithm2积分 bent direction，所有工作/最终产品为RGB8方向+A8可见度打包r32uint，每一遍联合降噪均在方向空间加权后normalize/编码，最终仅visibility恢复1.5。无consumer时整链裁剪，中性binding11同为uint；旧四像素/u32 scalar pack和scalar生产profile退休。既有strength在最终源量化之后应用，并同步插值方向，strength0不生产AO。灰度debug只解码A字节，depth-normal debug不冒称bent。没有专属AO history，final颜色仍交FSR3重建，AO temporal preview不回流材质。late-Sun仍保持材质/local/IBL作用域结束后只携带RGB与sun_response，无二次材质求值。执行与验证范围见[AO光照消费执行](../next-execution/eengine-ao-lighting-consumption-execution-2026-10.md)。
 

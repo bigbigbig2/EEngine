@@ -48,7 +48,9 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     }
     textureStore(raw, vec2i(pixel), vec4f(sssr_to2020(fallback), 0.0));
     textureStore(next_statistics, vec2i(pixel), vec4f(0.0));
-    textureStore(ray_length, vec2i(pixel), vec4f(0.0));
+    // Negative means there is no finite endpoint. A valid zero length is
+    // distinct and remains eligible for the donor's virtual reprojection.
+    textureStore(ray_length, vec2i(pixel), vec4f(-1.0));
   }
   eligible_lanes[lane] = select(0u, 1u, eligible);
   if (lane == 0u) {

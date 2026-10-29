@@ -27,6 +27,9 @@ ${SSSR_COMMON_WGSL}
 // Source 16x16 halo, four 8x8 loads. F32 shared deliberately avoids the
 // source's half-packed HDR reduction overflow; storage remains RGBA16F Rec2020.
 var<workgroup> shared_radiance: array<vec4f, 256>;
+// One vote per invocation. Slot zero becomes the uniform demand count after
+// all 64 votes have been read; no atomics or additional full-frame product.
+var<workgroup> shared_moment_demand: array<u32, 64>;
 const SSSR_LOCAL_NEIGHBORHOOD_KERNEL = array<f32, 5>(
   1.0,
   0.8869204521179199,
@@ -51,7 +54,7 @@ struct SssrMoments {
   mean: vec3f,
   variance: vec3f,
 }
-fn sssr_local_moments(center: vec2i) -> SssrMoments {
+fn sssr_scalar_moments(center: vec2i) -> SssrMoments {
   var mean = vec3f(0.0);
   var variance = vec3f(0.0);
   var total_weight = 0.0;
@@ -68,6 +71,66 @@ fn sssr_local_moments(center: vec2i) -> SssrMoments {
   mean /= total_weight;
   variance = abs(variance / total_weight - mean * mean);
   return SssrMoments(mean, variance);
+}
+
+// Call once, in uniform flow, after the complete 16x16 halo is available.
+// Dense tiles reuse its 4 KiB for 128 horizontal first/second moment pairs.
+// Sparse tiles retain the identical 81 weights only for requested outputs.
+fn sssr_compute_moments(local: vec2u, lane: u32, needed: bool) -> SssrMoments {
+  shared_moment_demand[lane] = select(0u, 1u, needed);
+  workgroupBarrier();
+  if (lane == 0u) {
+    var count = 0u;
+    for (var index = 0u; index < 64u; index++) {
+      count += shared_moment_demand[index];
+    }
+    shared_moment_demand[0] = count;
+  }
+  let count = workgroupUniformLoad(&shared_moment_demand[0]);
+  var result: SssrMoments;
+  if (count >= 32u) {
+    var horizontal_mean: array<vec3f, 2>;
+    var horizontal_second: array<vec3f, 2>;
+    var axis_weight = 0.0;
+    for (var offset = -4; offset <= 4; offset++) {
+      axis_weight += SSSR_LOCAL_NEIGHBORHOOD_KERNEL[u32(abs(offset))];
+    }
+    for (var part = 0u; part < 2u; part++) {
+      let index = lane + part * 64u;
+      let center = vec2i(i32(index % 8u) + 4, i32(index / 8u));
+      for (var offset = -4; offset <= 4; offset++) {
+        let weight = SSSR_LOCAL_NEIGHBORHOOD_KERNEL[u32(abs(offset))];
+        let radiance = shared_radiance[sssr_shared_index(center + vec2i(offset, 0))].xyz;
+        horizontal_mean[part] += radiance * weight;
+        horizontal_second[part] += radiance * radiance * weight;
+      }
+    }
+    // All original halo readers must finish before its storage is repurposed.
+    workgroupBarrier();
+    for (var part = 0u; part < 2u; part++) {
+      let index = lane + part * 64u;
+      shared_radiance[index] = vec4f(horizontal_mean[part], 0.0);
+      shared_radiance[index + 128u] = vec4f(horizontal_second[part], 0.0);
+    }
+    workgroupBarrier();
+    if (needed) {
+      var second = vec3f(0.0);
+      for (var offset = -4; offset <= 4; offset++) {
+        let index = u32(i32(local.y) + 4 + offset) * 8u + local.x;
+        let weight = SSSR_LOCAL_NEIGHBORHOOD_KERNEL[u32(abs(offset))];
+        result.mean += shared_radiance[index].xyz * weight;
+        second += shared_radiance[index + 128u].xyz * weight;
+      }
+      let total_weight = axis_weight * axis_weight;
+      result.mean /= total_weight;
+      result.variance = abs(second / total_weight - result.mean * result.mean);
+    }
+  } else if (needed) {
+    result = sssr_scalar_moments(vec2i(local) + vec2i(4));
+  }
+  // Resolve never rewrites this storage. Reproject keeps its existing uniform
+  // barrier before tile reduction, after all per-pixel reprojection work.
+  return result;
 }
 fn sssr_average(pixel: vec2i) -> vec3f {
   let padded = vec2f((frame.dimensions.xy + 7u) / 8u * 8u);

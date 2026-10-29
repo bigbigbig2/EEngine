@@ -34,7 +34,7 @@ verifies:
 
 ## 1. 决策与当前状态
 
-2026-10-30 用户启动本模块的设计，接受架构调整，目标是明显改善反射稳定性和实际成本。本文与[执行计划](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)组成当前唯一模块 authority。**当前只有设计，以下新架构尚未实现**；已有诊断改动和既有测试不能算作本轮重构成果。
+2026-10-30 用户启动本模块设计，接受架构调整，目标是明显改善反射稳定性和成本。本文与[执行计划](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)组成当前唯一模块authority。初稿只获文档授权；随后用户授权SR1，并要求逐单元复核、完成后提交再继续下一单元。**实际实施状态与结果只读执行文档**；设计目标不证明全部架构已实现，此前诊断结果不算新重构成果。
 
 选定方向是重构现有 FidelityFX SSSR 1.5 + Reflections Denoiser 1.3 的执行闭包：
 

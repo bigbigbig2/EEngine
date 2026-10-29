@@ -17,13 +17,21 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
   let pixel = vec2i(tile + local);
   sssr_load_halo(tile, local);
   workgroupBarrier();
-  if (!active_tile || !sssr_valid_pixel(vec2u(pixel))) {
-    return;
+  let valid = active_tile && sssr_valid_pixel(vec2u(pixel));
+  var receiver: SssrReceiver;
+  var samples = 0.0;
+  if (valid) {
+    receiver = sssr_receiver(sssr_index(vec2u(pixel)));
+    samples = textureLoad(history_statistics, pixel, 0).y;
   }
   var radiance = shared_radiance[sssr_shared_index(vec2i(local) + vec2i(4))].xyz;
-  let receiver = sssr_receiver(sssr_index(vec2u(pixel)));
-  let samples = textureLoad(history_statistics, pixel, 0).y;
-  if (dot(radiance, vec3f(1.0)) < 0.0001 * current_exposure[0]) {
+  let dark = dot(radiance, vec3f(1.0)) < 0.0001 * current_exposure[0];
+  let eligible = valid && sssr_eligible(receiver);
+  let moments = sssr_compute_moments(local, lane, eligible && !dark);
+  if (!valid) {
+    return;
+  }
+  if (dark) {
     textureStore(output_signal, pixel, vec4f(0.0));
     textureStore(output_statistics, pixel, vec4f(0.0, select(0.0, samples, sssr_eligible(receiver)), 0.0, 0.0));
     return;
@@ -36,7 +44,6 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
   var variance = textureLoad(statistics, pixel, 0).x;
   let average = sssr_average(pixel);
   let old_signal = sssr_to709(textureLoad(reprojected_signal, pixel, 0).rgb);
-  let moments = sssr_local_moments(vec2i(local) + vec2i(4));
   let deviation = (sqrt(moments.variance) + vec3f(length(moments.mean - average))) * frame.settings.z * 1.4;
   let center = mix(moments.mean, average, 0.2);
   let old_clipped = sssr_clip_aabb(center - deviation, center + deviation, old_signal);

@@ -134,8 +134,15 @@ export async function runSssrAlgorithmGpuOracle(device) {
 @compute @workgroup_size(64) fn moment_main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   let local = sssr_remap(lane); let tile = group.xy * 8u; let pixel = tile + local;
   sssr_load_halo(tile, local); workgroupBarrier();
+  var needed = false;
+  if (sssr_valid_pixel(pixel)) {
+    let receiver = sssr_receiver(sssr_index(pixel));
+    let center = shared_radiance[sssr_shared_index(vec2i(local) + vec2i(4))].xyz;
+    needed = sssr_eligible(receiver) && !(dot(center, vec3f(1.0)) < 0.0001 * current_exposure[0]);
+  }
+  let value = sssr_compute_moments(local, lane, needed);
   if (!sssr_valid_pixel(pixel)) { return; }
-  let value = sssr_local_moments(vec2i(local) + vec2i(4)); let offset = sssr_index(pixel) * 3u;
+  let offset = sssr_index(pixel) * 3u;
   moment_values[offset] = vec4f(value.mean, 0.0);
   moment_values[offset + 1u] = vec4f(value.variance, 0.0);
   moment_values[offset + 2u] = vec4f(sssr_average(vec2i(pixel)), 0.0);
@@ -180,11 +187,14 @@ export async function runSssrAlgorithmGpuOracle(device) {
 @compute @workgroup_size(64) fn pick_main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   let local = sssr_remap(lane); let tile = group.xy * 8u; let pixel = tile + local;
   sssr_load_halo(tile, local); workgroupBarrier();
+  var rejection = 1u;
+  if (sssr_valid_pixel(pixel)) { rejection = sssr_reprojection_rejection(vec2i(pixel)); }
+  let moments = sssr_compute_moments(local, lane, sssr_valid_pixel(pixel) && rejection == 0u);
   if (!sssr_valid_pixel(pixel)) { return; }
   let receiver = sssr_receiver(sssr_index(pixel));
-  let value = sssr_pick_reprojection(vec2i(pixel), vec2i(local) + vec2i(4), sssr_lobe(receiver).w, pick_parameters.x);
+  let value = sssr_pick_reprojection(vec2i(pixel), sssr_lobe(receiver).w, pick_parameters.x, moments, rejection);
   picks[sssr_index(pixel) * 2u] = vec4f(value.uv, f32(value.surface), value.acceptance);
-  picks[sssr_index(pixel) * 2u + 1u] = vec4f(value.radiance, 0.0);
+  picks[sssr_index(pixel) * 2u + 1u] = vec4f(value.radiance, f32(value.reason));
 }`
       }),
       entryPoint: "pick_main"
@@ -425,7 +435,8 @@ export async function runSssrAlgorithmGpuOracle(device) {
             encoder,
             runtime.pending.set.lobes[lobe].radiance[runtime.pending.write],
             `raw${lobe}`
-          )
+          ),
+          endpoint: observeTexture(encoder, runtime.pending.set.rayLength, `endpoint${lobe}`)
         });
         if (lobe === 0 && probeDistance !== undefined) {
           const set = runtime.pending.set;
@@ -570,7 +581,8 @@ export async function runSssrAlgorithmGpuOracle(device) {
         "variance",
         "moments",
         "probe",
-        "reprojected"
+        "reprojected",
+        "endpoint"
       ])
         if (item[name])
           value[name] = ["moments", "probe"].includes(name)
@@ -653,12 +665,21 @@ export async function runSssrAlgorithmGpuOracle(device) {
 
   const runHistoryOracles = async () => {
     const fixture = makeFixture(17, 19);
-    const warm = await runFrame(fixture, true);
     const center = 9 * 17 + 8;
+    // A zero-xy mirror direction at the optical center has no traversal
+    // endpoint. This isolates SURFACE history for the search/identity tests;
+    // finite misses elsewhere now correctly retain their virtual candidate.
+    const centerRecord = Array.from({ length: 16 }, (_, component) =>
+      decodeFloat16((fixture.packet[center * 8 + (component >> 1)] >>> ((component & 1) * 16)) & 0xffff)
+    );
+    centerRecord[3] = 0;
+    packSssrReceiver(centerRecord, fixture.packet, center * 8);
+    device.queue.writeBuffer(fixture.input.receivers, 0, fixture.packet);
+    const warm = await runFrame(fixture, true);
     const hole = new Float32Array(17 * 19).fill(0.5);
     hole[center] = 0;
     await authorHistoryDepth(fixture, hole);
-    const searched = await runFrame(fixture, false, 0);
+    const searched = await runFrame(fixture, false, -1);
     const pick = searched.stages.find((s) => s.stage === "probe").probe;
     const offset = center * 8;
     check(
@@ -675,7 +696,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
     const seed = new Float32Array(17 * 19 * 4);
     for (let p = 0; p < 17 * 19; p++) seed.set([0.5 / 17, 0.5 / 19, 2, 2], p * 4);
     device.queue.writeTexture({ texture: fixture.input.seed }, seed, { bytesPerRow: 17 * 16 }, [17, 19]);
-    const repaired = await runFrame(fixture, false, 0);
+    const repaired = await runFrame(fixture, false, -1);
     const repair = repaired.stages.find((s) => s.stage === "probe").probe;
     check(
       repair[offset + 3] > 0.99 && repair[offset + 2] === 1,
@@ -695,7 +716,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
       { bytesPerRow: 17 * 16 },
       [17, 19]
     );
-    const rejected = await runFrame(fixture, false, 0);
+    const rejected = await runFrame(fixture, false, -1);
     check(
       rejected.stages.find((s) => s.stage === "probe").probe[offset + 3] === 0,
       "full identity fourth word rejects surface history"
@@ -765,6 +786,71 @@ export async function runSssrAlgorithmGpuOracle(device) {
       exposureHistoryError,
       repairedSamples: repaired.statistics[center * 2 + 1]
     });
+  };
+
+  const runEndpointHistoryOracles = async () => {
+    const fixture = makeFixture(17, 19);
+    const center = 9 * 17 + 8;
+    const first = await runFrame(fixture, true);
+    const endpoint = first.stages.find((stage) => stage.stage === "intersect" && stage.lobe === 0).endpoint;
+    check(first.confidence.every((value) => value === 0), "constant environment fixture has only screen misses");
+    check(endpoint[center] >= 0 && endpoint.every(Number.isFinite), "a finite miss keeps a real endpoint independently of confidence");
+    let current;
+    for (let frame = 0; frame < 3; frame++) current = await runFrame(fixture);
+    check(current.statistics[center * 2 + 1] >= 3.9, "constant environment miss accumulates genuine production history");
+    const zero = await runFrame(fixture, false, 0);
+    const zeroPick = zero.stages.find((stage) => stage.stage === "probe").probe.subarray(center * 8, center * 8 + 8);
+    check(zeroPick[2] === 0 && zeroPick[3] > 0.99 && zeroPick[7] === 7, "valid zero endpoint uses the donor virtual candidate");
+    const invalid = await runFrame(fixture, false, -1);
+    const invalidPick = invalid.stages.find((stage) => stage.stage === "probe").probe.subarray(center * 8, center * 8 + 8);
+    check(invalidPick[7] !== 7, "negative invalid sentinel never creates a virtual candidate");
+    device.queue.writeBuffer(fixture.input.previousExposure, 0, new Float32Array([1e-6]));
+    const overflow = await runFrame(fixture);
+    check(overflow.statistics[center * 2 + 1] === 1, "unrepresentable exposure-transported history is rejected per tap");
+    check(overflow.output.every(Number.isFinite), "exposure rejection rebuilds finite current signal");
+    results.push({
+      name: "miss-endpoint-zero-invalid-and-exposure-history",
+      centerLength: endpoint[center],
+      accumulatedSamples: current.statistics[center * 2 + 1],
+      zeroCandidate: [...zeroPick],
+      invalidReason: invalidPick[7]
+    });
+  };
+
+  const runMomentDensityOracles = async () => {
+    for (const demand of [0, 1, 31, 32, 64]) {
+      const fixture = makeFixture(8, 8, 1, true, true);
+      for (let pixel = 0; pixel < 64; pixel++) {
+        const record = Array.from({ length: 16 }, (_, component) =>
+          decodeFloat16((fixture.packet[pixel * 8 + (component >> 1)] >>> ((component & 1) * 16)) & 0xffff)
+        );
+        record[3] = 0.04;
+        record[7] = 0.09;
+        record[15] = pixel < demand ? 7 : 1;
+        packSssrReceiver(record, fixture.packet, pixel * 8);
+      }
+      device.queue.writeBuffer(fixture.input.receivers, 0, fixture.packet);
+      const image = await runFrame(fixture, true);
+      const raw = image.stages.find((stage) => stage.stage === "intersect" && stage.lobe === 0).raw;
+      const average = image.stages.find((stage) => stage.stage === "reproject" && stage.lobe === 0).average;
+      const filtered = image.stages.find((stage) => stage.stage === "prefilter" && stage.lobe === 0);
+      const expected = referenceSssrResetStages({
+        width: 8,
+        height: 8,
+        packet: fixture.packet,
+        raw,
+        average,
+        prefilter: filtered.filtered,
+        prefilterVariance: filtered.variance,
+        exposure: 1,
+        lobe: 0,
+        stability: 0.7,
+        capturedMoments: filtered.moments
+      });
+      // Independent scalar Gaussian/original absolute FP32 error bound checks
+      // the observed moments; then retain the original resolve comparison.
+      results.push(compareSssrStage(image.base, expected.expectedResolve, `moments-demand-${demand}/resolve`));
+    }
   };
 
   const runHdrAndDarkOracles = async () => {
@@ -1263,6 +1349,12 @@ export async function runSssrAlgorithmGpuOracle(device) {
     const marchStart = queries.length;
     queries.push(...marchCases);
     queries.push([70000, 0, 0, 0, 0, 0, 0, 2]);
+    const endpointStart = queries.length;
+    queries.push(
+      [1.5, 0.5, 0.5, 0, 0, 0, -2, 3],
+      [0.5, 0.5, 0.5, 0, 0, 0, -2, 3],
+      [0.5, 0.5, 0.5, 0, 0, 0, -2, 4]
+    );
     const queryData = new Float32Array(queries.flat());
     const queryBuffer = buffer(
       "oracle/independent queries",
@@ -1304,8 +1396,12 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
     let hit = sssr_march(query.a.xyz, query.b.xyz);
     function_results[id.x * 2u] = vec4f(hit.position, f32(hit.valid));
     function_results[id.x * 2u + 1u] = vec4f(sssr_validate(hit, query.a.xy, vec3f(query.a.w, 0.0, 0.0)), 0.0, 0.0, 0.0);
-  } else {
+  } else if (query.b.w == 2.0) {
     sssr_store_ray(vec2u(0u), vec3f(1.0, 2.0, 3.0), query.a.x, 0.25);
+  } else {
+    let hit = SssrHit(query.a.xyz, 0u, select(0u, 1u, query.b.w == 3.0));
+    function_results[id.x * 2u] = vec4f(sssr_endpoint_length(hit, query.b.xyz),
+      sssr_validate(hit, vec2f(0.5), vec3f(0.0, 0.0, 1.0)), 0.0, 0.0);
   }
 }`
     });
@@ -1383,6 +1479,10 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
       (await decode(lengthRead))[0] === 70000,
       "ray length must survive beyond half maximum without exposure scaling"
     );
+    check(actual[endpointStart * 8] === 2 && actual[endpointStart * 8 + 1] === 0,
+      "finite out-of-screen endpoint retains length without authorizing a screen hit");
+    check(actual[(endpointStart + 1) * 8] === 0, "valid zero endpoint is represented exactly");
+    check(actual[(endpointStart + 2) * 8] === -1, "invalid traversal has a distinct negative endpoint");
     let sourceDepth = [...depths],
       width = 33,
       height = 17;
@@ -1669,6 +1769,8 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
     results.push({ name: "pinned-blue-noise-exact", testedTexels: 10 });
     await runFunctionOracles();
     await runHistoryOracles();
+    await runEndpointHistoryOracles();
+    await runMomentDensityOracles();
     await runPerspectiveHistoryOracle();
     await runHdrAndDarkOracles();
     await runCapacityAndLifecycleOracles();

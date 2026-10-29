@@ -1,4 +1,5 @@
 import { decodeDirectional, encodeDirectional, sourceSpecularCone } from "./xegtao-reference.mjs";
+import { compareSssrStage, referenceSssrTemporalFrame } from "./sssr-reference.mjs";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
@@ -136,7 +137,7 @@ export async function runSssrProductionGpuOracle() {
     texture = texture.gpu_texture ?? texture;
     const width = texture.width,
       height = texture.height,
-      bytesPerPixel = texture.format === "r8unorm" ? 1 : texture.format === "depth32float" || texture.format === "r32uint" ? 4 : 8,
+      bytesPerPixel = texture.format === "r8unorm" ? 1 : ["depth32float", "r32uint", "rg16float"].includes(texture.format) ? 4 : 8,
       row = Math.ceil((width * bytesPerPixel) / 256) * 256,
       size = row * height;
     let pair = observations.get(name);
@@ -164,17 +165,19 @@ export async function runSssrProductionGpuOracle() {
     await pair.buffer.mapAsync(GPUMapMode.READ);
     const range = pair.buffer.getMappedRange();
     const words = pair.format === "r32uint" ? new Uint32Array(range) : pair.format === "rgba8unorm" || pair.bytesPerPixel === 1 ? new Uint8Array(range)
-      : pair.bytesPerPixel === 4 ? new Float32Array(range) : new Uint16Array(range);
+      : pair.format.endsWith("16float") ? new Uint16Array(range) : new Float32Array(range);
     const values = [];
-    const channels = pair.format === "rgba8unorm" || pair.bytesPerPixel === 8 ? 4 : 1;
+    const channels = pair.format === "rg16float" ? 2 : pair.format === "rgba8unorm" || pair.bytesPerPixel === 8 ? 4 : 1;
     for (let y = 0; y < pair.height; y++)
       for (let x = 0; x < pair.width * channels; x++) {
         const value = words[(y * pair.row) / words.BYTES_PER_ELEMENT + x];
-        values.push(pair.format === "rgba8unorm" || pair.bytesPerPixel === 1 ? value / 255 : pair.bytesPerPixel === 4 ? value : decodeFloat16(value));
+        values.push(pair.format === "rgba8unorm" || pair.bytesPerPixel === 1 ? value / 255 : pair.format.endsWith("16float") ? decodeFloat16(value) : value);
       }
     pair.buffer.unmap();
     return values;
   };
+  let departureOracle = false;
+  let kernelTiming = null;
   const instrumentOwner = () => {
     const owner = renderer._reflections;
     if (!owner || instrumented.has(owner)) return;
@@ -185,9 +188,31 @@ export async function runSssrProductionGpuOracle() {
       reflectionInput = input;
       lastHistory = owner.frame.historyValid;
       const original = encoder.beginComputePass.bind(encoder);
+      const originalCommon = owner.dispatchCommon;
+      let lobe = 0;
+      owner.dispatchCommon = function (...args) {
+        originalCommon.apply(owner, args);
+        if (departureOracle && lobe === 0 && args[1] === "reproject") {
+          observe(encoder, "departureHistory", owner.pending.set.reprojected);
+          observe(encoder, "departureAverage", owner.pending.set.lobes[0].average[owner.pending.write]);
+          observe(encoder, "departureSamples", owner.pending.set.reprojectionStatistics);
+        }
+        if (args[1] === "resolve") lobe++;
+      };
       let dispatches = 0;
       encoder.beginComputePass = (...args) => {
         dispatches++;
+        if (kernelTiming) {
+          const index = kernelTiming.labels.length * 2;
+          check(index + 1 < kernelTiming.query.count && !args[0]?.timestampWrites,
+            "focused kernel timing capacity/exclusive timestamp writer");
+          kernelTiming.labels.push(args[0]?.label ?? "SSSR");
+          return original({ ...args[0], timestampWrites: {
+            querySet: kernelTiming.query,
+            beginningOfPassWriteIndex: index,
+            endOfPassWriteIndex: index + 1
+          } });
+        }
         return original(...args);
       };
       let result;
@@ -195,6 +220,11 @@ export async function runSssrProductionGpuOracle() {
         result = encode(encoder);
       } finally {
         encoder.beginComputePass = original;
+        owner.dispatchCommon = originalCommon;
+      }
+      if (kernelTiming) {
+        encoder.resolveQuerySet(kernelTiming.query, 0, kernelTiming.labels.length * 2, kernelTiming.resolve, 0);
+        encoder.copyBufferToBuffer(kernelTiming.resolve, 0, kernelTiming.read, 0, 512);
       }
       const counts = owner.frame.counts,
         staging = device.createBuffer({ size: 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -541,23 +571,57 @@ export async function runSssrProductionGpuOracle() {
       "moving bright target changes actual reflected radiance"
     );
     bright.transform_local.position.x = 20;
+    departureOracle = true;
     for (let frame = 0; frame < 6; frame++) {
       await tick();
       await inspectEnergy();
     }
     const departed = await read("Qbase"),
       departedRecords = await receiver();
+    const prefilterDeparture = await read("prefilterBase");
+    const sourceDeparture = referenceSssrTemporalFrame({
+      width: reflectionInput.width,
+      height: reflectionInput.height,
+      current: prefilterDeparture,
+      history: await read("departureHistory"),
+      averages: await read("departureAverage"),
+      samples: await read("departureSamples"),
+      stability: renderer.screenSpaceReflectionsSettings.temporalStability,
+      exposure: 1
+    });
+    const eligibleChannels = (_v, index) => (departedRecords[Math.floor(index / 4) * 16 + 15] & 2) !== 0;
+    const temporalSourceCheck = compareSssrStage(departed.filter(eligibleChannels), sourceDeparture.filter(eligibleChannels),
+      "departure-six-frame-independent-source-resolve");
     let maxDeparted = 0;
     for (let p = 0; p < departed.length / 4; p++)
       if (departedRecords[p * 16 + 15] & 2)
         maxDeparted = Math.max(maxDeparted, ...to709(departed.slice(p * 4, p * 4 + 3)));
-    // Only the constant environment remains in this receiver domain. Four half
-    // ULPs cover physical storage and the working/algorithm color conversions.
+    const sixFrameMaximum = maxDeparted;
+    // The restored source virtual candidate retains miss history. The source
+    // feeds 30% history into its tile average, so exact environment recovery in
+    // six frames is not a source invariant. Keep the SAME four-half-ULP final
+    // bound and require convergence within its maximum 32-sample horizon.
+    const baselineBound = 0.4 + 4 * 2 ** -10 * 0.4 + 2e-6;
+    let settledFrames = 6;
+    while (maxDeparted > baselineBound && settledFrames < 32) {
+      await tick();
+      await inspectEnergy();
+      const signal = await read("Qbase"), records = await receiver();
+      maxDeparted = 0;
+      for (let pixel = 0; pixel < signal.length / 4; pixel++) {
+        if (records[pixel * 16 + 15] & 2) {
+          maxDeparted = Math.max(maxDeparted, ...to709(signal.slice(pixel * 4, pixel * 4 + 3)));
+        }
+      }
+      settledFrames++;
+    }
+    departureOracle = false;
     check(
-      maxDeparted <= 0.4 + 4 * 2 ** -10 * 0.4 + 2e-6,
-      "departed bright target cannot leave persistent reflection energy"
+      maxDeparted <= baselineBound,
+      `departed bright target cannot leave persistent reflection energy: ${maxDeparted}`
     );
-    results.push({ name: "moving-target-and-six-frame-departure", maxDeparted709: maxDeparted });
+    results.push({ name: "moving-target-source-temporal-and-bounded-departure", temporalSourceCheck,
+      sixFrameMaximum, settledFrames, maxDeparted709: maxDeparted });
     bright.transform_local.position.x = 0.5;
     await tick();
     const before = owner.phase;
@@ -779,12 +843,33 @@ export async function runSssrProductionGpuOracle() {
     await tick();
     results.push({ name: "Product-MASK-profile", widest });
     observeEnabled = false;
+    if (device.features.has("timestamp-query")) {
+      kernelTiming = {
+        query: device.createQuerySet({ type: "timestamp", count: 64 }),
+        resolve: device.createBuffer({ size: 512, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }),
+        read: device.createBuffer({ size: 512, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
+        labels: []
+      };
+    }
     renderer.resize(1920, 1080);
     camera.aspect = renderer.aspect_ratio;
     camera.update();
     const start = performance.now();
     await tick();
     const costMs = performance.now() - start;
+    const kernelCosts = [];
+    if (kernelTiming) {
+      await kernelTiming.read.mapAsync(GPUMapMode.READ);
+      const timestamps = new BigUint64Array(kernelTiming.read.getMappedRange());
+      for (let index = 0; index < kernelTiming.labels.length; index++) {
+        kernelCosts.push({ stage: kernelTiming.labels[index], gpuMs: Number(timestamps[index * 2 + 1] - timestamps[index * 2]) / 1e6 });
+      }
+      kernelTiming.read.unmap();
+      kernelTiming.query.destroy();
+      kernelTiming.resolve.destroy();
+      kernelTiming.read.destroy();
+      kernelTiming = null;
+    }
     const reflectionOwner = renderer._reflections;
     const observation = work.at(-1);
     await observation.staging.mapAsync(GPUMapMode.READ);
@@ -807,6 +892,7 @@ export async function runSssrProductionGpuOracle() {
       transitionOwnerBytes: observation.allocated,
       transitionReservedBytes: observation.reserved,
       singleColdFrameCpuAndQueueMs: costMs,
+      singleColdFrameKernelGpu: kernelCosts,
       note: "Includes CPU preparation and queue wait; not GPU frame time or speedup."
     });
     renderer.resize(65, 49);

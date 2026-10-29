@@ -60,6 +60,42 @@ const sampleAverage = (values, width, height, x, y) => {
   return to709(c);
 };
 
+// Non-reset temporal equation from the pinned ResolveTemporal FP32 branch.
+// Direct scalar image neighborhoods deliberately do not use the production
+// shared-memory/separable implementation or any production WGSL helper.
+export function referenceSssrTemporalFrame({ width, height, current, history, averages, samples, stability, exposure }) {
+  const load = image(current, width, height, 4);
+  const output = [];
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const pixel = y * width + x;
+      const centerSignal = to709(load(x, y).slice(0, 3));
+      let mean = [0, 0, 0], second = [0, 0, 0], total = 0;
+      for (let dy = -4; dy <= 4; dy++) {
+        for (let dx = -4; dx <= 4; dx++) {
+          const weight = Math.exp(-3 * (dx * dx + dy * dy) / 25);
+          const radiance = to709(load(x + dx, y + dy).slice(0, 3));
+          mean = add(mean, scale(radiance, weight));
+          second = add(second, scale(radiance.map((v) => v * v), weight));
+          total += weight;
+        }
+      }
+      mean = scale(mean, 1 / total);
+      const variance = second.map((v, c) => Math.abs(v / total - mean[c] ** 2));
+      const average = sampleAverage(averages, Math.ceil(width / 8), Math.ceil(height / 8), x, y);
+      const deviation = variance.map((v) => (Math.sqrt(v) + length(difference(mean, average))) * stability * 1.4);
+      const center = mix(mean, average, 0.2);
+      const old = to709(history.slice(pixel * 4, pixel * 4 + 3));
+      const clipped = clip(difference(center, deviation), add(center, deviation), old, exposure);
+      const blendedCurrent = mix(centerSignal, average, 1 / Math.max(samples[pixel * 2 + 1] + 1, 1));
+      const limitedCurrent = clip(difference(average, deviation), add(average, deviation), blendedCurrent, exposure);
+      const result = mix(limitedCurrent, clipped, 1 - 1 / Math.max(samples[pixel * 2 + 1], 1));
+      output.push(...to2020(result), 0);
+    }
+  }
+  return output;
+}
+
 /** Per-stage FP16 absolute allowance: at most four half ULPs at the stage's
  * signal scale plus the F32 source arithmetic allowance. Not an image threshold. */
 export function compareSssrStage(actual, expected, name) {

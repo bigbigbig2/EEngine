@@ -30,11 +30,11 @@ verifies:
 
 ## 1. 当前授权、状态与执行节奏
 
-唯一目标与算法裁决见[重构设计](../next-design/eengine-sssr-reconstruction-2026-10.md)。2026-10-30 用户当前授权是深入分析并形成设计/执行文档，**本计划尚未开始编码**。既有 Native AA 默认、54 体示例、机读诊断和此前 GPU 验证属于[重构前评审](../performance/2026-10-30-sssr-quality-cost-review.md)，不记作下面单元的完成证据。
+唯一目标与算法裁决见[重构设计](../next-design/eengine-sssr-reconstruction-2026-10.md)。2026-10-30初次授权为文档；随后用户要求提交基线并实施SR1，又明确逐单元复核、遗漏返工、完成后提交并继续下一单元。基线提交`06f9dae9`。既有Native AA默认、54体示例与诊断属于[重构前评审](../performance/2026-10-30-sssr-quality-cost-review.md)，不记作下面新单元的完成证据。
 
 | 单元 | 当前状态 | 完整关闭边界 |
 |---|---|---|
-| SR1 历史资格与协作降噪内核 | 待实施 | endpoint→候选→重投影→完整矩/滤波→反射历史及对应数值/事务闭合 |
+| SR1 历史资格与协作降噪内核 | 已完成，见§7 | endpoint→候选→重投影→完整矩/滤波→反射历史及对应数值/事务闭合 |
 | SR2 按需发布与自适应反射工作 | 待实施 | immutable capability→Native receiver→FrameProgram→全部 lobe consumers/capacity/profile 原子切换 |
 | SR3 GPU 执行、合成与场景收口 | 待实施 | subgroup compaction、融合 finish、debug/demo、全部组合生命周期与集中画面/成本结果 |
 
@@ -122,3 +122,30 @@ Architecture review 要回答：每个候选资格是否保留；重复fetch/色
 已结合实际Runtime/FrameProgram/Native publication、全部反射shader、固定donor及用户附件形成设计与三个单元；复核补入稀疏tile的moments break-even，避免把dense收益模型套到小面积coat。workstream唯一authority及shading路由已切换，原首次移植文档转history并保留原文，AO暂停不更改原完成/未完成结论。
 
 本轮未更改生产TS/WGSL、示例或验证代码；工作树内此前的Native AA/场景/诊断改动原样保留。`docs-verify`为0 finding、91条既有historical warning；`vibe context SssrRuntime.ts`解析到新authority，`git diff --check`通过。本轮仅文档，未重跑build/GPU/benchmark，也没有新的性能结果；SR1/SR2/SR3均待实施。
+
+## 7. SR1实施与复核 · 2026-10-30
+
+**状态：实现、独立数值/生产消费、事务与必要成本检查完成。** 只关闭SR1；Balanced阈值、receiver/lobe需求、subgroup和finish融合属于后续单元。用户已授权完成后提交并继续SR2。
+
+### 实际切换与architecture review
+
+- Intersect区分surface hit和finite endpoint：退屏/预算耗尽的有限终点保存真实world length；数值无效/退化方向无endpoint=-1。只有合法confidence读取屏幕颜色。Classify初值、quad copy与Reproject零/负长度消费一起切换。
+- 删除万能`sssr_history`，拆geometry/identity、候选radiance数值资格和选中statistics；3×3输掉的几何候选不读RGB/statistics。缓存tap坐标、双线性权重、完整/repair两类mask，最终不再重取全部guide/RGB。扫描时预计算repair位增加per-tap disocclusion ALU/SFU；曝光超域时冷路径重新构造真实有效tap混合，不放行无效RGB。
+- 两个生产pass统一调用moments：N≥32协作完整9×9，N<32仅需要像素做源标量矩。4KiB原halo复用，新增256B demand；lane0仅归约固定64个u32，workgroupUniformLoad广播使分支可证明uniform。dense读完halo才覆写横向两矩；Resolve先保留center，Reproject保留原uniform barrier后再写tile average。
+- OOB/response-reject/dark lanes先完成组协作。15邻居、clip/search/repair、预曝光/half工作域、完整raw→prefilter copy、双lobe顺序和独立历史、提交/中止/退休保留。无新全帧产品、pass、binding、uniform ABI或submit；moments各4.25KiB，能力上限仍由原10KiB Prefilter决定。
+
+### 原失败、来源语义与实际验证
+
+首轮production失败保存在`.local/validation/sssr-sr1-production-original-departure-failure.json`，补充数值在`sssr-sr1-production-departure-detail.json`：亮目标离开6帧max709=.4049931298，旧断言要求≤.4015645。分类为恢复donor miss候选后旧时间预期不成立，未直接扩大颜色容差或调拒绝阈值。
+
+重核固定源Reproject的30%历史tile-average混合及Resolve双clip，新增独立double标量9×9/源Resolve公式，以真实Prefilter/Reprojected/average/samples核对第6帧。原四half-ULP比较界内maxError=.0002943231、maxRatio=.3430，残留由所选源公式解释。验证保留第6帧源数值核对，并在源最大32-sample观察窗口内要求回到**原数值界**；实际第11帧max709=.4015219575达界。32帧是此fixture有界收敛观察，不是所有动态场景的保证，也不代表拖尾完全解决。
+
+新鲜build:test通过；SSSR contract4/4、algorithm32项、production25项通过，scoped/uncaptured GPU错误为空。新增finite out-of-screen/zero/invalid endpoint、constant miss真实samples增长至4、曝光重标溢出逐tap拒绝、0/1/31/32/64需求完整矩；原gamma96/F32绝对界及half比较界未放宽。原parallax、surface四word身份、search/repair、NPOT、HDR算法域103995.5、strength、AO组合、ordinary/Product/MASK、abort/retry/resize/recovery/退休仍通过。surface-only fixture用真实退化mirror endpoint与-1 probe隔离，不再用有效零长度冒充无候选。
+
+最终报告为`.local/validation/sssr-sr1-algorithm-final.json`、`sssr-sr1-production-final.json`，中间记录保留但不追认为最后源码结果。没有运行完整展厅截图/稳态前后性能组，责任仍在SR3。
+
+### 工作量与必要成本
+
+新增shared demand256B和两个count同步点，dense另有横向读/写完两个barrier；无全帧bytes ADD。dense每组贡献5184→1728、逻辑vec3 shared读5184→2304；sparse保81N，N=0不算矩。mask用寄存器/per-tap repair SFU换掉选中guide/RGB重取，不把删除源码fetch等同DRAM收益。
+
+production原1080p High双lobe大覆盖fixture补按需timestamp：22个SSSR compute pass、coat rays1,089,503、tiles17,180，owner207,963,092B、reserved290,910,096B，容量未增加。单冷帧base Reproject11.379ms/Resolve3.914ms、coat3.614/3.596ms，完整逐pass在报告；CPU+queue820.7ms不是GPU帧时。此为冷迁移/显著工作量下的必要成本sanity，没有同条件旧内核/稳态组，**不宣称提速或整个模块性能目标完成**；真实展厅、Balanced/High集中收益留SR3。
