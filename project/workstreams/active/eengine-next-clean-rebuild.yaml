@@ -11,8 +11,8 @@ roadmap:
   execution: docs/next-execution/eengine-feature-expansion-execution-2026-10.md
 # Only the selected module pair is the current authority; roadmap remains stable.
 authority:
-  design: docs/next-design/temporal-fsr3-unification.md
-  execution: docs/next-execution/temporal-fsr3-unification.md
+  design: docs/next-design/eengine-ao-lighting-consumption-2026-10.md
+  execution: docs/next-execution/eengine-ao-lighting-consumption-execution-2026-10.md
 goal: >-
   Build an extreme-performance GPU-driven WebGPU-native AAA renderer for
   scalable GPUs, including measured low-memory profiles without a 4GB large-scene guarantee. Follow global V4 invariants
@@ -25,8 +25,8 @@ goal: >-
   historical measurements retain their original device and thermal-state identity.
 
 currentSlice:
-  id: temporal-fsr3-unification
-  title: Unified FSR3 Native AA and XeGTAO integration
+  id: ao-lighting-consumption
+  title: AO lighting consumption and reflection consistency
   status: active
   goal: >-
     Execute only the current owner slice in the execution authority, close its

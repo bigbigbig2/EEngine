@@ -66,13 +66,19 @@ export async function runSssrProductionGpuOracle() {
   ground.clearcoat_roughness_factor = 0.22;
   const standard = lowerStandardAppearanceGraph(ground, []);
   const coatNormal = standard.nodes.length;
+  let materialAo = 1;
   ground.appearance_definition = {
     schemaVersion: 1,
     graph: {
-      nodes: [...standard.nodes, { kind: "constant", width: 3, value: [0.3, 0, 0.9539392014] }],
-      outputs: { ...standard.outputs, coatNormalTS: coatNormal }
+      nodes: [
+        ...standard.nodes,
+        { kind: "constant", width: 3, value: [0.3, 0, 0.9539392014] },
+        { kind: "input", name: "test occlusion", width: 1, domain: "dynamic", range: { low: 0, high: 1 } }
+      ],
+      outputs: { ...standard.outputs, coatNormalTS: coatNormal, occlusion: coatNormal + 1 }
     }
   };
+  ground.appearance_inputs.set("test occlusion", [materialAo]);
   target.is_unlit = true;
   target.diffuse_color.set(8, 2, 0.5, 1);
   const scene = new Scene();
@@ -91,8 +97,25 @@ export async function runSssrProductionGpuOracle() {
   const camera = new PerspectiveCamera();
   let currentScene = scene,
     captured,
-    colorReset;
+    colorReset = false;
   const observations = new Map();
+  const texturesByView = new WeakMap();
+  const observeTextures = () => {
+    const createTexture = device.createTexture.bind(device);
+    device.createTexture = (descriptor) => {
+      // Readback capability only; no production input, algorithm or work changes.
+      const texture = createTexture({ ...descriptor, usage: descriptor.usage | GPUTextureUsage.COPY_SRC });
+      const createView = texture.createView.bind(texture);
+      texture.createView = (...args) => {
+        const view = createView(...args);
+        texturesByView.set(view, texture);
+        return view;
+      };
+      return texture;
+    };
+  };
+  observeTextures();
+  let reflectionInput;
   let observeEnabled = true,
     abortAfter = false,
     lastHistory = false,
@@ -100,11 +123,12 @@ export async function runSssrProductionGpuOracle() {
   const work = [];
   const instrumented = new WeakSet();
   const observe = (encoder, name, texture) => {
-    if (!observeEnabled) return;
+    if (!observeEnabled || !texture) return;
     texture = texture.gpu_texture ?? texture;
     const width = texture.width,
       height = texture.height,
-      row = Math.ceil((width * 8) / 256) * 256,
+      bytesPerPixel = texture.format === "r8unorm" ? 1 : texture.format === "depth32float" ? 4 : 8,
+      row = Math.ceil((width * bytesPerPixel) / 256) * 256,
       size = row * height;
     let pair = observations.get(name);
     if (!pair || pair.size !== size) {
@@ -114,20 +138,31 @@ export async function runSssrProductionGpuOracle() {
         width,
         height,
         row,
+        bytesPerPixel,
+        format: texture.format,
         buffer: device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
       };
       observations.set(name, pair);
     }
-    encoder.copyTextureToBuffer({ texture }, { buffer: pair.buffer, bytesPerRow: row }, [width, height]);
+    encoder.copyTextureToBuffer(
+      { texture, aspect: texture.format === "depth32float" ? "depth-only" : "all" },
+      { buffer: pair.buffer, bytesPerRow: row }, [width, height]
+    );
   };
   const read = async (name) => {
     const pair = observations.get(name);
     check(pair, "missing " + name);
     await pair.buffer.mapAsync(GPUMapMode.READ);
-    const words = new Uint16Array(pair.buffer.getMappedRange()),
-      values = [];
+    const range = pair.buffer.getMappedRange();
+    const words = pair.format === "rgba8unorm" || pair.bytesPerPixel === 1 ? new Uint8Array(range)
+      : pair.bytesPerPixel === 4 ? new Float32Array(range) : new Uint16Array(range);
+    const values = [];
+    const channels = pair.format === "rgba8unorm" || pair.bytesPerPixel === 8 ? 4 : 1;
     for (let y = 0; y < pair.height; y++)
-      for (let x = 0; x < pair.width * 4; x++) values.push(decodeFloat16(words[(y * pair.row) / 2 + x]));
+      for (let x = 0; x < pair.width * channels; x++) {
+        const value = words[(y * pair.row) / words.BYTES_PER_ELEMENT + x];
+        values.push(pair.format === "rgba8unorm" || pair.bytesPerPixel === 1 ? value / 255 : pair.bytesPerPixel === 4 ? value : decodeFloat16(value));
+      }
     pair.buffer.unmap();
     return values;
   };
@@ -138,6 +173,7 @@ export async function runSssrProductionGpuOracle() {
     const encode = owner.encode.bind(owner);
     owner.encode = (encoder) => {
       const input = owner.pending.input;
+      reflectionInput = input;
       lastHistory = owner.frame.historyValid;
       const original = encoder.beginComputePass.bind(encoder);
       let dispatches = 0;
@@ -167,7 +203,9 @@ export async function runSssrProductionGpuOracle() {
         H: input.opaqueRadiance,
         Qbase: owner.frame.base,
         Qcoat: owner.frame.coat,
-        corrected: result
+        corrected: result,
+        depth: input.depth,
+        ao: texturesByView.get(captured.lightingEntries.find((entry) => entry.binding === 11)?.resource)
       }))
         observe(encoder, name, texture);
       if (abortAfter) {
@@ -230,10 +268,10 @@ export async function runSssrProductionGpuOracle() {
       debug(command, output, ...rest);
       observe(command.gpu_encoder, "debug", output);
     };
-    const native = renderer._nativeTemporal.prepareFrame.bind(renderer._nativeTemporal);
-    renderer._nativeTemporal.prepareFrame = (command, input) => {
+    const prepareTemporal = renderer._fsr3.prepareFrame.bind(renderer._fsr3);
+    renderer._fsr3.prepareFrame = (command, input) => {
       colorReset = input.reset;
-      return native(command, input);
+      return prepareTemporal(command, input);
     };
   };
   const tick = async () => {
@@ -352,11 +390,91 @@ export async function runSssrProductionGpuOracle() {
       pngBase64: btoa(String.fromCharCode(...previewBytes)),
       note: "Working RGB tone mapped for diagnosis; not final display colorimetry."
     });
-    const graph = renderer._lastFrameGraph.compiled,
-      owner = renderer._reflections;
+    let graph = renderer._lastFrameGraph.compiled;
+    const owner = renderer._reflections;
     await tick();
     check(lastHistory, "warm SSR history");
     check(colorReset === false, "warm color");
+    let neutralRecords = await receiver();
+    const scalarAo = (nv, ao, roughness) => Math.min(1, Math.max(0,
+      (Math.min(1, Math.max(0, nv)) + ao) ** (2 ** (-16 * roughness ** 2 - 1)) - 1 + ao));
+    const checkAoReceivers = async (name) => {
+      const actual = await receiver(), ao = await read("ao"), depth = await read("depth");
+      const inv = reflectionInput.camera.inverseViewProjection;
+      let checked = 0, darkenedBase = 0, darkenedCoat = 0, maxError = 0;
+      for (let p = 0; p < depth.length; p++) {
+        const at = p * 16;
+        if ((actual[at + 15] & 6) !== 6 || neutralRecords[at + 15] !== actual[at + 15]) continue;
+        const clip = [2 * ((p % 65) + 0.5) / 65 - 1, 1 - 2 * (Math.floor(p / 65) + 0.5) / 49, depth[p], 1];
+        const world = Array.from({ length: 4 }, (_, row) => clip.reduce((sum, v, col) => sum + inv[col * 4 + row] * v, 0));
+        const delta = captured.cameraPosition.map((v, c) => v - world[c] / world[3]);
+        const length = Math.hypot(...delta), direction = delta.map((v) => v / length);
+        const visibility = Math.min(ao.length <= 4 ? ao[0] : ao[p], materialAo);
+        const factors = [0, 4].map((offset, lobe) => scalarAo(
+          direction.reduce((sum, v, c) => sum + v * actual[at + offset + c], 0),
+          visibility, lobe === 0 ? 0.13 : 0.22));
+        for (let c = 0; c < 4; c++) {
+          const expected = neutralRecords[at + 8 + c] * factors[c === 3 ? 1 : 0];
+          const error = Math.abs(actual[at + 8 + c] - expected);
+          // Both records and normals are half-packed. Two roundings plus the
+          // normal dot perturbation bound are independent of AO magnitude.
+          const bound = Math.max(2 ** -20, Math.abs(expected) * 0.002 + Math.abs(neutralRecords[at + 8 + c]) * 0.001);
+          check(error <= bound, `${name} lobe response ${p}/${c}: ${error} > ${bound}`);
+          maxError = Math.max(maxError, error);
+        }
+        if (factors[0] < 0.99) darkenedBase++;
+        if (factors[1] < 0.99) darkenedCoat++;
+        checked++;
+      }
+      check(checked > 0 && darkenedBase > 0 && darkenedCoat > 0, `${name}: actual base/coat AO consumption`);
+      const energy = await inspectEnergy();
+      results.push({ name, checked, darkenedBase, darkenedCoat, maxError, energy });
+    };
+    renderer.setAmbientOcclusionSettings({ enabled: true });
+    await tick();
+    check(!lastHistory && colorReset, "AO enable rejects reflection/color history");
+    await checkAoReceivers("screen-AO-base-coat-response-baseline");
+    await tick();
+    check(lastHistory, "AO reset commits once");
+    materialAo = 0.35;
+    ground.appearance_inputs.set("test occlusion", [materialAo]);
+    await tick();
+    await checkAoReceivers("screen-and-material-AO-min");
+    renderer.setAmbientOcclusionSettings({ enabled: false });
+    await tick();
+    await checkAoReceivers("material-only-AO");
+    materialAo = 1;
+    ground.appearance_inputs.set("test occlusion", [materialAo]);
+    await tick();
+    const neutralAgain = await receiver();
+    check(neutralAgain.every((v, i) => v === neutralRecords[i]), "AO neutral receiver exact equivalence");
+    await tick();
+    const aoCommitted = renderer._committedAmbientOcclusionKey, aoPhase = owner.phase;
+    renderer.setAmbientOcclusionSettings({ enabled: true, radiusMeters: 1.25 });
+    abortAfter = true;
+    try {
+      const deadline = performance.now() + 45000;
+      while (abortAfter && performance.now() < deadline) {
+        instrumentOwner();
+        renderer.render(camera, currentScene);
+        await device.queue.onSubmittedWorkDone();
+        if (abortAfter) await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      throw new Error("AO abort not raised");
+    } catch (error) {
+      check(error.message.includes("SSSR after-encode abort"), error.message);
+    }
+    check(owner.phase === aoPhase && renderer._committedAmbientOcclusionKey === aoCommitted, "AO abort retains committed state");
+    await tick();
+    check(!lastHistory && colorReset, "AO retry rejects old histories");
+    check(renderer._committedAmbientOcclusionKey !== aoCommitted, "AO retry commits new key");
+    await tick();
+    check(lastHistory, "AO retry history recovers");
+    await checkAoReceivers("AO-abort-retry-production");
+    renderer.setAmbientOcclusionSettings({ enabled: false });
+    await tick();
+    await tick();
+    graph = renderer._lastFrameGraph.compiled;
     renderer.setScreenSpaceReflectionsSettings({ strength: 0.5 });
     const phase = owner.phase;
     await tick();
@@ -660,6 +778,7 @@ export async function runSssrProductionGpuOracle() {
     await device.lost;
     renderer = await renderer.recoverAfterDeviceLoss();
     device = renderer.device;
+    observeTextures();
     device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
     check(
       JSON.stringify(renderer.screenSpaceReflectionsSettings) === JSON.stringify(desired) &&
@@ -668,6 +787,7 @@ export async function runSssrProductionGpuOracle() {
     );
     renderer.temporal_jitter_enabled = false;
     renderer.bloom_enabled = false;
+    renderer.setAmbientOcclusionSettings({ enabled: false });
     instrument();
     await tick();
     results.push({ name: "controlled-device-loss-recovery", phase: renderer._reflections.phase });
@@ -682,12 +802,14 @@ export async function runSssrProductionGpuOracle() {
     });
     await renderer.initialize({ context });
     device = renderer.device;
+    observeTextures();
     device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
     renderer.pixel_ratio = 1;
     renderer.resize(65, 49);
     renderer.temporal_jitter_enabled = false;
     renderer.bloom_enabled = false;
     const physicalScene = new Scene();
+    renderer.setAmbientOcclusionSettings({ enabled: false });
     for (const mesh of scene.instances.instances) physicalScene.add(mesh.clone());
     await renderer.uploadScene(physicalScene, [{ geometry, asset: cooked.asset }]);
     currentScene = physicalScene;
@@ -696,6 +818,18 @@ export async function runSssrProductionGpuOracle() {
     instrument();
     await tick();
     await inspectEnergy();
+    neutralRecords = await receiver();
+    renderer.setAmbientOcclusionSettings({ enabled: true });
+    await tick();
+    await checkAoReceivers("physical-IBL-base-coat-AO");
+    physicalScene.physical_environment.setLightingDiagnostic("direct-only", false);
+    await tick();
+    const directAoOn = await read("H");
+    renderer.setAmbientOcclusionSettings({ enabled: false });
+    await tick();
+    const directAoOff = await read("H");
+    check(directAoOn.every((v, i) => v === directAoOff[i]), "screen AO cannot change physical direct-only HDR");
+    results.push({ name: "physical-direct-only-AO-exact-isolation", pixels: 65 * 49 });
     check(
       renderer._lastFrameGraph.program.stages.includes("physical-sky") &&
         renderer._lastFrameGraph.program.stages.includes("aerial"),

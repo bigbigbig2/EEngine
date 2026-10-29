@@ -20,7 +20,7 @@ verifies:
 
 ## 决策摘要
 
-当前 XeGTAO producer 和屏幕 AO debug 已工作；已验证的问题不是 raw AO 缺失，而是 production Native Surface 对该信号的消费范围很窄：它只影响环境 diffuse fallback，未影响环境 base/coat specular。应保留 XeGTAO Main/Denoise 和既有多 bounce diffuse，扩展 AO→直接光照分量的消费闭包，使最终材质能够把局部遮蔽反映到 diffuse IBL、base specular IBL、clearcoat IBL 和对应 SSSR 替换项。
+当前 XeGTAO producer 和屏幕 AO debug 已工作；已验证的问题不是 raw AO 缺失，而是 production Native Surface 对该信号的消费范围很窄：它只影响环境 diffuse fallback，未影响环境 base/coat specular。应保留 XeGTAO Main/Denoise 和既有多 bounce diffuse，扩展 AO→间接光照分量的消费闭包，使最终材质能够把局部遮蔽反映到 diffuse IBL、base specular IBL、clearcoat IBL 和对应 SSSR 替换项。
 
 这不是把 AO 当作乘在最终 HDR 上的后处理，也不是重写 AO 算法。screen GTAO 不替代方向光可见性/VSM；material AO 的直接光 micro-shadowing 是独立近似，不混入本模块。SCGI 已有 confidence-blend 的 GI 结果不再乘整张 screen AO。
 
@@ -54,7 +54,8 @@ AO 是光照输入，不是最终图像滤镜。**不可**把屏幕 AO 乘到最
 ```wgsl
 let a = clamp(visibility, 0.0, 1.0);
 let nv = clamp(no_v, 0.0, 1.0);
-let r = clamp(perceptual_roughness, 0.0, 1.0);
+let perceptual = clamp(perceptual_roughness, 0.0, 1.0);
+let r = perceptual * perceptual;
 let specular_visibility = clamp(
   pow(nv + a, exp2(-16.0 * r - 1.0)) - 1.0 + a,
   0.0,
@@ -62,7 +63,7 @@ let specular_visibility = clamp(
 );
 ```
 
-WGSL 应正确写为 `pow(nv + a, exp2(-16.0 * r - 1.0)) - 1.0 + a` 后 clamp；公式属于实时近似而非严格微表面可见性积分。`StandardMaterial.roughness` / `coatRoughness` 已为 perceptual roughness，不重复平方。AO=1 必须严格给 1；边界、finite 与单调趋势需要 oracle。
+WGSL 应正确写为 `pow(nv + a, exp2(-16.0 * r - 1.0)) - 1.0 + a` 后 clamp；公式属于实时近似而非严格微表面可见性积分。2026-10-29 fixed-pin 复核纠正初稿：`surface_shading_lit.fs` 将 perceptual roughness 平方为 `pixel.roughness/clearCoatRoughness` 再交给 Lagarde。EEngine `StandardMaterial.roughness` / `coatRoughness` 为 perceptual roughness，因此 helper 内恰好平方一次；不改变 DFG、环境 LOD 或 receiver alpha 的输入域。AO=1 必须严格给 1；边界、finite 与单调趋势需要 oracle。
 
 Base 用当前已组合的 `min(screenAO, material.occlusion)`、base shading normal 的 NoV 和 base roughness。Coat 用同一标量遮蔽输入、coat normal 的 NoV 与 coat roughness独立计算；现有 coat Fresnel/base attenuation 保持，coat AO 不泄漏到 diffuse/base lobe。采用该共同 AO 输入是局部 policy，需通过材质 AO × screen AO 组合矩阵确认不产生重复黑化；不把 `min` 误称为 XeGTAO 必需算法。
 
@@ -87,7 +88,7 @@ AO 参与 receiver 后，AO 配置/产品发生变化可能使旧 SSSR history �
 - XeGTAO fixed revision `a5b1686c7ea37788eeb3576b5be47f7c03db532c`, MIT：producer 阶段继续使用现有已移植 owner，不在本模块重写。其 scalar 输出不含 bent-normal 方向产品。
 - Filament fixed revision `d45158c6f175726a33b1236858fa3948c5d8dbb5`, Apache-2.0：`shaders/src/surface_ambient_occlusion.fs::SpecularAO_Lagarde` → 本地 `specular_ambient_occlusion.ts` scalar helper；`surface_light_indirect.fs::evaluateIBL` 的 opaque scalar AO consumption、SSSR signal 调制、diffuse/specular lobe 分离 → 本地 `native_surface.ts` Native Surface + receiver；`surface_light_directional.fs::computeMicroShadowing` 仅作为 material-only direct micro-shadowing 边界参考，不在本次生产接线。
 - Filament clearcoat 在自身 clearcoat IBL 路径计算 coat NoV/roughness/Specular AO；本地按 coat normal、coat roughness 对应表达。
-- 采用边界不是将 Filament renderer/framework 移植进 EEngine；只忠实核对相关公式、输入语义和 lobe 消费。实际 source-stage 与本地 consumer 需在实施中记录并验证；未经 producer/CPU oracle/GPU production 闭包验证，不宣称完整 donor adoption。
+- 采用边界：忠实移植 Lagarde scalar kernel 及线性 roughness 输入；IBL/SSSR 分项消费为参考后的本地集成。保持既有 diffuse multi-bounce + single-scatter specular profile，不引入 Filament 可选 `multiBounceSpecularAO`、energy compensation 或其它 lobes，不宣称完整 Filament IBL 移植。实际 source-stage 与本地 consumer 需记录并验证；未经 producer/CPU oracle/GPU production 闭包验证，不宣称完整 donor adoption。
 
 ## Cost Card 与范围
 

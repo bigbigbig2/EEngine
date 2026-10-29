@@ -419,7 +419,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
       reflect(-direction, material.coatNormal), material.coatRoughness) * coat_fresnel;
   }
   let screen_ao = textureLoad(ambient_occlusion, vec2i(min(pixel, textureDimensions(ambient_occlusion) - vec2u(1u))), 0).r;
-  // XeGTAO donor material policy: overlapping occlusion estimates use min.
+  // Local material policy: overlapping occlusion estimates use min.
   let ao = min(screen_ao, material.occlusion);
   let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
   let base_specular_ao = oengine_specular_ao_lagarde(

@@ -627,6 +627,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         );
         check(actual.every(Number.isFinite), "Native production HDR is not finite");
         if (!material.is_unlit) {
+          check(actual.every((value) => value >= 0), "Lit winner has negative radiance");
           if (actual.some((value) => value > 0)) {
             radianceCounts.set(material, (radianceCounts.get(material) ?? 0) + 1);
           }
@@ -1349,9 +1350,10 @@ export async function runNativeSurfaceProductionGpuOracle(
     // Compare the same raster sample positions. Other lifecycle/Temporal cases
     // retain normal production jitter; changing jitter cannot test hit/miss math.
     renderer.temporal_jitter_enabled = false;
-    const aoBeforePreparedResidentComparison = renderer.ambientOcclusionSettings;
-    renderer.setAmbientOcclusionSettings({ enabled: false });
-    await tick();
+    const fsrBeforePreparedResidentComparison = renderer.fsr3_enabled;
+    // Freeze the AO noise domain as well as raster positions. HDR remains the
+    // real AO-enabled Surface output, before optional color reconstruction.
+    renderer.fsr3_enabled = false;
     await tick();
     const preparedFixed = await inspect();
     const preparedHdr = hdrSnapshot;
@@ -1370,7 +1372,6 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
     check(preparedMissMaximumError <= 0.002, `Prepared/resident HDR diverged: ${preparedMissMaximumError}`);
     forcePreparationMiss = false;
-    renderer.setAmbientOcclusionSettings({ enabled: aoBeforePreparedResidentComparison.enabled });
     await tick();
     const preparedRestored = await inspect();
     check(preparedRestored.cachedMeshlets > 0, "Restored preparation remained stale");
@@ -1640,6 +1641,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     forcePreparationMiss = false;
     camera.near = originalNear;
     camera.update();
+    renderer.fsr3_enabled = fsrBeforePreparedResidentComparison;
     renderer.temporal_jitter_enabled = true;
     check(first.bindingSets > 1, "Production must exercise multiple complete physical BindingSets");
     materials[1].alpha_cutoff = 0.5;
@@ -1667,10 +1669,6 @@ export async function runNativeSurfaceProductionGpuOracle(
     await tick();
     check(renderer._temporalSeed.inputHistoryValid, "Settled retry did not restore native Temporal identity");
     check(renderer._temporalPolicy === "native", "Actual 1:1 Renderer missed Native Temporal");
-    renderer.setAmbientOcclusionSettings({ enabled: false });
-    await tick();
-    renderer.setAmbientOcclusionSettings({ enabled: true });
-    await tick();
     const nativePolicyGeneration = renderer._fsr3.generation;
     renderer.setResolutionScale(0.75);
     await tick();

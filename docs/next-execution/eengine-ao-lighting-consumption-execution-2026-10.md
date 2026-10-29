@@ -50,4 +50,17 @@ verifies:
 - SCGI 方向/近场遮蔽改造：本单元维持已有 confidence blend，不扩大范围。
 - 整体 Renderer 正式画质/性能资格：保留最终集成；本单元只完成必要实际消费与粗粒度直接成本确认。
 
-本设计/执行对完成后，再按实际代码和用户授权更新 `workstream.authority` 的当前模块导航；本轮创建这对文档不代表已启动实施、未改变 authority，不预先更改模块状态。
+用户已连续授权单元 A → B；`workstream.authority/currentSlice` 已导航本模块。详细实施状态只记在本文，不因 commit 自动关闭单元。
+
+## 单元 A 实施结果 · 2026-10-29
+
+生产接线与数值/生命周期闭包完成。初次提交 `d6d72ccc` 仅为接线，不是完整验收；本次补齐 SSSR production fixture 的 FSR3 `prepareFrame(command, input)` 入口，不恢复已退休 NativeTemporal。fixed-pin 复核纠正初稿 roughness 域：helper 将 perceptual roughness 平方一次，对齐 Filament `surface_shading_lit.fs` 的 PixelParams 输入。
+
+- `specular-ao`：真实 NVIDIA Turing 非 fallback GPU，432 组含越界 clamp，独立 CPU double 与生产 WGSL 最大误差 `9.5198513e-8`；AO=1 精确中性。
+- `sssr-production`：每组 1752 个真实 base/coat receiver，screen-only、material-only、min 组合、neutral roundtrip、AO 参数 abort/retry、physical IBL 与 direct-only 隔离均通过。读取生产深度反投影 view direction、真实 r8 AO 和 half-packed normals，独立计算各 lobe factor；response 最大误差约 `0.000402`，baseline 与最终 delta replacement 继续按既有 half/color 精度预算逐像素检查。保留 bright-hit 移动/离开、debug、resize、开关、Product/MASK、1080p 容量和 device recovery 原验证。
+- `native-surface-production`：真实 GPU 通过。prepared/resident 比较保留 AO，关闭 FSR3 冻结 AO noise phase，并在全部固定采样比较结束后恢复；没有关闭 AO 或放宽 `0.002` 比较预算。完全遮蔽且无 direct 的 lit pixel 可以为零，检查 finite/nonnegative 及每个 lit material 确有 radiance，而非错误要求每个 pixel 必须正数。
+- `npm --prefix OEngine run typecheck`、新鲜 `build:test`、`native-surface-lighting` 4 项通过。原始失败及重跑保存在 `.local/validation/ao-lighting/`：旧 fixture 入口、异步 PSO deferral 未触发注入、恢复 FSR3 自动重开 jitter 导致近裁面覆盖比较失配均属 fixture 根因，已修复，不吞失败。
+
+架构复核：无新纹理/buffer/binding/pass/submit/history，receiver 仍 32B；base/coat factor 各消费一次，direct/emissive 不读 screen AO；SCGI confidence blend 不变。material `entry.value_revision` 进入 Native identity，SSSR surface taps 比较完整 identity；virtual-hit 仍按上游 normal/alpha/depth 策略，不把接收端 AO 当作 hit 光源遮蔽。AO 内容键只有成功提交更新；abort 不推进 SSR phase/key，retry 拒绝旧历史后恢复。
+
+单元 B：继续实施真实场景分项诊断、像素与成本检查；此处不提前标记完成。

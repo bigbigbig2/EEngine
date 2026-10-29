@@ -3,9 +3,9 @@ import { SPECULAR_AMBIENT_OCCLUSION_WGSL } from "../../.test-dist/shaders/specul
 
 export async function runSpecularAoGpuOracle(device) {
   const inputs = [];
-  for (const noV of [0, 0.25, 0.5, 1]) {
-    for (const visibility of [0, 0.1, 0.25, 0.5, 0.75, 1]) {
-      for (const roughness of [0, 0.04, 0.1, 0.25, 0.5, 0.75, 1]) {
+  for (const noV of [-0.2, 0, 0.25, 0.5, 1, 1.2]) {
+    for (const visibility of [-0.1, 0, 0.1, 0.25, 0.5, 0.75, 1, 1.1]) {
+      for (const roughness of [-0.2, 0, 0.04, 0.1, 0.25, 0.5, 0.75, 1, 1.2]) {
         inputs.push([noV, visibility, roughness, 0]);
       }
     }
@@ -66,7 +66,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       const nv = Math.min(1, Math.max(0, noV));
       const ao = Math.min(1, Math.max(0, visibility));
       const r = Math.min(1, Math.max(0, roughness));
-      const expected = Math.min(1, Math.max(0, (nv + ao) ** (2 ** (-16 * r - 1)) - 1 + ao));
+      const expected = Math.min(1, Math.max(0, (nv + ao) ** (2 ** (-16 * r * r - 1)) - 1 + ao));
       maxError = Math.max(maxError, Math.abs(actual[index] - expected));
       assert.ok(Number.isFinite(actual[index]), `non-finite output at ${index}`);
       assert.ok(actual[index] >= 0 && actual[index] <= 1, `out of range at ${index}`);
