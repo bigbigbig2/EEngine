@@ -3068,6 +3068,7 @@ export class Renderer {
     const cameraCut = this._temporalResetPending;
     const ambientOcclusion = this._ambientOcclusionSettings;
     const ambientOcclusionKey = runtime.nativeMaterials!.hasLit ? this._ambientOcclusionKey : null;
+    const ambientOcclusionChanged = ambientOcclusionKey !== this._committedAmbientOcclusionKey;
     const reflectionColorKey = reflectionEnabled
       ? JSON.stringify([
           screenSpaceReflectionsHistoryKey(reflectionSettings),
@@ -3487,7 +3488,11 @@ export class Renderer {
         ambientOcclusion,
         screenSpaceReflections: reflectionSettings,
         reflections: this._reflections,
-        reflectionReset: cameraCut || cameraChanged || !this._temporalSeed.frame.previousValid,
+        reflectionReset:
+          cameraCut ||
+          cameraChanged ||
+          !this._temporalSeed.frame.previousValid ||
+          (reflectionEnabled && ambientOcclusionChanged),
         reflectionDebugLobe: this._reflectionDebugLobe,
         deviceEpoch: this.deviceEpoch,
         frameIndex,

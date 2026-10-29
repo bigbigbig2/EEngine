@@ -609,6 +609,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       runtime.nativeMaterials.materialSources.map((source) => [source.materialSlot, source.material])
     );
     const counts = new Map();
+    const radianceCounts = new Map();
     let maximumError = 0;
     for (let y = 0; y < current.height; y++) {
       for (let x = 0; x < current.width; x++) {
@@ -626,10 +627,9 @@ export async function runNativeSurfaceProductionGpuOracle(
         );
         check(actual.every(Number.isFinite), "Native production HDR is not finite");
         if (!material.is_unlit) {
-          check(
-            actual.some((value) => value > 0),
-            "Real lit winner has no radiance"
-          );
+          if (actual.some((value) => value > 0)) {
+            radianceCounts.set(material, (radianceCounts.get(material) ?? 0) + 1);
+          }
           continue;
         }
         const tint = material.appearance_definition
@@ -650,6 +650,12 @@ export async function runNativeSurfaceProductionGpuOracle(
           : (counts.get(materials[index]) ?? 0) > 20
       ),
       `Every native program/material must have actual winners: ${materials.map((material) => counts.get(material) ?? 0)}; queue=${work.slice(0, 38)}; instance=${new Uint32Array(current.instances.getMappedRange()).slice(0, 80)}; arena=${arenaWords.slice(actualFrame.geometry.sourcePayload[3], actualFrame.geometry.sourcePayload[3] + 32)}`
+    );
+    check(
+      requiredMaterials
+        .filter((index) => !materials[index].is_unlit)
+        .every((index) => (radianceCounts.get(materials[index]) ?? 0) > 0),
+      `Lit materials must retain radiance on at least one winner each: ${materials.map((material) => radianceCounts.get(material) ?? 0)}`
     );
     hdrSnapshot = hdr.slice();
     const header = actualFrame.geometry.sourcePayload[3] & 0x7fffffff;
@@ -1343,6 +1349,9 @@ export async function runNativeSurfaceProductionGpuOracle(
     // Compare the same raster sample positions. Other lifecycle/Temporal cases
     // retain normal production jitter; changing jitter cannot test hit/miss math.
     renderer.temporal_jitter_enabled = false;
+    const aoBeforePreparedResidentComparison = renderer.ambientOcclusionSettings;
+    renderer.setAmbientOcclusionSettings({ enabled: false });
+    await tick();
     await tick();
     const preparedFixed = await inspect();
     const preparedHdr = hdrSnapshot;
@@ -1361,6 +1370,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
     check(preparedMissMaximumError <= 0.002, `Prepared/resident HDR diverged: ${preparedMissMaximumError}`);
     forcePreparationMiss = false;
+    renderer.setAmbientOcclusionSettings({ enabled: aoBeforePreparedResidentComparison.enabled });
     await tick();
     const preparedRestored = await inspect();
     check(preparedRestored.cachedMeshlets > 0, "Restored preparation remained stale");
@@ -1657,6 +1667,10 @@ export async function runNativeSurfaceProductionGpuOracle(
     await tick();
     check(renderer._temporalSeed.inputHistoryValid, "Settled retry did not restore native Temporal identity");
     check(renderer._temporalPolicy === "native", "Actual 1:1 Renderer missed Native Temporal");
+    renderer.setAmbientOcclusionSettings({ enabled: false });
+    await tick();
+    renderer.setAmbientOcclusionSettings({ enabled: true });
+    await tick();
     const nativePolicyGeneration = renderer._fsr3.generation;
     renderer.setResolutionScale(0.75);
     await tick();

@@ -15,6 +15,7 @@ verifies:
     - OEngine/src/shaders/scgi_query_scene.ts
     - OEngine/src/shaders/scgi_estimator.ts
     - OEngine/src/shaders/scgi_native.ts
+    - OEngine/src/shaders/specular_ambient_occlusion.ts
     - OEngine/src/shaders/scgi_gather.ts
     - OEngine/src/shaders/scgi_gather_source.ts
     - OEngine/src/shaders/scgi_lighting_gather.ts

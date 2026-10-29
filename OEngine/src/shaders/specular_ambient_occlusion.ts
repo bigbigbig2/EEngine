@@ -9,6 +9,21 @@
 export const FILAMENT_SPECULAR_AO_REVISION = "d45158c6f175726a33b1236858fa3948c5d8dbb5" as const;
 
 export const SPECULAR_AMBIENT_OCCLUSION_WGSL = /* wgsl */ `
+fn oengine_specular_ao_lagarde(
+  no_v: f32,
+  visibility: f32,
+  perceptual_roughness: f32
+) -> f32 {
+  let nv = clamp(no_v, 0.0, 1.0);
+  let ao = clamp(visibility, 0.0, 1.0);
+  let roughness = clamp(perceptual_roughness, 0.0, 1.0);
+  return clamp(
+    pow(nv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao,
+    0.0,
+    1.0
+  );
+}
+
 fn oengine_spherical_caps_intersection(
   cos_cap_1: f32,
   cos_cap_2: f32,

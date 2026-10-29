@@ -27,6 +27,7 @@ import { vsmSamplingWgsl, vsmFilterNoiseWgsl } from "./vsm_sampling.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native_environment_brdf.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "./working_color.js";
+import { SPECULAR_AMBIENT_OCCLUSION_WGSL } from "./specular_ambient_occlusion.js";
 
 import {
   nativeSurfacePhysicalSunLayoutEntries,
@@ -391,6 +392,7 @@ ${vsmFilterNoiseWgsl("lighting_ranges.segments.y")}
 @group(1) @binding(7) var environment_dfg: texture_2d<f32>;
 @group(1) @binding(15) var environment_sampler: sampler;
 @group(1) @binding(11) var ambient_occlusion: texture_2d<f32>;
+${SPECULAR_AMBIENT_OCCLUSION_WGSL}
 fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3f, pixel: vec2u) -> vec3f {
   ${
     profile.physicalSun
@@ -408,6 +410,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   var base_attenuation = 1.0;
   var coat_radiance = vec3f(0.0);
   var coat_response = 0.0;
+  var coat_specular_ao = 1.0;
   if material.coatFactor > 0.0 {
     let coat_fresnel = environment_clearcoat_fresnel(dot(material.coatNormal, direction), material.coatFactor);
     base_attenuation = 1.0 - coat_fresnel;
@@ -419,21 +422,29 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   // XeGTAO donor material policy: overlapping occlusion estimates use min.
   let ao = min(screen_ao, material.occlusion);
   let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
+  let base_specular_ao = oengine_specular_ao_lagarde(
+    saturate(dot(normal, direction)), ao, material.roughness);
+  if material.coatFactor > 0.0 {
+    coat_specular_ao = oengine_specular_ao_lagarde(
+      saturate(dot(material.coatNormal, direction)), ao, material.coatRoughness);
+  }
   ${
     gi
       ? `let indirect = mix(irradiance * diffuse_ao, gi.xyz * material.occlusion, gi.w);
   let diffuse = indirect * material.diffuse * RECIPROCAL_PI;`
       : "let diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
   }
-  let specular = radiance * environment_dfg_single_scatter(dfg, material.specularF0);
+  let specular = radiance * environment_dfg_single_scatter(dfg, material.specularF0) * base_specular_ao;
   ${
     reflections
       ? `let alpha = unpack2x16float(pack2x16float(vec2f(material.roughness * material.roughness, material.coatRoughness * material.coatRoughness)));
   let selected_base = alpha.x < bitcast<f32>(route.w);
   let selected_coat = alpha.y < bitcast<f32>(route.w) && material.coatFactor > 0.0;
-  let base_response = environment_dfg_single_scatter(dfg, material.specularF0) * base_attenuation;
-  reflection_response = vec4f(select(vec3f(0.0), base_response, selected_base), select(0.0, coat_response, selected_coat));
-  reflection_baseline = select(vec3f(0.0), radiance * base_response, selected_base) + select(vec3f(0.0), coat_radiance, selected_coat);
+  let base_response = environment_dfg_single_scatter(dfg, material.specularF0) * base_attenuation * base_specular_ao;
+  let coat_response_ao = coat_response * coat_specular_ao;
+  let coat_radiance_ao = coat_radiance * coat_specular_ao;
+  reflection_response = vec4f(select(vec3f(0.0), base_response, selected_base), select(0.0, coat_response_ao, selected_coat));
+  reflection_baseline = select(vec3f(0.0), radiance * base_response, selected_base) + select(vec3f(0.0), coat_radiance_ao, selected_coat);
   reflection_flags = 1u | select(0u, 2u, selected_base) | select(0u, 4u, selected_coat);
   ${
     profile.physicalSun
@@ -452,11 +463,11 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
     return diffuse * base_attenuation;
   }
   if (lighting_mode == 3u) {
-    return specular * base_attenuation + coat_radiance;
+    return specular * base_attenuation + coat_radiance * coat_specular_ao;
   }`
       : ""
   }
-  return (diffuse + specular) * base_attenuation + coat_radiance;
+  return (diffuse + specular) * base_attenuation + coat_radiance * coat_specular_ao;
 }
 `;
   const sunLighting =

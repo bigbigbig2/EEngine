@@ -450,6 +450,13 @@ export const oracles = Object.freeze([
     description: "Production diffuse multi-bounce WGSL against independent polynomial and neutral/energy bounds."
   }),
   Object.freeze({
+    name: "specular-ao",
+    file: "OEngine/tests/oracle/specular-ao-gpu.mjs",
+    url: "/OEngine/tests/oracle/specular-ao-gpu.mjs",
+    entry: "runSpecularAoGpuOracle",
+    description: "Filament Lagarde scalar Specular AO production WGSL against an independent CPU grid oracle."
+  }),
+  Object.freeze({
     name: "fsr3-native-aa-quality",
     file: "OEngine/tests/oracle/native-temporal-v2-gpu.mjs",
     url: "/OEngine/tests/oracle/native-temporal-v2-gpu.mjs",
