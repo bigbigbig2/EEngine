@@ -52,3 +52,13 @@ verifies:
 正常着色不会呈现纯灰度AO一样的压暗幅度：源策略仅对环境diffuse应用min(screenAO, materialAO)与multi-bounce，直接太阳光不乘屏幕AO；用户同时关闭VSM，因此未遮挡的直接光仍照亮地板/接缝。没有为制造更强观感而将AO错误地乘到所有光照。directional-high、方向环境消费与SCGI组合仍未在此模块实现，不能将本次统一重建收口表述成完整五步AO设计已完成。
 
 保留一次实验脚本隐藏面板后调用可见性selectOption失败，改为与控件相同的change事件后重新完成全链；没有放宽数值断言或改场景。普通版与 `--contact` 版的GPU作业顺序执行。新增内容只涉及实际输出验证及记录，没有生产源码变更。
+
+## 2026-10-29 成本与可见收益诊断
+
+用户反馈统一后性能差、仅AO调试图明显。新增 `validation/labs/temporal-fsr3/cost.mjs`，在相同1920×842近景、完整Cooked Dungeon、原半径/18样本/1次降噪、固定曝光、VSM/SSSR/Bloom关闭条件下，串行采集4个配置各48帧的原生GPU timestamp。采样期间暂停用户交互Renderer，结束恢复；使用独立Chrome profile。4份capture均finalized，无incomplete frame或页面错误；原始数据与按帧聚合的stage摘要位于 `.local/validation/temporal-cost/`。这是有界诊断，没有进行正式温控与多轮交错资格；各配置Surface等共用阶段明显波动，禁止把总帧差直接当作AO/FSR独占成本。采样后GTX1650Ti温度为88℃，不能倒推采样窗口内频率或将其认定为唯一原因。
+
+正常AO+FSR窗口的stage原生查询和P50：Surface约23.53ms，FSR3约10.89ms，XeGTAO约6.91ms，Visibility约4.02ms，Seed classification约0.88ms；最早至最晚原生GPU时间戳跨度P50约49.53ms，CPU编码观测跨度P50约2.65ms。阶段查询和不是GPU elapsed frame；跨度包含原生查询之间的间隔，也不覆盖完整提交/显示延迟。FSR3内部Accumulate约4.40ms、Reactivity约1.75ms、ShadingChange pyramid约1.67ms、PrepareInputs约1.15ms；XeGTAO Main约5.25ms。其它窗口FSR3约7.64–13.22ms，不能承诺固定净耗时或优化收益。AO预览仍执行正式Surface/测光等工作，再加入灰度输入，因此不是仅有AO+FSR的成本基准。
+
+近景像素结果同时确认收益弱：最终着色AO开/关的采样域显示均值分别0.311809/0.312388，差约0.000579，即0.148个8bit灰阶；仅约2.55%采样像素暗化超过2/255。纯环境diffuse对应均值0.083075/0.084054，屏幕AO调试输出均值约0.8725。直接光不乘AO不能单独解释全部差距；最终是环境diffuse份额、颜色/材质分布、既有材质AO的min重叠及multi-bounce共同压缩了标量AO的可见增量。现有证据证明接线与非零贡献，不能证明当前组合的画面收益足以抵偿成本。
+
+优化依据应调整为：先解决Surface与统一FSR3的真实热点，再集中处理XeGTAO Main；FSR3允许同一算法内的1:1权重/精确采样/局部读取等价特化，须保留重投影、拒绝条件、裁剪、锁与历史生命周期。不能由本次诊断恢复Native V2、另造AO history、降低选定质量或宣称已经提速。本次只补成本定位与可见收益记录，生产实现尚未做新的性能优化。
