@@ -2189,3 +2189,18 @@ Stage 1 当时未运行 production Renderer 闭包；Stage 2 已以 `RendererIns
 XeGTAO `a5b1686c7ea37788eeb3576b5be47f7c03db532c`（MIT），`ambient_occlusion.va.fs::gtaoMultiBounce` → `shaders/ambient_occlusion_composition.ts` → `native_surface` 的环境 diffuse；`vaMaterialInteraction.hlsl` 的材质/屏幕AO min策略采用。多项式只应用一次，SCGI覆盖分支、镜面和直接光不拼接屏幕AO。XeGTAO README/vaGTAO.cpp/IntelTAA 作为外部TAA合同参考，没有复制 Intel TAA 或新增独立 AO temporal algorithm。源函数核对、24组实际WGSL/独立CPU多项式、实际Renderer AO功能组合及完整Dungeon/客厅消费已验证，采用边界仅限此合成函数与min策略；没有上升为整XeGTAO效果/性能资格。结果与原失败见 [统一重建执行](../next-execution/temporal-fsr3-unification.md)。
 
 2026-10-29 AO 镜面消费实施（Filament `d45158c6f175726a33b1236858fa3948c5d8dbb5`, Apache-2.0）：`surface_ambient_occlusion.fs::SpecularAO_Lagarde` 的 clamp(NoV, scalar visibility, linear roughness)（`surface_shading_lit.fs` 将 perceptual roughness 平方） → `shaders/specular_ambient_occlusion.ts::oengine_specular_ao_lagarde` → Native Surface base environment specular 与独立 coat normal/roughness environment lobe；同一 base/coat 因子写入既有 SSSR receiver response 与 baseline，保留 delta-replacement ABI。Lagarde scalar kernel 忠实移植；opaque IBL/SSSR-lobe 消费为参考后的本地集成，保持既有 diffuse multi-bounce + single-scatter specular profile；不引入上游可选 specular multi-bounce/其它 lobes 或框架。无 bent-normal，故不接本地 spherical-cap cone helper；不把 screen GTAO 施加于 direct/emissive/sky/SCGI 覆盖结果。AO committed key 变化使有效 SSSR history reset；帧提交边界未改。Lagarde 168-case 实际 WGSL GPU oracle、Native Surface生产与AO中性/材质分量及SSSR reset/receiver组合仍以执行记录为准；该条不代表 donor 完整 adoption、整场景画质/性能资格。
+
+
+### 2026-10-29 · XeGTAO directional 第一单元
+
+本条取代 R05 早期 scalar-only / bent 未实现的当前适用范围；旧记录保留原验证时点。固定 `GameTechDev/XeGTAO@a5b1686c7ea37788eeb3576b5be47f7c03db532c` (MIT)，本轮重新获取 `Source/Rendering/Shaders/XeGTAO.hlsli`，SHA256 `30faf4f5013916c14694db20fe9ec7f0c786f2edac7610968f9391987115064e`；notice 仍在 `render/ao/LICENSE-XeGTAO.txt`。
+
+| Original | Local owner/product/consumer | Adopt / Adapt |
+| --- | --- | --- |
+| `XeGTAO_MainPass` 的 `XE_GTAO_COMPUTE_BENT_NORMALS`、Algorithm 2 t0/t1、`XeGTAO_RotFromToMatrix` | `xegtao_main` / `XeGtaoMainPass` → r32uint raw direction+visibility → joint denoise | 忠实移植两侧同 horizon 的方向积分、projected-length 权重、旋转近共线分支与 normalize；旋转矩阵改写等价向量乘法，FP32/Medium(2×2)、High(3×3)、Ultra(9×3) profile及所有 scalar 核心条件保留 |
+| `XeGTAO_EncodeVisibilityBentNormal` / Decode、RGBA8 uint codec | `XeGtaoDirectionalAbi` → Main/Denoise/Surface/debug | 一个 uint 一个像素，RGB bent、A visibility；保留 +.5 后截断；不在 decode 时 normalize，不使用 oct 或 RGBA half 替代 donor 编码 |
+| `XeGTAO_Denoise` / Output | `xegtao_denoise` / `XeGtaoDenoisePass` → r32uint ping-pong / final → Native/debug | 保留 3 edges+4 AO gathers、每lane2px、对称/diagonal/leak、beta、逐遍归一化和编码、最终1.5恢复，odd store guard 为边界适配；完整输出量化后 strength 是 Local extension，方向同步向 depth normal 混合 |
+| `vaLighting.hlsl::SampleSSAO`、`vaMaterialInteraction.hlsl`、`Filament/light_indirect.va.fs::evaluateIBL` | `native_surface::NativeSurfaceOcclusion` → directional diffuse / base / coat / SSSR | 参考后的本地材质集成：一次读取、min、+Z Xe→-Z camera→world、normalize(normal+bent) diffuse steering；screen-neutral恢复shading方向；SCGI仍保留原求值 |
+| Filament `d45158c6f175726a33b1236858fa3948c5d8dbb5` (Apache-2.0) `surface_ambient_occlusion.fs::SpecularAO_Cones` | `specular_ambient_occlusion` → base/coat GTSO → environment 与 receiver response/baseline | 采用同源 cap/cone 数学，perceptual先平方成alpha、再按 donor smoothstep(.01,.09,alpha)；各lobe使用自己的reflection/roughness；中性1严格返回1；保留本地single-scatter DFG，不称整套Filament或XeGTAO示例BRDF移植 |
+
+范围：不移植 donor 的 direct micro-shadow/point shadow host、probe系统、整套能量补偿/specular multi-bounce 或 raytracing；第一单元不改 SCGI 近场语义。生产 scalar pack/profile 已退休，没有双路径 bridge、AO history 或新 submit。source CPU expression + 真实 GPU raw/联合filter字节和正常 Renderer receiver/颜色消费的实际结果归 AO 执行计划，不由本账本替代验证。

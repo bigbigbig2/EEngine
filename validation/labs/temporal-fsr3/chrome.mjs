@@ -75,7 +75,7 @@ try {
       console.log(`${name}/${label}: history stable`);
     };
     if (name === "dungeon") {
-      await page.locator("#gtao").check();
+      await page.locator("#xegtao").check();
       await page.locator("#fsr3").check();
       await observe("native-aa", "none");
       await page.selectOption("#debug-view", "ambient-occlusion-temporal");

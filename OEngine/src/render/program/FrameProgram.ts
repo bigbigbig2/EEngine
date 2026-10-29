@@ -63,7 +63,7 @@ export type FrameProgramStage =
   | "present";
 
 /** Finite physical AO profiles; numeric tuning stays in frame bindings. */
-export type FrameAoProfile = "off" | "scalar-medium" | "scalar-high";
+export type FrameAoProfile = "off" | "directional-medium" | "directional-high" | "directional-ultra";
 export type FrameVsmProfile = "off" | "vsm-directional-high" | "vsm-directional-bounded" | "shadow-disabled";
 
 export type FrameProductFact = Readonly<{
@@ -366,8 +366,8 @@ const PRODUCT_SPEC: Readonly<
   "indirect-visibility": {
     producer: "xe-gtao",
     domain: "internal-full",
-    format: "r8unorm",
-    value: "unexposed indirect visibility [0,1]",
+    format: "r32uint",
+    value: "packed view-space bent normal RGB8 + unexposed visibility A8",
     coverage: "visible opaque surface",
     invalid: "visibility one",
     version: "frame"
@@ -519,7 +519,7 @@ const INPUT_CONTRACTS: Readonly<
   },
   "ao-preview-radiance": {
     depth: { domain: "internal-full", value: "reverse depth" },
-    "indirect-visibility": { domain: "internal-full", value: "unexposed indirect visibility [0,1]" }
+    "indirect-visibility": { domain: "internal-full", value: "packed view-space bent normal RGB8 + unexposed visibility A8" }
   },
   "debug-color": {
     "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" },
@@ -530,7 +530,7 @@ const INPUT_CONTRACTS: Readonly<
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     depth: { domain: "internal-full", value: "reverse depth" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
-    "indirect-visibility": { domain: "internal-full", value: "unexposed indirect visibility [0,1]" }
+    "indirect-visibility": { domain: "internal-full", value: "packed view-space bent normal RGB8 + unexposed visibility A8" }
   },
   "bloom-hdr": { "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" } },
   "adapted-exposure": {
@@ -617,7 +617,7 @@ const INPUT_CONTRACTS: Readonly<
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     "local-light-work": { domain: "gpu-work", value: "finalized bounded local-light work" },
-    "indirect-visibility": { domain: "internal-full", value: "unexposed indirect visibility [0,1]" },
+    "indirect-visibility": { domain: "internal-full", value: "packed view-space bent normal RGB8 + unexposed visibility A8" },
     "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
     depth: { domain: "internal-full", value: "reverse depth" }
   },
@@ -704,7 +704,7 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     throw new RangeError("SSSR requires a lit Native consumer and a supported output profile");
   }
   const aoProfile = request.aoProfile ?? "off";
-  if (aoProfile !== "off" && aoProfile !== "scalar-medium" && aoProfile !== "scalar-high") {
+  if (aoProfile !== "off" && aoProfile !== "directional-medium" && aoProfile !== "directional-high" && aoProfile !== "directional-ultra") {
     throw new RangeError("Frame Program AO profile is invalid");
   }
   if (aoProfile !== "off" && (!request.hasLit || activeSets.length === 0)) {

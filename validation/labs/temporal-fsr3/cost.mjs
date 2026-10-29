@@ -85,12 +85,12 @@ try {
     result.captures.push({ name, frames: doc.frames.length });
     console.log(name, "complete", doc.frames.length);
   };
-  await toggle("gtao", true);
+  await toggle("xegtao", true);
   await capture("normal-ao-fsr");
   await page.selectOption("#debug-view", "ambient-occlusion-temporal");
   await capture("preview-ao-fsr");
   await page.selectOption("#debug-view", "none");
-  await toggle("gtao", false);
+  await toggle("xegtao", false);
   await capture("normal-no-ao-fsr");
   await toggle("fsr3", false);
   await capture("normal-no-ao-no-fsr");

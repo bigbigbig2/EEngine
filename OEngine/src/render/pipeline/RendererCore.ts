@@ -3566,7 +3566,7 @@ export class Renderer {
         reflectionProfile: reflectionEnabled ? "sssr-base-coat" : "off",
         aoProfile:
           ambientOcclusion.enabled && ambientOcclusion.strength > 0 && hasLit && activeSets.length > 0
-            ? `scalar-${ambientOcclusion.quality}`
+            ? `directional-${ambientOcclusion.quality}`
             : "off",
         aoDenoisePasses: ambientOcclusion.denoisePasses,
         shadowProfile: vsmEnabled ? this._vsm!.profile : hasLit ? "shadow-disabled" : "off",

@@ -92,7 +92,9 @@ fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
       continue;
     }
     let flags = lighting_directory[at + 11u];
-    if ((flags & 3u) != 3u) {
+    // This field is transport irradiance, not unoccluded incident lighting.
+    // Missing visibility provenance cannot be excused by high confidence.
+    if (!scgi_has_transport_visibility(flags)) {
       continue;
     }
     // Spatial compatibility does not require the same primitive or meshlet.

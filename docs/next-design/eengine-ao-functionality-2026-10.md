@@ -23,7 +23,7 @@ verifies:
     - OEngine/src/framegraph/CompiledFrameGraphCache.ts
     - OEngine/src/framegraph/FrameGraph.ts
     - OEngine/tests/contract/frame-program.test.mjs
-    - OEngine/tests/contract/xegtao-scalar-product.test.mjs
+    - OEngine/tests/contract/xegtao-directional-product.test.mjs
     - OEngine/tests/contract/ambient-occlusion-settings.test.mjs
     - OEngine/tests/oracle/ao-functionality-gpu.mjs
     - OEngine/tests/oracle/native-surface-production-gpu.mjs

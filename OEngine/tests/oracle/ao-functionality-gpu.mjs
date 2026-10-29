@@ -57,8 +57,8 @@ export async function runAoFunctionalityGpuOracle() {
   let scalarPipeline;
   const createObservers = () => {
     const shader = (isScalar) => /* wgsl */ `
-@group(0) @binding(0) var source: texture_2d<f32>;
-${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @binding(2) var raw: texture_2d<f32>;" : ""}
+@group(0) @binding(0) var source: texture_2d<${isScalar ? "u32" : "f32"}>;
+${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @binding(2) var raw: texture_2d<u32>;" : ""}
 ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;" : ""}
 @group(0) @binding(${isScalar ? 3 : 1}) var<storage, read_write> output: array<vec4f>;
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -67,7 +67,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
   let p = vec2i(id.xy);
   output[id.y * size.x + id.x] = ${
     isScalar
-      ? "vec4f(textureLoad(source, p, 0).r, textureLoad(depth, p, 0), textureLoad(raw, p, 0).r, ao_constants[3].w)"
+      ? "vec4f(f32(textureLoad(source, p, 0).r >> 24u) / 255.0, textureLoad(depth, p, 0), f32(textureLoad(raw, p, 0).r >> 24u) / 255.0, ao_constants[3].w)"
       : "textureLoad(source, p, 0)"
   };
 }`;
@@ -127,7 +127,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     const denoise = renderer._xeGtaoDenoise.addToGraph.bind(renderer._xeGtaoDenoise);
     renderer._xeGtaoDenoise.addToGraph = (graph, input) => {
       const result = denoise(graph, input);
-      observe(graph, "scalar", result.scalarTexture, input.prepared.depth, input.main.rawAo, input.prepared.constants);
+      observe(graph, "scalar", result.directionalTexture, input.prepared.depth, input.main.rawAo, input.prepared.constants);
       return result;
     };
     const debugPass = renderer._renderDebugViewPass.addToGraph.bind(renderer._renderDebugViewPass);
@@ -149,15 +149,10 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       }
       return encode(...args);
     };
-    const temporal = renderer._nativeTemporal.prepareFrame.bind(renderer._nativeTemporal);
-    renderer._nativeTemporal.prepareFrame = (command, input) => {
-      colorReset = input.reset;
-      seedPreviousValid = renderer._temporalSeed.frame.previousValid;
-      return temporal(command, input);
-    };
     const upscale = renderer._fsr3.prepareFrame.bind(renderer._fsr3);
     renderer._fsr3.prepareFrame = (command, input) => {
       upscaleReset = input.reset;
+      colorReset = input.reset;
       seedPreviousValid = renderer._temporalSeed.frame.previousValid;
       return upscale(command, input);
     };
@@ -270,6 +265,34 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     const lut = renderer._xeGtaoMain.hilbertLut;
     const full = await snapshot();
     const fullHdr = await hdr();
+    const intermediateViews = [
+      RenderDebugView.AoRaw,
+      RenderDebugView.AoEdges,
+      RenderDebugView.AoNormal,
+      RenderDebugView.AoViewDepth,
+      RenderDebugView.AoDepthMip1,
+      RenderDebugView.AoDepthMip2,
+      RenderDebugView.AoDepthMip3,
+      RenderDebugView.AoDepthMip4
+    ];
+    for (const view of intermediateViews) {
+      renderer.render_debug_view = view;
+      await tick();
+      const pixels = await read("debug");
+      check(pixels.every(Number.isFinite), `Nonfinite ${view} debug output`);
+      if (view === RenderDebugView.AoRaw) {
+        const product = await read("scalar");
+        for (let p = 0; p < pixels.length; p += 4) {
+          const expected = product[p + 1] > 0 ? Math.min(1, product[p + 2] * 1.5) : 0.15;
+          for (let c = 0; c < 3; c++) {
+            check(Math.abs(pixels[p + c] - expected) <= 1 / 1024,
+              "Raw directional debug does not decode packed A8 visibility");
+          }
+        }
+      }
+    }
+    renderer.render_debug_view = RenderDebugView.AmbientOcclusion;
+    await snapshot();
     const pipelines = [
       renderer._xeGtaoMain.pipelines.medium,
       renderer._xeGtaoMain.pipelines.high,
@@ -362,7 +385,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       "D=0 lost the donor final 1.5 restore"
     );
     check(
-      liveAo().some((pass) => pass.name === "XeGTAO/Main scalar medium"),
+      liveAo().some((pass) => pass.name === "XeGTAO/Main directional medium"),
       "Medium did not execute"
     );
     for (const count of [2, 3]) {
@@ -526,7 +549,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       }
     }
     check(physicalTextures.size === 5, "AO did not retire the five independent depth textures");
-    const expectedBytes = 7 * 1920 * 1080 + (4 * 1920 * 1088 * 341) / 256;
+    const expectedBytes = 13 * 1920 * 1080 + (4 * 1920 * 1088 * 341) / 256;
     check(
       logicalBytes === expectedBytes,
       `AO logical textures differ from Cost Card: ${logicalBytes} vs ${expectedBytes}`
@@ -597,6 +620,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       oddResize: true,
       upscale: true,
       recovery: true,
+      intermediateViews,
       sourceNoiseConsumers: ["debug-fixed", "native", "abort-retry", "bypass-fixed", "upscale", "denoise0-fixed"],
       unlitEmpty: true,
       cost: {

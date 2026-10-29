@@ -107,7 +107,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   const ao = bindings.ambientOcclusion;
   const aoProfile =
     ao.enabled && ao.strength > 0 && request.hasLit && request.activeSets.length > 0
-      ? `scalar-${ao.quality}`
+      ? `directional-${ao.quality}`
       : "off";
   if (
     request.aoProfile !== aoProfile ||

@@ -549,7 +549,14 @@ function compileSceneGraph(
                 radiusMeters: bindings.ambientOcclusion.radiusMeters,
                 metersPerWorldUnit: bindings.ambientOcclusion.metersPerWorldUnit,
                 strength: bindings.ambientOcclusion.strength,
-                tuning: { finalValuePower: bindings.ambientOcclusion.finalValuePower },
+                tuning: {
+                  finalValuePower: bindings.ambientOcclusion.finalValuePower,
+                  radiusMultiplier: bindings.ambientOcclusion.radiusMultiplier,
+                  falloffRange: bindings.ambientOcclusion.falloffRange,
+                  sampleDistributionPower: bindings.ambientOcclusion.sampleDistributionPower,
+                  thinOccluderCompensation: bindings.ambientOcclusion.thinOccluderCompensation,
+                  depthMipSamplingOffset: bindings.ambientOcclusion.depthMipSamplingOffset
+                },
                 noiseIndex: xeGtaoNoiseIndex(
                   bindings.frameIndex,
                   temporalAoConsumer,
@@ -561,7 +568,12 @@ function compileSceneGraph(
           const main = graph.withStage("xe-gtao", "xeGtaoMain", () =>
             owners.xeGtaoMain.addToGraph(graph, {
               prepared,
-              quality: request.aoProfile === "scalar-medium" ? "medium" : "high"
+              quality:
+                request.aoProfile === "directional-medium"
+                  ? "medium"
+                  : request.aoProfile === "directional-ultra"
+                    ? "ultra"
+                    : "high"
             })
           );
           const visibility = graph.withStage("xe-gtao", "xeGtaoDenoise", () =>
@@ -571,19 +583,19 @@ function compileSceneGraph(
               denoisePasses: request.aoDenoisePasses
             })
           );
-          const descriptor = graph.getDescriptor(visibility.packed);
+          const descriptor = graph.getDescriptor(visibility.directionalTexture);
           if (
-            descriptor?.kind !== "transient_buffer" ||
-            descriptor.size !== visibility.words * 4 ||
+            descriptor?.kind !== "transient_texture" ||
+            descriptor.format !== "r32uint" ||
             visibility.width !== result.frame.domain.width ||
             visibility.height !== result.frame.domain.height
           ) {
-            throw new Error("XeGTAO final visibility has an invalid packed buffer shape");
+            throw new Error("XeGTAO final visibility has an invalid directional texture shape");
           }
           return { prepared, main, visibility };
         })()
       : undefined;
-  const scalarAo = aoProducts?.visibility.scalarTexture;
+  const directionalAo = aoProducts?.visibility.directionalTexture;
   const bindRadiometry = (
     name: string,
     resolve: (runtime: import("../temporal/GpuRadiometryPass.js").GpuRadiometryPass) => GPUBuffer
@@ -833,8 +845,8 @@ function compileSceneGraph(
             if (entry.binding === 10 && vsmAtlasDepth !== null) {
               return { binding: 10, resource: resolveTextureView(resources.get(vsmAtlasDepth)) };
             }
-            if (entry.binding === 11 && scalarAo !== undefined) {
-              return { binding: 11, resource: resolveTextureView(resources.get(scalarAo)) };
+            if (entry.binding === 11 && directionalAo !== undefined) {
+              return { binding: 11, resource: resolveTextureView(resources.get(directionalAo)) };
             }
             return entry;
           })
@@ -950,7 +962,7 @@ function compileSceneGraph(
     surfaceEnvironment?.diffuse,
     surfaceEnvironment?.specular,
     surfaceEnvironment?.dfg,
-    scalarAo,
+    directionalAo,
     vsmSamplingConstants,
     vsmAtlasDepth,
     vsmContentVersion,
@@ -1291,7 +1303,7 @@ function compileSceneGraph(
           visibilityKey: result.frame.visibilityKey,
           packedVisibility: null,
           depth: result.frame.depth,
-          ambientOcclusion: scalarAo ?? null,
+          ambientOcclusion: directionalAo ?? null,
           velocity: null,
           gPbr: null,
           gNormal: null,
@@ -1416,7 +1428,7 @@ function compileSceneGraph(
               visibilityKey: result.frame.visibilityKey,
               packedVisibility: result.debugResolve,
               depth: result.frame.depth,
-              ambientOcclusion: scalarAo ?? null,
+              ambientOcclusion: directionalAo ?? null,
               aoIntermediates: aoProducts,
               velocity: seed,
               gPbr: null,

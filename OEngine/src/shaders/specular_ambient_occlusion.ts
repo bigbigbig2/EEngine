@@ -57,7 +57,12 @@ fn oengine_specular_ao_cones(
   perceptual_roughness: f32
 ) -> f32 {
   let clamped_visibility = clamp(visibility, 0.0, 1.0);
-  let roughness = clamp(perceptual_roughness, 0.0, 1.0);
+  // Both pinned donors pass linear alpha, not perceptual roughness, to GTSO.
+  let perceptual = clamp(perceptual_roughness, 0.0, 1.0);
+  let roughness = perceptual * perceptual;
+  if (clamped_visibility == 1.0) {
+    return 1.0;
+  }
   let cos_visibility_aperture = sqrt(max(0.0, 1.0 - clamped_visibility));
   // exp2(-log2(10) * roughness^2) == pow(0.1, roughness^2).
   let cos_specular_aperture = exp2(-3.321928 * roughness * roughness);

@@ -41,12 +41,21 @@ import {
 import "./style.css";
 import { loadCookedScene } from "./cooked-scene.ts";
 import { DUNGEON_VSM_PRESET, setupVsmControls } from "./vsm-controls.ts";
+import {
+  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
+  type AmbientOcclusionSettings
+} from "../../../OEngine/src/render/ao/AmbientOcclusionSettings.ts";
 import { calendarSunDirection, formatSunDay, formatSunTime, SUN_CALENDAR_YEAR } from "./sun-calendar.ts";
 
 const MiB = 1024 ** 2;
 const query = new URLSearchParams(location.search);
 const performanceCapture = query.get("performanceCapture") === "1";
 const textureQuality = createTextureQualityReader();
+const DUNGEON_AO_DEFAULT_SETTINGS: Readonly<AmbientOcclusionSettings> = Object.freeze({
+  ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
+  quality: "ultra",
+  denoisePasses: 3
+});
 const fixture = false;
 const cookedMode = query.get("mode") !== "raw";
 const resourceBudget = dungeonResourceBudget(query.get("geometryMiB"));
@@ -623,12 +632,21 @@ function refresh(): void {
       : " No authored material AO.";
   element("ao-state").textContent =
     ao.enabled && ao.strength > 0
-      ? `${ao.quality} · ${ao.radiusMeters} m · strength ${ao.strength}. Runs only for lit surfaces.${materialAoNote}`
-      : `Screen GTAO off · visibility 1.${materialAoNote}`;
+      ? `XeGTAO directional ${ao.quality} · ${ao.radiusMeters} m · strength ${ao.strength}.${materialAoNote}`
+      : `Screen XeGTAO off · visibility 1.${materialAoNote}`;
+  const temporalAo = renderer.fsr3_enabled;
+  element("ao-runtime").textContent =
+    `World radius ${(ao.radiusMeters / ao.metersPerWorldUnit).toPrecision(4)} · ` +
+    `power ${ao.finalValuePower} · denoise ${ao.denoisePasses} · ` +
+    (temporalAo ? "FSR3 temporal reconstruction on." : "FSR3 off: spatial AO only.");
+  element<HTMLButtonElement>("ao-view-temporal").disabled = !temporalAo;
+  for (const [id, view] of aoViewButtons) {
+    element(id).setAttribute("aria-pressed", String(renderer.render_debug_view === view));
+  }
   const renderValues: Record<string, string> = {
     effects: [
       state.vsm && "VSM",
-      state.gtao && (state.ambientOcclusionSettings?.strength ?? 0) > 0 && "GTAO",
+      state.gtao && (state.ambientOcclusionSettings?.strength ?? 0) > 0 && "XeGTAO",
       state.fsr3 && (state.temporal?.temporalPolicy === "native" ? "FSR3 Native AA" : "FSR3 Upscaling"),
       state.bloom && "Bloom",
       state.jitter && "Jitter",
@@ -1240,7 +1258,7 @@ const effectSwitches = [
     }
   ],
   [
-    "gtao",
+    "xegtao",
     (r: Renderer, v: boolean) => {
       r.setAmbientOcclusionSettings({ enabled: v });
     }
@@ -1311,7 +1329,12 @@ const aoControlIds = [
   "ao-strength",
   "ao-power",
   "ao-quality",
-  "ao-denoise"
+  "ao-denoise",
+  "ao-radius-multiplier",
+  "ao-falloff",
+  "ao-distribution",
+  "ao-thin-occluder",
+  "ao-mip-offset"
 ] as const;
 function applyAmbientOcclusionControls(): void {
   if (!renderer) return;
@@ -1323,8 +1346,13 @@ function applyAmbientOcclusionControls(): void {
     metersPerWorldUnit: Number(element<HTMLInputElement>("ao-world-scale").value),
     strength: Number(element<HTMLInputElement>("ao-strength").value),
     finalValuePower: Number(element<HTMLInputElement>("ao-power").value),
-    quality: element<HTMLSelectElement>("ao-quality").value as "medium" | "high",
-    denoisePasses: Number(element<HTMLSelectElement>("ao-denoise").value) as 0 | 1 | 2 | 3
+    quality: element<HTMLSelectElement>("ao-quality").value as AmbientOcclusionSettings["quality"],
+    denoisePasses: Number(element<HTMLSelectElement>("ao-denoise").value) as 0 | 1 | 2 | 3,
+    radiusMultiplier: Number(element<HTMLInputElement>("ao-radius-multiplier").value),
+    falloffRange: Number(element<HTMLInputElement>("ao-falloff").value),
+    sampleDistributionPower: Number(element<HTMLInputElement>("ao-distribution").value),
+    thinOccluderCompensation: Number(element<HTMLInputElement>("ao-thin-occluder").value),
+    depthMipSamplingOffset: Number(element<HTMLInputElement>("ao-mip-offset").value)
   });
 }
 for (const id of aoControlIds) {
@@ -1333,6 +1361,40 @@ for (const id of aoControlIds) {
     resetFrameSamples();
   });
 }
+const aoViewButtons = [
+  ["ao-view-final", "none"],
+  ["ao-view-spatial", "ambient-occlusion"],
+  ["ao-view-temporal", "ambient-occlusion-temporal"]
+] as const;
+for (const [id, view] of aoViewButtons) {
+  element(id).addEventListener("click", () => {
+    if (!renderer || (view === "ambient-occlusion-temporal" && !renderer.fsr3_enabled)) return;
+    element<HTMLSelectElement>("debug-view").value = view;
+    renderer.render_debug_view = view;
+    resetFrameSamples();
+  });
+}
+element("ao-reset").addEventListener("click", () => {
+  for (const [id, key] of [
+    ["ao-quality", "quality"],
+    ["ao-radius", "radiusMeters"],
+    ["ao-world-scale", "metersPerWorldUnit"],
+    ["ao-strength", "strength"],
+    ["ao-power", "finalValuePower"],
+    ["ao-denoise", "denoisePasses"],
+    ["ao-radius-multiplier", "radiusMultiplier"],
+    ["ao-falloff", "falloffRange"],
+    ["ao-distribution", "sampleDistributionPower"],
+    ["ao-thin-occluder", "thinOccluderCompensation"],
+    ["ao-mip-offset", "depthMipSamplingOffset"]
+  ] as const) {
+    element<HTMLInputElement | HTMLSelectElement>(id).value = String(DUNGEON_AO_DEFAULT_SETTINGS[key]);
+  }
+  element<HTMLInputElement>("xegtao").checked = true;
+  syncEffectParameters("xegtao");
+  renderer?.setAmbientOcclusionSettings(DUNGEON_AO_DEFAULT_SETTINGS);
+  resetFrameSamples();
+});
 function syncEffectParameters(id: string): void {
   const input = element<HTMLInputElement>(id);
   const parameters = input.getAttribute("aria-controls");
@@ -1353,7 +1415,7 @@ for (const [id, set] of effectSwitches) {
       renderer.temporal_jitter_enabled = false;
     }
     set(renderer, enabled);
-    if (id !== "gtao" && id !== "ssr") renderer.invalidateTemporalHistory();
+    if (id !== "xegtao" && id !== "ssr") renderer.invalidateTemporalHistory();
     resetFrameSamples();
   });
 }

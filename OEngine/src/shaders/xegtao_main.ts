@@ -1,5 +1,5 @@
 /**
- * Scalar XeGTAO MainPass port from GameTechDev/XeGTAO
+ * Directional XeGTAO MainPass port from GameTechDev/XeGTAO
  * a5b1686c7ea37788eeb3576b5be47f7c03db532c, MIT.
  * Source: XeGTAO.hlsli::XeGTAO_MainPass and vaGTAO.hlsl::SpatioTemporalNoise.
  * 8x8 compute, source point-clamped FP32 depth mip sampling and edge gathers.
@@ -7,19 +7,21 @@
  */
 import {
   XE_GTAO_OCCLUSION_TERM_SCALE,
-  XE_GTAO_PREP_UNIFORM_WGSL,
+  XE_GTAO_PREP_UNIFORM_WGSL
 } from "../render/ao/XeGtaoPreparationAbi.js";
 import { XE_GTAO_EDGES_WGSL } from "./xegtao_preparation.js";
+import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 
-export type XeGtaoScalarQuality = "medium" | "high";
+export type XeGtaoQuality = "medium" | "high" | "ultra";
 
-/** Fixed source quality profiles: Medium 2x2 per side, High 3x3 per side. */
-export function xeGtaoScalarMainWgsl(quality: XeGtaoScalarQuality): string {
-  const slices = quality === "high" ? 3 : 2;
-  const steps = quality === "high" ? 3 : 2;
+/** Fixed source profiles: Medium 2x2, High 3x3, Ultra 9x3 per side. */
+export function xeGtaoMainWgsl(quality: XeGtaoQuality): string {
+  const slices = quality === "ultra" ? 9 : quality === "high" ? 3 : 2;
+  const steps = quality === "medium" ? 2 : 3;
   return /* wgsl */ `
 ${XE_GTAO_PREP_UNIFORM_WGSL}
 ${XE_GTAO_EDGES_WGSL}
+${XE_GTAO_DIRECTIONAL_WGSL}
 const XE_PI: f32 = 3.141592653589793;
 const XE_HALF_PI: f32 = 1.5707963267948966;
 const XE_SLICES: u32 = ${slices}u;
@@ -28,7 +30,7 @@ const XE_STEPS: u32 = ${steps}u;
 @group(0) @binding(2) var view_normals: texture_2d<u32>;
 @group(0) @binding(3) var depth_mips: texture_2d<f32>;
 @group(0) @binding(4) var hilbert_lut: texture_2d<u32>;
-@group(0) @binding(5) var out_raw_ao: texture_storage_2d<r8unorm, write>;
+@group(0) @binding(5) var out_raw_ao: texture_storage_2d<r32uint, write>;
 @group(0) @binding(6) var out_edges: texture_storage_2d<r8unorm, write>;
 @group(0) @binding(7) var depth_point_clamp: sampler;
 
@@ -76,8 +78,19 @@ fn xe_depth_sample(uv: vec2f, mip: u32) -> f32 {
   let sample_uv = min(uv * (logical * inverse_physical), (logical - 0.5) * inverse_physical);
   return textureSampleLevel(depth_mips, depth_point_clamp, sample_uv, f32(mip)).x;
 }
-fn xe_raw_output(visibility: f32) -> f32 {
-  return floor(clamp(visibility / ${XE_GTAO_OCCLUSION_TERM_SCALE}, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+fn xe_raw_output(visibility: f32, bent_normal: vec3f) -> vec4u {
+  return vec4u(xe_encode_directional(visibility / ${XE_GTAO_OCCLUSION_TERM_SCALE}, bent_normal), 0u, 0u, 0u);
+}
+fn xe_rotate_bent(local: vec3f, view: vec3f) -> vec3f {
+  // XeGTAO_RotFromToMatrix, from=(0,0,-1). Keep its near-parallel branch.
+  let e = -view.z;
+  if (abs(e) > 1.0 - 0.0003) {
+    return local;
+  }
+  let v = cross(vec3f(0.0, 0.0, -1.0), view);
+  let h = 1.0 / (1.0 + e);
+  // Row-major HLSL mul(M, local), expressed without a transposed WGSL matrix.
+  return e * local + h * v * dot(v, local) + cross(v, local);
 }
 
 @compute @workgroup_size(8, 8)
@@ -86,7 +99,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (any(pixel >= vec2u(xe.viewport.xy))) { return; }
   let at = vec2i(pixel);
   if (textureLoad(raw_depth, at, 0) <= 0.0) {
-    textureStore(out_raw_ao, at, vec4f(xe_raw_output(1.0), 0.0, 0.0, 0.0));
+    textureStore(out_raw_ao, at, xe_raw_output(1.0, vec3f(0.0, 0.0, -1.0)));
     textureStore(out_edges, at, vec4f(1.0, 0.0, 0.0, 0.0));
     return;
   }
@@ -118,6 +131,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let min_s = 1.3 / screen_radius;
   let noise = xe_noise(pixel);
   var visibility = clamp((10.0 - screen_radius) / 100.0, 0.0, 1.0) * 0.5;
+  var bent_normal = vec3f(0.0);
 
   for (var slice = 0u; slice < XE_SLICES; slice++) {
     let phi = (f32(slice) + noise.x) / f32(XE_SLICES) * XE_PI;
@@ -174,11 +188,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let arc0 = (cos_norm + 2.0 * h0 * sin(n) - cos(2.0 * h0 - n)) * 0.25;
     let arc1 = (cos_norm + 2.0 * h1 * sin(n) - cos(2.0 * h1 - n)) * 0.25;
     visibility += projected_length * (arc0 + arc1);
+    // Donor Algorithm 2: the same accepted horizons drive the bent integral.
+    let t0 = (6.0 * sin(h0 - n) - sin(3.0 * h0 - n) +
+      6.0 * sin(h1 - n) - sin(3.0 * h1 - n) + 16.0 * sin(n) -
+      3.0 * (sin(h0 + n) + sin(h1 + n))) / 12.0;
+    let t1 = (-cos(3.0 * h0 - n) - cos(3.0 * h1 - n) + 8.0 * cos(n) -
+      3.0 * (cos(h0 + n) + cos(h1 + n))) / 12.0;
+    bent_normal += xe_rotate_bent(vec3f(direction.xy * t0, -t1), view_vec) * projected_length;
   }
   visibility /= f32(XE_SLICES);
   visibility = pow(max(visibility, 0.0), xe.main.z);
   visibility = max(0.03, visibility);
-  textureStore(out_raw_ao, at, vec4f(xe_raw_output(visibility), 0.0, 0.0, 0.0));
+  textureStore(out_raw_ao, at, xe_raw_output(visibility, normalize(bent_normal)));
 }
 `;
 }

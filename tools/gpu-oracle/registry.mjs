@@ -10,6 +10,7 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({ name: "ao-lighting-consumers", file: "OEngine/tests/oracle/ao-lighting-consumers-gpu.mjs", url: "/OEngine/tests/oracle/ao-lighting-consumers-gpu.mjs", entry: "runAoLightingConsumersGpu", description: "Pinned XeGTAO bent micro visibility/min composition and SCGI transport appearance boundary vs independent f64." }),
   Object.freeze({ name: "devtools-ui", file: "OEngine/tests/oracle/devtools-ui-gpu.mjs", url: "/OEngine/tests/oracle/devtools-ui-gpu.mjs", entry: "runDevToolsUiGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 120000, description: "Independent DOM/Canvas UI against real Renderer, bounded queries, typed control submit/abort, Capture, debug views and recovery." }),
   Object.freeze({
     name: "devtools-work",
@@ -87,7 +88,7 @@ export const oracles = Object.freeze([
     entry: "runXeGtaoSamplingGpu",
     requiredFeatures: ["texture-formats-tier1"],
     timeoutMs: 60000,
-    description: "XeGTAO production Main and denoise vs pinned independent scalar source fixtures.",
+    description: "XeGTAO directional Main, RGBA8 codec and joint denoise vs pinned independent CPU fixtures.",
   }),
   Object.freeze({
     name: "image-texture-residency",
@@ -317,7 +318,7 @@ export const oracles = Object.freeze([
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     allowPrefixes: ["OEngine/src/render/assets/textures/"],
     timeoutMs: 180000,
-    description: "Small real Renderer AO tuning, final scalar/debug/HDR and abort/resize/recovery closure."
+    description: "Small real Renderer AO tuning, directional visibility/debug/HDR and abort/resize/recovery closure."
   }),
   Object.freeze({
     name: "product-attribute-decode",

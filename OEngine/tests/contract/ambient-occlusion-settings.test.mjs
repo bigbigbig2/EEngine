@@ -30,13 +30,21 @@ test("AO defaults, immutable snapshots and atomic pre-initialization edits", () 
     strength: 1,
     finalValuePower: 2.2,
     quality: "high",
-    denoisePasses: 1
+    denoisePasses: 1,
+    radiusMultiplier: 1.457,
+    falloffRange: 0.615,
+    sampleDistributionPower: 2,
+    thinOccluderCompensation: 0,
+    depthMipSamplingOffset: 3.3
   });
   const renderer = new Renderer({ ambientOcclusion: { quality: "medium" } });
   renderer.setAmbientOcclusionSettings({ strength: 0.5, denoisePasses: 3 });
   const snapshot = renderer.ambientOcclusionSettings;
   assert.equal(Object.isFrozen(snapshot), true);
   assert.equal(snapshot.quality, "medium");
+  const ultra = resolve(defaults, { quality: "ultra" });
+  assert.equal(ultra.quality, "ultra");
+  assert.notEqual(key(ultra), key(defaults));
   renderer.setAmbientOcclusionSettings({ strength: 0.5 });
   assert.equal(renderer.ambientOcclusionSettings, snapshot);
   for (const invalid of [
@@ -51,6 +59,22 @@ test("AO defaults, immutable snapshots and atomic pre-initialization edits", () 
     { strength: 1.01 },
     { finalValuePower: 0.49 },
     { finalValuePower: 5.1 },
+    { radiusMultiplier: 0.29 },
+    { radiusMultiplier: 3.01 },
+    { falloffRange: 0 },
+    { falloffRange: 1.01 },
+    { falloffRange: 1e-40 },
+    { sampleDistributionPower: 0.99 },
+    { sampleDistributionPower: 3.01 },
+    { thinOccluderCompensation: -0.01 },
+    { thinOccluderCompensation: 0.71 },
+    { depthMipSamplingOffset: 1.99 },
+    { depthMipSamplingOffset: 6.01 },
+    { radiusMultiplier: NaN },
+    { falloffRange: Infinity },
+    { sampleDistributionPower: undefined },
+    { thinOccluderCompensation: NaN },
+    { depthMipSamplingOffset: Infinity },
     { quality: "low" },
     { denoisePasses: 4 },
     { denoisePasses: 0.5 },
@@ -62,6 +86,36 @@ test("AO defaults, immutable snapshots and atomic pre-initialization edits", () 
   }
   assert.equal(Object.hasOwn(renderer, "xe_gtao_enabled"), false);
   assert.equal(renderer._temporalResetPending, false);
+});
+
+test("advanced XeGTAO controls change physical identity and preserve the 96-byte GPU layout", () => {
+  const patch = {
+    radiusMultiplier: 1.8,
+    falloffRange: 0.8,
+    sampleDistributionPower: 2.5,
+    thinOccluderCompensation: 0.4,
+    depthMipSamplingOffset: 4.5
+  };
+  for (const [name, value] of Object.entries(patch)) {
+    const next = resolve(defaults, { [name]: value });
+    assert.notEqual(key(next), key(defaults), name);
+    assert.equal(key(resolve(defaults, { enabled: false, [name]: value })), null);
+    assert.equal(key(resolve(defaults, { [name]: Math.fround(defaults[name]) })), key(defaults));
+  }
+  const projection = new Float32Array(16);
+  projection[0] = 1.5;
+  projection[5] = 2;
+  projection[14] = 0.1;
+  const next = resolve(defaults, patch);
+  const packed = new Float32Array(packXeGtaoPreparation({
+    width: 193, height: 129, projection,
+    radiusMeters: next.radiusMeters, metersPerWorldUnit: next.metersPerWorldUnit,
+    tuning: next, strength: next.strength
+  }));
+  assert.equal(packed.byteLength, 96);
+  assert.deepEqual([...packed.slice(12, 19)], [1, 0.8, 1.8, 0, 2.5, 0.4, 2.2].map(Math.fround));
+  assert.equal(packed[19], 4.5);
+  assert.equal(packed[20], 1);
 });
 
 test("AO physical content identity ignores inactive edits and equivalent unit conversions", () => {

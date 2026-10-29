@@ -1,3 +1,4 @@
+import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
 import { nativeGeometryInputsWgsl } from "./native_geometry_inputs.js";
 import { SCGI_NATIVE_WGSL } from "./scgi_native.js";
@@ -28,6 +29,8 @@ import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native_environment_brdf.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "./working_color.js";
 import { SPECULAR_AMBIENT_OCCLUSION_WGSL } from "./specular_ambient_occlusion.js";
+import { NATIVE_SURFACE_OCCLUSION_WGSL } from "./surface_occlusion.js";
+import { SCGI_OCCLUSION_WGSL } from "./scgi_occlusion.js";
 
 import {
   nativeSurfacePhysicalSunLayoutEntries,
@@ -207,7 +210,7 @@ export function nativeSurfaceBindingGroups(
       texture(7, "float"),
       uniform(8),
       texture(10, "depth"),
-      texture(11, "float")
+      texture(11, "uint")
     );
   }
   if (profile.unlit && profile.finalPixel) {
@@ -391,14 +394,35 @@ ${vsmFilterNoiseWgsl("lighting_ranges.segments.y")}
 @group(1) @binding(6) var environment_specular: texture_2d<f32>;
 @group(1) @binding(7) var environment_dfg: texture_2d<f32>;
 @group(1) @binding(15) var environment_sampler: sampler;
-@group(1) @binding(11) var ambient_occlusion: texture_2d<f32>;
+@group(1) @binding(11) var ambient_occlusion: texture_2d<u32>;
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
-fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3f, pixel: vec2u) -> vec3f {
+${XE_GTAO_DIRECTIONAL_WGSL}
+${NATIVE_SURFACE_OCCLUSION_WGSL}
+${gi ? SCGI_OCCLUSION_WGSL : ""}
+fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
+  let at = vec2i(min(pixel, textureDimensions(ambient_occlusion) - vec2u(1u)));
+  let decoded = xe_decode_directional(textureLoad(ambient_occlusion, at, 0).x);
+  var bent_normal = normal;
+  if (decoded.w < 1.0) {
+    // XeGTAO uses +Z view depth; EEngine's camera looks along -Z.
+    let camera_bent = vec3f(decoded.xy, -decoded.z);
+    let rotation = mat3x3f(settings.view_matrix[0].xyz, settings.view_matrix[1].xyz, settings.view_matrix[2].xyz);
+    bent_normal = native_safe_normal(transpose(rotation) * camera_bent, normal);
+  }
+  return NativeSurfaceOcclusion(decoded.w, material_visibility,
+    min(decoded.w, material_visibility), bent_normal, normal);
+}
+fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3f, pixel: vec2u, occlusion: NativeSurfaceOcclusion) -> vec3f {
   let lighting_mode = shading_view.lighting_mode;
   if (lighting_mode == 1u || lighting_mode == 4u || lighting_mode == 5u || lighting_mode == 8u) {
     return vec3f(0.0);
   }
-  let irradiance = sample_native_environment_mip(environment_diffuse, normal, 0u);
+  // XeGTAO sample evaluateIBL: steer only diffuse IBL, not resolved GI.
+  var diffuse_direction = normal;
+  if (occlusion.screen_visibility < 1.0) {
+    diffuse_direction = native_safe_normal(normal + occlusion.bent_normal, normal);
+  }
+  let irradiance = sample_native_environment_mip(environment_diffuse, diffuse_direction, 0u);
   ${gi ? "let gi = scgi_native_irradiance(normal, pixel);" : ""}
   let reflection = reflect(-direction, normal);
   let radiance = sample_native_environment(environment_specular, reflection, material.roughness);
@@ -414,19 +438,17 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
     coat_radiance = sample_native_environment(environment_specular,
       reflect(-direction, material.coatNormal), material.coatRoughness) * coat_fresnel;
   }
-  let screen_ao = textureLoad(ambient_occlusion, vec2i(min(pixel, textureDimensions(ambient_occlusion) - vec2u(1u))), 0).r;
-  // Local material policy: overlapping occlusion estimates use min.
-  let ao = min(screen_ao, material.occlusion);
+  let ao = occlusion.effective_visibility;
   let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
-  let base_specular_ao = oengine_specular_ao_lagarde(
-    saturate(dot(normal, direction)), ao, material.roughness);
+  let base_specular_ao = oengine_specular_ao_cones(
+    reflection, occlusion.bent_normal, ao, material.roughness);
   if material.coatFactor > 0.0 {
-    coat_specular_ao = oengine_specular_ao_lagarde(
-      saturate(dot(material.coatNormal, direction)), ao, material.coatRoughness);
+    coat_specular_ao = oengine_specular_ao_cones(
+      reflect(-direction, material.coatNormal), occlusion.bent_normal, ao, material.coatRoughness);
   }
   ${
     gi
-      ? `let indirect = mix(irradiance * diffuse_ao, gi.xyz * material.occlusion, gi.w);
+      ? `let indirect = scgi_compose_diffuse_irradiance(irradiance, diffuse_ao, gi, occlusion.material_visibility);
   let diffuse = indirect * material.diffuse * RECIPROCAL_PI;`
       : "let diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
   }
@@ -465,11 +487,11 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
 }
 `;
   const sunLighting =
-    "native_surface_physical_sun(prepare_direct_physical(normalize(native_physical_sun.sun_direction_world), geometry, material), resolved_position, resolved.flags, sun_visibility)";
+    "native_surface_physical_sun(prepare_direct_physical(normalize(native_physical_sun.sun_direction_world), geometry, material), resolved_position, resolved.flags, native_light_visibility(sun_visibility, native_micro_visibility(normalize(native_physical_sun.sun_direction_world), occlusion)))";
   const localDirect =
     profile.localLights === false
       ? "select(material.emissive, vec3f(0.0), shading_view.lighting_mode == 4u)"
-      : "shade_standard_material_direct(material, geometry, vec2f(pixel) + vec2f(0.5), view_depth)";
+      : "shade_standard_material_direct(material, geometry, vec2f(pixel) + vec2f(0.5), view_depth, occlusion)";
   const directLighting = localDirect + (profile.physicalSun ? " + " + sunLighting : "");
   const directEnabled = "shading_view.lighting_mode == 0u || shading_view.lighting_mode == 4u";
   let materialLighting = `  var direct = vec3f(0.0);
@@ -479,18 +501,19 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   if (shading_view.lighting_mode == 8u) {
     direct = material.emissive;
   }
-  let color = direct + native_environment(material, mapped_normal, direction, pixel);`;
+  let color = direct + native_environment(material, mapped_normal, direction, pixel, occlusion);`;
   if (lateSun) {
     // End attributes/material/local/IBL before PCF. Only separate local/IBL
     // RGB and the BRDF response survive; preserve (local + Sun) + environment.
     materialLighting = `  if (${directEnabled}) {
     local_color = ${localDirect};
     sun_response = prepare_direct_physical(normalize(native_physical_sun.sun_direction_world), geometry, material);
+    sun_micro_visibility = native_micro_visibility(normalize(native_physical_sun.sun_direction_world), occlusion);
   }
   if (shading_view.lighting_mode == 8u) {
     local_color = material.emissive;
   }
-  environment_color = native_environment(material, mapped_normal, direction, pixel);`;
+  environment_color = native_environment(material, mapped_normal, direction, pixel, occlusion);`;
   }
   if ((costSlice === "D" || costSlice === "E") && !profile.unlit) {
     // One real shared BRDF evaluation under unit irradiance. F replaces this
@@ -504,9 +527,9 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   diagnostic_incident.color = vec3f(1.0);
   var diagnostic_reflected: ReflectedLight;
   re_direct_physical(diagnostic_incident, geometry, material, &diagnostic_reflected);
-  let local = shade_standard_material_direct(material, geometry, vec2f(pixel) + vec2f(0.5), view_depth);
+  let local = shade_standard_material_direct(material, geometry, vec2f(pixel) + vec2f(0.5), view_depth, occlusion);
   let color = local + diagnostic_reflected.diffuse + diagnostic_reflected.specular${
-    costSlice === "E" ? " + native_environment(material, mapped_normal, direction, pixel)" : ""
+    costSlice === "E" ? " + native_environment(material, mapped_normal, direction, pixel, occlusion)" : ""
   };`;
   }
   const material = profile.unlit
@@ -548,6 +571,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   let direction = native_safe_normal(settings.camera_position_exposure.xyz - position, mapped_normal);
   let geometry = SurfaceGeometry(mapped_normal, native_safe_normal(corners.world_plane.xyz, normal), position, direction);
   let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
+  let occlusion = native_surface_occlusion(pixel, mapped_normal, material.occlusion);
 ${
   gi
     ? `let source_underlayer = 1.0 - (0.04 + 0.96 * pow(1.0 - clamp(dot(material.coatNormal, direction), 0.0, 1.0), 5.0)) * material.coatFactor;
@@ -875,6 +899,7 @@ ${
       ? `var local_color = vec3f(0.0);
   var environment_color = vec3f(0.0);
   var sun_response: DirectPhysicalResponse;
+  var sun_micro_visibility = 1.0;
   {`
       : "var sun_visibility = 1.0;"
   }
@@ -925,7 +950,7 @@ ${
   }
   var sun_color = vec3f(0.0);
   if (${directEnabled}) {
-    sun_color = native_surface_physical_sun(sun_response, resolved_position, resolved.flags, sun_visibility);
+    sun_color = native_surface_physical_sun(sun_response, resolved_position, resolved.flags, native_light_visibility(sun_visibility, sun_micro_visibility));
   }
   let color = (local_color + sun_color) + environment_color;`
     : ""

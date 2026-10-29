@@ -28,7 +28,7 @@ fn saturate(value: f32) -> f32 {
 ${LIGHT_DATABASE_READ_CHUNK.compile().text}
 ${LIGHTING_BRDF_TYPES_WGSL}
 ${LIGHTING_BRDF_MATH_WGSL}
-fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: StandardMaterial, reflected: ptr<function, ReflectedLight>) {
+fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: StandardMaterial, occlusion: NativeSurfaceOcclusion, reflected: ptr<function, ReflectedLight>) {
   let slot = tuple & 0xffffffu;
   var incident: GpuPrimitiveTypeTable;
   if tuple >> 24u == 0u {
@@ -37,10 +37,11 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
     incident = get_spot_light_info_by_index(&node, slot, geometry.position);
   }
   if any(incident.color != vec3f(0.0)) {
+    incident.color *= native_light_visibility(1.0, native_micro_visibility(incident.direction, occlusion));
     re_direct_physical(incident, geometry, material, reflected);
   }
 }
-fn shade_standard_material_direct(material: StandardMaterial, geometry: SurfaceGeometry, pixel: vec2f, view_depth: f32) -> vec3f {
+fn shade_standard_material_direct(material: StandardMaterial, geometry: SurfaceGeometry, pixel: vec2f, view_depth: f32, occlusion: NativeSurfaceOcclusion) -> vec3f {
   var reflected: ReflectedLight;
   var directional_mask = directional_lights_iteration_mask(&node);
   while directional_mask != 0u {
@@ -50,6 +51,7 @@ fn shade_standard_material_direct(material: StandardMaterial, geometry: SurfaceG
     var incident = get_directional_light_info(source);
     // LightDatabase rejects authored shadow references before publication.
     // Directional VSM belongs exclusively to Physical Sun's mask consumer.
+    incident.color *= native_light_visibility(1.0, native_micro_visibility(incident.direction, occlusion));
     re_direct_physical(incident, geometry, material, &reflected);
   }
   // Poison stale output for the HDR numeric gate; rgba16float may clamp the sentinel.
@@ -58,15 +60,15 @@ fn shade_standard_material_direct(material: StandardMaterial, geometry: SurfaceG
   }
   if local_data.mode == 1u {
     for (var i = 0u; i < local_data.admitted; i++) {
-      native_local_accumulate(local_data.ids[local_data.all_offset + i], geometry, material, &reflected);
+      native_local_accumulate(local_data.ids[local_data.all_offset + i], geometry, material, occlusion, &reflected);
     }
   } else if local_data.mode == 2u {
     let range = ${lookup};
     for (var i = 0u; i < range.count; i++) {
-      native_local_accumulate(local_data.ids[local_data.indices_offset + range.offset + i], geometry, material, &reflected);
+      native_local_accumulate(local_data.ids[local_data.indices_offset + range.offset + i], geometry, material, occlusion, &reflected);
     }
     for (var i = 0u; i < local_data.global_count; i++) {
-      native_local_accumulate(local_data.ids[local_data.global_offset + i], geometry, material, &reflected);
+      native_local_accumulate(local_data.ids[local_data.global_offset + i], geometry, material, occlusion, &reflected);
     }
   }
   // Direct-only diagnostics exclude emission without subtractive cancellation.

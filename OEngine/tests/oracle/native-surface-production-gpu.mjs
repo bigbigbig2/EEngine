@@ -1246,7 +1246,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     const createComputeAsync = device.createComputePipelineAsync.bind(device);
     let rejectedPreparationJobs = 0;
     device.createComputePipelineAsync = (descriptor) => {
-      if (descriptor.label === "XeGTAO/Main scalar medium") {
+      if (descriptor.label === "XeGTAO/Main directional medium") {
         rejectedPreparationJobs++;
         return Promise.reject(new Error("injected candidate pipeline failure"));
       }

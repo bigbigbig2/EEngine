@@ -143,7 +143,7 @@ function applySettings(): void {
     selectedView === "clay"
       ? "浅灰白模 + 均匀中性环境光；无贴图纹理、高光或自发光干扰。"
       : selectedView === "material"
-        ? "原材质观察：4 个透射材质已关闭透射。AO 影响间接漫反射及 base/coat 镜面，不乘直射光或自发光。"
+        ? "原材质观察：4 个透射材质已关闭透射。方向性 AO 消费于环境漫反射、Base/Coat 镜面与逐光源 micro-shadow；不乘最终颜色或自发光，不替代几何阴影。"
         : getRenderDebugViewStatus(renderer.render_debug_view).reason;
   element("radius-value").textContent = `${Number(input("radius").value).toFixed(2)} m`;
   settingsFrame = renderer.frame_count;

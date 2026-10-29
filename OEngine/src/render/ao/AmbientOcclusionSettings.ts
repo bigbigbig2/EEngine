@@ -1,6 +1,9 @@
 import {
   XE_GTAO_DEFAULT_RADIUS_MULTIPLIER,
   XE_GTAO_DEFAULT_FALLOFF_RANGE,
+  XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER,
+  XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION,
+  XE_GTAO_DEFAULT_DEPTH_MIP_SAMPLING_OFFSET,
   xeGtaoRadiusIsRepresentable
 } from "./XeGtaoPreparationAbi.js";
 
@@ -15,8 +18,14 @@ export interface AmbientOcclusionSettings {
   readonly strength: number;
   /** Donor visibility curve, independent of linear strength. */
   readonly finalValuePower: number;
-  readonly quality: "medium" | "high";
+  readonly quality: "medium" | "high" | "ultra";
   readonly denoisePasses: 0 | 1 | 2 | 3;
+  /** Advanced XeGTAO source-profile tuning; not extra shading multipliers. */
+  readonly radiusMultiplier: number;
+  readonly falloffRange: number;
+  readonly sampleDistributionPower: number;
+  readonly thinOccluderCompensation: number;
+  readonly depthMipSamplingOffset: number;
 }
 
 export const AMBIENT_OCCLUSION_DEFAULT_SETTINGS: Readonly<AmbientOcclusionSettings> = Object.freeze({
@@ -26,7 +35,12 @@ export const AMBIENT_OCCLUSION_DEFAULT_SETTINGS: Readonly<AmbientOcclusionSettin
   strength: 1,
   finalValuePower: 2.2,
   quality: "high",
-  denoisePasses: 1
+  denoisePasses: 1,
+  radiusMultiplier: XE_GTAO_DEFAULT_RADIUS_MULTIPLIER,
+  falloffRange: XE_GTAO_DEFAULT_FALLOFF_RANGE,
+  sampleDistributionPower: XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER,
+  thinOccluderCompensation: XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION,
+  depthMipSamplingOffset: XE_GTAO_DEFAULT_DEPTH_MIP_SAMPLING_OFFSET
 });
 
 export function resolveAmbientOcclusionSettings(
@@ -47,11 +61,24 @@ export function resolveAmbientOcclusionSettings(
       throw new RangeError(`Ambient occlusion ${name} must be positive and finite`);
     }
   }
+  for (const [name, minimum, maximum] of [
+    ["radiusMultiplier", 0.3, 3],
+    ["sampleDistributionPower", 1, 3],
+    ["thinOccluderCompensation", 0, 0.7],
+    ["depthMipSamplingOffset", 2, 6]
+  ] as const) {
+    if (!Number.isFinite(next[name]) || next[name] < minimum || next[name] > maximum) {
+      throw new RangeError(`Ambient occlusion ${name} must be finite in [${minimum}, ${maximum}]`);
+    }
+  }
+  if (!Number.isFinite(next.falloffRange) || next.falloffRange <= 0 || next.falloffRange > 1) {
+    throw new RangeError("Ambient occlusion falloffRange must be finite in (0, 1]");
+  }
   if (
     !xeGtaoRadiusIsRepresentable(
       next.radiusMeters / next.metersPerWorldUnit,
-      XE_GTAO_DEFAULT_RADIUS_MULTIPLIER,
-      XE_GTAO_DEFAULT_FALLOFF_RANGE
+      next.radiusMultiplier,
+      next.falloffRange
     )
   ) {
     throw new RangeError("Ambient occlusion world radius is outside f32 capacity");
@@ -62,8 +89,8 @@ export function resolveAmbientOcclusionSettings(
   if (!Number.isFinite(next.finalValuePower) || next.finalValuePower < 0.5 || next.finalValuePower > 5) {
     throw new RangeError("Ambient occlusion finalValuePower must be finite in [0.5, 5]");
   }
-  if (next.quality !== "medium" && next.quality !== "high") {
-    throw new RangeError("Ambient occlusion quality must be medium or high");
+  if (next.quality !== "medium" && next.quality !== "high" && next.quality !== "ultra") {
+    throw new RangeError("Ambient occlusion quality must be medium, high or ultra");
   }
   if (!Number.isInteger(next.denoisePasses) || next.denoisePasses < 0 || next.denoisePasses > 3) {
     throw new RangeError("Ambient occlusion denoisePasses must be an integer in [0, 3]");
@@ -90,6 +117,11 @@ export function ambientOcclusionContentKey(settings: AmbientOcclusionSettings): 
     Math.fround(settings.strength),
     Math.fround(settings.finalValuePower),
     settings.quality,
-    settings.denoisePasses
+    settings.denoisePasses,
+    Math.fround(settings.radiusMultiplier),
+    Math.fround(settings.falloffRange),
+    Math.fround(settings.sampleDistributionPower),
+    Math.fround(settings.thinOccluderCompensation),
+    Math.fround(settings.depthMipSamplingOffset)
   ]);
 }

@@ -1,3 +1,4 @@
+import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 /**
  * 统一 Render Debug View 的 authored WGSL。
  *
@@ -51,10 +52,11 @@ export function xeGtaoIntermediateDebugWgsl(mode: "raw" | "edges" | "normal" | "
       : mode === "depth"
         ? `let z = textureLoad(source, at, ${mip}).x;
   return vec4f(vec3f(z / (1.0 + z)), 1.0);`
-        : `return vec4f(vec3f(clamp(textureLoad(source, at, 0).x * 1.5, 0.0, 1.0)), 1.0);`;
+        : `return vec4f(vec3f(clamp(xe_decode_directional(textureLoad(source, at, 0).x).w * 1.5, 0.0, 1.0)), 1.0);`;
   return /* wgsl */ `
 ${FULLSCREEN_PASS_VERTEX_WGSL}
-@group(0) @binding(0) var source: texture_2d<${mode === "normal" ? "u32" : "f32"}>;
+${XE_GTAO_DIRECTIONAL_WGSL}
+@group(0) @binding(0) var source: texture_2d<${mode === "normal" || mode === "raw" ? "u32" : "f32"}>;
 @group(0) @binding(1) var depth: texture_depth_2d;
 @group(0) @binding(2) var<uniform> settings: vec4u;
 @fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
@@ -72,11 +74,11 @@ ${FULLSCREEN_PASS_VERTEX_WGSL}
 `;
 }
 
-/** Reads the final scalar product, with no lighting, exposure or material AO. */
+/** Reads the visibility channel of the final directional product, with no lighting, exposure or material AO. */
 export function ambientOcclusionDebugWgsl(active: boolean): string {
   return /* wgsl */ `
 ${FULLSCREEN_PASS_VERTEX_WGSL}
-${active ? "@group(0) @binding(0) var visibility: texture_2d<f32>;" : ""}
+${active ? "@group(0) @binding(0) var visibility: texture_2d<u32>;" : ""}
 @group(0) @binding(${active ? 1 : 0}) var depth: texture_depth_2d;
 @group(0) @binding(${active ? 2 : 1}) var<uniform> settings: vec4u;
 @fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
@@ -85,7 +87,7 @@ ${active ? "@group(0) @binding(0) var visibility: texture_2d<f32>;" : ""}
     vec2u(position.xy) * size / max(settings.xy, vec2u(1u)), size - vec2u(1u)));
   var value = 1.0;
   ${active ? `if (textureLoad(depth, coordinate, 0) > 0.0) {
-    value = textureLoad(visibility, coordinate, 0).r;
+    value = f32(textureLoad(visibility, coordinate, 0).r >> 24u) / 255.0;
   }`
       : ""
   }

@@ -21,6 +21,7 @@ import { ShadeTransparencyMode } from "../../.test-dist/material/enums.js";
 import { sourceFixture, fixtureTexture, evaluationImageKernels } from "./texture-fixture.mjs";
 import { nativeSurfaceBindingGroups } from "../../.test-dist/shaders/native_surface.js";
 import { VSM_CONTROL_WORD, VSM_PROJECTION_CONSTANT_BYTES } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
+import { SCGI_TRANSPORT_VISIBILITY_BIT } from "../../.test-dist/render/gi/ScgiAbi.js";
 
 /** Exact public Renderer/config/upload/render entry. No alternate GI producer. */
 export async function runScgiProductionGpuOracle(options = {}) {
@@ -382,6 +383,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         for (let pixel = 0; pixel < item.range.count; pixel++) {
           const at = item.range.offset / 4 + pixel * 28;
           if ((words[at + 11] & 3) === 3) {
+            assert.ok((words[at + 11] & SCGI_TRANSPORT_VISIBILITY_BIT) !== 0,
+              "production field must publish visibility-integrated transport provenance");
             valid++;
             if ((words[at] & 0xffff) !== 0) positive++;
           }

@@ -94,7 +94,7 @@ export class RenderDebugViewPass {
       ...aoDiagnosticModes.map(({ view, mode, mip }) => [
         view,
         createPipeline(`Render debug/${view}`, xeGtaoIntermediateDebugWgsl(mode, mip), [
-          mode === "normal" ? uintTextureEntry(0) : floatTextureEntry(0),
+          mode === "normal" || mode === "raw" ? uintTextureEntry(0) : floatTextureEntry(0),
           depthTextureEntry(1),
           uniformEntry(2),
         ]),
@@ -102,7 +102,7 @@ export class RenderDebugViewPass {
       [
         RenderDebugViewValue.AmbientOcclusion,
         createPipeline("Render debug/Screen AO", ambientOcclusionDebugWgsl(true), [
-          floatTextureEntry(0),
+          uintTextureEntry(0),
           depthTextureEntry(1),
           uniformEntry(2),
         ]),

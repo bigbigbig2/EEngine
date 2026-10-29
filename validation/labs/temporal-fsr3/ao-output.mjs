@@ -98,15 +98,15 @@ try {
   await toggle("bloom", false);
   await page.locator("#debug-panel").evaluate((e) => { e.style.visibility = "hidden"; });
   await view("none");
-  await toggle("gtao", true);
+  await toggle("xegtao", true);
   await capture("final-ao-on");
-  await toggle("gtao", false);
+  await toggle("xegtao", false);
   await capture("final-ao-off");
   await page.locator("#lighting-contribution").evaluate((e) => {
     e.value = "diffuse-only"; e.dispatchEvent(new Event("change", { bubbles: true }));
   });
   await capture("diffuse-ao-off");
-  await toggle("gtao", true);
+  await toggle("xegtao", true);
   await capture("diffuse-ao-on");
   await view("ambient-occlusion");
   await capture("ao-spatial");

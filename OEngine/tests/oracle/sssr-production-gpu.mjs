@@ -1,3 +1,4 @@
+import { decodeDirectional, encodeDirectional, sourceSpecularCone } from "./xegtao-reference.mjs";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
@@ -13,6 +14,9 @@ import { cookSceneGeometryProductV1 } from "../../.test-dist/assets/geometry-pro
 import { createDefaultWebGeometryCookerModule } from "../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js";
 import { lowerStandardAppearanceGraph } from "../../.test-dist/material/StandardAppearanceGraph.js";
 import { ShadeTransparencyMode } from "../../.test-dist/material/enums.js";
+import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
+import { PointLight } from "../../.test-dist/light/PointLight.js";
+import { SpotLight } from "../../.test-dist/light/SpotLight.js";
 const to709 = (c) => [
   1.660490394 * c[0] - 0.587639093 * c[1] - 0.072851598 * c[2],
   -0.12454997 * c[0] + 1.13289988 * c[1] - 0.008347965 * c[2],
@@ -26,6 +30,10 @@ const to2020 = (c) => [
 const check = (v, m) => {
   if (!v) throw new Error(m);
 };
+const normalize3 = (v) => v.map((x) => x / Math.hypot(...v));
+const microVisibility = (bent, light, visibility) => visibility === 1 ? 1 :
+  Math.min(1, (Math.max(0, Math.min(1, bent.reduce((sum, v, c) => sum + v * light[c], 0))) + .1) /
+    Math.sqrt(1.0000001 - visibility));
 export async function runSssrProductionGpuOracle() {
   const adapter = await navigator.gpu.requestAdapter({
     powerPreference: "high-performance",
@@ -99,6 +107,7 @@ export async function runSssrProductionGpuOracle() {
     captured,
     colorReset = false;
   const observations = new Map();
+  let directionalFixture = null;
   const texturesByView = new WeakMap();
   const observeTextures = () => {
     const createTexture = device.createTexture.bind(device);
@@ -127,7 +136,7 @@ export async function runSssrProductionGpuOracle() {
     texture = texture.gpu_texture ?? texture;
     const width = texture.width,
       height = texture.height,
-      bytesPerPixel = texture.format === "r8unorm" ? 1 : texture.format === "depth32float" ? 4 : 8,
+      bytesPerPixel = texture.format === "r8unorm" ? 1 : texture.format === "depth32float" || texture.format === "r32uint" ? 4 : 8,
       row = Math.ceil((width * bytesPerPixel) / 256) * 256,
       size = row * height;
     let pair = observations.get(name);
@@ -154,7 +163,7 @@ export async function runSssrProductionGpuOracle() {
     check(pair, "missing " + name);
     await pair.buffer.mapAsync(GPUMapMode.READ);
     const range = pair.buffer.getMappedRange();
-    const words = pair.format === "rgba8unorm" || pair.bytesPerPixel === 1 ? new Uint8Array(range)
+    const words = pair.format === "r32uint" ? new Uint32Array(range) : pair.format === "rgba8unorm" || pair.bytesPerPixel === 1 ? new Uint8Array(range)
       : pair.bytesPerPixel === 4 ? new Float32Array(range) : new Uint16Array(range);
     const values = [];
     const channels = pair.format === "rgba8unorm" || pair.bytesPerPixel === 8 ? 4 : 1;
@@ -260,6 +269,16 @@ export async function runSssrProductionGpuOracle() {
   const instrument = () => {
     const prepare = renderer._surface.prepareFrameNow.bind(renderer._surface);
     renderer._surface.prepareFrameNow = (input) => {
+      if (directionalFixture) {
+        const view=input.viewMatrix, world=directionalFixture.world;
+        const camera=[0,1,2].map(row=>world.reduce((sum,v,col)=>sum+view[col*4+row]*v,0));
+        camera[2] = -camera[2];
+        device.queue.writeTexture({texture:directionalFixture.texture},
+          new Uint32Array([encodeDirectional(directionalFixture.visibility,camera)]),{bytesPerRow:4},[1,1]);
+        input={...input,lightingEntries:input.lightingEntries.map(entry=>
+          entry.binding===11?{binding:11,resource:directionalFixture.texture.createView()}:
+          entry.binding===5?{binding:5,resource:directionalFixture.irradiance.createView()}:entry)};
+      }
       captured = input;
       return prepare(input);
     };
@@ -396,8 +415,6 @@ export async function runSssrProductionGpuOracle() {
     check(lastHistory, "warm SSR history");
     check(colorReset === false, "warm color");
     let neutralRecords = await receiver();
-    const scalarAo = (nv, ao, roughness) => Math.min(1, Math.max(0,
-      (Math.min(1, Math.max(0, nv)) + ao) ** (2 ** (-16 * roughness ** 2 - 1)) - 1 + ao));
     const checkAoReceivers = async (name) => {
       const actual = await receiver(), ao = await read("ao"), depth = await read("depth");
       const inv = reflectionInput.camera.inverseViewProjection;
@@ -409,17 +426,28 @@ export async function runSssrProductionGpuOracle() {
         const world = Array.from({ length: 4 }, (_, row) => clip.reduce((sum, v, col) => sum + inv[col * 4 + row] * v, 0));
         const delta = captured.cameraPosition.map((v, c) => v - world[c] / world[3]);
         const length = Math.hypot(...delta), direction = delta.map((v) => v / length);
-        const visibility = Math.min(ao.length <= 4 ? ao[0] : ao[p], materialAo);
-        const factors = [0, 4].map((offset, lobe) => scalarAo(
-          direction.reduce((sum, v, c) => sum + v * actual[at + offset + c], 0),
-          visibility, lobe === 0 ? 0.13 : 0.22));
+        const decoded=decodeDirectional(ao.length===1?ao[0]:ao[p]);
+        const visibility = Math.min(decoded[3], materialAo);
+        const view=captured.viewMatrix;
+        const cameraBent=[decoded[0],decoded[1],-decoded[2]];
+        const worldBent=[0,1,2].map(c=>cameraBent.reduce((sum,v,j)=>sum+v*view[c*4+j],0));
+        const factors = [0, 4].map((offset,lobe)=>{
+          // The only lit fixture is an axis-aligned box with coat TS=(.3,0,sqrt(.91)).
+          // Recover its analytic normal, not its half-packed receiver approximation:
+          // cone overlap is more sensitive than the retired scalar NoV heuristic.
+          const normal=actual.slice(at+offset,at+offset+3).map(v=>lobe===0?
+            Math.round(v):Math.abs(v)>.9?Math.sign(v)*Math.sqrt(.91):Math.abs(v)>.2?Math.sign(v)*.3:0);
+          const nv=direction.reduce((sum,v,c)=>sum+v*normal[c],0);
+          const reflection=normal.map((v,c)=>2*nv*v-direction[c]);
+          return sourceSpecularCone(reflection,decoded[3]<1?worldBent:actual.slice(at,at+3),visibility,lobe===0?.13:.22);
+        });
         for (let c = 0; c < 4; c++) {
           const expected = neutralRecords[at + 8 + c] * factors[c === 3 ? 1 : 0];
           const error = Math.abs(actual[at + 8 + c] - expected);
           // Both records and normals are half-packed. Two roundings plus the
           // normal dot perturbation bound are independent of AO magnitude.
           const bound = Math.max(2 ** -20, Math.abs(expected) * 0.002 + Math.abs(neutralRecords[at + 8 + c]) * 0.001);
-          check(error <= bound, `${name} lobe response ${p}/${c}: ${error} > ${bound}`);
+          check(error <= bound, `${name} lobe response ${p}/${c}: ${error} > ${bound}; ${JSON.stringify({actual:actual[at+8+c],neutral:neutralRecords[at+8+c],factors,visibility,decoded,worldBent,normal:actual.slice(at,at+8),direction})}`);
           maxError = Math.max(maxError, error);
         }
         if (factors[0] < 0.99) darkenedBase++;
@@ -822,14 +850,37 @@ export async function runSssrProductionGpuOracle() {
     renderer.setAmbientOcclusionSettings({ enabled: true });
     await tick();
     await checkAoReceivers("physical-IBL-base-coat-AO");
+    const directDomain = await receiver();
+    // Exercise the donor aperture below saturation; a near-normal Sun can be
+    // correctly neutral even when scalar AO is dark.
+    physicalScene.physical_environment.setSun(normalize3([1, .2, .1]), [1.474, 1.8504, 1.91198]);
     physicalScene.physical_environment.setLightingDiagnostic("direct-only", false);
     await tick();
     const directAoOn = await read("H");
+    const directAo = await read("ao"), directRecords = await receiver();
+    const directView = Array.from(captured.viewMatrix);
     renderer.setAmbientOcclusionSettings({ enabled: false });
     await tick();
     const directAoOff = await read("H");
-    check(directAoOn.every((v, i) => v === directAoOff[i]), "screen AO cannot change physical direct-only HDR");
-    results.push({ name: "physical-direct-only-AO-exact-isolation", pixels: 65 * 49 });
+    let directChecked = 0, directDarkened = 0, directError = 0;
+    for (let p = 0; p < 65 * 49; p++) {
+      if ((directDomain[p * 16 + 15] & 6) !== 6) continue;
+      const decoded = decodeDirectional(directAo[p]);
+      const cameraBent = [decoded[0], decoded[1], -decoded[2]];
+      const bent = decoded[3] === 1 ? directRecords.slice(p * 16, p * 16 + 3) :
+        normalize3([0, 1, 2].map(c => cameraBent.reduce((sum, v, j) => sum + v * directView[c * 4 + j], 0)));
+      const micro = microVisibility(bent, physicalScene.physical_environment.sunDirectionWorld, decoded[3]);
+      for (let c = 0; c < 3; c++) {
+        const at = p * 4 + c, expected = directAoOff[at] * micro;
+        const error = Math.abs(directAoOn[at] - expected);
+        check(error <= Math.max(2 ** -20, Math.abs(expected) * .0025), `Sun micro visibility ${p}/${c}: ${error}`);
+        directError = Math.max(directError, error);
+        if (directAoOff[at] > .001 && micro < .9) directDarkened++;
+        directChecked++;
+      }
+    }
+    check(directChecked > 0, "Sun micro receiver domain missing");
+    results.push({ name: "physical-Sun-per-light-micro-visibility", checked: directChecked, darkened: directDarkened, maxError: directError });
     renderer.fsr3_enabled = false;
     renderer.temporal_jitter_enabled = false;
     renderer.setAmbientOcclusionSettings({ enabled: true });
@@ -878,6 +929,114 @@ export async function runSssrProductionGpuOracle() {
       "physical chain follows correction"
     );
     results.push({ name: "physical-IBL-Sky-Aerial-wiring" });
+    // Controlled inputs to the unchanged production Surface: identical scalar,
+    // distinct real directions, and a known grayscale oct irradiance gradient.
+    const fixtureAo=device.createTexture({label:"Oracle directional input",size:[1,1],format:"r32uint",
+      usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC});
+    const gradient=device.createTexture({label:"Oracle oct irradiance",size:[16,16],format:"rgba32float",
+      usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST});
+    const gradientData=new Float32Array(16*16*4);
+    for(let y=0;y<16;y++)for(let x=0;x<16;x++)gradientData.set([.5+2*(x+.5)/16,.5+2*(x+.5)/16,.5+2*(x+.5)/16,1],(y*16+x)*4);
+    device.queue.writeTexture({texture:gradient},gradientData,{bytesPerRow:16*16},[16,16]);
+    try {
+      const directions=[[.8,.5,.3],[-.8,.5,.3]].map(n=>n.map(v=>v/Math.hypot(...n)));
+      for(const cameraPosition of [[2,2,5],[-3,2,4]]) {
+        camera.transform.position.set(...cameraPosition);camera.transform.lookAt({x:0,y:0,z:0});camera.update();
+        directionalFixture={texture:fixtureAo,irradiance:gradient,world:[0,1,0],visibility:1};
+        physicalScene.physical_environment.setLightingDiagnostic("all",false);
+        await tick();neutralRecords=await receiver();
+        const captures=[];
+        for(const world of directions) {
+          directionalFixture.world=world;directionalFixture.visibility=.35;
+          physicalScene.physical_environment.setLightingDiagnostic("all",false);
+          await tick();await checkAoReceivers("controlled-direction-"+cameraPosition.join(",")+"/"+world[0]);
+          physicalScene.physical_environment.setLightingDiagnostic("diffuse-only",false);
+          await tick();captures.push({hdr:await read("H"),ao:decodeDirectional((await read("ao"))[0]),view:Array.from(captured.viewMatrix),records:await receiver()});
+        }
+        const expected=captures.map(state=>{
+          const view=state.view,n=[state.ao[0],state.ao[1],-state.ao[2]];
+          const world=[0,1,2].map(c=>n.reduce((sum,v,j)=>sum+v*view[c*4+j],0));
+          const length=Math.hypot(...world);const direction=world.map((v,c)=>v/length+(c===1?1:0));
+          const u=.5+.5*direction[0]/direction.reduce((sum,v)=>sum+Math.abs(v),0);
+          return .5+2*u;
+        });
+        const ratio=expected[1]/expected[0];let checked=0,maxError=0;
+        for(let p=0;p<65*49;p++) {
+          const at=p*16;
+          if((neutralRecords[at+15]&6)!==6)continue;
+          if(captures.some(state=>state.records[at+1]!==1||state.records[at]!==0||state.records[at+2]!==0))continue;
+          for(let c=0;c<3;c++) {
+            const a=captures[0].hdr[p*4+c],b=captures[1].hdr[p*4+c];
+            if(a<=1e-5)continue;
+            const error=Math.abs(b-a*ratio);
+            check(error<=Math.max(2**-20,Math.abs(b)*.0025),"directional diffuse GPU/independent oct ratio "+p+"/"+c+": "+error);
+            maxError=Math.max(maxError,error);checked++;
+          }
+        }
+        check(checked>100&&Math.abs(ratio-1)>.1,"directional diffuse test is not vacuous");
+        results.push({name:"controlled-directional-diffuse-camera-transform",cameraPosition,checked,maxError,expectedRatio:ratio});
+      }
+      // Each ordinary light runs through its real finalized local-light list.
+      // Compare the full Base/Coat direct BRDF against a neutral-AO frame;
+      // independent per-pixel light directions determine the expected ratio.
+      camera.transform.position.set(2, 2, 5);
+      camera.transform.lookAt({ x: 0, y: 0, z: 0 }); camera.update();
+      physicalScene.physical_environment.setSun([0, 1, 0], [0, 0, 0]);
+      physicalScene.physical_environment.setLightingDiagnostic("direct-only", false);
+      for (const [kind, Type] of [["sun", null], ["directional", DirectionalLight], ["point", PointLight], ["spot", SpotLight]]) {
+        const light = Type ? new Type() : null;
+        if (light) {
+          light.intensity = 3;
+          light.position.set(2, 3, 1);
+          light.forward = normalize3([-2, -3, -1]);
+          if (kind !== "directional") { light.distance = 100; light.radius = .1; }
+          if (kind === "spot") { light.angle = Math.PI / 2; light.penumbra = .2; }
+          physicalScene.add(light);
+        } else {
+          physicalScene.physical_environment.setSun(normalize3([2, 3, 1]), [1.474, 1.8504, 1.91198]);
+        }
+        directionalFixture = { texture: fixtureAo, irradiance: gradient, world: [-1, .1, 0], visibility: 1 };
+        physicalScene.physical_environment.setLightingDiagnostic("all", false);
+        await tick();
+        const localDomain = await receiver();
+        physicalScene.physical_environment.setLightingDiagnostic("direct-only", false);
+        await tick();
+        const neutral = await read("H");
+        directionalFixture.world = normalize3([-1, .1, 0]); directionalFixture.visibility = .35;
+        await tick();
+        const shaded = await read("H"), depth = await read("depth"), ao = decodeDirectional((await read("ao"))[0]);
+        const records = await receiver(), view = captured.viewMatrix;
+        const cameraBent = [ao[0], ao[1], -ao[2]];
+        const bent = normalize3([0, 1, 2].map(c => cameraBent.reduce((sum, v, j) => sum + v * view[c * 4 + j], 0)));
+        const inverse = reflectionInput.camera.inverseViewProjection;
+        let checked = 0, maxError = 0, darkened = 0;
+        for (let p = 0; p < 65 * 49; p++) {
+          if ((localDomain[p * 16 + 15] & 6) !== 6) continue;
+          const clip = [2 * ((p % 65) + .5) / 65 - 1, 1 - 2 * (Math.floor(p / 65) + .5) / 49, depth[p], 1];
+          const h = [0, 1, 2, 3].map(row => clip.reduce((sum, v, col) => sum + v * inverse[col * 4 + row], 0));
+          const position = h.slice(0, 3).map(v => v / h[3]);
+          const direction = kind === "directional" || kind === "sun" ? normalize3([2, 3, 1]) : normalize3(position.map((v, c) => [2, 3, 1][c] - v));
+          const micro = microVisibility(bent, direction, ao[3]);
+          for (let c = 0; c < 3; c++) {
+            const index = p * 4 + c, expected = neutral[index] * micro;
+            if (neutral[index] < 1e-4) continue;
+            const error = Math.abs(shaded[index] - expected);
+            check(error <= Math.max(2 ** -20, Math.abs(expected) * .0025), `${kind} micro ${p}/${c}: ${error}`);
+            maxError = Math.max(maxError, error); checked++;
+            if (micro < .8) darkened++;
+          }
+        }
+        check(checked > 100 && darkened > 100, `${kind} actual micro consumers missing/vacuous`);
+        results.push({ name: `local-${kind}-micro-full-BRDF`, checked, darkened, maxError });
+        if (light) physicalScene.remove(light);
+        else physicalScene.physical_environment.setSun([0, 1, 0], [0, 0, 0]);
+        await tick();
+      }
+    } finally {
+      directionalFixture=null;
+      fixtureAo.destroy();gradient.destroy();
+    }
+    check(errors.length===0,errors.join("\n"));
     return { ok: true, results, errors };
   } finally {
     for (const item of work) item.staging.destroy();

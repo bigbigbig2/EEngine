@@ -1,3 +1,4 @@
+import { XE_GTAO_NEUTRAL_DIRECTIONAL } from "../ao/XeGtaoDirectionalAbi.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PHYSICAL_LIGHTING_DIAGNOSTICS, type PhysicalLightingDiagnostic } from "../environment/PhysicalEnvironmentState.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
@@ -243,14 +244,14 @@ export class SurfaceV4 {
     });
     const sampler = this.device.createSampler({ label: "SurfaceV4/VSM point sampler" });
     const ao = this.device.createTexture({
-      label: "SurfaceV4/neutral AO",
+      label: "SurfaceV4/neutral directional AO",
       size: [1, 1],
-      format: "rgba8unorm",
+      format: "r32uint",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
     this.device.queue.writeTexture(
       { texture: ao },
-      new Uint8Array([255, 255, 255, 255]),
+      new Uint32Array([XE_GTAO_NEUTRAL_DIRECTIONAL]),
       { bytesPerRow: 4 },
       [1, 1],
     );

@@ -582,6 +582,9 @@ fn coarse_weight(position: vec3f, slot: u32) -> f32 {
   }
   output.octNormal = pack2x16snorm(uv);
   output.sourcePixel = anchor.sourcePixel;
+  // A valid field derives only from complete transport cohorts / compatible
+  // cache seeds. Rays include first hits from the numerical origin offset;
+  // no near-distance hole or screen-AO-conditioned source enters this field.
   output.confidenceFlags = scgi_irradiance_flags(wf(58u), confidence);
   output.identity = anchor.identity;
   field[index] = output;

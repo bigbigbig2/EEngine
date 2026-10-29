@@ -82,8 +82,8 @@
                   <option value="meshlet-id">Meshlet ID</option>
                   <option value="material-id">Material ID</option>
                   <option value="depth">Reverse-Z depth</option>
-                  <option value="ambient-occlusion">AO · 单帧空间降噪（无时域）</option>
-                  <option value="ambient-occlusion-temporal">AO · 经 FSR3 时域重建</option>
+                  <option value="ambient-occlusion">XeGTAO · 单帧空间降噪（无时域）</option>
+                  <option value="ambient-occlusion-temporal">XeGTAO · 经 FSR3 时域重建</option>
                   <option value="velocity">Temporal motion (UV)</option>
                   <option value="history-validity">Temporal validity / hard replacement</option>
                   <option value="reactive">Soft reactive</option>
@@ -97,7 +97,7 @@
           <section class="effect section">
             <label class="effect-heading" for="vsm"
               ><span>VSM <small>Directional shadows</small></span
-              ><input id="vsm" class="switch" type="checkbox" role="switch" aria-controls="vsm-parameters" checked
+              ><input id="vsm" class="switch" type="checkbox" role="switch" aria-controls="vsm-parameters"
             /></label>
             <div id="vsm-parameters" class="effect-parameters" hidden>
               <label class="control">Debug view<select id="vsm-debug-view">
@@ -124,19 +124,38 @@
             </div>
           </section>
           <section class="effect section">
-            <label class="effect-heading" for="gtao"
-              ><span>GTAO <small>Ambient occlusion</small></span
-              ><input id="gtao" class="switch" type="checkbox" role="switch" aria-controls="gtao-parameters"
+            <label class="effect-heading" for="xegtao"
+              ><span>XeGTAO <small>Directional ambient occlusion</small></span
+              ><input id="xegtao" class="switch" type="checkbox" role="switch" aria-controls="xegtao-parameters" checked
             /></label>
-            <div id="gtao-parameters" class="effect-parameters" hidden>
-              <label class="control">Quality<select id="ao-quality"><option value="medium">Medium (8 taps)</option><option value="high" selected>High (18 taps)</option></select></label>
+            <div id="xegtao-parameters" class="effect-parameters">
+              <label class="control">Quality<select id="ao-quality"><option value="medium">Medium · 8 taps</option><option value="high">High · 18 taps</option><option value="ultra" selected>Ultra · 54 taps</option></select></label>
+              <p class="note">Medium：2 slices × 2 steps × 双侧；High：3 slices × 3 steps × 双侧。</p>
               <label class="control">Radius (m)<input id="ao-radius" type="number" min="0.01" max="1000000" step="any" value="1" required /></label>
               <label class="control">Metres / world unit<input id="ao-world-scale" type="number" min="0.000001" max="1000000" step="any" value="1" required /></label>
               <label class="control">Strength<input id="ao-strength" type="number" min="0" max="1" step="0.05" value="1" required /></label>
               <label class="control">Final power<input id="ao-power" type="number" min="0.5" max="5" step="0.1" value="2.2" required /></label>
-              <label class="control">Denoise passes<select id="ao-denoise"><option value="0">0 (final restore only)</option><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option></select></label>
+              <label class="control">Denoise passes<select id="ao-denoise"><option value="0">0 (final restore only)</option><option value="1">1 (Sharp)</option><option value="2">2 (Medium)</option><option value="3" selected>3 (Soft)</option></select></label>
+              <p class="note">Strength 在中性可见度与 AO 之间混合；Final power 调整遮蔽曲线。0 次降噪仍保留最终可见度恢复，不是 raw AO。</p>
+              <details class="ao-advanced">
+                <summary>Advanced · XeGTAO kernel tuning</summary>
+                <label class="control">Radius multiplier<input id="ao-radius-multiplier" type="number" min="0.3" max="3" step="any" value="1.457" required /></label>
+                <label class="control">Falloff range<input id="ao-falloff" type="number" min="0.001" max="1" step="any" value="0.615" required /></label>
+                <label class="control">Sample distribution<input id="ao-distribution" type="number" min="1" max="3" step="0.05" value="2" required /></label>
+                <label class="control">Thin occluder compensation<input id="ao-thin-occluder" type="number" min="0" max="0.7" step="0.01" value="0" required /></label>
+                <label class="control">Depth mip offset<input id="ao-mip-offset" type="number" min="2" max="6" step="0.05" value="3.3" required /></label>
+                <p class="note">半径倍率与物理半径共同决定采样范围；Falloff 控制范围内衰减，Sample distribution 控制采样距离分布，Thin occluder compensation 补偿薄遮挡，Depth mip offset 调整深度 mip 选择。默认值沿用移植 profile。</p>
+              </details>
+              <div class="ao-actions" role="group" aria-label="XeGTAO debug views">
+                <button class="text-button" id="ao-view-final" type="button">Final shaded</button>
+                <button class="text-button" id="ao-view-spatial" type="button">AO · Spatial</button>
+                <button class="text-button" id="ao-view-temporal" type="button">AO · FSR3</button>
+                <button class="text-button" id="ao-reset" type="button">Reset XeGTAO</button>
+              </div>
+              <p class="note" id="ao-runtime" aria-live="polite"></p>
+              <p class="note">AO 视图：白=可见，黑=遮蔽，仅显示屏幕 AO。最终材质使用 min(screen AO, material AO)：bent normal 引导环境漫反射及 Base / Coat GTSO，也对每个直接光计算方向性 micro-shadow，与几何 visibility 取 min，不乘整张最终颜色。micro-shadow 不替代几何投影；关闭 XeGTAO 仍保留材质 AO。SCGI 已积分遮挡的输运不重复乘屏幕 AO。本示例 VSM 暂时默认关闭，可手动开启。</p>
             </div>
-            <p id="ao-state">Screen GTAO off · authored material AO is reported separately.</p>
+            <p id="ao-state">XeGTAO enabled · High · radius 1 m.</p>
             <label class="effect-heading" for="ssr"
               >SSSR<input
                 id="ssr"

@@ -9,11 +9,17 @@ import { chromium } from "../../node_modules/playwright-core/index.mjs";
 import { launchChrome } from "../../../tools/gpu-oracle/browser.mjs";
 import { createServer, loadConfigFromFile } from "../../../examples/node_modules/vite/dist/node/index.js";
 import { summarizeCosts } from "./costs.mjs";
+import { runUnit2ContactChecks } from "./unit2.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const before = process.argv.includes("--before");
+const directional = process.argv.includes("--directional");
+const unit2 = process.argv.includes("--unit2");
+if (before) throw new Error("The pinned scalar shader-only baseline is incompatible with directional binding11. Use its complete historical revision; do not bridge production ABIs.");
 const selected = process.argv.find((v) => v.startsWith("--scene="))?.slice(8);
-const output = resolve(root, ".local/validation/ao-lighting/scenes", before ? "before" : "after");
+const run = process.argv.find((v) => v.startsWith("--run="))?.slice(6);
+if (run && !/^[a-z0-9-]+$/.test(run)) throw new Error("Invalid lab run label");
+const output = resolve(root, ".local/validation/ao-lighting/scenes", run ?? (unit2 ? "unit2" : directional ? "directional" : before ? "before" : "after"));
 await mkdir(output, { recursive: true });
 const pin = "3b4c1822";
 const beforeSources = new Map();
@@ -56,18 +62,21 @@ try {
       cacheDir: resolve(output, `vite-${name}`),
       server: { ...loaded.config.server, host: "127.0.0.1", port: 5193, strictPort: false, open: false, hmr: false, watch: null } });
     await server.listen();
-    const camera = [17.04724855710812, 4.370773084056567, -15.335289432684998, 5.283731592338998, -0.6649391345019048, -10.354894081612958];
+    const camera = directional || unit2 ? [14,2.5,-11.8,15.7,.8,-9.5] : [17.04724855710812, 4.370773084056567, -15.335289432684998, 5.283731592338998, -0.6649391345019048, -10.354894081612958];
     const sceneUrl = `http://127.0.0.1:${server.httpServer.address().port}${route}?devtools=1&aoLightingValidation=1&fixedExposure=5&performanceCapture=1&performanceCamera=${camera.join(",")}`;
-    await page.goto(sceneUrl + (before ? "" : "&aoLightingMaterialProbe=1"), { waitUntil: "domcontentloaded" });
+    await page.goto(sceneUrl + (before || unit2 ? "" : "&aoLightingMaterialProbe=1"), { waitUntil: "domcontentloaded" });
     await page.waitForFunction((n) => {
       const r = n === "dungeon" ? window.dungeonDemo?.report() : window.__aoRoom?.report();
       if (r?.failure) throw new Error(r.failure);
       return n === "dungeon" ? r?.load?.fullGeometrySettled : r?.ready;
     }, name, { timeout: 360000 });
     console.log(name, before ? "before" : "after", "full scene ready");
-    await page.evaluate(async ({ name, engineUrl }) => {
+    await page.evaluate(async ({ name, engineUrl, directional }) => {
       const { renderer: getRenderer, scene } = window.__aoLightingValidation;
       const renderer = getRenderer();
+      renderer.device.addEventListener("uncapturederror", event => console.error(`AO lab GPU error: ${event.error.message}`));
+      // Keep this lab's locked lighting conditions independent of demo defaults.
+      renderer.shadowVisibilityEnabled = !directional;
       renderer.fsr3_enabled = false;
       renderer.temporal_jitter_enabled = false;
       renderer.bloom_enabled = false;
@@ -91,11 +100,12 @@ try {
       let pending = null;
       const copy = (encoder, texture) => {
         if (!pending || pending.encoded) return;
+        if (!(texture.usage & GPUTextureUsage.COPY_SRC)) throw Error(`capture texture lacks COPY_SRC: ${texture.label}`);
         pending.width = texture.width; pending.height = texture.height;
         pending.row = Math.ceil(texture.width * 8 / 256) * 256;
         pending.buffer = renderer.device.createBuffer({ size: pending.row * texture.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
         encoder.copyTextureToBuffer({ texture }, { buffer: pending.buffer, bytesPerRow: pending.row }, [texture.width, texture.height]);
-        if (pending.stage !== "reflected") {
+        if (pending.stage === "surface") {
           pending.input = {
             mode: sourceFrame.lightingDiagnostic,
             camera: [...sourceFrame.cameraPosition],
@@ -115,7 +125,24 @@ try {
       };
       surface.encode = (encoder) => {
         encode(encoder);
-        if (pending?.stage !== "reflected") copy(encoder, surface.hdr);
+        if (pending?.stage === "surface") copy(encoder, surface.hdr);
+      };
+      const rcas = renderer._fsr3.rcas;
+      const addRcas = rcas.addToGraph.bind(rcas);
+      rcas.addToGraph = (graph, input) => {
+        const output = addRcas(graph, input);
+        // Validation-only readback permission; the normal RCAS product is not
+        // copyable. Add it before allocation, not to the production pass.
+        graph.getDescriptor(output).usage |= GPUTextureUsage.COPY_SRC;
+        const observe = graph.add("AO lab/final FSR3 output", {}, (_data, resources, execution) => {
+          if (pending?.stage === "fsr") {
+            const texture = resources.get(output);
+            copy(execution.encoder.gpu_encoder, texture.gpu_texture ?? texture);
+          }
+        });
+        observe.read(output);
+        observe.make_side_effect();
+        return output;
       };
       const instrumented = new WeakSet();
       const sameWinner = (a, b, p) => {
@@ -153,11 +180,15 @@ try {
           await current.buffer.mapAsync(GPUMapMode.READ);
           const words = new Uint16Array(current.buffer.getMappedRange());
           const rgb = new Float32Array(current.width * current.height * 3);
-          let sum = 0, positive = 0;
+          let sum = 0, positive = 0, negative = 0, minimum = Infinity, maximum = -Infinity;
           for (let y = 0; y < current.height; y++) for (let x = 0; x < current.width; x++) for (let c = 0; c < 3; c++) {
             const v = decodeFloat16(words[y * current.row / 2 + x * 4 + c]);
-            if (!Number.isFinite(v) || v < 0) throw Error(`invalid HDR ${x}/${y}/${c}: ${v}`);
+            // FsrRcasF is a signed sharpening filter without output clamp;
+            // Surface / reflection radiance retains its nonnegative contract.
+            if (!Number.isFinite(v) || (v < 0 && current.stage !== "fsr")) throw Error(`invalid HDR ${x}/${y}/${c}: ${v}`);
             rgb[(y * current.width + x) * 3 + c] = v; sum += v; if (v > 0) positive++;
+            if (v < 0) negative++;
+            minimum = Math.min(minimum, v); maximum = Math.max(maximum, v);
           }
           current.buffer.unmap(); current.buffer.destroy();
           if (current.exposure) {
@@ -188,11 +219,11 @@ try {
           }
           snapshots.set(current.label, { rgb, geometry, work, width: current.width, height: current.height, input: current.input });
           pending = null;
-          return { label: current.label, width: current.width, height: current.height, mean: sum / rgb.length, positive, input: current.input };
+          return { label: current.label, stage: current.stage, width: current.width, height: current.height, mean: sum / rgb.length, positive, negative, minimum, maximum, input: current.input };
         },
         difference(onName, offName) {
           const on = snapshots.get(onName), off = snapshots.get(offName);
-          const bins = Array.from({ length: 12 }, (_, index) => ({ index, sum: 0, square: 0, maximum: 0, stableMaximum: 0, changedWinners: 0, count: 0, darkened: 0, brightened: 0 }));
+          const bins = Array.from({ length: 12 }, (_, index) => ({ index, sum: 0, square: 0, baselineSum: 0, baselineSquare: 0, maximum: 0, stableMaximum: 0, changedWinners: 0, count: 0, darkened: 0, brightened: 0 }));
           for (let p = 0; p < on.rgb.length / 3; p++) {
             const x = p % on.width, y = Math.floor(p / on.width);
             const bin = bins[Math.min(2, Math.floor(y * 3 / on.height)) * 4 + Math.min(3, Math.floor(x * 4 / on.width))];
@@ -202,11 +233,32 @@ try {
             for (let c = 0; c < 3; c++) {
               const d = off.rgb[p * 3 + c] - on.rgb[p * 3 + c];
               bin.sum += d; bin.square += d * d; bin.maximum = Math.max(bin.maximum, Math.abs(d)); bin.count++;
+              bin.baselineSum += off.rgb[p * 3 + c]; bin.baselineSquare += off.rgb[p * 3 + c] ** 2;
               if (stable) bin.stableMaximum = Math.max(bin.stableMaximum, Math.abs(d));
               if (d > 0) bin.darkened++; if (d < 0) bin.brightened++;
             }
           }
-          return bins.map((b) => ({ region: b.index, meanOffMinusOn: b.sum / b.count, rms: Math.sqrt(b.square / b.count), maxAbsolute: b.maximum, maxStableWinnerAbsolute: on.geometry && off.geometry ? b.stableMaximum : null, changedWinners: on.geometry && off.geometry ? b.changedWinners : null, darkened: b.darkened, brightened: b.brightened }));
+          return bins.map((b) => ({ region: b.index, meanOffMinusOn: b.sum / b.count, rms: Math.sqrt(b.square / b.count), relativeMeanDrift: b.sum / Math.max(b.baselineSum, 1e-20), relativeRms: Math.sqrt(b.square / Math.max(b.baselineSquare, 1e-20)), maxAbsolute: b.maximum, maxStableWinnerAbsolute: on.geometry && off.geometry ? b.stableMaximum : null, changedWinners: on.geometry && off.geometry ? b.changedWinners : null, darkened: b.darkened, brightened: b.brightened }));
+        },
+        region(label, box, baseline) {
+          const image = snapshots.get(label), prior = baseline ? snapshots.get(baseline) : null;
+          let sum = 0, oldSum = 0, count = 0, maximum = 0, changed = 0, darkest = Infinity, brightest = 0;
+          for (let y = box[1]; y < box[3]; y++) for (let x = box[0]; x < box[2]; x++) {
+            const p = y * image.width + x;
+            if (prior && !sameWinner(image, prior, p)) { changed++; continue; }
+            let value = 0, old = 0;
+            for (let c = 0; c < 3; c++) {
+              value += image.rgb[p * 3 + c] / 3;
+              if (prior) old += prior.rgb[p * 3 + c] / 3;
+            }
+            sum += value; oldSum += old; count++;
+            darkest = Math.min(darkest, value); brightest = Math.max(brightest, value);
+            if (prior) maximum = Math.max(maximum, Math.abs(value - old));
+          }
+          if (!count) throw Error(`empty contact region ${label}`);
+          return { box, count, changedWinners: changed, mean: sum / count, minimum: darkest, maximum: brightest,
+            baselineMean: prior ? oldSum / count : null, relativeDarkening: prior && oldSum > 0 ? 1 - sum / oldSum : null,
+            maxAbsoluteDifference: prior ? maximum : null };
         },
         inputDrift(prefix) {
           const first = snapshots.get(`${prefix}-all`), repeat = snapshots.get(`${prefix}-all-repeat`);
@@ -255,7 +307,7 @@ try {
           return { maximum, checkedComponents: checked, changedWinners };
         }
       };
-    }, { name, engineUrl: `/@fs/${resolve(root, "OEngine/src").replaceAll("\\", "/")}` });
+    }, { name, directional, engineUrl: `/@fs/${resolve(root, "OEngine/src").replaceAll("\\", "/")}` });
     const settle = async (frames = 32) => {
       const start = await page.evaluate(() => window.__aoProbe.renderer.frame_count);
       await page.waitForFunction((frame) => window.__aoProbe.renderer.frame_count >= frame, start + frames, { timeout: 180000 });
@@ -271,7 +323,7 @@ try {
         renderer.fsr3_enabled = temporal;
         renderer.temporal_jitter_enabled = temporal;
         scene.physical_environment.setLightingDiagnostic(lighting, false);
-        renderer.invalidateTemporalHistory();
+        if (!temporal) renderer.invalidateTemporalHistory();
       }, { ao, ssr, lighting, temporal });
       await settle();
       if (name === "dungeon") {
@@ -288,11 +340,21 @@ try {
       await page.evaluate(({ label, stage }) => window.__aoProbe.request(label, stage), { label, stage });
       await page.waitForFunction(() => window.__aoProbe.encoded, null, { timeout: 60000 });
       record.captures.push(await page.evaluate(() => window.__aoProbe.finish()));
+      assert.ok(record.captures.at(-1).positive > 0 || label.endsWith("coat-only") || label.endsWith("emissive-only"), `${label}: empty full-scene radiance readback`);
       if (screenshot) {
         await page.locator(name === "dungeon" ? "#debug-panel" : "#panel").evaluate((e) => { e.style.visibility = "hidden"; });
         await page.locator("#viewport").screenshot({ path: resolve(output, `${name}-${label}.png`) });
       }
     };
+    if (unit2) {
+      assert.equal(name, "dungeon", "Unit2 contact matrix uses the original Dungeon");
+      await runUnit2ContactChecks({ page, configure, capture, settle, record, camera, output, gpuState });
+      await page.evaluate(() => window.dungeonDemo.release());
+      await page.goto("about:blank");
+      await server.close(); server = null;
+      await writeFile(resolve(output, `${name}.json`), JSON.stringify(record, null, 2));
+      continue;
+    }
     if (!before) {
       for (const ao of [false, true]) {
         const prefix = ao ? "on" : "off";
@@ -351,14 +413,15 @@ try {
         return n === "dungeon" ? r?.load?.fullGeometrySettled : r?.ready;
       }, name, { timeout: 360000 });
     }
-    await page.evaluate((name) => {
+    await page.evaluate(({name,directional}) => {
       const { scene, renderer: getRenderer } = window.__aoLightingValidation;
       const renderer = getRenderer();
+      renderer.shadowVisibilityEnabled = !directional;
       if (name === "living-room") { const e = document.getElementById("view"); e.value = "material"; e.dispatchEvent(new Event("change", { bubbles: true })); }
       renderer.fsr3_enabled = true; renderer.temporal_jitter_enabled = true; renderer.bloom_enabled = false;
       renderer.setAmbientOcclusionSettings({ enabled: true, quality: "high", radiusMeters: name === "dungeon" ? 1 : 0.5, strength: 1, finalValuePower: 2.2, denoisePasses: 1 });
       scene.physical_environment.setLightingDiagnostic("all", false);
-    }, name);
+    }, {name,directional});
     for (const ssr of [false, true]) {
       await page.evaluate((enabled) => window.__aoLightingValidation.renderer().setScreenSpaceReflectionsSettings({ enabled }), ssr);
       const start = await page.evaluate(() => window.__aoLightingValidation.renderer().frame_count);

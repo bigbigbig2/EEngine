@@ -22,6 +22,9 @@ function layout(name: string, inputs: readonly FieldInput[]) {
 export const SCGI_CELL_EMPTY = 0xffffffff;
 export const SCGI_CELL_CLAIM = 0xfffffffe;
 export const SCGI_MAX_CASCADES = 4;
+/** Published irradiance already integrates receiver-to-first-hit visibility.
+ * Confidence describes reconstruction reliability, not visibility coverage. */
+export const SCGI_TRANSPORT_VISIBILITY_BIT = 1 << 26;
 
 /** Scalar-packed storage ABI. In particular RGB L1 is 12 f32, never vec3[].
  * All arena record bases are 16B aligned except the explicit 8B cell/link arrays. */
@@ -245,7 +248,8 @@ export function unpackScgiCoefficients(packed: ArrayLike<number>, scale: number)
 
 /** World-only nonnegative irradiance encoding. Signed residual continues to use
  * packScgiCoefficients. Flag bit0 valid, bit1 normalized, bits2..9 signed scale
- * exponent biased by126, bits10..25 confidence UNORM16. */
+ * exponent biased by126, bits10..25 confidence UNORM16; bit26 certifies
+ * visibility-integrated transport, including near-field first hits. */
 export function packScgiIrradiance(coefficients: ArrayLike<number>, scale: number): Uint32Array {
   if (coefficients.length !== 12 || !Number.isFinite(scale) || scale <= 0) {
     throw new RangeError("SCGI irradiance requires finite SH and scale");
@@ -282,9 +286,13 @@ export function unpackScgiIrradiance(packed: ArrayLike<number>, scale: number): 
 }
 
 export const SCGI_IRRADIANCE_WGSL = /* wgsl */ `
+const SCGI_TRANSPORT_VISIBILITY: u32 = ${SCGI_TRANSPORT_VISIBILITY_BIT}u;
+fn scgi_has_transport_visibility(flags: u32) -> bool {
+  return (flags & (3u | SCGI_TRANSPORT_VISIBILITY)) == (3u | SCGI_TRANSPORT_VISIBILITY);
+}
 fn scgi_irradiance_flags(scale: f32, confidence: f32) -> u32 {
   let exponent = u32(clamp(round(log2(scale))+126.0, 0.0, 239.0));
-  return 3u|(exponent<<2u)|(u32(round(clamp(confidence, 0.0, 1.0)*65535.0))<<10u);
+  return 3u|(exponent<<2u)|(u32(round(clamp(confidence, 0.0, 1.0)*65535.0))<<10u)|SCGI_TRANSPORT_VISIBILITY;
 }
 fn scgi_field_scale(flags: u32) -> f32 {
   return exp2(f32(i32((flags>>2u)&255u)-126));

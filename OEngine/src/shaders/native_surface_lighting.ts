@@ -32,11 +32,6 @@ export function nativeSurfacePhysicalSunEntries(
 export function nativeSurfacePhysicalSunWgsl(shadowed: boolean): string {
   // Retain the upstream provider's coordinate, horizon and photometry math;
   // replace only its single texture sample with exact half-buffer interpolation.
-  const visibility = shadowed
-    ? `  if ((instance_flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u) {
-    incident_color *= sun_visibility;
-  }`
-    : "";
   return /* wgsl */ `
 ${FINAL_PIXEL_SOLAR_SAMPLING_WGSL}
 ${atmosphereRuntimeWgsl(true)}
@@ -56,7 +51,9 @@ fn native_surface_physical_sun(response: DirectPhysicalResponse, position: vec3f
       : ""
   }
   var incident_color = atmosphere_sun_irradiance(position, native_physical_sun);
-${visibility}
+  // The caller composes receiver-qualified geometric and micro visibility.
+  // Micro visibility is material-local, not conditional on ReceivesShadow/VSM.
+  incident_color *= sun_visibility;
   var reflected: ReflectedLight;
   apply_direct_physical(incident_color, response, &reflected);
   return reflected.diffuse + reflected.specular;
