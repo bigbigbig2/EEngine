@@ -569,6 +569,13 @@ export const oracles = Object.freeze([
       "VSM diagnostic reduction against independent CPU sets, partial/empty groups and dispatch reset."
   }),
   Object.freeze({
+    name: "physical-sun-disk",
+    file: "OEngine/tests/oracle/physical-sun-disk-gpu.mjs",
+    url: "/OEngine/tests/oracle/physical-sun-disk-gpu.mjs",
+    entry: "runPhysicalSunDiskGpuOracle",
+    description: "Production sky pass against analytic SunNode radiance, coverage, transmittance, exposure and occlusion.",
+  }),
+  Object.freeze({
     name: "sky-radiometry",
     file: "OEngine/tests/oracle/sky-radiometry-gpu.mjs",
     url: "/OEngine/tests/oracle/sky-radiometry-gpu.mjs",

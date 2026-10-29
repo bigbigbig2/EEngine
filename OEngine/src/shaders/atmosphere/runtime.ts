@@ -25,6 +25,7 @@ struct PhysicalEnvironmentParameters {
 };
 struct AtmosphereScatteringSample { rayleigh: vec3f, mie: vec3f, higher_order: vec3f };
 struct AtmosphereTransport { transmittance: vec3f, inscattering: vec3f };
+struct AtmosphereSkyTransport { luminance: vec3f, transmittance: vec3f };
 fn atmosphere_sqrt_safe(v: f32) -> f32 { return sqrt(max(v, 0.0)); }
 fn atmosphere_distance_to_top(r: f32, mu: f32) -> f32 { return max(-r * mu + atmosphere_sqrt_safe(r * r * (mu * mu - 1.0) + ATMOSPHERE_TOP_RADIUS * ATMOSPHERE_TOP_RADIUS), 0.0); }
 fn atmosphere_clamp_radius(r: f32) -> f32 { return clamp(r, ATMOSPHERE_BOTTOM_RADIUS, ATMOSPHERE_TOP_RADIUS); }
@@ -98,13 +99,34 @@ fn atmosphere_segment_transmittance(lut: texture_2d<f32>, s: sampler, r: f32, mu
   if (ground) { return min(textureSampleLevel(lut, s, atmosphere_transmittance_uv(re, -mue), 0.0).rgb / max(textureSampleLevel(lut, s, atmosphere_transmittance_uv(r, -mu), 0.0).rgb, vec3f(1e-5)), vec3f(1.0)); }
   return min(textureSampleLevel(lut, s, atmosphere_transmittance_uv(r, mu), 0.0).rgb / max(textureSampleLevel(lut, s, atmosphere_transmittance_uv(re, mue), 0.0).rgb, vec3f(1e-5)), vec3f(1.0));
 }
-fn atmosphere_sky(camera: vec3f, ray: vec3f, sun: vec3f, trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) -> vec3f {
-  var p = camera; var r = length(p); let rmu = dot(p, ray); let dtop = -rmu - atmosphere_sqrt_safe(rmu * rmu - r * r + ATMOSPHERE_TOP_RADIUS * ATMOSPHERE_TOP_RADIUS);
-  if (dtop > 0.0) { p += ray * dtop; r = ATMOSPHERE_TOP_RADIUS; } if (r > ATMOSPHERE_TOP_RADIUS) { return vec3f(0.0); }
-  let mu = dot(p, ray) / r; let mus = dot(p, sun) / r; let nu = dot(ray, sun); let ground = atmosphere_ground(r, mu);
+fn atmosphere_sky_transport(camera: vec3f, ray: vec3f, sun: vec3f,
+  trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>,
+  s: sampler) -> AtmosphereSkyTransport {
+  var p = camera;
+  var r = length(p);
+  let rmu = dot(p, ray);
+  let dtop = -rmu - atmosphere_sqrt_safe(rmu * rmu - r * r + ATMOSPHERE_TOP_RADIUS * ATMOSPHERE_TOP_RADIUS);
+  if (dtop > 0.0) {
+    p += ray * dtop;
+    r = ATMOSPHERE_TOP_RADIUS;
+  }
+  if (r > ATMOSPHERE_TOP_RADIUS) {
+    return AtmosphereSkyTransport(vec3f(0.0), vec3f(1.0));
+  }
+  let mu = dot(p, ray) / r;
+  let mus = dot(p, sun) / r;
+  let nu = dot(ray, sun);
+  let ground = atmosphere_ground(r, mu);
   let t = select(vec3f(0.0), textureSampleLevel(trans, s, atmosphere_transmittance_uv(r, mu), 0.0).rgb, !ground);
   let a = atmosphere_sample(scattering, higher, s, r, mu, mus, nu, ground);
-  return (a.rayleigh * atmosphere_rayleigh_phase(nu) + a.mie * atmosphere_mie_phase(0.8, nu) + a.higher_order) * ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE + vec3f(0.0) * t;
+  let luminance = (a.rayleigh * atmosphere_rayleigh_phase(nu) +
+    a.mie * atmosphere_mie_phase(0.8, nu) + a.higher_order) *
+    ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
+  return AtmosphereSkyTransport(luminance, t);
+}
+// IBL contains indirect sky only; direct solar energy has its own light owner.
+fn atmosphere_sky(camera: vec3f, ray: vec3f, sun: vec3f, trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) -> vec3f {
+  return atmosphere_sky_transport(camera, ray, sun, trans, scattering, higher, s).luminance;
 }
 fn atmosphere_to_point(camera: vec3f, point: vec3f, sun: vec3f, trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) -> AtmosphereTransport {
   let delta = point - camera; let d = length(delta); if (d <= 1e-5) { return AtmosphereTransport(vec3f(1.0), vec3f(0.0)); }

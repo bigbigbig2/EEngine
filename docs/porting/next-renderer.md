@@ -41,6 +41,9 @@ verifies:
     - OEngine/src/gpu/GpuVsmFilterAbi.ts
     - OEngine/src/render/vsm/VsmFilterNoise.ts
     - OEngine/src/shaders/atmosphere/runtime.ts
+    - OEngine/src/shaders/atmosphere/sun.ts
+    - OEngine/src/render/passes/PhysicalSkyPass.ts
+    - OEngine/tests/oracle/physical-sun-disk-gpu.mjs
     - OEngine/src/render/environment/FinalPixelSolarPublication.ts
     - OEngine/tests/oracle/final-pixel-solar-gpu.mjs
     - OEngine/src/gpu/NativeMaterialBindings.ts
@@ -1050,6 +1053,8 @@ Reference reuse：Native `GltfImporter.cpp::InstanceShadowFlags`复用项目已�
 - **WebGPU differences**：TSL → WGSL 或本地生成器；不引入 Three/R3F runtime。去地理接口不等于删除行星尺度、观察高度和大气几何模型；由 EEngine 约定世界长度与局部原点映射。
 - **Fallback / lifecycle**：固定 Earth LUT 不因太阳或天空参数更新而重算；LUT profile 版本变更时整组替换，并在最后一次 frame 使用完成后退役旧组。Phase 3 使用显式零 shadow length，非零输入在 VSM 生产者接入前拒绝；不将未实现的阴影散射分支冒充完成。
 - **Local validation**：固定太阳高度和观察高度下对照透射、天光与 aerial perspective；检查太阳方向/曝光/长度转换，而不只比较天空截图。
+- **2026-10-28 太阳盘修复 / faithful port**：补齐同一 pin 的 `webgpu/SunNode.ts::setup`（平方弦长、0.004675 rad 半径、内侧 fwidth 抗锯齿）、`runtime.ts::getSolarLuminance`（太阳辐照度 / πr² 与太阳光度转换）、`SkyNode.ts::setup`（盘面 × 视线透射率 + 散射）→ `shaders/atmosphere/sun.ts`、`runtime.ts::atmosphere_sky_transport` → `PhysicalSkyPass` HDR → 既有 Rec.2020 / pre-exposure / temporal / display。原天空只返回散射并将 `t` 乘零，盘面贡献遗漏；现在背景消费同一环境太阳方向/辐照度。保留地球遮挡与大气外透射率 1。Adapt：TSL 反向 smoothstep 改成等价的正向补值以满足 WGSL；弦长阈值用离线 double 求值后存 f32，避免小角度 cos 相减精度损失；fwidth 在 discard 前求值。既有 sky scale 仅控制散射，太阳盘沿用直射辐照度。上游 `SkyEnvironmentNode` 显式 `showSun=false`，本地 IBL 同样只取间接天空，避免重复太阳能量。未加入月亮、星空或非零 shadow-length profile。
+- **修复 Cost Card / focused GPU**：不增加资源、绑定、GPU working set、pass、dispatch、submit、atomics/barriers；恢复原本被零乘消除的视线透射 LUT sample（保守计每个天空片元新增 1 次双线性 2D 读取；硬件 cache 命中不作保证），新增平方弦长/导数/阈值与盘面乘加，工作域限现有天空 pass；ideal/expected/worst 分别为少量天空/常规可见天空/全天空同一有界逐像素工作，不声明净提速。`physical-sun-disk` 使用实际 production Pass/descriptor 与独立 CPU 角度/光度 oracle，在 NVIDIA Turing / Chrome 156 硬件通过角尺寸、彩色透射、抗锯齿、HDR/pre-exposure、零辐照度、sky scale、视线外、地球/场景遮挡、诊断隔离及大气外共 11 类检查；128² 窄视角 708 个盘面像素、108 个边缘像素，最大归一化误差 0.000726。`physical-sky-motion` 实际 LUT/IBL 路径与 11 项资源生命周期合同通过。完整 Bistro cooked 场景沿用 native temporal、固定曝光 5 与实际环境参数，朝向发布太阳方向可见盘面及光晕；设备监控未捕获错误/丢失计数均 0。此处仅证明修复局部正确性，不提升整体来源 adoption 或正式画质/性能等级。
 
 ### R11 · Adria：Froxel 局部介质候选
 

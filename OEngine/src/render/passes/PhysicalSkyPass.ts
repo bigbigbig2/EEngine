@@ -8,10 +8,12 @@ import { resolveDepthAttachmentView, resolveTextureView } from "../RenderTargetV
 import { ENVIRONMENT_BACKGROUND_FORMAT } from "../../shaders/environment_ibl.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
+import { ATMOSPHERE_SUN_WGSL } from "../../shaders/atmosphere/sun.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "../../shaders/working_color.js";
 
 const SKY_WGSL = `${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${ATMOSPHERE_RUNTIME_WGSL}
+${ATMOSPHERE_SUN_WGSL}
 ${LINEAR_REC709_TO_REC2020_WGSL}
 @group(0) @binding(0) var<uniform> camera: CommandEncoder;
 @group(0) @binding(1) var depth: texture_depth_2d;
@@ -27,18 +29,24 @@ struct SkyVertex { @builtin(position) position: vec4f, @location(0) uv: vec2f };
   return SkyVertex(vec4f(p, 0.0, 1.0), p * vec2f(0.5,-0.5) + vec2f(0.5));
 }
 @fragment fn fs_main(@builtin(position) position: vec4f, @location(0) uv: vec2f) -> @location(0) vec4f {
+  let clip = vec4f(uv * vec2f(2.0,-2.0) + vec2f(-1.0,1.0), 0.0, 1.0);
+  let world = camera.view_projection_matrix_inverse * clip;
+  let direction = normalize(world.xyz / max(world.w, 1e-5) - camera.transform[3].xyz);
+  let sun_direction = normalize(environment.sun_direction_world);
+  let sun_coverage = atmosphere_sun_coverage(direction, sun_direction);
   if (environment.diagnostic_mode != 0u && environment.diagnostic_mode != 1u) {
     discard;
   }
   let pixel = vec2i(position.xy);
-  if (textureLoad(depth, pixel, 0) > 0.0001) { discard; }
-  let clip = vec4f(uv * vec2f(2.0,-2.0) + vec2f(-1.0,1.0), 0.0, 1.0);
-  let world = camera.view_projection_matrix_inverse * clip;
+  if (textureLoad(depth, pixel, 0) > 0.0001) {
+    discard;
+  }
   let camera_position = atmosphere_world_to_planet(camera.transform[3].xyz, environment.world_to_unit);
-  let direction = normalize(world.xyz / max(world.w, 1e-5) - camera.transform[3].xyz);
-  return vec4f(oengine_linear_rec709_to_rec2020(
-    atmosphere_sky(camera_position, direction, normalize(environment.sun_direction_world),
-    transmittance, scattering, higher_order, lut_sampler)) * environment.sky_luminance_scale *
+  let sky = atmosphere_sky_transport(camera_position, direction, sun_direction,
+    transmittance, scattering, higher_order, lut_sampler);
+  let luminance = sky.luminance * environment.sky_luminance_scale +
+    atmosphere_solar_luminance(environment.sun_irradiance) * sun_coverage * sky.transmittance;
+  return vec4f(oengine_linear_rec709_to_rec2020(luminance) *
     max(pre_exposure[0], 1e-6), 1.0);
 }
 `;
