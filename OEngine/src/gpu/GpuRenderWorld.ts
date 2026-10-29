@@ -1,3 +1,4 @@
+import type { SssrProfile } from "../render/reflections/SssrAbi.js";
 import { DEFAULT_INSTANCE_SHADOW_FLAGS } from "../core/InstanceShadowSemantics.js";
 import type { GeometryAssetPackage } from "../assets/GeometryAssetPackage.js";
 import { validateGeometryProductSceneWorkLimits } from "../assets/geometry-product/GeometryProductWorkload.js";
@@ -307,7 +308,7 @@ export class GpuRenderWorld {
     profiles: readonly Readonly<VirtualGeometryGeometryProfile>[],
     command: ShadeGPUCommandContext,
     physicalSun: boolean,
-    reflectionProfile: "off" | "sssr-base-coat",
+    reflectionProfile: SssrProfile,
     imageBatch: (record: (command: import("./ImageTextureTranscoder.js").ImageRecordCommand) => void) => Promise<void>,
     surfaceCacheGi = false,
     localLights = true
@@ -776,7 +777,7 @@ export class GpuRenderWorld {
     handle: GpuRenderWorldHandle,
     command: ShadeGPUCommandContext,
     physicalSun: boolean,
-    reflectionProfile: "off" | "sssr-base-coat",
+    reflectionProfile: SssrProfile,
     imageBatch: (record: (command: import("./ImageTextureTranscoder.js").ImageRecordCommand) => void) => Promise<void>,
     surfaceCacheGi = false,
     localLights = true

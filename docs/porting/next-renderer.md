@@ -982,7 +982,7 @@ Adapt验证：`sssr-algorithm`真实GPU闭包与独立CPU期望覆盖VNDF/NPOT/h
 
 2026-10-30 观察扩展（Local integration，不提升 source adoption）：固定 R06 的 10 个 core 文件重新取回并逐项核对 manifest SHA；另核 sample .cpp/.h 默认值。`SssrDebug` 增加既有 statistics/receiver 的 samples、variance、normal/roughness；`sssr_classify` / `sssr_reproject` 向按需 4P buffer 写真实分类及最终拒绝/接受原因。只观察现有分支，不改 ray/候选/clip 数学。显示辐射时反曝光、Rec2020→Rec709 和 c/(1+c) 为本地诊断映射，不是 AMD production 算法；正常 radiance/history 不变。Classify 最大 storage buffers 从 6 到 7，创建前 capability 检查同步。参考、结果和尚未执行的候选重构只见[画质/成本评审](../performance/2026-10-30-sssr-quality-cost-review.md)，不是新的 authority。固定源默认 varianceThreshold=0、local 对 miss length=0 和 distance>0 候选门槛的差异均在评审内明确，不据旧 oracle 通过外推整场景质量。
 
-### R06 后续重构映射（2026-10-30，SR1已实施，后续仍planned）
+### R06 后续重构映射（2026-10-30，SR1/SR2已实施，SR3仍planned）
 
 当前目标转至[SSSR重构设计](../next-design/eengine-sssr-reconstruction-2026-10.md)与[执行](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)。固定donor与MIT/Playdead许可证不变；原移植、失败与数值记录不追认为新闭包通过。与附件分析结合的事实及新鲜诊断见[质量/成本评审](../performance/2026-10-30-sssr-quality-cost-review.md)。
 
@@ -996,6 +996,8 @@ Adapt验证：`sssr-algorithm`真实GPU闭包与独立CPU期望覆盖VNDF/NPOT/h
 本轮明确不默认移植occupancy4提前退出、half-packed shared或跨组spin SPD：前者改变采样结果，后两者分别受现有宽HDR与WebGPU调度语义约束；保occupancy0、F32 shared及逐mip深度。source-supported profile变化、数学执行重排和本地集成分别验证。
 
 SR1实际切换：Intersect/R32F length的confidence独立资格、invalid=-1/zero有效；Reproject拆geometry/radiance/statistics并缓存逐tap repair mask；Reproject/Resolve按N做完整协作或稀疏标量矩，4KiB halo复用、256B demand、uniform barriers。固定donor的候选/search/repair/15-neighbor/双clip及Rec709 F32数学保留。32项algorithm和25项production GPU闭包支持本单元生产Adapt；6帧离开旧断言原失败、独立源Resolve核对及11帧原界收敛见[SR1执行记录](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)。不提升后续profile/receiver/subgroup/finish的adoption，不宣称稳态画质或性能目标已完成。
+
+SR2实际映射：SDK Classify的VarianceThreshold常量由`ScreenSpaceReflectionsSettings`→physical.y→Classify消费；.0016默认是Local profile取舍，源sample仍0，High4 samples与全部增发/copy条件保留。NativeScene的immutable coat证明→off/base/base-coat→Native平面writer→SSSR按需L历史/正常能量与debug为Local integration，非AMD框架移植；normal/alpha/响应/基线精度未降。33项algorithm、26项production及真实ordinary/Product base-only→dual abort/retry支持该闭包生产Adapt；subgroup/finish仍待SR3。实际源差异、池容量与产品范围、原失败只读同一执行记录，不从小夹具ray下降外推整体净提速。
 
 ## 4. Virtual Shadow 与世界 GI
 

@@ -25,12 +25,22 @@ const half = (word) => {
     f = word & 1023;
   return (word & 32768 ? -1 : 1) * (e ? (1 + f / 1024) * 2 ** (e - 15) : f * 2 ** -24);
 };
-const receiver = (packet, pixel) => {
+export const referenceSssrReceiver = (packet, pixel, lobes = 2) => {
   const values = [];
-  for (const word of packet.subarray(pixel * 8, pixel * 8 + 8))
-    values.push(half(word & 65535), half(word >>> 16));
+  const pixels = packet.length / (4 + lobes * 2);
+  for (let field = 0; field < 16; field++) {
+    const block = Math.floor(field / 4);
+    if (lobes === 1 && block === 1) {
+      values.push(field === 7 ? 1 : 0);
+      continue;
+    }
+    const region = block - Number(lobes === 1 && block > 1);
+    const word = packet[region * pixels * 2 + pixel * 2 + ((field % 4) >> 1)];
+    values.push(half((word >>> ((field & 1) * 16)) & 65535));
+  }
   return values;
 };
+const receiver = referenceSssrReceiver;
 const clip = (low, high, value, p) => {
   const center = scale(add(low, high), 0.5);
   const extent = high.map((v, i) => (v - low[i]) * 0.5 + 0.001 * p);

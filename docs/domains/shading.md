@@ -5,6 +5,7 @@ owner: shading
 state: current
 verifies:
   files:
+    - OEngine/src/material/AppearanceGraphCompiler.ts
     - OEngine/src/render/reflections
     - OEngine/src/shaders/sssr_intersect.ts
     - OEngine/src/shaders/sssr_reproject.ts
@@ -74,6 +75,8 @@ verifies:
 生产 Native 使用完整 Final Pixel profile，单 invocation 共用 primary position 完成 Sun 与 Temporal Seed；不保留 Sun continuation/第二 HDR。完整资源 profile 在创建前按协商 limits 校验；超限明确拒绝，不恢复旧路径。FrameGraph 管宏依赖及借给 Surface 的最终 HDR；Surface 只拥有执行 scratch，不 submit。
 
 ## 直接消费者与边界
+
+2026-10-30 SSSR SR2：immutable编译图/range证明决定off/base/base-coat，live零参数不删coat。Native发布单buffer平面guide/response/baseline，base24P/dual32P；Surface、SSSR、debug按当前产品范围绑定，背景完整清理。SSR按L保独立历史与单层/双层guide、共享完整队列，变更遵守candidate/abort/retry/fence；不存在coat资源的debug明确inactive。Balanced默认normalized varianceThreshold=.0016，零值保压力配置、High保全采样，阈值进入实际UBO/history key。来源与实际验证/成本限制见[重构执行§8](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)；不宣称subgroup/融合finish已接入。
 
 2026-10-30 SSSR SR1：有限追踪终点长度与hit confidence独立；R32F -1表示无endpoint、0是有效长度。Reproject先做逐tap几何/identity资格，可能胜出的候选再取radiance，最终用缓存repair mask获取statistics。Reproject/Resolve在同一owner内按实际需求使用完整9×9协作或稀疏标量执行，原4KiB halo复用、额外256B demand，全部barrier保持uniform。三阶段滤波/历史、32B receiver、双lobe顺序scratch、FrameProgram与事务不变。实际验证与源时间语义差异见[重构执行](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)；未声称整个模块画质/性能目标已完成。
 

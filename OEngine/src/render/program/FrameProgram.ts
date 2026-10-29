@@ -1,3 +1,4 @@
+import { isSssrProfile, type SssrProfile } from "../reflections/SssrAbi.js";
 /** The finite set of products with real Module A producers and consumers. */
 import type { RenderDebugView } from "../../debug/RenderDebugView.js";
 import {
@@ -107,7 +108,8 @@ export type FrameProgramRequest = FrameProgramBase &
         hasLit: boolean;
         surfaceCacheGi?: boolean;
         surfaceCacheGiGather?: boolean;
-        reflectionProfile?: "off" | "sssr-base-coat";
+        reflectionProfile?: SssrProfile;
+        reflectionDebugLobe?: 0 | 1;
         aoProfile?: FrameAoProfile;
         aoDenoisePasses?: 0 | 1 | 2 | 3;
         shadowProfile?: FrameVsmProfile;
@@ -697,9 +699,12 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     throw new RangeError("Frame Program texture bank mask is invalid");
   }
   const reflectionProfile = request.reflectionProfile ?? "off";
+  if (request.reflectionDebugLobe !== undefined && request.reflectionDebugLobe !== 0 && request.reflectionDebugLobe !== 1) {
+    throw new RangeError("SSSR debug lobe must be base or coat");
+  }
   if (
     reflectionProfile !== "off" &&
-    (reflectionProfile !== "sssr-base-coat" || !request.hasLit || activeSets.length === 0)
+    (!isSssrProfile(reflectionProfile) || !request.hasLit || activeSets.length === 0)
   ) {
     throw new RangeError("SSSR requires a lit Native consumer and a supported output profile");
   }
@@ -778,6 +783,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.surfaceCacheGi === true,
     request.surfaceCacheGiGather === true,
     request.reflectionProfile ?? "off",
+    request.reflectionProfile === "base" && request.reflectionDebugLobe === 1,
     request.aoProfile ?? "off",
     request.aoDenoisePasses ?? 0,
     request.shadowProfile ?? "off",
@@ -836,7 +842,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         ...(request.debugView === RenderDebugViewValue.AmbientOcclusion && request.aoProfile !== "off"
           ? ["indirect-visibility" as const]
           : []),
-        ...(request.reflectionProfile === "sssr-base-coat" &&
+        ...(isSssrProfile(request.reflectionProfile) &&
         request.debugView?.startsWith("screen-space-reflection-")
           ? ["indirect-specular" as const]
           : [])
@@ -849,7 +855,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
             ? "aerial-radiance"
             : request.authoredEnvironment
               ? "authored-sky-radiance"
-              : request.reflectionProfile === "sssr-base-coat"
+              : isSssrProfile(request.reflectionProfile)
                 ? "opaque-reflected-radiance"
                 : "surface-radiance"
         ];
@@ -863,7 +869,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
             ? "aerial-radiance"
             : request.authoredEnvironment
               ? "authored-sky-radiance"
-              : request.reflectionProfile === "sssr-base-coat"
+              : isSssrProfile(request.reflectionProfile)
                 ? "opaque-reflected-radiance"
                 : "surface-radiance";
       const policy = frameTemporalPolicy(request);
@@ -882,7 +888,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       return ["sky-radiance", "depth"];
     case "sky-radiance":
       return [
-        request.reflectionProfile === "sssr-base-coat" ? "opaque-reflected-radiance" : "surface-radiance",
+        isSssrProfile(request.reflectionProfile) ? "opaque-reflected-radiance" : "surface-radiance",
         "depth"
       ];
     case "authored-sky-radiance":
@@ -1038,7 +1044,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     ...(request.surfaceCacheGi ? ["surface-cache-gi" as const] : []),
     "surface",
     ...(request.surfaceCacheGiGather ? ["surface-cache-gi-gather" as const] : []),
-    ...(request.reflectionProfile === "sssr-base-coat" ? ["sssr" as const] : []),
+    ...(isSssrProfile(request.reflectionProfile) ? ["sssr" as const] : []),
     ...(request.physicalEnvironment ? ["physical-sky" as const, "aerial" as const] : []),
     ...(request.authoredEnvironment ? ["authored-background" as const] : []),
     ...(frameTemporalPolicy(request) !== "bypass" || temporalDebug
@@ -1101,7 +1107,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       "swapchain",
       ...(frameTemporalPolicy(request) !== "bypass" ? ["fsr3-history", "fsr3-constants"] : []),
       "temporal-seed-history",
-      ...(request.reflectionProfile === "sssr-base-coat" ? ["sssr-owner-history", "sssr-settings"] : []),
+      ...(isSssrProfile(request.reflectionProfile) ? ["sssr-owner-history", "sssr-settings"] : []),
       ...(buildHzb ? ["hzb"] : []),
       ...(request.shadowProfile !== undefined &&
       request.shadowProfile !== "off" &&

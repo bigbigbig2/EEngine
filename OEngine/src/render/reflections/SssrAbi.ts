@@ -1,6 +1,18 @@
 import { encodeFloat16 } from "../../core/Float16.js";
 
-export const SSSR_RECEIVER_BYTES = 32;
+export type SssrProfile = "off" | "base" | "base-coat";
+export type SssrLobeCount = 1 | 2;
+
+export function isSssrProfile(profile: SssrProfile | undefined): boolean {
+  return profile === "base" || profile === "base-coat";
+}
+
+export function sssrReceiverStride(lobes: SssrLobeCount): number {
+  if (lobes !== 1 && lobes !== 2) {
+    throw new RangeError("SSSR receiver requires one or two lobes");
+  }
+  return 16 + 8 * lobes;
+}
 export const SSSR_UNIFORM_BYTES = 528;
 export const SSSR_RAY_BYTES = 8;
 export const SSSR_NOISE_BYTES = 819200;
@@ -24,6 +36,7 @@ export function resolveSssrMemorySettings(input: SssrMemorySettings = {}): Requi
 }
 
 export interface SssrCapacity {
+  readonly lobeCount: SssrLobeCount;
   readonly width: number;
   readonly height: number;
   readonly pixels: number;
@@ -59,7 +72,8 @@ export function planSssrCapacity(
     | "maxComputeWorkgroupSizeY"
   >,
   memory: SssrMemorySettings = {},
-  debug = false
+  debug = false,
+  lobeCount: SssrLobeCount = 2
 ): SssrCapacity {
   if (
     ![width, height].every(
@@ -68,12 +82,15 @@ export function planSssrCapacity(
   ) {
     throw new RangeError("SSSR viewport exceeds texture capacity");
   }
+  if (lobeCount !== 1 && lobeCount !== 2) {
+    throw new RangeError("SSSR requires one or two independent lobes");
+  }
   const pixels = width * height;
   const tilesX = Math.ceil(width / 8);
   const tilesY = Math.ceil(height / 8);
   const tiles = tilesX * tilesY;
   const rayBytes = pixels * SSSR_RAY_BYTES;
-  const receiverBytes = pixels * SSSR_RECEIVER_BYTES;
+  const receiverBytes = pixels * sssrReceiverStride(lobeCount);
   if (
     !Number.isSafeInteger(pixels) ||
     pixels > 0xffffffff ||
@@ -106,14 +123,15 @@ export function planSssrCapacity(
   for (let mip = 0; mip < mipCount; mip++) {
     depthBytes += 4 * Math.max(1, width >> mip) * Math.max(1, height >> mip);
   }
-  // Normal/depth history20P + radiance32P + statistics16P + shared18P
-  // + ray8P + composite8P; receiver32P is borrowed but included in admission.
-  const ownedBytes = 102 * pixels + depthBytes + 36 * tiles + SSSR_NOISE_BYTES + 4096;
+  // L independent radiance/statistics/normal/average histories; queues and
+  // 18P scratch are sequentially shared. Borrowed receiver is in admission.
+  const ownedBytes = (32 * lobeCount + 38) * pixels + depthBytes + (16 * lobeCount + 4) * tiles + SSSR_NOISE_BYTES + 4096;
   const activeBytes = ownedBytes + receiverBytes + (debug ? 4 * pixels : 0);
   if (activeBytes > resolveSssrMemorySettings(memory).maxBytes) {
     throw new RangeError("SSSR active working set exceeds its memory ceiling");
   }
   return Object.freeze({
+    lobeCount,
     width,
     height,
     pixels,
@@ -129,19 +147,23 @@ export function planSssrCapacity(
   });
 }
 
-/** The physical record is four vec4 half blocks. Alpha is canonical across
- * classify/trace/denoise; flags fit exactly in half and never carry an ID. */
-export function packSssrReceiver(values: readonly number[], target: Uint32Array, wordOffset = 0): void {
+/** Three/four planar half-vec4 regions; canonical input has sixteen fields.
+ * Alpha is shared across stages, flags are exact and never carry an ID. */
+export function packSssrReceiver(values: readonly number[], target: Uint32Array, pixel = 0, lobes: SssrLobeCount = 2): void {
+  const wordsPerPixel = sssrReceiverStride(lobes) / 4;
+  const pixels = target.length / wordsPerPixel;
   if (
     values.length !== 16 ||
-    !Number.isSafeInteger(wordOffset) ||
-    wordOffset < 0 ||
-    wordOffset + 8 > target.length
+    !Number.isInteger(pixels) ||
+    !Number.isSafeInteger(pixel) || pixel < 0 || pixel >= pixels
   ) {
-    throw new RangeError("SSSR receiver requires sixteen half values and eight words");
+    throw new RangeError("SSSR receiver requires sixteen values, a planar target and a valid pixel");
   }
   if (!Number.isInteger(values[15]) || values[15]! < 0 || values[15]! > 7) {
     throw new RangeError("SSSR receiver flags must be the exact three-bit mask");
+  }
+  if (lobes === 1 && (values[11] !== 0 || (values[15]! & 4) !== 0)) {
+    throw new RangeError("Base-only receiver cannot publish a coat response");
   }
   for (let pair = 0; pair < 8; pair++) {
     const low = encodeFloat16(values[pair * 2]!);
@@ -151,7 +173,12 @@ export function packSssrReceiver(values: readonly number[], target: Uint32Array,
     }
   }
   for (let pair = 0; pair < 8; pair++) {
-    target[wordOffset + pair] =
+    const block = pair >> 1;
+    if (lobes === 1 && block === 1) {
+      continue;
+    }
+    const region = block - Number(lobes === 1 && block > 1);
+    target[region * pixels * 2 + pixel * 2 + (pair & 1)] =
       encodeFloat16(values[pair * 2]!) | (encodeFloat16(values[pair * 2 + 1]!) << 16);
   }
 }
@@ -167,26 +194,47 @@ fn sssr_unpack4(a: u32, b: u32) -> vec4f {
   return vec4f(unpack2x16float(a), unpack2x16float(b));
 }
 fn sssr_receiver(index: u32) -> SssrReceiver {
-  let offset = index * 8u;
+  let pixels = frame.dimensions.x * frame.dimensions.y;
+  let lobes = u32(frame.physical.z);
+  let offset = index * 2u;
+  let response = pixels * 2u * lobes + offset;
+  let baseline = response + pixels * 2u;
+  let base = sssr_unpack4(receivers[offset], receivers[offset + 1u]);
+  var coat = vec4f(base.xyz, 1.0);
+  if (lobes == 2u) {
+    coat = sssr_unpack4(receivers[pixels * 2u + offset], receivers[pixels * 2u + offset + 1u]);
+  }
   return SssrReceiver(
-    sssr_unpack4(receivers[offset], receivers[offset + 1u]),
-    sssr_unpack4(receivers[offset + 2u], receivers[offset + 3u]),
-    sssr_unpack4(receivers[offset + 4u], receivers[offset + 5u]),
-    sssr_unpack4(receivers[offset + 6u], receivers[offset + 7u]));
+    base, coat,
+    sssr_unpack4(receivers[response], receivers[response + 1u]),
+    sssr_unpack4(receivers[baseline], receivers[baseline + 1u]));
+}
+fn sssr_receiver_guide(index: u32, lobe: u32) -> vec4f {
+  let offset = lobe * frame.dimensions.x * frame.dimensions.y * 2u + index * 2u;
+  return sssr_unpack4(receivers[offset], receivers[offset + 1u]);
+}
+fn sssr_receiver_flags(index: u32) -> u32 {
+  let offset = (u32(frame.physical.z) + 1u) * frame.dimensions.x * frame.dimensions.y * 2u + index * 2u + 1u;
+  return u32(unpack2x16float(receivers[offset]).y);
 }
 `;
 
 /** Shared Native writer for the four packed vec4 blocks consumed above. */
-export const SSSR_RECEIVER_WRITE_WGSL = /* wgsl */ `
+export function sssrReceiverWriteWgsl(lobes: SssrLobeCount): string {
+  return /* wgsl */ `
 fn sssr_write_receiver(index: u32, base: vec4f, coat: vec4f, response: vec4f, baseline: vec4f) {
-  let offset = index * 8u;
+  let pixels = settings.dimensions.x * settings.dimensions.y;
+  let offset = index * 2u;
   reflection_receivers[offset] = pack2x16float(base.xy);
   reflection_receivers[offset + 1u] = pack2x16float(base.zw);
-  reflection_receivers[offset + 2u] = pack2x16float(coat.xy);
-  reflection_receivers[offset + 3u] = pack2x16float(coat.zw);
-  reflection_receivers[offset + 4u] = pack2x16float(response.xy);
-  reflection_receivers[offset + 5u] = pack2x16float(response.zw);
-  reflection_receivers[offset + 6u] = pack2x16float(baseline.xy);
-  reflection_receivers[offset + 7u] = pack2x16float(baseline.zw);
+  ${lobes === 2 ? `reflection_receivers[pixels * 2u + offset] = pack2x16float(coat.xy);
+  reflection_receivers[pixels * 2u + offset + 1u] = pack2x16float(coat.zw);` : ""}
+  let response_offset = pixels * ${lobes * 2}u + offset;
+  reflection_receivers[response_offset] = pack2x16float(response.xy);
+  reflection_receivers[response_offset + 1u] = pack2x16float(response.zw);
+  let baseline_offset = response_offset + pixels * 2u;
+  reflection_receivers[baseline_offset] = pack2x16float(baseline.xy);
+  reflection_receivers[baseline_offset + 1u] = pack2x16float(baseline.zw);
 }
 `;
+}

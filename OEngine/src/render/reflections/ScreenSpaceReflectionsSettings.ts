@@ -5,6 +5,7 @@ export interface ScreenSpaceReflectionsSettings {
   readonly enabled: boolean;
   readonly strength: number;
   readonly quality: "balanced" | "high";
+  readonly varianceThreshold: number;
   readonly maxRoughness: number;
   readonly thicknessMeters: number;
   readonly metersPerWorldUnit: number;
@@ -16,6 +17,7 @@ export const SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS: Readonly<ScreenSpaceRefl
     enabled: false,
     strength: 1,
     quality: "balanced",
+    varianceThreshold: 0.0016,
     maxRoughness: Math.sqrt(0.2),
     thicknessMeters: 0.015,
     metersPerWorldUnit: 1,
@@ -37,10 +39,13 @@ export function resolveScreenSpaceReflectionsSettings(
   if (typeof next.enabled !== "boolean" || (next.quality !== "balanced" && next.quality !== "high")) {
     throw new RangeError("Reflections require boolean enabled and balanced/high quality");
   }
-  for (const name of ["strength", "temporalStability"] as const) {
+  for (const name of ["strength", "temporalStability", "varianceThreshold"] as const) {
     if (!Number.isFinite(next[name]) || next[name] < 0 || next[name] > 1) {
       throw new RangeError(`Reflections ${name} must be finite in [0, 1]`);
     }
+  }
+  if (next.varianceThreshold > 0 && Math.fround(next.varianceThreshold) < MIN_NORMAL_F32) {
+    throw new RangeError("Reflections varianceThreshold must be zero or normal finite f32");
   }
   for (const name of ["maxRoughness", "thicknessMeters", "metersPerWorldUnit"] as const) {
     if (
@@ -72,6 +77,7 @@ export function resolveScreenSpaceReflectionsSettings(
 export function screenSpaceReflectionsHistoryKey(settings: ScreenSpaceReflectionsSettings): string {
   return JSON.stringify([
     settings.quality,
+    Math.fround(settings.varianceThreshold),
     Math.fround(settings.maxRoughness ** 2),
     Math.fround(settings.thicknessMeters / settings.metersPerWorldUnit),
     Math.fround(settings.metersPerWorldUnit),

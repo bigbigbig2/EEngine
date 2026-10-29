@@ -35,7 +35,7 @@ verifies:
 | 单元 | 当前状态 | 完整关闭边界 |
 |---|---|---|
 | SR1 历史资格与协作降噪内核 | 已完成，见§7 | endpoint→候选→重投影→完整矩/滤波→反射历史及对应数值/事务闭合 |
-| SR2 按需发布与自适应反射工作 | 待实施 | immutable capability→Native receiver→FrameProgram→全部 lobe consumers/capacity/profile 原子切换 |
+| SR2 按需发布与自适应反射工作 | 已完成，见§8 | immutable capability→Native receiver→FrameProgram→全部 lobe consumers/capacity/profile 原子切换 |
 | SR3 GPU 执行、合成与场景收口 | 待实施 | subgroup compaction、融合 finish、debug/demo、全部组合生命周期与集中画面/成本结果 |
 
 这三个单元按实际热路径与 ownership 分组，不按文件、pass 或每条测试建立小阶段。开始实施后先连续完成单元，必要 typecheck/compile 用于定位真实断链；不每个 patch 跑完整浏览器/benchmark，不靠 patch→测试→猜参数的循环实现设计。每单元结束做 architecture self-review 与直接相关的集中验证，GPU 作业串行；随后在已获实施授权范围内推进下一单元。
@@ -149,3 +149,27 @@ Architecture review 要回答：每个候选资格是否保留；重复fetch/色
 新增shared demand256B和两个count同步点，dense另有横向读/写完两个barrier；无全帧bytes ADD。dense每组贡献5184→1728、逻辑vec3 shared读5184→2304；sparse保81N，N=0不算矩。mask用寄存器/per-tap repair SFU换掉选中guide/RGB重取，不把删除源码fetch等同DRAM收益。
 
 production原1080p High双lobe大覆盖fixture补按需timestamp：22个SSSR compute pass、coat rays1,089,503、tiles17,180，owner207,963,092B、reserved290,910,096B，容量未增加。单冷帧base Reproject11.379ms/Resolve3.914ms、coat3.614/3.596ms，完整逐pass在报告；CPU+queue820.7ms不是GPU帧时。此为冷迁移/显著工作量下的必要成本sanity，没有同条件旧内核/稳态组，**不宣称提速或整个模块性能目标完成**；真实展厅、Balanced/High集中收益留SR3。
+
+## 8. SR2实施与复核 · 2026-10-30
+
+**状态：完整publication/receiver/consumer/capacity及设置闭包完成。** SR1提交`bc56f414`；本单元复核后提交，再按用户授权继续SR3，不以本单元小夹具宣称整个模块提速。
+
+- `appearanceCoatIsAbsent`仅接受compiled graph缺省/constant0或精确zero range证明。当前值0的live parameter、未知texture/dynamic输出仍保coat；NativeScene仅在dirty snapshot中计算静态能力union，实际`off/base/base-coat`写入immutable publication。统一`SssrProfile`类型贯穿Native/RenderWorld/Surface/FrameProgram，不增加逐帧材质扫描或CPU可见控制。
+- Native writer与所有SSR/debug readers原子切到单buffer连续guide/response/baseline区域，base24P、双lobe32P，保原三分量normal、half alpha/response/baseline与精确flags。Classify直接获取guide/flags。Surface清当前逻辑域，Native/SSR/debug显式绑定当前产品范围；GPU池复用更大buffer不改变平面offset，也不把池容量误作像素数。
+- Runtime按L分配normal/radiance/statistics/average/uniform，base-only无coat资源或dispatch，几何view即使单layer仍显式2d-array。两lobe继续顺序共享queues/scratch；profile变化先完整candidate，abort不推进历史、retry才切换，保原fence/admission。base-only的generic composite未执行coat采样；API所需coat slot借用现有base view，未新建dummy/full-frame资源。
+- 全部ordinary/Product、direct/compact、FrameProgram声明/绑定/预热、背景、debug inactive与恢复同步；无coat调试不创建4P scalar diagnostic。preflight把旧owner退休优先于新profile PSO readiness，修复本轮首次生产验证发现的deferral顺序差异。
+- `varianceThreshold`新增API/default/float constants/history key/序列化恢复和示例控件；默认.0016，允许0压力配置，拒绝非有限/负值/越界/非零subnormal。High仍4 samples，Balanced保mirror/边界补发与copy。无分辨率、roughness覆盖、步数、occupancy、滤波范围删减。
+
+### 验证、原失败与范围
+
+新鲜build:test、示例targeted typecheck通过。28项相关SSSR/FrameProgram/Native-lighting contract及2项直接publication/abort contract通过；algorithm33项、production26项通过，GPU scoped/uncaptured错误为空。算法独立检查实际UBO阈值、一次性reset、相位不清历史与单writer覆盖：constant miss 323 eligible实际90 rays，匹配独立期望90；这不是完整场景稀疏率承诺。
+
+真实Native生产新增base-only ordinary和cooked Product场景：24P逻辑产品、单层normal、单套uniform/history、正常能量、coat debug inactive；随后1→2 lobe扩展在after-encode abort后仍保原active/phase，retry完整切换并拒绝旧历史。既有Product/MASK、AO/FSR组合、resize/recovery、HDR/身份/修复等检查保留。最终结果`.local/validation/sssr-sr2-algorithm-final.json`、`sssr-sr2-production-closed.json`，contract及publication报告同目录`sssr-sr2-*-final.txt`。
+
+原失败均保留：`production-initial`为preflight退休优先级已修；`production-planar`把池buffer.size误当精确产品尺寸，改为实际24P绑定/读域和capacity证明，不改变数值界；`production-product`为fixture向已注册Scene二次上传，改用相同几何/材质的新Product Scene，未修改生产注册规则。
+
+最初额外运行整个旧native-material-scene contract发现6个mock缺`diagnosticExperiment`和1个无关旧mip表示预期。补全本单元必要mock接口后定向运行2项直接profile/事务测试通过；未修改无关mip实现或放宽其断言，不宣称该旧文件全通过。独立GPU production闭包承担本单元真实publication、能力/容量与生命周期验证。
+
+### 成本复核
+
+base-only比固定双lobe少`40P+16T`活动逻辑字节（含借用receiver），队列仍P/Tile完整上界，正常FrameGraph池可能保留更大物理buffer，不能据逻辑差额宣称等量显存已归还。双lobe总量同阶，1080p实际owner207,963,092B/reserved290,910,096B仍有界；本轮High fixture仍22 compute pass，finish融合与subgroup尚未执行。无新材质求值、全屏GBuffer、history、submit或GPU→CPU工作控制；profile proof仅dirty publication执行。完整展厅静止/运动与Balanced/High成本留SR3集中核对。

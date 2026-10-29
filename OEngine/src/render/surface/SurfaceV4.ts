@@ -6,7 +6,7 @@ import { encodeScgiNativeWindow, type ScgiNativeWindowInput } from "../gi/ScgiNa
 import { scgiLightingGatherWgsl } from "../../shaders/scgi_lighting_gather.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
-import { SSSR_RECEIVER_BYTES } from "../reflections/SssrAbi.js";
+import { sssrReceiverStride, type SssrLobeCount } from "../reflections/SssrAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -53,7 +53,7 @@ export interface NativeSurfaceRoute {
 export interface NativeSurfaceFrame {
   readonly scgi?: ScgiNativeWindowInput;
   readonly virtualFeedback?: GPUBuffer;
-  readonly reflections?: { readonly receivers: GPUBuffer; readonly maxAlpha: number };
+  readonly reflections?: { readonly receivers: GPUBuffer; readonly maxAlpha: number; readonly lobeCount: SssrLobeCount };
   readonly width: number;
   readonly height: number;
   readonly generation: number;
@@ -127,6 +127,7 @@ interface ExtentState {
   readonly binBindings: NativeExecutionBinsBindings | null;
   readonly backgroundSeedGroup?: GPUBindGroup;
   readonly reflectionReceivers?: GPUBuffer;
+  readonly reflectionBytes: number;
 }
 
 /** Storage depends on extent/code, while frame products are late-bound. References
@@ -721,8 +722,8 @@ export class SurfaceV4 {
       (!Number.isFinite(frame.reflections.maxAlpha) ||
         frame.reflections.maxAlpha <= 0 ||
         frame.reflections.maxAlpha > 1 ||
-        frame.reflections.receivers.size < frame.width * frame.height * SSSR_RECEIVER_BYTES ||
-        frame.width * frame.height * SSSR_RECEIVER_BYTES > this.device.limits.maxStorageBufferBindingSize ||
+        frame.reflections.receivers.size < frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount) ||
+        frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount) > this.device.limits.maxStorageBufferBindingSize ||
         (frame.reflections.receivers.usage & (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST)) !==
           (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST))
     ) {
@@ -1033,7 +1034,10 @@ export class SurfaceV4 {
         );
       }
       if (frame.reflections) {
-        geometryEntries.push({ binding: 15, resource: { buffer: frame.reflections.receivers } });
+        geometryEntries.push({ binding: 15, resource: {
+          buffer: frame.reflections.receivers,
+          size: frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount)
+        } });
       }
       const lightingEntries = [
         ...frame.lightingEntries.filter((entry) => entry.binding !== 4),
@@ -1149,6 +1153,7 @@ export class SurfaceV4 {
         identity,
         background: frame.background,
         reflectionReceivers: frame.reflections?.receivers,
+        reflectionBytes: frame.reflections ? frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount) : 0,
         reactive: frame.reactive,
         binBindings,
         ...(this.finalPixel && bins.plan.mode === "empty"
@@ -1190,7 +1195,7 @@ export class SurfaceV4 {
     }
     const state = this.preparedState;
     if (state.reflectionReceivers) {
-      encoder.clearBuffer(state.reflectionReceivers, 0, state.width * state.height * SSSR_RECEIVER_BYTES);
+      encoder.clearBuffer(state.reflectionReceivers, 0, state.reflectionBytes);
     }
     encoder.copyBufferToBuffer(state.preExposure, 0, state.settings, 60, 4);
     encoder.copyBufferToBuffer(

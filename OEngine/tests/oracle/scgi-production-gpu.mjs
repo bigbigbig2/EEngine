@@ -754,7 +754,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           finalPixel: true,
           physicalSun: true,
           virtualTextures: true,
-          reflections: "sssr-base-coat",
+          reflections: "base-coat",
         }),
       );
     // Actual custom source is dispatched by the production Surface above.

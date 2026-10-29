@@ -150,15 +150,15 @@ test("initial native reflection output is ready without an off-to-on candidate r
       textureBindingSetId: 0, textureRefs: new Map(),
     }],
     () => [{ id: 0, generation: 1, textureBanks: [] }],
-    new Map(), new Map(), upload, true, false, "sssr-base-coat",
+    new Map(), new Map(), upload, true, false, "base-coat",
   );
   try {
     await scene.ready;
-    assert.equal(scene.reflectionProfile, "sssr-base-coat");
+    assert.equal(scene.reflectionProfile, "base-coat");
     upload.onBeforeFinish.send1(upload);
     upload.onFinished.send1(upload);
     const active = scene.active;
-    scene.setReflectionProfile("sssr-base-coat");
+    scene.setReflectionProfile("base-coat");
     assert.equal(scene.canPrepareFrame(), true);
     assert.equal(scene.active, active);
     assert.equal(scene.candidate, null);
@@ -202,12 +202,12 @@ test("Surface has no alpha evaluator while coverage-only edits remain atomic and
   let active = scene.active;
   assert.equal(scene.hasLit, true);
   const bound = scene.bindings[0];
-  scene.setReflectionProfile("sssr-base-coat");
+  scene.setReflectionProfile("base-coat");
   assert.equal(scene.canPrepareFrame(), false);
   await tick();
   assert.equal(scene.canPrepareFrame(), true);
   const reflectionCandidate = scene.candidate;
-  assert.equal(scene.reflectionProfile, "sssr-base-coat");
+  assert.equal(scene.reflectionProfile, "base");
   assert.equal(reflectionCandidate.bindings[0], bound);
   assert.equal(reflectionCandidate.publication.entries[0].signature, active.publication.entries[0].signature);
   assert.equal(
@@ -299,6 +299,7 @@ function fixture() {
   const registry = new AppearanceProgramRegistry(device);
   const samplers = new Map();
   const graphics = {
+    diagnosticExperiment: { nativeCostSlice: "G" },
     texture_residency: { onPublicationChanged: new Signal() },
     device,
     texture_residency_if_created: { publicationRevision: 1 },

@@ -61,6 +61,7 @@
         <label>启用 SSSR <input id="enabled" type="checkbox" checked /></label>
         <label>移动青色目标 <input id="animate" type="checkbox" /></label>
         <label>质量<select id="quality"><option value="balanced" selected>Balanced</option><option value="high">High</option></select></label>
+        <label>方差增发阈值<input id="variance" type="number" required min="0" max="0.01" step="0.0001" value="0.0016" /></label>
         <label>Debug lobe<select id="lobe"><option value="0" selected>Base specular</option><option value="1">Clearcoat</option></select></label>
         <label>最大粗糙度 <output id="roughness-value">0.60</output></label>
         <input id="roughness" type="range" min="0.05" max="1" step="0.01" value="0.60" />

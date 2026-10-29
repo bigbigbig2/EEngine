@@ -19,7 +19,7 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
   const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
   const descriptor = nativeSurfaceDescriptor(program, [], {
     compact: true, productGeometry: true, unlit: false, reactive: true,
-    physicalSun: true, finalPixel: true, reflections: "sssr-base-coat"
+    physicalSun: true, finalPixel: true, reflections: "base-coat"
   });
   const shader = descriptor.source;
   assert.equal(descriptor.groups[1].find(entry => entry.binding === 11).texture.sampleType, "uint");
@@ -141,7 +141,7 @@ test("authored and physical lobe diagnostics share the view word and retain no-l
   for (const physicalSun of [false, true]) {
     const descriptor = nativeSurfaceDescriptor(program, [], {
       compact: true, productGeometry: true, unlit: false, reactive: true,
-      physicalSun, localLights: false, reflections: "sssr-base-coat"
+      physicalSun, localLights: false, reflections: "base-coat"
     });
     assert.match(descriptor.source, /lighting_mode: u32/);
     assert.match(descriptor.source, /lighting_mode != 7u/);

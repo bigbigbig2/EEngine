@@ -9,7 +9,7 @@ import { SSSR_INTERSECT_WGSL } from "../../.test-dist/shaders/sssr_intersect.js"
 import { FULLSCREEN_TRIANGLE_VERTEX_WGSL } from "../../.test-dist/shaders/fullscreen_triangle.js";
 import { SSSR_DENOISER_COMMON_WGSL } from "../../.test-dist/shaders/sssr_denoiser_common.js";
 import { SSSR_REPROJECT_WGSL } from "../../.test-dist/shaders/sssr_reproject.js";
-import { compareSssrStage, referenceSssrResetStages } from "./sssr-reference.mjs";
+import { compareSssrStage, referenceSssrResetStages, referenceSssrReceiver } from "./sssr-reference.mjs";
 
 const check = (condition, message) => {
   if (!condition) throw new Error(message);
@@ -18,7 +18,8 @@ const M = [0.627404, 0.069097, 0.0163916, 0.329282, 0.91954, 0.0880132, 0.043313
 const multiply = (rgb) => [0, 1, 2].map((r) => M[r] * rgb[0] + M[r + 3] * rgb[1] + M[r + 6] * rgb[2]);
 const I = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 const settings = resolveScreenSpaceReflectionsSettings(SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, {
-  enabled: true
+  enabled: true,
+  varianceThreshold: 0
 });
 
 export async function runSssrAlgorithmGpuOracle(device) {
@@ -274,7 +275,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
           selected ? (bothLobes ? 7 : 3) : 1
         ],
         packet,
-        i * 8
+        i
       );
     }
     const halfPixels = (rgb) => {
@@ -299,6 +300,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
     inverseProjection[10] = 4;
     inverseProjection[14] = -4;
     const input = {
+      lobeCount: 2,
       width,
       height,
       receivers: buffer(
@@ -596,12 +598,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
   const verifyQueueAndComposite = (fixture, image) => {
     const width = fixture.input.width,
       height = fixture.input.height;
-    const unpack = (p) => {
-      const record = [];
-      for (const word of fixture.packet.subarray(p * 8, p * 8 + 8))
-        record.push(decodeFloat16(word & 65535), decodeFloat16(word >>> 16));
-      return record;
-    };
+    const unpack = (p) => referenceSssrReceiver(fixture.packet, p);
     for (let lobe = 0; lobe < 2; lobe++) {
       const classification = image.stages.find((s) => s.stage === "classify" && s.lobe === lobe);
       const coverage = new Uint8Array(width * height);
@@ -669,11 +666,9 @@ export async function runSssrAlgorithmGpuOracle(device) {
     // A zero-xy mirror direction at the optical center has no traversal
     // endpoint. This isolates SURFACE history for the search/identity tests;
     // finite misses elsewhere now correctly retain their virtual candidate.
-    const centerRecord = Array.from({ length: 16 }, (_, component) =>
-      decodeFloat16((fixture.packet[center * 8 + (component >> 1)] >>> ((component & 1) * 16)) & 0xffff)
-    );
+    const centerRecord = referenceSssrReceiver(fixture.packet, center);
     centerRecord[3] = 0;
-    packSssrReceiver(centerRecord, fixture.packet, center * 8);
+    packSssrReceiver(centerRecord, fixture.packet, center);
     device.queue.writeBuffer(fixture.input.receivers, 0, fixture.packet);
     const warm = await runFrame(fixture, true);
     const hole = new Float32Array(17 * 19).fill(0.5);
@@ -821,13 +816,11 @@ export async function runSssrAlgorithmGpuOracle(device) {
     for (const demand of [0, 1, 31, 32, 64]) {
       const fixture = makeFixture(8, 8, 1, true, true);
       for (let pixel = 0; pixel < 64; pixel++) {
-        const record = Array.from({ length: 16 }, (_, component) =>
-          decodeFloat16((fixture.packet[pixel * 8 + (component >> 1)] >>> ((component & 1) * 16)) & 0xffff)
-        );
+        const record = referenceSssrReceiver(fixture.packet, pixel);
         record[3] = 0.04;
         record[7] = 0.09;
         record[15] = pixel < demand ? 7 : 1;
-        packSssrReceiver(record, fixture.packet, pixel * 8);
+        packSssrReceiver(record, fixture.packet, pixel);
       }
       device.queue.writeBuffer(fixture.input.receivers, 0, fixture.packet);
       const image = await runFrame(fixture, true);
@@ -851,6 +844,28 @@ export async function runSssrAlgorithmGpuOracle(device) {
       // the observed moments; then retain the original resolve comparison.
       results.push(compareSssrStage(image.base, expected.expectedResolve, `moments-demand-${demand}/resolve`));
     }
+  };
+
+  const runAdaptiveSamplingOracle = async () => {
+    const fixture = makeFixture(17, 19);
+    fixture.input.settings = resolveScreenSpaceReflectionsSettings(settings, { varianceThreshold: 0.0016 });
+    const cold = await runFrame(fixture, true);
+    const warm = await runFrame(fixture);
+    let expectedRays = 0;
+    for (let pixel = 0; pixel < 17 * 19; pixel++) {
+      const x = pixel % 17, y = Math.floor(pixel / 17);
+      if (((x | y) & 1) === 0 || cold.statistics[pixel * 2] > Math.fround(0.0016)) expectedRays++;
+    }
+    const actualRays = warm.stages.find((stage) => stage.stage === "classify" && stage.lobe === 0).counts[0];
+    check(actualRays === expectedRays && actualRays < 17 * 19, "nonzero threshold restores real adaptive ray/copy work");
+    check(new Float32Array(runtime.scratch[0])[17] === Math.fround(0.0016), "actual GPU constants contain the normalized variance threshold");
+    verifyQueueAndComposite(fixture, warm);
+    fixture.input.settings = resolveScreenSpaceReflectionsSettings(fixture.input.settings, { varianceThreshold: 0 });
+    const reset = await runFrame(fixture);
+    check(!reset.historyValid, "sampling profile edit rejects prior signal history once");
+    const steady = await runFrame(fixture);
+    check(steady.historyValid, "noise phase changes do not invalidate reflection history");
+    results.push({ name: "adaptive-threshold-production-constants-rays-copy-reset", actualRays, expectedRays, eligible: 17 * 19 });
   };
 
   const runHdrAndDarkOracles = async () => {
@@ -891,7 +906,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
           selected ? 7 : 1
         ],
         fixture.packet,
-        p * 8
+        p
       );
       const worldX = (((p % 25) + 0.5) / 25) * 2 - 1;
       const viewDepth = selected ? 3 + (0.9 / Math.sqrt(0.19)) * worldX : 3.4;
@@ -972,7 +987,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
       packSssrReceiver(
         [0, 0, 1, 0.00005, 0, 0, 1, 0.00005, 0.25, 0.2, 0.1, 0.04, 0, 0, 0, 7],
         dark.packet,
-        p * 8
+        p
       );
     device.queue.writeBuffer(dark.input.receivers, 0, dark.packet);
     device.queue.writeTexture(
@@ -1374,7 +1389,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
     );
     const hitPacket = fixture.packet.slice();
     for (let p = 0; p < 33 * 17; p++)
-      packSssrReceiver([-1, 0, 0, 0.04, -1, 0, 0, 0.09, 0.25, 0.2, 0.1, 0.04, 0, 0, 0, 7], hitPacket, p * 8);
+      packSssrReceiver([-1, 0, 0, 0.04, -1, 0, 0, 0.09, 0.25, 0.2, 0.1, 0.04, 0, 0, 0, 7], hitPacket, p);
     const hitReceivers = buffer(
       "oracle/front-facing hit normals",
       hitPacket.byteLength,
@@ -1664,14 +1679,12 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
     // must obtain zero variance for its own noneligible neighboring receivers.
     for (let p = 0; p < 25 * 19; p++) {
       if (p % 25 < 8) continue;
-      const record = Array.from({ length: 16 }, (_, component) =>
-        decodeFloat16((variedFixture.packet[p * 8 + (component >> 1)] >>> ((component & 1) * 16)) & 0xffff)
-      );
+      const record = referenceSssrReceiver(variedFixture.packet, p);
       record[7] = 0.6;
       record[11] = 0;
       record[15] &= ~4;
       record.splice(12, 3, ...multiply(variedFixture.env.map((v, c) => v * record[8 + c])));
-      packSssrReceiver(record, variedFixture.packet, p * 8);
+      packSssrReceiver(record, variedFixture.packet, p);
     }
     device.queue.writeBuffer(variedFixture.input.receivers, 0, variedFixture.packet);
     const varied = await runFrame(variedFixture, true);
@@ -1732,7 +1745,7 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
       const prior = lobe ? varied.coatStatistics : varied.statistics;
       let expectedRays = 0;
       const eligible = (p) =>
-        ((decodeFloat16(variedFixture.packet[p * 8 + 7] >>> 16) | 0) & (2 << lobe)) !== 0;
+        ((referenceSssrReceiver(variedFixture.packet, p)[15] | 0) & (2 << lobe)) !== 0;
       for (let p = 0; p < 25 * 19; p++) {
         if (!eligible(p)) continue;
         const x = p % 25,
@@ -1771,6 +1784,7 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
     await runHistoryOracles();
     await runEndpointHistoryOracles();
     await runMomentDensityOracles();
+    await runAdaptiveSamplingOracle();
     await runPerspectiveHistoryOracle();
     await runHdrAndDarkOracles();
     await runCapacityAndLifecycleOracles();

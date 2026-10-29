@@ -95,10 +95,11 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   const reflections = bindings.screenSpaceReflections;
   const reflectionProfile =
     reflections.enabled && reflections.strength > 0 && request.hasLit && request.activeSets.length > 0
-      ? "sssr-base-coat"
+      ? bindings.runtime.nativeMaterials?.reflectionProfile ?? "off"
       : "off";
   if (
     request.reflectionProfile !== reflectionProfile ||
+    (reflectionProfile === "base" && (request.reflectionDebugLobe ?? 0) !== bindings.reflectionDebugLobe) ||
     bindings.runtime.nativeMaterials?.reflectionProfile !== reflectionProfile ||
     (reflectionProfile !== "off" && bindings.reflections === null)
   ) {

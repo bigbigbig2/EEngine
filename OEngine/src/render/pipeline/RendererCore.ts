@@ -8,7 +8,7 @@ import { GeometryProductBytePool } from "../../gpu/GeometryProductBytePool.js";
 import type { VirtualMaterialPreparation, VirtualGeometryGeometryProfile } from "../../gpu/GpuRenderWorld.js";
 
 import { SssrDebug, isSssrDebug, sssrDebugPipeline } from "../reflections/SssrDebug.js";
-import { planSssrCapacity } from "../reflections/SssrAbi.js";
+import { planSssrCapacity, type SssrProfile } from "../reflections/SssrAbi.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   resolveScreenSpaceReflectionsSettings,
@@ -1505,10 +1505,10 @@ export class Renderer {
     }
   }
 
-  private initialReflectionProfile(materials: readonly StandardShadeMaterial[]): "off" | "sssr-base-coat" {
+  private initialReflectionProfile(materials: readonly StandardShadeMaterial[]): SssrProfile {
     const settings = this._screenSpaceReflectionsSettings;
     return settings.enabled && settings.strength > 0 && materials.some((material) => !material.is_unlit)
-      ? "sssr-base-coat"
+      ? "base-coat"
       : "off";
   }
 
@@ -2972,20 +2972,27 @@ export class Renderer {
       reflectionSettings.strength > 0 &&
       runtime.nativeMaterials!.hasLit &&
       runtime.instanceCount > 0;
-    runtime.nativeMaterials!.setReflectionProfile(reflectionEnabled ? "sssr-base-coat" : "off");
+    if (reflectionEnabled && this._reflectionRetirement !== null) {
+      this._lastFrameDeferral = "gpu-completion";
+      this._frameCoordinator.deferFrame();
+      return true;
+    }
+    runtime.nativeMaterials!.setReflectionProfile(reflectionEnabled ? "base-coat" : "off");
+    if (!runtime.nativeMaterials!.canPrepareFrame()) {
+      this._lastFrameDeferral = "publication-ready";
+      return true;
+    }
+    const reflectionProfile = runtime.nativeMaterials!.reflectionProfile;
+    const reflectionLobes = reflectionProfile === "base" ? 1 : 2;
     if (reflectionEnabled) {
-      // Off/on must not create a new owner outside the old owner's retirement
-      // budget. Retire its last consumer before admitting the replacement.
-      if (this._reflectionRetirement !== null) {
-        this._lastFrameDeferral = "gpu-completion";
-        this._frameCoordinator.deferFrame();
-        return true;
-      }
+      // Off/on admission follows the old owner's retirement fence above.
       planSssrCapacity(
         this._render_resolution.x,
         this._render_resolution.y,
         this.device.limits,
-        this._initializationConfig?.screenSpaceReflectionsMemory
+        this._initializationConfig?.screenSpaceReflectionsMemory,
+        false,
+        reflectionLobes
       );
       if (this._reflectionError !== undefined) throw this._reflectionError;
       if (this._reflections === null) {
@@ -2994,11 +3001,12 @@ export class Renderer {
         return true;
       }
       const diagnostic =
+        this._reflectionDebugLobe < reflectionLobes && (
         this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionHitMiss ||
         this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionHistoryConfidence ||
         this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionSampling ||
-        this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionReprojectionReason;
-      if (!this._reflections.canAdmit(this._render_resolution.x, this._render_resolution.y, diagnostic)) {
+        this._render_debug_view === RenderDebugViewValue.ScreenSpaceReflectionReprojectionReason);
+      if (!this._reflections.canAdmit(this._render_resolution.x, this._render_resolution.y, diagnostic, reflectionLobes)) {
         this._lastFrameDeferral = "gpu-completion";
         this._frameCoordinator.deferFrame();
         return true;
@@ -3560,7 +3568,8 @@ export class Renderer {
         hasLit,
         surfaceCacheGi: scgiFrame !== null,
         surfaceCacheGiGather: (scgiFrame as ScgiRendererFrame | null)?.gather != null,
-        reflectionProfile: reflectionEnabled ? "sssr-base-coat" : "off",
+        reflectionProfile,
+        reflectionDebugLobe: this._reflectionDebugLobe,
         aoProfile:
           ambientOcclusion.enabled && ambientOcclusion.strength > 0 && hasLit && activeSets.length > 0
             ? `directional-${ambientOcclusion.quality}`

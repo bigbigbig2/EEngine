@@ -29,16 +29,19 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
   var eligible = false;
   var alpha = 1.0;
   if (valid) {
-    let receiver = sssr_receiver(sssr_index(pixel));
-    eligible = sssr_eligible(receiver) && sssr_depth(vec2i(pixel)) > 0.0;
-    alpha = sssr_lobe(receiver).w;
+    let index = sssr_index(pixel);
+    let flags = sssr_receiver_flags(index);
+    let guide = sssr_receiver_guide(index, frame.dimensions.w);
+    alpha = guide.w;
+    eligible = (flags & 1u) != 0u && (flags & (2u << frame.dimensions.w)) != 0u &&
+      alpha < frame.settings.x && sssr_depth(vec2i(pixel)) > 0.0;
     var fallback = vec3f(0.0);
-    if (!eligible && (u32(receiver.baseline.w) & 1u) != 0u && sssr_depth(vec2i(pixel)) > 0.0) {
+    if (!eligible && (flags & 1u) != 0u && sssr_depth(vec2i(pixel)) > 0.0) {
       let uv = sssr_uv(vec2i(pixel));
       let view_ray = sssr_unproject(vec3f(uv, sssr_depth(vec2i(pixel))), frame.inv_projection);
-      var normal = sssr_lobe(receiver).xyz;
+      var normal = guide.xyz;
       if (dot(normal, normal) < 1e-20) {
-        normal = receiver.base.xyz;
+        normal = sssr_receiver_guide(index, 0u).xyz;
       }
       let view_normal = sssr_normalize((frame.view * vec4f(normal, 0.0)).xyz);
       let reflected = reflect(normalize(view_ray), view_normal);
@@ -67,7 +70,7 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     sampling_reason = 5u;
   }
   if (eligible && !needs_ray && frame.state.z != 0u) {
-    needs_ray = textureLoad(previous_statistics, vec2i(pixel), 0).x > 0.0;
+    needs_ray = textureLoad(previous_statistics, vec2i(pixel), 0).x > frame.physical.y;
     sampling_reason = select(0u, 2u, needs_ray);
   }
   // A quad's designated base can be background/rough/unlit. Promote unserved

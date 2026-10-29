@@ -21,6 +21,7 @@ import {
   SSSR_NOISE_BYTES,
   SSSR_UNIFORM_BYTES,
   type SssrCapacity,
+  type SssrLobeCount,
   type SssrMemorySettings
 } from "./SssrAbi.js";
 import {
@@ -43,6 +44,7 @@ export interface SssrCamera {
  * environment is the existing linear Rec709 octahedral specular texture.
  * Seed.xy is current_uv-previous_uv. No CPU exposure surrogate is accepted. */
 export interface SssrFrameInput {
+  readonly lobeCount: SssrLobeCount;
   readonly output?: GPUTexture;
   readonly width: number;
   readonly height: number;
@@ -94,12 +96,12 @@ interface Workset {
   readonly gpuBytes: number;
   readonly textures: GPUTexture[];
   readonly buffers: GPUBuffer[];
-  readonly uniforms: readonly [GPUBuffer, GPUBuffer];
+  readonly uniforms: readonly GPUBuffer[];
   readonly depth: GPUTexture;
   readonly depthViews: GPUTextureView[];
   readonly normalHistory: GPUTexture;
   readonly depthHistory: GPUTexture;
-  readonly lobes: readonly [LobeResources, LobeResources];
+  readonly lobes: readonly LobeResources[];
   readonly reprojected: GPUTexture;
   readonly reprojectionStatistics: GPUTexture;
   readonly prefilterVariance: GPUTexture;
@@ -123,7 +125,7 @@ interface PendingFrame {
   command?: ShadeGPUCommandContext;
 }
 
-/** The complete selected algorithm, not yet selected by FrameProgram (SSR-1).
+/** Complete selected algorithm, with FrameProgram's demanded lobe closure.
  * It never creates an encoder, submits, reads visible work or owns materials.
  * prepare -> encode -> successful commit / abort is one scene-frame transaction. */
 export class SssrRuntime {
@@ -355,11 +357,11 @@ export class SssrRuntime {
 
   /** False means only fence-retired work prevents admission. A real capacity or
    * input error throws; no resolution/quality fallback hides it. */
-  canAdmit(width: number, height: number, diagnostic = false): boolean {
+  canAdmit(width: number, height: number, diagnostic = false, lobeCount: SssrLobeCount = 2): boolean {
     this.assertLive();
-    const capacity = planSssrCapacity(width, height, this.device.limits, this.memory, diagnostic);
+    const capacity = planSssrCapacity(width, height, this.device.limits, this.memory, diagnostic, lobeCount);
     const active = this.active;
-    const replacement = !active || active.capacity.width !== width || active.capacity.height !== height;
+    const replacement = !active || active.capacity.width !== width || active.capacity.height !== height || active.capacity.lobeCount !== lobeCount;
     const charge = capacity.activeBytes - SSSR_NOISE_BYTES - (diagnostic ? capacity.pixels * 4 : 0);
     const required =
       SSSR_NOISE_BYTES +
@@ -386,7 +388,8 @@ export class SssrRuntime {
       input.height,
       this.device.limits,
       this.memory,
-      input.diagnostic !== undefined
+      input.diagnostic !== undefined,
+      input.lobeCount
     );
     this.validateInputs(input, capacity);
     const historyKey = screenSpaceReflectionsHistoryKey(settings);
@@ -395,6 +398,7 @@ export class SssrRuntime {
       !set ||
       set.capacity.width !== input.width ||
       set.capacity.height !== input.height ||
+      set.capacity.lobeCount !== input.lobeCount ||
       set.borrowedOutput !== (input.output !== undefined)
     ) {
       const charge = capacity.activeBytes - SSSR_NOISE_BYTES - (input.diagnostic ? capacity.pixels * 4 : 0);
@@ -433,7 +437,7 @@ export class SssrRuntime {
     this.pending = pending;
     this.pendingViewProjection.set(input.camera.viewProjection);
     this.pendingInverseProjection.set(input.camera.inverseProjection);
-    for (let lobe = 0; lobe < 2; lobe++) {
+    for (let lobe = 0; lobe < set.capacity.lobeCount; lobe++) {
       this.packFrame(pending, lobe);
     }
     return true;
@@ -555,7 +559,7 @@ export class SssrRuntime {
       ],
       12
     );
-    floats.set([input.settings.metersPerWorldUnit, 0, 0, 0], 16);
+    floats.set([input.settings.metersPerWorldUnit, input.settings.varianceThreshold, set.capacity.lobeCount, 0], 16);
     const matrices = [
       input.camera.inverseProjection,
       input.camera.projection,
@@ -603,7 +607,7 @@ export class SssrRuntime {
       return resource;
     };
     try {
-      const lobes = [0, 1].map((lobe): LobeResources => ({
+      const lobes = Array.from({ length: capacity.lobeCount }, (_, lobe): LobeResources => ({
         radiance: [
           texture(`lobe${lobe}/radiance0`, "rgba16float"),
           texture(`lobe${lobe}/radiance1`, "rgba16float")
@@ -616,7 +620,7 @@ export class SssrRuntime {
           texture(`lobe${lobe}/average0`, "rgba16float", capacity.tilesX, capacity.tilesY),
           texture(`lobe${lobe}/average1`, "rgba16float", capacity.tilesX, capacity.tilesY)
         ]
-      })) as [LobeResources, LobeResources];
+      }));
       const depth = texture(
         "full precision nearest depth",
         "r32float",
@@ -634,26 +638,25 @@ export class SssrRuntime {
         unsubmittedUploads: false,
         charge: capacity.ownedBytes + capacity.receiverBytes - SSSR_NOISE_BYTES,
         gpuBytes:
-          (borrowedOutput ? 94 : 102) * capacity.pixels +
+          (32 * capacity.lobeCount + (borrowedOutput ? 30 : 38)) * capacity.pixels +
           capacity.depthBytes +
-          36 * capacity.tiles +
-          SSSR_UNIFORM_BYTES * 2 +
+          (16 * capacity.lobeCount + 4) * capacity.tiles +
+          SSSR_UNIFORM_BYTES * capacity.lobeCount +
           32,
         textures,
         buffers,
         lobes,
         depth,
         depthViews,
-        uniforms: [
-          buffer("base constants", SSSR_UNIFORM_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
-          buffer("coat constants", SSSR_UNIFORM_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
-        ],
+        uniforms: Array.from({ length: capacity.lobeCount }, (_, lobe) =>
+          buffer(`lobe${lobe} constants`, SSSR_UNIFORM_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
+        ),
         normalHistory: texture(
           "previous normals and alpha",
           "rgba16float",
           capacity.width,
           capacity.height,
-          2
+          capacity.lobeCount
         ),
         depthHistory: texture("previous depth", "r32float"),
         reprojected: texture("shared reprojected radiance", "rgba16float"),
@@ -735,7 +738,7 @@ export class SssrRuntime {
     this.dispatch(
       encoder,
       "noise",
-      [{ buffer: set.uniforms[0] }, { buffer: this.noiseTables }, this.view(this.noise)],
+      [{ buffer: set.uniforms[0]! }, { buffer: this.noiseTables }, this.view(this.noise)],
       128,
       128
     );
@@ -743,7 +746,7 @@ export class SssrRuntime {
       // The graph consumer owns this transient output; initialize all pixels.
       encoder.clearBuffer(input.diagnostic.buffer, 0, set.capacity.pixels * 4);
     }
-    for (let lobe = 0; lobe < 2; lobe++) {
+    for (let lobe = 0; lobe < set.capacity.lobeCount; lobe++) {
       const resources = set.lobes[lobe]!;
       const common = this.commonGroup(set, input, lobe);
       encoder.clearBuffer(set.counts);
@@ -805,7 +808,7 @@ export class SssrRuntime {
           [2, this.view(resources.radiance[write])],
           [4, this.view(resources.radiance[this.readIndex])],
           [5, this.view(resources.statistics[this.readIndex])],
-          [6, this.view(set.normalHistory)],
+          [6, this.view(set.normalHistory, true)],
           [7, this.view(set.depthHistory)],
           [9, this.view(set.rayLength)],
           [10, this.view(input.seed)],
@@ -877,8 +880,8 @@ export class SssrRuntime {
       common,
       [
         [0, this.view(input.opaqueRadiance)],
-        [1, this.view(set.lobes[0].radiance[write])],
-        [2, this.view(set.lobes[1].radiance[write])],
+        [1, this.view(set.lobes[0]!.radiance[write])],
+        [2, this.view((set.lobes[1] ?? set.lobes[0]!).radiance[write])],
         [3, this.view(input.output ?? set.output!)]
       ],
       Math.ceil(input.width / 8),
@@ -889,7 +892,7 @@ export class SssrRuntime {
       "snapshot",
       common,
       [
-        [0, this.view(set.normalHistory)],
+        [0, this.view(set.normalHistory, true)],
         [1, this.view(set.depthHistory)]
       ],
       Math.ceil(input.width / 8),
@@ -912,10 +915,10 @@ export class SssrRuntime {
     });
   }
 
-  private view(texture: GPUTexture): GPUTextureView {
+  private view(texture: GPUTexture, array = false): GPUTextureView {
     let view = this.views.get(texture);
     if (!view) {
-      view = texture.createView({ dimension: texture.depthOrArrayLayers === 1 ? "2d" : "2d-array" });
+      view = texture.createView({ dimension: !array && texture.depthOrArrayLayers === 1 ? "2d" : "2d-array" });
       this.views.set(texture, view);
     }
     return view;
@@ -1060,11 +1063,11 @@ export class SssrRuntime {
   get frame(): {
     readonly output: GPUTexture;
     readonly base: GPUTexture;
-    readonly coat: GPUTexture;
+    readonly coat: GPUTexture | undefined;
     readonly basePrefilter: GPUTexture;
-    readonly coatPrefilter: GPUTexture;
+    readonly coatPrefilter: GPUTexture | undefined;
     readonly baseStatistics: GPUTexture;
-    readonly coatStatistics: GPUTexture;
+    readonly coatStatistics: GPUTexture | undefined;
     readonly depth: GPUTexture;
     readonly rayLength: GPUTexture;
     readonly counts: GPUBuffer;
@@ -1072,19 +1075,19 @@ export class SssrRuntime {
     readonly historyValid: boolean;
     readonly capacity: SssrCapacity;
     readonly receivers: GPUBuffer;
-    readonly uniforms: readonly [GPUBuffer, GPUBuffer];
+    readonly uniforms: readonly GPUBuffer[];
     readonly currentExposure: GPUBuffer;
   } {
     const pending = this.requirePending();
     const { set, write } = pending;
     return {
       output: pending.input.output ?? set.output!,
-      base: set.lobes[0].radiance[write],
-      coat: set.lobes[1].radiance[write],
-      basePrefilter: set.lobes[0].radiance[this.readIndex],
-      coatPrefilter: set.lobes[1].radiance[this.readIndex],
-      baseStatistics: set.lobes[0].statistics[write],
-      coatStatistics: set.lobes[1].statistics[write],
+      base: set.lobes[0]!.radiance[write],
+      coat: set.lobes[1]?.radiance[write],
+      basePrefilter: set.lobes[0]!.radiance[this.readIndex],
+      coatPrefilter: set.lobes[1]?.radiance[this.readIndex],
+      baseStatistics: set.lobes[0]!.statistics[write],
+      coatStatistics: set.lobes[1]?.statistics[write],
       depth: set.depth,
       rayLength: set.rayLength,
       counts: set.counts,

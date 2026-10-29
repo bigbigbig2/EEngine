@@ -172,7 +172,7 @@ ${assignments.join("\n")}
     for (const productGeometry of [false, true])
       for (const compact of [false, true])
         for (const virtualTextures of [false, true])
-          for (const reflections of ["off", "sssr-base-coat"])
+          for (const reflections of ["off", "base-coat"])
             for (const unlit of [false, true])
               for (const physicalSun of [false, true]) {
                 const profile = {

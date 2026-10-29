@@ -1,5 +1,5 @@
 import { decodeDirectional, encodeDirectional, sourceSpecularCone } from "./xegtao-reference.mjs";
-import { compareSssrStage, referenceSssrTemporalFrame } from "./sssr-reference.mjs";
+import { compareSssrStage, referenceSssrTemporalFrame, referenceSssrReceiver } from "./sssr-reference.mjs";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
@@ -258,7 +258,7 @@ export async function runSssrProductionGpuOracle() {
     const records = await receiver(),
       H = await read("H"),
       base = await read("Qbase"),
-      coat = await read("Qcoat"),
+      coat = reflectionInput.lobeCount === 2 ? await read("Qcoat") : base.map(() => 0),
       out = await read("corrected");
     let maxError = 0,
       maxBaselineError = 0,
@@ -337,18 +337,22 @@ export async function runSssrProductionGpuOracle() {
   };
   const receiver = async () => {
     const source = captured.reflections.receivers,
+      bytes = reflectionInput.width * reflectionInput.height * (16 + 8 * reflectionInput.lobeCount),
       staging = device.createBuffer({
-        size: source.size,
+        size: bytes,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
       });
     const enc = device.createCommandEncoder();
-    enc.copyBufferToBuffer(source, 0, staging, 0, source.size);
+    enc.copyBufferToBuffer(source, 0, staging, 0, bytes);
     device.queue.submit([enc.finish()]);
     await staging.mapAsync(GPUMapMode.READ);
     const words = new Uint32Array(staging.getMappedRange()),
-      out = Array.from({ length: words.length * 2 }, (_, i) =>
-        decodeFloat16((words[i >> 1] >>> ((i & 1) * 16)) & 65535)
-      );
+      out = [];
+    const lobes = reflectionInput.lobeCount;
+    const pixels = words.length / (4 + lobes * 2);
+    for (let pixel = 0; pixel < pixels; pixel++) {
+      out.push(...referenceSssrReceiver(words, pixel, lobes));
+    }
     staging.unmap();
     staging.destroy();
     return out;
@@ -768,6 +772,61 @@ export async function runSssrProductionGpuOracle() {
     ground.is_unlit = false;
     await tick();
     // A single material forces the dense ordinary route, without a second fixture.
+    const baseMaterial = new StandardShadeMaterial();
+    baseMaterial.roughness_factor = 0.13;
+    baseMaterial.metallic_factor = 0.8;
+    const baseGraph = lowerStandardAppearanceGraph(baseMaterial, []);
+    baseMaterial.appearance_definition = { schemaVersion: 1, graph: {
+      nodes: [...baseGraph.nodes, { kind: "constant", width: 1, value: [0] }],
+      outputs: { ...baseGraph.outputs, coatWeight: baseGraph.nodes.length }
+    } };
+    const baseScene = new Scene();
+    baseScene.lights.environment = scene.lights.environment;
+    baseScene.add(Mesh.from(geometry, baseMaterial, [8, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 8, 0, 0, -0.7, 0, 1]));
+    await renderer.uploadScene(baseScene, [{ geometry, asset: cooked.asset }]);
+    currentScene = baseScene;
+    await tick();
+    check(reflectionInput.lobeCount === 1 && renderer._reflections.active.lobes.length === 1,
+      "immutable zero coat publication has exactly one real reflection lobe");
+    check(captured.reflections.lobeCount === 1 && captured.reflections.receivers.size >= reflectionInput.width * reflectionInput.height * 24 &&
+      renderer._reflections.active.capacity.receiverBytes === reflectionInput.width * reflectionInput.height * 24,
+      "base-only Native producer publishes the full 24P planar receiver");
+    check(renderer._reflections.active.normalHistory.depthOrArrayLayers === 1 &&
+      renderer._reflections.active.uniforms.length === 1, "absent coat has no history/uniform allocation");
+    await inspectEnergy();
+    const baseProductScene = new Scene();
+    baseProductScene.lights.environment = scene.lights.environment;
+    for (const mesh of baseScene.instances.instances) baseProductScene.add(mesh.clone());
+    const baseProduct = await cookSceneGeometryProductV1(baseProductScene, {
+      module: await createDefaultWebGeometryCookerModule(),
+      producerId: "sssr-base-only-production",
+      producerVersion: "SR2",
+      maxDecodedProductBytes: 32 * 1024 * 1024
+    });
+    await renderer.uploadCookedSceneProduct(baseProductScene, baseProduct);
+    currentScene = baseProductScene;
+    await tick();
+    check(captured.geometry.productHeap && reflectionInput.lobeCount === 1 && captured.reflections.lobeCount === 1,
+      "Product geometry preserves immutable base-only Native publication and planar ABI");
+    await inspectEnergy();
+    renderer.render_debug_view = RenderDebugView.ScreenSpaceReflectionNormal;
+    renderer.screenSpaceReflectionDebugLobe = 1;
+    await tick();
+    check((await read("debug")).every((value, index) => value === (index % 4 === 3 ? 1 : 0)),
+      "absent coat debug is explicitly inactive");
+    renderer.render_debug_view = RenderDebugView.None;
+    renderer.screenSpaceReflectionDebugLobe = 0;
+    const basePhase = renderer._reflections.phase;
+    currentScene = scene;
+    abortAfter = true;
+    try { await tick(); throw new Error("lobe transition abort not raised"); }
+    catch (error) { check(error.message.includes("SSSR after-encode abort"), error.message); }
+    check(renderer._reflections.phase === basePhase && renderer._reflections.active.capacity.lobeCount === 1,
+      "aborted lobe expansion preserves committed base-only history and phase");
+    await tick();
+    check(reflectionInput.lobeCount === 2 && renderer._reflections.active.lobes.length === 2 && !lastHistory,
+      "retry atomically publishes the complete two-lobe workset and rejects old history");
+    results.push({ name: "base-only-planar-native-and-lobe-expansion-abort-retry" });
     const denseScene = new Scene();
     denseScene.lights.environment = scene.lights.environment;
     denseScene.add(Mesh.from(geometry, ground, [8, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 8, 0, 0, -0.7, 0, 1]));
@@ -792,7 +851,7 @@ export async function runSssrProductionGpuOracle() {
     });
     await renderer.uploadCookedSceneProduct(productScene, product);
     check(
-      renderer.graphics.render_world.runtime(productScene).nativeMaterials.reflectionProfile === "sssr-base-coat",
+      renderer.graphics.render_world.runtime(productScene).nativeMaterials.reflectionProfile === "base-coat",
       "Enabled SSSR must prepare the actual initial Product material output",
     );
     currentScene = productScene;

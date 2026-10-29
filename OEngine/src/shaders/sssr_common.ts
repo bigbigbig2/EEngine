@@ -34,7 +34,7 @@ struct SssrFrame {
   settings: vec4f, // alpha threshold, world thickness, stability, strength
   state: vec4u, // submitted phase, samples/quad, history valid, diagnostic mode
   capacity: vec4u, // tiles X, max groups/axis, traversal limit, diagnostic lobe
-  physical: vec4f, // metres per world unit; source depth sigma assumes metres
+  physical: vec4f, // metres/world unit, normalized variance threshold, lobe count, reserved
   inv_projection: mat4x4f,
   projection: mat4x4f,
   view: mat4x4f,

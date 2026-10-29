@@ -86,6 +86,21 @@ export interface CompiledAppearanceGraph {
   readonly products: readonly AppearanceProductRoot[];
 }
 
+/** Immutable code/range proof only. A currently zero live parameter remains
+ * coat-capable; numeric edits must not silently outgrow a base-only PSO. */
+export function appearanceCoatIsAbsent(graph: CompiledAppearanceGraph): boolean {
+  const output = graph.outputs.coatWeight;
+  if (output === undefined) {
+    return true;
+  }
+  if (output.length !== 1) {
+    return false;
+  }
+  const root = graph.instructions[output[0]!]!;
+  return (root.kind === "constant" && root.value === 0) ||
+    (root.range?.low === 0 && root.range.high === 0);
+}
+
 export interface CompiledAppearanceProductRead {
   readonly asset: AppearanceAssetPackage;
   readonly field: AppearanceAssetField;

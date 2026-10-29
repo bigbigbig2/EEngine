@@ -48,7 +48,7 @@ export function sssrDebugPipeline(view: string, enabled: boolean): DebugPipeline
 /** Debug borrows actual products. No history, readback or private submit. */
 export class SssrDebug {
   async preparePipelines(mode: DebugPipeline): Promise<void> {
-    await this.pipelines[mode]!.prepare();
+    await Promise.all([this.pipelines[0]!.prepare(), this.pipelines[mode]!.prepare()]);
   }
 
   private readonly pipelines: readonly PreparedRenderPipeline[];
@@ -152,6 +152,9 @@ ${declarations}
 
   encode(command: ShadeGPUCommandContext, output: unknown, view: string, lobe: 0 | 1,
     runtime: SssrRuntime | null, diagnostic?: GPUBuffer): void {
+    if (runtime !== null && lobe >= runtime.frame.capacity.lobeCount) {
+      runtime = null;
+    }
     const index = sssrDebugPipeline(view, runtime !== null);
     const pipeline = this.pipelines[index]!.requirePrepared();
     const pass = beginNativeRenderPass(command.gpu_encoder, 183, {
@@ -164,15 +167,15 @@ ${declarations}
       let entries: GPUBindGroupEntry[];
       if (index === 5 || index === 6) {
         entries = [
-          { binding: 0, resource: { buffer: frame.receivers } },
-          { binding: 1, resource: { buffer: frame.uniforms[lobe] } }
+          { binding: 0, resource: { buffer: frame.receivers, size: frame.capacity.receiverBytes } },
+          { binding: 1, resource: { buffer: frame.uniforms[lobe]! } }
         ];
       } else {
         const signal = index === 3 || index === 4
-          ? lobe === 0 ? frame.baseStatistics : frame.coatStatistics
+          ? lobe === 0 ? frame.baseStatistics : frame.coatStatistics!
           : view === RenderDebugView.ScreenSpaceReflectionResolve
-            ? lobe === 0 ? frame.basePrefilter : frame.coatPrefilter
-            : lobe === 0 ? frame.base : frame.coat;
+            ? lobe === 0 ? frame.basePrefilter : frame.coatPrefilter!
+            : lobe === 0 ? frame.base : frame.coat!;
         let signalView = this.views.get(signal);
         if (!signalView) {
           signalView = signal.createView();

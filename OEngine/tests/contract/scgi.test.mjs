@@ -239,7 +239,7 @@ test("SCGI descriptors use actual Native routes and complete query coverage inve
   for (const productGeometry of [false, true])
     for (const compact of [false, true])
       for (const virtualTextures of [false, true])
-        for (const reflections of ["off", "sssr-base-coat"])
+        for (const reflections of ["off", "base-coat"])
           for (const unlit of [false, true])
             for (const physicalSun of [false, true]) {
               const profile = {
@@ -269,7 +269,7 @@ test("SCGI descriptors use actual Native routes and complete query coverage inve
       productGeometry: true,
       compact: true,
       virtualTextures: true,
-      reflections: "sssr-base-coat",
+      reflections: "base-coat",
       unlit: false,
       reactive: true,
       finalPixel: true,

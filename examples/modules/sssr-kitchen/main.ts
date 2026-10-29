@@ -72,6 +72,7 @@ function applySettings(): void {
   renderer.setScreenSpaceReflectionsSettings({
     enabled: input("enabled").checked,
     quality: select("quality").value as "balanced" | "high",
+    varianceThreshold: Number(input("variance").value),
     maxRoughness: Number(input("roughness").value),
     strength: Number(input("strength").value),
     thicknessMeters: Number(input("thickness").value),
@@ -258,6 +259,7 @@ async function start(): Promise<void> {
     screenSpaceReflections: {
       enabled: true,
       quality: "balanced",
+      varianceThreshold: 0.0016,
       maxRoughness: 0.6,
       thicknessMeters: 0.02,
       metersPerWorldUnit: 1,
@@ -324,7 +326,7 @@ function guarded(action: () => void): () => void {
 function on(id: string, action: () => void, type = "click"): void {
   element(id).addEventListener(type, guarded(action), { signal: events.signal });
 }
-for (const id of ["view", "enabled", "quality", "lobe", "thickness", "lighting", "fsr3", "exposure"])
+for (const id of ["view", "enabled", "quality", "variance", "lobe", "thickness", "lighting", "fsr3", "exposure"])
   on(id, applySettings, "change");
 for (const id of ["roughness", "strength", "stability"]) {
   on(id, () => {
@@ -336,6 +338,7 @@ on("reset-camera", resetCamera);
 on("reset-settings", () => {
   select("view").value = "none";
   select("quality").value = "balanced";
+  input("variance").value = "0.0016";
   select("lobe").value = "0";
   select("lighting").value = "all";
   input("enabled").checked = true;

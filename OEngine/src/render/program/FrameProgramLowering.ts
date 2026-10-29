@@ -1,5 +1,5 @@
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
-import { SSSR_RECEIVER_BYTES } from "../reflections/SssrAbi.js";
+import { isSssrProfile, sssrReceiverStride } from "../reflections/SssrAbi.js";
 import { isSssrDebug, type SssrDebug } from "../reflections/SssrDebug.js";
 import { addFinalPixelSolarPublication } from "../environment/FinalPixelSolarPublication.js";
 import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
@@ -892,7 +892,8 @@ function compileSceneGraph(
             ? undefined
             : {
                 receivers: resources.get(reflectionSurface) as GPUBuffer,
-                maxAlpha: frame.screenSpaceReflections.maxRoughness ** 2
+                maxAlpha: frame.screenSpaceReflections.maxRoughness ** 2,
+                lobeCount: request.reflectionProfile === "base" ? 1 : 2
               },
         visibility: texture(result.frame.visibilityKey),
         depth: frame.depth.gpu_texture,
@@ -991,10 +992,10 @@ function compileSceneGraph(
       GPUTextureUsage.COPY_SRC |
       GPUTextureUsage.COPY_DST
   });
-  if (request.reflectionProfile === "sssr-base-coat") {
+  if (isSssrProfile(request.reflectionProfile)) {
     reflectionSurface = native.create("SSSR/Native receiver", {
       kind: "transient_buffer",
-      size: request.internalWidth * request.internalHeight * SSSR_RECEIVER_BYTES,
+      size: request.internalWidth * request.internalHeight * sssrReceiverStride(request.reflectionProfile === "base" ? 1 : 2),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     });
   }
@@ -1121,7 +1122,7 @@ function compileSceneGraph(
           };
           const camera = frame.view.gpu_camera_state;
           const diagnostic =
-            reflectionDiagnostic < 0
+            reflectionDiagnostic < 0 || frame.reflectionDebugLobe >= (request.reflectionProfile === "base" ? 1 : 2)
               ? undefined
               : {
                   mode:
@@ -1140,6 +1141,7 @@ function compileSceneGraph(
                 };
           if (
             !owner.prepare({
+              lobeCount: request.reflectionProfile === "base" ? 1 : 2,
               width: frame.view.width,
               height: frame.view.height,
               output: texture(corrected),
@@ -1208,11 +1210,13 @@ function compileSceneGraph(
       request.debugView === RenderDebugViewValue.ScreenSpaceReflectionSampling ||
       request.debugView === RenderDebugViewValue.ScreenSpaceReflectionReprojectionReason
     ) {
-      reflectionDiagnostic = reflectionPass.create("SSSR/selected diagnostic", {
-        kind: "transient_buffer",
-        size: request.internalWidth * request.internalHeight * 4,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-      });
+      if (!(request.reflectionProfile === "base" && request.reflectionDebugLobe === 1)) {
+        reflectionDiagnostic = reflectionPass.create("SSSR/selected diagnostic", {
+          kind: "transient_buffer",
+          size: request.internalWidth * request.internalHeight * 4,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        });
+      }
     }
     reflectedHdr = corrected;
   }

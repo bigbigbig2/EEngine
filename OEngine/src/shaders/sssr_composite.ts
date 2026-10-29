@@ -14,7 +14,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let pixel = vec2i(id.xy);
   let receiver = sssr_receiver(sssr_index(id.xy));
   let base = sssr_to709(textureLoad(base_signal, pixel, 0).rgb);
-  let coat = sssr_to709(textureLoad(coat_signal, pixel, 0).rgb);
+  var coat = vec3f(0.0);
+  if (u32(frame.physical.z) == 2u) {
+    coat = sssr_to709(textureLoad(coat_signal, pixel, 0).rgb);
+  }
   let replacement = sssr_to2020(receiver.response.xyz * base + receiver.response.w * coat);
   let hdr = textureLoad(opaque_radiance, pixel, 0);
   textureStore(output_radiance, pixel, vec4f(hdr.rgb + frame.settings.w * (replacement - receiver.baseline.xyz), hdr.a));
@@ -41,7 +44,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     coat = vec4f(0.0, 0.0, 0.0, -1.0);
   }
   textureStore(output_normal, vec2i(id.xy), 0, base);
-  textureStore(output_normal, vec2i(id.xy), 1, coat);
+  if (u32(frame.physical.z) == 2u) {
+    textureStore(output_normal, vec2i(id.xy), 1, coat);
+  }
   textureStore(output_depth, vec2i(id.xy), vec4f(sssr_depth(vec2i(id.xy))));
 }
 `;

@@ -6,7 +6,7 @@ import { nativePublicationAccessors } from "../gpu/NativePublicationAbi.js";
 import { VIRTUAL_TEXTURE_FEEDBACK_WGSL } from "./virtual_texture.js";
 import { VT_FEEDBACK_MAILBOX_WORDS } from "../gpu/VirtualTextureAbi.js";
 import type { NativeMaterialProgram } from "./native_material.js";
-import { SSSR_RECEIVER_WRITE_WGSL } from "../render/reflections/SssrAbi.js";
+import { isSssrProfile, sssrReceiverWriteWgsl, type SssrProfile } from "../render/reflections/SssrAbi.js";
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import {
   selectAppearanceProductProgram,
@@ -42,7 +42,7 @@ export type NativeSurfaceCostSlice = "A" | "B0" | "B" | "C" | "D" | "E" | "F" | 
 
 export interface NativeSurfaceShaderProfile {
   readonly virtualTextures?: boolean;
-  readonly reflections?: "off" | "sssr-base-coat";
+  readonly reflections?: SssrProfile;
   readonly compact: boolean;
   readonly productGeometry: boolean;
   readonly unlit: boolean;
@@ -190,7 +190,7 @@ export function nativeSurfaceBindingGroups(
       geometry.push(read(binding));
     }
   }
-  if (profile.reflections === "sssr-base-coat") {
+  if (isSssrProfile(profile.reflections)) {
     geometry.push({ binding: 15, visibility: COMPUTE, buffer: { type: "storage" } });
   }
   const lighting: GPUBindGroupLayoutEntry[] = [];
@@ -340,7 +340,7 @@ export function nativeSurfaceWgsl(
           .map((slot) => `values[${slot}u]`)
           .join(", ")})`;
   };
-  const reflections = profile.reflections === "sssr-base-coat";
+  const reflections = isSssrProfile(profile.reflections);
   const gi = !!profile.finalPixel && !!profile.surfaceCacheGi;
   const reactiveDeclaration = profile.finalPixel
     ? nativeTemporalSeedWgsl(0, 6, 8, 9).replace(
@@ -457,7 +457,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
     reflections
       ? `let alpha = unpack2x16float(pack2x16float(vec2f(material.roughness * material.roughness, material.coatRoughness * material.coatRoughness)));
   let selected_base = alpha.x < bitcast<f32>(route.w) && lighting_mode != 7u;
-  let selected_coat = alpha.y < bitcast<f32>(route.w) && material.coatFactor > 0.0 && lighting_mode != 6u;
+  let selected_coat = ${profile.reflections === "base-coat" ? "true" : "false"} && alpha.y < bitcast<f32>(route.w) && material.coatFactor > 0.0 && lighting_mode != 6u;
   let base_response = environment_dfg_single_scatter(dfg, material.specularF0) * base_attenuation * base_specular_ao;
   let coat_response_ao = coat_response * coat_specular_ao;
   let coat_radiance_ao = coat_radiance * coat_specular_ao;
@@ -775,7 +775,7 @@ struct NativeSurfaceSettings {
 ${
   reflections
     ? `@group(0) @binding(15) var<storage, read_write> reflection_receivers: array<u32>;
-${SSSR_RECEIVER_WRITE_WGSL}
+${sssrReceiverWriteWgsl(profile.reflections === "base-coat" ? 2 : 1)}
 var<private> reflection_response: vec4f;
 var<private> reflection_baseline: vec3f;
 var<private> reflection_flags: u32 = 1u;`

@@ -779,7 +779,11 @@ test("Temporal policy publishes one demanded Native/upscale/bypass graph", () =>
 
 test("SSSR declares finite opaque correction and selected debug dependencies", () => {
   const off = buildFrameProgram(scene);
-  const on = buildFrameProgram({ ...scene, reflectionProfile: "sssr-base-coat" });
+  const on = buildFrameProgram({ ...scene, reflectionProfile: "base-coat" });
+  const base = buildFrameProgram({ ...scene, reflectionProfile: "base" });
+  assert.notEqual(base.key, on.key);
+  assert.deepEqual(base.products, on.products);
+  assert.notEqual(base.key, buildFrameProgram({ ...scene, reflectionProfile: "base", reflectionDebugLobe: 1 }).key);
   assert.notEqual(on.key, off.key);
   for (const product of [
     "reflection-surface",
@@ -794,14 +798,14 @@ test("SSSR declares finite opaque correction and selected debug dependencies", (
   assert.ok(on.stages.indexOf("sssr") < on.stages.indexOf("physical-sky"));
   const debug = buildFrameProgram({
     ...scene,
-    reflectionProfile: "sssr-base-coat",
+    reflectionProfile: "base-coat",
     debugView: "screen-space-reflection-temporal",
   });
   assert.ok(debug.facts.find((f) => f.product === "indirect-specular").consumers.includes("debug-view"));
   const inactive = buildFrameProgram({ ...scene, debugView: "screen-space-reflection-temporal" });
   assert.ok(!inactive.stages.includes("sssr"));
   assert.throws(
-    () => buildFrameProgram({ ...scene, hasLit: false, reflectionProfile: "sssr-base-coat" }),
+    () => buildFrameProgram({ ...scene, hasLit: false, reflectionProfile: "base-coat" }),
     /lit Native/,
   );
 });

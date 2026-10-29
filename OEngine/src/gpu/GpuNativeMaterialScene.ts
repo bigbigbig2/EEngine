@@ -1,6 +1,8 @@
+import type { SssrProfile } from "../render/reflections/SssrAbi.js";
 import { prepareVsmGeometryProfile } from "../render/vsm/VsmGeometryRaster.js";
 import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
+import { appearanceCoatIsAbsent } from "../material/AppearanceGraphCompiler.js";
 import { standardAppearanceParameters } from "../material/AppearanceRuntimeInputs.js";
 import type { StandardShadeMaterial } from "../material/StandardShadeMaterial.js";
 import { observeNativeMaterial } from "../material/NativeMaterialMutation.js";
@@ -51,7 +53,7 @@ export interface NativeSceneMaterialSource {
 }
 
 interface Snapshot {
-  readonly reflections: "off" | "sssr-base-coat";
+  readonly reflections: SssrProfile;
   readonly revision: number;
   readonly publication: GpuNativeMaterialPublication;
   readonly sources: readonly NativeMaterialPublicationSource[];
@@ -121,7 +123,7 @@ export class GpuNativeMaterialScene {
   private readonly materialBindings: (MaterialBindingSnapshot | undefined)[] = [];
   private nextRevision = 1;
   private dirty = true;
-  private reflections: "off" | "sssr-base-coat" = "off";
+  private reflections: SssrProfile = "off";
   private readonly detachMutations: (() => void)[] = [];
   private queryReferences = 0;
   private readonly querySnapshots = new Map<Snapshot, number>();
@@ -139,7 +141,7 @@ export class GpuNativeMaterialScene {
     command: ShadeGPUCommandContext,
     private readonly productGeometry: boolean,
     private readonly physicalSun: boolean,
-    initialReflectionProfile: "off" | "sssr-base-coat" = "off",
+    initialReflectionProfile: SssrProfile = "off",
     surfaceCacheGi = false,
     private readonly localLights = true
   ) {
@@ -325,7 +327,7 @@ export class GpuNativeMaterialScene {
     return snapshot.routes;
   }
 
-  setReflectionProfile(profile: "off" | "sssr-base-coat"): void {
+  setReflectionProfile(profile: SssrProfile): void {
     if (this.prepared !== null) {
       throw new Error("Native output profile changes require a frame boundary");
     }
@@ -347,7 +349,7 @@ export class GpuNativeMaterialScene {
     }
   }
 
-  get reflectionProfile(): "off" | "sssr-base-coat" {
+  get reflectionProfile(): SssrProfile {
     return (this.prepared ?? this.candidate ?? this.active)?.reflections ?? "off";
   }
 
@@ -613,10 +615,13 @@ export class GpuNativeMaterialScene {
         }
       });
     }
+    const reflections = this.reflections === "off" ? "off" :
+      this.materialSources.some((source) => !source.material.is_unlit && !appearanceCoatIsAbsent(source.graph))
+        ? "base-coat" : "base";
     if (
       previous !== undefined &&
       previous.queryProjection === this.queryProjection &&
-      previous.reflections === this.reflections &&
+      previous.reflections === reflections &&
       previous.bindings.length === bindings.length &&
       // obtainMaterialBindings preserves identity only after exact resource and
       // route checks. Stable frames need neither physical-set deduplication nor
@@ -663,7 +668,7 @@ export class GpuNativeMaterialScene {
         bindings[index]!.layoutEntries,
         {
           compact: binKeys.size > 1,
-          reflections: this.reflections,
+          reflections,
           productGeometry: this.productGeometry,
           unlit: this.materialSources[index]!.material.is_unlit,
           reactive: true,
@@ -695,7 +700,7 @@ export class GpuNativeMaterialScene {
       revision: this.nextRevision++,
       queryProjection: this.queryProjection,
       queryMaterials: Object.freeze(queryMaterials),
-      reflections: this.reflections,
+      reflections,
       publication,
       sources: complete,
       bindings,

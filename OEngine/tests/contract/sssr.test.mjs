@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
+import { compileAppearanceGraph, appearanceCoatIsAbsent } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS as defaults,
   resolveScreenSpaceReflectionsSettings as resolve,
@@ -29,11 +31,29 @@ const limits = {
   maxComputeWorkgroupSizeY: 256
 };
 
+test("SSSR coat capability uses immutable graph/range proof and retains live zero parameters", () => {
+  const absent = new AppearanceGraphBuilder();
+  absent.output("baseColor", absent.constant([1, 1, 1]));
+  assert.equal(appearanceCoatIsAbsent(compileAppearanceGraph(absent.build())), true);
+  for (const [kind, expected] of [["constant", true], ["parameter", false], ["bounded", true], ["dynamic", false]]) {
+    const graph = new AppearanceGraphBuilder();
+    const value = kind === "constant" ? graph.constant(0) : kind === "parameter"
+      ? graph.parameter("live coat", 0, { low: 0, high: 1 })
+      : graph.input("animated coat", 1, "dynamic", { low: 0, high: kind === "bounded" ? 0 : 1 });
+    graph.output("coatWeight", value);
+    assert.equal(appearanceCoatIsAbsent(compileAppearanceGraph(graph.build())), expected, kind);
+  }
+});
+
 test("SSSR settings are atomic, f32 safe and do not mix strength with signal history", () => {
   assert.equal(defaults.enabled, false);
+  assert.equal(defaults.varianceThreshold, 0.0016);
   assert.equal(resolve(defaults, {}), defaults);
   for (const patch of [
     { strength: NaN },
+    { varianceThreshold: -1 },
+    { varianceThreshold: Infinity },
+    { varianceThreshold: 1e-40 },
     { maxRoughness: 0 },
     { quality: "low" },
     { enabled: 1 },
@@ -47,12 +67,17 @@ test("SSSR settings are atomic, f32 safe and do not mix strength with signal his
   }
   assert.equal(key(defaults), key(resolve(defaults, { strength: 0.5 })));
   assert.notEqual(key(defaults), key(resolve(defaults, { quality: "high" })));
+  assert.notEqual(key(defaults), key(resolve(defaults, { varianceThreshold: 0 })));
   assert.notEqual(key(defaults), key(resolve(defaults, { thicknessMeters: 0.03, metersPerWorldUnit: 2 })));
 });
 
 test("SSSR complete viewport capacities include both lobes and skinny mip chains", () => {
   const p = planSssrCapacity(1920, 1080, limits);
   assert.equal(p.receiverBytes, 66355200);
+  const base = planSssrCapacity(1920, 1080, limits, {}, false, 1);
+  assert.equal(base.receiverBytes, 1920 * 1080 * 24);
+  assert.equal(p.activeBytes - base.activeBytes, 40 * p.pixels + 16 * p.tiles);
+  assert.throws(() => planSssrCapacity(16, 16, limits, {}, false, 0), /lobes/);
   assert.equal(p.rayBytes, 16588800);
   assert.equal(p.tiles, 32400);
   assert.equal(p.mipCount, 7);
@@ -83,7 +108,7 @@ test("SSSR complete viewport capacities include both lobes and skinny mip chains
 
 test("SSSR record preserves all normals, responses, baseline and flags; failure does not partially write", () => {
   const values = [1, 0, 0, 0.0016, 0, 1, 0, 0.0625, 0.25, 0.5, 0.75, 0.04, 1, 2, 3, 7];
-  const words = new Uint32Array(10).fill(0xdeadbeef);
+  const words = new Uint32Array(24).fill(0xdeadbeef);
   packSssrReceiver(values, words, 1);
   // IEEE binary16 independently decoded, not the production half codec.
   const half = (value) => {
@@ -92,13 +117,20 @@ test("SSSR record preserves all normals, responses, baseline and flags; failure 
     return (value & 0x8000 ? -1 : 1) * (e ? (1 + f / 1024) * 2 ** (e - 15) : f * 2 ** -24);
   };
   const decoded = [];
-  for (const word of words.subarray(1, 9)) decoded.push(half(word & 65535), half(word >>> 16));
+  const written = new Set();
+  for (let region = 0; region < 4; region++) {
+    for (let pair = 0; pair < 2; pair++) {
+      const index = region * 6 + 2 + pair;
+      const word = words[index];
+      written.add(index);
+      decoded.push(half(word & 65535), half(word >>> 16));
+    }
+  }
   decoded.forEach((value, index) =>
     assert.ok(Math.abs(value - values[index]) <= Math.max(2 ** -24, Math.abs(values[index]) / 1024))
   );
   assert.equal(decoded[15], 7);
-  assert.equal(words[0], 0xdeadbeef);
-  assert.equal(words[9], 0xdeadbeef);
+  words.forEach((word, index) => { if (!written.has(index)) assert.equal(word, 0xdeadbeef); });
   const before = words.slice();
   assert.throws(() => packSssrReceiver([...values.slice(0, 15), Infinity], words, 1));
   assert.deepEqual(words, before);
