@@ -14,7 +14,9 @@ const nyxRoot = resolve(process.env.NYX_SOURCE_DIR ?? "D:/Nyx-main");
 const probe = compilerProbe();
 if (!probe.usable) throw new Error(`原生构建缺少可用工具链：${probe.reason}`);
 const compiler = probe.compiler;
-const output = join(coreDir, "build", "oengine-asset-cooker.exe");
+const output = process.env.OENGINE_NATIVE_COOKER_OUTPUT
+  ? resolve(process.env.OENGINE_NATIVE_COOKER_OUTPUT)
+  : join(coreDir, "build", "oengine-asset-cooker.exe");
 
 const requiredHashes = new Map([
   ["MiniEngine/Model/MeshletBuilder.cpp", "b749346382b0f9a1574f0c0566a2860bff2acfbc6521df6f153a42653c81e84a"],
