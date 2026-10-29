@@ -373,7 +373,7 @@ struct NativeShadingView {
   width: u32,
   height: u32,
   frame_index: u32,
-  reserved: u32,
+  lighting_mode: u32,
 }
 @group(1) @binding(0) var<storage, read> node: array<u32>;
 ${localLighting.declarations}
@@ -394,13 +394,9 @@ ${vsmFilterNoiseWgsl("lighting_ranges.segments.y")}
 @group(1) @binding(11) var ambient_occlusion: texture_2d<f32>;
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
 fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3f, pixel: vec2u) -> vec3f {
-  ${
-    profile.physicalSun
-      ? `let lighting_mode = native_physical_sun.diagnostic_mode;
-  if (lighting_mode == 1u || lighting_mode >= 4u) {
+  let lighting_mode = shading_view.lighting_mode;
+  if (lighting_mode == 1u || lighting_mode == 4u || lighting_mode == 5u || lighting_mode == 8u) {
     return vec3f(0.0);
-  }`
-      : ""
   }
   let irradiance = sample_native_environment_mip(environment_diffuse, normal, 0u);
   ${gi ? "let gi = scgi_native_irradiance(normal, pixel);" : ""}
@@ -438,34 +434,32 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   ${
     reflections
       ? `let alpha = unpack2x16float(pack2x16float(vec2f(material.roughness * material.roughness, material.coatRoughness * material.coatRoughness)));
-  let selected_base = alpha.x < bitcast<f32>(route.w);
-  let selected_coat = alpha.y < bitcast<f32>(route.w) && material.coatFactor > 0.0;
+  let selected_base = alpha.x < bitcast<f32>(route.w) && lighting_mode != 7u;
+  let selected_coat = alpha.y < bitcast<f32>(route.w) && material.coatFactor > 0.0 && lighting_mode != 6u;
   let base_response = environment_dfg_single_scatter(dfg, material.specularF0) * base_attenuation * base_specular_ao;
   let coat_response_ao = coat_response * coat_specular_ao;
   let coat_radiance_ao = coat_radiance * coat_specular_ao;
   reflection_response = vec4f(select(vec3f(0.0), base_response, selected_base), select(0.0, coat_response_ao, selected_coat));
   reflection_baseline = select(vec3f(0.0), radiance * base_response, selected_base) + select(vec3f(0.0), coat_radiance_ao, selected_coat);
   reflection_flags = 1u | select(0u, 2u, selected_base) | select(0u, 4u, selected_coat);
-  ${
-    profile.physicalSun
-      ? `if (lighting_mode == 2u) {
+  if (lighting_mode == 2u) {
     reflection_response = vec4f(0.0);
     reflection_baseline = vec3f(0.0);
     reflection_flags = 1u;
   }`
       : ""
-  }`
-      : ""
   }
-  ${
-    profile.physicalSun
-      ? `if (lighting_mode == 2u) {
+  if (lighting_mode == 2u) {
     return diffuse * base_attenuation;
   }
   if (lighting_mode == 3u) {
     return specular * base_attenuation + coat_radiance * coat_specular_ao;
-  }`
-      : ""
+  }
+  if (lighting_mode == 6u) {
+    return specular * base_attenuation;
+  }
+  if (lighting_mode == 7u) {
+    return coat_radiance * coat_specular_ao;
   }
   return (diffuse + specular) * base_attenuation + coat_radiance * coat_specular_ao;
 }
@@ -474,15 +468,16 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
     "native_surface_physical_sun(prepare_direct_physical(normalize(native_physical_sun.sun_direction_world), geometry, material), resolved_position, resolved.flags, sun_visibility)";
   const localDirect =
     profile.localLights === false
-      ? "vec3f(0.0)"
+      ? "select(material.emissive, vec3f(0.0), shading_view.lighting_mode == 4u)"
       : "shade_standard_material_direct(material, geometry, vec2f(pixel) + vec2f(0.5), view_depth)";
   const directLighting = localDirect + (profile.physicalSun ? " + " + sunLighting : "");
-  const directEnabled = profile.physicalSun
-    ? "native_physical_sun.diagnostic_mode == 0u || native_physical_sun.diagnostic_mode == 4u"
-    : "true";
+  const directEnabled = "shading_view.lighting_mode == 0u || shading_view.lighting_mode == 4u";
   let materialLighting = `  var direct = vec3f(0.0);
   if (${directEnabled}) {
     direct = ${directLighting};
+  }
+  if (shading_view.lighting_mode == 8u) {
+    direct = material.emissive;
   }
   let color = direct + native_environment(material, mapped_normal, direction, pixel);`;
   if (lateSun) {
@@ -491,6 +486,9 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
     materialLighting = `  if (${directEnabled}) {
     local_color = ${localDirect};
     sun_response = prepare_direct_physical(normalize(native_physical_sun.sun_direction_world), geometry, material);
+  }
+  if (shading_view.lighting_mode == 8u) {
+    local_color = material.emissive;
   }
   environment_color = native_environment(material, mapped_normal, direction, pixel);`;
   }

@@ -82,3 +82,21 @@ test("Physical Sun consumes VSM within Native and retains material normals for B
   assert.equal(descriptor.groups[1].some(entry => entry.binding === 9), true);
   assert.equal(descriptor.groups[1].find(entry => entry.binding === 10).texture.sampleType, "depth");
 });
+
+test("authored and physical lobe diagnostics share the view word and retain no-local-light emission", () => {
+  const graph = new AppearanceGraphBuilder();
+  graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
+  graph.output("emissive", graph.constant([1, 0.5, 0.25]));
+  const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
+  for (const physicalSun of [false, true]) {
+    const descriptor = nativeSurfaceDescriptor(program, [], {
+      compact: true, productGeometry: true, unlit: false, reactive: true,
+      physicalSun, localLights: false, reflections: "sssr-base-coat"
+    });
+    assert.match(descriptor.source, /lighting_mode: u32/);
+    assert.match(descriptor.source, /lighting_mode != 7u/);
+    assert.match(descriptor.source, /lighting_mode != 6u/);
+    assert.match(descriptor.source, /select\(material\.emissive, vec3f\(0\.0\), shading_view\.lighting_mode == 4u\)/);
+    assert.doesNotMatch(descriptor.source, /native_physical_sun\.diagnostic_mode/);
+  }
+});

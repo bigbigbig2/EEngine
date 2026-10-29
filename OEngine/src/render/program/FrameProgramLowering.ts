@@ -865,6 +865,7 @@ function compileSceneGraph(
         generation: 1,
         generationSource: frame.job.prepared.workSet.meshletWorkCandidate!.queue,
         frameIndex: frame.frameIndex,
+        lightingDiagnostic: frame.view.environment.scene.physical_environment.lightingDiagnostic,
         cameraPosition: [
           frame.camera.transform.matrix[12]!,
           frame.camera.transform.matrix[13]!,

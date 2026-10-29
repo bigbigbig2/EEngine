@@ -9,6 +9,9 @@ verifies:
     - OEngine/src/render/program/FrameProgramLowering.ts
     - OEngine/src/render/reflections/SssrRuntime.ts
     - OEngine/src/shaders/native_surface.ts
+    - OEngine/src/shaders/native_local_lighting.ts
+    - OEngine/src/render/surface/SurfaceV4.ts
+    - OEngine/src/render/environment/PhysicalEnvironmentState.ts
     - OEngine/src/shaders/specular_ambient_occlusion.ts
     - OEngine/src/shaders/sssr_composite.ts
     - examples/integrated/dungeon-warkarma-texture-compression/main.ts
@@ -94,7 +97,7 @@ AO 参与 receiver 后，AO 配置/产品发生变化可能使旧 SSSR history �
 
 新增每个 lit surface 的有限 ALU：base/必要时 coat 各一次标量 Specular AO（clamp、dot、pow/exp2；pow 实际 lowering 成本以目标 GPU shader/时间戳测量为准）；无新增 texture sample、纹理/buffer、binding、dispatch、pass、submit、history 或工作集。receiver 仍为原 32B/像素；只改变已有 8-word 内容。
 
-诊断期的额外输出仅限 debug profile/被选 debug mode 的临时资源，正常 shader 不得长期写入额外全分辨率分量图。零新增资源不等于零成本；记录 Native Surface、SSSR trace/temporal/composite 的实际相关阶段成本，区分正常与 debug。
+分项诊断复用既有 16B `NativeShadingView` 的第 4 个 word 传递 lighting mode，选中分量写既有 HDR，而非增加 sidecar 或再跑一次完整 Surface。模式统一覆盖 authored/physical IBL；base-only/coat-only 同步选择 SSSR receiver lobe。direct-only 排除 emissive，单独提供 emissive-only；unlit winner 继续可见，不伪装为 lit 分量。正常 shader 不长期写入额外全分辨率分量图，也不为模式增加 shader variant。零新增资源不等于零成本；记录 Native Surface、SSSR trace/temporal/composite 的实际相关阶段成本，区分正常与 debug。
 
 ## 不采用的路径
 

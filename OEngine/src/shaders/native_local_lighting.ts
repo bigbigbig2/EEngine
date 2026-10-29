@@ -69,7 +69,9 @@ fn shade_standard_material_direct(material: StandardMaterial, geometry: SurfaceG
       native_local_accumulate(local_data.ids[local_data.global_offset + i], geometry, material, &reflected);
     }
   }
-  return reflected.diffuse + reflected.specular + material.emissive;
+  // Direct-only diagnostics exclude emission without subtractive cancellation.
+  let emissive = select(material.emissive, vec3f(0.0), shading_view.lighting_mode == 4u);
+  return reflected.diffuse + reflected.specular + emissive;
 }
 `,
   };

@@ -5,6 +5,9 @@ export const PHYSICAL_LIGHTING_DIAGNOSTICS = Object.freeze({
   "specular-only": 3,
   "direct-only": 4,
   "aerial-only": 5,
+  "base-specular-only": 6,
+  "coat-only": 7,
+  "emissive-only": 8,
 });
 export type PhysicalLightingDiagnostic = keyof typeof PHYSICAL_LIGHTING_DIAGNOSTICS;
 

@@ -194,6 +194,16 @@
           </select></label
         >
         <label>时域重建 <input id="temporal" type="checkbox" /></label>
+        <label>SSSR <input id="ssr" type="checkbox" /></label>
+        <label>光照分量<select id="lighting-contribution">
+          <option value="all">全部光照</option>
+          <option value="diffuse-only">Diffuse IBL</option>
+          <option value="specular-only">Specular IBL</option>
+          <option value="base-specular-only">Base specular IBL</option>
+          <option value="coat-only">Coat IBL</option>
+          <option value="direct-only">Direct + emissive</option>
+          <option value="emissive-only">Emissive</option>
+        </select></label>
         <p id="temporal-note">关闭 · 原生分辨率 / 无抖动</p>
         <div class="buttons">
           <button id="reset-camera">恢复初始相机</button><button id="reset-settings">恢复参数</button>

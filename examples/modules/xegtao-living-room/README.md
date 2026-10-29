@@ -18,7 +18,9 @@ H 隐藏面板；恢复相机和恢复参数是独立操作，不改变对比时
 保持同一几何、实例、纹理资源与 XeGTAO producer/consumer，不重载模型或创建第二个 Renderer。
 白模输出统一 base color、roughness=1、metallic=0、normalTS=(0,0,1)、
 occlusion=1、emissive/specular/clearcoat/translucency=0。
-原材质使用源图输出（不人为增强 AO）；其高光和自发光不会乘屏幕 AO。
+原材质使用源图输出（不人为增强 AO）；间接漫反射与 base/coat 环境镜面消费屏幕 AO，
+直射光与自发光不消费屏幕 AO。面板可分别观察这些分量，并切换 SSSR；
+SSSR 的 receiver response 与被替换的环境 baseline 使用对应同一个 lobe AO 因子。
 经用户确认，仅在派生观察资源中关闭 TvBevel、CandleHolders、RadioGlass、BlackMarble
 四个材质的透射（当前引擎明确不支持）；其余属性、几何和图像 payload 保留。
 原始 GLB 不修改，原始与派生 source hash 均记录在 scene-info 中。

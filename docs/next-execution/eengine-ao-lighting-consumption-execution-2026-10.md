@@ -10,11 +10,16 @@ verifies:
     - OEngine/src/render/program/FrameProgramLowering.ts
     - OEngine/src/render/reflections/SssrRuntime.ts
     - OEngine/src/shaders/native_surface.ts
+    - OEngine/src/shaders/native_local_lighting.ts
+    - OEngine/src/render/surface/SurfaceV4.ts
+    - OEngine/src/render/environment/PhysicalEnvironmentState.ts
     - OEngine/src/shaders/specular_ambient_occlusion.ts
     - OEngine/src/shaders/sssr_composite.ts
     - examples/integrated/dungeon-warkarma-texture-compression/main.ts
     - examples/modules/xegtao-living-room/main.ts
     - OEngine/tests/oracle
+    - validation/labs/ao-lighting
+    - examples/shared/ao-lighting-material-probe.ts
 ---
 
 # AO 光照消费实施计划
@@ -64,3 +69,64 @@ verifies:
 架构复核：无新纹理/buffer/binding/pass/submit/history，receiver 仍 32B；base/coat factor 各消费一次，direct/emissive 不读 screen AO；SCGI confidence blend 不变。material `entry.value_revision` 进入 Native identity，SSSR surface taps 比较完整 identity；virtual-hit 仍按上游 normal/alpha/depth 策略，不把接收端 AO 当作 hit 光源遮蔽。AO 内容键只有成功提交更新；abort 不推进 SSR phase/key，retry 拒绝旧历史后恢复。
 
 单元 B：继续实施真实场景分项诊断、像素与成本检查；此处不提前标记完成。
+
+## 单元 B 实施记录 · 2026-10-29
+
+**状态：生产实现、Dungeon 分项/组合观察与粗成本记录完成；客厅缺失真实资源，单元 B 不关闭。**
+
+- 分项观察沿 `PhysicalEnvironmentState → FrameProgramLowering → SurfaceV4 → NativeShadingView` 传递，复用既有 16B view uniform 的最后一个 word，选择同一 Surface invocation 的既有 HDR 输出。authored/physical IBL 共用该选择，base/coat-only 同步限制 SSSR receiver lobe；没有新全屏产品、资源、pass、submit、history 或模式 program variants。
+- Dungeon 与客厅面板增加 base/coat/emissive 分量；客厅增加 SSSR 开关并更正旧“AO 只影响漫反射”提示。只在显式 `?aoLightingValidation=1` 暴露宿主观察引用；readback、截图与时序采样均由独立 `validation/labs/ao-lighting/scenes.mjs` 驱动，不进正常帧。
+- 原始 Dungeon 无激活的 clearcoat，原材质 coat=0 不能证明 coat consumer 正确。显式 `?aoLightingMaterialProbe=1` 在 immutable publication 前保留完整场景/图/采样，加入默认 0 的动态观察输入；压力态切 roughness=.2、metallic=1、coat=.8、coat roughness=.35、material AO=.6。该态仅补足真实全场景的光泽金属/coat 观察，不冒充原资产属性。成本测量前重载不带该参数的正常场景，因此不把压力图的动态 mix 税计入正常生产数据。
+- 分量求和发现真实实现缺陷：`profile.localLights=false` 原来把带 emissive 的 local-light helper 一并裁剪为零，导致 lit 材质自发光丢失。现在该路径直接保留 emissive；direct-only 与 emissive-only 无减法消去地分离，正常 all 模式的 emissive 只输出一次。原失败保存为 `.local/validation/ao-lighting/scenes/after/failure-missing-emissive.json`，不放宽逐像素 half 精度求和预算。
+- 前序 fixture 失败同样保留：运行期改 `appearance_definition` 不会重发 immutable graph，不能产生真实 coat；已改在 publication 前构建观察图。错拼 `/@fs/` 动态导入路径属于宿主错误，已修复。所有失败不追认为通过。
+- 跨帧逐像素分量求和又暴露输入域问题：固定相机/曝光/材质时，等深度重叠三角形仍可能交换 raster winner。真实 readback 捕获 3 个变色像素，其 depth bits 均不变而 VisibilityKey 改变，例如 pixel 311723 的 `419431514 → 512`，depth 同为 `975405131`；原失败保留为 `failure-coplanar-winner-drift.json`。宿主现读取真实 VisibilityKey/depth/完整 MeshletWork，按 ABI 解码 primitive、instance、geometry、meshlet、material、profile/flags 的完整语义，不把 frame-local queue slot 当身份，不截断/hash。分量求和和 direct/emissive 隔离仅对同一真实 receiver 做原精度检查，显式报告 changed-winner 数；全屏/12 分区原始差分仍包含全部像素，没有删除场景或渲染工作。GPU-completion fence 用于诊断状态切换，不增加 production submit；不能把“等待 submitted frame count”当作完成边界。
+
+### 固定条件与成本采样边界
+
+RTX 2060 SUPER / NVIDIA Turing，driver 610.88，Chrome 156.0.8078.73，非 fallback，1280×720。Dungeon 固定相机 `17.04724855710812,4.370773084056567,-15.335289432684998 → 5.283731592338998,-0.6649391345019048,-10.354894081612958`，固定曝光 5，VSM 开启，Bloom/aerial 关闭，High18、radius=1m、strength=1、power=2.2、denoise=1。像素比较关闭 FSR3/jitter 以固定采样相位；另检 FSR3+AO+SSSR 组合。直接读取实际 HDR，不拿 tone-map 截图替代数值检查；12 个屏幕分区记录均差、RMS、最大差与变暗/变亮数。
+
+成本使用正常原材质，AO 开，SSSR 关/开，FSR3 Native AA 开；每态预热 80 帧，再捕获 48 帧（另 8 帧 capture warmup）。改前以 Vite 验证专用 pre-transform 固定 `3b4c1822` 的 native Surface/local shader 源，不改工作树或加入 production A/B branch；其余宿主/场景/设置一致。`costs.mjs` 按每帧的 scope+occurrence 区分两 lobe 的 classify/intersect/reproject/prefilter/resolve 以及 composite/snapshot，不把不同 dispatch 混成一个 scope 平均值。保留 GPU 温度、core/memory clock 与功耗；未锁频且不是整 Renderer 正式 PERF，不据小差值宣称提速。
+
+Cost Card：A 的 base/coat 各有限 clamp/dot/roughness square/exp2/pow 与 response/baseline 标量乘法；B 增加 uniform 模式判断，正常 all 路径不增加材质样本，不重算 Surface，零新增 bytes/atomics/barriers/dispatch/pipeline/工作集，SSSR receiver 保持 32B/像素。诊断 readback 仅验证时按一张 rgba16float HDR 申请 staging，map 完即销毁；不是生产常驻成本。
+
+补充观察输入的 staging 为 VisibilityKey/depth 各 4B/像素、完整已协商 MeshletWork queue 和 4B pre-exposure；map 后销毁 GPU staging，宿主保留 CPU snapshot 供跨捕获身份比较。它们只在显式验证捕获时创建，正常生产帧不分配、不读回；成本采样先重载页面，全部捕获插桩不存在。
+
+### Dungeon 与生产回归实际结果
+
+最终 `dungeon-common-winner.log` / `after/dungeon.json` 通过，HTTP/page/GPU 错误聚合为空且正常 dispose。AO-off/on 分量求和分别检查 2,600,904 / 2,600,907 个同 receiver lit RGB 分量；最大 absolute half 求和差均 `0.00408935546875`（高亮 emissive 像素），按原 `max(2^-20, abs(H)*.0025)` 逐分量预算通过。off 跨分量有 1 个 changed-winner，on 为 0；repeat 原始差异也准确落在一个 depth 不变的 winner 交换像素，而非同表面数值漂移。没有为了该结果放宽 half 容差或删除任何场景像素。
+
+原材质平均 working/pre-exposed HDR（每 RGB 分量）约：all `.180748184 → .179968536`，diffuse `.046180039 → .045584070`，base specular `.009030843 → .008847216`；direct `.123390136`、emissive `.002145990` 均逐像素完全不变，本轮 AO 对照的这两项 changed-winner 也均为 0。原始全画面最大差：all `.68359375`、diffuse `.16546631`、base `.56835938`，不是“最终没接 AO”。原始 coat=0；完整场景压力态 base/coat 最大 AO 差分别 `.34277344 / .60546875`。SSSR 最终 HDR 原始最大差 `.626953125`，并捕获 FSR3 Native AA+AO+SSSR 最终画布和 temporal evidence；不拿 pre-SSSR Surface H 冒充 corrected HDR。
+
+- 新鲜 engine `build:test`、engine typecheck、两个示例 typecheck、5 项 `native-surface-lighting` contract 通过。
+- `native-surface-production` 在最终生产 shader 上通过，原 publication/coverage/resize/abort/retry/device recovery 等语义保留。
+- 增补后的 `sssr-production` 通过：独立 GPU fixture 的 1738 个 lit pixel 满足真实分量求和（max `.0004711151123046875`），base/coat-only 只发布对应 receiver bit，保留与 all 模式逐位相同的 AO response；diffuse/direct/emissive 不发布镜面 lobe。此前 A 的 scalar、AO min、neutral、history abort/retry、反射 replacement 与 lifecycle 检查继续通过。结果 `sssr-unit-b-diagnostics.json`；其余原始回归 `native-surface-unit-b-emission.json`。
+- `build:dungeon` 初次失败发现另一个旧清单断引用：`assets/cooked` 指向不存在的 directory/receipt hash。按同一纹理输入目录内唯一现存发布恢复根引用，未重编码/删图；完整 `scenePackageFiles` 校验 25 products、828 files、15,046,318 bytes 后重跑 build 成功（12.93s）。本机原有 playground 清单修改保留，完整校验 25 products、829 files、15,352,306 bytes；未混入 A 的提交。该资源修复提交 `72c86e03`。
+- architecture review：单一生产 owner、原 32B receiver、原 all 分支数学与 scene publication 事务保留；新增诊断不进入 IBL cache key、不按模式分配 shader variants。唯一额外正常行为修复是无 local provider 时不再丢 emissive，不是 AO 对直接光/自发光的调制。
+
+以下为本轮最终捕获的粗成本（ms，48 帧；改前/改后均原材质、AO on），完整原始值见 `scenes/cost-summary.json` 及对应 raw capture。保留所有长尾，没有剔除异常帧：
+
+| GPU stage | Before P50 | Before P95 | After P50 | After P95 |
+| --- | ---: | ---: | ---: | ---: |
+| Native Surface，SSSR off | 2.077248 | 2.132096 | 1.855520 | 5.708608 |
+| Native Surface，SSSR on | 1.919520 | 2.241376 | 1.973472 | 5.917984 |
+| SSSR depth/noise/args | .096704 | .107680 | .098272 | .826784 |
+| base classify | .155648 | .160544 | .155680 | .159040 |
+| base intersect | .043584 | .047104 | .043968 | .047104 |
+| base reproject | .050976 | .059392 | .051488 | .054944 |
+| base prefilter | .033312 | .035840 | .033440 | .035136 |
+| base resolve | .030208 | .030944 | .030720 | .502688 |
+| coat classify | .155296 | .157696 | .155936 | .158016 |
+| coat intersect | .023584 | .024896 | .024032 | .024704 |
+| coat reproject | .023136 | .027072 | .023520 | .024576 |
+| coat prefilter | .024000 | .028864 | .024480 | .025600 |
+| coat resolve | .024032 | .030816 | .024576 | .030720 |
+| composite | .119872 | .125408 | .119712 | .795680 |
+| snapshot | .113312 | .114944 | .114176 | .776768 |
+
+Before 温度 59–62°C / core 1470–1935MHz，After 67–68°C / core 1920MHz（memory 均 7000MHz）。After 多个无算法改动的阶段也出现长尾；这是未隔离的桌面 WDDM/调度/热状态观察，不能仅靠这些数字断定根因或把较低 P50 宣称提速，亦不能把高 P95 隐藏。该轮包含正常 no-local emissive 修复及模式分支，不能将全部差额归给 Lagarde kernel。正式同条件性能资格仍未完成，不以粗采样宣称已取得；本模块功能允许有界必要 ADD。
+
+### 客厅资源阻塞
+
+实际启动报 `assets/cooked/scene.materials.json` HTTP 404，目录不存在；预期源 `examples/assets/living_room_2_extended.glb` 也不存在，故不是 shader/cook 参数错误，也不能仅重启 Vite 修好。源 SHA256 必须为 `ca63016604a24a317ed452c7194bbcc3fb7f7c3af2f233a933ba9027aa7e758e`，派生 hash 与四个透射材质适配继续以既有 scene-info/cook 脚本为准。不下载名称相似模型、不缩小或替换客厅，不以 Dungeon 和 oracle 代替本条验收。原失败 `.local/validation/ao-lighting/scenes/after/report-living-room.json` 保留。待提供原 GLB 或完整 cooked 闭包后，运行既有 `cook:ao-room`（若提供源），再串行执行客厅 after/before 场景及 build，核对分量、材质/屏幕 AO、SSSR/FSR3 和成本后才能关闭 B。
+
+`build:ao-room` 同样明确失败在缺失清单，TS/模块变换已通过，不能将其登记成 build 成功。搜索 D 盘与用户目录未找到原文件；发现的 `D:/data/opensourceModel/室内场景/modern_living_room.glb` hash 为 `692586d9695b6a88098ccbeffe2cf2d7a6a2a5fc30014d7121c6ce6465bbc79e`，不是该源，因此未替换。尚欠的是客厅真实资源及其完整验收，不再自动启动其它模块。

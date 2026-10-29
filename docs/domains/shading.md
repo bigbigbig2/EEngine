@@ -9,6 +9,8 @@ verifies:
     - OEngine/src/gpu/GpuNativeMaterialScene.ts
     - OEngine/src/shaders/native_material.ts
     - OEngine/src/shaders/native_surface.ts
+    - OEngine/src/shaders/native_local_lighting.ts
+    - OEngine/src/render/environment/PhysicalEnvironmentState.ts
     - OEngine/src/render/gi
     - OEngine/src/render/FrameInstanceTransforms.ts
     - OEngine/src/shaders/scgi_anchor.ts
@@ -57,6 +59,8 @@ verifies:
 [LocalLightWorkGenerator](../../OEngine/src/render/lighting/LocalLightWorkGenerator.ts) 借用 Scene-owned LightDatabase staged-or-active publication 和最终 raw winner/depth，产生 128B parameters/header、8B cluster ranges 与 typed complete/compact IDs。零 local lights 使用 NONE；非零生产默认 SPARSE，预算溢出以完整 DIRECT 同数学求值，自动非零 DIRECT 阈值仍禁用。Renderer 拥有 device-local async pipelines 与 fenced frame allocations，Surface 只读 finalized 产品；cache 图逐帧绑定参数/资源/command，不捕获旧 Scene，Lighting 不再要求 HZB。Sun、VSM、IBL、AO 保持独立 provider。
 
 当前 native IBL 使用共享 `native_environment_brdf.ts`：physical/authored 的 DFG 均为 Fc/total visibility，消费系数 `mix(Fc,Total,F0)`；texel-centred NoV/roughness 做 clamp-to-edge 双线性。Clearcoat 以 Schlick NoV Fresnel 衰减 base lobes 并添加 coat，仍为既有 single-scatter profile。2026-10-29：环境 diffuse 保持 `min(screenAO, materialAO)` 与 multi-bounce；base/coat 镜面按各自 normal、NoV、roughness 计算 Lagarde scalar AO（helper 将 perceptual roughness 平方为 alpha），同因子进入 IBL 和 SSSR response/baseline。AO 内容键变更拒绝反射历史，成功提交后才推进 committed key。无新 receiver ABI、pass、资源或 history；direct/emissive/sky 不乘 screen AO，SCGI confidence blend 保持。Scalar AO 不是完整场景 sky visibility/GI。PhysicalEnvironment 分项诊断不改变 IBL cache identity。
+
+分项观察共用既有 16B NativeShadingView 的第 4 个 word，authored/physical 环境均支持 diffuse、combined/base/coat specular、direct 与 emissive；没有 sidecar、额外 Surface invocation 或按模式编译新 program。SSSR receiver 随选择的 base/coat 分量发布，diffuse/direct/emissive 模式不发布有效镜面 response。direct-only 不包含 emissive；无 local-light provider 的正式 lit 路径仍输出材质自发光，不随 local-light 工作裁剪一并丢弃。unlit 表面保持既有显示行为，不属于 lit 分量求和域。实际场景验证覆盖与缺失资源见 AO 执行计划，不据此宣称两个场景均已验收。
 
 2026-10-11 P3：`native_environment_sample.ts` 的 diffuse/specular/coat radiance保持四点f32权重和原roughness整数mip blend，利用neighbor∈[-1,N]的范围删除通用oct wrap的division/modulo，seam/corner/NPOT不变。DFG使用两个IBL owner稳定linear/clamp sampler，Native group1 binding7为float、binding15为filtering sampler；FrameProgram逐帧绑定当前authored或physical owner。环境GGX128/diffuse256、texture尺寸/mips/格式/预算与publication commit/abort/fence不变，无新增GPU pass/texture/history。radiance硬件bilinear候选因HDR精度失败已拒绝，成本与缺项只读[性能执行§5](../next-execution/eengine-v4-performance-optimization-execution-2026-10.md#5-p3ibl完整publication优化)。
 

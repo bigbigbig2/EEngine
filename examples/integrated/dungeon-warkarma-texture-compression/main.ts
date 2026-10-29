@@ -1193,6 +1193,9 @@ function applyLightingDiagnostic(): void {
   renderer?.invalidateTemporalHistory();
   resetFrameSamples();
 }
+if (query.get("aoLightingValidation") === "1") {
+  Object.assign(window, { __aoLightingValidation: { renderer: () => renderer, scene } });
+}
 element("lighting-contribution").addEventListener("change", applyLightingDiagnostic);
 element("aerial-perspective").addEventListener("change", applyLightingDiagnostic);
 element("read-exposure").addEventListener("click", async () => {

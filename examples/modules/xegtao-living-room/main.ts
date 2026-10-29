@@ -5,13 +5,15 @@ import {
   Scene,
   RenderDebugView,
   ShadeImage,
-  ShadeTexture
+  ShadeTexture,
+  type PhysicalLightingDiagnostic
 } from "../../../OEngine/src/index.ts";
 import { Sampler2D } from "../../../OEngine/src/texture/Sampler2D.ts";
 import { getRenderDebugViewStatus } from "../../../OEngine/src/debug/RenderDebugView.ts";
 import { loadCookedScene } from "../../lib/cooked-scene";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { configureLabMaterials } from "./materials";
+import { configureAoLightingMaterialProbe } from "../../shared/ao-lighting-material-probe";
 
 interface SceneInfo {
   sourceSha256: string;
@@ -128,6 +130,8 @@ function applySettings(): void {
       ? RenderDebugView.None
       : (selectedView as RenderDebugView);
   renderer.setFixedExposure(Number(input("exposure").value));
+  renderer.setScreenSpaceReflectionsSettings({ enabled: input("ssr").checked });
+  scene.physical_environment.setLightingDiagnostic(select("lighting-contribution").value as PhysicalLightingDiagnostic, false);
   renderer.invalidateTemporalHistory();
   input("temporal").disabled = !normalColor;
   element("temporal-note").textContent = !normalColor
@@ -139,7 +143,7 @@ function applySettings(): void {
     selectedView === "clay"
       ? "浅灰白模 + 均匀中性环境光；无贴图纹理、高光或自发光干扰。"
       : selectedView === "material"
-        ? "原材质观察：4 个不支持的透射材质已关闭透射。AO 仅影响间接漫反射。"
+        ? "原材质观察：4 个透射材质已关闭透射。AO 影响间接漫反射及 base/coat 镜面，不乘直射光或自发光。"
         : getRenderDebugViewStatus(renderer.render_debug_view).reason;
   element("radius-value").textContent = `${Number(input("radius").value).toFixed(2)} m`;
   settingsFrame = renderer.frame_count;
@@ -168,6 +172,8 @@ function report() {
       far: camera.far
     },
     ao: renderer?.ambientOcclusionSettings ?? null,
+    reflections: renderer?.screenSpaceReflectionsSettings ?? null,
+    lighting: scene.physical_environment.lightingDiagnostic,
     fixedExposure: Number(input("exposure").value),
     viewport: { width: canvas.width, height: canvas.height, devicePixelRatio },
     resolution: initialized && !disposed ? (renderer?.resolutionEvidence() ?? null) : null,
@@ -275,6 +281,8 @@ async function start(): Promise<void> {
   const imageTextureKernels = await exampleImageKernels();
   if (disposed) return;
   renderer = new Renderer({
+    devtoolsBudget: new URLSearchParams(location.search).get("devtools") === "1"
+      ? (await import("../../shared/devtools-host")).DEMO_CAPTURE_BUDGET : undefined,
     imageTextureKernels,
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: false,
@@ -318,6 +326,9 @@ async function start(): Promise<void> {
     (materials) => {
       setClay = configureLabMaterials(materials);
       setClay(select("view").value !== "material");
+      if (new URLSearchParams(location.search).get("aoLightingMaterialProbe") === "1") {
+        configureAoLightingMaterialProbe(materials);
+      }
     }
   );
   cooked = await loading;
@@ -356,6 +367,8 @@ for (const id of [
   "quality",
   "denoise",
   "temporal",
+  "ssr",
+  "lighting-contribution",
   "scale",
   "strength",
   "power",
@@ -463,4 +476,7 @@ const metricsTimer = window.setInterval(() => {
   element<HTMLButtonElement>("capture").disabled = !ready;
 }, 1000);
 Object.assign(window, { __aoRoom: { report, dispose: release } });
+if (new URLSearchParams(location.search).get("aoLightingValidation") === "1") {
+  Object.assign(window, { __aoLightingValidation: { renderer: () => renderer, scene } });
+}
 void start().catch(fail);

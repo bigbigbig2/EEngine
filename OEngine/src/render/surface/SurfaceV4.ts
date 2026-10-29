@@ -1,4 +1,5 @@
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
+import { PHYSICAL_LIGHTING_DIAGNOSTICS, type PhysicalLightingDiagnostic } from "../environment/PhysicalEnvironmentState.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { encodeScgiNativeWindow, type ScgiNativeWindowInput } from "../gi/ScgiNativeWindow.js";
 import { scgiLightingGatherWgsl } from "../../shaders/scgi_lighting_gather.js";
@@ -58,6 +59,8 @@ export interface NativeSurfaceFrame {
   /** Production queue generation is GPU-authored; no CPU control readback. */
   readonly generationSource?: GPUBuffer;
   readonly frameIndex: number;
+  /** Selected lobe only; reuses the existing view uniform, not a sidecar. */
+  readonly lightingDiagnostic?: PhysicalLightingDiagnostic;
   readonly cameraPosition: readonly [number, number, number];
   /** GPU radiometry product; COPY_SRC enables a 4-byte GPU copy into frame uniforms. */
   readonly preExposure: GPUBuffer;
@@ -507,7 +510,12 @@ export class SurfaceV4 {
       this.device.queue.writeBuffer(
         state.shadingView,
         0,
-        new Uint32Array([frame.width, frame.height, frame.frameIndex, 0]),
+        new Uint32Array([
+          frame.width,
+          frame.height,
+          frame.frameIndex,
+          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.lightingDiagnostic ?? "all"],
+        ]),
       );
       if (state.binBindings !== null) {
         state.bins.updateGeneration(state.binBindings, frame.generation);

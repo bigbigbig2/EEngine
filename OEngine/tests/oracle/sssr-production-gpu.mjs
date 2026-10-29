@@ -830,6 +830,48 @@ export async function runSssrProductionGpuOracle() {
     const directAoOff = await read("H");
     check(directAoOn.every((v, i) => v === directAoOff[i]), "screen AO cannot change physical direct-only HDR");
     results.push({ name: "physical-direct-only-AO-exact-isolation", pixels: 65 * 49 });
+    renderer.fsr3_enabled = false;
+    renderer.temporal_jitter_enabled = false;
+    renderer.setAmbientOcclusionSettings({ enabled: true });
+    physicalScene.physical_environment.setLightingDiagnostic("all", false);
+    await tick();
+    const allLobes = await read("H"), allLobeRecords = await receiver();
+    const separated = [];
+    for (const mode of ["diffuse-only", "base-specular-only", "coat-only", "direct-only", "emissive-only"]) {
+      physicalScene.physical_environment.setLightingDiagnostic(mode, false);
+      await tick();
+      separated.push(await read("H"));
+      const selected = await receiver();
+      let active = 0;
+      for (let p = 0; p < 65 * 49; p++) {
+        const at = p * 16, flags = selected[at + 15];
+        const mask = mode === "base-specular-only" ? 2 : mode === "coat-only" ? 4 : 0;
+        check((flags & 6) === (allLobeRecords[at + 15] & mask), `${mode} selects exactly its receiver lobe`);
+        if ((flags & mask) !== 0) {
+          active++;
+          const start = mode === "coat-only" ? 11 : 8;
+          const end = mode === "coat-only" ? 12 : 11;
+          for (let c = start; c < end; c++) {
+            check(selected[at + c] === allLobeRecords[at + c], `${mode} preserves actual AO response`);
+          }
+        }
+      }
+      if (mode === "base-specular-only" || mode === "coat-only") check(active > 0, `${mode} actual receivers`);
+    }
+    let maximumLobeSumError = 0, lobePixels = 0;
+    for (let p = 0; p < 65 * 49; p++) {
+      if ((allLobeRecords[p * 16 + 15] & 6) === 0) continue;
+      lobePixels++;
+      for (let c = 0; c < 3; c++) {
+        const at = p * 4 + c;
+        const sum = separated.reduce((value, lobe) => value + lobe[at], 0);
+        const error = Math.abs(allLobes[at] - sum);
+        check(error <= Math.max(2 ** -20, Math.abs(allLobes[at]) * 0.0025), `actual diagnostic HDR lobe sum ${p}/${c}`);
+        maximumLobeSumError = Math.max(maximumLobeSumError, error);
+      }
+    }
+    check(lobePixels > 0, "actual lit diagnostic domain");
+    results.push({ name: "physical-diagnostic-lobe-sum-and-selected-AO-receivers", lobePixels, maximumLobeSumError });
     check(
       renderer._lastFrameGraph.program.stages.includes("physical-sky") &&
         renderer._lastFrameGraph.program.stages.includes("aerial"),

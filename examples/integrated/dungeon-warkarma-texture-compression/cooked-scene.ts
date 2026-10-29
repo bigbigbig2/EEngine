@@ -214,6 +214,10 @@ export async function loadCookedScene(
 
     initialization.textureProductsReadyAtMs = performance.now();
     signal.throwIfAborted();
+    if (new URLSearchParams(location.search).get("aoLightingMaterialProbe") === "1") {
+      const { configureAoLightingMaterialProbe } = await import("../../shared/ao-lighting-material-probe");
+      configureAoLightingMaterialProbe(materials);
+    }
     initialization.materialPreparationStartedAtMs = performance.now();
     const prepared = await renderer.prepareVirtualGeometryMaterials(
       materials,
