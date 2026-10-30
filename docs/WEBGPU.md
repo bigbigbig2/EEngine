@@ -5,15 +5,15 @@ verifies:
   - docs/specs
   - docs/porting
 ---
-# OEngine WebGPU 2026 能力合同
+# EEngine WebGPU 2026 能力合同
 
 状态：目标平台规范。审查快照：2026-09-13。
 
-本页定义 OEngine 对 WebGPU/WGSL 的唯一能力口径。API 与 Shader 语义以 [GPUWeb WebGPU Editor's Draft](https://gpuweb.github.io/gpuweb/) 和 [WGSL Editor's Draft](https://gpuweb.github.io/gpuweb/wgsl/) 为准；[MDN `GPUSupportedFeatures`](https://developer.mozilla.org/en-US/docs/Web/API/GPUSupportedFeatures)、[MDN texture format tiers](https://developer.mozilla.org/en-US/docs/Web/API/GPUDevice/createTexture) 与 [MDN transient attachment](https://developer.mozilla.org/en-US/docs/Web/API/GPUTexture/usage) 只用于浏览器暴露方式和兼容性核对。GPUWeb proposal 索引中的 merged 只表示已经合入规范，不能替代规范正文或目标浏览器实测。
+本页定义 EEngine 对 WebGPU/WGSL 的唯一能力口径。API 与 Shader 语义以 [GPUWeb WebGPU Editor's Draft](https://gpuweb.github.io/gpuweb/) 和 [WGSL Editor's Draft](https://gpuweb.github.io/gpuweb/wgsl/) 为准；[MDN `GPUSupportedFeatures`](https://developer.mozilla.org/en-US/docs/Web/API/GPUSupportedFeatures)、[MDN texture format tiers](https://developer.mozilla.org/en-US/docs/Web/API/GPUDevice/createTexture) 与 [MDN transient attachment](https://developer.mozilla.org/en-US/docs/Web/API/GPUTexture/usage) 只用于浏览器暴露方式和兼容性核对。GPUWeb proposal 索引中的 merged 只表示已经合入规范，不能替代规范正文或目标浏览器实测。
 
 ## 产品能力线
 
-OEngine 的主要产品能力线是 **WebGPU 2026 Desktop**，替代过去含义不清的“WebGPU baseline”或“High-2026”：
+EEngine 的主要产品能力线是 **WebGPU 2026 Desktop**，替代过去含义不清的“WebGPU baseline”或“High-2026”：
 
 - 请求并验证 core adapter；`adapter.features` 必须包含 `core-features-and-limits`，不把 compatibility mode 当作目标性能平台。
 - 以一条 Renderer、同一 FrameProducts、同一 GPU queue/asset ABI 承载能力 specialization；不存在 Core/Portable 两套主管线。
@@ -27,7 +27,7 @@ OEngine 的主要产品能力线是 **WebGPU 2026 Desktop**，替代过去含义
 
 下表是能力策略，不表示当前代码已全部落地。当前实现以源码中的能力协商与实际验证记录为准；项目治理状态命令已退休。
 
-| 能力 | WebGPU 2026 Desktop 策略 | OEngine 用途 | 无能力时的合同 |
+| 能力 | WebGPU 2026 Desktop 策略 | EEngine 用途 | 无能力时的合同 |
 | --- | --- | --- | --- |
 | `core-features-and-limits` | 必需 | core WebGPU limits/validation 和现代图形 API 能力线 | 初始化失败；不降为 compatibility profile |
 | `indirect-first-instance` | 主路径需要时必需 | GPU work slot/range 到 indirect draw 的稳定映射 | 使用不依赖非零 `firstInstance` 的等价 mapping |
@@ -61,7 +61,7 @@ maxSamplersPerShaderStage >= 8
 maxBindGroups >= 4
 ```
 
-Host 只请求实际管线所需且 adapter 已支持的 limit；不能无条件请求 adapter 最大值。缺少任一下限时返回 `Unsupported OEngine GPU Performance Baseline`，不得创建 portable/no-subgroup classifier、旧 28-class backend 或 CPU visible-material dispatch fallback。`subgroup-size-control` 仍不是该管线的要求；classifier 必须覆盖 `adapter.info` 报告的实际 `subgroupMinSize..subgroupMaxSize`，该范围不是 `requiredLimits` 成员。
+Host 只请求实际管线所需且 adapter 已支持的 limit；不能无条件请求 adapter 最大值。缺少任一下限时返回 `Unsupported EEngine GPU Performance Baseline`，不得创建 portable/no-subgroup classifier、旧 28-class backend 或 CPU visible-material dispatch fallback。`subgroup-size-control` 仍不是该管线的要求；classifier 必须覆盖 `adapter.info` 报告的实际 `subgroupMinSize..subgroupMaxSize`，该范围不是 `requiredLimits` 成员。
 
 ## 2026 Core API 能力
 
@@ -95,7 +95,7 @@ Immediate Data 与 Transient Attachments 已进入 2026 WebGPU/WGSL 规范，但
 
 ## 不进入能力基线
 
-截至本快照，multi-draw-indirect、mesh/task shader、buffer device address、通用 bindless/resource table、64 位通用原子以及 draft 的 sized binding arrays、subgroup matrix、view instancing 不是 OEngine WebGPU 2026 Desktop 的生产依赖。只有它们进入规范、目标浏览器稳定暴露、类型/CTS/运行验证齐全且新 ADR 证明必要时，才可改变本页。
+截至本快照，multi-draw-indirect、mesh/task shader、buffer device address、通用 bindless/resource table、64 位通用原子以及 draft 的 sized binding arrays、subgroup matrix、view instancing 不是 EEngine WebGPU 2026 Desktop 的生产依赖。只有它们进入规范、目标浏览器稳定暴露、类型/CTS/运行验证齐全且新 ADR 证明必要时，才可改变本页。
 
 ## Capability record
 

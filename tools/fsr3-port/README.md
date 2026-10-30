@@ -31,7 +31,7 @@ node tools/fsr3-port/validate.mjs
 FSR2/frame-generation files, an altered commit, or a premature port status.
 
 This directory contains the immutable source acquisition and mapping. The
-selected WGSL Upscaler stages live in `OEngine/src/render/passes/fsr3/` and
+selected WGSL Upscaler stages live in `engine/src/render/passes/fsr3/` and
 are connected to the sole Renderer FrameGraph path. This source manifest
 tracks the vendor copy only; GPU behavior and visual acceptance remain deferred
 to the final Next Renderer integration.

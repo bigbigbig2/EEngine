@@ -4,13 +4,13 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { publishScenePackage } from "../../../OEngine/tools/extreme-web-asset/scene-package.mjs";
+import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const source = resolve(root, "examples/assets/living_room_2_extended.glb");
 const scratch = resolve(root, ".local/models/xegtao-living-room-cooked");
 const assets = fileURLToPath(new URL("./assets/", import.meta.url));
-const require = createRequire(new URL("../../../OEngine/package.json", import.meta.url));
+const require = createRequire(new URL("../../../engine/package.json", import.meta.url));
 const { mat4, vec3 } = require("gl-matrix");
 
 function run(script, args) {
@@ -118,7 +118,7 @@ header.writeUInt32LE(paddedJson.length, 12);
 header.writeUInt32LE(0x4e4f534a, 16);
 const derivedSource = resolve(scratch, "living-room-ao-observation.glb");
 await writeFile(derivedSource, Buffer.concat([header, paddedJson, binChunk]));
-await run("OEngine/tools/cook-offline-scene.mjs", [
+await run("engine/tools/cook-offline-scene.mjs", [
   derivedSource,
   scratch,
   "4",

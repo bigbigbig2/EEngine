@@ -1,0 +1,485 @@
+import { mat4 } from "gl-matrix";
+import { INSTANCE_CASTS_SHADOW, INSTANCE_RECEIVES_SHADOW } from "../core/InstanceShadowSemantics.js";
+import { GPU_SHADING_BIN_COUNT } from "./GpuShadingProgramAbi.js";
+
+export const GPU_INSTANCE_ABI_VERSION = 9;
+export const GPU_INSTANCE_STATIC_RECORD_STRIDE = 64;
+export const GPU_INSTANCE_DYNAMIC_RECORD_STRIDE = 112;
+export const GPU_INSTANCE_RECORD_STRIDE =
+  GPU_INSTANCE_STATIC_RECORD_STRIDE + GPU_INSTANCE_DYNAMIC_RECORD_STRIDE;
+export const GPU_INSTANCE_FALLBACK_RECORD_INDEX = 0;
+/** GpuScene owns this immutable lineage beside physical instance records. */
+export const GPU_INSTANCE_IDENTITY_STRIDE = 16;
+export const GPU_INSTANCE_MOTION_RELATIVE_DETERMINANT_EPSILON = 1e-8;
+/** ADR-0013 compile-time ShadingBinId copied unchanged into MeshletWork. */
+export const GPU_INSTANCE_SHADING_BIN_SHIFT = 8;
+export const GPU_INSTANCE_SHADING_BIN_MASK = (GPU_SHADING_BIN_COUNT - 1) << GPU_INSTANCE_SHADING_BIN_SHIFT;
+
+export const GPU_INSTANCE_FLAGS = Object.freeze({
+  Active: 1 << 0,
+  CastsShadow: INSTANCE_CASTS_SHADOW,
+  ReceivesShadow: INSTANCE_RECEIVES_SHADOW,
+  AlphaTested: 1 << 3,
+  DoubleSided: 1 << 4,
+  /** Velocity must output zero because current-to-previous motion is not invertible. */
+  MotionInvalid: 1 << 5,
+  /** BLEND material routed to a bounded transparent SecondaryRasterWork queue. */
+  Transparent: 1 << 6,
+  /** geometry_record_index addresses GeometryProductAssetReferenceV1, not GpuGeometryRecord. */
+  VirtualGeometry: 1 << 7
+} as const);
+
+/** Bits replaced by an InstanceMaterialPatch; every other instance bit persists. */
+export const GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK =
+  GPU_INSTANCE_FLAGS.AlphaTested |
+  GPU_INSTANCE_FLAGS.DoubleSided |
+  GPU_INSTANCE_FLAGS.Transparent |
+  GPU_INSTANCE_SHADING_BIN_MASK;
+
+/** Bits replaced by an InstanceVisibilityPatch; material routing remains intact. */
+export const GPU_INSTANCE_VISIBILITY_FLAGS_MASK =
+  GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.ReceivesShadow;
+
+export const GPU_INSTANCE_RECORD_OFFSETS = Object.freeze({
+  geometry_record_index: 0,
+  material_handle: 4,
+  flags: 8,
+  debug_id: 12,
+  bounds_sphere: 16,
+  bounds_min: 32,
+  /** Reserved bounds_min.w lane, published as the expected geometry/Product generation. */
+  geometry_generation: 44,
+  bounds_max: 48,
+  current_affine: 64,
+  previous_from_current_affine: 112,
+  dynamic_revision: 160,
+  motion_flags: 164,
+  /** Explicit ProductTableSlot for virtual-geometry instance identity. */
+  product_table_slot: 168,
+  instance_set_generation: 172
+} as const);
+
+export const GPU_INSTANCE_RECORD_SCHEMA = Object.freeze({
+  abiVersion: GPU_INSTANCE_ABI_VERSION,
+  stride: GPU_INSTANCE_RECORD_STRIDE,
+  staticStride: GPU_INSTANCE_STATIC_RECORD_STRIDE,
+  dynamicStride: GPU_INSTANCE_DYNAMIC_RECORD_STRIDE,
+  offsets: GPU_INSTANCE_RECORD_OFFSETS
+} as const);
+
+export interface GpuInstanceRecordCpu {
+  readonly geometryRecordIndex: number;
+  readonly geometryGeneration: number;
+  /** ProductTableSlot for a virtual-geometry asset reference; zero for ordinary geometry. */
+  readonly productTableSlot?: number;
+  /** Generation of the GpuScene set owning this physical instance slot. */
+  readonly instanceSetGeneration?: number;
+  readonly materialHandle: number;
+  readonly flags: number;
+  readonly debugId: number;
+  /** All three bounds fields are object-space, before currentObjectToWorld. */
+  readonly boundsSphere: ArrayLike<number>;
+  readonly boundsMin: ArrayLike<number>;
+  readonly boundsMax: ArrayLike<number>;
+  readonly currentObjectToWorld: ArrayLike<number>;
+  /** Previous-frame object-to-world; the packer converts it to previous_from_current. */
+  readonly previousObjectToWorld: ArrayLike<number>;
+  /** Revision of the current Product/skin/morph deformation output. */
+  readonly dynamicRevision?: number;
+  /** Whether a previous deformation sample is available for motion vectors. */
+  readonly deformationMotionValid?: boolean;
+}
+
+export interface GpuInstanceMotionScratch {
+  readonly current: Float32Array;
+  readonly previous: Float32Array;
+  readonly inverseCurrent: Float32Array;
+  readonly previousFromCurrent: Float32Array;
+}
+
+export const GPU_INSTANCE_RECORD_WGSL = /* wgsl */ `
+struct EEngineInstanceRecord {
+  geometry_record_index: u32,
+  material_handle: u32,
+  flags: u32,
+  debug_id: u32,
+  bounds_sphere: vec4f,
+  bounds_min: vec4f,
+  bounds_max: vec4f,
+  current_affine_0: vec4f,
+  current_affine_1: vec4f,
+  current_affine_2: vec4f,
+  previous_from_current_affine_0: vec4f,
+  previous_from_current_affine_1: vec4f,
+  previous_from_current_affine_2: vec4f,
+  dynamic_revision: u32,
+  motion_flags: u32,
+  product_table_slot: u32,
+  instance_set_generation: u32,
+}
+
+fn eengine_instance_current_object_to_world(instance: EEngineInstanceRecord) -> mat4x4f {
+  return mat4x4f(
+    vec4f(instance.current_affine_0.xyz, 0.0),
+    vec4f(instance.current_affine_1.xyz, 0.0),
+    vec4f(instance.current_affine_2.xyz, 0.0),
+    vec4f(instance.current_affine_0.w, instance.current_affine_1.w, instance.current_affine_2.w, 1.0)
+  );
+}
+
+fn eengine_instance_previous_from_current(instance: EEngineInstanceRecord) -> mat4x4f {
+  return mat4x4f(
+    vec4f(instance.previous_from_current_affine_0.xyz, 0.0),
+    vec4f(instance.previous_from_current_affine_1.xyz, 0.0),
+    vec4f(instance.previous_from_current_affine_2.xyz, 0.0),
+    vec4f(
+      instance.previous_from_current_affine_0.w,
+      instance.previous_from_current_affine_1.w,
+      instance.previous_from_current_affine_2.w,
+      1.0
+    )
+  );
+}
+
+fn eengine_instance_active(instance: EEngineInstanceRecord) -> bool {
+  return (instance.flags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u;
+}
+
+fn eengine_instance_motion_valid(instance: EEngineInstanceRecord) -> bool {
+  return (instance.motion_flags & ${GPU_INSTANCE_FLAGS.MotionInvalid}u) == 0u;
+}
+
+fn eengine_instance_virtual_geometry(instance: EEngineInstanceRecord) -> bool {
+  return (instance.flags & ${GPU_INSTANCE_FLAGS.VirtualGeometry}u) != 0u;
+}
+
+fn eengine_instance_geometry_generation(instance: EEngineInstanceRecord) -> u32 {
+  return bitcast<u32>(instance.bounds_min.w);
+}
+
+fn eengine_instance_product_table_slot(instance: EEngineInstanceRecord) -> u32 {
+  return instance.product_table_slot;
+}
+
+fn eengine_instance_shading_bin_id(flags: u32) -> u32 {
+  return (flags >> ${GPU_INSTANCE_SHADING_BIN_SHIFT}u) &
+    ${GPU_INSTANCE_SHADING_BIN_MASK >>> GPU_INSTANCE_SHADING_BIN_SHIFT}u;
+}
+`;
+
+export function encodeInstanceShadingBinId(flags: number, binId: number): number {
+  if (!Number.isInteger(flags) || flags < 0 || flags > 0xffffffff) {
+    throw new RangeError("Instance flags must be a u32");
+  }
+  if (!Number.isInteger(binId) || binId < 0 || binId >= GPU_SHADING_BIN_COUNT) {
+    throw new RangeError(`Instance ShadingBinId must be in [0, ${GPU_SHADING_BIN_COUNT - 1}]`);
+  }
+  return ((flags & ~GPU_INSTANCE_SHADING_BIN_MASK) | (binId << GPU_INSTANCE_SHADING_BIN_SHIFT)) >>> 0;
+}
+
+export function decodeInstanceShadingBinId(flags: number): number {
+  if (!Number.isInteger(flags) || flags < 0 || flags > 0xffffffff) {
+    throw new RangeError("Instance flags must be a u32");
+  }
+  return (flags & GPU_INSTANCE_SHADING_BIN_MASK) >>> GPU_INSTANCE_SHADING_BIN_SHIFT;
+}
+
+export function packGpuInstanceRecord(record: GpuInstanceRecordCpu): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(GPU_INSTANCE_RECORD_STRIDE);
+  writeGpuInstanceRecord(bytes, 0, record);
+  return bytes;
+}
+
+export function packGpuInstanceRecords(records: readonly GpuInstanceRecordCpu[]): Uint8Array<ArrayBuffer> {
+  assertU32(records.length, "Instance record count");
+  const byteLength = records.length * GPU_INSTANCE_RECORD_STRIDE;
+  if (!Number.isSafeInteger(byteLength)) {
+    throw new RangeError("Instance record byte length exceeds the JS safe integer range");
+  }
+  const bytes = new Uint8Array(byteLength);
+  const scratch = createGpuInstanceMotionScratch();
+  for (let index = 0; index < records.length; index++) {
+    writeGpuInstanceRecord(bytes, index * GPU_INSTANCE_RECORD_STRIDE, records[index]!, scratch);
+  }
+  return bytes;
+}
+
+export function writeGpuInstanceRecord(
+  destination: Uint8Array,
+  byteOffset: number,
+  record: GpuInstanceRecordCpu,
+  scratch = createGpuInstanceMotionScratch()
+): void {
+  if (
+    !Number.isSafeInteger(byteOffset) ||
+    byteOffset < 0 ||
+    byteOffset + GPU_INSTANCE_RECORD_STRIDE > destination.byteLength
+  ) {
+    throw new RangeError("Instance record destination range is invalid");
+  }
+  const view = new DataView(
+    destination.buffer,
+    destination.byteOffset + byteOffset,
+    GPU_INSTANCE_RECORD_STRIDE
+  );
+  writeU32(
+    view,
+    GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index,
+    record.geometryRecordIndex,
+    "geometryRecordIndex"
+  );
+  writeU32(
+    view,
+    GPU_INSTANCE_RECORD_OFFSETS.geometry_generation,
+    requireNonZeroU32(record.geometryGeneration, "geometryGeneration"),
+    "geometryGeneration"
+  );
+  writeU32(
+    view,
+    GPU_INSTANCE_RECORD_OFFSETS.product_table_slot,
+    record.productTableSlot ?? 0,
+    "productTableSlot"
+  );
+  writeU32(
+    view,
+    GPU_INSTANCE_RECORD_OFFSETS.instance_set_generation,
+    record.instanceSetGeneration ?? 0,
+    "instanceSetGeneration"
+  );
+  writeU32(view, GPU_INSTANCE_RECORD_OFFSETS.material_handle, record.materialHandle, "materialHandle");
+  const previousFromCurrent = scratch.previousFromCurrent;
+  const motionValid = computePreviousFromCurrent(
+    previousFromCurrent,
+    record.currentObjectToWorld,
+    record.previousObjectToWorld,
+    0,
+    0,
+    scratch
+  );
+  writeU32(
+    view,
+    GPU_INSTANCE_RECORD_OFFSETS.flags,
+    record.flags & ~GPU_INSTANCE_FLAGS.MotionInvalid,
+    "flags"
+  );
+  writeU32(view, GPU_INSTANCE_RECORD_OFFSETS.debug_id, record.debugId, "debugId");
+  writeF32Array(view, GPU_INSTANCE_RECORD_OFFSETS.bounds_sphere, record.boundsSphere, 4, "boundsSphere");
+  writeF32Array(view, GPU_INSTANCE_RECORD_OFFSETS.bounds_min, record.boundsMin, 3, "boundsMin");
+  writeF32Array(view, GPU_INSTANCE_RECORD_OFFSETS.bounds_max, record.boundsMax, 3, "boundsMax");
+  writeGpuInstanceAffineMatrix(
+    destination,
+    byteOffset + GPU_INSTANCE_RECORD_OFFSETS.current_affine,
+    record.currentObjectToWorld,
+    0,
+    "currentObjectToWorld"
+  );
+  writeGpuInstanceAffineMatrix(
+    destination,
+    byteOffset + GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine,
+    previousFromCurrent,
+    0,
+    "previousFromCurrent"
+  );
+  writeU32(
+    view,
+    GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision,
+    record.dynamicRevision ?? 0,
+    "dynamicRevision"
+  );
+  writeU32(
+    view,
+    GPU_INSTANCE_RECORD_OFFSETS.motion_flags,
+    motionValid && (record.deformationMotionValid ?? true) ? 0 : GPU_INSTANCE_FLAGS.MotionInvalid,
+    "motionFlags"
+  );
+}
+
+export function createGpuInstanceMotionScratch(): GpuInstanceMotionScratch {
+  return {
+    current: new Float32Array(16),
+    previous: new Float32Array(16),
+    inverseCurrent: new Float32Array(16),
+    previousFromCurrent: new Float32Array(16)
+  };
+}
+
+/** Packs an affine mat4 into three vec4 columns with translation in each w lane. */
+export function writeGpuInstanceAffineMatrix(
+  destination: Uint8Array,
+  byteOffset: number,
+  source: ArrayLike<number>,
+  sourceOffset = 0,
+  label = "affineMatrix"
+): void {
+  if (byteOffset < 0 || byteOffset + 48 > destination.byteLength || source.length < sourceOffset + 16) {
+    throw new RangeError(`${label} compact affine range is invalid`);
+  }
+  const values = new Float32Array(16);
+  copyFiniteMatrix(values, source, sourceOffset, label);
+  if (
+    Math.abs(values[3]!) > 1e-6 ||
+    Math.abs(values[7]!) > 1e-6 ||
+    Math.abs(values[11]!) > 1e-6 ||
+    Math.abs(values[15]! - 1) > 1e-6
+  ) {
+    throw new RangeError(`${label} must be affine for Instance ABI V4`);
+  }
+  const view = new DataView(destination.buffer, destination.byteOffset, destination.byteLength);
+  const packed = [
+    values[0]!,
+    values[1]!,
+    values[2]!,
+    values[12]!,
+    values[4]!,
+    values[5]!,
+    values[6]!,
+    values[13]!,
+    values[8]!,
+    values[9]!,
+    values[10]!,
+    values[14]!
+  ];
+  for (let index = 0; index < packed.length; index++) {
+    view.setFloat32(byteOffset + index * 4, packed[index]!, true);
+  }
+}
+
+/** CPU oracle/recovery path for the compact affine representation. */
+export function readGpuInstanceAffineMatrix(
+  destination: Float32Array,
+  source: Uint8Array,
+  byteOffset: number
+): void {
+  if (destination.length < 16 || byteOffset < 0 || byteOffset + 48 > source.byteLength) {
+    throw new RangeError("Compact instance affine range is invalid");
+  }
+  const view = new DataView(source.buffer, source.byteOffset, source.byteLength);
+  mat4.identity(destination);
+  for (let column = 0; column < 3; column++) {
+    const packed = byteOffset + column * 16;
+    destination[column * 4] = view.getFloat32(packed, true);
+    destination[column * 4 + 1] = view.getFloat32(packed + 4, true);
+    destination[column * 4 + 2] = view.getFloat32(packed + 8, true);
+    destination[12 + column] = view.getFloat32(packed + 12, true);
+  }
+}
+
+/**
+ * Builds `previousObjectToWorld * inverse(currentObjectToWorld)` using the
+ * locked gl-matrix implementation. The destination is identity when current
+ * is singular or a result is non-finite, so shaders never consume NaN/Inf.
+ */
+export function computePreviousFromCurrent(
+  destination: Float32Array,
+  currentObjectToWorld: ArrayLike<number>,
+  previousObjectToWorld: ArrayLike<number>,
+  currentOffset = 0,
+  previousOffset = 0,
+  scratch = createGpuInstanceMotionScratch()
+): boolean {
+  if (destination.length < 16) {
+    throw new RangeError("previousFromCurrent destination must contain 16 values");
+  }
+  copyFiniteMatrix(scratch.current, currentObjectToWorld, currentOffset, "currentObjectToWorld");
+  copyFiniteMatrix(scratch.previous, previousObjectToWorld, previousOffset, "previousObjectToWorld");
+  if (matricesEqual(scratch.current, scratch.previous)) {
+    mat4.identity(destination);
+    return true;
+  }
+  if (!isConditionedAffineTransform(scratch.current)) {
+    mat4.identity(destination);
+    return false;
+  }
+  if (mat4.invert(scratch.inverseCurrent, scratch.current) === null) {
+    mat4.identity(destination);
+    return false;
+  }
+  mat4.multiply(destination, scratch.previous, scratch.inverseCurrent);
+  for (let index = 0; index < 16; index++) {
+    if (!Number.isFinite(destination[index])) {
+      mat4.identity(destination);
+      return false;
+    }
+  }
+  return true;
+}
+
+function copyFiniteMatrix(
+  destination: Float32Array,
+  source: ArrayLike<number>,
+  sourceOffset: number,
+  label: string
+): void {
+  if (source.length < sourceOffset + 16) {
+    throw new RangeError(`${label} must contain 16 values from offset ${sourceOffset}`);
+  }
+  for (let index = 0; index < 16; index++) {
+    const value = Number(source[sourceOffset + index]);
+    if (!Number.isFinite(value)) throw new RangeError(`${label}[${sourceOffset + index}] must be finite`);
+    destination[index] = value;
+  }
+}
+
+function matricesEqual(left: Float32Array, right: Float32Array): boolean {
+  for (let index = 0; index < 16; index++) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+function isConditionedAffineTransform(matrix: Float32Array): boolean {
+  if (
+    Math.abs(matrix[3]!) > 1e-6 ||
+    Math.abs(matrix[7]!) > 1e-6 ||
+    Math.abs(matrix[11]!) > 1e-6 ||
+    Math.abs(matrix[15]! - 1) > 1e-6
+  ) {
+    return false;
+  }
+  const xLength = Math.hypot(matrix[0]!, matrix[1]!, matrix[2]!);
+  const yLength = Math.hypot(matrix[4]!, matrix[5]!, matrix[6]!);
+  const zLength = Math.hypot(matrix[8]!, matrix[9]!, matrix[10]!);
+  const scaleProduct = xLength * yLength * zLength;
+  if (!Number.isFinite(scaleProduct) || scaleProduct === 0) return false;
+  const crossX = matrix[5]! * matrix[10]! - matrix[6]! * matrix[9]!;
+  const crossY = matrix[6]! * matrix[8]! - matrix[4]! * matrix[10]!;
+  const crossZ = matrix[4]! * matrix[9]! - matrix[5]! * matrix[8]!;
+  const determinant = matrix[0]! * crossX + matrix[1]! * crossY + matrix[2]! * crossZ;
+  return Math.abs(determinant) > scaleProduct * GPU_INSTANCE_MOTION_RELATIVE_DETERMINANT_EPSILON;
+}
+
+function writeU32(view: DataView, offset: number, value: number, label: string): void {
+  assertU32(value, label);
+  view.setUint32(offset, value, true);
+}
+
+function writeF32Array(
+  view: DataView,
+  byteOffset: number,
+  values: ArrayLike<number>,
+  count: number,
+  label: string
+): void {
+  if (values.length < count) {
+    throw new RangeError(`${label} must contain at least ${count} values`);
+  }
+  for (let index = 0; index < count; index++) {
+    const value = Number(values[index]);
+    if (!Number.isFinite(value)) {
+      throw new RangeError(`${label}[${index}] must be finite`);
+    }
+    view.setFloat32(byteOffset + index * 4, value, true);
+  }
+}
+
+function assertU32(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new RangeError(`${label} ${value} is outside the R2 u32 ABI`);
+  }
+}
+
+function requireNonZeroU32(value: number, label: string): number {
+  assertU32(value, label);
+  if (value === 0) throw new RangeError(`${label} must be non-zero`);
+  return value;
+}

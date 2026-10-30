@@ -6,7 +6,7 @@ owners:
   - virtual-assets
 version: 1
 consumers:
-  - OEngine/src/assets/web-cook
+  - engine/src/assets/web-cook
   - validation/workloads/web-authored-large-cook-k0-v1.yaml
   - validation/workloads/web-authored-large-perf-v1.yaml
 invariants:
@@ -19,7 +19,7 @@ validation:
   - authored-large K0 receipt
 state: current
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 Status: candidate
 Owners: virtual-assets

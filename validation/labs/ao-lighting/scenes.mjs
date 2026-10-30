@@ -25,7 +25,7 @@ const pin = "3b4c1822";
 const beforeSources = new Map();
 if (before) {
   for (const file of ["native_surface.ts", "native_local_lighting.ts"]) {
-    beforeSources.set(file, execFileSync("git", ["show", `${pin}:OEngine/src/shaders/${file}`], { cwd: root, encoding: "utf8" }));
+    beforeSources.set(file, execFileSync("git", ["show", `${pin}:engine/src/shaders/${file}`], { cwd: root, encoding: "utf8" }));
   }
 }
 const result = { passed: false, revision: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(), beforeShaderRevision: before ? pin : null, cases: [], errors: [] };
@@ -56,7 +56,7 @@ try {
       plugins: [...(loaded.config.plugins ?? []), ...(before ? [{ name: "pinned-before-surface", enforce: "pre", transform(_code, id) {
         const path = id.replaceAll("\\", "/").split("?")[0];
         for (const [file, code] of beforeSources) {
-          if (path.endsWith(`/OEngine/src/shaders/${file}`)) return { code, map: null };
+          if (path.endsWith(`/engine/src/shaders/${file}`)) return { code, map: null };
         }
       } }] : [])],
       cacheDir: resolve(output, `vite-${name}`),
@@ -307,7 +307,7 @@ try {
           return { maximum, checkedComponents: checked, changedWinners };
         }
       };
-    }, { name, directional, engineUrl: `/@fs/${resolve(root, "OEngine/src").replaceAll("\\", "/")}` });
+    }, { name, directional, engineUrl: `/@fs/${resolve(root, "engine/src").replaceAll("\\", "/")}` });
     const settle = async (frames = 32) => {
       const start = await page.evaluate(() => window.__aoProbe.renderer.frame_count);
       await page.waitForFunction((frame) => window.__aoProbe.renderer.frame_count >= frame, start + frames, { timeout: 180000 });

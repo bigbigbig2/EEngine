@@ -58,8 +58,8 @@ try {
   await page.locator('#profile').uncheck();
   result.study = await page.evaluate(async ({ root, hasBaseline }) => {
     const study = await import('/__ao-main-study.mjs');
-    const main = await import(`${location.origin}/@fs/${root}/OEngine/src/shaders/xegtao_main.ts`);
-    const views = await import(`${location.origin}/@fs/${root}/OEngine/src/render/RenderTargetViews.ts`);
+    const main = await import(`${location.origin}/@fs/${root}/engine/src/shaders/xegtao_main.ts`);
+    const views = await import(`${location.origin}/@fs/${root}/engine/src/render/RenderTargetViews.ts`);
     const baseline = hasBaseline ? await (await fetch('/__ao-main-baseline.wgsl')).text() : null;
     const baselineWgsl = baseline ? () => baseline : main.xeGtaoScalarMainWgsl;
     const result = await window.__aoLab.inspect((renderer, renderOnce) =>

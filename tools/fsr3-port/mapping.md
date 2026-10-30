@@ -45,7 +45,7 @@ minimum disocclusion accumulation. The exact field order is recorded in
 ## Port boundary
 
 The HLSL and GLSL entry sources are preserved as review references. WGSL
-translation is in `OEngine/src/render/passes/fsr3/`. SPD is serialized into
+translation is in `engine/src/render/passes/fsr3/`. SPD is serialized into
 per-mip dispatches on the same frame encoder, reconstructed depth uses an
 atomic buffer, and unavailable reactive/transparency producers bind a zero
 mask. The runtime uses low-resolution motion vectors, inverted depth, HDR

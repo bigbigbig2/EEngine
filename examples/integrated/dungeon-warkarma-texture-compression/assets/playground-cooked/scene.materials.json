@@ -1,5 +1,5 @@
 {
-  "schema": "oengine-image-scene-materials-v2",
+  "schema": "eengine-image-scene-materials-v2",
   "source": {
     "path": "dungeon_warkarma.glb + playground.glb",
     "bytes": 8033228,
@@ -12,8 +12,8 @@
     "images": 25,
     "cookedImages": 25
   },
-  "geometryManifest": "scene-c702d3efeeee916f2d5d78088b1599d9c30d61c61de392ca6a7537731ad7a1de.oescene",
-  "geometryManifestHash": "c702d3efeeee916f2d5d78088b1599d9c30d61c61de392ca6a7537731ad7a1de",
+  "geometryManifest": "scene-62ef9df93eb10117fbd891cda899d182c2c8e8bb302ecb569b8afe8586d5cae0.oescene",
+  "geometryManifestHash": "62ef9df93eb10117fbd891cda899d182c2c8e8bb302ecb569b8afe8586d5cae0",
   "gltf": {
     "materials": [
       {

@@ -6,7 +6,7 @@ import {
   type Renderer,
   type RendererConfig,
   type CaptureConditions
-} from "../../OEngine/src/index.ts";
+} from "../../engine/src/index.ts";
 
 export const DEMO_CAPTURE_BUDGET = Object.freeze({
   ...DEFAULT_RENDERER_DEVTOOLS_BUDGET,
@@ -20,7 +20,7 @@ export async function mountDemoDevTools(renderer: Renderer): Promise<() => void>
   if (new URLSearchParams(location.search).get("devtools") === "0") {
     return () => {};
   }
-  const { mountDevTools } = await import("../../OEngine/src/devtools-ui/index.ts");
+  const { mountDevTools } = await import("../../engine/src/devtools-ui/index.ts");
   const host = document.createElement("div");
   host.style.cssText =
     "position:fixed;right:16px;bottom:16px;z-index:10000;pointer-events:none;";
@@ -80,7 +80,7 @@ export function createDevToolsHost(options: {
   observations?: () => unknown;
   resetSamples?: () => void;
 }) {
-  let panel: import("../../OEngine/src/devtools-ui/DevToolsPanel.ts").DevToolsPanel | null = null;
+  let panel: import("../../engine/src/devtools-ui/DevToolsPanel.ts").DevToolsPanel | null = null;
   let panelHost: HTMLElement | null = null;
   const owner = () => {
     const renderer = options.renderer();

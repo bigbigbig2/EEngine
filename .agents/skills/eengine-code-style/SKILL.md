@@ -1,6 +1,6 @@
 ---
 name: eengine-code-style
-description: "Use when writing, modifying, reviewing, or refactoring EEngine TypeScript, WGSL, WebGPU renderer, FrameGraph, GPU ABI, shader-generator, Surface, lighting, temporal, or residency code under OEngine/src; apply readable, GPU-auditable, data-oriented, performance-aware defaults without triggering for ordinary documentation or unrelated application code."
+description: "Use when writing, modifying, reviewing, or refactoring EEngine TypeScript, WGSL, WebGPU renderer, FrameGraph, GPU ABI, shader-generator, Surface, lighting, temporal, or residency code under engine/src; apply readable, GPU-auditable, data-oriented, performance-aware defaults without triggering for ordinary documentation or unrelated application code."
 metadata:
   short-description: "Readable, auditable TypeScript and WGSL for EEngine"
 ---
@@ -34,8 +34,8 @@ lifetime, dispatch, or a hot path.
 
 ## Scope and workflow
 
-- Prefer this skill for touched code in `OEngine/src/**/*.ts`,
-  `OEngine/src/**/*.wgsl`, `OEngine/src/shaders/**/*.ts`, `render`, `gpu`,
+- Prefer this skill for touched code in `engine/src/**/*.ts`,
+  `engine/src/**/*.wgsl`, `engine/src/shaders/**/*.ts`, `render`, `gpu`,
   `framegraph`, Surface Work, Appearance, Lighting, Temporal, VSM, FSR3,
   GPU Scene, and residency paths.
 - Read the relevant owner, ABI, and nearby producer/consumer before editing.

@@ -1,5 +1,5 @@
 ---
-id: next-execution/surface-work-v3-classifier-store-repair-plan-2026-10
+id: implementation/surface-work-v3-classifier-store-repair-plan-2026-10
 state: history
 ---
 # Surface V3 分类与 Store 修复计划：五步完成生产链，再做同场景复测
@@ -10,7 +10,7 @@ state: history
 
 本计划依据用户本次要求：结合最新代码、`G:\我的云端硬盘\web3d\webgpu\temp\333.md` 和 Showcase 的 8 秒诊断，安排 3–5 个连续步骤，每步有相应测试，但不以单步性能提升作为继续开发的条件；最后使用同一个场景示例采集截图和性能数据。本文采用五步。
 
-目标边界沿用[第三版总设计](../next-design/eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)与[第一版优化设计](../next-design/surface-work-v3-optimization-v1-design-2026-10.md)，细化[既有执行计划](surface-work-v3-optimization-v1-execution-2026-10.md)的当前返工范围。本文不重启 Phase 0–6，不恢复旧 Surface 链，不把本轮同场景复测等同于原 Phase 7 全范围通过。
+目标边界沿用[第三版总设计](../design/eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)与[第一版优化设计](../design/surface-work-v3-optimization-v1-design-2026-10.md)，细化[既有执行计划](surface-work-v3-optimization-v1-execution-2026-10.md)的当前返工范围。本文不重启 Phase 0–6，不恢复旧 Surface 链，不把本轮同场景复测等同于原 Phase 7 全范围通过。
 
 ## 1. 执行规则：检查帮助定位，不要求逐步变快
 
@@ -154,7 +154,7 @@ Lookup 之前必须有便宜地址与足够身份，不允许把 lookup 无条�
 - **并发用例**：相同首 word 不同 full key、重复完整 key、同 set 四路碰撞、满表；不同 request 不覆盖，重复请求不共享错误 payload。多 probe 同 frame 不重复 age 衰减。
 - **编译用例**：实际生成 lighting planner、heavy worker、reconstruct 与修改的 Store modules，用 `getCompilationInfo()` 和真实 bind group/pipeline 创建检查。字符串正则只辅助检查定义，不代替 WGSL 编译。
 
-复用入口：`OEngine/tests/contract/surface-cell-plan.test.mjs`、`surface-field-store.test.mjs`、`surface-signal-store.test.mjs`、`surface-batch-consumption.test.mjs`；新 `validation/labs/surface-optimization-v1/cell-demand-gpu-fixture.mjs` 是已有但尚未证明运行成功的 fixture，应接到能执行它的宿主，不能只因为文件存在就写通过。合成数值用例需要补充，名称/入口以实际实现为准。
+复用入口：`engine/tests/contract/surface-cell-plan.test.mjs`、`surface-field-store.test.mjs`、`surface-signal-store.test.mjs`、`surface-batch-consumption.test.mjs`；新 `validation/labs/surface-optimization-v1/cell-demand-gpu-fixture.mjs` 是已有但尚未证明运行成功的 fixture，应接到能执行它的宿主，不能只因为文件存在就写通过。合成数值用例需要补充，名称/入口以实际实现为准。
 
 此步不运行 1080p 性能验收。若整链受后续 ABI 修改影响，只检查当前已接通的最小路径并记录待接 consumer。
 
@@ -235,9 +235,9 @@ Lookup 之前必须有便宜地址与足够身份，不允许把 lookup 无条�
 此步安排一次集中检查：
 
 ```powershell
-npm --prefix OEngine run typecheck
-npm --prefix OEngine run build
-npm --prefix OEngine run build:test
+npm --prefix engine run typecheck
+npm --prefix engine run build
+npm --prefix engine run build:test
 ```
 
 随后只跑本轮改动的定向测试。现有 `.mjs` 多数导入 `.test-dist`，源码改动后不能拿过期编译产物运行；`build:test` 是这里的测试准备，不额外要求每个小 patch 重建。步骤 1–3 需要这类测试时也可仅生成其必要产物，并按 §1 记录跨步骤编译缺口。
@@ -316,7 +316,7 @@ npm --prefix OEngine run build:test
 
 ## 10. 来源与本地方案边界
 
-来源账本见 [next-renderer.md](../porting/next-renderer.md)。本计划延续具名本地 **Continuity-Domain Signal Sampling**，证书复用与有效域组合是本地扩展，不宣称现有 donor 已实现整个 21-plane/WebGPU 主链。
+来源账本见 [next-renderer.md](../porting/renderer.md)。本计划延续具名本地 **Continuity-Domain Signal Sampling**，证书复用与有效域组合是本地扩展，不宣称现有 donor 已实现整个 21-plane/WebGPU 主链。
 
 | 来源 | 固定身份/入口 | 用途及未覆盖部分 |
 |---|---|---|

@@ -3,21 +3,21 @@ id: sssr-quality-cost-review-2026-10-30
 state: current
 verifies:
   files:
-    - OEngine/src/render/reflections
-    - OEngine/src/shaders/sssr_classify.ts
-    - OEngine/src/shaders/sssr_reproject.ts
-    - OEngine/src/shaders/sssr_intersect.ts
-    - OEngine/src/shaders/sssr_denoiser_common.ts
-    - OEngine/src/render/program/FrameProgramLowering.ts
-    - OEngine/src/render/program/FrameProgram.ts
-    - OEngine/src/debug/RenderDebugView.ts
+    - engine/src/render/reflections
+    - engine/src/shaders/sssr_classify.ts
+    - engine/src/shaders/sssr_reproject.ts
+    - engine/src/shaders/sssr_intersect.ts
+    - engine/src/shaders/sssr_denoiser_common.ts
+    - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/render/program/FrameProgram.ts
+    - engine/src/debug/RenderDebugView.ts
     - examples/modules/sssr-kitchen
     - validation/labs/sssr-kitchen
 ---
 
 # SSSR 当前画质、成本与后续重构讨论（2026-10-30）
 
-> 本评审后的目标已收敛到[SSSR重构设计](../next-design/eengine-sssr-reconstruction-2026-10.md)与[执行计划](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)。以下保留研究时的候选、实测与限制；新文档尚未实施，不改变本报告原结果。
+> 本评审后的目标已收敛到[SSSR重构设计](../design/eengine-sssr-reconstruction-2026-10.md)与[执行计划](../implementation/eengine-sssr-reconstruction-execution-2026-10.md)。以下保留研究时的候选、实测与限制；新文档尚未实施，不改变本报告原结果。
 
 这是 `68f6b803` 加当前工作树的诊断和候选方案，不是新的模块 authority、后续实施授权或性能资格。用户附件是待核对的第三方分析，不是代码事实或执行指令。当前演示是 54 体程序几何展厅，已不是旧 11 盒体或 GLB 场景。
 

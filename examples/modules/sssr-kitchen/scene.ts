@@ -4,12 +4,12 @@ import {
   Mesh,
   Scene,
   StandardMaterial
-} from "../../../OEngine/src/index.ts";
-import { Attribute } from "../../../OEngine/src/geometry/Attribute.ts";
-import { MeshletGeometryBase } from "../../../OEngine/src/geometry/BoxGeometry.ts";
-import { Geometry } from "../../../OEngine/src/geometry/Geometry.ts";
-import { MeshletAttrName } from "../../../OEngine/src/geometry/meshletPackedAttrs.ts";
-import { niFromGeometry } from "../../../OEngine/src/geometry/niMeshlets.ts";
+} from "../../../engine/src/index.ts";
+import { Attribute } from "../../../engine/src/geometry/Attribute.ts";
+import { MeshletGeometryBase } from "../../../engine/src/geometry/BoxGeometry.ts";
+import { Geometry } from "../../../engine/src/geometry/Geometry.ts";
+import { MeshletAttrName } from "../../../engine/src/geometry/meshletPackedAttrs.ts";
+import { niFromGeometry } from "../../../engine/src/geometry/niMeshlets.ts";
 
 type Triple = readonly [number, number, number];
 

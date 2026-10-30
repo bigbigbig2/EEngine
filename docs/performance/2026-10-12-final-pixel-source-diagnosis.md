@@ -5,7 +5,7 @@ state: history
 
 # Final Pixel 源码与整帧性能诊断（2026-10-12）
 
-后续已授权实验见[Native Temporal观测返工报告](2026-10-12-native-temporal-observation-rework.md)与[执行authority §7.2](../next-execution/eengine-v5-final-pixel-performance-execution-2026-10.md#72-用户授权的完整-native-11-物理返工2026-10-12)。本文件保留原诊断快照，不以新实验覆盖原未资格结论。
+后续已授权实验见[Native Temporal观测返工报告](2026-10-12-native-temporal-observation-rework.md)与[执行authority §7.2](../implementation/eengine-v5-final-pixel-performance-execution-2026-10.md#72-用户授权的完整-native-11-物理返工2026-10-12)。本文件保留原诊断快照，不以新实验覆盖原未资格结论。
 
 这是 HEAD 1c41fb77e3f0fc3b82b242a148516d92b3dc38d3 的只读诊断快照，不是新的设计、执行状态或性能资格声明。目标为 GTX 1650 Ti 4GB、1920×1080、renderScale=1、同等或更好质量、Whole GPU P50≤16.67ms，同时控制 P95/P99。本轮没有改 production renderer/shader，没有提交、子 agent、GPU benchmark 或新的性能 qualification。
 
@@ -33,7 +33,7 @@ state: history
 
 近期相关提交按新→旧：1c41fb77 Phase5 接线/退休/集成；acecfab2 Phase4 AMD profile 单路径切换；1ad294b0 更换完整参考 profile；e26b922b 观测与共同提交返工；814cdbaf 隔离 V2；015548a7 Seed/Facts 退休；c71c6d31 Sun 私有域返工；8db2c82b Shadow physical fusion；9f305c41 非生产闭包；49fcaa30 旧 T3 native reconstruction。提交意图不能证明成本。
 
-workstream.authority 是 [V5 Design](../next-design/eengine-v5-final-pixel-performance-2026-10.md) 与 [V5 Execution](../next-execution/eengine-v5-final-pixel-performance-execution-2026-10.md)，currentSlice 为 final-pixel-performance-v5。Phase2/3 净性能未资格，Phase4 组件/动态质量闭合但整帧未资格，Phase5 必要正确性与退休结构关闭，Phase6 未开始。全局 V4 不变量继续约束 GPU ownership、唯一 submit、generation/overflow；不恢复 retired VM/cache/effect owners。
+workstream.authority 是 [V5 Design](../design/eengine-v5-final-pixel-performance-2026-10.md) 与 [V5 Execution](../implementation/eengine-v5-final-pixel-performance-execution-2026-10.md)，currentSlice 为 final-pixel-performance-v5。Phase2/3 净性能未资格，Phase4 组件/动态质量闭合但整帧未资格，Phase5 必要正确性与退休结构关闭，Phase6 未开始。全局 V4 不变量继续约束 GPU ownership、唯一 submit、generation/overflow；不恢复 retired VM/cache/effect owners。
 
 已阅读根及 render/shaders/gpu/framegraph/material/scene 相关近目录约束；使用 vibe context 查 owner。深入阅读当前 FrameProgram/Lowering/RendererCore、全部 Surface 核心实现、Native Material/lighting/Seed/position/geometry/BRDF、VSM producer→atlas→publication→sampling、Temporal/FSR、FrameGraph、实例/帧几何 ABI、材质 publication、资源账本与 profiler。旧 49fc 基线另读真实 import 链，而非只看 diff。
 
@@ -133,7 +133,7 @@ True upscale 的实际dispatch合同（源码可推导，未测本轮GPU）：ra
 
 全部raw入口存在：[A1](../../.local/phase5-cost-v2-A1/full.json)、[B1](../../.local/phase5-cost-v2-B1/full.json)、[B2](../../.local/phase5-cost-v2-B2/full.json)、[A2](../../.local/phase5-cost-v2-A2/full.json)。summary存在，但本报告从full.json重新计算，不引用summary当raw。
 
-A revision=49fcaa300fafcbbe3db142df403baa3487f89956；B revision=acecfab2495a4b5c6d5420efc9f1d2083abe6bb0 + Phase5 dirty changes。A对内部source/build fingerprint相同，B对内部也相同。最终HEAD与B的FrameProgram.ts、FrameProgramLowering.ts、RendererCore.ts、SurfaceV4.ts不同；B的Native/Temporal shader hashes仍匹配final source。不能把“shader相同”提升成“整个构建精确相同”。
+A revision=49fcaa300fafcbbe3db142df403baa3487f89956；B revision=acecfab2495a4b5c6d5420efc9f1d2083abe6bb0 + Phase5 dirty changes。A对内部source/build fingerprint相同，B对内部也相同。最终HEAD与B的FrameProgram.ts、FrameProgramLowering.ts、RendererCore.ts、NativeSurface.ts不同；B的Native/Temporal shader hashes仍匹配final source。不能把“shader相同”提升成“整个构建精确相同”。
 
 关键hash：A bundle index-CAcZ-HlS.js=d0c0f60bee1118c3e6abced857780653670ee9d51667d72cfdb062308bb7f9a4；B bundle index-DDgDykeY.js=d9126f1f0ed1342c4426ad209b7225a6a1b25d0bf75aee6598c8245501ee9d28。A native_surface=e03c49d3…aa511；B=5f216ca2…ca7d15；B native_temporal_amd=502114f4…6f48c。完整raw SHA/逐文件fingerprint见附件与原run目录。
 
@@ -206,17 +206,17 @@ S3的8×8组使用约288B shared和两个barrier，lane0可广播fine descriptor
 
 ### 5.2 当前一次恢复，仍有新position/Seed与原属性成本
 
-证据入口：[native_surface](../../OEngine/src/shaders/native_surface.ts):640–688、[geometry completion](../../OEngine/src/shaders/surface_geometry_completion.ts)、[resolved position](../../OEngine/src/shaders/native_resolved_position.ts):4–28。
+证据入口：[native_surface](../../engine/src/shaders/native_surface.ts):640–688、[geometry completion](../../engine/src/shaders/surface_geometry_completion.ts)、[resolved position](../../engine/src/shaders/native_resolved_position.ts):4–28。
 
 实际顺序：key/work/directory/instance有效性→geometry_complete_resolved→plane-ray position→winner_interpolate有效性→seed_surface→geometry_complete_attributes→native inputs/material→local+environment+prepare_direct_physical→late PCF→Sun irradiance/apply→HDR。**一次resolved completion，不存在Seed再独立完整恢复geometry。** Product frame arena命中可省source header/payload路径，但仍读取triangle/indices/三角clip/localpos/affine/plane/coeff；fallback/resident路径成本按工作量变化。
 
 plane-ray用inverse_view_projection乘vec4、一项矩阵列、两个plane dot、scalar除法、homogeneous xyz/w；这是新增的精确共享primary position。随后winner_interpolate仍为属性/导数执行，native_geometry_input的normal/tangent/双面方向、C/X/Y input与material sampled-coordinate分支仍存在。普通属性position插值可能被多个输入helper消费；编译器能否CSE/DCE、剩多少指令，需要实际permutation/机器码，不能把每个函数声明算成每pixel执行一次。极少singular ray/plane fallback再用已resolved corners的插值，不重新读geometry。
 
-Seed保存自己的motion/current depth/expected previous-view depth/identity，在material之前写出；unlit也因此需要真实位置。previous-from-current是 **已发布affine三行**：[GpuInstanceAbi](../../OEngine/src/gpu/GpuInstanceAbi.ts) helper与[GpuScene](../../OEngine/src/gpu/GpuScene.ts):689。CPU在publication处处理inverse，WGSL构造/乘已发布matrix，**没有每像素求逆矩阵**。Seed的previous-world/previous-view/projection、depth与身份字段hash是新增Native ALU/读与live状态；old Facts做了部分相似运动计算，消除的是重复current depth反投影，不是消除motion算法。
+Seed保存自己的motion/current depth/expected previous-view depth/identity，在material之前写出；unlit也因此需要真实位置。previous-from-current是 **已发布affine三行**：[GpuInstanceAbi](../../engine/src/gpu/GpuInstanceAbi.ts) helper与[GpuScene](../../engine/src/gpu/GpuScene.ts):689。CPU在publication处处理inverse，WGSL构造/乘已发布matrix，**没有每像素求逆矩阵**。Seed的previous-world/previous-view/projection、depth与身份字段hash是新增Native ALU/读与live状态；old Facts做了部分相似运动计算，消除的是重复current depth反投影，不是消除motion算法。
 
 ### 5.3 PCF、descriptor 与 Solar：移动工作之外的真实ADD
 
-默认high pcfTapCount=4是每轴4，形成 **16 point taps**，不是四个总tap。settings.filterRadiusTexels=.75；[CPU constants packing](../../OEngine/src/render/vsm/VsmReceiverDemandPass.ts):93乘2，shader filter_params.w=1.5。压缩分支先要求w≤1，此主profile不会进入单gather/四load的重复texel压缩；不是只看16个逻辑比较就推断16次物理load。边界/缺页可能走coarse fallback和descriptor/atlas不同读取；raw没统计16tap实际早退/压缩/level比例，不能给cache命中率。
+默认high pcfTapCount=4是每轴4，形成 **16 point taps**，不是四个总tap。settings.filterRadiusTexels=.75；[CPU constants packing](../../engine/src/render/vsm/VsmReceiverDemandPass.ts):93乘2，shader filter_params.w=1.5。压缩分支先要求w≤1，此主profile不会进入单gather/四load的重复texel压缩；不是只看16个逻辑比较就推断16次物理load。边界/缺页可能走coarse fallback和descriptor/atlas不同读取；raw没统计16tap实际早退/压缩/level比例，不能给cache命中率。
 
 旧S3以screen tile shared广播fine descriptor、uniform barrier；当前compact Native直接每pixel查descriptor/选择fallback。compact lanes可在mask/key处提前return，同一个workgroup并非完整共同receiver，不能随意加workgroupBarrier恢复旧广播。每pixel descriptor访问重复但邻近地址可能cache；“随机访存占了多少ms”未知。保完整fine/coarse/generation/projection/content，不允许靠忽略缺页或截断预算换收益。
 
@@ -268,7 +268,7 @@ receiver index一次写、Pyramid/Analyze/Resolve至少三次读（divergence加
 
 ### 5.7 具体重复工作：已修复的sorting，与仍存在的low_change
 
-当前 [native_temporal_amd](../../OEngine/src/shaders/native_temporal_amd.ts):322–377每source执行一次10luma读/两组排序，再合作生成2/4/8尺度。这解决Phase4早期Analyze halo重复source sorting，**不能继续把那个旧16×sorting错误当当前瓶颈**。
+当前 [native_temporal_amd](../../engine/src/shaders/native_temporal_amd.ts):322–377每source执行一次10luma读/两组排序，再合作生成2/4/8尺度。这解决Phase4早期Analyze halo重复source sorting，**不能继续把那个旧16×sorting错误当当前瓶颈**。
 
 但:463–486的shading_change在每full pixel求四个low_change，每low_change三层textureSampleLevel，加max(abs(pair.x×pair.y))和R8 tie量化。总12N filtered层查询和4N量化；原半分辨率ShadingChange producer只在N/4点各三层，.75N查询，然后全N对R8 filtered读取。因此层查询数学执行数当前为旧的16倍，**不是16倍总时间或16倍DRAM**。层texture总2.60MiB可能cache，compiler也可能优化edge/coincidentbase；没有证明这占Analyze全部1.893ms。
 
@@ -338,7 +338,7 @@ APIpeak **1,437,586,709→1,290,497,621B**，减少147,089,088B=**140.275MiB**�
 | DiagnosticReadback | 0 | 8,412,848 | 单次capture/coverage读回的peak，不是正常history |
 | GPUTimer | 0 | 32,768 | queryresolve物理buffer账 |
 | VSM | 80,049,156 | 80,049,076 | −80B，atlas主要仍在 |
-| SurfaceV4 | 783,676 | 784,788 | +1112B，活跃bin/准备storage |
+| NativeSurface | 783,676 | 784,788 | +1112B，活跃bin/准备storage |
 | Staging / LocalLightWork | 282,912 / 656 | 282,700 / 640 | −212/−16B |
 
 其余owner相同，包括Geometry banks536,870,912B、metadata134,217,728B、TextureResidency139,810,800B。该表精确解释总delta，不能只指着history列宣称省140MiB。
@@ -364,12 +364,12 @@ RGBA32Uint并非“128bit无碰撞exactID”：目前有exact slot/外部generat
 | ID / 分类 | 源码位置与证据 | 测量支持 / 置信度 | 反证或限制 | 最小辨别实验（本轮未运行） |
 |---|---|---|---|---|
 | R1 cost model失配 | old49fc vsm_shadow_resolve::shadow_receiver、native_surface_aux::native_facts_previous_clip/main；current native_surface:640–688 | 删除完整pass是真的；删除“第三完整Surface”不成立，高。A2/B2合并Native+S3+Facts几乎相同只是描述事实 | S3fallback多的动态场景可能更有DELETE收益；本raw无逐framefastpath占比 | 固定同一Visibility/work/geometry，用完整old S3+Native+Facts闭包与current Native消费相同inputs；记录fallback/有效pixel，同数值和envelope |
-| R2 实现/physical candidate税 | [native_temporal_amd](../../OEngine/src/shaders/native_temporal_amd.ts):463–486 inline low_change | 12N vs .75N层filtered查询高；B2Analyze1.893ms，仅能给整个桶上界 | 尺度cache/coincidentqueries/编译CSE可使重复成本低；不是16×shader时间 | test-only完整half-R8 producer→Analyze候选，保实际R8 filtered与奇数/jitter边界，先数值/质量，后短paired同scene同温整链计时 |
-| R3 physical organization风险 | native_temporal_amd:153–218、233–260；[NativeTemporalV2](../../OEngine/src/render/temporal/NativeTemporalV2.ts) layouts/dispatch | Measure1.540ms、frontsum4.311ms；16KiB/13barriers源码高，shared/occupancy因果中低 | 9Seedsearch/log/half量化也可能主导；Exposure只有.015ms反证“全局exposure是大瓶颈” | 相同算法输出和round边界的完整Measure/Exposure执行组织候选；记录shared/register/实际lane，保持全N和64tile数学，不仅measure synthetic常量HDR |
+| R2 实现/physical candidate税 | [native_temporal_amd](../../engine/src/shaders/native_temporal_amd.ts):463–486 inline low_change | 12N vs .75N层filtered查询高；B2Analyze1.893ms，仅能给整个桶上界 | 尺度cache/coincidentqueries/编译CSE可使重复成本低；不是16×shader时间 | test-only完整half-R8 producer→Analyze候选，保实际R8 filtered与奇数/jitter边界，先数值/质量，后短paired同scene同温整链计时 |
+| R3 physical organization风险 | native_temporal_amd:153–218、233–260；[NativeTemporalV2](../../engine/src/render/temporal/NativeTemporalV2.ts) layouts/dispatch | Measure1.540ms、frontsum4.311ms；16KiB/13barriers源码高，shared/occupancy因果中低 | 9Seedsearch/log/half量化也可能主导；Exposure只有.015ms反证“全局exposure是大瓶颈” | 相同算法输出和round边界的完整Measure/Exposure执行组织候选；记录shared/register/实际lane，保持全N和64tile数学，不仅measure synthetic常量HDR |
 | R4 保留算法profile成本 | native_temporal_amd Resolve、AMD sample/reproject/upsample/accumulate；old native_temporal同类核 | 16fractional/9current/9thin/fourluma/rectification源码高；Resolve B2 P50 2.868ms，算法成本存在高 | fraction/lock/disocclusion分布未知；整数特化已做，不能再宣称整帧都16tap | 捕获真实Dungeon HDR/Seed/history/frameinfo/weights，按8jitter相位记录fractional/initial分布，回放同profile完整GPU链；不用降tap作候选 |
-| R5 Native执行域风险 | native_surface:643–688、native_surface_lighting:45–59、[FinalPixelAbi](../../OEngine/src/gpu/FinalPixelAbi.ts)、VSM exact point sampling | 原PCF/motion移入Native高；perpixel lookup/manualSolar/latecarry新增高；占多少Native时间未知，occupancy低 | priorSun scope返工已减live；cache良好/编译优化可消税；A2合并桶不呈显著增加 | 捕获实际每bin完整WGSL/descriptor/像素mask；保持相同完整产品的Sun/Seed/IBL bounded诊断；Nsight可行则register/spill/texture/shared计数，无计数只作时间假设 |
-| R6 测量资格缺陷 | [GPUFrameTiming](../../OEngine/src/framegraph/GPUFrameTiming.ts):141–181/231–241、FrameProfiler:711；example main:787 | target60、26markers、mod8仅0/4、thermalActive、dirtyAfter均raw高 | 没证明alias/thermal解释全部回退；timestamp完整无overlap反证“全数据坏了” | finalHEAD freshfingerprint，interval1或coprime8、actualjitter/roles、全target与stable分别报告、same workload/thermal/power合格的短paired观察 |
-| R7 容量收益被当运行成本 | [NativeTemporalV2](../../OEngine/src/render/temporal/NativeTemporalV2.ts):333–374、NativeTemporalSeed allocations、[GPUTextureAllocator](../../OEngine/src/gpu/GPUTextureAllocator.ts)、ResourceAccounting | histories+8N、store仅−.1875N、APIpeak−140.27MiB高 | API峰值确实改善；若oldpaging才可有FPS收益，本raw没paging证据 | 按frame记录active/candidate/retiring/pendingpool/upload/OSdedicatedshared；可先离线对应peak时刻，无需先跑长驻留benchmark |
+| R5 Native执行域风险 | native_surface:643–688、native_surface_lighting:45–59、[FinalPixelAbi](../../engine/src/gpu/FinalPixelAbi.ts)、VSM exact point sampling | 原PCF/motion移入Native高；perpixel lookup/manualSolar/latecarry新增高；占多少Native时间未知，occupancy低 | priorSun scope返工已减live；cache良好/编译优化可消税；A2合并桶不呈显著增加 | 捕获实际每bin完整WGSL/descriptor/像素mask；保持相同完整产品的Sun/Seed/IBL bounded诊断；Nsight可行则register/spill/texture/shared计数，无计数只作时间假设 |
+| R6 测量资格缺陷 | [GPUFrameTiming](../../engine/src/framegraph/GPUFrameTiming.ts):141–181/231–241、FrameProfiler:711；example main:787 | target60、26markers、mod8仅0/4、thermalActive、dirtyAfter均raw高 | 没证明alias/thermal解释全部回退；timestamp完整无overlap反证“全数据坏了” | finalHEAD freshfingerprint，interval1或coprime8、actualjitter/roles、全target与stable分别报告、same workload/thermal/power合格的短paired观察 |
+| R7 容量收益被当运行成本 | [NativeTemporalV2](../../engine/src/render/temporal/NativeTemporalV2.ts):333–374、NativeTemporalSeed allocations、[GPUTextureAllocator](../../engine/src/gpu/GPUTextureAllocator.ts)、ResourceAccounting | histories+8N、store仅−.1875N、APIpeak−140.27MiB高 | API峰值确实改善；若oldpaging才可有FPS收益，本raw没paging证据 | 按frame记录active/candidate/retiring/pendingpool/upload/OSdedicatedshared；可先离线对应peak时刻，无需先跑长驻留benchmark |
 | R8 整帧残留预算 | frameprogram lowering主/shadow Geometry、Aerial、bins；关键geometryhash A=B | 主Geometry/Visibility/HZB未变，B2前段P50 2.258ms；扣全Temporal后WholeP50 17.768ms，高 | 零成本反事实非实际可执行图；冷/非thermal条件可能不同；主/影Geometry混桶容易重复计 | exactsameframe互斥sum与whole预算，保持固定Geometry功能与scene，不以缩场景或关Sun/AO冒称同等whole |
 
 这些没有发现一个已证明造成Whole回退的production数值/生命周期错误；发现了**具体成本模型错估、候选执行税和测量缺项**。个别实现重算不是数值bug，不应以“correctness过了”忽略。B1 P99≈122.7ms是真实有限窗口尾成本，sensor太稀且多pass同时延迟；没有证据指向某个特定shader或VRAM eviction。

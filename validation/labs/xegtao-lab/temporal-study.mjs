@@ -28,7 +28,7 @@ try{
   await page.route('**/__ao-temporal-study.mjs',async route=>route.fulfill({contentType:'text/javascript',
     body:await readFile(new URL('./temporal-study-browser.mjs',import.meta.url),'utf8')}));
   await page.route('**/__ao-source-reference.mjs',async route=>route.fulfill({contentType:'text/javascript',
-    body:await readFile(resolve(root,'OEngine/tests/oracle/xegtao-reference.mjs'),'utf8')}));
+    body:await readFile(resolve(root,'engine/tests/oracle/xegtao-reference.mjs'),'utf8')}));
   await page.setViewportSize({width:1280,height:720});
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/integrated/xegtao-lab/`);
   progress=setInterval(()=>{void page.evaluate(()=>window.__aoLab?.status()).then(async state=>{
@@ -42,8 +42,8 @@ try{
   result.study=await page.evaluate(async root=>{
     const module=await import('/__ao-temporal-study.mjs');
     const reference=await import('/__ao-source-reference.mjs');
-    const shaders=await import(`${location.origin}/@fs/${root}/OEngine/src/shaders/native_temporal_amd.ts`);
-    const views=await import(`${location.origin}/@fs/${root}/OEngine/src/render/RenderTargetViews.ts`);
+    const shaders=await import(`${location.origin}/@fs/${root}/engine/src/shaders/native_temporal_amd.ts`);
+    const views=await import(`${location.origin}/@fs/${root}/engine/src/render/RenderTargetViews.ts`);
     return window.__aoLab.inspect((renderer,renderOnce,camera)=>module.runTemporalStudy(renderer,renderOnce,camera,views.resolveTextureView,reference.sourceDenoise,shaders.NATIVE_TEMPORAL_V2_RESOLVE_WGSL));
   },root.replaceAll('\\','/').replace(/\/$/,''));
   for(const scenario of result.study.results){

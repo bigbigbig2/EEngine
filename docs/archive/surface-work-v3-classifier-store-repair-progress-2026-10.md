@@ -1,8 +1,8 @@
 ---
-id: next-execution/surface-work-v3-classifier-store-repair-progress-2026-10
+id: implementation/surface-work-v3-classifier-store-repair-progress-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 五步修复执行记录
 
@@ -16,7 +16,7 @@ verifies:
 
 FieldStore/SignalStore 独立 state CAS 选唯一 slot writer，payload/key 写完后由后续 dispatch 发布可读状态；没有按首 key word 相等共享 writer，也没有跨 workgroup 自旋。SignalStore packet semantic/spill 与 state/generation 分开；touched epoch CAS 使用实际旧值，同一 submitted frame 至多推进一次 age/confidence。HDR spill 每个 packet 有有界精度位置，不在 spill 满时发布半精度 Inf。容量 profile 包含当前最坏 packet/request/owner 字节。
 
-已运行：`npm --prefix OEngine run build:test`；18 项 `surface-cell-plan / surface-field-store / surface-signal-store / surface-batch-consumption / surface-history-binding` 定向测试通过。真实 Chrome 154 GPU fixture 执行独立代表映射 192 次、FieldStore/SignalStore 各四个同前缀完整 key 碰撞、RESERVED→下一 dispatch PUBLISHED、实际 production packet shader 语法与 planner pipeline 编译，以及 production reconstruct 的 E-only、棋盘 albedo×irradiance×细率 AO、direct residual+E、部分覆盖、空 tile（每例 64 像素）；无 GPU validation/page error。报告 `.local/validation/surface-repair-step-one/repair-step-one-browser.json`。
+已运行：`npm --prefix engine run build:test`；18 项 `surface-cell-plan / surface-field-store / surface-signal-store / surface-batch-consumption / surface-history-binding` 定向测试通过。真实 Chrome 154 GPU fixture 执行独立代表映射 192 次、FieldStore/SignalStore 各四个同前缀完整 key 碰撞、RESERVED→下一 dispatch PUBLISHED、实际 production packet shader 语法与 planner pipeline 编译，以及 production reconstruct 的 E-only、棋盘 albedo×irradiance×细率 AO、direct residual+E、部分覆盖、空 tile（每例 64 像素）；无 GPU validation/page error。报告 `.local/validation/surface-repair-step-one/repair-step-one-browser.json`。
 
 检查期间修复：共享字段 reader 使用 WGSL 保留字 `ref`；GPU fixture AO buffer 不足。修复后只重跑受影响 GPU fixture。最后补正缺失 alpha 的默认值及 FieldStore published gate。
 
@@ -58,7 +58,7 @@ GeometryRecord 唯一 producer 只消费 Geometry 地址产品；14 种语义各
 
 Field/Signal Store 从 narrow unique request 生成完整 key、f32 payload 和可用 canonical certificate；RESERVED 与 epoch-pinned slot 不复用，不将其他 producer 折叠为同 slot。admit→commit→publish refs 为独立 dispatch，满表维持正确 transient。WebGPU 检查发现 writable storage 与 indirect 不能同 buffer；已独立 GPU-copy 发布 512-byte control + program args，全部 count 来自 GPU，无 CPU work 回读。submitted epoch 使用每次编码的 late binding，避免 cached FrameGraph 固定旧 epoch。batch 消费结束再复用 scratch，诊断最后一 batch 合并实际计数并 readback；timing 不运行详细诊断。容量 ledger 逐项列真实 workspace/setup/720-byte record/field values/signal values/demand/indirect/settings/dependency owners，默认 1080p scratch 82,624,960 bytes，总预留 342,671,808 bytes，单份退休 overlap 单列；不以旧名义 stride 冒充占用。
 
-已运行：OEngine typecheck/build/build:test；25 项字段/信号/plan、capacity、batch、scratch resize/retirement、abort/reconstruct 与 timing 定向测试通过；Showcase BenchmarkMetrics 四项通过。真实 Chrome 154 GPU surface-repair-step-four-demand-03 覆盖六模块编译、实际重复完整 key 唯一 producer、empty/all-hit/one field miss/one signal dirty、满表 pinned transient、70000 的 f32 精度和独立 commit。surface-repair-step-four-compose 的六组 E-only、细率棋盘颜色/AO×irradiance、direct residual+E、部分/空/unlit 数值用例通过。surface-repair-step-four-production-07 真实 publication/setup/address/lookup/certificates/classifier→demand→geometry→compiled Appearance→Stores→Lighting→HDR 通过：冷帧 geometry=4、fields=8、signals=10；热帧全部 heavy work=0；只改 environment 后 geometry=4、fields=0、signals=5；三帧完整且相同 HDR，无 GPU validation/page error。
+已运行：EEngine typecheck/build/build:test；25 项字段/信号/plan、capacity、batch、scratch resize/retirement、abort/reconstruct 与 timing 定向测试通过；Showcase BenchmarkMetrics 四项通过。真实 Chrome 154 GPU surface-repair-step-four-demand-03 覆盖六模块编译、实际重复完整 key 唯一 producer、empty/all-hit/one field miss/one signal dirty、满表 pinned transient、70000 的 f32 精度和独立 commit。surface-repair-step-four-compose 的六组 E-only、细率棋盘颜色/AO×irradiance、direct residual+E、部分/空/unlit 数值用例通过。surface-repair-step-four-production-07 真实 publication/setup/address/lookup/certificates/classifier→demand→geometry→compiled Appearance→Stores→Lighting→HDR 通过：冷帧 geometry=4、fields=8、signals=10；热帧全部 heavy work=0；只改 environment 后 geometry=4、fields=0、signals=5；三帧完整且相同 HDR，无 GPU validation/page error。
 
 失败与修复记录保留：production-01 宿主缺少真实 texture allocator；02–04 未及时读取 error scope，覆盖失败；05 定位 storage/indirect 同 buffer 的真实同步域错误；06 修复后 HDR 已正确，诊断宿主重复 getMappedRange 失败；07 修正宿主并覆盖冷/热/provider 更新通过。这些失败不写成通过；冷 certificate family 编译约 62/27 秒属于编译诊断，不是 GPU 帧时间。删除依赖退休 ABI 的旧 demand fixtures，重接独立数字合成用例，没有为旧测试恢复接口。
 

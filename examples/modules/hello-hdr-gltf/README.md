@@ -13,9 +13,9 @@ Asset sources and licenses are recorded in `assets/SOURCE.md`.
 The source GLB remains checked in as the provenance and recook input. To regenerate the runtime products, follow the pinned offline-cook prerequisites in the Bistro example and run:
 
 ```powershell
-node OEngine/tools/build-image-resampler-native.mjs
-node OEngine/tools/cook-offline-scene.mjs examples/modules/hello-hdr-gltf/assets/venice_mask.glb .local/models/hello-hdr-gltf-cooked 4
-node OEngine/tools/verify-offline-scene.mjs .local/models/hello-hdr-gltf-cooked
+node engine/tools/build-image-resampler-native.mjs
+node engine/tools/cook-offline-scene.mjs examples/modules/hello-hdr-gltf/assets/venice_mask.glb .local/models/hello-hdr-gltf-cooked 4
+node engine/tools/verify-offline-scene.mjs .local/models/hello-hdr-gltf-cooked
 ```
 
 Final recook/deployment belongs to E5. Deploy `scene.oescene`, `scene.materials.json`, geometry packs and the complete nested `textures/` directories (schema4 directory JSON plus AVIF/exact items). Runtime uploads decoded images and encodes BC7/BC5/BC4 on the GPU; it does not download final BC texture products. Static assets are emitted by the hello asset plugin. Spark kernels require explicit scoped sources and applicable redistribution rights; local evaluation does not grant production distribution. This sample is not a renderer benchmark or a claim of improved frame time.

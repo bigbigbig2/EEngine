@@ -36,7 +36,7 @@ for (const path of execFileSync(
     "--cached",
     "--others",
     "--exclude-standard",
-    "OEngine/src",
+    "engine/src",
     `examples/${example}`,
     "examples/shared",
     "validation/labs/devtools-integration"

@@ -3,7 +3,7 @@ id: readme
 state: current
 verifies:
   files:
-    - OEngine/src
+    - engine/src
     - validation
     - docs
 ---
@@ -13,10 +13,10 @@ verifies:
 
 ## 架构与模块
 
-- [Native Shading 架构母稿](next-design/eengine-v4-native-shading-2026-10.md)：全局架构不变量。
-- 总体粗路线：[设计](next-design/eengine-feature-expansion-roadmap-2026-10.md) / [执行记录](next-execution/eengine-feature-expansion-execution-2026-10.md)。
-- 当前已启动的 SSSR 重建：[设计](next-design/eengine-sssr-reconstruction-2026-10.md) / [执行记录](next-execution/eengine-sssr-reconstruction-execution-2026-10.md)。本轮仓库清理不继续该算法的实施。
-- Texture Compression：[设计](next-design/eengine-v4-texture-compression-2026-10.md) / [执行记录](next-execution/eengine-v4-texture-compression-execution-2026-10.md)。
+- [Native Shading 架构母稿](architecture/native-shading.md)：全局架构不变量。
+- 总体粗路线：[设计](design/eengine-feature-expansion-roadmap-2026-10.md) / [执行记录](implementation/eengine-feature-expansion-execution-2026-10.md)。
+- 当前已启动的 SSSR 重建：[设计](design/eengine-sssr-reconstruction-2026-10.md) / [执行记录](implementation/eengine-sssr-reconstruction-execution-2026-10.md)。本轮仓库清理不继续该算法的实施。
+- Texture Compression：[设计](design/eengine-v4-texture-compression-2026-10.md) / [执行记录](implementation/eengine-v4-texture-compression-execution-2026-10.md)。
 - [实现与 owner 边界](domains/README.md)、[合同](contracts/README.md)、[验证要求](VALIDATION.md)、[来源与移植](porting/README.md)。
 
 详细单元状态、原失败和未完成验证保留在对应执行记录，不由导航页重复维护。其他模块按用户授权启动；暂停不撤销已有实现，也不把未完成资格改写为通过。新模块从当时源码和成熟实现出发，只维护其实际需要的一对设计/执行文档。
@@ -25,8 +25,9 @@ verifies:
 
 | 位置 | 内容 |
 | --- | --- |
-| next-design/ | 总体路线和模块目标、算法与设计理由 |
-| next-execution/ | 单元实施、实际验证、未完成工作和日期化记录 |
+| architecture/ | 持续有效的当前架构与跨模块不变量，不维护研发代数或施工状态 |
+| design/ | 总体路线和模块目标、算法与设计理由 |
+| implementation/ | 单元实施、实际验证、未完成工作和日期化记录 |
 | domains/ | 已实现原理、owner 边界与缺口，不再对应 domain YAML |
 | contracts/、specs/ | 跨 owner 合同和 ABI |
 | sources/、porting/ | 固定来源、许可证、具体移植映射与采用边界 |

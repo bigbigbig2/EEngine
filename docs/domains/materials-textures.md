@@ -5,27 +5,27 @@ owner: materials-textures
 state: current
 verifies:
   files:
-    - OEngine/src/gpu/TextureResidency.ts
-    - OEngine/src/gpu/VirtualTextureResidency.ts
-    - OEngine/src/gpu/VirtualTextureFeedback.ts
-    - OEngine/src/gpu/GraphicsContext.ts
-    - OEngine/src/assets/ImageTextureSource.ts
-    - OEngine/src/assets/ImageTexturePages.ts
-    - OEngine/src/assets/PcMaterialTextures.ts
-    - OEngine/src/assets/codec
-    - OEngine/src/assets/web-cook/WebCookSceneSource.ts
-    - OEngine/src/loaders/gltf
-    - OEngine/src/gpu/NativeMaterialBindings.ts
-    - OEngine/src/gpu/GpuNativeMaterialScene.ts
-    - OEngine/src/gpu/GpuNativeMaterialPublication.ts
-    - OEngine/src/render/surface/NativeVisibilityPass.ts
-    - OEngine/src/render/vsm/VsmAtlasRasterPass.ts
-    - OEngine/src/render/temporal/NativeTemporalSeed.ts
-    - OEngine/src/gpu/GpuAuthoredEnvironment.ts
-    - OEngine/src/render/pipeline/RendererCore.ts
-    - OEngine/src/gpu/NativeMaterialPhysicalBanks.ts
-    - OEngine/src/material/CanonicalMaterial.ts
-    - OEngine/src/assets/AssetLoadBatch.ts
+    - engine/src/gpu/TextureResidency.ts
+    - engine/src/gpu/VirtualTextureResidency.ts
+    - engine/src/gpu/VirtualTextureFeedback.ts
+    - engine/src/gpu/GraphicsContext.ts
+    - engine/src/assets/ImageTextureSource.ts
+    - engine/src/assets/ImageTexturePages.ts
+    - engine/src/assets/PcMaterialTextures.ts
+    - engine/src/assets/codec
+    - engine/src/assets/web-cook/WebCookSceneSource.ts
+    - engine/src/loaders/gltf
+    - engine/src/gpu/NativeMaterialBindings.ts
+    - engine/src/gpu/GpuNativeMaterialScene.ts
+    - engine/src/gpu/GpuNativeMaterialPublication.ts
+    - engine/src/render/surface/NativeVisibilityPass.ts
+    - engine/src/render/vsm/VsmAtlasRasterPass.ts
+    - engine/src/render/temporal/NativeTemporalSeed.ts
+    - engine/src/gpu/GpuAuthoredEnvironment.ts
+    - engine/src/render/pipeline/RendererCore.ts
+    - engine/src/gpu/NativeMaterialPhysicalBanks.ts
+    - engine/src/material/CanonicalMaterial.ts
+    - engine/src/assets/AssetLoadBatch.ts
     - examples/integrated/dungeon-warkarma-texture-compression/cooked-scene.ts
 ---
 
@@ -67,4 +67,4 @@ Environment/HDR/IBL及其GPUTextureManager/MipmapGenerator保持各自真实owne
 
 ## 来源与验证导航
 
-来源pin、license、具体函数与移植/本地glue差异见[来源账本](../porting/next-renderer.md#extreme-web-asset-compression-2026-10-20)。实际已运行与未运行结果只读[当前执行§12](../next-execution/eengine-extreme-web-asset-compression-execution-2026-10.md#12-本轮p准备记录与后续实施结果)；历史纹理/VT执行记录不约束当前owner或要求恢复旧ABI。当前设计见[极致资产压缩](../next-design/eengine-extreme-web-asset-compression-2026-10.md)，全局不变量见[V4母稿](../next-design/eengine-v4-native-shading-2026-10.md)。
+来源pin、license、具体函数与移植/本地glue差异见[来源账本](../porting/renderer.md#extreme-web-asset-compression-2026-10-20)。实际已运行与未运行结果只读[当前执行§12](../implementation/eengine-extreme-web-asset-compression-execution-2026-10.md#12-本轮p准备记录与后续实施结果)；历史纹理/VT执行记录不约束当前owner或要求恢复旧ABI。当前设计见[极致资产压缩](../design/eengine-extreme-web-asset-compression-2026-10.md)，全局不变量见[V4母稿](../architecture/native-shading.md)。

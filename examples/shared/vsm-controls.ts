@@ -3,8 +3,8 @@ import {
   type VsmSettings,
   type VsmFilterMode,
   type VsmDebugView
-} from "../../OEngine/src/render/vsm/VsmSettings.ts";
-import type { Renderer } from "../../OEngine/src/index.ts";
+} from "../../engine/src/render/vsm/VsmSettings.ts";
+import type { Renderer } from "../../engine/src/index.ts";
 
 const controls = [
   ["vsm-radius", "filterRadiusTexels"],

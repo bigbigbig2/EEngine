@@ -4,7 +4,7 @@ import {
   OrbitControls,
   PerspectiveCamera,
   Renderer
-} from "../../../OEngine/src/index.ts";
+} from "../../../engine/src/index.ts";
 import { createBasicCubeScene } from "./scene.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 

@@ -5,35 +5,35 @@ owner: virtual-assets
 state: current
 verifies:
   files:
-    - OEngine/src/gpu/GeometryProductAdmission.ts
-    - OEngine/src/gpu/GeometryProductMultiRuntime.ts
-    - OEngine/src/gpu/GeometryProductGpuAbiV1.ts
-    - OEngine/src/render/program/FrameProgramLowering.ts
-    - OEngine/src/gpu/GeometryPageStreamingRuntime.ts
-    - OEngine/src/gpu/GraphicsContext.ts
-    - OEngine/src/render/SceneRefinement.ts
-    - OEngine/src/render/vsm/VsmGeometryRaster.ts
-    - OEngine/src/shaders/vsm_geometry.ts
-    - OEngine/src/shaders/vsm_allocate_pages.ts
-    - OEngine/src/gpu/GeometryPageScheduler.ts
-    - OEngine/src/gpu/GeometryDemandReadbackRing.ts
-    - OEngine/src/gpu/GeometryProductResidencyProfile.ts
-    - OEngine/src/gpu/GeometryProductBytePool.ts
-    - OEngine/src/gpu/VirtualGeometryResidency.ts
-    - OEngine/src/gpu/GeometryQueryCut.ts
-    - OEngine/src/gpu/GeometryQueryWorkingSet.ts
-    - OEngine/src/gpu/GeometryQueryCoverage.ts
-    - OEngine/src/gpu/GeometryQueryDirectory.ts
-    - OEngine/src/render/surface/SurfaceV4.ts
-    - OEngine/src/render/pipeline/RendererCore.ts
-    - OEngine/src/assets/geometry-product/GeometryProductWorkload.ts
-    - OEngine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts
-    - OEngine/src/assets/geometry-product/GeometryProductResidentAttributes.ts
-    - OEngine/src/shaders/geometry_source_decode.ts
-    - OEngine/src/assets/geometry-product/GeometryProductV1.ts
-    - OEngine/src/assets/geometry-product/OegPackProductProvider.ts
-    - OEngine/src/assets/geometry-product/GeometryProductQuerySection.ts
-    - OEngine/src/gpu/GeometryQueryDomain.ts
+    - engine/src/gpu/GeometryProductAdmission.ts
+    - engine/src/gpu/GeometryProductMultiRuntime.ts
+    - engine/src/gpu/GeometryProductGpuAbiV1.ts
+    - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/gpu/GeometryPageStreamingRuntime.ts
+    - engine/src/gpu/GraphicsContext.ts
+    - engine/src/render/SceneRefinement.ts
+    - engine/src/render/vsm/VsmGeometryRaster.ts
+    - engine/src/shaders/vsm_geometry.ts
+    - engine/src/shaders/vsm_allocate_pages.ts
+    - engine/src/gpu/GeometryPageScheduler.ts
+    - engine/src/gpu/GeometryDemandReadbackRing.ts
+    - engine/src/gpu/GeometryProductResidencyProfile.ts
+    - engine/src/gpu/GeometryProductBytePool.ts
+    - engine/src/gpu/VirtualGeometryResidency.ts
+    - engine/src/gpu/GeometryQueryCut.ts
+    - engine/src/gpu/GeometryQueryWorkingSet.ts
+    - engine/src/gpu/GeometryQueryCoverage.ts
+    - engine/src/gpu/GeometryQueryDirectory.ts
+    - engine/src/render/surface/NativeSurface.ts
+    - engine/src/render/pipeline/RendererCore.ts
+    - engine/src/assets/geometry-product/GeometryProductWorkload.ts
+    - engine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts
+    - engine/src/assets/geometry-product/GeometryProductResidentAttributes.ts
+    - engine/src/shaders/geometry_source_decode.ts
+    - engine/src/assets/geometry-product/GeometryProductV1.ts
+    - engine/src/assets/geometry-product/OegPackProductProvider.ts
+    - engine/src/assets/geometry-product/GeometryProductQuerySection.ts
+    - engine/src/gpu/GeometryQueryDomain.ts
 ---
 # Virtual Assets
 
@@ -45,11 +45,11 @@ verifies:
 
 2026-10-14以`2caf5fe2`核对：Product驻留保留原始紧凑Page，每页一个256KiB物理槽，不展开96B/vertex属性。准入扫描布局/索引、层次work bound和position/half-UV有限值；GPU直接解码并恢复完整format状态。未预验证source在异步digest前取得自有字节/身份快照，校验和上传消费同一快照；可信adapter明确区分真实SHA digest和CRC-only策略。几何页ABI/调度不等于未来纹理VT页，不能因两者都有“页”而合并owner。
 
-已核对入口为 [GeometryProductAdmission](../../OEngine/src/gpu/GeometryProductAdmission.ts)、[GeometryProductMultiRuntime](../../OEngine/src/gpu/GeometryProductMultiRuntime.ts)、VirtualGeometrySceneSourceV1、FrameProgramLowering 和当前 Product GPU ABI。
+已核对入口为 [GeometryProductAdmission](../../engine/src/gpu/GeometryProductAdmission.ts)、[GeometryProductMultiRuntime](../../engine/src/gpu/GeometryProductMultiRuntime.ts)、VirtualGeometrySceneSourceV1、FrameProgramLowering 和当前 Product GPU ABI。
 
-Loader/Cooker 提供 Product descriptor/pages；admission 负责验证/激活，multi-runtime 管理 Product/shard slots 与 replacement/release，residency 发布当前页位置。FrameProgramLowering 将 virtual metadata/banks 与选中 frame geometry 传给唯一 SurfaceV4；GPU hierarchy/work/raster 消费当前产品，不由 Loader 长期持有 GPU owner。
+Loader/Cooker 提供 Product descriptor/pages；admission 负责验证/激活，multi-runtime 管理 Product/shard slots 与 replacement/release，residency 发布当前页位置。FrameProgramLowering 将 virtual metadata/banks 与选中 frame geometry 传给唯一 NativeSurface；GPU hierarchy/work/raster 消费当前产品，不由 Loader 长期持有 GPU owner。
 
-当前 GeometryProductGpuAbiV1 数值版本为6：16B page-location发布bank/flags、16B对齐byte offset、完整generation与有效payload bytes，header word12为实际bankByteCapacity。GeometryProductBytePool使用完整OffsetAllocator移植按有效前缀分配，不再保留物理256KiB slot owner；四bank与metadata初始容量由Cooked目录规划。普通帧扩容保持活页offset和各section record index，候选epoch使Visibility/Temporal Occlusion/VSM及Surface的绑定重建，abort回旧代，成功fence后退旧buffer。逻辑页、在当时保持hash/LZ4/Worker与原始顶点格式；E4现行传输已切Zstd/raw与SoA4。GRS-3已在真实Renderer检查bank/metadata增长、abort/retry与opaque/MASK/Surface/VSM消费；独立原始Page解码、完整Bistro/Dungeon启动/收敛与卸载也有集中记录。成本、原失败与测量限制只读[GRS执行](../next-execution/eengine-geometry-residency-startup-execution-2026-10.md)，不由局部检查推导4GB或整Renderer性能资格。
+当前 GeometryProductGpuAbiV1 数值版本为6：16B page-location发布bank/flags、16B对齐byte offset、完整generation与有效payload bytes，header word12为实际bankByteCapacity。GeometryProductBytePool使用完整OffsetAllocator移植按有效前缀分配，不再保留物理256KiB slot owner；四bank与metadata初始容量由Cooked目录规划。普通帧扩容保持活页offset和各section record index，候选epoch使Visibility/Temporal Occlusion/VSM及Surface的绑定重建，abort回旧代，成功fence后退旧buffer。逻辑页、在当时保持hash/LZ4/Worker与原始顶点格式；E4现行传输已切Zstd/raw与SoA4。GRS-3已在真实Renderer检查bank/metadata增长、abort/retry与opaque/MASK/Surface/VSM消费；独立原始Page解码、完整Bistro/Dungeon启动/收敛与卸载也有集中记录。成本、原失败与测量限制只读[GRS执行](../implementation/eengine-geometry-residency-startup-execution-2026-10.md)，不由局部检查推导4GB或整Renderer性能资格。
 
 Web/Offline/procedural Scene mapper 读取完整 immutable descriptor，按真实 asset forest 与 instance multiplicity 发布 depth/队列上界，合并不再 clamp；RenderWorld 在创建 Scene 资源前检查协商 buffer/binding/dispatch 与 Visibility work namespace。Resident decoder 核实实际 group header 的 meshlet count 与 descriptor 一致，防止页内容突破已声明 work 上界。空 instance list 明确拒绝。合法 page fixtures 已覆盖当前 admission/residency/multi-runtime 的 targeted 合同；原失败记录和仍未关闭的缺口保留在执行计划，不能视为完整 streaming 规模验收。
 
@@ -69,7 +69,7 @@ Scene卸载区分caller admission与Renderer创建/recovery replay的Product责�
 
 当前 vertex cook profile 为 `static-pbr-soa-f32-v8`，query recipe 为 `shared-meshlet-source-remap-cut-v3`，WASM input ABI7。raw Product/OEGPACK 不再携带无 runtime reader 的64B/triangle continuity；旧flag bits6/7明确要求recook，旧WASM ABI在规划前拒绝。cook内部 seam/domain/lineage/误差数学保留，float32 position及normal/tangent/UV/color编码不变。新真实payload bytes参与分组与LOD acceptance，可能改变cut和page packing；不能据删除字段直接推断质量或整bank VRAM收益。实际验证和限制只读执行计划G2.2。
 
-SCGI query 扩展采用同一 schema3 Product，runtime profile 为 `oengine-vg-v3-soa4-query3`：OGQ2 v3 section含160B header、32B/asset、80B/cluster、完整 source primitive/vertex remap与内容SHA256，native/portable/pthread producer一致更新。admission在异步等待前复制provider metadata，摘要校验在GPU分配和page IO前完成；Worker resident receipt绑定同一query内容摘要，不能把另一份descriptor的验证结果用于上传。query lease保持原始四bank/page payload，并派生按binding limit分段的v2地址目录，内含所选三角形的source remap；group/meshlet和属性解码仍共用raster helper。GPU世界域需求经独立分窗延迟ring归并为asset局部包络，cut选择相交clusters并只retain其pages；请求沿现有scheduler及普通frame publication，未齐备不能形成完整lease，普通压力eviction不挑选仍被query持有的页。当前实例与cut包络不匹配、越域ray、未支持形变均为unknown。现有Product coarse没有保真证明，critical条件强制精确叶节点，不能据误差预算宣称已支持有损coarse减量。全空cut消费和scene提交/中止/退休具有独立owner；这不代表默认生产GI已接通。详细单元状态只读[SCGI执行](../next-execution/eengine-surface-cache-gi-execution-2026-10.md)。
+SCGI query 扩展采用同一 schema3 Product，runtime profile 为 `eengine-vg-v3-soa4-query3`：OGQ2 v3 section含160B header、32B/asset、80B/cluster、完整 source primitive/vertex remap与内容SHA256，native/portable/pthread producer一致更新。admission在异步等待前复制provider metadata，摘要校验在GPU分配和page IO前完成；Worker resident receipt绑定同一query内容摘要，不能把另一份descriptor的验证结果用于上传。query lease保持原始四bank/page payload，并派生按binding limit分段的v2地址目录，内含所选三角形的source remap；group/meshlet和属性解码仍共用raster helper。GPU世界域需求经独立分窗延迟ring归并为asset局部包络，cut选择相交clusters并只retain其pages；请求沿现有scheduler及普通frame publication，未齐备不能形成完整lease，普通压力eviction不挑选仍被query持有的页。当前实例与cut包络不匹配、越域ray、未支持形变均为unknown。现有Product coarse没有保真证明，critical条件强制精确叶节点，不能据误差预算宣称已支持有损coarse减量。全空cut消费和scene提交/中止/退休具有独立owner；这不代表默认生产GI已接通。详细单元状态只读[SCGI执行](../implementation/eengine-surface-cache-gi-execution-2026-10.md)。
 
 来源及阶段映射集中在[geometry ledger](../porting/geometry.md)，既有 ABI/容器细节保留在对应 specs。本页不复制旧 Phase 标签、固定 asset 字节数、预算或 claim accepted 状态。
 

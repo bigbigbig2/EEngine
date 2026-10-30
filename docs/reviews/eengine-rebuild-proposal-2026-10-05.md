@@ -1,7 +1,7 @@
 ---
 id: eengine-rebuild-proposal-2026-10-05
 state: history
-supersededBy: ../next-design/eengine-extreme-performance-rebuild-2026-10.md
+supersededBy: ../design/eengine-extreme-performance-rebuild-2026-10.md
 ---
 
 # EEngine 极致性能重构临时设计报告
@@ -9,11 +9,11 @@ supersededBy: ../next-design/eengine-extreme-performance-rebuild-2026-10.md
 日期：2026-10-05。源码快照：`09449d6d98b33a89b200bd71d5faaf8140149779`。
 
 > **状态：已并入母稿，本文保留为历史记录。** 用户于 2026-10-05 采纳本文并追加三处调整，成果为
-> [极致性能重建设计](../next-design/eengine-extreme-performance-rebuild-2026-10.md)（母稿）与
-> [重建执行计划](../next-execution/eengine-extreme-performance-rebuild-execution-2026-10.md)。
+> [极致性能重建设计](../design/eengine-extreme-performance-rebuild-2026-10.md)（母稿）与
+> [重建执行计划](../implementation/eengine-extreme-performance-rebuild-execution-2026-10.md)。
 > 母稿取代本文作为架构依据；本文保留当时的问题归因、成本账与完整论证过程，供追溯。
 
-性质：独立分析与设计建议，不是已批准架构、执行计划或 Phase 延续。不纳入 `docs/next-design/`，不修改 workstream、AGENTS、生产代码或测试。此前讨论已停止；本文不把助手提案转成用户决定。本次未使用 skill。
+性质：独立分析与设计建议，不是已批准架构、执行计划或 Phase 延续。不纳入 `docs/design/`，不修改 workstream、AGENTS、生产代码或测试。此前讨论已停止；本文不把助手提案转成用户决定。本次未使用 skill。
 
 ## 1. 核心判断
 
@@ -98,7 +98,7 @@ GPU 数据使用 full per-pass timestamps，CPU 数据包含原生 API wrapper �
 | `182fd51e` | 中间 Probe/Worker/Resolve 没有在 Dungeon 有效减少样本；转向稳定地址、一次几何准备、材质编译和独立稀疏照明 |
 | `13c536ca` | Appearance 每可见像素生成 task 并恢复几何，Lighting 再做全屏 prepare；提出唯一记录、lookup 前移、miss-only 和 cheap reconstruct |
 
-历史 `e7296be9:OEngine/src/gpu/GpuAppearancePublication.ts::encodeDemand()` 的实际顺序确实是 demand → scatter → geometry inputs → cache stages。命中不能省掉已执行的前置几何恢复。
+历史 `e7296be9:engine/src/gpu/GpuAppearancePublication.ts::encodeDemand()` 的实际顺序确实是 demand → scatter → geometry inputs → cache stages。命中不能省掉已执行的前置几何恢复。
 
 因此：当前 V3 实现的问题不能成为恢复旧执行模式的依据。原 V3 也并没有要求简单已有纹理再存一份等价闭包。
 
@@ -108,7 +108,7 @@ GPU 数据使用 full per-pass timestamps，CPU 数据包含原生 API wrapper �
 
 ### 3.1 固定容量把 Surface 变成数千命令的流水线
 
-源码：[SurfaceOptimizationCapacity.ts](D:/code/EEngine/OEngine/src/gpu/SurfaceOptimizationCapacity.ts:121)、[SurfaceCellClassifierPass.ts](D:/code/EEngine/OEngine/src/render/surface/SurfaceCellClassifierPass.ts:230)、[SurfaceWorkRuntime.ts](D:/code/EEngine/OEngine/src/render/surface/SurfaceWorkRuntime.ts:197)。
+源码：[SurfaceOptimizationCapacity.ts](D:/code/EEngine/engine/src/gpu/SurfaceOptimizationCapacity.ts:121)、[SurfaceCellClassifierPass.ts](D:/code/EEngine/engine/src/render/surface/SurfaceCellClassifierPass.ts:230)、[SurfaceWorkRuntime.ts](D:/code/EEngine/engine/src/render/surface/SurfaceWorkRuntime.ts:197)。
 
 当前 512 MiB envelope 将稳定 scratch 与一次 retired overlap 一起收费；1080p 最终仅容纳 700 tiles，固定展开 47 批。每批重新编码 setup、facts、lookup、proof、分类、demand、store 和重建。
 
@@ -120,7 +120,7 @@ GPU 数据使用 full per-pass timestamps，CPU 数据包含原生 API wrapper �
 
 ### 3.2 管理缓存比重算结果贵
 
-源码：[Field Store ABI](D:/code/EEngine/OEngine/src/gpu/GpuSurfaceFieldStoreAbi.ts:6)、[Signal Store ABI](D:/code/EEngine/OEngine/src/gpu/GpuSurfaceSignalStoreAbi.ts:5)、`surface_field_lookup.ts`、`surface_signal_lookup.ts`、`surface_demand.ts`。
+源码：[Field Store ABI](D:/code/EEngine/engine/src/gpu/GpuSurfaceFieldStoreAbi.ts:6)、[Signal Store ABI](D:/code/EEngine/engine/src/gpu/GpuSurfaceSignalStoreAbi.ts:5)、`surface_field_lookup.ts`、`surface_signal_lookup.ts`、`surface_demand.ts`。
 
 Field key 32 words、entry 256 B；Signal key 72 words、entry 352 B，结果 payload 只有 16 B。还要支付 probing、support、writer nomination、resolve、admission 和 publish。
 
@@ -142,7 +142,7 @@ Field key 32 words、entry 256 B；Signal key 72 words、entry 352 B，结果 pa
 
 ### 3.4 FrameGraph 的 CPU 执行复杂度错误
 
-源码：[FrameGraph.ts::executeCompiled](D:/code/EEngine/OEngine/src/framegraph/FrameGraph.ts:885)。
+源码：[FrameGraph.ts::executeCompiled](D:/code/EEngine/engine/src/framegraph/FrameGraph.ts:885)。
 
 每个节点后扫描全部 resource registry，检查 `entry.last === pass`。当前约 2,689×1,603，431 万次 entry 判断/帧。
 
@@ -152,7 +152,7 @@ Field key 32 words、entry 256 B；Signal key 72 words、entry 352 B，结果 pa
 
 ### 3.5 Geometry 与未来效果没有统一正确的工作域
 
-源码：[VirtualGeometrySceneSourceV1.ts](D:/code/EEngine/OEngine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts:164)、[PackedVisibilityPass.ts](D:/code/EEngine/OEngine/src/render/passes/PackedVisibilityPass.ts:462)、`RendererCore.ts`、`SurfaceLightingWorkPass.ts`、VSM caster shaders。
+源码：[VirtualGeometrySceneSourceV1.ts](D:/code/EEngine/engine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts:164)、[PackedVisibilityPass.ts](D:/code/EEngine/engine/src/render/passes/PackedVisibilityPass.ts:462)、`RendererCore.ts`、`SurfaceLightingWorkPass.ts`、VSM caster shaders。
 
 Product 描述硬编码 hierarchy depth 64，编码 65 hierarchy passes；Product previous HZB 被设为 null。普通相机变化又清掉 HZB。Local-light cluster overflow 会退化为每 shading sample 遍历全部 active lights。
 

@@ -1,16 +1,16 @@
 ---
 id: performance/vsm-receiver-word-aggregation-2026-10-11
 state: history
-supersededBy: ../next-execution/eengine-vsm-quality-execution-2026-10.md
+supersededBy: ../implementation/eengine-vsm-quality-execution-2026-10.md
 verifies:
   files:
-    - OEngine/src/shaders/vsm_receiver_demand.ts
-    - OEngine/src/render/vsm/VsmReceiverDemandPass.ts
-    - OEngine/src/render/vsm/VsmCapabilities.ts
-    - OEngine/tests/oracle/vsm-receiver-aggregation-gpu.mjs
-    - OEngine/tests/oracle/performance-diagnostic-gpu.mjs
-    - OEngine/tests/oracle/vsm-quality-contract-gpu.mjs
-    - OEngine/tests/contract/performance-diagnostic-shaders.test.mjs
+    - engine/src/shaders/vsm_receiver_demand.ts
+    - engine/src/render/vsm/VsmReceiverDemandPass.ts
+    - engine/src/render/vsm/VsmCapabilities.ts
+    - engine/tests/oracle/vsm-receiver-aggregation-gpu.mjs
+    - engine/tests/oracle/performance-diagnostic-gpu.mjs
+    - engine/tests/oracle/vsm-quality-contract-gpu.mjs
+    - engine/tests/contract/performance-diagnostic-shaders.test.mjs
     - validation/tools/vsm-receiver-statistics.mjs
     - validation/tools/vsm-receiver-statistics.test.mjs
     - tools/gpu-oracle/registry.mjs

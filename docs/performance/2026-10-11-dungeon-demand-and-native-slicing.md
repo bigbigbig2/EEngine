@@ -1,15 +1,15 @@
 ---
 id: performance/dungeon-demand-and-native-slicing-2026-10-11
-state: current
+state: history
 verifies:
   files:
-    - OEngine/src/gpu/GeometryPageDemandAbiV1.ts
-    - OEngine/src/gpu/GeometryPageScheduler.ts
-    - OEngine/src/gpu/GeometryPageStreamingRuntime.ts
-    - OEngine/src/gpu/GpuNativeMaterialScene.ts
-    - OEngine/src/shaders/native_surface.ts
-    - OEngine/src/shaders/vsm_receiver_demand.ts
-    - OEngine/src/render/vsm/VsmReceiverDemandPass.ts
+    - engine/src/gpu/GeometryPageDemandAbiV1.ts
+    - engine/src/gpu/GeometryPageScheduler.ts
+    - engine/src/gpu/GeometryPageStreamingRuntime.ts
+    - engine/src/gpu/GpuNativeMaterialScene.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/vsm_receiver_demand.ts
+    - engine/src/render/vsm/VsmReceiverDemandPass.ts
     - examples/integrated/dungeon-warkarma-texture-compression/main.ts
     - examples/integrated/dungeon-warkarma-texture-compression/vite.config.ts
     - validation/tools/run-dungeon-performance.mjs
@@ -51,7 +51,7 @@ CPU同步render不包括全部反馈/DOM/驱动成本。第一套无timestamp正
 
 新链：`consumeCompleted` → `ingestDemandReadback` → **一次header/ABI解码和entry合法性检查** → reusable `GeometryPageDemandBatchV1` → scheduler使用`uniqueIndices`、residency使用原序numeric records。每entry四个u32，slot/generation/page全部独立保留；没有将身份打包进浮点number或截断。原始record的次数/顺序保留，residency没有错误地消费dedup结果。两个consumer同步完成后才复用scratch。
 
-关键实现：[ABI/batch](../../OEngine/src/gpu/GeometryPageDemandAbiV1.ts)，[scheduler](../../OEngine/src/gpu/GeometryPageScheduler.ts)，[runtime](../../OEngine/src/gpu/GeometryPageStreamingRuntime.ts)。numeric identity sort → linear dedup → priority sort；同identity最高score胜出、同score首项胜出。最终原有score/slot/page排序和跨generation稳定插入顺序保留，不能擅自新增generation tie-break。只给新建/升优先级的长期scheduler operation物化对象。
+关键实现：[ABI/batch](../../engine/src/gpu/GeometryPageDemandAbiV1.ts)，[scheduler](../../engine/src/gpu/GeometryPageScheduler.ts)，[runtime](../../engine/src/gpu/GeometryPageStreamingRuntime.ts)。numeric identity sort → linear dedup → priority sort；同identity最高score胜出、同score首项胜出。最终原有score/slot/page排序和跨generation稳定插入顺序保留，不能擅自新增generation tie-break。只给新建/升优先级的长期scheduler operation物化对象。
 
 删除：第二次ABI decode/validation、raw反馈对象阵列、逐entry DataView、dedup composite字符串/Map、dedup重复validate。**没有删除排序**：新增identity sort，原priority sort变为numeric indices；persistent operation的`generation:page` key、readback复制、readback/frame排序、touchPage、scheduler生命周期仍在。consumer各自的产品generation/slot/页界限检查是不同owner的检查，仍保留。Dungeon scheduler的`deduplicated=0`，收益并非大量重复demand被删；GPU已经有Product-local mask。
 

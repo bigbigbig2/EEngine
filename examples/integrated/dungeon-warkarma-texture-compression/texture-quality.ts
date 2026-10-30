@@ -1,4 +1,4 @@
-import type { GpuRenderWorldRuntime } from "../../../OEngine/src/gpu/GpuRenderWorld.js";
+import type { GpuRenderWorldRuntime } from "../../../engine/src/gpu/GpuRenderWorld.js";
 
 /** Published programs/products are immutable. Replacement, append and resync
  * create a new runtime; release drops the cached publication and summary. */

@@ -1,14 +1,14 @@
 ---
-id: next-execution/surface-work-v3-cost-bounded-final-refactor-phase0-inventory-2026-10
+id: implementation/surface-work-v3-cost-bounded-final-refactor-phase0-inventory-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 Phase 0：冻结身份、消费矩阵与物理容量清单
 
 日期：2026-10-04（Asia/Hong_Kong）。范围：Phase 0 静态核对，不修改渲染生产代码，不运行新 GPU/benchmark。
 
-对应[最终设计](../next-design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)与[执行计划](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)§3。本文是面向重构的日期化源码清单，不是稳定 ABI，也不把预算示例写成已分配产品。
+对应[最终设计](../design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)与[执行计划](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)§3。本文是面向重构的日期化源码清单，不是稳定 ABI，也不把预算示例写成已分配产品。
 
 ## 1. 身份冻结与证据口径
 
@@ -17,10 +17,10 @@ verifies:
 | Phase 0 开始 HEAD | bc2747084f04f758ede7f3240ffff70e52ae21ae |
 | 生产代码基线 | 14c170785505b316c273a8aed0257fe22056b0d3 |
 | 开始工作树 | clean |
-| 本次生产代码范围 | 不改 OEngine/src、Showcase 和现有 GPU runners |
+| 本次生产代码范围 | 不改 engine/src、Showcase 和现有 GPU runners |
 | 历史 run06 | daaed9c7303a90e1658265e77e5cda02d63921b4 + 当时 dirty；保留原记录 |
 | run06 613 份源码指纹 | 本次重新逐文件 SHA256 核对，全部一致 |
-| Phase 0 扩展指纹 | OEngine/src、Showcase、相关 validation lab 共 640 个 tracked 文件 |
+| Phase 0 扩展指纹 | engine/src、Showcase、相关 validation lab 共 640 个 tracked 文件 |
 | 归档生成WGSL | 31份文件SHA256与run06 shaders记录一致，逐文件冻结 |
 | 本次新增资料 | 本清单、执行状态/来源记录及本机静态 JSON |
 
@@ -47,7 +47,7 @@ report.complete=true、errors=[]、sourceDrift=false、accepted=false。历史 t
 
 ## 2. 当前数据流与资源边
 
-权威 composition：[SurfaceWorkRuntime.ts](../../OEngine/src/render/surface/SurfaceWorkRuntime.ts)；前端：[SurfaceCellClassifierPass.ts](../../OEngine/src/render/surface/SurfaceCellClassifierPass.ts)。
+权威 composition：[SurfaceWorkRuntime.ts](../../engine/src/render/surface/SurfaceWorkRuntime.ts)；前端：[SurfaceCellClassifierPass.ts](../../engine/src/render/surface/SurfaceCellClassifierPass.ts)。
 
 ~~~
 publication dependency epoch：lookup→reserve→commit→resolve
@@ -120,7 +120,7 @@ FrameGraph.ts::get/release在command-local availableBuffers中按compatible usag
 
 ## 3. 当前布局精算
 
-依据：[GpuSurfaceCellPlanAbi.ts](../../OEngine/src/gpu/GpuSurfaceCellPlanAbi.ts)、[GpuSurfaceDemandAbi.ts](../../OEngine/src/gpu/GpuSurfaceDemandAbi.ts)、[SurfaceOptimizationCapacity.ts](../../OEngine/src/gpu/SurfaceOptimizationCapacity.ts)、[GpuSurfaceCellGeometryAbi.ts](../../OEngine/src/gpu/GpuSurfaceCellGeometryAbi.ts)。
+依据：[GpuSurfaceCellPlanAbi.ts](../../engine/src/gpu/GpuSurfaceCellPlanAbi.ts)、[GpuSurfaceDemandAbi.ts](../../engine/src/gpu/GpuSurfaceDemandAbi.ts)、[SurfaceOptimizationCapacity.ts](../../engine/src/gpu/SurfaceOptimizationCapacity.ts)、[GpuSurfaceCellGeometryAbi.ts](../../engine/src/gpu/GpuSurfaceCellGeometryAbi.ts)。
 
 本次在内存调用这些纯planner（TypeScript转译仅用于静态函数加载，不写build产物、不运行项目build/tests），显式假设maxBuffer=256MiB、storageBinding=128MiB、textureDimension=8192。不是新GPU查询/浏览器limit证明。
 
@@ -193,7 +193,7 @@ Store4ways满/epoch pinned：不准入，保留transient result；reserved paylo
 
 ## 4. Geometry 14类输入的真实消费矩阵
 
-依据：[appearance_demand_inputs.ts](../../OEngine/src/shaders/appearance_demand_inputs.ts)、[appearance_surface_demand.ts](../../OEngine/src/shaders/appearance_surface_demand.ts)、[SurfaceGeometryPass.ts](../../OEngine/src/render/surface/SurfaceGeometryPass.ts)、[SurfaceLightingWorkPass.ts](../../OEngine/src/render/surface/SurfaceLightingWorkPass.ts)。
+依据：[appearance_demand_inputs.ts](../../engine/src/shaders/appearance_demand_inputs.ts)、[appearance_surface_demand.ts](../../engine/src/shaders/appearance_surface_demand.ts)、[SurfaceGeometryPass.ts](../../engine/src/render/surface/SurfaceGeometryPass.ts)、[SurfaceLightingWorkPass.ts](../../engine/src/render/surface/SurfaceLightingWorkPass.ts)。
 
 C/X/Y指center与相邻一像素实际有限差分位置的值，不是“中心值+解析gradient”。Appearance输入装载受missing output对应inputMasks控制；coordinate preparation对texture/product坐标祖先完整追踪，嵌套texture坐标也不能删邻值。
 
@@ -241,7 +241,7 @@ kind7/10、5/11、6/12可共享物理storage，但保留独立semantic mask和DA
 
 ## 5. Field 15项的依赖、常量、cache与proof
 
-权威序号：[GpuAppearanceFieldAbi.ts](../../OEngine/src/gpu/GpuAppearanceFieldAbi.ts)；Standard表达式：[StandardAppearanceGraph.ts](../../OEngine/src/material/StandardAppearanceGraph.ts)；任意graph的实际closure必须以compiler DAG为准，不能把本表Standard假设硬编码为全部材质依赖。
+权威序号：[GpuAppearanceFieldAbi.ts](../../engine/src/gpu/GpuAppearanceFieldAbi.ts)；Standard表达式：[StandardAppearanceGraph.ts](../../engine/src/material/StandardAppearanceGraph.ts)；任意graph的实际closure必须以compiler DAG为准，不能把本表Standard假设硬编码为全部材质依赖。
 
 | field / width | Standard实际输入 | 缺输出default | 当前消费 / 新profile注意 |
 |---|---|---|---|
@@ -296,7 +296,7 @@ Phase1补静态cost profile（实际完整DAG ops、unique query、内层visits�
 
 ## 6. 六类Signal的真实依赖与数值合同
 
-依据：[surface_signal_request.ts](../../OEngine/src/shaders/surface_signal_request.ts)、surface_cell_production_facts::cell_signal_dependencies、SurfaceLightingWorkPass、GpuSurfaceSignalPacketAbi、SurfaceReconstructionPass。
+依据：[surface_signal_request.ts](../../engine/src/shaders/surface_signal_request.ts)、surface_cell_production_facts::cell_signal_dependencies、SurfaceLightingWorkPass、GpuSurfaceSignalPacketAbi、SurfaceReconstructionPass。
 
 以下是当前fields mask，不是重构后最小公式依赖。需区分shared worker/joint finite guard依赖与正常lobe依赖。
 
@@ -454,7 +454,7 @@ R65536/32batch/512MiB存在可行字节示例，尚非新ABI/分配或性能验�
 
 ## 9. 固定来源与本次数学复用核对
 
-来源完整映射见[porting ledger](../porting/next-renderer.md)，本次没有运行donor工程、GPU验证或提升adoption。
+来源完整映射见[porting ledger](../porting/renderer.md)，本次没有运行donor工程、GPU验证或提升adoption。
 
 | 来源 / revision /许可 | 本次核读 | 本地复用、关键分支与适配 |
 |---|---|---|

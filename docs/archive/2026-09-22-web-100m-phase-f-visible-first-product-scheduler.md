@@ -53,9 +53,9 @@ buffer ownership，coordinator 不拥有 GPU object。
 已覆盖：
 
 ```text
-OEngine/tests/unit/web-cook-visible-first.test.mjs  (9/9)
-OEngine/tests/unit/web-cook-coordinator.test.mjs    (7/7)
-OEngine/tests/contract/web-cook-visible-first-scheduler.test.mjs (2/2)
+engine/tests/unit/web-cook-visible-first.test.mjs  (9/9)
+engine/tests/unit/web-cook-coordinator.test.mjs    (7/7)
+engine/tests/contract/web-cook-visible-first-scheduler.test.mjs (2/2)
 ```
 
 覆盖首 cut 早返、total completion wait、TTFMF/total timing 分离、heartbeat、

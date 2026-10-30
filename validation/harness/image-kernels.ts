@@ -1,4 +1,4 @@
-import type { ImageKernelSource } from "../../OEngine/src/gpu/ImageTextureTranscoder.ts";
+import type { ImageKernelSource } from "../../engine/src/gpu/ImageTextureTranscoder.ts";
 
 /** Local evaluation source only; the validation host does not distribute kernels. */
 export async function validationImageKernels(): Promise<ImageKernelSource> {

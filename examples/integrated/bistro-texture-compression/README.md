@@ -33,7 +33,7 @@ served equivalent model URL; `vite preview` does not mount the local model.
 
 Development smoke check: append `?fixture=1` to use the small offline
 fixture (two materials, including MASK), regenerated with the final schema in E5.
-`?fixture=1&mode=raw` uses `validation/public/assets/oengine/glb-web-product-v1.glb`. The heading and report
+`?fixture=1&mode=raw` uses `validation/public/assets/eengine/glb-web-product-v1.glb`. The heading and report
 identify this as a fixture. It does not count as Bistro acceptance.
 
 ## Scene Controls
@@ -89,7 +89,7 @@ and Geometry Products -> `createWebCookSceneSourceAsync()` -> encoded
 `CookedAssetPreparation` -> `AssetWorkerPool` -> canonical image import ->
 schema4 `ImageTextureSource` -> browser image decode -> GPU Spark encoding -> `TextureResidency` array segments ->
 `TextureBindingSet` -> TextureRef ABI3 -> `NativeMaterialBindings`/
-`GpuNativeMaterialScene` -> native Visibility / SurfaceV4 / VSM.
+`GpuNativeMaterialScene` -> native Visibility / NativeSurface / VSM.
 
 This uses the public Product geometry route. It does not use the legacy full
 ArrayBuffer `load_gltf_packed`/GeometryAssetPackage route. `GltfLoader.ts`,
@@ -226,7 +226,7 @@ Available views are VisibilityKey/triangle, Meshlet ID, Material ID, reverse-Z
 depth and pre-exposed HDR. HDR is after atmosphere/reconstruction, before final
 exposure and display grading; direct debug presentation clips values to [0,1].
 BaseColor/normal/ORM, velocity/history, SSR and separate IBL views currently lack
-the required SurfaceV4 outputs in `FrameProgramLowering`. They are not enabled
+the required NativeSurface outputs in `FrameProgramLowering`. They are not enabled
 merely because the historical debug descriptor labels them supported.
 
 The default frame includes native material/physical sun, sky diffuse/specular
@@ -298,7 +298,7 @@ source integrity still verifies the complete original page. This addresses capac
 waste, not driver VRAM measurement or a claim of improved frame performance.
 
 Reference: the existing Nyx revision and MIT source map in
-`docs/porting/next-renderer.md` applies. `DAGCull.slang::ProcessNodeBatch` records
+`docs/porting/renderer.md` applies. `DAGCull.slang::ProcessNodeBatch` records
 accepted groups before residency testing; `GeometryStreaming.cpp::Update` refreshes
 last-use for resident requests and loads only misses. EEngine reuses its delayed
 WebGPU queue and retains exact Product identity and fenced retirement. Tail packing
@@ -484,7 +484,7 @@ formula. The following are source-confirmed defects:
 
 ### Files and ownership
 
-Paths below are relative to `OEngine/src/`, unless otherwise specified.
+Paths below are relative to `engine/src/`, unless otherwise specified.
 
 | File | Change and reason |
 | --- | --- |
@@ -504,9 +504,9 @@ Paths below are relative to `OEngine/src/`, unless otherwise specified.
 | `render/MeshletWorkCandidate.ts`, `render/passes/PackedVisibilityPass.ts`, `render/ShadowGeometryWork.ts` | Close the new binding through every direct consumer. Shadow stability is disabled and its existing SSE semantics are retained. |
 | `render/passes/RenderDebugViewPass.ts`, `render/program/FrameProgramLowering.ts`, `shaders/render_debug_view.ts`, `debug/RenderDebugView.ts` | Existing temporal diagnostic views now read native motion/mask products. |
 | This demo's `main.ts`, `index.html` | Show jitter/resolution evidence and expose motion, validity/replacement and soft-reactive views. |
-| `OEngine/tests/contract/{temporal-input-contract,fsr3-frame-lifetime,native-surface-aux}.test.mjs` | Numeric projection/DPR/phase checks and hard/soft/abort lifecycle semantics. |
-| `OEngine/tests/oracle/temporal-input-contract-gpu.mjs`, `tools/gpu-oracle/registry.mjs` | Real production GPU input and conservative LOD semantic checks. |
-| `OEngine/tests/oracle/{geometry-budgeted-residency,geometry-product-scale,virtual-geometry-handoff}-gpu.mjs` | Supply the new production anchor binding in existing independent geometry checks. |
+| `engine/tests/contract/{temporal-input-contract,fsr3-frame-lifetime,native-surface-aux}.test.mjs` | Numeric projection/DPR/phase checks and hard/soft/abort lifecycle semantics. |
+| `engine/tests/oracle/temporal-input-contract-gpu.mjs`, `tools/gpu-oracle/registry.mjs` | Real production GPU input and conservative LOD semantic checks. |
+| `engine/tests/oracle/{geometry-budgeted-residency,geometry-product-scale,virtual-geometry-handoff}-gpu.mjs` | Supply the new production anchor binding in existing independent geometry checks. |
 
 ### Final data contract
 
@@ -630,19 +630,19 @@ or texture-free scene. Full timestamps/counters are separate profiled runs.
 
 | Owner | Before | Current production behavior |
 | --- | --- | --- |
-| `OEngine/src/framegraph/GPUCommandContext.ts` | Lazy `gpuDone` registered queue completion in a later microtask; allocator and retirement could register additional observations. | Capture one queue-prefix fence immediately after the sole submit. Pre/post-submit owners observe the same future. Transient reuse, retirement and coordinator completion share that observation; abort retirement still protects earlier users. |
-| `OEngine/src/render/FrameCoordinator.ts` | Hard two-frame admission; a rejected host tick waited for its next RAF. | Default remains two; only bounded 2/3 policies are admitted. A deferred tick gets one coalesced availability notification after same-fence reuse observers run. The coordinator never renders or submits on its own. |
-| `OEngine/src/render/lighting/LocalLightWorkGenerator.ts` | Three allocations existed under the 18 MiB budget, but an extra encode guard rejected the third. | Each prepared allocation remains uniquely reserved and fenced; the conflicting two-submission guard is removed. No allocation budget increase. |
-| `OEngine/src/gpu/GpuNativeMaterialScene.ts` | Every stable frame rebuilt and compared a complete material snapshot. | Authored numeric/raster change signals and the TextureResidency publication revision gate snapshots. Unchanged admission is O(1); mutations retain candidate/commit/abort and exact retirement. Graph/Product topology still requires Scene resync. |
-| `OEngine/src/material/{StandardMaterial,AppearanceRuntimeInputs,LinearModifier}.ts`, `OEngine/src/core/Color.ts` | Scalar/channel edits had no complete publication notification. | Direct scalar assignment, color-channel edits, modifier factor edits and explicit dynamic-input changes notify the existing material owner. Replaced values detach handlers; `get()` cannot expose silently mutable dynamic-input storage. |
-| `OEngine/src/gpu/{TextureResidency,GeometryPageStreamingRuntime}.ts` | Renderer read a complete streaming evidence snapshot just to obtain `lastPoll`. | Read-only O(1) publication revision and `lastPoll`; full evidence remains available to the debug panel/capture. |
-| `OEngine/src/render/pipeline/RendererCore.ts` | Recomputed stable active texture sets/bank masks; publication readiness was called history retirement. | Memoize facts by immutable scene summary and physical binding-array identity. Report publication deferrals separately. Temporal history uses ordered submissions, not an observed-completion admission fence. |
-| `OEngine/src/render/surface/SurfaceV4.ts` | Cloned already-synchronous frame inputs and recreated full-resolution bin scratch when physical attachments rotated. | Numeric uploads and bind groups capture synchronously; immutable profiles validate on binding identity changes. Same publication/extent shares ordered GPU bin scratch; each state's bindings retire at its exact fence. Abort/replacement/resize retain complete ownership. |
+| `engine/src/framegraph/GPUCommandContext.ts` | Lazy `gpuDone` registered queue completion in a later microtask; allocator and retirement could register additional observations. | Capture one queue-prefix fence immediately after the sole submit. Pre/post-submit owners observe the same future. Transient reuse, retirement and coordinator completion share that observation; abort retirement still protects earlier users. |
+| `engine/src/render/FrameCoordinator.ts` | Hard two-frame admission; a rejected host tick waited for its next RAF. | Default remains two; only bounded 2/3 policies are admitted. A deferred tick gets one coalesced availability notification after same-fence reuse observers run. The coordinator never renders or submits on its own. |
+| `engine/src/render/lighting/LocalLightWorkGenerator.ts` | Three allocations existed under the 18 MiB budget, but an extra encode guard rejected the third. | Each prepared allocation remains uniquely reserved and fenced; the conflicting two-submission guard is removed. No allocation budget increase. |
+| `engine/src/gpu/GpuNativeMaterialScene.ts` | Every stable frame rebuilt and compared a complete material snapshot. | Authored numeric/raster change signals and the TextureResidency publication revision gate snapshots. Unchanged admission is O(1); mutations retain candidate/commit/abort and exact retirement. Graph/Product topology still requires Scene resync. |
+| `engine/src/material/{StandardMaterial,AppearanceRuntimeInputs,LinearModifier}.ts`, `engine/src/core/Color.ts` | Scalar/channel edits had no complete publication notification. | Direct scalar assignment, color-channel edits, modifier factor edits and explicit dynamic-input changes notify the existing material owner. Replaced values detach handlers; `get()` cannot expose silently mutable dynamic-input storage. |
+| `engine/src/gpu/{TextureResidency,GeometryPageStreamingRuntime}.ts` | Renderer read a complete streaming evidence snapshot just to obtain `lastPoll`. | Read-only O(1) publication revision and `lastPoll`; full evidence remains available to the debug panel/capture. |
+| `engine/src/render/pipeline/RendererCore.ts` | Recomputed stable active texture sets/bank masks; publication readiness was called history retirement. | Memoize facts by immutable scene summary and physical binding-array identity. Report publication deferrals separately. Temporal history uses ordered submissions, not an observed-completion admission fence. |
+| `engine/src/render/surface/NativeSurface.ts` | Cloned already-synchronous frame inputs and recreated full-resolution bin scratch when physical attachments rotated. | Numeric uploads and bind groups capture synchronously; immutable profiles validate on binding identity changes. Same publication/extent shares ordered GPU bin scratch; each state's bindings retire at its exact fence. Abort/replacement/resize retain complete ownership. |
 | `main.ts` | An admission-deferred RAF always waited for the next RAF. | Consume the coalesced availability signal with latest input. Count RAF, ready callbacks, submissions and deferrals separately; unsubscribe on Release. Submitted FPS is not presented FPS. |
 
 ### Isolated source A/B
 
-The **owner baseline** below replaces only GpuNativeMaterialScene and SurfaceV4
+The **owner baseline** below replaces only GpuNativeMaterialScene and NativeSurface
 with their actual `57f1499a` source, using diagnostic Vite route interception.
 Other owners use this change's production code. It isolates this pair's work;
 it is not a measurement of the entire old Renderer. No second renderer path

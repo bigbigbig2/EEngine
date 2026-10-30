@@ -10,7 +10,7 @@
 - Preserve all 35 upstream instruction bodies and all 105 reference files.
 - Preserve legacy topic identifiers so cross-topic routing remains traceable.
 - Preserve WebGPU/WGSL examples and technical guidance without framework dependencies.
-- Keep repository `AGENTS.md` constraints authoritative for OEngine work.
+- Keep repository `AGENTS.md` constraints authoritative for EEngine work.
 
 ## Codex adaptations
 

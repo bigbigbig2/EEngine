@@ -20,7 +20,7 @@ and decision quality, while following EEngine's established document system.
    and unresolved risks. Before a complete algorithm or effect, inspect full
    GitHub source, then papers and detailed technical articles. Pin revision,
    license, concrete source entries, and map source stages, branches, inputs,
-   outputs and fallbacks to the proposed local stages in `docs/porting/next-renderer.md`.
+   outputs and fallbacks to the proposed local stages in `docs/porting/renderer.md`.
    Distinguish reference architecture and local integration from a source port.
    Do not mark a port adopted before source review, WGSL/CPU oracle, and real
    production GPU producer-to-consumer evidence exist.

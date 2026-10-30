@@ -3,7 +3,7 @@ id: review/eengine-surface-cache-gi-mother-2026-10-17
 state: history
 ---
 
-> 需求与研究原稿，正文保留供逐项追踪；不作为第二份施工 authority。当前完整裁决、源码勘误与执行分别见[详细设计](../next-design/eengine-surface-cache-gi-2026-10.md)和[执行计划](../next-execution/eengine-surface-cache-gi-execution-2026-10.md)。原文的 V1/V2、4GB目标、L1压缩说明与移植边界按详细设计修正。
+> 需求与研究原稿，正文保留供逐项追踪；不作为第二份施工 authority。当前完整裁决、源码勘误与执行分别见[详细设计](../design/eengine-surface-cache-gi-2026-10.md)和[执行计划](../implementation/eengine-surface-cache-gi-execution-2026-10.md)。原文的 V1/V2、4GB目标、L1压缩说明与移植边界按详细设计修正。
 
 # EEngine Surface Cache GI / Indirect Diffuse 架构设计母稿
 
@@ -165,7 +165,7 @@ Radiometry / Bloom / Present
 
 ## 1.1 当前 FrameProgram 是必须保护的资产
 
-`OEngine/src/render/program/FrameProgram.ts` 已经把 frame 组织成：
+`engine/src/render/program/FrameProgram.ts` 已经把 frame 组织成：
 
 ```text
 Semantic Product
@@ -235,10 +235,10 @@ indirect-diffuse-field
 仓库中已经存在一批早期 GI 资产：
 
 ```text
-OEngine/src/shaders/long_range_diffuse_provider.ts
-OEngine/src/shaders/screen_space_diffuse_resolve.ts
-OEngine/src/gpu/GPULightProbeVolume.ts
-OEngine/src/gpu/LightProbeAtlas.ts
+engine/src/shaders/long_range_diffuse_provider.ts
+engine/src/shaders/screen_space_diffuse_resolve.ts
+engine/src/gpu/GPULightProbeVolume.ts
+engine/src/gpu/LightProbeAtlas.ts
 Brick4 / Probe Volume 相关代码
 ```
 
@@ -1063,7 +1063,7 @@ VirtualTextureResidency
 本稿建议新建：
 
 ```text
-OEngine/src/render/gi/
+engine/src/render/gi/
     SurfaceCacheGISettings.ts
     SurfaceCacheGIAbi.ts
     SurfaceCacheGIRuntime.ts
@@ -1076,7 +1076,7 @@ OEngine/src/render/gi/
 shader：
 
 ```text
-OEngine/src/shaders/gi/
+engine/src/shaders/gi/
     surface_cache_common.ts
     surface_cache_patch.ts
     surface_cache_scroll.ts
@@ -3292,27 +3292,27 @@ master
 重点：
 
 ```text
-OEngine/src/render/program/FrameProgram.ts
-OEngine/src/render/program/FrameProgramLowering.ts
-OEngine/src/render/pipeline/RendererCore.ts
-OEngine/src/render/surface/SurfaceV4.ts
-OEngine/src/shaders/native_surface.ts
+engine/src/render/program/FrameProgram.ts
+engine/src/render/program/FrameProgramLowering.ts
+engine/src/render/pipeline/RendererCore.ts
+engine/src/render/surface/NativeSurface.ts
+engine/src/shaders/native_surface.ts
 
-OEngine/src/gpu/GpuRenderWorld.ts
-OEngine/src/gpu/VirtualGeometryResidency.ts
-OEngine/src/gpu/VirtualTextureResidency.ts
-OEngine/src/gpu/GpuNativeMaterialScene.ts
+engine/src/gpu/GpuRenderWorld.ts
+engine/src/gpu/VirtualGeometryResidency.ts
+engine/src/gpu/VirtualTextureResidency.ts
+engine/src/gpu/GpuNativeMaterialScene.ts
 
-OEngine/src/render/reflections/SssrRuntime.ts
-OEngine/src/render/ao/*
-OEngine/src/render/temporal/*
-OEngine/src/render/passes/fsr3/*
+engine/src/render/reflections/SssrRuntime.ts
+engine/src/render/ao/*
+engine/src/render/temporal/*
+engine/src/render/passes/fsr3/*
 
-OEngine/src/shaders/long_range_diffuse_provider.ts
-OEngine/src/shaders/screen_space_diffuse_resolve.ts
-OEngine/src/gpu/GPULightProbeVolume.ts
-OEngine/src/gpu/GeometryBlasPool.ts
-OEngine/src/gpu/TopLevelAccelerationStructure.ts
+engine/src/shaders/long_range_diffuse_provider.ts
+engine/src/shaders/screen_space_diffuse_resolve.ts
+engine/src/gpu/GPULightProbeVolume.ts
+engine/src/gpu/GeometryBlasPool.ts
+engine/src/gpu/TopLevelAccelerationStructure.ts
 ```
 
 ## Unity 6.7 Surface Cache GI

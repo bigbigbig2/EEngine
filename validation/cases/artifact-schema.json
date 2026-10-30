@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "oengine-validation-artifact-v3",
+  "$id": "eengine-validation-artifact-v3",
   "type": "object",
   "required": [
     "schemaVersion",

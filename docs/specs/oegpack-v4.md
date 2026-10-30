@@ -3,15 +3,15 @@ id: specs/oegpack-v4
 state: current
 verifies:
   files:
-    - OEngine/src/assets/GeometryAbiV4.ts
-    - OEngine/src/assets/OegPackV4.ts
-    - OEngine/src/gpu/GeometryProductResidencyProfile.ts
+    - engine/src/assets/GeometryAbiV4.ts
+    - engine/src/assets/OegPackV4.ts
+    - engine/src/gpu/GeometryProductResidencyProfile.ts
 ---
 # OEGPACK V4.0
 
 Status: candidate
 
-Owners: `OEngine/tools/oengine-asset-core`、`OEngine/src/assets/GeometryAbiV4.ts`、`OEngine/src/assets/OegPackV4.ts`
+Owners: `engine/tools/asset-core`、`engine/src/assets/GeometryAbiV4.ts`、`engine/src/assets/OegPackV4.ts`
 
 ## Version/Compatibility
 
@@ -21,7 +21,7 @@ Magic 为 `OEGPACK\0`，major/minor 为 `4/0`，所有整数与 float 使用 lit
 
 本 ABI 已由 native writer 与 TypeScript reader 共同实现，但在第一个真实生产 Visibility consumer 通过前保持 `candidate`。OEGPACK 是 Native Offline Cooker 的文件容器，不是 Web Runtime Cooker 的中间格式；Runtime 通过 `OegPackProductSource` 将其映射到 [Geometry Product V1](./geometry-product-v1.md)。
 
-OEGPACK writer 的几何结果仍必须遵守 [Geometry Product V1](./geometry-product-v1.md) 的 Nyx provenance 和逐项移植合同。V4 文件布局可以适配 OEngine little-endian ABI，但不能因为已有 writer/parser 就跳过 Nyx 的 MeshletBuilder、hierarchy、streaming 和 consumer 算法来源。
+OEGPACK writer 的几何结果仍必须遵守 [Geometry Product V1](./geometry-product-v1.md) 的 Nyx provenance 和逐项移植合同。V4 文件布局可以适配 EEngine little-endian ABI，但不能因为已有 writer/parser 就跳过 Nyx 的 MeshletBuilder、hierarchy、streaming 和 consumer 算法来源。
 
 ## Contract
 
@@ -69,11 +69,11 @@ Bootstrap page id 必须唯一、合法，并完整覆盖每个 asset 声明的 
 
 `OegPackProductSource` 必须执行以下无歧义映射：
 
-- OEGPACK metadata 中的 AssetRecord、root table、HierarchyNode、GroupDirectory、bootstrap page table 与 VertexFormat 原样进入 `oengine-vg-v3-soa4-query3` descriptor；
+- OEGPACK metadata 中的 AssetRecord、root table、HierarchyNode、GroupDirectory、bootstrap page table 与 VertexFormat 原样进入 `eengine-vg-v3-soa4-query3` descriptor；
 - 每个 64 B OEGPACK PageDirectory 解压为一个 32 B Geometry Product page record，只保留 decoded hash、first GroupID、group count，并将 flags/reserved 置零；file offset、compressed bytes、codec 和 CRC 留在 source adapter；
 - OEGPACK bootstrap page table 原序映射为 `bootstrapPageIds`，以保留 AssetRecord range；它的去重升序集合映射为 `activationPageIds`，adapter 必须重新验证覆盖关系；
 - `readPage(PageID)` 完成精确 Range、CRC、decode、decoded hash 和 payload validation 后，返回恰好 256 KiB 的 exclusive buffer；
-- source identity 使用 `content-sha256 + packContentHash`；ProductID 等于 `packContentHash`，revision 为 0，`producerKind = offline-native`，`producerId = oengine-oegpack-v4`，`producerVersion = 4.0-soa-query3`，recipeHash 取 header 同名字段。不得使用 URL 或 file offset 作为 identity，也不得与 Web product 共享局部 ID 作用域。
+- source identity 使用 `content-sha256 + packContentHash`；ProductID 等于 `packContentHash`，revision 为 0，`producerKind = offline-native`，`producerId = eengine-oegpack-v4`，`producerVersion = 4.0-soa-query3`，recipeHash 取 header 同名字段。不得使用 URL 或 file offset 作为 identity，也不得与 Web product 共享局部 ID 作用域。
 
 该映射不允许 Runtime shader 读取 OEGPACK file directory，也不允许 Offline source 建立单独 residency/renderer path。
 
@@ -91,11 +91,11 @@ Bootstrap page id 必须唯一、合法，并完整覆盖每个 asset 声明的 
 - native `static_assert` 与 TypeScript constant/decode mirror 必须保持 stride/offset 一致。
 - golden pack 覆盖 raw/Zstd、bootstrap、multi-page、deterministic recook 和 native validator/TS reader 互读。
 - corruption matrix 覆盖 magic/version/endian/reserved、table overlap/range、hash/CRC、非法 tree、跨页 group、payload offset、vertex/triangle 越界和 refine edge。
-- `OEngine/tests/contract/oegpack-v4.test.mjs` 是当前 DEV oracle；还需增加 OEGPACK -> Geometry Product conformance golden。真实 V4 bootstrap geometry 经统一 admission 到达生产 Visibility 并通过 MILESTONE 后才可冻结本 spec。
+- `engine/tests/contract/oegpack-v4.test.mjs` 是当前 DEV oracle；还需增加 OEGPACK -> Geometry Product conformance golden。真实 V4 bootstrap geometry 经统一 admission 到达生产 Visibility 并通过 MILESTONE 后才可冻结本 spec。
 
 ## SoA4顶点与紧凑header
 
-唯一布局事实源为 `OEngine/tools/oengine-asset-core/geometry-layout-v4.json`；生成C++/TS常量，WGSL插入同一TS常量。生成器check及C++字段offsetof校验禁止漂移。
+唯一布局事实源为 `engine/tools/asset-core/geometry-layout-v4.json`；生成C++/TS常量，WGSL插入同一TS常量。生成器check及C++字段offsetof校验禁止漂移。
 
 16B VertexFormat：u16 streamBytesPerVertex、u16 mask、bytes4..9为position/normal/tangent/UV0/UV1/color的stream系数；byte10=2；byte11=0无tangent/1精确±1位流/2保留SNORM16；bytes12..15为零。position系数0，normal12，optional stream从16开始各4B。系数×meshlet顶点数给出stream起点；position为连续x[n]/y[n]/z[n]，F32位保真。normal/tangent为原oct16x2，UV原half2，color原RGBA8。sign位流只在所有canonical及coarse顶点W严格±1时使用，否则尾部SNORM16，不收窄合法值。
 

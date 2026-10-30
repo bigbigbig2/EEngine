@@ -3,11 +3,11 @@ id: specs/web-geometry-residency-profile-v1
 state: current
 verifies:
   files:
-    - OEngine/src/gpu/GeometryProductResidencyProfile.ts
-    - OEngine/src/gpu/GeometryProductGpuAbiV1.ts
-    - OEngine/src/gpu/GeometryProductBytePool.ts
-    - OEngine/src/gpu/GeometryProductGpuBudget.ts
-    - OEngine/src/gpu/VirtualGeometryResidency.ts
+    - engine/src/gpu/GeometryProductResidencyProfile.ts
+    - engine/src/gpu/GeometryProductGpuAbiV1.ts
+    - engine/src/gpu/GeometryProductBytePool.ts
+    - engine/src/gpu/GeometryProductGpuBudget.ts
+    - engine/src/gpu/VirtualGeometryResidency.ts
 ---
 # Web Geometry Adaptive GPU Residency Profile V1
 
@@ -17,7 +17,7 @@ Owners: `GeometryProductResidencyProfileV1`, `GeometryProductBytePool`, `Virtual
 
 ## Version/Compatibility
 
-V1 consumes the existing `oengine-vg-v1-v3-decoded` Product contract. It does
+V1 consumes the existing `eengine-vg-v1-v3-decoded` Product contract. It does
 not change ProductID, revision, PageID, decoded page bytes, or GPU-visible
 record strides. A profile is a device/runtime allocation choice, not a cook
 format or cache identity.
@@ -92,7 +92,7 @@ residency, demand queue, or readback ring when the plan is disabled.
 ## Validation
 
 Contract coverage is in
-`OEngine/tests/contract/geometry-product-residency-profile.test.mjs`:
+`engine/tests/contract/geometry-product-residency-profile.test.mjs`:
 
 - Portable/Balanced/HighEnd selection from negotiated limits;
 - small budgets, explicit fallback and runtime-pressure ceilings without recook;

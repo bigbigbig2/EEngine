@@ -1,5 +1,5 @@
 import { loadCookedScene } from "../../examples/integrated/dungeon-warkarma-texture-compression/cooked-scene.ts";
-import type { Renderer, Scene } from "../../OEngine/src/index.ts";
+import type { Renderer, Scene } from "../../engine/src/index.ts";
 
 export const AUTHORED_SOURCE = Object.freeze({
   url: "/assets/web-authored-large/large.glb",

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { preserveAssetUrl } from "../../OEngine/tools/preserve-asset-url.mjs";
+import { preserveAssetUrl } from "../../engine/tools/preserve-asset-url.mjs";
 
 test("actual asset expression survives formatting and rejects comment/string lookalikes", () => {
   const path = "./vendor/lib.wasm";

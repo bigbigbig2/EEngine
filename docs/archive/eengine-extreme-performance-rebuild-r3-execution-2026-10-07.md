@@ -3,15 +3,15 @@ id: archive/eengine-extreme-performance-rebuild-r3-execution-2026-10-07
 state: history
 verifies:
   files:
-    - OEngine/src/render/FrameGeometryArena.ts
-    - OEngine/src/render/FrameGeometryVertices.ts
-    - OEngine/src/framegraph/FrameGraph.ts
-    - OEngine/src/framegraph/GPUFrameTiming.ts
-    - OEngine/tests/unit/framegraph-executor.test.mjs
-    - OEngine/tests/unit/gpu-frame-timing.test.mjs
-    - OEngine/tests/contract/frame-program.test.mjs
-    - OEngine/package.json
-supersededBy: ../next-execution/eengine-extreme-performance-rebuild-execution-2026-10.md
+    - engine/src/render/FrameGeometryArena.ts
+    - engine/src/render/FrameGeometryVertices.ts
+    - engine/src/framegraph/FrameGraph.ts
+    - engine/src/framegraph/GPUFrameTiming.ts
+    - engine/tests/unit/framegraph-executor.test.mjs
+    - engine/tests/unit/gpu-frame-timing.test.mjs
+    - engine/tests/contract/frame-program.test.mjs
+    - engine/package.json
+supersededBy: ../implementation/eengine-extreme-performance-rebuild-execution-2026-10.md
 sourceRevision: d16cc1d6
 ---
 
@@ -20,7 +20,7 @@ sourceRevision: d16cc1d6
 
 # EEngine 极致性能重建执行计划：架构切换与集中验证
 
-修订：**SURFACE-2026-10-07-R3**。依据：[设计母稿](../next-design/eengine-extreme-performance-rebuild-2026-10.md)、[固定来源与迁移账本](../porting/next-renderer.md)、[根 AGENTS](../../AGENTS.md)。当前实现、检查与开放责任只维护于§6.11，历史结果留在附录H。
+修订：**SURFACE-2026-10-07-R3**。依据：[设计母稿](../design/eengine-extreme-performance-rebuild-2026-10.md)、[固定来源与迁移账本](../porting/renderer.md)、[根 AGENTS](../../AGENTS.md)。当前实现、检查与开放责任只维护于§6.11，历史结果留在附录H。
 
 阅读顺序：§1开发节奏 → §2阶段关系 → §6/§7当前B1/B2交付 → §6.11当前源码与缺口。附录H保留A0/A1、R1/R2快照和原始实验/失败，均只供追溯，不能继续按其中旧任务执行。SD是设计责任，S是GPU语义数据流，B1-xx/B2-xx是单元内任务；执行阶段只有 **A0 → A1 → B1 → B2 → C → D → E → F**。
 
@@ -360,12 +360,12 @@ TemporalFacts生产一次，motion/jitter/depth/identity/exposure事件明确；
 
 ```powershell
 # 根目录：源码owner导航，不是许可门禁
-node tools/vibe.mjs context OEngine/src/render/surface
+node tools/vibe.mjs context engine/src/render/surface
 
 # 完整切换单元接通后：按受影响范围集中运行
-npm --prefix OEngine run typecheck
-npm --prefix OEngine run build
-npm --prefix OEngine run build:test
+npm --prefix engine run typecheck
+npm --prefix engine run build
+npm --prefix engine run build:test
 
 # 必要GPU入口按实际单元选择，作业逐条串行
 node tools/gpu-oracle.mjs --list
@@ -422,7 +422,7 @@ production无profiling、coarse、stage与full税分开；frame span/pass sum/CP
 
 **本次验证命令与证据范围：**
 
-- `OEngine` 的 `npm run typecheck`、`npm run build`、新鲜 `npm run build:test`；examples 的 `tsc --noEmit -p examples/tsconfig.surface-performance.json`。
+- `EEngine` 的 `npm run typecheck`、`npm run build`、新鲜 `npm run build:test`；examples 的 `tsc --noEmit -p examples/tsconfig.surface-performance.json`。
 - 12 个 A0/A1 相关 unit/contract 文件共 53 个 targeted tests；`node --import ./examples/tests/source-resolver.mjs --test examples/tests/showcase-benchmark.test.mjs examples/tests/performance-metrics.test.mjs` 共 12 个报告聚合测试。源码 resolver 是 Node TS 测试集成，不进入 production。library benchmark 与 evidence gate 同样拒绝将截断的部分事实作为完整分项百分位。
 - GPU 串行：`node tools/gpu-oracle.mjs frame-timing --json`、`framegraph-lifecycle --json`；`node validation/labs/surface-optimization-v1/run-production-cell-browser.mjs phase5-lighting .local/a0-a1/lighting-counter-final 12`。真实 NVIDIA/Turing、Chrome 154.0.8037.93；零 GPU API error 与输出断言同时核对。fixture favicon 404 不是 GPU 算法验证。
 - 原 production showcase：`node validation/tools/run-surface-performance.mjs --frames 3 --warmup 2 --batches 1 --width 1920 --height 1080 --modes timing --coverage low --no-counters --no-sensors --headless --out .local/a0-a1/surface-final --port 4187`。该项刷新当前成本事实，不是正式性能收益验收；完整功能 profile、低 coverage、静止相机，未运行正式 high/near/far/移动/材质/失效矩阵。

@@ -7,7 +7,7 @@ upstream:
   revision: WebGPU 2026 Desktop capability line
 license: W3C specification terms.
 localOwners:
-  - OEngine/src/gpu/GraphicsContext.ts
+  - engine/src/gpu/GraphicsContext.ts
   - validation/harness/webgpu.ts
 sourceMap: docs/WEBGPU.md
 retainedInvariants:

@@ -35,7 +35,7 @@ function headline(title) {
 
 // ---------------------------------------------------------------------------
 // 1. assert shim: differential behaviour against node:assert/strict.
-//    The oracles under OEngine/tests/oracle/ are run unmodified in the browser,
+//    The oracles under engine/tests/oracle/ are run unmodified in the browser,
 //    so a shim that accepts something node's assert rejects (or vice versa)
 //    would silently change what the oracles prove.
 // ---------------------------------------------------------------------------
@@ -111,14 +111,14 @@ check("unimplemented shim methods fail loudly instead of passing silently", unsu
 
 // ---------------------------------------------------------------------------
 // 2. Static server: the exact URLs the browser needs, and the paths it must
-//    refuse. OEngine/.test-dist is a dot-directory, so serving it on purpose is
+//    refuse. engine/.test-dist is a dot-directory, so serving it on purpose is
 //    part of the contract.
 // ---------------------------------------------------------------------------
 headline("static server contract");
 const server = await startStaticServer({
   root: repositoryRoot,
   harnessRoot,
-  allowPrefixes: ["OEngine/tests/", "OEngine/.test-dist/"],
+  allowPrefixes: ["engine/tests/", "engine/.test-dist/"],
 });
 const fetchPath = async (path) => {
   const response = await fetch(new URL(path, server.origin));
@@ -138,7 +138,7 @@ try {
     shim.status === 200 && shim.contentType.startsWith("text/javascript"),
     JSON.stringify(shim).slice(0, 200),
   );
-  const oracle = await fetchPath("/OEngine/tests/oracle/hzb-conservative-gpu.mjs");
+  const oracle = await fetchPath("/engine/tests/oracle/hzb-conservative-gpu.mjs");
   check(
     // The server rewrites module specifiers unconditionally, so this module is
     // served with `node:assert/strict` already pointing at the shim. The earlier
@@ -154,13 +154,13 @@ try {
       oracle.body.includes('"../../.test-dist/shaders/hzb_reduce.js"'),
     JSON.stringify(oracle).slice(0, 200),
   );
-  const compiled = await fetchPath("/OEngine/.test-dist/shaders/hzb_reduce.js");
+  const compiled = await fetchPath("/engine/.test-dist/shaders/hzb_reduce.js");
   check(
     "serves compiled .test-dist modules from the dot-directory",
     compiled.status === 200 && compiled.body.includes("HZB_REDUCE_COMPUTE_WGSL"),
     JSON.stringify(compiled).slice(0, 200),
   );
-  const nested = await fetchPath("/OEngine/.test-dist/render/HzbReference.js");
+  const nested = await fetchPath("/engine/.test-dist/render/HzbReference.js");
   check(
     "serves nested .test-dist modules",
     nested.status === 200 && nested.body.includes("buildHzbReference"),
@@ -172,9 +172,9 @@ try {
     negativeControl.status === 200 && negativeControl.body.includes("runWrongKernelHzbOracle"),
     JSON.stringify(negativeControl).slice(0, 200),
   );
-  const engineSource = await fetchPath("/OEngine/src/index.ts");
+  const engineSource = await fetchPath("/engine/src/index.ts");
   check(
-    "refuses paths outside the allowlist (OEngine/src)",
+    "refuses paths outside the allowlist (engine/src)",
     engineSource.status === 403,
     String(engineSource.status),
   );
@@ -184,25 +184,25 @@ try {
     toolsRegistry.status === 403,
     String(toolsRegistry.status),
   );
-  const traversal = await fetchPath("/OEngine/tests/../../package.json");
+  const traversal = await fetchPath("/engine/tests/../../package.json");
   check(
     "refuses traversal into the repository root",
     traversal.status === 400 || traversal.status === 403,
     String(traversal.status),
   );
-  const encodedTraversal = await fetchPath("/OEngine/tests/%2e%2e/%2e%2e/package.json");
+  const encodedTraversal = await fetchPath("/engine/tests/%2e%2e/%2e%2e/package.json");
   check(
     "refuses percent-encoded traversal",
     encodedTraversal.status === 400 || encodedTraversal.status === 403,
     String(encodedTraversal.status),
   );
-  const missing = await fetchPath("/OEngine/tests/oracle/does-not-exist.mjs");
+  const missing = await fetchPath("/engine/tests/oracle/does-not-exist.mjs");
   check("404s unknown files inside the allowlist", missing.status === 404, String(missing.status));
   // Rewriting is unconditional, not gated behind a query flag. A module reached
   // through a relative import never carries that flag, which is what left the
   // two virtual-geometry oracles unable to load `gl-matrix`. Both routes are
   // therefore expected to rewrite the specifier and preserve relative imports.
-  const rewritten = await fetchPath("/OEngine/tests/oracle/hzb-conservative-gpu.mjs?gpuOracleShim=1");
+  const rewritten = await fetchPath("/engine/tests/oracle/hzb-conservative-gpu.mjs?gpuOracleShim=1");
   check(
     "assert specifier is rewritten while relative imports are preserved",
     rewritten.status === 200 &&
@@ -210,7 +210,7 @@ try {
       rewritten.body.includes('"../../.test-dist/shaders/hzb_reduce.js"'),
     JSON.stringify(rewritten).slice(0, 240),
   );
-  const defaultRoute = await fetchPath("/OEngine/tests/oracle/hzb-conservative-gpu.mjs");
+  const defaultRoute = await fetchPath("/engine/tests/oracle/hzb-conservative-gpu.mjs");
   check(
     "default route applies the same rewrite (no query flag required)",
     defaultRoute.status === 200 &&

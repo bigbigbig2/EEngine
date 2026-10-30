@@ -20,7 +20,7 @@ validation:
   - web-authored-large-perf
 state: current
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 Status: candidate
 Owners: virtual-assets

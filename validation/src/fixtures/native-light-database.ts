@@ -1,4 +1,4 @@
-import { writeWgslToBuffer } from "../../../OEngine/src/core/WgslBufferIO.js";
+import { writeWgslToBuffer } from "../../../engine/src/core/WgslBufferIO.js";
 import {
   DIRECTIONAL_LIGHT_DESCRIPTOR,
   LIGHT_DATABASE_DEFINITION,
@@ -11,12 +11,12 @@ import {
   type PointLightRecord,
   type ShadowSpotRecord,
   type SpotLightRecord
-} from "../../../OEngine/src/gpu/LightDatabase.js";
+} from "../../../engine/src/gpu/LightDatabase.js";
 import {
   GPU_DATABASE_INVALID_PAGE,
   GPU_DATABASE_WORD_BYTES,
   type GPUTypedTableDescriptor
-} from "../../../OEngine/src/gpu/GPUDatabase.js";
+} from "../../../engine/src/gpu/GPUDatabase.js";
 
 export interface NativeLightDatabaseFixture {
   readonly point?: readonly PointLightRecord[];

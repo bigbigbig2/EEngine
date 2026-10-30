@@ -1,4 +1,4 @@
-import type { ScreenSpaceReflectionsSettings } from "../../OEngine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
+import type { ScreenSpaceReflectionsSettings } from "../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
 
 /** Shared by the reflection gallery and Dungeon; engine-wide defaults are unchanged. */
 export const SSSR_KITCHEN_PRESET: Readonly<ScreenSpaceReflectionsSettings> = Object.freeze({

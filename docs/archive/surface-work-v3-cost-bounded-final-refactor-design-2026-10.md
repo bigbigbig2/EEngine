@@ -1,12 +1,12 @@
 ---
-id: next-design/surface-work-v3-cost-bounded-final-refactor-design-2026-10
+id: design/surface-work-v3-cost-bounded-final-refactor-design-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 最终性能重构设计：有界前端、真实复用与单一生产链
 
-> 执行入口：[独立执行计划](../next-execution/surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)；状态与冻结基线：[执行记录](../next-execution/surface-work-v3-cost-bounded-final-refactor-progress-2026-10.md)。2026-10-05复审：Phase 0–4已有实现/历史检查保留，前端物理表示仍有缺口；Phase 5工作树实施中、未收口。固定顺序为Phase5优先修复并完成合同→必需Phase5.5→Phase6→Phase7。审查依据和逐项责任见[复审与准备](../next-execution/surface-work-v3-cost-bounded-refactor-review-and-readiness-2026-10.md)。重构前基线14c17078、Phase4 HEAD 0c8caf30与dirty Phase5不能混作同一验证身份。
+> 执行入口：[独立执行计划](../implementation/surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)；状态与冻结基线：[执行记录](../implementation/surface-work-v3-cost-bounded-final-refactor-progress-2026-10.md)。2026-10-05复审：Phase 0–4已有实现/历史检查保留，前端物理表示仍有缺口；Phase 5工作树实施中、未收口。固定顺序为Phase5优先修复并完成合同→必需Phase5.5→Phase6→Phase7。审查依据和逐项责任见[复审与准备](../implementation/surface-work-v3-cost-bounded-refactor-review-and-readiness-2026-10.md)。重构前基线14c17078、Phase4 HEAD 0c8caf30与dirty Phase5不能混作同一验证身份。
 
 日期：2026-10-05（本次增补阶段复审、§17.4和Phase5.5；历史诊断身份不变）
 
@@ -22,7 +22,7 @@ verifies:
 
 ## 1. 文档关系与本轮决策
 
-本文是[第三版最终重构设计](eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)的性能实施细化，保留其产品、画质、单一主链和 owner 约束，沿用[整体架构](eengine-next-overall-architecture-final-2026.md)边界。它修订[优化 V1](surface-work-v3-optimization-v1-design-2026-10.md)和[五步修复](../next-execution/surface-work-v3-classifier-store-repair-plan-2026-10.md)中的前端执行选择，不把旧文档“已完成”记录视为当前性能已合格。
+本文是[第三版最终重构设计](eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)的性能实施细化，保留其产品、画质、单一主链和 owner 约束，沿用[整体架构](eengine-next-overall-architecture-final-2026.md)边界。它修订[优化 V1](surface-work-v3-optimization-v1-design-2026-10.md)和[五步修复](../implementation/surface-work-v3-classifier-store-repair-plan-2026-10.md)中的前端执行选择，不把旧文档“已完成”记录视为当前性能已合格。
 
 保留以下目标：
 
@@ -427,7 +427,7 @@ SignalStore 初始保留当前完整 identity 类别，仅缩减真实无关依�
 
 ## 13. 唯一 GeometryRecord：语义完整，物理 hot/cold
 
-重构前 45×vec4=720B 固定物化 14 类 center/X/Y 等输入。目标改为消费者矩阵驱动；当前 Phase 3 已切 128B hot+最坏528B按需cold，见[实施记录](../next-execution/surface-work-v3-cost-bounded-final-refactor-phase3-implementation-2026-10.md)：
+重构前 45×vec4=720B 固定物化 14 类 center/X/Y 等输入。目标改为消费者矩阵驱动；当前 Phase 3 已切 128B hot+最坏528B按需cold，见[实施记录](../implementation/surface-work-v3-cost-bounded-final-refactor-phase3-implementation-2026-10.md)：
 
 - Hot：重复消费的 position/depth、合法 frame/flags、generation、cold/profile refs。
 - Cold：实际需要的 UV sets/梯度、color、tangent、高精度 normal、view/previous/deformation 语义。
@@ -572,7 +572,7 @@ planner 计算真实 alignment、hash pow2 rounding、绑定切片、program cou
 
 Ddirect的全局numeric envelope、动态seam合并及full BRDF/transport重复计算属于需量化的成本风险；不能把有限值guard删掉换取低计数。能在publication证明并预合并的依赖退出热比较，不能局部证明时保留完整算法并报告拒绝原因/比例。来源核读、实施和收益声明分别记录。
 
-Phase6只在上述表示稳定后收口广泛reset/BG/PSO/pass/lifetime；5.5切换所需的validity/reset/binding修复必须前移。详细切换单元与场景检查见[复审与准备](../next-execution/surface-work-v3-cost-bounded-refactor-review-and-readiness-2026-10.md)。
+Phase6只在上述表示稳定后收口广泛reset/BG/PSO/pass/lifetime；5.5切换所需的validity/reset/binding修复必须前移。详细切换单元与场景检查见[复审与准备](../implementation/surface-work-v3-cost-bounded-refactor-review-and-readiness-2026-10.md)。
 
 ## 18. Overflow 的完整覆盖与写域
 
@@ -621,24 +621,24 @@ GPU 零 count 省 shader 工作，不省 CPU 编码。很多 programs 仍有 B×
 
 | 当前入口 | 重构动作 | 必须保留 |
 |---|---|---|
-| OEngine/src/render/surface/SurfaceCellClassifierPass.ts | 替换dense编排、整块clear、全family扫描 | FrameGraph真实依赖 |
-| OEngine/src/shaders/surface_cell_classify.ts | 删除前序pair、重复成员搜集、lane0来源线性查找 | 独立plane、coverage、parent重判 |
-| OEngine/src/shaders/surface_cell_production_facts.ts | publication mask/DomainKey；删除热依赖发现/隐藏decode | 透视/side/source数学 |
-| OEngine/src/shaders/surface_cell_lighting_risk.ts | cluster快拒绝、共用有界provider proof | 实际light/VSM条件 |
-| OEngine/src/shaders/surface_cell_addresses.ts | candidate/lazy witness，取消144-word必须物化 | 必需过滤/差分语义 |
-| OEngine/src/shaders/surface_cell_certificates.ts | 实际候选/profile queue，取消dense证书常态生产 | interval/known/support/residual |
-| OEngine/src/render/surface/SurfaceCellGeometrySetup.ts | guaranteed local+bounded memo | 唯一geometry owner |
-| OEngine/src/gpu/GpuSurfaceCellGeometryAbi.ts | setup/ref/capacity独立计算 | limits/generation |
-| OEngine/src/gpu/GpuSurfaceCellPlanAbi.ts | 模板/树/proof slots，删除dense Workspace合同 | 最终写域 |
-| OEngine/src/shaders/surface_field_request.ts、surface_field_lookup.ts | 候选/完整验证分开，active profile | 完整identity、独立value/certificate |
-| OEngine/src/shaders/surface_signal_request.ts、surface_signal_lookup.ts | source binding后key，缩减真实无关依赖 | transient不是持久身份 |
-| OEngine/src/gpu/GpuSurfaceDemandAbi.ts、shaders/surface_demand.ts | mask/template，限定dedup，删除满表全流扫描 | actual indirect、完整coverage |
-| OEngine/src/gpu/GpuSurfaceGeometryRecordAbi.ts、render/surface/SurfaceGeometryPass.ts | 消费矩阵驱动hot/cold | 完整输入/形变 |
-| OEngine/src/material/AppearanceFieldIdentity.ts及publication/compiler | dependency/cost/proof profile | 原DAG、witness、CSE、求值 |
-| OEngine/src/render/surface/SurfaceLightingWorkPass.ts | Ddirect分离、异常residual、dirty work | 原PBR/IBL |
-| OEngine/src/render/surface/SurfaceReconstructionPass.ts | 模板ref、新semantic compose | AO/颜色/π/pre-exposure/reactive |
-| OEngine/src/gpu/SurfaceOptimizationCapacity.ts、render/surface/SurfaceFrameResources.ts | 真实layout、R、memo/proof/retire账 | 创建前协商、生命周期 |
-| OEngine/src/framegraph/ShadeGPUCommandContext.ts、GPUTimer.ts | 必要的兼容dispatch编码/计时 | 单frame submit、usage scope |
+| engine/src/render/surface/SurfaceCellClassifierPass.ts | 替换dense编排、整块clear、全family扫描 | FrameGraph真实依赖 |
+| engine/src/shaders/surface_cell_classify.ts | 删除前序pair、重复成员搜集、lane0来源线性查找 | 独立plane、coverage、parent重判 |
+| engine/src/shaders/surface_cell_production_facts.ts | publication mask/DomainKey；删除热依赖发现/隐藏decode | 透视/side/source数学 |
+| engine/src/shaders/surface_cell_lighting_risk.ts | cluster快拒绝、共用有界provider proof | 实际light/VSM条件 |
+| engine/src/shaders/surface_cell_addresses.ts | candidate/lazy witness，取消144-word必须物化 | 必需过滤/差分语义 |
+| engine/src/shaders/surface_cell_certificates.ts | 实际候选/profile queue，取消dense证书常态生产 | interval/known/support/residual |
+| engine/src/render/surface/SurfaceCellGeometrySetup.ts | guaranteed local+bounded memo | 唯一geometry owner |
+| engine/src/gpu/GpuSurfaceCellGeometryAbi.ts | setup/ref/capacity独立计算 | limits/generation |
+| engine/src/gpu/GpuSurfaceCellPlanAbi.ts | 模板/树/proof slots，删除dense Workspace合同 | 最终写域 |
+| engine/src/shaders/surface_field_request.ts、surface_field_lookup.ts | 候选/完整验证分开，active profile | 完整identity、独立value/certificate |
+| engine/src/shaders/surface_signal_request.ts、surface_signal_lookup.ts | source binding后key，缩减真实无关依赖 | transient不是持久身份 |
+| engine/src/gpu/GpuSurfaceDemandAbi.ts、shaders/surface_demand.ts | mask/template，限定dedup，删除满表全流扫描 | actual indirect、完整coverage |
+| engine/src/gpu/GpuSurfaceGeometryRecordAbi.ts、render/surface/SurfaceGeometryPass.ts | 消费矩阵驱动hot/cold | 完整输入/形变 |
+| engine/src/material/AppearanceFieldIdentity.ts及publication/compiler | dependency/cost/proof profile | 原DAG、witness、CSE、求值 |
+| engine/src/render/surface/SurfaceLightingWorkPass.ts | Ddirect分离、异常residual、dirty work | 原PBR/IBL |
+| engine/src/render/surface/SurfaceReconstructionPass.ts | 模板ref、新semantic compose | AO/颜色/π/pre-exposure/reactive |
+| engine/src/gpu/SurfaceOptimizationCapacity.ts、render/surface/SurfaceFrameResources.ts | 真实layout、R、memo/proof/retire账 | 创建前协商、生命周期 |
+| engine/src/framegraph/GPUCommandContext.ts、GPUTimer.ts | 必要的兼容dispatch编码/计时 | 单frame submit、usage scope |
 
 删除无消费者旧 imports/bindings/arena/counters 与 fixture 假设，不为旧 ABI 测试维持第二实现。保留仍使用的数学/helper，不复制“优化版”与原版长期共存。
 
@@ -676,7 +676,7 @@ GPU 零 count 省 shader 工作，不省 CPU 编码。很多 programs 仍有 B×
 
 ### Phase 5.5：前端物理表示与成本约束补齐
 
-落实§8、§10、§13与§17.4尚未完成的物理要求：lazy detailed witness、typed compact certificate结果、公式ref和真实budget mapping，producer与全部consumer同次切换。移除三份dense certificate和不必要全publication输入物化；完整fine容量、必要lookup/support witness和全部数值语义保留。阶段必须同时通过正确性/接线和结构/工作量检查；声称省掉的工作没有减少则未完成。逐项场景、计数、切换单元和交接见[复审与准备](../next-execution/surface-work-v3-cost-bounded-refactor-review-and-readiness-2026-10.md)。这是必需补齐，不是Phase6之后的可选优化。
+落实§8、§10、§13与§17.4尚未完成的物理要求：lazy detailed witness、typed compact certificate结果、公式ref和真实budget mapping，producer与全部consumer同次切换。移除三份dense certificate和不必要全publication输入物化；完整fine容量、必要lookup/support witness和全部数值语义保留。阶段必须同时通过正确性/接线和结构/工作量检查；声称省掉的工作没有减少则未完成。逐项场景、计数、切换单元和交接见[复审与准备](../implementation/surface-work-v3-cost-bounded-refactor-review-and-readiness-2026-10.md)。这是必需补齐，不是Phase6之后的可选优化。
 
 ### Phase 6：调度、reset、生命周期收口
 
@@ -690,7 +690,7 @@ GPU 零 count 省 shader 工作，不省 CPU 编码。很多 programs 仍有 B×
 
 ### 22.1 结构与正确性
 
-阶段实现核对、测试独立预期、正常/失败覆盖、成本断言、失败修复与源码身份规则统一见[执行计划§1.4](../next-execution/surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md#14-测试可信度失败修复与阶段完成规则2026-10-05-补齐)。本节清单不能只靠存在性/源码正则或小链出图声明完成；没有真实producer→consumer、仍有必需未测项或结构/成本合同不成立，阶段仍未完成。修测试不能反向放松此处架构/数值合同。
+阶段实现核对、测试独立预期、正常/失败覆盖、成本断言、失败修复与源码身份规则统一见[执行计划§1.4](../implementation/surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md#14-测试可信度失败修复与阶段完成规则2026-10-05-补齐)。本节清单不能只靠存在性/源码正则或小链出图声明完成；没有真实producer→consumer、仍有必需未测项或结构/成本合同不成立，阶段仍未完成。修测试不能反向放松此处架构/数值合同。
 
 - empty/partial/last batch、all fine/hit/miss、overflow、多program、微三角形完整且唯一写回。
 - Constant/Default/Zero无probe；ValueHit不重跑其closure；CertificateHit不冒充值命中。
@@ -757,7 +757,7 @@ GPU 零 count 省 shader 工作，不省 CPU 编码。很多 programs 仍有 B×
 
 本地方案名：Bounded Surface Frontend（有界 Surface 前端），是既有 Continuity-Domain Signal Sampling 的成本修订，不是某个游戏引擎算法完整移植。
 
-固定来源、阶段映射和核读边界见[来源账本](../porting/next-renderer.md)：
+固定来源、阶段映射和核读边界见[来源账本](../porting/renderer.md)：
 
 - Forge cd5046893faba2dc7869243873bf01f02a6f0df9，Apache-2.0：VisibilityBufferShadingUtilities.h.fsl，透视/finite-difference。
 - Intel CPS 63ad5c1adafbfcc2869a200f50a5ea11f28b4887，Apache-2.0：ComputeShaderTile.hlsl，固定coarse/full、边界拒绝、完整覆盖；其已有GBuffer输入不是本地免费事实。

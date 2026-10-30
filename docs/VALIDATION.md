@@ -2,7 +2,7 @@
 id: validation
 state: current
 verifies:
-  - OEngine/tests
+  - engine/tests
   - tools/gpu-oracle.mjs
   - validation
 ---
@@ -31,8 +31,8 @@ verifies:
 
 | 命令 | 实际范围 | 不证明的事情 |
 | --- | --- | --- |
-| `npm --prefix OEngine run typecheck` / `run build` | engine 编译与发布构建 | 测试、浏览器或 GPU 已运行 |
-| `npm --prefix OEngine run build:test` 后 `node --test OEngine/tests/...test.mjs` | 新鲜测试构建、显式 targeted test | 未覆盖生产分支或整个场景正确 |
+| `npm --prefix engine run typecheck` / `run build` | engine 编译与发布构建 | 测试、浏览器或 GPU 已运行 |
+| `npm --prefix engine run build:test` 后 `node --test engine/tests/...test.mjs` | 新鲜测试构建、显式 targeted test | 未覆盖生产分支或整个场景正确 |
 | `npm --prefix validation run validate:registry` | 浏览器 case 配置与生成字节一致 | case 已运行、算法正确 |
 | `node tools/gpu-oracle.mjs <name>` | 显式真实 GPU oracle | 其他 oracle/生产场景/性能通过 |
 | `node validation/src/runner/run-case.mjs <case-id>` | 选定 browser case 的诊断运行 | claim 晋升或全矩阵通过 |

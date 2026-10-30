@@ -2,13 +2,13 @@ schemaVersion: 1
 id: shading-reference
 kind: algorithm-ledger
 upstream:
-  name: OEngine shading and lighting references
+  name: EEngine shading and lighting references
   repository: docs/porting/shading.md
   revision: pinned local source ledger
 license: Per-source licenses recorded in docs/porting/shading.md.
 localOwners:
-  - OEngine/src/shaders/lighting_direct.ts
-  - OEngine/src/shaders/sparse_shading_resolve.ts
+  - engine/src/shaders/lighting_direct.ts
+  - engine/src/shaders/sparse_shading_resolve.ts
 sourceMap: docs/porting/shading.md
 retainedInvariants:
   - One complete material evaluation is fused into the visibility consumer.

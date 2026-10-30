@@ -8,8 +8,8 @@ import {
   TextureImage,
   Texture,
   type PhysicalLightingDiagnostic
-} from "../../../OEngine/src/index.ts";
-import { Sampler2D } from "../../../OEngine/src/texture/Sampler2D.ts";
+} from "../../../engine/src/index.ts";
+import { Sampler2D } from "../../../engine/src/texture/Sampler2D.ts";
 import { createSssrScene } from "./scene.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 

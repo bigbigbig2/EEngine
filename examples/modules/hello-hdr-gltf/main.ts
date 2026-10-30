@@ -1,6 +1,6 @@
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { createDevToolsHost, DEMO_CAPTURE_BUDGET } from "../../shared/devtools-host.ts";
-import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
+import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import {
   buildVirtualGeometrySceneSourceV1,
   load_oegpack_product,
@@ -11,15 +11,15 @@ import {
   ProjectionMappingType,
   Renderer,
   Scene
-} from "../../../OEngine/src/index.ts";
-import type { PreparedSceneMaterials } from "../../../OEngine/src/index.ts";
-import { ImageTextureSource } from "../../../OEngine/src/assets/ImageTextureSource.ts";
-import { imageTextureHash } from "../../../OEngine/src/assets/ImageTextureProduct.ts";
-import { MATERIAL_TEXTURE_PROPERTIES } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
-import { parseGltfMaterial } from "../../../OEngine/src/loaders/gltf/gltfMaterials.ts";
-import { textureFromGltf } from "../../../OEngine/src/loaders/gltf/gltfTextures.ts";
-import { TextureImage } from "../../../OEngine/src/texture/TextureImage.ts";
-import { Texture } from "../../../OEngine/src/texture/Texture.ts";
+} from "../../../engine/src/index.ts";
+import type { PreparedSceneMaterials } from "../../../engine/src/index.ts";
+import { ImageTextureSource } from "../../../engine/src/assets/ImageTextureSource.ts";
+import { imageTextureHash } from "../../../engine/src/assets/ImageTextureProduct.ts";
+import { MATERIAL_TEXTURE_PROPERTIES } from "../../../engine/src/assets/PcMaterialTextures.ts";
+import { parseGltfMaterial } from "../../../engine/src/loaders/gltf/gltfMaterials.ts";
+import { textureFromGltf } from "../../../engine/src/loaders/gltf/gltfTextures.ts";
+import { TextureImage } from "../../../engine/src/texture/TextureImage.ts";
+import { Texture } from "../../../engine/src/texture/Texture.ts";
 
 const element = <T extends HTMLElement>(id: string): T => {
   const value = document.getElementById(id);
@@ -304,7 +304,7 @@ async function start(): Promise<void> {
     const response = await fetch(`${base}scene.materials.json`, { signal: loadAbort.signal });
     if (!response.ok) throw new Error(`无法读取预烘焙材质清单 (${response.status})`);
     const manifest = await response.json();
-    if (manifest.schema !== "oengine-image-scene-materials-v2") {
+    if (manifest.schema !== "eengine-image-scene-materials-v2") {
       throw new Error("Expected schema4 image scene; recook required");
     }
     const sceneResponse = await fetch(`${base}${manifest.geometryManifest}`, { signal: loadAbort.signal });

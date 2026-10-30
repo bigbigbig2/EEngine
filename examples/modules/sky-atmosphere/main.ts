@@ -9,7 +9,7 @@ import {
   VSM_DEFAULT_SETTINGS,
   type RenderDebugViewName,
   type VsmSettings
-} from "../../../OEngine/src/index.ts";
+} from "../../../engine/src/index.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { createSkyScene, SKY_SCENE_DEFAULTS, type LightingDiagnostic, type SkySceneSettings } from "./scene.ts";
 import {

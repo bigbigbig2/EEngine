@@ -1,45 +1,45 @@
-import { loadAssetBatch } from "../../OEngine/src/assets/AssetLoadBatch.ts";
-import { uniqueCookedTextures } from "../../OEngine/src/assets/CookedTextureCatalog.ts";
-import { cookedAssetPreparation } from "../../OEngine/src/assets/codec/CookedAssetPreparation.ts";
-import type { Renderer, Scene } from "../../OEngine/src/index.ts";
+import { loadAssetBatch } from "../../engine/src/assets/AssetLoadBatch.ts";
+import { uniqueCookedTextures } from "../../engine/src/assets/CookedTextureCatalog.ts";
+import { cookedAssetPreparation } from "../../engine/src/assets/codec/CookedAssetPreparation.ts";
+import type { Renderer, Scene } from "../../engine/src/index.ts";
 import {
   load_oegpack_product,
   type OegPackProductAsset,
-} from "../../OEngine/src/assets/geometry-product/OegPackProductAsset.ts";
-import { parseOegPackSceneManifestV4 } from "../../OEngine/src/assets/geometry-product/OegPackSceneManifestV4.ts";
+} from "../../engine/src/assets/geometry-product/OegPackProductAsset.ts";
+import { parseOegPackSceneManifestV4 } from "../../engine/src/assets/geometry-product/OegPackSceneManifestV4.ts";
 import {
   buildVirtualGeometrySceneSourceV1,
   mergeVirtualGeometryProductSceneSourcesV1,
   type VirtualGeometryProductScenePartV1,
-} from "../../OEngine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts";
+} from "../../engine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts";
 import {
   GeometryProductMultiRuntimeV1,
   type GeometryProductShardHandleV1,
-} from "../../OEngine/src/gpu/GeometryProductMultiRuntime.ts";
-import { GeometryPageStreamingRuntimeV1 } from "../../OEngine/src/gpu/GeometryPageStreamingRuntime.ts";
+} from "../../engine/src/gpu/GeometryProductMultiRuntime.ts";
+import { GeometryPageStreamingRuntimeV1 } from "../../engine/src/gpu/GeometryPageStreamingRuntime.ts";
 import type {
   VirtualGeometryGeometryProfile,
   VirtualGeometrySceneSource,
-} from "../../OEngine/src/gpu/GpuRenderWorld.ts";
-import { MATERIAL_TEXTURE_PROPERTIES } from "../../OEngine/src/assets/PcMaterialTextures.ts";
-import { imageTextureHash } from "../../OEngine/src/assets/ImageTextureProduct.ts";
-import { parseGltfMaterial } from "../../OEngine/src/loaders/gltf/gltfMaterials.ts";
+} from "../../engine/src/gpu/GpuRenderWorld.ts";
+import { MATERIAL_TEXTURE_PROPERTIES } from "../../engine/src/assets/PcMaterialTextures.ts";
+import { imageTextureHash } from "../../engine/src/assets/ImageTextureProduct.ts";
+import { parseGltfMaterial } from "../../engine/src/loaders/gltf/gltfMaterials.ts";
 import {
   textureFromGltf,
   type GltfTextureDef,
   type GltfSamplerDef,
-} from "../../OEngine/src/loaders/gltf/gltfTextures.ts";
-import type { GltfMaterial } from "../../OEngine/src/loaders/gltf/GltfLoader.ts";
-import { TextureImage } from "../../OEngine/src/texture/TextureImage.ts";
-import { Texture } from "../../OEngine/src/texture/Texture.ts";
-import { ImageTextureSource } from "../../OEngine/src/assets/ImageTextureSource.ts";
-import type { StandardMaterial } from "../../OEngine/src/material/StandardMaterial.ts";
+} from "../../engine/src/loaders/gltf/gltfTextures.ts";
+import type { GltfMaterial } from "../../engine/src/loaders/gltf/GltfLoader.ts";
+import { TextureImage } from "../../engine/src/texture/TextureImage.ts";
+import { Texture } from "../../engine/src/texture/Texture.ts";
+import { ImageTextureSource } from "../../engine/src/assets/ImageTextureSource.ts";
+import type { StandardMaterial } from "../../engine/src/material/StandardMaterial.ts";
 
 const COOKED_TEXTURE_FETCH_CONCURRENCY = 8;
 
 type Property = (typeof MATERIAL_TEXTURE_PROPERTIES)[number];
 interface CookedManifest {
-  schema: "oengine-image-scene-materials-v2";
+  schema: "eengine-image-scene-materials-v2";
   source: {
     path: string;
     bytes: number;
@@ -99,7 +99,7 @@ export async function loadCookedScene(
   const manifest = JSON.parse(
     new TextDecoder().decode(await fetchBytes("scene.materials.json")),
   ) as CookedManifest;
-  if (manifest.schema !== "oengine-image-scene-materials-v2")
+  if (manifest.schema !== "eengine-image-scene-materials-v2")
     throw new Error("Offline material schema mismatch");
   const sceneBytes = await fetchBytes(manifest.geometryManifest);
   if ((await imageTextureHash(new Uint8Array(sceneBytes))) !== manifest.geometryManifestHash) {

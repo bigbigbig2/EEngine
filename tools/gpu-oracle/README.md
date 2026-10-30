@@ -2,7 +2,7 @@
 
 Runs the repository's real-GPU oracles against a real `GPUAdapter`/`GPUDevice` in
 Chrome stable. Exists because every `node --test` suite in this repository drives
-a fake WebGPU device, and the three oracles under `OEngine/tests/oracle/` cannot
+a fake WebGPU device, and the three oracles under `engine/tests/oracle/` cannot
 run under `node --test` at all — nothing there can supply a `GPUDevice`.
 
 ```bash
@@ -19,9 +19,9 @@ Exit codes: `0` oracle passed, `1` oracle failed or the run could not complete,
 ## What one run does
 
 1. Starts a loopback static server (`node:http`, ephemeral port, 127.0.0.1) that
-   serves only `OEngine/tests/`, `OEngine/.test-dist/` and the harness's own
+   serves only `engine/tests/`, `engine/.test-dist/` and the harness's own
    `/__gpu-oracle/` namespace. The oracles are served **unmodified**; the
-   compiled JavaScript they import from `OEngine/.test-dist` already uses
+   compiled JavaScript they import from `engine/.test-dist` already uses
    explicit `.js` extensions, so no bundler or transform is needed.
 2. Launches Chrome stable through `playwright-core` (isolated throwaway profile,
    never the user's profile).
@@ -44,8 +44,8 @@ Engine oracles verify the build:test source/output manifest before and after exe
 One line in `registry.mjs`:
 
 ```js
-{ name: "my-oracle", file: "OEngine/tests/oracle/my-oracle.mjs",
-  url: "/OEngine/tests/oracle/my-oracle.mjs", entry: "runMyOracle" }
+{ name: "my-oracle", file: "engine/tests/oracle/my-oracle.mjs",
+  url: "/engine/tests/oracle/my-oracle.mjs", entry: "runMyOracle" }
 ```
 
 `entry` is called as `entry(device)`. No CLI, host-page or server change is

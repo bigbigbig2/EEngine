@@ -10,10 +10,10 @@ const server = await startStaticServer({
   harnessRoot: resolve(root, "tools/gpu-oracle"),
   allowPrefixes: [
     ...defaultAllowPrefixes,
-    "OEngine/src/render/assets/",
-    "OEngine/src/assets/web-cook/wasm/vendor/"
+    "engine/src/render/assets/",
+    "engine/src/assets/web-cook/wasm/vendor/"
   ],
-  vendorRoots: [resolve(root, "OEngine/node_modules"), resolve(root, "node_modules")]
+  vendorRoots: [resolve(root, "engine/node_modules"), resolve(root, "node_modules")]
 });
 const { chromium } = createRequire(resolve(root, "validation/package.json"))("playwright-core");
 const capture = process.argv.includes("--capture");

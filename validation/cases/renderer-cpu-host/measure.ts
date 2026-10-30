@@ -3,31 +3,31 @@ import {
   prepareRendererProfile,
   readDevToolsFrames,
   nativeScopeSummary
-} from "../../../OEngine/src/devtools/index.ts";
+} from "../../../engine/src/devtools/index.ts";
 import type {
   Renderer,
   Scene,
   PerspectiveCamera,
-} from "../../../OEngine/src/index.ts";
+} from "../../../engine/src/index.ts";
 import {
   FrameGraph,
   CompiledFrameGraph,
   FrameGraphBindingLayout
-} from "../../../OEngine/src/framegraph/FrameGraph.ts";
-import { GPUCommandContext } from "../../../OEngine/src/framegraph/GPUCommandContext.ts";
-import { GeometryPageStreamingRuntimeV1 } from "../../../OEngine/src/gpu/GeometryPageStreamingRuntime.ts";
-import { GeometryPageSchedulerV1 } from "../../../OEngine/src/gpu/GeometryPageScheduler.ts";
-import { VirtualGeometryResidency } from "../../../OEngine/src/gpu/VirtualGeometryResidency.ts";
-import { GeometryProductMultiRuntimeV1 } from "../../../OEngine/src/gpu/GeometryProductMultiRuntime.ts";
-import { GpuNativeMaterialScene } from "../../../OEngine/src/gpu/GpuNativeMaterialScene.ts";
-import { PackedVisibilityPass } from "../../../OEngine/src/render/passes/PackedVisibilityPass.ts";
-import { HierarchicalWorkGenerator } from "../../../OEngine/src/render/HierarchicalWorkGenerator.ts";
-import { ShadowGeometryWork } from "../../../OEngine/src/render/ShadowGeometryWork.ts";
-import { FrameGeometryArena } from "../../../OEngine/src/render/FrameGeometryArena.ts";
-import { GPUViewContext } from "../../../OEngine/src/render/ViewContext.ts";
-import { NativeExecutionBins } from "../../../OEngine/src/render/surface/NativeExecutionBins.ts";
-import type { SurfaceV4, NativeSurfaceFrame } from "../../../OEngine/src/render/surface/SurfaceV4.ts";
-import { decodeFloat16 } from "../../../OEngine/src/core/Float16.ts";
+} from "../../../engine/src/framegraph/FrameGraph.ts";
+import { GPUCommandContext } from "../../../engine/src/framegraph/GPUCommandContext.ts";
+import { GeometryPageStreamingRuntimeV1 } from "../../../engine/src/gpu/GeometryPageStreamingRuntime.ts";
+import { GeometryPageSchedulerV1 } from "../../../engine/src/gpu/GeometryPageScheduler.ts";
+import { VirtualGeometryResidency } from "../../../engine/src/gpu/VirtualGeometryResidency.ts";
+import { GeometryProductMultiRuntimeV1 } from "../../../engine/src/gpu/GeometryProductMultiRuntime.ts";
+import { GpuNativeMaterialScene } from "../../../engine/src/gpu/GpuNativeMaterialScene.ts";
+import { PackedVisibilityPass } from "../../../engine/src/render/passes/PackedVisibilityPass.ts";
+import { HierarchicalWorkGenerator } from "../../../engine/src/render/HierarchicalWorkGenerator.ts";
+import { ShadowGeometryWork } from "../../../engine/src/render/ShadowGeometryWork.ts";
+import { FrameGeometryArena } from "../../../engine/src/render/FrameGeometryArena.ts";
+import { GPUViewContext } from "../../../engine/src/render/ViewContext.ts";
+import { NativeExecutionBins } from "../../../engine/src/render/surface/NativeExecutionBins.ts";
+import type { NativeSurface, NativeSurfaceFrame } from "../../../engine/src/render/surface/NativeSurface.ts";
+import { decodeFloat16 } from "../../../engine/src/core/Float16.ts";
 import { createCpuAttribution } from "./cpu-attribution.ts";
 import type { createValidationController } from "../../harness/browser.ts";
 
@@ -220,7 +220,7 @@ export async function runCpuHostMeasurement(
   }
   const records: unknown[] = [];
   async function inspect() {
-    const surface = Reflect.get(renderer, "_surface") as SurfaceV4;
+    const surface = Reflect.get(renderer, "_surface") as NativeSurface;
     const prepare = surface.prepareFrameNow;
     const encode = surface.encode;
     let frame: NativeSurfaceFrame | undefined;

@@ -10,27 +10,27 @@ state: history
 
 | 原文要求 | 当前入口 | 核对结果 |
 | --- | --- | --- |
-| SurfaceWork implicit/uniform/mixed | `AGENTS.md`、`project/workstreams/active/eengine-next-clean-rebuild.yaml`、`docs/next-execution/surface-work-runtime-v3-rebuild-2026.md` | 64-lane tile classifier、bounded sample/exception、counter/indirect 和 sample map 已实现，Product/形变与正式验收仍待完成 |
+| SurfaceWork implicit/uniform/mixed | `AGENTS.md`、`project/workstreams/active/eengine-next-clean-rebuild.yaml`、`docs/implementation/surface-work-runtime-v3-rebuild-2026.md` | 64-lane tile classifier、bounded sample/exception、counter/indirect 和 sample map 已实现，Product/形变与正式验收仍待完成 |
 | 唯一 SurfaceGeometryRecord | `docs/domains/shading.md`、`docs/domains/visibility.md` | `SurfaceGeometryPass` 已成为当前唯一结构入口；Product/skin/morph/previous deformation 覆盖仍不完整 |
 | cache lookup → miss-only compact | V3 原文、V3 执行计划、Shading domain | lookup 已前移，publication identity、每 program indirect miss compaction、真实 AppearanceResidentKernel、GeometryRecord hit-mask bypass 和独立 geometry miss queue/indirect resolve 已接入；sampler/UV/filtered footprint/camera key 仍不完整 |
 | diffuse/specular/coat/IBL packets | V3 原文、架构层计划、workstream rules | 独立 signal 与局部 full-rate 例外已统一 |
-| TemporalFacts 唯一基础 owner | `docs/domains/frame-runtime.md`、`docs/next-execution/temporal-radiometry-presentation.md` | 目标和当前边界一致，Surface 不拥有第二套基础 motion |
+| TemporalFacts 唯一基础 owner | `docs/domains/frame-runtime.md`、`docs/implementation/temporal-radiometry-presentation.md` | 目标和当前边界一致，Surface 不拥有第二套基础 motion |
 | 廉价 reconstruct | V3 原文、V3 执行计划、Shading domain | 当前已是 packet-only 结构，接入四路 signal history、按 signal revision mask、基础 AO/emissive/energy 合成；完整 age/footprint 语义仍待验收 |
 | 单 Renderer / 单 submit / 无本帧 CPU work control | `AGENTS.md`、ADR-0021、workstream | 已统一为硬架构规则 |
 | Phase 0–7 与最终验收 | `docs/VALIDATION.md`、V3 执行计划、workstream | 统一到原文 §8–§11，移除旧 50%/30% 门槛 |
 
 ## 清理结果
 
-- 第三版原文的目标架构、阶段顺序、容量/身份/质量不变量已纳入 `docs/next-design/`；仓库副本另外记录当前源码核对，因此不与下载文件逐字节相同。下载原文 SHA256 为 `6d229211f8aab8e8efcf9e10a253452a57ed98b84557869e7049928502aa5401`。
+- 第三版原文的目标架构、阶段顺序、容量/身份/质量不变量已纳入 `docs/design/`；仓库副本另外记录当前源码核对，因此不与下载文件逐字节相同。下载原文 SHA256 为 `6d229211f8aab8e8efcf9e10a253452a57ed98b84557869e7049928502aa5401`。
 - 旧 Surface v2、Signal-Rate、缓存 Surface 设计与执行文件已从活动文档树删除；Git 历史仍可追溯。
 - 整体架构、docs 入口、AGENTS、workstream、shading/frame-runtime/visibility domain、Surface/Temporal/VSM/AO 入口已指向 V3 或明确标注历史边界。
-- `docs/porting/next-renderer.md`、`docs/performance/2026-10-02-surface-work-runtime-v3-phase7-verification.md` 已同步到当前 provider/history 接线和 Phase 7 未完成状态；AO 设计中的旧 SurfaceMaterialPass 仅保留为历史基线，当前入口改为 SurfaceWork packet。
+- `docs/porting/renderer.md`、`docs/performance/2026-10-02-surface-work-runtime-v3-phase7-verification.md` 已同步到当前 provider/history 接线和 Phase 7 未完成状态；AO 设计中的旧 SurfaceMaterialPass 仅保留为历史基线，当前入口改为 SurfaceWork packet。
 - 退休 spec/contract 保留为历史记录，不再作为 V3 ABI 或当前实现事实。
 - 本轮在保持唯一主链的前提下补齐了 tile classify、bounded sample/exception、indirect dispatch、sample map、publication miss evaluator、GeometryRecord hit-mask bypass、真实 clustered/VSM/AO/IBL provider 和双缓冲 history；本页只记录边界，不把未验收实现提升为 claim。
 
 ## 未完成但不应被文档掩盖
 
-源码证据：`OEngine/src/render/program/FrameProgramLowering.ts` 先发布 TemporalFacts，再调用唯一 `owners.surfaceWork.addToGraph`；随后将 Surface 结果送入 Sky/Aerial、FSR3、Radiometry、Bloom 和 Present。`OEngine/src/render/surface/SurfaceWorkRuntime.ts` 注册 classify、cache lookup、`SurfaceGeometryPass`、publication miss evaluation、四类 lighting packets 和 reconstruct。`SurfaceMaterialCachePass.ts`、`GpuAppearancePublication.ts`、`SurfaceGeometryPass.ts`、`SurfaceLightingWorkPass.ts`、`SurfaceReconstructionPass.ts` 分别证明 lookup、真实 publication evaluator、唯一 GeometryRecord、packet 和 reconstruct 的结构入口；覆盖分类、signal age/revision、Product/形变和正式验收仍需完成。
+源码证据：`engine/src/render/program/FrameProgramLowering.ts` 先发布 TemporalFacts，再调用唯一 `owners.surfaceWork.addToGraph`；随后将 Surface 结果送入 Sky/Aerial、FSR3、Radiometry、Bloom 和 Present。`engine/src/render/surface/SurfaceWorkRuntime.ts` 注册 classify、cache lookup、`SurfaceGeometryPass`、publication miss evaluation、四类 lighting packets 和 reconstruct。`SurfaceMaterialCachePass.ts`、`GpuAppearancePublication.ts`、`SurfaceGeometryPass.ts`、`SurfaceLightingWorkPass.ts`、`SurfaceReconstructionPass.ts` 分别证明 lookup、真实 publication evaluator、唯一 GeometryRecord、packet 和 reconstruct 的结构入口；覆盖分类、signal age/revision、Product/形变和正式验收仍需完成。
 
 当前源码已经接通 V3 的 SurfaceWork、implicit/uniform/mixed tile classify、bounded sample/exception、唯一 GeometryRecord 结构、publication cache lookup、per-program indirect miss dispatch、真实 AppearanceResidentKernel、GeometryRecord hit-mask bypass、独立 geometry miss queue/indirect resolve、cluster/VSM/AO/IBL provider、独立 signal packets、双缓冲 history reconstruct 和真实 FrameGraph 边，但 sampler/UV/filtered footprint/camera key、按 signal 的 selective revision invalidation、skin/morph/previous deformation、Product 跨 LOD/source/seam、nonlocal/provider、屏外 VSM caster、透明 composition、SSSR/GI/VT 等缺口继续有效。实现、来源 adoption、evidence、画质和性能分别验收；正式 GPU/browser 验证仍未通过。
 

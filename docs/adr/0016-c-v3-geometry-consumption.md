@@ -10,7 +10,7 @@ Status: accepted
 
 ## Context
 
-OEngine 已有 `GpuAssetStore -> GpuRenderWorld -> hierarchy/work -> MeshletBucketRaster -> VisibilityKey -> Sparse Shading` 的唯一生产闭环。为 Web Cooker 或 OEGPACK 另建 Nyx renderer/backend 会复制 scene、visibility、material、shadow 和证据体系，也无法完成现有路径迁移。
+EEngine 已有 `GpuAssetStore -> GpuRenderWorld -> hierarchy/work -> MeshletBucketRaster -> VisibilityKey -> Sparse Shading` 的唯一生产闭环。为 Web Cooker 或 OEGPACK 另建 Nyx renderer/backend 会复制 scene、visibility、material、shadow 和证据体系，也无法完成现有路径迁移。
 
 ## Decision
 

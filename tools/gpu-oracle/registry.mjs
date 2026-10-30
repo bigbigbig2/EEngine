@@ -10,12 +10,12 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
-  Object.freeze({ name: "ao-lighting-consumers", file: "OEngine/tests/oracle/ao-lighting-consumers-gpu.mjs", url: "/OEngine/tests/oracle/ao-lighting-consumers-gpu.mjs", entry: "runAoLightingConsumersGpu", description: "Pinned XeGTAO bent micro visibility/min composition and SCGI transport appearance boundary vs independent f64." }),
-  Object.freeze({ name: "devtools-ui", file: "OEngine/tests/oracle/devtools-ui-gpu.mjs", url: "/OEngine/tests/oracle/devtools-ui-gpu.mjs", entry: "runDevToolsUiGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 120000, description: "Independent DOM/Canvas UI against real Renderer, bounded queries, typed control submit/abort, Capture, debug views and recovery." }),
+  Object.freeze({ name: "ao-lighting-consumers", file: "engine/tests/oracle/ao-lighting-consumers-gpu.mjs", url: "/engine/tests/oracle/ao-lighting-consumers-gpu.mjs", entry: "runAoLightingConsumersGpu", description: "Pinned XeGTAO bent micro visibility/min composition and SCGI transport appearance boundary vs independent f64." }),
+  Object.freeze({ name: "devtools-ui", file: "engine/tests/oracle/devtools-ui-gpu.mjs", url: "/engine/tests/oracle/devtools-ui-gpu.mjs", entry: "runDevToolsUiGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 120000, description: "Independent DOM/Canvas UI against real Renderer, bounded queries, typed control submit/abort, Capture, debug views and recovery." }),
   Object.freeze({
     name: "devtools-work",
-    file: "OEngine/tests/oracle/devtools-work-gpu.mjs",
-    url: "/OEngine/tests/oracle/devtools-work-gpu.mjs",
+    file: "engine/tests/oracle/devtools-work-gpu.mjs",
+    url: "/engine/tests/oracle/devtools-work-gpu.mjs",
     entry: "runDevToolsWorkGpu",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 120000,
@@ -23,8 +23,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "devtools-resources",
-    file: "OEngine/tests/oracle/devtools-resources-gpu.mjs",
-    url: "/OEngine/tests/oracle/devtools-resources-gpu.mjs",
+    file: "engine/tests/oracle/devtools-resources-gpu.mjs",
+    url: "/engine/tests/oracle/devtools-resources-gpu.mjs",
     entry: "runDevToolsResourcesGpu",
     allowPrefixes: [".local/extreme-web-asset/"],
     requiredFeatures: ["texture-compression-bc"],
@@ -34,16 +34,16 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "devtools-visibility",
-    file: "OEngine/tests/oracle/devtools-visibility-gpu.mjs",
-    url: "/OEngine/tests/oracle/devtools-visibility-gpu.mjs",
+    file: "engine/tests/oracle/devtools-visibility-gpu.mjs",
+    url: "/engine/tests/oracle/devtools-visibility-gpu.mjs",
     entry: "runDevToolsVisibilityGpu",
     timeoutMs: 120000,
     description: "Actual VisibilityKey reduction and ordinary/Product final pixels, frozen Capture profiles, resize, missing producer and device recovery."
   }),
   Object.freeze({
     name: "devtools-geometry",
-    file: "OEngine/tests/oracle/devtools-geometry-gpu.mjs",
-    url: "/OEngine/tests/oracle/devtools-geometry-gpu.mjs",
+    file: "engine/tests/oracle/devtools-geometry-gpu.mjs",
+    url: "/engine/tests/oracle/devtools-geometry-gpu.mjs",
     entry: "runDevToolsGeometryGpu",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 120000,
@@ -51,8 +51,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name:"devtools-cutover",
-    file:"OEngine/tests/oracle/devtools-cutover-gpu.mjs",
-    url:"/OEngine/tests/oracle/devtools-cutover-gpu.mjs",
+    file:"engine/tests/oracle/devtools-cutover-gpu.mjs",
+    url:"/engine/tests/oracle/devtools-cutover-gpu.mjs",
     entry:"runDevToolsCutoverGpu",
     requiredFeatures:["timestamp-query"],
     timeoutMs:120000,
@@ -60,8 +60,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "devtools-core",
-    file: "OEngine/tests/oracle/devtools-core-gpu.mjs",
-    url: "/OEngine/tests/oracle/devtools-core-gpu.mjs",
+    file: "engine/tests/oracle/devtools-core-gpu.mjs",
+    url: "/engine/tests/oracle/devtools-core-gpu.mjs",
     entry: "runDevToolsCoreGpu",
     requiredFeatures: ["timestamp-query"],
     timeoutMs: 60000,
@@ -69,22 +69,22 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "image-data-decode",
-    file: "OEngine/tests/oracle/image-data-decode-gpu.mjs",
-    url: "/OEngine/tests/oracle/image-data-decode-gpu.mjs",
+    file: "engine/tests/oracle/image-data-decode-gpu.mjs",
+    url: "/engine/tests/oracle/image-data-decode-gpu.mjs",
     entry: "runImageDataDecodeGpu",
     description: "Production identity-matrix AVIF decode/upload vs authored numeric RGB, in window and Worker."
   }),
   Object.freeze({
     name: "vsm-filter-loop",
-    file: "OEngine/tests/oracle/vsm-filter-loop-gpu.mjs",
-    url: "/OEngine/tests/oracle/vsm-filter-loop-gpu.mjs",
+    file: "engine/tests/oracle/vsm-filter-loop-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-filter-loop-gpu.mjs",
     entry: "runVsmFilterLoopGpuOracle",
     description: "Looped PCF/bilinear and PCSS against an independent scalar patterned-atlas sampler."
   }),
   Object.freeze({
     name: "xegtao-sampling",
-    file: "OEngine/tests/oracle/xegtao-sampling-gpu.mjs",
-    url: "/OEngine/tests/oracle/xegtao-sampling-gpu.mjs",
+    file: "engine/tests/oracle/xegtao-sampling-gpu.mjs",
+    url: "/engine/tests/oracle/xegtao-sampling-gpu.mjs",
     entry: "runXeGtaoSamplingGpu",
     requiredFeatures: ["texture-formats-tier1"],
     timeoutMs: 60000,
@@ -92,8 +92,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "image-texture-residency",
-    file: "OEngine/tests/oracle/image-texture-residency-gpu.mjs",
-    url: "/OEngine/tests/oracle/image-texture-residency-gpu.mjs",
+    file: "engine/tests/oracle/image-texture-residency-gpu.mjs",
+    url: "/engine/tests/oracle/image-texture-residency-gpu.mjs",
     entry: "runImageTextureResidencyGpu",
     requiredFeatures: ["texture-compression-bc"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -104,8 +104,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "image-texture-page-f16",
-    file: "OEngine/tests/oracle/image-texture-page-gpu.mjs",
-    url: "/OEngine/tests/oracle/image-texture-page-gpu.mjs",
+    file: "engine/tests/oracle/image-texture-page-gpu.mjs",
+    url: "/engine/tests/oracle/image-texture-page-gpu.mjs",
     entry: "runImageTexturePageGpuF16",
     requiredFeatures: ["texture-compression-bc", "shader-f16"],
     allowPrefixes: [".local/extreme-web-asset/"],
@@ -115,8 +115,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "image-texture-page",
-    file: "OEngine/tests/oracle/image-texture-page-gpu.mjs",
-    url: "/OEngine/tests/oracle/image-texture-page-gpu.mjs",
+    file: "engine/tests/oracle/image-texture-page-gpu.mjs",
+    url: "/engine/tests/oracle/image-texture-page-gpu.mjs",
     entry: "runImageTexturePageGpu",
     requiredFeatures: ["texture-compression-bc"],
     allowPrefixes: [".local/extreme-web-asset/"],
@@ -127,8 +127,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "image-texture-transcode-f16",
-    file: "OEngine/tests/oracle/image-texture-transcode-gpu.mjs",
-    url: "/OEngine/tests/oracle/image-texture-transcode-gpu.mjs",
+    file: "engine/tests/oracle/image-texture-transcode-gpu.mjs",
+    url: "/engine/tests/oracle/image-texture-transcode-gpu.mjs",
     entry: "runImageTextureTranscodeGpuF16",
     requiredFeatures: ["texture-compression-bc", "shader-f16"],
     allowPrefixes: [".local/extreme-web-asset/"],
@@ -138,8 +138,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "image-texture-transcode",
-    file: "OEngine/tests/oracle/image-texture-transcode-gpu.mjs",
-    url: "/OEngine/tests/oracle/image-texture-transcode-gpu.mjs",
+    file: "engine/tests/oracle/image-texture-transcode-gpu.mjs",
+    url: "/engine/tests/oracle/image-texture-transcode-gpu.mjs",
     entry: "runImageTextureTranscodeGpu",
     requiredFeatures: ["texture-compression-bc"],
     allowPrefixes: [".local/extreme-web-asset/"],
@@ -150,42 +150,42 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "scgi-gather-materials",
-    file: "OEngine/tests/oracle/scgi-gather-materials-gpu.mjs",
-    url: "/OEngine/tests/oracle/scgi-gather-materials-gpu.mjs",
+    file: "engine/tests/oracle/scgi-gather-materials-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-gather-materials-gpu.mjs",
     entry: "runScgiGatherMaterialsGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 300000,
-    allowPrefixes: ["OEngine/src/render/assets/", "OEngine/src/assets/web-cook/wasm/vendor/"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
     description: "SCGI gather on existing max-binding Native/VT/MASK/VSM production matrix."
   }),
   Object.freeze({
     name: "scgi-gather",
-    file: "OEngine/tests/oracle/scgi-gather-gpu.mjs",
-    url: "/OEngine/tests/oracle/scgi-gather-gpu.mjs",
+    file: "engine/tests/oracle/scgi-gather-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-gather-gpu.mjs",
     entry: "runScgiGatherGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 300000,
-    allowPrefixes: ["OEngine/src/render/assets/", "OEngine/src/assets/web-cook/wasm/vendor/"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
     description: "SCGI-9 dedicated room, actual Native source, screen probes and signed residual."
   }),
   Object.freeze({
     name: "scgi-production",
-    file: "OEngine/tests/oracle/scgi-production-gpu.mjs",
-    url: "/OEngine/tests/oracle/scgi-production-gpu.mjs",
+    file: "engine/tests/oracle/scgi-production-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-production-gpu.mjs",
     entry: "runScgiProductionGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 180000,
     allowPrefixes: [
       ".local/extreme-web-asset/",
-      "OEngine/src/render/assets/",
-      "OEngine/src/assets/web-cook/wasm/vendor/"
+      "engine/src/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
     ],
     description: "SCGI-8 public Renderer, Product, transport, field and Native consumption."
   }),
   Object.freeze({
     name: "scgi-filter",
-    file: "OEngine/tests/oracle/scgi-filter-gpu.mjs",
-    url: "/OEngine/tests/oracle/scgi-filter-gpu.mjs",
+    file: "engine/tests/oracle/scgi-filter-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-filter-gpu.mjs",
     entry: "runScgiFilterGpuOracle",
     requiredFeatures: ["timestamp-query"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -194,8 +194,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "scgi-estimator",
-    file: "OEngine/tests/oracle/scgi-estimator-gpu.mjs",
-    url: "/OEngine/tests/oracle/scgi-estimator-gpu.mjs",
+    file: "engine/tests/oracle/scgi-estimator-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-estimator-gpu.mjs",
     entry: "runScgiEstimatorGpuOracle",
     requiredFeatures: ["timestamp-query"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -205,8 +205,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "scgi-query-vt",
-    file: "OEngine/tests/oracle/scgi-query-vt-gpu.mjs",
-    url: "/OEngine/tests/oracle/scgi-query-vt-gpu.mjs",
+    file: "engine/tests/oracle/scgi-query-vt-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-query-vt-gpu.mjs",
     entry: "runScgiQueryVtGpuOracle",
     allowPrefixes: [".local/extreme-web-asset/"],
     requiredFeatures: ["texture-compression-bc"],
@@ -217,8 +217,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "scgi-query",
-    file: "OEngine/tests/oracle/scgi-query-gpu.mjs",
-    url: "/OEngine/tests/oracle/scgi-query-gpu.mjs",
+    file: "engine/tests/oracle/scgi-query-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-query-gpu.mjs",
     entry: "runScgiQueryGpuOracle",
     requiredFeatures: ["timestamp-query", "subgroups"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -228,8 +228,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "scgi-anchor-publication",
-    file: "OEngine/tests/oracle/scgi-anchor-publication-gpu.mjs",
-    url: "/OEngine/tests/oracle/scgi-anchor-publication-gpu.mjs",
+    file: "engine/tests/oracle/scgi-anchor-publication-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-anchor-publication-gpu.mjs",
     entry: "runScgiAnchorPublicationGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 60000,
@@ -237,8 +237,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "scgi-query-cut",
-    file: "OEngine/tests/oracle/scgi-query-cut-gpu.mjs",
-    url: "/OEngine/tests/oracle/scgi-query-cut-gpu.mjs",
+    file: "engine/tests/oracle/scgi-query-cut-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-query-cut-gpu.mjs",
     entry: "runScgiQueryCutGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 60000,
@@ -246,8 +246,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "scgi-anchor",
-    file: "OEngine/tests/oracle/scgi-anchor-gpu.mjs",
-    url: "/OEngine/tests/oracle/scgi-anchor-gpu.mjs",
+    file: "engine/tests/oracle/scgi-anchor-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-anchor-gpu.mjs",
     entry: "runScgiAnchorGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 180000,
@@ -255,8 +255,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "scgi-cache",
-    file: "OEngine/tests/oracle/scgi-cache-gpu.mjs",
-    url: "/OEngine/tests/oracle/scgi-cache-gpu.mjs",
+    file: "engine/tests/oracle/scgi-cache-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-cache-gpu.mjs",
     entry: "runScgiCacheGpuOracle",
     requiredFeatures: ["timestamp-query"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -265,8 +265,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "scgi-transaction",
-    file: "OEngine/tests/oracle/scgi-transaction-gpu.mjs",
-    url: "/OEngine/tests/oracle/scgi-transaction-gpu.mjs",
+    file: "engine/tests/oracle/scgi-transaction-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-transaction-gpu.mjs",
     entry: "runScgiTransactionGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 180000,
@@ -275,8 +275,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "streaming-vt-feedback",
-    file: "OEngine/tests/oracle/streaming-vt-feedback-gpu.mjs",
-    url: "/OEngine/tests/oracle/streaming-vt-feedback-gpu.mjs",
+    file: "engine/tests/oracle/streaming-vt-feedback-gpu.mjs",
+    url: "/engine/tests/oracle/streaming-vt-feedback-gpu.mjs",
     entry: "runStreamingVtFeedbackGpuOracle",
     timeoutMs: 60000,
     description:
@@ -284,25 +284,25 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "sssr-production",
-    file: "OEngine/tests/oracle/sssr-production-gpu.mjs",
-    url: "/OEngine/tests/oracle/sssr-production-gpu.mjs",
+    file: "engine/tests/oracle/sssr-production-gpu.mjs",
+    url: "/engine/tests/oracle/sssr-production-gpu.mjs",
     entry: "runSssrProductionGpuOracle",
     requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     allowPrefixes: [
-      "OEngine/src/render/assets/textures/",
-      "OEngine/src/render/assets/sssr/",
-      "OEngine/src/assets/web-cook/wasm/vendor/"
+      "engine/src/render/assets/textures/",
+      "engine/src/render/assets/sssr/",
+      "engine/src/assets/web-cook/wasm/vendor/"
     ],
     timeoutMs: 180000,
     description: "Native SSSR production profile, complete FrameProgram and bounded lifecycle."
   }),
   Object.freeze({
     name: "sssr-algorithm",
-    file: "OEngine/tests/oracle/sssr-algorithm-gpu.mjs",
-    url: "/OEngine/tests/oracle/sssr-algorithm-gpu.mjs",
+    file: "engine/tests/oracle/sssr-algorithm-gpu.mjs",
+    url: "/engine/tests/oracle/sssr-algorithm-gpu.mjs",
     entry: "runSssrAlgorithmGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/sssr/"],
+    allowPrefixes: ["engine/src/render/assets/sssr/"],
     requiredFeatures: ["texture-formats-tier1"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 8 },
     description:
@@ -311,19 +311,19 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "ao-functionality",
-    file: "OEngine/tests/oracle/ao-functionality-gpu.mjs",
-    url: "/OEngine/tests/oracle/ao-functionality-gpu.mjs",
+    file: "engine/tests/oracle/ao-functionality-gpu.mjs",
+    url: "/engine/tests/oracle/ao-functionality-gpu.mjs",
     entry: "runAoFunctionalityGpuOracle",
     requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    allowPrefixes: ["OEngine/src/render/assets/textures/"],
+    allowPrefixes: ["engine/src/render/assets/textures/"],
     timeoutMs: 180000,
     description: "Small real Renderer AO tuning, directional visibility/debug/HDR and abort/resize/recovery closure."
   }),
   Object.freeze({
     name: "product-attribute-decode",
-    file: "OEngine/tests/oracle/product-attribute-decode-gpu.mjs",
-    url: "/OEngine/tests/oracle/product-attribute-decode-gpu.mjs",
+    file: "engine/tests/oracle/product-attribute-decode-gpu.mjs",
+    url: "/engine/tests/oracle/product-attribute-decode-gpu.mjs",
     entry: "runProductAttributeDecodeGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     description:
@@ -331,8 +331,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "vsm-bias",
-    file: "OEngine/tests/oracle/vsm-bias-gpu.mjs",
-    url: "/OEngine/tests/oracle/vsm-bias-gpu.mjs",
+    file: "engine/tests/oracle/vsm-bias-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-bias-gpu.mjs",
     entry: "runVsmBiasGpuOracle",
     description:
       "Actual rasterized inclined receiver/contact caster, plane correction and independent bias sweep with negative controls.",
@@ -340,8 +340,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "final-pixel-seed-quality",
-    file: "OEngine/tests/oracle/native-surface-integration-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-integration-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-integration-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-integration-gpu.mjs",
     entry: "runFinalPixelSeedQualityGpuOracle",
     allowPrefixes: [".local/extreme-web-asset/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -352,8 +352,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "final-pixel-sun-response",
-    file: "OEngine/tests/oracle/final-pixel-sun-response-gpu.mjs",
-    url: "/OEngine/tests/oracle/final-pixel-sun-response-gpu.mjs",
+    file: "engine/tests/oracle/final-pixel-sun-response-gpu.mjs",
+    url: "/engine/tests/oracle/final-pixel-sun-response-gpu.mjs",
     entry: "runFinalPixelSunResponseGpuOracle",
     timeoutMs: 120000,
     description:
@@ -361,10 +361,10 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "final-pixel-shadow-quality",
-    file: "OEngine/tests/oracle/final-pixel-shadow-quality-gpu.mjs",
-    url: "/OEngine/tests/oracle/final-pixel-shadow-quality-gpu.mjs",
+    file: "engine/tests/oracle/final-pixel-shadow-quality-gpu.mjs",
+    url: "/engine/tests/oracle/final-pixel-shadow-quality-gpu.mjs",
     entry: "runFinalPixelShadowQualityGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/textures/"],
+    allowPrefixes: ["engine/src/render/assets/textures/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 600000,
     description:
@@ -372,8 +372,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "final-pixel-seed-epoch",
-    file: "OEngine/tests/oracle/final-pixel-phase1-gpu.mjs",
-    url: "/OEngine/tests/oracle/final-pixel-phase1-gpu.mjs",
+    file: "engine/tests/oracle/final-pixel-phase1-gpu.mjs",
+    url: "/engine/tests/oracle/final-pixel-phase1-gpu.mjs",
     entry: "runFinalPixelSeedEpochGpuOracle",
     allowPrefixes: [".local/extreme-web-asset/"],
     description:
@@ -382,8 +382,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "final-pixel-solar",
-    file: "OEngine/tests/oracle/final-pixel-solar-gpu.mjs",
-    url: "/OEngine/tests/oracle/final-pixel-solar-gpu.mjs",
+    file: "engine/tests/oracle/final-pixel-solar-gpu.mjs",
+    url: "/engine/tests/oracle/final-pixel-solar-gpu.mjs",
     entry: "runFinalPixelSolarGpuOracle",
     description:
       "Unchanged half LUT publication and linear clamp samples against independent numeric and filtered provider references.",
@@ -391,8 +391,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "final-pixel-phase1-minimum",
-    file: "OEngine/tests/oracle/final-pixel-phase1-gpu.mjs",
-    url: "/OEngine/tests/oracle/final-pixel-phase1-gpu.mjs",
+    file: "engine/tests/oracle/final-pixel-phase1-gpu.mjs",
+    url: "/engine/tests/oracle/final-pixel-phase1-gpu.mjs",
     entry: "runFinalPixelPhase1GpuOracle",
     allowPrefixes: [".local/extreme-web-asset/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -403,8 +403,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "final-pixel-phase1",
-    file: "OEngine/tests/oracle/final-pixel-phase1-gpu.mjs",
-    url: "/OEngine/tests/oracle/final-pixel-phase1-gpu.mjs",
+    file: "engine/tests/oracle/final-pixel-phase1-gpu.mjs",
+    url: "/engine/tests/oracle/final-pixel-phase1-gpu.mjs",
     entry: "runFinalPixelPhase1GpuOracle",
     allowPrefixes: [".local/extreme-web-asset/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16, maxSampledTexturesPerShaderStage: 19 },
@@ -415,8 +415,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "final-pixel-binding-boundary",
-    file: "OEngine/tests/oracle/final-pixel-phase1-gpu.mjs",
-    url: "/OEngine/tests/oracle/final-pixel-phase1-gpu.mjs",
+    file: "engine/tests/oracle/final-pixel-phase1-gpu.mjs",
+    url: "/engine/tests/oracle/final-pixel-phase1-gpu.mjs",
     entry: "runFinalPixelBindingBoundaryGpuOracle",
     allowPrefixes: [".local/extreme-web-asset/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -426,8 +426,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "final-pixel-temporal-matrix",
-    file: "OEngine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
-    url: "/OEngine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
+    file: "engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
+    url: "/engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
     entry: "runFinalPixelTemporalMatrixGpuOracle",
     requiredFeatures: ["texture-formats-tier1"],
     timeoutMs: 1800000,
@@ -436,8 +436,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-temporal-identity",
-    file: "OEngine/tests/oracle/native-temporal-identity-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-temporal-identity-gpu.mjs",
+    file: "engine/tests/oracle/native-temporal-identity-gpu.mjs",
+    url: "/engine/tests/oracle/native-temporal-identity-gpu.mjs",
     entry: "runNativeTemporalIdentityGpuOracle",
     description:
       "Full four-word production Seed identity and classifier, large instances/material slots and changed signatures.",
@@ -445,22 +445,22 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "ao-composition",
-    file: "OEngine/tests/oracle/ao-composition-gpu.mjs",
-    url: "/OEngine/tests/oracle/ao-composition-gpu.mjs",
+    file: "engine/tests/oracle/ao-composition-gpu.mjs",
+    url: "/engine/tests/oracle/ao-composition-gpu.mjs",
     entry: "runAoCompositionGpuOracle",
     description: "Production diffuse multi-bounce WGSL against independent polynomial and neutral/energy bounds."
   }),
   Object.freeze({
     name: "specular-ao",
-    file: "OEngine/tests/oracle/specular-ao-gpu.mjs",
-    url: "/OEngine/tests/oracle/specular-ao-gpu.mjs",
+    file: "engine/tests/oracle/specular-ao-gpu.mjs",
+    url: "/engine/tests/oracle/specular-ao-gpu.mjs",
     entry: "runSpecularAoGpuOracle",
     description: "Filament Lagarde scalar Specular AO production WGSL against an independent CPU grid oracle."
   }),
   Object.freeze({
     name: "fsr3-native-aa-quality",
-    file: "OEngine/tests/oracle/native-temporal-v2-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-temporal-v2-gpu.mjs",
+    file: "engine/tests/oracle/native-temporal-v2-gpu.mjs",
+    url: "/engine/tests/oracle/native-temporal-v2-gpu.mjs",
     entry: "runFsr3NativeAaQualityGpuOracle",
     requiredFeatures: ["texture-formats-tier1"],
     timeoutMs: 300000,
@@ -469,8 +469,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "vsm-shadow-receiver",
-    file: "OEngine/tests/oracle/vsm-shadow-receiver-gpu.mjs",
-    url: "/OEngine/tests/oracle/vsm-shadow-receiver-gpu.mjs",
+    file: "engine/tests/oracle/vsm-shadow-receiver-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-shadow-receiver-gpu.mjs",
     entry: "runVsmShadowReceiverGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     description:
@@ -478,8 +478,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "vsm-shadow-resolve",
-    file: "OEngine/tests/oracle/vsm-shadow-resolve-gpu.mjs",
-    url: "/OEngine/tests/oracle/vsm-shadow-resolve-gpu.mjs",
+    file: "engine/tests/oracle/vsm-shadow-resolve-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-shadow-resolve-gpu.mjs",
     entry: "runVsmShadowResolveGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     description:
@@ -487,28 +487,28 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "vsm-v4-r1",
-    file: "OEngine/tests/oracle/vsm-v4-r1-gpu.mjs",
-    url: "/OEngine/tests/oracle/vsm-v4-r1-gpu.mjs",
+    file: "engine/tests/oracle/vsm-v4-r1-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-v4-r1-gpu.mjs",
     entry: "runVsmR1GpuOracle",
     description:
       "Complete affine caster depth against eight corners, invalid/empty domain, signed world-window retention."
   }),
   Object.freeze({
     name: "vsm-local-invalidation",
-    file: "OEngine/tests/oracle/vsm-local-invalidation-gpu.mjs",
-    url: "/OEngine/tests/oracle/vsm-local-invalidation-gpu.mjs",
+    file: "engine/tests/oracle/vsm-local-invalidation-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-local-invalidation-gpu.mjs",
     entry: "runVsmLocalInvalidationGpuOracle",
     description:
       "Production complete caster old/new damage, stable/expanded depth, full identities, all clips/mips/gutters, MASK and abort/growth retry."
   }),
   Object.freeze({
     name: "native-authored-ibl-production",
-    file: "OEngine/tests/oracle/native-surface-production-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-production-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-production-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-production-gpu.mjs",
     entry: "runNativeSurfaceAuthoredIblProductionGpuOracle",
     allowPrefixes: [
       ".local/extreme-web-asset/",
-      "OEngine/src/render/assets/",
+      "engine/src/render/assets/",
       "validation/tools/dungeon-gpu-audit.mjs"
     ],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -518,24 +518,24 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "ibl-publication",
-    file: "OEngine/tests/oracle/ibl-publication-gpu.mjs",
-    url: "/OEngine/tests/oracle/ibl-publication-gpu.mjs",
+    file: "engine/tests/oracle/ibl-publication-gpu.mjs",
+    url: "/engine/tests/oracle/ibl-publication-gpu.mjs",
     entry: "runIblPublicationGpuOracle",
     description:
       "Actual physical/authored IBL publication to Native sampling: NPOT/four formats, abort retry, scratch fence, probe/Sun updates and destroy."
   }),
   Object.freeze({
     name: "ibl-filtering",
-    file: "OEngine/tests/oracle/ibl-filtering-gpu.mjs",
-    url: "/OEngine/tests/oracle/ibl-filtering-gpu.mjs",
+    file: "engine/tests/oracle/ibl-filtering-gpu.mjs",
+    url: "/engine/tests/oracle/ibl-filtering-gpu.mjs",
     entry: "runIblFilteringGpuOracle",
     description:
       "Native oct filtering vs frozen manual math: seams, NPOT, integer mips, HDR and DFG; unchanged tolerance."
   }),
   Object.freeze({
     name: "fsr3-accumulate-cost",
-    file: "OEngine/tests/oracle/fsr3-accumulate-cost-gpu.mjs",
-    url: "/OEngine/tests/oracle/fsr3-accumulate-cost-gpu.mjs",
+    file: "engine/tests/oracle/fsr3-accumulate-cost-gpu.mjs",
+    url: "/engine/tests/oracle/fsr3-accumulate-cost-gpu.mjs",
     entry: "runFsr3AccumulateCostGpuOracle",
     requiredFeatures: ["timestamp-query"],
     description:
@@ -543,8 +543,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "fsr3-accumulate-products",
-    file: "OEngine/tests/oracle/fsr3-accumulate-products-gpu.mjs",
-    url: "/OEngine/tests/oracle/fsr3-accumulate-products-gpu.mjs",
+    file: "engine/tests/oracle/fsr3-accumulate-products-gpu.mjs",
+    url: "/engine/tests/oracle/fsr3-accumulate-products-gpu.mjs",
     entry: "runFsr3AccumulateProductsGpuOracle",
     description:
       "Production history-write to RCAS against frozen duplicate-output math: full RGB, lock alpha, HDR, jitter, motion, partial extents and upscale ratios."
@@ -553,8 +553,8 @@ export const oracles = Object.freeze([
     name: "vsm-quality-contract",
     requiredFeatures: ["clip-distances"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    file: "OEngine/tests/oracle/vsm-quality-contract-gpu.mjs",
-    url: "/OEngine/tests/oracle/vsm-quality-contract-gpu.mjs",
+    file: "engine/tests/oracle/vsm-quality-contract-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-quality-contract-gpu.mjs",
     entry: "runVsmQualityContractGpuOracle",
     timeoutMs: 120000,
     description:
@@ -562,39 +562,39 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "vsm-receiver-aggregation",
-    file: "OEngine/tests/oracle/vsm-receiver-aggregation-gpu.mjs",
-    url: "/OEngine/tests/oracle/vsm-receiver-aggregation-gpu.mjs",
+    file: "engine/tests/oracle/vsm-receiver-aggregation-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-receiver-aggregation-gpu.mjs",
     entry: "runVsmReceiverAggregationGpuOracle",
     description:
       "Exact production paired-page aggregation and weighted scores, 128-key collisions, partial/empty groups, bounded fallback and reset."
   }),
   Object.freeze({
     name: "performance-diagnostics",
-    file: "OEngine/tests/oracle/performance-diagnostic-gpu.mjs",
-    url: "/OEngine/tests/oracle/performance-diagnostic-gpu.mjs",
+    file: "engine/tests/oracle/performance-diagnostic-gpu.mjs",
+    url: "/engine/tests/oracle/performance-diagnostic-gpu.mjs",
     entry: "runPerformanceDiagnosticGpuOracle",
     description:
       "VSM diagnostic reduction against independent CPU sets, partial/empty groups and dispatch reset."
   }),
   Object.freeze({
     name: "physical-sun-disk",
-    file: "OEngine/tests/oracle/physical-sun-disk-gpu.mjs",
-    url: "/OEngine/tests/oracle/physical-sun-disk-gpu.mjs",
+    file: "engine/tests/oracle/physical-sun-disk-gpu.mjs",
+    url: "/engine/tests/oracle/physical-sun-disk-gpu.mjs",
     entry: "runPhysicalSunDiskGpuOracle",
     description: "Production sky pass against analytic SunNode radiance, coverage, transmittance, exposure and occlusion.",
   }),
   Object.freeze({
     name: "sky-radiometry",
-    file: "OEngine/tests/oracle/sky-radiometry-gpu.mjs",
-    url: "/OEngine/tests/oracle/sky-radiometry-gpu.mjs",
+    file: "engine/tests/oracle/sky-radiometry-gpu.mjs",
+    url: "/engine/tests/oracle/sky-radiometry-gpu.mjs",
     entry: "runSkyRadiometryGpuOracle",
     description:
       "Production pre-exposure, HDR percentile/highlight metering, elapsed-time EV adaptation and exposure-owned abort/retry."
   }),
   Object.freeze({
     name: "physical-sky-motion",
-    file: "OEngine/tests/oracle/physical-sky-motion-gpu.mjs",
-    url: "/OEngine/tests/oracle/physical-sky-motion-gpu.mjs",
+    file: "engine/tests/oracle/physical-sky-motion-gpu.mjs",
+    url: "/engine/tests/oracle/physical-sky-motion-gpu.mjs",
     entry: "runPhysicalSkyMotionGpuOracle",
     requiredFeatures: ["timestamp-query"],
     timeoutMs: 120000,
@@ -602,16 +602,16 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "sky-ibl-dfg",
-    file: "OEngine/tests/oracle/sky-ibl-dfg-gpu.mjs",
-    url: "/OEngine/tests/oracle/sky-ibl-dfg-gpu.mjs",
+    file: "engine/tests/oracle/sky-ibl-dfg-gpu.mjs",
+    url: "/engine/tests/oracle/sky-ibl-dfg-gpu.mjs",
     entry: "runSkyIblDfgGpuOracle",
     description:
       "Production Fc/Total LUT and environment consumer against independent Schlick/Smith BRDF integration."
   }),
   Object.freeze({
     name: "fsr3-shading-pyramid",
-    file: "OEngine/tests/oracle/fsr3-shading-pyramid-gpu.mjs",
-    url: "/OEngine/tests/oracle/fsr3-shading-pyramid-gpu.mjs",
+    file: "engine/tests/oracle/fsr3-shading-pyramid-gpu.mjs",
+    url: "/engine/tests/oracle/fsr3-shading-pyramid-gpu.mjs",
     entry: "runFsr3ShadingPyramidGpuOracle",
     requiredFeatures: ["texture-formats-tier1"],
     description:
@@ -619,8 +619,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-raster-triangle-count",
-    file: "OEngine/tests/oracle/native-raster-triangle-count-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-raster-triangle-count-gpu.mjs",
+    file: "engine/tests/oracle/native-raster-triangle-count-gpu.mjs",
+    url: "/engine/tests/oracle/native-raster-triangle-count-gpu.mjs",
     entry: "runNativeRasterTriangleCountGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 7 },
     description:
@@ -628,8 +628,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "fsr3-luma-pyramid",
-    file: "OEngine/tests/oracle/fsr3-luma-pyramid-gpu.mjs",
-    url: "/OEngine/tests/oracle/fsr3-luma-pyramid-gpu.mjs",
+    file: "engine/tests/oracle/fsr3-luma-pyramid-gpu.mjs",
+    url: "/engine/tests/oracle/fsr3-luma-pyramid-gpu.mjs",
     entry: "runFsr3LumaPyramidGpuOracle",
     requiredFeatures: ["texture-formats-tier1"],
     description:
@@ -637,8 +637,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "temporal-input-contract",
-    file: "OEngine/tests/oracle/temporal-input-contract-gpu.mjs",
-    url: "/OEngine/tests/oracle/temporal-input-contract-gpu.mjs",
+    file: "engine/tests/oracle/temporal-input-contract-gpu.mjs",
+    url: "/engine/tests/oracle/temporal-input-contract-gpu.mjs",
     entry: "runTemporalInputContractGpuOracle",
     requiredLimits: { maxStorageTexturesPerShaderStage: 3 },
     description:
@@ -646,21 +646,21 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "texture-renderer",
-    file: "OEngine/tests/oracle/texture-renderer-gpu.mjs",
-    url: "/OEngine/tests/oracle/texture-renderer-gpu.mjs",
+    file: "engine/tests/oracle/texture-renderer-gpu.mjs",
+    url: "/engine/tests/oracle/texture-renderer-gpu.mjs",
     entry: "runTextureRendererGpuOracle",
     allowPrefixes: [
       "examples/assets/three/rendering-lab/dungeon_warkarma.glb",
-      "OEngine/src/render/assets/",
-      "OEngine/src/assets/web-cook/wasm/vendor/"
+      "engine/src/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
     ],
     description: "Complete small authored dungeon Renderer, original 25 textures, 1080p.",
     timeoutMs: 1800000
   }),
   Object.freeze({
     name: "texture-encoder-probe",
-    file: "OEngine/tests/oracle/texture-encoder-probe-gpu.mjs",
-    url: "/OEngine/tests/oracle/texture-encoder-probe-gpu.mjs",
+    file: "engine/tests/oracle/texture-encoder-probe-gpu.mjs",
+    url: "/engine/tests/oracle/texture-encoder-probe-gpu.mjs",
     entry: "runTextureEncoderProbeGpuOracle",
     requiredFeatures: ["texture-compression-bc", "timestamp-query"],
     allowPrefixes: [".local/texture-design-spark/src/"],
@@ -670,30 +670,30 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "lighting-product-inspection",
-    file: "OEngine/tests/oracle/lighting-product-inspection-gpu.mjs",
-    url: "/OEngine/tests/oracle/lighting-product-inspection-gpu.mjs",
+    file: "engine/tests/oracle/lighting-product-inspection-gpu.mjs",
+    url: "/engine/tests/oracle/lighting-product-inspection-gpu.mjs",
     entry: "runLightingProductInspectionGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/"],
+    allowPrefixes: ["engine/src/render/assets/"],
     requiredFeatures: ["timestamp-query"],
     description: "Untimed real GPU occupancy, compact ranges and list-length accounting for L3.3.",
     timeoutMs: 180000
   }),
   Object.freeze({
     name: "lighting-dynamics",
-    file: "OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-acceptance-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-acceptance-gpu.mjs",
     entry: "runLightingDynamicsGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredFeatures: ["timestamp-query"],
     description: "Targeted retained light parameter updates, add/remove/reorder and independent colored HDR.",
     timeoutMs: 180000
   }),
   Object.freeze({
     name: "lighting-acceptance",
-    file: "OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-acceptance-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-acceptance-gpu.mjs",
     entry: "runLightingAcceptanceGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredFeatures: ["timestamp-query"],
     description:
       "L3.3 same-workload production local light matrix, low coverage, dynamic publication and independent HDR.",
@@ -701,8 +701,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "local-light-integration",
-    file: "OEngine/tests/oracle/native-surface-integration-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-integration-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-integration-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-integration-gpu.mjs",
     entry: "runLocalLightIntegrationGpuOracle",
     allowPrefixes: [".local/extreme-web-asset/"],
     requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
@@ -713,8 +713,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "local-light-epochs",
-    file: "OEngine/tests/oracle/native-surface-integration-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-integration-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-integration-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-integration-gpu.mjs",
     entry: "runLocalLightEpochGpuOracle",
     allowPrefixes: [".local/extreme-web-asset/"],
     requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
@@ -724,29 +724,29 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "local-light-native",
-    file: "OEngine/tests/oracle/local-light-native-gpu.mjs",
-    url: "/OEngine/tests/oracle/local-light-native-gpu.mjs",
+    file: "engine/tests/oracle/local-light-native-gpu.mjs",
+    url: "/engine/tests/oracle/local-light-native-gpu.mjs",
     entry: "runLocalLightNativeGpuOracle",
     requiredFeatures: ["timestamp-query"],
-    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
     description:
       "L3.2 sole production generator/product/native consumer on real winner/material/Sun/VSM/IBL/AO/Temporal providers.",
     timeoutMs: 240000
   }),
   Object.freeze({
     name: "local-light-cost",
-    file: "OEngine/tests/oracle/local-light-native-gpu.mjs",
-    url: "/OEngine/tests/oracle/local-light-native-gpu.mjs",
+    file: "engine/tests/oracle/local-light-native-gpu.mjs",
+    url: "/engine/tests/oracle/local-light-native-gpu.mjs",
     entry: "runLocalLightCostGpuOracle",
     requiredFeatures: ["timestamp-query"],
-    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
     description: "L3.1 alternating same-work DIRECT/SPARSE generator+native Surface 1080p cost.",
     timeoutMs: 900000
   }),
   Object.freeze({
     name: "local-light-work",
-    file: "OEngine/tests/oracle/local-light-work-gpu.mjs",
-    url: "/OEngine/tests/oracle/local-light-work-gpu.mjs",
+    file: "engine/tests/oracle/local-light-work-gpu.mjs",
+    url: "/engine/tests/oracle/local-light-work-gpu.mjs",
     entry: "runLocalLightWorkGpuOracle",
     description:
       "L3.1 isolated local-light count/scan/scatter, complete overflow, staged DB abort/retry and independent support coverage.",
@@ -754,10 +754,10 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "lighting-support",
-    file: "OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-acceptance-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-acceptance-gpu.mjs",
     entry: "runLightingSupportGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredFeatures: ["timestamp-query"],
     description:
       "L3.0 actual production HDR support at finite-radius, offscreen, unbounded, huge Spot and near crossings.",
@@ -765,10 +765,10 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "lighting-low-coverage",
-    file: "OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-acceptance-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-acceptance-gpu.mjs",
     entry: "runLightingLowCoverageGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredFeatures: ["timestamp-query"],
     description:
       "L3.0 same 1080p production scene/material/quality at far camera, 0/1/4/8/16/32 raw 120-frame baseline.",
@@ -776,10 +776,10 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "lighting-baseline",
-    file: "OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-acceptance-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-acceptance-gpu.mjs",
     entry: "runLightingBaselineGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredFeatures: ["timestamp-query"],
     description:
       "L3.0 unchanged production Lighting, 1080p, 0..1024 Point/Spot/mixed sparse/overlap, independent HDR and raw timestamps.",
@@ -787,19 +787,19 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "lighting-boundaries",
-    file: "OEngine/tests/oracle/lighting-boundaries-gpu.mjs",
-    url: "/OEngine/tests/oracle/lighting-boundaries-gpu.mjs",
+    file: "engine/tests/oracle/lighting-boundaries-gpu.mjs",
+    url: "/engine/tests/oracle/lighting-boundaries-gpu.mjs",
     entry: "runLightingBoundariesGpuOracle",
     description: "L3.0 independent boundary expectations evaluated by actual LightDatabase WGSL helpers.",
     timeoutMs: 120000
   }),
   Object.freeze({
     name: "geometry-shadow-view",
-    file: "OEngine/tests/oracle/geometry-shadow-view-gpu.mjs",
-    url: "/OEngine/tests/oracle/geometry-shadow-view-gpu.mjs",
+    file: "engine/tests/oracle/geometry-shadow-view-gpu.mjs",
+    url: "/engine/tests/oracle/geometry-shadow-view-gpu.mjs",
     entry: "runGeometryShadowViewGpuOracle",
     requiredFeatures: ["timestamp-query"],
-    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     description:
       "Actual Renderer off-camera caster, native alpha, visible receiver HDR and shadow abort/retry.",
@@ -807,8 +807,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "geometry-budgeted-residency",
-    file: "OEngine/tests/oracle/geometry-budgeted-residency-gpu.mjs",
-    url: "/OEngine/tests/oracle/geometry-budgeted-residency-gpu.mjs",
+    file: "engine/tests/oracle/geometry-budgeted-residency-gpu.mjs",
+    url: "/engine/tests/oracle/geometry-budgeted-residency-gpu.mjs",
     entry: "runGeometryBudgetedResidencyGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16, maxStorageBufferBindingSize: 268435456 },
     description:
@@ -817,13 +817,13 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-surface-multi-product-production",
-    file: "OEngine/tests/oracle/native-surface-production-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-production-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-production-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-production-gpu.mjs",
     entry: "runNativeSurfaceMultiProductProductionGpuOracle",
     allowPrefixes: [
       ".local/extreme-web-asset/",
-      "OEngine/src/render/assets/",
-      "OEngine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/",
       "validation/tools/dungeon-gpu-audit.mjs"
     ],
     requiredFeatures: ["texture-formats-tier1"],
@@ -834,10 +834,10 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-surface-acceptance",
-    file: "OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-acceptance-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-acceptance-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-acceptance-gpu.mjs",
     entry: "runNativeSurfaceAcceptanceGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/", ".local/extreme-web-asset/"],
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
     requiredFeatures: ["timestamp-query"],
     description:
       "S3 actual Renderer 1080p high coverage Standard/coat/custom/Unlit, 4/8/32 lights and 1/8/32 native programs, HDR oracle and timings.",
@@ -846,13 +846,13 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-surface-product-production",
-    file: "OEngine/tests/oracle/native-surface-production-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-production-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-production-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-production-gpu.mjs",
     entry: "runNativeSurfaceProductProductionGpuOracle",
     allowPrefixes: [
       ".local/extreme-web-asset/",
-      "OEngine/src/render/assets/",
-      "OEngine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/",
       "validation/tools/dungeon-gpu-audit.mjs"
     ],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -863,12 +863,12 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-surface-production",
-    file: "OEngine/tests/oracle/native-surface-production-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-production-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-production-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-production-gpu.mjs",
     entry: "runNativeSurfaceProductionGpuOracle",
     allowPrefixes: [
       ".local/extreme-web-asset/",
-      "OEngine/src/render/assets/",
+      "engine/src/render/assets/",
       "validation/tools/dungeon-gpu-audit.mjs"
     ],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -880,12 +880,12 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "final-pixel-feature-demand",
-    file: "OEngine/tests/oracle/native-surface-production-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-production-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-production-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-production-gpu.mjs",
     entry: "runFinalPixelFeatureDemandGpuOracle",
     allowPrefixes: [
       ".local/extreme-web-asset/",
-      "OEngine/src/render/assets/",
+      "engine/src/render/assets/",
       "validation/tools/dungeon-gpu-audit.mjs"
     ],
     description:
@@ -894,8 +894,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-surface-resource-profile",
-    file: "OEngine/tests/oracle/native-surface-integration-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-integration-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-integration-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-integration-gpu.mjs",
     entry: "runNativeSurfaceResourceProfileGpuOracle",
     allowPrefixes: [".local/extreme-web-asset/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -906,8 +906,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-surface-device-epoch",
-    file: "OEngine/tests/oracle/native-surface-integration-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-integration-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-integration-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-integration-gpu.mjs",
     entry: "runNativeSurfaceDeviceEpochGpuOracle",
     allowPrefixes: [".local/extreme-web-asset/"],
     description:
@@ -916,10 +916,10 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "surface-workgroup-cost",
-    file: "OEngine/tests/oracle/surface-workgroup-cost-gpu.mjs",
-    url: "/OEngine/tests/oracle/surface-workgroup-cost-gpu.mjs",
+    file: "engine/tests/oracle/surface-workgroup-cost-gpu.mjs",
+    url: "/engine/tests/oracle/surface-workgroup-cost-gpu.mjs",
     entry: "runSurfaceWorkgroupCostGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/"],
+    allowPrefixes: ["engine/src/render/assets/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     requiredFeatures: ["texture-compression-bc", "texture-formats-tier1", "timestamp-query"],
     description:
@@ -928,8 +928,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-surface-cost",
-    file: "OEngine/tests/oracle/native-surface-integration-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-integration-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-integration-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-integration-gpu.mjs",
     entry: "runNativeSurfaceCostGpuOracle",
     allowPrefixes: [".local/extreme-web-asset/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -939,8 +939,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-surface-perspective",
-    file: "OEngine/tests/oracle/native-surface-integration-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-surface-integration-gpu.mjs",
+    file: "engine/tests/oracle/native-surface-integration-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-integration-gpu.mjs",
     entry: "runNativeSurfacePerspectiveGpuOracle",
     allowPrefixes: [".local/extreme-web-asset/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -950,8 +950,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-execution-bins",
-    file: "OEngine/tests/oracle/native-execution-bins-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-execution-bins-gpu.mjs",
+    file: "engine/tests/oracle/native-execution-bins-gpu.mjs",
+    url: "/engine/tests/oracle/native-execution-bins-gpu.mjs",
     entry: "runNativeExecutionBinsGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     description: "S1 native pixel execution bins, complete tails, capacity and unique-writer coverage.",
@@ -959,8 +959,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-material",
-    file: "OEngine/tests/oracle/native-material-gpu.mjs",
-    url: "/OEngine/tests/oracle/native-material-gpu.mjs",
+    file: "engine/tests/oracle/native-material-gpu.mjs",
+    url: "/engine/tests/oracle/native-material-gpu.mjs",
     entry: "runNativeMaterialGpuOracle",
     requiredFeatures: ["texture-compression-bc"],
     description:
@@ -970,8 +970,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "framegraph-lifecycle",
-    file: "OEngine/tests/oracle/framegraph-lifecycle-gpu.mjs",
-    url: "/OEngine/tests/oracle/framegraph-lifecycle-gpu.mjs",
+    file: "engine/tests/oracle/framegraph-lifecycle-gpu.mjs",
+    url: "/engine/tests/oracle/framegraph-lifecycle-gpu.mjs",
     entry: "runFrameGraphLifecycleGpuOracle",
     requiredFeatures: ["timestamp-query"],
     description:
@@ -981,8 +981,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "frame-timing",
-    file: "OEngine/tests/oracle/frame-timing-gpu.mjs",
-    url: "/OEngine/tests/oracle/frame-timing-gpu.mjs",
+    file: "engine/tests/oracle/frame-timing-gpu.mjs",
+    url: "/engine/tests/oracle/frame-timing-gpu.mjs",
     entry: "runFrameTimingGpuOracle",
     requiredFeatures: ["timestamp-query"],
     description: "Prepared native timestamp slots, Off/native parity and actual GPU producer/readback assertions.",
@@ -1001,8 +1001,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "hzb-conservative",
-    file: "OEngine/tests/oracle/hzb-conservative-gpu.mjs",
-    url: "/OEngine/tests/oracle/hzb-conservative-gpu.mjs",
+    file: "engine/tests/oracle/hzb-conservative-gpu.mjs",
+    url: "/engine/tests/oracle/hzb-conservative-gpu.mjs",
     entry: "runConservativeHzbGpuOracle",
     requiredFeatures: ["texture-formats-tier1"],
     description:
@@ -1012,19 +1012,19 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "virtual-geometry-handoff",
-    file: "OEngine/tests/oracle/virtual-geometry-handoff-gpu.mjs",
-    url: "/OEngine/tests/oracle/virtual-geometry-handoff-gpu.mjs",
+    file: "engine/tests/oracle/virtual-geometry-handoff-gpu.mjs",
+    url: "/engine/tests/oracle/virtual-geometry-handoff-gpu.mjs",
     entry: "runVirtualGeometryHandoffGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     description:
       "VirtualGeometryMeshletWorkCandidate queue/draw-indirect handoff with exact compacted cluster IDs.",
     timeoutMs: 180_000,
-    note: "Drives the production owner VirtualGeometryMeshletWorkCandidate from OEngine/.test-dist."
+    note: "Drives the production owner VirtualGeometryMeshletWorkCandidate from engine/.test-dist."
   }),
   Object.freeze({
     name: "geometry-product-scale",
-    file: "OEngine/tests/oracle/geometry-product-scale-gpu.mjs",
-    url: "/OEngine/tests/oracle/geometry-product-scale-gpu.mjs",
+    file: "engine/tests/oracle/geometry-product-scale-gpu.mjs",
+    url: "/engine/tests/oracle/geometry-product-scale-gpu.mjs",
     entry: "runGeometryProductScaleGpuOracle",
     requiredFeatures: ["timestamp-query"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
@@ -1035,10 +1035,10 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "geometry-scale-production",
-    file: "OEngine/tests/oracle/geometry-scale-production-gpu.mjs",
-    url: "/OEngine/tests/oracle/geometry-scale-production-gpu.mjs",
+    file: "engine/tests/oracle/geometry-scale-production-gpu.mjs",
+    url: "/engine/tests/oracle/geometry-scale-production-gpu.mjs",
     entry: "runGeometryScaleProductionGpuOracle",
-    allowPrefixes: ["OEngine/src/render/assets/"],
+    allowPrefixes: ["engine/src/render/assets/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     requiredFeatures: ["texture-formats-tier1", "timestamp-query"],
     timeoutMs: 300000,
@@ -1048,14 +1048,14 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "virtual-geometry-instance-culling",
-    file: "OEngine/tests/oracle/virtual-geometry-instance-culling-gpu.mjs",
-    url: "/OEngine/tests/oracle/virtual-geometry-instance-culling-gpu.mjs",
+    file: "engine/tests/oracle/virtual-geometry-instance-culling-gpu.mjs",
+    url: "/engine/tests/oracle/virtual-geometry-instance-culling-gpu.mjs",
     entry: "runVirtualGeometryInstanceCullingGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     description:
       "HierarchicalWorkGenerator root/hierarchy kernels over 20 camera frames, with the old double-transform false rejection as negative control.",
     timeoutMs: 180_000,
-    note: "Drives the production owner HierarchicalWorkGenerator from OEngine/.test-dist."
+    note: "Drives the production owner HierarchicalWorkGenerator from engine/.test-dist."
   }),
   Object.freeze({
     name: "self-test-wrong-kernel",

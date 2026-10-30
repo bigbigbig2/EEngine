@@ -11,7 +11,7 @@ node validation/labs/ao-lighting/scenes.mjs --before --scene=living-room
 
 Artifacts live in `.local/validation/ao-lighting/scenes/{before,after}`. Preserve
 failed reports before rerunning the same scene. The execution authority is
-`docs/next-execution/eengine-ao-lighting-consumption-execution-2026-10.md`.
+`docs/implementation/eengine-ao-lighting-consumption-execution-2026-10.md`.
 
 The lab launches its own Vite server and isolated Chrome profile. It reads actual
 Surface/SSSR HDR, checks component sums and AO isolation, and captures the final

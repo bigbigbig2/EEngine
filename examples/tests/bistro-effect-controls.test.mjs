@@ -7,7 +7,7 @@ import { registerHooks } from "node:module";
 // those to TypeScript without changing browser/production module resolution.
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier.endsWith(".js") && context.parentURL?.includes("/OEngine/src/")) {
+    if (specifier.endsWith(".js") && context.parentURL?.includes("/engine/src/")) {
       const source = new URL(specifier.slice(0, -3) + ".ts", context.parentURL);
       if (existsSync(source)) return nextResolve(source.href, context);
     }
@@ -16,9 +16,9 @@ const hooks = registerHooks({
 });
 const { setupAoControls } = await import("../integrated/bistro-texture-compression/ao-controls.ts");
 const { AO_DEMO_PRESET } = await import("../shared/ao-preset.ts");
-const { resolveAmbientOcclusionSettings } = await import("../../OEngine/src/render/ao/AmbientOcclusionSettings.ts");
+const { resolveAmbientOcclusionSettings } = await import("../../engine/src/render/ao/AmbientOcclusionSettings.ts");
 const { setupVsmControls, VSM_DEMO_PRESET } = await import("../shared/vsm-controls.ts");
-const { VSM_DEFAULT_SETTINGS, resolveVsmSettings } = await import("../../OEngine/src/render/vsm/VsmSettings.ts");
+const { VSM_DEFAULT_SETTINGS, resolveVsmSettings } = await import("../../engine/src/render/vsm/VsmSettings.ts");
 hooks.deregister();
 
 const read = (scene, file) => readFileSync(new URL(`../integrated/${scene}-texture-compression/${file}`, import.meta.url), "utf8").replaceAll("\r\n", "\n");

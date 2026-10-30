@@ -1,7 +1,7 @@
-import { readDevToolsFrames, prepareRendererProfile } from "../../../OEngine/src/devtools/index.ts";
-import { OrbitControls, PerspectiveCamera, Renderer, Scene, RenderDebugView } from "../../../OEngine/src/index.ts";
+import { readDevToolsFrames, prepareRendererProfile } from "../../../engine/src/devtools/index.ts";
+import { OrbitControls, PerspectiveCamera, Renderer, Scene, RenderDebugView } from "../../../engine/src/index.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
-import { getRenderDebugViewStatus } from "../../../OEngine/src/debug/RenderDebugView.ts";
+import { getRenderDebugViewStatus } from "../../../engine/src/debug/RenderDebugView.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { loadCookedScene } from "../../lib/cooked-scene";
 import { dungeonResourceBudget } from "../dungeon-warkarma-texture-compression/resource-budget";

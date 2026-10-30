@@ -3,7 +3,7 @@ import { createValidationController, attachGpuErrorCollection, withGpuErrorScope
 // Use legal current Product publications and independent complete-set and
 // fail-closed assertions. Do not restore the retired visibility shader/heap.
 // @ts-expect-error Browser oracle is an intentionally untyped .mjs test module.
-import { runGeometryProductScaleGpuOracle } from "../../../OEngine/tests/oracle/geometry-product-scale-gpu.mjs";
+import { runGeometryProductScaleGpuOracle } from "../../../engine/tests/oracle/geometry-product-scale-gpu.mjs";
 
 let device: GPUDevice | undefined;
 let collection: ReturnType<typeof attachGpuErrorCollection> | undefined;

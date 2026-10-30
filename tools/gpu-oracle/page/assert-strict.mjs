@@ -1,6 +1,6 @@
 // Browser-side stand-in for `node:assert/strict`.
 //
-// The three GPU oracles under OEngine/tests/oracle/ import `node:assert/strict`
+// The three GPU oracles under engine/tests/oracle/ import `node:assert/strict`
 // and are loaded unmodified into Chrome by this harness (editing them is out of
 // scope for the harness). Chrome cannot resolve the `node:` scheme, so the host
 // page maps that exact specifier onto this module through an import map.

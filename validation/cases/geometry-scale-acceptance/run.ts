@@ -7,12 +7,12 @@ import {
   PerspectiveCamera,
   PointLight,
   SpotLight,
-} from "../../../OEngine/src/index.ts";
-import { decodeFloat16 } from "../../../OEngine/src/core/Float16.ts";
-import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
-import type { SurfaceV4, NativeSurfaceFrame } from "../../../OEngine/src/render/surface/SurfaceV4.ts";
-import type { LocalLightWorkGenerator, LocalLightWorkFrame } from "../../../OEngine/src/render/lighting/LocalLightWorkGenerator.ts";
-import type { GPULightCollection } from "../../../OEngine/src/gpu/LightDatabase.ts";
+} from "../../../engine/src/index.ts";
+import { decodeFloat16 } from "../../../engine/src/core/Float16.ts";
+import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
+import type { NativeSurface, NativeSurfaceFrame } from "../../../engine/src/render/surface/NativeSurface.ts";
+import type { LocalLightWorkGenerator, LocalLightWorkFrame } from "../../../engine/src/render/lighting/LocalLightWorkGenerator.ts";
+import type { GPULightCollection } from "../../../engine/src/gpu/LightDatabase.ts";
 import { createValidationController, attachGpuErrorCollection } from "../../harness/browser.ts";
 
 export async function runAuthoredScaleAcceptance(lighting = false) {
@@ -240,7 +240,7 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
       let winnerCapture: GPUBuffer | undefined;
       let inspectNext = false;
       const instrumentSurface = () => {
-        const surface = Reflect.get(renderer!, "_surface") as SurfaceV4;
+        const surface = Reflect.get(renderer!, "_surface") as NativeSurface;
         const prepare = surface.prepareFrameNow.bind(surface);
         surface.prepareFrameNow = (frame, bins) => {
           prepared = frame;

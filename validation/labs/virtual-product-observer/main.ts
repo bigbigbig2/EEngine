@@ -1,4 +1,5 @@
-import { prepareRendererProfile } from "../../../OEngine/src/devtools/index.ts";
+import { WebCookBudgetLedger } from "../../../engine/src/assets/web-cook/WebCookBudget.ts";
+import { prepareRendererProfile } from "../../../engine/src/devtools/index.ts";
 import {
   DirectionalLight,
   OrbitControls,
@@ -8,20 +9,19 @@ import {
   createDefaultWebCookWorker,
   load_gltf_web_product,
   load_oegpack_product,
-  WebCookBudgetLedger,
   parseOegPackSceneManifestV4,
   resolveOegPackScenePackUrlV4,
   resolveWebCookRuntimeProfile,
   type OegPackProductAsset,
   type ProductSceneHandles,
   type WebCookRuntimeAsset
-} from "../../../OEngine/src/index.ts";
+} from "../../../engine/src/index.ts";
 import { createValidationController, type ValidationController } from "../../harness/browser.ts";
 import { attachGpuErrorCollection, probeWebGpu2026Surface, snapshotAdapterInfo, snapshotGpuFeatures, snapshotGpuLimits } from "../../harness/browser.ts";
 import dungeonSourceUrl from "../../../examples/assets/three/rendering-lab/dungeon_warkarma.glb?url";
 
 const DEFAULT_WEB = dungeonSourceUrl;
-const DEFAULT_OFFLINE = "/assets/oengine/offline-product-a/scene.oescene";
+const DEFAULT_OFFLINE = "/assets/eengine/offline-product-a/scene.oescene";
 type SourceKind = "web" | "offline";
 type SourceHandle = WebCookRuntimeAsset | OegPackProductAsset;
 type ReadbackEvidence = { readonly width: number; readonly height: number; readonly litPixels: number; readonly sample: readonly number[] };

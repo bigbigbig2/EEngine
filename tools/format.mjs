@@ -73,7 +73,7 @@ const SKIP_DIRECTORIES = new Set([
 ]);
 
 /**
- * Format targets, in review order. `OEngine/src` is the production engine and
+ * Format targets, in review order. `engine/src` is the production engine and
  * the reason this tool exists. The list is explicit because widening the blast
  * radius of a formatter should be a deliberate act, not a side effect of a glob.
  *
@@ -86,7 +86,7 @@ const SKIP_DIRECTORIES = new Set([
  * what an auditable source ledger wants. The exclusion is enforced by path
  * prefix so walking `tools` cannot reintroduce it.
  */
-const FORMAT_TARGETS = Object.freeze(["OEngine/src", "OEngine/tests", "tools", "checks", "project"]);
+const FORMAT_TARGETS = Object.freeze(["engine/src", "engine/tests", "tools", "checks", "project"]);
 
 /** Path prefixes never formatted, even when a parent target is walked. */
 const EXCLUDE_PREFIXES = Object.freeze(["tools/atmosphere-port/", "tools/fsr3-port/"]);
@@ -183,7 +183,7 @@ async function loadPrettier() {
   if (explicit) candidates.push(explicit);
   candidates.push(join(REPO_ROOT, "node_modules", "prettier", "index.cjs"));
   candidates.push(join(REPO_ROOT, "node_modules", "prettier", "index.js"));
-  candidates.push(join(REPO_ROOT, "OEngine", "node_modules", "prettier", "index.js"));
+  candidates.push(join(REPO_ROOT, "engine", "node_modules", "prettier", "index.js"));
   candidates.push(join(homedir(), "AppData", "Roaming", "npm", "node_modules", "prettier", "index.js"));
   candidates.push("/usr/local/lib/node_modules/prettier/index.js");
   candidates.push("/usr/lib/node_modules/prettier/index.js");
@@ -262,7 +262,7 @@ async function loadPrettier() {
  */
 async function loadTypeScript() {
   const candidates = [
-    join(REPO_ROOT, "OEngine", "node_modules", "typescript", "lib", "typescript.js"),
+    join(REPO_ROOT, "engine", "node_modules", "typescript", "lib", "typescript.js"),
     join(REPO_ROOT, "node_modules", "typescript", "lib", "typescript.js"),
   ];
   for (const candidate of candidates) {
@@ -340,7 +340,7 @@ const FLAGS = new Set(["--json"]);
  * Format until the output stops changing, and return the stable result.
  *
  * Prettier is not idempotent on every input. Measured on this repository:
- * `OEngine/src/assets/web-cook/WebCookWorkerEntrypoint.ts` changes on pass 1,
+ * `engine/src/assets/web-cook/WebCookWorkerEntrypoint.ts` changes on pass 1,
  * and pass 2 then produces a *different* result that finally stabilises. A
  * single-pass formatter therefore writes text that a second run still wants to
  * change, so `--check` reports a file that `--write` has already "fixed".

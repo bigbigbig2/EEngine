@@ -23,7 +23,7 @@ const repetitions = Number(option("repetitions", "3"));
 const timeoutMs = Number(option("timeout", "180000"));
 await mkdir(out, { recursive: true });
 const sourcePaths = execFileSync("git", [
-  "ls-files", "OEngine/src", "examples/integrated", "examples/vite.config.ts",
+  "ls-files", "engine/src", "examples/integrated", "examples/vite.config.ts",
 ], { cwd: root, encoding: "utf8" }).trim().split(/\r?\n/).sort();
 sourcePaths.push("validation/tools/run-geometry-startup.mjs");
 const sourceHash = createHash("sha256");

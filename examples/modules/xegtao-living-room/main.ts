@@ -7,9 +7,9 @@ import {
   TextureImage,
   Texture,
   type PhysicalLightingDiagnostic
-} from "../../../OEngine/src/index.ts";
-import { Sampler2D } from "../../../OEngine/src/texture/Sampler2D.ts";
-import { getRenderDebugViewStatus } from "../../../OEngine/src/debug/RenderDebugView.ts";
+} from "../../../engine/src/index.ts";
+import { Sampler2D } from "../../../engine/src/texture/Sampler2D.ts";
+import { getRenderDebugViewStatus } from "../../../engine/src/debug/RenderDebugView.ts";
 import { loadCookedScene } from "../../lib/cooked-scene";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { configureLabMaterials } from "./materials";

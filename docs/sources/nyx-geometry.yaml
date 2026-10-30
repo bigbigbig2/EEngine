@@ -7,10 +7,10 @@ upstream:
   revision: bc7e5b1e51f6b3b8af4771db81ffaa714fcbe64b
 license: See docs/porting/geometry.md and the upstream license at the pinned revision.
 localOwners:
-  - OEngine/tools/oengine-asset-core
-  - OEngine/tools/oengine-web-geometry-cooker
-  - OEngine/src/assets/web-cook
-  - OEngine/src/gpu/VirtualGeometryResidency.ts
+  - engine/tools/asset-core
+  - engine/tools/eengine-web-geometry-cooker
+  - engine/src/assets/web-cook
+  - engine/src/gpu/VirtualGeometryResidency.ts
 sourceMap: docs/porting/nyx-function-map.json
 retainedInvariants:
   - Product identity and page ranges remain stable across Web and Offline producers.
@@ -21,7 +21,7 @@ differences:
   - Web runtime uses TypeScript/WASM and WebGPU resource lifecycles.
   - Offline cooker uses native memory and file IO.
 validation:
-  - OEngine/tests/oracle/nyx-differential-corpus.test.mjs
-  - OEngine/tests/contract/geometry-product-multi-runtime.test.mjs
-  - OEngine/tests/oracle/current-hzb-late-recheck.test.mjs
+  - engine/tests/oracle/nyx-differential-corpus.test.mjs
+  - engine/tests/contract/geometry-product-multi-runtime.test.mjs
+  - engine/tests/oracle/current-hzb-late-recheck.test.mjs
   - docs/VALIDATION.md

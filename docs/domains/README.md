@@ -3,7 +3,7 @@ id: domains/readme
 state: current
 verifies:
   files:
-    - OEngine/src
+    - engine/src
 ---
 # 实现与 Owner 边界
 

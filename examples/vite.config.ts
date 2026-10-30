@@ -1,5 +1,5 @@
 // @ts-expect-error Shared build tooling is plain ESM.
-import { imageWorkerAssets } from "../OEngine/tools/image-worker-assets-plugin.mjs";
+import { imageWorkerAssets } from "../engine/tools/image-worker-assets-plugin.mjs";
 import { imageKernelsPlugin } from "./shared/image-kernels-plugin";
 import { helloImageAssetsPlugin } from "./shared/hello-image-assets-plugin";
 import { livingRoomAssets } from "./modules/xegtao-living-room/assets-plugin";
@@ -43,7 +43,7 @@ export default defineConfig({
       "Cross-Origin-Embedder-Policy": "require-corp"
     },
     fs: {
-      allow: [examplesRoot, resolve(examplesRoot, "../OEngine")]
+      allow: [examplesRoot, resolve(examplesRoot, "../EEngine")]
     }
   },
   build: {

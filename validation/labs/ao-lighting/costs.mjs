@@ -19,7 +19,7 @@ export function summarizeCosts(document, reflectionsEnabled) {
       if (scope?.domain !== "gpu" || timing.status !== "available") continue;
       let name;
       if (scope.name?.startsWith("XeGtao")) name = scope.name;
-      if (scope.name === "SurfaceV4/encode/compute-3") name = "Native Surface";
+      if (scope.name === "NativeSurface/encode/compute-3") name = "Native Surface";
       if (scope.name === "SssrRuntime/dispatch/compute-1") name = "SSSR depth/noise/args";
       if (scope.name === "SssrRuntime/dispatchCommon/compute-2") {
         commonCount++;

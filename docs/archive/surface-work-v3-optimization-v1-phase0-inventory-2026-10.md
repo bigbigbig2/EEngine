@@ -1,14 +1,14 @@
 ---
-id: next-execution/surface-work-v3-optimization-v1-phase0-inventory-2026-10
+id: implementation/surface-work-v3-optimization-v1-phase0-inventory-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 优化 Phase 0：生产依赖、容量与删除清单
 
 日期：2026-10-03。核对源码：`0676cf28478bc2f4b96af7138f45ef33f1216a3f`。此文固定实施输入，不声称优化已在 renderer 生效。
 
-配置：[冻结 profile](../../validation/profiles/surface-work-v3-optimization-v1-baseline.json)。容量政策：[源码](../../OEngine/src/gpu/SurfaceOptimizationCapacity.ts)。目标：[设计](../next-design/surface-work-v3-optimization-v1-design-2026-10.md)、[执行顺序](surface-work-v3-optimization-v1-execution-2026-10.md)。
+配置：[冻结 profile](../../validation/profiles/surface-work-v3-optimization-v1-baseline.json)。容量政策：[源码](../../engine/src/gpu/SurfaceOptimizationCapacity.ts)。目标：[设计](../design/surface-work-v3-optimization-v1-design-2026-10.md)、[执行顺序](surface-work-v3-optimization-v1-execution-2026-10.md)。
 
 ## 1. 已固定与核查的身份
 
@@ -93,7 +93,7 @@ default scratch164 MiB、FieldStore128、SignalStore64、variation32、outputs24
 
 ## 6. Phase 0 完成核查
 
-已运行：Git revision解析、资产SHA256核对、源码allocation→consumer→release阅读、capacity模块独立strict TypeScript检查、5项capacity定向tests、diff whitespace检查。tests涵盖default预算/完整batch覆盖、cold增宽、低binding limit、NPOT edge slots和非法配置拒绝。TypeScript从`OEngine/node_modules`调用；仓库根没有对应工具安装，首次根路径调用失败后已修正并通过。
+已运行：Git revision解析、资产SHA256核对、源码allocation→consumer→release阅读、capacity模块独立strict TypeScript检查、5项capacity定向tests、diff whitespace检查。tests涵盖default预算/完整batch覆盖、cold增宽、低binding limit、NPOT edge slots和非法配置拒绝。TypeScript从`engine/node_modules`调用；仓库根没有对应工具安装，首次根路径调用失败后已修正并通过。
 
 未运行：renderer typecheck/build、Native/WASM cooker、WGSL/GPU oracle、browser/截图与新performance capture。原因：Phase0只固定身份和capacity policy；未替换生产算法，不用历史测试支撑新算法完成。正式整链检查在后续真实完成后执行。
 

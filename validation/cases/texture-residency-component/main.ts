@@ -5,20 +5,20 @@ import {
   snapshotGpuFeatures,
   snapshotGpuLimits,
 } from "../../harness/browser.ts";
-import { GraphicsContext } from "../../../OEngine/src/gpu/GraphicsContext.ts";
-import { GPUCommandContext } from "../../../OEngine/src/framegraph/GPUCommandContext.ts";
-import { TextureImage } from "../../../OEngine/src/texture/TextureImage.ts";
-import { Texture } from "../../../OEngine/src/texture/Texture.ts";
-import { StandardMaterial } from "../../../OEngine/src/material/StandardMaterial.ts";
-import { prepareMaterialTextureProducts } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
+import { GraphicsContext } from "../../../engine/src/gpu/GraphicsContext.ts";
+import { GPUCommandContext } from "../../../engine/src/framegraph/GPUCommandContext.ts";
+import { TextureImage } from "../../../engine/src/texture/TextureImage.ts";
+import { Texture } from "../../../engine/src/texture/Texture.ts";
+import { StandardMaterial } from "../../../engine/src/material/StandardMaterial.ts";
+import { prepareMaterialTextureProducts } from "../../../engine/src/assets/PcMaterialTextures.ts";
 import { validationImageKernels } from "../../harness/image-kernels.ts";
 import {
   AppearanceGraphBuilder,
   snapshotAppearanceTexture,
-} from "../../../OEngine/src/material/AppearanceGraph.ts";
-import { compileAppearanceGraph } from "../../../OEngine/src/material/AppearanceGraphCompiler.ts";
-import { lowerNativeMaterial } from "../../../OEngine/src/shaders/native_material.ts";
-import { createNativeMaterialBindings } from "../../../OEngine/src/gpu/NativeMaterialBindings.ts";
+} from "../../../engine/src/material/AppearanceGraph.ts";
+import { compileAppearanceGraph } from "../../../engine/src/material/AppearanceGraphCompiler.ts";
+import { lowerNativeMaterial } from "../../../engine/src/shaders/native_material.ts";
+import { createNativeMaterialBindings } from "../../../engine/src/gpu/NativeMaterialBindings.ts";
 
 const status = document.querySelector<HTMLElement>("#status");
 let device: GPUDevice | undefined;

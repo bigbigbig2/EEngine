@@ -5,9 +5,9 @@ import {
   Renderer,
   Scene,
   PerspectiveCamera,
-} from "../../../OEngine/src/index.ts";
+} from "../../../engine/src/index.ts";
 import { runCpuHostMeasurement } from "./measure.ts";
-import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
+import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import { createValidationController, attachGpuErrorCollection } from "../../harness/browser.ts";
 
 const MiB = 1024 * 1024;

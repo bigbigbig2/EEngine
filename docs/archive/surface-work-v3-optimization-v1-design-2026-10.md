@@ -1,16 +1,16 @@
 ---
-id: next-design/surface-work-v3-optimization-v1-design-2026-10
+id: design/surface-work-v3-optimization-v1-design-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 第一版优化设计：连续表面共享、稳定字段缓存与有界稀疏信号
 
-> 2026-10-04 状态：历史优化方案，非当前实施入口。当前采用[有界前端最终设计](surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)与[执行计划](../next-execution/surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)。本页保留来源与取舍历史，旧物理布局和阶段状态不约束新实现。
+> 2026-10-04 状态：历史优化方案，非当前实施入口。当前采用[有界前端最终设计](surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)与[执行计划](../implementation/surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)。本页保留来源与取舍历史，旧物理布局和阶段状态不约束新实现。
 
 日期：2026-10-03。源码与测量基线：`0676cf28`。状态：**Phase 0–1 已完成；Phase 2–6 已完成代码切换但正式验收延期；Phase 7 尚未开始，不代表整链画质性能已通过**。
 
-配套：[执行文档](../next-execution/surface-work-v3-optimization-v1-execution-2026-10.md)、[已有性能报告](../performance/2026-10-03-surface-v3-work-bandwidth-report.md)、[第三版总设计](eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)、[整体架构](eengine-next-overall-architecture-final-2026.md)、[来源账本](../porting/next-renderer.md)。
+配套：[执行文档](../implementation/surface-work-v3-optimization-v1-execution-2026-10.md)、[已有性能报告](../performance/2026-10-03-surface-v3-work-bandwidth-report.md)、[第三版总设计](eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)、[整体架构](eengine-next-overall-architecture-final-2026.md)、[来源账本](../porting/renderer.md)。
 
 本文件响应用户最新要求：第一版优化必须大胆放宽 VisibilityKey 对共享的限制，真实减少 GPU 工作、存储和带宽，不能只改名称或加入默认关闭的选项。它细化并替换 V3 初次实现的物理调度、缓存地址和存储策略，保留唯一生产路径、唯一 GeometryRecord producer、前置字段 lookup、独立 lighting signals、TemporalFacts 与廉价 reconstruct 的总边界。本文与旧文档中的具体物理方案冲突时，本轮优化采用本文；旧文档中的历史实现描述不追溯改写。
 
@@ -404,7 +404,7 @@ resize 调整 pixel extent/batch scratch，保留仍有效的 persistent fields�
 
 ## 16. 来源与采用边界
 
-完整条目与逐阶段映射见[迁移账本](../porting/next-renderer.md)。以下固定来源不是性能背书：
+完整条目与逐阶段映射见[迁移账本](../porting/renderer.md)。以下固定来源不是性能背书：
 
 | 来源 / 固定版本 / 许可证 | 本轮参考内容 | 明确不能声称 |
 |---|---|---|

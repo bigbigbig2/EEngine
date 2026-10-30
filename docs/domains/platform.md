@@ -3,7 +3,7 @@ id: platform
 state: current
 verifies:
   files:
-    - OEngine/src/gpu/GraphicsContext.ts
+    - engine/src/gpu/GraphicsContext.ts
     - tools/gpu-oracle.mjs
     - tools/test-build.mjs
     - validation/tools/generate-registry.mjs

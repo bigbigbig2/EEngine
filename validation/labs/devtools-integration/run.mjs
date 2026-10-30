@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { chromium } from "../../node_modules/playwright-core/index.mjs";
 import { launchChrome } from "../../../tools/gpu-oracle/browser.mjs";
-import { summarizeSeries } from "../../../OEngine/.test-dist/devtools/Statistics.js";
+import { summarizeSeries } from "../../../engine/.test-dist/devtools/Statistics.js";
 
 const root = resolve(import.meta.dirname, "../../..");
 const args = process.argv.slice(2);
@@ -27,7 +27,7 @@ const sourceFiles = execFileSync(
     "--cached",
     "--others",
     "--exclude-standard",
-    "OEngine/src",
+    "engine/src",
     example,
     "examples/shared/devtools-host.ts"
   ],
@@ -312,7 +312,7 @@ try {
         heapObserved: performance.memory?.usedJSHeapSize ?? null
       };
     },
-    { baseline: a, moduleUrl: "/@fs/" + root.replaceAll("\\", "/") + "/OEngine/src/devtools/index.ts" }
+    { baseline: a, moduleUrl: "/@fs/" + root.replaceAll("\\", "/") + "/engine/src/devtools/index.ts" }
   );
   assert.ok(report.offline.comparison.rows.some((row) => row.id.startsWith("scope:")));
   assert.ok(report.offline.traces.length >= 2);

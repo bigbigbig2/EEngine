@@ -70,7 +70,7 @@ state: history
 
 ### 3.2 取消语义需要更精确地描述
 
-同步 `_oengine_web_geometry_cook_plan()` 确实无法响应 Worker 内的 `CancelScope` 消息。但当前 `WebCookClient.cancel()` 随后调用 `transport.close(true)`，对于 dedicated Worker 会直接 `terminate()`，所以“完全无法终止”已经不准确。
+同步 `_eengine_web_geometry_cook_plan()` 确实无法响应 Worker 内的 `CancelScope` 消息。但当前 `WebCookClient.cancel()` 随后调用 `transport.close(true)`，对于 dedicated Worker 会直接 `terminate()`，所以“完全无法终止”已经不准确。
 
 准确结论是：可以用 Worker termination 强制停止；不能在 WASM 内协作式退出；强制停止时无法保证当前 Product 发出 cancelled terminal trace；当前 pool 以 session 为故障域，无法只撤销一个 Product task 后继续 session。
 

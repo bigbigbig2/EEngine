@@ -1,12 +1,12 @@
 ---
-id: next-execution/surface-work-v3-cost-bounded-final-refactor-progress-2026-10
+id: implementation/surface-work-v3-cost-bounded-final-refactor-progress-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 有界前端重构执行记录
 
-日期：2026-10-05（Asia/Hong_Kong）。目标见[最终设计](../next-design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)，顺序见[执行计划](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)。
+日期：2026-10-05（Asia/Hong_Kong）。目标见[最终设计](../design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)，顺序见[执行计划](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)。
 
 ## 当前状态
 
@@ -39,7 +39,7 @@ verifies:
 - 当前R25536/399tiles/82batches的直接约束为完整656B record套入16MiB geometryHot配额；更正“setup 32MiB限制”的错误归因。当前Demand约3.76MB、planner reserve467,616,704B仅是dirty实现静态账，不是帧时收益。
 - Phase5.5集中迁移witness/typed proof结果/ref/预算，验证实际工作量与物理布局；Phase6不承接这些未完成结构改造。完整fine容量、必要hit前witness和原BRDF/guard不得删减。
 - 本次只落实文档、导航与检查门槛，未修生产代码，未运行typecheck/build/tests/GPU/browser/benchmark。静态文档检查与源码未变核对单独记录，不称阶段完成。
-- 本次准备静态检查通过：13份修改/新增Markdown的本地文件链接无缺失；workstream YAML解析无错误；vibe context已返回Phase5→5.5顺序；git diff --check通过。OEngine/validation共991份版本控制可见文件的组合SHA256保持8721e41a8be7f07e3f12c5f5fc704d8a0ced4dbd4c2ba9699eac0bab7f9e680a，确认未修改已有代码/测试/fixture。
+- 本次准备静态检查通过：13份修改/新增Markdown的本地文件链接无缺失；workstream YAML解析无错误；vibe context已返回Phase5→5.5顺序；git diff --check通过。engine/validation共991份版本控制可见文件的组合SHA256保持8721e41a8be7f07e3f12c5f5fc704d8a0ced4dbd4c2ba9699eac0bab7f9e680a，确认未修改已有代码/测试/fixture。
 
 以下Phase0–4段落是日期化历史记录；其中“下一步/未开始”和当时Surface subtotal仅描述当时记录，当前状态以上表为准。此次发现真实pass分类漏项，历史subtotal不作完整Surface成本的重新背书，原报告保持不变。
 
@@ -49,7 +49,7 @@ verifies:
 
 此前这些限制分散或缺失，不能声称上次已完整纠正。规则现已落到文档，但当前测试缺口、F08/F09和smoke尚未修复/重跑；阶段状态仍为Phase5实施中。本轮只改文档，不标生产/测试通过，不靠测试规则更新抹除历史不足。
 
-本轮静态检查：14份当前修改/新增Markdown（不含既有porting改动）的本地链接和标题锚点均无缺失；workstream YAML解析通过；六个测试规则入口存在；VALIDATION旧禁测段落已移除；git diff --check通过。OEngine/validation的991份文件组合SHA256与本轮开始相同（8721e41a8be7f07e3f12c5f5fc704d8a0ced4dbd4c2ba9699eac0bab7f9e680a）。未运行代码/GPU检查，因为本轮没有修改生产代码、测试或fixture。
+本轮静态检查：14份当前修改/新增Markdown（不含既有porting改动）的本地链接和标题锚点均无缺失；workstream YAML解析通过；六个测试规则入口存在；VALIDATION旧禁测段落已移除；git diff --check通过。engine/validation的991份文件组合SHA256与本轮开始相同（8721e41a8be7f07e3f12c5f5fc704d8a0ced4dbd4c2ba9699eac0bab7f9e680a）。未运行代码/GPU检查，因为本轮没有修改生产代码、测试或fixture。
 
 ## Phase 1：Publication 与 Surface 工作产品完成
 
@@ -138,6 +138,6 @@ verifies:
 
 本阶段检查：纯planner/预算上限静态检查通过；源码身份、consumer/reset/overflow审查完成；文档链接/YAML/diff与vibe导航核对后标Phase0通过。未运行typecheck/build/tests/GPU/browser/benchmark，按执行计划Phase0仅静态范围；Phase1–6所需检查没有预先标通过。
 
-实际命令/结果：node .local/surface-phase0/audit-capacity.cjs（exit0，加载9个纯ABI/planner源码模块，容量断言通过）；Node静态链接/YAML/640文件指纹检查（exit0，missingLinks=[]、yamlErrors=[]、sourceDrift=[]）；31份归档WGSL校验（无hash mismatch）；node tools/vibe.mjs context OEngine/src/render/surface（exit0，当前Phase0完成/待Phase1）；git diff --check（exit0）。原报告613文件与资产/报告字节hash均重新核对。本机详细输出见static-checks.json，不把此静态检查称作typecheck或GPU验证。
+实际命令/结果：node .local/surface-phase0/audit-capacity.cjs（exit0，加载9个纯ABI/planner源码模块，容量断言通过）；Node静态链接/YAML/640文件指纹检查（exit0，missingLinks=[]、yamlErrors=[]、sourceDrift=[]）；31份归档WGSL校验（无hash mismatch）；node tools/vibe.mjs context engine/src/render/surface（exit0，当前Phase0完成/待Phase1）；git diff --check（exit0）。原报告613文件与资产/报告字节hash均重新核对。本机详细输出见static-checks.json，不把此静态检查称作typecheck或GPU验证。
 
 下一步：Phase3 Field 候选、验证与受理 proof；本轮按用户范围止于 Phase2。

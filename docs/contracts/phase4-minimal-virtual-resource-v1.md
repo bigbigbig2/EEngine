@@ -18,7 +18,7 @@ validation:
 state: current
 verifies:
   files:
-    - OEngine/src
+    - engine/src
 ---
 # Phase 4 Minimal Virtual Resource Contract
 

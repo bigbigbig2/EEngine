@@ -29,7 +29,7 @@ run 长期停在 `units=3`，最可能暴露 CPU/WASM producer 的结构缺口�
 
 1. sharding 只看 source/canonical bytes，未限制 triangle/vertex/domain cook work；
 2. ordinary 64 MiB window 也可能成为包含许多 domains 的同步串行任务；
-3. `_oengine_web_geometry_cook_plan()` 执行期间 worker event loop 不可处理取消消息；
+3. `_eengine_web_geometry_cook_plan()` 执行期间 worker event loop 不可处理取消消息；
 4. `units` 是 catalog primitive coverage，不是 Product/shard/phase progress；
 5. session spill budget 从 per-Product decoded budget 推导，完整场景可能耗尽；
 6. coverage-first bootstrap 未考虑 estimated cook cost，重 primitive 可能过早执行。

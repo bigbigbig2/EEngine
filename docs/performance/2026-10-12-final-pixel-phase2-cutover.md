@@ -3,23 +3,23 @@ id: performance/final-pixel-phase2-cutover-2026-10-12
 state: history
 verifies:
   files:
-    - OEngine/src/render/program/FrameProgramLowering.ts
-    - OEngine/src/render/surface/SurfaceV4.ts
-    - OEngine/src/render/lighting/FinalPixelLightingPublication.ts
-    - OEngine/src/shaders/native_surface.ts
-    - OEngine/src/shaders/native_resolved_position.ts
-    - OEngine/tests/oracle/final-pixel-shadow-quality-gpu.mjs
-    - OEngine/tests/oracle/vsm-shadow-receiver-gpu.mjs
-    - OEngine/tests/oracle/reference/s3
+    - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/render/surface/NativeSurface.ts
+    - engine/src/render/lighting/FinalPixelLightingPublication.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/native_resolved_position.ts
+    - engine/tests/oracle/final-pixel-shadow-quality-gpu.mjs
+    - engine/tests/oracle/vsm-shadow-receiver-gpu.mjs
+    - engine/tests/oracle/reference/s3
 ---
 
 # V5 Phase2：Shadow融合切换与候选返工
 
-Phase1审核结论为无需延期：`9f305c4128b0355614ececbe2be890582d6e8f2d`的非生产闭包、最低binding与生命周期仍有效。本次在用户授权下执行Phase2。生产唯一链已经切到VSM逻辑分离、Native Sun物理融合；receiver数值问题已返工。**整链成本尚未取得净收益资格，Phase2未关闭，Phase3未开始，稳定60FPS未完成。** 目标与状态分别只读[V5 Design](../next-design/eengine-v5-final-pixel-performance-2026-10.md)和[Execution §5](../next-execution/eengine-v5-final-pixel-performance-execution-2026-10.md#5-phase-2--shadow-physical-execution-cutover)。
+Phase1审核结论为无需延期：`9f305c4128b0355614ececbe2be890582d6e8f2d`的非生产闭包、最低binding与生命周期仍有效。本次在用户授权下执行Phase2。生产唯一链已经切到VSM逻辑分离、Native Sun物理融合；receiver数值问题已返工。**整链成本尚未取得净收益资格，Phase2未关闭，Phase3未开始，稳定60FPS未完成。** 目标与状态分别只读[V5 Design](../design/eengine-v5-final-pixel-performance-2026-10.md)和[Execution §5](../implementation/eengine-v5-final-pixel-performance-execution-2026-10.md#5-phase-2--shadow-physical-execution-cutover)。
 
 ## 源码与实际切换
 
-基线为上述Phase1提交，分支master；原有`.vscode/`不纳入修改。测试用S3编译JS从该提交冻结在`OEngine/tests/oracle/reference/s3/`，包括Surface、material publication、lighting、geometry completion、resolve和mask decoder。Production不import reference、没有选择器或旧链fallback。引用关系仍可能依赖未变化的数学模块，后续模块退休时须迁移其oracle，不能将reference重新接回runtime。
+基线为上述Phase1提交，分支master；原有`.vscode/`不纳入修改。测试用S3编译JS从该提交冻结在`engine/tests/oracle/reference/s3/`，包括Surface、material publication、lighting、geometry completion、resolve和mask decoder。Production不import reference、没有选择器或旧链fallback。引用关系仍可能依赖未变化的数学模块，后续模块退休时须迁移其oracle，不能将reference重新接回runtime。
 
 当前scene链：GPU Scene→既有Geometry/Visibility/HZB→VSM receiver/allocate/shadow geometry/raster/commit/descriptor→固定Solar publication与local lookup→Native bins/一次staged geometry/point-PCF/attributes/material/local/IBL/Sun→NativeTemporalFacts→Sky/Aerial→当前source-style Prepare/SPD+T3 Temporal/RCAS→Radiometry/Present。Geometry frontend与receiver aggregation算法保持；Temporal Seed尚未接生产，旧Facts/Aux/versions/16B directory保留到Phase3。
 
@@ -84,7 +84,7 @@ receiver补充独立f64线性系统golden，覆盖finite reverse perspective、i
 
 命令：`node validation/tools/run-dungeon-performance.mjs --scenarios full --frames 240 --gpu-sample-interval 4 --geometryMiB 512 --geometry-settled --near --cameraFactor .15 --cameraOffset -7,-2,-7 --out <absolute-run-directory>`。
 
-FinalPixel envelope是first `VSM/receiver demand` pass开始到last `SurfaceV4/native winner shading`结束，包含VSM管理/shadow geometry/raster、Solar copy/local/bins及边界间隙；PCF转移到Native后不只比较Native桶。pass求和仅辅助，whole span独立统计，不相加各桶P95。
+FinalPixel envelope是first `VSM/receiver demand` pass开始到last `NativeSurface/native winner shading`结束，包含VSM管理/shadow geometry/raster、Solar copy/local/bins及边界间隙；PCF转移到Native后不只比较Native桶。pass求和仅辅助，whole span独立统计，不相加各桶P95。
 
 第一组（two-endpoint ray）raw `final-pixel-phase2-abba-4-{A1,B1,B2,A2}`；summary `final-pixel-phase2-abba-first-summary.json`：
 

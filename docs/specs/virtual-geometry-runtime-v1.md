@@ -3,13 +3,13 @@ id: specs/virtual-geometry-runtime-v1
 state: current
 verifies:
   files:
-    - OEngine/src/gpu/GeometryProductGpuAbiV1.ts
-    - OEngine/src/gpu/VirtualGeometryResidency.ts
-    - OEngine/src/gpu/GeometryProductMultiRuntime.ts
-    - OEngine/src/gpu/GeometryPageStreamingRuntime.ts
-    - OEngine/src/render/pipeline/RendererCore.ts
-    - OEngine/src/render/ShadowGeometryWork.ts
-    - OEngine/src/render/MeshletWorkCandidate.ts
+    - engine/src/gpu/GeometryProductGpuAbiV1.ts
+    - engine/src/gpu/VirtualGeometryResidency.ts
+    - engine/src/gpu/GeometryProductMultiRuntime.ts
+    - engine/src/gpu/GeometryPageStreamingRuntime.ts
+    - engine/src/render/pipeline/RendererCore.ts
+    - engine/src/render/ShadowGeometryWork.ts
+    - engine/src/render/MeshletWorkCandidate.ts
 ---
 # Virtual Geometry Runtime V1
 
@@ -19,7 +19,7 @@ Owners: geometry admission/residency owner、`GpuAssetStore`、GPU hierarchy/wor
 
 ## Version/Compatibility
 
-本规范消费 [Geometry Product V1](./geometry-product-v1.md)，不直接依赖 GLB、WASM Worker、OEGPACK 文件或 cache。V1 只支持 `oengine-vg-v1-v3-decoded`，因此 decoded page 固定 256 KiB，并复用 OEGPACK V3-compatible hierarchy/Group/Meshlet consumer。
+本规范消费 [Geometry Product V1](./geometry-product-v1.md)，不直接依赖 GLB、WASM Worker、OEGPACK 文件或 cache。V1 只支持 `eengine-vg-v1-v3-decoded`，因此 decoded page 固定 256 KiB，并复用 OEGPACK V3-compatible hierarchy/Group/Meshlet consumer。
 
 本文件定义状态机、queue 和 publication 语义。GPU-visible layout 使用数值 ABI version 6，包括 Product table、asset reference、实际 bank byte capacity、16B对齐的紧凑页 byte offset 与有效 payload 长度；需 TypeScript mirror、WGSL oracle 和 version gate。Cooked Product V1 不变，VisibilityKey 和 native material/HDR 合同不变。运行时目录重建即可更新此 GPU ABI，不要求资产 recook，不保留旧 GPU decoder。
 

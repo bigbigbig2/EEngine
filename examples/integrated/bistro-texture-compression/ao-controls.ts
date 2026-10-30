@@ -1,5 +1,5 @@
-import type { Renderer, RenderDebugViewName } from "../../../OEngine/src/index.ts";
-import type { AmbientOcclusionSettings } from "../../../OEngine/src/render/ao/AmbientOcclusionSettings.ts";
+import type { Renderer, RenderDebugViewName } from "../../../engine/src/index.ts";
+import type { AmbientOcclusionSettings } from "../../../engine/src/render/ao/AmbientOcclusionSettings.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 
 const controls = [

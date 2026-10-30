@@ -74,7 +74,7 @@ const scenarios = args.includes("--load-only")
       .split(",")
       .filter(Boolean);
 await mkdir(out, { recursive: true });
-const sourceFiles = execFileSync("rg", ["--files", "OEngine/src", demo], { cwd: root, encoding: "utf8" })
+const sourceFiles = execFileSync("rg", ["--files", "engine/src", demo], { cwd: root, encoding: "utf8" })
   .trim()
   .split(/\r?\n/)
   .filter((p) => /\.(ts|mjs|html|css)$/.test(p) && !/[\\/]dist[\\/]/.test(p));
@@ -98,7 +98,7 @@ const modelManifest = JSON.parse(
   await readFile(resolve(root, demo, "assets/cooked/scene.materials.json"), "utf8")
 );
 function modelBounds(glb) {
-  const { mat4, vec3 } = createRequire(resolve(root, "OEngine/package.json"))("gl-matrix");
+  const { mat4, vec3 } = createRequire(resolve(root, "engine/package.json"))("gl-matrix");
   const source = JSON.parse(glb.subarray(20, 20 + glb.readUInt32LE(12)));
   const min = [Infinity, Infinity, Infinity],
     max = [-Infinity, -Infinity, -Infinity];

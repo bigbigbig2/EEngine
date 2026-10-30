@@ -1,4 +1,4 @@
-import type { StandardMaterial } from "../../../OEngine/src/material/StandardMaterial.ts";
+import type { StandardMaterial } from "../../../engine/src/material/StandardMaterial.ts";
 
 export const REFLECTION_MATERIAL_PRESET = Object.freeze({
   dungeonRoughness: 0.3,

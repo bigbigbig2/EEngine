@@ -55,7 +55,7 @@ npm run build:ao-room
 
 重新 cooking 沿用现有 `cook-offline-scene.mjs`：完整几何和实例，schema4 virtual image products，
 固定 High / AVIF quality 80 / speed 4，无图像尺寸缩减。
-需要 OEngine 的新鲜 `build:test`、当前原生几何 cooker、canonical resampler、Sharp 和 AVIF 工具。
+需要 EEngine 的新鲜 `build:test`、当前原生几何 cooker、canonical resampler、Sharp 和 AVIF 工具。
 这些先决条件与其它离线 cooked 示例相同。cook 脚本核验完整包再发布，
 不把编码缓存或 scratch 复制进运行资源。固定 High 不代表完成图像质量搜索。
 源模型由用户提供，源许可未在此新增推定或再分发授权。

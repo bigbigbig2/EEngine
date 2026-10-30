@@ -4,7 +4,7 @@ kind: spec
 owner: shading
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface Kernel Binding V1
 
@@ -31,7 +31,7 @@ The widest virtual-geometry, textured, directly lit program consumes 16 read-onl
 
 The material consumer binds these roles from the same Scene/Product publication and checks material, texture, geometry, queue and route identity before evaluating a hit. `ShadingWork` remains GPU-produced and indirect-consumed. Shader branches use extracted perspective reconstruction, gradients, material/texture evaluation and basic direct-light math; textured and nonzero-light paths have diagnostic numerical comparisons; formal scene quality acceptance remains open. A single PBR emissive diagnostic cannot establish that all material variants or lighting conditions are correct.
 
-Source provenance: perspective interpolation and projected one-pixel gradients are mapped to The Forge `CalcFullBary` / `Interpolate2DWithDeriv` in [R02](../porting/next-renderer.md); texture bank residency and GPU Scene records are EEngine ABI; PBR/direct-light mathematics follows the existing Filament-derived implementation. This WebGPU binding layout is local integration code, not a claim of upstream algorithm migration.
+Source provenance: perspective interpolation and projected one-pixel gradients are mapped to The Forge `CalcFullBary` / `Interpolate2DWithDeriv` in [R02](../porting/renderer.md); texture bank residency and GPU Scene records are EEngine ABI; PBR/direct-light mathematics follows the existing Filament-derived implementation. This WebGPU binding layout is local integration code, not a claim of upstream algorithm migration.
 
 ## Validation
 

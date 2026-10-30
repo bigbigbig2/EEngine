@@ -7,14 +7,14 @@ import {
   VSM_DEFAULT_SETTINGS,
   type VsmSettings,
   type RenderDebugViewName
-} from "../../../OEngine/src/index.ts";
+} from "../../../engine/src/index.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import {
   SURFACE_CACHE_GI_DEFAULTS,
   surfaceCacheGiSettings,
   type SurfaceCacheGiSettings
-} from "../../../OEngine/src/render/gi/SurfaceCacheGiSettings.ts";
-import { readDevToolsFrames, nativeScopeSummary, prepareRendererProfile, type CapturedFrame } from "../../../OEngine/src/devtools/index.ts";
+} from "../../../engine/src/render/gi/SurfaceCacheGiSettings.ts";
+import { readDevToolsFrames, nativeScopeSummary, prepareRendererProfile, type CapturedFrame } from "../../../engine/src/devtools/index.ts";
 import {
   CAMERAS,
   createLabScene,

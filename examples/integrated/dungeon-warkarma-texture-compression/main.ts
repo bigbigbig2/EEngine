@@ -1,7 +1,7 @@
 import { createDevToolsHost, DEMO_CAPTURE_BUDGET, demoDiagnosticExperiment } from "../../shared/devtools-host.ts";
-import { readDevToolsFrames, nativeScopeSummary, prepareRendererProfile } from "../../../OEngine/src/devtools/index.ts";
+import { readDevToolsFrames, nativeScopeSummary, prepareRendererProfile } from "../../../engine/src/devtools/index.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
-import { materialTextureLeaves } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
+import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialTextures.ts";
 import {
   createDefaultWebCookWorker,
   load_gltf,
@@ -20,12 +20,12 @@ import {
   type WebCookRuntimeAsset,
   type WebCookSceneCatalogSnapshot,
   type WebCookProductPublicationTiming
-} from "../../../OEngine/src/index.ts";
+} from "../../../engine/src/index.ts";
 import { DungeonFramePacing } from "./frame-pacing.ts";
 import { createTextureQualityReader } from "./texture-quality.ts";
 import { dungeonResourceBudget } from "./resource-budget.ts";
-import { TransparencyMode } from "../../../OEngine/src/material/enums.ts";
-import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
+import { TransparencyMode } from "../../../engine/src/material/enums.ts";
+import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import {
   createElement,
   createIcons,
@@ -45,7 +45,7 @@ import { setupSssrControls } from "../../shared/sssr-controls.ts";
 import { setupReflectionMaterials } from "./reflection-materials.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { AO_DEMO_PRESET as DUNGEON_AO_DEFAULT_SETTINGS } from "../../shared/ao-preset.ts";
-import type { AmbientOcclusionSettings } from "../../../OEngine/src/render/ao/AmbientOcclusionSettings.ts";
+import type { AmbientOcclusionSettings } from "../../../engine/src/render/ao/AmbientOcclusionSettings.ts";
 import { calendarSunDirection, formatSunDay, formatSunTime, SUN_CALENDAR_YEAR } from "./sun-calendar.ts";
 
 const MiB = 1024 ** 2;
@@ -115,7 +115,7 @@ let renderer: Renderer | undefined;
 let devtoolsHost: ReturnType<typeof createDevToolsHost> | null = null;
 let asset: WebCookRuntimeAsset | undefined;
 let handles: { settled: () => Promise<unknown> } | undefined;
-const coldMaterialBatches = new Set<readonly import("../../../OEngine/src/material/StandardMaterial.ts").StandardMaterial[]>();
+const coldMaterialBatches = new Set<readonly import("../../../engine/src/material/StandardMaterial.ts").StandardMaterial[]>();
 let loading: Promise<{ settled: () => Promise<unknown> }> | undefined;
 let cooked: Awaited<ReturnType<typeof loadCookedScene>> | undefined;
 let controls: OrbitControls | undefined;

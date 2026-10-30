@@ -1,5 +1,5 @@
 import { createDevToolsHost, DEMO_CAPTURE_BUDGET, demoDiagnosticExperiment } from "../../shared/devtools-host.ts";
-import { readDevToolsFrames, nativeScopeSummary, prepareRendererProfile } from "../../../OEngine/src/devtools/index.ts";
+import { readDevToolsFrames, nativeScopeSummary, prepareRendererProfile } from "../../../engine/src/devtools/index.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import {
   createDefaultWebCookWorker,
@@ -18,10 +18,10 @@ import {
   type WebCookRuntimeAsset,
   type WebCookSceneCatalogSnapshot,
   type WebCookProductPublicationTiming
-} from "../../../OEngine/src/index.ts";
-import { materialTextureLeaves } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
-import { TransparencyMode } from "../../../OEngine/src/material/enums.ts";
-import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
+} from "../../../engine/src/index.ts";
+import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialTextures.ts";
+import { TransparencyMode } from "../../../engine/src/material/enums.ts";
+import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import {
   createElement,
   createIcons,
@@ -104,7 +104,7 @@ let renderer: Renderer | undefined;
 let devtoolsHost: ReturnType<typeof createDevToolsHost> | null = null;
 let asset: WebCookRuntimeAsset | undefined;
 let handles: { settled: () => Promise<unknown> } | undefined;
-const coldMaterialBatches = new Set<readonly import("../../../OEngine/src/material/StandardMaterial.ts").StandardMaterial[]>();
+const coldMaterialBatches = new Set<readonly import("../../../engine/src/material/StandardMaterial.ts").StandardMaterial[]>();
 let loading: Promise<{ settled: () => Promise<unknown> }> | undefined;
 let cooked: Awaited<ReturnType<typeof loadCookedScene>> | undefined;
 let controls: FirstPersonControls | undefined;

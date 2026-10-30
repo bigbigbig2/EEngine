@@ -8,8 +8,8 @@ owners:
   - visibility
 version: 1
 consumers:
-  - OEngine/src/render/pipeline/RendererCore.ts
-  - OEngine/src/render/surface/SurfacePresentPass.ts
+  - engine/src/render/pipeline/RendererCore.ts
+  - engine/src/render/surface/SurfacePresentPass.ts
 invariants:
   - current visibility work is produced and indirectly consumed on the GPU without a CPU count readback
   - unsupported frequency bands use full-rate shading on the same pipeline
@@ -25,7 +25,7 @@ verifies:
 ---
 # Surface / Work V1：Phase 2 实现边界
 
-本合同记录已退役的早期 Phase 2 结构，不再描述当前或目标 SurfaceWork V3。当前实现事实见 [Shading](../domains/shading.md)，目标和执行见 [SurfaceWork V3](../next-design/eengine-extreme-performance-rebuild-2026-10.md) 与[执行计划](../next-execution/eengine-extreme-performance-rebuild-execution-2026-10.md)。下文只供历史追溯，不代表正式 GPU 画质或性能验收；旧 evidence 不转授新合同。
+本合同记录已退役的早期 Phase 2 结构，不再描述当前或目标 SurfaceWork V3。当前实现事实见 [Shading](../domains/shading.md)，目标和执行见 [SurfaceWork V3](../design/eengine-extreme-performance-rebuild-2026-10.md) 与[执行计划](../implementation/eengine-extreme-performance-rebuild-execution-2026-10.md)。下文只供历史追溯，不代表正式 GPU 画质或性能验收；旧 evidence 不转授新合同。
 
 ## 所有权与提取
 
@@ -37,7 +37,7 @@ verifies:
 | 普通资产 heap、240-byte view、材质/纹理/几何 generation | `GpuAssetStore`、`GpuSparseShadingFrameAbi`、Scene/Texture owners | 历史 Sparse 命名不代表旧链；新 Surface 仍直接消费，字节布局不变 |
 | FrameGraph、Visibility、LightCluster、frame domain | 各自现有 owner | 保留合法消费者；不把整个 FrameProducts 当作新 Product Planner |
 
-来源函数与数学对照沿用 [R02/Surface 迁移映射](../porting/next-renderer.md)，本次不引入或冒称新的算法移植。
+来源函数与数学对照沿用 [R02/Surface 迁移映射](../porting/renderer.md)，本次不引入或冒称新的算法移植。
 
 ## 有限计划与绑定生命周期
 

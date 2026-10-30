@@ -12,7 +12,7 @@ export function bistroLocalModel(examplesRoot: string): Plugin {
     ],
     [
       "/assets/local-bistro/smoke.glb",
-      resolve(examplesRoot, "../validation/public/assets/oengine/glb-web-product-v1.glb")
+      resolve(examplesRoot, "../validation/public/assets/eengine/glb-web-product-v1.glb")
     ]
   ]);
   const sizeCache = new Map<string, number>();

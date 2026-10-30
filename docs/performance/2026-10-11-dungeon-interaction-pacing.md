@@ -3,15 +3,15 @@ id: performance/dungeon-interaction-pacing-2026-10-11
 state: current
 verifies:
   files:
-    - OEngine/src/camera/OrbitControls.ts
-    - OEngine/src/render/FrameCoordinator.ts
-    - OEngine/src/render/pipeline/RendererCore.ts
+    - engine/src/camera/OrbitControls.ts
+    - engine/src/render/FrameCoordinator.ts
+    - engine/src/render/pipeline/RendererCore.ts
     - examples/integrated/dungeon-warkarma-texture-compression/main.ts
     - examples/integrated/dungeon-warkarma-texture-compression/index.html
     - examples/integrated/dungeon-warkarma-texture-compression/frame-pacing.ts
     - examples/integrated/dungeon-warkarma-texture-compression/texture-quality.ts
-    - OEngine/tests/unit/orbit-controls.test.mjs
-    - OEngine/tests/contract/renderer-submission-count.test.mjs
+    - engine/tests/unit/orbit-controls.test.mjs
+    - engine/tests/contract/renderer-submission-count.test.mjs
     - examples/tests/dungeon-frame-pacing.test.mjs
 ---
 

@@ -7,22 +7,22 @@ import {
   parseOegPackSceneManifestV4,
   buildVirtualGeometrySceneSourceV1,
   type ProductSceneHandles
-} from "../../../OEngine/src/index.ts";
-import { Texture } from "../../../OEngine/src/texture/Texture.ts";
-import { ImageTextureSource } from "../../../OEngine/src/assets/ImageTextureSource.ts";
-import { imageTextureHash } from "../../../OEngine/src/assets/ImageTextureProduct.ts";
-import { cookedAssetPreparation } from "../../../OEngine/src/assets/codec/CookedAssetPreparation.ts";
-import { MATERIAL_TEXTURE_PROPERTIES } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
-import { TextureImage } from "../../../OEngine/src/texture/TextureImage.ts";
-import { parseGltfMaterial } from "../../../OEngine/src/loaders/gltf/gltfMaterials.ts";
-import { textureFromGltf } from "../../../OEngine/src/loaders/gltf/gltfTextures.ts";
+} from "../../../engine/src/index.ts";
+import { Texture } from "../../../engine/src/texture/Texture.ts";
+import { ImageTextureSource } from "../../../engine/src/assets/ImageTextureSource.ts";
+import { imageTextureHash } from "../../../engine/src/assets/ImageTextureProduct.ts";
+import { cookedAssetPreparation } from "../../../engine/src/assets/codec/CookedAssetPreparation.ts";
+import { MATERIAL_TEXTURE_PROPERTIES } from "../../../engine/src/assets/PcMaterialTextures.ts";
+import { TextureImage } from "../../../engine/src/texture/TextureImage.ts";
+import { parseGltfMaterial } from "../../../engine/src/loaders/gltf/gltfMaterials.ts";
+import { textureFromGltf } from "../../../engine/src/loaders/gltf/gltfTextures.ts";
 import { validationImageKernels } from "../../harness/image-kernels.ts";
-import { materialTextureLeaves } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
-import { decodeFloat16 } from "../../../OEngine/src/core/Float16.ts";
-import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
-import type { TextureResidencyEvidence } from "../../../OEngine/src/gpu/TextureResidency.ts";
-import { GPU_MATERIAL_VISIBILITY_SAMPLER as S } from "../../../OEngine/src/gpu/GpuMaterialVisibilityAbi.ts";
-import type { SurfaceV4, NativeSurfaceFrame } from "../../../OEngine/src/render/surface/SurfaceV4.ts";
+import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialTextures.ts";
+import { decodeFloat16 } from "../../../engine/src/core/Float16.ts";
+import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
+import type { TextureResidencyEvidence } from "../../../engine/src/gpu/TextureResidency.ts";
+import { GPU_MATERIAL_VISIBILITY_SAMPLER as S } from "../../../engine/src/gpu/GpuMaterialVisibilityAbi.ts";
+import type { NativeSurface, NativeSurfaceFrame } from "../../../engine/src/render/surface/NativeSurface.ts";
 import { createValidationController, attachGpuErrorCollection } from "../../harness/browser.ts";
 
 const frozen = {
@@ -149,7 +149,7 @@ let inspection = false;
 let capture: GPUBuffer | undefined;
 let winners: GPUBuffer | undefined;
 function observeSurface() {
-  const surface = Reflect.get(renderer!, "_surface") as SurfaceV4;
+  const surface = Reflect.get(renderer!, "_surface") as NativeSurface;
   const prepare = surface.prepareFrameNow.bind(surface);
   surface.prepareFrameNow = (frame, bins) => {
     prepared = frame;
@@ -257,7 +257,7 @@ async function load() {
   const response = await fetch(new URL("scene.materials.json", base));
   check(response.ok, "Final Dungeon image scene is not mounted");
   const manifest = await response.json();
-  check(manifest.schema === "oengine-image-scene-materials-v2" &&
+  check(manifest.schema === "eengine-image-scene-materials-v2" &&
     manifest.source.sha256 === frozen.sha256 && manifest.source.cookedImages === frozen.images &&
     manifest.source.primitives === frozen.primitives && manifest.source.triangles === frozen.triangles,
     "Complete frozen authored scene missing");

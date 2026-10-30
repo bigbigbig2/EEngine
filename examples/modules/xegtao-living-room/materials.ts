@@ -1,8 +1,8 @@
-import type { AppearanceNode } from "../../../OEngine/src/material/AppearanceGraph.ts";
-import { AppearanceMaterialDefinition } from "../../../OEngine/src/material/AppearanceMaterialDefinition.ts";
-import { compileCanonicalMaterial } from "../../../OEngine/src/material/CanonicalMaterial.ts";
-import { lowerStandardAppearanceGraph } from "../../../OEngine/src/material/StandardAppearanceGraph.ts";
-import type { StandardMaterial } from "../../../OEngine/src/material/StandardMaterial.ts";
+import type { AppearanceNode } from "../../../engine/src/material/AppearanceGraph.ts";
+import { AppearanceMaterialDefinition } from "../../../engine/src/material/AppearanceMaterialDefinition.ts";
+import { compileCanonicalMaterial } from "../../../engine/src/material/CanonicalMaterial.ts";
+import { lowerStandardAppearanceGraph } from "../../../engine/src/material/StandardAppearanceGraph.ts";
+import type { StandardMaterial } from "../../../engine/src/material/StandardMaterial.ts";
 
 const CLAY_INPUT = "aoLabClay";
 

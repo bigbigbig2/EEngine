@@ -8,7 +8,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const schema = JSON.parse(await readFile(resolve(root, "cases/artifact-schema.json"), "utf8"));
 
 test("artifact schema freezes freshness, provenance, page, artifact, and gate ownership", () => {
-  assert.equal(schema.$id, "oengine-validation-artifact-v3");
+  assert.equal(schema.$id, "eengine-validation-artifact-v3");
   assert.deepEqual(schema.properties.status.enum, ["passed", "failed", "unsupported"]);
   for (const field of [
     "runId",

@@ -48,7 +48,7 @@
   <pre id="metrics">正在准备 GPU…</pre>
   <script type="module">
     const { createScgiLab, scgiLabData } = await import(
-      "/OEngine/tests/oracle/scgi-gather-gpu.mjs?gpuOracleShim=1"
+      "/engine/tests/oracle/scgi-gather-gpu.mjs?gpuOracleShim=1"
     );
     const lab = await createScgiLab(document.querySelector("canvas").getContext("webgpu"), 320, 240, true);
     window.__SCGI_LAB__ = lab;

@@ -52,11 +52,11 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 /**
  * Default scan targets.
  *
- * `OEngine/src` is the production engine. Test files are included because the
+ * `engine/src` is the production engine. Test files are included because the
  * same rules exist for the same readability reasons, but they are far less
  * performance-critical — treat findings there as advisory in review.
  */
-const DEFAULT_TARGETS = Object.freeze(["OEngine/src"]);
+const DEFAULT_TARGETS = Object.freeze(["engine/src"]);
 
 const SKIP_DIRECTORIES = new Set([
   "node_modules",

@@ -1,8 +1,8 @@
 ---
-id: next-execution/surface-work-v3-optimization-v1-phase7-validation-2026-10
+id: implementation/surface-work-v3-optimization-v1-phase7-validation-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 优化 Phase 7 验证记录
 
@@ -24,7 +24,7 @@ verifies:
 
 | 检查 | 结果 | 实际范围与限制 |
 |---|---|---|
-| OEngine typecheck、build:test、build | 通过 | 最后修改后重新执行；日志 `engine-typecheck.log`、`test-build.log`、`engine-build.log` |
+| EEngine typecheck、build:test、build | 通过 | 最后修改后重新执行；日志 `engine-typecheck.log`、`test-build.log`、`engine-build.log` |
 | Surface/geometry/texture/ABI/timing targeted tests | 50/50 通过 | `targeted-tests.log`；CPU/合同检查不能证明生产 GPU 消费 |
 | Showcase 独立 typecheck | 通过 | `.local/phase7-showcase-tsconfig.json`；`showcase-typecheck.log` |
 | Showcase benchmark metrics tests | 4/4 通过 | `node --test examples/tests/showcase-benchmark.test.mjs`；含缺失测量与条件漂移拒绝比较 |

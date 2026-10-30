@@ -4,7 +4,7 @@ import {
   Mesh,
   Scene,
   StandardMaterial
-} from "../../../OEngine/src/index.ts";
+} from "../../../engine/src/index.ts";
 
 const GROUND_SIZE = 10;
 const GROUND_HEIGHT = 0.18;

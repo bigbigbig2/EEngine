@@ -2,7 +2,7 @@
 id: contracts/readme
 state: current
 verifies:
-  - OEngine/src
+  - engine/src
   - validation
 ---
 # Contracts
@@ -18,4 +18,4 @@ Contracts describe interfaces shared by real producers and consumers. Rationale 
 - [Render Product / GPU Work / History V1](./render-product-work-history-v1.md)：旧合同，供追溯。
 - [Render Product / GPU Work / History V2](./render-product-work-history-v2.md)：旧候选目标，已由当前设计母稿替代。
 
-Surface 的目标与退出要求以[V4 Native Shading 架构](../next-design/eengine-v4-native-shading-2026-10.md)和[执行计划](../next-execution/eengine-v4-native-shading-execution-2026-10.md)为准。最终 ABI 随生产 producer/consumer 稳定后收口。
+Surface 的目标与退出要求以[V4 Native Shading 架构](../architecture/native-shading.md)和[执行计划](../implementation/eengine-v4-native-shading-execution-2026-10.md)为准。最终 ABI 随生产 producer/consumer 稳定后收口。

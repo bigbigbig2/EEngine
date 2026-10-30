@@ -29,7 +29,7 @@ Status: accepted
 
 纹理 streaming 不与 geometry page heap 强行共用状态机；共同点仅限统一 scene publication、generation、安全退休和全局预算协调。跨 CPU/GPU 的精确 mip/tier 合同必须在实现前进入独立 spec。
 
-本 ADR 不把 Nyx 的 geometry 算法来源扩展为纹理算法来源。纹理 codec、mip/tier 和 binding 只沿 OEngine 现有 TextureAssetPackage/TextureResidency 合同演进；不得以“Nyx 移植”名义自创未经登记的 Virtual Texturing 算法。
+本 ADR 不把 Nyx 的 geometry 算法来源扩展为纹理算法来源。纹理 codec、mip/tier 和 binding 只沿 EEngine 现有 TextureAssetPackage/TextureResidency 合同演进；不得以“Nyx 移植”名义自创未经登记的 Virtual Texturing 算法。
 
 ## Verification
 
