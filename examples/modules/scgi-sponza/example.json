@@ -1,6 +1,0 @@
-{
-  "id": "scgi-sponza",
-  "title": "SCGI / Sponza",
-  "description": "固定 revision 的 Sponza 离线 cooked 真实资产，用于 Surface Cache GI 的遮挡、材质和容量诊断。",
-  "tags": ["module", "gi", "scgi", "sponza", "cooked", "webgpu"]
-}
