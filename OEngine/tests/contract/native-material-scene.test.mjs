@@ -14,6 +14,7 @@ import { encodeGpuTextureRef } from "../../.test-dist/gpu/GpuTextureRefAbi.js";
 import { ChangeSignal, Signal } from "../../.test-dist/core/Signal.js";
 import { Color } from "../../.test-dist/core/Color.js";
 import { LinearModifier } from "../../.test-dist/material/LinearModifier.js";
+import { fixtureImageSource } from "../oracle/texture-fixture.mjs";
 
 globalThis.GPUShaderStage = { COMPUTE: 4, FRAGMENT: 2, VERTEX: 1 };
 globalThis.GPUBufferUsage = { STORAGE: 128, UNIFORM: 64, COPY_DST: 8, COPY_SRC: 4 };
@@ -424,17 +425,28 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
   f.registry.destroy();
 });
 
-test("binding reuse observes route values, physical bank identity, generation and live mip publication", () => {
+test("binding reuse observes route values, physical bank identity, generation and live mip publication", async (t) => {
   const f = fixture();
-  const texture = new Texture();
-  const g = new AppearanceGraphBuilder();
-  const uv = g.input("uv0", 2, "surface", undefined, "uv0");
-  g.output(
-    "baseColor",
-    g.swizzle(g.texture(snapshotAppearanceTexture(texture, "linear-rgb"), uv), [0, 1, 2])
-  );
-  g.output("alpha", g.swizzle(g.texture(snapshotAppearanceTexture(texture, "linear-rgb"), uv), [3]));
-  const graph = compileAppearanceGraph(g.build());
+  t.after(() => f.registry.destroy());
+  const image = async (size) => {
+    const inputs = [];
+    for (let mip = size; mip >= 1; mip /= 2) {
+      inputs.push({ width: mip, height: mip, rgba: new Uint8Array(mip * mip * 4).fill(255) });
+    }
+    const cold = await fixtureImageSource("color-rgba", inputs);
+    t.after(() => { cold.source.close(); cold.preparation.dispose(); });
+    return Texture.fromImageSource(cold.source);
+  };
+  const compile = (texture) => {
+    const g = new AppearanceGraphBuilder();
+    const uv = g.input("uv0", 2, "surface", undefined, "uv0");
+    const sample = g.texture(snapshotAppearanceTexture(texture, "linear-rgb"), uv);
+    g.output("baseColor", g.swizzle(sample, [0, 1, 2]));
+    g.output("alpha", g.swizzle(sample, [3]));
+    return compileAppearanceGraph(g.build());
+  };
+  const texture = await image(16);
+  const graph = compile(texture);
   const refs = new Map([[texture, encodeGpuTextureRef(0, 1)]]);
   const publication = { slot: 2, generation: 1, revision: 1, currentRevision: 1, currentMinimumMip: 0 };
   const set = { id: 0, generation: 1, textureBanks: [{}], bankDescriptors: [{ segment: 1 }] };
@@ -472,13 +484,19 @@ test("binding reuse observes route values, physical bank identity, generation an
   scene.mipRanges.set(texture, [1, 4]);
   const mip = obtain();
   assert.equal(obtain(), mip);
-  Object.defineProperty(texture, "texture_product", {
-    value: { metadata: { storageWidth: 64, storageHeight: 64, planes: [{ mips: Array(7).fill({}) }] } }
-  });
+  // Image sources are immutable. Resource edits publish a new texture/graph,
+  // not a mutation of metadata on an already compiled source.
+  const replacement = await image(32);
+  source.graph = compile(replacement);
+  source.textureRefs = new Map([[replacement, refs.get(texture)]]);
+  scene.mipRanges.set(replacement, [1, 4]);
+  scene.texturePublications.set(replacement, publication);
   const mipAsset = obtain();
+  assert.equal(mipAsset.program.key, mip.program.key);
   assert.notDeepEqual(mipAsset.program.constants, mip.program.constants);
+  assert.deepEqual(mipAsset.program.constants.slice(-2), [32, 32]);
+  assert.deepEqual(mip.program.constants.slice(-2), [16, 16]);
   assert.equal(obtain(), mipAsset);
-  f.registry.destroy();
 });
 
 test("authored numeric edits publish changes, detach replaced values and preserve JSON", () => {

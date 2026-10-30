@@ -10,11 +10,12 @@ import { Texture } from "../../.test-dist/texture/Texture.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
 
-function program(factor, binding) {
+function program(factor, binding, literal = false) {
   const g = new AppearanceGraphBuilder();
   const uv = g.input("uv", 2, "surface", undefined, "uv0");
   const sample = g.texture(binding, uv);
-  g.output("value", g.operation("multiply", g.swizzle(sample, [1, 2]), g.constant(factor)));
+  const multiplier = literal ? g.constant(factor) : g.parameter("factor", factor);
+  g.output("value", g.operation("multiply", g.swizzle(sample, [1, 2]), multiplier));
   g.output("alpha", g.swizzle(sample, [3]));
   return lowerNativeMaterial(compileAppearanceGraph(g.build()));
 }
@@ -35,10 +36,24 @@ test("the same optimized profile reuses shader topology across instance factor/t
   const q = program(0.7, snapshotAppearanceTexture(new Texture(), "linear-rgb", [0.2, 0.3]));
   assert.equal(p.key, q.key);
   assert.notDeepEqual(p.constants, q.constants);
+  assert.deepEqual(p.parameterSlots, q.parameterSlots);
+  assert.equal(p.constants[p.parameterSlots.factor[0].slot], Math.fround(0.4));
+  assert.equal(q.constants[q.parameterSlots.factor[0].slot], Math.fround(0.7));
   assert.notEqual(
     p.key,
     program(0.4, snapshotAppearanceTexture(new Texture(), "srgb-rgb")).key,
   );
+});
+
+test("immutable graph literals specialize native code instead of becoming instance parameters", () => {
+  const binding = snapshotAppearanceTexture(new Texture(), "linear-rgb");
+  const p = program(0.4, binding, true);
+  const q = program(0.7, binding, true);
+  assert.notEqual(p.key, q.key);
+  assert.notEqual(p.source, q.source);
+  assert.deepEqual(p.parameterSlots, {});
+  assert.ok(p.constants.includes(Math.fround(0.4)));
+  assert.ok(q.constants.includes(Math.fround(0.7)));
 });
 
 test("zero demanded outputs produce a legal non-dispatched WGSL shape", () => {

@@ -70,8 +70,22 @@ function fixture(sampled = 19) {
       },
     },
   };
+  const prepared = new Set();
   const transcoder = {
-    record() { return "recorded"; }, recordExact() {}, evidence() { return {}; }
+    async prepare(planes) {
+      assert.ok(planes.length > 0);
+      for (const plane of planes) prepared.add(plane);
+    },
+    record(_command, lease, destinations) {
+      assert.ok(prepared.has(lease.directory.planes[lease.item.plane]), "pipeline preparation precedes recording");
+      assert.ok(destinations.length > 0);
+      return "recorded";
+    },
+    recordExact(_command, lease, destination) {
+      assert.ok(prepared.has(lease.directory.planes[lease.item.plane]), "exact coverage pipeline is prepared too");
+      assert.equal(destination.texture.format, "r8unorm");
+    },
+    evidence() { return {}; }
   };
   graphics.prepareImageTranscoder = async () => transcoder;
   return {
@@ -139,7 +153,9 @@ async function material(seed = 1) {
   const cold = await fixtureImageSource("color-rgba", inputs, {exactAlpha: true});
   // Structural GPU-owner checks inject already admitted exact-sized inputs.
   // Real assigned-Worker provenance is covered by image-texture-preparation.
-  cold.source.read = async (ids) => ids.map((id) => ({item: cold.source.directory.items[id], close() {}}));
+  cold.source.read = async (ids) => ids.map((id) => ({
+    directory: cold.source.directory, item: cold.source.directory.items[id], close() {}
+  }));
   const material = new StandardMaterial();
   material.texture_albedo = Texture.fromImageSource(cold.source);
   return {material, cold};
