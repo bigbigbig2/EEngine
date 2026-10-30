@@ -407,9 +407,34 @@ dd {
   flex-wrap: wrap;
   margin: 10px 0;
 }
-.note {
-  margin: 10px 0 0;
+.ao-advanced,
+.sssr-group {
+  border-top: 1px solid #d3dae180;
+  margin-top: 12px;
+  padding-top: 8px;
+}
+.ao-advanced > summary,
+.sssr-group > summary {
+  padding: 6px 0;
+  font-size: 12px;
+}
+.ao-actions [aria-pressed="true"],
+.sssr-actions [aria-pressed="true"] {
+  border-color: #27977a;
+  color: #19795f;
+  background: #27977a14;
+}
+.sssr-view-control select {
+  width: 100%;
+}
+#ssr-runtime,
+#ssr-debug-note,
+#ssr-signal-state {
+  overflow-wrap: anywhere;
+}
+#ssr-parameters .note {
+  margin: 8px 0;
   font-size: 11px;
-  line-height: 1.45;
-  color: #737b84;
+  line-height: 1.55;
+  color: #58616b;
 }

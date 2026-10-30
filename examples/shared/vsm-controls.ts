@@ -1,10 +1,10 @@
 import {
   VSM_DEFAULT_SETTINGS,
-  type Renderer,
   type VsmSettings,
   type VsmFilterMode,
   type VsmDebugView
-} from "../../../OEngine/src/index.ts";
+} from "../../OEngine/src/render/vsm/VsmSettings.ts";
+import type { Renderer } from "../../OEngine/src/index.ts";
 
 const controls = [
   ["vsm-radius", "filterRadiusTexels"],
@@ -14,14 +14,16 @@ const controls = [
   ["vsm-transition", "clipTransitionRatio"]
 ] as const;
 
-export const DUNGEON_VSM_PRESET = Object.freeze({
-  clipExtentScale: 3.5,
-  clipTransitionRatio: 0.16,
+export const VSM_DEMO_PRESET = Object.freeze({
+  filterMode: "stable-pcf",
+  debugView: "none",
+  clipExtentScale: 0.25,
+  clipTransitionRatio: 0.11,
   filterRadiusTexels: 1.5,
-  depthBiasTexels: 1,
-  angularBiasTexels: 1,
-  dirtyPageBudget: 128,
-});
+  depthBiasTexels: 8,
+  angularBiasTexels: 0.45,
+  dirtyPageBudget: 1287,
+} satisfies Partial<VsmSettings>);
 
 export function setupVsmControls(getRenderer: () => Renderer | undefined, onChange: () => void) {
   const input = (id: string) => document.getElementById(id) as HTMLInputElement;
@@ -44,7 +46,7 @@ export function setupVsmControls(getRenderer: () => Renderer | undefined, onChan
   }
   function sync() {
     const renderer = getRenderer();
-    const settings = renderer?.vsmSettings ?? VSM_DEFAULT_SETTINGS;
+    const settings = renderer?.vsmSettings ?? { ...VSM_DEFAULT_SETTINGS, ...VSM_DEMO_PRESET };
     for (const [id, key] of controls) {
       input(id).value = String(settings[key]);
       label(id);
@@ -94,7 +96,7 @@ export function setupVsmControls(getRenderer: () => Renderer | undefined, onChan
     onChange();
   });
   document.getElementById("vsm-reset")!.addEventListener("click", () => {
-    getRenderer()?.setVsmSettings({ ...VSM_DEFAULT_SETTINGS, ...DUNGEON_VSM_PRESET });
+    getRenderer()?.setVsmSettings({ ...VSM_DEFAULT_SETTINGS, ...VSM_DEMO_PRESET });
     onChange();
     sync();
   });

@@ -68,7 +68,7 @@
         </div>
         <div class="quick-stats">
           <div><span>Submitted FPS</span><strong id="quick-fps">--</strong></div>
-          <div><span>Render CPU P50</span><strong id="quick-cpu">--</strong></div>
+          <div title="Synchronous render() call only; excludes async resumes and preparation callbacks"><span>Render call P50</span><strong id="quick-cpu">--</strong></div>
           <div><span>GPU span P50</span><strong id="quick-gpu">--</strong></div>
         </div>
         <div class="diagnostic-controls">
@@ -82,20 +82,14 @@
                   <option value="meshlet-id">Meshlet ID</option>
                   <option value="material-id">Material ID</option>
                   <option value="depth">Reverse-Z depth</option>
+                  <option value="ambient-occlusion">XeGTAO · 单帧空间降噪（无时域）</option>
+                  <option value="ambient-occlusion-temporal">XeGTAO · 经 FSR3 时域重建</option>
                   <option value="velocity">Temporal motion (UV)</option>
                   <option value="history-validity">Temporal validity / hard replacement</option>
                   <option value="reactive">Soft reactive</option>
                   <option value="linear-hdr">Pre-exposed HDR</option>
-                  <optgroup label="Ambient Occlusion">
-                    <option value="ambient-occlusion">Screen AO (Visibility)</option>
-                  </optgroup>
-                  <optgroup label="Screen Space Reflections">
-                    <option value="screen-space-reflection-hit-miss">SSR: Hit / miss confidence</option>
-                    <option value="screen-space-reflection-resolve">SSR: Prefilter radiance</option>
-                    <option value="screen-space-reflection-temporal">SSR: Final temporal radiance</option>
-                    <option value="screen-space-reflection-history-confidence">SSR: History acceptance</option>
-                  </optgroup>
                   <option disabled>BaseColor / Normal / ORM: NOT WIRED</option>
+                  <option disabled>GI: NOT WIRED</option>
                 </select></label
               >
             </div>
@@ -105,97 +99,111 @@
               ><span>VSM <small>Directional shadows</small></span
               ><input id="vsm" class="switch" type="checkbox" role="switch" aria-controls="vsm-parameters" checked
             /></label>
-            <div id="vsm-parameters" class="effect-parameters" hidden>
+            <div id="vsm-parameters" class="effect-parameters">
               <label class="control">Debug view<select id="vsm-debug-view">
                 <option value="none">Final shaded</option>
                 <option value="visibility">Shadow visibility</option>
                 <option value="clip-level">Clip levels</option>
                 <option value="page-state">Page state</option>
               </select></label>
-              <p class="note" id="vsm-debug-note">Shadow visibility：白=受光，黑=遮挡，紫=无有效页。调试视图不用于画质或性能测量。</p>
+              <p class="note" id="vsm-debug-note">正常画面。参数在松开滑块后应用；调试视图关闭时不执行额外采样。</p>
               <label class="control">Shadow filter<select id="vsm-filter"><option value="stable-pcf">Stable PCF (Castano 13)</option><option value="soft-pcss">Soft PCSS (Jimenez 14)</option><option value="point">Hard shadow: 1 sample</option></select></label>
-              <label class="control">Filter radius (texels)<output id="vsm-radius-value">1.50</output><input id="vsm-radius" type="range" min="0" max="3" step="0.05" value="1.5" /></label>
+              <label class="control">Filter radius (texels)<output id="vsm-radius-value">Castano 9-tap</output><input id="vsm-radius" type="range" disabled min="0" max="3" step="0.05" value="1.5" /></label>
               <p class="note">圆盘模式使用 4 点滤波，半径控制柔化范围。稳定 2×2 适合减少噪点，单点模式保留硬阴影。</p>
-              <label class="control">Depth bias (texels)<output id="vsm-depth-bias-value">1.00</output><input id="vsm-depth-bias" type="range" min="0" max="8" step="0.05" value="1" /></label>
-              <label class="control">Angular depth bias (texels)<output id="vsm-angular-bias-value">1.00</output><input id="vsm-angular-bias" type="range" min="0" max="8" step="0.05" value="1" /></label>
+              <label class="control">Depth bias (texels)<output id="vsm-depth-bias-value">8.00</output><input id="vsm-depth-bias" type="range" min="0" max="8" step="0.05" value="8" /></label>
+              <label class="control">Angular depth bias (texels)<output id="vsm-angular-bias-value">0.45</output><input id="vsm-angular-bias" type="range" min="0" max="8" step="0.05" value="0.45" /></label>
               <p class="note">Depth bias 为基础偏移，Angular bias 随表面朝向增加。过大的值会让阴影脱离物体。</p>
-              <label class="control">Coverage scale<output id="vsm-coverage-value">1.00 ×</output><input id="vsm-coverage" type="range" min="0.25" max="4" step="0.05" value="1" /></label>
+              <label class="control">Coverage scale<output id="vsm-coverage-value">0.25 ×</output><input id="vsm-coverage" type="range" min="0.25" max="4" step="0.05" value="0.25" /></label>
               <p class="note">缩小覆盖提高近处精度；扩大覆盖降低精度。松开滑块后应用，覆盖改变会重建页面。</p>
+              <label class="control">Level transition<output id="vsm-transition-value">0.11 ×</output><input id="vsm-transition" type="range" min="0" max="0.35" step="0.01" value="0.11" /></label>
+              <p class="note">在当前层级外缘与已有 coarse page 混合，减少层级硬切换；范围越大越平滑，但边缘额外采样越多。</p>
+              <label class="control">Dirty page budget<output id="vsm-dirty-budget-value">1287</output><input id="vsm-dirty-budget" type="range" min="1" max="2048" step="1" value="1287" /></label>
+              <p class="note">每帧最多选择多少完整 dirty shadow 页进行重建；过小会积压并进入 limited，过大会增加单帧 GPU 重建。Atlas/clip/page 容量由设备协商，不能在这里改。</p>
               <div class="vsm-actions"><button id="vsm-rebuild" class="text-button">Rebuild pages</button><button id="vsm-reset" class="text-button">Reset VSM</button></div>
               <dl id="vsm-state"></dl>
             </div>
           </section>
           <section class="effect section">
-            <label class="effect-heading" for="gtao"
-              ><span>GTAO <small>Ambient occlusion</small></span
-              ><input id="gtao" class="switch" type="checkbox" role="switch" aria-controls="gtao-parameters"
+            <label class="effect-heading" for="xegtao"
+              ><span>XeGTAO <small>Directional ambient occlusion</small></span
+              ><input id="xegtao" class="switch" type="checkbox" role="switch" aria-controls="xegtao-parameters" checked
             /></label>
-            <div id="gtao-parameters" class="effect-parameters" hidden>
-              <label class="control">Debug view<select id="ao-debug-view">
-                <option value="none">Final shaded</option>
-                <option value="ambient-occlusion">Screen AO (Visibility)</option>
-              </select></label>
-              <p class="note" id="ao-debug-note">最终着色画面。环境光遮蔽直接调制环境漫反射（Diffuse IBL）。</p>
-              <label class="control">Strength<output id="ao-strength-value">1.00</output><input id="ao-strength" type="range" min="0" max="1" step="0.05" value="1" /></label>
-              <p class="note">线性混合强度。0 为无遮挡，1 为全额环境遮蔽贡献。</p>
-              <label class="control">Radius (world)<output id="ao-radius-value">1.0 m</output><input id="ao-radius" type="range" min="0.1" max="5" step="0.1" value="1" /></label>
-              <p class="note">世界空间遮蔽采样半径。半径过大可能模糊局部细节，过小则仅在极紧密接缝可见。</p>
-              <label class="control">Final power<output id="ao-power-value">2.2</output><input id="ao-power" type="range" min="0.5" max="4" step="0.1" value="2.2" /></label>
-              <p class="note">遮蔽曲线对比度指数。值越高边缘阴影过渡越硬朗深邃。</p>
-              <label class="control">Quality<select id="ao-quality">
-                <option value="high">High (Full quality XeGTAO)</option>
-                <option value="medium">Medium (Balanced performance)</option>
-              </select></label>
-              <label class="control">Denoise passes<select id="ao-denoise">
-                <option value="0">0 passes (Raw samples)</option>
-                <option value="1" selected>1 pass (Standard bilateral)</option>
-                <option value="2">2 passes (Smooth)</option>
-                <option value="3">3 passes (Extra smooth)</option>
-              </select></label>
-              <p class="note">空间双边滤波迭代次数。0 适合观察原始光线走向，1 为推荐平衡档。</p>
-              <div class="ao-actions"><button id="ao-reset" class="text-button">Reset GTAO</button></div>
+            <div id="xegtao-parameters" class="effect-parameters">
+              <label class="control">Quality<select id="ao-quality"><option value="medium">Medium · 8 taps</option><option value="high">High · 18 taps</option><option value="ultra" selected>Ultra · 54 taps</option></select></label>
+              <p class="note">Medium：2×2×双侧；High：3×3×双侧；Ultra：9×3×双侧。</p>
+              <label class="control">Radius (m)<input id="ao-radius" type="number" min="0.01" max="1000000" step="any" value="1" required /></label>
+              <label class="control">Metres / world unit<input id="ao-world-scale" type="number" min="0.000001" max="1000000" step="any" value="1" required /></label>
+              <label class="control">Strength<input id="ao-strength" type="number" min="0" max="1" step="0.05" value="1" required /></label>
+              <label class="control">Final power<input id="ao-power" type="number" min="0.5" max="5" step="0.1" value="2.2" required /></label>
+              <label class="control">Denoise passes<select id="ao-denoise"><option value="0">0 (final restore only)</option><option value="1">1 (Sharp)</option><option value="2">2 (Medium)</option><option value="3" selected>3 (Soft)</option></select></label>
+              <p class="note">Strength 在中性可见度与 AO 之间混合；Final power 调整遮蔽曲线。0 次降噪仍保留最终可见度恢复，不是 raw AO。</p>
+              <details class="ao-advanced">
+                <summary>Advanced · XeGTAO kernel tuning</summary>
+                <label class="control">Radius multiplier<input id="ao-radius-multiplier" type="number" min="0.3" max="3" step="any" value="1.457" required /></label>
+                <label class="control">Falloff range<input id="ao-falloff" type="number" min="0.001" max="1" step="any" value="0.615" required /></label>
+                <label class="control">Sample distribution<input id="ao-distribution" type="number" min="1" max="3" step="0.05" value="2" required /></label>
+                <label class="control">Thin occluder compensation<input id="ao-thin-occluder" type="number" min="0" max="0.7" step="0.01" value="0" required /></label>
+                <label class="control">Depth mip offset<input id="ao-mip-offset" type="number" min="2" max="6" step="0.05" value="3.3" required /></label>
+                <p class="note">半径倍率与物理半径共同决定采样范围；Falloff 控制范围内衰减，Sample distribution 控制采样距离分布，Thin occluder compensation 补偿薄遮挡，Depth mip offset 调整深度 mip 选择。默认值沿用移植 profile。</p>
+              </details>
+              <div class="ao-actions" role="group" aria-label="XeGTAO debug views">
+                <button class="text-button" id="ao-view-final" type="button">Final shaded</button>
+                <button class="text-button" id="ao-view-spatial" type="button">AO · Spatial</button>
+                <button class="text-button" id="ao-view-temporal" type="button">AO · FSR3</button>
+                <button class="text-button" id="ao-reset" type="button">Reset XeGTAO</button>
+              </div>
+              <p class="note" id="ao-runtime" aria-live="polite"></p>
+              <p class="note">AO 视图：白=可见，黑=遮蔽，仅显示屏幕 AO。最终材质使用 min(screen AO, material AO)：bent normal 引导环境漫反射及 Base / Coat GTSO，也对每个直接光计算方向性 micro-shadow，与几何 visibility 取 min，不乘整张最终颜色。micro-shadow 不替代几何投影；关闭 XeGTAO 仍保留材质 AO。SCGI 已积分遮挡的输运不重复乘屏幕 AO。本示例 VSM 默认开启。</p>
             </div>
+            <p id="ao-state">XeGTAO enabled · Ultra · radius 1 m.</p>
           </section>
-          <section class="effect section">
-            <label class="effect-heading" for="sssr"
-              ><span>SSSR <small>Screen space reflections</small></span
-              ><input id="sssr" class="switch" type="checkbox" role="switch" aria-controls="sssr-parameters"
+          <section class="effect section" aria-label="SSSR reflection controls">
+            <label class="effect-heading" for="ssr"
+              ><span>SSSR <small>Screen-space reflections · Kitchen preset</small></span><input
+                id="ssr"
+                class="switch"
+                type="checkbox"
+                role="switch"
+                aria-controls="ssr-parameters"
+                checked
             /></label>
-            <div id="sssr-parameters" class="effect-parameters" hidden>
-              <label class="control">Debug view<select id="sssr-debug-view">
-                <option value="none">Final shaded</option>
-                <option value="screen-space-reflection-hit-miss">Hit / miss confidence</option>
-                <option value="screen-space-reflection-resolve">Resolve (Prefilter radiance)</option>
-                <option value="screen-space-reflection-temporal">Temporal (Denoised radiance)</option>
-                <option value="screen-space-reflection-history-confidence">History acceptance</option>
-              </select></label>
-              <p class="note" id="sssr-debug-note">最终着色。SSR 反射光经降噪后按真实辐射度加权，并扣除原生被替换的 IBL 贡献。</p>
-
-              <label class="control">Debug lobe<select id="sssr-debug-lobe">
-                <option value="0">Base specular</option>
-                <option value="1">Clearcoat</option>
-              </select></label>
-              <p class="note">调试视图所观测的材质反射层（底面金属/介质 vs 清漆透明层）。</p>
-
-              <label class="control">Strength<output id="sssr-strength-value">1.00</output><input id="sssr-strength" type="range" min="0" max="1" step="0.05" value="1" /></label>
-              <p class="note">反射能量叠加比例。0 为完全关闭贡献，1 为基于物理守恒全额替换所选镜面 IBL 基线。</p>
-
-              <label class="control">Quality<select id="sssr-quality">
-                <option value="balanced" selected>Balanced (1/4 spp + variance)</option>
-                <option value="high">High (1 spp full-rate)</option>
-              </select></label>
-              <p class="note">光线发射密度。Balanced 采用 8×8 Quad 稀疏发射与方差提升，High 采用全速率发射。</p>
-
-              <label class="control">Max roughness<output id="sssr-roughness-value">0.45</output><input id="sssr-roughness" type="range" min="0.05" max="1" step="0.01" value="0.45" /></label>
-              <p class="note">超出此感知粗糙度的表面不发射屏幕光线，平滑保全环境贴图反射。</p>
-
-              <label class="control">Hit thickness<output id="sssr-thickness-value">0.015 m</output><input id="sssr-thickness" type="range" min="0.005" max="0.2" step="0.005" value="0.015" /></label>
-              <p class="note">判定有效命中的深度厚度容差（米）。太薄易穿透，太厚易在物体后方产生拉伸走样。</p>
-
-              <label class="control">Temporal stability<output id="sssr-stability-value">0.70</output><input id="sssr-stability" type="range" min="0" max="1" step="0.05" value="0.7" /></label>
-              <p class="note">时域 AABB 历史滤波裁剪系数。提高稳定性可快速消除噪点，剧烈移动时需平衡残影。</p>
-
-              <div class="sssr-actions"><button id="sssr-reset" class="text-button">Reset SSSR</button></div>
+            <div id="ssr-parameters" class="effect-parameters">
+              <p class="note" id="ssr-runtime" aria-live="polite">SSSR on · balanced · Kitchen preset</p>
+              <label class="control">Quality<select id="ssr-quality"><option value="balanced">Balanced</option><option value="high">High</option></select></label>
+              <label class="control">Max perceptual roughness<input id="ssr-roughness" type="number" min="0.001" max="1" step="any" value="0.6" required /></label>
+              <label class="control">Strength<input id="ssr-strength" type="number" min="0" max="1" step="0.05" value="1" required /></label>
+              <p class="note">参数与 sssr-kitchen 共用预设。此处粗糙度上限只决定追踪范围，不修改材质；Bistro 保留原始材质与法线贴图，不应用演示材质覆盖。Strength 只混合最终反射修正。</p>
+              <details class="sssr-group">
+                <summary>Tracing · 追踪与方差采样</summary>
+                <label class="control">Variance threshold<input id="ssr-variance" type="number" min="0" max="1" step="any" value="0.0016" required /></label>
+                <p class="note">阈值越低越容易根据上一帧方差增发射线；0 表示方差大于 0 即可触发该条件，仍受材质资格与采样策略限制。</p>
+                <label class="control">Hit thickness (m)<input id="ssr-thickness" type="number" min="0.000001" step="any" value="0.02" required /></label>
+                <label class="control">Metres / world unit<input id="ssr-world-scale" type="number" min="0.000001" step="any" value="1" required /></label>
+                <dl><dt>Effective thickness</dt><dd id="ssr-world-thickness">0.02 world units</dd></dl>
+                <p class="note">厚度过小容易漏命中，过大可能漏光或错误命中。屏外、被遮挡或未提供的表面仍依靠环境回退。</p>
+              </details>
+              <details class="sssr-group">
+                <summary>Temporal · 反射历史</summary>
+                <label class="control">Temporal stability<input id="ssr-stability" type="number" min="0" max="1" step="0.05" value="0.7" required /></label>
+                <p class="note">SSSR 使用独立反射历史、重投影与拒绝条件；FSR3 只负责后续颜色重建。稳定度更高不等于所有像素必定累积。</p>
+                <p class="note" id="ssr-color-temporal"></p>
+              </details>
+              <details class="sssr-group" open>
+                <summary>Diagnostics · 真实产品</summary>
+                <label class="control">Debug lobe<select id="ssr-lobe"><option value="0">Base specular</option><option value="1">Clearcoat</option></select></label>
+                <label class="control sssr-view-control">View<select id="ssr-debug-view"><option value="none">Final shaded</option><option value="other" disabled>Other module debug view</option></select></label>
+                <div class="sssr-actions" role="group" aria-label="SSSR debug shortcuts">
+                  <button class="text-button" type="button" data-sssr-view="none">Final</button>
+                  <button class="text-button" type="button" data-sssr-view="screen-space-reflection-raw">Raw</button>
+                  <button class="text-button" type="button" data-sssr-view="screen-space-reflection-temporal">Temporal</button>
+                  <button class="text-button" type="button" data-sssr-view="screen-space-reflection-sampling">Sampling</button>
+                  <button class="text-button" type="button" data-sssr-view="screen-space-reflection-reprojection-reason">Reject reason</button>
+                </div>
+                <p class="note" id="ssr-debug-note" aria-live="polite"></p>
+                <p class="note" id="ssr-signal-state"></p>
+                <p class="note">仅观察实际发布的反射信号；无 Clearcoat 材质时 Coat 视图无信号。调试模式不用于正式最终画质或性能比较。</p>
+              </details>
+              <div class="sssr-actions"><button class="text-button" id="ssr-reset" type="button">Restore Kitchen preset</button></div>
             </div>
           </section>
           <section class="effect section">
@@ -223,7 +231,7 @@
           </section>
           <section class="effect section">
             <label class="effect-heading" for="fsr3"
-              ><span>FSR3 <small>Temporal reconstruction</small></span
+              ><span>FSR3 <small>100% Native AA / Upscaling</small></span
               ><input
                 id="fsr3"
                 class="switch"
@@ -235,10 +243,10 @@
             <div id="fsr3-parameters" class="effect-parameters">
               <label class="control"
                 >Render scale<output id="render-scale-value">100%</output
-                ><input id="render-scale" type="range" min="0.5" max="1" step="0.05" value="1"
+                ><input id="render-scale" type="range" min="0.5" max="1" step="0.001" value="1"
               /></label>
               <label class="toggle-row"
-                >Camera jitter<input id="jitter" class="switch" type="checkbox" role="switch" checked
+                >Camera jitter（诊断）<input id="jitter" class="switch" type="checkbox" role="switch" checked
               /></label>
               <dl>
                 <dt>RCAS sharpness (fixed)</dt>
@@ -324,6 +332,9 @@
                 <option value="background-only">Sky background only</option>
                 <option value="diffuse-only">Sky diffuse IBL only</option>
                 <option value="specular-only">Sky specular IBL only</option>
+                  <option value="base-specular-only">Base specular IBL only</option>
+                  <option value="coat-only">Clearcoat IBL only</option>
+                  <option value="emissive-only">Emissive only</option>
                 <option value="direct-only">Direct lighting only</option>
                 <option value="aerial-only">Aerial scattering only</option>
               </select></label>

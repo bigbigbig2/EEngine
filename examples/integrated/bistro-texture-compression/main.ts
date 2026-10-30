@@ -36,9 +36,11 @@ import {
 } from "lucide";
 import "./style.css";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
-import { setupVsmControls } from "./vsm-controls.ts";
+import { VSM_DEMO_PRESET, setupVsmControls } from "../../shared/vsm-controls.ts";
 import { setupAoControls } from "./ao-controls.ts";
-import { setupSsrControls } from "./ssr-controls.ts";
+import { setupSssrControls } from "../../shared/sssr-controls.ts";
+import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
+import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { calendarSunDirection, formatSunDay, formatSunTime, SUN_CALENDAR_YEAR } from "./sun-calendar.ts";
 
 const MiB = 1024 ** 2;
@@ -364,6 +366,7 @@ function snapshot() {
       vsm: renderer?.shadowVisibilityEnabled ?? false,
       vsmSettings: renderer?.vsmSettings ?? null,
       gtao: renderer?.ambientOcclusionSettings.enabled ?? false,
+      ambientOcclusionSettings: renderer?.ambientOcclusionSettings ?? null,
       fsr3: renderer?.fsr3_enabled ?? false,
       bloom: renderer?.bloom_enabled ?? false,
       jitter: renderer?.temporalJitterActive ?? false,
@@ -571,10 +574,34 @@ function refresh(): void {
     filter: renderer.vsmSettings.filterMode
   }))
     vsmCells.get(key)!.textContent = value;
+  const shadow = s.streaming?.publication;
+  const shadowStatus = shadow?.shadowStatus;
+  vsmCells.get("dirtyBudget")!.textContent = String(renderer.vsmSettings.dirtyPageBudget);
+  vsmCells.get("shadow")!.textContent = shadow
+    ? shadow.shadowValid
+      ? "valid"
+      : shadow.shadowLimited
+        ? "limited"
+        : "invalid"
+    : "--";
+  vsmCells.get("misses")!.textContent = String(shadowStatus?.allocationMisses ?? 0);
+  vsmCells.get("evictions")!.textContent = String(shadowStatus?.evictions ?? 0);
+  vsmCells.get("coarseMisses")!.textContent = String(shadowStatus?.coarseMisses ?? 0);
+  vsmCells.get("sourceVertices")!.textContent = String(shadowStatus?.sourceVertices ?? 0);
+  vsmCells.get("sourceTriangles")!.textContent = String(shadowStatus?.sourceTriangles ?? 0);
+  vsmCells.get("chunkCompletion")!.textContent = shadowStatus
+    ? `${shadowStatus.completedChunks} / ${shadowStatus.expectedChunks}`
+    : "0 / 0";
+  vsmCells.get("rejectedTriangles")!.textContent = String(shadowStatus?.rejectedTriangles ?? 0);
+  vsmCells.get("rasterFailures")!.textContent = String(shadowStatus?.rasterFailure ?? 0);
+  vsmCells.get("pendingPages")!.textContent = String(shadowStatus?.pendingPages ?? 0);
+  aoControls.refresh();
+  sssrControls.refresh();
   const renderValues: Record<string, string> = {
     effects: [
       state.vsm && "VSM",
-      state.gtao && "GTAO",
+      state.gtao && "XeGTAO",
+      state.ssr?.enabled && "SSSR",
       state.fsr3 && "FSR3",
       state.bloom && "Bloom",
       state.jitter && "Jitter",
@@ -690,6 +717,8 @@ async function start(): Promise<void> {
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: true,
     enablePhysicalEnvironment: true,
+    ambientOcclusion: AO_DEMO_PRESET,
+    screenSpaceReflections: SSSR_KITCHEN_PRESET,
     autoExposure,
     fixedExposure,
     exposure: exposureSettings,
@@ -697,11 +726,11 @@ async function start(): Promise<void> {
   });
   await renderer.initialize({ context });
   if (closing) return;
+  renderer.setVsmSettings(VSM_DEMO_PRESET);
   vsmControls.sync();
-  aoControls.sync();
-  ssrControls.sync();
-  // Apply the initial effect switches; VSM starts enabled in this demo.
   for (const [id, set] of effectSwitches) set(renderer, element<HTMLInputElement>(id).checked);
+  aoControls.apply();
+  sssrControls.apply();
   renderer.devtools.setMode("off");
   if (query.get("devtools") === "1") await devtoolsHost?.ui(true);
   applySunControls();
@@ -799,6 +828,8 @@ async function start(): Promise<void> {
     }
   });
   diagnosticControlsDisabled(false);
+  aoControls.refresh();
+  vsmControls.sync();
   resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(canvas.parentElement!);
   resize();
@@ -1040,7 +1071,18 @@ for (const [key, label] of [
   ["clips", "Clip levels"],
   ["page", "Page size"],
   ["slots", "Resident slot capacity"],
-  ["filter", "Shadow filter"]
+  ["filter", "Shadow filter"],
+  ["dirtyBudget", "Dirty page budget"],
+  ["shadow", "Shadow status"],
+  ["misses", "Allocation misses"],
+  ["evictions", "Evictions"],
+  ["coarseMisses", "Coarse misses"],
+  ["sourceVertices", "Source vertices"],
+  ["sourceTriangles", "Source triangles"],
+  ["chunkCompletion", "Chunk completion"],
+  ["rejectedTriangles", "Rejected triangles"],
+  ["rasterFailures", "Raster failures"],
+  ["pendingPages", "Pending pages"]
 ]) {
   const dt = document.createElement("dt"),
     dd = document.createElement("dd");
@@ -1055,19 +1097,11 @@ const aoControls = setupAoControls(
   resetFrameSamples,
   (view) => {
     element<HTMLSelectElement>("debug-view").value = view;
-    ssrControls.sync();
+    sssrControls.refresh();
     resetFrameSamples();
   }
 );
-const ssrControls = setupSsrControls(
-  () => renderer,
-  resetFrameSamples,
-  (view) => {
-    element<HTMLSelectElement>("debug-view").value = view;
-    aoControls.sync();
-    resetFrameSamples();
-  }
-);
+const sssrControls = setupSssrControls(() => renderer, resetFrameSamples);
 function diagnosticControlsDisabled(disabled: boolean): void {
   for (const control of document.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(
     ".diagnostic-controls input, .diagnostic-controls select, .diagnostic-controls button"
@@ -1127,8 +1161,8 @@ syncExposureControls();
 element("debug-view").addEventListener("change", (event) => {
   if (!renderer) return;
   renderer.render_debug_view = (event.target as HTMLSelectElement).value as RenderDebugViewName;
-  aoControls.sync();
-  ssrControls.sync();
+  aoControls.refresh();
+  sssrControls.refresh();
   resetFrameSamples();
 });
 const effectSwitches = [
@@ -1139,23 +1173,24 @@ const effectSwitches = [
     }
   ],
   [
-    "gtao",
+    "xegtao",
     (r: Renderer, v: boolean) => {
       r.setAmbientOcclusionSettings({ enabled: v });
-      aoControls.sync();
+      aoControls.refresh();
     }
   ],
   [
-    "sssr",
+    "ssr",
     (r: Renderer, v: boolean) => {
       r.setScreenSpaceReflectionsSettings({ enabled: v });
-      ssrControls.sync();
+      sssrControls.refresh();
     }
   ],
   [
     "fsr3",
     (r: Renderer, v: boolean) => {
       r.fsr3_enabled = v;
+      if (v) element<HTMLInputElement>("jitter").checked = r.temporal_jitter_enabled;
     }
   ],
   [
@@ -1203,7 +1238,9 @@ for (const [id, set] of effectSwitches) {
       renderer.temporal_jitter_enabled = false;
     }
     set(renderer, enabled);
-    renderer.invalidateTemporalHistory();
+    aoControls.refresh();
+    sssrControls.refresh();
+    if (id !== "xegtao" && id !== "ssr") renderer.invalidateTemporalHistory();
     resetFrameSamples();
   });
 }

@@ -40,25 +40,18 @@ import {
 } from "lucide";
 import "./style.css";
 import { loadCookedScene } from "./cooked-scene.ts";
-import { DUNGEON_VSM_PRESET, setupVsmControls } from "./vsm-controls.ts";
-import { setupSssrControls } from "./sssr-controls.ts";
+import { VSM_DEMO_PRESET, setupVsmControls } from "../../shared/vsm-controls.ts";
+import { setupSssrControls } from "../../shared/sssr-controls.ts";
 import { setupReflectionMaterials } from "./reflection-materials.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
-import {
-  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
-  type AmbientOcclusionSettings
-} from "../../../OEngine/src/render/ao/AmbientOcclusionSettings.ts";
+import { AO_DEMO_PRESET as DUNGEON_AO_DEFAULT_SETTINGS } from "../../shared/ao-preset.ts";
+import type { AmbientOcclusionSettings } from "../../../OEngine/src/render/ao/AmbientOcclusionSettings.ts";
 import { calendarSunDirection, formatSunDay, formatSunTime, SUN_CALENDAR_YEAR } from "./sun-calendar.ts";
 
 const MiB = 1024 ** 2;
 const query = new URLSearchParams(location.search);
 const performanceCapture = query.get("performanceCapture") === "1";
 const textureQuality = createTextureQualityReader();
-const DUNGEON_AO_DEFAULT_SETTINGS: Readonly<AmbientOcclusionSettings> = Object.freeze({
-  ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
-  quality: "ultra",
-  denoisePasses: 3
-});
 const fixture = false;
 const cookedMode = query.get("mode") !== "raw";
 const resourceBudget = dungeonResourceBudget(query.get("geometryMiB"));
@@ -781,7 +774,7 @@ async function start(): Promise<void> {
   sssrControls.apply();
   await renderer.initialize({ context });
   if (closing) return;
-  renderer.setVsmSettings(DUNGEON_VSM_PRESET);
+  renderer.setVsmSettings(VSM_DEMO_PRESET);
   vsmControls.sync();
   renderer.devtools.setMode("off");
   if (query.get("devtools") === "1") await devtoolsHost?.ui(true);

@@ -1,110 +1,81 @@
-import {
-  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
-  type Renderer,
-  type AmbientOcclusionSettings,
-  type RenderDebugViewName,
-} from "../../../OEngine/src/index.ts";
+import type { Renderer, RenderDebugViewName } from "../../../OEngine/src/index.ts";
+import type { AmbientOcclusionSettings } from "../../../OEngine/src/render/ao/AmbientOcclusionSettings.ts";
+import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 
-export interface AoControls {
-  readonly sync: () => void;
-}
+const controls = [
+  ["ao-quality", "quality"],
+  ["ao-radius", "radiusMeters"],
+  ["ao-world-scale", "metersPerWorldUnit"],
+  ["ao-strength", "strength"],
+  ["ao-power", "finalValuePower"],
+  ["ao-denoise", "denoisePasses"],
+  ["ao-radius-multiplier", "radiusMultiplier"],
+  ["ao-falloff", "falloffRange"],
+  ["ao-distribution", "sampleDistributionPower"],
+  ["ao-thin-occluder", "thinOccluderCompensation"],
+  ["ao-mip-offset", "depthMipSamplingOffset"]
+] as const;
 
 export function setupAoControls(
   getRenderer: () => Renderer | undefined,
   onChange: () => void,
-  onDebugViewChange?: (view: RenderDebugViewName) => void
-): AoControls {
-  const input = (id: string) => document.getElementById(id) as HTMLInputElement;
-  const select = (id: string) => document.getElementById(id) as HTMLSelectElement;
-  const viewSelect = select("ao-debug-view");
-  const note = document.getElementById("ao-debug-note");
-  const qualitySelect = select("ao-quality");
-  const denoiseSelect = select("ao-denoise");
-  const strengthInput = input("ao-strength");
-  const radiusInput = input("ao-radius");
-  const powerInput = input("ao-power");
-  const resetButton = document.getElementById("ao-reset");
-
-  const notes: Record<string, string> = {
-    none: "最终着色画面。环境光遮蔽直接调制环境漫反射（Diffuse IBL）。",
-    "ambient-occlusion": "屏幕空间可见性缓冲（Screen AO）：白色=无遮挡，黑色=深度遮蔽，独立于材质贴图 AO。",
-  };
-
-  function updateLabels() {
-    const strength = Number(strengthInput.value);
-    const radius = Number(radiusInput.value);
-    const power = Number(powerInput.value);
-
-    const strengthOut = document.getElementById("ao-strength-value");
-    if (strengthOut) strengthOut.textContent = strength.toFixed(2);
-
-    const radiusOut = document.getElementById("ao-radius-value");
-    if (radiusOut) radiusOut.textContent = `${radius.toFixed(1)} m`;
-
-    const powerOut = document.getElementById("ao-power-value");
-    if (powerOut) powerOut.textContent = power.toFixed(1);
-  }
-
-  function sync() {
-    const renderer = getRenderer();
-    const settings = renderer?.ambientOcclusionSettings ?? AMBIENT_OCCLUSION_DEFAULT_SETTINGS;
-
-    strengthInput.value = String(settings.strength);
-    radiusInput.value = String(settings.radiusMeters);
-    powerInput.value = String(settings.finalValuePower);
-    qualitySelect.value = settings.quality;
-    denoiseSelect.value = String(settings.denoisePasses);
-    updateLabels();
-
-    const currentView = renderer?.render_debug_view ?? "none";
-    viewSelect.value = currentView === "ambient-occlusion" ? "ambient-occlusion" : "none";
-    if (note) note.textContent = notes[viewSelect.value] ?? notes.none;
-  }
-
-  function applySettings(patch: Partial<AmbientOcclusionSettings>) {
+  onDebugViewChange: (view: RenderDebugViewName) => void
+) {
+  const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+  const input = (id: string) => element<HTMLInputElement | HTMLSelectElement>(id);
+  const enabled = element<HTMLInputElement>("xegtao");
+  function refresh(): void {
     const renderer = getRenderer();
     if (!renderer) return;
-    renderer.setAmbientOcclusionSettings(patch);
-    renderer.invalidateTemporalHistory();
-    onChange();
-    sync();
+    const ao = renderer.ambientOcclusionSettings;
+    element("ao-state").textContent = ao.enabled && ao.strength > 0
+      ? `XeGTAO directional ${ao.quality} · ${ao.radiusMeters} m · strength ${ao.strength}. Authored material AO retained.`
+      : "Screen XeGTAO off · visibility 1. Authored material AO retained.";
+    element("ao-runtime").textContent =
+      `World radius ${(ao.radiusMeters / ao.metersPerWorldUnit).toPrecision(4)} · ` +
+      `power ${ao.finalValuePower} · denoise ${ao.denoisePasses} · ` +
+      (renderer.fsr3_enabled ? "FSR3 temporal reconstruction on." : "FSR3 off: spatial AO only.");
+    element<HTMLButtonElement>("ao-view-temporal").disabled = !renderer.fsr3_enabled;
   }
-
-  for (const [elem, prop] of [
-    [strengthInput, "strength"],
-    [radiusInput, "radiusMeters"],
-    [powerInput, "finalValuePower"],
+  function apply(): void {
+    const renderer = getRenderer();
+    if (!renderer) return;
+    for (const [id] of controls) {
+      if (!input(id).reportValidity()) return;
+    }
+    const patch = Object.fromEntries(controls.map(([id, key]) =>
+      [key, key === "quality" ? input(id).value : Number(input(id).value)]
+    )) as Partial<AmbientOcclusionSettings>;
+    renderer.setAmbientOcclusionSettings(patch);
+    refresh();
+  }
+  function restoreInputs(): void {
+    for (const [id, key] of controls) input(id).value = String(AO_DEMO_PRESET[key]);
+  }
+  restoreInputs();
+  for (const [id] of controls) {
+    input(id).addEventListener("change", () => { apply(); onChange(); });
+  }
+  for (const [id, view] of [
+    ["ao-view-final", "none"],
+    ["ao-view-spatial", "ambient-occlusion"],
+    ["ao-view-temporal", "ambient-occlusion-temporal"]
   ] as const) {
-    elem.addEventListener("input", updateLabels);
-    elem.addEventListener("change", () => {
-      applySettings({ [prop]: Number(elem.value) });
+    element(id).addEventListener("click", () => {
+      const renderer = getRenderer();
+      if (!renderer || (view === "ambient-occlusion-temporal" && !renderer.fsr3_enabled)) return;
+      renderer.render_debug_view = view;
+      onDebugViewChange(view);
+      onChange();
     });
   }
-
-  qualitySelect.addEventListener("change", () => {
-    applySettings({ quality: qualitySelect.value as "medium" | "high" });
-  });
-
-  denoiseSelect.addEventListener("change", () => {
-    applySettings({ denoisePasses: Number(denoiseSelect.value) as 0 | 1 | 2 | 3 });
-  });
-
-  viewSelect.addEventListener("change", () => {
-    const targetView: RenderDebugViewName = viewSelect.value === "ambient-occlusion" ? "ambient-occlusion" : "none";
-    const renderer = getRenderer();
-    if (renderer) {
-      renderer.render_debug_view = targetView;
-      renderer.invalidateTemporalHistory();
-    }
-    if (note) note.textContent = notes[targetView] ?? notes.none;
-    onDebugViewChange?.(targetView);
+  element("ao-reset").addEventListener("click", () => {
+    restoreInputs();
+    enabled.checked = true;
+    element("xegtao-parameters").hidden = false;
+    getRenderer()?.setAmbientOcclusionSettings(AO_DEMO_PRESET);
+    refresh();
     onChange();
   });
-
-  resetButton?.addEventListener("click", () => {
-    applySettings(AMBIENT_OCCLUSION_DEFAULT_SETTINGS);
-  });
-
-  sync();
-  return { sync };
+  return { apply, refresh };
 }

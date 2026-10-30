@@ -41,17 +41,40 @@ identify this as a fixture. It does not count as Bistro acceptance.
 The canvas fills the browser viewport. A translucent white panel overlays its
 right side; collapsing the panel leaves the render extent unchanged. Each effect
 has a separate switch and reveals its parameters or diagnostics when enabled.
-VSM, GTAO and Bloom start disabled; FSR3, camera jitter, HZB, cone culling and
-orbit damping start enabled. Profiling remains opt-in.
+VSM, XeGTAO, SSSR, FSR3 Native AA, camera jitter, HZB and cone culling start
+enabled; Bloom and profiling remain opt-in. Bistro keeps its first-person controls.
 
-Live controls use existing Renderer/OrbitControls APIs: render scale, jitter,
-LOD SSE, sun/sky intensity, camera FOV, rotation speed and damping factor.
+Live controls use existing Renderer/FirstPersonControls APIs: render scale, jitter,
+LOD SSE, sun/sky intensity, camera FOV, movement speed and look sensitivity.
 Disabling FSR3 restores scale 1 and disables jitter, preserving the production
 equal-extent bypass. Exposure changes still require release and reload.
-VSM device-negotiated atlas/page/filter settings, GTAO radius/power and Bloom
-threshold/intensity are read-only, labeled fixed where appropriate; no new
-shader tuning contract is introduced. GPU P50 is available only in a profiled
+VSM atlas/page capacities remain device-negotiated; shadow filter, bias, coverage,
+transition and dirty-page budget are editable. XeGTAO exposes all existing quality,
+radius/scale, strength, power, denoise and advanced kernel settings. Bloom retains
+fixed threshold/intensity; no new shader tuning contract is introduced. GPU P50 is available only in a profiled
 run, while CPU/FPS use the existing submitted-frame statistics.
+
+### Dungeon Effect Parity
+
+Rendering controls and defaults match `dungeon-warkarma-texture-compression`:
+XeGTAO Ultra / 3 denoise passes / 1 m radius / strength 1 / power 2.2; SSSR uses
+the shared Kitchen preset (Balanced, variance 0.0016, perceptual roughness cutoff
+0.6, strength 1, thickness 0.02 m, 1 m/world unit, temporal stability 0.7).
+VSM uses the shared preset (Stable PCF / Castano 9-tap, coverage 0.25,
+transition 0.11, depth/angular bias 8 / 0.45 texels, dirty-page budget 1287).
+The stored radius is 1.5 texels but is inactive for Stable PCF. Initial sun/calendar, sky energy,
+fixed exposure 5 and render scale 1 match Dungeon as well.
+
+SSSR and VSM controllers are shared in `examples/shared/`, not independent copies.
+All 13 reflection diagnostic views and shortcuts synchronize with Display;
+XeGTAO exposes spatial and FSR3 debug views, and VSM reports page validity,
+misses, chunk completion and raster failures. SSSR retains its own reflection
+history; switching its diagnostics does not manually invalidate global history.
+
+**No material overrides are applied.** Original Bistro roughness, metallic,
+normal maps, AO, colors and textures are preserved for cooked and raw loading.
+Dungeon's Reflection materials panel is intentionally absent; equal effect
+settings do not imply equal reflection appearance or identical cost.
 
 Full viewport rendering increases pixel count compared with the old reserved
 header/sidebar layout. The historical performance captures below used all
