@@ -41,6 +41,9 @@ import {
 import "./style.css";
 import { loadCookedScene } from "./cooked-scene.ts";
 import { DUNGEON_VSM_PRESET, setupVsmControls } from "./vsm-controls.ts";
+import { setupSssrControls } from "./sssr-controls.ts";
+import { setupReflectionMaterials } from "./reflection-materials.ts";
+import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import {
   AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   type AmbientOcclusionSettings
@@ -624,6 +627,7 @@ function refresh(): void {
   vsmCells.get("rasterFailures")!.textContent = String(shadowStatus?.rasterFailure ?? 0);
   vsmCells.get("pendingPages")!.textContent = String(shadowStatus?.pendingPages ?? 0);
   const ao = renderer.ambientOcclusionSettings;
+  sssrControls.refresh();
   const materialAo =
     cooked?.manifest.gltf.materials.filter((material) => material.occlusionTexture !== undefined).length ?? 0;
   const materialAoNote =
@@ -764,6 +768,7 @@ async function start(): Promise<void> {
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: true,
     enablePhysicalEnvironment: true,
+    screenSpaceReflections: SSSR_KITCHEN_PRESET,
     autoExposure,
     fixedExposure,
     exposure: exposureSettings,
@@ -773,7 +778,7 @@ async function start(): Promise<void> {
   });
   for (const [id, set] of effectSwitches) set(renderer, element<HTMLInputElement>(id).checked);
   applyAmbientOcclusionControls();
-  applyReflectionControls();
+  sssrControls.apply();
   await renderer.initialize({ context });
   if (closing) return;
   renderer.setVsmSettings(DUNGEON_VSM_PRESET);
@@ -791,7 +796,9 @@ async function start(): Promise<void> {
       cookedBase,
       abort.signal,
       setPhase,
-      geometryCapacityBytes
+      geometryCapacityBytes,
+      undefined,
+      reflectionMaterials.register
     ).then((value) => {
       cooked = value;
       sourceBytes = value.manifest.source.bytes;
@@ -845,6 +852,7 @@ async function start(): Promise<void> {
       },
       onMaterials: (materials) => {
         coldMaterialBatches.add(materials);
+        reflectionMaterials.register(materials);
         setPhase("Preparing image products / GPU encoding");
       },
       onProductPublicationTiming: (value) => {
@@ -863,6 +871,7 @@ async function start(): Promise<void> {
     controls.keyboard.stop();
   }
   diagnosticControlsDisabled(false);
+  reflectionMaterials.setReady(true);
   resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(canvas.parentElement!);
   resize();
@@ -1139,6 +1148,7 @@ async function release(): Promise<void> {
       }
     }
     coldMaterialBatches.clear();
+    reflectionMaterials.clear();
   }
 }
 
@@ -1188,6 +1198,11 @@ for (const [key, label] of [
   element("vsm-state").append(dt, dd);
 }
 const vsmControls = setupVsmControls(() => renderer, resetFrameSamples);
+const sssrControls = setupSssrControls(() => renderer, resetFrameSamples);
+const reflectionMaterials = setupReflectionMaterials(() => {
+  renderer?.invalidateTemporalHistory();
+  resetFrameSamples();
+});
 function diagnosticControlsDisabled(disabled: boolean): void {
   for (const control of document.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(
     ".diagnostic-controls input, .diagnostic-controls select, .diagnostic-controls button"
@@ -1247,6 +1262,7 @@ syncExposureControls();
 element("debug-view").addEventListener("change", (event) => {
   if (!renderer) return;
   renderer.render_debug_view = (event.target as HTMLSelectElement).value as RenderDebugViewName;
+  sssrControls.refresh();
   resetFrameSamples();
 });
 const effectSwitches = [
@@ -1295,34 +1311,6 @@ const effectSwitches = [
     }
   ]
 ] as const;
-const reflectionControlIds = [
-  "ssr-quality",
-  "ssr-roughness",
-  "ssr-thickness",
-  "ssr-world-scale",
-  "ssr-stability",
-  "ssr-strength",
-  "ssr-lobe"
-] as const;
-function applyReflectionControls(): void {
-  if (!renderer) return;
-  for (const id of reflectionControlIds)
-    if (!element<HTMLInputElement | HTMLSelectElement>(id).reportValidity()) return;
-  renderer.setScreenSpaceReflectionsSettings({
-    quality: element<HTMLSelectElement>("ssr-quality").value as "balanced" | "high",
-    maxRoughness: Number(element<HTMLInputElement>("ssr-roughness").value),
-    thicknessMeters: Number(element<HTMLInputElement>("ssr-thickness").value),
-    metersPerWorldUnit: Number(element<HTMLInputElement>("ssr-world-scale").value),
-    temporalStability: Number(element<HTMLInputElement>("ssr-stability").value),
-    strength: Number(element<HTMLInputElement>("ssr-strength").value)
-  });
-  renderer.screenSpaceReflectionDebugLobe = Number(element<HTMLSelectElement>("ssr-lobe").value) as 0 | 1;
-}
-for (const id of reflectionControlIds)
-  element(id).addEventListener("change", () => {
-    applyReflectionControls();
-    resetFrameSamples();
-  });
 const aoControlIds = [
   "ao-radius",
   "ao-world-scale",
@@ -1371,6 +1359,7 @@ for (const [id, view] of aoViewButtons) {
     if (!renderer || (view === "ambient-occlusion-temporal" && !renderer.fsr3_enabled)) return;
     element<HTMLSelectElement>("debug-view").value = view;
     renderer.render_debug_view = view;
+    sssrControls.refresh();
     resetFrameSamples();
   });
 }
@@ -1415,6 +1404,7 @@ for (const [id, set] of effectSwitches) {
       renderer.temporal_jitter_enabled = false;
     }
     set(renderer, enabled);
+    sssrControls.refresh();
     if (id !== "xegtao" && id !== "ssr") renderer.invalidateTemporalHistory();
     resetFrameSamples();
   });

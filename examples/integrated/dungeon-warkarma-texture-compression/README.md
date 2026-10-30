@@ -7,7 +7,44 @@
 及其周围的 playground。Dungeon 原始离线产物保留在本例 `assets/cooked/`。
 VSM 和日期太阳默认开启：2026 年第 44 天（2 月 13 日）、13:00、纬度 35°、
 经度 0°、直射太阳 2.20、天空能量 3.00，固定曝光 5。
-引擎和 npm 依赖仍使用工作区版本；示例文件和模型资源不引用 Bistro 或 shared 示例目录。
+引擎和 npm 依赖仍使用工作区版本；模型资源不引用 Bistro。SSSR 参数预设与
+`sssr-kitchen` 共用 `examples/shared/sssr-preset.ts`，不修改引擎全局默认值。
+
+## SSSR 默认与调试
+
+SSSR、VSM、XeGTAO 与 FSR3 默认开启。SSSR 使用 Kitchen 参数：Balanced、variance threshold
+0.0016、最大感知粗糙度 0.6、strength 1、thickness 0.02 m、1 m/world unit、temporal stability 0.7。
+不覆盖曝光或太阳参数。材质演示与 SSSR 算法参数分开控制；关闭 SSSR 不会自动恢复材质。
+
+### 反射演示材质
+
+默认 Reflection demo：Dungeon 的 lit 材质粗糙度系数设为 0.3，normal scale 设为 0；
+playground 地面独立设为粗糙度 0.3 的抛光石材，其余 playground 材质及 unlit 材质不变。
+保留所有颜色、金属度、ORM / 材质 AO、粗糙度贴图和贴图绑定，因此系数不是任意模型的
+最终像素粗糙度。开关只改现有数值输入，不增加 GPU 产品、pass 或 submit；保留法线采样
+而不是移除绑定，不宣称节省其采样成本。每次实际材质变化显式失效历史以避免旧反射残留。
+
+Reflection materials 面板可独立调整 Dungeon 粗糙度、恢复原始法线强度，以及切换地面
+Original matte / Polished stone。Dungeon Original materials 恢复该组加载时的粗糙度和
+法线强度；Restore all originals 同时恢复地面。Restore demo materials 恢复演示参数。
+原始值按材质对象捕获一次，支持 cooked / raw 加载；纯 Dungeon 或 raw 模式没有外围地面，
+地面项禁用。不写入 cooked 清单、不需要重新 cook，也不改变全局引擎或 Kitchen 材质。
+
+本地集成参考 Three.js（MIT）固定 revision
+[`e0c67a6698d1124a694ab6f09dc2868dd7076da8`](https://github.com/mrdoob/three.js/blob/e0c67a6698d1124a694ab6f09dc2868dd7076da8/examples/webgpu_postprocessing_ssr_denoise.html#L187-L203)
+加载回调中的 `material.roughness = 0.3` / `normalMap = null`，没有复制其 SSR 算法。
+适配区别：保留纹理拓扑，以 normal scale = 0 关闭法线扰动，允许恢复原值；仅覆盖 lit Dungeon，
+外围抛光地面是本地演示设置。参数不是对 Three.js 整体光照、时域重建或观感的一比一移植。
+
+SSSR 独立面板分追踪、反射时域与诊断三组，支持全部运行时可用的 13 个反射视图：hit/miss、
+prefilter、temporal、history acceptance、samples、variance、receiver normal/roughness、
+sampling source、reprojection reason、raw、reprojected、endpoint。视图和说明来自引擎当前
+debug registry，并同步 Display 选择器。Base/Coat 仅选择诊断 lobe；无对应材质时视图无信号。
+面板提供最终画面、Raw、Temporal、Sampling、Reject reason 快捷键及 Restore Kitchen preset。
+恢复只涉及 SSSR 参数/启用/lobe，不改变全局曝光、AO、VSM 或 FSR3 开关。
+
+SSSR 有独立反射历史，FSR3 是后续颜色历史；切换诊断不额外调用全局历史失效。
+参数编辑按现有 Renderer setter 的规则更新/失效，不增加轮询 GPU readback 或新 history owner。
 
 VSM 面板提供以下实时调试参数，滑块松开后生效：
 

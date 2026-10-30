@@ -1,0 +1,13 @@
+import type { ScreenSpaceReflectionsSettings } from "../../OEngine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
+
+/** Shared by the reflection gallery and Dungeon; engine-wide defaults are unchanged. */
+export const SSSR_KITCHEN_PRESET: Readonly<ScreenSpaceReflectionsSettings> = Object.freeze({
+  enabled: true,
+  quality: "balanced",
+  varianceThreshold: 0.0016,
+  maxRoughness: 0.6,
+  strength: 1,
+  thicknessMeters: 0.02,
+  metersPerWorldUnit: 1,
+  temporalStability: 0.7
+});

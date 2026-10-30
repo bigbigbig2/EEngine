@@ -89,7 +89,7 @@
                   <option value="reactive">Soft reactive</option>
                   <option value="linear-hdr">Pre-exposed HDR</option>
                   <option disabled>BaseColor / Normal / ORM: NOT WIRED</option>
-                  <option disabled>SSR / GI: NOT WIRED</option>
+                  <option disabled>GI: NOT WIRED</option>
                 </select></label
               >
             </div>
@@ -97,9 +97,9 @@
           <section class="effect section">
             <label class="effect-heading" for="vsm"
               ><span>VSM <small>Directional shadows</small></span
-              ><input id="vsm" class="switch" type="checkbox" role="switch" aria-controls="vsm-parameters"
+              ><input id="vsm" class="switch" type="checkbox" role="switch" aria-controls="vsm-parameters" checked
             /></label>
-            <div id="vsm-parameters" class="effect-parameters" hidden>
+            <div id="vsm-parameters" class="effect-parameters">
               <label class="control">Debug view<select id="vsm-debug-view">
                 <option value="none">Final shaded</option>
                 <option value="visibility">Shadow visibility</option>
@@ -130,7 +130,7 @@
             /></label>
             <div id="xegtao-parameters" class="effect-parameters">
               <label class="control">Quality<select id="ao-quality"><option value="medium">Medium · 8 taps</option><option value="high">High · 18 taps</option><option value="ultra" selected>Ultra · 54 taps</option></select></label>
-              <p class="note">Medium：2 slices × 2 steps × 双侧；High：3 slices × 3 steps × 双侧。</p>
+              <p class="note">Medium：2×2×双侧；High：3×3×双侧；Ultra：9×3×双侧。</p>
               <label class="control">Radius (m)<input id="ao-radius" type="number" min="0.01" max="1000000" step="any" value="1" required /></label>
               <label class="control">Metres / world unit<input id="ao-world-scale" type="number" min="0.000001" max="1000000" step="any" value="1" required /></label>
               <label class="control">Strength<input id="ao-strength" type="number" min="0" max="1" step="0.05" value="1" required /></label>
@@ -153,82 +153,71 @@
                 <button class="text-button" id="ao-reset" type="button">Reset XeGTAO</button>
               </div>
               <p class="note" id="ao-runtime" aria-live="polite"></p>
-              <p class="note">AO 视图：白=可见，黑=遮蔽，仅显示屏幕 AO。最终材质使用 min(screen AO, material AO)：bent normal 引导环境漫反射及 Base / Coat GTSO，也对每个直接光计算方向性 micro-shadow，与几何 visibility 取 min，不乘整张最终颜色。micro-shadow 不替代几何投影；关闭 XeGTAO 仍保留材质 AO。SCGI 已积分遮挡的输运不重复乘屏幕 AO。本示例 VSM 暂时默认关闭，可手动开启。</p>
+              <p class="note">AO 视图：白=可见，黑=遮蔽，仅显示屏幕 AO。最终材质使用 min(screen AO, material AO)：bent normal 引导环境漫反射及 Base / Coat GTSO，也对每个直接光计算方向性 micro-shadow，与几何 visibility 取 min，不乘整张最终颜色。micro-shadow 不替代几何投影；关闭 XeGTAO 仍保留材质 AO。SCGI 已积分遮挡的输运不重复乘屏幕 AO。本示例 VSM 默认开启。</p>
             </div>
-            <p id="ao-state">XeGTAO enabled · High · radius 1 m.</p>
+            <p id="ao-state">XeGTAO enabled · Ultra · radius 1 m.</p>
+          </section>
+          <section class="section reflection-materials" aria-label="Reflection demonstration materials">
+            <h2>Reflection materials <small>Demo overrides</small></h2>
+            <label class="control">Dungeon material<select id="reflection-material-mode"><option value="demo" selected>Reflection demo</option><option value="original">Original materials</option></select></label>
+            <label class="control">Dungeon roughness factor<input id="reflection-dungeon-roughness" type="number" min="0" max="1" step="0.01" value="0.3" required /></label>
+            <label class="toggle-row">Dungeon normal maps<input id="reflection-normal-maps" class="switch" type="checkbox" role="switch" /></label>
+            <label class="control">Playground ground<select id="reflection-ground-mode"><option value="polished" selected>Polished stone</option><option value="original">Original matte</option></select></label>
+            <label class="control">Ground roughness<input id="reflection-ground-roughness" type="number" min="0" max="1" step="0.01" value="0.3" required /></label>
+            <div class="sssr-actions">
+              <button class="text-button" id="reflection-material-reset" type="button">Restore demo materials</button>
+              <button class="text-button" id="reflection-material-original" type="button">Restore all originals</button>
+            </div>
+            <p class="note" id="reflection-material-state" aria-live="polite"></p>
+            <p class="note">默认使用反射演示材质，不是原始模型观感。参考 Three.js 示例将 Dungeon 粗糙度系数设为 0.3、法线扰动关闭；这里保留贴图绑定，以 normal scale = 0 即时切换。ORM 贴图、材质 AO、金属度与颜色不变，最终粗糙度仍受贴图影响。外围地面独立设为 0.3 的抛光石材，其它 playground 材质不变。原始模式恢复加载时的材质值，无需重新 cook。</p>
+          </section>
+          <section class="effect section" aria-label="SSSR reflection controls">
             <label class="effect-heading" for="ssr"
-              >SSSR<input
+              ><span>SSSR <small>Screen-space reflections · Kitchen preset</small></span><input
                 id="ssr"
                 class="switch"
                 type="checkbox"
                 role="switch"
                 aria-controls="ssr-parameters"
+                checked
             /></label>
-            <div id="ssr-parameters" class="effect-parameters" hidden>
-              <label class="control"
-                >Quality<select id="ssr-quality">
-                  <option value="balanced">Balanced</option>
-                  <option value="high">High</option>
-                </select></label
-              >
-              <label class="control"
-                >Max roughness<input
-                  id="ssr-roughness"
-                  type="number"
-                  min="0.001"
-                  max="1"
-                  step="any"
-                  value="0.4472135954999579"
-                  required
-              /></label>
-              <label class="control"
-                >Thickness (m)<input
-                  id="ssr-thickness"
-                  type="number"
-                  min="0.000001"
-                  step="any"
-                  value="0.015"
-                  required
-              /></label>
-              <label class="control"
-                >Metres / world unit<input
-                  id="ssr-world-scale"
-                  type="number"
-                  min="0.000001"
-                  step="any"
-                  value="1"
-                  required
-              /></label>
-              <label class="control"
-                >Temporal stability<input
-                  id="ssr-stability"
-                  type="number"
-                  min="0"
-                  max="1"
-                  step="0.05"
-                  value="0.7"
-                  required
-              /></label>
-              <label class="control"
-                >Strength<input
-                  id="ssr-strength"
-                  type="number"
-                  min="0"
-                  max="1"
-                  step="0.05"
-                  value="1"
-                  required
-              /></label>
-              <label class="control"
-                >Debug lobe<select id="ssr-lobe">
-                  <option value="0">Base</option>
-                  <option value="1">Coat</option>
-                </select></label
-              >
-              <p>
-                Debug: trace confidence / prefilter / temporal / reprojection acceptance. Disabled SSSR
-                displays no signal.
-              </p>
+            <div id="ssr-parameters" class="effect-parameters">
+              <p class="note" id="ssr-runtime" aria-live="polite">SSSR on · balanced · Kitchen preset</p>
+              <label class="control">Quality<select id="ssr-quality"><option value="balanced">Balanced</option><option value="high">High</option></select></label>
+              <label class="control">Max perceptual roughness<input id="ssr-roughness" type="number" min="0.001" max="1" step="any" value="0.6" required /></label>
+              <label class="control">Strength<input id="ssr-strength" type="number" min="0" max="1" step="0.05" value="1" required /></label>
+              <p class="note">参数与 sssr-kitchen 共用预设。此处粗糙度上限只决定追踪范围，不修改材质；材质覆盖由独立的 Reflection materials 控制，关闭 SSSR 不会自动恢复材质。Strength 只混合最终反射修正。</p>
+              <details class="sssr-group">
+                <summary>Tracing · 追踪与方差采样</summary>
+                <label class="control">Variance threshold<input id="ssr-variance" type="number" min="0" max="1" step="any" value="0.0016" required /></label>
+                <p class="note">阈值越低越容易根据上一帧方差增发射线；0 表示方差大于 0 即可触发该条件，仍受材质资格与采样策略限制。</p>
+                <label class="control">Hit thickness (m)<input id="ssr-thickness" type="number" min="0.000001" step="any" value="0.02" required /></label>
+                <label class="control">Metres / world unit<input id="ssr-world-scale" type="number" min="0.000001" step="any" value="1" required /></label>
+                <dl><dt>Effective thickness</dt><dd id="ssr-world-thickness">0.02 world units</dd></dl>
+                <p class="note">厚度过小容易漏命中，过大可能漏光或错误命中。屏外、被遮挡或未提供的表面仍依靠环境回退。</p>
+              </details>
+              <details class="sssr-group">
+                <summary>Temporal · 反射历史</summary>
+                <label class="control">Temporal stability<input id="ssr-stability" type="number" min="0" max="1" step="0.05" value="0.7" required /></label>
+                <p class="note">SSSR 使用独立反射历史、重投影与拒绝条件；FSR3 只负责后续颜色重建。稳定度更高不等于所有像素必定累积。</p>
+                <p class="note" id="ssr-color-temporal"></p>
+              </details>
+              <details class="sssr-group" open>
+                <summary>Diagnostics · 真实产品</summary>
+                <label class="control">Debug lobe<select id="ssr-lobe"><option value="0">Base specular</option><option value="1">Clearcoat</option></select></label>
+                <label class="control sssr-view-control">View<select id="ssr-debug-view"><option value="none">Final shaded</option><option value="other" disabled>Other module debug view</option></select></label>
+                <div class="sssr-actions" role="group" aria-label="SSSR debug shortcuts">
+                  <button class="text-button" type="button" data-sssr-view="none">Final</button>
+                  <button class="text-button" type="button" data-sssr-view="screen-space-reflection-raw">Raw</button>
+                  <button class="text-button" type="button" data-sssr-view="screen-space-reflection-temporal">Temporal</button>
+                  <button class="text-button" type="button" data-sssr-view="screen-space-reflection-sampling">Sampling</button>
+                  <button class="text-button" type="button" data-sssr-view="screen-space-reflection-reprojection-reason">Reject reason</button>
+                </div>
+                <p class="note" id="ssr-debug-note" aria-live="polite"></p>
+                <p class="note" id="ssr-signal-state"></p>
+                <p class="note">仅观察实际发布的反射信号；无 Clearcoat 材质时 Coat 视图无信号。调试模式不用于正式最终画质或性能比较。</p>
+              </details>
+              <div class="sssr-actions"><button class="text-button" id="ssr-reset" type="button">Restore Kitchen preset</button></div>
             </div>
           </section>
           <section class="effect section">

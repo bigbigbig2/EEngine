@@ -37,6 +37,7 @@ import { ShadeImage } from "../../../OEngine/src/texture/ShadeImage.ts";
 import { ShadeTexture } from "../../../OEngine/src/texture/ShadeTexture.ts";
 import { ImageTextureSource } from "../../../OEngine/src/assets/ImageTextureSource.ts";
 import { geometryProductWorkload } from "../../../OEngine/src/assets/geometry-product/GeometryProductWorkload.ts";
+import type { StandardShadeMaterial } from "../../../OEngine/src/material/StandardShadeMaterial.ts";
 
 const COOKED_TEXTURE_FETCH_CONCURRENCY = 8;
 
@@ -78,6 +79,7 @@ export async function loadCookedScene(
   phase: (value: string) => void,
   geometryCapacityBytes = 1024 * 1024 ** 2,
   fitHeight?: number,
+  onMaterials?: (materials: readonly StandardShadeMaterial[], hasPlayground: boolean) => void,
 ) {
   const initialization = {
     catalogStartedAtMs: performance.now(),
@@ -218,6 +220,7 @@ export async function loadCookedScene(
       const { configureAoLightingMaterialProbe } = await import("../../shared/ao-lighting-material-probe");
       configureAoLightingMaterialProbe(materials);
     }
+    onMaterials?.(materials, manifest.playground !== undefined);
     initialization.materialPreparationStartedAtMs = performance.now();
     const prepared = await renderer.prepareVirtualGeometryMaterials(
       materials,

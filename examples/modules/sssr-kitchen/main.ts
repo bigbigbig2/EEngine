@@ -11,6 +11,7 @@ import {
 } from "../../../OEngine/src/index.ts";
 import { Sampler2D } from "../../../OEngine/src/texture/Sampler2D.ts";
 import { createSssrScene } from "./scene.ts";
+import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
   const value = document.getElementById(id);
@@ -261,15 +262,7 @@ async function start(): Promise<void> {
     fixedExposure: 1,
     renderScale: 1,
     ambientOcclusion: { enabled: false },
-    screenSpaceReflections: {
-      enabled: true,
-      quality: "balanced",
-      varianceThreshold: 0.0016,
-      maxRoughness: 0.6,
-      thicknessMeters: 0.02,
-      metersPerWorldUnit: 1,
-      temporalStability: 0.7
-    },
+    screenSpaceReflections: SSSR_KITCHEN_PRESET,
     surfaceCacheGi: { enabled: false }
   });
   initializing = renderer.initialize({ context }).then(() => { initialized = true; });
@@ -342,8 +335,8 @@ for (const id of ["roughness", "strength", "stability"]) {
 on("reset-camera", resetCamera);
 on("reset-settings", () => {
   select("view").value = "none";
-  select("quality").value = "balanced";
-  input("variance").value = "0.0016";
+  select("quality").value = SSSR_KITCHEN_PRESET.quality;
+  input("variance").value = String(SSSR_KITCHEN_PRESET.varianceThreshold);
   select("lobe").value = "0";
   select("lighting").value = "all";
   input("enabled").checked = true;
@@ -351,10 +344,10 @@ on("reset-settings", () => {
   input("animate").checked = false;
   animationTime = 0;
   updateTarget(0);
-  input("roughness").value = "0.6";
-  input("strength").value = "1";
-  input("thickness").value = "0.02";
-  input("stability").value = "0.7";
+  input("roughness").value = String(SSSR_KITCHEN_PRESET.maxRoughness);
+  input("strength").value = String(SSSR_KITCHEN_PRESET.strength);
+  input("thickness").value = String(SSSR_KITCHEN_PRESET.thicknessMeters);
+  input("stability").value = String(SSSR_KITCHEN_PRESET.temporalStability);
   input("exposure").value = "1";
   applySettings();
 });
