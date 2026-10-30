@@ -7,6 +7,7 @@ examples/
   modules/
     hello-cube/                           index.html + main.ts + scene.ts + vite.config.ts
     sky-atmosphere/                       index.html + main.ts + scene.ts + vite.config.ts
+    scgi-sponza/                          固定 revision Sponza 离线 cooked SCGI 观察模块
   integrated/
     bistro-texture-compression/            index.html + main.ts + example.json + tsconfig.json + vite.config.ts
     dungeon-warkarma-texture-compression/  同结构，资源在示例自己的 assets/ 下
@@ -27,6 +28,7 @@ examples/
 | `modules/hello-cube` | 最小 GeometryProduct + Virtual Geometry 场景；薄地台、立方体、单个平行光和轨道控制 | `yarn demo:hello-cube` | 5177 |
 | `modules/hello-hdr-gltf` | Venice Mask glTF + Venice Sunset authored HDR IBL / 可见背景，含运行时输出控制 | `yarn demo:hello-hdr-gltf` | 5178 |
 | `modules/xegtao-living-room` | 完整离线客厅；白模 / 原材质 / XeGTAO 诊断视图，自由第一人称观察 | `yarn demo:ao-room` | 5179 |
+| `modules/scgi-sponza` | 固定 Khronos Sponza 离线 cooked 资产；SCGI World / Gather 与现有 debug 视图观察 | `yarn demo:scgi-sponza` | 5184 |
 | `modules/sssr-kitchen` | 程序几何反射展厅；金属球、三档粗糙度地面、Clearcoat、移动目标与 SSSR 调试 | `yarn demo:sssr-kitchen` | 5182 |
 | `modules/sky-atmosphere` | Mesa Commons 程序化户外场景；Physical Sky + VSM + FSR3 时域抗锯齿 | `yarn demo:sky` | 5175 |
 
@@ -44,6 +46,7 @@ yarn demo:dungeon        # 5176，只启动 Dungeon 示例
 yarn demo:scgi           # 5173，只启动 SCGI 实验屋
 yarn demo:hello-cube     # 5177，只启动 Hello Cube 模块
 yarn demo:hello-hdr-gltf # 5178，只启动 HDR + glTF 模块
+yarn demo:scgi-sponza    # 5184，只启动 Sponza SCGI 观察模块
 ```
 
 `yarn dev` 下各示例页面的地址：
