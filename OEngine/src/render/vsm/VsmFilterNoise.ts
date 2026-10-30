@@ -1,4 +1,4 @@
-import { deserialize_shade_image } from "../../texture/deserialize_shade_image.js";
+import { deserialize_texture_image } from "../../texture/deserialize_texture_image.js";
 import {
   packVsmFilterData,
   VSM_FILTER_NOISE_WIDTH,
@@ -17,7 +17,7 @@ export function loadVsmFilterData(): Promise<Uint8Array<ArrayBuffer>> {
       if (!response.ok) {
         throw new Error(`VSM STBN load failed: HTTP ${response.status}`);
       }
-      const image = deserialize_shade_image(await response.arrayBuffer());
+      const image = deserialize_texture_image(await response.arrayBuffer());
       if (
         image.width !== VSM_FILTER_NOISE_WIDTH ||
         image.height !== VSM_FILTER_NOISE_HEIGHT ||

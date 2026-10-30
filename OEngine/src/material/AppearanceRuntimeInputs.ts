@@ -1,4 +1,4 @@
-import type { StandardShadeMaterial } from "./StandardShadeMaterial.js";
+import type { StandardMaterial } from "./StandardMaterial.js";
 import { ChangeSignal } from "../core/Signal.js";
 
 export type AppearanceDynamicValue = readonly [number, number?, number?, number?];
@@ -46,7 +46,7 @@ export class AppearanceRuntimeInputs {
 
 /** Named Standard parameters match StandardAppearanceGraph's authoritative
  * publication names. Values are read once at the frame boundary. */
-export function standardAppearanceParameters(material: StandardShadeMaterial): ReadonlyMap<string, number> {
+export function standardAppearanceParameters(material: StandardMaterial): ReadonlyMap<string, number> {
   const p = new Map<string, number>();
   [material.diffuse_color.r, material.diffuse_color.g, material.diffuse_color.b].forEach((v, i) =>
     p.set(`base color ${i}`, v),

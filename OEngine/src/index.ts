@@ -2,7 +2,6 @@
  * 公共 API 入口：集中导出渲染器、场景、资源加载和基础类型。
  */
 
-export { AnimationClipFlags } from "./animation/AnimationClipFlags.js";
 export { BoxGeometry, buildBoxSourceGeometry } from "./geometry/BoxGeometry.js";
 export { SOURCE_DEFAULT_MATERIAL_ID, createSourceGeometry } from "./assets/SourceGeometry.js";
 export type {
@@ -219,97 +218,6 @@ export type {
 export { resolveWebCookRuntimeProfile } from "./assets/web-cook/WebCookWorkerFactory.js";
 export { WebCookWorkerPool } from "./assets/web-cook/WebCookWorkerPool.js";
 export type { WebCookWorkerPoolOptions } from "./assets/web-cook/WebCookWorkerPool.js";
-export { GeometryProductAdmissionController } from "./gpu/GeometryProductAdmission.js";
-export type { GeometryProductAdmissionControllerEvidenceV1 } from "./gpu/GeometryProductAdmission.js";
-export type { GeometryPageRegistrationOptionsV1 } from "./gpu/GeometryPageScheduler.js";
-export { GeometryPageSchedulerV1 } from "./gpu/GeometryPageScheduler.js";
-export type {
-  GeometryPageSchedulerEvidenceV1,
-  GeometryPageSchedulerOptionsV1,
-  GeometryPageUploadSinkV1
-} from "./gpu/GeometryPageScheduler.js";
-export {
-  GeometryDemandReadbackRingV1,
-  GpuGeometryDemandReadbackRingV1
-} from "./gpu/GeometryDemandReadbackRing.js";
-export type {
-  GeometryDemandReadbackResultV1,
-  GeometryDemandReadbackSlotV1,
-  GeometryDemandReadbackSlotStateV1,
-  GpuGeometryDemandReadbackRingOptionsV1
-} from "./gpu/GeometryDemandReadbackRing.js";
-export { GeometryPageStreamingRuntimeV1 } from "./gpu/GeometryPageStreamingRuntime.js";
-export type {
-  GeometryPageStreamingPollEvidenceV1,
-  GeometryPageStreamingRuntimeEvidenceV1,
-  GeometryPageStreamingRuntimeOptionsV1
-} from "./gpu/GeometryPageStreamingRuntime.js";
-export { VirtualGeometryResidency } from "./gpu/VirtualGeometryResidency.js";
-export type {
-  GeometryPageLocationV1,
-  GeometryProductGpuBindingsV1,
-  VirtualGeometryResidencyEvidenceV1,
-  VirtualGeometryResidencyOptionsV1
-} from "./gpu/VirtualGeometryResidency.js";
-export {
-  GEOMETRY_PRODUCT_RESIDENCY_PROFILE_ABI_VERSION_V1,
-  GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1,
-  GEOMETRY_PRODUCT_PORTABLE_BANK_BYTES_V1,
-  GEOMETRY_PRODUCT_BALANCED_BANK_BYTES_V1,
-  GEOMETRY_PRODUCT_HIGH_END_BANK_BYTES_V1,
-  GEOMETRY_PRODUCT_PORTABLE_CAPACITY_BYTES_V1,
-  GEOMETRY_PRODUCT_BALANCED_CAPACITY_BYTES_V1,
-  GEOMETRY_PRODUCT_HIGH_END_CAPACITY_BYTES_V1,
-  selectGeometryProductResidencyProfileV1
-} from "./gpu/GeometryProductResidencyProfile.js";
-export type {
-  GeometryProductResidencyLimitsV1,
-  GeometryProductResidencyProfileIdV1,
-  GeometryProductResidencyProfileRequestV1,
-  GeometryProductResidencyProfileOptionsV1,
-  GeometryProductResidencyProfilePlanV1,
-  GeometryProductResidencyRuntimeEvidenceV1
-} from "./gpu/GeometryProductResidencyProfile.js";
-export {
-  GEOMETRY_PRODUCT_MULTI_RUNTIME_ABI_VERSION_V1,
-  GEOMETRY_PRODUCT_MULTI_RUNTIME_MIN_CAPACITY_V1,
-  GeometryProductMultiRuntimeV1
-} from "./gpu/GeometryProductMultiRuntime.js";
-export type {
-  GeometryProductInstanceIdentityV1,
-  GeometryProductMultiRuntimeEvidenceV1,
-  GeometryProductPageStageResultV1,
-  GeometryProductPageIdentityV1,
-  GeometryProductShardHandleV1,
-  GeometryProductShardStateV1
-} from "./gpu/GeometryProductMultiRuntime.js";
-export {
-  GEOMETRY_PAGE_DEMAND_ABI_VERSION,
-  GEOMETRY_PAGE_DEMAND_HEADER_BYTES,
-  GEOMETRY_PAGE_DEMAND_RECORD_BYTES,
-  GEOMETRY_PAGE_DEMAND_MAX_QUEUE_BYTES_V1,
-  GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1,
-  GEOMETRY_PAGE_DEMAND_MASK_HEADER_BYTES_V1,
-  GEOMETRY_PAGE_DEMAND_MASK_WORD_BYTES_V1,
-  GEOMETRY_PAGE_DEMAND_MAX_MASK_BYTES_V1,
-  createGeometryPageDemandQueueV1,
-  createGeometryPageDemandMaskV1,
-  clearGeometryPageDemandMaskV1,
-  deduplicateGeometryPageDemandsV1,
-  geometryPageDemandMaskWordCountV1,
-  markGeometryPageDemandMaskV1,
-  packGeometryPageDemandHeaderV1,
-  packGeometryPageDemandV1,
-  reserveGeometryPageDemandV1,
-  unpackGeometryPageDemandHeaderV1,
-  unpackGeometryPageDemandV1
-} from "./gpu/GeometryPageDemandAbiV1.js";
-export type {
-  GeometryPageDemandV1,
-  GeometryPageDemandQueueHeaderV1,
-  GeometryPageDemandQueueStateV1,
-  GeometryPageDemandMaskStateV1
-} from "./gpu/GeometryPageDemandAbiV1.js";
 export { WebCookWorkerTransport } from "./assets/web-cook/WebCookWorkerTransport.js";
 export type {
   WebCookWorkerPort,
@@ -343,8 +251,6 @@ export type {
   RuntimeAssetValidationReport,
   RuntimeAssetValidationSeverity
 } from "./assets/RuntimeAssetPackage.js";
-// GeometryAssetPackage/GeometryCooker remain test/tool oracle modules only;
-// production consumers enter through the Product ABI below.
 export {
   DEFAULT_GEOMETRY_WORK_BUDGET,
   GeometryAdaptiveSseController,
@@ -375,12 +281,6 @@ export type {
   WebGpuSpecializationRecord
 } from "./gpu/WebGpuCapabilityRecord.js";
 export type { TextureBindingSetPolicyRecord } from "./gpu/TextureBindingSetPolicy.js";
-export { projectedGeometryErrorPixels, selectGeometryHierarchy } from "./geometry/GeometryHierarchy.js";
-export type {
-  GeometryHierarchyProjection,
-  GeometryHierarchySelection,
-  GeometryHierarchySelectionOptions
-} from "./geometry/GeometryHierarchy.js";
 export { Camera } from "./camera/Camera.js";
 export { DirectionalLight } from "./light/DirectionalLight.js";
 export { Light } from "./light/Light.js";
@@ -392,7 +292,6 @@ export type {
   FirstPersonControlsListener,
   LookInteractionStyle
 } from "./camera/FirstPersonControls.js";
-export { OrbitalCameraController } from "./camera/OrbitalCameraController.js";
 export { OrbitControls } from "./camera/OrbitControls.js";
 export { PerspectiveCamera } from "./camera/PerspectiveCamera.js";
 export { PointLight } from "./light/PointLight.js";
@@ -423,41 +322,20 @@ export {
 } from "./render/ao/AmbientOcclusionSettings.js";
 export { DEFAULT_EXPOSURE_SETTINGS } from "./render/temporal/ExposureSettings.js";
 export type { ExposureSettings, ExposureDiagnostics } from "./render/temporal/ExposureSettings.js";
-export { createRenderFrameContract } from "./render/RenderFrameContract.js";
-export type { RenderFrameContract } from "./render/RenderFrameContract.js";
-export {
-  directLightingFrame,
-  localLightWorkProduct,
-  opaqueLightingFrame,
-  requireDomain,
-  textureDomain
-} from "./render/pipeline/FrameProducts.js";
-export type {
-  FinalTemporalSurfaceFrame,
-  DirectLightingFrame,
-  LocalLightWorkProduct,
-  OpaqueLightingFrame,
-  OpaqueTemporalSurfaceFrame,
-  ReflectionFrame,
-  TemporalSurfaceFrame,
-  TextureDomain
-} from "./render/pipeline/FrameProducts.js";
-export { STATIC_GRAPHICS_ENGINE_ASSETS } from "./render/STATIC_GRAPHICS_ENGINE_ASSETS.js";
 export { Scene } from "./scene/Scene.js";
 export type { SceneChangeSnapshot, SceneTransformChange } from "./scene/SceneChangeSet.js";
-export { ShadeAnimationChannel } from "./animation/ShadeAnimationChannel.js";
-export { ShadeAnimationClip } from "./animation/ShadeAnimationClip.js";
-export { ShadeGPUCommandContext } from "./framegraph/ShadeGPUCommandContext.js";
-export { ShadeMaterial } from "./material/ShadeMaterial.js";
-export { ShadeDrawMode, ShadeDrawSide, ShadeTransparencyMode } from "./material/enums.js";
-export { ShadeTexture } from "./texture/ShadeTexture.js";
-export { ShadeDataType, ShadeImage } from "./texture/ShadeTexture.js";
-export type { ShadeDataTypeName } from "./texture/ShadeTexture.js";
-export { ShadeTextureFlags } from "./texture/ShadeTextureFlags.js";
+export { AnimationChannel } from "./animation/AnimationChannel.js";
+export { AnimationClip } from "./animation/AnimationClip.js";
+export { Material } from "./material/Material.js";
+export { DrawMode, DrawSide, TransparencyMode } from "./material/enums.js";
+export { Texture } from "./texture/Texture.js";
+export { DataType, TextureImage } from "./texture/Texture.js";
+export type { DataTypeName } from "./texture/Texture.js";
+export { TextureFlags } from "./texture/TextureFlags.js";
 export { Skin } from "./animation/Skin.js";
 export { SkinnedMesh } from "./scene/SkinnedMesh.js";
 export { SpotLight } from "./light/SpotLight.js";
-export { StandardShadeMaterial } from "./material/StandardShadeMaterial.js";
+export { StandardMaterial } from "./material/StandardMaterial.js";
 export { AppearanceMaterialDefinition } from "./material/AppearanceMaterialDefinition.js";
 export { AppearanceGraphBuilder, snapshotAppearanceTexture } from "./material/AppearanceGraph.js";
 export type {
@@ -479,13 +357,10 @@ export { cookAppearanceNormalProduct } from "./material/AppearanceNormalCooker.j
 export type { AppearanceNormalBakePair } from "./material/AppearanceNormalCooker.js";
 export { openAppearanceAssetPackage, writeAppearanceAssetPackage } from "./assets/AppearanceAssetPackage.js";
 export type { AppearanceAssetPackage, AppearanceAssetSource } from "./assets/AppearanceAssetPackage.js";
-export { create_frame_loop } from "./render/create_frame_loop.js";
-export { deserialize_scene } from "./loaders/deserialize_scene.js";
 export { load_environment_avif } from "./loaders/load_environment_avif.js";
 export { load_environment_map } from "./loaders/load_environment_map.js";
 export { load_gltf, load_gltf_web_product } from "./loaders/load_gltf.js";
 export type { LoadGltfOptions } from "./loaders/load_gltf.js";
-export { load_scene_from_url } from "./loaders/load_scene_from_url.js";
 export { openGlbRangeSource } from "./loaders/gltf/streaming/GlbRangeSource.js";
 export type {
   GlbBufferDescriptor,

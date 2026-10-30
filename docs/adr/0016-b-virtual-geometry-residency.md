@@ -2,7 +2,7 @@
 id: adr/0016-b-virtual-geometry-residency
 state: current
 verifies:
-  - project/workstreams/active
+  - docs/README.md
 ---
 # ADR-0016-B: Geometry Product Admission 与 Virtual Geometry Residency
 

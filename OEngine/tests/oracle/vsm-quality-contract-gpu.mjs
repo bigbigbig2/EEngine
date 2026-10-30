@@ -33,7 +33,7 @@ import { VsmResources } from "../../.test-dist/render/vsm/VsmResources.js";
 import { negotiateVsmCapabilities } from "../../.test-dist/render/vsm/VsmCapabilities.js";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 import { FrameGraph } from "../../.test-dist/framegraph/FrameGraph.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 
 const check = (condition, message) => {
   if (!condition) throw new Error(message);
@@ -168,7 +168,7 @@ ${SHADOW_TILE_QUERY_WGSL}
       ];
       const selected = make(48, storage, new Uint32Array([1, 1, 0, 7, 0, 0, 0, 7, 11, 0, 0, 0]));
       const evaluate = async () => {
-        const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+        const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
         tiles.encode(command, { ...frame, clipOriginExtent: [[0, 0, 64, 1 / 64]] }, selected);
         const pass = command.beginComputePass();
         pass.setPipeline(query);
@@ -260,7 +260,7 @@ ${SHADOW_TILE_QUERY_WGSL}
     device.queue.writeBuffer(resources.metaTable, 0, metas);
     const encode = async (serial, abort = false, owner = resources, projection = frame) => {
       const graph = new FrameGraph("VSM quality contract/production admission");
-      const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       const imported = (name, buffer) => graph.import_resource(name, { kind: "imported" }, buffer);
       allocate.addToGraph(graph, {
         demand: imported("raw demand", owner.requestedPages),
@@ -377,7 +377,7 @@ ${SHADOW_TILE_QUERY_WGSL}
         clipOriginExtent: frame.clipOriginExtent.map(([x, y, e, t]) => [x + e / 64, y + e / 64, e, t])
       };
       const graph = new FrameGraph("quality/roll");
-      const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       invalidation.addToGraph(graph, {
         resources,
         frame: rolledFrame,
@@ -570,7 +570,7 @@ ${SHADOW_TILE_QUERY_WGSL}
           .end();
         device.queue.submit([clear.finish()]);
         const graph = new FrameGraph("quality/receiver");
-        const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+        const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
         const imported = (name, b) => graph.import_resource(name, { kind: "imported" }, b);
         receiver.addToGraph(graph, {
           width: 8,
@@ -705,7 +705,7 @@ ${SHADOW_TILE_QUERY_WGSL}
     );
     const publishDescriptors = async (abort = false) => {
       const graph = new FrameGraph("VSM/incremental descriptor fixture"),
-        command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+        command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       const imported = (name, buffer) => graph.import_resource(name, { kind: "imported" }, buffer);
       publisher.addToGraph(graph, {
         resources,

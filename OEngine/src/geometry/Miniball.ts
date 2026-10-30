@@ -3,8 +3,8 @@
  */
 
 import { BitSet } from "../core/BitSet.js";
-import { ShadeDataType } from "../texture/ShadeDataType.js";
-import { ctorFromDataType } from "../texture/ShadeDataType.js";
+import { DataType } from "../texture/DataType.js";
+import { ctorFromDataType } from "../texture/DataType.js";
 
 export function square(e: number): number {
   return e * e;
@@ -236,9 +236,9 @@ export class AffineSupport {
     this.membership = BitSet.fixedSize(t.size());
     this.dim = e;
     this.members = new Int32Array(e + 1);
-    this.Q = new SquareMatrix(e, ShadeDataType.Float64);
+    this.Q = new SquareMatrix(e, DataType.Float64);
     this.Q.eye();
-    this.R = new SquareMatrix(e, ShadeDataType.Float64);
+    this.R = new SquareMatrix(e, DataType.Float64);
     this.u = new Float64Array(e);
     this.w = new Float64Array(e);
     this.r = 0;

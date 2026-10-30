@@ -6,7 +6,7 @@ verifies:
     - OEngine/src/render/program
     - OEngine/src/render/pipeline/RendererCore.ts
     - OEngine/src/render/surface/SurfaceV4.ts
-    - OEngine/src/framegraph/ShadeGPUCommandContext.ts
+    - OEngine/src/framegraph/GPUCommandContext.ts
     - OEngine/src/render/FrameCoordinator.ts
     - OEngine/src/gpu
     - OEngine/src/assets/geometry-product
@@ -71,7 +71,7 @@ verifies:
 | `render/program/FrameProgram.ts` 的有限 `FrameProduct`、`FrameProductFact`、`FrameProgramStage`；当前没有 GI stage | 增加 `surface-cache-gi`、`indirect-diffuse-field`；field 是多资源 publication，不能伪称一张 rgba16float。对 product fact 增加有限 compound 表示并在 lowering 验证 constituent 格式/域 |
 | `FrameProgramLowering.ts` 用 binding slots 导入资源并声明图读写；`FrameProgramBindings.ts` 传每帧 binding | GI 私有内部阶段可以在一个宏 stage 中有多个物理 pass；跨 stage 的 query/material/field/history 读写必须真实声明，不能只加一条虚假的 ready token |
 | `RendererCore.frameProgramOwners()` 组装，`render` 的提交、catch 和退休分散到各 owner | 加一个 GI owner 和同一 command 的事务登记；不由 GI finish/submit；缓存图每次绑定当前 generation，不能捕获首帧对象 |
-| `ShadeGPUCommandContext.finish()` 在 submit 后触发 `onFinished`；`FrameCoordinator` 对提交后 callback 抛错仍保留 fence | `onFinished` 是 CPU 提交后通知，不是 GPU 完成；GI commit 必须幂等、无分配、不可抛错；异常依 `wasSubmitted` 分类 |
+| `GPUCommandContext.finish()` 在 submit 后触发 `onFinished`；`FrameCoordinator` 对提交后 callback 抛错仍保留 fence | `onFinished` 是 CPU 提交后通知，不是 GPU 完成；GI commit 必须幂等、无分配、不可抛错；异常依 `wasSubmitted` 分类 |
 | `GpuScene` 的 instance table 有 current/previous transform、deformation revision；`GpuRenderWorld` 发布 Product/native material/实例集合 | 直接派生 query instance view；revision 不证明已有 skinning producer；用户本轮确认共享 skin/morph 随后续动画模块建设，不作为 SCGI-2 前置 |
 | `GeometryProductV1` schema=1，page descriptor、bootstrap/activation、完整性与流送身份，没有 query section | 增加同一 Product 家族版本化 query section及 cook/read/validate 接线，不建新资产数据库；现有字节不能被重新解释 |
 | `VirtualGeometryResidency` 管紧凑物理区间、page generation、candidate publication、回收 | query 引用相同 payload，补 query lease/refcount 与 pin reason；raster eviction 不得释放仍被 AS 引用的区间 |

@@ -1,7 +1,7 @@
 import type { TextureBindingSet } from "./TextureResidency.js";
 import { decodeGpuTextureRef, GPU_TEXTURE_REF_INVALID, GPU_TEXTURE_BANK_COUNT } from "./GpuTextureRefAbi.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
+import type { Texture } from "../texture/Texture.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
 
 export interface NativePhysicalTextureBank {
@@ -26,8 +26,8 @@ export interface NativeMaterialBankRequirement {
 export function nativeMaterialRequiredBanks(
   graph: CompiledAppearanceGraph,
   set: TextureBindingSet,
-  refs: ReadonlyMap<ShadeTexture, number>,
-  publications: ReadonlyMap<ShadeTexture, TextureSurfacePublication>
+  refs: ReadonlyMap<Texture, number>,
+  publications: ReadonlyMap<Texture, TextureSurfacePublication>
 ): readonly NativePhysicalTextureBank[] {
   const banks = new Map<number, NativePhysicalTextureBank>();
   const add = (slot: number): void => {
@@ -60,7 +60,7 @@ export function nativeMaterialRequiredBanks(
 /** Complete VT sampled union, shared by every source using a format pool. */
 export function nativeMaterialVirtualTextures(
   graph: CompiledAppearanceGraph,
-  publications: ReadonlyMap<ShadeTexture, TextureSurfacePublication>
+  publications: ReadonlyMap<Texture, TextureSurfacePublication>
 ): readonly GPUTexture[] {
   const textures = new Set<GPUTexture>();
   for (const sample of graph.samples) {

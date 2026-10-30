@@ -2,7 +2,7 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { xeGtaoDenoiseWgsl } from "../../shaders/xegtao_denoise.js";
 import type { XeGtaoPreparedFields } from "./XeGtaoPreparationPass.js";
@@ -128,7 +128,7 @@ export class XeGtaoDenoisePass {
               { binding: 5, resource: resolveTextureView(resources.get(input.prepared.normal)) }
             ]
           });
-          const pass = beginNativeComputePass(context.encoder as ShadeGPUCommandContext, 131, {
+          const pass = beginNativeComputePass(context.encoder as GPUCommandContext, 131, {
             label: `XeGTAO/denoise ${index + 1}`
           });
           pass.setPipeline(pipeline.requirePrepared());

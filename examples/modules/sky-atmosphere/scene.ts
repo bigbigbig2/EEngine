@@ -2,7 +2,7 @@ import {
   BoxGeometry,
   Mesh,
   Scene,
-  StandardShadeMaterial
+  StandardMaterial
 } from "../../../OEngine/src/index.ts";
 import { Attribute } from "../../../OEngine/src/geometry/Attribute.ts";
 import { MeshletGeometryBase } from "../../../OEngine/src/geometry/BoxGeometry.ts";
@@ -47,8 +47,8 @@ function srgbToLinear(value: number): number {
     : ((normalized + 0.055) / 1.055) ** 2.4;
 }
 
-function material(name: string, hex: number, roughness: number, metallic = 0): StandardShadeMaterial {
-  const value = new StandardShadeMaterial();
+function material(name: string, hex: number, roughness: number, metallic = 0): StandardMaterial {
+  const value = new StandardMaterial();
   value.name = name;
   value.diffuse_color.set(
     srgbToLinear((hex >>> 16) & 0xff),
@@ -157,7 +157,7 @@ export function createSkyScene() {
     name: string,
     size: readonly [number, number, number],
     position: readonly [number, number, number],
-    materialValue: StandardShadeMaterial
+    materialValue: StandardMaterial
   ): Mesh => {
     const mesh = Mesh.from(
       new BoxGeometry(size[0] * SCENE_SCALE, size[1] * SCENE_SCALE, size[2] * SCENE_SCALE),

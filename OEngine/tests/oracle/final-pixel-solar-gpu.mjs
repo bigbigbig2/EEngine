@@ -1,5 +1,5 @@
 import { FrameGraph } from "../../.test-dist/framegraph/FrameGraph.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
@@ -114,7 +114,7 @@ ${FINAL_PIXEL_SOLAR_SAMPLING_WGSL}
     const original = graph.import_resource("Sun LUT", { kind: "imported" }, texture);
     const target = graph.import_resource("Lighting container", { kind: "imported" }, directory);
     const published = addFinalPixelSolarPublication(graph, { transmittance: original, target, plan });
-    const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     const consumer = graph.add("Solar numeric consumer", {}, () => {
       const pass = command.beginComputePass();
       pass.setPipeline(pipeline);

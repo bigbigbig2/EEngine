@@ -7,7 +7,7 @@ import {
 } from "../gpu/GeometryPageDemandAbiV1.js";
 import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { HierarchicalWorkGenerator, type PreparedHierarchyWork } from "./HierarchicalWorkGenerator.js";
 import {
   MeshletWorkCandidate,
@@ -112,7 +112,7 @@ export class ShadowGeometryWork {
     job: PackedVisibilityPrepareJob,
     main: VisibilityWorkSet,
     camera: GPUBuffer,
-    command: ShadeGPUCommandContext
+    command: GPUCommandContext
   ): PreparedShadowGeometry | null {
     if (!job.shadowFrame) {
       this.release(job.runtime, command);
@@ -219,7 +219,7 @@ export class ShadowGeometryWork {
   encode(
     job: PackedVisibilityPrepareJob,
     prepared: PreparedShadowGeometry,
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     allocation: GPUBuffer
   ): void {
     if (!job.shadowFrame) {
@@ -277,7 +277,7 @@ export class ShadowGeometryWork {
     prepared.bounds.encode(command, job.shadowFrame.lightView, allocation);
   }
 
-  release(runtime: GpuRenderWorldRuntime, command: ShadeGPUCommandContext): void {
+  release(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
     const state = this.states.get(runtime);
     if (!state) {
       return;

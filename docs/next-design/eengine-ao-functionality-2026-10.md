@@ -3,7 +3,7 @@ id: eengine-ao-functionality-2026-10
 state: current
 verifies:
   files:
-    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - docs/README.md
     - OEngine/src/index.ts
     - OEngine/src/render/RendererConfig.ts
     - OEngine/src/render/pipeline/RendererCore.ts

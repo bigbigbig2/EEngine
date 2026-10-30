@@ -2,7 +2,7 @@
  * gltfTextures：解析 glTF 数据并转换为引擎运行时对象。
  */
 
-import { ShadeImage, ShadeTexture } from "../../texture/ShadeTexture.js";
+import { TextureImage, Texture } from "../../texture/Texture.js";
 import { TextureFilterType } from "../../texture/TextureFilterType.js";
 import type { GltfDocument } from "./GltfLoader.js";
 import { dedupeByHashEquals } from "./gltfDedup.js";
@@ -60,18 +60,18 @@ export interface GltfTextureDef {
 
 export function imageFromBitmap(
   bitmap: ImageBitmap | { encodedSource?: ArrayBuffer; mimeType?: string },
-): ShadeImage {
+): TextureImage {
   if ("encodedSource" in bitmap && bitmap.encodedSource)
-    return ShadeImage.fromEncodedImage(bitmap.encodedSource, bitmap.mimeType ?? "application/octet-stream");
+    return TextureImage.fromEncodedImage(bitmap.encodedSource, bitmap.mimeType ?? "application/octet-stream");
   if (!("width" in bitmap)) throw new Error("glTF image source was not loaded");
-  return ShadeImage.fromImageBitmap(bitmap);
+  return TextureImage.fromImageBitmap(bitmap);
 }
 
 export function textureFromGltf(
   texDef: GltfTextureDef,
-  images: (ShadeImage | undefined)[],
+  images: (TextureImage | undefined)[],
   samplers: GltfSamplerDef[] | undefined,
-): ShadeTexture {
+): Texture {
   let sourceIndex: number | undefined;
   const s = texDef.extensions;
   if (s !== undefined) sourceIndex = s.KHR_texture_basisu?.source ?? s.EXT_texture_webp?.source;
@@ -80,7 +80,7 @@ export function textureFromGltf(
 
   const a: GltfSamplerDef = texDef.sampler === undefined ? DEFAULT_SAMPLER : samplers![texDef.sampler]!;
 
-  const i = ShadeTexture.from(img);
+  const i = Texture.from(img);
   i.magFilter = FILTER_MAP[a.magFilter ?? -1] ?? TextureFilterType.Linear;
   i.minFilter = FILTER_MAP[a.minFilter ?? -1] ?? TextureFilterType.Linear;
   i.mipmapFilter = mipmapFilterFromMin(a.minFilter);
@@ -89,7 +89,7 @@ export function textureFromGltf(
   return i;
 }
 
-export function buildGltfTextures(doc: GltfDocument): ShadeTexture[] {
+export function buildGltfTextures(doc: GltfDocument): Texture[] {
   const rawImages = (doc.images ?? []) as ImageBitmap[];
   const u = rawImages.map(imageFromBitmap);
   const texDefs = (doc.textures ?? []) as GltfTextureDef[];

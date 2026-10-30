@@ -17,12 +17,12 @@ import {
   openAppearanceAssetPackage,
 } from "../../.test-dist/assets/AppearanceAssetPackage.js";
 import { writeRuntimeAssetPackageV2 } from "../../.test-dist/assets/RuntimeAssetManifestV2.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 
 function graph() {
   const g = new AppearanceGraphBuilder(),
     uv = g.input("uv", 2, "surface", undefined, "uv0");
-  const texel = g.texture(snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb"), uv);
+  const texel = g.texture(snapshotAppearanceTexture(new Texture(), "linear-rgb"), uv);
   g.output("normalTS", g.swizzle(texel, [0, 1, 2]));
   g.output("roughness", g.swizzle(texel, [3]));
   return compileAppearanceGraph(g.build());

@@ -4,7 +4,7 @@
 
 import { base64Decode, base64Encode } from "../core/base64Codec.js";
 import { hashArrayBuffer, hashFloat } from "../core/hashMix.js";
-import { ctorFromDataType, inferDataTypeFromArray, ShadeDataType } from "./ShadeDataType.js";
+import { ctorFromDataType, inferDataTypeFromArray, DataType } from "./DataType.js";
 
 function clamp(e: number, t: number, n: number): number {
   return e < t ? t : e > n ? n : e;
@@ -495,7 +495,7 @@ export class Sampler2D {
     try {
       return inferDataTypeFromArray(this.data as ArrayBufferView);
     } catch {
-      return Array.isArray(this.data) ? ShadeDataType.Float64 : ShadeDataType.Uint8;
+      return Array.isArray(this.data) ? DataType.Float64 : DataType.Uint8;
     }
   }
 }

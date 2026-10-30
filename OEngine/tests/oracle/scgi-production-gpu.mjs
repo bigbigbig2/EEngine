@@ -3,21 +3,21 @@ import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
 import { cookSceneGeometryProductV1 } from "../../.test-dist/assets/geometry-product/SceneGeometryCanonicalizerV1.js";
 import { createDefaultWebGeometryCookerModule } from "../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js";
-import { ShadeDrawSide } from "../../.test-dist/material/enums.js";
+import { DrawSide } from "../../.test-dist/material/enums.js";
 import {
   AppearanceGraphBuilder,
   snapshotAppearanceTexture,
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { decodeFloat16, encodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { FinalPixelLightingPublication } from "../../.test-dist/render/lighting/FinalPixelLightingPublication.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
-import { ShadeTransparencyMode } from "../../.test-dist/material/enums.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
+import { TransparencyMode } from "../../.test-dist/material/enums.js";
 import { sourceFixture, fixtureTexture, evaluationImageKernels } from "./texture-fixture.mjs";
 import { nativeSurfaceBindingGroups } from "../../.test-dist/shaders/native_surface.js";
 import { VSM_CONTROL_WORD, VSM_PROJECTION_CONSTANT_BYTES } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
@@ -85,10 +85,10 @@ export async function runScgiProductionGpuOracle(options = {}) {
   const errors = [];
   device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
   let scene = new Scene();
-  const materials = Array.from({ length: 4 }, () => new StandardShadeMaterial());
+  const materials = Array.from({ length: 4 }, () => new StandardMaterial());
   const tiled = await sourceFixture("data-rgb");
-  materials[0].texture_occlusion = ShadeTexture.fromImageSource(tiled.source);
-  materials[0].transparency_mode = ShadeTransparencyMode.AlphaTested;
+  materials[0].texture_occlusion = Texture.fromImageSource(tiled.source);
+  materials[0].transparency_mode = TransparencyMode.AlphaTested;
   materials[1].clearcoat_factor = 0.5;
   materials[2].is_unlit = true;
   const meshes = [];
@@ -118,7 +118,7 @@ export async function runScgiProductionGpuOracle(options = {}) {
     );
   }
   for (const filter of [0, 1]) {
-    const texture = ShadeTexture.fromImageSource(tiled.source);
+    const texture = Texture.fromImageSource(tiled.source);
     texture.minFilter = texture.magFilter = filter;
     baseColor = graphBuilder.operation(
       "add",
@@ -173,8 +173,8 @@ export async function runScgiProductionGpuOracle(options = {}) {
   }
   // An enclosing emissive surface makes indirect transport nonzero even with
   // no authored environment; the assertion below reads the actual field.
-  const enclosure = new StandardShadeMaterial();
-  enclosure.draw_side = ShadeDrawSide.Double;
+  const enclosure = new StandardMaterial();
+  enclosure.draw_side = DrawSide.Double;
   enclosure.emissive_factor.set(0.7, 0.3, 0.1);
   scene.add(Mesh.from(new BoxGeometry(12, 12, 12), enclosure));
   const light = new PointLight();
@@ -539,7 +539,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           },
         });
         const directory = new FinalPixelLightingPublication(projected, renderer.graphics);
-        const command = ShadeGPUCommandContext.create(
+        const command = GPUCommandContext.create(
           renderer.graphics,
           "GraphicsContext/one-shot-maintenance",
         );
@@ -780,7 +780,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       renderer.setAmbientOcclusionSettings({ enabled: false });
       renderer.setScreenSpaceReflectionsSettings({ enabled: false });
       scene = new Scene();
-      const unlit = new StandardShadeMaterial();
+      const unlit = new StandardMaterial();
       unlit.is_unlit = true;
       unlit.diffuse_color.set(0.5, 0.25, 0.125, 1);
       scene.add(Mesh.from(new BoxGeometry(), unlit));
@@ -934,7 +934,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.equal(renderer._scgi, null, "empty scene retires the last GI domain after replacement submit");
     await tick();
     const alternate = new Scene();
-    const alternateMaterial = new StandardShadeMaterial();
+    const alternateMaterial = new StandardMaterial();
     alternateMaterial.emissive_factor.set(1, 0, 0);
     alternate.add(Mesh.from(new BoxGeometry(), alternateMaterial));
     const alternateProduct = await cookSceneGeometryProductV1(alternate, {

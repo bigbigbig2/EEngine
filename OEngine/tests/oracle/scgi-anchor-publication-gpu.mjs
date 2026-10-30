@@ -8,7 +8,7 @@ import {
   RenderPipelineCache
 } from "../../.test-dist/gpu/GPUDescriptorCaches.js";
 import { GPUSamplerCache } from "../../.test-dist/gpu/GPUSamplerCache.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { lowerStandardAppearanceGraph } from "../../.test-dist/material/StandardAppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { FrameInstanceTransforms } from "../../.test-dist/render/FrameInstanceTransforms.js";
@@ -112,7 +112,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
     });
     const upload = scgiCommand(graphics);
     let handle = scene.instantiate(source(), upload);
-    const material = new StandardShadeMaterial();
+    const material = new StandardMaterial();
     native = new GpuNativeMaterialScene(
       graphics,
       [

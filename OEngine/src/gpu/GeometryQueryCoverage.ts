@@ -3,7 +3,7 @@ import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "./GpuInstanceAbi.js";
 import type { GeometryQueryGeometryLease } from "./VirtualGeometryResidency.js";
 import type { GeometryQueryInstanceSnapshot } from "./GeometryQueryInstanceSnapshot.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import {
   GEOMETRY_QUERY_DOMAIN_WGSL,
@@ -212,7 +212,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
   }
 
-  encode(command: ShadeGPUCommandContext): void {
+  encode(command: GPUCommandContext): void {
     if (this.destroyed || command.closed || command.device !== this.device || !this.source.valid) {
       throw new Error("Query coverage requires its live captured scene");
     }

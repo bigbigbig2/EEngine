@@ -9,8 +9,8 @@ import { fmax, fmin } from "../core/math/mathUtils.js";
 import { Vec3 } from "../core/math/Vec3.js";
 import type { Mesh } from "./Mesh.js";
 import type { Light } from "../light/Light.js";
-import type { ShadeMaterial } from "../material/ShadeMaterial.js";
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
+import type { Material } from "../material/Material.js";
+import type { Texture } from "../texture/Texture.js";
 import { SceneChangeSet, type SceneChangeSnapshot } from "./SceneChangeSet.js";
 import { PhysicalEnvironmentInput } from "../render/environment/PhysicalEnvironmentState.js";
 
@@ -803,7 +803,7 @@ export class SceneInstances {
   private _version = 0;
   private _meshCache: Mesh[] = [];
   private _meshCacheVersion = -1;
-  private _matCache: ShadeMaterial[] = [];
+  private _matCache: Material[] = [];
   private _matCacheVersion = -1;
 
   get version(): number {
@@ -830,9 +830,9 @@ export class SceneInstances {
     return this._meshCache;
   }
 
-  get materials(): ShadeMaterial[] {
+  get materials(): Material[] {
     if (this._matCacheVersion !== this._version) {
-      const set = new Set<ShadeMaterial>();
+      const set = new Set<Material>();
       for (const m of this.instances) set.add(m.material);
       this._matCache = Array.from(set);
       this._matCacheVersion = this._version;
@@ -894,7 +894,7 @@ export class SceneLights {
   private readonly _elements: Light[] = [];
   private readonly _elementSet = new Set<Light>();
   private _version = 0;
-  private _environment!: ShadeTexture;
+  private _environment!: Texture;
 
   get version(): number {
     return this._version;
@@ -908,10 +908,10 @@ export class SceneLights {
     return this._elements;
   }
 
-  get environment(): ShadeTexture {
+  get environment(): Texture {
     return this._environment;
   }
-  set environment(e: ShadeTexture) {
+  set environment(e: Texture) {
     if (this._environment === e) return;
     this._environment = e;
     this._version++;

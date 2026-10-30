@@ -6,7 +6,7 @@ import {
 } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { VsmGenerationState } from "./VsmGeneration.js";
 import type { VsmResources } from "./VsmResources.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -93,7 +93,7 @@ export class VsmInvalidationPass {
     );
     const node = graph.add("VSM/publish invalidation facts", input, (data, resources, context) => {
       const state = data.state;
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       const generationBuffer = resources.get(generationResource) as GPUBuffer;
       const overflowBuffer = resources.get(overflowResource) as GPUBuffer;
       const flags =

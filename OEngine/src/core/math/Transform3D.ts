@@ -231,13 +231,6 @@ export class Transform3D {
   static readonly typeName = "Transform";
   readonly isTransform = true;
 
-  static adjustRotation(e: Quat, t: { x: number; y: number; z: number }, n = Infinity): void {
-    console.warn("deprecated, use Transform.rotation.rotateTowards instead");
-    const r = new Quat();
-    r.lookRotation(t);
-    e.rotateTowards(r, n);
-  }
-
   equals(other: Transform3D): boolean {
     return (
       this.position.equals(other.position) &&

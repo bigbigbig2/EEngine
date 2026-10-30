@@ -7,7 +7,7 @@ import {
 import { SHADOW_BOUNDS_HEADER_BYTES, SHADOW_BOUNDS_STRIDE } from "../gpu/GpuShadowBoundsAbi.js";
 import { shadowMeshletBoundsWgsl } from "../shaders/shadow_meshlet_bounds.js";
 import type { PreparedMeshletWorkCandidate } from "./MeshletWorkCandidate.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { ResourceAccounting, ResourceHandle } from "../gpu/ResourceAccounting.js";
 
 const boundsPipelines = new WeakMap<GPUDevice, Map<boolean, ReturnType<typeof createBoundsPipelines>>>();
@@ -190,7 +190,7 @@ export class ShadowMeshletBounds {
     void device.lost.then(() => this.destroy());
   }
 
-  encode(command: ShadeGPUCommandContext, lightView: ArrayLike<number>, allocation: GPUBuffer): void {
+  encode(command: GPUCommandContext, lightView: ArrayLike<number>, allocation: GPUBuffer): void {
     let dispatchGroup = this.dispatchGroups.get(allocation);
     if (!dispatchGroup) {
       dispatchGroup = this.device.createBindGroup({

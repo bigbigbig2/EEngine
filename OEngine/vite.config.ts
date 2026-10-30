@@ -14,18 +14,18 @@ const sourcePackage = JSON.parse(readFileSync(path.resolve(root, "package.json")
   exports: Record<string, string>;
 };
 
-const distributableExports = { ".": { types: "./types/index.d.ts", import: "./shade-reconstructed.js" } };
+const distributableExports = { ".": { types: "./types/index.d.ts", import: "./eengine.js" } };
 
 const distributablePackage = {
   name: sourcePackage.name,
   version: sourcePackage.version,
   description: sourcePackage.description,
   type: "module",
-  main: "./shade-reconstructed.js",
-  module: "./shade-reconstructed.js",
+  main: "./eengine.js",
+  module: "./eengine.js",
   types: "./types/index.d.ts",
   exports: distributableExports,
-  sideEffects: ["./shade-reconstructed.js"]
+  sideEffects: ["./eengine.js"]
 };
 
 const nativeAssets = [
@@ -40,19 +40,11 @@ const nativeAssets = [
     "web-cook/oengine-web-geometry-cooker.wasm",
     "src/assets/web-cook/wasm/vendor/oengine-web-geometry-cooker.wasm"
   ],
-  ["assets/textures/stbn_unitvec1.bin", "src/render/assets/textures/stbn_unitvec1.bin"],
-  ["assets/textures/stbn_unitvec2.bin", "src/render/assets/textures/stbn_unitvec2.bin"],
-  ["assets/textures/stbn_unitvec3.bin", "src/render/assets/textures/stbn_unitvec3.bin"],
-  ["assets/textures/stbn_vec1.bin", "src/render/assets/textures/stbn_vec1.bin"],
-  ["assets/textures/stbn_vec2.bin", "src/render/assets/textures/stbn_vec2.bin"],
-  ["assets/textures/stbn_vec3.bin", "src/render/assets/textures/stbn_vec3.bin"],
-  ["assets/textures/split_sum.bin", "src/render/assets/textures/split_sum.bin"]
+  ["assets/textures/stbn_vec1.bin", "src/render/assets/textures/stbn_vec1.bin"]
 ] as const;
 
-const textureAssetUrlSource = "new URL(`./assets/textures/${name}`, import.meta.url).href";
-const textureAssetUrlPlaceholder = "globalThis.__shade_re_texture_asset_url__(name)";
 const avifWasmUrlSource = 'new URL("avif_dec.wasm", import.meta.url).href';
-const avifWasmUrlPlaceholder = "globalThis.__shade_re_avif_wasm_url__";
+const avifWasmUrlPlaceholder = "globalThis.__eengine_avif_wasm_url__";
 
 /**
  * Native asset URLs must remain relative to the installed module so a
@@ -60,16 +52,9 @@ const avifWasmUrlPlaceholder = "globalThis.__shade_re_avif_wasm_url__";
  * library build, then restore them in the emitted bundle.
  */
 const preserveConsumerAssetUrls = {
-  name: "shade-preserve-consumer-asset-urls",
+  name: "eengine-preserve-consumer-asset-urls",
   enforce: "pre" as const,
   load(id: string) {
-    if (id.endsWith("/render/STATIC_GRAPHICS_ENGINE_ASSETS.ts")) {
-      const code = readFileSync(id, "utf8");
-      if (!code.includes(textureAssetUrlSource)) {
-        throw new Error("STATIC_GRAPHICS_ENGINE_ASSETS URL contract not found");
-      }
-      return code.replace(textureAssetUrlSource, textureAssetUrlPlaceholder);
-    }
     if (id.endsWith("/loaders/avifDecoderModule.ts")) {
       const code = readFileSync(id, "utf8");
       if (!code.includes(avifWasmUrlSource)) {
@@ -80,12 +65,7 @@ const preserveConsumerAssetUrls = {
     return null;
   },
   renderChunk(code: string) {
-    const texturePattern = /globalThis\.__shade_re_texture_asset_url__\(([^)]+)\)/g;
-    let restored = code.replace(
-      texturePattern,
-      (_match, name: string) => `new URL(\`./assets/textures/\${${name}}\`, import.meta.url).href`
-    );
-    restored = restored.replaceAll(avifWasmUrlPlaceholder, avifWasmUrlSource);
+    const restored = code.replaceAll(avifWasmUrlPlaceholder, avifWasmUrlSource);
     return restored === code ? null : { code: restored, map: null };
   }
 };
@@ -98,7 +78,7 @@ export default defineConfig({
     preserveConsumerAssetUrls,
     imageWorkerAssets(),
     {
-      name: "shade-native-assets",
+      name: "eengine-native-assets",
       generateBundle() {
         this.emitFile({
           type: "asset",
@@ -120,9 +100,9 @@ export default defineConfig({
       entry: {
         index: path.resolve(root, "src/index.ts")
       },
-      name: "ShadeReconstructed",
+      name: "EEngine",
       formats: ["es"],
-      fileName: (_format, entryName) => (entryName === "index" ? "shade-reconstructed.js" : `${entryName}.js`)
+      fileName: (_format, entryName) => (entryName === "index" ? "eengine.js" : `${entryName}.js`)
     },
     outDir: "dist",
     emptyOutDir: true,

@@ -20,7 +20,7 @@ import {
   type WebCookProductPublicationTiming
 } from "../../../OEngine/src/index.ts";
 import { materialTextureLeaves } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
-import { ShadeTransparencyMode } from "../../../OEngine/src/material/enums.ts";
+import { TransparencyMode } from "../../../OEngine/src/material/enums.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
 import {
   createElement,
@@ -104,7 +104,7 @@ let renderer: Renderer | undefined;
 let devtoolsHost: ReturnType<typeof createDevToolsHost> | null = null;
 let asset: WebCookRuntimeAsset | undefined;
 let handles: { settled: () => Promise<unknown> } | undefined;
-const coldMaterialBatches = new Set<readonly import("../../../OEngine/src/material/StandardShadeMaterial.ts").StandardShadeMaterial[]>();
+const coldMaterialBatches = new Set<readonly import("../../../OEngine/src/material/StandardMaterial.ts").StandardMaterial[]>();
 let loading: Promise<{ settled: () => Promise<unknown> }> | undefined;
 let cooked: Awaited<ReturnType<typeof loadCookedScene>> | undefined;
 let controls: FirstPersonControls | undefined;
@@ -174,7 +174,7 @@ function snapshot() {
     leaves.map((t) => [t.image_source?.identity, t.image_source?.directory])
   );
   const masks =
-    runtime?.materials.filter((m) => m.transparency_mode === ShadeTransparencyMode.AlphaTested) ?? [];
+    runtime?.materials.filter((m) => m.transparency_mode === TransparencyMode.AlphaTested) ?? [];
   const quality = {
     productCount: [...products.values()].filter(Boolean).length,
     textureLeafCount: leaves.length,

@@ -2,15 +2,15 @@
 
 用户2026-10-16的持续协作要求：只使用本仓库 `.agents/skills/` 内的 skill，不调用仓库外 skill；不使用子 agent。参考资料和工具不等同于 skill，仍按下文来源与验证要求使用。
 
-目标是极致 GPU 性能、现代 GPU-Driven、WebGPU Native、AAA 画质与可持续扩展，低内存设备按实际工作集与能力分档；按用户2026-10-17要求，不承诺 GTX 1650 Ti 4GB 能运行复杂大场景或全效果。全局架构不变量依据 [V4 Native Shading 母稿](docs/next-design/eengine-v4-native-shading-2026-10.md)；当前模块唯一设计/执行依据读取 [workstream.authority](project/workstreams/active/eengine-next-clean-rebuild.yaml)，Texture Compression 分别使用 [Texture 设计](docs/next-design/eengine-v4-texture-compression-2026-10.md)与 [Texture 执行计划](docs/next-execution/eengine-v4-texture-compression-execution-2026-10.md)。当前大模块只读 workstream.currentSlice，详细单元状态只读对应执行计划；入口文件不复制状态。
+目标是极致 GPU 性能、现代 GPU-Driven、WebGPU Native、AAA 画质与可持续扩展，低内存设备按实际工作集与能力分档；按用户2026-10-17要求，不承诺 GTX 1650 Ti 4GB 能运行复杂大场景或全效果。全局架构不变量依据 [V4 Native Shading 母稿](docs/next-design/eengine-v4-native-shading-2026-10.md)；当前模块设计/执行入口读取 [文档导航](docs/README.md)，Texture Compression 分别使用 [Texture 设计](docs/next-design/eengine-v4-texture-compression-2026-10.md)与 [Texture 执行计划](docs/next-execution/eengine-v4-texture-compression-execution-2026-10.md)。详细单元状态只读对应执行计划；入口文件不复制状态。
 
 源码是当前实现事实的最高依据；文档采纳不证明代码切换、性能、claim 或来源 adoption。R3/R4 的 Surface C、General VM、六 signal、全局 closure cache/history、proof/store/reference 规则已退为历史，不再约束未来生产架构。旧数值失败不被追认为修复；存活语义按当前模块执行计划迁移新 owner。
 
-当前按用户2026-10-14的方向先完善功能效果，再对完整组合集中优化性能。workstream.roadmap 保留总体粗设计/粗执行入口，workstream.authority 只导航当前模块唯一设计/执行一对；粗计划不预建未来模块详案。用户启动一个模块后，依据当时源码细设计，再按该轮授权实施并闭合，结束停在下一模块边界。V5 已完成实现保留，未完成的正式性能资格延期，不作为 AO、VT 等新功能的统一启动前置。每个模块仍需完成真实正确性、能力/容量、生命周期与必要成本检查；新增效果允许增加有界的必要工作，不因缺少相对“关闭效果”的净提速而拒绝功能开发。
+当前按用户2026-10-14的方向先完善功能效果，再对完整组合集中优化性能。[文档导航](docs/README.md)保留总体路线与当前模块设计/执行入口；粗计划不预建未来模块详案。用户启动一个模块后，依据当时源码细设计，再按该轮授权实施并闭合，结束停在下一模块边界。V5 已完成实现保留，未完成的正式性能资格延期，不作为 AO、VT 等新功能的统一启动前置。每个模块仍需完成真实正确性、能力/容量、生命周期与必要成本检查；新增效果允许增加有界的必要工作，不因缺少相对“关闭效果”的净提速而拒绝功能开发。
 
 ## 开发节奏
 
-1. 用 `node tools/vibe.mjs context <path>` 查询 owner/文档入口，阅读当前源码、直接消费者和近目录约束。导航不是许可或验证门禁。
+1. 阅读当前源码、直接消费者和近目录 AGENTS.md，按需查 [文档导航](docs/README.md)。不恢复已退休的 Project OS、domain/workstream YAML 或 changed-coverage 门禁。
 2. 按当前 architecture unit 连续完成 producer→产品→全部直接 consumer、绑定/reset/capacity、提交/中止/重试与退休。替换已有架构时先完整构建并验证新闭包，再于一个原子单元切换全部 production ownership 并立即删除旧依赖；不逐步迁移 production consumers。阶段内允许暂时不可运行，稳定边界仅一套生产 ownership；Git 用于追溯，不建 A/B bridge、adapter 或 fallback VM。
 3. 开发中按需要 typecheck、shader compile、build 或极小 targeted/oracle；不每 patch 跑全套、browser、benchmark、evidence、claims、clean revision 或文档门禁。阶段内可临时断链，单元结束修复真实编译失败并闭合实际产品。按用户2026-10-17再次确认，优先连续实现新架构；不按宽泛文件名扫整类测试，不为无关测试修复、旧ABI兼容或完整Renderer宿主反复中断当前开发。
 4. 单元实现完成后做 architecture review，并集中进行与改动直接相关的编译及少量独立语义/生命周期检查；GPU算法按需用最小真实GPU输入→输出验证，GPU作业串行。既有未受影响结果不反复重跑。实际模块基本连通后，再集中做新鲜build:test、完整接线/画面、组合生命周期、资源上界与粗粒度成本检查；不要求每个前置单元先通过完整Renderer宿主。功能模块不要求先通过整 Renderer FPS/净收益验收。保存原失败、分类定位根因、局部修复并重跑受影响验证；尚未运行的集成验证明确归属后续集成阶段，不冒称通过。
@@ -38,8 +38,8 @@
 
 ## 文档、目录与提交
 
-`docs/**` frontmatter 必须声明 `state: current/history/generated`，current 声明 `verifies.files`。改 docs 后运行 `node tools/docs-verify.mjs`；history 只供追溯，不能当 current authority。设计/执行各一份 renderer authority；不增重复 progress/status。`docs/domains/`只记录已实现事实，真实代码切换后更新；稳定 ABI/跨 owner 合同再写 `docs/specs/`、`docs/contracts/`。
+`docs/**` frontmatter 必须声明 `state: current/history/generated`，current 声明 `verifies.files`。改 docs 后核对直接链接与源码引用；文档治理 CLI 已退休，不为历史 frontmatter 新建门禁。history 只供追溯，不能当 current authority。设计/执行各一份 renderer authority；不增重复 progress/status。`docs/domains/`只记录已实现事实，真实代码切换后更新；稳定 ABI/跨 owner 合同再写 `docs/specs/`、`docs/contracts/`。
 
-`docs/next-design/`放目标，`docs/next-execution/`放单元与实施结果，`project/domains/`放路由，`project/workstreams/active/`只放当前模块导航/少量规则/延期分类；`docs/porting/`记录来源；`validation/`、`project/claims/`、`checks/`是显式验证机制，生成 registry/evidence/status 不是设计依据。无需为中间状态制造文档或伪测试。
+`docs/next-design/`放目标，`docs/next-execution/`放单元与实施结果，`docs/porting/`记录来源；`OEngine/tests/`、`validation/`和显式 GPU oracle 承担验证；浏览器 registry 与诊断 artifact 不是设计依据。无需为中间状态制造文档或伪测试。
 
 Commit message 使用中文，标题写对象与意图，正文写动机、范围、实际验证和未运行原因；一个提交一个连贯意图。近目录 AGENTS 可补充 owner 约束，旧文档/规则不得覆盖用户授权的 V4 方向与本开发节奏。

@@ -3,7 +3,7 @@ import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
@@ -107,7 +107,7 @@ export class AerialPerspectivePass {
     },
   ): ResourceId {
     const node = graph.add("Environment/Aerial Perspective", input, (_data, resources, context) => {
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       const bind = this.bindGroups.create(this.device, {
         layout: this.layout,
         entries: [

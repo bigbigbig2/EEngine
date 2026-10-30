@@ -1,7 +1,7 @@
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import type { AppearanceAssetField } from "../assets/AppearanceAssetPackage.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 
 export interface NativePackedProductField {
   /** Exact half-component offsets, including every original mip. */
@@ -34,7 +34,7 @@ export class NativeMaterialProducts {
   constructor(
     device: GPUDevice,
     graphs: readonly CompiledAppearanceGraph[],
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     maximumPayloadBytes = 256 * 1024 * 1024,
     maximumUploadBytes = 258 * 1024 * 1024,
     private readonly accounting?: ResourceAccounting

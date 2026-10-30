@@ -15,27 +15,14 @@ const registryPath = resolve(validationRoot, "registry.generated.json");
 const registryBytes = await readFile(registryPath);
 const registry = requireValidRegistry(JSON.parse(registryBytes.toString("utf8")));
 const caseId = process.argv[2];
-if (process.argv.includes("--accept")) {
-  throw new Error(
-    "`--accept` was retired with the claim layer (2026-10-05). It required a " +
-      "claim-promotion policy and a check-receipt report that no longer exist. " +
-      "Run the case without --accept to get a diagnostic result; formal evidence " +
-      "is currently produced by `node tools/vibe.mjs verify --full`."
-  );
-}
+if (process.argv.length !== 3) throw new Error("Usage: node src/runner/run-case.mjs <case-id>");
 const selectedCase = registry.cases.find((item) => item.id === caseId);
 if (!selectedCase) {
   throw new Error(
     `Unknown case '${caseId ?? ""}'. Expected one of: ${registry.cases.map(({ id }) => id).join(", ")}`
   );
 }
-// The claim-promotion acceptance path was retired with the claim layer
-// (2026-10-05). It required `selectedCase.evidenceRole === "promotion"`, a
-// clean worktree, and a `validation/evidence/verification.json` report with
-// passing check receipts — and it had no report writer any more, so `--accept`
-// could only ever throw. What remains is the diagnostic runner: it still gates
-// on freshness, identity, browser errors, page outcome, dispose and artifact
-// ownership, which is where the real verification value was.
+// Validate freshness, identity, browser errors, assertions, disposal and artifacts.
 const git = (...args) => execFileSync("git", args, { cwd: repositoryRoot, encoding: "utf8" }).trim();
 const commit = git("rev-parse", "HEAD");
 const tree = git("rev-parse", "HEAD^{tree}");

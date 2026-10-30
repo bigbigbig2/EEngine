@@ -4,12 +4,12 @@
 
 import type { Node3D } from "../scene/Node3D.js";
 import type { Skin } from "../animation/Skin.js";
-import type { ShadeAnimationClip } from "../animation/ShadeAnimationClip.js";
+import type { AnimationClip } from "../animation/AnimationClip.js";
 
 export class SceneBundle {
   scenes: Node3D[] = [];
   skins: Skin[] = [];
-  clips: ShadeAnimationClip[] = [];
+  clips: AnimationClip[] = [];
 
   declare readonly isSceneBundle: true;
 }

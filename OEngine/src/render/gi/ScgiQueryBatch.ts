@@ -1,6 +1,6 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { ScgiQueryHitWork } from "./ScgiQueryHitWork.js";
 import { ScgiQueryRayCount } from "./ScgiQueryRayCount.js";
 import { ScgiQueryRouteWork } from "./ScgiQueryRouteWork.js";
@@ -41,7 +41,7 @@ export class ScgiQueryBatch {
   private destroyed = false;
   private inFlight = 0;
   private poisoned = false;
-  private readonly commands = new WeakSet<ShadeGPUCommandContext>();
+  private readonly commands = new WeakSet<GPUCommandContext>();
   private emptyScene: { pipeline: GPUComputePipeline; group: GPUBindGroup; settings: GPUBuffer } | undefined;
   private resolve: { pipeline: GPUComputePipeline; group: GPUBindGroup } | undefined;
   private usesVirtualTextures = false;
@@ -455,7 +455,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     this.resolve = { pipeline, group };
   }
 
-  encode(command: ShadeGPUCommandContext): void {
+  encode(command: GPUCommandContext): void {
     if (
       this.destroyed ||
       this.poisoned ||
@@ -537,7 +537,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   updateView(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     view: ArrayLike<number>,
     camera: ArrayLike<number>,
     coneWidth: number,

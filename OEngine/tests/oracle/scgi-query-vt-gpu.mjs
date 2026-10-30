@@ -10,13 +10,13 @@ import {
   RenderPipelineCache,
 } from "../../.test-dist/gpu/GPUDescriptorCaches.js";
 import { GPUSamplerCache } from "../../.test-dist/gpu/GPUSamplerCache.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import {
   AppearanceGraphBuilder,
   snapshotAppearanceTexture,
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 import { ScgiQueryScene } from "../../.test-dist/render/gi/ScgiQueryScene.js";
 import { ScgiQueryBatch } from "../../.test-dist/render/gi/ScgiQueryBatch.js";
 import { ScgiQueryTraversal } from "../../.test-dist/render/gi/ScgiQueryTraversal.js";
@@ -58,7 +58,7 @@ async function checkFullDescriptors(device, graphics, scene, batch, output, tile
     };
     // Six ordinary RGB sampler classes: three wrap modes x nearest/linear.
     for (let index = 0; index < 14; index++) {
-      const texture = new ShadeTexture();
+      const texture = new Texture();
       texture.wrapS = texture.wrapT = index % 3;
       texture.minFilter = texture.magFilter = Math.floor(index / 3) % 2;
       const gpu = device.createTexture({
@@ -80,7 +80,7 @@ async function checkFullDescriptors(device, graphics, scene, batch, output, tile
     // Both VT sampler classes share the existing table/atlas: 14+2 textures,
     // and six ordinary + two VT samplers is the RGB Native route maximum.
     for (const filter of [0, 1]) {
-      const texture = ShadeTexture.fromImageSource(tiled);
+      const texture = Texture.fromImageSource(tiled);
       texture.minFilter = texture.magFilter = filter;
       publications.set(texture, publication);
       add(texture);
@@ -189,8 +189,8 @@ export async function runScgiQueryVtGpuOracle(device) {
   let cold;
   try {
     cold = await sourceFixture();
-    const material = new StandardShadeMaterial();
-    material.texture_occlusion = ShadeTexture.fromImageSource(cold.source);
+    const material = new StandardMaterial();
+    material.texture_occlusion = Texture.fromImageSource(cold.source);
     const graph = new AppearanceGraphBuilder();
     const uv = graph.input("uv0", 2, "surface", undefined, "uv0");
     const sample = graph.texture(snapshotAppearanceTexture(material.texture_occlusion, "linear-rgb"), uv);

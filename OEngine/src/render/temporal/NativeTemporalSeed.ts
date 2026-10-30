@@ -3,7 +3,7 @@ import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { resolveGpuEncoder } from "../../framegraph/FrameGraph.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { packNativeTemporalSeedView, NATIVE_TEMPORAL_ALLOCATION_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL } from "../../shaders/native_temporal_seed.js";
@@ -72,7 +72,7 @@ export class NativeTemporalSeed {
   private retiredBytes = 0;
   private invalid = true;
   private destroyed = false;
-  private attached: ShadeGPUCommandContext | null = null;
+  private attached: GPUCommandContext | null = null;
   private classified = false;
   private consumer: "classification" | "surface-writer" = "classification";
   private submittedPreviousValid = false;
@@ -239,7 +239,7 @@ export class NativeTemporalSeed {
   /** Binding this transaction to the actual shared command prevents callers
    * from advancing roles on encoding, abort or a deferred frame. */
   attach(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     consumer: "classification" | "surface-writer" = "classification"
   ): void {
     if (!this.prepared || this.attached || command.closed || command.device !== this.device) {
@@ -263,14 +263,14 @@ export class NativeTemporalSeed {
   /** With AA disabled, the complete Surface writer proves identity publication.
    * No unused full-screen classification or color history is needed. */
   acceptSurfaceWrite(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     products: Pick<NativeTemporalSeedFrame, "seed" | "response" | "identity">
   ): void {
     this.acceptProducts(command, products, "surface-writer");
   }
 
   private acceptProducts(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     products: Pick<NativeTemporalSeedFrame, "seed" | "response" | "identity"> &
       Partial<Pick<NativeTemporalSeedFrame, "previousIdentity">>,
     consumer: "surface-writer"

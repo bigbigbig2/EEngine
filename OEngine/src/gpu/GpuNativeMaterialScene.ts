@@ -1,12 +1,12 @@
 import type { SssrProfile } from "../render/reflections/SssrAbi.js";
 import { prepareVsmGeometryProfile } from "../render/vsm/VsmGeometryRaster.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import { appearanceCoatIsAbsent } from "../material/AppearanceGraphCompiler.js";
 import { standardAppearanceParameters } from "../material/AppearanceRuntimeInputs.js";
-import type { StandardShadeMaterial } from "../material/StandardShadeMaterial.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
 import { observeNativeMaterial } from "../material/NativeMaterialMutation.js";
-import { ShadeTransparencyMode } from "../material/enums.js";
+import { TransparencyMode } from "../material/enums.js";
 import {
   lowerNativeMaterial,
   nativeMaterialDynamicInputs,
@@ -21,7 +21,7 @@ import {
 import { nativeVisibilityShader } from "../shaders/native_visibility.js";
 import { nativeVisibilityPipelineDescriptor } from "../render/surface/NativeVisibilityPass.js";
 import type { NativeSurfaceRoute } from "../render/surface/SurfaceV4.js";
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
+import type { Texture } from "../texture/Texture.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 import {
   GpuNativeMaterialPublication,
@@ -46,10 +46,10 @@ import {
 
 export interface NativeSceneMaterialSource {
   readonly materialSlot: number;
-  readonly material: StandardShadeMaterial;
+  readonly material: StandardMaterial;
   readonly textureBindingSetId: number;
   readonly graph: CompiledAppearanceGraph;
-  readonly textureRefs: ReadonlyMap<ShadeTexture, number>;
+  readonly textureRefs: ReadonlyMap<Texture, number>;
 }
 
 interface Snapshot {
@@ -89,7 +89,7 @@ interface MaterialBindingSnapshot {
 export interface NativeSceneQueryLease {
   readonly valid: boolean;
   /** Current frame publication identity, separate from retained resource life. */
-  isCurrent(command: ShadeGPUCommandContext): boolean;
+  isCurrent(command: GPUCommandContext): boolean;
   readonly revision: number;
   readonly publication: GpuNativeMaterialPublication;
   readonly sources: readonly NativeMaterialPublicationSource[];
@@ -111,7 +111,7 @@ export class GpuNativeMaterialScene {
   private active: Snapshot | null = null;
   private candidate: Snapshot | null = null;
   private prepared: Snapshot | null = null;
-  private preparedCommand: ShadeGPUCommandContext | null = null;
+  private preparedCommand: GPUCommandContext | null = null;
   private error: unknown;
   private stopped = false;
   private resident = false;
@@ -136,9 +136,9 @@ export class GpuNativeMaterialScene {
     private readonly graphics: GraphicsContext,
     private readonly materialSources: readonly NativeSceneMaterialSource[],
     private readonly bindingSets: () => readonly TextureBindingSet[],
-    private readonly mipRanges: ReadonlyMap<ShadeTexture, readonly [number, number]>,
-    private readonly texturePublications: ReadonlyMap<ShadeTexture, TextureSurfacePublication>,
-    command: ShadeGPUCommandContext,
+    private readonly mipRanges: ReadonlyMap<Texture, readonly [number, number]>,
+    private readonly texturePublications: ReadonlyMap<Texture, TextureSurfacePublication>,
+    command: GPUCommandContext,
     private readonly productGeometry: boolean,
     private readonly physicalSun: boolean,
     initialReflectionProfile: SssrProfile = "off",
@@ -223,7 +223,7 @@ export class GpuNativeMaterialScene {
     return snapshot.bindings;
   }
 
-  retainQuery(command?: ShadeGPUCommandContext): NativeSceneQueryLease {
+  retainQuery(command?: GPUCommandContext): NativeSceneQueryLease {
     if (command !== undefined && (command.closed || command.device !== this.graphics.device)) {
       throw new Error("Query material snapshot requires its live device and command");
     }
@@ -271,7 +271,7 @@ export class GpuNativeMaterialScene {
       get valid() {
         return !released && !poisoned && !owner.destroyed && publication.valid && textures.valid;
       },
-      isCurrent: (frameCommand: ShadeGPUCommandContext): boolean =>
+      isCurrent: (frameCommand: GPUCommandContext): boolean =>
         !released &&
         !poisoned &&
         !owner.destroyed &&
@@ -382,7 +382,7 @@ export class GpuNativeMaterialScene {
   }
 
   /** Returns alpha invalidation conservatively; the VSM owner owns its history. */
-  prepareFrame(command: ShadeGPUCommandContext): boolean {
+  prepareFrame(command: GPUCommandContext): boolean {
     const selected = this.candidate ?? this.active;
     if (selected === null || !selected.ready || this.prepared !== null || command.closed) {
       throw new Error("Native scene frame requires a completely ready publication");
@@ -472,7 +472,7 @@ export class GpuNativeMaterialScene {
       resolved.map((entry, index) => {
         const source = this.materialSources[index]!;
         const graph =
-          source.material.transparency_mode === ShadeTransparencyMode.AlphaTested
+          source.material.transparency_mode === TransparencyMode.AlphaTested
             ? nativeMaterialCoverageProgram(source.graph)
             : undefined;
         return {
@@ -565,7 +565,7 @@ export class GpuNativeMaterialScene {
       data.set(constants);
       data[constants.length] = Math.max(0, Math.min(1, source.material.alpha_cutoff));
       data[constants.length + 1] =
-        Number(source.material.transparency_mode === ShadeTransparencyMode.AlphaTested) |
+        Number(source.material.transparency_mode === TransparencyMode.AlphaTested) |
         (Number(source.material.texture_emissive !== undefined) << 1);
       data.set(inputs, constants.length + 2);
       data.set(coverageConstants, mainLength);
@@ -610,7 +610,7 @@ export class GpuNativeMaterialScene {
           : {}),
         raster: {
           alphaCutoff: data[constants.length]!,
-          alphaMask: source.material.transparency_mode === ShadeTransparencyMode.AlphaTested,
+          alphaMask: source.material.transparency_mode === TransparencyMode.AlphaTested,
           hasEmissiveTexture: source.material.texture_emissive !== undefined
         }
       });
@@ -709,7 +709,7 @@ export class GpuNativeMaterialScene {
       routes,
       hasLit: routes.some((route) => !route.unlit),
       hasMask: this.materialSources.some(
-        (source) => source.material.transparency_mode === ShadeTransparencyMode.AlphaTested
+        (source) => source.material.transparency_mode === TransparencyMode.AlphaTested
       ),
       viewDependentCoverage: complete.some(
         (source) =>
@@ -735,7 +735,7 @@ export class GpuNativeMaterialScene {
     // mutable residency inputs below are compared by exact values and physical
     // object identity, never a hash or a frame number. No GPU resource is owned
     // by this CPU memo; replacement/loss still belongs to the existing owners.
-    const mask = source.material.transparency_mode === ShadeTransparencyMode.AlphaTested;
+    const mask = source.material.transparency_mode === TransparencyMode.AlphaTested;
     const identity: unknown[] = [
       source.graph,
       mask,
@@ -874,7 +874,7 @@ export class GpuNativeMaterialScene {
     await Promise.all(jobs);
   }
 
-  release(command: ShadeGPUCommandContext): void {
+  release(command: GPUCommandContext): void {
     if (command.closed || command.device !== this.graphics.device) {
       throw new Error("Native scene retirement requires its open transaction");
     }

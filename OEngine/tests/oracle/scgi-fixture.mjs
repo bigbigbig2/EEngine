@@ -1,4 +1,4 @@
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
 
@@ -25,7 +25,7 @@ export function scgiGraphics(device) {
 }
 
 export function scgiCommand(graphics) {
-  return ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+  return GPUCommandContext.create(graphics, "Renderer/visibility-frame");
 }
 
 export function scgiWriteKnown(transaction, value) {

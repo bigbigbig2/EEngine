@@ -9,9 +9,9 @@ import {
   cookAppearanceMipProduct,
   sampleAppearanceCookedField,
 } from "../../.test-dist/material/AppearanceMipCooker.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 
-function graph(power = 1, textureBinding = snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb")) {
+function graph(power = 1, textureBinding = snapshotAppearanceTexture(new Texture(), "linear-rgb")) {
   const g = new AppearanceGraphBuilder();
   const uv = g.input("uv", 2, "surface", undefined, "uv0");
   const s = g.swizzle(g.texture(textureBinding, uv), [0]);
@@ -131,7 +131,7 @@ test("material-only products evaluate their own subgraph without unrelated textu
   const parameter = g.parameter("factor", [0.25, 0.5]);
   g.output("uniform", g.operation("multiply", parameter, g.constant(2)));
   const uv = g.input("uv", 2, "surface", undefined, "uv0");
-  g.output("texture", g.texture(snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb"), uv));
+  g.output("texture", g.texture(snapshotAppearanceTexture(new Texture(), "linear-rgb"), uv));
   const p = compileAppearanceGraph(g.build());
   const product = cookAppearanceMipProduct(
     p,
@@ -169,7 +169,7 @@ test("byte and probe reservation reject before any source work", () => {
 
 test("NPOT mip dimensions and source-specific affine footprints remain explicit", () => {
   const binding = snapshotAppearanceTexture(
-    new ShadeTexture(),
+    new Texture(),
     "linear-rgb",
     [0.1, 0.2],
     [2, 3],
@@ -219,7 +219,7 @@ test("static cook rejects dynamic, multi-domain and texture-driven UVs without m
   const w = new AppearanceGraphBuilder();
   const uv = w.input("uv", 2, "surface", undefined, "uv0");
   const warped = w.operation("sin", uv);
-  w.output("field", w.texture(snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb"), warped));
+  w.output("field", w.texture(snapshotAppearanceTexture(new Texture(), "linear-rgb"), warped));
   const warpedProgram = compileAppearanceGraph(w.build());
   assert.throws(
     () => cookAppearanceMipProduct(warpedProgram, warpedProgram.outputs, options()),

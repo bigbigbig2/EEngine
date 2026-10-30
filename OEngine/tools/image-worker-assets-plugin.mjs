@@ -7,7 +7,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 // Preserve bounded canonical resampler HTTP assets in bundled Workers.
 export function imageWorkerAssets() {
   return {
-    name: "shade-image-worker-assets",
+    name: "eengine-image-worker-assets",
     apply: "build",
     enforce: "pre",
     resolveFileUrl({ relativePath }) {

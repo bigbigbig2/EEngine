@@ -9,7 +9,6 @@
 
 import type { PerspectiveCamera } from "./PerspectiveCamera.js";
 import { ChangeSignal } from "../core/Signal.js";
-import { hashFloat } from "../core/hashMix.js";
 import { Transform3D } from "../core/math/Transform3D.js";
 import { Vec3 } from "../core/math/Vec3.js";
 
@@ -20,84 +19,18 @@ function clamp(value: number, min: number, max: number): number {
   return value < min ? min : value > max ? max : value;
 }
 
-/** three.js OrbitControls 的距离区间兼容对象。 */
-export class NumericInterval {
-  readonly onChanged = new ChangeSignal();
-  constructor(
-    public min = 0.1,
-    public max = 1000,
-  ) {}
-
-  get isNumericInterval(): boolean {
-    return true;
-  }
-  set(min: number, max: number): this {
-    const oldMin = this.min;
-    const oldMax = this.max;
-    this.min = min;
-    this.max = max;
-    if ((oldMin !== min || oldMax !== max) && this.onChanged.hasHandlers())
-      this.onChanged.send4(min, max, oldMin, oldMax);
-    return this;
-  }
-  multiplyScalar(value: number): this {
-    const min = this.min * value;
-    const max = this.max * value;
-    return min <= max ? this.set(min, max) : this.set(max, min);
-  }
-  normalizeValue(value: number): number {
-    const span = this.max - this.min;
-    return span === 0 ? 0 : (value - this.min) / span;
-  }
-  isZero(): boolean {
-    return this.min === 0 && this.max === 0;
-  }
-  isExact(): boolean {
-    return this.min === this.max;
-  }
-  fromJSON(value: { min: number; max: number }): void {
-    this.set(value.min, value.max);
-  }
-  toJSON(): { min: number; max: number } {
-    return { min: this.min, max: this.max };
-  }
-  equals(other: { min: number; max: number }): boolean {
-    return this.min === other.min && this.max === other.max;
-  }
-  hash(): number {
-    return (hashFloat(this.min) * 31 + hashFloat(this.max)) | 0;
-  }
-  get span(): number {
-    return this.max - this.min;
-  }
-  get middle(): number {
-    return (this.min + this.max) * 0.5;
-  }
-  computeAverage(): number {
-    return this.middle;
-  }
-  static readonly zero_zero = Object.freeze(new NumericInterval(0, 0));
-  static readonly zero_one = Object.freeze(new NumericInterval(0, 1));
-  static readonly one_one = Object.freeze(new NumericInterval(1, 1));
-}
-
 export type OrbitControlsEvent = { readonly type: "change" | "start" | "end" };
 export type OrbitControlsListener = (event: OrbitControlsEvent) => void;
 
 type PointerState = { x: number; y: number; pointerType: string };
 
-/**
- * 面向 OEngine Camera 的 OrbitControls。
- *
- * 兼容旧 OrbitalCameraController 的 `look`、`distanceLimits`、
- * `movement_speed_scale` 和 `pointer/keyboard.stop()` 入口；新代码推荐使用
- * three.js 风格的 `minDistance`、`maxDistance`、`enableDamping`、`dispose()`。
- */
+/** Orbit interaction for EEngine cameras. */
 export class OrbitControls {
   readonly camera: PerspectiveCamera;
   readonly domElement: HTMLElement;
   readonly target = new Vec3();
-  readonly distanceLimits = new NumericInterval();
+  private _minDistance = 0.1;
+  private _maxDistance = 1000;
 
   enabled = true;
   enableDamping = true;
@@ -122,16 +55,6 @@ export class OrbitControls {
   readonly onChange = new ChangeSignal<OrbitControlsEvent>();
   readonly onStart = new ChangeSignal<OrbitControlsEvent>();
   readonly onEnd = new ChangeSignal<OrbitControlsEvent>();
-
-  /** 旧控制器清理入口；stop() 只停止对应输入源。 */
-  readonly pointer = {
-    start: (): void => this.connectPointer(),
-    stop: (): void => this.disconnectPointer(),
-  };
-  readonly keyboard = {
-    start: (): void => this.connectKeyboard(),
-    stop: (): void => this.disconnectKeyboard(),
-  };
 
   private readonly spherical = { theta: 0, phi: Math.PI / 2, radius: 1 };
   private readonly sphericalDelta = { theta: 0, phi: 0 };
@@ -167,32 +90,20 @@ export class OrbitControls {
   }
 
   get minDistance(): number {
-    return this.distanceLimits.min;
+    return this._minDistance;
   }
   set minDistance(value: number) {
-    this.distanceLimits.min = Math.max(0, value);
+    this._minDistance = Math.max(0, value);
   }
   get maxDistance(): number {
-    return this.distanceLimits.max;
+    return this._maxDistance;
   }
   set maxDistance(value: number) {
-    this.distanceLimits.max = Math.max(this.minDistance, value);
+    this._maxDistance = Math.max(this.minDistance, value);
   }
 
-  /** 旧 API：相机移动速度与 three.js keyPanSpeed 对应。 */
-  get movement_speed_scale(): number {
-    return this.keyPanSpeed / 7;
-  }
-  set movement_speed_scale(value: number) {
-    this.keyPanSpeed = Math.max(0, value * 7);
-  }
-
-  /** 旧 API：当前球坐标半径。 */
-  get distance(): number {
+  getDistance(): number {
     return this.spherical.radius;
-  }
-  set distance(value: number) {
-    this.spherical.radius = clamp(value, this.minDistance, this.maxDistance);
   }
 
   addEventListener(type: OrbitControlsEvent["type"], listener: OrbitControlsListener): void {
@@ -363,7 +274,7 @@ export class OrbitControls {
     this.keyboardTarget.addEventListener("keydown", this.onKeyDown);
   }
 
-  private disconnectKeyboard(): void {
+  stopListenToKeyEvents(): void {
     if (!this.keyboardConnected) return;
     this.keyboardConnected = false;
     this.keyboardTarget.removeEventListener("keydown", this.onKeyDown);
@@ -425,19 +336,6 @@ export class OrbitControls {
     this.lastRotation.y = this.camera.transform.rotation.y;
     this.lastRotation.z = this.camera.transform.rotation.z;
     this.lastRotation.w = this.camera.transform.rotation.w;
-  }
-
-  /** 旧 API：从位置和目标重建 OrbitControls 状态。 */
-  look(from: Vec3, to: Vec3): void {
-    this.target.copy(to);
-    this.camera.transform.position.copy(from);
-    this.camera.transform.lookAt(to);
-    this.syncFromCamera();
-  }
-
-  from_transform(transform: Transform3D): void {
-    const target = transform.forward.clone().multiplyScalar(this.spherical.radius).add(transform.position);
-    this.look(transform.position, target);
   }
 
   reset(): void {
@@ -534,7 +432,7 @@ export class OrbitControls {
 
   dispose(): void {
     this.disconnectPointer();
-    this.disconnectKeyboard();
+    this.stopListenToKeyEvents();
     this.resizeObserver?.disconnect();
     this.listeners.clear();
     this.onChange.removeAll();

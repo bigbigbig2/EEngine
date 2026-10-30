@@ -4,9 +4,9 @@ import type { GeometryAssetPackage } from "../assets/GeometryAssetPackage.js";
 import { validateGeometryProductSceneWorkLimits } from "../assets/geometry-product/GeometryProductWorkload.js";
 import { GPU_COUNTER_BYTE_SIZE } from "../debug/GpuFrameCounters.js";
 import { computeIndexedPackedHierarchyWorkCapacity } from "../geometry/GeometryHierarchy.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
-import type { StandardShadeMaterial } from "../material/StandardShadeMaterial.js";
-import { ShadeDrawSide, ShadeTransparencyMode } from "../material/enums.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
+import { DrawSide, TransparencyMode } from "../material/enums.js";
 import {
   GPU_INSTANCE_FLAGS,
   GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK,
@@ -53,14 +53,14 @@ import { residentSamplingProfile } from "./PhysicalSamplingProfile.js";
 import { GpuNativeMaterialScene, type NativeSceneMaterialSource } from "./GpuNativeMaterialScene.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
+import type { Texture } from "../texture/Texture.js";
 import type { TextureResidencyStage } from "./TextureResidency.js";
 import type { GpuMaterialStage } from "./GpuMaterialStore.js";
 
 /** Borrowed by the scene upload, all resources belong to one open transaction. */
 export interface VirtualMaterialPreparation {
-  readonly command: ShadeGPUCommandContext;
-  readonly materials: readonly StandardShadeMaterial[];
+  readonly command: GPUCommandContext;
+  readonly materials: readonly StandardMaterial[];
   readonly profiles: readonly Readonly<VirtualGeometryGeometryProfile>[];
   readonly textures: TextureResidencyStage;
   readonly association: PackedSceneMaterialAssociationPlan;
@@ -80,7 +80,7 @@ export interface GpuRenderWorldHandle {
 /** Device-independent input for one static/mostly-static Packed Scene set. */
 export interface PackedSceneSource {
   readonly geometries: readonly GeometryAssetPackage[];
-  readonly materials: readonly StandardShadeMaterial[];
+  readonly materials: readonly StandardMaterial[];
   readonly count: number;
   readonly geometryIndices: Uint32Array;
   readonly productTableSlots?: Uint32Array;
@@ -110,7 +110,7 @@ export interface VirtualGeometryGeometryProfile {
 export interface VirtualGeometrySceneSource {
   /** Optional CPU Scene identity for explicit transform/material patching. */
   readonly meshes?: readonly Mesh[];
-  readonly materials: readonly StandardShadeMaterial[];
+  readonly materials: readonly StandardMaterial[];
   readonly geometryProfiles: readonly Readonly<VirtualGeometryGeometryProfile>[];
   readonly assetCount: number;
   readonly hierarchyMaxDepth: number;
@@ -188,7 +188,7 @@ export interface GpuRenderWorldRuntime {
   readonly sourceKind: "packed" | "ordinary-scene" | "virtual-product";
   readonly assetHandles: readonly AssetHandle[];
   readonly instanceHandle: InstanceSetHandle;
-  readonly materials: readonly StandardShadeMaterial[];
+  readonly materials: readonly StandardMaterial[];
   /** Frozen association-record population addressable by opaque shading. */
   readonly opaqueMaterialCount: number;
   readonly materialPublication: GpuMaterialStageHandle;
@@ -261,7 +261,7 @@ const INVALID_MATERIAL_ASSOCIATION = 0xffffffff;
 interface OrdinarySceneAdapterState {
   readonly meshes: readonly Mesh[];
   readonly instanceIndexByMesh: ReadonlyMap<Mesh, number>;
-  readonly materialIndexByMaterial: ReadonlyMap<StandardShadeMaterial, number>;
+  readonly materialIndexByMaterial: ReadonlyMap<StandardMaterial, number>;
   lastRevision: number;
 }
 
@@ -280,17 +280,17 @@ export class GpuRenderWorld {
   private readonly classificationByScene = new Map<Scene, PackedSceneClassificationState>();
   private readonly ordinaryAdapters = new Map<Scene, OrdinarySceneAdapterState>();
   private readonly recoveryGeometry = new Map<Scene, readonly GeometryAssetPackage[]>();
-  private readonly releasingCommands = new Map<Scene, ShadeGPUCommandContext>();
+  private readonly releasingCommands = new Map<Scene, GPUCommandContext>();
   private readonly stagedRuntimes = new WeakMap<GpuRenderWorldHandle, GpuRenderWorldRuntime>();
   private readonly nativeMaterialss = new Set<GpuNativeMaterialScene>();
   private readonly nativePreparation = new Map<
     GpuRenderWorldHandle,
     {
-      command: ShadeGPUCommandContext;
+      command: GPUCommandContext;
       sources: readonly NativeSceneMaterialSource[];
       bindingSets: () => readonly import("./TextureResidency.js").TextureBindingSet[];
-      mipRanges: ReadonlyMap<ShadeTexture, readonly [number, number]>;
-      texturePublications: ReadonlyMap<ShadeTexture, TextureSurfacePublication>;
+      mipRanges: ReadonlyMap<Texture, readonly [number, number]>;
+      texturePublications: ReadonlyMap<Texture, TextureSurfacePublication>;
       publication: GpuNativeMaterialScene | null;
       ready: Promise<void> | null;
     }
@@ -304,9 +304,9 @@ export class GpuRenderWorld {
   /** Prepare actual layouts and programs while geometry roots are in flight.
    * No placeholder banks, extra texture retain, or speculative shader profile. */
   prepareVirtualMaterials(
-    materials: readonly StandardShadeMaterial[],
+    materials: readonly StandardMaterial[],
     profiles: readonly Readonly<VirtualGeometryGeometryProfile>[],
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     physicalSun: boolean,
     reflectionProfile: SssrProfile,
     imageBatch: (record: (command: import("./ImageTextureTranscoder.js").ImageRecordCommand) => void) => Promise<void>,
@@ -374,7 +374,7 @@ export class GpuRenderWorld {
     scene: Scene,
     manifest: SceneResidencyManifest,
     assetHandles: readonly AssetHandle[],
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     ordinaryMeshes?: readonly Mesh[]
   ): GpuRenderWorldHandle {
     if (
@@ -390,7 +390,7 @@ export class GpuRenderWorld {
     scene: Scene,
     source: PackedSceneSource,
     assetHandles: readonly AssetHandle[],
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     ordinaryMeshes?: readonly Mesh[],
     virtualProduct?: Readonly<{
       readonly bindings: GeometryProductGpuBindingsV1;
@@ -608,7 +608,7 @@ export class GpuRenderWorld {
       instanceHandle,
       materials: Object.freeze([...source.materials]),
       opaqueMaterialCount: associationPlan.sources.filter(
-        (association) => association.material.transparency_mode !== ShadeTransparencyMode.Transparent
+        (association) => association.material.transparency_mode !== TransparencyMode.Transparent
       ).length,
       materialPublication: materialStage.handle,
       materialBinSlots,
@@ -669,7 +669,7 @@ export class GpuRenderWorld {
     scene: Scene,
     source: VirtualGeometrySceneSource,
     bindings: GeometryProductGpuBindingsV1,
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     replacing = false,
     prepared?: VirtualMaterialPreparation
   ): GpuRenderWorldHandle {
@@ -720,7 +720,7 @@ export class GpuRenderWorld {
     scene: Scene,
     source: VirtualGeometrySceneSource,
     bindings: GeometryProductGpuBindingsV1,
-    command: ShadeGPUCommandContext
+    command: GPUCommandContext
   ): GpuRenderWorldHandle {
     const previous = this.byScene.get(scene);
     if (previous?.sourceKind !== "virtual-product") {
@@ -775,7 +775,7 @@ export class GpuRenderWorld {
   /** All production upload/append/swap paths await this before command.finish(). */
   async prepareNativeMaterials(
     handle: GpuRenderWorldHandle,
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     physicalSun: boolean,
     reflectionProfile: SssrProfile,
     imageBatch: (record: (command: import("./ImageTextureTranscoder.js").ImageRecordCommand) => void) => Promise<void>,
@@ -822,7 +822,7 @@ export class GpuRenderWorld {
     manifest: SceneResidencyManifest,
     assetHandles: readonly AssetHandle[],
     meshes: readonly Mesh[],
-    command: ShadeGPUCommandContext
+    command: GPUCommandContext
   ): GpuRenderWorldHandle {
     if (meshes.length !== manifest.source.count) {
       throw new RangeError("Ordinary Scene adapter mesh count does not match its source");
@@ -860,7 +860,7 @@ export class GpuRenderWorld {
       for (const mesh of snapshot.changedMeshMaterials) {
         const index = adapter.instanceIndexByMesh.get(mesh);
         if (index === undefined) continue;
-        const material = mesh.material as StandardShadeMaterial;
+        const material = mesh.material as StandardMaterial;
         const dictionaryIndex = adapter.materialIndexByMaterial.get(material);
         if (dictionaryIndex === undefined) {
           throw new Error(`Ordinary Scene ${scene.id} requires explicit resyncScene() for a new material`);
@@ -893,7 +893,7 @@ export class GpuRenderWorld {
    * explicit tool command. Geometry handles remain owned by the caller until
    * the command commits, so Renderer can release them through GpuAssetStore.
    */
-  release(scene: Scene, command: ShadeGPUCommandContext): readonly AssetHandle[] {
+  release(scene: Scene, command: GPUCommandContext): readonly AssetHandle[] {
     const runtime = this.byScene.get(scene);
     if (runtime === undefined) {
       throw new Error("Scene has no GPU Render World registration");
@@ -969,7 +969,7 @@ export class GpuRenderWorld {
     });
   }
 
-  encodePendingPatch(scene: Scene, command: ShadeGPUCommandContext): InstancePatchResult | null {
+  encodePendingPatch(scene: Scene, command: GPUCommandContext): InstancePatchResult | null {
     const pending = this.pendingPatches.get(scene);
     if (pending === undefined) {
       return this.encodeOrdinarySceneChanges(scene, command);
@@ -998,7 +998,7 @@ export class GpuRenderWorld {
 
   private encodeOrdinarySceneChanges(
     scene: Scene,
-    command: ShadeGPUCommandContext
+    command: GPUCommandContext
   ): InstancePatchResult | null {
     const adapter = this.ordinaryAdapters.get(scene);
     if (adapter === undefined) return null;
@@ -1023,7 +1023,7 @@ export class GpuRenderWorld {
     for (const mesh of snapshot.changedMeshMaterials) {
       const index = adapter.instanceIndexByMesh.get(mesh);
       if (index === undefined) continue;
-      const material = mesh.material as StandardShadeMaterial;
+      const material = mesh.material as StandardMaterial;
       const dictionaryIndex = adapter.materialIndexByMaterial.get(material);
       if (dictionaryIndex === undefined) {
         this.ordinarySceneFullResyncRequiredCount++;
@@ -1202,7 +1202,7 @@ export class GpuRenderWorld {
 
 function createOrdinarySceneAdapterState(
   meshes: readonly Mesh[],
-  materials: readonly StandardShadeMaterial[],
+  materials: readonly StandardMaterial[],
   lastRevision: number
 ): OrdinarySceneAdapterState {
   const instanceIndexByMesh = new Map<Mesh, number>();
@@ -1213,7 +1213,7 @@ function createOrdinarySceneAdapterState(
     }
     instanceIndexByMesh.set(mesh, index);
   }
-  const materialIndexByMaterial = new Map<StandardShadeMaterial, number>();
+  const materialIndexByMaterial = new Map<StandardMaterial, number>();
   for (let index = 0; index < materials.length; index++) {
     materialIndexByMaterial.set(materials[index]!, index);
   }
@@ -1344,7 +1344,7 @@ function initializeRenderWorldShadingPublication(
 
 function freezeRenderWorldInstancePublication(
   state: PackedSceneClassificationState,
-  materials: readonly StandardShadeMaterial[],
+  materials: readonly StandardMaterial[],
   instanceIndex: number,
   generation: number
 ): Readonly<GpuShadingInstancePublication> {
@@ -1399,7 +1399,7 @@ function requireShadingPublication(
  * geometry attributes that do not change the program remain shader data.
  */
 function createPackedSceneMaterialAssociationPlan(
-  materials: readonly StandardShadeMaterial[],
+  materials: readonly StandardMaterial[],
   geometryProfiles: readonly Readonly<GpuShadingGeometryProfile>[],
   materialBindingSetIds: readonly number[]
 ): PackedSceneMaterialAssociationPlan {
@@ -1522,7 +1522,7 @@ interface ClassificationPatchEntry {
 function applyClassificationPatch(
   batch: PackedScenePatchBatch,
   state: PackedSceneClassificationState,
-  materials: readonly StandardShadeMaterial[]
+  materials: readonly StandardMaterial[]
 ): () => void {
   if (batch.materials === undefined && batch.visibility === undefined) return () => {};
   const previousEntries = new Map<number, ClassificationPatchEntry>();
@@ -1646,7 +1646,7 @@ function applyClassificationPatch(
 function resolveInstanceShadingIdentity(
   state: PackedSceneClassificationState,
   instanceIndex: number,
-  materials: readonly StandardShadeMaterial[]
+  materials: readonly StandardMaterial[]
 ): void {
   const materialIndex = state.materialIndices[instanceIndex]!;
   const identity = deriveGpuShadingIdentity(
@@ -1659,7 +1659,7 @@ function resolveInstanceShadingIdentity(
 }
 
 function shadingMaterialProfile(
-  material: StandardShadeMaterial,
+  material: StandardMaterial,
   textureBindingSetId: number
 ): GpuShadingMaterialProfile {
   // The physical set is a binding choice, never a closure/program identity.
@@ -1737,7 +1737,7 @@ function shadingGeometryProfileFromState(
 function addClassificationContribution(
   state: PackedSceneClassificationState,
   instanceIndex: number,
-  materials: readonly StandardShadeMaterial[]
+  materials: readonly StandardMaterial[]
 ): void {
   const material = materials[state.materialIndices[instanceIndex]!]!;
   const transparent = isTransparentMaterial(material);
@@ -1777,7 +1777,7 @@ function addClassificationContribution(
 function removeClassificationContribution(
   state: PackedSceneClassificationState,
   instanceIndex: number,
-  materials: readonly StandardShadeMaterial[]
+  materials: readonly StandardMaterial[]
 ): void {
   const material = materials[state.materialIndices[instanceIndex]!]!;
   const transparent = isTransparentMaterial(material);
@@ -1887,15 +1887,15 @@ function assertInstanceIndex(
   }
 }
 
-function isTransparentMaterial(material: StandardShadeMaterial): boolean {
-  return material.transparency_mode === ShadeTransparencyMode.Transparent;
+function isTransparentMaterial(material: StandardMaterial): boolean {
+  return material.transparency_mode === TransparencyMode.Transparent;
 }
 
 function toInstancePatchBatch(
   batch: PackedScenePatchBatch,
   materialBinSlots: Readonly<Uint32Array>,
   materialDictionaryCount: number,
-  materialsDictionary: readonly StandardShadeMaterial[],
+  materialsDictionary: readonly StandardMaterial[],
   state: PackedSceneClassificationState
 ): InstancePatchBatch {
   const materials = batch.materials;
@@ -1944,17 +1944,17 @@ function toInstancePatchBatch(
 }
 
 function materialClassificationFlags(
-  material: StandardShadeMaterial,
+  material: StandardMaterial,
   shadingBinId: number,
   sourceFlags: number
 ): number {
   let flags = (sourceFlags & ~GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK) >>> 0;
-  if (material.transparency_mode === ShadeTransparencyMode.AlphaTested) {
+  if (material.transparency_mode === TransparencyMode.AlphaTested) {
     flags |= GPU_INSTANCE_FLAGS.AlphaTested;
-  } else if (material.transparency_mode === ShadeTransparencyMode.Transparent) {
+  } else if (material.transparency_mode === TransparencyMode.Transparent) {
     flags |= GPU_INSTANCE_FLAGS.Transparent;
   }
-  if (material.draw_side === ShadeDrawSide.Double) flags |= GPU_INSTANCE_FLAGS.DoubleSided;
+  if (material.draw_side === DrawSide.Double) flags |= GPU_INSTANCE_FLAGS.DoubleSided;
   return encodeInstanceShadingBinId(flags, shadingBinId);
 }
 

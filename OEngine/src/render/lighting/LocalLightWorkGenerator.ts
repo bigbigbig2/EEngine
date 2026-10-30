@@ -14,7 +14,7 @@ import {
   localLightId,
 } from "../../gpu/GpuLocalLightWorkAbi.js";
 import { LOCAL_LIGHT_SCAN_WGSL, LOCAL_LIGHT_WORK_WGSL } from "../../shaders/local_light_work.js";
-import { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { localLightWorkProduct, type LocalLightWorkProduct } from "../pipeline/FrameProducts.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -100,7 +100,7 @@ interface Allocation {
   readonly key: string;
   state: "free" | "prepared" | "encoded" | "submitted" | "destroyed";
   retired?: boolean;
-  command?: ShadeGPUCommandContext;
+  command?: GPUCommandContext;
   frame?: LocalLightWorkFrame;
 }
 
@@ -507,7 +507,7 @@ export class LocalLightWorkGenerator {
   }
 
   encode(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     frame: LocalLightWorkFrame,
     inputs?: { visibility: GPUTextureView; depth: GPUTextureView },
   ): void {
@@ -644,7 +644,7 @@ export class LocalLightWorkGenerator {
     const lookup = inputs.lookup ?? graph.import_resource("LocalLightWork/lookup", { kind: "imported" }, products.lookup);
     const data = graph.import_resource("LocalLightWork/data", { kind: "imported" }, products.data);
     const node = graph.add("LocalLightWork/generate", job, (current, resources, context) => {
-      this.encode(context.encoder as ShadeGPUCommandContext, current.frame, {
+      this.encode(context.encoder as GPUCommandContext, current.frame, {
         visibility: resolveTextureView(resources.get(inputs.visibility)),
         depth: resolveTextureView(resources.get(inputs.depth)),
       });

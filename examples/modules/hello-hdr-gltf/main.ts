@@ -18,8 +18,8 @@ import { imageTextureHash } from "../../../OEngine/src/assets/ImageTextureProduc
 import { MATERIAL_TEXTURE_PROPERTIES } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
 import { parseGltfMaterial } from "../../../OEngine/src/loaders/gltf/gltfMaterials.ts";
 import { textureFromGltf } from "../../../OEngine/src/loaders/gltf/gltfTextures.ts";
-import { ShadeImage } from "../../../OEngine/src/texture/ShadeImage.ts";
-import { ShadeTexture } from "../../../OEngine/src/texture/ShadeTexture.ts";
+import { TextureImage } from "../../../OEngine/src/texture/TextureImage.ts";
+import { Texture } from "../../../OEngine/src/texture/Texture.ts";
 
 const element = <T extends HTMLElement>(id: string): T => {
   const value = document.getElementById(id);
@@ -376,7 +376,7 @@ async function start(): Promise<void> {
     };
   }
   const images = Array.from({ length: manifest.source.images }, () =>
-    ShadeImage.fromEncodedImage(new ArrayBuffer(0), "image/png")
+    TextureImage.fromEncodedImage(new ArrayBuffer(0), "image/png")
   );
   const textures = manifest.gltf.textures.map((texture: any) =>
     textureFromGltf(texture, images, manifest.gltf.samplers)
@@ -406,7 +406,7 @@ async function start(): Promise<void> {
       const product = identity ? products.get(identity) : undefined;
       const sampler = textures[binding.textureIndex];
       if (!product || !sampler) throw new Error(`预烘焙材质 ${materialIndex} 缺少 ${property} 纹理`);
-      const texture = ShadeTexture.fromImageSource(product);
+      const texture = Texture.fromImageSource(product);
       for (const name of ["minFilter", "magFilter", "mipmapFilter", "wrapS", "wrapT", "wrapR", "dimensions"] as const)
         texture[name] = sampler[name];
       material[property] = texture;

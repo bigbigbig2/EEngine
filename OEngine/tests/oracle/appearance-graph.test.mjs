@@ -12,17 +12,17 @@ import {
 import { evaluateCompiledAppearance } from "../../.test-dist/material/AppearanceGraphEvaluation.js";
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
 import { materialTextureLeaves } from "../../.test-dist/assets/PcMaterialTextures.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
-import { ShadeImage } from "../../.test-dist/texture/ShadeImage.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
+import { TextureImage } from "../../.test-dist/texture/TextureImage.js";
 import { Sampler2D } from "../../.test-dist/texture/Sampler2D.js";
 import { lowerNativeMaterial as lowerAppearanceWgsl } from "../../.test-dist/shaders/native_material.js";
 
 const texture = () =>
-  ShadeTexture.from(ShadeImage.fromSampler2D(new Sampler2D(new Uint8Array([128, 64, 220, 170]), 4, 1, 1)));
+  Texture.from(TextureImage.fromSampler2D(new Sampler2D(new Uint8Array([128, 64, 220, 170]), 4, 1, 1)));
 const sampleValue = [0.2, 0.4, 0.7, 0.6];
 test("material residency inventories live compiled graph leaves, not unused standard slots", () => {
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   material.is_unlit = true;
   const unusedStandard = texture();
   material.texture_albedo = unusedStandard;
@@ -167,7 +167,7 @@ test("full source/sampler/UV/decode signature controls texture CSE", () => {
   const emit = (binding, coordinate = uv) =>
     g.output(`o${Object.keys(g.build().outputs).length}`, g.texture(binding, coordinate));
   emit(snapshotAppearanceTexture(t, "linear-rgb"));
-  const alias = ShadeTexture.from(t.image);
+  const alias = Texture.from(t.image);
   emit(snapshotAppearanceTexture(alias, "linear-rgb"));
   emit(snapshotAppearanceTexture(t, "srgb-rgb"));
   emit(snapshotAppearanceTexture(t, "linear-alpha"));
@@ -291,7 +291,7 @@ test("product extraction removes target geometry and retains exact reusable subg
 });
 
 test("Standard and all coated fields match an independent authored-material oracle", () => {
-  const m = new StandardShadeMaterial();
+  const m = new StandardMaterial();
   const roles = [
     "texture_albedo",
     "texture_normal",
@@ -338,7 +338,7 @@ test("Standard and all coated fields match an independent authored-material orac
 });
 
 test("Dungeon shares one ORM/AO source and retains zero metallic parameter for numeric edits", () => {
-  const m = new StandardShadeMaterial();
+  const m = new StandardMaterial();
   m.texture_orm = m.texture_occlusion = texture();
   const p = compileCanonicalMaterial(m).appearance;
   assert.equal(p.samples.length, 1);
@@ -356,7 +356,7 @@ test("Dungeon shares one ORM/AO source and retains zero metallic parameter for n
 });
 
 test("zero RGB/normal/coat preserve numeric results and retain sources for zero-to-nonzero edits", () => {
-  const m = new StandardShadeMaterial();
+  const m = new StandardMaterial();
   m.texture_albedo = texture();
   m.diffuse_color.set(0, 0, 0, 0.7);
   m.texture_normal = texture();
@@ -389,7 +389,7 @@ test("zero RGB/normal/coat preserve numeric results and retain sources for zero-
 });
 
 test("compiled products own immutable numeric and sampling snapshots", () => {
-  const m = new StandardShadeMaterial();
+  const m = new StandardMaterial();
   m.texture_albedo = texture();
   m.base_color_uv_offset = [0.2, 0.3];
   m.specular_color_factor.set(0.1, 0.2, 0.3);
@@ -412,7 +412,7 @@ test("compiled products own immutable numeric and sampling snapshots", () => {
 });
 
 test("UV transform snapshot is evaluated in shader scale/rotation/offset order", () => {
-  const m = new StandardShadeMaterial();
+  const m = new StandardMaterial();
   m.texture_albedo = texture();
   m.base_color_uv_scale = [2, 3];
   m.base_color_uv_rotation = Math.PI / 2;

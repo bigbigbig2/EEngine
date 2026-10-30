@@ -1,5 +1,5 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { PhysicalEnvironmentRuntime } from "../environment/PhysicalEnvironmentRuntime.js";
@@ -374,7 +374,7 @@ export class ScgiEstimator {
     });
   }
 
-  private assertCurrent(command: ShadeGPUCommandContext): void {
+  private assertCurrent(command: GPUCommandContext): void {
     const input = this.input;
     if (
       this.destroyed ||

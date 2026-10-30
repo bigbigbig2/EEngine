@@ -87,7 +87,7 @@ Stage E 是本模块的最终集成边界，不自动进入其他渲染模块或
 ```text
 RendererCore.beginDiagnostics
  -> DevToolsRuntime.beginAttempt
- -> FrameCoordinator / ShadeGPUCommandContext
+ -> FrameCoordinator / GPUCommandContext
  -> CommandDiagnostics + FrameGraph topology/pass metadata
  -> NativeScopes + GPUFrameTimingRing/GPUTimer
  -> GpuReadbackRing/GpuMetricReadback

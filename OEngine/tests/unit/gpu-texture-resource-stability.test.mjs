@@ -10,7 +10,7 @@ import { GPUTextureContext } from "../../.test-dist/gpu/GPUTextureContext.js";
 import { GPUTextureManager } from "../../.test-dist/gpu/GPUTextureManager.js";
 import { GPUCameraStateManager } from "../../.test-dist/render/GPUCameraState.js";
 import { GPUVolumetrics } from "../../.test-dist/gpu/GPUVolumetrics.js";
-import { ShadeImage, ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { TextureImage, Texture } from "../../.test-dist/texture/Texture.js";
 import { resolveTextureView } from "../../.test-dist/render/RenderTargetViews.js";
 
 const oengineRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -107,12 +107,12 @@ test("owner teardown destroys shared imports once, clears mip work and preserves
     },
   };
   const manager = new GPUTextureManager({ device });
-  const image = new ShadeImage();
+  const image = new TextureImage();
   image.width = image.height = 2;
   image.depth = 1;
   image.source = new ArrayBuffer(16);
-  const a = ShadeTexture.from(image);
-  const b = ShadeTexture.from(image);
+  const a = Texture.from(image);
+  const b = Texture.from(image);
   a.label = b.label = "shared import";
   assert.equal(manager.obtain(a), manager.obtain(b));
   assert.equal(manager.pending_mipmap_count, 1);

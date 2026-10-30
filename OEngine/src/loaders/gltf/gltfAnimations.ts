@@ -3,8 +3,8 @@
  */
 
 import { AnimationCurve, AnimationKeyframeData } from "../../animation/AnimationCurve.js";
-import { ShadeAnimationChannel } from "../../animation/ShadeAnimationChannel.js";
-import { ShadeAnimationClip } from "../../animation/ShadeAnimationClip.js";
+import { AnimationChannel } from "../../animation/AnimationChannel.js";
+import { AnimationClip } from "../../animation/AnimationClip.js";
 import type { Node3D } from "../../scene/Node3D.js";
 import type { GltfDocument } from "./GltfLoader.js";
 import { readAccessor } from "./gltfGeometry.js";
@@ -169,12 +169,12 @@ export function readFloatAccessor(doc: GltfDocument, accessorIndex: number): Flo
 export function buildGltfAnimationClips(
   doc: GltfDocument,
   nodeObjects: (Node3D | undefined)[],
-): ShadeAnimationClip[] {
-  const z: ShadeAnimationClip[] = [];
+): AnimationClip[] {
+  const z: AnimationClip[] = [];
   const animations = (doc.animations ?? []) as GltfAnimation[];
   for (let e = 0; e < animations.length; e++) {
     const anim = animations[e]!;
-    const channels: ShadeAnimationChannel[] = [];
+    const channels: AnimationChannel[] = [];
     for (let c = 0; c < anim.channels.length; c++) {
       const ch = anim.channels[c]!;
       const target = ch.target;
@@ -203,7 +203,7 @@ export function buildGltfAnimationClips(
         curves[axis[i]!] = curve;
       }
       channels.push(
-        ShadeAnimationChannel.from({
+        AnimationChannel.from({
           target: node,
           property,
           curves,
@@ -211,7 +211,7 @@ export function buildGltfAnimationClips(
       );
     }
     if (channels.length === 0) continue;
-    const clip = ShadeAnimationClip.from({
+    const clip = AnimationClip.from({
       name: anim.name ?? "",
       channels,
     });

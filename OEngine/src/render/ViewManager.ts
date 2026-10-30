@@ -9,7 +9,7 @@ import type { Scene } from "../scene/Scene.js";
 import type { GPUCameraStateManager } from "./GPUCameraState.js";
 import { GPUViewContext } from "./ViewContext.js";
 import type { ViewHandle } from "./ViewContext.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 
 type ViewContextFactory = (
   graphics: GraphicsContext,
@@ -87,7 +87,7 @@ export class ViewManager {
   }
 
   /** Removes a view immediately from lookup and retires its GPU history safely. */
-  remove(key: GPUViewKey, command: ShadeGPUCommandContext): boolean {
+  remove(key: GPUViewKey, command: GPUCommandContext): boolean {
     const byScene = this._contexts.get(key.camera);
     const context = byScene?.get(key.scene);
     if (byScene === undefined || context === undefined) return false;
@@ -98,7 +98,7 @@ export class ViewManager {
   }
 
   /** Retires every camera view for a Scene only after the release commits. */
-  releaseScene(scene: Scene, command: ShadeGPUCommandContext): number {
+  releaseScene(scene: Scene, command: GPUCommandContext): number {
     const matches: Array<readonly [Camera, GPUViewContext]> = [];
     for (const [camera, byScene] of this._contexts) {
       const context = byScene.get(scene);

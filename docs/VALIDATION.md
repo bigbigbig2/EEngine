@@ -2,7 +2,8 @@
 id: validation
 state: current
 verifies:
-  - checks
+  - OEngine/tests
+  - tools/gpu-oracle.mjs
   - validation
 ---
 # 检查、测试与结论范围
@@ -15,7 +16,7 @@ verifies:
 
 | 时点 | 工作 |
 | --- | --- |
-| 日常编码 | context 导航；按调试需要做编译或极小targeted test，连续推进实现 |
+| 日常编码 | 阅读源码与直接消费者；按调试需要做编译或极小targeted test，连续推进实现 |
 | 前置单元实现完成 | 一次相关编译与少量独立语义/生命周期检查；GPU算法按需做最小真实GPU输入→输出，不要求完整Renderer宿主 |
 | 大模块连通 | 集中 typecheck/build/新鲜build:test/必要targeted tests；真实GPU producer→consumer、实际画面/调节/开关、独立预期、边界、生命周期、资源上界与粗粒度成本 |
 | 功能组合稳定后的集中整合 | 生产browser matrix、完整动态画质、CPU/GPU归因与优化、同条件P50/P95/P99、冷启动/交互长尾、4GB同时峰值与OS驻留 |
@@ -30,17 +31,13 @@ verifies:
 
 | 命令 | 实际范围 | 不证明的事情 |
 | --- | --- | --- |
-| `node tools/docs-verify.mjs` | 文档元数据、声明路径、部分链接 | 正文正确、设计已实现 |
-| `node tools/vibe.mjs doctor` | 模型/registry 结构及只读字节比较 | 正文与源码一致、算法正确 |
-| `node tools/vibe.mjs verify --module` | engine typecheck/build | 未指定测试、浏览器或 GPU 已运行 |
-| `node tools/vibe.mjs verify --module --test OEngine/tests/...test.mjs` | 上述检查、新鲜 build:test、显式 targeted test | 未覆盖生产分支的算法或整个场景正确 |
+| `npm --prefix OEngine run typecheck` / `run build` | engine 编译与发布构建 | 测试、浏览器或 GPU 已运行 |
+| `npm --prefix OEngine run build:test` 后 `node --test OEngine/tests/...test.mjs` | 新鲜测试构建、显式 targeted test | 未覆盖生产分支或整个场景正确 |
+| `npm --prefix validation run validate:registry` | 浏览器 case 配置与生成字节一致 | case 已运行、算法正确 |
 | `node tools/gpu-oracle.mjs <name>` | 显式真实 GPU oracle | 其他 oracle/生产场景/性能通过 |
 | `node validation/src/runner/run-case.mjs <case-id>` | 选定 browser case 的诊断运行 | claim 晋升或全矩阵通过 |
-| `node tools/vibe.mjs verify --full` | 当前 catalog checks 与 engine/validation suites，GPU check 为 environment-probe | matched browser cases 已自动运行、数值 GPU/质量/性能完整验收 |
 
-`--plan` 只显示计划。module 不加载完整验收模型，不要求 clean revision；普通开发不被未实现的未来 provider 或正式证据阻塞。
-
-旧 `verify --changed`、claim 晋升与 case runner 的 `--accept` 已退休。vibe 没有现行 evidence/status/case 命令。当前 artifact v3 只接受 diagnostic 模式，不恢复历史 accepted/receipt 分支。
+普通开发不要求 clean revision，也不被未实现的未来 provider 或正式证据阻塞。Project OS、vibe、domain/workstream YAML、changed coverage、claim/check registry 与文档治理 CLI 已退休；当前 artifact v3 只接受 diagnostic 模式。
 
 <a id="validation-failure-contract"></a>
 
@@ -62,9 +59,9 @@ verifies:
 
 GPU oracle 在运行前后验证 .test-dist 的源码输入/编译产物身份；缺失或过期时显式 build:test。构建会先清理旧产物，避免删除源码后还测到旧 JS。能力需求由 oracle 登记并在资源创建前协商，缺能力不静默改弱设备。环境 probe 只证明 GPU 可达。
 
-Node 用例通过 TestsStream reporter 汇总完成、失败、取消与 skip，不能用打印的“通过数量”冒充执行。`--json` stdout 是单个结果，日志写 stderr；full 区分 complete/incomplete/failed，并明确 browser/performance 未运行。正式完成不能只看命令名。
+Node 用例使用 Node 原生 test runner，报告完成、失败、取消与 skip，不能用打印的“通过数量”冒充执行。GPU oracle 的 `--json` stdout 是单个结果，日志写 stderr；正式完成不能只看命令名。
 
-新增/修改工具回归统一由 checks 的 tooling-suites 调度。真实 GPU oracle 与生产 browser case 仍显式选择，不给普通开发增加自动浏览器门禁。
+工具回归显式运行 `node --test tools/tests/<name>.test.mjs`，浏览器验证工具回归运行 `npm --prefix validation test`。真实 GPU oracle 与生产 browser case 仍显式选择，不给普通开发增加自动浏览器门禁。
 
 browser host 的 nonce、身份、错误聚合、dispose、artifact ownership 仍有效，合同见[browser harness](contracts/browser-harness.md)与[validation case](contracts/validation-case.md)。
 

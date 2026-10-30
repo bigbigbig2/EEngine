@@ -1,7 +1,0 @@
-id: guard-docs
-kind: guard
-level: L0
-description: Require one human domain page per project domain, and keep the generated status page out of the editable tree.
-domains: [platform]
-runner: domain-doc-coverage
-automatic: true

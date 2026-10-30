@@ -10,9 +10,8 @@ This project adaptation retains the upstream
 [research method](references/DEEP-RESEARCH.md). Use them for source evaluation
 and decision quality, while following EEngine's established document system.
 
-1. Read the requested source path and its `node tools/vibe.mjs context <path>`
-   route. Inspect code and `docs/domains/` for current behavior; use
-   `docs/adr/`, active workstreams, and `docs/sources/` for decisions and
+1. Read the requested source path, nearby AGENTS.md and docs/README.md. Inspect code and `docs/domains/` for current behavior; use
+   `docs/adr/`, module design/execution records, and `docs/sources/` for decisions and
    external provenance. Keep target architecture separate from current facts.
 2. Frame the concrete problem, workload, desired behavior, and non-goals.
    Show owner boundaries and the data path from producer to GPU consumer.

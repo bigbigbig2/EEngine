@@ -14,7 +14,7 @@ import type { PreparedFrameVertices } from "../FrameGeometryVertices.js";
 import type { GpuAssetBindings } from "../../gpu/GpuAssetStore.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
@@ -196,14 +196,14 @@ export class VsmAtlasRasterPass {
       input.resources.rasterStatus!
     );
     const update = graph.add("VSM/update atlas constants", input, (data, _resolved, context) => {
-      (context.encoder as ShadeGPUCommandContext).writeBuffer(
+      (context.encoder as GPUCommandContext).writeBuffer(
         this.constants,
         0,
         packConstants(data),
         0,
         CONSTANT_BYTES
       );
-      (context.encoder as ShadeGPUCommandContext).copyBufferToBuffer(
+      (context.encoder as GPUCommandContext).copyBufferToBuffer(
         _resolved.get(data.depthRange) as GPUBuffer,
         0,
         this.constants,
@@ -214,7 +214,7 @@ export class VsmAtlasRasterPass {
     update.read(input.depthRange);
     const currentConstants = update.write(constants);
     const raster = graph.add("VSM/partitioned compiled caster raster", input, (data, resolved, context) => {
-      const command = context.encoder as ShadeGPUCommandContext,
+      const command = context.encoder as GPUCommandContext,
         runtime = data.publication.runtime,
         scene = runtime.nativeMaterials!;
       const queue = resolved.get(data.meshletWork) as GPUBuffer;
@@ -327,7 +327,7 @@ export class VsmAtlasRasterPass {
       this.commitConstants
     );
     const commit = graph.add("VSM/commit complete dirty pages", input, (data, resolved, context) => {
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       command.writeBuffer(
         this.commitConstants,
         0,
@@ -385,7 +385,7 @@ export class VsmAtlasRasterPass {
       "VSM/publish sampled content version",
       { contentVersion: dirtyContent },
       (data, resolved, context) => {
-        const command = context.encoder as ShadeGPUCommandContext;
+        const command = context.encoder as GPUCommandContext;
         const group = this.graphics.bind_groups.obtain({
           layout: this.contentLayout,
           entries: [
@@ -433,7 +433,7 @@ export class VsmAtlasRasterPass {
   }
 
   /** Borrowed Scene source/publication is retained only through its last GPU fence. */
-  release(runtime: GpuRenderWorldRuntime, command: ShadeGPUCommandContext): void {
+  release(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
     const publication = runtime.nativeMaterials?.publication;
     if (this.nativePass && this.nativePass.input.publication === publication) {
       const previous = this.nativePass;

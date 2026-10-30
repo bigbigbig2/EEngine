@@ -20,7 +20,7 @@ import {
   openAppearanceAssetPackage,
 } from "../../.test-dist/assets/AppearanceAssetPackage.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 
 const options = (extra = {}) => ({
   width: 4,
@@ -47,7 +47,7 @@ const packageProduct = async (product) =>
 function source(gain = 2) {
   const g = new AppearanceGraphBuilder(),
     uv = g.input("uv", 2, "surface", undefined, "uv0");
-  const sample = g.swizzle(g.texture(snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb"), uv), [0]);
+  const sample = g.swizzle(g.texture(snapshotAppearanceTexture(new Texture(), "linear-rgb"), uv), [0]);
   const value = g.operation("pow", g.operation("multiply", sample, g.parameter("gain", gain)), g.constant(2));
   g.output("staticRoot", value);
   g.output("animated", g.operation("multiply", value, g.input("time", 1, "dynamic")));
@@ -130,7 +130,7 @@ test("exact f32 constant products need no product texture, coordinate inputs, or
 test("independent normal/coat products break source roughness CSE at lobe outputs and preserve validity", async () => {
   const g = new AppearanceGraphBuilder(),
     uv = g.input("uv", 2, "surface", undefined, "uv0");
-  const t = g.texture(snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb"), uv),
+  const t = g.texture(snapshotAppearanceTexture(new Texture(), "linear-rgb"), uv),
     r = g.constant(0.5);
   g.output("normalTS", g.swizzle(t, [0, 1, 2]));
   g.output("roughness", r);

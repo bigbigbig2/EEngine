@@ -5,7 +5,7 @@ import {
   VSM_SHADOW_DOMAIN_CONSTANT_BYTES
 } from "../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { SHADOW_TILE_BUILD_WGSL, SHADOW_TILE_DOMAIN_BYTES } from "../shaders/shadow_tile_domain.js";
 import { VSM_VIRTUAL_PAGES_PER_AXIS, VSM_PAGE_SIZE, VSM_BORDER } from "./vsm/VsmCapabilities.js";
 import type { VsmDirectionalFrameConstants } from "./vsm/VsmProjection.js";
@@ -91,7 +91,7 @@ export class ShadowTileDomain {
     }
   }
 
-  encode(command: ShadeGPUCommandContext, frame: VsmDirectionalFrameConstants, allocation: GPUBuffer): void {
+  encode(command: GPUCommandContext, frame: VsmDirectionalFrameConstants, allocation: GPUBuffer): void {
     const bytes = this.header;
     new Uint8Array(bytes).fill(0);
     new Float32Array(bytes).set(frame.lightView);

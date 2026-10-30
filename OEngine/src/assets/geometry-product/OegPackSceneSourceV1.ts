@@ -5,7 +5,7 @@ import {
   WEB_GEOMETRY_ATTRIBUTE_UV0,
   WEB_GEOMETRY_ATTRIBUTE_UV1,
 } from "../web-cook/wasm/WebGeometryCookerAbi.js";
-import { StandardShadeMaterial } from "../../material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../material/StandardMaterial.js";
 import type { VirtualGeometryGeometryProfile } from "../../gpu/GpuRenderWorld.js";
 import type { OegPackProductAsset } from "./OegPackProductAsset.js";
 import {
@@ -73,7 +73,7 @@ export function createOegPackSceneSource(
   }
   // Offline material binding tables arrive with the material manifest; until
   // then every instance uses the single default material.
-  const materials = [new StandardShadeMaterial()];
+  const materials = [new StandardMaterial()];
   return buildVirtualGeometrySceneSourceV1(
     asset.descriptor,
     profiles,

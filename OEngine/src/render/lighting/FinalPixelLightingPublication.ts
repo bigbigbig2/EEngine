@@ -3,7 +3,7 @@ import {
   type FinalPixelLightingDirectoryPlan,
   FINAL_PIXEL_LIGHTING_RANGES_BYTES,
 } from "../../gpu/FinalPixelAbi.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
@@ -19,7 +19,7 @@ interface Allocation extends FinalPixelLightingFrame {
   readonly handles: readonly ResourceHandle[];
   readonly filterData?: Uint8Array<ArrayBuffer>;
   retired?: boolean;
-  command?: ShadeGPUCommandContext;
+  command?: GPUCommandContext;
 }
 
 /** Bounded frame scratch, shared physically by three independent logical owners.
@@ -47,7 +47,7 @@ export class FinalPixelLightingPublication {
   prepare(
     lookupCount: number,
     descriptorCount: number,
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     filterData?: Uint8Array<ArrayBuffer>,
     giExtent?: readonly [number, number],
     residual = false,

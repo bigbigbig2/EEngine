@@ -4,7 +4,7 @@
 
 import { Node3D } from "./Node3D.js";
 import type { MeshletGeometryBase } from "../geometry/BoxGeometry.js";
-import type { ShadeMaterial } from "../material/ShadeMaterial.js";
+import type { Material } from "../material/Material.js";
 import { mat4MaxColumnScale, mat4TransformAABB, mat4TransformPoint } from "../core/math/Mat4.js";
 import { deepOrRefEquals } from "../core/math/mathUtils.js";
 import { ChangeSignal } from "../core/Signal.js";
@@ -12,7 +12,7 @@ import { ChangeSignal } from "../core/Signal.js";
 export class Mesh extends Node3D {
   declare isMesh: boolean;
   private _geometry: MeshletGeometryBase | undefined;
-  private _material: ShadeMaterial | undefined;
+  private _material: Material | undefined;
   private _castShadow = true;
   private _receiveShadow = true;
   readonly onShadowSemanticsChanged = new ChangeSignal<Mesh>();
@@ -65,11 +65,11 @@ export class Mesh extends Node3D {
     this.onGeometryChanged.send1(this);
   }
 
-  get material(): ShadeMaterial {
+  get material(): Material {
     return this._material!;
   }
 
-  set material(value: ShadeMaterial) {
+  set material(value: Material) {
     if (this._material === value) return;
     this._material = value;
     this.#version++;
@@ -82,7 +82,7 @@ export class Mesh extends Node3D {
 
   static from(
     geometry: MeshletGeometryBase,
-    material: ShadeMaterial,
+    material: Material,
     transform?: Float32Array | number[] | ArrayLike<number>,
   ): Mesh {
     const r = new Mesh();

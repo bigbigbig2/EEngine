@@ -31,13 +31,8 @@ verifies:
     - OEngine/src/render/RendererConfig.ts
     - OEngine/src/render/ao/AmbientOcclusionSettings.ts
     - OEngine/src/render/reflections
-    - OEngine/src/render/DynamicResolutionScaling.ts
-    - OEngine/src/render/RenderFeatureRegistry.ts
     - OEngine/src/render/surface/SurfacePresentPass.ts
     - OEngine/src/render/surface/DisplayColorGrading.ts
-    - OEngine/src/render/passes/SharedColorPyramidPass.ts
-    - OEngine/src/render/passes/ColorGradingPass.ts
-    - OEngine/src/render/passes/MotionBlurPass.ts
 ---
 
 # Frame Runtime
@@ -52,13 +47,13 @@ verifies:
 
 [RendererCore](../../OEngine/src/render/pipeline/RendererCore.ts) 创建 FrameCoordinator、SurfaceV4、LocalLightWorkGenerator、NativeTemporalSeed 等长期 owners。[FrameProgramLowering](../../OEngine/src/render/program/FrameProgramLowering.ts) 将场景产品逐帧绑定到缓存 FrameGraph，连接最终 winner/depth→LocalLightWork→native Surface→Temporal/FSR3。
 
-FrameProgram的实际stage/product及lowering决定当前功能依赖；独立RenderFeatureRegistry类没有进入这条生产选择链。Renderer以显式renderScale改变内部尺寸并选择Native/FSR域，DynamicResolutionScaling类未接入实际反馈控制。SSSR已有生产stage；GI/透明/局部体积效果仍无生产stage，仅存在数据owner、reference或debug名字不算接入。
+FrameProgram的实际stage/product及lowering决定当前功能依赖；未接入的独立RenderFeatureRegistry已删除。Renderer以显式renderScale改变内部尺寸并选择Native/FSR域，未接入的DynamicResolutionScaling类已删除，未因此增加自动反馈控制。SSSR已有生产stage；GI/透明/局部体积效果仍无生产stage，仅存在数据owner、reference或debug名字不算接入。
 
 2026-10-15：Renderer按有效lit/非空/正strength需求惰性创建SssrRuntime，等待整Native物理profile和算法PSO就绪再admit帧。FrameProgram将最终Depth、Native receiver/H、Seed/response/完整identity及GPU曝光连接到同一encoder中的SSSR宏，宏版本化其真实私有depth/history owner；corrected opaque由FrameGraph持有并借给SSR，进入Sky/Aerial及Native/FSR/bypass后续链。数值设置晚绑定，strength正值编辑仅reset颜色、保SSR累计，其他反射参数/cut/extent变化重置相应历史；成功submit才提交SSR phase、矩阵与配置签名。off/empty/all-unlit成功切换后退休资源并释放debug绑定，abort/retry不前移角色，恢复保desired设置。实际验证及成本只读[SSSR执行§5](../next-execution/eengine-sssr-execution-2026-10.md#5-ssr-2-生产接入与逐项复核2026-10-15)。
 
 2026-10-14：AO设置是Renderer设备无关desired快照，普通帧捕获后通过SceneFrameBindings晚绑定；图key仅增加有效quality/denoise，off归一化。实际AO内容签名与最后成功submit的签名分开，变化只失效color/当前颜色后端，不标camera cut、不动Seed identity/HZB/VSM/曝光；abort/defer不提交新签名，retry仍处理颜色reset。empty成功提交清空AO签名，unlit不要求AO工作；device recovery checkpoint保存运行期七项设置，replacement首次准备前恢复。无新history、owner容器或独立submit。具体验证范围只读[AO执行](../next-execution/eengine-ao-functionality-execution-2026-10.md#5-ao-1-实施与核对2026-10-14)。
 
-`SurfacePresentPass` 已在当前主图消费 DisplayColorGrading 生成的 SDR/HDR LUT、GT7 与曝光/去预曝光比例；内部 setGrade 可重建 LUT，但 RendererConfig 未提供对应完整公开调色设置。旧独立 ColorGradingPass、MotionBlurPass 与 SharedColorPyramidPass 没有当前生产调度；不能从独立 ColorGradingPass 未调度推断现行显示没有调色/色调映射，也不能从旧 color pyramid 存在推断 SSR/SSGI 已有可直接消费的颜色版本。
+`SurfacePresentPass` 已在当前主图消费 DisplayColorGrading 生成的 SDR/HDR LUT、GT7 与曝光/去预曝光比例；内部 setGrade 可重建 LUT，但 RendererConfig 未提供对应完整公开调色设置。无生产或验证消费者的旧独立 ColorGradingPass、MotionBlurPass 与 SharedColorPyramidPass 已删除；不能从独立 ColorGradingPass 未调度推断现行显示没有调色/色调映射，也不能从旧 color pyramid 存在推断 SSR/SSGI 已有可直接消费的颜色版本。
 
 Directional VSM 只服务 Physical Sun；初始化关闭 PhysicalEnvironment 时不创建 VSM 资源或 pass owners，无 Physical Sun 的 enabled shadow Frame Program 被拒绝。无 authored/physical IBL 时，Surface 按需提供共享 1×1 RGBA16F 零辐射绑定，authored directional/local lights 仍执行完整 lit 路径。
 

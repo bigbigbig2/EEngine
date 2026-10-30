@@ -5,7 +5,7 @@ verifies:
   files:
     - docs/next-execution/eengine-extreme-web-asset-compression-execution-2026-10.md
     - docs/porting/next-renderer.md
-    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - docs/README.md
     - OEngine/src/assets/ImageTextureProduct.ts
     - OEngine/src/assets/ImageTextureSource.ts
     - OEngine/src/assets/ImageTexturePages.ts
@@ -21,7 +21,7 @@ verifies:
     - OEngine/src/material/AppearanceNormalCooker.ts
     - OEngine/src/shaders/native_material.ts
     - OEngine/src/shaders/geometry_source_decode.ts
-    - OEngine/src/framegraph/ShadeGPUCommandContext.ts
+    - OEngine/src/framegraph/GPUCommandContext.ts
     - OEngine/src/render/program/FrameProgramLowering.ts
     - OEngine/tools/oengine-asset-core
     - OEngine/tools/oengine-web-geometry-cooker
@@ -63,7 +63,7 @@ verifies:
 | `codec/CookedAssetPreparation.ts`、协议 v3、Worker pool | CPU 任务、IO、credit 与 tile native cache；整 product 或原生页作为结果 | 同一准备体系改为表示明确的 image lease / exact bytes / compact geometry，图片不是假 native payload |
 | `TextureResidency.ts` | 分段 array/layer、mandatory plane、scene publication；coverage 会分析真实依赖 | 隐藏纹理中编码/复制，完整必需域就绪才发布；BC5 及重建语义贯通所有材质消费者 |
 | `VirtualTextureResidency.ts` | 独立需求/物理槽/淘汰/query feedback，帧内上传后 mapping | cell 请求与 decoded 邻域准备交统一 CPU 层，VT 继续唯一拥有需求与映射 |
-| hello 示例 | 15 个产品全部普通纹理；fetch 完整 product，再 `ShadeTexture.fromProduct`；不要求 VT/VSM | 加载新目录和图片来源，证明普通纹理实际受益；不得靠开启 VT 偷换目标 |
+| hello 示例 | 15 个产品全部普通纹理；fetch 完整 product，再 `Texture.fromProduct`；不要求 VT/VSM | 加载新目录和图片来源，证明普通纹理实际受益；不得靠开启 VT 偷换目标 |
 | 几何 V3 | F32 position、已有 oct16 normal/half UV、U8 local triangles、raw/LZ4 页 | 新 SoA/紧凑元数据与 Zstd/raw；不重复计算已有属性压缩收益 |
 | `VirtualGeometryResidency` | payload 已 direct `queue.writeBuffer`；地址表另有 encoder publication/growth 顺序 | 不虚构“删除 staging copy”收益；保持隐藏 lease、地址发布与增长事务 |
 | query 与 Appearance | source primitive/corner/remap、精确位置；部分 normal/moment 有非单位含义 | 新 reader 全消费者同切；不得把精确改为“对有损产品精确”，不得把 moment 长度抹掉 |
@@ -196,7 +196,7 @@ fine 的 mip 由 canonical 全图语义先生成，再逐 mip 编码 cell；不�
 
 新 `TextureTranscoder` 是暂定职责名，不新增通用 manager。它只拥有按设备 epoch 的 pipeline、临时 input/scratch、批次记录与 fence 退休；不拥有 texture handle、VT demand、长期 atlas 或网络缓存。
 
-生产 recorder 只记录到调用方 `ShadeGPUCommandContext`/现有 scene/frame command：外部图片上传、预处理/mip、压缩 dispatch、block-buffer→最终纹理 copy、metadata publication。外部图片 copy 属于 queue 操作的真实顺序必须保持：GPU input lease 不得在先前 command 尚未提交时被下一次 queue copy 覆盖。复用仅在先前读已排队且顺序明确后进行；池不足背压，不自行 submit 解锁。
+生产 recorder 只记录到调用方 `GPUCommandContext`/现有 scene/frame command：外部图片上传、预处理/mip、压缩 dispatch、block-buffer→最终纹理 copy、metadata publication。外部图片 copy 属于 queue 操作的真实顺序必须保持：GPU input lease 不得在先前 command 尚未提交时被下一次 queue copy 覆盖。复用仅在先前读已排队且顺序明确后进行；池不足背压，不自行 submit 解锁。
 
 图片解码和GPU external copy是两个独立的颜色/alpha处理阶段。`ImageDecoder.colorSpaceConversion:none`不自动保证`copyExternalImageToTexture`仍按原数据通道上传；必须明确源对象的实际encoding、目标`colorSpace`/premultipliedAlpha和线性或sRGB view。Normal/ORM/标量优先使用保持原通道的ImageBitmap路径；VideoFrame若会按标签执行transfer/primaries转换，则用经核对的同表示ImageBitmap适配，不能把Identity数据当sRGB颜色自动变换。仅改目标texture为unorm不能关闭external copy转换。Firefox等需要VideoFrame→ImageBitmap时沿donor有效宿主适配，复制/双backing计入信用，不默认JS整图RGBA copy；设备/浏览器无法满足数据语义则在能力阶段具名拒绝。解码后、上传后分别用独立data ramp/alpha样本核对，不能只比较最终BC的RGB PSNR。
 
@@ -212,7 +212,7 @@ ImageBitmap/VideoFrame 的关闭、GPU input/scratch 的释放和最终纹理的
 
 ### 8.2 两种命令入口与初始化活性
 
-正常帧沿`FrameCoordinator`唯一command，在render消费前记录有界ready批次；pipeline/decode异步准备在录制前，不在帧中await GPU。scene初始化沿`RendererCore`现有residency transaction，由composition root接收同一个encode-only recorder；transcoder没有finish/submit权。`ShadeGPUCommandContext.observeSubmission`提供submitted/aborted/failed，fence只负责退休，不回读工作控制。
+正常帧沿`FrameCoordinator`唯一command，在render消费前记录有界ready批次；pipeline/decode异步准备在录制前，不在帧中await GPU。scene初始化沿`RendererCore`现有residency transaction，由composition root接收同一个encode-only recorder；transcoder没有finish/submit权。`GPUCommandContext.observeSubmission`提供submitted/aborted/failed，fence只负责退休，不回读工作控制。
 
 当前scene准备会长时间持有未提交command；若全部纹理编码后才允许submit，而scratch必须等fence退还，大场景会死锁。新scene事务必须可由原scene owner按预算提交**不公开scene的隐藏准备批次**：每批record→原owner正常submit→异步fence回收，最后publication command只发布完整必需域。并非transcoder每图自submit，不新增frame submit；render运行时准备并入正常frame command。无frame且离线scene bootstrap由原scene owner驱动有界批次，不能等不存在的下一帧。取消已提交批次的输出继续隐藏并fence退休，最后publication可原子中止；scratch不足但当前批已有工作时返回needs-drain，不拿住未提交command等待自己的fence。
 

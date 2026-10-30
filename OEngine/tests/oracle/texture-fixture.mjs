@@ -3,9 +3,9 @@ import { encodeCanonicalPng } from "../../.test-dist/assets/codec/ImageTextureIm
 import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
 import { ImageTextureSource } from "../../.test-dist/assets/ImageTextureSource.js";
 import { imageTextureHash } from "../../.test-dist/assets/ImageTextureProduct.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 import { ImageTextureTranscoder } from "../../.test-dist/gpu/ImageTextureTranscoder.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 
 const deviceKernels = new WeakMap();
 const fixtureOwners = new WeakMap();
@@ -42,7 +42,7 @@ export async function prepareFixtureImageEncoding(graphics) {
 }
 
 export async function fixtureImageBatch(graphics, record) {
-  const command = ShadeGPUCommandContext.create(graphics, "Renderer/hidden-image-batch");
+  const command = GPUCommandContext.create(graphics, "Renderer/hidden-image-batch");
   try {
     record(command);
     command.finish();
@@ -101,7 +101,7 @@ export async function fixtureImageSource(semantic, inputs, { exactAlpha = false,
 export async function fixtureTexture(semantic, mips, exactAlpha = false) {
   const inputs = mips.map((mip) => ({ width: mip.logicalWidth, height: mip.logicalHeight, rgba: mip.payload }));
   const fixture = await fixtureImageSource(semantics[semantic] ?? semantic, inputs, { exactAlpha });
-  const texture = ShadeTexture.fromImageSource(fixture.source);
+  const texture = Texture.fromImageSource(fixture.source);
   fixtureOwners.set(texture, fixture.preparation);
   return texture;
 }

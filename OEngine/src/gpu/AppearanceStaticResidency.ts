@@ -1,5 +1,5 @@
 import type { AppearanceAssetPackage, AppearanceAssetField } from "../assets/AppearanceAssetPackage.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { stageAppearanceAssetUpload, type AppearanceAssetDestination } from "./AppearanceAssetUpload.js";
 import type { AppearanceProgramRegistry } from "./AppearanceProgramRegistry.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
@@ -22,7 +22,7 @@ interface Entry {
   readonly textures: GPUTexture[];
   readonly accounting: ResourceHandle[];
   readonly destinations: Map<string, AppearanceAssetDestination>;
-  command: ShadeGPUCommandContext | null;
+  command: GPUCommandContext | null;
   refs: number;
   state: "staging" | "resident" | "retiring" | "destroyed";
 }
@@ -53,7 +53,7 @@ export function appearanceStaticTextureKey(
 export class AppearanceStaticResidency {
   private readonly current = new Map<string, Entry>();
   private readonly physical = new Set<Entry>();
-  private readonly transactions = new WeakMap<ShadeGPUCommandContext, { upload: number; staging: number }>();
+  private readonly transactions = new WeakMap<GPUCommandContext, { upload: number; staging: number }>();
   private allocatedBytes = 0;
   private stopped = false;
   private unwatch: (() => void) | null = null;
@@ -78,7 +78,7 @@ export class AppearanceStaticResidency {
     this.unwatch = registry.onStopped(() => this.destroy());
   }
 
-  acquire(asset: AppearanceAssetPackage, command: ShadeGPUCommandContext): AppearanceStaticLease {
+  acquire(asset: AppearanceAssetPackage, command: GPUCommandContext): AppearanceStaticLease {
     if (this.stopped || command.closed || command.device !== this.device)
       throw new Error("Static Appearance requires a live same-device publication transaction");
     const id = asset.runtime.manifest.assetId;
@@ -152,7 +152,7 @@ export class AppearanceStaticResidency {
     this.current.clear();
   }
 
-  private stage(asset: AppearanceAssetPackage, command: ShadeGPUCommandContext): Entry {
+  private stage(asset: AppearanceAssetPackage, command: GPUCommandContext): Entry {
     const groups = new Map<string, AppearanceAssetField[]>();
     let padded = 0;
     for (const field of asset.fields) {

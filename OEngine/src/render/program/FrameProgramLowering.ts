@@ -7,7 +7,7 @@ import { nativeWinnerGeometry } from "../MeshletBucketRaster.js";
 import { nativeSurfacePhysicalSunEntries } from "../../shaders/native_surface_lighting.js";
 import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { VisibilityFeature, PackedVisibilityOutputs } from "../features/VisibilityFeature.js";
 import type { SurfacePresentPass } from "../surface/SurfacePresentPass.js";
@@ -109,7 +109,7 @@ function compileEmptyGraph(plan: FrameProgram, initial: EmptyFrameBindings): Com
   );
   const clear = graph.withStage("clear-present", "Renderer", () =>
     graph.add("Renderer/empty present", {}, (_data, resources, context) => {
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       const pass = beginNativeRenderPass(command.gpu_encoder, 182, {
         colorAttachments: [
           {
@@ -669,7 +669,7 @@ function compileSceneGraph(
   if (request.virtualTextureBanks) {
     const upload = graph.withStage("surface", "VirtualTexture", () =>
       graph.add("VT/payload and atomic page publication", nativeFrame, (data, _resources, context) => {
-        data.bindings.virtualTextures!.encodeUploads(context.encoder as ShadeGPUCommandContext);
+        data.bindings.virtualTextures!.encodeUploads(context.encoder as GPUCommandContext);
       })
     );
     for (let index = 0; index < request.virtualTextureBanks; index++) {
@@ -867,7 +867,7 @@ function compileSceneGraph(
             : {
                 publication: frame.scgi.transaction.publication,
                 lighting: frame.finalPixelLighting!,
-                command: context.encoder as ShadeGPUCommandContext,
+                command: context.encoder as GPUCommandContext,
                 debug: frame.scgi.settings.debug,
                 lightingChanged: frame.scgi.lightingChanged,
                 gather: frame.scgi.gather
@@ -915,7 +915,7 @@ function compileSceneGraph(
         routes: material.routes,
         lightingEntries: entries
       });
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       owners.surface.encode(command.gpu_encoder);
       if (frameTemporalPolicy(request) === "bypass") {
         frame.temporalSeed.acceptSurfaceWrite(command, {
@@ -1054,7 +1054,7 @@ function compileSceneGraph(
   if (vtFeedback !== undefined) {
     const finish = graph.withStage("surface", "VirtualTexture", () =>
       graph.add("VT/feedback finalize and delayed readback", nativeFrame, (data, _resources, context) => {
-        data.bindings.virtualTextures!.finishFeedback(context.encoder as ShadeGPUCommandContext);
+        data.bindings.virtualTextures!.finishFeedback(context.encoder as GPUCommandContext);
       })
     );
     finish.write(vtFeedback);
@@ -1166,7 +1166,7 @@ function compileSceneGraph(
           ) {
             throw new Error("SSSR extent admission changed after frame preflight");
           }
-          const command = context.encoder as ShadeGPUCommandContext;
+          const command = context.encoder as GPUCommandContext;
           owner.attach(command);
           owner.encode(command.gpu_encoder);
         }
@@ -1336,7 +1336,7 @@ function compileSceneGraph(
       )
     );
     const unit = graph.add("AO preview/unit exposure", {}, (_data, resources, context) => {
-      (context.encoder as ShadeGPUCommandContext).writeBuffer(
+      (context.encoder as GPUCommandContext).writeBuffer(
         resources.get(unitExposure) as GPUBuffer,
         0,
         new Float32Array([1]).buffer,
@@ -1411,7 +1411,7 @@ function compileSceneGraph(
         bind("sssr-debug-frame", (bindings) => ({ bindings })),
         (data, resources, context) =>
           owners.sssrDebug.encode(
-            context.encoder as ShadeGPUCommandContext,
+            context.encoder as GPUCommandContext,
             resources.get(output),
             request.kind === "scene" ? request.debugView! : "",
             data.bindings.reflectionDebugLobe,
@@ -1568,7 +1568,7 @@ function lowerVisibility(
             "Visibility/build HZB",
             bind("hzb-build", (bindings) => ({ hzb: bindings.hzb, depth: bindings.depth })),
             (data, _resources, context) => {
-              data.hzb.build((context.encoder as ShadeGPUCommandContext).gpu_encoder, data.depth);
+              data.hzb.build((context.encoder as GPUCommandContext).gpu_encoder, data.depth);
             }
           )
         );
@@ -1596,7 +1596,7 @@ function lowerVisibility(
         "Visibility/final HZB",
         bind("hzb-final", (bindings) => ({ hzb: bindings.hzb, depth: bindings.depth })),
         (data, _resources, context) =>
-          data.hzb.build((context.encoder as ShadeGPUCommandContext).gpu_encoder, data.depth)
+          data.hzb.build((context.encoder as GPUCommandContext).gpu_encoder, data.depth)
       )
     );
     finalHzb.read(result.frame.depth);

@@ -30,10 +30,10 @@ import {
   type GltfSamplerDef,
 } from "../../OEngine/src/loaders/gltf/gltfTextures.ts";
 import type { GltfMaterial } from "../../OEngine/src/loaders/gltf/GltfLoader.ts";
-import { ShadeImage } from "../../OEngine/src/texture/ShadeImage.ts";
-import { ShadeTexture } from "../../OEngine/src/texture/ShadeTexture.ts";
+import { TextureImage } from "../../OEngine/src/texture/TextureImage.ts";
+import { Texture } from "../../OEngine/src/texture/Texture.ts";
 import { ImageTextureSource } from "../../OEngine/src/assets/ImageTextureSource.ts";
-import type { StandardShadeMaterial } from "../../OEngine/src/material/StandardShadeMaterial.ts";
+import type { StandardMaterial } from "../../OEngine/src/material/StandardMaterial.ts";
 
 const COOKED_TEXTURE_FETCH_CONCURRENCY = 8;
 
@@ -74,7 +74,7 @@ export async function loadCookedScene(
   signal: AbortSignal,
   phase: (value: string) => void,
   geometryCapacityBytes = 1024 * 1024 ** 2,
-  configureMaterials?: (materials: readonly StandardShadeMaterial[]) => void,
+  configureMaterials?: (materials: readonly StandardMaterial[]) => void,
 ) {
   const initialization = {
     catalogStartedAtMs: performance.now(),
@@ -115,7 +115,7 @@ export async function loadCookedScene(
 
   // Importer-only image identities. No pixel payload is decoded or published.
   const images = Array.from({ length: manifest.source.images }, () =>
-    ShadeImage.fromEncodedImage(new ArrayBuffer(0), "image/png"),
+    TextureImage.fromEncodedImage(new ArrayBuffer(0), "image/png"),
   );
   const textures = manifest.gltf.textures.map((t) => textureFromGltf(t, images, manifest.gltf.samplers));
   const materials = manifest.gltf.materials.map((m) => parseGltfMaterial(m, textures));
@@ -187,7 +187,7 @@ export async function loadCookedScene(
         if (!product || !sampler || !entries.has(binding.uri) || material[property] !== sampler) {
           throw new Error(`Offline material ${index} invalid ${property} binding`);
         }
-        const texture = ShadeTexture.fromImageSource(product);
+        const texture = Texture.fromImageSource(product);
         for (const name of [
           "minFilter",
           "magFilter",

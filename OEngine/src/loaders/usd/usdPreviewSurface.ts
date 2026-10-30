@@ -3,16 +3,16 @@
  */
 
 import { clamp01 } from "../../core/math/mathUtils.js";
-import { ShadeTransparencyMode } from "../../material/enums.js";
-import { StandardShadeMaterial } from "../../material/StandardShadeMaterial.js";
+import { TransparencyMode } from "../../material/enums.js";
+import { StandardMaterial } from "../../material/StandardMaterial.js";
 import type { UsdSpecsByPath } from "./UsdExtensionRegistry.js";
 import { getAttrDefault } from "./usdAttrs.js";
 
 export function buildUsdPreviewSurfaceMaterial(
   materialPath: string,
   specs: UsdSpecsByPath,
-): StandardShadeMaterial {
-  const n = new StandardShadeMaterial();
+): StandardMaterial {
+  const n = new StandardMaterial();
   n.name = materialPath.split("/").pop() as string;
   const r = (specs[materialPath]!.fields.primChildren as string[]) || [];
   for (const s of r) {
@@ -34,7 +34,7 @@ export function buildUsdPreviewSurfaceMaterial(
     const c = getAttrDefault(specs, shaderPath, "inputs:opacity");
     if (typeof c === "number" && c < 1) {
       n.diffuse_color.a = clamp01(c);
-      n.transparency_mode = ShadeTransparencyMode.Transparent;
+      n.transparency_mode = TransparencyMode.Transparent;
     }
     const d = getAttrDefault(specs, shaderPath, "inputs:emissiveColor");
     if (d && Array.isArray(d) && Math.max(d[0] as number, d[1] as number, d[2] as number) > 0) {
@@ -47,8 +47,8 @@ export function buildUsdPreviewSurfaceMaterial(
 
 export const oc = buildUsdPreviewSurfaceMaterial;
 
-export function buildUsdMaterials(specs: UsdSpecsByPath): Map<string, StandardShadeMaterial> {
-  const t = new Map<string, StandardShadeMaterial>();
+export function buildUsdMaterials(specs: UsdSpecsByPath): Map<string, StandardMaterial> {
+  const t = new Map<string, StandardMaterial>();
   for (const n of Object.keys(specs)) {
     const r = specs[n]!;
     if (r.specType !== 6) continue;

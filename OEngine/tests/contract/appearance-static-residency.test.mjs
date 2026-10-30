@@ -11,7 +11,7 @@ import {
   writeAppearanceAssetPackage,
   openAppearanceAssetPackage,
 } from "../../.test-dist/assets/AppearanceAssetPackage.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 
 globalThis.GPUBufferUsage = { COPY_SRC: 4 };
 globalThis.GPUTextureUsage = { COPY_DST: 2, TEXTURE_BINDING: 4 };
@@ -28,7 +28,7 @@ async function asset(constant = false, contentHash = "a".repeat(64)) {
   if (constant) g.output("constant", g.constant([16, 0.25]));
   else {
     const uv = g.input("uv", 2, "surface", undefined, "uv0"),
-      t = g.texture(snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb"), uv);
+      t = g.texture(snapshotAppearanceTexture(new Texture(), "linear-rgb"), uv);
     for (const [name, channels] of [
       ["r", [0]],
       ["rg", [0, 1]],

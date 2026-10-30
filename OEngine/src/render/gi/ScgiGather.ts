@@ -1,5 +1,5 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { ScgiAllocationPlan } from "./ScgiCapacity.js";
@@ -87,7 +87,7 @@ export class ScgiGather {
   private poisoned = false;
   private inFlight = 0;
   private retiring = false;
-  private readonly prepared = new WeakSet<ShadeGPUCommandContext>();
+  private readonly prepared = new WeakSet<GPUCommandContext>();
   private readonly postEncoded = new WeakSet<ScgiFrameTransaction>();
 
   private constructor(
@@ -683,7 +683,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   drainNativeWindow(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     directory: GPUBuffer,
     ranges: GPUBuffer,
     count: number,

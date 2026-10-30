@@ -236,7 +236,7 @@ final AO因leak修正仅115个像素变化，显示编码后最大20/255、平�
   resize(force)不等于清空图缓存，新增observer未编码。GPU错误为0，未获得候选结果。
   修正诊断为暂停RAF、等待既有提交完成后退休缓存图再编码；不改变生产缓存策略。
 - `2026-10-25T06-45-54-491Z`：observer已进入，但诊断误用command.encoder属性，
-  TypeError发生在beginComputePass之前。修正为既有ShadeGPUCommandContext.gpu_encoder；
+  TypeError发生在beginComputePass之前。修正为既有GPUCommandContext.gpu_encoder；
   不是算法失败或性能结果，不将其追认为通过。
 
 ### 瓶颈测量与候选取舍

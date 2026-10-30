@@ -17,7 +17,7 @@ import {
 export { buildVsmDirectionalFrameConstants, type VsmDirectionalFrameConstants } from "./VsmProjection.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { VsmResources } from "./VsmResources.js";
@@ -245,28 +245,28 @@ export class VsmReceiverDemandPass {
       input.resources.pageConstants,
     );
     const update = graph.add("VSM/update receiver demand constants", input, (data, _resources, context) => {
-      (context.encoder as ShadeGPUCommandContext).writeBuffer(
+      (context.encoder as GPUCommandContext).writeBuffer(
         this.constants,
         0,
         packConstants(data, input.resources),
         0,
         CONSTANT_BYTES,
       );
-      (context.encoder as ShadeGPUCommandContext).writeBuffer(
+      (context.encoder as GPUCommandContext).writeBuffer(
         data.resources.pageConstants!,
         0,
         packVsmSamplingConstants(data),
         0,
         CONSTANT_BYTES,
       );
-      (context.encoder as ShadeGPUCommandContext).copyBufferToBuffer(
+      (context.encoder as GPUCommandContext).copyBufferToBuffer(
         _resources.get(data.depthRange) as GPUBuffer,
         0,
         data.resources.pageConstants!,
         VSM_DEPTH_RANGE_BYTE_OFFSET,
         VSM_DEPTH_RANGE_BYTES,
       );
-      (context.encoder as ShadeGPUCommandContext).copyBufferToBuffer(
+      (context.encoder as GPUCommandContext).copyBufferToBuffer(
         _resources.get(data.depthRange) as GPUBuffer,
         0,
         this.constants,
@@ -278,7 +278,7 @@ export class VsmReceiverDemandPass {
     const currentConstants = update.write(constants);
     const samplingConstants = update.write(sampling);
     const produce = graph.add("VSM/receiver demand", {}, (_data, resources, context) => {
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       const demandBuffer = resources.get(demand) as GPUBuffer;
       command.clearBuffer(demandBuffer);
       const priorityBuffer = resources.get(priority) as GPUBuffer;

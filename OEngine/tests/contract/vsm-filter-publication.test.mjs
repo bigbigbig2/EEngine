@@ -4,12 +4,12 @@ import { readFile } from "node:fs/promises";
 import "../webgpu-test-globals.mjs";
 import { FinalPixelLightingPublication } from "../../.test-dist/render/lighting/FinalPixelLightingPublication.js";
 import { packVsmFilterData, VSM_FILTER_DATA_BYTES } from "../../.test-dist/gpu/GpuVsmFilterAbi.js";
-import { deserialize_shade_image } from "../../.test-dist/texture/deserialize_shade_image.js";
+import { deserialize_texture_image } from "../../.test-dist/texture/deserialize_texture_image.js";
 globalThis.GPUBufferUsage ??= { COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128 };
 
 test("actual STBN sequence is retained byte-for-byte and all rotation entries are bounded", async () => {
   const raw = await readFile(new URL("../../src/render/assets/textures/stbn_vec1.bin", import.meta.url));
-  const image = deserialize_shade_image(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+  const image = deserialize_texture_image(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
   assert.deepEqual(
     [image.width, image.height, image.depth, image.channel_count, image.data_type],
     [128, 128, 64, 1, "uint8"],

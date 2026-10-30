@@ -18,10 +18,10 @@ const [
   { decodeGpuTextureRef, encodeGpuTextureRef, GPU_TEXTURE_REF_INVALID },
   { decodeTextureHandle },
   { textureBindingSetPolicy },
-  { StandardShadeMaterial },
-  { ShadeDrawSide, ShadeTransparencyMode },
+  { StandardMaterial },
+  { DrawSide, TransparencyMode },
   { GPU_INSTANCE_FLAGS, decodeInstanceShadingBinId },
-  { ShadeTexture, ShadeImage },
+  { Texture, TextureImage },
   { BoxGeometry },
   { Mesh },
   { Node3D },
@@ -38,10 +38,10 @@ const [
   import("../../.test-dist/gpu/GpuTextureRefAbi.js"),
   import("../../.test-dist/gpu/TextureHandleAbi.js"),
   import("../../.test-dist/gpu/TextureBindingSetPolicy.js"),
-  import("../../.test-dist/material/StandardShadeMaterial.js"),
+  import("../../.test-dist/material/StandardMaterial.js"),
   import("../../.test-dist/material/enums.js"),
   import("../../.test-dist/gpu/GpuInstanceAbi.js"),
-  import("../../.test-dist/texture/ShadeTexture.js"),
+  import("../../.test-dist/texture/Texture.js"),
   import("../../.test-dist/geometry/BoxGeometry.js"),
   import("../../.test-dist/scene/Mesh.js"),
   import("../../.test-dist/scene/Node3D.js"),
@@ -188,7 +188,7 @@ test("FrameCoordinator bounds fence-retained frames and reopens after completion
 test("Ordinary Scene adapter creates deterministic Packed dictionaries without GPU ownership", () => {
   const scene = new Scene();
   const geometry = new BoxGeometry(2, 2, 2);
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   const first = Mesh.from(geometry, material, translatedMatrix(1, 2, 3));
   const second = Mesh.from(geometry, material, translatedMatrix(4, 5, 6));
   scene.add([first, second]);
@@ -215,7 +215,7 @@ test("Ordinary Scene adapter creates deterministic Packed dictionaries without G
 });
 
 test("Ordinary Scene adapter fails visibly for missing residency and deferred skinning", () => {
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   const missing = new Scene();
   missing.add(Mesh.from(new BoxGeometry(1, 1, 1), material));
   assert.throws(
@@ -562,9 +562,9 @@ test("GPU Render World abort leaves no published scene and release abort preserv
 
 test("Packed material patch commits classification and restores the queued patch on abort", () => {
   const fixture = createPackedRegistryFixture();
-  const transparent = new StandardShadeMaterial();
+  const transparent = new StandardMaterial();
   transparent.name = "packed-transparent-material";
-  transparent.transparency_mode = ShadeTransparencyMode.Transparent;
+  transparent.transparency_mode = TransparencyMode.Transparent;
   fixture.manifest.source.materials.push(transparent);
 
   const stage = new FakeCommand("packed-material-patch-stage");
@@ -701,9 +701,9 @@ test("Ordinary Scene registration consumes transform and material SceneChangeSet
   const scene = new Scene();
   const geometry = new BoxGeometry(1, 1, 1);
   const firstMaterial = fixture.manifest.source.materials[0];
-  firstMaterial.transparency_mode = ShadeTransparencyMode.AlphaTested;
-  firstMaterial.draw_side = ShadeDrawSide.Double;
-  const secondMaterial = new StandardShadeMaterial();
+  firstMaterial.transparency_mode = TransparencyMode.AlphaTested;
+  firstMaterial.draw_side = DrawSide.Double;
+  const secondMaterial = new StandardMaterial();
   secondMaterial.name = "ordinary-second-material";
   fixture.manifest.source.materials.push(secondMaterial);
   const mesh = Mesh.from(geometry, firstMaterial);
@@ -784,8 +784,8 @@ test("Ordinary Scene shadow patch retries after abort and does not reclassify ma
   const fixture = createPackedRegistryFixture();
   const scene = new Scene();
   const material = fixture.manifest.source.materials[0];
-  material.transparency_mode = ShadeTransparencyMode.AlphaTested;
-  material.draw_side = ShadeDrawSide.Double;
+  material.transparency_mode = TransparencyMode.AlphaTested;
+  material.draw_side = DrawSide.Double;
   const mesh = Mesh.from(new BoxGeometry(1, 1, 1), material);
   scene.add(mesh);
   const stage = new FakeCommand("ordinary-shadow-stage");
@@ -825,7 +825,7 @@ function createPackedRegistryFixture() {
   };
   const dummyBuffer = {};
   const dummyView = {};
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   material.name = "packed-material";
   const geometry = {
     clusters: [],
@@ -1093,17 +1093,17 @@ async function runReleasedHighTextureSequence([firstSize, secondSize]) {
 }
 
 function createTexture(size, label) {
-  const image = new ShadeImage();
+  const image = new TextureImage();
   image.width = size;
   image.height = size;
   image.depth = 1;
-  const texture = ShadeTexture.from(image);
+  const texture = Texture.from(image);
   texture.label = label;
   return texture;
 }
 
 function createTexturedMaterial(texture, name) {
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   material.name = name;
   material.texture_albedo = texture;
   return material;

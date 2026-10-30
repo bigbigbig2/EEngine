@@ -3,12 +3,12 @@ import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
 import { cookSceneGeometryProductV1 } from "../../.test-dist/assets/geometry-product/SceneGeometryCanonicalizerV1.js";
 import { createDefaultWebGeometryCookerModule } from "../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js";
-import { ShadeDrawSide } from "../../.test-dist/material/enums.js";
+import { DrawSide } from "../../.test-dist/material/enums.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { SCGI_GATHER_MATH_WGSL } from "../../.test-dist/render/gi/ScgiGatherLayout.js";
 import { planScgiGather, scgiGatherPrediction } from "../../.test-dist/render/gi/ScgiGatherLayout.js";
@@ -17,7 +17,7 @@ import { packScgiIrradiance, unpackScgiIrradiance } from "../../.test-dist/rende
 import { SCGI_NATIVE_WGSL } from "../../.test-dist/shaders/scgi_native.js";
 import { FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL } from "../../.test-dist/gpu/FinalPixelAbi.js";
 import { FinalPixelLightingPublication } from "../../.test-dist/render/lighting/FinalPixelLightingPublication.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 
 async function readBuffer(device, source) {
   const read = device.createBuffer({
@@ -369,11 +369,11 @@ export async function createScgiLab(context, width = 160, height = 120, quality 
   renderer.setScreenSpaceReflectionsSettings({ enabled: false });
   const scene = new Scene();
   const material = (color, emission = [0, 0, 0], metallic = 0) => {
-    const value = new StandardShadeMaterial();
+    const value = new StandardMaterial();
     value.diffuse_color.set(...color, 1);
     value.emissive_factor.set(...emission);
     value.metallic_factor = metallic;
-    value.draw_side = ShadeDrawSide.Double;
+    value.draw_side = DrawSide.Double;
     return value;
   };
   const white = material([0.72, 0.72, 0.72]);
@@ -473,7 +473,7 @@ async function checkWindows(lab) {
   let expected;
   for (const route of ["full", "stripe", "remap"]) {
     const preliminary = new FinalPixelLightingPublication(device);
-    const dummy = ShadeGPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
+    const dummy = GPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
     // Extra unused descriptor capacity creates a real remapping pressure while
     // retaining the original local lookup and descriptor meanings verbatim.
     const base = preliminary.prepare(
@@ -503,7 +503,7 @@ async function checkWindows(lab) {
       },
     });
     const directory = new FinalPixelLightingPublication(projected, renderer.graphics);
-    const command = ShadeGPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
+    const command = GPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
     const view = new Proxy(command, {
       get(target, key) {
         if (key === "device") return projected;

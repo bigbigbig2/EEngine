@@ -1,6 +1,6 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { geometryQueryPipelines } from "../../gpu/GeometryQueryPipelines.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ScgiQueryScene } from "./ScgiQueryScene.js";
 import type { ScgiQueryArenaRoute } from "./ScgiQueryArena.js";
 import type { ScgiQueryRayCount } from "./ScgiQueryRayCount.js";
@@ -167,7 +167,7 @@ fn finalize() {
     }
   }
 
-  encode(command: ShadeGPUCommandContext, route: ScgiQueryArenaRoute): void {
+  encode(command: GPUCommandContext, route: ScgiQueryArenaRoute): void {
     command.clearBuffer(this.buffer, 0, 32);
     const group = this.groups.get(route);
     if (group === undefined) {
@@ -187,7 +187,7 @@ fn finalize() {
     command.copyBufferToBuffer(this.buffer, 0, this.indirect, 0, 32);
   }
 
-  capture(command: ShadeGPUCommandContext, route: ScgiQueryArenaRoute): void {
+  capture(command: GPUCommandContext, route: ScgiQueryArenaRoute): void {
     if (this.counters === undefined) {
       return;
     }

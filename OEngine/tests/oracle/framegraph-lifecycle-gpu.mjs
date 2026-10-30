@@ -7,7 +7,7 @@ import {
   FrameGraphContext,
   FrameGraphResourceManager,
 } from "../../.test-dist/framegraph/FrameGraph.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
@@ -83,7 +83,7 @@ export async function runFrameGraphLifecycleGpuOracle(device) {
     );
     readB.read(second);
     readB.make_side_effect();
-    const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     const receipt=attachDiagnosticAttempt(command,runtime,1);
     command.encodeGraph(graph);
     check(made[0] === made[1], "nonoverlap transient scopes must alias one physical buffer");
@@ -130,7 +130,7 @@ export async function runFrameGraphLifecycleGpuOracle(device) {
         cache.set(width, compiled);
       }
 
-      const ctx = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const ctx = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       ctx.encodeCompiledGraph(compiled, {});
       ctx.finish();
 

@@ -1,5 +1,5 @@
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
-import type { StandardShadeMaterial } from "../material/StandardShadeMaterial.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
 import { compileCanonicalMaterial } from "../material/CanonicalMaterial.js";
 import { materialTextureLeaves } from "../assets/PcMaterialTextures.js";
 import type { ImageTextureSource } from "../assets/ImageTextureSource.js";
@@ -7,7 +7,7 @@ import { imageTextureResidentLayout, type ImageTextureResidentLayout } from "./I
 import { imageGpuFormat, type ImageRecordCommand, type ImageTextureTranscoder } from "./ImageTextureTranscoder.js";
 import { VirtualTextureResidency } from "./VirtualTextureResidency.js";
 import type { VirtualTextureRoute } from "./VirtualTextureAbi.js";
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
+import type { Texture } from "../texture/Texture.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
 import { Signal } from "../core/Signal.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
@@ -22,7 +22,7 @@ import type { ResourceHandle } from "./ResourceAccounting.js";
 import { textureBindingSetPolicy } from "./TextureBindingSetPolicy.js";
 import { encodeSamplerClass, GPU_MATERIAL_VISIBILITY_SAMPLER } from "./GpuMaterialVisibilityAbi.js";
 import { selectAppearanceProductProgram } from "../material/AppearanceGraphCompiler.js";
-import { ShadeTransparencyMode } from "../material/enums.js";
+import { TransparencyMode } from "../material/enums.js";
 
 export const TEXTURE_RESIDENCY_MAX_SIZE = 16384;
 export const TEXTURE_RESIDENCY_BUDGET_BYTES = 2 * 1024 * 1024 * 1024;
@@ -45,11 +45,11 @@ export interface TextureResidencyBindings {
 }
 export interface TextureResidencyStage {
   readonly bindings: TextureResidencyBindings;
-  readonly materialBindingSetIds: ReadonlyMap<StandardShadeMaterial, number>;
-  readonly textureRefs: ReadonlyMap<ShadeTexture, number>;
-  readonly materialTextureRoutingRefs: ReadonlyMap<StandardShadeMaterial, ReadonlyMap<ShadeTexture, number>>;
-  readonly textureMipRanges: ReadonlyMap<ShadeTexture, readonly [number, number]>;
-  readonly surfacePublications: ReadonlyMap<ShadeTexture, TextureSurfacePublication>;
+  readonly materialBindingSetIds: ReadonlyMap<StandardMaterial, number>;
+  readonly textureRefs: ReadonlyMap<Texture, number>;
+  readonly materialTextureRoutingRefs: ReadonlyMap<StandardMaterial, ReadonlyMap<Texture, number>>;
+  readonly textureMipRanges: ReadonlyMap<Texture, readonly [number, number]>;
+  readonly surfacePublications: ReadonlyMap<Texture, TextureSurfacePublication>;
 }
 export interface TextureResidencyDescriptor {
   readonly slot: number;
@@ -86,7 +86,7 @@ interface ResidentSource {
 interface Entry {
   readonly product: ResidentSource;
   readonly virtual?: ReadonlyMap<number, VirtualTextureRoute>;
-  bootstrap?: { command: ShadeGPUCommandContext; ready: Promise<void>; complete: boolean };
+  bootstrap?: { command: GPUCommandContext; ready: Promise<void>; complete: boolean };
   readonly slot: number;
   readonly generation: number;
   readonly planes: readonly PlaneAllocation[];
@@ -94,17 +94,17 @@ interface Entry {
   revision: number;
   minMip: number;
   retirement: number;
-  staging?: ShadeGPUCommandContext;
+  staging?: GPUCommandContext;
 }
 interface MaterialEntry {
   refs: number;
   readonly entries: readonly Entry[];
-  readonly textures: readonly ShadeTexture[];
+  readonly textures: readonly Texture[];
   readonly set: TextureBindingSet;
   retirement: number;
   pendingReleases: number;
-  staging?: ShadeGPUCommandContext;
-  releasing?: ShadeGPUCommandContext;
+  staging?: GPUCommandContext;
+  releasing?: GPUCommandContext;
 }
 
 export interface TextureQueryLease {
@@ -122,7 +122,7 @@ export class TextureResidency {
   private readonly segments = new Set<Segment>();
   private readonly entries = new Map<string, Entry>();
   private readonly quarantined = new Set<Entry>();
-  private readonly materials = new Map<StandardShadeMaterial, MaterialEntry>();
+  private readonly materials = new Map<StandardMaterial, MaterialEntry>();
   private readonly descriptors = new Map<number, Entry>();
   private readonly freeSlots: number[] = [];
   private readonly generations = new Uint32Array(TEXTURE_HANDLE_MAX_SLOT + 1).fill(1);
@@ -147,7 +147,7 @@ export class TextureResidency {
   get virtualTextures(): VirtualTextureResidency | null {
     return this.virtualValue;
   }
-  private source(texture: ShadeTexture): ResidentSource {
+  private source(texture: Texture): ResidentSource {
     const image = texture.image_source;
     if (!image) throw new Error("Material texture requires a schema4 image source before staging");
     let product = this.imageSources.get(image);
@@ -178,7 +178,7 @@ export class TextureResidency {
     }
   }
 
-  private virtualRoute(texture: ShadeTexture, entry: Entry): VirtualTextureRoute | undefined {
+  private virtualRoute(texture: Texture, entry: Entry): VirtualTextureRoute | undefined {
     const source = entry.product.source;
     const sampler = encodeSamplerClass(texture).value;
     const address = (value: number) => value === 0 ? "clamp-to-edge" : value === 2 ? "mirror-repeat" : "repeat";
@@ -196,8 +196,8 @@ export class TextureResidency {
   /** The scene owner submits hidden bounded batches; this owner only records.
    * Publication stays on the original scene command after every mandatory input. */
   async uploadImages(
-    materials: readonly StandardShadeMaterial[],
-    command: ShadeGPUCommandContext,
+    materials: readonly StandardMaterial[],
+    command: GPUCommandContext,
     batch: (record: (command: ImageRecordCommand) => void) => Promise<void>
   ): Promise<void> {
     const entries = new Set(materials.flatMap((material) => this.materials.get(material)?.entries ?? []));
@@ -288,15 +288,15 @@ export class TextureResidency {
     }
   }
 
-  stage(materials: readonly StandardShadeMaterial[], command: ShadeGPUCommandContext): TextureResidencyStage {
+  stage(materials: readonly StandardMaterial[], command: GPUCommandContext): TextureResidencyStage {
     this.assertCommand(command);
     const counts = countMaterials(materials);
-    const leaves = new Map<StandardShadeMaterial, readonly ShadeTexture[]>();
+    const leaves = new Map<StandardMaterial, readonly Texture[]>();
     const products = new Map<string, ResidentSource>();
     for (const material of counts.keys()) {
       const textures = materialTextureLeaves(material);
       leaves.set(material, textures);
-      if (material.transparency_mode === ShadeTransparencyMode.AlphaTested) {
+      if (material.transparency_mode === TransparencyMode.AlphaTested) {
         const graph = compileCanonicalMaterial(material).appearance;
         const coverage = selectAppearanceProductProgram(graph, { alpha: graph.outputs.alpha! });
         for (const sample of coverage.samples) {
@@ -423,7 +423,7 @@ export class TextureResidency {
           minFilter: sample.binding.sampler[1],
           magFilter: sample.binding.sampler[2],
           image_source: sample.binding.texture.image_source,
-        } as ShadeTexture);
+        } as Texture);
         samplers.add(
           String(
             sampler.value &
@@ -462,7 +462,7 @@ export class TextureResidency {
     }
     const created: Entry[] = [];
     const retained: Array<{
-      material: StandardShadeMaterial;
+      material: StandardMaterial;
       entry: MaterialEntry;
       prior?: MaterialEntry;
       count: number;
@@ -634,13 +634,13 @@ export class TextureResidency {
         }
         this.onPublicationChanged.emit();
       });
-      const refs = new Map<ShadeTexture, number>(),
-        publications = new Map<ShadeTexture, TextureSurfacePublication>();
-      const routes = new Map<StandardShadeMaterial, ReadonlyMap<ShadeTexture, number>>(),
-        materialSets = new Map<StandardShadeMaterial, number>();
+      const refs = new Map<Texture, number>(),
+        publications = new Map<Texture, TextureSurfacePublication>();
+      const routes = new Map<StandardMaterial, ReadonlyMap<Texture, number>>(),
+        materialSets = new Map<StandardMaterial, number>();
       for (const material of counts.keys()) {
         const owner = this.materials.get(material)!,
-          local = new Map<ShadeTexture, number>();
+          local = new Map<Texture, number>();
         materialSets.set(material, owner.set.id);
         for (const texture of owner.textures) {
           const entry = this.entries.get(this.source(texture).identity)!,
@@ -703,7 +703,7 @@ export class TextureResidency {
   }
 
   /** Retains exact allocations through the final query-consumer fence. */
-  retainQuery(materials: readonly StandardShadeMaterial[]): TextureQueryLease {
+  retainQuery(materials: readonly StandardMaterial[]): TextureQueryLease {
     this.assertAlive();
     const entries = new Set<Entry>();
     for (const material of materials) {
@@ -760,10 +760,10 @@ export class TextureResidency {
     });
   }
 
-  release(materials: readonly StandardShadeMaterial[], command: ShadeGPUCommandContext): void {
+  release(materials: readonly StandardMaterial[], command: GPUCommandContext): void {
     this.assertCommand(command);
     const counts = countMaterials(materials);
-    const owners = new Map<StandardShadeMaterial, MaterialEntry>();
+    const owners = new Map<StandardMaterial, MaterialEntry>();
     for (const [material, count] of counts) {
       const owner = this.materials.get(material);
       if (!owner || owner.refs - owner.pendingReleases < count) {
@@ -845,7 +845,7 @@ export class TextureResidency {
     return this.nextRevision;
   }
   /** No bank/ledger allocation; only queried by active refinement observation. */
-  fullyResident(materials: readonly StandardShadeMaterial[]): boolean {
+  fullyResident(materials: readonly StandardMaterial[]): boolean {
     for (const material of materials) {
       for (const entry of this.materials.get(material)?.entries ?? []) {
         if (entry.staging) {
@@ -879,9 +879,9 @@ export class TextureResidency {
     };
   }
   private mipRanges(
-    materials: readonly StandardShadeMaterial[],
-  ): ReadonlyMap<ShadeTexture, readonly [number, number]> {
-    const result = new Map<ShadeTexture, readonly [number, number]>();
+    materials: readonly StandardMaterial[],
+  ): ReadonlyMap<Texture, readonly [number, number]> {
+    const result = new Map<Texture, readonly [number, number]>();
     for (const material of materials) {
       for (const texture of this.materials.get(material)?.textures ?? []) {
         const entry = this.entries.get(this.source(texture).identity);
@@ -1121,7 +1121,7 @@ export class TextureResidency {
       throw new Error("TextureResidency destroyed");
     }
   }
-  private assertCommand(command: ShadeGPUCommandContext): void {
+  private assertCommand(command: GPUCommandContext): void {
     this.assertAlive();
     if (command.closed || command.device !== this.graphics.device) {
       throw new Error("Texture Residency requires an open same-device transaction");
@@ -1129,8 +1129,8 @@ export class TextureResidency {
   }
 }
 export type TextureResidencyEvidence = ReturnType<TextureResidency["evidence"]>;
-function countMaterials(materials: readonly StandardShadeMaterial[]) {
-  const counts = new Map<StandardShadeMaterial, number>();
+function countMaterials(materials: readonly StandardMaterial[]) {
+  const counts = new Map<StandardMaterial, number>();
   for (const material of materials) {
     counts.set(material, (counts.get(material) ?? 0) + 1);
   }
@@ -1139,6 +1139,6 @@ function countMaterials(materials: readonly StandardShadeMaterial[]) {
 function segmentKey(plane: ImageTextureResidentLayout) {
   return `${plane.format}/${plane.width}/${plane.height}/${plane.mipCount}`;
 }
-function sameTextures(a: readonly ShadeTexture[], b: readonly ShadeTexture[]) {
+function sameTextures(a: readonly Texture[], b: readonly Texture[]) {
   return a.length === b.length && a.every((texture, index) => texture === b[index]);
 }

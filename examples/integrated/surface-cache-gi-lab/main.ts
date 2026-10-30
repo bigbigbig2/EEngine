@@ -45,7 +45,7 @@ const camera = new PerspectiveCamera();
 camera.near = 0.04;
 camera.far = 80;
 const orbit = new OrbitControls(camera, canvas);
-orbit.keyboard.stop(); // Editing a numeric input must not pan the camera.
+orbit.stopListenToKeyEvents(); // Editing a numeric input must not pan the camera.
 orbit.enableDamping = false;
 orbit.minDistance = 0.15;
 orbit.maxDistance = 40;

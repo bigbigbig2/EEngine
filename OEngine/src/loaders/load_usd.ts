@@ -3,7 +3,7 @@
  */
 
 import { mat4Identity, mat4Multiply } from "../core/math/Mat4.js";
-import { StandardShadeMaterial } from "../material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../material/StandardMaterial.js";
 import { Node3D } from "../scene/Node3D.js";
 import { detectUsdFormat } from "./usd/detectUsdFormat.js";
 import {
@@ -38,7 +38,7 @@ const buildMaterials = buildUsdMaterials;
 function processPrim(
   path: string,
   specs: UsdSpecsByPath,
-  materials: Map<string, StandardShadeMaterial>,
+  materials: Map<string, StandardMaterial>,
   parentXform: Float32Array,
   options: LoadUsdOptionsInternal,
   extensions: UsdExtensionRegistry | null,

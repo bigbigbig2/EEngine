@@ -76,7 +76,7 @@ orbit.maxDistance = 600;
 orbit.maxPolarAngle = Math.PI * 0.49;
 orbit.enableDamping = true;
 orbit.dampingFactor = 0.08;
-orbit.keyboard.stop();
+orbit.stopListenToKeyEvents();
 
 let renderer: Renderer | undefined;
 let skyScene: ReturnType<typeof createSkyScene> | undefined;

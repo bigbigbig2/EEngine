@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AppearanceProgramRegistry } from "../../.test-dist/gpu/AppearanceProgramRegistry.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
-import { ShadeTransparencyMode } from "../../.test-dist/material/enums.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { TransparencyMode } from "../../.test-dist/material/enums.js";
 import {
   AppearanceGraphBuilder,
   snapshotAppearanceTexture
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { lowerStandardAppearanceGraph } from "../../.test-dist/material/StandardAppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 import { encodeGpuTextureRef } from "../../.test-dist/gpu/GpuTextureRefAbi.js";
 import { ChangeSignal, Signal } from "../../.test-dist/core/Signal.js";
 import { Color } from "../../.test-dist/core/Color.js";
@@ -31,7 +31,7 @@ test("native scene query snapshot survives scene retirement until its final fenc
       release() { if (valid) { valid = false; textureReferences--; } },
     };
   };
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   const upload = f.command();
   const scene = new GpuNativeMaterialScene(f.graphics, [{ materialSlot: 0, material,
     graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
@@ -62,7 +62,7 @@ test("native scene query snapshot survives scene retirement until its final fenc
 
 test("query projection demand follows native candidate commit/abort and preserves custom numeric inputs", async () => {
   const f = fixture();
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   material.appearance_inputs.set("queryEmission", [2, 3, 4]);
   const graph = new AppearanceGraphBuilder();
   graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
@@ -115,8 +115,8 @@ test("query projection demand follows native candidate commit/abort and preserve
 
 test("query camera semantics remain view dependent even under a geometry input domain", async () => {
   const f = fixture();
-  const material = new StandardShadeMaterial();
-  material.transparency_mode = ShadeTransparencyMode.AlphaTested;
+  const material = new StandardMaterial();
+  material.transparency_mode = TransparencyMode.AlphaTested;
   const graph = new AppearanceGraphBuilder();
   const camera = graph.input("cameraPosition", 3, "geometry");
   graph.output("baseColor", camera);
@@ -140,7 +140,7 @@ test("query camera semantics remain view dependent even under a geometry input d
 
 test("initial native reflection output is ready without an off-to-on candidate rebuild", async () => {
   const f = fixture();
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   const upload = f.command();
   const scene = new GpuNativeMaterialScene(
     f.graphics,
@@ -170,8 +170,8 @@ test("initial native reflection output is ready without an off-to-on candidate r
 
 test("Surface has no alpha evaluator while coverage-only edits remain atomic and versioned", async () => {
   const f = fixture();
-  const material = new StandardShadeMaterial();
-  material.transparency_mode = ShadeTransparencyMode.AlphaTested;
+  const material = new StandardMaterial();
+  material.transparency_mode = TransparencyMode.AlphaTested;
   material.appearance_inputs.set("opacity", [0.8]);
   const graph = new AppearanceGraphBuilder();
   graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
@@ -326,7 +326,7 @@ function fixture() {
 
 test("stable native Scene keeps code/bindings; numeric edits remain atomic across abort and retry", async () => {
   const f = fixture();
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   const graph = compileAppearanceGraph(lowerStandardAppearanceGraph(material, []));
   const upload = f.command();
   const set = { id: 0, generation: 1, textureBanks: [] };
@@ -426,7 +426,7 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
 
 test("binding reuse observes route values, physical bank identity, generation and live mip publication", () => {
   const f = fixture();
-  const texture = new ShadeTexture();
+  const texture = new Texture();
   const g = new AppearanceGraphBuilder();
   const uv = g.input("uv0", 2, "surface", undefined, "uv0");
   g.output(
@@ -447,7 +447,7 @@ test("binding reuse observes route values, physical bank identity, generation an
     mipRanges: new Map([[texture, [0, 4]]]),
     texturePublications: new Map([[texture, publication]])
   });
-  const source = { graph, textureRefs: refs, material: new StandardShadeMaterial() };
+  const source = { graph, textureRefs: refs, material: new StandardMaterial() };
   const obtain = () => scene.obtainMaterialBindings(0, source, set);
   const first = obtain();
   assert.equal(obtain(), first);
@@ -482,7 +482,7 @@ test("binding reuse observes route values, physical bank identity, generation an
 });
 
 test("authored numeric edits publish changes, detach replaced values and preserve JSON", () => {
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   let changes = 0;
   material.onChanged.add(() => {
     changes++;

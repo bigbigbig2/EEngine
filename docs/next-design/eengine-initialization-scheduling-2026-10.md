@@ -3,7 +3,7 @@ id: eengine-initialization-scheduling-2026-10
 state: current
 verifies:
   files:
-    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - docs/README.md
     - OEngine/src/assets/CookedTextureCatalog.ts
     - OEngine/src/render/SceneRefinement.ts
     - OEngine/src/gpu/GpuNativeMaterialScene.ts
@@ -139,7 +139,7 @@ Worker负责fetch/Range、CRC/SHA、LZ4、布局和resident数值验证；不创
 
 `queued → reading/validating → CPU-ready → GPU-staged(hidden) → publication-candidate → published → retiring`。同一个key包含source/session epoch、product slot+generation和pageId；阶段之间转移唯一ownership，cancel/replace/loss使旧结果不可再发布。槽与CPU ready受同一发布背压保护。
 
-payload可先写入从未发布且未被任何consumer引用的新槽，但**位置表不立即写入**。主帧prepare选择候选批次，编码位置表/变化记录，并让本帧hierarchy、VSM失效和后续consumer按encoder顺序读取。主线程的resident集合、asset版本和scheduler完成状态只在submit成功时提交；abort不使未提交页面可见，candidate可重试，隐藏槽最终释放。已有`ShadeGPUCommandContext.writeBuffer`通过staging+copy支持这种顺序；禁止直接queue.writeBuffer修改已经公开的位置表再声称abort可回滚。
+payload可先写入从未发布且未被任何consumer引用的新槽，但**位置表不立即写入**。主帧prepare选择候选批次，编码位置表/变化记录，并让本帧hierarchy、VSM失效和后续consumer按encoder顺序读取。主线程的resident集合、asset版本和scheduler完成状态只在submit成功时提交；abort不使未提交页面可见，candidate可重试，隐藏槽最终释放。已有`GPUCommandContext.writeBuffer`通过staging+copy支持这种顺序；禁止直接queue.writeBuffer修改已经公开的位置表再声称abort可回滚。
 
 初始化没有可渲染scene前沿用场景正式publication事务，只有critical集合齐全才发布；此后全部纳入普通frame submit，不创建新功能独立submit。evict先撤销映射和对应content有效性，再等已提交消费者fence后复用槽；hidden槽也不能跨generation串用。
 

@@ -121,20 +121,6 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     role: "production"
   },
   {
-    id: 109,
-    owner: "MeshletGpuPool",
-    name: "MeshletGpuPool/update/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 110,
-    owner: "MeshletGpuPool",
-    name: "MeshletGpuPool/dispatchCopy/compute-2",
-    domain: "gpu",
-    role: "production"
-  },
-  {
     id: 111,
     owner: "MipmapGenerator",
     name: "MipmapGenerator/encodeFilterPass/render-1",
@@ -513,13 +499,6 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     role: "production"
   },
   {
-    id: 165,
-    owner: "AnalyticTemporalBaselinePass",
-    name: "AnalyticTemporalBaselinePass/addToGraph/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
     id: 166,
     owner: "AuthoredEnvironmentBackgroundPass",
     name: "AuthoredEnvironmentBackgroundPass/addToGraph/render-1",
@@ -681,13 +660,6 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     role: "production"
   },
   {
-    id: 189,
-    owner: "SoftVisibilityRasterPass",
-    name: "SoftVisibilityRasterPass/encode/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
     id: 190,
     owner: "SurfacePresentPass",
     name: "SurfacePresentPass/addToGraph/render-1",
@@ -828,20 +800,6 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     role: "production"
   },
   {
-    id: 211,
-    owner: "GpuCounterAtomicAdder",
-    name: "GpuCounterAtomicAdder/constructComputePass/211",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 212,
-    owner: "GpuListCounterAccumulator",
-    name: "GpuListCounterAccumulator/constructComputePass/212",
-    domain: "gpu",
-    role: "production"
-  },
-  {
     id: 213,
     owner: "GpuAuthoredEnvironment",
     name: "GpuAuthoredEnvironment/constructComputePass/213",
@@ -863,65 +821,9 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     role: "production"
   },
   {
-    id: 216,
-    owner: "AutomaticExposurePass",
-    name: "AutomaticExposurePass/constructComputePass/216",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 217,
-    owner: "AutomaticExposurePass",
-    name: "AutomaticExposurePass/constructComputePass/217",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 218,
-    owner: "AutomaticExposurePass",
-    name: "AutomaticExposurePass/constructComputePass/218",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 219,
-    owner: "ColorGradingPass",
-    name: "ColorGradingPass/constructRenderPass/219",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 220,
-    owner: "MotionBlurPass",
-    name: "MotionBlurPass/constructRenderPass/220",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 221,
-    owner: "OcclusionConfidencePass",
-    name: "OcclusionConfidencePass/constructRenderPass/221",
-    domain: "gpu",
-    role: "production"
-  },
-  {
     id: 222,
     owner: "RenderDebugViewPass",
     name: "RenderDebugViewPass/constructRenderPass/222",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 223,
-    owner: "SharedColorPyramidPass",
-    name: "SharedColorPyramidPass/constructRenderPass/223",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 224,
-    owner: "SharpenPass",
-    name: "SharpenPass/constructRenderPass/224",
     domain: "gpu",
     role: "production"
   },

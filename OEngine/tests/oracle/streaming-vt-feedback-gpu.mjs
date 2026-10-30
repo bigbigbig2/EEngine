@@ -1,5 +1,5 @@
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { VirtualTextureFeedback } from "../../.test-dist/gpu/VirtualTextureFeedback.js";
 import { VIRTUAL_TEXTURE_FEEDBACK_WGSL } from "../../.test-dist/shaders/virtual_texture.js";
 const check = (value, message) => {
@@ -83,7 +83,7 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
       check(errors.length === 0, errors.join("\n"));
     };
     const snapshot = Object.freeze({ epoch: "overflow-full-generation" });
-    const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     encode(command, feedback.begin(command, 10, 7, snapshot, 65537), 65537);
     command.finish();
     await command.gpuDone;
@@ -91,7 +91,7 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
     check(observations.length === 0, "overflow cannot publish a partial settled observation");
     // Recovery is encoded on a subsequent normal transaction, with no private
     // feedback submit. Its identity remains the original frame/view/snapshot.
-    const recovery = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const recovery = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     feedback.begin(recovery, 11, 8, Object.freeze({ epoch: "next" }), 1);
     feedback.end(recovery);
     recovery.finish();
@@ -117,7 +117,7 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
     await drain(() => feedback.evidence().outstanding === 0);
     const pending = [];
     for (let index = 0; index < 3; index++) {
-      const frame = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const frame = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       let complete;
       const held = new Promise((resolve) => {
         complete = resolve;
@@ -134,7 +134,7 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
       frame.finish();
       pending.push({ frame, complete });
     }
-    const gap = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const gap = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     check(
       feedback.begin(gap, 23, 9, snapshot, 17) === feedback.disabled,
       "full ring returns disabled buffer",
@@ -153,7 +153,7 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
       small.length === 3 && small.every((value) => value.wanted.length === 17 && value.used.length === 9),
       "all ring observations retain actual demand and both query flags",
     );
-    const hot = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const hot = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     encode(hot, feedback.begin(hot, 30, 10, snapshot, 17), 1_048_576, hotspot);
     hot.finish();
     await hot.gpuDone;
@@ -163,7 +163,7 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
       hotResult.wanted.length === 17 && hotResult.used.length === 17,
       "million-way contention preserves both kinds and every bit of the shared word",
     );
-    const colliding = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const colliding = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     encode(colliding, feedback.begin(colliding, 31, 10, snapshot, 386), 65536, collision);
     colliding.finish();
     await colliding.gpuDone;

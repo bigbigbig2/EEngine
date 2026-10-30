@@ -2,7 +2,7 @@
  * load_environment_avif：负责资源读取、解码或场景装载。
  */
 
-import { ShadeImage, ShadeTexture } from "../texture/ShadeTexture.js";
+import { TextureImage, Texture } from "../texture/Texture.js";
 import { decodeAvifOo } from "./decodeAvif.js";
 
 export interface EnvSampler2D {
@@ -82,7 +82,7 @@ export function estimateSunDirection(e: EnvSampler2D): Float32Array {
 }
 
 export async function load_environment_avif(url: string): Promise<{
-  texture: ShadeTexture;
+  texture: Texture;
   sunDirection: Float32Array;
 }> {
   const t = await fetch(url);
@@ -93,10 +93,10 @@ export async function load_environment_avif(url: string): Promise<{
 
   const r = await decodeAvifOo(n);
 
-  const image = ShadeImage.fromSampler2D(r);
+  const image = TextureImage.fromSampler2D(r);
   image.color_space = 2;
 
-  const texture = ShadeTexture.from(image);
+  const texture = Texture.from(image);
   const sunDirection = estimateSunDirection(r);
   return { texture, sunDirection };
 }

@@ -12,7 +12,7 @@ import {
   WGSL_vec4f,
 } from "../core/WebGPUTypes.js";
 import { StructType } from "../core/WgslStruct.js";
-import { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { DirectionalLight } from "../light/DirectionalLight.js";
 import type { Light } from "../light/Light.js";
 import type { PointLight } from "../light/PointLight.js";
@@ -630,7 +630,7 @@ export class GPULightCollection {
   readonly authoredIbl: GpuAuthoredEnvironment;
   private lastSourceVersion = -1;
   private lightingRevision = 0;
-  private readonly publishingCommands = new WeakSet<ShadeGPUCommandContext>();
+  private readonly publishingCommands = new WeakSet<GPUCommandContext>();
   get publicationRevision(): number {
     return this.lightingRevision;
   }
@@ -682,7 +682,7 @@ export class GPULightCollection {
     return this.database.get("shadow_directional") as GPUTypedTable<ShadowSpotRecord[]>;
   }
 
-  update(command: ShadeGPUCommandContext, sceneChanged = false): boolean {
+  update(command: GPUCommandContext, sceneChanged = false): boolean {
     const environmentChanged =
       this.source.environment === undefined
         ? false
@@ -694,7 +694,7 @@ export class GPULightCollection {
     return true;
   }
 
-  build(command: ShadeGPUCommandContext): void {
+  build(command: GPUCommandContext): void {
     // The current production shadow provider owns only the Physical Sun, not
     // any authored LightDatabase shadow ID. Reject before publication mutation.
     for (const light of this.source.elements) {

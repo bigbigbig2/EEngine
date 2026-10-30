@@ -10,7 +10,7 @@ import {
   imageLeaseSource,
   type ImageTextureLease
 } from "../assets/codec/ImageTexturePreparation.js";
-import type { CommandSubmissionObserver } from "../framegraph/ShadeGPUCommandContext.js";
+import type { CommandSubmissionObserver } from "../framegraph/GPUCommandContext.js";
 import {
   IMAGE_PAGE_SIZE, imagePageSource, assertImageTailLevel,
   type ImagePagePlan, type ImageTailLevel

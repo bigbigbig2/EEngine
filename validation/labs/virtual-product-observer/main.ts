@@ -142,7 +142,7 @@ async function openOffline(url: string, signal: AbortSignal): Promise<OegPackPro
   return load_oegpack_product({ kind: "http-range", url: packUrl, manifestUrl }, { signal });
 }
 async function releaseScene(): Promise<void> {
-  controls?.pointer.stop(); controls?.keyboard.stop(); controls = undefined;
+  controls?.dispose(); controls = undefined;
   if (renderer && scene) await renderer.releaseVirtualGeometryScene(scene).catch(() => undefined);
   handles?.current().streaming?.destroy(); handles?.admission.retireActive(); handles?.admission.retireReplaced(); handles = undefined; scene = undefined; camera = undefined;
   if (asset && "dispose" in asset) asset.dispose(); else if (asset && "release" in asset) asset.release();
@@ -166,7 +166,7 @@ async function loadModel(): Promise<void> {
       asset = await openOffline(sourceUrl.value.trim() || DEFAULT_OFFLINE, abortController.signal); scene = new Scene(); handles = await renderer!.uploadOegPackScene(scene, asset as OegPackProductAsset, { signal: abortController.signal, fitHeight: 5.4, fitBase: [0, -1, 0] });
     }
     if (ticket !== operation || abortController.signal.aborted || !handles) return;
-    const fit = bounds(handles.current().source); camera = new PerspectiveCamera(); camera.near = 0.01; camera.far = Math.max(100, fit.radius * 24); controls = new OrbitControls(camera, canvas); controls.distanceLimits.set(0.01, 100000); controls.pointer.start(); controls.keyboard.start(); controls.target.set(...fit.center); camera.transform.position.set(fit.center[0], fit.center[1], fit.center[2] + fit.radius * 2.5); camera.transform.lookAt({ x: fit.center[0], y: fit.center[1], z: fit.center[2] }); camera.update(); const light = new DirectionalLight(); light.intensity = 3; scene.add(light); resize();
+    const fit = bounds(handles.current().source); camera = new PerspectiveCamera(); camera.near = 0.01; camera.far = Math.max(100, fit.radius * 24); controls = new OrbitControls(camera, canvas); controls.minDistance = 0.01; controls.maxDistance = 100000; controls.target.set(...fit.center); camera.transform.position.set(fit.center[0], fit.center[1], fit.center[2] + fit.radius * 2.5); camera.transform.lookAt({ x: fit.center[0], y: fit.center[1], z: fit.center[2] }); camera.update(); const light = new DirectionalLight(); light.intensity = 3; scene.add(light); resize();
     setStatus("ready: orbit / zoom / pan; Product is active"); updateView();
   } catch (error) { if (ticket === operation) setStatus(`error: ${error instanceof Error ? error.message : String(error)}`); await releaseScene(); if (runnerMode) throw error; }
 }

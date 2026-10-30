@@ -4,7 +4,7 @@ import {
 } from "./GeometryProductGpuBudget.js";
 import type { GeometryProductResidencyProfilePlanV1 } from "./GeometryProductResidencyProfile.js";
 import { OffsetAllocator, type OffsetAllocation } from "./OffsetAllocator.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 
 const BANK_COUNT = 4;
 const UNIT_BYTES = 16;
@@ -32,7 +32,7 @@ export interface GeometryBankLease {
   release(): void;
 }
 
-type BindingListener = (command: ShadeGPUCommandContext, bankBytes: number) => void;
+type BindingListener = (command: GPUCommandContext, bankBytes: number) => void;
 
 /** Device-owned, exact-length page storage. Live offsets never move.
  * Growth is encoded once before all ordinary-frame consumers, then committed. */
@@ -42,7 +42,7 @@ export class GeometryProductBytePool {
   readonly #leases = new Set<GeometryPageLease>();
   readonly #retired = new Set<BankGeneration>();
   #active: BankGeneration;
-  #candidate?: BankGeneration & { readonly command: ShadeGPUCommandContext; readonly epoch: number };
+  #candidate?: BankGeneration & { readonly command: GPUCommandContext; readonly epoch: number };
   #requestedBytes = 0;
   #budgetBlockedBytes = 0;
   #owners = 0;
@@ -96,7 +96,7 @@ export class GeometryProductBytePool {
     return pool;
   }
 
-  static prepareDeviceFrame(device: GPUDevice, command: ShadeGPUCommandContext): void {
+  static prepareDeviceFrame(device: GPUDevice, command: GPUCommandContext): void {
     pools.get(device)?.prepareFrame(command);
   }
 
@@ -110,7 +110,7 @@ export class GeometryProductBytePool {
     return this.#candidate?.epoch ?? this.#epoch;
   }
 
-  retainBanks(command?: ShadeGPUCommandContext): GeometryBankLease {
+  retainBanks(command?: GPUCommandContext): GeometryBankLease {
     if (
       this.#destroyed ||
       command?.closed ||
@@ -290,7 +290,7 @@ export class GeometryProductBytePool {
     });
   }
 
-  prepareFrame(command: ShadeGPUCommandContext): void {
+  prepareFrame(command: GPUCommandContext): void {
     if (this.#candidate !== undefined) {
       if (this.#candidate.command !== command) {
         throw new Error("Geometry pool already belongs to another unsubmitted command");

@@ -17,6 +17,9 @@ test("real tsc output rejects both changed production input and edited compiled 
   };
   await write("OEngine/src/index.ts", "export const value: number = 1;");
   await write("OEngine/src/assets/codec/vendor/ktx-software-4.4.2/read.js", "export const codec = 1;");
+  await write("OEngine/src/render/assets/vsm/noise.bin", "fixture VSM data");
+  await write("OEngine/src/render/assets/sssr/noise.bin", "fixture SSSR data");
+  await write("OEngine/src/render/assets/textures/stbn_vec1.bin", "fixture filter data");
   await write(
     "OEngine/tsconfig.test.json",
     JSON.stringify({

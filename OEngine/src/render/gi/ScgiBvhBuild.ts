@@ -1,6 +1,6 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { geometryQueryPipelines } from "../../gpu/GeometryQueryPipelines.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import {
   scgiBvhBuildWgsl,
   scgiBvhRadixWgsl,
@@ -233,7 +233,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   /** Records the Morton/radix/topology/level-refit build. Primitive facts must
    * already be completely written by a dependency in this same command. */
   encode(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     hierarchy: GPUBuffer,
     scratch: GPUBuffer,
     count: number,
@@ -246,7 +246,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
    * or count. The caller copies a committed topology into a separate candidate
    * before encoding; no active hierarchy is modified while readers retain it. */
   encodeRefit(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     hierarchy: GPUBuffer,
     scratch: GPUBuffer,
     count: number,
@@ -258,7 +258,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
    * classification chooses unchanged/refit or rebuild, then quality controls
    * treelet work and a persistent next-update rebuild request. */
   encodeUpdate(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     hierarchy: GPUBuffer,
     scratch: GPUBuffer,
     capacity: number,
@@ -267,7 +267,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   private encodeBuild(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     hierarchy: GPUBuffer,
     scratch: GPUBuffer,
     count: number,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { streamingProductFixture } from "../helpers/geometry-product-fixture.mjs";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
 import { GeometryProductBytePool } from "../../.test-dist/gpu/GeometryProductBytePool.js";
@@ -82,7 +82,7 @@ async function checkQueryHitWork(device, graphics) {
         results[ray * 8 + 4] = bin;
         if (hit) expected[bin].push(ray);
       }
-      const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       command.uploadRegions([
         { destination: source, destinationOffset: 0, bytes: new Uint8Array(instances.buffer) },
         { destination: directory, destinationOffset: 0, bytes: new Uint8Array(routes.buffer) },
@@ -176,7 +176,7 @@ export async function checkBvhBuild(device, graphics) {
               view.setFloat32(primitive * 32, Number.NaN, true);
             }
           }
-          const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+          const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
           command.uploadRegions([
             {
               destination: scratch,
@@ -425,7 +425,7 @@ async function checkQueryPageSnapshot(device, graphics) {
     const { residency } = await runtime.load(fixture.source);
     const page = await fixture.source.readPage(1);
     residency.stagePage(page);
-    const publish = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const publish = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     residency.preparePublication(publish, [1]);
     const candidateSnapshot = residency.retainQueryPages([1], publish);
     const candidateLocation = candidateSnapshot.pages[0].location;
@@ -446,7 +446,7 @@ async function checkQueryPageSnapshot(device, graphics) {
     const original = snapshot.pages[0].location;
     const epoch = snapshot.bindingEpoch;
     residency.beginRetirePage(1);
-    const revoke = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const revoke = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     residency.preparePublication(revoke, []);
     revoke.finish();
     await revoke.gpuDone;
@@ -454,12 +454,12 @@ async function checkQueryPageSnapshot(device, graphics) {
     assert.equal(residency.evidence().retiringPages, 1);
     assert.equal(residency.tryStagePage(page), false);
     pool.requestGrowth(2048);
-    const abortedGrowth = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const abortedGrowth = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     GeometryProductBytePool.prepareDeviceFrame(device, abortedGrowth);
     const discardedSnapshot = residency.retainQueryPages([0], abortedGrowth);
     abortedGrowth.abort(new Error("Query candidate growth aborted"));
     assert.equal(discardedSnapshot.valid, false);
-    const growth = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const growth = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     GeometryProductBytePool.prepareDeviceFrame(device, growth);
     const grownSnapshot = residency.retainQueryPages([0], growth);
     growth.finish();
@@ -467,7 +467,7 @@ async function checkQueryPageSnapshot(device, graphics) {
     assert.equal(grownSnapshot.valid, true);
     grownSnapshot.release();
     assert.notEqual(pool.bindingEpoch, epoch);
-    const consume = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const consume = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     consume.copyBufferToBuffer(snapshot.banks[original.bankIndex], original.byteOffset, read, 0, 176);
     consume.finish();
     await consume.gpuDone;
@@ -482,7 +482,7 @@ async function checkQueryPageSnapshot(device, graphics) {
     snapshot = residency.retainQueryPages([0]);
     const rootPage = await fixture.source.readPage(0);
     runtime.destroy();
-    const afterDestroy = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const afterDestroy = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     const root = snapshot.pages[0].location;
     afterDestroy.copyBufferToBuffer(snapshot.banks[root.bankIndex], root.byteOffset, read, 0, 176);
     afterDestroy.finish();
@@ -875,7 +875,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
           });
           device.queue.writeBuffer(instances, index * record.byteLength, updated);
         });
-        const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+        const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
         const encoder = command.gpu_encoder;
         streaming.preparePublication(command);
         hierarchy.encode(encoder, h, view, { coneEnabled: false, demandFrameRevisionLow: frame });

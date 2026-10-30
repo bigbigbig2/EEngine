@@ -2,7 +2,7 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { xeGtaoMainWgsl, type XeGtaoQuality } from "../../shaders/xegtao_main.js";
 import type { XeGtaoPreparedFields } from "./XeGtaoPreparationPass.js";
@@ -140,7 +140,7 @@ export class XeGtaoMainPass {
           { binding: 7, resource: this.pointClamp }
         ]
       });
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       const encoder = beginNativeComputePass(command, 133, { label: `XeGTAO/Main directional ${quality}` });
       encoder.setPipeline(this.pipelines[quality].requirePrepared());
       encoder.setBindGroup(0, group);

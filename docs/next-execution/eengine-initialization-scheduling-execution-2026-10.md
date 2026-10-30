@@ -4,7 +4,7 @@ state: current
 verifies:
   files:
     - docs/next-design/eengine-initialization-scheduling-2026-10.md
-    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - docs/README.md
     - docs/porting/next-renderer.md
     - OEngine/src/assets
     - OEngine/src/gpu/GeometryPageScheduler.ts
@@ -46,7 +46,7 @@ INIT-1开工前置（本轮实际第一步）：现有诊断机制已存在但�
 ### INIT-1：先删除GPU放大
 
 - 观测接入：GpuFrameCounters 升级至 Schema 30（848B），新增 `vsmDirtyPagesDirty`（208）、`vsmDirtyPagesSelected`（209）、`vsmDirtyPagesInvalidated`（210）、`vsmDirtyPagesPending`（211）四个计数器，通过 `copyGpuCounter` 零 dispatch 直拷；清理 BenchmarkCapabilityEvidence 中 6 条失效 CSM claim；彻底移除 RendererCore 中未写入却作为调度器输入的死字段 `_streamingGpuFrameTimeMs`。
-- 几何帧事务发布：激活 GeometryPageScheduler 沉睡的 `submitted` 状态；VirtualGeometryResidency 设立 `#stagedPages` 隐藏槽（`stagePage` 阶段仅写 Bank payload、不公开位置表）；`preparePublication` 经 ShadeGPUCommandContext `uploadRegions` 一次性打包编码 16B 位置表拷贝，并计算同帧候选版本与候选影响区；只有在包含拷贝的 Command 在 `onFinished` 提交成功时才推进持久 CPU 状态（`resident`、`contentRevision`），`onAborted` 干净回滚候选状态。原提交的退休仍直接撤映射，已在复审中改为同一帧事务，见下文。
+- 几何帧事务发布：激活 GeometryPageScheduler 沉睡的 `submitted` 状态；VirtualGeometryResidency 设立 `#stagedPages` 隐藏槽（`stagePage` 阶段仅写 Bank payload、不公开位置表）；`preparePublication` 经 GPUCommandContext `uploadRegions` 一次性打包编码 16B 位置表拷贝，并计算同帧候选版本与候选影响区；只有在包含拷贝的 Command 在 `onFinished` 提交成功时才推进持久 CPU 状态（`resident`、`contentRevision`），`onAborted` 干净回滚候选状态。原提交的退休仍直接撤映射，已在复审中改为同一帧事务，见下文。
 - 驻留变化影响收紧：`GeometryRefineInfluenceV1` 按细 group 建立反向边聚合粗父几何 AABB 并设置溢出降级；VirtualGeometryResidency 在入驻/退休时生成候选影响区；`vsm_depth_bounds` 消费 binding 7 `influences`，纯驻留版本变动使用紧凑 AABB 投影收紧 damage，无法证明时安全回退整实例并计数；无变化帧保持 0 GPU 派发。
 - 有界选择：`vsm_allocate_pages` 中的 `publish_dirty` 为64-lane有界选择器，消费 `identity.w` 的 `dirtyPageBudget`（默认64页，可配置1..2048）。未选差额写入 `overflowCounters[7]`；选中槽设 `inFlight`（bit2），预算延期不置allocation overflow。原文“历史requested”不成立：requested每帧清理重建。复审后顺序为最老dirty页保底一个名额，再coarse、当前requested fine、后台dirty；未完成requested/selected-dirty层级双域。
 - 原提交报告：tsc、build:test、109个CPU tests及4个GPU oracles通过。这些检查没有覆盖同资产多页影响union、退休帧abort/失败fence、一页预算和长期公平性，不能证明本单元完整完成；原报告的数字保留为历史实施记录，不作为复审后新源码的证据。
@@ -64,7 +64,7 @@ INIT-1开工前置（本轮实际第一步）：现有诊断机制已存在但�
 
 本轮修正后验证：`OEngine` production `npm run build`（含tsc/Vite/declaration）与新鲜`npm run build:test`通过；6个相关CPU测试文件59/59通过。串行真实硬件GPU运行`vsm-local-invalidation`（5193 assertions，含同asset多页union、fallback支配和abort保留）、`vsm-v4-r1`、`vsm-v4-r2`（完整域reference另设全页预算，并额外验证1页预算/最老页/未选页保dirty/最终收敛）、`geometry-budgeted-residency`（72帧压力与main/shadow coarse覆盖/设备丢失）、`geometry-shadow-view`均通过，无GPU validation错误。运行宿主为NVIDIA Turing硬件adapter；该次R2未启用timestamp-query，不能引用空的timing样本为成本证据。完整JSON保留在本地忽略目录`.local/init-1-review/`，不晋级正式claim。构建仍有既有codec vendor的`node:module`浏览器externalization提示。
 
-失败保留与分类：压力oracle首次运行因旧手写command没有`gpuDone`而失败，换真实`ShadeGPUCommandContext`后又因非登记submit label被拒，改用正式frame label后通过；未给production添加测试fallback。新增CPU断言首次失败因fixture同时回退了已提交instanceRevision，把它误标成纯residency；保持instanceRevision后核对，并保留transform必须rebuildDepthRange的反向断言。小GPU fixture不证明Bistro启动时间改善。
+失败保留与分类：压力oracle首次运行因旧手写command没有`gpuDone`而失败，换真实`GPUCommandContext`后又因非登记submit label被拒，改用正式frame label后通过；未给production添加测试fallback。新增CPU断言首次失败因fixture同时回退了已提交instanceRevision，把它误标成纯residency；保持instanceRevision后核对，并保留transform必须rebuildDepthRange的反向断言。小GPU fixture不证明Bistro启动时间改善。
 
 **复审时未闭合项及本轮处理：**
 

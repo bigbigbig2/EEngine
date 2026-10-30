@@ -1,18 +1,11 @@
 import type { GeometryAssetPackage } from "../assets/GeometryAssetPackage.js";
-import type { ShadeMaterial } from "../material/ShadeMaterial.js";
-import type { StandardShadeMaterial } from "../material/StandardShadeMaterial.js";
+import type { Material } from "../material/Material.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
 import type { Mesh } from "../scene/Mesh.js";
 import type { Scene } from "../scene/Scene.js";
 import type { MeshletGeometryBase } from "../geometry/BoxGeometry.js";
-import type { AssetHandle } from "./GpuAssetStore.js";
-import type { InstanceSource } from "./GpuScene.js";
 import type { PackedSceneSource } from "./GpuRenderWorld.js";
 import { instanceShadowFlagsFromExtras } from "../core/InstanceShadowSemantics.js";
-
-export interface SceneInstanceAdapterOptions {
-  readonly geometryHandle: (geometry: MeshletGeometryBase, mesh: Mesh) => AssetHandle;
-  readonly materialHandle?: (material: ShadeMaterial, mesh: Mesh) => number;
-}
 
 /** Explicit CPU geometry-to-package binding used by the ordinary Scene adapter. */
 export interface SceneGeometryAssetBinding {
@@ -29,8 +22,8 @@ export interface AdaptedSceneSource {
 /**
  * Legacy ordinary-Scene adapter for the pre-Product package path. New public
  * loading and Product Scene publication must use SceneGeometryCanonicalizerV1
- * plus Renderer.uploadCookedSceneProduct; this adapter remains only for
- * compatibility/oracle callers until the final V2 owner deletion slice.
+ * plus Renderer.uploadCookedSceneProduct. RendererCore still uses this bridge
+ * for ordinary-scene recovery; retiring it requires a separate ownership cutover.
  */
 export function createPackedSceneSourceFromScene(
   scene: Scene,
@@ -53,8 +46,8 @@ export function createPackedSceneSourceFromScene(
 
   const geometries: GeometryAssetPackage[] = [];
   const geometryIndexByGeometry = new Map<MeshletGeometryBase, number>();
-  const materials: StandardShadeMaterial[] = [];
-  const materialIndexByMaterial = new Map<StandardShadeMaterial, number>();
+  const materials: StandardMaterial[] = [];
+  const materialIndexByMaterial = new Map<StandardMaterial, number>();
   const geometryIndices = new Uint32Array(meshes.length);
   const materialIndices = new Uint32Array(meshes.length);
   const currentTransforms = new Float32Array(meshes.length * 16);
@@ -117,65 +110,9 @@ export function createPackedSceneSourceFromScene(
   });
 }
 
-/**
- * Converts the ordinary object Scene once into the same structure-of-arrays
- * source consumed by the Packed path. It does not create replacement Mesh or
- * Node3D objects and does not own residency.
- */
-export function createInstanceSourceFromScene(
-  scene: Scene,
-  options: SceneInstanceAdapterOptions,
-): InstanceSource {
-  scene.updateMatrices();
-  const meshes = scene.instances.instances;
-  if (meshes.length === 0) {
-    throw new RangeError("Cannot create an InstanceSource from an empty Scene");
-  }
-  const geometryHandles: AssetHandle[] = [];
-  const geometryIndexByHandle = new Map<AssetHandle, number>();
-  const geometryIndices = new Uint32Array(meshes.length);
-  const materialHandles = new Uint32Array(meshes.length);
-  const currentTransforms = new Float32Array(meshes.length * 16);
-  const boundsSpheres = new Float32Array(meshes.length * 4);
-  const boundsMin = new Float32Array(meshes.length * 3);
-  const boundsMax = new Float32Array(meshes.length * 3);
-  const debugIds = new Uint32Array(meshes.length);
-
-  for (let index = 0; index < meshes.length; index++) {
-    const mesh = meshes[index]!;
-    const handle = options.geometryHandle(mesh.geometry, mesh);
-    let geometryIndex = geometryIndexByHandle.get(handle);
-    if (geometryIndex === undefined) {
-      geometryIndex = geometryHandles.length;
-      geometryHandles.push(handle);
-      geometryIndexByHandle.set(handle, geometryIndex);
-    }
-    geometryIndices[index] = geometryIndex;
-    materialHandles[index] = (options.materialHandle?.(mesh.material, mesh) ?? mesh.material.id) >>> 0;
-    currentTransforms.set(mesh.transform_global.matrix, index * 16);
-    boundsSpheres.set(mesh.geometry.bounding_sphere, index * 4);
-    boundsMin.set(mesh.geometry.bounding_box.subarray(0, 3), index * 3);
-    boundsMax.set(mesh.geometry.bounding_box.subarray(3, 6), index * 3);
-    debugIds[index] = mesh.id >>> 0;
-  }
-
-  return Object.freeze({
-    count: meshes.length,
-    geometryHandles: Object.freeze(geometryHandles.slice()),
-    geometryIndices,
-    materialHandles,
-    currentTransforms,
-    boundsSpheres,
-    boundsMin,
-    boundsMax,
-    debugIds,
-    flags: Uint32Array.from(meshes, (mesh) => instanceShadowFlagsFromExtras(mesh))
-  });
-}
-
-function requireStandardMaterial(material: ShadeMaterial, mesh: Mesh): StandardShadeMaterial {
-  if ((material as StandardShadeMaterial).isStandardShadeMaterial !== true) {
+function requireStandardMaterial(material: Material, mesh: Mesh): StandardMaterial {
+  if ((material as StandardMaterial).isStandardMaterial !== true) {
     throw new Error(`Ordinary Scene mesh ${mesh.id} uses an unsupported non-standard material`);
   }
-  return material as StandardShadeMaterial;
+  return material as StandardMaterial;
 }

@@ -12,7 +12,7 @@ import { writeAppearanceAssetPackage, openAppearanceAssetPackage } from "../../.
 import { stageAppearanceAssetUpload } from "../../../OEngine/.test-dist/gpu/AppearanceAssetUpload.js";
 import { AppearanceProgramRegistry } from "../../../OEngine/.test-dist/gpu/AppearanceProgramRegistry.js";
 import { APPEARANCE_NORMAL_FILTER_WGSL } from "../../../OEngine/.test-dist/shaders/appearance_normal_filter.js";
-import { ShadeTexture } from "../../../OEngine/.test-dist/texture/ShadeTexture.js";
+import { Texture } from "../../../OEngine/.test-dist/texture/Texture.js";
 
 const runtime = process.argv[2];
 if (!runtime) throw new Error("Usage: node validation/labs/surface-appearance/appearance-normal-gpu-oracle.mjs <external webgpu runtime directory>");
@@ -28,7 +28,7 @@ const summary = { evidenceRole: "diagnostic", component: "coupled-vmf-normal-fil
     description: adapter.info.description, isFallbackAdapter: adapter.info.isFallbackAdapter } };
 const directory = resolve(".local/validation/surface-appearance"); await mkdir(directory, { recursive: true });
 const g = new AppearanceGraphBuilder(), uv = g.input("uv", 2, "surface", undefined, "uv0");
-const s = g.texture(snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb"), uv);
+const s = g.texture(snapshotAppearanceTexture(new Texture(), "linear-rgb"), uv);
 g.output("normalTS", g.swizzle(s, [0, 1, 2])); g.output("roughness", g.swizzle(s, [3]));
 const p = compileAppearanceGraph(g.build());
 const product = cookAppearanceNormalProduct(p, [{ momentField: "baseMoment", normalOutput: "normalTS",

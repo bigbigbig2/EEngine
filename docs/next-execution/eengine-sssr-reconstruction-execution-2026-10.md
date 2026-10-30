@@ -6,7 +6,7 @@ verifies:
     - docs/next-design/eengine-sssr-reconstruction-2026-10.md
     - docs/performance/2026-10-30-sssr-quality-cost-review.md
     - docs/porting/next-renderer.md
-    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - docs/README.md
     - OEngine/src/render/reflections
     - OEngine/src/shaders/sssr_reproject.ts
     - OEngine/src/shaders/sssr_intersect.ts

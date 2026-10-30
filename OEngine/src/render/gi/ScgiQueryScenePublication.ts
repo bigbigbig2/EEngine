@@ -1,4 +1,4 @@
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ScgiQueryScene } from "./ScgiQueryScene.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 
@@ -7,7 +7,7 @@ import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
  * Scene owners retain their own pages/materials and all consumer fences. */
 export class ScgiQueryScenePublication {
   private active: ScgiQueryScene | null = null;
-  private candidate: { scene: ScgiQueryScene; command: ShadeGPUCommandContext } | null = null;
+  private candidate: { scene: ScgiQueryScene; command: GPUCommandContext } | null = null;
   private retiring = 0;
   private readonly retirements = new Map<ScgiQueryScene, Promise<void>>();
   private failure: unknown;
@@ -26,14 +26,14 @@ export class ScgiQueryScenePublication {
     return this.failure;
   }
 
-  frameReadable(command: ShadeGPUCommandContext): ScgiQueryScene | null {
+  frameReadable(command: GPUCommandContext): ScgiQueryScene | null {
     if (this.closed || this.poisoned) {
       return null;
     }
     return this.candidate?.command === command ? this.candidate.scene : this.active;
   }
 
-  stage(scene: ScgiQueryScene, command: ShadeGPUCommandContext): void {
+  stage(scene: ScgiQueryScene, command: GPUCommandContext): void {
     if (this.closed || this.poisoned || this.candidate !== null || !scene.prepared || command.closed) {
       throw new Error("Query scene publication requires one complete unused candidate");
     }

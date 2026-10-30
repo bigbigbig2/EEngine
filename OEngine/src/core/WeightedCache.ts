@@ -93,10 +93,6 @@ export class WeightedCache<K = unknown, V = unknown> {
     return this.data.size;
   }
 
-  setMaxWeight(_e: number): never {
-    throw new Error("setMaxWeight is deprecated, use .maxWeight property instead");
-  }
-
   get weight(): number {
     return this.#totalWeight;
   }

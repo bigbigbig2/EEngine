@@ -9,7 +9,7 @@ import { cookAppearanceMipProduct, sampleAppearanceCookedField } from "../../../
 import { writeAppearanceAssetPackage, openAppearanceAssetPackage } from "../../../OEngine/.test-dist/assets/AppearanceAssetPackage.js";
 import { stageAppearanceAssetUpload } from "../../../OEngine/.test-dist/gpu/AppearanceAssetUpload.js";
 import { AppearanceProgramRegistry } from "../../../OEngine/.test-dist/gpu/AppearanceProgramRegistry.js";
-import { ShadeTexture } from "../../../OEngine/.test-dist/texture/ShadeTexture.js";
+import { Texture } from "../../../OEngine/.test-dist/texture/Texture.js";
 
 const runtime = process.argv[2];
 if (!runtime) throw new Error("Usage: node validation/labs/surface-appearance/appearance-asset-gpu-oracle.mjs <external webgpu runtime directory>");
@@ -26,7 +26,7 @@ const summary = { evidenceRole: "diagnostic", component: "cooked-appearance-asse
 const directory = resolve(".local/validation/surface-appearance"); await mkdir(directory, { recursive: true });
 
 const g = new AppearanceGraphBuilder(), uv = g.input("uv0", 2, "surface", undefined, "uv0");
-const sample = g.texture(snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb"), uv);
+const sample = g.texture(snapshotAppearanceTexture(new Texture(), "linear-rgb"), uv);
 for (const [name, channels] of [["r", [0]], ["rg", [0, 1]], ["rgb", [0, 1, 2]], ["rgba", [0, 1, 2, 3]]])
   g.output(name, g.swizzle(sample, channels));
 g.output("hdrConstant", g.constant([16, -0, 0.25]));

@@ -1,5 +1,5 @@
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GpuScene } from "../../gpu/GpuScene.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import { GeometryQueryInstanceSnapshot } from "../../gpu/GeometryQueryInstanceSnapshot.js";
@@ -94,9 +94,9 @@ export class ScgiQueryScene {
   private poisonSettlement: Promise<unknown> | null = null;
   private poisonCause: unknown;
   private coverage: GeometryQueryCoverage | null = null;
-  private buildCommand: ShadeGPUCommandContext | null = null;
+  private buildCommand: GPUCommandContext | null = null;
   private retiring = false;
-  private readonly consumers = new Map<ShadeGPUCommandContext, Promise<void>>();
+  private readonly consumers = new Map<GPUCommandContext, Promise<void>>();
   private updateSource: ScgiQueryScene | undefined;
   private readonly workingSets: GeometryQueryWorkingSet[] = [];
   private completedCuts: readonly GeometryQueryCut[] | undefined;
@@ -118,7 +118,7 @@ export class ScgiQueryScene {
     source: GpuScene,
     private readonly nativeLease: NativeSceneQueryLease,
     private readonly accounting?: ResourceAccounting,
-    command?: ShadeGPUCommandContext,
+    command?: GPUCommandContext,
   ) {
     this.sourceInstances = new GeometryQueryInstanceSnapshot(device, source, accounting, command);
     let materials: GpuQueryMaterialPublication | undefined;
@@ -145,7 +145,7 @@ export class ScgiQueryScene {
     scene: GpuScene,
     products: readonly VirtualGeometryResidency[],
     accounting?: ResourceAccounting,
-    command?: ShadeGPUCommandContext,
+    command?: GPUCommandContext,
     streaming?: GeometryPageStreamingRuntimeV1,
     previous?: ScgiQueryScene,
   ): Promise<ScgiQueryScene> {
@@ -557,7 +557,7 @@ export class ScgiQueryScene {
    * An external retirement fence alone cannot cover another encoded command
    * that has not reached queue submission yet. Aborted consumers release their
    * registration; failed submissions quarantine the entire shared closure. */
-  observeUse(command: ShadeGPUCommandContext): void {
+  observeUse(command: GPUCommandContext): void {
     if (
       !this.valid ||
       command.closed ||
@@ -580,7 +580,7 @@ export class ScgiQueryScene {
   /** Topology copying is a historical resource consumer. A changed source
    * scene is expected here; the new candidate's GPU policy verifies membership
    * and bounds. It must still retain the old buffers through the copy fence. */
-  private observeResources(command: ShadeGPUCommandContext): void {
+  private observeResources(command: GPUCommandContext): void {
     if (this.consumers.has(command)) {
       return;
     }
@@ -613,7 +613,7 @@ export class ScgiQueryScene {
     });
   }
 
-  encode(command: ShadeGPUCommandContext): void {
+  encode(command: GPUCommandContext): void {
     if (
       this.state !== "ready" ||
       command.closed ||
@@ -667,7 +667,7 @@ export class ScgiQueryScene {
 
   /** Delayed feedback is advisory for the next immutable publication. Current
    * coverage always comes from the GPU certificate, never this readback. */
-  encodeWorkingSet(command: ShadeGPUCommandContext): void {
+  encodeWorkingSet(command: GPUCommandContext): void {
     this.observeUse(command);
     const frame = ++this.demandFrame;
     for (const workingSet of this.workingSets) {

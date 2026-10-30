@@ -1,6 +1,6 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { geometryQueryPipelines } from "../../gpu/GeometryQueryPipelines.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import type { NativeSceneQueryMaterial } from "../../gpu/GpuNativeMaterialScene.js";
 import { scgiQuerySceneWgsl } from "../../shaders/scgi_query_scene.js";
@@ -353,7 +353,7 @@ export class ScgiQueryTraversal {
     }
   }
   updateView(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     view: ArrayLike<number>,
     camera: ArrayLike<number>,
     coneWidth: number,
@@ -378,7 +378,7 @@ export class ScgiQueryTraversal {
     }
     command.writeBuffer(this.frameView, 0, values.buffer, 0, values.byteLength);
   }
-  encode(command: ShadeGPUCommandContext, feedback?: GPUBuffer): void {
+  encode(command: GPUCommandContext, feedback?: GPUBuffer): void {
     if (this.destroyed || command.device !== this.device || command.closed) {
       throw new Error("Query traversal is not live");
     }

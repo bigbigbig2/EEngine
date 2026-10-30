@@ -4,7 +4,7 @@ import { VSM_MAX_CLIP_LEVELS, VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/Gp
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { VSM_SAMPLING_PUBLICATION_WGSL } from "../../shaders/vsm_sampling_publication.js";
 import { vsmMipStorageAxis } from "./VsmPageState.js";
@@ -138,7 +138,7 @@ export class VsmSamplingPublicationPass {
           { binding: 3, resource: { buffer: resources.get(data.mutations) as GPUBuffer } }
         ]
       });
-      const pass = beginNativeComputePass((context.encoder as ShadeGPUCommandContext), 210, {
+      const pass = beginNativeComputePass((context.encoder as GPUCommandContext), 210, {
         label: "VSM/sampling descriptor publication"
       });
       const descriptorBuffer = resources.get(output) as GPUBuffer;
@@ -155,7 +155,7 @@ export class VsmSamplingPublicationPass {
       if (initialize) {
         pass.setPipeline(this.finish.requirePrepared());
         pass.dispatchWorkgroups(1);
-        (context.encoder as ShadeGPUCommandContext).onFinished.addOne(() =>
+        (context.encoder as GPUCommandContext).onFinished.addOne(() =>
           this.initializedEpochs.set(descriptorBuffer, epoch)
         );
       }
@@ -173,7 +173,7 @@ export class VsmSamplingPublicationPass {
         "VSM/copy descriptors into final lighting directory",
         {},
         (_data, resolved, context) => {
-          (context.encoder as ShadeGPUCommandContext).copyBufferToBuffer(
+          (context.encoder as GPUCommandContext).copyBufferToBuffer(
             resolved.get(output) as GPUBuffer,
             0,
             resolved.get(target.resource) as GPUBuffer,

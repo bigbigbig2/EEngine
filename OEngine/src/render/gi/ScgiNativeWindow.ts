@@ -1,6 +1,6 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { VSM_RECEIVER_DESCRIPTOR_REFERENCES } from "../../gpu/GpuVsmProjectionAbi.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ScgiFramePublication } from "./ScgiPublication.js";
 import type { FinalPixelLightingFrame } from "../lighting/FinalPixelLightingPublication.js";
 import type { NativeSurfaceGeometry } from "../surface/SurfaceV4.js";
@@ -12,7 +12,7 @@ import type { ScgiGatherFrame } from "./ScgiGather.js";
 export interface ScgiNativeWindowInput {
   readonly publication: ScgiFramePublication;
   readonly lighting: FinalPixelLightingFrame;
-  readonly command: ShadeGPUCommandContext;
+  readonly command: GPUCommandContext;
   readonly debug: SurfaceCacheGiSettings["debug"];
   readonly gather?: ScgiGatherFrame | null;
   readonly lightingChanged?: boolean;

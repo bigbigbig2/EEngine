@@ -1,11 +1,11 @@
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
-import type { StandardShadeMaterial } from "../material/StandardShadeMaterial.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
 import { compileCanonicalMaterial } from "../material/CanonicalMaterial.js";
 import type { CanonicalMaterial } from "../material/CanonicalMaterial.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import { updateAppearanceFieldVersions } from "../material/AppearanceFieldIdentity.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
+import type { Texture } from "../texture/Texture.js";
 import {
   GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE,
   materialVisibilitySource,
@@ -45,7 +45,7 @@ export interface GpuMaterialBindings {
 
 /** One immutable material × geometry-program association to publish. */
 export interface GpuMaterialAssociationSource {
-  readonly material: StandardShadeMaterial;
+  readonly material: StandardMaterial;
   readonly programId: number;
   readonly textureBindingSetId: number;
 }
@@ -99,12 +99,12 @@ const STAGE_RUNTIME = new WeakMap<
 /**
  * Unique owner for the production shading-material table and texture-routing
  * table. Slots belong to one immutable RenderWorld publication instead of to
- * a StandardShadeMaterial object: ShadingProgramId is an association property,
+ * a StandardMaterial object: ShadingProgramId is an association property,
  * so material-only deduplication is not a valid GPU identity.
  */
 export class GpuMaterialStore {
   private readonly appearanceVersions = new WeakMap<
-    StandardShadeMaterial,
+    StandardMaterial,
     ReadonlyMap<string, { readonly key: string; readonly version: number }>
   >();
   private readonly materialRecords: GPUBuffer;
@@ -138,14 +138,14 @@ export class GpuMaterialStore {
 
   stage(
     associations: readonly GpuMaterialAssociationSource[],
-    textureRefsByMaterial: ReadonlyMap<StandardShadeMaterial, ReadonlyMap<ShadeTexture, number>>,
-    command: ShadeGPUCommandContext,
-    textureMipRanges?: ReadonlyMap<ShadeTexture, readonly [number, number]>,
-    surfacePublications?: ReadonlyMap<ShadeTexture, TextureSurfacePublication>,
+    textureRefsByMaterial: ReadonlyMap<StandardMaterial, ReadonlyMap<Texture, number>>,
+    command: GPUCommandContext,
+    textureMipRanges?: ReadonlyMap<Texture, readonly [number, number]>,
+    surfacePublications?: ReadonlyMap<Texture, TextureSurfacePublication>,
   ): GpuMaterialStage {
     this.assertStageCommand(command);
     const canonicalMaterials = this.preflight(associations, textureRefsByMaterial);
-    const versions = new Map<StandardShadeMaterial, ReturnType<typeof updateAppearanceFieldVersions>>();
+    const versions = new Map<StandardMaterial, ReturnType<typeof updateAppearanceFieldVersions>>();
     associations.forEach((association, index) => {
       if (!versions.has(association.material))
         versions.set(
@@ -191,7 +191,7 @@ export class GpuMaterialStore {
         const canonical = canonicalMaterials[index]!;
         const slot = slots[index]!;
         const textureRefs = textureRefsByMaterial.get(association.material)!;
-        const textureRef = (texture: ShadeTexture | undefined): number =>
+        const textureRef = (texture: Texture | undefined): number =>
           texture === undefined
             ? GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE
             : (textureRefs.get(texture) ?? GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE);
@@ -321,7 +321,7 @@ export class GpuMaterialStore {
     }
   }
 
-  release(handle: GpuMaterialStageHandle, command: ShadeGPUCommandContext): void {
+  release(handle: GpuMaterialStageHandle, command: GPUCommandContext): void {
     this.assertAlive();
     if (command.device !== this.device) {
       throw new Error("GpuMaterialStore release command belongs to another GPUDevice");
@@ -403,7 +403,7 @@ export class GpuMaterialStore {
 
   private preflight(
     associations: readonly GpuMaterialAssociationSource[],
-    textureRefsByMaterial: ReadonlyMap<StandardShadeMaterial, ReadonlyMap<ShadeTexture, number>>,
+    textureRefsByMaterial: ReadonlyMap<StandardMaterial, ReadonlyMap<Texture, number>>,
   ): readonly CanonicalMaterial[] {
     if (associations.length === 0) {
       throw new RangeError("GpuMaterialStore requires at least one shading association");
@@ -414,7 +414,7 @@ export class GpuMaterialStore {
           `${this.freeSlots.length} of ${GPU_MATERIAL_CAPACITY} are free`,
       );
     }
-    const compiled = new Map<StandardShadeMaterial, CanonicalMaterial>();
+    const compiled = new Map<StandardMaterial, CanonicalMaterial>();
     const result: CanonicalMaterial[] = [];
     for (const association of associations) {
       if (!textureRefsByMaterial.has(association.material)) {
@@ -464,7 +464,7 @@ export class GpuMaterialStore {
     STAGE_RUNTIME.delete(publication.handle as object);
   }
 
-  private assertStageCommand(command: ShadeGPUCommandContext): void {
+  private assertStageCommand(command: GPUCommandContext): void {
     this.assertAlive();
     if (command.device !== this.device) {
       throw new Error("GpuMaterialStore stage command belongs to another GPUDevice");

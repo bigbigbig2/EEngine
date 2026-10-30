@@ -29,7 +29,7 @@ import {
   type FrameResourceSummary
 } from "../../framegraph/FrameResourceSummary.js";
 import { CompiledFrameGraphCache } from "../../framegraph/CompiledFrameGraphCache.js";
-import { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { FrameCoordinator, type FrameAdmissionProfile } from "../FrameCoordinator.js";
 import { RenderTargets } from "../RenderTargets.js";
 import { GPUViewKey, ViewManager } from "../ViewManager.js";
@@ -84,16 +84,14 @@ import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
 import type { Scene } from "../../scene/Scene.js";
 import type { GPUViewContext } from "../ViewContext.js";
-import type { ShadeTexture } from "../../texture/ShadeTexture.js";
+import type { Texture } from "../../texture/Texture.js";
 import type { GeometryAssetPackage } from "../../assets/GeometryAssetPackage.js";
 import type { GeometryProductRevisionSourceV1 } from "../../assets/geometry-product/GeometryProductV1.js";
-import type { AssetHandle, AssetResidencyEvidence } from "../../gpu/GpuAssetStore.js";
+import type { AssetHandle } from "../../gpu/GpuAssetStore.js";
 import type {
-  GpuSceneEvidence,
   InstancePatchBatch,
   InstancePatchResult,
-  InstanceSetHandle,
-  InstanceSource
+  InstanceSetHandle
 } from "../../gpu/GpuScene.js";
 import { createSceneResidencyManifest } from "../../gpu/GpuSceneResidencyManifest.js";
 import type {
@@ -118,7 +116,7 @@ import {
 import { GeometryProductAdmissionController } from "../../gpu/GeometryProductAdmission.js";
 import type { GeometryProductAdmissionTransaction } from "../../gpu/GeometryProductAdmission.js";
 import type { WebCookRuntimeAsset } from "../../assets/web-cook/WebCookRuntimeAsset.js";
-import type { StandardShadeMaterial } from "../../material/StandardShadeMaterial.js";
+import type { StandardMaterial } from "../../material/StandardMaterial.js";
 import {
   createWebCookSceneSourceAsync,
   type WebCookSceneMappingTiming
@@ -263,7 +261,7 @@ function refreshProductSceneSourceForRecovery(
   for (let index = 0; index < meshes.length; index++) {
     const mesh = meshes[index]!;
     currentTransforms.set(mesh.transform_global.matrix, index * 16);
-    const materialIndex = source.materials.indexOf(mesh.material as StandardShadeMaterial);
+    const materialIndex = source.materials.indexOf(mesh.material as StandardMaterial);
     if (materialIndex < 0) throw new Error("Product recovery material is outside the published dictionary");
     materialIndices[index] = materialIndex;
     flags[index] =
@@ -306,7 +304,7 @@ export interface ProductSceneOptions {
   /** Physical residency profile; Product/Page ABI and cook output are unchanged. */
   readonly residency?: VirtualGeometryResidencyOptionsV1;
   /** Runs after the revision is mapped and before GPU publication. */
-  readonly onMaterials?: (materials: readonly StandardShadeMaterial[]) => void;
+  readonly onMaterials?: (materials: readonly StandardMaterial[]) => void;
   /**
    * Explicit uniform scale applied to every instance transform.
    *
@@ -326,7 +324,7 @@ export interface ProductSceneState {
   residency: VirtualGeometryResidency;
   streaming: GeometryPageStreamingRuntimeV1 | null;
   source: VirtualGeometrySceneSource;
-  materials: readonly StandardShadeMaterial[];
+  materials: readonly StandardMaterial[];
 }
 
 export interface ProductSceneHandles {
@@ -339,14 +337,14 @@ export interface ProductSceneHandles {
   readonly residency: VirtualGeometryResidency;
   readonly streaming: GeometryPageStreamingRuntimeV1 | null;
   readonly source: VirtualGeometrySceneSource;
-  readonly materials: readonly StandardShadeMaterial[];
+  readonly materials: readonly StandardMaterial[];
 }
 
 export interface WebCookedSceneOptions extends ProductSceneOptions {
   /** Caller-owned scene cache keyed by the WebCook mapper's source/sampler/usage
    * identity. Seed with validated Products for cooked load; scope to one catalog.
    * Cache misses retain normal cold preparation and propagate its failures. */
-  readonly textureCache?: Map<string, Promise<ShadeTexture>>;
+  readonly textureCache?: Map<string, Promise<Texture>>;
   /** Skip authored image/material mapping for geometry inspection. */
   readonly geometryOnly?: boolean;
   /** Publish all geometry with one lit material for diagnosis. */
@@ -863,7 +861,7 @@ export class Renderer {
   }
 
   private async prepareTextureProducts(
-    materials: readonly StandardShadeMaterial[],
+    materials: readonly StandardMaterial[],
     signal?: AbortSignal
   ): Promise<void> {
     const epoch = this.deviceEpoch;
@@ -926,9 +924,9 @@ export class Renderer {
         this.devtools.endObservedJob(uploadJob, "cancelled", "Renderer device unavailable");
         throw new Error("Image preparation belongs to an expired Renderer device");
       }
-      let command: ShadeGPUCommandContext | undefined;
+      let command: GPUCommandContext | undefined;
       try {
-        command = ShadeGPUCommandContext.create(this._graphics, "Renderer/hidden-image-batch");
+        command = GPUCommandContext.create(this._graphics, "Renderer/hidden-image-batch");
         record(command);
         command.finish();
         await command.gpuDone;
@@ -1342,42 +1340,13 @@ export class Renderer {
     this.resolutionScale = scale;
     if (this.device) this.resize(this._width, this._height, true);
   }
-  residentGeometryAsset(asset: GeometryAssetPackage, command: ShadeGPUCommandContext): AssetHandle {
-    return this._graphics.assets.resident(asset, command);
-  }
-
-  /** Invalidates a resident handle in command order; stale handles then fail. */
-  releaseGeometryAsset(handle: AssetHandle, command: ShadeGPUCommandContext): void {
-    this._graphics.assets.release(handle, command);
-  }
-
-  /** Returns counters only; GPU buffers and byte offsets remain internal. */
-  geometryAssetResidencyEvidence(): AssetResidencyEvidence {
-    return this._graphics.assets.evidence();
-  }
-
-  /** Bulk-creates one Packed Instance Set in the caller-owned command. */
-  instantiateInstances(source: InstanceSource, command: ShadeGPUCommandContext): InstanceSetHandle {
-    return this._graphics.gpu_scene.instantiate(source, command);
-  }
-
   /** Applies one explicit transform/material batch without scanning the source set. */
   patchInstances(
     handle: InstanceSetHandle,
     batch: InstancePatchBatch,
-    command: ShadeGPUCommandContext
+    command: GPUCommandContext
   ): InstancePatchResult {
     return this._graphics.gpu_scene.patch(handle, batch, command);
-  }
-
-  /** Invalidates a Packed Instance Set in command order. */
-  releaseInstances(handle: InstanceSetHandle, command: ShadeGPUCommandContext): void {
-    this._graphics.gpu_scene.release(handle, command);
-  }
-
-  /** Returns compact Instance table counters without exposing its GPUBuffer. */
-  gpuSceneEvidence(): GpuSceneEvidence {
-    return this._graphics.gpu_scene.evidence();
   }
 
   /**
@@ -1441,13 +1410,13 @@ export class Renderer {
    * The caller must consume the token with uploadVirtualGeometryScene or cancel
    * it. Preparation/ready failures and device loss abort the unsubmitted cut. */
   async prepareVirtualGeometryMaterials(
-    materials: readonly StandardShadeMaterial[],
+    materials: readonly StandardMaterial[],
     profiles: readonly Readonly<VirtualGeometryGeometryProfile>[],
     signal?: AbortSignal,
     localLights = true
   ): Promise<PreparedSceneMaterials> {
     await this.prepareTextureProducts(materials, signal);
-    const command = ShadeGPUCommandContext.create(
+    const command = GPUCommandContext.create(
       this._graphics,
       "Renderer/GpuRenderWorld/residency-transaction"
     );
@@ -1505,7 +1474,7 @@ export class Renderer {
     }
   }
 
-  private initialReflectionProfile(materials: readonly StandardShadeMaterial[]): SssrProfile {
+  private initialReflectionProfile(materials: readonly StandardMaterial[]): SssrProfile {
     const settings = this._screenSpaceReflectionsSettings;
     return settings.enabled && settings.strength > 0 && materials.some((material) => !material.is_unlit)
       ? "base-coat"
@@ -1580,7 +1549,7 @@ export class Renderer {
 
   private async prepareNativeScenePipelines(
     handle: GpuRenderWorldHandle,
-    command: ShadeGPUCommandContext
+    command: GPUCommandContext
   ): Promise<void> {
     const world = this._graphics.render_world;
     const runtime = world.previewStagedRuntime(handle);
@@ -1646,7 +1615,7 @@ export class Renderer {
     }
     const command =
       prepared?.command ??
-      ShadeGPUCommandContext.create(this._graphics, "Renderer/GpuRenderWorld/residency-transaction");
+      GPUCommandContext.create(this._graphics, "Renderer/GpuRenderWorld/residency-transaction");
     try {
       const handle = this._graphics.render_world.stageVirtualProduct(
         scene,
@@ -1878,7 +1847,7 @@ export class Renderer {
     // One cache for the whole scene lifetime. A replacement revision maps the
     // same authored images while the outgoing revision is still resident; sharing
     // the cold sources lets immutable BC Products and resident layers be shared.
-    const textureCache = options.textureCache ?? new Map<string, Promise<ShadeTexture>>();
+    const textureCache = options.textureCache ?? new Map<string, Promise<Texture>>();
     let framing: WebCookCatalogSceneFramingV1 | undefined;
     return this.uploadProductScene(
       scene,
@@ -1926,7 +1895,7 @@ export class Renderer {
     options: WebCookedSceneOptions = {}
   ): Promise<MultiProductSceneHandles> {
     let runtime: GeometryProductMultiRuntimeV1 | undefined;
-    const textureCache = options.textureCache ?? new Map<string, Promise<ShadeTexture>>();
+    const textureCache = options.textureCache ?? new Map<string, Promise<Texture>>();
     let framing: WebCookCatalogSceneFramingV1 | undefined;
     const parts: VirtualGeometryProductScenePartV1[] = [];
     const shardHandles: GeometryProductShardHandleV1[] = [];
@@ -2116,7 +2085,7 @@ export class Renderer {
     if (previous === null) throw new Error("Multi-Product append requires an active Scene publication");
     await this.prepareTextureProducts(source.materials);
     const started = onTiming ? performance.now() : 0;
-    const command = ShadeGPUCommandContext.create(
+    const command = GPUCommandContext.create(
       this._graphics,
       "Renderer/GpuRenderWorld/multi-product-append"
     );
@@ -2196,7 +2165,7 @@ export class Renderer {
     await this.prepareTextureProducts(mapped.materials, options.signal);
     const nextStreaming =
       options.stream === false ? null : new GeometryPageStreamingRuntimeV1(this.device, nextResidency);
-    const command = ShadeGPUCommandContext.create(
+    const command = GPUCommandContext.create(
       this._graphics,
       "Renderer/GpuRenderWorld/residency-transaction"
     );
@@ -2284,7 +2253,7 @@ export class Renderer {
       maxBufferSize: Number(this.device.limits.maxBufferSize),
       maxStorageBufferBindingSize: Number(this.device.limits.maxStorageBufferBindingSize)
     });
-    const command = ShadeGPUCommandContext.create(
+    const command = GPUCommandContext.create(
       this._graphics,
       "Renderer/GpuRenderWorld/residency-transaction"
     );
@@ -2342,7 +2311,7 @@ export class Renderer {
       this.completeSceneProductRelease(scene, product);
       return;
     }
-    const command = ShadeGPUCommandContext.create(
+    const command = GPUCommandContext.create(
       this._graphics,
       "Renderer/GpuRenderWorld/release-transaction"
     );

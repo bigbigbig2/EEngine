@@ -2,7 +2,7 @@
  * load_environment_map：负责资源读取、解码或场景装载。
  */
 
-import { ShadeImage, ShadeTexture } from "../texture/ShadeTexture.js";
+import { TextureImage, Texture } from "../texture/Texture.js";
 import { Sampler2D } from "../texture/Sampler2D.js";
 import { floatToHalf } from "./float16.js";
 import { ProjectionMappingType } from "./ProjectionMappingType.js";
@@ -13,7 +13,7 @@ export async function load_environment_map(
   url: string,
   projection: number = ProjectionMappingType.Equirectangular,
   signal?: AbortSignal,
-): Promise<ShadeTexture> {
+): Promise<Texture> {
   const n = await fetch(url, { signal });
   if (!n.ok) {
     await n.body?.cancel();
@@ -34,9 +34,9 @@ export async function load_environment_map(
     sampler = toHalfSampler(reprojected);
   }
 
-  const image = ShadeImage.fromSampler2D(sampler);
+  const image = TextureImage.fromSampler2D(sampler);
   image.color_space = 2;
-  return ShadeTexture.from(image);
+  return Texture.from(image);
 }
 
 function toHalfSampler(e: Sampler2D): Sampler2D {

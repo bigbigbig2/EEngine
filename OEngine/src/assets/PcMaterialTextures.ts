@@ -1,9 +1,9 @@
-import type { StandardShadeMaterial } from "../material/StandardShadeMaterial.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
 import { compileCanonicalMaterial } from "../material/CanonicalMaterial.js";
 import { snapshotAppearanceTexture } from "../material/AppearanceGraph.js";
 import { AppearanceMaterialDefinition } from "../material/AppearanceMaterialDefinition.js";
-import { ShadeTexture } from "../texture/ShadeTexture.js";
-import type { ShadeImage } from "../texture/ShadeImage.js";
+import { Texture } from "../texture/Texture.js";
+import type { TextureImage } from "../texture/TextureImage.js";
 import { ImageTextureSource } from "./ImageTextureSource.js";
 import type { ImageTextureSemantic } from "./ImageTextureProduct.js";
 
@@ -45,7 +45,7 @@ export function materialTextureSemantic(property: Property): Exclude<ImageTextur
 
 /** All live graph leaves, including user-authored graphs. Constant-dead maps do
  * not consume layers. This is publication-time CPU work, never a frame scan. */
-export function materialTextureLeaves(material: StandardShadeMaterial): readonly ShadeTexture[] {
+export function materialTextureLeaves(material: StandardMaterial): readonly Texture[] {
   return [
     ...new Set(compileCanonicalMaterial(material).appearance.samples.map((sample) => sample.binding.texture))
   ];
@@ -55,13 +55,13 @@ export function materialTextureLeaves(material: StandardShadeMaterial): readonly
  * batch is ready. Published materials own their image_source lifetime (close it
  * after unload); it remains open across GPU device replacement. */
 export async function prepareMaterialTextureProducts(
-  materials: readonly StandardShadeMaterial[],
+  materials: readonly StandardMaterial[],
   signal?: AbortSignal,
   onCooked?: (evidence: MaterialImagePreparationEvidence) => void
 ): Promise<void> {
   const changes: Array<() => void> = [];
   const preparedImages = new Map<object, Map<string, Promise<ImageTextureSource>>>();
-  const preparedTextures = new Map<ShadeTexture, Map<string, ShadeTexture>>();
+  const preparedTextures = new Map<Texture, Map<string, Texture>>();
   const createdSources = new Set<ImageTextureSource>();
   const assertLive = () => {
     if (signal?.aborted) {
@@ -69,7 +69,7 @@ export async function prepareMaterialTextureProducts(
     }
   };
   const prepare = async (
-    texture: ShadeTexture,
+    texture: Texture,
     semantic: Exclude<ImageTextureSemantic, "exact-r">,
     exactAlpha: boolean
   ) => {
@@ -128,7 +128,7 @@ export async function prepareMaterialTextureProducts(
     }
     const product = await pending;
     assertLive();
-    const result = ShadeTexture.fromImageSource(product);
+    const result = Texture.fromImageSource(product);
     for (const name of [
       "minFilter",
       "magFilter",
@@ -239,7 +239,7 @@ export async function prepareMaterialTextureProducts(
   }
 }
 
-async function imageRgba(image: ShadeImage): Promise<Uint8Array> {
+async function imageRgba(image: TextureImage): Promise<Uint8Array> {
   if (image.depth !== 1 || image.data_type !== "uint8") {
     throw new Error("Web material import requires a 2D uint8 image");
   }

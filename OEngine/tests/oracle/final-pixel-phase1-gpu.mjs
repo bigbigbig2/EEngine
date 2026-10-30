@@ -31,7 +31,7 @@ import {
 import { GpuNativeMaterialPublication } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
 import { AppearanceProgramRegistry } from "../../.test-dist/gpu/AppearanceProgramRegistry.js";
 import { FrameGraph } from "../../.test-dist/framegraph/FrameGraph.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
@@ -115,7 +115,7 @@ export async function runFinalPixelSeedEpochGpuOracle() {
           }))
         ]
       });
-      const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       owner.attach(command);
       const graph = new FrameGraph("Seed device epoch");
       const products = owner.importProducts(graph);
@@ -734,7 +734,7 @@ ${temporalV2 ? "  output[at + 7u] = bitcast<vec4u>(textureLoad(resolved_color, p
           GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine,
           new Float32Array([1, 0, 0, rigid, 0, 1, 0, 0, 0, 0, 1, 0])
         );
-        const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+        const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
         const usesV2 = reconstruction !== null && policy === "native";
         if (usesV2) {
           reconstruction.prepareFrame(command, {

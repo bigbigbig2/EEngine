@@ -1,12 +1,12 @@
 import type { FrameHandle } from "../devtools/FrameIdentity.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
-import { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { ChangeSignal } from "../core/Signal.js";
 
 export interface FrameEncoding {
   readonly slotIndex: number;
   readonly frameIndex: number;
-  readonly command: ShadeGPUCommandContext;
+  readonly command: GPUCommandContext;
 }
 
 export interface FrameExecutionEvidence {
@@ -16,7 +16,7 @@ export interface FrameExecutionEvidence {
   readonly submitted: true;
 }
 
-type FrameCommandFactory = (graphics: GraphicsContext, label: string) => ShadeGPUCommandContext;
+type FrameCommandFactory = (graphics: GraphicsContext, label: string) => GPUCommandContext;
 export type FrameAdmissionProfile = "latency" | "throughput";
 const FRAME_ADMISSION_LIMITS = Object.freeze({ latency: 2, throughput: 3 });
 
@@ -91,7 +91,7 @@ export class FrameCoordinator {
 
   constructor(
     private readonly graphics: GraphicsContext,
-    private readonly createCommand: FrameCommandFactory = ShadeGPUCommandContext.create
+    private readonly createCommand: FrameCommandFactory = GPUCommandContext.create
   ) {}
 
   beginFrame(

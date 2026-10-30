@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 
 function fixture() {
   const fences = [];
@@ -25,7 +25,7 @@ function fixture() {
     buffer_allocator_main: {},
     buffer_allocator_staging: {}
   };
-  const create = () => ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+  const create = () => GPUCommandContext.create(graphics, "Renderer/visibility-frame");
   return { create, fences, failFence(cause) { fenceFailure = cause; } };
 }
 

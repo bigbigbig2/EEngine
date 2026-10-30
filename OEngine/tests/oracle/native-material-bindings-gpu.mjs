@@ -10,15 +10,15 @@ import {
 } from "../../.test-dist/gpu/NativeMaterialBindings.js";
 import { createNativeDiffuseBindings } from "../../.test-dist/gpu/NativeMaterialBindings.js";
 import { nativeDiffuseHitEvaluationWgsl } from "../../.test-dist/shaders/native_diffuse_hit.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
 import { GPUSamplerCache } from "../../.test-dist/gpu/GPUSamplerCache.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
-import { ShadeTransparencyMode } from "../../.test-dist/material/enums.js";
+import { TransparencyMode } from "../../.test-dist/material/enums.js";
 import {
   AppearanceGraphBuilder,
   snapshotAppearanceTexture
@@ -107,7 +107,7 @@ export async function createNativeMaterialBindingFixture(
     255
   ]);
   const materials = Array.from({ length: 4 }, () => {
-    const material = new StandardShadeMaterial();
+    const material = new StandardMaterial();
     material.texture_albedo = texture;
     material.roughness_factor = 0.6;
     material.metallic_factor = 0.2;
@@ -115,7 +115,7 @@ export async function createNativeMaterialBindingFixture(
   });
   materials[1].clearcoat_factor = 0.5;
   materials[1].clearcoat_roughness_factor = 0.3;
-  materials[1].transparency_mode = ShadeTransparencyMode.AlphaTested;
+  materials[1].transparency_mode = TransparencyMode.AlphaTested;
   materials[1].texture_clearcoat_normal = normalTexture;
   materials[2].is_unlit = true;
   for (const material of materials.slice(0, 2)) {
@@ -127,7 +127,7 @@ export async function createNativeMaterialBindingFixture(
   try {
     await prepareFixtureImageEncoding(graphics);
     await residency.prepare();
-    const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     const stage = residency.stage(materials, command);
     await residency.uploadImages(materials, command, (record) => fixtureImageBatch(graphics, record));
     command.finish();
@@ -210,7 +210,7 @@ export async function createNativeMaterialBindingFixture(
       compiledGraphs[3] = bindAppearanceProducts(original, [
         { source: original, asset, roots: { roughness: original.outputs.roughness } }
       ]);
-      const upload = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const upload = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       packedOwner = new NativeMaterialProducts(device, [compiledGraphs[3]], upload);
       upload.finish();
       await upload.gpuDone;
@@ -224,7 +224,7 @@ export async function createNativeMaterialBindingFixture(
       })
     );
     const coverageBindings = compiledGraphs.map((graph, index) =>
-      materials[index].transparency_mode === ShadeTransparencyMode.AlphaTested
+      materials[index].transparency_mode === TransparencyMode.AlphaTested
         ? createNativeCoverageBindings({
             ...commonFor(materials[index]),
             graph,
@@ -253,7 +253,7 @@ export async function createNativeMaterialBindingFixture(
         : {}),
       raster: {
         alphaCutoff: materials[materialSlot].alpha_cutoff,
-        alphaMask: materials[materialSlot].transparency_mode === ShadeTransparencyMode.AlphaTested,
+        alphaMask: materials[materialSlot].transparency_mode === TransparencyMode.AlphaTested,
         hasEmissiveTexture: materials[materialSlot].texture_emissive !== undefined
       }
     }));
@@ -456,7 +456,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         "Native route did not respect actual minimum resident mip"
       );
     }
-    const aborted = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const aborted = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     aborted.abort(new Error("controlled native transaction abort"));
     check(
       stage.surfacePublications.get(fixture.normalTexture).currentMinimumMip === 0,
@@ -573,7 +573,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       { source: original, asset: plainAsset, roots: { scalar: original.outputs.scalar } },
       { source: original, asset: normalAsset }
     ]);
-    const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     const plainLease = staticResidency.acquire(plainAsset, command),
       normalLease = staticResidency.acquire(normalAsset, command);
     leases.push(plainLease, normalLease);
@@ -666,7 +666,7 @@ fn independent_reference(inputs: NativeMaterialInputs) -> array<f32, ${productNa
       wideMappings.push({ source: wideOriginal, asset, roots: { [name]: wideOriginal.outputs[name] } });
     }
     const wideGraph = bindAppearanceProducts(wideOriginal, wideMappings);
-    const packedUpload = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const packedUpload = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     const packedOwner = new NativeMaterialProducts(device, [wideGraph], packedUpload);
     retained.push(packedOwner);
     packedUpload.finish();

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { VIRTUAL_TEXTURE_SAMPLE_WGSL, VIRTUAL_TEXTURE_FEEDBACK_WGSL } from "../../.test-dist/shaders/virtual_texture.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { VT_MAX_MIP_LEVELS } from "../../.test-dist/gpu/VirtualTextureAbi.js";
 
 export async function checkVirtualImageDemand(graphics, owner, route) {
@@ -56,7 +56,7 @@ fn main() {
       device.queue.writeBuffer(constants, uvOffset * 4, new Float32Array(uv));
       let reachedFine = false;
       for (let attempt = 0; attempt < 80; attempt++) {
-        const command = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+        const command = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
         owner.prepareFrame(command, frame++, query ? "query" : "primary");
         owner.encodeUploads(command);
         const feedback = query ? owner.beginQueryFeedback(command) : owner.frameFeedback;

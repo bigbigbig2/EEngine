@@ -23,7 +23,7 @@ import {
 import { GpuNativeMaterialPublication } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
 import { AppearanceProgramRegistry } from "../../.test-dist/gpu/AppearanceProgramRegistry.js";
 import { FrameGraph } from "../../.test-dist/framegraph/FrameGraph.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
@@ -49,7 +49,7 @@ const working = (c) => [
 ];
 
 /** Complete isolated native consumer chain. Fixture setup may submit uploads;
- * each tested frame uses exactly one real ShadeGPUCommandContext/submit. No
+ * each tested frame uses exactly one real GPUCommandContext/submit. No
  * RendererCore/FrameProgram/old Surface owner is constructed or imported. */
 export async function runNativeSurfaceIntegrationGpuOracle(
   device,
@@ -385,7 +385,7 @@ export async function runNativeSurfaceIntegrationGpuOracle(
       index,
       { aborted = false, fallback = false, reset = false, exposureUpdate = false, exposureTarget = 2.5 } = {}
     ) => {
-      const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       let timingResults = null;
       const timed = cost && !aborted;
       const verifyOutputs = !phase3Matrix && (!cost || index < 2);

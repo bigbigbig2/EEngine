@@ -1,6 +1,6 @@
-import { ShadeTransparencyMode } from "./enums.js";
-import type { StandardShadeMaterial } from "./StandardShadeMaterial.js";
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
+import { TransparencyMode } from "./enums.js";
+import type { StandardMaterial } from "./StandardMaterial.js";
+import type { Texture } from "../texture/Texture.js";
 import { compileAppearanceGraph } from "./AppearanceGraphCompiler.js";
 import type { CompiledAppearanceGraph } from "./AppearanceGraphCompiler.js";
 import { lowerStandardAppearanceGraph } from "./StandardAppearanceGraph.js";
@@ -42,7 +42,7 @@ export type MaterialTextureRole =
 
 export interface CanonicalTextureSample {
   readonly role: MaterialTextureRole;
-  readonly texture: ShadeTexture;
+  readonly texture: Texture;
   readonly colorDecode: "srgb-rgb" | "linear-rgb" | "linear-alpha";
   readonly uvSet: number;
   readonly offset: readonly [number, number];
@@ -72,7 +72,7 @@ interface CachedCanonicalMaterialEntry {
   readonly canonical: CanonicalMaterial;
 }
 
-const canonicalMaterialCache = new WeakMap<StandardShadeMaterial, CachedCanonicalMaterialEntry>();
+const canonicalMaterialCache = new WeakMap<StandardMaterial, CachedCanonicalMaterialEntry>();
 const TEXTURE_INPUTS = [
   ["texture_albedo", "base_color"],
   ["texture_normal", "normal"],
@@ -88,7 +88,7 @@ const TEXTURE_INPUTS = [
 
 /** Publication-time snapshot of every mutable compiler dependency. A 32-bit
  * hash is not equality: legal parameter edits and NaNs can collide. */
-function snapshotMaterialInputs(material: StandardShadeMaterial): readonly unknown[] {
+function snapshotMaterialInputs(material: StandardMaterial): readonly unknown[] {
   const inputs: unknown[] = [
     material.appearance_definition,
     material.is_unlit,
@@ -147,7 +147,7 @@ function snapshotMaterialInputs(material: StandardShadeMaterial): readonly unkno
 }
 
 /** Publication-time lowering of the fixed Standard/Coated material graph. */
-export function compileCanonicalMaterial(material: StandardShadeMaterial): CanonicalMaterial {
+export function compileCanonicalMaterial(material: StandardMaterial): CanonicalMaterial {
   const inputs = snapshotMaterialInputs(material);
   const cached = canonicalMaterialCache.get(material);
   if (
@@ -198,16 +198,16 @@ export function compileCanonicalMaterial(material: StandardShadeMaterial): Canon
       ? MATERIAL_CLOSURE_FAMILY.Coated
       : MATERIAL_CLOSURE_FAMILY.Standard;
   const coverage =
-    material.transparency_mode === ShadeTransparencyMode.AlphaTested
+    material.transparency_mode === TransparencyMode.AlphaTested
       ? "masked"
-      : material.transparency_mode === ShadeTransparencyMode.Transparent
+      : material.transparency_mode === TransparencyMode.Transparent
         ? "transparent"
         : "opaque";
   // A zero live coat parameter retains its texture dependencies for later
   // numeric edits. Unlit removes lighting-only leaves.
   const leaves: readonly [
     MaterialTextureRole,
-    ShadeTexture | undefined,
+    Texture | undefined,
     number,
     readonly [number, number],
     readonly [number, number],

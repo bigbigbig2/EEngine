@@ -250,4 +250,4 @@ Counter readback 必须有界且可以关闭；关闭诊断不能改变 correctn
 
 Web Runtime 的 catalog 可以携带 glTF image/texture/sampler 与材质槽元数据，但这些字段不是 Geometry Product binary section，也不改变 ProductID、GroupID 或 PageID。Scene mapper 必须在 revision admission 前完成当前 asset subset 的 image 读取、codec 解码、sampler/UV 绑定和材质构造；失败、取消或超出 source 上限时拒绝该 candidate，旧 active revision 保持不变。
 
-材质发布只能复用 `StandardShadeMaterial`、`TextureResidency` 和 `TextureBindingSet`。`MASK` 材质声明 base-color texture 时，最低可采样 mip 与 geometry activation 同属一次 command transaction；不得先发布无纹理 geometry 再补写 active Product。Mode A 的渐进语义只覆盖 source/decode/upload 顺序，不代表物理显存释放。
+材质发布只能复用 `StandardMaterial`、`TextureResidency` 和 `TextureBindingSet`。`MASK` 材质声明 base-color texture 时，最低可采样 mip 与 geometry activation 同属一次 command transaction；不得先发布无纹理 geometry 再补写 active Product。Mode A 的渐进语义只覆盖 source/decode/upload 顺序，不代表物理显存释放。

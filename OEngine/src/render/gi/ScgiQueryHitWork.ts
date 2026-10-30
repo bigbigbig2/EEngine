@@ -1,7 +1,7 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ScgiQueryRayCount } from "./ScgiQueryRayCount.js";
 import { planScgiArena, scgiInteger } from "./ScgiCapacity.js";
 
@@ -276,7 +276,7 @@ fn scatter(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) gr
     return this.pipelines.length;
   }
 
-  encode(command: ShadeGPUCommandContext): void {
+  encode(command: GPUCommandContext): void {
     if (this.destroyed || command.closed || command.device !== this.device) {
       throw new Error("Native hit compaction requires its live admitted batch");
     }

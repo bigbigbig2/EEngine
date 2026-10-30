@@ -14,8 +14,8 @@ import {
   resolveAppearanceMaterialProducts,
 } from "../../.test-dist/material/AppearanceMaterialDefinition.js";
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 import { cookAppearanceMipProduct } from "../../.test-dist/material/AppearanceMipCooker.js";
 import { cookAppearanceNormalProduct } from "../../.test-dist/material/AppearanceNormalCooker.js";
 import {
@@ -46,7 +46,7 @@ const pack = async (product) =>
 
 function graph(gain = 2, color = 0.5, version = "source-v1", reorder = false) {
   const g = new AppearanceGraphBuilder(),
-    texture = new ShadeTexture();
+    texture = new Texture();
   texture.appearance_content_version = version;
   if (reorder) g.output("unrelated", g.operation("cos", g.input("view", 1, "view")));
   const uv = g.input("uv", 2, "surface", undefined, "uv0"),
@@ -86,13 +86,13 @@ test("exact field identity survives recompilation/unrelated ordering and separat
 });
 
 test("source snapshot content versions are immutable; unversioned sources are explicit session-local identities", () => {
-  const texture = new ShadeTexture();
+  const texture = new Texture();
   texture.appearance_content_version = "old";
   const old = snapshotAppearanceTexture(texture, "linear-rgb");
   assert.throws(() => {
     texture.appearance_content_version = "new";
   }, /immutable raw image/);
-  const replacement = new ShadeTexture();
+  const replacement = new Texture();
   replacement.appearance_content_version = "new";
   assert.equal(old.contentVersion, "raw:old");
   assert.equal(snapshotAppearanceTexture(replacement, "linear-rgb").contentVersion, "raw:new");
@@ -110,10 +110,10 @@ test("source snapshot content versions are immutable; unversioned sources are ex
     );
     return compileAppearanceGraph(g.build());
   };
-  const shared = new ShadeTexture(),
+  const shared = new Texture(),
     a = make(shared),
     b = make(shared),
-    c = make(new ShadeTexture());
+    c = make(new Texture());
   const ai = appearanceFieldIdentity(a, a.outputs.value);
   assert.equal(ai.portable, false);
   assert.equal(ai.key, appearanceFieldIdentity(b, b.outputs.value).key);
@@ -191,7 +191,7 @@ test("normal and roughness invalidate as one lobe, while unchanged coat retains 
 
 test("canonical scene materials consume author definitions/products and retain only contracted outputs and live source textures", async () => {
   const g = new AppearanceGraphBuilder(),
-    texture = new ShadeTexture();
+    texture = new Texture();
   texture.appearance_content_version = "author-v1";
   const uv = g.input("uv0", 2, "surface", undefined, "uv0"),
     t = g.texture(snapshotAppearanceTexture(texture, "linear-rgb"), uv);
@@ -202,7 +202,7 @@ test("canonical scene materials consume author definitions/products and retain o
   g.output("dead", g.input("view", 1, "view"));
   const source = compileAppearanceGraph(g.build()),
     asset = await pack(cookAppearanceMipProduct(source, { rgb: source.outputs.baked }, opts));
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   material.is_unlit = true;
   material.appearance_definition = new AppearanceMaterialDefinition(g.build(), [asset]);
   const published = compileCanonicalMaterial(material);
@@ -214,7 +214,7 @@ test("canonical scene materials consume author definitions/products and retain o
     ["uv0", "vertexColor"],
   );
   assert.deepEqual(material.textures, [texture]);
-  const other = new StandardShadeMaterial();
+  const other = new StandardMaterial();
   other.is_unlit = true;
   assert.equal(material.equals(other), false);
   other.appearance_definition = material.appearance_definition;
@@ -243,7 +243,7 @@ test("f32 signed zero, sampling route changes and nonzero version exhaustion hav
   assert.throws(() => updateAppearanceFieldVersions(n, old), /new identity epoch/);
   const route = (offset, wrap) => {
     const g = new AppearanceGraphBuilder(),
-      texture = new ShadeTexture();
+      texture = new Texture();
     texture.appearance_content_version = "same";
     texture.wrapS = wrap;
     g.output(

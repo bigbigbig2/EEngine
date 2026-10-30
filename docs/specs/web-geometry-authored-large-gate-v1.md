@@ -9,7 +9,6 @@ consumers:
   - validation/workloads/web-authored-large-cook-k0-v1.yaml
   - validation/workloads/web-authored-large-runtime-smoke-v1.yaml
   - validation/workloads/web-authored-large-perf-v1.yaml
-  - project/claims/virtual-assets.yaml
 invariants:
   - the authored large source identity is frozen
   - full catalog primitive coverage is required

@@ -12,14 +12,14 @@ const { mergeVirtualGeometryProductSceneSourcesV1 } = await import(
 const { mat4TransformAABB } = await import("../../.test-dist/core/math/Mat4.js");
 
 test("Web Cook cold source preserves encoded input without loader decode or resize", async () => {
-  const { ShadeImage } = await import("../../.test-dist/texture/ShadeImage.js");
+  const { TextureImage } = await import("../../.test-dist/texture/TextureImage.js");
   const prior = globalThis.createImageBitmap;
   globalThis.createImageBitmap = () => {
     throw new Error("Loader must not decode or resize");
   };
   try {
     const bytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]).buffer;
-    const image = ShadeImage.fromEncodedImage(bytes, "");
+    const image = TextureImage.fromEncodedImage(bytes, "");
     assert.equal(image.source, bytes);
     assert.equal(image.encoded_mime_type, "image/png");
     assert.equal(image.width, 0);

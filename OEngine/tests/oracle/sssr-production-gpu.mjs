@@ -6,15 +6,15 @@ import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
 import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
-import { ShadeImage, ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { TextureImage, Texture } from "../../.test-dist/texture/Texture.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { RenderDebugView } from "../../.test-dist/debug/RenderDebugView.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { cookSceneGeometryProductV1 } from "../../.test-dist/assets/geometry-product/SceneGeometryCanonicalizerV1.js";
 import { createDefaultWebGeometryCookerModule } from "../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js";
 import { lowerStandardAppearanceGraph } from "../../.test-dist/material/StandardAppearanceGraph.js";
-import { ShadeTransparencyMode } from "../../.test-dist/material/enums.js";
+import { TransparencyMode } from "../../.test-dist/material/enums.js";
 import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
 import { SpotLight } from "../../.test-dist/light/SpotLight.js";
@@ -67,8 +67,8 @@ export async function runSssrProductionGpuOracle() {
     results = [];
   device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
   const geometry = new BoxGeometry(),
-    ground = new StandardShadeMaterial(),
-    target = new StandardShadeMaterial();
+    ground = new StandardMaterial(),
+    target = new StandardMaterial();
   ground.roughness_factor = 0.13;
   ground.metallic_factor = 0.8;
   ground.clearcoat_factor = 0.7;
@@ -94,7 +94,7 @@ export async function runSssrProductionGpuOracle() {
   scene.add(Mesh.from(geometry, ground, [8, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 8, 0, 0, -0.7, 0, 1]));
   const bright = Mesh.from(geometry, target, [1, 0, 0, 0, 0, 1.5, 0, 0, 0, 0, 1, 0, 0, 0, -1, 1]);
   scene.add(bright);
-  const image = new ShadeImage();
+  const image = new TextureImage();
   image.width = image.height = 7;
   image.depth = 1;
   image.data_type = "float32";
@@ -102,7 +102,7 @@ export async function runSssrProductionGpuOracle() {
   const env = new Float32Array(7 * 7 * 4);
   for (let i = 0; i < 49; i++) env.set([0.4, 0.2, 0.1, 1], i * 4);
   image.source = env.buffer;
-  scene.lights.environment = ShadeTexture.from(image);
+  scene.lights.environment = Texture.from(image);
   const camera = new PerspectiveCamera();
   let currentScene = scene,
     captured,
@@ -858,7 +858,7 @@ export async function runSssrProductionGpuOracle() {
     ground.is_unlit = false;
     await tick();
     // A single material forces the dense ordinary route, without a second fixture.
-    const baseMaterial = new StandardShadeMaterial();
+    const baseMaterial = new StandardMaterial();
     baseMaterial.roughness_factor = 0.13;
     baseMaterial.metallic_factor = 0.8;
     const baseGraph = lowerStandardAppearanceGraph(baseMaterial, []);
@@ -925,7 +925,7 @@ export async function runSssrProductionGpuOracle() {
     await tick();
     // Same real Material/Geometry producers, now the normal Product path and MASK.
     ground.metallic_factor = 0;
-    ground.transparency_mode = ShadeTransparencyMode.AlphaTested;
+    ground.transparency_mode = TransparencyMode.AlphaTested;
     const productScene = new Scene();
     productScene.lights.environment = scene.lights.environment;
     for (const mesh of scene.instances.instances) productScene.add(mesh.clone());

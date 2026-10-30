@@ -1,6 +1,6 @@
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import { selectAppearanceProductProgram } from "../material/AppearanceGraphCompiler.js";
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
+import type { Texture } from "../texture/Texture.js";
 import { lowerNativeMaterial, type NativeMaterialProgram } from "../shaders/native_material.js";
 import type { AppearanceStaticLease } from "./AppearanceStaticResidency.js";
 import type { NativeMaterialProducts } from "./NativeMaterialProducts.js";
@@ -30,9 +30,9 @@ export interface NativeMaterialBindingSource {
   readonly bindingSet: TextureBindingSet;
   readonly physicalProfile?: NativeMaterialPhysicalBankProfile;
   /** Material-local physical routes from TextureResidencyStage, not logical handles. */
-  readonly textureRoutingRefs: ReadonlyMap<ShadeTexture, number>;
-  readonly textureMipRanges: ReadonlyMap<ShadeTexture, readonly [number, number]>;
-  readonly texturePublications: ReadonlyMap<ShadeTexture, TextureSurfacePublication>;
+  readonly textureRoutingRefs: ReadonlyMap<Texture, number>;
+  readonly textureMipRanges: ReadonlyMap<Texture, readonly [number, number]>;
+  readonly texturePublications: ReadonlyMap<Texture, TextureSurfacePublication>;
   /** Static residency leases indexed by assetId. Caller retains these through the last consumer fence. */
   readonly products?: ReadonlyMap<string, AppearanceStaticLease>;
   /** Exact finite physical representation when separate Product textures exceed limits. */
@@ -201,7 +201,7 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
         minFilter: binding.sampler[1],
         magFilter: binding.sampler[2],
         image_source: binding.texture.image_source
-      } as ShadeTexture,
+      } as Texture,
       minimumMip === undefined ? undefined : [minimumMip, mipRange?.[1] ?? minimumMip]
     );
     revisions.push(

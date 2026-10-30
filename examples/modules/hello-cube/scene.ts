@@ -3,7 +3,7 @@ import {
   DirectionalLight,
   Mesh,
   Scene,
-  StandardShadeMaterial
+  StandardMaterial
 } from "../../../OEngine/src/index.ts";
 
 const GROUND_SIZE = 10;
@@ -15,8 +15,8 @@ function material(
   color: readonly [number, number, number],
   roughness: number,
   metallic = 0
-): StandardShadeMaterial {
-  const value = new StandardShadeMaterial();
+): StandardMaterial {
+  const value = new StandardMaterial();
   value.name = name;
   value.diffuse_color.set(color[0], color[1], color[2], 1);
   value.roughness_factor = roughness;

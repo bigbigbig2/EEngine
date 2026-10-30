@@ -35,7 +35,7 @@ verifies:
 
 ## PLAT-FRAMEGRAPH · FrameGraph and resource ownership
 
-- Local owner/source: `OEngine/src/framegraph/FrameGraph.ts`、`CompiledFrameGraphCache.ts`、`ShadeGPUCommandContext.ts` 与当前 `render/pipeline/RendererCore.ts` 的构图入口；`FramePlan.ts` 已不在生产源码中。
+- Local owner/source: `OEngine/src/framegraph/FrameGraph.ts`、`CompiledFrameGraphCache.ts`、`GPUCommandContext.ts` 与当前 `render/pipeline/RendererCore.ts` 的构图入口；`FramePlan.ts` 已不在生产源码中。
 - Upstream: WebGPU specification and the Granite/Filament FrameGraph architecture comparison in [Next R21](./next-renderer.md)；旧 Babylon.js/PlayCanvas/Renderling 概念参考不作为本模块移植来源。
 - Revision: Granite `1b2d1801d2910fb09ebcded2f0bb3a3a781103b5`，Filament `41f996de8fcc2d6b60b73159aa1bc44a05a40700`；两者仅作固定源码对照，不是本地 port。
 - Upstream source: Granite `renderer/render_graph.cpp/.hpp`、Filament `filament/src/fg/FrameGraph.cpp` 与同目录资源/Pass 节点，具体入口及来源许可见 R21。

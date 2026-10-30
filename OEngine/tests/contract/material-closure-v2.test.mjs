@@ -9,14 +9,14 @@ import {
   packGpuClosureMaterial,
   GPU_CLOSURE_MATERIAL_STRIDE,
 } from "../../.test-dist/gpu/GpuClosureMaterialAbi.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
-import { ShadeImage } from "../../.test-dist/texture/ShadeImage.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
+import { TextureImage } from "../../.test-dist/texture/TextureImage.js";
 import { Sampler2D } from "../../.test-dist/texture/Sampler2D.js";
 import { evaluateCompiledAppearance } from "../../.test-dist/material/AppearanceGraphEvaluation.js";
 
 function texture() {
-  return ShadeTexture.from(
-    ShadeImage.fromSampler2D(new Sampler2D(new Uint8Array([127, 127, 255, 255]), 4, 1, 1)),
+  return Texture.from(
+    TextureImage.fromSampler2D(new Sampler2D(new Uint8Array([127, 127, 255, 255]), 4, 1, 1)),
   );
 }
 

@@ -8,12 +8,12 @@ import {
   buildVirtualGeometrySceneSourceV1,
   type ProductSceneHandles
 } from "../../../OEngine/src/index.ts";
-import { ShadeTexture } from "../../../OEngine/src/texture/ShadeTexture.ts";
+import { Texture } from "../../../OEngine/src/texture/Texture.ts";
 import { ImageTextureSource } from "../../../OEngine/src/assets/ImageTextureSource.ts";
 import { imageTextureHash } from "../../../OEngine/src/assets/ImageTextureProduct.ts";
 import { cookedAssetPreparation } from "../../../OEngine/src/assets/codec/CookedAssetPreparation.ts";
 import { MATERIAL_TEXTURE_PROPERTIES } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
-import { ShadeImage } from "../../../OEngine/src/texture/ShadeImage.ts";
+import { TextureImage } from "../../../OEngine/src/texture/TextureImage.ts";
 import { parseGltfMaterial } from "../../../OEngine/src/loaders/gltf/gltfMaterials.ts";
 import { textureFromGltf } from "../../../OEngine/src/loaders/gltf/gltfTextures.ts";
 import { validationImageKernels } from "../../harness/image-kernels.ts";
@@ -267,7 +267,7 @@ async function load() {
   check(await imageTextureHash(new Uint8Array(bytes)) === manifest.geometryManifestHash, "Geometry manifest changed");
   const geometry = parseOegPackSceneManifestV4(bytes);
   check(geometry.packs.length === 1, "Dungeon fixture requires its complete single pack, not a subset");
-  const images = Array.from({ length: manifest.source.images }, () => ShadeImage.fromEncodedImage(new ArrayBuffer(0), "image/png"));
+  const images = Array.from({ length: manifest.source.images }, () => TextureImage.fromEncodedImage(new ArrayBuffer(0), "image/png"));
   const textures = manifest.gltf.textures.map((texture: any) => textureFromGltf(texture, images, manifest.gltf.samplers));
   const materials = manifest.gltf.materials.map((material: any) => parseGltfMaterial(material, textures));
   const byUri = new Map<string, ImageTextureSource>();
@@ -282,7 +282,7 @@ async function load() {
       if (!binding) { check(!material[property], "Authored texture binding omitted"); continue; }
       const source = byUri.get(binding.uri);
       check(source && textures[binding.textureIndex], "Authored product/sampler missing");
-      const texture = ShadeTexture.fromImageSource(source);
+      const texture = Texture.fromImageSource(source);
       for (const name of ["minFilter", "magFilter", "mipmapFilter", "wrapS", "wrapT", "wrapR", "dimensions"] as const)
         texture[name] = textures[binding.textureIndex][name];
       material[property] = texture;

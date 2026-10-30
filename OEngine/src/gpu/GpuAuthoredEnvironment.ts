@@ -1,9 +1,9 @@
 import type { GraphicsContext } from "./GraphicsContext.js";
 import type { CachedComputePipelineDescriptor } from "./GPUDescriptorCaches.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import type { Texture } from "../texture/Texture.js";
 import type { ResourceHandle } from "./ResourceAccounting.js";
-import { requireShadeImage, shadeImageTextureFormat, uploadShadeImage } from "./GPUTextureUpload.js";
+import { requireTextureImage, shadeImageTextureFormat, uploadTextureImage } from "./GPUTextureUpload.js";
 import { textureMipLevelCount } from "./GPUTextureContext.js";
 import {
   PHYSICAL_SKY_DFG_WGSL,
@@ -73,7 +73,7 @@ type AuthoredIblAllocation = {
 type AuthoredIblSet = {
   readonly specularTexture: GPUTexture;
   readonly backgroundTexture: GPUTexture;
-  readonly source: ShadeTexture;
+  readonly source: Texture;
   readonly allocations: Set<AuthoredIblAllocation>;
   readonly scratch: readonly AuthoredIblAllocation[];
   readonly views: {
@@ -91,7 +91,7 @@ export class GpuAuthoredEnvironment {
   readonly sampler: GPUSampler;
   private active: AuthoredIblSet | null = null;
   private pending: AuthoredIblSet | null = null;
-  private pendingCommand: ShadeGPUCommandContext | null = null;
+  private pendingCommand: GPUCommandContext | null = null;
   private readonly retiring = new Set<AuthoredIblSet>();
   private destroyed = false;
   private revision = 0;
@@ -135,11 +135,11 @@ export class GpuAuthoredEnvironment {
     if (!value) throw new Error("Authored environment has no published radiance");
     return value.views;
   }
-  record(command: ShadeGPUCommandContext, source: ShadeTexture): boolean {
+  record(command: GPUCommandContext, source: Texture): boolean {
     if (this.pendingCommand === command && this.pending?.source === source) return false;
     if (this.destroyed || this.pending) throw new Error("Authored environment publication is unavailable");
     if (this.active?.source === source) return false;
-    const image = requireShadeImage(source),
+    const image = requireTextureImage(source),
       device = this.graphics.device;
     if (
       image.width !== image.height ||
@@ -213,7 +213,7 @@ export class GpuAuthoredEnvironment {
             : 0),
         true,
       );
-      uploadShadeImage(image, raw, device.queue);
+      uploadTextureImage(image, raw, device.queue);
       const sourceMips = make(
         "AuthoredIBL/radiance mips",
         image.width,

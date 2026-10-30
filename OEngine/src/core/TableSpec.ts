@@ -16,46 +16,46 @@ import { arrayShallowEquals } from "./arrayUtils.js";
 import { hashMix } from "./hashMix.js";
 import { hashArrayItems, fmax } from "./math/mathUtils.js";
 import { BinaryEndianness, type BinaryEndiannessValue } from "../loaders/BinaryReader.js";
-import { ShadeDataType, type ShadeDataTypeName } from "../texture/ShadeDataType.js";
+import { DataType, type DataTypeName } from "../texture/DataType.js";
 
 export const DATA_TYPE_BYTE_SIZE: Record<string, number> = {
-  [ShadeDataType.Uint8]: 1,
-  [ShadeDataType.Uint16]: 2,
-  [ShadeDataType.Uint32]: 4,
-  [ShadeDataType.Uint64]: 8,
-  [ShadeDataType.Int8]: 1,
-  [ShadeDataType.Int16]: 2,
-  [ShadeDataType.Int32]: 4,
-  [ShadeDataType.Int64]: 8,
-  [ShadeDataType.Float16]: 2,
-  [ShadeDataType.Float32]: 4,
-  [ShadeDataType.Float64]: 8,
+  [DataType.Uint8]: 1,
+  [DataType.Uint16]: 2,
+  [DataType.Uint32]: 4,
+  [DataType.Uint64]: 8,
+  [DataType.Int8]: 1,
+  [DataType.Int16]: 2,
+  [DataType.Int32]: 4,
+  [DataType.Int64]: 8,
+  [DataType.Float16]: 2,
+  [DataType.Float32]: 4,
+  [DataType.Float64]: 8,
 };
 
 export const DATA_VIEW_GETTERS: Record<string, string> = {
-  [ShadeDataType.Uint8]: "getUint8",
-  [ShadeDataType.Uint16]: "getUint16",
-  [ShadeDataType.Uint32]: "getUint32",
-  [ShadeDataType.Uint64]: "getBigUint64",
-  [ShadeDataType.Int8]: "getInt8",
-  [ShadeDataType.Int16]: "getInt16",
-  [ShadeDataType.Int32]: "getInt32",
-  [ShadeDataType.Int64]: "getBigInt64",
-  [ShadeDataType.Float32]: "getFloat32",
-  [ShadeDataType.Float64]: "getFloat64",
+  [DataType.Uint8]: "getUint8",
+  [DataType.Uint16]: "getUint16",
+  [DataType.Uint32]: "getUint32",
+  [DataType.Uint64]: "getBigUint64",
+  [DataType.Int8]: "getInt8",
+  [DataType.Int16]: "getInt16",
+  [DataType.Int32]: "getInt32",
+  [DataType.Int64]: "getBigInt64",
+  [DataType.Float32]: "getFloat32",
+  [DataType.Float64]: "getFloat64",
 };
 
 export const DATA_VIEW_SETTERS: Record<string, string> = {
-  [ShadeDataType.Uint8]: "setUint8",
-  [ShadeDataType.Uint16]: "setUint16",
-  [ShadeDataType.Uint32]: "setUint32",
-  [ShadeDataType.Uint64]: "setBigUint64",
-  [ShadeDataType.Int8]: "setInt8",
-  [ShadeDataType.Int16]: "setInt16",
-  [ShadeDataType.Int32]: "setInt32",
-  [ShadeDataType.Int64]: "setBigInt64",
-  [ShadeDataType.Float32]: "setFloat32",
-  [ShadeDataType.Float64]: "setFloat64",
+  [DataType.Uint8]: "setUint8",
+  [DataType.Uint16]: "setUint16",
+  [DataType.Uint32]: "setUint32",
+  [DataType.Uint64]: "setBigUint64",
+  [DataType.Int8]: "setInt8",
+  [DataType.Int16]: "setInt16",
+  [DataType.Int32]: "setInt32",
+  [DataType.Int64]: "setBigInt64",
+  [DataType.Float32]: "setFloat32",
+  [DataType.Float64]: "setFloat64",
 };
 
 export function sizeOfDataType(e: string): number {
@@ -148,7 +148,7 @@ export function compileCellWriter(
   const setter = DATA_VIEW_SETTERS[e];
   if (setter === undefined) throw new Error(`Unsupported type '${e}'`);
   const le = n === BinaryEndianness.BigEndian ? "false" : "true";
-  const needsEndian = e !== ShadeDataType.Uint8 && e !== ShadeDataType.Int8;
+  const needsEndian = e !== DataType.Uint8 && e !== DataType.Int8;
   const code = needsEndian
     ? `dataView.${setter}(byteOffset+${t}, value, ${le});`
     : `dataView.${setter}(byteOffset+${t}, value);`;
@@ -166,7 +166,7 @@ export function compileCellReader(
   const getter = DATA_VIEW_GETTERS[e];
   if (getter === undefined) throw new Error(`Unsupported type '${e}'`);
   const le = n === BinaryEndianness.BigEndian ? "false" : "true";
-  const needsEndian = e !== ShadeDataType.Uint8 && e !== ShadeDataType.Int8;
+  const needsEndian = e !== DataType.Uint8 && e !== DataType.Int8;
   const code = needsEndian
     ? `return dataView.${getter}(byteOffset+${t}, ${le});`
     : `return dataView.${getter}(byteOffset+${t});`;
@@ -182,7 +182,7 @@ export type RowReader = (dataView: DataView, byteOffset: number, result: unknown
 export type RowWriter = (dataView: DataView, byteOffset: number, record: ArrayLike<unknown>) => void;
 
 export class TableSpec {
-  readonly types: ShadeDataTypeName[] | string[];
+  readonly types: DataTypeName[] | string[];
   readonly endianType: BinaryEndiannessValue;
   readonly columnOffsets: Uint32Array;
   readonly bytesPerRecord: number;
@@ -214,7 +214,7 @@ export class TableSpec {
         const getter = DATA_VIEW_GETTERS[ty];
         if (getter === undefined) throw new Error(`Unsupported type '${ty}'`);
         const le = end === BinaryEndianness.BigEndian ? "false" : "true";
-        const needsEndian = ty !== ShadeDataType.Uint8 && ty !== ShadeDataType.Int8;
+        const needsEndian = ty !== DataType.Uint8 && ty !== DataType.Int8;
         if (needsEndian) {
           lines.push(`result[${a}] = dataView.${getter}(${off} + byteOffset, ${le});`);
         } else {
@@ -237,7 +237,7 @@ export class TableSpec {
         const setter = DATA_VIEW_SETTERS[ty];
         if (setter === undefined) throw new Error(`Unsupported type '${ty}'`);
         const le = end === BinaryEndianness.BigEndian ? "false" : "true";
-        const needsEndian = ty !== ShadeDataType.Uint8 && ty !== ShadeDataType.Int8;
+        const needsEndian = ty !== DataType.Uint8 && ty !== DataType.Int8;
         if (needsEndian) {
           lines.push(`dataView.${setter}(${off} + byteOffset, record[${a}], ${le});`);
         } else {
@@ -439,10 +439,6 @@ export class StructuredTable {
     this.spec.writeRowMethod(this.dataView, this.spec.bytesPerRecord * t, e);
     this.on.added.send2(t, e);
     return t;
-  }
-
-  addRows(_e?: unknown, _t?: unknown): never {
-    throw new Error("deprecated, use .addRow and .writeRow instead");
   }
 
   copyRow(e: number, t: number): void {

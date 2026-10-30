@@ -4,7 +4,7 @@
 
 import type { Camera } from "../camera/Camera.js";
 import type { PerspectiveCamera } from "../camera/PerspectiveCamera.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { writeWgslToBuffer } from "../core/WgslBufferIO.js";
 import { PACKED_CAMERA_TYPE } from "../shaders/packed_camera.js";
 
@@ -71,7 +71,7 @@ export class GPUCameraState {
     this.viewportOffset[1] = y;
   }
 
-  update(command: ShadeGPUCommandContext): void {
+  update(command: GPUCommandContext): void {
     const camera = this.cameraValue;
     camera.update();
     const projection = Float64Array.from(camera.projection_matrix);

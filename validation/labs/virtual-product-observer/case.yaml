@@ -10,15 +10,6 @@ artifacts:
   - events
   - screenshot
   - readback
-changedPaths:
-  - validation/labs/virtual-product-observer
-  - validation/vite.config.ts
-  - OEngine/src/assets/web-cook
-  - OEngine/src/assets/geometry-product
-  - OEngine/src/render/Renderer.ts
-  - OEngine/src/render/pipeline/RendererCore.ts
-  - OEngine/src/gpu/GeometryProductAdmission.ts
-  - OEngine/src/gpu/VirtualGeometryResidency.ts
 errorAllowlist:
   - source: console:warning
     exact: The powerPreference option is currently ignored when calling
@@ -28,7 +19,6 @@ errorAllowlist:
 harness: observer
 lab: true
 automatic: false
-domain: virtual-assets
 caseKind: production
 kind: contract
 level: L3

@@ -5,9 +5,9 @@ import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/B
 import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
 import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
 import { createPackedSceneSourceFromScene } from "../../.test-dist/gpu/GpuSceneAdapter.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { gpuQueueFacts } from "../../.test-dist/gpu/GpuQueueEvidence.js";
 import { readDevToolsFrames, nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
 import { beginNativeComputePass } from "../../.test-dist/devtools/NativeScopes.js";
@@ -46,7 +46,7 @@ export async function runDevToolsCutoverGpu() {
     camera.transform.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
     const geometry = new BoxGeometry(1, 1, 1),
-      material = new StandardShadeMaterial();
+      material = new StandardMaterial();
     material.is_unlit = true;
     scene.add(Mesh.from(geometry, material));
     const cooked = await cookGeometryAssetPackage(
@@ -189,7 +189,7 @@ export async function runDevToolsCutoverGpu() {
       temporalRevision: 0,
       temporalFrameIndex: null
     });
-    const command = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+    const command = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
     command.attachDiagnostics(frame);
     scratch = device.createBuffer({
       label: "Cutover oracle result",

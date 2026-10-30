@@ -85,7 +85,7 @@ not measurements of these new defaults.
 
 The latest public GLB route is `load_gltf()` -> `GlbRangeSource`/WebCook catalog
 and Geometry Products -> `createWebCookSceneSourceAsync()` -> encoded
-`ShadeImage`/`ShadeTexture` -> Renderer `prepareMaterialTextureProducts()` ->
+`TextureImage`/`Texture` -> Renderer `prepareMaterialTextureProducts()` ->
 `CookedAssetPreparation` -> `AssetWorkerPool` -> canonical image import ->
 schema4 `ImageTextureSource` -> browser image decode -> GPU Spark encoding -> `TextureResidency` array segments ->
 `TextureBindingSet` -> TextureRef ABI3 -> `NativeMaterialBindings`/
@@ -630,11 +630,11 @@ or texture-free scene. Full timestamps/counters are separate profiled runs.
 
 | Owner | Before | Current production behavior |
 | --- | --- | --- |
-| `OEngine/src/framegraph/ShadeGPUCommandContext.ts` | Lazy `gpuDone` registered queue completion in a later microtask; allocator and retirement could register additional observations. | Capture one queue-prefix fence immediately after the sole submit. Pre/post-submit owners observe the same future. Transient reuse, retirement and coordinator completion share that observation; abort retirement still protects earlier users. |
+| `OEngine/src/framegraph/GPUCommandContext.ts` | Lazy `gpuDone` registered queue completion in a later microtask; allocator and retirement could register additional observations. | Capture one queue-prefix fence immediately after the sole submit. Pre/post-submit owners observe the same future. Transient reuse, retirement and coordinator completion share that observation; abort retirement still protects earlier users. |
 | `OEngine/src/render/FrameCoordinator.ts` | Hard two-frame admission; a rejected host tick waited for its next RAF. | Default remains two; only bounded 2/3 policies are admitted. A deferred tick gets one coalesced availability notification after same-fence reuse observers run. The coordinator never renders or submits on its own. |
 | `OEngine/src/render/lighting/LocalLightWorkGenerator.ts` | Three allocations existed under the 18 MiB budget, but an extra encode guard rejected the third. | Each prepared allocation remains uniquely reserved and fenced; the conflicting two-submission guard is removed. No allocation budget increase. |
 | `OEngine/src/gpu/GpuNativeMaterialScene.ts` | Every stable frame rebuilt and compared a complete material snapshot. | Authored numeric/raster change signals and the TextureResidency publication revision gate snapshots. Unchanged admission is O(1); mutations retain candidate/commit/abort and exact retirement. Graph/Product topology still requires Scene resync. |
-| `OEngine/src/material/{StandardShadeMaterial,AppearanceRuntimeInputs,LinearModifier}.ts`, `OEngine/src/core/Color.ts` | Scalar/channel edits had no complete publication notification. | Direct scalar assignment, color-channel edits, modifier factor edits and explicit dynamic-input changes notify the existing material owner. Replaced values detach handlers; `get()` cannot expose silently mutable dynamic-input storage. |
+| `OEngine/src/material/{StandardMaterial,AppearanceRuntimeInputs,LinearModifier}.ts`, `OEngine/src/core/Color.ts` | Scalar/channel edits had no complete publication notification. | Direct scalar assignment, color-channel edits, modifier factor edits and explicit dynamic-input changes notify the existing material owner. Replaced values detach handlers; `get()` cannot expose silently mutable dynamic-input storage. |
 | `OEngine/src/gpu/{TextureResidency,GeometryPageStreamingRuntime}.ts` | Renderer read a complete streaming evidence snapshot just to obtain `lastPoll`. | Read-only O(1) publication revision and `lastPoll`; full evidence remains available to the debug panel/capture. |
 | `OEngine/src/render/pipeline/RendererCore.ts` | Recomputed stable active texture sets/bank masks; publication readiness was called history retirement. | Memoize facts by immutable scene summary and physical binding-array identity. Report publication deferrals separately. Temporal history uses ordered submissions, not an observed-completion admission fence. |
 | `OEngine/src/render/surface/SurfaceV4.ts` | Cloned already-synchronous frame inputs and recreated full-resolution bin scratch when physical attachments rotated. | Numeric uploads and bind groups capture synchronously; immutable profiles validate on binding identity changes. Same publication/extent shares ordered GPU bin scratch; each state's bindings retire at its exact fence. Abort/replacement/resize retain complete ownership. |

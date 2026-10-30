@@ -1,4 +1,4 @@
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { Scene } from "../scene/Scene.js";
 import { Brick4LightMap } from "./Brick4LightMap.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
@@ -61,7 +61,7 @@ export class GPUSceneEnvironmentContext {
   }
 
   encodeFrame(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     frameIndex: number,
     timeDeltaSeconds: number,
   ): SceneEnvironmentFrameEvidence {
@@ -92,7 +92,7 @@ export class GPUSceneEnvironmentContext {
   }
 
   /** Explicit tool path; render frames use encodeFrame for idempotence. */
-  update(command: ShadeGPUCommandContext): void {
+  update(command: GPUCommandContext): void {
     const changes = this.scene.changesSince(this.lastSceneChangeRevision);
     this.lights.update(command, changes.fullResyncRequired || changes.changedLights.length > 0);
     if (this._volumetrics !== null || this.scene.volumetrics.volumes.length > 0) {

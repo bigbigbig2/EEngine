@@ -9,7 +9,7 @@ globalThis.GPUTextureUsage ??= {
   COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16
 };
 const { Renderer } = await import("../../.test-dist/render/pipeline/RendererCore.js");
-const { ShadeGPUCommandContext } = await import("../../.test-dist/framegraph/ShadeGPUCommandContext.js");
+const { GPUCommandContext } = await import("../../.test-dist/framegraph/GPUCommandContext.js");
 
 function fixture(owned, multi = true) {
   const events = [];
@@ -44,13 +44,13 @@ function fixture(owned, multi = true) {
   renderer._views = { releaseScene() {}, destroy() {} };
   renderer._environments = { release() {}, destroy() {} };
   renderer.device = { queue: { onSubmittedWorkDone: async () => { events.push("retry fence"); } } };
-  const create = ShadeGPUCommandContext.create;
-  ShadeGPUCommandContext.create = () => ({
+  const create = GPUCommandContext.create;
+  GPUCommandContext.create = () => ({
     finish() { events.push("submit"); },
     gpuDone: fence,
     abort() {}
   });
-  return { renderer, scene, events, resolve, reject, restore: () => { ShadeGPUCommandContext.create = create; } };
+  return { renderer, scene, events, resolve, reject, restore: () => { GPUCommandContext.create = create; } };
 }
 
 for (const multi of [false, true]) {

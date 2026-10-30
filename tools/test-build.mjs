@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { readFile, readdir, writeFile, rm, cp, mkdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { resolve, relative } from "node:path";
+import { dirname, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { REPO_ROOT } from "./project-navigation.mjs";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const manifestName = ".build-identity.json";
 async function hashFiles(root, files) {

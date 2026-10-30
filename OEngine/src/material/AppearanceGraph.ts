@@ -1,4 +1,4 @@
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
+import type { Texture } from "../texture/Texture.js";
 
 /** Device-independent numeric IR. No GPU objects or frame scheduling live here. */
 export type AppearanceWidth = 1 | 2 | 3 | 4;
@@ -20,7 +20,7 @@ export const APPEARANCE_FINITE_RANGE: AppearanceRange = Object.freeze({
 
 export interface AppearanceTextureBinding {
   /** Resource reference for publication; numeric/sampling state below is a snapshot. */
-  readonly texture: ShadeTexture;
+  readonly texture: Texture;
   readonly source: object;
   readonly contentVersion: string | null;
   readonly decode: AppearanceDecode;
@@ -34,7 +34,7 @@ export interface AppearanceTextureBinding {
 }
 
 export function snapshotAppearanceTexture(
-  texture: ShadeTexture,
+  texture: Texture,
   decode: AppearanceDecode,
   offset: readonly [number, number] = [0, 0],
   scale: readonly [number, number] = [1, 1],

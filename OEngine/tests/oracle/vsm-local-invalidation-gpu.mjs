@@ -1,6 +1,6 @@
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 import { FrameGraph } from "../../.test-dist/framegraph/FrameGraph.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { packGpuInstanceRecords, GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { VsmDepthBoundsPass } from "../../.test-dist/render/vsm/VsmDepthBoundsPass.js";
 import { VsmGeneration } from "../../.test-dist/render/vsm/VsmGeneration.js";
@@ -109,7 +109,7 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     };
     currentState = generations.prepare(input);
     const graph = new FrameGraph("VSM local invalidation production oracle");
-    const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     command.onFinished.addOne(() => generations.commit(currentState));
     command.onAborted.addOne(() => generations.abort());
     bounds.prepareFrame(records.length, command, currentState, source);

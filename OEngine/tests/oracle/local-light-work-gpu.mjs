@@ -5,7 +5,7 @@ import { GPUDatabase } from "../../.test-dist/gpu/GPUDatabase.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
 import { SpotLight } from "../../.test-dist/light/SpotLight.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 
 const check = (condition, message) => {
@@ -86,7 +86,7 @@ export async function runLocalLightWorkGpuOracle(device) {
       scene.add(light);
       return light;
     });
-    const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     lights.build(command);
     const pointCount = lights.pointLights.count,
       spotCount = lights.spotLights.count;

@@ -2,16 +2,16 @@
  * GPUTextureUpload：负责 GPU 资源、数据上传或 GPU 驱动渲染基础设施。
  */
 
-import { ShadeDataType } from "../texture/ShadeDataType.js";
-import type { ShadeImage } from "../texture/ShadeImage.js";
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
-import { ShadeTextureFlags } from "../texture/ShadeTextureFlags.js";
+import { DataType } from "../texture/DataType.js";
+import type { TextureImage } from "../texture/TextureImage.js";
+import type { Texture } from "../texture/Texture.js";
+import { TextureFlags } from "../texture/TextureFlags.js";
 import { textureMipLevelCount } from "./GPUTextureContext.js";
 import { id } from "./GPUTextureDescriptors.js";
 import { recordGpuExternalImageUpload, writeGpuTexture } from "./GpuQueueEvidence.js";
 
-export type ShadeGpuImage = Pick<
-  ShadeImage,
+export type GpuImage = Pick<
+  TextureImage,
   | "id"
   | "width"
   | "height"
@@ -23,11 +23,11 @@ export type ShadeGpuImage = Pick<
   | "source"
 >;
 
-export function shadeTextureDescriptor(texture: ShadeTexture): id {
-  const image = requireShadeImage(texture);
+export function shadeTextureDescriptor(texture: Texture): id {
+  const image = requireTextureImage(texture);
   let usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC;
   let mipLevelCount = 1;
-  if ((texture.flags & ShadeTextureFlags.GenerateMipMaps) !== 0) {
+  if ((texture.flags & TextureFlags.GenerateMipMaps) !== 0) {
     usage |= GPUTextureUsage.RENDER_ATTACHMENT;
     mipLevelCount = textureMipLevelCount(image.width, image.height);
   }
@@ -44,9 +44,9 @@ export function shadeTextureDescriptor(texture: ShadeTexture): id {
   });
 }
 
-export function shadeImageTextureFormat(image: ShadeGpuImage): GPUTextureFormat {
+export function shadeImageTextureFormat(image: GpuImage): GPUTextureFormat {
   if (isImageBitmapSource(image.source)) {
-    if (image.data_type === ShadeDataType.Float16) return "rgba16float";
+    if (image.data_type === DataType.Float16) return "rgba16float";
     return image.color_space === 1 ? "rgba8unorm-srgb" : "rgba8unorm";
   }
   if (!isSampler2DSource(image.source) && !(image.source instanceof ArrayBuffer)) {
@@ -67,23 +67,23 @@ export function shadeImageTextureFormat(image: ShadeGpuImage): GPUTextureFormat 
   const bits = dataTypeBytes(image.data_type) * 8;
   let suffix: string;
   if (image.color_space === 2) {
-    if (image.data_type === ShadeDataType.Uint8) suffix = "unorm";
-    else if (image.data_type === ShadeDataType.Float32) suffix = "float";
+    if (image.data_type === DataType.Uint8) suffix = "unorm";
+    else if (image.data_type === DataType.Float32) suffix = "float";
     else throw new Error(`Unsupported data type '${image.data_type}'`);
   } else if (image.color_space === 0) {
     if (
-      image.data_type === ShadeDataType.Uint8 ||
-      image.data_type === ShadeDataType.Uint16 ||
-      image.data_type === ShadeDataType.Uint32
+      image.data_type === DataType.Uint8 ||
+      image.data_type === DataType.Uint16 ||
+      image.data_type === DataType.Uint32
     ) {
       suffix = image.normalized ? "unorm" : "uint";
-    } else if (image.data_type === ShadeDataType.Float32 || image.data_type === ShadeDataType.Float16) {
+    } else if (image.data_type === DataType.Float32 || image.data_type === DataType.Float16) {
       suffix = "float";
     } else {
       throw new Error(`Unsupported data type '${image.data_type}'`);
     }
   } else if (image.color_space === 1) {
-    if (image.data_type !== ShadeDataType.Uint8) {
+    if (image.data_type !== DataType.Uint8) {
       throw new Error(`Unsupported data type '${image.data_type}'`);
     }
     suffix = "unorm-srgb";
@@ -93,7 +93,7 @@ export function shadeImageTextureFormat(image: ShadeGpuImage): GPUTextureFormat 
   return `${prefix}${bits}${suffix}` as GPUTextureFormat;
 }
 
-export function uploadShadeImage(image: ShadeGpuImage, texture: GPUTexture, queue: GPUQueue): void {
+export function uploadTextureImage(image: GpuImage, texture: GPUTexture, queue: GPUQueue): void {
   const source = image.source;
   if (source === null || source === undefined) {
     throw new Error("source is undefined or null");
@@ -108,9 +108,9 @@ export function uploadShadeImage(image: ShadeGpuImage, texture: GPUTexture, queu
     if (!(data.buffer instanceof ArrayBuffer)) {
       throw new Error("Sampler2D SharedArrayBuffer data is unsupported");
     }
-    uploadRawShadeImage(image, data.buffer, queue, texture, premultipliedAlpha);
+    uploadRawTextureImage(image, data.buffer, queue, texture, premultipliedAlpha);
   } else if (source instanceof ArrayBuffer) {
-    uploadRawShadeImage(image, source, queue, texture, premultipliedAlpha);
+    uploadRawTextureImage(image, source, queue, texture, premultipliedAlpha);
   } else if (isImageBitmapSource(source)) {
     queue.copyExternalImageToTexture({ source }, { texture, premultipliedAlpha }, size);
     recordGpuExternalImageUpload(queue,texture,size);
@@ -119,16 +119,16 @@ export function uploadShadeImage(image: ShadeGpuImage, texture: GPUTexture, queu
   }
 }
 
-export function requireShadeImage(texture: ShadeTexture): ShadeGpuImage {
-  const image = texture.image as ShadeGpuImage | undefined;
+export function requireTextureImage(texture: Texture): GpuImage {
+  const image = texture.image as GpuImage | undefined;
   if (image === undefined) {
-    throw new Error("ShadeTexture image is undefined");
+    throw new Error("Texture image is undefined");
   }
   return image;
 }
 
-function uploadRawShadeImage(
-  image: ShadeGpuImage,
+function uploadRawTextureImage(
+  image: GpuImage,
   source: ArrayBuffer,
   queue: GPUQueue,
   texture: GPUTexture,
@@ -172,20 +172,20 @@ function uploadRawShadeImage(
 
 function dataTypeBytes(dataType: string): number {
   switch (dataType) {
-    case ShadeDataType.Uint8:
-    case ShadeDataType.Int8:
+    case DataType.Uint8:
+    case DataType.Int8:
       return 1;
-    case ShadeDataType.Uint16:
-    case ShadeDataType.Int16:
-    case ShadeDataType.Float16:
+    case DataType.Uint16:
+    case DataType.Int16:
+    case DataType.Float16:
       return 2;
-    case ShadeDataType.Uint32:
-    case ShadeDataType.Int32:
-    case ShadeDataType.Float32:
+    case DataType.Uint32:
+    case DataType.Int32:
+    case DataType.Float32:
       return 4;
-    case ShadeDataType.Uint64:
-    case ShadeDataType.Int64:
-    case ShadeDataType.Float64:
+    case DataType.Uint64:
+    case DataType.Int64:
+    case DataType.Float64:
       return 8;
     default:
       throw new Error(`Unsupported data type '${dataType}'`);

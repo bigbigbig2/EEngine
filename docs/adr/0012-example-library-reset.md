@@ -2,7 +2,7 @@
 id: adr/0012-example-library-reset
 state: current
 verifies:
-  - project/workstreams/active
+  - docs/README.md
 ---
 # ADR-0012: Example Library 边界
 

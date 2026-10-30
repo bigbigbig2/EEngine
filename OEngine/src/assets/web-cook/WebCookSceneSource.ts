@@ -1,6 +1,6 @@
-import { ShadeDrawSide, ShadeTransparencyMode } from "../../material/enums.js";
-import { StandardShadeMaterial } from "../../material/StandardShadeMaterial.js";
-import { ShadeImage, ShadeTexture } from "../../texture/ShadeTexture.js";
+import { DrawSide, TransparencyMode } from "../../material/enums.js";
+import { StandardMaterial } from "../../material/StandardMaterial.js";
+import { TextureImage, Texture } from "../../texture/Texture.js";
 import { TextureFilterType } from "../../texture/TextureFilterType.js";
 import type { GeometryProductDescriptorV1 } from "../geometry-product/GeometryProductV1.js";
 import {
@@ -28,12 +28,12 @@ export type WebCookSceneSourceOptions = VirtualGeometrySceneSourceOptionsV1 & {
    *
    * A Product replacement maps the same authored images a second time while the
    * previous revision is still resident. Without sharing, both revisions hold
-   * distinct `ShadeTexture` objects for identical bytes, which doubles the
+   * distinct `Texture` objects for identical bytes, which doubles the
    * texture layers a bank must hold and can exhaust a size class outright.
    * Texture residency is reference counted, so a shared texture stays resident
    * until the last revision using it is released.
    */
-  readonly textureCache?: Map<string, Promise<ShadeTexture>>;
+  readonly textureCache?: Map<string, Promise<Texture>>;
   /** Negotiated GPU dimension limit for decoded authored images. */
   /** Optional diagnostic timing for this Product's material mapping. */
   readonly onMappingTiming?: (timing: WebCookSceneMappingTiming) => void;
@@ -78,12 +78,12 @@ export function createWebCookSceneSource(
     throw new Error("The Web Cook Product sceneAssetIndices do not identify catalog primitives");
   }
   const instanceByNode = new Map(catalog.instances.map((item) => [item.nodeIndex, item]));
-  const materials: StandardShadeMaterial[] = [];
-  const materialForIndex = new Map<number, StandardShadeMaterial>();
+  const materials: StandardMaterial[] = [];
+  const materialForIndex = new Map<number, StandardMaterial>();
   const materialFor = (index: number, value: Readonly<Record<string, unknown>>): number => {
     const key = index === 0xffffffff ? 0 : index;
     if (!materialForIndex.has(key)) {
-      const material = new StandardShadeMaterial();
+      const material = new StandardMaterial();
       const base = finiteTuple(value.baseColorFactor, 4, [1, 1, 1, 1]);
       material.diffuse_color.set(base[0]!, base[1]!, base[2]!, base[3]!);
       material.metallic_factor = finiteScalar(value.metallicFactor, 1);
@@ -92,13 +92,13 @@ export function createWebCookSceneSource(
       material.emissive_factor.set(emissive[0]!, emissive[1]!, emissive[2]!);
       material.alpha_cutoff = finiteScalar(value.alphaCutoff, 0.5);
       material.is_unlit = value.unlit === true;
-      material.draw_side = value.doubleSided === true ? ShadeDrawSide.Double : ShadeDrawSide.Front;
+      material.draw_side = value.doubleSided === true ? DrawSide.Double : DrawSide.Front;
       material.transparency_mode =
         value.alphaMode === "MASK"
-          ? ShadeTransparencyMode.AlphaTested
+          ? TransparencyMode.AlphaTested
           : value.alphaMode === "BLEND"
-            ? ShadeTransparencyMode.Transparent
-            : ShadeTransparencyMode.Opaque;
+            ? TransparencyMode.Transparent
+            : TransparencyMode.Opaque;
       materialForIndex.set(key, material);
       materials[key] = material;
     }
@@ -130,7 +130,7 @@ export function createWebCookSceneSource(
     }
   }
   for (let index = 0; index < materials.length; index++)
-    if (!materials[index]) materials[index] = new StandardShadeMaterial();
+    if (!materials[index]) materials[index] = new StandardMaterial();
   return buildVirtualGeometrySceneSourceV1(descriptor, profiles, instances, materials, options);
 }
 
@@ -150,10 +150,10 @@ export async function createWebCookSceneSourceAsync(
   if (assetCount === 0) throw new Error("The Web Cook Product asset dictionary must not be empty");
   const catalogIndices = sceneAssetIndices(catalog, assetCount, options.sceneAssetIndices);
   if (options.geometryOnly || options.singleLitMaterial) {
-    const material = new StandardShadeMaterial();
+    const material = new StandardMaterial();
     material.diffuse_color.set(0.04, 0.38, 0.3, 1);
     material.is_unlit = !options.singleLitMaterial;
-    material.draw_side = ShadeDrawSide.Double;
+    material.draw_side = DrawSide.Double;
     const { profiles, instances } = buildProfilesAndInstances(
       catalog,
       catalogIndices,
@@ -168,12 +168,12 @@ export async function createWebCookSceneSourceAsync(
     });
     return result;
   }
-  const materialByIndex = new Map<number, StandardShadeMaterial>();
-  const textureBySource = options.textureCache ?? new Map<string, Promise<ShadeTexture>>();
+  const materialByIndex = new Map<number, StandardMaterial>();
+  const textureBySource = options.textureCache ?? new Map<string, Promise<Texture>>();
   const timing = options.onMappingTiming
     ? { textureCacheHits: 0, textureCacheMisses: 0, imageReadMs: 0, imageDecodeMs: 0 }
     : undefined;
-  const textureFor = (textureIndex: number, usage: "srgb" | "linear" | "normal"): Promise<ShadeTexture> => {
+  const textureFor = (textureIndex: number, usage: "srgb" | "linear" | "normal"): Promise<Texture> => {
     const info = catalog.textures.find((value) => value.textureIndex === textureIndex);
     if (!info) throw new Error(`Web Cook material references missing texture ${textureIndex}`);
     const imageInfo = catalog.images.find((value) => value.imageIndex === info.sourceIndex);
@@ -197,11 +197,11 @@ export async function createWebCookSceneSourceAsync(
           throw signal.reason instanceof Error
             ? signal.reason
             : new DOMException("The operation was aborted", "AbortError");
-        const image = ShadeImage.fromEncodedImage(
+        const image = TextureImage.fromEncodedImage(
           payload.bytes,
           payload.mimeType ?? imageInfo.mimeType ?? "application/octet-stream",
         );
-        const texture = ShadeTexture.from(image);
+        const texture = Texture.from(image);
         texture.magFilter = filterValue(info.sampler.magFilter, false);
         texture.minFilter = filterValue(info.sampler.minFilter, false);
         texture.mipmapFilter = filterValue(info.sampler.minFilter, true);
@@ -269,7 +269,7 @@ export async function createWebCookSceneSourceAsync(
     }
     return key;
   };
-  const materials: StandardShadeMaterial[] = [];
+  const materials: StandardMaterial[] = [];
   const materialIndices: number[] = [];
   for (const catalogIndex of catalogIndices) {
     const primitive = catalog.primitives[catalogIndex]!;
@@ -278,7 +278,7 @@ export async function createWebCookSceneSourceAsync(
   }
   for (const [index, material] of materialByIndex) materials[index] = material;
   for (let index = 0; index < materials.length; index++)
-    if (!materials[index]) materials[index] = new StandardShadeMaterial();
+    if (!materials[index]) materials[index] = new StandardMaterial();
   const { profiles, instances } = buildProfilesAndInstances(catalog, catalogIndices, materialIndices);
   const result = buildVirtualGeometrySceneSourceV1(descriptor, profiles, instances, materials, options);
   if (timing) options.onMappingTiming?.(timing);
@@ -300,8 +300,8 @@ function sceneAssetIndices(
   return values;
 }
 
-function createMaterial(value: Readonly<Record<string, unknown>>): StandardShadeMaterial {
-  const material = new StandardShadeMaterial();
+function createMaterial(value: Readonly<Record<string, unknown>>): StandardMaterial {
+  const material = new StandardMaterial();
   const base = finiteTuple(value.baseColorFactor, 4, [1, 1, 1, 1]);
   material.diffuse_color.set(base[0]!, base[1]!, base[2]!, base[3]!);
   material.metallic_factor = finiteScalar(value.metallicFactor, 1);
@@ -310,13 +310,13 @@ function createMaterial(value: Readonly<Record<string, unknown>>): StandardShade
   material.emissive_factor.set(emissive[0]!, emissive[1]!, emissive[2]!);
   material.alpha_cutoff = finiteScalar(value.alphaCutoff, 0.5);
   material.is_unlit = value.unlit === true;
-  material.draw_side = value.doubleSided === true ? ShadeDrawSide.Double : ShadeDrawSide.Front;
+  material.draw_side = value.doubleSided === true ? DrawSide.Double : DrawSide.Front;
   material.transparency_mode =
     value.alphaMode === "MASK"
-      ? ShadeTransparencyMode.AlphaTested
+      ? TransparencyMode.AlphaTested
       : value.alphaMode === "BLEND"
-        ? ShadeTransparencyMode.Transparent
-        : ShadeTransparencyMode.Opaque;
+        ? TransparencyMode.Transparent
+        : TransparencyMode.Opaque;
   return material;
 }
 
@@ -360,7 +360,7 @@ function requireTextureIndex(slot: Readonly<Record<string, unknown>>, role: stri
   return value as number;
 }
 function applyUv(
-  material: StandardShadeMaterial,
+  material: StandardMaterial,
   role: "base_color" | "normal" | "orm" | "occlusion" | "emissive",
   slot: Readonly<Record<string, unknown>>,
 ): void {

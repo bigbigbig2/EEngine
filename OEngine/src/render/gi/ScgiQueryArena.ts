@@ -8,7 +8,7 @@ import type {
 import type { GeometryQueryInstanceSnapshot } from "../../gpu/GeometryQueryInstanceSnapshot.js";
 import type { GeometryQueryTransforms } from "../../gpu/GeometryQueryTransforms.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { planScgiBvh, type ScgiBvhPlan } from "./ScgiBvhLayout.js";
 import { ScgiBvhBuild } from "./ScgiBvhBuild.js";
@@ -342,7 +342,7 @@ export class ScgiQueryArena {
     }
   }
 
-  encode(command: ShadeGPUCommandContext, reusePrevious = false): void {
+  encode(command: GPUCommandContext, reusePrevious = false): void {
     if (this.destroyed) {
       throw new Error("Query arena is retired");
     }

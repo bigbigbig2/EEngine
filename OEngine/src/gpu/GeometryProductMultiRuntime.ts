@@ -11,7 +11,7 @@ import {
   type GeometryMetadataCapacities,
   type GeometryMetadataLayout,
 } from "./GeometryProductCapacity.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import {
   assertGeometryProductDescriptorV1,
   snapshotGeometryProductSourceV1,
@@ -175,7 +175,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
   #bankHeaderBytes = 0;
   #growthRequest?: { layout: MultiMetadataLayout; slots: number };
   #metadataCandidate?: {
-    command: ShadeGPUCommandContext;
+    command: GPUCommandContext;
     buffer: GPUBuffer;
     layout: MultiMetadataLayout;
     slots: number;
@@ -1178,7 +1178,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     });
   }
 
-  private prepareMetadataFrame(command: ShadeGPUCommandContext, bankBytes: number): void {
+  private prepareMetadataFrame(command: GPUCommandContext, bankBytes: number): void {
     if (this.#metadataCandidate !== undefined) {
       if (this.#metadataCandidate.command !== command) {
         throw new Error("Geometry metadata already belongs to another unsubmitted command");

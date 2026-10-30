@@ -3,7 +3,7 @@ import {
   DirectionalLight,
   Mesh,
   Scene,
-  StandardShadeMaterial
+  StandardMaterial
 } from "../../../OEngine/src/index.ts";
 import { Attribute } from "../../../OEngine/src/geometry/Attribute.ts";
 import { MeshletGeometryBase } from "../../../OEngine/src/geometry/BoxGeometry.ts";
@@ -13,8 +13,8 @@ import { niFromGeometry } from "../../../OEngine/src/geometry/niMeshlets.ts";
 
 type Triple = readonly [number, number, number];
 
-function material(name: string, color: Triple, roughness: number, metallic = 0): StandardShadeMaterial {
-  const value = new StandardShadeMaterial();
+function material(name: string, color: Triple, roughness: number, metallic = 0): StandardMaterial {
+  const value = new StandardMaterial();
   value.name = name;
   value.diffuse_color.set(...color, 1);
   value.roughness_factor = roughness;
@@ -22,7 +22,7 @@ function material(name: string, color: Triple, roughness: number, metallic = 0):
   return value;
 }
 
-function emitter(name: string, color: Triple, intensity: number): StandardShadeMaterial {
+function emitter(name: string, color: Triple, intensity: number): StandardMaterial {
   const value = material(name, color, 0.8);
   value.emissive_factor.set(color[0] * intensity, color[1] * intensity, color[2] * intensity, 1);
   return value;
@@ -72,7 +72,7 @@ export function createSssrScene() {
   const unitBox = new BoxGeometry(1, 1, 1);
   const unitSphere = sphere();
   const add = (name: string, geometry: MeshletGeometryBase, size: Triple, position: Triple,
-    surface: StandardShadeMaterial): Mesh => {
+    surface: StandardMaterial): Mesh => {
     const mesh = Mesh.from(geometry, surface);
     mesh.name = name;
     mesh.position.set(...position);
@@ -83,9 +83,9 @@ export function createSssrScene() {
     instances.push(mesh);
     return mesh;
   };
-  const box = (name: string, size: Triple, position: Triple, surface: StandardShadeMaterial) =>
+  const box = (name: string, size: Triple, position: Triple, surface: StandardMaterial) =>
     add(name, unitBox, size, position, surface);
-  const ball = (name: string, radius: number, position: Triple, surface: StandardShadeMaterial) =>
+  const ball = (name: string, radius: number, position: Triple, surface: StandardMaterial) =>
     add(name, unitSphere, [radius, radius, radius], position, surface);
 
   const charcoal = material("Charcoal architecture", [0.035, 0.045, 0.055], 0.88);

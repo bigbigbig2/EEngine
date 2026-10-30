@@ -7,7 +7,7 @@ import { StructType } from "../core/WgslStruct.js";
 import { writeWgslToBuffer } from "../core/WgslBufferIO.js";
 import { mat4Invert } from "../core/math/Mat4.js";
 import type { ParticipatingMediaVolume, SceneVolumetrics } from "../scene/Scene.js";
-import { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { GPUIndexedRecordTable } from "./GPUIndexedRecordTable.js";
 import { GPUTypedBuffer } from "./GPUTypedBuffer.js";
 
@@ -95,7 +95,7 @@ export class GPUVolumetrics {
     });
   }
 
-  update(command: ShadeGPUCommandContext, _timeDeltaSeconds = 0): boolean {
+  update(command: GPUCommandContext, _timeDeltaSeconds = 0): boolean {
     if (this.version === this.source.version) return false;
 
     const transformInverse = new Float32Array(16);

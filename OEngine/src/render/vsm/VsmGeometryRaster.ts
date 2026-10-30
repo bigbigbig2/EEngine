@@ -6,7 +6,7 @@ import type {
 } from "../../gpu/GPUDescriptorCaches.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import type { NativeSurfaceGeometry } from "../surface/SurfaceV4.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { planVsmGeometryChunks } from "../../gpu/GpuVsmGeometryAbi.js";
 import { vsmSourcePrepareWgsl, vsmTriangleStreamWgsl } from "../../shaders/vsm_geometry.js";
@@ -443,7 +443,7 @@ export class VsmGeometryRaster {
   }
 
   encode(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     camera: GPUBuffer,
     beginRaster: () => GPURenderPassEncoder,
     clear: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => void

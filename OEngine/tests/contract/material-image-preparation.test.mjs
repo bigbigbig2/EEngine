@@ -2,12 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { prepareMaterialTextureProducts } from "../../.test-dist/assets/PcMaterialTextures.js";
 import { ImageTextureSource } from "../../.test-dist/assets/ImageTextureSource.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
-import { ShadeImage } from "../../.test-dist/texture/ShadeImage.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
+import { TextureImage } from "../../.test-dist/texture/TextureImage.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 
 function material(texture) {
-  const result = new StandardShadeMaterial();
+  const result = new StandardMaterial();
   result.texture_albedo = texture;
   return result;
 }
@@ -21,7 +21,7 @@ function source() {
 
 test("material preparation shares only within a batch and closes cancelled unpublished sources", async () => {
   const original = ImageTextureSource.importWeb;
-  const texture = ShadeTexture.from(ShadeImage.fromArrayBuffer(new Uint8Array([5, 8, 9, 255]), 4, "uint8", 1, 1));
+  const texture = Texture.from(TextureImage.fromArrayBuffer(new Uint8Array([5, 8, 9, 255]), 4, "uint8", 1, 1));
   const imported = [];
   const inputs = [];
   ImageTextureSource.importWeb = async (input) => {
@@ -55,6 +55,6 @@ test("material preparation shares only within a batch and closes cancelled unpub
 });
 
 test("material raw input rejects capacity before allocating or dispatching an import", async () => {
-  const image = ShadeImage.fromArrayBuffer(new Uint8Array(4), 4, "uint8", 8192, 8192);
-  await assert.rejects(prepareMaterialTextureProducts([material(ShadeTexture.from(image))]), /bounded/);
+  const image = TextureImage.fromArrayBuffer(new Uint8Array(4), 4, "uint8", 8192, 8192);
+  await assert.rejects(prepareMaterialTextureProducts([material(Texture.from(image))]), /bounded/);
 });

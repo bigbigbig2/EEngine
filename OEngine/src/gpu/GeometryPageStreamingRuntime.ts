@@ -1,4 +1,4 @@
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { VSM_RASTER_STATUS_LIVE_BYTES } from "./GpuVsmGeometryAbi.js";
 import type { GeometryQueryCut } from "./GeometryQueryCut.js";
 import type { GeometryProductRevisionSourceV1 } from "../assets/geometry-product/GeometryProductV1.js";
@@ -393,7 +393,7 @@ export class GeometryPageStreamingRuntimeV1 {
 
   /** Encodes demand feedback into the current frame submission. */
   encodeDemandReadback(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     demandBuffer: GPUBuffer,
     frameIndex: number
   ): number | undefined {
@@ -409,7 +409,7 @@ export class GeometryPageStreamingRuntimeV1 {
   /** Bounded work needs mandatory failure feedback, independent of optional counters.
    * Copies only the finalized header in the existing submit; never controls current work. */
   encodeWorkStatusReadback(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     work: GPUBuffer,
     frameIndex: number,
     shadow = false
@@ -436,7 +436,7 @@ export class GeometryPageStreamingRuntimeV1 {
 
   /** Encodes one directional/Product shadow demand queue into a separate delayed ring. */
   encodeShadowDemandReadback(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     demandBuffer: GPUBuffer,
     frameIndex: number
   ): number | undefined {
@@ -461,7 +461,7 @@ export class GeometryPageStreamingRuntimeV1 {
    * resident only when the submission carrying their encoded copies succeeds, so
    * an aborted frame leaves them staged for the next attempt.
    */
-  preparePublication(command: ShadeGPUCommandContext, nowMs = performance.now()): number {
+  preparePublication(command: GPUCommandContext, nowMs = performance.now()): number {
     this.assertAlive();
     let directExpired = false;
     this.forEachResidency((residency) => {
@@ -553,7 +553,7 @@ export class GeometryPageStreamingRuntimeV1 {
 
   /** Delayed workload calibration; never selects this frame's GPU work on CPU. */
   encodePublicationCostReadback(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     allocation: GPUBuffer,
     rasterStatus: GPUBuffer,
     frameIndex: number,

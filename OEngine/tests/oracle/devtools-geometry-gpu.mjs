@@ -6,7 +6,7 @@ import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/B
 import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
 import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
 import { createPackedSceneSourceFromScene } from "../../.test-dist/gpu/GpuSceneAdapter.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
 import {
@@ -17,7 +17,7 @@ import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GPU_INSTANCE_ABI_VERSION, packGpuInstanceRecord } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GPU_GEOMETRY_ABI_VERSION } from "../../.test-dist/gpu/GpuGeometryAbi.js";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { HierarchicalWorkGenerator } from "../../.test-dist/render/HierarchicalWorkGenerator.js";
 import { VirtualGeometryMeshletWorkCandidate } from "../../.test-dist/render/MeshletWorkCandidate.js";
 import { gpuQueueFacts } from "../../.test-dist/gpu/GpuQueueEvidence.js";
@@ -68,7 +68,7 @@ async function rendererCase(product) {
     camera.transform.position.set(0, 0, 4);
     camera.transform.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
-    const material = new StandardShadeMaterial();
+    const material = new StandardMaterial();
     material.is_unlit = false;
     if (product) {
       multi = new GeometryProductMultiRuntimeV1(device, { slotCapacity: 1 });
@@ -487,7 +487,7 @@ async function productFaultCases(device) {
       frustumPlanes: Array.from({ length: 6 }, () => [0, 0, 0, 1])
     };
     const encode = (work, fault = null) => {
-      const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       // Repeated renderer index tests receipt identity across all these submissions.
       const frame = attachDiagnosticAttempt(command, runtime, 7);
       command.diagnostics.setGeometryProductPath(true);

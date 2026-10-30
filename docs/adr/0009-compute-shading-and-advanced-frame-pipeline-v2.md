@@ -2,7 +2,7 @@
 id: adr/0009-compute-shading-and-advanced-frame-pipeline-v2
 state: current
 verifies:
-  - project/workstreams/active
+  - docs/README.md
 ---
 # ADR-0009: Advanced Frame Pipeline
 
@@ -22,4 +22,4 @@ Lighting、GI/AO/SSR、transparency、temporal 与 post 若各自复制 receiver
 
 ## Verification
 
-以 compiled graph、resource accounting、history lifecycle、feature-off、截图/数值 seam 和统一 PERF workload 证明；当前完成状态由 `node tools/vibe.mjs status shading` 推导。
+以 compiled graph、resource accounting、history lifecycle、feature-off、截图/数值 seam 和统一 PERF workload 证明；当前实现以生产源码与实际验证记录为准。

@@ -6,8 +6,8 @@ import { Attribute } from "../../geometry/Attribute.js";
 import { Geometry } from "../../geometry/Geometry.js";
 import { MeshletAttrName } from "../../geometry/meshletPackedAttrs.js";
 import { niFromGeometry } from "../../geometry/niMeshlets.js";
-import { ShadeDrawSide } from "../../material/enums.js";
-import { StandardShadeMaterial } from "../../material/StandardShadeMaterial.js";
+import { DrawSide } from "../../material/enums.js";
+import { StandardMaterial } from "../../material/StandardMaterial.js";
 import { Mesh } from "../../scene/Mesh.js";
 import { Node3D } from "../../scene/Node3D.js";
 import type { UsdSpecsByPath } from "./UsdExtensionRegistry.js";
@@ -85,7 +85,7 @@ export function buildUsdMeshNode(
   path: string,
   name: string,
   specs: UsdSpecsByPath,
-  materials: Map<string, StandardShadeMaterial>,
+  materials: Map<string, StandardMaterial>,
   localXform: Float32Array,
 ): Node3D {
   const faceVertexCountsRaw = getAttrDefault(specs, path, "faceVertexCounts");
@@ -147,7 +147,7 @@ export function buildUsdMeshNode(
   }
 
   const binding = specs[path + ".material:binding"];
-  let material = new StandardShadeMaterial();
+  let material = new StandardMaterial();
   if (binding?.fields.targetPaths) {
     const materialPath = (binding.fields.targetPaths as string[])[0]!;
     if (materials.has(materialPath)) {
@@ -157,7 +157,7 @@ export function buildUsdMeshNode(
     }
   }
   if (getAttrDefault(specs, path, "doubleSided") === true) {
-    material.draw_side = ShadeDrawSide.Double;
+    material.draw_side = DrawSide.Double;
   }
 
   const mesh = new Mesh();

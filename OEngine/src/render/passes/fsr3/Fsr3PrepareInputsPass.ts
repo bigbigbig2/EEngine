@@ -3,7 +3,7 @@ import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../../RenderTargetViews.js";
 import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 
@@ -196,7 +196,7 @@ export class Fsr3PrepareInputsPass {
       throw new RangeError("FSR3 reconstructed depth exceeds the negotiated WebGPU storage buffer limit");
     }
     const builder = graph.add("FSR3/Prepare Inputs", input, (data, resources, context) => {
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       const reconstructed = resources.get(output.reconstructedDepth) as GPUBuffer;
       command.gpu_encoder.clearBuffer(reconstructed);
       const bind = this.bindGroups.create(this.device, {

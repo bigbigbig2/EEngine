@@ -2,7 +2,7 @@ import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { GpuBindGroupResourceCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { buildHdrDisplayLut, buildSdrDisplayLut, type SdrGradeOptions } from "./DisplayColorGrading.js";
@@ -227,7 +227,7 @@ export class SurfacePresentPass {
       debug ? "Surface/present debug color" : "Surface/present radiance",
       {},
       (_data, resources, context) => {
-        const command = context.encoder as ShadeGPUCommandContext;
+        const command = context.encoder as GPUCommandContext;
         const size = this.size;
         command.writeBuffer(size, 0, new Uint32Array([width, height, 0, 0]).buffer, 0, 16);
         const entries: GPUBindGroupEntry[] = debug

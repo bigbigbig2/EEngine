@@ -3,7 +3,7 @@ import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../../RenderTargetViews.js";
 import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 
@@ -91,7 +91,7 @@ export class Fsr3ShadingChangePass {
     const width = Math.floor(input.width / 2);
     const height = Math.floor(input.height / 2);
     const builder = graph.add("FSR3/Shading Change", input, (data, resources, context) => {
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       const bind = this.bindGroups.create(this.device, {
         layout: this.layout,
         entries: [

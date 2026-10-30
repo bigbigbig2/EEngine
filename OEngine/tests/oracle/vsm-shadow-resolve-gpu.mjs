@@ -2,7 +2,7 @@ import { createNativeSurfaceFixture } from "./native-surface-fixture.mjs";
 import { VSM_SAMPLING_WGSL } from "./fixtures/vsm-sampling-s3.mjs";
 import { VSM_SHADOW_VISIBILITY_WGSL } from "./reference/s3/vsm_shadow_visibility.mjs";
 import { VsmShadowResolvePass } from "./reference/s3/VsmShadowResolvePass.mjs";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
@@ -220,11 +220,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
               height,
             ]);
             if (state === "valid" && taps === 4) {
-              const aborted = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+              const aborted = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
               candidate.encode(aborted, frame);
               aborted.abort(new Error("Intentional unsubmitted Shadow Resolve"));
             }
-            const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+            const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
             candidate.encode(command, frame);
             const pass = command.beginComputePass();
             pass.setPipeline(reference);

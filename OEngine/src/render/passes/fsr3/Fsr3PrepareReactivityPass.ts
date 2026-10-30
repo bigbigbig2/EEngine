@@ -3,7 +3,7 @@ import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../../RenderTargetViews.js";
 import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 
@@ -297,7 +297,7 @@ export class Fsr3PrepareReactivityPass {
     },
   ): Fsr3ReactivityOutput {
     const builder = graph.add("FSR3/Prepare Reactivity", input, (data, resources, context) => {
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       const locks = resolveTextureView(resources.get(newLocks));
       const clear = beginNativeRenderPass(command.gpu_encoder, 176, {
         label: "FSR3 Clear New Locks",

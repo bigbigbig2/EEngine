@@ -9,7 +9,6 @@ const GPU_SUBMIT_OWNER_BY_LABEL = new Map<string, GpuSubmitOwnerKind>([
   ["GPUCollectionLimits/read", "debug-readback"],
   ["GPUIndexedRecordTable/read", "debug-readback"],
   ["GPUTextureContext/resize-copy", "recovery"],
-  ["MeshletGpuPool/compact", "tool"],
   ["MipmapGenerator/generate", "one-shot"],
   ["Renderer/GpuRenderWorld/residency-transaction", "tool"],
   ["Renderer/hidden-image-batch", "tool"],

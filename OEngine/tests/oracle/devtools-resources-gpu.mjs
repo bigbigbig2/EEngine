@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 import { sourceFixture, fixtureImageBatch, evaluationImageKernels } from "./texture-fixture.mjs";
 import { checkVirtualImageDemand } from "./image-texture-demand-gpu.mjs";
 import { gpuQueueFacts } from "../../.test-dist/gpu/GpuQueueEvidence.js";
@@ -35,7 +35,7 @@ export async function runDevToolsResourcesGpu(device) {
       ledger.created({ kind: "buffer", category: "upload", owner: "C/lifetime", bytes: 64 }, buffer),
       handle
     );
-    const command = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+    const command = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
     command.clearBuffer(buffer);
     command.onFinished.addOne(() => ledger.setRetired(handle, true));
     command.finish();
@@ -58,11 +58,11 @@ export async function runDevToolsResourcesGpu(device) {
     );
 
     fixture = await sourceFixture();
-    const material = new StandardShadeMaterial();
-    material.texture_orm = ShadeTexture.fromImageSource(fixture.source);
+    const material = new StandardMaterial();
+    material.texture_orm = Texture.fromImageSource(fixture.source);
     const residency = graphics.texture_residency;
     await residency.prepare();
-    const publication = ShadeGPUCommandContext.create(
+    const publication = GPUCommandContext.create(
       graphics,
       "Renderer/GpuRenderWorld/residency-transaction"
     );
@@ -113,7 +113,7 @@ export async function runDevToolsResourcesGpu(device) {
     const offId = observations.resources(ledger);
     assert.equal(offId, null);
     assert.equal(runtime.observationRecords().length, count);
-    const release = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+    const release = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
     residency.release([material], release);
     release.finish();
     await release.gpuDone;

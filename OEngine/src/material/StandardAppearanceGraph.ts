@@ -1,7 +1,7 @@
 import { AppearanceGraphBuilder, snapshotAppearanceTexture } from "./AppearanceGraph.js";
 import type { AppearanceGraph, AppearanceRef } from "./AppearanceGraph.js";
 import type { CanonicalTextureSample, MaterialTextureRole } from "./CanonicalMaterial.js";
-import type { StandardShadeMaterial } from "./StandardShadeMaterial.js";
+import type { StandardMaterial } from "./StandardMaterial.js";
 
 /**
  * Standard/glTF fields, before target basis construction and BRDF evaluation.
@@ -9,7 +9,7 @@ import type { StandardShadeMaterial } from "./StandardShadeMaterial.js";
  * are unnormalized: normal scale changes XY, while signed Z remains significant.
  */
 export function lowerStandardAppearanceGraph(
-  material: StandardShadeMaterial,
+  material: StandardMaterial,
   samples: readonly CanonicalTextureSample[],
 ): AppearanceGraph {
   const g = new AppearanceGraphBuilder();

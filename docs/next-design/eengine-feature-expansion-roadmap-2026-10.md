@@ -3,7 +3,7 @@ id: eengine-feature-expansion-roadmap-2026-10
 state: current
 verifies:
   files:
-    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - docs/README.md
     - OEngine/src/index.ts
     - OEngine/src/render/RendererConfig.ts
     - OEngine/src/render/pipeline/RendererCore.ts
@@ -33,11 +33,9 @@ verifies:
     - OEngine/src/shaders/sssr_intersect.ts
     - OEngine/src/shaders/sssr_reproject.ts
     - OEngine/src/material/CanonicalMaterial.ts
-    - OEngine/src/render/MomentOitReference.ts
     - OEngine/src/gpu/GPUVolumetrics.ts
     - OEngine/src/render/temporal/NativeTemporalSeed.ts
     - OEngine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
-    - OEngine/src/render/DynamicResolutionScaling.ts
     - OEngine/src/render/FrameCoordinator.ts
     - OEngine/src/debug/RenderDebugView.ts
     - examples/integrated/dungeon-warkarma-texture-compression/resource-budget.ts
@@ -45,9 +43,6 @@ verifies:
     - OEngine/src/render/program/FrameProgramBindings.ts
     - OEngine/src/render/HierarchicalZBuffer.ts
     - OEngine/src/shaders/hzb_reduce.ts
-    - OEngine/src/render/passes/SharedColorPyramidPass.ts
-    - OEngine/src/render/passes/ColorGradingPass.ts
-    - OEngine/src/render/passes/MotionBlurPass.ts
     - OEngine/src/render/surface/SurfacePresentPass.ts
     - OEngine/src/render/surface/DisplayColorGrading.ts
 ---
@@ -60,7 +55,7 @@ verifies:
 
 推进方式为：**粗路线记录目标和次序 → 用户启动一个模块的细设计 → 建立该模块唯一设计/执行一对文档 → 按该轮授权实施与验证 → 模块闭合后停在边界，回到粗路线选择下一模块**。粗路线建立时只完善文档/导航机制，不实现基础设施，也不预建未来模块详案、空类、固定 GPU ABI 或占位资源；用户之后启动的模块按此流程单独细设计。
 
-本文与[粗执行总计划](../next-execution/eengine-feature-expansion-execution-2026-10.md)记录总体方向和模块入口；[workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml)的 `roadmap` 始终指向这一对，`authority` 只指向当前正在设计/实施的那一对。用户启动模块细设计后才切换 authority，已有细文档入口只在粗执行表维护。它们有不同层次，不能成为两份竞争的施工指令。
+本文与[粗执行总计划](../next-execution/eengine-feature-expansion-execution-2026-10.md)记录总体方向和模块入口；[文档导航](../README.md)的 `roadmap` 始终指向这一对，`authority` 只指向当前正在设计/实施的那一对。用户启动模块细设计后才切换 authority，已有细文档入口只在粗执行表维护。它们有不同层次，不能成为两份竞争的施工指令。
 
 全局不变量沿用 [V4 母稿](eengine-v4-native-shading-2026-10.md)，生产事实以源码和直接消费者为准。已落地 Native/VG/Lighting/Texture/Temporal 底座保留；旧计划继续为 history，V5 等正式性能资格保持未完成，不成为新效果统一启动前置。
 
@@ -105,7 +100,7 @@ verifies:
 
 默认顺序为 **已落地AO/SSSR/Streaming VT与几何驻留基础 → Surface Cache GI → Local Specular Cache → Local Shadows → Transparency/Refraction → Media → 重建/显示/后处理 → 集中组合与性能优化**。旧F3/F4等编号仅用于追溯，不决定当前顺序。
 
-当前选中模块只由workstream.authority/currentSlice导航；用户2026-10-30优先启动[SSSR重构设计](eengine-sssr-reconstruction-2026-10.md)与[执行计划](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)，本轮不自动编码。Geometry Residency原结果和限制保留；SCGI、AO等已实现结果及未完成事项仍读各自执行记录，不据粗路线自动恢复。SCGI提供自己的hit处world shadow query，不要求先建主表面local shadow maps；两者是不同consumer。4GB为可选低内存profile与实测对象，不承诺任意大场景。
+当前模块入口见[文档导航](../README.md)；用户2026-10-30优先启动[SSSR重构设计](eengine-sssr-reconstruction-2026-10.md)与[执行计划](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)，本轮不自动编码。Geometry Residency原结果和限制保留；SCGI、AO等已实现结果及未完成事项仍读各自执行记录，不据粗路线自动恢复。SCGI提供自己的hit处world shadow query，不要求先建主表面local shadow maps；两者是不同consumer。4GB为可选低内存profile与实测对象，不承诺任意大场景。
 
 ### 4.1 AO：完善已有 scalar 功能
 
@@ -145,7 +140,7 @@ Screen Radiance Gather属于本模块完整近场增强，采用同源world预�
 
 ### 4.8 透明与介质
 
-Transparency 先明确 BLEND、排序/混合、Depth、opaque/sky/reflection 输入与 motion/reactive，再扩展透射/折射、吸收和水面。MomentOitReference 不代表选定 OIT，也不因文件存在而恢复旧 owner。
+Transparency 先明确 BLEND、排序/混合、Depth、opaque/sky/reflection 输入与 motion/reactive，再扩展透射/折射、吸收和水面。未接入的旧 Moment OIT reference 已删除；未来 OIT 另按实际需求选型。
 
 Media 明确局部密度/参与介质、灯光/阴影、积分/透射、history 和 HDR 合成；与已存在 Sky/Aerial 的散射/消光不重复。具体前后顺序服从物理积分与所采样辐射版本，不照抄概念 topology。透明与介质分别拥有各自细设计/执行，不能一次跨模块全部启动。
 
@@ -187,10 +182,10 @@ flowchart LR
 | 粗执行总计划 | 模块级状态与已存在的细设计/执行入口、延期责任；不复制细执行单元表或测试结果 |
 | 模块设计 | 真实源码/消费者、场景与质量范围、成熟来源、方案比较与决定、产品/owner/生命周期、必要成本和旧依赖退休边界 |
 | 模块执行 | 设计对应的完整 architecture units、必要验证、原失败与分类、实际结果/限制和停止点；唯一细单元状态 |
-| workstream | `roadmap` 导航粗记录，`authority` 导航当前一对，`currentSlice` 导航当前大模块；不复制模块内状态 |
+| 文档导航 | 直接链接总体路线与当前模块设计/执行，不维护 YAML 路由或复制单元状态 |
 | domains / contracts / porting | 分别记已经实现的事实、实际稳定的合同、真实研究/采用；本轮不把未来目标写成实现 |
 
-用户以后提出“细设计 SSR”时，先重新读代码和来源，只创建/完善 SSR 的一对文档，设计文回链本文的该模块，粗执行表只加实际文件链接，workstream 切换该模块 authority。文件名/版本沿既有 next-design/next-execution 规则选择，不预建所有模块空文件。此时规划好的 shared data 仍属于 SSR 的真实 consumer 闭包，不另立并行 Foundation authority。
+用户以后提出“细设计 SSR”时，先重新读代码和来源，只创建/完善 SSR 的一对文档，设计文回链本文的该模块，粗执行表只加实际文件链接，文档导航链接该模块设计/执行。文件名/版本沿既有 next-design/next-execution 规则选择，不预建所有模块空文件。此时规划好的 shared data 仍属于 SSR 的真实 consumer 闭包，不另立并行 Foundation authority。
 
 仅授权设计不自动编码；已有执行授权则按既定范围连续完成，不额外重复索要许可。细设计形成后按其设计/执行闭合 producer→产品→全部直接 consumers、绑定/reset/capacity、提交/中止/重试与退休。若实际源码推翻原假设，先更新同一对文档的决定/受影响单元，不暗开第二条计划或重复 progress/status。
 

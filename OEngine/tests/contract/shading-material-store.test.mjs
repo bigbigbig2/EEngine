@@ -16,16 +16,16 @@ const [
     unpackGpuShadingMaterialHeader,
     unpackGpuShadingTextureRoute,
   },
-  { StandardShadeMaterial },
-  { ShadeTexture },
-  { ShadeImage },
+  { StandardMaterial },
+  { Texture },
+  { TextureImage },
   { Sampler2D },
 ] = await Promise.all([
   import("../../.test-dist/gpu/GpuMaterialStore.js"),
   import("../../.test-dist/gpu/GpuShadingMaterialAbi.js"),
-  import("../../.test-dist/material/StandardShadeMaterial.js"),
-  import("../../.test-dist/texture/ShadeTexture.js"),
-  import("../../.test-dist/texture/ShadeImage.js"),
+  import("../../.test-dist/material/StandardMaterial.js"),
+  import("../../.test-dist/texture/Texture.js"),
+  import("../../.test-dist/texture/TextureImage.js"),
   import("../../.test-dist/texture/Sampler2D.js"),
 ]);
 
@@ -33,10 +33,10 @@ test("material publication certifies only resident one-texel unlit base textures
   const device = createDevice();
   const store = new GpuMaterialStore(device);
   const material = (width, pixels) => {
-    const result = new StandardShadeMaterial();
+    const result = new StandardMaterial();
     result.is_unlit = true;
-    result.texture_albedo = ShadeTexture.from(
-      ShadeImage.fromSampler2D(new Sampler2D(new Uint8Array(pixels), 4, width, 1)),
+    result.texture_albedo = Texture.from(
+      TextureImage.fromSampler2D(new Sampler2D(new Uint8Array(pixels), 4, width, 1)),
     );
     return result;
   };
@@ -70,7 +70,7 @@ test("material publication certifies only resident one-texel unlit base textures
 test("material store publishes geometry-dependent association records in one generation", async () => {
   const device = createDevice();
   const store = new GpuMaterialStore(device);
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   material.name = "association-unlit";
   material.is_unlit = true;
   const associations = [
@@ -150,7 +150,7 @@ test("material store publishes geometry-dependent association records in one gen
 test("material association preflight rejects invalid identity without reserving slots", () => {
   const device = createDevice();
   const store = new GpuMaterialStore(device);
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   material.is_unlit = true;
   const command = new FakeMaterialCommand(device);
   assert.throws(
@@ -170,7 +170,7 @@ test("material association preflight rejects invalid identity without reserving 
 test("field versions commit once per material association and abort never advances changed fields", () => {
   const device = createDevice(),
     store = new GpuMaterialStore(device),
-    material = new StandardShadeMaterial();
+    material = new StandardMaterial();
   const associations = [
     { material, programId: 3, textureBindingSetId: 0 },
     { material, programId: 3, textureBindingSetId: 0 },

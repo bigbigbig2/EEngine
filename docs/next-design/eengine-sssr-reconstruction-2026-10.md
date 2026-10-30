@@ -3,7 +3,7 @@ id: eengine-sssr-reconstruction-2026-10
 state: current
 verifies:
   files:
-    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - docs/README.md
     - OEngine/src/render/reflections
     - OEngine/src/render/assets/sssr
     - OEngine/src/shaders/sssr_common.ts

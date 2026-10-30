@@ -1,6 +1,6 @@
 import type { AppearanceAssetPackage, AppearanceAssetField } from "../assets/AppearanceAssetPackage.js";
 import { RuntimeAssetResidencyState } from "../assets/RuntimeAssetResidency.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 
 export interface AppearanceAssetDestination {
   readonly texture: GPUTexture;
@@ -33,7 +33,7 @@ export function stageAppearanceAssetUpload(
   device: GPUDevice,
   asset: AppearanceAssetPackage,
   destinations: ReadonlyMap<string, AppearanceAssetDestination>,
-  command: ShadeGPUCommandContext,
+  command: GPUCommandContext,
   budget: AppearanceAssetUploadBudget,
 ): StagedAppearanceAssetUpload {
   if (command.closed || command.device !== device)

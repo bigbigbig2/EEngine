@@ -1,6 +1,6 @@
 import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 import type { GeometryQueryInstanceSnapshot } from "./GeometryQueryInstanceSnapshot.js";
 import { geometryQueryTransformsWgsl } from "../shaders/geometry_query_instances.js";
@@ -101,7 +101,7 @@ export class GeometryQueryTransforms {
     return this.records.size + this.bounds.size;
   }
 
-  encode(command: ShadeGPUCommandContext): void {
+  encode(command: GPUCommandContext): void {
     if (this.destroyed || command.closed || command.device !== this.device) {
       throw new Error("Shared query transforms require their live scene command");
     }

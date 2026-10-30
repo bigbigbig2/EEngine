@@ -8,7 +8,7 @@ import { GPUBufferAllocator, GPUNativeBufferAllocator } from "./GPUBufferAllocat
 import { GPUTextureAllocator } from "./GPUTextureAllocator.js";
 import { GPUStagingBufferAllocator } from "./GPUStagingBufferAllocator.js";
 import { GPUCollectionLimits } from "./GPUCollectionLimits.js";
-import { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import {
   BindGroupCache,
   ComputePipelineCache,
@@ -332,7 +332,7 @@ export class GraphicsContext {
     // exported static asset catalog is not a dependency of this device owner.
   }
 
-  encodeFrameMaintenance(command: ShadeGPUCommandContext, sampleCollectionLimits = false): void {
+  encodeFrameMaintenance(command: GPUCommandContext, sampleCollectionLimits = false): void {
     this.textures.update(command);
     this.bind_groups.update();
     this.increment_time();
@@ -349,7 +349,7 @@ export class GraphicsContext {
 
   /** Explicit one-shot maintenance for tools that do not own a render frame. */
   update(): void {
-    const command = ShadeGPUCommandContext.create(this, "GraphicsContext/one-shot-maintenance");
+    const command = GPUCommandContext.create(this, "GraphicsContext/one-shot-maintenance");
     this.encodeFrameMaintenance(command, false);
     command.finish();
   }

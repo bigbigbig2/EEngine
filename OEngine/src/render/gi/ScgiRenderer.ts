@@ -2,7 +2,7 @@ import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import type { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
 import type { PhysicalEnvironmentRuntime } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { PackedVisibilityJob } from "../passes/PackedVisibilityPass.js";
@@ -97,7 +97,7 @@ export class ScgiRenderer {
   }
 
   async prepare(input: {
-    command: ShadeGPUCommandContext;
+    command: GPUCommandContext;
     settings: SurfaceCacheGiSettings;
     world: GpuRenderWorldRuntime;
     products: readonly VirtualGeometryResidency[];
@@ -368,7 +368,7 @@ export class ScgiRenderer {
 
   private async frame(
     input: {
-      command: ShadeGPUCommandContext;
+      command: GPUCommandContext;
       settings: SurfaceCacheGiSettings;
       view: GPUViewContext;
       previousValid: boolean;

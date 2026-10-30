@@ -29,6 +29,18 @@ test("public entry is Product-first and has no V2 production symbols", async () 
     "AssetHandle",
     "PackedSceneSource",
     "SceneGeometryAssetBinding",
+    "OrbitalCameraController",
+    "create_frame_loop",
+    "deserialize_scene",
+    "load_scene_from_url",
+    "ShadeMaterial",
+    "StandardShadeMaterial",
+    "ShadeTexture",
+    "ShadeGPUCommandContext",
+    "GPUCommandContext",
+    "STATIC_GRAPHICS_ENGINE_ASSETS",
+    "GeometryPageSchedulerV1",
+    "GeometryProductMultiRuntimeV1",
   ]) {
     assert.equal(symbol in entry, false, `${symbol} must not be a public production export`);
   }
@@ -37,6 +49,12 @@ test("public entry is Product-first and has no V2 production symbols", async () 
     "load_gltf_web_product",
     "cookSceneGeometryProductV1",
     "createDefaultWebGeometryCookerModule",
+    "Material",
+    "StandardMaterial",
+    "Texture",
+    "TextureImage",
+    "AnimationClip",
+    "AnimationChannel",
   ]) {
     assert.equal(symbol in entry, true, `${symbol} must remain a Product entry`);
   }

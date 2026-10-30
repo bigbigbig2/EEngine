@@ -2,7 +2,7 @@ import type { ImageTextureSource } from "../assets/ImageTextureSource.js";
 import type { ImageTextureLease } from "../assets/codec/ImageTexturePreparation.js";
 import type { ImagePagePlan, ImageTailPlan } from "../assets/ImageTexturePages.js";
 import { imageGpuFormat, type ImageTextureTranscoder, type ImageRecordCommand } from "./ImageTextureTranscoder.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 import {
   MeshletRangeAllocator,
@@ -122,13 +122,13 @@ export class VirtualTextureResidency {
   private limited = false;
   private failure: string | null = null;
   private feedbackBuffer: GPUBuffer;
-  private encoded: ShadeGPUCommandContext | null = null;
+  private encoded: GPUCommandContext | null = null;
   private readonly accounting: ResourceHandle[] = [];
   private lastDemand = { wanted: 0, used: 0, missing: 0, targetMip: [-1, -1], actualMip: [-1, -1] };
   private receiptBytes = 0;
   private pumpDirty = true;
   private queryFeedback: VirtualTextureFeedback<readonly (Page | undefined)[]> | null = null;
-  private queryFeedbackCommand: ShadeGPUCommandContext | null = null;
+  private queryFeedbackCommand: GPUCommandContext | null = null;
   private queryFeedbackBuffer: GPUBuffer | null = null;
   private queryObservedFrame = -1;
   private queryUsers = 0;
@@ -139,7 +139,7 @@ export class VirtualTextureResidency {
   private readonly queryGrants = new Set<Page>();
   private readonly lastQueryGrant = new Map<Page, number>();
   private readonly diagnosticDeviceEpoch: number;
-  private mappingCandidate: { command: ShadeGPUCommandContext; generation: number } | null = null;
+  private mappingCandidate: { command: GPUCommandContext; generation: number } | null = null;
 
   constructor(
     private readonly graphics: GraphicsContext,
@@ -210,7 +210,7 @@ export class VirtualTextureResidency {
    * the allocator provides contiguous mip domains without truncating IDs. */
   stage(
     source: ImageTextureSource,
-    command: ShadeGPUCommandContext
+    command: GPUCommandContext
   ): ReadonlyMap<number, VirtualTextureRoute> {
     const known = this.sources.get(source);
     if (known) {
@@ -387,7 +387,7 @@ export class VirtualTextureResidency {
 
   async bootstrap(
     source: ImageTextureSource,
-    publication: ShadeGPUCommandContext,
+    publication: GPUCommandContext,
     batch: (record: (command: ImageRecordCommand) => void) => Promise<void>,
     signal?: AbortSignal
   ): Promise<void> {
@@ -435,7 +435,7 @@ export class VirtualTextureResidency {
 
   /** Called before graph execution. The graph imports these exact objects and
    * encodes upload -> Surface -> feedback on its normal command transaction. */
-  prepareFrame(command: ShadeGPUCommandContext, frame: number, key: string): void {
+  prepareFrame(command: GPUCommandContext, frame: number, key: string): void {
     if (this.failure) throw new Error(this.failure);
     if (this.encoded || this.stopped) throw new Error("VT has an unfinished frame");
     if (key !== this.viewKey) {
@@ -514,7 +514,7 @@ export class VirtualTextureResidency {
     return this.queryFeedback.gpuBuffers;
   }
 
-  beginQueryFeedback(command: ShadeGPUCommandContext): GPUBuffer {
+  beginQueryFeedback(command: GPUCommandContext): GPUBuffer {
     if (this.stopped || this.encoded !== command || this.queryFeedback === null) {
       throw new Error("Query VT feedback requires the prepared ordinary VT frame and ready query channel");
     }
@@ -544,7 +544,7 @@ export class VirtualTextureResidency {
   /** Conservative batch-wide invalidation token. A finer mip/mapping change
    * changes this generation even if material constants remain unchanged.
    * Candidate generation is readable in its upload command; abort rolls back. */
-  mappingGeneration(command?: ShadeGPUCommandContext): number {
+  mappingGeneration(command?: GPUCommandContext): number {
     return this.mappingCandidate !== null && this.mappingCandidate.command === command
       ? this.mappingCandidate.generation
       : this.residencyRevision;
@@ -553,7 +553,7 @@ export class VirtualTextureResidency {
     return [this.table, ...[...this.pools.values()].map((pool) => pool.texture)];
   }
 
-  encodeUploads(command: ShadeGPUCommandContext): void {
+  encodeUploads(command: GPUCommandContext): void {
     if (this.encoded !== command) throw new Error("VT upload belongs to another frame");
     if (this.readyPages.size === 0) {
       return;
@@ -660,7 +660,7 @@ export class VirtualTextureResidency {
       this.pump();
     });
   }
-  finishFeedback(command: ShadeGPUCommandContext): void {
+  finishFeedback(command: GPUCommandContext): void {
     this.feedback.end(command);
     if (this.queryFeedbackCommand === command) {
       this.queryFeedback!.end(command);
@@ -1096,7 +1096,7 @@ export class VirtualTextureResidency {
       throw new RangeError("VT physical generation exhausted; rebuild after epoch retirement");
     return (pool.generations[slot] = value + 1);
   }
-  private staging(command: ShadeGPUCommandContext, size: number): GPUBuffer {
+  private staging(command: GPUCommandContext, size: number): GPUBuffer {
     if (this.stagingBytes + size > 16 * 1024 ** 2 || size > 256 * 1024) {
       throw new RangeError("VT upload staging exceeds its live/single-copy budget");
     }
@@ -1134,7 +1134,7 @@ export class VirtualTextureResidency {
     });
     return buffer;
   }
-  private copyMapping(page: number, slot: number, generation: number, command: ShadeGPUCommandContext): void {
+  private copyMapping(page: number, slot: number, generation: number, command: GPUCommandContext): void {
     const buffer = this.staging(command, 256);
     new Uint32Array(buffer.getMappedRange()).set([slot, generation]);
     buffer.unmap();
@@ -1144,7 +1144,7 @@ export class VirtualTextureResidency {
       [1, 1, 1]
     );
   }
-  private invalidateRange(first: number, count: number, command: ShadeGPUCommandContext): void {
+  private invalidateRange(first: number, count: number, command: GPUCommandContext): void {
     let page = first;
     const end = first + count;
     // Full rows batch up to 256KiB. Reused IDs cannot observe an old slot;

@@ -1,6 +1,6 @@
 import { DEFAULT_INSTANCE_SHADOW_FLAGS } from "../../core/InstanceShadowSemantics.js";
 import type { VirtualGeometryGeometryProfile, VirtualGeometrySceneSource } from "../../gpu/GpuRenderWorld.js";
-import { StandardShadeMaterial } from "../../material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../material/StandardMaterial.js";
 import type { GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
 import { checkedGeometryWorkCount, geometryProductSceneWorkload } from "./GeometryProductWorkload.js";
 
@@ -40,7 +40,7 @@ export interface VirtualGeometrySceneInstanceV1 {
 
 export interface VirtualGeometrySceneSourceResultV1 {
   readonly source: VirtualGeometrySceneSource;
-  readonly materials: readonly StandardShadeMaterial[];
+  readonly materials: readonly StandardMaterial[];
 }
 
 export interface VirtualGeometryProductScenePartV1 {
@@ -61,7 +61,7 @@ export function buildVirtualGeometrySceneSourceV1(
   descriptor: GeometryProductDescriptorV1,
   profiles: readonly VirtualGeometryGeometryProfile[],
   instances: readonly VirtualGeometrySceneInstanceV1[],
-  materials: readonly StandardShadeMaterial[],
+  materials: readonly StandardMaterial[],
   options: VirtualGeometrySceneSourceOptionsV1 = {},
 ): VirtualGeometrySceneSourceResultV1 {
   const assetRecords = descriptor.assetRecords;
@@ -265,7 +265,7 @@ export function mergeVirtualGeometryProductSceneSourcesV1(
 ): VirtualGeometrySceneSource {
   if (parts.length === 0) throw new RangeError("Multi-Product scene requires at least one admitted shard");
   const materialCount = Math.max(...parts.map((part) => part.source.materials.length));
-  const mutableMaterials: StandardShadeMaterial[] = new Array(materialCount);
+  const mutableMaterials: StandardMaterial[] = new Array(materialCount);
   for (const part of parts) {
     for (const materialIndex of new Set(part.source.materialIndices)) {
       const material = part.source.materials[materialIndex];
@@ -277,7 +277,7 @@ export function mergeVirtualGeometryProductSceneSourcesV1(
     }
   }
   for (let index = 0; index < mutableMaterials.length; index++)
-    mutableMaterials[index] ??= new StandardShadeMaterial();
+    mutableMaterials[index] ??= new StandardMaterial();
   const materials = Object.freeze(mutableMaterials);
   const geometryProfiles: VirtualGeometryGeometryProfile[] = [];
   const meshes = parts.flatMap((part) => part.source.meshes ?? []);

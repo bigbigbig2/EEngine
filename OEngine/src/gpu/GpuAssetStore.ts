@@ -13,7 +13,7 @@ import {
   type GeometryAssetPackage,
   type GeometryBvh8Node
 } from "../assets/GeometryAssetPackage.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { prepareGeometryResidentAttributes } from "./GeometryResidentAttributes.js";
 import { GPU_FRAME_ATTRIBUTE_STRIDE } from "./GpuFrameGeometryAttributesAbi.js";
 import {
@@ -61,7 +61,7 @@ type AssetCommandSignal = {
   addOne(listener: (...args: any[]) => void): void;
 };
 
-/** Structural subset implemented by ShadeGPUCommandContext and browser test commands. */
+/** Structural subset implemented by GPUCommandContext and browser test commands. */
 export interface GpuAssetCommand {
   readonly device: GPUDevice;
   readonly onFinished: AssetCommandSignal;
@@ -367,7 +367,7 @@ export class GpuAssetStore {
     this.peakAllocatedBytes = this.currentAllocatedBytes();
   }
 
-  resident(asset: GeometryAssetPackage, command: ShadeGPUCommandContext | GpuAssetCommand): AssetHandle {
+  resident(asset: GeometryAssetPackage, command: GPUCommandContext | GpuAssetCommand): AssetHandle {
     return this.residentMany([asset], command)[0]!;
   }
 
@@ -378,7 +378,7 @@ export class GpuAssetStore {
    */
   residentMany(
     assets: readonly GeometryAssetPackage[],
-    command: ShadeGPUCommandContext | GpuAssetCommand
+    command: GPUCommandContext | GpuAssetCommand
   ): readonly AssetHandle[] {
     if (assets.length === 0) return Object.freeze([]);
     this.assertMutation(command, "resident");
@@ -510,12 +510,12 @@ export class GpuAssetStore {
     }
   }
 
-  release(handle: AssetHandle, command: ShadeGPUCommandContext | GpuAssetCommand): void {
+  release(handle: AssetHandle, command: GPUCommandContext | GpuAssetCommand): void {
     this.releaseMany([handle], command);
   }
 
   /** Invalidates an entire scene geometry dictionary in one command transaction. */
-  releaseMany(handles: readonly AssetHandle[], command: ShadeGPUCommandContext | GpuAssetCommand): void {
+  releaseMany(handles: readonly AssetHandle[], command: GPUCommandContext | GpuAssetCommand): void {
     if (handles.length === 0) return;
     this.assertMutation(command, "release");
     let sparseShadingReplacement: SparseShadingHeapReplacement | null = null;
@@ -1083,7 +1083,7 @@ export class GpuAssetStore {
   }
 
   private replaceSparseShadingHeaps(
-    command: ShadeGPUCommandContext | GpuAssetCommand,
+    command: GPUCommandContext | GpuAssetCommand,
     releasingSlots: ReadonlySet<number> = new Set()
   ): SparseShadingHeapReplacement {
     const previous = this.sparseShadingHeaps;
@@ -1234,7 +1234,7 @@ export class GpuAssetStore {
   private growBuffer(
     owner: ResidentBuffer,
     required: number,
-    command: ShadeGPUCommandContext | GpuAssetCommand
+    command: GPUCommandContext | GpuAssetCommand
   ): BufferReplacement {
     const previous = owner.buffer;
     const limit = Math.min(
@@ -1258,7 +1258,7 @@ export class GpuAssetStore {
 
   private uploadSegment(
     segment: UploadSegment,
-    command: ShadeGPUCommandContext | GpuAssetCommand,
+    command: GPUCommandContext | GpuAssetCommand,
     transactional: boolean
   ): void {
     const { target, destinationByteOffset, bytes } = segment;
@@ -1376,7 +1376,7 @@ export class GpuAssetStore {
   }
 
   private assertMutation(
-    command: ShadeGPUCommandContext | GpuAssetCommand,
+    command: GPUCommandContext | GpuAssetCommand,
     kind: "resident" | "release"
   ): void {
     this.assertAlive();

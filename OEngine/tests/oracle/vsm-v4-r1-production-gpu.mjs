@@ -2,12 +2,12 @@ import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { cookSceneGeometryProductV1 } from "../../.test-dist/assets/geometry-product/SceneGeometryCanonicalizerV1.js";
 import { createDefaultWebGeometryCookerModule } from "../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 
 const check = (condition, message) => {
   if (!condition) throw new Error(message);
@@ -23,8 +23,8 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
   const errors = [],
     retained = [],
     boundsPasses = [];
-  const beginComputePass = ShadeGPUCommandContext.prototype.beginComputePass;
-  ShadeGPUCommandContext.prototype.beginComputePass = function (descriptor) {
+  const beginComputePass = GPUCommandContext.prototype.beginComputePass;
+  GPUCommandContext.prototype.beginComputePass = function (descriptor) {
     if (
       descriptor?.label === "VSM/complete caster bounds" ||
       descriptor?.label === "VSM/publish stable depth"
@@ -35,7 +35,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
   device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
   const scene = new Scene(),
     geometry = new BoxGeometry(1, 1, 1),
-    material = new StandardShadeMaterial();
+    material = new StandardMaterial();
   material.metalness = 0;
   const caster = Mesh.from(geometry, material);
   const ground = Mesh.from(geometry, material, [12, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 12, 0, 0, -0.8, 0, 1]);
@@ -475,6 +475,6 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
     renderer.destroy();
     for (const resource of retained) resource.destroy();
     device.destroy();
-    ShadeGPUCommandContext.prototype.beginComputePass = beginComputePass;
+    GPUCommandContext.prototype.beginComputePass = beginComputePass;
   }
 }

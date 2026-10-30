@@ -6,7 +6,7 @@ import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/B
 import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
 import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
 import { createPackedSceneSourceFromScene } from "../../.test-dist/gpu/GpuSceneAdapter.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { DEFAULT_RENDERER_DEVTOOLS_BUDGET } from "../../.test-dist/devtools/RendererInstrumentation.js";
 import { mountDevTools } from "../../.test-dist/devtools-ui/index.js";
@@ -38,7 +38,7 @@ export async function runDevToolsUiGpu() {
     const scene = new Scene(),
       camera = new PerspectiveCamera(),
       geometry = new BoxGeometry(1, 1, 1);
-    scene.add(Mesh.from(geometry, new StandardShadeMaterial()));
+    scene.add(Mesh.from(geometry, new StandardMaterial()));
     camera.aspect = 32 / 24;
     camera.transform.position.set(0, 0, 4);
     camera.transform.lookAt({ x: 0, y: 0, z: 0 });

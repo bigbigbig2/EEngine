@@ -5,7 +5,15 @@ import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js"
 
 function harness() {
   const handlers = new Map();
-  const document = { addEventListener() {}, removeEventListener() {} };
+  const documentHandlers = new Map();
+  const document = {
+    addEventListener(type, listener) {
+      documentHandlers.set(type, listener);
+    },
+    removeEventListener(type) {
+      documentHandlers.delete(type);
+    }
+  };
   let sizeReads = 0;
   const element = {
     ownerDocument: document,
@@ -38,7 +46,7 @@ function harness() {
       preventDefault() {},
       ...data
     });
-  return { camera, controls, emit, handlers, sizeReads: () => sizeReads };
+  return { camera, controls, emit, handlers, documentHandlers, sizeReads: () => sizeReads };
 }
 
 test("pointer rotation, right pan and wheel accumulate until the interaction tick", () => {
@@ -56,13 +64,13 @@ test("pointer rotation, right pan and wheel accumulate until the interaction tic
   controls.update(1 / 60);
   assert.ok(controls.target.length() > 0);
   emit("pointerup", {});
-  const distance = controls.distance;
+  const distance = controls.getDistance();
   emit("wheel", { deltaY: -100 });
   controls.update(1 / 60);
-  assert.ok(controls.distance < distance);
+  assert.ok(controls.getDistance() < distance);
   emit("wheel", { deltaY: 100 });
   controls.update(1 / 60);
-  assert.ok(Math.abs(controls.distance - distance) < 1e-10);
+  assert.ok(Math.abs(controls.getDistance() - distance) < 1e-10);
   assert.equal(sizeReads(), 1, "moves and pan do not read element geometry");
   controls.dispose();
 });
@@ -78,7 +86,7 @@ test("rotate/pan/dolly damping consumes equal impulses over equal real time at 3
     for (let tick = 0; tick < hz; tick++) controls.update(1 / hz);
     results.push({
       theta: controls.getAzimuthalAngle(),
-      radius: controls.distance,
+      radius: controls.getDistance(),
       position: [...camera.transform.position],
       target: [...controls.target]
     });
@@ -108,7 +116,7 @@ test("60 Hz rotation preserves dampingFactor; zero time, reset and external came
   camera.transform.position.set(4, 2, 8);
   camera.transform.lookAt(controls.target);
   controls.reset();
-  assert.ok(Math.abs(controls.distance - Math.sqrt(84)) < 1e-10);
+  assert.ok(Math.abs(controls.getDistance() - Math.sqrt(84)) < 1e-10);
   camera.transform.position.set(3, 2, 7);
   controls.update(1 / 60);
   assert.ok(camera.transform.position.distanceTo({ x: 3, y: 2, z: 7 }) < 1e-10);
@@ -125,7 +133,21 @@ test("two-finger pan and pinch preserve both pointer references without layout r
   emit("pointermove", { pointerType: "touch", pointerId: 2, clientX: 220, clientY: 120 });
   controls.update();
   assert.ok(controls.target.length() > 0);
-  assert.ok(controls.distance < 10);
+  assert.ok(controls.getDistance() < 10);
   controls.dispose();
   assert.equal(handlers.size, 0);
+});
+
+test("keyboard opt-out preserves pointer input and disposal releases both input lifetimes", () => {
+  const { controls, handlers, documentHandlers } = harness();
+  assert.equal(documentHandlers.has("keydown"), true);
+  const pointerListeners = handlers.size;
+  controls.stopListenToKeyEvents();
+  assert.equal(documentHandlers.size, 0);
+  assert.equal(handlers.size, pointerListeners);
+  controls.stopListenToKeyEvents();
+  controls.dispose();
+  controls.dispose();
+  assert.equal(handlers.size, 0);
+  assert.equal(documentHandlers.size, 0);
 });

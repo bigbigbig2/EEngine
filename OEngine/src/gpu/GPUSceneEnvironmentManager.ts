@@ -1,6 +1,6 @@
 import type { Scene } from "../scene/Scene.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import {
   GPUSceneEnvironmentContext,
   type GPUSceneEnvironmentEvidence,
@@ -31,7 +31,7 @@ export class GPUSceneEnvironmentManager {
   }
 
   /** Transactional scene retirement; abort preserves the published owner. */
-  release(scene: Scene, command: ShadeGPUCommandContext): boolean {
+  release(scene: Scene, command: GPUCommandContext): boolean {
     const context = this.contexts.get(scene);
     if (context === undefined) return false;
     command.onFinished.addOne(() => {

@@ -9,7 +9,7 @@ import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
 import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import {
   AppearanceGraphBuilder,
   snapshotAppearanceTexture
@@ -209,7 +209,7 @@ export async function runCase({
   const geometry = new BoxGeometry(1, 1, 1);
   const cooked = await cookGeometryAssetPackage(buildBoxSourceGeometry(1, 1, 1), createGeometryCookRecipe());
   const materials = Array.from({ length: 64 }, (_, index) => {
-    const m = new StandardShadeMaterial();
+    const m = new StandardMaterial();
     m.diffuse_color.set(0.35 + index / 512, 0.2, 0.1, 1);
     m.roughness_factor = 0.8;
     m.metallic_factor = 0.2;

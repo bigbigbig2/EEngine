@@ -1,6 +1,6 @@
 import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import type { GeometryProductDescriptorV1 } from "../assets/geometry-product/GeometryProductV1.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "./GpuInstanceAbi.js";
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 import { GpuGeometryDemandReadbackRingV1 } from "./GeometryDemandReadbackRing.js";
@@ -285,7 +285,7 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
     return this.failure;
   }
 
-  encode(command: ShadeGPUCommandContext, frame: number): void {
+  encode(command: GPUCommandContext, frame: number): void {
     if (
       this.destroyed ||
       this.retired ||

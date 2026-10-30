@@ -1,5 +1,5 @@
 import type { Renderer } from "../render/pipeline/RendererCore.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { FrameHandle } from "./FrameIdentity.js";
 import { validateCaptureConditions, type CaptureStart } from "./Capture.js";
 import {
@@ -284,7 +284,7 @@ export class RendererDevToolsPort {
     }
   }
   /** Called once per real admitted command; no closure when there is no pending request. */
-  observeCommand(command: ShadeGPUCommandContext, frame: FrameHandle | null): void {
+  observeCommand(command: GPUCommandContext, frame: FrameHandle | null): void {
     if (!this.pending.size) {
       return;
     }

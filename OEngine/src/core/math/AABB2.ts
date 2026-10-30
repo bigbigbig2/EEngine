@@ -232,14 +232,6 @@ export class AABB2 {
     return e;
   }
 
-  midX(): never {
-    throw new Error("deprecated, use .centerX instead");
-  }
-
-  midY(): never {
-    throw new Error("deprecated, use .centerY instead");
-  }
-
   get centerX(): number {
     return 0.5 * (this.x0 + this.x1);
   }

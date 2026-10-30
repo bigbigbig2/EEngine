@@ -1,5 +1,5 @@
 import { DEFAULT_INSTANCE_SHADOW_FLAGS } from "../core/InstanceShadowSemantics.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { AssetHandle, GpuAssetStore } from "./GpuAssetStore.js";
 import { mat4 } from "gl-matrix";
 import {
@@ -104,7 +104,7 @@ type SceneCommandSignal = {
   addOne(listener: (...args: any[]) => void): void;
 };
 
-/** Structural subset implemented by ShadeGPUCommandContext and browser evidence commands. */
+/** Structural subset implemented by GPUCommandContext and browser evidence commands. */
 export interface GpuSceneCommand {
   readonly device: GPUDevice;
   readonly onFinished: SceneCommandSignal;
@@ -277,7 +277,7 @@ export class GpuScene {
   private contentRevision = 1;
   private destroyed = false;
   private pendingMutation: GpuSceneEvidence["pendingMutation"] = null;
-  private pendingMutationCommand: ShadeGPUCommandContext | GpuSceneCommand | null = null;
+  private pendingMutationCommand: GPUCommandContext | GpuSceneCommand | null = null;
   private pendingReleaseEntry: InstanceSetEntry | null = null;
   private mutationSerial = 0;
   private pendingReplacement: BufferReplacement | null = null;
@@ -331,7 +331,7 @@ export class GpuScene {
     this.peakAllocatedBytes = this.buffer.size + this.identityBuffer.size;
   }
 
-  instantiate(source: InstanceSource, command: ShadeGPUCommandContext | GpuSceneCommand): InstanceSetHandle {
+  instantiate(source: InstanceSource, command: GPUCommandContext | GpuSceneCommand): InstanceSetHandle {
     this.assertMutation(command, "instantiate");
     const replacingRelease =
       this.pendingMutation === "replace" && this.pendingMutationCommand === command
@@ -472,7 +472,7 @@ export class GpuScene {
     handle: InstanceSetHandle,
     source: InstanceSource,
     previousMaterialHandles: Uint32Array,
-    command: ShadeGPUCommandContext | GpuSceneCommand,
+    command: GPUCommandContext | GpuSceneCommand,
   ): void {
     this.assertMutation(command, "append");
     let replacement: BufferReplacement | null = null;
@@ -583,7 +583,7 @@ export class GpuScene {
   patch(
     handle: InstanceSetHandle,
     batch: InstancePatchBatch,
-    command: ShadeGPUCommandContext | GpuSceneCommand,
+    command: GPUCommandContext | GpuSceneCommand,
   ): InstancePatchResult {
     this.assertAlive();
     const entry = this.requireEntry(handle, "resident");
@@ -939,7 +939,7 @@ export class GpuScene {
     }
   }
 
-  release(handle: InstanceSetHandle, command: ShadeGPUCommandContext | GpuSceneCommand): void {
+  release(handle: InstanceSetHandle, command: GPUCommandContext | GpuSceneCommand): void {
     this.assertMutation(command, "release");
     try {
       const entry = this.requireEntry(handle, "resident");
@@ -1009,7 +1009,7 @@ export class GpuScene {
    * consumers, including growth and new high-water slots. Another command must
    * wait for publication; it must never combine old counts with candidate bytes.
    * This is a GPU table copy contract, not a CPU walk of instance records. */
-  queryBindings(command?: ShadeGPUCommandContext | GpuSceneCommand): GpuSceneQueryBindings {
+  queryBindings(command?: GPUCommandContext | GpuSceneCommand): GpuSceneQueryBindings {
     this.assertAlive();
     if (command !== undefined && (command.closed || command.device !== this.device)) {
       throw new Error("Query source candidate requires its live mutation command");
@@ -1282,7 +1282,7 @@ export class GpuScene {
   }
 
   private writeIdentities(
-    command: ShadeGPUCommandContext | GpuSceneCommand,
+    command: GPUCommandContext | GpuSceneCommand,
     target: GPUBuffer,
     first: number,
     count: number,
@@ -1302,7 +1302,7 @@ export class GpuScene {
     recordGpuQueueUpload(this.device.queue, "GpuScene/identity", words.byteLength);
   }
 
-  private grow(requiredCount: number, command: ShadeGPUCommandContext | GpuSceneCommand): BufferReplacement {
+  private grow(requiredCount: number, command: GPUCommandContext | GpuSceneCommand): BufferReplacement {
     const previous = this.buffer;
     const requiredBytes = requiredCount * GPU_INSTANCE_RECORD_STRIDE;
     const limit = this.storageLimit();
@@ -1383,7 +1383,7 @@ export class GpuScene {
   }
 
   private assertMutation(
-    command: ShadeGPUCommandContext | GpuSceneCommand,
+    command: GPUCommandContext | GpuSceneCommand,
     kind: NonNullable<GpuSceneEvidence["pendingMutation"]>,
   ): void {
     this.assertAlive();

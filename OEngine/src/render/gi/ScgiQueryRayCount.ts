@@ -1,5 +1,5 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 
 /** Dense RayWork prefix produced on GPU. Count overflow invalidates the entire
@@ -160,7 +160,7 @@ fn initialize(@builtin(global_invocation_id) id: vec3u) {
     }
   }
 
-  encode(command: ShadeGPUCommandContext): void {
+  encode(command: GPUCommandContext): void {
     const pass = beginNativeComputePass(command.gpu_encoder, 158, { label: "SCGI/validate GPU ray count" });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.group);

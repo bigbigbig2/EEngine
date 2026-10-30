@@ -38,9 +38,7 @@
  *   node tools/format.mjs --verify-wgsl [paths...]  format + prove WGSL intact
  *   node tools/format.mjs --check --json [paths...] machine-readable result
  *
- * `--json` exists so `tools/check-runners.mjs` can consume the result without
- * parsing human prose. A verifier that greps a summary line breaks the first
- * time someone rewords the summary.
+ * `--json` reports structured findings without parsing human prose.
  *
  * Formatter resolution order: `EENGINE_PRETTIER` -> local `node_modules` ->
  * global npm prefix -> `prettier` on PATH.

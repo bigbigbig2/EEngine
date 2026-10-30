@@ -15,18 +15,18 @@ import {
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { VSM_FILTER_DATA_BYTES, VSM_FILTER_MODES } from "../../.test-dist/gpu/GpuVsmFilterAbi.js";
 import { VSM_DEFAULT_SETTINGS, effectiveVsmFilterMode } from "../../.test-dist/render/vsm/VsmSettings.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
 import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
 import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
-import { ShadeTexture, ShadeImage } from "../../.test-dist/texture/ShadeTexture.js";
-import { ShadeTransparencyMode, ShadeDrawSide } from "../../.test-dist/material/enums.js";
+import { Texture, TextureImage } from "../../.test-dist/texture/Texture.js";
+import { TransparencyMode, DrawSide } from "../../.test-dist/material/enums.js";
 import { fixtureTexture, evaluationImageKernels } from "./texture-fixture.mjs";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { RenderDebugView } from "../../.test-dist/debug/RenderDebugView.js";
@@ -134,16 +134,16 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
       );
       const scene = new Scene();
       if (authoredIbl) {
-        const image = new ShadeImage();
+        const image = new TextureImage();
         image.width = image.height = 7;
         image.depth = 1;
         image.data_type = "float32";
         image.color_space = 2;
         image.source = new Float32Array(7 * 7 * 4).fill(0.25).buffer;
-        scene.lights.environment = ShadeTexture.from(image);
+        scene.lights.environment = Texture.from(image);
       }
       const geometry = new BoxGeometry();
-      const material = new StandardShadeMaterial();
+      const material = new StandardMaterial();
       scene.add(Mesh.from(geometry, material));
       const sun = new DirectionalLight();
       sun.intensity = 2;
@@ -330,13 +330,13 @@ export async function runNativeSurfaceProductionGpuOracle(
   device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
   const scene = new Scene();
   if (authoredEnvironment) {
-    const image = new ShadeImage();
+    const image = new TextureImage();
     image.width = image.height = 7;
     image.depth = 1;
     image.data_type = "float32";
     image.color_space = 2;
     image.source = new Float32Array(7 * 7 * 4).fill(0.25).buffer;
-    scene.lights.environment = ShadeTexture.from(image);
+    scene.lights.environment = Texture.from(image);
   }
   const geometry = new BoxGeometry(1.4, 1.4, 1.4);
   const cooked = await cookGeometryAssetPackage(
@@ -347,7 +347,7 @@ export async function runNativeSurfaceProductionGpuOracle(
   graph.output("baseColor", graph.input("tint", 3, "dynamic", { low: 0, high: 1 }));
   graph.output("alpha", graph.constant(1));
   const definition = { schemaVersion: 1, graph: graph.build() };
-  const materials = Array.from({ length: 5 }, () => new StandardShadeMaterial());
+  const materials = Array.from({ length: 5 }, () => new StandardMaterial());
   materials.forEach((material, index) => {
     material.is_unlit = index < 4;
     material.diffuse_color.r = 0.2 + index * 0.08;
@@ -363,7 +363,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
   });
   materials[1].texture_albedo = await authoredTexture("base-color-srgb", () => [255, 255, 255, 102]);
-  materials[1].transparency_mode = ShadeTransparencyMode.AlphaTested;
+  materials[1].transparency_mode = TransparencyMode.AlphaTested;
   materials[1].alpha_cutoff = 0.2;
   materials[4].texture_normal = await authoredTexture("normal-linear", (x, _y, size) => [
     x < size / 2 ? 144 : 112,
@@ -378,7 +378,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     255
   ]);
   materials[4].metallic_factor = 0.6;
-  materials[3].draw_side = ShadeDrawSide.Double;
+  materials[3].draw_side = DrawSide.Double;
   const meshes = materials.map((material, index) => {
     const matrix = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
     matrix[12] = index < 4 ? -2.4 + index * 1.6 : 0;
@@ -845,7 +845,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         check(performance.now() < projectionDeadline, "Native query projection preparation timed out");
         await new Promise((resolve) => setTimeout(resolve, 1));
       }
-      const projection = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+      const projection = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
       world.nativeMaterials.prepareFrame(projection);
       projection.finish();
       await projection.gpuDone;
@@ -880,7 +880,7 @@ export async function runNativeSurfaceProductionGpuOracle(
           queryStreaming
         );
       const aborted = await makeScene();
-      const cancel = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+      const cancel = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
       aborted.encode(cancel);
       cancel.abort(new Error("query publication abort fixture"));
       check(!aborted.valid, "Aborted query candidate remained publishable");
@@ -976,7 +976,7 @@ export async function runNativeSurfaceProductionGpuOracle(
             }
           }
         }
-        const command = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+        const command = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
         const ray = new ArrayBuffer(48);
         new Float32Array(ray).set([-2.4, 0, 4, 0, 0, 0, -1, 100]);
         new Uint32Array(ray)[9] = 0xffffffff;
@@ -1033,7 +1033,7 @@ export async function runNativeSurfaceProductionGpuOracle(
           coneSpread: 0.001
         });
         queryPublication.batchCost = completeBatch.cost;
-        const full = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+        const full = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
         completeBatch.encode(full);
         full.copyBufferToBuffer(batch, 48, read, 0, 32);
         full.copyBufferToBuffer(output, 0, read, 32, 64);
@@ -1055,7 +1055,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         queryPublication.completeBatch = true;
         // The same live scene/batch must reject a ray escaping its certified
         // finite domain; a previous accepted result must not survive that ray.
-        const escaped = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+        const escaped = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
         const escapedRay = ray.slice(0);
         new Float32Array(escapedRay)[7] = 200;
         escaped.uploadRegions([
@@ -1072,7 +1072,7 @@ export async function runNativeSurfaceProductionGpuOracle(
           escapedResult[3] === 2,
           "Query outside cascade+guard domain was classified as hit or physical miss"
         );
-        const restored = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+        const restored = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
         restored.uploadRegions([{ destination: batch, destinationOffset: 0, bytes: new Uint8Array(ray) }]);
         completeBatch.encode(restored);
         restored.copyBufferToBuffer(batch, 48, read, 0, 32);
@@ -1089,7 +1089,7 @@ export async function runNativeSurfaceProductionGpuOracle(
           [queryScene.geometries[0].lease],
           queryScene.materials.directory
         );
-        const incomplete = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+        const incomplete = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
         incompleteCoverage.encode(incomplete);
         // Replace the certificate in a separate complete native traversal.
         const arena = queryScene.arenas[0];
@@ -1117,13 +1117,13 @@ export async function runNativeSurfaceProductionGpuOracle(
           "Missing Product coverage was misclassified as hit or physical miss"
         );
         queryPublication.missingProductUnknown = true;
-        const cancelled = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+        const cancelled = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
         completeBatch.encode(cancelled);
         cancelled.abort(new Error("query consumer cancelled before submission"));
         check(queryScene.valid, "Consumer abort invalidated the already committed scene");
         // Encode query first, then mutate the source table later in the same
         // command. Its GPU copy would otherwise silently keep pre-edit truth.
-        const stale = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+        const stale = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
         completeBatch.encode(stale);
         const moved = Float32Array.from(meshes[0].transform_global.matrix);
         moved[12] += 0.02;
@@ -1146,7 +1146,7 @@ export async function runNativeSurfaceProductionGpuOracle(
           "A post-copy instance mutation submitted stale query truth"
         );
         check(queryScene.valid, "Aborted source edit destroyed retained historical query resources");
-        const obsolete = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+        const obsolete = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
         let rejectedReuse = false;
         try {
           completeBatch.encode(obsolete);
@@ -1159,7 +1159,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         // An abort changes the admission serial. Rebuild from actual current
         // truth before checking final-consumer retirement below.
         const freshScene = await makeScene();
-        const freshBuild = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+        const freshBuild = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
         freshScene.encode(freshBuild);
         freshBuild.finish();
         await freshBuild.gpuDone;
@@ -1176,7 +1176,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         await queryScene.releaseAfter(command.gpuDone);
         completeBatch.destroy();
         completeBatch = freshBatch;
-        const last = ShadeGPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+        const last = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
         completeBatch.encode(last);
         let retirementCompleted = false;
         const retirement = freshScene.releaseAfter(freshBuild.gpuDone).then(() => {
@@ -1560,7 +1560,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       const directOriginal = Float32Array.from(meshes[0].transform_global.matrix);
       const moved = directOriginal.slice();
       moved[12] += 0.02;
-      const patch = ShadeGPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
+      const patch = GPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
       renderer.patchInstances(
         runtime.instanceHandle,
         {
@@ -1592,7 +1592,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         "direct patch did not update VSM caster snapshot"
       );
       copy.unmap();
-      const restore = ShadeGPUCommandContext.create(
+      const restore = GPUCommandContext.create(
         renderer.graphics,
         "GraphicsContext/one-shot-maintenance"
       );

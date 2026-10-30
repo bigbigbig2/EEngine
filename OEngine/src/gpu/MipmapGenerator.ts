@@ -11,7 +11,7 @@ import {
   MIPMAP_PARAMS_BYTES,
 } from "../shaders/mipmap_filters.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { submitGpuCommands, writeGpuBuffer } from "./GpuQueueEvidence.js";
 import type { CachedRenderPipelineDescriptor, CachedShaderModuleDescriptor } from "./GPUDescriptorCaches.js";
 
@@ -127,7 +127,7 @@ export class MipmapGenerator {
     this.queue.push({ texture, descriptor, filter });
   }
 
-  update(timeBudgetMs = Number.POSITIVE_INFINITY, command?: ShadeGPUCommandContext): void {
+  update(timeBudgetMs = Number.POSITIVE_INFINITY, command?: GPUCommandContext): void {
     const started = performance.now();
     while (this.queue.length > 0) {
       const scheduled = this.queue.shift()!;
@@ -136,7 +136,7 @@ export class MipmapGenerator {
     }
   }
 
-  flush(command?: ShadeGPUCommandContext): void {
+  flush(command?: GPUCommandContext): void {
     this.update(Number.POSITIVE_INFINITY, command);
   }
 
@@ -148,7 +148,7 @@ export class MipmapGenerator {
     source: GPUTexture,
     descriptor: GPUTextureDescriptor,
     filter: number = TextureFilterType.Linear,
-    command?: ShadeGPUCommandContext,
+    command?: GPUCommandContext,
   ): GPUTexture {
     const mipLevelCount = source.mipLevelCount;
     if (mipLevelCount <= 1) return source;

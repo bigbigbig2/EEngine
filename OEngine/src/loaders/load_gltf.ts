@@ -8,8 +8,8 @@ import {
  */
 
 import { Skin } from "../animation/Skin.js";
-import { StandardShadeMaterial } from "../material/StandardShadeMaterial.js";
-import { ShadeTransparencyMode } from "../material/enums.js";
+import { StandardMaterial } from "../material/StandardMaterial.js";
+import { TransparencyMode } from "../material/enums.js";
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { Mesh } from "../scene/Mesh.js";
 import { Node3D } from "../scene/Node3D.js";
@@ -100,7 +100,7 @@ function buildSceneBundle(doc: GltfDocument): SceneBundle {
   const nodeObjects: (Node3D | undefined)[] = new Array((doc.nodes ?? []).length);
   const skinPending: { skin_index: number; meshes: SkinnedMesh[] }[] = [];
 
-  const defaultMat = new StandardShadeMaterial();
+  const defaultMat = new StandardMaterial();
   const textures = buildGltfTextures(doc);
   const materials = materialsSrc.map((m) => parseGltfMaterial(m, textures));
   dedupeByHashEquals(materials);
@@ -133,7 +133,7 @@ function buildSceneBundle(doc: GltfDocument): SceneBundle {
       if (geom === null) continue;
       if (s.length === 1 && r.name !== undefined) geom.name = r.name;
       const c = a.material;
-      let d: StandardShadeMaterial;
+      let d: StandardMaterial;
       if (c !== undefined) {
         d = materials[c] ?? defaultMat;
         if (materials[c] === undefined) {
@@ -278,7 +278,7 @@ function buildSceneBundle(doc: GltfDocument): SceneBundle {
  */
 export interface PackedGltfSource {
   readonly geometries: readonly SourceGeometry[];
-  readonly materials: readonly StandardShadeMaterial[];
+  readonly materials: readonly StandardMaterial[];
   readonly geometryIndices: Uint32Array;
   readonly materialIndices: Uint32Array;
   readonly transforms: Float32Array;
@@ -292,7 +292,7 @@ export interface PackedGltfSource {
 export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
   const textures = buildGltfTextures(doc);
   const materials = (doc.materials ?? []).map((material) => parseGltfMaterial(material, textures));
-  const defaultMaterial = new StandardShadeMaterial();
+  const defaultMaterial = new StandardMaterial();
   const geometryContext = createGltfGeometryBuildContext();
   // A glTF mesh primitive is immutable within one parsed document. Cache by
   // its stable source identity so nodes that reference the same mesh become
@@ -401,10 +401,10 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
       const materialIndex = product.materialIndex;
       const material = packedMaterials[materialIndex]!;
       let instanceFlags = instanceShadowFlagsFromExtras(node.extras);
-      if (material.transparency_mode === ShadeTransparencyMode.AlphaTested) {
+      if (material.transparency_mode === TransparencyMode.AlphaTested) {
         instanceFlags |= GPU_INSTANCE_FLAGS.AlphaTested;
       }
-      if (material.transparency_mode === ShadeTransparencyMode.Transparent) {
+      if (material.transparency_mode === TransparencyMode.Transparent) {
         instanceFlags |= GPU_INSTANCE_FLAGS.Transparent;
       }
       const materialRange = source.materialRanges[0];

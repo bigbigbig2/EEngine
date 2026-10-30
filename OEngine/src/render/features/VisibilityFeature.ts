@@ -1,6 +1,6 @@
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
 import type { GpuAssetBindings } from "../../gpu/GpuAssetStore.js";
 import type { GpuSceneBindings } from "../../gpu/GpuScene.js";
@@ -82,7 +82,7 @@ export class VisibilityFeature {
     job: PackedVisibilityPrepareJob,
     counters: GPUBuffer,
     camera: GPUBuffer,
-    command: ShadeGPUCommandContext
+    command: GPUCommandContext
   ): PreparedPackedVisibility {
     const prepared = this.implementation.prepareHierarchy(job, counters, camera, command);
     return Object.freeze({
@@ -117,7 +117,7 @@ export class VisibilityFeature {
       this.shadow.encode(
         data,
         data.prepared.shadowGeometry,
-        context.encoder as ShadeGPUCommandContext,
+        context.encoder as GPUCommandContext,
         resources.get(inputs.allocation) as GPUBuffer
       );
     });
@@ -140,7 +140,7 @@ export class VisibilityFeature {
     };
   }
 
-  release(runtime: GpuRenderWorldRuntime, command: ShadeGPUCommandContext): void {
+  release(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
     this.shadow.release(runtime, command);
     this.implementation.release(runtime, command);
   }

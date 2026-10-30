@@ -178,7 +178,7 @@ Adapt：`hierarchical_work_generation` 的主视图/VSM resident usage 与 missi
 
 Original：runtime Geometry GPU ABI 4 的 page location word 3 在低两位 lifecycle flags 之外编码 16-byte aligned directory offset；CPU publication 与两个 WGSL lookup reader 一起切换。`GeometryProductResidentAttributes`/`VirtualGeometryResidency` 把目录/展开属性放进 raw page padding，必要时继续预约原 bounded pool 的额外 slots；payload→tail→location 顺序发布，所有 slots 同 fence 退休。OEGPACK/Texture Product 不变。成本卡与 Bistro 验证记录位于 demo README；不宣称新 donor 移植或全 Renderer 性能验收。
 
-> V4 全局不变量见 [V4 母稿](../next-design/eengine-v4-native-shading-2026-10.md)，当前模块设计/执行读取 [workstream.authority](../../project/workstreams/active/eengine-next-clean-rebuild.yaml)，生产事实查源码和 domains。下文日期化来源条目的阶段、当前、§编号与旧设计链接都属于记录当时的快照，仅供追溯；不改变 adoption，也不定义第二套 current 架构。
+> V4 全局不变量见 [V4 母稿](../next-design/eengine-v4-native-shading-2026-10.md)，当前模块设计/执行读取 [文档导航](../README.md)，生产事实查源码和 domains。下文日期化来源条目的阶段、当前、§编号与旧设计链接都属于记录当时的快照，仅供追溯；不改变 adoption，也不定义第二套 current 架构。
 
 <a id="m3-lighting-source-map"></a>
 
@@ -532,7 +532,7 @@ SignalStore 的 packet/spill ABI 对照 Intel CPS 的 coarse/fine/overflow 分�
 | DAIS §3.1 winner triangle memoization / §4 derivatives compute | Visibility 后 GPU 唯一 key 需求 → 有界 dictionary/work → 单次 primitive coefficients → GPU consumer | 有限 probe、有限弱 CAS 重试；不跨 workgroup 自旋。request/build/consume 的发布由 dispatch 边界保证；容量/冲突失败在同一新几何输入上直接计算，不访问旧 Setup |
 | DAIS §6 的 triangle/attribute 成本 | 48 B/获胜 primitive、8 B/dictionary slot、4 B/compact work，加控制数据；观察唯一需求/overflow | bytes 和全部生成成本纳入预算；微三角形可能走同一消费函数的直接模式。不预先声称净收益 |
 
-本地对应为 `GpuWinnerInterpolationAbi`、`winner_interpolation::winner_build_coefficients/winner_interpolate`、`winner_primitive_work::winner_reset/winner_request/winner_finalize/winner_build`、`WinnerPrimitiveInterpolation` 和 `winnerPrimitiveConsumerWgsl::winner_interpolate_key`。独立 double Gaussian solve、真实 hardware raster basis（近/侧裁剪、负/零 W、非均匀变换）、shifted solve 梯度、collision/full/overflow/zero-work 与连续帧组件对照已通过26个case/frame和19,874覆盖像素；owner preflight/复用/回滚/失效 tests通过。控制/间接发布使用单一caller encoder；独立indirect buffer避免同pass writable-storage/indirect usage冲突，末端bind envelope为8个storage buffers。GPU clip transform producer当前是独立fixture，未接真实geometry residency/Scene；尚无新Surface主链消费，采用状态保持 `not adopted`，不升级性能/画质声明。原生Dawn诊断与fixture误差预算见[宿主记录](../../validation/labs/surface-geometry/README.md)。
+本地对应为 `GpuWinnerInterpolationAbi`、`winner_interpolation::winner_build_coefficients/winner_interpolate`、`winner_primitive_work::winner_reset/winner_request/winner_finalize/winner_build`、`WinnerPrimitiveInterpolation` 和 `winnerPrimitiveConsumerWgsl::winner_interpolate_key`。独立 double Gaussian solve、真实 hardware raster basis（近/侧裁剪、负/零 W、非均匀变换）、shifted solve 梯度、collision/full/overflow/zero-work 与连续帧组件对照已通过26个case/frame和19,874覆盖像素；owner preflight/复用/回滚/失效 tests通过。控制/间接发布使用单一caller encoder；独立indirect buffer避免同pass writable-storage/indirect usage冲突，末端bind envelope为8个storage buffers。GPU clip transform producer当前是独立fixture，未接真实geometry residency/Scene；尚无新Surface主链消费，采用状态保持 `not adopted`，不升级性能/画质声明。原生Dawn诊断与fixture误差预算见 Git 中原 `validation/labs/surface-geometry/README.md`；该旧宿主只引用已退休的实现，本轮随旧路径删除，原验证结论不提升为当前生产证据。
 
 ### S2 共享实例变换：本地集成
 
@@ -735,7 +735,7 @@ Build/typecheck and 119 targeted tests pass. A five-case D3D12 diagnostic consum
 
 ### Exact field provenance / material publication local integration
 
-`AppearanceFieldIdentity` canonicalizes the reachable scalar f32 DAG with parameter values, signed-zero bits, sampling/decode/UV semantics and immutable source content versions. It is exact deterministic serialization and publication glue, not a new shading algorithm. Cooked texture assets supply their content identity; raw portable products require an explicitly immutable source version, while unversioned raw images produce session-local identities. Raw pixel changes replace both image and ShadeTexture; in-place edits are not a supported residency publication contract.
+`AppearanceFieldIdentity` canonicalizes the reachable scalar f32 DAG with parameter values, signed-zero bits, sampling/decode/UV semantics and immutable source content versions. It is exact deterministic serialization and publication glue, not a new shading algorithm. Cooked texture assets supply their content identity; raw portable products require an explicitly immutable source version, while unversioned raw images produce session-local identities. Raw pixel changes replace both image and Texture; in-place edits are not a supported residency publication contract.
 
 Schema v3 retains scalar selectors and full field source keys; each filtered field has an independent SHA-256 identity derived from validated source/data/filter/domain, so an unrelated field changing the enclosing assetId does not invalidate it. `AppearanceMaterialDefinition` uses the existing MaterialX reconnection reference and local bake profiles to reconnect exact internal roots after compilation, preserve live dynamic work and restore stale fields. Normal and roughness invalidate as one lobe; base/coat remain independent. Contracted output width/liveness and closure family are publication facts. `GpuMaterialStore` stages per-output versions atomically; `GpuAppearancePublication` encodes 16-byte output field records and directory base/count. No additional production submit or per-pixel validation is introduced.
 
@@ -1260,7 +1260,7 @@ Reference reuse：Native `GltfImporter.cpp::InstanceShadowFlags`复用项目已�
 
 语言、布局、bindings、dispatch 和缓存 owner 可以改变，只要语义保留且差异可对照。遇到 WebGPU 无法保持的核心语义，明确记录缺口并确认算法/profile 调整；未确认、未对照的部分保持未完成。源算法本身不适合目标时可以换一个完整算法，但必须具名改变采用决定，不能在同一个名称下悄悄换成简化近似。
 
-本轮没有复制任何候选进入 production，也没有引入新的 runtime dependency。下一批按 [workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml) 直接切断旧 composition，建立最小 GPU Scene → Visibility → Present 主链；之后在新 owner 上逐项完整移植。旧 A 批次合同不再是开工前门禁。
+本轮没有复制任何候选进入 production，也没有引入新的 runtime dependency。下一批按 [文档导航](../README.md) 直接切断旧 composition，建立最小 GPU Scene → Visibility → Present 主链；之后在新 owner 上逐项完整移植。旧 A 批次合同不再是开工前门禁。
 
 ## 10. 文章/论文：用于判定语义与边界，不冒充移植源码
 
@@ -1893,7 +1893,7 @@ FidelityFX路径 sdk/include/FidelityFX/gpu/brixelizergi/ffx_brixelizergi_main.h
 
 追加核对明确：逆cosine卷积仅恢复moments，半球上的radiance预测还需要`G(ng)=∫YYᵀ`的Gram解；该解析inverse及配对残差是本地推导，非FidelityFX源码移植。常量零残差证明限同支持半球，法线混合/窄亮源须独立画质验证。probe持久history选SH/guide/moments，directional radiance仅临时；world-only field/seed与signed residual严格分开。具体公式和本轮CPU数值核对只在设计§11/13与执行复核记录维护，不复制成另一数学authority。
 
-SCGI-1（2026-10-17）来源映射：`render/gi/ScgiAbi.ts`、`ScgiCapacity.ts`、`ScgiPublication.ts`、`ScgiRuntime.ts`及command checked通知接线均为 **Local**；复用本仓库Float16、ResourceAccounting、FrameGraphBindingLayout、Native descriptor generator与ShadeGPUCommandContext，不宣称移植Unity/RadeonRays算法。本轮真实GPU证据仅覆盖ABI/资源事务/实际descriptor；前述cache/query/estimation/gather来源仍为后续单元Planned Adapt/Reference，不能晋级production adoption。
+SCGI-1（2026-10-17）来源映射：`render/gi/ScgiAbi.ts`、`ScgiCapacity.ts`、`ScgiPublication.ts`、`ScgiRuntime.ts`及command checked通知接线均为 **Local**；复用本仓库Float16、ResourceAccounting、FrameGraphBindingLayout、Native descriptor generator与GPUCommandContext，不宣称移植Unity/RadeonRays算法。本轮真实GPU证据仅覆盖ABI/资源事务/实际descriptor；前述cache/query/estimation/gather来源仍为后续单元Planned Adapt/Reference，不能晋级production adoption。
 
 SCGI-3（2026-10-17）Local实现映射：固定Unity revision/license同上，已复查U-core `PatchUtil.hlsl`的ResolveVolumePosition/GetDirectionIndex/ResolvePatchIndex、`RingBuffer.hlsl`的LoadConfig/IsPositionInUse、`Scrolling.compute::Scroll`、`Eviction.compute::Evict`、`Defrag.compute::Defrag`、`PatchAllocation.compute::Allocate`和`PatchAllocationRequest.hlsl`；研究cell→slot、两段rank age、bounce请求、wave原地搬迁与ring full/empty边界，不复制UCL源码或任意rotation矩阵。`ScgiCache.ts`/`scgi_cache.ts`本地用普通oct+signed modulo、atomicMin独立claim、下一dispatch初始化、portable hierarchical prefix、free-list+logical active ring、source/destination不交叠snapshot/apply、四类配额轮转、两bank事务与完整identity/plane验证。`ScgiAbi.ts::cacheState`16B及368B move ABI为Local，不改变patch288B的post/cohort状态。与donor差异明确：无固定wave假设、无跨组原地依赖，不要求部分budget完成全部压紧；request经cell解析并拒绝不相容surface，不保留旧slot指针。真实GPU oracle50帧覆盖同格竞争、R24、scroll/eviction/rank、部分defrag、U=1工作、bounce producer/consumer、ABA、abort和64K容量；完整来源/成本/失败记录见执行§7.5。仍未生产GI接线、不宣称Unity代码移植adoption，也未把RadeonRays/estimate/filter/gather提前标完成。
 
@@ -2171,7 +2171,7 @@ Q3 HDR恢复时序返工：原`FinalPixelLightingPublication`在device loss释�
 
 2026-10-28 Stage E：**Local integration / format compatibility reference**，本地基线`af424f68`。原`CaptureSession.range`/Runtime handles→严格schema1 JSON→`CaptureCompare`复用`Statistics.summarizeSeries`；新增有界宿主conditions，精确u64 nearest-rank/delta为本地BigInt glue，不宣称移植统计框架。固定Perfetto v50.1 `2c4d2ffa7ff300e0b0feb8b8553e42afc7945870`、Apache-2.0，重新读取下表`json_trace_parser_impl.cc::ParseJsonPacket`的pid/tid、X/dur、M语义→`TraceExport`，只实现格式兼容，不拷贝parser/trace processor或引入依赖。CPU与GPU(epoch,clock)独立文件，保留原始ticks/身份、不移植同步校准。官方同revision Windows trace_processor实际导入复杂Bistro导出，slice完整且无解析/data-loss stats；二进制仅在.local（zip SHA256 `fc8da574993c52a2615c727ca779bce4a0bf0b49bd07743be627c034a0aa3ee3`），不进入产品/构建。UI A/B导入/Compare/Trace继续消费同一artifact，无第二Live Store。实际成本、Dungeon缺输入与未授予的正式资格仅见执行计划E，不升级外部adoption或渲染算法性能声明。
 
-2026-10-27 Stage D：**Local integration**，基线`bb5f4792`。复用FrameStore typed headers/timing columns→frameOverviews、Runtime snapshot/catalog/topology/config/observation/Capture chunk export→DevToolsReadPort→可选devtools-ui DOM/Canvas；已有Renderer typed setters和ShadeGPUCommandContext.observeSubmission→Runtime controls目录。保留submit/abort/retry/epoch/freeze/容量语义，不创建第二Store/ring/GPU device/提交。Dear ImGui仅沿下表固定revision的交互参考，没有拷贝算法/框架、无新增第三方依赖或adoption声明。旧Inspector不复活；新UI不管理GPU资源，实际覆盖和未运行资格只见执行计划D。
+2026-10-27 Stage D：**Local integration**，基线`bb5f4792`。复用FrameStore typed headers/timing columns→frameOverviews、Runtime snapshot/catalog/topology/config/observation/Capture chunk export→DevToolsReadPort→可选devtools-ui DOM/Canvas；已有Renderer typed setters和GPUCommandContext.observeSubmission→Runtime controls目录。保留submit/abort/retry/epoch/freeze/容量语义，不创建第二Store/ring/GPU device/提交。Dear ImGui仅沿下表固定revision的交互参考，没有拷贝算法/框架、无新增第三方依赖或adoption声明。旧Inspector不复活；新UI不管理GPU资源，实际覆盖和未运行资格只见执行计划D。
 
 2026-10-27 B3：Local integration，直接复用本仓库VsmDepthBoundsPass damages[3]、VsmAtlasRasterPass allocation[0/1]/overflowCounters[7] → CommandDiagnostics → 既有GPU counter readback → Store。SurfaceV4、LocalLightWorkGenerator、ScgiRenderer、NativeTemporalSeed真实encode事实 → NativeScopes/hostFact → Store/Capture；无外部算法移植，无新增GPU工作。稳定caster显式跳过不读陈旧header。覆盖与验证仅按执行计划B3。
 

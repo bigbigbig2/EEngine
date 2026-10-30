@@ -4,7 +4,7 @@ state: current
 verifies:
   files:
     - docs/next-design/eengine-feature-expansion-roadmap-2026-10.md
-    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - docs/README.md
     - AGENTS.md
     - README.md
     - docs/README.md
@@ -20,14 +20,11 @@ verifies:
     - OEngine/src/gpu/TextureResidency.ts
     - OEngine/src/gpu/NativeMaterialBindings.ts
     - OEngine/src/gpu/GPUSceneEnvironmentContext.ts
-    - OEngine/src/render/DynamicResolutionScaling.ts
-    - tools/project-navigation.mjs
-    - tools/docs-verify.mjs
 ---
 
 # EEngine 功能扩展粗执行总计划
 
-唯一总体粗设计为[功能扩展路线](../next-design/eengine-feature-expansion-roadmap-2026-10.md)。本文件只维护模块级状态、已有细设计/执行入口与延期责任；细单元状态及实际结果只在对应模块执行文维护，入口页/workstream不复制。当前模块设计/执行从workstream.authority读取，粗记录完成不自动代表各效果已实施。
+唯一总体粗设计为[功能扩展路线](../next-design/eengine-feature-expansion-roadmap-2026-10.md)。本文件只维护模块级状态、已有细设计/执行入口与延期责任；细单元状态及实际结果只在对应模块执行文维护，入口页不复制。当前模块设计/执行从[文档导航](../README.md)读取，粗记录完成不自动代表各效果已实施。
 
 ## 1. 推进单元与边界
 
@@ -35,7 +32,7 @@ verifies:
 |---|---|---|
 | F0 粗计划与文档推进机制 | 已完成本轮融合；检查与既有 finding 见 §5 | 核对真实源码并评审讨论方案，维护粗→细设计/执行一对→实施→收口的唯一导航；不改生产源码 |
 | F1 AO 功能完善 | 已实施并完成模块集中验证：[设计](../next-design/eengine-ao-functionality-2026-10.md) / [执行及限制](eengine-ao-functionality-execution-2026-10.md#5-ao-1-实施与核对2026-10-14) | 已有scalar XeGTAO的settings/quality/debug/场景尺度与恢复；保留完整算法，不捆绑temporal/bent normal；停在SSR细设计边界 |
-| F2 SSR | 首次移植已实施：[历史执行及限制](eengine-sssr-execution-2026-10.md#5-ssr-2-生产接入与逐项复核2026-10-15)；2026-10-30启动[重构设计](../next-design/eengine-sssr-reconstruction-2026-10.md) / [执行](eengine-sssr-reconstruction-execution-2026-10.md) | 当前模块由workstream导航；新设计尚未编码，原验证不证明新画质/性能目标完成。详细单元状态只读新执行文 |
+| F2 SSR | 首次移植已实施：[历史执行及限制](eengine-sssr-execution-2026-10.md#5-ssr-2-生产接入与逐项复核2026-10-15)；2026-10-30启动[重构设计](../next-design/eengine-sssr-reconstruction-2026-10.md) / [执行](eengine-sssr-reconstruction-execution-2026-10.md) | 当前模块由文档导航链接；新设计尚未编码，原验证不证明新画质/性能目标完成。详细单元状态只读新执行文 |
 | 启动可用性专项 | 已实施并复核：[设计](../next-design/eengine-initialization-scheduling-2026-10.md) / [执行结果与限制](eengine-initialization-scheduling-execution-2026-10.md) | 几何帧事务/VSM更新、有界Worker批准备、并行首屏/纹理分块/真实view-settled已接入；启动精化低帧率与4GB/整帧性能资格仍有限，详见唯一执行记录。不恢复F11、不降最终质量；2026-10-16用户随后选择先设计F4 |
 | F4 Streaming VT | 已实施并完成追加复审：[设计](../next-design/eengine-streaming-vt-2026-10.md) / [执行与限制](eengine-streaming-vt-execution-2026-10.md) | shading tile、完整过滤、反馈/背压与VSM完整页调度已接生产；几何固定槽和首帧剩余等待进入下列独立专项；不追认4GB或整Renderer性能资格 |
 | 几何驻留与首帧专项 | 模块闭合及限制：[设计](../next-design/eengine-geometry-residency-startup-2026-10.md) / [执行§8](eengine-geometry-residency-startup-execution-2026-10.md#8-grs-3-集中复核与返工2026-10-16) | 2026-10-16完成紧凑物理区间、metadata/容量增长、准确async PSO准备与完整场景集中验证；修复Native反射输出重复准备，保留完整质量。长任务、GPU波动及4GB/正式整Renderer资格限制见唯一执行记录；当时停在F3边界；2026-10-17用户选择SCGI |
@@ -51,7 +48,7 @@ verifies:
 
 模块状态只记录待细设计、细设计中、待实施、实施中或模块闭合及其限制；文档链接只在文件实际创建后填写。每个大模块结束停在边界，用当时源码决定下一模块。旧 F0 记录按当时模块编号理解，不据重排追改原结果。
 
-用户启动一个模块的细设计时，从粗设计对应段落重新读代码与成熟来源，形成唯一模块设计/执行一对；更新本表的模块入口和 workstream.authority/currentSlice，workstream.roadmap 保留本粗记录。模块实施和细单元状态只由那一对负责；设计授权不自动变成实现授权，已有执行授权不重复询问。完成后本表只记模块结论与链接，不复制细执行结果。
+用户启动一个模块的细设计时，从粗设计对应段落重新读代码与成熟来源，形成唯一模块设计/执行一对；更新本表与文档导航的模块链接；不再维护 workstream YAML。模块实施和细单元状态只由那一对负责；设计授权不自动变成实现授权，已有执行授权不重复询问。完成后本表只记模块结论与链接，不复制细执行结果。
 
 ## 2. 单模块完成口径
 
@@ -70,7 +67,7 @@ verifies:
 | [V5 Final Pixel](eengine-v5-final-pixel-performance-execution-2026-10.md) | Phase1–5及追加局部单元的实际实现和证据 | Phase6正式qualification、条件Phase7延期；不作为启动新效果的统一前置，最终整合重核完整图 |
 | [VSM V4](eengine-v4-vsm-execution-2026-10.md) | R1–R3已实现链及后来采样/正确性修复 | R4完整场景/动态压力/画质/成本资格仍未完成；与新效果相交的正确性不得延期 |
 | [Minimal GPU Work](eengine-v4-minimal-gpu-work-execution-2026-10.md) | 已落地A–F工作与原始负成本/P95结果 | 保持暂停，不从A重做；相关性能问题留集中归因 |
-| 历史B2数值失败 | 没有被本轮修复或追认 | 继续沿workstream deferredValidation与原记录追溯；存活语义由当前真实owner承担 |
+| 历史B2数值失败 | 没有被本轮修复或追认 | 从[原失败记录](eengine-extreme-performance-rebuild-execution-2026-10.md#22-未关闭正确性问题与用户例外)追溯；存活语义由当前真实owner承担 |
 
 这些行是延期责任路由，不复制旧模块逐单元状态。新的效果组合改变需求后，最终整合重新冻结真实quality/feature/profile及reference，不将旧V5的采样默认、历史热机数字或不同renderScale数据冒充最终基线。
 

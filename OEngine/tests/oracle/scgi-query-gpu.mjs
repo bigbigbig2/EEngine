@@ -9,7 +9,7 @@ import {
   RenderPipelineCache,
 } from "../../.test-dist/gpu/GPUDescriptorCaches.js";
 import { GPUSamplerCache } from "../../.test-dist/gpu/GPUSamplerCache.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { ScgiQueryArena } from "../../.test-dist/render/gi/ScgiQueryArena.js";
@@ -96,8 +96,8 @@ export async function runScgiQueryGpuOracle(device) {
       },
       release() {},
     });
-    const material = new StandardShadeMaterial(),
-      alpha = new StandardShadeMaterial();
+    const material = new StandardMaterial(),
+      alpha = new StandardMaterial();
     alpha.transparency_mode = 1;
     const graph = (alphaValue) => {
       const builder = new AppearanceGraphBuilder();

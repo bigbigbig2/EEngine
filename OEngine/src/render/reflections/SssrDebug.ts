@@ -5,7 +5,7 @@ import { SSSR_COLOR_WGSL, SSSR_FRAME_WGSL } from "../../shaders/sssr_common.js";
 import { SSSR_RECEIVER_WGSL, SSSR_UNIFORM_BYTES, type SssrDiagnosticMode, type SssrSignalCaptureMode } from "./SssrAbi.js";
 import { RenderDebugView } from "../../debug/RenderDebugView.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { SssrRuntime } from "./SssrRuntime.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 
@@ -215,7 +215,7 @@ ${declarations}
     });
   }
 
-  encode(command: ShadeGPUCommandContext, output: unknown, view: string, lobe: 0 | 1,
+  encode(command: GPUCommandContext, output: unknown, view: string, lobe: 0 | 1,
     runtime: SssrRuntime | null, diagnostic?: GPUBuffer): void {
     if (runtime !== null && lobe >= runtime.frame.capacity.lobeCount) {
       runtime = null;

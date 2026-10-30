@@ -53,7 +53,7 @@ verifies:
 RendererCore.beginDiagnostics
   -> DevToolsRuntime.beginAttempt(FrameContext)
   -> FrameCoordinator.beginFrame(FrameHandle)
-  -> ShadeGPUCommandContext.attachDiagnostics
+  -> GPUCommandContext.attachDiagnostics
   -> CommandDiagnostics
       -> NativeScopes / FrameGraph diagnostics
       -> GPUFrameTimingRing -> GPUTimer -> resolve/copy/map

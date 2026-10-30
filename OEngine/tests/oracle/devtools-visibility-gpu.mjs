@@ -6,7 +6,7 @@ import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/B
 import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
 import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
 import { createPackedSceneSourceFromScene } from "../../.test-dist/gpu/GpuSceneAdapter.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
 import {
@@ -16,7 +16,7 @@ import {
 import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 import { FrameGraph } from "../../.test-dist/framegraph/FrameGraph.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { VisibilityCounterPass } from "../../.test-dist/render/passes/VisibilityCounterPass.js";
 import {
   prepareRendererProfile,
@@ -153,7 +153,7 @@ async function reducerCases(device) {
         () => owner.addToGraph(graph, input, { visibility: image, counters }),
         "instrumentation"
       );
-      const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       const frame = attachDiagnosticAttempt(command, runtime, 7);
       command.encodeGraph(graph);
       command.finish();
@@ -176,7 +176,7 @@ async function reducerCases(device) {
       });
     }
     // An admitted attempt with no Visibility product is never an available zero.
-    const absent = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const absent = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     const frame = attachDiagnosticAttempt(absent, runtime, 7);
     absent.finish();
     const missing = await settleDiagnosticAttempt(absent, runtime, frame);
@@ -214,7 +214,7 @@ async function rendererCase(product) {
     device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
     const scene = new Scene(),
       camera = new PerspectiveCamera(),
-      material = new StandardShadeMaterial();
+      material = new StandardMaterial();
     renderer.devtools.setMode("live");
     material.is_unlit = true;
     camera.aspect = 13 / 11;

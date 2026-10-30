@@ -1,6 +1,6 @@
 import { counterByteOffset } from "../../debug/GpuFrameCounters.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { CachedComputePipelineDescriptor } from "../../gpu/GPUDescriptorCaches.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -176,16 +176,16 @@ export function visibilityCounterDispatchSize(
   return dispatch;
 }
 
-function requireCommandContext(value: unknown): ShadeGPUCommandContext {
+function requireCommandContext(value: unknown): GPUCommandContext {
   if (
     value &&
     typeof value === "object" &&
     "isGPUCommandContext" in value &&
     (value as { isGPUCommandContext?: unknown }).isGPUCommandContext === true
   ) {
-    return value as ShadeGPUCommandContext;
+    return value as GPUCommandContext;
   }
-  throw new Error("VisibilityCounterPass requires ShadeGPUCommandContext");
+  throw new Error("VisibilityCounterPass requires GPUCommandContext");
 }
 
 function resolveBuffer(value: unknown): GPUBuffer {

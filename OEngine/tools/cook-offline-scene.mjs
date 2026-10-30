@@ -19,7 +19,7 @@ import {
 } from "../.test-dist/assets/PcMaterialTextures.js";
 import { parseGltfMaterial } from "../.test-dist/loaders/gltf/gltfMaterials.js";
 import { textureFromGltf } from "../.test-dist/loaders/gltf/gltfTextures.js";
-import { ShadeImage } from "../.test-dist/texture/ShadeImage.js";
+import { TextureImage } from "../.test-dist/texture/TextureImage.js";
 import { compileCanonicalMaterial } from "../.test-dist/material/CanonicalMaterial.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -219,7 +219,7 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   const sourceTextures = document.textures ?? [];
   const sourceMaterials = document.materials ?? [];
   const sourceSamplers = document.samplers ?? [];
-  const images = sourceImages.map(() => ShadeImage.fromEncodedImage(new ArrayBuffer(0), "image/png"));
+  const images = sourceImages.map(() => TextureImage.fromEncodedImage(new ArrayBuffer(0), "image/png"));
   const textures = sourceTextures.map((value) => textureFromGltf(value, images, sourceSamplers));
   const materials = sourceMaterials.map((value) => parseGltfMaterial(value, textures));
   // The standard appearance graph always exposes an alpha output, so a readMask

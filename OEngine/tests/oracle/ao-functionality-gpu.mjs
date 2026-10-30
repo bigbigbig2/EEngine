@@ -4,8 +4,8 @@ import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
 import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
-import { ShadeImage, ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { TextureImage, Texture } from "../../.test-dist/texture/Texture.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { RenderDebugView } from "../../.test-dist/debug/RenderDebugView.js";
 import { resolveTextureView } from "../../.test-dist/render/RenderTargetViews.js";
@@ -172,7 +172,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     );
   const scene = new Scene();
   const geometry = new BoxGeometry();
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   material.roughness_factor = 1;
   const transforms = [
     [6, 0.2, 6, 0, -0.6, 0],
@@ -183,13 +183,13 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     Mesh.from(geometry, material, [x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, px, py, pz, 1])
   );
   for (const mesh of meshes) scene.add(mesh);
-  const image = new ShadeImage();
+  const image = new TextureImage();
   image.width = image.height = 7;
   image.depth = 1;
   image.data_type = "float32";
   image.color_space = 2;
   image.source = new Float32Array(7 * 7 * 4).fill(0.4).buffer;
-  scene.lights.environment = ShadeTexture.from(image);
+  scene.lights.environment = Texture.from(image);
   const camera = new PerspectiveCamera();
   const placeCamera = (units = 1, offset = 0) => {
     camera.aspect = renderer.aspect_ratio;
@@ -590,7 +590,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     instrument();
     await snapshot();
     const unlitScene = new Scene();
-    const unlit = new StandardShadeMaterial();
+    const unlit = new StandardMaterial();
     unlit.is_unlit = true;
     unlitScene.add(Mesh.from(geometry, unlit));
     await renderer.uploadScene(unlitScene, [{ geometry, asset: cooked.asset }]);

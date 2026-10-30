@@ -1,6 +1,6 @@
 import type { GeometryAssetPackage } from "../assets/GeometryAssetPackage.js";
 import { computeIndexedPackedHierarchyWorkCapacity } from "../geometry/GeometryHierarchy.js";
-import type { StandardShadeMaterial } from "../material/StandardShadeMaterial.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
 import type { PackedSceneSource } from "./GpuRenderWorld.js";
 import { gpuMeshletWorkQueueByteLength } from "./GpuMeshletRasterWorkAbi.js";
 
@@ -27,7 +27,7 @@ export interface SceneResidencyManifest {
   readonly schemaVersion: typeof SCENE_RESIDENCY_MANIFEST_SCHEMA_VERSION;
   readonly source: PackedSceneSource;
   readonly packages: readonly GeometryAssetPackage[];
-  readonly materials: readonly StandardShadeMaterial[];
+  readonly materials: readonly StandardMaterial[];
   readonly packageContentHashes: readonly string[];
   readonly totals: SceneResidencyTotals;
 }

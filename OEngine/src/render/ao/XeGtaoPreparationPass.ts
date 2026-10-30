@@ -2,7 +2,7 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { GPUCameraState } from "../GPUCameraState.js";
 import { XE_GTAO_PREP_BYTES, packXeGtaoPreparation, type XeGtaoTuning } from "./XeGtaoPreparationAbi.js";
@@ -159,7 +159,7 @@ export class XeGtaoPreparationPass {
       "XeGTAO/update preparation constants",
       input.frame,
       (frame, _resources, context) => {
-        const command = context.encoder as ShadeGPUCommandContext;
+        const command = context.encoder as GPUCommandContext;
         const values = packXeGtaoPreparation({
           width: input.width,
           height: input.height,
@@ -184,7 +184,7 @@ export class XeGtaoPreparationPass {
         ],
       });
       this.dispatch(
-        context.encoder as ShadeGPUCommandContext,
+        context.encoder as GPUCommandContext,
         "XeGTAO/generate view normals",
         this.normalPipeline,
         group,
@@ -218,7 +218,7 @@ export class XeGtaoPreparationPass {
         ],
       });
       this.dispatch(
-        context.encoder as ShadeGPUCommandContext,
+        context.encoder as GPUCommandContext,
         "XeGTAO/prefilter weighted view depth",
         this.prefilterPipeline,
         group,
@@ -266,7 +266,7 @@ export class XeGtaoPreparationPass {
         });
         const dimensions = size(mip);
         this.dispatch(
-          context.encoder as ShadeGPUCommandContext,
+          context.encoder as GPUCommandContext,
           `XeGTAO/weighted depth mip ${mip}`,
           this.reducePipeline,
           group,
@@ -290,7 +290,7 @@ export class XeGtaoPreparationPass {
   }
 
   private dispatch(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     label: string,
     pipeline: PreparedComputePipeline,
     group: GPUBindGroup,

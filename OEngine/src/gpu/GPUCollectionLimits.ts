@@ -2,7 +2,7 @@
  * GPUCollectionLimits：负责 GPU 资源、数据上传或 GPU 驱动渲染基础设施。
  */
 
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GPUBufferAllocator } from "./GPUBufferAllocator.js";
 import { recordGpuReadback, submitGpuCommands, writeGpuBuffer } from "./GpuQueueEvidence.js";
 
@@ -71,7 +71,7 @@ export class GPUCollectionStatistics {
     this.upload();
   }
 
-  record(command: ShadeGPUCommandContext, column: number, source: GPUBuffer, sourceOffset = 0): void {
+  record(command: GPUCommandContext, column: number, source: GPUBuffer, sourceOffset = 0): void {
     if (this.stat_buffer.mapState !== "unmapped") return;
     const row = this.cursors[column] ?? 0;
     this.cursors[column] = (row + 1) % this.historyLength;
@@ -84,7 +84,7 @@ export class GPUCollectionStatistics {
     );
   }
 
-  async readback_explicit(command: ShadeGPUCommandContext, allocator: GPUBufferAllocator): Promise<void> {
+  async readback_explicit(command: GPUCommandContext, allocator: GPUBufferAllocator): Promise<void> {
     const size = this.stat_buffer.size;
     const readback = allocator.get(
       {
@@ -175,7 +175,7 @@ export class GPUCollectionLimits {
   }
 
   record(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     kind: GPUCollectionKind,
     source: GPUBuffer,
     sourceOffset = 0,
@@ -183,7 +183,7 @@ export class GPUCollectionLimits {
     this.stats.record(command, kind, source, sourceOffset);
   }
 
-  async update(command: ShadeGPUCommandContext, allocator: GPUBufferAllocator): Promise<void> {
+  async update(command: GPUCommandContext, allocator: GPUBufferAllocator): Promise<void> {
     await this.stats.readback_explicit(command, allocator);
     this.resetFollowingLimitsAfterGrowth();
     this.snapshotLimits();

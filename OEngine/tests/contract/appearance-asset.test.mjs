@@ -6,7 +6,7 @@ import {
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { cookAppearanceMipProduct } from "../../.test-dist/material/AppearanceMipCooker.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 import {
   writeAppearanceAssetPackage,
   openAppearanceAssetPackage,
@@ -25,7 +25,7 @@ const source = {
 function product(precision = "float16") {
   const g = new AppearanceGraphBuilder(),
     uv = g.input("uv0", 2, "surface", undefined, "uv0");
-  const sample = g.texture(snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb"), uv);
+  const sample = g.texture(snapshotAppearanceTexture(new Texture(), "linear-rgb"), uv);
   for (const [name, channels] of [
     ["r", [0]],
     ["rg", [0, 1]],

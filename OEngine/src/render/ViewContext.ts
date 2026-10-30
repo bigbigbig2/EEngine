@@ -5,7 +5,7 @@ import { RendererMetric } from "../devtools/RendererInstrumentation.js";
 
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import type { GPUSceneEnvironmentContext } from "../gpu/GPUSceneEnvironmentContext.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { WGSL_mat4x4f, WGSL_u32, WGSL_vec2f } from "../core/WebGPUTypes.js";
 import { StructType } from "../core/WgslStruct.js";
 import { writeWgslToBuffer } from "../core/WgslBufferIO.js";
@@ -118,7 +118,7 @@ export class GPUViewContext {
     return 0;
   }
 
-  update_uniforms(command: ShadeGPUCommandContext): void {
+  update_uniforms(command: GPUCommandContext): void {
     mat4FromTranslationScale(
       this.viewportMatrix,
       { x: 0.5 * this.width, y: 0.5 * this.height, z: 0 },
@@ -140,7 +140,7 @@ export class GPUViewContext {
     command.writeBuffer(this.uniform_buffer, 0, this.uniformData, 0, this.uniformData.byteLength);
   }
 
-  update(command: ShadeGPUCommandContext): void {
+  update(command: GPUCommandContext): void {
     this.camera.update(command);
     if (this.frame_index === 0) {
       // First frame (also a retry after abort): motion starts from the current
@@ -158,7 +158,7 @@ export class GPUViewContext {
     command.diagnostics?.add(RendererMetric.ViewPrepareCount, 1);
   }
 
-  finish_frame(command: ShadeGPUCommandContext, hzbFrameIndex = this.frame_index): void {
+  finish_frame(command: GPUCommandContext, hzbFrameIndex = this.frame_index): void {
     // The GPU copy belongs to this frame encoder. Its CPU mirror and the view
     // counter become visible only if that encoder is actually submitted.
     command.gpu_encoder.copyBufferToBuffer(

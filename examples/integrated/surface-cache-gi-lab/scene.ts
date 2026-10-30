@@ -3,7 +3,7 @@ import {
   Mesh,
   PointLight,
   Scene,
-  StandardShadeMaterial
+  StandardMaterial
 } from "../../../OEngine/src/index.ts";
 import type { PhysicalLightingDiagnostic } from "../../../OEngine/src/index.ts";
 import { calendarSunDirection } from "./sun-calendar.ts";
@@ -113,8 +113,8 @@ export const EXPERIMENTS: Record<
   }
 };
 
-function material(name: string, color: Triple, metallic = 0, roughness = 0.85): StandardShadeMaterial {
-  const value = new StandardShadeMaterial();
+function material(name: string, color: Triple, metallic = 0, roughness = 0.85): StandardMaterial {
+  const value = new StandardMaterial();
   value.name = name;
   value.diffuse_color.set(...color, 1);
   value.metallic_factor = metallic;

@@ -6,8 +6,8 @@ import {
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
 
 function program(factor, binding) {
@@ -20,7 +20,7 @@ function program(factor, binding) {
 }
 
 test("straight-line WGSL uses one decoded fetch, parameter data, and exact output slots", () => {
-  const binding = snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb");
+  const binding = snapshotAppearanceTexture(new Texture(), "linear-rgb");
   const p = program(0.4, binding);
   assert.deepEqual({ ...p.outputs }, { value: [0, 1], alpha: [2] });
   assert.equal(p.outputCount, 3);
@@ -31,13 +31,13 @@ test("straight-line WGSL uses one decoded fetch, parameter data, and exact outpu
 });
 
 test("the same optimized profile reuses shader topology across instance factor/texture changes", () => {
-  const p = program(0.4, snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb"));
-  const q = program(0.7, snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb", [0.2, 0.3]));
+  const p = program(0.4, snapshotAppearanceTexture(new Texture(), "linear-rgb"));
+  const q = program(0.7, snapshotAppearanceTexture(new Texture(), "linear-rgb", [0.2, 0.3]));
   assert.equal(p.key, q.key);
   assert.notDeepEqual(p.constants, q.constants);
   assert.notEqual(
     p.key,
-    program(0.4, snapshotAppearanceTexture(new ShadeTexture(), "srgb-rgb")).key,
+    program(0.4, snapshotAppearanceTexture(new Texture(), "srgb-rgb")).key,
   );
 });
 
@@ -51,8 +51,8 @@ test("zero demanded outputs produce a legal non-dispatched WGSL shape", () => {
 });
 
 test("material data provenance prevents numeric coincidences from creating per-instance shader shapes", () => {
-  const a = new StandardShadeMaterial(),
-    b = new StandardShadeMaterial();
+  const a = new StandardMaterial(),
+    b = new StandardMaterial();
   a.diffuse_color.set(0.5, 0.5, 0.5, 0.5);
   a.specular_color_factor.set(0.5, 0.5, 0.5);
   b.diffuse_color.set(0.2, 0.3, 0.4, 0.8);

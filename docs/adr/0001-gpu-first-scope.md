@@ -2,7 +2,7 @@
 id: adr/0001-gpu-first-scope
 state: current
 verifies:
-  - project/workstreams/active
+  - docs/README.md
 ---
 # ADR-0001: GPU-first 产品范围
 

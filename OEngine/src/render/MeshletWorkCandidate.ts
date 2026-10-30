@@ -7,7 +7,7 @@ import type {
   ResourceAccounting,
   ResourceHandle as AccountingResourceHandle
 } from "../gpu/ResourceAccounting.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GpuAssetBindings } from "../gpu/GpuAssetStore.js";
 import { planBoundedGpuWorkStream } from "../gpu/BoundedGpuWorkProtocol.js";
 import { MESHLET_BUCKET_SETTINGS_STRIDE } from "../gpu/GpuMeshletRasterWorkAbi.js";
@@ -466,7 +466,7 @@ export class MeshletWorkCandidate {
     );
   }
 
-  encode(command: ShadeGPUCommandContext, prepared: PreparedMeshletWorkCandidate): void {
+  encode(command: GPUCommandContext, prepared: PreparedMeshletWorkCandidate): void {
     const state = this.requireState(prepared);
     // Hierarchy leaf/triangle expansion has its own selection count. The native
     // meshlet route replaces it with validated candidates before reservation.
@@ -1037,7 +1037,7 @@ export class VirtualGeometryMeshletWorkCandidate {
   }
 
   encode(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     prepared: PreparedMeshletWorkCandidate,
     shadowTiles?: GPUBuffer
   ): void {

@@ -5,8 +5,8 @@ import {
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { lowerStandardAppearanceGraph } from "../../.test-dist/material/StandardAppearanceGraph.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
 import { AppearanceProgramRegistry } from "../../.test-dist/gpu/AppearanceProgramRegistry.js";
 import {
@@ -134,7 +134,7 @@ function reference(graph, inputs, edits = {}, bindingSet = 0) {
 }
 
 function fixtures() {
-  const texture = new ShadeTexture();
+  const texture = new Texture();
   const roles = ["base", "normal", "orm", "emissive", "coat", "coatRoughness", "coatNormal"];
   const samples = roles.map((role) => ({
     role,
@@ -146,7 +146,7 @@ function fixtures() {
     rotation: 0.29,
     equivalentSample: 0
   }));
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   material.metallic_factor = 0.7;
   material.roughness_factor = 0.6;
   material.normal_scale = 0.8;

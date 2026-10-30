@@ -33,9 +33,9 @@ verifies:
 
 ## 当前代码ownership
 
-2026-10-20：本页只记录当前源码ownership，不代表最终集成通过或性能资格。唯一目标和阶段要求由[workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml)指向的设计/执行决定；不再把旧BC网络产品事实写成当前实现。
+2026-10-20：本页只记录当前源码ownership，不代表最终集成通过或性能资格。唯一目标和阶段要求由[文档导航](../README.md)指向的设计/执行决定；不再把旧BC网络产品事实写成当前实现。
 
-普通与VT共用schema4图片目录和`ImageTextureSource`。目录/recipe/来源身份、逻辑mip、semantic/target、image/exact item由`ImageTextureProduct`定义；`ImageTexturePages`拥有immutable空间索引和完整页依赖。`ShadeTexture.fromImageSource`是cooked纹理入口，不再提供旧Product/tiled factory。source只拥有准备session，不创建长期GPU资源，close退休其CPU工作。
+普通与VT共用schema4图片目录和`ImageTextureSource`。目录/recipe/来源身份、逻辑mip、semantic/target、image/exact item由`ImageTextureProduct`定义；`ImageTexturePages`拥有immutable空间索引和完整页依赖。`Texture.fromImageSource`是cooked纹理入口，不再提供旧Product/tiled factory。source只拥有准备session，不创建长期GPU资源，close退休其CPU工作。
 
 `CookedAssetPreparation`和现有`AssetWorkerPool`统一拥有IO、Worker、credit和image/exact receipt；不另建图片线程池。离线工具从canonical生成AVIF，合法Web输入经新冷导入成为图片item；canonical重采样和KTX冷输入解码是新链依赖，不是最终BC产品直接上传。几何已切为OEGPACK4/source-exact SoA4与Worker协议6，Zstd完整decoder由同一准备链按需加载，不保留旧几何ABI入口。
 

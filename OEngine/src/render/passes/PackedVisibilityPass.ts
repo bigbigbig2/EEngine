@@ -1,6 +1,6 @@
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
 import type { VsmDirectionalFrameConstants } from "../vsm/VsmReceiverDemandPass.js";
 import type { PreparedShadowGeometry } from "../ShadowGeometryWork.js";
@@ -406,7 +406,7 @@ export class PackedVisibilityPass {
   }
 
   /** Retires all prepared hierarchy bindings for a Packed Scene in queue order. */
-  release(runtime: GpuRenderWorldRuntime, command: ShadeGPUCommandContext): void {
+  release(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
     const late = this.currentHzbPrepared.get(runtime);
     if (late !== undefined) {
       this.currentHzbPrepared.delete(runtime);
@@ -446,7 +446,7 @@ export class PackedVisibilityPass {
 
   private encodeHierarchy(
     job: PackedVisibilityJob,
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     camera: GPUBuffer,
     counters: GPUBuffer,
     visibilityKey: GPUTextureView,
@@ -556,7 +556,7 @@ export class PackedVisibilityPass {
     job: PackedVisibilityPrepareJob,
     counters: GPUBuffer,
     camera: GPUBuffer,
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
   ): PreparedPackedVisibility {
     const geometryWorkBudget = normalizeGeometryWorkBudget(
       job.geometryWorkBudget ?? DEFAULT_GEOMETRY_WORK_BUDGET,
@@ -763,7 +763,7 @@ export class PackedVisibilityPass {
     workSet: VisibilityWorkSet,
     camera: GPUBuffer,
     counters: GPUBuffer,
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
   ): PreparedTemporalOcclusion | null {
     const config = job.currentHzbLateRecheck ?? null;
     const work = workSet.meshletWorkCandidate;
@@ -816,7 +816,7 @@ export class PackedVisibilityPass {
     return prepared;
   }
 
-  private retirePrepared(workSet: VisibilityWorkSet, command: ShadeGPUCommandContext): void {
+  private retirePrepared(workSet: VisibilityWorkSet, command: GPUCommandContext): void {
     command.destroyAfterGpuDone({
       destroy: () => {
         this.instanceTransforms.release(workSet.frameInstances);
@@ -892,11 +892,11 @@ export function packedVisibilityAttachmentDescriptor(width: number, height: numb
   });
 }
 
-function requireCommand(value: unknown): ShadeGPUCommandContext {
+function requireCommand(value: unknown): GPUCommandContext {
   if (value && typeof value === "object" && "isGPUCommandContext" in value) {
-    return value as ShadeGPUCommandContext;
+    return value as GPUCommandContext;
   }
-  throw new Error("PackedVisibilityPass requires ShadeGPUCommandContext");
+  throw new Error("PackedVisibilityPass requires GPUCommandContext");
 }
 
 function normalizeMeshletCandidateCapacity(value: number | undefined, defaultCapacity: number): number {

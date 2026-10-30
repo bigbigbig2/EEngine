@@ -3,8 +3,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fixtureImageSource } from "../oracle/texture-fixture.mjs";
 import { TextureResidency } from "../../.test-dist/gpu/TextureResidency.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 const tick = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 function deferred() {
@@ -140,8 +140,8 @@ async function material(seed = 1) {
   // Structural GPU-owner checks inject already admitted exact-sized inputs.
   // Real assigned-Worker provenance is covered by image-texture-preparation.
   cold.source.read = async (ids) => ids.map((id) => ({item: cold.source.directory.items[id], close() {}}));
-  const material = new StandardShadeMaterial();
-  material.texture_albedo = ShadeTexture.fromImageSource(cold.source);
+  const material = new StandardMaterial();
+  material.texture_albedo = Texture.fromImageSource(cold.source);
   return {material, cold};
 }
 async function publish(owner, f, material) {
@@ -192,11 +192,11 @@ for (const rejectFence of [false, true]) {
   });
 }
 test("cold encoded image signatures select the new import owner", async () => {
-  const { ShadeImage } = await import("../../.test-dist/texture/ShadeImage.js");
+  const { TextureImage } = await import("../../.test-dist/texture/TextureImage.js");
   for (const [bytes, mime] of [
     [[137,80,78,71,13,10,26,10], "image/png"], [[255,216,255], "image/jpeg"],
     [[82,73,70,70,0,0,0,0,87,69,66,80], "image/webp"],
     [[171,75,84,88,32,50,48,187,13,10,26,10], "image/ktx2"]
-  ]) assert.equal(ShadeImage.fromEncodedImage(new Uint8Array(bytes).buffer, "").encoded_mime_type, mime);
-  assert.throws(() => ShadeImage.fromEncodedImage(new ArrayBuffer(1), ""), /signature/);
+  ]) assert.equal(TextureImage.fromEncodedImage(new Uint8Array(bytes).buffer, "").encoded_mime_type, mime);
+  assert.throws(() => TextureImage.fromEncodedImage(new ArrayBuffer(1), ""), /signature/);
 });

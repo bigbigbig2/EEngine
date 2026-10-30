@@ -4,8 +4,8 @@ import {
   Renderer,
   Scene,
   RenderDebugView,
-  ShadeImage,
-  ShadeTexture,
+  TextureImage,
+  Texture,
   type PhysicalLightingDiagnostic
 } from "../../../OEngine/src/index.ts";
 import { Sampler2D } from "../../../OEngine/src/texture/Sampler2D.ts";
@@ -64,13 +64,13 @@ let lastCapture: ReturnType<typeof report> | undefined;
 const gpuErrors: string[] = [];
 const base = "/modules/xegtao-living-room/assets/";
 
-function neutralEnvironment(): ShadeTexture {
+function neutralEnvironment(): Texture {
   // A constant octahedral radiance field needs no external HDR or sky effect.
   const sampler = Sampler2D.uint16(4, 16, 16);
   sampler.data.fill(0x3c00); // binary16 1.0, including alpha.
-  const image = ShadeImage.fromSampler2D(sampler);
+  const image = TextureImage.fromSampler2D(sampler);
   image.color_space = 2;
-  return ShadeTexture.from(image);
+  return Texture.from(image);
 }
 scene.lights.environment = neutralEnvironment();
 

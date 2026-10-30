@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { Color } from "../../.test-dist/core/Color.js";
 import { observeNativeMaterial } from "../../.test-dist/material/NativeMaterialMutation.js";
 
 test("shared authored components, replacement, numeric inputs and detachment notify live scenes", () => {
-  const a = new StandardShadeMaterial(),
-    b = new StandardShadeMaterial();
+  const a = new StandardMaterial(),
+    b = new StandardMaterial();
   b.diffuse_color = a.diffuse_color;
   let first = 0,
     second = 0;

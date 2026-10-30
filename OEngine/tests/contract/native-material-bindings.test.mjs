@@ -20,7 +20,7 @@ import {
   planNativeMaterialPhysicalBanks,
   nativeMaterialRequiredBanks,
 } from "../../.test-dist/gpu/NativeMaterialPhysicalBanks.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 
 globalThis.GPUShaderStage = { COMPUTE: 4, FRAGMENT: 2 };
 
@@ -51,7 +51,7 @@ test("diffuse projection retains custom normal/coat/emissive dependencies and re
 });
 
 function fixture() {
-  const texture = new ShadeTexture();
+  const texture = new Texture();
   const builder = new AppearanceGraphBuilder();
   const uv = builder.input("uv0", 2, "surface", undefined, "uv0");
   const sampled = builder.texture(snapshotAppearanceTexture(texture, "linear-rgb"), uv);

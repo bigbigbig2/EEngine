@@ -2,17 +2,17 @@
  * GPUTextureManager：负责 GPU 资源、数据上传或 GPU 驱动渲染基础设施。
  */
 
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
-import { ShadeTextureFlags } from "../texture/ShadeTextureFlags.js";
+import type { Texture } from "../texture/Texture.js";
+import { TextureFlags } from "../texture/TextureFlags.js";
 import { GPUTextureContext } from "./GPUTextureContext.js";
 import { id, nativeTextureDescriptor } from "./GPUTextureDescriptors.js";
-import { requireShadeImage, shadeTextureDescriptor, uploadShadeImage } from "./GPUTextureUpload.js";
+import { requireTextureImage, shadeTextureDescriptor, uploadTextureImage } from "./GPUTextureUpload.js";
 import { MipmapGenerator } from "./MipmapGenerator.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 
 export class GPUTextureManager {
-  private readonly byShadeTexture = new Map<ShadeTexture, GPUTextureContext>();
+  private readonly byTexture = new Map<Texture, GPUTextureContext>();
   private readonly shared = new Map<string, GPUTextureContext>();
   readonly mipmaps: MipmapGenerator;
 
@@ -23,25 +23,25 @@ export class GPUTextureManager {
     this.mipmaps = new MipmapGenerator(graphics);
   }
 
-  obtain(texture: ShadeTexture): GPUTextureContext {
-    let context = this.byShadeTexture.get(texture);
+  obtain(texture: Texture): GPUTextureContext {
+    let context = this.byTexture.get(texture);
     if (context === undefined) {
-      context = this.contextFromShadeTexture(texture);
-      this.byShadeTexture.set(texture, context);
+      context = this.contextFromTexture(texture);
+      this.byTexture.set(texture, context);
     }
     return context;
   }
 
-  contextFromShadeTexture(texture: ShadeTexture): GPUTextureContext {
-    const image = requireShadeImage(texture);
+  contextFromTexture(texture: Texture): GPUTextureContext {
+    const image = requireTextureImage(texture);
     const descriptor = shadeTextureDescriptor(texture);
     const key = sharedTextureKey(image.id, descriptor);
     const existing = this.shared.get(key);
     if (existing !== undefined) return existing;
 
     const context = this.contextFromDescriptor(descriptor);
-    uploadShadeImage(image, context.gpu_texture, this.device.queue);
-    if ((texture.flags & ShadeTextureFlags.GenerateMipMaps) !== 0) {
+    uploadTextureImage(image, context.gpu_texture, this.device.queue);
+    if ((texture.flags & TextureFlags.GenerateMipMaps) !== 0) {
       this.mipmaps.schedule(context.gpu_texture, descriptor, texture.mipmapGenerationFilter);
     }
     this.shared.set(key, context);
@@ -52,7 +52,7 @@ export class GPUTextureManager {
     return new GPUTextureContext(this.device, nativeTextureDescriptor(descriptor));
   }
 
-  update(command?: ShadeGPUCommandContext): void {
+  update(command?: GPUCommandContext): void {
     this.mipmaps.update(1, command);
   }
 
@@ -71,12 +71,12 @@ export class GPUTextureManager {
   destroy(): void {
     // Descriptor-created contexts are borrowed by RenderTargets and destroyed
     // there. Only imported image contexts and the cold mip owner belong here.
-    const contexts = new Set([...this.shared.values(), ...this.byShadeTexture.values()]);
+    const contexts = new Set([...this.shared.values(), ...this.byTexture.values()]);
     for (const context of contexts) {
       context.destroy();
     }
     this.shared.clear();
-    this.byShadeTexture.clear();
+    this.byTexture.clear();
     this.mipmaps.destroy();
   }
 }

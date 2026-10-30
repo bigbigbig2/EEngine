@@ -8,27 +8,27 @@ import { bufferCopyStride, hashString } from "../core/memoryUtils.js";
 import { fmin } from "../core/math/mathUtils.js";
 import { DATA_TYPE_BYTE_SIZE, enumKeyOf } from "../core/TableSpec.js";
 import {
-  ShadeDataType,
-  type ShadeDataTypeName,
+  DataType,
+  type DataTypeName,
   inferDataTypeFromArray,
   ctorFromDataType,
-} from "../texture/ShadeDataType.js";
+} from "../texture/DataType.js";
 import type { BinaryReader } from "../loaders/BinaryReader.js";
 
 export class AttributeSpec {
   name = "";
-  type: ShadeDataTypeName = ShadeDataType.Float32;
+  type: DataTypeName = DataType.Float32;
   itemSize = 1;
   normalized = false;
 
   static from(
-    type: ShadeDataTypeName | string,
+    type: DataTypeName | string,
     itemSize: number,
     normalized = false,
     name = "",
   ): AttributeSpec {
     const s = new AttributeSpec();
-    s.fromJSON({ name, type: type as ShadeDataTypeName, itemSize, normalized });
+    s.fromJSON({ name, type: type as DataTypeName, itemSize, normalized });
     return s;
   }
 
@@ -50,7 +50,7 @@ export class AttributeSpec {
     normalized?: boolean;
   }): void {
     this.name = e;
-    this.type = t as ShadeDataTypeName;
+    this.type = t as DataTypeName;
     this.itemSize = n;
     this.normalized = r;
   }
@@ -72,7 +72,7 @@ export class AttributeSpec {
   toString(): string {
     let e = "";
     if (this.name !== "") e += `${this.name}:`;
-    e += `${this.itemSize}x${enumKeyOf(ShadeDataType as unknown as Record<string, unknown>, this.type) ?? this.type}`;
+    e += `${this.itemSize}x${enumKeyOf(DataType as unknown as Record<string, unknown>, this.type) ?? this.type}`;
     if (this.normalized) e += "-norm";
     return e;
   }
@@ -226,7 +226,7 @@ export class Attribute {
   static from(e: ArrayLike<number> & { length: number; constructor: unknown }, t = 1, n = ""): Attribute {
     const r = inferDataTypeFromArray(e as unknown as ArrayBufferView);
     const s = new Attribute();
-    s.spec.type = r as ShadeDataTypeName;
+    s.spec.type = r as DataTypeName;
     s.spec.name = n;
     s.spec.itemSize = t;
     s.count = e.length / t;

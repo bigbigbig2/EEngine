@@ -1,6 +1,6 @@
 import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import {
   virtualTextureFeedbackLayout,
   VT_PAGE_CAPACITY,
@@ -152,7 +152,7 @@ export class VirtualTextureFeedback<T> {
     void this.ready.catch(fail);
   }
 
-  begin(command: ShadeGPUCommandContext, frame: number, view: number, snapshot: T, pages: number): GPUBuffer {
+  begin(command: GPUCommandContext, frame: number, view: number, snapshot: T, pages: number): GPUBuffer {
     if (this.stopped || this.active) {
       throw new Error("VT feedback owner is stopped or has an unclosed frame");
     }
@@ -221,7 +221,7 @@ export class VirtualTextureFeedback<T> {
     return slot.gpu;
   }
 
-  end(command: ShadeGPUCommandContext): void {
+  end(command: GPUCommandContext): void {
     const slot = this.active;
     if (!slot) {
       return;

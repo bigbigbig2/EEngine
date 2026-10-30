@@ -5,13 +5,13 @@ verifies:
   files:
     - docs/next-design/eengine-extreme-web-asset-compression-2026-10.md
     - docs/porting/next-renderer.md
-    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - docs/README.md
     - OEngine/src/assets
     - OEngine/src/material
     - OEngine/src/gpu
     - OEngine/src/shaders
     - OEngine/src/render/program/FrameProgramLowering.ts
-    - OEngine/src/framegraph/ShadeGPUCommandContext.ts
+    - OEngine/src/framegraph/GPUCommandContext.ts
     - OEngine/tools
     - OEngine/tests
     - tools/gpu-oracle/registry.mjs
@@ -140,12 +140,12 @@ IO/hash校验、pixel/尺寸/CICP/静态profile检查后解码，转移独占Ima
 | 架构面 | 当前新owner/入口 | 必须闭合 |
 | --- | --- | --- |
 | canonical、AVIF、部署 | `ImageTextureCook/Import/KtxImport/Resample`、tools/texture-codec、`cook-offline-scene.mjs` | 新语义/目录/完整mip或base-only、tail、source/cache identity、离线/合法Web输入；只实现工具，不跑场景cook |
-| 产品与公开来源 | `ImageTextureProduct/Pages/Source`、ShadeTexture及公开导出 | 新source/receipt/lifecycle；旧schema前置拒绝，无adapter |
+| 产品与公开来源 | `ImageTextureProduct/Pages/Source`、Texture及公开导出 | 新source/receipt/lifecycle；旧schema前置拒绝，无adapter |
 | 统一准备层 | `codec/CookedAssetProtocol.ts`、`CookedAssetPreparation.ts`、Worker/pool/credit/cache | image/exact/geometry有限表示、transfer、去重请求/公平性、峰值/取消/重试 |
 | GPU转码 | 新recorder、pipeline/input/scratch owner、真实command接口 | 所有格式、mip、复制、层/区域、能力/容量、abort/fence |
 | 普通与VT Residency | `TextureResidency.ts`、`VirtualTextureResidency.ts`、texture refs/banks | mandatory/渐进、owner cell→页装配、mapping/victim、失效/退休 |
 | 材质与全部消费者 | native material graph/codegen、Surface、coverage、VSM/shadow、query/SCGI实际采样点 | BC5重建和通道含义一致，alpha/UV依赖完整，绑定/重置/neutral层正确 |
-| 帧和scene事务 | `FrameProgramLowering.ts`、`ShadeGPUCommandContext.ts`及真实scene publication owner | 正常提交顺序，不私有submit/等待GPU控制，不公开半初始化产品 |
+| 帧和scene事务 | `FrameProgramLowering.ts`、`GPUCommandContext.ts`及真实scene publication owner | 正常提交顺序，不私有submit/等待GPU控制，不公开半初始化产品 |
 | 入口与部署 | hello、现有Dungeon/Bistro cooked入口、manifest/fixtures | 加载/部署代码只认新合同，删除旧引用及旧资产部署入口；实际全量recook/生成manifest和部署验证放E5；hello不强开VT/VSM |
 
 ### 5.2 普通纹理子闭包
@@ -335,7 +335,7 @@ Architecture review核对唯一生产owner/writer、完整层和精确面、输�
 ### E2施工中：2026-10-20执行节奏纠正
 
 - 用户要求停止当前施工并先调整流程。本次已停止尚在运行的Bistro完整cook及其本轮子进程；不继续实现、启动GPU oracle或全路径检查。未完成cook的目录不能当作最终部署产物。
-- 源码核对：旧`TextureProduct.ts`、`TiledTextureProduct.ts`、`TiledTextureSource.ts`及旧texture cook/transport/cache/decoder生产入口已删除；新`ShadeTexture`、普通/VT residency以图片source为输入。未发现新旧纹理生产主链并联，但旧`vendor/pc-texture/basis_bc`、`vendor/tiled-zstd`、专用构建/历史可执行工具和部分测试/资产清理尚未完成，故E2不能称完成。
+- 源码核对：旧`TextureProduct.ts`、`TiledTextureProduct.ts`、`TiledTextureSource.ts`及旧texture cook/transport/cache/decoder生产入口已删除；新`Texture`、普通/VT residency以图片source为输入。未发现新旧纹理生产主链并联，但旧`vendor/pc-texture/basis_bc`、`vendor/tiled-zstd`、专用构建/历史可执行工具和部分测试/资产清理尚未完成，故E2不能称完成。
 - 新路径确有独立canonical resampler及KTX冷输入解码；它们不等于旧产品兼容桥，但其来源/部署/依赖边界仍须按E2新owner清理。几何V3在E4前仍是该资产类别唯一当前owner，不是新几何ABI的兼容fallback；E4同切时删除，不在本次流程调整中盲删未替换模块。
 - 此前hello和Dungeon完整recook及较多GPU检查已提前运行，属于执行节奏偏离，不据此要求重跑或追加前置全链验收。现有工作区改动/原始结果保留，不回滚、不冒称最终集成通过；最终资产和部署在E5按最终合同统一生成/核验。
 - 后续E2以新代码完整接线、旧路径/专用依赖直接删除、设计对照及少量最小检查收口；完整cook、全部采样/反馈/生命周期组合、示例画面和报告归E5。本次仅调整流程，不自动跨入E3，也不提高来源adoption/质量/性能状态。

@@ -19,8 +19,8 @@ const { decodeGeometryProductPageRecordV1 } = await import(
 const { BoxGeometry } = await import("../../.test-dist/geometry/BoxGeometry.js");
 const { Scene } = await import("../../.test-dist/scene/Scene.js");
 const { Mesh } = await import("../../.test-dist/scene/Mesh.js");
-const { StandardShadeMaterial } = await import("../../.test-dist/material/StandardShadeMaterial.js");
-const { ShadeTransparencyMode } = await import("../../.test-dist/material/enums.js");
+const { StandardMaterial } = await import("../../.test-dist/material/StandardMaterial.js");
+const { TransparencyMode } = await import("../../.test-dist/material/enums.js");
 
 const MODULE_URL = "../../src/assets/web-cook/wasm/vendor/oengine-web-geometry-cooker.mjs";
 const WASM_URL = new URL(
@@ -53,7 +53,7 @@ function meshScene({ materials = 1, geometry = () => new BoxGeometry(2, 2, 2) } 
   for (let index = 0; index < materials; index++) {
     const mesh = new Mesh();
     mesh.geometry = geometry();
-    const material = new StandardShadeMaterial();
+    const material = new StandardMaterial();
     material.diffuse_color.set(0.2 + index * 0.3, 0.4, 0.6, 1);
     mesh.material = material;
     mesh.position.set(index * 4, 0, 0);
@@ -211,7 +211,7 @@ test("the runtime Scene producer rejects unsupported or empty input", async () =
     bounding_box: new Float32Array([-1, -1, -1, 1, 1, 1]),
     bounding_sphere: new Float32Array([0, 0, 0, 1]),
   };
-  mesh.material = new StandardShadeMaterial();
+  mesh.material = new StandardMaterial();
   foreign.add(mesh);
   assert.throws(() => canonicalizeSceneGeometryV1(foreign), /meshlet-packed geometry/u);
   await assert.rejects(
@@ -221,7 +221,7 @@ test("the runtime Scene producer rejects unsupported or empty input", async () =
 
   // Transparency routing must reach the canonical meshlet flags the cooker publishes.
   const scene = meshScene();
-  scene.instances.instances[0].material.transparency_mode = ShadeTransparencyMode.Transparent;
+  scene.instances.instances[0].material.transparency_mode = TransparencyMode.Transparent;
   const canonical = canonicalizeSceneGeometryV1(scene);
   assert.equal(
     canonical.domains[0].meshletFlags & 0x7,

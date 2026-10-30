@@ -2,7 +2,7 @@
 id: adr/0016-d-progressive-texture-residency
 state: current
 verifies:
-  - project/workstreams/active
+  - docs/README.md
 ---
 # ADR-0016-D: Progressive Texture Delivery 与 Physical Residency
 

@@ -4,7 +4,7 @@ import type { RenderDebugView } from "../../debug/RenderDebugView.js";
 import { RenderDebugView as RenderDebugViewValue } from "../../debug/RenderDebugView.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { CachedRenderPipelineDescriptor } from "../../gpu/GPUDescriptorCaches.js";
 import {
@@ -310,7 +310,7 @@ export class RenderDebugViewPass {
         meshletId: view === RenderDebugViewValue.MeshletId,
       },
       (data, resolved, context) => {
-        const command = requireShadeCommandContext(context.encoder);
+        const command = requireGPUCommandContext(context.encoder);
         const lookup = data.packedVisibility?.resolve() ?? null;
         const settings = command.allocateTransientBufferAndLoad(
           new Uint32Array(
@@ -564,7 +564,7 @@ function storageBufferEntry(binding: number): GPUBindGroupLayoutEntry {
   };
 }
 
-function requireShadeCommandContext(value: unknown): ShadeGPUCommandContext {
+function requireGPUCommandContext(value: unknown): GPUCommandContext {
   if (
     value &&
     typeof value === "object" &&
@@ -572,7 +572,7 @@ function requireShadeCommandContext(value: unknown): ShadeGPUCommandContext {
     (value as { isGPUCommandContext?: unknown }).isGPUCommandContext === true &&
     "constructRenderPass" in value
   ) {
-    return value as ShadeGPUCommandContext;
+    return value as GPUCommandContext;
   }
-  throw new Error("RenderDebugViewPass requires ShadeGPUCommandContext");
+  throw new Error("RenderDebugViewPass requires GPUCommandContext");
 }

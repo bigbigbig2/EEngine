@@ -2,7 +2,7 @@ import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import { PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
 import { GpuBindGroupResourceCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { resolveDepthAttachmentView, resolveTextureView } from "../RenderTargetViews.js";
@@ -90,7 +90,7 @@ export class AuthoredEnvironmentBackgroundPass {
   ): ResourceId {
     this.preparedPipeline ??= this.pipeline.requirePrepared();
     const pass = graph.add("Environment/Authored HDR background", input, (data, resources, context) => {
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       const output = resources.get(data.hdr) as GPUTexture & { gpu_texture?: GPUTexture };
       const outputTexture = output.gpu_texture ?? output;
       const source = resolveTextureView(resources.get(data.source));

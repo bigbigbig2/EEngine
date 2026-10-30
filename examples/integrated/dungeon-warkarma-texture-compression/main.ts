@@ -24,7 +24,7 @@ import {
 import { DungeonFramePacing } from "./frame-pacing.ts";
 import { createTextureQualityReader } from "./texture-quality.ts";
 import { dungeonResourceBudget } from "./resource-budget.ts";
-import { ShadeTransparencyMode } from "../../../OEngine/src/material/enums.ts";
+import { TransparencyMode } from "../../../OEngine/src/material/enums.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
 import {
   createElement,
@@ -115,7 +115,7 @@ let renderer: Renderer | undefined;
 let devtoolsHost: ReturnType<typeof createDevToolsHost> | null = null;
 let asset: WebCookRuntimeAsset | undefined;
 let handles: { settled: () => Promise<unknown> } | undefined;
-const coldMaterialBatches = new Set<readonly import("../../../OEngine/src/material/StandardShadeMaterial.ts").StandardShadeMaterial[]>();
+const coldMaterialBatches = new Set<readonly import("../../../OEngine/src/material/StandardMaterial.ts").StandardMaterial[]>();
 let loading: Promise<{ settled: () => Promise<unknown> }> | undefined;
 let cooked: Awaited<ReturnType<typeof loadCookedScene>> | undefined;
 let controls: OrbitControls | undefined;
@@ -184,7 +184,7 @@ function snapshot() {
   const runtime = renderer?.graphics?.render_world.runtime(scene);
   const texture = renderer?.graphics?.texture_residency_if_created?.evidence() ?? null;
   const masks =
-    runtime?.materials.filter((m) => m.transparency_mode === ShadeTransparencyMode.AlphaTested) ?? [];
+    runtime?.materials.filter((m) => m.transparency_mode === TransparencyMode.AlphaTested) ?? [];
   const quality = {
     ...textureQuality.read(runtime ?? undefined),
     maskMaterials: masks.length,
@@ -860,8 +860,7 @@ async function start(): Promise<void> {
   controls.enableDamping = true;
   if (performanceCapture) {
     // Keep the fixed benchmark camera isolated from user input.
-    controls.pointer.stop();
-    controls.keyboard.stop();
+    controls.dispose();
   }
   diagnosticControlsDisabled(false);
   reflectionMaterials.setReady(true);

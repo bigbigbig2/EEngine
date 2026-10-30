@@ -7,13 +7,9 @@
     "format": "node tools/format.mjs --write",
     "format:check": "node tools/format.mjs --check",
     "style": "node tools/style-guard.mjs",
-    "vibe": "node tools/vibe.mjs context .",
-    "vibe:module-check": "node tools/vibe.mjs verify --module",
-    "vibe:final": "node tools/vibe.mjs verify --full",
     "gpu-oracle": "node tools/gpu-oracle.mjs"
   },
   "dependencies": {
-    "mdast-util-from-markdown": "2.0.2",
     "yaml": "^2.8.1"
   },
   "devDependencies": {

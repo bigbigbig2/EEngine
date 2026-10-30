@@ -5,8 +5,8 @@ import {
   PerspectiveCamera,
   RenderDebugView,
   Renderer,
-  ShadeImage,
-  ShadeTexture,
+  TextureImage,
+  Texture,
   type PhysicalLightingDiagnostic
 } from "../../../OEngine/src/index.ts";
 import { Sampler2D } from "../../../OEngine/src/texture/Sampler2D.ts";
@@ -56,13 +56,13 @@ let submittedFps = 0;
 let reflectionProfile: "off" | "base" | "base-coat" = "off";
 const gpuErrors: string[] = [];
 
-function neutralEnvironment(): ShadeTexture {
+function neutralEnvironment(): Texture {
   const sampler = Sampler2D.uint16(4, 16, 16);
   // Constant linear 0.25: readable fallback without washing out reflections.
   sampler.data.fill(0x3400);
-  const image = ShadeImage.fromSampler2D(sampler);
+  const image = TextureImage.fromSampler2D(sampler);
   image.color_space = 2;
-  return ShadeTexture.from(image);
+  return Texture.from(image);
 }
 scene.lights.environment = neutralEnvironment();
 

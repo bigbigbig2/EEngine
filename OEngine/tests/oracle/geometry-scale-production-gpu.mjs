@@ -4,8 +4,8 @@ import { triangleProductFixture } from "../helpers/geometry-product-fixture.mjs"
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
-import { ShadeDrawSide } from "../../.test-dist/material/enums.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { DrawSide } from "../../.test-dist/material/enums.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
 import {
   buildVirtualGeometrySceneSourceV1,
@@ -65,9 +65,9 @@ async function runCase(count, productCount) {
     camera.transform.position.set(0, 0, 4);
     camera.transform.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
-    const material = new StandardShadeMaterial();
+    const material = new StandardMaterial();
     material.is_unlit = true;
-    material.draw_side = ShadeDrawSide.Double;
+    material.draw_side = DrawSide.Double;
     material.diffuse_color.set(0.2, 0.3, 0.1, 1);
     const profile = {
       hasAuthoredVertexColor: false,

@@ -2,7 +2,7 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { FrameGraph, type PassBuilder } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 
 const WGSL = /* wgsl */ `
@@ -225,7 +225,7 @@ export class BloomPass {
       "Bloom/extract threshold",
       { width: extent(1)[0], height: extent(1)[1] },
       (data, res, ctx) => {
-        const c = ctx.encoder as ShadeGPUCommandContext;
+        const c = ctx.encoder as GPUCommandContext;
         const u = c.allocateTransientBufferAndLoad(
           new Uint32Array([data.width, data.height]).buffer,
           GPUBufferUsage.UNIFORM,
@@ -258,7 +258,7 @@ export class BloomPass {
         `Bloom/downsample ${level - 1}`,
         { width: extent(level)[0], height: extent(level)[1] },
         (data, res, ctx) => {
-          const c = ctx.encoder as ShadeGPUCommandContext;
+          const c = ctx.encoder as GPUCommandContext;
           const u = c.allocateTransientBufferAndLoad(
             new Uint32Array([data.width, data.height]).buffer,
             GPUBufferUsage.UNIFORM,
@@ -292,7 +292,7 @@ export class BloomPass {
         `Bloom/upsample ${level}`,
         { width: extent(targetLevel)[0], height: extent(targetLevel)[1] },
         (data, res, ctx) => {
-          const c = ctx.encoder as ShadeGPUCommandContext;
+          const c = ctx.encoder as GPUCommandContext;
           const u = c.allocateTransientBufferAndLoad(
             new Uint32Array([data.width, data.height]).buffer,
             GPUBufferUsage.UNIFORM,
@@ -324,7 +324,7 @@ export class BloomPass {
       "Bloom/composite HDR",
       { width: input.width, height: input.height },
       (data, res, ctx) => {
-        const c = ctx.encoder as ShadeGPUCommandContext;
+        const c = ctx.encoder as GPUCommandContext;
         const u = c.allocateTransientBufferAndLoad(
           new Uint32Array([data.width, data.height]).buffer,
           GPUBufferUsage.UNIFORM,

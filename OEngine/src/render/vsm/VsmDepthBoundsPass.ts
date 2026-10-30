@@ -7,7 +7,7 @@ import {
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import {
   VSM_DEPTH_BOUNDS_WGSL,
   VSM_CASTER_SNAPSHOT_BYTES,
@@ -146,7 +146,7 @@ export class VsmDepthBoundsPass {
   }
   prepareFrame(
     instanceCount: number,
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     state: VsmGenerationState,
     source?: GeometryPageStreamingRuntimeV1 | VirtualGeometryResidency
   ): void {
@@ -315,13 +315,13 @@ export class VsmDepthBoundsPass {
     );
     const produce = graph.add("VSM/caster content invalidation", input, (data, resolved, context) => {
       if (!data.state.rebuildDepth && data.instanceCount === this.submittedInstanceCount) {
-        (context.encoder as ShadeGPUCommandContext).diagnostics?.counterNotApplicable(
+        (context.encoder as GPUCommandContext).diagnostics?.counterNotApplicable(
           "vsmDirtyPagesInvalidated",
           "Unchanged caster source: invalidation producer intentionally skipped"
         );
         return;
       }
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       const groups = Math.max(1, Math.ceil(data.instanceCount / 64));
       const packed = new ArrayBuffer(96);
       new Float32Array(packed).set(data.frame.lightView);

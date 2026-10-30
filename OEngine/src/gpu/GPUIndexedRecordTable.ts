@@ -7,7 +7,7 @@ import { WGSL_u32, type WebGPUType } from "../core/WebGPUTypes.js";
 import { StructType } from "../core/WgslStruct.js";
 import { readWgslValue } from "../core/WgslBufferIO.js";
 import { BinaryReader } from "../loaders/BinaryReader.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { CachedComputePipelineDescriptor } from "./GPUDescriptorCaches.js";
 import { recordGpuReadback, submitGpuCommands } from "./GpuQueueEvidence.js";
 
@@ -139,7 +139,7 @@ export class GPUIndexedRecordTable<T> {
     this.uploadSize += this.uploadRecordSize;
   }
 
-  update(command: ShadeGPUCommandContext): void {
+  update(command: GPUCommandContext): void {
     if (this.uploadSize === 0) return;
 
     this.ensureDestinationCapacity(command, this.occupancy.size());
@@ -220,7 +220,7 @@ export class GPUIndexedRecordTable<T> {
     this.uploadBuffer = new ArrayBuffer(0);
   }
 
-  private ensureDestinationCapacity(command: ShadeGPUCommandContext, slotCount: number): void {
+  private ensureDestinationCapacity(command: GPUCommandContext, slotCount: number): void {
     const recordSize = this.options.recordSizeBytes;
     const requiredSize = slotCount * recordSize;
     const previous = this.buffer;

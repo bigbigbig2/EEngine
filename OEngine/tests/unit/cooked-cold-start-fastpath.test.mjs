@@ -8,8 +8,8 @@ import {
   OegPackProductRevisionSource,
 } from "../../.test-dist/assets/geometry-product/OegPackProductProvider.js";
 import { VirtualGeometryResidency } from "../../.test-dist/gpu/VirtualGeometryResidency.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
 import {
   writeTriangleProductPage,
@@ -215,20 +215,20 @@ test("OegPackV4 coalesced readPages merges contiguous bootstrap page reads and c
 });
 
 test("compileCanonicalMaterial caches unchanged materials and invalidates on mutation", () => {
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   material.roughness_factor = 0.42;
   const first = compileCanonicalMaterial(material);
   const second = compileCanonicalMaterial(material);
-  assert.equal(first, second, "unchanged StandardShadeMaterial must return cached CanonicalMaterial");
+  assert.equal(first, second, "unchanged StandardMaterial must return cached CanonicalMaterial");
 
   material.clearcoat_factor = 0.5;
   const third = compileCanonicalMaterial(material);
-  assert.notEqual(third, first, "mutated StandardShadeMaterial must invalidate cache");
+  assert.notEqual(third, first, "mutated StandardMaterial must invalidate cache");
   assert.equal(third.coatFactor, 0.5);
 });
 
 test("canonical cache distinguishes legal hash collisions and validates nonfinite edits", () => {
-  const material = new StandardShadeMaterial();
+  const material = new StandardMaterial();
   material.roughness_factor = 0;
   material.metallic_factor = 0;
   const hash = material.hash();
@@ -244,8 +244,8 @@ test("canonical cache distinguishes legal hash collisions and validates nonfinit
 });
 
 test("canonical cache observes every sampler field captured by the appearance compiler", () => {
-  const material = new StandardShadeMaterial();
-  const texture = new ShadeTexture();
+  const material = new StandardMaterial();
+  const texture = new Texture();
   material.texture_albedo = texture;
   const fields = [
     "flags",

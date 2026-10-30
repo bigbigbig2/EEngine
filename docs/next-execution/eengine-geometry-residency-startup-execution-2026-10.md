@@ -22,7 +22,7 @@ verifies:
     - OEngine/tests/contract/geometry-compact-capacity.test.mjs
     - OEngine/tests/oracle/native-surface-production-gpu.mjs
     - OEngine/tests/oracle/product-attribute-decode-gpu.mjs
-    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - docs/README.md
 ---
 
 # 几何紧凑驻留与首帧准备：执行计划

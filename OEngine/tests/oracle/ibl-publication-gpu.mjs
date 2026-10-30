@@ -3,7 +3,7 @@ import { GpuAuthoredEnvironment } from "../../.test-dist/gpu/GpuAuthoredEnvironm
 import { PhysicalEnvironmentRuntime } from "../../.test-dist/render/environment/PhysicalEnvironmentRuntime.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import { GPUSamplerCache } from "../../.test-dist/gpu/GPUSamplerCache.js";
-import { ShadeTexture, ShadeImage } from "../../.test-dist/texture/ShadeTexture.js";
+import { Texture, TextureImage } from "../../.test-dist/texture/Texture.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../.test-dist/shaders/native_environment_sample.js";
 import { ENVIRONMENT_BRDF_WGSL } from "../../.test-dist/shaders/native_environment_brdf.js";
 
@@ -68,7 +68,7 @@ export async function runIblPublicationGpuOracle(device) {
     };
   };
   const makeSource = (size, format) => {
-    const image = new ShadeImage();
+    const image = new TextureImage();
     image.width = image.height = size;
     image.depth = 1;
     const data =
@@ -80,7 +80,7 @@ export async function runIblPublicationGpuOracle(device) {
     image.source = data.buffer;
     image.data_type = format === "rgba32float" ? "float32" : format === "rgba16float" ? "uint16" : "uint8";
     image.color_space = format === "rgba8unorm-srgb" ? 1 : 2;
-    return ShadeTexture.from(image);
+    return Texture.from(image);
   };
   const consumer = await device.createComputePipelineAsync({ layout: "auto", compute: { entryPoint: "main",
     module: device.createShaderModule({ code: `

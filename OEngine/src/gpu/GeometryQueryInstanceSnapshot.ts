@@ -1,5 +1,5 @@
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { GPU_INSTANCE_IDENTITY_STRIDE, GPU_INSTANCE_RECORD_STRIDE } from "./GpuInstanceAbi.js";
 import type { GpuScene, GpuSceneQueryBindings } from "./GpuScene.js";
 
@@ -13,7 +13,7 @@ export class GeometryQueryInstanceSnapshot {
   readonly contentRevision: number;
   private readonly source: GpuSceneQueryBindings;
   private readonly handles: ResourceHandle[] = [];
-  private encodedCommand: ShadeGPUCommandContext | null = null;
+  private encodedCommand: GPUCommandContext | null = null;
   private publishedRevision: number | null = null;
   private destroyed = false;
   private poisoned = false;
@@ -22,7 +22,7 @@ export class GeometryQueryInstanceSnapshot {
     private readonly device: GPUDevice,
     private readonly scene: GpuScene,
     private readonly accounting?: ResourceAccounting,
-    private readonly mutationCommand?: ShadeGPUCommandContext,
+    private readonly mutationCommand?: GPUCommandContext,
   ) {
     this.source = scene.queryBindings(mutationCommand);
     this.count = this.source.highWaterCount;
@@ -89,7 +89,7 @@ export class GeometryQueryInstanceSnapshot {
   /** Resource validity preserves a historical snapshot. New transport work
    * additionally requires the current scene publication; retaining old pages
    * cannot make a newly added raster occluder disappear from query truth. */
-  assertCurrent(command: ShadeGPUCommandContext): void {
+  assertCurrent(command: GPUCommandContext): void {
     if (!this.valid || command.closed || command.device !== this.device) {
       throw new Error("Query source requires its live current scene and command");
     }
@@ -98,7 +98,7 @@ export class GeometryQueryInstanceSnapshot {
     }
   }
 
-  isCurrent(command: ShadeGPUCommandContext): boolean {
+  isCurrent(command: GPUCommandContext): boolean {
     if (!this.valid || command.closed || command.device !== this.device) {
       return false;
     }
@@ -114,7 +114,7 @@ export class GeometryQueryInstanceSnapshot {
 
   /** The first shard records the copy; other shards in that command share it.
    * A later command may only use the already submitted immutable snapshot. */
-  encode(command: ShadeGPUCommandContext): void {
+  encode(command: GPUCommandContext): void {
     if (!this.valid || command.closed || command.device !== this.device) {
       throw new Error("Query source snapshot requires its live device and command");
     }

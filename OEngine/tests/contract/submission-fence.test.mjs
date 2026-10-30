@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { FrameCoordinator } from "../../.test-dist/render/FrameCoordinator.js";
 
 test("publication failure retains submitted admission and settles pre-submit observers", async () => {
@@ -59,8 +59,8 @@ test("each submit captures one fence before publication callbacks submit later w
       },
     },
   };
-  const a = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
-  const b = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+  const a = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+  const b = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
   const beforeSubmit = a.gpuDone;
   let firstComplete = false,
     secondComplete = false;

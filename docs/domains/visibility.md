@@ -78,6 +78,6 @@ VSM atlas/page完成后发布fine/coarse采样descriptor，完整world/mip/gener
 当前仍是disk4/1.5texel、point/gather诊断；本步不改filter。选级、geometry/raster/status、descriptor与生命周期的小型GPU出口及未运行的完整Renderer/VT/HDR/streaming组合，
 只读[当前执行记录](../next-execution/eengine-vsm-quality-execution-2026-10.md)。旧性能结果不自动证明新CSR/裁剪路径净收益。
 
-VSM、Geometry/Surface 的日期化实施和原验证范围分别见 [VSM历史执行记录](../next-execution/eengine-v4-vsm-execution-2026-10.md)、[Geometry/Surface历史执行记录](../next-execution/eengine-v4-native-shading-execution-2026-10.md)。当前模块和延期责任由 [workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml) 导航；这些旧记录不继续原施工顺序，也不自动证明最新源码所有 corner cases、画质或性能。
+VSM、Geometry/Surface 的日期化实施和原验证范围分别见 [VSM历史执行记录](../next-execution/eengine-v4-vsm-execution-2026-10.md)、[Geometry/Surface历史执行记录](../next-execution/eengine-v4-native-shading-execution-2026-10.md)。当前模块和延期责任由 [文档导航](../README.md) 导航；这些旧记录不继续原施工顺序，也不自动证明最新源码所有 corner cases、画质或性能。
 
 目标见[V4 母稿](../next-design/eengine-v4-native-shading-2026-10.md)；历史 cache/proof 身份不约束 winner contract。来源记录见[porting ledger](../porting/next-renderer.md)，旧结果通过历史与 Git 追溯。

@@ -2,23 +2,23 @@
  * enums：定义材质参数、着色模型或材质资源绑定。
  */
 
-export const ShadeDrawMode = {
+export const DrawMode = {
   Points: 0,
   Lines: 1,
   Triangles: 2,
 } as const;
-export type ShadeDrawMode = (typeof ShadeDrawMode)[keyof typeof ShadeDrawMode];
+export type DrawMode = (typeof DrawMode)[keyof typeof DrawMode];
 
-export const ShadeDrawSide = {
+export const DrawSide = {
   Front: 0,
   Double: 1,
   Back: 2,
 } as const;
-export type ShadeDrawSide = (typeof ShadeDrawSide)[keyof typeof ShadeDrawSide];
+export type DrawSide = (typeof DrawSide)[keyof typeof DrawSide];
 
-export const ShadeTransparencyMode = {
+export const TransparencyMode = {
   Opaque: 0,
   AlphaTested: 1,
   Transparent: 2,
 } as const;
-export type ShadeTransparencyMode = (typeof ShadeTransparencyMode)[keyof typeof ShadeTransparencyMode];
+export type TransparencyMode = (typeof TransparencyMode)[keyof typeof TransparencyMode];

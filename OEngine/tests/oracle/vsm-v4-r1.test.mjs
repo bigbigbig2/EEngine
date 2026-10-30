@@ -7,7 +7,7 @@ import { instanceShadowFlagsFromExtras } from "../../.test-dist/core/InstanceSha
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 
 test("instance default, explicit off and public Scene changes retain distinct semantics", () => {
   for (const extras of [undefined, null, [], { nested: { castShadow: false } }]) {
@@ -18,7 +18,7 @@ test("instance default, explicit off and public Scene changes retain distinct se
   assert.equal(instanceShadowFlagsFromExtras({ castShadow: false, receiveShadow: false }), 0);
   assert.throws(() => instanceShadowFlagsFromExtras({ castShadow: 0 }), /boolean/);
   const scene = new Scene(),
-    mesh = Mesh.from(new BoxGeometry(), new StandardShadeMaterial());
+    mesh = Mesh.from(new BoxGeometry(), new StandardMaterial());
   scene.add(mesh);
   const revision = scene.change_revision;
   mesh.castShadow = false;

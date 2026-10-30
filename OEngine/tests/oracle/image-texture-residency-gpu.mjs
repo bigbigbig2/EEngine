@@ -6,9 +6,9 @@ import { ImageTextureTranscoder } from "../../.test-dist/gpu/ImageTextureTransco
 import { TextureResidency } from "../../.test-dist/gpu/TextureResidency.js";
 import { VirtualTextureResidency } from "../../.test-dist/gpu/VirtualTextureResidency.js";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { createNativeMaterialBindings } from "../../.test-dist/gpu/NativeMaterialBindings.js";
 import { AppearanceGraphBuilder, snapshotAppearanceTexture } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
@@ -43,7 +43,7 @@ export async function runImageTextureResidencyGpu(device) {
   const residency = new TextureResidency(graphics);
   const sources = [];
   const batch = async (record) => {
-    const command = ShadeGPUCommandContext.create(graphics, "Renderer/hidden-image-batch");
+    const command = GPUCommandContext.create(graphics, "Renderer/hidden-image-batch");
     try {
       record(command);
       command.finish();
@@ -69,16 +69,16 @@ export async function runImageTextureResidencyGpu(device) {
       }, undefined, preparation);
       assert.equal(preparation.evidence().credit.used.total, 0);
       assert.ok(preparation.evidence().localImageReplayBytes > 0);
-      const material = new StandardShadeMaterial();
-      if (semantic === "normal-xy") material.texture_normal = ShadeTexture.fromImageSource(source);
-      else if (semantic === "data-rgb") material.texture_orm = ShadeTexture.fromImageSource(source);
-      else material.texture_albedo = ShadeTexture.fromImageSource(source);
-      const publication = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+      const material = new StandardMaterial();
+      if (semantic === "normal-xy") material.texture_normal = Texture.fromImageSource(source);
+      else if (semantic === "data-rgb") material.texture_orm = Texture.fromImageSource(source);
+      else material.texture_albedo = Texture.fromImageSource(source);
+      const publication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
       residency.stage([material], publication);
       await residency.uploadImages([material], publication, batch);
       publication.finish();
       await publication.gpuDone;
-      const release = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+      const release = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
       residency.release([material], release);
       release.finish(); await release.gpuDone;
       source.close();
@@ -106,14 +106,14 @@ export async function runImageTextureResidencyGpu(device) {
         ...input, width: 0, height: 0, semantic: "color-rgba", exactAlpha: true,
         addressU: "repeat", addressV: "mirror-repeat"
       }, undefined, preparation);
-      const material = new StandardShadeMaterial();
-      material.texture_albedo = ShadeTexture.fromImageSource(source);
+      const material = new StandardMaterial();
+      material.texture_albedo = Texture.fromImageSource(source);
       material.texture_albedo.wrapT = 2;
-      const publication = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+      const publication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
       residency.stage([material], publication);
       await residency.uploadImages([material], publication, batch);
       publication.finish(); await publication.gpuDone;
-      const release = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+      const release = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
       residency.release([material], release);
       release.finish(); await release.gpuDone;
       source.close();
@@ -125,10 +125,10 @@ export async function runImageTextureResidencyGpu(device) {
     for (const path of paths) {
       const source = await openSource(preparation, path);
       sources.push(source);
-      const texture = ShadeTexture.fromImageSource(source);
-      const material = new StandardShadeMaterial();
+      const texture = Texture.fromImageSource(source);
+      const material = new StandardMaterial();
       material.texture_albedo = texture;
-      const publication = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+      const publication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
       const stage = residency.stage([material], publication);
       await residency.uploadImages([material], publication, batch);
       publication.finish();
@@ -171,7 +171,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       device.queue.writeBuffer(constants, 0, new Float32Array(bindings.program.constants));
       const output = device.createBuffer({ size: 8 * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
       const readback = device.createBuffer({ size: 8 * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-      const command = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+      const command = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
       const pass = command.gpu_encoder.beginComputePass();
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, device.createBindGroup({ layout: first, entries: [
@@ -197,7 +197,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       readback.unmap();
       readback.destroy(); output.destroy(); constants.destroy();
       const retained = residency.retainQuery([material]);
-      const release = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+      const release = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
       residency.release([material], release);
       release.finish(); await release.gpuDone;
       assert.equal(retained.valid, true);
@@ -210,7 +210,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // remain unavailable until that callback exits, even if no submit occurred.
     const cancelledOwner = new VirtualTextureResidency(graphics, await graphics.prepareImageTranscoder());
     await cancelledOwner.ready;
-    const cancelledPublication = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+    const cancelledPublication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
     cancelledOwner.stage(virtualSource, cancelledPublication);
     let enter;
     let resume;
@@ -232,16 +232,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     await cancelled;
     await cancelledOwner.release(virtualSource, Promise.resolve());
     assert.equal(cancelledOwner.sourceCount, 0);
-    const retryPublication = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+    const retryPublication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
     cancelledOwner.stage(virtualSource, retryPublication);
     await cancelledOwner.bootstrap(virtualSource, retryPublication, batch);
     retryPublication.finish(); await retryPublication.gpuDone;
     assert.equal(cancelledOwner.evidence().pinned, 2);
     await cancelledOwner.release(virtualSource, retryPublication.gpuDone);
     cancelledOwner.destroy();
-    const material = new StandardShadeMaterial();
-    material.texture_orm = ShadeTexture.fromImageSource(virtualSource);
-    const publication = ShadeGPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+    const material = new StandardMaterial();
+    material.texture_orm = Texture.fromImageSource(virtualSource);
+    const publication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
     const stage = residency.stage([material], publication);
     await residency.uploadImages([material], publication, batch);
     publication.finish(); await publication.gpuDone;

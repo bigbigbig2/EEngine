@@ -2,9 +2,9 @@
  * gltfMaterials：解析 glTF 数据并转换为引擎运行时对象。
  */
 
-import { ShadeDrawSide, ShadeTransparencyMode } from "../../material/enums.js";
-import { StandardShadeMaterial } from "../../material/StandardShadeMaterial.js";
-import type { ShadeTexture } from "../../texture/ShadeTexture.js";
+import { DrawSide, TransparencyMode } from "../../material/enums.js";
+import { StandardMaterial } from "../../material/StandardMaterial.js";
+import type { Texture } from "../../texture/Texture.js";
 import { TextureFilterType } from "../../texture/TextureFilterType.js";
 import type { GltfMaterial, GltfTextureInfo } from "./GltfLoader.js";
 
@@ -14,7 +14,7 @@ function saturate(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
-export function rewriteTransparencyMode(e: StandardShadeMaterial): boolean {
+export function rewriteTransparencyMode(e: StandardMaterial): boolean {
   const albedoHasAlpha = (() => {
     const tex = e.texture_albedo;
     if (tex == null) return false;
@@ -23,26 +23,26 @@ export function rewriteTransparencyMode(e: StandardShadeMaterial): boolean {
   })();
 
   if (
-    e.transparency_mode !== ShadeTransparencyMode.Transparent ||
+    e.transparency_mode !== TransparencyMode.Transparent ||
     e.diffuse_color.a !== 1 ||
     albedoHasAlpha ||
     e.transmission_factor !== 0
   ) {
     if (
-      e.transparency_mode === ShadeTransparencyMode.AlphaTested &&
+      e.transparency_mode === TransparencyMode.AlphaTested &&
       !albedoHasAlpha &&
       e.diffuse_color.a === 1
     ) {
-      e.transparency_mode = ShadeTransparencyMode.Opaque;
+      e.transparency_mode = TransparencyMode.Opaque;
       return true;
     }
     return false;
   }
-  e.transparency_mode = ShadeTransparencyMode.Opaque;
+  e.transparency_mode = TransparencyMode.Opaque;
   return true;
 }
 
-export function parseGltfMaterial(e: GltfMaterial, textures: ShadeTexture[]): StandardShadeMaterial {
+export function parseGltfMaterial(e: GltfMaterial, textures: Texture[]): StandardMaterial {
   for (const extension of Object.keys(e.extensions ?? {})) {
     if (
       extension.startsWith("KHR_materials_") &&
@@ -58,8 +58,8 @@ export function parseGltfMaterial(e: GltfMaterial, textures: ShadeTexture[]): St
       throw new Error(`glTF material '${e.name ?? "<unnamed>"}' uses unsupported ${extension}`);
     }
   }
-  const n = new StandardShadeMaterial();
-  if (e.doubleSided === true) n.draw_side = ShadeDrawSide.Double;
+  const n = new StandardMaterial();
+  if (e.doubleSided === true) n.draw_side = DrawSide.Double;
   if (typeof e.name === "string") n.name = e.name;
 
   const pbr = e.pbrMetallicRoughness;
@@ -121,15 +121,15 @@ export function parseGltfMaterial(e: GltfMaterial, textures: ShadeTexture[]): St
 
   const o = e.alphaMode;
   if (o === undefined || o === "OPAQUE") {
-    n.transparency_mode = ShadeTransparencyMode.Opaque;
+    n.transparency_mode = TransparencyMode.Opaque;
   } else if (o === "MASK") {
-    n.transparency_mode = ShadeTransparencyMode.AlphaTested;
+    n.transparency_mode = TransparencyMode.AlphaTested;
     n.alpha_cutoff = saturate(e.alphaCutoff ?? 0.5);
   } else if (o === "BLEND") {
-    n.transparency_mode = ShadeTransparencyMode.Transparent;
+    n.transparency_mode = TransparencyMode.Transparent;
   } else {
     console.warn(`Unknown alphaMode: ${o}, defaulting to opaque`);
-    n.transparency_mode = ShadeTransparencyMode.Opaque;
+    n.transparency_mode = TransparencyMode.Opaque;
   }
 
   const occ = unlit ? undefined : e.occlusionTexture;
@@ -263,7 +263,7 @@ function sameUvMapping(a: UvMapping, b: UvMapping): boolean {
 }
 
 function assignUvMapping(
-  material: StandardShadeMaterial,
+  material: StandardMaterial,
   role:
     | "base_color"
     | "normal"

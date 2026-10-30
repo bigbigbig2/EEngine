@@ -70,25 +70,25 @@ const CPU_METRICS = [
   ["framegraph.cacheEviction", "CompiledFrameGraphCache", "Compiled topology eviction", "count"],
   [
     "command.bufferUploadBytes",
-    "ShadeGPUCommandContext",
+    "GPUCommandContext",
     "Explicit command-owned writeBuffer/staging logical bytes; unframed uploads excluded",
     "byte"
   ],
   [
     "command.bufferCopyBytes",
-    "ShadeGPUCommandContext",
+    "GPUCommandContext",
     "Explicit command copyBufferToBuffer logical bytes; raw native copies excluded",
     "byte"
   ],
   [
     "command.bufferClearBytes",
-    "ShadeGPUCommandContext",
+    "GPUCommandContext",
     "Explicit command clearBuffer logical bytes; raw native clears excluded",
     "byte"
   ],
   [
     "command.readbackBytes",
-    "ShadeGPUCommandContext",
+    "GPUCommandContext",
     "Explicit owner-reported readback payload; not total device traffic",
     "byte"
   ]

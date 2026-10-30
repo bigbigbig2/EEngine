@@ -1,5 +1,5 @@
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
-import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import {
   VsmGeometryRaster,
   vsmGeometryProfile,
@@ -334,7 +334,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           })
           .end();
         device.queue.submit([initialize.finish()]);
-        const command = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+        const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
         bounds.encode(command, identity, allocation);
         raster.encode(
           command,
@@ -439,7 +439,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           raster.indirect === previous.indirect,
           "Publication rebound allocated a duplicate large scratch set"
         );
-        const retirement = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+        const retirement = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
         retirement.destroyAfterGpuDone(previous);
         retirement.abort();
         await device.queue.onSubmittedWorkDone();

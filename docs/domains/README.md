@@ -2,17 +2,18 @@
 id: domains/readme
 state: current
 verifies:
-  - project/domains
+  files:
+    - OEngine/src
 ---
-# Domains
+# 实现与 Owner 边界
 
-Domain pages summarize implemented owner boundaries, production data flow and known gaps. The matching file under `project/domains/` owns routing plus contract, check and source relationships. Case manifests live under `validation/cases/`; the claim layer is retired. Use `node tools/vibe.mjs context <path>` for navigation. A target design, a completed task label or a passing fixture does not by itself prove a production implementation.
+这些页面概述已实现的数据流与缺口，不再对应 domain routing YAML。以真实源码消费者为准；目标设计、完成标签和局部 fixture 不自动证明生产能力完整。
 
-| Domain | Machine source | Current owners |
-| --- | --- | --- |
-| [Virtual assets](./virtual-assets.md) | `project/domains/virtual-assets.yaml` | Assets, loaders, geometry, Product admission, residency |
-| [Visibility](./visibility.md) | `project/domains/visibility.yaml` | Work generation, raster, visibility, sparse queues |
-| [Shading](./shading.md) | `project/domains/shading.yaml` | Material evaluation, lighting, temporal and post |
-| [Frame runtime](./frame-runtime.md) | `project/domains/frame-runtime.yaml` | Device, frame graph, renderer lifecycle, recovery |
-| [Materials and textures](./materials-textures.md) | `project/domains/materials-textures.yaml` | Authored slots, texture residency, binding identity |
-| [Platform](./platform.md) | `project/domains/platform.yaml` | WebGPU capability, validation host, project OS |
+| 领域 | 当前代码职责 |
+| --- | --- |
+| [Virtual assets](virtual-assets.md) | Assets、loader、geometry、Product admission 与 residency |
+| [Visibility](visibility.md) | Work generation、raster、visibility 与 sparse queues |
+| [Shading](shading.md) | Material evaluation、lighting、temporal 与 post |
+| [Frame runtime](frame-runtime.md) | Device、FrameGraph、Renderer 生命周期与 recovery |
+| [Materials and textures](materials-textures.md) | Authored slots、texture residency 与 binding identity |
+| [Platform](platform.md) | WebGPU capability 与独立验证工具 |

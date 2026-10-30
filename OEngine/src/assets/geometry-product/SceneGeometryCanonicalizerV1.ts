@@ -2,8 +2,8 @@ import { INSTANCE_CASTS_SHADOW, INSTANCE_RECEIVES_SHADOW } from "../../core/Inst
 import type { MeshletGeometryBase } from "../../geometry/BoxGeometry.js";
 import type { Mesh } from "../../scene/Mesh.js";
 import type { Scene } from "../../scene/Scene.js";
-import { ShadeDrawSide, ShadeTransparencyMode } from "../../material/enums.js";
-import type { StandardShadeMaterial } from "../../material/StandardShadeMaterial.js";
+import { DrawSide, TransparencyMode } from "../../material/enums.js";
+import type { StandardMaterial } from "../../material/StandardMaterial.js";
 import type { VirtualGeometryGeometryProfile } from "../../gpu/GpuRenderWorld.js";
 import {
   WEB_GEOMETRY_ATTRIBUTE_COLOR,
@@ -49,7 +49,7 @@ export interface SceneGeometryCanonicalizationV1 {
   /** Per-domain geometry profile, index-aligned with `domains`. */
   readonly profiles: readonly VirtualGeometryGeometryProfile[];
   /** Material dictionary; `instances[].materialIndex` addresses it. */
-  readonly materials: readonly StandardShadeMaterial[];
+  readonly materials: readonly StandardMaterial[];
   /** Instances in stable Scene order, addressing `domains` by asset index. */
   readonly instances: readonly VirtualGeometrySceneInstanceV1[];
   /** `mesh.geometry` per domain, for callers that keep a CPU association. */
@@ -97,17 +97,17 @@ export function canonicalizeSceneGeometryV1(scene: Scene): SceneGeometryCanonica
   const domains: WebCanonicalGeometryDomainV1[] = [];
   const profiles: VirtualGeometryGeometryProfile[] = [];
   const geometries: MeshletGeometryBase[] = [];
-  const materials: StandardShadeMaterial[] = [];
+  const materials: StandardMaterial[] = [];
   const instances: VirtualGeometrySceneInstanceV1[] = [];
   const domainByKey = new Map<string, number>();
-  const materialIndexByMaterial = new Map<StandardShadeMaterial, number>();
+  const materialIndexByMaterial = new Map<StandardMaterial, number>();
 
   for (const mesh of meshes) {
     if ((mesh as Mesh & { readonly isSkinnedMesh?: boolean }).isSkinnedMesh === true) {
       throw new Error("Runtime Geometry Product does not support SkinnedMesh yet");
     }
     const geometry = mesh.geometry as MeshletGeometryBase;
-    const material = mesh.material as StandardShadeMaterial | undefined;
+    const material = mesh.material as StandardMaterial | undefined;
     if (!material || typeof material !== "object") throw new Error(`Scene mesh ${mesh.id} has no material`);
     if (typeof geometry?.getVertexCount !== "function")
       throw new Error(`Scene mesh ${mesh.id} is not backed by meshlet-packed geometry`);
@@ -215,7 +215,7 @@ interface CanonicalMeshletGeometry {
 
 function canonicalizeMeshletGeometry(
   geometry: MeshletGeometryBase,
-  material: StandardShadeMaterial,
+  material: StandardMaterial,
   materialId: number,
 ): CanonicalMeshletGeometry {
   const vertexCount = geometry.getVertexCount();
@@ -277,15 +277,15 @@ function canonicalizeMeshletGeometry(
   }
 
   const alpha =
-    material.transparency_mode === ShadeTransparencyMode.Transparent
+    material.transparency_mode === TransparencyMode.Transparent
       ? WEB_GEOMETRY_MESHLET_BLEND
-      : material.transparency_mode === ShadeTransparencyMode.AlphaTested
+      : material.transparency_mode === TransparencyMode.AlphaTested
         ? WEB_GEOMETRY_MESHLET_MASK
         : WEB_GEOMETRY_MESHLET_OPAQUE;
   const meshletFlags =
     alpha |
     WEB_GEOMETRY_MESHLET_CASTS_SHADOW |
-    (material.draw_side === ShadeDrawSide.Double ? WEB_GEOMETRY_MESHLET_TWO_SIDED : 0);
+    (material.draw_side === DrawSide.Double ? WEB_GEOMETRY_MESHLET_TWO_SIDED : 0);
   const slots = [
     [material.texture_albedo, material.base_color_uv_set, material.base_color_uv_scale],
     [material.texture_normal, material.normal_uv_set, material.normal_uv_scale],

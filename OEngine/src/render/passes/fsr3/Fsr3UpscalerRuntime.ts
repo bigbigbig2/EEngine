@@ -4,7 +4,7 @@ import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
 import type { ResourceAccounting, ResourceHandle } from "../../../gpu/ResourceAccounting.js";
 import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import { Fsr3PrepareInputsPass } from "./Fsr3PrepareInputsPass.js";
 import { Fsr3LumaPyramidPass } from "./Fsr3LumaPyramidPass.js";
 import { Fsr3ShadingChangePyramidPass } from "./Fsr3ShadingChangePyramidPass.js";
@@ -306,7 +306,7 @@ export class Fsr3UpscalerRuntime {
     }
   }
 
-  prepareFrame(command: ShadeGPUCommandContext, frame: Fsr3FrameInput): void {
+  prepareFrame(command: GPUCommandContext, frame: Fsr3FrameInput): void {
     if (this.destroyed) throw new Error("FSR3 is destroyed");
     if (this.pending || this.checkpoint) throw new Error("FSR3 frame already prepared");
     this.checkpoint = {
@@ -326,7 +326,7 @@ export class Fsr3UpscalerRuntime {
     }
   }
 
-  private prepareFrameCandidate(command: ShadeGPUCommandContext, frame: Fsr3FrameInput): void {
+  private prepareFrameCandidate(command: GPUCommandContext, frame: Fsr3FrameInput): void {
     for (const dimension of [frame.renderWidth, frame.renderHeight, frame.outputWidth, frame.outputHeight]) {
       if (
         !Number.isSafeInteger(dimension) ||
@@ -469,7 +469,7 @@ export class Fsr3UpscalerRuntime {
       bind("constants", (runtime) => runtime.constants)
     );
     const ratio = graph.add("FSR3/GPU pre-exposure ratio", {}, (_data, resources, context) => {
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       const valid = command.allocateTransientBufferAndLoad(
         new Uint32Array([this.frameIndex >= 0 ? 1 : 0]).buffer,
         GPUBufferUsage.UNIFORM

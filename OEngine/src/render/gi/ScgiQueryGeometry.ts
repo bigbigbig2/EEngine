@@ -5,7 +5,7 @@ import type {
   GeometryQueryGeometryLease,
   GeometryQueryGeometrySegment,
 } from "../../gpu/VirtualGeometryResidency.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { scgiQueryGeometryWgsl } from "../../shaders/scgi_query_geometry.js";
 import type { ScgiBvhPlan } from "./ScgiBvhLayout.js";
 import { scgiInteger } from "./ScgiCapacity.js";
@@ -151,7 +151,7 @@ export class ScgiQueryGeometry {
     }
   }
 
-  encodeBounds(command: ShadeGPUCommandContext): void {
+  encodeBounds(command: GPUCommandContext): void {
     if (
       this.destroyed ||
       !this.lease.valid ||

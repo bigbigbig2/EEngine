@@ -2,11 +2,11 @@
 id: adr/0020-clean-cut-renderer
 state: current
 verifies:
-  - project/workstreams/active
+  - docs/README.md
 ---
 # ADR-0020: EEngine 单路径重建渲染架构
 
-> V4 范围限定：本 ADR 仅继续提供单生产路径、破坏式切换、GPU-first、owner 与唯一提交原则。下文旧 Surface 频率/复用、统一 Work/资源/Temporal 协议、算法选择与阶段顺序保留为原决策背景，不构成 V4 authority 或当前实施任务。全局不变量见[V4母稿](../next-design/eengine-v4-native-shading-2026-10.md)，当前模块唯一设计/执行由[workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml)导航。2026-10-17的间接漫反射决定见[SCGI设计](../next-design/eengine-surface-cache-gi-2026-10.md)；旧Atlas DDGI/独立screen GI不再是当前方向。
+> V4 范围限定：本 ADR 仅继续提供单生产路径、破坏式切换、GPU-first、owner 与唯一提交原则。下文旧 Surface 频率/复用、统一 Work/资源/Temporal 协议、算法选择与阶段顺序保留为原决策背景，不构成 V4 authority 或当前实施任务。全局不变量见[V4母稿](../next-design/eengine-v4-native-shading-2026-10.md)，当前模块唯一设计/执行由[文档导航](../README.md)导航。2026-10-17的间接漫反射决定见[SCGI设计](../next-design/eengine-surface-cache-gi-2026-10.md)；旧Atlas DDGI/独立screen GI不再是当前方向。
 
 Status: accepted
 

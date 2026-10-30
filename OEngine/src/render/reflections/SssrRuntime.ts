@@ -1,6 +1,6 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { sssrClassifyWgsl } from "../../shaders/sssr_classify.js";
 import { SSSR_INTERSECT_WGSL } from "../../shaders/sssr_intersect.js";
@@ -130,7 +130,7 @@ interface PendingFrame {
   readonly historyKey: string;
   encoded: boolean;
   attached: boolean;
-  command?: ShadeGPUCommandContext;
+  command?: GPUCommandContext;
 }
 
 /** Complete selected algorithm, with FrameProgram's demanded lobe closure.
@@ -714,7 +714,7 @@ export class SssrRuntime {
     }
   }
 
-  attach(command: ShadeGPUCommandContext): void {
+  attach(command: GPUCommandContext): void {
     const pending = this.requirePending();
     if (pending.attached || command.closed) {
       throw new Error("SSSR command attachment must be unique and open");

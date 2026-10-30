@@ -52,7 +52,7 @@ import {
   GeometryRefineInfluenceV1,
   GEOMETRY_REFINE_INFLUENCE_FLOATS,
 } from "../assets/geometry-product/GeometryRefineInfluenceV1.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GeometryPagePublicationHintV1 } from "./GeometryPageScheduler.js";
 import {
   selectGeometryProductResidencyProfileV1,
@@ -127,7 +127,7 @@ export interface GeometryResidencyInfluenceV1 {
 }
 
 interface GeometryPublication {
-  readonly command: ShadeGPUCommandContext;
+  readonly command: GPUCommandContext;
   readonly pageIds: readonly number[];
   readonly retiringPageIds: readonly number[];
   readonly nextRevision: number;
@@ -781,7 +781,7 @@ export class VirtualGeometryResidency {
   }
   /** All-or-nothing acquisition from the committed view or the exact command's
    * frame-readable candidate. Abort revokes candidate leases before slot reuse. */
-  queryPagesAvailable(pageIds: readonly number[], command: ShadeGPUCommandContext): boolean {
+  queryPagesAvailable(pageIds: readonly number[], command: GPUCommandContext): boolean {
     if (
       this.#destroyed ||
       command.closed ||
@@ -797,7 +797,7 @@ export class VirtualGeometryResidency {
     );
   }
 
-  retainQueryPages(pageIds: readonly number[], command?: ShadeGPUCommandContext): GeometryQueryPageLease {
+  retainQueryPages(pageIds: readonly number[], command?: GPUCommandContext): GeometryQueryPageLease {
     const candidate = this.#candidateState;
     if (this.#destroyed || (candidate !== undefined && candidate.command !== command) || command?.closed) {
       throw new Error("Query pages require a committed publication or its exact open command");
@@ -909,7 +909,7 @@ export class VirtualGeometryResidency {
   }
 
   retainQueryGeometry(
-    command?: ShadeGPUCommandContext,
+    command?: GPUCommandContext,
     segmentBytes = this.device.limits.maxStorageBufferBindingSize,
     cut: GeometryQueryCut = geometryQueryCut(this.#descriptor),
   ): GeometryQueryGeometryLease {
@@ -1233,7 +1233,7 @@ export class VirtualGeometryResidency {
   /** Encodes pending mapping publications into the caller's frame encoder and
    * returns exactly the page ids whose copies were encoded. Staged pages without
    * a current directory address stay staged and are retried by a later frame. */
-  preparePublication(command: ShadeGPUCommandContext, pageIds: readonly number[]): readonly number[] {
+  preparePublication(command: GPUCommandContext, pageIds: readonly number[]): readonly number[] {
     if (this.#destroyed) throw new Error("VirtualGeometryResidency is destroyed");
     if (this.#candidateState !== undefined) {
       throw new Error("Geometry residency already has a pending frame publication");

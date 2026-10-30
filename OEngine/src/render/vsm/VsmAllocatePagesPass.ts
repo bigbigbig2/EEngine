@@ -3,7 +3,7 @@ import { VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { VSM_ALLOCATE_PAGES_WGSL } from "../../shaders/vsm_allocate_pages.js";
 import { VSM_DEMAND_SCAN_WGSL } from "../../shaders/vsm_demand_scan.js";
 import { VSM_ADMISSION_WGSL } from "../../shaders/vsm_admission.js";
@@ -237,7 +237,7 @@ export class VsmAllocatePagesPass {
       "VSM/complete demand and ordered residency",
       input,
       (data, _resolved, context) => {
-        const command = context.encoder as ShadeGPUCommandContext;
+        const command = context.encoder as GPUCommandContext;
         const owner = data.resources;
         command.writeBuffer(
           this.constants,

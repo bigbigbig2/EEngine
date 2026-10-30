@@ -14,7 +14,7 @@ import {
   CompiledFrameGraph,
   FrameGraphBindingLayout
 } from "../../../OEngine/src/framegraph/FrameGraph.ts";
-import { ShadeGPUCommandContext } from "../../../OEngine/src/framegraph/ShadeGPUCommandContext.ts";
+import { GPUCommandContext } from "../../../OEngine/src/framegraph/GPUCommandContext.ts";
 import { GeometryPageStreamingRuntimeV1 } from "../../../OEngine/src/gpu/GeometryPageStreamingRuntime.ts";
 import { GeometryPageSchedulerV1 } from "../../../OEngine/src/gpu/GeometryPageScheduler.ts";
 import { VirtualGeometryResidency } from "../../../OEngine/src/gpu/VirtualGeometryResidency.ts";
@@ -75,8 +75,8 @@ export async function runCpuHostMeasurement(
     timing.resolvers(FrameGraphBindingLayout.prototype);
     wrap(FrameGraph.prototype, "framegraph", ["compile", "executeCompiled"]);
     wrap(CompiledFrameGraph.prototype, "framegraph", ["execute", "dump"]);
-    wrap(ShadeGPUCommandContext, "command", ["create"]);
-    wrap(ShadeGPUCommandContext.prototype, "command", [
+    wrap(GPUCommandContext, "command", ["create"]);
+    wrap(GPUCommandContext.prototype, "command", [
       "createFrameGraphContext",
       "encodeCompiledGraph",
       "finish",

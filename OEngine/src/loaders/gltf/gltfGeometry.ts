@@ -16,7 +16,7 @@ import { Geometry } from "../../geometry/Geometry.js";
 import { geometryToSourceGeometry, sourceGeometryToGeometry } from "../../geometry/SourceGeometryAdapter.js";
 import { MeshletAttrName } from "../../geometry/meshletPackedAttrs.js";
 import { niFromGeometry } from "../../geometry/niMeshlets.js";
-import { ShadeDataType, ctorFromDataType, type ShadeDataTypeName } from "../../texture/ShadeDataType.js";
+import { DataType, ctorFromDataType, type DataTypeName } from "../../texture/DataType.js";
 import type { GltfAccessor, GltfBufferView, GltfDocument, GltfPrimitive } from "./GltfLoader.js";
 
 export interface GltfAttrCacheKey {
@@ -284,15 +284,15 @@ function accessorToAttributeUncached(doc: GltfDocument, accessorIndex: number, n
 
 export const GLTF_ATTR_TARGET_SPEC: Record<
   string,
-  { type: ShadeDataTypeName; itemSize: number; normalized: boolean }
+  { type: DataTypeName; itemSize: number; normalized: boolean }
 > = {
   [MeshletAttrName.Position]: {
-    type: ShadeDataType.Float32,
+    type: DataType.Float32,
     itemSize: 3,
     normalized: false,
   },
   [MeshletAttrName.Color]: {
-    type: ShadeDataType.Float32,
+    type: DataType.Float32,
     itemSize: 3,
     normalized: false,
   },
@@ -308,8 +308,8 @@ type AttrConverter = (
 
 const GLTF_ATTR_CONVERTERS: Array<[AttributeSpec, AttributeSpec, AttrConverter]> = [
   [
-    AttributeSpec.from(ShadeDataType.Uint16, 4, true),
-    AttributeSpec.from(ShadeDataType.Float32, 3, false),
+    AttributeSpec.from(DataType.Uint16, 4, true),
+    AttributeSpec.from(DataType.Float32, 3, false),
     (e, t, n, r, s) => {
       for (let a = 0; a < s; a++) {
         const sOff = r + 4 * a;
@@ -323,8 +323,8 @@ const GLTF_ATTR_CONVERTERS: Array<[AttributeSpec, AttributeSpec, AttrConverter]>
     },
   ],
   [
-    AttributeSpec.from(ShadeDataType.Uint8, 4, true),
-    AttributeSpec.from(ShadeDataType.Float32, 3, false),
+    AttributeSpec.from(DataType.Uint8, 4, true),
+    AttributeSpec.from(DataType.Float32, 3, false),
     (e, t, n, r, s) => {
       for (let a = 0; a < s; a++) {
         const sOff = r + 4 * a;
@@ -338,8 +338,8 @@ const GLTF_ATTR_CONVERTERS: Array<[AttributeSpec, AttributeSpec, AttrConverter]>
     },
   ],
   [
-    AttributeSpec.from(ShadeDataType.Float32, 4, false),
-    AttributeSpec.from(ShadeDataType.Float32, 3, false),
+    AttributeSpec.from(DataType.Float32, 4, false),
+    AttributeSpec.from(DataType.Float32, 3, false),
     (e, t, n, r, s) => {
       for (let a = 0; a < s; a++) {
         const sOff = r + 4 * a;
@@ -354,7 +354,7 @@ const GLTF_ATTR_CONVERTERS: Array<[AttributeSpec, AttributeSpec, AttrConverter]>
 
 function convertAttributeToTarget(
   e: Attribute,
-  targetType: ShadeDataTypeName,
+  targetType: DataTypeName,
   targetItemSize: number,
   targetNormalized: boolean,
 ): Attribute {

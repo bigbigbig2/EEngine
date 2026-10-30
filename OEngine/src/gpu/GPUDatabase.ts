@@ -24,7 +24,7 @@ import {
 import { StructType } from "../core/WgslStruct.js";
 import { readWgslValue, writeWgslValue } from "../core/WgslBufferIO.js";
 import { BinaryReader } from "../loaders/BinaryReader.js";
-import type { ShadeGPUCommandContext } from "../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { CachedComputePipelineDescriptor } from "./GPUDescriptorCaches.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 
@@ -982,13 +982,13 @@ export class GPUDatabase {
   private dirtyLookupEnd = -1;
   private readonly retiringBuffers = new Set<GPUBuffer>();
   private readonly uploadTransactions = new WeakMap<
-    ShadeGPUCommandContext,
+    GPUCommandContext,
     Map<GPUTypedTable, Uint8Array[]>
   >();
   private dataStartOffsetWords: number;
   private slotAllocator: FixedSlotAllocator;
   private readonly growthTransactions = new WeakMap<
-    ShadeGPUCommandContext,
+    GPUCommandContext,
     {
       originalBuffer: GPUBuffer;
       originalAllocator: FixedSlotAllocator;
@@ -1056,7 +1056,7 @@ export class GPUDatabase {
     return bytes;
   }
 
-  update(command: ShadeGPUCommandContext, preparedPipelines = false): void {
+  update(command: GPUCommandContext, preparedPipelines = false): void {
     // CPU tables remain authoritative on abort. Retain encoded row bytes until
     // submission and republish their lookup/header state when encoding fails.
     const pending = this.tables.map((table) => ({
@@ -1204,7 +1204,7 @@ export class GPUDatabase {
     return alignCeil(this.definition.page_size_bytes, GPU_DATABASE_WORD_BYTES) / GPU_DATABASE_WORD_BYTES;
   }
 
-  private grow(newByteSize: number, command: ShadeGPUCommandContext): void {
+  private grow(newByteSize: number, command: GPUCommandContext): void {
     const device = this.device;
     let transaction = this.growthTransactions.get(command);
     if (transaction === undefined) {
@@ -1314,7 +1314,7 @@ export class GPUDatabase {
     this.slotAllocator = nextAllocator;
   }
 
-  private growByFactor(command: ShadeGPUCommandContext): void {
+  private growByFactor(command: GPUCommandContext): void {
     const current = this.buffer.size;
     const limit = this.device.limits.maxStorageBufferBindingSize;
     if (current === limit) {
@@ -1327,7 +1327,7 @@ export class GPUDatabase {
   private allocateGpuPage(
     table: GPUTypedTable,
     pageIndex: number,
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
   ): GPUDatabasePage {
     const descriptor = table.descriptor;
     if (pageIndex >= descriptor.page_limit) {
@@ -1374,7 +1374,7 @@ export class GPUDatabase {
     this.dirtyLookupEnd = Math.max(this.dirtyLookupEnd, index);
   }
 
-  private uploadDirtyLookup(command: ShadeGPUCommandContext): void {
+  private uploadDirtyLookup(command: GPUCommandContext): void {
     if (this.dirtyLookupStart > this.dirtyLookupEnd) return;
     const startBytes = this.dirtyLookupStart * Uint32Array.BYTES_PER_ELEMENT;
     const endBytes = (this.dirtyLookupEnd + 1) * Uint32Array.BYTES_PER_ELEMENT;
@@ -1390,7 +1390,7 @@ export class GPUDatabase {
   }
 
   private encodeElementUploads(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     table: GPUTypedTable,
     preparedPipelines: boolean,
   ): void {
@@ -1453,7 +1453,7 @@ export class GPUDatabase {
     table.trim_upload_buffer();
   }
 
-  private uploadDirtyHeaders(command: ShadeGPUCommandContext, table: GPUTypedTable): void {
+  private uploadDirtyHeaders(command: GPUCommandContext, table: GPUTypedTable): void {
     const dirty = table.header_dirty_pages;
     if (dirty.size() === 0) return;
     const descriptor = table.descriptor;

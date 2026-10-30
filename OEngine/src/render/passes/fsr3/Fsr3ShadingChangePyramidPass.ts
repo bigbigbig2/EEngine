@@ -3,7 +3,7 @@ import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../../RenderTargetViews.js";
 import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 
@@ -215,7 +215,7 @@ export class Fsr3ShadingChangePyramidPass {
     const first = graph.add("FSR3/Shading SPD source", input, (data, resources, context) => {
       this.dispatch(
         this.source,
-        context.encoder as ShadeGPUCommandContext,
+        context.encoder as GPUCommandContext,
         [
           resolveTextureView(resources.get(data.dilatedMotion)),
           resolveTextureView(resources.get(data.currentLuma)),
@@ -250,7 +250,7 @@ export class Fsr3ShadingChangePyramidPass {
       const builder = graph.add(`FSR3/Shading SPD mip${index}`, { from }, (data, resources, context) => {
         this.dispatch(
           this.reduce,
-          context.encoder as ShadeGPUCommandContext,
+          context.encoder as GPUCommandContext,
           [
             resolveTextureView(resources.get(data.from)),
             resolveTextureView(resources.get(scratch)),
@@ -292,7 +292,7 @@ export class Fsr3ShadingChangePyramidPass {
   }
   private dispatch(
     pair: PipelinePair,
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     resources: GPUBindingResource[],
     width: number,
     height: number,

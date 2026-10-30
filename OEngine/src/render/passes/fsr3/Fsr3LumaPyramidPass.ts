@@ -3,7 +3,7 @@ import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../../RenderTargetViews.js";
 import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 
@@ -236,7 +236,7 @@ export class Fsr3LumaPyramidPass {
     const source = graph.add("FSR3/Luma SPD source", input, (data, resources, context) => {
       this.dispatch(
         this.source[sourceLevels - 1]!,
-        context.encoder as ShadeGPUCommandContext,
+        context.encoder as GPUCommandContext,
         [
           resolveTextureView(resources.get(data.currentLuma)),
           resolveTextureView(resources.get(data.farthestDepth)),
@@ -281,7 +281,7 @@ export class Fsr3LumaPyramidPass {
       const builder = graph.add(`FSR3/Luma SPD mip${mip}`, { from }, (data, resources, context) => {
         this.dispatch(
           this.reduceF32[levels - 1]!,
-          context.encoder as ShadeGPUCommandContext,
+          context.encoder as GPUCommandContext,
           [resolveTextureView(resources.get(data.from)), resolveTextureView(resources.get(target))],
           targetWidth,
           targetHeight,
@@ -298,7 +298,7 @@ export class Fsr3LumaPyramidPass {
           (data, resources, context) => {
             this.dispatch(
               this.quantize,
-              context.encoder as ShadeGPUCommandContext,
+              context.encoder as GPUCommandContext,
               [resolveTextureView(resources.get(data.from)), resolveTextureView(resources.get(halfMip))],
               targetWidth,
               targetHeight,
@@ -317,7 +317,7 @@ export class Fsr3LumaPyramidPass {
       (data, resources, context) => {
         this.dispatch(
           this.frameInfo,
-          context.encoder as ShadeGPUCommandContext,
+          context.encoder as GPUCommandContext,
           [
             resolveTextureView(resources.get(data.finalMip)),
             resolveTextureView(resources.get(data.previousFrameInfo)),
@@ -354,7 +354,7 @@ export class Fsr3LumaPyramidPass {
 
   private dispatch(
     pair: PipelinePair,
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     resources: GPUBindingResource[],
     width: number,
     height: number,

@@ -13,7 +13,7 @@ import {
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 import { GPUSamplerCache } from "../../.test-dist/gpu/GPUSamplerCache.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
-import { StandardShadeMaterial } from "../../.test-dist/material/StandardShadeMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { ScgiQueryScene } from "../../.test-dist/render/gi/ScgiQueryScene.js";
@@ -31,8 +31,8 @@ import { SpotLight } from "../../.test-dist/light/SpotLight.js";
 import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
 import { PhysicalEnvironmentRuntime } from "../../.test-dist/render/environment/PhysicalEnvironmentRuntime.js";
 import { PhysicalEnvironmentInput } from "../../.test-dist/render/environment/PhysicalEnvironmentState.js";
-import { ShadeImage } from "../../.test-dist/texture/ShadeImage.js";
-import { ShadeTexture } from "../../.test-dist/texture/ShadeTexture.js";
+import { TextureImage } from "../../.test-dist/texture/TextureImage.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
 import { triangleProductFixture } from "../helpers/geometry-product-fixture.mjs";
 import { scgiGraphics, scgiCommand, scgiProfile } from "./scgi-fixture.mjs";
 
@@ -129,7 +129,7 @@ export async function runScgiEstimatorGpuOracle(device) {
       [
         {
           materialSlot: 0,
-          material: new StandardShadeMaterial(),
+          material: new StandardMaterial(),
           graph: compileAppearanceGraph(builder.build()),
           textureBindingSetId: 0,
           textureRefs: new Map()
@@ -143,11 +143,11 @@ export async function runScgiEstimatorGpuOracle(device) {
       false
     );
     await native.ready;
-    const image = new ShadeImage();
+    const image = new TextureImage();
     image.width = image.height = image.depth = 1;
     image.source = new Float32Array([1, 2, 4, 1]).buffer;
     image.data_type = "float32";
-    lights.source.environment = ShadeTexture.from(image);
+    lights.source.environment = Texture.from(image);
     lights.update(upload);
     upload.finish();
     await upload.gpuDone;
@@ -568,7 +568,7 @@ export async function runScgiEstimatorGpuOracle(device) {
       builder.output("baseColor", builder.constant(base));
       builder.output("emissive", builder.constant(emission));
       builder.output("alpha", builder.constant(alpha ? 0 : 1));
-      const material = new StandardShadeMaterial();
+      const material = new StandardMaterial();
       if (alpha) material.transparency_mode = 1;
       native = new GpuNativeMaterialScene(
         graphics,

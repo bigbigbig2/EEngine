@@ -75,6 +75,6 @@ SCGI query 扩展采用同一 schema3 Product，runtime profile 为 `oengine-vg-
 
 真实 GPU handoff/culling 的检查覆盖所选 producer/consumer 与输入；cook、替换、取消、device recovery、全几何容量和大型场景需要各自生产验证。已存在 virtual 输入绑定不等于未来完整 Virtual Geometry 工作域或完整 VT/Virtual Shadow。
 
-当前目标和退出要求由 [workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml) 导航；已完成 Geometry 单元的结果按日期回看历史执行记录。paused 工作保留其历史/待做范围，不成为活跃 currentSlice 或源码完成证明。
+当前目标和退出要求由 [文档导航](../README.md) 导航；已完成 Geometry 单元的结果按日期回看历史执行记录。paused 工作保留其历史/待做范围，不成为活跃 currentSlice 或源码完成证明。
 
 2026-10-21 E4：Offline OEGPACK4.0、scene-v4、Product schema3/binary3/profile4、Web ABI7和geometry Worker协议6已同切。F32 component SoA保留原位置bits，44B meshlet header、optional属性stream与精确±1/SNORM16 sign尾流直读；Surface frame-cache恢复vertexCount。完整Zstd1.5.7独立frame按9/15/19选最小，不省字节raw；Worker固定4MiB堆从temporary预留，图片任务不得虚报已释放。E4只进行必要编译和少量独立往返，真实GPU全路径/完整资产/组合生命周期与成本在E5，不由旧结果追认通过。

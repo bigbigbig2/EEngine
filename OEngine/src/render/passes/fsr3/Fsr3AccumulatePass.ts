@@ -3,7 +3,7 @@ import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
-import type { ShadeGPUCommandContext } from "../../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../../RenderTargetViews.js";
 import { FSR3_ACCUMULATE_WGSL } from "./Fsr3AccumulateShader.js";
 
@@ -62,7 +62,7 @@ export class Fsr3AccumulatePass {
     },
   ): ResourceId {
     const builder = graph.add("FSR3/Accumulate", input, (data, resources, context) => {
-      const command = context.encoder as ShadeGPUCommandContext;
+      const command = context.encoder as GPUCommandContext;
       const bind = this.bindGroups.create(this.device, {
         layout: this.layout,
         entries: [

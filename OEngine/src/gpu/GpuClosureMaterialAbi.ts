@@ -1,6 +1,6 @@
 import type { CanonicalMaterial } from "../material/CanonicalMaterial.js";
-import type { StandardShadeMaterial } from "../material/StandardShadeMaterial.js";
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
+import type { Texture } from "../texture/Texture.js";
 import {
   encodeSamplerClass,
   GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE,
@@ -42,10 +42,10 @@ struct OEngineClosureMaterialRecord {
 
 /** Packs the five glTF extension roles; route indices 5..9 mirror this order. */
 export function packGpuClosureMaterial(
-  material: StandardShadeMaterial,
+  material: StandardMaterial,
   canonical: CanonicalMaterial,
-  textureRefs: ReadonlyMap<ShadeTexture, number>,
-  mipRanges?: ReadonlyMap<ShadeTexture, readonly [number, number]>,
+  textureRefs: ReadonlyMap<Texture, number>,
+  mipRanges?: ReadonlyMap<Texture, readonly [number, number]>,
 ): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(GPU_CLOSURE_MATERIAL_STRIDE);
   const view = new DataView(bytes.buffer);

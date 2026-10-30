@@ -51,9 +51,6 @@ export function validateRegistry(registry) {
     if (!Array.isArray(item.artifacts) || !item.artifacts.includes("result") || item.artifacts.some((kind) => !ALLOWED_ARTIFACTS.has(kind))) {
       errors.push(`${item.id}: invalid artifact owners`);
     }
-    if (!Array.isArray(item.changedPaths) || item.changedPaths.length === 0 || item.changedPaths.some((path) => typeof path !== "string" || path.startsWith("/") || path.includes(".."))) {
-      errors.push(`${item.id}: invalid changedPaths`);
-    }
     if (item.errorAllowlist !== undefined) {
       if (!Array.isArray(item.errorAllowlist)) errors.push(`${item.id}: errorAllowlist must be an array`);
       const exactRules = new Set();
@@ -63,7 +60,7 @@ export function validateRegistry(registry) {
         }
         if (typeof rule.exact !== "string" || rule.exact.length < 8 || /[.*+?^${}()|[\]\\]/u.test(rule.exact.slice(0, 2)) ||
             typeof rule.reason !== "string" || rule.reason.length < 8) {
-          errors.push(`${item.id}: error allowlist must use exact text, reason, and owner claim`);
+          errors.push(`${item.id}: error allowlist must use exact text and reason`);
         }
         const ruleKey = `${rule.source}\u0000${rule.exact}`;
         if (exactRules.has(ruleKey)) errors.push(`${item.id}: duplicate error allowlist rule`);

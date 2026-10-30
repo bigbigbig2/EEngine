@@ -4,7 +4,7 @@ state: current
 verifies:
   files:
     - docs/next-design/eengine-ao-functionality-2026-10.md
-    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - docs/README.md
     - OEngine/src/render/RendererConfig.ts
     - OEngine/src/render/pipeline/RendererCore.ts
     - OEngine/src/render/program

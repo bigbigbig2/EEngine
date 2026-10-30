@@ -1,5 +1,5 @@
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
-import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GeometryQueryGeometryLease } from "../../gpu/VirtualGeometryResidency.js";
 import type { ScgiBvhPlan } from "./ScgiBvhLayout.js";
 
@@ -115,7 +115,7 @@ export class ScgiQueryBlas {
     return { entry, build: true };
   }
 
-  observeBuild(command: ShadeGPUCommandContext): void {
+  observeBuild(command: GPUCommandContext): void {
     command.observeSubmission({
       submitted: (fence) => {
         this.submitted = true;

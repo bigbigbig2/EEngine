@@ -77,7 +77,7 @@ A pass should make its local data flow visible:
 
 ```ts
 const node = graph.add("Surface/SignalStore publish", data, (frame, resources, context) => {
-  const command = context.encoder as ShadeGPUCommandContext;
+  const command = context.encoder as GPUCommandContext;
   const requestBuffer = resources.get(frame.requests) as GPUBuffer;
 
   const group = device.createBindGroup({

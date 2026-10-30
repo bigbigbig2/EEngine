@@ -48,7 +48,7 @@ src/index.ts
 - Next 重构先查 `docs/porting/next-renderer.md`，遵循 `docs/porting/README.md` 的完整算法 profile 迁移规则；不能为省事删掉关键阶段、条件、历史/失效或边界处理后仍称完整移植。WebGPU 执行模型适配与算法行为变化必须区分，后者明确记录并确认调整方向。
 - 数学和材质实现也必须对齐坐标系、矩阵布局、深度范围、切线空间、颜色空间、BRDF 和数值容差；短函数不能成为无验证重写的理由。
 - 上游实现如果导致额外的 JS allocation、全量复制、固定全屏扫描、每材质 draw、CPU readback 或不可解释的 GPU 长尾，必须保留算法参考但拒绝其 runtime 结构。
-- ADR-0020 明确列入 Clean-Cut 的旧 owner 可在替代算法尚未完成时删除；同批撤销或重写失效的 claim/check，并把真实删除的路径加入 retired-path guard。删除旧实现不代表新算法完成。
+- ADR-0020 明确列入 Clean-Cut 的旧 owner 可在替代算法尚未完成时删除；同批删除或迁移失效的表示测试，重要语义由当前 owner 验证。Project OS、claim/check registry 已退休，不为删除重建治理门禁。删除旧实现不代表新算法完成。
 - 新的上游算法移植须完成许可证与源函数映射、WGSL/CPU oracle、真实新主链 GPU producer/consumer 和生命周期；这些证据齐备后才更新来源账本中的采用状态。模块收口运行 typecheck、build 与必要的 targeted tests。正式质量、性能证据和 claim 晋级留到 Next Renderer 最终验收，不能提前宣称这些等级。
 
 ## 验证

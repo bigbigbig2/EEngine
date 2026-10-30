@@ -6,7 +6,7 @@ verifies:
     - docs/next-design/eengine-surface-cache-gi-2026-10.md
     - docs/reviews/EEngine_Surface_Cache_GI_WebGPU_Mother_Design_2026-10-17.md
     - docs/porting/next-renderer.md
-    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - docs/README.md
     - OEngine/src/render
     - OEngine/src/gpu
     - OEngine/src/assets/geometry-product
@@ -62,7 +62,7 @@ SCGI-2与3算法依赖可独立准备，但遵守本仓库不使用子agent、GP
 
 **目的。** 先确定资源实际写入、发布和依赖边界，让后续cache/AS算法接到现有single submit，无第二renderer。这里不需要先造几十个空接口。
 
-**修改位置。** `render/gi/`的settings/ABI/runtime/publication；FrameProgram/Bindings/Lowering与RendererCore只准备有限需求/组装合同，生产开启在8。检查`ShadeGPUCommandContext.finish`、FrameCoordinator、ResourceAccounting、descriptor/bind-group caches，原则上复用，不另建提交框架。
+**修改位置。** `render/gi/`的settings/ABI/runtime/publication；FrameProgram/Bindings/Lowering与RendererCore只准备有限需求/组装合同，生产开启在8。检查`GPUCommandContext.finish`、FrameCoordinator、ResourceAccounting、descriptor/bind-group caches，原则上复用，不另建提交框架。
 
 **具体工作。**
 
@@ -456,7 +456,7 @@ GPU counters至少包含：requested/claimed/allocated/deferred/failed、evictio
 | identity/epoch | 48B语义身份不混地址generation/数值revision；scene epoch不相容拒绝world，view变化拒绝screen，resize保留world；旧device回调不能污染新epoch。u32 generation/sample序号达上界先拒绝，后续owner应换epoch，不能静默wrap |
 | screen/目录 | 双history各自scale与有序96B record分片，resize仅替换screen；完整分片domain验证。directory最多3槽峰值单列、不由GI假造分配；全目录/stripe/work-tile窗口容量planner可执行，VSM/local GPU gather writer及Native读取按原计划在SCGI-8实现 |
 | borrowed/static/dynamic AS | query/material/scene/environment只借lease，带deviceEpoch和最后consumer fence；区分static-as/dynamic-as类型。本单元不创建无consumer的AS或第二scene。真正page pin/AS build在SCGI-2/5实现 |
-| 提交/失败 | `ShadeGPUCommandContext.observeSubmission`在普通通知前结算资源owner；保留原single submit。`ChangeSignal.send1Checked`执行全部listener后传播失败，用于onBeforeFinish/onFinished；普通Signal行为不变。提交前失败abort，提交后observer/fence acquisition错误保留submitted/lease并poison，异步GPU error/fence拒绝停止history，不回滚GPU字节 |
+| 提交/失败 | `GPUCommandContext.observeSubmission`在普通通知前结算资源owner；保留原single submit。`ChangeSignal.send1Checked`执行全部listener后传播失败，用于onBeforeFinish/onFinished；普通Signal行为不变。提交前失败abort，提交后observer/fence acquisition错误保留submitted/lease并poison，异步GPU error/fence拒绝停止history，不回滚GPU字节 |
 | 退休/恢复 | old/new allocation重叠计入peak；旧资源等最后consumer成功fence或device teardown后destroy，拒绝fence不会冒充完成。disable/异步configure取消、失败replacement、resize、loss均闭合；恢复创建新deviceEpoch owner，不原地清除poison伪装恢复 |
 | bindings/capability | `ScgiPublication.ts`复用FrameGraphBindingLayout逐帧slot；compound检查field/guide/identity stride、extent、generation、颜色域、scale、全部分片完整写域。`ScgiCapacity.ts`校验完整arena、aligned ranges、finite cluster shards、实际Native descriptor generator及query 15-SSBO inventory；portable/subgroup为有限执行profile，尚无扫描算法adoption |
 | disabled/empty/Unlit-only | configure在分配前排除需求；不建资源/派发。未往FrameProduct枚举加空GI fact，未改RendererCore默认功能，未编造空算法consumer。后续完整producer→Native原子切换仍在SCGI-8 |
@@ -484,7 +484,7 @@ GPU counters至少包含：requested/claimed/allocated/deferred/failed、evictio
 ### 7.3 验证、原失败与未运行范围
 
 - CPU独立状态/字节oracle覆盖max u32/nonzero ABI、literal offsets、4K分片、arena整体limit、window/remap/finite shards、全部Native routes和满sampled材质、portable/subgroup、abort/retry、三帧未结fence、提交后多observer错误、allocation同步/异步OOM、resize/replacement abort、scene/view epoch、lease、disable、device loss、拒绝fence及提交后fence acquisition失败。
-- Tier2真实GPU使用Chrome155.0.8059.82、NVIDIA Turing硬件adapter（API未给具体型号），16 storage buffers、128MiB binding；主device没有启用shader-f16/subgroups。16种typed WGSL读写第二record核对stride/offset，f32-only scaled half decode，64种真实Native route pipeline layouts加满sampled material，15-SSBO query tail；真实ShadeGPUCommandContext+staging写已知map/A0/A2/allocator/bounce/field，abort→retry、三帧连续提交、完整copy、cached graph当前publication、resize/replacement/disable退休、提交后observer错误与真实scoped GPU validation错误全部验证。另建真实device分配4K双history分片、检查末段初始化、destroy触发device loss与旧epoch隔离。
+- Tier2真实GPU使用Chrome155.0.8059.82、NVIDIA Turing硬件adapter（API未给具体型号），16 storage buffers、128MiB binding；主device没有启用shader-f16/subgroups。16种typed WGSL读写第二record核对stride/offset，f32-only scaled half decode，64种真实Native route pipeline layouts加满sampled material，15-SSBO query tail；真实GPUCommandContext+staging写已知map/A0/A2/allocator/bounce/field，abort→retry、三帧连续提交、完整copy、cached graph当前publication、resize/replacement/disable退休、提交后observer错误与真实scoped GPU validation错误全部验证。另建真实device分配4K双history分片、检查末段初始化、destroy触发device loss与旧epoch隔离。
 - GPU错误聚合为0；故意validation注入在内层scope捕获后传给owner；没有真的耗尽GPU显存制造OOM，OOM与fence rejection使用CPU受控故障注入，避免将设备耗尽影响其他进程。fixture已知值不是生产GI结果。
 - 保留原失败：①首轮CPU暴露ChangeSignal吞listener异常，属实现接线错误，增加checked命令通知修复；②扩展GPU fixture错误要求异步configure后必有retired bytes，实际旧fence可能已完成，改成“未完成须保留、已完成可释放”，CPU受控fence仍严格断言保留；③尝试requestDevice要求8192B上限并不能把WebGPU默认128MiB能力降低，属平台协商理解错误，改用真实4K超过实际binding上限验证分片。两份GPU原失败保存在`.local/validation/scgi-1-gpu-*-fixture-failure.json`，不提交本地产物。
 - 完整production GI画面、RadeonRays算法、VSM/local窗口gather数学、所有query material shader编译/性能、整Renderer P50/P95与正式browser画质留各后续单元；本单元未假称已通过。SCGI-1所需GPU基础设施验证已运行，不以后续正式验收替代它。

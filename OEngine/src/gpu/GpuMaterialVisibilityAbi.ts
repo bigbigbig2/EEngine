@@ -1,6 +1,6 @@
-import { ShadeDrawSide, ShadeTransparencyMode } from "../material/enums.js";
-import type { StandardShadeMaterial } from "../material/StandardShadeMaterial.js";
-import type { ShadeTexture } from "../texture/ShadeTexture.js";
+import { DrawSide, TransparencyMode } from "../material/enums.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
+import type { Texture } from "../texture/Texture.js";
 import { GPU_TEXTURE_REF_INVALID, GPU_TEXTURE_REF_WGSL } from "./GpuTextureRefAbi.js";
 
 export const GPU_MATERIAL_VISIBILITY_ABI_VERSION = 8;
@@ -117,8 +117,8 @@ export interface GpuMaterialVisibilityPackedSource {
 
 export interface GpuMaterialVisibilitySource {
   readonly packed: GpuMaterialVisibilityPackedSource;
-  readonly texture: ShadeTexture | null;
-  readonly textures: readonly ShadeTexture[];
+  readonly texture: Texture | null;
+  readonly textures: readonly Texture[];
   readonly textureFallback: boolean;
   readonly samplerFallback: boolean;
 }
@@ -178,7 +178,7 @@ ${GPU_TEXTURE_REF_WGSL}
 `;
 
 export function materialVisibilitySource(
-  material: StandardShadeMaterial,
+  material: StandardMaterial,
   textureRefs:
     | Readonly<{
         baseColor?: number;
@@ -190,7 +190,7 @@ export function materialVisibilitySource(
     | number,
   materialSlot: number,
   textureBindingSetId = 0,
-  textureMipRanges?: ReadonlyMap<ShadeTexture, readonly [number, number]>
+  textureMipRanges?: ReadonlyMap<Texture, readonly [number, number]>
 ): GpuMaterialVisibilitySource {
   checkedU32(materialSlot, "resident material slot");
   checkedU32(textureBindingSetId, "texture binding set id");
@@ -219,7 +219,7 @@ export function materialVisibilitySource(
       candidate !== undefined &&
       (!isUsableTexture(candidate) || ref === GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE)
   );
-  const mipRange = (value: ShadeTexture | null): readonly [number, number] | undefined =>
+  const mipRange = (value: Texture | null): readonly [number, number] | undefined =>
     value === null ? undefined : textureMipRanges?.get(value);
   const sampler = encodeSamplerClass(texture, mipRange(texture));
   const normalSampler = encodeSamplerClass(normalTexture ?? null, mipRange(normalTexture ?? null));
@@ -227,7 +227,7 @@ export function materialVisibilitySource(
   const emissiveSampler = encodeSamplerClass(emissiveTexture ?? null, mipRange(emissiveTexture ?? null));
   const occlusionSampler = encodeSamplerClass(occlusionTexture ?? null, mipRange(occlusionTexture ?? null));
   let flags = GPU_MATERIAL_VISIBILITY_FLAGS.Valid;
-  if (material.draw_side === ShadeDrawSide.Double) {
+  if (material.draw_side === DrawSide.Double) {
     flags |= GPU_MATERIAL_VISIBILITY_FLAGS.DoubleSided;
   }
   if (texture !== null && !baseTextureFallback && textureRef !== GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE) {
@@ -320,7 +320,7 @@ export function materialVisibilitySource(
     texture: textureFallback ? null : texture,
     textures: Object.freeze(
       requestedTextures
-        .filter((entry): entry is readonly [ShadeTexture, number] => entry[0] !== undefined)
+        .filter((entry): entry is readonly [Texture, number] => entry[0] !== undefined)
         .map(([candidate]) => candidate)
     ),
     textureFallback,
@@ -410,7 +410,7 @@ export function packGpuMaterialVisibilityRecord(
   return target;
 }
 
-function packTextureUvSets(material: StandardShadeMaterial): number {
+function packTextureUvSets(material: StandardMaterial): number {
   const sets = [
     material.base_color_uv_set,
     material.normal_uv_set,
@@ -450,17 +450,17 @@ function writeUvTransform(
 }
 
 function alphaMode(mode: number): number {
-  if (mode === ShadeTransparencyMode.AlphaTested) {
+  if (mode === TransparencyMode.AlphaTested) {
     return GPU_MATERIAL_VISIBILITY_ALPHA_MODE.Mask;
   }
-  if (mode === ShadeTransparencyMode.Transparent) {
+  if (mode === TransparencyMode.Transparent) {
     return GPU_MATERIAL_VISIBILITY_ALPHA_MODE.Blend;
   }
   return GPU_MATERIAL_VISIBILITY_ALPHA_MODE.Opaque;
 }
 
 export function encodeSamplerClass(
-  texture: ShadeTexture | null,
+  texture: Texture | null,
   residentMipRange?: readonly [number, number]
 ): {
   readonly value: number;
@@ -487,7 +487,7 @@ export function encodeSamplerClass(
   };
 }
 
-function mipClampCode(texture: ShadeTexture | null, residentMipRange?: readonly [number, number]): number {
+function mipClampCode(texture: Texture | null, residentMipRange?: readonly [number, number]): number {
   if (texture === null || residentMipRange === undefined) return GPU_MATERIAL_VISIBILITY_SAMPLER.FullMipCode;
   const asset = texture.image_source;
   if (asset === undefined) return GPU_MATERIAL_VISIBILITY_SAMPLER.FullMipCode;
@@ -510,7 +510,7 @@ function addressMode(value: number): number | null {
   return null;
 }
 
-export function isUsableTexture(texture: ShadeTexture): boolean {
+export function isUsableTexture(texture: Texture): boolean {
   if (texture.image_source !== undefined || texture.image?.encoded_mime_type !== undefined) return true;
   const image = texture.image;
   return image !== undefined && image.width > 0 && image.height > 0 && image.depth <= 1;

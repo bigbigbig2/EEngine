@@ -1,8 +1,8 @@
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type {
   CommandSubmissionObserver,
-  ShadeGPUCommandContext,
-} from "../../framegraph/ShadeGPUCommandContext.js";
+  GPUCommandContext,
+} from "../../framegraph/GPUCommandContext.js";
 import { SCGI_CELL_EMPTY } from "./ScgiAbi.js";
 import {
   assertScgiCacheCapabilities,
@@ -65,7 +65,7 @@ export class ScgiFrameTransaction implements CommandSubmissionObserver {
 
   constructor(
     readonly owner: ScgiRuntime,
-    readonly command: ShadeGPUCommandContext,
+    readonly command: GPUCommandContext,
     readonly workset: Workset,
     readonly leases: readonly ScgiBorrowedLease[],
     publication: ScgiFramePublication,
@@ -309,7 +309,7 @@ export class ScgiRuntime {
   }
 
   prepare(
-    command: ShadeGPUCommandContext,
+    command: GPUCommandContext,
     epochs: { readonly scene: number; readonly view: number },
     leases: readonly ScgiBorrowedLease[] = [],
   ): ScgiFrameTransaction | null {

@@ -17,8 +17,8 @@ validation:
   - module-close targeted checks; final acceptance after the planned providers
 state: current
 verifies:
-  - checks
-  - project/domains
+  files:
+    - OEngine/src
 ---
 # Phase 4 Minimal Virtual Resource Contract
 

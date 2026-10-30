@@ -283,17 +283,9 @@ export class AnimationCurve {
     }
   }
 
-  smoothTangents(_e: number, _t?: number): never {
-    throw new Error("Deprecated, use alignTagents() instead");
-  }
-
   alignAllTangents(): void {
     const e = this.length;
     for (let t = 0; t < e; t++) this.alignTangents(t);
-  }
-
-  smooth(): void {
-    this.alignAllTangents();
   }
 
   copy(other: AnimationCurve): void {
