@@ -210,7 +210,7 @@ export async function runSssrProductionGpuOracle() {
   let captureQueues = false;
   const queueReads = [];
   const instrumentOwner = () => {
-    const owner = renderer._reflections;
+    const owner = renderer._defaultViewState.reflection;
     if (!owner || instrumented.has(owner)) return;
     instrumented.add(owner);
     const encode = owner.encode.bind(owner);
@@ -366,8 +366,8 @@ export async function runSssrProductionGpuOracle() {
     return { maxError, maxBaselineError, selected };
   };
   const instrument = () => {
-    const prepare = renderer._surface.prepareFrameNow.bind(renderer._surface);
-    renderer._surface.prepareFrameNow = (input) => {
+    const prepare = renderer._defaultViewState.surface.prepareFrameNow.bind(renderer._defaultViewState.surface);
+    renderer._defaultViewState.surface.prepareFrameNow = (input) => {
       if (directionalFixture) {
         const view = input.viewMatrix,
           world = directionalFixture.world;
@@ -400,8 +400,8 @@ export async function runSssrProductionGpuOracle() {
       debug(command, output, ...rest);
       observe(command.gpu_encoder, "debug", output);
     };
-    const prepareTemporal = renderer._fsr3.prepareFrame.bind(renderer._fsr3);
-    renderer._fsr3.prepareFrame = (command, input) => {
+    const prepareTemporal = renderer._defaultViewState.fsr3.prepareFrame.bind(renderer._defaultViewState.fsr3);
+    renderer._defaultViewState.fsr3.prepareFrame = (command, input) => {
       colorReset = input.reset;
       return prepareTemporal(command, input);
     };
@@ -411,7 +411,7 @@ export async function runSssrProductionGpuOracle() {
       end = performance.now() + 45000;
     while (renderer.frame_count === start && performance.now() < end) {
       instrumentOwner();
-      renderer.render(camera, currentScene);
+      renderer.render(currentScene, camera);
       await device.queue.onSubmittedWorkDone();
       if (renderer.frame_count === start) await new Promise((r) => setTimeout(r, 5));
     }
@@ -457,7 +457,7 @@ export async function runSssrProductionGpuOracle() {
     await renderer.prepare(scene);
     instrument();
     await tick();
-    check(renderer._reflections === null, "off owner absent");
+    check(renderer._defaultViewState.reflection === null, "off owner absent");
     renderer.setScreenSpaceReflectionsSettings({ enabled: true });
     captureQueues = true;
     await tick();
@@ -603,7 +603,7 @@ export async function runSssrProductionGpuOracle() {
       note: "Working RGB tone mapped for diagnosis; not final display colorimetry."
     });
     let graph = renderer._lastFrameGraph.compiled;
-    const owner = renderer._reflections;
+    const owner = renderer._defaultViewState.reflection;
     await tick();
     check(lastHistory, "warm SSR history");
     check(colorReset === false, "warm color");
@@ -708,7 +708,7 @@ export async function runSssrProductionGpuOracle() {
       "AO neutral receiver exact equivalence"
     );
     await tick();
-    const aoCommitted = renderer._committedAmbientOcclusionKey,
+    const aoCommitted = renderer._defaultViewState.aoKey,
       aoPhase = owner.phase;
     renderer.setAmbientOcclusionSettings({ enabled: true, radiusMeters: 1.25 });
     abortAfter = true;
@@ -716,7 +716,7 @@ export async function runSssrProductionGpuOracle() {
       const deadline = performance.now() + 45000;
       while (abortAfter && performance.now() < deadline) {
         instrumentOwner();
-        renderer.render(camera, currentScene);
+        renderer.render(currentScene, camera);
         await device.queue.onSubmittedWorkDone();
         if (abortAfter) await new Promise((resolve) => setTimeout(resolve, 5));
       }
@@ -725,12 +725,12 @@ export async function runSssrProductionGpuOracle() {
       check(error.message.includes("SSSR after-encode abort"), error.message);
     }
     check(
-      owner.phase === aoPhase && renderer._committedAmbientOcclusionKey === aoCommitted,
+      owner.phase === aoPhase && renderer._defaultViewState.aoKey === aoCommitted,
       "AO abort retains committed state"
     );
     await tick();
     check(!lastHistory && colorReset, "AO retry rejects old histories");
-    check(renderer._committedAmbientOcclusionKey !== aoCommitted, "AO retry commits new key");
+    check(renderer._defaultViewState.aoKey !== aoCommitted, "AO retry commits new key");
     await tick();
     check(lastHistory, "AO retry history recovers");
     await checkAoReceivers("AO-abort-retry-production");
@@ -839,30 +839,30 @@ export async function runSssrProductionGpuOracle() {
     bright.localTransform.position.x = 0.5;
     await tick();
     const before = owner.phase;
-    const committedKey = renderer._committedReflectionColorKey;
+    const committedKey = renderer._defaultViewState.reflectionColorKey;
     renderer.setScreenSpaceReflectionsSettings({ strength: 0.625 });
     const nativeScene = renderer.graphics.render_world.runtime(scene).nativeMaterials,
       ready = nativeScene.canPrepareFrame;
     nativeScene.canPrepareFrame = () => false;
     const deferred = renderer.frame_count;
     try {
-      renderer.render(camera, currentScene);
+      renderer.render(currentScene, camera);
     } finally {
       nativeScene.canPrepareFrame = ready;
     }
     check(
-      renderer.frame_count === deferred && renderer._committedReflectionColorKey === committedKey,
+      renderer.frame_count === deferred && renderer._defaultViewState.reflectionColorKey === committedKey,
       "defer keeps desired changes pending"
     );
     abortAfter = true;
     try {
-      renderer.render(camera, currentScene);
+      renderer.render(currentScene, camera);
       throw new Error("abort not raised");
     } catch (e) {
       check(e.message.includes("SSSR after-encode abort"), e.message);
     }
     check(
-      owner.phase === before && renderer._committedReflectionColorKey === committedKey,
+      owner.phase === before && renderer._defaultViewState.reflectionColorKey === committedKey,
       "abort no SSR publication"
     );
     await tick();
@@ -997,13 +997,13 @@ export async function runSssrProductionGpuOracle() {
     renderer.retireReflections = (fence) => retireReflections(Promise.all([fence, retirementGate]));
     renderer.setScreenSpaceReflectionsSettings({ strength: 0 });
     await tick();
-    check(renderer._reflections === null && !captured.reflections, "strength0 releases");
+    check(renderer._defaultViewState.reflection === null && !captured.reflections, "strength0 releases");
     renderer.setScreenSpaceReflectionsSettings({ strength: 1 });
     const beforeRetirement = renderer.frame_count;
-    renderer.render(camera, currentScene);
+    renderer.render(currentScene, camera);
     check(
       renderer.frame_count === beforeRetirement &&
-        renderer._reflections === null &&
+        renderer._defaultViewState.reflection === null &&
         renderer._lastFrameDeferral === "gpu-completion",
       "re-enable waits for prior owner retirement"
     );
@@ -1012,17 +1012,17 @@ export async function runSssrProductionGpuOracle() {
     await tick();
     currentScene = new Scene();
     await tick();
-    check(renderer._reflections === null, "empty releases");
+    check(renderer._defaultViewState.reflection === null, "empty releases");
     currentScene = scene;
     await tick();
     results.push({
       name: "settings-debug-abort-resize-native-fsr-empty",
-      phase: renderer._reflections.phase
+      phase: renderer._defaultViewState.reflection.phase
     });
     ground.is_unlit = true;
     await tick();
     check(
-      renderer._reflections === null && !renderer._lastFrameGraph.program.stages.includes("sssr"),
+      renderer._defaultViewState.reflection === null && !renderer._lastFrameGraph.program.stages.includes("sssr"),
       "all-unlit releases"
     );
     ground.is_unlit = false;
@@ -1046,19 +1046,19 @@ export async function runSssrProductionGpuOracle() {
     currentScene = baseScene;
     await tick();
     check(
-      reflectionInput.lobeCount === 1 && renderer._reflections.active.lobes.length === 1,
+      reflectionInput.lobeCount === 1 && renderer._defaultViewState.reflection.active.lobes.length === 1,
       "immutable zero coat publication has exactly one real reflection lobe"
     );
     check(
       captured.reflections.lobeCount === 1 &&
         captured.reflections.receivers.size >= reflectionInput.width * reflectionInput.height * 24 &&
-        renderer._reflections.active.capacity.receiverBytes ===
+        renderer._defaultViewState.reflection.active.capacity.receiverBytes ===
           reflectionInput.width * reflectionInput.height * 24,
       "base-only Native producer publishes the full 24P planar receiver"
     );
     check(
-      renderer._reflections.active.normalHistory.depthOrArrayLayers === 1 &&
-        renderer._reflections.active.uniforms.length === 1,
+      renderer._defaultViewState.reflection.active.normalHistory.depthOrArrayLayers === 1 &&
+        renderer._defaultViewState.reflection.active.uniforms.length === 1,
       "absent coat has no history/uniform allocation"
     );
     await inspectEnergy();
@@ -1085,7 +1085,7 @@ export async function runSssrProductionGpuOracle() {
     );
     renderer.render_debug_view = RenderDebugView.None;
     renderer.screenSpaceReflectionDebugLobe = 0;
-    const basePhase = renderer._reflections.phase;
+    const basePhase = renderer._defaultViewState.reflection.phase;
     currentScene = scene;
     abortAfter = true;
     try {
@@ -1095,12 +1095,12 @@ export async function runSssrProductionGpuOracle() {
       check(error.message.includes("SSSR after-encode abort"), error.message);
     }
     check(
-      renderer._reflections.phase === basePhase && renderer._reflections.active.capacity.lobeCount === 1,
+      renderer._defaultViewState.reflection.phase === basePhase && renderer._defaultViewState.reflection.active.capacity.lobeCount === 1,
       "aborted lobe expansion preserves committed base-only history and phase"
     );
     await tick();
     check(
-      reflectionInput.lobeCount === 2 && renderer._reflections.active.lobes.length === 2 && !lastHistory,
+      reflectionInput.lobeCount === 2 && renderer._defaultViewState.reflection.active.lobes.length === 2 && !lastHistory,
       "retry atomically publishes the complete two-lobe workset and rejects old history"
     );
     results.push({ name: "base-only-planar-native-and-lobe-expansion-abort-retry" });
@@ -1202,7 +1202,7 @@ export async function runSssrProductionGpuOracle() {
       kernelTiming.read.destroy();
       kernelTiming = null;
     }
-    const reflectionOwner = renderer._reflections;
+    const reflectionOwner = renderer._defaultViewState.reflection;
     const observation = work.at(-1);
     await observation.staging.mapAsync(GPUMapMode.READ);
     const counters = Array.from(new Uint32Array(observation.staging.getMappedRange()));
@@ -1265,7 +1265,7 @@ export async function runSssrProductionGpuOracle() {
     renderer.setAmbientOcclusionSettings({ enabled: false });
     instrument();
     await tick();
-    results.push({ name: "controlled-device-loss-recovery", phase: renderer._reflections.phase });
+    results.push({ name: "controlled-device-loss-recovery", phase: renderer._defaultViewState.reflection.phase });
     // Short wiring check against the real physical IBL/Sky/Aerial producers.
     renderer.destroy();
     renderer = new Renderer({
@@ -1648,7 +1648,7 @@ export async function runSssrProductionGpuOracle() {
     await tick();
     const combinedStages = renderer.mainFrameGraphEvidence().program.stages;
     check(
-      renderer._scgi.runtime.activeGeneration > 0 && renderer.surfaceCacheGiEvidence() !== null,
+      renderer.worldStates.get(scene)?.scgi.runtime.activeGeneration > 0 && renderer.surfaceCacheGiEvidence() !== null,
       "real SCGI world history committed alongside SSR"
     );
     check(

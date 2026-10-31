@@ -91,7 +91,7 @@ try {
       const { decodeFloat16 } = await import(`${engineUrl}/core/Float16.ts`);
       const meshletAbi = await import(`${engineUrl}/gpu/GpuMeshletRasterWorkAbi.ts`);
       const visibilityAbi = await import(`${engineUrl}/gpu/GpuVisibilityKeyAbi.ts`);
-      const surface = renderer._surface;
+      const surface = renderer._defaultViewState.surface;
       const encode = surface.encode.bind(surface);
       const prepare = surface.prepareFrameNow.bind(surface);
       let sourceFrame;
@@ -127,7 +127,7 @@ try {
         encode(encoder);
         if (pending?.stage === "surface") copy(encoder, surface.hdr);
       };
-      const rcas = renderer._fsr3.rcas;
+      const rcas = renderer._defaultViewState.fsr3.rcas;
       const addRcas = rcas.addToGraph.bind(rcas);
       rcas.addToGraph = (graph, input) => {
         const output = addRcas(graph, input);
@@ -164,7 +164,7 @@ try {
         request(label, stage) {
           if (pending) throw Error("capture pending");
           if (stage === "reflected") {
-            const owner = renderer._reflections;
+            const owner = renderer._defaultViewState.reflection;
             if (!owner) throw Error("missing real reflection owner");
             if (!instrumented.has(owner)) {
               instrumented.add(owner);

@@ -8,7 +8,7 @@ function inspection() {
   return {
     async initialize(value) {
       renderer = value;
-      owner = renderer._localLightWork;
+      owner = renderer._defaultViewState.localLights;
       priorPrepare = owner.prepare;
       owner.prepare = function (request) {
         frame = priorPrepare.call(owner, request);

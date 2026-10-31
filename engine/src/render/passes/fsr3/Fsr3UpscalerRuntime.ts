@@ -135,16 +135,17 @@ export class Fsr3UpscalerRuntime {
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly accounting?: ResourceAccounting
+    private readonly accounting?: ResourceAccounting,
+    programs?: Fsr3UpscalerRuntime
   ) {
-    this.prepareInputs = new Fsr3PrepareInputsPass(device);
-    this.lumaPyramid = new Fsr3LumaPyramidPass(device);
-    this.shadingPyramid = new Fsr3ShadingChangePyramidPass(device);
-    this.shadingChange = new Fsr3ShadingChangePass(device);
-    this.prepareReactivity = new Fsr3PrepareReactivityPass(device);
-    this.lumaInstability = new Fsr3LumaInstabilityPass(device);
-    this.accumulate = new Fsr3AccumulatePass(device);
-    this.rcas = new Fsr3RcasPass(device);
+    this.prepareInputs = programs?.prepareInputs ?? new Fsr3PrepareInputsPass(device);
+    this.lumaPyramid = programs?.lumaPyramid ?? new Fsr3LumaPyramidPass(device);
+    this.shadingPyramid = programs?.shadingPyramid ?? new Fsr3ShadingChangePyramidPass(device);
+    this.shadingChange = programs?.shadingChange ?? new Fsr3ShadingChangePass(device);
+    this.prepareReactivity = programs?.prepareReactivity ?? new Fsr3PrepareReactivityPass(device);
+    this.lumaInstability = programs?.lumaInstability ?? new Fsr3LumaInstabilityPass(device);
+    this.accumulate = programs?.accumulate ?? new Fsr3AccumulatePass(device);
+    this.rcas = programs?.rcas ?? new Fsr3RcasPass(device);
     const created: Array<GPUBuffer | GPUTexture> = [];
     try {
       this.constants = device.createBuffer({
@@ -153,22 +154,26 @@ export class Fsr3UpscalerRuntime {
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
       });
       created.push(this.constants);
-      this.ratioLayout = device.createBindGroupLayout({
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } }
-        ]
-      });
-      this.ratioPipeline = new PreparedComputePipeline(device, {
-        label: "FSR3/GPU pre-exposure ratio",
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.ratioLayout] }),
-        compute: {
-          module: device.createShaderModule({ code: FSR3_PRE_EXPOSURE_RATIO_WGSL }),
-          entryPoint: "main"
-        }
-      });
+      this.ratioLayout =
+        programs?.ratioLayout ??
+        device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+            { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } }
+          ]
+        });
+      this.ratioPipeline =
+        programs?.ratioPipeline ??
+        new PreparedComputePipeline(device, {
+          label: "FSR3/GPU pre-exposure ratio",
+          layout: device.createPipelineLayout({ bindGroupLayouts: [this.ratioLayout] }),
+          compute: {
+            module: device.createShaderModule({ code: FSR3_PRE_EXPOSURE_RATIO_WGSL }),
+            entryPoint: "main"
+          }
+        });
       this.rcasConstants = device.createBuffer({
         label: "FSR3 RCAS constants",
         size: 16,

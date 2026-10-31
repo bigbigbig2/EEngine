@@ -262,7 +262,7 @@ function frame(time: number): void {
   const delta = Math.min(Math.max((time - lastTime) / 1000, 0), 0.1);
   lastTime = time;
   orbit.update(delta);
-  renderer.render(camera, scene, delta);
+  renderer.render(scene, camera, delta);
   if (!canvas.dataset.refinement) {
     const refinement = renderer.sceneRefinementEvidence(scene);
     if (refinement?.phase === "view-settled") {

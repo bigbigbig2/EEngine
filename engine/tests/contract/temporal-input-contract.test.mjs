@@ -107,7 +107,7 @@ test("Renderer resize separates CSS, DPR output and scaled internal extents", ()
     _height: 1,
     _output_resolution: resolution(),
     _render_resolution: resolution(),
-    _renderTargets: { resize() {} },
+    _defaultViewState: { targets: { resize() {} }, lastFence: Promise.resolve() },
     resolutionScale: 0.75,
     appliedPixelRatio: 1,
     _displayProfile: "sdr"

@@ -57,7 +57,7 @@ if (capture) {
         // Keep the normal public display pipeline; freeze producers at their
         // last submitted products for this diagnostic-only screenshot sequence.
         lab.renderer.setSurfaceCacheGiSettings({ debug: mode, gatherFreeze: true });
-        const owner = lab.renderer._scgi;
+        const owner = lab.renderer.worldStates.get(lab.scene).scgi;
         const encode = owner.encode.bind(owner);
         owner.encode = (next, ...rest) => {
           encode(next, ...rest);

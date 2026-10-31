@@ -83,6 +83,14 @@ export class ScgiAnchors {
     private readonly seedPipeline: GPUComputePipeline
   ) {}
 
+  /** Same physical shader layout, independent mutable encoding/history bookkeeping. */
+  forPlan(plan: ScgiAllocationPlan): ScgiAnchors {
+    if (JSON.stringify(plan) !== JSON.stringify(this.plan)) {
+      throw new Error("SCGI program layout mismatch");
+    }
+    return new ScgiAnchors(this.device, plan, this.product, this.anchorPipeline, this.seedPipeline);
+  }
+
   static async create(device: GPUDevice, plan: ScgiAllocationPlan, product: boolean): Promise<ScgiAnchors> {
     assertScgiAnchorCapabilities(device.limits, plan);
     const queue = PipelineCompilationQueue.forDevice(device);

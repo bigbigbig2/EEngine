@@ -164,13 +164,13 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
       camera.position.set(0, 0, 4);
       camera.lookAt({ x: 0, y: 0, z: 0 });
       camera.update();
-      const prepare = renderer._surface.prepareFrameNow.bind(renderer._surface);
-      renderer._surface.prepareFrameNow = (input, ...rest) => {
+      const prepare = renderer._defaultViewState.surface.prepareFrameNow.bind(renderer._defaultViewState.surface);
+      renderer._defaultViewState.surface.prepareFrameNow = (input, ...rest) => {
         frame = input;
         return prepare(input, ...rest);
       };
-      const encode = renderer._surface.encode.bind(renderer._surface);
-      renderer._surface.encode = (encoder) => {
+      const encode = renderer._defaultViewState.surface.encode.bind(renderer._defaultViewState.surface);
+      renderer._defaultViewState.surface.encode = (encoder) => {
         encode(encoder);
         if (readback) {
           encoder.copyTextureToBuffer(
@@ -184,7 +184,7 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
         const start = renderer.frame_count;
         const deadline = performance.now() + 60_000;
         while (renderer.frame_count === start && performance.now() < deadline) {
-          renderer.render(camera, scene);
+          renderer.render(scene, camera);
           await actualDevice.queue.onSubmittedWorkDone();
           if (renderer.frame_count === start) await new Promise((resolve) => setTimeout(resolve, 5));
         }
@@ -206,21 +206,21 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
       // Pause/step belongs to the caller's render loop: no render call must
       // advance histories, and one resumed successful call advances once.
       const pausedCount = renderer.frame_count;
-      const pausedSeed = renderer._temporalSeed.readIndex;
-      const pausedColor = renderer._fsr3.readIndex;
+      const pausedSeed = renderer._defaultViewState.seed.readIndex;
+      const pausedColor = renderer._defaultViewState.fsr3.readIndex;
       await actualDevice.queue.onSubmittedWorkDone();
       await new Promise((resolve) => setTimeout(resolve, 20));
       check(
         renderer.frame_count === pausedCount &&
-          renderer._temporalSeed.readIndex === pausedSeed &&
-          renderer._fsr3.readIndex === pausedColor,
+          renderer._defaultViewState.seed.readIndex === pausedSeed &&
+          renderer._defaultViewState.fsr3.readIndex === pausedColor,
         "Paused caller advanced Temporal ownership"
       );
       await tick();
       check(
         renderer.frame_count === pausedCount + 1 &&
-          renderer._temporalSeed.readIndex !== pausedSeed &&
-          renderer._fsr3.readIndex !== pausedColor,
+          renderer._defaultViewState.seed.readIndex !== pausedSeed &&
+          renderer._defaultViewState.fsr3.readIndex !== pausedColor,
         "Single-step did not publish exactly one Temporal frame"
       );
       readback = actualDevice.createBuffer({
@@ -434,31 +434,10 @@ export async function runNativeSurfaceProductionGpuOracle(
       return super.postMessage(value, ...args);
     }
   };
-  const instrument = () => {
-    const arenaOwner = renderer.graphics.frame_geometry_arena;
-    const prepareArena = arenaOwner.prepare.bind(arenaOwner);
-    arenaOwner.prepare = (...args) => {
-      const prepared = prepareArena(...args);
-      arenaOwnerPeakBytes = Math.max(arenaOwnerPeakBytes, arenaOwner.allocatedBytes);
-      check(
-        arenaOwner.allocatedBytes <= 256 * 1024 * 1024,
-        "Arena replacement exceeded cumulative owner budget"
-      );
-      return prepared;
-    };
-    const visibility = renderer._visibilityFeature;
-    const prepareVisibility = visibility.prepare.bind(visibility);
-    visibility.prepare = (job, ...rest) =>
-      prepareVisibility(
-        forcePreparationMiss
-          ? {
-              ...job,
-              frameGeometryBudget: { vertexCapacity: 1, triangleCapacity: 1, maxBytes: 16 * 1024 * 1024 }
-            }
-          : job,
-        ...rest
-      );
-    const surface = renderer._surface;
+  const instrumentedSurfaces = new WeakSet();
+  const instrumentSurface = (surface) => {
+    if (instrumentedSurfaces.has(surface)) return;
+    instrumentedSurfaces.add(surface);
     const prepare = surface.prepareFrameNow.bind(surface);
     surface.prepareFrameNow = (frame, ...rest) => {
       actualFrame = frame;
@@ -510,6 +489,37 @@ export async function runNativeSurfaceProductionGpuOracle(
       }
     };
   };
+  const renderObservation = renderer.renderFrame;
+  renderer.renderFrame = function* (observation, ...args) {
+    instrumentSurface(observation.state.surface);
+    return yield* renderObservation.call(this, observation, ...args);
+  };
+  const instrument = () => {
+    const arenaOwner = renderer.graphics.frame_geometry_arena;
+    const prepareArena = arenaOwner.prepare.bind(arenaOwner);
+    arenaOwner.prepare = (...args) => {
+      const prepared = prepareArena(...args);
+      arenaOwnerPeakBytes = Math.max(arenaOwnerPeakBytes, arenaOwner.allocatedBytes);
+      check(
+        arenaOwner.allocatedBytes <= 256 * 1024 * 1024,
+        "Arena replacement exceeded cumulative owner budget"
+      );
+      return prepared;
+    };
+    const visibility = renderer._visibilityFeature;
+    const prepareVisibility = visibility.prepare.bind(visibility);
+    visibility.prepare = (job, ...rest) =>
+      prepareVisibility(
+        forcePreparationMiss
+          ? {
+              ...job,
+              frameGeometryBudget: { vertexCapacity: 1, triangleCapacity: 1, maxBytes: 16 * 1024 * 1024 }
+            }
+          : job,
+        ...rest
+      );
+    instrumentSurface(renderer._defaultViewState.surface);
+  };
   instrument();
   const guardedDevices = new WeakSet();
   let rendering = false;
@@ -533,7 +543,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       guardSynchronousPipelines();
       rendering = true;
       try {
-        renderer.render(camera, renderScene);
+        renderer.render(renderScene, camera);
       } finally {
         rendering = false;
       }
@@ -547,7 +557,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     const native = renderer.graphics.render_world.runtime(renderScene).nativeMaterials;
     throw new Error(
       `Native production readiness never completed: ${renderer._lastFrameDeferral}; ` +
-        `candidateReady=${native.candidate?.ready}, surfaceReady=${renderer._surface.canPrepareFrame()}`
+        `candidateReady=${native.candidate?.ready}, surfaceReady=${renderer._defaultViewState.surface.canPrepareFrame()}`
     );
   };
   const inspectVsm = async () => {
@@ -1123,15 +1133,15 @@ export async function runNativeSurfaceProductionGpuOracle(
     // Query coverage admission advances ordinary frames. In a steady frame VSM
     // correctly keeps its valid pages and emits no caster work. Request a real
     // VSM generation rebuild before asserting the transient caster producer.
-    renderer._vsmGeneration.invalidate();
+    renderer.worldStates.get(scene).generation.invalidate();
     await tick();
     const vsm = await inspectVsm();
     const beforePreparationFailure = {
       frame: renderer.frame_count,
       publication: renderer.graphics.render_world.runtime(scene).nativeMaterials.active,
-      temporal: renderer._fsr3.readIndex,
-      seed: renderer._temporalSeed.readIndex,
-      ao: renderer._committedAmbientOcclusionKey
+      temporal: renderer._defaultViewState.fsr3.readIndex,
+      seed: renderer._defaultViewState.seed.readIndex,
+      ao: renderer._defaultViewState.aoKey
     };
     const createComputeAsync = device.createComputePipelineAsync.bind(device);
     let rejectedPreparationJobs = 0;
@@ -1148,7 +1158,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       const deadline = performance.now() + 10_000;
       while (!preparationFailed && performance.now() < deadline) {
         try {
-          renderer.render(camera, scene);
+          renderer.render(scene, camera);
         } catch (error) {
           check(
             error.message === "injected candidate pipeline failure",
@@ -1158,9 +1168,9 @@ export async function runNativeSurfaceProductionGpuOracle(
         }
         check(
           renderer.frame_count === beforePreparationFailure.frame &&
-            renderer._fsr3.readIndex === beforePreparationFailure.temporal &&
-            renderer._temporalSeed.readIndex === beforePreparationFailure.seed &&
-            renderer._committedAmbientOcclusionKey === beforePreparationFailure.ao &&
+            renderer._defaultViewState.fsr3.readIndex === beforePreparationFailure.temporal &&
+            renderer._defaultViewState.seed.readIndex === beforePreparationFailure.seed &&
+            renderer._defaultViewState.aoKey === beforePreparationFailure.ao &&
             renderer.graphics.render_world.runtime(scene).nativeMaterials.active ===
               beforePreparationFailure.publication,
           "Pending/failed pipeline preparation advanced committed frame state"
@@ -1172,7 +1182,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         "Candidate failure was hidden or implicitly retried"
       );
       try {
-        renderer.render(camera, scene);
+        renderer.render(scene, camera);
         throw new Error("Preparation error disappeared without retry");
       } catch (error) {
         check(error.message === "injected candidate pipeline failure", error.message);
@@ -1197,7 +1207,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       "All-unlit frame generated local-light work from stale Scene classification"
     );
     check(
-      renderer._localLightWork.allocatedBytes === 0 && renderer._finalPixelLighting.allocatedBytes === 0,
+      renderer._defaultViewState.localLights.allocatedBytes === 0 && renderer._defaultViewState.lighting.allocatedBytes === 0,
       "All-unlit replacement retained unused lighting frame pools"
     );
     await inspect();
@@ -1209,7 +1219,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     let aborted = false;
     for (let attempt = 0; attempt < 200 && !aborted; attempt++) {
       try {
-        renderer.render(camera, scene);
+        renderer.render(scene, camera);
       } catch (error) {
         check(
           error.message ===
@@ -1313,7 +1323,7 @@ export async function runNativeSurfaceProductionGpuOracle(
           binding.banks === originalBanks && binding.bindingEpoch === originalEpoch,
           "Aborted bank growth published its candidate"
         );
-        renderer._vsmGeneration.invalidate();
+        renderer.worldStates.get(scene).generation.invalidate();
         await tick();
         const bank = await inspect();
         check(
@@ -1332,7 +1342,7 @@ export async function runNativeSurfaceProductionGpuOracle(
           check(performance.now() < growthDeadline, "Metadata capacity request timed out");
           await new Promise((resolve) => setTimeout(resolve, 1));
         }
-        renderer._vsmGeneration.invalidate();
+        renderer.worldStates.get(scene).generation.invalidate();
         await tick();
         const extra = await pending;
         check(binding.metadata !== originalMetadata, "Metadata growth did not change the production heap");
@@ -1403,7 +1413,7 @@ export async function runNativeSurfaceProductionGpuOracle(
             );
           check(maximumError <= 0.002, `Recovered winner HDR diverged: ${maximumError}`);
           const runtime = renderer.graphics.render_world.runtime(scene);
-          const prepared = renderer._visibilityFeature.implementation.currentHzbPrepared.get(runtime);
+          const prepared = renderer._visibilityFeature.implementation.currentHzbPrepared.get(actualFrame.camera);
           check(
             prepared?.queue === actualFrame.geometry.meshletWork,
             "Recovery replaced the source namespace"
@@ -1443,7 +1453,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       // Exercise the internal GPU Scene patch seam, outside render-world's
       // queued patch accounting. VSM must observe its committed publication.
       const runtime = renderer.graphics.render_world.runtime(scene);
-      const generation = renderer._vsmGeneration.currentGeneration;
+      const generation = renderer.worldStates.get(scene).generation.currentGeneration;
       const snapshot = renderer._vsmDepthBounds.snapshots;
       const directOriginal = Float32Array.from(meshes[0].worldMatrix);
       const moved = directOriginal.slice();
@@ -1462,7 +1472,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       await tick();
       await inspect();
       check(
-        renderer._vsmGeneration.currentGeneration === generation,
+        renderer.worldStates.get(scene).generation.currentGeneration === generation,
         "direct patch must retain projection epoch"
       );
       const copy = device.createBuffer({
@@ -1545,27 +1555,27 @@ export async function runNativeSurfaceProductionGpuOracle(
     const moved = await inspect();
     renderer.invalidateTemporalHistory();
     check(
-      !renderer._temporal.histories.state("identity").readValid,
+      !renderer._defaultViewState.temporal.histories.state("identity").readValid,
       "Explicit camera cut kept identity history valid"
     );
     await tick();
-    check(!renderer._temporalSeed.inputHistoryValid, "Camera-cut frame consumed stale native identity");
+    check(!renderer._defaultViewState.seed.inputHistoryValid, "Camera-cut frame consumed stale native identity");
     const cameraCut = await inspect();
     await tick();
-    check(renderer._temporalSeed.inputHistoryValid, "Settled retry did not restore native Temporal identity");
-    check(renderer._temporalPolicy === "native", "Actual 1:1 Renderer missed Native Temporal");
-    const nativePolicyGeneration = renderer._fsr3.generation;
+    check(renderer._defaultViewState.seed.inputHistoryValid, "Settled retry did not restore native Temporal identity");
+    check(renderer._defaultViewState.temporalPolicy === "native", "Actual 1:1 Renderer missed Native Temporal");
+    const nativePolicyGeneration = renderer._defaultViewState.fsr3.generation;
     renderer.setResolutionScale(0.75);
     await tick();
-    check(renderer._fsr3.policy === "fsr3", "Actual upscale frame used the native-only filter");
+    check(renderer._defaultViewState.fsr3.policy === "fsr3", "Actual upscale frame used the native-only filter");
     check(!("_nativeTemporal" in renderer), "Retired Native owner survived unification");
-    const upscalePolicyGeneration = renderer._fsr3.generation;
+    const upscalePolicyGeneration = renderer._defaultViewState.fsr3.generation;
     const upscaled = await inspect();
     renderer.setResolutionScale(1);
     await tick();
-    check(renderer._temporalPolicy === "native", "Native policy was not restored after upscale");
+    check(renderer._defaultViewState.temporalPolicy === "native", "Native policy was not restored after upscale");
     check(
-      renderer._fsr3.generation > upscalePolicyGeneration && renderer._fsr3.policy === "fsr3",
+      renderer._defaultViewState.fsr3.generation > upscalePolicyGeneration && renderer._defaultViewState.fsr3.policy === "fsr3",
       "Native return reused inactive upscale histories"
     );
     const nativeGraph = renderer._lastFrameGraph.compiled.dump();
@@ -1589,11 +1599,11 @@ export async function runNativeSurfaceProductionGpuOracle(
     renderer.fsr3_enabled = false;
     await tick();
     check(
-      renderer._temporalPolicy === "bypass" && !renderer._temporal.histories.state("color").valid,
+      renderer._defaultViewState.temporalPolicy === "bypass" && !renderer._defaultViewState.temporal.histories.state("color").valid,
       "Bypass published phantom color history"
     );
     check(
-      renderer._fsr3.histories === null && renderer._fsr3.policy === null,
+      renderer._defaultViewState.fsr3.histories === null && renderer._defaultViewState.fsr3.policy === null,
       "Bypass retained active color domains"
     );
     check(
@@ -1610,7 +1620,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     renderer.fsr3_enabled = true;
     await tick();
     check(
-      renderer._temporalPolicy === "native" && renderer._fsr3.readIndex === renderer._temporalSeed.readIndex,
+      renderer._defaultViewState.temporalPolicy === "native" && renderer._defaultViewState.fsr3.readIndex === renderer._defaultViewState.seed.readIndex,
       "AA return misaligned Seed/color roles"
     );
     const nativeRestored = await inspect();
@@ -1621,9 +1631,9 @@ export async function runNativeSurfaceProductionGpuOracle(
       "Native debug lost its demanded classification"
     );
     renderer.render_debug_view = RenderDebugView.None;
-    const sceneRuntimeBeforeEmpty = renderer._historyRuntime;
-    const nativeBeforeEmpty = renderer._fsr3.histories;
-    const roleBeforeEmpty = renderer._fsr3.readIndex;
+    const sceneRuntimeBeforeEmpty = renderer._defaultViewState.historyRuntime;
+    const nativeBeforeEmpty = renderer._defaultViewState.fsr3.histories;
+    const roleBeforeEmpty = renderer._defaultViewState.fsr3.readIndex;
     const submitBeforeEmpty = renderer._frameCoordinator.submitFrame;
     renderer._frameCoordinator.submitFrame = () => {
       throw new Error("injected empty replacement abort");
@@ -1631,7 +1641,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     try {
       let rejected = false;
       try {
-        renderer.render(camera, new Scene());
+        renderer.render(new Scene(), camera);
       } catch (error) {
         check(
           error.message.includes("injected empty replacement abort"),
@@ -1644,36 +1654,36 @@ export async function runNativeSurfaceProductionGpuOracle(
       renderer._frameCoordinator.submitFrame = submitBeforeEmpty;
     }
     check(
-      renderer._historyRuntime === sceneRuntimeBeforeEmpty &&
-        renderer._fsr3.histories === nativeBeforeEmpty &&
-        renderer._fsr3.readIndex === roleBeforeEmpty,
+      renderer._defaultViewState.historyRuntime === sceneRuntimeBeforeEmpty &&
+        renderer._defaultViewState.fsr3.histories === nativeBeforeEmpty &&
+        renderer._defaultViewState.fsr3.readIndex === roleBeforeEmpty,
       "Failed empty replacement retired the committed scene"
     );
     await tick(new Scene());
     check(
-      renderer._temporalPolicy === null &&
-        renderer._fsr3.histories === null &&
-        renderer._fsr3.policy === null,
+      renderer._defaultViewState.temporalPolicy === null &&
+        renderer._defaultViewState.fsr3.histories === null &&
+        renderer._defaultViewState.fsr3.policy === null,
       "Empty scene retained active Temporal color domains"
     );
     check(
-      renderer._temporalSeed.allocatedBytes === 0 &&
-        renderer._surface.state === null &&
-        renderer._localLightWork.allocatedBytes === 0 &&
-        renderer._finalPixelLighting.allocatedBytes === 0,
+      renderer._defaultViewState.seed.allocatedBytes === 0 &&
+        renderer._defaultViewState.surface.state === null &&
+        renderer._defaultViewState.localLights.allocatedBytes === 0 &&
+        renderer._defaultViewState.lighting.allocatedBytes === 0,
       "Empty replacement retained scene-dependent Final Pixel products"
     );
     await tick();
-    check(!renderer._temporalSeed.inputHistoryValid, "Scene return reused pre-empty identity history");
+    check(!renderer._defaultViewState.seed.inputHistoryValid, "Scene return reused pre-empty identity history");
     await tick();
-    const restoredSeedIndex = renderer._temporalSeed.readIndex;
-    const restoredSeedBytes = renderer._temporalSeed.allocatedBytes;
-    const restoredReadIndex = renderer._fsr3.readIndex;
-    const restoredGeneration = renderer._fsr3.generation;
+    const restoredSeedIndex = renderer._defaultViewState.seed.readIndex;
+    const restoredSeedBytes = renderer._defaultViewState.seed.allocatedBytes;
+    const restoredReadIndex = renderer._defaultViewState.fsr3.readIndex;
+    const restoredGeneration = renderer._defaultViewState.fsr3.generation;
     fail = true;
     let temporalAborted = false;
     try {
-      renderer.render(camera, scene);
+      renderer.render(scene, camera);
     } catch (error) {
       check(
         error.message.includes("injected native production abort"),
@@ -1684,12 +1694,12 @@ export async function runNativeSurfaceProductionGpuOracle(
     fail = false;
     check(temporalAborted, "Native temporal abort was not exercised");
     check(
-      renderer._fsr3.readIndex === restoredReadIndex && renderer._fsr3.generation === restoredGeneration,
+      renderer._defaultViewState.fsr3.readIndex === restoredReadIndex && renderer._defaultViewState.fsr3.generation === restoredGeneration,
       "Aborted native frame advanced physical history"
     );
     check(
-      renderer._temporalSeed.readIndex === restoredSeedIndex &&
-        renderer._temporalSeed.allocatedBytes === restoredSeedBytes,
+      renderer._defaultViewState.seed.readIndex === restoredSeedIndex &&
+        renderer._defaultViewState.seed.allocatedBytes === restoredSeedBytes,
       "Aborted Native Seed advanced identity or changed its physical allocation"
     );
     await tick();
@@ -1697,22 +1707,22 @@ export async function runNativeSurfaceProductionGpuOracle(
     renderer.frameAdmissionProfile = "throughput";
     const burstBegin = renderer.frame_count;
     for (let i = 0; i < 3; i++) {
-      renderer.render(camera, scene);
+      renderer.render(scene, camera);
       check(renderer.frame_count === burstBegin + i + 1, "Three-frame production burst deferred prematurely");
     }
     const burstAdmission = renderer.frameSubmissionEvidence();
     check(burstAdmission.inFlight === 3, "Production burst did not retain all three bounded slots");
-    const deferredSeedIndex = renderer._temporalSeed.readIndex;
-    const deferredTemporalIndex = renderer._fsr3.readIndex;
-    const deferredTemporalJitter = renderer._fsr3.jitterEvidence();
-    renderer.render(camera, scene);
+    const deferredSeedIndex = renderer._defaultViewState.seed.readIndex;
+    const deferredTemporalIndex = renderer._defaultViewState.fsr3.readIndex;
+    const deferredTemporalJitter = renderer._defaultViewState.fsr3.jitterEvidence();
+    renderer.render(scene, camera);
     check(renderer.frame_count === burstBegin + 3, "Fourth production frame bypassed bounded admission");
     check(
-      renderer._fsr3.readIndex === deferredTemporalIndex &&
-        JSON.stringify(renderer._fsr3.jitterEvidence()) === JSON.stringify(deferredTemporalJitter),
+      renderer._defaultViewState.fsr3.readIndex === deferredTemporalIndex &&
+        JSON.stringify(renderer._defaultViewState.fsr3.jitterEvidence()) === JSON.stringify(deferredTemporalJitter),
       "Admission-deferred frame advanced native history/jitter"
     );
-    check(renderer._temporalSeed.readIndex === deferredSeedIndex, "Admission defer advanced Seed roles");
+    check(renderer._defaultViewState.seed.readIndex === deferredSeedIndex, "Admission defer advanced Seed roles");
     await device.queue.onSubmittedWorkDone();
     await Promise.resolve();
     await Promise.resolve();
@@ -1740,11 +1750,11 @@ export async function runNativeSurfaceProductionGpuOracle(
       check(stages.includes("xe-gtao") === ao, "Feature graph ignored AO demand");
       check(dump.passes.some((p) => /Bloom\//.test(p.name)) === bloom, "Feature graph ignored Bloom demand");
       check(
-        renderer._temporalPolicy === (scale === 1 ? "native" : "upscale"),
+        renderer._defaultViewState.temporalPolicy === (scale === 1 ? "native" : "upscale"),
         "Noninteger domain used wrong Temporal owner"
       );
       check(
-        renderer._temporalSeed.readIndex === renderer._fsr3.readIndex,
+        renderer._defaultViewState.seed.readIndex === renderer._defaultViewState.fsr3.readIndex,
         "Feature combination published divergent Temporal roles"
       );
       featureCombinations.push({ shadow, ao, bloom, scale, passes: dump.passes.map((p) => p.name) });
@@ -1808,7 +1818,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         "Actual filter publication lost default bias"
       );
       const directory = actualFrame.lightingEntries.find((entry) => entry.binding === 2).resource.buffer;
-      const allocation = renderer._finalPixelLighting.allocations.find((value) => value.buffer === directory);
+      const allocation = renderer._defaultViewState.lighting.allocations.find((value) => value.buffer === directory);
       check(allocation, "Actual Native did not consume the current lighting container");
       check(allocation.plan.filterNoiseBytes === 0, "Retired noise segment unexpectedly allocated bytes");
       filterTransitions.push({
@@ -1852,7 +1862,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     const scopeById = new Map(timingCapture.catalogs.scopes.map((scope) => [scope.id, scope]));
     const nativeTimings = (frame) =>
       frame.timings.filter((timing) => scopeById.get(timing.scopeId).domain === "gpu");
-    const localEpochOwner = renderer._localLightWork;
+    const localEpochOwner = renderer._defaultViewState.localLights;
     check(localEpochOwner.allocatedBytes > 0, "Production Lighting owner has no frame products");
     const passLabels = [
       ...new Set(
@@ -1965,8 +1975,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     );
     const memory = renderer.graphics.memoryEvidence();
     for (const [name, owner] of [
-      ["NativeTemporalSeed", renderer._temporalSeed],
-      ["Fsr3UpscalerRuntime", renderer._fsr3]
+      ["NativeTemporalSeed", renderer._defaultViewState.seed],
+      ["Fsr3UpscalerRuntime", renderer._defaultViewState.fsr3]
     ]) {
       const bytes = beforeDestroy.owners[name];
       check(
@@ -1976,7 +1986,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
     check(!renderer._vsmShadowResolve, "Retired standalone Shadow owner survived production cutover");
     check(!("continuation" in actualFrame.publication), "Retired Sun continuation publication survived");
-    const finalLightingBytes = renderer._finalPixelLighting.allocatedBytes;
+    const finalLightingBytes = renderer._defaultViewState.lighting.allocatedBytes;
     check(
       finalLightingBytes > 0 && memory.owners.finalPixelLighting.allocatedBytes === finalLightingBytes,
       "Final lighting container missing from physical memory evidence"

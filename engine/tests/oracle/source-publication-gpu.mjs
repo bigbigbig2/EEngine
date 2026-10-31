@@ -120,7 +120,7 @@ export async function runSourcePublicationGpu(device) {
     const draw = async () => {
       const target = renderer.frame_count + 1;
       for (let attempt = 0; attempt < 1000 && renderer.frame_count < target; attempt++) {
-        renderer.render(camera, scene);
+        renderer.render(scene, camera);
         await tick();
       }
       check(renderer.frame_count === target, "formal Renderer frame must submit");

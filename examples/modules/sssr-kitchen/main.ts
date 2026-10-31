@@ -210,7 +210,7 @@ function draw(delta: number): void {
   if (!renderer || disposed) return;
   try {
     const before = renderer.frame_count;
-    renderer.render(camera, scene, delta);
+    renderer.render(scene, camera, delta);
     if (renderer.deviceLost) throw new Error("WebGPU device lost");
     const submitted = renderer.frame_count > before;
     if (submitted) {

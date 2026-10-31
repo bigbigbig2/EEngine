@@ -1,130 +1,78 @@
-/**
- * 视图管理器：维护相机对应的 GPU 视图状态，并协调每个视图的渲染资源。
- */
-
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import type { GPUSceneEnvironmentContext } from "../gpu/GPUSceneEnvironmentContext.js";
-import type { Camera } from "../camera/Camera.js";
-import type { Scene } from "../scene/Scene.js";
-import type { GPUCameraStateManager } from "./GPUCameraState.js";
+import { GPUCameraState } from "./GPUCameraState.js";
 import { GPUViewContext } from "./ViewContext.js";
-import type { ViewHandle } from "./ViewContext.js";
+import type { PerspectiveCamera } from "../camera/PerspectiveCamera.js";
+import type { View } from "./View.js";
+import type { Scene } from "../scene/Scene.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 
-type ViewContextFactory = (
-  graphics: GraphicsContext,
-  environment: GPUSceneEnvironmentContext,
-  camera: ReturnType<GPUCameraStateManager["obtain"]>,
-) => GPUViewContext;
-
-export { GPUViewContext, GPU_VIEW_TYPE } from "./ViewContext.js";
-export type { ViewHandle } from "./ViewContext.js";
-
-export class GPUViewKey {
-  label = "";
-
-  constructor(
-    readonly camera: Camera,
-    readonly scene: Scene,
-  ) {}
-
-  static from(camera: Camera, scene: Scene): GPUViewKey {
-    return new GPUViewKey(camera, scene);
-  }
-
-  hash(): number {
-    return (this.scene.id << 16) ^ this.camera.id;
-  }
-
-  equals(other: GPUViewKey): boolean {
-    return this.scene === other.scene && this.camera === other.camera;
-  }
-
-  update(): void {
-    this.camera.update();
-  }
-}
-
+/** Explicit observation identity owns its own GPU camera, previous camera and HZB. */
 export class ViewManager {
-  readonly isViewManager = true;
+  private readonly retired = new Set<GPUViewContext>();
+  private readonly contexts = new Map<View, GPUViewContext>();
 
-  private readonly _graphics: GraphicsContext;
-  private readonly _cameraStates: GPUCameraStateManager;
-  private readonly _contexts = new Map<Camera, Map<Scene, GPUViewContext>>();
+  constructor(private readonly graphics: GraphicsContext) {}
 
-  constructor(
-    graphics: GraphicsContext,
-    cameraStates: GPUCameraStateManager,
-    private readonly createContext: ViewContextFactory = (owner, environment, camera) =>
-      new GPUViewContext(owner, environment, camera),
-  ) {
-    this._graphics = graphics;
-    this._cameraStates = cameraStates;
-  }
-
-  get graphics(): GraphicsContext {
-    return this._graphics;
-  }
-
-  obtain(key: GPUViewKey, environment: GPUSceneEnvironmentContext): ViewHandle {
-    const { camera, scene } = key;
-    let byScene = this._contexts.get(camera);
-    if (byScene === undefined) {
-      byScene = new Map<Scene, GPUViewContext>();
-      this._contexts.set(camera, byScene);
+  obtain(view: View, environment: GPUSceneEnvironmentContext, camera: PerspectiveCamera): GPUViewContext {
+    let context = this.contexts.get(view);
+    if (context && context.environment !== environment) {
+      throw new Error("View Scene changed without retiring its old context");
     }
-    let context = byScene.get(scene);
-    if (context === undefined) {
-      context = this.createContext(this._graphics, environment, this._cameraStates.obtain(camera));
-      context.label = key.label;
-      byScene.set(scene, context);
+    if (!context) {
+      context = new GPUViewContext(
+        this.graphics,
+        environment,
+        new GPUCameraState(this.graphics.device!, camera)
+      );
+      this.contexts.set(view, context);
     }
     return context;
   }
 
-  exists(key: GPUViewKey): boolean {
-    return this._contexts.get(key.camera)?.has(key.scene) ?? false;
+  peek(view: View): GPUViewContext | undefined {
+    return this.contexts.get(view);
   }
 
-  /** Removes a view immediately from lookup and retires its GPU history safely. */
-  remove(key: GPUViewKey, command: GPUCommandContext): boolean {
-    const byScene = this._contexts.get(key.camera);
-    const context = byScene?.get(key.scene);
-    if (byScene === undefined || context === undefined) return false;
-    byScene.delete(key.scene);
-    if (byScene.size === 0) this._contexts.delete(key.camera);
-    command.destroyAfterGpuDone(context);
-    return true;
-  }
-
-  /** Retires every camera view for a Scene only after the release commits. */
-  releaseScene(scene: Scene, command: GPUCommandContext): number {
-    const matches: Array<readonly [Camera, GPUViewContext]> = [];
-    for (const [camera, byScene] of this._contexts) {
-      const context = byScene.get(scene);
-      if (context !== undefined) matches.push([camera, context]);
+  remove(view: View, fence: Promise<void>): void {
+    const context = this.contexts.get(view);
+    if (!context) {
+      return;
     }
-    if (matches.length === 0) return 0;
-    command.onFinished.addOne(() => {
-      for (const [camera, context] of matches) {
-        const byScene = this._contexts.get(camera);
-        if (byScene?.get(scene) !== context) continue;
-        byScene.delete(scene);
-        if (byScene.size === 0) this._contexts.delete(camera);
-        void command.gpuDone.then(
-          () => context.destroy(),
-          () => context.destroy(),
-        );
-      }
+    this.contexts.delete(view);
+    this.retired.add(context);
+    // A failed fence is not permission to recycle the old device's resources.
+    void fence.then(
+      () => {
+        context.destroy();
+        this.retired.delete(context);
+      },
+      () => {}
+    );
+  }
+
+  releaseScene(scene: Scene, command: GPUCommandContext): number {
+    const matches = [...this.contexts].filter(([view]) => view.scene === scene);
+    command.observeSubmission({
+      submitted: (fence) => {
+        for (const [view] of matches) {
+          this.remove(view, fence);
+        }
+      },
+      aborted: () => {},
+      failed: () => {}
     });
     return matches.length;
   }
 
   destroy(): void {
-    for (const byScene of this._contexts.values()) {
-      for (const context of byScene.values()) context.destroy();
-      byScene.clear();
+    for (const context of this.retired) {
+      context.destroy();
     }
-    this._contexts.clear();
+    this.retired.clear();
+    for (const context of this.contexts.values()) {
+      context.destroy();
+    }
+    this.contexts.clear();
   }
 }

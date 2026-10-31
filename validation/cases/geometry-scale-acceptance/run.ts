@@ -232,7 +232,7 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
           observeLightingCpu();
           currentCpu = { publication: 0, prepare: 0, encode: 0 };
           const before = performance.now();
-          renderer!.render(camera, scene, 1 / 60);
+          renderer!.render(scene, camera, 1 / 60);
           const ms = performance.now() - before;
           await gpu.queue.onSubmittedWorkDone();
           if (renderer!.frame_count !== first) {

@@ -68,7 +68,7 @@ export async function runDevToolsWorkGpu() {
       const before = renderer.frame_count,
         deadline = performance.now() + 30000;
       while (performance.now() < deadline) {
-        renderer.render(camera, world);
+        renderer.render(world, camera);
         await renderer.device.queue.onSubmittedWorkDone();
         await delay();
         if (renderer.frame_count > before) return;

@@ -11,6 +11,16 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "multi-view",
+    file: "engine/tests/oracle/multi-view-gpu.mjs",
+    url: "/engine/tests/oracle/multi-view-gpu.mjs",
+    entry: "runMultiViewGpu",
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    requiredFeatures: ["texture-formats-tier1"],
+    timeoutMs: 180000,
+    description: "Production explicit View camera/target/history ownership, same-frame transaction and retirement."
+  }),
+  Object.freeze({
     name: "source-lifecycle",
     file: "engine/tests/oracle/source-lifecycle-gpu.mjs",
     url: "/engine/tests/oracle/source-lifecycle-gpu.mjs",

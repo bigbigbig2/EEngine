@@ -226,11 +226,15 @@ function compileSceneGraph(
     vsmOwnerBinding = vsmOwner;
     vsmFrameBinding = vsmFrame;
     const contentVersion = graph.withStage("vsm", "vsmInvalidation", () =>
-      owners.vsmInvalidation.addToGraph(graph, {
-        resources: vsmOwner,
-        state: bind("vsm-generation-state", (bindings) => bindings.vsmGeneration),
-        frame: vsmFrame
-      })
+      owners.vsmInvalidation.addToGraph(
+        graph,
+        bind("vsm-invalidation-job", (bindings) => ({
+          resources: vsmOwner,
+          state: bindings.vsmGeneration,
+          frame: vsmFrame,
+          firstView: bindings.vsmFirstView
+        }))
+      )
     );
     if (contentVersion === null) {
       throw new Error("Enabled VSM requires invalidation publication");
@@ -272,6 +276,7 @@ function compileSceneGraph(
           resources: vsmOwner,
           generation: bindings.vsmFrame!.generation,
           filterNoiseWordOffset: bindings.finalPixelLighting!.plan.filterNoiseOffset / 4,
+          accumulate: !bindings.vsmFirstView,
           filterPhase: temporalFilterEnabled ? bindings.frameIndex % VSM_FILTER_NOISE_PHASES : 0
         }))
       )
@@ -797,7 +802,7 @@ function compileSceneGraph(
           scratch: bindings.scgi!.transaction.publication.privateScratch,
           anchors: bindings.scgi!.transaction.publication.anchors,
           rays: bindings.scgi!.transaction.publication.queryBatch,
-          transport: bindings.scgi!.owner.graphWork
+          transport: bindings.scgi!.owner.graphWork(bindings.scgi!)
         }))
       )
     );
@@ -1067,7 +1072,9 @@ function compileSceneGraph(
   if (vtFeedback !== undefined) {
     const finish = graph.withStage("surface", "VirtualTexture", () =>
       graph.add("VT/feedback finalize and delayed readback", nativeFrame, (data, _resources, context) => {
-        data.bindings.virtualTextures!.finishFeedback(context.encoder as GPUCommandContext);
+        if (data.bindings.finalizeVirtualTexture) {
+          data.bindings.virtualTextures!.finishFeedback(context.encoder as GPUCommandContext);
+        }
       })
     );
     finish.write(vtFeedback);

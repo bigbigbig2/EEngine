@@ -140,7 +140,7 @@ export async function runCpuHostMeasurement(
     wrap(privateOwner("_environments"), "scene-environment", ["obtain"]);
     const physical = Reflect.get(renderer, "_environmentRuntime");
     if (physical) wrap(physical, "physical-environment", ["record", "writeParameters", "commit"]);
-    wrap(privateOwner("_surface"), "surface", [
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "surface"), "surface", [
       "prepareFrameNow",
       "validate",
       "validateProfiles",
@@ -149,11 +149,11 @@ export async function runCpuHostMeasurement(
       "commit"
     ]);
     wrap(NativeExecutionBins.prototype, "execution-bins", ["createBindings", "updateGeneration", "encode"]);
-    wrap(privateOwner("_temporal"), "temporal", ["begin", "commit"]);
-    wrap(privateOwner("_temporalSeed"), "temporal-seed", ["prepare", "commit"]);
-    wrap(privateOwner("_fsr3"), "fsr", ["prepareFrame", "commit"]);
-    wrap(privateOwner("_radiometry"), "radiometry", ["beginFrame"]);
-    wrap(privateOwner("_gpuRadiometry"), "radiometry", ["prepareFrame", "commit"]);
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "temporal"), "temporal", ["begin", "commit"]);
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "seed"), "temporal-seed", ["prepare", "commit"]);
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "fsr3"), "fsr", ["prepareFrame", "commit"]);
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "radiometry"), "radiometry", ["beginFrame"]);
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "exposure"), "radiometry", ["prepareFrame", "commit"]);
     // These pass owners are wrapped at their real encode entry, not shader time.
     for (const key of [
       "_lightCluster",
@@ -174,7 +174,8 @@ export async function runCpuHostMeasurement(
       );
       wrap(owner, `pass${key}`, methods);
     }
-    wrap(privateOwner("_vsmGeneration"), "vsm", ["prepare", "commit", "abort"]);
+    const worldEffects = (privateOwner("worldStates") as Map<Scene, { generation: object }>).get(scene);
+    if (worldEffects) { wrap(worldEffects.generation, "vsm", ["prepare", "commit", "abort"]); }
     wrap(GPUDevice.prototype, "webgpu", [
       "createCommandEncoder",
       "createBindGroup",
@@ -203,7 +204,7 @@ export async function runCpuHostMeasurement(
       const frame = renderer.frame_count;
       timing.startFrame(attributed);
       const started = performance.now();
-      const healthy = renderer.render(camera, scene, 1 / 60);
+      const healthy = renderer.render(scene, camera, 1 / 60);
       const ms = performance.now() - started;
       const values = timing.endFrame();
       check(healthy, "Renderer device unavailable");
@@ -214,7 +215,7 @@ export async function runCpuHostMeasurement(
   }
   const records: unknown[] = [];
   async function inspect() {
-    const surface = Reflect.get(renderer, "_surface") as NativeSurface;
+    const surface = Reflect.get(Reflect.get(renderer, "_defaultViewState"), "surface") as NativeSurface;
     const prepare = surface.prepareFrameNow;
     const encode = surface.encode;
     let frame: NativeSurfaceFrame | undefined;

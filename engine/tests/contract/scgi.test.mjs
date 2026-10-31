@@ -11,7 +11,7 @@ const {
   planScgiLightingWindow,
   planScgiShards,
   planScgiNativeDescriptors,
-  scgiExecutionProfile,
+  scgiExecutionProfile
 } = await import("../../.test-dist/render/gi/ScgiCapacity.js");
 const { ScgiRuntime } = await import("../../.test-dist/render/gi/ScgiRuntime.js");
 const { ResourceAccounting } = await import("../../.test-dist/gpu/ResourceAccounting.js");
@@ -32,7 +32,7 @@ const limits = {
   maxComputeInvocationsPerWorkgroup: 256,
   maxComputeWorkgroupSizeX: 256,
   maxComputeWorkgroupsPerDimension: 65535,
-  maxComputeWorkgroupStorageSize: 16384,
+  maxComputeWorkgroupStorageSize: 16384
 };
 const demand = { enabled: true, hasGeometry: true, hasLitMaterials: true };
 
@@ -65,7 +65,7 @@ function fakeDevice() {
         destroyed: false,
         destroy() {
           this.destroyed = true;
-        },
+        }
       };
     },
     createCommandEncoder() {
@@ -79,7 +79,7 @@ function fakeDevice() {
         },
         finish() {
           return actions;
-        },
+        }
       };
     },
     queue: {
@@ -94,7 +94,7 @@ function fakeDevice() {
       },
       onSubmittedWorkDone() {
         return new Promise((resolve, reject) => deferred.push({ resolve, reject }));
-      },
+      }
     },
     created: 0,
     complete() {
@@ -108,7 +108,7 @@ function fakeDevice() {
     },
     error(message) {
       listeners.get("uncapturederror")?.({ error: new Error(message) });
-    },
+    }
   };
   return device;
 }
@@ -135,7 +135,7 @@ test("SCGI exact nonzero/max ABI and literal offsets", () => {
     ray: 48,
     result: 32,
     payload: 32,
-    worldHeader: 256,
+    worldHeader: 256
   };
   for (const [kind, bytes] of Object.entries(expected)) {
     assert.equal(SCGI_ABI[kind].stride, bytes, kind);
@@ -143,19 +143,19 @@ test("SCGI exact nonzero/max ABI and literal offsets", () => {
       SCGI_ABI[kind].fields.map((field) => [
         field.name,
         Array.from({ length: field.count }, (_, lane) =>
-          field.type === "u32" ? 0xffffffff - lane : -1.25 - lane,
-        ),
-      ]),
+          field.type === "u32" ? 0xffffffff - lane : -1.25 - lane
+        )
+      ])
     );
     assert.deepEqual(unpackScgiRecord(kind, packScgiRecord(kind, values)), values);
   }
   assert.deepEqual(
     SCGI_ABI.patch.fields.map((f) => f.offset),
-    [0, 16, 32, 80, 96, 112, 128, 144, 160, 208, 256, 272, 288],
+    [0, 16, 32, 80, 96, 112, 128, 144, 160, 208, 256, 272, 288]
   );
   assert.deepEqual(
     SCGI_ABI.halfField.fields.map((f) => f.offset),
-    [0, 32, 36, 40, 44, 48],
+    [0, 32, 36, 40, 44, 48]
   );
   assert.throws(() => packScgiRecord("cell", { patchIndex: 2 ** 32, patchSlotGeneration: 1 }));
   const coefficients = [1, -2, 3, 0.5, -0.25, 4, 5, 6, -7, 8, 9, 10];
@@ -171,11 +171,7 @@ test("SCGI capacity: total arena, binding ranges, full/window/remap, finite shar
   assert.equal(plan.halfPixels, 12);
   assert.equal(
     plan.totalBytes,
-    plan.world.bytes * 2 +
-      plan.screenRoleBytes * 2 +
-      plan.scratch.bytes +
-      plan.batch.bytes +
-      plan.anchorBytes,
+    plan.world.bytes * 2 + plan.screenRoleBytes * 2 + plan.scratch.bytes + plan.batch.bytes + plan.anchorBytes
   );
   assert.equal(plan.batch.ranges.spill, undefined);
   assert.equal(plan.batch.ranges.continuations, undefined);
@@ -194,7 +190,7 @@ test("SCGI capacity: total arena, binding ranges, full/window/remap, finite shar
   assert.equal(fourK.screenRoleBytes, 1920 * 1080 * 112);
   assert.equal(
     fourK.screen.reduce((sum, segment) => sum + segment.ranges.worldField.count, 0),
-    1920 * 1080,
+    1920 * 1080
   );
   const input = {
     width: 1920,
@@ -205,7 +201,7 @@ test("SCGI capacity: total arena, binding ranges, full/window/remap, finite shar
     haloHalfRows: 2,
     tileWidth: 8,
     tileHeight: 8,
-    descriptorCountPerTile: 32,
+    descriptorCountPerTile: 32
   };
   assert.equal(planScgiLightingWindow(limits, input).route, "full");
   const striped = planScgiLightingWindow({ ...limits, maxStorageBufferBindingSize: 2 * 1024 * 1024 }, input);
@@ -213,7 +209,7 @@ test("SCGI capacity: total arena, binding ranges, full/window/remap, finite shar
   assert.ok(striped.windows > 1);
   const remapped = planScgiLightingWindow(
     { ...limits, maxStorageBufferBindingSize: 2 * 1024 * 1024 },
-    { ...input, oldDirectoryBytes: 2 * 1024 * 1024 - 4 },
+    { ...input, oldDirectoryBytes: 2 * 1024 * 1024 - 4 }
   );
   assert.equal(remapped.remapLighting, true);
   assert.ok(remapped.columns * remapped.windowWidth >= input.width);
@@ -223,14 +219,14 @@ test("SCGI capacity: total arena, binding ranges, full/window/remap, finite shar
     [
       { nodes: 10, triangles: 8 },
       { nodes: 10, triangles: 8 },
-      { nodes: 10, triangles: 8 },
+      { nodes: 10, triangles: 8 }
     ],
-    3,
+    3
   );
   assert.ok(shards.length > 1);
   assert.equal(
     shards.reduce((count, shard) => count + shard.clusterCount, 0),
-    3,
+    3
   );
   assert.throws(() => planScgiShards(limits, [{ nodes: 2 ** 28, triangles: 1 }], 4));
 });
@@ -250,7 +246,7 @@ test("SCGI descriptors use actual Native routes and complete query coverage inve
                 unlit,
                 physicalSun,
                 reactive: true,
-                finalPixel: true,
+                finalPixel: true
               };
               const plan = planScgiNativeDescriptors(limits, profile, []);
               assert.equal(plan.addedGiBindings, 0);
@@ -259,7 +255,7 @@ test("SCGI descriptors use actual Native routes and complete query coverage inve
               const material = Array.from({ length: maxTextures }, (_, binding) => ({
                 binding,
                 visibility: 4,
-                texture: { sampleType: "float" },
+                texture: { sampleType: "float" }
               }));
               assert.equal(planScgiNativeDescriptors(limits, profile, material).counts.sampled, 24);
             }
@@ -272,9 +268,9 @@ test("SCGI descriptors use actual Native routes and complete query coverage inve
       reflections: "base-coat",
       unlit: false,
       reactive: true,
-      finalPixel: true,
+      finalPixel: true
     },
-    [],
+    []
   );
   assert.equal(full.counts.storage, 16);
   assert.equal(scgiExecutionProfile({ limits, features: new Set() }).scan, "portable");
@@ -292,7 +288,7 @@ test("SCGI independent submission model: abort/retry, 3 in flight, observer faul
     [true, 11],
     [false, 99],
     [true, 22],
-    [true, 33],
+    [true, 33]
   ]) {
     const command = scgiCommand(graphics);
     const tx = runtime.prepare(command, { scene: 3, view: 7 });
@@ -439,8 +435,8 @@ test("SCGI segmented histories, epochs, replacement abort and borrowed last-cons
       deviceEpoch: 1,
       release(fence) {
         released = fence;
-      },
-    },
+      }
+    }
   ]);
   runtime.encode(tx);
   scgiWriteKnown(tx, 7);
@@ -558,7 +554,7 @@ test("SCGI anchor rejects mixed geometry capability before allocating world or h
   for (const change of [
     { maxStorageBuffersPerShaderStage: 12 },
     { maxBindGroups: 1 },
-    { maxUniformBufferBindingSize: 256 },
+    { maxUniformBufferBindingSize: 256 }
   ]) {
     const device = fakeDevice();
     device.limits = { ...limits, ...change };
@@ -567,4 +563,78 @@ test("SCGI anchor rejects mixed geometry capability before allocating world or h
     assert.equal(device.created, 0);
     runtime.destroy();
   }
+});
+
+test("SCGI shares one candidate world per command but isolates screen roles and aborts", async () => {
+  const device = fakeDevice(),
+    runtime = new ScgiRuntime(device, 1);
+  const graphics = scgiGraphics(device),
+    a = {},
+    b = {};
+  runtime.selectView(a);
+  await runtime.configure(demand, scgiProfile);
+  runtime.selectView(b);
+  await runtime.configure(demand, { ...scgiProfile, width: scgiProfile.width * 2 });
+  const command = scgiCommand(graphics);
+  runtime.selectView(a);
+  const first = runtime.prepare(command, { scene: 1, view: 10 });
+  runtime.encode(first);
+  scgiWriteKnown(first, 7);
+  runtime.selectView(b);
+  const second = runtime.prepare(command, { scene: 1, view: 20 });
+  runtime.encode(second);
+  second.markFieldComplete();
+  assert.equal(first.worldWriter, true);
+  assert.equal(second.worldWriter, false);
+  assert.equal(first.publication.candidateWorld, second.publication.candidateWorld);
+  assert.notEqual(first.publication.candidateWorldField, second.publication.candidateWorldField);
+  command.finish();
+  assert.equal(runtime.sampleSerial, 1);
+  const retry = scgiCommand(graphics);
+  runtime.selectView(a);
+  const next = runtime.prepare(retry, { scene: 1, view: 10 });
+  runtime.encode(next);
+  scgiWriteKnown(next, 99);
+  runtime.selectView(b);
+  const nextB = runtime.prepare(retry, { scene: 1, view: 20 });
+  runtime.encode(nextB);
+  nextB.markFieldComplete();
+  assert.equal(next.publication.previousWorldField, first.publication.candidateWorldField);
+  assert.equal(nextB.publication.previousWorldField, second.publication.candidateWorldField);
+  retry.abort();
+  assert.equal(runtime.sampleSerial, 1);
+  runtime.selectView(a);
+  await runtime.configure(demand, { ...scgiProfile, width: scgiProfile.width + 2 });
+  const resizedCommand = scgiCommand(graphics);
+  const resized = runtime.prepare(resizedCommand, { scene: 1, view: 10 });
+  runtime.encode(resized);
+  scgiWriteKnown(resized, 8);
+  runtime.selectView(b);
+  const stable = runtime.prepare(resizedCommand, { scene: 1, view: 20 });
+  runtime.encode(stable);
+  stable.markFieldComplete();
+  resizedCommand.finish();
+  assert.equal(resized.publication.addressGeneration, first.publication.addressGeneration + 1);
+  assert.equal(
+    stable.publication.addressGeneration,
+    second.publication.addressGeneration,
+    "another View resize must not change or roll back this View's physical address epoch"
+  );
+  const verification = scgiCommand(graphics);
+  runtime.selectView(a);
+  const verifyA = runtime.prepare(verification, { scene: 1, view: 10 });
+  runtime.selectView(b);
+  const verifyB = runtime.prepare(verification, { scene: 1, view: 20 });
+  assert.equal(verifyA.publication.addressGeneration, resized.publication.addressGeneration);
+  assert.equal(verifyB.publication.addressGeneration, stable.publication.addressGeneration);
+  verification.abort();
+  runtime.releaseView(a);
+  runtime.selectView(b);
+  const retained = runtime.currentPlan;
+  assert.ok(retained);
+  runtime.destroy();
+  assert.ok(runtime.snapshot().totalBytes > 0, "submitted resources remain until their real fence");
+  device.complete();
+  await flush();
+  assert.equal(runtime.snapshot().totalBytes, 0);
 });

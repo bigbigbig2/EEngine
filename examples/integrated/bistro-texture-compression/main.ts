@@ -900,7 +900,7 @@ async function start(): Promise<void> {
       controls?.update(Math.min(0.1, interval / 1000));
       camera.update();
       const beforeFrame = renderer.frame_count;
-      renderer.render(camera, scene, Math.min(0.1, interval / 1000));
+      renderer.render(scene, camera, Math.min(0.1, interval / 1000));
       const submitted = renderer.frame_count > beforeFrame;
       if (paused && submitted) stepFrames--;
       const duration = performance.now() - begin;

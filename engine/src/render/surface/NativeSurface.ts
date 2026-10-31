@@ -1,6 +1,9 @@
 import { XE_GTAO_NEUTRAL_DIRECTIONAL } from "../ao/XeGtaoDirectionalAbi.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
-import { PHYSICAL_LIGHTING_DIAGNOSTICS, type PhysicalLightingDiagnostic } from "../environment/PhysicalEnvironmentState.js";
+import {
+  PHYSICAL_LIGHTING_DIAGNOSTICS,
+  type PhysicalLightingDiagnostic
+} from "../environment/PhysicalEnvironmentState.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { encodeScgiNativeWindow, type ScgiNativeWindowInput } from "../gi/ScgiNativeWindow.js";
 import { scgiLightingGatherWgsl } from "../../shaders/scgi_lighting_gather.js";
@@ -18,11 +21,11 @@ import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPu
 import { GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS } from "../../gpu/GpuMeshletRasterWorkAbi.js";
 import {
   NATIVE_SURFACE_SETTINGS_BYTES,
-  FINAL_PIXEL_SURFACE_SETTINGS_BYTES,
+  FINAL_PIXEL_SURFACE_SETTINGS_BYTES
 } from "../../shaders/native_surface.js";
 import {
   NATIVE_TEMPORAL_SEED_VIEW_BYTES,
-  FINAL_PIXEL_LIGHTING_RANGES_BYTES,
+  FINAL_PIXEL_LIGHTING_RANGES_BYTES
 } from "../../gpu/FinalPixelAbi.js";
 import { NATIVE_TEMPORAL_BACKGROUND_WGSL } from "../../shaders/native_temporal_seed.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
@@ -53,7 +56,11 @@ export interface NativeSurfaceRoute {
 export interface NativeSurfaceFrame {
   readonly scgi?: ScgiNativeWindowInput;
   readonly virtualFeedback?: GPUBuffer;
-  readonly reflections?: { readonly receivers: GPUBuffer; readonly maxAlpha: number; readonly lobeCount: SssrLobeCount };
+  readonly reflections?: {
+    readonly receivers: GPUBuffer;
+    readonly maxAlpha: number;
+    readonly lobeCount: SssrLobeCount;
+  };
   readonly width: number;
   readonly height: number;
   readonly generation: number;
@@ -159,18 +166,18 @@ interface ExtentAllocation {
 export class NativeSurface {
   private readonly bindGroups = new GpuBindGroupCache();
   private scgiFrame: NativeSurfaceFrame | null = null;
-  private readonly giGatherPipelines = new Map<boolean, GPUComputePipeline>();
+  private readonly giGatherPipelines: Map<boolean, GPUComputePipeline>;
   async prepareGiPipeline(product: boolean): Promise<void> {
     if (this.giGatherPipelines.has(product)) {
       return;
     }
     const module = this.device.createShaderModule({
       label: "SCGI/lighting gather",
-      code: scgiLightingGatherWgsl(product),
+      code: scgiLightingGatherWgsl(product)
     });
     const pipeline = await this.device.createComputePipelineAsync({
       layout: "auto",
-      compute: { module, entryPoint: "main" },
+      compute: { module, entryPoint: "main" }
     });
     this.giGatherPipelines.set(product, pipeline);
   }
@@ -208,19 +215,23 @@ export class NativeSurface {
     private readonly graphics?: GraphicsContext,
     /** Publish the HDR and Temporal seed/identity products used by reconstruction. */
     private readonly finalPixel = false,
+    programs?: NativeSurface
   ) {
+    this.giGatherPipelines = programs?.giGatherPipelines ?? new Map();
     if (finalPixel) {
       if (!reactive || device.limits.maxStorageTexturesPerShaderStage < 4) {
         throw new RangeError("Final Pixel requires HDR and all three Temporal products");
       }
-      this.backgroundSeedPipeline = new PreparedComputePipeline(device, {
-        label: "Final Pixel/empty scene Seed",
-        layout: "auto",
-        compute: {
-          module: device.createShaderModule({ code: NATIVE_TEMPORAL_BACKGROUND_WGSL }),
-          entryPoint: "main",
-        },
-      });
+      this.backgroundSeedPipeline =
+        programs?.backgroundSeedPipeline ??
+        new PreparedComputePipeline(device, {
+          label: "Final Pixel/empty scene Seed",
+          layout: "auto",
+          compute: {
+            module: device.createShaderModule({ code: NATIVE_TEMPORAL_BACKGROUND_WGSL }),
+            entryPoint: "main"
+          }
+        });
     }
     void device.lost.then(() => this.destroy());
   }
@@ -235,26 +246,26 @@ export class NativeSurface {
     const shadowConstants = this.device.createBuffer({
       label: "NativeSurface/disabled VSM constants",
       size: VSM_PROJECTION_CONSTANT_BYTES,
-      usage: GPUBufferUsage.UNIFORM,
+      usage: GPUBufferUsage.UNIFORM
     });
     const shadowVisibility = this.device.createTexture({
       label: "NativeSurface/disabled VSM atlas",
       size: [1, 1],
       format: "depth32float",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
     });
     const sampler = this.device.createSampler({ label: "NativeSurface/VSM point sampler" });
     const ao = this.device.createTexture({
       label: "NativeSurface/neutral directional AO",
       size: [1, 1],
       format: "r32uint",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
     });
     this.device.queue.writeTexture(
       { texture: ao },
       new Uint32Array([XE_GTAO_NEUTRAL_DIRECTIONAL]),
       { bytesPerRow: 4 },
-      [1, 1],
+      [1, 1]
     );
     this.neutralBuffers = [shadowConstants];
     this.neutralBuffers.forEach((buffer) => this.track(buffer, "buffer", buffer.size));
@@ -265,7 +276,7 @@ export class NativeSurface {
       { binding: 8, resource: { buffer: shadowConstants } },
       { binding: 10, resource: createNativeTextureView(shadowVisibility) },
       { binding: 11, resource: createNativeTextureView(ao) },
-      { binding: 16, resource: sampler },
+      { binding: 16, resource: sampler }
     ];
     return this.neutralEntries;
   }
@@ -287,7 +298,7 @@ export class NativeSurface {
       label: "NativeSurface/absent environment radiance",
       size: [1, 1],
       format: "rgba16float",
-      usage: GPUTextureUsage.TEXTURE_BINDING,
+      usage: GPUTextureUsage.TEXTURE_BINDING
     });
     this.neutralEnvironmentTexture = texture;
     this.track(texture, "texture", 8);
@@ -297,13 +308,13 @@ export class NativeSurface {
       minFilter: "linear",
       magFilter: "linear",
       addressModeU: "clamp-to-edge",
-      addressModeV: "clamp-to-edge",
+      addressModeV: "clamp-to-edge"
     });
     this.neutralEnvironmentEntries = [
       { binding: 5, resource: view },
       { binding: 6, resource: view },
       { binding: 7, resource: view },
-      { binding: 15, resource: sampler },
+      { binding: 15, resource: sampler }
     ];
     return this.neutralEnvironmentEntries;
   }
@@ -359,13 +370,13 @@ export class NativeSurface {
           this.device.createBuffer({
             label: "NativeSurface/disabled source directory",
             size: 4,
-            usage: GPUBufferUsage.STORAGE,
+            usage: GPUBufferUsage.STORAGE
           }),
           this.device.createBuffer({
             label: "NativeSurface/disabled source ranges",
             size: FINAL_PIXEL_LIGHTING_RANGES_BYTES,
-            usage: GPUBufferUsage.UNIFORM,
-          }),
+            usage: GPUBufferUsage.UNIFORM
+          })
         ];
         this.neutralSourceBuffers.forEach((buffer) => this.track(buffer, "buffer", buffer.size));
       }
@@ -373,8 +384,8 @@ export class NativeSurface {
         ...frame,
         lightingEntries: [
           { binding: 2, resource: { buffer: this.neutralSourceBuffers[0]! } },
-          { binding: 9, resource: { buffer: this.neutralSourceBuffers[1]! } },
-        ],
+          { binding: 9, resource: { buffer: this.neutralSourceBuffers[1]! } }
+        ]
       };
     }
     return frame;
@@ -401,7 +412,7 @@ export class NativeSurface {
           window:
             frame.scgi === undefined
               ? undefined
-              : [frame.scgi.lighting.plan.windowWidth, frame.scgi.lighting.plan.windowRows],
+              : [frame.scgi.lighting.plan.windowWidth, frame.scgi.lighting.plan.windowRows]
         });
         await bins.ready;
       }
@@ -464,8 +475,8 @@ export class NativeSurface {
           route.programIndex,
           route.bindingSet,
           route.unlit,
-          ...resourceIdentity(route.materialEntries),
-        ]),
+          ...resourceIdentity(route.materialEntries)
+        ])
       ];
       if (
         this.state === null ||
@@ -488,12 +499,12 @@ export class NativeSurface {
           }
           (route.groups as GPUBindGroup[])[2] = this.bindGroups.create(this.device, {
             layout: route.feedback.layout,
-            entries: [...route.feedback.entries, { binding: 1, resource: { buffer: frame.virtualFeedback } }],
+            entries: [...route.feedback.entries, { binding: 1, resource: { buffer: frame.virtualFeedback } }]
           });
         }
       }
       const data = new ArrayBuffer(
-        this.finalPixel ? FINAL_PIXEL_SURFACE_SETTINGS_BYTES : NATIVE_SURFACE_SETTINGS_BYTES,
+        this.finalPixel ? FINAL_PIXEL_SURFACE_SETTINGS_BYTES : NATIVE_SURFACE_SETTINGS_BYTES
       );
       const words = new Uint32Array(data);
       const floats = new Float32Array(data);
@@ -516,8 +527,8 @@ export class NativeSurface {
           frame.width,
           frame.height,
           frame.frameIndex,
-          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.lightingDiagnostic ?? "all"],
-        ]),
+          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.lightingDiagnostic ?? "all"]
+        ])
       );
       if (state.binBindings !== null) {
         state.bins.updateGeneration(state.binBindings, frame.generation);
@@ -562,7 +573,7 @@ export class NativeSurface {
         frame.output === frame.background
       ) {
         throw new RangeError(
-          "NativeSurface HDR output requires the complete initialization/write profile and a distinct source",
+          "NativeSurface HDR output requires the complete initialization/write profile and a distinct source"
         );
       }
     }
@@ -582,7 +593,7 @@ export class NativeSurface {
         temporalWords[65] !== frame.height ||
         temporalWords[66]! > 1 ||
         !new Float32Array(frame.temporal.view.buffer, frame.temporal.view.byteOffset, 64).every(
-          Number.isFinite,
+          Number.isFinite
         )
       ) {
         throw new RangeError("Final Pixel Seed violates its frozen ABI");
@@ -627,7 +638,7 @@ export class NativeSurface {
       (frame.preExposure.usage & GPUBufferUsage.COPY_SRC) === 0 ||
       frame.viewMatrix.length !== 16 ||
       ![...frame.cameraPosition, ...Array.from(frame.viewMatrix)].every((value) =>
-        Number.isFinite(Math.fround(value)),
+        Number.isFinite(Math.fround(value))
       )
     ) {
       throw new RangeError("NativeSurface requires finite camera and a GPU pre-exposure product");
@@ -636,7 +647,7 @@ export class NativeSurface {
       frame.visibility,
       frame.depth,
       ...(frame.background ? [frame.background] : []),
-      ...(frame.reactive ? [frame.reactive] : []),
+      ...(frame.reactive ? [frame.reactive] : [])
     ]) {
       if (image.width !== frame.width || image.height !== frame.height || image.depthOrArrayLayers !== 1) {
         throw new RangeError("Native Surface input products must share the render extent");
@@ -664,7 +675,9 @@ export class NativeSurface {
         (GPUTextureUsage.STORAGE_BINDING | (this.finalPixel ? 0 : GPUTextureUsage.RENDER_ATTACHMENT))) !==
         (GPUTextureUsage.STORAGE_BINDING | (this.finalPixel ? 0 : GPUTextureUsage.RENDER_ATTACHMENT))
     ) {
-      throw new RangeError("NativeSurface reactive product requires STORAGE_BINDING and RENDER_ATTACHMENT usage");
+      throw new RangeError(
+        "NativeSurface reactive product requires STORAGE_BINDING and RENDER_ATTACHMENT usage"
+      );
     }
     const geometry = frame.geometry;
     if (
@@ -679,7 +692,7 @@ export class NativeSurface {
       geometry.vertexPayload,
       geometry.instances,
       frame.publication.data,
-      ...(geometry.productHeap === undefined ? [] : [geometry.productHeap, ...geometry.productBanks!]),
+      ...(geometry.productHeap === undefined ? [] : [geometry.productHeap, ...geometry.productBanks!])
     ]) {
       if (
         buffer.size < 4 ||
@@ -703,7 +716,7 @@ export class NativeSurface {
       bins.some(
         (bin, index) =>
           bin.programIndex !== frame.routes[index]!.programIndex ||
-          bin.bindingSet !== frame.routes[index]!.bindingSet,
+          bin.bindingSet !== frame.routes[index]!.bindingSet
       )
     ) {
       throw new Error("NativeSurface routes must cover the complete publication bins in order");
@@ -722,8 +735,10 @@ export class NativeSurface {
       (!Number.isFinite(frame.reflections.maxAlpha) ||
         frame.reflections.maxAlpha <= 0 ||
         frame.reflections.maxAlpha > 1 ||
-        frame.reflections.receivers.size < frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount) ||
-        frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount) > this.device.limits.maxStorageBufferBindingSize ||
+        frame.reflections.receivers.size <
+          frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount) ||
+        frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount) >
+          this.device.limits.maxStorageBufferBindingSize ||
         (frame.reflections.receivers.usage & (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST)) !==
           (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST))
     ) {
@@ -763,10 +778,10 @@ export class NativeSurface {
         ...(this.reactive ? [8] : []),
         ...(this.finalPixel ? [6, 9] : []),
         ...(product ? [10, 11, 12, 13, 14] : []),
-        ...(frame.reflections ? [15] : []),
+        ...(frame.reflections ? [15] : [])
       ];
       const usesVt = frame.publication.entries.some(
-        (entry) => entry.programIndex === route.programIndex && entry.program.virtualTextures,
+        (entry) => entry.programIndex === route.programIndex && entry.program.virtualTextures
       );
       const materialBindings = [0, 3, 4, ...(usesVt ? [1] : []), ...(compact ? [2] : [])];
       if (
@@ -776,7 +791,7 @@ export class NativeSurface {
         materialBindings.some((binding) => !material.some((entry) => entry.binding === binding))
       ) {
         throw new Error(
-          "NativeSurface dense/compact, reactive or Product shader profile is incompatible with its resources",
+          "NativeSurface dense/compact, reactive or Product shader profile is incompatible with its resources"
         );
       }
       if (lighting.every((entry) => entry.binding === 2 || entry.binding === 9) !== route.unlit) {
@@ -788,7 +803,7 @@ export class NativeSurface {
         [geometry, frame.reflections ? [15] : [], "storage"],
         [material, [0, ...(compact ? [2] : [])], "read-only-storage"],
         [material, usesVt ? [1] : [], "storage"],
-        [material, [3, 4], "uniform"],
+        [material, [3, 4], "uniform"]
       ] as const) {
         for (const binding of bindings) {
           if (group.find((entry) => entry.binding === binding)?.buffer?.type !== type) {
@@ -846,7 +861,7 @@ export class NativeSurface {
         throw new RangeError("NativeSurface complete shader resources exceed negotiated limits");
       }
       const program = frame.publication.entries.find(
-        (entry) => entry.programIndex === route.programIndex,
+        (entry) => entry.programIndex === route.programIndex
       )!.program;
       const inputBytes = Math.max(16, program.inputCount * 16);
       let requiredInputs = 0;
@@ -867,8 +882,8 @@ export class NativeSurface {
       this.validateEntries(
         lighting.filter((entry) => entry.binding !== 4),
         frame.lightingEntries.filter(
-          (entry) => entry.binding !== 4 && lighting.some((expected) => expected.binding === entry.binding),
-        ),
+          (entry) => entry.binding !== 4 && lighting.some((expected) => expected.binding === entry.binding)
+        )
       );
       this.validateEntries(descriptor.groups[3]!, route.materialEntries);
     }
@@ -876,7 +891,7 @@ export class NativeSurface {
 
   private validateEntries(
     layout: readonly GPUBindGroupLayoutEntry[],
-    entries: readonly GPUBindGroupEntry[],
+    entries: readonly GPUBindGroupEntry[]
   ): void {
     if (
       entries.length !== layout.length ||
@@ -914,7 +929,7 @@ export class NativeSurface {
           offset + size > resource.buffer.size
         ) {
           throw new RangeError(
-            "NativeSurface borrowed buffer binding violates its size, access or alignment profile",
+            "NativeSurface borrowed buffer binding violates its size, access or alignment profile"
           );
         }
       }
@@ -942,7 +957,7 @@ export class NativeSurface {
   private createState(
     frame: NativeSurfaceFrame,
     identity: readonly unknown[],
-    preparedBins?: NativeExecutionBins,
+    preparedBins?: NativeExecutionBins
   ): ExtentState {
     const previous = this.reusableAllocation(frame);
     const bins =
@@ -957,7 +972,7 @@ export class NativeSurface {
         window:
           frame.scgi === undefined
             ? undefined
-            : [frame.scgi.lighting.plan.windowWidth, frame.scgi.lighting.plan.windowRows],
+            : [frame.scgi.lighting.plan.windowWidth, frame.scgi.lighting.plan.windowRows]
       });
     const resources: GPUBuffer[] = previous?.resources ?? [];
     let allocation: ExtentAllocation | null = previous;
@@ -968,7 +983,7 @@ export class NativeSurface {
         label: "NativeSurface/frame uniforms",
         size,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-        mappedAtCreation: values !== undefined,
+        mappedAtCreation: values !== undefined
       });
       resources.push(result);
       this.track(result, "buffer", size);
@@ -980,7 +995,9 @@ export class NativeSurface {
     };
     try {
       if (previous === null && preparedBins === undefined && this.graphics === undefined) {
-        throw new Error("Synchronous NativeSurface construction requires the admitted graphics pipeline cache");
+        throw new Error(
+          "Synchronous NativeSurface construction requires the admitted graphics pipeline cache"
+        );
       }
       const settings =
         previous?.settings ??
@@ -1001,7 +1018,7 @@ export class NativeSurface {
             GPUTextureUsage.TEXTURE_BINDING |
             GPUTextureUsage.COPY_SRC |
             GPUTextureUsage.COPY_DST |
-            GPUTextureUsage.RENDER_ATTACHMENT,
+            GPUTextureUsage.RENDER_ATTACHMENT
         });
       if (previous === null && hdr !== frame.output) {
         this.track(hdr, "texture", frame.width * frame.height * 8);
@@ -1013,7 +1030,7 @@ export class NativeSurface {
         { binding: 3, resource: { buffer: frame.geometry.vertexPayload } },
         { binding: 4, resource: { buffer: frame.geometry.instances } },
         { binding: 5, resource: createNativeTextureView(frame.visibility) },
-        { binding: 7, resource: createNativeTextureView(hdr) },
+        { binding: 7, resource: createNativeTextureView(hdr) }
       ];
       if (frame.reactive !== undefined) {
         geometryEntries.push({ binding: 8, resource: createNativeTextureView(frame.reactive) });
@@ -1021,7 +1038,7 @@ export class NativeSurface {
       if (frame.temporal) {
         geometryEntries.push(
           { binding: 6, resource: createNativeTextureView(frame.temporal.seed) },
-          { binding: 9, resource: createNativeTextureView(frame.temporal.identity) },
+          { binding: 9, resource: createNativeTextureView(frame.temporal.identity) }
         );
       }
       if (frame.geometry.productHeap !== undefined) {
@@ -1030,18 +1047,21 @@ export class NativeSurface {
         }
         geometryEntries.push({ binding: 10, resource: { buffer: frame.geometry.productHeap } });
         frame.geometry.productBanks.forEach((bank, index) =>
-          geometryEntries.push({ binding: 11 + index, resource: { buffer: bank } }),
+          geometryEntries.push({ binding: 11 + index, resource: { buffer: bank } })
         );
       }
       if (frame.reflections) {
-        geometryEntries.push({ binding: 15, resource: {
-          buffer: frame.reflections.receivers,
-          size: frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount)
-        } });
+        geometryEntries.push({
+          binding: 15,
+          resource: {
+            buffer: frame.reflections.receivers,
+            size: frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount)
+          }
+        });
       }
       const lightingEntries = [
         ...frame.lightingEntries.filter((entry) => entry.binding !== 4),
-        { binding: 4, resource: { buffer: shadingView } },
+        { binding: 4, resource: { buffer: shadingView } }
       ];
       const routes: RouteState[] = [];
       frame.routes.forEach((route, bin) => {
@@ -1050,13 +1070,13 @@ export class NativeSurface {
         const constants =
           previous?.routeBuffers[bin]!.constants ?? buffer(16, new Uint32Array([bin, 0, 0, 0]));
         const program = frame.publication.entries.find(
-          (entry) => entry.programIndex === route.programIndex,
+          (entry) => entry.programIndex === route.programIndex
         )!.program;
         const inputs = previous?.routeBuffers[bin]!.inputs ?? buffer(Math.max(16, program.inputCount * 16));
         const entries: GPUBindGroupEntry[] = [
           { binding: 0, resource: { buffer: frame.publication.data } },
           { binding: 3, resource: { buffer: constants } },
-          { binding: 4, resource: { buffer: inputs } },
+          { binding: 4, resource: { buffer: inputs } }
         ];
         if (program.virtualTextures) {
           if (!frame.virtualFeedback) {
@@ -1072,14 +1092,14 @@ export class NativeSurface {
           this.bindGroups.create(this.device, {
             layout: pipeline.layouts[1]!,
             entries: lightingEntries.filter((entry) =>
-              descriptor.groups[1]!.some((expected) => expected.binding === entry.binding),
-            ),
+              descriptor.groups[1]!.some((expected) => expected.binding === entry.binding)
+            )
           }),
           this.bindGroups.create(this.device, { layout: pipeline.layouts[2]!, entries }),
           this.bindGroups.create(this.device, {
             layout: pipeline.layouts[3]!,
-            entries: route.materialEntries,
-          }),
+            entries: route.materialEntries
+          })
         ];
         routes.push({
           pipeline: pipeline.pipeline,
@@ -1090,10 +1110,10 @@ export class NativeSurface {
             ? {
                 feedback: {
                   layout: pipeline.layouts[2]!,
-                  entries: entries.filter((entry) => entry.binding !== 1),
-                },
+                  entries: entries.filter((entry) => entry.binding !== 1)
+                }
               }
-            : {}),
+            : {})
         });
       });
       binBindings =
@@ -1111,12 +1131,12 @@ export class NativeSurface {
                         view: temporalView!,
                         seed: createNativeTextureView(frame.temporal.seed),
                         response: createNativeTextureView(frame.reactive!),
-                        identity: createNativeTextureView(frame.temporal.identity),
-                      },
+                        identity: createNativeTextureView(frame.temporal.identity)
+                      }
                     }
-                  : {}),
+                  : {})
               },
-              previous?.binSettings,
+              previous?.binSettings
             )
           : null;
       allocation ??= {
@@ -1132,7 +1152,7 @@ export class NativeSurface {
         ownedHdr: frame.output === undefined ? hdr : null,
         temporalView,
         binSettings: binBindings?.settings,
-        references: 0,
+        references: 0
       };
       allocation.references++;
       return {
@@ -1153,7 +1173,9 @@ export class NativeSurface {
         identity,
         background: frame.background,
         reflectionReceivers: frame.reflections?.receivers,
-        reflectionBytes: frame.reflections ? frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount) : 0,
+        reflectionBytes: frame.reflections
+          ? frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount)
+          : 0,
         reactive: frame.reactive,
         binBindings,
         ...(this.finalPixel && bins.plan.mode === "empty"
@@ -1165,11 +1187,11 @@ export class NativeSurface {
                   { binding: 1, resource: createNativeTextureView(frame.temporal!.seed) },
                   { binding: 2, resource: createNativeTextureView(frame.reactive!) },
                   { binding: 3, resource: createNativeTextureView(frame.temporal!.identity) },
-                  { binding: 4, resource: createNativeTextureView(frame.visibility) },
-                ],
-              }),
+                  { binding: 4, resource: createNativeTextureView(frame.visibility) }
+                ]
+              })
             }
-          : {}),
+          : {})
       };
     } catch (error) {
       if (binBindings !== null) {
@@ -1203,7 +1225,7 @@ export class NativeSurface {
       PACKED_CAMERA_TYPE.fields.find((field) => field.name === "view_projection_matrix_inverse")!.offset,
       state.settings,
       144,
-      64,
+      64
     );
     if (state.generationSource !== undefined) {
       encoder.copyBufferToBuffer(
@@ -1211,7 +1233,7 @@ export class NativeSurface {
         GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.generation,
         state.settings,
         44,
-        4,
+        4
       );
       if (state.binBindings !== null) {
         encoder.copyBufferToBuffer(
@@ -1219,7 +1241,7 @@ export class NativeSurface {
           GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.generation,
           state.binBindings.settings,
           16,
-          4,
+          4
         );
       }
     }
@@ -1231,14 +1253,14 @@ export class NativeSurface {
     if (state.background !== undefined) {
       encoder.copyTextureToTexture({ texture: state.background }, { texture: target }, [
         state.width,
-        state.height,
+        state.height
       ]);
     } else {
       attachments.push({
         view: createNativeTextureView(target),
         loadOp: "clear",
         storeOp: "store",
-        clearValue: { r: 0, g: 0, b: 0, a: 1 },
+        clearValue: { r: 0, g: 0, b: 0, a: 1 }
       });
     }
     if (state.reactive !== undefined && !this.finalPixel) {
@@ -1246,7 +1268,7 @@ export class NativeSurface {
         view: createNativeTextureView(state.reactive),
         loadOp: "clear",
         storeOp: "store",
-        clearValue: { r: 0, g: 0, b: 0, a: 0 },
+        clearValue: { r: 0, g: 0, b: 0, a: 0 }
       });
     }
     if (state.backgroundSeedGroup) {
@@ -1259,7 +1281,7 @@ export class NativeSurface {
     if (attachments.length !== 0) {
       const initialize = beginNativeRenderPass(encoder, 192, {
         label: "NativeSurface/HDR and Aux initialization",
-        colorAttachments: attachments,
+        colorAttachments: attachments
       });
       initialize.end();
     }
@@ -1279,7 +1301,7 @@ export class NativeSurface {
           frame.visibility,
           frame.lightingEntries,
           state.settings,
-          this.giGatherPipelines.get(frame.geometry.productHeap !== undefined),
+          this.giGatherPipelines.get(frame.geometry.productHeap !== undefined)
         );
       }
       for (const route of state.routes) {
@@ -1317,7 +1339,7 @@ export class NativeSurface {
           input.command,
           input.lighting.nativeBuffer,
           input.lighting.ranges,
-          halfWidth * halfHeight,
+          halfWidth * halfHeight
         );
       }
     }
@@ -1331,7 +1353,7 @@ export class NativeSurface {
     graph: FrameGraph,
     dependencies: readonly ResourceId[],
     reactive?: ResourceId,
-    temporal?: { seed: ResourceId; identity: ResourceId },
+    temporal?: { seed: ResourceId; identity: ResourceId }
   ): NativeSurfaceGraphProducts {
     if (!this.prepared) {
       throw new Error("NativeSurface frame must be prepared before graph construction");
@@ -1346,7 +1368,7 @@ export class NativeSurface {
     const hdr = graph.import_resource(
       "NativeSurface/HDR",
       { kind: "imported", domain: "internal-full" },
-      this.hdr,
+      this.hdr
     );
     const pass = graph.add("NativeSurface/native opaque", {}, (_data, _resources, context) => {
       const encoder = resolveGpuEncoder(context);
@@ -1365,7 +1387,7 @@ export class NativeSurface {
       hdr: output,
       reactive: reactiveOutput,
       seed: temporal ? pass.write(temporal.seed) : undefined,
-      identity: temporal ? pass.write(temporal.identity) : undefined,
+      identity: temporal ? pass.write(temporal.identity) : undefined
     });
   }
 
@@ -1424,7 +1446,7 @@ export class NativeSurface {
   private track(resource: GPUBuffer | GPUTexture, kind: "buffer" | "texture", bytes: number): void {
     const handle = this.graphics?.resource_accounting.created(
       { kind, category: "transient", owner: "NativeSurface", bytes, label: resource.label },
-      resource,
+      resource
     );
     if (handle) {
       this.accountingHandles.set(resource, handle);
@@ -1471,7 +1493,7 @@ export class NativeSurface {
     }
     void this.lastCompletion.then(
       () => this.release(state),
-      () => this.release(state),
+      () => this.release(state)
     );
   }
 

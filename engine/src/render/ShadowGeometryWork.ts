@@ -16,7 +16,11 @@ import {
 } from "./MeshletWorkCandidate.js";
 import type { PreparedFrameInstances } from "./FrameInstanceTransforms.js";
 import type { PackedVisibilityPrepareJob } from "./passes/PackedVisibilityPass.js";
-import type { VisibilityWorkSet } from "./VisibilityWorkSet.js";
+import {
+  sameVisibilityWorkSetKey,
+  type VisibilityWorkSetKey,
+  type VisibilityWorkSet
+} from "./VisibilityWorkSet.js";
 import type { VsmDirectionalFrameConstants } from "./vsm/VsmReceiverDemandPass.js";
 import { ShadowMeshletBounds } from "./ShadowMeshletBounds.js";
 import { ShadowTileDomain } from "./ShadowTileDomain.js";
@@ -62,7 +66,7 @@ export function shadowGeometryView(frame: VsmDirectionalFrameConstants): Geometr
 }
 
 export interface PreparedShadowGeometry {
-  readonly mainResources: VisibilityWorkSet;
+  readonly mainKey: VisibilityWorkSetKey;
   readonly hierarchy: PreparedHierarchyWork;
   readonly work: PreparedMeshletWorkCandidate;
   readonly instances: PreparedFrameInstances;
@@ -120,7 +124,7 @@ export class ShadowGeometryWork {
     }
     shadowGeometryView(job.shadowFrame);
     const existing = this.states.get(job.runtime);
-    if (existing?.mainResources === main) {
+    if (existing && sameVisibilityWorkSetKey(existing.mainKey, main.key)) {
       this.graphics.frame_instances.rebind(existing.instances, camera);
       if (!existing.work.productMode) {
         this.ordinary.rebind(existing.work, {
@@ -206,7 +210,7 @@ export class ShadowGeometryWork {
       this.hierarchy.release(hierarchy);
       throw error;
     }
-    const next = Object.freeze({ mainResources: main, hierarchy, work, instances, bounds, tiles });
+    const next = Object.freeze({ mainKey: main.key, hierarchy, work, instances, bounds, tiles });
     this.allocations.add(next);
     this.states.set(job.runtime, next);
     if (existing) {

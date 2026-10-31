@@ -2,6 +2,7 @@
  * 场景根对象：组织节点树、灯光和可渲染对象，并触发全局变换更新。
  */
 
+import { ChangeSignal } from "../core/Signal.js";
 import { Node3D, type NodeReparentEvent } from "./Node3D.js";
 import { hashFloat } from "../core/hashMix.js";
 import { arrayRemoveFirst, arrayShallowEquals } from "../core/arrayUtils.js";
@@ -982,6 +983,7 @@ class SceneRoot extends Node3D {
 let nextSceneId = 0;
 
 export class Scene {
+  readonly onDisposed = new ChangeSignal<Scene>();
   readonly id = nextSceneId++;
   readonly #root = new SceneRoot();
   get root(): Node3D {
@@ -1129,6 +1131,8 @@ export class Scene {
     this.pendingTransforms.clear();
     this.pendingRoots.clear();
     this.disposedState = true;
+    this.onDisposed.send1(this);
+    this.onDisposed.removeAll();
   }
 
   private assertAlive(): void {

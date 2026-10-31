@@ -409,6 +409,8 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     vsm: null,
     vsmFrame: null,
     vsmGeneration: { deviceEpoch: 7, generation: 1 },
+    vsmFirstView: true,
+    finalizeVirtualTexture: true,
     radiometry: { readBuffer: () => resource, writeBuffer: () => resource },
     environment: null,
   };

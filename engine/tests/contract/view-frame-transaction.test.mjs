@@ -29,7 +29,11 @@ function command(copies) {
       }
     },
     onFinished: signal(),
-    onAborted: signal()
+    onAborted: signal(),
+    observeSubmission(observer) {
+      this.onFinished.addOne(() => observer.submitted(Promise.resolve()));
+      this.onAborted.addOne((_, error) => observer.aborted(error));
+    }
   };
 }
 
@@ -145,4 +149,39 @@ test("GPUCameraState can update its CPU mirror without a separate GPU submission
   assert.deepEqual([...mirror.currentInverseProjection], [...source.currentInverseProjection]);
   assert.deepEqual([...mirror.currentInverseView], [...source.currentInverseView]);
   assert.deepEqual([...mirror.currentInverseViewProjection], [...source.currentInverseViewProjection]);
+});
+
+test("explicit View descriptors have independent identity and atomic authored edits", async () => {
+  const { View } = await import("../../.test-dist/render/View.js");
+  const { Scene } = await import("../../.test-dist/scene/Scene.js");
+  const scene = new Scene(),
+    camera = new PerspectiveCamera({ aspect: 3 });
+  const texture = {
+    width: 64,
+    height: 32,
+    destroy() {
+      throw new Error("borrowed target must survive");
+    }
+  };
+  const events = [];
+  const create = () => new View({ scene, camera, target: texture }, (_, reason) => events.push(reason));
+  const a = create(),
+    b = create();
+  assert.notEqual(a.id, b.id);
+  assert.throws(() => a.configure({ renderScale: 0 }), /renderScale/);
+  assert.equal(a.revision, 1);
+  assert.deepEqual(events, []);
+  a.configure({ viewport: { x: 0, y: 0, width: 32, height: 32 } });
+  assert.equal(a.revision, 2);
+  assert.equal(b.revision, 1);
+  a.invalidateHistory();
+  assert.equal(a.cutRevision, 1);
+  assert.equal(b.cutRevision, 0);
+  a.dispose();
+  a.dispose();
+  assert.deepEqual(events, ["configure", "cut", "dispose"]);
+  assert.equal(camera.aspect, 3);
+  assert.equal(scene.disposed, false);
+  assert.equal(b.disposed, false);
+  assert.throws(() => a.configure({ renderScale: 1 }), /disposed/);
 });

@@ -991,7 +991,7 @@ async function start(): Promise<void> {
       profiled = renderer.devtools.mode !== "off";
       const begin = performance.now();
       const beforeFrame = renderer.frame_count;
-      renderer.render(camera, scene, submittedFrameDelta);
+      renderer.render(scene, camera, submittedFrameDelta);
       const submitted = renderer.frame_count > beforeFrame;
       const duration = performance.now() - begin;
       const stableView = !cookedMode || renderer.sceneRefinementEvidence(scene)?.phase === "view-settled";

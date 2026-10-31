@@ -228,7 +228,7 @@ fn main() {
     }
     shadowCpuMs = performance.now() - start;
   };
-  const surface = renderer._surface,
+  const surface = renderer._defaultViewState.surface,
     prepareSurface = surface.prepareFrameNow.bind(surface);
   surface.prepareFrameNow = (frame, ...rest) => {
     actualFrame = frame;
@@ -300,7 +300,7 @@ fn main() {
   const tick = async () => {
     const frame = renderer.frame_count;
     for (let attempt = 0; attempt < 200; attempt++) {
-      renderer.render(camera, scene);
+      renderer.render(scene, camera);
       await device.queue.onSubmittedWorkDone();
       if (renderer.frame_count > frame) return;
       await new Promise((resolve) => setTimeout(resolve, 5));
@@ -447,11 +447,11 @@ fn main() {
     );
     casterMaterial.alpha_cutoff = 0.2;
     abort = true;
-    const before = renderer._temporal.histories.state("identity").readIndex;
+    const before = renderer._defaultViewState.temporal.histories.state("identity").readIndex;
     let failure;
     for (let attempt = 0; attempt < 200 && !failure; attempt++) {
       try {
-        renderer.render(camera, scene);
+        renderer.render(scene, camera);
       } catch (error) {
         failure = error;
       }
@@ -462,7 +462,7 @@ fn main() {
       "Expected shadow-chain abort must propagate"
     );
     assert.equal(
-      renderer._temporal.histories.state("identity").readIndex,
+      renderer._defaultViewState.temporal.histories.state("identity").readIndex,
       before,
       "Abort cannot publish history"
     );

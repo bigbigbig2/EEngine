@@ -38,11 +38,11 @@ export async function install() {
     throw new Error("Bistro did not provide a live renderer/camera");
   }
   const render = renderer.render;
-  const prepare = renderer._surface.prepareFrameNow;
+  const prepare = renderer._defaultViewState.surface.prepareFrameNow;
   const update = controls.update;
   let trajectory = "static", startFrame = renderer.frame_count;
   let cpu = [], callbacks = 0;
-  renderer._surface.prepareFrameNow = function (input, ...args) {
+  renderer._defaultViewState.surface.prepareFrameNow = function (input, ...args) {
     latestSurface = input;
     return prepare.call(this, input, ...args);
   };
@@ -151,7 +151,7 @@ export async function install() {
   return { settle, capture, dispose() {
     paused = true;
     renderer.render = render;
-    renderer._surface.prepareFrameNow = prepare;
+    renderer._defaultViewState.surface.prepareFrameNow = prepare;
     controls.update = update;
     renderer.devtools.setMode("off");
   } };
@@ -243,9 +243,9 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     const geometry = await read(input.geometry.arena, directory * 4, 16);
     const queue = await read(input.geometry.meshletWork, 0, 32);
     const runtime = renderer._graphics.render_world.runtime(scene);
-    const occlusion = renderer._visibilityFeature.implementation.currentHzbPrepared.get(runtime);
+    const occlusion = renderer._visibilityFeature.implementation.currentHzbPrepared.get(input.camera);
     const occlusionCounts = occlusion ? await read(occlusion.deferred, 0, 32) : null;
-    const binOwner = renderer._surface.state.bins;
+    const binOwner = renderer._defaultViewState.surface.state.bins;
     const sets = renderer._graphics.texture_residency.bindings().bindingSets;
     const physicalBanks = [...new Map(sets.flatMap(set => set.bankDescriptors.map((bank, slot) =>
       [bank.segment, { segment: bank.segment, format: bank.formatClass, size: bank.sizeClass }]))).values()];

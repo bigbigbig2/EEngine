@@ -1,5 +1,5 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-﻿import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ScgiAllocationPlan } from "./ScgiCapacity.js";
 import { scgiInteger } from "./ScgiCapacity.js";
 import type { ScgiFrameTransaction } from "./ScgiRuntime.js";
@@ -45,6 +45,14 @@ export class ScgiFilter {
     private readonly layout: GPUBindGroupLayout,
     private readonly pipelines: Readonly<Record<(typeof ENTRIES)[number], GPUComputePipeline>>
   ) {}
+
+  /** Same physical shader layout, independent mutable encoding/history bookkeeping. */
+  forPlan(plan: ScgiAllocationPlan): ScgiFilter {
+    if (JSON.stringify(plan) !== JSON.stringify(this.plan)) {
+      throw new Error("SCGI program layout mismatch");
+    }
+    return new ScgiFilter(this.device, plan, this.layout, this.pipelines);
+  }
 
   static async create(device: GPUDevice, plan: ScgiAllocationPlan): Promise<ScgiFilter> {
     if (
@@ -112,7 +120,8 @@ export class ScgiFilter {
       maximumMapProbes:
         (this.plan.profile.patches * (settings.spatial ? settings.spatialTaps * 2 + 1 : 0) +
           this.plan.halfPixels * (2 * settings.lookupTaps + 3)) *
-        this.plan.profile.cascades * 27,
+        this.plan.profile.cascades *
+        27,
       // Up to three grid-plane candidates and nine orientation bins. Normal,
       // plane, generation and instance tests still qualify every accepted tap.
       maximumAddressCandidatesPerCascade: 27
@@ -241,15 +250,19 @@ export class ScgiFilter {
       pass.dispatchWorkgroups(entry === "publish" ? 1 : Math.ceil(count / 64));
       pass.end();
     };
-    dispatch("qualify", 0, this.plan.profile.patches);
-    dispatch("integrate", 0, this.plan.profile.updates);
-    dispatch("spatial", 0, this.plan.profile.patches);
-    dispatch("post", 0, this.plan.profile.patches);
-    dispatch("publish", 0, 1);
+    if (transaction.worldWriter) {
+      dispatch("qualify", 0, this.plan.profile.patches);
+      dispatch("integrate", 0, this.plan.profile.updates);
+      dispatch("spatial", 0, this.plan.profile.patches);
+      dispatch("post", 0, this.plan.profile.patches);
+      dispatch("publish", 0, 1);
+    }
     for (let segment = 0; segment < publication.anchors.length; segment++) {
       dispatch("lookup", segment, publication.anchors[segment]!.plan.ranges.anchors!.count);
     }
-    dispatch("touch", 0, this.plan.profile.patches);
+    if (transaction.worldWriter) {
+      dispatch("touch", 0, this.plan.profile.patches);
+    }
     publication.filteredComplete = true;
     // Scale is carried by each GPU field's flags and header58; CPU metadata
     // stays1 and must never be used in place of scgi_field_scale.

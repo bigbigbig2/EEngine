@@ -271,8 +271,10 @@ test("production Visibility publishes metadata only after submission and orders 
   assert.equal(f.copies.length, 2);
   assert.equal(f.commits.length, 2);
   const count = f.buffers.length;
-  assert.equal(f.pass.prepareHierarchy(f.job, f.counters, {}, f.command).workSet, prepared.workSet);
+  assert.equal(f.pass.prepareHierarchy(f.job, f.counters, f.camera, f.command).workSet, prepared.workSet);
   assert.equal(f.buffers.length, count);
+  const other = f.pass.prepareHierarchy(f.job, f.counters, {}, f.command);
+  assert.notEqual(other.workSet, prepared.workSet, "another explicit GPU camera needs independent frame vertices and LOD scratch");
   f.dispose();
   assert.equal(f.accounting.snapshot().totalBytes, 0);
 });
@@ -313,12 +315,15 @@ test("retiring late-HZB work retains its device owner after the feature is destr
     released = [];
   // Retirement owns this handle after it has left the feature's live map.
   f.pass.currentHzbLateRecheck = { release: (p) => released.push(p) };
-  f.pass.currentHzbPrepared.set(f.job.runtime, retired);
-  f.pass.release(f.job.runtime, f.command);
-  f.pass.destroy();
+  f.pass.currentHzbPrepared.set(f.camera, retired);
+  let finish;
+  const fence = new Promise((resolve) => { finish = resolve; });
+  f.pass.releaseView(f.camera, fence);
   assert.equal(released.length, 0);
-  f.retirements[0].destroy();
+  f.pass.destroy();
   assert.deepEqual(released, [retired]);
+  finish(); await Promise.resolve();
+  assert.deepEqual(released, [retired], "late fence cannot release an epoch-retired handle twice");
   f.dispose();
 });
 test("frame vertex binding failure rolls back a replacement across owners and keeps the live publication", async () => {

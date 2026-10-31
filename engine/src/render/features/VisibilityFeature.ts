@@ -43,6 +43,10 @@ export class VisibilityFeature {
     this.shadow = new ShadowGeometryWork(graphics);
   }
 
+  releaseView(camera: GPUBuffer, fence: Promise<void>): void {
+    this.implementation.releaseView(camera, fence);
+  }
+
   get lastDrawIndirect(): boolean {
     return this.implementation.lastDrawIndirect;
   }

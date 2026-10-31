@@ -285,14 +285,14 @@ export async function runCase({
   let inspection = null,
     inspectNext = false,
     frame = null;
-  const prepare = renderer._surface.prepareFrameNow.bind(renderer._surface);
-  renderer._surface.prepareFrameNow = (value, ...rest) => {
+  const prepare = renderer._defaultViewState.surface.prepareFrameNow.bind(renderer._defaultViewState.surface);
+  renderer._defaultViewState.surface.prepareFrameNow = (value, ...rest) => {
     frame = value;
     construction?.prepare(value);
     return prepare(value, ...rest);
   };
-  const encode = renderer._surface.encode.bind(renderer._surface);
-  renderer._surface.encode = (encoder) => {
+  const encode = renderer._defaultViewState.surface.encode.bind(renderer._defaultViewState.surface);
+  renderer._defaultViewState.surface.encode = (encoder) => {
     encode(encoder);
     if (!inspectNext) return;
     const make = (size) =>
@@ -386,7 +386,7 @@ export async function runCase({
     const previous = renderer.frame_count;
     for (let attempt = 0; attempt < 200; attempt++) {
       const start = performance.now();
-      renderer.render(camera, scene);
+      renderer.render(scene, camera);
       const elapsed = performance.now() - start;
       await device.queue.onSubmittedWorkDone();
       check(errors.length === 0, `Acceptance GPU errors: ${errors.join(" | ")}`);
@@ -398,7 +398,7 @@ export async function runCase({
   const inspect = async () => {
     // Exact cross-light coverage comparison requires the same production jitter.
     // Extra alignment frames are outside the measured 120-frame window.
-    const jitterPeriod = renderer._temporal.jitter.jitter_sequence_size;
+    const jitterPeriod = renderer._defaultViewState.temporal.jitter.jitter_sequence_size;
     while (renderer.frame_count % jitterPeriod !== 0) await tick();
     const inspectionFrame = renderer.frame_count;
     inspectNext = true;
@@ -836,7 +836,7 @@ fn inspect(@builtin(local_invocation_index) index: u32) {
     return { records, providers, resize: { before, after }, baselineCoverage: baseline.coverage };
   } finally {
     await construction?.destroy();
-    const localOwner = renderer._localLightWork;
+    const localOwner = renderer._defaultViewState.localLights;
     renderer.destroy();
     await device.queue.onSubmittedWorkDone();
     await Promise.resolve();

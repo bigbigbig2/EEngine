@@ -162,7 +162,7 @@ function frame(time: number): void {
     const delta = Math.min(Math.max((time - lastTime) / 1000, 0), 0.1);
     lastTime = time;
     orbit.update(delta);
-    renderer.render(camera, scene, delta);
+    renderer.render(scene, camera, delta);
     if (renderer.deviceLost) throw new Error("WebGPU device lost");
     if (!ready && renderer.sceneRefinementEvidence(scene)?.phase === "view-settled") {
       ready = true;
@@ -252,7 +252,7 @@ async function inspect<T>(diagnostic: (renderer: Renderer, renderOnce: () => voi
   if (!renderer || !ready || disposed) throw new Error("AO diagnostics require a ready scene");
   cancelAnimationFrame(raf);
   try {
-    return await diagnostic(renderer, () => renderer!.render(camera, scene, 1 / 60), camera);
+    return await diagnostic(renderer, () => renderer!.render(scene, camera, 1 / 60), camera);
   } finally {
     if (!disposed) {
       lastTime = performance.now();

@@ -143,7 +143,7 @@ async function rendererCase(product) {
       const before = renderer.frame_count;
       const deadline = performance.now() + 30000;
       while (performance.now() < deadline) {
-        renderer.render(camera, world);
+        renderer.render(world, camera);
         await device.queue.onSubmittedWorkDone();
         await new Promise((resolve) => setTimeout(resolve, 10));
         if (renderer.frame_count > before) return;
@@ -223,7 +223,7 @@ async function rendererCase(product) {
     abort = true;
     let abortedError;
     try {
-      renderer.render(camera, scene);
+      renderer.render(scene, camera);
     } catch (error) {
       abortedError = error;
     }

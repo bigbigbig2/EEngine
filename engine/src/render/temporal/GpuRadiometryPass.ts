@@ -12,7 +12,7 @@ import {
   EXPOSURE_SETTINGS_BYTES,
   resolveExposureSettings,
   type ExposureSettings,
-  type ExposureDiagnostics,
+  type ExposureDiagnostics
 } from "./ExposureSettings.js";
 
 const BIN_COUNT = EXPOSURE_BIN_COUNT;
@@ -175,7 +175,7 @@ fn reduce_main(@builtin(local_invocation_index) lane: u32) {
 type Pair = readonly [GPUBuffer, GPUBuffer];
 type RadiometryResourceBinder = (
   name: string,
-  resolve: (runtime: GpuRadiometryPass) => GPUBuffer,
+  resolve: (runtime: GpuRadiometryPass) => GPUBuffer
 ) => ResourceId;
 
 export class GpuRadiometryPass {
@@ -207,6 +207,7 @@ export class GpuRadiometryPass {
     private readonly autoExposure = true,
     private readonly fixedExposure = 1,
     settings: Partial<ExposureSettings> = {},
+    programs?: GpuRadiometryPass
   ) {
     if (!Number.isFinite(fixedExposure) || fixedExposure < 1e-6 || fixedExposure > 64) {
       throw new RangeError("GPU radiometry fixed exposure must be in [1e-6, 64]");
@@ -230,39 +231,47 @@ export class GpuRadiometryPass {
       Math.log2(luminance),
       0,
       0,
-      0,
+      0
     ]);
-    this.layout0 = device.createBindGroupLayout({
-      label: "Radiometry/histogram layout",
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-      ],
-    });
-    this.layout1 = device.createBindGroupLayout({
-      label: "Radiometry/reduce layout",
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-      ],
-    });
+    this.layout0 =
+      programs?.layout0 ??
+      device.createBindGroupLayout({
+        label: "Radiometry/histogram layout",
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
+        ]
+      });
+    this.layout1 =
+      programs?.layout1 ??
+      device.createBindGroupLayout({
+        label: "Radiometry/reduce layout",
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } }
+        ]
+      });
     const module = device.createShaderModule({ label: "Radiometry GPU P/E", code: WGSL });
-    this.histogramPipeline = new PreparedComputePipeline(device, {
-      label: "Radiometry/histogram pipeline",
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout0] }),
-      compute: { module, entryPoint: "histogram_main" },
-    });
-    this.reducePipeline = new PreparedComputePipeline(device, {
-      label: "Radiometry/reduce pipeline",
-      layout: device.createPipelineLayout({
-        bindGroupLayouts: [device.createBindGroupLayout({ entries: [] }), this.layout1],
-      }),
-      compute: { module, entryPoint: "reduce_main" },
-    });
+    this.histogramPipeline =
+      programs?.histogramPipeline ??
+      new PreparedComputePipeline(device, {
+        label: "Radiometry/histogram pipeline",
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout0] }),
+        compute: { module, entryPoint: "histogram_main" }
+      });
+    this.reducePipeline =
+      programs?.reducePipeline ??
+      new PreparedComputePipeline(device, {
+        label: "Radiometry/reduce pipeline",
+        layout: device.createPipelineLayout({
+          bindGroupLayouts: [device.createBindGroupLayout({ entries: [] }), this.layout1]
+        }),
+        compute: { module, entryPoint: "reduce_main" }
+      });
     this.buffers = [0, 1].map((index) => {
       // Both exposure and adapted scene luminance survive in the device epoch.
       const buffer = device.createBuffer({
@@ -270,7 +279,7 @@ export class GpuRadiometryPass {
         size: EXPOSURE_STATE_BYTES,
         usage:
           GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-        mappedAtCreation: true,
+        mappedAtCreation: true
       });
       new Float32Array(buffer.getMappedRange()).set(this.initialState);
       buffer.unmap();
@@ -336,9 +345,9 @@ export class GpuRadiometryPass {
         s.speedUp,
         s.speedDown,
         s.highlightPercentile,
-        s.highlightHeadroom,
+        s.highlightHeadroom
       ],
-      4,
+      4
     );
     return values.buffer;
   }
@@ -354,7 +363,7 @@ export class GpuRadiometryPass {
     const staging = this.device.createBuffer({
       label: "Radiometry/one-shot diagnostic",
       size: EXPOSURE_STATE_BYTES,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     try {
       const encoder = this.device.createCommandEncoder({ label: "Radiometry/one-shot diagnostic" });
@@ -372,7 +381,7 @@ export class GpuRadiometryPass {
         targetLogLuminance: v[4]!,
         highlightLuminance: v[5]!,
         selectedSamples: v[6]!,
-        validSamples: v[7]!,
+        validSamples: v[7]!
       });
     } finally {
       staging.destroy();
@@ -403,7 +412,7 @@ export class GpuRadiometryPass {
       previousExposure?: ResourceId;
       priorExposure?: ResourceId;
     },
-    bind: RadiometryResourceBinder,
+    bind: RadiometryResourceBinder
   ): RadiometryProducts {
     if (!this.prepared) throw new Error("GPU radiometry must be prepared before graph build");
     const previousExposure = input.previousExposure ?? this.importPreviousExposure(graph, bind);
@@ -422,8 +431,8 @@ export class GpuRadiometryPass {
           { binding: 0, resource: resolveTextureView(resources.get(data.scene)) },
           { binding: 1, resource: { buffer: resources.get(histogram) as GPUBuffer } },
           { binding: 2, resource: { buffer: constants } },
-          { binding: 3, resource: { buffer: resources.get(previousExposure) as GPUBuffer } },
-        ],
+          { binding: 3, resource: { buffer: resources.get(previousExposure) as GPUBuffer } }
+        ]
       });
       const pass = beginNativeComputePass(command, 194, { label: "Radiometry/HDR histogram" });
       pass.setPipeline(this.histogramPipeline.requirePrepared());
@@ -435,7 +444,7 @@ export class GpuRadiometryPass {
       kind: "transient_buffer",
       size: HISTOGRAM_BYTES,
       usage: GPUBufferUsage.STORAGE,
-      ensure_cleared: [0, HISTOGRAM_BYTES],
+      ensure_cleared: [0, HISTOGRAM_BYTES]
     });
     meter.read(input.scene);
     meter.read(previousExposure);
@@ -448,8 +457,8 @@ export class GpuRadiometryPass {
           { binding: 0, resource: { buffer: resources.get(histogram) as GPUBuffer } },
           { binding: 1, resource: { buffer: resources.get(previousExposure) as GPUBuffer } },
           { binding: 2, resource: { buffer: resources.get(priorExposure) as GPUBuffer } },
-          { binding: 3, resource: { buffer: constants } },
-        ],
+          { binding: 3, resource: { buffer: constants } }
+        ]
       });
       const pass = beginNativeComputePass(command, 195, { label: "Radiometry/adapt exposure" });
       pass.setPipeline(this.reducePipeline.requirePrepared());

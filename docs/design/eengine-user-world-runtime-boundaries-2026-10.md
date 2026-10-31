@@ -16,6 +16,9 @@ verifies:
     - engine/src/assets/web-cook
     - engine/src/gpu/GpuScene.ts
     - engine/src/gpu/GpuRenderWorld.ts
+    - engine/src/render/View.ts
+    - engine/src/render/ViewRenderState.ts
+    - engine/src/render/WorldRenderState.ts
     - engine/src/render/ViewManager.ts
     - engine/src/render/ViewContext.ts
     - engine/src/render/pipeline/RendererCore.ts
@@ -29,7 +32,7 @@ verifies:
 
 日期：2026-10-31。源码基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`。
 
-本文吸收用户提供的《EEngine 用户世界模型与运行时边界设计母稿》，将讨论倾向收敛为可施工的目标。**这是目标设计，不是当前完整 API 文档；U1 与 U2 的 CPU/内容闭包已实施，其余目标不能据本文视为已接通。**施工顺序、实际结果和未完成项只维护在[配套执行计划](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md)。不另建母稿副本、Decision Gate 工作流或状态台账。
+本文吸收用户提供的《EEngine 用户世界模型与运行时边界设计母稿》，将讨论倾向收敛为可施工的目标。**这是目标设计，不是当前完整 API 文档；U1–U3 已实施，U4 的真实切换和验证只读配套执行计划；其余目标不能据本文视为已接通。**施工顺序、实际结果和未完成项只维护在[配套执行计划](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md)。不另建母稿副本、Decision Gate 工作流或状态台账。
 
 最初交付设计和执行文档，随后 U1、U2 分别获授权实施，不因写出目标接口就自动执行全部源码重构。本文确定用户世界/内容/实例/发布/View 的目标边界，不替换 [Native Shading 母稿](../architecture/native-shading.md)的算法与执行不变量。
 
@@ -88,7 +91,7 @@ verifies:
 | [GpuRenderWorld](../../engine/src/gpu/GpuRenderWorld.ts) | 每 Scene 一个 runtime/连续 range；ordinary 结构变化和新材质仍要求 resync |
 | [RendererCore](../../engine/src/render/pipeline/RendererCore.ts)、[source merge](../../engine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts) | MultiProduct 每次接纳重合并 parts，材质索引 catalog-global，不是任意资产集合合同 |
 | [帧变换](../../engine/src/render/FrameInstanceTransforms.ts)、[Hierarchy](../../engine/src/render/HierarchicalWorkGenerator.ts) | 变换工作去重但缓冲按容量；root 工作仍按 published instance count 启动 |
-| [ViewManager](../../engine/src/render/ViewManager.ts)、[ViewContext](../../engine/src/render/ViewContext.ts) | Camera+Scene 键、HZB/相机历史已有；相机 GPU 状态和部分 target/曝光/FSR/反射状态尚未真正 per-view |
+| [ViewManager](../../engine/src/render/ViewManager.ts)、[ViewContext](../../engine/src/render/ViewContext.ts) | 显式View身份、有效Camera/previous/HZB和target/曝光/FSR/反射状态独立；Scene级VSM/GI cache/query共享，实际验证见执行第14节 |
 | [Query snapshot](../../engine/src/gpu/GeometryQueryInstanceSnapshot.ts) | 捕获全局高水位/身份；改实例域必须同步 query/SCGI，不能只改主视图 |
 | [hello-cube](../../examples/modules/hello-cube/main.ts)、[index](../../engine/src/index.ts)、[build](../../engine/vite.config.ts) | hello-cube 仍手动 cooker/Product；导出收口要同步声明产物和下游 Worker/WASM |
 

@@ -154,7 +154,7 @@ async function runCase(count, productCount) {
     modelFixture = await productModelFixture(source, runtime.activeResidencies(), runtime);
     scene.add(...modelFixture.instances);
     await renderer.prepare(scene);
-    const surface = renderer._surface;
+    const surface = renderer._defaultViewState.surface;
     let frame,
       inspectNext = false,
       captures;
@@ -207,7 +207,7 @@ async function runCase(count, productCount) {
       const first = renderer.frame_count;
       for (let attempt = 0; attempt < 300; attempt++) {
         const start = performance.now();
-        renderer.render(camera, scene, 1 / 60);
+        renderer.render(scene, camera, 1 / 60);
         const cpuMs = performance.now() - start;
         await device.queue.onSubmittedWorkDone();
         if (renderer.frame_count !== first) return cpuMs;

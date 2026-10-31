@@ -52,7 +52,7 @@ export async function runDevToolsCutoverGpu() {
     const tick = async (world = scene) => {
       const before = renderer.frame_count;
       for (let attempt = 0; attempt < 300; attempt++) {
-        renderer.render(camera, world);
+        renderer.render(world, camera);
         await device.queue.onSubmittedWorkDone();
         if (renderer.frame_count > before) {
           await delay(0);
@@ -83,7 +83,7 @@ export async function runDevToolsCutoverGpu() {
       frames.every((frame) => frame.context.topologyId === frames[0].context.topologyId),
       "Stable topology identity changed"
     );
-    const surface = renderer._surface,
+    const surface = renderer._defaultViewState.surface,
       encode = surface.encode;
     const index = renderer.frame_count;
     surface.encode = function () {
@@ -91,7 +91,7 @@ export async function runDevToolsCutoverGpu() {
     };
     let rejected = false;
     try {
-      renderer.render(camera, scene);
+      renderer.render(scene, camera);
     } catch (error) {
       rejected = String(error).includes("injected-before-submit");
     } finally {
@@ -123,7 +123,7 @@ export async function runDevToolsCutoverGpu() {
     const serialBefore = gpuQueueFacts(device.queue).serial;
     rejected = false;
     try {
-      renderer.render(camera, scene);
+      renderer.render(scene, camera);
     } catch (error) {
       rejected = String(error).includes("injected-after-submit");
     } finally {
@@ -251,7 +251,7 @@ export async function runDevToolsCutoverGpu() {
     check(replacement.devtools.cursor().keys.length === 0, "Replacement retained old frame history");
     replacement.devtools.setMode("live");
     for (let attempt = 0; replacement.frame_count === 0 && attempt < 300; attempt++) {
-      replacement.render(camera, scene);
+      replacement.render(scene, camera);
       await replacement.device.queue.onSubmittedWorkDone();
       await delay(5);
     }

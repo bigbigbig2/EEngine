@@ -61,13 +61,13 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
       shadowFrame = job.shadowFrame;
       return prepareVisibility(job, ...rest);
     };
-    const prepare = renderer._surface.prepareFrameNow.bind(renderer._surface);
-    renderer._surface.prepareFrameNow = (input, ...rest) => {
+    const prepare = renderer._defaultViewState.surface.prepareFrameNow.bind(renderer._defaultViewState.surface);
+    renderer._defaultViewState.surface.prepareFrameNow = (input, ...rest) => {
       frame = input;
       return prepare(input, ...rest);
     };
-    const encode = renderer._surface.encode.bind(renderer._surface);
-    renderer._surface.encode = (encoder) => {
+    const encode = renderer._defaultViewState.surface.encode.bind(renderer._defaultViewState.surface);
+    renderer._defaultViewState.surface.encode = (encoder) => {
       encode(encoder);
       if (abort) throw new Error("injected VSM R1 abort after encoding");
     };
@@ -78,7 +78,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
       const before = renderer.frame_count,
         deadline = performance.now() + 60000;
       while (renderer.frame_count === before && performance.now() < deadline) {
-        renderer.render(camera, activeScene);
+        renderer.render(activeScene, camera);
         await device.queue.onSubmittedWorkDone();
         if (renderer.frame_count === before) await new Promise((resolve) => setTimeout(resolve, 5));
       }
@@ -147,7 +147,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
     for (let i = 0; i < words.pages.length; i += 12) {
       if (
         (words.pages[i + 3] & 15) === 9 &&
-        words.pages[i + 4] === renderer._vsmGeneration.currentGeneration
+        words.pages[i + 4] === renderer.worldStates.get(scene).generation.currentGeneration
       ) {
         pages.push({
           index: i / 12,
@@ -219,7 +219,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
       }
     }
     return {
-      generation: renderer._vsmGeneration.currentGeneration,
+      generation: renderer.worldStates.get(scene).generation.currentGeneration,
       depth: [...new Float32Array(words.depth.buffer)],
       flags: Array.from({ length: runtime.instanceCount }, (_, i) => words.instances[i * 44 + 2]),
       pages,
@@ -304,7 +304,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
     ground.receiveShadow = true;
     caster.receiveShadow = true;
     await tick(3);
-    const beforeAbort = renderer._vsmGeneration.currentGeneration;
+    const beforeAbort = renderer.worldStates.get(scene).generation.currentGeneration;
     scene.physical_environment.setSun(
       [-0.3, 1, 0.4].map((value) => value / Math.hypot(-0.3, 1, 0.4)),
       [3, 3, 3]
@@ -312,13 +312,13 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
     abort = true;
     let rejected = false;
     try {
-      renderer.render(camera, scene);
+      renderer.render(scene, camera);
     } catch (error) {
       check(String(error).includes("injected VSM R1 abort"), `Unexpected production failure: ${error}`);
       rejected = true;
     }
     check(
-      rejected && renderer._vsmGeneration.currentGeneration === beforeAbort,
+      rejected && renderer.worldStates.get(scene).generation.currentGeneration === beforeAbort,
       "Aborted frame advanced submitted VSM epoch"
     );
     abort = false;

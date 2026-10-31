@@ -4,7 +4,7 @@ import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import {
   HZB_FROM_DEPTH_COMPUTE_WGSL,
   HZB_REDUCE_COMPUTE_WGSL,
-  HZB_WORKGROUP_SIZE,
+  HZB_WORKGROUP_SIZE
 } from "../shaders/hzb_reduce.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import type { CachedComputePipelineDescriptor } from "../gpu/GPUDescriptorCaches.js";
@@ -28,14 +28,14 @@ const FROM_DEPTH_GROUP: GPUBindGroupLayoutDescriptor = {
     {
       binding: 1,
       visibility: GPUShaderStage.COMPUTE,
-      storageTexture: { access: "write-only", format: HZB_FORMAT, viewDimension: "2d" },
+      storageTexture: { access: "write-only", format: HZB_FORMAT, viewDimension: "2d" }
     },
     {
       binding: 2,
       visibility: GPUShaderStage.COMPUTE,
-      buffer: { type: "uniform", minBindingSize: SOURCE_REGION_BYTES },
-    },
-  ],
+      buffer: { type: "uniform", minBindingSize: SOURCE_REGION_BYTES }
+    }
+  ]
 };
 
 const REDUCE_GROUP: GPUBindGroupLayoutDescriptor = {
@@ -44,14 +44,14 @@ const REDUCE_GROUP: GPUBindGroupLayoutDescriptor = {
     {
       binding: 0,
       visibility: GPUShaderStage.COMPUTE,
-      texture: { sampleType: "unfilterable-float", viewDimension: "2d" },
+      texture: { sampleType: "unfilterable-float", viewDimension: "2d" }
     },
     {
       binding: 1,
       visibility: GPUShaderStage.COMPUTE,
-      storageTexture: { access: "write-only", format: HZB_FORMAT, viewDimension: "2d" },
-    },
-  ],
+      storageTexture: { access: "write-only", format: HZB_FORMAT, viewDimension: "2d" }
+    }
+  ]
 };
 
 const FROM_DEPTH_PIPELINE: CachedComputePipelineDescriptor = {
@@ -59,8 +59,8 @@ const FROM_DEPTH_PIPELINE: CachedComputePipelineDescriptor = {
   layout: { label: "HZB/from-depth-layout", bindGroupLayouts: [FROM_DEPTH_GROUP] },
   compute: {
     module: { label: "HZB/from-depth-module", code: HZB_FROM_DEPTH_COMPUTE_WGSL },
-    entryPoint: "main",
-  },
+    entryPoint: "main"
+  }
 };
 
 const REDUCE_PIPELINE: CachedComputePipelineDescriptor = {
@@ -68,8 +68,8 @@ const REDUCE_PIPELINE: CachedComputePipelineDescriptor = {
   layout: { label: "HZB/reduce-layout", bindGroupLayouts: [REDUCE_GROUP] },
   compute: {
     module: { label: "HZB/reduce-module", code: HZB_REDUCE_COMPUTE_WGSL },
-    entryPoint: "main",
-  },
+    entryPoint: "main"
+  }
 };
 
 export type HzbFrameRevision = Partial<
@@ -80,12 +80,12 @@ export class HierarchicalZBuffer {
   static async preparePipelines(graphics: GraphicsContext): Promise<void> {
     await Promise.all([
       graphics.compute_pipelines.prepare(FROM_DEPTH_PIPELINE),
-      graphics.compute_pipelines.prepare(REDUCE_PIPELINE),
+      graphics.compute_pipelines.prepare(REDUCE_PIPELINE)
     ]);
   }
   private readonly device: GPUDevice;
   private readonly graphics: GraphicsContext;
-  private readonly textures: readonly [GPUTextureContext, GPUTextureContext];
+  private readonly textures: [GPUTextureContext, GPUTextureContext];
   private readonly mipViews: [GPUTextureView[], GPUTextureView[]] = [[], []];
   private readonly history = new HzbHistoryState();
   private viewportW = 1;
@@ -95,6 +95,7 @@ export class HierarchicalZBuffer {
   private mipCount = 0;
   private readonly sourceRegionData = new Uint32Array(4);
   private readonly uploadedSourceRegion = [-1, -1, -1, -1];
+  private readonly retiredTextures = new Set<GPUTextureContext>();
   private readonly sourceRegionBuffer: GPUBuffer;
   private pipelineFromDepth: GPUComputePipeline | null = null;
   private pipelineReduce: GPUComputePipeline | null = null;
@@ -118,14 +119,14 @@ export class HierarchicalZBuffer {
           format: HZB_FORMAT,
           usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
           mipLevelCount: 1,
-          size: [1, 1, 1],
-        }),
+          size: [1, 1, 1]
+        })
       );
     this.textures = [makeTexture(0), makeTexture(1)];
     this.sourceRegionBuffer = device.createBuffer({
       label: "HZB/source-region",
       size: SOURCE_REGION_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
   }
 
@@ -153,10 +154,10 @@ export class HierarchicalZBuffer {
     return this.textures[this.history.committedTextureIndex];
   }
 
-  setViewportSize(width: number, height: number): void {
+  setViewportSize(width: number, height: number, fence?: Promise<void>): void {
     this.viewportW = Math.max(1, width | 0);
     this.viewportH = Math.max(1, height | 0);
-    this.ensureTextures(Math.max(this.viewportW >>> 1, 1), Math.max(this.viewportH >>> 1, 1));
+    this.ensureTextures(Math.max(this.viewportW >>> 1, 1), Math.max(this.viewportH >>> 1, 1), fence);
   }
 
   beginFrame(frameIndex: number, revision: HzbFrameRevision = {}): void {
@@ -166,7 +167,7 @@ export class HierarchicalZBuffer {
       camera: revision.camera ?? 0,
       renderScale: revision.renderScale ?? 0,
       feature: revision.feature ?? 0,
-      format: revision.format ?? HZB_FORMAT_REVISION,
+      format: revision.format ?? HZB_FORMAT_REVISION
     });
   }
 
@@ -190,7 +191,7 @@ export class HierarchicalZBuffer {
   build(
     encoder: GPUCommandEncoder,
     sourceDepth: GPUTextureContext,
-    viewport?: readonly [number, number, number, number],
+    viewport?: readonly [number, number, number, number]
   ): void {
     if (this.mipCount < 1) this.setViewportSize(sourceDepth.width, sourceDepth.height);
     if (this.mipCount < 1) return;
@@ -207,7 +208,7 @@ export class HierarchicalZBuffer {
         "HierarchicalZBuffer/source-region",
         this.sourceRegionBuffer,
         0,
-        this.sourceRegionData,
+        this.sourceRegionData
       );
       for (let index = 0; index < 4; index++) {
         this.uploadedSourceRegion[index] = this.sourceRegionData[index]!;
@@ -220,8 +221,8 @@ export class HierarchicalZBuffer {
         baseMipLevel: 0,
         mipLevelCount: 1,
         baseArrayLayer: 0,
-        arrayLayerCount: 1,
-      }),
+        arrayLayerCount: 1
+      })
     );
     const writeIndex = this.history.writeTextureIndex;
     const pass = beginNativeComputePass(encoder, 122, { label: "HZB/compute-pyramid" });
@@ -236,10 +237,10 @@ export class HierarchicalZBuffer {
           {
             buffer: this.sourceRegionBuffer,
             offset: 0,
-            size: SOURCE_REGION_BYTES,
-          },
-        ],
-      }),
+            size: SOURCE_REGION_BYTES
+          }
+        ]
+      })
     );
     this.dispatchMip(pass, this.hzbW, this.hzbH);
 
@@ -251,8 +252,8 @@ export class HierarchicalZBuffer {
         0,
         this.graphics.bind_groups.obtain({
           layout: REDUCE_GROUP,
-          entries: [this.obtainMipView(writeIndex, mip - 1), this.obtainMipView(writeIndex, mip)],
-        }),
+          entries: [this.obtainMipView(writeIndex, mip - 1), this.obtainMipView(writeIndex, mip)]
+        })
       );
       width = Math.max(1, width >> 1);
       height = Math.max(1, height >> 1);
@@ -280,7 +281,7 @@ export class HierarchicalZBuffer {
     return this.history.builtThisFrame ? this.obtainCurrentView() : this.obtainPreviousView();
   }
 
-  private ensureTextures(width: number, height: number): void {
+  private ensureTextures(width: number, height: number, fence?: Promise<void>): void {
     const mips = hzbMipLevelCount(width, height);
     if (this.hzbW === width && this.hzbH === height && this.mipCount === mips) return;
     this.hzbW = width;
@@ -288,8 +289,28 @@ export class HierarchicalZBuffer {
     this.mipCount = mips;
     for (let index = 0; index < 2; index++) {
       const texture = this.textures[index as 0 | 1];
-      texture.descriptor.mipLevelCount = mips;
-      texture.resize(width, height);
+      if (fence) {
+        this.textures[index as 0 | 1] = this.graphics.textures.contextFromDescriptor(
+          id.from({
+            label: `HZB/history-${index}`,
+            format: HZB_FORMAT,
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+            mipLevelCount: mips,
+            size: [width, height, 1]
+          })
+        );
+        this.retiredTextures.add(texture);
+        void fence.then(
+          () => {
+            texture.destroy();
+            this.retiredTextures.delete(texture);
+          },
+          () => {}
+        );
+      } else {
+        texture.descriptor.mipLevelCount = mips;
+        texture.resize(width, height);
+      }
       this.mipViews[index as 0 | 1] = [];
     }
   }
@@ -311,8 +332,8 @@ export class HierarchicalZBuffer {
         baseMipLevel: 0,
         mipLevelCount: this.mipCount,
         baseArrayLayer: 0,
-        arrayLayerCount: 1,
-      }),
+        arrayLayerCount: 1
+      })
     );
   }
 
@@ -325,8 +346,8 @@ export class HierarchicalZBuffer {
           mipLevelCount: 1,
           dimension: "2d",
           baseArrayLayer: 0,
-          arrayLayerCount: 1,
-        }),
+          arrayLayerCount: 1
+        })
       );
       this.mipViews[textureIndex][mip] = view;
     }
@@ -334,6 +355,10 @@ export class HierarchicalZBuffer {
   }
 
   destroy(): void {
+    for (const texture of this.retiredTextures) {
+      texture.destroy();
+    }
+    this.retiredTextures.clear();
     this.textures[0].destroy();
     this.textures[1].destroy();
     this.mipViews[0] = [];

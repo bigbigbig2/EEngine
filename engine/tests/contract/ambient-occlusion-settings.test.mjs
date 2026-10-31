@@ -85,7 +85,8 @@ test("AO defaults, immutable snapshots and atomic pre-initialization edits", () 
     assert.equal(renderer.ambientOcclusionSettings, snapshot, JSON.stringify(invalid));
   }
   assert.equal(Object.hasOwn(renderer, "xe_gtao_enabled"), false);
-  assert.equal(renderer._temporalResetPending, false);
+  assert.equal(renderer._defaultViewState, undefined, "editing desired AO settings must not allocate view history before initialization");
+  assert.equal(renderer.viewStates.size, 0);
 });
 
 test("advanced XeGTAO controls change physical identity and preserve the 96-byte GPU layout", () => {

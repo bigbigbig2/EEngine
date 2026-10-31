@@ -240,7 +240,7 @@ function frame(time: number): void {
     lastTime = time;
     controls.update(delta);
     const before = renderer.frame_count;
-    renderer.render(camera, scene, delta);
+    renderer.render(scene, camera, delta);
     if (renderer.deviceLost) throw new Error("WebGPU device lost");
     const submitted = renderer.frame_count > before;
     if (

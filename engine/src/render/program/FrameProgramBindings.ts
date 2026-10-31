@@ -64,6 +64,8 @@ export type SceneFrameBindings = Readonly<{
   vsmFrame: VsmDirectionalFrameConstants | null;
   /** CPU lifecycle facts consumed by the graph-local VSM invalidation pass. */
   vsmGeneration: VsmGenerationState;
+  vsmFirstView: boolean;
+  finalizeVirtualTexture: boolean;
 }>;
 
 export type EmptyFrameBindings = Readonly<{
@@ -95,7 +97,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   const reflections = bindings.screenSpaceReflections;
   const reflectionProfile =
     reflections.enabled && reflections.strength > 0 && request.hasLit && request.activeSets.length > 0
-      ? bindings.runtime.nativeMaterials?.reflectionProfile ?? "off"
+      ? (bindings.runtime.nativeMaterials?.reflectionProfile ?? "off")
       : "off";
   if (
     request.reflectionProfile !== reflectionProfile ||

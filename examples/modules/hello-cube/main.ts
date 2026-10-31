@@ -86,7 +86,7 @@ function frame(time: number): void {
   const delta = Math.min(Math.max((time - lastTime) / 1000, 0), 0.1);
   lastTime = time;
   orbit.update(delta);
-  renderer.render(camera, scene, delta);
+  renderer.render(scene, camera, delta);
 
   const sampleDuration = time - lastFpsTime;
   if (sampleDuration >= 500) {

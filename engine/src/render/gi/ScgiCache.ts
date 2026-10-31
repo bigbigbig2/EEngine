@@ -85,6 +85,22 @@ export class ScgiCache {
     private readonly scans: ReadonlyMap<string, Scan>
   ) {}
 
+  /** Same physical shader layout, independent mutable encoding/history bookkeeping. */
+  forPlan(plan: ScgiAllocationPlan): ScgiCache {
+    if (JSON.stringify(plan) !== JSON.stringify(this.plan)) {
+      throw new Error("SCGI program layout mismatch");
+    }
+    return new ScgiCache(
+      this.device,
+      plan,
+      this.layout,
+      this.scanLayout,
+      this.argsLayout,
+      this.pipelines,
+      this.scans
+    );
+  }
+
   static async create(device: GPUDevice, plan: ScgiAllocationPlan): Promise<ScgiCache> {
     assertScgiCacheCapabilities(device.limits, plan);
     const storage = (binding: number, type: GPUBufferBindingType): GPUBindGroupLayoutEntry => ({

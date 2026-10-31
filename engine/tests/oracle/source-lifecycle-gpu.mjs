@@ -60,7 +60,7 @@ export async function runSourceLifecycleGpu() {
     const draw = async (world = scene) => {
       const target = renderer.frame_count + 1;
       for (let attempt = 0; attempt < 1000 && renderer.frame_count < target; attempt++) {
-        renderer.render(camera, world);
+        renderer.render(world, camera);
         await tick();
       }
       check(renderer.frame_count === target, "actual main/shadow production frame must submit");
@@ -127,7 +127,7 @@ export async function runSourceLifecycleGpu() {
     first.position.x = 0.25;
     const before = renderer.frame_count;
     try {
-      renderer.render(camera, scene);
+      renderer.render(scene, camera);
       throw new Error("frame abort did not throw");
     } catch (error) {
       check(String(error).includes("forced frame abort"), String(error));

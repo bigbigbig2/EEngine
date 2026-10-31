@@ -35,13 +35,13 @@ export class GPUCameraState {
 
   constructor(
     private readonly device: GPUDevice,
-    private cameraValue: Camera,
+    private cameraValue: Camera
   ) {
     this.buffer = device.createBuffer({
       label: "GPUCameraState/Ud",
       size: PACKED_CAMERA_TYPE.size,
       usage:
-        GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     });
   }
 
@@ -116,10 +116,10 @@ export class GPUCameraState {
         view_projection_matrix: viewProjection,
         view_projection_matrix_inverse: viewProjectionInverse,
         frustum,
-        device_depth_to_view_space: depthToView,
+        device_depth_to_view_space: depthToView
       },
       PACKED_CAMERA_TYPE,
-      this.packed,
+      this.packed
     );
     command.writeBuffer(this.buffer, 0, this.packed, 0, this.packed.byteLength);
   }
@@ -139,26 +139,6 @@ export class GPUCameraState {
 
   destroy(): void {
     this.buffer.destroy();
-  }
-}
-
-export class GPUCameraStateManager {
-  private readonly states = new Map<Camera, GPUCameraState>();
-
-  constructor(private readonly device: GPUDevice) {}
-
-  obtain(camera: Camera): GPUCameraState {
-    let state = this.states.get(camera);
-    if (!state) {
-      state = new GPUCameraState(this.device, camera);
-      this.states.set(camera, state);
-    }
-    return state;
-  }
-
-  destroy(): void {
-    for (const state of this.states.values()) state.destroy();
-    this.states.clear();
   }
 }
 
@@ -228,6 +208,6 @@ function invertMat4(a: ArrayLike<number>): Float32Array {
     (a11 * b07 - a10 * b09 - a12 * b06) * determinant,
     (a00 * b09 - a01 * b07 + a02 * b06) * determinant,
     (a31 * b01 - a30 * b03 - a32 * b00) * determinant,
-    (a20 * b03 - a21 * b01 + a22 * b00) * determinant,
+    (a20 * b03 - a21 * b01 + a22 * b00) * determinant
   ]);
 }

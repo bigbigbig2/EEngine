@@ -47,7 +47,7 @@ export async function runDevToolsUiGpu() {
       const before = renderer.frame_count,
         deadline = performance.now() + 30000;
       while (performance.now() < deadline) {
-        renderer.render(camera, scene);
+        renderer.render(scene, camera);
         await renderer.device.queue.onSubmittedWorkDone();
         await delay(5);
         if (renderer.frame_count > before) return;
@@ -150,7 +150,7 @@ export async function runDevToolsUiGpu() {
     };
     let abort = null;
     try {
-      renderer.render(camera, scene);
+      renderer.render(scene, camera);
     } catch (error) {
       abort = error;
     }

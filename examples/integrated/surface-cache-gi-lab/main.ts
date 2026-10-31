@@ -707,7 +707,7 @@ async function draw(advance = false): Promise<void> {
       if (performance.now() > deadline) {
         throw new Error("单帧等待超过 120 秒；查看控制台的 GPU / 工作集错误。");
       }
-      renderer.render(camera, lab.scene, 1 / 30);
+      renderer.render(lab.scene, camera, 1 / 30);
       await new Promise<void>((resolve) => {
         window.setTimeout(resolve, 8);
       });
@@ -945,11 +945,11 @@ function updateMetrics(): void {
     ],
     [
       "Gather rays 上界 / 帧",
-      scgi?.gather ? scgi.gather.probeRaysUpperBound.toLocaleString() : "关闭 / 未分配"
+      scgi?.gather ? scgi.gather.reduce((sum, gather) => sum + (gather?.probeRaysUpperBound ?? 0), 0).toLocaleString() : "关闭 / 未分配"
     ],
     [
       "Gather dispatch 上界",
-      scgi?.gather ? scgi.gather.maximumEncodedDispatches.toLocaleString() : "关闭 / 未分配"
+      scgi?.gather ? scgi.gather.reduce((sum, gather) => sum + (gather?.maximumEncodedDispatches ?? 0), 0).toLocaleString() : "关闭 / 未分配"
     ],
     [
       "采样 GPU native scope sum*",

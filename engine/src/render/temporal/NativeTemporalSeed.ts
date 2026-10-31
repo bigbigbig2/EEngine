@@ -84,7 +84,8 @@ export class NativeTemporalSeed {
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly accounting?: ResourceAccounting
+    private readonly accounting?: ResourceAccounting,
+    programs?: NativeTemporalSeed
   ) {
     if (
       device.limits.maxStorageTexturesPerShaderStage < 4 ||
@@ -105,14 +106,16 @@ export class NativeTemporalSeed {
         }
       ]
     });
-    this.pipeline = new PreparedComputePipeline(device, {
-      label: "Temporal/Seed classification",
-      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-      compute: {
-        module: device.createShaderModule({ code: NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL }),
-        entryPoint: "main"
-      }
-    });
+    this.pipeline =
+      programs?.pipeline ??
+      new PreparedComputePipeline(device, {
+        label: "Temporal/Seed classification",
+        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+        compute: {
+          module: device.createShaderModule({ code: NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL }),
+          entryPoint: "main"
+        }
+      });
     void device.lost.then(() => this.destroy());
   }
 
@@ -238,10 +241,7 @@ export class NativeTemporalSeed {
 
   /** Binding this transaction to the actual shared command prevents callers
    * from advancing roles on encoding, abort or a deferred frame. */
-  attach(
-    command: GPUCommandContext,
-    consumer: "classification" | "surface-writer" = "classification"
-  ): void {
+  attach(command: GPUCommandContext, consumer: "classification" | "surface-writer" = "classification"): void {
     if (!this.prepared || this.attached || command.closed || command.device !== this.device) {
       throw new Error("Seed transaction requires one open command on its device");
     }

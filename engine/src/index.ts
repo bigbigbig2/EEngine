@@ -148,6 +148,8 @@ export { OrbitControls } from "./camera/OrbitControls.js";
 export { PerspectiveCamera } from "./camera/PerspectiveCamera.js";
 export { PointLight } from "./light/PointLight.js";
 export { ProjectionMappingType } from "./loaders/ProjectionMappingType.js";
+export { View } from "./render/View.js";
+export type { ViewOptions, ViewTarget } from "./render/View.js";
 export { Renderer, type RendererCapabilities } from "./render/Renderer.js";
 export {
   DEFAULT_RENDERER_CONFIG,

@@ -32,7 +32,7 @@ function deferred() {
 }
 function fixture() {
   const renderer = new Renderer();
-  const scene = {};
+  const scene = { onDisposed: { remove() {} } };
   const events = [];
   const raster = deferred(),
     query = deferred();
@@ -60,13 +60,13 @@ function fixture() {
   renderer._vsmAtlasRaster = { release() {}, destroy() {} };
   renderer._views = { releaseScene() {}, destroy() {} };
   renderer._environments = { release() {}, destroy() {} };
-  renderer._scgi = {
+  renderer.worldStates.set(scene, { destroy() {}, scgi: {
     releaseWorld() {
       events.push("query fence");
       return query.promise;
     },
     retire() {}
-  };
+  } });
   renderer.device = {
     queue: {
       onSubmittedWorkDone() {
@@ -164,25 +164,27 @@ test("a retired asynchronous frame cannot settle a new epoch's pending SCGI prep
   const renderer = new Renderer();
   const old = deferred(),
     next = deferred();
-  const scene = { instanceCount: 0, hasModelInstances: false, sources: [] };
-  const camera = { worldMatrix: new Float32Array(16), projectionMatrix: new Float32Array(16) };
+  const observations = [{}];
   const install = (wait) => {
     renderer._graphics = { destroy() {} };
-    renderer._frameCoordinator = { destroy() {}, onFrameAvailable: { send0() {} } };
-    renderer.renderFrame = function* () {
-      yield wait.promise;
-      return true;
-    };
+    renderer._frameCoordinator = { canBeginFrame: true, destroy() {}, onFrameAvailable: { send0() {} } };
+    renderer.captureObservation = () => ({ view: { disposed: false, revision: 1, options: {} }, revision: 1,
+      state: {}, scene: { changeRevision: 1, sources: [], instanceCount: 0 }, sceneRevision: 1, sources: [],
+      authored: { worldMatrix: new Float32Array(16), projectionMatrix: new Float32Array(16) },
+      worldMatrix: new Float32Array(16), projection: new Float32Array(16) });
+    renderer.canRenderObservation = () => true;
+    renderer.observationsCurrent = () => true;
+    renderer.renderViewsFrame = function* () { yield wait.promise; return true; };
   };
   install(old);
-  renderer.render(camera, scene);
+  renderer.render(observations);
   assert.equal(renderer._scgiPending, true);
   renderer.shutdown();
   renderer._destroyed = false;
   renderer._deviceLost = false;
   renderer.deviceEpoch++;
   install(next);
-  renderer.render(camera, scene);
+  renderer.render(observations);
   const preparation = renderer._scgiPreparation;
   old.resolve();
   await Promise.resolve();

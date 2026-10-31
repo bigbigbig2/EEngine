@@ -20,9 +20,9 @@ export const GPU_VIEW_TYPE = StructType.from(
     height: WGSL_u32,
     frame_index: WGSL_u32,
     upscale_ratio: WGSL_vec2f,
-    jitter: WGSL_vec2f,
+    jitter: WGSL_vec2f
   },
-  "PipelineCacheKey",
+  "PipelineCacheKey"
 ).pack();
 
 let nextGpuViewContextId = 0;
@@ -34,6 +34,12 @@ export class GPUViewContext {
   width = 1;
   height = 1;
   frame_index = 0;
+  private cameraHistoryInvalid = true;
+
+  invalidateHistory(): void {
+    this.cameraHistoryInvalid = true;
+    this.hierarchical_z_buffer.invalidate("explicit");
+  }
   private readonly resolutionValue = new Uint32Array([1, 1]);
 
   readonly environment: GPUSceneEnvironmentContext;
@@ -66,7 +72,7 @@ export class GPUViewContext {
     this.uniform_buffer = device.createBuffer({
       label: "GPUViewContext/uj/Yu",
       size: GPU_VIEW_TYPE.size,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
   }
 
@@ -88,7 +94,7 @@ export class GPUViewContext {
     this.jitter[1] = y;
     // P[8] += offset.x, P[9] -= offset.y, clip.w = -view.z.
     // Viewport displacement is (-offset.x * W/2, -offset.y * H/2).
-    this.camera.setViewportOffset(-2 * x / Math.max(1, this.width), -2 * y / Math.max(1, this.height));
+    this.camera.setViewportOffset((-2 * x) / Math.max(1, this.width), (-2 * y) / Math.max(1, this.height));
   }
 
   setJitterDelta(x: number, y: number): void {
@@ -99,12 +105,12 @@ export class GPUViewContext {
     return this.resolutionValue;
   }
 
-  setViewportSize(width: number, height: number): void {
+  setViewportSize(width: number, height: number, fence?: Promise<void>): void {
     this.width = width;
     this.height = height;
     this.resolutionValue[0] = width;
     this.resolutionValue[1] = height;
-    this.hierarchical_z_buffer.setViewportSize(this.width, this.height);
+    this.hierarchical_z_buffer.setViewportSize(this.width, this.height, fence);
   }
 
   equals(other: GPUViewContext): boolean {
@@ -122,7 +128,7 @@ export class GPUViewContext {
     mat4FromTranslationScale(
       this.viewportMatrix,
       { x: 0.5 * this.width, y: 0.5 * this.height, z: 0 },
-      { x: 0.5 * this.width, y: -0.5 * this.height, z: 1 },
+      { x: 0.5 * this.width, y: -0.5 * this.height, z: 1 }
     );
     mat4Multiply(this.projectionMatrix, this.viewportMatrix, this.camera.viewProjectionMatrix);
     writeWgslToBuffer(
@@ -132,17 +138,17 @@ export class GPUViewContext {
         height: this.height,
         frame_index: this.frame_index,
         upscale_ratio: this.upscaleRatio,
-        jitter: this.jitter,
+        jitter: this.jitter
       },
       GPU_VIEW_TYPE,
-      this.uniformData,
+      this.uniformData
     );
     command.writeBuffer(this.uniform_buffer, 0, this.uniformData, 0, this.uniformData.byteLength);
   }
 
   update(command: GPUCommandContext): void {
     this.camera.update(command);
-    if (this.frame_index === 0) {
+    if (this.frame_index === 0 || this.cameraHistoryInvalid) {
       // First frame (also a retry after abort): motion starts from the current
       // camera. Both copies are encoded in the owning frame, before Surface.
       command.gpu_encoder.copyBufferToBuffer(
@@ -150,7 +156,7 @@ export class GPUViewContext {
         0,
         this.gpu_previous_camera_state.buffer,
         0,
-        this.gpu_previous_camera_state.buffer.size,
+        this.gpu_previous_camera_state.buffer.size
       );
       this.gpu_previous_camera_state.copyCpu(this.camera);
     }
@@ -166,20 +172,27 @@ export class GPUViewContext {
       0,
       this.gpu_previous_camera_state.buffer,
       0,
-      this.gpu_previous_camera_state.buffer.size,
+      this.gpu_previous_camera_state.buffer.size
     );
     // History becomes visible only after the owning command context has been submitted.
-    command.onFinished.addOne(() => {
-      this.gpu_previous_camera_state.copyCpu(this.camera);
-      this.hierarchical_z_buffer.commitHistory(hzbFrameIndex);
-      this.frame_index++;
-    });
-    command.onAborted.addOne(() => {
-      this.hierarchical_z_buffer.invalidate("explicit");
+    command.observeSubmission({
+      submitted: () => {
+        this.gpu_previous_camera_state.copyCpu(this.camera);
+        this.hierarchical_z_buffer.commitHistory(hzbFrameIndex);
+        this.cameraHistoryInvalid = false;
+        this.frame_index++;
+      },
+      aborted: () => {
+        this.hierarchical_z_buffer.invalidate("explicit");
+      },
+      failed: () => {
+        this.hierarchical_z_buffer.invalidate("explicit");
+      }
     });
   }
 
   destroy(): void {
+    this.camera.destroy();
     this.uniform_buffer.destroy();
     this.gpu_previous_camera_state.destroy();
     this.hierarchical_z_buffer.destroy();

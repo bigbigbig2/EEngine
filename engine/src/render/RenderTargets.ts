@@ -22,6 +22,8 @@ export class RenderTargets {
   width = 0;
   height = 0;
 
+  private textures: GPUTextureManager | null = null;
+  private readonly retired = new Set<GPUTextureContext>();
   private frameIndex = 0;
   private depthHistoryEnabled = false;
 
@@ -52,6 +54,7 @@ export class RenderTargets {
   }
 
   initializeDepth(textures: GPUTextureManager, width: number, height: number): void {
+    this.textures = textures;
     this.width = width;
     this.height = height;
     this.depthBuffers[0] = this.createDepthBuffer(textures);
@@ -84,11 +87,31 @@ export class RenderTargets {
     return retiredPrevious;
   }
 
-  resize(width: number, height: number): void {
-    this.depthBuffers[0]?.resize(width, height);
-    this.depthBuffers[1]?.resize(width, height);
+  resize(width: number, height: number, fence?: Promise<void>): void {
+    if (this.width === width && this.height === height) {
+      return;
+    }
     this.width = width;
     this.height = height;
+    for (const index of [0, 1] as const) {
+      const old = this.depthBuffers[index];
+      if (!old) {
+        continue;
+      }
+      if (!fence) {
+        old.resize(width, height);
+        continue;
+      }
+      this.depthBuffers[index] = this.createDepthBuffer(this.textures!);
+      this.retired.add(old);
+      void fence.then(
+        () => {
+          old.destroy();
+          this.retired.delete(old);
+        },
+        () => {}
+      );
+    }
   }
 
   get depthViewOrThrow(): GPUTextureView {
@@ -99,7 +122,7 @@ export class RenderTargets {
     return {
       depth: this.depthCurrent,
       width: this.width,
-      height: this.height,
+      height: this.height
     };
   }
 
@@ -113,6 +136,10 @@ export class RenderTargets {
   }
 
   destroy(): void {
+    for (const texture of this.retired) {
+      texture.destroy();
+    }
+    this.retired.clear();
     this.depthBuffers[0]?.destroy();
     this.depthBuffers[1]?.destroy();
     this.depthBuffers[0] = null;
@@ -131,8 +158,8 @@ export class RenderTargets {
         // Hierarchical depth lives in the dedicated rg16float HZB owner. The
         // double-buffered depth32float targets expose and preserve mip 0 only.
         mipLevelCount: 1,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
-      }),
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+      })
     );
   }
 
@@ -151,6 +178,6 @@ function depthAttachmentViewDescriptor(): gd {
     baseMipLevel: 0,
     mipLevelCount: 1,
     baseArrayLayer: 0,
-    arrayLayerCount: 1,
+    arrayLayerCount: 1
   });
 }

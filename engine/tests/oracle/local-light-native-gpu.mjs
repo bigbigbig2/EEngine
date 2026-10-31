@@ -23,7 +23,7 @@ function construction(mode, capacities = {}, fault = null) {
   return {
     async initialize(r) {
       renderer = r;
-      owner = renderer._localLightWork;
+      owner = renderer._defaultViewState.localLights;
       priorPrepare = owner.prepare;
       owner.prepare = function (request) {
         lastProduct = priorPrepare.call(owner, {

@@ -8,7 +8,7 @@ import "../webgpu-test-globals.mjs";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
 import { GPUTextureContext } from "../../.test-dist/gpu/GPUTextureContext.js";
 import { GPUTextureManager } from "../../.test-dist/gpu/GPUTextureManager.js";
-import { GPUCameraStateManager } from "../../.test-dist/render/GPUCameraState.js";
+import { GPUCameraState } from "../../.test-dist/render/GPUCameraState.js";
 import { GPUVolumetrics } from "../../.test-dist/gpu/GPUVolumetrics.js";
 import { TextureImage, Texture } from "../../.test-dist/texture/Texture.js";
 import { resolveTextureView } from "../../.test-dist/render/RenderTargetViews.js";
@@ -129,12 +129,11 @@ test("owner teardown destroys shared imports once, clears mip work and preserves
   assert.ok(!destroyed.includes("borrowed target"));
   borrowed.destroy();
 
-  const cameras = new GPUCameraStateManager(device);
   const camera = {};
-  assert.equal(cameras.obtain(camera), cameras.obtain(camera));
-  cameras.obtain({});
-  cameras.destroy();
-  cameras.destroy();
+  const firstCamera = new GPUCameraState(device, camera);
+  const secondCamera = new GPUCameraState(device, camera);
+  assert.notEqual(firstCamera.buffer, secondCamera.buffer, "shared authored Camera must not share GPU observation state");
+  firstCamera.destroy(); secondCamera.destroy();
   assert.equal(destroyed.filter(label => label === "GPUCameraState/Ud").length, 2);
   new GPUVolumetrics(device, { version: 0, volumes: [] }).destroy();
   assert.ok(destroyed.includes("GPUVolumetrics/settings"));

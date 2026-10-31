@@ -143,24 +143,24 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       observe(graph, "debug", result);
       return result;
     };
-    const surface = renderer._surface.prepareFrameNow.bind(renderer._surface);
-    renderer._surface.prepareFrameNow = (input, ...rest) => {
+    const surface = renderer._defaultViewState.surface.prepareFrameNow.bind(renderer._defaultViewState.surface);
+    renderer._defaultViewState.surface.prepareFrameNow = (input, ...rest) => {
       actualFrame = input;
       return surface(input, ...rest);
     };
-    const encode = renderer._surface.encode.bind(renderer._surface);
-    renderer._surface.encode = (...args) => {
+    const encode = renderer._defaultViewState.surface.encode.bind(renderer._defaultViewState.surface);
+    renderer._defaultViewState.surface.encode = (...args) => {
       if (abortNext) {
         abortNext = false;
         throw new Error("AO injected abort");
       }
       return encode(...args);
     };
-    const upscale = renderer._fsr3.prepareFrame.bind(renderer._fsr3);
-    renderer._fsr3.prepareFrame = (command, input) => {
+    const upscale = renderer._defaultViewState.fsr3.prepareFrame.bind(renderer._defaultViewState.fsr3);
+    renderer._defaultViewState.fsr3.prepareFrame = (command, input) => {
       upscaleReset = input.reset;
       colorReset = input.reset;
-      seedPreviousValid = renderer._temporalSeed.frame.previousValid;
+      seedPreviousValid = renderer._defaultViewState.seed.frame.previousValid;
       return upscale(command, input);
     };
   };
@@ -211,7 +211,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     const start = renderer.frame_count;
     const deadline = performance.now() + 60_000;
     while (renderer.frame_count === start && performance.now() < deadline) {
-      renderer.render(camera, currentScene);
+      renderer.render(currentScene, camera);
       await device.queue.onSubmittedWorkDone();
       if (renderer.frame_count === start) await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -313,13 +313,13 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     const baseGraph = renderer._lastFrameGraph.compiled;
     await snapshot();
     check(colorReset === false && seedPreviousValid, "Warm frame did not retain histories");
-    const exposureGeneration = renderer._radiometry.generationValue;
+    const exposureGeneration = renderer._defaultViewState.radiometry.generationValue;
     renderer.setAmbientOcclusionSettings({ strength: 0.5 });
     const half = await snapshot();
     const halfHdr = await hdr();
     check(renderer._lastFrameGraph.compiled === baseGraph, "Numeric AO edit rebuilt the graph");
     check(colorReset === true && seedPreviousValid, "AO edit reset identity or retained stale color");
-    check(renderer._radiometry.generationValue === exposureGeneration, "AO edit reset exposure");
+    check(renderer._defaultViewState.radiometry.generationValue === exposureGeneration, "AO edit reset exposure");
     const strengthError = maxDifference(
       half,
       full.map((v) => Math.floor(255 - 0.5 * (255 - v) + 0.5))
@@ -438,19 +438,19 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     );
     renderer.setAmbientOcclusionSettings(defaults);
     await snapshot();
-    const committed = renderer._committedAmbientOcclusionKey;
+    const committed = renderer._defaultViewState.aoKey;
     renderer.setAmbientOcclusionSettings({ strength: 0.375, finalValuePower: 1.7 });
     const runtime = renderer.graphics.render_world.runtime(scene);
     const canPrepare = runtime.nativeMaterials.canPrepareFrame;
     runtime.nativeMaterials.canPrepareFrame = () => false;
     const deferredFrame = renderer.frame_count;
     try {
-      renderer.render(camera, scene);
+      renderer.render(scene, camera);
     } finally {
       runtime.nativeMaterials.canPrepareFrame = canPrepare;
     }
     check(
-      renderer.frame_count === deferredFrame && renderer._committedAmbientOcclusionKey === committed,
+      renderer.frame_count === deferredFrame && renderer._defaultViewState.aoKey === committed,
       "Deferred publication committed desired AO content"
     );
     abortNext = true;
@@ -462,12 +462,12 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       aborted = true;
     }
     check(
-      aborted && renderer._committedAmbientOcclusionKey === committed,
+      aborted && renderer._defaultViewState.aoKey === committed,
       "Abort committed desired AO content"
     );
     await snapshot();
     check(
-      colorReset === true && renderer._committedAmbientOcclusionKey !== committed,
+      colorReset === true && renderer._defaultViewState.aoKey !== committed,
       "Retry dropped pending AO reset"
     );
     await snapshot();
@@ -630,7 +630,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     currentScene = new Scene();
     await tick();
     check(
-      renderer._lastFrameGraph.program.stages.length === 1 && renderer._committedAmbientOcclusionKey === null,
+      renderer._lastFrameGraph.program.stages.length === 1 && renderer._defaultViewState.aoKey === null,
       "Empty scene retained AO ownership"
     );
     reports.push({

@@ -89,7 +89,7 @@ export async function runTextureRendererGpuOracle() {
     const cpu = [];
     for (let i = 0; i < 50; i++) {
       const frameStart = performance.now();
-      renderer.render(camera, scene, 1 / 60);
+      renderer.render(scene, camera, 1 / 60);
       if (i >= 20) cpu.push(performance.now() - frameStart);
       await renderer.device.queue.onSubmittedWorkDone();
     }

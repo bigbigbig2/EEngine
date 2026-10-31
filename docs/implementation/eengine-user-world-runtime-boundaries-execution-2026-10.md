@@ -32,7 +32,7 @@ verifies:
 
 ## 1. 状态与执行纪律
 
-日期：2026-10-31。基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`，设计编写前工作区干净。唯一目标设计：[用户世界与运行时边界](../design/eengine-user-world-runtime-boundaries-2026-10.md)。U1、U2 已分别获授权实施、复核并提交，实际结果见第11、12节。U3 已完成统一生产 ownership 切换，实施、复核与实际验证见第13节。U4、U5 未启动。
+日期：2026-10-31。基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`，设计编写前工作区干净。唯一目标设计：[用户世界与运行时边界](../design/eengine-user-world-runtime-boundaries-2026-10.md)。U1、U2 已分别获授权实施、复核并提交，实际结果见第11、12节。U3 已完成统一生产 ownership 切换，实施、复核与实际验证见第13节。U4已完成显式View/同帧事务/生命周期闭包并集中验证，见第14节；U5未启动。
 
 这不是按母稿章节拆成几十个任务，也不是先造框架再找消费者。五个工作包按真实依赖组织；U3 工作量最大，U4 次之，不把它们伪装成 API rename。U1/U2 的数据基础可以先完成编译和 CPU 检查，但新加载/批量入口不提前作为正式生产路径发布。U3 形成新闭包后一次切换全部 production consumers，删除旧 owner；U4 再闭合多视图状态；U5 收口用户包与集中验证。
 
@@ -45,7 +45,7 @@ verifies:
 | U1 用户世界与逻辑几何基础       | 中到大：Node/Scene/Camera/Controls、几何输入及全部字段消费者；风险在变换通知和坐标数学，不只是改继承               | 本设计             | 已实施；实际验证及边界见第11节 |
 | U2 可复用模型内容与紧凑实例     | 大：导入定义、source lease、Product 重读、ModelInstance/node attachment、动画 definition/state；不扩展 GPU 蒙皮    | U1 的空间/内容合同 | 已实施 CPU/内容闭包；结果见第12节 |
 | U3 统一发布、批量实例与生产切换 | 最大：source delta、任意集合生命周期、GPU active-slot 域、材质/coverage/query/VSM/恢复的原子一致性；集中清旧 owner | U1/U2 输入闭包     | 已实施并集中验证；见第13节       |
-| U4 显式 View 与同帧多视图       | 大：GPUCamera、targets、曝光/FSR/反射、shadow/GI 共享策略、动态资源版本及唯一 submit；不是新增 View facade         | U3 统一世界发布    | 未开始                         |
+| U4 显式 View 与同帧多视图       | 大：GPUCamera、targets、曝光/FSR/反射、shadow/GI 共享策略、动态资源版本及唯一 submit；不是新增 View facade         | U3 统一世界发布    | 已实施并集中验证；见第14节                         |
 | U5 用户入口、示例、包与集中验收 | 中：接口收口/仓内迁移、真实 dist/Worker/WASM、生命周期组合及成本核对；不再扩展功能                                 | U1–U4              | 未开始                         |
 
 顺序是依赖关系，不是强制五次审批或五个固定提交。U3 内的 source、storage、消费者接线是同一切换的工作顺序，不产生长期 A/B production。提交按已经闭合的连贯意图组织，中文正文写真实验证及未通过原因，不为了凑提交数量拆 owner。
@@ -378,4 +378,42 @@ Geometry variant 以固定 content/source/recipe owner 内的真实 baked alpha/
 - `hello-cube`、`hello-hdr-gltf`独立build通过。examples全库build仍因本机缺少 `examples/modules/xegtao-living-room/assets/cooked/scene.materials.json` 失败，没有跳过示例或提交伪造资产。
 - 完整Dungeon `texture-renderer` 没有通过：在显式提供固定Spark evaluation kernels后，Web图像冷导入在ImageTextureCook的canonical item大小检查失败（要求有效payload且不超过4MiB），错误为 `Cooked image item exceeds the selected encoded/item capacity`。本单元没有缩小场景、跳纹理或放宽图像预算；此图像导入/接纳问题不冒称U3已修复。小型真实GLB/Worker/Renderer及完整offline示例build不被它替代，也不反过来宣称全Dungeon已合格。
 
-初始失败和定位后重跑保存在ignored `.codex-temp/u3-*`。没有运行全test suite、全部重GPU workload、全Renderer画质/FPS或匹配条件P50/P95资格；本单元集中运行真实发布/身份/生命周期闭包，不重复无关算法矩阵。**U3结束后停在U4边界；U4、U5未启动。**
+初始失败和定位后重跑保存在ignored `.codex-temp/u3-*`。没有运行全test suite、全部重GPU workload、全Renderer画质/FPS或匹配条件P50/P95资格；本单元集中运行真实发布/身份/生命周期闭包，不重复无关算法矩阵。**U3当时结束于U4边界；后续U4只读第14节，U5未启动。**
+
+
+## 14. U4 实施与集中复核（2026-11-01）
+
+基线：`c29ffeb6`。本节记录实际源码，不将U5包收口或未来XR/depth-only投影视为已实现。
+
+### 实际所有权与用户入口
+
+- `renderer.createView({ scene, camera, target, viewport?, autoAspect?, renderScale?, temporal?, jitter?, fixedExposure? })` 返回独立View身份；`configure`原子校验后修改descriptor，`invalidateHistory`只作用该观察，`dispose`不销毁Scene/Camera/借入target。支持当前Perspective color canvas/context/单采样2D color texture。texture须是当前device的render attachment，支持rgba8unorm/bgra8unorm/rgba16float。
+- `renderer.render(scene, camera, dt?)` 是同机制的默认便利观察；旧camera-first调用全部切换，不留overload alias。`render(view, dt?)`、`render([views], dt?)`为显式入口；空数组不提交、重复View拒绝。一次数组调用一个FrameCoordinator command/submit；不同调用仍是不同逻辑帧。
+- `ViewRenderState`私有持有有效Camera快照、TemporalFabric/Seed、FSR3、GPU曝光、SSSR、depth/HZB与本观察的Surface/lighting scratch。Camera authored aspect/projection/world不因auto-aspect/jitter改写。每View独立成功sample序号、motion baseline、cut和target/extent失效；跳过发生motion/settle的世界样本则只reset该View。单纯其他View提交不构造假的previous。
+- Native/Seed/FSR3/曝光/local-light共享相同program/layout，SSSR按device共享固定program；AO/Bloom/Present等按encoder顺序共享真实scratch与显式上传，不是克隆整个Renderer。SCGI相同物理layout可分享program，screen bookkeeping/history不分享。图cache包含实际View state身份和Native publication身份；替换owner不能拿旧同号revision冒充相同资源。
+- `WorldRenderState`持有Scene级VSM atlas/depth/generation、physical environment、SCGI cache/query/estimator。同Scene fields/native publication和内容页发布一次；每View自己的visibility/main LOD/HZB/屏幕field/gather。shadow work按相同物理key复用，不随View来回重建。SCGI一个world sample/command，第一稳定View负责bounded世界cache/transport更新，其余观察复用同一个candidate world，各自完整anchors/field lookup/gather；没有每View复制world cache或query AS。
+- VSM family按View身份稳定排序，以摄像机包围中心及far需求生成共同clip window；receiver需求/priority在同帧累积而非被第二View清空，保留原页预算、完整粗级、缺页与overflow。仍受既有clipmap窗口/精度/坐标域约束，不声称能同时覆盖任意分散的全球摄像机。physical IBL以family首观察的稳定探针位置更新一次，屏幕sky/aerial使用各自相机；不新增多探针算法。VT反馈以整个实际消费者family为key，共用wanted/used队列，在最后实际VT消费者后finalize，不互相取消页任务。
+
+### 事务与生命周期
+
+编码前捕获所有View相机、Scene/source revision和输入描述；readiness/profile/capacity先入场。异步边界验证整组输入，变化时abort整帧并重试，不混入后一观察的新truth。所有View的history与world sample仅在真实submit后推进；提交后observer/fence失败poison该epoch，不假装rollback。
+
+默认便利View切换使用未提交candidate，成功提交后才撤回旧观察；失败的empty replacement不提前销毁旧history。dispose/resize/target change只退休受影响资源；depth/HZB/viewport staging及View内附件跟最后成功fence退休，失败fence隔离到epoch teardown。viewport只在子区域输出需要一个该区域color staging和一次Present copy pass，全target直接输出。borrowed texture/canvas不会由View销毁。
+
+Scene.onDisposed让所有引用该Scene的Renderer撤回publication并dispose其View，不销毁共享资产；releaseScene复用正在进行的同一退休Promise，新publication仍有独立退休。设备恢复保留Renderer facade、View descriptor和通知signal，销毁旧epoch资源后重建；canvas重新configure。旧device的借入texture不能自动重建，必须`view.configure({ target: replacementTexture })`，未替换时报明确错误，不悄悄创建用户资源。实际引用的Scene按U3内容链恢复，不恢复旧upload/resync/checkpoint owner。
+
+### Cost Card 与边界
+
+新增成本按实际View数V、每View像素P和world数W计：Camera current/previous+View uniform为固定小额；depth为4P，双槽half-size RG16 HZB约8P/3；Seed/FSR3/SSSR按既有profile实际allocations与fence-retired accounting增长。View独立曝光保留2×32B state，meter histogram仍是原按需transient。lighting scratch按每View与最多3个in-flight真实fence保留，不错误地把“三帧”当“三个View”。VSM/physical/SCGI world缓存按W而非V增长，SCGI screen/gather按V增长。
+
+main visibility/LOD/frame geometry按实际View需求生成，world content admission/slots不复制；shared shadow的物理key相同则复用。顺序scratch依赖encoder有序uploads/copies，而非在编码所有View后才queue.writeBuffer最后一次值。子viewport额外一个区域color附件+一次region copy draw；无viewport不付这项开销。没有新增效果submit或GPU→CPU→GPU当前帧控制。本轮证明正确作用域、完整输出与生命周期，不宣称多View零成本、净性能提升或任意VRAM可承载任意V/W。
+
+### 集中验证记录
+
+- 最终fresh `build:test`、engine production build、validation build、examples全库typecheck通过；106项直接相关host/unit/contract全部通过，无skip/cancel；examples 22项测试通过。包含SCGI双View共用candidate-world、独立screen角色、abort/fence保留；View descriptor原子修改；同帧submit与全部history提交/中止；真实相机mirror、FSR/SSSR/曝光数值、FrameGraph与共享几何生命周期。
+- 串行真实GPU `multi-view`通过：同Camera不同尺寸/曝光、GPU曝光buffer真实读回；双View输出与独立单View参考逐字节一致，调用顺序交换不改变各自输出；一个数组调用一个frame submit。覆盖跳帧motion baseline、cut隔离、四轮resize旧depth/HZB按fence销毁、分区viewport共用借入target、两个OffscreenCanvas、不同Scene世界owner、Scene.dispose自动解绑/await退休、target格式切换、显式曝光修改、SCGI世界单sample/独立gather、SSSR、整帧abort/retry、同facade设备恢复及借入target在View.dispose后可再次真实绘制。
+- 真实 `source-lifecycle`、`native-surface-multi-product-production`通过；保留主/VSM、world query、GLB Worker、late withdrawal、发布/帧abort、motion、MASK/HDR误差、current-HZB disocclusion和设备恢复/退休断言。这些GPU运行均使用各自当时的新鲜build:test；最后补充的CPU诊断Scene选择与SCGI per-View address epoch修复由106项host和再一轮multi-view真实GPU覆盖，不伪称所有历史记录具有同一source hash。`scgi-production`实际transport/field/Native、submitted故障、恢复、Scene switch/query lease通过；其后修改集中在View格式/固定曝光/Scene释放和退休闭包，未重新跑整套SCGI算法矩阵。
+- `hello-cube`、`hello-hdr-gltf`独立build通过。examples全库build仍因本机缺少 `examples/modules/xegtao-living-room/assets/cooked/scene.materials.json` 失败，没有跳过示例、补假资产或称全库build通过。Vite大chunk与codec Node模块externalization为实际构建warning，不是隐去的失败。
+- review修复了View替换后同号图cache误复用、释放后重建Scene的旧pipeline-readiness、Camera-keyed GPU状态、子viewport动态uniform、延迟visibility retirement、Scene.dispose解绑、诊断world选择、SCGI per-View address epoch，以及target格式变化的入场准备。测试seam改为实际新owner；没有恢复GPUCameraStateManager、GPUViewKey或camera-first调用兼容层，也没有放宽数值容差。
+
+验证命令、原失败和定位后重跑保存在ignored `.codex-temp/u4-*`。未运行全test suite、全部effect矩阵、完整Dungeon冷图像导入或全Renderer画质/FPS/P50/P95资格；U3记录的canonical image item容量问题不冒称解决。U5继续承担真实dist消费者/包subpath与最终全库集成。**U4单元关闭，停在U5边界。**

@@ -240,7 +240,7 @@ export async function runTemporalStudy(renderer, renderOnce, camera, resolveText
       renderer.setAmbientOcclusionSettings({enabled:scenario.enabled,denoisePasses:1,quality:'high'});
       if(!scenario.motion&&scenario.name!=='ao-on-stopped'){
         camera.position.set(...originalPosition);camera.update();
-        renderer._temporal.invalidate();native.invalidate();
+        renderer._defaultViewState.temporal.invalidate();native.invalidate();
       }
       const warmupFrames=128;
       let resetWitness;

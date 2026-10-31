@@ -1,8 +1,5 @@
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
-import type {
-  CommandSubmissionObserver,
-  GPUCommandContext,
-} from "../../framegraph/GPUCommandContext.js";
+import type { CommandSubmissionObserver, GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { SCGI_CELL_EMPTY } from "./ScgiAbi.js";
 import {
   assertScgiCacheCapabilities,
@@ -11,11 +8,12 @@ import {
   scgiExecutionProfile,
   scgiInteger,
   type ScgiAllocationPlan,
-  type ScgiAllocationProfile,
+  type ScgiAllocationProfile
 } from "./ScgiCapacity.js";
 import type { ScgiBufferProduct, ScgiFieldProduct, ScgiFramePublication } from "./ScgiPublication.js";
 
 interface Allocation {
+  readonly kind: string;
   readonly products: readonly ScgiBufferProduct[];
   readonly handles: readonly ResourceHandle[];
   lastFence: Promise<void> | null;
@@ -70,6 +68,8 @@ export class ScgiFrameTransaction implements CommandSubmissionObserver {
     readonly leases: readonly ScgiBorrowedLease[],
     publication: ScgiFramePublication,
     replaced: readonly Allocation[],
+    readonly scope: object,
+    readonly worldWriter: boolean
   ) {
     this.publication = publication;
     this.replaced = replaced;
@@ -106,9 +106,21 @@ export class ScgiFrameTransaction implements CommandSubmissionObserver {
   }
 }
 
-/** Per-view owner. Configuration can allocate, encode can record commands,
+/** World cache with explicit per-View screen allocations. Configuration can allocate, encode can record commands,
  * commit only advances already-prepared roles. No submits or readbacks here. */
 export class ScgiRuntime {
+  #scope: object = this;
+  readonly #contexts = new Map<
+    object,
+    {
+      active: Workset | null;
+      configured: Workset | null;
+      pending: ScgiFrameTransaction | null;
+      addressGeneration: number;
+    }
+  >();
+  readonly #worldFrames = new WeakMap<GPUCommandContext, ScgiFrameTransaction>();
+  #sharedWorld: Workset | null = null;
   #active: Workset | null = null;
   #configured: Workset | null = null;
   #pending: ScgiFrameTransaction | null = null;
@@ -122,6 +134,7 @@ export class ScgiRuntime {
   #destroyed = false;
   #deviceLost = false;
   #configuring = false;
+  #configuringScope: object | null = null;
   #lastFailure: unknown;
   #liveBytes = 0;
   #peakBytes = 0;
@@ -130,7 +143,7 @@ export class ScgiRuntime {
   constructor(
     readonly device: GPUDevice,
     readonly deviceEpoch: number,
-    readonly accounting?: ResourceAccounting,
+    readonly accounting?: ResourceAccounting
   ) {
     scgiInteger(deviceEpoch, "device epoch");
     this.#errorListener = (event) => this.poison(event.error, deviceEpoch);
@@ -141,6 +154,51 @@ export class ScgiRuntime {
       this.destroy();
       this.collect();
     });
+  }
+
+  #save(): void {
+    if (!this.#active && !this.#configured && !this.#pending) {
+      this.#contexts.delete(this.#scope);
+      return;
+    }
+    this.#contexts.set(this.#scope, {
+      active: this.#active,
+      configured: this.#configured,
+      pending: this.#pending,
+      addressGeneration: this.#addressGeneration
+    });
+  }
+  selectView(scope: object): void {
+    if (scope === this.#scope) {
+      return;
+    }
+    this.#save();
+    this.#scope = scope;
+    const context = this.#contexts.get(scope);
+    this.#active = context?.active ?? null;
+    this.#configured = context?.configured ?? null;
+    this.#pending = context?.pending ?? null;
+    this.#addressGeneration = context?.addressGeneration ?? 0;
+  }
+
+  releaseView(scope: object): void {
+    if (this.#configuringScope === scope) {
+      this.#configurationSerial++;
+    }
+    this.selectView(scope);
+    if (this.#pending) {
+      throw new Error("Cannot release a View during GI encoding");
+    }
+    for (const work of [this.#active, this.#configured]) {
+      if (work) {
+        work.screen.retired = true;
+        work.scratch.retired = true;
+      }
+    }
+    this.#active = null;
+    this.#configured = null;
+    this.#contexts.delete(scope);
+    this.collect();
   }
 
   get activeGeneration(): number {
@@ -171,6 +229,7 @@ export class ScgiRuntime {
       throw new Error("SCGI configuration requires a live owner with no open transaction");
     }
     const serial = ++this.#configurationSerial;
+    const scope = this.#scope;
     if (!demand.enabled || !demand.hasGeometry || !demand.hasLitMaterials) {
       this.disable();
       return null;
@@ -184,17 +243,16 @@ export class ScgiRuntime {
       a.plan.bytes === b.bytes && JSON.stringify(a.plan.ranges) === JSON.stringify(b.ranges);
     const created: Allocation[] = [];
     this.#configuring = true;
+    this.#configuringScope = scope;
     this.device.pushErrorScope("out-of-memory");
     this.device.pushErrorScope("validation");
     let workset: Workset | null = null;
     let failure: unknown;
     try {
+      const shared = this.#sharedWorld;
       const world =
-        previous !== null &&
-        previous.plan.profile.resolution === profile.resolution &&
-        previous.plan.profile.cascades === profile.cascades &&
-        same(previous.world.products[0]!, plan.world)
-          ? previous.world
+        shared !== null && same(shared.world.products[0]!, plan.world)
+          ? shared.world
           : this.#allocate("world", [plan.world, plan.world], created);
       const screen =
         previous !== null &&
@@ -215,7 +273,7 @@ export class ScgiRuntime {
           ? previous.fields
           : [
               { segments: screen.products.slice(0, plan.screen.length) },
-              { segments: screen.products.slice(plan.screen.length) },
+              { segments: screen.products.slice(plan.screen.length) }
             ];
       workset = {
         plan,
@@ -224,12 +282,12 @@ export class ScgiRuntime {
         scratch,
         fields,
         fieldScales: screen === previous?.screen ? previous.fieldScales : [1, 1],
-        worldRole: world === previous?.world ? previous.worldRole : 0,
+        worldRole: world === shared?.world ? shared.worldRole : 0,
         screenRole: screen === previous?.screen ? previous.screenRole : 0,
-        worldValid: world === previous?.world && previous.worldValid,
-        screenValid: screen === previous?.screen && previous.screenValid,
-        sceneEpoch: previous?.sceneEpoch ?? 0,
-        viewEpoch: previous?.viewEpoch ?? 0,
+        worldValid: world === shared?.world && shared.worldValid,
+        screenValid: screen === previous?.screen && world === previous?.world && previous.screenValid,
+        sceneEpoch: shared?.sceneEpoch ?? 0,
+        viewEpoch: previous?.viewEpoch ?? 0
       };
     } catch (cause) {
       failure = cause;
@@ -243,6 +301,7 @@ export class ScgiRuntime {
       failure ??= cause;
     }
     this.#configuring = false;
+    this.#configuringScope = null;
     if (serial !== this.#configurationSerial || this.#destroyed || this.#poisoned) {
       failure ??= new Error("SCGI configuration belongs to an expired owner/configuration");
     }
@@ -253,8 +312,13 @@ export class ScgiRuntime {
       this.collect();
       throw failure;
     }
+    this.selectView(scope);
     const abandoned = this.#configured;
     this.#configured = workset!;
+    if (!this.#sharedWorld || this.#sharedWorld.world !== workset!.world) {
+      this.#sharedWorld = workset!;
+    }
+    this.#save();
     if (abandoned !== null && abandoned !== previous) {
       this.#retireUnused(abandoned, workset!, previous);
     }
@@ -266,13 +330,14 @@ export class ScgiRuntime {
     const products: ScgiBufferProduct[] = [];
     const handles: ResourceHandle[] = [];
     const allocation: Allocation = {
+      kind: label,
       products,
       handles,
       lastFence: null,
       fenceComplete: true,
       retired: false,
       accountedRetired: false,
-      destroyed: false,
+      destroyed: false
     };
     created.push(allocation);
     this.#allocations.push(allocation);
@@ -285,7 +350,7 @@ export class ScgiRuntime {
           GPUBufferUsage.STORAGE |
           GPUBufferUsage.COPY_SRC |
           GPUBufferUsage.COPY_DST |
-          (label === "scratch" ? GPUBufferUsage.INDIRECT : 0),
+          (label === "scratch" ? GPUBufferUsage.INDIRECT : 0)
       });
       products.push({ buffer, plan });
       this.#liveBytes += plan.bytes;
@@ -298,10 +363,10 @@ export class ScgiRuntime {
               owner: "SCGI",
               category: label === "screen" ? "history" : label === "world" ? "work-cache" : "transient",
               bytes: plan.bytes,
-              label: buffer.label,
+              label: buffer.label
             },
-            buffer,
-          ),
+            buffer
+          )
         );
       }
     }
@@ -311,7 +376,7 @@ export class ScgiRuntime {
   prepare(
     command: GPUCommandContext,
     epochs: { readonly scene: number; readonly view: number },
-    leases: readonly ScgiBorrowedLease[] = [],
+    leases: readonly ScgiBorrowedLease[] = []
   ): ScgiFrameTransaction | null {
     if (
       this.#destroyed ||
@@ -345,9 +410,17 @@ export class ScgiRuntime {
         }
       }
     }
-    const worldRole = workset.worldValid ? 1 - workset.worldRole : 0;
+    const master = this.#worldFrames.get(command);
+    const shared = this.#sharedWorld!;
+    const worldRole = master
+      ? workset.world.products[0] === master.publication.candidateWorld
+        ? 0
+        : 1
+      : shared.worldValid
+        ? 1 - shared.worldRole
+        : 0;
     const screenRole = workset.screenValid ? 1 - workset.screenRole : 0;
-    const worldCompatible = workset.worldValid && workset.sceneEpoch === epochs.scene;
+    const worldCompatible = shared.worldValid && shared.sceneEpoch === epochs.scene;
     const screenCompatible = workset.screenValid && worldCompatible && workset.viewEpoch === epochs.view;
     const publication: ScgiFramePublication = {
       deviceEpoch: this.deviceEpoch,
@@ -359,7 +432,7 @@ export class ScgiRuntime {
           active === null ||
             active.world !== workset.world ||
             active.screen !== workset.screen ||
-            active.scratch !== workset.scratch,
+            active.scratch !== workset.scratch
         ),
       generation: this.#generation + 1,
       sampleSerial: this.#sampleSerial,
@@ -368,7 +441,9 @@ export class ScgiRuntime {
       radianceDomain: "linear-rec709-unexposed",
       coefficientScale: 1,
       previousCoefficientScale: screenCompatible ? workset.fieldScales[workset.screenRole]! : 1,
-      activeWorld: worldCompatible ? workset.world.products[workset.worldRole]! : null,
+      activeWorld:
+        master?.publication.activeWorld ??
+        (worldCompatible ? workset.world.products[shared.worldRole]! : null),
       candidateWorld: workset.world.products[worldRole]!,
       previousWorldField: screenCompatible ? workset.fields[workset.screenRole]! : null,
       candidateWorldField: workset.fields[screenRole]!,
@@ -381,8 +456,21 @@ export class ScgiRuntime {
       estimateComplete: false,
       filteredComplete: false
     };
-    const transaction = new ScgiFrameTransaction(this, command, workset, leases, publication, replaced);
+    const transaction = new ScgiFrameTransaction(
+      this,
+      command,
+      workset,
+      leases,
+      publication,
+      replaced,
+      this.#scope,
+      master === undefined
+    );
     this.#pending = transaction;
+    if (!master) {
+      this.#worldFrames.set(command, transaction);
+    }
+    this.#save();
     this.#publications.push(publication);
     command.observeSubmission(transaction);
     command.onBeforeFinish.addOne(() => {
@@ -408,7 +496,7 @@ export class ScgiRuntime {
         this.#releaseLeases(transaction);
         this.#forgetPublication(publication);
         this.collect();
-      },
+      }
     );
     return transaction;
   }
@@ -416,65 +504,70 @@ export class ScgiRuntime {
   /** Full bank copy includes allocator, statistics, both A0/A2 and bounce queue.
    * Initial map uses EMPTY, never zero. All writes are encoder ordered. */
   encode(transaction: ScgiFrameTransaction): void {
+    this.selectView(transaction.scope);
     if (transaction !== this.#pending || transaction.state !== "prepared") {
       throw new Error("SCGI transaction does not own this encoding boundary");
     }
     const { command, publication, workset } = transaction;
     const world = publication.candidateWorld;
-    if (publication.activeWorld !== null) {
-      command.copyBufferToBuffer(publication.activeWorld.buffer, 0, world.buffer, 0, world.plan.bytes);
-    } else {
-      command.clearBuffer(world.buffer);
-      const map = world.plan.ranges.map!;
-      const initialMap = new Uint32Array(map.bytes / 4);
-      for (let cell = 0; cell < map.count; cell++) {
-        initialMap[cell * 2] = SCGI_CELL_EMPTY;
+    if (transaction.worldWriter) {
+      if (publication.activeWorld !== null) {
+        command.copyBufferToBuffer(publication.activeWorld.buffer, 0, world.buffer, 0, world.plan.bytes);
+      } else {
+        command.clearBuffer(world.buffer);
+        const map = world.plan.ranges.map!;
+        const initialMap = new Uint32Array(map.bytes / 4);
+        for (let cell = 0; cell < map.count; cell++) {
+          initialMap[cell * 2] = SCGI_CELL_EMPTY;
+        }
+        command.uploadRegions([
+          {
+            destination: world.buffer,
+            destinationOffset: map.offset,
+            bytes: new Uint8Array(initialMap.buffer)
+          }
+        ]);
       }
-      command.uploadRegions([
-        {
-          destination: world.buffer,
-          destinationOffset: map.offset,
-          bytes: new Uint8Array(initialMap.buffer),
-        },
-      ]);
     }
     command.clearBuffer(publication.privateScratch.buffer);
     command.clearBuffer(publication.queryBatch.buffer);
     for (const segment of publication.candidateWorldField.segments) {
       command.clearBuffer(segment.buffer);
     }
-    // Header lanes not owned by this transaction remain part of the full copy.
-    // First frame clear initialized all other allocator/cascade state.
-    const header = new Uint32Array([
-      publication.generation,
-      this.deviceEpoch,
-      publication.sceneEpoch,
-      publication.viewEpoch,
-    ]);
-    command.uploadRegions([
-      { destination: world.buffer, destinationOffset: 0, bytes: new Uint8Array(header.buffer) },
-    ]);
-    // Header58/59 belong to GPU field scale/filter configuration, copied with
-    // the world bank. They must survive prepare for post-filter reset checks.
-    const serial = new Uint32Array([publication.addressGeneration, publication.sampleSerial]);
-    command.uploadRegions([
-      { destination: world.buffer, destinationOffset: 224, bytes: new Uint8Array(serial.buffer) },
-    ]);
-    const ranges = world.plan.ranges;
-    if (publication.activeWorld === null) {
-      const capacities = new Uint32Array([
-        workset.plan.profile.patches,
-        workset.plan.cells,
-        workset.plan.profile.bounceRequests,
-        0,
+    if (transaction.worldWriter) {
+      // Header lanes not owned by this transaction remain part of the full copy.
+      // First frame clear initialized all other allocator/cascade state.
+      const header = new Uint32Array([
+        publication.generation,
+        this.deviceEpoch,
+        publication.sceneEpoch,
+        publication.viewEpoch
       ]);
       command.uploadRegions([
-        {
-          destination: world.buffer,
-          destinationOffset: ranges.header!.offset + 48,
-          bytes: new Uint8Array(capacities.buffer),
-        },
+        { destination: world.buffer, destinationOffset: 0, bytes: new Uint8Array(header.buffer) }
       ]);
+      // Header58/59 belong to GPU field scale/filter configuration, copied with
+      // the world bank. They must survive prepare for post-filter reset checks.
+      const serial = new Uint32Array([publication.addressGeneration, publication.sampleSerial]);
+      command.uploadRegions([
+        { destination: world.buffer, destinationOffset: 224, bytes: new Uint8Array(serial.buffer) }
+      ]);
+      const ranges = world.plan.ranges;
+      if (publication.activeWorld === null) {
+        const capacities = new Uint32Array([
+          workset.plan.profile.patches,
+          workset.plan.cells,
+          workset.plan.profile.bounceRequests,
+          0
+        ]);
+        command.uploadRegions([
+          {
+            destination: world.buffer,
+            destinationOffset: ranges.header!.offset + 48,
+            bytes: new Uint8Array(capacities.buffer)
+          }
+        ]);
+      }
     }
     transaction.state = "encoded";
     publication.status = "encoded";
@@ -482,6 +575,7 @@ export class ScgiRuntime {
 
   /** Idempotent and allocation-free. No external release/accounting callbacks. */
   commit(transaction: ScgiFrameTransaction, _fence: Promise<void>): void {
+    this.selectView(transaction.scope);
     if (
       transaction !== this.#pending ||
       transaction.state !== "encoded" ||
@@ -506,20 +600,28 @@ export class ScgiRuntime {
     workset.scratch.lastFence = transaction.completion;
     workset.scratch.fenceComplete = false;
     for (let index = 0; index < transaction.replaced.length; index++) {
-      transaction.replaced[index]!.retired = true;
+      if (transaction.replaced[index]!.kind !== "world") {
+        transaction.replaced[index]!.retired = true;
+      }
     }
     this.#active = workset;
     this.#configured = null;
     this.#pending = null;
-    this.#generation = publication.generation;
-    this.#sampleSerial++;
+    if (transaction.worldWriter) {
+      this.#generation = publication.generation;
+      this.#sampleSerial++;
+      this.#sharedWorld = workset;
+    }
     this.#addressGeneration = publication.addressGeneration;
+    this.#save();
   }
 
   aborted(transaction: ScgiFrameTransaction): void {
+    this.selectView(transaction.scope);
     if (this.#pending === transaction) {
       this.#pending = null;
     }
+    this.#save();
     this.#releaseLeases(transaction);
   }
 
@@ -562,29 +664,45 @@ export class ScgiRuntime {
 
   #retireUnused(workset: Workset, keep: Workset | null, alsoKeep: Workset | null = null): void {
     for (const key of ["world", "screen", "scratch"] as const) {
-      if (workset[key] !== keep?.[key] && workset[key] !== alsoKeep?.[key]) {
+      if (key !== "world" && workset[key] !== keep?.[key] && workset[key] !== alsoKeep?.[key]) {
         workset[key].retired = true;
       }
     }
   }
 
   disable(): void {
-    if (this.#pending !== null) {
+    this.#save();
+    if ([...this.#contexts.values()].some((context) => context.pending !== null)) {
       throw new Error("Abort the open SCGI command before disabling its owner");
     }
     this.#configurationSerial++;
-    if (this.#active !== null) {
-      this.#retireUnused(this.#active, null);
-    }
-    if (this.#configured !== null) {
-      this.#retireUnused(this.#configured, null);
+    for (const allocation of this.#allocations) {
+      allocation.retired = true;
     }
     this.#active = null;
     this.#configured = null;
+    this.#sharedWorld = null;
+    this.#contexts.clear();
     this.collect();
   }
 
   collect(): void {
+    const worlds = new Set<Allocation>();
+    if (this.#sharedWorld) {
+      worlds.add(this.#sharedWorld.world);
+    }
+    for (const state of this.#contexts.values()) {
+      for (const work of [state.active, state.configured, state.pending?.workset]) {
+        if (work) {
+          worlds.add(work.world);
+        }
+      }
+    }
+    for (const allocation of this.#allocations) {
+      if (allocation.kind === "world" && !worlds.has(allocation)) {
+        allocation.retired = true;
+      }
+    }
     for (const allocation of this.#allocations) {
       if (!allocation.retired || allocation.destroyed) {
         continue;
@@ -629,7 +747,7 @@ export class ScgiRuntime {
       retiredBytes,
       totalBytes: this.#liveBytes,
       peakBytes: this.#peakBytes,
-      pending: this.#pending?.state ?? null,
+      pending: this.#pending?.state ?? null
     });
   }
 
@@ -637,8 +755,12 @@ export class ScgiRuntime {
     if (this.#destroyed) {
       return;
     }
-    if (this.#pending !== null) {
-      this.#pending.command.abort(new Error("SCGI owner destroyed"));
+    this.#save();
+    const commands = new Set(
+      [...this.#contexts.values()].flatMap((context) => (context.pending ? [context.pending.command] : []))
+    );
+    for (const command of commands) {
+      command.abort(new Error("SCGI owner destroyed"));
     }
     this.disable();
     this.#destroyed = true;

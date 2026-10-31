@@ -137,7 +137,7 @@ async function tick() {
   const deadline = performance.now() + 60_000;
   while (performance.now() < deadline) {
     const start = performance.now();
-    renderer!.render(camera, scene!, 1 / 60);
+    renderer!.render(scene!, camera, 1 / 60);
     const cpuMs = performance.now() - start;
     const wait = performance.now();
     await renderer!.device.queue.onSubmittedWorkDone();

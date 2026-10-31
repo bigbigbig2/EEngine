@@ -50,6 +50,7 @@ export class VsmInvalidationPass {
     graph: FrameGraph,
     input: {
       readonly resources: VsmResources;
+      readonly firstView?: boolean;
       readonly state: VsmGenerationState;
       readonly frame: VsmDirectionalFrameConstants;
     }
@@ -92,6 +93,9 @@ export class VsmInvalidationPass {
       input.resources.getBuffer("descriptorMutations")!
     );
     const node = graph.add("VSM/publish invalidation facts", input, (data, resources, context) => {
+      if (data.firstView === false) {
+        return;
+      }
       const state = data.state;
       const command = context.encoder as GPUCommandContext;
       const generationBuffer = resources.get(generationResource) as GPUBuffer;

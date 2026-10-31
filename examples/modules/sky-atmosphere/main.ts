@@ -244,7 +244,7 @@ function frame(time: number): void {
   lastTime = time;
   orbit.update(delta);
   const started = performance.now();
-  renderer.render(camera, skyScene.scene, delta);
+  renderer.render(skyScene.scene, camera, delta);
   cpuMs = performance.now() - started;
   frameCount += 1;
   const sampleNow = performance.now();

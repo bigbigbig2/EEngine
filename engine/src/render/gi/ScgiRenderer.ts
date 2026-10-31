@@ -36,21 +36,39 @@ export interface ScgiRendererFrame {
   readonly gather: ScgiGatherFrame | null;
 }
 
+interface ScreenResources {
+  configuration: string;
+  cache?: ScgiCache;
+  anchors?: ScgiAnchors;
+  filter?: ScgiFilter;
+  gather: ScgiGather | null;
+  gatherKey: string;
+}
+
 /** Composition of the existing GI owners. Asynchronous preparation borrows the
  * open Renderer command; all GPU writes still execute in that single submit.
  * Scene snapshots are replaced only when their source publication changes. */
 export class ScgiRenderer {
   readonly runtime: ScgiRuntime;
   private readonly scenes = new ScgiQueryScenePublication();
-  private configuration = "";
-  private cache!: ScgiCache;
-  private anchors!: ScgiAnchors;
-  private filter!: ScgiFilter;
+  private readonly screens = new Map<GPUViewContext, ScreenResources>();
+  private readonly frames = new WeakMap<GPUCommandContext, ScgiRendererFrame>();
+  private screen(view: GPUViewContext): ScreenResources {
+    let state = this.screens.get(view);
+    if (!state) {
+      state = { configuration: "", gather: null, gatherKey: "" };
+      this.screens.set(view, state);
+    }
+    return state;
+  }
+  releaseView(view: GPUViewContext): void {
+    this.screen(view).gather?.retire();
+    this.screens.delete(view);
+    this.runtime.releaseView(view);
+  }
   private invalidation: ScgiInvalidation | null = null;
   private estimator: ScgiEstimator | null = null;
   private estimatorKey = "";
-  private gather: ScgiGather | null = null;
-  private gatherKey = "";
   private lastFence: Promise<void> = Promise.resolve();
   private stopped = false;
   private committedLighting = "";
@@ -63,14 +81,18 @@ export class ScgiRenderer {
 
   constructor(
     private readonly graphics: GraphicsContext,
-    readonly deviceEpoch: number,
+    readonly deviceEpoch: number
   ) {
     this.runtime = new ScgiRuntime(graphics.device, deviceEpoch, graphics.resource_accounting);
   }
 
   /** Compound macro write domain: private work stays with its actual owner. */
-  get graphWork() {
-    return { estimator: this.estimator, invalidation: this.invalidation, gather: this.gather };
+  graphWork(frame: ScgiRendererFrame) {
+    return {
+      estimator: this.estimator,
+      invalidation: this.invalidation,
+      gather: this.screen(frame.view).gather
+    };
   }
 
   get cost() {
@@ -84,15 +106,18 @@ export class ScgiRenderer {
       queryArenas: this.scenes.current?.arenas.length ?? 0,
       estimator,
       invalidationBytes: invalidation,
-      gather: this.gather?.cost,
+      gather: [...this.screens.values()].map((screen) => screen.gather?.cost),
       currentOwnedBytes:
         runtime.totalBytes +
         query +
         (estimator?.privateBytes ?? 0) +
         invalidation +
-        (this.gather?.cost.ownedBytes ?? 0) +
-        (this.gather?.cost.queryPrivateBytes ?? 0),
-      note: "Excludes borrowed geometry/textures, retired query/estimator generations, directory and driver allocations",
+        [...this.screens.values()].reduce((sum, screen) => sum + (screen.gather?.cost.ownedBytes ?? 0), 0) +
+        [...this.screens.values()].reduce(
+          (sum, screen) => sum + (screen.gather?.cost.queryPrivateBytes ?? 0),
+          0
+        ),
+      note: "Excludes borrowed geometry/textures, retired query/estimator generations, directory and driver allocations"
     };
   }
 
@@ -116,6 +141,9 @@ export class ScgiRenderer {
       throw new Error("SCGI renderer has retired");
     }
     const { command, settings, world, view, width, height } = input;
+    const screen = this.screen(view);
+    this.runtime.selectView(view);
+    const master = this.frames.get(command);
     const reset = this.sourceSceneEpoch !== input.sceneEpoch || this.voxelSize !== settings.voxelSize;
     const sceneEpoch = this.sceneEpoch + Number(reset);
     command.observeSubmission({
@@ -125,7 +153,7 @@ export class ScgiRenderer {
         this.voxelSize = settings.voxelSize;
       },
       aborted: () => {},
-      failed: () => {},
+      failed: () => {}
     });
     const assertPreparing = (): void => {
       if (this.stopped || command.closed) {
@@ -143,16 +171,16 @@ export class ScgiRenderer {
       },
       failed: () => {
         this.runtime.poison(new Error("SCGI submission failed"), this.deviceEpoch);
-      },
+      }
     });
-    const worldChanged = this.scenes.current?.runtime !== world;
-    if (worldChanged) {
+    const worldChanged = this.scenes.frameReadable(command)?.runtime !== world;
+    if (worldChanged && !master) {
       this.retireEstimator();
     }
     const camera = [
       view.camera.camera.worldMatrix[12]!,
       view.camera.camera.worldMatrix[13]!,
-      view.camera.camera.worldMatrix[14]!,
+      view.camera.camera.worldMatrix[14]!
     ] as const;
     const configuration = JSON.stringify([
       width,
@@ -164,9 +192,9 @@ export class ScgiRenderer {
       settings.requests,
       settings.bounceRequests,
       settings.batchRays,
-      world.virtualGeometry !== null,
+      world.virtualGeometry !== null
     ]);
-    if (this.configuration !== configuration) {
+    if (screen.configuration !== configuration) {
       const plan = await this.runtime.configure(
         { enabled: true, hasGeometry: true, hasLitMaterials: true },
         {
@@ -178,18 +206,44 @@ export class ScgiRenderer {
           updates: settings.updates,
           requests: settings.requests,
           bounceRequests: settings.bounceRequests,
-          rayBatch: settings.batchRays,
-        },
+          rayBatch: settings.batchRays
+        }
       );
       assertPreparing();
-      [this.cache, this.anchors, this.filter] = await Promise.all([
-        ScgiCache.create(command.device, plan!),
-        ScgiAnchors.create(command.device, plan!, world.virtualGeometry !== null),
-        ScgiFilter.create(command.device, plan!),
-      ]);
+      const donor = [...this.screens.values()].find(
+        (other) =>
+          other !== screen &&
+          other.configuration === configuration &&
+          other.cache &&
+          other.anchors &&
+          other.filter
+      );
+      if (donor) {
+        screen.cache = donor.cache!.forPlan(plan!);
+        screen.anchors = donor.anchors!.forPlan(plan!);
+        screen.filter = donor.filter!.forPlan(plan!);
+      } else {
+        [screen.cache, screen.anchors, screen.filter] = await Promise.all([
+          ScgiCache.create(command.device, plan!),
+          ScgiAnchors.create(command.device, plan!, world.virtualGeometry !== null),
+          ScgiFilter.create(command.device, plan!)
+        ]);
+      }
       assertPreparing();
-      this.configuration = configuration;
-      this.retireEstimator();
+      screen.configuration = configuration;
+      if (!master) {
+        this.retireEstimator();
+      }
+    }
+    if (master) {
+      const transaction = this.runtime.prepare(command, {
+        scene: master.transaction.publication.sceneEpoch,
+        view: input.viewEpoch
+      });
+      if (!transaction) {
+        throw new Error("SCGI observation has no private field allocation");
+      }
+      return this.frame(input, transaction, master.query, camera);
     }
     let query = worldChanged ? null : this.scenes.current;
     const delayed = query?.delayedCuts;
@@ -217,8 +271,8 @@ export class ScgiRenderer {
         ? cut
         : geometryQueryCut(
             cut.descriptor,
-            cut.assets.map(() => ({ active: false, domain: null, maximumError: 0 })),
-          ),
+            cut.assets.map(() => ({ active: false, domain: null, maximumError: 0 }))
+          )
     );
     if (query !== null) {
       // Revision mismatch is a normal new snapshot, not an exception hidden by
@@ -245,7 +299,7 @@ export class ScgiRenderer {
           maximumBytes: settings.queryMaximumBytes,
           queryCuts: cuts,
           workingSet: { voxelSize: settings.voxelSize, receiver: camera },
-          subgroup: command.device.features.has("subgroups"),
+          subgroup: command.device.features.has("subgroups")
         },
         world,
         this.graphics.gpu_scene,
@@ -253,7 +307,7 @@ export class ScgiRenderer {
         this.graphics.resource_accounting,
         command,
         undefined,
-        this.scenes.current ?? undefined,
+        this.scenes.current ?? undefined
       );
       if (this.stopped || command.closed) {
         candidate.destroy();
@@ -291,7 +345,7 @@ export class ScgiRenderer {
       settings.maximumLights,
       settings.multiBounce,
       input.authoredEnvironment,
-      input.physical !== null,
+      input.physical !== null
     ]);
     const environment = input.authoredEnvironment
       ? ("authored-preserve-asset" as const)
@@ -312,13 +366,13 @@ export class ScgiRenderer {
       environmentScale: 1,
       environmentEpoch: Math.max(
         1,
-        input.physical?.queryGeneration ?? input.lights.authoredIbl.publicationRevision,
+        input.physical?.queryGeneration ?? input.lights.authoredIbl.publicationRevision
       ),
       lightingEpoch: Math.max(1, input.lights.publicationRevision),
       multiBounce: settings.multiBounce,
       powerSampling: true,
       normalCosine: 0.9,
-      planeDistanceScale: 0.02,
+      planeDistanceScale: 0.02
     };
     if (
       this.estimator === null ||
@@ -341,9 +395,9 @@ export class ScgiRenderer {
           connectionSamples: settings.connectionSamples,
           lightSamples: settings.lightSamples,
           maximumLights: settings.maximumLights,
-          batchRays: settings.batchRays,
+          batchRays: settings.batchRays
         },
-        estimatorInput,
+        estimatorInput
       );
       if (this.stopped || command.closed) {
         this.estimator.destroy();
@@ -357,7 +411,9 @@ export class ScgiRenderer {
       throw new Error("SCGI runtime did not provide a transaction for the existing estimator");
     }
     try {
-      return await this.frame(input, transaction, query, camera);
+      const frame = await this.frame(input, transaction, query, camera);
+      this.frames.set(command, frame);
+      return frame;
     } catch (error) {
       if (transaction.state === "prepared") {
         transaction.aborted(error);
@@ -375,8 +431,9 @@ export class ScgiRenderer {
     },
     transaction: ScgiFrameTransaction,
     query: ScgiQueryScene,
-    camera: readonly [number, number, number],
+    camera: readonly [number, number, number]
   ): Promise<ScgiRendererFrame> {
+    const screen = this.screen(input.view);
     const estimatorInput = this.estimator!.input;
     const lighting = JSON.stringify([
       this.estimatorKey,
@@ -386,50 +443,50 @@ export class ScgiRenderer {
       estimatorInput.physical?.queryGeneration ?? 0,
       query.sourceInstances.contentRevision,
       query.materials.source.revision,
-      this.queryRevisions.get(query),
+      this.queryRevisions.get(query)
     ]);
     const lightingChanged = lighting !== this.committedLighting;
     const gatherKey = JSON.stringify([
       input.settings.gatherTile,
       input.settings.gatherDirections,
       input.settings.gatherBatchRays,
-      input.settings.gatherDistance,
+      input.settings.gatherDistance
     ]);
-    if (!input.settings.gather || this.gatherKey !== gatherKey) {
-      this.gather?.retire();
-      this.gather = null;
-      this.gatherKey = "";
+    if (!input.settings.gather || screen.gatherKey !== gatherKey) {
+      screen.gather?.retire();
+      screen.gather = null;
+      screen.gatherKey = "";
     }
-    if (input.settings.gather && this.gather === null) {
+    if (input.settings.gather && screen.gather === null) {
       const candidate = await ScgiGather.create(
         input.command.device,
         transaction.workset.plan,
         this.estimator!,
         input.settings,
         query.runtime.virtualGeometry !== null,
-        this.graphics.resource_accounting,
+        this.graphics.resource_accounting
       );
       if (this.stopped || input.command.closed) {
         candidate.retire();
         throw new Error("SCGI gather preparation cancelled");
       }
-      this.gather = candidate;
-      this.gatherKey = gatherKey;
+      screen.gather = candidate;
+      screen.gatherKey = gatherKey;
     }
     const gather =
-      this.gather?.prepare(
+      screen.gather?.prepare(
         transaction,
         input.view,
         input.settings,
         camera,
-        input.previousValid && !lightingChanged && transaction.publication.previousWorldField !== null,
+        input.previousValid && !lightingChanged && transaction.publication.previousWorldField !== null
       ) ?? null;
     input.command.observeSubmission({
       submitted: () => {
         this.committedLighting = lighting;
       },
       aborted: () => {},
-      failed: () => {},
+      failed: () => {}
     });
     return {
       owner: this,
@@ -442,23 +499,26 @@ export class ScgiRenderer {
       previousValid: input.previousValid,
       lightingChanged,
       queryRevision: this.queryRevisions.get(query)!,
-      gather,
+      gather
     };
   }
 
   encode(frame: ScgiRendererFrame, job: PackedVisibilityJob, visibility: GPUTextureView): void {
     const { transaction, query, view, settings } = frame;
-    query.encodeWorkingSet(transaction.command);
+    const screen = this.screen(view);
+    if (transaction.worldWriter) {
+      query.encodeWorkingSet(transaction.command);
+    }
     this.runtime.encode(transaction);
     const geometry = nativeWinnerGeometry(
       job.assets,
       job.prepared.workSet.frameVertices,
       job.prepared.workSet.meshletWorkCandidate!.queue,
       job.prepared.workSet.frameInstances.records,
-      job.runtime,
+      job.runtime
     );
     const previous = view.gpu_previous_camera_state;
-    this.anchors.encodeSceneAnchors(
+    screen.anchors!.encodeSceneAnchors(
       transaction,
       {
         scene: this.graphics.gpu_scene,
@@ -471,7 +531,7 @@ export class ScgiRenderer {
         visibility,
         source: geometry.source,
         sourcePayload: geometry.sourcePayload,
-        product: job.runtime.virtualGeometry ?? undefined,
+        product: job.runtime.virtualGeometry ?? undefined
       },
       {
         currentView: view.camera.camera.viewMatrix,
@@ -480,42 +540,47 @@ export class ScgiRenderer {
         previousProjection: previous.projectionMatrix,
         previousInverseViewProjection: previous.view_projection_matrix_inverse,
         camera: frame.camera,
-        previousValid: frame.previousValid,
-      },
+        previousValid: frame.previousValid
+      }
     );
     const serial = transaction.publication.generation;
-    const dirty = this.invalidation!.encode(
-      transaction,
-      query.sourceInstances,
-      Math.max(1, query.materials.source.revision),
-      settings.voxelSize,
-    );
-    this.cache.encode(transaction, {
-      frame: serial,
-      originEpoch: 1,
-      camera: frame.camera,
-      voxelSize: settings.voxelSize,
-      bounceEnabled: settings.multiBounce,
-      evictionAge: 120,
-      moveBudget: 64,
-      normalCosine: 0.9,
-      planeDistanceScale: 0.02,
-      updateAge: 8,
-      varianceThreshold: 0.1,
-      gpuDirty: dirty,
-    });
-    this.anchors.encodeSeeds(transaction, {
-      distance: settings.voxelSize * 0.02,
-      normalCosine: 0.9,
-      tangentDistance: settings.voxelSize,
-    });
-    frame.estimator.encode(transaction, {
-      view: view.camera.camera.viewMatrix,
-      camera: frame.camera,
-      coneWidth: 0,
-      coneSpread: 2 / (transaction.publication.extent[1] * Math.abs(view.camera.projectionMatrix[5]!)),
-    });
-    this.filter.encode(transaction, surfaceCacheGiFilter(settings, serial, frame.queryRevision));
+    if (transaction.worldWriter) {
+      const dirty = this.invalidation!.encode(
+        transaction,
+        query.sourceInstances,
+        Math.max(1, query.materials.source.revision),
+        settings.voxelSize
+      );
+      screen.cache!.encode(transaction, {
+        frame: serial,
+        originEpoch: 1,
+        camera: frame.camera,
+        voxelSize: settings.voxelSize,
+        bounceEnabled: settings.multiBounce,
+        evictionAge: 120,
+        moveBudget: 64,
+        normalCosine: 0.9,
+        planeDistanceScale: 0.02,
+        updateAge: 8,
+        varianceThreshold: 0.1,
+        gpuDirty: dirty
+      });
+      screen.anchors!.encodeSeeds(transaction, {
+        distance: settings.voxelSize * 0.02,
+        normalCosine: 0.9,
+        tangentDistance: settings.voxelSize
+      });
+      frame.estimator.encode(transaction, {
+        view: view.camera.camera.viewMatrix,
+        camera: frame.camera,
+        coneWidth: 0,
+        coneSpread: 2 / (transaction.publication.extent[1] * Math.abs(view.camera.projectionMatrix[5]!))
+      });
+    } else {
+      transaction.publication.cacheComplete = true;
+      transaction.publication.estimateComplete = true;
+    }
+    screen.filter!.encode(transaction, surfaceCacheGiFilter(settings, serial, frame.queryRevision));
     transaction.command.diagnostics?.hostFact("gi.queryRevision", frame.queryRevision);
     transaction.command.diagnostics?.hostFact("gi.historyInputValid", Number(frame.previousValid));
     if (frame.gather !== null) {
@@ -532,9 +597,11 @@ export class ScgiRenderer {
   }
 
   private retireEstimator(): void {
-    this.gather?.retire();
-    this.gather = null;
-    this.gatherKey = "";
+    for (const screen of this.screens.values()) {
+      screen.gather?.retire();
+      screen.gather = null;
+      screen.gatherKey = "";
+    }
     const previous = this.estimator;
     this.estimator = null;
     this.estimatorKey = "";

@@ -411,8 +411,8 @@ export async function createScgiLab(context, width = 160, height = 120, quality 
   renderer.device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
   let nativeFrame;
   const observeNative = () => {
-    const prepare = renderer._surface.prepareFrameNow.bind(renderer._surface);
-    renderer._surface.prepareFrameNow = (frame, ...rest) => {
+    const prepare = renderer._defaultViewState.surface.prepareFrameNow.bind(renderer._defaultViewState.surface);
+    renderer._defaultViewState.surface.prepareFrameNow = (frame, ...rest) => {
       nativeFrame = frame;
       return prepare(frame, ...rest);
     };
@@ -425,7 +425,7 @@ export async function createScgiLab(context, width = 160, height = 120, quality 
     const deadline = performance.now() + 90000;
     while (renderer.frame_count === initial) {
       assert.ok(performance.now() < deadline, "SCGI lab frame must make progress");
-      renderer.render(camera, scene);
+      renderer.render(scene, camera);
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     await renderer.device.queue.onSubmittedWorkDone();
@@ -519,7 +519,7 @@ async function checkWindows(lab) {
       [original.plan.lookupOffset, lighting.plan.lookupOffset, original.plan.lookupBytes]
     ])
       command.copyBufferToBuffer(original.buffer, sourceOffset, lighting.buffer, targetOffset, bytes);
-    renderer._surface.prepareFrameNow({
+    renderer._defaultViewState.surface.prepareFrameNow({
       ...frame,
       lightingEntries: frame.lightingEntries.map((entry) =>
         entry.binding === 2
@@ -530,7 +530,7 @@ async function checkWindows(lab) {
       ),
       scgi: { ...frame.scgi, lighting, command }
     });
-    renderer._surface.encode(command.gpu_encoder);
+    renderer._defaultViewState.surface.encode(command.gpu_encoder);
     const read = device.createBuffer({
       size: pitch * frame.height,
       usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
@@ -540,7 +540,7 @@ async function checkWindows(lab) {
       frame.height
     ]);
     command.finish();
-    renderer._surface.commit(command.gpuDone);
+    renderer._defaultViewState.surface.commit(command.gpuDone);
     await command.gpuDone;
     await read.mapAsync(GPUMapMode.READ);
     const bytes = new Uint8Array(read.getMappedRange()).slice();
@@ -1093,7 +1093,7 @@ export async function runScgiGatherGpuOracle() {
   while (!aborted) {
     assert.ok(performance.now() < deadline);
     try {
-      renderer.render(lab.camera, lab.scene);
+      renderer.render(lab.scene, lab.camera);
     } catch (error) {
       assert.ok(/SCGI9 intentional/.test(error.message), error.message);
       aborted = true;
@@ -1139,7 +1139,7 @@ export async function runScgiGatherGpuOracle() {
   );
   await lab.tick();
   return {
-    cost: lab.renderer._scgi.cost,
+    cost: lab.renderer.worldStates.get(lab.scene).scgi.cost,
     frames: lab.renderer.frame_count,
     data,
     math,

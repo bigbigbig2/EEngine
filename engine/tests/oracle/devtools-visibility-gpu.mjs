@@ -290,7 +290,7 @@ async function rendererCase(product) {
       const before = renderer.frame_count,
         deadline = performance.now() + 30000;
       while (performance.now() < deadline) {
-        renderer.render(camera, world);
+        renderer.render(world, camera);
         await renderer.device.queue.onSubmittedWorkDone();
         await delay();
         if (renderer.frame_count > before) return;
@@ -499,7 +499,7 @@ async function rendererCase(product) {
       renderer.onFrameFinished.addOne(() => device.destroy());
       const deadline = performance.now() + 30000;
       while (!renderer.deviceLost && performance.now() < deadline) {
-        renderer.render(camera, scene);
+        renderer.render(scene, camera);
         await delay();
       }
       await device.lost;

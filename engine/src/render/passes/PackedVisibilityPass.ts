@@ -243,9 +243,12 @@ export class PackedVisibilityPass {
   private readonly instanceTransforms: FrameInstanceTransforms;
   private readonly vertexTransforms: FrameGeometryVertices;
   private readonly geometryArena: FrameGeometryArena;
-  private readonly hierarchyPrepared = new Map<GpuRenderWorldRuntime, VisibilityWorkSet>();
+  private destroyed = false;
+  private readonly retiredWork = new Set<VisibilityWorkSet>();
+  private readonly retiredLate = new Map<PreparedTemporalOcclusion, TemporalOcclusionWork>();
+  private readonly hierarchyPrepared = new Map<GPUBuffer, VisibilityWorkSet>();
   private currentHzbLateRecheck: TemporalOcclusionWork | null = null;
-  private readonly currentHzbPrepared = new Map<GpuRenderWorldRuntime, PreparedTemporalOcclusion>();
+  private readonly currentHzbPrepared = new Map<GPUBuffer, PreparedTemporalOcclusion>();
   private readonly debugBindings = new Map<GpuRenderWorldRuntime, PackedVisibilityDebugBindings>();
 
   constructor(
@@ -409,31 +412,63 @@ export class PackedVisibilityPass {
 
   /** Retires all prepared hierarchy bindings for a Packed Scene in queue order. */
   release(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
-    const late = this.currentHzbPrepared.get(runtime);
-    if (late !== undefined) {
-      this.currentHzbPrepared.delete(runtime);
-      const owner = this.currentHzbLateRecheck;
-      command.destroyAfterGpuDone({
-        destroy: () => {
-          owner?.release(late);
+    const matches = [...this.hierarchyPrepared].filter(([, work]) => work.key.runtime === runtime);
+    command.observeSubmission({
+      submitted: (fence) => {
+        for (const [camera, work] of matches) {
+          if (this.hierarchyPrepared.get(camera) === work) {
+            this.releaseView(camera, fence);
+          }
         }
-      });
+        this.debugBindings.delete(runtime);
+      },
+      aborted: () => {},
+      failed: () => {}
+    });
+  }
+
+  releaseView(camera: GPUBuffer, fence: Promise<void>): void {
+    const work = this.hierarchyPrepared.get(camera);
+    const late = this.currentHzbPrepared.get(camera);
+    this.hierarchyPrepared.delete(camera);
+    this.currentHzbPrepared.delete(camera);
+    if (work) {
+      this.retiredWork.add(work);
     }
-    const workSet = this.hierarchyPrepared.get(runtime);
-    this.debugBindings.delete(runtime);
-    if (workSet === undefined) return;
-    this.hierarchyPrepared.delete(runtime);
-    this.retirePrepared(workSet, command);
+    if (late && this.currentHzbLateRecheck) {
+      this.retiredLate.set(late, this.currentHzbLateRecheck);
+    }
+    void fence.then(
+      () => {
+        if (this.destroyed) {
+          return;
+        }
+        if (late) {
+          this.retiredLate.get(late)?.release(late);
+          this.retiredLate.delete(late);
+        }
+        if (work && this.retiredWork.delete(work)) {
+          this.destroyPrepared(work);
+        }
+      },
+      () => {}
+    );
   }
 
   destroy(): void {
-    this.debugBindings.clear();
-    for (const work of this.hierarchyPrepared.values()) {
-      if (work.meshletWorkCandidate) this.meshletBucketRaster.release(work.meshletWorkCandidate.queue);
-      this.instanceTransforms.release(work.frameInstances);
-      this.vertexTransforms.release(work.frameVertices);
-      this.geometryArena.release(work.frameGeometry);
+    if (this.destroyed) {
+      return;
     }
+    this.destroyed = true;
+    this.debugBindings.clear();
+    for (const work of new Set([...this.hierarchyPrepared.values(), ...this.retiredWork])) {
+      this.destroyPrepared(work);
+    }
+    this.retiredWork.clear();
+    for (const [late, owner] of this.retiredLate) {
+      owner.release(late);
+    }
+    this.retiredLate.clear();
     this.hierarchyPrepared.clear();
     for (const late of this.currentHzbPrepared.values()) {
       this.currentHzbLateRecheck?.release(late);
@@ -621,7 +656,7 @@ export class PackedVisibilityPass {
       countersEnabled: job.countersEnabled,
       sseThreshold: job.sseThreshold
     });
-    const existing = this.hierarchyPrepared.get(job.runtime);
+    const existing = this.hierarchyPrepared.get(camera);
     if (existing !== undefined && sameVisibilityWorkSetKey(existing.key, key)) {
       this.instanceTransforms.rebind(existing.frameInstances, camera);
       this.hierarchyGenerator.rebind(existing.hierarchy, {
@@ -761,7 +796,7 @@ export class PackedVisibilityPass {
       this.hierarchyGenerator.release(prepared);
       throw error;
     }
-    this.hierarchyPrepared.set(job.runtime, next);
+    this.hierarchyPrepared.set(camera, next);
     if (existing !== undefined) this.retirePrepared(existing, command);
     return Object.freeze({
       workSet: next,
@@ -786,9 +821,9 @@ export class PackedVisibilityPass {
       work.productBindings === undefined ||
       work.productBanks === undefined
     ) {
-      const previous = this.currentHzbPrepared.get(job.runtime);
+      const previous = this.currentHzbPrepared.get(camera);
       if (previous !== undefined) {
-        this.currentHzbPrepared.delete(job.runtime);
+        this.currentHzbPrepared.delete(camera);
         const owner = this.currentHzbLateRecheck;
         command.destroyAfterGpuDone({
           destroy: () => {
@@ -807,7 +842,7 @@ export class PackedVisibilityPass {
       virtualGeometry: work.productBindings,
       productBanks: work.productBanks as readonly [GPUBuffer, GPUBuffer, GPUBuffer, GPUBuffer]
     };
-    const previous = this.currentHzbPrepared.get(job.runtime);
+    const previous = this.currentHzbPrepared.get(camera);
     if (previous !== undefined && this.currentHzbLateRecheck.matches(previous, input)) return previous;
     const prepared = this.currentHzbLateRecheck.prepare(input);
     try {
@@ -816,7 +851,7 @@ export class PackedVisibilityPass {
       this.currentHzbLateRecheck.release(prepared);
       throw error;
     }
-    this.currentHzbPrepared.set(job.runtime, prepared);
+    this.currentHzbPrepared.set(camera, prepared);
     if (previous !== undefined) {
       const owner = this.currentHzbLateRecheck;
       command.destroyAfterGpuDone({
@@ -828,23 +863,22 @@ export class PackedVisibilityPass {
     return prepared;
   }
 
-  private retirePrepared(workSet: VisibilityWorkSet, command: GPUCommandContext): void {
-    command.destroyAfterGpuDone({
-      destroy: () => {
-        this.instanceTransforms.release(workSet.frameInstances);
-        this.vertexTransforms.release(workSet.frameVertices);
-        this.geometryArena.release(workSet.frameGeometry);
-        if (workSet.meshletWorkCandidate !== null) {
-          this.meshletBucketRaster.release(workSet.meshletWorkCandidate.queue);
-          if (workSet.meshletWorkCandidate.productMode) {
-            this.virtualMeshletCandidate.release(workSet.meshletWorkCandidate);
-          } else {
-            this.meshletCandidate.release(workSet.meshletWorkCandidate);
-          }
-        }
-        this.hierarchyGenerator.release(workSet.hierarchy);
+  private destroyPrepared(workSet: VisibilityWorkSet): void {
+    this.instanceTransforms.release(workSet.frameInstances);
+    this.vertexTransforms.release(workSet.frameVertices);
+    this.geometryArena.release(workSet.frameGeometry);
+    if (workSet.meshletWorkCandidate !== null) {
+      this.meshletBucketRaster.release(workSet.meshletWorkCandidate.queue);
+      if (workSet.meshletWorkCandidate.productMode) {
+        this.virtualMeshletCandidate.release(workSet.meshletWorkCandidate);
+      } else {
+        this.meshletCandidate.release(workSet.meshletWorkCandidate);
       }
-    });
+    }
+    this.hierarchyGenerator.release(workSet.hierarchy);
+  }
+  private retirePrepared(workSet: VisibilityWorkSet, command: GPUCommandContext): void {
+    command.destroyAfterGpuDone({ destroy: () => this.destroyPrepared(workSet) });
   }
 
   private requireDebugBindings(runtime: GpuRenderWorldRuntime): PackedVisibilityDebugBindings {

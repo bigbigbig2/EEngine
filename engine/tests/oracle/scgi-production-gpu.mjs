@@ -193,8 +193,8 @@ export async function runScgiProductionGpuOracle(options = {}) {
   let injectNotification = false;
   let records;
   let localOverflowRead;
-  const prepareNative = renderer._surface.prepareFrameNow.bind(renderer._surface);
-  renderer._surface.prepareFrameNow = (input, ...rest) => {
+  const prepareNative = renderer._defaultViewState.surface.prepareFrameNow.bind(renderer._defaultViewState.surface);
+  renderer._defaultViewState.surface.prepareFrameNow = (input, ...rest) => {
     nativeFrame = input;
     if (input.scgi) {
       giFrame = input.scgi;
@@ -243,8 +243,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           }
         });
   let fixtureRequests = false;
-  const encodeNative = renderer._surface.encode.bind(renderer._surface);
-  renderer._surface.encode = (encoder) => {
+  const encodeNative = renderer._defaultViewState.surface.encode.bind(renderer._defaultViewState.surface);
+  renderer._defaultViewState.surface.encode = (encoder) => {
     if (capture && allSources !== null && !fixtureRequests) {
       fixtureRequests = true;
       const gather = giFrame.gather;
@@ -305,7 +305,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         giFrame.publication.candidateWorld.buffer,
         giFrame.publication.privateScratch.buffer,
         ...giFrame.publication.anchors.map((anchor) => anchor.buffer),
-        renderer._scgi.scenes.frameReadable(giFrame.command).coverageStatus
+        renderer.worldStates.get(scene)?.scgi.scenes.frameReadable(giFrame.command).coverageStatus
       ].map((source) => {
         const buffer = device.createBuffer({
           size: source.size,
@@ -334,7 +334,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         height,
         plan: giFrame.lighting.plan,
         diagnostics,
-        allocation: renderer._scgi.estimator.plan
+        allocation: renderer.worldStates.get(scene)?.scgi.estimator.plan
       };
     }
   };
@@ -345,7 +345,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       const deadline = performance.now() + 60_000;
       while (renderer.frame_count === initial) {
         assert.ok(performance.now() < deadline, "SCGI production frame must make progress");
-        renderer.render(camera, scene);
+        renderer.render(scene, camera);
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
       await device.queue.onSubmittedWorkDone();
@@ -607,13 +607,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           command.writeBuffer(exposureBuffer, 0, exposure.buffer, 0, 4);
         }
         capture = true;
-        renderer._surface.prepareFrameNow({
+        renderer._defaultViewState.surface.prepareFrameNow({
           ...sourceFrame,
           preExposure: sampleCase.exposure === undefined ? sourceFrame.preExposure : exposureBuffer,
           lightingEntries: entries,
           scgi: { ...sourceGi, lighting, command }
         });
-        renderer._surface.encode(command.gpu_encoder);
+        renderer._defaultViewState.surface.encode(command.gpu_encoder);
         let shadowRead = null;
         if (options.gather === true) {
           const gather = sourceGi.gather;
@@ -626,7 +626,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           command.copyBufferToBuffer(gather.owner.work, 0, shadowRead, 0, 64);
         }
         command.finish();
-        renderer._surface.commit(command.gpuDone);
+        renderer._defaultViewState.surface.commit(command.gpuDone);
         await command.gpuDone;
         const result = await read();
         if (shadowRead !== null) {
@@ -692,12 +692,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const graph = renderer.mainFrameGraphEvidence();
     assert.ok(graph.program.products.includes("indirect-diffuse"));
     assert.ok(graph.program.stages.indexOf("surface-cache-gi") < graph.program.stages.indexOf("surface"));
-    const generation = renderer._scgi.runtime.activeGeneration;
+    const generation = renderer.worldStates.get(scene)?.scgi.runtime.activeGeneration;
     assert.equal(generation, 9);
     camera.position.x = 0.1;
     camera.update();
     await tick();
-    assert.equal(renderer._scgi.runtime.activeGeneration, generation + 1);
+    assert.equal(renderer.worldStates.get(scene)?.scgi.runtime.activeGeneration, generation + 1);
     // Abort after all producers and Native encoded: active roles stay put and
     // retry must not use the destroyed candidate estimator/query closure.
     injectedAbort = true;
@@ -707,7 +707,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     while (!aborted) {
       assert.ok(performance.now() < abortDeadline);
       try {
-        renderer.render(camera, scene);
+        renderer.render(scene, camera);
       } catch (error) {
         assert.ok(/intentional pre-submit abort/.test(error.message), error.message);
         aborted = true;
@@ -715,31 +715,31 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     assert.equal(renderer.frame_count, beforeAbort);
-    assert.equal(renderer._scgi.runtime.activeGeneration, generation + 1);
+    assert.equal(renderer.worldStates.get(scene)?.scgi.runtime.activeGeneration, generation + 1);
     await tick();
-    const estimatorBeforeLight = renderer._scgi.estimator;
+    const estimatorBeforeLight = renderer.worldStates.get(scene)?.scgi.estimator;
     light.intensity = 7;
     await tick();
     assert.equal(
-      renderer._scgi.estimator,
+      renderer.worldStates.get(scene)?.scgi.estimator,
       estimatorBeforeLight,
       "numeric light edits reuse pipelines/query batches"
     );
-    const originalQuery = renderer._scgi.scenes.current;
+    const originalQuery = renderer.worldStates.get(scene)?.scgi.scenes.current;
     meshes[0].localTransform.position.x += 0.05;
     meshes[0].updateMatrices();
     enclosure.emissive_factor.set(10000, 3000, 1000);
     await tick();
     assert.ok(
-      renderer._scgi.scenes.current !== originalQuery,
+      renderer.worldStates.get(scene)?.scgi.scenes.current !== originalQuery,
       "rigid/material edits replace current query truth"
     );
-    assert.equal(renderer._scgi.runtime.poisoned, false);
+    assert.equal(renderer.worldStates.get(scene)?.scgi.runtime.poisoned, false);
     renderer.setAmbientOcclusionSettings({ enabled: true });
     renderer.setScreenSpaceReflectionsSettings({ enabled: true });
     await tick();
     assert.ok(renderer.mainFrameGraphEvidence().program.stages.includes("sssr"));
-    const inventory = renderer._scgi.estimator.input.scene.materials.source.materials
+    const inventory = renderer.worldStates.get(scene)?.scgi.estimator.input.scene.materials.source.materials
       .filter(
         (material) =>
           material.binding.layoutEntries.filter((entry) => entry.texture !== undefined).length === 10
@@ -765,13 +765,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.equal(sampledBindings, 16);
     renderer.setResolutionScale(0.73);
     await tick();
-    assert.equal(renderer._temporalPolicy, "upscale");
+    assert.equal(renderer._defaultViewState.temporalPolicy, "upscale");
     renderer.setResolutionScale(1);
     renderer.fsr3_enabled = false;
     await tick();
-    assert.equal(renderer._temporalPolicy, "bypass");
+    assert.equal(renderer._defaultViewState.temporalPolicy, "bypass");
     if (options.gather === true) {
-      const gatherCost = renderer._scgi.cost.gather;
+      const gatherCost = renderer.worldStates.get(scene)?.scgi.cost.gather;
       // Exercise the Final-Pixel Unlit binding profile without a GI/light
       // directory. Mixed lit/Unlit above cannot cover its disabled ranges.
       capture = false;
@@ -786,7 +786,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
       await renderer.prepare(scene);
       await tick();
-      assert.equal(renderer._scgi, null);
+      assert.ok([...renderer.worldStates.values()].every((world) => world.scgi === null));
       assert.deepEqual(errors, []);
       return {
         scope: "existing authored materials/window/Native/FSR3 slice before independent 4K and fault matrix",
@@ -808,11 +808,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     camera.update();
     await tick();
     assert.ok(
-      renderer._scgi.estimator.plan.screen.length > 1,
+      renderer.worldStates.get(scene)?.scgi.estimator.plan.screen.length > 1,
       JSON.stringify({
         extent: renderer.resolutionEvidence(),
-        plan: renderer._scgi.estimator.plan.profile,
-        segments: renderer._scgi.estimator.plan.screen.length,
+        plan: renderer.worldStates.get(scene)?.scgi.estimator.plan.profile,
+        segments: renderer.worldStates.get(scene)?.scgi.estimator.plan.screen.length,
         native: [nativeFrame.width, nativeFrame.height]
       })
     );
@@ -831,13 +831,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     camera.update();
     renderer.setSurfaceCacheGiSettings({ enabled: false });
     await tick();
-    assert.equal(renderer._scgi, null);
+    assert.equal(renderer.worldStates.get(scene)?.scgi, null);
     renderer.setSurfaceCacheGiSettings({ enabled: true });
     await tick();
     // Same existing local-light producer, forced finite index admission. Its
     // complete DIRECT overflow mode must survive the GI directory consumer.
-    const prepareLights = renderer._localLightWork.prepare.bind(renderer._localLightWork);
-    renderer._localLightWork.prepare = (request) => {
+    const prepareLights = renderer._defaultViewState.localLights.prepare.bind(renderer._defaultViewState.localLights);
+    renderer._defaultViewState.localLights.prepare = (request) => {
       const frame = prepareLights({ ...request, indexCapacity: 1, taskBudget: 1 });
       localOverflowRead = {
         source: frame.data,
@@ -852,7 +852,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       scene.add(extra);
     }
     await tick();
-    renderer._localLightWork.prepare = prepareLights;
+    renderer._defaultViewState.localLights.prepare = prepareLights;
     await localOverflowRead.buffer.mapAsync(GPUMapMode.READ);
     const overflowHeader = Array.from(new Uint32Array(localOverflowRead.buffer.getMappedRange()));
     assert.equal(overflowHeader[1], 1, "local overflow selects complete DIRECT mode");
@@ -863,14 +863,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const overflowSource = renderer.mainFrameGraphEvidence();
     assert.ok(overflowSource.program.stages.includes("local-light-work"));
     const beforeNotification = renderer.frame_count;
-    const notifiedOwner = renderer._scgi;
+    const notifiedOwner = renderer.worldStates.get(scene)?.scgi;
     injectNotification = true;
     let notification = false;
     const notificationDeadline = performance.now() + 60_000;
     while (!notification) {
       assert.ok(performance.now() < notificationDeadline);
       try {
-        renderer.render(camera, scene);
+        renderer.render(scene, camera);
       } catch (error) {
         assert.ok(/intentional submitted notification/.test(error.message), error.message);
         notification = true;
@@ -881,7 +881,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.equal(notifiedOwner.runtime.poisoned, true);
     await device.queue.onSubmittedWorkDone();
     assert.ok(
-      renderer._finalPixelLighting.allocatedBytes > 0,
+      renderer._defaultViewState.lighting.allocatedBytes > 0,
       "submitted failure retains quarantined directory"
     );
     const desired = renderer.surfaceCacheGiSettings;
@@ -910,7 +910,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     await tick();
     renderer.devtools.setMode("live");
     const submitCountBeforeCancel = renderer.frame_count;
-    renderer.render(camera, scene);
+    renderer.render(scene, camera);
     const cancelledKey = renderer.devtools.frameOverviews(1)[0].key;
     const suspended = renderer.devtools.snapshot(cancelledKey);
     assert.equal(suspended.cpuEndMs, null);
@@ -942,11 +942,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const empty = new Scene();
     const emptyInitial = renderer.frame_count;
     while (renderer.frame_count === emptyInitial) {
-      renderer.render(camera, empty);
+      renderer.render(empty, camera);
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     await device.queue.onSubmittedWorkDone();
-    assert.equal(renderer._scgi, null, "empty scene retires the last GI domain after replacement submit");
+    assert.equal(renderer.worldStates.get(scene)?.scgi.screens.size, 0, "leaving a default View retires its screen domain, not another world cache");
     await tick();
     const alternate = new Scene();
     const alternateMaterial = new StandardMaterial();
@@ -956,10 +956,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     await renderer.prepare(alternate);
     scene = alternate;
     await tick();
-    assert.ok(renderer._scgi !== null);
+    assert.ok(renderer.worldStates.get(scene)?.scgi !== null);
+    const releasedGi = renderer.worldStates.get(alternate).scgi;
     await renderer.releaseScene(alternate);
     assert.equal(renderer.graphics.render_world.runtime(alternate), null);
-    assert.equal(renderer._scgi.cost.queryBytes, 0, "scene release joins query publication leases");
+    assert.equal(releasedGi.cost.queryBytes, 0, "scene release joins query publication leases");
+    assert.equal(renderer.worldStates.has(alternate), false);
     assert.equal(renderer.retiringPublications.size, 0, "all raster/query world retirements are joined");
     assert.deepEqual(errors, []);
     return {

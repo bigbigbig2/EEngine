@@ -378,7 +378,7 @@ async function captureReadback(): Promise<ReadbackEvidence> {
   owner.onFrameFinished.addOne(captureFrame);
   try {
     for (let i = 0; i < 240 && !capture; i++) {
-      owner.render(camera, scene);
+      owner.render(scene, camera);
       await nextFrame();
     }
     if (!capture) throw new Error("No submitted production frame");
@@ -442,7 +442,7 @@ async function runValidation(): Promise<void> {
     if (!renderer || !scene || !camera || !model) throw new Error("observer Product did not load");
     let rendered = false;
     for (let i = 0; i < 240 && !rendered; i++) {
-      rendered = renderer.render(camera, scene, 1 / 60);
+      rendered = renderer.render(scene, camera, 1 / 60);
       if (!rendered) await nextFrame();
     }
     if (!rendered) throw new Error("observer did not produce a renderable bootstrap");
@@ -456,7 +456,7 @@ async function runValidation(): Promise<void> {
     controller.transition("sampling");
     moveCamera(true);
     for (let i = 0; i < 90; i++) {
-      renderer.render(camera, scene, 1 / 60);
+      renderer.render(scene, camera, 1 / 60);
       await nextFrame();
     }
     moveCamera(false);
@@ -510,7 +510,7 @@ if (!runnerMode) {
     try {
       if (renderer && scene && camera) {
         controls?.update();
-        renderer.render(camera, scene);
+        renderer.render(scene, camera);
       }
     } catch (error) {
       setStatus(String(error));
