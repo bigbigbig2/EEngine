@@ -1,5 +1,4 @@
 import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../render/gi/ScgiReceiverSnapshot.js";
-import { SCGI_SAMPLING_WGSL } from "../render/gi/ScgiSampling.js";
 import { SCGI_FILTERING_WGSL } from "../render/gi/ScgiFiltering.js";
 import { SCGI_SPATIAL_WGSL } from "../render/gi/ScgiSpatial.js";
 import { SCGI_ABI_WGSL, SCGI_IRRADIANCE_WGSL } from "../render/gi/ScgiAbi.js";
@@ -13,7 +12,6 @@ export function scgiFilterWgsl(plan: ScgiAllocationPlan): string {
   const s = (name: string) => plan.scratch.ranges[name]!.offset / 4;
   return /* wgsl */ `
 ${SCGI_SPATIAL_WGSL}
-${SCGI_SAMPLING_WGSL}
 ${SCGI_FILTERING_WGSL}
 ${SCGI_ABI_WGSL}
 ${SCGI_RECEIVER_SNAPSHOT_WGSL}
@@ -23,7 +21,7 @@ struct Settings {
   spatial: u32,
   post: u32,
   filter_epoch: u32,
-  taps: u32,
+  reserved_taps: u32,
   reserved_lookup: u32,
   reserved_count: u32,
   maximum_age: u32,
@@ -123,11 +121,6 @@ fn interpolate(a: f32, b: f32, weight: f32) -> f32 {
   // Weighted terms avoid the b-a overflow of mix near the f32 limit.
   return a*(1.0-weight)+b*weight;
 }
-fn tangent(n: vec3f) -> mat2x3f {
-  let a = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(n.z)>0.9);
-  let t = normalize(cross(a, n));
-  return mat2x3f(t, cross(n, t));
-}
 fn patch_support(at: u32) -> SupportIdentity {
   return SupportIdentity(vec4u(world[at+8u], world[at+9u], world[at+10u], world[at+11u]),
     vec4u(world[at+12u], world[at+13u], world[at+14u], world[at+15u]),
@@ -139,83 +132,13 @@ fn supports(at: u32, identity: SupportIdentity) -> bool {
     all(vec4u(world[at+12u], world[at+13u], world[at+14u], world[at+15u]) == identity.geometry) &&
     all(vec3u(world[at+17u], world[at+18u], world[at+19u]) == identity.material);
 }
-fn compatible(at: u32, p: vec3f, n: vec3f, distance: f32) -> bool {
-  let delta = vec(at)-p;
-  let normal = vec(at+4u);
-  let plane = max(wf(at+7u), distance*settings.plane_scale);
-  // Both endpoint planes must support this chord; a mean plane alone can
-  // cancel the error and incorrectly join distinct thin surfaces.
-  return dot(n, normal) >= settings.normal_cosine && abs(dot(delta, n)) <= plane && abs(dot(delta, normal)) <= plane && length(delta) <= distance;
-}
-fn find_from(position: vec3f, guide: vec3f, normal: vec3f, guide_normal: vec3f, identity: SupportIdentity, rank0: bool) -> u32 {
-  // Cone direction selects the orientation address; it is not a replacement
-  // geometric surface plane. Reject chords against the actual receiver normal.
-  let primary_bin = vec2i(scgi_bin_coordinate(normal));
-  for (var c = 0u; c<${plan.profile.cascades}u; c++) {
-    let scale = wf(27u+c*4u);
-    if (!(scale>0.0) || !scgi_inside_cascade(position, vec(8u), scale, ${plan.profile.resolution}u)) {
-      continue;
-    }
-    let origin = bitcast<vec3i>(vec3u(world[40u+c*4u], world[41u+c*4u], world[42u+c*4u]));
-    let center_coord = floor(position/scale);
-    // Reconstructed points on a grid plane can round into either cell. Probe
-    // both sides only at that boundary; keep the original plane/identity tests.
-    // This is addressing tolerance, not a wider surface acceptance threshold.
-    for (var side = 0u; side < 3u; side++) {
-      var coord = center_coord;
-      if (side != 0u) {
-        let sign = select(-1.0, 1.0, side == 1u);
-        coord = floor(position/scale + guide_normal * (sign * 0.0001));
-        if (all(coord == center_coord)) {
-          continue;
-        }
-      }
-      let rel = coord-vec3f(origin);
-      if (any(rel<vec3f(0.0)) || any(rel >= vec3f(${plan.profile.resolution}.0))) {
-        continue;
-      }
-      let r = ${plan.profile.resolution};
-      let xyz = ((vec3i(coord)%vec3i(r))+vec3i(r))%vec3i(r);
-      // A curved receiver may have no patch in its exact orientation bin.
-      // Search adjacent bins, accepting only the actual normal/plane tests.
-      for (var orientation_tap = 0u; orientation_tap < 9u; orientation_tap++) {
-        let step = (orientation_tap+4u)%9u;
-        var selected_bin = primary_bin+vec2i(i32(step%3u)-1, i32(step/3u)-1);
-        // The octahedral square folds at its edges. Adjacent south-facing
-        // normals can occupy opposite corners; clamping loses that support.
-        if (selected_bin.x < 0 || selected_bin.x > 3) {
-          selected_bin.x = select(-1-selected_bin.x, 7-selected_bin.x, selected_bin.x > 3);
-          selected_bin.y = 3-selected_bin.y;
-        }
-        if (selected_bin.y < 0 || selected_bin.y > 3) {
-          selected_bin.y = select(-1-selected_bin.y, 7-selected_bin.y, selected_bin.y > 3);
-          selected_bin.x = 3-selected_bin.x;
-        }
-        let cell = (c*${plan.profile.resolution ** 3}u+u32((xyz.x*r+xyz.y)*r+xyz.z))*16u+u32(selected_bin.y*4+selected_bin.x);
-        let slot = world[MAP+cell*2u];
-        if (!live(slot)) {
-          continue;
-        }
-        let at = PATCH+slot*76u;
-        if (world[at+23u] != world[MAP+cell*2u+1u] || !valid(at) || (rank0 && world[at+68u] != 0u) || !compatible(at, guide, guide_normal, scale*max(1.0, settings.radius))) {
-          continue;
-        }
-        if (!supports(at, identity)) {
-          continue;
-        }
-        return slot;
-      }
-    }
-  }
-  return 0xffffffffu;
-}
 struct Reconstruction {
   coefficients: array<f32, 12>,
   confidence: f32,
   weight: f32,
   maturity: f32,
 }
-fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity, c: u32) -> Reconstruction {
+fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity, c: u32, spatial: bool) -> Reconstruction {
   var result: Reconstruction;
   let scale = wf(27u + c * 4u);
   // The receiver can lie just beyond the allocation sphere while a stored
@@ -227,11 +150,13 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
   let origin = bitcast<vec3i>(vec3u(world[40u + c * 4u], world[41u + c * 4u], world[42u + c * 4u]));
   let center = vec3i(floor(position / scale));
   let primary_bin = vec2i(scgi_bin_coordinate(normal));
-  let radius = scale;
+  let radius = scale * select(1.0, settings.radius, spatial);
+  let width = select(3u, 5u, spatial);
+  let half_width = i32(width / 2u);
   var nearest = 0xffffffffu;
   var nearest_distance = 3.402823466e38;
-  for (var neighbor = 0u; neighbor < 27u; neighbor++) {
-    let coord = center + vec3i(i32(neighbor % 3u) - 1, i32((neighbor / 3u) % 3u) - 1, i32(neighbor / 9u) - 1);
+  for (var neighbor = 0u; neighbor < width * width * width; neighbor++) {
+    let coord = center + vec3i(i32(neighbor % width), i32((neighbor / width) % width), i32(neighbor / (width * width))) - vec3i(half_width);
     let rel = coord - origin;
     if (any(rel < vec3i(0)) || any(rel >= vec3i(${plan.profile.resolution}))) {
       continue;
@@ -240,7 +165,7 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
     let xyz = ((coord % vec3i(r)) + vec3i(r)) % vec3i(r);
     let cell = (c * ${plan.profile.resolution ** 3}u + u32((xyz.x * r + xyz.y) * r + xyz.z)) * 16u;
     // One representative per spatial cell, not one vote per occupied oct bin.
-    // Fold exactly as find_from; all candidate identities remain lossless.
+    // Fold octahedral edges; all candidate identities remain lossless.
     for (var direction = 0u; direction < 9u; direction++) {
       let step = (direction + 4u) % 9u;
       var bin = primary_bin + vec2i(i32(step % 3u) - 1, i32(step / 3u) - 1);
@@ -254,12 +179,18 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
       }
       let entry = MAP + (cell + u32(bin.y * 4 + bin.x)) * 2u;
       let slot = world[entry];
-      if (!live(slot) || (scratch[VALID + slot] & 1u) == 0u) {
+      if (!live(slot)) {
         continue;
       }
       let at = PATCH + slot * 76u;
-      if (world[at + 23u] != world[entry + 1u] || !valid(at) || world[at + 68u] != 0u ||
-          !supports(at, identity) || !compatible(at, position, normal, radius)) {
+      if (world[at + 23u] != world[entry + 1u] || !valid(at) || (!spatial && world[at + 68u] != 0u) ||
+          !supports(at, identity) || dot(vec(at + 4u), normal) < settings.normal_cosine ||
+          abs(dot(vec(at) - position, normal)) > max(wf(at + 7u), scale * settings.plane_scale) ||
+          abs(dot(vec(at) - position, vec(at + 4u))) > max(wf(at + 7u), scale * settings.plane_scale) ||
+          length(vec(at) - position) > radius) {
+        continue;
+      }
+      if (!spatial && (scratch[VALID + slot] & 1u) == 0u) {
         continue;
       }
       let delta = vec(at) - position;
@@ -273,7 +204,10 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
       if (weight > 0.0) {
         let fraction = weight / (result.weight + weight);
         for (var i = 0u; i < 12u; i++) {
-          let value = select(bitcast<f32>(scratch[A1 + slot * 12u + i]), wf(at + 52u + i), settings.post != 0u);
+          var value = wf(at + 40u + i);
+          if (!spatial) {
+            value = select(bitcast<f32>(scratch[A1 + slot * 12u + i]), wf(at + 52u + i), settings.post != 0u);
+          }
           result.coefficients[i] = interpolate(result.coefficients[i], value, fraction);
         }
         result.confidence = interpolate(result.confidence, wf(at + 35u), fraction);
@@ -281,7 +215,9 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
         // never multiplies irradiance or turns a valid black sample invalid.
         result.maturity = interpolate(result.maturity, clamp(f32(world[at + 24u]) / 8.0, 0.125, 1.0), fraction);
         result.weight += weight;
-        atomicMax(&control[16u + slot], settings.frame);
+        if (!spatial) {
+          atomicMax(&control[16u + slot], settings.frame);
+        }
       }
       break;
     }
@@ -289,12 +225,17 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
   if (result.weight == 0.0 && nearest != 0xffffffffu) {
     let at = PATCH + nearest * 76u;
     for (var i = 0u; i < 12u; i++) {
-      result.coefficients[i] = select(bitcast<f32>(scratch[A1 + nearest * 12u + i]), wf(at + 52u + i), settings.post != 0u);
+      result.coefficients[i] = wf(at + 40u + i);
+      if (!spatial) {
+        result.coefficients[i] = select(bitcast<f32>(scratch[A1 + nearest * 12u + i]), wf(at + 52u + i), settings.post != 0u);
+      }
     }
     result.confidence = wf(at + 35u);
     result.maturity = clamp(f32(world[at + 24u]) / 8.0, 0.125, 1.0);
     result.weight = 1.0;
-    atomicMax(&control[16u + nearest], settings.frame);
+    if (!spatial) {
+      atomicMax(&control[16u + nearest], settings.frame);
+    }
   }
   return result;
 }
@@ -401,28 +342,11 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
     return;
   }
   var result = coefficients(at, 40u);
-  var weight = 1.0;
-  let normal = vec(at + 4u);
-  let basis = tangent(normal);
-  let cascade = min(world[at + 21u], ${plan.profile.cascades - 1}u);
-  let scale = wf(27u + cascade * 4u);
   if (settings.spatial != 0u) {
-    let seed = scgi_patch_seed(slot, world[at + 23u]);
-    let identity = patch_support(at);
-    for (var tap = 0u; tap < settings.taps; tap++) {
-      let jitter = scgi_kronecker2(seed, settings.frame * settings.taps + tap, 0u, 4u) * 2.0 - 1.0;
-      let position = vec(at) + (basis[0] * jitter.x + basis[1] * jitter.y) * scale * settings.radius;
-      let other = find_from(position, vec(at), normal, normal, identity, false);
-      if (other == 0xffffffffu) {
-        continue;
-      }
-      let b = PATCH + other * 76u;
-      let tap_weight = max(0.0, 1.0 - length(jitter) * 0.70710678);
-      let total = weight + tap_weight;
-      for (var i = 0u; i < 12u; i++) {
-        result[i] = interpolate(result[i], wf(b + 40u + i), tap_weight / total);
-      }
-      weight = total;
+    let cascade = min(world[at + 21u], ${plan.profile.cascades - 1}u);
+    let filtered = reconstruct_cascade(vec(at), vec(at + 4u), patch_support(at), cascade, true);
+    if (filtered.weight > 0.0) {
+      result = filtered.coefficients;
     }
   }
   if (!legal(result)) {
@@ -520,7 +444,7 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
   var confidence = 0.0;
   var remaining = 1.0;
   for (var c = 0u; c < ${plan.profile.cascades}u; c++) {
-    let support = reconstruct_cascade(position, normal, identity, c);
+    let support = reconstruct_cascade(position, normal, identity, c, false);
     if (support.weight == 0.0) {
       continue;
     }

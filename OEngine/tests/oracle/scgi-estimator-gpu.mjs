@@ -272,7 +272,6 @@ export async function runScgiEstimatorGpuOracle(device) {
           filterEpoch: 1,
           spatial: true,
           post: true,
-          spatialTaps: 4,
           spatialRadius: 1,
           normalCosine: 0.9,
           planeDistanceScale: 0.1,

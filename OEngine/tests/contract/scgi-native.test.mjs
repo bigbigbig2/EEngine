@@ -103,16 +103,38 @@ test("source-derived all-active admission and explicit diagnostic budget remain 
   assert.equal(surfaceCacheGiUpdateCapacity(source), 1024);
   assert.equal(source.hemisphereSamples, 2);
   assert.equal(source.lightSamples, 128);
-  assert.equal(source.spatialTaps, 4);
+  assert.equal("spatialTaps" in source, false);
   const diagnostic = surfaceCacheGiSettings(SURFACE_CACHE_GI_PRESETS.diagnostic);
   assert.equal(surfaceCacheGiUpdateCapacity(diagnostic), 128);
   assert.equal(diagnostic.hemisphereSamples, 16);
   assert.equal(diagnostic.lightSamples, 32);
-  assert.equal(diagnostic.spatialTaps, 8);
+
   assert.equal("lookupTaps" in diagnostic, false, "retired stochastic reconstruction control");
   assert.throws(() => surfaceCacheGiSettings({ updateMode: "automatic" }), /quality/);
   const filter = surfaceCacheGiFilter(source, 1, 1);
   assert.equal(filter.shortHysteresis, 0.91);
   assert.equal(filter.longHysteresis, 0.995);
-  assert.equal(filter.spatialRadius, 1);
+  assert.equal(filter.spatialRadius, 2);
+});
+
+test("cache focus is explicit, immutable and independent of caller-owned tuples", () => {
+  const focus = [1, 2, 3];
+  const settings = surfaceCacheGiSettings({ cacheFocus: focus });
+  focus[0] = 100;
+  assert.deepEqual(settings.cacheFocus, [1, 2, 3]);
+  assert.ok(Object.isFrozen(settings.cacheFocus));
+  assert.equal(surfaceCacheGiSettings({}).cacheFocus, null);
+  assert.equal(surfaceCacheGiSettings({ cacheFocus: null }, settings).cacheFocus, null);
+  for (const cacheFocus of [
+    [1, 2],
+    [1, 2, 3, 4],
+    [1, NaN, 3],
+    [1, Infinity, 3],
+    [1, 1e50, 3],
+    [1, "2", 3],
+    Array(3),
+    undefined
+  ]) {
+    assert.throws(() => surfaceCacheGiSettings({ cacheFocus }), /cache focus/);
+  }
 });

@@ -14,7 +14,6 @@ export interface ScgiFilterSettings {
   readonly filterEpoch: number;
   readonly spatial: boolean;
   readonly post: boolean;
-  readonly spatialTaps: number;
   readonly spatialRadius: number;
   readonly normalCosine: number;
   readonly planeDistanceScale: number;
@@ -117,14 +116,9 @@ export class ScgiFilter {
   estimateCost(settings: ScgiFilterSettings) {
     return {
       ...this.cost,
-      maximumSpatialLookups: settings.spatial ? this.plan.profile.patches * settings.spatialTaps : 0,
+      maximumSpatialMapProbes: settings.spatial ? this.plan.profile.patches * 125 * 9 : 0,
       maximumFieldCells: this.plan.halfPixels * this.plan.profile.cascades * 27,
       maximumFieldMapProbes: this.plan.halfPixels * this.plan.profile.cascades * 27 * 9,
-      maximumSpatialMapProbes:
-        this.plan.profile.patches *
-        (settings.spatial ? settings.spatialTaps : 0) *
-        this.plan.profile.cascades *
-        27,
       maximumAddressCandidatesPerCascade: 27
     };
   }
@@ -144,9 +138,6 @@ export class ScgiFilter {
     for (const key of ["frame", "geometryEpoch", "filterEpoch", "maximumAge"] as const) {
       scgiInteger(settings[key], `filter ${key}`);
     }
-    for (const key of ["spatialTaps"] as const) {
-      scgiInteger(settings[key], `filter ${key}`, 0, 4096);
-    }
     for (const key of ["shortHysteresis", "longHysteresis", "invalidDecay", "revisionDecay"] as const) {
       if (!Number.isFinite(settings[key]) || settings[key] < 0 || settings[key] >= 1) {
         throw new RangeError(`Invalid SCGI ${key}`);
@@ -157,6 +148,9 @@ export class ScgiFilter {
         throw new RangeError(`Invalid SCGI ${key}`);
       }
     }
+    if (settings.spatialRadius > 2) {
+      throw new RangeError("SCGI spatial radius exceeds its complete two-cell neighborhood");
+    }
     if (!Number.isFinite(settings.normalCosine) || settings.normalCosine < -1 || settings.normalCosine > 1) {
       throw new RangeError("Invalid SCGI normal cosine");
     }
@@ -165,7 +159,6 @@ export class ScgiFilter {
       settings.spatial,
       settings.post,
       settings.spatialRadius,
-      settings.spatialTaps,
       settings.normalCosine,
       settings.planeDistanceScale,
       settings.shortHysteresis,
@@ -203,7 +196,7 @@ export class ScgiFilter {
           Number(settings.spatial),
           Number(settings.post),
           serial,
-          settings.spatialTaps,
+          0,
           0,
           SCGI_FILTER_COUNT,
           settings.maximumAge

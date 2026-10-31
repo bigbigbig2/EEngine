@@ -58,6 +58,7 @@ const defaults = surfaceCacheGiSettings({
   resolution: 24,
   cascades: 3,
   voxelSize: 1,
+  cacheFocus: [0, 7, 0],
   patches: 8192,
   updateMode: "all-active",
   updates: 128,
@@ -182,10 +183,10 @@ function applySettings(): boolean {
       multiBounce: input("multi").checked,
       gather,
       voxelSize: Number(input("voxel").value),
+      cacheFocus: [orbit.target.x, orbit.target.y, orbit.target.z],
       updateMode: element<HTMLSelectElement>("update-profile").value as SurfaceCacheGiSettings["updateMode"],
       updates: Number(input("updates").value),
       lightSamples: element<HTMLSelectElement>("update-profile").value === "all-active" ? 128 : 32,
-      spatialTaps: element<HTMLSelectElement>("update-profile").value === "all-active" ? 4 : 8,
       hemisphereSamples: Number(input("samples").value),
       spatial: input("spatial").checked,
       post: input("post").checked,
@@ -372,6 +373,11 @@ function availability(): void {
 
 async function draw(delta = 0): Promise<void> {
   if (!renderer || disposed) return;
+  const focus = renderer.surfaceCacheGiSettings.cacheFocus;
+  const target = orbit.target;
+  if (focus === null || focus[0] !== target.x || focus[1] !== target.y || focus[2] !== target.z) {
+    renderer.setSurfaceCacheGiSettings({ cacheFocus: [target.x, target.y, target.z] });
+  }
   const before = renderer.frame_count;
   const deadline = performance.now() + 120000;
   // SCGI preparation may defer encoding. Retrying does not advance camera or

@@ -13,6 +13,10 @@ export interface SurfaceCacheGiSettings {
   readonly requests: number;
   readonly bounceRequests: number;
   readonly voxelSize: number;
+  /** Null follows the real view camera; an explicit world point keeps an orbit
+   * study's bounded cache around its subject. Does not change shading/motion.
+   * Copied immutably by surfaceCacheGiSettings; changes scroll, not reset, cache. */
+  readonly cacheFocus: readonly [number, number, number] | null;
   readonly hemisphereSamples: number;
   readonly connectionSamples: number;
   readonly lightSamples: number;
@@ -23,7 +27,6 @@ export interface SurfaceCacheGiSettings {
   readonly multiBounce: boolean;
   readonly spatial: boolean;
   readonly post: boolean;
-  readonly spatialTaps: number;
   readonly gather: boolean;
   readonly gatherTile: number;
   readonly gatherDirections: number;
@@ -54,6 +57,7 @@ export const SURFACE_CACHE_GI_DEFAULTS: SurfaceCacheGiSettings = Object.freeze({
   requests: 4096,
   bounceRequests: 512,
   voxelSize: 0.5,
+  cacheFocus: null,
   hemisphereSamples: 2,
   connectionSamples: 2,
   lightSamples: 128,
@@ -64,7 +68,6 @@ export const SURFACE_CACHE_GI_DEFAULTS: SurfaceCacheGiSettings = Object.freeze({
   multiBounce: true,
   spatial: true,
   post: true,
-  spatialTaps: 4,
   gather: false,
   gatherTile: 8,
   gatherDirections: 64,
@@ -93,8 +96,7 @@ export const SURFACE_CACHE_GI_PRESETS = Object.freeze({
     updateMode: "bounded" as const,
     updates: 128,
     hemisphereSamples: 16,
-    lightSamples: 32,
-    spatialTaps: 8
+    lightSamples: 32
   })
 });
 
@@ -122,7 +124,6 @@ export function surfaceCacheGiSettings(
     "maximumLights",
     "primitiveCapacity",
     "queryMaximumBytes",
-    "spatialTaps",
     "gatherTile",
     "gatherDirections",
     "gatherBatchRays",
@@ -136,7 +137,6 @@ export function surfaceCacheGiSettings(
     value.cascades > 4 ||
     !["all-active", "bounded"].includes(value.updateMode) ||
     value.updates > value.patches ||
-    value.spatialTaps > 4096 ||
     !Number.isFinite(Math.fround(value.voxelSize)) ||
     value.voxelSize <= 0 ||
     value.gatherTile < 4 ||
@@ -160,6 +160,17 @@ export function surfaceCacheGiSettings(
   ) {
     throw new RangeError("Invalid SCGI quality/representation settings");
   }
+  if (value.cacheFocus !== null) {
+    const focus = value.cacheFocus;
+    if (
+      !Array.isArray(focus) ||
+      focus.length !== 3 ||
+      [0, 1, 2].some((axis) => typeof focus[axis] !== "number" || !Number.isFinite(Math.fround(focus[axis]!)))
+    ) {
+      throw new RangeError("SCGI cache focus must be null or a finite world position");
+    }
+    value.cacheFocus = Object.freeze([focus[0], focus[1], focus[2]]) as readonly [number, number, number];
+  }
   return Object.freeze(value);
 }
 
@@ -171,11 +182,10 @@ export function surfaceCacheGiFilter(
   return {
     frame,
     geometryEpoch,
-    filterEpoch: 2,
+    filterEpoch: 3,
     spatial: settings.spatial,
     post: settings.post,
-    spatialTaps: settings.spatialTaps,
-    spatialRadius: 1,
+    spatialRadius: 2,
     normalCosine: 0.9,
     planeDistanceScale: 0.02,
     shortHysteresis: 0.91,

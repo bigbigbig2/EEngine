@@ -36,6 +36,7 @@ export interface ScgiRendererFrame {
   readonly settings: SurfaceCacheGiSettings;
   readonly view: GPUViewContext;
   readonly camera: readonly [number, number, number];
+  readonly cacheFocus: readonly [number, number, number];
   readonly previousValid: boolean;
   readonly lightingChanged: boolean;
   readonly queryRevision: number;
@@ -60,6 +61,8 @@ export class ScgiRenderer {
   private lastFence: Promise<void> = Promise.resolve();
   private stopped = false;
   private committedLighting = "";
+  private committedCacheFocus: readonly [number, number, number] | null = null;
+  private committedFocusMode: "camera" | "explicit" = "camera";
   private readonly exactCuts = new WeakMap<GeometryProductDescriptorV1, GeometryQueryCut>();
   private sceneEpoch = 0;
   private sourceSceneEpoch = -1;
@@ -96,10 +99,21 @@ export class ScgiRenderer {
         receiverStride: 64,
         fieldStride: 64,
         halfPixels: this.runtime.currentPlan?.halfPixels ?? 0,
-        nativeTaps: 2,
-        nativeMissRecoveryCandidates: 9,
+        nativeTaps: 4,
+        nativeMissRecoveryCandidates: 11,
         nativeHalfRadius: 5,
         snapshotBytesPerInstance: 112
+      },
+      cacheDomain: {
+        focusMode: this.committedFocusMode,
+        focus: this.committedCacheFocus,
+        maximumRadius:
+          this.runtime.currentPlan === null
+            ? 0
+            : this.voxelSize *
+              2 ** (this.runtime.currentPlan.profile.cascades - 1) *
+              (this.runtime.currentPlan.profile.resolution * 0.5 - 0.5),
+        note: "Bounded world support around focus, not distance attenuation or unlimited far GI"
       },
       queryArenas: this.scenes.current?.arenas.length ?? 0,
       estimator,
@@ -462,6 +476,8 @@ export class ScgiRenderer {
     input.command.observeSubmission({
       submitted: () => {
         this.committedLighting = lighting;
+        this.committedCacheFocus = input.settings.cacheFocus ?? Object.freeze(camera);
+        this.committedFocusMode = input.settings.cacheFocus === null ? "camera" : "explicit";
       },
       aborted: () => {},
       failed: () => {}
@@ -474,6 +490,7 @@ export class ScgiRenderer {
       settings: input.settings,
       view: input.view,
       camera,
+      cacheFocus: input.settings.cacheFocus ?? camera,
       previousValid: input.previousValid,
       lightingChanged,
       queryRevision: this.queryRevisions.get(query)!,
@@ -533,7 +550,7 @@ export class ScgiRenderer {
     this.cache.encode(transaction, {
       frame: serial,
       originEpoch: 1,
-      camera: frame.camera,
+      camera: frame.cacheFocus,
       voxelSize: settings.voxelSize,
       bounceEnabled: settings.multiBounce,
       evictionAge: 120,

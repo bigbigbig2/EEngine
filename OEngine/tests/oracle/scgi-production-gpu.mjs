@@ -707,12 +707,28 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.ok(graph.program.stages.indexOf("surface-cache-gi") < graph.program.stages.indexOf("surface"));
     const generation = renderer._scgi.runtime.activeGeneration;
     assert.equal(generation, 9);
+    const explicitFocus = [0, 0.25, 0];
+    renderer.setSurfaceCacheGiSettings({ cacheFocus: explicitFocus });
+    explicitFocus[0] = 999;
     camera.transform.position.x = 0.1;
     camera.update();
     await tick();
     assert.equal(renderer._scgi.runtime.activeGeneration, generation + 1);
+    assert.deepEqual(
+      renderer.surfaceCacheGiEvidence().cacheDomain.focus,
+      [0, 0.25, 0],
+      "committed immutable explicit cache focus"
+    );
+    assert.deepEqual(
+      renderer._scgi.estimator.input.camera,
+      [camera.transform.position.x, camera.transform.position.y, camera.transform.position.z].map(
+        Math.fround
+      ),
+      "estimator still uses real camera, not cache focus"
+    );
     // Abort after all producers and Native encoded: active roles stay put and
     // retry must not use the destroyed candidate estimator/query closure.
+    renderer.setSurfaceCacheGiSettings({ cacheFocus: [0.5, 0.25, 0] });
     injectedAbort = true;
     const beforeAbort = renderer.frame_count;
     let aborted = false;
@@ -729,7 +745,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     assert.equal(renderer.frame_count, beforeAbort);
     assert.equal(renderer._scgi.runtime.activeGeneration, generation + 1);
+    assert.deepEqual(
+      renderer.surfaceCacheGiEvidence().cacheDomain.focus,
+      [0, 0.25, 0],
+      "abort does not publish candidate focus"
+    );
     await tick();
+    assert.deepEqual(
+      renderer.surfaceCacheGiEvidence().cacheDomain.focus,
+      [0.5, 0.25, 0],
+      "retry publishes exact new focus"
+    );
+    renderer.setSurfaceCacheGiSettings({ cacheFocus: null });
     const estimatorBeforeLight = renderer._scgi.estimator;
     light.intensity = 7;
     await tick();

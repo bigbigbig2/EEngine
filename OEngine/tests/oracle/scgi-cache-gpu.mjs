@@ -26,7 +26,6 @@ const filterSettings = {
   filterEpoch: 1,
   spatial: false,
   post: false,
-  spatialTaps: 0,
   spatialRadius: 1,
   normalCosine: 0.9,
   planeDistanceScale: 0.02,

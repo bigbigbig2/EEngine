@@ -14,7 +14,6 @@ export const filterSettings = {
   filterEpoch: 1,
   spatial: false,
   post: false,
-  spatialTaps: 16,
   spatialRadius: 1.5,
   normalCosine: 0.95,
   planeDistanceScale: 0.02,
@@ -372,6 +371,49 @@ export async function runScgiFilterGpuOracle(device) {
     });
     assert.equal(thin.fault, 0);
     assert.equal(thin.patches[0].a2[0], 1, "parallel displaced thin surface rejected");
+    scene++;
+    for (const mode of ["normal", "thin", "wide"]) {
+      scene++;
+      const reject = await run({
+        positions: [
+          [0.1, 0.1, 0],
+          [1.1, 0.1, mode === "thin" ? 0.03 : 0]
+        ],
+        normals:
+          mode === "normal"
+            ? [
+                [0, 0, 1],
+                [1, 0, 0]
+              ]
+            : undefined,
+        spatial: true,
+        radius: 2,
+        rawBySlot: true
+      });
+      if (mode !== "wide")
+        assert.equal(
+          reject.patches[0].a2[0],
+          1,
+          `wide A1 ${mode} retains original normal/scale-plane rejection`
+        );
+      else assert.ok(reject.patches[0].a2[0] > 1, "wide A1 includes qualified tangent support");
+    }
+    for (const lane of [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11]) {
+      scene++;
+      const other = new Uint32Array(identity);
+      other[lane]++;
+      const exact = await run({
+        positions: [
+          [0.1, 0.1, 0],
+          [1.1, 0.1, 0]
+        ],
+        identities: [identity, other],
+        spatial: true,
+        radius: 2,
+        rawBySlot: true
+      });
+      assert.equal(exact.patches[0].a2[0], 1, `A1 radius2 exact dependency lane ${lane}`);
+    }
     scene++;
     const otherIdentity = new Uint32Array(identity);
     otherIdentity[2]++;

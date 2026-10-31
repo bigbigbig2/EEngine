@@ -283,3 +283,21 @@ R9追加源头初值：sparse new/reset seed先从已提交previous A0数值role
 
 
 R9完整小房间验证发现边界语义回归：原source lookup对jittered sample做cascade范围判断，receiver可在球外而存储support在球内；连续重建若先拒绝球外receiver会错误丢掉合法支持。修为只验证存储map/generation/当前依赖与receiver→support原有限距离/双plane，邻接地址仍在完整grid范围内；最后层/无粗层的归一权不因球边界变零。不是扩展allocation sphere或放宽薄面距离。原失败保持，所有语义source控制必须重新跑，不能将漏emitter/shadow归为稀疏偶然。
+
+
+## 14. R10 拉远覆盖与粗场光斑闭包
+
+用户11-01反馈拉远褪光和绿色地面块斑。原例实际z18→95→18路径，最外cascade半径`4*(24/2-.5)=46m`以camera eye为中心；z36/48覆盖74.61%/40.34%，z60为0、live0，返回需重建。不是物理衰减，也不是仅参数strength。R9运动检查只到30m，未覆盖此边界，保原局限不追认通过。
+
+重新核读固定Unity UCL `SurfaceCacheGIRendererFeature::_cache.Volume.TargetPos=camera.position`、`PatchUtil::ResolveVolumePosition/IsInsideCascade`、`SpatialFiltering`，仍Reference only。原source有有界camera-follow空间，并不保证任意拉远保光；本地显式提供关注点而非伪称source无限覆盖。Wicked同MIT pin的screen-radius/stable-level也只参考；不引入surfel框架、world auto readback或隐式动态体素缩放。
+
+引擎新增显式`cacheFocus: readonly [number,number,number] | null`，null维持普通相机跟随，非null为调用方选择的世界关注点。关注点与真实view camera严格分开：cache allocation/scroll/header供所有world reader共用；query working-set、Native材质view、hemisphere锥/运动/Gather/投影仍真实camera。focus只在prepare捕获，提交前settings不可变，不加独立submit、不重置相容world；真实focus pan仍按原网格/cascade退休和容量规则。设置校验三个finite f32分量并深拷贝冻结，不能指向外部mutable数组。Cornell orbit示例每交互tick在draw之前仅target变化时更新focus到orbit target，zoom不改变其world工作域；生产render retry不推进orbit。默认camera模式的有限范围必须在evidence明确展示，不自动扩大每场景显存/voxel。
+
+Cost Card：新增CPU常量级focus值、设置目标变化时一份immutable tuple；无GPU产品/ABI/binding/dispatch改变。改变示例关注点会把大量原4m支持变成1m/2m，提高真实live和query工作，属于画质ADD而非免费提速，仍K8192/Q8192/hemi2/connect2/pool128，不减少有效工作/薄面资格。跟随target而非eye为明确场景profile裁决，不承诺无限场景覆盖；最外半径外仍无支持，需显式配置或未来另设计。两点问题分别验收：拉远full field/Native支持和同world点照度；绿色floor固定ROI的patch尺度/非恒定场曲线/低频块斑另测。若缩小实际world支持后仍有块斑，按源头数值/重建实证局部修，不将“变平滑”当物理truth，也不盲加blur/history。
+
+实施一个cache-focus→全部消费/例子/UI/evidence原子闭包，然后集中做immutable设置、真实camera不受污染、abort/retry/focus pan/resize、720/1080原scene远近往返、多视图与必要成本。保持三角形场景/灯/曝光，不能用加厚墙/辅助光/减少样本/放宽拒绝补图。
+
+
+R10块斑补充诊断：target-focus细层live约2600（原270）后，原窄radius1 reconstruction仍把1m patch间有限A0方差直接显示为1m岛；单跳冷1024提交84个实际点×131072spp独立GLB三角形L1积分，绿色通道A0 RMSE0.03509，不能只靠等待或confidence当truth。参考Wicked同pin/MIT output-only geometry-guided denoise的分离原则，本地选择在既有A1世界patch域而非新增全屏history/纹理做确定性compact radial滤波：每live最多5³cell×9近bin，radius默认2scale（准入0<radius<=2），全11lane/epoch/normal/原双plane容差和rank规则；允许扩的是输出滤波切向footprint，不能扩大plane容差/trace接受，不回写A0或previous continuation。原随机4tap/center1的A1退休，spatial开关保留，退休无效spatialTaps。A2数学不变，filter配置epoch重启A2防混旧语义。screen64B/Native/radius1精确支持仍不变，源Unity A1不再称忠实保持，明确Local；Wicked并非同patch算法移植。
+
+成本：删除live×随机taps×多cascade find，新增live×125×9map最坏候选/紧支撑权+12SH归一；maxK仍完整覆盖，未将工作cap截断或CPU读回调度。无新buffer/binding/dispatch；在K≪H域支出不把125map放每H。0/50/100%live工作按实际validlane，fullK空lane仍付调度。保geometry/temporal语义与HDR，独立非恒定f64 A1/高采样场点和两档完整route后评价bias/成本；原失败和blur风险必须记，不能以低频平滑本身宣布物理改善。

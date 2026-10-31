@@ -43,6 +43,7 @@ verifies:
 | SCGI-R7 | Gather完整执行重构、原场景整链检查与模块收口 | 大；依赖R6，含残差能力、组合生命周期、资源峰值与质量/成本 | 已完成（执行/整链检查；正式质量与源性能不作达标声明） |
 | SCGI-R8 | 用户画质反馈的需求分布、空间历史、field/Native边界支持闭包 | 中大；依赖R7后诊断，保原预算/安全与全部消费者 | 已完成（原场景逐帧画质回归；全场物理质量不冒称达标） |
 | SCGI-R9 | 连续运动多视图诊断、确定性场重建、健康代表保留与稀疏世界seed | 中大；保原transport预算/精确身份/全部consumer | 已完成（本地实施闭包；剩余多跳收敛/粗场偏差不宣称达标） |
+| SCGI-R10 | 远近观察关注点/真实camera分离，A1输出去块斑与zoom闭包 | 中；保世界有限容量与安全、增加必要真实工作 | 已完成（局部画质/完整消费者检查；不宣称全场truth或净提速） |
 
 R4/R6是较大的原子架构切换，单元内部可暂时不可运行；R5集中算法数值，R7负责剩余近场与集成。四个单元不是四个patch或固定工期，也不是要求每单元先跑全Renderer后才允许写下一文件。已授权单元应连续完成闭包，单元完成后停在下一边界；若授权连续多个则按授权推进。
 
@@ -423,3 +424,28 @@ Native保原2tap/radius5，若其中任一合法则原样归一不额外模糊�
 **失败保留。** `.local/scgi-r9-*`保所有原失败：连续重建先按receiver球界早退，使小房间wall/emitter field丢失，严格Gather source coverage失败；最初误以为稀疏phase不足的8phase检查也失败，数据证实不是偶然，修球外receiver→球内合法support后恢复原单帧断言（测试无放宽）。1080p诊断将全部float probe pretty JSON合并超过V8单字符串上限，图/全部提交已运行但报告失败；改逐pose独立数据文件后完整原路径重跑。终审格式/QRNG移除后test build stale，freshness三次拒绝不是GPU数值错；重新新鲜build并重跑受影响numeric/seed/anchor通过。无吞异常/降阈值/缩最终场景。
 
 **停止点。** 本地cache/field/Native/seed闭包及直接验证完成，提交后停本模块边界；用户最终“干净、运动无需慢铺”的质量目标仍未完全实现，残余多跳收敛/粗场偏差/极少缺口/主光阴影缺失明确保留。未运行Unity Compute同条件、全场path-traced truth或正式热稳PERF，不宣称AAA/源效果性能等价或更好，不自动跨入local shadows/Temporal等模块。
+
+
+## 15. SCGI-R10 远近覆盖与粗场光斑（2026-11-01）
+
+用户11-01追加授权，基线`0ef6468e`。按设计§14完成cache关注点与真实camera分离、块斑输出滤波局部闭包，不启动其他模块。R9未覆盖>30m的真实失败保留，不将它当物理距离衰减。
+
+**实际根因。** 原camera-centered最外层半径46m。z18→24→30→36→40→44→48→52→60→75→95→60→40→30→18实际路径，原z36/40/48/52覆盖74.61/69.14/40.34/22.72%，z60/75/95为0、live0、每帧1074/620/383unsupported需求，已提交cache真的退休了，不是显示/曝光问题。返回z30最早field均值0.416，近景需重新铺。绿色floor/白面块斑在原始field已可见，非AA；改目标focus使原4m/2m场变为更多1m/2m后未过滤的块斑更显著，证实不能只换focus就关单。
+
+**闭包。** `SurfaceCacheGiSettings::cacheFocus`是null或深拷贝冻结finite3tuple，稀疏数组/NaN/Infinity/f32溢出/长度错误拒绝；null保普通camera模式。`ScgiRendererFrame`单独捕获focus，仅cache allocate/scroll/header及全部world reader共用；query working-set/材质view/锥/Gather/SH shading/motion仍真实camera，未替换相机或改模型。Cornell每交互tick在retry前仅Orbit target变化时设置focus（默认0,7,0），zoom不会搬工作域；pan仍显式scroll，GPU source/material/geometry和原事务仍接通。evidence新增已提交mode/focus/最大半径，abort保持旧值、retry发布新值；顺手修R9 Native候选cost元数据为4正常/11恢复。不是无限远GI；场景超目标有限范围仍需显式工作域设计，默认camera模式不暗加显存/改变voxel。
+
+A1退休随机4tap/8tap和spatialTaps，改在既有patch域确定性radial radius2scale、5³cell×9近oct bin、每cell一个合格支持，读取A0只写A1，A2统计原样。**切向输出滤波footprint扩大，但plane容差仍原scale×0.02，不随radius加倍**，完整11lane/epoch/generation/normal/双plane拒绝，rank1仅A1可用、screen仍rank0；无A0/previous continuation反馈、没有新增blur history/全屏纹理/CPU控制。source-derived A1已明确改为Local，Unity UCL仍Reference only，Wicked MIT输出不反馈/几何引导原则Reference非完整a-trous移植。filterEpoch3使重建owner不混旧A2配置。
+
+**画质与独立参考。** 固定原8instance/290tri、Q8192/hemi2/connect2/pool128、100cd/exposure1/无AO/Gather默认，未减sample/加灯/加厚墙。新`validation/labs/scgi-cornell/zoom.mjs`真生产截图field/coverage/validzero/Native HDR/AA，逐pose产品独立JSON。720p/1080p原Orbit最大范围z95及返回均完整通过，最低field覆盖99.396%/99.433%，z95分别99.688%/99.433%，unsupported0，live峰2631/2645，focus全程0,7,0。`worldPoints`只是最近可见screen样本且记录距离，>0.5m或被遮挡不当固定world测量；不能用它推出精确全场能量稳定。实际patch origin与身份/raw参考用于下面单点物理核对。
+
+为分离多跳/去噪，额外原场景disable-submit-enable冷单跳1024提交，选84个真实rank0patch原点/normal，从源GLB全部290三角形/原矩阵/单面/Unlit/点光独立f64积分每点131072与1048576方向（非EEngine query结果当参考）。A0绿色通道RMSE0.03509表明patch方差仍存在；两轮有83点同位置且12lane A0逐float完全相同，在该交集对f64 L1目标的RGB A2 RMSE **0.0249871→0.0178751**，84点整体0.0248398→0.0177731（其中1点A0不同不当严格配对）；参考两档sample RGB RMSE差0.000122345。生产A0/采样预算不改，A1降低patch间噪声且选点参考误差下降，不只证明图像变平；单跳/84点和L1目标不能外推全场多跳truth/薄接触细节。截图确实保留低频偏差、盒后少量支持缺口/分片状边缘，不写全部块感完全消失。静止32帧2324probe CV P50/P95=0.604%/1.280%，同transport代表移动0；近景大move field230398/230400，Native原严格<100缺口断言通过。finite64/128帧仍不是物理收敛保证。
+
+**集中验证。** engine/Cornell/集成实验屋typecheck、新鲜build:test、17项明确直接合同与Cornell生产build通过（保既有codec node:module外置/chunk-size警告）。GPU串行：`scgi-r5`16组90帧temporal/HDR/seed/失败/attempt/abort仍通过，A1改独立f64径向reference1536lane/32帧非恒定检查，integer QRNG8192case仍用于transport；最大相对误差1.6401515e-6。`scgi-filter`保四filter开关/mean/seed/epoch/HDR/分片/odd，新增radius2下thin0.03>原plane0.02、normal、每11lane身份拒绝，合格切向支持确实混合；不放宽容差。`scgi-r6`24576通道Native/shaded-normal/HDR/thin和21world-seed/max-u32/分片motion仍通过；真实anchor publication、estimator89提交亦通过。
+
+`scgi-production --timeout420000`完整4096×2160/满材质/全部目录、focus tuple外部修改不污染、real camera与focus分离、focus候选pre-submit abort/retry只提交后发布，原overflow/device recovery/scene-switch/resize/通知错误全部通过。`scgi-gather`原shadow/lit/metal/emissive严格控制、signed/fixedN/period/AA/move/light/abort/full-stripe-remap仍通过；32probe×8192spp paired局部参考world RMSE0.04801655→Gather0.03542033（不是R9相同world输入）。`scgi-gather-materials`满16SSBO/16sampled17帧、VT/MASK/normal/coat/Unlit/sun/AO/SSSR/FSR/rigid与目录route通过，不只空shader。原Cornell/39instance1324tri完整实验屋720/1080都跑world、Gatherperiod1/4、AA/AO、all-active/bounded，实验屋emitter移动熄灭/blocker/contact/door/color与五camera动态均无page/GPU错误并dispose。
+
+**成本（必要ADD，不称净提速）。** 无新GPU buffer/像素history/binding/dispatch/submit，CPU仅focus tuple目标变化设置及on-demand evidence。Cornellfocus使warm真实live约270→2350～2645，同K8192/Q8192和样本预算但真实transport/Native hit工作增加；这部分用来维持更细支持，不拿它当等工作量加速对比。A1最坏live×125×9map（full capacity dispatch空lane仍税），当前720/1080约1.48/1.68ms；lookup约5.04/11.89ms，query区间约3.10/3.69ms。Cornell完整GPU warm跨度P50/P95=20.79/22.30和40.59/41.64ms；长24帧23.21/25.10和40.25/41.69ms；Gatherperiod4约24.45/35.71和44.89/66.49ms、period1约32.90/35.72和65.65/66.69ms。比R9更贵，明确没有达到更好性能目标。实验屋warm32.58/34.15和61.44/62.40ms，A1约1.78/1.68ms；Gatherperiod1约43.45/44.58和85.05/86.13ms，复杂组合仍慢。GTX1650Ti4GB/581.42/Chrome156、84～87°C非隔离桌面，探索时间非热稳PERF/源同条件；系统memory.used含桌面约3GiB量级不当精确renderer驻留，不承诺4GB全效果。
+
+**原失败与边界。** `.local/scgi-r10-*`保所有输入/原失败：原zoom覆盖0真实问题；单跳诊断外部page.evaluate调用模块私有input失败，移入注入宿主后完整重跑；旧CPU oracle.exe缺DLL启动-1073741515，使用本地g++静态编译相同独立源后成功；新real-camera断言误比JS0.1与矩阵f32=0.10000000149，改精确Math.fround输入，不放宽数值容差，production/满材质原矩阵重跑通过。原17合同无skip/场景缩小，不伪造物理黑或未知缺页结果。文档验证0finding/91历史warning。
+
+**停止点。** 局部远景工作域/块斑滤波闭包完成后提交；拉远整片褪光在原Orbit范围已修，随机patch岛有明显改善，但低频多跳误差/slow convergence/极少支持裂口、缺点光主表面阴影未全部解决。未跑Unity Compute同条件、全场多跳path-traced reference或正式热稳PERF，未宣称完全无块、AAA/源等价或更快；不自动跨入local shadow/Temporal等其他模块。

@@ -4,14 +4,17 @@
 
 ## 更新 Profile
 
-默认使用源派生全 active 更新：hemi2/connect2/pool128、A1四tap；screen field使用连续空间支持，Native使用安全四点重建。高级面板可切到显式诊断预算U128/hemi16/connect2/pool32；两者不是等工作量，不能直接将帧时差当执行优化。`Updates / frame`只在预算模式生效；全 active 的真实上界为8192，实际更新数由GPU live列表给出，超能力明确拒绝，不静默截断。
+默认使用源派生全 active 更新：hemi2/connect2/pool128、A1确定性世界空间滤波；screen field使用连续空间支持，Native使用安全四点重建。高级面板可切到显式诊断预算U128/hemi16/connect2/pool32；两者不是等工作量，不能直接将帧时差当执行优化。`Updates / frame`只在预算模式生效；全 active 的真实上界为8192，实际更新数由GPU live列表给出，超能力明确拒绝，不静默截断。
 
-有效世界传输替代diffuse IBL，统计confidence仅用于调试，不再混暗能量。receiver/双field已使用64B产品与不可变精确身份快照；当前R9修复连续运动重建，未宣称最终AAA画质/源性能资格。
+世界cache围绕Orbit target（默认`[0,7,0]`），zoom不改变关注点；平移target会正常滚动缓存。引擎`cacheFocus:null`仍跟随真实相机，范围有限；本例不靠增大voxel或加样本补远景。主视图/Native/query锥/运动仍使用真实camera，不把target当观察位置。
+
+有效世界传输替代diffuse IBL，统计confidence仅用于调试，不再混暗能量。receiver/双field已使用64B产品与不可变精确身份快照；当前R10修复观察目标覆盖与世界输出滤波，未宣称最终AAA画质/源性能资格。
 
 独立多产品连续运动检查（原场景、internal1、每pose恰好一个提交）：
 
 ```powershell
 node validation/labs/scgi-cornell/motion.mjs
+node validation/labs/scgi-cornell/zoom.mjs
 $env:QUALITY_WIDTH="1920"; node validation/labs/scgi-cornell/motion.mjs
 ```
 

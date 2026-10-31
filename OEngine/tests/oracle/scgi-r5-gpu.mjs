@@ -144,7 +144,7 @@ export async function runScgiR5GpuOracle(device) {
               const command = scgiCommand(graphics),
                 tx = runtime.prepare(command, { scene: 1, view: 1 });
               runtime.encode(tx);
-    await scgiReceiverFixture(tx);
+              await scgiReceiverFixture(tx);
               const scratch = tx.publication.privateScratch;
               const request = packScgiRecord("request", {
                 positionRadius: [0.2, 0.2, 0, 0],
@@ -586,42 +586,18 @@ async function checkSpatial(device, graphics, runtimes, resources) {
   }
   await read.mapAsync(GPUMapMode.READ);
   const actual = new Float32Array(read.getMappedRange());
-  const hash = (n) => {
-    let x = n >>> 0;
-    x = Math.imul(x ^ (x >>> 16), 0x7feb352d);
-    x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
-    return (x ^ (x >>> 16)) >>> 0;
-  };
-  const random = (seed, index, dimension) => {
-    const a = [3242174889n, 2447445414n, 3316612456n, 1538627358n];
-    const bits = BigInt.asUintN(
-      32,
-      BigInt(seed) +
-        3646589397n * BigInt(Math.floor(dimension / 4)) +
-        a[dimension % 4] * BigInt((index + seed) & 1048575)
-    );
-    return Number(bits >> 8n) / 16777216;
-  };
-  // Rotating request winner order at frame1 gives primitive1,2,3,0 slots.
+  // Deterministic A0-only compact radial filter, independently evaluated in
+  // f64; all patch/frame QRNG tests remain elsewhere for actual transport.
   const slotPositions = [positions[1], positions[2], positions[3], positions[0]];
   for (let frame = 1; frame <= 32; frame++)
     for (let slot = 0; slot < 4; slot++) {
-      const seed = hash(slot ^ hash(1)),
-        p = slotPositions[slot];
-      let total = 1,
-        sum = slot + 1;
-      for (let tap = 0; tap < 4; tap++) {
-        const x = random(seed, frame * 4 + tap, 8) * 2 - 1,
-          y = random(seed, frame * 4 + tap, 9) * 2 - 1;
-        const q = [p[0] + x, p[1] + y, 0];
-        const other = slotPositions.findIndex(
-          (o) =>
-            Math.floor(o[0]) === Math.floor(q[0]) &&
-            Math.floor(o[1]) === Math.floor(q[1]) &&
-            Math.hypot(o[0] - p[0], o[1] - p[1]) <= 1
-        );
-        if (other < 0) continue;
-        const weight = 1 - Math.hypot(x, y) / Math.sqrt(2);
+      const p = slotPositions[slot];
+      let total = 0,
+        sum = 0;
+      for (let other = 0; other < 4; other++) {
+        const d2 = ((slotPositions[other][0] - p[0]) ** 2 + (slotPositions[other][1] - p[1]) ** 2) / 4;
+        if (d2 >= 1) continue;
+        const weight = (1 - d2) ** 2;
         total += weight;
         sum += (other + 1) * weight;
       }

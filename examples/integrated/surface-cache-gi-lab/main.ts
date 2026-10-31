@@ -438,7 +438,6 @@ function buildControls(): void {
   toggle(cache, gi, "multiBounce", "多跳传播");
   toggle(cache, gi, "spatial", "空间过滤");
   toggle(cache, gi, "post", "后置过滤");
-  number(cache, gi, "spatialTaps", "空间 taps", 1, 32);
 
   const gather = group(
     "04 · 近场残差 / 调试信号",
