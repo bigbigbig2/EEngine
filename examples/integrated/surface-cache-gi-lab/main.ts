@@ -64,7 +64,6 @@ const LAB_GI: SurfaceCacheGiSettings = surfaceCacheGiSettings({
   connectionSamples: 2,
   lightSamples: 32,
   batchRays: 4096,
-  lookupTaps: 8,
   maximumLights: 32,
   primitiveCapacity: 4096,
   queryMaximumBytes: 64 * 1024 ** 2,
@@ -440,7 +439,6 @@ function buildControls(): void {
   toggle(cache, gi, "spatial", "空间过滤");
   toggle(cache, gi, "post", "后置过滤");
   number(cache, gi, "spatialTaps", "空间 taps", 1, 32);
-  number(cache, gi, "lookupTaps", "查询 taps", 1, 32);
 
   const gather = group(
     "04 · 近场残差 / 调试信号",

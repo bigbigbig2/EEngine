@@ -186,7 +186,6 @@ function applySettings(): boolean {
       updates: Number(input("updates").value),
       lightSamples: element<HTMLSelectElement>("update-profile").value === "all-active" ? 128 : 32,
       spatialTaps: element<HTMLSelectElement>("update-profile").value === "all-active" ? 4 : 8,
-      lookupTaps: element<HTMLSelectElement>("update-profile").value === "all-active" ? 6 : 8,
       hemisphereSamples: Number(input("samples").value),
       spatial: input("spatial").checked,
       post: input("post").checked,

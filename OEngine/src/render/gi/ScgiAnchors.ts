@@ -4,7 +4,12 @@ import type { GpuScene } from "../../gpu/GpuScene.js";
 import type { NativeSceneQueryLease } from "../../gpu/GpuNativeMaterialScene.js";
 import type { GeometryProductGpuBindingsV1 } from "../../gpu/VirtualGeometryResidency.js";
 import type { FrameInstanceTransforms, PreparedFrameInstances } from "../FrameInstanceTransforms.js";
-import { scgiAnchorWgsl, scgiSeedWgsl, SCGI_ANCHOR_SETTINGS_BYTES } from "../../shaders/scgi_anchor.js";
+import {
+  scgiAnchorWgsl,
+  scgiSeedWgsl,
+  scgiWorldSeedWgsl,
+  SCGI_ANCHOR_SETTINGS_BYTES
+} from "../../shaders/scgi_anchor.js";
 import { assertScgiAnchorCapabilities, type ScgiAllocationPlan } from "./ScgiCapacity.js";
 import type { ScgiFrameTransaction } from "./ScgiRuntime.js";
 
@@ -82,7 +87,8 @@ export class ScgiAnchors {
     readonly plan: ScgiAllocationPlan,
     readonly product: boolean,
     private readonly anchorPipeline: GPUComputePipeline,
-    private readonly seedPipeline: GPUComputePipeline
+    private readonly seedPipeline: GPUComputePipeline,
+    private readonly worldSeedPipeline: GPUComputePipeline
   ) {}
 
   static async create(device: GPUDevice, plan: ScgiAllocationPlan, product: boolean): Promise<ScgiAnchors> {
@@ -105,7 +111,8 @@ export class ScgiAnchors {
       });
     const anchor = await compile("SCGI/anchors", scgiAnchorWgsl(plan, product));
     const seed = await compile("SCGI/new-patch-seed", scgiSeedWgsl(plan));
-    return new ScgiAnchors(device, plan, product, anchor, seed);
+    const worldSeed = await compile("SCGI/new-patch-world-seed", scgiWorldSeedWgsl(plan));
+    return new ScgiAnchors(device, plan, product, anchor, seed, worldSeed);
   }
 
   private check(transaction: ScgiFrameTransaction): void {
@@ -281,6 +288,25 @@ export class ScgiAnchors {
       throw new RangeError("Invalid SCGI seed geometry thresholds");
     }
     const { command, publication } = transaction;
+    if (publication.previousNumeric !== null) {
+      const group = this.device.createBindGroup({
+        label: "SCGI/new-patch-world-seed",
+        layout: this.worldSeedPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: publication.world.buffer } },
+          { binding: 1, resource: { buffer: publication.privateScratch.buffer } },
+          { binding: 2, resource: { buffer: publication.previousNumeric.buffer } }
+        ]
+      });
+      const pass = beginNativeComputePass(command, 138, { label: "SCGI/new-patch-world-seed" });
+      pass.setPipeline(this.worldSeedPipeline);
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroupsIndirect(
+        publication.queryBatch.buffer,
+        this.plan.batch.ranges.cacheIndirect!.offset + 48
+      );
+      pass.end();
+    }
     const history = publication.previousWorldField;
     if (
       anchorView.previousValid &&

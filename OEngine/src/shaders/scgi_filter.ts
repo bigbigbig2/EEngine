@@ -24,7 +24,7 @@ struct Settings {
   post: u32,
   filter_epoch: u32,
   taps: u32,
-  lookup_taps: u32,
+  reserved_lookup: u32,
   reserved_count: u32,
   maximum_age: u32,
   short_hysteresis: f32,
@@ -32,7 +32,7 @@ struct Settings {
   reserved_hysteresis: f32,
   drift_scale: f32,
   radius: f32,
-  lookup_radius: f32,
+  reserved_radius: f32,
   normal_cosine: f32,
   plane_scale: f32,
   invalid_decay: f32,
@@ -209,44 +209,94 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, guide_normal: vec3f, 
   }
   return 0xffffffffu;
 }
-fn nearest_support(position: vec3f, normal: vec3f, identity: SupportIdentity) -> u32 {
-  var best = 0xffffffffu;
-  var best_distance = 3.402823466e38;
-  // Only a complete stochastic-lookup miss reaches this bounded recovery.
-  // Search addresses, never widen identity, normal, dual-plane or distance.
-  for (var c = 0u; c < ${plan.profile.cascades}u; c++) {
-    let scale = wf(27u + c * 4u);
-    if (!(scale > 0.0) || !scgi_inside_cascade(position, vec(8u), scale, ${plan.profile.resolution}u)) {
+struct Reconstruction {
+  coefficients: array<f32, 12>,
+  confidence: f32,
+  weight: f32,
+  maturity: f32,
+}
+fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity, c: u32) -> Reconstruction {
+  var result: Reconstruction;
+  let scale = wf(27u + c * 4u);
+  // The receiver can lie just beyond the allocation sphere while a stored
+  // representative lies inside it. Qualification is about the stored support,
+  // as in jittered source lookup, not a second receiver allocation gate.
+  if (!(scale > 0.0)) {
+    return result;
+  }
+  let origin = bitcast<vec3i>(vec3u(world[40u + c * 4u], world[41u + c * 4u], world[42u + c * 4u]));
+  let center = vec3i(floor(position / scale));
+  let primary_bin = vec2i(scgi_bin_coordinate(normal));
+  let radius = scale;
+  var nearest = 0xffffffffu;
+  var nearest_distance = 3.402823466e38;
+  for (var neighbor = 0u; neighbor < 27u; neighbor++) {
+    let coord = center + vec3i(i32(neighbor % 3u) - 1, i32((neighbor / 3u) % 3u) - 1, i32(neighbor / 9u) - 1);
+    let rel = coord - origin;
+    if (any(rel < vec3i(0)) || any(rel >= vec3i(${plan.profile.resolution}))) {
       continue;
     }
-    let origin = bitcast<vec3i>(vec3u(world[40u+c*4u], world[41u+c*4u], world[42u+c*4u]));
-    let center = vec3i(floor(position / scale));
-    for (var neighbor = 0u; neighbor < 27u; neighbor++) {
-      let coord = center + vec3i(i32(neighbor % 3u) - 1, i32((neighbor / 3u) % 3u) - 1, i32(neighbor / 9u) - 1);
-      let rel = coord - origin;
-      if (any(rel < vec3i(0)) || any(rel >= vec3i(${plan.profile.resolution}))) { continue; }
-      let r = ${plan.profile.resolution};
-      let xyz = ((coord % vec3i(r)) + vec3i(r)) % vec3i(r);
-      let cell = (c * ${plan.profile.resolution ** 3}u + u32((xyz.x * r + xyz.y) * r + xyz.z)) * 16u;
-      for (var direction = 0u; direction < 16u; direction++) {
-        let entry = MAP + (cell + direction) * 2u;
-        let slot = world[entry];
-        if (!live(slot) || (scratch[VALID + slot] & 1u) == 0u) { continue; }
-        let at = PATCH + slot * 76u;
-        if (world[at + 23u] != world[entry + 1u] || !valid(at) || world[at + 68u] != 0u ||
-            !supports(at, identity) || !compatible(at, position, normal, scale * max(1.0, settings.radius))) {
-          continue;
-        }
-        let delta = vec(at) - position;
-        let distance = dot(delta, delta);
-        if (distance < best_distance || (distance == best_distance && slot < best)) {
-          best = slot;
-          best_distance = distance;
-        }
+    let r = ${plan.profile.resolution};
+    let xyz = ((coord % vec3i(r)) + vec3i(r)) % vec3i(r);
+    let cell = (c * ${plan.profile.resolution ** 3}u + u32((xyz.x * r + xyz.y) * r + xyz.z)) * 16u;
+    // One representative per spatial cell, not one vote per occupied oct bin.
+    // Fold exactly as find_from; all candidate identities remain lossless.
+    for (var direction = 0u; direction < 9u; direction++) {
+      let step = (direction + 4u) % 9u;
+      var bin = primary_bin + vec2i(i32(step % 3u) - 1, i32(step / 3u) - 1);
+      if (bin.x < 0 || bin.x > 3) {
+        bin.x = select(-1 - bin.x, 7 - bin.x, bin.x > 3);
+        bin.y = 3 - bin.y;
       }
+      if (bin.y < 0 || bin.y > 3) {
+        bin.y = select(-1 - bin.y, 7 - bin.y, bin.y > 3);
+        bin.x = 3 - bin.x;
+      }
+      let entry = MAP + (cell + u32(bin.y * 4 + bin.x)) * 2u;
+      let slot = world[entry];
+      if (!live(slot) || (scratch[VALID + slot] & 1u) == 0u) {
+        continue;
+      }
+      let at = PATCH + slot * 76u;
+      if (world[at + 23u] != world[entry + 1u] || !valid(at) || world[at + 68u] != 0u ||
+          !supports(at, identity) || !compatible(at, position, normal, radius)) {
+        continue;
+      }
+      let delta = vec(at) - position;
+      let distance = dot(delta, delta);
+      if (distance < nearest_distance) {
+        nearest = slot;
+        nearest_distance = distance;
+      }
+      let radial = max(0.0, 1.0 - distance / (radius * radius));
+      let weight = radial * radial;
+      if (weight > 0.0) {
+        let fraction = weight / (result.weight + weight);
+        for (var i = 0u; i < 12u; i++) {
+          let value = select(bitcast<f32>(scratch[A1 + slot * 12u + i]), wf(at + 52u + i), settings.post != 0u);
+          result.coefficients[i] = interpolate(result.coefficients[i], value, fraction);
+        }
+        result.confidence = interpolate(result.confidence, wf(at + 35u), fraction);
+        // Maturity affects only the normalized fine/coarse support mixture,
+        // never multiplies irradiance or turns a valid black sample invalid.
+        result.maturity = interpolate(result.maturity, clamp(f32(world[at + 24u]) / 8.0, 0.125, 1.0), fraction);
+        result.weight += weight;
+        atomicMax(&control[16u + slot], settings.frame);
+      }
+      break;
     }
   }
-  return best;
+  if (result.weight == 0.0 && nearest != 0xffffffffu) {
+    let at = PATCH + nearest * 76u;
+    for (var i = 0u; i < 12u; i++) {
+      result.coefficients[i] = select(bitcast<f32>(scratch[A1 + nearest * 12u + i]), wf(at + 52u + i), settings.post != 0u);
+    }
+    result.confidence = wf(at + 35u);
+    result.maturity = clamp(f32(world[at + 24u]) / 8.0, 0.125, 1.0);
+    result.weight = 1.0;
+    atomicMax(&control[16u + nearest], settings.frame);
+  }
+  return result;
 }
 @compute @workgroup_size(64) fn qualify(@builtin(global_invocation_id) id: vec3u) {
   if (!live(id.x)) {
@@ -465,77 +515,38 @@ fn nearest_support(position: vec3f, normal: vec3f, identity: SupportIdentity) ->
   let position = vec3f(anchor.positionValid[0], anchor.positionValid[1], anchor.positionValid[2]);
   let normal = vec3f(anchor.normal[0], anchor.normal[1], anchor.normal[2]);
   let identity = receiver_support(anchor.receiverReference);
-  let center = find_from(position, position, normal, normal, identity, true);
-  var cascade = ${plan.profile.cascades - 1}u;
-  if (center != 0xffffffffu) {
-    let at = PATCH+center*76u;
-    cascade = world[at+21u];
-  } else {
-    for (var c = 0u; c < ${plan.profile.cascades}u; c++) {
-      let origin = bitcast<vec3i>(vec3u(world[40u+c*4u], world[41u+c*4u], world[42u+c*4u]));
-      let local = position/wf(27u+c*4u)-vec3f(origin);
-      if (all(local >= vec3f(0.0)) && all(local < vec3f(${plan.profile.resolution}.0))) {
-        cascade = c;
-        break;
-      }
-    }
-  }
-  // Same instance/Product, not same primitive: spatial interpolation must not
-  // punch holes at ordinary triangle boundaries.
-  let scale = wf(27u+cascade*4u);
-  let basis = tangent(normal);
-  let receiver_seed = scgi_patch_seed(settings.segment_first + index, 0u);
   var result: array<f32, 12>;
   var total = 0.0;
   var confidence = 0.0;
-  for (var tap = 0u; tap <= settings.lookup_taps; tap++) {
-    var slot = center;
-    var tap_weight = 0.01;
-    var sample_position = position;
-    var sample_normal = normal;
-    if (tap != 0u) {
-      // Receiver-fixed phase; independent positional and cone-direction dimensions.
-      let jitter = scgi_kronecker2(receiver_seed, tap - 1u, 0u, 5u) * 2.0 - 1.0;
-      let cone = scgi_kronecker2(receiver_seed, tap - 1u, 0u, 6u);
-      let z = 1.0 - cone.x * 0.1;
-      let r = sqrt(max(0.0, 1.0 - z * z));
-      let angle = cone.y * 6.283185307179586;
-      sample_position = position + (basis[0] * jitter.x + basis[1] * jitter.y) * scale * settings.lookup_radius;
-      sample_normal = basis[0] * (r * cos(angle)) + basis[1] * (r * sin(angle)) + normal * z;
-      slot = find_from(sample_position, position, sample_normal, normal, identity, true);
-      tap_weight = 1.0;
-    }
-    if (slot == 0xffffffffu || (scratch[VALID+slot]&1u) == 0u) {
+  var remaining = 1.0;
+  for (var c = 0u; c < ${plan.profile.cascades}u; c++) {
+    let support = reconstruct_cascade(position, normal, identity, c);
+    if (support.weight == 0.0) {
       continue;
     }
-    {
-      let selected = slot;
-      let weight = tap_weight;
-      let b = PATCH+selected*76u;
-      let next = total+weight;
-      // Separate reduction avoids racing writes to shared patch last-access.
-      atomicMax(&control[16u+selected], settings.frame);
-      for (var i = 0u; i<12u; i++) {
-        let value = select(bitcast<f32>(scratch[A1+selected*12u+i]), wf(b+52u+i), settings.post != 0u);
-        result[i] = interpolate(result[i], value, weight/next);
+    let scale = wf(27u + c * 4u);
+    let radius = scale * (${plan.profile.resolution}.0 * 0.5 - 0.5);
+    // Retain a qualified outer-edge sample when no coarser support exists;
+    // normalization preserves its energy. Never manufacture support outside
+    // the candidate's exact identity/plane/radius acceptance.
+    let edge = max(0.001, clamp((radius - length(position - vec(8u))) / scale, 0.0, 1.0));
+    let blend = support.maturity * edge;
+    let weight = remaining * blend;
+    if (weight > 0.0) {
+      let fraction = weight / (total + weight);
+      for (var i = 0u; i < 12u; i++) {
+        result[i] = interpolate(result[i], support.coefficients[i], fraction);
       }
-      confidence = interpolate(confidence, wf(b+35u), weight/next);
-      total = next;
+      confidence = interpolate(confidence, support.confidence, fraction);
+      total += weight;
+    }
+    remaining *= 1.0 - blend;
+    if (remaining <= 0.000001) {
+      break;
     }
   }
   if (total == 0.0) {
     atomicAdd(&control[2u], 1u);
-    let selected = nearest_support(position, normal, identity);
-    if (selected != 0xffffffffu) {
-      let at = PATCH + selected * 76u;
-      for (var i = 0u; i < 12u; i++) {
-        result[i] = select(bitcast<f32>(scratch[A1 + selected * 12u + i]), wf(at + 52u + i), settings.post != 0u);
-      }
-      confidence = wf(at + 35u);
-      total = 1.0;
-      atomicMax(&control[16u + selected], settings.frame);
-      atomicAdd(&control[3u], 1u);
-    }
   }
   if (total == 0.0 || !legal(result)) {
     return;

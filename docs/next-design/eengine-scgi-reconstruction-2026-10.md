@@ -260,3 +260,26 @@ field保持原center0.01+独立position/cone所有tap与归一；只有原查询
 Cost Card：不新增persistent buffer；需求每H增加整数乘/模，CPU每extent一次互质搜索；兼容cache少写代表，必要重定位ADD reset/seed/cohort重新收敛，阈值限制反复追逐中心。field正常路径不增lookup，仅invalid lane最坏ADD `cascades*27*16`个map读及候选拒绝；0/50/100%invalid分别0/0.5H/H fallback，最坏必须测量，不能称免费。Native仅零有效tap时ADD center和最多8邻点，既有halo/目录不增；完整最坏11候选比2有税，必须报告触发率/时间而非以删除黑洞当净提速。若fallback成本失控，须改实际搜索执行而非丢像素/放宽资格。diagnostic availability/support读取真实重建结果，不用confidence冒充有效域。
 
 验证按同预算720p/1080p原Cornell和固定新表面相机路径，逐帧coverage、同世界/屏幕静止统计、边角缺口与normal/thin/HDR；数学/布局/abort/capacity与全部目录route独立oracle，真实Gather共享继续保无反馈。全局光照仍需多跳/统计收敛，不承诺第一帧全局物理真值或无限精细接触。完成后如实保未能消除的噪声/支持限制，不改曝光/加灯/改模型。
+
+
+## 13. R9 连续运动画质修复
+
+R8覆盖率验收不能证明radiance稳定。用户再次授权多视图诊断与修复；90个受控逐提交camera pose（原场景/transport预算不变）观察field覆盖最低99.21%，但原始field已存在screen-fixed稀疏支持颗粒，90提交1361次center-seeking relocation，返回原pose后平均field仍从0.653到再暖128提交0.728。整屏均值含视角/支持变化，不作物理误差。诊断必须区分invalid、valid-dark、空间估计方差、AA，不再只凭coverage关闭画质问题。
+
+来源重新核读Unity固定UCL `ScreenResolveLookup/ScreenResolveUpsampling/SpatialFiltering/TemporalFiltering`（Reference only）；另外核读WickedEngine MIT `df44c3db4c4927492bc9c791eac715d98d7ed091` 的 `surfel_coverageCS::gather_surfel`、`ShaderInterop_SurfelGI::surfel_geometry_weight`、`surfel_denoiseCS`。后者的normalized compact radial support、输出侧几何引导去噪是行为Reference，不直接移植其moments/随机surfels/temporal/框架。本轮不增加screen history或a-trous产品，不用64帧fade-in掩盖用户的慢铺光。
+
+局部替换整个screen reconstruction闭包（不是增加第二profile）：field不再用screen-index随机position/cone的6tap估计，改每cascade邻接3³cell的有界、与屏幕像素编号无关的紧支撑归一重建。每cell选择原折叠oct相邻bin内第一个合格rank0代表，仍精确11lane/epoch/generation/normal/双plane/原scale距离拒绝；半径内权重 `(1-distance²/radius²)²`，边界为零，必要时保最近合格中心作零权极限，不跨面补光。细层真实cohort不足8时，只在有合法粗层的归一support mixture里平滑交接；没有粗层仍输出细层原能量，不以confidence压暗，不保留已失效surface历史。照明变化仍由原epoch/dirty重启，linear HDR/SH保持。
+
+Native改为receiver中心坐标的4点bilinear、加原normal/plane权重；全部tap沿原exact frame slot/Visibility/双plane资格，边界全miss仍走原中心/8邻点/两点半径5的有界安全搜索。SH仍在shaded normal求值、Gather signed correction使用同样权重，无第二次材质求值。半径5/halo和64B产品、所有full/stripe/remap/seed/Gather consumer不变。退休lookupTaps/lookupRadius控制与源两点随机正常路径，不留下无效UI开关。A1世界随机空间filter和A0/A2 source-derived统计不改。
+
+健康代表的cell中心改进不再作为搬迁理由；同cell内同完整依赖/normal/双plane只touch；tangent距离超重建radius只表示该receiver无直接支持，不得当作owner失效而替换健康代表。consumer距离资格完全不变。原代表validator仍在每次消费前核对完整identity/affine/material；不相容必须reset/replace。持续无有效cohort且fault的8帧重试仍能换数值原点、重置版本并保attempt serial。不是永不刷新几何，也不在新位置混旧历史。
+
+Cost Card（实现前）：无新persistent/transient像素产品、binding、dispatch或GPU读回；删除H×(center+random taps)重复find及全miss额外27×16搜索，新增每H最坏C×27cell×9折叠bin map候选、compact radial ALU和受控coarse接续；成熟细层即可停止coarse。0/50/100%无支持域仍须完整有界搜索，不能丢像素换性能。Native正常4候选对旧2候选是明确ADD，zero-support bounded recovery只在必要时执行；halo不变。不承诺净提速，测原场景实际GPU与CPU成本后记录。拒绝为降成本删薄面身份或降低transport预算。
+
+执行两块实际工作：先一起闭合cache代表、field、Native和全部控制/测试；再集中做独立非恒定/HDR/每身份lane/薄面/abort与真实Gather/routes、720p/1080p逐提交连续移动/返回/暖态多视图。逐帧支持和固定pose参考误差、空间高频/时间变化分别报告；同视角不同MC流不冒称无偏truth。仍有粗cache细节/MC低频误差或缺主点光阴影须保留，不以滤平图像宣称AAA或源性能等价。
+
+
+R9追加源头初值：sparse new/reset seed先从已提交previous A0数值role按同完整11lane、lifetime/transport/epoch、normal/双plane/scale距离寻找同层或粗层成熟（真实cohort>=8）support；只初始化effective16/real0，绝不把另一个本次seed当输入。原screen reprojection仍作为无世界支持时的后续初始化，不覆盖已合格world seed。read previous A0而非过滤后的screen/A2避免形成额外空间反馈；current dirty/relocated source版本不符则拒绝。普通camera cut允许兼容world，light/material/geometry epoch仍拒绝。新增一条GPU indirect sparse dispatch、3个SSBO共既有buffer，最坏newCount×C×27×9 map，zero-newCount不执行invocation；不加history产品、不增加submit，不给新暴露surface凭空造光。
+
+
+R9完整小房间验证发现边界语义回归：原source lookup对jittered sample做cascade范围判断，receiver可在球外而存储support在球内；连续重建若先拒绝球外receiver会错误丢掉合法支持。修为只验证存储map/generation/当前依赖与receiver→support原有限距离/双plane，邻接地址仍在完整grid范围内；最后层/无粗层的归一权不因球边界变零。不是扩展allocation sphere或放宽薄面距离。原失败保持，所有语义source控制必须重新跑，不能将漏emitter/shadow归为稀疏偶然。

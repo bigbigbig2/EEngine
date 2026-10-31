@@ -27,9 +27,7 @@ const filterSettings = {
   spatial: false,
   post: false,
   spatialTaps: 0,
-  lookupTaps: 0,
   spatialRadius: 1,
-  lookupRadius: 1,
   normalCosine: 0.9,
   planeDistanceScale: 0.02,
   shortHysteresis: 0.5,
@@ -338,22 +336,36 @@ export async function runScgiCacheGpuOracle(device) {
     const original = state.live[0];
     state = await step(owner, 2, [request(0.5, 1, 1)], { raw: true });
     check(
-      state.live[0].x === 0.5 &&
-        state.live[0].primitive === 1 &&
-        state.live[0].version === original.version + 1 &&
+      state.live[0].x === Math.fround(0.01) &&
+        state.live[0].primitive === 0 &&
+        state.live[0].version === original.version &&
         state.live[0].generation === original.generation &&
-        state.live[0].count === 1 &&
-        state.live[0].effective === 1,
-      "meaningful center improvement refreshes geometry but restarts its numerical history"
+        state.live[0].count === 2 &&
+        state.live[0].effective === 2,
+      "healthy representative retains its exact spatial history despite center improvement"
     );
     const centeredVersion = state.live[0].version;
     state = await step(owner, 3, [request(0.75, 1, 2)], { raw: true });
     check(
-      state.live[0].x === 0.5 &&
-        state.live[0].primitive === 1 &&
-        state.live[0].count === 2 &&
+      state.live[0].x === Math.fround(0.01) &&
+        state.live[0].primitive === 0 &&
+        state.live[0].count === 3 &&
         state.live[0].version === centeredVersion,
       "worse winner only touches the stable representative"
+    );
+    owner = await create();
+    const cornerRequest = request(0.99);
+    new Float32Array(cornerRequest.buffer, cornerRequest.byteOffset)[1] = 0.99;
+    const startRequest = request(0.01);
+    new Float32Array(startRequest.buffer, startRequest.byteOffset)[1] = 0.01;
+    state = await step(owner, 1, [startRequest], { raw: true });
+    const cornerVersion = state.live[0].version;
+    state = await step(owner, 2, [cornerRequest], { raw: true });
+    check(
+      state.live[0].x === Math.fround(0.01) &&
+        state.live[0].version === cornerVersion &&
+        state.live[0].count === 2,
+      "same-cell tangent distance beyond reconstruction footprint does not evict healthy same-surface owner"
     );
     owner = await create();
     state = await step(owner, 1, [request(0.5)]);
@@ -376,7 +388,7 @@ export async function runScgiCacheGpuOracle(device) {
       "age-bounded failed representative may relocate without advancing or resetting attempt serial"
     );
     results.push(
-      "center-seeking spatial history reset, stable compatible touch and bounded failed-origin retry"
+      "healthy spatial history retention, stable compatible touch and bounded failed-origin retry"
     );
 
     owner = await create();

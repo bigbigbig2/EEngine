@@ -1,14 +1,12 @@
-import { SCGI_SAMPLING_WGSL } from "../render/gi/ScgiSampling.js";
 import { SCGI_ABI_WGSL, SCGI_IRRADIANCE_WGSL } from "../render/gi/ScgiAbi.js";
 
 /** Invocation-private receiver facts, existing directory binding only. SH is
  * evaluated at the shaded normal after guide tests at the geometric normal. */
 export const SCGI_NATIVE_WGSL = /* wgsl */ `
 ${SCGI_ABI_WGSL}
-${SCGI_SAMPLING_WGSL}
 ${SCGI_IRRADIANCE_WGSL}
 // Only the exact anchor source invocation owns this 48B record. World-only SH
-// comes from that receiver, before disk reconstruction or residual injection.
+// comes from that receiver, before spatial reconstruction or residual injection.
 fn scgi_native_source(pixel: vec2u, diffuse: vec3f, occlusion: f32,
     emission: vec3f, underlayer: f32, normal: vec3f, flags: u32) {
   if (lighting_ranges.source.w == 0u) { return; }
@@ -78,26 +76,33 @@ fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
   }
   scgi_reactivity = f32(lighting_ranges.extent_debug.w != 0u);
   let base = vec2i(pixel / 2u);
-  let receiver_seed = scgi_patch_seed(pixel.y * settings.dimensions.x + pixel.x, 0u);
-  let phase = scgi_kronecker2(receiver_seed, 0u, 0u, 7u).x * 6.283185307179586;
+  let coordinate = (vec2f(pixel) - vec2f(0.5)) * 0.5;
+  let lower = vec2i(floor(coordinate));
+  let fraction = fract(coordinate);
   var coefficients: array<f32, 12>;
   var total = 0.0;
   var confidence = 0.0;
   var correction: array<f32, 12>;
-  for (var tap = 0u; tap < 11u; tap++) {
-    // Preserve the disk estimator wherever it has support. Only a complete
-    // miss searches center then its immediate 8-neighborhood, with identical
-    // instance/Visibility/plane qualification and no cross-surface fallback.
-    if (tap >= 2u && total > 0.0) { break; }
-    let angle = phase + f32(tap) * 2.399963229728653;
-    let radius = sqrt(f32(tap + 1u) * 0.5) * 5.0;
-    var sample_pixel = base + vec2i(vec2f(sin(angle), cos(angle)) * radius);
-    if (tap == 2u) { sample_pixel = base; }
-    if (tap > 2u) {
-      let ring = tap - 3u;
+  for (var tap = 0u; tap < 15u; tap++) {
+    if (tap >= 4u && total > 0.0) { break; }
+    var sample_pixel = base;
+    var spatial_weight = 1.0;
+    if (tap < 4u) {
+      let corner = vec2u(tap & 1u, tap >> 1u);
+      sample_pixel = lower + vec2i(corner);
+      let weights = select(vec2f(1.0) - fraction, fraction, corner != vec2u(0u));
+      spatial_weight = weights.x * weights.y;
+    } else if (tap < 6u) {
+      // Only zero-support receivers search the existing radius-5 halo.
+      let angle = f32(tap - 4u) * 2.399963229728653;
+      let radius = sqrt(f32(tap - 3u) * 0.5) * 5.0;
+      sample_pixel = base + vec2i(vec2f(sin(angle), cos(angle)) * radius);
+    } else if (tap > 6u) {
+      let ring = tap - 7u;
       let linear = ring + u32(ring >= 4u);
       sample_pixel = base + vec2i(i32(linear % 3u) - 1, i32(linear / 3u) - 1);
     }
+    if (spatial_weight <= 0.0) { continue; }
     if (any(sample_pixel < vec2i(0)) || any(sample_pixel >= vec2i(lighting_ranges.gi.xy))) { continue; }
     let half_pixel = vec2u(sample_pixel);
     let origin = lighting_ranges.remap.yz;
@@ -159,7 +164,7 @@ fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
     // conservative dual-plane and exact-instance rejection (Local safety).
     let plane_distance = abs(dot(delta, scgi_receiver_normal));
     let plane_weight = select(32.0, min(1.0 / max(plane_distance, 1e-20), 32.0), plane_distance > 0.0);
-    let weight = max(0.0, dot(guide_normal, scgi_receiver_normal)) * plane_weight + 0.01;
+    let weight = (max(0.0, dot(guide_normal, scgi_receiver_normal)) * plane_weight + 0.01) * spatial_weight;
     var packed: array<u32, 8>;
     for (var word = 0u; word < 8u; word++) {
       packed[word] = lighting_directory[at + word];

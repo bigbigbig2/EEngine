@@ -2,6 +2,7 @@ import { PRIMARY_SURFACE_MOTION_WGSL } from "./primary_surface_motion.js";
 import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../render/gi/ScgiReceiverSnapshot.js";
 import { scgiDemandWgsl } from "../render/gi/ScgiDemand.js";
 import { SCGI_FILTERING_WGSL } from "../render/gi/ScgiFiltering.js";
+import { SCGI_SPATIAL_WGSL } from "../render/gi/ScgiSpatial.js";
 import { SCGI_ABI, SCGI_ABI_WGSL, SCGI_IRRADIANCE_WGSL } from "../render/gi/ScgiAbi.js";
 import type { ScgiAllocationPlan } from "../render/gi/ScgiCapacity.js";
 import { surfaceGeometryCompletionWgsl } from "./surface_geometry_completion.js";
@@ -250,6 +251,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
   }
   let at = ${patch}u + slot * ${SCGI_ABI.patch.stride / 4}u;
+  if (world[at + 39u] != 0u) { return; }
   let source = scratch[${sources}u + slot];
   if source == 0u || world[${state}u + slot * 4u + 3u] == 0u || world[at + 68u] != 0u {
     return;
@@ -346,6 +348,143 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   world[${state}u + slot * 4u + 1u] = 0u;
   world[at + 69u] = 1u;
   for(var lane=0u;lane<4u;lane++) {world[at+64u+lane]=world[4u+lane];}
+}
+`;
+}
+
+/** Sparse spatial initialization reads only the committed A0 numeric role.
+ * Candidate writes cannot become another seed's input in this dispatch. */
+export function scgiWorldSeedWgsl(plan: ScgiAllocationPlan): string {
+  const patch = plan.world.ranges.patches!.offset / 4;
+  const state = plan.world.ranges.cacheState!.offset / 4;
+  const map = plan.world.ranges.map!.offset / 4;
+  const seeds = plan.scratch.ranges.seedList!.offset / 4;
+  const count = plan.scratch.ranges.cacheControl!.offset / 4 + 35;
+  const numeric = plan.numeric.ranges.irradiance!.offset / 4;
+  return /* wgsl */ `
+${SCGI_SPATIAL_WGSL}
+${SCGI_FILTERING_WGSL}
+@group(0) @binding(0) var<storage, read_write> world: array<u32>;
+@group(0) @binding(1) var<storage, read> scratch: array<u32>;
+@group(0) @binding(2) var<storage, read> previous: array<u32>;
+fn value(at: u32) -> vec3f {
+  return bitcast<vec3f>(vec3u(world[at], world[at + 1u], world[at + 2u]));
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= min(scratch[${count}u], ${plan.profile.patches}u) || world[15u] != 0u || previous[15u] != 0u) {
+    return;
+  }
+  for (var lane = 1u; lane < 8u; lane++) {
+    if (lane != 3u && world[lane] != previous[lane]) {
+      return;
+    }
+  }
+  let slot = scratch[${seeds}u + id.x];
+  if (slot >= ${plan.profile.patches}u) {
+    return;
+  }
+  let at = ${patch}u + slot * 76u;
+  if (world[${state}u + slot * 4u + 3u] == 0u || world[at + 39u] != 0u) {
+    return;
+  }
+  let position = value(at);
+  let normal = value(at + 4u);
+  let bin = vec2i(scgi_bin_coordinate(normal));
+  var coefficients: array<f32, 12>;
+  var total = 0.0;
+  for (var c = world[at + 21u]; c < ${plan.profile.cascades}u; c++) {
+    let scale = bitcast<f32>(world[27u + c * 4u]);
+    if (!(scale > 0.0) || !scgi_inside_cascade(position, value(8u), scale, ${plan.profile.resolution}u)) {
+      continue;
+    }
+    let center = vec3i(floor(position / scale));
+    let origin = bitcast<vec3i>(vec3u(world[40u + c * 4u], world[41u + c * 4u], world[42u + c * 4u]));
+    for (var neighbor = 0u; neighbor < 27u; neighbor++) {
+      let coord = center + vec3i(i32(neighbor % 3u) - 1, i32((neighbor / 3u) % 3u) - 1, i32(neighbor / 9u) - 1);
+      let rel = coord - origin;
+      if (any(rel < vec3i(0)) || any(rel >= vec3i(${plan.profile.resolution}))) {
+        continue;
+      }
+      let r = ${plan.profile.resolution};
+      let xyz = ((coord % vec3i(r)) + vec3i(r)) % vec3i(r);
+      let cell = (c * ${plan.profile.resolution ** 3}u + u32((xyz.x * r + xyz.y) * r + xyz.z)) * 16u;
+      for (var direction = 0u; direction < 9u; direction++) {
+        let step = (direction + 4u) % 9u;
+        var selected = bin + vec2i(i32(step % 3u) - 1, i32(step / 3u) - 1);
+        if (selected.x < 0 || selected.x > 3) {
+          selected.x = select(-1 - selected.x, 7 - selected.x, selected.x > 3);
+          selected.y = 3 - selected.y;
+        }
+        if (selected.y < 0 || selected.y > 3) {
+          selected.y = select(-1 - selected.y, 7 - selected.y, selected.y > 3);
+          selected.x = 3 - selected.x;
+        }
+        let entry = ${map}u + (cell + u32(selected.y * 4 + selected.x)) * 2u;
+        let candidate = world[entry];
+        if (candidate >= ${plan.profile.patches}u || candidate == slot || world[${state}u + candidate * 4u + 3u] == 0u) {
+          continue;
+        }
+        let source = ${patch}u + candidate * 76u;
+        let old = ${numeric}u + candidate * 16u;
+        if (world[source + 23u] != world[entry + 1u] || previous[old] != world[source + 23u] ||
+            previous[old + 1u] != world[source + 31u] || previous[old + 3u] == 0u || previous[old + 2u] < 8u) {
+          continue;
+        }
+        // Version rejection precedes the mutable dirty lane: this excludes
+        // every other target of this dispatch before any seed writes are read.
+        if (world[${state}u + candidate * 4u + 1u] != 0u) {
+          continue;
+        }
+        var matches = true;
+        for (var lane = 0u; lane < 12u; lane++) {
+          if (scgi_support_identity_lane(lane) && world[at + 8u + lane] != world[source + 8u + lane]) {
+            matches = false;
+          }
+        }
+        let delta = value(source) - position;
+        let source_normal = value(source + 4u);
+        let tolerance = scale * 0.02;
+        let d2 = dot(delta, delta) / (scale * scale);
+        if (!matches || dot(normal, source_normal) < 0.9 || abs(dot(delta, normal)) > tolerance ||
+            abs(dot(delta, source_normal)) > tolerance || d2 >= 1.0) {
+          continue;
+        }
+        let weight = (1.0 - d2) * (1.0 - d2);
+        let fraction = weight / (total + weight);
+        for (var lane = 0u; lane < 12u; lane++) {
+          coefficients[lane] = coefficients[lane] * (1.0 - fraction) + bitcast<f32>(previous[old + 4u + lane]) * fraction;
+        }
+        total += weight;
+        break;
+      }
+    }
+    if (total > 0.0) {
+      break;
+    }
+  }
+  if (total == 0.0) {
+    return;
+  }
+  for (var lane = 0u; lane < 12u; lane++) {
+    if (!(abs(coefficients[lane]) <= 3.402823466e38)) {
+      return;
+    }
+  }
+  for (var lane = 0u; lane < 3u; lane++) {
+    world[at + 32u + lane] = bitcast<u32>(coefficients[lane]);
+  }
+  for (var lane = 0u; lane < 12u; lane++) {
+    world[at + 40u + lane] = bitcast<u32>(coefficients[lane]);
+    world[at + 52u + lane] = bitcast<u32>(coefficients[lane]);
+  }
+  world[at + 39u] = SCGI_SEED_COUNT;
+  world[at + 35u] = bitcast<u32>(0.25);
+  world[at + 69u] = 1u;
+  world[${state}u + slot * 4u + 1u] = 0u;
+  for (var lane = 0u; lane < 4u; lane++) {
+    world[at + 64u + lane] = world[4u + lane];
+  }
 }
 `;
 }

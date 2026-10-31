@@ -15,9 +15,7 @@ export const filterSettings = {
   spatial: false,
   post: false,
   spatialTaps: 16,
-  lookupTaps: 8,
   spatialRadius: 1.5,
-  lookupRadius: 0.5,
   normalCosine: 0.95,
   planeDistanceScale: 0.02,
   shortHysteresis: 0.5,
@@ -92,7 +90,6 @@ export async function runScgiFilterGpuOracle(device) {
     geometryEpoch = 1,
     filterEpoch = 1,
     radius = 1.5,
-    lookupTaps = 8,
     missing = 0,
     camera = [0, 0, 0],
     before,
@@ -229,7 +226,6 @@ export async function runScgiFilterGpuOracle(device) {
       post,
       geometryEpoch,
       filterEpoch,
-      lookupTaps,
       spatialRadius: radius
     });
     after?.(tx);
@@ -521,7 +517,6 @@ export async function runScgiFilterGpuOracle(device) {
     scene++;
     const nearbyOnly = await run({
       positions: [[0.95, 0.4, 0]],
-      lookupTaps: 128,
       before: (tx) => {
         tx.command.uploadRegions([
           {
@@ -535,7 +530,7 @@ export async function runScgiFilterGpuOracle(device) {
     assert.equal(
       nearbyOnly.field[11] & 3,
       3,
-      `jitter supports field even without center patch ${JSON.stringify({ fault: nearbyOnly.fault, patches: nearbyOnly.patches, header: Array.from(nearbyOnly.wf.slice(24, 40)) })}`
+      `continuous neighborhood supports field even without center patch ${JSON.stringify({ fault: nearbyOnly.fault, patches: nearbyOnly.patches, header: Array.from(nearbyOnly.wf.slice(24, 40)) })}`
     );
     scene++;
     const receiverPosition = [0.9, 0.9, 0];
@@ -547,7 +542,6 @@ export async function runScgiFilterGpuOracle(device) {
         [1.2, 1.2, 0]
       ],
       radius: 1,
-      lookupTaps: 8,
       rawBySlot: true,
       before: (tx) =>
         tx.command.uploadRegions([
@@ -558,53 +552,82 @@ export async function runScgiFilterGpuOracle(device) {
           }
         ])
     });
-    const hash = (n) => {
-      let x = BigInt.asUintN(32, n);
-      x = BigInt.asUintN(32, (x ^ (x >> 16n)) * 0x7feb352dn);
-      x = BigInt.asUintN(32, (x ^ (x >> 15n)) * 0x846ca68bn);
-      return BigInt.asUintN(32, x ^ (x >> 16n));
-    };
-    const receiverSeed = hash(hash(0n));
-    const alpha = [3242174889n, 2447445414n, 3316612456n, 1538627358n];
-    const qrng = (index, dimension) =>
-      Number(
-        BigInt.asUintN(
-          32,
-          receiverSeed +
-            3646589397n * BigInt(Math.floor(dimension / 4)) +
-            alpha[dimension % 4] * ((BigInt(index) + receiverSeed) & 1048575n)
-        ) >> 8n
-      ) / 16777216;
-    const accepted = [];
-    const lookup = (x, y) =>
-      nonconstant.patches.find(
-        (p) =>
-          Math.floor(p.position[0]) === Math.floor(x) &&
-          Math.floor(p.position[1]) === Math.floor(y) &&
-          Math.hypot(p.position[0] - receiverPosition[0], p.position[1] - receiverPosition[1]) <= 1
-      );
-    const center = lookup(...receiverPosition);
-    assert.ok(center, "nonconstant oracle includes the weak center0.01 contribution");
-    if (center) accepted.push([center, 0.01]);
-    for (let i = 0; i < 8; i++) {
-      const x = receiverPosition[0] + (qrng(i, 10) * 2 - 1) * 0.5;
-      const y = receiverPosition[1] + (qrng(i, 11) * 2 - 1) * 0.5;
-      const sample = lookup(x, y);
-      if (sample) accepted.push([sample, 1]);
-    }
-    assert.ok(
-      accepted.length > 1 && new Set(accepted.map(([p]) => p.slot)).size > 1,
-      "nonconstant screen reconstruction actually mixes distinct support"
-    );
+    // Independent f64 compact radial reconstruction. Fixture lies on one
+    // plane in the fine cascade; exact support radius is one world unit.
+    const accepted = nonconstant.patches.flatMap((p) => {
+      const d2 = (p.position[0] - receiverPosition[0]) ** 2 + (p.position[1] - receiverPosition[1]) ** 2;
+      return d2 < 1 ? [[p, (1 - d2) ** 2]] : [];
+    });
+    assert.ok(accepted.length > 1, "nonconstant field mixes distinct geometric support");
     const reference =
-      accepted.reduce((sum, [p, w]) => sum + p.a0[0] * w, 0) / accepted.reduce((sum, [p, w]) => sum + w, 0);
+      accepted.reduce((sum, [p, weight]) => sum + p.a0[0] * weight, 0) /
+      accepted.reduce((sum, [, weight]) => sum + weight, 0);
     const decodedNonconstant = unpackScgiIrradiance(
       nonconstant.field.slice(0, 8),
       2 ** (((nonconstant.field[11] >>> 2) & 255) - 126)
     );
     assert.ok(
       Math.abs(decodedNonconstant[0] - reference) < 0.0025 * reference,
-      `receiver-fixed independent position/cone sampling and center0.01 normalized nonconstant lookup ${JSON.stringify({ reference, actual: decodedNonconstant[0], accepted: accepted.map(([p, w]) => [p.slot, w]), patches: nonconstant.patches })}`
+      `continuous compact radial normalized nonconstant lookup ${JSON.stringify({ reference, actual: decodedNonconstant[0], accepted: accepted.map(([p, w]) => [p.slot, w]), patches: nonconstant.patches })}`
+    );
+    // Identical physical receivers at different screen addresses must receive
+    // identical coefficients, including every packed directional lane.
+    assert.deepEqual(
+      nonconstant.field.slice(16, 24),
+      nonconstant.field.slice(32, 40),
+      "screen address does not choose another stochastic support set"
+    );
+    scene++;
+    const transitionPosition = [3.4, 0.1, 0.1];
+    const transition = await run({
+      positions: [
+        [3.3, 0.1, 0.1],
+        [4.1, 0.1, 0.1]
+      ],
+      rawBySlot: true,
+      before: (tx) => {
+        tx.command.uploadRegions([
+          {
+            destination: tx.publication.anchors[0].buffer,
+            destinationOffset: 0,
+            bytes: new Uint8Array(new Float32Array([...transitionPosition, 1]).buffer)
+          }
+        ]);
+      }
+    });
+    const fine = transition.patches.find((p) => p.cascade === 0),
+      coarse = transition.patches.find((p) => p.cascade === 1);
+    assert.ok(fine && coarse, "fine/coarse support fixture");
+    const fineWeight = Math.max(0.001, Math.min(1, 3.5 - Math.hypot(...transitionPosition))) * 0.125;
+    const coarseWeight = (1 - fineWeight) * 0.125;
+    const expectedTransition =
+      (fine.a0[0] * fineWeight + coarse.a0[0] * coarseWeight) / (fineWeight + coarseWeight);
+    const transitionValue = unpackScgiIrradiance(
+      transition.field.slice(0, 8),
+      2 ** (((transition.field[11] >>> 2) & 255) - 126)
+    );
+    assert.ok(
+      Math.abs(transitionValue[0] - expectedTransition) < 0.0025 * expectedTransition,
+      "immature fine/coarse mixture normalizes full irradiance instead of multiplying energy by maturity"
+    );
+    scene++;
+    const outsideReceiver = await run({
+      positions: [[3.3, 0.1, 0.1]],
+      camera: [0, 0, 0],
+      before: (tx) => {
+        tx.command.uploadRegions([
+          {
+            destination: tx.publication.anchors[0].buffer,
+            destinationOffset: 0,
+            bytes: new Uint8Array(new Float32Array([3.7, 0.1, 0.1, 1]).buffer)
+          }
+        ]);
+      }
+    });
+    assert.equal(
+      outsideReceiver.field[11] & 3,
+      3,
+      "receiver outside fine allocation sphere retains qualified nearby stored support"
     );
     const remote = await run({ positions: [[0.95, 0.4, 0]], valid: false, geometryEpoch: 2 });
     assert.ok(
@@ -615,7 +638,6 @@ export async function runScgiFilterGpuOracle(device) {
     scene++;
     const boundary = await run({
       positions: [[0.2, 0.2, 1e-7]],
-      lookupTaps: 1,
       before: (tx) => {
         tx.command.uploadRegions([
           {
@@ -631,7 +653,6 @@ export async function runScgiFilterGpuOracle(device) {
     const southSeam = await run({
       positions: [[0.2, 0.2, 0.1]],
       normals: [[0.0001, 0.0001, -Math.sqrt(1 - 2e-8)]],
-      lookupTaps: 1,
       before: (tx) =>
         tx.command.uploadRegions([
           {
@@ -653,7 +674,6 @@ export async function runScgiFilterGpuOracle(device) {
         [0, 0, 1]
       ],
       identities: [otherIdentity, identity],
-      lookupTaps: 8,
       before: (tx) =>
         tx.command.uploadRegions([
           {
@@ -672,7 +692,6 @@ export async function runScgiFilterGpuOracle(device) {
       scene++;
       const recovery = await run({
         positions: [[1.01, 0.2, 0.1]],
-        lookupTaps: 0,
         before: (tx) => {
           const regions = [
             {
@@ -706,7 +725,6 @@ export async function runScgiFilterGpuOracle(device) {
       scene++;
       const mismatch = await run({
         positions: [[0.2, 0.2, 0.1]],
-        lookupTaps: 8,
         before: (tx) =>
           tx.command.uploadRegions([
             {
@@ -723,7 +741,6 @@ export async function runScgiFilterGpuOracle(device) {
     const orientationBoundary = await run({
       positions: [[0.2, 0.2, 0.1]],
       normals: [[1e-7, 0, 1]],
-      lookupTaps: 1,
       before: (tx) => {
         tx.command.uploadRegions([
           {
@@ -738,7 +755,6 @@ export async function runScgiFilterGpuOracle(device) {
     scene++;
     const curved = await run({
       positions: [[0.2, 0.2, 0.1]],
-      lookupTaps: 1,
       before: (tx) => {
         tx.command.uploadRegions([
           {

@@ -109,7 +109,7 @@ test("source-derived all-active admission and explicit diagnostic budget remain 
   assert.equal(diagnostic.hemisphereSamples, 16);
   assert.equal(diagnostic.lightSamples, 32);
   assert.equal(diagnostic.spatialTaps, 8);
-  assert.equal(diagnostic.lookupTaps, 8);
+  assert.equal("lookupTaps" in diagnostic, false, "retired stochastic reconstruction control");
   assert.throws(() => surfaceCacheGiSettings({ updateMode: "automatic" }), /quality/);
   const filter = surfaceCacheGiFilter(source, 1, 1);
   assert.equal(filter.shortHysteresis, 0.91);

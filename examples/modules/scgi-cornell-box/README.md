@@ -4,9 +4,18 @@
 
 ## 更新 Profile
 
-默认使用源派生全 active 更新：hemi2/connect2/pool128、A1四tap、lookup六tap。高级面板可切到显式诊断预算U128/hemi16/connect2/pool32；两者不是等工作量，不能直接将帧时差当执行优化。`Updates / frame`只在预算模式生效；全 active 的真实上界为8192，实际更新数由GPU live列表给出，超能力明确拒绝，不静默截断。
+默认使用源派生全 active 更新：hemi2/connect2/pool128、A1四tap；screen field使用连续空间支持，Native使用安全四点重建。高级面板可切到显式诊断预算U128/hemi16/connect2/pool32；两者不是等工作量，不能直接将帧时差当执行优化。`Updates / frame`只在预算模式生效；全 active 的真实上界为8192，实际更新数由GPU live列表给出，超能力明确拒绝，不静默截断。
 
-有效世界传输替代diffuse IBL，统计confidence仅用于调试，不再混暗能量。screen产品与上采样仍待R6，画质/性能综合资格待R7。
+有效世界传输替代diffuse IBL，统计confidence仅用于调试，不再混暗能量。receiver/双field已使用64B产品与不可变精确身份快照；当前R9修复连续运动重建，未宣称最终AAA画质/源性能资格。
+
+独立多产品连续运动检查（原场景、internal1、每pose恰好一个提交）：
+
+```powershell
+node validation/labs/scgi-cornell/motion.mjs
+$env:QUALITY_WIDTH="1920"; node validation/labs/scgi-cornell/motion.mjs
+```
+
+在仓库根目录运行。输出在`.local/validation/scgi-cornell-motion-{width}-combined/`，逐pose保存field、valid/physical-zero、Native HDR和AA最终截图与独立数据文件；不在示例生产路径加入读回。`MOTION_MODE=availability`独立跑Native有效域，绿色不代表物理准确。JSON记录静止后额外128提交的同pose差异，不把coverage通过当最终质量通过。
 
 ## 运行
 

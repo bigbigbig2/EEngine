@@ -24,7 +24,6 @@ export interface SurfaceCacheGiSettings {
   readonly spatial: boolean;
   readonly post: boolean;
   readonly spatialTaps: number;
-  readonly lookupTaps: number;
   readonly gather: boolean;
   readonly gatherTile: number;
   readonly gatherDirections: number;
@@ -66,7 +65,6 @@ export const SURFACE_CACHE_GI_DEFAULTS: SurfaceCacheGiSettings = Object.freeze({
   spatial: true,
   post: true,
   spatialTaps: 4,
-  lookupTaps: 6,
   gather: false,
   gatherTile: 8,
   gatherDirections: 64,
@@ -96,8 +94,7 @@ export const SURFACE_CACHE_GI_PRESETS = Object.freeze({
     updates: 128,
     hemisphereSamples: 16,
     lightSamples: 32,
-    spatialTaps: 8,
-    lookupTaps: 8
+    spatialTaps: 8
   })
 });
 
@@ -126,7 +123,6 @@ export function surfaceCacheGiSettings(
     "primitiveCapacity",
     "queryMaximumBytes",
     "spatialTaps",
-    "lookupTaps",
     "gatherTile",
     "gatherDirections",
     "gatherBatchRays",
@@ -141,7 +137,6 @@ export function surfaceCacheGiSettings(
     !["all-active", "bounded"].includes(value.updateMode) ||
     value.updates > value.patches ||
     value.spatialTaps > 4096 ||
-    value.lookupTaps > 4096 ||
     !Number.isFinite(Math.fround(value.voxelSize)) ||
     value.voxelSize <= 0 ||
     value.gatherTile < 4 ||
@@ -180,9 +175,7 @@ export function surfaceCacheGiFilter(
     spatial: settings.spatial,
     post: settings.post,
     spatialTaps: settings.spatialTaps,
-    lookupTaps: settings.lookupTaps,
     spatialRadius: 1,
-    lookupRadius: 1,
     normalCosine: 0.9,
     planeDistanceScale: 0.02,
     shortHysteresis: 0.91,

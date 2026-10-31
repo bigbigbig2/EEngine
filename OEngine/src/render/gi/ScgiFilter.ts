@@ -15,9 +15,7 @@ export interface ScgiFilterSettings {
   readonly spatial: boolean;
   readonly post: boolean;
   readonly spatialTaps: number;
-  readonly lookupTaps: number;
   readonly spatialRadius: number;
-  readonly lookupRadius: number;
   readonly normalCosine: number;
   readonly planeDistanceScale: number;
   readonly shortHysteresis: number;
@@ -120,15 +118,13 @@ export class ScgiFilter {
     return {
       ...this.cost,
       maximumSpatialLookups: settings.spatial ? this.plan.profile.patches * settings.spatialTaps : 0,
-      maximumFieldLookups: this.plan.halfPixels * (settings.lookupTaps + 1),
-      maximumMissRecoveryMapProbes: this.plan.halfPixels * this.plan.profile.cascades * 27 * 16,
-      maximumMapProbes:
-        (this.plan.profile.patches * (settings.spatial ? settings.spatialTaps : 0) +
-          this.plan.halfPixels * (settings.lookupTaps + 1)) *
+      maximumFieldCells: this.plan.halfPixels * this.plan.profile.cascades * 27,
+      maximumFieldMapProbes: this.plan.halfPixels * this.plan.profile.cascades * 27 * 9,
+      maximumSpatialMapProbes:
+        this.plan.profile.patches *
+        (settings.spatial ? settings.spatialTaps : 0) *
         this.plan.profile.cascades *
         27,
-      // Up to three grid-plane candidates and nine orientation bins. Normal,
-      // plane, generation and instance tests still qualify every accepted tap.
       maximumAddressCandidatesPerCascade: 27
     };
   }
@@ -148,7 +144,7 @@ export class ScgiFilter {
     for (const key of ["frame", "geometryEpoch", "filterEpoch", "maximumAge"] as const) {
       scgiInteger(settings[key], `filter ${key}`);
     }
-    for (const key of ["spatialTaps", "lookupTaps"] as const) {
+    for (const key of ["spatialTaps"] as const) {
       scgiInteger(settings[key], `filter ${key}`, 0, 4096);
     }
     for (const key of ["shortHysteresis", "longHysteresis", "invalidDecay", "revisionDecay"] as const) {
@@ -156,7 +152,7 @@ export class ScgiFilter {
         throw new RangeError(`Invalid SCGI ${key}`);
       }
     }
-    for (const key of ["spatialRadius", "lookupRadius", "planeDistanceScale", "driftScale"] as const) {
+    for (const key of ["spatialRadius", "planeDistanceScale", "driftScale"] as const) {
       if (!Number.isFinite(Math.fround(settings[key])) || settings[key] <= 0) {
         throw new RangeError(`Invalid SCGI ${key}`);
       }
@@ -208,7 +204,7 @@ export class ScgiFilter {
           Number(settings.post),
           serial,
           settings.spatialTaps,
-          settings.lookupTaps,
+          0,
           SCGI_FILTER_COUNT,
           settings.maximumAge
         ]);
@@ -219,7 +215,7 @@ export class ScgiFilter {
             0,
             settings.driftScale,
             settings.spatialRadius,
-            settings.lookupRadius,
+            0,
             settings.normalCosine,
             settings.planeDistanceScale,
             settings.invalidDecay,

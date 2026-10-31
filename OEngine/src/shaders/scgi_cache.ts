@@ -119,7 +119,7 @@ fn identity_compatible(id: u32, at: u32) -> bool {
   }
   return true;
 }
-fn compatible(id: u32, at: u32, c: u32) -> bool {
+fn same_surface(id: u32, at: u32, c: u32) -> bool {
   if (!identity_compatible(id, at)) {
     return false;
   }
@@ -127,7 +127,11 @@ fn compatible(id: u32, at: u32, c: u32) -> bool {
   let old = position(at + 4u);
   let delta = req_pos(id) - position(at);
   return dot(n, old) >= sf(5u) && abs(dot(delta, old)) <= scale(c) * sf(6u) &&
-  abs(dot(delta, n)) <= scale(c) * sf(6u) && dot(delta, delta) <= scale(c) * scale(c);
+  abs(dot(delta, n)) <= scale(c) * sf(6u);
+}
+fn compatible(id: u32, at: u32, c: u32) -> bool {
+  let delta = req_pos(id) - position(at);
+  return same_surface(id, at, c) && dot(delta, delta) <= scale(c) * scale(c);
 }
 fn remove(slot: u32, cell: u32) {
   if (atomicLoad(&world[MAP + cell * 2u]) == slot) {
@@ -321,17 +325,18 @@ fn resolve_requests(@builtin(global_invocation_id) tid: vec3u) {
     }
     return;
   }
-  let support = compatible(id, at, c);
+  // Ownership is not the reconstruction footprint. A distant same-cell
+  // receiver must not evict a healthy same-surface numerical representative.
+  // Consumers still enforce the original finite support radius.
+  let support = same_surface(id, at, c);
   let size = scale(c);
-  let center = (floor(req_pos(id) / size) + vec3f(0.5)) * size;
-  let old_delta = position(at) - center;
-  let new_delta = req_pos(id) - center;
   let movement = req_pos(id) - position(at);
   let moved = dot(movement, movement) > size * size * 1e-10;
-  let improves = dot(new_delta, new_delta) + size * size / 64.0 < dot(old_delta, old_delta);
   let failed = atomicLoad(&world[at + 39u]) == 0u && atomicLoad(&world[at + 70u]) != 0u &&
     setting(0u) - min(setting(0u), atomicLoad(&world[at + 30u])) >= 8u;
-  let relocate = support && moved && (improves || failed);
+  // A healthy representative is already valid world support. Moving it for
+  // a better cell-center score destroys converged transport under camera motion.
+  let relocate = support && moved && failed;
   if (relocate) {
     atomicAdd(&scratch[CONTROL + ${SCGI_CACHE_COUNTER.relocatedRepresentatives}u], 1u);
   }

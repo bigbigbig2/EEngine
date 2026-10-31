@@ -9,25 +9,11 @@ import { packScgiIrradiance, unpackScgiIrradiance } from "../../.test-dist/rende
 import { packScgiRecord } from "../../.test-dist/render/gi/ScgiAbi.js";
 import { ScgiRuntime } from "../../.test-dist/render/gi/ScgiRuntime.js";
 import { ScgiCache } from "../../.test-dist/render/gi/ScgiCache.js";
-import { scgiSeedWgsl } from "../../.test-dist/shaders/scgi_anchor.js";
+import { scgiSeedWgsl, scgiWorldSeedWgsl } from "../../.test-dist/shaders/scgi_anchor.js";
 import { scgiCommand, scgiGraphics, scgiProfile, scgiReceiverFixture } from "./scgi-fixture.mjs";
 
-// Independent BigInt recurrence, double precision disk/plane/SH oracle. The
-// actual Native implementation reads a nonconstant field and a real Visibility
-// witness; no production shader is replaced by a test evaluator.
-const u32 = (x) => BigInt.asUintN(32, x);
-const hash = (input) => {
-  let x = u32(input);
-  x = u32((x ^ (x >> 16n)) * 0x7feb352dn);
-  x = u32((x ^ (x >> 15n)) * 0x846ca68bn);
-  return u32(x ^ (x >> 16n));
-};
-function phase(index) {
-  const seed = hash(BigInt(index) ^ hash(0n));
-  const value = u32(seed + 3646589397n * 3n + hash(0n) + 3316612456n * (seed & 1048575n));
-  return (Number(value >> 8n) / 16777216) * 2 * Math.PI;
-}
-
+// Independent f64 bilinear/plane/SH oracle, using a real Native field and
+// Visibility witness. No production shader is replaced by a test evaluator.
 async function checkExactSnapshot(device) {
   const source = device.createBuffer({ size: 112, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   const output = device.createBuffer({ size: 80, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
@@ -310,7 +296,153 @@ async function checkSegmentedSeed(device) {
   }
 }
 
+async function checkWorldSeed(device) {
+  const runtime = new ScgiRuntime(device, 1);
+  const plan = await runtime.configure(
+    { enabled: true, hasGeometry: true, hasLitMaterials: true },
+    {
+      ...scgiProfile,
+      resolution: 8,
+      cascades: 2
+    }
+  );
+  const module = device.createShaderModule({ code: scgiWorldSeedWgsl(plan) });
+  const pipeline = await device.createComputePipelineAsync({
+    layout: "auto",
+    compute: { module, entryPoint: "main" }
+  });
+  const buffers = [];
+  function buffer(data, read = false) {
+    const b = device.createBuffer({
+      size: data.byteLength,
+      usage:
+        GPUBufferUsage.COPY_DST |
+        (read ? GPUBufferUsage.MAP_READ : GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC)
+    });
+    if (!read) device.queue.writeBuffer(b, 0, data);
+    buffers.push(b);
+    return b;
+  }
+  const pb = plan.world.ranges.patches.offset / 4,
+    cb = plan.world.ranges.cacheState.offset / 4,
+    mb = plan.world.ranges.map.offset / 4;
+  const nb = plan.numeric.ranges.irradiance.offset / 4;
+  const sourceIdentity = [7, 11, 13, 17, 19, 23, 29, 31, 0, 37, 41, 43];
+  let checked = 0;
+  try {
+    for (const mode of [
+      "valid",
+      "HDR",
+      "thin",
+      "normal",
+      "dirty",
+      "generation",
+      "transport",
+      "epoch",
+      "immature",
+      "target-already-seeded",
+      ...Array.from({ length: 11 }, (_, i) => "identity" + [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11][i])
+    ]) {
+      const world = new Uint32Array(plan.world.bytes / 4),
+        wf = new Float32Array(world.buffer),
+        scratch = new Uint32Array(plan.scratch.bytes / 4),
+        previous = new Uint32Array(plan.numeric.bytes / 4),
+        pf = new Float32Array(previous.buffer);
+      world.set([1, 1, 1, 1, 1, 1, 1, 0]);
+      previous.set(world.subarray(0, 8));
+      wf.set([0, 0, 0], 8);
+      wf[27] = 1;
+      wf[31] = 2;
+      world.set([0xfffffffc, 0xfffffffc, 0xfffffffc], 40);
+      world.set([0xfffffffc, 0xfffffffc, 0xfffffffc], 44);
+      const n = [0.888, 0.41629, 0.19536],
+        den = n.reduce((a, b) => a + Math.abs(b), 0);
+      const direction =
+        Math.floor(((n[1] / den) * 0.5 + 0.5) * 4) * 4 + Math.floor(((n[0] / den) * 0.5 + 0.5) * 4);
+      const coefficients = [2, 3, 4, 0.2, 0.3, 0.4, -0.2, -0.3, -0.4, 0.5, 0.6, 0.7];
+      const magnitude = mode === "HDR" ? 2 ** 90 : 1;
+      for (let slot = 0; slot < 2; slot++) {
+        const at = pb + slot * 76;
+        wf.set([0.1 + slot * 0.3, 0.1, 0.1], at);
+        wf.set([0, 0, 1], at + 4);
+        world.set(sourceIdentity, at + 8);
+        world[at + 23] = 1;
+        world[at + 31] = 1;
+        world[cb + slot * 4 + 3] = 1;
+      }
+      world[cb + 1] = 1;
+      world[mb + direction * 2] = 1;
+      world[mb + direction * 2 + 1] = 1;
+      previous.set([1, 1, 8, 1], nb + 16);
+      pf.set(
+        coefficients.map((x) => x * magnitude),
+        nb + 20
+      );
+      scratch[plan.scratch.ranges.seedList.offset / 4] = 0;
+      scratch[plan.scratch.ranges.cacheControl.offset / 4 + 35] = 1;
+      let accepted = mode === "valid" || mode === "HDR";
+      if (mode === "thin") wf[pb + 76 + 2] = 0.2;
+      if (mode === "normal") wf.set([1, 0, 0], pb + 76 + 4);
+      if (mode === "dirty") world[cb + 5] = 1;
+      if (mode === "generation") previous[nb + 16] = 2;
+      if (mode === "transport") previous[nb + 17] = 2;
+      if (mode === "epoch") previous[4] = 2;
+      if (mode === "immature") previous[nb + 18] = 7;
+      if (mode === "target-already-seeded") world[pb + 39] = 5;
+      if (mode.startsWith("identity")) world[pb + 76 + 8 + Number(mode.slice(8))]++;
+      const wb = buffer(world),
+        sb = buffer(scratch),
+        old = buffer(previous),
+        read = buffer(world, true);
+      const e = device.createCommandEncoder(),
+        pass = e.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [
+            [0, wb],
+            [1, sb],
+            [2, old]
+          ].map(([binding, buffer]) => ({ binding, resource: { buffer } }))
+        })
+      );
+      pass.dispatchWorkgroups(1);
+      pass.end();
+      e.copyBufferToBuffer(wb, 0, read, 0, world.byteLength);
+      device.queue.submit([e.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const actual = new Uint32Array(read.getMappedRange()),
+        af = new Float32Array(actual.buffer);
+      assert.equal(
+        actual[pb + 39],
+        accepted ? 16 : mode === "target-already-seeded" ? 5 : 0,
+        `world seed ${mode} count`
+      );
+      assert.equal(actual[pb + 24], 0, "world seed does not fabricate a real cohort");
+      if (accepted)
+        for (let i = 0; i < 12; i++)
+          assert.ok(
+            Math.abs(af[pb + 40 + i] / magnitude - coefficients[i]) < 1e-6,
+            `world seed ${mode}/${i}`
+          );
+      read.unmap();
+      checked++;
+    }
+    return {
+      checked,
+      scope: "committed A0 spatial initialization, exact dependencies, HDR and thin-surface rejection"
+    };
+  } finally {
+    await device.queue.onSubmittedWorkDone();
+    for (const b of buffers) b.destroy();
+    runtime.destroy();
+  }
+}
+
 export async function runScgiR6GpuOracle(device) {
+  const worldSeed = await checkWorldSeed(device);
   const exactSnapshot = await checkExactSnapshot(device);
   const segmentedSeed = await checkSegmentedSeed(device);
   const width = 32,
@@ -476,56 +608,68 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           y = Math.floor(pixel / width),
           samples = [];
         if (mode === "nonconstant" || mode === "HDR" || mode === "sparse") {
-          const append = (sx, sy) => {
+          const append = (sx, sy, weight = 1) => {
             if (
               sx >= 0 &&
               sy >= 0 &&
               sx < half &&
               sy < half &&
+              weight > 0 &&
               (field[(sy * half + sx) * 16 + 11] & 3) === 3
             ) {
-              samples.push(decoded[sy * half + sx]);
+              samples.push([decoded[sy * half + sx], weight]);
             }
           };
-          for (let tap = 0; tap < 2; tap++) {
-            const angle = phase(pixel) + tap * 2.399963229728653;
-            const radius = Math.sqrt((tap + 1) / 2) * 5;
-            const sx = Math.floor(x / 2) + Math.trunc(Math.sin(angle) * radius);
-            const sy = Math.floor(y / 2) + Math.trunc(Math.cos(angle) * radius);
-            append(sx, sy);
-          }
-          if (samples.length === 0) {
+          const cx = (x - 0.5) / 2,
+            cy = (y - 0.5) / 2,
+            bx = Math.floor(cx),
+            by = Math.floor(cy);
+          for (let dy = 0; dy < 2; dy++)
+            for (let dx = 0; dx < 2; dx++) {
+              append(bx + dx, by + dy, (dx ? cx - bx : 1 - cx + bx) * (dy ? cy - by : 1 - cy + by));
+            }
+          if (!samples.length) {
             const bx = Math.floor(x / 2),
               by = Math.floor(y / 2);
-            // Independent literal neighborhood. No widening of the three
-            // rejected geometry/identity modes is permitted for recovery.
-            for (const [dx, dy] of [
-              [0, 0],
-              [-1, -1],
-              [0, -1],
-              [1, -1],
-              [-1, 0],
-              [1, 0],
-              [-1, 1],
-              [0, 1],
-              [1, 1]
-            ]) {
-              append(bx + dx, by + dy);
+            for (let tap = 0; tap < 2; tap++) {
+              const angle = tap * 2.399963229728653,
+                radius = Math.sqrt((tap + 1) / 2) * 5;
+              append(bx + Math.trunc(Math.sin(angle) * radius), by + Math.trunc(Math.cos(angle) * radius));
               if (samples.length) break;
             }
+            if (!samples.length)
+              for (const [dx, dy] of [
+                [0, 0],
+                [-1, -1],
+                [0, -1],
+                [1, -1],
+                [-1, 0],
+                [1, 0],
+                [-1, 1],
+                [0, 1],
+                [1, 1]
+              ]) {
+                append(bx + dx, by + dy);
+                if (samples.length) break;
+              }
           }
         }
         assert.equal(actual[pixel * 4 + 3], Number(samples.length > 0), `${mode} availability ${pixel}`);
         for (let c = 0; c < 3; c++) {
           const expected =
             samples.reduce(
-              (sum, sh) =>
+              (sum, [sh, weight]) =>
                 sum +
-                (sh[c] / Math.sqrt(4 * Math.PI) +
-                  Math.sqrt(3 / (4 * Math.PI)) *
-                    (sh[3 + c] * shaded[0] + sh[6 + c] * shaded[1] + sh[9 + c] * shaded[2])),
+                weight *
+                  (sh[c] / Math.sqrt(4 * Math.PI) +
+                    Math.sqrt(3 / (4 * Math.PI)) *
+                      (sh[3 + c] * shaded[0] + sh[6 + c] * shaded[1] + sh[9 + c] * shaded[2])),
               0
-            ) / Math.max(1, samples.length);
+            ) /
+            Math.max(
+              1e-30,
+              samples.reduce((sum, [, weight]) => sum + weight, 0)
+            );
           const error = Math.abs(actual[pixel * 4 + c] / scale - expected);
           maximumError = Math.max(maximumError, error);
           assert.ok(error < 2e-6, `${mode} nonconstant shaded SH ${pixel}/${c}: ${error}`);
@@ -537,9 +681,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return {
       checked,
       exactSnapshot,
+      worldSeed,
       segmentedSeed,
       maximumError,
-      nativeTaps: 2,
+      nativeTaps: 4,
       radius: 5,
       modes: ["nonconstant", "thin-plane", "normal", "instance", "HDR", "sparse", "invalid", "no-provenance"]
     };
