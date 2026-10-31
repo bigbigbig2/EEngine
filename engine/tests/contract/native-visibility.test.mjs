@@ -56,7 +56,12 @@ test("main and shadow share coverage-program alpha offsets and raster suffix", (
   assert.match(coverage, new RegExp(`material_base, ${p.constants.length + 1}u`));
   assert.ok(main.source.includes(coverage));
   assert.ok(shadow.source.includes(coverage));
-  assert.match(shadow.source, /output.position = view.clip_from_world \* world_position/);
+  // FrameInstanceTransforms has already projected each main/shadow instance.
+  for (const shader of [main, shadow]) {
+    assert.match(shader.source, /if !cached \{ output.position = instance.object_to_clip \* vec4f\(surface_source_vertex_position\(local_vertex\), 1.0\); \}/);
+    assert.match(shader.source, /instance.generation != generation/);
+    assert.match(shader.source, /if cached \{[\s\S]*output.position = native_visibility_vec4/);
+  }
   assert.doesNotMatch(main.source, /output.position = view.clip_from_world/);
   assert.match(main.source, /return key.key/);
   // Hardware writes depth; do not replace it with a material-generated frag_depth.

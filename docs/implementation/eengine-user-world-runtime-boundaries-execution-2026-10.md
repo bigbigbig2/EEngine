@@ -37,7 +37,7 @@ verifies:
 
 ## 1. 状态与执行纪律
 
-日期：2026-10-31（U5结果更新至2026-11-01）。基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`，设计编写前工作区干净。唯一目标设计：[用户世界与运行时边界](../design/eengine-user-world-runtime-boundaries-2026-10.md)。U1、U2 已分别获授权实施、复核并提交，实际结果见第11、12节。U3 已完成统一生产 ownership 切换，实施、复核与实际验证见第13节。U4已完成显式View/同帧事务/生命周期闭包并集中验证，见第14节。U5用户入口与分发闭包、全库验证结果及仍未通过项见第15节；不能把单元实施完成解释为全库测试全绿或开源发布许可已完成。
+日期：2026-10-31（U5及后续测试修复结果更新至2026-11-01）。基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`，设计编写前工作区干净。唯一目标设计：[用户世界与运行时边界](../design/eengine-user-world-runtime-boundaries-2026-10.md)。U1、U2 已分别获授权实施、复核并提交，实际结果见第11、12节。U3 已完成统一生产 ownership 切换，实施、复核与实际验证见第13节。U4已完成显式View/同帧事务/生命周期闭包并集中验证，见第14节。U5用户入口与分发闭包及当时未通过项见第15节；后续独立测试修复与最新全库结果见第16节。单元实施完成或测试通过不等于开源发布许可、全部效果或正式性能资格已完成。
 
 这不是按母稿章节拆成几十个任务，也不是先造框架再找消费者。五个工作包按真实依赖组织；U3 工作量最大，U4 次之，不把它们伪装成 API rename。U1/U2 的数据基础可以先完成编译和 CPU 检查，但新加载/批量入口不提前作为正式生产路径发布。U3 形成新闭包后一次切换全部 production consumers，删除旧 owner；U4 再闭合多视图状态；U5 收口用户包与集中验证。
 
@@ -456,3 +456,27 @@ main visibility/LOD/frame geometry按实际View需求生成，world content admi
 - examples全库build实际仍失败：缺少`examples/modules/xegtao-living-room/assets/cooked/scene.materials.json`。没有排除页面、造假资产或称全库build通过。Vite大chunk、codec Node模块externalization为实际warning。未运行全部effects/完整Dungeon冷图像导入、正式全Renderer画质/FPS/P50/P95资格；此前canonical大image item容量问题不冒称解决，完整Texture能力仍读其执行计划。
 
 日志、失败和重跑保存在ignored `.codex-temp/u5-*`，下游安装产物在`.local/distribution/`。U5实施与本任务分发闭包完成；全库残余测试/资产和发布license资格如实保留，不自动启动另一轮算法或资产重构。
+
+## 16. U5 后续残余测试修复与复核（2026-11-01）
+
+基线 `4cb7ecce`，启动时工作区干净。本批独立处理第15节记录的57项失败和两个超时文件，只修改16份现有测试及本实施记录；不修改生产实现、恢复旧ABI或新增兼容层。第15节是当时的真实结果，不追改为此前已经通过。
+
+### 分类与保留语义
+
+- Geometry 正例仍声明旧interleaved encoding、可选channel offset和旧profile，当前decoder在真正进入admission/Worker分支前即正确拒绝。按 `GeometryAbiV4` / generated layout修为44B meshlet、u8 counts、SoA F32 encoding2、缺省channel255、normal offset12、schema3/query3。WASM mock对齐实际ABI7，不降低生产版本检查。负例明确同时拒绝U16 encoding0和interleaved encoding1。
+- 数值fixture的旧interleaved坐标、UV和48B meshlet bounds写址不再对应实际字段。改为组件stream和44B bounds地址；保留原顶点预期、空间影响bounds并集、nonfinite position/UV、hierarchy count/cycle、预算溢出、generation、旧revision退休、abort/retry和失败fence隔离断言，不放宽容差或缩小场景。
+- VT假graphics缺正式instrumentation owner，假command缺当前submission observer协议。测试接入真实 `RendererInstrumentation` 并正确销毁；fake按生产合同先通知internal observer并传递fence，再通知公共finished/aborted。保留公平性、NPOT父页闭包、失败编码归还slot和在途IO取消/存活语义，不为mock增加production fallback。
+- shader文本断言仍要求退休的shadow投影表达式、main内联winner guard和旧corner cache变量。按实际FrameInstanceTransforms、`native_recover_winner`和broadcast cache迁移检查；保留main/shadow相同coverage、generation/bin guard、derivative/alpha顺序、guard先于geometry完成、cache barrier先于inactive lane退出及A至K诊断分支，不用单纯存在输出替代语义。
+
+### 两个超时的根因与防回归
+
+`geometry-product-admission`的无效正例在启动page read前拒绝，而测试无限等待read-start；`web-cook-activation-reserve`在相同原因下无限轮询RevisionOffered。修正fixture后原14项和6项测试全部正常结束。两处等待同时观察producer终态，拒绝会直接传播，过早完成且缺必需事件会显式失败；新增一项无效descriptor拒绝回归，防止错误再次被等待逻辑藏成超时。未给生产流程加超时fallback。
+
+### 最终验证与review
+
+- 显式配置 `UPSTREAM_GEOMETRY_SOURCE_DIR` 指向已固定的upstream checkout后，正式 `npm --prefix engine test` 通过，包含production build、fresh build:test和正常Node全库runner：**920测试，920通过，0失败、0超时、0skip/cancel/todo**。不是逐文件替代运行；总数为原899项、此前挂起文件的20项及新增1项回归。最终review补强barrier存在检查及producer拒绝传播后再次运行，结果相同。
+- `node --test "tools/tests/*.test.mjs"` 18/18、`npm --prefix examples test` 23/23、`npm --prefix validation test` 14/14通过，均无skip/cancel；合计975项Node测试通过。
+- 串行真实GPU `native-surface-multi-product-production` 和 `source-lifecycle`通过，scoped/uncaptured GPU错误均为空。覆盖实际Native HDR/MASK、主/阴影、query、motion、结构发布/帧abort与retry、late withdrawal、共享admission和同facade设备恢复/退休。首次Native harness随机分到Chrome禁止的1723端口，导航报ERR_UNSAFE_PORT，尚未进入oracle；保留失败日志后重新启动获得可用端口，未更改或放宽harness/断言。
+- 逐份对照实际ABI、shader及submission owner复核最终diff；没有删除测试、改数值预期或生产算法。`git diff --check`通过。构建和诊断记录保存在ignored `.codex-temp/test-repair-*`。
+
+本批仅修测试，没有重新运行dist分发、examples全库build、全部GPU/effect矩阵或正式性能/画质资格；它们不由Node全绿代替。第15节的缺失living-room cooked资产、完整Dungeon图像容量和发布license事项未在本批处理，不冒称已解决。

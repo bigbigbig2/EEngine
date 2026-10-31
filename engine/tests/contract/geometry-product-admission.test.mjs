@@ -61,9 +61,12 @@ function makeFixture() {
   fv.setUint16(0, 16, true);
   fv.setUint16(2, 3, true);
   fv.setUint8(5, 12);
-  fv.setUint8(10, 1);
+  fv.setUint8(10, 2);
+  for (let channel = 6; channel < 10; channel++) {
+    fv.setUint8(channel, 255);
+  }
   const descriptor = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     productId: new Uint8Array(32).fill(2),
     revision: 0,
     producerKind: "offline-native",
@@ -72,7 +75,7 @@ function makeFixture() {
     sourceIdentityKind: "session",
     sourceIdentityHash: new Uint8Array(32).fill(3),
     recipeHash: new Uint8Array(32).fill(4),
-    runtimeProfile: "eengine-vg-v2-v3-decoded-query3",
+    runtimeProfile: "eengine-vg-v3-soa4-query3",
     decodedPageBytes: 262144,
     assetRecords: asset,
     rootNodeIds: new Uint32Array([0]),
@@ -303,7 +306,10 @@ test("cancel during asynchronous activation prevents late Product publication", 
     },
   });
   const activation = transaction.activate();
-  await readStarted;
+  await Promise.race([
+    readStarted,
+    activation.then(() => assert.fail("Activation completed without starting its page read"))
+  ]);
   assert.ok(receivedSignal);
   transaction.cancel();
   finishRead();

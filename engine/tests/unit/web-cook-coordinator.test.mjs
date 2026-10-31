@@ -136,10 +136,13 @@ function productFixture() {
   const fv = new DataView(formats.buffer);
   fv.setUint16(0, 16, true);
   fv.setUint16(2, 3, true);
-  fv.setUint8(5, 6);
-  fv.setUint8(10, 1); // Current Product ABI: Float32x3 position encoding.
+  fv.setUint8(5, 12);
+  fv.setUint8(10, 2);
+  for (let channel = 6; channel < 10; channel++) {
+    fv.setUint8(channel, 255);
+  }
   const descriptor = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     productId,
     revision: 1,
     producerKind: "web-runtime",
@@ -148,7 +151,7 @@ function productFixture() {
     sourceIdentityKind: "session",
     sourceIdentityHash: new Uint8Array(32).fill(3),
     recipeHash: new Uint8Array(32).fill(4),
-    runtimeProfile: "eengine-vg-v2-v3-decoded-query3",
+    runtimeProfile: "eengine-vg-v3-soa4-query3",
     decodedPageBytes: 262144,
     assetRecords: asset,
     rootNodeIds: new Uint32Array([0]),

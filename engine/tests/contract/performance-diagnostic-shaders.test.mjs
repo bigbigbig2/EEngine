@@ -28,13 +28,20 @@ test("Native diagnostic specializations retain winner predicates and G is the so
   for (const source of Object.values(generated)) {
     const body = main(source);
     assert.match(body, /mask & \(1u << \(lane % 32u\)\)/);
-    assert.match(body, /frame_instances\[work.instance_slot\].generation != settings.dimensions.w/);
-    assert.match(body, /entry.execution_bin != route.x/);
+    const recover = source.slice(
+      source.indexOf("fn native_recover_winner("), source.lastIndexOf("@compute @workgroup_size("));
+    assert.match(recover, /frame_instances\[work.instance_slot\].generation != settings.dimensions.w/);
+    assert.match(recover, /entry.execution_bin != route.x/);
+    assert.match(body, /winner = native_recover_winner\(/);
     assert.match(body, /WINNER_VALUE_VALID/);
     assert.match(body, /textureStore\(hdr/);
     assert.match(body, /native_response_write/);
     assert.match(body, /workgroupUniformLoad\(&wg_tile_broadcast\)/);
-    assert.match(body, /corners = (wg_shared_corners|wg_cache_corners\[cache_slot\]);/);
+    assert.match(body, /wg_cache_corners\[0\] = winner.corners;/);
+    assert.match(body, /if \(cache_hit\) \{[\s\S]*corners = wg_cache_corners\[0\];/);
+    const barrier = body.indexOf("workgroupBarrier();");
+    assert.ok(barrier >= 0 && barrier < body.indexOf("if (!lane_active)"));
+    assert.ok(recover.indexOf("entry.execution_bin != route.x") < recover.indexOf("geometry_complete_resolved("));
   }
   const denseSource = nativeSurfaceWgsl(program, { ...profile, compact: false });
   assert.match(main(denseSource), /workgroupUniformLoad\(&wg_tile_broadcast\)/);
