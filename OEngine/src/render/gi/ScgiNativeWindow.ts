@@ -1,3 +1,4 @@
+import { SCGI_ABI } from "./ScgiAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { VSM_RECEIVER_DESCRIPTOR_REFERENCES } from "../../gpu/GpuVsmProjectionAbi.js";
 import type { ShadeGPUCommandContext } from "../../framegraph/ShadeGPUCommandContext.js";
@@ -38,10 +39,10 @@ export function encodeScgiNativeWindow(
   const y = Math.floor(window / columns) * plan.windowRows;
   const w = Math.min(plan.windowWidth, width - x);
   const h = Math.min(plan.windowRows, height - y);
-  const firstX = Math.max(0, Math.floor(x / 2) - 2);
-  const firstY = Math.max(0, Math.floor(y / 2) - 2);
-  const endX = Math.min(halfWidth, Math.ceil((x + w) / 2) + 2);
-  const endY = Math.min(halfHeight, Math.ceil((y + h) / 2) + 2);
+  const firstX = Math.max(0, Math.floor(x / 2) - 5);
+  const firstY = Math.max(0, Math.floor(y / 2) - 5);
+  const endX = Math.min(halfWidth, Math.ceil((x + w) / 2) + 5);
+  const endY = Math.min(halfHeight, Math.ceil((y + h) / 2) + 5);
   const fieldWidth = endX - firstX;
   const fieldHeight = endY - firstY;
   const align = (bytes: number) =>
@@ -54,7 +55,7 @@ export function encodeScgiNativeWindow(
   const fieldOffset = plan.remapped
     ? align(descriptorOffset + w * h * VSM_RECEIVER_DESCRIPTOR_REFERENCES * 20)
     : plan.giOffset;
-  const fieldBytes = fieldWidth * fieldHeight * 112;
+  const fieldBytes = fieldWidth * fieldHeight * SCGI_ABI.halfField.stride;
   const residualOffset = fieldOffset + fieldBytes;
   const residualBytes = input.gather == null ? 0 : fieldWidth * fieldHeight * 32;
   const requestOffset = residualOffset + residualBytes;
@@ -182,14 +183,15 @@ export function encodeScgiNativeWindow(
     pass.dispatchWorkgroups(Math.ceil((w * h) / 64));
     pass.end();
   }
-  // A tile window may clip columns. Copy rows independently across arbitrary
-  // physical field segment boundaries without manufacturing a full texture.
-  for (let row = 0; row < fieldHeight; row++) {
+  // Full/stripe rows form one maximal linear interval; validate the compound
+  // publication once and emit at most one copy per intersected physical segment.
+  const contiguous = firstX == 0 && fieldWidth === halfWidth;
+  if (contiguous) {
     for (const copy of scgiFieldCopies(
       publication,
-      (firstY + row) * halfWidth + firstX,
-      fieldWidth,
-      fieldOffset + row * fieldWidth * 112
+      firstY * halfWidth,
+      fieldWidth * fieldHeight,
+      fieldOffset
     )) {
       command.copyBufferToBuffer(
         copy.source,
@@ -198,6 +200,29 @@ export function encodeScgiNativeWindow(
         copy.destinationOffset,
         copy.bytes
       );
+    }
+  }
+  if (contiguous && input.gather == null) {
+    return [x, y, w, h];
+  }
+  // A tile window may clip columns. Copy rows independently across arbitrary
+  // physical field segment boundaries without manufacturing a full texture.
+  for (let row = 0; row < fieldHeight; row++) {
+    if (!contiguous) {
+      for (const copy of scgiFieldCopies(
+        publication,
+        (firstY + row) * halfWidth + firstX,
+        fieldWidth,
+        fieldOffset + row * fieldWidth * SCGI_ABI.halfField.stride
+      )) {
+        command.copyBufferToBuffer(
+          copy.source,
+          copy.sourceOffset,
+          lighting.nativeBuffer,
+          copy.destinationOffset,
+          copy.bytes
+        );
+      }
     }
     if (input.gather != null) {
       if (prepareSource) {

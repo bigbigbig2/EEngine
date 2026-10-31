@@ -120,9 +120,9 @@ async function checkSource(lab) {
     emissive = 0,
     maximumError = 0;
   for (let pixel = 0; pixel < source.length / 4; pixel++) {
-    if (source[pixel * 4 + 3] !== 1 || anchors[pixel * 32 + 3] !== 1) continue;
-    const p = [...anchors.subarray(pixel * 32, pixel * 32 + 3)];
-    const n = [...anchors.subarray(pixel * 32 + 4, pixel * 32 + 7)];
+    if (source[pixel * 4 + 3] !== 1 || anchors[pixel * 16 + 3] !== 1) continue;
+    const p = [...anchors.subarray(pixel * 16, pixel * 16 + 3)];
+    const n = [...anchors.subarray(pixel * 16 + 4, pixel * 16 + 7)];
     const box = lab.referenceBoxes.find((box) => {
       let surface = false;
       for (let axis = 0; axis < 3; axis++) {
@@ -134,10 +134,10 @@ async function checkSource(lab) {
     });
     if (!box) continue;
     const mat = box.material;
-    const flag = field[pixel * 28 + 11];
+    const flag = field[pixel * 16 + 11];
     const c =
       (flag & 3) === 3
-        ? unpackScgiIrradiance(field.subarray(pixel * 28, pixel * 28 + 8), 2 ** (((flag >>> 2) & 255) - 126))
+        ? unpackScgiIrradiance(field.subarray(pixel * 16, pixel * 16 + 8), 2 ** (((flag >>> 2) & 255) - 126))
         : new Float32Array(12);
     const delta = [lab.light.position.x - p[0], lab.light.position.y - p[1], lab.light.position.z - p[2]];
     const distance = Math.hypot(...delta),
@@ -216,7 +216,7 @@ export async function scgiLabReference(lab) {
     const at = probe * 40;
     if (!words[at + 39] || probes[at + 19] < 0.02) continue;
     const anchor = words[at + 38],
-      f = anchor * 28,
+      f = anchor * 16,
       flags = field[f + 11];
     const c = unpackScgiIrradiance(field.subarray(f, f + 8), 2 ** (((flags >>> 2) & 255) - 126));
     const p = [...probes.subarray(at + 12, at + 15)],
@@ -247,7 +247,7 @@ export async function scgiLabReference(lab) {
       const y = Math.floor((((-clip[1] / clip[3]) * 0.5 + 0.5) * publication.extent[1]) / 2);
       if (x < 0 || y < 0 || x >= width || y >= height) continue;
       const index = y * width + x,
-        a = index * 32;
+        a = index * 16;
       const normal = [...anchors.subarray(a + 4, a + 7)];
       const plane = hit.reduce((sum, value, axis) => sum + (value - anchors[a + axis]) * normal[axis], 0);
       if (source[index * 4 + 3] !== 1 || Math.abs(plane) > 0.002) continue;
@@ -479,7 +479,7 @@ async function checkWindows(lab) {
     // retaining the original local lookup and descriptor meanings verbatim.
     const base = preliminary.prepare(
       original.plan.lookupCount,
-      4096,
+      8192,
       dummy,
       undefined,
       [frame.width, frame.height],
@@ -488,7 +488,7 @@ async function checkWindows(lab) {
     const maximum =
       route === "full"
         ? 128 * 1024 ** 2
-        : base.plan.giOffset + (route === "stripe" ? Math.ceil(frame.width / 2) * 200 * 8 : 256);
+        : base.plan.giOffset + (route === "stripe" ? Math.ceil(frame.width / 2) * 152 * 20 : 256);
     dummy.abort();
     preliminary.destroy();
     const projected = new Proxy(device, {
@@ -514,7 +514,7 @@ async function checkWindows(lab) {
     });
     const lighting = directory.prepare(
       original.plan.lookupCount,
-      4096,
+      8192,
       view,
       undefined,
       [frame.width, frame.height],
@@ -659,7 +659,7 @@ async function checkGatherProjection(device) {
       entryPoint: "project"
     }
   });
-  const settings = new Uint32Array(76);
+  const settings = new Uint32Array(92);
   settings[7] = count;
   const stats = new Uint32Array(probes * 40);
   for (let i = 0; i < probes; i++) {
@@ -778,14 +778,18 @@ async function checkInterpolation(device) {
       entryPoint: "interpolate"
     }
   });
-  const settings = new Uint32Array(76),
+  const settings = new Uint32Array(92),
     sf = new Float32Array(settings.buffer);
   settings.set([8, 8, 4, 4]);
   settings[5] = 16;
-  sf.set([3, 0.9, 0.02, 0.1], 52);
-  const anchors = new Uint32Array(16 * 32),
+  sf.set([3, 0.9, 0.02, 0.1], 68);
+  settings[74] = 2;
+  const receiverFacts = new Uint32Array(56);
+  receiverFacts.fill(1, 0, 13);
+  receiverFacts.fill(2, 28, 41);
+  const anchors = new Uint32Array(16 * 16),
     af = new Float32Array(anchors.buffer);
-  const field = new Uint32Array(16 * 28),
+  const field = new Uint32Array(16 * 16),
     probes = new Uint32Array(40),
     pf = new Float32Array(probes.buffer);
   pf[0] = -1e8;
@@ -796,11 +800,11 @@ async function checkInterpolation(device) {
   probes[39] = 1;
   probes.fill(1, 20, 36);
   for (let pixel = 0; pixel < 16; pixel++) {
-    af[pixel * 32 + 3] = 1;
-    af[pixel * 32 + 6] = 1;
-    af[pixel * 32 + 15] = 1;
-    anchors.fill(1, pixel * 32 + 16, pixel * 32 + 32);
-    field[pixel * 28 + 11] = 3;
+    af[pixel * 16 + 3] = 1;
+    af[pixel * 16 + 6] = 1;
+    af[pixel * 16 + 8] = 1;
+    anchors.set([0, 1, 1, 1], pixel * 16 + 12);
+    field[pixel * 16 + 11] = 3;
   }
   const resources = [];
   const buffer = (data, uniform = false) => {
@@ -817,6 +821,7 @@ async function checkInterpolation(device) {
   };
   const params = buffer(settings, true),
     anchorBuffer = buffer(anchors),
+    receiverBuffer = buffer(receiverFacts),
     fields = buffer(field),
     probeBuffer = buffer(probes),
     output = buffer(new Uint32Array(16 * 8));
@@ -834,7 +839,8 @@ async function checkInterpolation(device) {
           [1, anchorBuffer],
           [2, fields],
           [3, probeBuffer],
-          [20, output]
+          [20, output],
+          [17, receiverBuffer]
         ].map(([binding, resource]) => ({ binding, resource: { buffer: resource } }))
       })
     );
@@ -855,11 +861,11 @@ async function checkInterpolation(device) {
     const original = anchors.slice();
     for (let pixel = 0; pixel < 16; pixel++) {
       if (mode === "normal") {
-        af[pixel * 32 + 6] = 0;
-        af[pixel * 32 + 4] = 1;
+        af[pixel * 16 + 6] = 0;
+        af[pixel * 16 + 4] = 1;
       }
-      if (mode === "plane") af[pixel * 32 + 2] = 1;
-      if (mode === "identity") anchors[pixel * 32 + 16] = 2;
+      if (mode === "plane") af[pixel * 16 + 2] = 1;
+      if (mode === "identity") anchors[pixel * 16 + 12] = 1;
     }
     const rejected = await run();
     assert.ok(

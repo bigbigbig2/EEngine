@@ -41,7 +41,7 @@
           </li>
           <li data-stage="cache">
             <b>03</b
-            ><span><strong>Anchor → Surface Cache</strong><small>半分辨率接收面 / 三级稀疏缓存</small></span
+            ><span><strong>Anchor → Surface Cache</strong><small>64B 接收面 / 精确快照引用</small></span
             ><em id="stage-cache">ON</em>
           </li>
           <li data-stage="query">
@@ -61,7 +61,7 @@
             ><em id="stage-ao">OFF</em>
           </li>
           <li data-stage="native">
-            <b>07</b><span><strong>Native Surface</strong><small>材质 + 点光 + 世界 GI → HDR</small></span
+            <b>07</b><span><strong>Native Surface</strong><small>2-tap 盘状 GI + 材质 + 点光 → HDR</small></span
             ><em>SHADE</em>
           </li>
           <li data-stage="gather">

@@ -1,15 +1,16 @@
+import { PRIMARY_SURFACE_MOTION_WGSL } from "./primary_surface_motion.js";
+import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../render/gi/ScgiReceiverSnapshot.js";
 import { SCGI_FILTERING_WGSL } from "../render/gi/ScgiFiltering.js";
 import { SCGI_ABI, SCGI_ABI_WGSL, SCGI_IRRADIANCE_WGSL } from "../render/gi/ScgiAbi.js";
 import type { ScgiAllocationPlan } from "../render/gi/ScgiCapacity.js";
 import { surfaceGeometryCompletionWgsl } from "./surface_geometry_completion.js";
 import { PRIMARY_SURFACE_POSITION_WGSL } from "./native_resolved_position.js";
-import { PRIMARY_SURFACE_MOTION_WGSL } from "./primary_surface_motion.js";
 import { PRIMARY_SURFACE_IDENTITY_WGSL } from "./primary_surface_identity.js";
 import { nativePublicationAccessors } from "../gpu/NativePublicationAbi.js";
 import { FINAL_PIXEL_DIRECTORY_WGSL } from "../gpu/FinalPixelAbi.js";
 import { scgiCacheRequestWgsl } from "./scgi_cache.js";
 
-export const SCGI_ANCHOR_SETTINGS_BYTES = 368;
+export const SCGI_ANCHOR_SETTINGS_BYTES = 240;
 
 /** Existing resident geometry decode, exact scene lineage and material revision.
  * One invocation owns one half pixel. No Surface/Temporal output is read. */
@@ -26,18 +27,9 @@ export function scgiAnchorWgsl(plan: ScgiAllocationPlan, product: boolean): stri
   return /* wgsl */ `
 ${surfaceGeometryCompletionWgsl(product, false, false, true)}
 ${PRIMARY_SURFACE_POSITION_WGSL}
-${PRIMARY_SURFACE_MOTION_WGSL}
 ${PRIMARY_SURFACE_IDENTITY_WGSL}
 ${SCGI_ABI_WGSL}
 ${FINAL_PIXEL_DIRECTORY_WGSL}
-struct PrimaryAnchor {
-  positionValid: vec4f,
-  normal: vec3f,
-  sourcePixel: u32,
-  previousPositionValid: vec4f,
-  motionDepth: vec4f,
-  identity: array<u32, 16>,
-}
 struct AnchorSettings {
   source: vec4u,
   source_payload: vec4u,
@@ -46,8 +38,6 @@ struct AnchorSettings {
   view_matrix: mat4x4f,
   background: vec4f,
   inverse_view_projection: mat4x4f,
-  previous_view: mat4x4f,
-  previous_projection: mat4x4f,
   segment: vec4u,
   control: vec4u,
 }
@@ -60,7 +50,7 @@ struct AnchorSettings {
 @group(0) @binding(6) var<storage, read> instance_identity: array<vec4u>;
 @group(0) @binding(7) var<storage, read> native_publication: array<u32>;
 @group(0) @binding(8) var<storage, read_write> scratch: array<atomic<u32>>;
-@group(0) @binding(9) var<storage, read_write> anchors: array<PrimaryAnchor>;
+@group(0) @binding(9) var<storage, read_write> anchors: array<ScgiAnchor>;
 ${productBindings}
 const geometry_needs: u32 = 1u << 7u;
 ${nativePublicationAccessors("native_publication")}
@@ -74,7 +64,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let halfIndex = settings.segment.x + id.x;
   let halfExtent = (settings.dimensions.xy + vec2u(1u)) / 2u;
   let base = vec2u(halfIndex % halfExtent.x, halfIndex / halfExtent.x) * 2u;
-  var result: PrimaryAnchor;
+  var result: ScgiAnchor;
   result.sourcePixel = 0xffffffffu;
   var pixel = base;
   var key = OENGINE_VISIBILITY_KEY_EMPTY;
@@ -163,23 +153,17 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     anchors[halfIndex - settings.segment.x] = result;
     return;
   }
-  let previous = (oengine_instance_previous_from_current(instance.source) * vec4f(position, 1.0)).xyz;
-  // A dynamic revision alone is not a previous-position publication. Until the
-  // shared geometry producer supplies it, never invent skin/morph motion.
-  let available = oengine_instance_motion_valid(instance.source) && instance.source.dynamic_revision == 0u && settings.control.y != 0u;
-  let motion = primary_surface_motion(position, previous, pixel, settings.dimensions.xy,
-    settings.view_matrix, settings.previous_view, settings.previous_projection, available);
-  result.positionValid = vec4f(position, 1.0);
-  result.normal = normal;
+  result.positionValid = array<f32, 4>(position.x, position.y, position.z, 1.0);
+  result.normal = array<f32, 3>(normal.x, normal.y, normal.z);
   result.sourcePixel = pixel.y * settings.dimensions.x + pixel.x;
-  result.previousPositionValid = vec4f(previous, select(0.0, 1.0, motion.valid));
-  result.motionDepth = vec4f(motion.motion, motion.expected_depth, motion.current_depth);
+  result.depth = -(settings.view_matrix * vec4f(position, 1.0)).z;
   // Full meshlet/local primitive tuple. No 32-bit hash or truncation.
   if !oengine_instance_virtual_geometry(instance.source) {
     meshlet = work.meshlet_slot - source_geometry.meshlet_begin;
   }
-  result.identity = primary_surface_identity(lineage, instance.source, asset, meshlet,
+  let identity = primary_surface_identity(lineage, instance.source, asset, meshlet,
     decoded.local_primitive, entry.value_revision);
+  result.receiverReference = array<u32, 4>(work.instance_slot, asset, meshlet, decoded.local_primitive);
   anchors[halfIndex - settings.segment.x] = result;
   // Deterministic global cyclic budget, independent of workgroup scheduling and
   // physical segment order. Every anchor is still written, and deferred demand
@@ -198,10 +182,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   request[6] = bitcast<u32>(normal.z);
   request[7] = work.instance_slot;
   for (var lane = 0u; lane < 12u; lane++) {
-    request[8u + lane] = result.identity[lane];
+    request[8u + lane] = identity[lane];
   }
   for (var lane = 0u; lane < 4u; lane++) {
-    request[24u + lane] = result.identity[12u + lane];
+    request[24u + lane] = identity[12u + lane];
   }
   request[22] = halfIndex;
   scgi_store_receiver_request(request, demandPriority);
@@ -219,9 +203,13 @@ export function scgiSeedWgsl(plan: ScgiAllocationPlan): string {
 ${SCGI_ABI_WGSL}
 ${SCGI_FILTERING_WGSL}
 ${SCGI_IRRADIANCE_WGSL}
+${SCGI_RECEIVER_SNAPSHOT_WGSL}
+${PRIMARY_SURFACE_MOTION_WGSL}
 struct SeedSettings {
   previous_inverse_view_projection: mat4x4f,
   previous_view: mat4x4f,
+  previous_projection: mat4x4f,
+  current_view: mat4x4f,
   extent_segment: vec4u,
   history_segment: vec4u,
   thresholds: vec4f,
@@ -233,6 +221,8 @@ struct SeedSettings {
 @group(0) @binding(3) var<storage, read> anchors: array<ScgiAnchor>;
 @group(0) @binding(4) var<storage, read> history: array<ScgiHalfField>;
 @group(0) @binding(5) var<storage, read> previous_numeric: array<u32>;
+@group(0) @binding(6) var<storage, read> current_receivers: array<ScgiReceiverSnapshotRecord>;
+@group(0) @binding(7) var<storage, read> previous_receivers: array<ScgiReceiverSnapshotRecord>;
 fn finite(v: vec3f) -> bool {
   return all(abs(v) <= vec3f(3.402823466e38));
 }
@@ -246,7 +236,8 @@ fn decode_oct(packed: u32) -> vec3f {
 }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-  let slot = id.x;
+  if (id.x >= min(scratch[${plan.scratch.ranges.cacheControl!.offset / 4 + 35}u], ${plan.profile.patches}u)) { return; }
+  let slot = scratch[${plan.scratch.ranges.seedList!.offset / 4}u + id.x];
   if slot >= ${plan.profile.patches}u || settings.control.x == 0u || world[15u] != 0u ||
     previous_numeric[15u] != 0u || previous_numeric[43u] != world[43u] || previous_numeric[27u] != world[27u] {
     return;
@@ -267,15 +258,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let anchor = anchors[index - settings.extent_segment.z];
-  if anchor.positionValid[3] != 1.0 || anchor.previousPositionValid[3] != 1.0 {
+  if anchor.positionValid[3] != 1.0 || anchor.receiverReference[0] >= arrayLength(&current_receivers) {
     return;
   }
   let normal = vec3f(anchor.normal[0], anchor.normal[1], anchor.normal[2]);
   let current = vec3f(anchor.positionValid[0], anchor.positionValid[1], anchor.positionValid[2]);
-  let previous = vec3f(anchor.previousPositionValid[0], anchor.previousPositionValid[1], anchor.previousPositionValid[2]);
+  let receiver = current_receivers[anchor.receiverReference[0]];
+  if (receiver.identity[13] == 0u) { return; }
+  let identity = scgi_receiver_identity(receiver, anchor.receiverReference);
+  let previous = scgi_receiver_previous(receiver, current);
   let pixelIndex = anchor.sourcePixel;
   let pixel = vec2u(pixelIndex % settings.extent_segment.x, pixelIndex / settings.extent_segment.x);
-  let uv = (vec2f(pixel) + 0.5) / vec2f(settings.extent_segment.xy) - vec2f(anchor.motionDepth[0], anchor.motionDepth[1]);
+  let motion = primary_surface_motion(current, previous, pixel, settings.extent_segment.xy,
+    settings.current_view, settings.previous_view, settings.previous_projection, true);
+  if (!motion.valid) { return; }
+  let uv = motion.previous_uv;
   if any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) {
     return;
   }
@@ -289,13 +286,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (old.confidenceFlags & 3u) != 3u || !(old.depth > 0.0) || old.sourcePixel >= settings.extent_segment.x * settings.extent_segment.y {
     return;
   }
+  if (old.receiverReference[0] >= arrayLength(&previous_receivers)) { return; }
+  let old_identity = scgi_receiver_identity(previous_receivers[old.receiverReference[0]], old.receiverReference);
   for (var lane = 0u; lane < 16u; lane++) {
-    if old.identity[lane] != anchor.identity[lane] {
+    if old_identity[lane] != identity[lane] {
       return;
     }
   }
   let oldNormal = decode_oct(old.octNormal);
-  if !(dot(normal, oldNormal) >= settings.thresholds.y) || !(abs(old.depth - anchor.motionDepth[2]) <= settings.thresholds.x) {
+  if !(dot(normal, oldNormal) >= settings.thresholds.y) || !(abs(old.depth - motion.expected_depth) <= settings.thresholds.x) {
     return;
   }
   let oldSource = vec2u(old.sourcePixel % settings.extent_segment.x, old.sourcePixel / settings.extent_segment.x);

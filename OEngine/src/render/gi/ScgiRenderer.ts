@@ -1,3 +1,4 @@
+import { scgiReceiverSnapshotCost } from "./ScgiReceiverSnapshot.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
@@ -81,11 +82,24 @@ export class ScgiRenderer {
   get cost() {
     const runtime = this.runtime.snapshot();
     const query = this.scenes.current?.byteLength ?? 0;
+    const screenSnapshot = this.runtime.screenReceiverSnapshot;
+    const retainedReceiverBytes =
+      screenSnapshot !== this.scenes.current?.receiverSnapshot ? (screenSnapshot?.buffer.size ?? 0) : 0;
     const estimator = this.estimator?.cost;
     const invalidation = this.invalidation?.cost.privateBytes ?? 0;
     return {
       runtime,
       queryBytes: query,
+      receiverPublications: scgiReceiverSnapshotCost(this.graphics.device),
+      retainedReceiverBytes,
+      screenProduct: {
+        receiverStride: 64,
+        fieldStride: 64,
+        halfPixels: this.runtime.currentPlan?.halfPixels ?? 0,
+        nativeTaps: 2,
+        nativeHalfRadius: 5,
+        snapshotBytesPerInstance: 112
+      },
       queryArenas: this.scenes.current?.arenas.length ?? 0,
       estimator,
       invalidationBytes: invalidation,
@@ -94,6 +108,7 @@ export class ScgiRenderer {
       currentOwnedBytes:
         runtime.totalBytes +
         query +
+        retainedReceiverBytes +
         (estimator?.privateBytes ?? 0) +
         invalidation +
         (this.gather?.cost.ownedBytes ?? 0) +
@@ -368,6 +383,9 @@ export class ScgiRenderer {
       this.estimatorKey = estimatorKey;
     }
     const transaction = this.runtime.prepare(command, { scene: sceneEpoch, view: input.viewEpoch });
+    if (transaction !== null) {
+      this.runtime.attachReceiverSnapshot(transaction, query.receiverSnapshot);
+    }
     if (transaction === null) {
       throw new Error("SCGI runtime did not provide a transaction for the existing estimator");
     }
@@ -422,7 +440,8 @@ export class ScgiRenderer {
         this.estimator!,
         input.settings,
         query.runtime.virtualGeometry !== null,
-        this.graphics.resource_accounting
+        this.graphics.resource_accounting,
+        Math.max(query.receiverSnapshot.count, transaction.publication.previousReceiverSnapshot?.count ?? 0)
       );
       if (this.stopped || input.command.closed) {
         candidate.retire();

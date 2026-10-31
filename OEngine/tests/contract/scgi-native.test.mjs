@@ -25,8 +25,14 @@ const limits = {
 test("GI directory admits full, 4K stripe and near-full producer remapping without dropping domains", () => {
   const full = planFinalPixelLightingDirectory(limits, 1, 1, 0, [1920, 1080]);
   assert.equal(full.windowRows, 1080);
-  assert.equal(full.giBytes, 960 * 540 * 112);
-  const stripe = planFinalPixelLightingDirectory(limits, 1, 1, 0, [3840, 2160]);
+  assert.equal(full.giBytes, 960 * 540 * 64);
+  const stripe = planFinalPixelLightingDirectory(
+    { ...limits, maxStorageBufferBindingSize: 64 * 1024 ** 2 },
+    1,
+    1,
+    0,
+    [3840, 2160]
+  );
   assert.ok(stripe.windowRows < 2160 && stripe.windowRows % 8 === 0);
   assert.ok(stripe.bytes <= limits.maxStorageBufferBindingSize);
   const descriptors = Math.floor((128 * 1024 ** 2 - 256 * 1024) / 16);
@@ -53,11 +59,12 @@ test("window partition allocates one classification with complete stripe/bin ran
   assert.equal(plan.dispatches, 2);
 });
 
-test("segmented window copy preserves every 112-byte record across odd row boundaries", () => {
-  const buffers = [{ size: 112 * 5 }, { size: 112 * 7 }];
+test("segmented window copy preserves every 64-byte record across odd row boundaries", () => {
+  const buffers = [{ size: 64 * 5 }, { size: 64 * 7 }];
   const publication = {
     status: "encoded",
     fieldComplete: true,
+    receiverSnapshot: { valid: true },
     generation: 3,
     halfExtent: [4, 3],
     radianceDomain: "linear-rec709-unexposed",
@@ -67,7 +74,7 @@ test("segmented window copy preserves every 112-byte record across odd row bound
         buffer,
         plan: {
           ranges: {
-            worldField: { offset: 0, count: i === 0 ? 5 : 7, stride: 112, bytes: buffer.size }
+            worldField: { offset: 0, count: i === 0 ? 5 : 7, stride: 64, bytes: buffer.size }
           }
         }
       }))
@@ -77,8 +84,8 @@ test("segmented window copy preserves every 112-byte record across odd row bound
   assert.deepEqual(
     copies.map((copy) => [copy.sourceOffset, copy.destinationOffset, copy.bytes]),
     [
-      [336, 256, 224],
-      [0, 480, 560]
+      [192, 256, 128],
+      [0, 384, 320]
     ]
   );
   assert.throws(() => scgiFieldCopies(publication, 11, 2, 0), /interval/);

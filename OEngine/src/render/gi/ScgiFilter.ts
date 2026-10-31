@@ -56,7 +56,7 @@ export class ScgiFilter {
 
   static async create(device: GPUDevice, plan: ScgiAllocationPlan): Promise<ScgiFilter> {
     if (
-      device.limits.maxStorageBuffersPerShaderStage < 6 ||
+      device.limits.maxStorageBuffersPerShaderStage < 7 ||
       device.limits.maxUniformBuffersPerShaderStage < 1 ||
       device.limits.maxUniformBufferBindingSize < 96 ||
       device.limits.maxComputeInvocationsPerWorkgroup < 64 ||
@@ -75,7 +75,8 @@ export class ScgiFilter {
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     });
     const module = device.createShaderModule({
@@ -122,7 +123,7 @@ export class ScgiFilter {
       maximumFieldLookups: this.plan.halfPixels * (settings.lookupTaps + 1),
       maximumMapProbes:
         (this.plan.profile.patches * (settings.spatial ? settings.spatialTaps : 0) +
-          this.plan.halfPixels * (2 * settings.lookupTaps + 3)) *
+          this.plan.halfPixels * (settings.lookupTaps + 1)) *
         this.plan.profile.cascades *
         27,
       // Up to three grid-plane candidates and nine orientation bins. Normal,
@@ -138,6 +139,7 @@ export class ScgiFilter {
       transaction.workset.plan !== this.plan ||
       !transaction.publication.estimateComplete ||
       !transaction.publication.cacheComplete ||
+      transaction.publication.receiverSnapshot?.valid !== true ||
       this.encoded.has(transaction)
     ) {
       throw new Error("SCGI filter requires one complete raw/cache publication exactly once");
@@ -244,7 +246,8 @@ export class ScgiFilter {
             { binding: 3, resource: { buffer: scratch, offset: range.offset, size: range.bytes } },
             { binding: 4, resource: { buffer: anchor.buffer } },
             { binding: 5, resource: { buffer: field.buffer } },
-            { binding: 6, resource: { buffer: publication.candidateNumeric.buffer } }
+            { binding: 6, resource: { buffer: publication.candidateNumeric.buffer } },
+            { binding: 7, resource: { buffer: publication.receiverSnapshot!.buffer } }
           ]
         });
         segmentGroups[segment] = bindings;

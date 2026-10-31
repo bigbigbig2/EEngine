@@ -1,12 +1,14 @@
+import { SCGI_SAMPLING_WGSL } from "../render/gi/ScgiSampling.js";
 import { SCGI_ABI_WGSL, SCGI_IRRADIANCE_WGSL } from "../render/gi/ScgiAbi.js";
 
 /** Invocation-private receiver facts, existing directory binding only. SH is
  * evaluated at the shaded normal after guide tests at the geometric normal. */
 export const SCGI_NATIVE_WGSL = /* wgsl */ `
 ${SCGI_ABI_WGSL}
+${SCGI_SAMPLING_WGSL}
 ${SCGI_IRRADIANCE_WGSL}
 // Only the exact anchor source invocation owns this 48B record. World-only SH
-// comes from that anchor, before bilinear interpolation or residual injection.
+// comes from that receiver, before disk reconstruction or residual injection.
 fn scgi_native_source(pixel: vec2u, diffuse: vec3f, occlusion: f32,
     emission: vec3f, underlayer: f32, normal: vec3f, flags: u32) {
   if (lighting_ranges.source.w == 0u) { return; }
@@ -16,7 +18,7 @@ fn scgi_native_source(pixel: vec2u, diffuse: vec3f, occlusion: f32,
   let index = local.y * lighting_ranges.remap.w + local.x;
   if (index >= lighting_ranges.source.z || lighting_directory[lighting_ranges.source.x + index * 2u] == 0u) { return; }
   if (lighting_directory[lighting_ranges.source.x + index * 2u + 1u] != pixel.y * settings.dimensions.x + pixel.x + 1u) { return; }
-  let field = lighting_ranges.segments.z + index * 28u;
+  let field = lighting_ranges.segments.z + index * SCGI_FIELD_WORDS;
   let state = lighting_directory[field + 11u];
   var packed: array<u32, 8>;
   for (var word = 0u; word < 8u; word++) { packed[word] = lighting_directory[field + word]; }
@@ -75,22 +77,25 @@ fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
     return vec4f(0.0);
   }
   scgi_reactivity = f32(lighting_ranges.extent_debug.w != 0u);
-  let point = (vec2f(pixel) + vec2f(0.5)) * 0.5 - vec2f(0.5);
-  let base = vec2i(floor(point));
-  let fraction = fract(point);
+  let base = vec2i(pixel / 2u);
+  let receiver_seed = scgi_patch_seed(pixel.y * settings.dimensions.x + pixel.x, 0u);
+  let phase = scgi_kronecker2(receiver_seed, 0u, 0u, 7u).x * 6.283185307179586;
   var coefficients: array<f32, 12>;
   var total = 0.0;
   var confidence = 0.0;
   var correction: array<f32, 12>;
-  for (var tap = 0u; tap < 4u; tap++) {
-    let step = vec2i(i32(tap & 1u), i32(tap >> 1u));
-    let half_pixel = vec2u(clamp(base + step, vec2i(0), vec2i(lighting_ranges.gi.xy) - vec2i(1)));
+  for (var tap = 0u; tap < 2u; tap++) {
+    let angle = phase + f32(tap) * 2.399963229728653;
+    let radius = sqrt(f32(tap + 1u) * 0.5) * 5.0;
+    let sample_pixel = base + vec2i(vec2f(sin(angle), cos(angle)) * radius);
+    if (any(sample_pixel < vec2i(0)) || any(sample_pixel >= vec2i(lighting_ranges.gi.xy))) { continue; }
+    let half_pixel = vec2u(sample_pixel);
     let origin = lighting_ranges.remap.yz;
     let local_pixel = half_pixel - origin;
     let at = lighting_ranges.segments.z +
-      (local_pixel.y * lighting_ranges.remap.w + local_pixel.x) * 28u;
+      (local_pixel.y * lighting_ranges.remap.w + local_pixel.x) * SCGI_FIELD_WORDS;
     if (any(half_pixel < origin) || local_pixel.x >= lighting_ranges.remap.w ||
-        at + 27u >= lighting_ranges.segments.z + lighting_ranges.segments.w) {
+        at + 15u >= lighting_ranges.segments.z + lighting_ranges.segments.w) {
       continue;
     }
     let flags = lighting_directory[at + 11u];
@@ -99,18 +104,10 @@ fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
     if (!scgi_has_transport_visibility(flags)) {
       continue;
     }
-    // Spatial compatibility does not require the same primitive or meshlet.
-    let instance = scgi_receiver_instance;
-    let virtual_geometry = oengine_instance_virtual_geometry(instance);
-    if (lighting_directory[at + 13u] != instance.instance_set_generation ||
-        lighting_directory[at + 16u] != select(0u, instance.product_table_slot, virtual_geometry) ||
-        lighting_directory[at + 17u] != select(0u, oengine_instance_geometry_generation(instance), virtual_geometry) ||
-        lighting_directory[at + 19u] != oengine_instance_geometry_generation(instance) ||
-        lighting_directory[at + 21u] != instance.material_handle ||
-        lighting_directory[at + 22u] != scgi_material_revision ||
-        lighting_directory[at + 23u] != instance.dynamic_revision) {
-      continue;
-    }
+    // All fields share this frame's immutable receiver publication. Exact slot
+    // equality replaces redundant per-tap identity loads; the source Visibility
+    // witness below must name the same live frame slot as well.
+    if (lighting_directory[at + 12u] != scgi_receiver_slot) { continue; }
     let source = lighting_directory[at + 10u];
     if (source >= settings.dimensions.x * settings.dimensions.y) {
       continue;
@@ -130,28 +127,39 @@ fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
     let guide_normal = scgi_oct_decode(lighting_directory[at + 9u]);
     let ndc = (vec2f(source_pixel) + vec2f(0.5)) / vec2f(settings.dimensions.xy) *
       vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
-    let homogeneous = settings.inverse_view_projection * vec4f(ndc, 1.0, 1.0);
-    let direction = homogeneous.xyz / homogeneous.w - settings.camera_position_exposure.xyz;
-    let view_direction = (settings.view_matrix * vec4f(direction, 0.0)).xyz;
-    if (!(depth > 0.0) || abs(view_direction.z) < 1e-20) {
-      continue;
-    }
-    let position = settings.camera_position_exposure.xyz + direction * (depth / -view_direction.z);
+    // Homogeneous depth-plane intersection works for perspective, orthographic
+    // and jittered projections, without evaluating source geometry/material again.
+    let a = settings.inverse_view_projection * vec4f(ndc, 0.0, 1.0);
+    let b = settings.inverse_view_projection[2];
+    let va = settings.view_matrix * a;
+    let vb = settings.view_matrix * b;
+    let denominator = vb.z + depth * b.w;
+    if (!(depth > 0.0) || abs(denominator) < 1e-20) { continue; }
+    let h = a - b * ((va.z + depth * a.w) / denominator);
+    if (h.w == 0.0) { continue; }
+    let position = h.xyz / h.w;
     let delta = position - scgi_receiver_position;
     let tolerance = max(0.002, depth * 0.002);
     if (dot(guide_normal, scgi_receiver_normal) < 0.9 ||
-        abs(dot(delta, (guide_normal + scgi_receiver_normal) * 0.5)) > tolerance) {
+        abs(dot(delta, guide_normal)) > tolerance ||
+        abs(dot(delta, scgi_receiver_normal)) > tolerance) {
       continue;
     }
-    let axis = select(vec2f(1.0) - fraction, fraction, step != vec2i(0));
-    let weight = axis.x * axis.y;
+    // Source normal/plane kernel. The weak fallback is allowed only after
+    // conservative dual-plane and exact-instance rejection (Local safety).
+    let plane_distance = abs(dot(delta, scgi_receiver_normal));
+    let plane_weight = select(32.0, min(1.0 / max(plane_distance, 1e-20), 32.0), plane_distance > 0.0);
+    let weight = max(0.0, dot(guide_normal, scgi_receiver_normal)) * plane_weight + 0.01;
     var packed: array<u32, 8>;
     for (var word = 0u; word < 8u; word++) {
       packed[word] = lighting_directory[at + word];
     }
     let decoded = scgi_unpack_irradiance(packed, scgi_field_scale(flags));
     for (var term = 0u; term < 12u; term++) {
-      coefficients[term] += decoded[term] * weight;
+      coefficients[term] = coefficients[term] * (total / (total + weight)) + decoded[term] * (weight / (total + weight));
+    }
+    for (var term = 0u; term < 12u; term++) {
+      correction[term] *= total / (total + weight);
     }
     if (lighting_ranges.residual.z != 0u) {
       let residual_at = lighting_ranges.residual.x +
@@ -161,8 +169,8 @@ fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
         let residual_confidence = clamp(bitcast<f32>(lighting_directory[residual_at + 7u]), 0.0, 1.0);
         for (var pair = 0u; pair < 6u; pair++) {
           let value = unpack2x16float(lighting_directory[residual_at + pair]) * scale;
-          correction[pair * 2u] += value.x * residual_confidence * weight;
-          correction[pair * 2u + 1u] += value.y * residual_confidence * weight;
+          correction[pair * 2u] += value.x * residual_confidence * (weight / (total + weight));
+          correction[pair * 2u + 1u] += value.y * residual_confidence * (weight / (total + weight));
         }
         scgi_residual_confidence += residual_confidence * weight;
       }
@@ -178,10 +186,10 @@ fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
   for (var channel = 0u; channel < 3u; channel++) {
     irradiance[channel] = (0.28209479177387814 * coefficients[channel] +
       0.4886025119029199 * (normal.x * coefficients[3u + channel] +
-        normal.y * coefficients[6u + channel] + normal.z * coefficients[9u + channel])) / total;
+        normal.y * coefficients[6u + channel] + normal.z * coefficients[9u + channel]));
     scgi_residual_irradiance[channel] = (0.28209479177387814 * correction[channel] +
       0.4886025119029199 * (normal.x * correction[3u + channel] +
-        normal.y * correction[6u + channel] + normal.z * correction[9u + channel])) / total;
+        normal.y * correction[6u + channel] + normal.z * correction[9u + channel]));
   }
   scgi_world_irradiance = irradiance;
   scgi_world_confidence = clamp(confidence / total, 0.0, 1.0);

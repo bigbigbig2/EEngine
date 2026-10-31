@@ -171,20 +171,22 @@ all-active由GPU live count驱动，batch B只控临时内存不改N；创建前
 
 | 产品 | 目标布局与职责 |
 |---|---|
-| current receiver | 目标64B/H：位置、normal/source pixel、depth/flags与精确snapshot内instance/meshlet/primitive/material引用；不全H预计算previous position/motion |
-| directional field/history | 目标64B/H/role：32B packed RGB L1、16B depth/oct-normal/source pixel/valid-scale、16B精确receiver reference |
+| current receiver | 64B/H：位置、normal/source pixel、depth/flags与精确snapshot内instance/meshlet/primitive/material引用；不全H预计算previous position/motion |
+| directional field/history | 64B/H/role：32B packed RGB L1、16B depth/oct-normal/source pixel/valid-scale、16B精确receiver reference |
 | snapshot lease | publication级完整lineage/instance/Product/material；引用无损恢复身份，存活至最后seed/consumer，不指向mutable live表 |
 | new seed work | 仅新分配/重置代表列表重建current/previous位置、运动与资格，不为整个H生成冗余previous facts |
 
-这是预算和语义选择，非已发布ABI。实现由一个ABI owner定义offset/alignment/极值；若64B不能保必需事实，先以依据修订设计，不截身份凑预算。page relocation不改变语义identity；snapshot必须是已成立publication的真实租约，不新建per-pixel身份数据库。
+R6已落实64B ABI，事实源为`ScgiAbi`：receiver words0..3 position/valid、4..7 normal/sourcePixel、8 depth、9..11 reserved、12..15 reference；field words0..7 packed L1、8..11 guide/flags、12..15 reference。reference四个完整u32依次为snapshot instance slot、asset record、asset-local meshlet、local primitive。snapshot每instance 112B（64B精确身份基础事实＋48B column affine），从既有query immutable instances/lineage/Native material publication每新revision投影一次；不保留可变live metadata、不截断或hash，16word身份由snapshot加三个局部几何整数完整恢复，reserved identity归零。
 
-720p新receiver＋双field目标`192H=44,236,800B`，旧`352H=81,100,800B`；理论减少36,864,000B，另计snapshot延寿、目录帧槽/Gather/retiring，不能直接称整GI省45%。
+query与已提交screen role各持独立引用；replacement提交前旧role仍有效，提交后旧快照带本次最后seed fence退休，abort释放候选不切role。screen resize无旧field consumer时仍按最后fence释放旧租约；失败fence隔离至device loss。新/reset代表由cache同一winner闭包压紧seedList＋GPU indirect args，默认不再全H写previous位置/motion；只有new seed按shared motion规则恢复，optional Gather按自己实际consumer需求恢复。Gather用publication级current/previous staging共用既有binding17，保16 SSBO上限，额外容量显式为`224*max(Icurrent,Iprevious)`，不把该成本藏进像素节省。page relocation不改变语义identity。
+
+720p新receiver＋双field`192H=44,236,800B`，旧`352H=81,100,800B`；理论减少36,864,000B，另计snapshot延寿、目录帧槽/Gather/retiring，不能直接称整GI省45%。
 
 ### 7.2 重建与完整consumer
 
-screen lookup采用源位置/方向采样、rank0支持、中心0.01与有效权归一化；coarse/边界/thin-surface需非恒定独立输入验证，不以邻bin无限搜索替代filter。
+screen lookup采用receiver固定相位的独立tangent-square位置/0.9 cone方向采样、rank0支持、中心0.01与有效权归一化；cone只决定方向寻址，几何plane仍用真实receiver normal；coarse/边界/thin-surface需非恒定独立输入验证，不以邻bin无限搜索替代filter。
 
-Native在shaded normal评估directional SH，独立表达源盘状upsample及normal/plane权重，替换2×2 bilinear。复用当前primary geometry/normal，不第二遍完整材质图，不读自身最终HDR。源0.01弱fallback若越过本地不相容surface必须拒绝，作为显式安全差异。
+Native在shaded normal评估directional SH，独立表达源两tap/半径5 half-pixel盘状upsample及normal/plane权重，替换2×2 bilinear；normal×min(1/planeDistance,32)+0.01仅在精确instance/双plane安全拒绝之后使用，incremental归一避免HDR乘权溢出。复用当前primary geometry/normal，不第二遍完整材质图，不读自身最终HDR。源0.01弱fallback若越过本地不相容surface必须拒绝，作为显式安全差异。
 
 优先保既有lighting-directory绑定，用紧凑typed field覆盖full/stripe/remap。full按最大连续合法区间跨segment批量copy；stripe/remap只搬真实halo，删full逐row描述构造/重复compound验证。纹理直绑不是隐含前提；只有全部binding inventory与成本支持时，在本单元修订承载并一起切换，不留长期buffer/texture算法A/B。
 

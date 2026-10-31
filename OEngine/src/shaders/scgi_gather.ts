@@ -1,3 +1,4 @@
+import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../render/gi/ScgiReceiverSnapshot.js";
 import {
   LIGHT_DATABASE_READ_WGSL,
   POINT_LIGHT_DESCRIPTOR as POINT,
@@ -16,6 +17,7 @@ export function scgiGatherWgsl(plan: ReturnType<typeof planScgiGather>, lightsWo
   return /* wgsl */ `
 ${LIGHT_DATABASE_READ_WGSL}
 ${SCGI_ABI_WGSL}
+${SCGI_RECEIVER_SNAPSHOT_WGSL}
 ${SCGI_IRRADIANCE_WGSL}
 ${SCGI_GATHER_MATH_WGSL}
 ${atmosphereRuntimeWgsl()}
@@ -35,12 +37,13 @@ struct GatherSettings {
   camera: vec4f,
   view_projection: mat4x4f,
   previous_view: mat4x4f,
+  previous_projection: mat4x4f,
   parameters: vec4f, // near distance, normal cosine, plane scale, history alpha
   history: vec4u, // previous field segment first/count
   previous_inverse_view_projection: mat4x4f,
 }
 @group(0) @binding(0) var<uniform> settings: GatherSettings;
-@group(0) @binding(1) var<storage, read> anchors: array<GatherAnchor>;
+@group(0) @binding(1) var<storage, read> anchors: array<ScgiAnchor>;
 @group(0) @binding(2) var<storage, read> field: array<u32>;
 @group(0) @binding(3) var<storage, read_write> probes: array<u32>;
 @group(0) @binding(4) var<storage, read> previous_probes: array<u32>;
@@ -56,11 +59,37 @@ struct GatherSettings {
 @group(0) @binding(14) var<uniform> physical: PhysicalEnvironmentParameters;
 @group(0) @binding(15) var transmittance: texture_2d<f32>;
 @group(0) @binding(16) var atmosphere_sampler: sampler;
-@group(0) @binding(17) var<storage, read> query_lineage: array<vec4u>;
+@group(0) @binding(17) var<storage, read> receivers: array<ScgiReceiverSnapshotRecord>;
 @group(0) @binding(18) var<storage, read> previous_residual: array<u32>;
 @group(0) @binding(19) var<storage, read> previous_field: array<u32>;
 @group(0) @binding(20) var<storage, read_write> next_residual: array<u32>;
 @group(0) @binding(21) var<storage, read_write> work: array<atomic<u32>>;
+// Optional Gather reconstructs its required motion on demand. The default
+// world path never materializes whole-H previous-position/motion products.
+fn gather_anchor(compact: ScgiAnchor) -> GatherAnchor {
+  var result: GatherAnchor;
+  result.positionValid = vec4f(compact.positionValid[0], compact.positionValid[1], compact.positionValid[2], compact.positionValid[3]);
+  result.normal = vec3f(compact.normal[0], compact.normal[1], compact.normal[2]);
+  result.sourcePixel = compact.sourcePixel;
+  result.motionDepth.w = compact.depth;
+  let reference = compact.receiverReference;
+  if (reference[0] >= settings.history.z || result.positionValid.w == 0.0) { return result; }
+  let record = receivers[reference[0]];
+  result.identity = scgi_receiver_identity(record, reference);
+  let previous = scgi_receiver_previous(record, result.positionValid.xyz);
+  let view = settings.previous_view * vec4f(previous, 1.0);
+  let clip = settings.previous_projection * view;
+  if (record.identity[13] != 0u && all(abs(clip) <= vec4f(3.402823466e38)) &&
+      clip.w > 1e-6 && clip.z >= 0.0 && clip.z <= clip.w && -view.z > 0.0 && compact.depth > 0.0) {
+    let pixel = vec2f(f32(result.sourcePixel % settings.extent.x), f32(result.sourcePixel / settings.extent.x));
+    let current_uv = (pixel + 0.5) / vec2f(settings.extent.xy);
+    let previous_uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+    if (any(previous_uv < vec2f(0.0)) || any(previous_uv >= vec2f(1.0)) || any(abs(current_uv - previous_uv) >= vec2f(2.0))) { return result; }
+    result.previousPositionValid = vec4f(previous, 1.0);
+    result.motionDepth = vec4f(current_uv - previous_uv, -view.z, compact.depth);
+  }
+  return result;
+}
 const REQUEST_BITS: u32 = ${plan.work.bits}u;
 const REQUESTS: u32 = ${plan.work.requests}u;
 const IDS: u32 = ${plan.work.ids}u;
@@ -132,7 +161,7 @@ fn write_ray(lane: u32, origin: vec3f, direction: vec3f, distance: f32) {
 }
 fn world_coefficients(index: u32) -> array<vec3f, 4> {
   var result: array<vec3f, 4>;
-  let at = index * 28u;
+  let at = index * SCGI_FIELD_WORDS;
   if ((field[at + 11u] & 3u) != 3u) { return result; }
   var packed: array<u32, 8>;
   for (var i = 0u; i < 8u; i++) { packed[i] = field[at + i]; }
@@ -202,7 +231,7 @@ fn oct_decode(packed: u32) -> vec3f {
 @compute @workgroup_size(64)
 fn reproject(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= settings.segment.y || settings.control.y == 0u) { return; }
-  let anchor = anchors[id.x];
+  let anchor = gather_anchor(anchors[id.x]);
   if (anchor.positionValid.w == 0.0 || anchor.previousPositionValid.w == 0.0) { return; }
   let pixel = vec2f(f32(anchor.sourcePixel % settings.extent.x), f32(anchor.sourcePixel / settings.extent.x));
   let point = (pixel + vec2f(0.5) - anchor.motionDepth.xy * vec2f(settings.extent.xy)) * 0.5;
@@ -211,10 +240,14 @@ fn reproject(@builtin(global_invocation_id) id: vec3u) {
   let index = u32(previous_pixel.y) * settings.extent.z + u32(previous_pixel.x);
   if (index < settings.history.x || index - settings.history.x >= settings.history.y) { return; }
   let local = index - settings.history.x;
-  let at = local * 28u;
+  let at = local * SCGI_FIELD_WORDS;
   if ((previous_field[at + 11u] & 3u) != 3u) { return; }
+  var reference: array<u32, 4>;
+  for (var i = 0u; i < 4u; i++) { reference[i] = previous_field[at + 12u + i]; }
+  if (reference[0] >= settings.history.w) { return; }
+  let old_identity = scgi_receiver_identity(receivers[settings.history.z + reference[0]], reference);
   for (var i = 0u; i < 16u; i++) {
-    if (previous_field[at + 12u + i] != anchor.identity[i]) { return; }
+    if (old_identity[i] != anchor.identity[i]) { return; }
   }
   let depth = bitcast<f32>(previous_field[at + 8u]);
   let normal = oct_decode(previous_field[at + 9u]);
@@ -242,8 +275,8 @@ fn interpolate(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= settings.segment.y) { return; }
   let at = id.x * 8u;
   for (var i = 0u; i < 8u; i++) { next_residual[at + i] = 0u; }
-  let anchor = anchors[id.x];
-  if (anchor.positionValid.w == 0.0 || (field[id.x * 28u + 11u] & 3u) != 3u) { return; }
+  let anchor = gather_anchor(anchors[id.x]);
+  if (anchor.positionValid.w == 0.0 || (field[id.x * SCGI_FIELD_WORDS + 11u] & 3u) != 3u) { return; }
   let index = settings.segment.x + id.x;
   let point = (vec2f(f32(index % settings.extent.z), f32(index / settings.extent.z)) + vec2f(0.5)) / f32(HALF_TILE) - vec2f(0.5);
   let base = vec2i(floor(point));
@@ -289,8 +322,8 @@ fn spawn(@builtin(global_invocation_id) id: vec3u) {
     if (any(pixel >= settings.extent.zw)) { continue; }
     let index = pixel.y * settings.extent.z + pixel.x;
     if (index < settings.segment.x || index - settings.segment.x >= settings.segment.y) { continue; }
-    let anchor = anchors[index - settings.segment.x];
-    let f = (index - settings.segment.x) * 28u;
+    let anchor = gather_anchor(anchors[index - settings.segment.x]);
+    let f = (index - settings.segment.x) * SCGI_FIELD_WORDS;
     let flags = field[f + 11u];
     if (anchor.positionValid.w == 0.0 || !scgi_has_transport_visibility(flags)) { continue; }
     let c = world_coefficients(index - settings.segment.x);
@@ -474,13 +507,13 @@ fn request(@builtin(global_invocation_id) id: vec3u) {
   let pixel = min(vec2u(uv * vec2f(settings.extent.xy)) / 2u, settings.extent.zw - vec2u(1u));
   let index = pixel.y * settings.extent.z + pixel.x;
   if (index < settings.segment.x || index - settings.segment.x >= settings.segment.y) { return; }
-  let anchor = anchors[index - settings.segment.x];
+  let anchor = gather_anchor(anchors[index - settings.segment.x]);
   let geometry = bitcast<vec4u>(hits[id.x * 6u + 4u]);
   let flat = hits[id.x * 6u + 5u];
   let error = max(flat.w * 4.0, 0.002);
   let instance_slot = batch[result + 4u];
-  if (instance_slot >= arrayLength(&query_lineage)) { return; }
-  let lineage = query_lineage[instance_slot];
+  if (instance_slot >= settings.history.z) { return; }
+  let lineage = receivers[instance_slot].identity;
   for (var i = 0u; i < 4u; i++) {
     if (anchor.identity[i] != lineage[i]) { return; }
   }

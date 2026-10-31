@@ -193,9 +193,11 @@ export class ScgiAnchors {
     }
     // Snapshot once: a caller mutating the camera between allocation and seed
     // must not reinterpret anchors with another previous camera publication.
-    const cameras = new Float32Array(32);
+    const cameras = new Float32Array(64);
     writeMatrix(cameras, 0, view.previousInverseViewProjection);
     writeMatrix(cameras, 16, view.previousView);
+    writeMatrix(cameras, 32, view.previousProjection);
+    writeMatrix(cameras, 48, view.currentView);
     const { publication, command } = transaction;
     command.uploadRegions([
       {
@@ -226,15 +228,13 @@ export class ScgiAnchors {
       floats.set(view.camera, 12);
       writeMatrix(floats, 16, view.currentView);
       writeMatrix(floats, 36, view.inverseViewProjection);
-      writeMatrix(floats, 52, view.previousView);
-      writeMatrix(floats, 68, view.previousProjection);
-      words.set([first, count, 0, 0], 84);
+      words.set([first, count, 0, 0], 52);
       // Commit-only serial drives both subpixel winner selection and bounded
       // demand rotation. Abort retries exactly the same phase.
       const demandStart = Number(
         (BigInt(publication.sampleSerial) * BigInt(this.plan.profile.requests)) % BigInt(this.plan.halfPixels)
       );
-      words.set([publication.sampleSerial % 4, Number(view.previousValid), demandStart, 0], 88);
+      words.set([publication.sampleSerial % 4, Number(view.previousValid), demandStart, 0], 56);
       const settings = command.allocateTransientBufferAndLoad(bytes);
       const buffers = [input.work, input.metadata, input.vertices, input.instances];
       const entries: GPUBindGroupEntry[] = [
@@ -282,17 +282,23 @@ export class ScgiAnchors {
     }
     const { command, publication } = transaction;
     const history = publication.previousWorldField;
-    if (anchorView.previousValid && history !== null && publication.previousNumeric !== null) {
+    if (
+      anchorView.previousValid &&
+      history !== null &&
+      publication.previousNumeric !== null &&
+      publication.receiverSnapshot !== null &&
+      publication.previousReceiverSnapshot !== null
+    ) {
       let anchorFirst = 0;
       for (const anchor of publication.anchors) {
         let historyFirst = 0;
         for (const segment of history.segments) {
-          const bytes = new ArrayBuffer(192);
+          const bytes = new ArrayBuffer(320);
           const words = new Uint32Array(bytes);
           const floats = new Float32Array(bytes);
           floats.set(anchorView.cameras);
-          words.set([...publication.extent, anchorFirst, anchor.plan.ranges.anchors!.count], 32);
-          words.set([historyFirst, segment.plan.ranges.worldField!.count, 0, 0], 36);
+          words.set([...publication.extent, anchorFirst, anchor.plan.ranges.anchors!.count], 64);
+          words.set([historyFirst, segment.plan.ranges.worldField!.count, 0, 0], 68);
           floats.set(
             [
               thresholds.distance,
@@ -300,26 +306,31 @@ export class ScgiAnchors {
               thresholds.tangentDistance,
               publication.previousCoefficientScale
             ],
-            40
+            72
           );
-          words[44] = 1;
+          words[76] = 1;
           const settings = command.allocateTransientBufferAndLoad(bytes);
           const group = this.device.createBindGroup({
             label: "SCGI/seed/segments",
             layout: this.seedPipeline.getBindGroupLayout(0),
             entries: [
-              { binding: 0, resource: { buffer: settings, size: 192 } },
+              { binding: 0, resource: { buffer: settings, size: 320 } },
               { binding: 1, resource: { buffer: publication.world.buffer } },
               { binding: 2, resource: { buffer: publication.privateScratch.buffer } },
               { binding: 3, resource: { buffer: anchor.buffer } },
               { binding: 4, resource: { buffer: segment.buffer } },
-              { binding: 5, resource: { buffer: publication.previousNumeric.buffer } }
+              { binding: 5, resource: { buffer: publication.previousNumeric.buffer } },
+              { binding: 6, resource: { buffer: publication.receiverSnapshot.buffer } },
+              { binding: 7, resource: { buffer: publication.previousReceiverSnapshot.buffer } }
             ]
           });
           const pass = beginNativeComputePass(command, 138, { label: "SCGI/new-patch-seed" });
           pass.setPipeline(this.seedPipeline);
           pass.setBindGroup(0, group);
-          pass.dispatchWorkgroups(Math.ceil(this.plan.profile.patches / 64));
+          pass.dispatchWorkgroupsIndirect(
+            publication.queryBatch.buffer,
+            this.plan.batch.ranges.cacheIndirect!.offset + 48
+          );
           pass.end();
           historyFirst += segment.plan.ranges.worldField!.count;
         }

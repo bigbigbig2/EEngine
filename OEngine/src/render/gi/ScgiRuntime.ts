@@ -1,3 +1,4 @@
+import type { ScgiReceiverSnapshot } from "./ScgiReceiverSnapshot.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type {
   CommandSubmissionObserver,
@@ -33,6 +34,7 @@ interface Workset {
   readonly scratch: Allocation;
   readonly fields: readonly [ScgiFieldProduct, ScgiFieldProduct];
   readonly fieldScales: [number, number];
+  receiverSnapshot: ScgiReceiverSnapshot | null;
   numericRole: number;
   screenRole: number;
   worldValid: boolean;
@@ -144,6 +146,10 @@ export class ScgiRuntime {
     });
   }
 
+  get screenReceiverSnapshot(): ScgiReceiverSnapshot | null {
+    return this.#active?.receiverSnapshot ?? null;
+  }
+
   get activeGeneration(): number {
     return this.#generation;
   }
@@ -230,6 +236,7 @@ export class ScgiRuntime {
         scratch,
         fields,
         fieldScales: screen === previous?.screen ? previous.fieldScales : [1, 1],
+        receiverSnapshot: previous?.receiverSnapshot ?? null,
         numericRole: world === previous?.world ? previous.numericRole : 0,
         screenRole: screen === previous?.screen ? previous.screenRole : 0,
         worldValid: world === previous?.world && previous.worldValid,
@@ -383,6 +390,8 @@ export class ScgiRuntime {
       previousNumeric: worldCompatible ? workset.numeric.products[workset.numericRole]! : null,
       candidateNumeric: workset.numeric.products[numericRole]!,
       previousWorldField: screenCompatible ? workset.fields[workset.screenRole]! : null,
+      receiverSnapshot: null,
+      previousReceiverSnapshot: screenCompatible ? workset.receiverSnapshot : null,
       candidateWorldField: workset.fields[screenRole]!,
       privateScratch: workset.scratch.products[0]!,
       queryBatch: workset.scratch.products[1]!,
@@ -423,6 +432,28 @@ export class ScgiRuntime {
       }
     );
     return transaction;
+  }
+
+  /** The candidate and historical screen publication independently pin immutable
+   * receiver facts. Abort never advances the committed lease. */
+  attachReceiverSnapshot(transaction: ScgiFrameTransaction, snapshot: ScgiReceiverSnapshot): void {
+    if (
+      transaction !== this.#pending ||
+      transaction.publication.receiverSnapshot !== null ||
+      !snapshot.valid
+    ) {
+      throw new Error("SCGI receiver snapshot must attach exactly once to its live transaction");
+    }
+    transaction.publication.receiverSnapshot = snapshot.retain();
+    const previous = transaction.workset.receiverSnapshot;
+    transaction.command.observeSubmission({
+      submitted: (fence) => {
+        transaction.workset.receiverSnapshot = snapshot;
+        previous?.release(fence);
+      },
+      aborted: () => snapshot.release(),
+      failed: () => {}
+    });
   }
 
   /** A single queue owns the mutable topology. Abort discards the encoder;
@@ -598,6 +629,8 @@ export class ScgiRuntime {
     if (this.#configured !== null) {
       this.#retireUnused(this.#configured, null);
     }
+    const snapshot = this.#active?.receiverSnapshot ?? this.#configured?.receiverSnapshot;
+    snapshot?.release(this.#active?.screen.lastFence ?? undefined);
     this.#active = null;
     this.#configured = null;
     this.collect();

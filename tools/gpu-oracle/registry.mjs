@@ -10,6 +10,8 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({ name: "scgi-r6-production", file: "OEngine/tests/oracle/scgi-production-gpu.mjs", url: "/OEngine/tests/oracle/scgi-production-gpu.mjs", entry: "runScgiR6ProductionGpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 300000, allowPrefixes: [".local/extreme-web-asset/", "OEngine/src/render/assets/", "OEngine/src/assets/web-cook/wasm/vendor/"], description: "R6 actual max-binding Native/material/VT/SSSR/sun and full/stripe/remap closure; not the independent 4K/full-fault matrix." }),
+  Object.freeze({ name: "scgi-r6", file: "OEngine/tests/oracle/scgi-r6-gpu.mjs", url: "/OEngine/tests/oracle/scgi-r6-gpu.mjs", entry: "runScgiR6GpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "R6 compact references, independent nonconstant Native disk/shaded-normal/HDR and thin-surface rejection." }),
   Object.freeze({ name: "scgi-r5", file: "OEngine/tests/oracle/scgi-r5-gpu.mjs", url: "/OEngine/tests/oracle/scgi-r5-gpu.mjs", entry: "runScgiR5GpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 180000, description: "R5 independent f64 temporal streams and integer Kronecker sampling on real production GPU owners." }),
   Object.freeze({ name: "ao-lighting-consumers", file: "OEngine/tests/oracle/ao-lighting-consumers-gpu.mjs", url: "/OEngine/tests/oracle/ao-lighting-consumers-gpu.mjs", entry: "runAoLightingConsumersGpu", description: "Pinned XeGTAO bent micro visibility/min composition and SCGI transport appearance boundary vs independent f64." }),
   Object.freeze({ name: "devtools-ui", file: "OEngine/tests/oracle/devtools-ui-gpu.mjs", url: "/OEngine/tests/oracle/devtools-ui-gpu.mjs", entry: "runDevToolsUiGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 120000, description: "Independent DOM/Canvas UI against real Renderer, bounded queries, typed control submit/abort, Capture, debug views and recovery." }),
@@ -156,7 +158,7 @@ export const oracles = Object.freeze([
     entry: "runScgiGatherMaterialsGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 300000,
-    allowPrefixes: ["OEngine/src/render/assets/", "OEngine/src/assets/web-cook/wasm/vendor/"],
+    allowPrefixes: [".local/extreme-web-asset/", "OEngine/src/render/assets/", "OEngine/src/assets/web-cook/wasm/vendor/"],
     description: "SCGI gather on existing max-binding Native/VT/MASK/VSM production matrix."
   }),
   Object.freeze({

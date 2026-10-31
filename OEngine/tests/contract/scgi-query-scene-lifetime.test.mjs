@@ -54,7 +54,10 @@ function fixture() {
         released.push("directory");
       }
     },
-    shards: [],
+    arenas: [],
+    workingSets: [],
+    feedbackTail: Promise.resolve(),
+    receiverSnapshot: { release() { released.push("receiver-snapshot"); } },
     staticBlas: [],
     transforms: null,
     builders: [],
@@ -97,7 +100,7 @@ test("scene retirement waits for encoded consumers beyond the caller's earlier f
   fence.resolve();
   await retirement;
   assert.equal(retired, true);
-  assert.deepEqual(new Set(f.released), new Set(["instances", "directory", "material", "geometry"]));
+  assert.deepEqual(new Set(f.released), new Set(["instances", "directory", "material", "geometry", "receiver-snapshot"]));
 });
 
 test("new transport rejects a retained stale scene and rechecks before submit", () => {

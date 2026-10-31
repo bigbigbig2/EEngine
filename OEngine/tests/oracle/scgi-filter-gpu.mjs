@@ -1,4 +1,5 @@
-﻿import assert from "node:assert/strict";
+import { scgiReceiverFixture } from "./scgi-fixture.mjs";
+import assert from "node:assert/strict";
 import { ScgiRuntime } from "../../.test-dist/render/gi/ScgiRuntime.js";
 import { ScgiCache } from "../../.test-dist/render/gi/ScgiCache.js";
 import { ScgiFilter } from "../../.test-dist/render/gi/ScgiFilter.js";
@@ -106,6 +107,7 @@ export async function runScgiFilterGpuOracle(device) {
     pending = command;
     const tx = runtime.prepare(command, { scene, view: 1 });
     runtime.encode(tx);
+    await scgiReceiverFixture(tx, typeof identities === "undefined" ? [identity] : identities);
     const requests = positions.map((p, i) =>
       request(p, normals?.[i] ?? [0, 0, 1], identities?.[i] ?? identity)
     );
@@ -156,15 +158,16 @@ export async function runScgiFilterGpuOracle(device) {
         bytes: new Uint8Array(data)
       }
     ]);
-    const anchors = new ArrayBuffer(plan.halfPixels * 128),
+    const anchors = new ArrayBuffer(plan.halfPixels * 64),
       af = new Float32Array(anchors),
       au = new Uint32Array(anchors);
     for (let i = 0; i < plan.halfPixels; i++) {
-      af.set([...positions[0], i === plan.halfPixels - 1 ? 0 : 1], i * 32);
-      af.set(normals?.[0] ?? [0, 0, 1], i * 32 + 4);
-      au[i * 32 + 7] = Math.floor(i / plan.halfWidth) * 2 * profile.width + (i % plan.halfWidth) * 2;
-      af[i * 32 + 15] = 2;
-      au.set(identities?.[0] ?? identity, i * 32 + 16);
+      af.set([...positions[0], i === plan.halfPixels - 1 ? 0 : 1], i * 16);
+      af.set(normals?.[0] ?? [0, 0, 1], i * 16 + 4);
+      au[i * 16 + 7] = Math.floor(i / plan.halfWidth) * 2 * profile.width + (i % plan.halfWidth) * 2;
+      af[i * 16 + 8] = 2;
+      const receiver = identities?.[0] ?? identity;
+      au.set([0, receiver[6], receiver[8], receiver[12]], i * 16 + 12);
     }
     command.uploadRegions([
       { destination: tx.publication.anchors[0].buffer, destinationOffset: 0, bytes: new Uint8Array(anchors) }
@@ -291,6 +294,9 @@ export async function runScgiFilterGpuOracle(device) {
             confidence: wf[at + 35],
             a0: Array.from(wf.slice(at + 40, at + 52)),
             a2: Array.from(wf.slice(at + 52, at + 64)),
+            position: Array.from(wf.slice(at, at + 3)),
+            cascade: world[at + 21],
+            rank: world[at + 68],
             post: world[at + 69]
           });
         }
@@ -327,7 +333,7 @@ export async function runScgiFilterGpuOracle(device) {
           2 ** (((settled.field[11] >>> 2) & 255) - 126)
         );
         assert.ok(Math.abs(decoded[0] - 1) < 0.002 && Math.abs(decoded[2] - 4) < 0.004);
-        for (let i = (plan.halfPixels - 1) * 28; i < plan.halfPixels * 28; i++)
+        for (let i = (plan.halfPixels - 1) * 16; i < plan.halfPixels * 16; i++)
           assert.equal(settled.field[i], 0, "background full write");
         const failed = await run({ spatial, post, valid: false });
         assert.equal(failed.patches[0].count, 9);
@@ -531,6 +537,75 @@ export async function runScgiFilterGpuOracle(device) {
       3,
       `jitter supports field even without center patch ${JSON.stringify({ fault: nearbyOnly.fault, patches: nearbyOnly.patches, header: Array.from(nearbyOnly.wf.slice(24, 40)) })}`
     );
+    scene++;
+    const receiverPosition = [0.9, 0.9, 0];
+    const nonconstant = await run({
+      positions: [
+        [0.2, 0.2, 0],
+        [1.2, 0.2, 0],
+        [0.2, 1.2, 0],
+        [1.2, 1.2, 0]
+      ],
+      radius: 1,
+      lookupTaps: 8,
+      rawBySlot: true,
+      before: (tx) =>
+        tx.command.uploadRegions([
+          {
+            destination: tx.publication.anchors[0].buffer,
+            destinationOffset: 0,
+            bytes: new Uint8Array(new Float32Array(receiverPosition).buffer)
+          }
+        ])
+    });
+    const hash = (n) => {
+      let x = BigInt.asUintN(32, n);
+      x = BigInt.asUintN(32, (x ^ (x >> 16n)) * 0x7feb352dn);
+      x = BigInt.asUintN(32, (x ^ (x >> 15n)) * 0x846ca68bn);
+      return BigInt.asUintN(32, x ^ (x >> 16n));
+    };
+    const receiverSeed = hash(hash(0n));
+    const alpha = [3242174889n, 2447445414n, 3316612456n, 1538627358n];
+    const qrng = (index, dimension) =>
+      Number(
+        BigInt.asUintN(
+          32,
+          receiverSeed +
+            3646589397n * BigInt(Math.floor(dimension / 4)) +
+            alpha[dimension % 4] * ((BigInt(index) + receiverSeed) & 1048575n)
+        ) >> 8n
+      ) / 16777216;
+    const accepted = [];
+    const lookup = (x, y) =>
+      nonconstant.patches.find(
+        (p) =>
+          Math.floor(p.position[0]) === Math.floor(x) &&
+          Math.floor(p.position[1]) === Math.floor(y) &&
+          Math.hypot(p.position[0] - receiverPosition[0], p.position[1] - receiverPosition[1]) <= 1
+      );
+    const center = lookup(...receiverPosition);
+    assert.ok(center, "nonconstant oracle includes the weak center0.01 contribution");
+    if (center) accepted.push([center, 0.01]);
+    for (let i = 0; i < 8; i++) {
+      const x = receiverPosition[0] + (qrng(i, 10) * 2 - 1) * 0.5;
+      const y = receiverPosition[1] + (qrng(i, 11) * 2 - 1) * 0.5;
+      const sample = lookup(x, y);
+      if (sample) accepted.push([sample, 1]);
+    }
+    assert.ok(
+      accepted.length > 1 && new Set(accepted.map(([p]) => p.slot)).size > 1,
+      "nonconstant screen reconstruction actually mixes distinct support"
+    );
+    const reference =
+      accepted.reduce((sum, [p, w]) => sum + p.a0[0] * w, 0) / accepted.reduce((sum, [p, w]) => sum + w, 0);
+    const decodedNonconstant = unpackScgiIrradiance(
+      nonconstant.field.slice(0, 8),
+      2 ** (((nonconstant.field[11] >>> 2) & 255) - 126)
+    );
+    assert.ok(
+      Math.abs(decodedNonconstant[0] - reference) < 0.0025 * reference,
+      `receiver-fixed independent position/cone sampling and center0.01 normalized nonconstant lookup ${JSON.stringify({ reference, actual: decodedNonconstant[0], accepted: accepted.map(([p, w]) => [p.slot, w]), patches: nonconstant.patches })}`
+    );
     const remote = await run({ positions: [[0.95, 0.4, 0]], valid: false, geometryEpoch: 2 });
     assert.ok(
       remote.patches[0].confidence < nearbyOnly.patches[0].confidence,
@@ -583,8 +658,8 @@ export async function runScgiFilterGpuOracle(device) {
         tx.command.uploadRegions([
           {
             destination: tx.publication.anchors[0].buffer,
-            destinationOffset: 64,
-            bytes: new Uint8Array(identity.buffer)
+            destinationOffset: 48,
+            bytes: new Uint8Array(new Uint32Array([1, identity[6], identity[8], identity[12]]).buffer)
           }
         ])
     });
@@ -708,6 +783,7 @@ export async function runScgiFilterGpuOracle(device) {
       snapshot.encode(command);
       const tx = runtime.prepare(command, { scene, view: 1 });
       runtime.encode(tx);
+      await scgiReceiverFixture(tx, typeof identities === "undefined" ? [identity] : identities);
       const gpuDirty = invalidator.encode(tx, snapshot, material, 0.25);
       cache.encode(tx, { ...cacheSettings, frame: frame + 1, gpuDirty });
       const read = device.createBuffer({
@@ -801,12 +877,13 @@ async function checkSegmentedFilter(device) {
       { enabled: true, hasGeometry: true, hasLitMaterials: true },
       { ...scgiProfile, width: 65, height: 65 }
     );
-    assert.equal(plan.screen.length, 3);
+    assert.equal(plan.screen.length, 2);
     const cache = await ScgiCache.create(limited, plan),
       filter = await ScgiFilter.create(limited, plan);
     command = scgiCommand(graphics);
     const tx = runtime.prepare(command, { scene: 1, view: 1 });
     runtime.encode(tx);
+    await scgiReceiverFixture(tx, typeof identities === "undefined" ? [identity] : identities);
     command.uploadRegions([
       {
         destination: tx.publication.privateScratch.buffer,
@@ -836,16 +913,16 @@ async function checkSegmentedFilter(device) {
     ]);
     for (let segment = 0; segment < plan.anchors.length; segment++) {
       const count = plan.anchors[segment].ranges.anchors.count;
-      const bytes = new ArrayBuffer(count * 128),
+      const bytes = new ArrayBuffer(count * 64),
         f = new Float32Array(bytes),
         u = new Uint32Array(bytes);
       for (let i = 0; i < count; i++) {
         const pixel = segment * plan.pixelsPerSegment + i;
-        f.set([0.1, 0.1, 0, pixel === plan.halfPixels - 1 ? 0 : 1], i * 32);
-        f[i * 32 + 6] = 1;
-        f[i * 32 + 15] = 2;
-        u[i * 32 + 7] = Math.floor(pixel / plan.halfWidth) * 130 + (pixel % plan.halfWidth) * 2;
-        u.set(identity, i * 32 + 16);
+        f.set([0.1, 0.1, 0, pixel === plan.halfPixels - 1 ? 0 : 1], i * 16);
+        f[i * 16 + 6] = 1;
+        f[i * 16 + 8] = 2;
+        u[i * 16 + 7] = Math.floor(pixel / plan.halfWidth) * 130 + (pixel % plan.halfWidth) * 2;
+        u.set([0, identity[6], identity[8], identity[12]], i * 16 + 12);
       }
       command.uploadRegions([
         {
@@ -871,12 +948,12 @@ async function checkSegmentedFilter(device) {
     for (const buffer of reads) {
       await buffer.mapAsync(GPUMapMode.READ);
       const words = new Uint32Array(buffer.getMappedRange());
-      for (let i = 0; i < words.length / 28; i++, visited++) {
+      for (let i = 0; i < words.length / 16; i++, visited++) {
         if (visited === plan.halfPixels - 1) {
-          assert.ok(words.subarray(i * 28, (i + 1) * 28).every((v) => v === 0));
+          assert.ok(words.subarray(i * 16, (i + 1) * 16).every((v) => v === 0));
         } else {
-          assert.equal(words[i * 28 + 11] & 3, 3, "complete field across physical segments");
-          assert.equal(words[i * 28 + 10], Math.floor(visited / 33) * 130 + (visited % 33) * 2);
+          assert.equal(words[i * 16 + 11] & 3, 3, "complete field across physical segments");
+          assert.equal(words[i * 16 + 10], Math.floor(visited / 33) * 130 + (visited % 33) * 2);
         }
       }
       buffer.unmap();

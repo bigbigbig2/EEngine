@@ -1,3 +1,4 @@
+import { scgiReceiverFixture } from "./scgi-fixture.mjs";
 import { ScgiRuntime } from "../../.test-dist/render/gi/ScgiRuntime.js";
 import {
   SCGI_ABI,
@@ -55,10 +56,10 @@ export async function runScgiTransactionGpuOracle(device) {
       identity: [64, [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52]],
       cell: [8, [0, 4]],
       cacheState: [16, [0, 4, 8, 12]],
-      patch: [304, [0, 16, 32, 80, 96, 112, 128, 144, 160, 208, 256, 272, 288]],
+      patch: [304, [0, 16, 32, 80, 96, 112, 128, 144, 156, 160, 208, 256, 272, 288]],
       request: [112, [0, 16, 28, 32, 80, 96]],
-      anchor: [128, [0, 16, 28, 32, 48, 64]],
-      halfField: [112, [0, 32, 36, 40, 44, 48]],
+      anchor: [64, [0, 16, 28, 32, 36, 48]],
+      halfField: [64, [0, 32, 36, 40, 44, 48]],
       raw: [64, [0, 48]],
       node: [64, [0, 12, 16, 28, 32, 44, 48, 60]],
       links: [8, [0, 4]],
@@ -308,19 +309,20 @@ ${assignments.join("\n")}
     check(resized.publication.world.buffer === copied.publication.world.buffer, "resize preserves world");
     check(resized.publication.previousWorldField === null, "resize rejects screen history");
     runtime.encode(resized);
+    await scgiReceiverFixture(resized);
     scgiWriteKnown(resized, 44);
     const fact = {
       generation: resized.publication.generation,
       halfExtent: resized.publication.halfExtent,
-      fieldStride: 112,
-      identityBytes: 64,
+      fieldStride: 64,
+      referenceBytes: 16,
       completeWrite: true,
       domain: "linear-rec709-unexposed"
     };
     assertScgiCompoundFact(resized.publication, fact);
     let rejected = false;
     try {
-      assertScgiCompoundFact(resized.publication, { ...fact, identityBytes: 16 });
+      assertScgiCompoundFact(resized.publication, { ...fact, referenceBytes: 64 });
     } catch {
       rejected = true;
     }
@@ -487,10 +489,10 @@ ${assignments.join("\n")}
         ...scgiProfile,
         resolution: 1,
         cascades: 1,
-        width: 3840,
+        width: 4096,
         height: 2160
       });
-      check(segmentedPlan.screen.length > 1, "4K field exceeds actual single-binding limit and segments");
+      check(segmentedPlan.screen.length > 1, "4096-wide field exceeds actual single-binding limit and segments");
       const lossCommand = scgiCommand(lostGraphics);
       const lossFrame = lostRuntime.prepare(lossCommand, { scene: 1, view: 1 });
       lostRuntime.encode(lossFrame);

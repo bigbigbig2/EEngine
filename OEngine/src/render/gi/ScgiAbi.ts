@@ -87,21 +87,25 @@ export const SCGI_ABI = Object.freeze({
     ["cellRankPixelStatus", "u32", 4],
     ["identityTail", "u32", 4]
   ]),
+  // Four lossless u32 references: physical slot in the publication snapshot,
+  // asset-local record, asset-local meshlet and local primitive.
   halfField: layout("ScgiHalfField", [
     ["packedCoefficients", "u32", 8],
     ["depth", "f32", 1],
     ["octNormal", "u32", 1],
     ["sourcePixel", "u32", 1],
     ["confidenceFlags", "u32", 1],
-    ["identity", "u32", 16]
+    ["receiverReference", "u32", 4]
   ]),
+  // Current receiver only. Previous affine/motion is reconstructed by sparse seed
+  // and optional Gather consumers, never stored for all H on the default path.
   anchor: layout("ScgiAnchor", [
     ["positionValid", "f32", 4],
     ["normal", "f32", 3],
     ["sourcePixel", "u32", 1],
-    ["previousPositionValid", "f32", 4],
-    ["motionDepth", "f32", 4],
-    ["identity", "u32", 16]
+    ["depth", "f32", 1],
+    ["reserved", "u32", 3],
+    ["receiverReference", "u32", 4]
   ]),
   raw: layout("ScgiRaw", [
     ["coefficients", "f32", 12],
@@ -336,6 +340,7 @@ fn scgi_unpack_irradiance(packed: array<u32, 8>, scale: f32) -> array<f32, 12> {
 /** Typed storage loads/stores have exactly the same scalar layout as packed arenas.
  * WGSL layout is also checked against independent literal offsets by the GPU oracle. */
 export const SCGI_ABI_WGSL =
+  `const SCGI_FIELD_WORDS: u32 = ${SCGI_ABI.halfField.stride / 4}u;\n` +
   Object.values(SCGI_ABI)
     .map((definition) => {
       const fields = definition.fields

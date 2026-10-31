@@ -747,7 +747,8 @@ function compileSceneGraph(
         { kind: "imported" },
         bind("scgi-history", (bindings) => ({
           numeric: bindings.scgi!.transaction.publication.previousNumeric,
-          field: bindings.scgi!.transaction.publication.previousWorldField
+          field: bindings.scgi!.transaction.publication.previousWorldField,
+          receivers: bindings.scgi!.transaction.publication.previousReceiverSnapshot
         }))
       )
     );
@@ -807,7 +808,10 @@ function compileSceneGraph(
       graph.import_resource(
         "SCGI/directional field",
         { kind: "imported" },
-        bind("scgi-field", (bindings) => bindings.scgi!.transaction.publication.candidateWorldField)
+        bind("scgi-field", (bindings) => ({
+          field: bindings.scgi!.transaction.publication.candidateWorldField,
+          receivers: bindings.scgi!.transaction.publication.receiverSnapshot
+        }))
       )
     );
   }

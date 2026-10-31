@@ -31,7 +31,7 @@ verifies:
 
 ## 1. 范围、节奏与状态
 
-唯一详细设计为[SCGI重构设计](../next-design/eengine-scgi-reconstruction-2026-10.md)，依据为[当前源码对照/诊断](../reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md)。2026-10-31用户追加授权：先提交已有示例/诊断/文档，再按本文档分阶段实施重构。R4/R5按完整单元已完成局部闭包，实际证据见§9/§10；R6/R7未开始，不以局部通过冒称整模块完成。
+唯一详细设计为[SCGI重构设计](../next-design/eengine-scgi-reconstruction-2026-10.md)，依据为[当前源码对照/诊断](../reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md)。2026-10-31用户追加授权：先提交已有示例/诊断/文档，再按本文档分阶段实施重构。R4/R5按完整单元已完成局部闭包，实际证据见§9/§10；R6局部闭包已完成，结果见§11，R7未开始，不以局部通过冒称整模块完成。
 
 本计划替代原SCGI设计/执行作为未来施工依据；原SCGI-1～10、R1/R2/R3结果和失败保留在历史文件，不追认为修复，不重新开几十个旧单元。新的R4～R7按完整产品/ownership切换组织，不按文件、类、shader或测试拆成小步骤。
 
@@ -39,7 +39,7 @@ verifies:
 |---|---|---|---|
 | SCGI-R4 | 世界cache/事务/需求/代表刷新替换及全部世界consumer原子切换 | 大；跨Runtime、cache、seed、estimator/filter与Gather世界读取 | 已完成（局部闭包，整链资格归R7） |
 | SCGI-R5 | source-derived采样、A0/A1/A2、更新profile与能量消费闭合 | 中大；依赖R4，含同raw流独立对照和Native能量语义 | 已完成（数值/能量闭包，画质资格归R7） |
-| SCGI-R6 | 紧凑receiver/field/history、源重建行为、Native全部route与资源生命周期切换 | 大；依赖R4/R5，跨产品ABI、FrameProgram、目录、seed/Gather/debug | 未开始 |
+| SCGI-R6 | 紧凑receiver/field/history、源重建行为、Native全部route与资源生命周期切换 | 大；依赖R4/R5，跨产品ABI、FrameProgram、目录、seed/Gather/debug | 已完成（紧凑产品/Native闭包，完整画质/性能资格归R7） |
 | SCGI-R7 | Gather完整执行重构、原场景整链检查与模块收口 | 大；依赖R6，含残差能力、组合生命周期、资源峰值与质量/成本 | 未开始 |
 
 R4/R6是较大的原子架构切换，单元内部可暂时不可运行；R5集中算法数值，R7负责剩余近场与集成。四个单元不是四个patch或固定工期，也不是要求每单元先跑全Renderer后才允许写下一文件。已授权单元应连续完成闭包，单元完成后停在下一边界；若授权连续多个则按授权推进。
@@ -247,3 +247,37 @@ Estimator按相同window/stage/shadowWindow复用当次encode不可变uniform/gr
 同工作量诊断时数学修正与方向采样改变输出，不能称bitwise重排。每encode source参数group最大18/4608B，原逐kernel约74/18944B；诊断约4/1024B对原18/4608B，uniform按256B对齐。Filter单segment由8组参数降1组，dispatch不变；0/50/100%有效work仍需一份参数，完全无重复消费者时不主张收益，存在2次以上同参数stage才节省额外创建/上传。新增QRNG整数乘与HDR统计ALU、seed分支为必要能力成本，未作正式GPU提速声明。
 
 **残余/失败与边界。** `.local/scgi-r5-*`保留输入、原失败和截图；映射range重复getMappedRange为测试错误已修，旧field/ABI/count表示断言按真实新合同迁移，不放宽数值容差。一次UI smoke未展开details导致selector不可见，展开重跑通过。R4遗留完整production宿主超时、旧anchor VSM fixture阻塞未被本单元追认为通过。原Cornell全active128帧图仍有分块/边界黑点，数值/能量修正不证明AAA画质；inside失败、窄cascade与单代表支持限制、screen旧重建须在R6/R7继续分层复核，不靠改曝光、加厚墙或缩场景掩盖。未运行Unity Compute同条件画质/成本，不宣称等价或超越。R5局部闭包关闭，提交后停在R6前。
+
+
+## 11. SCGI-R6 实施结果（2026-10-31）
+
+**边界。** 从R5 `18db201f`开始，只实施R6；当前screen生产ownership已完整切换，不保128B receiver/112B field读者或兼容桥。R7未开始。three.js只提供原8实例/290三角形场景，不是GI算法或性能对照。
+
+**产品与lease。** `ScgiAbi`定义64B receiver与64B field/history，默认ceil half域不变。16B reference四个完整u32为snapshot instance slot、asset record、asset-local meshlet、primitive；`ScgiReceiverSnapshot`从既有query immutable instance/lineage/Native material publication投影112B/instance基础身份＋previous-from-current column affine，每query revision一次。reference覆盖身份中三个局部几何lane，其余来自不可变snapshot，reserved归零，完整16word无hash/截断恢复。query与screen独立持lease；新提交后旧lease带最后seed fence释放、abort不切role、失败fence隔离、device loss最终销毁。`ScgiRuntime`保screen旧snapshot而非整query AS/纹理/页；material/geometry/instance变化依原epoch/identity拒绝，relocation不改语义身份。FrameProgram compound facts/lowering同时包含field与snapshot；无snapshot不能发布合法compound。
+
+cache唯一winner刷新/分配时压紧new/reset代表seedList，GPU counter35与indirect args使seed只执行实际代表；source/geometry/normal/depth双向/世界距离、cut和shared motion有效性不删。删除whole-H previous position/motion写入、previous相机anchor uniform与旧wide ABI。optional Gather只为实际consumer临时恢复所需完整身份/motion，通过既有binding17的publication级current+previous staging维持16SSBO，不物化全H wide receiver；Gather执行调度仍归R7。
+
+**重建与全部消费。** lookup固定receiver phase，独立tangent-square位置与0.9 cone维度、center0.01、rank0、有效weight归一；删除旧fixed disk与额外coarse混合。保finite adjacent-bin/grid-boundary、精确依赖/双plane/distance/cascade拒绝。发现cone误参与几何plane导致平面邻样本消失，已将address direction与真实guide normal分开；非恒定独立oracle保留修前失败。Native改两tap/radius5 half-pixel盘状样本，在真实shaded normal求SH；normal×min(1/plane,32)+0.01之前必须通过exact current instance/Visibility与dual-plane拒绝，弱fallback不跨薄面。利用当前primary facts与homogeneous depth-plane交点，不重求完整材质、不读自身HDR；增量归一避免大HDR乘权溢出，signed residual按同一有效world权归一。
+
+`ScgiNativeWindow/FinalPixelAbi`所有full/stripe/remap均64B字段、完整五half-pixel halo；full/stripe按最大连续区间跨segment copy，compound每publication校验一次，remap只按裁列行拷贝。Gather source、reprojection、residual、debug和Native source preparation同步切新schema。删除无production consumer的旧`planScgiLightingWindow`重复目录planner；唯一生产admission为FinalPixel planner。保满Native/VT/SSSR/sun route，未新增Native binding。
+
+**Cost Card（结构成本，不是正式提速结论）。** H不变：receiver128→64B，field每role112→64B；720p receiver＋双field由81,100,800→44,236,800B，少36,864,000B（35.15625MiB）。全域receiver写少64H、field写少48H、Native field复制少48H；不是实测DRAM。新增snapshot112I/revision（相对已存在query副本），每新revision1个64thread投影dispatch、每slot读176B source＋16B lineage＋material revision，写112B；不是每frame全H准备。screen可延寿一个旧publication，3in-flight replacement/失败隔离/retiring按实际lease与ResourceAccounting，device级snapshot live/peak/publications明确公开。新seedList4K，已有seedSources4K保留，新增1个atomic ticket/新代表和quotas写12B indirect args；0/50/100%新代表时motion工作为0/0.5K/K（分片pair仍有有界命令），不把scan全K说成消失。
+
+720p原Cornell当前source全active Runtime58,758,784B，currentOwned61,230,504B；R5相同profile分别95,590,016/98,060,728B，差额含seedList和snapshot计账后约36.83MB。publication实例域9（含fallback），snapshot稳态1008B、观察峰2016B；不是全场景普遍峰值。full directory field三帧槽上界44,236,800B（原77,414,400B），另计solar/local/VSM/ranges；Gather窗每H为64+32+8+48=152B（旧200），Gather current/previous snapshot staging `224*max(I)`，独立owned已计。Native2个随机field tap（旧4）和2次Visibility witness仍有代价；radius扩大导致halo税真实保留。full720p单segment field copy由360个row命令变1，stripe按segment交集，remap仍逐裁行；新增功能/场景与AA帧时不混作同条件提速。
+
+实际smoke中source→bounded换代Runtime峰75,777,024B，关开＋1001×701 resize另一owner峰94,246,464B，最后live47,737,024B/retired0；证明替换峰不能只报44MB。snapshot scope为device-wide且含quarantine，currentOwned不含driver/借用纹理/退休query/estimator/目录。Gather打开的owned129,936,244B，不宣称Gather免费或本单元优化完成。
+
+**集中验证。** Engine、Cornell、`examples/integrated/surface-cache-gi-lab` typecheck、新鲜`tools/test-build.mjs`、Cornell Vite production build；55项直接合同/FrameProgram/query-lifetime/lease测试通过。Vite仍有既有codec `node:module` externalize与chunk-size warning，无新增依赖。真实GPU串行：
+
+- `scgi-r6`：15,360通道非恒定SH、actual shaded normal、HDR2^90、thin-plane/normal/instance拒绝，独立BigInt QRNG＋f64 disk/SH期望，最大误差7.011263738476714e-7（阈值2e-6不变）；完整max-u32 reference/identity恢复与非对角column affine精确52/71/90；65×65/2segment实际sparse indirect seed将source1040在非零receiver/history分片只初始化一次。
+- `scgi-anchor-publication`：真实Scene→Product→shared frame→Native material→receiver→new seed；真实滤波field可seed、effective16/real0；old/new snapshot lifetime/material拒绝、late mutation、abort/retry、实际translated motion；primitive/asset/meshlet/sourcePixel/normal/正负depth/NaN/valid/cut拒绝。
+- `scgi-anchor`：新compact fixture直接覆盖multi-Product/asset0、stale generation/slot/group、物理页address perturbation后身份不变；旧wide/共享VSM常量fixture退休，其必要语义迁给新ABI/publication/Native数值/原Scene lifecycle合同，不恢复退休产品。
+- `scgi-filter`：独立receiver固定phase、center0.01与多值support归一，非恒定场不靠常量掩盖，odd/background完整invalid、1089half跨2segment、HDR/各A0A1A2组合和边界拒绝。`scgi-r5`重新执行16×90时域流/8192QRNG与1536非恒定A1 lane回归通过。
+- `scgi-cache`39submissions、`scgi-estimator`89submissions维持真实query/Le/previous-A0/unknown/alpha；`scgi-transaction`18typed ABI的第二record stride/max-u32、64实际Native route布局、3inflight、abort/resize/last-fence/validation poison、4096×2160真实分片/device loss通过。
+- `scgi-gather`原实际房间/源/paired residual数值、period/freeze/abort/画面能力通过；full/stripe/remap逐byte一致，1/8/150窗口，独立近场参考仅本fixtureworld RMSE0.0670444→residual0.0433926，不提升完整算法/场景画质结论。
+- `scgi-r6-production`与`scgi-gather-materials`实际17帧slice：真实max16SSBO/16sampled、VT/MASK/custom/coat/normal/Unlit、physical太阳/VSM fine/coarse/missing、AO/SSSR/FSR3、HDR/rigid/abort，全部目录route同输入HDR精确一致；Gather825个真实请求全部Native preparation，缺失visibility不伪复用。
+- 原Cornell184frames接线：原8mesh/290tri、source/bounded、Gather开关、FSR3关开、GI关开、1001×701 odd resize；等待真实screen halfPixels175851和pending-null后再截取/计账，GPU errors为空，最终retired0。截图`.local/scgi-r6-source-warm.png`仍有噪点/边缘暗点与收敛痕迹，不用曝光/加厚墙/替代模型遮掩。新stride/snapshot live/peak在示例JSON可见，左侧面板标明64B receiver和两tap重建。
+
+**失败分类与保留。** `.local/scgi-r6-*`保留各原失败与后续结果。实际实现错误：column affine误按row解释、cone方向误作surface plane，局部修复并重跑相关验证。夹具错误：112/128B旧表示、压缩后4K恰好可单binding（改4096-wide保持分片语义）、旧stripe压力不再产生多窗（重算真实152/64B+halo、不放宽多窗断言）、Gather材料静态server缺local texture allow-prefix、测试UV矩阵不相容、query-lifetime旧夹具未初始化现有workingSets/arenas/feedbackTail（补真实owner字段并明确核对snapshot释放）、错误把等价fence包装要求reference-equal、独立oracle tangent basis不一致；按事实修正。一次runner在运行期间源码修改导致freshness拒绝，固定新鲜build后重跑通过。完整`scgi-production --timeout360000`第二次宿主Node报`Committing semi space failed`主机内存耗尽，退出无summary（原空json与终端错误记录），没有追认为通过；R4旧timeout也未追认为通过。此模块R7仍负责独立完整4K/full-fault矩阵与正式动态画质/完整CPU-GPU/P50/P95/OS驻留成本，R6 focused slice没有跳断言冒称该全矩阵。未运行Unity Compute同条件实测，不称源效果/性能等价或超越。
+
+**关闭。** R6产品、全部直接consumer、reset/capacity/abort/retirement已闭合；提交后停止R7边界。噪声、有限空间支持、inside失败、Gather调度/协作project和正式质量/性能仍按R7处理，不将本次字节减少说成已达到最终性能目标。

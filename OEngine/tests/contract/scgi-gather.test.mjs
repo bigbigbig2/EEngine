@@ -45,7 +45,7 @@ test("probe query scratch stays batch bounded and residual directory admits full
   assert.equal(large.historyBytes, 240 * 135 * 160 * 2);
   assert.throws(() => planScgiGather(limits, 3840, 2160, 8, 64, 4096), /binding capacity/);
   const full = planFinalPixelLightingDirectory(limits, 1, 1, 0, [1920, 1080], true);
-  assert.equal(full.giBytes, 960 * 540 * 200);
+  assert.equal(full.giBytes, 960 * 540 * 152);
   const stripe = planFinalPixelLightingDirectory(limits, 1, 1, 0, [3840, 2160], true);
   assert.ok(stripe.windowRows < 2160 && stripe.bytes <= limits.maxStorageBufferBindingSize);
   const remap = planFinalPixelLightingDirectory(

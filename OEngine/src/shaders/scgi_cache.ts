@@ -158,6 +158,11 @@ fn refresh(id: u32, slot: u32, reset: bool) {
     atomicStore(&world[cache_state(slot) + 1u], 1u);
     atomicStore(&world[at + 30u], setting(0u));
     atomicStore(&scratch[${s("seedSources")} + slot], req_word(id, 22u) + 1u);
+    if (counter(13u) == 0u) {
+      let ticket = atomicAdd(&scratch[CONTROL + 35u], 1u);
+      if (ticket < K) { atomicStore(&scratch[${s("seedList")} + ticket], slot); }
+      else { atomicAdd(&scratch[CONTROL + 9u], 1u); }
+    }
   }
   else {
     atomicAdd(&scratch[CONTROL + ${SCGI_CACHE_COUNTER.refreshed}u], 1u);
@@ -447,6 +452,9 @@ fn quotas() {
   atomicStore(&indirect[ARGS + 8u], (offset + ${W - 1}u) / ${W}u);
   atomicStore(&indirect[ARGS + 9u], 1u);
   atomicStore(&indirect[ARGS + 10u], 1u);
+  atomicStore(&indirect[ARGS + 12u], (counter(35u) + 63u) / 64u);
+  atomicStore(&indirect[ARGS + 13u], 1u);
+  atomicStore(&indirect[ARGS + 14u], 1u);
 }
 @compute @workgroup_size(${W})
 fn select_updates(@builtin(global_invocation_id) id: vec3u) {

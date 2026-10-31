@@ -1,3 +1,4 @@
+import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../render/gi/ScgiReceiverSnapshot.js";
 import { SCGI_SAMPLING_WGSL } from "../render/gi/ScgiSampling.js";
 import { SCGI_FILTERING_WGSL } from "../render/gi/ScgiFiltering.js";
 import { SCGI_SPATIAL_WGSL } from "../render/gi/ScgiSpatial.js";
@@ -15,6 +16,7 @@ ${SCGI_SPATIAL_WGSL}
 ${SCGI_SAMPLING_WGSL}
 ${SCGI_FILTERING_WGSL}
 ${SCGI_ABI_WGSL}
+${SCGI_RECEIVER_SNAPSHOT_WGSL}
 ${SCGI_IRRADIANCE_WGSL}
 struct Settings {
   frame: u32,
@@ -49,6 +51,11 @@ struct Settings {
 @group(0) @binding(4) var<storage, read> anchors: array<ScgiAnchor>;
 @group(0) @binding(5) var<storage, read_write> field: array<ScgiHalfField>;
 @group(0) @binding(6) var<storage, read_write> numeric: array<u32>;
+@group(0) @binding(7) var<storage, read> receivers: array<ScgiReceiverSnapshotRecord>;
+fn anchor_identity(index: u32) -> array<u32, 16> {
+  let reference = anchors[index].receiverReference;
+  return scgi_receiver_identity(receivers[reference[0]], reference);
+}
 const K: u32 = ${plan.profile.patches}u;
 const PATCH: u32 = ${w("patches")}u;
 const CACHE: u32 = ${w("cacheState")}u;
@@ -114,13 +121,6 @@ fn tangent(n: vec3f) -> mat2x3f {
   let t = normalize(cross(a, n));
   return mat2x3f(t, cross(n, t));
 }
-fn stencil(tap: u32, count: u32) -> vec2f {
-  // Screen reconstruction only; R6 owns its position/direction sampling.
-  // A1 uses the separate patch/frame Kronecker square.
-  let radius = sqrt((f32(tap)+0.5)/f32(max(count, 1u)));
-  let angle = f32(tap)*2.399963229728653;
-  return vec2f(cos(angle), sin(angle))*radius;
-}
 fn related(at: u32, other: u32) -> bool {
   // Cross primitive/meshlet, not lineage, material or deformation dependencies.
   for (var i = 0u; i<12u; i++) {
@@ -139,6 +139,13 @@ fn compatible(at: u32, p: vec3f, n: vec3f, distance: f32) -> bool {
   return dot(n, normal) >= settings.normal_cosine && abs(dot(delta, n)) <= plane && abs(dot(delta, normal)) <= plane && length(delta) <= distance;
 }
 fn find_from(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0: bool, first: u32, anchor_index: u32) -> u32 {
+  // Cone direction selects the orientation address; it is not a replacement
+  // geometric surface plane. Reject chords against the actual receiver normal.
+  var guide_normal = normal;
+  if (anchor_index != 0xffffffffu) {
+    let source = anchors[anchor_index];
+    guide_normal = vec3f(source.normal[0], source.normal[1], source.normal[2]);
+  }
   for (var c = first; c<${plan.profile.cascades}u; c++) {
     let scale = wf(27u+c*4u);
     if (!(scale>0.0) || !scgi_inside_cascade(position, vec(8u), scale, ${plan.profile.resolution}u)) {
@@ -153,7 +160,7 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0
       var coord = center_coord;
       if (side != 0u) {
         let sign = select(-1.0, 1.0, side == 1u);
-        coord = floor(position/scale + normal * (sign * 0.0001));
+        coord = floor(position/scale + guide_normal * (sign * 0.0001));
         if (all(coord == center_coord)) {
           continue;
         }
@@ -186,7 +193,7 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0
           continue;
         }
         let at = PATCH+slot*76u;
-        if (world[at+23u] != world[MAP+cell*2u+1u] || !valid(at) || (rank0 && world[at+68u] != 0u) || !compatible(at, guide, normal, scale*max(1.0, settings.radius))) {
+        if (world[at+23u] != world[MAP+cell*2u+1u] || !valid(at) || (rank0 && world[at+68u] != 0u) || !compatible(at, guide, guide_normal, scale*max(1.0, settings.radius))) {
           continue;
         }
         if (reference != 0xffffffffu && !related(reference, at)) {
@@ -195,7 +202,7 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0
         if (anchor_index != 0xffffffffu) {
           var matching = true;
           for (var i = 0u; i < 12u; i++) {
-            matching = matching && (!scgi_support_identity_lane(i) || world[at+8u+i] == anchors[anchor_index].identity[i]);
+            matching = matching && (!scgi_support_identity_lane(i) || world[at+8u+i] == anchor_identity(anchor_index)[i]);
           }
           if (!matching) {
             continue;
@@ -209,19 +216,6 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0
 }
 fn find(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0: bool) -> u32 {
   return find_from(position, guide, normal, reference, rank0, 0u, 0xffffffffu);
-}
-// Fade a fine cascade into a compatible coarse one over its outer two cells.
-// Missing coarse support keeps fine weight1; no missing-data darkening.
-fn coarse_weight(position: vec3f, slot: u32) -> f32 {
-  let cascade = world[PATCH+slot*76u+21u];
-  if (cascade+1u >= ${plan.profile.cascades}u) {
-    return 0.0;
-  }
-  let origin = bitcast<vec3i>(vec3u(world[40u+cascade*4u], world[41u+cascade*4u], world[42u+cascade*4u]));
-  let local = position/wf(27u+cascade*4u)-vec3f(origin);
-  let edge = min(local, vec3f(${plan.profile.resolution}.0)-local);
-  let distance = min(edge.x, min(edge.y, edge.z));
-  return 1.0-smoothstep(0.0, min(2.0, ${plan.profile.resolution / 2}.0), distance);
 }
 @compute @workgroup_size(64) fn qualify(@builtin(global_invocation_id) id: vec3u) {
   if (!live(id.x)) {
@@ -430,7 +424,7 @@ fn coarse_weight(position: vec3f, slot: u32) -> f32 {
     return;
   }
   let anchor = anchors[index];
-  if (anchor.positionValid[3] != 1.0 || !(anchor.motionDepth[3]>0.0)) {
+  if (anchor.positionValid[3] != 1.0 || !(anchor.depth>0.0)) {
     return;
   }
   let position = vec3f(anchor.positionValid[0], anchor.positionValid[1], anchor.positionValid[2]);
@@ -455,54 +449,43 @@ fn coarse_weight(position: vec3f, slot: u32) -> f32 {
   // punch holes at ordinary triangle boundaries.
   let scale = wf(27u+cascade*4u);
   let basis = tangent(normal);
+  let receiver_seed = scgi_patch_seed(settings.segment_first + index, 0u);
   var result: array<f32, 12>;
   var total = 0.0;
   var confidence = 0.0;
   for (var tap = 0u; tap <= settings.lookup_taps; tap++) {
     var slot = center;
-    var tap_weight = 0.1;
+    var tap_weight = 0.01;
     var sample_position = position;
     var sample_normal = normal;
     if (tap != 0u) {
-      // Reconstruction must not resample its support every frame. Transport
-      // samples still advance; this fixed screen stencil removes lookup noise.
-      let jitter = stencil(tap-1u, settings.lookup_taps);
-      let offset = (basis[0]*jitter.x+basis[1]*jitter.y)*scale*settings.lookup_radius;
-      // Keep a common stencil across receivers so interpolation varies with
-      // world support rather than independent per-pixel random tap choices.
-      sample_position = position+offset;
-      sample_normal = normal;
+      // Receiver-fixed phase; independent positional and cone-direction dimensions.
+      let jitter = scgi_kronecker2(receiver_seed, tap - 1u, 0u, 5u) * 2.0 - 1.0;
+      let cone = scgi_kronecker2(receiver_seed, tap - 1u, 0u, 6u);
+      let z = 1.0 - cone.x * 0.1;
+      let r = sqrt(max(0.0, 1.0 - z * z));
+      let angle = cone.y * 6.283185307179586;
+      sample_position = position + (basis[0] * jitter.x + basis[1] * jitter.y) * scale * settings.lookup_radius;
+      sample_normal = basis[0] * (r * cos(angle)) + basis[1] * (r * sin(angle)) + normal * z;
       slot = find_from(sample_position, position, sample_normal, at, true, 0u, index);
-      tap_weight = max(0.0, 1.0-length(jitter)*0.70710678);
+      tap_weight = 1.0;
     }
     if (slot == 0xffffffffu || (scratch[VALID+slot]&1u) == 0u) {
       continue;
     }
     var matching = true;
     for (var i = 0u; i < 12u; i++) {
-      matching = matching && (!scgi_support_identity_lane(i) || world[PATCH+slot*76u+8u+i] == anchor.identity[i]);
+      matching = matching && (!scgi_support_identity_lane(i) || world[PATCH+slot*76u+8u+i] == anchor_identity(index)[i]);
     }
     if (!matching) {
       continue;
     }
-    let blend = coarse_weight(sample_position, slot);
-    var coarse = 0xffffffffu;
-    if (blend>0.0) {
-      coarse = find_from(sample_position, position, sample_normal, PATCH+slot*76u, true, world[PATCH+slot*76u+21u]+1u, index);
-    }
-    for (var level = 0u; level<2u; level++) {
-      let selected = select(slot, coarse, level == 1u);
-      if (selected == 0xffffffffu || (scratch[VALID+selected]&1u) == 0u) {
-        continue;
-      }
-      var cascade_weight = 1.0;
-      if (coarse != 0xffffffffu) {
-        cascade_weight = select(1.0-blend, blend, level == 1u);
-      }
-      let weight = tap_weight*cascade_weight;
-      if (weight <= 0.0) {
-        continue;
-      }
+    {
+      let selected = slot;
+      let weight = tap_weight;
+      let selected_at = PATCH + selected * 76u;
+      let support_distance = wf(27u + world[selected_at + 21u] * 4u) * max(1.0, settings.radius);
+      if (!compatible(selected_at, position, normal, support_distance)) { continue; }
       let b = PATCH+selected*76u;
       let next = total+weight;
       // Separate reduction avoids racing writes to shared patch last-access.
@@ -519,7 +502,7 @@ fn coarse_weight(position: vec3f, slot: u32) -> f32 {
     return;
   }
   output.packedCoefficients = scgi_pack_irradiance(result, wf(58u));
-  output.depth = anchor.motionDepth[3];
+  output.depth = anchor.depth;
   let n = normal/(abs(normal.x)+abs(normal.y)+abs(normal.z));
   var uv = n.xy;
   if (n.z<0.0) {
@@ -531,7 +514,7 @@ fn coarse_weight(position: vec3f, slot: u32) -> f32 {
   // cache seeds. Rays include first hits from the numerical origin offset;
   // no near-distance hole or screen-AO-conditioned source enters this field.
   output.confidenceFlags = scgi_irradiance_flags(wf(58u), confidence);
-  output.identity = anchor.identity;
+  output.receiverReference = anchor.receiverReference;
   field[index] = output;
 }
 @compute @workgroup_size(64)

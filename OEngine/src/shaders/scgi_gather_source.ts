@@ -1,3 +1,4 @@
+import { SCGI_ABI_WGSL } from "../render/gi/ScgiAbi.js";
 import type { planScgiGather } from "../render/gi/ScgiGatherLayout.js";
 
 /** Source preparation is produced by Native's actual material invocation.
@@ -8,17 +9,10 @@ struct Parameters {
   extent: vec4u,
   segment: vec4u,
 }
-struct Anchor {
-  positionValid: vec4f,
-  normal: vec3f,
-  sourcePixel: u32,
-  previous: vec4f,
-  motion: vec4f,
-  identity: array<u32, 16>,
-}
+${SCGI_ABI_WGSL}
 @group(0) @binding(0) var<uniform> settings: Parameters;
 @group(0) @binding(1) var<storage, read> work: array<u32>;
-@group(0) @binding(2) var<storage, read> anchors: array<Anchor>;
+@group(0) @binding(2) var<storage, read> anchors: array<ScgiAnchor>;
 @group(0) @binding(3) var<storage, read_write> hits: array<vec4f>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -27,6 +21,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let index = work[${plan.work.ids}u + ticket];
   if (index < settings.segment.x || index - settings.segment.x >= settings.segment.y) { return; }
   let anchor = anchors[index - settings.segment.x];
+  let position = vec3f(anchor.positionValid[0], anchor.positionValid[1], anchor.positionValid[2]);
+  let flat_normal = vec3f(anchor.normal[0], anchor.normal[1], anchor.normal[2]);
   let at = ${plan.work.preparation}u + ticket * 12u;
   let diffuse = bitcast<vec4f>(vec4u(work[at], work[at + 1u], work[at + 2u], work[at + 3u]));
   let normal = bitcast<vec4f>(vec4u(work[at + 8u], work[at + 9u], work[at + 10u], work[at + 11u]));
@@ -34,10 +30,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   hits[id.x * 6u + 1u] = vec4f(0.0, 0.0, 0.0, 1.0);
   hits[id.x * 6u + 2u] = normal;
   // Flags travel with the Native preparation, never inferred from lineage.
-  hits[id.x * 6u + 3u] = vec4f(anchor.positionValid.xyz, diffuse.w);
+  hits[id.x * 6u + 3u] = vec4f(position, diffuse.w);
   hits[id.x * 6u + 4u] = bitcast<vec4f>(vec4u(index, 0u, 0u, 0u));
-  let error = max(0.00001, 32.0 * 1.1920928955078125e-7 * max(1.0, length(anchor.positionValid.xyz)));
-  hits[id.x * 6u + 5u] = vec4f(anchor.normal, error);
+  let error = max(0.00001, 32.0 * 1.1920928955078125e-7 * max(1.0, length(position)));
+  hits[id.x * 6u + 5u] = vec4f(flat_normal, error);
 }
 `;
 }

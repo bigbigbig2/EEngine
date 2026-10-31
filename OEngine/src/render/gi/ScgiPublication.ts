@@ -1,3 +1,4 @@
+import type { ScgiReceiverSnapshot } from "./ScgiReceiverSnapshot.js";
 import type { FrameGraphBindingLayout } from "../../framegraph/FrameGraph.js";
 import { SCGI_ABI } from "./ScgiAbi.js";
 import type { ScgiArenaPlan } from "./ScgiCapacity.js";
@@ -30,6 +31,8 @@ export interface ScgiFramePublication {
   readonly previousNumeric: ScgiBufferProduct | null;
   readonly candidateNumeric: ScgiBufferProduct;
   readonly previousWorldField: ScgiFieldProduct | null;
+  receiverSnapshot: ScgiReceiverSnapshot | null;
+  readonly previousReceiverSnapshot: ScgiReceiverSnapshot | null;
   readonly candidateWorldField: ScgiFieldProduct;
   readonly privateScratch: ScgiBufferProduct;
   readonly queryBatch: ScgiBufferProduct;
@@ -47,8 +50,8 @@ export interface ScgiFramePublication {
 export interface ScgiCompoundFact {
   readonly generation: number;
   readonly halfExtent: readonly [number, number];
-  readonly fieldStride: 112;
-  readonly identityBytes: 64;
+  readonly fieldStride: 64;
+  readonly referenceBytes: 16;
   readonly completeWrite: boolean;
   readonly domain: "linear-rec709-unexposed";
 }
@@ -59,11 +62,12 @@ export function assertScgiCompoundFact(publication: ScgiFramePublication, fact: 
     publication.status === "poisoned" ||
     publication.status === "prepared" ||
     !publication.fieldComplete ||
+    publication.receiverSnapshot?.valid !== true ||
     !fact.completeWrite ||
     fact.generation !== publication.generation ||
     fact.domain !== publication.radianceDomain ||
     fact.fieldStride !== SCGI_ABI.halfField.stride ||
-    fact.identityBytes !== SCGI_ABI.identity.stride ||
+    fact.referenceBytes !== 16 ||
     !Number.isFinite(publication.coefficientScale) ||
     publication.coefficientScale <= 0 ||
     fact.halfExtent[0] !== publication.halfExtent[0] ||

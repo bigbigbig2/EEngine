@@ -1,3 +1,4 @@
+import { SCGI_ABI } from "../render/gi/ScgiAbi.js";
 import { VSM_RECEIVER_DESCRIPTOR_REFERENCES } from "./GpuVsmProjectionAbi.js";
 import { VSM_FILTER_DATA_BYTES } from "./GpuVsmFilterAbi.js";
 /** Internal V5 ABI used by the production Final Pixel frame program. */
@@ -28,7 +29,7 @@ export function packNativeTemporalSeedView(
   width: number,
   height: number,
   previousValid: boolean,
-  matrices: readonly [ArrayLike<number>, ArrayLike<number>, ArrayLike<number>, ArrayLike<number>],
+  matrices: readonly [ArrayLike<number>, ArrayLike<number>, ArrayLike<number>, ArrayLike<number>]
 ): Uint8Array<ArrayBuffer> {
   for (const value of [width, height]) {
     if (!Number.isSafeInteger(value) || value < 1 || value > 0xffffffff) {
@@ -99,7 +100,7 @@ export function planFinalPixelLightingDirectory(
   descriptorCount: number,
   filterNoiseBytes = 0,
   giExtent?: readonly [number, number],
-  residual = false,
+  residual = false
 ): FinalPixelLightingDirectoryPlan {
   for (const count of [lookupCount, descriptorCount]) {
     if (!Number.isSafeInteger(count) || count < 1 || count > 0xffffffff) {
@@ -140,11 +141,11 @@ export function planFinalPixelLightingDirectory(
   const available = maximum - giOffset;
   // Gather adds an 8B request and a disjoint 48B Native preparation per
   // window half pixel. Include both before deciding full/stripe/remap.
-  const fieldStride = residual ? 200 : 112;
+  const fieldStride = SCGI_ABI.halfField.stride + (residual ? 88 : 0);
   const rowCapacity = giWidth === 0 ? 0 : Math.floor(available / (giWidth * fieldStride));
-  // Two half rows on each side cover the complete bilinear/edge-aware footprint.
+  // Radius-five half-domain disk requires five complete rows on each side.
   // Windows shade multiples of eight full rows, matching Native work tiles.
-  let windowRows = giHeight <= rowCapacity ? (giExtent?.[1] ?? 0) : Math.floor((rowCapacity - 4) / 4) * 8;
+  let windowRows = giHeight <= rowCapacity ? (giExtent?.[1] ?? 0) : Math.floor((rowCapacity - 10) / 4) * 8;
   const remapped = giWidth > 0 && windowRows < 1;
   let windowWidth = giExtent?.[0] ?? 0;
   let nativeBytes = 0;
@@ -156,7 +157,7 @@ export function planFinalPixelLightingDirectory(
     const windowBytes = (width: number, height: number) =>
       fixed +
       width * height * (8 + VSM_RECEIVER_DESCRIPTOR_REFERENCES * 20) +
-      (Math.ceil(width / 2) + 4) * (Math.ceil(height / 2) + 4) * fieldStride +
+      (Math.ceil(width / 2) + 10) * (Math.ceil(height / 2) + 10) * fieldStride +
       alignment * 3;
     windowRows = 8;
     while (windowWidth > 8 && windowBytes(windowWidth, windowRows) > maximum) {
@@ -170,7 +171,7 @@ export function planFinalPixelLightingDirectory(
     }
     nativeBytes = windowBytes(windowWidth, windowRows);
   }
-  const giBytes = remapped ? 0 : giWidth * Math.min(giHeight, Math.ceil(windowRows / 2) + 4) * fieldStride;
+  const giBytes = remapped ? 0 : giWidth * Math.min(giHeight, Math.ceil(windowRows / 2) + 10) * fieldStride;
   const bytes = giWidth === 0 || remapped ? baseBytes : giOffset + giBytes;
   if (
     !Number.isSafeInteger(bytes) ||
@@ -232,8 +233,8 @@ export function planFinalPixelLightingDirectory(
       0,
       0,
       0,
-      0,
-    ]),
+      0
+    ])
   });
 }
 

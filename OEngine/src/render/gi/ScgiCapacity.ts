@@ -1,4 +1,3 @@
-import { FINAL_PIXEL_SOLAR_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { nativeSurfaceBindingGroups } from "../../shaders/native_surface.js";
 import type { NativeSurfaceShaderProfile } from "../../shaders/native_surface.js";
 import { SCGI_ABI, SCGI_MAX_CASCADES } from "./ScgiAbi.js";
@@ -114,6 +113,7 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
     ["updateList", profile.updates, 4],
     ["countersArgs", 16, 4],
     ["seedSources", profile.patches, 4],
+    ["seedList", profile.patches, 4],
     ["filterValidity", profile.patches, 4],
     ...scgiCacheScratchParts(profile.patches, profile.requests, profile.bounceRequests),
     ["filterControl", 16 + profile.patches, 4]
@@ -185,7 +185,7 @@ export function assertScgiAnchorCapabilities(limits: GPUSupportedLimits, plan: S
     limits.maxSampledTexturesPerShaderStage < 1 ||
     limits.maxBindGroups < 2 ||
     limits.maxBindingsPerBindGroup < 10 ||
-    limits.maxUniformBufferBindingSize < 368 ||
+    limits.maxUniformBufferBindingSize < 320 ||
     Math.ceil(Math.max(plan.profile.patches, Math.min(plan.pixelsPerSegment, plan.halfPixels)) / 64) >
       limits.maxComputeWorkgroupsPerDimension
   ) {
@@ -209,116 +209,6 @@ export function assertScgiCacheCapabilities(limits: GPUSupportedLimits, plan: Sc
   ) {
     throw new RangeError("SCGI cache physical arenas/dispatch exceed negotiated capabilities");
   }
-}
-
-export interface ScgiLightingWindowInput {
-  readonly width: number;
-  readonly height: number;
-  readonly oldDirectoryBytes: number;
-  readonly filterNoiseBytes: number;
-  readonly residual: boolean;
-  readonly haloHalfRows: number;
-  readonly tileHeight: number;
-  /** Proven worst-case complete VSM receiver tap/fallback page footprint per
-   * full-resolution work tile. Caller must derive this from the VSM projection. */
-  readonly descriptorCountPerTile: number;
-  readonly tileWidth: number;
-}
-
-/** Full route or a finite complete work-tile window. No new Native binding.
- * A rectangle tile route handles a row too wide to fit a horizontal stripe. */
-export function planScgiLightingWindow(limits: ScgiBufferLimits, input: ScgiLightingWindowInput) {
-  for (const [name, value] of Object.entries(input)) {
-    if (typeof value === "number") {
-      scgiInteger(value, name, ["haloHalfRows", "filterNoiseBytes"].includes(name) ? 0 : 1);
-    }
-  }
-  scgiInteger(input.width * input.height, "window source pixels");
-  const halfWidth = Math.ceil(input.width / 2);
-  const halfHeight = Math.ceil(input.height / 2);
-  const stride = SCGI_ABI.halfField.stride + (input.residual ? 32 : 0);
-  const alignment = limits.minStorageBufferOffsetAlignment;
-  scgiInteger(alignment, "window storage alignment", 4);
-  if (alignment % 4 !== 0) {
-    throw new RangeError("SCGI window storage alignment must be a multiple of 4");
-  }
-  const fieldOffset = scgiAlign(input.oldDirectoryBytes, alignment);
-  const fullBytes = fieldOffset + halfWidth * halfHeight * stride;
-  const limit = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
-  if (fullBytes <= limit && fullBytes / 4 <= 0xffffffff) {
-    return Object.freeze({
-      route: "full" as const,
-      bytes: fullBytes,
-      fieldOffset,
-      fieldBytes: halfWidth * halfHeight * stride,
-      windowWidth: input.width,
-      windowHeight: input.height,
-      columns: 1,
-      rows: 1,
-      windows: 1,
-      slots: 3,
-      directoryPeakBytes: fullBytes * 3,
-      remapLighting: false
-    });
-  }
-  const fit = (width: number, height: number, remap: boolean) => {
-    const tiles = Math.ceil(width / input.tileWidth) * Math.ceil(height / input.tileHeight);
-    const descriptors = tiles * input.descriptorCountPerTile;
-    const localLookup = tiles * 8;
-    const base = remap
-      ? FINAL_PIXEL_SOLAR_BYTES + input.filterNoiseBytes + descriptors * 16 + localLookup
-      : input.oldDirectoryBytes;
-    const offset = scgiAlign(base, alignment);
-    // Halo on all sides is conservative at image boundaries; never drops a tap.
-    const fieldWidth = Math.ceil(width / 2) + 2 * input.haloHalfRows;
-    const fieldHeight = Math.ceil(height / 2) + 2 * input.haloHalfRows;
-    const fieldBytes = fieldWidth * fieldHeight * stride;
-    return { bytes: offset + fieldBytes, fieldOffset: offset, fieldBytes };
-  };
-  for (const remap of [false, true]) {
-    const maxColumns = Math.ceil(input.width / input.tileWidth);
-    const maxRows = Math.ceil(input.height / input.tileHeight);
-    for (const columns of [maxColumns, 1]) {
-      let low = 1;
-      let high = maxRows;
-      let best = 0;
-      while (low <= high) {
-        const rows = Math.floor((low + high) / 2);
-        const candidate = fit(
-          Math.min(input.width, columns * input.tileWidth),
-          Math.min(input.height, rows * input.tileHeight),
-          remap
-        );
-        if (candidate.bytes <= limit && candidate.bytes / 4 <= 0xffffffff) {
-          best = rows;
-          low = rows + 1;
-        } else {
-          high = rows - 1;
-        }
-      }
-      if (best === 0) {
-        continue;
-      }
-      const windowWidth = Math.min(input.width, columns * input.tileWidth);
-      const windowHeight = Math.min(input.height, best * input.tileHeight);
-      const range = fit(windowWidth, windowHeight, remap);
-      const windowColumns = Math.ceil(input.width / windowWidth);
-      const windowRows = Math.ceil(input.height / windowHeight);
-      return Object.freeze({
-        route: "window" as const,
-        ...range,
-        windowWidth,
-        windowHeight,
-        columns: windowColumns,
-        rows: windowRows,
-        windows: windowColumns * windowRows,
-        slots: 3,
-        directoryPeakBytes: range.bytes * 3,
-        remapLighting: remap
-      });
-    }
-  }
-  throw new RangeError("SCGI complete work tile with halo and lighting cannot fit the directory");
 }
 
 /** Finite shards share one physical scratch batch. Oversized assets must split

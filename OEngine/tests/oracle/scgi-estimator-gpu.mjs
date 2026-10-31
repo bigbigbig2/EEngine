@@ -1,3 +1,4 @@
+import { scgiReceiverFixture } from "./scgi-fixture.mjs";
 import assert from "node:assert/strict";
 import { GpuScene } from "../../.test-dist/gpu/GpuScene.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
@@ -232,6 +233,7 @@ export async function runScgiEstimatorGpuOracle(device) {
       pending = command;
       const tx = runtimeOwner.prepare(command, { scene: sceneEpoch, view: 1 });
       runtimeOwner.encode(tx);
+      if (filtered) { await scgiReceiverFixture(tx); }
       const request = packScgiRecord("request", {
         positionRadius: [...patchPosition, 0],
         normal: patchNormal,

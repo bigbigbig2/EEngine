@@ -42,7 +42,7 @@ export async function runScgiProductionGpuOracle(options = {}) {
     requiredFeatures,
     requiredLimits: {
       maxStorageBuffersPerShaderStage: 16,
-      maxStorageBufferBindingSize: 128 * 1024 ** 2,
+      maxStorageBufferBindingSize: 96 * 1024 ** 2,
       maxBufferSize: 256 * 1024 ** 2,
       maxSampledTexturesPerShaderStage: 16,
       maxStorageTexturesPerShaderStage: adapter.limits.maxStorageTexturesPerShaderStage
@@ -222,7 +222,7 @@ export async function runScgiProductionGpuOracle(options = {}) {
               code: `
 struct Anchor {
   position: vec4f, normal: vec3f, source: u32,
-  previous: vec4f, motion: vec4f, identity: array<u32, 16>,
+  depth: f32, reserved: array<u32, 3>, reference: array<u32, 4>,
 }
 struct Offsets { requests: u32, ids: u32, count: u32, capacity: u32, }
 @group(0) @binding(0) var<uniform> offsets: Offsets;
@@ -382,7 +382,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         await item.buffer.mapAsync(GPUMapMode.READ);
         const words = new Uint32Array(item.buffer.getMappedRange());
         for (let pixel = 0; pixel < item.range.count; pixel++) {
-          const at = item.range.offset / 4 + pixel * 28;
+          const at = item.range.offset / 4 + pixel * 16;
           if ((words[at + 11] & 3) === 3) {
             assert.ok(
               (words[at + 11] & SCGI_TRANSPORT_VISIBILITY_BIT) !== 0,
@@ -439,7 +439,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           if (visibility >= 0) {
             source.qualified++;
             const index = words[plan.ids + ticket];
-            const position = anchors.subarray(index * 32, index * 32 + 3);
+            const position = anchors.subarray(index * 16, index * 16 + 3);
             if (position.every((value) => Math.abs(value) < 5.99)) {
               source.visibility.checked++;
               source.visibility.maximumError = Math.max(source.visibility.maximumError, visibility);
@@ -541,7 +541,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                 maxStorageBufferBindingSize:
                   route === "full"
                     ? 128 * 1024 ** 2
-                    : sourceGi.lighting.plan.giOffset + (remap ? 256 : 80 * 1024)
+                    : sourceGi.lighting.plan.giOffset +
+                      (remap
+                        ? 256
+                        : Math.ceil(sourceFrame.width / 2) * (options.gather === true ? 152 : 64) * 20)
               };
             const value = Reflect.get(target, key, target);
             return typeof value === "function" ? value.bind(target) : value;
@@ -814,6 +817,25 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         errors
       };
     }
+    if (options.compactClosure === true) {
+      renderer.setSurfaceCacheGiSettings({ enabled: false });
+      await tick();
+      assert.equal(renderer._scgi, null);
+      assert.deepEqual(errors, []);
+      return {
+        scope:
+          "R6 actual max-binding material/Native/VT/SSSR/sun, all directory routes, abort and AA slice; full fault/4K matrix remains separate",
+        frames: renderer.frame_count,
+        storageBindings,
+        sampledBindings,
+        windowResults,
+        abortRetry: true,
+        hdrMaterial: true,
+        rigidMutation: true,
+        aa: true,
+        errors
+      };
+    }
     renderer.setResolutionScale(1);
     // Isolate mandatory GI segmentation from the independent SSSR memory ceiling.
     // The full AO/GI/SSSR combination was exercised above at admitted extents.
@@ -995,4 +1017,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     renderer.destroy();
     tiled.preparation.dispose();
   }
+}
+
+export async function runScgiR6ProductionGpuOracle() {
+  return runScgiProductionGpuOracle({ compactClosure: true });
 }

@@ -1,3 +1,4 @@
+import { ScgiReceiverSnapshot } from "../../.test-dist/render/gi/ScgiReceiverSnapshot.js";
 import { ShadeGPUCommandContext } from "../../.test-dist/framegraph/ShadeGPUCommandContext.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
@@ -66,4 +67,27 @@ export function scgiWriteKnown(transaction, value) {
   ];
   command.uploadRegions(regions);
   transaction.markFieldComplete();
+}
+
+/** Isolated GPU input: literal snapshot facts; production identity recovery and
+ * screen-role leases still run unchanged. No production fallback is installed. */
+export async function scgiReceiverFixture(transaction, identities = [new Uint32Array(16)]) {
+  const snapshot = await ScgiReceiverSnapshot.create(transaction.command.device, identities.length);
+  const data = new Uint32Array(Math.max(1, identities.length) * 28);
+  const floats = new Float32Array(data.buffer);
+  identities.forEach((identity, slot) => {
+    data.set(identity, slot * 28);
+    data.fill(0, slot * 28 + 13, slot * 28 + 16);
+    floats.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], slot * 28 + 16);
+  });
+  transaction.owner.attachReceiverSnapshot(transaction, snapshot);
+  transaction.command.uploadRegions([
+    { destination: snapshot.buffer, destinationOffset: 0, bytes: new Uint8Array(data.buffer) }
+  ]);
+  transaction.command.observeSubmission({
+    submitted: (fence) => snapshot.release(fence),
+    aborted: () => snapshot.release(),
+    failed: () => {}
+  });
+  return snapshot;
 }

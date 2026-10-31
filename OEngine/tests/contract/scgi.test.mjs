@@ -6,13 +6,8 @@ globalThis.GPUBufferUsage = { COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 12
 
 const { SCGI_ABI, packScgiRecord, unpackScgiRecord, packScgiCoefficients, unpackScgiCoefficients } =
   await import("../../.test-dist/render/gi/ScgiAbi.js");
-const {
-  planScgiAllocation,
-  planScgiLightingWindow,
-  planScgiShards,
-  planScgiNativeDescriptors,
-  scgiExecutionProfile
-} = await import("../../.test-dist/render/gi/ScgiCapacity.js");
+const { planScgiAllocation, planScgiShards, planScgiNativeDescriptors, scgiExecutionProfile } =
+  await import("../../.test-dist/render/gi/ScgiCapacity.js");
 const { ScgiRuntime } = await import("../../.test-dist/render/gi/ScgiRuntime.js");
 const { ResourceAccounting } = await import("../../.test-dist/gpu/ResourceAccounting.js");
 const { scgiProfile, scgiGraphics, scgiCommand, scgiWriteKnown } = await import("../oracle/scgi-fixture.mjs");
@@ -125,8 +120,8 @@ test("SCGI exact nonzero/max ABI and literal offsets", () => {
     numeric: 64,
     patch: 304,
     request: 112,
-    halfField: 112,
-    anchor: 128,
+    halfField: 64,
+    anchor: 64,
     raw: 64,
     node: 64,
     links: 8,
@@ -194,34 +189,12 @@ test("SCGI capacity: total arena, binding ranges, full/window/remap, finite shar
   assert.throws(() => planScgiAllocation(limits, { ...scgiProfile, width: 65536, height: 65536 }));
   assert.throws(() => planScgiAllocation({ ...limits, maxStorageBufferBindingSize: 1000 }, scgiProfile));
   const fourK = planScgiAllocation(limits, { ...scgiProfile, width: 3840, height: 2160 });
-  assert.equal(fourK.screen.length, 2);
-  assert.equal(fourK.screenRoleBytes, 1920 * 1080 * 112);
+  assert.equal(fourK.screen.length, 1);
+  assert.equal(fourK.screenRoleBytes, 1920 * 1080 * 64);
   assert.equal(
     fourK.screen.reduce((sum, segment) => sum + segment.ranges.worldField.count, 0),
     1920 * 1080
   );
-  const input = {
-    width: 1920,
-    height: 1080,
-    oldDirectoryBytes: 1024 * 1024,
-    filterNoiseBytes: 0,
-    residual: true,
-    haloHalfRows: 2,
-    tileWidth: 8,
-    tileHeight: 8,
-    descriptorCountPerTile: 32
-  };
-  assert.equal(planScgiLightingWindow(limits, input).route, "full");
-  const striped = planScgiLightingWindow({ ...limits, maxStorageBufferBindingSize: 2 * 1024 * 1024 }, input);
-  assert.equal(striped.route, "window");
-  assert.ok(striped.windows > 1);
-  const remapped = planScgiLightingWindow(
-    { ...limits, maxStorageBufferBindingSize: 2 * 1024 * 1024 },
-    { ...input, oldDirectoryBytes: 2 * 1024 * 1024 - 4 }
-  );
-  assert.equal(remapped.remapLighting, true);
-  assert.ok(remapped.columns * remapped.windowWidth >= input.width);
-  assert.ok(remapped.rows * remapped.windowHeight >= input.height);
   const shards = planScgiShards(
     { ...limits, maxStorageBufferBindingSize: 2048 },
     [
@@ -571,4 +544,59 @@ test("SCGI anchor rejects mixed geometry capability before allocating world or h
     assert.equal(device.created, 0);
     runtime.destroy();
   }
+});
+
+test("SCGI compact screen history leases survive replacement, abort, resize and final consumer", async () => {
+  const device = fakeDevice(),
+    runtime = new ScgiRuntime(device, 1),
+    graphics = scgiGraphics(device);
+  await runtime.configure(demand, scgiProfile);
+  const snapshot = (name) => ({
+    name,
+    references: 1,
+    retired: [],
+    device,
+    valid: true,
+    retain() {
+      this.references++;
+      return this;
+    },
+    release(fence) {
+      this.references--;
+      this.retired.push(fence);
+    }
+  });
+  const old = snapshot("old"),
+    current = snapshot("new");
+  const first = runtime.prepare(scgiCommand(graphics), { scene: 1, view: 1 });
+  runtime.attachReceiverSnapshot(first, old);
+  runtime.encode(first);
+  scgiWriteKnown(first, 1);
+  first.command.finish();
+  assert.equal(old.references, 2);
+  const aborted = runtime.prepare(scgiCommand(graphics), { scene: 1, view: 1 });
+  assert.equal(aborted.publication.previousReceiverSnapshot, old);
+  runtime.attachReceiverSnapshot(aborted, current);
+  runtime.encode(aborted);
+  aborted.command.abort(new Error("compact screen candidate aborted"));
+  await aborted.completion.catch(() => {});
+  assert.equal(current.references, 1);
+  assert.equal(runtime.screenReceiverSnapshot, old);
+  await runtime.configure(demand, { ...scgiProfile, width: 9 });
+  const resized = runtime.prepare(scgiCommand(graphics), { scene: 1, view: 1 });
+  assert.equal(resized.publication.previousWorldField, null);
+  assert.equal(resized.publication.previousReceiverSnapshot, null);
+  assert.ok(resized.publication.previousNumeric);
+  runtime.attachReceiverSnapshot(resized, current);
+  runtime.encode(resized);
+  scgiWriteKnown(resized, 2);
+  resized.command.finish();
+  assert.equal(old.references, 1);
+  assert.equal(typeof old.retired[0]?.then, "function");
+  runtime.disable();
+  assert.equal(current.references, 1);
+  assert.equal(current.retired.at(-1), resized.completion);
+  device.complete();
+  await flush();
+  runtime.destroy();
 });

@@ -225,9 +225,9 @@ const PRODUCT_SPEC: Readonly<
     producer: "surface-cache-gi",
     domain: "internal-half",
     format: "structured-buffer",
-    value: "world-only directional irradiance, guide and identity",
+    value: "64B world-only directional irradiance, guide and exact immutable receiver reference",
     coverage: "full ceil half internal",
-    invalid: "zero confidence",
+    invalid: "zero valid flags; confidence is not availability",
     version: "history-role"
   },
   "indirect-diffuse-residual": {
@@ -554,13 +554,13 @@ const INPUT_CONTRACTS: Readonly<
     },
     "indirect-diffuse": {
       domain: "internal-half",
-      value: "world-only directional irradiance, guide and identity"
+      value: "64B world-only directional irradiance, guide and exact immutable receiver reference"
     }
   },
   "gi-source-requests": {
     "indirect-diffuse": {
       domain: "internal-half",
-      value: "world-only directional irradiance, guide and identity"
+      value: "64B world-only directional irradiance, guide and exact immutable receiver reference"
     }
   },
   "gi-source-preparation": {
@@ -610,7 +610,7 @@ const INPUT_CONTRACTS: Readonly<
   "surface-radiance": {
     "indirect-diffuse": {
       domain: "internal-half",
-      value: "world-only directional irradiance, guide and identity"
+      value: "64B world-only directional irradiance, guide and exact immutable receiver reference"
     },
     "gi-source-requests": {
       domain: "gpu-work",

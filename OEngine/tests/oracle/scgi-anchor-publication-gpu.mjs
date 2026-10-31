@@ -1,3 +1,4 @@
+import { ScgiReceiverSnapshot } from "../../.test-dist/render/gi/ScgiReceiverSnapshot.js";
 import { GpuScene } from "../../.test-dist/gpu/GpuScene.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
 import { GpuNativeMaterialScene } from "../../.test-dist/gpu/GpuNativeMaterialScene.js";
@@ -214,8 +215,22 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
         return bytes;
       };
     };
-    const begin = (command = scgiCommand(graphics)) => {
+    const snapshots = [];
+    const capture = async (command) => {
+      const bindings = scene.queryBindings(command);
+      const snapshot = await ScgiReceiverSnapshot.create(device, bindings.highWaterCount);
+      snapshot.encode(command, bindings.instances, bindings.identities, native.publication.data);
+      snapshots.push(snapshot);
+      command.observeSubmission({
+        submitted: (fence) => snapshot.release(fence),
+        aborted: () => snapshot.release(),
+        failed: () => {}
+      });
+      return snapshot;
+    };
+    const begin = async (command = scgiCommand(graphics)) => {
       const tx = runtime.prepare(command, { scene: 1, view: 1 });
+      runtime.attachReceiverSnapshot(tx, await capture(command));
       runtime.encode(tx);
       const bindings = scene.queryBindings(command);
       const prepared = frames.prepare({
@@ -251,7 +266,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
       );
       return tx;
     };
-    const first = begin();
+    const first = await begin();
     cache.encode(first, settings);
     const getFirst = read(first.command, first.publication.anchors[0].buffer);
     first.command.finish();
@@ -260,7 +275,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
     const firstWords = new Uint32Array(firstBytes);
     const firstFloats = new Float32Array(firstBytes);
     check(
-      firstFloats[3] === 1 && firstFloats[11] === 1 && Math.abs(firstFloats[2] - 0.5) < 1e-6,
+      firstFloats[3] === 1 && firstFloats[8] > 0 && Math.abs(firstFloats[2] - 0.5) < 1e-6,
       "real Product + shared frame producer yields current/previous anchor"
     );
     check(
@@ -269,7 +284,22 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
         Math.abs(firstFloats[6] + 1) < 1e-6,
       "negative/nonuniform transform preserves geometric winding (f32 normalized cross product)"
     );
-    const exactIdentity = firstWords.slice(16, 32);
+    const readIdentity = async (tx, anchorBytes) => {
+      const command = scgiCommand(graphics);
+      const get = read(command, tx.publication.receiverSnapshot.buffer);
+      command.finish();
+      await command.gpuDone;
+      const reference = new Uint32Array(anchorBytes).slice(12, 16);
+      const facts = new Uint32Array(await get());
+      const identity = facts.slice(reference[0] * 28, reference[0] * 28 + 16);
+      identity[6] = reference[1];
+      identity[8] = reference[2];
+      identity[12] = reference[3];
+      identity.fill(0, 13);
+      return identity;
+    };
+    const exactIdentity = await readIdentity(first, firstBytes);
+    let exactReference = firstWords.slice(12, 16);
     check(
       exactIdentity[2] === 0 &&
         exactIdentity[4] === product.productTableSlot &&
@@ -279,18 +309,20 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
       "anchor consumes exact GpuScene lineage, Product identity and real material revision"
     );
     const coefficients = [2, 3, 4, 0.25, -0.5, 0.75, 1, -1, 2, 0.5, 0.25, -0.25];
-    const authorHistory = async () => {
+    const authorHistory = async (change = () => {}) => {
       const command = scgiCommand(graphics);
       const tx = runtime.prepare(command, { scene: 1, view: 1 });
+      runtime.attachReceiverSnapshot(tx, await capture(command));
       runtime.encode(tx);
-      const bytes = new ArrayBuffer(112),
+      const bytes = new ArrayBuffer(64),
         u = new Uint32Array(bytes),
         f = new Float32Array(bytes);
       u.set(packScgiIrradiance(coefficients, 2));
       f[8] = 0.5;
       u[9] = 0x7fff7fff; // -Z, matching the negative determinant
       u[11] = 3 | (127 << 2) | (65535 << 10);
-      u.set(exactIdentity, 12);
+      u.set(exactReference, 12);
+      change(u, f);
       const map = new Uint32Array(plan.cells * 2);
       for (let cell = 0; cell < plan.cells; cell++) map[cell * 2] = 0xffffffff;
       // Let the real cache initialize header/cascades, then author only its
@@ -330,7 +362,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
       await tx.completion;
     };
     const seed = async (name, expected, command) => {
-      const tx = begin(command);
+      const tx = await begin(command);
       cache.encode(tx, { ...settings, frame: ++settings.frame });
       anchors.encodeSeeds(tx, { distance: 0.1, normalCosine: 0.9, tangentDistance: 1 });
       const getWorld = read(tx.command, tx.publication.world.buffer);
@@ -359,13 +391,15 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
         }
       }
       check(live === 1 && seeded === Number(expected), `${name}: ${seeded}/${live}`);
-      return new Uint32Array(await getAnchor()).slice(16, 32);
+      const anchorBytes = await getAnchor();
+      exactReference = new Uint32Array(anchorBytes).slice(12, 16);
+      return readIdentity(tx, anchorBytes);
     };
     // A real filtered field must also be consumable by the real seed owner.
     // Clear only the world allocation after producing the field to model cold
     // patch allocation while preserving the submitted screen history.
     const filter = await ScgiFilter.create(device, plan);
-    const filteredHistory = begin();
+    const filteredHistory = await begin();
     cache.encode(filteredHistory, { ...settings, frame: ++settings.frame });
     const raw = new ArrayBuffer(profile.updates * 64);
     const rawFloats = new Float32Array(raw),
@@ -403,8 +437,47 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
     await seed("actual A0/A1/A2 field feeds real publication seed", true);
     await authorHistory();
     await seed("real publication accepts world-only seed", true);
+    for (const [name, change] of [
+      ["primitive reference", (u) => u[15]++],
+      ["asset reference", (u) => u[13]++],
+      ["meshlet reference", (u) => u[14]++],
+      ["old source pixel", (u) => (u[10] = 0xffffffff)],
+      ["opposed normal", (u) => (u[9] = 0)],
+      ["positive depth delta", (u, f) => (f[8] = 0.9)],
+      ["negative depth delta", (u, f) => (f[8] = 0.1)],
+      ["nonfinite depth", (u, f) => (f[8] = NaN)],
+      ["invalid field", (u) => (u[11] = 0)]
+    ]) {
+      await authorHistory(change);
+      await seed(`seed rejects ${name}`, false);
+    }
     await authorHistory();
-    const aborted = begin();
+    view.previousValid = false;
+    await seed("camera cut rejects screen seed", false);
+    view.previousValid = true;
+    // Sparse motion uses the immutable compact affine, including translation.
+    await authorHistory();
+    const move = scgiCommand(graphics);
+    const moved = [...current];
+    moved[12] = 0.01;
+    scene.patch(
+      handle,
+      { frameId: 6, transforms: { indices: new Uint32Array([0]), transforms: new Float32Array(moved) } },
+      move
+    );
+    await seed("translated representative sparse motion seed", true, move);
+    const restore = scgiCommand(graphics);
+    scene.patch(
+      handle,
+      { frameId: 7, transforms: { indices: new Uint32Array([0]), transforms: new Float32Array(current) } },
+      restore
+    );
+    const restored = await begin(restore);
+    cache.encode(restored, { ...settings, frame: ++settings.frame });
+    restored.command.finish();
+    await restored.completion;
+    await authorHistory();
+    const aborted = await begin();
     const serial = runtime.sampleSerial;
     scene.patch(
       handle,
@@ -440,7 +513,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
       check(performance.now() < deadline, "material preparation timeout");
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
-    const lateMaterial = begin();
+    const lateMaterial = await begin();
     native.prepareFrame(lateMaterial.command);
     expectThrow(() => lateMaterial.command.finish(), /publication changed/);
     check(!lateMaterial.command.wasSubmitted, "late material candidate cannot submit stale anchor bytes");
@@ -455,6 +528,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
       realSceneFrameProductMaterialChain: true,
       exactIdentity: [...exactIdentity],
       acceptedSeed: true,
+      sparseTranslatedMotionSeed: true,
       sameBufferLateMutationRejected: true,
       abortRetry: true,
       reusedInstanceLifetimeRejected: true,

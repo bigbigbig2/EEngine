@@ -9,22 +9,34 @@ export interface ScgiFieldCopy {
   readonly bytes: number;
 }
 
+const validated = new WeakMap<ScgiFramePublication, number>();
+
 /** Intersect a logical half-field interval with its physical segments. Never
  * assume that a segment boundary falls on a row, including odd extents. */
 export function scgiFieldCopies(
   publication: ScgiFramePublication,
   first: number,
   count: number,
-  destinationOffset: number,
+  destinationOffset: number
 ): readonly ScgiFieldCopy[] {
-  assertScgiCompoundFact(publication, {
-    generation: publication.generation,
-    halfExtent: publication.halfExtent,
-    fieldStride: 112,
-    identityBytes: 64,
-    completeWrite: true,
-    domain: "linear-rec709-unexposed",
-  });
+  if (
+    publication.status === "aborted" ||
+    publication.status === "poisoned" ||
+    publication.receiverSnapshot?.valid !== true
+  ) {
+    throw new Error("SCGI cannot copy an invalidated publication");
+  }
+  if (validated.get(publication) !== publication.generation) {
+    assertScgiCompoundFact(publication, {
+      generation: publication.generation,
+      halfExtent: publication.halfExtent,
+      fieldStride: 64,
+      referenceBytes: 16,
+      completeWrite: true,
+      domain: "linear-rec709-unexposed"
+    });
+    validated.set(publication, publication.generation);
+  }
   if (
     ![first, count, destinationOffset].every(Number.isSafeInteger) ||
     first < 0 ||
@@ -49,7 +61,7 @@ export function scgiFieldCopies(
         source: segment.buffer,
         sourceOffset: range.offset + (begin - segmentFirst) * stride,
         destinationOffset: destinationOffset + (begin - first) * stride,
-        bytes,
+        bytes
       });
       written += bytes;
     }

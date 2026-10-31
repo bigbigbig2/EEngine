@@ -1,3 +1,4 @@
+import { scgiReceiverFixture } from "./scgi-fixture.mjs";
 import assert from "node:assert/strict";
 import { ScgiRuntime } from "../../.test-dist/render/gi/ScgiRuntime.js";
 import { ScgiCache } from "../../.test-dist/render/gi/ScgiCache.js";
@@ -143,6 +144,7 @@ export async function runScgiR5GpuOracle(device) {
               const command = scgiCommand(graphics),
                 tx = runtime.prepare(command, { scene: 1, view: 1 });
               runtime.encode(tx);
+    await scgiReceiverFixture(tx);
               const scratch = tx.publication.privateScratch;
               const request = packScgiRecord("request", {
                 positionRadius: [0.2, 0.2, 0, 0],
@@ -515,6 +517,7 @@ async function checkSpatial(device, graphics, runtimes, resources) {
     const command = scgiCommand(graphics),
       tx = runtime.prepare(command, { scene: 1, view: 1 });
     runtime.encode(tx);
+    await scgiReceiverFixture(tx);
     const scratch = tx.publication.privateScratch;
     const bytes = new Uint8Array(4 * 112);
     positions.forEach((position, i) =>

@@ -1,3 +1,4 @@
+import { scgiReceiverFixture } from "./scgi-fixture.mjs";
 import { ScgiRuntime } from "../../.test-dist/render/gi/ScgiRuntime.js";
 import { ScgiCache } from "../../.test-dist/render/gi/ScgiCache.js";
 import { ScgiInvalidation } from "../../.test-dist/render/gi/ScgiInvalidation.js";
@@ -108,6 +109,7 @@ export async function runScgiCacheGpuOracle(device) {
     const command = scgiCommand(graphics);
     const tx = owner.runtime.prepare(command, { scene: options.scene ?? 1, view: 1 });
     owner.runtime.encode(tx);
+    if (!options.anchor) { await scgiReceiverFixture(tx); }
     const { world, privateScratch: scratch } = tx.publication;
     const upload = [];
     function put(buffer, offset, values, Type = Uint32Array) {
@@ -167,13 +169,14 @@ export async function runScgiCacheGpuOracle(device) {
     }
     if (options.anchor) {
       const identity = [1, 1, 0, 1, 1, 1, 1, 1, 0, 0, options.anchor.revision, 0, 0, 0, 0, 0];
+      await scgiReceiverFixture(tx, [identity]);
       const anchor = packScgiRecord("anchor", {
         positionValid: [0.75, 0.25, 0.25, 1],
         normal: [0, 0, 1],
         sourcePixel: 0,
-        previousPositionValid: [0.75, 0.25, 0.25, 1],
-        motionDepth: [0, 0, 1, 1],
-        identity
+        depth: 1,
+        reserved: [0, 0, 0],
+        receiverReference: [0, 1, 0, 0]
       });
       command.uploadRegions([
         { destination: tx.publication.anchors[0].buffer, destinationOffset: 0, bytes: anchor }
@@ -184,7 +187,7 @@ export async function runScgiCacheGpuOracle(device) {
       command.abort();
       return null;
     }
-    const total = world.buffer.size + scratch.buffer.size + tx.publication.candidateNumeric.buffer.size + 112;
+    const total = world.buffer.size + scratch.buffer.size + tx.publication.candidateNumeric.buffer.size + 64;
     const read = device.createBuffer({
       size: total,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
@@ -202,8 +205,8 @@ export async function runScgiCacheGpuOracle(device) {
       tx.publication.candidateWorldField.segments[0].buffer,
       0,
       read,
-      total - 112,
-      112
+      total - 64,
+      64
     );
     command.finish();
     submissions++;
