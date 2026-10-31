@@ -2,7 +2,7 @@ import type {
   GlbByteRange,
   GlbCookAccessor,
   GlbCookAttributeSemantic,
-  GlbCookPrimitive,
+  GlbCookPrimitive
 } from "../../../loaders/gltf/streaming/GlbSceneCatalog.js";
 import {
   WEB_GEOMETRY_ATTRIBUTE_COLOR,
@@ -17,7 +17,7 @@ import {
   WEB_GEOMETRY_MESHLET_MASK,
   WEB_GEOMETRY_MESHLET_OPAQUE,
   WEB_GEOMETRY_MESHLET_TWO_SIDED,
-  type WebCanonicalGeometryDomainV1,
+  type WebCanonicalGeometryDomainV1
 } from "../wasm/WebGeometryCookerAbi.js";
 
 import { geometryAppearanceProfile } from "../../GeometryAppearanceProfile.js";
@@ -35,13 +35,13 @@ const ATTRIBUTE_LAYOUT: Readonly<
   TANGENT: { offset: 6, bit: WEB_GEOMETRY_ATTRIBUTE_TANGENT },
   TEXCOORD_0: { offset: 10, bit: WEB_GEOMETRY_ATTRIBUTE_UV0 },
   TEXCOORD_1: { offset: 12, bit: WEB_GEOMETRY_ATTRIBUTE_UV1 },
-  COLOR_0: { offset: 14, bit: WEB_GEOMETRY_ATTRIBUTE_COLOR },
+  COLOR_0: { offset: 14, bit: WEB_GEOMETRY_ATTRIBUTE_COLOR }
 });
 
 /** Converts one bounded GLB primitive shard into the browser-first WASM ABI. */
 export async function canonicalizeGlbPrimitiveV1(
   unit: GlbCookPrimitive,
-  reader: GlbPrimitiveRangeReader,
+  reader: GlbPrimitiveRangeReader
 ): Promise<WebCanonicalGeometryDomainV1> {
   if (unit.mode !== 4 || unit.vertexCount < 3 || unit.triangleCount < 1)
     throw new Error("GLB cook unit is not a non-empty triangle list");
@@ -59,7 +59,7 @@ export async function canonicalizeGlbPrimitiveV1(
     const accessor = unit.attributes[semantic];
     if (!accessor) continue;
     requireAttributeEncoding(accessor, semantic, unit.vertexCount);
-    const values = await readAccessorValues(accessor, reader);
+    const values = await readGlbAccessorValues(accessor, reader);
     const layout = ATTRIBUTE_LAYOUT[semantic];
     for (let vertex = 0; vertex < accessor.count; vertex++) {
       const target = vertex * WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS + layout.offset;
@@ -96,19 +96,19 @@ export async function canonicalizeGlbPrimitiveV1(
         unit.material.metallicRoughnessTexture,
         unit.material.normalTexture,
         unit.material.occlusionTexture,
-        unit.material.emissiveTexture,
+        unit.material.emissiveTexture
       ],
-      unit.material.normalTexture,
+      unit.material.normalTexture
     ),
     vertices,
-    indices,
+    indices
   });
 }
 
 async function decodeIndices(
   accessor: GlbCookAccessor,
   vertexCount: number,
-  reader: GlbPrimitiveRangeReader,
+  reader: GlbPrimitiveRangeReader
 ): Promise<Uint32Array> {
   if (
     accessor.componentCount !== 1 ||
@@ -119,7 +119,7 @@ async function decodeIndices(
     accessor.count % 3 !== 0
   )
     throw new Error("GLB index accessor encoding is invalid");
-  const values = await readAccessorValues(accessor, reader),
+  const values = await readGlbAccessorValues(accessor, reader),
     output = new Uint32Array(accessor.count);
   for (let index = 0; index < accessor.count; index++) {
     const value = values[index]!;
@@ -130,9 +130,9 @@ async function decodeIndices(
   return output;
 }
 
-async function readAccessorValues(
+export async function readGlbAccessorValues(
   accessor: GlbCookAccessor,
-  reader: GlbPrimitiveRangeReader,
+  reader: GlbPrimitiveRangeReader
 ): Promise<Float32Array> {
   const output = new Float32Array(accessor.count * accessor.componentCount);
   if (accessor.byteLength > 0) {
@@ -145,7 +145,7 @@ async function readAccessorValues(
           view,
           source + component * componentBytes(accessor.componentType),
           accessor.componentType,
-          accessor.normalized,
+          accessor.normalized
         );
     }
   }
@@ -174,7 +174,7 @@ async function readAccessorValues(
         valuesView,
         valueOffset + component * valueBytes,
         accessor.componentType,
-        accessor.normalized,
+        accessor.normalized
       );
   }
   return validateFiniteValues(output, accessor);
@@ -199,7 +199,7 @@ async function readExact(reader: GlbPrimitiveRangeReader, accessor: GlbCookAcces
 function requireAttributeEncoding(
   accessor: GlbCookAccessor,
   semantic: GlbCookAttributeSemantic,
-  vertexCount: number,
+  vertexCount: number
 ): void {
   if (
     accessor.count !== vertexCount ||
@@ -226,7 +226,7 @@ function readComponent(
   view: DataView,
   at: number,
   type: GlbCookAccessor["componentType"],
-  normalized: boolean,
+  normalized: boolean
 ): number {
   switch (type) {
     case 5120: {

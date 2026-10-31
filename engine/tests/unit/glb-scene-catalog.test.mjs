@@ -69,7 +69,7 @@ test("GLB scene catalog is metadata-first and reports exact accessor ranges", as
       });
     },
   });
-  const catalog = buildGlbSceneCatalog(source);
+  const catalog = await buildGlbSceneCatalog(source);
   assert.equal(source.transferMode, "range");
   assert.equal(catalog.primitives.length, 1);
   assert.equal(catalog.primitives[0].vertexCount, 3);
@@ -114,7 +114,7 @@ test("GLB scene catalog uses glTF's metallic factor default when omitted", async
     },
   });
   try {
-    const material = buildGlbSceneCatalog(source).primitives[0].material;
+    const material = (await buildGlbSceneCatalog(source)).primitives[0].material;
     assert.equal(material.metallicFactor, 1);
     assert.equal(material.roughnessFactor, 1);
     assert.equal(material.metallicRoughnessTexture.textureIndex, 0);

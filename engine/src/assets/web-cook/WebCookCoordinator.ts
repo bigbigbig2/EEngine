@@ -2,12 +2,12 @@ import {
   buildGlbSceneCatalog,
   type GlbByteRange,
   type GlbCookPrimitive,
-  type GlbSceneCatalog,
+  type GlbSceneCatalog
 } from "../../loaders/gltf/streaming/GlbSceneCatalog.js";
 import {
   openGlbRangeSource,
   type GlbRangeReadableSource,
-  type GlbRangeSourceOptions,
+  type GlbRangeSourceOptions
 } from "../../loaders/gltf/streaming/GlbRangeSource.js";
 import { decodeGeometryProductDescriptorBinaryV1 } from "../geometry-product/GeometryProductBinaryV1.js";
 import { OEGPACK_V4_ASSET_STRIDE } from "../GeometryAbiV4.js";
@@ -18,7 +18,7 @@ import {
   type WebCookBootstrapOptions,
   type WebCookBudgets,
   type WebCookEvent,
-  type WebCookRuntimeProfile,
+  type WebCookRuntimeProfile
 } from "./protocol/CookSessionProtocol.js";
 import type { WebCookProductTaskTraceEventV1, WebCookProductTaskTraceListener } from "./ProductTaskTrace.js";
 
@@ -84,7 +84,7 @@ export interface WebRuntimeCooker {
   /** Optional whole-source entry. Producers use this to publish one immutable Product cut. */
   cookBootstrapBatch?(
     units: readonly GlbCookPrimitive[],
-    context: WebCookUnitContext,
+    context: WebCookUnitContext
   ): Promise<WebCookProductRevision>;
   /**
    * Optional progressive entry. The producer offers each immutable revision
@@ -96,7 +96,7 @@ export interface WebRuntimeCooker {
     units: readonly GlbCookPrimitive[],
     context: WebCookUnitContext,
     onRevision: (revision: WebCookProductRevision) => Promise<void>,
-    onFailure?: (error: Error) => void,
+    onFailure?: (error: Error) => void
   ): Promise<void>;
   /** Optional producer-owned memory evidence. It must describe live windows, not total asset size. */
   evidence?(): Readonly<Record<string, number>>;
@@ -217,7 +217,7 @@ export class WebCookCoordinator {
   constructor(
     readonly sessionId: string,
     sessionGeneration: number,
-    options: WebCookCoordinatorOptions,
+    options: WebCookCoordinatorOptions
   ) {
     this.#options = options;
     this.#session = new WebCookSessionProtocol(sessionId, sessionGeneration);
@@ -228,7 +228,7 @@ export class WebCookCoordinator {
       type: "CreateSession",
       runtimeProfile: options.runtimeProfile ?? "portable-single",
       recipe: options.recipe ?? {},
-      budgets: options.budgets,
+      budgets: options.budgets
     });
     options.cooker.setTaskTraceListener?.((trace) => this.#acceptProductTaskTrace(trace));
   }
@@ -244,23 +244,65 @@ export class WebCookCoordinator {
     return this.#cookCompletion.promise;
   }
 
-  async open(url: string): Promise<GlbSceneCatalog> {
+  async open(url: string, selection: Readonly<Record<string, unknown>> = {}): Promise<GlbSceneCatalog> {
     this.requireState("idle");
     this.#state = "opening";
     this.#openStartedAt = Date.now();
     try {
-      const source = await openGlbRangeSource(url, this.#options.source);
+      const rangeOptions = selection.rangeOptions as GlbRangeSourceOptions | undefined;
+      const requestInit = rangeOptions?.init ?? this.#options.source?.init;
+      const sourceSignal = requestInit?.signal;
+      const source = await openGlbRangeSource(url, {
+        ...this.#options.source,
+        ...rangeOptions,
+        fetch: this.#options.source?.fetch,
+        init: {
+          ...requestInit,
+          signal: sourceSignal ? AbortSignal.any([this.#abort.signal, sourceSignal]) : this.#abort.signal
+        },
+        maxJsonBytes: (selection.maxMetadataBytes as number | undefined) ?? this.#options.source?.maxJsonBytes
+      });
+      if (this.#abort.signal.aborted) {
+        source.release();
+        throw this.#abort.signal.reason;
+      }
       this.#source = source;
-      this.#catalog = buildGlbSceneCatalog(source);
+      if (selection.expectedSourceIdentityHash !== undefined) {
+        const expected = selection.expectedSourceIdentityHash as readonly number[];
+        if (expected.length !== 32 || !source.sourceIdentity.hash.every((byte, i) => byte === expected[i]))
+          throw new Error("Model source validator changed before cooking");
+      }
+      const catalog = await buildGlbSceneCatalog(source, {
+        scene: selection.scene as number | undefined,
+        maxMetadataBytes: selection.maxMetadataBytes as number | undefined
+      });
+      if (this.#abort.signal.aborted) throw this.#abort.signal.reason;
+      this.#catalog = catalog;
+      if (selection.materialOverrides !== undefined) {
+        const overrides =
+          selection.materialOverrides as readonly import("../../loaders/gltf/streaming/GlbSceneCatalog.js").GlbCookMaterialDomain[];
+        const byMaterial = new Map(overrides.map((value) => [value.materialIndex, value]));
+        this.#catalog = Object.freeze({
+          ...this.#catalog,
+          primitives: Object.freeze(
+            this.#catalog.primitives.map((primitive) =>
+              Object.freeze({
+                ...primitive,
+                material: byMaterial.get(primitive.materialIndex) ?? primitive.material
+              })
+            )
+          )
+        });
+      }
       this.#session.accept(
         this.header({
           type: "OpenSource",
           source: {
             url: source.sourceIdentity.finalUrl,
             byteLength: source.byteLength,
-            identityHash: source.sourceIdentity.hash.slice(),
-          },
-        }),
+            identityHash: source.sourceIdentity.hash.slice()
+          }
+        })
       );
       this.#session.emit(
         this.header({
@@ -278,7 +320,11 @@ export class WebCookCoordinator {
               nodeIndex: instance.nodeIndex,
               meshIndex: instance.meshIndex,
               worldMatrix: Array.from(instance.worldMatrix),
-              flags: instance.flags,
+              ...(instance.localMatrix === undefined
+                ? {}
+                : { localMatrix: Array.from(instance.localMatrix) }),
+              ...(instance.instanceIndex === undefined ? {} : { instanceIndex: instance.instanceIndex }),
+              flags: instance.flags
             })),
             primitives: this.#catalog.primitives.map((primitive, index) => ({
               assetKey: primitiveKey(primitive),
@@ -294,21 +340,21 @@ export class WebCookCoordinator {
               triangleCount: primitive.triangleCount,
               boundsMin: primitive.boundsMin.slice(),
               boundsMax: primitive.boundsMax.slice(),
-              boundsSphere: primitive.boundsSphere.slice(),
+              boundsSphere: primitive.boundsSphere.slice()
             })),
             textures: this.#catalog.textures.map((texture) => ({
               textureIndex: texture.textureIndex,
               sourceIndex: texture.sourceIndex,
-              sampler: { ...texture.sampler },
+              sampler: { ...texture.sampler }
             })),
             images: this.#catalog.images.map((image) => ({
               imageIndex: image.imageIndex,
               ...(image.mimeType === undefined ? {} : { mimeType: image.mimeType }),
               ...(image.uri === undefined ? {} : { uri: image.uri }),
-              ...(image.bufferView === undefined ? {} : { bufferView: { ...image.bufferView } }),
-            })),
-          },
-        }),
+              ...(image.bufferView === undefined ? {} : { bufferView: { ...image.bufferView } })
+            }))
+          }
+        })
       );
       this.#catalogReadyMs = Date.now() - this.#openStartedAt;
       this.#state = "cooking";
@@ -329,7 +375,7 @@ export class WebCookCoordinator {
         catalog = this.#catalog!;
       const units = [...catalog.primitives].sort(
         (left, right) =>
-          this.priorityFor(right) - this.priorityFor(left) || comparePrimitiveOrder(left, right),
+          this.priorityFor(right) - this.priorityFor(left) || comparePrimitiveOrder(left, right)
       );
       const bootstrapUnits = this.selectBootstrapUnits(units);
       this.#bootstrapSelected = true;
@@ -355,7 +401,7 @@ export class WebCookCoordinator {
         this.#bootstrapSourceBytes > this.#options.bootstrapMaxSourceBytes
       ) {
         throw new Error(
-          `visible-first bootstrap source exceeds bootstrapMaxSourceBytes=${this.#options.bootstrapMaxSourceBytes}`,
+          `visible-first bootstrap source exceeds bootstrapMaxSourceBytes=${this.#options.bootstrapMaxSourceBytes}`
         );
       }
       const progressive = this.#options.cooker.cookProgressive;
@@ -368,14 +414,14 @@ export class WebCookCoordinator {
           bootstrapUnits,
           bootstrapAssetIndices,
           readRange: (range: GlbByteRange) =>
-            source.readBufferRange(range.bufferIndex, range.byteOffset, range.byteLength, this.#abort.signal),
+            source.readBufferRange(range.bufferIndex, range.byteOffset, range.byteLength, this.#abort.signal)
         });
         this.#peakUnitBytes = Math.max(this.#peakUnitBytes, this.#bootstrapSourceBytes);
         assertLiveSourceBudget(
           this.#bootstrapSourceBytes,
           this.#options.budgets,
           "bootstrap cook source",
-          hasBoundedLiveSource,
+          hasBoundedLiveSource
         );
         // A revision is not a fine-grained progress signal: the cook between two
         // revisions can run for seconds. Heartbeat real elapsed time while it
@@ -418,15 +464,15 @@ export class WebCookCoordinator {
                   firstActivationFailed = true;
                   firstRevision.reject(error);
                   throw error;
-                },
+                }
               );
             },
             (error) => {
               if (!this.#options.cooker.requiredIndependentProducts && this.hasCompleteCatalogCoverage())
                 this.recordRecoverableFailure(error);
               else reportedFailure = error;
-            },
-          ),
+            }
+          )
         );
         void producerTask.then(
           () => {
@@ -459,7 +505,7 @@ export class WebCookCoordinator {
               return;
             }
             this.fail(error, true);
-          },
+          }
         );
         this.#firstRevisionReject = firstRevision.reject;
         try {
@@ -479,7 +525,7 @@ export class WebCookCoordinator {
           bootstrapUnits,
           bootstrapAssetIndices,
           readRange: (range: GlbByteRange) =>
-            source.readBufferRange(range.bufferIndex, range.byteOffset, range.byteLength, this.#abort.signal),
+            source.readBufferRange(range.bufferIndex, range.byteOffset, range.byteLength, this.#abort.signal)
         });
         const estimated = this.#bootstrapSourceBytes;
         this.#peakUnitBytes = Math.max(this.#peakUnitBytes, estimated);
@@ -496,8 +542,8 @@ export class WebCookCoordinator {
             descriptor: revision.descriptor,
             ...(revision.sceneAssetIndices === undefined
               ? {}
-              : { sceneAssetIndices: Uint32Array.from(revision.sceneAssetIndices) }),
-          }),
+              : { sceneAssetIndices: Uint32Array.from(revision.sceneAssetIndices) })
+          })
         );
         const singlePageBootstrap =
           this.#liveRevisions.length === 1 && descriptor.activationPageIds.length === 1;
@@ -511,8 +557,8 @@ export class WebCookCoordinator {
             stage: "bootstrap-cook",
             units: this.#completedUnits,
             bytes: estimated,
-            timings: this.phaseTimings(),
-          }),
+            timings: this.phaseTimings()
+          })
         );
         this.#totalCookAt = Date.now() - this.#cookStartedAt;
         this.#state = "complete";
@@ -524,7 +570,7 @@ export class WebCookCoordinator {
       // no replacement/scene identity contract for a partial catalog.
       if (units.length > bootstrapUnits.length)
         throw new Error(
-          "Web Cook producer must implement cookProgressive for multi-unit visible-first loading",
+          "Web Cook producer must implement cookProgressive for multi-unit visible-first loading"
         );
       const concurrency = Math.min(this.#options.budgets.maxConcurrentWorkers, bootstrapUnits.length);
       for (let begin = 0; begin < bootstrapUnits.length; begin += concurrency) {
@@ -545,8 +591,8 @@ export class WebCookCoordinator {
                   range.bufferIndex,
                   range.byteOffset,
                   range.byteLength,
-                  this.#abort.signal,
-                ),
+                  this.#abort.signal
+                )
             });
             const estimated = estimateLiveSourceBytes(this.#options.cooker, [unit]);
             this.#peakUnitBytes = Math.max(this.#peakUnitBytes, estimated);
@@ -554,7 +600,7 @@ export class WebCookCoordinator {
             const revision = await this.#options.cooker.cookBootstrap(unit, context);
             this.validateRevision(revision);
             return { revision, estimated };
-          }),
+          })
         );
         for (const { revision, estimated } of cooked) {
           const descriptor = decodeGeometryProductDescriptorBinaryV1(revision.descriptor);
@@ -565,8 +611,8 @@ export class WebCookCoordinator {
               descriptor: revision.descriptor,
               ...(revision.sceneAssetIndices === undefined
                 ? {}
-                : { sceneAssetIndices: Uint32Array.from(revision.sceneAssetIndices) }),
-            }),
+                : { sceneAssetIndices: Uint32Array.from(revision.sceneAssetIndices) })
+            })
           );
           const singlePageBootstrap =
             this.#liveRevisions.length === 1 && descriptor.activationPageIds.length === 1;
@@ -582,8 +628,8 @@ export class WebCookCoordinator {
               stage: "bootstrap-cook",
               units: this.#completedUnits,
               bytes: estimated,
-              timings: this.phaseTimings(),
-            }),
+              timings: this.phaseTimings()
+            })
           );
         }
       }
@@ -608,7 +654,7 @@ export class WebCookCoordinator {
   #acceptRevisionRevisions(
     revision: WebCookProductRevision,
     bootstrapUnitCount: number,
-    totalUnitCount: number,
+    totalUnitCount: number
   ): Promise<void> {
     if (this.#state !== "cooking" || this.#abort.signal.aborted) {
       this.releaseRevision(revision);
@@ -632,8 +678,8 @@ export class WebCookCoordinator {
           descriptor: revision.descriptor,
           ...(revision.sceneAssetIndices === undefined
             ? {}
-            : { sceneAssetIndices: Uint32Array.from(revision.sceneAssetIndices) }),
-        }),
+            : { sceneAssetIndices: Uint32Array.from(revision.sceneAssetIndices) })
+        })
       );
     } catch (error) {
       this.removeLiveRevision(revision);
@@ -660,7 +706,7 @@ export class WebCookCoordinator {
             : this.#completedSceneAssets.size;
         this.#completedUnits = Math.min(
           totalUnitCount,
-          Math.max(mappedProgress, this.#acceptedProducts === 1 ? bootstrapUnitCount : 0),
+          Math.max(mappedProgress, this.#acceptedProducts === 1 ? bootstrapUnitCount : 0)
         );
         const firstProduct = this.#acceptedProducts === 1;
         if (firstProduct && this.#firstMeaningfulFrameAt === undefined)
@@ -672,8 +718,8 @@ export class WebCookCoordinator {
               stage: firstProduct ? "bootstrap-cook" : "refinement",
               units: this.#completedUnits,
               bytes: firstProduct ? this.#bootstrapSourceBytes : this.#refinementSourceBytes,
-              timings: this.phaseTimings(),
-            }),
+              timings: this.phaseTimings()
+            })
           );
         } catch {
           // Progress is diagnostic; a saturated queue must not revoke a fully
@@ -714,9 +760,9 @@ export class WebCookCoordinator {
               ...this.phaseTimings(),
               ...this.#options.cooker.evidence?.(),
               elapsedMs: Date.now() - startedAt,
-              totalUnits,
-            }),
-          }),
+              totalUnits
+            })
+          })
         );
       } catch {
         // The consumer is not draining events; skip this heartbeat.
@@ -762,7 +808,7 @@ export class WebCookCoordinator {
       activationCreditWaitMs: this.#activationCreditWaitMs,
       activationReadMs: this.#activationReadMs,
       refinementMs: this.#refinementMs,
-      totalCookMs: this.#totalCookAt ?? 0,
+      totalCookMs: this.#totalCookAt ?? 0
     });
   }
 
@@ -776,14 +822,14 @@ export class WebCookCoordinator {
     productId: Uint8Array,
     revision: number,
     pageIds: Uint32Array,
-    _priority: number,
+    _priority: number
   ): Promise<void> {
     if (this.#state !== "cooking" && this.#state !== "complete")
       throw new Error(`WebCookCoordinator cannot request pages from '${this.#state}'`);
     if (productId.byteLength !== 32 || !Number.isInteger(revision) || revision < 0 || revision === 0xffffffff)
       throw new RangeError("Web Cook page request identity is invalid");
     const source = this.#liveRevisions.find(
-      (candidate) => candidate.revision === revision && sameBytes(candidate.productId, productId),
+      (candidate) => candidate.revision === revision && sameBytes(candidate.productId, productId)
     );
     if (!source) throw new Error("Web Cook page request targets an unknown Product revision");
     const unique = [...new Set(pageIds)].sort((left, right) => left - right);
@@ -864,7 +910,7 @@ export class WebCookCoordinator {
         ? {}
         : { firstMeaningfulFrameMs: this.#firstMeaningfulFrameAt }),
       ...(this.#totalCookAt === undefined ? {} : { totalCookMs: this.#totalCookAt }),
-      ...(this.#failure === undefined ? {} : { failure: this.#failure }),
+      ...(this.#failure === undefined ? {} : { failure: this.#failure })
     });
   }
 
@@ -898,8 +944,8 @@ export class WebCookCoordinator {
           stage: "failed",
           units: this.#completedUnits,
           bytes: this.#refinementSourceBytes,
-          timings: { ...this.phaseTimings(), ...this.#options.cooker.evidence?.() },
-        }),
+          timings: { ...this.phaseTimings(), ...this.#options.cooker.evidence?.() }
+        })
       );
     } catch {
       /* preserve the terminal failure if diagnostics are saturated */
@@ -921,7 +967,7 @@ export class WebCookCoordinator {
     if (this.#state !== "cooking" || this.#abort.signal.aborted) return;
     try {
       this.publish(
-        this.header({ type: "RecoverableFailure", scope: "richer-product-revision", code, retryAfterMs: 0 }),
+        this.header({ type: "RecoverableFailure", scope: "richer-product-revision", code, retryAfterMs: 0 })
       );
     } catch {
       /* a saturated diagnostic queue must not revoke bootstrap */
@@ -942,9 +988,9 @@ export class WebCookCoordinator {
       const failedPhase = this.#lastFailedProductTask?.phase;
       this.fail(
         new Error(
-          `Web Cook producer settled with incomplete catalog coverage (${this.#completedUnits}/${catalogPrimitives})${failedTask === undefined ? "" : `; failedTask=${failedTask}${failedPhase === undefined ? "" : `; failedPhase=${failedPhase}`}`}`,
+          `Web Cook producer settled with incomplete catalog coverage (${this.#completedUnits}/${catalogPrimitives})${failedTask === undefined ? "" : `; failedTask=${failedTask}${failedPhase === undefined ? "" : `; failedPhase=${failedPhase}`}`}`
         ),
-        true,
+        true
       );
       return;
     }
@@ -957,8 +1003,8 @@ export class WebCookCoordinator {
           stage: "cook-complete",
           units: this.#completedUnits,
           bytes: this.#refinementSourceBytes,
-          timings: { ...this.phaseTimings(), ...this.#options.cooker.evidence?.() },
-        }),
+          timings: { ...this.phaseTimings(), ...this.#options.cooker.evidence?.() }
+        })
       );
     } catch {
       /* completion evidence remains available even if the queue is full */
@@ -1009,7 +1055,7 @@ export class WebCookCoordinator {
     const keys = [
       `${unit.nodeIndex}:${unit.meshIndex}:${unit.primitiveIndex}`,
       `${unit.meshIndex}:${unit.primitiveIndex}`,
-      `${unit.nodeIndex}`,
+      `${unit.nodeIndex}`
     ];
     let score = 0;
     for (const key of keys) score = Math.max(score, this.#sourcePriorities.get(key)?.score ?? 0);
@@ -1051,7 +1097,7 @@ export class WebCookCoordinator {
     revision: WebCookProductRevision,
     pageId: number,
     requested = false,
-    singlePageBootstrap = false,
+    singlePageBootstrap = false
   ): Promise<void> {
     const key = `${revisionKey(revision.productId, revision.revision)}:${pageId}`;
     // Future Product prefetch must leave one existing transfer credit for the
@@ -1096,7 +1142,7 @@ export class WebCookCoordinator {
     this.#activationReadMs += Date.now() - readStartedAt;
     if (page.pageId !== pageId || page.bytes.byteLength !== WEB_COOK_PAGE_BYTES)
       throw new Error(
-        `Web Cook producer returned the wrong page (revision ${revision.revision}, requested page ${pageId}, got page ${page.pageId} with ${page.bytes.byteLength} bytes, expected ${WEB_COOK_PAGE_BYTES})`,
+        `Web Cook producer returned the wrong page (revision ${revision.revision}, requested page ${pageId}, got page ${page.pageId} with ${page.bytes.byteLength} bytes, expected ${WEB_COOK_PAGE_BYTES})`
       );
     this.#deliveredPageKeys.add(`${revisionKey(revision.productId, revision.revision)}:${pageId}`);
     if (
@@ -1108,8 +1154,8 @@ export class WebCookCoordinator {
           pageId,
           decodedHash128: page.decodedHash128,
           decodedPageHash128: page.decodedPageHash128,
-          bytes: page.bytes,
-        }),
+          bytes: page.bytes
+        })
       )
     )
       throw new Error("Web Cook output credit changed before PageReady emission");
@@ -1139,15 +1185,15 @@ export class WebCookCoordinator {
     return accepted;
   }
   private header<const T extends Record<string, unknown>>(
-    message: T,
+    message: T
   ): T & { protocolVersion: 1; sessionId: string; sessionGeneration: number } {
     return Object.assign(
       {
         protocolVersion: WEB_COOK_PROTOCOL_VERSION as 1,
         sessionId: this.sessionId,
-        sessionGeneration: this.#session.sessionGeneration,
+        sessionGeneration: this.#session.sessionGeneration
       },
-      message,
+      message
     );
   }
 }
@@ -1195,7 +1241,7 @@ function assertLiveSourceBudget(
   bytes: number,
   budgets: WebCookBudgets,
   label: string,
-  bounded: boolean,
+  bounded: boolean
 ): void {
   // maxSourceBytes is reserved by the session/global ledger as live-window
   // capacity. It must not be reapplied to an unbounded producer's catalog
@@ -1245,17 +1291,17 @@ const PROGRESS_HEARTBEAT_MS = 250;
  */
 function defaultBootstrapSelection(
   units: readonly GlbCookPrimitive[],
-  priorityOf: (unit: GlbCookPrimitive) => number,
+  priorityOf: (unit: GlbCookPrimitive) => number
 ): readonly GlbCookPrimitive[] {
   const ranked = units.map((unit, index) => ({
     unit,
     index,
     coverage: bootstrapCoverage(unit),
-    priority: priorityOf(unit),
+    priority: priorityOf(unit)
   }));
   ranked.sort(
     (left, right) =>
-      right.priority - left.priority || right.coverage - left.coverage || left.index - right.index,
+      right.priority - left.priority || right.coverage - left.coverage || left.index - right.index
   );
   const selected = ranked
     .slice(0, Math.min(DEFAULT_BOOTSTRAP_UNIT_LIMIT, ranked.length))

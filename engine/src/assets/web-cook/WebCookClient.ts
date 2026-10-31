@@ -1,6 +1,6 @@
 import type {
   GeometryProductProviderV1,
-  GeometryProductRevisionSourceV1,
+  GeometryProductRevisionSourceV1
 } from "../geometry-product/GeometryProductV1.js";
 import type { WebCookBudgetEvidence, WebCookBudgetLease, WebCookBudgetLedger } from "./WebCookBudget.js";
 import {
@@ -9,13 +9,13 @@ import {
   type WebCookBootstrapOptions,
   type WebCookBudgets,
   type WebCookCommand,
-  type WebCookRuntimeProfile,
+  type WebCookRuntimeProfile
 } from "./protocol/CookSessionProtocol.js";
 import { WebCookProductProvider, type WebCookProductProviderEvidence } from "./WebCookProductProvider.js";
 import {
   WebCookWorkerTransport,
   type WebCookWorkerPort,
-  type WebCookWorkerTransportEvidence,
+  type WebCookWorkerTransportEvidence
 } from "./WebCookWorkerTransport.js";
 import type { GlbRangeSourceOptions } from "../../loaders/gltf/streaming/GlbRangeSource.js";
 import type { WebCookProductTaskTraceEventV1 } from "./ProductTaskTrace.js";
@@ -31,6 +31,8 @@ export interface WebCookSceneCatalogSnapshot {
     readonly nodeIndex: number;
     readonly meshIndex: number;
     readonly worldMatrix: readonly number[];
+    readonly localMatrix?: readonly number[];
+    readonly instanceIndex?: number;
     readonly flags?: number;
   }[];
   readonly primitives: readonly {
@@ -63,6 +65,10 @@ export interface WebCookSceneCatalogSnapshot {
 }
 
 export interface WebCookClientOptions {
+  readonly scene?: number;
+  readonly maxMetadataBytes?: number;
+  readonly materialOverrides?: readonly import("../../loaders/gltf/streaming/GlbSceneCatalog.js").GlbCookMaterialDomain[];
+  readonly expectedSourceIdentityHash?: readonly number[];
   readonly worker: WebCookWorkerPort;
   readonly sessionId: string;
   readonly sessionGeneration: number;
@@ -126,7 +132,7 @@ export interface WebCookProgress {
 }
 
 export interface WebCookClientEvidence {
-  readonly state: "created" | "open" | "cancelled" | "failed" | "disposed";
+  readonly state: "created" | "open" | "closing" | "cancelled" | "failed" | "disposed";
   readonly sessionId: string;
   readonly sessionGeneration: number;
   readonly transport: WebCookWorkerTransportEvidence;
@@ -181,7 +187,7 @@ export class WebCookClient implements GeometryProductProviderV1 {
       options.worker,
       options.sessionId,
       options.sessionGeneration,
-      options.budgets.maxQueuedEvents,
+      options.budgets.maxQueuedEvents
     );
     const maxBufferedPages = options.maxBufferedPages ?? options.initialOutputPageCredits;
     const maxBufferedBytes = options.maxBufferedBytes ?? maxBufferedPages * WEB_COOK_PAGE_BYTES;
@@ -232,8 +238,8 @@ export class WebCookClient implements GeometryProductProviderV1 {
             totalBytes,
             ...(fraction === undefined ? {} : { fraction }),
             ...(elapsedMs === undefined ? {} : { elapsedMs }),
-            timings: progress.timings,
-          }),
+            timings: progress.timings
+          })
         );
       },
       onProductTaskTrace: (trace) => {
@@ -255,7 +261,7 @@ export class WebCookClient implements GeometryProductProviderV1 {
         this.#transport.close(true);
       },
       requestPage: (productId, revision, pageId) =>
-        this.requestPages(productId, revision, new Uint32Array([pageId]), 0),
+        this.requestPages(productId, revision, new Uint32Array([pageId]), 0)
     });
   }
 
@@ -283,7 +289,7 @@ export class WebCookClient implements GeometryProductProviderV1 {
         this.#lease = await ledger.acquireSession(
           this.#options.sessionId,
           this.#options.priority ?? 0,
-          this.#admission.signal,
+          this.#admission.signal
         );
         if (this.#state !== "open") {
           // A waiter can be granted concurrently with cancel/dispose. Do not
@@ -302,14 +308,30 @@ export class WebCookClient implements GeometryProductProviderV1 {
         runtimeProfile: this.#options.runtimeProfile ?? "portable-single",
         recipe: this.#options.recipe ?? {},
         budgets: this.#options.budgets,
-        ...(this.#options.bootstrap === undefined ? {} : { bootstrap: this.#options.bootstrap }),
+        ...(this.#options.bootstrap === undefined ? {} : { bootstrap: this.#options.bootstrap })
       });
       this.#send({
         type: "GrantOutputCredits",
         blockCount: this.#options.initialOutputPageCredits,
-        bytes: this.#options.initialOutputPageCredits * WEB_COOK_PAGE_BYTES,
+        bytes: this.#options.initialOutputPageCredits * WEB_COOK_PAGE_BYTES
       });
-      this.#send({ type: "OpenSource", source: { url } });
+      const { signal: _sourceSignal, ...sourceInit } = this.#options.source?.init ?? {};
+      void _sourceSignal;
+      this.#send({
+        type: "OpenSource",
+        source: {
+          url,
+          scene: this.#options.scene,
+          maxMetadataBytes: this.#options.maxMetadataBytes,
+          materialOverrides: this.#options.materialOverrides,
+          expectedSourceIdentityHash: this.#options.expectedSourceIdentityHash,
+          rangeOptions: this.#options.source && {
+            init: sourceInit,
+            wholeSourceFallbackBytes: this.#options.source.wholeSourceFallbackBytes,
+            baseUrl: this.#options.source.baseUrl
+          }
+        }
+      });
     } catch (error) {
       if (this.#state !== "open") return;
       this.#state = "failed";
@@ -346,7 +368,7 @@ export class WebCookClient implements GeometryProductProviderV1 {
           if (result.done) return;
           yield result.value;
         }
-      },
+      }
     };
   }
 
@@ -367,7 +389,7 @@ export class WebCookClient implements GeometryProductProviderV1 {
       productId: productId.slice(),
       revision,
       pageIds: pageIds.slice(),
-      priority,
+      priority
     });
   }
 
@@ -403,6 +425,7 @@ export class WebCookClient implements GeometryProductProviderV1 {
       throw new Error("Graceful disposal requires an open settled session");
     }
     const worker = this.#options.worker;
+    this.#state = "closing";
     let listener!: (event: MessageEvent<unknown>) => void;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -427,7 +450,7 @@ export class WebCookClient implements GeometryProductProviderV1 {
         worker.addEventListener("message", listener);
         timer = setTimeout(
           () => reject(new Error("Web Cook artifact disposal acknowledgement timed out")),
-          timeoutMs,
+          timeoutMs
         );
         this.#send({ type: "DisposeSession" });
       });
@@ -465,7 +488,7 @@ export class WebCookClient implements GeometryProductProviderV1 {
       recoverableFailureCodes: Object.freeze(this.#recoverableFailureCodes.slice()),
       productTaskTrace: Object.freeze(this.#productTaskTrace.slice()),
       ...(this.#currentProductTask === undefined ? {} : { currentProductTask: this.#currentProductTask }),
-      ...(this.#options.ledger === undefined ? {} : { budget: this.#options.ledger.evidence() }),
+      ...(this.#options.ledger === undefined ? {} : { budget: this.#options.ledger.evidence() })
     });
   }
 
@@ -487,7 +510,7 @@ export class WebCookClient implements GeometryProductProviderV1 {
       protocolVersion: WEB_COOK_PROTOCOL_VERSION,
       sessionId: this.#options.sessionId,
       sessionGeneration: this.#options.sessionGeneration,
-      ...command,
+      ...command
     } as WebCookCommand);
   }
 

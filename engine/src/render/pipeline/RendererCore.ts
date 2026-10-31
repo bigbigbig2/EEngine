@@ -2815,6 +2815,9 @@ export class Renderer {
   }
 
   render(camera: PerspectiveCamera, scene: Scene, timeDeltaSeconds = 1 / 60): boolean {
+    if (scene.hasModelInstances) {
+      throw new Error("ModelInstance GPU publication is not implemented until the unified source cutover");
+    }
     if (this._scgiError !== undefined) {
       const error = this._scgiError;
       this._scgiError = undefined;

@@ -6,6 +6,7 @@ import { ReadonlyNumericView } from "./ReadonlyNumericView.js";
 
 type Vector = { readonly x: number; readonly y: number; readonly z: number };
 type Quaternion = Vector & { readonly w: number };
+export type TransformComponent = "position" | "quaternion" | "scale" | "matrix";
 
 /** Observable authoring components, deliberately not a TypedArray. */
 export class TransformVector3 {
@@ -147,6 +148,10 @@ export class TransformQuaternion {
 
 /** Owned affine transform. Component edits reject matrices that are not TRS. */
 export class Transform3D {
+  readonly #beforeWrite: (() => void) | undefined;
+  constructor(beforeWrite?: () => void) {
+    this.#beforeWrite = beforeWrite;
+  }
   readonly #position = new Vec3();
   readonly #quaternion = new Quat();
   readonly #scale = new Vec3(1, 1, 1);
@@ -160,6 +165,7 @@ export class Transform3D {
     this.writeVector(this.#scale, x, y, z)
   );
   readonly #quaternionView = new TransformQuaternion(this.#quaternion, (x, y, z, w) => {
+    this.#beforeWrite?.();
     this.requireTrs();
     this.requireFinite([x, y, z, w]);
     if (Math.hypot(x, y, z, w) === 0) {
@@ -176,10 +182,10 @@ export class Transform3D {
     mat4FromTRS(this.#candidate, this.#position, { x, y, z, w }, this.#scale);
     this.requireFinite(this.#candidate);
     this.#quaternion.set(x, y, z, w);
-    this.commitTrs();
+    this.commitTrs("quaternion");
   });
   #isTrs = true;
-  readonly onChanged = new ChangeSignal();
+  readonly onChanged = new ChangeSignal<TransformComponent>();
 
   get position(): TransformVector3 {
     return this.#positionView;
@@ -212,6 +218,7 @@ export class Transform3D {
   }
 
   private writeVector(target: Vec3, x: number, y: number, z: number): void {
+    this.#beforeWrite?.();
     this.requireTrs();
     this.requireFinite([x, y, z]);
     if (target.x === x && target.y === y && target.z === z) {
@@ -226,15 +233,43 @@ export class Transform3D {
     );
     this.requireFinite(this.#candidate);
     target.set(x, y, z);
-    this.commitTrs();
+    this.commitTrs(target === this.#position ? "position" : "scale");
   }
 
-  private commitTrs(): void {
+  private commitTrs(component: TransformComponent): void {
     this.#matrix.set(this.#candidate);
-    this.onChanged.send0();
+    this.onChanged.send1(component);
+  }
+
+  /** Atomically replace all components, including a valid zero-scale TRS. */
+  setTrs(position: Vector, quaternion: Quaternion, scale: Vector): this {
+    this.#beforeWrite?.();
+    this.requireFinite([
+      position.x,
+      position.y,
+      position.z,
+      quaternion.x,
+      quaternion.y,
+      quaternion.z,
+      quaternion.w,
+      scale.x,
+      scale.y,
+      scale.z
+    ]);
+    if (Math.hypot(quaternion.x, quaternion.y, quaternion.z, quaternion.w) === 0)
+      throw new RangeError("A zero quaternion has no orientation");
+    mat4FromTRS(this.#candidate, position, quaternion, scale);
+    this.requireFinite(this.#candidate);
+    this.#position.copy(position);
+    this.#quaternion.copy(quaternion);
+    this.#scale.copy(scale);
+    this.#isTrs = true;
+    this.commitTrs("matrix");
+    return this;
   }
 
   setMatrix(input: ArrayLike<number>): this {
+    this.#beforeWrite?.();
     if (input.length !== 16) {
       throw new RangeError("Transform matrix must have 16 entries");
     }
@@ -279,11 +314,12 @@ export class Transform3D {
       );
     }
     this.#matrix.set(m);
-    this.onChanged.send0();
+    this.onChanged.send1("matrix");
     return this;
   }
 
   copy(other: { readonly matrix: ArrayLike<number> }): this {
+    this.#beforeWrite?.();
     if (other instanceof Transform3D) {
       if (this === other) {
         return this;
@@ -293,7 +329,7 @@ export class Transform3D {
       this.#scale.copy(other.#scale);
       this.#isTrs = other.#isTrs;
       this.#matrix.set(other.#matrix);
-      this.onChanged.send0();
+      this.onChanged.send1("matrix");
       return this;
     }
     return this.setMatrix(other.matrix);

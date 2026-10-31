@@ -1,43 +1,29 @@
-import {
-  instanceShadowFlagsFromExtras,
-  INSTANCE_CASTS_SHADOW,
-  INSTANCE_RECEIVES_SHADOW
-} from "../core/InstanceShadowSemantics.js";
+import { instanceShadowFlagsFromExtras } from "../core/InstanceShadowSemantics.js";
 /**
  * glTF 加载入口：读取 GLB 或 glTF 资源，并转换为场景、材质、纹理和动画对象。
  */
 
-import { Skin } from "../animation/Skin.js";
 import { StandardMaterial } from "../material/StandardMaterial.js";
 import { TransparencyMode } from "../material/enums.js";
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
-import { Mesh } from "../scene/Mesh.js";
-import { Node3D } from "../scene/Node3D.js";
-import { SkinnedMesh } from "../scene/SkinnedMesh.js";
-import type { Geometry } from "../geometry/Geometry.js";
 import {
   createSourceGeometry,
   type SourceGeometry,
-  type SourceNumericArray,
+  type SourceNumericArray
 } from "../assets/SourceGeometry.js";
-import { SceneBundle } from "./SceneBundle.js";
 import { GltfLoader, type GltfDocument, type GltfFileMap, type GltfPrimitive } from "./gltf/GltfLoader.js";
 import {
   readAccessor,
   createGltfGeometryBuildContext,
-  primitiveToGeometry,
-  primitiveToSourceGeometry,
+  primitiveToSourceGeometry
 } from "./gltf/gltfGeometry.js";
 import { parseGltfMaterial } from "./gltf/gltfMaterials.js";
 import { buildGltfTextures } from "./gltf/gltfTextures.js";
-import { buildGltfAnimationClips } from "./gltf/gltfAnimations.js";
-import { dedupeByHashEquals } from "./gltf/gltfDedup.js";
-import { applyDirSpotLookRotation, parsePunctualLight } from "./gltf/gltfLights.js";
 import { WebCookRuntimeAsset } from "../assets/web-cook/WebCookRuntimeAsset.js";
 import type {
   WebCookClientOptions,
   WebCookProgress,
-  WebCookSceneCatalogSnapshot,
+  WebCookSceneCatalogSnapshot
 } from "../assets/web-cook/WebCookClient.js";
 import type { WebCookProductTaskTraceEventV1 } from "../assets/web-cook/ProductTaskTrace.js";
 import { createDefaultWebCookWorker } from "../assets/web-cook/WebCookWorkerFactory.js";
@@ -46,12 +32,16 @@ import { WebCookBudgetLedger } from "../assets/web-cook/WebCookBudget.js";
 import type {
   WebCookBudgets,
   WebCookBootstrapOptions,
-  WebCookRuntimeProfile,
+  WebCookRuntimeProfile
 } from "../assets/web-cook/protocol/CookSessionProtocol.js";
 import type { GlbRangeSourceOptions } from "./gltf/streaming/GlbRangeSource.js";
 
 /** Options for the public Product-first glTF facade. */
 export interface LoadGltfOptions {
+  readonly scene?: WebCookClientOptions["scene"];
+  readonly maxMetadataBytes?: WebCookClientOptions["maxMetadataBytes"];
+  readonly materialOverrides?: WebCookClientOptions["materialOverrides"];
+  readonly expectedSourceIdentityHash?: WebCookClientOptions["expectedSourceIdentityHash"];
   readonly worker?: WebCookWorkerPort;
   readonly sessionId?: string;
   readonly sessionGeneration?: number;
@@ -83,198 +73,15 @@ const DEFAULT_LOAD_GLTF_BUDGETS: WebCookBudgets = Object.freeze({
   maxSourceBytes: 128 * 1024 * 1024,
   maxWasmBytes: 128 * 1024 * 1024,
   maxOutputBytes: 256 * 1024 * 1024,
-  maxQueuedEvents: 1024,
+  maxQueuedEvents: 1024
 });
 const DEFAULT_LOAD_GLTF_LEDGER = new WebCookBudgetLedger({
   maxActiveSessions: 4,
   maxOutputBytes: 512 * 1024 * 1024,
   maxSourceBytes: 512 * 1024 * 1024,
-  maxWasmBytes: 512 * 1024 * 1024,
+  maxWasmBytes: 512 * 1024 * 1024
 });
 
-function buildSceneBundle(doc: GltfDocument): SceneBundle {
-  const nodes = doc.nodes!;
-  const meshes = doc.meshes!;
-  const sceneDefs = doc.scenes!;
-  const materialsSrc = doc.materials ?? [];
-  const nodeObjects: (Node3D | undefined)[] = new Array((doc.nodes ?? []).length);
-  const skinPending: { skin_index: number; meshes: SkinnedMesh[] }[] = [];
-
-  const defaultMat = new StandardMaterial();
-  const textures = buildGltfTextures(doc);
-  const materials = materialsSrc.map((m) => parseGltfMaterial(m, textures));
-  dedupeByHashEquals(materials);
-  const geomCtx = createGltfGeometryBuildContext();
-  let primitiveCount = 0;
-  let geometryCount = 0;
-  const geometryErrors: string[] = [];
-
-  function obtainGeometry(primitive: GltfPrimitive, primIndex: number): Geometry | null {
-    primitiveCount++;
-    try {
-      const geometry = primitiveToGeometry(doc, primitive, "", geomCtx);
-      geometryCount++;
-      return geometry;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      geometryErrors.push(`primitive ${primIndex}: ${message}`);
-      console.error(`Failed to obtain geometry for primitive [${primIndex}] ${primitive}. `, err);
-      return null;
-    }
-  }
-
-  function buildMeshInstances(meshIndex: number, gltfNode: (typeof nodes)[number], skinned: boolean): Mesh[] {
-    const r = meshes[meshIndex]!;
-    const s = r.primitives;
-    const o: Mesh[] = [];
-    for (let e = 0; e < s.length; e++) {
-      const a = s[e]!;
-      const geom = obtainGeometry(a, e);
-      if (geom === null) continue;
-      if (s.length === 1 && r.name !== undefined) geom.name = r.name;
-      const c = a.material;
-      let d: StandardMaterial;
-      if (c !== undefined) {
-        d = materials[c] ?? defaultMat;
-        if (materials[c] === undefined) {
-          console.warn(`specified material ${c} does not exist. Using default.`);
-        }
-      } else {
-        d = defaultMat;
-      }
-      const u = skinned ? new SkinnedMesh() : new Mesh();
-      u.geometry = geom;
-      u.material = d;
-      const shadowFlags = instanceShadowFlagsFromExtras(gltfNode.extras);
-      u.castShadow = (shadowFlags & INSTANCE_CASTS_SHADOW) !== 0;
-      u.receiveShadow = (shadowFlags & INSTANCE_RECEIVES_SHADOW) !== 0;
-      if (r.name !== undefined) u.name = r.name;
-      o.push(u);
-    }
-    return o;
-  }
-
-  function processNode(parent: Node3D, nodeIndex: number): void {
-    const r = nodes[nodeIndex]!;
-    const skinIdx = typeof r.skin === "number" ? r.skin : -1;
-    let i: Node3D | undefined;
-    let c: Mesh[] | null = null;
-
-    if (r.extensions?.KHR_lights_punctual !== undefined) {
-      const t = r.extensions.KHR_lights_punctual.light;
-      try {
-        const light = doc.extensions!.KHR_lights_punctual!.lights![t]!;
-        i = parsePunctualLight(light);
-      } catch (err) {
-        console.error("Failed to process light ", t, " ", err);
-      }
-    }
-
-    if (typeof r.mesh === "number") {
-      const e = buildMeshInstances(r.mesh, r, skinIdx !== -1);
-      if (e.length === 1) i = e[0];
-      else if (e.length > 1) {
-        i = new Node3D();
-        i.add(...e);
-      }
-      if (skinIdx !== -1) c = e;
-    }
-
-    if (i === undefined) i = new Node3D();
-    nodeObjects[nodeIndex] = i;
-    if (r.name !== undefined) i.name = r.name;
-
-    if (r.matrix !== undefined) {
-      i.setLocalMatrix(r.matrix);
-    } else {
-      const e = i.localTransform;
-      if (r.translation !== undefined) e.position.fromArray(r.translation);
-      if (r.rotation !== undefined) e.quaternion.fromArray(r.rotation);
-      if (r.scale !== undefined) e.scale.fromArray(r.scale);
-    }
-
-    applyDirSpotLookRotation(i);
-
-    parent.add(i);
-    if (c !== null) {
-      skinPending.push({
-        skin_index: skinIdx,
-        meshes: c as SkinnedMesh[],
-      });
-    }
-    if (r.children !== undefined) {
-      for (let e = 0; e < r.children.length; e++) {
-        processNode(i, r.children[e]!);
-      }
-    }
-  }
-
-  console.time("parse-gltf");
-  const x: Node3D[] = [];
-  for (let e = 0; e < sceneDefs.length; e++) {
-    const t = sceneDefs[e]!;
-    const n = new Node3D();
-    x.push(n);
-    const r = t.nodes;
-    for (let k = 0; k < r.length; k++) processNode(n, r[k]!);
-    n.updateMatrices();
-  }
-
-  if (primitiveCount > 0 && geometryCount === 0) {
-    const extensions = doc.extensionsUsed?.length ? ` extensionsUsed=${doc.extensionsUsed.join(",")}.` : "";
-    throw new Error(
-      `glTF contains ${primitiveCount} mesh primitive(s), but none could be decoded.${extensions} ` +
-        geometryErrors.slice(0, 4).join("; "),
-    );
-  }
-
-  const P = (doc.skins ?? []).map((e) => {
-    const a = e.joints;
-    const i = a.length;
-    const _ = new Array<Node3D>(i);
-    for (let j = 0; j < i; j++) {
-      _[j] = nodeObjects[a[j]!]!;
-    }
-    let c: Float32Array;
-    if (e.inverseBindMatrices !== undefined) {
-      c = Float32Array.from(readAccessor(doc, e.inverseBindMatrices, "inverse_bind_matrices").data);
-    } else {
-      c = new Float32Array(16 * i);
-      for (let j = 0; j < i; j++) {
-        c[16 * j + 0] = 1;
-        c[16 * j + 5] = 1;
-        c[16 * j + 10] = 1;
-        c[16 * j + 15] = 1;
-      }
-    }
-    return Skin.from({
-      name: e.name ?? "",
-      joints: _,
-      inverse_bind_matrices: c,
-      meshes: [],
-    });
-  });
-
-  for (let e = 0; e < skinPending.length; e++) {
-    const { skin_index: t, meshes: n } = skinPending[e]!;
-    P[t]!.meshes.push(...n);
-  }
-
-  const z = buildGltfAnimationClips(doc, nodeObjects);
-  console.timeEnd("parse-gltf");
-
-  const C = new SceneBundle();
-  C.scenes = x;
-  C.skins = P;
-  C.clips = z;
-  return C;
-}
-
-/**
- * Device-independent, static/mostly-static glTF geometry import used by the
- * R2 Cooker + Packed Instance path. It intentionally creates no Mesh/Node3D
- * objects and owns no GPU resources.
- */
 export interface PackedGltfSource {
   readonly geometries: readonly SourceGeometry[];
   readonly materials: readonly StandardMaterial[];
@@ -343,7 +150,7 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
         doc,
         primitive,
         `${mesh.name ?? `mesh-${meshIndex}`}/primitive-${primitiveIndex}`,
-        geometryContext,
+        geometryContext
       );
       const materialIndex = resolveMaterialIndex(primitive);
       const key = `${materialIndex}|${sourceGeometryMergeKey(source)}`;
@@ -362,11 +169,11 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
               ? group.sources[0]!
               : mergeSourceGeometryGroup(
                   group.sources,
-                  `${mesh.name ?? `mesh-${meshIndex}`}/static-merge-${groupIndex}`,
+                  `${mesh.name ?? `mesh-${meshIndex}`}/static-merge-${groupIndex}`
                 ),
-          materialIndex: group.materialIndex,
-        }),
-      ),
+          materialIndex: group.materialIndex
+        })
+      )
     );
     normalizedMeshes.set(meshIndex, normalized);
     return normalized;
@@ -379,7 +186,7 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
     if (node.mesh === undefined) continue;
     if (node.skin !== undefined) {
       throw new Error(
-        `GpuRenderWorld does not support skinned glTF node ${nodeIndex}; animated rendering is outside the current product scope`,
+        `GpuRenderWorld does not support skinned glTF node ${nodeIndex}; animated rendering is outside the current product scope`
       );
     }
     const normalized = normalizeMesh(node.mesh);
@@ -431,7 +238,7 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
     boundsMin: Float32Array.from(boundsMin),
     boundsMax: Float32Array.from(boundsMax),
     flags: Uint32Array.from(flags),
-    debugIds: Uint32Array.from(debugIds),
+    debugIds: Uint32Array.from(debugIds)
   });
 }
 
@@ -444,8 +251,8 @@ function sourceGeometryMergeKey(source: SourceGeometry): string {
       stream.semantic,
       stream.componentCount,
       stream.normalized,
-      stream.dataType,
-    ]),
+      stream.dataType
+    ])
   });
 }
 
@@ -487,7 +294,7 @@ function mergeSourceGeometryGroup(sources: readonly SourceGeometry[], sourceId: 
       const stream = source.attributes.get(firstStream.semantic)!;
       (data as SourceNumericArray & { set(values: ArrayLike<number>, offset: number): void }).set(
         stream.data,
-        valueCursor,
+        valueCursor
       );
       valueCursor += stream.data.length;
     }
@@ -495,7 +302,7 @@ function mergeSourceGeometryGroup(sources: readonly SourceGeometry[], sourceId: 
       semantic: firstStream.semantic,
       componentCount: firstStream.componentCount,
       normalized: firstStream.normalized,
-      data,
+      data
     };
   });
   const material = first.materialRanges[0]!;
@@ -509,9 +316,9 @@ function mergeSourceGeometryGroup(sources: readonly SourceGeometry[], sourceId: 
         triangleCount: totalIndices / 3,
         materialId: material.materialId,
         alphaMode: material.alphaMode,
-        doubleSided: material.doubleSided,
-      },
-    ],
+        doubleSided: material.doubleSided
+      }
+    ]
   });
 }
 
@@ -526,7 +333,7 @@ function mergeSourceGeometryGroup(sources: readonly SourceGeometry[], sourceId: 
 export function load_gltf(source: string | Blob, options: LoadGltfOptions = {}): WebCookRuntimeAsset {
   const budgets: WebCookBudgets = Object.freeze({
     ...DEFAULT_LOAD_GLTF_BUDGETS,
-    ...(options.budgets ?? {}),
+    ...(options.budgets ?? {})
   });
   const worker =
     options.worker ??
@@ -535,12 +342,16 @@ export function load_gltf(source: string | Blob, options: LoadGltfOptions = {}):
       maxSourceWindowBytes: budgets.maxSourceBytes,
       maxDecodedProductBytes: budgets.maxOutputBytes,
       runtimeProfile: options.runtimeProfile,
-      maxWorkers: budgets.maxConcurrentWorkers,
+      maxWorkers: budgets.maxConcurrentWorkers
     });
   const sessionId = options.sessionId ?? `load-gltf-${crypto.randomUUID()}`;
   const sessionGeneration = options.sessionGeneration ?? 1;
   const initialOutputPageCredits = options.initialOutputPageCredits ?? 64;
   return load_gltf_web_product(source, {
+    scene: options.scene,
+    maxMetadataBytes: options.maxMetadataBytes,
+    materialOverrides: options.materialOverrides,
+    expectedSourceIdentityHash: options.expectedSourceIdentityHash,
     worker,
     sessionId,
     sessionGeneration,
@@ -557,7 +368,7 @@ export function load_gltf(source: string | Blob, options: LoadGltfOptions = {}):
     source: options.source,
     onSceneCatalogReady: options.onSceneCatalogReady,
     onProgress: options.onProgress,
-    onProductTaskTrace: options.onProductTaskTrace,
+    onProductTaskTrace: options.onProductTaskTrace
   });
 }
 
@@ -568,7 +379,7 @@ export function load_gltf(source: string | Blob, options: LoadGltfOptions = {}):
 /** @internal Legacy oracle/tool route; not exported from the public package. */
 export async function load_gltf_packed(
   url: string,
-  { fileMap }: { fileMap?: GltfFileMap } = {},
+  { fileMap }: { fileMap?: GltfFileMap } = {}
 ): Promise<PackedGltfSource> {
   const loader = new GltfLoader();
   if (fileMap) loader.fileMap = fileMap;
@@ -582,7 +393,7 @@ export async function load_gltf_packed(
  */
 export function load_gltf_web_product(
   source: string | Blob,
-  options: WebCookClientOptions,
+  options: WebCookClientOptions
 ): WebCookRuntimeAsset {
   return WebCookRuntimeAsset.open(source, options);
 }

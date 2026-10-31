@@ -1,160 +1,118 @@
-/**
- * 动画通道：把曲线采样结果写入场景节点的位移、旋转和缩放属性。
- */
+import { quat } from "gl-matrix";
 
-import type { Node3D } from "../scene/Node3D.js";
-import type { AnimationCurve } from "./AnimationCurve.js";
+export type AnimationProperty = "translation" | "rotation" | "scale";
+export type AnimationInterpolation = "STEP" | "LINEAR" | "CUBICSPLINE";
 
-export type ChannelCurves = {
-  x?: AnimationCurve;
-  y?: AnimationCurve;
-  z?: AnimationCurve;
-  w?: AnimationCurve;
-};
-
-export const AnimationChannelProperty = {
-  Position: 0,
-  Rotation: 1,
-  Scale: 2,
-} as const;
-
-export type AnimationChannelProperty =
-  (typeof AnimationChannelProperty)[keyof typeof AnimationChannelProperty];
-
+/** Immutable glTF sampler targeting a definition ID, never a live Node. */
 export class AnimationChannel {
-  declare readonly isAnimationChannel: boolean;
+  readonly nodeId: number;
+  readonly property: AnimationProperty;
+  readonly interpolation: AnimationInterpolation;
+  readonly #times: Float32Array;
+  readonly #values: Float32Array;
+  readonly componentCount: number;
 
-  target: Node3D = null!;
-  property = 0;
-  curves: ChannelCurves = {};
-
-  static from({
-    target,
-    property,
-    curves,
-  }: {
-    target: Node3D;
-    property: number;
-    curves: ChannelCurves;
-  }): AnimationChannel {
-    const r = new AnimationChannel();
-    r.target = target;
-    r.property = property;
-    r.curves = {
-      x: curves.x,
-      y: curves.y,
-      z: curves.z,
-      w: curves.w,
-    };
-    return r;
-  }
-
-  copy(other: AnimationChannel): void {
-    if (this === other) return;
-    this.target = other.target;
-    this.property = other.property;
-    this.curves = {
-      x: other.curves.x,
-      y: other.curves.y,
-      z: other.curves.z,
-      w: other.curves.w,
-    };
-  }
-
-  clone(): AnimationChannel {
-    const e = new AnimationChannel();
-    e.copy(this);
-    return e;
-  }
-
-  apply(t: number): void {
-    const curves = this.curves;
-    const n = this.target!.localTransform;
-    switch (this.property) {
-      case AnimationChannelProperty.Position:
-        if (curves.x !== undefined) n.position.setX(curves.x.evaluate(t));
-        if (curves.y !== undefined) n.position.setY(curves.y.evaluate(t));
-        if (curves.z !== undefined) n.position.setZ(curves.z.evaluate(t));
-        break;
-      case AnimationChannelProperty.Rotation: {
-        const r = curves.x !== undefined ? curves.x.evaluate(t) : 0;
-        const s = curves.y !== undefined ? curves.y.evaluate(t) : 0;
-        const a = curves.z !== undefined ? curves.z.evaluate(t) : 0;
-        const i = curves.w !== undefined ? curves.w.evaluate(t) : 1;
-        n.quaternion.set(r, s, a, i);
-        n.quaternion.normalize();
-        break;
-      }
-      case AnimationChannelProperty.Scale:
-        if (curves.x !== undefined) n.scale.setX(curves.x.evaluate(t));
-        if (curves.y !== undefined) n.scale.setY(curves.y.evaluate(t));
-        if (curves.z !== undefined) n.scale.setZ(curves.z.evaluate(t));
-        break;
+  constructor(input: {
+    nodeId: number;
+    property: AnimationProperty;
+    interpolation?: AnimationInterpolation;
+    times: ArrayLike<number>;
+    values: ArrayLike<number>;
+  }) {
+    this.nodeId = input.nodeId;
+    this.property = input.property;
+    this.interpolation = input.interpolation ?? "LINEAR";
+    this.componentCount = input.property === "rotation" ? 4 : 3;
+    if (
+      !Number.isSafeInteger(input.nodeId) ||
+      input.nodeId < 0 ||
+      !["translation", "rotation", "scale"].includes(input.property) ||
+      !["STEP", "LINEAR", "CUBICSPLINE"].includes(this.interpolation)
+    ) {
+      throw new RangeError("Invalid animation target, property or interpolation");
     }
-  }
-
-  get curve_count(): number {
-    const e = this.curves;
-    let t = 0;
-    if (e.x !== undefined) t++;
-    if (e.y !== undefined) t++;
-    if (e.z !== undefined) t++;
-    if (e.w !== undefined) t++;
-    return t;
-  }
-
-  optimize(): number {
-    const e = this.curves;
-    let t = 0;
-    const dropIfConst = (key: keyof ChannelCurves, def: number) => {
-      const c = e[key];
-      if (c !== undefined && c.isConstantNear(def)) {
-        e[key] = undefined;
-        t++;
-      }
-    };
-    switch (this.property) {
-      case AnimationChannelProperty.Position:
-        dropIfConst("x", 0);
-        dropIfConst("y", 0);
-        dropIfConst("z", 0);
-        break;
-      case AnimationChannelProperty.Scale:
-        dropIfConst("x", 1);
-        dropIfConst("y", 1);
-        dropIfConst("z", 1);
-        break;
-      case AnimationChannelProperty.Rotation:
-        if (
-          (e.x === undefined || e.x.isConstantNear(0)) &&
-          (e.y === undefined || e.y.isConstantNear(0)) &&
-          (e.z === undefined || e.z.isConstantNear(0))
-        ) {
-          for (const k of ["x", "y", "z", "w"] as const) {
-            if (e[k] !== undefined) {
-              e[k] = undefined;
-              t++;
-            }
-          }
+    this.#times = Float32Array.from(input.times);
+    this.#values = Float32Array.from(input.values);
+    const factor = this.interpolation === "CUBICSPLINE" ? 3 : 1;
+    if (
+      !this.#times.length ||
+      this.#values.length !== this.#times.length * this.componentCount * factor ||
+      !this.#values.every(Number.isFinite) ||
+      !this.#times.every(
+        (value, i) => Number.isFinite(value) && value >= 0 && (i === 0 || value > this.#times[i - 1]!)
+      )
+    ) {
+      throw new RangeError(
+        "Animation sampler requires finite, strictly increasing times and exact output shape"
+      );
+    }
+    if (this.property === "rotation") {
+      for (let key = 0; key < this.#times.length; key++) {
+        const at = key * 4 * factor + (factor === 3 ? 4 : 0);
+        if (Math.abs(Math.hypot(...this.#values.subarray(at, at + 4)) - 1) > 1e-4) {
+          throw new RangeError("Animation rotation keys must be unit quaternions");
         }
-        break;
+      }
     }
-    this.#simplifyAxis("x");
-    this.#simplifyAxis("y");
-    this.#simplifyAxis("z");
-    this.#simplifyAxis("w");
-    return t;
+    Object.freeze(this);
   }
 
-  #simplifyAxis(axis: keyof ChannelCurves): void {
-    const t = this.curves[axis];
-    if (t === undefined) return;
-    const n = t.clone();
-    n.simplifyKeys(0.001);
-    if (!t.equals(n)) {
-      this.curves[axis] = n;
+  get startTime(): number {
+    return this.#times[0]!;
+  }
+  get endTime(): number {
+    return this.#times[this.#times.length - 1]!;
+  }
+
+  /** Writes into caller-owned scratch. Clamps outside the key interval. */
+  sample(time: number, out: Float32Array): void {
+    if (!Number.isFinite(time) || out.length < this.componentCount) {
+      throw new RangeError("Animation sample requires finite time and sufficient output capacity");
     }
+    let low = 0,
+      high = this.#times.length - 1;
+    while (low < high) {
+      const middle = (low + high + 1) >>> 1;
+      if (this.#times[middle]! <= time) low = middle;
+      else high = middle - 1;
+    }
+    const left = low,
+      right = Math.min(left + 1, this.#times.length - 1),
+      n = this.componentCount;
+    const cubic = this.interpolation === "CUBICSPLINE",
+      stride = n * (cubic ? 3 : 1);
+    const a = left * stride + (cubic ? n : 0),
+      b = right * stride + (cubic ? n : 0);
+    if (time <= this.startTime || time >= this.endTime || this.interpolation === "STEP") {
+      const at = time <= this.startTime ? (cubic ? n : 0) : a;
+      for (let i = 0; i < n; i++) out[i] = this.#values[at + i]!;
+      return;
+    }
+    const duration = this.#times[right]! - this.#times[left]!;
+    const t = (time - this.#times[left]!) / duration;
+    if (cubic) {
+      // glTF Appendix C: derivatives scale by the key interval. Hemisphere
+      // flipping cubic keys/tangents would change the authored curve.
+      const t2 = t * t,
+        t3 = t2 * t;
+      for (let i = 0; i < n; i++) {
+        out[i] =
+          (2 * t3 - 3 * t2 + 1) * this.#values[a + i]! +
+          (t3 - 2 * t2 + t) * duration * this.#values[a + n + i]! +
+          (-2 * t3 + 3 * t2) * this.#values[b + i]! +
+          (t3 - t2) * duration * this.#values[b - n + i]!;
+      }
+    } else if (this.property === "rotation") {
+      quat.slerp(out, this.#values.subarray(a, a + 4), this.#values.subarray(b, b + 4), t);
+    } else {
+      for (let i = 0; i < n; i++) out[i] = this.#values[a + i]! * (1 - t) + this.#values[b + i]! * t;
+    }
+    if (this.property === "rotation") {
+      const length = Math.hypot(out[0]!, out[1]!, out[2]!, out[3]!);
+      if (!Number.isFinite(length) || length === 0)
+        throw new RangeError("Animation sampled an undefined quaternion");
+      for (let i = 0; i < 4; i++) out[i] = out[i]! / length;
+    }
+    if (!out.subarray(0, n).every(Number.isFinite)) throw new RangeError("Animation sample overflow");
   }
 }
-
-(AnimationChannel.prototype as { isAnimationChannel?: boolean }).isAnimationChannel = true;

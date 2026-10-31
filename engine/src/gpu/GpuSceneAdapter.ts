@@ -27,8 +27,12 @@ export interface AdaptedSceneSource {
  */
 export function createPackedSceneSourceFromScene(
   scene: Scene,
-  geometryAssets: readonly SceneGeometryAssetBinding[],
+  geometryAssets: readonly SceneGeometryAssetBinding[]
 ): AdaptedSceneSource {
+  if (scene.hasModelInstances)
+    throw new Error(
+      "ModelInstance requires the unified source publisher; ordinary Mesh adaptation would omit its content"
+    );
   scene.updateMatrices();
   const meshes = scene.instances.instances.slice();
   if (meshes.length === 0) {
@@ -60,7 +64,7 @@ export function createPackedSceneSourceFromScene(
     const mesh = meshes[index]!;
     if ((mesh as Mesh & { readonly isSkinnedMesh?: boolean }).isSkinnedMesh === true) {
       throw new Error(
-        "Ordinary Scene SkinnedMesh is unsupported by the current GPU Render World product scope",
+        "Ordinary Scene SkinnedMesh is unsupported by the current GPU Render World product scope"
       );
     }
     const asset = packageByGeometry.get(mesh.geometry);
@@ -105,8 +109,8 @@ export function createPackedSceneSourceFromScene(
       boundsMin,
       boundsMax,
       flags: Uint32Array.from(meshes, (mesh) => instanceShadowFlagsFromExtras(mesh)),
-      debugIds,
-    }),
+      debugIds
+    })
   });
 }
 

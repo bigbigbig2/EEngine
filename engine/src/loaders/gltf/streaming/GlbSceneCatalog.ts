@@ -1,3 +1,5 @@
+import { readGlbAccessorValues } from "../../../assets/web-cook/gltf/GlbPrimitiveCanonicalizer.js";
+import { mat4FromTRS } from "../../../core/math/Mat4.js";
 import { instanceShadowFlagsFromExtras } from "../../../core/InstanceShadowSemantics.js";
 import type { GlbRangeReadableSource } from "./GlbRangeSource.js";
 
@@ -8,7 +10,12 @@ export interface GlbByteRange {
 }
 
 export type GlbCookAttributeSemantic =
-  "POSITION" | "NORMAL" | "TANGENT" | "TEXCOORD_0" | "TEXCOORD_1" | "COLOR_0";
+  | "POSITION"
+  | "NORMAL"
+  | "TANGENT"
+  | "TEXCOORD_0"
+  | "TEXCOORD_1"
+  | "COLOR_0";
 
 export interface GlbCookAccessor {
   readonly accessorIndex: number;
@@ -104,11 +111,19 @@ export interface GlbSceneInstance {
   readonly nodeIndex: number;
   readonly meshIndex: number;
   readonly worldMatrix: Float32Array;
+  readonly instanceIndex?: number;
+  readonly localMatrix?: Float32Array;
   readonly flags?: number;
 }
 
-/** Builds a compact dependency catalog without reading any BIN payload. */
-export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCatalog {
+/** Metadata-first catalog; only instance-transform accessors are read before geometry cooking. */
+export async function buildGlbSceneCatalog(
+  source: GlbRangeReadableSource,
+  options: { readonly scene?: number; readonly maxMetadataBytes?: number } = {}
+): Promise<GlbSceneCatalog> {
+  const maxMetadataBytes = options.maxMetadataBytes ?? 32 * 1024 * 1024;
+  if (!Number.isSafeInteger(maxMetadataBytes) || maxMetadataBytes <= 0)
+    throw new RangeError("Catalog metadata budget must be positive");
   const json = source.json;
   if (!json || typeof json !== "object")
     throw new Error("GLB scene catalog requires an object JSON document");
@@ -124,6 +139,8 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
     "KHR_materials_unlit",
     "EXT_texture_webp",
     "KHR_texture_basisu",
+    "EXT_mesh_gpu_instancing",
+    "KHR_lights_punctual"
   ]);
   for (const extension of requiredExtensions)
     if (!supportedRequired.has(extension))
@@ -135,16 +152,26 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
   const buffers = document.buffers ?? [];
   const meshInstances = new Map<number, Set<number>>();
   const instanceByNode = new Map<number, GlbSceneInstance>();
+  const reached = new Set<number>();
   const visit = (nodeIndex: number, visited: Set<number>, parentWorld: Float32Array): void => {
     if (visited.has(nodeIndex)) throw new Error(`GLB node graph contains a cycle at node ${nodeIndex}`);
     const node = nodes[nodeIndex];
     if (!node) throw new Error(`GLB scene references missing node ${nodeIndex}`);
+    if (reached.has(nodeIndex)) throw new Error(`GLB node ${nodeIndex} has multiple parents or roots`);
+    reached.add(nodeIndex);
+    if (reached.size * 128 > maxMetadataBytes)
+      throw new RangeError("Catalog hierarchy exceeds metadata byte budget");
+    if (node.extensions?.EXT_mesh_gpu_instancing && node.mesh === undefined) {
+      throw new Error("EXT_mesh_gpu_instancing requires a mesh node");
+    }
     visited.add(nodeIndex);
     const worldMatrix = multiplyMatrix(parentWorld, nodeLocalMatrix(node, nodeIndex));
+    if (!worldMatrix.every(Number.isFinite))
+      throw new RangeError("GLB node world transform exceeds finite float32 range");
     if (node.mesh !== undefined) {
       if (node.skin !== undefined)
         throw new Error(
-          `GLB node ${nodeIndex} is skinned; the static Web geometry profile does not admit skins`,
+          `GLB node ${nodeIndex} is skinned; the static Web geometry profile does not admit skins`
         );
       if (!meshes[node.mesh]) throw new Error(`GLB node ${nodeIndex} references missing mesh ${node.mesh}`);
       const instances = meshInstances.get(node.mesh) ?? new Set<number>();
@@ -153,7 +180,7 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
       const previous = instanceByNode.get(nodeIndex);
       if (previous !== undefined && !sameMatrix(previous.worldMatrix, worldMatrix)) {
         throw new Error(
-          `GLB node ${nodeIndex} is reachable with multiple world transforms; static instance publication is ambiguous`,
+          `GLB node ${nodeIndex} is reachable with multiple world transforms; static instance publication is ambiguous`
         );
       }
       instanceByNode.set(
@@ -169,8 +196,11 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
     for (const child of node.children ?? []) visit(child, visited, worldMatrix);
     visited.delete(nodeIndex);
   };
-  const sceneRoots = (document.scenes ?? []).flatMap((scene) => scene.nodes ?? []);
-  const roots = sceneRoots.length > 0 ? sceneRoots : nodes.map((_, index) => index);
+  const sceneIndex = options.scene ?? document.scene ?? 0;
+  if (!Number.isSafeInteger(sceneIndex) || sceneIndex < 0 || !document.scenes?.[sceneIndex])
+    throw new Error("GLB scene selection is out of range");
+  const sceneRoots = document.scenes[sceneIndex]!.nodes ?? [];
+  const roots = sceneRoots;
   for (const root of roots) visit(root, new Set(), identityMatrix());
   const primitives: GlbCookPrimitive[] = [];
   for (const [meshIndex, instanceSet] of [...meshInstances].sort(([a], [b]) => a - b)) {
@@ -180,19 +210,19 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
       const mode = primitive.mode ?? 4;
       if (mode !== 4)
         throw new Error(
-          `GLB primitive ${meshIndex}:${primitiveIndex} uses unsupported mode ${mode}; only TRIANGLES are admitted`,
+          `GLB primitive ${meshIndex}:${primitiveIndex} uses unsupported mode ${mode}; only TRIANGLES are admitted`
         );
       if (primitive.targets && primitive.targets.length > 0)
         throw new Error(
-          `GLB primitive ${meshIndex}:${primitiveIndex} has morph targets; the static Web geometry profile does not admit them`,
+          `GLB primitive ${meshIndex}:${primitiveIndex} has morph targets; the static Web geometry profile does not admit them`
         );
       if (primitive.extensions?.KHR_draco_mesh_compression !== undefined)
         throw new Error(
-          `GLB primitive ${meshIndex}:${primitiveIndex} requires Draco decode before canonical cook`,
+          `GLB primitive ${meshIndex}:${primitiveIndex} requires Draco decode before canonical cook`
         );
       if (primitive.extensions?.EXT_meshopt_compression !== undefined)
         throw new Error(
-          `GLB primitive ${meshIndex}:${primitiveIndex} requires EXT_meshopt_compression decode before canonical cook`,
+          `GLB primitive ${meshIndex}:${primitiveIndex} requires EXT_meshopt_compression decode before canonical cook`
         );
       const positionAccessor = primitive.attributes.POSITION;
       if (positionAccessor === undefined)
@@ -203,12 +233,12 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
         "TANGENT",
         "TEXCOORD_0",
         "TEXCOORD_1",
-        "COLOR_0",
+        "COLOR_0"
       ]);
       for (const semantic of Object.keys(primitive.attributes))
         if (!supportedSemantics.has(semantic))
           throw new Error(
-            `GLB primitive ${meshIndex}:${primitiveIndex} uses unsupported attribute semantic ${semantic}`,
+            `GLB primitive ${meshIndex}:${primitiveIndex} uses unsupported attribute semantic ${semantic}`
           );
       const attributes: Partial<Record<GlbCookAttributeSemantic, GlbCookAccessor>> = {};
       for (const semantic of [
@@ -217,11 +247,11 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
         "TANGENT",
         "TEXCOORD_0",
         "TEXCOORD_1",
-        "COLOR_0",
+        "COLOR_0"
       ] as const) {
         const accessorIndex = primitive.attributes[semantic];
         if (accessorIndex !== undefined)
-          attributes[semantic] = accessorInfo(accessors, views, buffers, accessorIndex);
+          attributes[semantic] = glbAccessorInfo(accessors, views, buffers, accessorIndex);
       }
       const position = attributes.POSITION!;
       requireAttributeShape(position, 3, "POSITION", meshIndex, primitiveIndex);
@@ -237,7 +267,7 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
           "TEXCOORD_0",
           meshIndex,
           primitiveIndex,
-          position.count,
+          position.count
         );
       if (attributes.TEXCOORD_1)
         requireAttributeShape(
@@ -246,7 +276,7 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
           "TEXCOORD_1",
           meshIndex,
           primitiveIndex,
-          position.count,
+          position.count
         );
       if (attributes.COLOR_0 && ![3, 4].includes(attributes.COLOR_0.componentCount))
         throw new Error(`GLB primitive ${meshIndex}:${primitiveIndex} COLOR_0 must be VEC3 or VEC4`);
@@ -254,13 +284,13 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
         throw new Error(`GLB primitive ${meshIndex}:${primitiveIndex} COLOR_0 count differs from POSITION`);
       for (const [semantic, accessor] of Object.entries(attributes) as [
         GlbCookAttributeSemantic,
-        GlbCookAccessor,
+        GlbCookAccessor
       ][])
         requireAttributeEncoding(accessor, semantic, meshIndex, primitiveIndex);
       const indices =
         primitive.indices === undefined
           ? undefined
-          : accessorInfo(accessors, views, buffers, primitive.indices);
+          : glbAccessorInfo(accessors, views, buffers, primitive.indices);
       if (
         indices &&
         (indices.componentCount !== 1 ||
@@ -273,7 +303,7 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
         throw new Error(`GLB primitive ${meshIndex}:${primitiveIndex} has an invalid index accessor`);
       if (!indices && (position.count === 0 || position.count % 3 !== 0))
         throw new Error(
-          `GLB primitive ${meshIndex}:${primitiveIndex} non-indexed vertex count is not a triangle list`,
+          `GLB primitive ${meshIndex}:${primitiveIndex} non-indexed vertex count is not a triangle list`
         );
       const ranges = new Map<string, GlbByteRange>();
       for (const accessor of Object.values(attributes)) addAccessorRanges(ranges, accessor);
@@ -282,7 +312,7 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
         document.materials ?? [],
         primitive.material,
         document.textures ?? [],
-        document.samplers ?? [],
+        document.samplers ?? []
       );
       const bounds = positionBounds(position, meshIndex, primitiveIndex);
       primitives.push(
@@ -299,8 +329,8 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
           ...(indices ? { indices } : {}),
           material,
           ranges: Object.freeze([...ranges.values()].sort(compareRange)),
-          ...bounds,
-        }),
+          ...bounds
+        })
       );
     });
   }
@@ -313,17 +343,28 @@ export function buildGlbSceneCatalog(source: GlbRangeReadableSource): GlbSceneCa
     primitives: Object.freeze(
       primitives.sort(
         (a, b) =>
-          a.nodeIndex - b.nodeIndex || a.meshIndex - b.meshIndex || a.primitiveIndex - b.primitiveIndex,
-      ),
+          a.nodeIndex - b.nodeIndex || a.meshIndex - b.meshIndex || a.primitiveIndex - b.primitiveIndex
+      )
     ),
-    instances: Object.freeze([...instanceByNode.values()].sort((a, b) => a.nodeIndex - b.nodeIndex)),
+    instances: Object.freeze(
+      await expandInstances(
+        [...instanceByNode.values()].sort((a, b) => a.nodeIndex - b.nodeIndex),
+        nodes,
+        accessors,
+        views,
+        buffers,
+        source,
+        options.maxMetadataBytes ?? 32 * 1024 * 1024
+      )
+    ),
     sourceBytes: source.byteLength,
     textures,
-    images,
+    images
   });
 }
 
-interface GltfCatalogDocument {
+export interface GltfCatalogDocument {
+  scene?: number;
   buffers?: GltfBuffer[];
   bufferViews?: GltfBufferView[];
   accessors?: GltfAccessor[];
@@ -336,6 +377,90 @@ interface GltfCatalogDocument {
   samplers?: GltfSampler[];
   extensionsRequired?: unknown;
   extensionsUsed?: unknown;
+}
+
+async function expandInstances(
+  instances: readonly GlbSceneInstance[],
+  nodes: readonly GltfNode[],
+  accessors: readonly GltfAccessor[],
+  views: readonly GltfBufferView[],
+  buffers: readonly GltfBuffer[],
+  source: GlbRangeReadableSource,
+  maxBytes: number
+): Promise<GlbSceneInstance[]> {
+  const output: GlbSceneInstance[] = [];
+  let retainedBytes = 0;
+  for (const instance of instances) {
+    const extension = nodes[instance.nodeIndex]!.extensions?.EXT_mesh_gpu_instancing;
+    if (!extension) {
+      output.push(instance);
+      retainedBytes += 64;
+      continue;
+    }
+    const attributes = extension.attributes;
+    if (!attributes || Object.keys(attributes).length === 0)
+      throw new Error("Instancing requires attributes");
+    let count = -1,
+      inputBytes = 0;
+    const layouts = new Map<string, GlbCookAccessor>();
+    for (const [name, index] of Object.entries(attributes)) {
+      if (!["TRANSLATION", "ROTATION", "SCALE"].includes(name)) {
+        throw new Error(`Unsupported instance attribute '${name}'`);
+      }
+      const accessor = glbAccessorInfo(accessors, views, buffers, index);
+      if (
+        accessor.componentCount !== (name === "ROTATION" ? 4 : 3) ||
+        (name === "ROTATION"
+          ? !(
+              (accessor.componentType === 5126 && !accessor.normalized) ||
+              ([5120, 5122].includes(accessor.componentType) && accessor.normalized)
+            )
+          : accessor.componentType !== 5126 || accessor.normalized) ||
+        accessor.count <= 0 ||
+        (count !== -1 && count !== accessor.count)
+      ) {
+        throw new Error("Instancing accessor type, count or normalization is invalid");
+      }
+      count = accessor.count;
+      inputBytes += accessor.count * accessor.componentCount * 4 + accessor.byteLength;
+      layouts.set(name, accessor);
+    }
+    if (retainedBytes + count * 128 + inputBytes > maxBytes)
+      throw new RangeError("Instancing exceeds metadata byte budget");
+    const decoded = new Map<string, Float32Array>();
+    for (const [name, layout] of layouts)
+      decoded.set(
+        name,
+        await readGlbAccessorValues(layout, {
+          readRange: (range) => source.readBufferRange(range.bufferIndex, range.byteOffset, range.byteLength)
+        })
+      );
+    for (let i = 0; i < count; i++) {
+      const p = decoded.get("TRANSLATION"),
+        q = decoded.get("ROTATION"),
+        s = decoded.get("SCALE");
+      const rotation = {
+        x: q?.[i * 4] ?? 0,
+        y: q?.[i * 4 + 1] ?? 0,
+        z: q?.[i * 4 + 2] ?? 0,
+        w: q?.[i * 4 + 3] ?? 1
+      };
+      if (Math.abs(Math.hypot(rotation.x, rotation.y, rotation.z, rotation.w) - 1) > 1e-4)
+        throw new Error("Instance rotation is not a unit quaternion");
+      const localMatrix = mat4FromTRS(
+        new Float32Array(16),
+        { x: p?.[i * 3] ?? 0, y: p?.[i * 3 + 1] ?? 0, z: p?.[i * 3 + 2] ?? 0 },
+        rotation,
+        { x: s?.[i * 3] ?? 1, y: s?.[i * 3 + 1] ?? 1, z: s?.[i * 3 + 2] ?? 1 }
+      );
+      const worldMatrix = multiplyMatrix(instance.worldMatrix, localMatrix);
+      if (!worldMatrix.every(Number.isFinite)) throw new Error("Instance world matrix overflow");
+      output.push(Object.freeze({ ...instance, instanceIndex: i, localMatrix, worldMatrix }));
+    }
+    retainedBytes += count * 128;
+  }
+  if (retainedBytes > maxBytes) throw new RangeError("Instances exceed metadata byte budget");
+  return output;
 }
 interface GltfBuffer {
   byteLength?: unknown;
@@ -360,6 +485,7 @@ interface GltfAccessor {
   max?: unknown;
 }
 interface GltfNode {
+  extensions?: { EXT_mesh_gpu_instancing?: { attributes?: Record<string, number> } };
   extras?: unknown;
   mesh?: number;
   skin?: number;
@@ -424,11 +550,11 @@ interface GltfSampler {
   wrapT?: unknown;
 }
 
-function accessorInfo(
+export function glbAccessorInfo(
   accessors: readonly GltfAccessor[],
   views: readonly GltfBufferView[],
   buffers: readonly GltfBuffer[],
-  index: number,
+  index: number
 ): GlbCookAccessor {
   const accessor = accessors[index];
   if (
@@ -476,7 +602,7 @@ function accessorInfo(
     byteOffset: base.byteOffset,
     byteLength: base.byteLength,
     ...(min === undefined ? {} : { min, max }),
-    ...(sparse === undefined ? {} : { sparse }),
+    ...(sparse === undefined ? {} : { sparse })
   });
 }
 
@@ -486,7 +612,7 @@ function accessorBaseRange(
   buffers: readonly GltfBuffer[],
   elementBytes: number,
   componentBytes: number,
-  index: number,
+  index: number
 ): { bufferIndex: number; byteOffset: number; byteLength: number; byteStride: number } {
   if (!Number.isSafeInteger(accessor.bufferView))
     throw new Error(`GLB accessor ${index} bufferView is invalid`);
@@ -538,7 +664,7 @@ function sparseInfo(
   buffers: readonly GltfBuffer[],
   accessorCount: number,
   elementBytes: number,
-  accessorIndex: number,
+  accessorIndex: number
 ): GlbCookAccessor["sparse"] {
   if (!raw || typeof raw !== "object")
     throw new Error(`GLB accessor ${accessorIndex} sparse object is invalid`);
@@ -564,7 +690,7 @@ function sparseInfo(
     accessorIndex,
     "indices",
     value.count as number,
-    componentTypeBytes(value.indices.componentType as number),
+    componentTypeBytes(value.indices.componentType as number)
   );
   const values = sparseRange(
     value.values,
@@ -573,12 +699,12 @@ function sparseInfo(
     accessorIndex,
     "values",
     value.count as number,
-    elementBytes,
+    elementBytes
   );
   return Object.freeze({
     count: value.count as number,
     indices: Object.freeze({ ...indices, componentType: value.indices.componentType as 5121 | 5123 | 5125 }),
-    values: Object.freeze(values),
+    values: Object.freeze(values)
   });
 }
 
@@ -589,7 +715,7 @@ function sparseRange(
   accessorIndex: number,
   role: string,
   count: number,
-  elementBytes: number,
+  elementBytes: number
 ): GlbByteRange {
   if (!Number.isSafeInteger(raw.bufferView))
     throw new Error(`GLB accessor ${accessorIndex} sparse ${role} bufferView is invalid`);
@@ -627,7 +753,7 @@ function finiteBounds(value: unknown, count: number, label: string): readonly nu
 function positionBounds(
   accessor: GlbCookAccessor,
   meshIndex: number,
-  primitiveIndex: number,
+  primitiveIndex: number
 ): Pick<GlbCookPrimitive, "boundsMin" | "boundsMax" | "boundsSphere"> {
   // glTF allows POSITION min/max to be omitted. Keep planning conservative in
   // that case; the cooker still derives the authoritative Product bounds from
@@ -642,7 +768,7 @@ function positionBounds(
     return Object.freeze({
       boundsMin: Object.freeze([-extent, -extent, -extent] as const),
       boundsMax: Object.freeze([extent, extent, extent] as const),
-      boundsSphere: Object.freeze([0, 0, 0, extent * Math.sqrt(3)] as const),
+      boundsSphere: Object.freeze([0, 0, 0, extent * Math.sqrt(3)] as const)
     });
   }
   const min = [accessor.min[0]!, accessor.min[1]!, accessor.min[2]!] as const;
@@ -650,13 +776,13 @@ function positionBounds(
   const center: [number, number, number] = [
     (min[0] + max[0]) * 0.5,
     (min[1] + max[1]) * 0.5,
-    (min[2] + max[2]) * 0.5,
+    (min[2] + max[2]) * 0.5
   ];
   const radius = Math.hypot(max[0] - center[0], max[1] - center[1], max[2] - center[2]);
   return Object.freeze({
     boundsMin: Object.freeze(min),
     boundsMax: Object.freeze(max),
-    boundsSphere: Object.freeze([center[0], center[1], center[2], radius] as const),
+    boundsSphere: Object.freeze([center[0], center[1], center[2], radius] as const)
   });
 }
 
@@ -666,7 +792,7 @@ function requireAttributeShape(
   semantic: string,
   mesh: number,
   primitive: number,
-  count = accessor.count,
+  count = accessor.count
 ): void {
   if (accessor.componentCount !== components || accessor.count !== count)
     throw new Error(`GLB primitive ${mesh}:${primitive} ${semantic} shape/count is invalid`);
@@ -675,7 +801,7 @@ function requireAttributeEncoding(
   accessor: GlbCookAccessor,
   semantic: GlbCookAttributeSemantic,
   mesh: number,
-  primitive: number,
+  primitive: number
 ): void {
   const encodingIs = (types: readonly number[], normalized: boolean): boolean =>
     types.includes(accessor.componentType) && accessor.normalized === normalized;
@@ -691,7 +817,7 @@ function materialInfo(
   materials: readonly GltfMaterial[],
   index: number | undefined,
   textures: readonly GltfTexture[],
-  samplers: readonly GltfSampler[],
+  samplers: readonly GltfSampler[]
 ): GlbCookMaterialDomain {
   if (index === undefined)
     return Object.freeze({
@@ -703,7 +829,7 @@ function materialInfo(
       roughnessFactor: 1,
       emissiveFactor: [0, 0, 0] as const,
       alphaCutoff: 0.5,
-      unlit: false,
+      unlit: false
     });
   const material = materials[index];
   if (!material) throw new Error(`GLB primitive references missing material ${index}`);
@@ -717,13 +843,13 @@ function materialInfo(
     pbr?.baseColorFactor,
     4,
     [1, 1, 1, 1],
-    `GLB material ${index} baseColorFactor`,
+    `GLB material ${index} baseColorFactor`
   ) as [number, number, number, number];
   const emissiveFactor = finiteTuple(
     material.emissiveFactor,
     3,
     [0, 0, 0],
-    `GLB material ${index} emissiveFactor`,
+    `GLB material ${index} emissiveFactor`
   ) as [number, number, number];
   const metallicFactor = finiteScalar(pbr?.metallicFactor, 1, `GLB material ${index} metallicFactor`);
   const roughnessFactor = finiteScalar(pbr?.roughnessFactor, 1, `GLB material ${index} roughnessFactor`);
@@ -758,16 +884,16 @@ function materialInfo(
             pbr?.metallicRoughnessTexture,
             textures,
             samplers,
-            "metallicRoughnessTexture",
-          ),
+            "metallicRoughnessTexture"
+          )
         }),
     ...(textureSlot(material.normalTexture, textures, samplers, "normalTexture") === undefined
       ? {}
       : {
           normalTexture: {
             ...textureSlot(material.normalTexture, textures, samplers, "normalTexture")!,
-            normalScale: finiteScalar(material.normalTexture?.scale, 1, `GLB material ${index} normal scale`),
-          },
+            normalScale: finiteScalar(material.normalTexture?.scale, 1, `GLB material ${index} normal scale`)
+          }
         }),
     ...(textureSlot(material.occlusionTexture, textures, samplers, "occlusionTexture") === undefined
       ? {}
@@ -777,13 +903,13 @@ function materialInfo(
             occlusionStrength: finiteScalar(
               material.occlusionTexture?.strength,
               1,
-              `GLB material ${index} occlusion strength`,
-            ),
-          },
+              `GLB material ${index} occlusion strength`
+            )
+          }
         }),
     ...(textureSlot(material.emissiveTexture, textures, samplers, "emissiveTexture") === undefined
       ? {}
-      : { emissiveTexture: textureSlot(material.emissiveTexture, textures, samplers, "emissiveTexture") }),
+      : { emissiveTexture: textureSlot(material.emissiveTexture, textures, samplers, "emissiveTexture") })
   });
 }
 
@@ -791,7 +917,7 @@ function textureSlot(
   info: GltfTextureInfo | undefined,
   textures: readonly GltfTexture[],
   samplers: readonly GltfSampler[],
-  role: string,
+  role: string
 ): GlbCookTextureSlot | undefined {
   if (info === undefined) return undefined;
   if (!Number.isSafeInteger(info.index) || !textures[info.index as number])
@@ -806,7 +932,7 @@ function textureSlot(
     texCoord,
     offset: finiteVec2(transform?.offset, [0, 0], `${role} offset`),
     scale: finiteVec2(transform?.scale, [1, 1], `${role} scale`),
-    rotation: finiteScalar(transform?.rotation, 0, `${role} rotation`),
+    rotation: finiteScalar(transform?.rotation, 0, `${role} rotation`)
   });
 }
 
@@ -850,10 +976,10 @@ function textureInfos(document: GltfCatalogDocument): readonly GlbCookTextureInf
           ...(sampler?.magFilter === undefined ? {} : { magFilter: sampler.magFilter as number }),
           ...(sampler?.minFilter === undefined ? {} : { minFilter: sampler.minFilter as number }),
           ...(sampler?.wrapS === undefined ? {} : { wrapS: sampler.wrapS as number }),
-          ...(sampler?.wrapT === undefined ? {} : { wrapT: sampler.wrapT as number }),
-        }),
+          ...(sampler?.wrapT === undefined ? {} : { wrapT: sampler.wrapT as number })
+        })
       });
-    }),
+    })
   );
 }
 
@@ -861,7 +987,7 @@ function imageInfos(
   document: GltfCatalogDocument,
   views: readonly GltfBufferView[],
   buffers: readonly GltfBuffer[],
-  baseUrl: string,
+  baseUrl: string
 ): readonly GlbCookImageInfo[] {
   return Object.freeze(
     (document.images ?? []).map((image, index) => {
@@ -895,7 +1021,7 @@ function imageInfos(
         bufferView = Object.freeze({
           bufferIndex: view.buffer as number,
           byteOffset,
-          byteLength: view.byteLength as number,
+          byteLength: view.byteLength as number
         });
       }
       if (uri === undefined && bufferView === undefined)
@@ -909,9 +1035,9 @@ function imageInfos(
         imageIndex: index,
         ...(mimeType === undefined ? {} : { mimeType }),
         ...(uri === undefined ? {} : { uri }),
-        ...(bufferView === undefined ? {} : { bufferView }),
+        ...(bufferView === undefined ? {} : { bufferView })
       });
-    }),
+    })
   );
 }
 
@@ -924,7 +1050,7 @@ function finiteTuple(
   value: unknown,
   length: number,
   fallback: readonly number[],
-  label: string,
+  label: string
 ): readonly number[] {
   if (value === undefined) return fallback;
   if (
@@ -938,7 +1064,7 @@ function finiteTuple(
 function finiteVec2(
   value: unknown,
   fallback: readonly [number, number],
-  label: string,
+  label: string
 ): readonly [number, number] {
   return finiteTuple(value, 2, fallback, label) as readonly [number, number];
 }
@@ -951,7 +1077,7 @@ function identityMatrix(): Float32Array {
   matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1;
   return matrix;
 }
-function nodeLocalMatrix(node: GltfNode, nodeIndex: number): Float32Array {
+export function nodeLocalMatrix(node: GltfNode, nodeIndex: number): Float32Array {
   if (node.matrix !== undefined) {
     if (
       !Array.isArray(node.matrix) ||
@@ -959,37 +1085,30 @@ function nodeLocalMatrix(node: GltfNode, nodeIndex: number): Float32Array {
       node.matrix.some((value) => typeof value !== "number" || !Number.isFinite(value))
     )
       throw new Error(`GLB node ${nodeIndex} matrix must contain 16 finite numbers`);
+    if (
+      node.translation !== undefined ||
+      node.rotation !== undefined ||
+      node.scale !== undefined ||
+      node.matrix[3] !== 0 ||
+      node.matrix[7] !== 0 ||
+      node.matrix[11] !== 0 ||
+      node.matrix[15] !== 1
+    )
+      throw new Error("GLB matrix must be affine and cannot coexist with TRS");
     return Float32Array.from(node.matrix);
   }
   const translation = finiteTuple(node.translation, 3, [0, 0, 0], `GLB node ${nodeIndex} translation`);
   const scale = finiteTuple(node.scale, 3, [1, 1, 1], `GLB node ${nodeIndex} scale`);
   const rotation = finiteTuple(node.rotation, 4, [0, 0, 0, 1], `GLB node ${nodeIndex} rotation`);
-  const x = rotation[0]!,
-    y = rotation[1]!,
-    z = rotation[2]!,
-    w = rotation[3]!;
-  const xx = x * x,
-    yy = y * y,
-    zz = z * z,
-    xy = x * y,
-    xz = x * z,
-    yz = y * z,
-    wx = w * x,
-    wy = w * y,
-    wz = w * z;
-  const out = identityMatrix();
-  out[0] = (1 - 2 * (yy + zz)) * scale[0]!;
-  out[1] = 2 * (xy + wz) * scale[0]!;
-  out[2] = 2 * (xz - wy) * scale[0]!;
-  out[4] = 2 * (xy - wz) * scale[1]!;
-  out[5] = (1 - 2 * (xx + zz)) * scale[1]!;
-  out[6] = 2 * (yz + wx) * scale[1]!;
-  out[8] = 2 * (xz + wy) * scale[2]!;
-  out[9] = 2 * (yz - wx) * scale[2]!;
-  out[10] = (1 - 2 * (xx + yy)) * scale[2]!;
-  out[12] = translation[0]!;
-  out[13] = translation[1]!;
-  out[14] = translation[2]!;
+  if (Math.abs(Math.hypot(...rotation) - 1) > 1e-4)
+    throw new Error("GLB node rotation must be a unit quaternion");
+  const out = mat4FromTRS(
+    new Float32Array(16),
+    { x: translation[0]!, y: translation[1]!, z: translation[2]! },
+    { x: rotation[0]!, y: rotation[1]!, z: rotation[2]!, w: rotation[3]! },
+    { x: scale[0]!, y: scale[1]!, z: scale[2]! }
+  );
+  if (!out.every(Number.isFinite)) throw new RangeError("GLB local matrix overflow");
   return out;
 }
 function multiplyMatrix(a: Float32Array, b: Float32Array): Float32Array {
@@ -1017,7 +1136,7 @@ function addRange(map: Map<string, GlbByteRange>, range: GlbByteRange): void {
   const value = Object.freeze({
     bufferIndex: range.bufferIndex,
     byteOffset: range.byteOffset,
-    byteLength: range.byteLength,
+    byteLength: range.byteLength
   });
   const key = `${value.bufferIndex}:${value.byteOffset}:${value.byteLength}`;
   map.set(key, value);

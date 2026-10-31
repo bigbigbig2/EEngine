@@ -7,7 +7,7 @@ import {
   buildVirtualGeometrySceneSourceV1,
   type VirtualGeometrySceneInstanceV1,
   type VirtualGeometrySceneSourceOptionsV1,
-  type VirtualGeometrySceneSourceResultV1,
+  type VirtualGeometrySceneSourceResultV1
 } from "../geometry-product/VirtualGeometrySceneSourceV1.js";
 import type { WebCookSceneCatalogSnapshot } from "./WebCookClient.js";
 import type { VirtualGeometryGeometryProfile } from "../../gpu/GpuRenderWorld.js";
@@ -47,7 +47,7 @@ export interface WebCookSceneMappingTiming {
 export type WebCookSceneSourceResult = VirtualGeometrySceneSourceResultV1;
 export type WebCookImageReader = (
   imageIndex: number,
-  signal?: AbortSignal,
+  signal?: AbortSignal
 ) => Promise<{ readonly bytes: ArrayBuffer; readonly mimeType?: string }>;
 
 /**
@@ -61,7 +61,7 @@ export type WebCookImageReader = (
 export function createWebCookSceneSource(
   catalog: WebCookSceneCatalogSnapshot,
   descriptor: GeometryProductDescriptorV1,
-  options: WebCookSceneSourceOptions = {},
+  options: WebCookSceneSourceOptions = {}
 ): WebCookSceneSourceResult {
   const assetCount = descriptor.assetRecords.byteLength / OEGPACK_V4_ASSET_STRIDE;
   if (assetCount === 0) throw new Error("The Web Cook Product asset dictionary must not be empty");
@@ -72,12 +72,12 @@ export function createWebCookSceneSource(
   if (
     catalogIndices.length !== assetCount ||
     catalogIndices.some(
-      (index) => !Number.isSafeInteger(index) || index < 0 || index >= catalog.primitives.length,
+      (index) => !Number.isSafeInteger(index) || index < 0 || index >= catalog.primitives.length
     )
   ) {
     throw new Error("The Web Cook Product sceneAssetIndices do not identify catalog primitives");
   }
-  const instanceByNode = new Map(catalog.instances.map((item) => [item.nodeIndex, item]));
+  const instanceByNode = instancesByNode(catalog);
   const materials: StandardMaterial[] = [];
   const materialForIndex = new Map<number, StandardMaterial>();
   const materialFor = (index: number, value: Readonly<Record<string, unknown>>): number => {
@@ -115,18 +115,19 @@ export function createWebCookSceneSource(
       hasUv1: primitive.attributeSemantics.includes("TEXCOORD_1"),
       hasUv2: false,
       hasNormal: true,
-      hasTangent: primitive.attributeSemantics.includes("TANGENT"),
+      hasTangent: primitive.attributeSemantics.includes("TANGENT")
     });
     for (const nodeIndex of primitive.instanceNodeIndices) {
-      const instance = instanceByNode.get(nodeIndex);
-      if (!instance)
+      const nodeInstances = instanceByNode.get(nodeIndex);
+      if (!nodeInstances?.length)
         throw new Error(`Web Cook Product instance node ${nodeIndex} is missing from the GLB catalog`);
-      instances.push({
-        assetIndex,
-        materialIndex,
-        flags: instance.flags,
-        transform: Float32Array.from(instance.worldMatrix)
-      });
+      for (const instance of nodeInstances)
+        instances.push({
+          assetIndex,
+          materialIndex,
+          flags: instance.flags,
+          transform: Float32Array.from(instance.worldMatrix)
+        });
     }
   }
   for (let index = 0; index < materials.length; index++)
@@ -144,7 +145,7 @@ export async function createWebCookSceneSourceAsync(
   descriptor: GeometryProductDescriptorV1,
   readImage: WebCookImageReader,
   signal?: AbortSignal,
-  options: WebCookSceneSourceOptions = {},
+  options: WebCookSceneSourceOptions = {}
 ): Promise<WebCookSceneSourceResult> {
   const assetCount = descriptor.assetRecords.byteLength / OEGPACK_V4_ASSET_STRIDE;
   if (assetCount === 0) throw new Error("The Web Cook Product asset dictionary must not be empty");
@@ -157,14 +158,14 @@ export async function createWebCookSceneSourceAsync(
     const { profiles, instances } = buildProfilesAndInstances(
       catalog,
       catalogIndices,
-      catalogIndices.map(() => 0),
+      catalogIndices.map(() => 0)
     );
     const result = buildVirtualGeometrySceneSourceV1(descriptor, profiles, instances, [material], options);
     options.onMappingTiming?.({
       textureCacheHits: 0,
       textureCacheMisses: 0,
       imageReadMs: 0,
-      imageDecodeMs: 0,
+      imageDecodeMs: 0
     });
     return result;
   }
@@ -185,7 +186,7 @@ export async function createWebCookSceneSourceAsync(
       info.sampler.minFilter ?? null,
       info.sampler.wrapS ?? null,
       info.sampler.wrapT ?? null,
-      usage,
+      usage
     ]);
     let pending = textureBySource.get(key);
     if (!pending) {
@@ -199,7 +200,7 @@ export async function createWebCookSceneSourceAsync(
             : new DOMException("The operation was aborted", "AbortError");
         const image = TextureImage.fromEncodedImage(
           payload.bytes,
-          payload.mimeType ?? imageInfo.mimeType ?? "application/octet-stream",
+          payload.mimeType ?? imageInfo.mimeType ?? "application/octet-stream"
         );
         const texture = Texture.from(image);
         texture.magFilter = filterValue(info.sampler.magFilter, false);
@@ -242,7 +243,7 @@ export async function createWebCookSceneSourceAsync(
         const slot = orm as Readonly<Record<string, unknown>>;
         material.texture_orm = await textureFor(
           requireTextureIndex(slot, "metallicRoughnessTexture"),
-          "linear",
+          "linear"
         );
         applyUv(material, "orm", slot);
       }
@@ -251,7 +252,7 @@ export async function createWebCookSceneSourceAsync(
         const slot = occlusion as Readonly<Record<string, unknown>>;
         material.texture_occlusion = await textureFor(
           requireTextureIndex(slot, "occlusionTexture"),
-          "linear",
+          "linear"
         );
         applyUv(material, "occlusion", slot);
         material.ambient_factors.a = finiteScalar(slot.occlusionStrength, 1);
@@ -288,7 +289,7 @@ export async function createWebCookSceneSourceAsync(
 function sceneAssetIndices(
   catalog: WebCookSceneCatalogSnapshot,
   assetCount: number,
-  requested?: readonly number[],
+  requested?: readonly number[]
 ): number[] {
   const values =
     requested === undefined ? Array.from({ length: assetCount }, (_, index) => index) : [...requested];
@@ -323,9 +324,9 @@ function createMaterial(value: Readonly<Record<string, unknown>>): StandardMater
 function buildProfilesAndInstances(
   catalog: WebCookSceneCatalogSnapshot,
   catalogIndices: readonly number[],
-  materialIndices: readonly number[],
+  materialIndices: readonly number[]
 ): { profiles: VirtualGeometryGeometryProfile[]; instances: VirtualGeometrySceneInstanceV1[] } {
-  const instanceByNode = new Map(catalog.instances.map((item) => [item.nodeIndex, item]));
+  const instanceByNode = instancesByNode(catalog);
   const profiles: VirtualGeometryGeometryProfile[] = [];
   const instances: VirtualGeometrySceneInstanceV1[] = [];
   for (let assetIndex = 0; assetIndex < catalogIndices.length; assetIndex++) {
@@ -336,18 +337,19 @@ function buildProfilesAndInstances(
       hasUv1: primitive.attributeSemantics.includes("TEXCOORD_1"),
       hasUv2: false,
       hasNormal: true,
-      hasTangent: primitive.attributeSemantics.includes("TANGENT"),
+      hasTangent: primitive.attributeSemantics.includes("TANGENT")
     });
     for (const nodeIndex of primitive.instanceNodeIndices) {
-      const instance = instanceByNode.get(nodeIndex);
-      if (!instance)
+      const nodeInstances = instanceByNode.get(nodeIndex);
+      if (!nodeInstances?.length)
         throw new Error(`Web Cook Product instance node ${nodeIndex} is missing from the GLB catalog`);
-      instances.push({
-        assetIndex,
-        materialIndex: materialIndices[assetIndex]!,
-        flags: instance.flags,
-        transform: Float32Array.from(instance.worldMatrix),
-      });
+      for (const instance of nodeInstances)
+        instances.push({
+          assetIndex,
+          materialIndex: materialIndices[assetIndex]!,
+          flags: instance.flags,
+          transform: Float32Array.from(instance.worldMatrix)
+        });
     }
   }
   return { profiles, instances };
@@ -362,7 +364,7 @@ function requireTextureIndex(slot: Readonly<Record<string, unknown>>, role: stri
 function applyUv(
   material: StandardMaterial,
   role: "base_color" | "normal" | "orm" | "occlusion" | "emissive",
-  slot: Readonly<Record<string, unknown>>,
+  slot: Readonly<Record<string, unknown>>
 ): void {
   const texCoord = Number.isSafeInteger(slot.texCoord) ? (slot.texCoord as number) : 0;
   const offset = finiteTuple(slot.offset, 2, [0, 0]);
@@ -390,4 +392,16 @@ function finiteTuple(value: unknown, length: number, fallback: readonly number[]
     value.every((item) => typeof item === "number" && Number.isFinite(item))
     ? value
     : fallback;
+}
+
+function instancesByNode(
+  catalog: WebCookSceneCatalogSnapshot
+): Map<number, WebCookSceneCatalogSnapshot["instances"][number][]> {
+  const result = new Map<number, WebCookSceneCatalogSnapshot["instances"][number][]>();
+  for (const instance of catalog.instances) {
+    const list = result.get(instance.nodeIndex) ?? [];
+    list.push(instance);
+    result.set(instance.nodeIndex, list);
+  }
+  return result;
 }

@@ -995,6 +995,7 @@ export class Scene {
   /** World environment authority; local lights do not own the physical sun. */
   physical_environment = new PhysicalEnvironmentInput();
   private readonly changeSet = new SceneChangeSet();
+  private modelInstanceCount = 0;
 
   constructor() {
     this.root.onTransformChanged.add(this.onAttachedTransformChanged, this);
@@ -1018,6 +1019,9 @@ export class Scene {
 
   get instanceCount(): number {
     return this.instances.instances.length;
+  }
+  get hasModelInstances(): boolean {
+    return this.modelInstanceCount > 0;
   }
 
   get nodeCount(): number {
@@ -1060,6 +1064,8 @@ export class Scene {
     let instanceStructureChanged = false;
     root.traverse((node) => {
       if (this.isRegistered(node)) return;
+      if ((node as Node3D & { isModelInstance?: boolean }).isModelInstance === true)
+        this.modelInstanceCount++;
       if ((node as Light).isLight === true) {
         const light = node as Light;
         this.lights.add(light);
@@ -1087,6 +1093,11 @@ export class Scene {
   private unregisterSubtree(root: Node3D): void {
     let instanceStructureChanged = false;
     root.traverse((node) => {
+      if (
+        this.isRegistered(node) &&
+        (node as Node3D & { isModelInstance?: boolean }).isModelInstance === true
+      )
+        this.modelInstanceCount--;
       this.pendingTransforms.delete(node);
       this.pendingRoots.delete(node);
       node.onTransformChanged.remove(this.onAttachedTransformChanged, this);
@@ -1134,7 +1145,7 @@ export class Scene {
   }
 
   private onAttachedTransformChanged(node: Node3D): void {
-    for (let ancestor: Node3D | null = node; ancestor !== null; ancestor = ancestor.parent) {
+    for (let ancestor: Node3D | null = node; ancestor !== null; ancestor = ancestor._hierarchyParent) {
       if (this.pendingRoots.has(ancestor)) {
         return;
       }

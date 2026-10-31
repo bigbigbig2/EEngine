@@ -8,6 +8,18 @@ import { ChangeSignal } from "../core/Signal.js";
 let nextNodeId = 0;
 const worldScratch = mat4Identity();
 
+/** @internal The spatial edge used by an authored model part, not a proxy Node. */
+export interface ModelNodeParent {
+  readonly isModelNodeHandle: true;
+  readonly owner: Node3D;
+  readonly worldMatrix: ReadonlyNumericView;
+  readonly worldRevision: number;
+  readonly children: readonly Node3D[];
+  assertAlive(): void;
+  remove(...children: Node3D[]): boolean;
+}
+export type NodeParent = Node3D | ModelNodeParent;
+
 /** @internal Completed move; consumers capture the old world before relocation. */
 export interface NodeReparentEvent {
   readonly node: Node3D;
@@ -24,6 +36,8 @@ export class Node3D {
   readonly #world = mat4Identity();
   readonly #worldView = new ReadonlyNumericView(this.#world);
   #parent: Node3D | null = null;
+  #modelParent: ModelNodeParent | undefined;
+  #partChildren: Map<ModelNodeParent, { children: Node3D[]; view: readonly Node3D[] | null }> | undefined;
   #children: Node3D[] = [];
   #childrenView: readonly Node3D[] | null = null;
   #localDirty = false;
@@ -62,8 +76,19 @@ export class Node3D {
   get scale(): TransformVector3 {
     return this.#local.scale;
   }
-  get parent(): Node3D | null {
+  get parent(): NodeParent | null {
+    return this.#modelParent ?? this.#parent;
+  }
+
+  /** @internal Registry ancestry follows the owning model, not a fabricated node tree. */
+  get _hierarchyParent(): Node3D | null {
     return this.#parent;
+  }
+
+  /** @internal */
+  get _worldRevision(): number {
+    this.ensureWorldMatrix();
+    return this.#worldRevision;
   }
   get children(): readonly Node3D[] {
     return (this.#childrenView ??= Object.freeze(this.#children.slice()));
@@ -93,14 +118,17 @@ export class Node3D {
 
   private ensureWorldMatrix(): void {
     this.#parent?.ensureWorldMatrix();
-    const revision = this.#parent === null ? -1 : this.#parent.#worldRevision;
+    const parentWorld =
+      this.#modelParent?.worldMatrix ?? (this.#parent === null ? undefined : this.#parent.#world);
+    const revision =
+      this.#modelParent?.worldRevision ?? (this.#parent === null ? -1 : this.#parent.#worldRevision);
     if (!this.#localDirty && this.#parentRevision === revision) {
       return;
     }
     if (this.#parent === null) {
       worldScratch.set(this.#local.matrix);
     } else {
-      mat4Multiply(worldScratch, this.#parent.#world, this.#local.matrix);
+      mat4Multiply(worldScratch, parentWorld!, this.#local.matrix);
     }
     if (!worldScratch.every(Number.isFinite)) {
       throw new RangeError("World transform exceeds finite float32 range");
@@ -121,7 +149,7 @@ export class Node3D {
     if (!this.#subtreeDirty && !this.#childrenNeedWorldUpdate && revision === this.#worldRevision) {
       return;
     }
-    const children = this.#childrenNeedWorldUpdate ? this.#children : this.#dirtyChildren;
+    const children = this.#childrenNeedWorldUpdate ? this.graphChildren() : this.#dirtyChildren;
     for (const child of children ?? []) {
       child.updateMatrices();
     }
@@ -140,7 +168,7 @@ export class Node3D {
       return;
     }
     const inverse = mat4Identity();
-    if (!mat4Invert(inverse, this.#parent.worldMatrix)) {
+    if (!mat4Invert(inverse, this.parent!.worldMatrix)) {
       throw new RangeError("Parent transform is not invertible");
     }
     this.setLocalMatrix(mat4Multiply(inverse, inverse, matrix));
@@ -216,12 +244,52 @@ export class Node3D {
 
   traverse(callback: (node: Node3D) => void, thisArg?: unknown): void {
     callback.call(thisArg, this);
-    for (const child of this.#children) {
+    for (const child of this.graphChildren()) {
       child.traverse(callback, thisArg);
     }
   }
 
   add(...children: Node3D[]): void {
+    this.attach(children);
+  }
+
+  private *graphChildren(): IterableIterator<Node3D> {
+    yield* this.#children;
+    for (const part of this.#partChildren?.values() ?? []) yield* part.children;
+  }
+
+  /** @internal Model handles delegate edges, not transforms, to the Node owner. */
+  static _addToModelPart(parent: ModelNodeParent, children: readonly Node3D[]): void {
+    parent.assertAlive();
+    parent.owner.attach(children, parent);
+  }
+
+  /** @internal */
+  static _modelPartChildren(parent: ModelNodeParent): readonly Node3D[] {
+    parent.assertAlive();
+    const entry = parent.owner.#partChildren?.get(parent);
+    if (!entry) return Object.freeze([]);
+    return (entry.view ??= Object.freeze(entry.children.slice()));
+  }
+
+  /** @internal */
+  static _removeFromModelPart(parent: ModelNodeParent, children: readonly Node3D[]): boolean {
+    parent.assertAlive();
+    return parent.owner.detach(children, parent);
+  }
+
+  protected beforeModelPoseChange(): void {
+    this.onTransformChanged.send1(this);
+  }
+  protected afterModelPoseChange(): void {
+    for (const part of this.#partChildren?.values() ?? [])
+      for (const child of part.children) {
+        child.#parentRevision = -2;
+        child.markSubtreeDirty();
+      }
+  }
+
+  private attach(children: readonly Node3D[], part?: ModelNodeParent): void {
     const unique = new Set(children);
     for (const child of unique) {
       if (!(child instanceof Node3D)) {
@@ -234,12 +302,25 @@ export class Node3D {
     }
     for (const child of unique) {
       child.#parent = this;
+      child.#modelParent = part;
       child.#parentRevision = -2;
-      this.#children.push(child);
+      this.childList(part).push(child);
       child.markSubtreeDirty();
       this.#childrenView = null;
+      if (part) this.#partChildren!.get(part)!.view = null;
       this._onChildAdded.send2(this, child);
     }
+  }
+
+  private childList(part?: ModelNodeParent): Node3D[] {
+    if (!part) return this.#children;
+    const parts = (this.#partChildren ??= new Map());
+    let entry = parts.get(part);
+    if (!entry) {
+      entry = { children: [], view: null };
+      parts.set(part, entry);
+    }
+    return entry.children;
   }
 
   protected get canHaveParent(): boolean {
@@ -258,16 +339,24 @@ export class Node3D {
   }
 
   remove(...children: Node3D[]): boolean {
+    return this.detach(children);
+  }
+
+  private detach(children: readonly Node3D[], part?: ModelNodeParent): boolean {
     let removed = false;
     for (const child of new Set(children)) {
-      const index = this.#children.indexOf(child);
+      if (child.#parent !== this || child.#modelParent !== part) continue;
+      const list = this.childList(part);
+      const index = list.indexOf(child);
       if (index === -1) {
         continue;
       }
-      this.#children.splice(index, 1);
+      list.splice(index, 1);
+      if (part) this.#partChildren!.get(part)!.view = null;
       this.#dirtyChildren?.delete(child);
       this.#childrenView = null;
       child.#parent = null;
+      child.#modelParent = undefined;
       child.#parentRevision = -2;
       child.markSubtreeDirty();
       this._onChildRemoved.send2(this, child);
@@ -276,11 +365,13 @@ export class Node3D {
     return removed;
   }
 
-  reparent(parent: Node3D | null, options: { preserveWorldTransform?: boolean } = {}): void {
-    if (this.#parent === parent) {
+  reparent(parent: NodeParent | null, options: { preserveWorldTransform?: boolean } = {}): void {
+    if (this.parent === parent) {
       return;
     }
-    parent?.validateParent(this);
+    const owner = parent === null ? null : parent instanceof Node3D ? parent : parent.owner;
+    if (parent !== null && !(parent instanceof Node3D)) parent.assertAlive();
+    owner?.validateParent(this);
     let local: Float32Array | undefined;
     if (options.preserveWorldTransform) {
       local = Float32Array.from(this.worldMatrix);
@@ -297,11 +388,13 @@ export class Node3D {
       if (local) {
         this.setLocalMatrix(local);
       }
-      parent?.add(this);
+      if (parent instanceof Node3D) parent.add(this);
+      else if (parent) Node3D._addToModelPart(parent, [this]);
       return;
     }
     if (parent === null) {
-      oldParent.remove(this);
+      if (this.#modelParent) Node3D._removeFromModelPart(this.#modelParent, [this]);
+      else oldParent.remove(this);
       if (local) {
         this.setLocalMatrix(local);
       }
@@ -313,16 +406,20 @@ export class Node3D {
     if (local) {
       this.setLocalMatrix(local);
     }
-    oldParent.#children.splice(oldParent.#children.indexOf(this), 1);
+    const oldChildren = oldParent.childList(this.#modelParent);
+    oldChildren.splice(oldChildren.indexOf(this), 1);
+    if (this.#modelParent) oldParent.#partChildren!.get(this.#modelParent)!.view = null;
     oldParent.#dirtyChildren?.delete(this);
     oldParent.#childrenView = null;
-    this.#parent = parent;
-    parent.#children.push(this);
-    parent.#childrenView = null;
+    this.#parent = owner;
+    this.#modelParent = parent instanceof Node3D ? undefined : parent;
+    owner!.childList(this.#modelParent).push(this);
+    if (this.#modelParent) owner!.#partChildren!.get(this.#modelParent)!.view = null;
+    owner!.#childrenView = null;
     this.#parentRevision = -2;
     this.markSubtreeDirty();
-    this._onReparented.send1({ node: this, oldParent, newParent: parent, previousGlobals });
-    parent._onChildAdded.send2(parent, this);
+    this._onReparented.send1({ node: this, oldParent, newParent: owner!, previousGlobals });
+    owner!._onChildAdded.send2(owner!, this);
   }
 }
 

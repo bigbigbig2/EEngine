@@ -176,7 +176,7 @@ async function cookWithWebRuntime(glb, module, recipe = {}) {
       new Response(glb.slice().buffer, { status: 200, headers: { "content-encoding": "identity" } }),
   });
   try {
-    const catalog = buildGlbSceneCatalog(source);
+    const catalog = await buildGlbSceneCatalog(source);
     const domains = [];
     for (const unit of catalog.primitives) {
       domains.push(

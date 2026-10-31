@@ -10,6 +10,8 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({name:"model-content-browser",file:"engine/tests/oracle/model-content-browser.mjs",url:"/engine/tests/oracle/model-content-browser.mjs",entry:"runModelContentBrowser",timeoutMs:60000,
+    allowPrefixes:["engine/tests/helpers/","engine/src/assets/web-cook/wasm/vendor/"],description:"Actual browser Worker/WASM and OPFS content leases, independent page transfer, image reread, compact model and final cancellation."}),
   Object.freeze({ name: "ao-lighting-consumers", file: "engine/tests/oracle/ao-lighting-consumers-gpu.mjs", url: "/engine/tests/oracle/ao-lighting-consumers-gpu.mjs", entry: "runAoLightingConsumersGpu", description: "Pinned XeGTAO bent micro visibility/min composition and SCGI transport appearance boundary vs independent f64." }),
   Object.freeze({ name: "devtools-ui", file: "engine/tests/oracle/devtools-ui-gpu.mjs", url: "/engine/tests/oracle/devtools-ui-gpu.mjs", entry: "runDevToolsUiGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 120000, description: "Independent DOM/Canvas UI against real Renderer, bounded queries, typed control submit/abort, Capture, debug views and recovery." }),
   Object.freeze({

@@ -171,8 +171,6 @@ export { Texture } from "./texture/Texture.js";
 export { DataType, TextureImage } from "./texture/Texture.js";
 export type { DataTypeName } from "./texture/Texture.js";
 export { TextureFlags } from "./texture/TextureFlags.js";
-export { Skin } from "./animation/Skin.js";
-export { SkinnedMesh } from "./scene/SkinnedMesh.js";
 export { SpotLight } from "./light/SpotLight.js";
 export { StandardMaterial } from "./material/StandardMaterial.js";
 export { AppearanceMaterialDefinition } from "./material/AppearanceMaterialDefinition.js";

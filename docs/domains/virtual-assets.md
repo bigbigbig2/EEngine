@@ -10,6 +10,11 @@ verifies:
     - engine/src/geometry/Geometry.ts
     - engine/src/geometry/GeometryBuilder.ts
     - engine/src/assets/SourceGeometry.ts
+    - engine/src/assets/ModelAsset.ts
+    - engine/src/assets/ModelDefinition.ts
+    - engine/src/scene/ModelInstance.ts
+    - engine/src/loaders/loadModel.ts
+    - engine/src/assets/geometry-product/ReusableGeometryProducts.ts
     - engine/src/assets/geometry-product/SceneGeometryCanonicalizerV1.ts
     - engine/src/gpu/GeometryProductAdmission.ts
     - engine/src/gpu/GeometryProductMultiRuntime.ts
@@ -45,6 +50,8 @@ verifies:
 # Virtual Assets
 
 ## 当前 owner 与生产连接
+
+2026-10-31 U2 已增加 device-independent ModelAsset、紧凑 ModelInstance 和 NodeId 动画定义/实例状态；GLB 选择一个 scene，实例扩展不生成代理 Node。ReusableGeometryProducts 将一次性 Worker 输出转入有界 artifact store，供多个独立 content lease 重读；cook 完成可退休 Worker，图片和模型定义不随 task 消失。它们是 CPU/source 基础，尚未进入 Renderer 统一实例发布，不从 root package 提前导出 loadModel；现有 Renderer/普通 canonicalizer 遇到 ModelInstance 明确拒绝，不静默漏画或借旧 Mesh 上传实现兼容。实际验证及成本只读[用户世界执行第12节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#12-u2-实施复核与验证2026-10-31)。
 
 2026-10-31 U1 已将普通对象接入 owned immutable `Geometry`：Box、普通 glTF/USD 和 procedural 输入直接生成 SourceGeometry，Scene canonicalizer 不再读回旧 meshlet packing。Node/Camera 的受控变换及只读 world matrix、Scene container/root 已实际切换；Product/native/WASM、驻留、VG/VT 与 GPU 算法不变。已无 consumer 的旧 authoring packer 和 SourceGeometryAdapter 随之删除。仍在生产使用的 GpuSceneAdapter/package binding 和 ordinary Scene 显式 resync 保留，统一内容/source 发布属于后续 U3；验证范围只读[用户世界执行计划第11节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#11-u1-实施复核与验证2026-10-31)。
 

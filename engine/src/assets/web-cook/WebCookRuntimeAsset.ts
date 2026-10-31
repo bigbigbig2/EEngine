@@ -1,17 +1,18 @@
 import type {
   GeometryProductProviderV1,
-  GeometryProductRevisionSourceV1,
+  GeometryProductRevisionSourceV1
 } from "../geometry-product/GeometryProductV1.js";
 import {
   WebCookClient,
   type WebCookClientEvidence,
   type WebCookClientOptions,
-  type WebCookSceneCatalogSnapshot,
+  type WebCookSceneCatalogSnapshot
 } from "./WebCookClient.js";
 import {
   openGlbRangeSource,
-  type GlbRangeReadableSource,
+  type GlbRangeReadableSource
 } from "../../loaders/gltf/streaming/GlbRangeSource.js";
+import { SharedRead } from "../SharedRead.js";
 
 /**
  * Runtime-side handle for a Web GLB CookSession.
@@ -26,6 +27,13 @@ export class WebCookRuntimeAsset implements GeometryProductProviderV1 {
   readonly #sourceOptions: WebCookClientOptions["source"];
   #ownedObjectUrl: string | undefined;
   #imageSource: GlbRangeReadableSource | undefined;
+  #imageSourcePending: Promise<GlbRangeReadableSource> | undefined;
+  readonly #lifetime = new AbortController();
+  readonly #imageReads = new Map<
+    number,
+    SharedRead<{ readonly bytes: ArrayBuffer; readonly mimeType?: string }>
+  >();
+  readonly #imageHashes = new Map<number, Uint8Array>();
   #imageBlocksPending: Promise<ReadonlyMap<string, Uint8Array> | undefined> | undefined;
   /** Set by `cancel`/`dispose`; the only thing that invalidates image reads. */
   #released = false;
@@ -34,7 +42,7 @@ export class WebCookRuntimeAsset implements GeometryProductProviderV1 {
     url: string,
     client: WebCookClient,
     sourceOptions: WebCookClientOptions["source"],
-    ownedObjectUrl?: string,
+    ownedObjectUrl?: string
   ) {
     this.#url = url;
     this.#client = client;
@@ -94,7 +102,40 @@ export class WebCookRuntimeAsset implements GeometryProductProviderV1 {
    */
   async readImageSource(
     imageIndex: number,
-    signal?: AbortSignal,
+    signal?: AbortSignal
+  ): Promise<{ readonly bytes: ArrayBuffer; readonly mimeType?: string }> {
+    if (signal?.aborted) throw signal.reason;
+    let task = this.#imageReads.get(imageIndex);
+    if (!task || task.cancelled) {
+      if (this.#imageReads.size >= 8 && !this.#imageReads.has(imageIndex))
+        throw new RangeError("Authored image read queue capacity exceeded");
+      task = new SharedRead(
+        async (taskSignal) => {
+          const value = await this.#readImage(
+            imageIndex,
+            AbortSignal.any([taskSignal, this.#lifetime.signal])
+          );
+          const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", value.bytes));
+          const previous = this.#imageHashes.get(imageIndex);
+          if (previous && !hash.every((byte, i) => byte === previous[i]))
+            throw new Error("Authored image source changed within a fixed model version");
+          this.#imageHashes.set(imageIndex, hash);
+          return value;
+        },
+        () => {
+          if (this.#imageReads.get(imageIndex) === task) this.#imageReads.delete(imageIndex);
+        }
+      );
+      this.#imageReads.set(imageIndex, task);
+    }
+    const value = await task.read(signal);
+    if (this.#released) throw new Error("Web Cook image source has been released");
+    return Object.freeze({ ...value, bytes: value.bytes.slice(0) });
+  }
+
+  async #readImage(
+    imageIndex: number,
+    signal?: AbortSignal
   ): Promise<{ readonly bytes: ArrayBuffer; readonly mimeType?: string }> {
     if (this.#released) throw new Error("Web Cook image source has been released");
     const image = this.#client.catalog?.images.find((value) => value.imageIndex === imageIndex);
@@ -107,15 +148,10 @@ export class WebCookRuntimeAsset implements GeometryProductProviderV1 {
       if (cached !== undefined)
         return Object.freeze({
           bytes: toArrayBuffer(cached),
-          ...(image.mimeType === undefined ? {} : { mimeType: image.mimeType }),
+          ...(image.mimeType === undefined ? {} : { mimeType: image.mimeType })
         });
-      this.#imageSource ??= await openGlbRangeSource(this.#url, this.#sourceOptions);
-      const bytes = await this.#imageSource.readBufferRange(
-        view.bufferIndex,
-        view.byteOffset,
-        view.byteLength,
-        signal,
-      );
+      const source = await this.readSourceMetadata();
+      const bytes = await source.readBufferRange(view.bufferIndex, view.byteOffset, view.byteLength, signal);
       return Object.freeze({ bytes, ...(image.mimeType === undefined ? {} : { mimeType: image.mimeType }) });
     }
     if (!image.uri) throw new Error(`Web Cook image ${imageIndex} has no readable URI`);
@@ -127,15 +163,17 @@ export class WebCookRuntimeAsset implements GeometryProductProviderV1 {
     const response = await fetchImpl(image.uri, { ...(this.#sourceOptions?.init ?? {}), signal });
     if (!response.ok)
       throw new Error(`Web Cook image ${imageIndex} fetch failed with HTTP ${response.status}`);
-    const bytes = await response.arrayBuffer();
     const maxBytes = this.#sourceOptions?.wholeSourceFallbackBytes ?? 64 * 1024 * 1024;
-    if (bytes.byteLength > maxBytes)
-      throw new Error(`Web Cook image ${imageIndex} exceeds wholeSourceFallbackBytes=${maxBytes}`);
+    const bytes = await readBoundedImageBody(response, maxBytes, signal);
     return Object.freeze({ bytes, ...(image.mimeType === undefined ? {} : { mimeType: image.mimeType }) });
   }
 
   #imageBlocks(signal?: AbortSignal): Promise<ReadonlyMap<string, Uint8Array> | undefined> {
-    this.#imageBlocksPending ??= this.#prefetchImageBlocks(signal);
+    void signal;
+    this.#imageBlocksPending ??= this.#prefetchImageBlocks(this.#lifetime.signal).catch((error) => {
+      this.#imageBlocksPending = undefined;
+      throw error;
+    });
     return this.#imageBlocksPending;
   }
 
@@ -161,21 +199,48 @@ export class WebCookRuntimeAsset implements GeometryProductProviderV1 {
       if (span.byteOffset - previousEnd > maxGapBytes) return undefined;
       previousEnd = Math.max(previousEnd, span.byteOffset + span.byteLength);
     }
-    try {
-      this.#imageSource ??= await openGlbRangeSource(this.#url, options);
-      const bytes = new Uint8Array(
-        await this.#imageSource.readBufferRange(bufferIndex, start, end - start, signal),
-      );
+    {
+      const source = await this.readSourceMetadata();
+      const bytes = new Uint8Array(await source.readBufferRange(bufferIndex, start, end - start, signal));
       const blocks = new Map<string, Uint8Array>();
       for (const span of spans) {
         const key = `${span.bufferIndex}:${span.byteOffset}:${span.byteLength}`;
         blocks.set(key, bytes.subarray(span.byteOffset - start, span.byteOffset - start + span.byteLength));
       }
       return blocks;
-    } catch {
-      // A failed prefetch must not fail the load; the per-image path still works.
-      return undefined;
     }
+  }
+
+  /** @internal Borrowed only while this content source remains alive. */
+  readSourceMetadata(): Promise<GlbRangeReadableSource> {
+    if (this.#released) return Promise.reject(new Error("Web Cook source has been released"));
+    this.#imageSourcePending ??= openGlbRangeSource(this.#url, {
+      ...this.#sourceOptions,
+      init: { ...this.#sourceOptions?.init, signal: this.#lifetime.signal }
+    })
+      .then((source) => {
+        if (
+          this.#released ||
+          (source.sourceIdentity.kind === "strong-http-validator" &&
+            this.catalog &&
+            !source.sourceIdentity.hash.every((byte, i) => byte === this.catalog!.sourceIdentityHash[i]))
+        ) {
+          source.release();
+          throw new Error("Web Cook source validator changed or content was released");
+        }
+        this.#imageSource = source;
+        return source;
+      })
+      .catch((error) => {
+        this.#imageSourcePending = undefined;
+        throw error;
+      });
+    return this.#imageSourcePending;
+  }
+
+  /** @internal Artifacts have moved to their content owner; retire only the task. */
+  finishCookSession(): Promise<Readonly<Record<string, number>>> {
+    return this.#client.disposeAsync();
   }
 
   revisions(signal?: AbortSignal): AsyncIterable<GeometryProductRevisionSourceV1> {
@@ -230,13 +295,61 @@ export class WebCookRuntimeAsset implements GeometryProductProviderV1 {
     }
   }
   #releaseImageSource(): void {
+    this.#lifetime.abort(new Error("Web Cook content source released"));
     this.#imageSource?.release();
     this.#imageSource = undefined;
     this.#imageBlocksPending = undefined;
+    this.#imageSourcePending = undefined;
+    this.#imageReads.clear();
+    this.#imageHashes.clear();
   }
 }
 
 /** Copies a view out of a prefetched block so callers own an independent buffer. */
 function toArrayBuffer(view: Uint8Array): ArrayBuffer {
   return view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength) as ArrayBuffer;
+}
+
+async function readBoundedImageBody(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
+  const advertised = Number(response.headers.get("content-length"));
+  if (advertised > maxBytes) {
+    await response.body?.cancel();
+    throw new RangeError("Authored image exceeds the source byte budget");
+  }
+  if (!response.body) return new ArrayBuffer(0);
+  const reader = response.body.getReader(),
+    chunks: Uint8Array[] = [];
+  let total = 0;
+  const abort = () => {
+    void reader.cancel(signal?.reason).catch(() => {});
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    while (true) {
+      if (signal?.aborted) throw signal.reason;
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw new RangeError("Authored image exceeds the source byte budget");
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel(error);
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    reader.releaseLock();
+  }
+  if (signal?.aborted) throw signal.reason;
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes.buffer;
 }

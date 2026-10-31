@@ -5,7 +5,7 @@ import {
   type WebCookBudgets,
   type WebCookCommand,
   type WebCookEvent,
-  type WebCookRuntimeProfile,
+  type WebCookRuntimeProfile
 } from "./protocol/CookSessionProtocol.js";
 import type { GlbRangeSourceOptions } from "../../loaders/gltf/streaming/GlbRangeSource.js";
 
@@ -54,6 +54,7 @@ export class WebCookWorkerHost {
   #sessionId = "";
   #generation = 0;
   #commandTail: Promise<void> = Promise.resolve();
+  #cookTask: Promise<void> = Promise.resolve();
   /** Pending catalog-priority deadline; defined only while the window is open. */
   #catalogDeadline: ReturnType<typeof setTimeout> | undefined;
 
@@ -77,6 +78,7 @@ export class WebCookWorkerHost {
     // output credit, otherwise RequestPages/emitPage would deadlock behind its
     // own ReturnOutputCredits.
     const type = (value as { readonly type?: unknown } | null | undefined)?.type;
+    if (type === "DisposeSession" && this.#coordinator) return this.#accept(value, this.#commandTail);
     if ((type === "GrantOutputCredits" || type === "ReturnOutputCredits") && this.#coordinator)
       return this.#accept(value);
     const operation = this.#commandTail.then(() => this.#accept(value));
@@ -84,10 +86,11 @@ export class WebCookWorkerHost {
     return operation;
   }
 
-  async #accept(value: unknown): Promise<void> {
+  async #accept(value: unknown, drainCommands?: Promise<void>): Promise<void> {
     if (this.#closed) return;
+    let command: WebCookCommand | undefined;
     try {
-      const command = assertCommand(value);
+      command = assertCommand(value);
       if (command.type === "CreateSession") {
         this.#create(command);
         return;
@@ -102,7 +105,8 @@ export class WebCookWorkerHost {
         const url = command.source.url;
         if (typeof url !== "string" || url.length === 0)
           throw new Error("OpenSource requires a URL source descriptor");
-        await this.#coordinator.open(url);
+        await this.#coordinator.open(url, command.source);
+        if (this.#closed) return;
         // Flush catalog metadata before starting any BIN/WASM work, then wait
         // for the main thread to rank it and commit. The commit is what proves
         // the priorities crossed the Worker boundary; the deadline only covers
@@ -119,6 +123,8 @@ export class WebCookWorkerHost {
         this.#coordinator.cancel(new Error(`Web Cook cancelled: ${command.scope}`));
       } else if (command.type === "DisposeSession") {
         this.close();
+        await drainCommands;
+        await this.#cookTask;
         const timings = (await this.#options.disposeArtifacts?.()) ?? {};
         this.#options.port.postMessage({
           protocolVersion: WEB_COOK_PROTOCOL_VERSION,
@@ -128,7 +134,7 @@ export class WebCookWorkerHost {
           stage: "session-disposed",
           units: 0,
           bytes: 0,
-          timings,
+          timings
         });
         return;
       } else if (command.type === "RequestPages") {
@@ -136,20 +142,25 @@ export class WebCookWorkerHost {
           command.productId,
           command.revision,
           command.pageIds,
-          command.priority,
+          command.priority
         );
       } else if (command.type === "SetSourcePriority") {
         this.#coordinator.setSourcePriority(command.assetKey, command.score, command.cameraHintRevision);
       }
       this.#flushEvents();
     } catch (error) {
-      this.#emit({
+      // Commands interrupted by explicit disposal are expected cancellation;
+      // only failure of the disposal itself rejects its cleanup acknowledgement.
+      if (this.#closed && command?.type !== "DisposeSession") return;
+      const failure: WebCookEvent = {
         protocolVersion: WEB_COOK_PROTOCOL_VERSION,
         sessionId: this.#sessionId,
         sessionGeneration: this.#generation,
         type: "FatalSessionFailure",
-        code: error instanceof Error ? error.message : String(error),
-      });
+        code: error instanceof Error ? error.message : String(error)
+      };
+      if (this.#closed) this.#options.port.postMessage(failure);
+      else this.#emit(failure);
       this.#coordinator?.dispose();
       this.#coordinator = undefined;
     }
@@ -170,7 +181,7 @@ export class WebCookWorkerHost {
         : { bootstrapMaxSourceBytes: bootstrap.maxSourceBytes }),
       source: this.#options.source,
       cooker: this.#options.cooker,
-      onEvent: () => this.#flushEvents(),
+      onEvent: () => this.#flushEvents()
     });
   }
 
@@ -188,7 +199,7 @@ export class WebCookWorkerHost {
         this.#catalogDeadline = undefined;
         this.#startCooking();
       },
-      Math.max(0, windowMs),
+      Math.max(0, windowMs)
     );
   }
 
@@ -208,7 +219,7 @@ export class WebCookWorkerHost {
   #startCooking(): void {
     if (this.#running || !this.#coordinator) return;
     this.#running = true;
-    void this.#coordinator
+    this.#cookTask = this.#coordinator
       .cookBootstrap()
       .then(() => this.#flushEvents())
       .catch((error) => {
@@ -218,7 +229,7 @@ export class WebCookWorkerHost {
           sessionId: this.#sessionId,
           sessionGeneration: this.#generation,
           type: "FatalSessionFailure",
-          code: error instanceof Error ? error.message : String(error),
+          code: error instanceof Error ? error.message : String(error)
         });
       });
   }
@@ -234,7 +245,7 @@ export class WebCookWorkerHost {
         const sceneAssetIndices = event.sceneAssetIndices?.slice();
         this.#emit(
           { ...event, descriptor, ...(sceneAssetIndices === undefined ? {} : { sceneAssetIndices }) },
-          [descriptor, ...(sceneAssetIndices === undefined ? [] : [sceneAssetIndices.buffer])],
+          [descriptor, ...(sceneAssetIndices === undefined ? [] : [sceneAssetIndices.buffer])]
         );
         continue;
       }
@@ -275,7 +286,7 @@ function assertCommand(value: unknown): WebCookCommand {
       "GrantOutputCredits",
       "ReturnOutputCredits",
       "CancelScope",
-      "DisposeSession",
+      "DisposeSession"
     ].includes(String(command.type))
   )
     throw new Error(`Web Cook Worker received unknown command '${String(command.type)}'`);

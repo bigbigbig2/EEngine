@@ -10,6 +10,9 @@ verifies:
     - engine/src/loaders
     - engine/src/assets/geometry-product
     - engine/src/assets/SourceGeometry.ts
+    - engine/src/assets/ModelAsset.ts
+    - engine/src/assets/ModelDefinition.ts
+    - engine/src/scene/ModelInstance.ts
     - engine/src/assets/web-cook
     - engine/src/gpu/GpuScene.ts
     - engine/src/gpu/GpuRenderWorld.ts
@@ -26,9 +29,9 @@ verifies:
 
 日期：2026-10-31。源码基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`。
 
-本文吸收用户提供的《EEngine 用户世界模型与运行时边界设计母稿》，将讨论倾向收敛为可施工的目标。**这是目标设计，不是当前完整 API 文档；U1 已实施，其余目标不能据本文视为已接通。**施工顺序、实际结果和未完成项只维护在[配套执行计划](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md)。不另建母稿副本、Decision Gate 工作流或状态台账。
+本文吸收用户提供的《EEngine 用户世界模型与运行时边界设计母稿》，将讨论倾向收敛为可施工的目标。**这是目标设计，不是当前完整 API 文档；U1 与 U2 的 CPU/内容闭包已实施，其余目标不能据本文视为已接通。**施工顺序、实际结果和未完成项只维护在[配套执行计划](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md)。不另建母稿副本、Decision Gate 工作流或状态台账。
 
-最初交付设计和执行文档，随后仅 U1 获授权实施，不因写出目标接口就自动执行全部源码重构。本文确定用户世界/内容/实例/发布/View 的目标边界，不替换 [Native Shading 母稿](../architecture/native-shading.md)的算法与执行不变量。
+最初交付设计和执行文档，随后 U1、U2 分别获授权实施，不因写出目标接口就自动执行全部源码重构。本文确定用户世界/内容/实例/发布/View 的目标边界，不替换 [Native Shading 母稿](../architecture/native-shading.md)的算法与执行不变量。
 
 核心定位：**可嵌入的 GPU-driven 渲染基础设施；Scene Graph 是方便的前端，批量数据和外部 ECS 是并列前端。**
 
@@ -80,7 +83,7 @@ verifies:
 | [GeometryAppearanceProfile](../../engine/src/assets/GeometryAppearanceProfile.ts) | normal UV、UV scale metric 确实影响 cook，不能承诺任意换材质零 cook |
 | [load_gltf](../../engine/src/loaders/load_gltf.ts)、[WebCookRuntimeAsset](../../engine/src/assets/web-cook/WebCookRuntimeAsset.ts) | Product facade 返回 session/provider；不拥有 GPU 正确，但还不是可复用 ModelAsset |
 | [GlbSceneCatalog](../../engine/src/loaders/gltf/streaming/GlbSceneCatalog.ts) | mesh/primitive 共享与放置已有；未展开 EXT_mesh_gpu_instancing，scene roots 选择需明确 |
-| [AnimationChannel](../../engine/src/animation/AnimationChannel.ts)、[Skin](../../engine/src/animation/Skin.ts)、[SceneBundle](../../engine/src/loaders/SceneBundle.ts) | track/joints 绑定具体 Node；静态 Product 入口拒绝 skin/morph |
+| [AnimationChannel](../../engine/src/animation/AnimationChannel.ts)、[ModelDefinition](../../engine/src/assets/ModelDefinition.ts) | 基线 track/joints 绑定具体 Node；U2 已改 NodeId sampler，删除无 consumer 的 Skin/SceneBundle 旧表示；静态 Product 入口仍拒绝 skin/morph |
 | [GpuScene](../../engine/src/gpu/GpuScene.ts) | bulk、patch、提交/中止、代际已有；append 只允许尾集合，release 不自动压缩全局高水位 |
 | [GpuRenderWorld](../../engine/src/gpu/GpuRenderWorld.ts) | 每 Scene 一个 runtime/连续 range；ordinary 结构变化和新材质仍要求 resync |
 | [RendererCore](../../engine/src/render/pipeline/RendererCore.ts)、[source merge](../../engine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts) | MultiProduct 每次接纳重合并 parts，材质索引 catalog-global，不是任意资产集合合同 |

@@ -11,6 +11,12 @@ verifies:
     - engine/src/loaders
     - engine/src/assets/geometry-product
     - engine/src/assets/SourceGeometry.ts
+    - engine/src/assets/ModelAsset.ts
+    - engine/src/assets/ModelDefinition.ts
+    - engine/src/assets/geometry-product/ReusableGeometryProducts.ts
+    - engine/src/scene/ModelInstance.ts
+    - engine/tests/contract/model-content.test.mjs
+    - engine/tests/oracle/model-content-browser.mjs
     - engine/src/assets/web-cook
     - engine/src/gpu
     - engine/src/render
@@ -26,7 +32,7 @@ verifies:
 
 ## 1. 状态与执行纪律
 
-日期：2026-10-31。基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`，设计编写前工作区干净。唯一目标设计：[用户世界与运行时边界](../design/eengine-user-world-runtime-boundaries-2026-10.md)。母稿及计划先完成文档；用户随后明确授权实施 U1、复核并提交。当前实施结果见第11节；U2–U5 没有因本次授权自动启动。
+日期：2026-10-31。基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`，设计编写前工作区干净。唯一目标设计：[用户世界与运行时边界](../design/eengine-user-world-runtime-boundaries-2026-10.md)。母稿及计划先完成文档；用户随后分别授权实施 U1、U2、复核并提交。实际结果分别见第11、12节；U3–U5 没有启动。
 
 这不是按母稿章节拆成几十个任务，也不是先造框架再找消费者。五个工作包按真实依赖组织；U3 工作量最大，U4 次之，不把它们伪装成 API rename。U1/U2 的数据基础可以先完成编译和 CPU 检查，但新加载/批量入口不提前作为正式生产路径发布。U3 形成新闭包后一次切换全部 production consumers，删除旧 owner；U4 再闭合多视图状态；U5 收口用户包与集中验证。
 
@@ -37,7 +43,7 @@ verifies:
 | 单元                            | 实际工作量与主要风险                                                                                               | 依赖               | 当前状态                       |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------ | ------------------------------ |
 | U1 用户世界与逻辑几何基础       | 中到大：Node/Scene/Camera/Controls、几何输入及全部字段消费者；风险在变换通知和坐标数学，不只是改继承               | 本设计             | 已实施；实际验证及边界见第11节 |
-| U2 可复用模型内容与紧凑实例     | 大：导入定义、source lease、Product 重读、ModelInstance/node attachment、动画 definition/state；不扩展 GPU 蒙皮    | U1 的空间/内容合同 | 未开始                         |
+| U2 可复用模型内容与紧凑实例     | 大：导入定义、source lease、Product 重读、ModelInstance/node attachment、动画 definition/state；不扩展 GPU 蒙皮    | U1 的空间/内容合同 | 已实施 CPU/内容闭包；结果见第12节 |
 | U3 统一发布、批量实例与生产切换 | 最大：source delta、任意集合生命周期、GPU active-slot 域、材质/coverage/query/VSM/恢复的原子一致性；集中清旧 owner | U1/U2 输入闭包     | 未开始                         |
 | U4 显式 View 与同帧多视图       | 大：GPUCamera、targets、曝光/FSR/反射、shadow/GI 共享策略、动态资源版本及唯一 submit；不是新增 View facade         | U3 统一世界发布    | 未开始                         |
 | U5 用户入口、示例、包与集中验收 | 中：接口收口/仓内迁移、真实 dist/Worker/WASM、生命周期组合及成本核对；不再扩展功能                                 | U1–U4              | 未开始                         |
@@ -79,7 +85,7 @@ verifies:
 
 ### 主要接点
 
-`loaders/load_gltf.ts`、`loaders/SceneBundle.ts`、`loaders/gltf/{GltfLoader,gltfAnimations,gltfGeometry}.ts`、`loaders/gltf/streaming/GlbSceneCatalog.ts`；`assets/web-cook/{WebCookRuntimeAsset,WebCookClient,WebCookSceneSource}.ts`；`assets/geometry-product/{GeometryProductV1,SceneGeometryCanonicalizerV1,WasmGeometryProductV1}.ts`；`animation/{AnimationClip,AnimationChannel,Skin}.ts`；材质 definition/inputs。
+`loaders/{loadModel,load_gltf}.ts`、`loaders/gltf/{GlbModelDefinition,GltfLoader,gltfAnimations,gltfGeometry}.ts`、`loaders/gltf/streaming/GlbSceneCatalog.ts`；`assets/{ModelAsset,ModelDefinition}.ts`、`scene/ModelInstance.ts`；`assets/web-cook/{WebCookRuntimeAsset,WebCookClient,WebCookSceneSource}.ts`；`assets/geometry-product/{GeometryProductV1,ReusableGeometryProducts,SceneGeometryCanonicalizerV1,WasmGeometryProductV1}.ts`；`animation/{AnimationClip,AnimationChannel}.ts`；材质 definition/inputs。基线 SceneBundle/Skin 已在 U2 删除，不再作为当前源码入口。
 
 ### 验证与闭合
 
@@ -279,3 +285,57 @@ U1 的成本边界：不新增 GPU record、buffer、texture、sample、atomic/b
 ### 边界与后续
 
 本单元使基础世界/相机/几何及全部直接消费者闭合；普通 Scene 结构改变仍沿现有显式 resync 合同，hello-cube 仍显式准备 Product，这两点必须在 U3 切换时消除，不以本次 CPU API 完成替代生产发布重构。U1 结束停在 U2 边界，不继续新增模型/批量 API。
+
+## 12. U2 实施、复核与验证（2026-10-31）
+
+### 基线与真实切换
+
+本单元基于 U1 提交 `a26f28e9`，开始前工作区干净。先核对全部直接 consumer：原 WebCookRuntimeAsset 是 one-shot session/provider，页面重读仍由 Worker 提供；SceneBundle 的 buildSceneBundle 已无调用者；原 AnimationChannel 绑定 live Node 并把 quaternion 按独立 scalar curve 插值。没有以历史文档替代这些源码事实。
+
+- `ModelDefinition` 保存选中 scene 的 parent-first NodeId/default local/default world、primitive→geometry/material slot、Camera/Light 元数据及不可变动画定义；构造拥有输入，typed matrix 通过无 buffer 的只读 view 暴露。实例共享同一 definition，不重复解析/cook 或复制 authored 节点树。
+- `ModelAsset` 是应用 handle，`acquire/release` 显式维护引用；既有 ModelInstance、其他 handle 和内容 reader 独立持引用。`released` 等待最后 owner 的 task/IO/存储清理，不依赖 GC。`ModelAsset.from` 支持已准备的 Product provider/definition/store；现有离线 Product 入口保留，没有为了新 API 再走 SceneBundle。
+- `ModelInstance extends Node3D` 只有根为 Node。按需 `getNode/findNode` handle、sparse manual overrides 与必要 animation pose；重名明确拒绝。`forEachPrimitive` 为 CPU 观察，callback 的 world 是可复用 scratch，不是 GPU 发布。visibility 按祖先继承，material slot override 只指向 definition 中真实已有的关联；不复制 texture/graph。
+- ModelNodeHandle 不是代理 Node。`part.add(camera)` 由原 Node 层级 owner 维护唯一 parent edge，Node.parent 返回真实 part handle；world、preserve-world reparent、环检查、Scene 注册/跨 Scene 转移和 previous 样本跟随同一 edge。model.children 只枚举根下普通 Node，traverse/Scene 则遍历真实外部挂接。销毁前必须 detach model 和所有外部挂接；失效 handle 及先前取得的组件 view 拒绝再编辑。
+- AnimationChannel/Clip 改为不可变 NodeId sampler；AnimationPlayer 的 time/speed/loop/pose 属实例，显式 update，不随 render 推进。固定 defaults→animation→manual-property override 顺序，清除 override 恢复当前动画/default。STEP 键边界、LINEAR shortest-path quaternion、CUBICSPLINE 区间长度/切线/结果归一化均保留；cubic 不做会改变曲线的 hemisphere flip，也不再 simplify/drop 恒定通道。sample candidate 在提交 pose 前校验，原子 setTrs 避免同步多个组件时中间溢出，保留可编辑零缩放。
+- `loadModel` 内部入口只接受当前 GLB 子集，默认 glTF.scene，否则第一个，显式索引可选；不合并所有 scenes。`EXT_mesh_gpu_instancing` 使用既有 range/accessor decoder，校验形状/计数/normalized rotation，完整 defaults 和 nodeWorld×instanceLocal×primitiveLocal；不额外画承载节点，不生成每 placement Node。自定义 instance attributes、unsupported required extension、skin/morph、非法层级/动画明确拒绝。Camera/Light 仅保存定义，不接管应用环境。
+
+### 内容、任务与版本
+
+`ReusableGeometryProducts` 消费一次 producer iterator，将完整身份/descriptor 和独占页面存入现有有界 artifact store。descriptor 先可用，activation 优先，readPage 等待对应 artifact，而非等待全模型完成才看见第一版；每 consumer 获得独立 iterator/revision lease/ArrayBuffer，某个 reader abort/release 不取消其他 reader。prepared/offline provider 可用同一合同，未恢复旧 binary ABI。
+
+Producer settlement 后显式完成 worker artifact cleanup/ack 并终止 Worker；模型定义、已存 Product 与 authored image source 不随 session 退休。最后 content 引用才取消共享 pending task，并在全部 IO/任务结束后清理 store。Worker Dispose 可打断信用等待，等待原 command/cook closure 后再清理文件，避免后台 write-after-dispose。cleanup failure 通过 released/settled 报告，不用 no-op release 掩盖生命周期。
+
+图片 SharedRead 的每 waiter 取消独立，返回独占字节，失败后重试；image source 由独立 lifetime 管理。embedded source 校验固定 strong validator，外部图片以首次 SHA256 固定该内容版本，改变后拒绝返回新字节。无 strong validator 的 URL 在有界预算内固定为 Blob，否则拒绝；URL 字符串不是内容身份。Worker 开 cook 前再核对 expected validator；request init 的可序列化字段传给真实 source，不传 AbortSignal/fetch function。
+
+Geometry variant 以固定 content/source/recipe owner 内的真实 baked alpha/two-sided、normal UV 和 UV error weights 作为 key；position/Scene/cheap material numbers 不进入 key。数值变化重用同一任务，改变 compatibility 则实际启动一个固定输入的新 cook，不是名字不同的 placeholder；创建新变体不撤销旧的可读 Product。没有全局 URL cache、全局 AssetRegistry 或跨 Renderer 设备调度。
+
+### 退休与保留
+
+删除无调用者的 buildSceneBundle 及其闭包：SceneBundle、绑定 live joints 的 Skin、旧 AnimationCurve，以及无 consumer 的 gltfLights helper；不是删除仍用的纹理 dedup 或 GltfLoader/packed 工具。旧 AnimationChannel/Clip 构造/target/apply/optimize API 直接替换，不加 alias。root 不再导出尚不支持的 Skin/SkinnedMesh；SkinnedMesh 内部 marker 仍由现有明确拒绝测试使用，不借此宣称生产蒙皮。
+
+继续保留 GpuSceneAdapter、当前 package/Product/native/WASM、geometry/texture/worker 工具及所有来源/许可。Renderer、ordinary canonicalizer 和 adapter 遇到 ModelInstance **明确拒绝**，不把 compact 模型当空 Scene 或偷偷展开普通 Mesh；root 不提前导出 loadModel/ModelAsset/ModelInstance。统一 source 发布、GPU active-slot、内容驻留跨 Scene 去重、ModelInstance 实际像素、InstanceSet 仍归 U3，不在本单元恢复双 production owner。
+
+### 成本与容量
+
+- U2 不增加 GPU buffer/record、shader sample/ALU/atomic/barrier、dispatch 或 submit；真实 GPU publication 尚未开始。
+- 默认 ModelInstance 是一个 U1 Node root，加空 sparse maps/player；默认不按 authored node 数分配 transform/Node 表。首次 part handle/编辑/动画才增加对应状态。动画双 candidate/committed pose 按实际通道分配并复用数值数组；不把它称为 GPU skinning 或批量森林 hot path。
+- definition 默认元数据字节预算32MiB，包含 JSON、节点、扩展 placement、primitive bindings 和动画输入/自有输出的有界规划；JS object/map 开销另计，不能把 typed-byte 预算冒称精确 heap 上限。Product descriptor 每 variant 默认32MiB，变体最多8个，所有 variant 共用同一个总量受限 store。
+- 浏览器默认 OPFS store 上限2GiB，无 OPFS 时显式有界 memory store 默认32MiB，可注入 store/配置预算；不静默创建无限 decoded cache。当前持久 artifact 是原256KiB page 加144B checksum envelope，**没有新增压缩算法**。为了在 Worker 退休后独立重读，后台将该任务页面逐页物化/校验至 store，可能增加 IO/磁盘量；不宣称这是最终 demand-only 流送策略。真实工作集超预算明确失败，不能漏页冒充完成。
+- store read 同时最多4个、待排队128个；单 producer 逐页写，保留原 WebCook output credits/Window/WASM预算。所有权隔离有必要 checksum/字节复制，不宣称零复制。external image 同时最多8个共享任务，每个响应按源预算流式限量；image prefetch 最大8MiB。Blob/session source 默认64MiB snapshot 上界，强 validator 大源继续 range。
+- 本机浏览器小 fixture 的 OPFS content peak 为262,288B（1页+envelope），最后 currentBytes/ownerCount 为0；这不是大模型内存/FPS或2GiB吞吐资格。
+
+### Review 与实际验证
+
+集中复核修正：同一 authored node 多 placement 在旧 mapper Map 中覆盖的问题、worker settle 与图片 lifetime 耦合、最后引用取消时的 credit-wait/cleanup 顺序、page/descriptor 独占交付、已释放 handle 的组件继续写入、cloned model 播放状态、零缩放与 TRS 同步中间溢出、失效的 source validator 和固定 metadata/IO/variant 容量。没有修改渲染算法、GPU ABI 或生成 WASM。
+
+实际运行结果：
+
+- engine production build（tsc noEmit、Vite、d.ts）、新鲜 build:test 和 verifyTestBuild 通过。
+- 12个 focused unit/contract/oracle 文件，共95 tests，通过且无 skip/cancel；含13项 model-content 场景、U1 foundation、旧普通 Scene/Product 接线、Camera history、public contract、range/catalog/client/mapper 和真实 portable/pthread ABI7 artifact/source receipt。
+- `model-content-browser` 实际 Chrome Dedicated Worker/WASM + OPFS 通过：2 Worker 创建/2终止，独立 page transfer/reread、cook 后图片、compact instance、最后引用取消及存储归零。它复用既有 oracle host，只验证 CPU/source，不冒充 ModelInstance GPU/画面验收。
+- examples 全库通过 typecheck 后仍因缺 `modules/xegtao-living-room/assets/cooked/scene.materials.json` 报 ENOENT；hello-cube、hello-hdr-gltf 独立 build 与 validation build 通过，仅既有 chunk/browser externalization 提示。不删例子、不跳资产伪装通过。
+- 文档直接链接/verifies、静态 import/删除闭包、修改的 MJS syntax 和 git diff --check 已核对。诊断/原失败只存 ignored `.codex-temp/u2-*`，不提交输出或重建治理系统。
+
+最初失败中，translation override 是整个 property 而非单 axis，fixture 原期望错当 y 仍跟动画；clone 的播放测试原先忘记 play；catalog hook 原 mock 未等待事件异步 pump。Node24.1 Blob Range 少末字节但宣称 inclusive Content-Range，测试宿主改为规范 Blob fetch，不放宽生产 range 校验；Node Worker 端口与 WASM 浏览器构建的初始化也按真实合同修正。一次 build:test 检测到同时修改源码而拒绝收据，随后稳定源码上重新构建通过。没有吞掉实现数值失败、放宽容差或恢复旧 API。
+
+本单元没有运行全 test suite、全部 Renderer 重 GPU workload/性能 benchmark。没有改 GPU 算法，且 U2 的新内容尚无正式 Renderer consumer，所以集中真实 Worker/OPFS、数学和 source 生命周期检查；GPU实例寻址、主/阴影/query/SCGI 与 ModelInstance 像素、100k forest、设备恢复和多 View 按原依赖留 U3–U5。**U2 停在 U3 边界；不自动进入 GPU ownership 切换。**

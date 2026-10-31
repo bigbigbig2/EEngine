@@ -52,3 +52,9 @@ test("GPU ownership and worker transport implementations stay outside the root A
     assert.equal(Object.hasOwn(entry, name), false, name);
   }
 });
+
+test("the root does not advertise unsupported skinning or U2-only model publication", () => {
+  for (const name of ["Skin", "SkinnedMesh", "loadModel", "ModelAsset", "ModelInstance"]) {
+    assert.equal(Object.hasOwn(entry, name), false, name);
+  }
+});

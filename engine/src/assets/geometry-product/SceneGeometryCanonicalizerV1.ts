@@ -88,6 +88,10 @@ import { geometryAppearanceProfile } from "../GeometryAppearanceProfile.js";
  * keeps `instance.material_handle` single-valued on the GPU.
  */
 export function canonicalizeSceneGeometryV1(scene: Scene): SceneGeometryCanonicalizationV1 {
+  if (scene.hasModelInstances)
+    throw new Error(
+      "ModelInstance requires the unified source publisher; it cannot be cooked as ordinary Mesh nodes"
+    );
   scene.updateMatrices();
   const meshes = scene.instances.instances.slice();
   if (meshes.length === 0) throw new RangeError("Runtime Geometry Product requires a non-empty Scene");

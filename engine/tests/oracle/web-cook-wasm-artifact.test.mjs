@@ -278,7 +278,7 @@ test("coarse LOD reduces real geometry while preserving corner attributes", asyn
     fetch: async () => new Response(glb.slice().buffer, { status: 200 }),
   });
   try {
-    const catalog = buildGlbSceneCatalog(source);
+    const catalog = await buildGlbSceneCatalog(source);
     for (const meshIndex of [0, 1, 2, 5, 10, 11]) {
       const unit = catalog.primitives.find((primitive) => primitive.meshIndex === meshIndex);
       const domain = await canonicalizeGlbPrimitiveV1(unit, {

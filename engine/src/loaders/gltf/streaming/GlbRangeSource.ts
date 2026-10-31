@@ -1,6 +1,7 @@
 import { GLB_CHUNK_BIN, GLB_CHUNK_JSON, GLB_MAGIC } from "../GltfLoader.js";
 
 export interface GlbRangeSourceOptions {
+  readonly maxJsonBytes?: number;
   readonly wholeSourceFallbackBytes?: number;
   readonly fetch?: typeof globalThis.fetch;
   readonly init?: Omit<RequestInit, "headers">;
@@ -27,7 +28,7 @@ export interface GlbRangeReadableSource {
     bufferIndex: number,
     byteOffset: number,
     byteLength: number,
-    signal?: AbortSignal,
+    signal?: AbortSignal
   ): Promise<ArrayBuffer>;
   release(): void;
 }
@@ -52,13 +53,25 @@ const DEFAULT_FALLBACK_BYTES = 64 * 1024 * 1024;
 
 export async function openGlbRangeSource(
   url: string,
-  options: GlbRangeSourceOptions = {},
+  options: GlbRangeSourceOptions = {}
 ): Promise<GlbRangeReadableSource> {
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   const fallbackBudget = options.wholeSourceFallbackBytes ?? DEFAULT_FALLBACK_BYTES;
   if (!Number.isInteger(fallbackBudget) || fallbackBudget <= 0)
     throw new RangeError("wholeSourceFallbackBytes must be positive");
-  const source = new HttpGlbRangeSource(url, fetchImpl, options.init ?? {}, fallbackBudget, options.baseUrl);
+  if (
+    options.maxJsonBytes !== undefined &&
+    (!Number.isSafeInteger(options.maxJsonBytes) || options.maxJsonBytes <= 0)
+  )
+    throw new RangeError("maxJsonBytes must be positive");
+  const source = new HttpGlbRangeSource(
+    url,
+    fetchImpl,
+    options.init ?? {},
+    fallbackBudget,
+    options.baseUrl,
+    options.maxJsonBytes ?? 32 * 1024 * 1024
+  );
   try {
     await source.initialize();
     return source;
@@ -86,6 +99,7 @@ class HttpGlbRangeSource implements GlbRangeReadableSource {
     readonly init: RequestInit,
     readonly fallbackBudget: number,
     readonly resourceBaseUrl?: string,
+    readonly maxJsonBytes = 32 * 1024 * 1024
   ) {
     this.#finalUrl = url;
   }
@@ -138,6 +152,7 @@ class HttpGlbRangeSource implements GlbRangeReadableSource {
     if (offset !== this.#byteLength) throw new Error("GLB chunks do not cover declared length");
     const jsonChunk = chunks.find((chunk) => chunk.type === GLB_CHUNK_JSON);
     if (!jsonChunk) throw new Error("GLB contains no JSON chunk");
+    if (jsonChunk.length > this.maxJsonBytes) throw new RangeError("GLB JSON exceeds metadata byte budget");
     this.#jsonBytes = new Uint8Array(await this.readRange(jsonChunk.offset, jsonChunk.length));
     try {
       this.#json = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(this.#jsonBytes));
@@ -157,7 +172,7 @@ class HttpGlbRangeSource implements GlbRangeReadableSource {
     bufferIndex: number,
     byteOffset: number,
     byteLength: number,
-    signal?: AbortSignal,
+    signal?: AbortSignal
   ): Promise<ArrayBuffer> {
     const buffer = this.#buffers[bufferIndex];
     if (!buffer) throw new RangeError(`GLB buffer ${bufferIndex} is out of range`);
@@ -171,7 +186,7 @@ class HttpGlbRangeSource implements GlbRangeReadableSource {
       throw new RangeError("GLB buffer range is outside the declared buffer");
     if (buffer.virtual)
       throw new Error(
-        `glTF buffer ${bufferIndex} is virtual EXT_meshopt_compression output and has no directly readable source bytes`,
+        `glTF buffer ${bufferIndex} is virtual EXT_meshopt_compression output and has no directly readable source bytes`
       );
     if (buffer.embedded) return this.readRange(this.#binByteOffset + byteOffset, byteLength, signal);
     if (!buffer.uri) throw new Error(`GLB buffer ${bufferIndex} has no source URI`);
@@ -192,7 +207,7 @@ class HttpGlbRangeSource implements GlbRangeReadableSource {
     if (!bytes) {
       const response = await this.fetchImpl(this.url, {
         ...this.init,
-        headers: { ...(this.init.headers ?? {}), "Accept-Encoding": "identity" },
+        headers: { ...(this.init.headers ?? {}), "Accept-Encoding": "identity" }
       });
       if (!response.ok) throw new Error(`glTF JSON source failed with HTTP ${response.status}`);
       const body = new Uint8Array(await response.arrayBuffer());
@@ -204,19 +219,20 @@ class HttpGlbRangeSource implements GlbRangeReadableSource {
       bytes = body;
     }
     this.#byteLength = bytes.byteLength;
+    if (bytes.byteLength > this.maxJsonBytes) throw new RangeError("glTF JSON exceeds metadata byte budget");
     this.#jsonBytes = bytes.slice();
     try {
       this.#json = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     } catch (error) {
       throw new Error(
-        `glTF JSON source is invalid: ${error instanceof Error ? error.message : String(error)}`,
+        `glTF JSON source is invalid: ${error instanceof Error ? error.message : String(error)}`
       );
     }
     const baseUrl = (this.resourceBaseUrl ?? this.#finalUrl) || this.url;
     this.#buffers = parseBufferDescriptors(this.#json, 0, baseUrl);
     const declaredBytes = this.#buffers.reduce(
       (sum, buffer) => sum + (buffer.virtual ? 0 : buffer.byteLength),
-      0,
+      0
     );
     this.#byteLength = bytes.byteLength + declaredBytes;
     this.#binByteOffset = -1;
@@ -240,13 +256,13 @@ class HttpGlbRangeSource implements GlbRangeReadableSource {
     if (byteLength === 0) return new ArrayBuffer(0);
     const response = await this.fetchImpl(this.url, {
       ...this.init,
-      signal,
+      signal: signal ?? this.init.signal,
       headers: {
         ...(this.init.headers ?? {}),
         Range: `bytes=${byteOffset}-${end}`,
         "Accept-Encoding": "identity",
-        ...(this.#etag === undefined ? {} : { "If-Range": this.#etag }),
-      },
+        ...(this.#etag === undefined ? {} : { "If-Range": this.#etag })
+      }
     });
     const encoding = response.headers.get("content-encoding");
     if (encoding && encoding !== "identity")
@@ -273,7 +289,7 @@ class HttpGlbRangeSource implements GlbRangeReadableSource {
     if (this.#etag !== undefined) throw new Error("GLB source validator changed while reading ranges");
     if (bytes.byteLength > this.fallbackBudget)
       throw new Error(
-        `GLB server ignored Range and returned ${bytes.byteLength} bytes above wholeSourceFallbackBytes=${this.fallbackBudget}`,
+        `GLB server ignored Range and returned ${bytes.byteLength} bytes above wholeSourceFallbackBytes=${this.fallbackBudget}`
       );
     this.#wholeBytes = bytes;
     this.#byteLength = bytes.byteLength;
@@ -289,7 +305,7 @@ class HttpGlbRangeSource implements GlbRangeReadableSource {
     declaredLength: number,
     byteOffset: number,
     byteLength: number,
-    signal?: AbortSignal,
+    signal?: AbortSignal
   ): Promise<ArrayBuffer> {
     if (signal?.aborted) throw abortError(signal);
     if (byteLength === 0) return new ArrayBuffer(0);
@@ -300,8 +316,8 @@ class HttpGlbRangeSource implements GlbRangeReadableSource {
       headers: {
         ...(this.init.headers ?? {}),
         Range: `bytes=${byteOffset}-${end}`,
-        "Accept-Encoding": "identity",
-      },
+        "Accept-Encoding": "identity"
+      }
     });
     const bytes = new Uint8Array(await response.arrayBuffer());
     if (response.status === 206) {
@@ -324,7 +340,7 @@ class HttpGlbRangeSource implements GlbRangeReadableSource {
       throw new Error(`glTF external buffer fallback exceeds declared/budgeted length for ${uri}`);
     this.#externalBytes.set(
       this.#buffers.findIndex((buffer) => buffer.uri === uri),
-      bytes,
+      bytes
     );
     return bytes.slice(byteOffset, byteOffset + byteLength).buffer;
   }
@@ -351,7 +367,7 @@ class HttpGlbRangeSource implements GlbRangeReadableSource {
 function parseBufferDescriptors(
   json: unknown,
   embeddedBytes: number,
-  baseUrl: string,
+  baseUrl: string
 ): GlbBufferDescriptor[] {
   if (!json || typeof json !== "object") throw new Error("GLB JSON root is invalid");
   const table = (json as { buffers?: unknown }).buffers;
@@ -369,25 +385,25 @@ function parseBufferDescriptors(
     const uri = rawUri === undefined ? undefined : resolveResourceUri(rawUri, baseUrl);
     const embedded = uri === undefined && index === 0 && embeddedBytes >= (value.byteLength as number);
     const references = bufferViews.filter(
-      (view): view is Record<string, unknown> => isRecord(view) && view.buffer === index,
+      (view): view is Record<string, unknown> => isRecord(view) && view.buffer === index
     );
     const virtual =
       !embedded &&
       uri === undefined &&
       references.length > 0 &&
       references.every(
-        (view) => isRecord(view.extensions) && isRecord(view.extensions.EXT_meshopt_compression),
+        (view) => isRecord(view.extensions) && isRecord(view.extensions.EXT_meshopt_compression)
       );
     if (!embedded && !virtual && uri === undefined)
       throw new Error(
-        `GLB buffer ${index} is missing an embedded BIN chunk or EXT_meshopt_compression source`,
+        `GLB buffer ${index} is missing an embedded BIN chunk or EXT_meshopt_compression source`
       );
     return Object.freeze({
       index,
       byteLength: value.byteLength as number,
       embedded,
       virtual,
-      ...(uri === undefined ? {} : { uri }),
+      ...(uri === undefined ? {} : { uri })
     });
   });
 }
@@ -417,18 +433,18 @@ async function makeSessionIdentity(url: string, byteLength: number): Promise<Glb
   const digest = new Uint8Array(
     await crypto.subtle.digest(
       "SHA-256",
-      new TextEncoder().encode(`${url}\0${byteLength}\0${Math.random().toString(36)}`).buffer,
-    ),
+      new TextEncoder().encode(`${url}\0${byteLength}\0${Math.random().toString(36)}`).buffer
+    )
   );
   return { kind: "session", hash: digest, finalUrl: url };
 }
 async function makeValidatorIdentity(
   url: string,
   byteLength: number,
-  etag: string,
+  etag: string
 ): Promise<GlbSourceIdentity> {
   const digest = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${url}\0${byteLength}\0${etag}`).buffer),
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${url}\0${byteLength}\0${etag}`).buffer)
   );
   return { kind: "strong-http-validator", hash: digest, etag, finalUrl: url };
 }
