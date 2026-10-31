@@ -7,7 +7,11 @@ import { fileURLToPath } from "node:url";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
-const source = resolve(root, "examples/assets/living_room_2_extended.glb");
+if (process.argv.length > 3) throw new Error("Usage: npm run cook:ao-room -- [original-living-room.glb]");
+const source = process.argv[2]
+  ? resolve(process.argv[2])
+  : resolve(root, "examples/assets/living_room_2_extended.glb");
+const expectedSourceSha256 = "ca63016604a24a317ed452c7194bbcc3fb7f7c3af2f233a933ba9027aa7e758e";
 const scratch = resolve(root, ".local/models/xegtao-living-room-cooked");
 const assets = fileURLToPath(new URL("./assets/", import.meta.url));
 const require = createRequire(new URL("../../../engine/package.json", import.meta.url));
@@ -25,7 +29,23 @@ function run(script, args) {
   });
 }
 
-const bytes = await readFile(source);
+let bytes;
+try {
+  bytes = await readFile(source);
+} catch (error) {
+  if (error.code !== "ENOENT") throw error;
+  throw new Error(
+    `Living-room source is missing: ${source}. Supply the original GLB with SHA256 ${expectedSourceSha256} ` +
+      "using npm run cook:ao-room -- <source.glb>; no replacement scene will be generated.",
+    { cause: error }
+  );
+}
+const sourceSha256 = createHash("sha256").update(bytes).digest("hex");
+if (sourceSha256 !== expectedSourceSha256) {
+  throw new Error(
+    `Living-room source SHA256 mismatch: expected ${expectedSourceSha256}, got ${sourceSha256}`
+  );
+}
 if (
   bytes.readUInt32LE(0) !== 0x46546c67 ||
   bytes.readUInt32LE(4) !== 2 ||
@@ -33,7 +53,6 @@ if (
 )
   throw new Error("Expected source GLB2");
 const document = JSON.parse(bytes.subarray(20, 20 + bytes.readUInt32LE(12)).toString("utf8"));
-const sourceSha256 = createHash("sha256").update(bytes).digest("hex");
 // Explicitly approved AO observation adaptation. Preserve every geometry/image
 // byte and material property except unsupported transmission; never edit GLB.
 const materialAdaptations = [];

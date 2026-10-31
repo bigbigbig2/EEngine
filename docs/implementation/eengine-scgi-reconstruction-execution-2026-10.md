@@ -472,3 +472,8 @@ U4合并提交`659e3f86`后继续合入远程`44f9ec29`（含U5与测试修复�
 
 
 最终完整`scgi-production --timeout420000`重新通过29帧，包含4096×2160分片、full/stripe/remap、16SSBO/16sampled、AA/SSSR/太阳/VT、focus与真实camera分离、pre-submit abort/retry、通知失败隔离、device recovery、resize/cancel、scene switch与query retirement，不只compact slice。终审补上闲置View重配不能把旧screen epoch改标成其它View已推进的新scene epoch，加入明确CPU事务回归；receiver目录物理域binding上界在构造query任何buffer前拒绝。
+
+
+U5合并提交`917f0dca`。最后再次fetch，远程新增`f1dd2085`（Dungeon无损图像导入容量/真实场景验证），与SCGI无冲突，一并保留。不重复已不受影响的GI数值/画面矩阵；对新增PNG与living-room输入前置执行定向检查，使用当前新鲜test build，不将上游全库923结果冒称本次重跑。文档直接链接核对修正旧next-renderer入口。
+
+最新远程增量4项定向测试通过（canonical PNG像素/2K容量/不可压缩拒绝、living-room缺源/错误源不覆盖发布）；本次未重复远程Dungeon GPU和全库测试，其结果仍仅归上游提交。

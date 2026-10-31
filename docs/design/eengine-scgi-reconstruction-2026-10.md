@@ -64,7 +64,7 @@ verifies:
 | [RadeonRays SDK](https://github.com/GPUOpen-LibrariesAndSDKs/RadeonRays_SDK/tree/c8890b96b1f976bedd2cd280cc170dff5d655e0a) | `c8890b96b1f976bedd2cd280cc170dff5d655e0a`；MIT/Bullet notices | 保留既有build/refit/treelet/intersection选定Adapt，不无依据重写完整query |
 | [FidelityFX SDK1.1.4](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55/sdk/include/FidelityFX/gpu/brixelizergi) | `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`；MIT | Gather阶段/协作执行参考；本地paired residual和triangle/source请求是Original，不是完整Brixelizer GI port |
 
-核读与函数映射继续维护在[来源账本](../porting/next-renderer.md#surface-cache-gi-2026-10-17)。新production消费与独立oracle完成前不晋级adoption。找不到合法完整donor的部分记录具体原因与Local依据，不用Reference标签省略必要算法。
+核读与函数映射继续维护在[来源账本](../porting/renderer.md#surface-cache-gi-2026-10-17)。新production消费与独立oracle完成前不晋级adoption。找不到合法完整donor的部分记录具体原因与Local依据，不用Reference标签省略必要算法。
 
 ### 3.2 保留与恢复的行为
 

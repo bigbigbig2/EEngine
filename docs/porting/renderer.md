@@ -13,6 +13,7 @@ verifies:
     - docs/implementation/eengine-vsm-quality-execution-2026-10.md
     - docs/design/eengine-extreme-web-asset-compression-2026-10.md
     - engine/src/assets/codec/ImageTextureCook.ts
+    - engine/src/assets/codec/ImageTextureImport.ts
     - engine/src/assets/geometry-product/GeometryProductResidentAttributes.ts
     - engine/tools/asset-core/vendor/meshoptimizer/source.json
     - tools
@@ -2295,3 +2296,9 @@ XeGTAO `a5b1686c7ea37788eeb3576b5be47f7c03db532c`（MIT），`ambient_occlusion.
 
 
 2026-11-01 SCGI开源运行时合并：**Local integration**，本地基线`d9223502`与远程U4`49e7b865`；无新第三方算法/依赖/adoption。原R4-R10算法闭包保留，`ScgiReceiverSnapshot`精确physical→compact目录对齐远程统一Scene发布；`ScgiRuntime/ScgiFilter`将单world/numeric producer与各View私有field/Gather consumer接合，observer不推进A0/A2。Unity UCL仍仅行为Reference、three.js仍仅场景，未获得源同条件质量/性能资格。验证与原失败只见[重构执行§16](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#16-远程开源重构合并2026-11-01)。
+
+### 2026-11-01 · Web canonical PNG 的有界无损包装
+
+Reference：W3C [PNG Second Edition, 2003-11-10](https://www.w3.org/TR/2003/REC-PNG-20031110/)，§9.2 Table 9.1的filter2/Up：编码为当前原始byte减上一行原始byte，解码为filtered byte加上一行已解码byte，均mod256，首行预测0。`ImageTextureImport::encodeCanonicalPng`是此简单规范公式的本地表达，不复制第三方encoder源码；DEFLATE继续直接复用平台`CompressionStream`。保留straight RGBA、全部通道/尺寸/mip、原PNG framing与CRC，不借canvas或有损编码改变像素。PNG tool identity更新为`web-canonical-png-up-v2`，源像素identity不变，recipe/payload identity正常失效，不做旧缓存兼容映射。
+
+该冷导入改变不涉及AVIF质量/原生encoder、Basis canonical resampler、Spark BC内核或GPU所有权。已有4MiB/item、2048²/item、encoded/temporary/replay准入保持不变，不承诺任意不可压缩输入都能装入。NPOT/straight-alpha/byte-wrap独立逆变换、2K容量回归及超界拒绝由`canonical-png.test.mjs`保护；完整Dungeon与真实BC/精确coverage的本次结果读资产压缩执行文档，不从无损包装推导BC画质或性能提升。

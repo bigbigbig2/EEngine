@@ -5,6 +5,7 @@ import { loadModel } from "../../.test-dist/loaders/loadModel.js";
 import { webCookCatalogSceneFraming } from "../../.test-dist/assets/web-cook/WebCookSceneBounds.js";
 import { createDefaultWebCookWorker } from "../../.test-dist/assets/web-cook/WebCookWorkerFactory.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
+import { IMAGE_TEXTURE_LIMITS } from "../../.test-dist/assets/ImageTextureProduct.js";
 
 const check = (value, message) => {
   if (!value) throw new Error(message);
@@ -41,6 +42,7 @@ export async function runTextureRendererGpuOracle() {
   let instance;
   let catalog;
   let framing;
+  let materials;
   try {
     await renderer.initialize({ context: canvas.getContext("webgpu") });
     renderer.resize(1920, 1080);
@@ -59,6 +61,9 @@ export async function runTextureRendererGpuOracle() {
       onCatalogReady: (value) => {
         catalog = value;
         framing = webCookCatalogSceneFraming(value, { fitHeight: 8, fitBase: [0, 0, 0] });
+      },
+      onMaterials: (value) => {
+        materials = value;
       }
     });
     instance = asset.instantiate();
@@ -67,18 +72,49 @@ export async function runTextureRendererGpuOracle() {
     scene.add(instance);
     await renderer.prepare(scene);
     await asset.whenContentReady();
-    await renderer.prepare(scene);
-    const uploadWallMs = performance.now() - start;
     check(catalog.primitives.length === 798 && catalog.images.length === 25, "Full dungeon catalog missing");
-    const runtime = renderer.graphics.render_world.runtime(scene);
     const expectedInstances = catalog.primitives.reduce(
       (sum, item) => sum + item.instanceNodeIndices.length,
       0
     );
+    // CPU completion does not imply that every streamed Product has finished
+    // device admission/material preparation. Wait for the complete world,
+    // never accept the first visible cut as the full-scene baseline.
+    const publicationDeadline = performance.now() + 120_000;
+    let runtime;
+    do {
+      await renderer.prepare(scene);
+      runtime = renderer.graphics.render_world.runtime(scene);
+      if (runtime.instanceCount === expectedInstances && runtime.materials.length === 25) break;
+      await new Promise((resolve) => setTimeout(resolve, 16));
+    } while (performance.now() < publicationDeadline);
+    const uploadWallMs = performance.now() - start;
     check(
       runtime.instanceCount === expectedInstances && runtime.materials.length === 25,
       `Full dungeon publication missing: ${runtime.instanceCount}/${expectedInstances} instances, ${runtime.materials.length}/25 materials`
     );
+    check(materials.length === 25, "Authored material dictionary missing");
+    const sources = materials.map((material) => {
+      const orm = material.texture_orm?.image_source;
+      const occlusion = material.texture_occlusion?.image_source;
+      check(
+        orm && occlusion && orm.identity === occlusion.identity,
+        "Authored ORM and occlusion must retain the same complete image"
+      );
+      const directory = orm.directory;
+      check(
+        directory.width === 2048 && directory.height === 2048 && directory.mipCount === 12,
+        "Dungeon image resolution or mip domain changed"
+      );
+      check(
+        directory.items.every((item) => item.bytes <= IMAGE_TEXTURE_LIMITS.imageBytes),
+        "Dungeon image bypassed the item byte budget"
+      );
+      return orm.identity;
+    });
+    // The pinned GLB has 25 image/material routes, but images 3 and 4 are
+    // byte-identical. Keep both authored references and one shared GPU owner.
+    check(new Set(sources).size === 24 && sources[3] === sources[4], "Dungeon content sharing changed");
     const camera = new PerspectiveCamera();
     camera.aspect = 1920 / 1080;
     camera.fovDegrees = 60;
@@ -87,14 +123,37 @@ export async function runTextureRendererGpuOracle() {
     camera.lookAt({ x: 0, y: 3, z: 0 });
     camera.update();
     const cpu = [];
-    for (let i = 0; i < 50; i++) {
+    const firstFrame = renderer.frame_count;
+    const renderDeadline = performance.now() + 120_000;
+    while (renderer.frame_count - firstFrame < 50 && performance.now() < renderDeadline) {
+      const before = renderer.frame_count;
       const frameStart = performance.now();
       renderer.render(scene, camera, 1 / 60);
-      if (i >= 20) cpu.push(performance.now() - frameStart);
+      const renderCallMs = performance.now() - frameStart;
       await renderer.device.queue.onSubmittedWorkDone();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (renderer.frame_count > before && renderer.frame_count - firstFrame > 20) cpu.push(renderCallMs);
     }
+    check(
+      renderer.frame_count - firstFrame === 50 && cpu.length === 30,
+      "Full Dungeon did not submit the required 50 complete frames"
+    );
     const ledger = renderer.graphics.texture_residency.evidence();
-    check(ledger.residentTextureCount === 25, "Full texture catalog missing");
+    const resident = ledger.textureLedger.filter((entry) => entry.state === "resident");
+    check(
+      ledger.residentTextureCount === 24 &&
+        resident.length === 24 &&
+        resident.every(
+          (entry) =>
+            sources.includes(entry.assetIdentity) &&
+            entry.sourceWidth === 2048 &&
+            entry.sourceHeight === 2048 &&
+            entry.mipLevelCount === 12 &&
+            entry.minimumResidentMip === 0
+        ) &&
+        resident.reduce((sum, entry) => sum + entry.refCount, 0) === 25,
+      `Full texture catalog/resolution/mips missing: ${JSON.stringify(ledger)}`
+    );
     await renderer.releaseScene(scene);
     await renderer.device.queue.onSubmittedWorkDone();
     await Promise.resolve();
@@ -112,6 +171,9 @@ export async function runTextureRendererGpuOracle() {
       renderScale: 1,
       camera: [10, 7, 12, 0, 3, 0],
       uploadWallMs,
+      submittedFrames: renderer.frame_count - firstFrame,
+      authoredImageReferences: sources.length,
+      uniqueResidentImages: new Set(sources).size,
       cpu: distribution(cpu),
       ledger,
       afterRelease,

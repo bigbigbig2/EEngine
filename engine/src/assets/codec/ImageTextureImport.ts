@@ -121,7 +121,7 @@ export async function importImageTexture(task: ImageTextureImportTask): Promise<
     const result = await cookImageTexture({
       inputs, semantic, mode: "resident", mips: provided ? "provided" : "runtime", quality: "high",
       addressU: task.addressU, addressV: task.addressV, exactCoverage: coverage,
-      toolHash: await imageTextureHash(new TextEncoder().encode("web-canonical-png-v1"))
+      toolHash: await imageTextureHash(new TextEncoder().encode("web-canonical-png-up-v2"))
     }, {
       imageCodec: "png",
       async encodeAvif(input) {
@@ -154,7 +154,15 @@ export async function encodeCanonicalPng(input: CanonicalImageMip): Promise<Uint
   const stride = input.width * 4;
   const rows = new Uint8Array((stride + 1) * input.height);
   for (let row = 0; row < input.height; row++) {
-    rows.set(input.rgba.subarray(row * stride, (row + 1) * stride), row * (stride + 1) + 1);
+    const source = row * stride;
+    const destination = row * (stride + 1);
+    // PNG filter 2 (Up), modulo 256; the first row predicts zero. This is
+    // lossless byte prediction, not image resampling or alpha conversion.
+    rows[destination] = 2;
+    for (let column = 0; column < stride; column++) {
+      rows[destination + 1 + column] =
+        input.rgba[source + column]! - (row === 0 ? 0 : input.rgba[source - stride + column]!);
+    }
   }
   const compressed = new Uint8Array(await new Response(
     new Blob([rows]).stream().pipeThrough(new CompressionStream("deflate"))
