@@ -102,7 +102,8 @@ function applySettings(): void {
   if (!renderer || disposed) return;
   if (!element<HTMLFieldSetElement>("settings").reportValidity()) return;
   const view = select("view").value;
-  const normalColor = view === "clay" || view === "material" || view === RenderDebugView.AmbientOcclusionTemporal;
+  const normalColor =
+    view === "clay" || view === "material" || view === RenderDebugView.AmbientOcclusionTemporal;
   const enabled = input("enabled").checked;
   const active = enabled && Number(input("strength").value) > 0;
   // Inputs/intermediates do not exist when AO is inactive. Final AO has a
@@ -131,7 +132,10 @@ function applySettings(): void {
       : (selectedView as RenderDebugView);
   renderer.setFixedExposure(Number(input("exposure").value));
   renderer.setScreenSpaceReflectionsSettings({ enabled: input("ssr").checked });
-  scene.physical_environment.setLightingDiagnostic(select("lighting-contribution").value as PhysicalLightingDiagnostic, false);
+  scene.physical_environment.setLightingDiagnostic(
+    select("lighting-contribution").value as PhysicalLightingDiagnostic,
+    false
+  );
   renderer.invalidateTemporalHistory();
   input("temporal").disabled = !normalColor;
   element("temporal-note").textContent = !normalColor
@@ -281,8 +285,10 @@ async function start(): Promise<void> {
   const imageTextureKernels = await exampleImageKernels();
   if (disposed) return;
   renderer = new Renderer({
-    devtoolsBudget: new URLSearchParams(location.search).get("devtools") === "1"
-      ? (await import("../../shared/devtools-host")).DEMO_CAPTURE_BUDGET : undefined,
+    devtoolsBudget:
+      new URLSearchParams(location.search).get("devtools") === "1"
+        ? (await import("../../shared/devtools-host")).DEMO_CAPTURE_BUDGET
+        : undefined,
     imageTextureKernels,
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: false,

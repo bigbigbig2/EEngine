@@ -308,7 +308,7 @@ test("page tail directory and decoded attributes never overwrite authored geomet
       const view = new DataView(buffer.bytes.buffer, base, 176);
       const vertexDataOffset = view.getUint32(56, true);
       assert.deepEqual(
-        [0, 1, 2].map((axis) => view.getFloat32(vertexDataOffset + axis * 4, true)),
+        [0, 1, 2].map((axis) => view.getFloat32(vertexDataOffset + axis * 3 * 4, true)),
         [-0.5, -0.5, 0],
       );
     }
@@ -737,10 +737,10 @@ async function spatialInfluenceFixture(parents = [0xffffffff, 0xffffffff, 0xffff
     for (let axis = 0; axis < 3; axis++) {
       view.setFloat32(16 + axis * 4, low, true);
       view.setFloat32(28 + axis * 4, high, true);
-      view.setFloat32(88 + axis * 4, low, true);
-      view.setFloat32(100 + axis * 4, high, true);
+      view.setFloat32(84 + axis * 4, low, true);
+      view.setFloat32(96 + axis * 4, high, true);
       for (let vertex = 0; vertex < 3; vertex++) {
-        const positionAt = 116 + vertex * 16 + axis * 4;
+        const positionAt = 116 + (axis * 3 + vertex) * 4;
         const normalized = view.getFloat32(positionAt, true) + 0.5;
         view.setFloat32(positionAt, low + normalized * (high - low), true);
       }

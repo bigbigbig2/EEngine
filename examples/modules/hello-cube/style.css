@@ -249,6 +249,8 @@ h1 {
 }
 
 .reset-button {
+  display: flex;
+  gap: 12px;
   right: 28px;
   top: 28px;
   padding: 9px 13px;
@@ -256,6 +258,14 @@ h1 {
   border-radius: 4px 13px 4px 13px;
   cursor: pointer;
   font: inherit;
+}
+
+.reset-button button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
 
 .reset-button:hover {

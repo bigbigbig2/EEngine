@@ -145,6 +145,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     valid = valid && old + 31u < arrayLength(&old_facts) && old_facts[old] != 0u &&
       old_facts[old + 1u] == item.geometry_record_index;
     if (old_facts[old] != 0u) {
+      // Compact ordinals can move when a world removes/reorders instances.
+      // An affine from a different old ordinal must never certify this owner.
+      for (var lane = 0u; lane < 4u; lane++) {
+        valid = valid && old_facts[old + 4u + lane] == exact[lane];
+      }
       let a = bitcast<vec4u>(item.current_affine_0);
       let b = bitcast<vec4u>(item.current_affine_1);
       let c = bitcast<vec4u>(item.current_affine_2);

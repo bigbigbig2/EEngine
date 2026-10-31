@@ -14,9 +14,7 @@
       <section class="intro" aria-label="Example description">
         <p class="eyebrow">EENGINE / MODULE 01</p>
         <h1>Hello Cube</h1>
-        <p class="description">
-          一个最小的 Product-backed 场景：薄地台、立方体、单个平行光。
-        </p>
+        <p class="description">一个最小的 Product-backed 场景：薄地台、立方体、单个平行光。</p>
         <section class="pipeline" aria-label="当前渲染管线">
           <div class="pipeline-heading">
             <span>FRAME PIPELINE</span>
@@ -25,7 +23,9 @@
           <ol class="pipeline-steps">
             <li>
               <span class="step-index">01</span>
-              <span class="step-copy"><strong>GeometryProduct</strong><small>Cook / publish Virtual Geometry</small></span>
+              <span class="step-copy"
+                ><strong>GeometryProduct</strong><small>Cook / publish Virtual Geometry</small></span
+              >
               <span class="step-kind setup">SETUP</span>
             </li>
             <li>
@@ -34,20 +34,28 @@
             </li>
             <li>
               <span class="step-index">03</span>
-              <span class="step-copy"><strong>Depth + VisibilityKey</strong><small>Reverse-Z depth output</small></span>
+              <span class="step-copy"
+                ><strong>Depth + VisibilityKey</strong><small>Reverse-Z depth output</small></span
+              >
             </li>
             <li>
               <span class="step-index">04</span>
-              <span class="step-copy"><strong>LightDatabase</strong><small>One authored DirectionalLight</small></span>
+              <span class="step-copy"
+                ><strong>LightDatabase</strong><small>One authored DirectionalLight</small></span
+              >
             </li>
             <li>
               <span class="step-index">05</span>
-              <span class="step-copy"><strong>Native Surface</strong><small>Material BRDF + direct light</small></span>
+              <span class="step-copy"
+                ><strong>Native Surface</strong><small>Material BRDF + direct light</small></span
+              >
               <span class="step-kind">OPAQUE</span>
             </li>
             <li>
               <span class="step-index">06</span>
-              <span class="step-copy"><strong>Temporal Bypass</strong><small>No TAA / FSR3 / jitter</small></span>
+              <span class="step-copy"
+                ><strong>Temporal Bypass</strong><small>No TAA / FSR3 / jitter</small></span
+              >
             </li>
             <li>
               <span class="step-index">07</span>
@@ -77,7 +85,11 @@
         </div>
       </section>
 
-      <button id="reset-camera" class="reset-button" type="button">重置视角</button>
+      <div class="reset-button">
+        <button id="reset-camera" type="button">重置视角</button>
+        <button id="move-cube" type="button">移动</button>
+        <button id="toggle-cube" type="button">添加 / 移除</button>
+      </div>
       <p id="error" class="error" role="alert"></p>
     </main>
     <script type="module" src="./main.ts"></script>

@@ -68,9 +68,12 @@ function fixture() {
   fv.setUint16(2, 3, true);
   fv.setUint8(4, 0);
   fv.setUint8(5, 12);
-  fv.setUint8(10, 1);
+  fv.setUint8(10, 2);
+  for (let channel = 6; channel < 10; channel++) {
+    fv.setUint8(channel, 255);
+  }
   const descriptor = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     productId: new Uint8Array(32).fill(2),
     revision: 0,
     producerKind: "offline-native",
@@ -79,7 +82,7 @@ function fixture() {
     sourceIdentityKind: "session",
     sourceIdentityHash: new Uint8Array(32).fill(3),
     recipeHash: new Uint8Array(32).fill(4),
-    runtimeProfile: "eengine-vg-v2-v3-decoded-query3",
+    runtimeProfile: "eengine-vg-v3-soa4-query3",
     decodedPageBytes: 262144,
     assetRecords: asset,
     rootNodeIds: new Uint32Array([0]),
@@ -103,13 +106,17 @@ test("Product V1 descriptor validates and rejects reserved/page-cut corruption",
   assert.equal(validateGeometryProductDescriptorV1(bad).valid, false);
 });
 
-test("Product V1 rejects obsolete U16 position encoding instead of silently misdecoding", () => {
+test("Product rejects obsolete U16 and interleaved F32 encodings instead of silently misdecoding", () => {
   const { descriptor } = fixture();
-  const old = { ...descriptor, vertexFormats: descriptor.vertexFormats.slice() };
-  old.vertexFormats[10] = 0;
-  const report = validateGeometryProductDescriptorV1(old);
-  assert.equal(report.valid, false);
-  assert.ok(report.issues.some((issue) => issue.code === "position-encoding"));
+  for (const encoding of [0, 1]) {
+    const old = { ...descriptor, vertexFormats: descriptor.vertexFormats.slice() };
+    old.vertexFormats[10] = encoding;
+    const report = validateGeometryProductDescriptorV1(old);
+    assert.equal(report.valid, false);
+    assert.ok(report.issues.some((issue) =>
+      issue.code === "vertex-format" && issue.table === "vertexFormats" && issue.index === 0 &&
+      /Noncanonical compact geometry/.test(issue.message)));
+  }
 });
 
 test("Product-aware residency uploads activation pages with generation-tagged locations", async () => {

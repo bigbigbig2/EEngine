@@ -14,23 +14,22 @@ const { GeometryProductAdmissionController } = await import(
 
 function fixture() {
   const page = new Uint8Array(262144);
-  // A real decoded V3 group: 64-byte header, 48-byte meshlet header,
-  // three triangle indices, then three Float32x3 positions/packed normals.
+  // Canonical SoA4: 64-byte group, 44-byte meshlet header and component streams.
   const decoded = new DataView(page.buffer);
   decoded.setUint16(44, 1, true);
   decoded.setUint32(48, 64, true);
   decoded.setUint32(52, 112, true);
   decoded.setUint32(56, 128, true);
   decoded.setUint32(60, 192, true);
-  decoded.setUint16(64, 3, true);
-  decoded.setUint16(66, 1, true);
+  decoded.setUint8(64, 3);
+  decoded.setUint8(65, 1);
   decoded.setUint32(68, 128, true);
   decoded.setUint32(72, 112, true);
   decoded.setUint32(76, 0xffffffff, true);
   decoded.setFloat32(28, 1, true);
   decoded.setFloat32(32, 1, true);
+  decoded.setFloat32(96, 1, true);
   decoded.setFloat32(100, 1, true);
-  decoded.setFloat32(104, 1, true);
   page.set([0, 1, 2], 112);
   for (const [vertex, position] of [
     [0, [0, 0, 0]],
@@ -38,7 +37,7 @@ function fixture() {
     [2, [0, 1, 0]]
   ]) {
     for (let axis = 0; axis < 3; axis++) {
-      decoded.setFloat32(128 + vertex * 16 + axis * 4, position[axis], true);
+      decoded.setFloat32(128 + (axis * 3 + vertex) * 4, position[axis], true);
     }
   }
   const hash = createHash("sha256").update(page).digest();
@@ -78,9 +77,12 @@ function fixture() {
   fv.setUint16(0, 16, true);
   fv.setUint16(2, 3, true);
   fv.setUint8(5, 12);
-  fv.setUint8(10, 1); // Current Product ABI: Float32x3 position encoding.
+  fv.setUint8(10, 2);
+  for (let channel = 6; channel < 10; channel++) {
+    fv.setUint8(channel, 255);
+  }
   const descriptor = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     productId,
     revision: 2,
     producerKind: "web-runtime",
@@ -89,7 +91,7 @@ function fixture() {
     sourceIdentityKind: "session",
     sourceIdentityHash: new Uint8Array(32).fill(3),
     recipeHash: new Uint8Array(32).fill(4),
-    runtimeProfile: "eengine-vg-v2-v3-decoded-query3",
+    runtimeProfile: "eengine-vg-v3-soa4-query3",
     decodedPageBytes: 262144,
     assetRecords: asset,
     rootNodeIds: new Uint32Array([0]),

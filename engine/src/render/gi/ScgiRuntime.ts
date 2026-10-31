@@ -321,7 +321,9 @@ export class ScgiRuntime {
         screenRole: screen === previous?.screen ? previous.screenRole : 0,
         worldValid: world === shared?.world && shared.worldValid,
         screenValid: screen === previous?.screen && world === previous?.world && previous.screenValid,
-        sceneEpoch: shared?.sceneEpoch ?? 0,
+        // This epoch qualifies this View's retained screen role, not the
+        // shared world that another View may have advanced while it was idle.
+        sceneEpoch: previous?.sceneEpoch ?? 0,
         viewEpoch: previous?.viewEpoch ?? 0
       };
     } catch (cause) {

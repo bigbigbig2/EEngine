@@ -1,4 +1,4 @@
-import { createDefaultWebCookWorker, load_gltf, type WebCookRuntimeAsset } from "../../../engine/src/index.ts";
+import { createDefaultWebCookWorker, load_gltf, type WebCookRuntimeAsset } from "../../../engine/src/assets.ts";
 import { assertGeometryProductDescriptorV1, GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE } from "../../../engine/src/assets/geometry-product/GeometryProductV1.ts";
 import { createValidationController } from "../../harness/browser.ts";
 import { prepareProductResidentAttributes } from "../../../engine/src/assets/geometry-product/GeometryProductResidentAttributes.ts";

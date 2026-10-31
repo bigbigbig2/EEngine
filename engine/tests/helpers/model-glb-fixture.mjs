@@ -1,4 +1,5 @@
-export function modelGlbFixture(edit = () => {}) {
+/** @param {(document: any, accessor: (...args: any[]) => number) => void} edit */
+export function modelGlbFixture(edit = () => {}, imageBytes = new Uint8Array([1, 2, 3, 4])) {
   const chunks = [],
     views = [],
     accessors = [];
@@ -14,7 +15,7 @@ export function modelGlbFixture(edit = () => {}) {
     views.push({ buffer: 0, byteOffset: length, byteLength: bytes.length });
     chunks.push(bytes);
     length += bytes.length;
-    const components = { SCALAR: 1, VEC3: 3, VEC4: 4 }[type];
+    const components = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 }[type];
     const index = accessors.length;
     accessors.push({
       bufferView: view,
@@ -61,7 +62,7 @@ export function modelGlbFixture(edit = () => {}) {
   };
   edit(document, accessor);
   if (document.images?.length) {
-    const index = accessor(new Uint8Array([1, 2, 3, 4]), "SCALAR", 5121);
+    const index = accessor(imageBytes, "SCALAR", 5121);
     document.images[0].bufferView = accessors[index].bufferView;
     delete document.images[0].uri;
     document.images[0].mimeType = "image/png";

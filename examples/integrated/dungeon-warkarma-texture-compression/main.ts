@@ -12,6 +12,11 @@ import { exampleImageKernels } from "../../shared/image-kernels";
 import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialTextures.ts";
 import {
   createDefaultWebCookWorker,
+  resolveWebCookRuntimeProfile,
+  webCookCatalogSceneFraming,
+  type WebCookSceneCatalogSnapshot
+} from "../../../engine/src/assets.ts";
+import {
   loadModel,
   type ModelAsset,
   type ModelInstance,
@@ -22,11 +27,8 @@ import {
   type RenderDebugViewName,
   type ExposureDiagnostics,
   type PhysicalLightingDiagnostic,
-  resolveWebCookRuntimeProfile,
   Scene,
-  SURFACE_CACHE_GI_PRESETS,
-  webCookCatalogSceneFraming,
-  type WebCookSceneCatalogSnapshot
+  SURFACE_CACHE_GI_PRESETS
 } from "../../../engine/src/index.ts";
 import { DungeonFramePacing } from "./frame-pacing.ts";
 import { createTextureQualityReader } from "./texture-quality.ts";

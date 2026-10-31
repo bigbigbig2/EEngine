@@ -18,7 +18,7 @@ test("final lighting frame pool retains three fences, rolls back abort and relea
     limits: {
       minStorageBufferOffsetAlignment: 256,
       maxBufferSize: 1 << 28,
-      maxStorageBufferBindingSize: 1 << 27,
+      maxStorageBufferBindingSize: 1 << 27
     },
     queue: { writeBuffer() {} },
     createBuffer(descriptor) {
@@ -27,34 +27,40 @@ test("final lighting frame pool retains three fences, rolls back abort and relea
         destroyed: false,
         destroy() {
           this.destroyed = true;
-        },
+        }
       };
       buffers.push(buffer);
       return buffer;
-    },
+    }
   };
   const owner = new FinalPixelLightingPublication(device);
   const makeCommand = () => {
     let done;
     const finished = [],
       aborted = [];
+    const observers = [];
     return {
       device,
       closed: false,
       gpuDone: new Promise((resolve) => (done = resolve)),
       onFinished: { addOne: (fn) => finished.push(fn) },
       onAborted: { addOne: (fn) => aborted.push(fn) },
+      observeSubmission(observer) {
+        observers.push(observer);
+      },
       finish() {
         this.closed = true;
+        for (const observer of observers) observer.submitted(this.gpuDone);
         for (const fn of finished) fn();
       },
       abort() {
         this.closed = true;
+        for (const observer of observers) observer.aborted();
         for (const fn of aborted) fn();
       },
       done() {
         done();
-      },
+      }
     };
   };
   const commands = Array.from({ length: 3 }, makeCommand);
@@ -75,7 +81,10 @@ test("final lighting frame pool retains three fences, rolls back abort and relea
   aborted.abort();
   owner.releaseFrameResources();
   assert.equal(frames[0].buffer.destroyed, true);
-  assert.ok(frames.slice(1).every((frame) => !frame.buffer.destroyed), "Inactive submitted frames still own their fences");
+  assert.ok(
+    frames.slice(1).every((frame) => !frame.buffer.destroyed),
+    "Inactive submitted frames still own their fences"
+  );
   commands[1].done();
   await commands[1].gpuDone;
   await Promise.resolve();
@@ -89,7 +98,11 @@ test("final lighting frame pool retains three fences, rolls back abort and relea
   await Promise.resolve();
   assert.equal(pending.closed, true);
   assert.equal(resized.buffer.destroyed, true);
-  assert.equal(frames[2].buffer.destroyed, false);
+  assert.equal(
+    frames[2].buffer.destroyed,
+    true,
+    "lost-device resources retire without waiting for dead queue fences"
+  );
   for (const command of commands.slice(1)) command.done();
   await Promise.all(commands.map((command) => command.gpuDone));
   await Promise.resolve();
@@ -116,7 +129,7 @@ test("Shadow production product is post-commit sampling, never a receiver mask",
     activeSets: [0],
     hasLit: true,
     physicalEnvironment: true,
-    shadowProfile: "vsm-directional-high",
+    shadowProfile: "vsm-directional-high"
   });
   assert.ok(!plan.products.includes("shadow-visibility"));
   const sampling = plan.facts.find((fact) => fact.product === "shadow-sampling");
@@ -134,7 +147,7 @@ test("ordinary lit Native uses one legal complete Sun invocation at the minimum 
   const material = Array.from({ length: 10 }, (_, binding) => ({
     binding,
     visibility: 4,
-    texture: { sampleType: "float" },
+    texture: { sampleType: "float" }
   }));
   const result = nativeSurfacePublicationDescriptors(
     program,
@@ -144,9 +157,9 @@ test("ordinary lit Native uses one legal complete Sun invocation at the minimum 
       productGeometry: true,
       unlit: false,
       reactive: true,
-      physicalSun: true,
+      physicalSun: true
     },
-    { maxSampledTexturesPerShaderStage: 16 },
+    { maxSampledTexturesPerShaderStage: 16 }
   );
   assert.equal(result.continuation, undefined);
   assert.equal(result.descriptor.groups.flat().filter((entry) => entry.texture).length, 16);

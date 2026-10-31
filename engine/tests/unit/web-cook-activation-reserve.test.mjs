@@ -94,10 +94,13 @@ function productFixture(revision = 1, productIdFill = 7) {
   const fv = new DataView(formats.buffer);
   fv.setUint16(0, 16, true);
   fv.setUint16(2, 3, true);
-  fv.setUint8(5, 6);
-  fv.setUint8(10, 1); // Current Product ABI: Float32x3 position encoding.
+  fv.setUint8(5, 12);
+  fv.setUint8(10, 2);
+  for (let channel = 6; channel < 10; channel++) {
+    fv.setUint8(channel, 255);
+  }
   const descriptor = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     productId,
     revision,
     producerKind: "web-runtime",
@@ -106,7 +109,7 @@ function productFixture(revision = 1, productIdFill = 7) {
     sourceIdentityKind: "session",
     sourceIdentityHash: new Uint8Array(32).fill(3),
     recipeHash: new Uint8Array(32).fill(4),
-    runtimeProfile: "eengine-vg-v2-v3-decoded-query3",
+    runtimeProfile: "eengine-vg-v3-soa4-query3",
     decodedPageBytes: PAGE_BYTES,
     assetRecords: asset,
     rootNodeIds: new Uint32Array([0, 1]),
@@ -212,10 +215,17 @@ function eventStream(header) {
 
 async function consumeActivationCut(coordinator, product) {
   const cooking = coordinator.cookBootstrap();
+  const outcome = cooking.then(() => ({ completed: true }), (error) => ({ error }));
   const events = [];
   while (!events.some(event => event.type === "RevisionOffered")) {
-    await new Promise(resolve => setImmediate(resolve));
+    const settled = await Promise.race([
+      new Promise(resolve => setImmediate(() => resolve(null))), outcome
+    ]);
+    if (settled && "error" in settled) throw settled.error;
     events.push(...coordinator.drainEvents());
+    if (settled?.completed && !events.some(event => event.type === "RevisionOffered")) {
+      assert.fail("Cook completed without offering the required activation cut");
+    }
   }
   const emitted = new Set(pageEvents(events));
   const pending = product.descriptor.activationPageIds.filter(pageId => !emitted.has(pageId));
@@ -226,6 +236,17 @@ async function consumeActivationCut(coordinator, product) {
   events.push(...coordinator.drainEvents());
   assert.deepEqual(pageEvents(events), [0, 1], "each activation page transfers exactly once");
 }
+
+test("activation wait reports a rejected descriptor instead of polling forever", async () => {
+  const product = productFixture();
+  product.descriptor.vertexFormats[10] = 1;
+  const coordinator = makeCoordinator(product);
+  try {
+    await coordinator.open("https://example.test/invalid-activation.glb");
+    coordinator.grantOutputCredits(2, PAGE_BYTES * 2);
+    await assert.rejects(consumeActivationCut(coordinator, product), /Noncanonical compact geometry/);
+  } finally { coordinator.dispose(); }
+});
 
 test("Web Cook coordinator re-serves an activation page re-read after the cut streamed", async () => {
   const product = productFixture();

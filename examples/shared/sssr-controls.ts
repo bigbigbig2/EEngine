@@ -46,7 +46,8 @@ export function setupSssrControls(getRenderer: () => Renderer | undefined, onCha
     const activeView = renderer.render_debug_view;
     const reflectionView = options.find((option) => option.view === activeView);
     view.value = reflectionView ? activeView : activeView === "none" ? "none" : "other";
-    element("ssr-debug-note").textContent = reflectionView?.reason ??
+    element("ssr-debug-note").textContent =
+      reflectionView?.reason ??
       (activeView === "none"
         ? "最终着色。切换下面的诊断视图不会额外重置 SSSR 历史；Debug lobe 不改变最终材质。"
         : "当前显示其它模块的调试视图；可在此切回最终着色或 SSSR 诊断。");

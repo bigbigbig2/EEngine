@@ -29,7 +29,7 @@ src/index.ts
 
 ## Public interface
 
-- 公开能力由 `src/index.ts` 导出。
+- 普通用户能力由 `src/index.ts` 导出；高级资产、外部 source 与诊断分别由同包 `src/assets.ts`、`src/integration.ts`、`src/devtools.ts` 导出。不提供通配 internal/advanced 出口。
 - 新公开类型必须说明生命周期、错误模式和性能特征。
 - GPU 表布局、内部 Buffer、Pass 和 Shader 变体默认保持内部。
 

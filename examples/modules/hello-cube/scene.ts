@@ -1,10 +1,4 @@
-import {
-  BoxGeometry,
-  DirectionalLight,
-  Mesh,
-  Scene,
-  StandardMaterial
-} from "../../../engine/src/index.ts";
+import { BoxGeometry, DirectionalLight, Mesh, Scene, StandardMaterial } from "../../../engine/src/index.ts";
 
 const GROUND_SIZE = 10;
 const GROUND_HEIGHT = 0.18;
@@ -26,6 +20,7 @@ function material(
 
 export function createBasicCubeScene(): {
   scene: Scene;
+  cube: Mesh;
   metadata: Readonly<{
     sceneName: string;
     instances: number;
@@ -38,10 +33,7 @@ export function createBasicCubeScene(): {
   const groundMaterial = material("Warm gray ground", [0.34, 0.37, 0.38], 0.92);
   const cubeMaterial = material("Cobalt blue cube", [0.12, 0.32, 0.78], 0.42);
 
-  const ground = Mesh.from(
-    new BoxGeometry(GROUND_SIZE, GROUND_HEIGHT, GROUND_SIZE),
-    groundMaterial
-  );
+  const ground = Mesh.from(new BoxGeometry(GROUND_SIZE, GROUND_HEIGHT, GROUND_SIZE), groundMaterial);
   ground.name = "Small ground";
   ground.position.y = -GROUND_HEIGHT * 0.5;
   ground.castShadow = false;
@@ -66,6 +58,7 @@ export function createBasicCubeScene(): {
 
   return {
     scene,
+    cube,
     metadata: Object.freeze({
       sceneName: "Hello Cube",
       instances: 2,

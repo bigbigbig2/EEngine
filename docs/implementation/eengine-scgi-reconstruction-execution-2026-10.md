@@ -461,3 +461,14 @@ A1退休随机4tap/8tap和spatialTaps，改在既有patch域确定性radial radi
 原失败留存且未放宽断言：旧 fixture 的PackedCamera命名、Node属性赋值、退休upload接口和112B裸snapshot地址需迁移；实例替换后物理槽可能变化，更新真实work slot并验证完整lineage变化，不假定固定槽复用。目录测试初始flags错误导致零记录已修fixture。多View scratch漏有效性与compact/physical错配由生产适配修复。Cornell smoke在切换AO/debug时发现configure等待error scopes中旧fence的collect会提前销毁新world，新增临时配置所有权与可控fence回归后原smoke通过。旧MinGW8不支持当前C++20 filesystem，LLVM23需本地TEMP目录；使用已校验Nyx源码及现有LLVM工具链构建当前cooker，再cook，不改算法/编译精度或旧producer兼容。
 
 R10已记录的低频多跳偏差、慢收敛、少量支持裂口和主表面点光阴影缺口仍存在；本次目标是迁入远程架构，不宣称这些画质目标已解决。未重新进行全场多跳truth、Unity同条件或正式热稳性能资格。
+
+
+U4合并提交`659e3f86`后继续合入远程`44f9ec29`（含U5与测试修复），保留四个窄包入口/root authoring API及remote source-lifecycle/source-publication/model-content oracle注册，不把本地SCGI注册覆盖成远程旧列表。Cornell使用公开GI settings与RenderDebugViewName，quality/motion/zoom诊断改接`NativeSurface`和按Scene选定的GI owner；不恢复SurfaceV4或全局`_scgi`。复核compact ordinal变化时旧invalidation affine不能认证另一lineage，代表校验增加旧facts完整lineage核对，真实cache测试改用物理槽17→compact0验证。
+
+最新U5集中检查：engine全量build（含四入口dist及types）、整个examples typecheck、Cornell typecheck/生产build、新鲜build:test、50项直接SCGI/public API/owner合同通过；满绑定生产17帧与multi-view重新通过。独立安装dist消费者通过：无源码alias/资源插件、3真实帧、portable-single/portable-pool/isolated-pthreads、动态WASM与实际image GPU编码，无page/GPU错误；Spark kernel明确使用现有local-evaluation，不声明授权生产分发。首次Vite/esbuild使用系统TEMP删除临时文件Access denied，保留失败日志，改进程TEMP至本地已存在目录后同构建通过，未改编译或quality设置。
+
+
+最新Cornell UI smoke复跑通过；迁移后的完整zoom诊断720p、15个pose、454真实提交，z18→95→18，field覆盖最低99.3955%、最远99.6878%，各pose unsupported0、focus稳定0/7/0，无page/GPU错误并dispose；保留field/coverage/valid-zero/raw/display截图及逐pose数据。该路径保留R10远景支持修复，截图仍有低频明暗块，不据coverage或有限积累宣布物理正确/无块。额外28项scene/source/View/query publication合同通过（与50项存在query lifetime重叠，不把重复执行当新增覆盖），未扫描整个测试目录。
+
+
+最终完整`scgi-production --timeout420000`重新通过29帧，包含4096×2160分片、full/stripe/remap、16SSBO/16sampled、AA/SSSR/太阳/VT、focus与真实camera分离、pre-submit abort/retry、通知失败隔离、device recovery、resize/cancel、scene switch与query retirement，不只compact slice。终审补上闲置View重配不能把旧screen epoch改标成其它View已推进的新scene epoch，加入明确CPU事务回归；receiver目录物理域binding上界在构造query任何buffer前拒绝。

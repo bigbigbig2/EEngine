@@ -190,6 +190,7 @@ export class ScgiQueryScene {
     const sourceBytes = Math.max(1, sourceCount) * 192 + receiverBytes;
     if (
       sourceBytes > profile.maximumBytes ||
+      receiverBytes > Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize) ||
       Math.max(1, sourceCount) * 176 >
         Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize)
     ) {

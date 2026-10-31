@@ -54,8 +54,11 @@ function productSections() {
     formatView = new DataView(formats.buffer);
   formatView.setUint16(0, 16, true);
   formatView.setUint16(2, 3, true);
-  formatView.setUint8(5, 6);
-  formatView.setUint8(10, 1); // Current Product ABI: Float32x3 position encoding.
+  formatView.setUint8(5, 12);
+  formatView.setUint8(10, 2);
+  for (let channel = 6; channel < 10; channel++) {
+    formatView.setUint8(channel, 255);
+  }
   const u32 = (values) => {
     const bytes = new Uint8Array(values.length * 4),
       view = new DataView(bytes.buffer);
@@ -125,7 +128,7 @@ function fakeModule(sections) {
     },
     _free() {},
     _eengine_web_geometry_cook_abi_version() {
-      return 6;
+      return 7;
     },
     _eengine_web_geometry_cook(address, bytes) {
       canonicalInput = heap.slice(address, address + bytes);

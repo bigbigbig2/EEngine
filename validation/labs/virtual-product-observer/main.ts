@@ -6,9 +6,13 @@ import {
   PerspectiveCamera,
   Renderer,
   Scene,
-  createDefaultWebCookWorker,
   loadModel as openModel,
-  loadProductModel,
+  type ModelAsset,
+  type ModelInstance
+} from "../../../engine/src/index.ts";
+import { loadProductModel } from "../../../engine/src/assets.ts";
+import {
+  createDefaultWebCookWorker,
   createOegPackSceneSource,
   webCookCatalogSceneFraming,
   load_oegpack_product,
@@ -16,10 +20,8 @@ import {
   resolveOegPackScenePackUrlV4,
   resolveWebCookRuntimeProfile,
   type OegPackProductAsset,
-  type ModelAsset,
-  type ModelInstance,
   type WebCookRuntimeAsset
-} from "../../../engine/src/index.ts";
+} from "../../../engine/src/assets.ts";
 import { createValidationController, type ValidationController } from "../../harness/browser.ts";
 import {
   attachGpuErrorCollection,

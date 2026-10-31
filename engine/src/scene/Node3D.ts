@@ -8,7 +8,7 @@ import { ChangeSignal } from "../core/Signal.js";
 let nextNodeId = 0;
 const worldScratch = mat4Identity();
 
-/** @internal The spatial edge used by an authored model part, not a proxy Node. */
+/** The spatial edge used by an authored model part, not a proxy Node. */
 export interface ModelNodeParent {
   readonly isModelNodeHandle: true;
   readonly owner: Node3D;
@@ -48,8 +48,10 @@ export class Node3D {
   #parentRevision = -1;
   /** @internal Registry notifications, not an application event bus. */
   readonly _onChildAdded = new ChangeSignal<Node3D, Node3D>();
+  /** @internal */
   readonly _onChildRemoved = new ChangeSignal<Node3D, Node3D>();
   readonly onTransformChanged = new ChangeSignal<Node3D>();
+  /** @internal */
   readonly _onReparented = new ChangeSignal<NodeReparentEvent>();
   declare readonly isNode3D: boolean;
 

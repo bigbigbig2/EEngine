@@ -7,6 +7,7 @@ import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js"
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { MemoryWebGeometryPageSpillStoreV1 } from "../../.test-dist/assets/geometry-product/WebGeometryPageSpillStoreV1.js";
 import { triangleProductFixture } from "../helpers/geometry-product-fixture.mjs";
+import { forestRegionTransforms } from "../../../examples/shared/forest.mjs";
 import {
   GPU_INSTANCE_RECORD_STRIDE,
   GPU_INSTANCE_RECORD_OFFSETS
@@ -91,12 +92,7 @@ export async function runSourcePublicationGpu(device) {
     renderer.fsr3_enabled = false;
     for (let region = 0; region < 10; region++) {
       const set = new InstanceSet(asset);
-      const transforms = new Float32Array(10_000 * 16);
-      for (let i = 0; i < 10_000; i++) {
-        transforms.set(identity, i * 16);
-        transforms[i * 16 + 12] = region * 200 + (i % 100);
-        transforms[i * 16 + 13] = Math.floor(i / 100);
-      }
+      const transforms = forestRegionTransforms(region);
       ids.push(set.addMany(transforms));
       regions.push(set);
       scene.add(set);

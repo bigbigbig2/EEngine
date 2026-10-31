@@ -705,3 +705,36 @@ test("SCGI configure candidates survive a previous fence settling during async a
   runtime.destroy();
   assert.equal(runtime.snapshot().totalBytes, 0);
 });
+
+test("SCGI reconfigure cannot relabel an idle View's old scene history", async () => {
+  const device = fakeDevice(),
+    runtime = new ScgiRuntime(device, 1);
+  const a = {},
+    b = {};
+  for (const scope of [a, b]) {
+    runtime.selectView(scope);
+    await runtime.configure(demand, scgiProfile);
+  }
+  const draw = (scopes, scene) => {
+    const command = scgiCommand(scgiGraphics(device));
+    for (const scope of scopes) {
+      runtime.selectView(scope);
+      const tx = runtime.prepare(command, { scene, view: 1 });
+      runtime.encode(tx);
+      scgiWriteKnown(tx, 1);
+    }
+    command.finish();
+  };
+  draw([a, b], 1);
+  draw([a], 2);
+  runtime.selectView(b);
+  await runtime.configure(demand, scgiProfile);
+  const command = scgiCommand(scgiGraphics(device));
+  const tx = runtime.prepare(command, { scene: 2, view: 1 });
+  assert.ok(tx.publication.previousNumeric, "shared world remains current");
+  assert.equal(tx.publication.previousWorldField, null, "idle View retains its own old scene epoch");
+  command.abort();
+  device.complete();
+  await flush();
+  runtime.destroy();
+});

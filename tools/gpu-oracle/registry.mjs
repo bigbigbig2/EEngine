@@ -18,15 +18,67 @@ export const oracles = Object.freeze([
     allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
     requiredFeatures: ["texture-formats-tier1"],
     timeoutMs: 180000,
-    description: "Production explicit View camera/target/history ownership, same-frame transaction and retirement."
+    description:
+      "Production explicit View camera/target/history ownership, same-frame transaction and retirement."
   }),
   Object.freeze({ name: "scgi-r8-demand", file: "engine/tests/oracle/scgi-r8-demand-gpu.mjs", url: "/engine/tests/oracle/scgi-r8-demand-gpu.mjs", entry: "runScgiR8DemandGpuOracle", description: "R8 exact spatially distributed demand priorities, complete-domain GPU bijection and bounded counts." }),
   Object.freeze({ name: "scgi-r7", file: "engine/tests/oracle/scgi-r7-gpu.mjs", url: "/engine/tests/oracle/scgi-r7-gpu.mjs", entry: "runScgiR7GpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 120000, description: "R7 compact valid probes, exact GPU counts, complete directions and cooperative signed HDR project vs independent oracle." }),
   Object.freeze({ name: "scgi-r6-production", file: "engine/tests/oracle/scgi-production-gpu.mjs", url: "/engine/tests/oracle/scgi-production-gpu.mjs", entry: "runScgiR6ProductionGpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 300000, allowPrefixes: [".local/extreme-web-asset/", "engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"], description: "R6 actual max-binding Native/material/VT/SSSR/sun and full/stripe/remap closure; not the independent 4K/full-fault matrix." }),
   Object.freeze({ name: "scgi-r6", file: "engine/tests/oracle/scgi-r6-gpu.mjs", url: "/engine/tests/oracle/scgi-r6-gpu.mjs", entry: "runScgiR6GpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "R6 compact references, independent nonconstant Native bilinear/shaded-normal/HDR, committed spatial seed and thin-surface rejection." }),
   Object.freeze({ name: "scgi-r5", file: "engine/tests/oracle/scgi-r5-gpu.mjs", url: "/engine/tests/oracle/scgi-r5-gpu.mjs", entry: "runScgiR5GpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 180000, description: "R5 independent f64 temporal streams and integer Kronecker sampling on real production GPU owners." }),
-  Object.freeze({ name: "ao-lighting-consumers", file: "engine/tests/oracle/ao-lighting-consumers-gpu.mjs", url: "/engine/tests/oracle/ao-lighting-consumers-gpu.mjs", entry: "runAoLightingConsumersGpu", description: "Pinned XeGTAO bent micro visibility/min composition and SCGI transport appearance boundary vs independent f64." }),
-  Object.freeze({ name: "devtools-ui", file: "engine/tests/oracle/devtools-ui-gpu.mjs", url: "/engine/tests/oracle/devtools-ui-gpu.mjs", entry: "runDevToolsUiGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 120000, description: "Independent DOM/Canvas UI against real Renderer, bounded queries, typed control submit/abort, Capture, debug views and recovery." }),
+
+  Object.freeze({
+    name: "source-lifecycle",
+    file: "engine/tests/oracle/source-lifecycle-gpu.mjs",
+    url: "/engine/tests/oracle/source-lifecycle-gpu.mjs",
+    entry: "runSourceLifecycleGpu",
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    requiredFeatures: ["texture-formats-tier1"],
+    timeoutMs: 180000,
+    description:
+      "Real source transaction abort/retry, late withdrawal, isolated query snapshot and same-facade device recovery over shared content."
+  }),
+  Object.freeze({
+    name: "source-publication",
+    file: "engine/tests/oracle/source-publication-gpu.mjs",
+    url: "/engine/tests/oracle/source-publication-gpu.mjs",
+    entry: "runSourcePublicationGpu",
+    allowPrefixes: ["engine/tests/helpers/", "engine/src/render/assets/", "examples/shared/forest.mjs"],
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1", "indirect-first-instance"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description:
+      "Formal 100k forest source publication, content admission, incremental motion, middle-region unload and real GPU retirement."
+  }),
+  Object.freeze({
+    name: "model-content-browser",
+    file: "engine/tests/oracle/model-content-browser.mjs",
+    url: "/engine/tests/oracle/model-content-browser.mjs",
+    entry: "runModelContentBrowser",
+    timeoutMs: 60000,
+    allowPrefixes: ["engine/tests/helpers/", "engine/src/assets/web-cook/wasm/vendor/"],
+    description:
+      "Actual browser Worker/WASM and OPFS content leases, independent page transfer, image reread, compact model and final cancellation."
+  }),
+  Object.freeze({
+    name: "ao-lighting-consumers",
+    file: "engine/tests/oracle/ao-lighting-consumers-gpu.mjs",
+    url: "/engine/tests/oracle/ao-lighting-consumers-gpu.mjs",
+    entry: "runAoLightingConsumersGpu",
+    description:
+      "Pinned XeGTAO bent micro visibility/min composition and SCGI transport appearance boundary vs independent f64."
+  }),
+  Object.freeze({
+    name: "devtools-ui",
+    file: "engine/tests/oracle/devtools-ui-gpu.mjs",
+    url: "/engine/tests/oracle/devtools-ui-gpu.mjs",
+    entry: "runDevToolsUiGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description:
+      "Independent DOM/Canvas UI against real Renderer, bounded queries, typed control submit/abort, Capture, debug views and recovery."
+  }),
+
   Object.freeze({
     name: "devtools-work",
     file: "engine/tests/oracle/devtools-work-gpu.mjs",

@@ -131,7 +131,12 @@ export async function runScgiCacheGpuOracle(device) {
     command.uploadRegions(upload);
     if (options.representatives) {
       const { invalidator, source, material } = options.representatives;
-      const snapshot = await ScgiReceiverSnapshot.create(device, source.count);
+      const snapshot = await ScgiReceiverSnapshot.create(
+        device,
+        source.count,
+        undefined,
+        source.physicalSlots
+      );
       snapshot.encode(command, source.sourceSnapshot, source.identitySnapshot, material);
       owner.runtime.attachReceiverSnapshot(tx, snapshot);
       command.observeSubmission({
@@ -477,7 +482,7 @@ export async function runScgiCacheGpuOracle(device) {
         boundsMax: [1, 1, 1],
         currentObjectToWorld: matrix,
         previousObjectToWorld: matrix,
-        instanceSetGeneration: 1
+        instanceLifetimeGeneration: 1
       })
     );
     const lineageBuffer = buffer(new Uint32Array([1, 1, 0, 1]));
@@ -487,12 +492,14 @@ export async function runScgiCacheGpuOracle(device) {
     const materialBuffer = buffer(nativeWords);
     const source = {
       count: 1,
+      physicalSlots: new Uint32Array([17]),
       sourceSnapshot: sourceBuffer,
       identitySnapshot: lineageBuffer,
       assertCurrent() {}
     };
     const exact = request();
     const exactWords = new Uint32Array(exact.buffer, exact.byteOffset, exact.byteLength / 4);
+    exactWords[7] = 17;
     exactWords[12] = 0;
     exactWords[13] = 0;
     nativeWords[9] = 1;
@@ -507,7 +514,7 @@ export async function runScgiCacheGpuOracle(device) {
     });
     check(
       state.live.length === 1 && state.live[0].count === 2,
-      "current exact representative survives validation"
+      "current exact physical-slot17 representative survives compact-ordinal0 validation"
     );
     const movedMatrix = [...matrix];
     movedMatrix[12] = 0.5;
@@ -522,7 +529,7 @@ export async function runScgiCacheGpuOracle(device) {
       boundsMax: [1, 1, 1],
       currentObjectToWorld: movedMatrix,
       previousObjectToWorld: matrix,
-      instanceSetGeneration: 1
+      instanceLifetimeGeneration: 1
     });
     device.queue.writeBuffer(sourceBuffer, 0, movedSource);
     state = await step(owner, 3, [], {

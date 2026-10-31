@@ -11,25 +11,49 @@ function fixture(read) {
   const owner = new TextureResidency({ device });
   owner.prepare = async () => undefined;
   const command = { device, closed: false, onAborted: new ChangeSignal(), onFinished: new ChangeSignal() };
-  const closed = [], recorded = [];
-  owner.transcoder = { record() { return "recorded"; } };
+  const closed = [],
+    recorded = [];
+  let prepared = false;
+  owner.transcoder = {
+    async prepare() {
+      await Promise.resolve();
+      prepared = true;
+    },
+    record() {
+      assert.equal(prepared, true, "pipeline preparation precedes recording");
+      return "recorded";
+    }
+  };
   const materials = [0, 1, 2, 3].map((id) => {
     const material = {};
     const source = {
       directory: { planes: [{ target: "bc7-rgb", mips: "runtime" }], items: [{ id, plane: 0, x: 0, y: 0 }] },
       async read(ids, signal) {
         await read(id, signal);
-        return [{ close() { closed.push(id); } }];
+        return [
+          {
+            close() {
+              closed.push(id);
+            }
+          }
+        ];
       }
     };
     const layout = { plane: 0, levels: [{ mip: 0 }], bytesPerLayer: 16 };
-    const entry = { staging: command, product: { source, planes: [layout] }, planes: [{ layout, segment: { texture: {} }, layer: id }] };
+    const entry = {
+      staging: command,
+      product: { source, planes: [layout] },
+      planes: [{ layout, segment: { texture: {} }, layer: id }]
+    };
     owner.materials.set(material, { entries: [entry] });
     return material;
   });
   let tail = Promise.resolve();
   const batch = (record) => {
-    const next = tail.then(async () => { recorded.push(1); record({}); });
+    const next = tail.then(async () => {
+      recorded.push(1);
+      record({});
+    });
     tail = next;
     return next;
   };
@@ -37,7 +61,8 @@ function fixture(read) {
 }
 
 test("resident bootstrap overlaps at most two CPU reads while retaining every item through GPU batch completion", async () => {
-  let active = 0, peak = 0;
+  let active = 0,
+    peak = 0;
   const f = fixture(async () => {
     peak = Math.max(peak, ++active);
     await new Promise((resolve) => setTimeout(resolve, 5));

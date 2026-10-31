@@ -20,6 +20,8 @@ verifies:
     - engine/src/gpu/InstanceSlotTable.ts
     - engine/src/loaders/loadProductModel.ts
     - engine/src/loaders/loadModel.ts
+    - engine/src/assets.ts
+    - engine/src/integration.ts
     - engine/src/assets/geometry-product/ReusableGeometryProducts.ts
     - engine/src/assets/geometry-product/SceneGeometryCanonicalizerV1.ts
     - engine/src/gpu/GeometryProductAdmission.ts
@@ -56,6 +58,8 @@ verifies:
 # Virtual Assets
 
 ## 当前 owner 与生产连接
+
+U5 对外入口现为同一个 eengine 包：root 为 loadModel/ModelAsset/ModelInstance/InstanceSet 和普通对象；`assets` 承接 loadProductModel、高级导入/authoring/Worker 配置，`integration` 只公开 CPU RenderSource 合同与 flags。没有从主入口暴露 GPU instance patch/handle、worker transport 或 page scheduler；没有新的 upload/resync facade。库的四入口共享 chunks，d.ts、Worker/动态模块/WASM 和来源 notices 随 dist 交付；实际验证及未通过项只读用户世界执行第15节。
 
 2026-10-31 U3 已将普通Mesh、GLB Worker/ModelAsset、compact ModelInstance、InstanceSet/external及offline Product切换到同一生产链：ScenePublication持有独立world cursor/成员，GpuModelResidency按同一Renderer/device epoch内的真实内容共享admission/streaming与独立reader lease，GpuRenderWorld/GpuScene只发布正式Product与fenced physical实例域。主/阴影/LOD/Surface/VSM和query/SCGI使用一致active-slot/lineage语义；query捕获本世界完整成员。用户使用scene.add/remove和renderer.prepare，render自动开始冷准备；删除普通Scene的GpuSceneAdapter/package binding、SceneResidencyManifest、显式upload/resync/command-patch及GPU checkpoint recovery owner。恢复保持Renderer facade，替换device epoch并重放当前CPU真值。U4的显式View隔离与同帧执行见[用户世界执行第14节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#14-u4-实施与集中复核2026-11-01)；U3的能力、成本、失败边界与真实GPU验证只读[用户世界执行第13节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#13-u3-实施结果2026-10-31)。
 

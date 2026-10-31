@@ -5,6 +5,7 @@ import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook
 import { ImageTexturePages } from "../../.test-dist/assets/ImageTexturePages.js";
 import { VirtualTextureResidency } from "../../.test-dist/gpu/VirtualTextureResidency.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
+import { RendererInstrumentation } from "../../.test-dist/devtools/RendererInstrumentation.js";
 globalThis.GPUBufferUsage ??= { COPY_SRC: 1, COPY_DST: 2, STORAGE: 4, MAP_READ: 8, INDIRECT: 16 };
 globalThis.GPUMapMode ??= { READ: 1, WRITE: 2 };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -48,6 +49,7 @@ function fixture(cold) {
   };
   const textures = [];
   const graphics = {
+    instrumentation: new RendererInstrumentation(),
     resource_accounting: new ResourceAccounting(),
     device: {
       features: new Set(["texture-compression-bc"]),
@@ -114,12 +116,14 @@ function fixture(cold) {
       aborted = [],
       before = [],
       operations = [],
+      observers = [],
       done = deferred();
     const copies = [];
     return {
       device: graphics.device,
       closed: false,
       gpuDone: done.promise,
+      observeSubmission(observer) { observers.push(observer); },
       copies,
       onBeforeFinish: { addOne: (fn) => before.push(fn) },
       onFinished: { addOne: (fn) => finished.push(fn) },
@@ -152,10 +156,12 @@ function fixture(cold) {
         before.forEach((fn) => fn());
         operations.forEach((fn) => fn());
         this.closed = true;
+        observers.forEach((observer) => observer.submitted(this.gpuDone));
         finished.forEach((fn) => fn());
       },
       abort() {
         this.closed = true;
+        observers.forEach((observer) => observer.aborted());
         aborted.forEach((fn) => fn());
       },
       complete() {
@@ -200,7 +206,7 @@ test("new image VT keeps query demand fair under primary pressure", async () => 
     assert.equal(granted.size, query.length);
     observe([], 80, true);
     assert.ok(primary.every((page) => vt.desired.has(page)));
-  } finally { vt.destroy(); await tick(); }
+  } finally { vt.destroy(); f.graphics.instrumentation.destroy(); await tick(); }
 });
 
 test("new image VT hidden tail abort waits for its producer and retires ready leases", async () => {
@@ -221,7 +227,7 @@ test("new image VT hidden tail abort waits for its producer and retires ready le
     await tick(); await tick();
     assert.equal(vt.sourceCount, 0);
     assert.ok(cold.leases.every((lease) => lease.closed));
-  } finally { finish.resolve(); vt.destroy(); await tick(); }
+  } finally { finish.resolve(); vt.destroy(); f.graphics.instrumentation.destroy(); await tick(); }
 });
 
 test("new image VT NPOT parent closure and failed encoder return free slots", async () => {
@@ -246,7 +252,7 @@ test("new image VT NPOT parent closure and failed encoder return free slots", as
     command.abort();
     assert.equal(pool.free.length, before);
     assert.equal(vt.mappingGeneration(), 1);
-  } finally { vt.destroy(); await tick(); }
+  } finally { vt.destroy(); f.graphics.instrumentation.destroy(); await tick(); }
 });
 
 test("dispatched image loads survive transient feedback and cancel on a new view", async () => {
@@ -298,7 +304,7 @@ test("dispatched image loads survive transient feedback and cancel on a new view
     assert.equal(vt.batches.size, 0);
   } finally {
     requests.forEach(({ gate }) => gate.resolve());
-    vt.destroy();
+    vt.destroy(); f.graphics.instrumentation.destroy();
     await tick();
     assert.ok(cold.leases.every((lease) => lease.closed));
   }

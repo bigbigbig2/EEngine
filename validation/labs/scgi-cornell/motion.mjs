@@ -61,7 +61,7 @@ try {
   const instrument = `
 import { ScgiRuntime as DiagRuntime } from "/@fs/${root}/engine/src/render/gi/ScgiRuntime.ts";
 import { unpackScgiIrradiance as diagUnpack } from "/@fs/${root}/engine/src/render/gi/ScgiAbi.ts";
-import { SurfaceV4 as DiagSurface } from "/@fs/${root}/engine/src/render/surface/SurfaceV4.ts";
+import { NativeSurface as DiagSurface } from "/@fs/${root}/engine/src/render/surface/NativeSurface.ts";
 let diagHdr;
 const originalSurface = DiagSurface.prototype.encode;
 DiagSurface.prototype.encode = function (e) {
@@ -239,7 +239,7 @@ async function diagSnapshot(images = false) {
     },
     probes,
     frame: renderer.frame_count,
-    queryRevision: renderer._scgi.queryRevision,
+    queryRevision: renderer.worldStates.get(scene).scgi.queryRevision,
     epochs: Array.from(wu.slice(0, 8)),
     counters: Array.from(
       su.slice(

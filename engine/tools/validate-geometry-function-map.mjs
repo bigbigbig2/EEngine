@@ -126,7 +126,7 @@ export async function auditGeometryFunctionMap({ upstreamGeometryRoot = process.
 
   const shaderSources = new Map([
     ["hierarchy", await readUtf8(join(repoDir, "engine", "src", "shaders", "hierarchical_work_generation.ts")) + await readUtf8(join(repoDir, "engine", "src", "shaders", "hierarchy_lod.ts"))],
-    ["meshlet", await readUtf8(join(repoDir, "engine", "src", "shaders", "virtual_geometry_work.ts"))],
+    ["meshlet", await readUtf8(join(repoDir, "engine", "src", "shaders", "virtual_geometry_work.ts")) + await readUtf8(join(repoDir, "engine", "src", "shaders", "hierarchy_lod.ts"))],
     ["raster", await readUtf8(join(repoDir, "engine", "src", "shaders", "native_visibility.ts"))]
   ]);
   const gpuResults = [];

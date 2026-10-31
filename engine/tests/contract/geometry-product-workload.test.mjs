@@ -116,12 +116,12 @@ test("resident page validates the hierarchy count before trusting its exact work
   const uvPage = page.slice();
   const uvView = new DataView(uvPage.buffer);
   for (let vertex = 0; vertex < 3; vertex++) {
-    for (let axis = 0; axis < 3; axis++) uvView.setFloat32(116 + vertex * 20 + axis * 4, 0, true);
-    uvView.setUint16(116 + vertex * 20 + 16, 0x3c00, true);
-    uvView.setUint16(116 + vertex * 20 + 18, 0x3c00, true);
+    for (let axis = 0; axis < 3; axis++) uvView.setFloat32(116 + (axis * 3 + vertex) * 4, 0, true);
+    uvView.setUint16(116 + 16 * 3 + vertex * 4, 0x3c00, true);
+    uvView.setUint16(116 + 16 * 3 + vertex * 4 + 2, 0x3c00, true);
   }
   assert.equal(prepareProductResidentAttributes(uvDescriptor, 0, uvPage.buffer).rawPayloadBytes, 176);
-  uvView.setUint16(132, 0x7c00, true);
+  uvView.setUint16(116 + 16 * 3, 0x7c00, true);
   assert.throws(() => prepareProductResidentAttributes(uvDescriptor, 0, uvPage.buffer), /nonfinite UV/);
   const bad = { ...descriptor, assetRecords: descriptor.assetRecords.slice(), hierarchyNodes: descriptor.hierarchyNodes.slice() };
   new DataView(bad.hierarchyNodes.buffer).setUint32(44, (1 << 25) | 1, true);

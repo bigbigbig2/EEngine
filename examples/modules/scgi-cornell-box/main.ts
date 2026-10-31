@@ -6,13 +6,11 @@ import {
   Scene,
   TextureImage,
   Texture,
-  type RenderDebugView
-} from "../../../engine/src/index.ts";
-import { Sampler2D } from "../../../engine/src/texture/Sampler2D.ts";
-import {
+  type RenderDebugViewName,
   surfaceCacheGiSettings,
   type SurfaceCacheGiSettings
-} from "../../../engine/src/render/gi/SurfaceCacheGiSettings.ts";
+} from "../../../engine/src/index.ts";
+import { Sampler2D } from "../../../engine/src/texture/Sampler2D.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { COLOR_VIEWS, GI_VIEWS, resolveViewSelection, viewDescription } from "./views.ts";
 
@@ -220,7 +218,7 @@ function applySettings(): boolean {
   });
   renderer.render_debug_view = (
     ["depth", "velocity"].includes(view) ? view : view === "ao" ? "ambient-occlusion" : "none"
-  ) as RenderDebugView;
+  ) as RenderDebugViewName;
   const temporal = temporalRequested && COLOR_VIEWS.has(view);
   renderer.fsr3_enabled = temporal;
   renderer.temporal_jitter_enabled = temporal;

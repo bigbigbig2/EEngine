@@ -1,13 +1,18 @@
-import type { ImageKernelSource } from "../../engine/src/gpu/ImageTextureTranscoder.ts";
+import type { ImageKernelSource } from "../../engine/src/assets.ts";
 
 /** Evaluation examples use locally fetched upstream source, never a public CDN
  * fallback. Deployments must supply kernels under their applicable Spark rights. */
 export async function exampleImageKernels(): Promise<ImageKernelSource> {
   const response = await fetch("/__image-kernels/identity.json");
-  if (!response.ok) throw new Error("Image kernels unavailable: prepare local Spark sources or configure authorized deployment kernels");
+  if (!response.ok)
+    throw new Error(
+      "Image kernels unavailable: prepare local Spark sources or configure authorized deployment kernels"
+    );
   const identity = await response.json();
-  if (identity.revision !== "b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf" ||
-      !["local-evaluation", "authorized-production"].includes(identity.scope)) {
+  if (
+    identity.revision !== "b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf" ||
+    !["local-evaluation", "authorized-production"].includes(identity.scope)
+  ) {
     throw new Error("Example image kernel profile mismatch");
   }
   const shaders = {} as Record<keyof ImageKernelSource["shaders"], string>;

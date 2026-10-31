@@ -17,13 +17,13 @@ import { readFile } from "node:fs/promises";
 
 async function loadArtifact() {
   const wasm = await readFile(
-    new URL("../../src/assets/web-cook/wasm/vendor/eengine-web-geometry-cooker.wasm", import.meta.url),
+    new URL("../../src/assets/web-cook/wasm/vendor/eengine-web-geometry-cooker.wasm", import.meta.url)
   );
   return Module({
     instantiateWasm(info, receive) {
       WebAssembly.instantiate(wasm, info).then((result) => receive(result.instance));
       return {};
-    },
+    }
   });
 }
 
@@ -38,8 +38,8 @@ function triangleCanonical() {
       attributeMask: 1,
       generateNormals: true,
       vertices,
-      indices: Uint32Array.from([0, 1, 2]),
-    },
+      indices: Uint32Array.from([0, 1, 2])
+    }
   ]);
 }
 
@@ -68,18 +68,18 @@ test("memory page spill is checksum-verified, bounded, and generation-scoped", a
       ...new Uint8Array(
         createHash("sha256")
           .update(new Uint8Array(page(0x2a)))
-          .digest(),
-      ),
-    ],
+          .digest()
+      )
+    ]
   );
   await assert.rejects(
     () => store.put({ ...key(), decodedHash128: new Uint8Array(16).fill(3), bytes: page(0x2b) }),
-    /collides|different payload/i,
+    /collides|different payload/i
   );
   assert.equal(
     await store.read({ ...key(), sessionGeneration: 5 }),
     null,
-    "old generation must not hit a new generation",
+    "old generation must not hit a new generation"
   );
   const evidence = store.evidence();
   assert.equal(evidence.ownerCount, 1);
@@ -94,7 +94,7 @@ test("memory page spill rejects a partial budget before publication", async () =
   const store = new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 262144 + 143 });
   await assert.rejects(
     () => store.put({ ...key(), decodedHash128: new Uint8Array(16), bytes: page(1) }),
-    /maxBytes/i,
+    /maxBytes/i
   );
   assert.equal(store.evidence().ownerCount, 0);
   assert.equal(store.evidence().currentBytes, 0);
@@ -156,7 +156,7 @@ class FakeDirectory {
         if (value === null) directory.files.delete(name);
         else directory.files.set(name, value);
       },
-      configurable: true,
+      configurable: true
     });
     return handle;
   }
@@ -166,12 +166,27 @@ class FakeDirectory {
 }
 
 test("OPFS concurrent release and disposal debit ownership exactly once", async () => {
+  const directory = new FakeDirectory();
+  let complete;
+  const barrier = new Promise((resolve) => {
+    complete = resolve;
+  });
+  let removing = 0;
+  const remove = directory.removeEntry.bind(directory);
+  directory.removeEntry = async (name) => {
+    assert.equal(++removing, 1, "one file deletion may be in flight");
+    await barrier;
+    await remove(name);
+  };
   const store = new OpfsWebGeometryPageSpillStoreV1({
-    directory: new FakeDirectory(),
-    maxBytes: 262144 + 144,
+    directory,
+    maxBytes: 262144 + 144
   });
   await store.put({ ...key(), decodedHash128: new Uint8Array(16), bytes: page(3) });
-  await Promise.all([store.release(key()), store.dispose()]);
+  const retirement = Promise.all([store.release(key()), store.release(key()), store.dispose()]);
+  await Promise.resolve();
+  complete();
+  await retirement;
   assert.equal(store.evidence().currentBytes, 0);
   assert.equal(store.evidence().ownerCount, 0);
   assert.equal(store.evidence().releases, 1);
@@ -187,19 +202,19 @@ test("identical canonical content in different planner partitions has distinct s
     sourceIdentityHash: new Uint8Array(32).fill(4),
     revision: 0,
     maxDecodedProductBytes: 262144,
-    sceneAssetIndices: [0],
+    sceneAssetIndices: [0]
   };
   const a = await planWasmGeometryProductRevisionV1(module, triangleCanonical(), recipe, {
     ...options,
-    partitionIdentity: "morton:shard-a",
+    partitionIdentity: "morton:shard-a"
   });
   const b = await planWasmGeometryProductRevisionV1(module, triangleCanonical(), recipe, {
     ...options,
-    partitionIdentity: "morton:shard-b",
+    partitionIdentity: "morton:shard-b"
   });
   const repeated = await planWasmGeometryProductRevisionV1(module, triangleCanonical(), recipe, {
     ...options,
-    partitionIdentity: "morton:shard-a",
+    partitionIdentity: "morton:shard-a"
   });
   assert.notDeepEqual(a.productId, b.productId);
   assert.deepEqual(a.productId, repeated.productId);
@@ -213,7 +228,7 @@ test("OPFS envelope re-reads exact bytes and rejects corruption", async () => {
   const store = new OpfsWebGeometryPageSpillStoreV1({
     directory,
     maxBytes: 2 * (262144 + 144),
-    namespace: "test-pages",
+    namespace: "test-pages"
   });
   const artifact = await store.put({ ...key(), decodedHash128: new Uint8Array(16).fill(8), bytes: page(5) });
   const filename = [...directory.files.keys()][0];
@@ -238,7 +253,7 @@ test("plan-backed Product reads through spill and returns a stable copy after tr
   assert.equal(
     typeof module._eengine_web_geometry_cook_release_page,
     "function",
-    "checked-in WASM artifact must carry the Phase D release hook",
+    "checked-in WASM artifact must carry the Phase D release hook"
   );
   const store = new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 2 * (262144 + 144) });
   const revision = await planWasmGeometryProductRevisionV1(
@@ -253,8 +268,8 @@ test("plan-backed Product reads through spill and returns a stable copy after tr
       revision: 1,
       sessionGeneration: 17,
       spillStore: store,
-      maxDecodedProductBytes: 2 * 262144,
-    },
+      maxDecodedProductBytes: 2 * 262144
+    }
   );
   try {
     const [first, concurrent] = await Promise.all([revision.readPage(0), revision.readPage(0)]);
@@ -263,7 +278,7 @@ test("plan-backed Product reads through spill and returns a stable copy after tr
     assert.deepEqual(
       new Uint8Array(concurrent.bytes),
       firstBytes,
-      "same-page concurrent demand must share one cook",
+      "same-page concurrent demand must share one cook"
     );
     structuredClone(first.bytes, { transfer: [first.bytes] });
     const second = await revision.readPage(0);
