@@ -1,5 +1,5 @@
 // @ts-expect-error Shared build tooling is plain ESM.
-import { imageWorkerAssets } from "../../../OEngine/tools/image-worker-assets-plugin.mjs";
+import { imageWorkerAssets } from "../../../engine/tools/image-worker-assets-plugin.mjs";
 import { imageKernelsPlugin } from "../../shared/image-kernels-plugin";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +22,7 @@ export default defineConfig({
       "Cross-Origin-Opener-Policy": "same-origin",
       "Cross-Origin-Embedder-Policy": "require-corp"
     },
-    fs: { allow: [examplesRoot, resolve(examplesRoot, "../OEngine")] }
+    fs: { allow: [examplesRoot, resolve(examplesRoot, "../engine")] }
   },
   build: {
     sourcemap: true,

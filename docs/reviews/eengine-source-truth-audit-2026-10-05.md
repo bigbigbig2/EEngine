@@ -4,7 +4,7 @@ state: history
 ---
 # EEngine 源码真值审计报告
 
-- 审计对象：`D:\code\EEngine`，`OEngine/src`（581 个 `.ts`，132,841 行；WGSL 全部以 TS 字符串生成器存在，无独立 `.wgsl`）
+- 审计对象：`D:\code\EEngine`，`engine/src`（581 个 `.ts`，132,841 行；WGSL 全部以 TS 字符串生成器存在，无独立 `.wgsl`）
 - 基线 revision：`09449d6d`（2026-10-05 14:01，工作区 clean）
 - 审计方式：**只读源码逐行核对 + 静态计数 + 结构成本推导**
 - 审计约束（用户指定）：**未运行任何代码、测试、构建、benchmark、浏览器宿主；未修改、未新增、未删除任何既有文件**。本报告是本次审计唯一新增的文件。
@@ -36,7 +36,7 @@ state: history
 6. 默认配置下 FSR3 / Bloom / XeGTAO / VSM 全链每帧无条件执行，且 `renderScale = 1` 时 FSR3 在 1:1 分辨率上跑完整 upscaler（`RendererCore.ts:359-360`，`Fsr3UpscalerRuntime.ts:213-307`）。
 7. 集群 fallback 路径在每个 shading sample 上遍历全 active light list（`SurfaceLightingWorkPass.ts:200-217`）。
 8. 73 个 `.ts` 文件（14,710 行）无人 import（其中约 8 个是合法入口 barrel/worker）。
-9. 同一 ABI 结构体在多处独立定义（`LightList` ×4、`OEngineDrawIndirectArgs` ×4、VSM page record ×6、`AppearanceRoute` ×3、28 个重名 WGSL struct），且**没有任何生成器断言 TS↔WGSL 的 size/stride/offset 一致**（§12.6）。
+9. 同一 ABI 结构体在多处独立定义（`LightList` ×4、`EEngineDrawIndirectArgs` ×4、VSM page record ×6、`AppearanceRoute` ×3、28 个重名 WGSL struct），且**没有任何生成器断言 TS↔WGSL 的 size/stride/offset 一致**（§12.6）。
 
 **待测结论（源码可证形状，数值需实机）**
 
@@ -116,7 +116,7 @@ Renderer.render(camera, scene, dt)                        RendererCore.ts:1310
 ├─ FrameCoordinator.canBeginFrame（in-flight ≤ 2 背压）    FrameCoordinator.ts:32-34
 ├─ SurfaceWorkRuntime.canPrepareFrame                      RendererCore.ts:1315
 ├─ Profiler.beginFrame + FrameCoordinator.beginFrame       RendererCore.ts:1343-1344
-├─ 单 CommandEncoder 建立（全帧唯一）                      ShadeGPUCommandContext.ts:165
+├─ 单 CommandEncoder 建立（全帧唯一）                      GPUCommandContext.ts:165
 ├─ scene-prepare：radiometry/temporal/hzb/surface/fsr3 prepare  RendererCore.ts:1355-1500
 ├─ ViewContext.obtain + view.update                        RendererCore.ts:1410-1427
 ├─ FrameProgramCache.getOrCreate(20 字段 key)              RendererCore.ts:1556-1574
@@ -127,7 +127,7 @@ Renderer.render(camera, scene, dt)                        RendererCore.ts:1310
 └─ commit：fsr3 / surfaceWork / radiometry / temporal / environment / streaming
 ```
 
-**同步边界**：全帧只有 1 个 `GPUCommandEncoder`、1 次 `queue.submit`（`FrameCoordinator.ts:64-88`，`ShadeGPUCommandContext.finish`）。`gpuDone` 只是 `onSubmittedWorkDone()` 的 Promise，用于资源退休；**没有任何本帧 GPU→CPU→GPU 的可见性回读**，符合红线要求。
+**同步边界**：全帧只有 1 个 `GPUCommandEncoder`、1 次 `queue.submit`（`FrameCoordinator.ts:64-88`，`GPUCommandContext.finish`）。`gpuDone` 只是 `onSubmittedWorkDone()` 的 Promise，用于资源退休；**没有任何本帧 GPU→CPU→GPU 的可见性回读**，符合红线要求。
 
 ### 2.2 非 Surface 阶段（每帧一次）
 
@@ -212,7 +212,7 @@ Renderer.render(camera, scene, dt)                        RendererCore.ts:1310
 | BindGroup 请求（Surface scratch 路径） | **≈ 6,000 ~ 9,000** | 每 pass 2–4 次 `obtainBindGroup`；另有 ~46 次绕过缓存直接 `createBindGroup` |
 | Pipeline 切换 | **≈ 2,400 + 光栅切换** | 每 pass 至少 1 次 `setPipeline`；光栅按 `programs×2×sizes` 再切 |
 | GPU timestamp | **0（默认）** | `FrameProfiler.enabled = false`；开启后每 pass 2 个 → ~4,800 个/帧，超出单页 1024 pass 容量（需 3 页） |
-| uniform staging write | **≈ 600+** | 每次 `writeBuffer` = 1 次 staging 分配 + `queue.writeBuffer` + 1 次 `copyBufferToBuffer`（`ShadeGPUCommandContext.ts:438-450`） |
+| uniform staging write | **≈ 600+** | 每次 `writeBuffer` = 1 次 staging 分配 + `queue.writeBuffer` + 1 次 `copyBufferToBuffer`（`GPUCommandContext.ts:438-450`） |
 
 **同一帧在 4K（3840×2160）下**：`tileCount = 129,600` → `batchCount ≈ 184` → **≈ 9,000 compute pass / 帧**。envelope 是分辨率无关的常数，而 tile 数随像素线性增长，所以 **pass 数随分辨率线性膨胀**。
 
@@ -383,13 +383,13 @@ Surface 每批次的 5 个 finalize/1-workgroup 节点、11 个 demand stage、7
 
 | 记录 | stride | 死宽 / 空洞 |
 |---|---|---|
-| `OEngineInstanceRecord` | 176 B | 静态 64 + 动态 112 |
+| `EEngineInstanceRecord` | 176 B | 静态 64 + 动态 112 |
 | `GpuGeometryRecord` | 240 B | 尾部 4 B pad |
 | `GpuClusterRecord` | 128 B | 36–47 的 12 B 空洞 |
 | `GpuMeshletRecord` | 128 B | 120–127 的 8 B 空洞 |
-| `OEngineMaterialVisibilityRecord` | 272 B | 尾 4 B pad；`reserved0` 无 shader 读 |
-| `OEngineClosureMaterialRecord` | 272 B | 5×4 B `_pad` 死宽；与 route 5..9 重复编码同一组 texture 信息 |
-| `OEngineShadingMaterialRecord` | 592 B | `_temporal_pad1/2` 8 B 死宽 |
+| `EEngineMaterialVisibilityRecord` | 272 B | 尾 4 B pad；`reserved0` 无 shader 读 |
+| `EEngineClosureMaterialRecord` | 272 B | 5×4 B `_pad` 死宽；与 route 5..9 重复编码同一组 texture 信息 |
+| `EEngineShadingMaterialRecord` | 592 B | `_temporal_pad1/2` 8 B 死宽 |
 | `SurfaceGeometryRecord` | 128 B hot + 528 B cold 预留/target | `identity.yzw`、`metrics.zw`、cold 只在冷路径读 |
 | `SurfaceSignalStore` entry | 352 B | 81–87 共 **28 B 未使用**；key 72 w 中 64 w 只服务 hash+equality |
 | `SurfaceFieldStore` entry | 256 B | 60–63 共 **16 B 未使用** |
@@ -454,7 +454,7 @@ batchCount = ceil(129600 / 707) = 184 @4K
 | pass 数 | ×46 | 48 pass/批次 |
 | clearBuffer | 46 × 6 = 276 次（≈280 MB 写入） | workspace reset 4 段（≈4 MB/批次）+ demand reset 2 段（≈2.1 MB/批次） |
 | copyBufferToBuffer | 46 × 5 = 230 次 | 其中多数是 16 B 的间接参数发布 |
-| staging uniform write | ~600 次 | 每次都走 staging + copy（`ShadeGPUCommandContext.ts:438-450`） |
+| staging uniform write | ~600 次 | 每次都走 staging + copy（`GPUCommandContext.ts:438-450`） |
 | JS 对象分配 | ~1,700 个 node + 标签字符串、~6,000 个 bind group key 字符串、~24,000 个 bind group entry | `SurfaceFrameResources.ts:81`、`ClassifierPass.ts:208-225` |
 | `reset_cell_geometry` | 46 × `ceil(65536/64)=1024` workgroups | 100% 容量 reset，实际只用到覆盖子集 |
 
@@ -768,7 +768,7 @@ if ((metadata.flags & CLUSTER_METADATA_FLAG_FALLBACK) != 0u) {
 | `ClusterMetadata` | `LightClusterPass.ts:162`、`lighting_direct.ts:74`、`light_cluster.ts:390` | 3 |
 | `ClusterData` | `LightClusterPass.ts:163`、`lighting_direct.ts:89`、`light_cluster.ts:396` | 3 |
 | `AppearanceRoute` | `shaders/appearance_coverage.ts:15`、`appearance_resident_kernel.ts:152`、`appearance_surface_demand.ts:51` | 3 |
-| `OEngineDrawIndirectArgs` | `hierarchical_work_generation.ts:234`、`meshlet_work_compaction.ts:89`、`virtual_geometry_work.ts:55`、`vsm_caster_records.ts:138` | **4** |
+| `EEngineDrawIndirectArgs` | `hierarchical_work_generation.ts:234`、`meshlet_work_compaction.ts:89`、`virtual_geometry_work.ts:55`、`vsm_caster_records.ts:138` | **4** |
 | VSM page record | `vsm_atlas_raster.ts:21`、`vsm_caster_records.ts:28`、`vsm_page_table.ts:14`、`vsm_allocate_pages.ts:34` + TS `VsmAtlasRasterPass.ts:22` | 6 |
 
 扫描还发现 **28 个 WGSL 结构体名在 ≥2 个文件里被定义**（`Settings` ×5、`Constants` ×5、`VertexOutput` ×5 等）。
@@ -861,8 +861,8 @@ if ((metadata.flags & CLUSTER_METADATA_FLAG_FALLBACK) != 0u) {
 ### 14.1 默认路径**没有** profiler 开销（这点是好的）
 
 - `FrameProfiler.enabled` 默认 `false`（`FrameProfiler.ts:409`），`beginFrame` 早退（`:711-712`）。
-- `GPUTimer` 只在 `enable_debug_timers` 里创建（`ShadeGPUCommandContext.ts:176-183`），而它只被 `attachGpuTimingContext` 调用，后者在未采样帧直接返回（`FrameProfiler.ts:831-838`）。
-- 因此**默认没有 query set、没有 `resolveQuerySet`、没有 readback**。生产帧的 `beginComputePass` 直接返回原生 pass（`ShadeGPUCommandContext.ts:300-303`）。
+- `GPUTimer` 只在 `enable_debug_timers` 里创建（`GPUCommandContext.ts:176-183`），而它只被 `attachGpuTimingContext` 调用，后者在未采样帧直接返回（`FrameProfiler.ts:831-838`）。
+- 因此**默认没有 query set、没有 `resolveQuerySet`、没有 readback**。生产帧的 `beginComputePass` 直接返回原生 pass（`GPUCommandContext.ts:300-303`）。
 
 ### 14.2 打开 profiler 后的 tax（在 ~2,300 pass/帧下不可忽视）
 
@@ -890,9 +890,9 @@ if ((metadata.flags & CLUSTER_METADATA_FLAG_FALLBACK) != 0u) {
 
 ### 14.4 文档/证据失真（本次审计发现，供清理）
 
-- `OEngine/src/framegraph/AGENTS.md`、`OEngine/AGENTS.md` 声称"同 feature set 与尺寸复用已编译图"——key 含每帧现算字段且容量 8，现实场景必然 miss。
+- `engine/src/framegraph/AGENTS.md`、`engine/AGENTS.md` 声称"同 feature set 与尺寸复用已编译图"——key 含每帧现算字段且容量 8，现实场景必然 miss。
 - `FrameProgram.ts:18-19` 关于 AO 的描述已被 `RendererCore.ts:357` 推翻。
-- 设计文档 `docs/next-design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md:550` 自述"144-word 地址提前物化、三份 dense certificate、dense refs 与旧预算映射仍在"——**与源码一致，说明该文档自己承认的缺口至今仍在**；同文档 `:534` 的"≤96R hot address"与物理 216 B/target 不符。
+- 设计文档 `docs/design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md:550` 自述"144-word 地址提前物化、三份 dense certificate、dense refs 与旧预算映射仍在"——**与源码一致，说明该文档自己承认的缺口至今仍在**；同文档 `:534` 的"≤96R hot address"与物理 216 B/target 不符。
 
 ---
 
@@ -956,7 +956,7 @@ if ((metadata.flags & CLUSTER_METADATA_FLAG_FALLBACK) != 0u) {
 
 ### 根因 1：Surface 生产被"512 MiB envelope"切成 ~46 个自洽批次，每条链整体复制
 
-- **具体位置**：`OEngine/src/gpu/SurfaceOptimizationCapacity.ts:102-240`（`planSurfaceOptimizationCapacity`，特别是 `:13-19`、`:116-122`、`:149-171`、`:225`）；`OEngine/src/render/surface/SurfaceCellClassifierPass.ts:230-372`（批次循环）；`OEngine/src/render/surface/SurfaceWorkRuntime.ts:197-253`（`consume` 闭包，每批次重建整条消费链）
+- **具体位置**：`engine/src/gpu/SurfaceOptimizationCapacity.ts:102-240`（`planSurfaceOptimizationCapacity`，特别是 `:13-19`、`:116-122`、`:149-171`、`:225`）；`engine/src/render/surface/SurfaceCellClassifierPass.ts:230-372`（批次循环）；`engine/src/render/surface/SurfaceWorkRuntime.ts:197-253`（`consume` 闭包，每批次重建整条消费链）
 - **当前实现**：`batchTiles` 从 4096 起，被 per-pool stride 压到 1024，再被 `failures()` 的 `retirementEnvelope` 检查（`scratch*2 + 224 MiB + 48 MiB ≤ 512 MiB`）逐格递减到 ≈707；`batchCount = ceil(tileCount/707)` = 46 @1080p、184 @4K。每个批次重新分配 workspace/setup/demand/arena，重新发射 48 个 pass、6 次 clear、5 次 copy。
 - **为什么有问题**：批次的原因是人为字节预算，而不是设备上限；224 MiB 的 persistent（FieldStore+SignalStore+Variation）与实际帧需求无关却参与压制；`×2` 退休重叠使有效预算再减半。固定成本（pass 编码、pass 边界、clear、bind group、uniform staging）与批次数线性相乘，而这些成本与"真正要算的 shading 量"无关。
 - **分类**：**架构问题**（容量模型决定执行模型）。
@@ -965,7 +965,7 @@ if ((metadata.flags & CLUSTER_METADATA_FLAG_FALLBACK) != 0u) {
 
 ### 根因 2：固定树 classify 的"每平面重建 + 每平面 barrier"
 
-- **具体位置**：`OEngine/src/shaders/surface_cell_classify.ts:134-286`（plane 循环，`:161-202` 树重建，`:216-227` 代表者前缀），`OEngine/src/shaders/surface_cell_group_validation.ts:171-263`（`cell_tree_validate_plane`，`:252-262` 字段循环）
+- **具体位置**：`engine/src/shaders/surface_cell_classify.ts:134-286`（plane 循环，`:161-202` 树重建，`:216-227` 代表者前缀），`engine/src/shaders/surface_cell_group_validation.ts:171-263`（`cell_tree_validate_plane`，`:252-262` 字段循环）
 - **当前实现**：21 个平面各自完整重建一次 16+4+1 树（3 层 × 4 子），并各跑一遍 `cell_tree_validate_plane`（含最多 15 字段 × 3 层归约）。每个平面约 88–102 次 barrier；单格最坏 ≈1,932 次 barrier；32,400 格 → 最坏 ≈6.3×10⁷ 次 barrier/帧。workgroup 只有 64 lane，实际有效宽度 21。
 - **为什么有问题**：树的构造与区间算术**与平面无关**（几何部分完全可共享），却被复制 21 次；前缀扫描用"6 步共享内存扫描 + 12 barrier"完成本可用 `ballot + countOneBits` 一次完成的事；字段归约每个字段都重新走 3 层树。
 - **分类**：**实现问题**（算法正确，组织形态极慢）。
@@ -974,7 +974,7 @@ if ((metadata.flags & CLUSTER_METADATA_FLAG_FALLBACK) != 0u) {
 
 ### 根因 3：FrameGraph 执行器 O(passes × resources) + 每 node 一个真实 pass 边界
 
-- **具体位置**：`OEngine/src/framegraph/FrameGraph.ts:899-933`（逐 pass 全表扫描）、`:1171-1176` / `:885-949`（executeCompiled）、`OEngine/src/framegraph/ShadeGPUCommandContext.ts:285-304`（每 pass 一个真实 `beginComputePass`）
+- **具体位置**：`engine/src/framegraph/FrameGraph.ts:899-933`（逐 pass 全表扫描）、`:1171-1176` / `:885-949`（executeCompiled）、`engine/src/framegraph/GPUCommandContext.ts:285-304`（每 pass 一个真实 `beginComputePass`）
 - **当前实现**：执行每个 pass 后遍历**整个资源注册表**（~2,000+ 项）做"是否是本 pass 的最后使用者"判断 → ~4.6M 次比较/帧；同时每个 FrameGraph node 都独立 `beginComputePass/end`，WebGPU 中不存在 pass 合并或 bundle 复用。
 - **为什么有问题**：Surface 每批次有 18 个以上的"只换 pipeline"节点（11 demand stage、7 certificate、Store×6、finalize×3），它们之间只要求命令顺序（同一 storage buffer），不要求 pass 边界。pass 边界本身在 DX/Vulkan 后端有固定成本，且彻底阻断后续的 pass 合并优化。
 - **分类**：**架构问题**（执行器抽象层级选错）+ CPU 实现问题。
@@ -983,7 +983,7 @@ if ((metadata.flags & CLUSTER_METADATA_FLAG_FALLBACK) != 0u) {
 
 ### 根因 4：缓存/证书/依赖三层中间表示的成本已超过被优化对象
 
-- **具体位置**：`OEngine/src/gpu/GpuSurfaceFieldStoreAbi.ts:6-23`、`OEngine/src/shaders/surface_field_request.ts:49-86`（equality 重新生成 key）、`OEngine/src/shaders/surface_store_publish.ts:28-86,133-134`（发布 ~60 atomic store 存 16 B）、`SurfaceCellClassifierPass.ts:288-328`（7 个 certificate dispatch/批次）、`SurfaceDependencyEpochPass.ts:61-62`（每帧 4 趟全量）
+- **具体位置**：`engine/src/gpu/GpuSurfaceFieldStoreAbi.ts:6-23`、`engine/src/shaders/surface_field_request.ts:49-86`（equality 重新生成 key）、`engine/src/shaders/surface_store_publish.ts:28-86,133-134`（发布 ~60 atomic store 存 16 B）、`SurfaceCellClassifierPass.ts:288-328`（7 个 certificate dispatch/批次）、`SurfaceDependencyEpochPass.ts:61-62`（每帧 4 趟全量）
 - **当前实现**：FieldStore entry 256 B、key 128 B、value 16 B；命中需要 4-way 探测 + 全 32 word 比较，而比较用的 key word 是**每次现算**的（20 分支 switch + 元数据间接）；发布 16 B 值需要 ~60 次 atomic store 且额外写一整个 certificate 块。SignalStore entry 352 B，key 288 B，其中 256 B 只服务 hash 与 equality。
 - **为什么有问题**：缓存的收益是"避免一次 field 求值（数十条 ALU + 少量采样）"，而命中路径的成本是"最多 260 次依赖式 global load + 216 次 key 生成"；**key:value = 8:1，发布成本 8:1**。这类缓存在批次数=1 时可能勉强打平，在批次数=46 时每批次都要重建 demand/store 工作集，收益进一步下降。
 - **分类**：**架构问题**（中间表示设计）+ 测量问题（**当前没有任何命中率计数器可读**，`surface_field_lookup.ts:126` 的 `certificate_hits` 恒为 0）。
@@ -1033,7 +1033,7 @@ if ((metadata.flags & CLUSTER_METADATA_FLAG_FALLBACK) != 0u) {
 
 ### P1（P0 完成后重新 profile 再决定）
 
-- **补 ABI 布局断言**：在生成器里对每个结构体断言 `size/stride/field offset` 与 TS 侧常量一致（当前只有"文本存在性"检查），并把 6 组重复结构体（`LightList` ×4、`ClusterMetadata` ×3、`ClusterData` ×3、`AppearanceRoute` ×3、`OEngineDrawIndirectArgs` ×4、VSM page record ×6）收敛到单一 WGSL 片段。这属于**正确性**工作，不应等到性能验收。
+- **补 ABI 布局断言**：在生成器里对每个结构体断言 `size/stride/field offset` 与 TS 侧常量一致（当前只有"文本存在性"检查），并把 6 组重复结构体（`LightList` ×4、`ClusterMetadata` ×3、`ClusterData` ×3、`AppearanceRoute` ×3、`EEngineDrawIndirectArgs` ×4、VSM page record ×6）收敛到单一 WGSL 片段。这属于**正确性**工作，不应等到性能验收。
 - 修 `appearance_resident_kernel.ts:177` 的硬编码 `@workgroup_size(64)`（与 `:10`/`:166` 的导出常量失配）；把 `surface_cell_classify.ts:9-15` 的 `String.includes` 能力探测换成显式 feature 集。
 - 修生命周期：`FrameProfiler.destroy()`（`FrameProfiler.ts:1094`）不可达 → 其下游 `GpuFrameCounters`/`GpuReadbackRing` 释放链整体不可达；补齐 `RendererCore.shutdown()` 与 `recoverAfterDeviceLoss()` 的 owner 释放清单（另有 7 个 owner 的 `destroy()` 为 0 调用点，见 §12.6(d)）。
 - 修 pipeline/module 泄漏：`SurfaceCellClassifierPass.pipelines` 加容量上限与淘汰（当前按发布代数只增不减，泄漏 9 module + ~10 pipeline/代）。
@@ -1075,12 +1075,12 @@ if ((metadata.flags & CLUSTER_METADATA_FLAG_FALLBACK) != 0u) {
 - `debug/VisibilitySurfaceMigrationGates.ts`(271)、`debug/GpuListCounterAccumulator.ts`(261)、`debug/GpuCounterAtomicAdder.ts`(78)、`debug/FormalPerfFreeze.ts`(319)、`debug/profiling/PerformanceCapture.ts`(328)、`debug/profiling/ChromeTraceExporter.ts`(109)
 - `assets/codec/ReferenceTextureCodec.ts`(269)、`material/materialBucketId.ts`(157)、`camera/OrthographicCamera.ts`(64)
 - `render/Renderer.ts`（3 行纯 re-export，应直接 import `RendererCore`）、`render/VisibilityBufferContract.ts`（2 行只含一个魔数 `VIS_MESH_CLEAR_SENTINEL = 1<<24`，唯一消费者是 `shaders/render_debug_view.ts:18`）
-- `texture/ShadeImage.ts:143` 的 `ShadeImage as ShadeImageStub` 别名 + `texture/ShadeTexture.ts:12` 的第二次别名跳转（两层无行为别名）、`geometry/BoxGeometry.ts:26` 的 `MeshletsStub`（生产几何模块里的 stub 类）
+- `texture/ShadeImage.ts:143` 的 `ShadeImage as ShadeImageStub` 别名 + `texture/Texture.ts:12` 的第二次别名跳转（两层无行为别名）、`geometry/BoxGeometry.ts:26` 的 `MeshletsStub`（生产几何模块里的 stub 类）
 - `gpu/GPUDatabase.ts` 中的 WGSL 生成器（256-600 行，`wgsl_gen_read_code:356`/`write_code:378`/`iterate_code:422`）——不是删除，而是**移出 `gpu/` 并与真实布局断言配对**
 
 > 独立扫描（另一条 import 图路径，排除 `dist`/`.test-dist`/`.codex-temp`）给出 **49 个零 import 文件 / ≈12,000 行**的保守下界；本报告的全量扫描给出 73 文件 / 14,710 行。两者在全部重大条目上一致，差异来自入口 barrel/worker 与别名跳转的计入口径。**按 12,000–14,700 行、60–73 个文件估计是安全的。**
 
-> 合计删除约 **11,000+ 行**（其中约 8,000 行是渲染/着色器路径）。删除后必须同步把 `OEngine/benchmarks/*.json`、`project/domains/*.yaml` 中引用它们的条目一并撤销，否则又会产生一层"文档孤儿"。
+> 合计删除约 **11,000+ 行**（其中约 8,000 行是渲染/着色器路径）。删除后必须同步把 `engine/benchmarks/*.json`、`project/domains/*.yaml` 中引用它们的条目一并撤销，否则又会产生一层"文档孤儿"。
 
 ### 19.2 删除但要先替换（有真实功能，只是当前形态是纯负担）
 
@@ -1291,7 +1291,7 @@ signal 平面（planes 15-20，signals=true）：7 + 2 + 16（provider 前缀）
 | 主题 | 关键文件:行 |
 |---|---|
 | 帧入口 | `render/pipeline/RendererCore.ts:1310-1648` |
-| 单 encoder / 单 submit | `framegraph/ShadeGPUCommandContext.ts:165,461-486`；`render/FrameCoordinator.ts:32-88` |
+| 单 encoder / 单 submit | `framegraph/GPUCommandContext.ts:165,461-486`；`render/FrameCoordinator.ts:32-88` |
 | FrameGraph 编译/执行 | `framegraph/FrameGraph.ts:728-842,885-949` |
 | 每 pass 全表扫描 | `framegraph/FrameGraph.ts:927-932` |
 | 图缓存容量与 key | `render/pipeline/RendererCore.ts:348-349,1576-1585`；`render/program/FrameProgram.ts:282-295` |

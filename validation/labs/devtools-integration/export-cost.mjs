@@ -51,7 +51,7 @@ for (const path of execFileSync(
     "--cached",
     "--others",
     "--exclude-standard",
-    "OEngine/src",
+    "engine/src",
     "examples/integrated/dungeon-warkarma-texture-compression",
     "examples/shared/devtools-host.ts",
     "validation/labs/devtools-integration"
@@ -351,7 +351,7 @@ try {
               totalPeakBytes: null
             };
           },
-          "/@fs/" + root.replaceAll("\\", "/") + "/OEngine/src/devtools-ui/ExportDownload.ts"
+          "/@fs/" + root.replaceAll("\\", "/") + "/engine/src/devtools-ui/ExportDownload.ts"
         )
       );
       const opfs = report.actions.at(-1).result;
@@ -401,7 +401,7 @@ try {
       async (moduleUrl) => {
         window.q2Offline = { capture: window.rendererDevTools.capture(), module: await import(moduleUrl) };
       },
-      "/@fs/" + root.replaceAll("\\", "/") + "/OEngine/src/devtools/index.ts"
+      "/@fs/" + root.replaceAll("\\", "/") + "/engine/src/devtools/index.ts"
     );
     for (let index = 0; index < 5; index++) {
       for (const name of ["validate", "compare", "trace-directory"]) {
@@ -440,7 +440,7 @@ try {
         }
         return { scope: "validated artifact already materialized; comparator call only", samples };
       },
-      "/@fs/" + root.replaceAll("\\", "/") + "/OEngine/src/devtools/index.ts"
+      "/@fs/" + root.replaceAll("\\", "/") + "/engine/src/devtools/index.ts"
     );
     report.realFileFailures = await page.evaluate(
       async (moduleUrl) => {
@@ -485,7 +485,7 @@ try {
         results.originalPreserved = (await (await file.getFile()).text()) === before;
         return results;
       },
-      "/@fs/" + root.replaceAll("\\", "/") + "/OEngine/src/devtools-ui/ExportDownload.ts"
+      "/@fs/" + root.replaceAll("\\", "/") + "/engine/src/devtools-ui/ExportDownload.ts"
     );
     assert.ok(report.realFileFailures.closedSink);
     assert.ok(report.realFileFailures.disposed);

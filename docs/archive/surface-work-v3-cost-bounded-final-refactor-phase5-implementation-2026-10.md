@@ -1,12 +1,12 @@
 ---
-id: next-execution/surface-work-v3-cost-bounded-final-refactor-phase5-implementation-2026-10
+id: implementation/surface-work-v3-cost-bounded-final-refactor-phase5-implementation-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 Phase 5：mask 需求、实际 worker 与物理 packet
 
-日期：2026-10-05（Asia/Hong_Kong）。起点 `0c8caf30`。范围为[执行计划 §8](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)和[设计 §14–15](../next-design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)。本记录随阶段集中检查更新；正式性能/完整画质验收仍在 Phase 7。
+日期：2026-10-05（Asia/Hong_Kong）。起点 `0c8caf30`。范围为[执行计划 §8](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)和[设计 §14–15](../design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)。本记录随阶段集中检查更新；正式性能/完整画质验收仍在 Phase 7。
 
 **本次状态：Phase 5 实现核对与集中检查通过。** F08/F09、IOR/coat validity 消费缺口和 canonical→screen 包含性错误已修复并回归；以下结果属于本次最终生产源码，历史失败保留。随后执行必需 Phase 5.5 的前端物理表示/成本补齐，再进入 Phase 6；正式质量与性能尚未验收。
 

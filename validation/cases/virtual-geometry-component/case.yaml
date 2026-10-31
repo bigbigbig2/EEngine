@@ -9,11 +9,6 @@ artifacts:
   - result
   - events
   - readback
-changedPaths:
-  - validation/cases/virtual-geometry-component
-  - OEngine/src/gpu/GeometryProductGpuAbiV1.ts
-  - OEngine/src/shaders/virtual_geometry_product.ts
-  - OEngine/src/shaders/hierarchical_work_generation.ts
 errorAllowlist:
   - source: console:warning
     exact: The powerPreference option is currently ignored when calling
@@ -21,7 +16,6 @@ errorAllowlist:
     reason: Chrome stable emits this platform warning while adapter identity is
       captured for the Product ABI proof.
 harness: gpu
-domain: virtual-assets
 caseKind: component
 kind: oracle
 level: L3

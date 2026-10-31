@@ -48,7 +48,7 @@ export class ProductionGpuObserver {
     const createShader = device.createShaderModule.bind(device);
     replace(device, "createShaderModule", (descriptor) => {
       if (descriptor.code.includes("fn classify_shading_bins")) this.classifierSource = descriptor.code;
-      if (descriptor.code.includes("var<uniform> shading_view: OEngineSparseShadingView")) this.resolveSource = descriptor.code;
+      if (descriptor.code.includes("var<uniform> shading_view: EEngineSparseShadingView")) this.resolveSource = descriptor.code;
       const module = createShader(descriptor);
       this.compilationPending.push(module.getCompilationInfo().then((info) => { this.compilation.push({ label: descriptor.label ?? "", messages: [...info.messages] }); }));
       return module;
@@ -130,7 +130,7 @@ export class ProductionGpuObserver {
     const heap = this.buffers.get("ADR-0013 ShadingBin heap");
     const original = heap === undefined ? undefined : this.mappedHeaders.get(heap);
     if (!heap || !original) throw new Error("Production heap mapped publication was not observed");
-    const layout = reflectWgslStruct(this.classifierSource, "OEngineShadingBinHeap").fields.layouts!;
+    const layout = reflectWgslStruct(this.classifierSource, "EEngineShadingBinHeap").fields.layouts!;
     this.device.queue.writeBuffer(heap, layout.offset, original.subarray(layout.offset, layout.offset + layout.size));
   }
 
@@ -138,8 +138,8 @@ export class ProductionGpuObserver {
     if ((this.fault === "reservation-overflow" || this.fault === "layout-revision") && label === "ADR-0013 ShadingBin classifier") {
       const heap = this.buffers.get("ADR-0013 ShadingBin heap");
       if (!heap) throw new Error("Production classifier heap was not observed");
-      const heapLayout = reflectWgslStruct(this.classifierSource, "OEngineShadingBinHeap").fields.layouts!;
-      const bin = reflectWgslStruct(this.classifierSource, "OEngineShadingBinLayout");
+      const heapLayout = reflectWgslStruct(this.classifierSource, "EEngineShadingBinHeap").fields.layouts!;
+      const bin = reflectWgslStruct(this.classifierSource, "EEngineShadingBinLayout");
       const field = bin.fields[this.fault === "reservation-overflow" ? "capacity" : "revision"]!;
       for (let offset = heapLayout.offset; offset < heapLayout.offset + heapLayout.size; offset += bin.size) {
         command.clearBuffer(heap, offset + field.offset, field.size);
@@ -148,7 +148,7 @@ export class ProductionGpuObserver {
     } else if (this.fault === "consumer-identity" && label === "ADR-0013 Sparse shading resolve") {
       const view = this.buffers.get("ADR-0013 production sparse shading view");
       if (!view) throw new Error("Production consumer view was not observed");
-      const field = reflectWgslStruct(this.resolveSource, "OEngineSparseShadingView").fields.material_generation!;
+      const field = reflectWgslStruct(this.resolveSource, "EEngineSparseShadingView").fields.material_generation!;
       command.clearBuffer(view, field.offset, field.size);
       this.fault = null; this.faultApplications++;
     }

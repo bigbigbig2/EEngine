@@ -5,27 +5,27 @@ import {
   snapshotGpuFeatures,
   snapshotGpuLimits,
 } from "../../harness/browser.ts";
-import { GraphicsContext } from "../../../OEngine/src/gpu/GraphicsContext.ts";
-import { ShadeGPUCommandContext } from "../../../OEngine/src/framegraph/ShadeGPUCommandContext.ts";
-import { ShadeImage } from "../../../OEngine/src/texture/ShadeImage.ts";
-import { ShadeTexture } from "../../../OEngine/src/texture/ShadeTexture.ts";
-import { StandardShadeMaterial } from "../../../OEngine/src/material/StandardShadeMaterial.ts";
-import { prepareMaterialTextureProducts } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
+import { GraphicsContext } from "../../../engine/src/gpu/GraphicsContext.ts";
+import { GPUCommandContext } from "../../../engine/src/framegraph/GPUCommandContext.ts";
+import { TextureImage } from "../../../engine/src/texture/TextureImage.ts";
+import { Texture } from "../../../engine/src/texture/Texture.ts";
+import { StandardMaterial } from "../../../engine/src/material/StandardMaterial.ts";
+import { prepareMaterialTextureProducts } from "../../../engine/src/assets/PcMaterialTextures.ts";
 import { validationImageKernels } from "../../harness/image-kernels.ts";
 import {
   AppearanceGraphBuilder,
   snapshotAppearanceTexture,
-} from "../../../OEngine/src/material/AppearanceGraph.ts";
-import { compileAppearanceGraph } from "../../../OEngine/src/material/AppearanceGraphCompiler.ts";
-import { lowerNativeMaterial } from "../../../OEngine/src/shaders/native_material.ts";
-import { createNativeMaterialBindings } from "../../../OEngine/src/gpu/NativeMaterialBindings.ts";
+} from "../../../engine/src/material/AppearanceGraph.ts";
+import { compileAppearanceGraph } from "../../../engine/src/material/AppearanceGraphCompiler.ts";
+import { lowerNativeMaterial } from "../../../engine/src/shaders/native_material.ts";
+import { createNativeMaterialBindings } from "../../../engine/src/gpu/NativeMaterialBindings.ts";
 
 const status = document.querySelector<HTMLElement>("#status");
 let device: GPUDevice | undefined;
 let graphics: GraphicsContext | undefined;
 let errors: ReturnType<typeof attachGpuErrorCollection> | undefined;
 let intentionalLoss = false;
-let material: StandardShadeMaterial | undefined;
+let material: StandardMaterial | undefined;
 const buffers: GPUBuffer[] = [];
 const controller = createValidationController(
   {
@@ -68,16 +68,16 @@ try {
         );
       }
     }
-    material = new StandardShadeMaterial();
+    material = new StandardMaterial();
     material.is_unlit = true;
-    material.texture_albedo = ShadeTexture.from(ShadeImage.fromArrayBuffer(pixels, 4, "uint8", 128, 128));
+    material.texture_albedo = Texture.from(TextureImage.fromArrayBuffer(pixels, 4, "uint8", 128, 128));
     await prepareMaterialTextureProducts([material]);
     const residency = graphics.texture_residency;
     await residency.prepare();
-    const upload = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const upload = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     const stage = residency.stage([material], upload);
     await residency.uploadImages([material], upload, async (record) => {
-      const batch = ShadeGPUCommandContext.create(graphics!, "Renderer/hidden-image-batch");
+      const batch = GPUCommandContext.create(graphics!, "Renderer/hidden-image-batch");
       try {
         record(batch);
         batch.finish();
@@ -158,7 +158,7 @@ ${binding.program.source}
       if (current.program.source !== binding.program.source)
         throw new Error("Mip publication changed native code identity");
       device!.queue.writeBuffer(constants, 0, new Float32Array(current.program.constants));
-      const command = ShadeGPUCommandContext.create(graphics!, "Renderer/visibility-frame");
+      const command = GPUCommandContext.create(graphics!, "Renderer/visibility-frame");
       const pass = command.beginComputePass();
       pass.setPipeline(pipeline);
       groups.forEach((group, index) => pass.setBindGroup(index, group));
@@ -182,7 +182,7 @@ ${binding.program.source}
     )
       throw new Error("Native BC sampling did not consume the complete image publication");
     const before = residency.evidence();
-    const release = ShadeGPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const release = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     residency.release([material], release);
     release.finish();
     await release.gpuDone;

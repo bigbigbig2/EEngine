@@ -4,12 +4,12 @@ import {
   Renderer,
   Scene,
   RenderDebugView,
-  ShadeImage,
-  ShadeTexture,
+  TextureImage,
+  Texture,
   type PhysicalLightingDiagnostic
-} from "../../../OEngine/src/index.ts";
-import { Sampler2D } from "../../../OEngine/src/texture/Sampler2D.ts";
-import { getRenderDebugViewStatus } from "../../../OEngine/src/debug/RenderDebugView.ts";
+} from "../../../engine/src/index.ts";
+import { Sampler2D } from "../../../engine/src/texture/Sampler2D.ts";
+import { getRenderDebugViewStatus } from "../../../engine/src/debug/RenderDebugView.ts";
 import { loadCookedScene } from "../../lib/cooked-scene";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { configureLabMaterials } from "./materials";
@@ -64,23 +64,23 @@ let lastCapture: ReturnType<typeof report> | undefined;
 const gpuErrors: string[] = [];
 const base = "/modules/xegtao-living-room/assets/";
 
-function neutralEnvironment(): ShadeTexture {
+function neutralEnvironment(): Texture {
   // A constant octahedral radiance field needs no external HDR or sky effect.
   const sampler = Sampler2D.uint16(4, 16, 16);
   sampler.data.fill(0x3c00); // binary16 1.0, including alpha.
-  const image = ShadeImage.fromSampler2D(sampler);
+  const image = TextureImage.fromSampler2D(sampler);
   image.color_space = 2;
-  return ShadeTexture.from(image);
+  return Texture.from(image);
 }
 scene.lights.environment = neutralEnvironment();
 
 function resetCamera(): void {
   if (!sceneInfo) return;
   const initial = sceneInfo.camera;
-  camera.fov_degrees = initial.fovDegrees;
+  camera.fovDegrees = initial.fovDegrees;
   camera.near = initial.near;
   camera.far = initial.far;
-  camera.transform.position.set(...initial.position);
+  camera.position.set(...initial.position);
   controls.lookAt(...initial.target);
   controls.stop();
   controls.saveState();
@@ -164,10 +164,10 @@ function report() {
     settingsFrame,
     view: select("view").value,
     camera: {
-      position: camera.transform.position.toArray(),
-      forward: camera.transform.forward.toArray(),
-      matrix: Array.from(camera.transform.matrix),
-      fovDegrees: camera.fov_degrees,
+      position: camera.position.toArray(),
+      forward: camera.forward.toArray(),
+      matrix: Array.from(camera.worldMatrix),
+      fovDegrees: camera.fovDegrees,
       near: camera.near,
       far: camera.far
     },
@@ -240,7 +240,7 @@ function frame(time: number): void {
     lastTime = time;
     controls.update(delta);
     const before = renderer.frame_count;
-    renderer.render(camera, scene, delta);
+    renderer.render(scene, camera, delta);
     if (renderer.deviceLost) throw new Error("WebGPU device lost");
     const submitted = renderer.frame_count > before;
     if (

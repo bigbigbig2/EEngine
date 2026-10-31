@@ -1,6 +1,4 @@
 import {
-  cookSceneGeometryProductV1,
-  createDefaultWebGeometryCookerModule,
   OrbitControls,
   PerspectiveCamera,
   Renderer,
@@ -9,17 +7,15 @@ import {
   VSM_DEFAULT_SETTINGS,
   type RenderDebugViewName,
   type VsmSettings
-} from "../../../OEngine/src/index.ts";
+} from "../../../engine/src/index.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
-import { createSkyScene, SKY_SCENE_DEFAULTS, type LightingDiagnostic, type SkySceneSettings } from "./scene.ts";
 import {
-  createIcons,
-  Download,
-  Maximize,
-  PanelRightClose,
-  PanelRightOpen,
-  Scan
-} from "lucide";
+  createSkyScene,
+  SKY_SCENE_DEFAULTS,
+  type LightingDiagnostic,
+  type SkySceneSettings
+} from "./scene.ts";
+import { createIcons, Download, Maximize, PanelRightClose, PanelRightOpen, Scan } from "lucide";
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
@@ -64,11 +60,11 @@ const query = new URLSearchParams(location.search);
 const autoExposure = query.get("exposure") === "auto";
 const fixedExposure = Number(query.get("fixedExposure") ?? 3.2);
 const camera = new PerspectiveCamera();
-camera.fov_degrees = 55;
+camera.fovDegrees = 55;
 camera.near = 0.25;
 camera.far = 1_000;
-camera.transform.position.set(72, 38, 92);
-camera.transform.lookAt({ x: 0, y: 12, z: 0 });
+camera.position.set(72, 38, 92);
+camera.lookAt({ x: 0, y: 12, z: 0 });
 const orbit = new OrbitControls(camera, canvas);
 orbit.target.set(0, 12, 0);
 orbit.minDistance = 8;
@@ -76,7 +72,7 @@ orbit.maxDistance = 600;
 orbit.maxPolarAngle = Math.PI * 0.49;
 orbit.enableDamping = true;
 orbit.dampingFactor = 0.08;
-orbit.keyboard.stop();
+orbit.stopListenToKeyEvents();
 
 let renderer: Renderer | undefined;
 let skyScene: ReturnType<typeof createSkyScene> | undefined;
@@ -214,7 +210,7 @@ function report(): Record<string, unknown> {
     scene: sceneState,
     metadata: skyScene?.metadata ?? null,
     camera: {
-      position: { x: camera.transform.position.x, y: camera.transform.position.y, z: camera.transform.position.z },
+      position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
       target: { x: orbit.target.x, y: orbit.target.y, z: orbit.target.z }
     },
     vsm: {
@@ -230,7 +226,9 @@ function report(): Record<string, unknown> {
     resolution: renderer?.resolutionEvidence() ?? null,
     submission: renderer?.frameSubmissionEvidence() ?? null,
     frame: renderer?.frame_count ?? frameCount,
-    devtools: renderer?{deviceLost:renderer.deviceLost,rejectedCallbacks:renderer.devtools.rejectedCallbacks}:null
+    devtools: renderer
+      ? { deviceLost: renderer.deviceLost, rejectedCallbacks: renderer.devtools.rejectedCallbacks }
+      : null
   };
 }
 
@@ -246,14 +244,14 @@ function frame(time: number): void {
   lastTime = time;
   orbit.update(delta);
   const started = performance.now();
-  renderer.render(camera, skyScene.scene, delta);
+  renderer.render(skyScene.scene, camera, delta);
   cpuMs = performance.now() - started;
   frameCount += 1;
   const sampleNow = performance.now();
   const sampleDuration = sampleNow - lastSubmittedSampleTime;
   if (sampleDuration >= 500) {
     const submittedFrames = renderer.frame_count - lastSubmittedFrame;
-    const submittedFps = submittedFrames * 1000 / sampleDuration;
+    const submittedFps = (submittedFrames * 1000) / sampleDuration;
     element("quick-fps").textContent = submittedFps.toFixed(0);
     lastSubmittedFrame = renderer.frame_count;
     lastSubmittedSampleTime = sampleNow;
@@ -314,8 +312,8 @@ function wireControls(): void {
     syncRendererSettings();
   });
   element("frame-scene").addEventListener("click", () => {
-    camera.transform.position.set(72, 38, 92);
-    camera.transform.lookAt({ x: 0, y: 12, z: 0 });
+    camera.position.set(72, 38, 92);
+    camera.lookAt({ x: 0, y: 12, z: 0 });
     orbit.target.set(0, 12, 0);
     renderer?.invalidateTemporalHistory();
   });
@@ -339,7 +337,9 @@ function wireControls(): void {
     panelToggle.setAttribute("aria-expanded", String(!collapsed));
     panelToggle.replaceChildren();
     panelToggle.append(document.createElement("i"));
-    panelToggle.querySelector("i")!.setAttribute("data-lucide", collapsed ? "panel-right-open" : "panel-right-close");
+    panelToggle
+      .querySelector("i")!
+      .setAttribute("data-lucide", collapsed ? "panel-right-open" : "panel-right-close");
     createIcons({ icons: { PanelRightClose, PanelRightOpen } });
   });
   element<HTMLSelectElement>("exposure-mode").value = autoExposure ? "auto" : "fixed";
@@ -398,14 +398,7 @@ async function start(): Promise<void> {
   resize();
   applySettings();
   setPhase("准备程序化场景…");
-  const cooker = await createDefaultWebGeometryCookerModule();
-  const product = await cookSceneGeometryProductV1(skyScene.scene, {
-    module: cooker,
-    producerId: "sky-atmosphere-mesa-commons",
-    producerVersion: "1",
-    maxDecodedProductBytes: 64 * 1024 * 1024
-  });
-  await renderer.uploadCookedSceneProduct(skyScene.scene, product);
+  await renderer.prepare(skyScene.scene);
   running = true;
   setPhase(`就绪 · ${skyScene.metadata.instances} 个实例 / ${skyScene.metadata.triangles} 三角形`);
   refreshDiagnostics();
@@ -413,11 +406,15 @@ async function start(): Promise<void> {
   requestAnimationFrame(frame);
 }
 
-window.addEventListener("pagehide", () => {
-  disposed = true;
-  running = false;
-  orbit.dispose();
-  renderer?.destroy();
-}, { once: true });
+window.addEventListener(
+  "pagehide",
+  () => {
+    disposed = true;
+    running = false;
+    orbit.dispose();
+    renderer?.destroy();
+  },
+  { once: true }
+);
 
 void start().catch(fail);

@@ -2,13 +2,12 @@ import {
   BoxGeometry,
   Mesh,
   Scene,
-  StandardShadeMaterial
-} from "../../../OEngine/src/index.ts";
-import { Attribute } from "../../../OEngine/src/geometry/Attribute.ts";
-import { MeshletGeometryBase } from "../../../OEngine/src/geometry/BoxGeometry.ts";
-import { Geometry } from "../../../OEngine/src/geometry/Geometry.ts";
-import { MeshletAttrName } from "../../../OEngine/src/geometry/meshletPackedAttrs.ts";
-import { niFromGeometry } from "../../../OEngine/src/geometry/niMeshlets.ts";
+  StandardMaterial
+} from "../../../engine/src/index.ts";
+import { Attribute } from "../../../engine/src/geometry/Attribute.ts";
+import { GeometryBuilder } from "../../../engine/src/geometry/GeometryBuilder.ts";
+import { Geometry } from "../../../engine/src/geometry/Geometry.ts";
+import { GeometryAttribute } from "../../../engine/src/geometry/GeometryAttribute.ts";
 
 const GROUND_HALF_EXTENT = 15_000;
 const SCENE_SCALE = 1.6;
@@ -47,8 +46,8 @@ function srgbToLinear(value: number): number {
     : ((normalized + 0.055) / 1.055) ** 2.4;
 }
 
-function material(name: string, hex: number, roughness: number, metallic = 0): StandardShadeMaterial {
-  const value = new StandardShadeMaterial();
+function material(name: string, hex: number, roughness: number, metallic = 0): StandardMaterial {
+  const value = new StandardMaterial();
   value.name = name;
   value.diffuse_color.set(
     srgbToLinear((hex >>> 16) & 0xff),
@@ -61,8 +60,8 @@ function material(name: string, hex: number, roughness: number, metallic = 0): S
   return value;
 }
 
-function createGroundGeometry(): MeshletGeometryBase {
-  const geometry = new Geometry();
+function createGroundGeometry(): Geometry {
+  const geometry = new GeometryBuilder();
   geometry.name = "Mesa Commons ground";
   geometry.index = Attribute.from(new Uint32Array([0, 2, 1, 0, 3, 2]), 1, "index");
   geometry.addAttribute(
@@ -74,19 +73,21 @@ function createGroundGeometry(): MeshletGeometryBase {
         -GROUND_HALF_EXTENT, 0, GROUND_HALF_EXTENT
       ]),
       3,
-      MeshletAttrName.Position
+      GeometryAttribute.Position
     )
   );
   geometry.addAttribute(
-    Attribute.from(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3, MeshletAttrName.Normal)
+    Attribute.from(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3, GeometryAttribute.Normal)
   );
   geometry.addAttribute(
-    Attribute.from(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2, MeshletAttrName.Uv0)
+    Attribute.from(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2, GeometryAttribute.Uv0)
   );
-  return niFromGeometry(geometry, new MeshletGeometryBase());
+  geometry.ensureNormals();
+  geometry.computeTangents();
+  return new Geometry(geometry.toSourceGeometry({ sourceId: geometry.name || "procedural" }));
 }
 
-function createLowPolySphere(radius: number, rings = 20, segments = 32): MeshletGeometryBase {
+function createLowPolySphere(radius: number, rings = 20, segments = 32): Geometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
@@ -114,13 +115,15 @@ function createLowPolySphere(radius: number, rings = 20, segments = 32): Meshlet
     }
   }
 
-  const geometry = new Geometry();
+  const geometry = new GeometryBuilder();
   geometry.name = "Low-poly sun stone";
   geometry.index = Attribute.from(new Uint32Array(indices), 1, "index");
-  geometry.addAttribute(Attribute.from(new Float32Array(positions), 3, MeshletAttrName.Position));
-  geometry.addAttribute(Attribute.from(new Float32Array(normals), 3, MeshletAttrName.Normal));
-  geometry.addAttribute(Attribute.from(new Float32Array(uvs), 2, MeshletAttrName.Uv0));
-  return niFromGeometry(geometry, new MeshletGeometryBase());
+  geometry.addAttribute(Attribute.from(new Float32Array(positions), 3, GeometryAttribute.Position));
+  geometry.addAttribute(Attribute.from(new Float32Array(normals), 3, GeometryAttribute.Normal));
+  geometry.addAttribute(Attribute.from(new Float32Array(uvs), 2, GeometryAttribute.Uv0));
+  geometry.ensureNormals();
+  geometry.computeTangents();
+  return new Geometry(geometry.toSourceGeometry({ sourceId: geometry.name || "procedural" }));
 }
 
 function applyEnvironment(scene: Scene, settings: SkySceneSettings): void {
@@ -157,7 +160,7 @@ export function createSkyScene() {
     name: string,
     size: readonly [number, number, number],
     position: readonly [number, number, number],
-    materialValue: StandardShadeMaterial
+    materialValue: StandardMaterial
   ): Mesh => {
     const mesh = Mesh.from(
       new BoxGeometry(size[0] * SCENE_SCALE, size[1] * SCENE_SCALE, size[2] * SCENE_SCALE),
@@ -214,7 +217,7 @@ export function createSkyScene() {
     );
     scene.add(mesh);
     meshes.push(mesh);
-    triangles += sphereGeometry.primitive_count;
+    triangles += sphereGeometry.getIndexCount() / 3;
   }
 
   let applied: SkySceneSettings | undefined;

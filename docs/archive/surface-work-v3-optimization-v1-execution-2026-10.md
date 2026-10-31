@@ -1,5 +1,5 @@
 ---
-id: next-execution/surface-work-v3-optimization-v1-execution-2026-10
+id: implementation/surface-work-v3-optimization-v1-execution-2026-10
 state: history
 ---
 # Surface V3 第一版优化执行文档
@@ -10,7 +10,7 @@ state: history
 
 日期：2026-10-03。基线：`0676cf28`。状态：**执行中；Phase 0–1 完成，Phase 2–6 已完成代码切换但正式验收延期；Phase 7 已执行首轮验证，mixed cell GPU 正确性失败且生产浏览器编译阻塞，未通过**。详细结果见[Phase 7 验证记录](surface-work-v3-optimization-v1-phase7-validation-2026-10.md)、[进度记录](surface-work-v3-optimization-v1-progress-2026-10.md)、[Phase 0 清单](surface-work-v3-optimization-v1-phase0-inventory-2026-10.md)、[Phase 1 发布记录](surface-work-v3-optimization-v1-phase1-implementation-2026-10.md)。
 
-唯一配套细化设计：[Surface V3 第一版优化设计](../next-design/surface-work-v3-optimization-v1-design-2026-10.md)。保留[第三版总设计](../next-design/eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)的 owner 边界，按用户最新要求替换初版物理实现。历史执行记录见[原 V3 计划](surface-work-runtime-v3-rebuild-2026.md)；历史测量见[1080p 报告](../performance/2026-10-03-surface-v3-work-bandwidth-report.md)。
+唯一配套细化设计：[Surface V3 第一版优化设计](../design/surface-work-v3-optimization-v1-design-2026-10.md)。保留[第三版总设计](../design/eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)的 owner 边界，按用户最新要求替换初版物理实现。历史执行记录见[原 V3 计划](surface-work-runtime-v3-rebuild-2026.md)；历史测量见[1080p 报告](../performance/2026-10-03-surface-v3-work-bandwidth-report.md)。
 
 2026-10-04 当前返工按[分类与 Store 五步修复计划](surface-work-v3-classifier-store-repair-plan-2026-10.md)执行：每步做必要定向检查，步骤 1–4 不设单步性能、命中率或 FPS 门槛，允许跨步骤接线后集中修复；最后用同一个 5173 Showcase 采截图与整帧性能。该用户最新节奏覆盖本文件历史阶段门槛在本轮返工范围内的要求，历史通过/失败记录保持原身份，不因此提升验收状态。
 
@@ -50,27 +50,27 @@ dense fields / 四 packet planes → 稳定 FieldStore + 稀疏信号引用
 
 | 入口 | 动作与最终责任 |
 |---|---|
-| `OEngine/tools/oengine-asset-core/include/oengine_asset/SurfaceMetadata.h` | 重写域/字段 seam 构建；几何连续域与完整顶点字节相等分开 |
-| `OEngine/tools/oengine-asset-core/src/geometry/GeometryCooker.cpp` | 发布独立风险、域 lineage、LOD 有效域；删除 any-risk→domain0 的全局语义 |
-| `OEngine/src/gpu/SurfacePrimitiveAbi.ts` | 同步新 publication metadata；最终布局稳定后再写合同 |
-| `OEngine/src/gpu/TextureVariation.ts` | whole-texture summary 不再承担局部共享决策；加入局部 mip/footprint 摘要入口 |
-| `OEngine/src/render/FrameGeometryVertices.ts`、`FrameGeometryArena.ts` | 保留现有资源 owner，扩展按需求 primitive setup/共享属性入口 |
-| `OEngine/src/render/surface/SurfaceWorkRuntime.ts` | 替换 winner-uniform classifier、pixel sample allocator 和映射；拥有多率 work/rate plan |
-| `OEngine/src/gpu/GpuSurfaceWorkAbi.ts` | 删除旧固定 pixel-capacity 分区；定义 batch/template/ref 的真实布局 |
-| `OEngine/src/render/surface/SurfaceCacheIdentityPass.ts` | 删除 dense 13-u32/pixel witness；必要轻量逻辑并入地址/lookup 发布边界，旧 pass 无消费者后删文件 |
-| `OEngine/src/render/surface/SurfaceDependencyEpochPass.ts` | 改成字段/信号选择性依赖；去掉 camera epoch 对稳定字段的 blanket invalidation |
-| `OEngine/src/render/surface/SurfaceGeometryPass.ts` | 唯一 producer；address helper、需求并集、hot/cold、按需分配；删除全屏持久 record cache |
-| `OEngine/src/render/surface/SurfaceMaterialCachePass.ts` | 替换为有界 FieldStore 的 lookup/admit/publish；删除 dense keys、重复 values 与 pixel cache |
-| `OEngine/src/gpu/GpuAppearancePublication.ts` | 字段闭包、Constant/Persistent/Transient 路由、masked miss、有限 program dispatch；缓存绑定 |
-| `OEngine/src/gpu/GpuSurfaceProgramSpecialization.ts` | 维护有限 profile 与最大资源需求，不按材质实例制造 PSO |
-| `OEngine/src/render/surface/SurfaceLightingWorkPass.ts` | 保留 direct/IBL/coat 数学，拆信号率与 SignalStore，删除四路 pixel planes |
-| `OEngine/src/render/surface/SurfaceReconstructionPass.ts` | 模板/map 解析、有限插值、compose；删除四 history pairs 及私有 dense identity/age |
-| `OEngine/src/render/surface/SurfaceFrameResources.ts`、`SurfaceProducts.ts` | 明确 scratch/persistent/output 生命周期、预算、代际与 alias 时点 |
-| `OEngine/src/render/program/FrameProgramLowering.ts` | 编码固定最大 batch 和真正资源边；维持唯一 encoder/submit |
-| `OEngine/src/render/temporal/TemporalFactsPass.ts` | 保留事实权威；新增 consumer 不另造同类事实 producer |
-| `OEngine/src/render/vsm/VsmAtlasRasterPass.ts` | 在现有 VSM owner 内修复已有初始化失败并连通最终验收配置 |
-| `OEngine/src/render/surface/SurfaceDiagnosticsPass.ts` | 更新真实工作/物理产品计数，不把旧统计名称覆盖到新语义 |
-| `OEngine/src/gpu/WebGpuCapabilityRecord.ts` | 区分发现、device 启用、profile 消费；基础算法不依赖可选扩展 |
+| `engine/tools/asset-core/include/eengine_asset/SurfaceMetadata.h` | 重写域/字段 seam 构建；几何连续域与完整顶点字节相等分开 |
+| `engine/tools/asset-core/src/geometry/GeometryCooker.cpp` | 发布独立风险、域 lineage、LOD 有效域；删除 any-risk→domain0 的全局语义 |
+| `engine/src/gpu/SurfacePrimitiveAbi.ts` | 同步新 publication metadata；最终布局稳定后再写合同 |
+| `engine/src/gpu/TextureVariation.ts` | whole-texture summary 不再承担局部共享决策；加入局部 mip/footprint 摘要入口 |
+| `engine/src/render/FrameGeometryVertices.ts`、`FrameGeometryArena.ts` | 保留现有资源 owner，扩展按需求 primitive setup/共享属性入口 |
+| `engine/src/render/surface/SurfaceWorkRuntime.ts` | 替换 winner-uniform classifier、pixel sample allocator 和映射；拥有多率 work/rate plan |
+| `engine/src/gpu/GpuSurfaceWorkAbi.ts` | 删除旧固定 pixel-capacity 分区；定义 batch/template/ref 的真实布局 |
+| `engine/src/render/surface/SurfaceCacheIdentityPass.ts` | 删除 dense 13-u32/pixel witness；必要轻量逻辑并入地址/lookup 发布边界，旧 pass 无消费者后删文件 |
+| `engine/src/render/surface/SurfaceDependencyEpochPass.ts` | 改成字段/信号选择性依赖；去掉 camera epoch 对稳定字段的 blanket invalidation |
+| `engine/src/render/surface/SurfaceGeometryPass.ts` | 唯一 producer；address helper、需求并集、hot/cold、按需分配；删除全屏持久 record cache |
+| `engine/src/render/surface/SurfaceMaterialCachePass.ts` | 替换为有界 FieldStore 的 lookup/admit/publish；删除 dense keys、重复 values 与 pixel cache |
+| `engine/src/gpu/GpuAppearancePublication.ts` | 字段闭包、Constant/Persistent/Transient 路由、masked miss、有限 program dispatch；缓存绑定 |
+| `engine/src/gpu/GpuSurfaceProgramSpecialization.ts` | 维护有限 profile 与最大资源需求，不按材质实例制造 PSO |
+| `engine/src/render/surface/SurfaceLightingWorkPass.ts` | 保留 direct/IBL/coat 数学，拆信号率与 SignalStore，删除四路 pixel planes |
+| `engine/src/render/surface/SurfaceReconstructionPass.ts` | 模板/map 解析、有限插值、compose；删除四 history pairs 及私有 dense identity/age |
+| `engine/src/render/surface/SurfaceFrameResources.ts`、`SurfaceProducts.ts` | 明确 scratch/persistent/output 生命周期、预算、代际与 alias 时点 |
+| `engine/src/render/program/FrameProgramLowering.ts` | 编码固定最大 batch 和真正资源边；维持唯一 encoder/submit |
+| `engine/src/render/temporal/TemporalFactsPass.ts` | 保留事实权威；新增 consumer 不另造同类事实 producer |
+| `engine/src/render/vsm/VsmAtlasRasterPass.ts` | 在现有 VSM owner 内修复已有初始化失败并连通最终验收配置 |
+| `engine/src/render/surface/SurfaceDiagnosticsPass.ts` | 更新真实工作/物理产品计数，不把旧统计名称覆盖到新语义 |
+| `engine/src/gpu/WebGpuCapabilityRecord.ts` | 区分发现、device 启用、profile 消费；基础算法不依赖可选扩展 |
 
 不得重新接入 `WinnerPrimitiveInterpolation` 旧 coordinator 或 retired SurfaceMaterial/Probe/SparseLighting 主链。可复用其需要的数学和仍有效的数据合同；无消费者代码在确定最终依赖后删除，不为旧测试保留运行桥。
 

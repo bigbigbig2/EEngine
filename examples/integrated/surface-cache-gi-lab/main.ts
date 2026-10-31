@@ -1,20 +1,23 @@
 import {
-  cookSceneGeometryProductV1,
-  createDefaultWebGeometryCookerModule,
   OrbitControls,
   PerspectiveCamera,
   Renderer,
   VSM_DEFAULT_SETTINGS,
   type VsmSettings,
   type RenderDebugViewName
-} from "../../../OEngine/src/index.ts";
+} from "../../../engine/src/index.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import {
   SURFACE_CACHE_GI_DEFAULTS,
   surfaceCacheGiSettings,
   type SurfaceCacheGiSettings
-} from "../../../OEngine/src/render/gi/SurfaceCacheGiSettings.ts";
-import { readDevToolsFrames, nativeScopeSummary, prepareRendererProfile, type CapturedFrame } from "../../../OEngine/src/devtools/index.ts";
+} from "../../../engine/src/render/gi/SurfaceCacheGiSettings.ts";
+import {
+  readDevToolsFrames,
+  nativeScopeSummary,
+  prepareRendererProfile,
+  type CapturedFrame
+} from "../../../engine/src/devtools/index.ts";
 import {
   CAMERAS,
   createLabScene,
@@ -24,11 +27,7 @@ import {
   type ExperimentName,
   type SceneParameters
 } from "./scene.ts";
-import {
-  calendarSunDirection,
-  formatSunDay,
-  formatSunTime
-} from "./sun-calendar.ts";
+import { calendarSunDirection, formatSunDay, formatSunTime } from "./sun-calendar.ts";
 
 const element = <T extends HTMLElement>(id: string) => {
   const result = document.getElementById(id);
@@ -45,7 +44,7 @@ const camera = new PerspectiveCamera();
 camera.near = 0.04;
 camera.far = 80;
 const orbit = new OrbitControls(camera, canvas);
-orbit.keyboard.stop(); // Editing a numeric input must not pan the camera.
+orbit.stopListenToKeyEvents(); // Editing a numeric input must not pan the camera.
 orbit.enableDamping = false;
 orbit.minDistance = 0.15;
 orbit.maxDistance = 40;
@@ -140,9 +139,6 @@ let appliedExperiment: ExperimentName = "sun";
 let effectiveScene: SceneParameters = { ...sceneParameters };
 let appliedPresentation = { ...presentation };
 let renderer: Renderer;
-let geometryProduct: Awaited<ReturnType<typeof cookSceneGeometryProductV1>>;
-let productUploaded = false;
-const cookerModule = createDefaultWebGeometryCookerModule();
 let disposed = false;
 let ready = false;
 let running = !new URLSearchParams(location.search).has("paused");
@@ -589,8 +585,8 @@ let selectedCamera: CameraName;
 function setCamera(name: CameraName): void {
   const view = CAMERAS[name];
   orbit.target.set(view.target[0], view.target[1], view.target[2]);
-  camera.transform.position.set(view.eye[0], view.eye[1], view.eye[2]);
-  camera.transform.lookAt(orbit.target);
+  camera.position.set(view.eye[0], view.eye[1], view.eye[2]);
+  camera.lookAt(orbit.target);
   orbit.reset();
   camera.update();
   selectedCamera = name;
@@ -658,16 +654,12 @@ async function createRenderer(): Promise<void> {
       fail(new Error(`GPU device lost: ${info.reason} ${info.message}。请刷新示例重新初始化。`));
     }
   });
-  renderer.devtools.selectProfile(prepareRendererProfile(renderer.devtools,{mode:"live",timestampEveryAttempts:8}));
+  renderer.devtools.selectProfile(
+    prepareRendererProfile(renderer.devtools, { mode: "live", timestampEveryAttempts: 8 })
+  );
   renderer.devtools.setMode("live");
   void mountDemoDevTools(renderer);
-  if (productUploaded) {
-    // Admission owns a single-use provider and retires its pages with the old
-    // Renderer. Rebuild from the authored scene, never reuse a consumed provider.
-    geometryProduct = await cookLabProduct();
-  }
-  await renderer.uploadCookedSceneProduct(lab.scene, geometryProduct);
-  productUploaded = true;
+  await renderer.prepare(lab.scene);
   applyPresentation();
   appliedPresentation = { ...presentation };
 }
@@ -713,7 +705,7 @@ async function draw(advance = false): Promise<void> {
       if (performance.now() > deadline) {
         throw new Error("单帧等待超过 120 秒；查看控制台的 GPU / 工作集错误。");
       }
-      renderer.render(camera, lab.scene, 1 / 30);
+      renderer.render(lab.scene, camera, 1 / 30);
       await new Promise<void>((resolve) => {
         window.setTimeout(resolve, 8);
       });
@@ -874,12 +866,12 @@ function snapshot() {
     rendererDebugView: renderer.render_debug_view,
     camera: {
       selectedView: selectedCamera,
-      eye: [camera.transform.position.x, camera.transform.position.y, camera.transform.position.z],
+      eye: [camera.position.x, camera.position.y, camera.position.z],
       target: [orbit.target.x, orbit.target.y, orbit.target.z],
       near: camera.near,
       far: camera.far,
-      projection: Array.from(camera.projection_matrix),
-      viewProjection: Array.from(camera.view_projection_matrix)
+      projection: Array.from(camera.projectionMatrix),
+      viewProjection: Array.from(camera.viewProjectionMatrix)
     },
     settings: { ...renderer.surfaceCacheGiSettings },
     presentation: { ...appliedPresentation },
@@ -908,17 +900,30 @@ function snapshot() {
   };
 }
 
-let lastMetricsAt=0;
+let lastMetricsAt = 0;
 function updateMetrics(): void {
-  if(document.hidden||performance.now()-lastMetricsAt<200){return;}
-  lastMetricsAt=performance.now();
-  const frames=readDevToolsFrames(renderer.devtools,32);
-  lastProfile=frames.at(-1);
-  for(let index=frames.length-1;index>=0;index--){
-    const frame=frames[index]!,scopes=nativeScopeSummary(renderer.devtools,frame);
-    if(scopes.complete){sampledGpu={frame:frame.context.rendererFrameIndex,nativeScopeSumMs:scopes.scopeSumMs,complete:true,segments:frame.timings};break;}
+  if (document.hidden || performance.now() - lastMetricsAt < 200) {
+    return;
   }
-  const graphEncodeMs=lastProfile?.timings.find(timing=>timing.scopeId===14&&timing.status==="available")?.durationMs;
+  lastMetricsAt = performance.now();
+  const frames = readDevToolsFrames(renderer.devtools, 32);
+  lastProfile = frames.at(-1);
+  for (let index = frames.length - 1; index >= 0; index--) {
+    const frame = frames[index]!,
+      scopes = nativeScopeSummary(renderer.devtools, frame);
+    if (scopes.complete) {
+      sampledGpu = {
+        frame: frame.context.rendererFrameIndex,
+        nativeScopeSumMs: scopes.scopeSumMs,
+        complete: true,
+        segments: frame.timings
+      };
+      break;
+    }
+  }
+  const graphEncodeMs = lastProfile?.timings.find(
+    (timing) => timing.scopeId === 14 && timing.status === "available"
+  )?.durationMs;
 
   const resolution = renderer.resolutionEvidence();
   const scgi = renderer.surfaceCacheGiEvidence();
@@ -931,23 +936,18 @@ function updateMetrics(): void {
       "Query 已发布 AS 分片",
       scgi ? `${scgi.queryArenas}${scgi.queryArenas === 0 ? " · 冷准备 / 无分片" : ""}` : "未分配"
     ],
-    [
-      "CPU 主图编码",
-      graphEncodeMs != null
-        ? `${graphEncodeMs.toFixed(2)} ms`
-        : "等待采样"
-    ],
+    ["CPU 主图编码", graphEncodeMs != null ? `${graphEncodeMs.toFixed(2)} ms` : "等待采样"],
     [
       "执行 batch · Est / Gather",
       `${renderer.surfaceCacheGiSettings.batchRays} / ${renderer.surfaceCacheGiSettings.gatherBatchRays}`
     ],
     [
       "Gather rays 上界 / 帧",
-      scgi?.gather ? scgi.gather.probeRaysUpperBound.toLocaleString() : "关闭 / 未分配"
+      scgi?.gather ? scgi.gather.reduce((sum, gather) => sum + (gather?.probeRaysUpperBound ?? 0), 0).toLocaleString() : "关闭 / 未分配"
     ],
     [
       "Gather dispatch 上界",
-      scgi?.gather ? scgi.gather.maximumEncodedDispatches.toLocaleString() : "关闭 / 未分配"
+      scgi?.gather ? scgi.gather.reduce((sum, gather) => sum + (gather?.maximumEncodedDispatches ?? 0), 0).toLocaleString() : "关闭 / 未分配"
     ],
     [
       "采样 GPU native scope sum*",
@@ -1133,18 +1133,8 @@ element("diagnostics").parentElement!.addEventListener("toggle", () => {
   if (ready) updateMetrics();
 });
 
-async function cookLabProduct() {
-  return cookSceneGeometryProductV1(lab.scene, {
-    module: await cookerModule,
-    producerId: "surface-cache-gi-lab",
-    producerVersion: "1",
-    maxDecodedProductBytes: 64 * 1024 ** 2
-  });
-}
-
 async function start(): Promise<void> {
   message("程序化几何 cooking；无需下载模型…");
-  geometryProduct = await cookLabProduct();
   message("初始化 Renderer / 上传 GeometryProduct…");
   await createRenderer();
   setCamera("main");

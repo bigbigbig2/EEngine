@@ -47,7 +47,7 @@
   },
   "historicalComparisonPolicy": "independent-checkouts-in-phase7-no-production-AB-switch",
   "capacityPolicy": {
-    "source": "OEngine/src/gpu/SurfaceOptimizationCapacity.ts",
+    "source": "engine/src/gpu/SurfaceOptimizationCapacity.ts",
     "defaultBatchTargetCapacity": 262144,
     "defaultBatchTileCapacity": 4096,
     "default1080pBatchCount": 8,

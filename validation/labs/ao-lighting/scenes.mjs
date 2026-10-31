@@ -25,7 +25,7 @@ const pin = "3b4c1822";
 const beforeSources = new Map();
 if (before) {
   for (const file of ["native_surface.ts", "native_local_lighting.ts"]) {
-    beforeSources.set(file, execFileSync("git", ["show", `${pin}:OEngine/src/shaders/${file}`], { cwd: root, encoding: "utf8" }));
+    beforeSources.set(file, execFileSync("git", ["show", `${pin}:engine/src/shaders/${file}`], { cwd: root, encoding: "utf8" }));
   }
 }
 const result = { passed: false, revision: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(), beforeShaderRevision: before ? pin : null, cases: [], errors: [] };
@@ -56,7 +56,7 @@ try {
       plugins: [...(loaded.config.plugins ?? []), ...(before ? [{ name: "pinned-before-surface", enforce: "pre", transform(_code, id) {
         const path = id.replaceAll("\\", "/").split("?")[0];
         for (const [file, code] of beforeSources) {
-          if (path.endsWith(`/OEngine/src/shaders/${file}`)) return { code, map: null };
+          if (path.endsWith(`/engine/src/shaders/${file}`)) return { code, map: null };
         }
       } }] : [])],
       cacheDir: resolve(output, `vite-${name}`),
@@ -91,7 +91,7 @@ try {
       const { decodeFloat16 } = await import(`${engineUrl}/core/Float16.ts`);
       const meshletAbi = await import(`${engineUrl}/gpu/GpuMeshletRasterWorkAbi.ts`);
       const visibilityAbi = await import(`${engineUrl}/gpu/GpuVisibilityKeyAbi.ts`);
-      const surface = renderer._surface;
+      const surface = renderer._defaultViewState.surface;
       const encode = surface.encode.bind(surface);
       const prepare = surface.prepareFrameNow.bind(surface);
       let sourceFrame;
@@ -127,7 +127,7 @@ try {
         encode(encoder);
         if (pending?.stage === "surface") copy(encoder, surface.hdr);
       };
-      const rcas = renderer._fsr3.rcas;
+      const rcas = renderer._defaultViewState.fsr3.rcas;
       const addRcas = rcas.addToGraph.bind(rcas);
       rcas.addToGraph = (graph, input) => {
         const output = addRcas(graph, input);
@@ -164,7 +164,7 @@ try {
         request(label, stage) {
           if (pending) throw Error("capture pending");
           if (stage === "reflected") {
-            const owner = renderer._reflections;
+            const owner = renderer._defaultViewState.reflection;
             if (!owner) throw Error("missing real reflection owner");
             if (!instrumented.has(owner)) {
               instrumented.add(owner);
@@ -307,7 +307,7 @@ try {
           return { maximum, checkedComponents: checked, changedWinners };
         }
       };
-    }, { name, directional, engineUrl: `/@fs/${resolve(root, "OEngine/src").replaceAll("\\", "/")}` });
+    }, { name, directional, engineUrl: `/@fs/${resolve(root, "engine/src").replaceAll("\\", "/")}` });
     const settle = async (frames = 32) => {
       const start = await page.evaluate(() => window.__aoProbe.renderer.frame_count);
       await page.waitForFunction((frame) => window.__aoProbe.renderer.frame_count >= frame, start + frames, { timeout: 180000 });

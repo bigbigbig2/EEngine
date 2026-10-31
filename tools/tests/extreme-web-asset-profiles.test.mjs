@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
-import { nativeAvifArguments, qualityAnchors } from "../../OEngine/tools/extreme-web-asset/native-profiles.mjs";
+import { nativeAvifArguments, qualityAnchors } from "../../engine/tools/extreme-web-asset/native-profiles.mjs";
 
 test("native AVIF profiles retain selected tuning, depth, range and channel semantics", () => {
   assert.deepEqual(qualityAnchors, { high: 80, extreme: 50 });
@@ -31,7 +31,7 @@ test("native profiles reject unsupported semantics and silent effort/quality cha
 });
 
 test("preparation pins exact source identities and separates shader authorization", async () => {
-  const manifest = JSON.parse(await readFile(new URL("../../OEngine/tools/extreme-web-asset/sources.json", import.meta.url), "utf8"));
+  const manifest = JSON.parse(await readFile(new URL("../../engine/tools/extreme-web-asset/sources.json", import.meta.url), "utf8"));
   for (const source of Object.values(manifest.sources)) {
     assert.match(source.revision, /^[0-9a-f]{40}$/);
     assert.match(source.url, /^https:\/\//);

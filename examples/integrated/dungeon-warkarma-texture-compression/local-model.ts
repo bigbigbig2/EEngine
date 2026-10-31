@@ -3,7 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { resolve, relative } from "node:path";
 import type { Plugin } from "vite";
 // @ts-expect-error Offline Node tooling is intentionally plain ESM.
-import { scenePackageFiles } from "../../../OEngine/tools/extreme-web-asset/scene-package.mjs";
+import { scenePackageFiles } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 
 const assetRoute = "/integrated/dungeon-warkarma-texture-compression/assets/";
 

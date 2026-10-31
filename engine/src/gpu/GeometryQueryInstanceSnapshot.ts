@@ -1,0 +1,205 @@
+import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import { GPU_INSTANCE_IDENTITY_STRIDE, GPU_INSTANCE_RECORD_STRIDE } from "./GpuInstanceAbi.js";
+import type { GpuScene, GpuSceneQueryBindings, InstanceSetHandle } from "./GpuScene.js";
+
+/** One immutable copy of scene instance truth, shared by every query AS shard.
+ * It contains no geometry payload and never selects camera-visible instances.
+ * The caller retains this owner through the last query consumer fence. */
+export class GeometryQueryInstanceSnapshot {
+  readonly sourceSnapshot: GPUBuffer;
+  readonly identitySnapshot: GPUBuffer;
+  readonly count: number;
+  readonly contentRevision: number;
+  private readonly source: GpuSceneQueryBindings;
+  private readonly domain: ReturnType<GpuScene["domain"]>;
+  private readonly handles: ResourceHandle[] = [];
+  private encodedCommand: GPUCommandContext | null = null;
+  private publishedRevision: number | null = null;
+  private destroyed = false;
+  private poisoned = false;
+
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly scene: GpuScene,
+    private readonly world: InstanceSetHandle,
+    private readonly accounting?: ResourceAccounting,
+    private readonly mutationCommand?: GPUCommandContext
+  ) {
+    this.source = scene.queryBindings(mutationCommand);
+    this.domain = scene.domain(world);
+    this.count = this.domain.count;
+    this.contentRevision = this.source.contentRevision;
+    const maximum = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
+    if (
+      !Number.isSafeInteger(this.count) ||
+      this.count < 0 ||
+      this.count * GPU_INSTANCE_RECORD_STRIDE > maximum ||
+      this.source.instances.size < this.source.highWaterCount * GPU_INSTANCE_RECORD_STRIDE ||
+      this.source.identities.size < this.source.highWaterCount * GPU_INSTANCE_IDENTITY_STRIDE
+    ) {
+      throw new RangeError("Query source snapshot exceeds the negotiated instance domain");
+    }
+    const buffers: GPUBuffer[] = [];
+    const allocate = (label: string, bytes: number) => {
+      const buffer = device.createBuffer({
+        label,
+        size: Math.max(4, bytes),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+      });
+      buffers.push(buffer);
+      if (accounting !== undefined) {
+        this.handles.push(
+          accounting.created(
+            {
+              kind: "buffer",
+              category: "transient",
+              owner: "Geometry/query source snapshot",
+              label,
+              bytes: buffer.size
+            },
+            buffer
+          )
+        );
+      }
+      return buffer;
+    };
+    try {
+      this.sourceSnapshot = allocate(
+        "Geometry/query immutable source instances",
+        Math.max(GPU_INSTANCE_RECORD_STRIDE, this.count * GPU_INSTANCE_RECORD_STRIDE)
+      );
+      this.identitySnapshot = allocate(
+        "Geometry/query immutable instance lineage",
+        Math.max(GPU_INSTANCE_IDENTITY_STRIDE, this.count * GPU_INSTANCE_IDENTITY_STRIDE)
+      );
+    } catch (error) {
+      for (const buffer of buffers) {
+        buffer.destroy();
+      }
+      for (const handle of this.handles) {
+        accounting!.destroyed(handle);
+      }
+      throw error;
+    }
+    void device.lost.then(() => this.destroy());
+  }
+
+  get valid(): boolean {
+    return !this.destroyed && !this.poisoned;
+  }
+
+  /** Resource validity preserves a historical snapshot. New transport work
+   * additionally requires the current scene publication; retaining old pages
+   * cannot make a newly added raster occluder disappear from query truth. */
+  assertCurrent(command: GPUCommandContext): void {
+    if (!this.valid || command.closed || command.device !== this.device) {
+      throw new Error("Query source requires its live current scene and command");
+    }
+    if (!this.isCurrent(command)) {
+      throw new Error("GpuScene changed after query capture; prepare a fresh candidate");
+    }
+  }
+
+  isCurrent(command: GPUCommandContext): boolean {
+    if (
+      !this.valid ||
+      command.closed ||
+      command.device !== this.device ||
+      !this.scene.hasDomain(this.world)
+    ) {
+      return false;
+    }
+    const current = this.scene.queryBindings(command);
+    const domain = this.scene.domain(this.world);
+    return (
+      current.instances === this.source.instances &&
+      current.identities === this.source.identities &&
+      current.contentRevision === (this.publishedRevision ?? this.contentRevision) &&
+      domain.activeSlots === this.domain.activeSlots &&
+      domain.count === this.count &&
+      current.mutationSerial === this.source.mutationSerial
+    );
+  }
+
+  /** The first shard records the copy; other shards in that command share it.
+   * A later command may only use the already submitted immutable snapshot. */
+  encode(command: GPUCommandContext): void {
+    if (!this.valid || command.closed || command.device !== this.device) {
+      throw new Error("Query source snapshot requires its live device and command");
+    }
+    if (this.encodedCommand !== null) {
+      if (this.encodedCommand !== command && !this.encodedCommand.closed) {
+        throw new Error("Query source snapshot has an unsubmitted producer");
+      }
+      return;
+    }
+    if (this.mutationCommand !== undefined && command !== this.mutationCommand) {
+      throw new Error("Query source candidate must be copied in its mutation command");
+    }
+    const current = this.scene.queryBindings(this.mutationCommand);
+    if (
+      current.instances !== this.source.instances ||
+      current.identities !== this.source.identities ||
+      current.contentRevision !== this.contentRevision ||
+      this.scene.domain(this.world).activeSlots !== this.domain.activeSlots ||
+      current.mutationSerial !== this.source.mutationSerial
+    ) {
+      throw new Error("GpuScene changed while preparing the query snapshot; prepare a fresh candidate");
+    }
+    this.encodedCommand = command;
+    command.onBeforeFinish.addOne(() => this.assertCurrent(command));
+    // GpuScene registers its publication before consumers capture it. Capture
+    // the committed revision after that callback; candidate admission itself
+    // already checked buffer identity, count and the non-ABA mutation serial.
+    command.onFinished.addOne(() => {
+      this.publishedRevision = this.scene.queryBindings().contentRevision;
+    });
+    command.observeSubmission({
+      submitted: (fence) => {
+        void fence.catch(() => {
+          this.poisoned = true;
+        });
+      },
+      aborted: () => this.destroy(),
+      failed: () => {
+        this.poisoned = true;
+      }
+    });
+    for (let first = 0; first < this.count; ) {
+      let end = first + 1;
+      while (end < this.count && this.domain.physicalSlots[end] === this.domain.physicalSlots[end - 1]! + 1) {
+        end++;
+      }
+      const slot = this.domain.physicalSlots[first]!;
+      command.copyBufferToBuffer(
+        this.source.instances,
+        slot * GPU_INSTANCE_RECORD_STRIDE,
+        this.sourceSnapshot,
+        first * GPU_INSTANCE_RECORD_STRIDE,
+        (end - first) * GPU_INSTANCE_RECORD_STRIDE
+      );
+      command.copyBufferToBuffer(
+        this.source.identities,
+        slot * GPU_INSTANCE_IDENTITY_STRIDE,
+        this.identitySnapshot,
+        first * GPU_INSTANCE_IDENTITY_STRIDE,
+        (end - first) * GPU_INSTANCE_IDENTITY_STRIDE
+      );
+      first = end;
+    }
+  }
+
+  /** Final successful consumer fence, pre-submit cancellation, or device loss. */
+  destroy(): void {
+    if (this.destroyed) {
+      return;
+    }
+    this.destroyed = true;
+    this.sourceSnapshot.destroy();
+    this.identitySnapshot.destroy();
+    for (const handle of this.handles) {
+      this.accounting!.destroyed(handle);
+    }
+  }
+}

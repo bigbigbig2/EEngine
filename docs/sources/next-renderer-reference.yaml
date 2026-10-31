@@ -3,15 +3,15 @@ id: next-renderer-reference
 kind: algorithm-ledger
 upstream:
   name: EEngine Next pinned renderer migration candidates
-  repository: docs/porting/next-renderer.md
+  repository: docs/porting/renderer.md
   revision: 2026-09-25 survey plus 2026-09-27 Frame Program source review, with per-source immutable revisions
-license: Per-file and per-source licenses, notices, and unresolved provenance are recorded in docs/porting/next-renderer.md.
+license: Per-file and per-source licenses, notices, and unresolved provenance are recorded in docs/porting/renderer.md.
 localOwners:
-  - OEngine/src/render
-  - OEngine/src/framegraph
-  - OEngine/src/shaders
-  - OEngine/src/gpu
-sourceMap: docs/porting/next-renderer.md
+  - engine/src/render
+  - engine/src/framegraph
+  - engine/src/shaders
+  - engine/src/gpu
+sourceMap: docs/porting/renderer.md
 retainedInvariants:
   - Selected algorithm profiles preserve stages, decisions, dependencies, history, failure behavior, and downstream GPU consumption under ADR-0020.
   - Typed GPU work streams share protocols without requiring a universal queue or unavailable WebGPU execution features.
@@ -24,6 +24,6 @@ differences:
   - Screen GI has complete-signal-chain and compute candidates, but no selected browser-WebGPU port profile; terrain VT and legacy general VT are complementary sources, not one drop-in implementation.
   - Adaptive compute shading has no verified complete donor in this survey.
 validation:
-  - docs/porting/next-renderer.md
-  - docs/next-design/eengine-next-overall-architecture-final-2026.md
+  - docs/porting/renderer.md
+  - docs/design/eengine-next-overall-architecture-final-2026.md
   - project/workstreams/active/eengine-next-clean-rebuild.yaml

@@ -2,7 +2,7 @@
 id: adr/0001-gpu-first-scope
 state: current
 verifies:
-  - project/workstreams/active
+  - docs/README.md
 ---
 # ADR-0001: GPU-first 产品范围
 
@@ -10,7 +10,7 @@ Status: accepted
 
 ## Context
 
-OEngine 面向桌面 WebGPU 的中大型、高几何密度、mostly-static 场景。通用 Gameplay/ECS、超大世界和 three.js 兼容会稀释当前最关键的 GPU 数据与渲染闭环。
+EEngine 面向桌面 WebGPU 的中大型、高几何密度、mostly-static 场景。通用 Gameplay/ECS、超大世界和 three.js 兼容会稀释当前最关键的 GPU 数据与渲染闭环。
 
 ## Decision
 

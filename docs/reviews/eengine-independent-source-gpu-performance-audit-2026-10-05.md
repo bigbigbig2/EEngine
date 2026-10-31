@@ -29,7 +29,7 @@ state: history
 
 ### 1.1 覆盖与环境
 
-全 `OEngine/src` 建立 TypeScript AST 文件、函数和静态 import 清单：581 个 TS 文件、142,762 行。深入检查生产入口及其 GPU producer/consumer、主要 owner、资源 ABI 和 shader generator。**文件清单不是逐行完成所有 14 万行正确性证明**；import 可达也不等于每帧 GPU 执行。
+全 `engine/src` 建立 TypeScript AST 文件、函数和静态 import 清单：581 个 TS 文件、142,762 行。深入检查生产入口及其 GPU producer/consumer、主要 owner、资源 ABI 和 shader generator。**文件清单不是逐行完成所有 14 万行正确性证明**；import 可达也不等于每帧 GPU 执行。
 
 环境：Windows；系统报告 `NVIDIA GeForce GTX 1650 Ti`、驱动 `32.0.15.8142`，另有 Intel/远程显示 adapter。浏览器实际 WebGPU adapter 报 `vendor=nvidia, architecture=turing`，不暴露 device 名称，因此型号是系统交叉证据。未控制频率、温度、供电、其他进程和远程桌面影响。
 
@@ -68,7 +68,7 @@ state: history
 
 ### 根因 1：密集物理前端驱动固定 CPU batch 展开
 
-**文件/函数：** [SurfaceOptimizationCapacity.ts:121](D:/code/EEngine/OEngine/src/gpu/SurfaceOptimizationCapacity.ts:121) `planSurfaceOptimizationCapacity()/physicalFor()`；[SurfaceCellClassifierPass.ts:230](D:/code/EEngine/OEngine/src/render/surface/SurfaceCellClassifierPass.ts:230) `addToGraph()`；[SurfaceWorkRuntime.ts:197](D:/code/EEngine/OEngine/src/render/surface/SurfaceWorkRuntime.ts:197) `consume()`。
+**文件/函数：** [SurfaceOptimizationCapacity.ts:121](D:/code/EEngine/engine/src/gpu/SurfaceOptimizationCapacity.ts:121) `planSurfaceOptimizationCapacity()/physicalFor()`；[SurfaceCellClassifierPass.ts:230](D:/code/EEngine/engine/src/render/surface/SurfaceCellClassifierPass.ts:230) `addToGraph()`；[SurfaceWorkRuntime.ts:197](D:/code/EEngine/engine/src/render/surface/SurfaceWorkRuntime.ts:197) `consume()`。
 
 **当前实现：** 512 MiB 自定义 envelope 对 scratch 按 `2×scratch+224 MiB+48 MiB` 记账，1080p 最终仅容纳 700 tiles/44,800 targets。CPU 据全屏 32,400 tiles 固定建立 47 批完整流水线。GPU coverage 能压缩有效 tile 与 indirect invocation，却不会减少 CPU 展开的批数、reset、finalize、copy 或 pass。
 
@@ -80,7 +80,7 @@ state: history
 
 ### 根因 2：通用 cache identity 和 admission 比材质/光照计算更贵
 
-**文件/函数：** [surface_field_lookup.ts:114](D:/code/EEngine/OEngine/src/shaders/surface_field_lookup.ts:114) `lookup_surface_fields()`；[surface_signal_lookup.ts:42](D:/code/EEngine/OEngine/src/shaders/surface_signal_lookup.ts:42) `lookup_surface_signals()`；[surface_demand.ts:180](D:/code/EEngine/OEngine/src/shaders/surface_demand.ts:180) producer nomination/resolve；`SurfaceStorePublishPass.addToGraph()`。
+**文件/函数：** [surface_field_lookup.ts:114](D:/code/EEngine/engine/src/shaders/surface_field_lookup.ts:114) `lookup_surface_fields()`；[surface_signal_lookup.ts:42](D:/code/EEngine/engine/src/shaders/surface_signal_lookup.ts:42) `lookup_surface_signals()`；[surface_demand.ts:180](D:/code/EEngine/engine/src/shaders/surface_demand.ts:180) producer nomination/resolve；`SurfaceStorePublishPass.addToGraph()`。
 
 **当前实现：** Field identity 20 words、完整 key 32 words、entry 256 B；Signal key 72 words/288 B、entry 352 B，缓存值只有 16 B。4-way probing 后还需 support、同 key writer nomination、resolve、admission、Store。Signal key hash/比较包含完整依赖；不能假设四路每次都比较到末尾，但长 key 的生成和读取是真实成本。
 
@@ -92,7 +92,7 @@ state: history
 
 ### 根因 3：每个 plane 的证明与 tree/scan 管理没有换来采样减少
 
-**文件/函数：** [surface_cell_classify.ts:120](D:/code/EEngine/OEngine/src/shaders/surface_cell_classify.ts:120) classifier entry；[surface_cell_group_validation.ts:171](D:/code/EEngine/OEngine/src/shaders/surface_cell_group_validation.ts:171) `cell_tree_validate_plane()`；`surface_cell_production_facts` 的 certificate producer。
+**文件/函数：** [surface_cell_classify.ts:120](D:/code/EEngine/engine/src/shaders/surface_cell_classify.ts:120) classifier entry；[surface_cell_group_validation.ts:171](D:/code/EEngine/engine/src/shaders/surface_cell_group_validation.ts:171) `cell_tree_validate_plane()`；`surface_cell_production_facts` 的 certificate producer。
 
 **当前实现：** 15 field planes + 6 signal planes，重复 coverage、21-node 固定 tree、geometry reduction、field dependency reduction、provider proof 和 64-lane prefix。Fixed tree 消除了任意子集组合，但并没有消除各 plane 的重复工作。
 
@@ -104,7 +104,7 @@ state: history
 
 ### 根因 4：FrameGraph 执行对每个 node 扫描全部 resource registry
 
-**文件/函数：** [FrameGraph.ts:885](D:/code/EEngine/OEngine/src/framegraph/FrameGraph.ts:885) `executeCompiled()`，尤其 [FrameGraph.ts:927](D:/code/EEngine/OEngine/src/framegraph/FrameGraph.ts:927) 生命周期 release 循环。
+**文件/函数：** [FrameGraph.ts:885](D:/code/EEngine/engine/src/framegraph/FrameGraph.ts:885) `executeCompiled()`，尤其 [FrameGraph.ts:927](D:/code/EEngine/engine/src/framegraph/FrameGraph.ts:927) 生命周期 release 循环。
 
 **当前实现：** 每个执行 node 后遍历所有 resource entry，判断 `last===pass` 再释放 transient。许多不同 graph import 最终指向同一物理 scratch GPUBuffer，却仍扩张 registry。
 
@@ -118,7 +118,7 @@ CPU micro 运行时主机还有浏览器诊断活动，40样本未做进程/频�
 
 ### 根因 5：Geometry 的运行时描述与遮挡路径不符合真实 workload
 
-**文件/函数：** [VirtualGeometrySceneSourceV1.ts:164](D:/code/EEngine/OEngine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts:164) 固定 `hierarchyMaxDepth:64`；[PackedVisibilityPass.ts:462](D:/code/EEngine/OEngine/src/render/passes/PackedVisibilityPass.ts:462) `encodeHierarchy()`；[RendererCore.ts:1443](D:/code/EEngine/OEngine/src/render/pipeline/RendererCore.ts:1443) 移动时 HZB invalidation。
+**文件/函数：** [VirtualGeometrySceneSourceV1.ts:164](D:/code/EEngine/engine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts:164) 固定 `hierarchyMaxDepth:64`；[PackedVisibilityPass.ts:462](D:/code/EEngine/engine/src/render/passes/PackedVisibilityPass.ts:462) `encodeHierarchy()`；[RendererCore.ts:1443](D:/code/EEngine/engine/src/render/pipeline/RendererCore.ts:1443) 移动时 HZB invalidation。
 
 **当前实现：** Product metadata 向 runtime 声称 max depth 64，CPU 编码 root+64 rounds。Virtual Geometry 路径显式将 previous HZB 设为 null，默认 current-HZB late recheck 又关闭；普通移动相机任意 matrix delta>1e-5 也失效 previous HZB。
 
@@ -180,7 +180,7 @@ SSR、独立 TAA、NSS、motion blur、transparent OIT 等源码存在，但当�
 
 ## 4. 一帧实际执行
 
-入口为 [RendererCore.ts:1310](D:/code/EEngine/OEngine/src/render/pipeline/RendererCore.ts:1310) `render()`；`FrameProgram` 经 `lowerFrameProgram()/compileSceneGraph()` 编译到缓存 FrameGraph；`executeCompiled()` 同步编码，FrameCoordinator 提交一个 command buffer。存在两帧 completion backpressure；本次串行测量每帧等待完成，不代表正常吞吐调度。
+入口为 [RendererCore.ts:1310](D:/code/EEngine/engine/src/render/pipeline/RendererCore.ts:1310) `render()`；`FrameProgram` 经 `lowerFrameProgram()/compileSceneGraph()` 编译到缓存 FrameGraph；`executeCompiled()` 同步编码，FrameCoordinator 提交一个 command buffer。存在两帧 completion backpressure；本次串行测量每帧等待完成，不代表正常吞吐调度。
 
 ### 4.1 CPU 与 GPU 顺序
 
@@ -522,7 +522,7 @@ Cook/package 使用 meshlet/hierarchy representation；运行时GPU traversal确
 
 `light_cluster.ts` @1080p为60×34×24=48,960 clusters；assignment每cluster遍历全部active lights，局部列表array256 u32=1 KiB private scratch/invocation，可能导致register压力/溢出，但未取得ISA证明。point/spot每cluster阈值128或globalcapacity不足时标fallback。
 
-[SurfaceLightingWorkPass.ts:200](D:/code/EEngine/OEngine/src/render/surface/SurfaceLightingWorkPass.ts:200) fallback每shading sample遍历`cluster_data.active_written`全active list；coarse risk predicate又会拒绝fallback sharing，形成 `Nsamples×Nlights` 极端路径。应采用分级/overflow受控列表或独立dense-light方法，保持所有光照语义，不能截掉overflow lights。
+[SurfaceLightingWorkPass.ts:200](D:/code/EEngine/engine/src/render/surface/SurfaceLightingWorkPass.ts:200) fallback每shading sample遍历`cluster_data.active_written`全active list；coarse risk predicate又会拒绝fallback sharing，形成 `Nsamples×Nlights` 极端路径。应采用分级/overflow受控列表或独立dense-light方法，保持所有光照语义，不能截掉overflow lights。
 
 本次场景没有有效local-light provider，cluster GPU assignment没有执行，light-loop zero计数也未完全接线。因此该风险是源码证明的极端复杂度，不是本次785ms的解释；须用>128/type灯与globaloverflow fixture单独检查。
 
@@ -567,7 +567,7 @@ WebGPU core没有任意encoder writeTimestamp；coarse用两个空pass的开始/
 
 ### 12.2 当前profiler实现
 
-`ShadeGPUCommandContext` attach timer后自动为每个compute/renderpass写一对query；`GPUTimer` 每sampledframe创建queryset/resolve/readback并读完destroy，没有跨帧pool。1080p三页/4772queries/38176B readback。readback字节小，query同步与pass数量才是主要疑点。
+`GPUCommandContext` attach timer后自动为每个compute/renderpass写一对query；`GPUTimer` 每sampledframe创建queryset/resolve/readback并读完destroy，没有跨帧pool。1080p三页/4772queries/38176B readback。readback字节小，query同步与pass数量才是主要疑点。
 
 当前“Surface timing”配置改变SurfaceDiagnostic计数模式，**不代表GPU timestamp降为粗stage**。GPU timer off/coarse/stage/full应是独立维度。Production不需要每帧全pass时间；coarse应有固定小预算，详细模式短时采样。
 

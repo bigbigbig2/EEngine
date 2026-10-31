@@ -1,0 +1,60 @@
+import {
+  createSourceGeometry,
+  type SourceGeometry,
+  type SourceGeometryInput
+} from "../assets/SourceGeometry.js";
+import { ReadonlyNumericView } from "../core/math/ReadonlyNumericView.js";
+
+let nextGeometryId = 0;
+
+/** Immutable, owned authoring geometry version; it allocates no GPU or meshlets.
+ * Replace Mesh.geometry to edit content. snapshot() returns independently owned
+ * cooker input, so callers cannot mutate an asynchronous cook through aliases.
+ */
+export class Geometry {
+  readonly id = nextGeometryId++;
+  name = "";
+  readonly #source: SourceGeometry;
+  readonly #bounds: { readonly box: ReadonlyNumericView; readonly sphere: ReadonlyNumericView };
+
+  constructor(input: SourceGeometryInput | SourceGeometry) {
+    this.#source = createSourceGeometry(
+      "topology" in input
+        ? {
+            sourceId: input.sourceId,
+            indices: input.indices,
+            attributes: [...input.attributes.values()],
+            materialRanges: input.materialRanges
+          }
+        : input
+    );
+    this.#bounds = Object.freeze({
+      box: new ReadonlyNumericView(this.#source.bounds.box),
+      sphere: new ReadonlyNumericView(this.#source.bounds.sphere)
+    });
+  }
+
+  get bounds(): { readonly box: ReadonlyNumericView; readonly sphere: ReadonlyNumericView } {
+    return this.#bounds;
+  }
+  getVertexCount(): number {
+    return this.#source.vertexCount;
+  }
+  getIndexCount(): number {
+    return this.#source.indices.length;
+  }
+  snapshot(): SourceGeometry {
+    return createSourceGeometry({
+      sourceId: this.#source.sourceId,
+      indices: this.#source.indices,
+      attributes: [...this.#source.attributes.values()],
+      materialRanges: this.#source.materialRanges
+    });
+  }
+  hash(): number {
+    return this.id;
+  }
+  equals(other: Geometry): boolean {
+    return this === other;
+  }
+}

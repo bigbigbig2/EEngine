@@ -8,7 +8,7 @@ owners:
   - shading
 version: 2
 consumers:
-  - OEngine/src/render/Renderer.ts
+  - engine/src/render/Renderer.ts
 invariants:
   - semantic products are declared independently from physical resources and have explicit consumer and failure semantics
   - typed GPU work declares a producer, GPU consumer, capacity, overflow policy, counters, and indirect execution contract

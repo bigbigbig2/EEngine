@@ -13,7 +13,7 @@ const result = {
   sourceRevision: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true }).trim(),
   workingDiffSha256: createHash("sha256")
     .update(
-      execFileSync("git", ["diff", "--", "OEngine/src", "examples/modules/scgi-cornell-box"], {
+      execFileSync("git", ["diff", "--", "engine/src", "examples/modules/scgi-cornell-box"], {
         windowsHide: true
       })
     )
@@ -55,9 +55,9 @@ try {
     if (m.type() === "error") result.errors.push(m.text());
   });
   const instrument = `
-import {ScgiRuntime as DiagRuntime} from '/@fs/${root}/OEngine/src/render/gi/ScgiRuntime.ts';
-import {unpackScgiIrradiance as diagUnpack} from '/@fs/${root}/OEngine/src/render/gi/ScgiAbi.ts';
-import {SurfaceV4 as DiagSurface} from '/@fs/${root}/OEngine/src/render/surface/SurfaceV4.ts';
+import {ScgiRuntime as DiagRuntime} from '/@fs/${root}/engine/src/render/gi/ScgiRuntime.ts';
+import {unpackScgiIrradiance as diagUnpack} from '/@fs/${root}/engine/src/render/gi/ScgiAbi.ts';
+import {SurfaceV4 as DiagSurface} from '/@fs/${root}/engine/src/render/surface/SurfaceV4.ts';
 let diagHdr;const originalSurface=DiagSurface.prototype.encode;DiagSurface.prototype.encode=function(e){diagHdr=this.hdr;return originalSurface.call(this,e);};
 let diagTx;const diagEncode=DiagRuntime.prototype.encode;
 DiagRuntime.prototype.encode=function(tx){diagTx=tx;return diagEncode.call(this,tx);};
@@ -74,8 +74,8 @@ async function diagSnapshot(images=false){await renderer.device.queue.onSubmitte
 window.__quality={
 async run(n,images=false){await window.__scgiCornell.frames(n);return diagSnapshot(images);},
 async mode(view,diagnostic=0,aa=false){globalThis.__scgiDiagMode=diagnostic;element('view').value=view;temporalRequested=aa;applySettings();await frames(2);return diagSnapshot(false);},
-async pose(x,z){camera.transform.position.set(x,10,z);orbit.target.set(0,7,0);camera.transform.lookAt({x:0,y:7,z:0});camera.update();},
-async move(dx,dz){camera.transform.position.x+=dx;camera.transform.position.z+=dz;orbit.target.x+=dx;orbit.target.z+=dz;camera.update();},
+async pose(x,z){camera.position.set(x,10,z);orbit.target.set(0,7,0);camera.lookAt({x:0,y:7,z:0});camera.update();},
+async move(dx,dz){camera.position.x+=dx;camera.position.z+=dz;orbit.target.x+=dx;orbit.target.z+=dz;camera.update();},
 async set(settings){renderer.setSurfaceCacheGiSettings(settings);await frames(1);},
 async reset(){const settings=renderer.surfaceCacheGiSettings;renderer.setSurfaceCacheGiSettings({enabled:false});await frames(1);renderer.setSurfaceCacheGiSettings(settings);await frames(1);},
 async metrics(){const data=await diagSnapshot(false);const p=diagTx.publication,plan=diagTx.workset.plan;const a=new Uint32Array(await diagRead(p.anchors[0].buffer)),af=new Float32Array(a.buffer),field=new Uint32Array(await diagRead(p.candidateWorldField.segments[0].buffer));const probes=[];

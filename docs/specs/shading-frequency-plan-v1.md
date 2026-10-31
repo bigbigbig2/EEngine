@@ -4,11 +4,11 @@ kind: spec
 owner: shading
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Shading Frequency Plan V1
 
-Status: retired historical Phase 2 contract. The frequency planner and sample consumer were removed before the V3 direction; current facts are in [Shading](../domains/shading.md), and the target is [SurfaceWork V3](../next-design/eengine-extreme-performance-rebuild-2026-10.md). The contract below must not be used to infer production behavior or the new ABI.
+Status: retired historical Phase 2 contract. The frequency planner and sample consumer were removed before the V3 direction; current facts are in [Shading](../domains/shading.md), and the target is [SurfaceWork V3](../design/eengine-extreme-performance-rebuild-2026-10.md). The contract below must not be used to infer production behavior or the new ABI.
 
 Owners: Visibility & Surface / shading
 
@@ -26,7 +26,7 @@ The plan producer uses one compute invocation per 4×4 tile. It first tests the 
 
 If neither class-0 nor class-2 material is active, Renderer omits the plan pass, plan buffer, extra bindings and reconstruction specialization. A class-2 publication without the header flag may still schedule a plan, but produces no coarse blocks. `spatial_shading_frequency_enabled = false` selects the full-rate specialization on the same Renderer path, with a distinct graph key and no frequency-plan resource or pass; the setting survives device recovery. CPU never reads the plan or counters to decide current-frame work. `diagnosticShadingFrequency()` is an explicit, asynchronous GPU copy used only by the independent validation host. Phase 2 browser diagnostics show 2×2 and 4×4 blocks, reduced material evaluation count, interior coverage, fail-visible generation corruption, odd internal dimensions, and dynamic instance identity falling back to full rate. The textured control compares a 1×1 and 2×2 unlit source in one GPU scene: only the 1×1 half may plan coarse blocks; both sides must match the same scene rendered full-rate. The full/spatial comparison records GPU timestamp durations for plan, queue scans, material classes and Present when the adapter exposes `timestamp-query`. A single diagnostic workload does **not** establish net GPU time benefit; fixed-condition comparisons across representative scene mixes and target adapters remain required before a performance claim or broader material bands.
 
-The upstream [Intel DeferredCoarsePixelShading R20](../porting/next-renderer.md) supplies the coarse/full/fallback/all-samples-consumed closure. Its four prebuilt GBuffer surfaces, view-space normal threshold, tile-local light list and flat-MSAA output are not this algorithm. EEngine's pre-material eligibility, exact VisibilityKey boundary, 4×4 extension and WebGPU queue/Present lowering are named local design differences, not an upstream port. No temporal reuse is legal before Phase 3 history contracts.
+The upstream [Intel DeferredCoarsePixelShading R20](../porting/renderer.md) supplies the coarse/full/fallback/all-samples-consumed closure. Its four prebuilt GBuffer surfaces, view-space normal threshold, tile-local light list and flat-MSAA output are not this algorithm. EEngine's pre-material eligibility, exact VisibilityKey boundary, 4×4 extension and WebGPU queue/Present lowering are named local design differences, not an upstream port. No temporal reuse is legal before Phase 3 history contracts.
 
 ## Validation
 

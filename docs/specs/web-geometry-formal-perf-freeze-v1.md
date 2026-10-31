@@ -1,14 +1,16 @@
 ---
 id: specs/web-geometry-formal-perf-freeze-v1
-state: current
+state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Web Geometry Formal PERF Freeze V1
 
-Status: candidate
+Historical candidate. The unused `FormalPerfFreezeV1` helper and its self-tests
+are retired. Current browser evidence and fixed-condition requirements belong to
+[VALIDATION](../VALIDATION.md), not this receipt model.
 
-Owners: `validation/` independent browser host and `FormalPerfFreezeV1`
+Historical owners: `validation/` independent browser host and `FormalPerfFreezeV1`
 
 Decision: `ADR-0018`
 

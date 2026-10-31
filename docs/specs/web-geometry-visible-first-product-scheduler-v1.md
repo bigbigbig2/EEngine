@@ -2,7 +2,7 @@
 id: specs/web-geometry-visible-first-product-scheduler-v1
 state: current
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Web Geometry Visible-First Product Scheduler V1
 
@@ -136,7 +136,7 @@ PERF 必须在独立 `validation/` host、clean revision 上采集，不能由 u
 
 ## Validation
 
-`OEngine/tests/unit/web-cook-visible-first.test.mjs` 覆盖：
+`engine/tests/unit/web-cook-visible-first.test.mjs` 覆盖：
 
 - priority 提升能替换 coverage cut 中的 FIFO 候选；
 - 首个 activation cut 返回早于 richer refinement 和 total completion；
@@ -145,6 +145,6 @@ PERF 必须在独立 `validation/` host、clean revision 上采集，不能由 u
 - cancel/dispose 拒绝后台迟到 revision；
 - progress heartbeat 不虚报尚未生产的 units。
 
-`OEngine/tests/unit/web-cook-coordinator.test.mjs` 覆盖 activation re-read、pending
+`engine/tests/unit/web-cook-coordinator.test.mjs` 覆盖 activation re-read、pending
 page demand、revision replacement 和 completion wait。真实浏览器 visible-first
 画面与正式 PERF 仍须由当前 clean revision 的浏览器 validation gate 验证。

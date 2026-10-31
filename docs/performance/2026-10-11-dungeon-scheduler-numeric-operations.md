@@ -3,15 +3,15 @@ id: performance/dungeon-scheduler-numeric-operations-2026-10-11
 state: current
 verifies:
   files:
-    - OEngine/src/gpu/GeometryPageScheduler.ts
-    - OEngine/src/gpu/GeometryPageDemandAbiV1.ts
-    - OEngine/src/gpu/GeometryPageStreamingRuntime.ts
-    - OEngine/src/gpu/GeometryDemandReadbackRing.ts
-    - OEngine/src/gpu/VirtualGeometryResidency.ts
-    - OEngine/tests/unit/geometry-scheduler-numeric-operations.test.mjs
-    - OEngine/tests/unit/geometry-page-scheduler.test.mjs
-    - OEngine/tests/unit/geometry-demand-canonical-replay.test.mjs
-    - OEngine/tests/unit/geometry-page-streaming-runtime.test.mjs
+    - engine/src/gpu/GeometryPageScheduler.ts
+    - engine/src/gpu/GeometryPageDemandAbiV1.ts
+    - engine/src/gpu/GeometryPageStreamingRuntime.ts
+    - engine/src/gpu/GeometryDemandReadbackRing.ts
+    - engine/src/gpu/VirtualGeometryResidency.ts
+    - engine/tests/unit/geometry-scheduler-numeric-operations.test.mjs
+    - engine/tests/unit/geometry-page-scheduler.test.mjs
+    - engine/tests/unit/geometry-demand-canonical-replay.test.mjs
+    - engine/tests/unit/geometry-page-streaming-runtime.test.mjs
 ---
 
 # Dungeon：Geometry Demand 调度 CPU 热路径收口

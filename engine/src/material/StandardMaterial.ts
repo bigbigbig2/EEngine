@@ -1,0 +1,317 @@
+/**
+ * StandardMaterial：定义材质参数、着色模型或材质资源绑定。
+ */
+
+import { Color } from "../core/Color.js";
+import { hashFloat, hashMix, hashOptional } from "../core/hashMix.js";
+import { Material } from "./Material.js";
+import { LinearModifier } from "./LinearModifier.js";
+import type { Texture } from "../texture/Texture.js";
+import type { AppearanceMaterialDefinition } from "./AppearanceMaterialDefinition.js";
+import { AppearanceRuntimeInputs } from "./AppearanceRuntimeInputs.js";
+import { ChangeSignal } from "../core/Signal.js";
+
+function refOrDeepEquals(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a == null || b == null) return false;
+  const eq = (a as { equals?: (o: unknown) => boolean }).equals;
+  if (typeof eq === "function") return eq.call(a, b);
+  return false;
+}
+
+export class StandardMaterial extends Material {
+  declare readonly isStandardMaterial: boolean;
+  /** Immutable graph/products; source publication observes replacements. No GPU ownership. */
+  appearance_definition: AppearanceMaterialDefinition | undefined;
+  /** Numeric frame inputs; GPU publication owns upload/versioning. */
+  readonly appearance_inputs = new AppearanceRuntimeInputs();
+
+  texture_albedo: Texture | undefined = undefined;
+  diffuse_color = new Color(1, 1, 1, 1);
+  alpha_cutoff = 0.5;
+  base_color_uv_set = 0;
+  base_color_uv_offset: [number, number] = [0, 0];
+  base_color_uv_scale: [number, number] = [1, 1];
+  base_color_uv_rotation = 0;
+  texture_normal: Texture | undefined = undefined;
+  normal_uv_set = 0;
+  normal_uv_offset: [number, number] = [0, 0];
+  normal_uv_scale: [number, number] = [1, 1];
+  normal_uv_rotation = 0;
+  normal_scale = 1;
+  texture_orm: Texture | undefined = undefined;
+  orm_uv_set = 0;
+  orm_uv_offset: [number, number] = [0, 0];
+  orm_uv_scale: [number, number] = [1, 1];
+  orm_uv_rotation = 0;
+  texture_occlusion: Texture | undefined = undefined;
+  occlusion_uv_set = 0;
+  occlusion_uv_offset: [number, number] = [0, 0];
+  occlusion_uv_scale: [number, number] = [1, 1];
+  occlusion_uv_rotation = 0;
+  texture_emissive: Texture | undefined = undefined;
+  emissive_uv_set = 0;
+  emissive_uv_offset: [number, number] = [0, 0];
+  emissive_uv_scale: [number, number] = [1, 1];
+  emissive_uv_rotation = 0;
+  is_unlit = false;
+  roughness_factor = 1;
+  metallic_factor = 0;
+  transmission_factor = 0;
+  ior_factor = 1.5;
+  /** glTF KHR_materials_specular, kept independent of metallic/roughness. */
+  specular_factor = 1;
+  specular_color_factor = new Color(1, 1, 1);
+  texture_specular: Texture | undefined = undefined;
+  texture_specular_color: Texture | undefined = undefined;
+  specular_uv_set = 0;
+  specular_uv_offset: [number, number] = [0, 0];
+  specular_uv_scale: [number, number] = [1, 1];
+  specular_uv_rotation = 0;
+  specular_color_uv_set = 0;
+  specular_color_uv_offset: [number, number] = [0, 0];
+  specular_color_uv_scale: [number, number] = [1, 1];
+  specular_color_uv_rotation = 0;
+  /** glTF KHR_materials_clearcoat; a nonzero factor selects Coated. */
+  clearcoat_factor = 0;
+  clearcoat_roughness_factor = 0;
+  clearcoat_normal_scale = 1;
+  texture_clearcoat: Texture | undefined = undefined;
+  texture_clearcoat_roughness: Texture | undefined = undefined;
+  texture_clearcoat_normal: Texture | undefined = undefined;
+  clearcoat_uv_set = 0;
+  clearcoat_uv_offset: [number, number] = [0, 0];
+  clearcoat_uv_scale: [number, number] = [1, 1];
+  clearcoat_uv_rotation = 0;
+  clearcoat_roughness_uv_set = 0;
+  clearcoat_roughness_uv_offset: [number, number] = [0, 0];
+  clearcoat_roughness_uv_scale: [number, number] = [1, 1];
+  clearcoat_roughness_uv_rotation = 0;
+  clearcoat_normal_uv_set = 0;
+  clearcoat_normal_uv_offset: [number, number] = [0, 0];
+  clearcoat_normal_uv_scale: [number, number] = [1, 1];
+  clearcoat_normal_uv_rotation = 0;
+  emissive_factor = new Color(0, 0, 0);
+  /** Thin diffuse transmission used by the explicit foliage profile. */
+  translucency_color = new Color(0, 0, 0);
+  translucency_weight = 0;
+  ambient_factors = new LinearModifier(1, 1);
+
+  /** Numeric/raster mutations; source publication separately captures topology. */
+  readonly onChanged = new ChangeSignal();
+
+  constructor() {
+    super();
+    const changed = () => this.onChanged.send1(this);
+    // Install once on authored fields, preserving direct assignment semantics.
+    // Stable rendering observes this signal, never a full numeric snapshot.
+    for (const key of [
+      "alpha_cutoff",
+      "normal_scale",
+      "clearcoat_normal_scale",
+      "is_unlit",
+      "roughness_factor",
+      "metallic_factor",
+      "ior_factor",
+      "specular_factor",
+      "clearcoat_factor",
+      "clearcoat_roughness_factor",
+      "transparency_mode",
+      "texture_emissive",
+      "diffuse_color",
+      "emissive_factor",
+      "translucency_color",
+      "translucency_weight",
+      "specular_color_factor",
+      "ambient_factors"
+    ] as const) {
+      let value = this[key];
+      const signal = (entry: typeof value): ChangeSignal | undefined =>
+        entry instanceof Color || entry instanceof LinearModifier ? entry.onChanged : undefined;
+      signal(value)?.add(changed);
+      Object.defineProperty(this, key, {
+        enumerable: true,
+        configurable: false,
+        get: () => value,
+        set: (next: typeof value) => {
+          if (!Object.is(next, value)) {
+            signal(value)?.remove(changed);
+            value = next;
+            signal(value)?.add(changed);
+            changed();
+          }
+        }
+      });
+    }
+    this.appearance_inputs.onChanged.add(changed);
+  }
+
+  override get textures(): Texture[] {
+    const textures = this.is_unlit
+      ? [this.texture_albedo]
+      : [
+          this.texture_albedo,
+          this.texture_normal,
+          this.texture_orm,
+          this.texture_emissive,
+          this.texture_occlusion,
+          this.texture_specular,
+          this.texture_specular_color,
+          this.texture_clearcoat,
+          this.texture_clearcoat_roughness,
+          this.texture_clearcoat_normal
+        ];
+    return [
+      ...new Set([
+        ...textures.filter((e): e is Texture => e !== undefined),
+        ...(this.appearance_definition?.graph?.nodes.flatMap((node) =>
+          node.kind === "texture" ? [node.binding.texture] : []
+        ) ?? [])
+      ])
+    ];
+  }
+
+  override hash(): number {
+    return hashMix(
+      super.hash(),
+      hashOptional(this.appearance_definition),
+      this.diffuse_color.hash(),
+      hashFloat(this.roughness_factor),
+      hashFloat(this.metallic_factor),
+      hashFloat(this.transmission_factor),
+      this.emissive_factor.hash(),
+      this.translucency_color.hash(),
+      hashFloat(this.translucency_weight),
+      this.ambient_factors.hash(),
+      hashOptional(this.texture_albedo),
+      hashOptional(this.texture_normal),
+      hashFloat(this.normal_scale),
+      hashOptional(this.texture_orm),
+      hashOptional(this.texture_occlusion),
+      hashOptional(this.texture_emissive),
+      this.is_unlit ? 1 : 0,
+      hashFloat(this.alpha_cutoff),
+      this.base_color_uv_set,
+      hashFloat(this.base_color_uv_offset[0]),
+      hashFloat(this.base_color_uv_offset[1]),
+      hashFloat(this.base_color_uv_scale[0]),
+      hashFloat(this.base_color_uv_scale[1]),
+      hashFloat(this.base_color_uv_rotation),
+      this.normal_uv_set,
+      hashFloat(this.normal_uv_offset[0]),
+      hashFloat(this.normal_uv_offset[1]),
+      hashFloat(this.normal_uv_scale[0]),
+      hashFloat(this.normal_uv_scale[1]),
+      hashFloat(this.normal_uv_rotation),
+      this.orm_uv_set,
+      hashFloat(this.orm_uv_offset[0]),
+      hashFloat(this.orm_uv_offset[1]),
+      hashFloat(this.orm_uv_scale[0]),
+      hashFloat(this.orm_uv_scale[1]),
+      hashFloat(this.orm_uv_rotation),
+      this.occlusion_uv_set,
+      hashFloat(this.occlusion_uv_offset[0]),
+      hashFloat(this.occlusion_uv_offset[1]),
+      hashFloat(this.occlusion_uv_scale[0]),
+      hashFloat(this.occlusion_uv_scale[1]),
+      hashFloat(this.occlusion_uv_rotation),
+      this.emissive_uv_set,
+      hashFloat(this.emissive_uv_offset[0]),
+      hashFloat(this.emissive_uv_offset[1]),
+      hashFloat(this.emissive_uv_scale[0]),
+      hashFloat(this.emissive_uv_scale[1]),
+      hashFloat(this.emissive_uv_rotation),
+      hashFloat(this.ior_factor),
+      hashFloat(this.specular_factor),
+      this.specular_color_factor.hash(),
+      hashOptional(this.texture_specular),
+      hashOptional(this.texture_specular_color),
+      hashFloat(this.clearcoat_factor),
+      hashFloat(this.clearcoat_roughness_factor),
+      hashFloat(this.clearcoat_normal_scale),
+      hashOptional(this.texture_clearcoat),
+      hashOptional(this.texture_clearcoat_roughness),
+      hashOptional(this.texture_clearcoat_normal),
+      ...EXTRA_UV_ROLES.flatMap((role) => [
+        this[`${role}_uv_set`],
+        hashFloat(this[`${role}_uv_offset`][0]),
+        hashFloat(this[`${role}_uv_offset`][1]),
+        hashFloat(this[`${role}_uv_scale`][0]),
+        hashFloat(this[`${role}_uv_scale`][1]),
+        hashFloat(this[`${role}_uv_rotation`])
+      ])
+    );
+  }
+
+  override equals(other: Material): boolean {
+    if (other === this) return true;
+    if (!super.equals(other)) return false;
+    if (!(other instanceof StandardMaterial)) return false;
+    return (
+      this.appearance_definition === other.appearance_definition &&
+      this.roughness_factor === other.roughness_factor &&
+      this.metallic_factor === other.metallic_factor &&
+      this.transmission_factor === other.transmission_factor &&
+      this.ior_factor === other.ior_factor &&
+      this.specular_factor === other.specular_factor &&
+      this.specular_color_factor.equals(other.specular_color_factor) &&
+      this.clearcoat_factor === other.clearcoat_factor &&
+      this.clearcoat_roughness_factor === other.clearcoat_roughness_factor &&
+      this.clearcoat_normal_scale === other.clearcoat_normal_scale &&
+      EXTRA_UV_ROLES.every((role) => uvMappingEquals(this, other, role)) &&
+      refOrDeepEquals(this.texture_specular, other.texture_specular) &&
+      refOrDeepEquals(this.texture_specular_color, other.texture_specular_color) &&
+      refOrDeepEquals(this.texture_clearcoat, other.texture_clearcoat) &&
+      refOrDeepEquals(this.texture_clearcoat_roughness, other.texture_clearcoat_roughness) &&
+      refOrDeepEquals(this.texture_clearcoat_normal, other.texture_clearcoat_normal) &&
+      this.alpha_cutoff === other.alpha_cutoff &&
+      this.base_color_uv_set === other.base_color_uv_set &&
+      this.base_color_uv_offset[0] === other.base_color_uv_offset[0] &&
+      this.base_color_uv_offset[1] === other.base_color_uv_offset[1] &&
+      this.base_color_uv_scale[0] === other.base_color_uv_scale[0] &&
+      this.base_color_uv_scale[1] === other.base_color_uv_scale[1] &&
+      this.base_color_uv_rotation === other.base_color_uv_rotation &&
+      uvMappingEquals(this, other, "normal") &&
+      uvMappingEquals(this, other, "orm") &&
+      uvMappingEquals(this, other, "occlusion") &&
+      uvMappingEquals(this, other, "emissive") &&
+      refOrDeepEquals(this.texture_albedo, other.texture_albedo) &&
+      this.diffuse_color.equals(other.diffuse_color) &&
+      refOrDeepEquals(this.texture_normal, other.texture_normal) &&
+      this.normal_scale === other.normal_scale &&
+      refOrDeepEquals(this.texture_orm, other.texture_orm) &&
+      refOrDeepEquals(this.texture_occlusion, other.texture_occlusion) &&
+      refOrDeepEquals(this.texture_emissive, other.texture_emissive) &&
+      this.is_unlit === other.is_unlit &&
+      this.emissive_factor.equals(other.emissive_factor) &&
+      this.translucency_color.equals(other.translucency_color) &&
+      this.translucency_weight === other.translucency_weight &&
+      this.ambient_factors.equals(other.ambient_factors)
+    );
+  }
+}
+
+const EXTRA_UV_ROLES = [
+  "specular",
+  "specular_color",
+  "clearcoat",
+  "clearcoat_roughness",
+  "clearcoat_normal"
+] as const;
+
+function uvMappingEquals(
+  left: StandardMaterial,
+  right: StandardMaterial,
+  role: "normal" | "orm" | "occlusion" | "emissive" | (typeof EXTRA_UV_ROLES)[number]
+): boolean {
+  return (
+    left[`${role}_uv_set`] === right[`${role}_uv_set`] &&
+    left[`${role}_uv_offset`][0] === right[`${role}_uv_offset`][0] &&
+    left[`${role}_uv_offset`][1] === right[`${role}_uv_offset`][1] &&
+    left[`${role}_uv_scale`][0] === right[`${role}_uv_scale`][0] &&
+    left[`${role}_uv_scale`][1] === right[`${role}_uv_scale`][1] &&
+    left[`${role}_uv_rotation`] === right[`${role}_uv_rotation`]
+  );
+}
+
+Object.assign(StandardMaterial.prototype, { isStandardMaterial: true });

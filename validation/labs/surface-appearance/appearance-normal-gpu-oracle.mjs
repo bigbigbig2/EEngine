@@ -3,16 +3,16 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { mkdir, writeFile } from "node:fs/promises";
-import { AppearanceGraphBuilder, snapshotAppearanceTexture } from "../../../OEngine/.test-dist/material/AppearanceGraph.js";
-import { compileAppearanceGraph } from "../../../OEngine/.test-dist/material/AppearanceGraphCompiler.js";
-import { cookAppearanceNormalProduct } from "../../../OEngine/.test-dist/material/AppearanceNormalCooker.js";
-import { decodeAppearanceNormalMoment, referenceAppearanceNormalMoment } from "../../../OEngine/.test-dist/material/AppearanceNormalFilter.js";
-import { sampleAppearanceCookedField } from "../../../OEngine/.test-dist/material/AppearanceMipCooker.js";
-import { writeAppearanceAssetPackage, openAppearanceAssetPackage } from "../../../OEngine/.test-dist/assets/AppearanceAssetPackage.js";
-import { stageAppearanceAssetUpload } from "../../../OEngine/.test-dist/gpu/AppearanceAssetUpload.js";
-import { AppearanceProgramRegistry } from "../../../OEngine/.test-dist/gpu/AppearanceProgramRegistry.js";
-import { APPEARANCE_NORMAL_FILTER_WGSL } from "../../../OEngine/.test-dist/shaders/appearance_normal_filter.js";
-import { ShadeTexture } from "../../../OEngine/.test-dist/texture/ShadeTexture.js";
+import { AppearanceGraphBuilder, snapshotAppearanceTexture } from "../../../engine/.test-dist/material/AppearanceGraph.js";
+import { compileAppearanceGraph } from "../../../engine/.test-dist/material/AppearanceGraphCompiler.js";
+import { cookAppearanceNormalProduct } from "../../../engine/.test-dist/material/AppearanceNormalCooker.js";
+import { decodeAppearanceNormalMoment, referenceAppearanceNormalMoment } from "../../../engine/.test-dist/material/AppearanceNormalFilter.js";
+import { sampleAppearanceCookedField } from "../../../engine/.test-dist/material/AppearanceMipCooker.js";
+import { writeAppearanceAssetPackage, openAppearanceAssetPackage } from "../../../engine/.test-dist/assets/AppearanceAssetPackage.js";
+import { stageAppearanceAssetUpload } from "../../../engine/.test-dist/gpu/AppearanceAssetUpload.js";
+import { AppearanceProgramRegistry } from "../../../engine/.test-dist/gpu/AppearanceProgramRegistry.js";
+import { APPEARANCE_NORMAL_FILTER_WGSL } from "../../../engine/.test-dist/shaders/appearance_normal_filter.js";
+import { Texture } from "../../../engine/.test-dist/texture/Texture.js";
 
 const runtime = process.argv[2];
 if (!runtime) throw new Error("Usage: node validation/labs/surface-appearance/appearance-normal-gpu-oracle.mjs <external webgpu runtime directory>");
@@ -28,7 +28,7 @@ const summary = { evidenceRole: "diagnostic", component: "coupled-vmf-normal-fil
     description: adapter.info.description, isFallbackAdapter: adapter.info.isFallbackAdapter } };
 const directory = resolve(".local/validation/surface-appearance"); await mkdir(directory, { recursive: true });
 const g = new AppearanceGraphBuilder(), uv = g.input("uv", 2, "surface", undefined, "uv0");
-const s = g.texture(snapshotAppearanceTexture(new ShadeTexture(), "linear-rgb"), uv);
+const s = g.texture(snapshotAppearanceTexture(new Texture(), "linear-rgb"), uv);
 g.output("normalTS", g.swizzle(s, [0, 1, 2])); g.output("roughness", g.swizzle(s, [3]));
 const p = compileAppearanceGraph(g.build());
 const product = cookAppearanceNormalProduct(p, [{ momentField: "baseMoment", normalOutput: "normalTS",

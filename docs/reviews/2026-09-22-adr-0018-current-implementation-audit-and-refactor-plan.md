@@ -42,7 +42,7 @@ state: history
 | 评审目标 | 当前实现 | 判定 | 代码证据 |
 | --- | --- | --- | --- |
 | Cook 同时受内存和工作量限制 | `ProductWorkBudgetV1` 同时检查 source/canonical/triangles/vertices/domains | 符合 | `CanonicalWindowPlanner.ts` |
-| 128K triangle 触发 spatial shard | `requiresSpatialSharding()` 调用统一 budget；authored case 配置 131,072 | 符合 | `NyxWebRuntimeCooker.ts`、K0 workload |
+| 128K triangle 触发 spatial shard | `requiresSpatialSharding()` 调用统一 budget；authored case 配置 131,072 | 符合 | `WebGeometryRuntimeCooker.ts`、K0 workload |
 | ordinary batching 使用同一 budget | candidate 触及任一上限就 flush | 符合 | `planCanonicalWindows()` |
 | 1920 primitive coverage，不要求 1920 Product | K0 receipt 对 completed task 的 `sceneAssetIndices` 求并集 | 符合 | `assertProductTaskReceipt()` |
 | Product Task Trace | 四阶段、task identity、work size、spill 和 terminal metrics 已贯通协议 | 基本符合 | `ProductTaskTrace.ts`、Coordinator、Client |
@@ -50,7 +50,7 @@ state: history
 | ordinary Product identity 不碰撞 | canonical hash + mapping 进入 Product scope，并有 oracle | 已修复，待浏览器复验 | `resolveProductScopeHash()` |
 | spatial shard identity 完全无碰撞 | scope 未显式绑定 `shardId`/partition identity | 部分符合 | `resolveProductScopeHash()` |
 | required Product 失败后 session 必须失败 | incomplete coverage 进入 `fail(..., true)` | 已修复，待浏览器复验 | `WebCookCoordinator.completeCook()` |
-| descriptor/activation-first | 当前 `spillAllPages()` 后才 `yield revision` | 不符合 | `NyxWebRuntimeCooker.planIndependentProducts()` |
+| descriptor/activation-first | 当前 `spillAllPages()` 后才 `yield revision` | 不符合 | `WebGeometryRuntimeCooker.planIndependentProducts()` |
 | K0/K1/K2 分层 | workload 已分层，但 K0 页面仍运行 Renderer 和 first frame | 不符合 | `web-100m-formal-perf/main.ts` |
 | session 内 Product 并行 | pool 把完整 session pin 到一个 Worker | 不符合 | `WebCookWorkerPool.ts` |
 | portable-single 可有界取消 | 消息不能打断 WASM；client 最终 terminate 整个 Worker | 部分符合 | WorkerTransport、Client |
@@ -70,7 +70,7 @@ state: history
 
 ### 3.2 取消语义需要更精确地描述
 
-同步 `_oengine_web_geometry_cook_plan()` 确实无法响应 Worker 内的 `CancelScope` 消息。但当前 `WebCookClient.cancel()` 随后调用 `transport.close(true)`，对于 dedicated Worker 会直接 `terminate()`，所以“完全无法终止”已经不准确。
+同步 `_eengine_web_geometry_cook_plan()` 确实无法响应 Worker 内的 `CancelScope` 消息。但当前 `WebCookClient.cancel()` 随后调用 `transport.close(true)`，对于 dedicated Worker 会直接 `terminate()`，所以“完全无法终止”已经不准确。
 
 准确结论是：可以用 Worker termination 强制停止；不能在 WASM 内协作式退出；强制停止时无法保证当前 Product 发出 cancelled terminal trace；当前 pool 以 session 为故障域，无法只撤销一个 Product task 后继续 session。
 
@@ -386,9 +386,9 @@ camera-cut recovery
 
 | 顺序 | 主要文件 | 产物 |
 | --- | --- | --- |
-| 1 | `WasmGeometryProductV1.ts`、`NyxWebRuntimeCooker.ts`、identity/oracle tests | partition-scoped ProductID V2 与 collision proof |
+| 1 | `WasmGeometryProductV1.ts`、`WebGeometryRuntimeCooker.ts`、identity/oracle tests | partition-scoped ProductID V2 与 collision proof |
 | 2 | `WebCookCoordinator.ts`、独立 K0 case/main、K0 workload | 纯 Producer K0 与严格 terminal receipt |
-| 3 | `NyxWebRuntimeCooker.ts`、`WasmPlanPageSource`、spill contract/tests | activation-first 与 remainder spill |
+| 3 | `WebGeometryRuntimeCooker.ts`、`WasmPlanPageSource`、spill contract/tests | activation-first 与 remainder spill |
 | 4 | `MainRenderPipeline.ts`、`GpuRenderWorld.ts`、`GeometryProductMultiRuntime.ts` | append-only/chunked GPU publication 与自动 capacity |
 | 5 | Worker protocol/host/pool/factory、budget ledger | session-local 2-worker scheduler 与 task-level termination |
 | 6 | K1 case/workload，然后 K2 formal case | runtime 和 formal PERF evidence |

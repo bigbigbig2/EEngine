@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { publishScenePackage } from "../../../OEngine/tools/extreme-web-asset/scene-package.mjs";
+import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 
 export const THREE_REVISION = "7e89746a687bb88271253698fa108b1dd59825d0";
 const THREE_VERSION = "0.187.0";
@@ -118,7 +118,7 @@ async function main() {
   const glbPath = resolve(source, "three-ssgi-cornell.glb");
   await writeFile(glbPath, bytes);
   await run(process.execPath, [
-    resolve(root, "OEngine/tools/cook-offline-scene.mjs"),
+    resolve(root, "engine/tools/cook-offline-scene.mjs"),
     glbPath,
     scratch,
     "1",

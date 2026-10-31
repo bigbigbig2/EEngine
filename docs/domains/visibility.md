@@ -5,40 +5,40 @@ owner: visibility
 state: current
 verifies:
   files:
-    - OEngine/src/render/vsm
-    - OEngine/src/shaders/vsm_page_table.ts
-    - OEngine/src/shaders/vsm_sampling.ts
-    - OEngine/src/shaders/vsm_sampling_publication.ts
-    - OEngine/src/shaders/vsm_depth_bounds.ts
-    - OEngine/src/shaders/vsm_caster_invalidation.ts
-    - OEngine/src/gpu/VirtualGeometryResidency.ts
-    - OEngine/src/gpu/GpuVisibilityKeyAbi.ts
-    - OEngine/src/render/passes/PackedVisibilityPass.ts
-    - OEngine/src/render/MeshletBucketRaster.ts
-    - OEngine/src/render/surface/NativeVisibilityPass.ts
-    - OEngine/src/render/program/FrameProgramLowering.ts
-    - OEngine/src/assets/geometry-product/GeometryProductWorkload.ts
-    - OEngine/src/render/HierarchicalWorkGenerator.ts
-    - OEngine/src/render/MeshletWorkCandidate.ts
-    - OEngine/src/gpu/GpuShadowBoundsAbi.ts
-    - OEngine/src/render/ShadowMeshletBounds.ts
-    - OEngine/src/shaders/shadow_meshlet_bounds.ts
-    - OEngine/src/shaders/vsm_geometry.ts
-    - OEngine/src/render/ShadowGeometryWork.ts
-    - OEngine/src/render/features/VisibilityFeature.ts
-    - OEngine/src/render/vsm/VsmGeometryRaster.ts
-    - OEngine/src/render/vsm/VsmReceiverDemandPass.ts
-    - OEngine/src/shaders/virtual_geometry_work.ts
-    - OEngine/src/gpu/GpuFrameGeometryArenaAbi.ts
-    - OEngine/src/gpu/GpuFrameGeometryAttributesAbi.ts
-    - OEngine/src/shaders/frame_geometry_vertices.ts
-    - OEngine/src/shaders/native_visibility.ts
-    - OEngine/src/shaders/surface_geometry_completion.ts
-    - OEngine/src/gpu/GpuWinnerInterpolationAbi.ts
-    - OEngine/src/assets/geometry-product/GeometryProductResidentAttributes.ts
-    - OEngine/src/shaders/geometry_source_decode.ts
-    - OEngine/src/shaders/vsm_receiver_demand.ts
-    - OEngine/src/render/vsm/VsmSettings.ts
+    - engine/src/render/vsm
+    - engine/src/shaders/vsm_page_table.ts
+    - engine/src/shaders/vsm_sampling.ts
+    - engine/src/shaders/vsm_sampling_publication.ts
+    - engine/src/shaders/vsm_depth_bounds.ts
+    - engine/src/shaders/vsm_caster_invalidation.ts
+    - engine/src/gpu/VirtualGeometryResidency.ts
+    - engine/src/gpu/GpuVisibilityKeyAbi.ts
+    - engine/src/render/passes/PackedVisibilityPass.ts
+    - engine/src/render/MeshletBucketRaster.ts
+    - engine/src/render/surface/NativeVisibilityPass.ts
+    - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/assets/geometry-product/GeometryProductWorkload.ts
+    - engine/src/render/HierarchicalWorkGenerator.ts
+    - engine/src/render/MeshletWorkCandidate.ts
+    - engine/src/gpu/GpuShadowBoundsAbi.ts
+    - engine/src/render/ShadowMeshletBounds.ts
+    - engine/src/shaders/shadow_meshlet_bounds.ts
+    - engine/src/shaders/vsm_geometry.ts
+    - engine/src/render/ShadowGeometryWork.ts
+    - engine/src/render/features/VisibilityFeature.ts
+    - engine/src/render/vsm/VsmGeometryRaster.ts
+    - engine/src/render/vsm/VsmReceiverDemandPass.ts
+    - engine/src/shaders/virtual_geometry_work.ts
+    - engine/src/gpu/GpuFrameGeometryArenaAbi.ts
+    - engine/src/gpu/GpuFrameGeometryAttributesAbi.ts
+    - engine/src/shaders/frame_geometry_vertices.ts
+    - engine/src/shaders/native_visibility.ts
+    - engine/src/shaders/surface_geometry_completion.ts
+    - engine/src/gpu/GpuWinnerInterpolationAbi.ts
+    - engine/src/assets/geometry-product/GeometryProductResidentAttributes.ts
+    - engine/src/shaders/geometry_source_decode.ts
+    - engine/src/shaders/vsm_receiver_demand.ts
+    - engine/src/render/vsm/VsmSettings.ts
 ---
 # Visibility
 
@@ -50,7 +50,7 @@ VSM内容变化与projection身份分开。`VsmGeneration`观察caster/source、
 
 VisibilityKey 仍为 r32uint：低 24 位 meshletWorkSlot，高 8 位 localPrimitive；generation/partition 属于外部 queue 生命周期 context。没有为 V4 扩宽或截断 identity，也不再分配旧 ShadingBinId MRT。CPU 不读取 visible/work 以控制本帧 GPU。
 
-FrameProgramLowering 将写入后的 winner/depth/work/frame products 交给 SurfaceV4；Surface 依据实际 winner 恢复 Geometry 并 native shading。Temporal 仍使用 authoritative scene instance identity/motion。VSM 的 native caster alpha 共享 material 语义，但 page table、atlas、invalidation/history 属于 VSM owner。
+FrameProgramLowering 将写入后的 winner/depth/work/frame products 交给 NativeSurface；Surface 依据实际 winner 恢复 Geometry 并 native shading。Temporal 仍使用 authoritative scene instance identity/motion。VSM 的 native caster alpha 共享 material 语义，但 page table、atlas、invalidation/history 属于 VSM owner。
 
 准备域未完成或 attributes 不足时按真实 resident/Product source 解码恢复，不以旧 Surface heap/cache 为 fallback。current-HZB late recheck 保留 filtered work namespace 和 attachment load/depth 合同；streamed Product 的全域验收仍不由资源绑定测试代替。
 
@@ -76,8 +76,8 @@ alpha view依赖来自实际lowered coverage；source/influence仅写变化runs�
 
 VSM atlas/page完成后发布fine/coarse采样descriptor，完整world/mip/generation/epoch/namespace与flags由producer校验，Native同次几何恢复执行Sun查询/滤波。
 当前仍是disk4/1.5texel、point/gather诊断；本步不改filter。选级、geometry/raster/status、descriptor与生命周期的小型GPU出口及未运行的完整Renderer/VT/HDR/streaming组合，
-只读[当前执行记录](../next-execution/eengine-vsm-quality-execution-2026-10.md)。旧性能结果不自动证明新CSR/裁剪路径净收益。
+只读[当前执行记录](../implementation/eengine-vsm-quality-execution-2026-10.md)。旧性能结果不自动证明新CSR/裁剪路径净收益。
 
-VSM、Geometry/Surface 的日期化实施和原验证范围分别见 [VSM历史执行记录](../next-execution/eengine-v4-vsm-execution-2026-10.md)、[Geometry/Surface历史执行记录](../next-execution/eengine-v4-native-shading-execution-2026-10.md)。当前模块和延期责任由 [workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml) 导航；这些旧记录不继续原施工顺序，也不自动证明最新源码所有 corner cases、画质或性能。
+VSM、Geometry/Surface 的日期化实施和原验证范围分别见 [VSM历史执行记录](../implementation/eengine-v4-vsm-execution-2026-10.md)、[Geometry/Surface历史执行记录](../implementation/eengine-v4-native-shading-execution-2026-10.md)。当前模块和延期责任由 [文档导航](../README.md) 导航；这些旧记录不继续原施工顺序，也不自动证明最新源码所有 corner cases、画质或性能。
 
-目标见[V4 母稿](../next-design/eengine-v4-native-shading-2026-10.md)；历史 cache/proof 身份不约束 winner contract。来源记录见[porting ledger](../porting/next-renderer.md)，旧结果通过历史与 Git 追溯。
+目标见[V4 母稿](../architecture/native-shading.md)；历史 cache/proof 身份不约束 winner contract。来源记录见[porting ledger](../porting/renderer.md)，旧结果通过历史与 Git 追溯。

@@ -3,27 +3,27 @@ id: performance/final-pixel-phase1-closure-2026-10-11
 state: history
 verifies:
   files:
-    - OEngine/src/gpu/FinalPixelAbi.ts
-    - OEngine/src/gpu/GpuNativeMaterialPublication.ts
-    - OEngine/src/render/surface
-    - OEngine/src/render/temporal/NativeTemporalSeed.ts
-    - OEngine/src/render/environment/FinalPixelSolarPublication.ts
-    - OEngine/src/render/lighting/LocalLightWorkGenerator.ts
-    - OEngine/src/render/vsm/VsmSamplingPublicationPass.ts
-    - OEngine/src/shaders/native_surface.ts
-    - OEngine/src/shaders/native_surface_lighting.ts
-    - OEngine/src/shaders/native_temporal_seed.ts
-    - OEngine/src/shaders/surface_geometry_completion.ts
-    - OEngine/src/shaders/atmosphere/runtime.ts
-    - OEngine/tests/contract/final-pixel-phase1.test.mjs
-    - OEngine/tests/oracle/final-pixel-phase1-gpu.mjs
-    - OEngine/tests/oracle/final-pixel-solar-gpu.mjs
+    - engine/src/gpu/FinalPixelAbi.ts
+    - engine/src/gpu/GpuNativeMaterialPublication.ts
+    - engine/src/render/surface
+    - engine/src/render/temporal/NativeTemporalSeed.ts
+    - engine/src/render/environment/FinalPixelSolarPublication.ts
+    - engine/src/render/lighting/LocalLightWorkGenerator.ts
+    - engine/src/render/vsm/VsmSamplingPublicationPass.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/native_surface_lighting.ts
+    - engine/src/shaders/native_temporal_seed.ts
+    - engine/src/shaders/surface_geometry_completion.ts
+    - engine/src/shaders/atmosphere/runtime.ts
+    - engine/tests/contract/final-pixel-phase1.test.mjs
+    - engine/tests/oracle/final-pixel-phase1-gpu.mjs
+    - engine/tests/oracle/final-pixel-solar-gpu.mjs
     - tools/gpu-oracle/registry.mjs
 ---
 
 # V5 Phase1：非生产Final Pixel闭包
 
-交付是 geometry-once / fused Sun / Native Seed / classifier 的完整非生产 producer→consumer 实现和生命周期验证。**没有生产cutover、没有性能收益或整体动态画质通过声明。** Production `FrameProgramLowering` / `RendererCore` 接线未改，仍是S3+T3；Phase2/3负责原子切换与旧链删除，Phase4负责真正Native Temporal V2。完整合同只读[V5 execution §4](../next-execution/eengine-v5-final-pixel-performance-execution-2026-10.md#4-phase-1--final-pixel-ownership--native-seed非生产完整闭包)。
+交付是 geometry-once / fused Sun / Native Seed / classifier 的完整非生产 producer→consumer 实现和生命周期验证。**没有生产cutover、没有性能收益或整体动态画质通过声明。** Production `FrameProgramLowering` / `RendererCore` 接线未改，仍是S3+T3；Phase2/3负责原子切换与旧链删除，Phase4负责真正Native Temporal V2。完整合同只读[V5 execution §4](../implementation/eengine-v5-final-pixel-performance-execution-2026-10.md#4-phase-1--final-pixel-ownership--native-seed非生产完整闭包)。
 
 起始源码 `49fcaa300fafcbbe3db142df403baa3487f89956`，authority先提交 `e2ebed80d6025c80b4435e5d5e6cb2c9aadd7575`。设备由真实GPU report给出 Nvidia / Turing / hardware，device名称字段为空；**不冒称GTX1650Ti**。Chrome `154.0.8037.98`，Node `v24.14.0`。全部GPU作业串行；计时未采样，无Dungeon、P50/P95/P99、spill/occupancy/DRAM claim。
 
@@ -43,7 +43,7 @@ raw只保留于 `.local/`，不提交大型原始结果；report包含完整sour
 
 | 检查 | 结果 / raw |
 |---|---|
-| Engine typecheck + `npm --prefix OEngine run build` | 通过；Vite仅既有codec `node:module` browser externalization警告 |
+| Engine typecheck + `npm --prefix engine run build` | 通过；Vite仅既有codec `node:module` browser externalization警告 |
 | fresh `build:test` | 通过；closeout sourceSHA `f7815b3ae82c36f8ead3398f374f33d8669f32d9ecd43fc72f434db37d724e1b`，outputSHA `67823b8635e05b9f066675509d9bd7a175da66b137b8249603f249ad8fdebf0e`；原结果各保留其自身fingerprint |
 | 受影响Node contracts | 41/41通过，`.local/final-pixel-phase1-final-affected-node.txt`；ABI/capacity、submit/abort、三unresolved fences、resize/domain rollback、material publication/bins/Surface/local/lighting |
 | 完整闭包，16 storage / 16 sampled / 4 storage textures | 10场景×18成功提交=180；`.local/final-pixel-phase1-final-minimum.json`（原minimum-first也保留）；M10+B_m1真实消费、Product+compact合法 |
@@ -63,12 +63,12 @@ Motion独立CPU max误差1.1920928955078125e-7，当前/预计previous positive 
 
 先前原始失败不覆盖：`first..eleventh.json`保存WGSL重复UV变量、fixture提交label、exact page边界、bin去重fixture、malformed empty-domain写域、BC feature未协商等。第六次因执行期间修改依赖导致freshness无效，不能算验证；这次之后GPU期间冻结源码。`epoch.json`的失败是fixture复用已consumed adapter，修正为每epoch重新requestAdapter后epoch-second通过；未改Seed行为。Node fixture首次缺少GPUShaderStage也保留，改用已有test globals；binding-red保存17≠16，C1后binding-green通过。
 
-全量Node额外检查**未通过**：首轮从repo根调用，native工具相对路径错误，结果无资格代表engine suite；正确OEngine cwd重跑仍发现以下范围外失败，随后独立重现，未跳断言/改fixture/修改Geometry Frontend：
+全量Node额外检查**未通过**：首轮从repo根调用，native工具相对路径错误，结果无资格代表engine suite；正确EEngine cwd重跑仍发现以下范围外失败，随后独立重现，未跳断言/改fixture/修改Geometry Frontend：
 
 - `material-closure-v2`：zero coat仍生成coat sample；本轮CanonicalMaterial/glTF loader及该test与HEAD未变。
 - `product-cutover-audit`：递归扫到原有ignored Dungeon `dist/assets`旧bundle的`uploadScene`；本轮未改这些bundle，未删测试以求绿。
 - `oegpack-v3` A1-A7：native cook bytes未达跨thread deterministic；A8：bootstrap计数0≠2；raw `.local/final-pixel-phase1-unrelated-failures.txt`（同次Nyx differential等11项通过）。
-- `nyx-function-map`：缺 `dag-process-meshlet / hierarchy_projected_error_pixels` GPU semantic evidence；raw `.local/final-pixel-phase1-nyx-provenance-second.txt`；未生成证据来掩盖缺项。
+- `geometry-function-map`：缺 `dag-process-meshlet / hierarchy_projected_error_pixels` GPU semantic evidence；raw `.local/final-pixel-phase1-nyx-provenance-second.txt`；未生成证据来掩盖缺项。
 - 全套在 `pc-texture-product.test.mjs` worker未退出，主动中止，`.local/final-pixel-phase1-all-node-tests-engine-cwd.txt`保留部分结果；无完整套pass/count声明。
 
 全套范围外失败不当Final Pixel收益/架构反例。它们仍未修复；任何相关功能的未来cutover必需门不得因此被追认通过。Phase1出口只采信完整受影响contracts与真实非生产GPU闭包；1080p动态画质、生产GPU cutover、Dungeon ABBA、P50/P95/P99、GTX1650Ti身份/4GB峰值和寄存器/访存验收均留对应后续Phase，未执行。

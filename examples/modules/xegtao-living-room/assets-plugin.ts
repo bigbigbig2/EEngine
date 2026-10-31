@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { resolve, relative } from "node:path";
 import type { Plugin } from "vite";
 // @ts-expect-error Offline tooling is plain ESM.
-import { scenePackageFiles } from "../../../OEngine/tools/extreme-web-asset/scene-package.mjs";
+import { scenePackageFiles } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 
 export function livingRoomAssets(examplesRoot: string): Plugin {
   const route = "modules/xegtao-living-room/assets/";

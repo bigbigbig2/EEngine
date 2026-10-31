@@ -1,17 +1,17 @@
 ---
 id: performance/dungeon-native-vsm-cost-unit-2026-10-11
-state: current
+state: history
 verifies:
   files:
-    - OEngine/src/shaders/native_surface.ts
-    - OEngine/src/shaders/native_material.ts
-    - OEngine/src/shaders/native_surface_lighting.ts
-    - OEngine/src/shaders/vsm_sampling.ts
-    - OEngine/src/shaders/vsm_receiver_demand.ts
-    - OEngine/src/render/vsm/VsmReceiverDemandPass.ts
-    - OEngine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
-    - OEngine/tests/contract/performance-diagnostic-shaders.test.mjs
-    - OEngine/tests/oracle/vsm-quality-contract-gpu.mjs
+    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/native_material.ts
+    - engine/src/shaders/native_surface_lighting.ts
+    - engine/src/shaders/vsm_sampling.ts
+    - engine/src/shaders/vsm_receiver_demand.ts
+    - engine/src/render/vsm/VsmReceiverDemandPass.ts
+    - engine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
+    - engine/tests/contract/performance-diagnostic-shaders.test.mjs
+    - engine/tests/oracle/vsm-quality-contract-gpu.mjs
     - validation/tools/run-dungeon-performance.mjs
     - validation/tools/dungeon-gpu-audit.mjs
 ---
@@ -51,7 +51,7 @@ main/shadow readback ring 的丢槽计数并非0：完整G四个窗口累计4/12
 | F：真实Sun irradiance，省去Sun VSM | 6.222 / 6.582 / 6.805 | 12.558 / 17.038 / 30.064 |
 | G：完整生产Sun/VSM lookup/bias/PCF | 10.345 / 10.897 / 11.974 | 28.801 / 24.756 / 12.951 |
 
-【源码事实】`GpuNativeMaterialScene.snapshot` → `nativeSurfacePublicationDescriptors/nativeSurfaceWgsl` 在publication编译时选择切片，`SurfaceV4.encode`仍以同一ExecutionBin队列dispatch。默认唯一G，无常规逐帧切片分支或诊断atomic；非G遇到resource-limited additiveSun显式拒绝，不能假装测了另一种profile。B0只消费中心输入，B额外保持dx/dy活跃；A–C的dependent anchors避免DCE，但新增ALU/liveness，不是独立生产stage。D/E用单位incident，F替换成真实Sun而非再加一次BRDF；Dungeon authored local lights=0，不能外推有大量local lights的场景。
+【源码事实】`GpuNativeMaterialScene.snapshot` → `nativeSurfacePublicationDescriptors/nativeSurfaceWgsl` 在publication编译时选择切片，`NativeSurface.encode`仍以同一ExecutionBin队列dispatch。默认唯一G，无常规逐帧切片分支或诊断atomic；非G遇到resource-limited additiveSun显式拒绝，不能假装测了另一种profile。B0只消费中心输入，B额外保持dx/dy活跃；A–C的dependent anchors避免DCE，但新增ALU/liveness，不是独立生产stage。D/E用单位incident，F替换成真实Sun而非再加一次BRDF；Dungeon authored local lights=0，不能外推有大量local lights的场景。
 
 【源码事实】`surface_geometry_completion` 从winner/raster triangle产品恢复所需corners；`winner_interpolate`用有限一像素差分；`native_material.lowerNativeMaterial`仅将坐标祖先传播到C/X/Y，其他图运算通常只算center。lighting随后取center position/normal/tangent/basis，存在源码层面潜在重复。常量kind/inlining/CSE/DCE可能已消除；没有driver寄存器/occupancy数据，不能证明应手工缓存center。
 

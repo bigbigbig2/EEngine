@@ -1,14 +1,14 @@
 ---
-id: next-execution/surface-work-v3-cost-bounded-final-refactor-phase55-implementation-2026-10
+id: implementation/surface-work-v3-cost-bounded-final-refactor-phase55-implementation-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 Phase 5.5：前端物理表示与成本补齐
 
 日期：2026-10-05。起点 Phase5提交 `d5783b95`。状态：实施中、未完成。依据最终设计§8/10/13/17.4、执行计划§8.2及复审准备§5；每个替换单元同时迁移producer与全部直接consumer，无兼容桥。
 
-2026-10-05提交更新：本阶段已提交为`7d267d373e3c0d9fd37b0542095003c6eb6b57b1`。退出检查65项targeted、当前GPU组件/八帧32批poison、原1080p timing/detailed均通过；下方“待提交/实施中”描述提交前核对时点。提交前882份OEngine/validation/showcase文件组合指纹为`610cf43eedfe6b8bf65c95607684110ef9adfdf858b3789ff6532a48009646ba`，清单在`.local/validation/phase55-final-source`。Phase6已开始，最终性能/质量仍未验收。
+2026-10-05提交更新：本阶段已提交为`7d267d373e3c0d9fd37b0542095003c6eb6b57b1`。退出检查65项targeted、当前GPU组件/八帧32批poison、原1080p timing/detailed均通过；下方“待提交/实施中”描述提交前核对时点。提交前882份engine/validation/showcase文件组合指纹为`610cf43eedfe6b8bf65c95607684110ef9adfdf858b3789ff6532a48009646ba`，清单在`.local/validation/phase55-final-source`。Phase6已开始，最终性能/质量仍未验收。
 
 | 条款/缺口 | producer→产品→全部consumer | 独立预期及正常/边界/失败 | 结构/成本检查 | 本次结果 |
 |---|---|---|---|---|

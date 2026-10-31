@@ -12,7 +12,7 @@ Phase A 同时使用两类输入：
 
 | 输入 | source triangles | nodes | primitives | 最大 primitive | 用途 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `nyx-zorah-v2-official` | 1,627,207,159 | 16,988 | 3,163 | 32,054,609 | 官方真实 authored、高实例化、超过 1B unique 的主规模控制组 |
+| `zorah-v2-official` | 1,627,207,159 | 16,988 | 3,163 | 32,054,609 | 官方真实 authored、高实例化、超过 1B unique 的主规模控制组 |
 | `authored-local-large-glb` | 4,871,612 | 1,041 | 1,920 | 1,364,306 | 真实 authored multi-primitive 主控制组 |
 | `amazon-lumberyard-bistro-exterior` | 2,829,226 | 1,297 | 1,591 | 82,015 | 真实 authored 场景交叉控制组 |
 | `single-giant-100m.glb` | 100,000,000 | 1 | 1 | 100,000,000 | 原设计要求的 pathological single-giant-primitive 目标组 |

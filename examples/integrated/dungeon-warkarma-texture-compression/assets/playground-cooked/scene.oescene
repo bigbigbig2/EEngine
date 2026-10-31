@@ -1,5 +1,5 @@
 {
-  "schema": "oengine-scene-v3",
+  "schema": "eengine-scene-v3",
   "instanceSemantics": "cast-receive-explicit-v1",
   "packs": [
     {

@@ -1,0 +1,541 @@
+import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
+import { selectAppearanceProductProgram } from "../material/AppearanceGraphCompiler.js";
+import type { Texture } from "../texture/Texture.js";
+import { lowerNativeMaterial, type NativeMaterialProgram } from "../shaders/native_material.js";
+import type { AppearanceStaticLease } from "./AppearanceStaticResidency.js";
+import type { NativeMaterialProducts } from "./NativeMaterialProducts.js";
+import { NATIVE_PACKED_PRODUCT_WGSL } from "../shaders/native_material_products.js";
+import { VIRTUAL_TEXTURE_SAMPLE_WGSL } from "../shaders/virtual_texture.js";
+import { IMAGE_TEXTURE_SAMPLE_WGSL } from "../shaders/image_texture_sampling.js";
+import { VT_MAX_MIP_LEVELS } from "./VirtualTextureAbi.js";
+import type { TextureBindingSet } from "./TextureResidency.js";
+import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
+import { encodeSamplerClass, GPU_MATERIAL_VISIBILITY_SAMPLER as S } from "./GpuMaterialVisibilityAbi.js";
+import {
+  decodeGpuTextureRef,
+  encodeGpuTextureRef,
+  GPU_TEXTURE_REF_INVALID,
+  GPU_TEXTURE_REF_WGSL,
+  GPU_TEXTURE_CLAMPED_SAMPLE_WGSL
+} from "./GpuTextureRefAbi.js";
+import {
+  nativeMaterialRequiredBanks,
+  planNativeMaterialPhysicalBanks,
+  type NativeMaterialPhysicalBankProfile
+} from "./NativeMaterialPhysicalBanks.js";
+
+export interface NativeMaterialBindingSource {
+  readonly graph: CompiledAppearanceGraph;
+  readonly program: NativeMaterialProgram;
+  readonly bindingSet: TextureBindingSet;
+  readonly physicalProfile?: NativeMaterialPhysicalBankProfile;
+  /** Material-local physical routes from TextureResidencyStage, not logical handles. */
+  readonly textureRoutingRefs: ReadonlyMap<Texture, number>;
+  readonly textureMipRanges: ReadonlyMap<Texture, readonly [number, number]>;
+  readonly texturePublications: ReadonlyMap<Texture, TextureSurfacePublication>;
+  /** Static residency leases indexed by assetId. Caller retains these through the last consumer fence. */
+  readonly products?: ReadonlyMap<string, AppearanceStaticLease>;
+  /** Exact finite physical representation when separate Product textures exceed limits. */
+  readonly packedProducts?: NativeMaterialProducts;
+  /** Use the owner's sampler cache; this helper only runs when preparing a publication. */
+  readonly obtainSampler: (descriptor: GPUSamplerDescriptor) => GPUSampler;
+  readonly group?: number;
+  readonly visibility?: GPUShaderStageFlags;
+  readonly sharedTextureAbi?: boolean;
+}
+
+export interface NativeMaterialBindings {
+  /** Composed callbacks + evaluator. Routes are additional immutable instance constants. */
+  readonly program: NativeMaterialProgram;
+  readonly group: number;
+  readonly layoutEntries: readonly GPUBindGroupLayoutEntry[];
+  readonly entries: readonly GPUBindGroupEntry[];
+  readonly bankMask: number;
+  readonly productTextureCount: number;
+  readonly routeConstantBytes: number;
+  /** Scene requests this only for MASK. It is an independently lowered alpha
+   * dependency graph, with its own resource layout and parameter offsets. */
+  readonly coverage?: NativeMaterialBindings;
+  /** Demand-created native diffuse transport projection; same source graph and owners. */
+  readonly diffuse?: NativeMaterialBindings;
+}
+
+/** Finite change detector for Temporal invalidation, never exact resource identity. */
+export function nativeMaterialRevision(parts: readonly (string | number)[]): number {
+  let hash = 2166136261;
+  for (const part of parts) {
+    const text = `${typeof part}:${part};`;
+    for (let index = 0; index < text.length; index++) {
+      hash = Math.imul(hash ^ text.charCodeAt(index), 16777619) >>> 0;
+    }
+  }
+  return hash || 1;
+}
+
+/** Native binding glue over the existing residency contracts. No buffer, dispatch, submit,
+ * resource lifetime owner, Tape, field heap or runtime interpreter is introduced.
+ * Source transforms are already applied by lowerNativeMaterial. TextureResidency banks
+ * already decode RGB/alpha; Product textures already contain cooked linear half values.
+ * Cost: 28B/query route constants, 20B/nonconstant Product mapping, no per-pixel writes,
+ * one sample per requested CXY point and the existing residency clamp/routing ALU.
+ */
+export function createNativeMaterialBindings(source: NativeMaterialBindingSource): NativeMaterialBindings {
+  const { graph, program } = source;
+  if (program.key !== lowerNativeMaterial(graph).key) {
+    throw new RangeError("Native material binding graph must match the unbound native program");
+  }
+  const group = source.group ?? 3;
+  if (!Number.isInteger(group) || group < 0) {
+    throw new RangeError("Native material group must be a nonnegative integer");
+  }
+  const visibility = source.visibility ?? GPUShaderStage.COMPUTE;
+  const constants = [...program.constants];
+  const layoutEntries: GPUBindGroupLayoutEntry[] = [];
+  const entries: GPUBindGroupEntry[] = [];
+  const declarations: string[] = [];
+  const callbacks: string[] = [];
+  const resources = new Map<string | GPUTexture, number>();
+  const bankSelectors = new Map<string, string>();
+  const revisions: (string | number)[] = [source.bindingSet.id, source.bindingSet.generation];
+  let bankMask = 0;
+  let productTextureCount = 0;
+  let packedProductHelpers = "";
+  let virtualTextures = false;
+  const constant = (value: number): string => {
+    if (!Number.isFinite(Math.fround(value))) {
+      throw new RangeError("Native material route constants must be finite f32");
+    }
+    const slot = constants.length;
+    constants.push(Math.fround(value));
+    return `native_material_constant(material_base, ${slot}u)`;
+  };
+  const resource = (
+    key: string | GPUTexture,
+    name: string,
+    layout: Pick<GPUBindGroupLayoutEntry, "texture" | "sampler">,
+    value: () => GPUBindingResource,
+    type: string
+  ): string => {
+    let binding = resources.get(key);
+    if (binding === undefined) {
+      binding = resources.size;
+      resources.set(key, binding);
+      layoutEntries.push({ binding, visibility, ...layout });
+      entries.push({ binding, resource: value() });
+      declarations.push(
+        `@group(${group}) @binding(${binding}) var native_material_resource_${binding}: ${type}; // ${name}`
+      );
+    }
+    return `native_material_resource_${binding}`;
+  };
+  const profile =
+    source.physicalProfile ??
+    planNativeMaterialPhysicalBanks([
+      {
+        banks: nativeMaterialRequiredBanks(
+          graph,
+          source.bindingSet,
+          source.textureRoutingRefs,
+          source.texturePublications
+        ),
+        limit: 16
+      }
+    ])[0]!;
+  const bankTextures =
+    graph.samples.length === 0
+      ? []
+      : profile.banks.map((bank, slot) =>
+          resource(
+            `bank/profile/${slot}`,
+            `physical bank ${slot}`,
+            { texture: { sampleType: "float", viewDimension: "2d-array" } },
+            () => bank.view,
+            "texture_2d_array<f32>"
+          )
+        );
+  const profileSlot = (localSlot: number): number => {
+    const descriptor = source.bindingSet.bankDescriptors[localSlot];
+    const slot = descriptor && profile.slots.get(descriptor.segment);
+    if (slot === undefined || profile.banks[slot]?.view !== source.bindingSet.textureBanks[localSlot]) {
+      throw new RangeError("Native physical bank profile does not contain its complete source route");
+    }
+    bankMask |= 1 << slot;
+    return slot;
+  };
+  const bankSample = (sampler: string): string => {
+    let name = bankSelectors.get(sampler);
+    if (name !== undefined) return name;
+    name = `native_material_bank_sample_${bankSelectors.size}`;
+    bankSelectors.set(sampler, name);
+    callbacks.push(`
+fn ${name}(reference: u32, sampler_class: u32, uv: vec2f, layer: i32, dx: vec2f, dy: vec2f, logical: vec2f, anisotropy: f32) -> vec4f {
+  switch eengine_texture_ref_bank(reference) {
+${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture_sample(${texture}, ${sampler}, reference, sampler_class, uv, layer, dx, dy, logical, anisotropy); }`).join("\n")}
+    default: { return vec4f(0.0); }
+  }
+}`);
+    return name;
+  };
+  graph.samples.forEach((sample, index) => {
+    const binding = sample.binding;
+    const sourceReference = source.textureRoutingRefs.get(binding.texture) ?? GPU_TEXTURE_REF_INVALID;
+    const decoded = decodeGpuTextureRef(sourceReference);
+    if (sourceReference !== GPU_TEXTURE_REF_INVALID && decoded === null) {
+      throw new RangeError("Native material requires a valid physical TextureResidency route");
+    }
+    const publication = source.texturePublications.get(binding.texture);
+    const coverage = publication?.coverage;
+    const needsAlpha = (sample.readMask & 8) !== 0;
+    const needsColor = (sample.readMask & 7) !== 0 || (needsAlpha && coverage === undefined);
+    const virtual = needsColor ? publication?.virtual : undefined;
+    const reference =
+      decoded && !virtual
+        ? encodeGpuTextureRef(needsColor ? profileSlot(decoded.bankClass) : 0, decoded.layer, decoded.routing)
+        : GPU_TEXTURE_REF_INVALID;
+    const mipRange = source.textureMipRanges.get(binding.texture);
+    const minimumMip = publication?.currentMinimumMip ?? mipRange?.[0];
+    const samplerClass = encodeSamplerClass(
+      {
+        wrapS: binding.sampler[4],
+        wrapT: binding.sampler[5],
+        minFilter: binding.sampler[1],
+        magFilter: binding.sampler[2],
+        image_source: binding.texture.image_source
+      } as Texture,
+      minimumMip === undefined ? undefined : [minimumMip, mipRange?.[1] ?? minimumMip]
+    );
+    revisions.push(
+      binding.contentVersion ?? "unversioned",
+      sourceReference,
+      reference,
+      samplerClass.value,
+      publication?.slot ?? 0,
+      publication?.generation ?? 0,
+      publication?.currentRevision ?? publication?.revision ?? 0
+    );
+    // Two exact u16 values avoid transporting a u32 as a lossy f32 or NaN payload.
+    const low = constant(reference & 0xffff);
+    const high = constant(reference >>> 16);
+    const samplerValue = constant(samplerClass.value);
+    const fallback = binding.fallback.map(constant);
+    const coverageSlot =
+      needsAlpha && coverage
+        ? source.bindingSet.bankDescriptors.findIndex((descriptor) => descriptor.segment === coverage.segment)
+        : -1;
+    if (needsAlpha && coverage && coverageSlot < 0)
+      throw new Error("Native exact coverage plane missing from material tuple");
+    const alphaReference =
+      coverageSlot >= 0
+        ? encodeGpuTextureRef(profileSlot(coverageSlot), Math.max(1, coverage!.layer))
+        : GPU_TEXTURE_REF_INVALID;
+    const wrap = (address: number): GPUAddressMode =>
+      address === 0 ? "clamp-to-edge" : address === 2 ? "mirror-repeat" : "repeat";
+    const wrapU = wrap(samplerClass.value & S.AddressMask);
+    const wrapV = wrap((samplerClass.value >> S.AddressVBits) & S.AddressMask);
+    const filter = (samplerClass.value & S.LinearBit) !== 0 ? "linear" : "nearest";
+    const obtainMaterialSampler = (anisotropy: number): string =>
+      resource(
+        `sampler/${wrapU}/${wrapV}/${filter}/${anisotropy}`,
+        `${wrapU}/${wrapV} ${filter} anisotropy ${anisotropy}`,
+        { sampler: { type: "filtering" } },
+        () =>
+          source.obtainSampler({
+            addressModeU: wrapU,
+            addressModeV: wrapV,
+            minFilter: filter,
+            magFilter: filter,
+            mipmapFilter: filter,
+            maxAnisotropy: anisotropy
+          }),
+        "sampler"
+      );
+    const sampler =
+      (!virtual && needsColor) || needsAlpha
+        ? obtainMaterialSampler(needsColor && filter === "linear" && !virtual ? 8 : 1)
+        : "";
+    // Exact alpha must match Visibility/VSM sampling; only RGB gets anisotropy.
+    const alphaSampler = needsAlpha ? obtainMaterialSampler(1) : sampler;
+    const metadata = binding.texture.image_source?.directory;
+    const logical = `vec2f(${constant(metadata?.width ?? 1)}, ${constant(metadata?.height ?? 1)})`;
+    let primarySample =
+      needsColor && !virtual
+        ? `${bankSample(sampler)}(reference, u32(${samplerValue}), uv, i32(eengine_texture_ref_layer(reference)), dx, dy, ${logical}, 8.0)`
+        : "vec4f(1.0)";
+    if (virtual) {
+      virtualTextures = true;
+      const table = resource(
+        virtual.table,
+        "VT integer page table",
+        { texture: { sampleType: "uint", viewDimension: "2d-array" } },
+        () => virtual.tableView,
+        "texture_2d_array<u32>"
+      );
+      const atlas = resource(
+        virtual.atlas,
+        "VT physical format atlas",
+        { texture: { sampleType: "float", viewDimension: "2d-array" } },
+        () => virtual.atlasView,
+        "texture_2d_array<f32>"
+      );
+      const atlasSampler = resource(
+        `vt-sampler/${filter}`,
+        "VT clamped physical footprint",
+        { sampler: { type: "filtering" } },
+        () =>
+          source.obtainSampler({
+            addressModeU: "clamp-to-edge",
+            addressModeV: "clamp-to-edge",
+            minFilter: filter,
+            magFilter: filter,
+            mipmapFilter: filter,
+            maxAnisotropy: filter === "linear" ? 8 : 1
+          }),
+        "sampler"
+      );
+      const offset = constants.length;
+      const levels = constant(virtual.mips.length);
+      const tail = constant(virtual.tailFirst);
+      // Texture dimensions are instance data, not program topology. Fixed-size
+      // routes keep later sample constant offsets identical across 1..16K
+      // textures, so equal material graphs share their actual GPU program.
+      for (let level = 0; level < VT_MAX_MIP_LEVELS; level++) {
+        const mip = virtual.mips[Math.min(level, virtual.mips.length - 1)]!;
+        for (const value of [
+          mip.width,
+          mip.height,
+          mip.gridWidth,
+          mip.base & 0xffff,
+          mip.base >>> 16,
+          mip.origin[0],
+          mip.origin[1]
+        ]) {
+          constant(value);
+        }
+      }
+      primarySample = `native_vt_sample(${table}, ${atlas}, ${atlasSampler}, material_base,
+        ${offset + 2}u, u32(${levels}), u32(${tail}), ${samplerClass.value & 15}u,
+        ${filter === "linear"}, uv, dx, dy)`;
+    }
+    let valueExpression = "eengine_texture_ref_apply_routing(reference, value)";
+    if (virtual) {
+      valueExpression = "value";
+    }
+    if (metadata?.planes[0]?.semantic === "normal-xy") {
+      // Reconstruct at the sample boundary, before arbitrary graph channel reads.
+      valueExpression = "vec4f(value.rg, 0.5 + 0.5 * sqrt(max(0.0, 1.0 - dot(value.rg * 2.0 - 1.0, value.rg * 2.0 - 1.0))), 1.0)";
+    }
+    let alphaSample = `return ${valueExpression};`;
+    if (needsAlpha) {
+      const alphaLow = constant(alphaReference & 0xffff);
+      const alphaHigh = constant(alphaReference >>> 16);
+      const alphaLayer = constant(coverage?.layer ?? 0);
+      alphaSample = `let alpha_reference = u32(${alphaLow}) | (u32(${alphaHigh}) << 16u);
+  if alpha_reference != EENGINE_TEXTURE_REF_INVALID {
+    let alpha = ${bankSample(alphaSampler)}(alpha_reference, u32(${samplerValue}), uv, i32(${alphaLayer}), dx, dy, ${logical}, 1.0).r;
+    return vec4f((${valueExpression}).rgb, alpha);
+  }
+  return ${valueExpression};`;
+    }
+    callbacks.push(/* wgsl */ `
+fn native_material_sample_${index}(material_base: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+  let reference = u32(${low}) | (u32(${high}) << 16u);
+  if ${virtual || (!needsColor && coverage) ? "false" : "reference == EENGINE_TEXTURE_REF_INVALID"} {
+    return vec4f(${fallback.join(", ")});
+  }
+  let value = ${primarySample};
+  ${alphaSample}
+}`);
+  });
+  (graph.productReads ?? []).forEach((read, index) => {
+    revisions.push(read.field.contentKey);
+    if (read.field.constant !== undefined) {
+      return;
+    }
+    if (source.packedProducts !== undefined) {
+      const payload = source.packedProducts;
+      const packed = payload.field(read.field);
+      if (!resources.has(payload.texture)) {
+        productTextureCount++;
+      }
+      const texture = resource(
+        payload.texture,
+        "exact packed cooked Products",
+        { texture: { sampleType: "unfilterable-float", viewDimension: "2d-array" } },
+        () => payload.view,
+        "texture_2d_array<f32>"
+      );
+      const metadata = constants.length;
+      packed.field.mips.forEach((mip, level) => {
+        const offset = packed.offsets[level]!;
+        constant(offset & 0xffff);
+        constant(offset >>> 16);
+        constant(mip.width);
+        constant(mip.height);
+      });
+      const origin = read.asset.domainMin.map(constant);
+      const scale = read.asset.domainMax.map((maximum, axis) => {
+        const extent = maximum - read.asset.domainMin[axis]!;
+        if (!(extent > 0)) {
+          throw new RangeError("Native Product requires a positive coordinate domain");
+        }
+        return constant(1 / extent);
+      });
+      const channels = read.field.width === 3 ? 4 : read.field.width;
+      packedProductHelpers = NATIVE_PACKED_PRODUCT_WGSL;
+      callbacks.push(/* wgsl */ `
+fn native_material_product_${index}(material_base: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+  return native_product_sample(${texture}, material_base, ${metadata}u, ${packed.offsets.length}u, ${channels}u,
+    vec2f(${origin.join(", ")}), vec2f(${scale.join(", ")}), uv, dx, dy);
+}`);
+      return;
+    }
+    const id = read.asset.runtime.manifest.assetId;
+    const lease = source.products?.get(id);
+    if (lease === undefined || lease.assetId !== id) {
+      throw new RangeError(
+        `Native material Product '${read.field.name}' requires its static residency lease`
+      );
+    }
+    const target = lease.destination(read.field.name);
+    const base = read.field.mips[0]!;
+    if (
+      target.texture.format !== read.field.format ||
+      target.texture.width !== base.width ||
+      target.texture.height !== base.height ||
+      target.texture.mipLevelCount !== read.field.mips.length ||
+      !Number.isInteger(target.layer) ||
+      target.layer < 0 ||
+      target.layer >= target.texture.depthOrArrayLayers
+    ) {
+      throw new RangeError("Native material Product destination does not match the cooked field");
+    }
+    if (!resources.has(target.texture)) {
+      productTextureCount++;
+    }
+    const texture = resource(
+      target.texture,
+      `Product ${read.field.name}`,
+      { texture: { sampleType: "float", viewDimension: "2d-array" } },
+      () => target.texture.createView({ dimension: "2d-array" }),
+      "texture_2d_array<f32>"
+    );
+    const sampler = resource(
+      "product-sampler/8",
+      "cooked Product clamp linear",
+      { sampler: { type: "filtering" } },
+      () =>
+        source.obtainSampler({
+          addressModeU: "clamp-to-edge",
+          addressModeV: "clamp-to-edge",
+          minFilter: "linear",
+          magFilter: "linear",
+          mipmapFilter: "linear",
+          maxAnisotropy: 8
+        }),
+      "sampler"
+    );
+    const layer = constant(target.layer);
+    const origin = read.asset.domainMin.map(constant);
+    const scale = read.asset.domainMax.map((maximum, axis) => {
+      const extent = maximum - read.asset.domainMin[axis]!;
+      if (!(extent > 0)) {
+        throw new RangeError("Native material Product requires a positive coordinate domain");
+      }
+      return constant(1 / extent);
+    });
+    callbacks.push(/* wgsl */ `
+fn native_material_product_${index}(material_base: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+  let origin = vec2f(${origin.join(", ")});
+  let scale = vec2f(${scale.join(", ")});
+  return textureSampleGrad(${texture}, ${sampler}, (uv - origin) * scale, i32(${layer}), dx * scale, dy * scale);
+}`);
+  });
+  const sampling =
+    graph.samples.length === 0
+      ? ""
+      : /* wgsl */ `
+${source.sharedTextureAbi ? "" : GPU_TEXTURE_REF_WGSL}
+const EENGINE_MATERIAL_SAMPLER_ADDRESS_MASK: u32 = ${S.AddressMask}u;
+const EENGINE_MATERIAL_SAMPLER_LINEAR: u32 = ${S.LinearBit}u;
+const EENGINE_MATERIAL_SAMPLER_MIP_MASK: u32 = ${S.MipMask}u;
+const EENGINE_MATERIAL_SAMPLER_MIP_SHIFT: u32 = ${S.MipShift}u;
+const EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE: u32 = ${S.FullMipCode}u;
+${GPU_TEXTURE_CLAMPED_SAMPLE_WGSL}
+${IMAGE_TEXTURE_SAMPLE_WGSL}
+`;
+  const shader = `${declarations.join("\n")}\n${sampling}\n${virtualTextures ? VIRTUAL_TEXTURE_SAMPLE_WGSL : ""}\n${packedProductHelpers}\n${callbacks.join("\n")}\n${program.source}`;
+  const boundProgram: NativeMaterialProgram = Object.freeze({
+    ...program,
+    virtualTextures,
+    source: shader,
+    key: JSON.stringify([program.key, shader, layoutEntries]),
+    constants: Object.freeze(constants),
+    resourceRevision: nativeMaterialRevision(revisions)
+  });
+  return Object.freeze({
+    program: boundProgram,
+    group,
+    layoutEntries: Object.freeze(layoutEntries),
+    entries: Object.freeze(entries),
+    bankMask,
+    productTextureCount,
+    routeConstantBytes: (constants.length - program.constants.length) * 4
+  });
+}
+
+/** Main visibility and VSM raster can both use the same scalar native alpha product.
+ * Their own geometry producer supplies NativeMaterialInputs with C/X/Y before discard. */
+export function nativeMaterialCoverageProgram(graph: CompiledAppearanceGraph): CompiledAppearanceGraph {
+  const alpha = graph.outputs.alpha;
+  if (alpha === undefined || alpha.length !== 1) {
+    throw new RangeError("Native coverage requires one scalar alpha output");
+  }
+  return selectAppearanceProductProgram(graph, { alpha });
+}
+
+export function createNativeCoverageBindings(source: NativeMaterialBindingSource): NativeMaterialBindings {
+  const graph = nativeMaterialCoverageProgram(source.graph);
+  for (const sample of graph.samples) {
+    const publication = source.texturePublications.get(sample.binding.texture);
+    if (
+      publication?.virtual &&
+      ((sample.readMask & 7) !== 0 || ((sample.readMask & 8) !== 0 && !publication.coverage))
+    ) {
+      throw new RangeError("Coverage graph requires resident color/UV dependency; recook residentRoles");
+    }
+    if (
+      (sample.readMask & 8) !== 0 &&
+      sample.binding.texture.image_source?.directory.planes.some((plane) =>
+        plane.target.startsWith("bc")
+      ) &&
+      source.texturePublications.get(sample.binding.texture)?.coverage === undefined
+    ) {
+      throw new RangeError("MASK coverage cannot substitute BC alpha for its exact R8 plane");
+    }
+  }
+  return createNativeMaterialBindings({ ...source, graph, program: lowerNativeMaterial(graph) });
+}
+
+const DIFFUSE_GRAPHS = new WeakMap<CompiledAppearanceGraph, CompiledAppearanceGraph>();
+
+/** Exact dependency projection for query-hit diffuse transport. Specular-only
+ * outputs are dead, but normal/coat dependencies remain native graph code. */
+export function nativeMaterialDiffuseProgram(graph: CompiledAppearanceGraph): CompiledAppearanceGraph {
+  const cached = DIFFUSE_GRAPHS.get(graph);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const consumed = new Set([
+    "baseColor", "metallic", "emissive", "occlusion", "coatWeight",
+    "normalTS", "normalTSValidity", "coatNormalTS", "coatNormalTSValidity",
+  ]);
+  const selected = selectAppearanceProductProgram(graph,
+    Object.fromEntries(Object.entries(graph.outputs).filter(([name]) => consumed.has(name))));
+  DIFFUSE_GRAPHS.set(graph, selected);
+  return selected;
+}
+
+export function createNativeDiffuseBindings(source: NativeMaterialBindingSource): NativeMaterialBindings {
+  const graph = nativeMaterialDiffuseProgram(source.graph);
+  return createNativeMaterialBindings({ ...source, graph, program: lowerNativeMaterial(graph) });
+}

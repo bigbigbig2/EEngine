@@ -1,7 +1,7 @@
-import { readDevToolsFrames, prepareRendererProfile } from "../../../OEngine/src/devtools/index.ts";
-import { OrbitControls, PerspectiveCamera, Renderer, Scene, RenderDebugView } from "../../../OEngine/src/index.ts";
+import { readDevToolsFrames, prepareRendererProfile } from "../../../engine/src/devtools/index.ts";
+import { OrbitControls, PerspectiveCamera, Renderer, Scene, RenderDebugView } from "../../../engine/src/index.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
-import { getRenderDebugViewStatus } from "../../../OEngine/src/debug/RenderDebugView.ts";
+import { getRenderDebugViewStatus } from "../../../engine/src/debug/RenderDebugView.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { loadCookedScene } from "../../lib/cooked-scene";
 import { dungeonResourceBudget } from "../dungeon-warkarma-texture-compression/resource-budget";
@@ -16,7 +16,7 @@ const select = (id: string) => element<HTMLSelectElement>(id);
 const input = (id: string) => element<HTMLInputElement>(id);
 const scene = new Scene();
 const camera = new PerspectiveCamera();
-camera.fov_degrees = 55;
+camera.fovDegrees = 55;
 camera.near = 0.05;
 camera.far = 500;
 const orbit = new OrbitControls(camera, canvas);
@@ -40,16 +40,16 @@ let settingsFrame = 0;
 function resetCamera(): void {
   if (!cooked) return;
   const { center: c, radius: r } = cooked.framing;
-  const halfFov = Math.atan(Math.tan(camera.fov_degrees * Math.PI / 360) * Math.min(1, camera.aspect));
+  const halfFov = Math.atan(Math.tan(camera.fovDegrees * Math.PI / 360) * Math.min(1, camera.aspect));
   const distance = r / Math.sin(halfFov) * 1.12;
   camera.near = Math.max(0.01, r / 5000);
   camera.far = r * 20;
   orbit.minDistance = r / 1000;
   orbit.maxDistance = r * 15;
-  camera.transform.position.set(c[0] + distance * 0.6, c[1] + distance * 0.5,
+  camera.position.set(c[0] + distance * 0.6, c[1] + distance * 0.5,
     c[2] + distance * Math.sqrt(0.39));
   orbit.target.set(c[0], c[1], c[2]);
-  camera.transform.lookAt(orbit.target);
+  camera.lookAt(orbit.target);
   orbit.reset();
   camera.update();
   renderer?.invalidateTemporalHistory();
@@ -108,7 +108,7 @@ function report() {
     capabilities: initialized ? renderer?.capabilities ?? null : null,
     fixedExposure: Number(input("exposure").value),
     temporal: initialized && !disposed ? renderer?.temporalHistoryEvidence() ?? null : null,
-    camera: { position: camera.transform.position.toArray(), target: orbit.target.toArray() },
+    camera: { position: camera.position.toArray(), target: orbit.target.toArray() },
     ao: renderer?.ambientOcclusionSettings ?? null,
     refinement: initialized && !disposed ? renderer?.sceneRefinementEvidence(scene) ?? null : null,
     diagnostics: renderer?{deviceLost:renderer.deviceLost,rejectedCallbacks:renderer.devtools.rejectedCallbacks}:null,
@@ -162,7 +162,7 @@ function frame(time: number): void {
     const delta = Math.min(Math.max((time - lastTime) / 1000, 0), 0.1);
     lastTime = time;
     orbit.update(delta);
-    renderer.render(camera, scene, delta);
+    renderer.render(scene, camera, delta);
     if (renderer.deviceLost) throw new Error("WebGPU device lost");
     if (!ready && renderer.sceneRefinementEvidence(scene)?.phase === "view-settled") {
       ready = true;
@@ -252,7 +252,7 @@ async function inspect<T>(diagnostic: (renderer: Renderer, renderOnce: () => voi
   if (!renderer || !ready || disposed) throw new Error("AO diagnostics require a ready scene");
   cancelAnimationFrame(raf);
   try {
-    return await diagnostic(renderer, () => renderer!.render(camera, scene, 1 / 60), camera);
+    return await diagnostic(renderer, () => renderer!.render(scene, camera, 1 / 60), camera);
   } finally {
     if (!disposed) {
       lastTime = performance.now();

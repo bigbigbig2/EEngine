@@ -9,10 +9,6 @@ artifacts:
   - result
   - events
   - readback
-changedPaths:
-  - validation/cases/oegpack-v4-component
-  - OEngine/src/assets/GeometryAbiV4.ts
-  - OEngine/src/shaders/oegpack_v4_decode.ts
 errorAllowlist:
   - source: console:warning
     exact: The powerPreference option is currently ignored when calling
@@ -20,7 +16,6 @@ errorAllowlist:
     reason: Chrome stable emits this platform warning while adapter identity is
       captured for the ABI decode proof.
 harness: gpu
-domain: virtual-assets
 caseKind: component
 kind: oracle
 level: L3

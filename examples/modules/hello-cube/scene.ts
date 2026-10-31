@@ -3,8 +3,8 @@ import {
   DirectionalLight,
   Mesh,
   Scene,
-  StandardShadeMaterial
-} from "../../../OEngine/src/index.ts";
+  StandardMaterial
+} from "../../../engine/src/index.ts";
 
 const GROUND_SIZE = 10;
 const GROUND_HEIGHT = 0.18;
@@ -15,8 +15,8 @@ function material(
   color: readonly [number, number, number],
   roughness: number,
   metallic = 0
-): StandardShadeMaterial {
-  const value = new StandardShadeMaterial();
+): StandardMaterial {
+  const value = new StandardMaterial();
   value.name = name;
   value.diffuse_color.set(color[0], color[1], color[2], 1);
   value.roughness_factor = roughness;
@@ -58,18 +58,18 @@ export function createBasicCubeScene(): {
   keyLight.color.set(1, 0.96, 0.9, 1);
   keyLight.intensity = 3.2;
   keyLight.casts_shadow = false;
-  keyLight.transform_local.position.set(4, 7, -5);
-  keyLight.transform_local.lookAt({ x: 0, y: 0, z: 0 });
+  keyLight.localTransform.position.set(4, 7, -5);
+  keyLight.localTransform.lookAt({ x: 0, y: 0, z: 0 });
   keyLight.updateMatrices();
 
-  scene.add([ground, cube, keyLight]);
+  scene.add(ground, cube, keyLight);
 
   return {
     scene,
     metadata: Object.freeze({
       sceneName: "Hello Cube",
       instances: 2,
-      triangles: ground.geometry.primitive_count + cube.geometry.primitive_count,
+      triangles: ground.geometry.getIndexCount() / 3 + cube.geometry.getIndexCount() / 3,
       geometryPath: "GeometryProduct V1 -> Virtual Geometry",
       light: "authored DirectionalLight"
     })

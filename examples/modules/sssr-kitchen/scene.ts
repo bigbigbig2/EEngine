@@ -3,18 +3,17 @@ import {
   DirectionalLight,
   Mesh,
   Scene,
-  StandardShadeMaterial
-} from "../../../OEngine/src/index.ts";
-import { Attribute } from "../../../OEngine/src/geometry/Attribute.ts";
-import { MeshletGeometryBase } from "../../../OEngine/src/geometry/BoxGeometry.ts";
-import { Geometry } from "../../../OEngine/src/geometry/Geometry.ts";
-import { MeshletAttrName } from "../../../OEngine/src/geometry/meshletPackedAttrs.ts";
-import { niFromGeometry } from "../../../OEngine/src/geometry/niMeshlets.ts";
+  StandardMaterial
+} from "../../../engine/src/index.ts";
+import { Attribute } from "../../../engine/src/geometry/Attribute.ts";
+import { GeometryBuilder } from "../../../engine/src/geometry/GeometryBuilder.ts";
+import { Geometry } from "../../../engine/src/geometry/Geometry.ts";
+import { GeometryAttribute } from "../../../engine/src/geometry/GeometryAttribute.ts";
 
 type Triple = readonly [number, number, number];
 
-function material(name: string, color: Triple, roughness: number, metallic = 0): StandardShadeMaterial {
-  const value = new StandardShadeMaterial();
+function material(name: string, color: Triple, roughness: number, metallic = 0): StandardMaterial {
+  const value = new StandardMaterial();
   value.name = name;
   value.diffuse_color.set(...color, 1);
   value.roughness_factor = roughness;
@@ -22,15 +21,15 @@ function material(name: string, color: Triple, roughness: number, metallic = 0):
   return value;
 }
 
-function emitter(name: string, color: Triple, intensity: number): StandardShadeMaterial {
+function emitter(name: string, color: Triple, intensity: number): StandardMaterial {
   const value = material(name, color, 0.8);
   value.emissive_factor.set(color[0] * intensity, color[1] * intensity, color[2] * intensity, 1);
   return value;
 }
 
-// Same Geometry -> meshlet -> GeometryProduct route as the SCGI lab.
+// Same Geometry -> canonical source -> GeometryProduct route as the SCGI lab.
 // All spheres share this geometry; each instance supplies its own scale.
-function sphere(): MeshletGeometryBase {
+function sphere(): Geometry {
   const columns = 48;
   const rows = 24;
   const positions: number[] = [];
@@ -57,13 +56,15 @@ function sphere(): MeshletGeometryBase {
       if (row < rows - 1) indices.push(a + 1, b + 1, b);
     }
   }
-  const source = new Geometry();
+  const source = new GeometryBuilder();
   source.name = "Reflection gallery smooth sphere";
   source.index = Attribute.from(new Uint32Array(indices), 1, "index");
-  source.addAttribute(Attribute.from(new Float32Array(positions), 3, MeshletAttrName.Position));
-  source.addAttribute(Attribute.from(new Float32Array(normals), 3, MeshletAttrName.Normal));
-  source.addAttribute(Attribute.from(new Float32Array(uv), 2, MeshletAttrName.Uv0));
-  return niFromGeometry(source, new MeshletGeometryBase());
+  source.addAttribute(Attribute.from(new Float32Array(positions), 3, GeometryAttribute.Position));
+  source.addAttribute(Attribute.from(new Float32Array(normals), 3, GeometryAttribute.Normal));
+  source.addAttribute(Attribute.from(new Float32Array(uv), 2, GeometryAttribute.Uv0));
+  source.ensureNormals();
+  source.computeTangents();
+  return new Geometry(source.toSourceGeometry({ sourceId: source.name || "procedural" }));
 }
 
 export function createSssrScene() {
@@ -71,21 +72,21 @@ export function createSssrScene() {
   const instances: Mesh[] = [];
   const unitBox = new BoxGeometry(1, 1, 1);
   const unitSphere = sphere();
-  const add = (name: string, geometry: MeshletGeometryBase, size: Triple, position: Triple,
-    surface: StandardShadeMaterial): Mesh => {
+  const add = (name: string, geometry: Geometry, size: Triple, position: Triple,
+    surface: StandardMaterial): Mesh => {
     const mesh = Mesh.from(geometry, surface);
     mesh.name = name;
     mesh.position.set(...position);
-    mesh.transform_local.scale.set(...size);
+    mesh.localTransform.scale.set(...size);
     mesh.castShadow = false;
     mesh.receiveShadow = false;
     mesh.updateMatrices();
     instances.push(mesh);
     return mesh;
   };
-  const box = (name: string, size: Triple, position: Triple, surface: StandardShadeMaterial) =>
+  const box = (name: string, size: Triple, position: Triple, surface: StandardMaterial) =>
     add(name, unitBox, size, position, surface);
-  const ball = (name: string, radius: number, position: Triple, surface: StandardShadeMaterial) =>
+  const ball = (name: string, radius: number, position: Triple, surface: StandardMaterial) =>
     add(name, unitSphere, [radius, radius, radius], position, surface);
 
   const charcoal = material("Charcoal architecture", [0.035, 0.045, 0.055], 0.88);
@@ -162,10 +163,10 @@ export function createSssrScene() {
   key.color.set(1, 0.93, 0.82, 1);
   key.intensity = 3;
   key.casts_shadow = false;
-  key.transform_local.position.set(2.5, 7, 4.5);
-  key.transform_local.lookAt({ x: 0, y: 0.8, z: -0.6 });
+  key.localTransform.position.set(2.5, 7, 4.5);
+  key.localTransform.lookAt({ x: 0, y: 0.8, z: -0.6 });
   key.updateMatrices();
-  scene.add([...instances, key]);
+  scene.add(...instances, key);
   return {
     scene,
     meshCount: instances.length,

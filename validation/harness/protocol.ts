@@ -70,7 +70,7 @@ export interface ValidationController {
 
 declare global {
   interface Window {
-    __OENGINE_VALIDATION__?: ValidationSnapshot;
+    __EENGINE_VALIDATION__?: ValidationSnapshot;
   }
 }
 
@@ -84,7 +84,7 @@ export function createValidationController(
   const registrySha256 = requireHexQuery(query, "registrySha256", 64);
   const workloadSha256 = requireHexQuery(query, "workloadSha256", 64);
   const hostBuildId = requireQuery(query, "hostBuildId", 8);
-  const navigationKey = `__oengine_validation_navigation__:${runId}`;
+  const navigationKey = `__eengine_validation_navigation__:${runId}`;
   const navigationCount = Number.parseInt(sessionStorage.getItem(navigationKey) ?? "0", 10) + 1;
   sessionStorage.setItem(navigationKey, String(navigationCount));
 
@@ -163,7 +163,7 @@ export function createValidationController(
       transition("unsupported");
     }
   };
-  window.__OENGINE_VALIDATION__ = snapshot;
+  window.__EENGINE_VALIDATION__ = snapshot;
   return controller;
 }
 

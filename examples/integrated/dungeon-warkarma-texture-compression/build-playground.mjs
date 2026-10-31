@@ -4,11 +4,11 @@ import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { publishScenePackage } from "../../../OEngine/tools/extreme-web-asset/scene-package.mjs";
+import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 
 const demo = fileURLToPath(new URL("./", import.meta.url));
 const root = resolve(demo, "../../..");
-const require = createRequire(resolve(root, "OEngine/package.json"));
+const require = createRequire(resolve(root, "engine/package.json"));
 const { mat4, vec3 } = require("gl-matrix");
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
@@ -300,7 +300,7 @@ const dungeon = await readJson(resolve(dungeonRoot, "scene.materials.json"));
 await writeFile(input, Buffer.concat([header, jsonChunk, binHeader, binary]));
 const cook = spawnSync(
   process.execPath,
-  [resolve(root, "OEngine/tools/cook-offline-scene.mjs"), input, output, "4",
+  [resolve(root, "engine/tools/cook-offline-scene.mjs"), input, output, "4",
     ...(dungeon.evidence?.cookMode === "fixed" ? ["--fixed"] : [])],
   { cwd: root, stdio: "inherit", windowsHide: true }
 );
@@ -309,7 +309,7 @@ if (cook.status !== 0) throw new Error(`Playground cook failed: ${cook.status}`)
 const destination = resolve(output, "composed");
 await mkdir(destination, { recursive: true });
 const playground = await readJson(resolve(output, "scene.materials.json"));
-if (dungeon.schema !== "oengine-image-scene-materials-v2" || playground.schema !== dungeon.schema) {
+if (dungeon.schema !== "eengine-image-scene-materials-v2" || playground.schema !== dungeon.schema) {
   throw new Error("Playground composition requires schema4 image scenes; recook in E5");
 }
 const dungeonScene = await readJson(resolve(dungeonRoot, dungeon.geometryManifest));

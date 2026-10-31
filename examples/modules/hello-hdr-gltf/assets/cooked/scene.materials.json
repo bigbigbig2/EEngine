@@ -1,5 +1,5 @@
 {
-  "schema": "oengine-image-scene-materials-v2",
+  "schema": "eengine-image-scene-materials-v2",
   "source": {
     "path": "D:\\shu\\engine\\examples\\modules\\hello-hdr-gltf\\assets\\venice_mask.glb",
     "bytes": 13289560,
@@ -12,8 +12,8 @@
     "images": 15,
     "cookedImages": 15
   },
-  "geometryManifest": "scene-bd3f18c857fbf9491b526f2c93fe4b2990513921fe4030a4eabf69af461382e0.oescene",
-  "geometryManifestHash": "bd3f18c857fbf9491b526f2c93fe4b2990513921fe4030a4eabf69af461382e0",
+  "geometryManifest": "scene-b6a41862712fc52b5b22c324b28e803fa30bb3e50d81833593950a1c9a438b73.oescene",
+  "geometryManifestHash": "b6a41862712fc52b5b22c324b28e803fa30bb3e50d81833593950a1c9a438b73",
   "gltf": {
     "materials": [
       {

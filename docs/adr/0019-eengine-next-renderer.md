@@ -16,7 +16,7 @@ Status: superseded by ADR-0020
 
 EEngine Next 定位为 **Demand-Driven Virtualized Visibility Renderer**：Virtualized Scene + Render Product Compiler + GPU Work Runtime + Visibility-driven Compute Shading + Temporal Fabric。只面向一个 Next 目标，允许重构主干。
 
-本 ADR 当时以六个交付模块组织：渲染规划与执行；GPU 场景/工作/驻留；Surface 与自适应着色；光传输；物理环境与参与介质；时域重建与质量预算。该顺序已由[当前架构层执行计划](../next-execution/eengine-next-architecture-layer-plan-2026.md)取代；本 ADR 不维护当前任务状态。
+本 ADR 当时以六个交付模块组织：渲染规划与执行；GPU 场景/工作/驻留；Surface 与自适应着色；光传输；物理环境与参与介质；时域重建与质量预算。该顺序已由[当前架构层执行计划](../implementation/eengine-next-architecture-layer-plan-2026.md)取代；本 ADR 不维护当前任务状态。
 
 Opaque visibility 以 VisibilityKey + Depth 为事实。Logical Product 与物理纹理解耦，用有界、可解释的计划选择融合、重算、物化与复用。着色频率按信号与有效性决定，不以粗糙度标量统一降低完整材质精度。透明/折射等有专门表示需求的路径仍通过同一产品规划与主管线接入。
 
@@ -26,7 +26,7 @@ WebGPU 使用静态有界 kernel graph 与 GPU 动态工作量。工作共享基
 
 首版 World GI 支持动态几何与动态光源，包括相应样本生产、追踪结构更新、Probe 更新与历史失效；允许预算内渐进收敛，不能以静态烘焙替代完成。目标设备以用户的 GTX 1650 Ti 与 RTX 2060 开发机为基线，实测配置与工程预算维护在模块路线，不依赖 2060 的硬件 RT 能力。
 
-成熟开源算法优先按固定版本迁移。不得删除关键阶段、分支、历史/失效机制后仍宣称完成原算法移植；平台适配及原创建模必须明确标记。采用边界、许可证和源码入口见 [来源账本](../porting/next-renderer.md)。
+成熟开源算法优先按固定版本迁移。不得删除关键阶段、分支、历史/失效机制后仍宣称完成原算法移植；平台适配及原创建模必须明确标记。采用边界、许可证和源码入口见 [来源账本](../porting/renderer.md)。
 
 ## Consequences
 

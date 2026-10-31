@@ -1,30 +1,21 @@
 ---
 id: generated-registry
-kind: contract
-status: frozen
-owners: 
-  - platform
-  - virtual-assets
-version: 1
-consumers: 
-  - validation/src/runner
-  - validation/src/shared/registry.mjs
-invariants: 
-  - generated output is deterministic
-  - case identity and route are unique
-validation: 
-  - node tools/vibe.mjs registry
-  - validation registry validator
 state: current
 verifies:
-  - tools/vibe-lib.mjs
-  - tools/vibe-acceptance.mjs
-  - validation/src/shared/registry.mjs
+  files:
+    - validation/tools/generate-registry.mjs
+    - validation/src/shared/registry.mjs
+    - validation/registry.generated.json
 ---
-# Generated Registry
+# Browser Case Registry
 
-The registry is a projection, not a design source. `node tools/vibe.mjs registry --write` validates and projects cases/labs/profiles/workloads into the runtime file. `registry --check` (also the default) compares canonical bytes without writing. The retired claim layer is not an input. The runner consumes this file; case configuration remains in YAML.
+`validation/registry.generated.json` is a deterministic projection of validation cases, labs, profiles and workloads. It configures the browser runner; it is not a design authority, claim registry or changed-file coverage system.
 
-The output is deterministic. Changes to a case manifest therefore affect the runner through one explicit generation step and one content hash.
+Run in `validation/`:
 
-doctor and prevalidate:registry perform the same read-only comparison; full checks never repair a stale registry before reporting it. A mismatch requires reviewing source inputs and explicitly writing. Registry structure is validated once through the shared runtime validator; cross-file routing/path relationships remain project checks.
+```sh
+npm run generate:registry
+npm run validate:registry
+```
+
+Generation validates YAML, duplicate identities, local case routes and the runtime registry schema. `generate-registry.mjs --check` compares canonical bytes without writing; a mismatch requires reviewing the inputs and explicitly regenerating. The shared runtime validator preserves timeout, profile/workload, error allowlist and artifact constraints. Case metadata no longer requires domain ownership or changedPaths.

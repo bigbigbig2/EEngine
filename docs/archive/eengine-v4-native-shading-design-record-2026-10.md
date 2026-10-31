@@ -1,73 +1,73 @@
 ---
 id: eengine-v4-native-shading-design-record-2026-10
 state: history
-supersededBy: ../next-design/eengine-v4-native-shading-2026-10.md
+supersededBy: ../architecture/native-shading.md
 verifies:
   files:
     - project/workstreams/active/eengine-next-clean-rebuild.yaml
-    - OEngine/src/render/pipeline/RendererCore.ts
-    - OEngine/src/render/program/FrameProgram.ts
-    - OEngine/src/render/program/FrameProgramBindings.ts
-    - OEngine/src/render/program/FrameProgramLowering.ts
-    - OEngine/src/material/AppearanceGraphCompiler.ts
-    - OEngine/src/shaders/native_material.ts
-    - OEngine/src/gpu/AppearanceProgramRegistry.ts
-    - OEngine/src/gpu/GpuNativeMaterialScene.ts
-    - OEngine/src/gpu/GpuNativeMaterialPublication.ts
-    - OEngine/src/gpu/NativeMaterialBindings.ts
-    - OEngine/src/gpu/NativeMaterialProducts.ts
-    - OEngine/src/shaders/native_surface.ts
-    - OEngine/src/render/surface/SurfaceV4.ts
-    - OEngine/src/render/temporal/NativeTemporalSeed.ts
-    - OEngine/src/gpu/GpuRenderWorld.ts
-    - OEngine/src/gpu/GraphicsContext.ts
-    - OEngine/src/gpu/TextureResidency.ts
-    - OEngine/src/gpu/GpuVisibilityKeyAbi.ts
-    - OEngine/src/render/passes/PackedVisibilityPass.ts
-    - OEngine/src/render/FrameGeometryArena.ts
-    - OEngine/src/render/surface/NativeExecutionBins.ts
-    - OEngine/src/render/surface/NativeVisibilityPass.ts
-    - OEngine/src/render/surface/NativeRasterWorkPartitions.ts
-    - OEngine/src/render/vsm/VsmAtlasRasterPass.ts
-    - OEngine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
-    - OEngine/src/framegraph/FrameGraph.ts
-    - OEngine/src/framegraph/ShadeGPUCommandContext.ts
-    - OEngine/src/gpu/GeometryProductMultiRuntime.ts
-    - OEngine/src/gpu/VirtualGeometryResidency.ts
-    - OEngine/src/gpu/GeometryProductResidencyProfile.ts
-    - OEngine/src/gpu/GeometryProductGpuAbiV1.ts
-    - OEngine/src/gpu/GeometryPageStreamingRuntime.ts
-    - OEngine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts
-    - OEngine/src/render/HierarchicalWorkGenerator.ts
-    - OEngine/src/render/MeshletWorkCandidate.ts
-    - OEngine/src/shaders/frame_geometry_vertices.ts
-    - OEngine/src/shaders/surface_geometry_completion.ts
-    - OEngine/tools/oengine-asset-core/src/geometry/GeometryCooker.cpp
+    - engine/src/render/pipeline/RendererCore.ts
+    - engine/src/render/program/FrameProgram.ts
+    - engine/src/render/program/FrameProgramBindings.ts
+    - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/material/AppearanceGraphCompiler.ts
+    - engine/src/shaders/native_material.ts
+    - engine/src/gpu/AppearanceProgramRegistry.ts
+    - engine/src/gpu/GpuNativeMaterialScene.ts
+    - engine/src/gpu/GpuNativeMaterialPublication.ts
+    - engine/src/gpu/NativeMaterialBindings.ts
+    - engine/src/gpu/NativeMaterialProducts.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/render/surface/NativeSurface.ts
+    - engine/src/render/temporal/NativeTemporalSeed.ts
+    - engine/src/gpu/GpuRenderWorld.ts
+    - engine/src/gpu/GraphicsContext.ts
+    - engine/src/gpu/TextureResidency.ts
+    - engine/src/gpu/GpuVisibilityKeyAbi.ts
+    - engine/src/render/passes/PackedVisibilityPass.ts
+    - engine/src/render/FrameGeometryArena.ts
+    - engine/src/render/surface/NativeExecutionBins.ts
+    - engine/src/render/surface/NativeVisibilityPass.ts
+    - engine/src/render/surface/NativeRasterWorkPartitions.ts
+    - engine/src/render/vsm/VsmAtlasRasterPass.ts
+    - engine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
+    - engine/src/framegraph/FrameGraph.ts
+    - engine/src/framegraph/GPUCommandContext.ts
+    - engine/src/gpu/GeometryProductMultiRuntime.ts
+    - engine/src/gpu/VirtualGeometryResidency.ts
+    - engine/src/gpu/GeometryProductResidencyProfile.ts
+    - engine/src/gpu/GeometryProductGpuAbiV1.ts
+    - engine/src/gpu/GeometryPageStreamingRuntime.ts
+    - engine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts
+    - engine/src/render/HierarchicalWorkGenerator.ts
+    - engine/src/render/MeshletWorkCandidate.ts
+    - engine/src/shaders/frame_geometry_vertices.ts
+    - engine/src/shaders/surface_geometry_completion.ts
+    - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
 ---
 
 # EEngine V4：Native Shading 架构母稿（原设计记录）
 
-> 历史快照：本文保留原 M1/M2 设计输入与迁移推演，不再定义当前路线、任务或全局规则。现行不变量见[精简母稿](../next-design/eengine-v4-native-shading-2026-10.md)，当前模块从 [workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml) 导航。下文“当前”“必须”“下一阶段”均属于原记录时点。
+> 历史快照：本文保留原 M1/M2 设计输入与迁移推演，不再定义当前路线、任务或全局规则。现行不变量见[精简母稿](../architecture/native-shading.md)，当前模块从 [workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml) 导航。下文“当前”“必须”“下一阶段”均属于原记录时点。
 
-2026-10-14方向调整：用户选择先完善功能效果，再集中优化完整组合；当前粗路线见[功能扩展路线](../next-design/eengine-feature-expansion-roadmap-2026-10.md)，模块入口由workstream导航。本文保留全局不变量和历史设计输入，旧性能阶段的停止点不作为新增AO/VT等功能的统一前置。新效果允许必要有界ADD；为节省工作的优化候选仍须证明break-even。
+2026-10-14方向调整：用户选择先完善功能效果，再集中优化完整组合；当前粗路线见[功能扩展路线](../design/eengine-feature-expansion-roadmap-2026-10.md)，模块入口由workstream导航。本文保留全局不变量和历史设计输入，旧性能阶段的停止点不作为新增AO/VT等功能的统一前置。新效果允许必要有界ADD；为节省工作的优化候选仍须证明break-even。
 
-本文件是 **V4 全局架构不变量 authority**，保留 M1/M2 设计；[原执行计划](../next-execution/eengine-v4-native-shading-execution-2026-10.md)保留其实施结果与通用验证纪律。M3 已转入独立 [Lighting Design](../next-design/eengine-v4-lighting-2026-10.md) / [Lighting Execution](../next-execution/eengine-v4-lighting-execution-2026-10.md)，当前模块唯一 authority 由 [workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml)导航，不复制完整任务。源码定义当前实现事实，`docs/domains/`在真实代码切换后更新。本文 §2 是 M1 切换前快照，§11 是 M2 设计；文档采纳不证明实现、GPU 验证或来源 adoption。
+本文件是 **V4 全局架构不变量 authority**，保留 M1/M2 设计；[原执行计划](../implementation/eengine-v4-native-shading-execution-2026-10.md)保留其实施结果与通用验证纪律。M3 已转入独立 [Lighting Design](../design/eengine-v4-lighting-2026-10.md) / [Lighting Execution](../implementation/eengine-v4-lighting-execution-2026-10.md)，当前模块唯一 authority 由 [workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml)导航，不复制完整任务。源码定义当前实现事实，`docs/domains/`在真实代码切换后更新。本文 §2 是 M1 切换前快照，§11 是 M2 设计；文档采纳不证明实现、GPU 验证或来源 adoption。
 
-Texture Compression 使用独立 [Texture Design](../next-design/eengine-v4-texture-compression-2026-10.md) / [Texture Execution](../next-execution/eengine-v4-texture-compression-execution-2026-10.md)，本母稿不复制其产品/施工细节。
+Texture Compression 使用独立 [Texture Design](../design/eengine-v4-texture-compression-2026-10.md) / [Texture Execution](../implementation/eengine-v4-texture-compression-execution-2026-10.md)，本母稿不复制其产品/施工细节。
 
 2026-10-07 执行 `git fetch origin` 后，HEAD、master、origin/master 均为 `b69a0a60b13930212fdc98f988443186fad024e4`；开始时仅两份 V4 提案未跟踪。下文源码定位以该快照为审查起点，实施必须重新检查 HEAD/工作区与直接消费者。
 
 ## 1. Authority 与设计输入
 
-主方案来自[Native Shading 独立提案](<../next-design/EEngine V4：Native Shading 独立架构提案.md>)。从[辅助研究提案](<../next-design/EEngine V4：以 Native Material Shading 为核心的独立渲染架构设计.md>)吸收 AAA composition、VRAM/带宽、风险、one-route→multi-route、calibration、来源映射及可证伪方法；其路线、预算与实施顺序不自动采纳。两份提案保留为 history 研究输入，不能形成第二份 current authority。
+主方案来自[Native Shading 独立提案](<../design/EEngine V4：Native Shading 独立架构提案.md>)。从[辅助研究提案](<../design/EEngine V4：以 Native Material Shading 为核心的独立渲染架构设计.md>)吸收 AAA composition、VRAM/带宽、风险、one-route→multi-route、calibration、来源映射及可证伪方法；其路线、预算与实施顺序不自动采纳。两份提案保留为 history 研究输入，不能形成第二份 current authority。
 
-[R3/R4 设计](../next-design/eengine-extreme-performance-rebuild-2026-10.md)、[R3/R4 执行记录](../next-execution/eengine-extreme-performance-rebuild-execution-2026-10.md)及 ADR-0021 退出 current；旧实验、C cache 负收益、B1/B2 数值问题原文保留。历史文本中的“必须修旧 cache”“General VM”“六 signal”“A0→F”不再约束 V4。发生冲突时，以本母稿、最新源码事实、协商到的 WebGPU 能力和可检验成本模型共同裁决；实现事实不因目标改变而重写。
+[R3/R4 设计](../design/eengine-extreme-performance-rebuild-2026-10.md)、[R3/R4 执行记录](../implementation/eengine-extreme-performance-rebuild-execution-2026-10.md)及 ADR-0021 退出 current；旧实验、C cache 负收益、B1/B2 数值问题原文保留。历史文本中的“必须修旧 cache”“General VM”“六 signal”“A0→F”不再约束 V4。发生冲突时，以本母稿、最新源码事实、协商到的 WebGPU 能力和可检验成本模型共同裁决；实现事实不因目标改变而重写。
 
 长期目标仍是 Extreme Performance、GPU Driven、WebGPU Native、AAA 画质、复杂场景 streaming 和可持续扩展；GTX 1650 Ti 4GB/1080p 是首要约束之一。VG、VT、VSM、clustered lighting、ReSTIR、GI/SSGI、SSR/SSSR、Atmosphere、Temporal、Dynamic Resolution、FSR/未来 AI Upscaling、Transparency/Media 保留为能力方向。M3 Lighting 的完整模块设计已独立成文，不继续向本文追加；更后续模块仍只定义连接合同，须根据真实源码另行设计。
 
 ## 2. M1 切换前源码审查与切断边界（历史快照）
 
-下表只描述 M1 切换前接线，表中“当前”指该审查时点；已退休路径不再是现行生产 owner。路径均相对于 `OEngine/src/`。实际调用和依赖须用符号检索，历史行号不能替代源码；切换后事实见执行计划 §3.3.1/§3.4.1 与本文 §11。
+下表只描述 M1 切换前接线，表中“当前”指该审查时点；已退休路径不再是现行生产 owner。路径均相对于 `engine/src/`。实际调用和依赖须用符号检索，历史行号不能替代源码；切换后事实见执行计划 §3.3.1/§3.4.1 与本文 §11。
 
 2026-10-07 再次 `git fetch origin` 后，HEAD 与 origin/master 均为 `0386bea5fc59a98cefd3f54d2be589ab9b2ed0eb`，工作区干净。本次按实际调用重新核查实施边界，只调整文档执行模型，没有 native probe 或生产代码改动。此前 `b69a0a60` 是首次 authority 切换的审查快照，不作为永久最新源码。
 
@@ -87,7 +87,7 @@ Texture Compression 使用独立 [Texture Design](../next-design/eengine-v4-text
 | `render/passes/LightClusterPass.ts`；`shaders/surface_work_lighting.ts`及 BRDF/provider helpers | cluster lookup/data/active list、溢出处理；VSM table/atlas/constants、IBL/sun/AO 被旧 Lighting 消费 | KEEP providers/数学；REWRITE native consumer；DELETE packet/history/rate orchestration |
 | `render/temporal/TemporalFactsPass.ts`；`shaders/temporal_facts.ts` | motion `rg16float`、mask `rgba8unorm`、双份 `rgba32uint` identity；Surface 与 FSR/debug 消费 motion/mask，下一帧 facts 读 identity | KEEP 有效语义；REWRITE publication 接口与需求；history 留 Temporal owner，审查是否值得保存，不能无依据删掉身份拒绝 |
 | `render/passes/fsr3/Fsr3UpscalerRuntime.ts`及 PrepareInputs/Reactivity/Accumulate | color/depth/motion/reactive/validity/两帧 exposure→FSR history/output→Radiometry/Bloom/Present | KEEP 已有算法 owner/曝光语义；REWRITE Surface inputs |
-| `framegraph/FrameGraph.ts`；`ShadeGPUCommandContext.ts` | compiled dependency/resource events、late bindings、事务编码、submit/completion fence；所有 pass | KEEP 宏依赖/生命周期/兼容资源复用；不接管 shader 内部调度 |
+| `framegraph/FrameGraph.ts`；`GPUCommandContext.ts` | compiled dependency/resource events、late bindings、事务编码、submit/completion fence；所有 pass | KEEP 宏依赖/生命周期/兼容资源复用；不接管 shader 内部调度 |
 
 当前 `GpuAppearancePublication` 同时耦合 coverage、材质数值更新、旧 field/cache identity 和 Tape；不能整类当 KEEP。Geometry 的复用对象是源产品和正确数学，不能继续要求所有 Appearance/Lighting 读取一个跨 pass GeometryRecord。V4 fused 内部可以直接把重建值留寄存器。
 
@@ -99,7 +99,7 @@ Texture Compression 使用独立 [Texture Design](../next-design/eengine-v4-text
 
 V1 的 O(P) 不是算法错误，昂贵 Geometry/Material 无条件 pixel-rate 才限制上限；V2 只 sparsify Lighting，前段与中间带宽仍在。旧 V3 把 proof/tree/cache 的管理当便宜，失败同时属于成本模型、抽象和 GPU 映射。R3/R4 的编译期分析、局部 Geometry 与事务发布有价值；General interpreter 的执行表示税、global closure cache 的精确 key/随机访问/atomic/publish 税和六 signal/history 产品不能因已写完就保留。
 
-旧记录的 direct 27.540/27.382ms、warm cache 59.475ms，以及 cache scopes 分类漏计 44.827ms，仍只属于对应历史夹具/指纹。cache hit、预算有界、旧 oracle `passed` 均不证明净收益；本次没有新 GPU 测量。出处和原始限制保留在 [R4 执行 §2](../next-execution/eengine-extreme-performance-rebuild-execution-2026-10.md#2-当前事实与开放责任)。
+旧记录的 direct 27.540/27.382ms、warm cache 59.475ms，以及 cache scopes 分类漏计 44.827ms，仍只属于对应历史夹具/指纹。cache hit、预算有界、旧 oracle `passed` 均不证明净收益；本次没有新 GPU 测量。出处和原始限制保留在 [R4 执行 §2](../implementation/eengine-extreme-performance-rebuild-execution-2026-10.md#2-当前事实与开放责任)。
 
 | 候选 | 物理工作/成本 | 灵活性与 WebGPU/AAA 影响 | 裁决 |
 |---|---|---|---|
@@ -131,7 +131,7 @@ Lighting providers 保留 cluster/overflow、VSM query、BRDF、IBL/DFG、sun/at
 
 ### 4.1 完整构建与唯一原子切换
 
-SurfaceV4 采用 **complete construction → atomic cutover + immediate destructive purge → acceptance**，分阶段开发，不分阶段迁移 production。V4-S0 是小型 native viability 实验；V4-S1 在非生产环境完成全部 subsystem、multi-route、publication、Aux 和生命周期闭包；V4-S2 一次切换全部 production ownership 并在同一单元立即删除旧 Surface；V4-S3 在纯 V4 生产链上验收。详细阶段与状态只见执行计划。
+NativeSurface 采用 **complete construction → atomic cutover + immediate destructive purge → acceptance**，分阶段开发，不分阶段迁移 production。V4-S0 是小型 native viability 实验；V4-S1 在非生产环境完成全部 subsystem、multi-route、publication、Aux 和生命周期闭包；V4-S2 一次切换全部 production ownership 并在同一单元立即删除旧 Surface；V4-S3 在纯 V4 生产链上验收。详细阶段与状态只见执行计划。
 
 - 新 subsystem 可与旧 renderer 在源码共存，但不得作为第二条 production renderer；S1 中 RendererCore/FrameProgram 生产仍完整走旧 Surface。
 - 新 V4 中间产品不得供给旧 Surface 中间 owner；V4 hot path 不得依赖旧 heap/Tape/cache/coherence/signals/history/Reconstruct/work packet。
@@ -139,7 +139,7 @@ SurfaceV4 采用 **complete construction → atomic cutover + immediate destruct
 - 只有 production-equivalent 功能闭包完整、包含当前合法多 program/多 BindingSet/alpha/Temporal 场景后，才切换生产 owner；one-route 是 S1 内部 vertical slice。
 - cutover 与 retirement 属于一个架构单元；不留死 owner、旧 allocations/config/tests/contracts 或“稍后删除”，不增加兼容桥、fallback VM 或新旧 runtime flag。
 
-阶段内部允许暂时不编译、断图或仅隔离 harness；稳定边界只有 100% 旧生产或 100% SurfaceV4 生产，不为始终出图保留临时 ABI。Git history 是旧实现的保留方式。Surface 验收完成后停止，根据实际代码重新设计下一大模块。
+阶段内部允许暂时不编译、断图或仅隔离 harness；稳定边界只有 100% 旧生产或 100% NativeSurface 生产，不为始终出图保留临时 ABI。Git history 是旧实现的保留方式。Surface 验收完成后停止，根据实际代码重新设计下一大模块。
 
 ## 5. Material execution 与工作组织
 
@@ -234,15 +234,15 @@ fused shader 的bindings必须包括winner、geometry sources、instances/public
 
 复杂、高风险、性能敏感、容易踩硬件执行坑的模块，开工前优先搜索并研究成熟开源实现。重点包括 Material Graph→Native Shader、Visibility Buffer/Shading、Material/Program Binning、GPU-Driven Work Generation、Virtual Geometry/Texture/Shadow Map、VRS、复杂 Lighting、SSR/SSGI/GI、ReSTIR、Temporal Reconstruction/Upscaling、Atmosphere/Volumetric 及复杂 GPU Streaming/Residency。先判断是否有合适参考；有则阅读真实源码 hot path，理解数据流、GPU work、资源布局和平台假设，对照 EEngine/WebGPU 后决定移植、改写或放弃。没有合适参考，或平台差异要求时，再自主设计并简述依据；不把缺 donor 当作实施阻塞，也不通过拆小任务回避复杂算法的整体研究。
 
-重点吸收算法核心、物理执行方式、工作组织、数据布局、性能边界与失败经验；不机械复制 C++ 框架结构、D3D12/Vulkan 专用封装或不适合 WebGPU 的 bindless/ExecuteIndirect/wave 假设。复杂模块可在既有实施记录或来源账本留下很短的 Local / Reference / Adopt / Adapt / Original Source Map，格式见[执行计划 §1.5](../next-execution/eengine-v4-native-shading-execution-2026-10.md#source-reference-policy)；不新增 authority、状态文档或重型文档流程。实际引用或移植的来源才记录固定 revision、license、具体文件/函数与本地映射。
+重点吸收算法核心、物理执行方式、工作组织、数据布局、性能边界与失败经验；不机械复制 C++ 框架结构、D3D12/Vulkan 专用封装或不适合 WebGPU 的 bindless/ExecuteIndirect/wave 假设。复杂模块可在既有实施记录或来源账本留下很短的 Local / Reference / Adopt / Adapt / Original Source Map，格式见[执行计划 §1.5](../implementation/eengine-v4-native-shading-execution-2026-10.md#source-reference-policy)；不新增 authority、状态文档或重型文档流程。实际引用或移植的来源才记录固定 revision、license、具体文件/函数与本地映射。
 
 开源参考不自动证明在 EEngine/WebGPU 上性能更好，也不证明本地 adoption 完成；最终 hot path 仍须本项目自己的 Cost Card 和真实 GPU 验证。简单问题直接解决，复杂问题优先借鉴成熟实现，确无合适参考或平台差异要求时自主设计。
 
-固定来源、license、具体函数及拟本地阶段见[来源账本 V4条目](../porting/next-renderer.md#v4-planning-source-map)。Wicked的analyze/resolve/shade/host支持分类与native消费的物理参考；Forge支持bary/derivative/SampleGrad数学；现有Filament/MaterialX/scan来源支持owner/编译/扫描边界。不把其bindless/wave/nativeAPI照搬为WebGPU，也不把几个参考文件叫完整算法采用。
+固定来源、license、具体函数及拟本地阶段见[来源账本 V4条目](../porting/renderer.md#v4-planning-source-map)。Wicked的analyze/resolve/shade/host支持分类与native消费的物理参考；Forge支持bary/derivative/SampleGrad数学；现有Filament/MaterialX/scan来源支持owner/编译/扫描边界。不把其bindless/wave/nativeAPI照搬为WebGPU，也不把几个参考文件叫完整算法采用。
 
 最容易再次失败：native program×BindingSet膨胀、编译/发布卡顿、fused live ranges导致spill、compact indices破坏texture/cluster locality、高coverage随机Geometry访问、误改C/X/Y/LOD/normal、bindings超limits、Aux膨胀、history中央化、计时scope漏算和微基准过拟合。分别在 S0–S3 用native数据、程序/route矩阵、独立oracle、真实consumer、完整物理账和failure分类核对。
 
-母稿不保存阶段状态。改变选择必须写明被证伪假设、真实work/quality/limits与Cost Card；不能为了pass少、dispatch固定、cache hit高或旧测试形状恢复R3。当前实施单元及边界只读[执行计划](../next-execution/eengine-v4-native-shading-execution-2026-10.md)和workstream。
+母稿不保存阶段状态。改变选择必须写明被证伪假设、真实work/quality/limits与Cost Card；不能为了pass少、dispatch固定、cache hit高或旧测试形状恢复R3。当前实施单元及边界只读[执行计划](../implementation/eengine-v4-native-shading-execution-2026-10.md)和workstream。
 
 ## 11. M2 — Geometry / Virtual Geometry Alignment & Scale Optimization
 
@@ -250,9 +250,9 @@ fused shader 的bindings必须包括winner、geometry sources、instances/public
 
 本节源码数字/KEEP矩阵是下述规划revision的审查快照，不覆盖随后实施事实；各单元结果只读执行计划§8，当前产品/layout只读domain和spec。尤其规划时144B frame attributes、64B/triangle continuity与固定128MiB Arena数字不应被后续Agent当成必须保留的ABI。
 
-2026-10-08 重新 fetch 后，HEAD 与 origin/master 均为 `a66667e04222481ca130c4c6d878118bf649bb9f`，审查开始时工作区干净。M1 已到执行计划的 S3 关闭边界；`RendererCore._surface` 与 `FrameProgramOwners.surface` 只接 SurfaceV4，旧 SurfaceWorkRuntime/Tape/cache/six-signal 不再是生产输入。M2 不重做 Surface，不从零重写 VG，也不把历史 Nyx/Phase H 工作当作未实现。
+2026-10-08 重新 fetch 后，HEAD 与 origin/master 均为 `a66667e04222481ca130c4c6d878118bf649bb9f`，审查开始时工作区干净。M1 已到执行计划的 S3 关闭边界；`RendererCore._surface` 与 `FrameProgramOwners.surface` 只接 NativeSurface，旧 SurfaceWorkRuntime/Tape/cache/six-signal 不再是生产输入。M2 不重做 Surface，不从零重写 VG，也不把历史 Nyx/Phase H 工作当作未实现。
 
-本节保留该 SHA 的规划时源码审查与目标选择，不作为后续实施快照；实际实现及验证只读[执行计划 §8](../next-execution/eengine-v4-native-shading-execution-2026-10.md#m2-execution)。引用 M1 原始记录时保留工作负载、范围及限制。M2 优先解决容量正确性、4GB 下的固定预留和多 Product 生命周期，再优化已证明有重复的产品及每帧工作；LightCluster 在部分 M1 probe 的 30ms+ 是外部瓶颈，不纳入 Geometry 优化。
+本节保留该 SHA 的规划时源码审查与目标选择，不作为后续实施快照；实际实现及验证只读[执行计划 §8](../implementation/eengine-v4-native-shading-execution-2026-10.md#m2-execution)。引用 M1 原始记录时保留工作负载、范围及限制。M2 优先解决容量正确性、4GB 下的固定预留和多 Product 生命周期，再优化已证明有重复的产品及每帧工作；LightCluster 在部分 M1 probe 的 30ms+ 是外部瓶颈，不纳入 Geometry 优化。
 
 范围包括 asset→Product→Scene→Residency→Hierarchy→MeshletWork→Visibility→native winner 的全部接线，以及 Geometry 向 VSM、Temporal、HZB 和延迟 streaming 的真实接口。VSM 分页/PCF、Lighting、VT、GI/ReSTIR、压缩体系重建及全 renderer 性能 claim 不在本模块。
 
@@ -271,7 +271,7 @@ flowchart TD
     H --> I[Frame instance selection + geometry arena preparation]
     I --> J[Native Visibility: winner r32uint + Depth]
     E --> J
-    J --> K[SurfaceV4: winner reconstruction in private values → HDR / demanded Aux]
+    J --> K[NativeSurface: winner reconstruction in private values → HDR / demanded Aux]
     I --> K
     E --> K
     J --> L[NativeTemporalFacts: scene transform / material versions / winner]
@@ -287,11 +287,11 @@ flowchart TD
 
 虚线 recheck 不是当前 capture 默认开启的路径。Product 的 previous-HZB early cull 当前关闭；普通 Geometry 的 previous-HZB 分支仍存在。VSM 目前从主视图 MeshletWork 取得 caster，不能把图中这一箭头解释为完整 light-view coverage。shadow demand readback API 存在，但本次符号搜索未找到生产调用。
 
-路径以下相对 `OEngine/src/`；同名或版本后缀不决定职责。
+路径以下相对 `engine/src/`；同名或版本后缀不决定职责。
 
 | 层 / owner 与源码入口 | 实际产品、writer、reader 与寿命 |
 |---|---|
-| CPU asset：`assets/geometry-product/GeometryProductV1.ts`、`VirtualGeometrySceneSourceV1.ts`；`assets/web-cook/`、OEGPACK providers；native `tools/oengine-asset-core/src/geometry/GeometryCooker.cpp` | descriptor、256KiB pages、roots/refinement、格式与 source/revision。bounded canonical windows、shards、spill、activation-first 已有；Loader 提供 CPU source，不拥有长期 GPU residency |
+| CPU asset：`assets/geometry-product/GeometryProductV1.ts`、`VirtualGeometrySceneSourceV1.ts`；`assets/web-cook/`、OEGPACK providers；native `tools/asset-core/src/geometry/GeometryCooker.cpp` | descriptor、256KiB pages、roots/refinement、格式与 source/revision。bounded canonical windows、shards、spill、activation-first 已有；Loader 提供 CPU source，不拥有长期 GPU residency |
 | Persistent Scene：`gpu/GpuScene.ts`、`GpuRenderWorld.ts`、`GpuAssetStore.ts` | instance/material/native publication；Product slot/generation 随实例进入 GPU。普通 asset store 另有 decoded/sparse copies，主要服务 legacy/tool/oracle 路径，仍有实际 reader，不能按名称整类删除 |
 | Persistent Product：`GeometryProductAdmission.ts`、`GeometryProductMultiRuntime.ts`、`VirtualGeometryResidency.ts`、`GeometryProductSlotPool.ts` | Admission 原子激活；Residency 写 raw pages、resident attributes、page locations；MultiRuntime 重定位 scene metadata。四物理 bank 按 GPUDevice 共享，并非每 Product 各四份；各 Product local metadata 与 scene heap 仍重复 |
 | Streaming：`GeometryPageDemandAbiV1.ts`、`GeometryDemandReadbackRing.ts`、`GeometryPageScheduler.ts`、`GeometryPageStreamingRuntime.ts` | GPU 请求→已提交帧 fence 后延迟 readback→CPU pending/IO/verified upload→Residency；不得成为本帧 work 控制。Page eviction 策略/API 已有，生产 pressure→evict→retry 上传的闭包尚未接齐 |
@@ -409,6 +409,6 @@ VisibilityKey 24bit最多16,777,216 work slots，24B队列在这个上限约384M
 
 ### 11.9 成熟参考与实施边界
 
-本次选择与当前问题最贴近、已可核对真实源码的 Nyx 与已vendored meshoptimizer；不是机械阅读所有引擎名单。Nyx固定`bc7e5b1e51f6b3b8af4771db81ffaa714fcbe64b`的DAG cull/refine、root pins、stream反馈与地址发布；meshoptimizer固定`9e1f07b159d3cb777f1c67ed31fc11fd117986f4`的clusterize/partition/simplify/codec。具体文件/函数、许可、hash核对、Adopt/Adapt/Reject/Original见[本轮轻量Source Map](../porting/next-renderer.md#m2-geometry-source-map)。它们是参考与已存在基础，不提升新adoption。
+本次选择与当前问题最贴近、已可核对真实源码的 Nyx 与已vendored meshoptimizer；不是机械阅读所有引擎名单。Nyx固定`bc7e5b1e51f6b3b8af4771db81ffaa714fcbe64b`的DAG cull/refine、root pins、stream反馈与地址发布；meshoptimizer固定`9e1f07b159d3cb777f1c67ed31fc11fd117986f4`的clusterize/partition/simplify/codec。具体文件/函数、许可、hash核对、Adopt/Adapt/Reject/Original见[本轮轻量Source Map](../porting/renderer.md#m2-geometry-source-map)。它们是参考与已存在基础，不提升新adoption。
 
-M2仅细分五个完整单元，详细producer/product/consumer、测试迁移与退出在[执行计划 §8](../next-execution/eengine-v4-native-shading-execution-2026-10.md#m2-execution)。正确模块局部对齐；确需重写的pool/metadata/共享layout先完整construction再原子切换全部direct consumers并立即删旧职责，不强迫整Geometry采用M1式全重写。一个单元集中验收后停在下一个边界；M2完成STOP，按真实Lighting/VT等缺口重新评审下一模块。
+M2仅细分五个完整单元，详细producer/product/consumer、测试迁移与退出在[执行计划 §8](../implementation/eengine-v4-native-shading-execution-2026-10.md#m2-execution)。正确模块局部对齐；确需重写的pool/metadata/共享layout先完整construction再原子切换全部direct consumers并立即删旧职责，不强迫整Geometry采用M1式全重写。一个单元集中验收后停在下一个边界；M2完成STOP，按真实Lighting/VT等缺口重新评审下一模块。

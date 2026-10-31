@@ -8,20 +8,20 @@ state: history
 
 ## 结果
 
-单个 primitive 超过 source/canonical budget 时，`NyxWebRuntimeCooker` 不再直接失败或扩大窗口，而是执行：
+单个 primitive 超过 source/canonical budget 时，`WebGeometryRuntimeCooker` 不再直接失败或扩大窗口，而是执行：
 
 ```text
 bounded index/position scan
 → triangle centroid Morton prefix histogram
 → stable bounded triangle-owned shard plan
 → one shard canonical domain at a time
-→ incremental Nyx WASM builder append
+→ incremental Web geometry WASM builder append
 → one Product with multiple shard assets
 ```
 
 默认 shard 目标遵循原设计 256K–2M triangles，并进一步受最坏情况 canonical byte budget 限制。100M metadata oracle 以 1M 上限得到 100 shards，triangle 总数精确为 100,000,000，最大 shard 为 1,000,000；验证按 triangle/node/primitive/shard 报告，而不是只看文件 MB。
 
-端到端 admission 也已收口：`WebRuntimeCooker.estimateLiveSourceBytes()` 把 Coordinator 的 bootstrap/refinement 估算改为 live source-window 上限。Nyx producer 因此不会因一个 giant primitive 的完整 accessor range 超过 `maxWasmBytes` 而在空间 planner 前被拒绝；没有 bounded-window 能力的普通 producer 仍按完整 range fail closed。`maxSourceBytes` 继续只由 session/global ledger 作为 live-window capacity 记账，catalog total `sourceBytes` 不再被重复当作 allocation。
+端到端 admission 也已收口：`WebRuntimeCooker.estimateLiveSourceBytes()` 把 Coordinator 的 bootstrap/refinement 估算改为 live source-window 上限。Web geometry producer (derived from Nyx) 因此不会因一个 giant primitive 的完整 accessor range 超过 `maxWasmBytes` 而在空间 planner 前被拒绝；没有 bounded-window 能力的普通 producer 仍按完整 range fail closed。`maxSourceBytes` 继续只由 session/global ledger 作为 live-window capacity 记账，catalog total `sourceBytes` 不再被重复当作 allocation。
 
 ## 原设计对照
 

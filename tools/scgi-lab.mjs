@@ -10,10 +10,10 @@ const server = await startStaticServer({
   harnessRoot: resolve(root, "tools/gpu-oracle"),
   allowPrefixes: [
     ...defaultAllowPrefixes,
-    "OEngine/src/render/assets/",
-    "OEngine/src/assets/web-cook/wasm/vendor/"
+    "engine/src/render/assets/",
+    "engine/src/assets/web-cook/wasm/vendor/"
   ],
-  vendorRoots: [resolve(root, "OEngine/node_modules"), resolve(root, "node_modules")]
+  vendorRoots: [resolve(root, "engine/node_modules"), resolve(root, "node_modules")]
 });
 const { chromium } = createRequire(resolve(root, "validation/package.json"))("playwright-core");
 const capture = process.argv.includes("--capture");
@@ -57,7 +57,7 @@ if (capture) {
         // Keep the normal public display pipeline; freeze producers at their
         // last submitted products for this diagnostic-only screenshot sequence.
         lab.renderer.setSurfaceCacheGiSettings({ debug: mode, gatherFreeze: true });
-        const owner = lab.renderer._scgi;
+        const owner = lab.renderer.worldStates.get(lab.scene).scgi;
         const encode = owner.encode.bind(owner);
         owner.encode = (next, ...rest) => {
           encode(next, ...rest);

@@ -17,7 +17,7 @@ const result = {
   sourceRevision: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true }).trim(),
   workingDiffSha256: createHash("sha256")
     .update(
-      execFileSync("git", ["diff", "--", "OEngine/src", "examples/modules/scgi-cornell-box"], {
+      execFileSync("git", ["diff", "--", "engine/src", "examples/modules/scgi-cornell-box"], {
         windowsHide: true
       })
     )
@@ -59,9 +59,9 @@ try {
     if (m.type() === "error") result.errors.push(m.text());
   });
   const instrument = `
-import { ScgiRuntime as DiagRuntime } from "/@fs/${root}/OEngine/src/render/gi/ScgiRuntime.ts";
-import { unpackScgiIrradiance as diagUnpack } from "/@fs/${root}/OEngine/src/render/gi/ScgiAbi.ts";
-import { SurfaceV4 as DiagSurface } from "/@fs/${root}/OEngine/src/render/surface/SurfaceV4.ts";
+import { ScgiRuntime as DiagRuntime } from "/@fs/${root}/engine/src/render/gi/ScgiRuntime.ts";
+import { unpackScgiIrradiance as diagUnpack } from "/@fs/${root}/engine/src/render/gi/ScgiAbi.ts";
+import { SurfaceV4 as DiagSurface } from "/@fs/${root}/engine/src/render/surface/SurfaceV4.ts";
 let diagHdr;
 const originalSurface = DiagSurface.prototype.encode;
 DiagSurface.prototype.encode = function (e) {
@@ -298,9 +298,9 @@ window.__quality = {
   async tickPose(x, y, z, images) {
     let answer;
     await enqueue(async () => {
-      camera.transform.position.set(x, y, z);
+      camera.position.set(x, y, z);
       orbit.target.set(0, 7, 0);
-      camera.transform.lookAt({ x: 0, y: 7, z: 0 });
+      camera.lookAt({ x: 0, y: 7, z: 0 });
       camera.update();
       orbit.update(0);
       cameraDirty = false;

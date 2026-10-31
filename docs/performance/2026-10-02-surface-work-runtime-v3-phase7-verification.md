@@ -8,10 +8,10 @@ state: history
 
 已通过：
 
-- `OEngine`: `npm run typecheck`
-- `OEngine`: `npm run build`
-- `OEngine`: `npm run build:test`
-- `OEngine`: `npm run audit:shaders`
+- `EEngine`: `npm run typecheck`
+- `EEngine`: `npm run build`
+- `EEngine`: `npm run build:test`
+- `EEngine`: `npm run audit:shaders`
 - `git diff --check`
 
 未通过或未完成：

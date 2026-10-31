@@ -3,15 +3,14 @@ import {
   Mesh,
   PointLight,
   Scene,
-  StandardShadeMaterial
-} from "../../../OEngine/src/index.ts";
-import type { PhysicalLightingDiagnostic } from "../../../OEngine/src/index.ts";
+  StandardMaterial
+} from "../../../engine/src/index.ts";
+import type { PhysicalLightingDiagnostic } from "../../../engine/src/index.ts";
 import { calendarSunDirection } from "./sun-calendar.ts";
-import { Attribute } from "../../../OEngine/src/geometry/Attribute.ts";
-import { MeshletGeometryBase } from "../../../OEngine/src/geometry/BoxGeometry.ts";
-import { Geometry } from "../../../OEngine/src/geometry/Geometry.ts";
-import { MeshletAttrName } from "../../../OEngine/src/geometry/meshletPackedAttrs.ts";
-import { niFromGeometry } from "../../../OEngine/src/geometry/niMeshlets.ts";
+import { Attribute } from "../../../engine/src/geometry/Attribute.ts";
+import { GeometryBuilder } from "../../../engine/src/geometry/GeometryBuilder.ts";
+import { Geometry } from "../../../engine/src/geometry/Geometry.ts";
+import { GeometryAttribute } from "../../../engine/src/geometry/GeometryAttribute.ts";
 
 type Triple = readonly [number, number, number];
 
@@ -113,8 +112,8 @@ export const EXPERIMENTS: Record<
   }
 };
 
-function material(name: string, color: Triple, metallic = 0, roughness = 0.85): StandardShadeMaterial {
-  const value = new StandardShadeMaterial();
+function material(name: string, color: Triple, metallic = 0, roughness = 0.85): StandardMaterial {
+  const value = new StandardMaterial();
   value.name = name;
   value.diffuse_color.set(...color, 1);
   value.metallic_factor = metallic;
@@ -123,7 +122,7 @@ function material(name: string, color: Triple, metallic = 0, roughness = 0.85): 
 }
 
 /** A small UV sphere, cooked through the same GeometryProduct path as boxes. */
-function sphere(radius: number): MeshletGeometryBase {
+function sphere(radius: number): Geometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const uv: number[] = [];
@@ -152,13 +151,15 @@ function sphere(radius: number): MeshletGeometryBase {
       }
     }
   }
-  const geometry = new Geometry();
+  const geometry = new GeometryBuilder();
   geometry.name = "Lab UV sphere";
   geometry.index = Attribute.from(new Uint32Array(indices), 1, "index");
-  geometry.addAttribute(Attribute.from(new Float32Array(positions), 3, MeshletAttrName.Position));
-  geometry.addAttribute(Attribute.from(new Float32Array(normals), 3, MeshletAttrName.Normal));
-  geometry.addAttribute(Attribute.from(new Float32Array(uv), 2, MeshletAttrName.Uv0));
-  return niFromGeometry(geometry, new MeshletGeometryBase());
+  geometry.addAttribute(Attribute.from(new Float32Array(positions), 3, GeometryAttribute.Position));
+  geometry.addAttribute(Attribute.from(new Float32Array(normals), 3, GeometryAttribute.Normal));
+  geometry.addAttribute(Attribute.from(new Float32Array(uv), 2, GeometryAttribute.Uv0));
+  geometry.ensureNormals();
+  geometry.computeTangents();
+  return new Geometry(geometry.toSourceGeometry({ sourceId: geometry.name || "procedural" }));
 }
 
 export function createLabScene() {

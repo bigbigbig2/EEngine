@@ -7,9 +7,9 @@ upstream:
   revision: pinned local source ledger
 license: Per-source licenses recorded in docs/porting/visibility.md.
 localOwners:
-  - OEngine/src/render/HierarchicalWorkGenerator.ts
-  - OEngine/src/render/MeshletBucketRaster.ts
-  - OEngine/src/shaders/meshlet_bucket_visibility.ts
+  - engine/src/render/HierarchicalWorkGenerator.ts
+  - engine/src/render/MeshletBucketRaster.ts
+  - engine/src/shaders/meshlet_bucket_visibility.ts
 sourceMap: docs/porting/visibility.md
 retainedInvariants:
   - GPU producer output is consumed directly by GPU indirect stages.

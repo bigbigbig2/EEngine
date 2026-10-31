@@ -1,10 +1,4 @@
-import {
-  cookSceneGeometryProductV1,
-  createDefaultWebGeometryCookerModule,
-  OrbitControls,
-  PerspectiveCamera,
-  Renderer
-} from "../../../OEngine/src/index.ts";
+import { OrbitControls, PerspectiveCamera, Renderer } from "../../../engine/src/index.ts";
 import { createBasicCubeScene } from "./scene.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 
@@ -26,7 +20,7 @@ const resetCamera = element<HTMLButtonElement>("reset-camera");
 const camera = new PerspectiveCamera();
 camera.near = 0.05;
 camera.far = 100;
-camera.fov_degrees = 42;
+camera.fovDegrees = 42;
 
 const orbit = new OrbitControls(camera, canvas);
 orbit.enableDamping = true;
@@ -34,8 +28,8 @@ orbit.dampingFactor = 0.08;
 orbit.minDistance = 4.5;
 orbit.maxDistance = 24;
 orbit.target.set(0, 0.8, 0);
-camera.transform.position.set(8.5, 6.2, 9.5);
-camera.transform.lookAt({ x: 0, y: 0.8, z: 0 });
+camera.position.set(8.5, 6.2, 9.5);
+camera.lookAt({ x: 0, y: 0.8, z: 0 });
 camera.update();
 orbit.reset();
 
@@ -72,8 +66,8 @@ function resize(): void {
 }
 
 function resetCameraView(): void {
-  camera.transform.position.set(8.5, 6.2, 9.5);
-  camera.transform.lookAt({ x: 0, y: 0.8, z: 0 });
+  camera.position.set(8.5, 6.2, 9.5);
+  camera.lookAt({ x: 0, y: 0.8, z: 0 });
   camera.update();
   orbit.target.set(0, 0.8, 0);
   orbit.reset();
@@ -92,7 +86,7 @@ function frame(time: number): void {
   const delta = Math.min(Math.max((time - lastTime) / 1000, 0), 0.1);
   lastTime = time;
   orbit.update(delta);
-  renderer.render(camera, scene, delta);
+  renderer.render(scene, camera, delta);
 
   const sampleDuration = time - lastFpsTime;
   if (sampleDuration >= 500) {
@@ -138,16 +132,7 @@ async function start(): Promise<void> {
 
   resize();
   setPhase("烘焙 GeometryProduct");
-  const cooker = await createDefaultWebGeometryCookerModule();
-  const product = await cookSceneGeometryProductV1(scene, {
-    module: cooker,
-    producerId: "hello-cube",
-    producerVersion: "1",
-    maxDecodedProductBytes: 16 * 1024 * 1024
-  });
-
-  setPhase("发布 Virtual Geometry");
-  await renderer.uploadCookedSceneProduct(scene, product);
+  await renderer.prepare(scene);
   sceneState.textContent = `${metadata.instances} meshes · ${metadata.triangles} triangles`;
   setPhase("就绪 · 拖动旋转，滚轮缩放");
   running = true;

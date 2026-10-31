@@ -8,16 +8,16 @@ owners:
   - shading
 version: 1
 consumers:
-  - OEngine/src/render/pipeline/FrameProducts.ts
-  - OEngine/src/render/TemporalHistoryRegistry.ts
+  - engine/src/render/pipeline/FrameProducts.ts
+  - engine/src/render/TemporalHistoryRegistry.ts
 invariants:
   - product demand and representation depend on declared consumers and semantic domains
   - GPU work producers close through bounded GPU consumers
   - revision-local bindings cannot enter device-lifetime program caches
   - histories reject incompatible identity or representation before reuse
 validation:
-  - OEngine/tests/contract/shading-program-specialization.test.mjs
-  - OEngine/tests/contract/bounded-gpu-work-protocol.test.mjs
+  - engine/tests/contract/shading-program-specialization.test.mjs
+  - engine/tests/contract/bounded-gpu-work-protocol.test.mjs
 state: history
 verifies:
   - checks
@@ -40,13 +40,13 @@ verifies:
 
 ## GPU 工作闭环
 
-- MeshletWork 和 ShadingWork 先共用控制面协议，不共用元素布局、header 或物理队列。[BoundedGpuWorkProtocol](../../OEngine/src/gpu/BoundedGpuWorkProtocol.ts) 在实际队列分配前核对 producer、GPU consumer、元素 ABI、容量、字节需求、设备 limits、counter 语义、溢出处理和间接执行方式；生产路径分别用它计算 MeshletWork 与 ShadingBin heap 的分配字节。两者都有 attempted/written/overflow，MeshletWork 另有 consumed/invalid，层次遍历队列另有 peak/fallback，不能强行补成同一 header。当前两条生产路径溢出时都压制本帧间接输出，不把部分结果当完整画面。各自的 WGSL reservation、finalizer、元素 ABI 和 GPU consumer 保持原样；[GpuWorkGenerationAbi](../../OEngine/src/gpu/GpuWorkGenerationAbi.ts) 是上游层次队列，不等于最终 Product MeshletWork。
+- MeshletWork 和 ShadingWork 先共用控制面协议，不共用元素布局、header 或物理队列。[BoundedGpuWorkProtocol](../../engine/src/gpu/BoundedGpuWorkProtocol.ts) 在实际队列分配前核对 producer、GPU consumer、元素 ABI、容量、字节需求、设备 limits、counter 语义、溢出处理和间接执行方式；生产路径分别用它计算 MeshletWork 与 ShadingBin heap 的分配字节。两者都有 attempted/written/overflow，MeshletWork 另有 consumed/invalid，层次遍历队列另有 peak/fallback，不能强行补成同一 header。当前两条生产路径溢出时都压制本帧间接输出，不把部分结果当完整画面。各自的 WGSL reservation、finalizer、元素 ABI 和 GPU consumer 保持原样；[GpuWorkGenerationAbi](../../engine/src/gpu/GpuWorkGenerationAbi.ts) 是上游层次队列，不等于最终 Product MeshletWork。
 - `DirectSingleBin` 是合法的固定有界工作路径，不能为满足“所有工作必须先 compact”的形式要求而增添额外往返。新 Ray/Page 工作流只有在分类/压缩节省的 GPU 成本超过分类与间接开销，且空任务/溢出可解释时，才进入生产执行。
 - GPU producer 的本帧结果由 GPU consumer 闭环消费。CPU feedback 可以异步决定以后帧的驻留，不生成本帧最终可见列表。
 
 ## Temporal identity 与失效
 
-- [TemporalHistoryRegistry](../../OEngine/src/render/TemporalHistoryRegistry.ts) 拥有尺寸域、活动状态、提交/中止、ping-pong、曝光缩放及整帧拓扑失效；信号 owner 仍拥有方差、置信度、拒绝/滤波算法。不同语义/空间/表示的 history 不互换。
+- [TemporalHistoryRegistry](../../engine/src/render/TemporalHistoryRegistry.ts) 拥有尺寸域、活动状态、提交/中止、ping-pong、曝光缩放及整帧拓扑失效；信号 owner 仍拥有方差、置信度、拒绝/滤波算法。不同语义/空间/表示的 history 不互换。
 - 光照输入身份由灯光版本与 Probe 版本的有序组合组成，不能将两个版本相加，否则不同变化会碰撞。默认历史在光照身份变化时失效；纯几何 GTAO history 明确声明不依赖光照版本，因此仅光照变化时可继续读取。它仍须在相机、尺寸、场景、表示或自身 feature 变化时失效；GI、SSR、Color、曝光历史维持光照依赖。
 - 帧内 `VisibilityKey` 或 MeshletWork 队列索引不可直接跨帧复用。后续产品以稳定 scene/object generation、实际几何/材质版本及投影运动/遮挡判定建立对应关系；实例替换、页/代理变化、切换表示与 disocclusion 必须使受影响的历史失效或降低置信度。AO、GI、Reflection 可保留信号专属失效粒度，不要求所有历史在每次局部变化时整帧清空。
 - 当前主管线传入的 pre-exposure multiplier 是 1；`PreExposureContract` 已存在不代表真实动态曝光缩放闭环完成。接入动态乘子后，各 HDR-like 产品与旧历史必须使用同一代曝光约定或合法 rescale。

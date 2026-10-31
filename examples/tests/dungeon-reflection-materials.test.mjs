@@ -9,9 +9,15 @@ class Control {
   disabled = false;
   valid = true;
   listeners = new Map();
-  reportValidity() { return this.valid; }
-  addEventListener(name, callback) { this.listeners.set(name, callback); }
-  emit(name = "change") { this.listeners.get(name)?.(); }
+  reportValidity() {
+    return this.valid;
+  }
+  addEventListener(name, callback) {
+    this.listeners.set(name, callback);
+  }
+  emit(name = "change") {
+    this.listeners.get(name)?.();
+  }
 }
 
 function harness(run) {
@@ -35,9 +41,16 @@ function harness(run) {
 
 function material(name, roughness = 1, normalScale = 0.8, unlit = false) {
   return {
-    name, roughness_factor: roughness, normal_scale: normalScale, is_unlit: unlit,
-    metallic_factor: 0.4, texture_orm: {}, texture_normal: {}, texture_occlusion: {},
-    diffuse_color: {}, appearance_definition: {}
+    name,
+    roughness_factor: roughness,
+    normal_scale: normalScale,
+    is_unlit: unlit,
+    metallic_factor: 0.4,
+    texture_orm: {},
+    texture_normal: {},
+    texture_occlusion: {},
+    diffuse_color: {},
+    appearance_definition: {}
   };
 }
 
@@ -70,7 +83,14 @@ test("Dungeon demo overrides only intended numeric inputs and restores exact ori
     assert.equal(dungeon.roughness_factor, 0.25);
     assert.equal(dungeon.normal_scale, 0.8);
     assert.equal(ground.roughness_factor, 0.4);
-    for (const key of ["texture_orm", "texture_normal", "texture_occlusion", "metallic_factor", "diffuse_color", "appearance_definition"]) {
+    for (const key of [
+      "texture_orm",
+      "texture_normal",
+      "texture_occlusion",
+      "metallic_factor",
+      "diffuse_color",
+      "appearance_definition"
+    ]) {
       assert.equal(dungeon[key], originals[0][key], key);
     }
     get("reflection-material-mode").value = "original";
@@ -126,12 +146,24 @@ test("Reflection material controls reject invalid edits atomically and accept la
 });
 
 test("Cooked configuration runs after texture binding and before GPU material preparation", () => {
-  const source = readFileSync(new URL("../integrated/dungeon-warkarma-texture-compression/cooked-scene.ts", import.meta.url), "utf8");
+  const source = readFileSync(
+    new URL("../integrated/dungeon-warkarma-texture-compression/cooked-scene.ts", import.meta.url),
+    "utf8"
+  );
   const register = source.indexOf("onMaterials?.(materials, manifest.playground !== undefined)");
   assert.ok(register > source.indexOf("material[property] = texture"));
-  assert.ok(register < source.indexOf("renderer.prepareVirtualGeometryMaterials("));
-  const html = readFileSync(new URL("../integrated/dungeon-warkarma-texture-compression/index.html", import.meta.url), "utf8");
-  for (const id of ["reflection-material-mode", "reflection-dungeon-roughness", "reflection-normal-maps", "reflection-ground-mode", "reflection-ground-roughness"]) {
+  assert.ok(register < source.indexOf("renderer.prepare(scene)"));
+  const html = readFileSync(
+    new URL("../integrated/dungeon-warkarma-texture-compression/index.html", import.meta.url),
+    "utf8"
+  );
+  for (const id of [
+    "reflection-material-mode",
+    "reflection-dungeon-roughness",
+    "reflection-normal-maps",
+    "reflection-ground-mode",
+    "reflection-ground-roughness"
+  ]) {
     assert.match(html, new RegExp(`id="${id}"`));
   }
 });

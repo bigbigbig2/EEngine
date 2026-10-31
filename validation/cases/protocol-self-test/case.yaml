@@ -8,11 +8,7 @@ timeoutMs: 15000
 artifacts:
   - result
   - events
-changedPaths:
-  - validation/harness
-  - validation/src/runner
 harness: protocol
-domain: platform
 caseKind: orchestration
 kind: contract
 level: L3

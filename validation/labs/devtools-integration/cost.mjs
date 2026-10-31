@@ -27,7 +27,7 @@ const example = `examples/integrated/${scene === "bistro" ? "bistro" : "dungeon-
 const origin = option("origin", scene === "bistro" ? "http://127.0.0.1:5174" : "http://127.0.0.1:5176");
 await mkdir(out, { recursive: true });
 const fingerprint = {};
-const files = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "OEngine/src", example, "examples/shared/devtools-host.ts", "validation/labs/devtools-integration"], { cwd: root, encoding: "utf8" }).trim().split(/\r?\n/);
+const files = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "engine/src", example, "examples/shared/devtools-host.ts", "validation/labs/devtools-integration"], { cwd: root, encoding: "utf8" }).trim().split(/\r?\n/);
 for (const path of files) if (/\.(ts|wgsl|mjs|html|css|json)$/.test(path)) {
   fingerprint[path] = createHash("sha256").update(await readFile(resolve(root, path))).digest("hex");
 }

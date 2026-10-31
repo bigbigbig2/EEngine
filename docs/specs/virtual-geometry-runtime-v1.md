@@ -3,13 +3,13 @@ id: specs/virtual-geometry-runtime-v1
 state: current
 verifies:
   files:
-    - OEngine/src/gpu/GeometryProductGpuAbiV1.ts
-    - OEngine/src/gpu/VirtualGeometryResidency.ts
-    - OEngine/src/gpu/GeometryProductMultiRuntime.ts
-    - OEngine/src/gpu/GeometryPageStreamingRuntime.ts
-    - OEngine/src/render/pipeline/RendererCore.ts
-    - OEngine/src/render/ShadowGeometryWork.ts
-    - OEngine/src/render/MeshletWorkCandidate.ts
+    - engine/src/gpu/GeometryProductGpuAbiV1.ts
+    - engine/src/gpu/VirtualGeometryResidency.ts
+    - engine/src/gpu/GeometryProductMultiRuntime.ts
+    - engine/src/gpu/GeometryPageStreamingRuntime.ts
+    - engine/src/render/pipeline/RendererCore.ts
+    - engine/src/render/ShadowGeometryWork.ts
+    - engine/src/render/MeshletWorkCandidate.ts
 ---
 # Virtual Geometry Runtime V1
 
@@ -19,11 +19,11 @@ Owners: geometry admission/residency owner、`GpuAssetStore`、GPU hierarchy/wor
 
 ## Version/Compatibility
 
-本规范消费 [Geometry Product V1](./geometry-product-v1.md)，不直接依赖 GLB、WASM Worker、OEGPACK 文件或 cache。V1 只支持 `oengine-vg-v1-v3-decoded`，因此 decoded page 固定 256 KiB，并复用 OEGPACK V3-compatible hierarchy/Group/Meshlet consumer。
+本规范消费 [Geometry Product V1](./geometry-product-v1.md)，不直接依赖 GLB、WASM Worker、OEGPACK 文件或 cache。V1 只支持 `eengine-vg-v1-v3-decoded`，因此 decoded page 固定 256 KiB，并复用 OEGPACK V3-compatible hierarchy/Group/Meshlet consumer。
 
 本文件定义状态机、queue 和 publication 语义。GPU-visible layout 使用数值 ABI version 6，包括 Product table、asset reference、实际 bank byte capacity、16B对齐的紧凑页 byte offset 与有效 payload 长度；需 TypeScript mirror、WGSL oracle 和 version gate。Cooked Product V1 不变，VisibilityKey 和 native material/HDR 合同不变。运行时目录重建即可更新此 GPU ABI，不要求资产 recook，不保留旧 GPU decoder。
 
-## Nyx Runtime 移植边界
+## 上游算法移植边界
 
 Residency、GPU traversal 和 Visibility consumer 的算法来源是用户提供的本地 Nyx 只读快照，具体源文件与 producer hash 见 [Geometry Product V1 的 Nyx provenance](./geometry-product-v1.md#nyx-provenance-与移植合同)。Runtime 必须逐项移植：`GeometryStreaming.cpp`（`acb3aa4786eb6367e92b99e9e295c83e0aade516d59578f23ff38496f838a072`）和 `.h`（`4bee73ffc0c29ad7670bb7c5ac1567a281b3f33271adfc534d834dc88897c264`）的初始化、root pin、request mask、延迟 readback、page I/O、publish/revoke/evict；`DAGCull.slang`（`6534dd8794248d693acd07488653a625df3b4fac11117f96537a43857dcfee7e`）的 `ProcessNodeBatch`、`ProcessMeshletBatch`、`computeMain`；以及 `VBufferMesh.slang`（`9f374a2437d5ab939ae4d98289c150097bdab17305191ff97abf3fd1d13c621d`）的 `BuildVertexOutput`、`meshMain`、`pixelMain`。
 
@@ -250,4 +250,4 @@ Counter readback 必须有界且可以关闭；关闭诊断不能改变 correctn
 
 Web Runtime 的 catalog 可以携带 glTF image/texture/sampler 与材质槽元数据，但这些字段不是 Geometry Product binary section，也不改变 ProductID、GroupID 或 PageID。Scene mapper 必须在 revision admission 前完成当前 asset subset 的 image 读取、codec 解码、sampler/UV 绑定和材质构造；失败、取消或超出 source 上限时拒绝该 candidate，旧 active revision 保持不变。
 
-材质发布只能复用 `StandardShadeMaterial`、`TextureResidency` 和 `TextureBindingSet`。`MASK` 材质声明 base-color texture 时，最低可采样 mip 与 geometry activation 同属一次 command transaction；不得先发布无纹理 geometry 再补写 active Product。Mode A 的渐进语义只覆盖 source/decode/upload 顺序，不代表物理显存释放。
+材质发布只能复用 `StandardMaterial`、`TextureResidency` 和 `TextureBindingSet`。`MASK` 材质声明 base-color texture 时，最低可采样 mip 与 geometry activation 同属一次 command transaction；不得先发布无纹理 geometry 再补写 active Product。Mode A 的渐进语义只覆盖 source/decode/upload 顺序，不代表物理显存释放。

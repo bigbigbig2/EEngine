@@ -1,8 +1,8 @@
 ---
-id: next-design/eengine-next-overall-architecture-final-2026
+id: design/eengine-next-overall-architecture-final-2026
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # EEngine Next 整体渲染架构设计（Final Architecture Baseline / WebGPU 2026）
 
@@ -11,7 +11,7 @@ verifies:
 > 目标：极致性能、现代 3A 画质、WebGPU-first、GPU-driven、长期可演进  
 > 文档职责：只冻结未来不希望频繁推翻的**整体架构、核心事实层、模块边界、执行原则与性能约束**。VSM、SSSR、GI、VT、Surface Closure、Transparency、Volumetric 等模块内部的数据格式和算法细节，在对应模块进入开发阶段后继续设计。  
 > 重要说明：本设计不把当前已有文档当作既定约束。现有源码只作为工程事实与已有资产，用来判断哪些路径已经证明值得保留，哪些结构应尽早重构。
-> 当前权威方向（2026-10-02）：Surface 以用户指定的[第三版最终设计](./eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)为唯一目标，实施见[SurfaceWork V3 计划](../next-execution/surface-work-runtime-v3-rebuild-2026.md)。本页保留整体 owner 和其他模块边界；第三版原文优先于本页的 Surface 摘要。原文纳入不表示实现、adoption 或性能验收通过。
+> 当前权威方向（2026-10-02）：Surface 以用户指定的[第三版最终设计](./eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)为唯一目标，实施见[SurfaceWork V3 计划](../implementation/surface-work-runtime-v3-rebuild-2026.md)。本页保留整体 owner 和其他模块边界；第三版原文优先于本页的 Surface 摘要。原文纳入不表示实现、adoption 或性能验收通过。
 
 ---
 
@@ -202,7 +202,7 @@ Reflection 可以先 Screen Query，失败后 World Query，再从 Radiance Fiel
 
 ## 3. Surface / Material / Lighting：第三版 SurfaceWork Runtime
 
-本节服从用户指定的[第三版最终设计](./eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)，具体顺序见[SurfaceWork V3 执行计划](../next-execution/surface-work-runtime-v3-rebuild-2026.md)。当前第三版继续推进稳定材质地址、静态产品、Appearance cache、共享几何和分信号 lighting；不回退 9/30 sample-driven，也不另立普通融合 PBR 优先的生产目标。
+本节服从用户指定的[第三版最终设计](./eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)，具体顺序见[SurfaceWork V3 执行计划](../implementation/surface-work-runtime-v3-rebuild-2026.md)。当前第三版继续推进稳定材质地址、静态产品、Appearance cache、共享几何和分信号 lighting；不回退 9/30 sample-driven，也不另立普通融合 PBR 优先的生产目标。
 
 ### 工作单位与三种身份
 
@@ -596,7 +596,7 @@ AAA 不变量采用原文 §9。轮廓、normal/ORM、镜面/coat、UV/gradient�
 
 ## 9. 当前执行方向与后续模块
 
-2026-10-02 采用的第三版原文是当前 Surface 唯一目标。实现按[SurfaceWork V3 计划](../next-execution/surface-work-runtime-v3-rebuild-2026.md)的 Phase 0–7 连续推进：固定基线配置 → 删除被替代执行模型 → 统一 SurfaceWork/GeometryRecord → miss-only Appearance → signal packets → 廉价 reconstruct → 全链/生命周期 → 集中验证和残留清理。
+2026-10-02 采用的第三版原文是当前 Surface 唯一目标。实现按[SurfaceWork V3 计划](../implementation/surface-work-runtime-v3-rebuild-2026.md)的 Phase 0–7 连续推进：固定基线配置 → 删除被替代执行模型 → 统一 SurfaceWork/GeometryRecord → miss-only Appearance → signal packets → 廉价 reconstruct → 全链/生命周期 → 集中验证和残留清理。
 
 旧 SurfaceMaterialPass/Probe/sample owner 在基线已删除；当前生产接线是 `SurfaceWorkRuntime` 的 classify、lookup、GeometryRecord、miss evaluation、packet 和 reconstruct，但这些结构边仍不等于完整算法或目标完成。开发中允许未编译/缺图，不为中间运行或旧测试保留 adapter/旧 consumer，不按组件设编译、测试、GPU 或证据门槛。完整目标及真实接线完成后统一检查，失败在新链返工。算法实施前仍固定完整来源和映射，adoption 与实现/验收分别记录。
 
@@ -626,11 +626,11 @@ RendererCore、FrameCoordinator、FrameGraph、GPU Scene/VG/Visibility、资源 
 按照当前文档规则，整体架构只需要：
 
 ```text
-docs/next-design/eengine-next-overall-architecture-final-2026.md
-docs/next-execution/eengine-next-architecture-layer-plan-2026.md
+docs/design/eengine-next-overall-architecture-final-2026.md
+docs/implementation/eengine-next-architecture-layer-plan-2026.md
 ```
 
-SurfaceWork V3 与 VSM 的设计和执行入口分别位于对应的 `next-design/` 与 `next-execution/` 文档。模块内部不再继续拆很多 Markdown，而是在一份设计文档中逐层深入。
+SurfaceWork V3 与 VSM 的设计和执行入口分别位于对应的 `design/` 与 `implementation/` 文档。模块内部不再继续拆很多 Markdown，而是在一份设计文档中逐层深入。
 
 ### 主要参考资料
 

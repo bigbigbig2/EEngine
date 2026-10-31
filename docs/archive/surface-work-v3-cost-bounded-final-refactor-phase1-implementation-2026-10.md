@@ -1,8 +1,8 @@
 ---
-id: next-execution/surface-work-v3-cost-bounded-final-refactor-phase1-implementation-2026-10
+id: implementation/surface-work-v3-cost-bounded-final-refactor-phase1-implementation-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 Phase 1：Publication 与工作产品实施记录
 
@@ -11,7 +11,7 @@ verifies:
 本页保留Phase1当时实现与检查记录，不证明全部前置物理要求已落实。当前Phase5实施未收口；lazy witness、dense certificate/ref及预算映射须在必需Phase5.5补齐，之后才进入Phase6。具体发现、阶段责任和继续实施门槛见[阶段复审与准备](surface-work-v3-cost-bounded-refactor-review-and-readiness-2026-10.md)；以下历史结果不转授当前dirty代码。
 
 
-日期：2026-10-04。入口：[执行计划 §4](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)、[设计 §5–6](../next-design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)。起点 a491767b，生产基线 14c17078。本阶段没有进入 Phase 2，也没有登记正式性能验收或上游完整采用。
+日期：2026-10-04。入口：[执行计划 §4](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)、[设计 §5–6](../design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)。起点 a491767b，生产基线 14c17078。本阶段没有进入 Phase 2，也没有登记正式性能验收或上游完整采用。
 
 ## 实际切换
 
@@ -56,9 +56,9 @@ ProofProfile 的 32 visits 是后继 admission 上限；另记旧完整 variatio
 
 ## 本阶段实际验证
 
-- npm --prefix OEngine run typecheck：exit 0。
-- npm --prefix OEngine run build：exit 0；生产 tsc、Vite bundle、build declarations。
-- npm --prefix OEngine run build:test：exit 0，之后使用新鲜 .test-dist。
+- npm --prefix engine run typecheck：exit 0。
+- npm --prefix engine run build：exit 0；生产 tsc、Vite bundle、build declarations。
+- npm --prefix engine run build:test：exit 0，之后使用新鲜 .test-dist。
 - node --test：39 项通过，覆盖新增 surface-execution-profile，以及 field publication/dependency、field identity oracle、bound specialization、cell plan、batch consumption、capacity、frame resources、Geometry publication。
 - 新 phase1-production GPU fixture：Chrome 154.0.8037.93、真实硬件 WebGPU；25 个生成模块 compilation error=[]，API/page error=[]。真实 classifier→demand→Geometry→Appearance→Lighting→Store publication→HDR 消费，完整15-field/6-signal mask、constant/empty/mixed、NPOT 25×9、绝对 tile 与 append map。
 - 同一编译图与物理产品复用三帧：active `[0,2,5,7]` / `[]` / `[1,5]`，实际 batch count `[2,2,0,0]` / 全零 / `[2,0,0,0]`；可见137/0/72像素，每帧225个正确输出写入，无陈旧背景。

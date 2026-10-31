@@ -101,12 +101,12 @@ node examples/integrated/dungeon-warkarma-texture-compression/build-playground.m
 npm install --prefix .local/offline-cook-deps pngjs@7.0.0 sharp@0.34.5 --no-audit --no-fund
 node tools/test-build.mjs
 $env:CXX = (Resolve-Path .local/toolchains/llvm-mingw-20261006-ucrt-x86_64/bin/clang++.exe).Path
-node OEngine/tools/build-native-cooker.mjs
-node OEngine/tools/build-image-resampler-native.mjs
+node engine/tools/build-native-cooker.mjs
+node engine/tools/build-image-resampler-native.mjs
 $env:EENGINE_IMAGE_QUALITY = "high"
-node OEngine/tools/cook-offline-scene.mjs examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb .local/models/dungeon-warkarma-cooked 1 --vt
-node OEngine/tools/verify-offline-scene.mjs .local/models/dungeon-warkarma-cooked
-node OEngine/tools/extreme-web-asset/scene-package.mjs .local/models/dungeon-warkarma-cooked examples/integrated/dungeon-warkarma-texture-compression/assets/cooked
+node engine/tools/cook-offline-scene.mjs examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb .local/models/dungeon-warkarma-cooked 1 --vt
+node engine/tools/verify-offline-scene.mjs .local/models/dungeon-warkarma-cooked
+node engine/tools/extreme-web-asset/scene-package.mjs .local/models/dungeon-warkarma-cooked examples/integrated/dungeon-warkarma-texture-compression/assets/cooked
 node examples/integrated/dungeon-warkarma-texture-compression/build-playground.mjs
 ```
 
@@ -140,7 +140,7 @@ node validation/labs/devtools-integration/cost.mjs --scene dungeon --frames 128 
 再用现有publisher完整校验hash/receipt/payload并原子发布；不要逐个复制清单或拼旧目录：
 
 ```powershell
-node OEngine/tools/extreme-web-asset/scene-package.mjs <完整组合发布源目录> examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked
+node engine/tools/extreme-web-asset/scene-package.mjs <完整组合发布源目录> examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked
 ```
 
 2026-10-28本机曾从`.local/models/dungeon-playground-cooked/composed`恢复829个对象的完整闭包；

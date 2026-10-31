@@ -1,8 +1,8 @@
 ---
-id: next-execution/surface-work-v3-cost-bounded-final-refactor-phase3-implementation-2026-10
+id: implementation/surface-work-v3-cost-bounded-final-refactor-phase3-implementation-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 Phase 3：Field 候选、验证与有界证明实施记录
 
@@ -11,7 +11,7 @@ verifies:
 本页是Phase3当时实现/检查记录；bounded proof受理已实现，但三份dense证书结果与eager地址仍在，不能把前者当成后者已compact。前端物理要求由必需Phase5.5补齐，Phase6不再代为承接。具体责任和成本门槛见[阶段复审与准备](surface-work-v3-cost-bounded-refactor-review-and-readiness-2026-10.md)。历史Surface subtotal保留当时计时分类口径，不覆盖此次发现的pass漏项。
 
 
-日期：2026-10-04（Asia/Hong_Kong）。基于 2ae78f33；实现对应本轮中文提交。入口：[执行计划 §6](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)、[最终设计 §7–10](../next-design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)。本轮完成 Phase 3，并补齐实查发现的 Phase 2 前置缺口；Phase 4–7 未实施。
+日期：2026-10-04（Asia/Hong_Kong）。基于 2ae78f33；实现对应本轮中文提交。入口：[执行计划 §6](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)、[最终设计 §7–10](../design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)。本轮完成 Phase 3，并补齐实查发现的 Phase 2 前置缺口；Phase 4–7 未实施。
 
 ## 更正此前的阶段判定
 
@@ -60,17 +60,17 @@ verifies:
 复现入口（仓库根目录，GPU fixture 串行运行）：
 
 ```powershell
-npm --prefix OEngine run typecheck
-npm --prefix OEngine run build
-npm --prefix OEngine run build:test
+npm --prefix engine run typecheck
+npm --prefix engine run build
+npm --prefix engine run build:test
 $phase3Tests = @(
   'surface-cell-plan', 'surface-frame-resources', 'surface-geometry-phase2',
   'surface-batch-consumption', 'surface-field-store', 'surface-execution-profile',
   'surface-optimization-capacity', 'surface-field-publication',
   'surface-field-dependency-profile', 'surface-bound-specialization',
   'geometry-surface-publication'
-) | ForEach-Object { "OEngine/tests/contract/$_.test.mjs" }
-node --test @phase3Tests OEngine/tests/oracle/appearance-field-identity.test.mjs
+) | ForEach-Object { "engine/tests/contract/$_.test.mjs" }
+node --test @phase3Tests engine/tests/oracle/appearance-field-identity.test.mjs
 $phase3Fixtures = @('phase3-geometry', 'phase3-record', 'repair-field-lookup', 'phase3-proof', 'phase3-production')
 foreach ($fixture in $phase3Fixtures) {
   node validation/labs/surface-optimization-v1/run-production-cell-browser.mjs $fixture ".local/validation/surface-phase3-recheck-$fixture" 60

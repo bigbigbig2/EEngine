@@ -27,7 +27,7 @@ export function imageKernelsPlugin(examplesRoot: string): Plugin {
     const sourcesJsonPath = resolve(examplesRoot, "../.local/extreme-web-asset/sources.json");
     const baselinePath = existsSync(sourcesJsonPath)
       ? sourcesJsonPath
-      : resolve(examplesRoot, "../OEngine/tools/extreme-web-asset/e0-baseline.json");
+      : resolve(examplesRoot, "../engine/tools/extreme-web-asset/e0-baseline.json");
     const parsedBaseline = JSON.parse(await readFile(baselinePath, "utf8"));
     const baselineRevision = parsedBaseline.sources?.spark?.revision ??
       parsedBaseline.sourceTrees?.spark?.revision ?? "";

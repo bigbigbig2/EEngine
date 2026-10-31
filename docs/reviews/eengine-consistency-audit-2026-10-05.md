@@ -6,7 +6,7 @@ state: history
 
 - 审计对象：`D:\code\EEngine - 副本`，revision `09449d6d`（2026-10-05，工作树 clean，仅两份既有 untracked 审计文档）
 - 审计方式：**只读**。未修改生产源码、测试、fixture、配置或既有文档；未执行 typecheck/build/test/benchmark/browser
-- 已运行的命令：纯 planner 调用（`OEngine/.test-dist` 既有产物，见 §1.2）、五个治理 runner 的直接调用（只读，见 §4.2）、`node tools/vibe.mjs context --claims`、文件系统/import/正则静态扫描
+- 已运行的命令：纯 planner 调用（`engine/.test-dist` 既有产物，见 §1.2）、五个治理 runner 的直接调用（只读，见 §4.2）、`node tools/vibe.mjs context --claims`、文件系统/import/正则静态扫描
 - 与既有审计的关系：本文不重复 [`eengine-source-truth-audit-2026-10-05.md`](eengine-source-truth-audit-2026-10-05.md) 与 [`eengine-independent-source-gpu-performance-audit-2026-10-05.md`](eengine-independent-source-gpu-performance-audit-2026-10-05.md) 的源码普查。本文回答它们没有回答的问题：**当前权威设计文档是否与源码事实一致、成本模型能否达成自己的目标、守门机制是否真的生效。**
 
 ## 0. 结论摘要
@@ -37,7 +37,7 @@ state: history
 **(1) 容量 planner 调用**（复现方式）：
 
 ```text
-import { planSurfaceOptimizationCapacity } from "../OEngine/.test-dist/gpu/SurfaceOptimizationCapacity.js";
+import { planSurfaceOptimizationCapacity } from "../engine/.test-dist/gpu/SurfaceOptimizationCapacity.js";
 planSurfaceOptimizationCapacity(1920, 1080, {
   maxBufferSize: 256 * 1024 * 1024,
   maxStorageBufferBindingSize: 128 * 1024 * 1024,
@@ -71,13 +71,13 @@ for (const id of ["guard-legacy","guard-ownership","guard-docs","guard-generated
 
 ### 2.1 设计目标
 
-[`surface-work-v3-cost-bounded-final-refactor-design-2026-10.md`:509](../next-design/eengine-extreme-performance-rebuild-2026-10.md) §17.1 原文：
+[`surface-work-v3-cost-bounded-final-refactor-design-2026-10.md`:509](../design/eengine-extreme-performance-rebuild-2026-10.md) §17.1 原文：
 
 > 初始 desktop profile 目标 R=65,536，即 1,024 tiles；1080p 最大范围 B=ceil(32,400/1,024)=32。
 
 ### 2.2 容量决策的真实输入
 
-[`OEngine/src/gpu/SurfaceOptimizationCapacity.ts:116-122`](../../OEngine/src/gpu/SurfaceOptimizationCapacity.ts) 决定 `batchTiles`：
+[`engine/src/gpu/SurfaceOptimizationCapacity.ts:116-122`](../../engine/src/gpu/SurfaceOptimizationCapacity.ts) 决定 `batchTiles`：
 
 ```ts
 let batchTiles = Math.min(tileCount, SURFACE_OPTIMIZATION_DEFAULT_BATCH_PIXELS / 64);  // = 4096
@@ -87,13 +87,13 @@ for (const [pool, field] of scratchProfile) {
 }
 ```
 
-随即 [`:161-171`](../../OEngine/src/gpu/SurfaceOptimizationCapacity.ts) 逐 tile 递减直到 `failures()` 为空。其中 [`failures()`:157](../../OEngine/src/gpu/SurfaceOptimizationCapacity.ts)：
+随即 [`:161-171`](../../engine/src/gpu/SurfaceOptimizationCapacity.ts) 逐 tile 递减直到 `failures()` 为空。其中 [`failures()`:157](../../engine/src/gpu/SurfaceOptimizationCapacity.ts)：
 
 ```ts
 if (physical.envelope > SURFACE_OPTIMIZATION_ENVELOPE_BYTES) result.push("retirementEnvelope");
 ```
 
-而 [`physicalFor()`:146`](../../OEngine/src/gpu/SurfaceOptimizationCapacity.ts)：
+而 [`physicalFor()`:146`](../../engine/src/gpu/SurfaceOptimizationCapacity.ts)：
 
 ```ts
 envelope: scratch * 2 + 224 * MIB + 48 * MIB
@@ -105,7 +105,7 @@ envelope: scratch * 2 + 224 * MIB + 48 * MIB
 (512 − 224 − 48) / 2 = 120 MiB
 ```
 
-因为 `retirementOverlapBytes` 被赋为整份 scratch（[`:222`](../../OEngine/src/gpu/SurfaceOptimizationCapacity.ts)），`reservedBytes = scratch + retiredOverlap + persistent + output × 2`（[`:224`](../../OEngine/src/gpu/SurfaceOptimizationCapacity.ts)）。
+因为 `retirementOverlapBytes` 被赋为整份 scratch（[`:222`](../../engine/src/gpu/SurfaceOptimizationCapacity.ts)），`reservedBytes = scratch + retiredOverlap + persistent + output × 2`（[`:224`](../../engine/src/gpu/SurfaceOptimizationCapacity.ts)）。
 
 ### 2.3 实测结果
 
@@ -135,7 +135,7 @@ envelope: scratch * 2 + 224 * MIB + 48 * MIB
 
 ### 2.5 杠杆量化：为什么这不是"再优化一轮"
 
-设计自己在 [§19:603-608](../next-design/eengine-extreme-performance-rebuild-2026-10.md) 给出模型：
+设计自己在 [§19:603-608](../design/eengine-extreme-performance-rebuild-2026-10.md) 给出模型：
 
 ```text
 D = Dframe + B × (Dfrontend + Dstore + PpublishedPrograms + FproofFamilies + LworkerFamilies + Dcompose)
@@ -149,9 +149,9 @@ D = Dframe + B × (Dfrontend + Dstore + PpublishedPrograms + FproofFamilies + Lw
 达到 60fps 所需（设计文档引用的 run06 801.730ms）  → 801.73 / 16.67 ≈ 48.1×
 ```
 
-即：**完全实现 §17.1 的目标，也只走完所需距离的约 9%**。设计自身在 [§23:736](../next-design/eengine-extreme-performance-rebuild-2026-10.md) 已把"只删clear/扩batch/加setup"标为"有价值但不足"，但 §17.1 仍把它列为阶段目标，而 §21 的执行顺序没有任何一项处理 B×整链展开本身。
+即：**完全实现 §17.1 的目标，也只走完所需距离的约 9%**。设计自身在 [§23:736](../design/eengine-extreme-performance-rebuild-2026-10.md) 已把"只删clear/扩batch/加setup"标为"有价值但不足"，但 §17.1 仍把它列为阶段目标，而 §21 的执行顺序没有任何一项处理 B×整链展开本身。
 
-**结论 A**：需要在重新设计中删除的是 **B（CPU 逐 batch 展开整条消费链）作为主要成本因子**这一执行模型，而不是把 B 调小。设计在 [§19:608](../next-design/eengine-extreme-performance-rebuild-2026-10.md) 已经写明"GPU 零 count 省 shader 工作，不省 CPU 编码"——即已经知道 B 是 CPU 侧固定成本，但没有据此改变结构。
+**结论 A**：需要在重新设计中删除的是 **B（CPU 逐 batch 展开整条消费链）作为主要成本因子**这一执行模型，而不是把 B 调小。设计在 [§19:608](../design/eengine-extreme-performance-rebuild-2026-10.md) 已经写明"GPU 零 count 省 shader 工作，不省 CPU 编码"——即已经知道 B 是 CPU 侧固定成本，但没有据此改变结构。
 
 ### 2.6 需要用户判断的设计矛盾（我不单方面裁决）
 
@@ -202,7 +202,7 @@ V-b 的 8 处还给出统一且可核验的根因归因：`floor(16MiB / (656B �
 | `docs/README.md`:8 | "Phase5工作树实施中、未收口" | 同上 |
 | `AGENTS.md` §当前状态 | "另有未提交Phase5实现，当前未收口" | 同上 |
 
-`docs/next-execution/...-progress-2026-10.md` 已更新到 Phase 7，但三个入口文件（根 `README`、`docs/README`、根 `AGENTS`）仍停在 Phase 5。**新 agent 按 AGENTS 的指示读到的第一条状态就是错的**——这与用户的"被低级 agent 改乱"体验直接相关。
+`docs/implementation/...-progress-2026-10.md` 已更新到 Phase 7，但三个入口文件（根 `README`、`docs/README`、根 `AGENTS`）仍停在 Phase 5。**新 agent 按 AGENTS 的指示读到的第一条状态就是错的**——这与用户的"被低级 agent 改乱"体验直接相关。
 
 ### 3.5 每个 Phase 文档的表头都停在阶段开始时
 
@@ -253,9 +253,9 @@ V-b 的 8 处还给出统一且可核验的根因归因：`floor(16MiB / (656B �
 
 ### 3.8 度量身份歧义（已修正一次误判）
 
-`docs/next-execution/eengine-next-dungeon-performance-2026-09.md:5` 写 `设备：NVIDIA RTX 2060 SUPER（Turing，8 GB）`，而冻结的项目身份是 `validation/registry.generated.json:400` `"NVIDIA GeForce GTX 1650 Ti"`。
+`docs/implementation/eengine-next-dungeon-performance-2026-09.md:5` 写 `设备：NVIDIA RTX 2060 SUPER（Turing，8 GB）`，而冻结的项目身份是 `validation/registry.generated.json:400` `"NVIDIA GeForce GTX 1650 Ti"`。
 
-**本次核实：这不是错误。** `docs/adr/0019-eengine-next-renderer.md:23` 明确 `目标设备以用户的 GTX 1650 Ti 与 RTX 2060 开发机为基线`，`docs/porting/next-renderer.md:92-93` 记录 RTX 2060 SUPER 上的 GPU readback 验证。第二台开发机是**经 ADR 认可的既有事实**。
+**本次核实：这不是错误。** `docs/adr/0019-eengine-next-renderer.md:23` 明确 `目标设备以用户的 GTX 1650 Ti 与 RTX 2060 开发机为基线`，`docs/porting/renderer.md:92-93` 记录 RTX 2060 SUPER 上的 GPU readback 验证。第二台开发机是**经 ADR 认可的既有事实**。
 
 真正的问题是**该文件没有任何状态标记**：它既不是当前设备基线，也未被标注为"另一台机器上的历史测量"。在 §3.3 那种"入口状态全是错的"环境里，读者很容易把 RTX 2060 SUPER 的数字与 GTX 1650 Ti 的数字当同条件比较——而 `docs/VALIDATION.md` 的 fixed-condition policy 明确禁止这件事。
 
@@ -293,23 +293,23 @@ shading-resolve-component         web-authored-large-runtime-k1
 
 | owner | 路径 |
 |---|---|
-| frame-runtime | `OEngine/src/render/runtime/**`（`paths` 与 `watch` 各写一次） |
-| virtual-assets | `OEngine/src/render/scene/**` |
-| virtual-assets | `OEngine/src/render/virtual/**` |
-| visibility | `OEngine/src/render/LargeTriangleSetupCache.ts` |
-| visibility | `OEngine/src/render/visibility/**` |
+| frame-runtime | `engine/src/render/runtime/**`（`paths` 与 `watch` 各写一次） |
+| virtual-assets | `engine/src/render/scene/**` |
+| virtual-assets | `engine/src/render/virtual/**` |
+| visibility | `engine/src/render/LargeTriangleSetupCache.ts` |
+| visibility | `engine/src/render/visibility/**` |
 
 **B. 目录存在但为空（对应 §3.9 的 18 个空 case 目录）**
 
 `frame-runtime`、`materials-textures`、`shading`、`virtual-assets`、`visibility` 各自的 `validation/cases/*/**` glob 指向 0 文件的目录。
 
-`node tools/vibe.mjs context OEngine/src/render/program` 能正确返回 `frame-runtime`，说明基本路由可用；但 `render/runtime/**`、`render/visibility/**` 这类**规划期的目录**被写成已存在路径，会让读者以为那里有实现。
+`node tools/vibe.mjs context engine/src/render/program` 能正确返回 `frame-runtime`，说明基本路由可用；但 `render/runtime/**`、`render/visibility/**` 这类**规划期的目录**被写成已存在路径，会让读者以为那里有实现。
 
 **注意**：这类问题之所以长期无告警，是因为没有任何工具检查"声明的 pattern 是否匹配到文件"——见 §4.3。
 
 ### 4.2 退休路径清单含假条目，且它使 `verify --full` 当前必然失败
 
-`checks/guards/legacy.yaml` 的 `retiredPaths` 中，`OEngine/src/render/passes/BloomPass.ts` **当前存在且在生产路径上被使用**：
+`checks/guards/legacy.yaml` 的 `retiredPaths` 中，`engine/src/render/passes/BloomPass.ts` **当前存在且在生产路径上被使用**：
 
 | 位置 | 内容 |
 |---|---|
@@ -336,13 +336,13 @@ runner 实现（[`tools/check-runners.mjs:212-217`](../../tools/check-runners.mj
 
 ```text
 === guard-legacy -> failed ===
-   retired path still exists: OEngine/src/render/passes/BloomPass.ts
+   retired path still exists: engine/src/render/passes/BloomPass.ts
 
 === guard-ownership        -> passed ===
 === guard-docs             -> passed ===
 === guard-generated-source -> passed ===
 === guard-public-api       -> passed ===
-   OEngine/src/index.ts resolves every relative re-export
+   engine/src/index.ts resolves every relative re-export
 ```
 
 **推导**：`vibe-acceptance.mjs` 把 `failedChecks` 计入结果并使进程以退出码 1 结束。因此 **`npm run vibe:final` / `node tools/vibe.mjs verify --full` 在 `09449d6d` 上必然失败**，唯一原因是这份退休清单里的一条错误条目。
@@ -351,17 +351,17 @@ runner 实现（[`tools/check-runners.mjs:212-217`](../../tools/check-runners.mj
 
 **这条假条目是怎么来的（git 证据）**：`bbfbfda5` 删除 `BloomPass.ts` 的**同时**加入了这条 guard 条目；随后 `53523212`（"完成模块 D 辐射度与呈现链路"）**重新加回了该文件（+110 行）**，而 guard 条目**从未同步移除**。`docs/adr/0020-clean-cut-renderer.md` 全文未提到 Bloom——它从未被正式列为清理对象。
 
-**为什么没有测试拦住它**：`OEngine/tests/guard/check-runners.test.mjs:48-52` 只测两种输入——`["OEngine/package.json"]`（必须存在）与 `["no/such/path"]`。**没有任何用例断言"一个真实存在的路径会导致 failed"**。guard 的核心行为从未被测试覆盖，假条目因此长期存活。
+**为什么没有测试拦住它**：`engine/tests/guard/check-runners.test.mjs:48-52` 只测两种输入——`["engine/package.json"]`（必须存在）与 `["no/such/path"]`。**没有任何用例断言"一个真实存在的路径会导致 failed"**。guard 的核心行为从未被测试覆盖，假条目因此长期存活。
 
-另外，62 条清单中其余条目的抽检（`MainRenderPipeline`、`SceneFrameBindings`、`shading_bin_classify`、`GpuShadingPublicationPlan`、`FrameContext`、`RendererDebug*` 等 12 条）**均确认为正当退休，没有第二处误判**。最强证据：对 `OEngine/src`、`OEngine/tests`、`validation/` 共 1,450 个文件解析全部相对 import，**悬空 import = 0**。
+另外，62 条清单中其余条目的抽检（`MainRenderPipeline`、`SceneFrameBindings`、`shading_bin_classify`、`GpuShadingPublicationPlan`、`FrameContext`、`RendererDebug*` 等 12 条）**均确认为正当退休，没有第二处误判**。最强证据：对 `engine/src`、`engine/tests`、`validation/` 共 1,450 个文件解析全部相对 import，**悬空 import = 0**。
 
 其余四个 guard 实测通过，说明守门机制骨架是好的——问题是**没有任何一次集成运行来暴露这条错误配置**。
 
 ### 4.3 Ownership 路由实际上是空门（比"声明了零匹配路径"严重）
 
-**源码事实**：`project/domains/platform.yaml:9` 声明了 `- OEngine/src/**`。这一条 catch-all **单独匹配 616 个文件**，因此：
+**源码事实**：`project/domains/platform.yaml:9` 声明了 `- engine/src/**`。这一条 catch-all **单独匹配 616 个文件**，因此：
 
-- **未归属的 `OEngine/src` `.ts` 文件 = 0 / 581**。不是因为归属做得好，而是因为 catch-all 让每一个文件都有归属。
+- **未归属的 `engine/src` `.ts` 文件 = 0 / 581**。不是因为归属做得好，而是因为 catch-all 让每一个文件都有归属。
 - **173 / 581** 个文件**仅**被 platform 的通用 pattern 匹配（`gpu/` 86、`debug/` 27、`render/` 17、`addons/` 15、`texture/` 8、`scene/` 5…）。其中最大的几个本该有明确 owner：
 
 | 文件 | 字节 | 只被 platform 匹配 |
@@ -373,13 +373,13 @@ runner 实现（[`tools/check-runners.mjs:212-217`](../../tools/check-runners.mj
 | `gpu/GpuAppearancePublication.ts` | 48,087 | 是 |
 | `scene/Scene.ts` | 36,328 | 是 |
 
-- **推导**：`guard-ownership` 的 runner 只在 `context.uncovered.length > 0 || context.routingAmbiguities.length > 0` 时失败（`check-runners.mjs:198-203`）。`uncovered` 由 `paths` 匹配计算，catch-all 使其恒空；`routingAmbiguities` 实测为 0。**因此 `guard-ownership` 对 `OEngine/src` 不是有效门禁。**
+- **推导**：`guard-ownership` 的 runner 只在 `context.uncovered.length > 0 || context.routingAmbiguities.length > 0` 时失败（`check-runners.mjs:198-203`）。`uncovered` 由 `paths` 匹配计算，catch-all 使其恒空；`routingAmbiguities` 实测为 0。**因此 `guard-ownership` 对 `engine/src` 不是有效门禁。**
 
 **没有任何工具检查"声明的 pattern 是否匹配到文件"**：`domain.paths` 只在 `vibe-acceptance.mjs:187` 与 `vibe.mjs:69` 被读取。这就是 §4.1 那 12 条零匹配声明能长期存在而不被发现的原因——**5 条路径不存在，另 6 条指向 18 个空 case 目录（§3.9）**，两种都无告警。
 
 ### 4.4 孤儿文件
 
-**源码事实**：扫描 `OEngine/src` 581 个 `.ts` 的静态相对 import 后，**73 个文件（15,224 行）没有任何 importer**（`src/index.ts` 作为 entry 排除）。
+**源码事实**：扫描 `engine/src` 581 个 `.ts` 的静态相对 import 后，**73 个文件（15,224 行）没有任何 importer**（`src/index.ts` 作为 entry 排除）。
 
 最大的几个：
 
@@ -418,9 +418,9 @@ runner 实现（[`tools/check-runners.mjs:212-217`](../../tools/check-runners.mj
 - **21 对互相依赖**，含 `gpu↔render`、`gpu↔framegraph`、`core↔loaders`、`core↔texture`、`scene↔render`、`assets↔gpu`…
 - **整个依赖图是 15 个顶层目录的单一强连通分量**：`{animation, assets, camera, core, debug, framegraph, geometry, gpu, light, loaders, material, render, scene, shaders, texture}`。
 
-**推导**：`AGENTS.md`、`OEngine/AGENTS.md`、`render/AGENTS.md` 里的"依赖方向"图**不是当前依赖图的抽象，而是一个不存在的 DAG**。没有可用拓扑序，因此"某层不得依赖某层"这类规则在当前代码上**无法被机械执行**，只能逐条特判。
+**推导**：`AGENTS.md`、`engine/AGENTS.md`、`render/AGENTS.md` 里的"依赖方向"图**不是当前依赖图的抽象，而是一个不存在的 DAG**。没有可用拓扑序，因此"某层不得依赖某层"这类规则在当前代码上**无法被机械执行**，只能逐条特判。
 
-**而且唯一的守门测试是无效的**（本次逐字核对）：`OEngine/tests/guard/render-layer-ownership.test.mjs:19-27` 的正则是
+**而且唯一的守门测试是无效的**（本次逐字核对）：`engine/tests/guard/render-layer-ownership.test.mjs:19-27` 的正则是
 
 ```js
 /(?:\.\.\/render\/(?:passes\/|ViewContext|GPUCameraState))/u
@@ -460,7 +460,7 @@ for (const claim of claims) for (const checkId of claim.requiredChecks ?? []) ch
 
 **"乱"是真实存在的，但三个层次的原因不同：**
 
-1. **不是品味问题，是缺生命周期机制。** 文档本身质量高（口径、可信度边界、未运行声明都很硬）。真正的问题是**没有一条从"当前"退到"历史"的自动化路径**：`docs/next-execution/` 有 47 份文件，同一 slice 的 phase 记录 11 份，每个 Phase 都新增文件而不收敛。加上三个入口（根 README / docs/README / 根 AGENTS）状态停在 Phase 5，新 agent 读到的第一条就是错的——**低质量 agent 的表现是"跟着错的入口做错的事"，不一定是它自己判断错。**
+1. **不是品味问题，是缺生命周期机制。** 文档本身质量高（口径、可信度边界、未运行声明都很硬）。真正的问题是**没有一条从"当前"退到"历史"的自动化路径**：`docs/implementation/` 有 47 份文件，同一 slice 的 phase 记录 11 份，每个 Phase 都新增文件而不收敛。加上三个入口（根 README / docs/README / 根 AGENTS）状态停在 Phase 5，新 agent 读到的第一条就是错的——**低质量 agent 的表现是"跟着错的入口做错的事"，不一定是它自己判断错。**
 
 2. **不是设计错误，是无人守门——而且门禁本身是坏的。** `verify --full` 在当前 revision 上因一条错误配置必然失败（§4.2）。73 个孤儿文件、`gpu→render` 反向依赖、ownership 声明不存在的路径，全都生长在"没有可用的集成门禁"这个条件下。**这不是"有 guard 但 agent 不遵守"，而是"唯一的整体门禁从 10 月起就是红的，于是没人再看它"。**
 
@@ -476,7 +476,7 @@ for (const claim of claims) for (const checkId of claim.requiredChecks ?? []) ch
    → 根 README / docs/README / AGENTS.md / 执行计划与设计表头 与 progress 对齐
    → 建立"阶段收尾必须回写表头"的规则
 2. 修守门（让"乱"重新可见）
-   → platform.yaml:9 的 OEngine/src/** catch-all 是 ownership 空门的根源，需收紧
+   → platform.yaml:9 的 engine/src/** catch-all 是 ownership 空门的根源，需收紧
    → retired-paths 反向检查（无 importer 的文件）
    → 新增"声明的 pattern 必须至少匹配一个文件"的检查
    → 修 render-layer-ownership.test.mjs 的正则（当前漏掉全部 8 条真实 gpu→render 边）
@@ -502,7 +502,7 @@ for (const claim of claims) for (const checkId of claim.requiredChecks ?? []) ch
 | `validation/registry.generated.json` 内容与当前 `validation/cases/` 是否一致 | **未完成**。已确认它是 git-tracked 生成物且最后写入早于 10 月重构。 |
 | `docs/reviews/temp/` 2780 行 blueprint 的权威性 | **未完成**。该目录在 `reviews/` 下，而 `docs/README.md` 把 `reviews/` 定位为"日期化检查与历史诊断"，不是设计依据；`temp/` 子目录的定位在任何文档中都未被定义。 |
 | `project/claims/*.yaml` 每条 claim 的 lifecycle 与 requiredChecks 交叉核对 | **未完成**。已确认 `docs/status.generated.md` 中 5 条 claim 全部 `retired`/`stale`，未逐条核对 claim 定义本身。 |
-| canonical 文档集合规模 | **源码事实（已完成）**：`docs/` 140 份 md / 19,072 行；全仓库（不含 node_modules）474 份 md / 62,519 行；`docs/next-execution/` 下 25 份 md。 |
+| canonical 文档集合规模 | **源码事实（已完成）**：`docs/` 140 份 md / 19,072 行；全仓库（不含 node_modules）474 份 md / 62,519 行；`docs/implementation/` 下 25 份 md。 |
 | `.local` / `temp` / `.codex-temp` 空间占用 | **源码事实（已完成）**：`.local` 13.25 GB / 7,517 文件；`temp` 770 MB / 2,081 文件；`.codex-temp` 30 MB / 238 文件。三者均不在版本控制内，不影响仓库内容，但影响本机磁盘与同步。 |
 
 ## 7. 本次结论不主张的内容

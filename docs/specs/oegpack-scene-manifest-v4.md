@@ -2,12 +2,12 @@
 id: specs/oegpack-scene-manifest-v4
 state: current
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # OEGPACK Scene Manifest V4（`scene.oescene`）
 
 Status: candidate
-Owners: Native Offline Cooker（`tools/oengine-asset-core`）负责写入；Runtime Offline 路线（`load_oegpack_product` + `createOegPackSceneSource`）负责读取。
+Owners: Native Offline Cooker（`tools/asset-core`）负责写入；Runtime Offline 路线（`load_oegpack_product` + `createOegPackSceneSource`）负责读取。
 
 ## 目的与所有权
 
@@ -15,17 +15,17 @@ Native Offline Cooker 在写出一个或多个 `.oegpack` 的同时写出一份 
 
 所有权边界：
 
-- 生产者：Native Offline Cooker（`tools/oengine-asset-core`）。
+- 生产者：Native Offline Cooker（`tools/asset-core`）。
 - 消费者：Runtime Offline 路线（`load_oegpack_product` + `createOegPackSceneSource`）。
 - 本文件不携带 GPU 状态、物理地址、文件 offset、Page payload、Group/Meshlet 内容或材质 PBR 字段。Page Directory 只存在于 `.oegpack` 的 binary metadata 中。
 
 ## Contract
 
-UTF-8 JSON，`schema` 字段固定为 `oengine-scene-v4`。未知字段、缺失字段、非法取值一律拒绝（严格解析，不做静默修正）。
+UTF-8 JSON，`schema` 字段固定为 `eengine-scene-v4`。未知字段、缺失字段、非法取值一律拒绝（严格解析，不做静默修正）。
 
 ```json
 {
-  "schema": "oengine-scene-v4",
+  "schema": "eengine-scene-v4",
   "instanceSemantics": "cast-receive-explicit-v1",
   "packs": [
     { "packId": "<64 hex>", "uri": "geometry-<20 hex>.oegpack" }
@@ -76,12 +76,12 @@ UTF-8 JSON，`schema` 字段固定为 `oengine-scene-v4`。未知字段、缺失
 
 ## Version/Compatibility
 
-- `schema: oengine-scene-v4`。任何字段语义变化、字段增删或索引含义变化都必须提升 schema 版本；V3 不得被暗中重解释。
+- `schema: eengine-scene-v4`。任何字段语义变化、字段增删或索引含义变化都必须提升 schema 版本；V3 不得被暗中重解释。
 - 消费者必须先校验 `schema` 再解析其余字段；不认识的版本必须报错，不得退化为“尽力解析”。
 - 确定性：同一输入、同一 recipe、同一 producer version 必须产生 byte-identical manifest；`packs[].uri` 由输出目录中的实际文件名决定。
 
 ## Validation
 
-- `OEngine/tests/contract/oegpack-offline-product.test.mjs`：用真实 Native cooker 产物作为 golden，覆盖严格解析、负例矩阵（未知字段、缺字段、非法 hex、越界索引、非有限 transform、超范围 flags、错误 schema）、Product 身份/activation cut 校验、HTTP Range 与 memory 两种 source selection、source failure 显式报错，以及 manifest → `VirtualGeometrySceneSource` 映射与跨 pack 拒绝。
-- `OEngine/tests/contract/oegpack-v4.test.mjs`：cooker determinism 与 corruption matrix。
+- `engine/tests/contract/oegpack-offline-product.test.mjs`：用真实 Native cooker 产物作为 golden，覆盖严格解析、负例矩阵（未知字段、缺字段、非法 hex、越界索引、非有限 transform、超范围 flags、错误 schema）、Product 身份/activation cut 校验、HTTP Range 与 memory 两种 source selection、source failure 显式报错，以及 manifest → `VirtualGeometrySceneSource` 映射与跨 pack 拒绝。
+- `engine/tests/contract/oegpack-v4.test.mjs`：cooker determinism 与 corruption matrix。
 - ADR-0014 宿主 `virtual-product-offline` case：真实浏览器里两条 source selection 的 GPU topology/覆盖率平价、source failure、Product 替换、GPU demand 与 Shadow/Visibility 消费。

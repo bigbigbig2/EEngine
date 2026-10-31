@@ -3,13 +3,13 @@ id: archive/eengine-extreme-performance-rebuild-r3-design-2026-10-07
 state: history
 verifies:
   files:
-    - OEngine/src/render/surface
-    - OEngine/src/material/AppearanceGraphCompiler.ts
-    - OEngine/src/render/FrameGeometryVertices.ts
-    - OEngine/src/gpu/GpuFrameGeometryAttributesAbi.ts
-    - OEngine/src/framegraph/FrameGraph.ts
-    - OEngine/src/render/program/FrameProgramLowering.ts
-supersededBy: ../next-design/eengine-extreme-performance-rebuild-2026-10.md
+    - engine/src/render/surface
+    - engine/src/material/AppearanceGraphCompiler.ts
+    - engine/src/render/FrameGeometryVertices.ts
+    - engine/src/gpu/GpuFrameGeometryAttributesAbi.ts
+    - engine/src/framegraph/FrameGraph.ts
+    - engine/src/render/program/FrameProgramLowering.ts
+supersededBy: ../design/eengine-extreme-performance-rebuild-2026-10.md
 sourceRevision: d16cc1d6
 ---
 
@@ -24,7 +24,7 @@ sourceRevision: d16cc1d6
 
 执行顺序仍为 **A0 → A1 → B1 → B2 → C → D → E → F**。B1/B2 接通 Appearance 工作域与真实减少重计算的生产链；C 扩展有收益的可选缓存与历史。按完整架构切换单元持续实现，接齐 producer/产品/全部直接 consumer 后集中检查，再进入下一单元。核心架构收口后才集中做表示细节和持续性能优化；开发中的编译修复和最小正确性调试不受禁止。本文定义目标与合同，执行文档维护当前事实和缺口；修订文档不代表源码已完成 R3。
 
-[执行文档](../next-execution/eengine-extreme-performance-rebuild-execution-2026-10.md)定义切换任务与退出条件；[来源账本](../porting/next-renderer.md)保存固定源码、许可、阶段映射和未覆盖范围。两份审计是历史问题证据：[独立源码/GPU审计](../reviews/eengine-independent-source-gpu-performance-audit-2026-10-05.md)、[源码真值审计](../reviews/eengine-source-truth-audit-2026-10-05.md)。审计中的行号不能替代当前符号定位。
+[执行文档](../implementation/eengine-extreme-performance-rebuild-execution-2026-10.md)定义切换任务与退出条件；[来源账本](../porting/renderer.md)保存固定源码、许可、阶段映射和未覆盖范围。两份审计是历史问题证据：[独立源码/GPU审计](../reviews/eengine-independent-source-gpu-performance-audit-2026-10-05.md)、[源码真值审计](../reviews/eengine-source-truth-audit-2026-10-05.md)。审计中的行号不能替代当前符号定位。
 
 ## 0. 目标、范围与决策状态
 
@@ -161,7 +161,7 @@ DOOM冻结PDF SHA256为e5fe7cf223006bf95089eb2890c878a47aecccd612eb9e5398c1fe432
 
 无完整donor覆盖本地连续域、前置lookup、全部Appearance标量DAG、VG/VT身份、信号误差与无损overflow。具名本地组合称为 **EEngine Domain-Scheduled Surface**：名称表示本地责任，不提升任一upstream adoption。
 
-沿用此前核读的固定实现与论文，来源范围不随文档修订自动扩大。SF10–SF12的具体函数、关键分支/降级、许可与目标产物映射见[来源账本R2条目](../porting/next-renderer.md#2026-10-06surface-r2来源核读与拟实施映射)。[Megakernels Considered Harmful（Laine/Karras/Aila，HPG 2013）](https://research.nvidia.com/publication/2013-07_megakernels-considered-harmful-wavefront-path-tracing-gpus)支持按任务相干性评估divergence/private占用的理由，但不证明本地GPU收益，也不否定Geometry→Appearance局部衔接。SF10的无导数SVM/255-word私有栈、SF11的path tracer host调度、SF12的Wave lane映射均不能直接成为WebGPU Surface实现。R2组合与CXY/uniform/sinks/packets/arena/RGB合同是具名本地方案；已核读来源不等于已实施或已采用。
+沿用此前核读的固定实现与论文，来源范围不随文档修订自动扩大。SF10–SF12的具体函数、关键分支/降级、许可与目标产物映射见[来源账本R2条目](../porting/renderer.md#2026-10-06surface-r2来源核读与拟实施映射)。[Megakernels Considered Harmful（Laine/Karras/Aila，HPG 2013）](https://research.nvidia.com/publication/2013-07_megakernels-considered-harmful-wavefront-path-tracing-gpus)支持按任务相干性评估divergence/private占用的理由，但不证明本地GPU收益，也不否定Geometry→Appearance局部衔接。SF10的无导数SVM/255-word私有栈、SF11的path tracer host调度、SF12的Wave lane映射均不能直接成为WebGPU Surface实现。R2组合与CXY/uniform/sinks/packets/arena/RGB合同是具名本地方案；已核读来源不等于已实施或已采用。
 
 便携scan优先选有明确多dispatch发布的算法。SF09提供无subgroup的完整block up/down sweep与offset数学；本地Bounded Tile Count Scan使用有限多级GPU发布，修正padding初始化并删除上游host等待/submit/readback。SF05的subgroup RTS作为协商特化；exclusive/scatter/overflow/args分别登记本地集成，不采用跨工作组自旋/look-back。
 
@@ -551,7 +551,7 @@ signal history选定为原六RGB f32＋显式state信号平面的双角色buffer
 
 局部signal rate admission与Lighting共用一个tile workgroup；各lane在任何边界/背景早退之前参加完整admission，其唯一tile recipe writer经workgroup内storage/control barrier发布后，Lighting才读取owner并写信号。跨workgroup不互读未发布payload，Reconstruct及history recipe发布保留后续dispatch边界。所有请求信号的历史有效时，只读各原owner值并发布当前信号，不重新读取完整材质或准备BRDF；部分失效仍执行原完整分支。
 
-来源核对见[迁移账本的C边界](../porting/next-renderer.md#c启动来源核对与本地精确缓存边界2026-10-07)。SF06只提供真实occupancy/task/过滤结构参考；Progressive Material Caching只提供昂贵子图选择与miss继续原求值的研究参考。其UV量化、双hash判等、压缩值和64-bit CAS不是本地精确合同，不宣称完整port。具体key、nomination、pin/generation与WebGPU发布是上述具名本地方案。
+来源核对见[迁移账本的C边界](../porting/renderer.md#c启动来源核对与本地精确缓存边界2026-10-07)。SF06只提供真实occupancy/task/过滤结构参考；Progressive Material Caching只提供昂贵子图选择与miss继续原求值的研究参考。其UV量化、双hash判等、压缩值和64-bit CAS不是本地精确合同，不宣称完整port。具体key、nomination、pin/generation与WebGPU发布是上述具名本地方案。
 
 ### 10.5 C的全成本模型与切换决策（2026-10-07）
 
@@ -639,7 +639,7 @@ history全部合法时不得重做被省掉的材质读取/BRDF准备/rate admis
 
 同一类别已被全成本结果否定时，退回准入/执行域审查，不能继续改stride、容量、identity、private数组或局部ALU再跑相同benchmark。若普通合法有收益类别仍未建立，C保持未完成并明确缺少的证据，不提高预算/放宽精度/加深测试图/永久关复用过关。
 
-来源范围沿用§10.4和[迁移账本](../porting/next-renderer.md#c成本方案来源复核2026-10-07)：SF06提供实际occupancy/task与历史角色参考，PMC提供昂贵子图与miss继续原求值参考。本节的成本准入、完整请求预留与Geometry需求拆分是具名本地集成方案，不宣称完整donor port。
+来源范围沿用§10.4和[迁移账本](../porting/renderer.md#c成本方案来源复核2026-10-07)：SF06提供实际occupancy/task与历史角色参考，PMC提供昂贵子图与miss继续原求值参考。本节的成本准入、完整请求预留与Geometry需求拆分是具名本地集成方案，不宣称完整donor port。
 
 ## 11. Compact工作、完整异常与发布边界
 

@@ -1,14 +1,14 @@
 ---
 id: eengine-devtools-final-architecture-proposal-2026-10
 state: history
-supersededBy: ../next-design/EEngine-DevTools-System-Spec.md
+supersededBy: ../design/EEngine-DevTools-System-Spec.md
 ---
 
 # EEngine DevTools / Profiling System — 原始架构提案
 
 > 历史输入，正文保留供追溯；其中“Final Design”不再表示当前 authority。
-> 当前唯一规范为[系统规范](../next-design/EEngine-DevTools-System-Spec.md)，
-> 唯一实施依据为[执行计划](../next-execution/EEngine-DevTools-Execution-Plan.md)。
+> 当前唯一规范为[系统规范](../design/EEngine-DevTools-System-Spec.md)，
+> 唯一实施依据为[执行计划](../implementation/EEngine-DevTools-Execution-Plan.md)。
 > 2026-10-26 已结合实际源码修正 identity、VT、融合 scope、capability、Store 和切换时点等决策。
 
 > **状态**：Final Design / 全量重构方案  
@@ -42,7 +42,7 @@ Compiled FrameGraph
         ↓
 Visibility / HZB / Local Light / VSM / AO / GI
         ↓
-SurfaceV4 / NativeExecutionBins
+NativeSurface / NativeExecutionBins
         ↓
 SSSR / Sky / Aerial / Temporal / Radiometry / Bloom
         ↓
@@ -332,7 +332,7 @@ UI 自己绝不能在刷新时去：
 
 ## 2.1 旧 Inspector 已经形成第二套状态系统
 
-当前 `OEngine/src/addons/inspector/` 包含：
+当前 `engine/src/addons/inspector/` 包含：
 
 ```text
 Inspector.ts
@@ -481,7 +481,7 @@ frame span / stage span
 
 通过额外空 Compute Pass 写 timestamp marker，会增加被测工作量。
 
-而 `ShadeGPUCommandContext` 在 profiler 启用后还会通过 `Proxy` 拦截 Encoder / Pass 调用。
+而 `GPUCommandContext` 在 profiler 启用后还会通过 `Proxy` 拦截 Encoder / Pass 调用。
 
 **结论：**
 
@@ -623,7 +623,7 @@ Native visibility render
 Surface 同样如此：
 
 ```text
-SurfaceV4/native opaque
+NativeSurface/native opaque
 ```
 
 内部还包括：
@@ -1379,7 +1379,7 @@ surface.bins.finalize
 
 可以独立 timestamp。
 
-### SurfaceV4 native shading
+### NativeSurface native shading
 
 每个 SCGI window 一个 Compute Pass；pass 内部多个 material route dispatch。
 
@@ -1395,7 +1395,7 @@ surface.native-shading [window N]
 
 # 9. GPU Encode Context：去掉通用 Proxy
 
-当前 `ShadeGPUCommandContext` 的资源事务、submit/fence 生命周期仍然有价值，没必要为了 DevTools 整体推倒。
+当前 `GPUCommandContext` 的资源事务、submit/fence 生命周期仍然有价值，没必要为了 DevTools 整体推倒。
 
 需要删除的是 profiler 专用的通用 Encoder Proxy。
 
@@ -1408,7 +1408,7 @@ interface GpuEncodeContext {
 }
 ```
 
-或直接给 `ShadeGPUCommandContext` 新增显式方法：
+或直接给 `GPUCommandContext` 新增显式方法：
 
 ```ts
 command.beginComputeScope(meta, descriptor)
@@ -2124,10 +2124,10 @@ GPU Memory = XXX MB
 
 ## 23.1 `ResourceAccounting` → `ResourceLedger`
 
-建议将当前 `OEngine/src/debug/profiling/ResourceAccounting.ts` 重构、迁移为生产中立的：
+建议将当前 `engine/src/debug/profiling/ResourceAccounting.ts` 重构、迁移为生产中立的：
 
 ```text
-OEngine/src/gpu/telemetry/ResourceLedger.ts
+engine/src/gpu/telemetry/ResourceLedger.ts
 ```
 
 它不是第二套 Profiler，而是 GPU 资源生命周期账本。
@@ -3194,7 +3194,7 @@ visibilityGpuMs ↑
 # 37. 建议源码结构
 
 ```text
-OEngine/src/
+engine/src/
 │
 ├─ devtools/
 │  ├─ EEngineDevTools.ts
@@ -3547,7 +3547,7 @@ Compare 默认只直接比较相同上下文。
 
 | 当前代码/机制 | 最终处理 | 原因 |
 |---|---|---|
-| `OEngine/src/addons/inspector/**` | **DELETE** | 旧 UI + Store + ViewModel + 自己的历史与采集 |
+| `engine/src/addons/inspector/**` | **DELETE** | 旧 UI + Store + ViewModel + 自己的历史与采集 |
 | Inspector panels/charts/styles | **DELETE** | 新 UI 重做，不保留第二套 Panel |
 | `InspectorViewModel` | **DELETE** | UI 不再拥有事实状态 |
 | `LiveProfilerStore` | **DELETE** | Canonical Frame Store 唯一历史 |
@@ -4483,44 +4483,44 @@ temporal.reconstruction.historyRejectedPixels
 设计实施时重点修改/审计以下当前代码：
 
 ```text
-OEngine/src/render/program/FrameProgram.ts
-OEngine/src/render/program/FrameProgramLowering.ts
+engine/src/render/program/FrameProgram.ts
+engine/src/render/program/FrameProgramLowering.ts
 
-OEngine/src/framegraph/FrameGraph.ts
-OEngine/src/framegraph/CompiledFrameGraphCache.ts
-OEngine/src/framegraph/ShadeGPUCommandContext.ts
-OEngine/src/framegraph/GPUFrameTiming.ts
-OEngine/src/framegraph/GPUTimer.ts
-OEngine/src/framegraph/FrameResourceSummary.ts
+engine/src/framegraph/FrameGraph.ts
+engine/src/framegraph/CompiledFrameGraphCache.ts
+engine/src/framegraph/GPUCommandContext.ts
+engine/src/framegraph/GPUFrameTiming.ts
+engine/src/framegraph/GPUTimer.ts
+engine/src/framegraph/FrameResourceSummary.ts
 
-OEngine/src/render/features/VisibilityFeature.ts
-OEngine/src/render/passes/PackedVisibilityPass.ts
-OEngine/src/render/HierarchicalWorkGenerator.ts
-OEngine/src/render/MeshletWorkCandidate.ts
-OEngine/src/render/MeshletBucketRaster.ts
-OEngine/src/render/surface/NativeRasterWorkPartitions.ts
-OEngine/src/render/surface/NativeVisibilityPass.ts
-OEngine/src/render/surface/NativeExecutionBins.ts
-OEngine/src/render/surface/SurfaceV4.ts
+engine/src/render/features/VisibilityFeature.ts
+engine/src/render/passes/PackedVisibilityPass.ts
+engine/src/render/HierarchicalWorkGenerator.ts
+engine/src/render/MeshletWorkCandidate.ts
+engine/src/render/MeshletBucketRaster.ts
+engine/src/render/surface/NativeRasterWorkPartitions.ts
+engine/src/render/surface/NativeVisibilityPass.ts
+engine/src/render/surface/NativeExecutionBins.ts
+engine/src/render/surface/NativeSurface.ts
 
-OEngine/src/debug/GpuFrameCounters.ts
-OEngine/src/debug/GpuReadbackRing.ts
-OEngine/src/debug/RenderDebugView.ts
-OEngine/src/debug/profiling/**
+engine/src/debug/GpuFrameCounters.ts
+engine/src/debug/GpuReadbackRing.ts
+engine/src/debug/RenderDebugView.ts
+engine/src/debug/profiling/**
 
-OEngine/src/gpu/GraphicsContext.ts
-OEngine/src/gpu/VirtualGeometryResidency.ts
-OEngine/src/gpu/GeometryPageStreamingRuntime.ts
-OEngine/src/gpu/TextureResidency.ts
+engine/src/gpu/GraphicsContext.ts
+engine/src/gpu/VirtualGeometryResidency.ts
+engine/src/gpu/GeometryPageStreamingRuntime.ts
+engine/src/gpu/TextureResidency.ts
 
-OEngine/src/render/pipeline/RendererCore.ts
-OEngine/src/render/RendererConfig.ts
-OEngine/src/render/vsm/VsmSettings.ts
-OEngine/src/render/ao/AmbientOcclusionSettings.ts
+engine/src/render/pipeline/RendererCore.ts
+engine/src/render/RendererConfig.ts
+engine/src/render/vsm/VsmSettings.ts
+engine/src/render/ao/AmbientOcclusionSettings.ts
 
-OEngine/src/addons/inspector/**
-OEngine/src/addons/debug/RendererDebugConfig.ts
-OEngine/package.json
+engine/src/addons/inspector/**
+engine/src/addons/debug/RendererDebugConfig.ts
+engine/package.json
 ```
 
 这份列表的目的不是要求全部重写，而是明确：

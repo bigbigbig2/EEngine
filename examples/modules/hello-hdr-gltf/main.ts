@@ -1,9 +1,10 @@
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { createDevToolsHost, DEMO_CAPTURE_BUDGET } from "../../shared/devtools-host.ts";
-import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
+import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import {
   buildVirtualGeometrySceneSourceV1,
   load_oegpack_product,
+  loadProductModel,
   load_environment_map,
   parseOegPackSceneManifestV4,
   OrbitControls,
@@ -11,15 +12,15 @@ import {
   ProjectionMappingType,
   Renderer,
   Scene
-} from "../../../OEngine/src/index.ts";
-import type { PreparedSceneMaterials } from "../../../OEngine/src/index.ts";
-import { ImageTextureSource } from "../../../OEngine/src/assets/ImageTextureSource.ts";
-import { imageTextureHash } from "../../../OEngine/src/assets/ImageTextureProduct.ts";
-import { MATERIAL_TEXTURE_PROPERTIES } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
-import { parseGltfMaterial } from "../../../OEngine/src/loaders/gltf/gltfMaterials.ts";
-import { textureFromGltf } from "../../../OEngine/src/loaders/gltf/gltfTextures.ts";
-import { ShadeImage } from "../../../OEngine/src/texture/ShadeImage.ts";
-import { ShadeTexture } from "../../../OEngine/src/texture/ShadeTexture.ts";
+} from "../../../engine/src/index.ts";
+import type { ModelAsset, ModelInstance } from "../../../engine/src/index.ts";
+import { ImageTextureSource } from "../../../engine/src/assets/ImageTextureSource.ts";
+import { imageTextureHash } from "../../../engine/src/assets/ImageTextureProduct.ts";
+import { MATERIAL_TEXTURE_PROPERTIES } from "../../../engine/src/assets/PcMaterialTextures.ts";
+import { parseGltfMaterial } from "../../../engine/src/loaders/gltf/gltfMaterials.ts";
+import { textureFromGltf } from "../../../engine/src/loaders/gltf/gltfTextures.ts";
+import { TextureImage } from "../../../engine/src/texture/TextureImage.ts";
+import { Texture } from "../../../engine/src/texture/Texture.ts";
 
 const element = <T extends HTMLElement>(id: string): T => {
   const value = document.getElementById(id);
@@ -45,11 +46,11 @@ const resetCamera = element<HTMLButtonElement>("reset-camera");
 
 const scene = new Scene();
 const camera = new PerspectiveCamera();
-camera.fov_degrees = 45;
+camera.fovDegrees = 45;
 camera.near = 0.001;
 camera.far = 10;
-camera.transform.position.set(-0.045, 0.052, 0.058);
-camera.transform.lookAt({ x: 0, y: 0.033, z: 0 });
+camera.position.set(-0.045, 0.052, 0.058);
+camera.lookAt({ x: 0, y: 0.033, z: 0 });
 const orbit = new OrbitControls(camera, canvas);
 orbit.target.set(0, 0.033, 0);
 orbit.enableDamping = true;
@@ -66,7 +67,8 @@ let lastTime = performance.now();
 let lastFpsTime = lastTime;
 let submittedFrameAtSample = 0;
 let activeAsset: Awaited<ReturnType<typeof load_oegpack_product>> | undefined;
-let pendingMaterials: PreparedSceneMaterials | undefined;
+let model: ModelAsset | undefined;
+let modelInstance: ModelInstance | undefined;
 const imageSources = new Set<ImageTextureSource>();
 const loadAbort = new AbortController();
 const startupMarks: Record<string, number> = {};
@@ -104,12 +106,13 @@ function diagnosticReport() {
       width: source.directory.width,
       height: source.directory.height,
       mipCount: source.directory.mipCount,
-      fullChain: source.directory.mipCount ===
+      fullChain:
+        source.directory.mipCount ===
         Math.floor(Math.log2(Math.max(source.directory.width, source.directory.height))) + 1,
       planes: source.directory.planes.map((plane) => ({ semantic: plane.semantic, target: plane.target }))
     })),
     camera: {
-      position: [camera.transform.position.x, camera.transform.position.y, camera.transform.position.z],
+      position: [camera.position.x, camera.position.y, camera.position.z],
       target: [orbit.target.x, orbit.target.y, orbit.target.z]
     },
     renderState: renderer
@@ -192,8 +195,13 @@ function markStartup(name: string): void {
 
 function releaseScene(): void {
   loadAbort.abort();
-  pendingMaterials?.cancel();
-  pendingMaterials = undefined;
+  if (modelInstance) {
+    scene.remove(modelInstance);
+    modelInstance.dispose();
+    modelInstance = undefined;
+  }
+  model?.release();
+  model = undefined;
   activeAsset?.release();
   activeAsset = undefined;
   renderer?.destroy();
@@ -240,8 +248,8 @@ function updateExposure(): void {
 }
 
 function resetView(): void {
-  camera.transform.position.set(-0.045, 0.052, 0.058);
-  camera.transform.lookAt({ x: 0, y: 0.033, z: 0 });
+  camera.position.set(-0.045, 0.052, 0.058);
+  camera.lookAt({ x: 0, y: 0.033, z: 0 });
   camera.update();
   orbit.target.set(0, 0.033, 0);
   orbit.reset();
@@ -254,7 +262,7 @@ function frame(time: number): void {
   const delta = Math.min(Math.max((time - lastTime) / 1000, 0), 0.1);
   lastTime = time;
   orbit.update(delta);
-  renderer.render(camera, scene, delta);
+  renderer.render(scene, camera, delta);
   if (!canvas.dataset.refinement) {
     const refinement = renderer.sceneRefinementEvidence(scene);
     if (refinement?.phase === "view-settled") {
@@ -304,7 +312,7 @@ async function start(): Promise<void> {
     const response = await fetch(`${base}scene.materials.json`, { signal: loadAbort.signal });
     if (!response.ok) throw new Error(`无法读取预烘焙材质清单 (${response.status})`);
     const manifest = await response.json();
-    if (manifest.schema !== "oengine-image-scene-materials-v2") {
+    if (manifest.schema !== "eengine-image-scene-materials-v2") {
       throw new Error("Expected schema4 image scene; recook required");
     }
     const sceneResponse = await fetch(`${base}${manifest.geometryManifest}`, { signal: loadAbort.signal });
@@ -318,11 +326,14 @@ async function start(): Promise<void> {
     return { manifest, sceneManifest, sceneBytes };
   })();
   const geometryReady = catalogReady.then(async ({ sceneManifest, sceneBytes }) => {
-    const asset = await load_oegpack_product({
-      kind: "http-range",
-      url: `${base}${sceneManifest.packs[0]!.uri}`,
-      init: { signal: loadAbort.signal }
-    }, { manifest: sceneBytes, signal: loadAbort.signal, verifyPageSha256: false });
+    const asset = await load_oegpack_product(
+      {
+        kind: "http-range",
+        url: `${base}${sceneManifest.packs[0]!.uri}`,
+        init: { signal: loadAbort.signal }
+      },
+      { manifest: sceneBytes, signal: loadAbort.signal, verifyPageSha256: false }
+    );
     if (loadAbort.signal.aborted) {
       asset.release();
       loadAbort.signal.throwIfAborted();
@@ -376,7 +387,7 @@ async function start(): Promise<void> {
     };
   }
   const images = Array.from({ length: manifest.source.images }, () =>
-    ShadeImage.fromEncodedImage(new ArrayBuffer(0), "image/png")
+    TextureImage.fromEncodedImage(new ArrayBuffer(0), "image/png")
   );
   const textures = manifest.gltf.textures.map((texture: any) =>
     textureFromGltf(texture, images, manifest.gltf.samplers)
@@ -386,7 +397,11 @@ async function start(): Promise<void> {
   await Promise.all(
     manifest.products.map(async (product: { uri: string; identity: string; byteLength: number }) => {
       const source = await ImageTextureSource.open(
-        new URL(base + product.uri, location.href).href, product.identity, product.byteLength, loadAbort.signal);
+        new URL(base + product.uri, location.href).href,
+        product.identity,
+        product.byteLength,
+        loadAbort.signal
+      );
       if (disposed || loadAbort.signal.aborted) {
         source.close();
         loadAbort.signal.throwIfAborted();
@@ -402,27 +417,27 @@ async function start(): Promise<void> {
     for (const property of MATERIAL_TEXTURE_PROPERTIES) {
       const binding = bindings[property];
       if (!binding) continue;
-      const identity = manifest.products.find((candidate: { uri: string; identity: string }) => candidate.uri === binding.uri)?.identity;
+      const identity = manifest.products.find(
+        (candidate: { uri: string; identity: string }) => candidate.uri === binding.uri
+      )?.identity;
       const product = identity ? products.get(identity) : undefined;
       const sampler = textures[binding.textureIndex];
       if (!product || !sampler) throw new Error(`预烘焙材质 ${materialIndex} 缺少 ${property} 纹理`);
-      const texture = ShadeTexture.fromImageSource(product);
-      for (const name of ["minFilter", "magFilter", "mipmapFilter", "wrapS", "wrapT", "wrapR", "dimensions"] as const)
+      const texture = Texture.fromImageSource(product);
+      for (const name of [
+        "minFilter",
+        "magFilter",
+        "mipmapFilter",
+        "wrapS",
+        "wrapT",
+        "wrapR",
+        "dimensions"
+      ] as const)
         texture[name] = sampler[name];
       material[property] = texture;
     }
   }
-  const prepared = await renderer.prepareVirtualGeometryMaterials(
-    materials, manifest.instanceProfiles, loadAbort.signal
-  );
-  if (loadAbort.signal.aborted) {
-    prepared.cancel();
-    loadAbort.signal.throwIfAborted();
-  }
-  pendingMaterials = prepared;
   markStartup("materials-started");
-  void prepared.texturesReady.then(() => markStartup("textures-ready"), fail);
-  void prepared.programsReady.then(() => markStartup("material-pipelines-ready"), fail);
   const asset = await geometryReady;
   scene.lights.environment = await environmentReady;
   loadAbort.signal.throwIfAborted();
@@ -436,34 +451,33 @@ async function start(): Promise<void> {
     hasNormal: (mask & (1 << 1)) !== 0,
     hasTangent: (mask & (1 << 2)) !== 0
   };
-  const residency = await renderer.uploadProductScene(scene, asset, ({ descriptor }) => {
-    const profiles = Array.from({ length: descriptor.assetRecords.byteLength / 128 }, () => profile);
-    const instances = sceneManifest.instances.map((instance, index) => ({
-      assetIndex: sceneManifest.assets[instance.asset]!.assetRecordIndex,
-      materialIndex: manifest.instanceMaterials[index] ?? 0,
-      transform: instance.transform,
-      flags: instance.flags
-    }));
-    return buildVirtualGeometrySceneSourceV1(descriptor, profiles, instances, materials, {
-      fitHeight: 0.065,
-      fitBase: [0, 0, 0]
-    });
-  }, {
-    signal: loadAbort.signal,
-    materials: pendingMaterials,
-    residency: {
-      requestedProfile: "HighEnd",
-      configuredCapacityBytes: 128 * 1024 * 1024,
-      configuredBankBytes: 32 * 1024 * 1024
+  model = await loadProductModel(
+    asset,
+    ({ descriptor }) => {
+      const profiles = Array.from({ length: descriptor.assetRecords.byteLength / 128 }, () => profile);
+      const instances = sceneManifest.instances.map((instance, index) => ({
+        assetIndex: sceneManifest.assets[instance.asset]!.assetRecordIndex,
+        materialIndex: manifest.instanceMaterials[index] ?? 0,
+        transform: instance.transform,
+        flags: instance.flags
+      }));
+      return buildVirtualGeometrySceneSourceV1(descriptor, profiles, instances, materials, {
+        fitHeight: 0.065,
+        fitBase: [0, 0, 0]
+      });
+    },
+    {
+      signal: loadAbort.signal
     }
-  });
-  pendingMaterials = undefined;
+  );
+  modelInstance = model.instantiate();
+  scene.add(modelInstance);
+  await renderer.prepare(scene);
+  markStartup("textures-ready");
+  markStartup("material-pipelines-ready");
   markStartup("scene-published");
   loadAbort.signal.throwIfAborted();
-  void residency.settled().then(
-    () => undefined,
-    fail
-  );
+  void model.whenContentReady().then(() => undefined, fail);
   running = true;
   lastTime = performance.now();
   lastFpsTime = lastTime;
@@ -493,34 +507,40 @@ panelToggle.addEventListener("click", () => {
   panelToggle.setAttribute("aria-expanded", String(!collapsed));
   panelToggle.textContent = collapsed ? "+" : "−";
 });
-toneMapping.addEventListener("change", () => renderer?.setToneMapping(toneMapping.value as "engine" | "neutral" | "aces" | "reinhard"));
+toneMapping.addEventListener("change", () =>
+  renderer?.setToneMapping(toneMapping.value as "engine" | "neutral" | "aces" | "reinhard")
+);
 exposure.addEventListener("input", updateExposure);
 backgroundIntensity.addEventListener("input", updateBackground);
 backgroundBlur.addEventListener("input", updateBackground);
 resetCamera.addEventListener("click", resetView);
 window.addEventListener("resize", resize);
-window.addEventListener("pagehide", () => {
-  devtoolsHost?.disposeUi();
-  disposed = true;
-  running = false;
-  orbit.dispose();
-  releaseScene();
-}, { once: true });
+window.addEventListener(
+  "pagehide",
+  () => {
+    devtoolsHost?.disposeUi();
+    disposed = true;
+    running = false;
+    orbit.dispose();
+    releaseScene();
+  },
+  { once: true }
+);
 
 if (diagnosticHost) {
   devtoolsHost = createDevToolsHost({
     renderer: () => renderer,
-    report: () => lastReport ? { ...lastReport, disposed, teardown, failure } : diagnosticReport(),
+    report: () => (lastReport ? { ...lastReport, disposed, teardown, failure } : diagnosticReport()),
     release: releaseDiagnostic,
     setCamera(position, target, cut) {
-      camera.transform.position.set(...position);
+      camera.position.set(...position);
       orbit.target.set(...target);
       orbit.reset();
       camera.update();
       if (cut) renderer?.invalidateTemporalHistory();
     },
     closeView() {
-      camera.transform.position.set(-0.024, 0.043, 0.034);
+      camera.position.set(-0.024, 0.043, 0.034);
       orbit.target.set(0, 0.033, 0);
       orbit.reset();
       camera.update();

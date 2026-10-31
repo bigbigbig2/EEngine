@@ -138,9 +138,9 @@ verifies:
   files:
     - examples/integrated/dungeon-warkarma-texture-compression/main.ts
     - examples/integrated/dungeon-warkarma-texture-compression/cooked-scene.ts
-    - OEngine/src/gpu/GraphicsContext.ts
-    - OEngine/src/shaders/native_surface.ts
-    - OEngine/src/shaders/vsm_receiver_demand.ts
+    - engine/src/gpu/GraphicsContext.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/vsm_receiver_demand.ts
     - validation/tools/run-dungeon-performance.mjs
     - validation/tools/analyze-dungeon-performance.mjs
 ---
@@ -235,7 +235,7 @@ stage 名称不是算法精确边界：native-surface 包含分 bin 管理；VSM
 
 ### Native winner shading：第一 GPU 优先级
 
-GPU counter 的独立诊断轮每帧 shadedPixels=2073600；对应固定近景 Dungeon 自身约 188 万 pixels。native shader 包括 VisibilityKey 解码、meshlet/几何访问、重建插值与导数、材质纹理、PBR、天空 diffuse/specular IBL、太阳 irradiance、VSM query/PCF、曝光与色彩输出。源码 ${source("OEngine/src/shaders/native_surface.ts", 313)}、${source("OEngine/src/shaders/native_surface_lighting.ts", 42)}、${source("OEngine/src/shaders/vsm_sampling.ts", 81)}。
+GPU counter 的独立诊断轮每帧 shadedPixels=2073600；对应固定近景 Dungeon 自身约 188 万 pixels。native shader 包括 VisibilityKey 解码、meshlet/几何访问、重建插值与导数、材质纹理、PBR、天空 diffuse/specular IBL、太阳 irradiance、VSM query/PCF、曝光与色彩输出。源码 ${source("engine/src/shaders/native_surface.ts", 313)}、${source("engine/src/shaders/native_surface_lighting.ts", 42)}、${source("engine/src/shaders/vsm_sampling.ts", 81)}。
 
 GPU 原生着色在 scale50 降至 2.345 ms，scale75 为 5.712 ms；默认重复为 9.157 ms，说明像素相关成本高度重要。当前没有 shader occupancy、寄存器 spill、L2 命中、实际 DRAM 吞吐硬件计数器，**不能进一步宣判是纯 ALU bound、带宽 bound 或单一纹理 bound**。应先在同质量条件下拆量 reconstruction / material samples / IBL / sunlight / PCF，再决定优化。当前路径是 native GPU code 与 execution bins，不应恢复材质 VM 或每材质全屏扫描。
 
@@ -243,9 +243,9 @@ GPU 原生着色在 scale50 降至 2.345 ms，scale75 为 5.712 ms；默认重�
 
 静态暂停读回 demand header 为 fine323–324 / written437–438 / overflow0；dirtyHeader written=0 / overflow0；casterHeader written=0 / failure0 / dirty_count0。该瞬间没有脏页需重绘，并不代表整个测试永远无脏页。独立 shadow stage 仍约 2.50 ms，其中 receiver demand 约 1.78 ms。另有约数毫秒的 query/PCF 费用融合在 native 着色中。
 
-receiver demand 每个有效 receiver 像素读取 depth/key、解码 meshlet、读取 instance flags、重建 world/clip/page，最终 atomicOr 到 requested bitset：${source("OEngine/src/shaders/vsm_receiver_demand.ts", 52)}。本相机大面积墙体落在少数页，atomic 地址集中可能有竞争，这是**待验证推断**。优先研究保持完整 receiver 覆盖的 workgroup 去重/聚合和查询成本，必须保留溢出、dirty、提交/中止/重试语义；不能靠漏像素、减少必需 demand 或恢复 GPU→CPU→GPU 控制换速度。
+receiver demand 每个有效 receiver 像素读取 depth/key、解码 meshlet、读取 instance flags、重建 world/clip/page，最终 atomicOr 到 requested bitset：${source("engine/src/shaders/vsm_receiver_demand.ts", 52)}。本相机大面积墙体落在少数页，atomic 地址集中可能有竞争，这是**待验证推断**。优先研究保持完整 receiver 覆盖的 workgroup 去重/聚合和查询成本，必须保留溢出、dirty、提交/中止/重试语义；不能靠漏像素、减少必需 demand 或恢复 GPU→CPU→GPU 控制换速度。
 
-PCF1×1 对照 native shading P50 7.057 ms，默认前/后轮为 8.358 / 9.157 ms；PCF1 全 GPU 18.29 ms，仍超 16.67 ms。缩小 taps 可以定位采样成本，但改变阴影滤波质量，不是免费优化。太阳路径只按 ReceivesShadow 决定调用 VSM，没有先按背光面排除：${source("OEngine/src/shaders/native_surface_lighting.ts", 43)}；是否可以跳过必须先证明法线、双面、BRDF 与能量语义，暂不作改动。
+PCF1×1 对照 native shading P50 7.057 ms，默认前/后轮为 8.358 / 9.157 ms；PCF1 全 GPU 18.29 ms，仍超 16.67 ms。缩小 taps 可以定位采样成本，但改变阴影滤波质量，不是免费优化。太阳路径只按 ReceivesShadow 决定调用 VSM，没有先按背光面排除：${source("engine/src/shaders/native_surface_lighting.ts", 43)}；是否可以跳过必须先证明法线、双面、BRDF 与能量语义，暂不作改动。
 
 ### FSR：在 100% 内部分辨率仍有显著成本
 
@@ -316,9 +316,9 @@ ${table(
   ]
 )}
 
-反馈路径存在对象解包、字段校验、字符串Map key、去重、排序，随后同一包再处理residency touch：${source("OEngine/src/gpu/GeometryPageDemandAbiV1.ts", 233)}、${source("OEngine/src/gpu/GeometryPageStreamingRuntime.ts", 260)}、${source("OEngine/src/gpu/GeometryPageStreamingRuntime.ts", 398)}。稳态几何无上传、pending0时该工作仍持续。应研究数据导向解包/去重和驻留用量反馈频率，但不能删除eviction正确性必需的usage反馈。
+反馈路径存在对象解包、字段校验、字符串Map key、去重、排序，随后同一包再处理residency touch：${source("engine/src/gpu/GeometryPageDemandAbiV1.ts", 233)}、${source("engine/src/gpu/GeometryPageStreamingRuntime.ts", 260)}、${source("engine/src/gpu/GeometryPageStreamingRuntime.ts", 398)}。稳态几何无上传、pending0时该工作仍持续。应研究数据导向解包/去重和驻留用量反馈频率，但不能删除eviction正确性必需的usage反馈。
 
-示例 snapshot 会对runtime全部材质调用materialTextureLeaves，而这个helper调用compileCanonicalMaterial，再进入compileAppearanceGraph：${source("examples/integrated/dungeon-warkarma-texture-compression/main.ts", 156)}、${source("OEngine/src/assets/PcMaterialTextures.ts", 49)}。它来自面板刷新及测试report轮询，并不是每帧重新创建GPU管线。应按实际材质/发布revision复用统计结果，减少重复图编译，先优化低风险诊断成本。
+示例 snapshot 会对runtime全部材质调用materialTextureLeaves，而这个helper调用compileCanonicalMaterial，再进入compileAppearanceGraph：${source("examples/integrated/dungeon-warkarma-texture-compression/main.ts", 156)}、${source("engine/src/assets/PcMaterialTextures.ts", 49)}。它来自面板刷新及测试report轮询，并不是每帧重新创建GPU管线。应按实际材质/发布revision复用统计结果，减少重复图编译，先优化低风险诊断成本。
 
 默认重复240帧窗口的API observer记录560次createBindGroup，合计同步host10.625ms，约2.33次/提交帧；没有createShaderModule/createComputePipeline/createRenderPipeline。已有descriptor/cache代码仍花CPU，但不能无证据地再加通用cache。观察器也有开销；该host时间只是API调用时长，非完整驱动工作。
 
@@ -326,11 +326,11 @@ ${table(
 
 ${table(["资源 / 指标", "MiB", "含义"], memoryRows)}
 
-引擎全局统计入口 ${source("OEngine/src/gpu/GraphicsContext.ts", 327)} 未合并几何全局budget，也没有完整纳入Renderer持有的VSM、FSR历史、时域identity及大气资源。API账本与面板相差约1911.64MiB。必须保留多个维度：allocated capacity、logical/resident payload、retiring、driver resident，不能用其中一个替另一个。
+引擎全局统计入口 ${source("engine/src/gpu/GraphicsContext.ts", 327)} 未合并几何全局budget，也没有完整纳入Renderer持有的VSM、FSR历史、时域identity及大气资源。API账本与面板相差约1911.64MiB。必须保留多个维度：allocated capacity、logical/resident payload、retiring、driver resident，不能用其中一个替另一个。
 
 本次所有纹理格式都完成字节核算；早期工具漏了rgba32uint，raw仍保留null，analysis从尺寸/format重建63.28MiB，原始数据未改写。API账本追踪显式create/destroy，nominal texture bytes未加driver alignment，自动GC、后端lazy allocation、swapchain和pipeline内存也不在其中。修正后的512MiB复测每个未destroy资源的WeakRef均alive，没有账本中已GC但未destroy的资源。因此资源规格账本与Windows专用显存差值不能自动当泄漏。
 
-默认几何resident slots占306.00MiB（1207pages，包括381pinned），累计真实上传仅28.97MiB，未evict/reload，slot内有效载荷约9.47%。1536MiB bank容量的slot占用约19.92%，真实上传约1.89%。这是小几何Product与固定page容量/packing的放大问题，不能把306MiB误称全部有效几何数据。源码page/profile容量与metadata分配 ${source("OEngine/src/gpu/GeometryProductResidencyProfile.ts", 7)}、${source("OEngine/src/gpu/GeometryProductMultiRuntime.ts", 252)}；示例显式128MiBmetadata ${source("examples/integrated/dungeon-warkarma-texture-compression/cooked-scene.ts", 149)}。
+默认几何resident slots占306.00MiB（1207pages，包括381pinned），累计真实上传仅28.97MiB，未evict/reload，slot内有效载荷约9.47%。1536MiB bank容量的slot占用约19.92%，真实上传约1.89%。这是小几何Product与固定page容量/packing的放大问题，不能把306MiB误称全部有效几何数据。源码page/profile容量与metadata分配 ${source("engine/src/gpu/GeometryProductResidencyProfile.ts", 7)}、${source("engine/src/gpu/GeometryProductMultiRuntime.ts", 252)}；示例显式128MiBmetadata ${source("examples/integrated/dungeon-warkarma-texture-compression/cooked-scene.ts", 149)}。
 
 修正格式核算后的资源账本首次可用前观测峰值2350.04MiB，整个默认测试生命周期峰值2423.45MiB（含开关/reset事务时重叠资源）；512MiB复测相应峰值1326.04/1399.45MiB。它们不是driver VRAM峰值。主基线所有OS采样的working set峰值1988MiB、private commit峰值4249MiB；该6秒采样峰值只是观察到的下界，不保证捕获短暂上传/事务峰值。
 
@@ -386,7 +386,7 @@ ${table(
   ]
 )}
 
-主加载sampling时长16.703s，其中SubtleCrypto.digest self2151.57ms，LZ4 decode330.05ms，GC118.50ms，writeTextureProductPlane100.65ms。GPU审计在首次可用时记录1907次hash、644487648B（614.63MiB）hash输入，总promise elapsed2225.72ms（重叠不能直接当墙钟节约）。raw保留每次bytes/at/elapsed。TextureProduct、package section、runtime chunk、geometry page分别校验，重复扫描/拷贝是可信候选成本：${source("OEngine/src/assets/RuntimeAssetPackage.ts", 431)}、${source("OEngine/src/assets/RuntimeAssetManifestV2.ts", 274)}、${source("OEngine/src/assets/TextureProduct.ts", 482)}。不能直接删掉完整性校验，应先建立各层验证覆盖，避免已验证字节重复扫描，隔离主线程同步复制，再测。
+主加载sampling时长16.703s，其中SubtleCrypto.digest self2151.57ms，LZ4 decode330.05ms，GC118.50ms，writeTextureProductPlane100.65ms。GPU审计在首次可用时记录1907次hash、644487648B（614.63MiB）hash输入，总promise elapsed2225.72ms（重叠不能直接当墙钟节约）。raw保留每次bytes/at/elapsed。TextureProduct、package section、runtime chunk、geometry page分别校验，重复扫描/拷贝是可信候选成本：${source("engine/src/assets/RuntimeAssetPackage.ts", 431)}、${source("engine/src/assets/RuntimeAssetManifestV2.ts", 274)}、${source("engine/src/assets/TextureProduct.ts", 482)}。不能直接删掉完整性校验，应先建立各层验证覆盖，避免已验证字节重复扫描，隔离主线程同步复制，再测。
 
 原生appearance异步pipeline从create到resolve有3.99–4.29s，某些geometry pipelines约3.37s。这是promise延迟，包含驱动队列、并发编译及等待，不是函数同步CPU耗时，更不能把所有pipeline延迟加总成加载时间。稳态无新pipeline创建。加载优先看预热/去除重复构建与初始化并行关系，不能引入材质VM换管线数量。
 

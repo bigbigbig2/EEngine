@@ -5,64 +5,59 @@ owner: frame-runtime
 state: current
 verifies:
   files:
-    - OEngine/src/gpu/PipelineCompilationQueue.ts
-    - OEngine/src/gpu/PreparedPipeline.ts
-    - OEngine/src/gpu/GPUDescriptorCaches.ts
-    - OEngine/src/render/SceneRefinement.ts
-    - OEngine/src/render/FrameCoordinator.ts
-    - OEngine/src/render/pipeline/RendererCore.ts
-    - OEngine/src/render/program/FrameProgramLowering.ts
-    - OEngine/src/render/lighting/FinalPixelLightingPublication.ts
-    - OEngine/src/gpu/GpuVsmFilterAbi.ts
-    - OEngine/src/render/vsm/VsmFilterNoise.ts
-    - OEngine/src/shaders/native_resolved_position.ts
-    - OEngine/src/render/temporal/GpuRadiometryPass.ts
-    - OEngine/src/render/temporal/ExposureSettings.ts
-    - OEngine/src/render/passes/fsr3/Fsr3AccumulatePass.ts
-    - OEngine/src/render/passes/fsr3/Fsr3AccumulateShader.ts
-    - OEngine/src/render/passes/fsr3/Fsr3RcasPass.ts
-    - OEngine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
-    - OEngine/src/render/temporal/NativeTemporalSeed.ts
-    - OEngine/src/render/lighting/LocalLightWorkGenerator.ts
-    - OEngine/src/render/passes/fsr3/Fsr3PrepareInputsPass.ts
-    - OEngine/src/render/environment/PhysicalSkyIblResources.ts
+    - engine/src/gpu/PipelineCompilationQueue.ts
+    - engine/src/gpu/PreparedPipeline.ts
+    - engine/src/gpu/GPUDescriptorCaches.ts
+    - engine/src/render/SceneRefinement.ts
+    - engine/src/render/FrameCoordinator.ts
+    - engine/src/render/pipeline/RendererCore.ts
+    - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/render/lighting/FinalPixelLightingPublication.ts
+    - engine/src/gpu/GpuVsmFilterAbi.ts
+    - engine/src/render/vsm/VsmFilterNoise.ts
+    - engine/src/shaders/native_resolved_position.ts
+    - engine/src/render/temporal/GpuRadiometryPass.ts
+    - engine/src/render/temporal/ExposureSettings.ts
+    - engine/src/render/passes/fsr3/Fsr3AccumulatePass.ts
+    - engine/src/render/passes/fsr3/Fsr3AccumulateShader.ts
+    - engine/src/render/passes/fsr3/Fsr3RcasPass.ts
+    - engine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
+    - engine/src/render/temporal/NativeTemporalSeed.ts
+    - engine/src/render/lighting/LocalLightWorkGenerator.ts
+    - engine/src/render/passes/fsr3/Fsr3PrepareInputsPass.ts
+    - engine/src/render/environment/PhysicalSkyIblResources.ts
     - examples/integrated/dungeon-warkarma-texture-compression/frame-pacing.ts
-    - OEngine/src/render/program/FrameProgram.ts
-    - OEngine/src/render/RendererConfig.ts
-    - OEngine/src/render/ao/AmbientOcclusionSettings.ts
-    - OEngine/src/render/reflections
-    - OEngine/src/render/DynamicResolutionScaling.ts
-    - OEngine/src/render/RenderFeatureRegistry.ts
-    - OEngine/src/render/surface/SurfacePresentPass.ts
-    - OEngine/src/render/surface/DisplayColorGrading.ts
-    - OEngine/src/render/passes/SharedColorPyramidPass.ts
-    - OEngine/src/render/passes/ColorGradingPass.ts
-    - OEngine/src/render/passes/MotionBlurPass.ts
+    - engine/src/render/program/FrameProgram.ts
+    - engine/src/render/RendererConfig.ts
+    - engine/src/render/ao/AmbientOcclusionSettings.ts
+    - engine/src/render/reflections
+    - engine/src/render/surface/SurfacePresentPass.ts
+    - engine/src/render/surface/DisplayColorGrading.ts
 ---
 
 # Frame Runtime
 
 ## 当前源码接线
 
-2026-10-16：生产PSO由各owner持有准确descriptor并显式异步准备；Appearance、Native raster、SSSR及固定compute/render共享device级最多16个编译credit。Renderer按实际场景与启用profile在history/FrameCoordinator事务前gate，pending不提交帧，失败保留最后已提交状态并由`retryPipelinePreparation(scene)`显式重试；device loss撤销等待和进行中结果，旧代late resolve不回填。生产encode只消费`requirePrepared`，没有同步miss补编译。初始化可与Cooked目录/mandatory IO重叠；Native材质初始snapshot按实际SSSR设置及lit需求选择reflection profile，避免首帧从off重复准备；SSSR owner仍按真实scene需求创建/退休。`initializationEvidence(scene)`区分真实首completed、scene/view、lower、encode、finish、submit、queue completion与编译/cache统计，queue/compile累计wall观察不是GPU timestamp。准确范围、集中完整场景测量、原失败与剩余限制只读[GRS执行](../next-execution/eengine-geometry-residency-startup-execution-2026-10.md)。
+2026-10-16：生产PSO由各owner持有准确descriptor并显式异步准备；Appearance、Native raster、SSSR及固定compute/render共享device级最多16个编译credit。Renderer按实际场景与启用profile在history/FrameCoordinator事务前gate，pending不提交帧，失败保留最后已提交状态并由`retryPipelinePreparation(scene)`显式重试；device loss撤销等待和进行中结果，旧代late resolve不回填。生产encode只消费`requirePrepared`，没有同步miss补编译。初始化可与Cooked目录/mandatory IO重叠；Native材质初始snapshot按实际SSSR设置及lit需求选择reflection profile，避免首帧从off重复准备；SSSR owner仍按真实scene需求创建/退休。`initializationEvidence(scene)`区分真实首completed、scene/view、lower、encode、finish、submit、queue completion与编译/cache统计，queue/compile累计wall观察不是GPU timestamp。准确范围、集中完整场景测量、原失败与剩余限制只读[GRS执行](../implementation/eengine-geometry-residency-startup-execution-2026-10.md)。
 
 2026-10-13：VSM圆盘滤波的完整64相位STBN及256-entry旋转表存于FinalPixelLighting buffer的不可变tail，复用现有binding；每个fenced allocation创建时上传一次，稳定帧不复制该段。Native采样constants发布当前tail word offset与提交frame相位；AA-off固定相位零。point/gather/零半径/无VSM不分配噪声GPU段；最多3份1,050,624B段，prepare/abort/retry/模式切换/resize/empty/device loss/最后consumer fence退休由共享物理owner闭合。Loader只保留CPU资产，不持有GPU对象。
 
 核对日期：2026-10-15，底座复查基线`2caf5fe2`，后续AO/SSSR增量见下文。这里记录当前owner与主链注册；实际验证结果及阶段状态只在对应模块执行计划。
 
-[RendererCore](../../OEngine/src/render/pipeline/RendererCore.ts) 创建 FrameCoordinator、SurfaceV4、LocalLightWorkGenerator、NativeTemporalSeed 等长期 owners。[FrameProgramLowering](../../OEngine/src/render/program/FrameProgramLowering.ts) 将场景产品逐帧绑定到缓存 FrameGraph，连接最终 winner/depth→LocalLightWork→native Surface→Temporal/FSR3。
+[RendererCore](../../engine/src/render/pipeline/RendererCore.ts) 创建 FrameCoordinator、NativeSurface、LocalLightWorkGenerator、NativeTemporalSeed 等长期 owners。[FrameProgramLowering](../../engine/src/render/program/FrameProgramLowering.ts) 将场景产品逐帧绑定到缓存 FrameGraph，连接最终 winner/depth→LocalLightWork→native Surface→Temporal/FSR3。
 
-FrameProgram的实际stage/product及lowering决定当前功能依赖；独立RenderFeatureRegistry类没有进入这条生产选择链。Renderer以显式renderScale改变内部尺寸并选择Native/FSR域，DynamicResolutionScaling类未接入实际反馈控制。SSSR已有生产stage；GI/透明/局部体积效果仍无生产stage，仅存在数据owner、reference或debug名字不算接入。
+FrameProgram的实际stage/product及lowering决定当前功能依赖；未接入的独立RenderFeatureRegistry已删除。Renderer以显式renderScale改变内部尺寸并选择Native/FSR域，未接入的DynamicResolutionScaling类已删除，未因此增加自动反馈控制。SSSR已有生产stage；GI/透明/局部体积效果仍无生产stage，仅存在数据owner、reference或debug名字不算接入。
 
-2026-10-15：Renderer按有效lit/非空/正strength需求惰性创建SssrRuntime，等待整Native物理profile和算法PSO就绪再admit帧。FrameProgram将最终Depth、Native receiver/H、Seed/response/完整identity及GPU曝光连接到同一encoder中的SSSR宏，宏版本化其真实私有depth/history owner；corrected opaque由FrameGraph持有并借给SSR，进入Sky/Aerial及Native/FSR/bypass后续链。数值设置晚绑定，strength正值编辑仅reset颜色、保SSR累计，其他反射参数/cut/extent变化重置相应历史；成功submit才提交SSR phase、矩阵与配置签名。off/empty/all-unlit成功切换后退休资源并释放debug绑定，abort/retry不前移角色，恢复保desired设置。实际验证及成本只读[SSSR执行§5](../next-execution/eengine-sssr-execution-2026-10.md#5-ssr-2-生产接入与逐项复核2026-10-15)。
+2026-10-15：Renderer按有效lit/非空/正strength需求惰性创建SssrRuntime，等待整Native物理profile和算法PSO就绪再admit帧。FrameProgram将最终Depth、Native receiver/H、Seed/response/完整identity及GPU曝光连接到同一encoder中的SSSR宏，宏版本化其真实私有depth/history owner；corrected opaque由FrameGraph持有并借给SSR，进入Sky/Aerial及Native/FSR/bypass后续链。数值设置晚绑定，strength正值编辑仅reset颜色、保SSR累计，其他反射参数/cut/extent变化重置相应历史；成功submit才提交SSR phase、矩阵与配置签名。off/empty/all-unlit成功切换后退休资源并释放debug绑定，abort/retry不前移角色，恢复保desired设置。实际验证及成本只读[SSSR执行§5](../implementation/eengine-sssr-execution-2026-10.md#5-ssr-2-生产接入与逐项复核2026-10-15)。
 
-2026-10-14：AO设置是Renderer设备无关desired快照，普通帧捕获后通过SceneFrameBindings晚绑定；图key仅增加有效quality/denoise，off归一化。实际AO内容签名与最后成功submit的签名分开，变化只失效color/当前颜色后端，不标camera cut、不动Seed identity/HZB/VSM/曝光；abort/defer不提交新签名，retry仍处理颜色reset。empty成功提交清空AO签名，unlit不要求AO工作；device recovery checkpoint保存运行期七项设置，replacement首次准备前恢复。无新history、owner容器或独立submit。具体验证范围只读[AO执行](../next-execution/eengine-ao-functionality-execution-2026-10.md#5-ao-1-实施与核对2026-10-14)。
+2026-10-14：AO设置是Renderer设备无关desired快照，普通帧捕获后通过SceneFrameBindings晚绑定；图key仅增加有效quality/denoise，off归一化。实际AO内容签名与最后成功submit的签名分开，变化只失效color/当前颜色后端，不标camera cut、不动Seed identity/HZB/VSM/曝光；abort/defer不提交新签名，retry仍处理颜色reset。empty成功提交清空AO签名，unlit不要求AO工作；device recovery checkpoint保存运行期七项设置，replacement首次准备前恢复。无新history、owner容器或独立submit。具体验证范围只读[AO执行](../implementation/eengine-ao-functionality-execution-2026-10.md#5-ao-1-实施与核对2026-10-14)。
 
-`SurfacePresentPass` 已在当前主图消费 DisplayColorGrading 生成的 SDR/HDR LUT、GT7 与曝光/去预曝光比例；内部 setGrade 可重建 LUT，但 RendererConfig 未提供对应完整公开调色设置。旧独立 ColorGradingPass、MotionBlurPass 与 SharedColorPyramidPass 没有当前生产调度；不能从独立 ColorGradingPass 未调度推断现行显示没有调色/色调映射，也不能从旧 color pyramid 存在推断 SSR/SSGI 已有可直接消费的颜色版本。
+`SurfacePresentPass` 已在当前主图消费 DisplayColorGrading 生成的 SDR/HDR LUT、GT7 与曝光/去预曝光比例；内部 setGrade 可重建 LUT，但 RendererConfig 未提供对应完整公开调色设置。无生产或验证消费者的旧独立 ColorGradingPass、MotionBlurPass 与 SharedColorPyramidPass 已删除；不能从独立 ColorGradingPass 未调度推断现行显示没有调色/色调映射，也不能从旧 color pyramid 存在推断 SSR/SSGI 已有可直接消费的颜色版本。
 
 Directional VSM 只服务 Physical Sun；初始化关闭 PhysicalEnvironment 时不创建 VSM 资源或 pass owners，无 Physical Sun 的 enabled shadow Frame Program 被拒绝。无 authored/physical IBL 时，Surface 按需提供共享 1×1 RGBA16F 零辐射绑定，authored directional/local lights 仍执行完整 lit 路径。
 
-[FrameCoordinator](../../OEngine/src/render/FrameCoordinator.ts) 持有当前 command context，通过 submitFrame 的 command.finish 收口提交，并依据 gpuDone 退役 inFlight。canBeginFrame 限制未完成帧数量；这是 GPU completion 背压，不是读取本帧 visibility/work 后由 CPU 决策。
+[FrameCoordinator](../../engine/src/render/FrameCoordinator.ts) 持有当前 command context，通过 submitFrame 的 command.finish 收口提交，并依据 gpuDone 退役 inFlight。canBeginFrame 限制未完成帧数量；这是 GPU completion 背压，不是读取本帧 visibility/work 后由 CPU 决策。
 
 Geometry、native Material publication、LocalLightWork、Surface、VSM 与后处理注册同一个 graph。各 pass 消费显式产品，不拥有独立 frame submit。LightDatabase 仍归 Scene environment，generator 只拥有自己的 frame allocation；提交后按真实 gpuDone fence 复用或销毁，abort 不推进产品历史，device loss 退休旧 epoch。
 
@@ -84,7 +79,7 @@ Product streaming scene以SceneRefinement观察真实frame completion、最新�
 
 `PhysicalSkyIblResources`保留最近4组不可变天空IBL，身份来自完整producer f32 uniform位、LUT view和sampler；新探针仍执行完整原卷积，返回命中只暂存同资源。commit推进active/LRU，abort保留旧角色，淘汰按覆盖旧使用的提交fence销毁。Dungeon宿主interactive只对已延期的RAF在GPU ready时重试已更新相机状态，成功后重复ready不再提交；输入仍只在RAF消费，FrameCoordinator在途上限不变。实际质量/成本和追加单元状态只读V5执行§8.2。
 
-唯一生产路径、禁止本帧 GPU→CPU→GPU work control、producer 与直接 consumer 同单元切换，继续由根规则和[当前设计](../next-design/eengine-v4-native-shading-2026-10.md)约束。
+唯一生产路径、禁止本帧 GPU→CPU→GPU work control、producer 与直接 consumer 同单元切换，继续由根规则和[当前设计](../architecture/native-shading.md)约束。
 
 camera cut/resize/abort/device loss、history 提交、publication 和资源生命周期必须用当前生产入口验证；仅观察这些 owner 存在不能判所有场景通过。Temporal/FSR3 的接线不表示未来 AI Upscaling 已实现。
 

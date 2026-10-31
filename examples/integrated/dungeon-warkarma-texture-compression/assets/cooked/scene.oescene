@@ -1,5 +1,5 @@
 {
-  "schema": "oengine-scene-v3",
+  "schema": "eengine-scene-v3",
   "instanceSemantics": "cast-receive-explicit-v1",
   "packs": [
     {"packId":"c4018439ba1602905ac26468c9d40cc71fe4e97f4ca018fb42d0bb84ec2d4e72","uri":"geometry-c4018439ba1602905ac2.oegpack"}

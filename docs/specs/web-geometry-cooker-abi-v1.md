@@ -2,13 +2,15 @@
 id: specs/web-geometry-cooker-abi-v1
 state: current
 verifies:
-  - OEngine/src
+  files:
+    - engine/src/assets/web-cook/wasm/WebGeometryCookerAbi.ts
+    - engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp
 ---
 # Web Geometry Cooker ABI V1
 
 Status: draft
 
-Owners: `oengine-web-geometry-cooker`、Dedicated Worker glue、Web CookSession
+Owners: `eengine-web-geometry-cooker`、Dedicated Worker glue、Web CookSession
 
 ## Version/Compatibility
 
@@ -16,7 +18,7 @@ ABI major 7，仅接受7；SoA4输出改变recipe及Product身份，旧模块/by
 
 ## Contract
 
-本 ABI 只跨 `Dedicated Worker TypeScript <-> browser-first WASM` 边界。它把一个或多个已经按 glTF 语义 canonicalize 的 material domain 交给 Nyx geometry builder，并返回 `Geometry Product V1` 的 `oengine-vg-v3-soa4-query3` tables/pages。它不接受路径或 URL，不读取虚拟文件系统，不生成 OEGPACK，不创建 GPU object，也不拥有 Runtime publication。
+本 ABI 只跨 `Dedicated Worker TypeScript <-> browser-first WASM` 边界。它把一个或多个已经按 glTF 语义 canonicalize 的 material domain 交给 Web geometry builder，并返回 `Geometry Product V1` 的 `eengine-vg-v3-soa4-query3` tables/pages。它不接受路径或 URL，不读取虚拟文件系统，不生成 OEGPACK，不创建 GPU object，也不拥有 Runtime publication。
 
 cook 分两个可分离阶段。descriptor 阶段只冻结完整 ID graph（page count、每 PageID identity、page-to-Group 映射、activation cut），不产生任何 page payload；payload 阶段按 PageID 推进并把已就绪的页拷出。两阶段必须共用同一份装箱与 identity 推导实现，因此对同一输入，单体式入口与两阶段入口必须在 descriptor section 和逐页 payload 上 byte-identical。所有整数和 f32 都是 little-endian。所有 offset 从输入 buffer 起点计算；section 按下述顺序紧密排列并 16-byte 对齐；padding 必须为零。计数、offset 和总长度是 u32，任何乘加溢出均拒绝。
 
@@ -87,11 +89,11 @@ Recipe 固定 96 bytes，magic 为 `OEWGRCP\0`，version = 7，bytes = 96。其�
 92 reserved u32 = 0
 ```
 
-字符串型算法身份固定为 `GeometryCookRecipeV4` 的 Nyx/SoA4 constants；WASM 用 production-authoritative `ValidateRecipe()` 和 `CanonicalRecipeJson()`，返回其 SHA-256。Web/Native 若使用相同 recipe profile，recipe hash 必须相同；Product/Page 字节不因此要求跨 producer 相同。
+字符串型算法身份固定为 `GeometryCookRecipeV4` 的 EEngine/SoA4 constants；WASM 用 production-authoritative `ValidateRecipe()` 和 `CanonicalRecipeJson()`，返回其 SHA-256。Web/Native 若使用相同 recipe profile，recipe hash 必须相同；Product/Page 字节不因此要求跨 producer 相同。
 
 ### Result ownership and sections
 
-`oengine_web_geometry_cook()` 返回 opaque handle。失败返回 0，诊断只能通过 bounded last-error copy 读取。Handle 在 `destroy` 前拥有 WASM 内的 immutable Product；Worker 必须在 session generation 仍有效且拥有 output credit 时，才把一个 page 拷入独占 256 KiB `ArrayBuffer` 并 transfer。普通 WASM memory 或 pthread `SharedArrayBuffer` 不得冒充 transferable ownership。
+`eengine_web_geometry_cook()` 返回 opaque handle。失败返回 0，诊断只能通过 bounded last-error copy 读取。Handle 在 `destroy` 前拥有 WASM 内的 immutable Product；Worker 必须在 session generation 仍有效且拥有 output credit 时，才把一个 page 拷入独占 256 KiB `ArrayBuffer` 并 transfer。普通 WASM memory 或 pthread `SharedArrayBuffer` 不得冒充 transferable ownership。
 
 Section ID：
 
@@ -116,11 +118,11 @@ Page record 布局严格复用 `Geometry Product V1`：page identity 前 16 byte
 
 ### 两阶段入口
 
-除单体式 `oengine_web_geometry_cook()` 外，ABI 提供三个入口，必须在头文件与 TypeScript 镜像中同步存在：
+除单体式 `eengine_web_geometry_cook()` 外，ABI 提供三个入口，必须在头文件与 TypeScript 镜像中同步存在：
 
-- `oengine_web_geometry_cook_plan()`：descriptor 阶段。冻结完整 ID graph 并返回 handle；handle 支持全部只读查询（section size、page count、descriptor sections）。section 9（PAGE_BYTES）在 descriptor 阶段不得返回 payload——查询它会报告该页尚未产出，而不是返回半页数据。
-- `oengine_web_geometry_cook_produce_page()`：payload 阶段。推进一个 PageID；必须容忍乱序、重复与交错调用。重复产出同一 PageID 必须返回 byte-identical payload。
-- `oengine_web_geometry_cook_page_status()`：只报告就绪状态，不产生任何东西。
+- `eengine_web_geometry_cook_plan()`：descriptor 阶段。冻结完整 ID graph 并返回 handle；handle 支持全部只读查询（section size、page count、descriptor sections）。section 9（PAGE_BYTES）在 descriptor 阶段不得返回 payload——查询它会报告该页尚未产出，而不是返回半页数据。
+- `eengine_web_geometry_cook_produce_page()`：payload 阶段。推进一个 PageID；必须容忍乱序、重复与交错调用。重复产出同一 PageID 必须返回 byte-identical payload。
+- `eengine_web_geometry_cook_page_status()`：只报告就绪状态，不产生任何东西。
 
 两个入口共用一个状态码集合：`READY = 1`（payload 已产出并拷出）、`PENDING = 2`（descriptor 已声明该 PageID 但 payload 尚未产出）、`UNDECLARED = 3`（descriptor 从未声明该 PageID）。`UNDECLARED` 必须被拒绝且不得扩张 ID graph——不能因为 consumer 请求了一个未知 PageID 就改变 page count 或任何 descriptor section。`PENDING` 与 `UNDECLARED` 都不得写 destination buffer。
 
@@ -130,18 +132,18 @@ content manifest（section 10）覆盖每页完整 decoded SHA-256，因此它�
 
 ABI major 2 额外提供一个只属于 descriptor 阶段的增量 builder：
 
-- `oengine_web_geometry_cook_builder_begin(recipe, recipeBytes, maxDecodedProductBytes)` 创建 builder；
-- `oengine_web_geometry_cook_builder_append(builder, canonical, canonicalBytes)` 同步解码并 cook 一个 canonical window；返回后不得保留传入 canonical bytes 或其 decoded geometry；
-- `oengine_web_geometry_cook_builder_finish(builder)` 消费 builder，冻结一个与相同 domain 顺序的单次 `cook_plan` 等价的 Product plan；空 builder 必须失败；
-- `oengine_web_geometry_cook_builder_destroy(builder)` 只释放尚未 finish 的 builder。
+- `eengine_web_geometry_cook_builder_begin(recipe, recipeBytes, maxDecodedProductBytes)` 创建 builder；
+- `eengine_web_geometry_cook_builder_append(builder, canonical, canonicalBytes)` 同步解码并 cook 一个 canonical window；返回后不得保留传入 canonical bytes 或其 decoded geometry；
+- `eengine_web_geometry_cook_builder_finish(builder)` 消费 builder，冻结一个与相同 domain 顺序的单次 `cook_plan` 等价的 Product plan；空 builder 必须失败；
+- `eengine_web_geometry_cook_builder_destroy(builder)` 只释放尚未 finish 的 builder。
 
-window 边界不得改变 domain 顺序、asset index、Nyx cook recipe、hierarchy、Group、Page 或 identity 语义。builder 可以跨 window 保留完成后的 `CookedAssetV3`/serialized Group 状态；那部分生命周期由 ADR-0018 Phase D cook-and-spill 收口，不得被误报为 Phase B 已消除。Phase B 只保证不保留 full-scene source/canonical/decoded canonical payload。
+window 边界不得改变 domain 顺序、asset index、geometry cook recipe、hierarchy、Group、Page 或 identity 语义。builder 可以跨 window 保留完成后的 `CookedAssetV3`/serialized Group 状态；那部分生命周期由 ADR-0018 Phase D cook-and-spill 收口，不得被误报为 Phase B 已消除。Phase B 只保证不保留 full-scene source/canonical/decoded canonical payload。
 
 `maxSourceWindowBytes` 与 `maxCanonicalWindowBytes` 是 Worker owner budget，不是总资产 admission limit。Catalog 继续报告 total `sourceBytes`；全局 ledger 只预留 `min(total sourceBytes, maxSourceWindowBytes)`。window planner 必须按稳定 catalog 顺序生成同时满足 source/canonical budget 和 [Product Work Budget V1](./web-geometry-product-work-budget-v1.md) triangle/vertex/domain limits 的窗口。单个 primitive 自身超过任一预算时由 [Web Geometry Spatial Shard V1](./web-geometry-spatial-shard-v1.md) 先形成 bounded triangle-owned domains，禁止因 indexed canonical 较小而绕过 sharding。
 
-Coordinator 的 `WebRuntimeCooker.estimateLiveSourceBytes(units)` 是可选的 live-source admission 契约。实现该方法的 producer 必须返回一次 cook 调用期间的 bounded source-window 上限，而不是这些 units 的完整 accessor range 总量；Coordinator 用它填充 bootstrap/refinement progress，并把该上限与 `maxSourceBytes`、`maxWasmBytes` 做 fail-closed 校验。未实现该方法的 producer 按完整 range 估算，但不把 catalog 总字节重复记入 source ledger；仅当完整估算超过 WASM budget 时，giant primitive 才在 cooker entry 前拒绝。Nyx Web Runtime Cooker 返回 `min(maxSourceWindowBytes, total unit ranges)`，空间分片在真正读取前仍由其 planner 维持同一 bounded window。
+Coordinator 的 `WebRuntimeCooker.estimateLiveSourceBytes(units)` 是可选的 live-source admission 契约。实现该方法的 producer 必须返回一次 cook 调用期间的 bounded source-window 上限，而不是这些 units 的完整 accessor range 总量；Coordinator 用它填充 bootstrap/refinement progress，并把该上限与 `maxSourceBytes`、`maxWasmBytes` 做 fail-closed 校验。未实现该方法的 producer 按完整 range 估算，但不把 catalog 总字节重复记入 source ledger；仅当完整估算超过 WASM budget 时，giant primitive 才在 cooker entry 前拒绝。Web Geometry Runtime Cooker 返回 `min(maxSourceWindowBytes, total unit ranges)`，空间分片在真正读取前仍由其 planner 维持同一 bounded window。
 
-## Nyx function map
+## Upstream geometry function map
 
 | Nyx source | Web implementation | Retained behavior |
 | --- | --- | --- |
@@ -175,10 +177,10 @@ asset count 校验；普通 Product 使用不重复 catalog index，Phase C spat
 
 ## Failure and lifecycle
 
-- canonical corruption、非 finite 数据、非法 material/attribute flags、越界 index、recipe mismatch、预算不足或 Nyx validation failure：返回失败，不产生 handle/page/descriptor。
+- canonical corruption、非 finite 数据、非法 material/attribute flags、越界 index、recipe mismatch、预算不足或 geometry validation failure：返回失败，不产生 handle/page/descriptor。
 - Worker cancel/crash/OOM：销毁或遗弃整个 session generation 的 handle；已 active 的旧 Product 不受影响。
 - section copy 要求 destination exact-sized；unknown section/index 和 released handle fail closed。
-- ABI-v2 实现可以额外导出 `oengine_web_geometry_cook_release_page(handle, pageId)`
+- ABI-v2 实现可以额外导出 `eengine_web_geometry_cook_release_page(handle, pageId)`
   作为 Phase D spill hook。调用方必须先把 READY page 完整 checksum 后写入
   authoritative Spill Store；hook 随后释放该页 decoded buffer 与对应
   serialized Group payload，但不改变 descriptor 的 PageID、Group range 或
@@ -202,6 +204,6 @@ Web source profile 明确支持：GLB、JSON `.gltf`、相对/绝对外部 buffe
 
 Catalog 只传递 source identity、buffer/image range、URI、mimeType、texture/sampler 和 material slot 元数据，不把 image bytes 或 GPU 对象塞入 Geometry Product 二进制 ABI。`extensionsRequired` 中未登记的扩展必须拒绝；当前 profile 对 Draco、`EXT_meshopt_compression`、skin、morph 给出明确 capability/error，不得静默忽略或回退到 V2。
 
-Accessor canonicalizer 保留 interleaved、normalized、non-indexed 与 sparse base-less/patch 语义；sparse index 越界、重复、range 越界和非有限结果必须失败。作者材质的 base-color、metallic-roughness、normal、occlusion、emissive 槽位保留 UV set/offset/scale/rotation、sampler 与 MASK cutoff。纹理解码在 Product Scene mapper 阶段完成，随后只通过既有 `TextureResidency.stage()`、`TextureBindingSet` 和 `StandardShadeMaterial` 提交；任何 image/decode/sampler 失败都不得发布半纹理 Product。
+Accessor canonicalizer 保留 interleaved、normalized、non-indexed 与 sparse base-less/patch 语义；sparse index 越界、重复、range 越界和非有限结果必须失败。作者材质的 base-color、metallic-roughness、normal、occlusion、emissive 槽位保留 UV set/offset/scale/rotation、sampler 与 MASK cutoff。纹理解码在 Product Scene mapper 阶段完成，随后只通过既有 `TextureResidency.stage()`、`TextureBindingSet` 和 `StandardMaterial` 提交；任何 image/decode/sampler 失败都不得发布半纹理 Product。
 
 对于 `MASK`，只要材质声明 base-color texture，最低可采样 mip 必须和 geometry activation 一起进入同一 GPU command transaction；不可用时保留旧 active revision。Texture Mode A 仅表示网络读取、解码和上传的渐进顺序，不表示物理显存已经释放或节省。

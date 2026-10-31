@@ -3,7 +3,7 @@ import {
   prepareRendererProfile,
   nativeScopeSummary,
   type Renderer
-} from "../../OEngine/src/index.ts";
+} from "../../engine/src/index.ts";
 
 /** Explicit host-side CPU reservation for up to 512 diagnostic attempts; GPU work/profile is unchanged. */
 export const VALIDATION_DEVTOOLS_BUDGET = Object.freeze({

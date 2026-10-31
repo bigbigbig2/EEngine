@@ -5,7 +5,7 @@ state: history
 
 # Dungeon 相机交互尖峰优化（2026-10-12）
 
-用户报告原分辨率和 0.667 都会在旋转、平移、缩放时从约 60 FPS 降到 40 多，并间歇顿挫。本记录保留工作树实施、失败和有限验证；当前单元状态只读[执行计划 §8.2](../next-execution/eengine-v5-final-pixel-performance-execution-2026-10.md#82-用户追加的相机交互尖峰单元2026-10-12)。没有修改 FSR、Native Temporal shader、几何选择或 VSM 质量参数。
+用户报告原分辨率和 0.667 都会在旋转、平移、缩放时从约 60 FPS 降到 40 多，并间歇顿挫。本记录保留工作树实施、失败和有限验证；当前单元状态只读[执行计划 §8.2](../implementation/eengine-v5-final-pixel-performance-execution-2026-10.md#82-用户追加的相机交互尖峰单元2026-10-12)。没有修改 FSR、Native Temporal shader、几何选择或 VSM 质量参数。
 
 ## 1. 定位与实施范围
 
@@ -63,11 +63,11 @@ DungeonFramePacing 的普通交互模式只在先前 RAF 提交延期时响应 G
 ## 5. 复现
 
 ```powershell
-npm --prefix OEngine run build
-npm --prefix OEngine run build:test
+npm --prefix engine run build
+npm --prefix engine run build:test
 npm --prefix examples run typecheck:dungeon
 npm --prefix examples run build:dungeon
-node --test OEngine/tests/contract/physical-sky-cache.test.mjs OEngine/tests/contract/physical-environment.test.mjs OEngine/tests/unit/orbit-controls.test.mjs examples/tests/dungeon-frame-pacing.test.mjs examples/tests/dungeon-resource-budget.test.mjs
+node --test engine/tests/contract/physical-sky-cache.test.mjs engine/tests/contract/physical-environment.test.mjs engine/tests/unit/orbit-controls.test.mjs examples/tests/dungeon-frame-pacing.test.mjs examples/tests/dungeon-resource-budget.test.mjs
 node tools/gpu-oracle.mjs physical-sky-motion --json
 node tools/gpu-oracle.mjs ibl-publication --json
 node tools/gpu-oracle.mjs final-pixel-feature-demand --json

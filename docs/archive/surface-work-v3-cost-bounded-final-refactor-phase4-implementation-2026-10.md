@@ -1,8 +1,8 @@
 ---
-id: next-execution/surface-work-v3-cost-bounded-final-refactor-phase4-implementation-2026-10
+id: implementation/surface-work-v3-cost-bounded-final-refactor-phase4-implementation-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 Phase 4：固定 Field/Signal 树与实际来源绑定
 
@@ -11,7 +11,7 @@ verifies:
 本页保留Phase4提交0c8caf30的接线与检查范围；Ddirect factorization本属后继Phase5，不能将此项当成Phase4漏接。当前dirty Phase5已实施部分合同但未收口，前端物理缺口仍须在必需Phase5.5补齐；见[阶段复审与准备](surface-work-v3-cost-bounded-refactor-review-and-readiness-2026-10.md)。历史检查不转授dirty代码，历史Surface subtotal也不代表当前计时分类覆盖完整。
 
 
-日期：2026-10-05（Asia/Hong_Kong）。起点 `a4770f00ef869ec7b0fd6cfa895f05751bf365b2` 加本轮工作树；实现对应本轮中文提交。范围：[执行计划 §7](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)、[设计 §9–12](../next-design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)。Phase 4 实现及集中检查通过；Phase 5–7 未开始。阶段完成不代表最终性能或完整画质验收。
+日期：2026-10-05（Asia/Hong_Kong）。起点 `a4770f00ef869ec7b0fd6cfa895f05751bf365b2` 加本轮工作树；实现对应本轮中文提交。范围：[执行计划 §7](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)、[设计 §9–12](../design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)。Phase 4 实现及集中检查通过；Phase 5–7 未开始。阶段完成不代表最终性能或完整画质验收。
 
 ## 实际切换与删除
 
@@ -45,7 +45,7 @@ provider 采用 typed proof kind 4，与 support/Geometry/canonical/screen 共�
 
 全部使用新鲜 `.test-dist`，以下运行 exit 0：
 
-- `npm --prefix OEngine run typecheck`、`build`、`build:test`。
+- `npm --prefix engine run typecheck`、`build`、`build:test`。
 - 13 个 targeted 文件、52 项 semantic/contract/oracle tests。新增固定矩形独立 CPU 参考、checkerboard拒绝、parent范围/平面、准确cluster、point-hit fine、覆盖内 source 与创建前共享内存协商；后续修改重跑受影响项并最终重跑完整 targeted 集。
 - `phase4-tree`：17 个 GPU 用例，实际生产 tree、DomainKey、完整 light-risk predicate→生产 source reader。含UV0/UV2、side/未知表示、合法跨meshlet连续性、parent/局部Unknown、point≠domain、Publication、部分覆盖、map满、8/9灯、shadow无receiver证书、proof满及两槽优先root。全部启用plane的source均来自真实覆盖；C≤32（R=64）。
 - `repair-certificate`：8 个独立数值输入用例，生产四child合并；安全child但parent超字段预算、变更parent平面、normal cone、低roughness、局部Unknown与部分覆盖通过。该 fixture 隔离 provider；provider正确性由上一项的实际 predicate 检查承担。
@@ -65,23 +65,23 @@ Showcase保存当次dirty清单、source diff与fingerprints；阶段文档/导�
 仓库根目录；GPU fixture串行运行：
 
 ~~~powershell
-npm --prefix OEngine run typecheck
-npm --prefix OEngine run build
-npm --prefix OEngine run build:test
+npm --prefix engine run typecheck
+npm --prefix engine run build
+npm --prefix engine run build:test
 $phase4Tests = @(
   'surface-cell-plan', 'surface-frame-resources', 'surface-geometry-phase2',
   'surface-batch-consumption', 'surface-field-store', 'surface-execution-profile',
   'surface-optimization-capacity', 'surface-field-publication',
   'surface-field-dependency-profile', 'surface-bound-specialization',
   'geometry-surface-publication', 'surface-fixed-tree-phase4'
-) | ForEach-Object { "OEngine/tests/contract/$_.test.mjs" }
-node --test @phase4Tests OEngine/tests/oracle/appearance-field-identity.test.mjs
+) | ForEach-Object { "engine/tests/contract/$_.test.mjs" }
+node --test @phase4Tests engine/tests/oracle/appearance-field-identity.test.mjs
 foreach ($fixture in @('phase4-tree','repair-certificate','repair-field-lookup','repair-signal-lookup','phase4-production')) {
   node validation/labs/surface-optimization-v1/run-production-cell-browser.mjs $fixture ".local/validation/surface-phase4-recheck-$fixture" 60
   if ($LASTEXITCODE -ne 0) { throw "GPU fixture failed: $fixture" }
 }
 # Showcase runner要求examples服务已在5173运行；另一终端启动：
-# node OEngine/node_modules/vite/bin/vite.js --config examples/vite.config.ts --host 127.0.0.1 --port 5173 --strictPort
+# node engine/node_modules/vite/bin/vite.js --config examples/vite.config.ts --host 127.0.0.1 --port 5173 --strictPort
 node validation/labs/surface-optimization-v1/run-phase1-showcase-smoke.mjs .local/validation/surface-phase4-showcase-recheck
 ~~~
 

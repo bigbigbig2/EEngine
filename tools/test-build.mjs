@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { readFile, readdir, writeFile, rm, cp, mkdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { resolve, relative } from "node:path";
+import { dirname, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { REPO_ROOT } from "./project-navigation.mjs";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const manifestName = ".build-identity.json";
 async function hashFiles(root, files) {
@@ -27,7 +28,7 @@ async function walk(dir) {
   return files;
 }
 export async function sourceIdentity(root = REPO_ROOT) {
-  const engine = resolve(root, "OEngine");
+  const engine = resolve(root, "engine");
   const files = await walk(resolve(engine, "src"));
   for (const name of [
     "package.json",
@@ -43,9 +44,9 @@ export async function sourceIdentity(root = REPO_ROOT) {
   return hashFiles(root, files);
 }
 export async function verifyTestBuild(root = REPO_ROOT) {
-  const output = resolve(root, "OEngine/.test-dist");
+  const output = resolve(root, "engine/.test-dist");
   const path = resolve(output, manifestName);
-  if (!existsSync(path)) throw new Error("test build identity missing; run npm run build:test in OEngine");
+  if (!existsSync(path)) throw new Error("test build identity missing; run npm run build:test in EEngine");
   const manifest = JSON.parse(await readFile(path, "utf8"));
   if (manifest.schemaVersion !== 1 || manifest.sourceSha256 !== (await sourceIdentity(root))) {
     throw new Error("test build is stale: production input changed; run npm run build:test");
@@ -57,7 +58,7 @@ export async function verifyTestBuild(root = REPO_ROOT) {
 }
 export async function buildTests(root = REPO_ROOT) {
   const before = await sourceIdentity(root);
-  const engine = resolve(root, "OEngine");
+  const engine = resolve(root, "engine");
   const output = resolve(engine, ".test-dist");
   if (relative(engine, output) !== ".test-dist") throw new Error("invalid test output directory");
   // tsc does not remove output for deleted sources. Keep one fresh build tree.

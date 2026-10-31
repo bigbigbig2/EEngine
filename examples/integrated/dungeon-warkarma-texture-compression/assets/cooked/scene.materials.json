@@ -1,5 +1,5 @@
 {
-  "schema": "oengine-image-scene-materials-v2",
+  "schema": "eengine-image-scene-materials-v2",
   "source": {
     "path": "D:\\code\\EEngine - 副本\\examples\\integrated\\dungeon-warkarma-texture-compression\\assets\\dungeon_warkarma.glb",
     "bytes": 7990584,
@@ -12,8 +12,8 @@
     "images": 25,
     "cookedImages": 25
   },
-  "geometryManifest": "scene-271ef8d43a4a4b67f8c25dc89bd0abf20f51d885f12dfe6c13cf77fface14f44.oescene",
-  "geometryManifestHash": "271ef8d43a4a4b67f8c25dc89bd0abf20f51d885f12dfe6c13cf77fface14f44",
+  "geometryManifest": "scene-1c6e48c90c4f956e05f0fe95bd7f84b50c40d30933497ceba82f3c0b1f375f77.oescene",
+  "geometryManifestHash": "1c6e48c90c4f956e05f0fe95bd7f84b50c40d30933497ceba82f3c0b1f375f77",
   "gltf": {
     "materials": [
       {

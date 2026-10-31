@@ -2,7 +2,7 @@
 id: adr/0016-virtualized-assets
 state: current
 verifies:
-  - project/workstreams/active
+  - docs/README.md
 ---
 # ADR-0016: Runtime-first 虚拟化资产
 
@@ -10,7 +10,7 @@ Status: accepted
 
 ## Context
 
-OEngine 的 Web 产品入口需要继续保持 `load("scene.glb")` / `load("scene.gltf")`，并在浏览器内尽快产生首个可绘制结果。把 Native Offline Cooker 和完整预处理文件设为唯一入口，会把部署、迭代和动态内容都绑定到离线流水线；反过来，让 Web Cooker、OEGPACK loader 各自拥有 residency 和 renderer 又会形成两套长期生产路径。
+EEngine 的 Web 产品入口需要继续保持 `load("scene.glb")` / `load("scene.gltf")`，并在浏览器内尽快产生首个可绘制结果。把 Native Offline Cooker 和完整预处理文件设为唯一入口，会把部署、迭代和动态内容都绑定到离线流水线；反过来，让 Web Cooker、OEGPACK loader 各自拥有 residency 和 renderer 又会形成两套长期生产路径。
 
 现有 native cooker、OEGPACK V3 parser、bootstrap residency proof 和唯一 GPU-driven 渲染主管线提供了可复用基础，但尚不存在 Web Runtime Cooker、生产级 page residency、GPU demand 闭环或 Geometry Product 的生产者无关合同。
 

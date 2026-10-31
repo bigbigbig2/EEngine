@@ -63,7 +63,7 @@ try {
       controller.addEvidence("adapter", adapterEvidence);
       controller.addEvidence("requestedDevice", { features: requestedFeatures, limits: requestedLimits });
       device = await adapter.requestDevice({
-        label: "OEngine Validation WebGPU Component",
+        label: "EEngine Validation WebGPU Component",
         requiredFeatures: requestedFeatures,
         requiredLimits: requestedLimits
       });

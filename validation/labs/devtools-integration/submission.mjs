@@ -27,7 +27,7 @@ for (const path of execFileSync(
     "--cached",
     "--others",
     "--exclude-standard",
-    "OEngine/src",
+    "engine/src",
     "examples/shared",
     "examples/integrated/dungeon-warkarma-texture-compression",
     "validation/labs/devtools-integration/submission.mjs"
@@ -190,7 +190,7 @@ try {
   }
   report.offline = await page.evaluate(async () => {
     const { compareCaptures, exportCaptureTraces, parseCaptureJson } =
-      await import("/@fs/D:/shu/engine/OEngine/src/devtools/index.ts");
+      await import("/@fs/D:/shu/engine/engine/src/devtools/index.ts");
     const document = parseCaptureJson([...window.rendererDevTools.exportJson()].join(""), {
       maxBytes: 32 * 1024 * 1024,
       maxFrames: 16,

@@ -1,14 +1,14 @@
 ---
-id: next-execution/surface-work-v3-cost-bounded-final-refactor-execution-2026-10
+id: implementation/surface-work-v3-cost-bounded-final-refactor-execution-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 有界前端最终重构执行计划
 
 日期：2026-10-05（Asia/Hong_Kong）。状态：Phase 0–4 已有实现与历史阶段检查保留，但前置物理表示未全部落实；Phase 5 工作树实施中、未收口。按本次复审先修 Phase 5 正确性/诊断缺陷并完成需求合同，再执行必需的 Phase 5.5，之后进入 Phase 6/7。具体事实、缺口和开工清单见[阶段复审与准备](surface-work-v3-cost-bounded-refactor-review-and-readiness-2026-10.md)。
 
-目标：[最终性能重构设计](../next-design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)。总架构/画质边界仍以[第三版原文](../next-design/eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)为准。当前切片：[workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml)；状态与基线：[执行记录](surface-work-v3-cost-bounded-final-refactor-progress-2026-10.md)。
+目标：[最终性能重构设计](../design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)。总架构/画质边界仍以[第三版原文](../design/eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10.md)为准。当前切片：[workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml)；状态与基线：[执行记录](surface-work-v3-cost-bounded-final-refactor-progress-2026-10.md)。
 
 本文替代优化 V1 和五步修复计划的当前执行入口。按用户2026-10-04最新要求，采用**每阶段实现、每阶段集中检查、通过后再进入下一阶段**；不要求每个patch或每阶段一次提交。历史结果保留，但不能代替新阶段检查。本文不另选算法，不承诺固定FPS。
 
@@ -60,7 +60,7 @@ verifies:
 
 ### 1.3 检查命令与记录口径
 
-现有可用入口为 npm --prefix OEngine run typecheck、npm --prefix OEngine run build、npm --prefix OEngine run build:test，以及 node --test 后接本阶段真实测试文件。build脚本已包含typecheck，可先单跑typecheck定位，再以完整build收口；不能只运行build:test就声称production build通过。
+现有可用入口为 npm --prefix engine run typecheck、npm --prefix engine run build、npm --prefix engine run build:test，以及 node --test 后接本阶段真实测试文件。build脚本已包含typecheck，可先单跑typecheck定位，再以完整build收口；不能只运行build:test就声称production build通过。
 
 也可使用 node tools/vibe.mjs verify --module --test 后接实际targeted test路径。浏览器/GPU小链沿用validation宿主；根据本阶段生产入口补充或改写fixture，不为检查保留旧ABI，也不把读取归档WGSL的repair-compile当作新生产链验证。
 
@@ -159,7 +159,7 @@ verifies:
 - 按设计预算验证真实layout和每binding/workgroup限制；不通过乘一个“目标stride”掩盖额外arena。
 - 核读固定源；登记现有数学复用和本地算法边界。
 
-交付：实现所需的消费矩阵、分配公式和删除定位，可保存在本执行记录的阶段条目中，不提前生成稳定specs/contracts。来源仍维护 docs/porting/next-renderer.md。
+交付：实现所需的消费矩阵、分配公式和删除定位，可保存在本执行记录的阶段条目中，不提前生成稳定specs/contracts。来源仍维护 docs/porting/renderer.md。
 
 后继：Phase 1、Phase 2（均已完成）。此阶段只读/静态推算，不采新benchmark。
 
@@ -272,7 +272,7 @@ verifies:
 
 前置：Phase5与Phase5.5均完成并通过集中检查。此阶段针对最终布局优化调度，不再承接未完成的lazy witness、dense certificate或ref表示重构。
 
-主要入口：SurfaceFrameResources、SurfaceOptimizationCapacity、SurfaceCellPipelineLayout、ShadeGPUCommandContext、GPUTimer及对应owner。
+主要入口：SurfaceFrameResources、SurfaceOptimizationCapacity、SurfaceCellPipelineLayout、GPUCommandContext、GPUTimer及对应owner。
 
 任务：
 

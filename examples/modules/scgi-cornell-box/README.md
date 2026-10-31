@@ -46,7 +46,7 @@ npm run typecheck:scgi-cornell
 npm run build:scgi-cornell
 ```
 
-复用现有离线 cooker；要求已有新鲜 `OEngine build:test` 和本地 native geometry cooker。
+复用现有离线 cooker；要求已有新鲜 `engine build:test` 和本地 native geometry cooker。
 依赖未变化，不运行 npm ci。运行页面不加载 three.js、不联网下载模型、不现场 cook，也不需要 Spark image kernels：本场景没有贴图。
 构建产物根目录是 `examples/examples-static/modules/scgi-cornell-box/`；以该目录为静态站点根，页面路径仍为 `/modules/scgi-cornell-box/index.html`。
 
@@ -112,7 +112,7 @@ Gather 开启：pre 请求 → Native 写 exact source → post 补 visibility /
 XeGTAO：单独 depth/normal producer → Native IBL / micro-shadow consumer
 ```
 
-- 组装：`OEngine/src/render/pipeline/RendererCore.ts`；宏依赖与 products：`render/program/FrameProgram.ts`、`FrameProgramLowering.ts`。
+- 组装：`engine/src/render/pipeline/RendererCore.ts`；宏依赖与 products：`render/program/FrameProgram.ts`、`FrameProgramLowering.ts`。
 - 世界 owner：`render/gi/ScgiRenderer.ts`、`ScgiRuntime.ts`、`ScgiCache.ts`、`ScgiQueryScene.ts`、`ScgiEstimator.ts`、`ScgiFilter.ts`；不是示例自己的 GI。
 - 最终 diffuse：`shaders/native_surface.ts` → `scgi_native.ts` → `scgi_occlusion.ts`。传输场已含几何可见性，screen AO 只闭合环境 fallback；材质 AO 在 transport 分支消费一次。不能照 three.js 把完整 HDR 再乘 AO。
 - specular 不由 SCGI 填写；此房间 roughness1，SSSR 默认关闭。VSM 只用于已有 physical sun，不能给点光造假 shadow ID。这里关闭 sun/sky/VSM/SSSR/Bloom，不新增 frame submit。

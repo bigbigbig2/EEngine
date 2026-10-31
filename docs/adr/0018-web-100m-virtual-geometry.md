@@ -2,7 +2,7 @@
 id: adr/0018-web-100m-virtual-geometry
 state: current
 verifies:
-  - project/workstreams/active
+  - docs/README.md
 ---
 # ADR-0018: Web `large.glb` Virtual Geometry 生产与分片运行时
 
@@ -27,8 +27,7 @@ maximum primitive = 1,364,306 triangles
 
 研究依据与完整备选分析保留在
 [ADR-0018 架构研究稿](../reviews/ADR-0018_Web_100M_Virtual_Geometry_Architecture.md)。
-精确合同位于 `docs/specs/`，实施状态由
-`project/workstreams/active/web-100m-virtual-geometry.yaml` 管理。
+精确合同位于 `docs/specs/`，实施与未完成验证保留在对应模块执行记录；入口见[文档导航](../README.md)。
 
 主产品路径继续是浏览器直接加载 GLB/glTF 并 runtime cook。Offline Cooker 与
 OEGPACK 是预处理、CDN 和确定性 artifact 路线，不成为 authored 目标的前置条件。

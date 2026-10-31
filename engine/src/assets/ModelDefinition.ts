@@ -1,0 +1,174 @@
+import type { AnimationClip } from "../animation/AnimationClip.js";
+import { ReadonlyNumericView } from "../core/math/ReadonlyNumericView.js";
+import { Transform3D } from "../core/math/Transform3D.js";
+import { mat4Identity, mat4Multiply } from "../core/math/Mat4.js";
+import type { GlbCookMaterialDomain, GlbCookTextureInfo } from "../loaders/gltf/streaming/GlbSceneCatalog.js";
+
+export interface ModelNodeInput {
+  readonly id: number;
+  readonly parentId: number | null;
+  readonly name?: string;
+  readonly localMatrix: ArrayLike<number>;
+  readonly trs?: {
+    readonly translation: readonly number[];
+    readonly rotation: readonly number[];
+    readonly scale: readonly number[];
+  };
+  readonly camera?: Readonly<Record<string, unknown>>;
+  readonly light?: Readonly<Record<string, unknown>>;
+}
+
+export interface ModelNodeDefinition {
+  readonly id: number;
+  readonly parentId: number | null;
+  readonly name: string;
+  readonly localMatrix: ReadonlyNumericView;
+  readonly defaultWorldMatrix: ReadonlyNumericView;
+  readonly translation: readonly number[];
+  readonly rotation: readonly number[];
+  readonly scale: readonly number[];
+  readonly isTrs: boolean;
+  readonly camera?: Readonly<Record<string, unknown>>;
+  readonly light?: Readonly<Record<string, unknown>>;
+}
+
+export interface ModelPrimitiveInput {
+  readonly nodeId: number;
+  readonly geometryIndex: number;
+  readonly materialSlot: number;
+  readonly localMatrix?: ArrayLike<number>;
+  readonly flags?: number;
+}
+
+export interface ModelPrimitiveDefinition extends Omit<ModelPrimitiveInput, "localMatrix"> {
+  readonly localMatrix: ReadonlyNumericView;
+}
+
+/** One shared, owned definition. Nodes must be supplied in parent-first order. */
+export class ModelDefinition {
+  readonly nodes: readonly ModelNodeDefinition[];
+  readonly primitives: readonly ModelPrimitiveDefinition[];
+  readonly materials: readonly GlbCookMaterialDomain[];
+  readonly textures: readonly GlbCookTextureInfo[];
+  readonly animations: readonly AnimationClip[];
+  readonly #byId = new Map<number, ModelNodeDefinition>();
+
+  constructor(input: {
+    nodes: readonly ModelNodeInput[];
+    primitives: readonly ModelPrimitiveInput[];
+    materials: readonly GlbCookMaterialDomain[];
+    textures?: readonly GlbCookTextureInfo[];
+    animations?: readonly AnimationClip[];
+  }) {
+    this.nodes = Object.freeze(
+      input.nodes.map((node) => {
+        if (!Number.isSafeInteger(node.id) || node.id < 0 || this.#byId.has(node.id))
+          throw new Error("Model node ID is invalid or duplicated");
+        const parent = node.parentId === null ? undefined : this.#byId.get(node.parentId);
+        if (node.parentId !== null && !parent)
+          throw new Error("Model hierarchy must be acyclic and parent-first");
+        const transform = new Transform3D().setMatrix(node.localMatrix);
+        if (node.trs) {
+          const { translation, rotation, scale } = node.trs;
+          if (
+            translation.length !== 3 ||
+            rotation.length !== 4 ||
+            scale.length !== 3 ||
+            Math.abs(Math.hypot(...rotation) - 1) > 1e-4
+          )
+            throw new Error("Model TRS defaults are invalid");
+          const authored = new Transform3D();
+          authored.setTrs(
+            { x: translation[0]!, y: translation[1]!, z: translation[2]! },
+            { x: rotation[0]!, y: rotation[1]!, z: rotation[2]!, w: rotation[3]! },
+            { x: scale[0]!, y: scale[1]!, z: scale[2]! }
+          );
+          if (!Array.from(authored.matrix).every((value, i) => value === Math.fround(node.localMatrix[i]!)))
+            throw new Error("Model TRS defaults disagree with the authored matrix");
+        }
+        const local = Float32Array.from(transform.matrix);
+        const world = parent
+          ? mat4Multiply(new Float32Array(16), parent.defaultWorldMatrix, local)
+          : local.slice();
+        if (!world.every(Number.isFinite)) throw new RangeError("Model default world transform overflow");
+        const definition = Object.freeze({
+          id: node.id,
+          parentId: node.parentId,
+          name: node.name ?? "",
+          localMatrix: new ReadonlyNumericView(local),
+          defaultWorldMatrix: new ReadonlyNumericView(world),
+          translation: Object.freeze([...(node.trs?.translation ?? transform.position.toArray())]),
+          rotation: Object.freeze([
+            ...(node.trs?.rotation ?? [
+              transform.quaternion.x,
+              transform.quaternion.y,
+              transform.quaternion.z,
+              transform.quaternion.w
+            ])
+          ]),
+          scale: Object.freeze([...(node.trs?.scale ?? transform.scale.toArray())]),
+          isTrs: !!node.trs || transform.isTrs,
+          ...(node.camera ? { camera: immutableRecord(node.camera) } : {}),
+          ...(node.light ? { light: immutableRecord(node.light) } : {})
+        });
+        this.#byId.set(node.id, definition);
+        return definition;
+      })
+    );
+    this.materials = Object.freeze(
+      input.materials.map((value) => immutableRecord(value) as unknown as GlbCookMaterialDomain)
+    );
+    this.textures = Object.freeze(
+      (input.textures ?? []).map((value) => immutableRecord(value) as unknown as GlbCookTextureInfo)
+    );
+    this.primitives = Object.freeze(
+      input.primitives.map((primitive) => {
+        this.node(primitive.nodeId);
+        if (
+          !Number.isSafeInteger(primitive.geometryIndex) ||
+          primitive.geometryIndex < 0 ||
+          !Number.isSafeInteger(primitive.materialSlot) ||
+          !this.materials[primitive.materialSlot]
+        )
+          throw new RangeError("Model primitive binding is invalid");
+        if (
+          primitive.flags !== undefined &&
+          (!Number.isInteger(primitive.flags) || primitive.flags < 0 || (primitive.flags & ~7) !== 0)
+        )
+          throw new RangeError("Model primitive flags are invalid");
+        return Object.freeze({
+          ...primitive,
+          localMatrix: new ReadonlyNumericView(
+            Float32Array.from(new Transform3D().setMatrix(primitive.localMatrix ?? mat4Identity()).matrix)
+          )
+        });
+      })
+    );
+    this.animations = Object.freeze([...(input.animations ?? [])]);
+    for (const clip of this.animations)
+      for (const channel of clip.channels) {
+        if (!this.node(channel.nodeId).isTrs)
+          throw new Error("Animated model nodes must have editable TRS defaults");
+      }
+    Object.freeze(this);
+  }
+
+  node(id: number): ModelNodeDefinition {
+    const node = this.#byId.get(id);
+    if (!node) throw new RangeError(`Model node ${id} is not part of the selected scene`);
+    return node;
+  }
+}
+
+/** Metadata, unlike image/page bytes, is small JSON and deeply immutable. */
+export function immutableRecord(value: object): Readonly<Record<string, unknown>> {
+  const copy = structuredClone(value);
+  const freeze = (entry: unknown): void => {
+    if (entry !== null && typeof entry === "object") {
+      for (const child of Object.values(entry)) freeze(child);
+      Object.freeze(entry);
+    }
+  };
+  freeze(copy);
+  return copy as Readonly<Record<string, unknown>>;
+}

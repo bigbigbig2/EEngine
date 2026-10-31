@@ -1,14 +1,14 @@
-import {prepareRendererProfile} from "../../../OEngine/src/devtools/RendererInstrumentation.ts";
+import {prepareRendererProfile} from "../../../engine/src/devtools/RendererInstrumentation.ts";
 // Diagnostic host only. Hooks are restored before disposal; no producer uses
 // these readbacks to schedule rendering. Entropy runs after timing has stopped.
-import { Renderer } from "../../../OEngine/src/render/Renderer.ts";
-import { FirstPersonControls } from "../../../OEngine/src/camera/FirstPersonControls.ts";
-import { GPU_MESHLET_RASTER_WORK_WGSL } from "../../../OEngine/src/gpu/GpuMeshletRasterWorkAbi.ts";
-import { GPU_VISIBILITY_KEY_WGSL } from "../../../OEngine/src/gpu/GpuVisibilityKeyAbi.ts";
-import { GPU_FRAME_INSTANCE_WGSL } from "../../../OEngine/src/gpu/GpuFrameInstanceAbi.ts";
-import { GPU_INSTANCE_RECORD_WGSL } from "../../../OEngine/src/gpu/GpuInstanceAbi.ts";
-import { NATIVE_MATERIAL_DIRECTORY_WGSL } from "../../../OEngine/src/gpu/GpuNativeMaterialPublication.ts";
-import { FRAME_GEOMETRY_ARENA_HEADER_WORDS as H } from "../../../OEngine/src/gpu/GpuFrameGeometryArenaAbi.ts";
+import { Renderer } from "../../../engine/src/render/Renderer.ts";
+import { FirstPersonControls } from "../../../engine/src/camera/FirstPersonControls.ts";
+import { GPU_MESHLET_RASTER_WORK_WGSL } from "../../../engine/src/gpu/GpuMeshletRasterWorkAbi.ts";
+import { GPU_VISIBILITY_KEY_WGSL } from "../../../engine/src/gpu/GpuVisibilityKeyAbi.ts";
+import { GPU_FRAME_INSTANCE_WGSL } from "../../../engine/src/gpu/GpuFrameInstanceAbi.ts";
+import { GPU_INSTANCE_RECORD_WGSL } from "../../../engine/src/gpu/GpuInstanceAbi.ts";
+import { NATIVE_MATERIAL_DIRECTORY_WGSL } from "../../../engine/src/gpu/GpuNativeMaterialPublication.ts";
+import { FRAME_GEOMETRY_ARENA_HEADER_WORDS as H } from "../../../engine/src/gpu/GpuFrameGeometryArenaAbi.ts";
 
 const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
 const summarize = values => {
@@ -38,11 +38,11 @@ export async function install() {
     throw new Error("Bistro did not provide a live renderer/camera");
   }
   const render = renderer.render;
-  const prepare = renderer._surface.prepareFrameNow;
+  const prepare = renderer._defaultViewState.surface.prepareFrameNow;
   const update = controls.update;
   let trajectory = "static", startFrame = renderer.frame_count;
   let cpu = [], callbacks = 0;
-  renderer._surface.prepareFrameNow = function (input, ...args) {
+  renderer._defaultViewState.surface.prepareFrameNow = function (input, ...args) {
     latestSurface = input;
     return prepare.call(this, input, ...args);
   };
@@ -57,7 +57,7 @@ export async function install() {
   controls.update = function () {
     const progress = renderer.frame_count - startFrame;
     const angle = progress * (trajectory === "slow" ? 0.002 : trajectory === "fast" ? 0.012 : 0);
-    camera.transform.position.set(20 + Math.sin(angle) * 50, 5, 5 - Math.cos(angle) * 50);
+    camera.position.set(20 + Math.sin(angle) * 50, 5, 5 - Math.cos(angle) * 50);
     this.lookAt({ x: 20, y: 5, z: 5 });
     camera.update();
   };
@@ -151,7 +151,7 @@ export async function install() {
   return { settle, capture, dispose() {
     paused = true;
     renderer.render = render;
-    renderer._surface.prepareFrameNow = prepare;
+    renderer._defaultViewState.surface.prepareFrameNow = prepare;
     controls.update = update;
     renderer.devtools.setMode("off");
   } };
@@ -178,8 +178,8 @@ async function inspect(renderer, input, scene) {
     const stats = buffer((8 + bins) * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
     const source = `${GPU_INSTANCE_RECORD_WGSL}\n${GPU_FRAME_INSTANCE_WGSL}\n${GPU_MESHLET_RASTER_WORK_WGSL}\n${GPU_VISIBILITY_KEY_WGSL}\n${NATIVE_MATERIAL_DIRECTORY_WGSL}
 @group(0) @binding(0) var visibility: texture_2d<u32>;
-@group(0) @binding(1) var<storage, read> work: OEngineMeshletWorkQueueRead;
-@group(0) @binding(2) var<storage, read> instances: array<OEngineFrameInstanceRecord>;
+@group(0) @binding(1) var<storage, read> work: EEngineMeshletWorkQueueRead;
+@group(0) @binding(2) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(3) var<storage, read> materials: array<NativeMaterialDirectoryEntry>;
 @group(0) @binding(4) var<storage, read_write> stats: array<atomic<u32>>;
 var<workgroup> keys: array<u32, 64>;
@@ -187,7 +187,7 @@ var<workgroup> keys: array<u32, 64>;
 fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
   var bin = 0xffffffffu;
   if all(id.xy < textureDimensions(visibility)) {
-    let decoded = oengine_visibility_key_decode(textureLoad(visibility, vec2i(id.xy), 0).r);
+    let decoded = eengine_visibility_key_decode(textureLoad(visibility, vec2i(id.xy), 0).r);
     if decoded.valid != 0u && decoded.empty == 0u {
       if decoded.meshlet_work_slot < min(work.header.written_count, work.header.capacity) {
         let record = work.elements[decoded.meshlet_work_slot];
@@ -243,9 +243,9 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     const geometry = await read(input.geometry.arena, directory * 4, 16);
     const queue = await read(input.geometry.meshletWork, 0, 32);
     const runtime = renderer._graphics.render_world.runtime(scene);
-    const occlusion = renderer._visibilityFeature.implementation.currentHzbPrepared.get(runtime);
+    const occlusion = renderer._visibilityFeature.implementation.currentHzbPrepared.get(input.camera);
     const occlusionCounts = occlusion ? await read(occlusion.deferred, 0, 32) : null;
-    const binOwner = renderer._surface.state.bins;
+    const binOwner = renderer._defaultViewState.surface.state.bins;
     const sets = renderer._graphics.texture_residency.bindings().bindingSets;
     const physicalBanks = [...new Map(sets.flatMap(set => set.bankDescriptors.map((bank, slot) =>
       [bank.segment, { segment: bank.segment, format: bank.formatClass, size: bank.sizeClass }]))).values()];

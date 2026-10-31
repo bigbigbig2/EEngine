@@ -3,10 +3,10 @@ id: specs/web-geometry-multi-product-runtime-v1
 state: current
 verifies:
   files:
-    - OEngine/src/gpu/GeometryProductMultiRuntime.ts
-    - OEngine/src/gpu/VirtualGeometryResidency.ts
-    - OEngine/src/gpu/GeometryPageStreamingRuntime.ts
-    - OEngine/src/render/pipeline/RendererCore.ts
+    - engine/src/gpu/GeometryProductMultiRuntime.ts
+    - engine/src/gpu/VirtualGeometryResidency.ts
+    - engine/src/gpu/GeometryPageStreamingRuntime.ts
+    - engine/src/render/pipeline/RendererCore.ts
 ---
 # Web Geometry Multi-Product Runtime V1
 

@@ -1,8 +1,8 @@
 ---
-id: next-execution/surface-work-v3-cost-bounded-final-refactor-phase7-acceptance-2026-10
+id: implementation/surface-work-v3-cost-bounded-final-refactor-phase7-acceptance-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3 Phase 7：正式整合与验收
 

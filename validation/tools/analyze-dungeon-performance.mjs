@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { parseCaptureJson } from "../../OEngine/.test-dist/devtools/CaptureValidation.js";
-import { summarizeSeries } from "../../OEngine/.test-dist/devtools/Statistics.js";
+import { parseCaptureJson } from "../../engine/.test-dist/devtools/CaptureValidation.js";
+import { summarizeSeries } from "../../engine/.test-dist/devtools/Statistics.js";
 
 const dir = resolve(process.argv[2] ?? ".local/validation/dungeon-performance");
 const suite = JSON.parse(await readFile(resolve(dir, "suite.json"), "utf8"));

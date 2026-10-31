@@ -15,27 +15,14 @@ const registryPath = resolve(validationRoot, "registry.generated.json");
 const registryBytes = await readFile(registryPath);
 const registry = requireValidRegistry(JSON.parse(registryBytes.toString("utf8")));
 const caseId = process.argv[2];
-if (process.argv.includes("--accept")) {
-  throw new Error(
-    "`--accept` was retired with the claim layer (2026-10-05). It required a " +
-      "claim-promotion policy and a check-receipt report that no longer exist. " +
-      "Run the case without --accept to get a diagnostic result; formal evidence " +
-      "is currently produced by `node tools/vibe.mjs verify --full`."
-  );
-}
+if (process.argv.length !== 3) throw new Error("Usage: node src/runner/run-case.mjs <case-id>");
 const selectedCase = registry.cases.find((item) => item.id === caseId);
 if (!selectedCase) {
   throw new Error(
     `Unknown case '${caseId ?? ""}'. Expected one of: ${registry.cases.map(({ id }) => id).join(", ")}`
   );
 }
-// The claim-promotion acceptance path was retired with the claim layer
-// (2026-10-05). It required `selectedCase.evidenceRole === "promotion"`, a
-// clean worktree, and a `validation/evidence/verification.json` report with
-// passing check receipts — and it had no report writer any more, so `--accept`
-// could only ever throw. What remains is the diagnostic runner: it still gates
-// on freshness, identity, browser errors, page outcome, dispose and artifact
-// ownership, which is where the real verification value was.
+// Validate freshness, identity, browser errors, assertions, disposal and artifacts.
 const git = (...args) => execFileSync("git", args, { cwd: repositoryRoot, encoding: "utf8" }).trim();
 const commit = git("rev-parse", "HEAD");
 const tree = git("rev-parse", "HEAD^{tree}");
@@ -45,7 +32,7 @@ const registrySha256 = sha256(registryBytes);
 const profile = registry.profiles[selectedCase.profile];
 const workload = registry.workloads[selectedCase.workloadId];
 const chromeExecutable =
-  process.env.OENGINE_CHROME_PATH ?? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+  process.env.EENGINE_CHROME_PATH ?? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
 if (!existsSync(chromeExecutable)) throw new Error(`Chrome stable executable not found: ${chromeExecutable}`);
 const browserExecutableSha256 = await sha256File(chromeExecutable);
 
@@ -168,7 +155,7 @@ try {
   if (process.argv.includes("--progress")) {
     progressTimer = setInterval(() => {
       void page.evaluate(() => {
-        const snapshot = window.__OENGINE_VALIDATION__;
+        const snapshot = window.__EENGINE_VALIDATION__;
         const task = snapshot?.evidence?.currentTask;
         return {
           state: snapshot?.state,
@@ -186,7 +173,7 @@ try {
     }, 15000);
   }
   await page.waitForFunction(
-    () => ["passed", "failed", "unsupported"].includes(window.__OENGINE_VALIDATION__?.outcome ?? ""),
+    () => ["passed", "failed", "unsupported"].includes(window.__EENGINE_VALIDATION__?.outcome ?? ""),
     undefined,
     { timeout: selectedCase.timeoutMs }
   );
@@ -201,8 +188,8 @@ try {
     await page.screenshot({ path: screenshotPath, fullPage: true });
     producedArtifacts.push({ kind: "screenshot", path: "screenshot.png" });
   }
-  await page.evaluate(async () => window.__OENGINE_VALIDATION__?.dispose());
-  await page.waitForFunction(() => window.__OENGINE_VALIDATION__?.state === "disposed", undefined, {
+  await page.evaluate(async () => window.__EENGINE_VALIDATION__?.dispose());
+  await page.waitForFunction(() => window.__EENGINE_VALIDATION__?.state === "disposed", undefined, {
     timeout: 5000
   });
   pageSnapshot = await readPageSnapshot(page);
@@ -224,7 +211,7 @@ try {
   record("runner:error", runnerError.message);
   if (page && !page.isClosed()) {
     try {
-      await page.evaluate(async () => window.__OENGINE_VALIDATION__?.dispose());
+      await page.evaluate(async () => window.__EENGINE_VALIDATION__?.dispose());
       pageSnapshot = await readPageSnapshot(page);
     } catch (disposeError) {
       record("cleanup:page-dispose", String(disposeError));
@@ -400,7 +387,7 @@ function areFreshTimes(snapshot) {
 
 async function readPageSnapshot(targetPage) {
   return targetPage.evaluate(() => {
-    const value = window.__OENGINE_VALIDATION__;
+    const value = window.__EENGINE_VALIDATION__;
     if (!value) return null;
     return {
       schemaVersion: value.schemaVersion,

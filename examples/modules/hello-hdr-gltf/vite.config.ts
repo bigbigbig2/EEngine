@@ -1,5 +1,5 @@
 // @ts-expect-error Shared build tooling is plain ESM.
-import { imageWorkerAssets } from "../../../OEngine/tools/image-worker-assets-plugin.mjs";
+import { imageWorkerAssets } from "../../../engine/tools/image-worker-assets-plugin.mjs";
 import { imageKernelsPlugin } from "../../shared/image-kernels-plugin";
 import { helloImageAssetsPlugin } from "../../shared/hello-image-assets-plugin";
 import { resolve } from "node:path";
@@ -22,7 +22,7 @@ export default defineConfig({
     fs: {
       allow: [
         examplesRoot,
-        resolve(examplesRoot, "../OEngine"),
+        resolve(examplesRoot, "../engine"),
         // Dev-only ?cooked=/@fs/<local cook>/ comparison artifacts.
         resolve(examplesRoot, "../.local/extreme-web-asset")
       ]

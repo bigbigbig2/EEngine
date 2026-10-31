@@ -23,8 +23,8 @@ export function installDungeonGpuAudit(options = {}) {
   let ownersAtPeak = {};
   // Allocation ownership, not the pass that happens to use a pooled resource.
   function allocationOwner(label) {
-    if (/^OEngine Geometry Product .* bank \d+$/.test(label)) return "geometry-banks";
-    if (/^OEngine Geometry Product .*metadata heap/.test(label)) return "geometry-metadata";
+    if (/^EEngine Geometry Product .* bank \d+$/.test(label)) return "geometry-banks";
+    if (/^EEngine Geometry Product .*metadata heap/.test(label)) return "geometry-metadata";
     if (/^Geometry Page Demand readback/.test(label)) return "geometry-readback";
     if (!label) return "unlabelled-external";
     return label.split("/")[0];

@@ -1,5 +1,5 @@
 import { loadCookedScene } from "../../examples/integrated/dungeon-warkarma-texture-compression/cooked-scene.ts";
-import type { Renderer, Scene } from "../../OEngine/src/index.ts";
+import type { Renderer, Scene } from "../../engine/src/index.ts";
 
 export const AUTHORED_SOURCE = Object.freeze({
   url: "/assets/web-authored-large/large.glb",
@@ -19,19 +19,31 @@ export async function loadAuthoredOfflineScene(
 ) {
   const base = new URL("/assets/web-authored-large/cooked/", location.href).href;
   const response = await fetch(new URL("scene.materials.json", base));
-  if (!response.ok) throw new Error("Complete authored offline package is not mounted; run its native cook first");
+  if (!response.ok)
+    throw new Error("Complete authored offline package is not mounted; run its native cook first");
   const manifest = await response.json();
-  if (manifest.source.sha256 !== AUTHORED_SOURCE.sha256 ||
-      manifest.source.bytes !== AUTHORED_SOURCE.bytes ||
-      manifest.source.triangles !== AUTHORED_SOURCE.triangles ||
-      manifest.source.primitives !== AUTHORED_SOURCE.primitives) {
+  if (
+    manifest.source.sha256 !== AUTHORED_SOURCE.sha256 ||
+    manifest.source.bytes !== AUTHORED_SOURCE.bytes ||
+    manifest.source.triangles !== AUTHORED_SOURCE.triangles ||
+    manifest.source.primitives !== AUTHORED_SOURCE.primitives
+  ) {
     throw new Error("Authored offline package does not contain the complete frozen source");
   }
-  const loaded = await loadCookedScene(renderer, scene, base, new AbortController().signal,
-    phase, geometryCapacityBytes, 10);
-  if (loaded.geometry.sourceTriangles !== AUTHORED_SOURCE.triangles ||
-      loaded.geometry.instances !== AUTHORED_SOURCE.primitives ||
-      loaded.runtime.evidence().active !== loaded.geometry.packs) {
+  const loaded = await loadCookedScene(
+    renderer,
+    scene,
+    base,
+    new AbortController().signal,
+    phase,
+    geometryCapacityBytes,
+    10
+  );
+  if (
+    loaded.geometry.sourceTriangles !== AUTHORED_SOURCE.triangles ||
+    loaded.geometry.instances !== AUTHORED_SOURCE.primitives ||
+    renderer.sourcePublicationEvidence()?.products?.active !== loaded.geometry.packs
+  ) {
     await renderer.releaseScene(scene);
     loaded.dispose();
     throw new Error("Authored offline geometry publication is incomplete");

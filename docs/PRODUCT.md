@@ -2,14 +2,14 @@
 id: product
 state: current
 verifies:
-  - OEngine/src
+  - engine/src
   - docs/next-design
 ---
-# OEngine 产品边界
+# EEngine 产品边界
 
 ## 定位
 
-OEngine 是面向桌面浏览器 WebGPU 的 GPU-first 渲染引擎核心，服务中大型、高几何密度、静态或 mostly-static 场景。EEngine Next 的目标是 GPU-ready 资产、紧凑 GPU 表、Packed Instances、层次 GPU Work、Hardware-first Visibility、Visibility-driven Surface、按需求和频率着色、统一 Light Transport 与 Temporal Reconstruction。目标方向不代表当前生产链已完成这些能力。
+EEngine 是面向桌面浏览器 WebGPU 的 GPU-first 渲染引擎核心，服务中大型、高几何密度、静态或 mostly-static 场景。EEngine Next 的目标是 GPU-ready 资产、紧凑 GPU 表、Packed Instances、层次 GPU Work、Hardware-first Visibility、Visibility-driven Surface、按需求和频率着色、统一 Light Transport 与 Temporal Reconstruction。目标方向不代表当前生产链已完成这些能力。
 
 ## 目标平台与工作负载
 

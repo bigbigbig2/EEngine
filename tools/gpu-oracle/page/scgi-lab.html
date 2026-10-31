@@ -48,7 +48,7 @@
   <pre id="metrics">正在准备 GPU…</pre>
   <script type="module">
     const { createScgiLab, scgiLabData } = await import(
-      "/OEngine/tests/oracle/scgi-gather-gpu.mjs?gpuOracleShim=1"
+      "/engine/tests/oracle/scgi-gather-gpu.mjs?gpuOracleShim=1"
     );
     const lab = await createScgiLab(document.querySelector("canvas").getContext("webgpu"), 320, 240, true);
     window.__SCGI_LAB__ = lab;
@@ -90,7 +90,7 @@
     };
     document.querySelector("#step").onclick = () => draw();
     document.querySelector("#move").onclick = async () => {
-      lab.movingEmitter.transform_local.position.x *= -1;
+      lab.movingEmitter.position.x *= -1;
       lab.movingEmitter.updateMatrices();
       await draw();
     };

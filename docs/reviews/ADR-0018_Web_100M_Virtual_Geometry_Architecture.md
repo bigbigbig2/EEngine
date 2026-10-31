@@ -325,7 +325,7 @@ Page = 256 KiB
 
 1. sharding 和 ordinary window 只受 byte budget 约束，没有 Cook Complexity Bound；
 2. 64 MiB window 可包含很多 domains，并在 `portable-single` 中同步串行 cook；
-3. `_oengine_web_geometry_cook_plan()` 是不可抢占同步块，watchdog 能检测但不能及时
+3. `_eengine_web_geometry_cook_plan()` 是不可抢占同步块，watchdog 能检测但不能及时
    处理 CancelScope；
 4. `units` 是已覆盖 catalog primitive 数，不是 Product/shard 进度；
 5. session spill budget 误用 per-Product decoded budget 推导，无法覆盖完整 authored
@@ -1769,7 +1769,7 @@ single-giant-primitive
 
 ---
 
-# 40. Nyx Differential 继续作为硬门禁
+# 40. Geometry Differential 继续作为硬门禁
 
 任何 Sharding / Spill 改造不能破坏：
 
@@ -2677,7 +2677,7 @@ WebGPU-specific Visibility Optimization
 目标形态：
 
 ```text
-Nyx Algorithm Core
+Geometry Algorithm Core (Nyx-derived)
         +
 Web-native Runtime Cook
         +

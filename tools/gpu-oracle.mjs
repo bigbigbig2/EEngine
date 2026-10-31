@@ -4,10 +4,10 @@
 //   node tools/gpu-oracle.mjs <oracle-name> [--json] [--keep-open]
 //
 // Every Mocha/node --test coverage of this repository runs against a fake
-// WebGPU device, and three real-GPU oracles under OEngine/tests/oracle/ are
+// WebGPU device, and three real-GPU oracles under engine/tests/oracle/ are
 // never imported by any test because `node --test` cannot supply a GPUDevice.
 // This harness supplies a real one: it serves the oracle modules (unmodified)
-// plus OEngine/.test-dist over loopback, launches Chrome stable through
+// plus engine/.test-dist over loopback, launches Chrome stable through
 // playwright-core, runs the registered oracle against a real GPUAdapter/
 // GPUDevice inside device error scopes, and reports the oracle's own summary.
 //
@@ -103,13 +103,13 @@ function loadPlaywrightChromium() {
 
 function resolveChromeExecutable() {
   const candidates = [
-    process.env.OENGINE_CHROME_PATH,
+    process.env.EENGINE_CHROME_PATH,
     "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
   ].filter(Boolean);
   const found = candidates.find((candidate) => existsSync(candidate));
   if (!found)
     throw new Error(
-      `Chrome stable executable not found. Tried: ${candidates.join(", ")}. Set OENGINE_CHROME_PATH to override.`,
+      `Chrome stable executable not found. Tried: ${candidates.join(", ")}. Set EENGINE_CHROME_PATH to override.`,
     );
   return found;
 }
@@ -336,7 +336,7 @@ try {
       `oracle module not found: ${oracle.file} (this file must exist in the repository tree; the harness never builds it)`,
     );
   }
-  if (oracle.file.startsWith("OEngine/") || negativeControl) {
+  if (oracle.file.startsWith("engine/") || negativeControl) {
     const { verifyTestBuild } = await import("./test-build.mjs");
     buildIdentity = await verifyTestBuild(repositoryRoot);
   }
@@ -348,7 +348,7 @@ try {
     // Where bare specifiers such as `gl-matrix` are served from. Read from the
     // engine's own install so the oracle runs against the exact dependency the
     // production code links, not a copy.
-    vendorRoots: [join(repositoryRoot, "OEngine", "node_modules"), join(repositoryRoot, "node_modules")],
+    vendorRoots: [join(repositoryRoot, "engine", "node_modules"), join(repositoryRoot, "node_modules")],
   });
   const chromium = loadPlaywrightChromium();
   const launchStartedAt = Date.now();

@@ -1,4 +1,4 @@
-import type { ImageKernelSource } from "../../OEngine/src/gpu/ImageTextureTranscoder.ts";
+import type { ImageKernelSource } from "../../engine/src/gpu/ImageTextureTranscoder.ts";
 
 /** Evaluation examples use locally fetched upstream source, never a public CDN
  * fallback. Deployments must supply kernels under their applicable Spark rights. */

@@ -1,8 +1,8 @@
-import type { AppearanceNode } from "../../../OEngine/src/material/AppearanceGraph.ts";
-import { AppearanceMaterialDefinition } from "../../../OEngine/src/material/AppearanceMaterialDefinition.ts";
-import { compileCanonicalMaterial } from "../../../OEngine/src/material/CanonicalMaterial.ts";
-import { lowerStandardAppearanceGraph } from "../../../OEngine/src/material/StandardAppearanceGraph.ts";
-import type { StandardShadeMaterial } from "../../../OEngine/src/material/StandardShadeMaterial.ts";
+import type { AppearanceNode } from "../../../engine/src/material/AppearanceGraph.ts";
+import { AppearanceMaterialDefinition } from "../../../engine/src/material/AppearanceMaterialDefinition.ts";
+import { compileCanonicalMaterial } from "../../../engine/src/material/CanonicalMaterial.ts";
+import { lowerStandardAppearanceGraph } from "../../../engine/src/material/StandardAppearanceGraph.ts";
+import type { StandardMaterial } from "../../../engine/src/material/StandardMaterial.ts";
 
 const CLAY_INPUT = "aoLabClay";
 
@@ -10,7 +10,7 @@ const CLAY_INPUT = "aoLabClay";
  * numeric frame inputs; geometry, texture residency and AO ownership stay put.
  * Original texture samples remain live in clay mode (this is an observation
  * example, not a cheaper-material benchmark). */
-export function configureLabMaterials(materials: readonly StandardShadeMaterial[]) {
+export function configureLabMaterials(materials: readonly StandardMaterial[]) {
   for (const material of materials) {
     if (material.is_unlit) {
       throw new Error("The living-room AO example requires lit opaque materials");

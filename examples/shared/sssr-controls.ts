@@ -2,8 +2,8 @@ import type {
   Renderer,
   RenderDebugViewName,
   ScreenSpaceReflectionsSettings
-} from "../../OEngine/src/index.ts";
-import { RENDER_DEBUG_VIEW_OPTIONS } from "../../OEngine/src/debug/RenderDebugView.ts";
+} from "../../engine/src/index.ts";
+import { RENDER_DEBUG_VIEW_OPTIONS } from "../../engine/src/debug/RenderDebugView.ts";
 import { SSSR_KITCHEN_PRESET } from "./sssr-preset.ts";
 
 const numericControls = [

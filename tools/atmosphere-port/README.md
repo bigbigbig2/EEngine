@@ -50,7 +50,7 @@ integration intervals and reductions are not reduced.
 
 ## Copied assets
 
-`OEngine/src/render/assets/takram/provenance.json` pins actual Git LFS payloads,
+`engine/src/render/assets/takram/provenance.json` pins actual Git LFS payloads,
 not pointer text: transmittance, irradiance, combined scattering, higher-order
 scattering and scalar STBN. Their size and SHA-256 are checked in contract tests.
 The bundled precomputed LUTs are reference assets until their precompute profile

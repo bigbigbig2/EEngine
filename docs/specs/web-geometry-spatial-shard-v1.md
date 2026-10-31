@@ -2,17 +2,19 @@
 id: specs/web-geometry-spatial-shard-v1
 state: current
 verifies:
-  - OEngine/src
+  files:
+    - engine/src/assets/web-cook/SpatialShardPlanner.ts
+    - engine/src/assets/web-cook/WebGeometryRuntimeCooker.ts
 ---
 # Web Geometry Spatial Shard V1
 
 Status: draft
 
-Owners: `SpatialShardPlanner`、`NyxWebRuntimeCooker`、Web CookSession
+Owners: `SpatialShardPlanner`、`WebGeometryRuntimeCooker`、Web CookSession
 
 ## Version/Compatibility
 
-本合同实现 ADR-0018 spatial sharding。它位于 glTF metadata catalog 与 Nyx canonical/WASM cook 之间，处理超过 source、canonical 或 Product work budget 的 TRIANGLES primitive。它不改变 Geometry Product V1、256 KiB Page、Nyx meshlet/group/hierarchy 算法。联合 work budget 由 [Web Geometry Product Work Budget V1](./web-geometry-product-work-budget-v1.md) 定义。
+本合同实现 ADR-0018 spatial sharding。它位于 glTF metadata catalog 与 Web geometry canonical/WASM cook 之间，处理超过 source、canonical 或 Product work budget 的 TRIANGLES primitive。它不改变 Geometry Product V1、256 KiB Page、Nyx meshlet/group/hierarchy 算法。联合 work budget 由 [Web Geometry Product Work Budget V1](./web-geometry-product-work-budget-v1.md) 定义。
 
 schemaVersion 固定为 1；partition version 固定为 `morton-radix-prefix-v1`。未知 schema/partition version 必须拒绝，不做 best-effort decode。
 
@@ -42,7 +44,7 @@ triangle centroid
 - shard 内按 source vertex index 去重；跨 shard 的 boundary vertex 允许复制，且复制其全部 canonical attribute 值。
 - material domain、alpha、double-sided、normal generation 和 attribute mask 从 source primitive 原样进入每个 shard。
 - shard bounds 是其触及的 Morton bucket 内全部 triangle vertex AABB 的并集。切开同一 bucket 时可保守包含同 bucket 的相邻 triangle，但不得漏包本 shard vertex。
-- 每个 canonical shard 是独立 Nyx material domain，独立进入现有 `BuildMeshlets/CookDomain → BuildSeamLocks → SimplifyGroup → BuildNyxHierarchy → AssembleDecodedGeometryProductV1`。因此 hierarchy、Group、page independence 和 simplification seam 规则仍由同一 Nyx-derived producer验证。
+- 每个 canonical shard 是独立 canonical material domain，独立进入现有 `BuildMeshlets/CookDomain → BuildSeamLocks → SimplifyGroup → BuildGeometryHierarchy → AssembleDecodedGeometryProductV1`。因此 hierarchy、Group、page independence 和 simplification seam 规则仍由同一 Nyx-derived producer验证。
 
 ### Bounded reads and canonical memory
 
@@ -77,5 +79,5 @@ sceneAssetIndices = [catalog primitive 7, 7, 7, ...]
 
 - `spatial-shard-planner.test.mjs`：authored 1,364,306-triangle primitive 和 deferred 100M histogram exact ownership、四维 bounded shard size、deterministic identity、bounds、attributes、materials、seam duplication。
 - `web-geometry-spatial-shard.test.mjs`：一个 catalog primitive 到多个 Product asset/instance 的 mapping。
-- `nyx-web-runtime-cooker.test.mjs`：oversized primitive 进入 incremental builder，稳定 ProductID，且不回到 full-primitive canonical input。
+- `web-geometry-runtime-cooker.test.mjs`：oversized primitive 进入 incremental builder，稳定 ProductID，且不回到 full-primitive canonical input。
 - Nyx C++/WASM oracle 继续验证每个 appended canonical domain 的 meshlet、Group、hierarchy、page 与 determinism 不变量。

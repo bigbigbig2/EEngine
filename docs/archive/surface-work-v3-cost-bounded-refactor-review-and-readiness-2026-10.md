@@ -1,12 +1,12 @@
 ---
-id: next-execution/surface-work-v3-cost-bounded-refactor-review-and-readiness-2026-10
+id: implementation/surface-work-v3-cost-bounded-refactor-review-and-readiness-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Surface V3：阶段复审与继续实施准备
 
-日期：2026-10-05（Asia/Hong_Kong）。本页记录用户认可的阶段调整、代码审查依据和动手前清单；不另建并行执行入口。架构合同以[最终设计](../next-design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)为准，实施顺序以[执行计划](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)为准，完成状态以[进度记录](surface-work-v3-cost-bounded-final-refactor-progress-2026-10.md)为准。
+日期：2026-10-05（Asia/Hong_Kong）。本页记录用户认可的阶段调整、代码审查依据和动手前清单；不另建并行执行入口。架构合同以[最终设计](../design/surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)为准，实施顺序以[执行计划](surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)为准，完成状态以[进度记录](surface-work-v3-cost-bounded-final-refactor-progress-2026-10.md)为准。
 
 ## 1. 决策与身份
 
@@ -22,16 +22,16 @@ verifies:
 
 | ID | 当前源码事实及证据入口 | 结论与责任 |
 |---|---|---|
-| F01 | [Classifier](../../OEngine/src/render/surface/SurfaceCellClassifierPass.ts) 已消费 ActiveTile/indirect，但 CPU 仍编码全部 batch 并整块 clear Workspace | ActiveTile 接线真实；CPU 编码、payload clear、稳定绑定属 Phase 6，不称全部收益已传导 |
-| F02 | [地址](../../OEngine/src/shaders/surface_cell_addresses.ts) 仍为 144 u32/leaf，lookup 前按 publication input union 物化原始 C/X/Y | 8-word candidate hash 和排队 support 已实现，但完整 lazy witness 未落实；Phase 2/3 前置要求由 5.5 补齐 |
-| F03 | [Workspace](../../OEngine/src/gpu/GpuSurfaceCellPlanAbi.ts) 仍有 128B Geometry、208B Field、208B persistent certificate/target | proof admission 不等于结果存储 compact；与“不叠三份 dense cert”目标有差距，5.5 必须移除 |
-| F04 | [Field lookup](../../OEngine/src/shaders/surface_field_lookup.ts) 枚举 15 fields；[Signal lookup](../../OEngine/src/shaders/surface_signal_lookup.ts) 枚举 6 kinds；refs 预留 252B/target | 枚举不等于每项完整 cache probe；constant/absent/noncacheable 有退出。5.5 迁移可公式化 ref 和不必要逐 leaf bounds；保留有真实身份需要的引用 |
-| F05 | [Geometry](../../OEngine/src/render/surface/SurfaceGeometryPass.ts) 为 128B hot + 按 mask atomic append cold，预留最坏 528B cold | cold 实际写入已 compact，不是每次写 656B；完整 fine 容量继续保障，5.5 理顺物理池与预算映射 |
-| F06 | [planner](../../OEngine/src/gpu/SurfaceOptimizationCapacity.ts) 把完整 656B 放入 geometryHotBytesPerTarget，应用 16MiB 配额 | 当前直接限制为 floor(16MiB/(656×64))=399 tiles；不是 setup 32MiB 限制。先更正归因，5.5 重算实际布局约束，不能只调大 R |
-| F07 | Phase 4 为 colored Ddirect；dirty Phase 5 已把 transport/residual 标志写入 packet 并由 [reconstruct](../../OEngine/src/render/surface/SurfaceReconstructionPass.ts) 消费 | factorization 明确属于 Phase 5，不能判成 Phase 4 漏接；当前实现仍需 Phase 5 收口检查 |
-| F08 | [demand resolve](../../OEngine/src/shaders/surface_demand.ts) 找不到 hash owner 时将自身加入 unique writers；[Store](../../OEngine/src/shaders/surface_store_publish.ts) 独立 reserve way | 静态可构造 hash 探测耗尽后同 key 多 writer，尚未新增 GPU 复现；Phase 5 修复并验证，不留至 5.5/6 |
-| F09 | Field lookup 四个现行 pass 名不匹配 [SurfacePhaseTiming](../../OEngine/src/debug/SurfacePhaseTiming.ts)，测试仍手写旧名称 | Surface 子阶段汇总漏项；不推断总 GPU pass sum 同样漏计。Phase 5 修复真实名称覆盖与检查依据 |
-| F10 | [radiometry](../../OEngine/src/render/surface/SurfaceRadiometryPass.ts) 全局 envelope；Ddirect domain 动态合并 seam；部分 direct dirty 组合同时执行 full BRDF 与 transport | 成本风险，不能冒充已复现数值 bug。Phase 5 固定正确性合同，5.5 计量准入影响/重复工作，缩小可证明无关依赖；保留原 finite guard |
+| F01 | [Classifier](../../engine/src/render/surface/SurfaceCellClassifierPass.ts) 已消费 ActiveTile/indirect，但 CPU 仍编码全部 batch 并整块 clear Workspace | ActiveTile 接线真实；CPU 编码、payload clear、稳定绑定属 Phase 6，不称全部收益已传导 |
+| F02 | [地址](../../engine/src/shaders/surface_cell_addresses.ts) 仍为 144 u32/leaf，lookup 前按 publication input union 物化原始 C/X/Y | 8-word candidate hash 和排队 support 已实现，但完整 lazy witness 未落实；Phase 2/3 前置要求由 5.5 补齐 |
+| F03 | [Workspace](../../engine/src/gpu/GpuSurfaceCellPlanAbi.ts) 仍有 128B Geometry、208B Field、208B persistent certificate/target | proof admission 不等于结果存储 compact；与“不叠三份 dense cert”目标有差距，5.5 必须移除 |
+| F04 | [Field lookup](../../engine/src/shaders/surface_field_lookup.ts) 枚举 15 fields；[Signal lookup](../../engine/src/shaders/surface_signal_lookup.ts) 枚举 6 kinds；refs 预留 252B/target | 枚举不等于每项完整 cache probe；constant/absent/noncacheable 有退出。5.5 迁移可公式化 ref 和不必要逐 leaf bounds；保留有真实身份需要的引用 |
+| F05 | [Geometry](../../engine/src/render/surface/SurfaceGeometryPass.ts) 为 128B hot + 按 mask atomic append cold，预留最坏 528B cold | cold 实际写入已 compact，不是每次写 656B；完整 fine 容量继续保障，5.5 理顺物理池与预算映射 |
+| F06 | [planner](../../engine/src/gpu/SurfaceOptimizationCapacity.ts) 把完整 656B 放入 geometryHotBytesPerTarget，应用 16MiB 配额 | 当前直接限制为 floor(16MiB/(656×64))=399 tiles；不是 setup 32MiB 限制。先更正归因，5.5 重算实际布局约束，不能只调大 R |
+| F07 | Phase 4 为 colored Ddirect；dirty Phase 5 已把 transport/residual 标志写入 packet 并由 [reconstruct](../../engine/src/render/surface/SurfaceReconstructionPass.ts) 消费 | factorization 明确属于 Phase 5，不能判成 Phase 4 漏接；当前实现仍需 Phase 5 收口检查 |
+| F08 | [demand resolve](../../engine/src/shaders/surface_demand.ts) 找不到 hash owner 时将自身加入 unique writers；[Store](../../engine/src/shaders/surface_store_publish.ts) 独立 reserve way | 静态可构造 hash 探测耗尽后同 key 多 writer，尚未新增 GPU 复现；Phase 5 修复并验证，不留至 5.5/6 |
+| F09 | Field lookup 四个现行 pass 名不匹配 [SurfacePhaseTiming](../../engine/src/debug/SurfacePhaseTiming.ts)，测试仍手写旧名称 | Surface 子阶段汇总漏项；不推断总 GPU pass sum 同样漏计。Phase 5 修复真实名称覆盖与检查依据 |
+| F10 | [radiometry](../../engine/src/render/surface/SurfaceRadiometryPass.ts) 全局 envelope；Ddirect domain 动态合并 seam；部分 direct dirty 组合同时执行 full BRDF 与 transport | 成本风险，不能冒充已复现数值 bug。Phase 5 固定正确性合同，5.5 计量准入影响/重复工作，缩小可证明无关依赖；保留原 finite guard |
 
 上述路径是审查入口，行号随实施变化。F02/F03/F04 不能借 Phase 6“收口”字样无限后移；F05 的 worst-case 预留和合法 dense mandatory value slots 不能误当成未实现。Phase 1–4 历史通过记录只证明当时实际覆盖范围，撤回“前置缺口已经全部补齐”的总括结论。
 
@@ -100,13 +100,13 @@ A/B/C 之间若有不可分割 ABI 依赖，作为一个切换单元实施，不
 
 ## 6. 实施前来源、交接与记录
 
-本次只依据已审查本地实现调整阶段和约束，不宣称重新核读外部完整来源，也不提升 adoption。复杂实现开始前，按 [porting 账本](../porting/next-renderer.md)重新定位相关固定源、许可证和完整入口：CPS/OSS 的工作组织、现有固定树/proof/interval 来源、Ddirect/coat 原 BRDF；读取必要论文/详细说明，记录来源阶段到新产物的映射。没有完整 donor 的物理集成方案明确标为本地方案，不能借拆成 ABI 小改免除整体算法审查。
+本次只依据已审查本地实现调整阶段和约束，不宣称重新核读外部完整来源，也不提升 adoption。复杂实现开始前，按 [porting 账本](../porting/renderer.md)重新定位相关固定源、许可证和完整入口：CPS/OSS 的工作组织、现有固定树/proof/interval 来源、Ddirect/coat 原 BRDF；读取必要论文/详细说明，记录来源阶段到新产物的映射。没有完整 donor 的物理集成方案明确标为本地方案，不能借拆成 ABI 小改免除整体算法审查。
 
 Phase 5.5 交给 Phase 6：最终物理产品清单、producer/consumer/stride/capacity/validity/reset/overflow/lifetime、actual-count 写域、binding offset/generation 失效条件、仍存在的固定 CPU 编码成本。Phase 6 负责广泛 reset/调度/lifetime 收口，不再承接未完成的 witness/证书物理重构。
 
 进度只能分别写“实现、验证、成本约束、正式性能”。历史通过项留在历史源码身份下；本次文档准备验证范围为链接、YAML、状态一致性、源码未变化与 diff 格式。没有重跑 typecheck/build/tests/GPU/browser/benchmark，原因是本次未改生产代码。
 
-本次准备静态检查结果：13份修改/新增Markdown本地文件链接无缺失，workstream YAML解析通过，vibe context返回新阶段顺序，git diff --check通过。OEngine/validation共991份版本控制可见文件组合SHA256前后一致：`8721e41a8be7f07e3f12c5f5fc704d8a0ced4dbd4c2ba9699eac0bab7f9e680a`。这只证明本次文档操作未改变已有代码/测试/fixture，不证明该dirty实现正确或性能达标。
+本次准备静态检查结果：13份修改/新增Markdown本地文件链接无缺失，workstream YAML解析通过，vibe context返回新阶段顺序，git diff --check通过。engine/validation共991份版本控制可见文件组合SHA256前后一致：`8721e41a8be7f07e3f12c5f5fc704d8a0ced4dbd4c2ba9699eac0bab7f9e680a`。这只证明本次文档操作未改变已有代码/测试/fixture，不证明该dirty实现正确或性能达标。
 
 ## 7. 测试规则补齐与开始编码前的覆盖准备
 

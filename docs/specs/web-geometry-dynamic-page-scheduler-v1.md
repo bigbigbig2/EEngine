@@ -2,7 +2,7 @@
 id: specs/web-geometry-dynamic-page-scheduler-v1
 state: current
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Web Geometry Dynamic Page Scheduler V1
 
@@ -67,7 +67,7 @@ continues to use the existing Product generation and residency owner.
 
 ## Validation
 
-`OEngine/tests/unit/geometry-page-scheduler-adaptive.test.mjs` covers bounded
+`engine/tests/unit/geometry-page-scheduler-adaptive.test.mjs` covers bounded
 throttling, camera-cut bursts, and invalid pressure. Existing scheduler tests
 continue to cover identity/hash failure, retry, read concurrency, upload budget,
 delayed readback, generation cancellation, and demand overflow.

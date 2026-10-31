@@ -18,7 +18,7 @@
 
 ## Pre-cooked runtime products
 
-- Geometry and material products are generated from `venice_mask.glb` with `node OEngine/tools/cook-offline-scene.mjs examples/modules/hello-hdr-gltf/assets/venice_mask.glb .local/models/hello-hdr-gltf-cooked 4`.
+- Geometry and material products are generated from `venice_mask.glb` with `node engine/tools/cook-offline-scene.mjs examples/modules/hello-hdr-gltf/assets/venice_mask.glb .local/models/hello-hdr-gltf-cooked 4`.
 - The committed `assets/cooked/` artifacts use the repository's Native Offline Cooker and BC texture product pipeline; regeneration and verification require the same pinned toolchain described in the Bistro offline-cook instructions.
 - Source GLB SHA-256: `fe5873882034b3071fab964d72b58f8184b8a86f8b20dc539dfb8da75f0227be`.
 

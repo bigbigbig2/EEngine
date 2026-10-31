@@ -5,7 +5,7 @@ state: history
 
 # VSM 采样与 Bias 优化实施记录
 
-用户授权按已讨论顺序实施，并接受滤波质量取舍。本单元替换生产滤波核、接入噪声、删除准确零贡献工作并整理 Bias；没有改 Geometry frontend、VSM 页面管理/raster 或 AMD Temporal/FSR 算法。当前单元状态只在 [V5 执行计划 §8.3](../next-execution/eengine-v5-final-pixel-performance-execution-2026-10.md#83-vsm采样与bias优化2026-10-13) 维护。
+用户授权按已讨论顺序实施，并接受滤波质量取舍。本单元替换生产滤波核、接入噪声、删除准确零贡献工作并整理 Bias；没有改 Geometry frontend、VSM 页面管理/raster 或 AMD Temporal/FSR 算法。当前单元状态只在 [V5 执行计划 §8.3](../implementation/eengine-v5-final-pixel-performance-execution-2026-10.md#83-vsm采样与bias优化2026-10-13) 维护。
 
 ## 1. 实际切换与退休
 

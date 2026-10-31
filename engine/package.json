@@ -1,0 +1,36 @@
+{
+  "name": "eengine",
+  "private": true,
+  "version": "0.0.0",
+  "description": "A WebGPU renderer focused on GPU-driven visibility and modern real-time rendering",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "tsc --noEmit && vite build && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "build:test": "node ../tools/test-build.mjs",
+    "build:native-cooker": "node tools/build-native-cooker.mjs",
+    "test:web-geometry-cooker-core": "node tools/build-web-geometry-cooker-oracle.mjs",
+    "test:oegpack-v4": "npm run build:native-cooker && npm run build:test && node --test tests/contract/oegpack-v4.test.mjs",
+    "generate:oegpack-stress": "node tools/generate-oegpack-stress-glb.mjs",
+    "generate:vg-stress": "node tools/generate-vg-stress.mjs",
+    "inspect:glb-workload": "node tools/inspect-glb-workload.mjs",
+    "audit:shaders": "node tools/audit-shader-sources.mjs --output ../.local/audits/shader-sources.json",
+    "audit:geometry-function-map": "node tools/validate-geometry-function-map.mjs",
+    "audit:geometry-meshlet-reference": "node tools/build-geometry-meshlet-reference-harness.mjs",
+    "audit:geometry-model-reference": "node tools/build-geometry-model-reference-harness.mjs",
+    "audit:geometry-shader-reference": "node tools/build-geometry-shader-reference-harness.mjs",
+    "test": "npm run build && npm run build:test && node --test \"tests/**/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@webgpu/types": "^0.1.64",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  },
+  "dependencies": {
+    "gl-matrix": "3.4.4",
+    "meshoptimizer": "1.0.0"
+  }
+}

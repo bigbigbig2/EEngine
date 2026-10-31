@@ -1,14 +1,14 @@
 ---
-id: next-design/eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10
+id: design/eengine-v3-extreme-performance-aaa-final-refactor-design-2026-10
 state: history
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # EEngine 第三版：极致 GPU 性能与 AAA 画质最终重构设计
 
-> 2026-10-04 当前性能实施入口：[有界前端最终设计](surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)、[执行计划](../next-execution/surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)、[状态与基线](../next-execution/surface-work-v3-cost-bounded-final-refactor-progress-2026-10.md)。本文保留总架构与质量边界；下文旧实现核对为日期化历史，不等于当前源码或新重构完成。
+> 2026-10-04 当前性能实施入口：[有界前端最终设计](surface-work-v3-cost-bounded-final-refactor-design-2026-10.md)、[执行计划](../implementation/surface-work-v3-cost-bounded-final-refactor-execution-2026-10.md)、[状态与基线](../implementation/surface-work-v3-cost-bounded-final-refactor-progress-2026-10.md)。本文保留总架构与质量边界；下文旧实现核对为日期化历史，不等于当前源码或新重构完成。
 
-> 2026-10-03 后续设计：用户要求默认跨 VisibilityKey 共享并激进优化 V3，具体物理策略见[第一版优化设计](surface-work-v3-optimization-v1-design-2026-10.md)和[执行文档](../next-execution/surface-work-v3-optimization-v1-execution-2026-10.md)。它们保留本文总架构边界，替换初版 classifier、缓存地址及 dense record/packet/history 方案；已进入分 Phase 执行，完成度以阶段证据为准，不把下文历史事实提升为新方案已完成。
+> 2026-10-03 后续设计：用户要求默认跨 VisibilityKey 共享并激进优化 V3，具体物理策略见[第一版优化设计](surface-work-v3-optimization-v1-design-2026-10.md)和[执行文档](../implementation/surface-work-v3-optimization-v1-execution-2026-10.md)。它们保留本文总架构边界，替换初版 classifier、缓存地址及 dense record/packet/history 方案；已进入分 Phase 执行，完成度以阶段证据为准，不把下文历史事实提升为新方案已完成。
 
 日期：2026-10-01  
 设计基线：master / e7296be9cebbc3bcc1b6b738d682c928548d72d5（历史切断基线）
@@ -546,20 +546,20 @@ reconstruct 只允许：
 建议新增：
 
 ~~~text
-OEngine/src/render/surface/SurfaceWorkRuntime.ts
-OEngine/src/render/surface/SurfaceGeometryPass.ts
-OEngine/src/render/surface/SurfaceMaterialCachePass.ts
-OEngine/src/render/surface/SurfaceLightingWorkPass.ts
-OEngine/src/render/surface/SurfaceReconstructionPass.ts
-OEngine/src/render/surface/GpuSurfaceWorkAbi.ts
-OEngine/src/render/surface/SurfaceHistoryAbi.ts
+engine/src/render/surface/SurfaceWorkRuntime.ts
+engine/src/render/surface/SurfaceGeometryPass.ts
+engine/src/render/surface/SurfaceMaterialCachePass.ts
+engine/src/render/surface/SurfaceLightingWorkPass.ts
+engine/src/render/surface/SurfaceReconstructionPass.ts
+engine/src/render/surface/GpuSurfaceWorkAbi.ts
+engine/src/render/surface/SurfaceHistoryAbi.ts
 
-OEngine/src/shaders/surface_work_classify.ts
-OEngine/src/shaders/surface_work_compact.ts
-OEngine/src/shaders/surface_geometry_resolve.ts
-OEngine/src/shaders/surface_material_cache.ts
-OEngine/src/shaders/surface_lighting_packets.ts
-OEngine/src/shaders/surface_reconstruct.ts
+engine/src/shaders/surface_work_classify.ts
+engine/src/shaders/surface_work_compact.ts
+engine/src/shaders/surface_geometry_resolve.ts
+engine/src/shaders/surface_material_cache.ts
+engine/src/shaders/surface_lighting_packets.ts
+engine/src/shaders/surface_reconstruct.ts
 ~~~
 
 ### 5.4 FrameGraph 接线
@@ -794,17 +794,17 @@ full-rate PBR reconstruct
 
 以下 Surface 条目是当前唯一生产主链入口；其余基础入口仍固定在本文历史设计基线 revision，用于复现当时的底座分析。
 
-- [RendererCore.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/OEngine/src/render/pipeline/RendererCore.ts)
-- [FrameProgram.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/OEngine/src/render/program/FrameProgram.ts)
-- [FrameProgramLowering.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/OEngine/src/render/program/FrameProgramLowering.ts)
-- [PackedVisibilityPass.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/OEngine/src/render/passes/PackedVisibilityPass.ts)
-- [SurfaceWorkRuntime.ts](https://github.com/bigbigbig2/EEngine/blob/master/OEngine/src/render/surface/SurfaceWorkRuntime.ts)
-- [SurfaceMaterialCachePass.ts](https://github.com/bigbigbig2/EEngine/blob/master/OEngine/src/render/surface/SurfaceMaterialCachePass.ts)
-- [SurfaceGeometryPass.ts](https://github.com/bigbigbig2/EEngine/blob/master/OEngine/src/render/surface/SurfaceGeometryPass.ts)
-- [SurfaceLightingWorkPass.ts](https://github.com/bigbigbig2/EEngine/blob/master/OEngine/src/render/surface/SurfaceLightingWorkPass.ts)
-- [SurfaceReconstructionPass.ts](https://github.com/bigbigbig2/EEngine/blob/master/OEngine/src/render/surface/SurfaceReconstructionPass.ts)
-- [GpuAppearancePublication.ts](https://github.com/bigbigbig2/EEngine/blob/master/OEngine/src/gpu/GpuAppearancePublication.ts)
-- [WinnerPrimitiveInterpolation.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/OEngine/src/render/surface/WinnerPrimitiveInterpolation.ts)
-- [GpuRenderWorld.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/OEngine/src/gpu/GpuRenderWorld.ts)
-- [AppearanceGraphCompiler.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/OEngine/src/material/AppearanceGraphCompiler.ts)
+- [RendererCore.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/engine/src/render/pipeline/RendererCore.ts)
+- [FrameProgram.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/engine/src/render/program/FrameProgram.ts)
+- [FrameProgramLowering.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/engine/src/render/program/FrameProgramLowering.ts)
+- [PackedVisibilityPass.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/engine/src/render/passes/PackedVisibilityPass.ts)
+- [SurfaceWorkRuntime.ts](https://github.com/bigbigbig2/EEngine/blob/master/engine/src/render/surface/SurfaceWorkRuntime.ts)
+- [SurfaceMaterialCachePass.ts](https://github.com/bigbigbig2/EEngine/blob/master/engine/src/render/surface/SurfaceMaterialCachePass.ts)
+- [SurfaceGeometryPass.ts](https://github.com/bigbigbig2/EEngine/blob/master/engine/src/render/surface/SurfaceGeometryPass.ts)
+- [SurfaceLightingWorkPass.ts](https://github.com/bigbigbig2/EEngine/blob/master/engine/src/render/surface/SurfaceLightingWorkPass.ts)
+- [SurfaceReconstructionPass.ts](https://github.com/bigbigbig2/EEngine/blob/master/engine/src/render/surface/SurfaceReconstructionPass.ts)
+- [GpuAppearancePublication.ts](https://github.com/bigbigbig2/EEngine/blob/master/engine/src/gpu/GpuAppearancePublication.ts)
+- [WinnerPrimitiveInterpolation.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/engine/src/render/surface/WinnerPrimitiveInterpolation.ts)
+- [GpuRenderWorld.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/engine/src/gpu/GpuRenderWorld.ts)
+- [AppearanceGraphCompiler.ts](https://github.com/bigbigbig2/EEngine/blob/e7296be9cebbc3bcc1b6b738d682c928548d72d5/engine/src/material/AppearanceGraphCompiler.ts)
 - [next-renderer-showcase](https://github.com/bigbigbig2/EEngine/tree/e7296be9cebbc3bcc1b6b738d682c928548d72d5/examples/demos/14-integrated/next-renderer-showcase)

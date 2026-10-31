@@ -8,7 +8,7 @@ import { WebGPURenderer } from 'three/webgpu';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const repository = fileURLToPath(new URL('../../', import.meta.url));
-const output = new URL('../../OEngine/src/shaders/atmosphere/lut.ts', import.meta.url);
+const output = new URL('../../engine/src/shaders/atmosphere/lut.ts', import.meta.url);
 const cache = new URL('./node_modules/.cache/eengine-atmosphere/', import.meta.url);
 await mkdir(cache, { recursive: true });
 const sources = JSON.parse(await readFile(new URL('./sources.json', import.meta.url), 'utf8'));

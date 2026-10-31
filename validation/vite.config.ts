@@ -4,7 +4,7 @@ import { createReadStream, existsSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { defineConfig } from "vite";
 // @ts-expect-error Shared build tooling is plain ESM.
-import { imageWorkerAssets } from "../OEngine/tools/image-worker-assets-plugin.mjs";
+import { imageWorkerAssets } from "../engine/tools/image-worker-assets-plugin.mjs";
 import { imageKernelsPlugin } from "../examples/shared/image-kernels-plugin";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
@@ -43,7 +43,7 @@ function formalAssetPlugin() {
     return pending;
   };
   return {
-    name: "oengine-formal-local-assets",
+    name: "eengine-formal-local-assets",
     configureServer(server: import("vite").ViteDevServer) {
       const cookedAssets = [
         { route: "/assets/texture-dungeon/cooked", directory: "../examples/integrated/dungeon-warkarma-texture-compression/assets/cooked" },
@@ -168,7 +168,7 @@ export default defineConfig({
       "Cross-Origin-Opener-Policy": "same-origin",
       "Cross-Origin-Embedder-Policy": "require-corp"
     },
-    fs: { allow: [root, resolve(root, "../OEngine"), resolve(root, "../examples")] }
+    fs: { allow: [root, resolve(root, "../engine"), resolve(root, "../examples")] }
   },
   build: {
     target: "es2022",

@@ -1,13 +1,13 @@
 import { validationImageKernels } from "../../harness/image-kernels.ts";
-import { AUTHORED_SOURCE, loadAuthoredOfflineScene, type AuthoredOfflineScene } from "../../src/authored-offline-scene.ts";
-import { VALIDATION_DEVTOOLS_BUDGET } from "../../src/devtools-capture.ts";
 import {
-  Renderer,
-  Scene,
-  PerspectiveCamera,
-} from "../../../OEngine/src/index.ts";
+  AUTHORED_SOURCE,
+  loadAuthoredOfflineScene,
+  type AuthoredOfflineScene
+} from "../../src/authored-offline-scene.ts";
+import { VALIDATION_DEVTOOLS_BUDGET } from "../../src/devtools-capture.ts";
+import { Renderer, Scene, PerspectiveCamera } from "../../../engine/src/index.ts";
 import { runCpuHostMeasurement } from "./measure.ts";
-import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
+import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import { createValidationController, attachGpuErrorCollection } from "../../harness/browser.ts";
 
 const MiB = 1024 * 1024;
@@ -22,7 +22,7 @@ let disposed = false;
 let intentionalLoss = false;
 const controller = createValidationController(
   { caseId: "renderer-cpu-host", workloadId: "renderer-cpu-host-v1" },
-  dispose,
+  dispose
 );
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -47,7 +47,7 @@ async function run() {
       mounted.status === 206 &&
         mounted.headers.get("x-source-sha256") === frozen.sha256 &&
         mounted.headers.get("content-range") === `bytes 0-11/${frozen.bytes}`,
-      "Frozen source unavailable",
+      "Frozen source unavailable"
     );
     controller.addEvidence("source", frozen);
     // Historical RGBA capacity/512px policy retired by T4.2; original artifacts retain their identity.
@@ -61,7 +61,7 @@ async function run() {
       refinementHeadroomBytes: 51 * MiB,
       metadataBytes: 64 * MiB,
       policy:
-        "Measured complete activation footprint; existing application configuration, unchanged 512MiB bank ceiling",
+        "Measured complete activation footprint; existing application configuration, unchanged 512MiB bank ceiling"
     });
     const started = performance.now();
     renderer = new Renderer({
@@ -70,6 +70,14 @@ async function run() {
       autoExposure: false,
       fixedExposure: 1,
       requiredFeatures: ["timestamp-query"],
+      geometryProducts: {
+        residency: {
+          requestedProfile: "HighEnd",
+          configuredCapacityBytes: geometryCapacityBytes,
+          configuredBankBytes: geometryCapacityBytes / 4
+        },
+        metadataBytes: 64 * MiB
+      }
     });
     const context = canvas.getContext("webgpu");
     check(context, "WebGPU canvas unavailable");
@@ -81,24 +89,30 @@ async function run() {
     releaseScene = () => renderer!.releaseScene(scene);
     const camera = new PerspectiveCamera();
     camera.aspect = 1920 / 1080;
-    camera.fov_degrees = 60;
-    handles = await loadAuthoredOfflineScene(renderer, scene,
-      (phase) => { status.textContent = phase; }, geometryCapacityBytes);
+    camera.fovDegrees = 60;
+    handles = await loadAuthoredOfflineScene(
+      renderer,
+      scene,
+      (phase) => {
+        status.textContent = phase;
+      },
+      geometryCapacityBytes
+    );
     controller.addEvidence("publication", {
       route: "native-offline",
       settledMs: performance.now() - started,
       products: handles.geometry.packs,
       coveredPrimitives: handles.geometry.instances,
       triangles: handles.geometry.sourceTriangles,
-      instanceCount: handles.source.count,
-      runtime: handles.runtime.evidence(),
+      instanceCount: renderer.graphics.render_world.runtime(scene)!.instanceCount,
+      runtime: renderer.sourcePublicationEvidence()?.products,
       offline: handles.geometry,
-      initialization: handles.initialization,
+      initialization: handles.initialization
     });
     controller.transition("ready");
     controller.transition("warming");
     const gpu = renderer.device;
-    const results = await runCpuHostMeasurement(renderer, camera, scene, handles, controller);
+    const results = await runCpuHostMeasurement(renderer, camera, scene, controller);
     controller.addEvidence("cpuHost", results);
     controller.transition("draining");
     await gpu.queue.onSubmittedWorkDone();
@@ -106,7 +120,7 @@ async function run() {
     const released = geometryProductGpuBudgetEvidence(gpu);
     check(
       released.totalBytes === 0 && released.allocations === 0 && released.metadataAllocations === 0,
-      "CPU attribution retained authored Product ownership",
+      "CPU attribution retained authored Product ownership"
     );
     controller.addEvidence("releasedProductCapacity", released);
     controller.pass();

@@ -2,8 +2,8 @@ import {
   OEGPACK_V4_GROUP_HEADER_BYTES,
   OEGPACK_V4_HIERARCHY_STRIDE,
   OEGPACK_V4_MESHLET_HEADER_BYTES
-} from "../../../OEngine/src/assets/GeometryAbiV4.ts";
-import { oegPackV4DecodeWgsl } from "../../../OEngine/src/shaders/oegpack_v4_decode.ts";
+} from "../../../engine/src/assets/GeometryAbiV4.ts";
+import { oegPackV4DecodeWgsl } from "../../../engine/src/shaders/oegpack_v4_decode.ts";
 import { createValidationController } from "../../harness/browser.ts";
 import { attachGpuErrorCollection, snapshotAdapterInfo, snapshotGpuFeatures, snapshotGpuLimits, withGpuErrorScopes } from "../../harness/browser.ts";
 

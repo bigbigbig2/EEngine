@@ -4,15 +4,15 @@ import {
   PointLight,
   Renderer,
   Scene,
-  ShadeImage,
-  ShadeTexture,
+  TextureImage,
+  Texture,
   type RenderDebugView
-} from "../../../OEngine/src/index.ts";
-import { Sampler2D } from "../../../OEngine/src/texture/Sampler2D.ts";
+} from "../../../engine/src/index.ts";
+import { Sampler2D } from "../../../engine/src/texture/Sampler2D.ts";
 import {
   surfaceCacheGiSettings,
   type SurfaceCacheGiSettings
-} from "../../../OEngine/src/render/gi/SurfaceCacheGiSettings.ts";
+} from "../../../engine/src/render/gi/SurfaceCacheGiSettings.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { COLOR_VIEWS, GI_VIEWS, resolveViewSelection, viewDescription } from "./views.ts";
 
@@ -43,9 +43,8 @@ const input = (id: string) => element<HTMLInputElement>(id);
 const canvas = element<HTMLCanvasElement>("viewport");
 const scene = new Scene();
 const camera = new PerspectiveCamera();
-camera.transform.position.set(0, 10, 30);
+camera.position.set(0, 10, 30);
 const orbit = new OrbitControls(camera, canvas);
-orbit.keyboard.stop();
 orbit.enableDamping = false;
 orbit.minDistance = 1;
 orbit.maxDistance = 100;
@@ -114,11 +113,11 @@ const base = "/modules/scgi-cornell-box/assets/";
 function resetCamera(): void {
   if (!sceneInfo) return;
   const view = sceneInfo.camera;
-  camera.fov_degrees = view.fovDegrees;
+  camera.fovDegrees = view.fovDegrees;
   camera.near = view.near;
   camera.far = view.far;
-  camera.transform.position.set(...view.position);
-  camera.transform.lookAt({ x: view.target[0], y: view.target[1], z: view.target[2] });
+  camera.position.set(...view.position);
+  camera.lookAt({ x: view.target[0], y: view.target[1], z: view.target[2] });
   orbit.target.set(...view.target);
   orbit.reset();
   camera.update();
@@ -148,13 +147,13 @@ function setAmbient(enabled: boolean): void {
       }
       sampler.data[at + 3] = 1;
     }
-    const image = ShadeImage.fromSampler2D(sampler);
+    const image = TextureImage.fromSampler2D(sampler);
     image.color_space = 2;
-    scene.lights.environment = ShadeTexture.from(image);
+    scene.lights.environment = Texture.from(image);
   } else {
     // The public SceneLights getter is historically typed non-null, although
     // undefined is its actual initial/absent value and Renderer checks it.
-    scene.lights.environment = undefined as unknown as ShadeTexture;
+    scene.lights.environment = undefined as unknown as Texture;
   }
   ambientEnabled = enabled;
 }
@@ -332,9 +331,9 @@ function report() {
     view: appliedView,
     temporalRequested,
     camera: {
-      position: camera.transform.position.toArray(),
+      position: camera.position.toArray(),
       target: orbit.target.toArray(),
-      fovDegrees: camera.fov_degrees,
+      fovDegrees: camera.fovDegrees,
       near: camera.near,
       far: camera.far
     },
@@ -384,7 +383,7 @@ async function draw(delta = 0): Promise<void> {
   // simulation and never submits an independent effect command.
   while (!disposed && renderer.frame_count === before) {
     if (performance.now() > deadline) throw new Error("SCGI frame preparation exceeded 120 seconds");
-    renderer.render(camera, scene, delta);
+    renderer.render(scene, camera, delta);
     if (renderer.deviceLost) throw new Error("WebGPU device lost");
     if (renderer.frame_count === before) await new Promise((accept) => setTimeout(accept, 8));
   }

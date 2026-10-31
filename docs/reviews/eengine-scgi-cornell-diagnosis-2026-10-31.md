@@ -3,18 +3,18 @@ id: review/eengine-scgi-cornell-diagnosis-2026-10-31
 state: current
 verifies:
   files:
-    - OEngine/src/render/gi
-    - OEngine/src/render/GPUCameraState.ts
-    - OEngine/src/render/ViewContext.ts
-    - OEngine/src/shaders/scgi_anchor.ts
-    - OEngine/src/shaders/scgi_cache.ts
-    - OEngine/src/shaders/scgi_estimator.ts
-    - OEngine/src/shaders/scgi_filter.ts
-    - OEngine/src/shaders/scgi_gather.ts
-    - OEngine/src/shaders/scgi_native.ts
-    - OEngine/src/shaders/scgi_occlusion.ts
-    - OEngine/src/shaders/scgi_query_scene.ts
-    - OEngine/src/shaders/native_local_lighting.ts
+    - engine/src/render/gi
+    - engine/src/render/GPUCameraState.ts
+    - engine/src/render/ViewContext.ts
+    - engine/src/shaders/scgi_anchor.ts
+    - engine/src/shaders/scgi_cache.ts
+    - engine/src/shaders/scgi_estimator.ts
+    - engine/src/shaders/scgi_filter.ts
+    - engine/src/shaders/scgi_gather.ts
+    - engine/src/shaders/scgi_native.ts
+    - engine/src/shaders/scgi_occlusion.ts
+    - engine/src/shaders/scgi_query_scene.ts
+    - engine/src/shaders/native_local_lighting.ts
     - examples/modules/scgi-cornell-box
 ---
 
@@ -522,7 +522,7 @@ Unity本身选择Hardware或Compute，不能笼统说“源快是因为有硬件
 4. source去除竞态的确定previous-only表达，与本地budget更新传播延迟的动态对照；不能照搬UAV读写次序再把结果当确定真值。
 5. 固定内部分辨率和能力范围的长窗口P50/P95、峰值内存、source reconstruct/Native consume总成本；原有异常慢帧保留。
 
-本轮source状态仍为 **Reference**，不提升Unity或整个Brixelizer adoption。具体源码事实/缺口已补既有 `docs/porting/next-renderer.md`；本文是诊断与方案裁决建议，不替代未来授权实施时对唯一设计/执行对的修订。
+本轮source状态仍为 **Reference**，不提升Unity或整个Brixelizer adoption。具体源码事实/缺口已补既有 `docs/porting/renderer.md`；本文是诊断与方案裁决建议，不替代未来授权实施时对唯一设计/执行对的修订。
 
 
 ## 13. R7后用户画质复查：边角脏点与运动后铺光

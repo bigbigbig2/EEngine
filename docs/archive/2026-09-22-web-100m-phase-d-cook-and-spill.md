@@ -25,7 +25,7 @@ current/peak/limit/owner count，并拒绝 partial、corrupt、mixed-generation 
 mixed-checksum artifact。读取始终返回可 transfer 的独立 `ArrayBuffer`。
 
 成功写入 spill 后，WASM ABI 的可选
-`oengine_web_geometry_cook_release_page(handle, pageId)` 释放该页 decoded
+`eengine_web_geometry_cook_release_page(handle, pageId)` 释放该页 decoded
 buffer 及对应 serialized Group；旧的 ABI-v2 artifact 没有此 symbol 时，
 TypeScript fallback 保留旧 plan memory，仍保持正确性。Worker 默认优先 OPFS，
 不可用时回退到 bounded Memory store。

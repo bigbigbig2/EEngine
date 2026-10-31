@@ -6,9 +6,7 @@ dist
 .local/validation/
 docs/status.generated.md
 validation/evidence/verification.json
-# 已退休的 raw artifact 位置：runner 现在写入 .local/validation/。这批旧目录既不
-# 被 evidence index 引用，也不属于任何 domain 路由，保留在磁盘上会把
-# `vibe verify --changed` 的覆盖检查打红。
+# Browser runner output belongs under .local/validation/.
 validation/artifacts/
 .vite
 .turbo
@@ -24,10 +22,10 @@ validation/temp-*.png
 .workbuddy-ai/
 .three.js/
 temp
-OEngine/tools/oengine-asset-core/build/
-OEngine/tools/oengine-web-geometry-cooker/build/
-OEngine/tools/oengine-web-geometry-cooker/build-wasm/
-OEngine/tools/oengine-web-geometry-cooker/build-wasm-threads/
+engine/tools/asset-core/build/
+engine/tools/web-geometry-cooker/build/
+engine/tools/web-geometry-cooker/build-wasm/
+engine/tools/web-geometry-cooker/build-wasm-threads/
 # Local caches for the workspace-level tooling (prettier / style guard). These
 # live inside the workspace because package-manager caches outside it are not
 # always writable in this environment.
@@ -55,4 +53,4 @@ examples/modules/scgi-cornell-box/assets/cooked/
 *.fbx
 *.obj
 *.textureproduct
-!validation/public/assets/oengine/glb-web-product-v1.glb
+!validation/public/assets/eengine/glb-web-product-v1.glb

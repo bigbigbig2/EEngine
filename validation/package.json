@@ -1,5 +1,5 @@
 {
-  "name": "oengine-validation",
+  "name": "eengine-validation",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -8,8 +8,8 @@
     "typecheck": "tsc --noEmit",
     "build": "npm run typecheck && vite build",
     "test": "node --test tests/*.test.mjs",
-    "generate:registry": "node ../tools/vibe.mjs registry --write",
-    "prevalidate:registry": "node ../tools/vibe.mjs registry --check",
+    "generate:registry": "node tools/generate-registry.mjs --write",
+    "prevalidate:registry": "node tools/generate-registry.mjs --check",
     "validate:registry": "node src/runner/validate-registry.mjs"
   },
   "devDependencies": {

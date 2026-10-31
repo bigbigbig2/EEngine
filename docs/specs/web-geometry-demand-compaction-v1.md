@@ -3,10 +3,10 @@ id: specs/web-geometry-demand-compaction-v1
 state: current
 verifies:
   files:
-    - OEngine/src/gpu/GeometryDemandReadbackRing.ts
-    - OEngine/src/gpu/GeometryPageScheduler.ts
-    - OEngine/src/gpu/GeometryPageStreamingRuntime.ts
-    - OEngine/src/render/passes/PackedVisibilityPass.ts
+    - engine/src/gpu/GeometryDemandReadbackRing.ts
+    - engine/src/gpu/GeometryPageScheduler.ts
+    - engine/src/gpu/GeometryPageStreamingRuntime.ts
+    - engine/src/render/passes/PackedVisibilityPass.ts
 ---
 # Web Geometry GPU Demand Dedup / Compaction V1
 

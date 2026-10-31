@@ -3,7 +3,7 @@
 // The exhaustive production HZB oracle is unchanged; its subnormal failures
 // cannot accidentally count as sensitivity to this injected defect.
 import assert from "node:assert/strict";
-import { HZB_REDUCE_COMPUTE_WGSL } from "../../../OEngine/.test-dist/shaders/hzb_reduce.js";
+import { HZB_REDUCE_COMPUTE_WGSL } from "../../../engine/.test-dist/shaders/hzb_reduce.js";
 
 const wrong = `
 @group(0) @binding(0) var source: texture_2d<f32>;

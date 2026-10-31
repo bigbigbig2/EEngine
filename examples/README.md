@@ -1,19 +1,18 @@
-# OEngine Example Library
+# EEngine Example Library
 
-`examples/` 本身就是示例根目录。每个功能模块是一个独立示例，各自持有自己的页面、入口、配置和资源；示例之间不互相依赖，也不共享公共目录。
+`examples/` 本身就是示例根目录。每个可运行示例持有自己的页面、入口、配置和资源；通用交互、资源插件与资产加载 helper 放在 `shared/` 和 `lib/`，不再用旧目录治理检查禁止真实共享代码。
 
 ```text
 examples/
   modules/
     hello-cube/                           index.html + main.ts + scene.ts + vite.config.ts
     sky-atmosphere/                       index.html + main.ts + scene.ts + vite.config.ts
-    scgi-sponza/                          固定 revision Sponza 离线 cooked SCGI 观察模块
   integrated/
     bistro-texture-compression/            index.html + main.ts + example.json + tsconfig.json + vite.config.ts
     dungeon-warkarma-texture-compression/  同结构，资源在示例自己的 assets/ 下
     surface-cache-gi-lab/                  同结构，纯程序化场景，不挂载任何外部模型
   assets/                                 引擎与 validation 共用的测试资源（不属于任何单个示例）
-  scripts/check-examples.mjs              示例结构检查
+  shared/  lib/                           共用交互、资源插件与资产 helper
   tests/                                  示例自有 helper 的定向测试
   package.json  tsconfig.json  vite.config.ts  README.md
 ```
@@ -28,7 +27,6 @@ examples/
 | `modules/hello-cube` | 最小 GeometryProduct + Virtual Geometry 场景；薄地台、立方体、单个平行光和轨道控制 | `yarn demo:hello-cube` | 5177 |
 | `modules/hello-hdr-gltf` | Venice Mask glTF + Venice Sunset authored HDR IBL / 可见背景，含运行时输出控制 | `yarn demo:hello-hdr-gltf` | 5178 |
 | `modules/xegtao-living-room` | 完整离线客厅；白模 / 原材质 / XeGTAO 诊断视图，自由第一人称观察 | `yarn demo:ao-room` | 5179 |
-| `modules/scgi-sponza` | 固定 Khronos Sponza 离线 cooked 资产；SCGI World / Gather 与现有 debug 视图观察 | `yarn demo:scgi-sponza` | 5184 |
 | `modules/sssr-kitchen` | 程序几何反射展厅；金属球、三档粗糙度地面、Clearcoat、移动目标与 SSSR 调试 | `yarn demo:sssr-kitchen` | 5182 |
 | `modules/sky-atmosphere` | Mesa Commons 程序化户外场景；Physical Sky + VSM + FSR3 时域抗锯齿 | `yarn demo:sky` | 5175 |
 
@@ -46,7 +44,6 @@ yarn demo:dungeon        # 5176，只启动 Dungeon 示例
 yarn demo:scgi           # 5173，只启动 SCGI 实验屋
 yarn demo:hello-cube     # 5177，只启动 Hello Cube 模块
 yarn demo:hello-hdr-gltf # 5178，只启动 HDR + glTF 模块
-yarn demo:scgi-sponza    # 5184，只启动 Sponza SCGI 观察模块
 ```
 
 `yarn dev` 下各示例页面的地址：
@@ -64,12 +61,11 @@ http://localhost:5173/modules/sky-atmosphere/index.html
 ## 检查与构建
 
 ```powershell
-yarn check:examples # 结构契约：必需文件、example.json 字段、无兄弟示例依赖、无 demos/shared/数字目录
 yarn typecheck      # 全库 typecheck
 yarn typecheck:scgi # 单个综合示例 typecheck
 yarn typecheck:sky  # 单个模块示例 typecheck
 yarn test           # 示例 helper 的定向测试
-yarn build          # typecheck + check + integrated/modules 示例一起构建到 examples-static/
+yarn build          # typecheck + integrated/modules 示例一起构建到 examples-static/
 yarn build:dungeon  # 单个综合示例构建
 yarn build:hello-cube # 单个基础模块构建
 yarn build:sky      # 单个模块示例构建
@@ -81,7 +77,7 @@ yarn build:sky      # 单个模块示例构建
 
 - 示例私有资源放在示例自己的 `assets/`（例如 Dungeon 的 `cooked/` 与 `playground-cooked/`），由该示例的 Vite 插件挂载，dev 与构建都由示例自己负责。
 - 需要外部大模型时，示例用 dev-only 路由从 `.local/` 只读挂载（例如 Bistro 的 `/assets/local-bistro/...`），模型不复制进仓库、也不进构建产物。
-- `examples/assets/` 只保留引擎 oracle 测试与 validation 仍要读取的共享 fixture（Dungeon 源模型、HDRI 及其 license/source 说明）；它不是示例之间的共享代码目录，示例不得依赖其他示例的目录。
+- `examples/assets/` 只保留引擎 oracle 测试与 validation 仍要读取的共享 fixture（Dungeon 源模型、HDRI 及其 license/source 说明）；共享代码使用 `shared/` / `lib/`，不通过恢复旧目录结构规则来限制实际消费者。
 
 ## 定位
 

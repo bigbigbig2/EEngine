@@ -1,4 +1,4 @@
-import type { StandardShadeMaterial } from "../../../OEngine/src/material/StandardShadeMaterial.ts";
+import type { StandardMaterial } from "../../../engine/src/material/StandardMaterial.ts";
 
 export const REFLECTION_MATERIAL_PRESET = Object.freeze({
   dungeonRoughness: 0.3,
@@ -14,7 +14,7 @@ const playgroundNames = new Set([
 
 type MaterialRole = "dungeon" | "ground" | "playground";
 interface AuthoredMaterial {
-  material: StandardShadeMaterial;
+  material: StandardMaterial;
   role: MaterialRole;
   roughness: number;
   normalScale: number;
@@ -27,7 +27,7 @@ export function setupReflectionMaterials(onChange: () => void) {
   const normals = element<HTMLInputElement>("reflection-normal-maps");
   const groundMode = element<HTMLSelectElement>("reflection-ground-mode");
   const groundRoughness = element<HTMLInputElement>("reflection-ground-roughness");
-  const originals = new Map<StandardShadeMaterial, AuthoredMaterial>();
+  const originals = new Map<StandardMaterial, AuthoredMaterial>();
   let demoNormalMaps: boolean = REFLECTION_MATERIAL_PRESET.normalMaps;
   let ready = false;
 
@@ -106,7 +106,7 @@ export function setupReflectionMaterials(onChange: () => void) {
   });
   refresh();
   return {
-    register(materials: readonly StandardShadeMaterial[], hasPlayground = false): void {
+    register(materials: readonly StandardMaterial[], hasPlayground = false): void {
       for (const material of materials) {
         if (material.is_unlit || originals.has(material)) continue;
         const role = !hasPlayground || !playgroundNames.has(material.name) ? "dungeon" :

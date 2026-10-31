@@ -1,10 +1,20 @@
-import { createDevToolsHost, DEMO_CAPTURE_BUDGET, demoDiagnosticExperiment } from "../../shared/devtools-host.ts";
-import { readDevToolsFrames, nativeScopeSummary, prepareRendererProfile } from "../../../OEngine/src/devtools/index.ts";
+import {
+  createDevToolsHost,
+  DEMO_CAPTURE_BUDGET,
+  demoDiagnosticExperiment
+} from "../../shared/devtools-host.ts";
+import {
+  readDevToolsFrames,
+  nativeScopeSummary,
+  prepareRendererProfile
+} from "../../../engine/src/devtools/index.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
-import { materialTextureLeaves } from "../../../OEngine/src/assets/PcMaterialTextures.ts";
+import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialTextures.ts";
 import {
   createDefaultWebCookWorker,
-  load_gltf,
+  loadModel,
+  type ModelAsset,
+  type ModelInstance,
   OrbitControls,
   PerspectiveCamera,
   Renderer,
@@ -16,16 +26,13 @@ import {
   Scene,
   SURFACE_CACHE_GI_PRESETS,
   webCookCatalogSceneFraming,
-  type MultiProductSceneHandles,
-  type WebCookRuntimeAsset,
-  type WebCookSceneCatalogSnapshot,
-  type WebCookProductPublicationTiming
-} from "../../../OEngine/src/index.ts";
+  type WebCookSceneCatalogSnapshot
+} from "../../../engine/src/index.ts";
 import { DungeonFramePacing } from "./frame-pacing.ts";
 import { createTextureQualityReader } from "./texture-quality.ts";
 import { dungeonResourceBudget } from "./resource-budget.ts";
-import { ShadeTransparencyMode } from "../../../OEngine/src/material/enums.ts";
-import { geometryProductGpuBudgetEvidence } from "../../../OEngine/src/gpu/GeometryProductGpuBudget.ts";
+import { TransparencyMode } from "../../../engine/src/material/enums.ts";
+import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import {
   createElement,
   createIcons,
@@ -45,7 +52,7 @@ import { setupSssrControls } from "../../shared/sssr-controls.ts";
 import { setupReflectionMaterials } from "./reflection-materials.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { AO_DEMO_PRESET as DUNGEON_AO_DEFAULT_SETTINGS } from "../../shared/ao-preset.ts";
-import type { AmbientOcclusionSettings } from "../../../OEngine/src/render/ao/AmbientOcclusionSettings.ts";
+import type { AmbientOcclusionSettings } from "../../../engine/src/render/ao/AmbientOcclusionSettings.ts";
 import { calendarSunDirection, formatSunDay, formatSunTime, SUN_CALENDAR_YEAR } from "./sun-calendar.ts";
 
 const MiB = 1024 ** 2;
@@ -93,7 +100,6 @@ const camera = new PerspectiveCamera();
 const abort = new AbortController();
 const started = performance.now();
 const phases: Array<{ phase: string; atMs: number }> = [];
-const publications: WebCookProductPublicationTiming[] = [];
 const cpu = { normal: [] as number[], profiled: [] as number[] };
 const intervals: number[] = [];
 const interactionCpu: number[] = [];
@@ -113,10 +119,13 @@ let submissionWindowBegin: number | null = null;
 let sampledSubmissions = 0;
 let renderer: Renderer | undefined;
 let devtoolsHost: ReturnType<typeof createDevToolsHost> | null = null;
-let asset: WebCookRuntimeAsset | undefined;
-let handles: { settled: () => Promise<unknown> } | undefined;
-const coldMaterialBatches = new Set<readonly import("../../../OEngine/src/material/StandardShadeMaterial.ts").StandardShadeMaterial[]>();
-let loading: Promise<{ settled: () => Promise<unknown> }> | undefined;
+let asset: ModelAsset | undefined;
+let rawInstance: ModelInstance | undefined;
+let loaded = false;
+const coldMaterialBatches = new Set<
+  readonly import("../../../engine/src/material/StandardMaterial.ts").StandardMaterial[]
+>();
+let loading: Promise<unknown> | undefined;
 let cooked: Awaited<ReturnType<typeof loadCookedScene>> | undefined;
 let controls: OrbitControls | undefined;
 let framing: Pick<ReturnType<typeof webCookCatalogSceneFraming>, "center" | "radius"> | undefined;
@@ -183,16 +192,14 @@ function append(values: number[], value: number): void {
 function snapshot() {
   const runtime = renderer?.graphics?.render_world.runtime(scene);
   const texture = renderer?.graphics?.texture_residency_if_created?.evidence() ?? null;
-  const masks =
-    runtime?.materials.filter((m) => m.transparency_mode === ShadeTransparencyMode.AlphaTested) ?? [];
+  const masks = runtime?.materials.filter((m) => m.transparency_mode === TransparencyMode.AlphaTested) ?? [];
   const quality = {
     ...textureQuality.read(runtime ?? undefined),
     maskMaterials: masks.length,
-    exactMaskCoverage: masks.every(
-      (m) =>
-        m.texture_albedo?.image_source?.directory.planes.some(
-          (p) => p.semantic === "exact-r" && p.target === "r8" && p.mode === "resident"
-        )
+    exactMaskCoverage: masks.every((m) =>
+      m.texture_albedo?.image_source?.directory.planes.some(
+        (p) => p.semantic === "exact-r" && p.target === "r8" && p.mode === "resident"
+      )
     ),
     nativeMaterialPublication: !!runtime?.nativeMaterials,
     sourceMaterialLimitation: "Known source-material conversion limitation",
@@ -205,12 +212,18 @@ function snapshot() {
   };
   const gpu: number[] = [],
     surface: number[] = [];
-  for(const frame of renderer?readDevToolsFrames(renderer.devtools,32):[]) {
-    if(frame.context.rendererFrameIndex<Math.max(fullFrame,sampleResetFrame)+60){continue;}
-    const scopes=nativeScopeSummary(renderer!.devtools,frame);
-    if(scopes.complete&&scopes.scopeSumMs!==null){gpu.push(scopes.scopeSumMs);}
-    const surfaceMs=scopes.stageScopeSumMs.surface;
-    if(surfaceMs!==undefined){surface.push(surfaceMs);}
+  for (const frame of renderer ? readDevToolsFrames(renderer.devtools, 32) : []) {
+    if (frame.context.rendererFrameIndex < Math.max(fullFrame, sampleResetFrame) + 60) {
+      continue;
+    }
+    const scopes = nativeScopeSummary(renderer!.devtools, frame);
+    if (scopes.complete && scopes.scopeSumMs !== null) {
+      gpu.push(scopes.scopeSumMs);
+    }
+    const surfaceMs = scopes.stageScopeSumMs.surface;
+    if (surfaceMs !== undefined) {
+      surface.push(surfaceMs);
+    }
   }
   const distribution = texture?.formatDistribution ?? [];
   const count = (format: string) =>
@@ -226,16 +239,22 @@ function snapshot() {
     ) ?? 0;
   const streaming = renderer?.geometryStreamingEvidence(scene) ?? null;
   const callbackElapsedMs = callbacks.length > 1 ? callbacks.at(-1)!.atMs - callbacks[0]!.atMs : 0;
-  const sampleElapsedMs = submissionWindowBegin !== null && lastSubmittedAt !== null
-    ? performance.now() - submissionWindowBegin : 0;
+  const sampleElapsedMs =
+    submissionWindowBegin !== null && lastSubmittedAt !== null
+      ? performance.now() - submissionWindowBegin
+      : 0;
   const sampledCallbacks = callbacks.slice(1);
   const rafCallbacks = callbacks.filter((sample) => sample.source === "raf");
   const submittedCallbacks = sampledCallbacks.reduce((sum, sample) => sum + Number(sample.submitted), 0);
   const submission = renderer?.frameSubmissionEvidence() ?? null;
   const completion = { normal: [] as number[], profiled: [] as number[] };
-  for(const frame of renderer?readDevToolsFrames(renderer.devtools,32):[]) {
-    if(frame.context.rendererFrameIndex>=Math.max(fullFrame,sampleResetFrame)+60&&frame.completionObservedAtHostMs!==null&&frame.issuedAtHostMs!==null){
-      completion.profiled.push(frame.completionObservedAtHostMs-frame.issuedAtHostMs);
+  for (const frame of renderer ? readDevToolsFrames(renderer.devtools, 32) : []) {
+    if (
+      frame.context.rendererFrameIndex >= Math.max(fullFrame, sampleResetFrame) + 60 &&
+      frame.completionObservedAtHostMs !== null &&
+      frame.issuedAtHostMs !== null
+    ) {
+      completion.profiled.push(frame.completionObservedAtHostMs - frame.issuedAtHostMs);
     }
   }
   const geometryPages =
@@ -321,7 +340,7 @@ function snapshot() {
         ? "Offline material catalog + OEGPACK ranges + validated TextureProducts; original GLB is not fetched"
         : "Range catalog read+parse are combined in producer catalogMs; no whole 1GB ArrayBuffer read",
       timings: progressTimings,
-      publications
+      sourcePublication: renderer?.sourcePublicationEvidence() ?? null
     },
     stable: {
       cpuScope:
@@ -353,10 +372,14 @@ function snapshot() {
         synchronouslySubmittedCallbacks: submittedCallbacks,
         lastSubmitAgeMs: lastSubmittedAt === null ? null : performance.now() - lastSubmittedAt,
         noSynchronousSubmitCallbacks: sampledCallbacks.length - submittedCallbacks,
-        framesPerSecond: sampledSubmissions > 1 && sampleElapsedMs > 0
-          ? ((sampledSubmissions - 1) * 1000) / sampleElapsedMs : null,
-        scope: "All visible unpaused Renderer onFrameFinished notifications, including refinement; not a settled-cost qualification, GPU completion or presentation",
-        callbacksPerSecond: callbackElapsedMs > 0 ? (sampledCallbacks.length * 1000) / callbackElapsedMs : null,
+        framesPerSecond:
+          sampledSubmissions > 1 && sampleElapsedMs > 0
+            ? ((sampledSubmissions - 1) * 1000) / sampleElapsedMs
+            : null,
+        scope:
+          "All visible unpaused Renderer onFrameFinished notifications, including refinement; not a settled-cost qualification, GPU completion or presentation",
+        callbacksPerSecond:
+          callbackElapsedMs > 0 ? (sampledCallbacks.length * 1000) / callbackElapsedMs : null,
         presentedFramesPerSecond: null
       },
       completionLatencyMs: {
@@ -371,7 +394,7 @@ function snapshot() {
     memory: renderer?.graphics ? renderer.memoryEvidence() : null,
     resourceAccounting: renderer?.graphics?.resource_accounting.snapshot() ?? null,
     geometry: renderer?.device ? geometryProductGpuBudgetEvidence(renderer.device) : null,
-    geometryMetadata: cooked?.runtime.evidence() ?? null,
+    geometryMetadata: renderer?.sourcePublicationEvidence()?.products ?? null,
     geometryRequestedCapacityBytes: geometryCapacityBytes,
     resourceBudget,
     streaming,
@@ -419,10 +442,10 @@ function snapshot() {
       surfaceCacheGiEvidence: renderer?.surfaceCacheGiEvidence() ?? null,
       stages: renderer?.mainFrameGraphEvidence()?.program.stages ?? [],
       camera: {
-        position: [camera.transform.position.x, camera.transform.position.y, camera.transform.position.z],
+        position: [camera.position.x, camera.position.y, camera.position.z],
         near: camera.near,
         far: camera.far,
-        fov: camera.fov_degrees,
+        fov: camera.fovDegrees,
         target: controls ? [controls.target.x, controls.target.y, controls.target.z] : null
       },
       geometryActivity,
@@ -431,7 +454,13 @@ function snapshot() {
         renderer?.geometryStreamingError() ?? streaming?.lastError ?? streaming?.scheduler.lastError ?? null,
       visualStability: "NOT VERIFIED: full texture mips do not establish geometry or lighting stability"
     },
-    diagnostics: renderer?{deviceLost:renderer.deviceLost,rejectedCallbacks:renderer.devtools.rejectedCallbacks,observerErrors:renderer.devtools.observerErrors}:null,
+    diagnostics: renderer
+      ? {
+          deviceLost: renderer.deviceLost,
+          rejectedCallbacks: renderer.devtools.rejectedCallbacks,
+          observerErrors: renderer.devtools.observerErrors
+        }
+      : null,
     scope,
     teardown,
     acceptance: fixture
@@ -624,9 +653,7 @@ function refresh(): void {
   const materialAo =
     cooked?.manifest.gltf.materials.filter((material) => material.occlusionTexture !== undefined).length ?? 0;
   const materialAoNote =
-    materialAo > 0
-      ? ` Authored material AO (ORM.R): ${materialAo} materials.`
-      : " No authored material AO.";
+    materialAo > 0 ? ` Authored material AO (ORM.R): ${materialAo} materials.` : " No authored material AO.";
   element("ao-state").textContent =
     ao.enabled && ao.strength > 0
       ? `XeGTAO directional ${ao.quality} · ${ao.radiusMeters} m · strength ${ao.strength}.${materialAoNote}`
@@ -675,7 +702,8 @@ function refresh(): void {
   };
   for (const [key, value] of Object.entries(renderValues)) renderCells.get(key)!.textContent = value;
   if (p?.activeBatches) setPhase(`Preparing BC Texture Products (${p.cookedTasks} cooked)`);
-  else if (!settled && publications.length) setPhase("Mapping / publishing GPU Render World");
+  else if (!settled && (renderer?.sourcePublicationEvidence()?.admissions ?? 0))
+    setPhase("Mapping / publishing GPU Render World");
   else if (renderer?.sceneRefinementEvidence(scene)) {
     const state = renderer.sceneRefinementEvidence(scene)!;
     setPhase(
@@ -711,7 +739,11 @@ function refresh(): void {
     overhead: `${bytes(s.overhead.neutralBytes)} / ${bytes(s.overhead.freeBytes)}`,
     mip: t?.virtual?.sources
       ? `target ${t.virtual.demand.targetMip} / actual ${t.virtual.demand.actualMip}; missing ${t.virtual.demand.missing}`
-      : (t ? (t.pendingTextureCount ? "INITIALIZING" : "0 (complete resident chain)") : "UNKNOWN"),
+      : t
+        ? t.pendingTextureCount
+          ? "INITIALIZING"
+          : "0 (complete resident chain)"
+        : "UNKNOWN",
     mandatory: bytes(s.upload?.mandatoryBytes),
     uploaded: `${bytes(s.upload?.totalBytes)} resident / ${bytes(s.upload?.virtualBytes)} VT (${bytes(s.upload?.virtualCopyBytes)} padded copy)`,
     preparation: time((p?.wallMs ?? 0) + (p?.activeElapsedMs ?? 0)),
@@ -755,8 +787,22 @@ async function start(): Promise<void> {
     sourceBytes = Number(head.headers.get("content-length"));
   }
   renderer = new Renderer({
-    devtoolsBudget:query.get("devtools")==="1"||query.get("performanceCapture")==="1"?DEMO_CAPTURE_BUDGET:undefined,
-    diagnosticExperiment:query.get("devtools")==="1"||query.get("performanceCapture")==="1"?demoDiagnosticExperiment(query):undefined,
+    geometryProducts: {
+      metadataBytes: 128 * MiB,
+      residency: {
+        requestedProfile: "HighEnd",
+        configuredCapacityBytes: geometryCapacityBytes,
+        configuredBankBytes: geometryCapacityBytes / 4
+      }
+    },
+    devtoolsBudget:
+      query.get("devtools") === "1" || query.get("performanceCapture") === "1"
+        ? DEMO_CAPTURE_BUDGET
+        : undefined,
+    diagnosticExperiment:
+      query.get("devtools") === "1" || query.get("performanceCapture") === "1"
+        ? demoDiagnosticExperiment(query)
+        : undefined,
     imageTextureKernels: await exampleImageKernels(),
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: true,
@@ -765,8 +811,12 @@ async function start(): Promise<void> {
     autoExposure,
     fixedExposure,
     exposure: exposureSettings,
-    surfaceCacheGi: query.get("gi") === "quality" ? SURFACE_CACHE_GI_PRESETS.quality :
-      query.get("gi") === "1" ? SURFACE_CACHE_GI_PRESETS.balanced : { enabled: false },
+    surfaceCacheGi:
+      query.get("gi") === "quality"
+        ? SURFACE_CACHE_GI_PRESETS.quality
+        : query.get("gi") === "1"
+          ? SURFACE_CACHE_GI_PRESETS.balanced
+          : { enabled: false },
     renderScale: 1
   });
   for (const [id, set] of effectSwitches) set(renderer, element<HTMLInputElement>(id).checked);
@@ -801,67 +851,66 @@ async function start(): Promise<void> {
   } else {
     const profile = resolveWebCookRuntimeProfile("auto");
     const workers = Math.max(1, Math.min(4, navigator.hardwareConcurrency || 1));
-    asset = load_gltf(sourceUrl, {
-      worker: createDefaultWebCookWorker({
-        runtimeProfile: profile.selected,
-        maxWorkers: workers,
-        maxSourceWindowBytes: 64 * MiB,
-        maxCanonicalInputBytes: 32 * MiB,
-        maxDecodedProductBytes: 128 * MiB,
-        maxSessionSpillBytes: 2048 * MiB,
-        maxTrianglesPerProduct: 128 * 1024,
-        maxVerticesPerProduct: 512 * 1024,
-        maxDomainsPerProduct: 64
-      }),
-      runtimeProfile: profile.selected,
-      budgets: {
-        maxConcurrentWorkers: workers,
-        maxSourceBytes: 128 * MiB,
-        maxWasmBytes: 512 * MiB,
-        maxOutputBytes: 256 * MiB,
-        maxQueuedEvents: 2048
-      },
-      initialOutputPageCredits: 512,
-      maxBufferedPages: 512,
-      maxBufferedBytes: 128 * MiB,
-      onSceneCatalogReady: (value) => {
-        catalog = value;
-        framing = webCookCatalogSceneFraming(value);
-        if (webCookCatalogSceneFraming(value).unknownBoundPrimitives)
-          throw new Error("Cannot frame the complete source catalog");
-        setPhase("Mapping scene/materials / preparing Geometry Products");
-      },
-      onProgress: (value) => {
-        progressTimings = value.timings;
+    loading = (async () => {
+      asset = await loadModel(sourceUrl, {
+        cook: {
+          worker: createDefaultWebCookWorker({
+            runtimeProfile: profile.selected,
+            maxWorkers: workers,
+            maxSourceWindowBytes: 64 * MiB,
+            maxCanonicalInputBytes: 32 * MiB,
+            maxDecodedProductBytes: 128 * MiB,
+            maxSessionSpillBytes: 2048 * MiB,
+            maxTrianglesPerProduct: 128 * 1024,
+            maxVerticesPerProduct: 512 * 1024,
+            maxDomainsPerProduct: 64
+          }),
+          runtimeProfile: profile.selected,
+          budgets: {
+            maxConcurrentWorkers: workers,
+            maxSourceBytes: 128 * MiB,
+            maxWasmBytes: 512 * MiB,
+            maxOutputBytes: 256 * MiB,
+            maxQueuedEvents: 2048
+          },
+          initialOutputPageCredits: 512,
+          maxBufferedPages: 512,
+          maxBufferedBytes: 128 * MiB,
+          onProgress: (value) => {
+            progressTimings = value.timings;
+          }
+        },
+        onCatalogReady: (value) => {
+          catalog = value;
+          framing = webCookCatalogSceneFraming(value);
+          if (webCookCatalogSceneFraming(value).unknownBoundPrimitives)
+            throw new Error("Cannot frame the complete source catalog");
+          setPhase("Mapping scene/materials / preparing Geometry Products");
+        },
+
+        onMaterials: (materials) => {
+          coldMaterialBatches.add(materials);
+          reflectionMaterials.register(materials);
+          setPhase("Preparing image products / GPU encoding");
+        }
+      });
+      if (closing) {
+        asset.release();
+        return;
       }
-    });
-    loading = renderer.uploadWebCookedMultiProductScene(scene, asset, {
-      signal: abort.signal,
-      multiProductMetadataBytes: resourceBudget.metadataBytes,
-      residency: {
-        requestedProfile: "HighEnd",
-        configuredCapacityBytes: geometryCapacityBytes,
-        configuredBankBytes: geometryCapacityBytes / 4
-      },
-      onMaterials: (materials) => {
-        coldMaterialBatches.add(materials);
-        reflectionMaterials.register(materials);
-        setPhase("Preparing image products / GPU encoding");
-      },
-      onProductPublicationTiming: (value) => {
-        publications.push(value);
-        setPhase("Tail texture residency ready");
-      }
-    });
+      rawInstance = asset.instantiate();
+      scene.add(rawInstance);
+      await renderer!.prepare(scene);
+    })();
   }
-  handles = await loading;
+  await loading;
+  loaded = true;
   if (closing) return;
   controls = new OrbitControls(camera, canvas);
   controls.enableDamping = true;
   if (performanceCapture) {
     // Keep the fixed benchmark camera isolated from user input.
-    controls.pointer.stop();
-    controls.keyboard.stop();
+    controls.dispose();
   }
   diagnosticControlsDisabled(false);
   reflectionMaterials.setReady(true);
@@ -873,10 +922,10 @@ async function start(): Promise<void> {
     const values = query.get("performanceCamera")!.split(",").map(Number);
     if (values.length !== 6 || !values.every(Number.isFinite))
       throw new RangeError("Invalid diagnostic camera");
-    camera.transform.position.set(values[0]!, values[1]!, values[2]!);
+    camera.position.set(values[0]!, values[1]!, values[2]!);
     controls.target.set(values[3]!, values[4]!, values[5]!);
     controls.reset();
-    camera.transform.lookAt({ x: values[3]!, y: values[4]!, z: values[5]! });
+    camera.lookAt({ x: values[3]!, y: values[4]!, z: values[5]! });
     camera.update();
     renderer.invalidateTemporalHistory();
   }
@@ -884,28 +933,31 @@ async function start(): Promise<void> {
   observeFrameCompletion = () => {
     if (closing || completionPending || (firstUsefulMs !== null && fullQualityMs !== null)) return;
     completionPending = true;
-    void completionOwner.device.queue.onSubmittedWorkDone().then(() => {
-      if (closing || renderer !== completionOwner) return;
-      if (firstUsefulMs === null) {
-        firstUsefulMs = performance.now() - started;
-        setPhase("First completed frame / refining");
-      }
-      const evidence = completionOwner.graphics.texture_residency_if_created?.evidence();
-      if (
-        evidence &&
-        (evidence.virtual?.sources
-          ? evidence.virtual.complete && !evidence.virtual.limited
-          : evidence.pendingTextureCount === 0) &&
-        !evidence.pendingTextureCount
-      ) {
-        fullQualityMs = performance.now() - started;
-        fullFrame = completionOwner.frame_count;
-        setPhase("Current-view texture demand ready / geometry and shadows refining");
-        if (observeFrameCompletion) completionOwner.onFrameFinished.remove(observeFrameCompletion);
-        observeFrameCompletion = undefined;
-      }
-      completionPending = false;
-    }).catch(fail);
+    void completionOwner.device.queue
+      .onSubmittedWorkDone()
+      .then(() => {
+        if (closing || renderer !== completionOwner) return;
+        if (firstUsefulMs === null) {
+          firstUsefulMs = performance.now() - started;
+          setPhase("First completed frame / refining");
+        }
+        const evidence = completionOwner.graphics.texture_residency_if_created?.evidence();
+        if (
+          evidence &&
+          (evidence.virtual?.sources
+            ? evidence.virtual.complete && !evidence.virtual.limited
+            : evidence.pendingTextureCount === 0) &&
+          !evidence.pendingTextureCount
+        ) {
+          fullQualityMs = performance.now() - started;
+          fullFrame = completionOwner.frame_count;
+          setPhase("Current-view texture demand ready / geometry and shadows refining");
+          if (observeFrameCompletion) completionOwner.onFrameFinished.remove(observeFrameCompletion);
+          observeFrameCompletion = undefined;
+        }
+        completionPending = false;
+      })
+      .catch(fail);
   };
   // SCGI can submit after render() returns. Observe the real submit signal,
   // rather than assuming a synchronous frame_count delta proves all submissions.
@@ -914,7 +966,8 @@ async function start(): Promise<void> {
     if (closing || renderer !== completionOwner) return;
     const now = performance.now();
     framePacing?.submitted(now);
-    const stableView = !cookedMode || completionOwner.sceneRefinementEvidence(scene)?.phase === "view-settled";
+    const stableView =
+      !cookedMode || completionOwner.sceneRefinementEvidence(scene)?.phase === "view-settled";
     if (!stableView) stableFrames = 0;
     if (fullQualityMs !== null && stableView) stableFrames++;
     // Submission throughput remains useful during refinement. Stable-cost
@@ -938,7 +991,7 @@ async function start(): Promise<void> {
       profiled = renderer.devtools.mode !== "off";
       const begin = performance.now();
       const beforeFrame = renderer.frame_count;
-      renderer.render(camera, scene, submittedFrameDelta);
+      renderer.render(scene, camera, submittedFrameDelta);
       const submitted = renderer.frame_count > beforeFrame;
       const duration = performance.now() - begin;
       const stableView = !cookedMode || renderer.sceneRefinementEvidence(scene)?.phase === "view-settled";
@@ -1001,7 +1054,9 @@ async function start(): Promise<void> {
   };
   renderer.onFrameAvailable.add(resumeFrame);
   frameId = requestAnimationFrame(frame);
-  await handles.settled();
+  await asset?.whenContentReady();
+  await renderer.prepare(scene);
+  if (cooked) await cooked.settled();
   settled = true;
   if (!closing) {
     setPhase(
@@ -1028,19 +1083,15 @@ function frameScene(): void {
   if (!framing || !controls || !renderer) return;
   const c = framing.center,
     r = framing.radius;
-  camera.fov_degrees = 60;
+  camera.fovDegrees = 60;
   element<HTMLInputElement>("fov").value = "60";
   element("fov-value").textContent = "60 deg";
   camera.near = Math.max(0.01, r / 5000);
   camera.far = r * 20;
   const halfFov = Math.atan(Math.tan(Math.PI / 6) * Math.min(1, camera.aspect));
   const distance = (r / Math.sin(halfFov)) * 1.12;
-  camera.transform.position.set(
-    c[0] + distance * 0.6,
-    c[1] + distance * 0.5,
-    c[2] + distance * Math.sqrt(0.39)
-  );
-  camera.transform.lookAt({ x: c[0], y: c[1], z: c[2] });
+  camera.position.set(c[0] + distance * 0.6, c[1] + distance * 0.5, c[2] + distance * Math.sqrt(0.39));
+  camera.lookAt({ x: c[0], y: c[1], z: c[2] });
   controls.target.set(c[0], c[1], c[2]);
   controls.minDistance = r / 1000;
   controls.maxDistance = r * 15;
@@ -1091,14 +1142,14 @@ async function release(): Promise<void> {
   element("phase").textContent = "Releasing";
   const owner = renderer?.graphics?.texture_residency_if_created;
   try {
-    if (handles && renderer) {
+    if (loaded && renderer) {
       await renderer.releaseScene(scene);
       await renderer.device.queue.onSubmittedWorkDone();
       await Promise.resolve();
       await Promise.resolve();
     } else {
       // Destroy cancels the Renderer-owned cold codec, including pre-publication work.
-      asset?.cancel("Demo released");
+      asset?.release();
       renderer?.destroy();
       if (loading) {
         try {
@@ -1131,9 +1182,14 @@ async function release(): Promise<void> {
   } finally {
     cooked?.dispose();
     cooked = undefined;
-    handles = undefined;
+    loaded = false;
     loading = undefined;
-    asset?.dispose();
+    if (rawInstance) {
+      scene.remove(rawInstance);
+      rawInstance.dispose();
+      rawInstance = undefined;
+    }
+    asset?.release();
     renderer?.destroy();
     for (const materials of coldMaterialBatches) {
       for (const material of materials) {
@@ -1276,7 +1332,9 @@ const effectSwitches = [
     "fsr3",
     (r: Renderer, v: boolean) => {
       r.fsr3_enabled = v;
-      if (v) { element<HTMLInputElement>("jitter").checked = r.temporal_jitter_enabled; }
+      if (v) {
+        element<HTMLInputElement>("jitter").checked = r.temporal_jitter_enabled;
+      }
     }
   ],
   [
@@ -1436,7 +1494,7 @@ for (const [id, format, apply] of [
     "fov",
     (v: number) => `${v} deg`,
     (v: number) => {
-      camera.fov_degrees = v;
+      camera.fovDegrees = v;
       camera.update();
     }
   ]
@@ -1595,7 +1653,12 @@ function failCleanup(error: unknown): void {
 element<HTMLInputElement>("profile").addEventListener("change", (event) => {
   profiled = (event.target as HTMLInputElement).checked;
   resetFrameSamples();
-  if(renderer){renderer.devtools.selectProfile(prepareRendererProfile(renderer.devtools,{mode:"live",timestampEveryAttempts:1}));renderer.devtools.setMode(profiled?"live":"off");};
+  if (renderer) {
+    renderer.devtools.selectProfile(
+      prepareRendererProfile(renderer.devtools, { mode: "live", timestampEveryAttempts: 1 })
+    );
+    renderer.devtools.setMode(profiled ? "live" : "off");
+  }
 });
 function report() {
   return closing ? { ...lastSnapshot, teardown, failure } : snapshot();
@@ -1613,28 +1676,47 @@ element("export").addEventListener("click", () => {
 // Read-only browser inspection and the same lifecycle action as the Release button.
 Object.assign(window, { dungeonDemo: { report, release } });
 
-if(query.get("devtools")!=="0") {
-  const host=createDevToolsHost({
-    renderer:()=>renderer,report,release,
-    observations:()=>({cpu,intervals,callbacks,resetFrame:sampleResetFrame,
-      cpuScope:"Synchronous render() calls including deferred ticks; excludes async resumes and preparation callbacks",
-      submissionScope:"Renderer onFrameFinished notifications; intervals are host submit notification intervals"}),
-    resetSamples:resetFrameSamples,
-    setCamera(position,target,cut){
-      camera.transform.position.set(...position);controls?.target.set(...target);controls?.reset();
-      camera.transform.lookAt({x:target[0],y:target[1],z:target[2]});camera.update();
-      if(cut){renderer?.invalidateTemporalHistory();}
+if (query.get("devtools") !== "0") {
+  const host = createDevToolsHost({
+    renderer: () => renderer,
+    report,
+    release,
+    observations: () => ({
+      cpu,
+      intervals,
+      callbacks,
+      resetFrame: sampleResetFrame,
+      cpuScope:
+        "Synchronous render() calls including deferred ticks; excludes async resumes and preparation callbacks",
+      submissionScope:
+        "Renderer onFrameFinished notifications; intervals are host submit notification intervals"
+    }),
+    resetSamples: resetFrameSamples,
+    setCamera(position, target, cut) {
+      camera.position.set(...position);
+      controls?.target.set(...target);
+      controls?.reset();
+      camera.lookAt({ x: target[0], y: target[1], z: target[2] });
+      camera.update();
+      if (cut) {
+        renderer?.invalidateTemporalHistory();
+      }
     },
-    closeView(){
-      if(!framing){throw new Error("Scene framing is not ready");}
-      const c=framing.center,r=framing.radius;
-      camera.transform.position.set(c[0]+r*.08,c[1]+r*.08,c[2]+r*.22);
-      camera.transform.lookAt({x:c[0],y:c[1],z:c[2]});controls?.target.set(c[0],c[1],c[2]);camera.update();
+    closeView() {
+      if (!framing) {
+        throw new Error("Scene framing is not ready");
+      }
+      const c = framing.center,
+        r = framing.radius;
+      camera.position.set(c[0] + r * 0.08, c[1] + r * 0.08, c[2] + r * 0.22);
+      camera.lookAt({ x: c[0], y: c[1], z: c[2] });
+      controls?.target.set(c[0], c[1], c[2]);
+      camera.update();
       renderer?.invalidateTemporalHistory();
     }
   });
   devtoolsHost = host;
-  Object.assign(window,{rendererDevTools:host});
+  Object.assign(window, { rendererDevTools: host });
 }
 window.addEventListener("pagehide", () => {
   void release().catch(failCleanup);

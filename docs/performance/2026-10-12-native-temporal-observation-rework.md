@@ -5,7 +5,7 @@ state: history
 
 # Native Temporal 观测物理返工实验（2026-10-12）
 
-本报告延续[源码诊断](2026-10-12-final-pixel-source-diagnosis.md)，记录HEAD `1c41fb77`上的未提交返工。当前单元最新状态只读[执行authority §7.3](../next-execution/eengine-v5-final-pixel-performance-execution-2026-10.md#73-native观测物理返工生产出口2026-10-12)。§1–5保留首次实验快照（当时未改production）；用户要求继续后的实际生产切换与出口见§6。没有提交、子agent、正式Phase6或其他大模块实施。
+本报告延续[源码诊断](2026-10-12-final-pixel-source-diagnosis.md)，记录HEAD `1c41fb77`上的未提交返工。当前单元最新状态只读[执行authority §7.3](../implementation/eengine-v5-final-pixel-performance-execution-2026-10.md#73-native观测物理返工生产出口2026-10-12)。§1–5保留首次实验快照（当时未改production）；用户要求继续后的实际生产切换与出口见§6。没有提交、子agent、正式Phase6或其他大模块实施。
 
 **Native观测物理单元已切production并关闭出口，有限whole/Temporal成本有正收益；正式整Renderer、60FPS和4GB验收未完成。** 首次热混杂与全部原失败保留，不被后续正收益覆盖。
 
@@ -17,7 +17,7 @@ state: history
 
 ## 2. 完整候选与Cost Card
 
-唯一test-only完整链：Measure→Exposure→Shading Pyramid→half-domain R8 Shading Change→Analyze→Resolve→RCAS。冻结before与候选均有自己的完整owner/角色；只有离线oracle和独立Vite诊断构建选择候选，Renderer没有runtime开关。五个before WGSL export逐字符串核对当前fresh `.test-dist`全部一致。快照SHA256见[fixture manifest](../../OEngine/tests/oracle/fixtures/native-temporal-observation/manifest.json)。参考仍为AMD SDK 1.1.4、MIT、`c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`；本次改变物理执行，未采用新算法或升级来源adoption。
+唯一test-only完整链：Measure→Exposure→Shading Pyramid→half-domain R8 Shading Change→Analyze→Resolve→RCAS。冻结before与候选均有自己的完整owner/角色；只有离线oracle和独立Vite诊断构建选择候选，Renderer没有runtime开关。五个before WGSL export逐字符串核对当前fresh `.test-dist`全部一致。快照SHA256见[fixture manifest](../../engine/tests/oracle/fixtures/native-temporal-observation/manifest.json)。参考仍为AMD SDK 1.1.4、MIT、`c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`；本次改变物理执行，未采用新算法或升级来源adoption。
 
 | 项目 | DELETE | ADD / 保留 |
 |---|---|---|
@@ -68,7 +68,7 @@ API peak Before1230.777MiB、Candidate1231.777MiB；这是API容量，非DRAM流
 本机[原始附件](../../.local/native-temporal-observation-20261012/)保留v1、v2原失败及fixed/final结果：`candidate-v2-quality*.json`、`candidate-v2-matrix.json`、`candidate-v2-measure-final.json`、`candidate-v2-boundary*.json`、`candidate-v2-real-replay*.json`、`candidate-v2-synthetic-cost.json`、`V2-A1/B1/B2/A2/{full.json,suite.json,shaders/}`、`v2-dungeon-short-summary.json`与各build provenance。原A1/B1/B2/A2不覆盖；新短测有独立目录。
 
 ```powershell
-npm --prefix OEngine run build:test
+npm --prefix engine run build:test
 node tools/gpu-oracle.mjs native-temporal-observation-measure --json
 node tools/gpu-oracle.mjs native-temporal-observation-boundary --json
 node tools/gpu-oracle.mjs native-temporal-observation-quality --json

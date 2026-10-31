@@ -1,7 +1,7 @@
-import { createDefaultWebCookWorker, load_gltf, type WebCookRuntimeAsset } from "../../../OEngine/src/index.ts";
-import { assertGeometryProductDescriptorV1, GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE } from "../../../OEngine/src/assets/geometry-product/GeometryProductV1.ts";
+import { createDefaultWebCookWorker, load_gltf, type WebCookRuntimeAsset } from "../../../engine/src/index.ts";
+import { assertGeometryProductDescriptorV1, GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE } from "../../../engine/src/assets/geometry-product/GeometryProductV1.ts";
 import { createValidationController } from "../../harness/browser.ts";
-import { prepareProductResidentAttributes } from "../../../OEngine/src/assets/geometry-product/GeometryProductResidentAttributes.ts";
+import { prepareProductResidentAttributes } from "../../../engine/src/assets/geometry-product/GeometryProductResidentAttributes.ts";
 
 const MiB = 1024 * 1024;
 const source = { url: "/assets/web-authored-large/large.glb", bytes: 477_591_060, triangles: 4_871_612, primitives: 1_920,

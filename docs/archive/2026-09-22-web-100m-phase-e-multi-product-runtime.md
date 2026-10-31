@@ -66,8 +66,8 @@ streaming 按 Product-local identity 路由。正式 workload 使用 128 slots�
 已运行：
 
 ```text
-npm run typecheck       (OEngine)
-npm run build:test      (OEngine)
+npm run typecheck       (EEngine)
+npm run build:test      (EEngine)
 node --test tests/contract/geometry-product-multi-runtime.test.mjs
 ```
 

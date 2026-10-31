@@ -159,7 +159,7 @@ export async function runTemporalStudy(renderer, renderOnce, camera, resolveText
   const prepareOriginal=preparation.addToGraph,denoiseOriginal=denoise.addToGraph,nativeOriginal=native.addToGraph;
   const aoProducts=new WeakMap();
   const control={freeze:false,capture:false,encoded:0};
-  const originalPosition=camera.transform.position.toArray();
+  const originalPosition=camera.position.toArray();
   const results=[];
   const scenarios=[
     {name:'fixed-phase-no-jitter',freeze:true,jitter:false,enabled:true},
@@ -239,8 +239,8 @@ export async function runTemporalStudy(renderer, renderOnce, camera, resolveText
       renderer.temporal_jitter_enabled=scenario.jitter;
       renderer.setAmbientOcclusionSettings({enabled:scenario.enabled,denoisePasses:1,quality:'high'});
       if(!scenario.motion&&scenario.name!=='ao-on-stopped'){
-        camera.transform.position.set(...originalPosition);camera.update();
-        renderer._temporal.invalidate();native.invalidate();
+        camera.position.set(...originalPosition);camera.update();
+        renderer._defaultViewState.temporal.invalidate();native.invalidate();
       }
       const warmupFrames=128;
       let resetWitness;
@@ -253,7 +253,7 @@ export async function runTemporalStudy(renderer, renderOnce, camera, resolveText
       const frames=[],probeFrames=[],phase=[],valid=[];
       control.capture=true;
       for(let i=0;i<64;i++){
-        if(scenario.motion){camera.transform.position.x+=.001;camera.update();}
+        if(scenario.motion){camera.position.x+=.001;camera.update();}
         const before=control.encoded;await advance();
         if(control.encoded!==before+1)throw new Error('Temporal observer must encode exactly once per submitted frame');
         await cpu.mapAsync(GPUMapMode.READ);
@@ -290,7 +290,7 @@ export async function runTemporalStudy(renderer, renderOnce, camera, resolveText
     control.capture=false;
     preparation.addToGraph=prepareOriginal;denoise.addToGraph=denoiseOriginal;native.addToGraph=nativeOriginal;
     native.dispatch=dispatchOriginal;
-    camera.transform.position.set(...originalPosition);camera.update();
+    camera.position.set(...originalPosition);camera.update();
     await device.queue.onSubmittedWorkDone();renderer._graphCache.destroy();gpu.destroy();cpu.destroy();probeGpu.destroy();probeCpu.destroy();
   }
 }

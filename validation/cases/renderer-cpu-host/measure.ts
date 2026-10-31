@@ -1,33 +1,28 @@
-import type { AuthoredOfflineScene } from "../../src/authored-offline-scene.ts";
 import {
   prepareRendererProfile,
   readDevToolsFrames,
   nativeScopeSummary
-} from "../../../OEngine/src/devtools/index.ts";
-import type {
-  Renderer,
-  Scene,
-  PerspectiveCamera,
-} from "../../../OEngine/src/index.ts";
+} from "../../../engine/src/devtools/index.ts";
+import type { Renderer, Scene, PerspectiveCamera } from "../../../engine/src/index.ts";
 import {
   FrameGraph,
   CompiledFrameGraph,
   FrameGraphBindingLayout
-} from "../../../OEngine/src/framegraph/FrameGraph.ts";
-import { ShadeGPUCommandContext } from "../../../OEngine/src/framegraph/ShadeGPUCommandContext.ts";
-import { GeometryPageStreamingRuntimeV1 } from "../../../OEngine/src/gpu/GeometryPageStreamingRuntime.ts";
-import { GeometryPageSchedulerV1 } from "../../../OEngine/src/gpu/GeometryPageScheduler.ts";
-import { VirtualGeometryResidency } from "../../../OEngine/src/gpu/VirtualGeometryResidency.ts";
-import { GeometryProductMultiRuntimeV1 } from "../../../OEngine/src/gpu/GeometryProductMultiRuntime.ts";
-import { GpuNativeMaterialScene } from "../../../OEngine/src/gpu/GpuNativeMaterialScene.ts";
-import { PackedVisibilityPass } from "../../../OEngine/src/render/passes/PackedVisibilityPass.ts";
-import { HierarchicalWorkGenerator } from "../../../OEngine/src/render/HierarchicalWorkGenerator.ts";
-import { ShadowGeometryWork } from "../../../OEngine/src/render/ShadowGeometryWork.ts";
-import { FrameGeometryArena } from "../../../OEngine/src/render/FrameGeometryArena.ts";
-import { GPUViewContext } from "../../../OEngine/src/render/ViewContext.ts";
-import { NativeExecutionBins } from "../../../OEngine/src/render/surface/NativeExecutionBins.ts";
-import type { SurfaceV4, NativeSurfaceFrame } from "../../../OEngine/src/render/surface/SurfaceV4.ts";
-import { decodeFloat16 } from "../../../OEngine/src/core/Float16.ts";
+} from "../../../engine/src/framegraph/FrameGraph.ts";
+import { GPUCommandContext } from "../../../engine/src/framegraph/GPUCommandContext.ts";
+import { GeometryPageStreamingRuntimeV1 } from "../../../engine/src/gpu/GeometryPageStreamingRuntime.ts";
+import { GeometryPageSchedulerV1 } from "../../../engine/src/gpu/GeometryPageScheduler.ts";
+import { VirtualGeometryResidency } from "../../../engine/src/gpu/VirtualGeometryResidency.ts";
+import { GeometryProductMultiRuntimeV1 } from "../../../engine/src/gpu/GeometryProductMultiRuntime.ts";
+import { GpuNativeMaterialScene } from "../../../engine/src/gpu/GpuNativeMaterialScene.ts";
+import { PackedVisibilityPass } from "../../../engine/src/render/passes/PackedVisibilityPass.ts";
+import { HierarchicalWorkGenerator } from "../../../engine/src/render/HierarchicalWorkGenerator.ts";
+import { ShadowGeometryWork } from "../../../engine/src/render/ShadowGeometryWork.ts";
+import { FrameGeometryArena } from "../../../engine/src/render/FrameGeometryArena.ts";
+import { GPUViewContext } from "../../../engine/src/render/ViewContext.ts";
+import { NativeExecutionBins } from "../../../engine/src/render/surface/NativeExecutionBins.ts";
+import type { NativeSurface, NativeSurfaceFrame } from "../../../engine/src/render/surface/NativeSurface.ts";
+import { decodeFloat16 } from "../../../engine/src/core/Float16.ts";
 import { createCpuAttribution } from "./cpu-attribution.ts";
 import type { createValidationController } from "../../harness/browser.ts";
 
@@ -51,7 +46,6 @@ export async function runCpuHostMeasurement(
   renderer: Renderer,
   camera: PerspectiveCamera,
   scene: Scene,
-  handles: Pick<AuthoredOfflineScene, "runtime" | "streaming">,
   controller: ReturnType<typeof createValidationController>
 ) {
   const timing = createCpuAttribution();
@@ -75,8 +69,8 @@ export async function runCpuHostMeasurement(
     timing.resolvers(FrameGraphBindingLayout.prototype);
     wrap(FrameGraph.prototype, "framegraph", ["compile", "executeCompiled"]);
     wrap(CompiledFrameGraph.prototype, "framegraph", ["execute", "dump"]);
-    wrap(ShadeGPUCommandContext, "command", ["create"]);
-    wrap(ShadeGPUCommandContext.prototype, "command", [
+    wrap(GPUCommandContext, "command", ["create"]);
+    wrap(GPUCommandContext.prototype, "command", [
       "createFrameGraphContext",
       "encodeCompiledGraph",
       "finish",
@@ -146,7 +140,7 @@ export async function runCpuHostMeasurement(
     wrap(privateOwner("_environments"), "scene-environment", ["obtain"]);
     const physical = Reflect.get(renderer, "_environmentRuntime");
     if (physical) wrap(physical, "physical-environment", ["record", "writeParameters", "commit"]);
-    wrap(privateOwner("_surface"), "surface", [
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "surface"), "surface", [
       "prepareFrameNow",
       "validate",
       "validateProfiles",
@@ -155,11 +149,11 @@ export async function runCpuHostMeasurement(
       "commit"
     ]);
     wrap(NativeExecutionBins.prototype, "execution-bins", ["createBindings", "updateGeneration", "encode"]);
-    wrap(privateOwner("_temporal"), "temporal", ["begin", "commit"]);
-    wrap(privateOwner("_temporalSeed"), "temporal-seed", ["prepare", "commit"]);
-    wrap(privateOwner("_fsr3"), "fsr", ["prepareFrame", "commit"]);
-    wrap(privateOwner("_radiometry"), "radiometry", ["beginFrame"]);
-    wrap(privateOwner("_gpuRadiometry"), "radiometry", ["prepareFrame", "commit"]);
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "temporal"), "temporal", ["begin", "commit"]);
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "seed"), "temporal-seed", ["prepare", "commit"]);
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "fsr3"), "fsr", ["prepareFrame", "commit"]);
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "radiometry"), "radiometry", ["beginFrame"]);
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "exposure"), "radiometry", ["prepareFrame", "commit"]);
     // These pass owners are wrapped at their real encode entry, not shader time.
     for (const key of [
       "_lightCluster",
@@ -180,7 +174,8 @@ export async function runCpuHostMeasurement(
       );
       wrap(owner, `pass${key}`, methods);
     }
-    wrap(privateOwner("_vsmGeneration"), "vsm", ["prepare", "commit", "abort"]);
+    const worldEffects = (privateOwner("worldStates") as Map<Scene, { generation: object }>).get(scene);
+    if (worldEffects) { wrap(worldEffects.generation, "vsm", ["prepare", "commit", "abort"]); }
     wrap(GPUDevice.prototype, "webgpu", [
       "createCommandEncoder",
       "createBindGroup",
@@ -209,7 +204,7 @@ export async function runCpuHostMeasurement(
       const frame = renderer.frame_count;
       timing.startFrame(attributed);
       const started = performance.now();
-      const healthy = renderer.render(camera, scene, 1 / 60);
+      const healthy = renderer.render(scene, camera, 1 / 60);
       const ms = performance.now() - started;
       const values = timing.endFrame();
       check(healthy, "Renderer device unavailable");
@@ -220,7 +215,7 @@ export async function runCpuHostMeasurement(
   }
   const records: unknown[] = [];
   async function inspect() {
-    const surface = Reflect.get(renderer, "_surface") as SurfaceV4;
+    const surface = Reflect.get(Reflect.get(renderer, "_defaultViewState"), "surface") as NativeSurface;
     const prepare = surface.prepareFrameNow;
     const encode = surface.encode;
     let frame: NativeSurfaceFrame | undefined;
@@ -279,8 +274,8 @@ export async function runCpuHostMeasurement(
   }
   // A single unwrapped control precedes instrumentation. All later baseline
   // wrappers merely forward; paired controls expose timer perturbation.
-  camera.transform.position.set(0, 5, 10);
-  camera.transform.lookAt({ x: 0, y: 5, z: 0 });
+  camera.position.set(0, 5, 10);
+  camera.lookAt({ x: 0, y: 5, z: 0 });
   camera.update();
   configure(false);
   for (let i = 0; i < 30; ++i) await tick(false);
@@ -297,8 +292,8 @@ export async function runCpuHostMeasurement(
       ["near", 10],
       ["far", 35]
     ] as const) {
-      camera.transform.position.set(0, 5, distance);
-      camera.transform.lookAt({ x: 0, y: 5, z: 0 });
+      camera.position.set(0, 5, distance);
+      camera.lookAt({ x: 0, y: 5, z: 0 });
       camera.update();
       // Reverse A/B order for far to expose warmed resource/thermal drift.
       const order = cameraName === "near" ? [false, true] : [true, false];
@@ -323,8 +318,8 @@ export async function runCpuHostMeasurement(
               const snapshot = {
                 memory: renderer.memoryEvidence(),
                 ledger: renderer.graphics.resource_accounting.snapshot(),
-                products: handles.runtime.evidence(),
-                streaming: handles.streaming?.evidence() ?? null
+                products: renderer.sourcePublicationEvidence()?.products,
+                streaming: renderer.geometryStreamingEvidence(scene)
               };
               const observeMs = performance.now() - start;
               const jsonStart = performance.now();

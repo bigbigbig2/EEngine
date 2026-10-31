@@ -2,7 +2,7 @@
 id: specs/web-geometry-page-artifact-v1
 state: current
 verifies:
-  - OEngine/src
+  - engine/src
 ---
 # Web Geometry Page Artifact / Spill Store V1
 

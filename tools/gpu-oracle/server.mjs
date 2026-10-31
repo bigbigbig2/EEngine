@@ -2,7 +2,7 @@
 //
 // Why plain node:http instead of vite (which is already installed):
 //   * The oracles are plain ESM and import already-compiled JavaScript from
-//     OEngine/.test-dist with explicit `.js` extensions, so no transform,
+//     engine/.test-dist with explicit `.js` extensions, so no transform,
 //     bundling or TS resolution is needed.
 //   * No second process to supervise, no fixed port to collide with the
 //     validation host on 4178, and no build step before a diagnostic run.
@@ -43,7 +43,7 @@ export const VENDOR_PREFIX = "/__gpu-oracle/vendor/";
 /**
  * Bare specifiers the compiled engine imports, mapped to a servable ESM entry.
  *
- * Why this is needed at all: `OEngine/.test-dist` is compiled with
+ * Why this is needed at all: `engine/.test-dist` is compiled with
  * `moduleResolution: Bundler`, so it keeps bare imports like `gl-matrix` in the
  * output. Node and Vite resolve those through node_modules, but a browser
  * fetching the same file over http has no resolver and fails with
@@ -168,12 +168,12 @@ export async function startStaticServer({ root, harnessRoot, allowPrefixes, vend
     // repository prefixes the oracles import from.
     // Production tsc URLs keep the asset location; source identity already
     // hashes these binaries. The per-oracle allowlist still controls access.
-    const resourcePath = pathname.startsWith("/OEngine/.test-dist/render/assets/")
-      ? pathname.replace("/OEngine/.test-dist/render/assets/", "/OEngine/src/render/assets/")
-      : pathname.startsWith("/OEngine/.test-dist/assets/web-cook/wasm/vendor/")
+    const resourcePath = pathname.startsWith("/engine/.test-dist/render/assets/")
+      ? pathname.replace("/engine/.test-dist/render/assets/", "/engine/src/render/assets/")
+      : pathname.startsWith("/engine/.test-dist/assets/web-cook/wasm/vendor/")
         ? pathname.replace(
-            "/OEngine/.test-dist/assets/web-cook/wasm/vendor/",
-            "/OEngine/src/assets/web-cook/wasm/vendor/",
+            "/engine/.test-dist/assets/web-cook/wasm/vendor/",
+            "/engine/src/assets/web-cook/wasm/vendor/",
           )
         : pathname;
     const resolved = pathname.startsWith(PAGE_PREFIX)
@@ -296,4 +296,4 @@ export async function startStaticServer({ root, harnessRoot, allowPrefixes, vend
 }
 
 export { PAGE_PREFIX };
-export const defaultAllowPrefixes = Object.freeze(["OEngine/tests/", "OEngine/.test-dist/"]);
+export const defaultAllowPrefixes = Object.freeze(["engine/tests/", "engine/.test-dist/"]);

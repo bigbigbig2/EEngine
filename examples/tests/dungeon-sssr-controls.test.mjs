@@ -3,7 +3,7 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { setupSssrControls } from "../shared/sssr-controls.ts";
 import { SSSR_KITCHEN_PRESET } from "../shared/sssr-preset.ts";
-import { resolveScreenSpaceReflectionsSettings } from "../../OEngine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
+import { resolveScreenSpaceReflectionsSettings } from "../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
 
 class Control {
   value = "";

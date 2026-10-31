@@ -109,7 +109,7 @@ at Renderer.initialize
 
 - 主表四次 capture 均完成 120/120 帧，GPU/浏览器错误为 0，详细覆盖检查全部通过，sample/queue overflow 为 0。
 - 计数器 ABI 升至 schema 2，新增 GeometryRecord 写入、packet 写入和 reconstruct 逐 signal history 读取计数，修正此前 reconstruct 字节估算。
-- 6 项实际 GPU 字节账本 oracle 通过，包含“1 个 sample 服务 64 个像素”“命中仍写元数据”“无效映射只查有效位”和“零 coat packet 仍写入”等情况。OEngine typecheck、build:test、两个相关 targeted tests，以及 examples build 通过。
+- 6 项实际 GPU 字节账本 oracle 通过，包含“1 个 sample 服务 64 个像素”“命中仍写元数据”“无效映射只查有效位”和“零 coat packet 仍写入”等情况。EEngine typecheck、build:test、两个相关 targeted tests，以及 examples build 通过。
 - 主测试传感器窗口为 65–90°C；159 个传感器样本中 65 个记录 thermal slowdown Active。所有长帧均保留；高覆盖恢复段的整帧 P95=79.69 ms，未剔除或平滑。温度/时钟不与单个 GPU Pass 作精确因果对应。
 - 当前数据是一次本机诊断采样，不是旧版 full-resolution/sample-driven 与 V3 的同条件历史 checkout 对比。这里不附带架构优劣结论。
 

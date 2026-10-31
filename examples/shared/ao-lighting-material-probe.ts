@@ -1,12 +1,12 @@
-import { AppearanceMaterialDefinition } from "../../OEngine/src/material/AppearanceMaterialDefinition.ts";
-import { compileCanonicalMaterial } from "../../OEngine/src/material/CanonicalMaterial.ts";
-import { lowerStandardAppearanceGraph } from "../../OEngine/src/material/StandardAppearanceGraph.ts";
-import type { AppearanceNode } from "../../OEngine/src/material/AppearanceGraph.ts";
-import type { StandardShadeMaterial } from "../../OEngine/src/material/StandardShadeMaterial.ts";
+import { AppearanceMaterialDefinition } from "../../engine/src/material/AppearanceMaterialDefinition.ts";
+import { compileCanonicalMaterial } from "../../engine/src/material/CanonicalMaterial.ts";
+import { lowerStandardAppearanceGraph } from "../../engine/src/material/StandardAppearanceGraph.ts";
+import type { AppearanceNode } from "../../engine/src/material/AppearanceGraph.ts";
+import type { StandardMaterial } from "../../engine/src/material/StandardMaterial.ts";
 
 /** Explicit observation-only authoring before immutable GPU publication. Full
  * geometry and authored texture work remain live; ordinary loads never call it. */
-export function configureAoLightingMaterialProbe(materials: readonly StandardShadeMaterial[]): void {
+export function configureAoLightingMaterialProbe(materials: readonly StandardMaterial[]): void {
   for (const material of materials) {
     if (material.is_unlit) continue;
     const source = material.appearance_definition?.graph

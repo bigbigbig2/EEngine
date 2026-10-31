@@ -2,7 +2,9 @@
 id: specs/geometry-product-v1
 state: current
 verifies:
-  - OEngine/src
+  files:
+    - engine/src/assets/geometry-product/GeometryProductV1.ts
+    - engine/src/assets/web-cook/WebGeometryRuntimeCooker.ts
 ---
 # Geometry Product V1
 
@@ -12,11 +14,11 @@ Owners: Web Runtime Cooker、Offline/OEGPACK adapter、geometry admission owner
 
 ## Version/Compatibility
 
-本规范定义 Producer 与 Geometry Runtime 之间的逻辑合同，不规定 Cooker 的源码、算法、线程模型、缓存容器或文件布局。V1 仅接受 runtime profile `oengine-vg-v3-soa4-query3`；新增 page、vertex 或 hierarchy 布局必须使用新的 profile id，并在 consumer 存在后更新本规范。
+本规范定义 Producer 与 Geometry Runtime 之间的逻辑合同，不规定 Cooker 的源码、算法、线程模型、缓存容器或文件布局。V1 仅接受 runtime profile `eengine-vg-v3-soa4-query3`；新增 page、vertex 或 hierarchy 布局必须使用新的 profile id，并在 consumer 存在后更新本规范。
 
 V1 profile 复用 [OEGPACK V4](./oegpack-v4.md) 的 decoded Group/Meshlet payload、AssetRecord、HierarchyNode、GroupDirectory 和 VertexFormat 布局，但不包含 OEGPACK header、compressed offset、codec、CRC 或文件 hash。OEGPACK 只是该 profile 的一个 source adapter。
 
-当前cook profile为 `static-pbr-soa-f32-v8`，WASM输入ABI7；recipe参与内容identity。Group flags只接受bits0–5，旧serialized continuity bits6/7必须拒绝并要求recook，不保兼容decoder。删除的是无runtime reader的64B/triangle尾部，cook内部seam/lineage/error/attribute质量数学仍保留；当前Product schema3/binary3/profile4，旧schema2及交错页明确拒绝。实际原子producer/consumer切换与验证见[V4执行§8.4.1](../next-execution/eengine-v4-native-shading-execution-2026-10.md#841-g22-实施结果与停止边界2026-10-08)。
+当前cook profile为 `static-pbr-soa-f32-v8`，WASM输入ABI7；recipe参与内容identity。Group flags只接受bits0–5，旧serialized continuity bits6/7必须拒绝并要求recook，不保兼容decoder。删除的是无runtime reader的64B/triangle尾部，cook内部seam/lineage/error/attribute质量数学仍保留；当前Product schema3/binary3/profile4，旧schema2及交错页明确拒绝。实际原子producer/consumer切换与验证见[V4执行§8.4.1](../implementation/eengine-v4-native-shading-execution-2026-10.md#841-g22-实施结果与停止边界2026-10-08)。
 
 本 spec 冻结字段、作用域、状态和校验语义。跨 Worker 的二进制 descriptor transport 使用下述 `GeometryProductDescriptorBinaryV1`；任何 producer 必须生成 canonical offsets，Runtime 必须拒绝 alias、越界、非零 reserved 和 trailing bytes。WASM mirror 与 golden oracle 仍是 candidate gate。
 
@@ -32,7 +34,7 @@ V1 同时冻结 page identity 的推导语义与两阶段 cook 的对外可分�
 - revision 的 `replaces` 指向被替换 revision 的完整 ProductID，替换链的身份由它维持，而不是由 provisional ID 的字节值维持；
 - consumer 必须仍按 `(ProductID, revision)` 定位 revision，provisional 与否不改变 demand、residency 与 eviction 的既有语义。
 
-Web Runtime Cooker 的 provisional producer version 由 `NYX_WEB_RUNTIME_PLAN_PRODUCER_VERSION` 导出；变更它会同时改变 provisional ProductID，因此必须视为 cache-invalidating 变更。
+Web Runtime Cooker 的 provisional producer version 由 `WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION` 导出；变更它会同时改变 provisional ProductID，因此必须视为 cache-invalidating 变更。
 
 ## Nyx Provenance 与移植合同
 
@@ -46,7 +48,7 @@ V1 的几何生产算法必须以用户提供的本地 Nyx 只读快照为来源
 
 V1 生产者必须逐项保留 Nyx 的 position-remap topology、material-domain boundary、same-LOD grouping、seam/attribute protection locks、attribute-aware simplification 与显式 fallback flag、coarse `refineGroup`、parent/error monotonicity、conservative bounds、per-LOD/top BVH、page-local payload、bootstrap/legal cut 和 fixed-page independence。允许将 C++ 翻译为 WASM 或改变内存/任务编排；不允许以均匀 LOD、独立自研 decimator、扁平 BVH、只生成 LOD0 或删除任一上述阶段来满足本 spec。
 
-每个 producer 的实现记录必须包含 Nyx function map、保留不变量、OEngine/WASM 差异、license/notice、differential corpus 和 negative corpus。Web 与 Offline 输出可以有不同 ProductID/PageID/参数/字节，但必须分别证明相同 Nyx 算法不变量和本 spec conformance。
+每个 producer 的实现记录必须包含 Nyx function map、保留不变量、engine/WASM 差异、license/notice、differential corpus 和 negative corpus。Web 与 Offline 输出可以有不同 ProductID/PageID/参数/字节，但必须分别证明相同 Nyx 算法不变量和本 spec conformance。
 
 ## Contract
 
@@ -97,7 +99,7 @@ Scene publication 在分配资源前检查 u32、r32 winner 24-bit work-slot nam
 | `recipeHash` | canonical producer recipe 的 SHA-256 |
 | `sourceIdentityKind` | `content-sha256`、`strong-http-validator` 或 `session` |
 | `sourceIdentityHash` | 对应 identity 的 32-byte hash；`session` 值只在本次加载稳定 |
-| `runtimeProfile` | V1 固定为 `oengine-vg-v3-soa4-query3` |
+| `runtimeProfile` | V1 固定为 `eengine-vg-v3-soa4-query3` |
 
 同一 producer identity、source identity、recipe hash、runtime profile、product scope、ProductID 和 revision 必须得到 byte-identical descriptor、PageID 顺序、activation cut 与 decoded page hash。无法保证确定性的并行算法必须改变 producer version 或 identity，不能复用同一 cache key。`session` identity 不承诺跨加载复用 ProductID 或持久 cache，但同一 CookSession 的多个 Product partition 必须由 scope 隔离，同一 partition 的多个 revision 必须保持其 ProductID 语义稳定。
 
@@ -114,7 +116,7 @@ producerKind / producerId / producerVersion
 sourceIdentityKind: enum
 sourceIdentityHash: bytes[32]
 recipeHash: bytes[32]
-runtimeProfile = "oengine-vg-v3-soa4-query3"
+runtimeProfile = "eengine-vg-v3-soa4-query3"
 decodedPageBytes = 262144
 assetRecords: byte array, stride 128
 rootNodeIds: u32 array
