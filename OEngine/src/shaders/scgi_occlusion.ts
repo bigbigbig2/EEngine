@@ -8,11 +8,14 @@ export const SCGI_OCCLUSION_WGSL = /* wgsl */ `
 fn scgi_compose_diffuse_irradiance(
   environment_irradiance: vec3f,
   environment_occlusion: vec3f,
-  visibility_integrated_transport: vec4f,
-  material_visibility: f32
+  visibility_integrated_transport: vec3f,
+  material_visibility: f32,
+  transport_available: bool
 ) -> vec3f {
   let fallback = environment_irradiance * environment_occlusion;
-  let transport = visibility_integrated_transport.xyz * material_visibility;
-  return mix(fallback, transport, visibility_integrated_transport.w);
+  if (transport_available) {
+    return visibility_integrated_transport * material_visibility;
+  }
+  return fallback;
 }
 `;

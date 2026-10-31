@@ -142,9 +142,9 @@ fn reset_numeric(at: u32) {
     atomicAdd(&scratch[CONTROL + 9u], 1u);
     return;
   }
-  for (var lane = 24u; lane < 27u; lane++) {
-    atomicStore(&world[at + lane], 0u);
-  }
+  // Transport changes restart statistics, not the attempted-sample sequence.
+  // Only a new slot lifetime resets serial low/high during allocation.
+  atomicStore(&world[at + 24u], 0u);
   for (var lane = 32u; lane < 68u; lane++) {
     atomicStore(&world[at + lane], 0u);
   }

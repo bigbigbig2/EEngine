@@ -55,6 +55,7 @@ const LAB_GI: SurfaceCacheGiSettings = surfaceCacheGiSettings({
   resolution: 24,
   cascades: 3,
   patches: 8192,
+  updateMode: "bounded",
   updates: 256,
   requests: 8192,
   bounceRequests: 256,

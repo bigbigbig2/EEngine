@@ -69,8 +69,9 @@ export const SCGI_ABI = Object.freeze({
     ["countSerialSourceSlot", "u32", 4],
     ["accessUpdateBirthTransport", "u32", 4],
     ["shortMeanConfidence", "f32", 4],
-    // Relative short variance Var(L0)/meanScale², then seed confidence.
-    ["varianceSeedConfidence", "f32", 4],
+    // Relative short variance Var(L0)/meanScale^2, then u32 effective count.
+    ["relativeVariance", "f32", 3],
+    ["effectiveCount", "u32", 1],
     ["a0", "f32", 12],
     ["a2", "f32", 12],
     ["numericEpochs", "u32", 4],

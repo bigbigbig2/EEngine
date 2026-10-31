@@ -18,11 +18,16 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
   graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
   const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
   const descriptor = nativeSurfaceDescriptor(program, [], {
-    compact: true, productGeometry: true, unlit: false, reactive: true,
-    physicalSun: true, finalPixel: true, reflections: "base-coat"
+    compact: true,
+    productGeometry: true,
+    unlit: false,
+    reactive: true,
+    physicalSun: true,
+    finalPixel: true,
+    reflections: "base-coat"
   });
   const shader = descriptor.source;
-  assert.equal(descriptor.groups[1].find(entry => entry.binding === 11).texture.sampleType, "uint");
+  assert.equal(descriptor.groups[1].find((entry) => entry.binding === 11).texture.sampleType, "uint");
   assert.equal((shader.match(/textureLoad\(ambient_occlusion/g) ?? []).length, 1);
   assert.equal((shader.match(/let occlusion = native_surface_occlusion/g) ?? []).length, 1);
   for (const field of ["screen_visibility", "material_visibility", "effective_visibility", "bent_normal"]) {
@@ -32,11 +37,17 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
   assert.match(shader, /transpose\(rotation\) \* camera_bent/);
   assert.match(shader, /normal \+ occlusion\.bent_normal/);
   assert.match(shader, /reflection, occlusion\.bent_normal, ao, material\.roughness/);
-  assert.match(shader, /reflect\(-direction, material\.coatNormal\), occlusion\.bent_normal, ao, material\.coatRoughness/);
+  assert.match(
+    shader,
+    /reflect\(-direction, material\.coatNormal\), occlusion\.bent_normal, ao, material\.coatRoughness/
+  );
   assert.match(shader, /base_attenuation \* base_specular_ao/);
   assert.match(shader, /coat_response \* coat_specular_ao/);
   assert.match(shader, /let roughness = perceptual \* perceptual/);
-  assert.match(shader, /incident\.color \*= native_light_visibility\(1\.0, native_micro_visibility\(incident\.direction, occlusion\)\)/);
+  assert.match(
+    shader,
+    /incident\.color \*= native_light_visibility\(1\.0, native_micro_visibility\(incident\.direction, occlusion\)\)/
+  );
   assert.match(shader, /sun_micro_visibility = native_micro_visibility/);
   assert.match(shader, /native_light_visibility\(sun_visibility, sun_micro_visibility\)/);
   const late = shader.slice(shader.indexOf("// The resolved receiver is reused;"));
@@ -48,19 +59,35 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
 
 test("SCGI requires transport visibility provenance, not confidence exemption", () => {
   const graph = new AppearanceGraphBuilder();
-  graph.output("baseColor", graph.constant([.2, .3, .4]));
+  graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
   const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
   const descriptor = nativeSurfaceDescriptor(program, [], {
-    compact: true, productGeometry: true, unlit: false, reactive: true,
-    physicalSun: true, finalPixel: true, surfaceCacheGi: true
+    compact: true,
+    productGeometry: true,
+    unlit: false,
+    reactive: true,
+    physicalSun: true,
+    finalPixel: true,
+    surfaceCacheGi: true
   });
   assert.match(descriptor.source, /SCGI_TRANSPORT_VISIBILITY/);
   assert.match(descriptor.source, /flags & \(3u \| SCGI_TRANSPORT_VISIBILITY\)/);
   assert.match(descriptor.source, /if \(!scgi_has_transport_visibility\(flags\)\)/);
-  assert.match(descriptor.source, /scgi_compose_diffuse_irradiance\(irradiance, diffuse_ao, gi, occlusion.material_visibility\)/);
-  assert.match(descriptor.source, /visibility_integrated_transport.xyz \* material_visibility/);
-  assert.match(descriptor.source, /scgi_native_source\(pixel, material.diffuse \* 0.3183098861837907, material.occlusion,/);
-  assert.match(descriptor.source, /scgi_native_source_sun\(pixel, sun_visibility, vsm_visibility_qualified\)/);
+  assert.match(
+    descriptor.source,
+    /scgi_compose_diffuse_irradiance\(irradiance, diffuse_ao, gi\.xyz, occlusion.material_visibility, gi\.w > 0\.0\)/
+  );
+  assert.match(descriptor.source, /visibility_integrated_transport \* material_visibility/);
+  assert.match(descriptor.source, /if \(transport_available\)/);
+  assert.doesNotMatch(descriptor.source, /mix\(fallback, transport/);
+  assert.match(
+    descriptor.source,
+    /scgi_native_source\(pixel, material.diffuse \* 0.3183098861837907, material.occlusion,/
+  );
+  assert.match(
+    descriptor.source,
+    /scgi_native_source_sun\(pixel, sun_visibility, vsm_visibility_qualified\)/
+  );
 });
 
 test("native Surface consumes the graph compiler's base and coat Product direction validity outputs", () => {
@@ -124,13 +151,20 @@ test("Physical Sun consumes VSM within Native and retains material normals for B
   graph.output("normalTS", graph.constant([0.7, 0.1, 0.7]));
   const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
   const descriptor = nativeSurfaceDescriptor(program, [], {
-    compact: true, productGeometry: true, unlit: false, reactive: true, physicalSun: true,
+    compact: true,
+    productGeometry: true,
+    unlit: false,
+    reactive: true,
+    physicalSun: true
   });
   assert.match(descriptor.source, /vsm_sample_directional\(resolved_position/);
   assert.match(descriptor.source, /incident_color \*= sun_visibility/);
   assert.match(descriptor.source, /SurfaceGeometry\(mapped_normal/);
-  assert.equal(descriptor.groups[1].some(entry => entry.binding === 9), true);
-  assert.equal(descriptor.groups[1].find(entry => entry.binding === 10).texture.sampleType, "depth");
+  assert.equal(
+    descriptor.groups[1].some((entry) => entry.binding === 9),
+    true
+  );
+  assert.equal(descriptor.groups[1].find((entry) => entry.binding === 10).texture.sampleType, "depth");
 });
 
 test("authored and physical lobe diagnostics share the view word and retain no-local-light emission", () => {
@@ -140,13 +174,21 @@ test("authored and physical lobe diagnostics share the view word and retain no-l
   const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
   for (const physicalSun of [false, true]) {
     const descriptor = nativeSurfaceDescriptor(program, [], {
-      compact: true, productGeometry: true, unlit: false, reactive: true,
-      physicalSun, localLights: false, reflections: "base-coat"
+      compact: true,
+      productGeometry: true,
+      unlit: false,
+      reactive: true,
+      physicalSun,
+      localLights: false,
+      reflections: "base-coat"
     });
     assert.match(descriptor.source, /lighting_mode: u32/);
     assert.match(descriptor.source, /lighting_mode != 7u/);
     assert.match(descriptor.source, /lighting_mode != 6u/);
-    assert.match(descriptor.source, /select\(material\.emissive, vec3f\(0\.0\), shading_view\.lighting_mode == 4u\)/);
+    assert.match(
+      descriptor.source,
+      /select\(material\.emissive, vec3f\(0\.0\), shading_view\.lighting_mode == 4u\)/
+    );
     assert.doesNotMatch(descriptor.source, /native_physical_sun\.diagnostic_mode/);
   }
 });

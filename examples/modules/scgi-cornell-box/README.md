@@ -1,6 +1,12 @@
 # SCGI / three.js Cornell Reference
 
-这是一份**场景接线与调试示例**，不是 three.js SSGI 移植、SCGI-10 关单、画质真值或性能资格。本轮不恢复暂停的 SCGI 算法实施，也不改变当前 SSSR workstream。
+这是一份**场景接线与调试示例**，不是 three.js SSGI 移植、SCGI-10 关单、画质真值或性能资格。当前按 SCGI 重构执行文档推进；three.js 仍只提供场景，不作为 GI 算法或性能基准。
+
+## 更新 Profile
+
+默认使用源派生全 active 更新：hemi2/connect2/pool128、A1四tap、lookup六tap。高级面板可切到显式诊断预算U128/hemi16/connect2/pool32；两者不是等工作量，不能直接将帧时差当执行优化。`Updates / frame`只在预算模式生效；全 active 的真实上界为8192，实际更新数由GPU live列表给出，超能力明确拒绝，不静默截断。
+
+有效世界传输替代diffuse IBL，统计confidence仅用于调试，不再混暗能量。screen产品与上采样仍待R6，画质/性能综合资格待R7。
 
 ## 运行
 

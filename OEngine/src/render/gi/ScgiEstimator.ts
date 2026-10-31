@@ -336,6 +336,7 @@ export class ScgiEstimator {
       fullWindows * directionalCount + Math.ceil((remainder * directionalCount) / p.batchRays);
     const localDispatches = 7 + poolWindows * 3 + hemiWindows * 4 + reconnectWindows * 4 + shadowCalls * 5;
     const uniformAlignment = this.device.limits.minUniformBufferOffsetAlignment;
+    const parameterGroups = 1 + poolWindows + hemiWindows + reconnectWindows + shadowCalls;
     return Object.freeze({
       privateBytes:
         this.buffer.size +
@@ -347,6 +348,8 @@ export class ScgiEstimator {
         this.closest.cost.privateBytes +
         this.shadow.cost.privateBytes,
       poolBytes: this.arena.ranges.pool!.bytes,
+      admittedUpdateCapacity: updates,
+      actualSelectedCount: "GPU cacheControl.selected; no synchronous readback",
       maximumLightOriginRays: p.lightSamples,
       maximumHemisphereRays: hemisphere,
       maximumShadowRays: shadows,
@@ -361,8 +364,9 @@ export class ScgiEstimator {
         localDispatches +
         queryCalls * this.closest.cost.totalDispatches +
         shadowCalls * this.shadow.cost.totalDispatches,
+      maximumParameterGroups: parameterGroups,
       parameterBytesPerEncode:
-        localDispatches * Math.ceil(SCGI_ESTIMATOR.settingsBytes / uniformAlignment) * uniformAlignment,
+        parameterGroups * Math.ceil(SCGI_ESTIMATOR.settingsBytes / uniformAlignment) * uniformAlignment,
       query: this.closest.cost,
       shadowQuery: this.shadow.cost,
       ideal: "environment misses: no directional shadows/cache reads; fixed no-hit pool slots retained",
@@ -451,8 +455,10 @@ export class ScgiEstimator {
     command.clearBuffer(this.buffer, this.arena.ranges.cohorts!.offset, this.arena.ranges.cohorts!.bytes);
     const raw = this.plan.scratch.ranges.raw!;
     command.clearBuffer(publication.privateScratch.buffer, raw.offset, raw.bytes);
-    // Each stage has immutable encoder-ordered parameters. No queue.writeBuffer
+    // Stages with identical window parameters share one immutable bind group.
+    // Each distinct window has immutable encoder-ordered parameters. No queue.writeBuffer
     // can overwrite constants of earlier windows in this same submission.
+    const parameterGroups = new Map<string, GPUBindGroup>();
     const dispatch = (
       entry: Entry,
       window = 0,
@@ -463,68 +469,73 @@ export class ScgiEstimator {
       indirect = true,
       shadowWindow = 0
     ): void => {
-      const data = new ArrayBuffer(SCGI_ESTIMATOR.settingsBytes);
-      const u = new Uint32Array(data),
-        f = new Float32Array(data);
-      u.set([
-        window,
-        sample,
-        directional,
-        stage,
-        this.profile.hemisphereSamples,
-        this.profile.connectionSamples,
-        Number(this.input.multiBounce),
-        Number(publication.previousNumeric !== null),
-        this.pointPages,
-        this.spotPages,
-        Number(this.input.powerSampling),
-        Number(this.input.physical !== null),
-        Number(this.input.environment !== "black"),
-        Number(this.closest.viewDependent),
-        publication.viewEpoch,
-        this.input.scene.virtualTextures?.mappingGeneration(command) ?? 0,
-        this.input.lightingEpoch,
-        this.materialRevision,
-        this.input.environmentEpoch,
-        publication.generation
-      ]);
-      f.set(
-        [
-          this.input.rayDistance,
-          this.input.environmentScale,
-          this.input.normalCosine,
-          this.input.planeDistanceScale
-        ],
-        20
-      );
-      u[24] = publication.sampleSerial;
-      u[25] = shadowWindow;
-      u[26] = this.directionalSlots;
-      const settings = command.allocateTransientBufferAndLoad(data);
-      const buffers = [
-        publication.world.buffer,
-        publication.privateScratch.buffer,
-        publication.previousNumeric?.buffer ?? this.defaults,
-        this.buffer,
-        this.batch,
-        this.hits,
-        this.lightBuffer,
-        this.input.scene.sourceInstances.sourceSnapshot,
-        this.input.scene.sourceInstances.identitySnapshot,
-        this.input.scene.materialPublication.data
-      ];
-      const group = this.device.createBindGroup({
-        label: `SCGI/estimator/${entry}`,
-        layout: this.layout,
-        entries: [
-          ...buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
-          { binding: 10, resource: { buffer: settings, size: SCGI_ESTIMATOR.settingsBytes } },
-          { binding: 11, resource: { buffer: this.physicalParameters, size: 64 } },
-          { binding: 12, resource: this.environmentView },
-          { binding: 13, resource: this.transmittanceView },
-          { binding: 14, resource: this.sampler }
-        ]
-      });
+      const parameterKey = `${window}/${sample}/${directional}/${stage}/${shadowWindow}`;
+      let group = parameterGroups.get(parameterKey);
+      if (group === undefined) {
+        const data = new ArrayBuffer(SCGI_ESTIMATOR.settingsBytes);
+        const u = new Uint32Array(data),
+          f = new Float32Array(data);
+        u.set([
+          window,
+          sample,
+          directional,
+          stage,
+          this.profile.hemisphereSamples,
+          this.profile.connectionSamples,
+          Number(this.input.multiBounce),
+          Number(publication.previousNumeric !== null),
+          this.pointPages,
+          this.spotPages,
+          Number(this.input.powerSampling),
+          Number(this.input.physical !== null),
+          Number(this.input.environment !== "black"),
+          Number(this.closest.viewDependent),
+          publication.viewEpoch,
+          this.input.scene.virtualTextures?.mappingGeneration(command) ?? 0,
+          this.input.lightingEpoch,
+          this.materialRevision,
+          this.input.environmentEpoch,
+          publication.generation
+        ]);
+        f.set(
+          [
+            this.input.rayDistance,
+            this.input.environmentScale,
+            this.input.normalCosine,
+            this.input.planeDistanceScale
+          ],
+          20
+        );
+        u[24] = publication.sampleSerial;
+        u[25] = shadowWindow;
+        u[26] = this.directionalSlots;
+        const settings = command.allocateTransientBufferAndLoad(data);
+        const buffers = [
+          publication.world.buffer,
+          publication.privateScratch.buffer,
+          publication.previousNumeric?.buffer ?? this.defaults,
+          this.buffer,
+          this.batch,
+          this.hits,
+          this.lightBuffer,
+          this.input.scene.sourceInstances.sourceSnapshot,
+          this.input.scene.sourceInstances.identitySnapshot,
+          this.input.scene.materialPublication.data
+        ];
+        group = this.device.createBindGroup({
+          label: "SCGI/estimator/immutable window parameters",
+          layout: this.layout,
+          entries: [
+            ...buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
+            { binding: 10, resource: { buffer: settings, size: SCGI_ESTIMATOR.settingsBytes } },
+            { binding: 11, resource: { buffer: this.physicalParameters, size: 64 } },
+            { binding: 12, resource: this.environmentView },
+            { binding: 13, resource: this.transmittanceView },
+            { binding: 14, resource: this.sampler }
+          ]
+        });
+        parameterGroups.set(parameterKey, group);
+      }
       const pass = beginNativeComputePass(command, 145, { label: `SCGI/estimator/${entry}` });
       pass.setPipeline(this.pipelines[entry]);
       pass.setBindGroup(0, group);

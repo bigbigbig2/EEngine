@@ -1,3 +1,4 @@
+import { SCGI_SAMPLING_WGSL } from "../render/gi/ScgiSampling.js";
 import { SCGI_SPATIAL_WGSL } from "../render/gi/ScgiSpatial.js";
 import {
   LIGHT_DATABASE_READ_WGSL,
@@ -60,6 +61,7 @@ ${PRIMARY_SURFACE_IDENTITY_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${atmosphereRuntimeWgsl()}
 ${SCGI_SPATIAL_WGSL}
+${SCGI_SAMPLING_WGSL}
 struct Settings {
   window: u32,
   sample: u32,
@@ -136,29 +138,20 @@ fn pv(at: u32) -> vec3f { return bitcast<vec3f>(vec3u(previous[at], previous[at 
 fn finite3(value: vec3f) -> bool {
   return all((bitcast<vec3u>(value) & vec3u(0x7f800000u)) != vec3u(0x7f800000u));
 }
-fn mix_bits(value: u32) -> u32 {
-  var x = value;
-  x = (x ^ (x >> 16u)) * 0x7feb352du;
-  x = (x ^ (x >> 15u)) * 0x846ca68bu;
-  return x ^ (x >> 16u);
-}
-fn random(seed: u32, dimension: u32) -> f32 {
-  return f32(mix_bits(seed ^ mix_bits(dimension + 0x9e3779b9u)) >> 8u) * (1.0 / 16777216.0);
-}
-fn cohort_seed(cohort: u32, offset: u32) -> u32 {
+fn cohort_sample(cohort: u32, offset: u32, dimension: u32) -> vec2f {
   let first = atomicLoad(&estimate[cohort + 16u]);
   let serial = first + offset;
   let epoch = atomicLoad(&estimate[cohort + 21u]) + u32(serial < first);
-  return mix_bits(atomicLoad(&estimate[cohort + 15u]) ^ mix_bits(serial) ^ mix_bits(epoch));
+  return scgi_kronecker2(atomicLoad(&estimate[cohort + 15u]), serial, epoch, dimension);
 }
 fn basis(n: vec3f) -> mat3x3f {
   let axis = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(n.z) > 0.9);
   let tangent = normalize(cross(axis, n));
   return mat3x3f(tangent, cross(n, tangent), n);
 }
-fn cone(seed: u32, n: vec3f, cosine: f32) -> vec3f {
-  let z = mix(cosine, 1.0, random(seed, 1u));
-  let phi = 2.0 * PI * random(seed, 2u);
+fn cone(sample: vec2f, n: vec3f, cosine: f32) -> vec3f {
+  let z = mix(cosine, 1.0, sample.x);
+  let phi = 2.0 * PI * sample.y;
   let radius = sqrt(max(0.0, 1.0 - z * z));
   return basis(n) * vec3f(radius * cos(phi), radius * sin(phi), z);
 }
@@ -379,11 +372,7 @@ fn begin_cohorts(@builtin(global_invocation_id) id: vec3u) {
   let slot = atomicLoad(&scratch[UPDATES + id.x]);
   let patch_at = PATCH + slot * 76u;
   let cohort = COHORTS + id.x * 24u;
-  var seed = mix_bits(atomicLoad(&world[patch_at + 23u]));
-  for (var i = 0u; i < 16u; i++) {
-    let at = select(patch_at + 8u + i, patch_at + 72u + i - 12u, i >= 12u);
-    seed = mix_bits(seed ^ atomicLoad(&world[at]));
-  }
+  let seed = scgi_patch_seed(slot, atomicLoad(&world[patch_at + 23u]));
   atomicStore(&estimate[cohort + 15u], seed);
   let serial = atomicLoad(&world[patch_at + 25u]);
   atomicStore(&estimate[cohort + 16u], serial);
@@ -405,8 +394,8 @@ fn pool_rays(@builtin(global_invocation_id) id: vec3u) {
   atomicStore(&estimate[POOL + index * 48u + 27u], 1u);
   if (count == 0u) { write_ray(id.x, vec3f(0.0), vec3f(0.0, 0.0, 1.0), 0.0, 0u); return; }
   // Pool proposals are transaction-attempt stable across pre-submit retries.
-  let seed = mix_bits(index ^ mix_bits(settings.sample_serial) ^ mix_bits(settings.lighting_epoch));
-  let selection_target = random(seed, 0u) * ef(1u);
+  let seed = scgi_hash(index ^ scgi_hash(settings.lighting_epoch));
+  let selection_target = scgi_kronecker2(seed, settings.sample_serial, 0u, 2u).x * ef(1u);
   var low = 0u;
   var high = count - 1u;
   loop {
@@ -433,7 +422,7 @@ fn pool_rays(@builtin(global_invocation_id) id: vec3u) {
     cosine = record.coneCos;
     source_range = record.distance;
   }
-  let ray_direction = cone(seed, direction, cosine);
+  let ray_direction = cone(scgi_kronecker2(seed, settings.sample_serial, 0u, 3u), direction, cosine);
   let path = PATHS + id.x * ${ABI.pathStride / 4}u;
   atomicStore(&estimate[path + 48u], low);
   storef(path + 49u, (2.0 * PI * (1.0 - cosine)) * ef(1u) / ef(light + 2u));
@@ -476,8 +465,8 @@ fn hemisphere_rays(@builtin(global_invocation_id) id: vec3u) {
   if (!sample_active(id.x)) { return; }
   let patch_at = PATCH + atomicLoad(&scratch[UPDATES + index]) * 76u;
   let cohort = COHORTS + index * 24u;
-  let seed = cohort_seed(cohort, sample_number(id.x));
-  let direction = cone(seed, wv(patch_at + 4u), 0.0);
+  let sample = cohort_sample(cohort, sample_number(id.x), 0u);
+  let direction = cone(sample, wv(patch_at + 4u), 0.0);
   let path = PATHS + id.x * ${ABI.pathStride / 4}u;
   storev(path + 48u, direction);
   storev(path + 56u, vec3f(0.0));
@@ -644,8 +633,8 @@ fn connection_rays(@builtin(global_invocation_id) id: vec3u) {
   if (!sample_active(id.x)) { return; }
   let patch_at = PATCH + atomicLoad(&scratch[UPDATES + index]) * 76u;
   let cohort = COHORTS + index * 24u;
-  let seed = cohort_seed(cohort, settings.n_hemi + sample_number(id.x));
-  let pool_index = min(u32(random(seed, 3u) * f32(${profile.lightSamples}u)), ${profile.lightSamples - 1}u);
+  let sample = cohort_sample(cohort, settings.n_hemi + sample_number(id.x), 1u);
+  let pool_index = min(u32(sample.x * f32(${profile.lightSamples}u)), ${profile.lightSamples - 1}u);
   let pool = POOL + pool_index * 48u;
   let status = atomicLoad(&estimate[pool + 27u]);
   let path = PATHS + id.x * ${ABI.pathStride / 4}u;

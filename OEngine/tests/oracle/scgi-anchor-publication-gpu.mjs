@@ -348,7 +348,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
         const at = plan.world.ranges.patches.offset / 4 + slot * 76;
         if (u[at + 69]) {
           seeded++;
-          check(u[at + 24] === 0, `${name}: seed cannot fabricate query samples`);
+          check(u[at + 24] === 0 && u[at + 39] === 16, `${name}: seed has effective16 but zero real cohorts`);
           for (let lane = 0; lane < 12; lane++) {
             check(
               Math.abs(f[at + 40 + lane] - coefficients[lane]) <= 0.0025 * coefficients[lane % 3] &&

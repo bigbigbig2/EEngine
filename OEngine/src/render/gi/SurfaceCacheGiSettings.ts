@@ -7,6 +7,8 @@ export interface SurfaceCacheGiSettings {
   readonly resolution: number;
   readonly cascades: number;
   readonly patches: number;
+  /** all-active admits K updates; bounded explicitly limits work to updates. */
+  readonly updateMode: "all-active" | "bounded";
   readonly updates: number;
   readonly requests: number;
   readonly bounceRequests: number;
@@ -31,7 +33,15 @@ export interface SurfaceCacheGiSettings {
   /** Number of submitted frames between expensive Gather transport updates. */
   readonly gatherUpdatePeriod: number;
   readonly gatherFreeze: boolean;
-  readonly debug: "off" | "irradiance" | "confidence" | "world-only" | "residual" | "gather-confidence" | "gather-source" | "appearance-world-only";
+  readonly debug:
+    | "off"
+    | "irradiance"
+    | "confidence"
+    | "world-only"
+    | "residual"
+    | "gather-confidence"
+    | "gather-source"
+    | "appearance-world-only";
 }
 
 export const SURFACE_CACHE_GI_DEFAULTS: SurfaceCacheGiSettings = Object.freeze({
@@ -39,13 +49,14 @@ export const SURFACE_CACHE_GI_DEFAULTS: SurfaceCacheGiSettings = Object.freeze({
   resolution: 16,
   cascades: 3,
   patches: 16384,
+  updateMode: "all-active",
   updates: 64,
   requests: 4096,
   bounceRequests: 512,
   voxelSize: 0.5,
-  hemisphereSamples: 8,
+  hemisphereSamples: 2,
   connectionSamples: 2,
-  lightSamples: 64,
+  lightSamples: 128,
   batchRays: 1024,
   maximumLights: 4096,
   primitiveCapacity: 16384,
@@ -53,8 +64,8 @@ export const SURFACE_CACHE_GI_DEFAULTS: SurfaceCacheGiSettings = Object.freeze({
   multiBounce: true,
   spatial: true,
   post: true,
-  spatialTaps: 8,
-  lookupTaps: 8,
+  spatialTaps: 4,
+  lookupTaps: 6,
   gather: false,
   gatherTile: 8,
   gatherDirections: 64,
@@ -62,7 +73,7 @@ export const SURFACE_CACHE_GI_DEFAULTS: SurfaceCacheGiSettings = Object.freeze({
   gatherDistance: 3,
   gatherUpdatePeriod: 1,
   gatherFreeze: false,
-  debug: "off",
+  debug: "off"
 });
 
 /** Explicit quality choices, independent of advertised VRAM. Admission still
@@ -73,16 +84,25 @@ export const SURFACE_CACHE_GI_PRESETS = Object.freeze({
     ...SURFACE_CACHE_GI_DEFAULTS,
     enabled: true,
     patches: 32768,
+    hemisphereSamples: 4,
+    lightSamples: 128,
+    batchRays: 2048
+  }),
+  diagnostic: Object.freeze({
+    ...SURFACE_CACHE_GI_DEFAULTS,
+    enabled: true,
+    updateMode: "bounded" as const,
     updates: 128,
     hemisphereSamples: 16,
-    lightSamples: 128,
-    batchRays: 2048,
-  }),
+    lightSamples: 32,
+    spatialTaps: 8,
+    lookupTaps: 8
+  })
 });
 
 export function surfaceCacheGiSettings(
   input: Partial<SurfaceCacheGiSettings>,
-  base = SURFACE_CACHE_GI_DEFAULTS,
+  base = SURFACE_CACHE_GI_DEFAULTS
 ): SurfaceCacheGiSettings {
   const value = { ...base, ...input };
   for (const key of ["enabled", "multiBounce", "spatial", "post", "gather", "gatherFreeze"] as const) {
@@ -109,7 +129,7 @@ export function surfaceCacheGiSettings(
     "gatherTile",
     "gatherDirections",
     "gatherBatchRays",
-    "gatherUpdatePeriod",
+    "gatherUpdatePeriod"
   ] as const) {
     if (!Number.isSafeInteger(value[key]) || value[key] < 1 || value[key] > 0xfffffffd) {
       throw new RangeError(`SCGI ${key} must be a positive bounded integer`);
@@ -117,16 +137,29 @@ export function surfaceCacheGiSettings(
   }
   if (
     value.cascades > 4 ||
+    !["all-active", "bounded"].includes(value.updateMode) ||
     value.updates > value.patches ||
     value.spatialTaps > 4096 ||
     value.lookupTaps > 4096 ||
     !Number.isFinite(Math.fround(value.voxelSize)) ||
     value.voxelSize <= 0 ||
-    value.gatherTile < 4 || value.gatherTile % 2 !== 0 || value.gatherDirections > 256 ||
+    value.gatherTile < 4 ||
+    value.gatherTile % 2 !== 0 ||
+    value.gatherDirections > 256 ||
     value.gatherBatchRays < value.gatherDirections ||
     value.gatherUpdatePeriod > 16 ||
-    !Number.isFinite(Math.fround(value.gatherDistance)) || value.gatherDistance <= 0 ||
-    !["off", "irradiance", "confidence", "world-only", "residual", "gather-confidence", "gather-source", "appearance-world-only"].includes(value.debug)
+    !Number.isFinite(Math.fround(value.gatherDistance)) ||
+    value.gatherDistance <= 0 ||
+    ![
+      "off",
+      "irradiance",
+      "confidence",
+      "world-only",
+      "residual",
+      "gather-confidence",
+      "gather-source",
+      "appearance-world-only"
+    ].includes(value.debug)
   ) {
     throw new RangeError("Invalid SCGI quality/representation settings");
   }
@@ -136,27 +169,31 @@ export function surfaceCacheGiSettings(
 export function surfaceCacheGiFilter(
   settings: SurfaceCacheGiSettings,
   frame: number,
-  geometryEpoch: number,
+  geometryEpoch: number
 ): ScgiFilterSettings {
   return {
     frame,
     geometryEpoch,
-    filterEpoch: 1,
+    filterEpoch: 2,
     spatial: settings.spatial,
     post: settings.post,
     spatialTaps: settings.spatialTaps,
     lookupTaps: settings.lookupTaps,
-    spatialRadius: 1.5,
+    spatialRadius: 1,
     lookupRadius: 1,
     normalCosine: 0.9,
     planeDistanceScale: 0.02,
-    shortHysteresis: 0.5,
-    longHysteresis: 0.98,
-    postHysteresis: 0.9,
+    shortHysteresis: 0.91,
+    longHysteresis: 0.995,
     driftScale: 0.25,
-    maximumCount: 4096,
     maximumAge: 120,
     invalidDecay: 0.8,
-    revisionDecay: 0.5,
+    revisionDecay: 0.5
   };
+}
+
+/** Exact admitted update capacity. all-active never silently clamps to a CPU
+ * budget; allocations and all ray-window arithmetic use this same capacity. */
+export function surfaceCacheGiUpdateCapacity(settings: SurfaceCacheGiSettings): number {
+  return settings.updateMode === "all-active" ? settings.patches : settings.updates;
 }

@@ -1,3 +1,4 @@
+import { SCGI_FILTERING_WGSL } from "../render/gi/ScgiFiltering.js";
 import { SCGI_ABI, SCGI_ABI_WGSL, SCGI_IRRADIANCE_WGSL } from "../render/gi/ScgiAbi.js";
 import type { ScgiAllocationPlan } from "../render/gi/ScgiCapacity.js";
 import { surfaceGeometryCompletionWgsl } from "./surface_geometry_completion.js";
@@ -216,6 +217,7 @@ export function scgiSeedWgsl(plan: ScgiAllocationPlan): string {
   const sources = plan.scratch.ranges.seedSources!.offset / 4;
   return /* wgsl */ `
 ${SCGI_ABI_WGSL}
+${SCGI_FILTERING_WGSL}
 ${SCGI_IRRADIANCE_WGSL}
 struct SeedSettings {
   previous_inverse_view_projection: mat4x4f,
@@ -339,8 +341,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     world[at + 40u + lane] = bitcast<u32>(coefficients[lane]);
     world[at + 52u + lane] = bitcast<u32>(coefficients[lane]);
   }
-  // Seed confidence is not a real MC cohort. Age/count stay at allocation zero.
-  world[at + 39u] = bitcast<u32>(1.0);
+  // Seed contributes effective16 to filtering, never a real query cohort.
+  world[at + 39u] = SCGI_SEED_COUNT;
+  world[${state}u + slot * 4u + 1u] = 0u;
   world[at + 69u] = 1u;
   for(var lane=0u;lane<4u;lane++) {world[at+64u+lane]=world[4u+lane];}
 }

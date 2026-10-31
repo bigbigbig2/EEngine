@@ -194,6 +194,8 @@ try {
     await settled();
     assert.equal((await page.evaluate(() => window.__scgiCornell.report())).gi[property], false);
   }
+  await page.locator("#update-profile").selectOption("bounded");
+  await settled();
   await page.locator("#updates").fill("64");
   await page.waitForFunction(
     () => window.__scgiCornell.report().gi.updates === 64 && !window.__scgiCornell.report().busy

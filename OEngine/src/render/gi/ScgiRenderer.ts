@@ -7,6 +7,7 @@ import type { GPULightCollection } from "../../gpu/LightDatabase.js";
 import type { PhysicalEnvironmentRuntime } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { PackedVisibilityJob } from "../passes/PackedVisibilityPass.js";
 import type { GPUViewContext } from "../ViewContext.js";
+import { scgiInteger } from "./ScgiCapacity.js";
 import { nativeWinnerGeometry } from "../MeshletBucketRaster.js";
 import { ScgiRuntime, type ScgiFrameTransaction } from "./ScgiRuntime.js";
 import { ScgiCache } from "./ScgiCache.js";
@@ -16,7 +17,11 @@ import { ScgiInvalidation } from "./ScgiInvalidation.js";
 import { ScgiEstimator } from "./ScgiEstimator.js";
 import { ScgiQueryScene } from "./ScgiQueryScene.js";
 import { ScgiQueryScenePublication } from "./ScgiQueryScenePublication.js";
-import { surfaceCacheGiFilter, type SurfaceCacheGiSettings } from "./SurfaceCacheGiSettings.js";
+import {
+  surfaceCacheGiFilter,
+  surfaceCacheGiUpdateCapacity,
+  type SurfaceCacheGiSettings
+} from "./SurfaceCacheGiSettings.js";
 import { geometryQueryCut } from "../../gpu/GeometryQueryCut.js";
 import type { GeometryQueryCut } from "../../gpu/GeometryQueryCut.js";
 import type { GeometryProductDescriptorV1 } from "../../assets/geometry-product/GeometryProductV1.js";
@@ -155,6 +160,12 @@ export class ScgiRenderer {
       view.camera.camera.transform.matrix[13]!,
       view.camera.camera.transform.matrix[14]!
     ] as const;
+    // All-active capacity changes ray counts as well as raw storage. Reject
+    // unrepresentable work before configuring any persistent GI allocation.
+    const updateCapacity = surfaceCacheGiUpdateCapacity(settings);
+    scgiInteger(updateCapacity * settings.hemisphereSamples, "admitted hemisphere work", 1, 0xfffffffe);
+    scgiInteger(updateCapacity * settings.connectionSamples, "admitted connection work");
+    scgiInteger(settings.hemisphereSamples + settings.connectionSamples, "admitted cohort samples");
     const configuration = JSON.stringify([
       width,
       height,
@@ -162,6 +173,7 @@ export class ScgiRenderer {
       settings.cascades,
       settings.patches,
       settings.updates,
+      settings.updateMode,
       settings.requests,
       settings.bounceRequests,
       settings.batchRays,
@@ -176,7 +188,7 @@ export class ScgiRenderer {
           resolution: settings.resolution,
           cascades: settings.cascades,
           patches: settings.patches,
-          updates: settings.updates,
+          updates: updateCapacity,
           requests: settings.requests,
           bounceRequests: settings.bounceRequests,
           rayBatch: settings.batchRays

@@ -31,14 +31,14 @@ verifies:
 
 ## 1. 范围、节奏与状态
 
-唯一详细设计为[SCGI重构设计](../next-design/eengine-scgi-reconstruction-2026-10.md)，依据为[当前源码对照/诊断](../reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md)。2026-10-31用户追加授权：先提交已有示例/诊断/文档，再按本文档分阶段实施重构。R4按完整单元已完成局部闭包，实际证据见§9；R5～R7未开始，不以局部通过冒称整模块完成。
+唯一详细设计为[SCGI重构设计](../next-design/eengine-scgi-reconstruction-2026-10.md)，依据为[当前源码对照/诊断](../reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md)。2026-10-31用户追加授权：先提交已有示例/诊断/文档，再按本文档分阶段实施重构。R4/R5按完整单元已完成局部闭包，实际证据见§9/§10；R6/R7未开始，不以局部通过冒称整模块完成。
 
 本计划替代原SCGI设计/执行作为未来施工依据；原SCGI-1～10、R1/R2/R3结果和失败保留在历史文件，不追认为修复，不重新开几十个旧单元。新的R4～R7按完整产品/ownership切换组织，不按文件、类、shader或测试拆成小步骤。
 
 | 单元 | 实际交付边界 | 体量/依赖 | 状态 |
 |---|---|---|---|
 | SCGI-R4 | 世界cache/事务/需求/代表刷新替换及全部世界consumer原子切换 | 大；跨Runtime、cache、seed、estimator/filter与Gather世界读取 | 已完成（局部闭包，整链资格归R7） |
-| SCGI-R5 | source-derived采样、A0/A1/A2、更新profile与能量消费闭合 | 中大；依赖R4，含同raw流独立对照和Native能量语义 | 未开始 |
+| SCGI-R5 | source-derived采样、A0/A1/A2、更新profile与能量消费闭合 | 中大；依赖R4，含同raw流独立对照和Native能量语义 | 已完成（数值/能量闭包，画质资格归R7） |
 | SCGI-R6 | 紧凑receiver/field/history、源重建行为、Native全部route与资源生命周期切换 | 大；依赖R4/R5，跨产品ABI、FrameProgram、目录、seed/Gather/debug | 未开始 |
 | SCGI-R7 | Gather完整执行重构、原场景整链检查与模块收口 | 大；依赖R6，含残差能力、组合生命周期、资源峰值与质量/成本 | 未开始 |
 
@@ -216,3 +216,34 @@ full-directory按连续区间/segment合并copy，stripe/remap按真实halo分�
 0/50/100%请求占用时claim实际clear写约0/17,408/34,816B上界（前帧rank1+本帧rank0，二者各不超容量），替代旧2,654,208B clear；仍有两次按Q+B上界的早退dispatch、每唯一cell一次全局登记/claim min，all-same-cell最坏仍有竞争。slot四类prefix两级扫描3dispatch；同提交两次winner各3dispatch，cache共26dispatch，再ADD代表验证与numeric export各1。0/50/100% L时维护/分类/scan固定K、有效filter/snapshot payload随L；0/50/100% dirty时合法patch分别保历史/部分或全reset，不截更新/请求换预算。即使0% dirty仍删除整库copy与move容量，但新增snapshot/验证固定税；copy声明删除不能当净GPU收益，break-even须后续等工作量实测，不引用旧CAS 6.8→0.59诊断替代本次成绩。
 
 **边界。** R4局部架构闭包关闭并提交，停止在R5前。仍见屏幕分块/早期收敛与confidence能量问题，不调整曝光/几何掩盖，归R5/R6/R7；正式R7完整Renderer/画质/P50/P95/峰值与source Compute缺证尚未关闭。
+
+## 10. SCGI-R5 实施结果（2026-10-31）
+
+**基线与范围。** 从R4提交`a669d76b`继续，用户明确只启动R5。本单元替换采样、A0/A1/A2数学与能量消费，不切R6的112B screen产品/Native bilinear重建，也不提前实施R7 Gather调度。
+
+**来源/数学。** 重新核读固定Unity `a7e4c051d256a781ab362c64316b125a1e104694`（UCL Reference）`Runtime/Sampling/QuasiRandom.hlsl::QrngKronecker2D`、core `Estimation::Estimate/ProcessAndStoreRadianceSample`、`PunctualLightSampling`、`TemporalFiltering`和`SpatialFiltering.compute`、URP `PatchAllocation`。`ScgiSampling`独立表达R2/K21整数递推、Cranley-Patterson相位与具名维度；seed取stable slot+lifetime，不再triangle共用。hemi/connection/pool-light/pool-direction/A1维度分开，attempt serial完整low/high推进，pre-submit abort不推进。修复R4 transport reset顺便清sample serial：同lifetime换owner/dirty继续attempt序列，只有真正slot allocation重启，避免重复失败方向。20bit周期与f32 24bit转换明确保留；high-word额外rotation是Local，未启用源enhanced jitter可选profile。
+
+`ScgiFiltering`恢复short mean旧count启动、`(sample-newMean)*(sample-oldMean)`短variance及short hysteresis递推；有效count最大32，1～31按count running mean，32起source drift/smoothstep在short0.91/long0.995之间响应，A2同一规则。0/0按连续极限定义，relative variance只防HDR溢出、不改数学。保整cohort fixed-N、unknown/inside拒绝、失败保A0/A2与real count；数值依赖变更重新起effective历史但不伪造query。seed word39改typed u32 effective16，word24仅real successful cohorts，304B stride不变，完整seed身份/motion/plane检查保留。
+
+A1按logical patch/frame/tap Kronecker在tangent square取样，center权1、命中tap按`1-length(jitter)/sqrt(2)`归一；删除旧固定disk作为A1、confidence乘权及非源中心coarse混合。空间身份/双plane/distance/cascade安全仍保留。screen lookup旧disk、Native四tap和宽identity仍是R6尚未替换的产品，不冒称屏幕重建已源对齐。
+
+**能量/消费者。** world合法性由current依赖/effective/dirty/provenance决定，不由统计confidence决定。删除missing-continuation support与count乘暗能量；quality confidence可衰减/为零，合法物理零仍是available。Native返回w=availability，单独`scgi_world_confidence`供debug；有效world+完整signed residual替代diffuse IBL，invalid才环境fallback，材质AO/coat一次、XeGTAO不重复压暗visibility-integrated GI。Gather spawn同时不再以confidence==0否决合法world，residual自身confidence数学未改。
+
+**更新与执行。** public `updateMode`显式all-active/bounded，同一cache selector/estimator实现；all-active CPU仅承认K上界，GPU选live实际数量，新post-estimator rank1仍下一帧估计。每个ray/window/arena使用同一admitted updates，超buffer/dispatch/u32/完整query能力报错，不截active数。默认source-derived hemi2/connect2/pool128、A1四tap/radius1、lookup六tap；quality保持all-active/hemi4。诊断preset与Cornell selector保U128/hemi16/connect2/pool32/A1八tap/lookup八tap，与source profile明确不等工作量。既有复杂实验屋保原U256并明确bounded，不把其旧预算默认为all-active。
+
+Estimator按相同window/stage/shadowWindow复用当次encode不可变uniform/group，Filter按screen segment复用，删除每kernel重复创建；跨窗口/帧仍独立参数，不能覆盖in-flight值。pipeline创建仍只在真实配置变更，single frame submit与FrameGraph所有权不变。
+
+**针对性验证。** engine/Cornell/既有实验屋typecheck、新鲜build:test、30项direct contracts、3项示例视图检查和Cornell production build通过；build保既有codec node:module externalize与chunk-size警告，无构建失败。GPU均串行：
+
+- 新`scgi-r5`：16组×90提交，同raw流独立f64 physical variance参考对照真实Runtime→Cache→Filter；normal/HDR1e30、seeded/unseeded、四种A1/A2、count1/2/31/32/饱和、合法零、nonconstant signed-direction SH、灯光revision、失败保旧和abort retry，最大按输入magnitude归一误差`1.716613769e-6`。16组均插入未提交poison写再重试；另有same-lifetime transport替换保持low/high serial的GPU输入→输出检查。没有把生产helper输出当CPU真值。
+- 同oracle非恒定四patch空间输入：32帧、1536个SH lane独立BigInt QRNG+f64空间权重参考，验证真实A1，不只测常量。8192组WGSL QRNG对独立BigInt整数递推逐值相等，覆盖维度、index/epoch/lifetime；固定seed4096点检查unit-square均值与16×16 occupancy，没有宣称Sobol等质量。
+- `scgi-filter`：既有四组合、step/HDR/dirty/3segment/薄面/跨instance与post reset检查通过，原real count饱和8等退休表示断言改为real/effective分别验证；seed16后首cohort有效17不是丢seed冒充query。`scgi-anchor-publication`真实Scene/Product/material seed通过，断言real0/effective16。
+- `scgi-estimator`：89提交通过，实际Native query→raw→filter、天空/Le/方向光/太阳/point/spot reconnect、固定no-hit/PDF/Jacobian、alpha/inside/unknown/overflow/abort/window独立性、previous-only poison隔离和18轮有色Jacobi。增加multiBounce缺continuation的相同attempt序列Le对照：raw逐值不变，实际filter A0保持已知贡献。额外需求曾污染后续单patch fixture slot，原directional失败保存在`.local/scgi-r5-estimator-final.json`/`param-debug.json`；通过独立scene epoch隔离该额外fixture后原断言不放宽地通过，非生产灯光算法错误。
+- `ao-lighting-consumers`：6480组真实WGSL vs独立f64，availability×confidence0/.5/1×AO×material组合；confidence不改有效transport、invalid才fallback、signed先合后非负、screen/material micro visibility及provenance保留，最大绝对误差`4.240602e-7`。
+- `scgi-cache`：继承R4局部39提交通过（非重跑完整query/Renderer矩阵）。原Cornell有限接线（168帧及最终104帧两次，状态保`.local/scgi-r5-cornell-final-smoke.json`/`current.json`）：1280×720/internal1、8实例290tri、原灯/曝光；source全active、cold/warm、切同工作量诊断和Gather开关、dispose无GPU/page错误。后帧只读diagnostic：source `267 live /267 selected`，bounded `267 live /128 selected`，overflow0；3～4patch为inside fault8且real/effective0，未吞失败或误判physical black。最大age包含从未成功估计者，不能解释成all-active漏调度。
+
+**成本。** 算法修正不新增persistent allocation，patch仍304B、screen仍112B，effective count复用word39。source all-active相对诊断增加raw/cohort admitted容量，不能算免费：Cornell Runtime `95,041,664→95,590,016B`，Estimator约`938,332→1,730,908B`，owned账约`96,719,800→98,060,728B`，不含directory/borrowed/retiring/driver。K8192/B2048时source CPU encoded最坏17 closest windows/295 dispatch，真实ray为128+2U+2U（方向光另计），U267时1196；旧诊断32+16×128+2×128=2336，样本数、响应与pool不同，不据此宣称等质量2倍速度。0/50/100% L时all-active ray实际随L，但CPU仍按K编码空indirect windows；固定税真实保留，R7测完整组合，不造本帧readback控制。
+
+同工作量诊断时数学修正与方向采样改变输出，不能称bitwise重排。每encode source参数group最大18/4608B，原逐kernel约74/18944B；诊断约4/1024B对原18/4608B，uniform按256B对齐。Filter单segment由8组参数降1组，dispatch不变；0/50/100%有效work仍需一份参数，完全无重复消费者时不主张收益，存在2次以上同参数stage才节省额外创建/上传。新增QRNG整数乘与HDR统计ALU、seed分支为必要能力成本，未作正式GPU提速声明。
+
+**残余/失败与边界。** `.local/scgi-r5-*`保留输入、原失败和截图；映射range重复getMappedRange为测试错误已修，旧field/ABI/count表示断言按真实新合同迁移，不放宽数值容差。一次UI smoke未展开details导致selector不可见，展开重跑通过。R4遗留完整production宿主超时、旧anchor VSM fixture阻塞未被本单元追认为通过。原Cornell全active128帧图仍有分块/边界黑点，数值/能量修正不证明AAA画质；inside失败、窄cascade与单代表支持限制、screen旧重建须在R6/R7继续分层复核，不靠改曝光、加厚墙或缩场景掩盖。未运行Unity Compute同条件画质/成本，不宣称等价或超越。R5局部闭包关闭，提交后停在R6前。

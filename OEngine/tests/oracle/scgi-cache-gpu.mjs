@@ -33,9 +33,7 @@ const filterSettings = {
   planeDistanceScale: 0.02,
   shortHysteresis: 0.5,
   longHysteresis: 0.98,
-  postHysteresis: 0.9,
   driftScale: 0.25,
-  maximumCount: 4096,
   maximumAge: 120,
   invalidDecay: 0.8,
   revisionDecay: 0.5

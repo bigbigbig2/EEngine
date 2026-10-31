@@ -10,6 +10,7 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({ name: "scgi-r5", file: "OEngine/tests/oracle/scgi-r5-gpu.mjs", url: "/OEngine/tests/oracle/scgi-r5-gpu.mjs", entry: "runScgiR5GpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 180000, description: "R5 independent f64 temporal streams and integer Kronecker sampling on real production GPU owners." }),
   Object.freeze({ name: "ao-lighting-consumers", file: "OEngine/tests/oracle/ao-lighting-consumers-gpu.mjs", url: "/OEngine/tests/oracle/ao-lighting-consumers-gpu.mjs", entry: "runAoLightingConsumersGpu", description: "Pinned XeGTAO bent micro visibility/min composition and SCGI transport appearance boundary vs independent f64." }),
   Object.freeze({ name: "devtools-ui", file: "OEngine/tests/oracle/devtools-ui-gpu.mjs", url: "/OEngine/tests/oracle/devtools-ui-gpu.mjs", entry: "runDevToolsUiGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 120000, description: "Independent DOM/Canvas UI against real Renderer, bounded queries, typed control submit/abort, Capture, debug views and recovery." }),
   Object.freeze({

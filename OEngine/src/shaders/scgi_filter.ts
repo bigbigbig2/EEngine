@@ -1,3 +1,5 @@
+import { SCGI_SAMPLING_WGSL } from "../render/gi/ScgiSampling.js";
+import { SCGI_FILTERING_WGSL } from "../render/gi/ScgiFiltering.js";
 import { SCGI_SPATIAL_WGSL } from "../render/gi/ScgiSpatial.js";
 import { SCGI_ABI_WGSL, SCGI_IRRADIANCE_WGSL } from "../render/gi/ScgiAbi.js";
 import type { ScgiAllocationPlan } from "../render/gi/ScgiCapacity.js";
@@ -10,6 +12,8 @@ export function scgiFilterWgsl(plan: ScgiAllocationPlan): string {
   const s = (name: string) => plan.scratch.ranges[name]!.offset / 4;
   return /* wgsl */ `
 ${SCGI_SPATIAL_WGSL}
+${SCGI_SAMPLING_WGSL}
+${SCGI_FILTERING_WGSL}
 ${SCGI_ABI_WGSL}
 ${SCGI_IRRADIANCE_WGSL}
 struct Settings {
@@ -19,11 +23,11 @@ struct Settings {
   filter_epoch: u32,
   taps: u32,
   lookup_taps: u32,
-  maximum_count: u32,
+  reserved_count: u32,
   maximum_age: u32,
   short_hysteresis: f32,
   long_hysteresis: f32,
-  post_hysteresis: f32,
+  reserved_hysteresis: f32,
   drift_scale: f32,
   radius: f32,
   lookup_radius: f32,
@@ -73,7 +77,7 @@ fn current(at: u32) -> bool {
   return world[at + 64u] == world[4u] && world[at + 65u] == world[5u] && world[at + 66u] == world[6u] && world[at + 67u] == world[7u];
 }
 fn valid(at: u32) -> bool {
-  return world[at + 24u] > 0u || wf(at + 39u) > 0.0;
+  return world[at + 39u] > 0u && current(at) && world[CACHE + ((at - PATCH) / 76u) * 4u + 1u] == 0u;
 }
 fn coefficients(at: u32, offset: u32) -> array<f32, 12> {
   var value: array<f32, 12>;
@@ -105,32 +109,14 @@ fn interpolate(a: f32, b: f32, weight: f32) -> f32 {
   // Weighted terms avoid the b-a overflow of mix near the f32 limit.
   return a*(1.0-weight)+b*weight;
 }
-fn adaptive(short: f32, relative_variance: f32, long: f32, steady: f32) -> f32 {
-  // Relative floor has the same units as L0; black/zero variance is defined.
-  let magnitude = max(max(abs(short), abs(long)), 1.17549435e-38);
-  let drift = abs(short/magnitude-long/magnitude);
-  let deviation = sqrt(max(relative_variance, 0.0))*(abs(short)/magnitude);
-  let t = clamp(drift/max(deviation, 0.0001)*settings.drift_scale, 0.0, 1.0);
-  let response = t*t*(3.0-2.0*t);
-  return interpolate(steady, settings.short_hysteresis, response);
-}
-fn hash(value: u32) -> u32 {
-  var x = value;
-  x = (x^(x>>16u))*0x7feb352du;
-  x = (x^(x>>15u))*0x846ca68bu;
-  return x^(x>>16u);
-}
-fn random(seed: u32) -> f32 {
-  return f32(hash(seed)>>8u)/16777216.0;
-}
 fn tangent(n: vec3f) -> mat2x3f {
   let a = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(n.z)>0.9);
   let t = normalize(cross(a, n));
   return mat2x3f(t, cross(n, t));
 }
 fn stencil(tap: u32, count: u32) -> vec2f {
-  // Cover every quadrant even at low tap counts. A fixed low-discrepancy disk
-  // avoids permanently missing a neighbor with one unlucky random stencil.
+  // Screen reconstruction only; R6 owns its position/direction sampling.
+  // A1 uses the separate patch/frame Kronecker square.
   let radius = sqrt((f32(tap)+0.5)/f32(max(count, 1u)));
   let angle = f32(tap)*2.399963229728653;
   return vec2f(cos(angle), sin(angle))*radius;
@@ -200,7 +186,7 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0
           continue;
         }
         let at = PATCH+slot*76u;
-        if (world[at+23u] != world[MAP+cell*2u+1u] || !valid(at) || wf(at+35u) <= 0.0 || (rank0 && world[at+68u] != 0u) || !compatible(at, guide, normal, scale*max(1.0, settings.radius))) {
+        if (world[at+23u] != world[MAP+cell*2u+1u] || !valid(at) || (rank0 && world[at+68u] != 0u) || !compatible(at, guide, normal, scale*max(1.0, settings.radius))) {
           continue;
         }
         if (reference != 0xffffffffu && !related(reference, at)) {
@@ -243,7 +229,7 @@ fn coarse_weight(position: vec3f, slot: u32) -> f32 {
   }
   let at = PATCH+id.x*76u;
   scratch[VALID+id.x] = 0u;
-  if (!valid(at)) {
+  if (world[at+39u] == 0u) {
     return;
   }
   if (!legal(coefficients(at, 40u))) {
@@ -273,74 +259,55 @@ fn coarse_weight(position: vec3f, slot: u32) -> f32 {
   if (id.x >= min(scratch[COUNT], ${plan.profile.updates}u)) {
     return;
   }
-  let slot = scratch[UPDATE+id.x];
+  let slot = scratch[UPDATE + id.x];
   if (!live(slot)) {
     atomicOr(&control[1u], 2u);
     return;
   }
-  let at = PATCH+slot*76u;
-  let raw = RAW+id.x*16u;
-  if (scratch[raw+14u] != 1u || scratch[raw+15u] != 0u || world[15u] != 0u) {
-    put(at+35u, wf(at+35u)*settings.invalid_decay);
+  let at = PATCH + slot * 76u;
+  let raw = RAW + id.x * 16u;
+  if (scratch[raw + 14u] != 1u || scratch[raw + 15u] != 0u || world[15u] != 0u) {
+    put(at + 35u, wf(at + 35u) * settings.invalid_decay);
+    scratch[VALID + slot] = scratch[VALID + slot] | 4u;
     return;
   }
   var sample: array<f32, 12>;
-  for (var i = 0u; i<12u; i++) {
-    sample[i] = bitcast<f32>(scratch[raw+i]);
+  for (var i = 0u; i < 12u; i++) {
+    sample[i] = bitcast<f32>(scratch[raw + i]);
   }
   if (!legal(sample)) {
     atomicOr(&control[1u], 4u);
-    put(at+35u, 0.0);
+    put(at + 35u, 0.0);
     return;
   }
-  let previous_count = world[at+24u];
-  // Preserve count across global revisions; fast weighting reacts without
-  // turning a moving sun into a perpetual first sample. New/seed is count0.
-  let count = min(previous_count, settings.maximum_count-1u)+1u;
-  let reset = previous_count == 0u;
-  let stale = !current(at) || world[CACHE+slot*4u+1u] != 0u;
-  if (stale || reset) {
-    scratch[VALID+slot] = 2u;
+  let stale = !current(at) || world[CACHE + slot * 4u + 1u] != 0u;
+  var previous_count = world[at + 39u];
+  if (stale) {
+    previous_count = 0u;
+    scratch[VALID + slot] = 2u;
   }
-  for (var c = 0u; c<3u; c++) {
-    let old_mean = wf(at+32u+c);
-    let old_var = wf(at+36u+c);
-    let h = select(settings.short_hysteresis, 0.0, reset);
-    let mean = interpolate(sample[c], old_mean, h);
-    // Scale before squaring. Variance itself must fit f32; very high HDR is
-    // represented by relative variance times a per-channel mean scale below.
-    let magnitude = max(max(abs(sample[c]), abs(old_mean)), 1.17549435e-38);
-    let delta = sample[c]/magnitude-old_mean/magnitude;
-    let previous_scale = max(abs(old_mean), 1.17549435e-38);
-    let scaled_var = old_var*(previous_scale/magnitude)*(previous_scale/magnitude);
-    let variance = h*(scaled_var+(1.0-h)*delta*delta);
-    let mean_scale = max(abs(mean), magnitude*1e-10);
-    let relative_var = variance*(magnitude/mean_scale)*(magnitude/mean_scale);
-    var weight = min(settings.long_hysteresis, 1.0-1.0/f32(count));
-    weight = min(weight, adaptive(mean, relative_var, wf(at+40u+c), settings.long_hysteresis));
-    if (stale) {
-      weight = min(weight, settings.short_hysteresis);
+  let count = min(previous_count + 1u, SCGI_FILTER_COUNT);
+  for (var c = 0u; c < 3u; c++) {
+    let old_mean = select(wf(at + 32u + c), 0.0, stale);
+    let old_var = select(wf(at + 36u + c), 0.0, stale);
+    let moments = scgi_short_moments(sample[c], old_mean, old_var, previous_count, settings.short_hysteresis);
+    let weight = scgi_temporal_weight(count, moments.x, moments.y, wf(at + 40u + c),
+      settings.short_hysteresis, settings.long_hysteresis, settings.drift_scale);
+    for (var term = 0u; term < 4u; term++) {
+      let i = term * 3u + c;
+      put(at + 40u + i, interpolate(sample[i], wf(at + 40u + i), weight));
     }
-    if (reset) {
-      weight = 0.0;
-    }
-    for (var term = 0u; term<4u; term++) {
-      let i = term*3u+c;
-      put(at+40u+i, interpolate(sample[i], wf(at+40u+i), weight));
-    }
-    put(at+32u+c, mean);
-    put(at+36u+c, relative_var);
+    put(at + 32u + c, moments.x);
+    put(at + 36u + c, moments.y);
   }
-  let missing = f32(world[at+71u]);
-  let planned = max(1.0, f32(scratch[raw+12u]));
-  let support = 1.0-clamp(missing/planned, 0.0, 1.0);
-  put(at+35u, support*(1.0-1.0/f32(count+1u)));
-  put(at+39u, 0.0);
-  world[at+24u] = count;
-  world[at+29u] = settings.frame;
-  world[CACHE+slot*4u+1u] = 0u;
-  for (var i = 0u; i<4u; i++) {
-    world[at+64u+i] = world[4u+i];
+  // Statistical quality is observable, never a multiplier on known transport.
+  put(at + 35u, 1.0 - 1.0 / f32(count + 1u));
+  world[at + 39u] = count;
+  world[at + 24u] = min(world[at + 24u], 0xfffffffeu) + 1u;
+  world[at + 29u] = settings.frame;
+  world[CACHE + slot * 4u + 1u] = 0u;
+  for (var i = 0u; i < 4u; i++) {
+    world[at + 64u + i] = world[4u + i];
   }
 }
 @compute @workgroup_size(64) fn spatial(@builtin(global_invocation_id) id: vec3u) {
@@ -348,108 +315,92 @@ fn coarse_weight(position: vec3f, slot: u32) -> f32 {
   if (slot >= K) {
     return;
   }
-  for (var i = 0u; i<12u; i++) {
-    scratch[A1+slot*12u+i] = 0u;
+  for (var i = 0u; i < 12u; i++) {
+    scratch[A1 + slot * 12u + i] = 0u;
   }
   if (!live(slot)) {
     return;
   }
-  let at = PATCH+slot*76u;
-  if (!valid(at) || wf(at+35u) <= 0.0) {
+  let at = PATCH + slot * 76u;
+  if (!valid(at)) {
     return;
   }
   var result = coefficients(at, 40u);
   var weight = 1.0;
-  let normal = vec(at+4u);
+  let normal = vec(at + 4u);
   let basis = tangent(normal);
-  let cascade = min(world[at+21u], ${plan.profile.cascades - 1}u);
-  let scale = wf(27u+cascade*4u);
+  let cascade = min(world[at + 21u], ${plan.profile.cascades - 1}u);
+  let scale = wf(27u + cascade * 4u);
   if (settings.spatial != 0u) {
-    let center_blend = coarse_weight(vec(at), slot);
-    if (center_blend>0.0) {
-      let coarse = find_from(vec(at), vec(at), normal, at, false, cascade+1u, 0xffffffffu);
-      if (coarse != 0xffffffffu) {
-        for (var i = 0u; i<12u; i++) {
-          result[i] = interpolate(result[i], wf(PATCH+coarse*76u+40u+i), center_blend);
-        }
-      }
-    }
-    for (var tap = 0u; tap<settings.taps; tap++) {
-      let jitter = stencil(tap, settings.taps);
-      let position = vec(at)+(basis[0]*jitter.x+basis[1]*jitter.y)*scale*settings.radius;
+    let seed = scgi_patch_seed(slot, world[at + 23u]);
+    for (var tap = 0u; tap < settings.taps; tap++) {
+      let jitter = scgi_kronecker2(seed, settings.frame * settings.taps + tap, 0u, 4u) * 2.0 - 1.0;
+      let position = vec(at) + (basis[0] * jitter.x + basis[1] * jitter.y) * scale * settings.radius;
       let other = find(position, vec(at), normal, at, false);
-      if (other == 0xffffffffu || other == slot) {
+      if (other == 0xffffffffu) {
         continue;
       }
-      let blend = coarse_weight(position, other);
-      var coarse = 0xffffffffu;
-      if (blend>0.0) {
-        coarse = find_from(position, vec(at), normal, at, false, world[PATCH+other*76u+21u]+1u, 0xffffffffu);
+      let b = PATCH + other * 76u;
+      let tap_weight = max(0.0, 1.0 - length(jitter) * 0.70710678);
+      let total = weight + tap_weight;
+      for (var i = 0u; i < 12u; i++) {
+        result[i] = interpolate(result[i], wf(b + 40u + i), tap_weight / total);
       }
-      for (var level = 0u; level<2u; level++) {
-        let selected = select(other, coarse, level == 1u);
-        if (selected == 0xffffffffu) {
-          continue;
-        }
-        var cascade_weight = 1.0;
-        if (coarse != 0xffffffffu) {
-          cascade_weight = select(1.0-blend, blend, level == 1u);
-        }
-        let b = PATCH+selected*76u;
-        let tap_weight = max(0.0, 1.0-length(jitter)*0.70710678)*wf(b+35u)*cascade_weight;
-        let total = weight+tap_weight;
-        for (var i = 0u; i<12u; i++) {
-          result[i] = interpolate(result[i], wf(b+40u+i), tap_weight/total);
-        }
-        weight = total;
-      }
+      weight = total;
     }
   }
   if (!legal(result)) {
     atomicOr(&control[1u], 8u);
     return;
   }
-  for (var i = 0u; i<12u; i++) {
-    scratch[A1+slot*12u+i] = bitcast<u32>(result[i]);
+  for (var i = 0u; i < 12u; i++) {
+    scratch[A1 + slot * 12u + i] = bitcast < u32>(result[i]);
   }
-  scratch[VALID+slot] = scratch[VALID+slot]|1u;
+  scratch[VALID + slot] = scratch[VALID + slot] | 1u;
 }
 @compute @workgroup_size(64) fn post(@builtin(global_invocation_id) id: vec3u) {
   let slot = id.x;
   if (!live(slot)) {
     return;
   }
-  let at = PATCH+slot*76u;
-  if ((scratch[VALID+slot]&1u) == 0u) {
-    world[at+69u] = 0u;
+  let at = PATCH + slot * 76u;
+  if ((scratch[VALID + slot] & 1u) == 0u) {
+    world[at + 69u] = 0u;
     return;
   }
   var result: array<f32, 12>;
-  for (var i = 0u; i<12u; i++) {
-    result[i] = bitcast<f32>(scratch[A1+slot*12u+i]);
+  for (var i = 0u; i < 12u; i++) {
+    result[i] = bitcast<f32>(scratch[A1 + slot * 12u + i]);
   }
-  let reset = settings.reset_post != 0u || world[59u] != settings.filter_epoch || world[at+69u] != 2u || !current(at) || world[CACHE+slot*4u+1u] != 0u || world[at+24u] <= 1u || (scratch[VALID+slot]&2u) != 0u;
+  if (settings.reset_post == 0u && (scratch[VALID + slot] & 4u) != 0u && valid(at)) {
+    for (var c = 0u; c < 3u; c++) {
+      atomicMax(&control[0u], world[at + 52u + c]);
+    }
+    return;
+  }
+  let reset = settings.reset_post != 0u || world[59u] != settings.filter_epoch || world[at + 69u] == 0u || !current(at) || world[CACHE + slot * 4u + 1u] != 0u || world[at + 39u] <= 1u || (scratch[VALID + slot] & 2u) != 0u;
   if (settings.post != 0u && !reset) {
-    for (var c = 0u; c<3u; c++) {
-      let weight = adaptive(wf(at+32u+c), wf(at+36u+c), wf(at+52u+c), settings.post_hysteresis);
-      for (var term = 0u; term<4u; term++) {
-        let i = term*3u+c;
-        result[i] = interpolate(result[i], wf(at+52u+i), weight);
+    for (var c = 0u; c < 3u; c++) {
+      let weight = scgi_temporal_weight(world[at + 39u], wf(at + 32u + c), wf(at + 36u + c), wf(at + 52u + c),
+      settings.short_hysteresis, settings.long_hysteresis, settings.drift_scale);
+      for (var term = 0u; term < 4u; term++) {
+        let i = term * 3u + c;
+        result[i] = interpolate(result[i], wf(at + 52u + i), weight);
       }
     }
   }
   if (!legal(result)) {
     atomicOr(&control[1u], 16u);
-    world[at+69u] = 0u;
+    world[at + 69u] = 0u;
     return;
   }
-  for (var i = 0u; i<12u; i++) {
-    put(at+52u+i, result[i]);
+  for (var i = 0u; i < 12u; i++) {
+    put(at + 52u + i, result[i]);
   }
-  world[at+69u] = select(0u, 2u, settings.post != 0u);
-  if (wf(at+35u)>0.0) {
-    for (var c = 0u; c<3u; c++) {
-      atomicMax(&control[0u], bitcast<u32>(result[c]));
+  world[at + 69u] = select(0u, 2u, settings.post != 0u);
+  if (valid(at)) {
+    for (var c = 0u; c < 3u; c++) {
+      atomicMax(&control[0u], bitcast < u32>(result[c]));
     }
   }
 }

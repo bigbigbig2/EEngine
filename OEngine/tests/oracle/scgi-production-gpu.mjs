@@ -55,6 +55,7 @@ export async function runScgiProductionGpuOracle(options = {}) {
     enableVsm: true,
     autoExposure: false,
     surfaceCacheGi: {
+      updateMode: "bounded",
       enabled: true,
       gather: options.gather === true,
       // The enclosure is 12 units wide. This matrix needs actual screen hits

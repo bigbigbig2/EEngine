@@ -278,9 +278,7 @@ export async function runScgiEstimatorGpuOracle(device) {
           planeDistanceScale: 0.1,
           shortHysteresis: 0.5,
           longHysteresis: 0.98,
-          postHysteresis: 0.8,
           driftScale: 0.25,
-          maximumCount: 32,
           maximumAge: 8,
           invalidDecay: 0.5,
           revisionDecay: 0.25
@@ -737,11 +735,36 @@ export async function runScgiEstimatorGpuOracle(device) {
     const evaluate = (f) => [0, 1, 2].map((c) => f[c] * 0.28209479177387814 + f[9 + c] * 0.4886025119029199);
     await replaceScene([0, 0, 0], [1, 2, 4], { shadow: false, second: true });
     estimator = await createEstimator({}, { hemisphereSamples: 256, connectionSamples: 1, lightSamples: 1 });
-    const emission = await run(estimator);
+    const emission = await run(estimator, { before: resetSerial });
     assert.equal(emission.u[2], 1);
     assert.ok(evaluate(emission.f)[0] > 0.2, "emission survives zero diffuse albedo and CastsShadow=false");
     const emissionValue = evaluate(emission.f);
     assert.ok(Math.abs(emissionValue[1] / emissionValue[0] - 2) < 1e-5);
+    const continuedEmission = await ScgiEstimator.create(device, plan, estimator.profile, {
+      ...estimator.input,
+      multiBounce: true
+    });
+    const emissionMissing = await run(continuedEmission, { before: resetSerial, filtered: true });
+    assert.ok(
+      emissionMissing.estimate[16] > 0 && emissionMissing.estimate[17] === 0,
+      "missing continuation is actually exercised"
+    );
+    assert.deepEqual(
+      [...emissionMissing.f],
+      [...emission.f],
+      "missing continuation leaves known Le raw energy unchanged"
+    );
+    const emissionWorld = new Float32Array(emissionMissing.bytes, 64, plan.world.bytes / 4);
+    for (let i = 0; i < 12; i++)
+      assert.ok(
+        Math.abs(emissionWorld[plan.world.ranges.patches.offset / 4 + 40 + i] - emissionMissing.f[i]) < 1e-5,
+        "known Le survives real filter unchanged"
+      );
+    continuedEmission.destroy();
+    // The additional multi-bounce case populated rank1 in this isolated cache.
+    // Following single-patch transport fixtures require their own scene epoch.
+    sceneEpoch++;
+
     retained.push(estimator);
     estimator = null;
     await replaceScene([1, 1, 1], [0, 0, 0], { second: true });
@@ -1104,7 +1127,7 @@ export async function runScgiEstimatorGpuOracle(device) {
   for(var slot=0u;slot<${profile.patches}u;slot++) {
     let at=${patchBase}u+slot*76u;
     if(world[${plan.world.ranges.cacheState.offset / 4}u+slot*4u+3u]==0u || world[at+68u]!=1u) {continue;}
-    world[at+24u]=1u;
+    world[at+24u]=1u; world[at+39u]=1u;
     world[at+40u]=bitcast<u32>(3.544907701811032);
     world[at+41u]=bitcast<u32>(7.089815403622064);
     world[at+42u]=bitcast<u32>(10.634723105433096);
@@ -1236,7 +1259,7 @@ export async function runScgiEstimatorGpuOracle(device) {
   for(var slot=0u;slot<${profile.patches}u;slot++) {
     let at=${patchBase}u+slot*76u;
     if(world[${plan.world.ranges.cacheState.offset / 4}u+slot*4u+3u]==0u || world[at+68u]!=1u) {continue;}
-    world[at+24u]=1u;
+    world[at+24u]=1u; world[at+39u]=1u;
     for(var i=0u;i<12u;i++) {world[at+40u+i]=0u;}
     world[at+40u]=bitcast<u32>(${irradiance[0] * Math.sqrt(4 * Math.PI)});
     world[at+41u]=bitcast<u32>(${irradiance[1] * Math.sqrt(4 * Math.PI)});

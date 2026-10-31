@@ -342,6 +342,7 @@ export async function createScgiLab(context, width = 160, height = 120, quality 
     autoExposure: false,
     fixedExposure: 4,
     surfaceCacheGi: {
+      updateMode: "bounded",
       enabled: true,
       gather: true,
       resolution: quality ? 8 : 4,

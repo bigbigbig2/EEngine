@@ -55,6 +55,7 @@ var<private> scgi_material_revision: u32;
 var<private> scgi_receiver_slot: u32;
 var<private> scgi_reactivity: f32;
 var<private> scgi_world_irradiance: vec3f;
+var<private> scgi_world_confidence: f32;
 var<private> scgi_residual_irradiance: vec3f;
 var<private> scgi_residual_confidence: f32;
 fn scgi_oct_decode(packed: u32) -> vec3f {
@@ -67,6 +68,7 @@ fn scgi_oct_decode(packed: u32) -> vec3f {
 }
 fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
   scgi_world_irradiance = vec3f(0.0);
+  scgi_world_confidence = 0.0;
   scgi_residual_irradiance = vec3f(0.0);
   scgi_residual_confidence = 0.0;
   if (lighting_ranges.gi.w == 0u) {
@@ -182,10 +184,11 @@ fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
         normal.y * correction[6u + channel] + normal.z * correction[9u + channel])) / total;
   }
   scgi_world_irradiance = irradiance;
+  scgi_world_confidence = clamp(confidence / total, 0.0, 1.0);
   scgi_residual_confidence /= total;
   if (lighting_ranges.extent_debug.z == 3u || lighting_ranges.extent_debug.z == 7u) {
-    return vec4f(max(irradiance, vec3f(0.0)), clamp(confidence, 0.0, 1.0));
+    return vec4f(max(irradiance, vec3f(0.0)), 1.0);
   }
-  return vec4f(max(irradiance + scgi_residual_irradiance, vec3f(0.0)), clamp(confidence, 0.0, 1.0));
+  return vec4f(max(irradiance + scgi_residual_irradiance, vec3f(0.0)), 1.0);
 }
 `;

@@ -146,17 +146,26 @@
         <details id="cache-controls" class="control-section">
           <summary>缓存与滤波 <span>ADVANCED</span></summary>
           <label
+            >更新 profile<select id="update-profile">
+              <option value="all-active">源派生 / 全 active</option>
+              <option value="bounded">同工作量诊断 / U128</option>
+            </select></label
+          >
+          <label
             >Voxel / m<input id="voxel" type="number" min="0.125" max="4" step="0.125" value="1"
           /></label>
           <label
             >Updates / frame<input id="updates" type="number" min="1" max="8192" step="1" value="128"
           /></label>
           <label
-            >Hemisphere samples<input id="samples" type="number" min="1" max="64" step="1" value="16"
+            >Hemisphere samples<input id="samples" type="number" min="1" max="64" step="1" value="2"
           /></label>
           <label>Spatial A1<input id="spatial" type="checkbox" checked /></label>
           <label>Temporal A2<input id="post" type="checkbox" checked /></label>
-          <p class="note">24³ × 3 cascades / 8192 patches。样本与滤波改变后需要继续累积；不是最终颜色 AA。</p>
+          <p class="note">
+            24³ × 3 cascades / 8192 patches。全 active：hemi2 / pool128；诊断：U128 / hemi16 /
+            pool32。不同工作量不直接比较帧时。
+          </p>
         </details>
         <div class="action-section">
           <div class="buttons">

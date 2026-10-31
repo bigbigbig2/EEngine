@@ -152,7 +152,7 @@ test("SCGI exact nonzero/max ABI and literal offsets", () => {
   }
   assert.deepEqual(
     SCGI_ABI.patch.fields.map((f) => f.offset),
-    [0, 16, 32, 80, 96, 112, 128, 144, 160, 208, 256, 272, 288]
+    [0, 16, 32, 80, 96, 112, 128, 144, 156, 160, 208, 256, 272, 288]
   );
   assert.deepEqual(
     SCGI_ABI.halfField.fields.map((f) => f.offset),

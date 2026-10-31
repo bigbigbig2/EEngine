@@ -4,7 +4,12 @@ import "../webgpu-test-globals.mjs";
 import { planFinalPixelLightingDirectory } from "../../.test-dist/gpu/FinalPixelAbi.js";
 import { planNativeExecutionBins } from "../../.test-dist/render/surface/NativeExecutionBins.js";
 import { scgiFieldCopies } from "../../.test-dist/render/gi/ScgiLightingWindow.js";
-import { surfaceCacheGiSettings } from "../../.test-dist/render/gi/SurfaceCacheGiSettings.js";
+import {
+  surfaceCacheGiSettings,
+  surfaceCacheGiUpdateCapacity,
+  SURFACE_CACHE_GI_PRESETS,
+  surfaceCacheGiFilter
+} from "../../.test-dist/render/gi/SurfaceCacheGiSettings.js";
 const limits = {
   minStorageBufferOffsetAlignment: 256,
   maxBufferSize: 256 * 1024 ** 2,
@@ -83,4 +88,24 @@ test("GI settings reject invalid capacities without guessing physical VRAM", () 
   assert.equal(surfaceCacheGiSettings({ enabled: true }).enabled, true);
   assert.throws(() => surfaceCacheGiSettings({ updates: 20, patches: 10 }), /quality/);
   assert.throws(() => surfaceCacheGiSettings({ voxelSize: Infinity }), /quality/);
+});
+
+test("source-derived all-active admission and explicit diagnostic budget remain distinct", () => {
+  const source = surfaceCacheGiSettings({ enabled: true, patches: 1024 });
+  assert.equal(source.updateMode, "all-active");
+  assert.equal(surfaceCacheGiUpdateCapacity(source), 1024);
+  assert.equal(source.hemisphereSamples, 2);
+  assert.equal(source.lightSamples, 128);
+  assert.equal(source.spatialTaps, 4);
+  const diagnostic = surfaceCacheGiSettings(SURFACE_CACHE_GI_PRESETS.diagnostic);
+  assert.equal(surfaceCacheGiUpdateCapacity(diagnostic), 128);
+  assert.equal(diagnostic.hemisphereSamples, 16);
+  assert.equal(diagnostic.lightSamples, 32);
+  assert.equal(diagnostic.spatialTaps, 8);
+  assert.equal(diagnostic.lookupTaps, 8);
+  assert.throws(() => surfaceCacheGiSettings({ updateMode: "automatic" }), /quality/);
+  const filter = surfaceCacheGiFilter(source, 1, 1);
+  assert.equal(filter.shortHysteresis, 0.91);
+  assert.equal(filter.longHysteresis, 0.995);
+  assert.equal(filter.spatialRadius, 1);
 });

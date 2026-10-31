@@ -448,7 +448,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   }
   ${
     gi
-      ? `let indirect = scgi_compose_diffuse_irradiance(irradiance, diffuse_ao, gi, occlusion.material_visibility);
+      ? `let indirect = scgi_compose_diffuse_irradiance(irradiance, diffuse_ao, gi.xyz, occlusion.material_visibility, gi.w > 0.0);
   let diffuse = indirect * material.diffuse * RECIPROCAL_PI;`
       : "let diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
   }
@@ -966,7 +966,7 @@ ${vsmDebug}
       ? `if (lighting_ranges.extent_debug.z != 0u && lighting_ranges.extent_debug.z != 7u) {
     let debug_gi = scgi_native_irradiance(scgi_receiver_normal, pixel);
     output_radiance = select(oengine_linear_rec709_to_rec2020(debug_gi.xyz) * settings.camera_position_exposure.w,
-      vec3f(debug_gi.w), lighting_ranges.extent_debug.z == 2u);
+      vec3f(scgi_world_confidence), lighting_ranges.extent_debug.z == 2u);
     if (lighting_ranges.extent_debug.z == 4u) {
       // Signed diagnostic: red is positive energy, blue is negative correction.
       let signed_value = dot(scgi_residual_irradiance, vec3f(0.2126, 0.7152, 0.0722));

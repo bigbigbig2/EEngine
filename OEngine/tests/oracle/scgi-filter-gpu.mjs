@@ -21,9 +21,7 @@ export const filterSettings = {
   planeDistanceScale: 0.02,
   shortHysteresis: 0.5,
   longHysteresis: 0.98,
-  postHysteresis: 0.8,
   driftScale: 0.25,
-  maximumCount: 8,
   maximumAge: 8,
   invalidDecay: 0.5,
   revisionDecay: 0.25
@@ -289,6 +287,7 @@ export async function runScgiFilterGpuOracle(device) {
             slot,
             at,
             count: world[at + 24],
+            effective: world[at + 39],
             confidence: wf[at + 35],
             a0: Array.from(wf.slice(at + 40, at + 52)),
             a2: Array.from(wf.slice(at + 52, at + 64)),
@@ -320,7 +319,8 @@ export async function runScgiFilterGpuOracle(device) {
         for (let i = 0; i < 12; i++) assert.ok(Math.abs(first.patches[0].a0[i] - coeff(1)[i]) < 1e-6);
         let settled = first;
         for (let i = 0; i < 8; i++) settled = await run({ spatial, post });
-        assert.equal(settled.patches[0].count, 8);
+        assert.equal(settled.patches[0].count, 9);
+        assert.equal(settled.patches[0].effective, 9);
         assert.equal(settled.patches[0].post, post ? 2 : 0);
         const decoded = unpackScgiIrradiance(
           settled.field.slice(0, 8),
@@ -330,7 +330,7 @@ export async function runScgiFilterGpuOracle(device) {
         for (let i = (plan.halfPixels - 1) * 28; i < plan.halfPixels * 28; i++)
           assert.equal(settled.field[i], 0, "background full write");
         const failed = await run({ spatial, post, valid: false });
-        assert.equal(failed.patches[0].count, 8);
+        assert.equal(failed.patches[0].count, 9);
         assert.equal(failed.patches[0].a0[0], 1);
         assert.ok(failed.patches[0].confidence < settled.patches[0].confidence);
         const before = runtime.sampleSerial;
@@ -344,7 +344,8 @@ export async function runScgiFilterGpuOracle(device) {
           step.patches[0].a0[0] < 0.001 && step.patches[0].a2[0] < 0.01,
           "off step response settles without stale light"
         );
-        assert.equal(step.patches[0].count, 8, "epoch changes preserve real saturated count");
+        assert.equal(step.patches[0].count, 34, "real cohorts are separate from saturated effective count");
+        assert.equal(step.patches[0].effective, 24, "lighting revision restarts effective count");
         combinations.push({ spatial, post, count: step.patches[0].count, end: step.patches[0].a2[0] });
       }
     scene++;
@@ -355,8 +356,8 @@ export async function runScgiFilterGpuOracle(device) {
     assert.ok(Math.abs(hdrDecode[0] / 1e30 - 1) < 0.002, "HDR scale independent of exposure");
     scene++;
     const noSupport = await run({ missing: 8 });
-    assert.equal(noSupport.patches[0].confidence, 0);
-    assert.equal(noSupport.field[11] & 1, 0);
+    assert.equal(noSupport.patches[0].confidence, 0.5);
+    assert.equal(noSupport.field[11] & 1, 1, "missing continuation cannot suppress a legal raw cohort");
     scene++;
     const thin = await run({
       positions: [
@@ -414,8 +415,8 @@ export async function runScgiFilterGpuOracle(device) {
     const mean = stats1.wf[stats1.patches[0].at + 32],
       relativeVariance = stats1.wf[stats1.patches[0].at + 36];
     assert.ok(
-      Math.abs(mean - 2) < 1e-6 && Math.abs(relativeVariance - 0.25) < 1e-6,
-      "independent weighted moment: mean2 variance1"
+      Math.abs(mean - 3) < 1e-6 && relativeVariance === 0,
+      "oldCount1 startup: new short mean replaces first sample, variance stays zero"
     );
     const localDirty = await run({
       value: coeff(3),
@@ -464,22 +465,37 @@ export async function runScgiFilterGpuOracle(device) {
     assert.equal(enabled.patches[0].a0[0], enabled.patches[0].a2[0], "post reenable seeds current input");
     const radiusReset = await run({ post: true, spatial: true, radius: 2, value: coeff(8) });
     assert.equal(radiusReset.patches[0].a0[0], radiusReset.patches[0].a2[0]);
-    // A valid seed is permitted at count0 but contributes no MC sample. The
-    // next real cohort replaces it rather than averaging seed as observation.
+    // A seed has effective16 for filtering but no fabricated real cohort.
     scene++;
     const seed = await run({
       valid: false,
       before: (tx) => {
         const values = new Float32Array(76);
         values[35] = 0.25;
-        values[39] = 1;
+        new Uint32Array(values.buffer)[39] = 16;
+        new Uint32Array(values.buffer).set([1, 1, 1, 0], 64);
+        tx.command.uploadRegions([
+          {
+            destination: tx.publication.world.buffer,
+            destinationOffset: 88,
+            bytes: new Uint8Array(new Uint32Array([1]).buffer)
+          }
+        ]);
+        tx.command.uploadRegions([
+          {
+            destination: tx.publication.world.buffer,
+            destinationOffset: plan.world.ranges.cacheState.offset + 4,
+            bytes: new Uint8Array(new Uint32Array([0]).buffer)
+          }
+        ]);
         values.set(coeff(10), 40);
         values.set(coeff(10), 52);
         for (const [offset, count] of [
           [35, 1],
           [39, 1],
           [40, 12],
-          [52, 12]
+          [52, 12],
+          [64, 4]
         ])
           tx.command.uploadRegions([
             {
@@ -494,7 +510,8 @@ export async function runScgiFilterGpuOracle(device) {
     assert.equal(seed.patches[0].a0[0], 10);
     const real = await run({ value: coeff(1) });
     assert.equal(real.patches[0].count, 1);
-    assert.equal(real.patches[0].a0[0], 1);
+    assert.equal(real.patches[0].effective, 17);
+    assert.ok(Math.abs(real.patches[0].a0[0] - (10 * 16 + 1) / 17) < 2e-6);
     scene++;
     const nearbyOnly = await run({
       positions: [[0.95, 0.4, 0]],

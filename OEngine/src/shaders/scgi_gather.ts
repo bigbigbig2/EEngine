@@ -292,7 +292,7 @@ fn spawn(@builtin(global_invocation_id) id: vec3u) {
     let anchor = anchors[index - settings.segment.x];
     let f = (index - settings.segment.x) * 28u;
     let flags = field[f + 11u];
-    if (anchor.positionValid.w == 0.0 || (flags & 3u) != 3u || ((flags >> 10u) & 65535u) == 0u) { continue; }
+    if (anchor.positionValid.w == 0.0 || !scgi_has_transport_visibility(flags)) { continue; }
     let c = world_coefficients(index - settings.segment.x);
     for (var term = 0u; term < 4u; term++) { putv(at + term * 3u, c[term]); }
     putv(at + 12u, anchor.positionValid.xyz);

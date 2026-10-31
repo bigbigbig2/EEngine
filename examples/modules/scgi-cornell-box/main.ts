@@ -59,12 +59,13 @@ const defaults = surfaceCacheGiSettings({
   cascades: 3,
   voxelSize: 1,
   patches: 8192,
+  updateMode: "all-active",
   updates: 128,
   requests: 8192,
   bounceRequests: 512,
-  hemisphereSamples: 16,
+  hemisphereSamples: 2,
   connectionSamples: 2,
-  lightSamples: 32,
+  lightSamples: 128,
   batchRays: 2048,
   maximumLights: 32,
   primitiveCapacity: 4096,
@@ -181,7 +182,11 @@ function applySettings(): boolean {
       multiBounce: input("multi").checked,
       gather,
       voxelSize: Number(input("voxel").value),
+      updateMode: element<HTMLSelectElement>("update-profile").value as SurfaceCacheGiSettings["updateMode"],
       updates: Number(input("updates").value),
+      lightSamples: element<HTMLSelectElement>("update-profile").value === "all-active" ? 128 : 32,
+      spatialTaps: element<HTMLSelectElement>("update-profile").value === "all-active" ? 4 : 8,
+      lookupTaps: element<HTMLSelectElement>("update-profile").value === "all-active" ? 6 : 8,
       hemisphereSamples: Number(input("samples").value),
       spatial: input("spatial").checked,
       post: input("post").checked,
@@ -249,6 +254,7 @@ function refreshControls(): void {
   input("temporal").checked = temporal;
   input("temporal").disabled = !COLOR_VIEWS.has(appliedView);
   for (const id of ["multi", "voxel", "updates", "samples", "spatial", "post"]) input(id).disabled = !gi;
+  input("updates").disabled = !gi || element<HTMLSelectElement>("update-profile").value === "all-active";
   input("exposure").disabled = ["ao", "depth", "velocity"].includes(appliedView);
   element("temporal-note").textContent = COLOR_VIEWS.has(appliedView)
     ? temporal
@@ -574,8 +580,10 @@ on("defaults", async () => {
     post: true
   }))
     input(id).checked = value;
-  for (const [id, value] of Object.entries({ exposure: 1, point: 100, voxel: 1, updates: 128, samples: 16 }))
+  for (const [id, value] of Object.entries({ exposure: 1, point: 100, voxel: 1, updates: 128, samples: 2 }))
     input(id).value = String(value);
+  element<HTMLSelectElement>("update-profile").value = "all-active";
+  input("updates").disabled = true;
   element<HTMLSelectElement>("view").value = "combined";
   temporalRequested = true;
   await applyAndDraw();
@@ -652,7 +660,18 @@ element("toggle-pipeline").addEventListener(
 for (const field of element("settings").querySelectorAll<HTMLInputElement | HTMLSelectElement>(
   "input,select"
 )) {
-  field.addEventListener("change", () => settingsChanged(field.id), { signal: events.signal });
+  field.addEventListener(
+    "change",
+    () => {
+      if (field.id === "update-profile") {
+        const all = field.value === "all-active";
+        input("samples").value = String(all ? 2 : 16);
+        input("updates").disabled = all;
+      }
+      settingsChanged(field.id);
+    },
+    { signal: events.signal }
+  );
   if (field instanceof HTMLInputElement && field.type === "number") {
     field.addEventListener(
       "input",
@@ -719,5 +738,6 @@ Object.assign(window, {
     dispose: release
   }
 });
+input("updates").disabled = true;
 startup = start();
 void startup.catch(fail);
