@@ -668,16 +668,54 @@ export async function runScgiFilterGpuOracle(device) {
       3,
       "lookup rejects wrong-instance center and finds compatible neighboring-cell support"
     );
+    for (const mode of ["valid", "thin", "instance", "normal"]) {
+      scene++;
+      const recovery = await run({
+        positions: [[1.01, 0.2, 0.1]],
+        lookupTaps: 0,
+        before: (tx) => {
+          const regions = [
+            {
+              destination: tx.publication.anchors[0].buffer,
+              destinationOffset: 0,
+              bytes: new Uint8Array(new Float32Array([0.99, 0.2, mode === "thin" ? 0.2 : 0.1, 1]).buffer)
+            }
+          ];
+          if (mode === "instance")
+            regions.push({
+              destination: tx.publication.receiverSnapshot.buffer,
+              destinationOffset: 0,
+              bytes: new Uint8Array(new Uint32Array([12345]).buffer)
+            });
+          if (mode === "normal")
+            regions.push({
+              destination: tx.publication.anchors[0].buffer,
+              destinationOffset: 16,
+              bytes: new Uint8Array(new Float32Array([1, 0, 0]).buffer)
+            });
+          tx.command.uploadRegions(regions);
+        }
+      });
+      assert.equal(
+        recovery.field[11] & 3,
+        mode === "valid" ? 3 : 0,
+        `bounded adjacent-cell recovery ${mode}, unchanged surface acceptance`
+      );
+    }
     for (const lane of [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11]) {
       scene++;
       const mismatch = await run({
         positions: [[0.2, 0.2, 0.1]],
         lookupTaps: 8,
-        before: tx => tx.command.uploadRegions([{
-          destination: lane === 6 ? tx.publication.anchors[0].buffer : tx.publication.receiverSnapshot.buffer,
-          destinationOffset: lane === 6 ? 52 : lane * 4,
-          bytes: new Uint8Array(new Uint32Array([0xffffffff]).buffer)
-        }])
+        before: (tx) =>
+          tx.command.uploadRegions([
+            {
+              destination:
+                lane === 6 ? tx.publication.anchors[0].buffer : tx.publication.receiverSnapshot.buffer,
+              destinationOffset: lane === 6 ? 52 : lane * 4,
+              bytes: new Uint8Array(new Uint32Array([0xffffffff]).buffer)
+            }
+          ])
       });
       assert.equal(mismatch.field[11], 0, `preloaded support preserves exact dependency lane ${lane}`);
     }

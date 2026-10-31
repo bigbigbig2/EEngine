@@ -97,6 +97,7 @@ export class ScgiRenderer {
         fieldStride: 64,
         halfPixels: this.runtime.currentPlan?.halfPixels ?? 0,
         nativeTaps: 2,
+        nativeMissRecoveryCandidates: 9,
         nativeHalfRadius: 5,
         snapshotBytesPerInstance: 112
       },

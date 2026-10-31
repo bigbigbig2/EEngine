@@ -121,6 +121,7 @@ export class ScgiFilter {
       ...this.cost,
       maximumSpatialLookups: settings.spatial ? this.plan.profile.patches * settings.spatialTaps : 0,
       maximumFieldLookups: this.plan.halfPixels * (settings.lookupTaps + 1),
+      maximumMissRecoveryMapProbes: this.plan.halfPixels * this.plan.profile.cascades * 27 * 16,
       maximumMapProbes:
         (this.plan.profile.patches * (settings.spatial ? settings.spatialTaps : 0) +
           this.plan.halfPixels * (settings.lookupTaps + 1)) *

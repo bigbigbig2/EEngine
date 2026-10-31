@@ -209,6 +209,45 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, guide_normal: vec3f, 
   }
   return 0xffffffffu;
 }
+fn nearest_support(position: vec3f, normal: vec3f, identity: SupportIdentity) -> u32 {
+  var best = 0xffffffffu;
+  var best_distance = 3.402823466e38;
+  // Only a complete stochastic-lookup miss reaches this bounded recovery.
+  // Search addresses, never widen identity, normal, dual-plane or distance.
+  for (var c = 0u; c < ${plan.profile.cascades}u; c++) {
+    let scale = wf(27u + c * 4u);
+    if (!(scale > 0.0) || !scgi_inside_cascade(position, vec(8u), scale, ${plan.profile.resolution}u)) {
+      continue;
+    }
+    let origin = bitcast<vec3i>(vec3u(world[40u+c*4u], world[41u+c*4u], world[42u+c*4u]));
+    let center = vec3i(floor(position / scale));
+    for (var neighbor = 0u; neighbor < 27u; neighbor++) {
+      let coord = center + vec3i(i32(neighbor % 3u) - 1, i32((neighbor / 3u) % 3u) - 1, i32(neighbor / 9u) - 1);
+      let rel = coord - origin;
+      if (any(rel < vec3i(0)) || any(rel >= vec3i(${plan.profile.resolution}))) { continue; }
+      let r = ${plan.profile.resolution};
+      let xyz = ((coord % vec3i(r)) + vec3i(r)) % vec3i(r);
+      let cell = (c * ${plan.profile.resolution ** 3}u + u32((xyz.x * r + xyz.y) * r + xyz.z)) * 16u;
+      for (var direction = 0u; direction < 16u; direction++) {
+        let entry = MAP + (cell + direction) * 2u;
+        let slot = world[entry];
+        if (!live(slot) || (scratch[VALID + slot] & 1u) == 0u) { continue; }
+        let at = PATCH + slot * 76u;
+        if (world[at + 23u] != world[entry + 1u] || !valid(at) || world[at + 68u] != 0u ||
+            !supports(at, identity) || !compatible(at, position, normal, scale * max(1.0, settings.radius))) {
+          continue;
+        }
+        let delta = vec(at) - position;
+        let distance = dot(delta, delta);
+        if (distance < best_distance || (distance == best_distance && slot < best)) {
+          best = slot;
+          best_distance = distance;
+        }
+      }
+    }
+  }
+  return best;
+}
 @compute @workgroup_size(64) fn qualify(@builtin(global_invocation_id) id: vec3u) {
   if (!live(id.x)) {
     return;
@@ -355,6 +394,9 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, guide_normal: vec3f, 
     world[at + 69u] = 0u;
     return;
   }
+  if (valid(at) && world[at + 68u] == 0u) {
+    atomicAdd(&control[4u], 1u);
+  }
   var result: array<f32, 12>;
   for (var i = 0u; i < 12u; i++) {
     result[i] = bitcast<f32>(scratch[A1 + slot * 12u + i]);
@@ -413,7 +455,7 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, guide_normal: vec3f, 
   var output: ScgiHalfField;
   // Struct zero initialization defines every background/odd/invalid lane.
   field[index] = output;
-  if (world[15u] != 0u) {
+  if (world[15u] != 0u || atomicLoad(&control[4u]) == 0u) {
     return;
   }
   let anchor = anchors[index];
@@ -479,6 +521,20 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, guide_normal: vec3f, 
       }
       confidence = interpolate(confidence, wf(b+35u), weight/next);
       total = next;
+    }
+  }
+  if (total == 0.0) {
+    atomicAdd(&control[2u], 1u);
+    let selected = nearest_support(position, normal, identity);
+    if (selected != 0xffffffffu) {
+      let at = PATCH + selected * 76u;
+      for (var i = 0u; i < 12u; i++) {
+        result[i] = select(bitcast<f32>(scratch[A1 + selected * 12u + i]), wf(at + 52u + i), settings.post != 0u);
+      }
+      confidence = wf(at + 35u);
+      total = 1.0;
+      atomicMax(&control[16u + selected], settings.frame);
+      atomicAdd(&control[3u], 1u);
     }
   }
   if (total == 0.0 || !legal(result)) {

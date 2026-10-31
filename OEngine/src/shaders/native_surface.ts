@@ -967,6 +967,9 @@ ${vsmDebug}
     let debug_gi = scgi_native_irradiance(scgi_receiver_normal, pixel);
     output_radiance = select(oengine_linear_rec709_to_rec2020(debug_gi.xyz) * settings.camera_position_exposure.w,
       vec3f(scgi_world_confidence), lighting_ranges.extent_debug.z == 2u);
+    if (lighting_ranges.extent_debug.z == 8u) {
+      output_radiance = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), debug_gi.w > 0.0);
+    }
     if (lighting_ranges.extent_debug.z == 4u) {
       // Signed diagnostic: red is positive energy, blue is negative correction.
       let signed_value = dot(scgi_residual_irradiance, vec3f(0.2126, 0.7152, 0.0722));

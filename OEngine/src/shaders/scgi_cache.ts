@@ -167,18 +167,22 @@ fn refresh(id: u32, slot: u32, reset: bool) {
   else {
     atomicAdd(&scratch[CONTROL + ${SCGI_CACHE_COUNTER.refreshed}u], 1u);
   }
-  for (var lane = 0u; lane < 7u; lane++) {
-    atomicStore(&world[at + lane], req_word(id, lane));
-  }
-  for (var lane = 0u; lane < 12u; lane++) {
-    atomicStore(&world[at + 8u + lane], req_word(id, 8u + lane));
-  }
-  for (var lane = 0u; lane < 4u; lane++) {
-    atomicStore(&world[at + 72u + lane], req_word(id, 24u + lane));
+  if (reset) {
+    // Numeric history belongs to this exact spatial representative, not the
+    // latest compatible screen winner somewhere else in the same coarse cell.
+    for (var lane = 0u; lane < 7u; lane++) {
+      atomicStore(&world[at + lane], req_word(id, lane));
+    }
+    for (var lane = 0u; lane < 12u; lane++) {
+      atomicStore(&world[at + 8u + lane], req_word(id, 8u + lane));
+    }
+    for (var lane = 0u; lane < 4u; lane++) {
+      atomicStore(&world[at + 72u + lane], req_word(id, 24u + lane));
+    }
+    atomicStore(&world[at + 27u], req_word(id, 7u));
+    atomicStore(&world[at + 7u], req_word(id, 3u));
   }
   atomicStore(&world[at + 28u], setting(0u));
-  atomicStore(&world[at + 27u], req_word(id, 7u));
-  atomicStore(&world[at + 7u], req_word(id, 3u));
   atomicStore(&world[at + 68u], 0u);
   atomicStore(&world[cache_state(slot)], setting(0u));
 }
@@ -318,6 +322,19 @@ fn resolve_requests(@builtin(global_invocation_id) tid: vec3u) {
     return;
   }
   let support = compatible(id, at, c);
+  let size = scale(c);
+  let center = (floor(req_pos(id) / size) + vec3f(0.5)) * size;
+  let old_delta = position(at) - center;
+  let new_delta = req_pos(id) - center;
+  let movement = req_pos(id) - position(at);
+  let moved = dot(movement, movement) > size * size * 1e-10;
+  let improves = dot(new_delta, new_delta) + size * size / 64.0 < dot(old_delta, old_delta);
+  let failed = atomicLoad(&world[at + 39u]) == 0u && atomicLoad(&world[at + 70u]) != 0u &&
+    setting(0u) - min(setting(0u), atomicLoad(&world[at + 30u])) >= 8u;
+  let relocate = support && moved && (improves || failed);
+  if (relocate) {
+    atomicAdd(&scratch[CONTROL + ${SCGI_CACHE_COUNTER.relocatedRepresentatives}u], 1u);
+  }
   // A different material revision of this representative must replace it.
   // Unrelated spatial domains cannot borrow its numeric state; the rotating
   // visible winner can take ownership, while other receivers remain invalid.
@@ -327,7 +344,7 @@ fn resolve_requests(@builtin(global_invocation_id) tid: vec3u) {
   if (!support) {
     atomicAdd(&scratch[CONTROL + ${SCGI_CACHE_COUNTER.replaced}u], 1u);
   }
-  refresh(id, slot, !support);
+  refresh(id, slot, !support || relocate);
 }
 @compute @workgroup_size(${W})
 fn classify_slots(@builtin(global_invocation_id) id: vec3u) {

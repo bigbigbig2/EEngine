@@ -245,3 +245,18 @@ Unity Compute对照须固定revision/profile/设备/输入并列MaterialPool/opa
 仅修CAS/jitter不能闭合身份、代表、数值与重建；全照搬Unity受UCL/多writer/UAV时序/wave/opaque能力限制；立即换SDF/probe/ReSTIR没有当前整链更优证据；造全局cache/history框架或把宽记录挪位置不删除实际成本。这些均不作为本轮主线。
 
 文档初次交付停在R4前；后续按用户已授权的阶段范围实施。四单元完成后停止，不自动跨local shadows、SSSR、动画或最终全Renderer优化。质量/能力或来源算法发生额外变化先修订设计/执行，不在实现后改名解释。
+
+
+## 12. R8 用户授权的画质闭包：需求、空间历史与边界支持
+
+基于R7后[实际诊断§13](../reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md#13-r7后用户画质复查边角脏点与运动后铺光)，用户授权三项共同修复，不更换GI/场景/transport预算、不启动其他模块。本单元是Local质量设计，Unity固定UCL源码的shuffle、代表刷新、Lookup/Upsampling只作Reference；不能把以下行为改造称忠实原样port。
+
+需求采用每extent固定的互质仿射全域排列，再按提交serial旋转Q个唯一priority。CPU选择与halfWidth邻近的互质乘数，限制`(H-1)*multiplier<=UINT_MAX`，GPU乘模/减法完整u32；H1独立合法。替代连续条带、不加request数量/扫描/pass，任意odd/分片共享同一global index。abort同serial重试，全域双射与周期公平独立检查；不使用任意cap cycle-walking或复制UCL permutation。
+
+空间历史绑定代表：兼容需求只续liveness/rank，不随随机winner搬动数值位置。cell内更接近几何cell中心且score改进超过`scale²/64`时才更换代表；同位置浮点范围内不换。任何实际代表更换均推进transport、清A0/A2/effective/真实cohort并走稀疏seed；attempt serial同lifetime不退回。完全不相容的owner/plane仍立即替换/拒绝，真实geometry/material/affine变化仍由原validator退休；有效count0且故障持续的代表可在有界8帧后尝试不同合法候选，避免永久困在inside失败点。不是冻结所有代表，也不把新位置样本无条件累积到旧历史。单cell单代表不能表达的冲突保持observable，不删薄面身份安全。
+
+field保持原center0.01+独立position/cone所有tap与归一；只有原查询完全无支持时，额外在每cascade的receiver邻接3³cell、16orientation内查找最近合格rank0支持。仍同完整11lane依赖、当前numeric/provenance、原scale距离和双plane阈值，不扩大接受空间、不跨墙借光；不对整个K brute-force。Native原2disk/radius5保持，有合法disk结果时不改变其归一；完全失败才检查当前center，再以最多8个相邻half receiver找合法支持，所有样本走相同exact frame slot、Visibility、dual-plane与SH/shaded-normal/HDR资格。halo仍5，所有full/stripe/remap同时闭合，不新增像素产品或绑定。该有界恢复是Local，不是未验证blur/无条件fallback。
+
+Cost Card：不新增persistent buffer；需求每H增加整数乘/模，CPU每extent一次互质搜索；兼容cache少写代表，必要重定位ADD reset/seed/cohort重新收敛，阈值限制反复追逐中心。field正常路径不增lookup，仅invalid lane最坏ADD `cascades*27*16`个map读及候选拒绝；0/50/100%invalid分别0/0.5H/H fallback，最坏必须测量，不能称免费。Native仅零有效tap时ADD center和最多8邻点，既有halo/目录不增；完整最坏11候选比2有税，必须报告触发率/时间而非以删除黑洞当净提速。若fallback成本失控，须改实际搜索执行而非丢像素/放宽资格。diagnostic availability/support读取真实重建结果，不用confidence冒充有效域。
+
+验证按同预算720p/1080p原Cornell和固定新表面相机路径，逐帧coverage、同世界/屏幕静止统计、边角缺口与normal/thin/HDR；数学/布局/abort/capacity与全部目录route独立oracle，真实Gather共享继续保无反馈。全局光照仍需多跳/统计收敛，不承诺第一帧全局物理真值或无限精细接触。完成后如实保未能消除的噪声/支持限制，不改曝光/加灯/改模型。

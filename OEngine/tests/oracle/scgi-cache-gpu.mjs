@@ -109,7 +109,9 @@ export async function runScgiCacheGpuOracle(device) {
     const command = scgiCommand(graphics);
     const tx = owner.runtime.prepare(command, { scene: options.scene ?? 1, view: 1 });
     owner.runtime.encode(tx);
-    if (!options.anchor) { await scgiReceiverFixture(tx); }
+    if (!options.anchor) {
+      await scgiReceiverFixture(tx);
+    }
     const { world, privateScratch: scratch } = tx.publication;
     const upload = [];
     function put(buffer, offset, values, Type = Uint32Array) {
@@ -255,6 +257,8 @@ export async function runScgiCacheGpuOracle(device) {
         x: f[at],
         z: f[at + 2],
         count: u[at + 24],
+        effective: u[at + 39],
+        serial: [u[at + 25], u[at + 26]],
         access: u[at + 28]
       });
     }
@@ -303,8 +307,8 @@ export async function runScgiCacheGpuOracle(device) {
       "stable slot/world and compatible triangle history"
     );
     check(
-      state.live[0].x === 0.75 && state.live[0].primitive === 1 && state.live[0].count === 2,
-      "winner refreshes representative without losing compatible history"
+      state.live[0].x === 0.25 && state.live[0].primitive === 0 && state.live[0].count === 2,
+      "compatible demand keeps the exact numerical representative and history"
     );
     state = await step(owner, 3, [request(0.75, 2)], { anchor: { revision: 1 } });
     check(
@@ -327,6 +331,52 @@ export async function runScgiCacheGpuOracle(device) {
     );
     results.push(
       "stable world/slot, cross-triangle refresh, revision replacement, thin-plane rejection, actual filter and abort/retry"
+    );
+
+    owner = await create();
+    state = await step(owner, 1, [request(0.01)], { raw: true });
+    const original = state.live[0];
+    state = await step(owner, 2, [request(0.5, 1, 1)], { raw: true });
+    check(
+      state.live[0].x === 0.5 &&
+        state.live[0].primitive === 1 &&
+        state.live[0].version === original.version + 1 &&
+        state.live[0].generation === original.generation &&
+        state.live[0].count === 1 &&
+        state.live[0].effective === 1,
+      "meaningful center improvement refreshes geometry but restarts its numerical history"
+    );
+    const centeredVersion = state.live[0].version;
+    state = await step(owner, 3, [request(0.75, 1, 2)], { raw: true });
+    check(
+      state.live[0].x === 0.5 &&
+        state.live[0].primitive === 1 &&
+        state.live[0].count === 2 &&
+        state.live[0].version === centeredVersion,
+      "worse winner only touches the stable representative"
+    );
+    owner = await create();
+    state = await step(owner, 1, [request(0.5)]);
+    const failedAt = state.live[0].at;
+    // Explicit real failed-cohort input; no filter history is fabricated.
+    state = await step(owner, 2, [request(0.75)], {
+      write: ({ world, put }) => {
+        put(world.buffer, failedAt * 4 + 70 * 4, [8]);
+        put(world.buffer, failedAt * 4 + 25 * 4, [123, 7]);
+      }
+    });
+    check(state.live[0].x === 0.5, "failed representative cannot churn before retry age");
+    state = await step(owner, 9, [request(0.75)]);
+    check(
+      state.live[0].x === 0.75 &&
+        state.live[0].count === 0 &&
+        state.live[0].effective === 0 &&
+        state.live[0].serial[0] === 123 &&
+        state.live[0].serial[1] === 7,
+      "age-bounded failed representative may relocate without advancing or resetting attempt serial"
+    );
+    results.push(
+      "center-seeking spatial history reset, stable compatible touch and bounded failed-origin retry"
     );
 
     owner = await create();

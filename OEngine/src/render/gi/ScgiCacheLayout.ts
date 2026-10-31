@@ -26,7 +26,8 @@ export const SCGI_CACHE_COUNTER = Object.freeze({
   rank1Allocated: 32,
   oldestUpdateAge: 33,
   touchedClearCells: 34,
-  seedRepresentatives: 35
+  seedRepresentatives: 35,
+  relocatedRepresentatives: 36
 });
 
 export function scgiCacheScratchParts(

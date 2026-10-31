@@ -1,5 +1,6 @@
 import { PRIMARY_SURFACE_MOTION_WGSL } from "./primary_surface_motion.js";
 import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../render/gi/ScgiReceiverSnapshot.js";
+import { scgiDemandWgsl } from "../render/gi/ScgiDemand.js";
 import { SCGI_FILTERING_WGSL } from "../render/gi/ScgiFiltering.js";
 import { SCGI_ABI, SCGI_ABI_WGSL, SCGI_IRRADIANCE_WGSL } from "../render/gi/ScgiAbi.js";
 import type { ScgiAllocationPlan } from "../render/gi/ScgiCapacity.js";
@@ -55,6 +56,7 @@ ${productBindings}
 const geometry_needs: u32 = 1u << 7u;
 ${nativePublicationAccessors("native_publication")}
 ${scgiCacheRequestWgsl(plan, true)}
+${scgiDemandWgsl(plan.halfPixels, plan.halfWidth)}
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -165,10 +167,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     decoded.local_primitive, entry.value_revision);
   result.receiverReference = array<u32, 4>(work.instance_slot, asset, meshlet, decoded.local_primitive);
   anchors[halfIndex - settings.segment.x] = result;
-  // Deterministic global cyclic budget, independent of workgroup scheduling and
-  // physical segment order. Every anchor is still written, and deferred demand
-  // remains observable. No low-index segment can monopolize a full queue.
-  let demandPriority = (halfIndex + ${plan.halfPixels}u - settings.control.z) % ${plan.halfPixels}u;
+  // Spatially distributed, unique global priorities retain the exact Q budget
+  // and fair commit-only rotation across odd extents and physical segments.
+  let demandPriority = scgi_demand_priority(halfIndex, settings.control.z);
   if demandPriority >= ${plan.profile.requests}u {
     atomicAdd(&scratch[${plan.scratch.ranges.cacheControl!.offset / 4 + 7}u], 1u);
     return;

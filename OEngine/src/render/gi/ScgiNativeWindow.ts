@@ -95,7 +95,8 @@ export function encodeScgiNativeWindow(
       "residual",
       "gather-confidence",
       "gather-source",
-      "appearance-world-only"
+      "appearance-world-only",
+      "availability"
     ].indexOf(input.debug),
     0,
     Number(plan.remapped),

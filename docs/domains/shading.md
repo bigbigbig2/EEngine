@@ -24,6 +24,7 @@ verifies:
     - OEngine/src/shaders/scgi_anchor.ts
     - OEngine/src/shaders/scgi_query_scene.ts
     - OEngine/src/shaders/scgi_estimator.ts
+    - OEngine/src/shaders/scgi_filter.ts
     - OEngine/src/shaders/scgi_native.ts
     - OEngine/src/shaders/specular_ambient_occlusion.ts
     - OEngine/src/shaders/scgi_gather.ts
@@ -97,6 +98,8 @@ verifies:
 NativeVisibilityPass 和 VSM native alpha caster 消费同一 native material publication。Native 在一次 winner/geometry 恢复后直接写 Seed rgba32float（xy motion、zw previous/current view depth）、response rgba8unorm、完整 identity rgba32uint。NativeTemporalSeed 拥有 identity pair 与成功提交事务，cached graph late bind 当前角色；classification 不读 Visibility/Depth/Geometry/Instances，产生 upscale/debug mask。Native V2直接消费Seed/response/完整identity，按AMD参考仅为颜色历史选择前景receiver；不改变Seed本身的逐pixel事实。classifier仅为true upscale和Temporal debug产生mask；AA-off由完整Native writer证明identity提交，不执行无人消费的classifier。FSR只拥有true upscale；旧Facts/Aux及旧NativeTemporalPasses已删除。background、Sky/Aerial、Radiometry/Post/Present 保持各自 owner。
 
 旧 SurfaceWorkRuntime、GPU Tape/ExactDag interpreter、Closure Cache、coherence、field/signal heap、global Signal History 和 generic opaque Reconstruct 已从本工作树删除；不保留 adapter 或第二条生产路径。资产 cook、Graph 数学/CPU oracle、Geometry、providers、FrameGraph 与 Registry 生命周期继续由真实 owner 持有。历史 B2 数值失败没有被追认为修复；存活语义由 native update/publication/abort-retry/HDR 测试承担。
+
+2026-10-31 SCGI R8当前实现：`ScgiDemand`完整half域互质仿射priority＋commit旋转，在相同Q预算下空间打散新表面需求；代表仅在显著cell-center改进或有界failed-origin retry时换位，任何换位重启transport数值并保attempt序列，兼容需求只续liveness/rank。field完全无支持时邻接27cell×16bin保原资格找最近支持，Native原2disk全miss才center/八邻恢复，精确slot/Visibility/normal/双plane/HDR与原5half halo不变。`availability`调试显示实际重建绿/红而非confidence，filterControl2/3统计补洞触发/成功、4计可用rank0，cache counter36为relocation；不新增buffer/binding/pass或改变64B ABI。原场景720p/1080p固定路径逐帧画质检查及全部route/动态/abort/退休结果见[SCGI执行§13](../next-execution/eengine-scgi-reconstruction-execution-2026-10.md#13-scgi-r8-画质闭包实施结果2026-10-31)。原脏边/条带铺光已大幅改善，剩余MC噪声/粗场/复杂场景成本和点光阴影不冒称已解决；来源仍Local/Reference，不提升源性能声明。
 
 2026-10-31 SCGI R7当前实现：Gather transport依赖比较unjittered view/projection提交快照，abort/晚变更不推进，reproject仍用实际jitter矩阵；GPU valid probe prefix、真实batch ray count与indirect query保全部D，方向映射8B＋active IDs4B/probe。project每probe工作组、`nextPow2(min(D,64))`lane合作归约，固定N/PDF/Gram/signed SH/missing-zero不变；probe word35复用reserved lane存scale、word36为归一variance，支持signed HDR1e30时域。Native exact source共享与合格visibility/missing软件ray、world/residual隔离不变，frame参数/group和稳定texture views复用。screen lookup每receiver/A1预取完整11lane支持依赖，删动态数组反复恢复和等价重复校验，没有降低half域、tap或薄面安全；同真实场输入whole-field逐byte一致。完整场景、生命周期、局部成本及残余噪声/边缘暗点只读[SCGI重构执行§12](../next-execution/eengine-scgi-reconstruction-execution-2026-10.md#12-scgi-r7-实施结果2026-10-31)；局部重构不证明AAA最终质量、源Compute性能或4GB复杂场景资格，低D合作project也并非净提速。
 

@@ -523,3 +523,68 @@ Unity本身选择Hardware或Compute，不能笼统说“源快是因为有硬件
 5. 固定内部分辨率和能力范围的长窗口P50/P95、峰值内存、source reconstruct/Native consume总成本；原有异常慢帧保留。
 
 本轮source状态仍为 **Reference**，不提升Unity或整个Brixelizer adoption。具体源码事实/缺口已补既有 `docs/porting/next-renderer.md`；本文是诊断与方案裁决建议，不替代未来授权实施时对唯一设计/执行对的修订。
+
+
+## 13. R7后用户画质复查：边角脏点与运动后铺光
+
+### 13.1 本次范围与对前轮结论的纠正
+
+源码基线`2697e8b2`。用户提供原Cornell截图并指出边角脏、运动后从黑色逐步铺上GI。本节是R7之后的**实际画质诊断**，不是另一份设计/执行authority；R4～R7执行重构和局部数值/成本通过，不证明这两个问题已解决。尤其R7只有静动画面观察，没有同场产品冻结/拒绝原因分解/逐帧质量验收，不能把其“执行关闭”当用户效果满意。
+
+本轮没有修改生产TS/WGSL、示例默认参数或新增runtime开关；所有替换均为独立Chrome会话的diagnostic response interception，原材质/几何/灯/曝光不变。GPU作业串行；实际1280×720/internal1、原8实例/290tri、point100cd、exposure1、AO/Gather关闭。正式定位不用three.js的GI作基准，也没有借缺失point主表面阴影解释GI有效性黑洞。诊断对照提升sample/tap或改变需求排列均只用于因果分离，不是已采用的生产改动或提速声明。
+
+可复查数据在`.local/scgi-quality-*`（ignored）：`diagnosis`、`motion`、`disocclusion`、`controls`、`frozen`、`rejections-counted`、`reconstruction`、`distributed`、`stability`、`stability-fixed`、`support`各目录包含report与原图；相应根目录`.mjs`保实际注入脚本。所有最后一次运行无page/GPU错误并dispose；不是合格正式性能证据。首次frozen脚本在帧结束后访问已释放prepared state的`SurfaceV4.hdr`失败，原失败保`first-failure.json`；改在实际encode捕获同一HDR纹理后重跑，不改变生产生命周期。
+
+### 13.2 多产品/开关对照已证明的事实
+
+检查原half field有效域/SH、Native world-only/置信度、Native最终接受tap/拒绝原因、最终组合AA关闭/开启、长累积、高transport样本、A1/A2开关和运动序列。注意公开`world-only`仍经过Native重建，不能称它是未重建的raw；本轮额外直接读candidate field与anchors才区分这两层。
+
+| 对照 | 实际结果 | 能支持/不能支持的结论 |
+|---|---|---|
+| 关闭AA，直接看world-only与candidate field | 边缘黑点/部分大块起伏仍在；field也有真实invalid | AA不是唯一根因；不证明Temporal完全无额外影响 |
+| 默认hemi2/connect2累积1000帧 | 边角缺口/噪点仍存在；有效field约98.8%（含Unlit接收域） | 不能让用户单纯多等几帧；统计稳定不等于物理/空间正确 |
+| hemi32/connect8，128帧；另64帧A1/A2关闭/开启 | 大面随机方差减小，角落invalid/黑缝仍在 | transport采样是次要可调因素，不是缺覆盖/重建失败的修复 |
+| 同一冻结field，两tap与16tap诊断重建 | 有效lit像素696995中，零合法tap由4636降至909 | 部分脏点由重建支持不足；不是同质量提速，也没有证明16tap是最终最佳方案 |
+| 同一field，只在两tap都失败时试当前中心，保原身份/Visibility/dual-plane资格 | 4636缺口降到2535，恢复2101像素 | 中心本有合法值却被disk两tap漏掉；不能删安全检查或强行从邻墙借光 |
+
+冻结对照在AA关闭下复用同一份64B/H field。帧切换保持相同subpixel角（每次推进4个phase），field SH和guide字节不更新，避免“切视图后世界估计变了”污染比较；原world owner继续运行，但Native消费的诊断field固定，不反馈为生产结果。
+
+拒绝原因图中绿=至少一个合法tap，红=候选field无transport provenance，蓝=不同exact instance，黄=normal/plane拒绝；两tap全失败4636像素按优先级归因为红2535、蓝1816、黄200、其余85。白色Unlit灯罩6515像素不属于lit覆盖失败。这个分类是一像素可有多个拒绝原因后的优先归类，不代表独立事件计数。候选跨墙而被拒绝本身是正确行为，问题是合法候选搜索不完整。不能放宽normal/plane/identity掩盖。
+
+直接field读回某一固定暖态：176324有效anchor、174748有效field，1576invalid里包括385个Unlit灯罩域；lit invalid为1191。对invalid receiver穷举当前rank0、有效count、非dirty、同精确source slot、原normal/双plane/距离条件：1206处（含344Unlit）找不到任何合格patch，370处（含41Unlit）存在合格patch但当前有限位置/方向查询未选到。说明**世界支持本身缺失与有限lookup漏取同时存在**；只修Native两tap无法把所有洞补齐。穷举是离线诊断O(Hinvalid×L)，不进入生产，也没有把它当高性能方案。
+
+### 13.3 “脏”的结构来源，不是AO参数
+
+1. **稀疏世界场/支持域过粗。** voxel=1不等于画面使用1m patch。原相机[0,10,30]、R24/3cascade的球形范围使1m层几乎不覆盖场景，暖态237个rank0 patch中197在4m层、40在2m层；约83%rank0代表是4m级。同实例/双plane/距离安全测试下角落无合格代表或跨cell支持跳变，会产生洞和低频脏块。默认sample和时域只能降低已有值的方差，不能凭空补空间支持。
+2. **代表移动与数值历史不绑定空间。** `scgi_cache::refresh`在support compatible时仍覆盖当前position/normal/primitive，保同transport版本/effective count；`scgi_filter::integrate/post`随后把这个新位置样本累积到旧位置的A0/A2。当前粗4m格上，静止32帧记录到854次同lifetime/transport的代表移动，最大单步3.99m。源码参考也会刷新代表，所以不是“Unity没有这一行”的简单移植错误，而是该近似在本地粗格/安全域/预算和历史语义组合下的质量风险。
+3. **固定屏幕随机两tap把支持断裂显示为静态颗粒。** `scgi_native`相位只取pixel seed，无frame变化；两个半径约3.54/5 half-pixel，即约7/10 full-pixel。靠边界很容易两个都落到别的instance/plane或invalid field。拒绝后w=0，示例无环境fallback即黑；固定相位使问题不能靠长期抽不同tap消失，运动时又变成爬动的暗点。
+4. **实际inside失败不是所有角落的统一解释。** 本次暖态故障8的3～5个patch主要围绕顶灯圆柱/顶面相交区域，有些effective0、另一些保合法旧值。墙地角黑点同时存在于无该故障的支持域。必须分开处理合法unknown/背面拒绝、原几何相交及采样数，不能把所有黑点归于inside，也不能取消保守拒绝。
+
+固定代表诊断只用于静态因果实验：在support compatible时只更新liveness/rank，保代表位置；不改不相容owner替换、query或样本数。相同2204个持续有效屏幕probe，32帧亮度变异系数中位数由4.52%降到1.45%，P95由21.86%降到14.73%；代表跳动为0，仍有残余方差。它支持“移动代表混历史是重要来源”，**不证明固定代表在动态、曲面、屏幕消失/再发现或物理误差上正确**。不能直接采用这个实验省略R4要求的代表刷新。未来方案须定义稳定空间样本/代表更新与历史变换或局部reset的闭包，而非简单冻结全部代表或每帧全reset。
+
+### 13.4 “从黑色铺上GI”的已确认原因与边界
+
+`scgi_anchor`每帧只接受`demandPriority<Q`的连续线性half-index区间，`ScgiAnchors`以`sampleSerial*Q mod H`平移。Q8192而720p H230400，一次覆盖全half索引需约28.1提交；1080p H518400需63.3提交。用户截图1707×811对应H346724，约42.3提交。它是连续屏幕条带，不是空间均匀的8192个代表；blank/已有支持仍占轮转域。`updateMode=all-active`只更新已存在live patches，不意味着本帧对全部新可见表面产生需求。
+
+实际相同reset流程的观测F7/F10/F14/F22，原8192条带field覆盖13.1%/24.5%/45.7%/72.8%，暖态F134约99.3%。这些是绝对提交编号，脚本`cold1`标签不是GPU冷启动第1提交，不把异步准备/相机事件多出的提交隐藏。world-only图清楚出现从上向下推进的照亮域。大相机位移露出新表面后，floor有约3252/22635 half receiver暂未覆盖，随后补齐；不是全场平均98%就证明没有肉眼明显局部黑块。
+
+**同Q8192、不加任何transport样本**的空间打散诊断：固定720p用模域双射`(i*641) mod230400`（641与230400互质）只改变这8192个请求的位置分布/winner顺序。相同流程F7覆盖99.1%（旧13.1%）、F22约99.6%（旧72.8%）；同大位移最早观测点覆盖100%而旧98.2%，局部floor黑楔明显消退。这证明条带预算是主要的可修局部执行问题，而不是采样总预算必须几十倍增大。该常数只用于固定尺寸诊断，不是任意odd/分片/u32安全的生产permutation；需要独立全域bijection、容量、公平/abort/overlap和source winner质量验证后才可切换。
+
+另外只把Q加到完整H的控制也很快覆盖，却会增加scratch/claim请求工作、改变代表winner，且仍保一些固定invalid；不推荐把“requests调到全屏”当最终修复。其成功不能证明不受成本限制。
+
+**覆盖建立后仍有亮度逐步变化。** 新patch从少量cohort、seed和previous-only多跳继续收敛；同一大位移空间打散后field覆盖已100%，mean仍约0.742→0.810/64帧。这里视角/新表面和估计分布也变化，不能将全局均值增量当同一物理点误差。`A0→A1→A2`两次时域、成熟时longHysteresis0.995（单支半衰约138提交）与moving representative会增加响应延迟；这部分尚无逐世界点高采样动态真值，不冒称已全部定位/修好。
+
+普通相机运动测试queryRevision/scene/material/lighting epoch保持不变，没有看到全库因jitter重建的证据；R7伪Gather更新修复并非本次world铺光的主要原因。此轮AO/Gather均关闭。不是“每动一次相机就要正确重置整个GI”，全reset会更糟。
+
+### 13.5 哪些参数有影响，以及真正下一步
+
+参数确实会改变噪声/成本，但不能替代实现/表示修复：transport样本提高可降随机方差，不能补missing；提高Native tap能显著减少颗粒但增加随机加载/Visibility/plane成本，16tap仍有909无效lit像素；调低hysteresis提高响应同时抖动增加。直接把voxel从1改0.5而保R24/3cascade使最大球半径从46m缩到23m，原远景大部分离域，实际field覆盖降至8.4%。不能只说“调小voxel细化就好”，须同时保完整世界覆盖并重做capacity/成本。
+
+建议保当前query/Native/FrameGraph大方向，只重做相互关联的质量闭包：
+
+- 需求按完整屏幕空间打散/有效缺口优先，删连续条带铺光；严格保请求唯一写、全域公平、abort重试和容量。
+- 明确patch代表位置与A0/A2历史的空间合同，避免数米移动还当同一点累积；覆盖/边界资格可解释，保精确实例/材质/薄面安全，不通过邻墙借光填洞。
+- Native用中心有效性兜底或边界导向的有界重建，和field支持一起修；保shader normal/linear HDR/目录halo/全部route，统计invalid原因而非仅confidence。
+- 最后才按“相同新表面无长时间黑块、成熟静止不爬脏、动态响应/薄面无串光”的固定相机路径定量，再定sample/hysteresis/voxel profile。未补point主表面阴影仍单列，不能用AO或新辅助灯遮掩。
+
+本节只给证据和下一局部设计方向，未授权/实施新的GI算法或整引擎推倒重写。现有R7记录中的局部性能收益保持，但**用户提出的画质目标明确未关闭**。

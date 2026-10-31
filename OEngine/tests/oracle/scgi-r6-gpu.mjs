@@ -427,13 +427,25 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     norm = Math.hypot(...shaded);
   shaded.forEach((v, i) => (shaded[i] = v / norm));
   try {
-    for (const mode of ["nonconstant", "thin-plane", "normal", "instance", "HDR"]) {
+    for (const mode of [
+      "nonconstant",
+      "thin-plane",
+      "normal",
+      "instance",
+      "HDR",
+      "sparse",
+      "invalid",
+      "no-provenance"
+    ]) {
       const scale = mode === "HDR" ? 2 ** 90 : 1;
       for (let i = 0; i < records; i++) {
         fieldFloats[i * 16 + 8] = mode === "thin-plane" ? 1.01 : 1;
         field[i * 16 + 9] = mode === "normal" ? 32767 : 0;
         field[i * 16 + 12] = mode === "instance" ? 1 : 0;
         field[i * 16 + 11] = 3 | ((126 + (mode === "HDR" ? 90 : 0)) << 2) | (32768 << 10) | (1 << 26);
+        if (mode === "sparse" && i % 17 !== 0) field[i * 16 + 11] = 0;
+        if (mode === "invalid") field[i * 16 + 11] = 0;
+        if (mode === "no-provenance") field[i * 16 + 11] &= ~(1 << 26);
       }
       device.queue.writeBuffer(directory, 0, field);
       const encoder = device.createCommandEncoder(),
@@ -463,13 +475,44 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         const x = pixel % width,
           y = Math.floor(pixel / width),
           samples = [];
-        if (mode === "nonconstant" || mode === "HDR") {
+        if (mode === "nonconstant" || mode === "HDR" || mode === "sparse") {
+          const append = (sx, sy) => {
+            if (
+              sx >= 0 &&
+              sy >= 0 &&
+              sx < half &&
+              sy < half &&
+              (field[(sy * half + sx) * 16 + 11] & 3) === 3
+            ) {
+              samples.push(decoded[sy * half + sx]);
+            }
+          };
           for (let tap = 0; tap < 2; tap++) {
             const angle = phase(pixel) + tap * 2.399963229728653;
             const radius = Math.sqrt((tap + 1) / 2) * 5;
             const sx = Math.floor(x / 2) + Math.trunc(Math.sin(angle) * radius);
             const sy = Math.floor(y / 2) + Math.trunc(Math.cos(angle) * radius);
-            if (sx >= 0 && sy >= 0 && sx < half && sy < half) samples.push(decoded[sy * half + sx]);
+            append(sx, sy);
+          }
+          if (samples.length === 0) {
+            const bx = Math.floor(x / 2),
+              by = Math.floor(y / 2);
+            // Independent literal neighborhood. No widening of the three
+            // rejected geometry/identity modes is permitted for recovery.
+            for (const [dx, dy] of [
+              [0, 0],
+              [-1, -1],
+              [0, -1],
+              [1, -1],
+              [-1, 0],
+              [1, 0],
+              [-1, 1],
+              [0, 1],
+              [1, 1]
+            ]) {
+              append(bx + dx, by + dy);
+              if (samples.length) break;
+            }
           }
         }
         assert.equal(actual[pixel * 4 + 3], Number(samples.length > 0), `${mode} availability ${pixel}`);
@@ -498,7 +541,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       maximumError,
       nativeTaps: 2,
       radius: 5,
-      modes: ["nonconstant", "thin-plane", "normal", "instance", "HDR"]
+      modes: ["nonconstant", "thin-plane", "normal", "instance", "HDR", "sparse", "invalid", "no-provenance"]
     };
   } finally {
     await device.queue.onSubmittedWorkDone();

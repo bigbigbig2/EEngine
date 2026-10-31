@@ -5,7 +5,8 @@ export const GI_VIEWS = new Set([
   "appearance-world-only",
   "residual",
   "gather-confidence",
-  "gather-source"
+  "gather-source",
+  "availability"
 ]);
 export const GATHER_VIEWS = new Set(["residual", "gather-confidence", "gather-source"]);
 export const COLOR_VIEWS = new Set(["combined", "direct", "appearance-world-only"]);
@@ -51,6 +52,8 @@ export function viewDescription(view: string, gather: boolean): string {
       return "仅世界缓存的 SH 辐照度，不含 Gather。若 Gather 未开启，与总辐照度一致是正常的。";
     case "confidence":
       return "世界场置信度：亮=更高、暗=缺覆盖或低置信度。它不是 AO，也不证明光照物理准确。";
+    case "availability":
+      return "Native 实际重建覆盖：绿=获得合法 GI，红=无合法支持。与统计置信度分开；红色不是正常阴影。";
     case "appearance-world-only":
       return gather
         ? "完整材质着色，但不消费 Gather 残差；与最终组合对照近场修正。"

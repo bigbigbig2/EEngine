@@ -5,7 +5,7 @@ import { resolveViewSelection, viewDescription } from "../modules/scgi-cornell-b
 const initial = { view: "combined", gi: true, gather: false, ao: false };
 
 test("GI and Gather views automatically enable their real producers", () => {
-  for (const view of ["irradiance", "confidence", "world-only", "appearance-world-only"]) {
+  for (const view of ["irradiance", "confidence", "world-only", "appearance-world-only", "availability"]) {
     assert.equal(resolveViewSelection({ ...initial, view, gi: false }, "view").gi, true);
   }
   for (const view of ["residual", "gather-confidence", "gather-source"]) {
@@ -32,4 +32,5 @@ test("inspection copy distinguishes legitimate equal/zero products", () => {
   assert.match(viewDescription("appearance-world-only", false), /相同/u);
   assert.match(viewDescription("velocity", false), /静止/u);
   assert.match(viewDescription("depth", false), /偏黑/u);
+  assert.match(viewDescription("availability", false), /红色不是正常阴影/u);
 });

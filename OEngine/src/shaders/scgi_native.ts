@@ -84,10 +84,20 @@ fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
   var total = 0.0;
   var confidence = 0.0;
   var correction: array<f32, 12>;
-  for (var tap = 0u; tap < 2u; tap++) {
+  for (var tap = 0u; tap < 11u; tap++) {
+    // Preserve the disk estimator wherever it has support. Only a complete
+    // miss searches center then its immediate 8-neighborhood, with identical
+    // instance/Visibility/plane qualification and no cross-surface fallback.
+    if (tap >= 2u && total > 0.0) { break; }
     let angle = phase + f32(tap) * 2.399963229728653;
     let radius = sqrt(f32(tap + 1u) * 0.5) * 5.0;
-    let sample_pixel = base + vec2i(vec2f(sin(angle), cos(angle)) * radius);
+    var sample_pixel = base + vec2i(vec2f(sin(angle), cos(angle)) * radius);
+    if (tap == 2u) { sample_pixel = base; }
+    if (tap > 2u) {
+      let ring = tap - 3u;
+      let linear = ring + u32(ring >= 4u);
+      sample_pixel = base + vec2i(i32(linear % 3u) - 1, i32(linear / 3u) - 1);
+    }
     if (any(sample_pixel < vec2i(0)) || any(sample_pixel >= vec2i(lighting_ranges.gi.xy))) { continue; }
     let half_pixel = vec2u(sample_pixel);
     let origin = lighting_ranges.remap.yz;

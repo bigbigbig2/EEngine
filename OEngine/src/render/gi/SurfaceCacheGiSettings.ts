@@ -41,7 +41,8 @@ export interface SurfaceCacheGiSettings {
     | "residual"
     | "gather-confidence"
     | "gather-source"
-    | "appearance-world-only";
+    | "appearance-world-only"
+    | "availability";
 }
 
 export const SURFACE_CACHE_GI_DEFAULTS: SurfaceCacheGiSettings = Object.freeze({
@@ -158,7 +159,8 @@ export function surfaceCacheGiSettings(
       "residual",
       "gather-confidence",
       "gather-source",
-      "appearance-world-only"
+      "appearance-world-only",
+      "availability"
     ].includes(value.debug)
   ) {
     throw new RangeError("Invalid SCGI quality/representation settings");
