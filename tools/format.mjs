@@ -86,7 +86,7 @@ const SKIP_DIRECTORIES = new Set([
  * what an auditable source ledger wants. The exclusion is enforced by path
  * prefix so walking `tools` cannot reintroduce it.
  */
-const FORMAT_TARGETS = Object.freeze(["engine/src", "engine/tests", "tools", "checks", "project"]);
+const FORMAT_TARGETS = Object.freeze(["engine/src", "engine/tests", "tools"]);
 
 /** Path prefixes never formatted, even when a parent target is walked. */
 const EXCLUDE_PREFIXES = Object.freeze(["tools/atmosphere-port/", "tools/fsr3-port/"]);
@@ -94,7 +94,7 @@ const EXCLUDE_PREFIXES = Object.freeze(["tools/atmosphere-port/", "tools/fsr3-po
 const FORMATTABLE = new Set([".ts", ".mjs", ".js", ".json", ".yaml", ".yml", ".md"]);
 
 /** Generated or lock files the formatter must never rewrite. */
-const PROTECTED = Object.freeze(["package-lock.json", "docs/status.generated.md"]);
+const PROTECTED = Object.freeze(["package-lock.json", "engine/src/shaders/atmosphere/lut.ts"]);
 
 /** Extensions whose template literals are verified by `--verify-wgsl`. */
 const SCRIPT_EXTENSIONS = new Set([".ts", ".mjs", ".js"]);

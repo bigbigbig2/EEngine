@@ -6,8 +6,8 @@ See KTX-LICENSE and KTX-LICENSES for Apache-2.0 and third-party notices.
 The read-only library includes its upstream Basis and Zstd dependencies.
 KTX1, GL/Vulkan upload, tools and ETC software unpack are disabled.
 
-Local glue: OEngine/tools/texture-codec/{KtxRead.cpp,CMakeLists.txt}.
-Build: node OEngine/tools/build-image-ktx-import.mjs
+Local glue: engine/tools/texture-codec/{KtxRead.cpp,CMakeLists.txt}.
+Build: node engine/tools/build-image-ktx-import.mjs
 The original generated ktx_pc module/export names are retained byte-for-byte;
 they are an internal read-only import ABI, not the retired texture product.
 source.json distinguishes retained build inputs from future rebuilds.
