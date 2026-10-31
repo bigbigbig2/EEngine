@@ -1,7 +1,7 @@
 # Third-party notices for eengine-web-geometry-cooker
 
-The build verifies the user-provided Nyx snapshot selected by `NYX_SOURCE_DIR`
-(default `D:/Nyx-main`) and compiles its bundled meshoptimizer sources. EEngine's
+The build verifies the user-provided Nyx snapshot selected by `UPSTREAM_GEOMETRY_SOURCE_DIR`
+(explicit configuration required) and verifies its pinned source files. EEngine's
 local geometry implementation is a traceable port of the listed Nyx functions.
 
 ## Nyx / Microsoft MiniEngine

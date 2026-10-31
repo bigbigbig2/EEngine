@@ -1,4 +1,4 @@
-import { NyxWebRuntimeCooker } from "./NyxWebRuntimeCooker.js";
+import { WebGeometryRuntimeCooker } from "./WebGeometryRuntimeCooker.js";
 import { WebCookWorkerHost, type WebCookWorkerHostPort } from "./WebCookWorkerHost.js";
 import type { GlbRangeSourceOptions } from "../../loaders/gltf/streaming/GlbRangeSource.js";
 import type { GeometryCookRecipeV4 } from "../GeometryCookRecipe.js";
@@ -64,7 +64,7 @@ export async function installWebCookWorkerEntry(
       (await createPreferredWebGeometryPageSpillStoreV1({
         maxBytes: options.maxSessionSpillBytes ?? checkedFallbackSpillBudget(options.maxDecodedProductBytes),
       }));
-    const cooker = new NyxWebRuntimeCooker(module, {
+    const cooker = new WebGeometryRuntimeCooker(module, {
       recipe: options.recipe,
       maxCanonicalInputBytes: options.maxCanonicalInputBytes,
       maxSourceWindowBytes: options.maxSourceWindowBytes,

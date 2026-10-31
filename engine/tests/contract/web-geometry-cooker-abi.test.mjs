@@ -3,6 +3,23 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 
 const abi = await import("../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js");
+const recipeApi = await import("../../.test-dist/assets/GeometryCookRecipe.js");
+const runtime = await import("../../.test-dist/assets/web-cook/WebGeometryRuntimeCooker.js");
+
+test("geometry recipe and runtime producer have canonical EEngine identities", () => {
+  const recipe = recipeApi.createGeometryCookRecipeV4();
+  assert.equal(recipe.hierarchyAlgorithmVersion, "eengine-geometry-hierarchy-v4.1-conservative-spheres");
+  assert.equal(JSON.parse(recipeApi.geometryCookRecipeV4Key(recipe)).hierarchyAlgorithmVersion,
+    recipe.hierarchyAlgorithmVersion);
+  assert.equal(recipeApi.UPSTREAM_GEOMETRY_REFERENCE_COMMIT, "bc7e5b1e51f6b3b8af4771db81ffaa714fcbe64b");
+  assert.equal(runtime.WEB_GEOMETRY_RUNTIME_PRODUCER_ID, "eengine-web-geometry-runtime");
+  assert.equal(runtime.WEB_GEOMETRY_RUNTIME_PRODUCER_VERSION,
+    "eengine-web-geometry-cooker-abi7-soa4-product-query3-scope");
+  assert.equal(runtime.WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION,
+    "eengine-web-geometry-cooker-abi7-soa4-plan-query3-scope");
+  assert.throws(() => recipeApi.createGeometryCookRecipeV4({ hierarchyAlgorithmVersion: "unrecognized-hierarchy" }),
+    /invalid GeometryCookRecipeV4 identity/);
+});
 
 function cubeDomain() {
   const positions = [

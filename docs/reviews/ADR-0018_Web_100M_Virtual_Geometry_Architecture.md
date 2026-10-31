@@ -1769,7 +1769,7 @@ single-giant-primitive
 
 ---
 
-# 40. Nyx Differential 继续作为硬门禁
+# 40. Geometry Differential 继续作为硬门禁
 
 任何 Sharding / Spill 改造不能破坏：
 
@@ -2677,7 +2677,7 @@ WebGPU-specific Visibility Optimization
 目标形态：
 
 ```text
-Nyx Algorithm Core
+Geometry Algorithm Core (Nyx-derived)
         +
 Web-native Runtime Cook
         +

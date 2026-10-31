@@ -68,7 +68,7 @@ Motion独立CPU max误差1.1920928955078125e-7，当前/预计previous positive 
 - `material-closure-v2`：zero coat仍生成coat sample；本轮CanonicalMaterial/glTF loader及该test与HEAD未变。
 - `product-cutover-audit`：递归扫到原有ignored Dungeon `dist/assets`旧bundle的`uploadScene`；本轮未改这些bundle，未删测试以求绿。
 - `oegpack-v3` A1-A7：native cook bytes未达跨thread deterministic；A8：bootstrap计数0≠2；raw `.local/final-pixel-phase1-unrelated-failures.txt`（同次Nyx differential等11项通过）。
-- `nyx-function-map`：缺 `dag-process-meshlet / hierarchy_projected_error_pixels` GPU semantic evidence；raw `.local/final-pixel-phase1-nyx-provenance-second.txt`；未生成证据来掩盖缺项。
+- `geometry-function-map`：缺 `dag-process-meshlet / hierarchy_projected_error_pixels` GPU semantic evidence；raw `.local/final-pixel-phase1-nyx-provenance-second.txt`；未生成证据来掩盖缺项。
 - 全套在 `pc-texture-product.test.mjs` worker未退出，主动中止，`.local/final-pixel-phase1-all-node-tests-engine-cwd.txt`保留部分结果；无完整套pass/count声明。
 
 全套范围外失败不当Final Pixel收益/架构反例。它们仍未修复；任何相关功能的未来cutover必需门不得因此被追认通过。Phase1出口只采信完整受影响contracts与真实非生产GPU闭包；1080p动态画质、生产GPU cutover、Dungeon ABBA、P50/P95/P99、GTX1650Ti身份/4GB峰值和寄存器/访存验收均留对应后续Phase，未执行。

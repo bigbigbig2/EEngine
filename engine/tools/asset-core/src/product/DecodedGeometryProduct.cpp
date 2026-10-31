@@ -305,7 +305,7 @@ DecodedGeometryProductPlanV1 PackDecodedGeometryProductV1(
     }
 
     // Geometry Product V1 page records describe one contiguous GroupID range.
-    // Preserve Nyx group identity and tier locality while bounding best-fit search.
+    // Preserve group identity and tier locality while bounding best-fit search.
     std::vector<PendingPage> pendingPages;
     constexpr std::size_t kBestFitCandidateWindow = 16u;
     for (std::uint32_t groupId = 0u; groupId < serializedGroups.size(); ++groupId) {

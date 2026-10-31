@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "sourceRoot": "D:/Nyx-main",
+  "sourceRootEnvironment": "UPSTREAM_GEOMETRY_SOURCE_DIR",
   "upstream": "https://github.com/moonlovelj/Nyx/tree/bc7e5b1e51f6b3b8af4771db81ffaa714fcbe64b",
   "license": "MIT (Nyx/MiniEngine)",
   "sourceFiles": [
@@ -42,7 +42,7 @@
   ],
   "referenceHarness": {
     "status": "verified-source-harnesses",
-    "kind": "original-nyx-model-harness",
+    "kind": "original-geometry-model-harness",
     "reason": "MeshletBuilder.cpp, ModelConvert WalkGraph/ParallelCompileMeshes/BuildModel, and the original DAGCull/VBufferMesh Slang entry points are independently compiled or reflected from the pinned Nyx bytes. SaveModel keeps its original acceptance, zero-draw, page-boundary, and temporary-cleanup branches source-audited because the remaining DX12 file-mapping ABI is platform-specific; EEngine lifecycle negative corpus covers the corresponding fail-closed contract.",
     "requiredResolution": "2026-09-29: source harnesses remain verified; full production parity is not complete. Virtual Geometry disables previous-HZB early rejection until Nyx two-pass recovery is connected; Showcase screenshot verification is still pending.",
     "notExternalAlgorithmComplete": true
@@ -52,12 +52,12 @@
       "id": "meshlet-build-pipeline",
       "source": "MiniEngine/Model/MeshletBuilder.cpp",
       "sourceSymbols": ["Build", "BuildLOD0Meshlets", "BuildMeshletsFromIndices", "GeneratePositionRemap", "GroupMeshlets", "BuildVertexLocksByGroups", "SimplifyGroup", "SerializeGroup", "BuildStreamingData", "BuildHierarchy", "ValidateBuild"],
-      "implementation": ["engine/tools/asset-core/src/geometry/GeometryCooker.cpp", "engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp", "engine/src/assets/web-cook/NyxWebRuntimeCooker.ts"],
+      "implementation": ["engine/tools/asset-core/src/geometry/GeometryCooker.cpp", "engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp", "engine/src/assets/web-cook/WebGeometryRuntimeCooker.ts"],
       "consumer": ["engine/src/assets/geometry-product/GeometryProductV1.ts", "engine/src/gpu/VirtualGeometryResidency.ts", "engine/src/render/HierarchicalWorkGenerator.ts"],
       "retainedInvariants": ["meshlet vertex and triangle caps", "position remap and seam/attribute locks", "group simplification with fallback", "parent error propagation", "hierarchy and page construction", "validation rejects malformed output"],
       "webgpuAdaptation": "WASM/Native producers emit EEngine V3 decoded pages; GPU consumers use Product heap and page locations instead of Nyx DX12 addresses.",
       "fallback": "Unsupported glTF capability or invalid canonical input is rejected; no simplified triangle chunker is used.",
-      "oracle": ["engine/tests/oracle/nyx-differential-corpus.test.mjs", "engine/tests/oracle/nyx-function-map.test.mjs"],
+      "oracle": ["engine/tests/oracle/geometry-differential-corpus.test.mjs", "engine/tests/oracle/geometry-function-map.test.mjs"],
       "status": "verified"
     },
     {
@@ -105,7 +105,7 @@
       "retainedInvariants": ["root seeding and wavefront child traversal", "frustum/HZB tests", "SSE/error refinement", "bounded all-or-nothing queue reservation", "overflow counters"],
       "webgpuAdaptation": "Explicit workgroup atomics and indirect rounds replace Slang wave intrinsics and DispatchMesh.",
       "fallback": "Virtual Geometry previous-HZB rejection is disabled pending recovery. Queue overflow is counted; no spatial ancestor is fabricated.",
-      "oracle": ["engine/tests/oracle/nyx-function-map.test.mjs"],
+      "oracle": ["engine/tests/oracle/geometry-function-map.test.mjs"],
       "status": "verified"
     },
     {
@@ -117,7 +117,7 @@
       "retainedInvariants": ["meshlet leaf visibility", "resident page check", "refineGroupId handoff before work compaction", "meshlet identity preservation"],
       "webgpuAdaptation": "VisibleCluster/MeshletRasterWork records feed bounded standard indirect buckets rather than a mesh shader dispatch.",
       "fallback": "Missing refine target retains coarse meshlets. Product-local refine IDs are relocated using the Product group base; stale generations are rejected.",
-      "oracle": ["engine/tests/oracle/virtual-geometry-handoff-gpu.mjs", "engine/tests/contract/geometry-page-demand-abi.test.mjs", "engine/tests/oracle/nyx-function-map.test.mjs"],
+      "oracle": ["engine/tests/oracle/virtual-geometry-handoff-gpu.mjs", "engine/tests/contract/geometry-page-demand-abi.test.mjs", "engine/tests/oracle/geometry-function-map.test.mjs"],
       "status": "verified"
     },
     {
@@ -129,7 +129,7 @@
       "retainedInvariants": ["workgroup barriers", "queue header counters", "bounded dispatch extent", "GPU producer to indirect consumer"],
       "webgpuAdaptation": "WGSL @compute workgroup size 64 and explicit barriers replace HLSL group synchronization.",
       "fallback": "Feature-off removes HZB bindings and passes; overflow is recorded and never silently truncates.",
-      "oracle": ["engine/tests/oracle/nyx-function-map.test.mjs", "engine/tests/guard/geometry-work-truth.test.mjs"],
+      "oracle": ["engine/tests/oracle/geometry-function-map.test.mjs", "engine/tests/guard/geometry-work-truth.test.mjs"],
       "status": "verified"
     },
     {
@@ -154,7 +154,7 @@
       "retainedInvariants": ["page-local vertex decode", "world/view projection", "meshlet-local primitive identity", "material routing"],
       "webgpuAdaptation": "Product bank word loads and standard vertex pulling replace native mesh shader payload/address loads.",
       "fallback": "Invalid product/page/vertex format emits no primitive and increments validation diagnostics.",
-      "oracle": ["engine/tests/oracle/nyx-function-map.test.mjs"],
+      "oracle": ["engine/tests/oracle/geometry-function-map.test.mjs"],
       "status": "pending-native-adoption",
       "requiredValidation": "S2 native hot path replaces the retired raster; source/token checks are not current upstream adoption evidence."
     },
@@ -167,7 +167,7 @@
       "retainedInvariants": ["bounded vertex/primitive emission", "front-face and two-sided behavior", "VisibilityKey identity"],
       "webgpuAdaptation": "Fixed drawIndirect buckets replace mesh shader output counts; padding vertices are explicitly counted.",
       "fallback": "Invalid or padding triangles are rejected while preserving the work item identity.",
-      "oracle": ["engine/tests/contract/geometry-product-gpu-abi.test.mjs", "engine/tests/oracle/nyx-function-map.test.mjs"],
+      "oracle": ["engine/tests/contract/geometry-product-gpu-abi.test.mjs", "engine/tests/oracle/geometry-function-map.test.mjs"],
       "status": "pending-native-adoption",
       "requiredValidation": "S2 native hot path replaces the retired raster; source/token checks are not current upstream adoption evidence."
     },

@@ -35,7 +35,7 @@ void PrintUsage() {
         << "  --shard-bytes N             target compressed pack shard size\n"
         << "  --meshlet-vertices N        cook profile, maximum 128\n"
         << "  --meshlet-triangles N       cook profile, maximum 128\n"
-        << "  --group-meshlets N          target Nyx partition size\n"
+        << "  --group-meshlets N          target geometry partition size\n"
         << "  --simplify-ratio X          attribute-aware simplification target\n"
         << "  --bootstrap-budget N        maximum decoded bootstrap bytes\n";
 }

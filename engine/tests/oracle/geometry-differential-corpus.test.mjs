@@ -41,8 +41,8 @@ const WEB_COOKER_WASM = new URL(
 const { nativeCompilerSkipReason } = await import("../../tools/native-compiler.mjs");
 const REFERENCE_ORACLE_SKIP = nativeCompilerSkipReason();
 
-function runNyxReferenceHarness() {
-  const result = spawnSync(process.execPath, ["tools/build-nyx-reference-harness.mjs"], {
+function runGeometryMeshletReferenceHarness() {
+  const result = spawnSync(process.execPath, ["tools/build-geometry-meshlet-reference-harness.mjs"], {
     cwd: process.cwd(),
     encoding: "utf8",
     timeout: 120_000,
@@ -53,8 +53,8 @@ function runNyxReferenceHarness() {
   return JSON.parse(line);
 }
 
-function runNyxModelConvertReferenceHarness() {
-  const result = spawnSync(process.execPath, ["tools/build-nyx-model-convert-reference-harness.mjs"], {
+function runGeometryModelReferenceHarness() {
+  const result = spawnSync(process.execPath, ["tools/build-geometry-model-reference-harness.mjs"], {
     cwd: process.cwd(),
     encoding: "utf8",
     timeout: 120_000,
@@ -379,7 +379,7 @@ function summarize(sections, pages) {
   };
 }
 
-function assertNyxInvariants(summary) {
+function assertGeometryInvariants(summary) {
   assert.ok(summary.assets > 0 && summary.groups > 0 && summary.pages > 0, "Product must be non-empty");
   assert.ok(
     summary.bootstrap > 0 && summary.bootstrap <= summary.pages,
@@ -387,11 +387,11 @@ function assertNyxInvariants(summary) {
   );
   assert.ok(
     summary.maxMeshletVertices <= 128,
-    `Nyx meshlet vertex limit exceeded (${summary.maxMeshletVertices})`,
+    `Geometry meshlet vertex limit exceeded (${summary.maxMeshletVertices})`,
   );
   assert.ok(
     summary.maxMeshletTriangles <= 128,
-    `Nyx meshlet triangle limit exceeded (${summary.maxMeshletTriangles})`,
+    `Geometry meshlet triangle limit exceeded (${summary.maxMeshletTriangles})`,
   );
   assert.ok(summary.maxError >= 0 && Number.isFinite(summary.maxError), "parent error must be finite");
   for (let axis = 0; axis < 3; axis++)
@@ -469,7 +469,7 @@ function assertHierarchyAndBootstrap(sections) {
   );
 }
 
-test("Native Offline and Web Runtime cook the same GLB into an equivalent Nyx Product", async () => {
+test("Native Offline and Web Runtime cook the same GLB into an equivalent Geometry Product", async () => {
   const glb = buildGridGlb(33);
   const Module = (await import(WEB_COOKER_MODULE)).default;
   const wasm = await readFile(WEB_COOKER_WASM);
@@ -495,8 +495,8 @@ test("Native Offline and Web Runtime cook the same GLB into an equivalent Nyx Pr
     native.pages,
   );
 
-  assertNyxInvariants(webSummary);
-  assertNyxInvariants(nativeSummary);
+  assertGeometryInvariants(webSummary);
+  assertGeometryInvariants(nativeSummary);
   // Recipe identity must match: both producers ran the same frozen recipe.
   assert.deepEqual(
     [...web.sections.recipeHash],
@@ -522,7 +522,7 @@ test("Native Offline and Web Runtime cook the same GLB into an equivalent Nyx Pr
   assert.equal(webSummary.maxMeshletTriangles, nativeSummary.maxMeshletTriangles, "max meshlet triangles");
 });
 
-test("Product passes the Nyx invariant checklist and page independence", async () => {
+test("Product passes the geometry invariant checklist and page independence", async () => {
   const glb = buildGridGlb(33);
   const Module = (await import(WEB_COOKER_MODULE)).default;
   const wasm = await readFile(WEB_COOKER_WASM);
@@ -533,7 +533,7 @@ test("Product passes the Nyx invariant checklist and page independence", async (
     },
   });
   const web = await cookWithWebRuntime(glb, module);
-  assertNyxInvariants(summarize(web.sections, web.pages));
+  assertGeometryInvariants(summarize(web.sections, web.pages));
   assertHierarchyAndBootstrap(web.sections);
 
   // Page identity is rolled up from the page's Group payloads, so it can be
@@ -594,10 +594,10 @@ function rollupPageIdentity(groupIds, groupView, page) {
 // 该用例需要把原版 Nyx 源编译成独立参考二进制。没有可用 C++ 工具链时显式 skip：
 // 先决条件缺失不是验证失败，但必须报告缺什么，不能静默变成绿灯。
 test(
-  "Original Nyx MeshletBuilder is an independent semantic oracle",
+  "Pinned upstream MeshletBuilder is an independent semantic oracle",
   { skip: REFERENCE_ORACLE_SKIP },
   async () => {
-    const reference = runNyxReferenceHarness();
+    const reference = runGeometryMeshletReferenceHarness();
     assert.ok(
       reference.groups > 0 && reference.hierarchy > 0 && reference.meshlets > 0,
       "Nyx reference must produce geometry",
@@ -642,7 +642,7 @@ test(
     // EEngine's 1.3 attribute-update/float32 recipe has a different cut. Preserve
     // source coverage, errors/bounds/refinement instead of restoring old layout.
     for (const summary of [webSummary, nativeSummary]) {
-      assertNyxInvariants(summary);
+      assertGeometryInvariants(summary);
       assert.equal(summary.fineTriangles, web.triangleCount, "finest cut must cover every source triangle");
     }
     assertHierarchyAndBootstrap(web.sections);
@@ -673,7 +673,7 @@ test(
     // checks valid structure and unchanged explicit no-fallback behavior.
     assert.ok(webFallback.groups > 0 && webFallback.meshlets > 0);
     assert.ok(Number.isFinite(webFallback.maxError));
-    assertNyxInvariants(webNoFallback);
+    assertGeometryInvariants(webNoFallback);
     assert.equal(webNoFallback.fineTriangles, webNoFallbackProduct.triangleCount);
     assertHierarchyAndBootstrap(webNoFallbackProduct.sections);
     assertFinestGridCoverage(webFallbackProduct.sections, webFallbackProduct.pages, 33);
@@ -686,7 +686,7 @@ test(
       Number.isFinite(webSummary.maxError),
       "Web adapter must encode Nyx infinity sentinel as finite FLT_MAX-compatible metadata",
     );
-    const sceneReference = runNyxModelConvertReferenceHarness();
+    const sceneReference = runGeometryModelReferenceHarness();
     assert.equal(sceneReference.nextPos, 2, "Nyx WalkGraph must return preorder cursor");
     assert.equal(sceneReference.nodes, 2, "Nyx WalkGraph must visit root and child");
     assert.equal(sceneReference.meshRequests, 1, "Nyx WalkGraph must preserve mesh ownership");
@@ -732,7 +732,7 @@ test(
   },
 );
 
-test("Web Nyx cooker is deterministic for the same canonical input and recipe", async () => {
+test("Web geometry cooker is deterministic for the same canonical input and recipe", async () => {
   const glb = buildGridGlb(25);
   const Module = (await import(WEB_COOKER_MODULE)).default;
   const wasm = await readFile(WEB_COOKER_WASM);
@@ -768,7 +768,7 @@ test("Web Nyx cooker is deterministic for the same canonical input and recipe", 
     );
 });
 
-test("invariant checker rejects illegal Nyx geometry (negative corpus)", () => {
+test("invariant checker rejects illegal geometry (negative corpus)", () => {
   const base = {
     assets: 1,
     hierarchy: 1,
@@ -781,26 +781,26 @@ test("invariant checker rejects illegal Nyx geometry (negative corpus)", () => {
     maxMeshletVertices: 64,
     maxMeshletTriangles: 64,
   };
-  assertNyxInvariants(base);
+  assertGeometryInvariants(base);
   assert.throws(
-    () => assertNyxInvariants({ ...base, maxMeshletVertices: 129 }),
+    () => assertGeometryInvariants({ ...base, maxMeshletVertices: 129 }),
     /vertex limit/,
     "meshlet vertex cap",
   );
   assert.throws(
-    () => assertNyxInvariants({ ...base, maxMeshletTriangles: 129 }),
+    () => assertGeometryInvariants({ ...base, maxMeshletTriangles: 129 }),
     /triangle limit/,
     "meshlet triangle cap",
   );
-  assert.throws(() => assertNyxInvariants({ ...base, bootstrap: 0 }), /bootstrap/, "missing bootstrap cut");
-  assert.throws(() => assertNyxInvariants({ ...base, groups: 0 }), /non-empty/, "empty Product");
+  assert.throws(() => assertGeometryInvariants({ ...base, bootstrap: 0 }), /bootstrap/, "missing bootstrap cut");
+  assert.throws(() => assertGeometryInvariants({ ...base, groups: 0 }), /non-empty/, "empty Product");
   assert.throws(
-    () => assertNyxInvariants({ ...base, maxError: Number.POSITIVE_INFINITY }),
+    () => assertGeometryInvariants({ ...base, maxError: Number.POSITIVE_INFINITY }),
     /finite/,
     "non-finite parent error",
   );
   assert.throws(
-    () => assertNyxInvariants({ ...base, boundsMin: [1, 0, 0], boundsMax: [0, 1, 1] }),
+    () => assertGeometryInvariants({ ...base, boundsMin: [1, 0, 0], boundsMax: [0, 1, 1] }),
     /well ordered/,
     "inverted asset bounds",
   );

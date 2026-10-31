@@ -9,7 +9,11 @@ const toolsDir = dirname(fileURLToPath(import.meta.url));
 const engineDir = dirname(toolsDir);
 const webDir = join(toolsDir, "web-geometry-cooker");
 const coreDir = join(toolsDir, "asset-core");
-const nyxRoot = resolve(process.env.NYX_SOURCE_DIR ?? "D:/Nyx-main");
+const upstreamGeometrySource = process.env.UPSTREAM_GEOMETRY_SOURCE_DIR;
+if (!upstreamGeometrySource?.trim()) {
+  throw new Error("Set UPSTREAM_GEOMETRY_SOURCE_DIR to the pinned upstream checkout; see docs/porting/geometry.md");
+}
+const upstreamGeometryRoot = resolve(upstreamGeometrySource);
 const defaultCompiler = "D:/Devtool/mingw64/bin/g++.exe";
 const clangCompiler = "C:/Program Files/LLVM/bin/clang++.exe";
 const compiler = process.env.CXX ?? (existsSync(defaultCompiler) ? defaultCompiler : existsSync(clangCompiler) ? clangCompiler : "g++");
@@ -28,8 +32,8 @@ const requiredHashes = new Map([
 ]);
 
 for (const [relative, expected] of requiredHashes) {
-  const actual = createHash("sha256").update(await readFile(join(nyxRoot, relative))).digest("hex");
-  if (actual !== expected) throw new Error(`Nyx source identity mismatch for ${relative}: ${actual}`);
+  const actual = createHash("sha256").update(await readFile(join(upstreamGeometryRoot, relative))).digest("hex");
+  if (actual !== expected) throw new Error(`upstream geometry source identity mismatch for ${relative}: ${actual}`);
 }
 
 await mkdir(dirname(output), { recursive: true });

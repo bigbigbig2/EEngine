@@ -21,7 +21,7 @@ metadata catalog → bounded source ranges → bounded canonical window
 → incremental WASM builder append → Product plan
 ```
 
-总资产 `sourceBytes` 只保留为 catalog/progress 元数据，不再作为 live source admission；session/global ledger 只按配置的 source window capacity 预留。`NyxWebRuntimeCooker` 暴露 source/canonical current、peak、limit、planned/completed window 证据，每个 window append 后释放 canonical input，再进入下一 window。
+总资产 `sourceBytes` 只保留为 catalog/progress 元数据，不再作为 live source admission；session/global ledger 只按配置的 source window capacity 预留。`WebGeometryRuntimeCooker` 暴露 source/canonical current、peak、limit、planned/completed window 证据，每个 window append 后释放 canonical input，再进入下一 window。
 
 WASM ABI major 仍为 2，增加 begin/append/finish/destroy builder。portable-single 与 experimental pthread checked-in artifacts 均由固定 Emscripten 6.0.9 重建；真实 artifact oracle 已执行两次独立 append，而不只是 native stub。
 

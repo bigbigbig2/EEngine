@@ -1,9 +1,9 @@
 schemaVersion: 2
 purpose: Trace long-lived external decisions and algorithm sources without making them runtime dependencies.
 sources:
-  - id: nyx-geometry
-    path: docs/sources/nyx-geometry.yaml
-    role: Nyx geometry cooker, product, hierarchy, streaming, and raster source ledger
+  - id: geometry-upstream
+    path: docs/sources/geometry-upstream.yaml
+    role: Geometry upstream algorithm source ledger (Nyx/MiniEngine)
   - id: webgpu-capability
     path: docs/sources/webgpu-capability.yaml
     role: WebGPU capability and browser behavior references

@@ -1,11 +1,11 @@
 schemaVersion: 1
-id: web-nyx-zorah-phase-a-v1
+id: web-zorah-phase-a-v1
 resolution:
   - 1280
   - 720
 deviceScaleFactor: 1
 renderScale: 1
-quality: adr-0018-phase-a-nyx-zorah-failure-attribution-v1
+quality: adr-0018-phase-a-zorah-failure-attribution-v1
 features:
   - web-cook
   - json-gltf-range
@@ -22,7 +22,7 @@ sampleCadence: 1
 timestampRequired: false
 independentRuns: 1
 geometry:
-  source: nyx-zorah-v2-official
+  source: zorah-v2-official
   sourceTriangles: 1627207159
   logicalInstancedTriangles: 18937042387
   nodes: 16988

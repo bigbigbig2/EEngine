@@ -2,14 +2,14 @@
   "schema": "eengine-scene-v4",
   "instanceSemantics": "cast-receive-explicit-v1",
   "packs": [
-    {"packId":"06073a59318a09792ab02c67f65149cd241a181347cd184a93a139ad12440ae4","uri":"geometry-06073a59318a09792ab0.oegpack"}
+    {"packId":"be03f1d50bb880e3401b614376bede04a75c55c54aaa97cf3466e0b37578bc20","uri":"geometry-be03f1d50bb880e3401b.oegpack"}
   ],
   "assets": [
-    {"assetId":"3e07086408b5aaa28e14cec96e9f072e41377b61c0a6296b0b67a2feb62c1872","pack":0,"assetRecordIndex":0},
-    {"assetId":"7fbffc36c062d0583a379b449698a5bca6574ed5a1da12f4ae504ed7d16c0afc","pack":0,"assetRecordIndex":1},
-    {"assetId":"dc73e6a0b0636e831f1288742116d3a57eaf8181254d7f32b771530da7f3b68b","pack":0,"assetRecordIndex":2},
-    {"assetId":"982de604c82eb7cff3dda92992cfd4dc77f67ddd71b65d648c256ee3fb72e250","pack":0,"assetRecordIndex":3},
-    {"assetId":"1a5381aaec3a8e31a82b69dc64d37fb27495dbab749bc8cefa4e86b5451da92b","pack":0,"assetRecordIndex":4}
+    {"assetId":"4f5674a742325f756403e3a4d146fdac8c4bdcf562ca11d3221073bb574c8ff0","pack":0,"assetRecordIndex":0},
+    {"assetId":"ae0120eb897802808428769e60968bde61234689c6b38058361ab184dd6a1c3a","pack":0,"assetRecordIndex":1},
+    {"assetId":"47620a01476cec33cd862c563088f6c98fdc2a0aa429cc4ea5ce3d8d56cca563","pack":0,"assetRecordIndex":2},
+    {"assetId":"ac567e40386ae3961e355b2401a14e52b92b2dc46f176e4b2784eac684794740","pack":0,"assetRecordIndex":3},
+    {"assetId":"ae042ddeda44404f54c7ce6327d5019e9bb1a749b38b1675da43c66b5667b561","pack":0,"assetRecordIndex":4}
   ],
   "instances": [
     {"asset":0,"materialBindingTable":0,"flags":6,"transform":[0.00999999978,0,0,0,0,0.00999999978,0,0,0,0,0.00999999978,0,0,0,0,1]},

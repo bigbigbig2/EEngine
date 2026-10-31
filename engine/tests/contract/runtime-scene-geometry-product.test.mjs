@@ -21,6 +21,9 @@ const { Scene } = await import("../../.test-dist/scene/Scene.js");
 const { Mesh } = await import("../../.test-dist/scene/Mesh.js");
 const { StandardMaterial } = await import("../../.test-dist/material/StandardMaterial.js");
 const { TransparencyMode } = await import("../../.test-dist/material/enums.js");
+const { WEB_GEOMETRY_RUNTIME_PRODUCER_ID, WEB_GEOMETRY_RUNTIME_PRODUCER_VERSION } = await import(
+  "../../.test-dist/assets/web-cook/WebGeometryRuntimeCooker.js"
+);
 
 const MODULE_URL = "../../src/assets/web-cook/wasm/vendor/eengine-web-geometry-cooker.mjs";
 const WASM_URL = new URL(
@@ -43,8 +46,8 @@ async function cookerModule() {
 }
 
 const COOK_OPTIONS = Object.freeze({
-  producerId: "eengine-nyx-web-runtime",
-  producerVersion: "nyx-b749346382b0-web-cooker-abi1-product-v1",
+  producerId: WEB_GEOMETRY_RUNTIME_PRODUCER_ID,
+  producerVersion: WEB_GEOMETRY_RUNTIME_PRODUCER_VERSION,
   maxDecodedProductBytes: 64 * 1024 * 1024,
 });
 

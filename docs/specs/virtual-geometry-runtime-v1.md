@@ -23,7 +23,7 @@ Owners: geometry admission/residency owner、`GpuAssetStore`、GPU hierarchy/wor
 
 本文件定义状态机、queue 和 publication 语义。GPU-visible layout 使用数值 ABI version 6，包括 Product table、asset reference、实际 bank byte capacity、16B对齐的紧凑页 byte offset 与有效 payload 长度；需 TypeScript mirror、WGSL oracle 和 version gate。Cooked Product V1 不变，VisibilityKey 和 native material/HDR 合同不变。运行时目录重建即可更新此 GPU ABI，不要求资产 recook，不保留旧 GPU decoder。
 
-## Nyx Runtime 移植边界
+## 上游算法移植边界
 
 Residency、GPU traversal 和 Visibility consumer 的算法来源是用户提供的本地 Nyx 只读快照，具体源文件与 producer hash 见 [Geometry Product V1 的 Nyx provenance](./geometry-product-v1.md#nyx-provenance-与移植合同)。Runtime 必须逐项移植：`GeometryStreaming.cpp`（`acb3aa4786eb6367e92b99e9e295c83e0aade516d59578f23ff38496f838a072`）和 `.h`（`4bee73ffc0c29ad7670bb7c5ac1567a281b3f33271adfc534d834dc88897c264`）的初始化、root pin、request mask、延迟 readback、page I/O、publish/revoke/evict；`DAGCull.slang`（`6534dd8794248d693acd07488653a625df3b4fac11117f96537a43857dcfee7e`）的 `ProcessNodeBatch`、`ProcessMeshletBatch`、`computeMain`；以及 `VBufferMesh.slang`（`9f374a2437d5ab939ae4d98289c150097bdab17305191ff97abf3fd1d13c621d`）的 `BuildVertexOutput`、`meshMain`、`pixelMain`。
 

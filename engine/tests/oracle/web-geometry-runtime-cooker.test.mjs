@@ -3,8 +3,8 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { attachTriangleQuerySection } from "../helpers/geometry-query-fixture.mjs";
 
-const { NyxWebRuntimeCooker, NYX_WEB_RUNTIME_PRODUCER_ID } = await import(
-  "../../.test-dist/assets/web-cook/NyxWebRuntimeCooker.js"
+const { WebGeometryRuntimeCooker, WEB_GEOMETRY_RUNTIME_PRODUCER_ID } = await import(
+  "../../.test-dist/assets/web-cook/WebGeometryRuntimeCooker.js"
 );
 const { decodeGeometryProductDescriptorBinaryV1 } = await import(
   "../../.test-dist/assets/geometry-product/GeometryProductBinaryV1.js"
@@ -244,11 +244,11 @@ function context() {
   };
 }
 
-test("Nyx Web Runtime Cooker rejects the retired native ABI before planning", async () => {
+test("Web Geometry Runtime Cooker rejects the retired native ABI before planning", async () => {
   const module = fakeModule(productSections());
   module._eengine_web_geometry_cook_abi_version = () => 3;
   const input = context();
-  const cooker = new NyxWebRuntimeCooker(module, {
+  const cooker = new WebGeometryRuntimeCooker(module, {
     maxSourceWindowBytes: 24,
     maxCanonicalInputBytes: 8192,
     maxDecodedProductBytes: 262144
@@ -256,19 +256,19 @@ test("Nyx Web Runtime Cooker rejects the retired native ABI before planning", as
   await assert.rejects(cooker.cookBootstrap(input.unit, input.context), /ABI version mismatch/);
 });
 
-test("Nyx Web Runtime Cooker gives a spatially sharded primitive a stable Product identity", async () => {
+test("Web Geometry Runtime Cooker gives a spatially sharded primitive a stable Product identity", async () => {
   const a = productSections(),
     b = productSections(),
     firstContext = context(),
     secondContext = context();
   const firstModule = fakeModule(a),
     secondModule = fakeModule(b);
-  const firstCooker = new NyxWebRuntimeCooker(firstModule, {
+  const firstCooker = new WebGeometryRuntimeCooker(firstModule, {
     maxSourceWindowBytes: 24,
     maxCanonicalInputBytes: 8192,
     maxDecodedProductBytes: 262144
   });
-  const secondCooker = new NyxWebRuntimeCooker(secondModule, {
+  const secondCooker = new WebGeometryRuntimeCooker(secondModule, {
     maxSourceWindowBytes: 24,
     maxCanonicalInputBytes: 8192,
     maxDecodedProductBytes: 262144
@@ -288,16 +288,16 @@ test("Nyx Web Runtime Cooker gives a spatially sharded primitive a stable Produc
   second.release();
 });
 
-test("Nyx Web Runtime Cooker assembles an immutable revision and validates transferred pages", async () => {
+test("Web Geometry Runtime Cooker assembles an immutable revision and validates transferred pages", async () => {
   const sections = productSections(),
     { unit, context: cookContext } = context();
-  const cooker = new NyxWebRuntimeCooker(fakeModule(sections), {
+  const cooker = new WebGeometryRuntimeCooker(fakeModule(sections), {
     maxCanonicalInputBytes: 4096,
     maxDecodedProductBytes: 262144
   });
   const revision = await cooker.cookBootstrap(unit, cookContext);
   const descriptor = decodeGeometryProductDescriptorBinaryV1(revision.descriptor);
-  assert.equal(descriptor.producerId, NYX_WEB_RUNTIME_PRODUCER_ID);
+  assert.equal(descriptor.producerId, WEB_GEOMETRY_RUNTIME_PRODUCER_ID);
   assert.equal(descriptor.revision, 0);
   assert.equal(revision.pageCount, 1);
   const page = await revision.readPage(0);
@@ -306,11 +306,11 @@ test("Nyx Web Runtime Cooker assembles an immutable revision and validates trans
   await assert.rejects(() => revision.readPage(0), /released/i);
 });
 
-test("Nyx Web Runtime Cooker emits one asset per GLB domain in the catalog's stable order", async () => {
+test("Web Geometry Runtime Cooker emits one asset per GLB domain in the catalog's stable order", async () => {
   const sections = productSections(),
     { unit, context: cookContext } = context();
   const module = fakeModule(sections);
-  const cooker = new NyxWebRuntimeCooker(module, {
+  const cooker = new WebGeometryRuntimeCooker(module, {
     maxCanonicalInputBytes: 8192,
     maxDecodedProductBytes: 262144
   });
@@ -339,13 +339,13 @@ test("Nyx Web Runtime Cooker emits one asset per GLB domain in the catalog's sta
   await assert.rejects(() => cooker.cookBootstrapBatch([], cookContext), /at least one GLB primitive/i);
 });
 
-test("Nyx Web Runtime Cooker publishes independent revision-zero Products per spatial shard", async () => {
+test("Web Geometry Runtime Cooker publishes independent revision-zero Products per spatial shard", async () => {
   const sections = productSections(),
     { unit, context: cookContext } = context();
   const second = { ...unit, nodeIndex: 1, instanceNodeIndices: [1], meshIndex: 1 };
   cookContext.catalog.primitives = [unit, second];
   const store = spillStore();
-  const cooker = new NyxWebRuntimeCooker(fakeModule(sections), {
+  const cooker = new WebGeometryRuntimeCooker(fakeModule(sections), {
     maxSourceWindowBytes: 24,
     maxCanonicalInputBytes: 8192,
     maxDecodedProductBytes: 262144,
@@ -379,13 +379,13 @@ test("Nyx Web Runtime Cooker publishes independent revision-zero Products per sp
   for (const revision of revisions) revision.release();
 });
 
-test("Nyx Web Runtime Cooker gives ordinary windows stable, non-colliding Product identities", async () => {
+test("Web Geometry Runtime Cooker gives ordinary windows stable, non-colliding Product identities", async () => {
   const sections = productSections(),
     { unit, context: cookContext } = context();
   const second = { ...unit, nodeIndex: 1, instanceNodeIndices: [1], meshIndex: 1 };
   cookContext.catalog.primitives = [unit, second];
   const run = async () => {
-    const cooker = new NyxWebRuntimeCooker(fakeModule(sections), {
+    const cooker = new WebGeometryRuntimeCooker(fakeModule(sections), {
       maxSourceWindowBytes: 8192,
       maxCanonicalInputBytes: 8192,
       maxDecodedProductBytes: 262144,
@@ -407,7 +407,7 @@ test("Nyx Web Runtime Cooker gives ordinary windows stable, non-colliding Produc
   assert.deepEqual(repeated, first, "the same stable Product partition must reproduce its identity");
 });
 
-test("Nyx Web Runtime Cooker fails the session when a later required Product fails", async () => {
+test("Web Geometry Runtime Cooker fails the session when a later required Product fails", async () => {
   const sections = productSections(),
     { unit, context: cookContext } = context();
   const second = { ...unit, nodeIndex: 1, instanceNodeIndices: [1], meshIndex: 1 };
@@ -430,7 +430,7 @@ test("Nyx Web Runtime Cooker fails the session when a later required Product fai
       return 1;
     }
   };
-  const cooker = new NyxWebRuntimeCooker(failing, {
+  const cooker = new WebGeometryRuntimeCooker(failing, {
     maxSourceWindowBytes: 24,
     maxCanonicalInputBytes: 8192,
     maxDecodedProductBytes: 262144,
@@ -450,12 +450,12 @@ test("Nyx Web Runtime Cooker fails the session when a later required Product fai
   for (const revision of revisions) revision.release();
 });
 
-test("Nyx Web Runtime Cooker publishes before page production and spills before completion", async () => {
+test("Web Geometry Runtime Cooker publishes before page production and spills before completion", async () => {
   const sections = productSections(),
     { unit, context: cookContext } = context();
   const module = fakeModule(sections);
   const store = spillStore();
-  const cooker = new NyxWebRuntimeCooker(module, {
+  const cooker = new WebGeometryRuntimeCooker(module, {
     maxCanonicalInputBytes: 8192,
     maxDecodedProductBytes: 262144,
     spillStore: store
@@ -483,9 +483,9 @@ test("Nyx Web Runtime Cooker publishes before page production and spills before 
   for (const revision of revisions) revision.release();
 });
 
-test("Nyx Web Runtime Cooker fails when spill fails after publication", async () => {
+test("Web Geometry Runtime Cooker fails when spill fails after publication", async () => {
   const { unit, context: cookContext } = context();
-  const cooker = new NyxWebRuntimeCooker(fakeModule(productSections()), {
+  const cooker = new WebGeometryRuntimeCooker(fakeModule(productSections()), {
     maxCanonicalInputBytes: 8192,
     maxDecodedProductBytes: 262144,
     spillStore: new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 1 })
@@ -506,11 +506,11 @@ test("Nyx Web Runtime Cooker fails when spill fails after publication", async ()
   assert.equal(trace.at(-1).kind, "failed");
 });
 
-test("Nyx Web Runtime Cooker emits attributable Product phase and terminal trace", async () => {
+test("Web Geometry Runtime Cooker emits attributable Product phase and terminal trace", async () => {
   const sections = productSections(),
     { unit, context: cookContext } = context();
   cookContext.catalog.primitives = [unit];
-  const cooker = new NyxWebRuntimeCooker(fakeModule(sections), {
+  const cooker = new WebGeometryRuntimeCooker(fakeModule(sections), {
     maxCanonicalInputBytes: 8192,
     maxDecodedProductBytes: 262144,
     spillStore: spillStore()
@@ -543,12 +543,12 @@ test("Nyx Web Runtime Cooker emits attributable Product phase and terminal trace
   revisions.forEach((revision) => revision.release());
 });
 
-test("Nyx Web Runtime Cooker re-reads a published page from spill without retaining WASM payload", async () => {
+test("Web Geometry Runtime Cooker re-reads a published page from spill without retaining WASM payload", async () => {
   const sections = productSections(),
     { unit, context: cookContext } = context();
   const module = fakeModule(sections);
   const store = spillStore();
-  const cooker = new NyxWebRuntimeCooker(module, {
+  const cooker = new WebGeometryRuntimeCooker(module, {
     maxCanonicalInputBytes: 8192,
     maxDecodedProductBytes: 262144,
     spillStore: store
@@ -573,10 +573,10 @@ test("Nyx Web Runtime Cooker re-reads a published page from spill without retain
   for (const revision of revisions) revision.release();
 });
 
-test("Nyx Web Runtime Cooker requires a spill owner for progressive Product publication", async () => {
+test("Web Geometry Runtime Cooker requires a spill owner for progressive Product publication", async () => {
   const sections = productSections(),
     { unit, context: cookContext } = context();
-  const cooker = new NyxWebRuntimeCooker(fakeModule(sections), {
+  const cooker = new WebGeometryRuntimeCooker(fakeModule(sections), {
     maxCanonicalInputBytes: 8192,
     maxDecodedProductBytes: 262144
   });

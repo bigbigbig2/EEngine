@@ -94,7 +94,7 @@ test("A1-A7 native cook is deterministic across thread counts and TS opens the g
   assert.ok(opened.hierarchy.length > opened.assets[0].rootNodeCount);
   assert.ok(opened.groups.some((group) => (group.flags & 1) !== 0));
   assert.ok(opened.pages.every((page) => page.decodedBytes === OEGPACK_V4_PAGE_BYTES));
-  assert.ok(first.evidence.parentMeshlets > 0, "fixture must exercise iterative Nyx simplification");
+  assert.ok(first.evidence.parentMeshlets > 0, "fixture must exercise iterative geometry simplification");
   assert.ok(first.evidence.vertexDuplicationRatio > 0);
 
   const scene = JSON.parse(await readFile(join(first.output, "scene.oescene"), "utf8"));
@@ -727,4 +727,6 @@ function buildFixtureGlb({ distinctMaterialIds = false } = {}) {
 // numerical change before this content/recipe golden is advanced.
 // V4 changes the header/recipe, component-SoA records and Zstd frame bytes.
 // Thread determinism, actual decoding, source topology and bounds are checked above.
-const GOLDEN_PACK_SHA256 = "fc7a271031e85ea120a155c34d85dc9eb0966ad32da6dc77f72e396a203731a3";
+// The EEngine hierarchy name changes recipe/asset/pack/query identities;
+// physical records and every encoded geometry page match the prior fixture.
+const GOLDEN_PACK_SHA256 = "a8877c07335dcc8b6908dfca8f2d448812611a8407cc2a0d1d5af834ee2217b3";

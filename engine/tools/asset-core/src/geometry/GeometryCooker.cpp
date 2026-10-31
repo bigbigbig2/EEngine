@@ -543,7 +543,7 @@ std::vector<GeometryHierarchyNodeV4> BuildHierarchy(
     return result;
 }
 
-std::vector<GeometryHierarchyNodeV4> BuildNyxHierarchy(
+std::vector<GeometryHierarchyNodeV4> BuildGeometryHierarchy(
     const std::vector<Group>& groups, const std::vector<std::uint32_t>& oldToSerialized,
     std::uint32_t& rootIndex) {
     std::uint8_t maximumLod = 0u;
@@ -841,7 +841,7 @@ DomainProduct CookDomain(MaterialDomain source, const GeometryCookRecipeV4& reci
         if (!hasCoarseParent[oldId]) serialized.flags |= kGroupBootstrap;
         product.groups.push_back(std::move(serialized));
     }
-    product.hierarchy = BuildNyxHierarchy(groups, oldToSerialized, product.rootNode);
+    product.hierarchy = BuildGeometryHierarchy(groups, oldToSerialized, product.rootNode);
     product.leafMeshlets = leafCount; product.totalMeshlets = std::uint32_t(meshlets.size());
     return product;
 }

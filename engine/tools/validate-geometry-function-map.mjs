@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const toolsDir = dirname(fileURLToPath(import.meta.url));
 const engineDir = dirname(toolsDir);
 const repoDir = dirname(engineDir);
-const manifestPath = join(repoDir, "docs", "porting", "nyx-function-map.json");
+const manifestPath = join(repoDir, "docs", "porting", "geometry-function-map.json");
 
 const requiredShaderEvidence = Object.freeze({
   "dag-process-node": ["hierarchy_sphere_in_frustum", "hierarchy_projected_error_pixels", "hierarchy_try_reserve_profiled", "rejected_hzb"],
@@ -18,7 +18,7 @@ const requiredShaderEvidence = Object.freeze({
   "vbuffer-pixel-main": ["@fragment", "eengine_visibility_key_try_encode", "discard", "visibility_key"]
 });
 
-const requiredNyxSourceEvidence = Object.freeze({
+const requiredUpstreamSourceEvidence = Object.freeze({
   "meshlet-build-pipeline": ["meshopt_buildMeshletsFlex", "meshopt_partitionClusters", "BuildVertexLocksByGroups", "meshopt_simplifyWithAttributes", "meshopt_simplifySloppy", "BuildHierarchy"],
   "scene-conversion": ["meshRequests.push_back", "ParallelCompileMeshes", "CheckedU32", "PendingWrites", "CleanupTempFiles"],
   "product-layout": ["MaxParrentError", "RefineGroupIndex", "GroupDataLocation", "MeshletCountMinusOne"],
@@ -37,7 +37,7 @@ async function readUtf8(path) {
 }
 
 function sourcePath(root, relativePath) {
-  return join(root, relativePath.replaceAll("/", "\\"));
+  return join(root, ...relativePath.split("/"));
 }
 
 function assert(condition, message) {
@@ -60,22 +60,24 @@ function sourceDefinitionLine(sourceText, symbol) {
 }
 
 /**
- * This audit intentionally reads only the seven Nyx source files named in the
+ * This audit intentionally reads only the seven upstream geometry source files named in the
  * manifest. It never traverses the Nyx documentation tree or ADRs.
  */
-export async function auditNyxFunctionMap({ nyxRoot = process.env.NYX_SOURCE_DIR ?? "D:/Nyx-main" } = {}) {
+export async function auditGeometryFunctionMap({ upstreamGeometryRoot = process.env.UPSTREAM_GEOMETRY_SOURCE_DIR } = {}) {
+  assert(typeof upstreamGeometryRoot === "string" && upstreamGeometryRoot.trim().length > 0,
+    "Set UPSTREAM_GEOMETRY_SOURCE_DIR to the pinned upstream checkout; see docs/porting/geometry.md");
   const manifest = JSON.parse(await readUtf8(manifestPath));
-  assert(manifest.schemaVersion === 1, "Nyx function map schema version is unsupported");
-  assert(manifest.sourceFiles.length === 7, `expected seven pinned Nyx source files, got ${manifest.sourceFiles.length}`);
+  assert(manifest.schemaVersion === 1, "Geometry function map schema version is unsupported");
+  assert(manifest.sourceFiles.length === 7, `expected seven pinned upstream geometry source files, got ${manifest.sourceFiles.length}`);
 
   const sourceTexts = new Map();
   const sourceResults = [];
   for (const source of manifest.sourceFiles) {
-    const path = sourcePath(nyxRoot, source.path);
-    assert(existsSync(path), `missing pinned Nyx source: ${path}`);
+    const path = sourcePath(upstreamGeometryRoot, source.path);
+    assert(existsSync(path), `missing pinned upstream geometry source: ${path}`);
     const bytes = await readFile(path);
     const actual = createHash("sha256").update(bytes).digest("hex");
-    assert(actual === source.sha256, `Nyx source hash mismatch for ${source.path}: ${actual}`);
+    assert(actual === source.sha256, `upstream geometry source hash mismatch for ${source.path}: ${actual}`);
     const text = bytes.toString("utf8");
     sourceTexts.set(source.path, text);
     const missingSymbols = source.symbols.filter(symbol => !new RegExp(`\\b${symbol.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}\\b`).test(text));
@@ -106,10 +108,10 @@ export async function auditNyxFunctionMap({ nyxRoot = process.env.NYX_SOURCE_DIR
       assert(line > 0, `${mapping.id} cannot resolve source line for ${symbol}`);
       return line;
     });
-    const nyxTokens = requiredNyxSourceEvidence[mapping.id];
-    assert(nyxTokens, `${mapping.id} has no pinned Nyx branch evidence`);
-    const missingNyxTokens = nyxTokens.filter(token => !sourceText.includes(token));
-    assert(missingNyxTokens.length === 0, `${mapping.id} is missing pinned Nyx branch evidence: ${missingNyxTokens.join(", ")}`);
+    const upstreamTokens = requiredUpstreamSourceEvidence[mapping.id];
+    assert(upstreamTokens, `${mapping.id} has no pinned upstream branch evidence`);
+    const missingUpstreamTokens = upstreamTokens.filter(token => !sourceText.includes(token));
+    assert(missingUpstreamTokens.length === 0, `${mapping.id} is missing pinned upstream branch evidence: ${missingUpstreamTokens.join(", ")}`);
     for (const implementation of mapping.implementation) {
       const path = join(repoDir, implementation.replaceAll("/", "\\"));
       assert(existsSync(path), `${mapping.id} implementation is missing: ${path}`);
@@ -119,7 +121,7 @@ export async function auditNyxFunctionMap({ nyxRoot = process.env.NYX_SOURCE_DIR
       assert(existsSync(path), `${mapping.id} consumer is missing: ${path}`);
     }
     assert(mapping.status === "verified" || (mapping.status === "pending-native-adoption" && typeof mapping.requiredValidation === "string" && mapping.requiredValidation.length > 0), `${mapping.id} has no explicit adoption evidence or pending validation responsibility`);
-    mappingResults.push({ id: mapping.id, sourceSymbols: mapping.sourceSymbols.length, sourceLines, nyxTokens: nyxTokens.length, implementationFiles: mapping.implementation.length, status: mapping.status });
+    mappingResults.push({ id: mapping.id, sourceSymbols: mapping.sourceSymbols.length, sourceLines, upstreamTokens: upstreamTokens.length, implementationFiles: mapping.implementation.length, status: mapping.status });
   }
 
   const shaderSources = new Map([
@@ -147,7 +149,7 @@ export async function auditNyxFunctionMap({ nyxRoot = process.env.NYX_SOURCE_DIR
   assert(typeof manifest.referenceHarness.notExternalAlgorithmComplete === "boolean", "runtime adoption must be explicit and independent of source harness status");
   return Object.freeze({
     manifest: relative(repoDir, manifestPath).replaceAll("\\", "/"),
-    nyxRoot: resolve(nyxRoot),
+    upstreamGeometryRoot: resolve(upstreamGeometryRoot),
     sourceFiles: sourceResults,
     mappings: mappingResults,
     gpu: gpuResults,
@@ -157,6 +159,6 @@ export async function auditNyxFunctionMap({ nyxRoot = process.env.NYX_SOURCE_DIR
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
-  const report = await auditNyxFunctionMap();
+  const report = await auditGeometryFunctionMap();
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 }

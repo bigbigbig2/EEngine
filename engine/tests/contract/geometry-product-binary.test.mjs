@@ -57,7 +57,7 @@ function fixture() {
     revision: 4,
     replaces: { productId: new Uint8Array(32).fill(7), revision: 3 },
     producerKind: "web-runtime",
-    producerId: "eengine-web-nyx",
+    producerId: "eengine-web-geometry-runtime",
     producerVersion: "1.0-test",
     sourceIdentityKind: "session",
     sourceIdentityHash: new Uint8Array(32).fill(3),
@@ -100,7 +100,7 @@ test("Geometry Product descriptor binary V1 has canonical deterministic bytes an
   );
   assert.equal(
     createHash("sha256").update(new Uint8Array(encoded)).digest("hex"),
-    "171956fb7f69f84fded3237ca8e7b15f2c66df1b89d8440667f4dd4de404e5da",
+    "538eb5426baa626991a6f7d72049b88ec1f5ad2ae087e057cc917e2b5ad476c9",
   );
 });
 

@@ -224,7 +224,7 @@ verifies:
 
 来源固定文件/notices/SHA已核对。LibVT只提升LOD/lookup/显式gradient组合、Wicked只提升双mip与粗层闭包、Intel只提升ref/pending/resident/abandon/eviction-rescue决策适配；具体函数/平台差异见porting末节与`sources.json`，不宣称完整GL/D3D12框架或bit-exact donor移植。
 
-全Node没有宣称全绿：第一次从仓库根运行731项，706通过/25失败，主要为CWD相对工具路径；正确`EEngine` cwd重跑731项727通过/4失败。其中一项是名称过滤未排除重型canonical，人工中止重复codec子进程所致，原完整canonical已通过，另小集合重跑7/7。其余三项保留为与本轮无diff的baseline：`atmosphere-lut`旧测试期待8个纹理退休，但原有有界IBL缓存保留3个；`oegpack-v3`一/四线程输出相等但golden SHA期待`9b377…`、实得`ffabb…`；`nyx-function-map`期待meshlet源含已移动的`hierarchy_projected_error_pixels`。本轮没有改golden、放宽断言或替换旧算法。日志`.local/vt-3-all-node.log`、`vt-3-node-correct-cwd.log`及CWD局部重跑保留；本轮受影响40项最终均通过。
+全Node没有宣称全绿：第一次从仓库根运行731项，706通过/25失败，主要为CWD相对工具路径；正确`EEngine` cwd重跑731项727通过/4失败。其中一项是名称过滤未排除重型canonical，人工中止重复codec子进程所致，原完整canonical已通过，另小集合重跑7/7。其余三项保留为与本轮无diff的baseline：`atmosphere-lut`旧测试期待8个纹理退休，但原有有界IBL缓存保留3个；`oegpack-v3`一/四线程输出相等但golden SHA期待`9b377…`、实得`ffabb…`；`geometry-function-map`期待meshlet源含已移动的`hierarchy_projected_error_pixels`。本轮没有改golden、放宽断言或替换旧算法。日志`.local/vt-3-all-node.log`、`vt-3-node-correct-cwd.log`及CWD局部重跑保留；本轮受影响40项最终均通过。
 
 其他保留失败：过滤参考早期使用不同texture extent/mip view，驱动各向异性kernel产生约0.03差异；原始边界重新BC编码约0.021差异，不能靠扩大容差修复。现在以同2304 extent、独立冷payload和真实gutter验证routing/filter，并额外独立验证冷编码。nearest精确texel边界改为两侧0.01texel探针以排除规范允许的rounding歧义，未降低生产采样。组合harness初期漏等async pipeline、custom graph修改未显式resync、fixture mip不完整和静态allowlist问题均修正后重跑；测试改为等待真实submitted count。原失败文件保留`.local/vt-3-production-*`，旧Product normal `419d7a28`失败仍保留，未追认为VT修复。
 

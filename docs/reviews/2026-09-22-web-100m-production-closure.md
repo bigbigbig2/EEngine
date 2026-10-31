@@ -104,7 +104,7 @@ HZB traversal authority; the WebGPU adaptation adds a conservative current-depth
 late compute pass and standard indirect raster. Missing/stale state retains source
 work. `VBufferMesh::{BuildVertexOutput,meshMain,pixelMain}` continues through Product
 bank vertex pulling and VisibilityKey output. Exact files, differences, fallbacks,
-and oracles are recorded in `docs/porting/nyx-function-map.json`.
+and oracles are recorded in `docs/porting/geometry-function-map.json`.
 
 ## Verification required before promotion
 

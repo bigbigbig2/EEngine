@@ -153,7 +153,7 @@ export async function cookWasmGeometryProductRevisionV1(
  * The ProductID is derived from the recipe hash plus a zero content manifest:
  * the real manifest covers every page payload, so it cannot exist at descriptor
  * time. Plan-backed revisions therefore carry a provisional identity that is
- * only valid under `eengine-nyx-web-runtime-plan-v1`. A producer that already
+ * only valid under `WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION`. A producer that already
  * produced all payloads must use the monolithic entry instead, which keeps the
  * manifest-backed ProductID.
  */

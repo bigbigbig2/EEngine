@@ -465,7 +465,7 @@ B2 必需的薄 Geometry/必要 guides、25-channel 窄字段、独立 signal ra
 - **确定的 DAG ABI 错误**：constant-product 原先把 constant slot+1 与 neighbor flags 放进同一 16-bit channel/control word。大 slot 会截地址并误启邻点写，破坏 lane 隔离。已改为具名 constant-product opcode、完整 u32 auxiliary address、独立 width/neighbor bits，并按实际 width 读常量。回归先失败后修复，真实 GPU 使用 65536 起始地址、有效/无效 normal moment 和 Q=1/7/64 检查完整输出。
 - **domain reader 的测试竞态**：同一 dispatch 的 lane 0 reset 累加 counter 与其他 workgroup atomicAdd 没有全局同步。已把累加 counter reset 放在 dispatch 前上传；domain count/tile count 仍由 shader 读取实际目录/setting，不以预填正确计数替代检查。此修复不提升目录的生产采用状态。
 
-原始失败、编译分项及复跑保存在 `.local/b1-b2-review/`（本地诊断，不是正式 evidence）。最终 targeted 七文件 51/51（包括上述 Web Cook 文件）、generic GPU 48 组和 directory GPU 三个 reader case 通过；两个 compile oracle 只证明选定 shader 编译与耗时。关联 Web Cook 六文件 35 例中 24 通过、11 失败：10 例 Nyx fake WASM 仍返回 ABI 2（生产要求 3），1 例 provider 的旧 resident group payload 不合法；这些失败约 0.6 s 返回，已与进程挂住区分，尚未修复全部旧 payload/ABI。没有声称全仓 suite 或 B1/B2 通过。
+原始失败、编译分项及复跑保存在 `.local/b1-b2-review/`（本地诊断，不是正式 evidence）。最终 targeted 七文件 51/51（包括上述 Web Cook 文件）、generic GPU 48 组和 directory GPU 三个 reader case 通过；两个 compile oracle 只证明选定 shader 编译与耗时。关联 Web Cook 六文件 35 例中 24 通过、11 失败：10 例 Web geometry fake WASM 仍返回 ABI 2（生产要求 3），1 例 provider 的旧 resident group payload 不合法；这些失败约 0.6 s 返回，已与进程挂住区分，尚未修复全部旧 payload/ABI。没有声称全仓 suite 或 B1/B2 通过。
 
 ### H.2.3 原6.6 2026-10-06 性能失败后的重新执行边界
 
@@ -542,7 +542,7 @@ R1–R3未通过不能进入新的B2实现扩张。现有B2接线保留在唯一
 
 本地原始记录：`.local/r2/module-reviewed-final.txt`、`build-reviewed-final.txt`、`surface-reviewed-final.json`、`tape-reviewed-final.json`、`sampling-reviewed-final.json`、`lifecycle-reviewed-final.json`。这些是当前机器调试记录，未提交/未提升为正式 evidence；JSON passed 和 scope 已核对，不只看进程退出码。没有运行全量 `npm test`、完整 browser/device-loss/画质矩阵或正式 claims，遵循根 AGENTS 的阶段节奏。
 
-用户要求提交阶段快照后的补充检查：typecheck 通过；将此前工作区遗留的 Web Cook fixture/harness 改动和 `gpu-frame-timing` 纳入 CPU 检查，192 项中180通过、12失败，约3.8秒。失败为10项 Nyx Web Runtime Cooker、1项 Web Product provider admission、1项 diagnostic stride 用例；已观察到 cooker ABI version mismatch、resident group layout invalid，以及旧fixture填写16 words而当前hot为12 words导致coverage fail。除已明确的stride fixture差异，其余未逐项完成根因定位，不声称全部只是测试问题。原文保留 `.local/r2/precommit-tests.txt`；本次提交为带已知缺口的阶段快照，不是全测试通过或B1/B2完成提交，未改生产算法或放宽断言消除这些失败。
+用户要求提交阶段快照后的补充检查：typecheck 通过；将此前工作区遗留的 Web Cook fixture/harness 改动和 `gpu-frame-timing` 纳入 CPU 检查，192 项中180通过、12失败，约3.8秒。失败为10项 Web Geometry Runtime Cooker、1项 Web Product provider admission、1项 diagnostic stride 用例；已观察到 cooker ABI version mismatch、resident group layout invalid，以及旧fixture填写16 words而当前hot为12 words导致coverage fail。除已明确的stride fixture差异，其余未逐项完成根因定位，不声称全部只是测试问题。原文保留 `.local/r2/precommit-tests.txt`；本次提交为带已知缺口的阶段快照，不是全测试通过或B1/B2完成提交，未改生产算法或放宽断言消除这些失败。
 
 旧 `surface-batch-consumption`、cell/tree/旧 geometry/phase6-reset/optimization-capacity/bound-specialization/demand/winner-owner 等机制断言随 owner 退休；覆盖/身份/容量/数值语义分别迁到当前 Surface GPU、arena/vertices/resources、appearance typed/field identity/transaction 检查。旧 lab 不作为新主链证据，不恢复旧 owner 让历史 import 变绿。C 的 Store key/pin/generation 数学测试仍保留，它们不证明当前生产 cache 已采用。
 
@@ -591,7 +591,7 @@ H2候选为当前storage sample scratch与15个具名private sample（非动态p
 
 H3另隔离**resident sampler路由**：保留全部9 banks、原UV变换/mip clamp，只在fixture完整不可变sampler均为linear/repeat时比较6 sampler分支与1个已证明sampler类别。入口 `surface-work-resident-sampler-reference`，baseline/standard/完整General，全HDR逐word核对、同native命令；参考只在oracle，不改变生产选择。若有净收益，发布边界可在有限sampler类别内确定完整/单类别程序，不按材质数生成PSO/dispatch；混合或不能证明时保留原完整6类别，不能拒合法sampler。
 
-提交前12项失败的根因已逐项缩小到fixture协议：Nyx mock仍宣告ABI2且domain stride仍按32B读；当前ABI3为48B并含UV weights。provider“有效页”原本全零，没有合法V3 group/meshlet；diagnostic仍填写16 words而当前hot12。迁移真实协议fixture并保留旧ABI拒绝、旧stride失败断言后，相关29项通过，日志 `.local/r2/legacy-fixture-green2.txt`；这些mock/lifecycle断言不证明真实WASM cooker或renderer算法完成，集中收口还会跑完整受影响targeted集合。
+提交前12项失败的根因已逐项缩小到fixture协议：Web geometry mock仍宣告ABI2且domain stride仍按32B读；当前ABI3为48B并含UV weights。provider“有效页”原本全零，没有合法V3 group/meshlet；diagnostic仍填写16 words而当前hot12。迁移真实协议fixture并保留旧ABI拒绝、旧stride失败断言后，相关29项通过，日志 `.local/r2/legacy-fixture-green2.txt`；这些mock/lifecycle断言不证明真实WASM cooker或renderer算法完成，集中收口还会跑完整受影响targeted集合。
 
 H3 `.local/r2/resident-sampler1.json` passed，完整HDR一致；warm standard Appearance26.369/24.570ms、Surface38.951/37.502ms，但General79.182/87.125ms、Surface91.515/100.008ms。顺序/时钟未控，不能认定精确回退根因；此轮不能证明全范围净收益。本轮不采纳单sampler生产class，已撤回临时generator参数，只在oracle保留具名参考；PSO/dispatch/资产支持没有增加或裁剪。
 

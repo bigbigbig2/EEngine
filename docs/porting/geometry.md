@@ -2,9 +2,31 @@
 id: porting/geometry
 state: current
 verifies:
-  - tools
+  files:
+    - engine/src/assets/GeometryCookRecipe.ts
+    - engine/src/assets/web-cook/WebGeometryRuntimeCooker.ts
+    - engine/tools/publish-web-geometry-cooker.mjs
+    - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
 ---
 # Geometry
+
+## EEngine identity and upstream provenance
+
+EEngine owns `WebGeometryRuntimeCooker`, producer `eengine-web-geometry-runtime`
+and hierarchy recipe `eengine-geometry-hierarchy-v4.1-conservative-spheres`.
+These names are runtime/cache identities, not upstream project names. The identity
+change requires recooking products; no old-producer alias or cache migration is provided.
+The algorithm remains derived from Nyx/MiniEngine at the revision, source hashes
+and MIT notices recorded below and in [the function map](geometry-function-map.json).
+
+Native/WASM builds and reference tools require the explicitly configured
+`UPSTREAM_GEOMETRY_SOURCE_DIR`; there is no machine-specific fallback checkout.
+Set it to a checkout of the pinned upstream revision, for example after cloning
+`https://github.com/moonlovelj/Nyx` into a directory of your choice. CMake accepts
+the same name through `-DUPSTREAM_GEOMETRY_SOURCE_DIR=<checkout>`.
+The shader reference tool optionally accepts `UPSTREAM_GEOMETRY_SLANGC`; otherwise
+it uses the pinned compiler beneath that checkout. The reference tools retain
+the original upstream source identity and do not establish production parity.
 
 ## 2026-10-21 E4当前布局与传输
 
@@ -18,7 +40,7 @@ verifies:
 
 S6 changes only production ownership and entry topology; it does not replace or shorten the Nyx geometry stages. `load_gltf()` now reaches the Web Product Runtime, while `GeometryAssetPackage`/`GeometryCooker` symbols that remain in the tree are explicitly internal oracle/ABI/test consumers. The public entry audit and the browser replacement/device-loss cases prove the Product publication and recovery consumers; they do not claim that every retained oracle module is a production route or that the original DX12 byte layout is reproduced.
 
-## GEO-NYX-OEG3 · Nyx Native Geometry Cooker / Runtime Page ABI
+## GEO-OFFLINE-COOKER · Offline Geometry Cooker / Runtime Page ABI
 
 - Local owner/source: `engine/tools/asset-core/`、`engine/src/assets/GeometryAbiV4.ts`、`engine/src/assets/OegPackV4.ts`、`engine/src/assets/geometry-product/OegPackProductAsset.ts`、`engine/src/assets/geometry-product/OegPackSceneManifestV4.ts`、`engine/src/gpu/VirtualGeometryResidency.ts`、`engine/src/shaders/oegpack_v4_decode.ts`。
 - Upstream: 用户提供的仓库外本地只读 Nyx 源码；声明身份 `moonlovelj/Nyx@bc7e5b1e51f6b3b8af4771db81ffaa714fcbe64b`。本次实现未从网络获取源码。
@@ -31,18 +53,18 @@ S6 changes only production ownership and entry topology; it does not replace or 
 - Fallback/lifecycle: attribute-aware simplification未达到冻结比率时仅在 recipe 允许时使用 `meshopt_simplifySloppy`，并设置 `kGroupSimplificationFallback`、放大 error、计数；不做隐藏的 source-vertex runtime fallback。bootstrap owner 失败时销毁全部 bank，显式 `destroy()` 释放 GPUBuffer。
 - Local validation: C++ struct/offset `static_assert`、不同线程数 byte-identical golden、native/TS reopen、CRC/hash、DAG/bootstrap、page independence、corruption、Chrome WGSL raw-record decode/readback 与 medium-scene diagnostic cook。格式冻结还需要 [OEGPACK V3 spec](../specs/oegpack-v4.md) 规定的真实生产 Visibility consumer。
 
-## GEO-NYX-WEB-COOKER · Browser-first WASM Geometry Product producer（移植中）
+## GEO-WEB-COOKER · Browser-first WASM Geometry Product producer（移植中）
 
 - Local owner/source: `engine/tools/web-geometry-cooker/`、`engine/tools/asset-core/src/geometry/GeometryCooker.cpp`、`engine/tools/asset-core/src/product/DecodedGeometryProduct.cpp`、`engine/src/assets/web-cook/wasm/WebGeometryCookerAbi.ts`。
 - Upstream: 用户提供的本地 Nyx 只读快照，无可验证 `.git` metadata；2026-09-17 复核母稿列出的 7 个 Nyx source hash，构建入口在编译前强制复核；meshoptimizer 0.25 header hash `a05dfed026d1dbeea6b38751ff22397e48a6706a4138e92a160ad57e33f7c0fd`。
 - License/adoption: Nyx/MiniEngine MIT、meshoptimizer MIT；完整 notice 见 `engine/tools/web-geometry-cooker/THIRD_PARTY_NOTICES.md`。可追溯局部移植；首个 browser profile 直接把已审查的 Nyx C++ port 编译为单线程 WASM，不链接 Native CLI、cgltf、LZ4、文件系统或 OEGPACK writer。
-- Function map: `Build/BuildLOD0Meshlets/BuildMeshletsFromIndices` -> `BuildMeshlets/CookDomain`；`GeneratePositionRemap/GroupMeshlets/BuildVertexLocksByGroups` -> `CookDomain/BuildSeamLocks`；`SimplifyGroup` -> 同名 local port；`SerializeGroup/BuildStreamingData/BuildHierarchy/ValidateBuild` -> `SerializeGroup/BuildNyxHierarchy/ValidateLodBuild/AssembleDecodedGeometryProductV1`。精确输入/输出和字段布局见 [Web Geometry Cooker ABI V1](../specs/web-geometry-cooker-abi-v1.md)。
+- Function map: `Build/BuildLOD0Meshlets/BuildMeshletsFromIndices` -> `BuildMeshlets/CookDomain`；`GeneratePositionRemap/GroupMeshlets/BuildVertexLocksByGroups` -> `CookDomain/BuildSeamLocks`；`SimplifyGroup` -> 同名 local port；`SerializeGroup/BuildStreamingData/BuildHierarchy/ValidateBuild` -> `SerializeGroup/BuildGeometryHierarchy/ValidateLodBuild/AssembleDecodedGeometryProductV1`。精确输入/输出和字段布局见 [Web Geometry Cooker ABI V1](../specs/web-geometry-cooker-abi-v1.md)。
 - Retained invariants: meshoptimizer clusterizer、position remap、material domain、同 LOD partition、seam/attribute protect lock、attribute-aware simplify、显式 sloppy/permissive fallback、refine/error propagation、per-LOD BVH8 + top BVH、coarse-first、Group page-local、完整 bootstrap cut、256 KiB independent decoded Page。
 - Web differences: Range/glTF accessor canonicalization 在 Worker TS 边界形成 bounded canonical binary，保留 interleaved stride、normalized integer、index、material alpha/double-sided 和 canonical defaults；超过窗口的单 primitive 在 Nyx entry 前按 `morton-radix-prefix-v1` 切为 triangle-owned domains，边界 vertex复制且保留全部 attribute/seam 值，同一 catalog primitive因此可映射多个 Product asset。WASM 返回 Product tables、content-manifest identity evidence 和 page handle，只有取得 whole-page output credit 才逐页拷到 exclusive `ArrayBuffer`，并在 adapter 侧校验 decoded page hash。`WebCookWorkerHost` 只在 Dedicated Worker 侧持有 CPU/WASM cooker，`WebCookWorkerEntry` 在 module 初始化期间有界队列命令，再转发 descriptor/page Transferable，并在 session generation/cancel/failure 时释放 source/handle；不先写 OEGPACK，不把 WASM memory/SAB 当 transferable，不创建 GPU object。Emscripten 6.0.9 产物已入库并经 `createDefaultWebCookWorker` 接入 Dedicated Worker，admission/residency 已接通 `GeometryProductAdmissionController`；普通 primitive 仍是一 domain/asset，spatial shard 是一 domain/asset；两者保证 GPU per-instance material 单值，与 Native importer “一 mesh 一 asset（合并兼容 domain）” 粒度不同但共用同一 Product ABI。
 - Fallback/lifecycle: input/recipe/reserved/padding/index/finite/budget 错误整体 fail closed；opaque handle 在 generation cancel/failure 时整体销毁，未 offer descriptor/page 不允许进入 admission。`portable-pool` 通过 `WebCookWorkerPool` 固定 session generation ownership，Worker crash/messageerror 使 generation 失效并补建 replacement slot；`WebCookClient` 对 source/WASM/output 做 page-global reservation 与统一释放。pthread 变体已构建到 `wasm/vendor/threads/`，仅在 `crossOriginIsolated && SharedArrayBuffer` capability gate 通过时选择，未通过时显式 fallback 到 `portable-single`；真实部署握手仍需浏览器 smoke。
 - Local validation: Native ABI oracle 对同一 canonical cube 连续 cook 两次并逐 section/page byte compare；C++/TS canonical + recipe bytes 共用 SHA-256 golden；覆盖 length、normal declaration、non-finite、index 和 budget negative case。Emscripten build、Dedicated Worker、Range coalescing 与 Nyx 三腿 differential corpus 已交付；`node tools/vibe.mjs case glb-web-product --run` 用真实 Dungeon GLB（798 mesh / 25 material）在 Chrome 跑通并做 HDR 像素覆盖率断言（region 256、linear-HDR luminance > 0.02、门禁为 `litPixels >= 64`；实测值随 revision 变化，`a6b730a` 上为 12023/65536）。Worker crash/OOM、portable-pool/pthread 与 THIRD_PARTY 之外的性能证据仍属于后续阶段。
 
-## GEO-NYX-VIRTUAL-RUNTIME · Product V1 hierarchy/address consumer（移植中）
+## GEO-VIRTUAL-RUNTIME · Product V1 hierarchy/address consumer（移植中）
 
 - Local owner/source: `engine/src/gpu/GeometryProductGpuAbiV1.ts`、`VirtualGeometryResidency.ts`、`engine/src/shaders/virtual_geometry_product.ts`、`hierarchical_work_generation.ts`、`engine/src/render/HierarchicalWorkGenerator.ts`。已接通 `MeshletWorkCandidate`、bucket raster、VisibilityKey 与 Sparse Shading（main + packed CSM），是 production consumer。
 - Upstream: 用户提供的本地 Nyx 只读快照，无可验证 `.git` metadata；声明 commit 仅作线索。2026-09-16 复核并记录全部 7 个 Nyx 源文件的 SHA-256：`MiniEngine/Model/MeshletBuilder.cpp` `b749346382b0f9a1574f0c0566a2860bff2acfbc6521df6f153a42653c81e84a`、`MiniEngine/Model/ModelConvert.cpp` `8bdf016e0f36e70f0c1aa46d679ab0e1b4f57ea30e0748a6549675620cc8a059`、`MiniEngine/Model/MeshletStructs.h` `1edfaa25d2e12067b98d93599142b110e2509be96471fa09a00b029484ef9b23`、`MiniEngine/Model/GeometryStreaming.cpp` `acb3aa4786eb6367e92b99e9e295c83e0aade516d59578f23ff38496f838a072`、`MiniEngine/Model/GeometryStreaming.h` `4bee73ffc0c29ad7670bb7c5ac1567a281b3f33271adfc534d834dc88897c264`、`MiniEngine/Model/Shaders/DAGCull.slang` `6534dd8794248d693acd07488653a625df3b4fac11117f96537a43857dcfee7e`、`MiniEngine/Model/Shaders/VBufferMesh.slang` `9f374a2437d5ab939ae4d98289c150097bdab17305191ff97abf3fd1d13c621d`。CMake 与两个 Web/Native build 脚本在编译前强制复核这些 hash，任一变化即暂停并要求重新审查。
@@ -96,27 +118,27 @@ S6 changes only production ownership and entry topology; it does not replace or 
 
 §18.4 硬门禁的落点（允许布局/ID/压缩字节不同，几何合同必须一致）：
 
-- **source provenance**：见 `GEO-NYX-OEG3` / `GEO-NYX-WEB-COOKER` 的本地快照、核验日期与 SHA-256；CMake 与两个 build 脚本在编译前强制复核 7 个 Nyx 源 hash。
+- **source provenance**：见 `GEO-OFFLINE-COOKER` / `GEO-WEB-COOKER` 的本地快照、核验日期与 SHA-256；CMake 与两个 build 脚本在编译前强制复核 7 个 Nyx 源 hash。
 - **function map**：同两条目的 Function map 表，逐函数对应到 EEngine native/WASM/WGSL 实现。
-- **invariant checklist**：`engine/tests/oracle/nyx-differential-corpus.test.mjs` 的 `assertNyxInvariants` 检查 meshlet 顶点/三角形上限、非空 Product、完整 bootstrap cut、有限 parent error、有序 asset bounds；`summarize()` 另外断言每个 Group 的 payload 完全落在一个 Page 内。
+- **invariant checklist**：`engine/tests/oracle/geometry-differential-corpus.test.mjs` 的 `assertGeometryInvariants` 检查 meshlet 顶点/三角形上限、非空 Product、完整 bootstrap cut、有限 parent error、有序 asset bounds；`summarize()` 另外断言每个 Group 的 payload 完全落在一个 Page 内。
 - **differential corpus**：同一条确定性 GLB 分别由 **Native Offline Cooker（cgltf + native importer）** 与 **Web Runtime（Web canonicalizer + pinned WASM cooker）** cook，比较 recipe hash、asset/hierarchy/group 计数、bootstrap cut 大小、asset bounds（1e-3 容差）与 max meshlet 顶点/三角形；两者必须等价。
 - **negative corpus**：见下表。
 - **运行证据**：`node tools/vibe.mjs case glb-web-product --run`（真实 Dungeon GLB、Chrome、HDR 覆盖率断言、accepted）。
 
 | 负例 | 落点 |
 | --- | --- |
-| 非法 meshlet 上限 / 空 Product / 缺 bootstrap / 非有限 error / 反向 bounds | `nyx-differential-corpus.test.mjs` |
-| 跨页 Group | `nyx-differential-corpus.test.mjs` |
+| 非法 meshlet 上限 / 空 Product / 缺 bootstrap / 非有限 error / 反向 bounds | `geometry-differential-corpus.test.mjs` |
+| 跨页 Group | `geometry-differential-corpus.test.mjs` |
 | header/metadata/compressed bytes/logical link corruption | `oegpack-v4.test.mjs` |
 | stale generation / duplicate / retry / budget / abort | `geometry-page-scheduler.test.mjs`、`geometry-product-admission.test.mjs` |
 | overflow（output / readback / demand） | `web-cook-budget.test.mjs`、`geometry-page-demand-abi.test.mjs` |
 | 取消 / 回滚 / replacement / device-loss recovery | `geometry-product-admission.test.mjs`、`virtual-geometry-product.test.mjs` |
 | 缺页 fallback / eviction / retiring slot | `virtual-geometry-product.test.mjs`、`geometry-page-streaming-runtime.test.mjs` |
 
-**第五步已完成（保留平台边界）**：`build-nyx-reference-harness.mjs` 在只读临时目录中原字节编译并运行 Nyx `MeshletBuilder.cpp`，输出真实 groups/hierarchy/meshlets、空输入拒绝、确定性、bounds、infinity error-sentinel、attribute seam lock 与 sloppy fallback；`build-nyx-model-convert-reference-harness.mjs` 抽取并运行原版 `WalkGraph`、`ParallelCompileMeshes`、`BuildModel`，验证节点/实例/相机、共享 mesh 去重、scene 拒绝与临时源队列；`SaveModel` 的原版接受/zero-draw/越页/cleanup 分支做 source-audit，未把 Windows DX12 file-mapping 字节布局当 WebGPU oracle。原版 GPU shader 由 Nyx Slang 2026.10 编译到 SPIR-V 并反射 entry point，随后由 WebGPU 浏览器 counter/readback 验证对应语义。三者都不把 EEngine port 当 Nyx oracle，该历史结论于 2026-09-29 撤回：source harness 完成不证明 production parity，previous-HZB two-pass recovery 尚缺；不宣称原版 DX12 MiniEngine 整体构建或跨 API 字节相同。
+**第五步已完成（保留平台边界）**：`build-geometry-meshlet-reference-harness.mjs` 在只读临时目录中原字节编译并运行 Nyx `MeshletBuilder.cpp`，输出真实 groups/hierarchy/meshlets、空输入拒绝、确定性、bounds、infinity error-sentinel、attribute seam lock 与 sloppy fallback；`build-geometry-model-reference-harness.mjs` 抽取并运行原版 `WalkGraph`、`ParallelCompileMeshes`、`BuildModel`，验证节点/实例/相机、共享 mesh 去重、scene 拒绝与临时源队列；`SaveModel` 的原版接受/zero-draw/越页/cleanup 分支做 source-audit，未把 Windows DX12 file-mapping 字节布局当 WebGPU oracle。原版 GPU shader 由 Nyx Slang 2026.10 编译到 SPIR-V 并反射 entry point，随后由 WebGPU 浏览器 counter/readback 验证对应语义。三者都不把 EEngine port 当 Nyx oracle，该历史结论于 2026-09-29 撤回：source harness 完成不证明 production parity，previous-HZB two-pass recovery 尚缺；不宣称原版 DX12 MiniEngine 整体构建或跨 API 字节相同。
 
 ### 第五步机器校验产物（2026-09-19）
 
-七项 Nyx 源 hash、函数级映射、真实 consumer、WebGPU 适配、fallback 和 oracle 状态统一维护在 [`nyx-function-map.json`](./nyx-function-map.json)。`npm run audit:nyx-function-map` 只读取清单中的七个 Nyx 源文件，同时校验生产 WGSL 语义 token、GPU counter 和 validation case。当前 `referenceHarness.status` 为 `verified-source-harnesses`，`notExternalAlgorithmComplete` 为 `false`，第五步可标记 `External Algorithm Complete`。
+七项 Nyx 源 hash、函数级映射、真实 consumer、WebGPU 适配、fallback 和 oracle 状态统一维护在 [`geometry-function-map.json`](./geometry-function-map.json)。`npm run audit:geometry-function-map` 只读取清单中的七个 Nyx 源文件，同时校验生产 WGSL 语义 token、GPU counter 和 validation case。当前 `referenceHarness.status` 为 `verified-source-harnesses`，`notExternalAlgorithmComplete` 为 `false`，第五步可标记 `External Algorithm Complete`。
 
-`nyx-differential-corpus.test.mjs` 现在运行独立 Nyx MeshletBuilder/ModelConvert harness，并覆盖 seam/fallback、Web Cook determinism、Native/Web/Nyx 三腿结构、DAG/层次可达性、asset bounds containment、bootstrap identity；`validation/cases/virtual-product-production/main.ts` 的真实 Chrome 证据覆盖两页 Product bootstrap、缺页遍历、ancestor fallback、GPU queue/VisibilityKey counters，`virtual-geometry-component` 覆盖注入 overflow 的真实 GPU readback。malformed Product、stale generation 和 cancel 负例仍由对应 Product/page/cook targeted tests 覆盖；正式 GPU 性能与原版 DX12 整体工程运行不在本步声明范围。
+`geometry-differential-corpus.test.mjs` 现在运行独立 Nyx MeshletBuilder/ModelConvert harness，并覆盖 seam/fallback、Web Cook determinism、Native/Web/Nyx 三腿结构、DAG/层次可达性、asset bounds containment、bootstrap identity；`validation/cases/virtual-product-production/main.ts` 的真实 Chrome 证据覆盖两页 Product bootstrap、缺页遍历、ancestor fallback、GPU queue/VisibilityKey counters，`virtual-geometry-component` 覆盖注入 overflow 的真实 GPU readback。malformed Product、stale generation 和 cancel 负例仍由对应 Product/page/cook targeted tests 覆盖；正式 GPU 性能与原版 DX12 整体工程运行不在本步声明范围。

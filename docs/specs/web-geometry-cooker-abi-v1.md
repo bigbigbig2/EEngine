@@ -2,7 +2,9 @@
 id: specs/web-geometry-cooker-abi-v1
 state: current
 verifies:
-  - engine/src
+  files:
+    - engine/src/assets/web-cook/wasm/WebGeometryCookerAbi.ts
+    - engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp
 ---
 # Web Geometry Cooker ABI V1
 
@@ -16,7 +18,7 @@ ABI major 7，仅接受7；SoA4输出改变recipe及Product身份，旧模块/by
 
 ## Contract
 
-本 ABI 只跨 `Dedicated Worker TypeScript <-> browser-first WASM` 边界。它把一个或多个已经按 glTF 语义 canonicalize 的 material domain 交给 Nyx geometry builder，并返回 `Geometry Product V1` 的 `eengine-vg-v3-soa4-query3` tables/pages。它不接受路径或 URL，不读取虚拟文件系统，不生成 OEGPACK，不创建 GPU object，也不拥有 Runtime publication。
+本 ABI 只跨 `Dedicated Worker TypeScript <-> browser-first WASM` 边界。它把一个或多个已经按 glTF 语义 canonicalize 的 material domain 交给 Web geometry builder，并返回 `Geometry Product V1` 的 `eengine-vg-v3-soa4-query3` tables/pages。它不接受路径或 URL，不读取虚拟文件系统，不生成 OEGPACK，不创建 GPU object，也不拥有 Runtime publication。
 
 cook 分两个可分离阶段。descriptor 阶段只冻结完整 ID graph（page count、每 PageID identity、page-to-Group 映射、activation cut），不产生任何 page payload；payload 阶段按 PageID 推进并把已就绪的页拷出。两阶段必须共用同一份装箱与 identity 推导实现，因此对同一输入，单体式入口与两阶段入口必须在 descriptor section 和逐页 payload 上 byte-identical。所有整数和 f32 都是 little-endian。所有 offset 从输入 buffer 起点计算；section 按下述顺序紧密排列并 16-byte 对齐；padding 必须为零。计数、offset 和总长度是 u32，任何乘加溢出均拒绝。
 
@@ -87,7 +89,7 @@ Recipe 固定 96 bytes，magic 为 `OEWGRCP\0`，version = 7，bytes = 96。其�
 92 reserved u32 = 0
 ```
 
-字符串型算法身份固定为 `GeometryCookRecipeV4` 的 Nyx/SoA4 constants；WASM 用 production-authoritative `ValidateRecipe()` 和 `CanonicalRecipeJson()`，返回其 SHA-256。Web/Native 若使用相同 recipe profile，recipe hash 必须相同；Product/Page 字节不因此要求跨 producer 相同。
+字符串型算法身份固定为 `GeometryCookRecipeV4` 的 EEngine/SoA4 constants；WASM 用 production-authoritative `ValidateRecipe()` 和 `CanonicalRecipeJson()`，返回其 SHA-256。Web/Native 若使用相同 recipe profile，recipe hash 必须相同；Product/Page 字节不因此要求跨 producer 相同。
 
 ### Result ownership and sections
 
@@ -135,13 +137,13 @@ ABI major 2 额外提供一个只属于 descriptor 阶段的增量 builder：
 - `eengine_web_geometry_cook_builder_finish(builder)` 消费 builder，冻结一个与相同 domain 顺序的单次 `cook_plan` 等价的 Product plan；空 builder 必须失败；
 - `eengine_web_geometry_cook_builder_destroy(builder)` 只释放尚未 finish 的 builder。
 
-window 边界不得改变 domain 顺序、asset index、Nyx cook recipe、hierarchy、Group、Page 或 identity 语义。builder 可以跨 window 保留完成后的 `CookedAssetV3`/serialized Group 状态；那部分生命周期由 ADR-0018 Phase D cook-and-spill 收口，不得被误报为 Phase B 已消除。Phase B 只保证不保留 full-scene source/canonical/decoded canonical payload。
+window 边界不得改变 domain 顺序、asset index、geometry cook recipe、hierarchy、Group、Page 或 identity 语义。builder 可以跨 window 保留完成后的 `CookedAssetV3`/serialized Group 状态；那部分生命周期由 ADR-0018 Phase D cook-and-spill 收口，不得被误报为 Phase B 已消除。Phase B 只保证不保留 full-scene source/canonical/decoded canonical payload。
 
 `maxSourceWindowBytes` 与 `maxCanonicalWindowBytes` 是 Worker owner budget，不是总资产 admission limit。Catalog 继续报告 total `sourceBytes`；全局 ledger 只预留 `min(total sourceBytes, maxSourceWindowBytes)`。window planner 必须按稳定 catalog 顺序生成同时满足 source/canonical budget 和 [Product Work Budget V1](./web-geometry-product-work-budget-v1.md) triangle/vertex/domain limits 的窗口。单个 primitive 自身超过任一预算时由 [Web Geometry Spatial Shard V1](./web-geometry-spatial-shard-v1.md) 先形成 bounded triangle-owned domains，禁止因 indexed canonical 较小而绕过 sharding。
 
-Coordinator 的 `WebRuntimeCooker.estimateLiveSourceBytes(units)` 是可选的 live-source admission 契约。实现该方法的 producer 必须返回一次 cook 调用期间的 bounded source-window 上限，而不是这些 units 的完整 accessor range 总量；Coordinator 用它填充 bootstrap/refinement progress，并把该上限与 `maxSourceBytes`、`maxWasmBytes` 做 fail-closed 校验。未实现该方法的 producer 按完整 range 估算，但不把 catalog 总字节重复记入 source ledger；仅当完整估算超过 WASM budget 时，giant primitive 才在 cooker entry 前拒绝。Nyx Web Runtime Cooker 返回 `min(maxSourceWindowBytes, total unit ranges)`，空间分片在真正读取前仍由其 planner 维持同一 bounded window。
+Coordinator 的 `WebRuntimeCooker.estimateLiveSourceBytes(units)` 是可选的 live-source admission 契约。实现该方法的 producer 必须返回一次 cook 调用期间的 bounded source-window 上限，而不是这些 units 的完整 accessor range 总量；Coordinator 用它填充 bootstrap/refinement progress，并把该上限与 `maxSourceBytes`、`maxWasmBytes` 做 fail-closed 校验。未实现该方法的 producer 按完整 range 估算，但不把 catalog 总字节重复记入 source ledger；仅当完整估算超过 WASM budget 时，giant primitive 才在 cooker entry 前拒绝。Web Geometry Runtime Cooker 返回 `min(maxSourceWindowBytes, total unit ranges)`，空间分片在真正读取前仍由其 planner 维持同一 bounded window。
 
-## Nyx function map
+## Upstream geometry function map
 
 | Nyx source | Web implementation | Retained behavior |
 | --- | --- | --- |
@@ -175,7 +177,7 @@ asset count 校验；普通 Product 使用不重复 catalog index，Phase C spat
 
 ## Failure and lifecycle
 
-- canonical corruption、非 finite 数据、非法 material/attribute flags、越界 index、recipe mismatch、预算不足或 Nyx validation failure：返回失败，不产生 handle/page/descriptor。
+- canonical corruption、非 finite 数据、非法 material/attribute flags、越界 index、recipe mismatch、预算不足或 geometry validation failure：返回失败，不产生 handle/page/descriptor。
 - Worker cancel/crash/OOM：销毁或遗弃整个 session generation 的 handle；已 active 的旧 Product 不受影响。
 - section copy 要求 destination exact-sized；unknown section/index 和 released handle fail closed。
 - ABI-v2 实现可以额外导出 `eengine_web_geometry_cook_release_page(handle, pageId)`

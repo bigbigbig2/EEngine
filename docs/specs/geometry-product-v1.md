@@ -2,7 +2,9 @@
 id: specs/geometry-product-v1
 state: current
 verifies:
-  - engine/src
+  files:
+    - engine/src/assets/geometry-product/GeometryProductV1.ts
+    - engine/src/assets/web-cook/WebGeometryRuntimeCooker.ts
 ---
 # Geometry Product V1
 
@@ -32,7 +34,7 @@ V1 同时冻结 page identity 的推导语义与两阶段 cook 的对外可分�
 - revision 的 `replaces` 指向被替换 revision 的完整 ProductID，替换链的身份由它维持，而不是由 provisional ID 的字节值维持；
 - consumer 必须仍按 `(ProductID, revision)` 定位 revision，provisional 与否不改变 demand、residency 与 eviction 的既有语义。
 
-Web Runtime Cooker 的 provisional producer version 由 `NYX_WEB_RUNTIME_PLAN_PRODUCER_VERSION` 导出；变更它会同时改变 provisional ProductID，因此必须视为 cache-invalidating 变更。
+Web Runtime Cooker 的 provisional producer version 由 `WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION` 导出；变更它会同时改变 provisional ProductID，因此必须视为 cache-invalidating 变更。
 
 ## Nyx Provenance 与移植合同
 

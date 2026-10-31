@@ -2,7 +2,7 @@
 
 export const GEOMETRY_COOK_RECIPE_VERSION = 2;
 export const GEOMETRY_COOK_RECIPE_V4_VERSION = 4;
-export const NYX_GEOMETRY_REFERENCE_COMMIT = "bc7e5b1e51f6b3b8af4771db81ffaa714fcbe64b";
+export const UPSTREAM_GEOMETRY_REFERENCE_COMMIT = "bc7e5b1e51f6b3b8af4771db81ffaa714fcbe64b";
 export const MESHOPTIMIZER_COOKER_COMMIT = "73583c335e541c139821d0de2bf5f12960a04941";
 export const BEVY_MESHLET_REFERENCE_COMMIT = "5f8270f2e049f90139a503d1e930070d926f9427";
 
@@ -18,7 +18,7 @@ export interface GeometryCookRecipeV4 {
   readonly instanceSemantics: "cast-receive-explicit-v1";
   readonly recipeVersion: 4;
   readonly meshoptimizerRevision: string;
-  readonly hierarchyAlgorithmVersion: "nyx-hierarchy-v4.1-conservative-spheres";
+  readonly hierarchyAlgorithmVersion: "eengine-geometry-hierarchy-v4.1-conservative-spheres";
   readonly meshletMaxVertices: number;
   readonly meshletMinTriangles: number;
   readonly meshletMaxTriangles: number;
@@ -51,7 +51,7 @@ export function createGeometryCookRecipeV4(input: Partial<GeometryCookRecipeV4> 
     instanceSemantics: "cast-receive-explicit-v1",
     recipeVersion: 4,
     meshoptimizerRevision: "meshoptimizer-1.3-9e1f07b159d3",
-    hierarchyAlgorithmVersion: "nyx-hierarchy-v4.1-conservative-spheres",
+    hierarchyAlgorithmVersion: "eengine-geometry-hierarchy-v4.1-conservative-spheres",
     meshletMaxVertices: 64,
     meshletMinTriangles: 32,
     meshletMaxTriangles: 128,
@@ -83,7 +83,7 @@ export function createGeometryCookRecipeV4(input: Partial<GeometryCookRecipeV4> 
     recipe.recipeVersion !== 4 ||
     recipe.instanceSemantics !== "cast-receive-explicit-v1" ||
     recipe.vertexProfileVersion !== "static-pbr-soa-f32-v8" ||
-    recipe.hierarchyAlgorithmVersion !== "nyx-hierarchy-v4.1-conservative-spheres"
+    recipe.hierarchyAlgorithmVersion !== "eengine-geometry-hierarchy-v4.1-conservative-spheres"
   )
     throw new RangeError("invalid GeometryCookRecipeV4 identity");
   assertIntegerInRange(recipe.meshletMaxVertices, 3, 128, "meshletMaxVertices");

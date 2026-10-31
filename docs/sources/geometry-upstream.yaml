@@ -1,5 +1,5 @@
 schemaVersion: 1
-id: nyx-geometry
+id: geometry-upstream
 kind: algorithm-ledger
 upstream:
   name: Nyx
@@ -8,10 +8,10 @@ upstream:
 license: See docs/porting/geometry.md and the upstream license at the pinned revision.
 localOwners:
   - engine/tools/asset-core
-  - engine/tools/eengine-web-geometry-cooker
+  - engine/tools/web-geometry-cooker
   - engine/src/assets/web-cook
   - engine/src/gpu/VirtualGeometryResidency.ts
-sourceMap: docs/porting/nyx-function-map.json
+sourceMap: docs/porting/geometry-function-map.json
 retainedInvariants:
   - Product identity and page ranges remain stable across Web and Offline producers.
   - Visible-first bootstrap is admitted before background demand.
@@ -21,7 +21,7 @@ differences:
   - Web runtime uses TypeScript/WASM and WebGPU resource lifecycles.
   - Offline cooker uses native memory and file IO.
 validation:
-  - engine/tests/oracle/nyx-differential-corpus.test.mjs
+  - engine/tests/oracle/geometry-differential-corpus.test.mjs
   - engine/tests/contract/geometry-product-multi-runtime.test.mjs
   - engine/tests/oracle/current-hzb-late-recheck.test.mjs
   - docs/VALIDATION.md

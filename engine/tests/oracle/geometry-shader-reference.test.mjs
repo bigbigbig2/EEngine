@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 
-test("pinned original Nyx Slang entry points compile and reflect independently", () => {
-  const result = spawnSync(process.execPath, ["tools/build-nyx-shader-reference-harness.mjs"], {
+test("pinned upstream Slang entry points compile and reflect independently", () => {
+  const result = spawnSync(process.execPath, ["tools/build-geometry-shader-reference-harness.mjs"], {
     cwd: process.cwd(),
     encoding: "utf8",
     timeout: 120_000,

@@ -9,19 +9,23 @@ import { compilerProbe } from "./native-compiler.mjs";
 const toolsDir = dirname(fileURLToPath(import.meta.url));
 const engineDir = dirname(toolsDir);
 const repoDir = dirname(engineDir);
-const nyxRoot = resolve(process.env.NYX_SOURCE_DIR ?? "D:/Nyx-main");
+const upstreamGeometrySource = process.env.UPSTREAM_GEOMETRY_SOURCE_DIR;
+if (!upstreamGeometrySource?.trim()) {
+  throw new Error("Set UPSTREAM_GEOMETRY_SOURCE_DIR to the pinned upstream checkout; see docs/porting/geometry.md");
+}
+const upstreamGeometryRoot = resolve(upstreamGeometrySource);
 const probe = compilerProbe();
 if (!probe.usable) throw new Error(`原生构建缺少可用工具链：${probe.reason}`);
 const compiler = probe.compiler;
-const driver = join(toolsDir, "nyx-reference", "nyx_reference_main.cpp");
-const sourceRoot = join(nyxRoot, "MiniEngine", "Model");
-const meshoptimizerRoot = join(nyxRoot, "MiniEngine", "ThirdParty", "meshoptimizer");
+const driver = join(toolsDir, "geometry-reference", "geometry_meshlet_reference_main.cpp");
+const sourceRoot = join(upstreamGeometryRoot, "MiniEngine", "Model");
+const meshoptimizerRoot = join(upstreamGeometryRoot, "MiniEngine", "ThirdParty", "meshoptimizer");
 // The header hash is checked by the source manifest; the generated harness only
 // needs to verify the source implementation byte-for-byte before copying it.
 const meshletBuilderBytes = await readFile(join(sourceRoot, "MeshletBuilder.cpp"));
 const meshletBuilderHash = createHash("sha256").update(meshletBuilderBytes).digest("hex");
 if (meshletBuilderHash !== "b749346382b0f9a1574f0c0566a2860bff2acfbc6521df6f153a42653c81e84a") {
-  throw new Error(`Nyx MeshletBuilder.cpp hash mismatch: ${meshletBuilderHash}`);
+  throw new Error(`upstream MeshletBuilder.cpp hash mismatch: ${meshletBuilderHash}`);
 }
 
 const vectorStub = `#pragma once
@@ -83,7 +87,7 @@ inline float F16ToF32(std::uint32_t bits) {
   if (exponent == 31) return mantissa ? std::numeric_limits<float>::quiet_NaN() : (sign ? -INFINITY : INFINITY);
   return std::ldexp(1.0f + static_cast<float>(mantissa) / 1024.0f, static_cast<int>(exponent) - 15) * (sign ? -1.0f : 1.0f);
 }
-#define ASSERT(condition, ...) do { if (!(condition)) throw std::runtime_error("Nyx reference assertion failed"); } while (0)
+#define ASSERT(condition, ...) do { if (!(condition)) throw std::runtime_error("upstream reference assertion failed"); } while (0)
 `;
 
 const utilityStub = `#pragma once
@@ -127,8 +131,8 @@ const modelStub = `#pragma once
 `;
 
 const executionStub = `#pragma once
-#ifndef EENGINE_NYX_EXECUTION_STUB
-#define EENGINE_NYX_EXECUTION_STUB
+#ifndef EENGINE_GEOMETRY_REFERENCE_EXECUTION_STUB
+#define EENGINE_GEOMETRY_REFERENCE_EXECUTION_STUB
 namespace std::execution { struct sequenced_policy {}; inline constexpr sequenced_policy seq{}; }
 namespace std { template <typename It, typename Fn> It for_each(execution::sequenced_policy, It first, It last, Fn fn) { for (; first != last; ++first) fn(*first); return first; } }
 #endif
@@ -145,7 +149,7 @@ async function run(command, args, cwd, capture = false) {
   });
 }
 
-const work = await mkdtemp(join(tmpdir(), "eengine-nyx-reference-"));
+const work = await mkdtemp(join(tmpdir(), "eengine-geometry-meshlet-reference-"));
 try {
   const modelDir = join(work, "Model");
   const coreMathDir = join(work, "Core", "Math");
@@ -163,7 +167,7 @@ try {
   await writeFile(join(modelDir, "Model.h"), modelStub);
 
   const optimizerSources = ["allocator.cpp", "clusterizer.cpp", "indexanalyzer.cpp", "indexcodec.cpp", "indexgenerator.cpp", "overdrawoptimizer.cpp", "partition.cpp", "quantization.cpp", "rasterizer.cpp", "simplifier.cpp", "spatialorder.cpp", "stripifier.cpp", "vcacheoptimizer.cpp", "vertexcodec.cpp", "vertexfilter.cpp", "vfetchoptimizer.cpp"].map(name => join(meshoptimizerRoot, name));
-  const executable = join(work, process.platform === "win32" ? "nyx-reference.exe" : "nyx-reference");
+  const executable = join(work, process.platform === "win32" ? "geometry-reference.exe" : "geometry-reference");
   const standard = process.platform === "win32" && compiler.toLowerCase().includes("mingw") ? "c++2a" : "c++20";
   await run(compiler, [`-std=${standard}`, "-O2", "-fno-fast-math", "-ffp-contract=off", "-DNOMINMAX", `-I${modelDir}`, `-I${coreDir}`, `-I${meshoptimizerRoot}`, join(modelDir, "MeshletBuilder.cpp"), driver, ...optimizerSources, "-o", executable], repoDir);
   const result = await run(executable, [], repoDir, true);

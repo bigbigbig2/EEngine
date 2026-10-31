@@ -1,7 +1,7 @@
 # Third-party notices for eengine-asset-cooker
 
 The build verifies and consumes sources from the local Nyx source tree selected
-by `NYX_SOURCE_DIR` (default `D:/Nyx-main`). The resulting native binary contains
+by the explicitly configured `UPSTREAM_GEOMETRY_SOURCE_DIR`. The resulting native binary contains
 or derives from the following works.
 
 ## Nyx / MiniEngine

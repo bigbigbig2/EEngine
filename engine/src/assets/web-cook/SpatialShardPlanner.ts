@@ -482,7 +482,7 @@ export async function canonicalizeGlbPrimitiveSpatialShardIndicesV1(
   return canonicalizeSelectedTriangles(unit, shard, selected, reader, maxSourceWindowBytes);
 }
 
-/** Converts one planned shard to one independent Nyx canonical material domain. */
+/** Converts one planned shard to one independent Web geometry canonical material domain. */
 export async function canonicalizeGlbPrimitiveSpatialShardV1(
   unit: GlbCookPrimitive,
   set: GlbSpatialShardSetV1,

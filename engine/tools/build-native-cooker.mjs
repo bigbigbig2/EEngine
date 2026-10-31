@@ -10,7 +10,11 @@ import { compilerProbe, NATIVE_COOKER_PATH } from "./native-compiler.mjs";
 const toolsDir = dirname(fileURLToPath(import.meta.url));
 const engineDir = dirname(toolsDir);
 const coreDir = join(toolsDir, "asset-core");
-const nyxRoot = resolve(process.env.NYX_SOURCE_DIR ?? "D:/Nyx-main");
+const upstreamGeometrySource = process.env.UPSTREAM_GEOMETRY_SOURCE_DIR;
+if (!upstreamGeometrySource?.trim()) {
+  throw new Error("Set UPSTREAM_GEOMETRY_SOURCE_DIR to the pinned upstream checkout; see docs/porting/geometry.md");
+}
+const upstreamGeometryRoot = resolve(upstreamGeometrySource);
 const probe = compilerProbe();
 if (!probe.usable) throw new Error(`原生构建缺少可用工具链：${probe.reason}`);
 const compiler = probe.compiler;
@@ -30,9 +34,9 @@ const requiredHashes = new Map([
 ]);
 
 for (const [relative, expected] of requiredHashes) {
-  const bytes = await readFile(join(nyxRoot, relative));
+  const bytes = await readFile(join(upstreamGeometryRoot, relative));
   const actual = createHash("sha256").update(bytes).digest("hex");
-  if (actual !== expected) throw new Error(`Nyx source identity mismatch for ${relative}: ${actual}`);
+  if (actual !== expected) throw new Error(`upstream geometry source identity mismatch for ${relative}: ${actual}`);
 }
 
 await mkdir(dirname(output), { recursive: true });
@@ -66,7 +70,7 @@ const args = [
   `-I${join(coreDir, "include")}`,
   `-I${meshoptimizerDir}`,
   `-I${zstd.include}`,
-  `-I${join(nyxRoot, "MiniEngine", "ThirdParty", "cgltf")}`,
+  `-I${join(upstreamGeometryRoot, "MiniEngine", "ThirdParty", "cgltf")}`,
   ...sources,
   "-lpsapi",
   "-o", output,

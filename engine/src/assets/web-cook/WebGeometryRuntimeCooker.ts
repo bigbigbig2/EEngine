@@ -42,8 +42,8 @@ import type {
   WebCookProductTaskTraceListener,
 } from "./ProductTaskTrace.js";
 
-export const NYX_WEB_RUNTIME_PRODUCER_ID = "eengine-nyx-web-runtime";
-export const NYX_WEB_RUNTIME_PRODUCER_VERSION = "nyx-b749346382b0-web-cooker-abi7-soa4-product-query3-scope";
+export const WEB_GEOMETRY_RUNTIME_PRODUCER_ID = "eengine-web-geometry-runtime";
+export const WEB_GEOMETRY_RUNTIME_PRODUCER_VERSION = "eengine-web-geometry-cooker-abi7-soa4-product-query3-scope";
 /**
  * Producer version for plan-backed revisions.
  *
@@ -52,7 +52,7 @@ export const NYX_WEB_RUNTIME_PRODUCER_VERSION = "nyx-b749346382b0-web-cooker-abi
  * PENDING. Folding the phase into the version keeps the two phases from ever
  * claiming the same identity for different evidence.
  */
-export const NYX_WEB_RUNTIME_PLAN_PRODUCER_VERSION = "nyx-b749346382b0-web-cooker-abi7-soa4-plan-query3-scope";
+export const WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION = "eengine-web-geometry-cooker-abi7-soa4-plan-query3-scope";
 export const WEB_COOK_DEFAULT_MAX_TRIANGLES_PER_PRODUCT = 128 * 1024;
 export const WEB_COOK_DEFAULT_MAX_VERTICES_PER_PRODUCT = 512 * 1024;
 export const WEB_COOK_DEFAULT_MAX_DOMAINS_PER_PRODUCT = 64;
@@ -64,7 +64,7 @@ export const WEB_COOK_DEFAULT_MAX_DOMAINS_PER_PRODUCT = 64;
  */
 const DEFAULT_BOOTSTRAP_RECIPE: Partial<GeometryCookRecipeV4> = Object.freeze({ minimumLodReduction: 0.35 });
 
-export interface NyxWebRuntimeCookerOptions {
+export interface WebGeometryRuntimeCookerOptions {
   readonly recipe?: Partial<GeometryCookRecipeV4>;
   readonly maxCanonicalInputBytes: number;
   readonly maxSourceWindowBytes?: number;
@@ -86,7 +86,7 @@ export interface NyxWebRuntimeCookerOptions {
   readonly sessionGeneration?: number;
 }
 
-export interface NyxWebRuntimeCookerEvidence {
+export interface WebGeometryRuntimeCookerEvidence {
   readonly [key: string]: number;
   readonly maxSourceWindowBytes: number;
   readonly maxCanonicalWindowBytes: number;
@@ -139,8 +139,8 @@ interface ActiveProductTask {
   terminal: boolean;
 }
 
-/** Browser-first Nyx producer. It owns no GPU object and emits only Product bytes. */
-export class NyxWebRuntimeCooker implements WebRuntimeCooker {
+/** Browser-first Web geometry producer. It owns no GPU object and emits only Product bytes. */
+export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
   readonly requiredIndependentProducts = true;
   readonly #module: EmscriptenWebGeometryCookerModuleV1;
   readonly #recipeInput: ArrayBuffer;
@@ -171,7 +171,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
   #nextProductOrdinal = 0;
   readonly #revisionTasks = new WeakMap<WebCookProductRevision, ActiveProductTask>();
 
-  constructor(module: EmscriptenWebGeometryCookerModuleV1, options: NyxWebRuntimeCookerOptions) {
+  constructor(module: EmscriptenWebGeometryCookerModuleV1, options: WebGeometryRuntimeCookerOptions) {
     if (!Number.isSafeInteger(options.maxCanonicalInputBytes) || options.maxCanonicalInputBytes <= 0)
       throw new RangeError("maxCanonicalInputBytes must be a positive safe integer");
     if (
@@ -210,7 +210,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
     });
   }
 
-  evidence(): NyxWebRuntimeCookerEvidence {
+  evidence(): WebGeometryRuntimeCookerEvidence {
     return Object.freeze({
       maxSourceWindowBytes: this.#maxSourceWindowBytes,
       wasmMemoryBytes: this.#module.HEAPU8.byteLength,
@@ -276,7 +276,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
 
   /**
    * Coordinator admission must use the bounded live source window rather than
-   * the total accessor ranges of a giant primitive. Every Nyx path either fits
+   * the total accessor ranges of a giant primitive. Every Web geometry path either fits
    * in one window or expands the primitive into spatial shards before reading.
    */
   estimateLiveSourceBytes(units: readonly GlbCookPrimitive[]): number {
@@ -291,7 +291,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
     units: readonly GlbCookPrimitive[],
     context: WebCookUnitContext,
   ): Promise<WebCookProductRevision> {
-    if (units.length === 0) throw new Error("Nyx Web Product requires at least one GLB primitive");
+    if (units.length === 0) throw new Error("Web geometry Product requires at least one GLB primitive");
     // Product asset index == canonical domain index == catalog primitive index.
     // Re-sort on the catalog's stable key so a priority reorder cannot change
     // the published asset order the scene publication side maps against.
@@ -328,7 +328,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
         units.length,
       );
       // Results are written back by stable unit index, so changing concurrency
-      // cannot change Nyx canonical input order.
+      // cannot change Web geometry canonical input order.
       let nextUnit = 0;
       const worker = async (): Promise<void> => {
         while (true) {
@@ -393,7 +393,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
     sceneAssetIndices: readonly number[],
   ): Promise<readonly PreparedSpatialUnit[]> {
     if (units.length !== sceneAssetIndices.length)
-      throw new Error("Nyx Web spatial source mapping is invalid");
+      throw new Error("Web geometry spatial source mapping is invalid");
     const prepared: PreparedSpatialUnit[] = [];
     for (let index = 0; index < units.length; index++) {
       const unit = units[index]!,
@@ -426,7 +426,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
     context: WebCookUnitContext,
   ): AsyncGenerator<ArrayBuffer> {
     let whole: GlbCookPrimitive[] = [];
-    const flushWhole = async function* (owner: NyxWebRuntimeCooker): AsyncGenerator<ArrayBuffer> {
+    const flushWhole = async function* (owner: WebGeometryRuntimeCooker): AsyncGenerator<ArrayBuffer> {
       if (whole.length === 0) return;
       for (const window of owner.windows(whole)) {
         const canonical = await owner.canonicalizeWindow(window, context);
@@ -506,8 +506,8 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
         this.preparedCanonicalWindows(prepared, context),
         recipeInput,
         {
-          producerId: NYX_WEB_RUNTIME_PRODUCER_ID,
-          producerVersion: `${NYX_WEB_RUNTIME_PLAN_PRODUCER_VERSION};partition=${WEB_SPATIAL_SHARD_PARTITION_VERSION};source=${this.#maxSourceWindowBytes};canonical=${this.#maxCanonicalInputBytes}`,
+          producerId: WEB_GEOMETRY_RUNTIME_PRODUCER_ID,
+          producerVersion: `${WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION};partition=${WEB_SPATIAL_SHARD_PARTITION_VERSION};source=${this.#maxSourceWindowBytes};canonical=${this.#maxCanonicalInputBytes}`,
           sourceIdentityKind: context.source.sourceIdentity.kind,
           sourceIdentityHash: context.source.sourceIdentity.hash,
           signal: context.signal,
@@ -527,7 +527,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
       return this.consumeCanonicalWindow(windows[0]!, context, (canonical) =>
         this.planCanonical(canonical, context, recipeInput, revision, replaces, sceneAssetIndices),
       );
-    const canonicalWindows = async function* (owner: NyxWebRuntimeCooker): AsyncGenerator<ArrayBuffer> {
+    const canonicalWindows = async function* (owner: WebGeometryRuntimeCooker): AsyncGenerator<ArrayBuffer> {
       for (const window of windows) {
         const canonical = await owner.canonicalizeWindow(window, context);
         try {
@@ -538,8 +538,8 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
       }
     };
     return planWasmGeometryProductRevisionWindowsV1(this.#module, canonicalWindows(this), recipeInput, {
-      producerId: NYX_WEB_RUNTIME_PRODUCER_ID,
-      producerVersion: NYX_WEB_RUNTIME_PLAN_PRODUCER_VERSION,
+      producerId: WEB_GEOMETRY_RUNTIME_PRODUCER_ID,
+      producerVersion: WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION,
       sourceIdentityKind: context.source.sourceIdentity.kind,
       sourceIdentityHash: context.source.sourceIdentity.hash,
       signal: context.signal,
@@ -563,8 +563,8 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
     sceneAssetIndices?: readonly number[],
   ): Promise<WasmGeometryProductRevisionV1> {
     return cookWasmGeometryProductRevisionV1(this.#module, canonicalInput, recipeInput, {
-      producerId: NYX_WEB_RUNTIME_PRODUCER_ID,
-      producerVersion: NYX_WEB_RUNTIME_PRODUCER_VERSION,
+      producerId: WEB_GEOMETRY_RUNTIME_PRODUCER_ID,
+      producerVersion: WEB_GEOMETRY_RUNTIME_PRODUCER_VERSION,
       sourceIdentityKind: context.source.sourceIdentity.kind,
       sourceIdentityHash: context.source.sourceIdentity.hash,
       signal: context.signal,
@@ -600,11 +600,11 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
     revision: number,
     replaces?: { readonly productId: Uint8Array; readonly revision: number },
     sceneAssetIndices?: readonly number[],
-    producerVersion = NYX_WEB_RUNTIME_PLAN_PRODUCER_VERSION,
+    producerVersion = WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION,
     partitionIdentity?: string,
   ): Promise<WasmGeometryProductRevisionV1> {
     return planWasmGeometryProductRevisionV1(this.#module, canonicalInput, recipeInput, {
-      producerId: NYX_WEB_RUNTIME_PRODUCER_ID,
+      producerId: WEB_GEOMETRY_RUNTIME_PRODUCER_ID,
       producerVersion,
       partitionIdentity,
       sourceIdentityKind: context.source.sourceIdentity.kind,
@@ -751,7 +751,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
     const catalogIndices = new Map(catalogPrimitives.map((unit, index) => [primitiveKey(unit), index]));
     let ordinary: GlbCookPrimitive[] = [];
     const flushOrdinary = async function* (
-      owner: NyxWebRuntimeCooker,
+      owner: WebGeometryRuntimeCooker,
     ): AsyncGenerator<WasmGeometryProductRevisionV1> {
       if (ordinary.length === 0) return;
       for (const window of owner.windows(ordinary)) {
@@ -778,7 +778,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
             0,
             undefined,
             indices,
-            `${NYX_WEB_RUNTIME_PLAN_PRODUCER_VERSION};partition=canonical-window-v2`,
+            `${WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION};partition=canonical-window-v2`,
             `canonical-window-v2:${indices.join(",")}`,
           );
           owner.completeTaskPhase(task, "wasm-plan");
@@ -803,7 +803,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
       yield* flushOrdinary(this);
       const sceneAssetIndex = catalogIndices.get(primitiveKey(unit));
       if (sceneAssetIndex === undefined)
-        throw new Error("Nyx Web Product shard is not present in the scene catalog");
+        throw new Error("Web geometry Product shard is not present in the scene catalog");
       const spatial = await planGlbPrimitiveSpatialShardsV1(
         unit,
         {
@@ -882,7 +882,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
               0,
               undefined,
               [sceneAssetIndex],
-              `${NYX_WEB_RUNTIME_PLAN_PRODUCER_VERSION};partition=${WEB_SPATIAL_SHARD_PARTITION_VERSION}`,
+              `${WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION};partition=${WEB_SPATIAL_SHARD_PARTITION_VERSION}`,
               `${WEB_SPATIAL_SHARD_PARTITION_VERSION}:${shard.shardId}`,
             );
             this.completeTaskPhase(task, "wasm-plan");
@@ -909,8 +909,8 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
     onRevision: (revision: WebCookProductRevision) => Promise<void>,
     _onFailure?: (error: Error) => void,
   ): Promise<void> {
-    if (units.length === 0) throw new Error("Nyx Web Product requires at least one GLB primitive");
-    if (this.#spillStore === undefined) throw new Error("Nyx Web progressive Product requires a spill store");
+    if (units.length === 0) throw new Error("Web geometry Product requires at least one GLB primitive");
+    if (this.#spillStore === undefined) throw new Error("Web geometry progressive Product requires a spill store");
     const bootstrapKeys = new Set((context.bootstrapUnits ?? [units[0]!]).map(primitiveKey));
     const prioritized = [
       ...units.filter((unit) => bootstrapKeys.has(primitiveKey(unit))),
@@ -946,7 +946,7 @@ export class NyxWebRuntimeCooker implements WebRuntimeCooker {
           throw error;
         }
       }
-      if (offered === 0) throw new Error("Nyx Web Product sharding produced no Products");
+      if (offered === 0) throw new Error("Web geometry Product sharding produced no Products");
     } catch (error) {
       // Independent Products collectively provide the catalog's required
       // coverage. Once any one of them fails, the already-published prefix may

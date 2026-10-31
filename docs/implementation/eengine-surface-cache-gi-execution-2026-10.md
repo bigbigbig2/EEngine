@@ -627,7 +627,7 @@ stash 暂留作历史恢复点，不是当前实现的依赖，也不表示仍�
 
 **已运行验证与保留失败。** query ABI/cook/provider/admission/streaming/directory/lease相关回归 `scgi2-unified-contract-16.log` 为265/265；额外 Nyx runtime cooker ABI6 targeted通过。native cooker、portable/pthread WASM已重建，native Web ABI oracle通过；共享resident decoder与有限域实例八角bounds/负及非均匀缩放GPU验证 `scgi2-unified-geometry-gpu-10.log`通过；`scgi-anchor`刚体/current-previous/abort targeted GPU通过。新增 current-scene 合同 `scgi2-current-scene-contract-02.log` 为16/16；真实 RenderWorld两Product `scgi2-current-scene-production-gpu-03.log`通过，包括新增同command晚到patch提交前拒绝、重新捕获和最后consumer退休。GPU原始记录中的注入abort与既有资源403均保留，未吞掉或当作算法输出。
 
-全仓扩展Node run `scgi2-unified-full-tests-01.log` **没有通过**：发现Nyx runtime旧ABI5测试桩（已改6并targeted重跑通过）及与本轮未改shader对应的旧Nyx函数名来源审计失败；运行到无关BC压缩1024²/2048²参考分别约184s/710s后主动终止尚未完成的4096²用例。不能记为全套通过。current-scene合同首轮误将一次性signal listener在变更前消费，修正测试顺序后重跑；production GPU第二轮运行中改fixture触发harness源码一致性拒绝，固定源码后第三轮通过。所有原始失败保留。当前必需缺项仍是coarse/fine/guard工作集机制、完整场景原子切换与对应压力验收，不能借取消动画范围而关单。
+全仓扩展Node run `scgi2-unified-full-tests-01.log` **没有通过**：发现Web geometry runtime旧ABI5测试桩（已改6并targeted重跑通过）及与本轮未改shader对应的旧Nyx函数名来源审计失败；运行到无关BC压缩1024²/2048²参考分别约184s/710s后主动终止尚未完成的4096²用例。不能记为全套通过。current-scene合同首轮误将一次性signal listener在变更前消费，修正测试顺序后重跑；production GPU第二轮运行中改fixture触发harness源码一致性拒绝，固定源码后第三轮通过。所有原始失败保留。当前必需缺项仍是coarse/fine/guard工作集机制、完整场景原子切换与对应压力验收，不能借取消动画范围而关单。
 
 提交前最终受影响回归 `scgi2-current-scene-regression-01.log` 为287/287，覆盖上述新增current-scene与Native material合同；typecheck、新鲜build:test、完整build通过，docs-verify为0 findings/66 historical warnings，diff whitespace检查通过。所有结果只覆盖所述实现，SCGI-2状态保持实施中。
 

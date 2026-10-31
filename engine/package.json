@@ -18,10 +18,10 @@
     "generate:vg-stress": "node tools/generate-vg-stress.mjs",
     "inspect:glb-workload": "node tools/inspect-glb-workload.mjs",
     "audit:shaders": "node tools/audit-shader-sources.mjs --output ../.local/audits/shader-sources.json",
-    "audit:nyx-function-map": "node tools/validate-nyx-function-map.mjs",
-    "audit:nyx-meshlet-reference": "node tools/build-nyx-reference-harness.mjs",
-    "audit:nyx-model-reference": "node tools/build-nyx-model-convert-reference-harness.mjs",
-    "audit:nyx-shader-reference": "node tools/build-nyx-shader-reference-harness.mjs",
+    "audit:geometry-function-map": "node tools/validate-geometry-function-map.mjs",
+    "audit:geometry-meshlet-reference": "node tools/build-geometry-meshlet-reference-harness.mjs",
+    "audit:geometry-model-reference": "node tools/build-geometry-model-reference-harness.mjs",
+    "audit:geometry-shader-reference": "node tools/build-geometry-shader-reference-harness.mjs",
     "test": "npm run build && npm run build:test && node --test \"tests/**/*.test.mjs\""
   },
   "devDependencies": {
