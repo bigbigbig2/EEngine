@@ -6,9 +6,16 @@ import { ReadonlyNumericView } from "../core/math/ReadonlyNumericView.js";
 import { mat4FromTRS, mat4Identity, mat4Multiply } from "../core/math/Mat4.js";
 import type { GlbCookMaterialDomain } from "../loaders/gltf/streaming/GlbSceneCatalog.js";
 import type { GeometryProductProviderV1 } from "../assets/geometry-product/GeometryProductV1.js";
+import type { GeometryProductRevisionSourceV1 } from "../assets/geometry-product/GeometryProductV1.js";
+import type { ModelProductAppearance } from "../assets/ModelAsset.js";
+import { geometryMaterialCompatibility } from "../assets/GeometryCookCompatibility.js";
 
 export interface ModelInstanceContent {
+  readonly identity: object;
+  readonly disposed: boolean;
   readonly definition: ModelDefinition;
+  mapProduct(source: GeometryProductRevisionSourceV1): Promise<ModelProductAppearance>;
+  renderVariant(materials: readonly GlbCookMaterialDomain[]): ModelInstanceContent;
   retain(): () => void;
   acquireGeometry(
     materials: readonly GlbCookMaterialDomain[]
@@ -94,6 +101,28 @@ export class ModelInstance extends Node3D {
   _acquireGeometry(materials = this.definition.materials) {
     this.assertAlive();
     return this.#content!.acquireGeometry(materials);
+  }
+  /** @internal Device-local caches key content ownership, never an application handle or URL. */
+  get _contentIdentity(): object {
+    this.assertAlive();
+    return this.#content!.identity;
+  }
+  /** @internal Borrowed for synchronous capture; retain before awaiting. */
+  get _renderContent(): ModelInstanceContent {
+    this.assertAlive();
+    return this.#content!;
+  }
+  /** @internal A per-primitive baked variant may share every ordinary instance
+   * of that compatibility. Shader parameters/material slots remain independent. */
+  _primitiveRenderContent(primitiveId: number, materialSlot: number): ModelInstanceContent {
+    const content = this._renderContent;
+    const original = this.definition.primitives[primitiveId]!.materialSlot;
+    const from = this.definition.materials[original]!,
+      to = this.definition.materials[materialSlot]!;
+    if (geometryMaterialCompatibility(from) === geometryMaterialCompatibility(to)) return content;
+    const materials = [...this.definition.materials];
+    materials[original] = { ...to, materialIndex: from.materialIndex };
+    return content.renderVariant(materials);
   }
   /** @internal */
   _readImageSource(index: number, signal?: AbortSignal) {
@@ -286,10 +315,18 @@ export class ModelInstance extends Node3D {
 
   /** CPU observation for the upcoming source publisher; no GPU resources/publication. */
   forEachPrimitive(
-    visit: (geometryIndex: number, materialSlot: number, world: Float32Array, nodeId: number) => void
+    visit: (
+      geometryIndex: number,
+      materialSlot: number,
+      world: Float32Array,
+      nodeId: number,
+      primitiveId: number,
+      flags: number
+    ) => void
   ): void {
     const world = new Float32Array(16);
-    for (const primitive of this.definition.primitives) {
+    for (let primitiveId = 0; primitiveId < this.definition.primitives.length; primitiveId++) {
+      const primitive = this.definition.primitives[primitiveId]!;
       let visible = true;
       for (let node = this.definition.node(primitive.nodeId); ; node = this.definition.node(node.parentId!)) {
         if (!this.getNodeVisible(node.id)) {
@@ -306,7 +343,9 @@ export class ModelInstance extends Node3D {
         this.#overrides.get(primitive.nodeId)?.materials?.get(primitive.geometryIndex) ??
           primitive.materialSlot,
         world,
-        primitive.nodeId
+        primitive.nodeId,
+        primitiveId,
+        primitive.flags ?? 7
       );
     }
   }

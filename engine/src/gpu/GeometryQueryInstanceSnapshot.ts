@@ -1,7 +1,7 @@
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { GPU_INSTANCE_IDENTITY_STRIDE, GPU_INSTANCE_RECORD_STRIDE } from "./GpuInstanceAbi.js";
-import type { GpuScene, GpuSceneQueryBindings } from "./GpuScene.js";
+import type { GpuScene, GpuSceneQueryBindings, InstanceSetHandle } from "./GpuScene.js";
 
 /** One immutable copy of scene instance truth, shared by every query AS shard.
  * It contains no geometry payload and never selects camera-visible instances.
@@ -12,6 +12,7 @@ export class GeometryQueryInstanceSnapshot {
   readonly count: number;
   readonly contentRevision: number;
   private readonly source: GpuSceneQueryBindings;
+  private readonly domain: ReturnType<GpuScene["domain"]>;
   private readonly handles: ResourceHandle[] = [];
   private encodedCommand: GPUCommandContext | null = null;
   private publishedRevision: number | null = null;
@@ -21,19 +22,21 @@ export class GeometryQueryInstanceSnapshot {
   constructor(
     private readonly device: GPUDevice,
     private readonly scene: GpuScene,
+    private readonly world: InstanceSetHandle,
     private readonly accounting?: ResourceAccounting,
-    private readonly mutationCommand?: GPUCommandContext,
+    private readonly mutationCommand?: GPUCommandContext
   ) {
     this.source = scene.queryBindings(mutationCommand);
-    this.count = this.source.highWaterCount;
+    this.domain = scene.domain(world);
+    this.count = this.domain.count;
     this.contentRevision = this.source.contentRevision;
     const maximum = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
     if (
       !Number.isSafeInteger(this.count) ||
       this.count < 0 ||
       this.count * GPU_INSTANCE_RECORD_STRIDE > maximum ||
-      this.source.instances.size < this.count * GPU_INSTANCE_RECORD_STRIDE ||
-      this.source.identities.size < this.count * GPU_INSTANCE_IDENTITY_STRIDE
+      this.source.instances.size < this.source.highWaterCount * GPU_INSTANCE_RECORD_STRIDE ||
+      this.source.identities.size < this.source.highWaterCount * GPU_INSTANCE_IDENTITY_STRIDE
     ) {
       throw new RangeError("Query source snapshot exceeds the negotiated instance domain");
     }
@@ -42,7 +45,7 @@ export class GeometryQueryInstanceSnapshot {
       const buffer = device.createBuffer({
         label,
         size: Math.max(4, bytes),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
       buffers.push(buffer);
       if (accounting !== undefined) {
@@ -53,10 +56,10 @@ export class GeometryQueryInstanceSnapshot {
               category: "transient",
               owner: "Geometry/query source snapshot",
               label,
-              bytes: buffer.size,
+              bytes: buffer.size
             },
-            buffer,
-          ),
+            buffer
+          )
         );
       }
       return buffer;
@@ -64,11 +67,11 @@ export class GeometryQueryInstanceSnapshot {
     try {
       this.sourceSnapshot = allocate(
         "Geometry/query immutable source instances",
-        Math.max(GPU_INSTANCE_RECORD_STRIDE, this.count * GPU_INSTANCE_RECORD_STRIDE),
+        Math.max(GPU_INSTANCE_RECORD_STRIDE, this.count * GPU_INSTANCE_RECORD_STRIDE)
       );
       this.identitySnapshot = allocate(
         "Geometry/query immutable instance lineage",
-        Math.max(GPU_INSTANCE_IDENTITY_STRIDE, this.count * GPU_INSTANCE_IDENTITY_STRIDE),
+        Math.max(GPU_INSTANCE_IDENTITY_STRIDE, this.count * GPU_INSTANCE_IDENTITY_STRIDE)
       );
     } catch (error) {
       for (const buffer of buffers) {
@@ -99,15 +102,22 @@ export class GeometryQueryInstanceSnapshot {
   }
 
   isCurrent(command: GPUCommandContext): boolean {
-    if (!this.valid || command.closed || command.device !== this.device) {
+    if (
+      !this.valid ||
+      command.closed ||
+      command.device !== this.device ||
+      !this.scene.hasDomain(this.world)
+    ) {
       return false;
     }
     const current = this.scene.queryBindings(command);
+    const domain = this.scene.domain(this.world);
     return (
       current.instances === this.source.instances &&
       current.identities === this.source.identities &&
       current.contentRevision === (this.publishedRevision ?? this.contentRevision) &&
-      current.highWaterCount === this.count &&
+      domain.activeSlots === this.domain.activeSlots &&
+      domain.count === this.count &&
       current.mutationSerial === this.source.mutationSerial
     );
   }
@@ -132,7 +142,7 @@ export class GeometryQueryInstanceSnapshot {
       current.instances !== this.source.instances ||
       current.identities !== this.source.identities ||
       current.contentRevision !== this.contentRevision ||
-      current.highWaterCount !== this.count ||
+      this.scene.domain(this.world).activeSlots !== this.domain.activeSlots ||
       current.mutationSerial !== this.source.mutationSerial
     ) {
       throw new Error("GpuScene changed while preparing the query snapshot; prepare a fresh candidate");
@@ -154,23 +164,29 @@ export class GeometryQueryInstanceSnapshot {
       aborted: () => this.destroy(),
       failed: () => {
         this.poisoned = true;
-      },
+      }
     });
-    if (this.count !== 0) {
+    for (let first = 0; first < this.count; ) {
+      let end = first + 1;
+      while (end < this.count && this.domain.physicalSlots[end] === this.domain.physicalSlots[end - 1]! + 1) {
+        end++;
+      }
+      const slot = this.domain.physicalSlots[first]!;
       command.copyBufferToBuffer(
         this.source.instances,
-        0,
+        slot * GPU_INSTANCE_RECORD_STRIDE,
         this.sourceSnapshot,
-        0,
-        this.count * GPU_INSTANCE_RECORD_STRIDE,
+        first * GPU_INSTANCE_RECORD_STRIDE,
+        (end - first) * GPU_INSTANCE_RECORD_STRIDE
       );
       command.copyBufferToBuffer(
         this.source.identities,
-        0,
+        slot * GPU_INSTANCE_IDENTITY_STRIDE,
         this.identitySnapshot,
-        0,
-        this.count * GPU_INSTANCE_IDENTITY_STRIDE,
+        first * GPU_INSTANCE_IDENTITY_STRIDE,
+        (end - first) * GPU_INSTANCE_IDENTITY_STRIDE
       );
+      first = end;
     }
   }
 

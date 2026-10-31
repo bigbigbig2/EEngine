@@ -1,8 +1,18 @@
-import { ModelInstance } from "../scene/ModelInstance.js";
+import { ModelInstance, type ModelInstanceContent } from "../scene/ModelInstance.js";
 import { ModelDefinition } from "./ModelDefinition.js";
 import { geometryMaterialCompatibility } from "./GeometryCookCompatibility.js";
 import { ReusableGeometryProducts } from "./geometry-product/ReusableGeometryProducts.js";
-import type { GeometryProductProviderV1 } from "./geometry-product/GeometryProductV1.js";
+import type {
+  GeometryProductProviderV1,
+  GeometryProductRevisionSourceV1
+} from "./geometry-product/GeometryProductV1.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
+import type { VirtualGeometryGeometryProfile } from "../gpu/GpuRenderWorld.js";
+
+export interface ModelProductAppearance {
+  readonly materials: readonly StandardMaterial[];
+  readonly profiles: readonly VirtualGeometryGeometryProfile[];
+}
 import type { WebGeometryPageSpillStoreV1 } from "./geometry-product/WebGeometryPageSpillStoreV1.js";
 import type { GlbCookMaterialDomain } from "../loaders/gltf/streaming/GlbSceneCatalog.js";
 
@@ -21,6 +31,8 @@ export interface ModelContentSource {
   ): Promise<{ readonly bytes: ArrayBuffer; readonly mimeType?: string }>;
   release(): void;
   readonly maxVariants?: number;
+  /** Device-independent material/image mapping, shared by every instance. */
+  readonly mapProduct?: (source: GeometryProductRevisionSourceV1) => Promise<ModelProductAppearance>;
 }
 
 /** Explicit handle to shared device-independent model content, not a CookSession. */
@@ -36,12 +48,25 @@ export class ModelAsset {
   static from(definition: ModelDefinition, source: ModelContentSource): ModelAsset {
     return new ModelAsset(new ModelContent(definition, source));
   }
+  /** @internal Retain an existing immutable content owner, never a GPU cache. */
+  static _fromContent(content: ModelInstanceContent): ModelAsset {
+    if (!(content instanceof ModelContent)) throw new TypeError("Expected canonical model content");
+    return new ModelAsset(content);
+  }
   private content(): ModelContent {
     if (!this.#content) throw new Error("Model asset handle has been released");
     return this.#content;
   }
   get definition(): ModelDefinition {
     return this.content().definition;
+  }
+  /** @internal Shared across handles/instances, distinct for independently owned content. */
+  get _contentIdentity(): object {
+    return this.content().identity;
+  }
+  /** @internal Borrowed until this handle is released. */
+  get _renderContent(): ModelInstanceContent {
+    return this.content();
   }
   instantiate(): ModelInstance {
     return new ModelInstance(this.content());
@@ -58,6 +83,16 @@ export class ModelAsset {
     const content = this.content();
     return content.readImage(index, signal);
   }
+  /** All currently requested CPU content variants are materialized; no GPU readiness implied. */
+  async whenContentReady(): Promise<void> {
+    const content = this.content();
+    const release = content.retain();
+    try {
+      await content.whenContentReady();
+    } finally {
+      release();
+    }
+  }
   release(): void {
     if (this.#content) {
       this.#content = undefined;
@@ -68,9 +103,14 @@ export class ModelAsset {
 }
 
 class ModelContent {
+  readonly identity: object = Object.freeze({});
   readonly #variants = new Map<string, ReusableGeometryProducts>();
+  readonly #renderVariants = new Map<string, ModelInstanceContent>();
   #references = 0;
   #disposed = false;
+  get disposed(): boolean {
+    return this.#disposed;
+  }
   #resolve!: () => void;
   #reject!: (error: unknown) => void;
   readonly released = new Promise<void>((resolve, reject) => {
@@ -88,6 +128,38 @@ class ModelContent {
       throw new RangeError("Model variant capacity must be positive");
     this.#variants.set(this.key(definition.materials), this.products(source.task));
     void this.released.catch(() => {});
+  }
+  async mapProduct(source: GeometryProductRevisionSourceV1): Promise<ModelProductAppearance> {
+    if (!this.source.mapProduct) throw new Error("Model content has no material/profile mapping");
+    return this.source.mapProduct(source);
+  }
+  async whenContentReady(): Promise<void> {
+    await Promise.all([...this.#variants.values()].map((products) => products.settled));
+  }
+  renderVariant(materials: readonly GlbCookMaterialDomain[]): ModelInstanceContent {
+    const key = this.key(materials);
+    if (key === this.key(this.definition.materials)) return this;
+    let variant = this.#renderVariants.get(key);
+    if (!variant) {
+      if (this.#renderVariants.size >= (this.source.maxVariants ?? 8) - 1)
+        throw new RangeError("Model render variant capacity exceeded");
+      const owned = structuredClone(materials);
+      const owner = this;
+      variant = Object.freeze({
+        identity: Object.freeze({}),
+        definition: this.definition,
+        get disposed() {
+          return owner.disposed;
+        },
+        retain: () => this.retain(),
+        acquireGeometry: () => this.acquireGeometry(owned),
+        readImage: (index: number, signal?: AbortSignal) => this.readImage(index, signal),
+        mapProduct: (source: GeometryProductRevisionSourceV1) => this.mapProduct(source),
+        renderVariant: (next: readonly GlbCookMaterialDomain[]) => this.renderVariant(next)
+      });
+      this.#renderVariants.set(key, variant);
+    }
+    return variant;
   }
   private key(materials: readonly GlbCookMaterialDomain[]): string {
     if (
@@ -174,6 +246,7 @@ class ModelContent {
       } finally {
         await this.source.store.dispose();
         this.#variants.clear();
+        this.#renderVariants.clear();
       }
     }
   }

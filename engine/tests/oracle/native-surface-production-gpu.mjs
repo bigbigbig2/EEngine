@@ -1,19 +1,21 @@
-import { VSM_PROJECTION_CONSTANT_BYTES, VSM_CONTROL_WORD, VSM_PARAMETERS_WORD } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
-import { beginRendererCapture, finishRendererCapture, ORACLE_DEVTOOLS_BUDGET } from "./diagnostic-fixture.mjs";
+import { Geometry } from "../../.test-dist/geometry/Geometry.js";
+import {
+  VSM_PROJECTION_CONSTANT_BYTES,
+  VSM_CONTROL_WORD,
+  VSM_PARAMETERS_WORD
+} from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
+import { beginRendererCapture, finishRendererCapture } from "./diagnostic-fixture.mjs";
 import { nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
-import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
+
 import { GeometryProductBytePool } from "../../.test-dist/gpu/GeometryProductBytePool.js";
 import { selectGeometryProductResidencyProfileV1 } from "../../.test-dist/gpu/GeometryProductResidencyProfile.js";
 import { FRAME_GEOMETRY_ARENA_VERSION } from "../../.test-dist/gpu/GpuFrameGeometryArenaAbi.js";
 import { FRAME_GEOMETRY_MESHLET_STRIDE } from "../../.test-dist/gpu/GpuWinnerInterpolationAbi.js";
-import { GeometryPageStreamingRuntimeV1 } from "../../.test-dist/gpu/GeometryPageStreamingRuntime.js";
+
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
-import {
-  buildVirtualGeometrySceneSourceV1,
-  mergeVirtualGeometryProductSceneSourcesV1
-} from "../../.test-dist/assets/geometry-product/VirtualGeometrySceneSourceV1.js";
+
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
-import { VSM_FILTER_DATA_BYTES, VSM_FILTER_MODES } from "../../.test-dist/gpu/GpuVsmFilterAbi.js";
+import { VSM_FILTER_MODES } from "../../.test-dist/gpu/GpuVsmFilterAbi.js";
 import { VSM_DEFAULT_SETTINGS, effectiveVsmFilterMode } from "../../.test-dist/render/vsm/VsmSettings.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
@@ -33,9 +35,8 @@ import { RenderDebugView } from "../../.test-dist/debug/RenderDebugView.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_OFFSETS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
-import { createPackedSceneSourceFromScene } from "../../.test-dist/gpu/GpuSceneAdapter.js";
-import { cookSceneGeometryProductV1 } from "../../.test-dist/assets/geometry-product/SceneGeometryCanonicalizerV1.js";
-import { createDefaultWebGeometryCookerModule } from "../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js";
+import { packedSceneFixture } from "../helpers/packed-scene-fixture.mjs";
+
 import { ScgiQueryScene } from "../../.test-dist/render/gi/ScgiQueryScene.js";
 import { ScgiQueryTraversal } from "../../.test-dist/render/gi/ScgiQueryTraversal.js";
 import { validateGeometryProductQuerySection } from "../../.test-dist/assets/geometry-product/GeometryProductQuerySection.js";
@@ -155,9 +156,9 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
       point.position.set(0, 1, 3);
       scene.add(point);
       const cooked = await cookGeometryAssetPackage(buildBoxSourceGeometry(), createGeometryCookRecipe());
-      const adapted = createPackedSceneSourceFromScene(scene, [{ geometry, asset: cooked.asset }]);
+      const adapted = packedSceneFixture(scene, [{ geometry, asset: cooked.asset }]);
       adapted.source.flags.fill(GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.ReceivesShadow);
-      await renderer.uploadPackedScene(scene, adapted.source);
+      await renderer.prepare(scene);
       const camera = new PerspectiveCamera();
       camera.aspect = 192 / 128;
       camera.position.set(0, 0, 4);
@@ -627,7 +628,10 @@ export async function runNativeSurfaceProductionGpuOracle(
         );
         check(actual.every(Number.isFinite), "Native production HDR is not finite");
         if (!material.is_unlit) {
-          check(actual.every((value) => value >= 0), "Lit winner has negative radiance");
+          check(
+            actual.every((value) => value >= 0),
+            "Lit winner has negative radiance"
+          );
           if (actual.some((value) => value > 0)) {
             radianceCounts.set(material, (radianceCounts.get(material) ?? 0) + 1);
           }
@@ -689,135 +693,21 @@ export async function runNativeSurfaceProductionGpuOracle(
     };
   };
   try {
-    if (productGeometry) {
-      const product = await cookSceneGeometryProductV1(scene, {
-        module: await createDefaultWebGeometryCookerModule(),
-        producerId: "native-production-oracle",
-        producerVersion: "S2",
-        maxDecodedProductBytes: 32 * 1024 * 1024
+    if (productGeometry === "multi") {
+      const independentGeometry = new Geometry(geometry.snapshot());
+      for (let index = 1; index < meshes.length; index += 2) meshes[index].geometry = independentGeometry;
+    }
+    await renderer.prepare(scene);
+    if (productGeometry === "multi") {
+      growthRuntime = renderer._modelResidency.products;
+      queryProducts.push(...renderer._publications.get(scene).products);
+      queryStreaming = renderer._modelResidency.streaming;
+      const borrowed = queryProducts[0].sourceForStreaming();
+      growthSource = () => ({
+        descriptor: borrowed.descriptor,
+        readPage: (pageId, signal) => borrowed.readPage(pageId, signal),
+        release() {}
       });
-      for (const instance of product.canonicalization.instances) {
-        instance.flags = GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.ReceivesShadow;
-      }
-      if (productGeometry === "multi") {
-        const runtime = new GeometryProductMultiRuntimeV1(device, { slotCapacity: 2 });
-        const original = (await product.provider.revisions()[Symbol.asyncIterator]().next()).value;
-        let leases = 2;
-        growthRuntime = runtime;
-        growthSource = () => {
-          leases++;
-          return {
-            descriptor: original.descriptor,
-            readPage: (pageId, signal) => original.readPage(pageId, signal),
-            release() {
-              if (--leases === 0) original.release();
-            }
-          };
-        };
-        const parts = [];
-        const shards = [];
-        for (let shardIndex = 0; shardIndex < 2; shardIndex++) {
-          // Two slot/generations of exactly the same revision are intentional.
-          const source = {
-            descriptor: original.descriptor,
-            readPage: (pageId, signal) => original.readPage(pageId, signal),
-            release() {
-              if (--leases === 0) original.release();
-            }
-          };
-          const shard = await runtime.load(source);
-          shards.push(shard);
-          queryProducts.push(shard.residency);
-          const instances = product.canonicalization.instances.filter(
-            (_instance, index) => index % 2 === shardIndex
-          );
-          const mapped = buildVirtualGeometrySceneSourceV1(
-            source.descriptor,
-            product.canonicalization.profiles,
-            instances,
-            product.canonicalization.materials
-          );
-          parts.push({
-            source: { ...mapped.source, meshes: meshes.filter((_mesh, index) => index % 2 === shardIndex) },
-            productTableSlot: shard.productTableSlot,
-            productGeneration: shard.productGeneration,
-            assetReferenceBegin: shard.assetReferenceBegin
-          });
-        }
-        const combined = mergeVirtualGeometryProductSceneSourcesV1(parts);
-        const streaming = new GeometryPageStreamingRuntimeV1(device, shards[0].residency);
-        queryStreaming = streaming;
-        for (const shard of shards)
-          streaming.registerProduct(shard.residency.sourceForStreaming(), shard.residency);
-        await renderer.uploadVirtualGeometryScene(
-          scene,
-          combined,
-          shards[0].residency,
-          streaming,
-          undefined,
-          {
-            bindings: runtime.bindings(),
-            assetCount: combined.assetCount,
-            registerStreaming: false,
-            multiRuntime: runtime
-          }
-        );
-      } else {
-        const prepare = () =>
-          renderer.prepareVirtualGeometryMaterials(
-            product.canonicalization.materials,
-            product.canonicalization.profiles
-          );
-        const rejectedMaterials = await prepare();
-        let rejectedInitialProvider = false;
-        try {
-          await renderer.uploadProductScene(
-            scene,
-            {
-              async *revisions() {
-                throw new Error("injected initial provider failure");
-              }
-            },
-            () => {
-              throw new Error("Failed provider must not map a scene");
-            },
-            {
-              materials: rejectedMaterials
-            }
-          );
-        } catch (error) {
-          check(error.message.includes("injected initial provider failure"), error.message);
-          rejectedInitialProvider = true;
-        }
-        check(rejectedInitialProvider, "Failed initial provider unexpectedly published a scene");
-        check(
-          !renderer._preparedMaterials.has(rejectedMaterials),
-          "Failed Product admission retained its one-shot material transaction"
-        );
-        const preparedMaterials = await prepare();
-        await renderer.uploadProductScene(
-          scene,
-          product.provider,
-          ({ descriptor }) => {
-            const mapped = buildVirtualGeometrySceneSourceV1(
-              descriptor,
-              product.canonicalization.profiles,
-              product.canonicalization.instances,
-              product.canonicalization.materials
-            );
-            return { materials: mapped.materials, source: { ...mapped.source, meshes } };
-          },
-          { materials: preparedMaterials }
-        );
-        check(
-          !renderer._preparedMaterials.has(preparedMaterials),
-          "Published Product did not consume its one-shot material transaction"
-        );
-      }
-    } else {
-      const adapted = createPackedSceneSourceFromScene(scene, [{ geometry, asset: cooked.asset }]);
-      adapted.source.flags.fill(GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.ReceivesShadow);
-      await renderer.uploadPackedScene(scene, adapted.source);
     }
     await tick();
     const first = await inspect();
@@ -1127,7 +1017,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         completeBatch.encode(stale);
         const moved = Float32Array.from(meshes[0].worldMatrix);
         moved[12] += 0.02;
-        renderer.patchInstances(
+        renderer.graphics.gpu_scene.patch(
           world.instanceHandle,
           {
             frameId: renderer.frame_count,
@@ -1434,10 +1324,14 @@ export async function runNativeSurfaceProductionGpuOracle(
         const bankVsm = await inspectVsm();
         check(bankVsm.contentValidPages > 0, "Bank growth lost VSM caster output");
 
-        // A third source exceeds the exact two-record Product table. Its IO
-        // resumes only after an ordinary Renderer frame copies the new layout.
-        const pending = growthRuntime.load(growthSource());
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        // Target the actual capacity boundary, not a retired two-slot fixture.
+        // IO resumes after an ordinary Renderer frame copies the new layout.
+        const pending = growthRuntime.load(growthSource(), { productTableSlot: growthRuntime.slotCapacity });
+        const growthDeadline = performance.now() + 30_000;
+        while (!growthRuntime.evidence().capacityPending) {
+          check(performance.now() < growthDeadline, "Metadata capacity request timed out");
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
         renderer._vsmGeneration.invalidate();
         await tick();
         const extra = await pending;
@@ -1489,10 +1383,7 @@ export async function runNativeSurfaceProductionGpuOracle(
               const movedTransform = originalTransform.slice();
               movedTransform[12] += 0.1;
               movedTransform[14] += 0.15;
-              renderer.queuePackedScenePatch(scene, {
-                frameId: renderer.frame_count,
-                transforms: { indices: new Uint32Array([0]), transforms: movedTransform }
-              });
+              meshes[0].setWorldMatrix(movedTransform);
             }
             camera.position.set(offset, 0.5, 7);
             camera.lookAt({ x: 0, y: 0.5, z: 0 });
@@ -1545,14 +1436,11 @@ export async function runNativeSurfaceProductionGpuOracle(
         prediction.destroy();
         camera.position.set(0, 0.5, 7);
         camera.lookAt({ x: 0, y: 0.5, z: 0 });
-        renderer.queuePackedScenePatch(scene, {
-          frameId: renderer.frame_count,
-          transforms: { indices: new Uint32Array([0]), transforms: originalTransform }
-        });
+        meshes[0].setWorldMatrix(originalTransform);
       }
       await tick();
       await inspect();
-      // Exercise the direct public GPU Scene patch seam, outside render-world's
+      // Exercise the internal GPU Scene patch seam, outside render-world's
       // queued patch accounting. VSM must observe its committed publication.
       const runtime = renderer.graphics.render_world.runtime(scene);
       const generation = renderer._vsmGeneration.currentGeneration;
@@ -1561,7 +1449,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       const moved = directOriginal.slice();
       moved[12] += 0.02;
       const patch = GPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
-      renderer.patchInstances(
+      renderer.graphics.gpu_scene.patch(
         runtime.instanceHandle,
         {
           frameId: renderer.frame_count,
@@ -1592,11 +1480,8 @@ export async function runNativeSurfaceProductionGpuOracle(
         "direct patch did not update VSM caster snapshot"
       );
       copy.unmap();
-      const restore = GPUCommandContext.create(
-        renderer.graphics,
-        "GraphicsContext/one-shot-maintenance"
-      );
-      renderer.patchInstances(
+      const restore = GPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
+      renderer.graphics.gpu_scene.patch(
         runtime.instanceHandle,
         {
           frameId: renderer.frame_count,
@@ -1684,10 +1569,23 @@ export async function runNativeSurfaceProductionGpuOracle(
       "Native return reused inactive upscale histories"
     );
     const nativeGraph = renderer._lastFrameGraph.compiled.dump();
-    for (const stage of ["FSR3/Prepare Inputs", "FSR3/Shading Change", "FSR3/Prepare Reactivity", "FSR3/Accumulate", "FSR3/RCAS", "Temporal/Seed classification"]) {
-      check(nativeGraph.passes.some((p) => p.name === stage && !p.culled), `Native AA lost ${stage}`);
+    for (const stage of [
+      "FSR3/Prepare Inputs",
+      "FSR3/Shading Change",
+      "FSR3/Prepare Reactivity",
+      "FSR3/Accumulate",
+      "FSR3/RCAS",
+      "Temporal/Seed classification"
+    ]) {
+      check(
+        nativeGraph.passes.some((p) => p.name === stage && !p.culled),
+        `Native AA lost ${stage}`
+      );
     }
-    check(!nativeGraph.passes.some((p) => p.name.startsWith("Native Temporal V2/")), "Retired Native graph survived");
+    check(
+      !nativeGraph.passes.some((p) => p.name.startsWith("Native Temporal V2/")),
+      "Retired Native graph survived"
+    );
     renderer.fsr3_enabled = false;
     await tick();
     check(
@@ -1712,8 +1610,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     renderer.fsr3_enabled = true;
     await tick();
     check(
-      renderer._temporalPolicy === "native" &&
-        renderer._fsr3.readIndex === renderer._temporalSeed.readIndex,
+      renderer._temporalPolicy === "native" && renderer._fsr3.readIndex === renderer._temporalSeed.readIndex,
       "AA return misaligned Seed/color roles"
     );
     const nativeRestored = await inspect();
@@ -1787,8 +1684,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     fail = false;
     check(temporalAborted, "Native temporal abort was not exercised");
     check(
-      renderer._fsr3.readIndex === restoredReadIndex &&
-        renderer._fsr3.generation === restoredGeneration,
+      renderer._fsr3.readIndex === restoredReadIndex && renderer._fsr3.generation === restoredGeneration,
       "Aborted native frame advanced physical history"
     );
     check(
@@ -1848,8 +1744,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         "Noninteger domain used wrong Temporal owner"
       );
       check(
-        renderer._temporalSeed.readIndex ===
-          renderer._fsr3.readIndex,
+        renderer._temporalSeed.readIndex === renderer._fsr3.readIndex,
         "Feature combination published divergent Temporal roles"
       );
       featureCombinations.push({ shadow, ao, bloom, scale, passes: dump.passes.map((p) => p.name) });
@@ -1862,8 +1757,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       renderer.render_debug_view = debugView;
       await tick();
       check(
-        renderer._lastFrameGraph.program.stages.includes("temporal-classification") ===
-          true,
+        renderer._lastFrameGraph.program.stages.includes("temporal-classification") === true,
         "Identity debug added an unused classifier or lost validity"
       );
     }
@@ -1893,13 +1787,22 @@ export async function runNativeSurfaceProductionGpuOracle(
       renderer.fsr3_enabled = temporal;
       await tick();
       const encoder = device.createCommandEncoder({ label: "oracle/VSM filter publication" });
-      encoder.copyBufferToBuffer(renderer._vsm.pageConstants, 0, filterReadback, 0, VSM_PROJECTION_CONSTANT_BYTES);
+      encoder.copyBufferToBuffer(
+        renderer._vsm.pageConstants,
+        0,
+        filterReadback,
+        0,
+        VSM_PROJECTION_CONSTANT_BYTES
+      );
       device.queue.submit([encoder.finish()]);
       await filterReadback.mapAsync(GPUMapMode.READ);
       const words = new Uint32Array(filterReadback.getMappedRange()),
         floats = new Float32Array(words.buffer);
       const effectiveMode = effectiveVsmFilterMode(renderer.vsmSettings);
-      check(words[VSM_CONTROL_WORD + 2] === VSM_FILTER_MODES[effectiveMode], "Cached graph retained the old VSM filter mode");
+      check(
+        words[VSM_CONTROL_WORD + 2] === VSM_FILTER_MODES[effectiveMode],
+        "Cached graph retained the old VSM filter mode"
+      );
       check(
         floats[VSM_PARAMETERS_WORD] === 1 && floats[VSM_PARAMETERS_WORD + 1] === 1,
         "Actual filter publication lost default bias"
@@ -1907,10 +1810,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       const directory = actualFrame.lightingEntries.find((entry) => entry.binding === 2).resource.buffer;
       const allocation = renderer._finalPixelLighting.allocations.find((value) => value.buffer === directory);
       check(allocation, "Actual Native did not consume the current lighting container");
-      check(
-        allocation.plan.filterNoiseBytes === 0,
-        "Retired noise segment unexpectedly allocated bytes"
-      );
+      check(allocation.plan.filterNoiseBytes === 0, "Retired noise segment unexpectedly allocated bytes");
       filterTransitions.push({
         filterMode,
         effectiveMode,
@@ -1922,19 +1822,43 @@ export async function runNativeSurfaceProductionGpuOracle(
       filterReadback.unmap();
     }
     // Small diagnostic cost sample, not the large-scene acceptance matrix.
-    beginRendererCapture(renderer,16);
-    for(let i=0;i<16;i++){await tick();}
-    const timingCapture=await finishRendererCapture(renderer),timingProfiles=timingCapture.frames;
-    check(timingProfiles.length===16&&timingProfiles.every(frame=>frame.outcome==="submitted"&&nativeScopeSummary(renderer.devtools,frame).complete),"Incomplete native diagnostic timestamps");
-    check(timingProfiles.every(frame=>nativeScopeSummary(renderer.devtools,frame).stageScopeSumMs.surface!==undefined),"Native Surface physical scope association missing");
-    check(timingProfiles.every(frame=>frame.metrics.find(metric=>metric.metricId==="framegraph.cacheHit")?.value===1&&frame.metrics.find(metric=>metric.metricId==="framegraph.cacheMiss")?.value===0),"Stable production FrameGraph rebuilt");
-    const scopeById=new Map(timingCapture.catalogs.scopes.map(scope=>[scope.id,scope]));
-    const nativeTimings=frame=>frame.timings.filter(timing=>scopeById.get(timing.scopeId).domain==="gpu");
+    beginRendererCapture(renderer, 16);
+    for (let i = 0; i < 16; i++) {
+      await tick();
+    }
+    const timingCapture = await finishRendererCapture(renderer),
+      timingProfiles = timingCapture.frames;
+    check(
+      timingProfiles.length === 16 &&
+        timingProfiles.every(
+          (frame) => frame.outcome === "submitted" && nativeScopeSummary(renderer.devtools, frame).complete
+        ),
+      "Incomplete native diagnostic timestamps"
+    );
+    check(
+      timingProfiles.every(
+        (frame) => nativeScopeSummary(renderer.devtools, frame).stageScopeSumMs.surface !== undefined
+      ),
+      "Native Surface physical scope association missing"
+    );
+    check(
+      timingProfiles.every(
+        (frame) =>
+          frame.metrics.find((metric) => metric.metricId === "framegraph.cacheHit")?.value === 1 &&
+          frame.metrics.find((metric) => metric.metricId === "framegraph.cacheMiss")?.value === 0
+      ),
+      "Stable production FrameGraph rebuilt"
+    );
+    const scopeById = new Map(timingCapture.catalogs.scopes.map((scope) => [scope.id, scope]));
+    const nativeTimings = (frame) =>
+      frame.timings.filter((timing) => scopeById.get(timing.scopeId).domain === "gpu");
     const localEpochOwner = renderer._localLightWork;
     check(localEpochOwner.allocatedBytes > 0, "Production Lighting owner has no frame products");
     const passLabels = [
       ...new Set(
-        timingProfiles.flatMap(frame=>nativeTimings(frame).map(timing=>scopeById.get(timing.scopeId).name))
+        timingProfiles.flatMap((frame) =>
+          nativeTimings(frame).map((timing) => scopeById.get(timing.scopeId).name)
+        )
       )
     ];
     const diagnosticPassMs = Object.fromEntries(
@@ -1942,7 +1866,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         const values = timingProfiles
           .map((p) =>
             nativeTimings(p)
-              .filter(timing=>scopeById.get(timing.scopeId).name===label)
+              .filter((timing) => scopeById.get(timing.scopeId).name === label)
               .reduce((sum, s) => sum + s.durationMs, 0)
           )
           .sort((a, b) => a - b);
@@ -1975,10 +1899,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     alternateLight.position.set(0, 2, 4);
     alternateLight.distance = 15;
     alternateScene.add(alternateLight);
-    const alternateSource = createPackedSceneSourceFromScene(alternateScene, [
-      { geometry, asset: cooked.asset }
-    ]);
-    await renderer.uploadPackedScene(alternateScene, alternateSource.source);
+
+    await renderer.prepare(alternateScene);
     await tick(alternateScene);
     check(
       actualFrame.lightingEntries[0].resource.buffer ===
@@ -2017,9 +1939,9 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
     if (productGeometry === "multi") {
       const streaming = renderer.geometryStreamingEvidence(scene);
-      check(streaming.products.length === 2, "Recovery dropped an active Product");
+      check(streaming.products.length === queryProducts.length, "Recovery dropped an active Product");
       check(
-        new Set(streaming.products.map((product) => product.productGeneration)).size === 2,
+        new Set(streaming.products.map((product) => product.productGeneration)).size === queryProducts.length,
         "Recovery aliased Product generations"
       );
     }

@@ -6,12 +6,11 @@ import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
-import { cookSceneGeometryProductV1 } from "../../.test-dist/assets/geometry-product/SceneGeometryCanonicalizerV1.js";
-import { createDefaultWebGeometryCookerModule } from "../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js";
+
 import { DrawSide } from "../../.test-dist/material/enums.js";
 import {
   AppearanceGraphBuilder,
-  snapshotAppearanceTexture,
+  snapshotAppearanceTexture
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { decodeFloat16, encodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { FinalPixelLightingPublication } from "../../.test-dist/render/lighting/FinalPixelLightingPublication.js";
@@ -27,13 +26,14 @@ import { SCGI_TRANSPORT_VISIBILITY_BIT } from "../../.test-dist/render/gi/ScgiAb
 export async function runScgiProductionGpuOracle(options = {}) {
   const adapter = await navigator.gpu.requestAdapter({
     powerPreference: "high-performance",
-    featureLevel: "core",
+    featureLevel: "core"
   });
+  assert.ok(adapter, "hardware adapter");
   const requiredFeatures = [
     "core-features-and-limits",
     "indirect-first-instance",
     "texture-formats-tier1",
-    "texture-compression-bc",
+    "texture-compression-bc"
   ];
   for (const feature of ["primitive-index", "subgroups", "timestamp-query"]) {
     if (adapter.features.has(feature)) requiredFeatures.push(feature);
@@ -45,8 +45,8 @@ export async function runScgiProductionGpuOracle(options = {}) {
       maxStorageBufferBindingSize: 128 * 1024 ** 2,
       maxBufferSize: 256 * 1024 ** 2,
       maxSampledTexturesPerShaderStage: 16,
-      maxStorageTexturesPerShaderStage: adapter.limits.maxStorageTexturesPerShaderStage,
-    },
+      maxStorageTexturesPerShaderStage: adapter.limits.maxStorageTexturesPerShaderStage
+    }
   });
   const context = new OffscreenCanvas(65, 49).getContext("webgpu");
   let renderer = new Renderer({
@@ -75,8 +75,8 @@ export async function runScgiProductionGpuOracle(options = {}) {
       lightSamples: 4,
       batchRays: 64,
       primitiveCapacity: 32,
-      queryMaximumBytes: 32 * 1024 ** 2,
-    },
+      queryMaximumBytes: 32 * 1024 ** 2
+    }
   });
   await renderer.initialize({ adapter, device: limitedDevice, context });
   renderer.resize(65, 49);
@@ -104,17 +104,17 @@ export async function runScgiProductionGpuOracle(options = {}) {
         return {
           logicalWidth: extent,
           logicalHeight: extent,
-          payload: Uint8Array.from({ length: extent * extent * 4 }, (_, lane) => (lane % 4 === 3 ? 255 : 96)),
+          payload: Uint8Array.from({ length: extent * extent * 4 }, (_, lane) => (lane % 4 === 3 ? 255 : 96))
         };
-      }),
+      })
     );
     baseColor = graphBuilder.operation(
       "add",
       baseColor,
       graphBuilder.swizzle(
         graphBuilder.texture(snapshotAppearanceTexture(texture, "srgb-rgb"), uv),
-        [0, 1, 2],
-      ),
+        [0, 1, 2]
+      )
     );
   }
   for (const filter of [0, 1]) {
@@ -125,8 +125,8 @@ export async function runScgiProductionGpuOracle(options = {}) {
       baseColor,
       graphBuilder.swizzle(
         graphBuilder.texture(snapshotAppearanceTexture(texture, "linear-rgb"), uv),
-        [0, 0, 0],
-      ),
+        [0, 0, 0]
+      )
     );
   }
   const viewDirection = graphBuilder.input("viewDirection", 3, "view");
@@ -138,9 +138,9 @@ export async function runScgiProductionGpuOracle(options = {}) {
       graphBuilder.operation(
         "multiply",
         graphBuilder.operation("abs", viewDirection),
-        graphBuilder.constant(0.1),
-      ),
-    ),
+        graphBuilder.constant(0.1)
+      )
+    )
   );
   graphBuilder.output("alpha", graphBuilder.constant(1));
   for (const [name, value] of Object.entries({
@@ -154,7 +154,7 @@ export async function runScgiProductionGpuOracle(options = {}) {
     specularColor: [1, 1, 1],
     coatWeight: 0,
     coatRoughness: 0.2,
-    coatNormalTS: [0, 0, 1],
+    coatNormalTS: [0, 0, 1]
   })) {
     graphBuilder.output(name, graphBuilder.constant(value));
   }
@@ -238,9 +238,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   atomicStore(&work[offsets.requests + id.x * 2u], ticket + 1u);
   atomicStore(&work[offsets.requests + id.x * 2u + 1u], anchors[id.x].source + 1u);
 }
-`,
-            }),
-          },
+`
+            })
+          }
         });
   let fixtureRequests = false;
   const encodeNative = renderer._surface.encode.bind(renderer._surface);
@@ -254,8 +254,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           plan.requests,
           plan.ids,
           gather.owner.plan.halfWidth * gather.owner.plan.halfHeight,
-          plan.capacity,
-        ]).buffer,
+          plan.capacity
+        ]).buffer
       );
       encoder.clearBuffer(gather.owner.work, 0, 16);
       const pass = encoder.beginComputePass({ label: "Oracle/request all exact material sources" });
@@ -267,9 +267,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           entries: [
             { binding: 0, resource: { buffer: parameters } },
             { binding: 1, resource: { buffer: giFrame.publication.anchors[0].buffer } },
-            { binding: 2, resource: { buffer: gather.owner.work } },
-          ],
-        }),
+            { binding: 2, resource: { buffer: gather.owner.work } }
+          ]
+        })
       );
       pass.dispatchWorkgroups(Math.ceil((gather.owner.plan.halfWidth * gather.owner.plan.halfHeight) / 64));
       pass.end();
@@ -287,16 +287,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       const pitch = Math.ceil((width * 8) / 256) * 256;
       const hdr = device.createBuffer({
         size: pitch * height,
-        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
       });
       encoder.copyTextureToBuffer({ texture: nativeFrame.output }, { buffer: hdr, bytesPerRow: pitch }, [
         width,
-        height,
+        height
       ]);
       const field = giFrame.publication.candidateWorldField.segments.map((segment) => {
         const buffer = device.createBuffer({
           size: segment.buffer.size,
-          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
         });
         encoder.copyBufferToBuffer(segment.buffer, 0, buffer, 0, buffer.size);
         return { buffer, range: segment.plan.ranges.worldField };
@@ -305,11 +305,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         giFrame.publication.candidateWorld.buffer,
         giFrame.publication.privateScratch.buffer,
         ...giFrame.publication.anchors.map((anchor) => anchor.buffer),
-        renderer._scgi.scenes.frameReadable(giFrame.command).coverageStatus,
+        renderer._scgi.scenes.frameReadable(giFrame.command).coverageStatus
       ].map((source) => {
         const buffer = device.createBuffer({
           size: source.size,
-          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
         });
         encoder.copyBufferToBuffer(source, 0, buffer, 0, source.size);
         return buffer;
@@ -322,7 +322,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                 const source = giFrame.gather.owner.work;
                 const buffer = device.createBuffer({
                   size: source.size,
-                  usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+                  usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
                 });
                 encoder.copyBufferToBuffer(source, 0, buffer, 0, source.size);
                 return { buffer, plan: giFrame.gather.owner.plan.work };
@@ -334,18 +334,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         height,
         plan: giFrame.lighting.plan,
         diagnostics,
-        allocation: renderer._scgi.estimator.plan,
+        allocation: renderer._scgi.estimator.plan
       };
     }
   };
   try {
-    const product = await cookSceneGeometryProductV1(scene, {
-      module: await createDefaultWebGeometryCookerModule(),
-      producerId: "scgi-production-oracle",
-      producerVersion: "8",
-      maxDecodedProductBytes: 32 * 1024 ** 2,
-    });
-    await renderer.uploadCookedSceneProduct(scene, product);
+    await renderer.prepare(scene);
     const tick = async () => {
       const initial = renderer.frame_count;
       const deadline = performance.now() + 60_000;
@@ -383,8 +377,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         for (let pixel = 0; pixel < item.range.count; pixel++) {
           const at = item.range.offset / 4 + pixel * 28;
           if ((words[at + 11] & 3) === 3) {
-            assert.ok((words[at + 11] & SCGI_TRANSPORT_VISIBILITY_BIT) !== 0,
-              "production field must publish visibility-integrated transport provenance");
+            assert.ok(
+              (words[at + 11] & SCGI_TRANSPORT_VISIBILITY_BIT) !== 0,
+              "production field must publish visibility-integrated transport provenance"
+            );
             valid++;
             if ((words[at] & 0xffff) !== 0) positive++;
           }
@@ -402,7 +398,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       const layout = value.allocation;
       assert.ok(
         valid > 0 && positive > 0,
-        `Production transport/filter must publish positive guided irradiance: valid=${valid}, positive=${positive}, header=${Array.from(diagnostics[0].slice(0, 64))}, control=${Array.from(diagnostics[1].slice(layout.scratch.ranges.cacheControl.offset / 4, layout.scratch.ranges.cacheControl.offset / 4 + 32))}, anchors=${Array.from(diagnostics[2].slice(0, 32))},coverage=${Array.from(diagnostics.at(-1).slice(0, 12))}`,
+        `Production transport/filter must publish positive guided irradiance: valid=${valid}, positive=${positive}, header=${Array.from(diagnostics[0].slice(0, 64))}, control=${Array.from(diagnostics[1].slice(layout.scratch.ranges.cacheControl.offset / 4, layout.scratch.ranges.cacheControl.offset / 4 + 32))}, anchors=${Array.from(diagnostics[2].slice(0, 32))},coverage=${Array.from(diagnostics.at(-1).slice(0, 12))}`
       );
       let source = null;
       if (value.source !== null) {
@@ -418,7 +414,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           qualified: 0,
           missing: 0,
           preparation: Array.from(words.subarray(plan.preparation, plan.preparation + count * 12)),
-          visibility: { checked: 0, maximumError: 0, meanAbsoluteError: 0 },
+          visibility: { checked: 0, maximumError: 0, meanAbsoluteError: 0 }
         };
         // Every receiver is inside the closed 12-unit enclosure. An infinite
         // solar ray must meet its six exact box planes, including receivers
@@ -429,7 +425,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           assert.equal(
             words[at + 7],
             0x3f800000,
-            "each exact requested pixel must run its real Native graph",
+            "each exact requested pixel must run its real Native graph"
           );
           source.prepared++;
           const visibility = new Float32Array(words.buffer)[at + 11];
@@ -456,7 +452,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         positive,
         remapped: value.plan.remapped,
         windows:
-          Math.ceil(value.width / value.plan.windowWidth) * Math.ceil(value.height / value.plan.windowRows),
+          Math.ceil(value.width / value.plan.windowWidth) * Math.ceil(value.height / value.plan.windowRows)
       };
     };
     const full = await read();
@@ -470,16 +466,22 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const originalDirectory = sourceGi.lighting;
     const descriptorRead = device.createBuffer({
       size: originalDirectory.plan.descriptorBytes,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
     });
     const sourceConstants = sourceFrame.lightingEntries.find((entry) => entry.binding === 8).resource;
     const constantRead = device.createBuffer({
       size: VSM_PROJECTION_CONSTANT_BYTES,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
     });
     const inspect = device.createCommandEncoder();
     inspect.copyBufferToBuffer(originalDirectory.buffer, 0, descriptorRead, 0, descriptorRead.size);
-    inspect.copyBufferToBuffer(sourceConstants.buffer, sourceConstants.offset ?? 0, constantRead, 0, VSM_PROJECTION_CONSTANT_BYTES);
+    inspect.copyBufferToBuffer(
+      sourceConstants.buffer,
+      sourceConstants.offset ?? 0,
+      constantRead,
+      0,
+      VSM_PROJECTION_CONSTANT_BYTES
+    );
     device.queue.submit([inspect.finish()]);
     await descriptorRead.mapAsync(GPUMapMode.READ);
     const coarseDescriptors = new Uint32Array(descriptorRead.getMappedRange()).slice();
@@ -497,11 +499,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.ok(coarsePages > 0, "Actual VSM publication must contain ready coarse pages");
     const modifiedConstants = device.createBuffer({
       size: VSM_PROJECTION_CONSTANT_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
     const exposureBuffer = device.createBuffer({
       size: 4,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     });
     const missingDescriptors = coarseDescriptors.slice();
     for (let at = 0; at < missingDescriptors.length; at += 4) missingDescriptors[at + 2] = 2;
@@ -510,7 +512,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       { name: "exposure-2", mode: null, exposure: 2 },
       { name: "exposure-quarter", mode: null, exposure: 0.25 },
       ...[0, 1, 2].map((mode) => ({ name: `coarse-${mode}`, mode })),
-      ...(options.gather === true ? [{ name: "missing-pages", mode: 0, missing: true }] : []),
+      ...(options.gather === true ? [{ name: "missing-pages", mode: 0, missing: true }] : [])
     ];
     for (const sampleCase of cases) {
       let expected =
@@ -532,23 +534,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                 maxStorageBufferBindingSize:
                   route === "full"
                     ? 128 * 1024 ** 2
-                    : sourceGi.lighting.plan.giOffset + (remap ? 256 : 80 * 1024),
+                    : sourceGi.lighting.plan.giOffset + (remap ? 256 : 80 * 1024)
               };
             const value = Reflect.get(target, key, target);
             return typeof value === "function" ? value.bind(target) : value;
-          },
+          }
         });
         const directory = new FinalPixelLightingPublication(projected, renderer.graphics);
-        const command = GPUCommandContext.create(
-          renderer.graphics,
-          "GraphicsContext/one-shot-maintenance",
-        );
+        const command = GPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
         const commandView = new Proxy(command, {
           get(target, key) {
             if (key === "device") return projected;
             const value = Reflect.get(target, key, target);
             return typeof value === "function" ? value.bind(target) : value;
-          },
+          }
         });
         const original = sourceGi.lighting;
         const lighting = directory.prepare(
@@ -557,7 +556,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           commandView,
           original.plan.filterNoiseBytes === 0 ? undefined : renderer._vsmFilterData,
           [65, 49],
-          options.gather === true,
+          options.gather === true
         );
         command.copyBufferToBuffer(original.buffer, 0, lighting.buffer, 0, original.plan.descriptorBytes);
         command.copyBufferToBuffer(
@@ -565,14 +564,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           original.plan.solarOffset,
           lighting.buffer,
           lighting.plan.solarOffset,
-          original.plan.solarBytes,
+          original.plan.solarBytes
         );
         command.copyBufferToBuffer(
           original.buffer,
           original.plan.lookupOffset,
           lighting.buffer,
           lighting.plan.lookupOffset,
-          original.plan.lookupBytes,
+          original.plan.lookupBytes
         );
         if (original.plan.filterNoiseBytes !== 0) {
           command.copyBufferToBuffer(
@@ -580,7 +579,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             original.plan.filterNoiseOffset,
             lighting.buffer,
             lighting.plan.filterNoiseOffset,
-            original.plan.filterNoiseBytes,
+            original.plan.filterNoiseBytes
           );
         }
         if (sampleCase.mode !== null) {
@@ -589,7 +588,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             0,
             sampleCase.missing ? missingDescriptors.buffer : coarseDescriptors.buffer,
             0,
-            coarseDescriptors.byteLength,
+            coarseDescriptors.byteLength
           );
           samplingWords[VSM_CONTROL_WORD + 2] = sampleCase.mode;
           command.writeBuffer(modifiedConstants, 0, samplingWords.buffer, 0, VSM_PROJECTION_CONSTANT_BYTES);
@@ -601,7 +600,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
               ? { binding: 2, resource: { buffer: lighting.nativeBuffer } }
               : entry.binding === 9
                 ? { binding: 9, resource: { buffer: lighting.ranges } }
-                : entry,
+                : entry
         );
         if (sampleCase.exposure !== undefined) {
           const exposure = new Float32Array([sampleCase.exposure]);
@@ -612,7 +611,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           ...sourceFrame,
           preExposure: sampleCase.exposure === undefined ? sourceFrame.preExposure : exposureBuffer,
           lightingEntries: entries,
-          scgi: { ...sourceGi, lighting, command },
+          scgi: { ...sourceGi, lighting, command }
         });
         renderer._surface.encode(command.gpu_encoder);
         let shadowRead = null;
@@ -622,7 +621,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           gather.owner.encode({ ...gather, transaction: { ...gather.transaction, command } });
           shadowRead = device.createBuffer({
             size: 64,
-            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
           });
           command.copyBufferToBuffer(gather.owner.work, 0, shadowRead, 0, 64);
         }
@@ -651,7 +650,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             assert.equal(
               result.source.preparation[word],
               full.source.preparation[word],
-              `Native source preparation changed across ${sampleCase.name}/${route}, word=${word}`,
+              `Native source preparation changed across ${sampleCase.name}/${route}, word=${word}`
             );
           }
         }
@@ -664,7 +663,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           assert.equal(
             result.rgb[index],
             expected[index],
-            `${sampleCase.name}/${route} HDR differs at ${index}`,
+            `${sampleCase.name}/${route} HDR differs at ${index}`
           );
         }
         windowResults.push({
@@ -682,8 +681,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                   missing: result.source.missing,
                   shadowRays: result.source.shadowRays,
                   reusedVisibility: result.source.reusedVisibility,
-                  visibility: result.source.visibility,
-                },
+                  visibility: result.source.visibility
+                }
         });
         directory.destroy();
       }
@@ -724,7 +723,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.equal(
       renderer._scgi.estimator,
       estimatorBeforeLight,
-      "numeric light edits reuse pipelines/query batches",
+      "numeric light edits reuse pipelines/query batches"
     );
     const originalQuery = renderer._scgi.scenes.current;
     meshes[0].localTransform.position.x += 0.05;
@@ -733,7 +732,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     await tick();
     assert.ok(
       renderer._scgi.scenes.current !== originalQuery,
-      "rigid/material edits replace current query truth",
+      "rigid/material edits replace current query truth"
     );
     assert.equal(renderer._scgi.runtime.poisoned, false);
     renderer.setAmbientOcclusionSettings({ enabled: true });
@@ -743,7 +742,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const inventory = renderer._scgi.estimator.input.scene.materials.source.materials
       .filter(
         (material) =>
-          material.binding.layoutEntries.filter((entry) => entry.texture !== undefined).length === 10,
+          material.binding.layoutEntries.filter((entry) => entry.texture !== undefined).length === 10
       )
       .map((material) =>
         nativeSurfaceBindingGroups(material.binding.layoutEntries, {
@@ -754,8 +753,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           finalPixel: true,
           physicalSun: true,
           virtualTextures: true,
-          reflections: "base-coat",
-        }),
+          reflections: "base-coat"
+        })
       );
     // Actual custom source is dispatched by the production Surface above.
     assert.equal(inventory.length, 1);
@@ -784,13 +783,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       unlit.is_unlit = true;
       unlit.diffuse_color.set(0.5, 0.25, 0.125, 1);
       scene.add(Mesh.from(new BoxGeometry(), unlit));
-      const unlitProduct = await cookSceneGeometryProductV1(scene, {
-        module: await createDefaultWebGeometryCookerModule(),
-        producerId: "scgi-unlit-disabled-source",
-        producerVersion: "3",
-        maxDecodedProductBytes: 32 * 1024 ** 2,
-      });
-      await renderer.uploadCookedSceneProduct(scene, unlitProduct);
+
+      await renderer.prepare(scene);
       await tick();
       assert.equal(renderer._scgi, null);
       assert.deepEqual(errors, []);
@@ -802,7 +796,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         windowResults,
         gather: gatherCost,
         unlitWithoutGi: true,
-        errors,
+        errors
       };
     }
     renderer.setResolutionScale(1);
@@ -819,8 +813,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         extent: renderer.resolutionEvidence(),
         plan: renderer._scgi.estimator.plan.profile,
         segments: renderer._scgi.estimator.plan.screen.length,
-        native: [nativeFrame.width, nativeFrame.height],
-      }),
+        native: [nativeFrame.width, nativeFrame.height]
+      })
     );
     assert.ok(nativeFrame.scgi.lighting.plan.windowRows < 2160);
     renderer.resize(67, 51);
@@ -847,7 +841,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       const frame = prepareLights({ ...request, indexCapacity: 1, taskBudget: 1 });
       localOverflowRead = {
         source: frame.data,
-        buffer: device.createBuffer({ size: 128, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }),
+        buffer: device.createBuffer({ size: 128, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
       };
       return frame;
     };
@@ -888,12 +882,27 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     await device.queue.onSubmittedWorkDone();
     assert.ok(
       renderer._finalPixelLighting.allocatedBytes > 0,
-      "submitted failure retains quarantined directory",
+      "submitted failure retains quarantined directory"
     );
     const desired = renderer.surfaceCacheGiSettings;
     device.destroy();
     await device.lost;
-    renderer = await renderer.recoverAfterDeviceLoss();
+    const replacementAdapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
+    if (!replacementAdapter) throw new Error("Missing replacement adapter");
+    const replacementDevice = await replacementAdapter.requestDevice({
+      requiredFeatures: requiredFeatures,
+      requiredLimits: {
+        maxStorageBuffersPerShaderStage: 16,
+        maxStorageBufferBindingSize: 128 * 1024 ** 2,
+        maxBufferSize: 256 * 1024 ** 2,
+        maxSampledTexturesPerShaderStage: 16,
+        maxStorageTexturesPerShaderStage: adapter.limits.maxStorageTexturesPerShaderStage
+      }
+    });
+    renderer = await renderer.recoverAfterDeviceLoss({
+      adapter: replacementAdapter,
+      device: replacementDevice
+    });
     device = renderer.device;
     device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
     assert.deepEqual(renderer.surfaceCacheGiSettings, desired);
@@ -921,8 +930,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const retried = renderer.devtools.snapshot(renderer.devtools.frameOverviews(1)[0].key);
     assert.equal(retried.context.rendererFrameIndex, cancelled.context.rendererFrameIndex);
     assert.notEqual(retried.key.attemptSerial, cancelled.key.attemptSerial);
-    assert.deepEqual(retried.timings.filter((timing) => timing.scopeId === 15).map((timing) => timing.occurrence), [0, 1]);
-    assert.deepEqual(renderer.devtools.snapshot(cancelledKey).timings.filter((timing) => timing.scopeId === 15), cancelledWaits);
+    assert.deepEqual(
+      retried.timings.filter((timing) => timing.scopeId === 15).map((timing) => timing.occurrence),
+      [0, 1]
+    );
+    assert.deepEqual(
+      renderer.devtools.snapshot(cancelledKey).timings.filter((timing) => timing.scopeId === 15),
+      cancelledWaits
+    );
     renderer.devtools.setMode("off");
     const empty = new Scene();
     const emptyInitial = renderer.frame_count;
@@ -937,20 +952,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const alternateMaterial = new StandardMaterial();
     alternateMaterial.emissive_factor.set(1, 0, 0);
     alternate.add(Mesh.from(new BoxGeometry(), alternateMaterial));
-    const alternateProduct = await cookSceneGeometryProductV1(alternate, {
-      module: await createDefaultWebGeometryCookerModule(),
-      producerId: "scgi-production-scene-switch",
-      producerVersion: "8",
-      maxDecodedProductBytes: 32 * 1024 ** 2,
-    });
-    await renderer.uploadCookedSceneProduct(alternate, alternateProduct);
+
+    await renderer.prepare(alternate);
     scene = alternate;
     await tick();
     assert.ok(renderer._scgi !== null);
     await renderer.releaseScene(alternate);
     assert.equal(renderer.graphics.render_world.runtime(alternate), null);
     assert.equal(renderer._scgi.cost.queryBytes, 0, "scene release joins query publication leases");
-    assert.equal(renderer._sceneQueryReleases.has(alternate), false);
+    assert.equal(renderer.retiringPublications.size, 0, "all raster/query world retirements are joined");
     assert.deepEqual(errors, []);
     return {
       frames: renderer.frame_count,
@@ -973,7 +983,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       pendingResize: true,
       diagnosticSuspensionCancelRetry: true,
       queryLeaseRelease: true,
-      errors,
+      errors
     };
   } finally {
     await device.queue.onSubmittedWorkDone();

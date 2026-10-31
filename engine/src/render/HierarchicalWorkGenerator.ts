@@ -65,7 +65,7 @@ export type HierarchicalWorkImplementation = "wavefront" | "fused-leaf";
 export interface HierarchicalWorkSceneDescriptor {
   readonly assets: GpuAssetBindings;
   readonly scene: GpuSceneBindings;
-  readonly instanceBegin: number;
+  readonly activeSlots: GPUBuffer;
   readonly instanceCount: number;
   /** Zero-based deepest reachable Cluster depth. */
   readonly maxHierarchyDepth: number;
@@ -212,6 +212,7 @@ const PREPARED_STATE = new WeakMap<object, PreparedState>();
 const INSTANCE_GROUP: GPUBindGroupLayoutDescriptor = {
   label: "R3-D Hierarchy/fused root group0",
   entries: [
+    { binding: 11, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
     {
       binding: 0,
       visibility: GPUShaderStage.COMPUTE,
@@ -440,6 +441,7 @@ const DISPATCH_PREPARATION_GROUP: GPUBindGroupLayoutDescriptor = {
 const LEAF_GROUP: GPUBindGroupLayoutDescriptor = {
   label: "R3-D Hierarchy/fused leaf group3",
   entries: [
+    { binding: 11, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
     {
       binding: 0,
       visibility: GPUShaderStage.COMPUTE,
@@ -504,7 +506,7 @@ export class HierarchicalWorkGenerator {
       product: state.virtualGeometryEnabled,
       previousHzb,
       shadow: false,
-      depth: state.scene.maxHierarchyDepth,
+      depth: state.scene.maxHierarchyDepth
     });
     if (state.rasterExpansionEnabled) {
       await Promise.all([this.dispatchPreparationPipeline.prepare(), this.expansionPipeline.prepare()]);
@@ -532,7 +534,7 @@ export class HierarchicalWorkGenerator {
         pipelines.push(profile.product ? this.obtainHzbVirtualRootPipeline() : this.obtainHzbRootPipeline());
         if (profile.depth > 0 || profile.product) {
           pipelines.push(
-            profile.product ? this.obtainHzbVirtualTraversalPipeline() : this.obtainHzbTraversalPipeline(),
+            profile.product ? this.obtainHzbVirtualTraversalPipeline() : this.obtainHzbTraversalPipeline()
           );
         }
       }
@@ -732,7 +734,7 @@ export class HierarchicalWorkGenerator {
         : null;
       const anchorBytes = Math.max(
         HIERARCHY_LOD_ANCHOR_BYTES,
-        scene.instanceCount * HIERARCHY_LOD_ANCHOR_BYTES
+        scene.scene.highWaterCount * HIERARCHY_LOD_ANCHOR_BYTES
       );
       if (virtualGeometryEnabled && anchorBytes > Number(this.device.limits.maxStorageBufferBindingSize)) {
         throw new RangeError("LOD anchors exceed maxStorageBufferBindingSize");
@@ -1089,7 +1091,7 @@ export class HierarchicalWorkGenerator {
     const viewBytes = packHierarchyViewUniform(
       view,
       state.sseThreshold,
-      state.scene.instanceBegin,
+      state.scene.scene.highWaterCount,
       state.scene.instanceCount,
       state.roundCount,
       instrumentationEnabled,
@@ -1164,7 +1166,7 @@ export class HierarchicalWorkGenerator {
             : hzbEnabled
               ? this.obtainHzbRootPipeline()
               : this.rootPipeline
-        ).requirePrepared(),
+        ).requirePrepared()
       );
       rootPass.setBindGroup(
         0,
@@ -1202,7 +1204,7 @@ export class HierarchicalWorkGenerator {
               : hzbEnabled
                 ? this.obtainHzbTraversalPipeline()
                 : this.traversalPipeline
-          ).requirePrepared(),
+          ).requirePrepared()
         );
         traversalPass.setBindGroup(1, traversalGroups[inputIndex]!);
         if (shadowTiles !== undefined) {
@@ -1372,6 +1374,7 @@ export class HierarchicalWorkGenerator {
       label,
       layout,
       entries: [
+        { binding: 11, resource: { buffer: scene.activeSlots } },
         { binding: 0, resource: { buffer: viewUniform } },
         { binding: 1, resource: { buffer: scene.scene.instances } },
         { binding: 2, resource: { buffer: scene.assets.geometryRecords } },
@@ -1409,6 +1412,7 @@ export class HierarchicalWorkGenerator {
       label,
       layout,
       entries: [
+        { binding: 11, resource: { buffer: scene.activeSlots } },
         { binding: 0, resource: { buffer: viewUniform } },
         { binding: 1, resource: { buffer: scene.scene.instances } },
         { binding: 2, resource: { buffer: scene.assets.geometryRecords } },
@@ -1904,7 +1908,7 @@ export class HierarchicalWorkGenerator {
 export function packHierarchyViewUniform(
   view: GeometryHierarchyView,
   sseThreshold: number,
-  instanceBegin: number,
+  instanceCapacity: number,
   instanceCount: number,
   encodedRoundCount: number,
   countersEnabled = false,
@@ -1915,11 +1919,13 @@ export function packHierarchyViewUniform(
   if (!Number.isFinite(sseThreshold) || sseThreshold < 0) {
     throw new RangeError("R3-B sseThreshold must be non-negative and finite");
   }
-  assertU32(instanceBegin, "R3-B instance begin");
+  assertU32(instanceCapacity, "Hierarchy physical instance capacity");
   assertPositiveU32(instanceCount, "R3-B instance count");
   assertPositiveU32(encodedRoundCount, "R3-B encoded round count");
   assertPositiveU32(maxComputeWorkgroupsPerDimension, "R3-B maxComputeWorkgroupsPerDimension");
-  checkedAddU32(instanceBegin, instanceCount, "R3-B Instance range");
+  if (instanceCount > instanceCapacity) {
+    throw new RangeError("Hierarchy active count exceeds physical capacity");
+  }
   const bytes = new Uint8Array(HIERARCHICAL_VIEW_UNIFORM_SIZE);
   const data = new DataView(bytes.buffer);
   for (let lane = 0; lane < 3; lane++) {
@@ -1947,7 +1953,7 @@ export function packHierarchyViewUniform(
     true
   );
   data.setFloat32(HIERARCHICAL_VIEW_OFFSETS.orthographic + 4, view.kind === "orthographic" ? 1 : 0, true);
-  data.setUint32(HIERARCHICAL_VIEW_OFFSETS.scene, instanceBegin, true);
+  data.setUint32(HIERARCHICAL_VIEW_OFFSETS.scene, instanceCapacity, true);
   data.setUint32(HIERARCHICAL_VIEW_OFFSETS.scene + 4, instanceCount, true);
   data.setUint32(HIERARCHICAL_VIEW_OFFSETS.scene + 8, encodedRoundCount, true);
   const requiredInstanceFlags = features.requiredInstanceFlags ?? 0;
@@ -2048,7 +2054,12 @@ function validateSceneDescriptor(scene: HierarchicalWorkSceneDescriptor): void {
   if (scene.scene.abiVersion !== GPU_INSTANCE_ABI_VERSION) {
     throw new Error("R3-B Instance ABI version mismatch");
   }
-  assertU32(scene.instanceBegin, "R3-B instance begin");
+  if (
+    scene.activeSlots.size < scene.instanceCount * 4 ||
+    (scene.activeSlots.usage & GPUBufferUsage.STORAGE) === 0
+  ) {
+    throw new RangeError("Hierarchy requires the complete world active-slot buffer");
+  }
   assertPositiveU32(scene.instanceCount, "R3-B instance count");
   assertU32(scene.maxHierarchyDepth, "R3-B max hierarchy depth");
   assertPositiveU32(scene.traversalWorkCapacity, "R3-B proven traversal capacity");
@@ -2057,7 +2068,7 @@ function validateSceneDescriptor(scene: HierarchicalWorkSceneDescriptor): void {
   if (scene.counterBuffer.size < 256 || (scene.counterBuffer.usage & GPUBufferUsage.STORAGE) === 0) {
     throw new RangeError("R3-C counter buffer must be a 256 B storage buffer");
   }
-  const instanceEnd = checkedAddU32(scene.instanceBegin, scene.instanceCount, "R3-B Instance range");
+  const instanceEnd = scene.instanceCount;
   if (instanceEnd > scene.scene.highWaterCount) {
     throw new RangeError("R3-B Instance range exceeds the resident table");
   }

@@ -8,8 +8,15 @@ import { buildGlbSceneCatalog } from "./gltf/streaming/GlbSceneCatalog.js";
 import { openGlbRangeSource } from "./gltf/streaming/GlbRangeSource.js";
 import { readGlbModelDefinition } from "./gltf/GlbModelDefinition.js";
 import { load_gltf, type LoadGltfOptions } from "./load_gltf.js";
+import { readWebCookMaterials } from "../assets/web-cook/WebCookSceneSource.js";
+import type { Texture } from "../texture/Texture.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
 
 export interface LoadModelOptions {
+  readonly onCatalogReady?: (
+    catalog: import("../assets/web-cook/WebCookClient.js").WebCookSceneCatalogSnapshot
+  ) => void;
+  readonly onMaterials?: (materials: readonly StandardMaterial[]) => void;
   readonly scene?: number;
   readonly maxMetadataBytes?: number;
   /** Explicit storage is transferred to this model's content lifetime. */
@@ -19,11 +26,13 @@ export interface LoadModelOptions {
   readonly cook?: Omit<LoadGltfOptions, "scene" | "materialOverrides" | "onSceneCatalogReady">;
 }
 
-/** @internal U2 CPU/source entry. Root SDK/Renderer publication is completed in U3/U5. */
+/** CPU model content. Instances join a Scene; Renderer prepares device residency. */
 export async function loadModel(input: string | Blob, options: LoadModelOptions = {}): Promise<ModelAsset> {
   const cook = { ...options.cook },
     scene = options.scene,
-    createWorker = options.createWorker;
+    createWorker = options.createWorker,
+    onMaterials = options.onMaterials,
+    onCatalogReady = options.onCatalogReady;
   const maxMetadataBytes = options.maxMetadataBytes ?? 32 * 1024 * 1024;
   if (!Number.isSafeInteger(maxMetadataBytes) || maxMetadataBytes <= 0)
     throw new RangeError("Model metadata budget must be positive");
@@ -104,11 +113,50 @@ export async function loadModel(input: string | Blob, options: LoadModelOptions 
     };
     const immutableSource = source,
       ownedUrl = objectUrl;
+    const textureCache = new Map<string, Promise<Texture>>();
+    let materials: Promise<readonly StandardMaterial[]> | undefined;
+    let materialsConfigured = false;
     const asset = ModelAsset.from(definition, {
       store,
       task: first?.productTask ?? empty,
       createVariant: (materials) => open(materials).productTask,
       readImageSource: first ? (index, signal) => first.session.readImageSource(index, signal) : undefined,
+      mapProduct: async (product) => {
+        materials ??= readWebCookMaterials(
+          first!.session.catalog!,
+          (index, signal) => first!.session.readImageSource(index, signal),
+          undefined,
+          { textureCache }
+        );
+        const mapped = await materials;
+        if (!materialsConfigured) {
+          materialsConfigured = true;
+          onMaterials?.(mapped);
+        }
+        const indices =
+          product.sceneAssetIndices ??
+          Array.from({ length: product.descriptor.assetRecords.byteLength / 128 }, (_, index) => index);
+        return {
+          materials: definition.materials.map((material) => {
+            const authoredIndex = material.materialIndex === 0xffffffff ? 0 : material.materialIndex;
+            const materialValue = mapped[authoredIndex];
+            if (!materialValue) throw new Error("Model material dictionary is incomplete");
+            return materialValue;
+          }),
+          profiles: indices.map((index) => {
+            const primitive = catalog.primitives[index];
+            if (!primitive) throw new Error("Model Product geometry dictionary is incomplete");
+            return {
+              hasAuthoredVertexColor: !!primitive.attributes.COLOR_0,
+              hasUv0: !!primitive.attributes.TEXCOORD_0,
+              hasUv1: !!primitive.attributes.TEXCOORD_1,
+              hasUv2: false,
+              hasNormal: true,
+              hasTangent: !!primitive.attributes.TANGENT
+            };
+          })
+        };
+      },
       release: () => {
         first?.session.dispose();
         immutableSource.release();
@@ -124,6 +172,7 @@ export async function loadModel(input: string | Blob, options: LoadModelOptions 
             if (!first.session.catalog) throw new Error("Model cook ended without a catalog");
           })
         ]);
+        onCatalogReady?.(first.session.catalog!);
       } catch (error) {
         lease.release();
         asset.release();

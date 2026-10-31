@@ -2,129 +2,196 @@ import assert from "node:assert/strict";
 import test from "node:test";
 globalThis.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
 globalThis.GPUBufferUsage ??= {
-  MAP_READ: 1, MAP_WRITE: 2, COPY_SRC: 4, COPY_DST: 8, INDEX: 16,
-  VERTEX: 32, UNIFORM: 64, STORAGE: 128, INDIRECT: 256, QUERY_RESOLVE: 512
+  MAP_READ: 1,
+  MAP_WRITE: 2,
+  COPY_SRC: 4,
+  COPY_DST: 8,
+  INDEX: 16,
+  VERTEX: 32,
+  UNIFORM: 64,
+  STORAGE: 128,
+  INDIRECT: 256,
+  QUERY_RESOLVE: 512
 };
 globalThis.GPUTextureUsage ??= {
-  COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16
+  COPY_SRC: 1,
+  COPY_DST: 2,
+  TEXTURE_BINDING: 4,
+  STORAGE_BINDING: 8,
+  RENDER_ATTACHMENT: 16
 };
 const { Renderer } = await import("../../.test-dist/render/pipeline/RendererCore.js");
 const { GPUCommandContext } = await import("../../.test-dist/framegraph/GPUCommandContext.js");
-
-function fixture(owned, multi = true) {
-  const events = [];
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+function fixture() {
   const renderer = new Renderer();
   const scene = {};
-  let published = true;
-  let resolve, reject;
-  const fence = new Promise((yes, no) => { resolve = yes; reject = no; });
-  let released = false;
-  let streamingReleased = false;
-  const destroyProduct = () => {
-    if (!released) { released = true; events.push("product/source"); }
+  const events = [];
+  const raster = deferred(),
+    query = deferred();
+  let runtime = {};
+  let disposed = false;
+  const publication = {
+    async dispose(fence) {
+      await fence;
+      if (!disposed) {
+        disposed = true;
+        events.push("content lease");
+      }
+    }
   };
-  const state = {
-    releaseWithScene: owned,
-    streamingRuntime: { destroy: () => {
-      if (!streamingReleased) { streamingReleased = true; events.push("streaming"); }
-    } },
-    residency: { destroy: destroyProduct },
-    ...(multi ? { multiRuntime: { destroy: destroyProduct } } : {})
+  renderer._publications.set(scene, publication);
+  const world = {
+    runtime: () => runtime,
+    release() {
+      runtime = null;
+      events.push("withdraw");
+    }
   };
-  renderer._virtualProductScenes.set(scene, state);
-  renderer._graphics = {
-    render_world: {
-      runtime: () => published ? {} : null,
-      release: () => { published = false; events.push("withdraw"); return []; }
-    },
-    assets: { releaseMany() {} },
-    destroy() {}
-  };
+  renderer._graphics = { render_world: world, render_world_if_created: world, destroy() {} };
   renderer._visibilityFeature = { release() {}, destroy() {} };
+  renderer._vsmAtlasRaster = { release() {}, destroy() {} };
   renderer._views = { releaseScene() {}, destroy() {} };
   renderer._environments = { release() {}, destroy() {} };
-  renderer.device = { queue: { onSubmittedWorkDone: async () => { events.push("retry fence"); } } };
+  renderer._scgi = {
+    releaseWorld() {
+      events.push("query fence");
+      return query.promise;
+    },
+    retire() {}
+  };
+  renderer.device = {
+    queue: {
+      onSubmittedWorkDone() {
+        events.push("empty fence");
+        return Promise.resolve();
+      }
+    }
+  };
   const create = GPUCommandContext.create;
   GPUCommandContext.create = () => ({
-    finish() { events.push("submit"); },
-    gpuDone: fence,
-    abort() {}
+    closed: false,
+    gpuDone: raster.promise,
+    finish() {
+      this.closed = true;
+      events.push("submit");
+    },
+    abort() {
+      this.closed = true;
+    }
   });
-  return { renderer, scene, events, resolve, reject, restore: () => { GPUCommandContext.create = create; } };
+  return {
+    renderer,
+    scene,
+    publication,
+    events,
+    raster,
+    query,
+    restore() {
+      GPUCommandContext.create = create;
+    }
+  };
 }
-
-for (const multi of [false, true]) {
-  test(`owned ${multi ? "multi" : "single"} Product releases after Scene GPU fence, once`, async () => {
-    const f = fixture(true, multi);
-    try {
-      const release = f.renderer.releaseScene(f.scene);
-      assert.deepEqual(f.events, ["withdraw", "submit", "streaming"]);
-      assert.equal(f.renderer._virtualProductScenes.size, 1);
-      f.resolve();
-      await release;
-      assert.deepEqual(f.events, ["withdraw", "submit", "streaming", "product/source"]);
-      assert.equal(f.renderer._virtualProductScenes.size, 0);
-      await f.renderer.releaseScene(f.scene);
-      f.renderer.destroy();
-      f.renderer.destroy();
-      assert.equal(f.events.filter((event) => event === "product/source").length, 1);
-    } finally { f.restore(); }
-  });
-}
-
-test("borrowed publication release leaves admission ownership to caller", async () => {
-  const f = fixture(false);
+test("Scene withdrawal waits both raster and query fences before releasing the shared content lease", async () => {
+  const f = fixture();
   try {
-    const release = f.renderer.releaseVirtualGeometryScene(f.scene);
-    f.resolve();
+    const release = f.renderer.releaseScene(f.scene);
+    await Promise.resolve();
+    assert.deepEqual(f.events, ["withdraw", "submit", "query fence"]);
+    assert.equal(f.renderer._publications.size, 0);
+    f.raster.resolve();
+    await Promise.resolve();
+    assert.ok(!f.events.includes("content lease"));
+    f.query.resolve();
     await release;
-    f.renderer.destroy();
-    assert.deepEqual(f.events, ["withdraw", "submit"]);
-  } finally { f.restore(); }
-});
-
-test("rejected live fence retains owned Product registration for teardown", async () => {
-  const f = fixture(true);
-  try {
-    const release = f.renderer.releaseScene(f.scene);
-    f.reject(new Error("live fence rejected"));
-    await assert.rejects(release, /live fence rejected/);
-    assert.equal(f.renderer._virtualProductScenes.size, 1);
-    assert.ok(!f.events.includes("product/source"));
-    f.renderer.destroy();
-    assert.equal(f.events.filter((event) => event === "product/source").length, 1);
-  } finally { f.restore(); }
-});
-
-test("withdrawn Scene retries a failed fence without a second submission", async () => {
-  const f = fixture(true);
-  try {
-    const release = f.renderer.releaseScene(f.scene);
-    f.reject(new Error("live fence rejected"));
-    await assert.rejects(release, /live fence rejected/);
+    assert.equal(f.events.at(-1), "content lease");
+    assert.equal(f.renderer.retiringPublications.size, 0);
     await f.renderer.releaseScene(f.scene);
-    assert.deepEqual(f.events, ["withdraw", "submit", "streaming", "retry fence", "product/source"]);
-    assert.equal(f.renderer._virtualProductScenes.size, 0);
     f.renderer.destroy();
-  } finally { f.restore(); }
+    f.renderer.destroy();
+    assert.equal(f.events.filter((e) => e === "content lease").length, 1);
+  } finally {
+    f.restore();
+  }
 });
-
-test("late unload fence cannot release a newly published Scene Product", async () => {
-  const f = fixture(true);
+test("rejected submitted fence poisons the epoch and retains the content owner until teardown", async () => {
+  const f = fixture();
+  try {
+    const release = f.renderer.releaseScene(f.scene);
+    f.query.resolve();
+    f.raster.reject(new Error("submitted device failure"));
+    await assert.rejects(release, /submitted device failure/);
+    assert.equal(f.renderer._deviceLost, true);
+    assert.ok(f.renderer.retiringPublications.has(f.publication));
+    assert.ok(!f.events.includes("content lease"));
+    f.renderer.destroy();
+    await Promise.resolve();
+    assert.equal(f.events.filter((e) => e === "content lease").length, 1);
+  } finally {
+    f.restore();
+  }
+});
+test("late old-world fences cannot release a replacement publication in the same Scene", async () => {
+  const f = fixture();
   try {
     const release = f.renderer.releaseScene(f.scene);
     const replacement = {
-      releaseWithScene: true,
-      streamingRuntime: null,
-      residency: { destroy: () => f.events.push("replacement/source") }
+      async dispose() {
+        f.events.push("replacement lease");
+      }
     };
-    f.renderer._virtualProductScenes.set(f.scene, replacement);
-    f.resolve();
+    f.renderer._publications.set(f.scene, replacement);
+    f.raster.resolve();
+    f.query.resolve();
     await release;
-    assert.ok(f.events.includes("product/source"));
-    assert.ok(!f.events.includes("replacement/source"));
-    assert.equal(f.renderer._virtualProductScenes.get(f.scene), replacement);
+    assert.equal(f.renderer._publications.get(f.scene), replacement);
+    assert.ok(!f.events.includes("replacement lease"));
     f.renderer.destroy();
-    assert.ok(f.events.includes("replacement/source"));
-  } finally { f.restore(); }
+    assert.equal(f.events.filter((e) => e === "replacement lease").length, 1);
+  } finally {
+    f.restore();
+  }
+});
+
+test("a retired asynchronous frame cannot settle a new epoch's pending SCGI preparation", async () => {
+  const renderer = new Renderer();
+  const old = deferred(),
+    next = deferred();
+  const scene = { instanceCount: 0, hasModelInstances: false, sources: [] };
+  const camera = { worldMatrix: new Float32Array(16), projectionMatrix: new Float32Array(16) };
+  const install = (wait) => {
+    renderer._graphics = { destroy() {} };
+    renderer._frameCoordinator = { destroy() {}, onFrameAvailable: { send0() {} } };
+    renderer.renderFrame = function* () {
+      yield wait.promise;
+      return true;
+    };
+  };
+  install(old);
+  renderer.render(camera, scene);
+  assert.equal(renderer._scgiPending, true);
+  renderer.shutdown();
+  renderer._destroyed = false;
+  renderer._deviceLost = false;
+  renderer.deviceEpoch++;
+  install(next);
+  renderer.render(camera, scene);
+  const preparation = renderer._scgiPreparation;
+  old.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(renderer._scgiPreparation, preparation);
+  assert.equal(renderer._scgiPending, true);
+  next.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(renderer._scgiPending, false);
+  renderer.destroy();
 });

@@ -1,9 +1,8 @@
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
-import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
-import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
-import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
+import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
+
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { TextureImage, Texture } from "../../.test-dist/texture/Texture.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
@@ -104,7 +103,8 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
           { binding: 2, resource: resolveTextureView(resources.get(rawAo)) }
         );
       entries.push({ binding: depth === undefined ? 1 : 3, resource: { buffer: pair.gpu } });
-      if (constants !== undefined) entries.push({ binding: 4, resource: { buffer: resources.get(constants) } });
+      if (constants !== undefined)
+        entries.push({ binding: 4, resource: { buffer: resources.get(constants) } });
       const command = execution.encoder;
       const encode = command.beginComputePass({ label: `AO oracle/${name}` });
       encode.setPipeline(pipeline);
@@ -127,7 +127,14 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     const denoise = renderer._xeGtaoDenoise.addToGraph.bind(renderer._xeGtaoDenoise);
     renderer._xeGtaoDenoise.addToGraph = (graph, input) => {
       const result = denoise(graph, input);
-      observe(graph, "scalar", result.directionalTexture, input.prepared.depth, input.main.rawAo, input.prepared.constants);
+      observe(
+        graph,
+        "scalar",
+        result.directionalTexture,
+        input.prepared.depth,
+        input.main.rawAo,
+        input.prepared.constants
+      );
       return result;
     };
     const debugPass = renderer._renderDebugViewPass.addToGraph.bind(renderer._renderDebugViewPass);
@@ -257,8 +264,8 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     renderer.temporal_jitter_enabled = false;
     renderer.bloom_enabled = false;
     renderer.render_debug_view = RenderDebugView.AmbientOcclusion;
-    const cooked = await cookGeometryAssetPackage(buildBoxSourceGeometry(), createGeometryCookRecipe());
-    await renderer.uploadScene(scene, [{ geometry, asset: cooked.asset }]);
+
+    await renderer.prepare(scene);
     placeCamera();
     instrument();
     const owners = [renderer._xeGtaoMain, renderer._xeGtaoDenoise, renderer._xeGtaoPreparation];
@@ -285,8 +292,10 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
         for (let p = 0; p < pixels.length; p += 4) {
           const expected = product[p + 1] > 0 ? Math.min(1, product[p + 2] * 1.5) : 0.15;
           for (let c = 0; c < 3; c++) {
-            check(Math.abs(pixels[p + c] - expected) <= 1 / 1024,
-              "Raw directional debug does not decode packed A8 visibility");
+            check(
+              Math.abs(pixels[p + c] - expected) <= 1 / 1024,
+              "Raw directional debug does not decode packed A8 visibility"
+            );
           }
         }
       }
@@ -493,7 +502,10 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     renderer.render_debug_view = RenderDebugView.None;
     await tick();
     let phase = (await read("scalar"))[3];
-    check(phase === (renderer.frame_count - 1) % 64, "Native temporal consumer did not receive the source AO phase");
+    check(
+      phase === (renderer.frame_count - 1) % 64,
+      "Native temporal consumer did not receive the source AO phase"
+    );
     const phaseBeforeAbort = renderer.frame_count;
     abortNext = true;
     try {
@@ -511,7 +523,10 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     renderer.fsr3_enabled = true;
     renderer.setResolutionScale(0.73);
     await tick();
-    check((await read("scalar"))[3] === (renderer.frame_count - 1) % 64, "Upscale consumer lost the source noise phase");
+    check(
+      (await read("scalar"))[3] === (renderer.frame_count - 1) % 64,
+      "Upscale consumer lost the source noise phase"
+    );
     renderer.setResolutionScale(1);
     renderer.setAmbientOcclusionSettings({ denoisePasses: 0 });
     await tick();
@@ -543,7 +558,9 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
         if (physicalTextures.has(physical)) continue;
         physicalTextures.add(physical);
         for (let mip = 0; mip < (descriptor.mipLevelCount ?? 1); mip++) {
-          logicalBytes += Math.max(1, descriptor.width >> mip) * Math.max(1, descriptor.height >> mip) *
+          logicalBytes +=
+            Math.max(1, descriptor.width >> mip) *
+            Math.max(1, descriptor.height >> mip) *
             (descriptor.format === "r8unorm" ? 1 : 4);
         }
       }
@@ -558,7 +575,8 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     const accounting = renderer.graphics.resource_accounting.snapshot();
     check(
       accounting.peakBytes >= accounting.totalBytes &&
-        Number.isSafeInteger(memory.transientPoolBytes) && memory.transientPoolBytes >= 0,
+        Number.isSafeInteger(memory.transientPoolBytes) &&
+        memory.transientPoolBytes >= 0,
       "Invalid shared allocator/retirement accounting"
     );
     renderer.resize(192, 128);
@@ -573,7 +591,16 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     const wanted = renderer.ambientOcclusionSettings;
     device.destroy();
     await device.lost;
-    renderer = await renderer.recoverAfterDeviceLoss();
+    const replacementAdapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
+    if (!replacementAdapter) throw new Error("Missing replacement adapter");
+    const replacementDevice = await replacementAdapter.requestDevice({
+      requiredFeatures: features,
+      requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
+    });
+    renderer = await renderer.recoverAfterDeviceLoss({
+      adapter: replacementAdapter,
+      device: replacementDevice
+    });
     device = renderer.device;
     check(
       JSON.stringify(renderer.ambientOcclusionSettings) === JSON.stringify(wanted),
@@ -593,7 +620,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     const unlit = new StandardMaterial();
     unlit.is_unlit = true;
     unlitScene.add(Mesh.from(geometry, unlit));
-    await renderer.uploadScene(unlitScene, [{ geometry, asset: cooked.asset }]);
+    await renderer.prepare(unlitScene);
     currentScene = unlitScene;
     await tick();
     check(
@@ -621,7 +648,14 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       upscale: true,
       recovery: true,
       intermediateViews,
-      sourceNoiseConsumers: ["debug-fixed", "native", "abort-retry", "bypass-fixed", "upscale", "denoise0-fixed"],
+      sourceNoiseConsumers: [
+        "debug-fixed",
+        "native",
+        "abort-retry",
+        "bypass-fixed",
+        "upscale",
+        "denoise0-fixed"
+      ],
       unlitEmpty: true,
       cost: {
         output: [1920, 1080],

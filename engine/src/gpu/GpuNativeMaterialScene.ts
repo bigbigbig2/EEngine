@@ -106,6 +106,14 @@ export interface NativeSceneQueryLease {
  * Pipeline readiness is polled before the synchronous production frame begins.
  */
 export class GpuNativeMaterialScene {
+  private static nextIdentity = 1;
+  readonly identity = GpuNativeMaterialScene.allocateIdentity();
+  private static allocateIdentity(): number {
+    if (!Number.isSafeInteger(this.nextIdentity)) {
+      throw new RangeError("Native material owner identity exhausted");
+    }
+    return this.nextIdentity++;
+  }
   readonly ready: Promise<void>;
   readonly products: NativeMaterialProducts | null;
   private active: Snapshot | null = null;
@@ -615,9 +623,14 @@ export class GpuNativeMaterialScene {
         }
       });
     }
-    const reflections = this.reflections === "off" ? "off" :
-      this.materialSources.some((source) => !source.material.is_unlit && !appearanceCoatIsAbsent(source.graph))
-        ? "base-coat" : "base";
+    const reflections =
+      this.reflections === "off"
+        ? "off"
+        : this.materialSources.some(
+              (source) => !source.material.is_unlit && !appearanceCoatIsAbsent(source.graph)
+            )
+          ? "base-coat"
+          : "base";
     if (
       previous !== undefined &&
       previous.queryProjection === this.queryProjection &&

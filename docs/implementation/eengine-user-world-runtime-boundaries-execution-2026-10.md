@@ -32,7 +32,7 @@ verifies:
 
 ## 1. 状态与执行纪律
 
-日期：2026-10-31。基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`，设计编写前工作区干净。唯一目标设计：[用户世界与运行时边界](../design/eengine-user-world-runtime-boundaries-2026-10.md)。母稿及计划先完成文档；用户随后分别授权实施 U1、U2、复核并提交。实际结果分别见第11、12节；U3–U5 没有启动。
+日期：2026-10-31。基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`，设计编写前工作区干净。唯一目标设计：[用户世界与运行时边界](../design/eengine-user-world-runtime-boundaries-2026-10.md)。U1、U2 已分别获授权实施、复核并提交，实际结果见第11、12节。U3 已完成统一生产 ownership 切换，实施、复核与实际验证见第13节。U4、U5 未启动。
 
 这不是按母稿章节拆成几十个任务，也不是先造框架再找消费者。五个工作包按真实依赖组织；U3 工作量最大，U4 次之，不把它们伪装成 API rename。U1/U2 的数据基础可以先完成编译和 CPU 检查，但新加载/批量入口不提前作为正式生产路径发布。U3 形成新闭包后一次切换全部 production consumers，删除旧 owner；U4 再闭合多视图状态；U5 收口用户包与集中验证。
 
@@ -44,7 +44,7 @@ verifies:
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------ | ------------------------------ |
 | U1 用户世界与逻辑几何基础       | 中到大：Node/Scene/Camera/Controls、几何输入及全部字段消费者；风险在变换通知和坐标数学，不只是改继承               | 本设计             | 已实施；实际验证及边界见第11节 |
 | U2 可复用模型内容与紧凑实例     | 大：导入定义、source lease、Product 重读、ModelInstance/node attachment、动画 definition/state；不扩展 GPU 蒙皮    | U1 的空间/内容合同 | 已实施 CPU/内容闭包；结果见第12节 |
-| U3 统一发布、批量实例与生产切换 | 最大：source delta、任意集合生命周期、GPU active-slot 域、材质/coverage/query/VSM/恢复的原子一致性；集中清旧 owner | U1/U2 输入闭包     | 未开始                         |
+| U3 统一发布、批量实例与生产切换 | 最大：source delta、任意集合生命周期、GPU active-slot 域、材质/coverage/query/VSM/恢复的原子一致性；集中清旧 owner | U1/U2 输入闭包     | 已实施并集中验证；见第13节       |
 | U4 显式 View 与同帧多视图       | 大：GPUCamera、targets、曝光/FSR/反射、shadow/GI 共享策略、动态资源版本及唯一 submit；不是新增 View facade         | U3 统一世界发布    | 未开始                         |
 | U5 用户入口、示例、包与集中验收 | 中：接口收口/仓内迁移、真实 dist/Worker/WASM、生命周期组合及成本核对；不再扩展功能                                 | U1–U4              | 未开始                         |
 
@@ -339,3 +339,43 @@ Geometry variant 以固定 content/source/recipe owner 内的真实 baked alpha/
 最初失败中，translation override 是整个 property 而非单 axis，fixture 原期望错当 y 仍跟动画；clone 的播放测试原先忘记 play；catalog hook 原 mock 未等待事件异步 pump。Node24.1 Blob Range 少末字节但宣称 inclusive Content-Range，测试宿主改为规范 Blob fetch，不放宽生产 range 校验；Node Worker 端口与 WASM 浏览器构建的初始化也按真实合同修正。一次 build:test 检测到同时修改源码而拒绝收据，随后稳定源码上重新构建通过。没有吞掉实现数值失败、放宽容差或恢复旧 API。
 
 本单元没有运行全 test suite、全部 Renderer 重 GPU workload/性能 benchmark。没有改 GPU 算法，且 U2 的新内容尚无正式 Renderer consumer，所以集中真实 Worker/OPFS、数学和 source 生命周期检查；GPU实例寻址、主/阴影/query/SCGI 与 ModelInstance 像素、100k forest、设备恢复和多 View 按原依赖留 U3–U5。**U2 停在 U3 边界；不自动进入 GPU ownership 切换。**
+
+## 13. U3 实施结果（2026-10-31）
+
+基线 `a2de61e9`。普通 Mesh、compact ModelInstance、InstanceSet/external source、GLB Worker 内容和 offline Product 全部接到同一生产发布闭包；本单元没有实施 U4 的显式 View、同帧多视图或共享 history 策略。
+
+### 唯一生产 ownership
+
+- `ScenePublication` 只拥有一个 Scene 的成员、逻辑 placement/primitive identity 和独立 committed cursor。捕获发生在 await 前；多个 reader 不 consume 对方事件，history overrun 回到 owned snapshot。普通 Mesh 用 immutable Geometry 内容，ModelInstance 保留 authored primitive ID，外部 producer 直接提供 typed records，不生成代理节点树。
+- `GpuModelResidency` 在一个 Renderer/device epoch 内按真实 content identity/烘焙兼容变体共享 admission、页和 streaming，独立 lease 有各自的 raster/query fence。最后 reader 才取消 producer，替换旧版等待全部 reader 确认新 revision；失败 fence 隔离旧资源/CPU 内容到 epoch teardown。不同 Scene 只共享内容，不共享成员或物理实例身份。
+- `GpuRenderWorld.stagePublication` 唯一接收正式 Product source；`GpuScene.reconcile/patch` 在同一命令中提交结构、字段、material/coverage 及物理 lineage。删除 `GpuSceneAdapter`、`GpuSceneResidencyManifest`、RenderWorld package-stage/sourceKind/ordinary adapter owner，以及 Renderer 的 upload/resync/command-patch、one-shot prepared token 和 GPU checkpoint recovery 路径。测试中的 packed 数值转换只留在 `tests/helpers/packed-scene-fixture.mjs`，不进入 runtime。
+- 用户以 `scene.add/remove`、`renderer.prepare(scene)` 和 `renderer.render` 使用同一条链。`render` 自动开始冷准备；`scenePreparation` 区分 pending/ready/error。已有已提交版本在新内容准备失败时保留；source/Scene 撤回阻止晚到候选复活，release 与正在编码的 publication 串行，而不是重叠 GPU allocator mutation。
+- `loadModel` 是 CPU 内容入口；`loadProductModel` 接完整 offline 字典，校验 replacement 不改变 immutable placement/geometry/material dictionary。Renderer 不再接收长期由 Loader 持有的 GPU runtime/streaming；示例与 validation 已迁到内容实例。CPU-only Geometry 弱缓存共享同一 immutable 内容，不跨 Renderer 共享可变 GPU publication。
+
+### 地址、事务与恢复复核
+
+- active ordinal → physical slot → lifetime generation 同时贯穿主/阴影 hierarchy、LOD anchor、meshlet work、帧变换/Surface、VSM 和 query/SCGI；query snapshot 显式传 world handle，捕获完整该世界成员，不用相机可见集或全设备成员。
+- 中间区域撤回通过尾部幸存行填洞，幸存 physical slot/lineage 不搬迁；active-list 只上传变更 span，容量不足增长，低于四分之一时收缩。旧 GPU buffer 只在成功 fence 后销毁；失败 epoch 不假装回滚已提交工作。
+- 内部 `observeSubmission` 在可抛异常的公共通知前结算。结构/字段 abort 不推进 cursor 或 previous transform；重试保留同一逻辑帧基线。新 lifetime 首样本 motion invalid，成功移动后在后续成功样本收尾一次，稳定帧不持续上传旧速度。
+- 真实 GPU 复核发现并修复 VSM cached graph 捕获旧 activeSlots buffer 的断链，改为正式 ResourceId late binding；Native material graph key 加真实 owner identity，避免不同 owner 的 revision=1 撞键。修复独立 reader retirement 与最后 lease 的竞态、capture 抛错后 pending 卡死、旧 epoch 异步 SCGI 回调污染新 epoch 的风险；晚到provider源在teardown后直接释放、不重新创建GPU owner，metadata容量配置在GPU分配前拒绝非有限/非法值。
+- 设备恢复保持 Renderer facade 和 wake signal，重建 GPU owner、history 与 device epoch，按当前 CPU 成员重新 prepare；普通内容不重复生成独立 Scene 内容。外部注入设备必须显式提供新的 device 与其 adapter；测试遵守 Chromium adapter 单次创建设备约束，重新获取 adapter。没有新旧 GPU owner bridge。
+
+### 成本与容量
+
+这是 Local integration，直接复用现有 instance affine/motion、hierarchy/LOD、VSM、query/SCGI、GPUCommandContext/staging 与真实 ABI7 cooker；没有新增或简化渲染算法，没有 per-source frame submit 或本帧 GPU→CPU→GPU 工作选择。
+
+- InstanceSet 持有约80B/capacity placement（matrix、flags、dense/slot/generation typed columns），另有 bounded ID journal 和8B/返回ID，无逐 placement Node。history 超限 snapshot，不无限保留慢 reader 事件。
+- GPU instance 保持176B/physical slot +16B lineage，active-list 为4B/成员，allocator typed metadata 为13B/capacity slot。CPU record shadow 为176B +4B motion frame +8B physical slot/generation；物理/retiring/allocator/active-list 分别计账。
+- 100条 authored transform 只上传100×112B动态记录。首次 admission/运动结束有一次必要的 motion 收尾，不伪称这些帧为稳定无更新帧。中间10,000条移除只修40,000B active-list洞、清零1,760,000B退休记录；列表增长/大比例收缩才全量换buffer。
+- 冷结构候选仍按世界行数整理 CPU 字典与分类并做完整容量检查；不宣称端到端所有结构准备已达O(D)，也不据此声称大场景FPS/内存性能已正式合格。稳定字段帧不走冷结构候选；程序几何的canonical临时字节只留在cook activation，不由长期content closure保留。冷 publication 等待完整reader fence后结束，重复区域装卸不堆积无限 candidate/retired owner；各种 GPU 工作/LOD anchor/FrameInstance 存储仍受真实 device/owner上限约束。
+
+### 集中验证
+
+- fresh `build:test`、production build、validation build、examples全库typecheck通过；84项直接相关host/unit/contract全通过，无skip/cancel；examples 22项测试通过。focused覆盖source多reader、safe-integer ID、非尾增删/slot复用/grow、snapshot overrun、compact/external统一发布、motion收尾、shared cancellation、旧revision reader fence、abort/retry、提交后失败隔离与旧epoch异步回调。
+- 串行真实GPU：`source-publication` 完整100,000 placement（10×10,000），另一Scene共享10,000成员且只admit一次；100次变换恰好11,200B增量；卸载中间10,000、四次重装卸、幸存identity、GPU记录回读及最后lease退休通过。该fixture使用自包含真实Product，不是森林画质/FPS资格。
+- `source-lifecycle` 真实主视图/VSM、world-local query snapshot、publication/frame abort/retry、异步撤回/编码中release、同facade设备恢复、跨Scene一次共享admission通过；另用真实GLB Dedicated Worker→ModelAsset→compact ModelInstance→正式Renderer绘制与卸载，保留EXT_mesh_gpu_instancing的两个primitive，不展开Node。
+- `native-surface-multi-product-production` 通过：实际Native HDR/winner/MASK、motion/Temporal、VSM、bank/metadata relocation及abort、原地设备恢复和资源退休。`scgi-query` 保留独立brute-force rays、多层alpha拒绝、closest/occlusion、membership/arena与abort语义；`scgi-production` 保留actual transport/field/Native、submitted故障、恢复、scene切换及query释放。`vsm-local-invalidation` 2,889项断言通过；fixture按当前fine/coarse两级存储与真实page世界宽度更新，不恢复退休的中间mip ABI。
+- `hello-cube`、`hello-hdr-gltf`独立build通过。examples全库build仍因本机缺少 `examples/modules/xegtao-living-room/assets/cooked/scene.materials.json` 失败，没有跳过示例或提交伪造资产。
+- 完整Dungeon `texture-renderer` 没有通过：在显式提供固定Spark evaluation kernels后，Web图像冷导入在ImageTextureCook的canonical item大小检查失败（要求有效payload且不超过4MiB），错误为 `Cooked image item exceeds the selected encoded/item capacity`。本单元没有缩小场景、跳纹理或放宽图像预算；此图像导入/接纳问题不冒称U3已修复。小型真实GLB/Worker/Renderer及完整offline示例build不被它替代，也不反过来宣称全Dungeon已合格。
+
+初始失败和定位后重跑保存在ignored `.codex-temp/u3-*`。没有运行全test suite、全部重GPU workload、全Renderer画质/FPS或匹配条件P50/P95资格；本单元集中运行真实发布/身份/生命周期闭包，不重复无关算法矩阵。**U3结束后停在U4边界；U4、U5未启动。**

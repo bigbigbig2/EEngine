@@ -2,10 +2,8 @@ import assert from "node:assert/strict";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
-import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
-import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
-import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
-import { createPackedSceneSourceFromScene } from "../../.test-dist/gpu/GpuSceneAdapter.js";
+import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
+
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
@@ -54,14 +52,8 @@ export async function runDevToolsWorkGpu() {
     camera.position.set(0, 0, 4);
     camera.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
-    const cooked = await cookGeometryAssetPackage(
-      buildBoxSourceGeometry(1, 1, 1),
-      createGeometryCookRecipe()
-    );
-    await renderer.uploadPackedScene(
-      scene,
-      createPackedSceneSourceFromScene(scene, [{ geometry, asset: cooked.asset }]).source
-    );
+
+    await renderer.prepare(scene);
     const runtime = renderer.devtools;
     runtime.selectProfile(
       prepareRendererProfile(runtime, {
@@ -159,4 +151,3 @@ export async function runDevToolsWorkGpu() {
     renderer.destroy();
   }
 }
-

@@ -1,14 +1,9 @@
-import type { AuthoredOfflineScene } from "../../src/authored-offline-scene.ts";
 import {
   prepareRendererProfile,
   readDevToolsFrames,
   nativeScopeSummary
 } from "../../../engine/src/devtools/index.ts";
-import type {
-  Renderer,
-  Scene,
-  PerspectiveCamera,
-} from "../../../engine/src/index.ts";
+import type { Renderer, Scene, PerspectiveCamera } from "../../../engine/src/index.ts";
 import {
   FrameGraph,
   CompiledFrameGraph,
@@ -51,7 +46,6 @@ export async function runCpuHostMeasurement(
   renderer: Renderer,
   camera: PerspectiveCamera,
   scene: Scene,
-  handles: Pick<AuthoredOfflineScene, "runtime" | "streaming">,
   controller: ReturnType<typeof createValidationController>
 ) {
   const timing = createCpuAttribution();
@@ -323,8 +317,8 @@ export async function runCpuHostMeasurement(
               const snapshot = {
                 memory: renderer.memoryEvidence(),
                 ledger: renderer.graphics.resource_accounting.snapshot(),
-                products: handles.runtime.evidence(),
-                streaming: handles.streaming?.evidence() ?? null
+                products: renderer.sourcePublicationEvidence()?.products,
+                streaming: renderer.geometryStreamingEvidence(scene)
               };
               const observeMs = performance.now() - start;
               const jsonStart = performance.now();

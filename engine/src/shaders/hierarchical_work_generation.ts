@@ -302,6 +302,7 @@ fn hierarchy_instance_enabled(
 
 
 @group(0) @binding(0) var<uniform> hierarchy_view: EEngineHierarchyView;
+@group(0) @binding(11) var<storage, read> hierarchy_active_slots: array<u32>;
 @group(0) @binding(1) var<storage, read> hierarchy_instances: array<EEngineInstanceRecord>;
 @group(0) @binding(2) var<storage, read> hierarchy_geometries: array<GpuGeometryRecord>;
 @group(0) @binding(3) var<storage, read> hierarchy_clusters: array<GpuClusterRecord>;
@@ -492,7 +493,7 @@ fn r3_fused_root_cull(
   var expand_fallback_selectable = true;
 
   if invocation_index < hierarchy_view.scene.y {
-    let instance_record_index = hierarchy_view.scene.x + invocation_index;
+    let instance_record_index = hierarchy_active_slots[invocation_index];
     let instance = hierarchy_instances[instance_record_index];
     let instance_sphere = hierarchy_transform_sphere(
       instance.bounds_sphere,
@@ -501,8 +502,8 @@ fn r3_fused_root_cull(
 ${
   virtualGeometryEnabled
     ? `
-    hierarchy_lod_anchors[invocation_index] = hierarchy_update_lod_anchor(
-      hierarchy_previous_lod_anchors[invocation_index], instance, instance_sphere, &hierarchy_view);
+    hierarchy_lod_anchors[instance_record_index] = hierarchy_update_lod_anchor(
+      hierarchy_previous_lod_anchors[instance_record_index], instance, instance_sphere, &hierarchy_view);
 `
     : ""
 }
@@ -822,7 +823,7 @@ ${
         let sphere = hierarchy_transform_sphere(node.bounds_sphere, transform);
         let projected_error = hierarchy_projected_error_at_anchor(
           node.max_parent_error, sphere, scale,
-          traversal_lod_anchors[work.instance_record_index - traversal_view.scene.x], &traversal_view
+          traversal_lod_anchors[work.instance_record_index], &traversal_view
         );
         if hierarchy_shadow_requested(sphere) && hierarchy_sphere_in_frustum(sphere, &traversal_view) &&
           projected_error > traversal_view.sse.x {
@@ -1076,6 +1077,7 @@ ${virtualGeometryEnabled ? "          child_node" : "          traversal_childre
 }
 
 @group(3) @binding(0) var<uniform> leaf_view: EEngineHierarchyView;
+@group(3) @binding(11) var<storage, read> leaf_active_slots: array<u32>;
 @group(3) @binding(1) var<storage, read> leaf_instances: array<EEngineInstanceRecord>;
 @group(3) @binding(2) var<storage, read> leaf_geometries: array<GpuGeometryRecord>;
 @group(3) @binding(3) var<storage, read> leaf_clusters: array<GpuClusterRecord>;
@@ -1129,7 +1131,7 @@ fn r3_fused_leaf_work(
   var triangle_count = 0u;
 
   if invocation_index < leaf_view.scene.y {
-    let instance_record_index = leaf_view.scene.x + invocation_index;
+    let instance_record_index = leaf_active_slots[invocation_index];
     let instance = leaf_instances[instance_record_index];
     let instance_sphere = hierarchy_transform_sphere(
       instance.bounds_sphere,

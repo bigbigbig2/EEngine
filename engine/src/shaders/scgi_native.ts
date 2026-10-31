@@ -100,7 +100,7 @@ fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
     // Spatial compatibility does not require the same primitive or meshlet.
     let instance = scgi_receiver_instance;
     let virtual_geometry = eengine_instance_virtual_geometry(instance);
-    if (lighting_directory[at + 13u] != instance.instance_set_generation ||
+    if (lighting_directory[at + 13u] != instance.instance_lifetime_generation ||
         lighting_directory[at + 16u] != select(0u, instance.product_table_slot, virtual_geometry) ||
         lighting_directory[at + 17u] != select(0u, eengine_instance_geometry_generation(instance), virtual_geometry) ||
         lighting_directory[at + 19u] != eengine_instance_geometry_generation(instance) ||

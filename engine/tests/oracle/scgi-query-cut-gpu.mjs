@@ -40,11 +40,20 @@ async function spatialProduct() {
   asset.setUint32(104, 2, true);
   asset.setUint32(108, 2, true);
   attachTriangleQuerySection(descriptor, pages);
-  return { descriptor, async readPage(index) {
-    return { productId: descriptor.productId.slice(), revision: descriptor.revision, pageId: index,
-      bytes: pages[index].page.slice().buffer, decodedHash128: pages[index].digest.slice(0, 16),
-      decodedPageHash128: pages[index].digest.slice(0, 16) };
-  }, release() {} };
+  return {
+    descriptor,
+    async readPage(index) {
+      return {
+        productId: descriptor.productId.slice(),
+        revision: descriptor.revision,
+        pageId: index,
+        bytes: pages[index].page.slice().buffer,
+        decodedHash128: pages[index].digest.slice(0, 16),
+        decodedPageHash128: pages[index].digest.slice(0, 16)
+      };
+    },
+    release() {}
+  };
 }
 
 async function readStatus(device, graphics, coverage) {
@@ -65,8 +74,11 @@ async function readStatus(device, graphics, coverage) {
 }
 
 async function emptyDomainBatch(device, graphics, certificate) {
-  const batch = device.createBuffer({ size: 160, usage: GPUBufferUsage.STORAGE |
-    GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC, mappedAtCreation: true });
+  const batch = device.createBuffer({
+    size: 160,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    mappedAtCreation: true
+  });
   const rays = new Float32Array(batch.getMappedRange());
   rays.set([0, 0, 10, 0, 0, 0, 1, 1], 0);
   rays.set([0, 0, 10, 0, 0, 0, 1, 100], 12);
@@ -77,11 +89,20 @@ async function emptyDomainBatch(device, graphics, certificate) {
   try {
     // Isolate the zero-shard consumer with the real GPU certificate above.
     // Complete Renderer composition remains the SCGI-8 integration boundary.
-    query = await ScgiQueryBatch.create(device, { prepared: true, valid: true, arenas: [],
-      coverageStatus: certificate.status, observeUse() {} }, {
-      batch, output, rayCount: 2, resultByteOffset: 96, view: identity, camera: [0, 0, 0],
-      coneWidth: 0, coneSpread: 0,
-    });
+    query = await ScgiQueryBatch.create(
+      device,
+      { prepared: true, valid: true, arenas: [], coverageStatus: certificate.status, observeUse() {} },
+      {
+        batch,
+        output,
+        rayCount: 2,
+        resultByteOffset: 96,
+        view: identity,
+        camera: [0, 0, 0],
+        coneWidth: 0,
+        coneSpread: 0
+      }
+    );
     const command = scgiCommand(graphics);
     query.encode(command);
     command.copyBufferToBuffer(batch, 96, read, 0, 64);
@@ -105,8 +126,9 @@ export async function runScgiQueryCutGpuOracle(device) {
   const graphics = scgiGraphics(device);
   const source = await spatialProduct();
   const product = await VirtualGeometryResidency.create(device, source, 29, 3, undefined, {
-    configuredBankBytes: 512 * 1024, configuredCapacityBytes: 2 * 1024 * 1024,
-    initialBankBytes: 512 * 1024,
+    configuredBankBytes: 512 * 1024,
+    configuredCapacityBytes: 2 * 1024 * 1024,
+    initialBankBytes: 512 * 1024
   });
   product.activatePublication();
   const scene = new GpuScene(device, {});
@@ -116,16 +138,27 @@ export async function runScgiQueryCutGpuOracle(device) {
   transforms[10] = 0.5;
   transforms[16 + 12] = 1000;
   const upload = scgiCommand(graphics);
-  scene.instantiate({ count: 2, geometryHandles: [], virtualGeometry: {
-    productTableSlot: product.productTableSlot, productGeneration: product.productGeneration, assetCount: 1,
-  }, geometryIndices: new Uint32Array(2), materialHandles: new Uint32Array(2),
-  currentTransforms: transforms, boundsSpheres: new Float32Array([50, 0, 0, 51, 50, 0, 0, 51]),
-  boundsMin: new Float32Array([-0.5, -0.5, 0, -0.5, -0.5, 0]),
-  boundsMax: new Float32Array([100.5, 0.5, 0, 100.5, 0.5, 0]),
-  }, upload);
+  const handle = scene.instantiate(
+    {
+      count: 2,
+      geometryHandles: [],
+      virtualGeometry: {
+        productTableSlot: product.productTableSlot,
+        productGeneration: product.productGeneration,
+        assetCount: 1
+      },
+      geometryIndices: new Uint32Array(2),
+      materialHandles: new Uint32Array(2),
+      currentTransforms: transforms,
+      boundsSpheres: new Float32Array([50, 0, 0, 51, 50, 0, 0, 51]),
+      boundsMin: new Float32Array([-0.5, -0.5, 0, -0.5, -0.5, 0]),
+      boundsMax: new Float32Array([100.5, 0.5, 0, 100.5, 0.5, 0])
+    },
+    upload
+  );
   upload.finish();
   await upload.gpuDone;
-  const snapshot = new GeometryQueryInstanceSnapshot(device, scene);
+  const snapshot = new GeometryQueryInstanceSnapshot(device, scene, handle);
   const streaming = new GeometryPageStreamingRuntimeV1(device, product);
   streaming.registerProduct(source, product);
   const materials = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE, mappedAtCreation: true });
@@ -134,14 +167,22 @@ export async function runScgiQueryCutGpuOracle(device) {
   let demand, lease, coverage, stale;
   try {
     demand = await GeometryQueryWorkingSet.create(device, snapshot, product, {
-      domain, voxelSize: 1, errorFraction: 0.1, receiver: [0, 0, 0], angularFootprint: 0.01,
-      maximumBytes: 4096,
+      domain,
+      voxelSize: 1,
+      errorFraction: 0.1,
+      receiver: [0, 0, 0],
+      angularFootprint: 0.01,
+      maximumBytes: 4096
     });
     const command = scgiCommand(graphics);
     demand.encode(command, 7);
     command.finish();
     await command.gpuDone;
-    assert.equal(await demand.consumeCompleted(7, streaming), undefined, "same frame is never mapped for work control");
+    assert.equal(
+      await demand.consumeCompleted(7, streaming),
+      undefined,
+      "same frame is never mapped for work control"
+    );
     const cut = await demand.consumeCompleted(8, streaming);
     assert.ok(cut);
     assert.deepEqual(cut.clusters, [0]);
@@ -151,10 +192,19 @@ export async function runScgiQueryCutGpuOracle(device) {
     assert.equal(lease.pages.length, 1);
     assert.equal(lease.queryPrimitiveCount, 1);
     coverage = await GeometryQueryCoverage.create(device, snapshot, [lease], materials, undefined, domain);
-    assert.equal((await readStatus(device, graphics, coverage))[0], 0, "near cut covers the complete finite domain");
-    stale = await GeometryQueryCoverage.create(device, snapshot, [lease], materials, undefined,
-      { min: [-202, -2, -2], max: [-198, 2, 2] });
-    assert.ok((await readStatus(device, graphics, stale))[0] & 16, "teleport cannot certify the old spatial cut");
+    assert.equal(
+      (await readStatus(device, graphics, coverage))[0],
+      0,
+      "near cut covers the complete finite domain"
+    );
+    stale = await GeometryQueryCoverage.create(device, snapshot, [lease], materials, undefined, {
+      min: [-202, -2, -2],
+      max: [-198, 2, 2]
+    });
+    assert.ok(
+      (await readStatus(device, graphics, stale))[0] & 16,
+      "teleport cannot certify the old spatial cut"
+    );
     const full = geometryQueryCut(product.descriptor);
     let unavailable;
     try {
@@ -163,15 +213,25 @@ export async function runScgiQueryCutGpuOracle(device) {
     } catch (error) {
       unavailable = error;
     }
-    assert.ok(/not available/.test(String(unavailable)),
-      "missing far coverage does not partially publish a full-world cut");
+    assert.ok(
+      /not available/.test(String(unavailable)),
+      "missing far coverage does not partially publish a full-world cut"
+    );
     assert.equal(lease.valid, true, "failed replacement keeps previous page leases");
-    assert.equal(streaming.requestQueryCut(product, full), 1, "only the missing query page enters normal streaming");
+    assert.equal(
+      streaming.requestQueryCut(product, full),
+      1,
+      "only the missing query page enters normal streaming"
+    );
     let overBudget;
     try {
       const unexpected = await GeometryQueryWorkingSet.create(device, snapshot, product, {
-        domain, voxelSize: 1, errorFraction: 0.1, receiver: [0, 0, 0], angularFootprint: 0,
-        maximumBytes: 1,
+        domain,
+        voxelSize: 1,
+        errorFraction: 0.1,
+        receiver: [0, 0, 0],
+        angularFootprint: 0,
+        maximumBytes: 1
       });
       unexpected.destroy();
     } catch (error) {
@@ -207,9 +267,29 @@ export async function runScgiQueryCutGpuOracle(device) {
     const emptyCut = geometryQueryCut(product.descriptor, [{ active: false, domain: null, maximumError: 0 }]);
     const emptyLease = product.retainQueryGeometry(undefined, 160, emptyCut);
     const emptyScene = new GpuScene(device, {});
-    const emptySnapshot = new GeometryQueryInstanceSnapshot(device, emptyScene);
-    const emptyCertificate = await GeometryQueryCoverage.create(device, emptySnapshot, [emptyLease], materials, undefined,
-      { min: [-2, -2, 8], max: [2, 2, 12] });
+    const emptyUpload = scgiCommand(graphics);
+    const emptyHandle = emptyScene.instantiate(
+      {
+        count: 0,
+        geometryHandles: [],
+        geometryIndices: new Uint32Array(0),
+        materialHandles: new Uint32Array(0),
+        currentTransforms: new Float32Array(0),
+        boundsSpheres: new Float32Array(0)
+      },
+      emptyUpload
+    );
+    emptyUpload.finish();
+    await emptyUpload.gpuDone;
+    const emptySnapshot = new GeometryQueryInstanceSnapshot(device, emptyScene, emptyHandle);
+    const emptyCertificate = await GeometryQueryCoverage.create(
+      device,
+      emptySnapshot,
+      [emptyLease],
+      materials,
+      undefined,
+      { min: [-2, -2, 8], max: [2, 2, 12] }
+    );
     try {
       await readStatus(device, graphics, emptyCertificate);
       await emptyDomainBatch(device, graphics, emptyCertificate);
@@ -219,11 +299,21 @@ export async function runScgiQueryCutGpuOracle(device) {
       emptySnapshot.destroy();
       emptyScene.destroy();
     }
-    return { gpuDomainDemand: true, exactSpatialCut: cut.clusters, retainedPages: lease.pages.length,
-      farPageAbsent: true, delayedFeedback: true, teleportUnknown: true, failedReplacementKeepsActive: true,
-      negativeNonuniformTransform: true, emptyDomainMissAndUnknown: true,
-      normalStreamingAbortRetry: true, oldCutSurvivesPageRevocation: true,
-      demandBytes: demand.byteLength, queryDirectoryBytes: lease.metadataByteLength };
+    return {
+      gpuDomainDemand: true,
+      exactSpatialCut: cut.clusters,
+      retainedPages: lease.pages.length,
+      farPageAbsent: true,
+      delayedFeedback: true,
+      teleportUnknown: true,
+      failedReplacementKeepsActive: true,
+      negativeNonuniformTransform: true,
+      emptyDomainMissAndUnknown: true,
+      normalStreamingAbortRetry: true,
+      oldCutSurvivesPageRevocation: true,
+      demandBytes: demand.byteLength,
+      queryDirectoryBytes: lease.metadataByteLength
+    };
   } finally {
     await device.queue.onSubmittedWorkDone();
     demand?.destroy();

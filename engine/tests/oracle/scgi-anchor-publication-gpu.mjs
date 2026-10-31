@@ -158,7 +158,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
       })
     );
     const workRecord = {
-      instanceSlot: scene.range(handle).start,
+      instanceSlot: scene.domain(handle).physicalSlots[0],
       geometrySlot: product.assetReferenceBegin,
       meshletSlot: products.tableRecord(product.productTableSlot).groupBegin * 128,
       materialSlotOrRange: 0,
@@ -223,7 +223,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
         camera,
         source: bindings.instances,
         work,
-        workCapacity: 1,
+        workCapacity: 1
       });
       frames.encode(command.gpu_encoder, prepared);
       command.gpuDone.then(

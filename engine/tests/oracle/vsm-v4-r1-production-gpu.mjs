@@ -97,6 +97,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
       demand: vsm.demand,
       instances: renderer.graphics.gpu_scene.bindings().instances
     };
+    const activeSlots = renderer.graphics.gpu_scene.domain(runtime.instanceHandle).physicalSlots;
     const encoder = device.createCommandEncoder({ label: "VSM R1 diagnostics only" });
     const readbacks = {};
     for (const [name, source] of Object.entries(sourceBuffers)) {
@@ -108,13 +109,13 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
             : 16;
       const target = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
       retained.push(target);
-      encoder.copyBufferToBuffer(
-        source,
-        name === "instances" ? runtime.instanceBegin * 176 : 0,
-        target,
-        0,
-        size
-      );
+      if (name === "instances") {
+        for (let i = 0; i < activeSlots.length; i++) {
+          encoder.copyBufferToBuffer(source, activeSlots[i] * 176, target, i * 176, 176);
+        }
+      } else {
+        encoder.copyBufferToBuffer(source, 0, target, 0, size);
+      }
       readbacks[name] = target;
     }
     const width = frame.output.width,
@@ -158,7 +159,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
     check(words.raster[0] === 0 && words.raster[1] === words.raster[2], "Incomplete Geometry raster");
     const sourceCounts = new Array(runtime.instanceCount).fill(0);
     for (let slot = 0; slot < words.shadowWork[1]; slot++) {
-      const instance = words.shadowWork[8 + slot * 6] - runtime.instanceBegin;
+      const instance = activeSlots.indexOf(words.shadowWork[8 + slot * 6]);
       check(instance >= 0 && instance < runtime.instanceCount, "Shadow source belongs to another Scene");
       sourceCounts[instance]++;
     }
@@ -174,7 +175,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
       for (let instance = 0; instance < runtime.instanceCount; instance++) {
         const union = [Infinity, Infinity, -Infinity, -Infinity];
         for (let slot = 0; slot < words.shadowWork[1]; slot++) {
-          if (words.shadowWork[8 + slot * 6] !== runtime.instanceBegin + instance) continue;
+          if (words.shadowWork[8 + slot * 6] !== activeSlots[instance]) continue;
           check(words.shadowBounds[4 + slot * 8 + 5] === 1, "Product meshlet bounds not valid");
           const at = 4 + slot * 8;
           union[0] = Math.min(union[0], bounds[at]);
@@ -240,7 +241,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
       cooked.canonicalization.instances[0].flags === 6 && cooked.canonicalization.instances[2].flags === 0,
       "WASM Scene source lost explicit off/default"
     );
-    await renderer.uploadCookedSceneProduct(scene, cooked);
+    await renderer.prepare(scene);
     await tick(5);
     const initial = await inspect();
     check(
@@ -420,13 +421,8 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
       const replacement = new Scene();
       replacement.add(Mesh.from(geometry, material));
       replacement.physical_environment.setSun(sun, [3, 3, 3]);
-      const replacementProduct = await cookSceneGeometryProductV1(replacement, {
-        module: await createDefaultWebGeometryCookerModule(),
-        producerId: "vsm-r2-replacement",
-        producerVersion: "1",
-        maxDecodedProductBytes: 32 * 1024 * 1024
-      });
-      await renderer.uploadCookedSceneProduct(replacement, replacementProduct);
+
+      await renderer.prepare(replacement);
       activeScene = replacement;
       await tick(3);
       const replaced = await inspect();

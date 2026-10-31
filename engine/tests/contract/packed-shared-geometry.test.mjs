@@ -116,7 +116,7 @@ async function fixture() {
       hierarchyTraversalCapacity: 4,
       hierarchyVisibleClusterCapacity: 4,
       hierarchyMaxDepth: 1,
-      instanceBegin: 0,
+      activeSlots: make(),
       instanceCount: 1,
       materialResources: {
         bindingSets: [{ id: 0, textureBanks: Array(9).fill({}) }],

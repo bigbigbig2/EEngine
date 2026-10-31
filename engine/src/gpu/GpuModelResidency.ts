@@ -1,0 +1,355 @@
+import type { ModelInstanceContent } from "../scene/ModelInstance.js";
+import type { ModelProductAppearance } from "../assets/ModelAsset.js";
+import {
+  GeometryProductMultiRuntimeV1,
+  type GeometryProductShardHandleV1
+} from "./GeometryProductMultiRuntime.js";
+import { GeometryPageStreamingRuntimeV1 } from "./GeometryPageStreamingRuntime.js";
+import type { VirtualGeometryResidencyOptionsV1 } from "./VirtualGeometryResidency.js";
+
+export interface ResidentModelPart {
+  readonly shard: GeometryProductShardHandleV1;
+  readonly geometryIndices: readonly number[];
+  readonly appearance: ModelProductAppearance;
+}
+
+export interface ResidentModelLease {
+  readonly content: ModelInstanceContent;
+  readonly ready: Promise<void>;
+  readonly settled: Promise<void>;
+  readonly parts: readonly ResidentModelPart[];
+  readonly revision: number;
+  readonly error: unknown;
+  publish(revision: number, fence: Promise<void>): void;
+  release(fence: Promise<void>): Promise<void>;
+}
+
+interface Entry {
+  readonly content: ModelInstanceContent;
+  readonly releaseContent: () => void;
+  readonly provider: ReturnType<ModelInstanceContent["acquireGeometry"]>;
+  readonly cancel: AbortController;
+  readonly parts: ResidentModelPart[];
+  readonly ready: Promise<void>;
+  settled: Promise<void>;
+  revision: number;
+  references: number;
+  released: boolean;
+  readonly readers: Set<object>;
+  readonly retired: {
+    part: ResidentModelPart;
+    revision: number;
+    readers: Set<object>;
+    fences: Promise<void>[];
+  }[];
+  readonly retirements: Set<Promise<void>>;
+  error?: unknown;
+}
+
+/** One device epoch's shared content admission, not a world member owner.
+ * Independent leases share cooking/metadata/pages but never cancellation.
+ * Last release waits the publication/query fence before revoking Product slots. */
+export class GpuModelResidency {
+  private productsValue: GeometryProductMultiRuntimeV1 | undefined;
+  private readonly entries = new Map<object, Entry>();
+  private readonly ownedEntries = new Set<Entry>();
+  private streamingValue: GeometryPageStreamingRuntimeV1 | null = null;
+  private destroyed = false;
+  private admissions = 0;
+  private retirements = 0;
+
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly options?: Readonly<{
+      residency?: VirtualGeometryResidencyOptionsV1;
+      metadataBytes?: number;
+    }>
+  ) {}
+
+  get products(): GeometryProductMultiRuntimeV1 {
+    if (this.destroyed) {
+      throw new Error("Model residency device epoch is destroyed");
+    }
+    return (this.productsValue ??= new GeometryProductMultiRuntimeV1(this.device, this.options));
+  }
+
+  get capacityPending(): boolean {
+    return this.productsValue?.evidence().capacityPending ?? false;
+  }
+
+  get streaming(): GeometryPageStreamingRuntimeV1 | null {
+    return this.streamingValue;
+  }
+
+  acquire(content: ModelInstanceContent): ResidentModelLease {
+    if (this.destroyed) {
+      throw new Error("Model residency device epoch is destroyed");
+    }
+    let entry = this.entries.get(content.identity);
+    if (!entry) {
+      const releaseContent = content.retain();
+      let provider: Entry["provider"];
+      try {
+        provider = content.acquireGeometry(content.definition.materials);
+      } catch (error) {
+        releaseContent();
+        throw error;
+      }
+      let resolve!: () => void;
+      let reject!: (error: unknown) => void;
+      const ready = new Promise<void>((yes, no) => {
+        resolve = yes;
+        reject = no;
+      });
+      entry = {
+        content,
+        releaseContent,
+        provider,
+        cancel: new AbortController(),
+        parts: [],
+        ready,
+        settled: Promise.resolve(),
+        revision: 0,
+        references: 0,
+        released: false,
+        readers: new Set(),
+        retired: [],
+        retirements: new Set()
+      };
+      this.entries.set(content.identity, entry);
+      this.ownedEntries.add(entry);
+      const owned = entry;
+      owned.settled = this.consume(owned, resolve).catch((error: unknown) => {
+        owned.error = error;
+        reject(error);
+        throw error;
+      });
+      void ready.catch(() => undefined);
+      void owned.settled.catch(() => undefined);
+    }
+    entry.references++;
+    const reader = {};
+    entry.readers.add(reader);
+    const owned = entry;
+    let released: Promise<void> | undefined;
+    return Object.freeze({
+      content,
+      ready: owned.ready,
+      settled: owned.settled,
+      get parts() {
+        return owned.parts;
+      },
+      get revision() {
+        return owned.revision;
+      },
+      get error() {
+        return owned.error;
+      },
+      publish: (revision: number, fence: Promise<void>) => this.acknowledge(owned, reader, revision, fence),
+      release: (fence: Promise<void>) => (released ??= this.release(owned, reader, fence))
+    });
+  }
+
+  private async consume(entry: Entry, ready: () => void): Promise<void> {
+    for await (const source of entry.provider.revisions(entry.cancel.signal)) {
+      let transferred = false;
+      let shard: GeometryProductShardHandleV1 | undefined;
+      let products: GeometryProductMultiRuntimeV1 | undefined;
+      try {
+        entry.cancel.signal.throwIfAborted();
+        products = this.products;
+        // Image/material preparation can overlap actual activation-cut IO.
+        const appearance = entry.content.mapProduct(source);
+        void appearance.catch(() => undefined);
+        transferred = true;
+        shard = await products.load(source, { signal: entry.cancel.signal });
+        const mapped = await appearance;
+        entry.cancel.signal.throwIfAborted();
+        if (mapped.profiles.length !== shard.assetCount) {
+          throw new Error("Model profiles do not match admitted Product assets");
+        }
+        const indices = source.sceneAssetIndices ?? Array.from({ length: shard.assetCount }, (_, i) => i);
+        if (indices.length !== shard.assetCount) {
+          throw new Error("Model Product geometry dictionary is incomplete");
+        }
+        this.streamingValue ??= new GeometryPageStreamingRuntimeV1(this.device, shard.residency);
+        this.streamingValue.registerProduct(source, shard.residency);
+        const part = Object.freeze({
+          shard,
+          appearance: mapped,
+          geometryIndices: Object.freeze([...indices])
+        });
+        const replaces = source.descriptor.replaces;
+        if (replaces) {
+          const prior = entry.parts.findIndex(
+            (value) =>
+              value.shard.descriptor.revision === replaces.revision &&
+              value.shard.descriptor.productId.every((byte, i) => byte === replaces.productId[i])
+          );
+          if (prior === -1) {
+            throw new Error("Model replacement does not identify an active content revision");
+          }
+          const previous = entry.parts[prior]!;
+          entry.parts[prior] = part;
+          entry.retired.push({
+            part: previous,
+            revision: entry.revision + 1,
+            readers: new Set(entry.readers),
+            fences: []
+          });
+        } else {
+          entry.parts.push(part);
+        }
+        entry.revision++;
+        this.admissions++;
+        ready();
+      } catch (error) {
+        if (shard && products && !this.destroyed && this.productsValue === products) {
+          this.streamingValue?.withdrawProduct(shard.residency);
+          await products.release(
+            shard.productTableSlot,
+            shard.productGeneration,
+            this.device.queue.onSubmittedWorkDone()
+          );
+        } else if (!transferred) {
+          source.release();
+        }
+        throw error;
+      }
+    }
+    if (!entry.parts.length && entry.content.definition.primitives.length) {
+      throw new Error("Model producer ended without an admissible Product");
+    }
+    ready();
+  }
+
+  private acknowledge(entry: Entry, reader: object, revision: number, fence: Promise<void>): void {
+    for (const retired of entry.retired) {
+      if (revision >= retired.revision && retired.readers.delete(reader)) {
+        retired.fences.push(fence);
+      }
+    }
+    this.retireRevisions(entry);
+  }
+
+  private retireRevisions(entry: Entry): void {
+    for (let i = entry.retired.length - 1; i >= 0; i--) {
+      const retired = entry.retired[i]!;
+      if (retired.readers.size) {
+        continue;
+      }
+      entry.retired.splice(i, 1);
+      const products = this.productsValue;
+      const retirement = Promise.all(retired.fences).then(async () => {
+        if (this.destroyed || !products || this.productsValue !== products) {
+          return;
+        }
+        this.streamingValue?.withdrawProduct(retired.part.shard.residency);
+        await products.release(
+          retired.part.shard.productTableSlot,
+          retired.part.shard.productGeneration,
+          Promise.resolve()
+        );
+        this.retirements++;
+      });
+      entry.retirements.add(retirement);
+      void retirement.then(
+        () => entry.retirements.delete(retirement),
+        (error) => {
+          entry.error = error;
+        }
+      );
+    }
+  }
+
+  private async release(entry: Entry, reader: object, fence: Promise<void>): Promise<void> {
+    // The per-lease fence is part of the reference, not just the final caller's
+    // fence. A later caller must not free content still used by an earlier one.
+    await fence;
+    entry.readers.delete(reader);
+    this.acknowledge(entry, reader, Number.MAX_SAFE_INTEGER, fence);
+    if (--entry.references !== 0 || this.destroyed) {
+      return;
+    }
+    this.entries.delete(entry.content.identity);
+    entry.cancel.abort(new Error("Last model residency lease released"));
+    entry.provider.release();
+    const products = this.productsValue;
+    try {
+      await entry.settled.catch(() => undefined);
+      if (this.destroyed) {
+        return;
+      }
+      await Promise.all(entry.retirements);
+      if (this.destroyed) {
+        return;
+      }
+      for (const part of entry.parts) {
+        this.streamingValue?.withdrawProduct(part.shard.residency);
+        if (products && this.productsValue === products) {
+          await products.release(
+            part.shard.productTableSlot,
+            part.shard.productGeneration,
+            Promise.resolve()
+          );
+        }
+        this.retirements++;
+      }
+      if (
+        products &&
+        this.productsValue === products &&
+        this.entries.size === 0 &&
+        !products.activeResidencies().length
+      ) {
+        this.streamingValue?.destroy();
+        this.streamingValue = null;
+        this.productsValue?.destroy();
+        this.productsValue = undefined;
+      }
+    } catch (error) {
+      // A failed submitted reader fence is quarantined, not a completed CPU
+      // release. Epoch teardown remains responsible for the retained content.
+      entry.error = error;
+      throw error;
+    }
+    if (!this.destroyed) {
+      this.releaseContent(entry);
+    }
+  }
+
+  private releaseContent(entry: Entry): void {
+    if (entry.released) {
+      return;
+    }
+    entry.released = true;
+    this.ownedEntries.delete(entry);
+    entry.releaseContent();
+  }
+
+  evidence() {
+    return Object.freeze({
+      contents: this.entries.size,
+      leases: [...this.entries.values()].reduce((n, e) => n + e.references, 0),
+      admissions: this.admissions,
+      retirements: this.retirements,
+      products: this.productsValue?.evidence() ?? null
+    });
+  }
+
+  destroy(): void {
+    if (this.destroyed) {
+      return;
+    }
+    this.destroyed = true;
+    this.streamingValue?.destroy();
+    this.streamingValue = null;
+    for (const entry of this.ownedEntries) {
+      entry.cancel.abort(new Error("Model residency device epoch destroyed"));
+      entry.provider.release();
+      this.releaseContent(entry);
+    }
+    this.entries.clear();
+    this.productsValue?.destroy();
+    this.productsValue = undefined;
+  }
+}

@@ -1,3 +1,4 @@
+import { productModelFixture } from "../helpers/product-model-fixture.mjs";
 import assert from "node:assert/strict";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
@@ -5,7 +6,7 @@ import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
 import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
-import { createPackedSceneSourceFromScene } from "../../.test-dist/gpu/GpuSceneAdapter.js";
+import { packedSceneFixture } from "../helpers/packed-scene-fixture.mjs";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
@@ -54,6 +55,7 @@ async function rendererCase(product) {
   const canvas = new OffscreenCanvas(64, 64);
   const errors = [];
   let multi;
+  let modelFixture;
   const reads = [];
   try {
     await renderer.initialize({ context: canvas.getContext("webgpu") });
@@ -124,11 +126,9 @@ async function rendererCase(product) {
           assetReferenceBegin: shard.assetReferenceBegin
         }
       ]);
-      await renderer.uploadVirtualGeometryScene(scene, source, shard.residency, null, undefined, {
-        bindings: multi.bindings(),
-        assetCount: source.assetCount,
-        multiRuntime: multi
-      });
+      modelFixture = await productModelFixture(source, multi.activeResidencies(), multi);
+      scene.add(...modelFixture.instances);
+      await renderer.prepare(scene);
     } else {
       const geometry = new BoxGeometry(1, 1, 1);
       scene.add(Mesh.from(geometry, material), Mesh.from(geometry, material));
@@ -136,8 +136,8 @@ async function rendererCase(product) {
         buildBoxSourceGeometry(1, 1, 1),
         createGeometryCookRecipe()
       );
-      const mapped = createPackedSceneSourceFromScene(scene, [{ geometry, asset: cooked.asset }]);
-      await renderer.uploadPackedScene(scene, mapped.source);
+      const mapped = packedSceneFixture(scene, [{ geometry, asset: cooked.asset }]);
+      await renderer.prepare(scene);
     }
     const tick = async (world = scene) => {
       const before = renderer.frame_count;
@@ -360,8 +360,9 @@ async function rendererCase(product) {
       errors
     };
   } finally {
-    for (const buffer of reads) buffer.destroy();
     renderer.destroy();
+    await modelFixture?.dispose();
+    for (const buffer of reads) buffer.destroy();
     multi?.destroy();
   }
 }
@@ -401,6 +402,12 @@ async function productFaultCases(device) {
     });
     const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     const instances = buffer(2 * 176);
+    const activeSlots = buffer(2 * 4);
+    device.queue.writeBuffer(
+      activeSlots,
+      0,
+      Uint32Array.from({ length: 2 }, (_, i) => i)
+    );
     for (let slot = 0; slot < 2; slot++) {
       device.queue.writeBuffer(
         instances,
@@ -449,7 +456,7 @@ async function productFaultCases(device) {
           clusterChildren: placeholder
         },
         scene,
-        instanceBegin: 0,
+        activeSlots,
         instanceCount: 2,
         maxHierarchyDepth: 0,
         traversalWorkCapacity: 2,

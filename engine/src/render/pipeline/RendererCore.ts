@@ -5,9 +5,16 @@ import { surfaceCacheGiSettings, type SurfaceCacheGiSettings } from "../gi/Surfa
 import { SssrRuntime } from "../reflections/SssrRuntime.js";
 import { SceneRefinement } from "../SceneRefinement.js";
 import { GeometryProductBytePool } from "../../gpu/GeometryProductBytePool.js";
-import type { VirtualMaterialPreparation, VirtualGeometryGeometryProfile } from "../../gpu/GpuRenderWorld.js";
+import { GpuModelResidency } from "../../gpu/GpuModelResidency.js";
+import { ScenePublication } from "../../gpu/ScenePublication.js";
 
-import { SssrDebug, isSssrDebug, sssrDebugPipeline, sssrDiagnosticMode, sssrSignalCaptureMode } from "../reflections/SssrDebug.js";
+import {
+  SssrDebug,
+  isSssrDebug,
+  sssrDebugPipeline,
+  sssrDiagnosticMode,
+  sssrSignalCaptureMode
+} from "../reflections/SssrDebug.js";
 import { planSssrCapacity, type SssrProfile } from "../reflections/SssrAbi.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
@@ -23,11 +30,8 @@ import { GPUDatabase } from "../../gpu/GPUDatabase.js";
 import { captureWebGpuCapabilityRecord } from "../../gpu/WebGpuCapabilityRecord.js";
 import { preflightResidentSurfaceLimits } from "../../gpu/PhysicalSamplingProfile.js";
 import { GPUSceneEnvironmentManager } from "../../gpu/GPUSceneEnvironmentManager.js";
-import type { CompiledFrameGraph, CompiledFrameGraphDump } from "../../framegraph/FrameGraph.js";
-import {
-  summarizeFrameGraphResources,
-  type FrameResourceSummary
-} from "../../framegraph/FrameResourceSummary.js";
+import type { CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
+import { summarizeFrameGraphResources } from "../../framegraph/FrameResourceSummary.js";
 import { CompiledFrameGraphCache } from "../../framegraph/CompiledFrameGraphCache.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { FrameCoordinator, type FrameAdmissionProfile } from "../FrameCoordinator.js";
@@ -83,65 +87,14 @@ import { HierarchicalZBuffer } from "../HierarchicalZBuffer.js";
 import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
 import type { Scene } from "../../scene/Scene.js";
-import type { GPUViewContext } from "../ViewContext.js";
-import type { Texture } from "../../texture/Texture.js";
-import type { GeometryAssetPackage } from "../../assets/GeometryAssetPackage.js";
-import type { GeometryProductRevisionSourceV1 } from "../../assets/geometry-product/GeometryProductV1.js";
-import type { AssetHandle } from "../../gpu/GpuAssetStore.js";
-import type {
-  InstancePatchBatch,
-  InstancePatchResult,
-  InstanceSetHandle
-} from "../../gpu/GpuScene.js";
-import { createSceneResidencyManifest } from "../../gpu/GpuSceneResidencyManifest.js";
 import type {
   GpuRenderWorldEvidence,
   GpuRenderWorldHandle,
-  GpuRenderWorldRuntime,
-  PackedScenePatchBatch,
-  PackedSceneSource,
-  VirtualGeometrySceneSource
+  GpuRenderWorldRuntime
 } from "../../gpu/GpuRenderWorld.js";
-import {
-  VirtualGeometryResidency,
-  VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE
-} from "../../gpu/VirtualGeometryResidency.js";
-import type { VirtualGeometryResidencyOptionsV1 } from "../../gpu/VirtualGeometryResidency.js";
+import { VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE } from "../../gpu/VirtualGeometryResidency.js";
 import { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
-import {
-  GEOMETRY_PRODUCT_MULTI_RUNTIME_MIN_CAPACITY_V1,
-  GeometryProductMultiRuntimeV1,
-  type GeometryProductShardHandleV1
-} from "../../gpu/GeometryProductMultiRuntime.js";
-import { GeometryProductAdmissionController } from "../../gpu/GeometryProductAdmission.js";
-import type { GeometryProductAdmissionTransaction } from "../../gpu/GeometryProductAdmission.js";
-import type { WebCookRuntimeAsset } from "../../assets/web-cook/WebCookRuntimeAsset.js";
 import type { StandardMaterial } from "../../material/StandardMaterial.js";
-import {
-  createWebCookSceneSourceAsync,
-  type WebCookSceneMappingTiming
-} from "../../assets/web-cook/WebCookSceneSource.js";
-import {
-  webCookCatalogSceneFraming,
-  type WebCookCatalogSceneFramingV1
-} from "../../assets/web-cook/WebCookSceneBounds.js";
-import { createOegPackSceneSource } from "../../assets/geometry-product/OegPackSceneSourceV1.js";
-import {
-  buildVirtualGeometrySceneSourceV1,
-  mergeVirtualGeometryProductSceneSourcesV1,
-  type VirtualGeometryProductScenePartV1
-} from "../../assets/geometry-product/VirtualGeometrySceneSourceV1.js";
-import type { CookedSceneGeometryProductV1 } from "../../assets/geometry-product/SceneGeometryCanonicalizerV1.js";
-import type { OegPackProductAsset } from "../../assets/geometry-product/OegPackProductAsset.js";
-import type {
-  GeometryProductDescriptorV1,
-  GeometryProductProviderV1
-} from "../../assets/geometry-product/GeometryProductV1.js";
-import type { VirtualGeometrySceneSourceResultV1 } from "../../assets/geometry-product/VirtualGeometrySceneSourceV1.js";
-import {
-  createPackedSceneSourceFromScene,
-  type SceneGeometryAssetBinding
-} from "../../gpu/GpuSceneAdapter.js";
 import { DEFAULT_GEOMETRY_WORK_BUDGET, type GeometryWorkBudget } from "../GeometryWorkBudget.js";
 import {
   DEFAULT_RENDERER_CONFIG,
@@ -164,30 +117,13 @@ import { RadiometryRuntime, type PreExposureContract } from "../RadiometryContra
 import { negotiateVsmCapabilities, type VsmResourceBudget } from "../vsm/VsmCapabilities.js";
 import { VsmResources, type VsmDiagnostics } from "../vsm/VsmResources.js";
 import { buildVsmDirectionalFrameConstants, VsmReceiverDemandPass } from "../vsm/VsmReceiverDemandPass.js";
-import {
-  VSM_DEFAULT_SETTINGS,
-  resolveVsmSettings,
-  effectiveVsmFilterMode,
-  type VsmSettings
-} from "../vsm/VsmSettings.js";
+import { VSM_DEFAULT_SETTINGS, resolveVsmSettings, type VsmSettings } from "../vsm/VsmSettings.js";
 import { VsmAllocatePagesPass } from "../vsm/VsmAllocatePagesPass.js";
 import { VsmAtlasRasterPass } from "../vsm/VsmAtlasRasterPass.js";
 import { FinalPixelLightingPublication } from "../lighting/FinalPixelLightingPublication.js";
 import { vsmSamplingDescriptorCount } from "../vsm/VsmSamplingPublicationPass.js";
 import { VsmInvalidationPass } from "../vsm/VsmInvalidationPass.js";
-import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
-import { DEFAULT_INSTANCE_SHADOW_FLAGS } from "../../core/InstanceShadowSemantics.js";
 import { VsmGeneration } from "../vsm/VsmGeneration.js";
-
-/** One scene's cold preparation. Cancel aborts its unsubmitted upload; the
- * original Renderer consumes it once. ready does not publish scene resources. */
-export interface PreparedSceneMaterials {
-  readonly ready: Promise<void>;
-  /** Exact program and mandatory upload barriers, for cold-path timing only. */
-  readonly programsReady: Promise<void>;
-  readonly texturesReady: Promise<void>;
-  cancel(): void;
-}
 
 export interface RendererInitializeOptions {
   vsmResourceBudget?: VsmResourceBudget;
@@ -232,181 +168,10 @@ function packedPreviousHzb(hzb: HierarchicalZBuffer, previousWorldToClip: ArrayL
       };
 }
 
-async function waitForActiveProduct(
-  controller: GeometryProductAdmissionController,
-  signal?: AbortSignal
-): Promise<void> {
-  while (true) {
-    if (signal?.aborted) throw signal.reason ?? new Error("Product admission aborted");
-    if (controller.active?.state === "active") return;
-    const evidence = controller.evidence();
-    if (["failed", "cancelled", "complete"].includes(evidence.state)) {
-      throw new Error(evidence.failure ?? evidence.lastRejection ?? "Product admission did not activate");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 8));
-  }
-}
-
-function refreshProductSceneSourceForRecovery(
-  scene: Scene,
-  source: VirtualGeometrySceneSource
-): VirtualGeometrySceneSource {
-  const meshes = source.meshes;
-  if (!meshes) return source;
-  scene.updateMatrices();
-  if (meshes.length !== source.count) throw new Error("Product recovery mesh count changed");
-  const currentTransforms = new Float32Array(source.count * 16);
-  const materialIndices = new Uint32Array(source.count);
-  const flags = new Uint32Array(source.count);
-  for (let index = 0; index < meshes.length; index++) {
-    const mesh = meshes[index]!;
-    currentTransforms.set(mesh.worldMatrix, index * 16);
-    const materialIndex = source.materials.indexOf(mesh.material as StandardMaterial);
-    if (materialIndex < 0) throw new Error("Product recovery material is outside the published dictionary");
-    materialIndices[index] = materialIndex;
-    flags[index] =
-      ((source.flags?.[index] ?? DEFAULT_INSTANCE_SHADOW_FLAGS) &
-        ~(GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.ReceivesShadow)) |
-      (mesh.castShadow ? GPU_INSTANCE_FLAGS.CastsShadow : 0) |
-      (mesh.receiveShadow ? GPU_INSTANCE_FLAGS.ReceivesShadow : 0);
-  }
-  return Object.freeze({
-    ...source,
-    meshes,
-    materialIndices,
-    flags,
-    currentTransforms,
-    previousTransforms: currentTransforms.slice()
-  });
-}
 export interface RendererCapabilities {
   readonly features: readonly string[];
   readonly limits: Readonly<Record<string, number>>;
   readonly record: import("../../gpu/WebGpuCapabilityRecord.js").WebGpuCapabilityRecord;
-}
-
-export interface ProductSceneSourceMapper {
-  (
-    revision: Readonly<{
-      residency: VirtualGeometryResidency;
-      descriptor: GeometryProductDescriptorV1;
-      source: GeometryProductRevisionSourceV1;
-    }>
-  ): VirtualGeometrySceneSourceResultV1 | Promise<VirtualGeometrySceneSourceResultV1>;
-}
-
-export interface ProductSceneOptions {
-  readonly signal?: AbortSignal;
-  readonly stream?: boolean;
-  /** One-shot preparation for the initial revision only. Actual material/profile
-   * identity is checked at publication; failure cancels the unsubmitted token. */
-  readonly materials?: PreparedSceneMaterials;
-  /** Physical residency profile; Product/Page ABI and cook output are unchanged. */
-  readonly residency?: VirtualGeometryResidencyOptionsV1;
-  /** Runs after the revision is mapped and before GPU publication. */
-  readonly onMaterials?: (materials: readonly StandardMaterial[]) => void;
-  /**
-   * Explicit uniform scale applied to every instance transform.
-   *
-   * Prefer this over `fitHeight` whenever the scene must not change size between
-   * revisions. `fitHeight` is resolved against the instances of whichever
-   * revision is being mapped, so a bootstrap subset and the richer revision that
-   * replaces it receive different scales and the geometry visibly resizes at the
-   * commit. Resolving the fit once from the whole catalog and passing the result
-   * as `scale`/`offset` makes the transform revision-independent.
-   */
-  readonly scale?: number;
-  /** World translation applied after `scale`. Must accompany a revision-independent fit. */
-  readonly offset?: readonly [number, number, number];
-}
-
-export interface ProductSceneState {
-  residency: VirtualGeometryResidency;
-  streaming: GeometryPageStreamingRuntimeV1 | null;
-  source: VirtualGeometrySceneSource;
-  materials: readonly StandardMaterial[];
-}
-
-export interface ProductSceneHandles {
-  readonly handle: GpuRenderWorldHandle;
-  readonly admission: GeometryProductAdmissionController;
-  /** Resolves once any queued richer-revision swap has settled. */
-  readonly settled: () => Promise<void>;
-  /** Live view of the currently published Product revision. */
-  readonly current: () => Readonly<ProductSceneState>;
-  readonly residency: VirtualGeometryResidency;
-  readonly streaming: GeometryPageStreamingRuntimeV1 | null;
-  readonly source: VirtualGeometrySceneSource;
-  readonly materials: readonly StandardMaterial[];
-}
-
-export interface WebCookedSceneOptions extends ProductSceneOptions {
-  /** Caller-owned scene cache keyed by the WebCook mapper's source/sampler/usage
-   * identity. Seed with validated Products for cooked load; scope to one catalog.
-   * Cache misses retain normal cold preparation and propagate its failures. */
-  readonly textureCache?: Map<string, Promise<Texture>>;
-  /** Skip authored image/material mapping for geometry inspection. */
-  readonly geometryOnly?: boolean;
-  /** Publish all geometry with one lit material for diagnosis. */
-  readonly singleLitMaterial?: boolean;
-  /** Preserve authored material factors without reading textures for diagnosis. */
-  readonly skipAuthoredTextures?: boolean;
-  /**
-   * Framing resolved once against the complete Web Cook catalog, then applied
-   * unchanged to every Product revision and shard.
-   */
-  readonly fitHeight?: number;
-  readonly fitBase?: readonly [number, number, number];
-  /** Fixed combined metadata heap used by the Product-per-Shard production route. */
-  readonly multiProductMetadataBytes?: number;
-  /** Product Table capacity override; otherwise estimated from the scene catalog. */
-  readonly multiProductSlotCapacity?: number;
-  /** Optional per-shard diagnostic timing; called after a successful Scene publication. */
-  readonly onProductPublicationTiming?: (timing: WebCookProductPublicationTiming) => void;
-}
-
-export interface WebCookProductPublicationTiming {
-  readonly shardIndex: number;
-  readonly sourceWaitMs: number;
-  readonly runtimeLoadMs: number;
-  readonly sceneMapMs: number;
-  readonly sourceMergeMs: number;
-  readonly scenePublishMs: number;
-  readonly mapping: WebCookSceneMappingTiming;
-  readonly append?: WebCookAppendPublicationTiming;
-}
-
-export interface WebCookAppendPublicationTiming {
-  readonly stageMs: number;
-  readonly scenePrepareMs: number;
-  readonly submitMs: number;
-  readonly commitMs: number;
-}
-
-export interface MultiProductSceneState {
-  readonly source: VirtualGeometrySceneSource;
-  readonly shardCount: number;
-  readonly firstResidency: VirtualGeometryResidency;
-  readonly streaming: GeometryPageStreamingRuntimeV1 | null;
-}
-
-export interface MultiProductSceneHandles {
-  readonly runtime: GeometryProductMultiRuntimeV1;
-  readonly streaming: GeometryPageStreamingRuntimeV1 | null;
-  readonly settled: () => Promise<void>;
-  readonly current: () => Readonly<MultiProductSceneState>;
-  readonly release: () => Promise<void>;
-}
-
-export interface OegPackSceneOptions extends ProductSceneOptions {
-  /**
-   * Framing applied by the Offline scene manifest mapper.
-   *
-   * Same revision dependence as `WebCookedSceneOptions.fitHeight`; prefer
-   * `scale`/`offset` when a replacement revision must not resize the scene.
-   */
-  readonly fitHeight?: number;
-  readonly fitBase?: readonly [number, number, number];
 }
 
 /**
@@ -579,11 +344,7 @@ export class Renderer {
         );
       }
       if (isSssrDebug(debug)) {
-        jobs.push(
-          this._sssrDebug.preparePipelines(
-            sssrDebugPipeline(debug, reflectionEnabled)
-          )
-        );
+        jobs.push(this._sssrDebug.preparePipelines(sssrDebugPipeline(debug, reflectionEnabled)));
       } else if (debug !== RenderDebugViewValue.None) {
         jobs.push(
           this._renderDebugViewPass.preparePipelines(
@@ -679,7 +440,7 @@ export class Renderer {
   private _committedReflectionColorKey: string | null = null;
   private _reflectionDebugLobe: 0 | 1 = 0;
   private _environmentRuntime: PhysicalEnvironmentRuntime | null = null;
-  private readonly _temporal = new TemporalFabric();
+  private _temporal = new TemporalFabric();
   private _temporalSeed!: NativeTemporalSeed;
   private _gpuRadiometry!: GpuRadiometryPass;
   private _bloom!: BloomPass;
@@ -688,9 +449,9 @@ export class Renderer {
   private _temporalPolicy: "native" | "upscale" | "bypass" | null = null;
   private _historyRuntime: GpuRenderWorldRuntime | null = null;
   private _sceneHistoryEpoch = 0;
-  private readonly _radiometry = new RadiometryRuntime();
+  private _radiometry = new RadiometryRuntime();
   private readonly _renderTargets = new RenderTargets();
-  private readonly _instrumentation: RendererInstrumentation;
+  private _instrumentation: RendererInstrumentation;
   private readonly diagnosticContext = {
     rendererFrameIndex: 0,
     submissionSerial: null,
@@ -801,21 +562,163 @@ export class Renderer {
     }
     return this.devtools.beginAttempt(context);
   }
-  private readonly _virtualProductScenes = new Map<
-    Scene,
-    {
-      readonly residency: VirtualGeometryResidency;
-      readonly streamingRuntime: GeometryPageStreamingRuntimeV1 | null;
-      readonly source: GeometryProductRevisionSourceV1;
-      readonly sceneSource: VirtualGeometrySceneSource;
-      readonly streamingEnabled: boolean;
-      readonly multiRuntime?: GeometryProductMultiRuntimeV1;
-      /** Scene unload releases Renderer-created/replayed Product owners. */
-      readonly releaseWithScene: boolean;
+  private _modelResidency: GpuModelResidency | undefined;
+  private readonly _publications = new Map<Scene, ScenePublication>();
+  private readonly retiringPublications = new Set<ScenePublication>();
+  private readonly _preparingScenes = new Map<Scene, Promise<void>>();
+  private _publicationTail: Promise<void> = Promise.resolve();
+  private _publicationEncoding: object | null = null;
+
+  /** Resolves after current CPU content/membership is admitted and published.
+   * render() starts the same preparation automatically for cold structures. */
+  prepare(scene: Scene): Promise<void> {
+    if (this._destroyed || this._deviceLost || scene.disposed)
+      return Promise.reject(new Error("Cannot prepare an unavailable Renderer or disposed Scene"));
+    const pending = this._preparingScenes.get(scene);
+    if (pending) return pending;
+    this._modelResidency ??= new GpuModelResidency(this.device, this._initializationConfig?.geometryProducts);
+    let publication = this._publications.get(scene);
+    if (
+      publication &&
+      this._graphics.render_world.runtime(scene) &&
+      publication.captureFields(this._frame_count)
+    ) {
+      return Promise.resolve();
     }
-  >();
+    if (!publication) {
+      publication = new ScenePublication(scene, this._modelResidency);
+      this._publications.set(scene, publication);
+    }
+    const owner = publication;
+    const prepared = this.preparePublication(owner);
+    this._preparingScenes.set(scene, prepared);
+    void prepared
+      .finally(() => {
+        if (this._preparingScenes.get(scene) === prepared) this._preparingScenes.delete(scene);
+        this._frameCoordinator.onFrameAvailable.send0();
+      })
+      .catch(() => undefined);
+    return prepared;
+  }
+
+  private async preparePublication(owner: ScenePublication): Promise<void> {
+    const content = this._modelResidency!;
+    const epoch = this.deviceEpoch;
+    let settled = false;
+    const preparation = owner.prepare().finally(() => {
+      settled = true;
+    });
+    void preparation.catch(() => undefined);
+    // Capacity relocation is a renderer submission, never a hidden source or
+    // effect submit. It is only admitted when actual Product growth requests it.
+    while (!settled) {
+      if (content.capacityPending || GeometryProductBytePool.capacityPending(this.device)) {
+        const growth = this._publicationTail.then(() => {
+          if (this._destroyed || this._deviceLost || this.deviceEpoch !== epoch)
+            throw new Error("Device changed during content admission");
+          const command = GPUCommandContext.create(this._graphics, "Renderer/content capacity");
+          try {
+            GeometryProductBytePool.prepareDeviceFrame(this.device, command);
+            command.finish();
+          } catch (error) {
+            if (!command.closed) command.abort(error);
+            throw error;
+          }
+        });
+        this._publicationTail = growth.catch(() => undefined);
+        await growth;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    await preparation;
+    if (this.deviceEpoch !== epoch || this._publications.get(owner.scene) !== owner)
+      throw new Error("Device/source epoch changed during preparation");
+    const publish = this._publicationTail.then(async () => {
+      if (
+        this._publications.get(owner.scene) !== owner ||
+        owner.scene.disposed ||
+        this._destroyed ||
+        this._deviceLost
+      ) {
+        throw new Error("Scene was withdrawn before publication");
+      }
+      const encoding = {};
+      this._publicationEncoding = encoding;
+      this.cancelScgiPreparation();
+      let command: GPUCommandContext | undefined;
+      try {
+        const candidate = owner.build(this._frame_count);
+        if (candidate.source.count === 0) {
+          await this.withdrawScene(owner.scene);
+          candidate.commitEmpty(Promise.resolve());
+          return true;
+        }
+        await this.prepareTextureProducts(candidate.source.materials);
+        if (this.deviceEpoch !== epoch || this._publications.get(owner.scene) !== owner)
+          throw new Error("Device/source epoch changed during material preparation");
+        command = GPUCommandContext.create(this._graphics, "Renderer/world publication");
+        const previous = this._graphics.render_world.runtime(owner.scene);
+        const handle = this._graphics.render_world.stagePublication(
+          owner.scene,
+          candidate.source,
+          content.products.bindings(),
+          candidate.retained,
+          this._frame_count,
+          command
+        );
+        await this.prepareNativeScenePipelines(handle, command);
+        if (this._publications.get(owner.scene) !== owner || owner.scene.disposed)
+          throw new Error("Scene was withdrawn during publication");
+        if (!candidate.isCurrent()) {
+          command.abort(new Error("Authoring changed during world preparation"));
+          return false;
+        }
+        const completion = command.gpuDone;
+        const queries = this._scgi;
+        const retirement = previous
+          ? completion.then(() => queries?.releaseWorld(previous, completion))
+          : completion;
+        void retirement.catch(() => undefined);
+        candidate.commit(command, retirement);
+        if (previous) {
+          this._visibilityFeature.release(previous, command);
+          this._vsmAtlasRaster.release(previous, command);
+        }
+        command.finish();
+        // Cold publications are serialized through their complete reader fence.
+        // Repeated unload/reload cannot accumulate unbounded candidate owners.
+        await retirement;
+        if (!this._sceneRefinement.has(owner.scene) && content.streaming)
+          this._sceneRefinement.set(owner.scene, new SceneRefinement());
+        return true;
+      } catch (error) {
+        if (command && !command.closed) command.abort(error);
+        if (command?.wasSubmitted && this.deviceEpoch === epoch) this._deviceLost = true;
+        owner.fail(error, command?.wasSubmitted ? command.gpuDone : Promise.resolve());
+        throw error;
+      } finally {
+        if (this._publicationEncoding === encoding) this._publicationEncoding = null;
+      }
+    });
+    this._publicationTail = publish.then(
+      () => undefined,
+      () => undefined
+    );
+    if (!(await publish)) await this.preparePublication(owner);
+  }
+
+  sourcePublicationEvidence() {
+    return this._modelResidency?.evidence() ?? null;
+  }
+  scenePreparation(
+    scene: Scene
+  ): Readonly<{ status: "pending" | "ready" | "error" | "absent"; error?: unknown }> {
+    const publication = this._publications.get(scene);
+    if (!publication) return { status: "absent" };
+    if (publication.error !== undefined) return { status: "error", error: publication.error };
+    return { status: this._preparingScenes.has(scene) ? "pending" : "ready" };
+  }
   private readonly _streamingCameraMatrices = new Map<Scene, Float32Array>();
-  private readonly _preparedMaterials = new Map<PreparedSceneMaterials, VirtualMaterialPreparation>();
   private readonly _sceneRefinement = new Map<Scene, SceneRefinement>();
   private _activeCamera: PerspectiveCamera | null = null;
   private _cameraRevision = 0;
@@ -952,13 +855,14 @@ export class Renderer {
   };
   private _deviceLost = false;
   private _destroyed = false;
-  private readonly texturePreparationAbort = new AbortController();
+  private texturePreparationAbort = new AbortController();
   private _explicitlyDestroyed = false;
   private _ownsDevice = false;
   private _recoveryPromise: Promise<Renderer> | null = null;
   private _recoveryAttempts = 0;
   private _geometryStreamingError: string | null = null;
-  private _recoveryCheckpoint: ReturnType<Renderer["checkpointRecovery"]> | null = null;
+  private _recoveryScenes: readonly Scene[] | null = null;
+  private readonly recoveryContentRetains: (() => void)[] = [];
   /** Last completed streaming frame whose publication volume was recorded, so
    * persistent `lastPoll` evidence is not re-counted on every render frame. No GPU
    * frame-time source is wired into streaming pressure today; do not present an
@@ -1039,6 +943,7 @@ export class Renderer {
   /** Actual submitted Renderer frame count, including asynchronous SCGI resumes.
    * Not a GPU-completion or presentation signal; observers must not throw. */
   onFrameFinished = new ChangeSignal<number>();
+  private readonly frameAvailable = new ChangeSignal();
 
   constructor(config: RendererConfig = {}) {
     this._rendererConfig = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, config);
@@ -1147,7 +1052,14 @@ export class Renderer {
 
   /** GPU-driven geometry residency evidence for a published Scene. */
   geometryStreamingEvidence(scene: Scene): ReturnType<GeometryPageStreamingRuntimeV1["evidence"]> | null {
-    return this._virtualProductScenes.get(scene)?.streamingRuntime?.evidence() ?? null;
+    const publication = this._publications.get(scene);
+    const shared = this._modelResidency?.streaming;
+    if (!publication || !shared) return null;
+    // Scheduling/pool pressure is device-shared; membership is world-local.
+    return Object.freeze({
+      ...shared.evidence(),
+      products: Object.freeze(publication.products.map((product) => product.evidence()))
+    });
   }
 
   /** Explicit cold checkpoint; never scans resources in the render loop. Off returns null. */
@@ -1249,7 +1161,7 @@ export class Renderer {
   }
   /** Wake a host that missed an admission tick, without changing resource fences. */
   get onFrameAvailable(): ChangeSignal {
-    return this._frameCoordinator.onFrameAvailable;
+    return this.frameAvailable;
   }
   get maxFramesInFlight(): number {
     return this._frameCoordinator.maxFramesInFlight;
@@ -1340,140 +1252,6 @@ export class Renderer {
     this.resolutionScale = scale;
     if (this.device) this.resize(this._width, this._height, true);
   }
-  /** Applies one explicit transform/material batch without scanning the source set. */
-  patchInstances(
-    handle: InstanceSetHandle,
-    batch: InstancePatchBatch,
-    command: GPUCommandContext
-  ): InstancePatchResult {
-    return this._graphics.gpu_scene.patch(handle, batch, command);
-  }
-
-  /**
-   * @internal Legacy V2 oracle/tool route. Production callers must use
-   * uploadProductScene(), uploadWebCookedScene(), or uploadOegPackScene().
-   */
-  async uploadPackedScene(scene: Scene, source: PackedSceneSource): Promise<GpuRenderWorldHandle> {
-    return this.uploadRenderWorldSource(scene, source);
-  }
-
-  /**
-   * @internal Legacy V2 compatibility/oracle route. Ordinary production
-   * Scenes must be cooked with cookSceneGeometryProductV1() and published via
-   * uploadCookedSceneProduct().
-   */
-  async uploadScene(
-    scene: Scene,
-    geometryAssets: readonly SceneGeometryAssetBinding[]
-  ): Promise<GpuRenderWorldHandle> {
-    const adapted = createPackedSceneSourceFromScene(scene, geometryAssets);
-    return this.uploadRenderWorldSource(scene, adapted.source, adapted.meshes);
-  }
-
-  /**
-   * Publishes an ordinary CPU Scene that has already been canonicalized and
-   * cooked by the Product WASM path. This is the replacement for the old
-   * GeometryAssetPackage Scene adapter; admission, residency, shadow and
-   * recovery remain the same Product path used by Web and OEGPACK producers.
-   */
-  async uploadCookedSceneProduct(
-    scene: Scene,
-    cooked: CookedSceneGeometryProductV1,
-    options: Readonly<{
-      fitHeight?: number;
-      fitBase?: readonly [number, number, number];
-      signal?: AbortSignal;
-    }> = {}
-  ): Promise<ProductSceneHandles> {
-    const sourceMapper: ProductSceneSourceMapper = ({ descriptor }) => {
-      if (options.signal?.aborted)
-        throw options.signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-      const mapped = buildVirtualGeometrySceneSourceV1(
-        descriptor,
-        cooked.canonicalization.profiles,
-        cooked.canonicalization.instances,
-        cooked.canonicalization.materials,
-        { fitHeight: options.fitHeight, fitBase: options.fitBase }
-      );
-      return Object.freeze({
-        materials: mapped.materials,
-        source: Object.freeze({
-          ...mapped.source,
-          meshes: Object.freeze([...scene.instances.instances])
-        })
-      });
-    };
-    return this.uploadProductScene(scene, cooked.provider, sourceMapper, { signal: options.signal });
-  }
-
-  /** Starts bounded texture staging and asynchronous actual-layout programs.
-   * The caller must consume the token with uploadVirtualGeometryScene or cancel
-   * it. Preparation/ready failures and device loss abort the unsubmitted cut. */
-  async prepareVirtualGeometryMaterials(
-    materials: readonly StandardMaterial[],
-    profiles: readonly Readonly<VirtualGeometryGeometryProfile>[],
-    signal?: AbortSignal,
-    localLights = true
-  ): Promise<PreparedSceneMaterials> {
-    await this.prepareTextureProducts(materials, signal);
-    const command = GPUCommandContext.create(
-      this._graphics,
-      "Renderer/GpuRenderWorld/residency-transaction"
-    );
-    let token: PreparedSceneMaterials | undefined;
-    const cancel = () => {
-      if (!command.closed) {
-        command.abort(new Error("Scene material preparation cancelled"));
-      }
-      if (token) {
-        this._preparedMaterials.delete(token);
-      }
-      signal?.removeEventListener("abort", cancel);
-    };
-    try {
-      signal?.throwIfAborted();
-      const reflectionProfile = this.initialReflectionProfile(materials);
-      const prepared = this._graphics.render_world.prepareVirtualMaterials(
-        materials,
-        profiles,
-        command,
-        this._environmentRuntime !== null,
-        reflectionProfile,
-        this.recordImageBatch,
-        this._scgiSettings.enabled,
-        localLights
-      );
-      const programsReady = Promise.all([
-        prepared.programsReady,
-        ...(this._environmentRuntime !== null &&
-        this._shadowVisibilityEnabled &&
-        this._vsm !== null &&
-        this._vsm.profile !== "shadow-disabled"
-          ? [
-              prepared.native.prepareShadowPipelines(
-                Math.min(this._vsm!.capabilities.residentSlots, this._vsmSettings.dirtyPageBudget)
-              )
-            ]
-          : [])
-      ]).then(() => undefined);
-      const ready = Promise.all([prepared.ready, programsReady]).then(() => undefined);
-      token = {
-        ready,
-        programsReady,
-        texturesReady: prepared.texturesReady,
-        cancel
-      };
-      this._preparedMaterials.set(token, prepared);
-      signal?.addEventListener("abort", cancel, { once: true });
-      command.onFinished.addOne(() => signal?.removeEventListener("abort", cancel));
-      void ready.catch(cancel);
-      return token;
-    } catch (error) {
-      cancel();
-      throw error;
-    }
-  }
-
   private initialReflectionProfile(materials: readonly StandardMaterial[]): SssrProfile {
     const settings = this._screenSpaceReflectionsSettings;
     return settings.enabled && settings.strength > 0 && materials.some((material) => !material.is_unlit)
@@ -1564,812 +1342,6 @@ export class Renderer {
     );
   }
 
-  /**
-   * Publishes a Product-backed virtual geometry scene through the same
-   * GpuRenderWorld, hierarchy and VisibilityKey pipeline.
-   * Product residency is admitted by the caller; this method only publishes
-   * its immutable GPU bindings and instance/material truth.
-   */
-  async uploadVirtualGeometryScene(
-    scene: Scene,
-    source: VirtualGeometrySceneSource,
-    residency: VirtualGeometryResidency,
-    streamingRuntime: GeometryPageStreamingRuntimeV1 | null = null,
-    beforeSubmit?: () => void,
-    publication: Readonly<{
-      readonly bindings: ReturnType<VirtualGeometryResidency["bindings"]>;
-      readonly assetCount: number;
-      readonly registerStreaming?: boolean;
-      readonly multiRuntime?: GeometryProductMultiRuntimeV1;
-      /** Transfers Scene-unload responsibility; low-level admission stays caller-owned by default. */
-      readonly releaseWithScene?: boolean;
-      readonly materials?: PreparedSceneMaterials;
-    }> = { bindings: residency.bindings(), assetCount: residency.descriptor.assetRecords.byteLength / 128 }
-  ): Promise<GpuRenderWorldHandle> {
-    const storageBufferLimit = Number(this.device.limits.maxStorageBuffersPerShaderStage);
-    if (
-      !Number.isFinite(storageBufferLimit) ||
-      storageBufferLimit < VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE
-    ) {
-      throw new Error(
-        `Virtual Geometry Product consumer requires maxStorageBuffersPerShaderStage >= ` +
-          `${VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE}; ` +
-          `initialize Renderer with requiredLimits.maxStorageBuffersPerShaderStage before admission (device permits ${storageBufferLimit})`
-      );
-    }
-    if (publication.assetCount !== source.assetCount) {
-      throw new RangeError("Virtual Product source assetCount does not match its descriptor");
-    }
-    if (!publication.materials) {
-      await this.prepareTextureProducts(source.materials);
-    }
-    if (streamingRuntime !== null && publication.registerStreaming !== false) {
-      streamingRuntime.registerProduct(residency.sourceForStreaming());
-    }
-    const prepared = publication.materials ? this._preparedMaterials.get(publication.materials) : undefined;
-    if (publication.materials && !prepared) {
-      throw new Error("Scene materials were cancelled, consumed or belong to another Renderer");
-    }
-    if (publication.materials) {
-      this._preparedMaterials.delete(publication.materials);
-    }
-    const command =
-      prepared?.command ??
-      GPUCommandContext.create(this._graphics, "Renderer/GpuRenderWorld/residency-transaction");
-    try {
-      const handle = this._graphics.render_world.stageVirtualProduct(
-        scene,
-        source,
-        publication.bindings,
-        command,
-        false,
-        prepared
-      );
-      await this.prepareNativeScenePipelines(handle, command);
-      beforeSubmit?.();
-      command.finish();
-      await command.submitted;
-      const runtime = this._graphics.render_world.runtime(scene);
-      if (runtime === null)
-        throw new Error("Virtual Product upload committed without publishing its runtime");
-      this._virtualProductScenes.set(
-        scene,
-        Object.freeze({
-          residency,
-          streamingRuntime,
-          source: residency.sourceForStreaming(),
-          sceneSource: source,
-          streamingEnabled: streamingRuntime !== null,
-          releaseWithScene: publication.releaseWithScene === true,
-          ...(publication.multiRuntime === undefined ? {} : { multiRuntime: publication.multiRuntime })
-        })
-      );
-      this._sceneRefinement.get(scene)?.cancel();
-      this._sceneRefinement.delete(scene);
-      if (streamingRuntime !== null) {
-        this._sceneRefinement.set(scene, new SceneRefinement());
-      }
-      return handle;
-    } catch (error) {
-      if (!command.closed) command.abort(error);
-      throw error;
-    }
-  }
-
-  /** Withdraws publication; caller-admitted Products stay caller-owned, replayed Products release with Scene. */
-  async releaseVirtualGeometryScene(scene: Scene): Promise<void> {
-    await this.releasePackedScene(scene);
-  }
-
-  /**
-   * Publishes a Geometry Product Scene from any producer.
-   *
-   * This is the single entry shared by the Web Runtime Cooker route and the
-   * Native Offline (OEGPACK) route: the fork between producers happens in the
-   * provider and the mapper, never in admission, residency, streaming, visibility
-   * or the swap/lifecycle machinery. The Promise resolves once the activation
-   * cut is resident; later Product revisions refine in place.
-   */
-  async uploadProductScene(
-    scene: Scene,
-    provider: GeometryProductProviderV1,
-    mapSource: ProductSceneSourceMapper,
-    options: ProductSceneOptions = {}
-  ): Promise<ProductSceneHandles> {
-    let state: ProductSceneState | undefined;
-    let firstHandle: GpuRenderWorldHandle | undefined;
-    const retirementBoundaries = new Map<number, { previousGeneration: number; completion: Promise<void> }>();
-    let retirementTail: Promise<void> = Promise.resolve();
-    let publicationTail: Promise<void> = Promise.resolve();
-    const admission = new GeometryProductAdmissionController(
-      this.device,
-      async (candidate, previous) => {
-        if (previous === undefined) {
-          const residency = candidate.residency;
-          const streaming =
-            options.stream === false ? null : new GeometryPageStreamingRuntimeV1(this.device, residency);
-          try {
-            const mapped = await mapSource({
-              residency,
-              descriptor: residency.descriptor,
-              source: candidate.source
-            });
-            options.onMaterials?.(mapped.materials);
-            candidate.publishGpuRecord();
-            firstHandle = await this.uploadVirtualGeometryScene(
-              scene,
-              mapped.source,
-              residency,
-              streaming,
-              () => {
-                options.signal?.throwIfAborted();
-                if (candidate.state !== "ready-to-activate")
-                  throw new Error("Product candidate was cancelled before Scene submit");
-              },
-              {
-                bindings: residency.bindings(),
-                assetCount: residency.descriptor.assetRecords.byteLength / 128,
-                materials: options.materials
-              }
-            );
-            candidate.markSceneSubmitted();
-            state = {
-              residency,
-              streaming,
-              source: mapped.source,
-              materials: mapped.materials
-            };
-          } catch (error) {
-            streaming?.destroy();
-            if (this._graphics.render_world.runtime(scene) !== null) {
-              try {
-                await this.releaseVirtualGeometryScene(scene);
-              } catch (rollbackError) {
-                throw new AggregateError(
-                  [error, rollbackError],
-                  "Initial Product publication and rollback failed"
-                );
-              }
-            }
-            throw error;
-          }
-        } else {
-          if (!state) throw new Error("Product replacement has no published Scene state");
-          const previousGeneration = state.residency.productGeneration;
-          const publication = publicationTail.then(() =>
-            this.swapProductScene(scene, state!, candidate, mapSource, options, (completion) => {
-              retirementBoundaries.set(candidate.generation, {
-                previousGeneration,
-                completion
-              });
-            })
-          );
-          publicationTail = publication;
-          await publication;
-        }
-      },
-      options.residency
-    );
-    admission.onActivated((transaction) => {
-      const retirement = retirementBoundaries.get(transaction.generation);
-      if (!retirement) return;
-      retirementBoundaries.delete(transaction.generation);
-      retirementTail = retirementTail
-        .then(() => retirement.completion)
-        .then(
-          () => admission.retireReplaced(retirement.previousGeneration),
-          () => admission.retireReplaced(retirement.previousGeneration)
-        );
-    });
-    const consuming = admission.consume(provider, options.signal);
-    consuming.catch(() => undefined);
-    const admissionJob = this.devtools.beginObservedJob("Renderer", "product-activation-admission");
-    try {
-      await waitForActiveProduct(admission, options.signal);
-      this.devtools.endObservedJob(admissionJob, "succeeded");
-    } catch (error) {
-      this.devtools.endObservedJob(
-        admissionJob,
-        options.signal?.aborted ? "cancelled" : "failed",
-        error instanceof Error ? error.message : String(error)
-      );
-      options.materials?.cancel();
-      admission.cancel(error instanceof Error ? error : new Error(String(error)));
-      throw error;
-    }
-    const active = admission.active;
-    if (!active || active.state !== "active") throw new Error("Geometry Product admission did not activate");
-    if (!state || !firstHandle)
-      throw new Error("Geometry Product admission activated without a Scene publication");
-    const published = state;
-    const settlePublished = async (): Promise<void> => {
-      const initialEvidence = admission.evidence();
-      if (
-        initialEvidence.replacements > 0 ||
-        initialEvidence.state === "failed" ||
-        initialEvidence.state === "cancelled"
-      ) {
-        await publicationTail;
-        await retirementTail;
-        return;
-      }
-      while (true) {
-        await new Promise((resolve) => setTimeout(resolve, 8));
-        const evidence = admission.evidence();
-        if (
-          evidence.replacements > initialEvidence.replacements ||
-          evidence.state === "complete" ||
-          evidence.state === "failed" ||
-          evidence.state === "cancelled"
-        ) {
-          await publicationTail;
-          await retirementTail;
-          return;
-        }
-      }
-    };
-    return Object.freeze({
-      handle: firstHandle,
-      admission,
-      settled: settlePublished,
-      current: () =>
-        Object.freeze({
-          residency: published.residency,
-          streaming: published.streaming,
-          source: published.source,
-          materials: published.materials
-        }),
-      get residency() {
-        return published.residency;
-      },
-      get streaming() {
-        return published.streaming;
-      },
-      get source() {
-        return published.source;
-      },
-      get materials() {
-        return published.materials;
-      }
-    });
-  }
-
-  /**
-   * Runtime-first `load(scene.glb)` route: opens a Web CookSession, admits the
-   * first complete Product revision, and publishes it through the shared
-   * GpuRenderWorld/Visibility path.
-   */
-  async uploadWebCookedScene(
-    scene: Scene,
-    asset: WebCookRuntimeAsset,
-    options: WebCookedSceneOptions = {}
-  ): Promise<ProductSceneHandles> {
-    // One cache for the whole scene lifetime. A replacement revision maps the
-    // same authored images while the outgoing revision is still resident; sharing
-    // the cold sources lets immutable BC Products and resident layers be shared.
-    const textureCache = options.textureCache ?? new Map<string, Promise<Texture>>();
-    let framing: WebCookCatalogSceneFramingV1 | undefined;
-    return this.uploadProductScene(
-      scene,
-      asset,
-      async (revision) => {
-        const catalog = asset.catalog;
-        if (!catalog) throw new Error("Web Cook catalog is unavailable before Product activation");
-        if (options.fitHeight !== undefined && framing === undefined) {
-          framing = webCookCatalogSceneFraming(catalog, {
-            fitHeight: options.fitHeight,
-            fitBase: options.fitBase
-          });
-          if (framing.unknownBoundPrimitives > 0)
-            throw new Error("Web Cook catalog fit cannot cover primitives with unknown bounds");
-        }
-        return createWebCookSceneSourceAsync(
-          catalog,
-          revision.descriptor,
-          (imageIndex, signal) => asset.readImageSource(imageIndex, signal),
-          options.signal,
-          {
-            scale: framing?.scale ?? options.scale,
-            offset: framing?.offset ?? options.offset,
-            sceneAssetIndices: revision.source.sceneAssetIndices,
-            textureCache,
-            geometryOnly: options.geometryOnly,
-            singleLitMaterial: options.singleLitMaterial,
-            skipAuthoredTextures: options.skipAuthoredTextures
-          }
-        );
-      },
-      options
-    );
-  }
-
-  /**
-   * Product-per-Shard Web route used by ADR-0018. The first complete shard is
-   * visible immediately; later shards are appended to the immutable instance
-   * publication while all per-frame visibility and raster work remains GPU
-   * generated through the same production pipeline.
-   */
-  async uploadWebCookedMultiProductScene(
-    scene: Scene,
-    asset: WebCookRuntimeAsset,
-    options: WebCookedSceneOptions = {}
-  ): Promise<MultiProductSceneHandles> {
-    let runtime: GeometryProductMultiRuntimeV1 | undefined;
-    const textureCache = options.textureCache ?? new Map<string, Promise<Texture>>();
-    let framing: WebCookCatalogSceneFramingV1 | undefined;
-    const parts: VirtualGeometryProductScenePartV1[] = [];
-    const shardHandles: GeometryProductShardHandleV1[] = [];
-    let streaming: GeometryPageStreamingRuntimeV1 | null = null;
-    let state: MultiProductSceneState | undefined;
-    let released = false;
-    let lastPublishedAt = performance.now();
-    let resolveFirst!: () => void;
-    let rejectFirst!: (error: unknown) => void;
-    const firstReady = new Promise<void>((resolve, reject) => {
-      resolveFirst = resolve;
-      rejectFirst = reject;
-    });
-    const consuming = (async (): Promise<void> => {
-      try {
-        for await (const source of asset.revisions(options.signal)) {
-          if (released) break;
-          const sourceArrivedAt = performance.now();
-          const sourceWaitMs = sourceArrivedAt - lastPublishedAt;
-          const catalog = asset.catalog;
-          if (!catalog) throw new Error("Web Cook catalog is unavailable before Product activation");
-          runtime ??= new GeometryProductMultiRuntimeV1(this.device, {
-            residency: options.residency,
-            metadataBytes: options.multiProductMetadataBytes,
-            slotCapacity:
-              options.multiProductSlotCapacity ??
-              Math.max(
-                GEOMETRY_PRODUCT_MULTI_RUNTIME_MIN_CAPACITY_V1,
-                catalog.primitiveCount +
-                  catalog.primitives.reduce(
-                    (extra, primitive) =>
-                      extra + Math.max(0, Math.ceil(primitive.triangleCount / 131_072) - 1),
-                    0
-                  )
-              )
-          });
-          if (options.fitHeight !== undefined && framing === undefined) {
-            framing = webCookCatalogSceneFraming(catalog, {
-              fitHeight: options.fitHeight,
-              fitBase: options.fitBase
-            });
-            if (framing.unknownBoundPrimitives > 0)
-              throw new Error("Web Cook catalog fit cannot cover primitives with unknown bounds");
-          }
-          const shard = await runtime.load(source);
-          const loadedAt = performance.now();
-          shardHandles.push(shard);
-          let mapping: WebCookSceneMappingTiming | undefined;
-          const mapped = await createWebCookSceneSourceAsync(
-            catalog,
-            source.descriptor,
-            (imageIndex, signal) => asset.readImageSource(imageIndex, signal),
-            options.signal,
-            {
-              scale: framing?.scale ?? options.scale,
-              offset: framing?.offset ?? options.offset,
-              sceneAssetIndices: source.sceneAssetIndices,
-              textureCache,
-              geometryOnly: options.geometryOnly,
-              singleLitMaterial: options.singleLitMaterial,
-              skipAuthoredTextures: options.skipAuthoredTextures,
-              onMappingTiming: options.onProductPublicationTiming
-                ? (timing) => {
-                    mapping = timing;
-                  }
-                : undefined
-            }
-          );
-          const mappedAt = performance.now();
-          parts.push(
-            Object.freeze({
-              source: mapped.source,
-              productTableSlot: shard.productTableSlot,
-              productGeneration: shard.productGeneration,
-              assetReferenceBegin: shard.assetReferenceBegin
-            })
-          );
-          const combined = mergeVirtualGeometryProductSceneSourcesV1(parts);
-          const mergedAt = performance.now();
-          if (streaming === null && options.stream !== false)
-            streaming = new GeometryPageStreamingRuntimeV1(this.device, shard.residency);
-          streaming?.registerProduct(source, shard.residency);
-          let appendTiming: WebCookAppendPublicationTiming | undefined;
-          options.onMaterials?.(mapped.materials);
-          if (parts.length === 1) {
-            await this.uploadVirtualGeometryScene(scene, combined, shard.residency, streaming, undefined, {
-              bindings: runtime.bindings(),
-              assetCount: combined.assetCount,
-              registerStreaming: false,
-              multiRuntime: runtime,
-              releaseWithScene: true
-            });
-            state = Object.freeze({
-              source: combined,
-              shardCount: 1,
-              firstResidency: shard.residency,
-              streaming
-            });
-            resolveFirst();
-          } else {
-            await this.replaceMultiProductScenePublication(
-              scene,
-              combined,
-              runtime,
-              options.onProductPublicationTiming
-                ? (timing) => {
-                    appendTiming = timing;
-                  }
-                : undefined
-            );
-            state = Object.freeze({
-              source: combined,
-              shardCount: parts.length,
-              firstResidency: shardHandles[0]!.residency,
-              streaming
-            });
-            this._virtualProductScenes.set(
-              scene,
-              Object.freeze({
-                residency: shardHandles[0]!.residency,
-                streamingRuntime: streaming,
-                source: shardHandles[0]!.residency.sourceForStreaming(),
-                sceneSource: combined,
-                streamingEnabled: streaming !== null,
-                releaseWithScene: true,
-                multiRuntime: runtime
-              })
-            );
-          }
-          lastPublishedAt = performance.now();
-          if (options.onProductPublicationTiming)
-            options.onProductPublicationTiming({
-              shardIndex: parts.length,
-              sourceWaitMs,
-              runtimeLoadMs: loadedAt - sourceArrivedAt,
-              sceneMapMs: mappedAt - loadedAt,
-              sourceMergeMs: mergedAt - mappedAt,
-              scenePublishMs: lastPublishedAt - mergedAt,
-              mapping: mapping!,
-              ...(appendTiming === undefined ? {} : { append: appendTiming })
-            });
-        }
-        if (state === undefined)
-          throw new Error("Web Cook provider completed without an admissible Product shard");
-      } catch (error) {
-        if (state === undefined) {
-          streaming?.destroy();
-          runtime?.destroy();
-          rejectFirst(error);
-        }
-        throw error;
-      }
-    })();
-    consuming.catch(() => undefined);
-    await firstReady;
-    return Object.freeze({
-      runtime: runtime!,
-      get streaming() {
-        return streaming;
-      },
-      settled: () => consuming,
-      current: () => {
-        if (state === undefined) throw new Error("Multi-Product Scene has no active shard");
-        return state;
-      },
-      release: async () => {
-        if (released) return;
-        // Old handles cannot touch a replacement Renderer or recreate a shut-down
-        // GraphicsContext owner. Recovery transfers sources to the checkpoint.
-        if (!this._destroyed) {
-          await this.releaseVirtualGeometryScene(scene);
-        }
-        streaming?.destroy();
-        runtime?.destroy();
-        released = true;
-      }
-    });
-  }
-
-  private async replaceMultiProductScenePublication(
-    scene: Scene,
-    source: VirtualGeometrySceneSource,
-    runtime: GeometryProductMultiRuntimeV1,
-    onTiming?: (timing: WebCookAppendPublicationTiming) => void
-  ): Promise<void> {
-    const previous = this._graphics.render_world.runtime(scene);
-    if (previous === null) throw new Error("Multi-Product append requires an active Scene publication");
-    await this.prepareTextureProducts(source.materials);
-    const started = onTiming ? performance.now() : 0;
-    const command = GPUCommandContext.create(
-      this._graphics,
-      "Renderer/GpuRenderWorld/multi-product-append"
-    );
-    try {
-      this._visibilityFeature.release(previous, command);
-      this._vsmAtlasRaster?.release(previous, command);
-      const handle = this._graphics.render_world.stageVirtualProductAppend(
-        scene,
-        source,
-        runtime.bindings(),
-        command
-      );
-      const stagedAt = onTiming ? performance.now() : 0;
-      await this.prepareNativeScenePipelines(handle, command);
-      const preparedAt = onTiming ? performance.now() : 0;
-      command.finish();
-      await command.submitted;
-      const submittedAt = onTiming ? performance.now() : 0;
-      onTiming?.({
-        stageMs: stagedAt - started,
-        scenePrepareMs: preparedAt - stagedAt,
-        submitMs: submittedAt - preparedAt,
-        commitMs: performance.now() - submittedAt
-      });
-    } catch (error) {
-      if (!command.closed) command.abort(error);
-      throw error;
-    }
-  }
-
-  /**
-   * Offline second route: admits a pre-cooked OEGPACK Product and publishes it
-   * through the same admission, residency, streaming and visibility path as the
-   * Web route. Only the provider and the scene mapper differ.
-   */
-  async uploadOegPackScene(
-    scene: Scene,
-    asset: OegPackProductAsset,
-    options: OegPackSceneOptions = {}
-  ): Promise<ProductSceneHandles> {
-    return this.uploadProductScene(
-      scene,
-      asset,
-      () =>
-        createOegPackSceneSource(asset, {
-          fitHeight: options.fitHeight,
-          fitBase: options.fitBase,
-          scale: options.scale,
-          offset: options.offset
-        }),
-      options
-    );
-  }
-
-  /**
-   * Encodes release and candidate stage in one submission. Until finish, frame
-   * lookup still points at the previous runtime; abort restores its ownership.
-   */
-  private async swapProductScene(
-    scene: Scene,
-    state: ProductSceneState,
-    next: GeometryProductAdmissionTransaction,
-    mapSource: ProductSceneSourceMapper,
-    options: ProductSceneOptions,
-    onCommitted: (retirementCompletion: Promise<void>) => void
-  ): Promise<void> {
-    const previous = { residency: state.residency, streaming: state.streaming };
-    const nextResidency = next.residency;
-    const oldRuntime = this._graphics.render_world.runtime(scene);
-    if (!oldRuntime) throw new Error("Product replacement requires the old Scene publication");
-    const mapped = await mapSource({
-      residency: nextResidency,
-      descriptor: nextResidency.descriptor,
-      source: next.source
-    });
-    options.onMaterials?.(mapped.materials);
-    await this.prepareTextureProducts(mapped.materials, options.signal);
-    const nextStreaming =
-      options.stream === false ? null : new GeometryPageStreamingRuntimeV1(this.device, nextResidency);
-    const command = GPUCommandContext.create(
-      this._graphics,
-      "Renderer/GpuRenderWorld/residency-transaction"
-    );
-    try {
-      nextStreaming?.registerProduct(nextResidency.sourceForStreaming());
-      this._visibilityFeature.release(oldRuntime, command);
-      this._vsmAtlasRaster?.release(oldRuntime, command);
-      const handles = this._graphics.render_world.release(scene, command);
-      this._graphics.assets.releaseMany(handles, command);
-      this._views.releaseScene(scene, command);
-      this._environments.release(scene, command);
-      const handle = this._graphics.render_world.stageVirtualProduct(
-        scene,
-        mapped.source,
-        nextResidency.bindings(),
-        command,
-        true
-      );
-      await this.prepareNativeScenePipelines(handle, command);
-      if (next.state !== "ready-to-activate")
-        throw new Error("Product replacement was cancelled before Scene submit");
-      next.publishGpuRecord();
-      command.finish();
-      await command.submitted;
-      next.markSceneSubmitted();
-      this._virtualProductScenes.set(
-        scene,
-        Object.freeze({
-          residency: nextResidency,
-          streamingRuntime: nextStreaming,
-          source: nextResidency.sourceForStreaming(),
-          sceneSource: mapped.source,
-          streamingEnabled: nextStreaming !== null,
-          releaseWithScene: false
-        })
-      );
-      state.residency = nextResidency;
-      state.streaming = nextStreaming;
-      state.source = mapped.source;
-      state.materials = mapped.materials;
-      // The previous Product's page banks remain charged until queue idle.
-      onCommitted(
-        command.gpuDone.then(
-          () => {
-            previous.streaming?.destroy();
-          },
-          () => {
-            previous.streaming?.destroy();
-          }
-        )
-      );
-    } catch (error) {
-      if (!command.closed) command.abort(error);
-      nextStreaming?.destroy();
-      throw error;
-    }
-  }
-
-  /**
-   * Publishes one validated, already-cooked Brick4 generation for a registered
-   * Scene. This explicit tool path is never called from the stable frame loop.
-   */
-  async resyncScene(
-    scene: Scene,
-    geometryAssets: readonly SceneGeometryAssetBinding[]
-  ): Promise<GpuRenderWorldHandle> {
-    const adapted = createPackedSceneSourceFromScene(scene, geometryAssets);
-    // Validate the replacement before retiring the current runtime. GPU
-    // allocation still happens only after the explicit release commits.
-    createSceneResidencyManifest(adapted.source, {
-      maxBufferSize: Number(this.device.limits.maxBufferSize),
-      maxStorageBufferBindingSize: Number(this.device.limits.maxStorageBufferBindingSize)
-    });
-    await this.releaseScene(scene);
-    return this.uploadRenderWorldSource(scene, adapted.source, adapted.meshes);
-  }
-
-  private async uploadRenderWorldSource(
-    scene: Scene,
-    source: PackedSceneSource,
-    ordinaryMeshes?: readonly import("../../scene/Mesh.js").Mesh[]
-  ): Promise<GpuRenderWorldHandle> {
-    await this.prepareTextureProducts(source.materials);
-    const manifest = createSceneResidencyManifest(source, {
-      maxBufferSize: Number(this.device.limits.maxBufferSize),
-      maxStorageBufferBindingSize: Number(this.device.limits.maxStorageBufferBindingSize)
-    });
-    const command = GPUCommandContext.create(
-      this._graphics,
-      "Renderer/GpuRenderWorld/residency-transaction"
-    );
-    let uploadCommitted = false;
-    try {
-      const handles = this._graphics.assets.residentMany(manifest.packages, command);
-      const handle =
-        ordinaryMeshes === undefined
-          ? this._graphics.render_world.stage(scene, manifest, handles, command)
-          : this._graphics.render_world.stageOrdinaryScene(scene, manifest, handles, ordinaryMeshes, command);
-      await this.prepareNativeScenePipelines(handle, command);
-      command.finish();
-      await command.submitted;
-      uploadCommitted = true;
-      const runtime = this._graphics.render_world.runtime(scene);
-      if (runtime === null) {
-        throw new Error("GpuRenderWorld upload committed without publishing its runtime");
-      }
-      return handle;
-    } catch (error) {
-      if (!command.closed) command.abort(error);
-      if (uploadCommitted && this._graphics.render_world.runtime(scene) !== null) {
-        try {
-          await this.releasePackedScene(scene);
-        } catch (rollbackError) {
-          throw new AggregateError(
-            [error, rollbackError],
-            "GpuRenderWorld upload failed and its committed residency rollback also failed"
-          );
-        }
-      }
-      throw error;
-    }
-  }
-
-  private readonly _sceneQueryReleases = new WeakMap<Scene, Promise<void>>();
-
-  /** Releases one Packed Scene and all Geometry residency owned by its upload. */
-  async releasePackedScene(scene: Scene): Promise<void> {
-    if (this._destroyed) {
-      return;
-    }
-    this.cancelScgiPreparation();
-    this._sceneRefinement.get(scene)?.cancel();
-    this._sceneRefinement.delete(scene);
-    const product = this._virtualProductScenes.get(scene);
-    const runtime = this._graphics.render_world.runtime(scene);
-    if (runtime === null) {
-      if (product === undefined && !this._sceneQueryReleases.has(scene)) {
-        return;
-      }
-      // A prior submitted withdrawal may have a rejected fence. Retain owner
-      // registration until a retry proves completion; do not submit empty work.
-      await Promise.all([this.device.queue.onSubmittedWorkDone(), this._sceneQueryReleases.get(scene)]);
-      this.completeSceneProductRelease(scene, product);
-      return;
-    }
-    const command = GPUCommandContext.create(
-      this._graphics,
-      "Renderer/GpuRenderWorld/release-transaction"
-    );
-    let handles: readonly AssetHandle[];
-    try {
-      this._visibilityFeature.release(runtime, command);
-      this._vsmAtlasRaster?.release(runtime, command);
-      handles = this._graphics.render_world.release(scene, command);
-      this._graphics.assets.releaseMany(handles, command);
-      this._views.releaseScene(scene, command);
-      this._environments.release(scene, command);
-      command.finish();
-      // Publication is now withdrawn. Revoke readback/IO before source release;
-      // retain Product ownership until the real GPU completion boundary succeeds.
-      if (product?.releaseWithScene) {
-        product.streamingRuntime?.destroy();
-      }
-      // Query publications borrow native materials and Product pages beyond a
-      // render frame. Their own consumer/feedback fences must settle before the
-      // scene's texture and geometry ownership can be considered released.
-      const queryRelease = this._scgi?.releaseWorld(runtime, command.gpuDone);
-      if (queryRelease) {
-        this._sceneQueryReleases.set(scene, queryRelease);
-      }
-      // The release promise is the lifecycle boundary at which retired GPU
-      // residency may be reused by a replacement scene. Waiting for queue
-      // completion prevents immutable texture segments from becoming stranded
-      // or being reused while an earlier frame still references them.
-      await Promise.all([command.gpuDone, queryRelease]);
-      this.completeSceneProductRelease(scene, product);
-    } catch (error) {
-      command.abort(error);
-      throw error;
-    }
-  }
-
-  /** Called only after all submitted Scene consumers are fenced. */
-  private completeSceneProductRelease(
-    scene: Scene,
-    product: ReturnType<Renderer["_virtualProductScenes"]["get"]>
-  ): void {
-    this._sceneQueryReleases.delete(scene);
-    if (product?.releaseWithScene) {
-      product.streamingRuntime?.destroy();
-      if (product.multiRuntime !== undefined) product.multiRuntime.destroy();
-      else product.residency.destroy();
-    }
-    if (this._virtualProductScenes.get(scene) === product) {
-      this._virtualProductScenes.delete(scene);
-      this._streamingCameraMatrices.delete(scene);
-    }
-  }
-
-  /** Queues one explicit patch batch for the next main frame command. */
-  queuePackedScenePatch(scene: Scene, batch: PackedScenePatchBatch): void {
-    this._graphics.render_world.queuePatch(scene, batch);
-  }
-
   gpuRenderWorldEvidence(): GpuRenderWorldEvidence {
     return this._graphics.render_world.evidence();
   }
@@ -2378,8 +1350,55 @@ export class Renderer {
     return this._graphics.render_world.transparentInstanceCount(scene);
   }
 
+  /** Withdraw membership before releasing the last content lease. Query and
+   * raster readers are included in the same successful retirement boundary. */
   async releaseScene(scene: Scene): Promise<void> {
-    await this.releasePackedScene(scene);
+    const publication = this._publications.get(scene);
+    const epoch = this.deviceEpoch;
+    this._publications.delete(scene);
+    if (publication) this.retiringPublications.add(publication);
+    const withdrawal = this._publicationTail.then(() => {
+      if (this.deviceEpoch === epoch && !this._destroyed) return this.withdrawScene(scene);
+    });
+    this._publicationTail = withdrawal.catch(() => undefined);
+    try {
+      await withdrawal;
+      await publication?.dispose(Promise.resolve());
+      if (publication) this.retiringPublications.delete(publication);
+    } catch (error) {
+      if (this.deviceEpoch === epoch) this._deviceLost = true;
+      throw error;
+    }
+  }
+
+  private async withdrawScene(scene: Scene): Promise<void> {
+    this.cancelScgiPreparation();
+    this._sceneRefinement.get(scene)?.cancel();
+    this._sceneRefinement.delete(scene);
+    if (this._destroyed) return;
+    const runtime = this._graphics.render_world_if_created?.runtime(scene);
+    let fence: Promise<void>;
+    if (runtime) {
+      const command = GPUCommandContext.create(this._graphics, "Renderer/GpuRenderWorld/release-transaction");
+      try {
+        this._visibilityFeature.release(runtime, command);
+        this._vsmAtlasRaster?.release(runtime, command);
+        this._graphics.render_world.release(scene, command);
+        this._views.releaseScene(scene, command);
+        this._environments.release(scene, command);
+        command.finish();
+        fence = Promise.all([command.gpuDone, this._scgi?.releaseWorld(runtime, command.gpuDone)]).then(
+          () => undefined
+        );
+      } catch (error) {
+        if (!command.closed) command.abort(error);
+        throw error;
+      }
+    } else {
+      fence = this.device.queue.onSubmittedWorkDone();
+    }
+    await fence;
+    this._streamingCameraMatrices.delete(scene);
   }
 
   gpuOwnerCreationEvidence(): GraphicsOwnerCreationEvidence {
@@ -2463,7 +1482,7 @@ export class Renderer {
       "timestamp-query",
       ...(options.device === undefined ? ["clip-distances" as const] : [])
     ] as const) {
-      if (adapter.features.has(feature)) requiredFeatures.add(feature);
+      if ((options.device?.features ?? adapter.features).has(feature)) requiredFeatures.add(feature);
     }
     for (const feature of requiredFeatures) {
       if (!adapter.features.has(feature))
@@ -2501,18 +1520,13 @@ export class Renderer {
       record: captureWebGpuCapabilityRecord(gpu, device, adapter)
     });
     device.lost.then((info) => {
-      if (!this._destroyed) {
+      if (!this._destroyed && this.device === device) {
         this._deviceLost = true;
-        for (const token of this._preparedMaterials.keys()) {
-          token.cancel();
-        }
         for (const progress of this._sceneRefinement.values()) {
           progress.cancel();
         }
         this.texturePreparationAbort.abort(new Error("Device lost during texture preparation"));
-        for (const state of this._virtualProductScenes.values()) {
-          state.streamingRuntime?.destroy();
-        }
+        this._modelResidency?.streaming?.destroy();
         this.devtools.replaceDevice();
         this._instrumentation.retire();
         if (info.reason !== "destroyed") console.error("GPUDevice lost", info);
@@ -2569,6 +1583,7 @@ export class Renderer {
       this._vsmInvalidation = new VsmInvalidationPass(device);
     }
     this._frameCoordinator = new FrameCoordinator(this._graphics);
+    this._frameCoordinator.onFrameAvailable.add(() => this.frameAvailable.send0());
     this._environments = new GPUSceneEnvironmentManager(this._graphics);
     this._cameraStates = new GPUCameraStateManager(device);
     this._views = new ViewManager(this._graphics, this._cameraStates);
@@ -2789,6 +1804,7 @@ export class Renderer {
   private _scgiPending = false;
   private _scgiError: unknown;
   private _scgiResume: (() => void) | null = null;
+  private _scgiPreparation: object | null = null;
   private _scgiSettings = surfaceCacheGiSettings({});
 
   get surfaceCacheGiSettings(): SurfaceCacheGiSettings {
@@ -2815,8 +1831,22 @@ export class Renderer {
   }
 
   render(camera: PerspectiveCamera, scene: Scene, timeDeltaSeconds = 1 / 60): boolean {
-    if (scene.hasModelInstances) {
-      throw new Error("ModelInstance GPU publication is not implemented until the unified source cutover");
+    if (this._destroyed || this._deviceLost) return false;
+    if (scene.disposed) {
+      if (this._publications.has(scene)) void this.releaseScene(scene).catch(() => undefined);
+      return false;
+    }
+    if (this._publicationEncoding || this._preparingScenes.has(scene)) return true;
+    const publication = this._publications.get(scene);
+    if (publication?.error !== undefined && !this._graphics.render_world.runtime(scene))
+      throw publication.error;
+    if (publication && publication.error === undefined && !publication.captureFields(this._frame_count)) {
+      void this.prepare(scene).catch(() => undefined);
+      return true;
+    }
+    if (!publication && (scene.instanceCount || scene.hasModelInstances || scene.sources.length)) {
+      void this.prepare(scene).catch(() => undefined);
+      return true;
     }
     if (this._scgiError !== undefined) {
       const error = this._scgiError;
@@ -2832,6 +1862,8 @@ export class Renderer {
       return step.value;
     }
     this._scgiPending = true;
+    const preparation = {};
+    this._scgiPreparation = preparation;
     let cancelled = false;
     const cancellation = new Error("Renderer changed during SCGI preparation; retry the frame");
     this._scgiResume = () => {
@@ -2850,8 +1882,10 @@ export class Renderer {
       }
     };
     const fail = (error: unknown): void => {
+      if (this._scgiPreparation !== preparation) return;
       this._scgiPending = false;
       this._scgiResume = null;
+      this._scgiPreparation = null;
       if (!cancelled || error !== cancellation) {
         this._scgiError = error;
       }
@@ -2860,14 +1894,17 @@ export class Renderer {
     const capturedCamera = Array.from(camera.worldMatrix);
     const capturedProjection = Array.from(camera.projectionMatrix);
     const resume = (result: IteratorResult<Promise<void>, boolean>): void => {
+      if (this._scgiPreparation !== preparation) return;
       if (result.done) {
         this._scgiPending = false;
         this._scgiResume = null;
+        this._scgiPreparation = null;
         this._frameCoordinator.onFrameAvailable.send0();
         return;
       }
       void result.value.then(
         () => {
+          if (this._scgiPreparation !== preparation) return;
           // Interactive camera motion during cold preparation is a normal frame
           // cancellation. Never submit the old view together with new CPU facts.
           if (
@@ -2888,6 +1925,7 @@ export class Renderer {
           }
         },
         (error) => {
+          if (this._scgiPreparation !== preparation) return;
           if (cancelled) {
             resume({ done: true, value: true });
             return;
@@ -2973,9 +2011,20 @@ export class Renderer {
         return true;
       }
       const diagnostic =
-        this._reflectionDebugLobe < reflectionLobes && sssrDiagnosticMode(this._render_debug_view) !== undefined;
-      const signalCapture = this._reflectionDebugLobe < reflectionLobes && sssrSignalCaptureMode(this._render_debug_view) !== undefined;
-      if (!this._reflections.canAdmit(this._render_resolution.x, this._render_resolution.y, diagnostic, reflectionLobes, signalCapture)) {
+        this._reflectionDebugLobe < reflectionLobes &&
+        sssrDiagnosticMode(this._render_debug_view) !== undefined;
+      const signalCapture =
+        this._reflectionDebugLobe < reflectionLobes &&
+        sssrSignalCaptureMode(this._render_debug_view) !== undefined;
+      if (
+        !this._reflections.canAdmit(
+          this._render_resolution.x,
+          this._render_resolution.y,
+          diagnostic,
+          reflectionLobes,
+          signalCapture
+        )
+      ) {
         this._lastFrameDeferral = "gpu-completion";
         this._frameCoordinator.deferFrame();
         return true;
@@ -2998,7 +2047,7 @@ export class Renderer {
     const frameIndex = this._frame_count;
     const firstFrame = this.startup.firstSubmittedAtMs === null;
     const firstPrepareStartedAt = firstFrame ? performance.now() : 0;
-    const streaming = this._virtualProductScenes.get(scene)?.streamingRuntime;
+    const streaming = this._modelResidency?.streaming;
     if (streaming) {
       const previous = this._streamingCameraMatrices.get(scene);
       const current = Float32Array.from(camera.viewProjectionMatrix);
@@ -3132,7 +2181,9 @@ export class Renderer {
       view.setViewportSize(width, height);
       view.setJitter(frameJitter[0], frameJitter[1]);
       view.setUpscaleRatio(this._output_resolution.x / width, this._output_resolution.y / height);
-      const patchResult = this._graphics.render_world.encodePendingPatch(scene, command);
+      const patchResult =
+        this._publications.get(scene)?.encodeFields(this._graphics.render_world, command) ??
+        this._graphics.render_world.encodePendingPatch(scene, command);
       const materialPublication = runtime.nativeMaterials!;
       const coverageChanged = materialPublication.prepareFrame(command);
       if (
@@ -3156,10 +2207,7 @@ export class Renderer {
         const capturedCamera = Array.from(camera.worldMatrix);
         const capturedProjection = Array.from(camera.projectionMatrix);
         this._scgi ??= new ScgiRenderer(this._graphics, this.deviceEpoch);
-        const productScene = this._virtualProductScenes.get(scene);
-        const products =
-          productScene?.multiRuntime?.activeResidencies() ??
-          (productScene === undefined ? [] : [productScene.residency]);
+        const products = this._publications.get(scene)?.products ?? [];
         const pipelinePreparation = this._surface.prepareGiPipeline(runtime.virtualGeometry !== null);
         if (viewPrepare) {
           command.diagnostics!.endCpu(viewPrepare);
@@ -3281,8 +2329,7 @@ export class Renderer {
             this._vsmSettings
           )
         : null;
-      const vsmSourceRevision =
-        streaming?.contentRevision ?? this._virtualProductScenes.get(scene)?.residency.contentRevision ?? 0;
+      const vsmSourceRevision = streaming?.contentRevision ?? 0;
       const bindings = this._graphics.render_world.bindings();
       const vsmGeneration = this._vsmGeneration.prepare({
         deviceEpoch: this.deviceEpoch,
@@ -3310,7 +2357,7 @@ export class Renderer {
           runtime.instanceCount,
           command,
           vsmGeneration,
-          streaming ?? this._virtualProductScenes.get(scene)?.residency
+          streaming ?? undefined
         );
       }
       if (vsmGeneration.temporalInvalidate) this._temporalSeed.invalidate();
@@ -3404,7 +2451,8 @@ export class Renderer {
         )
       };
       let finalPixelLighting:
-        import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame | null = null;
+        | import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame
+        | null = null;
       if (hasLit) {
         const publication = localLightPublication(environment.lights);
         const lookupCount =
@@ -3556,7 +2604,7 @@ export class Renderer {
       // Numeric edits remain late-bound; a replacement publication must never
       // reuse the previous owner's code buffers or liveness capacity.
       const visibilityDiagnostics = command.diagnostics?.visibilityDiagnostics ?? false;
-      const graphKey = `${program.key}|appearance:${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey(visibilityDiagnostics)}`;
+      const graphKey = `${program.key}|appearance:${materialPublication.identity}/${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey(visibilityDiagnostics)}`;
       const compiled = this._graphCache.getOrCreate(
         graphKey,
         () => {
@@ -3905,20 +2953,19 @@ export class Renderer {
 
   destroy(): void {
     this._explicitlyDestroyed = true;
-    if (this._recoveryCheckpoint !== null && this._recoveryPromise === null) {
-      this.releaseRecoverySources(this._recoveryCheckpoint);
-    }
-    this._recoveryCheckpoint = null;
+    this._recoveryScenes = null;
+    for (const release of this.recoveryContentRetains.splice(0)) release();
     this.shutdown();
   }
 
   private shutdown(): void {
     if (this._destroyed) return;
     this.cancelScgiPreparation();
+    this._scgiPreparation = null;
+    this._scgiResume = null;
+    this._scgiPending = false;
+    this._scgiError = undefined;
     this._destroyed = true;
-    for (const token of this._preparedMaterials.keys()) {
-      token.cancel();
-    }
     for (const progress of this._sceneRefinement.values()) {
       progress.cancel();
     }
@@ -3962,192 +3009,88 @@ export class Renderer {
     this._programCache.clear();
     this._renderTargets.destroy();
     this._graphics?.destroy();
-    for (const state of this._virtualProductScenes.values()) {
-      state.streamingRuntime?.destroy();
-      if (state.multiRuntime !== undefined) state.multiRuntime.destroy();
-      else state.residency.destroy();
+    for (const publication of this._publications.values()) {
+      void publication.dispose(Promise.resolve()).catch(() => undefined);
     }
-    this._virtualProductScenes.clear();
+    this._publications.clear();
+    for (const publication of this.retiringPublications) {
+      void publication.dispose(Promise.resolve()).catch(() => undefined);
+    }
+    this.retiringPublications.clear();
+    this._modelResidency?.destroy();
+    this._modelResidency = undefined;
     this._streamingCameraMatrices.clear();
     if (this._ownsDevice) this.device?.destroy();
   }
 
-  /** Rebuild GPU owners from CPU Product and Scene truth after a lost device. */
-  recoverAfterDeviceLoss(): Promise<Renderer> {
+  /** Same application facade, new device epoch. An injected-device host must
+   * explicitly supply its replacement device and originating adapter. */
+  recoverAfterDeviceLoss(options: { device?: GPUDevice; adapter?: GPUAdapter } = {}): Promise<Renderer> {
     if (this._recoveryPromise) return this._recoveryPromise;
     if (this._explicitlyDestroyed) return Promise.reject(new Error("Destroyed Renderer cannot recover"));
-    if (!this._deviceLost || !this._initializationConfig) {
+    if (!this._deviceLost || !this._initializationConfig)
       return Promise.reject(new Error("Recovery requires an initialized lost device"));
+    if (!this._ownsDevice && (!options.device || !options.adapter)) {
+      return Promise.reject(
+        new Error("Caller-owned device recovery requires an explicit replacement device and adapter")
+      );
     }
-    if (this._recoveryAttempts >= 2) return Promise.reject(new Error("Recovery attempt limit exceeded"));
-    try {
-      this._recoveryCheckpoint ??= this.checkpointRecovery();
-    } catch (error) {
-      return Promise.reject(error);
+    if (options.device === this.device) return Promise.reject(new Error("Recovery requires a new GPUDevice"));
+    const config = this._initializationConfig;
+    const context = this.context;
+    const width = this._width,
+      height = this._height,
+      scale = this.resolutionScale;
+    const ao = this._ambientOcclusionSettings,
+      ssr = this._screenSpaceReflectionsSettings,
+      gi = this._scgiSettings;
+    const scenes = (this._recoveryScenes ??= [...this._publications.keys()]);
+    if (!this.recoveryContentRetains.length) {
+      for (const publication of this._publications.values())
+        this.recoveryContentRetains.push(publication.retainContent());
     }
-    const checkpoint = this._recoveryCheckpoint;
     this._recoveryAttempts++;
     this.shutdown();
-    const replacement = new Renderer(checkpoint.config);
-    replacement.deviceEpoch = this.deviceEpoch + 1;
+    this.deviceEpoch++;
+    this._destroyed = false;
+    this._deviceLost = false;
+    this._instrumentation = new RendererInstrumentation(config.devtoolsBudget);
+    this._devtoolsPort = null;
+    this._temporal = new TemporalFabric();
+    this._radiometry = new RadiometryRuntime();
+    this._historyRuntime = null;
+    this._temporalPolicy = null;
+    this._committedReflectionColorKey = null;
+    this._committedAmbientOcclusionKey = null;
+    this._activeCamera = null;
+    this._reflectionReady = null;
+    this._reflectionRetirement = null;
+    this._reflectionError = undefined;
+    this.texturePreparationAbort = new AbortController();
+    this.imagePreparationTail = Promise.resolve();
+    this._publicationTail = Promise.resolve();
+    this._publicationEncoding = null;
+    this._preparingScenes.clear();
     this._recoveryPromise = (async () => {
-      // Checkpoint owns sources until the entire replay commits. A failed GPU
-      // candidate releases only its allocations, so a retry can reread all sources.
-      let sourcesCommitted = false;
-      const replaySource = (source: GeometryProductRevisionSourceV1): GeometryProductRevisionSourceV1 => ({
-        descriptor: source.descriptor,
-        readPage: (pageId, signal) => source.readPage(pageId, signal),
-        release: () => {
-          if (sourcesCommitted) source.release();
-        }
-      });
       try {
-        await replacement.initialize({ context: checkpoint.context, config: checkpoint.config });
-        replacement.setAmbientOcclusionSettings(checkpoint.ambientOcclusion);
-        replacement.setScreenSpaceReflectionsSettings(checkpoint.screenSpaceReflections);
-        replacement.setSurfaceCacheGiSettings(checkpoint.surfaceCacheGi);
-        replacement.screenSpaceReflectionDebugLobe = checkpoint.reflectionDebugLobe;
-        replacement.pixel_ratio = checkpoint.pixelRatio;
-        replacement.resize(checkpoint.width, checkpoint.height);
-        replacement.setResolutionScale(checkpoint.resolutionScale);
-        for (const entry of checkpoint.scenes) {
-          if (entry.ordinaryMeshes) {
-            const bindings = entry.ordinaryMeshes.map((mesh, index) => ({
-              geometry: mesh.geometry,
-              asset: entry.source.geometries[entry.source.geometryIndices[index]!]!
-            }));
-            await replacement.uploadScene(entry.scene, [
-              ...new Map(bindings.map((binding) => [binding.geometry, binding])).values()
-            ]);
-          } else {
-            await replacement.uploadPackedScene(entry.scene, entry.source);
-            if (entry.queuedPatch) replacement.queuePackedScenePatch(entry.scene, entry.queuedPatch);
-          }
-        }
-        for (const entry of checkpoint.products) {
-          let multiRuntime: GeometryProductMultiRuntimeV1 | undefined;
-          const shards: GeometryProductShardHandleV1[] = [];
-          if (entry.multi !== undefined) {
-            multiRuntime = new GeometryProductMultiRuntimeV1(replacement.device, entry.multi.options);
-            try {
-              for (const product of entry.multi.products) {
-                const shard = await multiRuntime.load(replaySource(product.source), product);
-                if (product.dormant) multiRuntime.setDormant(shard.productTableSlot, shard.productGeneration);
-                shards.push(shard);
-              }
-            } catch (error) {
-              multiRuntime.destroy();
-              throw error;
-            }
-          }
-          const residency =
-            shards[0]?.residency ??
-            (await VirtualGeometryResidency.create(
-              replacement.device,
-              replaySource(entry.source),
-              entry.generation,
-              entry.slot,
-              undefined,
-              entry.residency
-            ));
-          residency.activatePublication();
-          const streaming = entry.streamingEnabled
-            ? new GeometryPageStreamingRuntimeV1(replacement.device, residency)
-            : null;
-          try {
-            if (multiRuntime !== undefined && streaming !== null) {
-              for (const shard of shards)
-                streaming.registerProduct(shard.residency.sourceForStreaming(), shard.residency);
-            }
-            await replacement.uploadVirtualGeometryScene(
-              entry.scene,
-              entry.sceneSource,
-              residency,
-              streaming,
-              undefined,
-              multiRuntime === undefined
-                ? {
-                    bindings: residency.bindings(),
-                    assetCount: entry.sceneSource.assetCount,
-                    releaseWithScene: true
-                  }
-                : {
-                    bindings: multiRuntime.bindings(),
-                    assetCount: entry.sceneSource.assetCount,
-                    registerStreaming: false,
-                    multiRuntime,
-                    releaseWithScene: true
-                  }
-            );
-          } catch (error) {
-            streaming?.destroy();
-            if (multiRuntime !== undefined) multiRuntime.destroy();
-            else residency.destroy();
-            throw error;
-          }
-        }
-        if (this._explicitlyDestroyed) {
-          replacement.destroy();
-          throw new Error("Renderer destroyed during recovery");
-        }
-        sourcesCommitted = true;
-        this._recoveryCheckpoint = null;
-        return replacement;
+        await this.initialize({ ...options, context, config });
+        this.setAmbientOcclusionSettings(ao);
+        this.setScreenSpaceReflectionsSettings(ssr);
+        this.setSurfaceCacheGiSettings(gi);
+        this.resize(width, height);
+        this.setResolutionScale(scale);
+        for (const scene of scenes) if (!scene.disposed) await this.prepare(scene);
+        if (this._explicitlyDestroyed) throw new Error("Renderer was destroyed during recovery");
+        this._recoveryScenes = null;
+        for (const release of this.recoveryContentRetains.splice(0)) release();
+        return this;
       } catch (error) {
-        replacement.destroy();
-        if (this._explicitlyDestroyed) this.releaseRecoverySources(checkpoint);
-        this._recoveryPromise = null;
+        this.shutdown();
         throw error;
+      } finally {
+        this._recoveryPromise = null;
       }
     })();
     return this._recoveryPromise;
-  }
-
-  private releaseRecoverySources(checkpoint: NonNullable<Renderer["_recoveryCheckpoint"]>): void {
-    for (const entry of checkpoint.products) {
-      if (entry.multi !== undefined) {
-        for (const product of entry.multi.products) product.source.release();
-      } else {
-        entry.source.release();
-      }
-    }
-  }
-
-  private checkpointRecovery() {
-    const products = [...this._virtualProductScenes.entries()].map(([scene, state]) => {
-      state.streamingRuntime?.destroy();
-      const multi = state.multiRuntime?.checkpointForDeviceLoss();
-      const product = {
-        multi,
-        scene,
-        source: multi?.products[0]?.source ?? state.residency.checkpointForDeviceLoss(),
-        generation: state.residency.productGeneration,
-        slot: state.residency.productTableSlot,
-        sceneSource: refreshProductSceneSourceForRecovery(scene, state.sceneSource),
-        streamingEnabled: state.streamingEnabled,
-        residency: {
-          requestedProfile:
-            state.residency.residencyProfile.profile === "Disabled"
-              ? ("Portable" as const)
-              : state.residency.residencyProfile.profile,
-          configuredCapacityBytes: state.residency.residencyProfile.capacityBytes
-        } satisfies VirtualGeometryResidencyOptionsV1
-      };
-      return product;
-    });
-    return {
-      context: this.context,
-      config: this._initializationConfig!,
-      ambientOcclusion: this._ambientOcclusionSettings,
-      screenSpaceReflections: this._screenSpaceReflectionsSettings,
-      surfaceCacheGi: this._scgiSettings,
-      reflectionDebugLobe: this._reflectionDebugLobe,
-      width: this._width,
-      height: this._height,
-      resolutionScale: this.resolutionScale,
-      pixelRatio: this.pixelRatioOverride,
-      scenes: this._graphics.render_world.recoveryScenes(),
-      products
-    };
   }
 }

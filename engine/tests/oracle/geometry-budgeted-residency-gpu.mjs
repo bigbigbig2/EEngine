@@ -8,7 +8,7 @@ import { selectGeometryProductResidencyProfileV1 } from "../../.test-dist/gpu/Ge
 import { GeometryPageStreamingRuntimeV1 } from "../../.test-dist/gpu/GeometryPageStreamingRuntime.js";
 import {
   GEOMETRY_PRODUCT_GPU_WGSL_V1,
-  encodeGeometryProductGpuLocationV1,
+  encodeGeometryProductGpuLocationV1
 } from "../../.test-dist/gpu/GeometryProductGpuAbiV1.js";
 import { HierarchicalWorkGenerator } from "../../.test-dist/render/HierarchicalWorkGenerator.js";
 import { VirtualGeometryMeshletWorkCandidate } from "../../.test-dist/render/MeshletWorkCandidate.js";
@@ -19,18 +19,14 @@ import { unpackGeometryPageDemandV1 } from "../../.test-dist/gpu/GeometryPageDem
 import {
   GPU_INSTANCE_ABI_VERSION,
   GPU_INSTANCE_FLAGS,
-  packGpuInstanceRecord,
+  packGpuInstanceRecord
 } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GPU_GEOMETRY_ABI_VERSION } from "../../.test-dist/gpu/GpuGeometryAbi.js";
 import { GPU_COUNTER_BYTE_SIZE } from "../../.test-dist/debug/GpuFrameCounters.js";
 import { planScgiBvh } from "../../.test-dist/render/gi/ScgiBvhLayout.js";
 import { ScgiBvhBuild } from "../../.test-dist/render/gi/ScgiBvhBuild.js";
 import { ScgiQueryHitWork } from "../../.test-dist/render/gi/ScgiQueryHitWork.js";
-import { GpuNativeMaterialPublication } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
-import { AppearanceProgramRegistry } from "../../.test-dist/gpu/AppearanceProgramRegistry.js";
-import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
-import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+
 const MiB = 1024 * 1024;
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
@@ -39,16 +35,16 @@ async function checkQueryHitWork(device, graphics) {
   const binCount = 257;
   const source = device.createBuffer({
     size: binCount * 176,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
   });
   const directory = device.createBuffer({
     size: binCount * 16,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
   });
   const resultByteOffset = rayCount * 48;
   const batch = device.createBuffer({
     size: resultByteOffset + rayCount * 32,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
   });
   let work;
   let read;
@@ -66,11 +62,11 @@ async function checkQueryHitWork(device, graphics) {
       batch,
       rayCount,
       resultByteOffset,
-      binCount,
+      binCount
     );
     read = device.createBuffer({
       size: work.buffer.size,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
     });
     for (const allMiss of [false, true]) {
       const results = new Uint32Array(rayCount * 8);
@@ -86,7 +82,7 @@ async function checkQueryHitWork(device, graphics) {
       command.uploadRegions([
         { destination: source, destinationOffset: 0, bytes: new Uint8Array(instances.buffer) },
         { destination: directory, destinationOffset: 0, bytes: new Uint8Array(routes.buffer) },
-        { destination: batch, destinationOffset: resultByteOffset, bytes: new Uint8Array(results.buffer) },
+        { destination: batch, destinationOffset: resultByteOffset, bytes: new Uint8Array(results.buffer) }
       ]);
       work.encode(command);
       command.copyBufferToBuffer(work.buffer, 0, read, 0, work.buffer.size);
@@ -100,12 +96,12 @@ async function checkQueryHitWork(device, graphics) {
         const count = expected[bin].length;
         assert.deepEqual(
           [...actual.subarray(bin * 8, bin * 8 + 7)],
-          [count, begin, count, 0, Math.ceil(count / 64), 1, 1],
+          [count, begin, count, 0, Math.ceil(count / 64), 1, 1]
         );
         const rays = [...actual.subarray(work.listWordOffset + begin, work.listWordOffset + begin + count)];
         assert.deepEqual(
           rays.sort((a, b) => a - b),
-          expected[bin],
+          expected[bin]
         );
         begin += count;
       }
@@ -115,7 +111,7 @@ async function checkQueryHitWork(device, graphics) {
       binCount,
       hierarchicalPrefix: true,
       allMissReset: true,
-      bytes: work.buffer.size + work.indirect.size,
+      bytes: work.buffer.size + work.indirect.size
     };
   } finally {
     await device.queue.onSubmittedWorkDone();
@@ -131,15 +127,15 @@ export async function checkBvhBuild(device, graphics) {
   const plan = planScgiBvh(device.limits, 513);
   const hierarchy = device.createBuffer({
     size: plan.hierarchy.bytes,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
   });
   const scratch = device.createBuffer({
     size: plan.scratch.bytes,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
   });
   const read = device.createBuffer({
     size: plan.hierarchy.bytes + plan.scratch.bytes,
-    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
   });
   const results = [];
   const canonical = new Map();
@@ -162,7 +158,7 @@ export async function checkBvhBuild(device, graphics) {
               [8, 0],
               [16, x + 0.25],
               [20, y + 0.5],
-              [24, 0],
+              [24, 0]
             ]) {
               view.setFloat32(primitive * 32 + offset, value, true);
             }
@@ -181,8 +177,8 @@ export async function checkBvhBuild(device, graphics) {
             {
               destination: scratch,
               destinationOffset: plan.scratch.ranges.primitiveBounds.offset,
-              bytes: bounds,
-            },
+              bytes: bounds
+            }
           ]);
           if (scenario === "deep-rescue") {
             // An independently constructed legal chain forces the >64 depth
@@ -209,7 +205,7 @@ export async function checkBvhBuild(device, graphics) {
               chain[links + right * 2] = index;
             }
             command.uploadRegions([
-              { destination: hierarchy, destinationOffset: 0, bytes: new Uint8Array(chain.buffer) },
+              { destination: hierarchy, destinationOffset: 0, bytes: new Uint8Array(chain.buffer) }
             ]);
           }
           if (scenario === "refit" || scenario === "deep-rescue") {
@@ -240,12 +236,12 @@ export async function checkBvhBuild(device, graphics) {
             ...h.slice(0, 16),
             ...h.slice(
               plan.hierarchy.ranges.nodes.offset / 4,
-              plan.hierarchy.ranges.nodes.offset / 4 + activeWords * 16,
+              plan.hierarchy.ranges.nodes.offset / 4 + activeWords * 16
             ),
             ...h.slice(
               plan.hierarchy.ranges.links.offset / 4,
-              plan.hierarchy.ranges.links.offset / 4 + activeWords * 2,
-            ),
+              plan.hierarchy.ranges.links.offset / 4 + activeWords * 2
+            )
           ];
           if (!subgroup) {
             canonical.set(scenario, hierarchyWords);
@@ -256,7 +252,7 @@ export async function checkBvhBuild(device, graphics) {
               assert.equal(
                 hierarchyWords[index],
                 expected[index],
-                `portable/subgroup hierarchy word ${index}`,
+                `portable/subgroup hierarchy word ${index}`
               );
             }
           }
@@ -272,7 +268,7 @@ export async function checkBvhBuild(device, graphics) {
                 sceneLow[axis] = Math.min(sceneLow[axis], view.getFloat32(primitive * 32 + axis * 4, true));
                 sceneHigh[axis] = Math.max(
                   sceneHigh[axis],
-                  view.getFloat32(primitive * 32 + 16 + axis * 4, true),
+                  view.getFloat32(primitive * 32 + 16 + axis * 4, true)
                 );
               }
             }
@@ -286,7 +282,7 @@ export async function checkBvhBuild(device, graphics) {
                 const sceneMin = Math.fround(sceneLow[axis] / power);
                 const sceneMax = Math.fround(sceneHigh[axis] / power);
                 const center = Math.fround(
-                  Math.fround(Math.fround(low / power) * 0.5) + Math.fround(Math.fround(high / power) * 0.5),
+                  Math.fround(Math.fround(low / power) * 0.5) + Math.fround(Math.fround(high / power) * 0.5)
                 );
                 const extent = Math.fround(sceneMax - sceneMin);
                 const numerator = Math.fround(center - sceneMin);
@@ -304,7 +300,7 @@ export async function checkBvhBuild(device, graphics) {
           if (scenario !== "deep-rescue") {
             assert.deepEqual(
               sorted.map((item) => item[1]).sort((a, b) => a - b),
-              Array.from({ length: count }, (_, index) => index),
+              Array.from({ length: count }, (_, index) => index)
             );
           }
           const visited = new Set();
@@ -313,7 +309,7 @@ export async function checkBvhBuild(device, graphics) {
           const walk = (node, parent, escape = 0xffffffff) => {
             assert.ok(
               node < count * 2 - 1 && !visited.has(node),
-              "topology must be an acyclic complete tree",
+              "topology must be an acyclic complete tree"
             );
             visited.add(node);
             const link = plan.hierarchy.ranges.links.offset / 4 + node * 2;
@@ -339,7 +335,7 @@ export async function checkBvhBuild(device, graphics) {
             }
             const bounds = {
               low: left.low.map((x, axis) => Math.min(x, right.low[axis])),
-              high: left.high.map((x, axis) => Math.max(x, right.high[axis])),
+              high: left.high.map((x, axis) => Math.max(x, right.high[axis]))
             };
             const extent = bounds.high.map((x, axis) => x - bounds.low[axis]);
             internalAreaSum += 2 * (extent[0] * extent[1] + extent[0] * extent[2] + extent[1] * extent[2]);
@@ -350,14 +346,14 @@ export async function checkBvhBuild(device, graphics) {
             assert.equal(visited.size, count * 2 - 1);
             assert.deepEqual(
               leaves.sort((a, b) => a - b),
-              Array.from({ length: count }, (_, index) => index),
+              Array.from({ length: count }, (_, index) => index)
             );
           }
           if (scenario === "deep-rescue") {
             const begin = plan.scratch.ranges.depths.offset / 4;
             assert.ok(
               Math.max(...s.slice(begin, begin + count * 2 - 1)) <= 64,
-              "balanced rescue must replace the excessively deep chain",
+              "balanced rescue must replace the excessively deep chain"
             );
           }
           if (count === 7) {
@@ -387,7 +383,7 @@ export async function checkBvhBuild(device, graphics) {
             assert.equal(
               internalAreaSum,
               cost[127],
-              "seven-leaf SAH must match exhaustive partition optimum",
+              "seven-leaf SAH must match exhaustive partition optimum"
             );
           }
           results.push({ subgroup, count, scenario, nodes: visited.size });
@@ -410,15 +406,15 @@ async function checkQueryPageSnapshot(device, graphics) {
   const options = { configuredCapacityBytes: 2 * MiB, initialBankBytes: 1024, maxPageLeases: 8 };
   const runtime = new GeometryProductMultiRuntimeV1(device, {
     descriptors: [fixture.descriptor],
-    residency: options,
+    residency: options
   });
   const pool = GeometryProductBytePool.retain(
     device,
-    selectGeometryProductResidencyProfileV1(device.limits, options),
+    selectGeometryProductResidencyProfileV1(device.limits, options)
   );
   const read = device.createBuffer({
     size: 176,
-    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
   });
   let snapshot;
   try {
@@ -434,7 +430,7 @@ async function checkQueryPageSnapshot(device, graphics) {
       candidateLocation.byteOffset,
       read,
       0,
-      176,
+      176
     );
     publish.finish();
     await publish.gpuDone;
@@ -496,7 +492,7 @@ async function checkQueryPageSnapshot(device, graphics) {
       pageBytes: actual.length,
       afterDestroyBytes: retainedRoot.length,
       generation: epoch,
-      replacementGeneration: pool.bindingEpoch,
+      replacementGeneration: pool.bindingEpoch
     };
   } finally {
     await device.queue.onSubmittedWorkDone();
@@ -513,7 +509,7 @@ async function checkPendingDemandDeviceLoss() {
     [false, false],
     [true, false],
     [false, true],
-    [true, true],
+    [true, true]
   ]) {
     const adapter = await navigator.gpu.requestAdapter();
     assert.ok(adapter, "Demand cancellation adapter unavailable");
@@ -526,13 +522,13 @@ async function checkPendingDemandDeviceLoss() {
       device,
       { evidence: () => ({}) },
       {
-        readback: { slotCount: 2, bytesPerSlot: 64 },
-      },
+        readback: { slotCount: 2, bytesPerSlot: 64 }
+      }
     );
     const source = device.createBuffer({
       label: "Geometry cancellation demand",
       size: 32,
-      usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     });
     try {
       const encoder = device.createCommandEncoder();
@@ -540,7 +536,7 @@ async function checkPendingDemandDeviceLoss() {
       const command = {
         gpu_encoder: encoder,
         onFinished: { addOne: (callback) => finished.push(callback) },
-        onAborted: { addOne() {} },
+        onAborted: { addOne() {} }
       };
       if (shadow) streaming.encodeShadowDemandReadback(command, source, 1);
       else streaming.encodeDemandReadback(command, source, 1);
@@ -604,18 +600,18 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
       output[2] = location.byte_offset / 4u;
       output[3] = 0u;
       if (location.valid) { output[3] = bank[location.byte_offset / 4u]; }
-    }`,
+    }`
   });
   const pipeline = device.createComputePipeline({
     layout: "auto",
-    compute: { module: shader, entryPoint: "main" },
+    compute: { module: shader, entryPoint: "main" }
   });
   for (const profile of ["auto", "Portable", "Balanced", "HighEnd"]) {
     const plan = selectGeometryProductResidencyProfileV1(device.limits, { requestedProfile: profile });
     const pool = GeometryProductBytePool.retain(device, plan);
     const locations = device.createBuffer({
       size: 80,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     });
     const output = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     const read = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
@@ -630,7 +626,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
         { offset: 0, valid: false, word: 0, value: 22, name: "reserved-bits" },
         { offset: 0, valid: false, word: 1, value: 4, name: "unaligned" },
         { offset: pool.bankBytes - 16, valid: false, word: 3, value: 32, name: "past-bank-end" },
-        { offset: 0, valid: false, word: 1, value: 0xfffffff0, name: "u32-wrap" },
+        { offset: 0, valid: false, word: 1, value: 0xfffffff0, name: "u32-wrap" }
       ];
       for (const entry of cases) {
         const offset = entry.offset;
@@ -642,8 +638,8 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
                 byteOffset: offset,
                 payloadBytes: 16,
                 productGeneration: 19,
-                flags: 1,
-              },
+                flags: 1
+              }
         );
         if (entry.word !== undefined) new DataView(bytes.buffer).setUint32(entry.word * 4, entry.value, true);
         device.queue.writeBuffer(locations, 64, bytes);
@@ -659,9 +655,9 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
             entries: [
               { binding: 0, resource: { buffer: locations } },
               { binding: 1, resource: { buffer: pool.banks[2] } },
-              { binding: 2, resource: { buffer: output } },
-            ],
-          }),
+              { binding: 2, resource: { buffer: output } }
+            ]
+          })
         );
         pass.dispatchWorkgroups(1);
         pass.end();
@@ -679,7 +675,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
           offset,
           name: entry.name ?? "valid-address",
           valid: entry.valid,
-          marker: words[3],
+          marker: words[3]
         });
       }
     } finally {
@@ -695,7 +691,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
   // fit after tail reuse; switching instances must reclaim the old fine pages.
   const runtime = new GeometryProductMultiRuntimeV1(device, {
     metadataBytes: 64 * 1024,
-    residency: { configuredCapacityBytes: 2 * MiB, maxPageLeases: 8 },
+    residency: { configuredCapacityBytes: 2 * MiB, maxPageLeases: 8 }
   });
   const hierarchy = new HierarchicalWorkGenerator(device);
   const candidate = new VirtualGeometryMeshletWorkCandidate(device);
@@ -706,7 +702,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
   const buffers = [];
   const buffer = (
     size,
-    usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
   ) => {
     const result = device.createBuffer({ size, usage });
     buffers.push(result);
@@ -723,8 +719,8 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
         maxConcurrentReads: 2,
         maxInFlightBytes: 2 * 262144,
         maxUploadBytesPerFrame: MiB,
-        adaptive: false,
-      },
+        adaptive: false
+      }
     });
     for (const [index, handle] of handles.entries())
       streaming.registerProduct(fixtures[index].source, handle.residency);
@@ -740,10 +736,16 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
         boundsMin: [-1, -1, -1],
         boundsMax: [1, 1, 1],
         currentObjectToWorld: identity,
-        previousObjectToWorld: identity,
-      }),
+        previousObjectToWorld: identity
+      })
     );
     const instances = buffer(2 * 176);
+    const activeSlots = buffer(2 * 4);
+    device.queue.writeBuffer(
+      activeSlots,
+      0,
+      Uint32Array.from({ length: 2 }, (_, i) => i)
+    );
     records.forEach((record, index) => device.queue.writeBuffer(instances, index * 176, record));
     const scene = { abiVersion: GPU_INSTANCE_ABI_VERSION, instances, highWaterCount: 2 };
     const placeholder = buffer(256),
@@ -755,19 +757,19 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
           geometryRecords: placeholder,
           meshletRecords: placeholder,
           clusterRecords: placeholder,
-          clusterChildren: placeholder,
+          clusterChildren: placeholder
         },
         scene,
-        instanceBegin: 0,
+        activeSlots,
         instanceCount: 2,
         maxHierarchyDepth: 0,
         traversalWorkCapacity: 12,
         visibleClusterCapacity: 12,
         rasterWorkCapacity: 12,
         counterBuffer: counters,
-        virtualGeometry: runtime.bindings(),
+        virtualGeometry: runtime.bindings()
       },
-      { sseThreshold: 1, countersEnabled: true, diagnosticsEnabled: true, rasterExpansionEnabled: false },
+      { sseThreshold: 1, countersEnabled: true, diagnosticsEnabled: true, rasterExpansionEnabled: false }
     );
     await hierarchy.prepareWorkPipelines(h);
     const work = candidate.prepare({
@@ -779,7 +781,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
       capacity: 12,
       counterBuffer: counters,
       countersEnabled: true,
-      scene,
+      scene
     });
     const read = buffer(work.queue.size, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
     const view = {
@@ -788,7 +790,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
       viewportHeight: 720,
       verticalFovRadians: Math.PI / 3,
       nearPlane: 0.1,
-      frustumPlanes: Array.from({ length: 6 }, () => [0, 0, 0, 1]),
+      frustumPlanes: Array.from({ length: 6 }, () => [0, 0, 0, 1])
     };
     const camera = buffer(PACKED_CAMERA_TYPE.size, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     // The current bounds producer is gated by the real allocation header's
@@ -799,13 +801,13 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
     device.queue.writeBuffer(
       shadowAllocation,
       0,
-      new Uint32Array([1, 1, 0, 1, coarsePage, 0, 0, 1, 0, 5, 0, 0]),
+      new Uint32Array([1, 1, 0, 1, coarsePage, 0, 0, 1, 0, 5, 0, 0])
     );
     const shadowRequested = buffer(Math.ceil((coarsePage + 64) / 32) * 4);
     device.queue.writeBuffer(
       shadowRequested,
       Math.floor(coarsePage / 32) * 4,
-      new Uint32Array([1 << coarsePage % 32]),
+      new Uint32Array([1 << coarsePage % 32])
     );
     const shadowJob = {
       assets: {
@@ -813,42 +815,42 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
         geometryRecords: placeholder,
         meshletRecords: placeholder,
         clusterRecords: placeholder,
-        clusterChildren: placeholder,
+        clusterChildren: placeholder
       },
       scene,
       runtime: {
-        instanceBegin: 0,
+        activeSlots,
         instanceCount: 2,
         hierarchyMaxDepth: 0,
         hierarchyTraversalCapacity: 12,
         hierarchyVisibleClusterCapacity: 12,
         hierarchyRasterWorkCapacity: 12,
-        counterSink: counters,
+        counterSink: counters
       },
       virtualGeometry: runtime.bindings(),
       streamingRuntime: streaming,
-      shadowFrame: { generation: 1, lightView: identity, clipOriginExtent: [[-2, -2, 4, 1]] },
+      shadowFrame: { generation: 1, lightView: identity, clipOriginExtent: [[-2, -2, 4, 1]] }
     };
     await shadowOwner.preparePipelines({ ...shadowJob.runtime, virtualGeometry: shadowJob.virtualGeometry });
     const shadowPrepared = shadowOwner.prepare(
       shadowJob,
       {
-        key: { traversalCapacity: 12, meshletWorkCandidateCapacity: 12 },
+        key: { traversalCapacity: 12, meshletWorkCandidateCapacity: 12 }
       },
       camera,
       {
         destroyAfterGpuDone() {
           throw new Error("No prior shadow allocation may retire");
-        },
-      },
+        }
+      }
     );
     const shadowRead = buffer(
       shadowPrepared.work.queue.size,
-      GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
     );
     const demandRead = buffer(
       shadowPrepared.hierarchy.generated.pageDemand.size,
-      GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
     );
     let shadowDemandRecords = 0;
     let residentUsageRecords = 0;
@@ -871,7 +873,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
             boundsMin: [-1, -1, -1],
             boundsMax: [1, 1, 1],
             currentObjectToWorld: identity,
-            previousObjectToWorld: identity,
+            previousObjectToWorld: identity
           });
           device.queue.writeBuffer(instances, index * record.byteLength, updated);
         });
@@ -888,7 +890,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
           shadowPrepared,
           command,
           shadowAllocation,
-          shadowRequested,
+          shadowRequested
         );
         encoder.copyBufferToBuffer(work.queue, 0, read, 0, work.queue.size);
         encoder.copyBufferToBuffer(shadowPrepared.work.queue, 0, shadowRead, 0, shadowRead.size);
@@ -897,7 +899,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
           0,
           demandRead,
           0,
-          demandRead.size,
+          demandRead.size
         );
         if (frame === 0 && !aborted) {
           command.abort(new Error("Geometry pressure injected pre-submit abort"));
@@ -905,7 +907,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
           assert.equal(
             streaming.evidence().shadowReadback.inUse,
             0,
-            "Abort must cancel independent shadow demand",
+            "Abort must cancel independent shadow demand"
           );
           aborted = true;
           frame--;
@@ -928,7 +930,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
         assert.ok(
           (cleanShadow ? shadowWords[1] === 0 : shadowCounts[activeInstance] >= 1) &&
             shadowCounts[1 - activeInstance] === 0,
-          "Shadow missing pages cannot erase coarse coverage",
+          "Shadow missing pages cannot erase coarse coverage"
         );
         assert.equal(demandWords[2], 0, "Shadow demand cannot overflow this fixture");
         assert.ok(demandWords[1] > 0, "Clean shadow pages must still touch/request geometry");
@@ -947,7 +949,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
         for (let index = 0; index < words[1]; index++) counts[words[8 + index * 6]]++;
         assert.ok(
           counts[activeInstance] >= 1 && counts[1 - activeInstance] === 0,
-          "coarse coverage lost an accepted instance",
+          "coarse coverage lost an accepted instance"
         );
         if (frame === 0) {
           const sameFrame = await streaming.consumeCompleted(frame, performance.now());
@@ -965,13 +967,13 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
           uploads: evidence.scheduler.uploadedBytes,
           verifiedBytes: evidence.scheduler.verifiedBytes,
           pending: evidence.scheduler.pending,
-          residents: evidence.products.map((product) => product.residentPages),
+          residents: evidence.products.map((product) => product.residentPages)
         });
         if (frame % 24 >= 20) {
           assert.equal(
             evidence.products[activeInstance].residentPages,
             6,
-            "Static active chain must fully converge",
+            "Static active chain must fully converge"
           );
           assert.equal(evidence.scheduler.blockedUploads, 0);
         }
@@ -983,16 +985,16 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
     const evidence = streaming.evidence();
     assert.ok(
       evidence.products.every((product) => product.evictedPages > 0),
-      "one Product starved pressure eviction",
+      "one Product starved pressure eviction"
     );
     assert.ok(
       evidence.products.every(
-        (product) => product.residentPages > product.pinnedPages || product.evictedPages > 0,
-      ),
+        (product) => product.residentPages > product.pinnedPages || product.evictedPages > 0
+      )
     );
     assert.ok(
       fixtures.reduce((sum, fixture) => sum + fixture.reads, 0) > 12,
-      "pressure uploads failed to progress beyond capacity",
+      "pressure uploads failed to progress beyond capacity"
     );
     assert.equal(evidence.scheduler.failed, 0);
     assert.equal(evidence.lastError, null);
@@ -1004,41 +1006,41 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
       retirement = {
         destroyAfterGpuDone(resource) {
           retirements.push(resource);
-        },
+        }
       };
     const beforeReplacement = frameInstances.allocatedBytes;
     const replaced = shadowOwner.prepare(
       shadowJob,
       { key: { traversalCapacity: 12, meshletWorkCandidateCapacity: 12 } },
       camera,
-      retirement,
+      retirement
     );
     assert.notEqual(replaced, shadowPrepared);
     assert.equal(retirements.length, 1);
     assert.equal(
       frameInstances.allocatedBytes,
       beforeReplacement * 2,
-      "Old view resources remain live until retirement",
+      "Old view resources remain live until retirement"
     );
     retirements[0].destroy();
     retirements[0].destroy();
     assert.equal(
       frameInstances.allocatedBytes,
       beforeReplacement,
-      "Repeated retirement cannot destroy the current view",
+      "Repeated retirement cannot destroy the current view"
     );
     shadowOwner.release(shadowJob.runtime, retirement);
     assert.equal(
       frameInstances.allocatedBytes,
       beforeReplacement,
-      "Release must respect the last-reader completion",
+      "Release must respect the last-reader completion"
     );
     shadowOwner.destroy();
     for (const resource of retirements) resource.destroy();
     assert.equal(
       frameInstances.allocatedBytes,
       0,
-      "Teardown and pending callbacks cannot double release or leak",
+      "Teardown and pending callbacks cannot double release or leak"
     );
     return {
       queryPageSnapshot,
@@ -1052,7 +1054,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
       residentUsageRecords,
       physicalCapacityBytes: 2 * MiB,
       logicalFinePageBytes: 10 * 262144,
-      limitations: ["Small correctness/pressure fixture; not G2.4 scene-scale performance"],
+      limitations: ["Small correctness/pressure fixture; not G2.4 scene-scale performance"]
     };
   } finally {
     await device.queue.onSubmittedWorkDone();

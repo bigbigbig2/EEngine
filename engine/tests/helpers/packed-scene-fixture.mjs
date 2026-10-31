@@ -1,35 +1,7 @@
-import type { GeometryAssetPackage } from "../assets/GeometryAssetPackage.js";
-import type { Material } from "../material/Material.js";
-import type { StandardMaterial } from "../material/StandardMaterial.js";
-import type { Mesh } from "../scene/Mesh.js";
-import type { Scene } from "../scene/Scene.js";
-import type { Geometry } from "../geometry/Geometry.js";
-import type { PackedSceneSource } from "./GpuRenderWorld.js";
-import { instanceShadowFlagsFromExtras } from "../core/InstanceShadowSemantics.js";
-
-/** Explicit CPU geometry-to-package binding used by the ordinary Scene adapter. */
-export interface SceneGeometryAssetBinding {
-  readonly geometry: Geometry;
-  readonly asset: GeometryAssetPackage;
-}
-
-export interface AdaptedSceneSource {
-  readonly source: PackedSceneSource;
-  /** Stable initial instance order used to translate SceneChangeSet nodes to indices. */
-  readonly meshes: readonly Mesh[];
-}
-
-/**
- * Legacy ordinary-Scene adapter for the pre-Product package path. New public
- * loading and Product Scene publication must use SceneGeometryCanonicalizerV1
- * plus Renderer.uploadCookedSceneProduct. RendererCore still uses this bridge
- * for ordinary-scene recovery; retiring it requires a separate ownership cutover.
- */
-export function createPackedSceneSourceFromScene(
-  scene: Scene,
-  geometryAssets: readonly SceneGeometryAssetBinding[]
-): AdaptedSceneSource {
-  if (scene.hasModelInstances)
+import { instanceShadowFlagsFromExtras } from "../../.test-dist/core/InstanceShadowSemantics.js";
+/** Independent packed-package fixture for low-level numeric oracles, never a Renderer owner. */
+export function packedSceneFixture(scene, geometryAssets) {
+  if (scene.hasModelInstances || scene.sources.length > 0)
     throw new Error(
       "ModelInstance requires the unified source publisher; ordinary Mesh adaptation would omit its content"
     );
@@ -38,8 +10,7 @@ export function createPackedSceneSourceFromScene(
   if (meshes.length === 0) {
     throw new RangeError("Cannot register an empty ordinary Scene in the GPU Render World");
   }
-
-  const packageByGeometry = new Map<Geometry, GeometryAssetPackage>();
+  const packageByGeometry = new Map();
   for (const binding of geometryAssets) {
     const previous = packageByGeometry.get(binding.geometry);
     if (previous !== undefined && previous !== binding.asset) {
@@ -47,11 +18,10 @@ export function createPackedSceneSourceFromScene(
     }
     packageByGeometry.set(binding.geometry, binding.asset);
   }
-
-  const geometries: GeometryAssetPackage[] = [];
-  const geometryIndexByGeometry = new Map<Geometry, number>();
-  const materials: StandardMaterial[] = [];
-  const materialIndexByMaterial = new Map<StandardMaterial, number>();
+  const geometries = [];
+  const geometryIndexByGeometry = new Map();
+  const materials = [];
+  const materialIndexByMaterial = new Map();
   const geometryIndices = new Uint32Array(meshes.length);
   const materialIndices = new Uint32Array(meshes.length);
   const currentTransforms = new Float32Array(meshes.length * 16);
@@ -59,10 +29,9 @@ export function createPackedSceneSourceFromScene(
   const boundsMin = new Float32Array(meshes.length * 3);
   const boundsMax = new Float32Array(meshes.length * 3);
   const debugIds = new Uint32Array(meshes.length);
-
   for (let index = 0; index < meshes.length; index++) {
-    const mesh = meshes[index]!;
-    if ((mesh as Mesh & { readonly isSkinnedMesh?: boolean }).isSkinnedMesh === true) {
+    const mesh = meshes[index];
+    if (mesh.isSkinnedMesh === true) {
       throw new Error(
         "Ordinary Scene SkinnedMesh is unsupported by the current GPU Render World product scope"
       );
@@ -94,7 +63,6 @@ export function createPackedSceneSourceFromScene(
     boundsMax.set(asset.directory.boundsBox.subarray(3, 6), index * 3);
     debugIds[index] = mesh.id >>> 0;
   }
-
   return Object.freeze({
     meshes: Object.freeze(meshes),
     source: Object.freeze({
@@ -113,10 +81,9 @@ export function createPackedSceneSourceFromScene(
     })
   });
 }
-
-function requireStandardMaterial(material: Material, mesh: Mesh): StandardMaterial {
-  if ((material as StandardMaterial).isStandardMaterial !== true) {
+function requireStandardMaterial(material, mesh) {
+  if (material.isStandardMaterial !== true) {
     throw new Error(`Ordinary Scene mesh ${mesh.id} uses an unsupported non-standard material`);
   }
-  return material as StandardMaterial;
+  return material;
 }

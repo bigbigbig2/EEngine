@@ -1,5 +1,6 @@
+import { InstanceSlotTable } from "./InstanceSlotTable.js";
 import { DEFAULT_INSTANCE_SHADOW_FLAGS } from "../core/InstanceShadowSemantics.js";
-import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import type { CommandSubmissionObserver, GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { AssetHandle, GpuAssetStore } from "./GpuAssetStore.js";
 import { mat4 } from "gl-matrix";
 import {
@@ -15,17 +16,14 @@ import {
   GPU_INSTANCE_VISIBILITY_FLAGS_MASK,
   GPU_INSTANCE_RECORD_OFFSETS,
   GPU_INSTANCE_RECORD_STRIDE,
-  GPU_INSTANCE_STATIC_RECORD_STRIDE,
+  GPU_INSTANCE_STATIC_RECORD_STRIDE
 } from "./GpuInstanceAbi.js";
 import { recordGpuQueueUpload } from "./GpuQueueEvidence.js";
-import type {
-  ResourceAccounting,
-  ResourceHandle as AccountingResourceHandle,
-} from "./ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle as AccountingResourceHandle } from "./ResourceAccounting.js";
 
 declare const INSTANCE_SET_HANDLE_BRAND: unique symbol;
 
-/** Opaque handle for one contiguous bulk allocation in the GPU Instance table. */
+/** Opaque world domain over independently fenced physical instance slots. */
 export interface InstanceSetHandle {
   readonly [INSTANCE_SET_HANDLE_BRAND]: true;
 }
@@ -36,6 +34,9 @@ export interface InstanceSetHandle {
  */
 export interface InstanceSource {
   readonly count: number;
+  /** Logical publication frame for new motion lifetimes; explicit numeric
+   * fixtures without a frame supply their own previous-transform sample. */
+  readonly motionFrameId?: number;
   readonly geometryHandles: readonly AssetHandle[];
   /** Direct Product asset references for virtual geometry instances. */
   readonly virtualGeometry?: Readonly<{
@@ -100,29 +101,25 @@ export interface InstancePatchBatch {
   readonly visibility?: InstanceVisibilityPatch;
 }
 
-type SceneCommandSignal = {
-  addOne(listener: (...args: any[]) => void): void;
-};
-
 /** Structural subset implemented by GPUCommandContext and browser evidence commands. */
 export interface GpuSceneCommand {
   readonly device: GPUDevice;
-  readonly onFinished: SceneCommandSignal;
-  readonly onAborted: SceneCommandSignal;
   readonly closed?: boolean;
+  readonly gpuDone: Promise<void>;
+  observeSubmission(observer: CommandSubmissionObserver): void;
   copyBufferToBuffer(
     source: GPUBuffer,
     sourceOffset: number,
     destination: GPUBuffer,
     destinationOffset: number,
-    size?: number,
+    size?: number
   ): void;
   writeBuffer(
     buffer: GPUBuffer,
     bufferOffset: number,
     data: ArrayBuffer,
     dataOffset: number,
-    size: number,
+    size: number
   ): void;
 }
 
@@ -173,6 +170,8 @@ export interface GpuSceneEvidence {
   readonly peakAllocatedBytes: number;
   readonly identityAllocatedBytes: number;
   readonly identityResidentBytes: number;
+  readonly activeSlotBytes: number;
+  readonly cpuAllocatorBytes: number;
   readonly reclaimableBytes: number;
   readonly cpuShadowBytes: number;
   readonly cpuStaticShadowBytes: number;
@@ -202,7 +201,15 @@ export interface GpuSceneEvidence {
   readonly abortedMutationCount: number;
   readonly releaseCount: number;
   readonly privateSubmitCount: 0;
-  readonly pendingMutation: "instantiate" | "append" | "patch" | "release" | "replace" | null;
+  readonly pendingMutation:
+    | "instantiate"
+    | "append"
+    | "patch"
+    | "remove"
+    | "release"
+    | "replace"
+    | "reconcile"
+    | null;
   readonly lastPatch: InstancePatchResult | null;
 }
 
@@ -212,6 +219,8 @@ type EntryState =
   | "pending-append"
   | "pending-patch"
   | "pending-release"
+  | "pending-remove"
+  | "pending-reconcile"
   | "released"
   | "aborted";
 
@@ -219,10 +228,13 @@ interface InstanceSetEntry {
   readonly handle: InstanceSetHandle;
   readonly slot: number;
   readonly generation: number;
-  readonly start: number;
+  readonly physicalSlots: Uint32Array;
+  readonly physicalGenerations: Uint32Array;
+  readonly activeSlots: GPUBuffer;
   readonly count: number;
   readonly bytes: Uint8Array<ArrayBuffer>;
   readonly lastTransformFrame: Uint32Array;
+  readonly nextLocalId: number;
   state: EntryState;
 }
 
@@ -259,10 +271,9 @@ const NEVER_PATCHED_FRAME = U32_MAX;
 export const INSTANCE_SOURCE_FLAGS = GPU_INSTANCE_FLAGS;
 
 /**
- * Unique owner of the compact GPU Instance table.
- *
- * The first implementation is append/bulk-first. It deliberately uses the
- * caller's command for grow and patch copies and never creates a private submit.
+ * Unique owner of physical instance records and per-world active-slot domains.
+ * Slots stay stable across non-tail removal; only active ordinals swap. All
+ * writes/growth use the caller's command and all reuse follows its real fence.
  */
 export class GpuScene {
   private readonly motionScratch = createGpuInstanceMotionScratch();
@@ -270,12 +281,19 @@ export class GpuScene {
   private identityBuffer: GPUBuffer;
   private readonly slots: SlotState[] = [{ generation: 0 }];
   private readonly freeSlots: number[] = [];
-  private cursorCount = 1;
+  private readonly physical: InstanceSlotTable;
+  private candidateDomain: {
+    handle: InstanceSetHandle;
+    activeSlots: GPUBuffer;
+    physicalSlots: Uint32Array;
+  } | null = null;
   private activeInstanceCount = 0;
   private instanceSetCount = 0;
   private resourceEpoch = 1;
   private contentRevision = 1;
   private destroyed = false;
+  private poisoned = false;
+  private readonly ownedBuffers = new Set<GPUBuffer>();
   private pendingMutation: GpuSceneEvidence["pendingMutation"] = null;
   private pendingMutationCommand: GPUCommandContext | GpuSceneCommand | null = null;
   private pendingReleaseEntry: InstanceSetEntry | null = null;
@@ -283,7 +301,6 @@ export class GpuScene {
   private pendingReplacement: BufferReplacement | null = null;
   private publishedCursorCount = 0;
   private logicalBytes = 0;
-  private reclaimableBytes = 0;
   private cpuShadowBytes = 0;
   private retiringBytes = 0;
   private peakAllocatedBytes = 0;
@@ -319,8 +336,9 @@ export class GpuScene {
   constructor(
     private readonly device: GPUDevice,
     private readonly assets: GpuAssetStore,
-    private readonly resourceAccounting?: ResourceAccounting,
+    private readonly resourceAccounting?: ResourceAccounting
   ) {
+    this.physical = new InstanceSlotTable(Math.floor(this.storageLimit() / GPU_INSTANCE_RECORD_STRIDE));
     this.buffer = this.createZeroBuffer("GpuScene/instances/fallback", GPU_INSTANCE_RECORD_STRIDE);
     try {
       this.identityBuffer = this.createZeroBuffer("GpuScene/identity/fallback", GPU_INSTANCE_IDENTITY_STRIDE);
@@ -333,132 +351,115 @@ export class GpuScene {
 
   instantiate(source: InstanceSource, command: GPUCommandContext | GpuSceneCommand): InstanceSetHandle {
     this.assertMutation(command, "instantiate");
-    const replacingRelease =
-      this.pendingMutation === "replace" && this.pendingMutationCommand === command
-        ? this.pendingReleaseEntry
-        : null;
-    const cursorBefore = this.cursorCount;
     let replacement: BufferReplacement | null = null;
-    let entry: InstanceSetEntry | undefined;
-    let reusedSlot = false;
-    let reuseReleasedRange = false;
-    let releaseEntryForReuse: InstanceSetEntry | null = null;
+    let reservation: ReturnType<InstanceSlotTable["reserve"]> | undefined;
+    let activeSlots: GPUBuffer | undefined;
     let slot = -1;
+    let reusedSlot = false;
     try {
       validateInstanceSource(source);
-      releaseEntryForReuse =
-        replacingRelease !== null && source.count <= replacingRelease.count ? replacingRelease : null;
-      reuseReleasedRange = releaseEntryForReuse !== null;
-      const requiredCount = reuseReleasedRange
-        ? cursorBefore
-        : checkedAdd(cursorBefore, source.count, "Instance high-water count");
-      this.assertCapacity(requiredCount);
       const records = this.packSource(source);
+      reservation = this.physical.reserve(source.count);
+      const requiredCount = this.physical.evidence().highWater;
+      this.assertCapacity(requiredCount);
       if (requiredCount * GPU_INSTANCE_RECORD_STRIDE > this.buffer.size) {
         replacement = this.grow(requiredCount, command);
       }
-
-      slot = reuseReleasedRange
-        ? releaseEntryForReuse!.slot
-        : this.freeSlots.length > 0
-          ? this.freeSlots[this.freeSlots.length - 1]!
-          : this.slots.length;
-      reusedSlot = reuseReleasedRange || slot < this.slots.length;
+      reusedSlot = this.freeSlots.length > 0;
+      slot = this.freeSlots.pop() ?? this.slots.length;
       const generation = reusedSlot ? nextGeneration(this.slots[slot]!.generation) : 1;
-      stampInstanceSetGeneration(records, generation);
-      if (reusedSlot) {
-        if (!reuseReleasedRange) this.freeSlots.pop();
-      } else {
+      if (!reusedSlot) {
         this.slots.push({ generation });
       }
-
+      this.slots[slot]!.generation = generation;
+      this.stampPhysicalGenerations(records, reservation.generations);
+      activeSlots = this.createActiveSlots(reservation.slots, command);
       const handle = Object.freeze({}) as InstanceSetHandle;
-      entry = {
+      const entry: InstanceSetEntry = {
         handle,
         slot,
         generation,
-        start: reuseReleasedRange ? releaseEntryForReuse!.start : cursorBefore,
+        physicalSlots: reservation.slots,
+        physicalGenerations: reservation.generations,
+        activeSlots,
         count: source.count,
         bytes: records,
-        lastTransformFrame: new Uint32Array(source.count).fill(NEVER_PATCHED_FRAME),
-        state: "pending",
+        nextLocalId: source.count,
+        lastTransformFrame: new Uint32Array(source.count).fill(source.motionFrameId ?? NEVER_PATCHED_FRAME),
+        state: "pending"
       };
       this.slots[slot]!.entry = entry;
       HANDLE_STATE.set(handle as object, { scene: this, slot, generation });
-      this.cursorCount = requiredCount;
-      const byteOffset =
-        (reuseReleasedRange ? releaseEntryForReuse!.start : cursorBefore) * GPU_INSTANCE_RECORD_STRIDE;
-      command.writeBuffer(
+      const recordCalls = this.writeScatteredRecords(
+        command,
         replacement?.next ?? this.buffer,
-        byteOffset,
-        records.buffer,
-        records.byteOffset,
-        records.byteLength,
+        records,
+        reservation.slots,
+        GPU_INSTANCE_RECORD_STRIDE
       );
-      this.writeIdentities(
+      const identityCalls = this.writeIdentities(
         command,
         replacement?.nextIdentity ?? this.identityBuffer,
-        reuseReleasedRange ? releaseEntryForReuse!.start : cursorBefore,
-        source.count,
+        reservation.slots,
+        reservation.generations,
         slot,
         generation,
-        0,
+        0
       );
-      recordGpuQueueUpload(this.device.queue, "GpuScene/bulk-instances", records.byteLength);
-      const identityBytes = source.count * GPU_INSTANCE_IDENTITY_STRIDE;
-      const upload = {
-        calls: 2,
-        sourceBytes: records.byteLength + identityBytes,
-        uploadedBytes: records.byteLength + identityBytes,
-      };
-      const committed = entry;
-      command.onFinished.addOne(() => {
-        if (committed.state !== "pending") return;
-        if (reuseReleasedRange) {
-          const freeIndex = this.freeSlots.lastIndexOf(committed.slot);
-          if (freeIndex >= 0) this.freeSlots.splice(freeIndex, 1);
+      const reserved = reservation;
+      const growth = replacement;
+      command.observeSubmission({
+        submitted: (fence) => {
+          void fence.catch(() => {
+            this.poisoned = true;
+          });
+          if (entry.state !== "pending") return;
+          reserved.commit();
+          entry.state = "resident";
+          this.instanceSetCount++;
+          this.activeInstanceCount += entry.count;
+          this.logicalBytes += records.byteLength;
+          this.cpuShadowBytes += records.byteLength + entry.count * 12;
+          this.bulkInstantiateCount++;
+          this.bulkInstanceCount += entry.count;
+          this.commitUpload({
+            calls: recordCalls + identityCalls + Number(source.count > 0),
+            sourceBytes: records.byteLength + entry.count * 20,
+            uploadedBytes: records.byteLength + entry.count * 20
+          });
+          if (growth !== null) {
+            this.commitReplacement(growth);
+            this.resourceEpoch++;
+          }
+          this.contentRevision++;
+          this.publishedCursorCount = this.physical.evidence().highWater;
+          this.pendingMutation = null;
+          this.pendingReleaseEntry = null;
+        },
+        aborted: () => {
+          if (entry.state !== "pending") return;
+          entry.state = "aborted";
+          reserved.abort();
+          this.destroyBuffer(entry.activeSlots);
+          this.slots[slot]!.entry = undefined;
+          if (generation < U32_MAX) this.freeSlots.push(slot);
+          if (growth !== null) this.rollbackReplacement(growth);
+          this.abortedMutationCount++;
+          this.pendingMutation = null;
+          this.pendingReleaseEntry = null;
+        },
+        failed: () => {
+          this.poisoned = true;
         }
-        committed.state = "resident";
-        this.instanceSetCount++;
-        this.activeInstanceCount += committed.count;
-        this.logicalBytes += committed.bytes.byteLength;
-        this.cpuShadowBytes += committed.bytes.byteLength + committed.lastTransformFrame.byteLength;
-        this.bulkInstantiateCount++;
-        this.bulkInstanceCount += committed.count;
-        this.commitUpload(upload);
-        if (replacement !== null) {
-          this.commitReplacement(replacement);
-          this.resourceEpoch++;
-        }
-        this.contentRevision++;
-        this.publishedCursorCount = this.cursorCount;
-        this.pendingMutation = null;
-        this.pendingReleaseEntry = null;
-      });
-      command.onAborted.addOne(() => {
-        if (committed.state !== "pending") return;
-        committed.state = "aborted";
-        this.cursorCount = cursorBefore;
-        if (this.slots[committed.slot]!.entry === committed)
-          this.slots[committed.slot]!.entry = releaseEntryForReuse ?? undefined;
-        if (reusedSlot) {
-          if (!reuseReleasedRange) this.freeSlots.push(committed.slot);
-        } else if (committed.slot === this.slots.length - 1) {
-          this.slots.pop();
-        }
-        if (replacement !== null) this.rollbackReplacement(replacement);
-        this.abortedMutationCount++;
-        this.pendingMutation = null;
-        this.pendingReleaseEntry = null;
       });
       return handle;
     } catch (error) {
-      if (entry !== undefined) entry.state = "aborted";
-      this.cursorCount = cursorBefore;
+      reservation?.abort();
+      if (activeSlots) this.destroyBuffer(activeSlots);
       if (slot >= 1) {
+        this.slots[slot]!.entry = undefined;
         if (!reusedSlot && slot === this.slots.length - 1) this.slots.pop();
-        else if (reusedSlot && !reuseReleasedRange && !this.freeSlots.includes(slot))
-          this.freeSlots.push(slot);
+        else this.freeSlots.push(slot);
       }
       if (replacement !== null) this.rollbackReplacement(replacement);
       this.pendingMutation = null;
@@ -467,114 +468,482 @@ export class GpuScene {
     }
   }
 
-  /** Extends a resident, tail-owned set without changing its handle or old records. */
+  /** Active ordinals address physical slots; there is no tail ownership. */
   append(
     handle: InstanceSetHandle,
     source: InstanceSource,
     previousMaterialHandles: Uint32Array,
-    command: GPUCommandContext | GpuSceneCommand,
+    command: GPUCommandContext | GpuSceneCommand
   ): void {
     this.assertMutation(command, "append");
     let replacement: BufferReplacement | null = null;
-    const cursorBefore = this.cursorCount;
+    let reservation: ReturnType<InstanceSlotTable["reserve"]> | undefined;
+    let activeSlots: GPUBuffer | undefined;
     let entry: InstanceSetEntry | undefined;
+    let remapCount = 0;
     try {
       entry = this.requireEntry(handle, "resident");
-      if (entry.start + entry.count !== cursorBefore || previousMaterialHandles.length !== entry.count) {
-        throw new Error("Instance append requires the tail set and one material handle per old instance");
+      if (previousMaterialHandles.length !== entry.count) {
+        throw new Error("Instance append requires one material handle per old instance");
       }
       validateInstanceSource(source);
-      const requiredCount = checkedAdd(cursorBefore, source.count, "Instance high-water count");
-      this.assertCapacity(requiredCount);
+      const nextLocalId = checkedAdd(entry.nextLocalId, source.count, "Instance local identity capacity");
       const appended = this.packSource(source);
-      stampInstanceSetGeneration(appended, entry.generation);
+      reservation = this.physical.reserve(source.count);
+      const requiredCount = this.physical.evidence().highWater;
       if (requiredCount * GPU_INSTANCE_RECORD_STRIDE > this.buffer.size) {
         replacement = this.grow(requiredCount, command);
       }
+      this.stampPhysicalGenerations(appended, reservation.generations);
       const target = replacement?.next ?? this.buffer;
-      const bytes = new Uint8Array(entry.bytes.byteLength + appended.byteLength);
-      bytes.set(entry.bytes);
-      bytes.set(appended, entry.bytes.byteLength);
+      const bytes = new Uint8Array(entry.count * GPU_INSTANCE_RECORD_STRIDE + appended.byteLength);
+      bytes.set(entry.bytes.subarray(0, entry.count * GPU_INSTANCE_RECORD_STRIDE));
+      bytes.set(appended, entry.count * GPU_INSTANCE_RECORD_STRIDE);
       const view = new DataView(bytes.buffer);
-      let remapCount = 0;
       for (let index = 0; index < entry.count; index++) {
         const offset = index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.material_handle;
         const next = previousMaterialHandles[index]!;
-        if (view.getUint32(offset, true) === next) continue;
-        view.setUint32(offset, next, true);
-        command.writeBuffer(
-          target,
-          (entry.start + index) * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.material_handle,
-          bytes.buffer,
-          offset,
-          4,
-        );
-        recordGpuQueueUpload(this.device.queue, "GpuScene/append-material-remap", 4);
-        remapCount++;
+        if (view.getUint32(offset, true) !== next) {
+          view.setUint32(offset, next, true);
+          command.writeBuffer(
+            target,
+            entry.physicalSlots[index]! * GPU_INSTANCE_RECORD_STRIDE +
+              GPU_INSTANCE_RECORD_OFFSETS.material_handle,
+            bytes.buffer,
+            offset,
+            4
+          );
+          remapCount++;
+        }
       }
-      command.writeBuffer(
+      const recordCalls = this.writeScatteredRecords(
+        command,
         target,
-        cursorBefore * GPU_INSTANCE_RECORD_STRIDE,
-        appended.buffer,
-        appended.byteOffset,
-        appended.byteLength,
+        appended,
+        reservation.slots,
+        GPU_INSTANCE_RECORD_STRIDE
       );
-      this.writeIdentities(
+      const identityCalls = this.writeIdentities(
         command,
         replacement?.nextIdentity ?? this.identityBuffer,
-        cursorBefore,
-        source.count,
+        reservation.slots,
+        reservation.generations,
         entry.slot,
         entry.generation,
-        entry.count,
+        entry.nextLocalId
       );
-      recordGpuQueueUpload(this.device.queue, "GpuScene/append-instances", appended.byteLength);
-      const lastTransformFrame = new Uint32Array(entry.count + source.count);
-      lastTransformFrame.set(entry.lastTransformFrame);
-      lastTransformFrame.fill(NEVER_PATCHED_FRAME, entry.count);
+      const physicalSlots = new Uint32Array(entry.count + source.count);
+      const physicalGenerations = new Uint32Array(physicalSlots.length);
+      physicalSlots.set(entry.physicalSlots.subarray(0, entry.count));
+      physicalSlots.set(reservation.slots, entry.count);
+      physicalGenerations.set(entry.physicalGenerations.subarray(0, entry.count));
+      physicalGenerations.set(reservation.generations, entry.count);
+      activeSlots = this.createActiveSlots(physicalSlots, command);
+      this.candidateDomain = { handle, activeSlots, physicalSlots };
+      const lastTransformFrame = new Uint32Array(physicalSlots.length).fill(NEVER_PATCHED_FRAME);
+      lastTransformFrame.set(entry.lastTransformFrame.subarray(0, entry.count));
       const nextEntry: InstanceSetEntry = {
         ...entry,
-        count: entry.count + source.count,
+        count: physicalSlots.length,
         bytes,
+        physicalSlots,
+        physicalGenerations,
+        activeSlots,
         lastTransformFrame,
-        state: "resident",
+        nextLocalId,
+        state: "resident"
       };
       const previous = entry;
+      const reserved = reservation;
       const growth = replacement;
-      entry.state = "pending-append";
-      this.cursorCount = requiredCount;
-      command.onFinished.addOne(() => {
-        if (previous.state !== "pending-append") return;
-        previous.state = "released";
-        this.slots[previous.slot]!.entry = nextEntry;
-        this.activeInstanceCount += source.count;
-        this.logicalBytes += appended.byteLength;
-        this.cpuShadowBytes += appended.byteLength + source.count * Uint32Array.BYTES_PER_ELEMENT;
-        this.commitUpload({
-          calls: remapCount + 2,
-          sourceBytes: remapCount * 4 + appended.byteLength + source.count * GPU_INSTANCE_IDENTITY_STRIDE,
-          uploadedBytes: remapCount * 4 + appended.byteLength + source.count * GPU_INSTANCE_IDENTITY_STRIDE,
-        });
-        if (growth !== null) {
-          this.commitReplacement(growth);
-          this.resourceEpoch++;
+      previous.state = "pending-append";
+      command.observeSubmission({
+        submitted: (fence) => {
+          void fence.catch(() => {
+            this.poisoned = true;
+          });
+          if (previous.state !== "pending-append") return;
+          reserved.commit();
+          previous.state = "released";
+          this.slots[previous.slot]!.entry = nextEntry;
+          this.candidateDomain = null;
+          this.activeInstanceCount += source.count;
+          this.logicalBytes += appended.byteLength;
+          const uploadBytes =
+            appended.byteLength +
+            source.count * GPU_INSTANCE_IDENTITY_STRIDE +
+            physicalSlots.byteLength +
+            remapCount * 4;
+          this.commitUpload({
+            calls: recordCalls + identityCalls + 1 + remapCount,
+            sourceBytes: uploadBytes,
+            uploadedBytes: uploadBytes
+          });
+          this.cpuShadowBytes +=
+            bytes.byteLength +
+            physicalSlots.length * 12 -
+            previous.bytes.byteLength -
+            previous.physicalSlots.length * 12;
+          this.retireBuffer(previous.activeSlots, command.gpuDone);
+          if (growth !== null) {
+            this.commitReplacement(growth);
+            this.resourceEpoch++;
+          }
+          this.contentRevision++;
+          this.publishedCursorCount = this.physical.evidence().highWater;
+          this.pendingMutation = null;
+        },
+        aborted: () => {
+          if (previous.state !== "pending-append") return;
+          previous.state = "resident";
+          reserved.abort();
+          this.candidateDomain = null;
+          this.destroyBuffer(nextEntry.activeSlots);
+          if (growth !== null) this.rollbackReplacement(growth);
+          this.abortedMutationCount++;
+          this.pendingMutation = null;
+        },
+        failed: () => {
+          this.poisoned = true;
         }
-        this.contentRevision++;
-        this.publishedCursorCount = this.cursorCount;
-        this.pendingMutation = null;
-      });
-      command.onAborted.addOne(() => {
-        if (previous.state !== "pending-append") return;
-        previous.state = "resident";
-        this.cursorCount = cursorBefore;
-        if (growth !== null) this.rollbackReplacement(growth);
-        this.abortedMutationCount++;
-        this.pendingMutation = null;
       });
     } catch (error) {
+      reservation?.abort();
+      this.candidateDomain = null;
+      if (activeSlots) this.destroyBuffer(activeSlots);
       if (entry?.state === "pending-append") entry.state = "resident";
-      this.cursorCount = cursorBefore;
       if (replacement !== null) this.rollbackReplacement(replacement);
+      this.pendingMutation = null;
+      throw error;
+    }
+  }
+
+  /** Structural publication. retainedIndices maps each new ordinal to an old
+   * ordinal, or -1 for a new lifetime. Surviving physical identities never move.
+   * Field-only frames use patch(), not this cold structural path. */
+  reconcile(
+    handle: InstanceSetHandle,
+    source: InstanceSource,
+    retainedIndices: Int32Array,
+    frameId: number,
+    command: GPUCommandContext | GpuSceneCommand
+  ): void {
+    this.assertMutation(command, "reconcile");
+    let reservation: ReturnType<InstanceSlotTable["reserve"]> | undefined;
+    let replacement: BufferReplacement | null = null;
+    let activeSlots: GPUBuffer | undefined;
+    let previous: InstanceSetEntry | undefined;
+    try {
+      previous = this.requireEntry(handle, "resident");
+      validateInstanceSource(source);
+      assertU32(frameId, "Reconcile frameId");
+      if (retainedIndices.length !== source.count) {
+        throw new RangeError("Reconcile requires one retained ordinal per new instance");
+      }
+      const retained = new Set<number>();
+      let addedCount = 0;
+      for (const index of retainedIndices) {
+        if (index === -1) {
+          addedCount++;
+        } else if (index < 0 || index >= previous.count || retained.has(index)) {
+          throw new RangeError("Reconcile retained ordinals must be unique and in the old domain");
+        } else {
+          retained.add(index);
+        }
+      }
+      const nextLocalId = checkedAdd(previous.nextLocalId, addedCount, "Instance local identity capacity");
+      // Capture the committed transform, never an authoring journal's earlier
+      // value: aborted candidates must not advance the motion baseline.
+      const previousTransforms = new Float32Array(source.count * 16);
+      const lastTransformFrame = new Uint32Array(source.count).fill(NEVER_PATCHED_FRAME);
+      for (let index = 0; index < source.count; index++) {
+        const old = retainedIndices[index]!;
+        if (old < 0) {
+          previousTransforms.set(source.currentTransforms.subarray(index * 16, index * 16 + 16), index * 16);
+        } else {
+          readGpuInstanceAffineMatrix(
+            previousTransforms.subarray(index * 16, index * 16 + 16),
+            previous.bytes,
+            old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine
+          );
+          lastTransformFrame[index] = previous.lastTransformFrame[old]!;
+        }
+      }
+      const bytes = this.packSource(
+        { ...source, previousTransforms },
+        { bytes: previous.bytes, indices: retainedIndices }
+      );
+      reservation = this.physical.reserve(addedCount);
+      const requiredCount = this.physical.evidence().highWater;
+      this.assertCapacity(requiredCount);
+      if (requiredCount * GPU_INSTANCE_RECORD_STRIDE > this.buffer.size) {
+        replacement = this.grow(requiredCount, command);
+      }
+      const physicalSlots = new Uint32Array(source.count);
+      const physicalGenerations = new Uint32Array(source.count);
+      const view = new DataView(bytes.buffer);
+      const oldView = new DataView(
+        previous.bytes.buffer,
+        previous.bytes.byteOffset,
+        previous.bytes.byteLength
+      );
+      let added = 0;
+      for (let index = 0; index < source.count; index++) {
+        const old = retainedIndices[index]!;
+        if (old < 0) {
+          lastTransformFrame[index] = frameId;
+          physicalSlots[index] = reservation.slots[added]!;
+          physicalGenerations[index] = reservation.generations[added++]!;
+          view.setUint32(
+            index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.motion_flags,
+            GPU_INSTANCE_FLAGS.MotionInvalid,
+            true
+          );
+        } else {
+          physicalSlots[index] = previous.physicalSlots[old]!;
+          physicalGenerations[index] = previous.physicalGenerations[old]!;
+          // Unchanged transforms retain their existing same-frame motion facts.
+          let unchanged = true;
+          for (let byte = 0; byte < 48; byte++) {
+            const offset = GPU_INSTANCE_RECORD_OFFSETS.current_affine + byte;
+            if (
+              bytes[index * GPU_INSTANCE_RECORD_STRIDE + offset] !==
+              previous.bytes[old * GPU_INSTANCE_RECORD_STRIDE + offset]
+            ) {
+              unchanged = false;
+              break;
+            }
+          }
+          if (
+            unchanged &&
+            (source.deformationRevisions?.[index] ?? 0) ===
+              oldView.getUint32(
+                old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision,
+                true
+              )
+          ) {
+            bytes.set(
+              previous.bytes.subarray(
+                old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine,
+                (old + 1) * GPU_INSTANCE_RECORD_STRIDE
+              ),
+              index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine
+            );
+          } else {
+            lastTransformFrame[index] = frameId;
+            // A second publication in the same logical frame must keep the
+            // original previous transform, including its invalid-motion bit.
+            if (previous.lastTransformFrame[old] === frameId) {
+              const flags = oldView.getUint32(
+                old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.motion_flags,
+                true
+              );
+              if ((flags & GPU_INSTANCE_FLAGS.MotionInvalid) !== 0) {
+                view.setUint32(
+                  index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.motion_flags,
+                  flags,
+                  true
+                );
+              } else {
+                readGpuInstanceAffineMatrix(
+                  this.motionScratch.current,
+                  previous.bytes,
+                  old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine
+                );
+                readGpuInstanceAffineMatrix(
+                  this.motionScratch.previousFromCurrent,
+                  previous.bytes,
+                  old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine
+                );
+                mat4.multiply(
+                  this.motionScratch.previous,
+                  this.motionScratch.previousFromCurrent,
+                  this.motionScratch.current
+                );
+                const valid = computePreviousFromCurrent(
+                  this.motionScratch.previousFromCurrent,
+                  source.currentTransforms,
+                  this.motionScratch.previous,
+                  index * 16,
+                  0,
+                  this.motionScratch
+                );
+                writeGpuInstanceAffineMatrix(
+                  bytes,
+                  index * GPU_INSTANCE_RECORD_STRIDE +
+                    GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine,
+                  this.motionScratch.previousFromCurrent,
+                  0,
+                  "previousFromCurrent"
+                );
+                view.setUint32(
+                  index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.motion_flags,
+                  valid ? 0 : GPU_INSTANCE_FLAGS.MotionInvalid,
+                  true
+                );
+              }
+            }
+          }
+        }
+      }
+      this.stampPhysicalGenerations(bytes, physicalGenerations);
+      const removedSlots: number[] = [];
+      const removedGenerations: number[] = [];
+      for (let old = 0; old < previous.count; old++) {
+        if (!retained.has(old)) {
+          removedSlots.push(previous.physicalSlots[old]!);
+          removedGenerations.push(previous.physicalGenerations[old]!);
+        }
+      }
+      let calls = 0;
+      let uploadedBytes = 0;
+      if (
+        physicalSlots.byteLength > previous.activeSlots.size ||
+        physicalSlots.byteLength < previous.activeSlots.size / 4
+      ) {
+        activeSlots = this.createActiveSlots(physicalSlots, command);
+        calls += Number(source.count > 0);
+        uploadedBytes += physicalSlots.byteLength;
+      } else {
+        activeSlots = previous.activeSlots;
+        for (let first = 0; first < physicalSlots.length; ) {
+          if (first < previous.count && physicalSlots[first] === previous.physicalSlots[first]) {
+            first++;
+            continue;
+          }
+          let end = first + 1;
+          while (
+            end < physicalSlots.length &&
+            (end >= previous.count || physicalSlots[end] !== previous.physicalSlots[end])
+          ) {
+            end++;
+          }
+          const size = (end - first) * 4;
+          command.writeBuffer(activeSlots, first * 4, physicalSlots.buffer as ArrayBuffer, first * 4, size);
+          recordGpuQueueUpload(this.device.queue, "GpuScene/active-slots", size);
+          calls++;
+          uploadedBytes += size;
+          first = end;
+        }
+      }
+      this.candidateDomain = { handle, activeSlots, physicalSlots };
+      const target = replacement?.next ?? this.buffer;
+      const changedRecords: number[] = [];
+      for (let index = 0; index < source.count; index++) {
+        const old = retainedIndices[index]!;
+        let changed = old < 0;
+        if (!changed) {
+          for (let byte = 0; byte < GPU_INSTANCE_RECORD_STRIDE; byte++) {
+            if (
+              bytes[index * GPU_INSTANCE_RECORD_STRIDE + byte] !==
+              previous.bytes[old * GPU_INSTANCE_RECORD_STRIDE + byte]
+            ) {
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (changed) changedRecords.push(index);
+      }
+      changedRecords.sort((a, b) => physicalSlots[a]! - physicalSlots[b]!);
+      const changedSlots = Uint32Array.from(changedRecords, (index) => physicalSlots[index]!);
+      const changedBytes = copyRecords(bytes, Uint32Array.from(changedRecords));
+      calls += this.writeScatteredRecords(
+        command,
+        target,
+        changedBytes,
+        changedSlots,
+        GPU_INSTANCE_RECORD_STRIDE
+      );
+      uploadedBytes += changedBytes.byteLength;
+      calls += this.writeIdentities(
+        command,
+        replacement?.nextIdentity ?? this.identityBuffer,
+        reservation.slots,
+        reservation.generations,
+        previous.slot,
+        previous.generation,
+        previous.nextLocalId
+      );
+      uploadedBytes += addedCount * GPU_INSTANCE_IDENTITY_STRIDE;
+      const removed = Uint32Array.from(removedSlots);
+      const removedLifetimes = Uint32Array.from(removedGenerations);
+      const zero = new Uint8Array(removed.length * GPU_INSTANCE_RECORD_STRIDE);
+      calls += this.writeScatteredRecords(
+        command,
+        target,
+        zero,
+        removed.slice().sort(),
+        GPU_INSTANCE_RECORD_STRIDE
+      );
+      uploadedBytes += zero.byteLength;
+      const next: InstanceSetEntry = {
+        ...previous,
+        bytes,
+        physicalSlots,
+        physicalGenerations,
+        activeSlots,
+        lastTransformFrame,
+        count: source.count,
+        nextLocalId,
+        state: "resident"
+      };
+      const old = previous;
+      const reserved = reservation;
+      const growth = replacement;
+      old.state = "pending-reconcile";
+      command.observeSubmission({
+        submitted: (fence) => {
+          void fence.catch(() => {
+            this.poisoned = true;
+          });
+          reserved.commit();
+          old.state = "released";
+          this.slots[old.slot]!.entry = next;
+          this.candidateDomain = null;
+          this.activeInstanceCount += next.count - old.count;
+          this.logicalBytes += next.bytes.byteLength - old.bytes.byteLength;
+          this.cpuShadowBytes +=
+            next.bytes.byteLength + next.count * 12 - old.bytes.byteLength - old.physicalSlots.length * 12;
+          if (next.activeSlots !== old.activeSlots) {
+            this.retireBuffer(old.activeSlots, fence);
+          }
+          if (growth) {
+            this.commitReplacement(growth);
+            this.resourceEpoch++;
+          }
+          this.contentRevision++;
+          this.publishedCursorCount = this.physical.evidence().highWater;
+          this.pendingMutation = null;
+          this.commitUpload({ calls, sourceBytes: uploadedBytes, uploadedBytes });
+          void this.physical.retire(removed, removedLifetimes, fence).then(
+            () => {
+              this.publishedCursorCount = this.physical.evidence().highWater;
+            },
+            () => undefined
+          );
+        },
+        aborted: () => {
+          old.state = "resident";
+          reserved.abort();
+          this.candidateDomain = null;
+          if (next.activeSlots !== old.activeSlots) {
+            this.destroyBuffer(next.activeSlots);
+          }
+          if (growth) this.rollbackReplacement(growth);
+          this.pendingMutation = null;
+          this.abortedMutationCount++;
+        },
+        failed: () => {
+          this.poisoned = true;
+        }
+      });
+    } catch (error) {
+      reservation?.abort();
+      if (activeSlots && activeSlots !== previous?.activeSlots) this.destroyBuffer(activeSlots);
+      if (replacement) this.rollbackReplacement(replacement);
+      if (previous?.state === "pending-reconcile") previous.state = "resident";
+      this.candidateDomain = null;
       this.pendingMutation = null;
       throw error;
     }
@@ -583,7 +952,7 @@ export class GpuScene {
   patch(
     handle: InstanceSetHandle,
     batch: InstancePatchBatch,
-    command: GPUCommandContext | GpuSceneCommand,
+    command: GPUCommandContext | GpuSceneCommand
   ): InstancePatchResult {
     this.assertAlive();
     const entry = this.requireEntry(handle, "resident");
@@ -594,21 +963,21 @@ export class GpuScene {
       batch.transforms?.transforms,
       16,
       entry.count,
-      "transform",
+      "transform"
     );
     const materialOrders = normalizePatch(
       batch.materials?.indices,
       batch.materials?.materialHandles,
       1,
       entry.count,
-      "material",
+      "material"
     );
     const visibilityOrders = normalizePatch(
       batch.visibility?.indices,
       batch.visibility?.flags,
       1,
       entry.count,
-      "visibility",
+      "visibility"
     );
     if (
       batch.materials?.flags !== undefined &&
@@ -642,18 +1011,24 @@ export class GpuScene {
         dirtySpanCount: 0,
         sourceBytes: 0,
         uploadedBytes: 0,
-        density: 0,
+        density: 0
       });
     }
     this.assertMutation(command, "patch");
     entry.state = "pending-patch";
 
-    const dirtyMask = new Uint8Array(entry.count);
-    markPatchIndices(dirtyMask, batch.staticInstances?.indices, staticOrders);
-    markPatchIndices(dirtyMask, batch.transforms?.indices, transformOrders);
-    markPatchIndices(dirtyMask, batch.materials?.indices, materialOrders);
-    markPatchIndices(dirtyMask, batch.visibility?.indices, visibilityOrders);
-    const dirtyIndices = compactDirtyIndices(dirtyMask);
+    const dirty = new Set<number>();
+    for (const [indices, orders] of [
+      [batch.staticInstances?.indices, staticOrders],
+      [batch.transforms?.indices, transformOrders],
+      [batch.materials?.indices, materialOrders],
+      [batch.visibility?.indices, visibilityOrders]
+    ] as const) {
+      for (const order of orders) {
+        dirty.add(indices![order]!);
+      }
+    }
+    const dirtyIndices = Uint32Array.from(dirty).sort();
     const previousRecords = copyRecords(entry.bytes, dirtyIndices);
     const previousFrames = new Uint32Array(transformOrders.length);
     const transformIndices = batch.transforms?.indices;
@@ -676,7 +1051,7 @@ export class GpuScene {
             staticPatch!.boundsSpheres,
             order * 4,
             4,
-            "static boundsSpheres",
+            "static boundsSpheres"
           );
         }
         if (staticPatch!.boundsMin !== undefined) {
@@ -686,7 +1061,7 @@ export class GpuScene {
             staticPatch!.boundsMin,
             order * 3,
             3,
-            "static boundsMin",
+            "static boundsMin"
           );
         }
         if (staticPatch!.boundsMax !== undefined) {
@@ -696,7 +1071,7 @@ export class GpuScene {
             staticPatch!.boundsMax,
             order * 3,
             3,
-            "static boundsMax",
+            "static boundsMax"
           );
         }
         if (staticPatch!.debugIds !== undefined) {
@@ -722,18 +1097,18 @@ export class GpuScene {
           readGpuInstanceAffineMatrix(
             this.motionScratch.inverseCurrent,
             entry.bytes,
-            recordOffset + GPU_INSTANCE_RECORD_OFFSETS.current_affine,
+            recordOffset + GPU_INSTANCE_RECORD_OFFSETS.current_affine
           );
           if (sameFrame) {
             readGpuInstanceAffineMatrix(
               this.motionScratch.previous,
               entry.bytes,
-              recordOffset + GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine,
+              recordOffset + GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine
             );
             mat4.multiply(
               this.motionScratch.inverseCurrent,
               this.motionScratch.previous,
-              this.motionScratch.inverseCurrent,
+              this.motionScratch.inverseCurrent
             );
           }
           motionValid = computePreviousFromCurrent(
@@ -742,7 +1117,7 @@ export class GpuScene {
             this.motionScratch.inverseCurrent,
             order * 16,
             0,
-            this.motionScratch,
+            this.motionScratch
           );
         }
         writeGpuInstanceAffineMatrix(
@@ -750,21 +1125,21 @@ export class GpuScene {
           recordOffset + GPU_INSTANCE_RECORD_OFFSETS.current_affine,
           transformValues!,
           order * 16,
-          `transforms[${order}]`,
+          `transforms[${order}]`
         );
         writeGpuInstanceAffineMatrix(
           entry.bytes,
           recordOffset + GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine,
           this.motionScratch.previousFromCurrent,
           0,
-          `previousFromCurrent[${order}]`,
+          `previousFromCurrent[${order}]`
         );
         recordView.setUint32(
           flagsOffset,
           (motionValid
             ? previousFlags & ~GPU_INSTANCE_FLAGS.MotionInvalid
             : previousFlags | GPU_INSTANCE_FLAGS.MotionInvalid) >>> 0,
-          true,
+          true
         );
         // Rigid motion changes only the affine pair. dynamic_revision identifies
         // shared vertex deformation; replacing it with a frame number would
@@ -779,7 +1154,7 @@ export class GpuScene {
         recordView.setUint32(
           localIndex * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.material_handle,
           material,
-          true,
+          true
         );
         if (materialFlags !== undefined) {
           const flagsOffset = localIndex * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags;
@@ -797,7 +1172,7 @@ export class GpuScene {
         recordView.setUint32(
           flagsOffset,
           ((previousFlags & ~GPU_INSTANCE_VISIBILITY_FLAGS_MASK) | flags) >>> 0,
-          true,
+          true
         );
       }
 
@@ -811,17 +1186,17 @@ export class GpuScene {
           [GPU_INSTANCE_RECORD_OFFSETS.bounds_sphere, 16, staticPatch!.boundsSpheres !== undefined],
           [GPU_INSTANCE_RECORD_OFFSETS.bounds_min, 12, staticPatch!.boundsMin !== undefined],
           [GPU_INSTANCE_RECORD_OFFSETS.bounds_max, 12, staticPatch!.boundsMax !== undefined],
-          [GPU_INSTANCE_RECORD_OFFSETS.debug_id, 4, staticPatch!.debugIds !== undefined],
+          [GPU_INSTANCE_RECORD_OFFSETS.debug_id, 4, staticPatch!.debugIds !== undefined]
         ];
         for (const [fieldOffset, byteLength, enabled] of writes) {
           if (!enabled) continue;
           const localByteOffset = localIndex * GPU_INSTANCE_RECORD_STRIDE + fieldOffset;
           command.writeBuffer(
             this.buffer,
-            (entry.start + localIndex) * GPU_INSTANCE_RECORD_STRIDE + fieldOffset,
+            entry.physicalSlots[localIndex]! * GPU_INSTANCE_RECORD_STRIDE + fieldOffset,
             entry.bytes.buffer,
             entry.bytes.byteOffset + localByteOffset,
-            byteLength,
+            byteLength
           );
           recordGpuQueueUpload(this.device.queue, "GpuScene/patch-static", byteLength);
           uploadedBytes += byteLength;
@@ -835,16 +1210,16 @@ export class GpuScene {
           localIndex * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine;
         command.writeBuffer(
           this.buffer,
-          (entry.start + localIndex) * GPU_INSTANCE_RECORD_STRIDE +
+          entry.physicalSlots[localIndex]! * GPU_INSTANCE_RECORD_STRIDE +
             GPU_INSTANCE_RECORD_OFFSETS.current_affine,
           entry.bytes.buffer,
           entry.bytes.byteOffset + localByteOffset,
-          GPU_INSTANCE_DYNAMIC_RECORD_STRIDE,
+          GPU_INSTANCE_DYNAMIC_RECORD_STRIDE
         );
         recordGpuQueueUpload(
           this.device.queue,
           "GpuScene/patch-transform",
-          GPU_INSTANCE_DYNAMIC_RECORD_STRIDE,
+          GPU_INSTANCE_DYNAMIC_RECORD_STRIDE
         );
         uploadedBytes += GPU_INSTANCE_DYNAMIC_RECORD_STRIDE;
         uploadCalls++;
@@ -856,11 +1231,11 @@ export class GpuScene {
           localIndex * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.material_handle;
         command.writeBuffer(
           this.buffer,
-          (entry.start + localIndex) * GPU_INSTANCE_RECORD_STRIDE +
+          entry.physicalSlots[localIndex]! * GPU_INSTANCE_RECORD_STRIDE +
             GPU_INSTANCE_RECORD_OFFSETS.material_handle,
           entry.bytes.buffer,
           entry.bytes.byteOffset + localByteOffset,
-          byteLength,
+          byteLength
         );
         recordGpuQueueUpload(this.device.queue, "GpuScene/patch-material", byteLength);
         uploadedBytes += byteLength;
@@ -871,10 +1246,10 @@ export class GpuScene {
         const localByteOffset = localIndex * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags;
         command.writeBuffer(
           this.buffer,
-          (entry.start + localIndex) * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
+          entry.physicalSlots[localIndex]! * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
           entry.bytes.buffer,
           entry.bytes.byteOffset + localByteOffset,
-          4,
+          4
         );
         recordGpuQueueUpload(this.device.queue, "GpuScene/patch-visibility", 4);
         uploadedBytes += 4;
@@ -894,37 +1269,45 @@ export class GpuScene {
         dirtySpanCount: uploadCalls,
         sourceBytes,
         uploadedBytes,
-        density,
+        density
       });
       const upload = { calls: uploadCalls, sourceBytes, uploadedBytes };
-      command.onFinished.addOne(() => {
-        if (entry.state !== "pending-patch") return;
-        entry.state = "resident";
-        this.patchBatchCount++;
-        this.patchedTransformCount += result.transformCount;
-        this.patchedMaterialCount += result.materialCount;
-        this.patchedStaticCount += result.staticCount;
-        this.patchedVisibilityCount += result.visibilityCount;
-        this.staticPatchBytes += staticUploadedBytes;
-        this.transformPatchBytes += result.transformCount * GPU_INSTANCE_DYNAMIC_RECORD_STRIDE;
-        this.materialPatchBytes += result.materialCount * (materialFlags === undefined ? 4 : 8);
-        this.visibilityPatchBytes += result.visibilityCount * 4;
-        this.dirtySpanCount += result.dirtySpanCount;
-        this.lastPatch = result;
-        this.commitUpload(upload);
-        this.contentRevision++;
-        this.pendingMutation = null;
-      });
-      command.onAborted.addOne(() => {
-        if (entry.state !== "pending-patch") return;
-        restoreRecords(entry.bytes, dirtyIndices, previousRecords);
-        for (let cursor = 0; cursor < transformOrders.length; cursor++) {
-          const order = transformOrders[cursor]!;
-          entry.lastTransformFrame[transformIndices![order]!] = previousFrames[cursor]!;
+      command.observeSubmission({
+        submitted: (fence) => {
+          void fence.catch(() => {
+            this.poisoned = true;
+          });
+          if (entry.state !== "pending-patch") return;
+          entry.state = "resident";
+          this.patchBatchCount++;
+          this.patchedTransformCount += result.transformCount;
+          this.patchedMaterialCount += result.materialCount;
+          this.patchedStaticCount += result.staticCount;
+          this.patchedVisibilityCount += result.visibilityCount;
+          this.staticPatchBytes += staticUploadedBytes;
+          this.transformPatchBytes += result.transformCount * GPU_INSTANCE_DYNAMIC_RECORD_STRIDE;
+          this.materialPatchBytes += result.materialCount * (materialFlags === undefined ? 4 : 8);
+          this.visibilityPatchBytes += result.visibilityCount * 4;
+          this.dirtySpanCount += result.dirtySpanCount;
+          this.lastPatch = result;
+          this.commitUpload(upload);
+          this.contentRevision++;
+          this.pendingMutation = null;
+        },
+        aborted: () => {
+          if (entry.state !== "pending-patch") return;
+          restoreRecords(entry.bytes, dirtyIndices, previousRecords);
+          for (let cursor = 0; cursor < transformOrders.length; cursor++) {
+            const order = transformOrders[cursor]!;
+            entry.lastTransformFrame[transformIndices![order]!] = previousFrames[cursor]!;
+          }
+          entry.state = "resident";
+          this.abortedMutationCount++;
+          this.pendingMutation = null;
+        },
+        failed: () => {
+          this.poisoned = true;
         }
-        entry.state = "resident";
-        this.abortedMutationCount++;
-        this.pendingMutation = null;
       });
       return result;
     } catch (error) {
@@ -939,50 +1322,192 @@ export class GpuScene {
     }
   }
 
+  /** Swap only active ordinals. Live physical records and their lineage never
+   * move; removal uploads zeroed retired records and changed active-list words. */
+  remove(
+    handle: InstanceSetHandle,
+    indices: Uint32Array,
+    command: GPUCommandContext | GpuSceneCommand
+  ): void {
+    const entry = this.requireEntry(handle, "resident");
+    const selected = [...new Set(indices)].sort((a, b) => b - a);
+    for (const index of selected) {
+      if (index >= entry.count) {
+        throw new RangeError("Instance removal index is outside the active domain");
+      }
+    }
+    if (!selected.length) {
+      return;
+    }
+    this.assertMutation(command, "remove");
+    const touched = new Set<number>(selected);
+    for (let i = 0; i < selected.length; i++) {
+      touched.add(entry.count - i - 1);
+    }
+    const undoIndices = Uint32Array.from(touched);
+    const undoRecords = copyRecords(entry.bytes, undoIndices);
+    const undoSlots = Uint32Array.from(undoIndices, (i) => entry.physicalSlots[i]!);
+    const undoGenerations = Uint32Array.from(undoIndices, (i) => entry.physicalGenerations[i]!);
+    const undoFrames = Uint32Array.from(undoIndices, (i) => entry.lastTransformFrame[i]!);
+    const removedSlots = new Uint32Array(selected.length);
+    const removedGenerations = new Uint32Array(selected.length);
+    const restore = () => {
+      restoreRecords(entry.bytes, undoIndices, undoRecords);
+      for (let i = 0; i < undoIndices.length; i++) {
+        const at = undoIndices[i]!;
+        entry.physicalSlots[at] = undoSlots[i]!;
+        entry.physicalGenerations[at] = undoGenerations[i]!;
+        entry.lastTransformFrame[at] = undoFrames[i]!;
+      }
+      entry.state = "resident";
+      this.candidateDomain = null;
+      this.pendingMutation = null;
+    };
+    let count = entry.count;
+    try {
+      entry.state = "pending-remove";
+      const changedActive: number[] = [];
+      for (let i = 0; i < selected.length; i++) {
+        const at = selected[i]!;
+        removedSlots[i] = entry.physicalSlots[at]!;
+        removedGenerations[i] = entry.physicalGenerations[at]!;
+        const tail = --count;
+        if (at !== tail) {
+          entry.bytes.copyWithin(
+            at * GPU_INSTANCE_RECORD_STRIDE,
+            tail * GPU_INSTANCE_RECORD_STRIDE,
+            (tail + 1) * GPU_INSTANCE_RECORD_STRIDE
+          );
+          entry.physicalSlots[at] = entry.physicalSlots[tail]!;
+          entry.physicalGenerations[at] = entry.physicalGenerations[tail]!;
+          entry.lastTransformFrame[at] = entry.lastTransformFrame[tail]!;
+          changedActive.push(at);
+        }
+      }
+      const changedIndices = Uint32Array.from(changedActive).sort();
+      const changedValues = Uint32Array.from(changedIndices, (i) => entry.physicalSlots[i]!);
+      const activeCalls = this.writeScatteredRecords(
+        command,
+        entry.activeSlots,
+        new Uint8Array(changedValues.buffer),
+        changedIndices,
+        4
+      );
+      const zero = new Uint8Array(selected.length * GPU_INSTANCE_RECORD_STRIDE);
+      const clearCalls = this.writeScatteredRecords(
+        command,
+        this.buffer,
+        zero,
+        removedSlots.slice().sort(),
+        GPU_INSTANCE_RECORD_STRIDE
+      );
+      this.candidateDomain = {
+        handle,
+        activeSlots: entry.activeSlots,
+        physicalSlots: entry.physicalSlots.subarray(0, count)
+      };
+      command.observeSubmission({
+        submitted: (fence) => {
+          void fence.catch(() => {
+            this.poisoned = true;
+          });
+          if (entry.state !== "pending-remove") {
+            return;
+          }
+          entry.state = "released";
+          this.slots[entry.slot]!.entry = { ...entry, count, state: "resident" };
+          this.candidateDomain = null;
+          this.pendingMutation = null;
+          this.activeInstanceCount -= selected.length;
+          this.logicalBytes -= zero.byteLength;
+          const uploadBytes = zero.byteLength + changedValues.byteLength;
+          this.commitUpload({
+            calls: activeCalls + clearCalls,
+            sourceBytes: uploadBytes,
+            uploadedBytes: uploadBytes
+          });
+          this.contentRevision++;
+          void this.physical.retire(removedSlots, removedGenerations, command.gpuDone).then(
+            () => {
+              this.publishedCursorCount = this.physical.evidence().highWater;
+            },
+            () => undefined
+          );
+        },
+        aborted: () => {
+          if (entry.state === "pending-remove") {
+            restore();
+            this.abortedMutationCount++;
+          }
+        },
+        failed: () => {
+          this.poisoned = true;
+        }
+      });
+    } catch (error) {
+      restore();
+      throw error;
+    }
+  }
+
   release(handle: InstanceSetHandle, command: GPUCommandContext | GpuSceneCommand): void {
     this.assertMutation(command, "release");
     try {
       const entry = this.requireEntry(handle, "resident");
       this.pendingReleaseEntry = entry;
       entry.state = "pending-release";
-      const zero = new Uint8Array(entry.bytes.byteLength);
-      command.writeBuffer(
+      const zero = new Uint8Array(entry.count * GPU_INSTANCE_RECORD_STRIDE);
+      const physicalSlots = entry.physicalSlots.subarray(0, entry.count);
+      const physicalGenerations = entry.physicalGenerations.subarray(0, entry.count);
+      const clearCalls = this.writeScatteredRecords(
+        command,
         this.buffer,
-        entry.start * GPU_INSTANCE_RECORD_STRIDE,
-        zero.buffer,
-        0,
-        zero.byteLength,
+        zero,
+        physicalSlots,
+        GPU_INSTANCE_RECORD_STRIDE
       );
-      recordGpuQueueUpload(this.device.queue, "GpuScene/release-instances", zero.byteLength);
-      command.onFinished.addOne(() => {
-        if (entry.state !== "pending-release") return;
-        entry.state = "released";
-        const slot = this.slots[entry.slot]!;
-        const stillOwned = slot.entry === entry;
-        if (stillOwned) slot.entry = undefined;
-        slot.generation = nextGeneration(slot.generation);
-        if (stillOwned) this.freeSlots.push(entry.slot);
-        this.instanceSetCount--;
-        this.activeInstanceCount -= entry.count;
-        this.logicalBytes -= entry.bytes.byteLength;
-        this.cpuShadowBytes -= entry.bytes.byteLength + entry.lastTransformFrame.byteLength;
-        this.reclaimableBytes += entry.bytes.byteLength;
-        this.releaseCount++;
-        this.commitUpload({
-          calls: 1,
-          sourceBytes: zero.byteLength,
-          uploadedBytes: zero.byteLength,
-        });
-        this.contentRevision++;
-        this.pendingMutation = null;
-        this.pendingReleaseEntry = null;
-      });
-      command.onAborted.addOne(() => {
-        if (entry.state !== "pending-release") return;
-        entry.state = "resident";
-        this.abortedMutationCount++;
-        this.pendingMutation = null;
-        this.pendingReleaseEntry = null;
+      command.observeSubmission({
+        submitted: (fence) => {
+          void fence.catch(() => {
+            this.poisoned = true;
+          });
+          if (entry.state !== "pending-release") return;
+          entry.state = "released";
+          const slot = this.slots[entry.slot]!;
+          slot.entry = undefined;
+          slot.generation = entry.generation;
+          if (entry.generation < U32_MAX) this.freeSlots.push(entry.slot);
+          this.instanceSetCount--;
+          this.activeInstanceCount -= entry.count;
+          this.logicalBytes -= zero.byteLength;
+          this.commitUpload({
+            calls: clearCalls,
+            sourceBytes: zero.byteLength,
+            uploadedBytes: zero.byteLength
+          });
+          this.cpuShadowBytes -= entry.bytes.byteLength + entry.physicalSlots.length * 12;
+          this.releaseCount++;
+          this.contentRevision++;
+          this.pendingMutation = null;
+          this.pendingReleaseEntry = null;
+          void this.physical.retire(physicalSlots, physicalGenerations, command.gpuDone).then(
+            () => {
+              this.publishedCursorCount = this.physical.evidence().highWater;
+            },
+            () => undefined
+          );
+          this.retireBuffer(entry.activeSlots, command.gpuDone);
+        },
+        aborted: () => {
+          if (entry.state !== "pending-release") return;
+          entry.state = "resident";
+          this.abortedMutationCount++;
+          this.pendingMutation = null;
+          this.pendingReleaseEntry = null;
+        },
+        failed: () => {
+          this.poisoned = true;
+        }
       });
     } catch (error) {
       this.pendingMutation = null;
@@ -1001,7 +1526,7 @@ export class GpuScene {
       identities: this.identityBuffer,
       recordStride: GPU_INSTANCE_RECORD_STRIDE,
       highWaterCount: this.publishedCursorCount,
-      activeCount: this.activeInstanceCount,
+      activeCount: this.activeInstanceCount
     });
   }
 
@@ -1021,22 +1546,54 @@ export class GpuScene {
     const published = this.bindings();
     return Object.freeze({
       ...published,
-      instances: pending ? this.pendingReplacement?.next ?? this.buffer : this.buffer,
-      identities: pending ? this.pendingReplacement?.nextIdentity ?? this.identityBuffer : this.identityBuffer,
-      highWaterCount: pending ? this.cursorCount : this.publishedCursorCount,
-      mutationSerial: this.mutationSerial,
+      instances: pending ? (this.pendingReplacement?.next ?? this.buffer) : this.buffer,
+      identities: pending
+        ? (this.pendingReplacement?.nextIdentity ?? this.identityBuffer)
+        : this.identityBuffer,
+      highWaterCount: pending ? this.physical.evidence().highWater : this.publishedCursorCount,
+      mutationSerial: this.mutationSerial
     });
   }
 
   /** Internal consumer/debug seam; not exported through Renderer. */
-  range(handle: InstanceSetHandle): Readonly<{ start: number; count: number }> {
-    const entry = this.requireEntry(handle, "pending", "resident", "pending-patch");
-    return Object.freeze({ start: entry.start, count: entry.count });
+  domain(
+    handle: InstanceSetHandle
+  ): Readonly<{ activeSlots: GPUBuffer; physicalSlots: Uint32Array; count: number }> {
+    const entry = this.requireEntry(
+      handle,
+      "pending",
+      "resident",
+      "pending-patch",
+      "pending-append",
+      "pending-remove",
+      "pending-reconcile"
+    );
+    const domain = this.candidateDomain?.handle === handle ? this.candidateDomain : entry;
+    const count = domain === entry ? entry.count : domain.physicalSlots.length;
+    return Object.freeze({
+      activeSlots: domain.activeSlots,
+      physicalSlots: domain.physicalSlots.subarray(0, count),
+      count
+    });
+  }
+
+  hasDomain(handle: InstanceSetHandle): boolean {
+    const runtime = HANDLE_STATE.get(handle as object);
+    const entry = runtime?.scene === this ? this.slots[runtime.slot]?.entry : undefined;
+    return (
+      !this.destroyed &&
+      !this.poisoned &&
+      entry !== undefined &&
+      entry.generation === runtime!.generation &&
+      entry.state !== "released" &&
+      entry.state !== "aborted" &&
+      entry.state !== "pending-release"
+    );
   }
 
   /** Cold device-recovery checkpoint from CPU truth, never GPU readback. */
   recoveryInstances(
-    handle: InstanceSetHandle,
+    handle: InstanceSetHandle
   ): Pick<
     InstanceSource,
     "currentTransforms" | "boundsSpheres" | "boundsMin" | "boundsMax" | "flags" | "debugIds"
@@ -1054,22 +1611,22 @@ export class GpuScene {
       readGpuInstanceAffineMatrix(
         currentTransforms.subarray(index * 16, index * 16 + 16),
         entry.bytes,
-        offset + GPU_INSTANCE_RECORD_OFFSETS.current_affine,
+        offset + GPU_INSTANCE_RECORD_OFFSETS.current_affine
       );
       for (let lane = 0; lane < 4; lane++) {
         boundsSpheres[index * 4 + lane] = bytes.getFloat32(
           offset + GPU_INSTANCE_RECORD_OFFSETS.bounds_sphere + lane * 4,
-          true,
+          true
         );
       }
       for (let lane = 0; lane < 3; lane++) {
         boundsMin[index * 3 + lane] = bytes.getFloat32(
           offset + GPU_INSTANCE_RECORD_OFFSETS.bounds_min + lane * 4,
-          true,
+          true
         );
         boundsMax[index * 3 + lane] = bytes.getFloat32(
           offset + GPU_INSTANCE_RECORD_OFFSETS.bounds_max + lane * 4,
-          true,
+          true
         );
       }
       flags[index] =
@@ -1081,6 +1638,22 @@ export class GpuScene {
   }
 
   evidence(): GpuSceneEvidence {
+    const physical = this.physical.evidence();
+    const highWater = this.destroyed ? 0 : physical.highWater;
+    let allBufferBytes = 0;
+    let activeSlotBytes = 0;
+    let shadowRecordBytes = 0;
+    let shadowFrameBytes = 0;
+    for (const buffer of this.ownedBuffers) {
+      allBufferBytes += buffer.size;
+    }
+    for (const slot of this.slots) {
+      if (slot.entry?.state === "resident" || slot.entry?.state === "pending-patch") {
+        activeSlotBytes += slot.entry.activeSlots.size;
+        shadowRecordBytes += slot.entry.bytes.byteLength;
+        shadowFrameBytes += slot.entry.lastTransformFrame.byteLength;
+      }
+    }
     return Object.freeze({
       schemaVersion: 2,
       abiVersion: GPU_INSTANCE_ABI_VERSION,
@@ -1089,20 +1662,23 @@ export class GpuScene {
       dynamicRecordStride: GPU_INSTANCE_DYNAMIC_RECORD_STRIDE,
       instanceSetCount: this.instanceSetCount,
       activeInstanceCount: this.activeInstanceCount,
-      highWaterInstanceCount: this.cursorCount,
+      highWaterInstanceCount: highWater,
       logicalBytes: this.logicalBytes,
-      residentBytes: this.cursorCount * GPU_INSTANCE_RECORD_STRIDE,
-      allocatedBytes: this.buffer.size + this.identityBuffer.size,
+      residentBytes: highWater * GPU_INSTANCE_RECORD_STRIDE,
+      allocatedBytes: allBufferBytes - this.retiringBytes,
       retiringBytes: this.retiringBytes,
       peakAllocatedBytes: this.peakAllocatedBytes,
-      identityAllocatedBytes: this.identityBuffer.size,
-      identityResidentBytes: this.cursorCount * GPU_INSTANCE_IDENTITY_STRIDE,
-      reclaimableBytes: this.reclaimableBytes,
-      cpuShadowBytes: this.cpuShadowBytes,
-      cpuStaticShadowBytes: this.activeInstanceCount * GPU_INSTANCE_STATIC_RECORD_STRIDE,
+      identityAllocatedBytes: this.destroyed ? 0 : this.identityBuffer.size,
+      identityResidentBytes: highWater * GPU_INSTANCE_IDENTITY_STRIDE,
+      activeSlotBytes,
+      cpuAllocatorBytes: physical.cpuBytes,
+      reclaimableBytes: physical.free * GPU_INSTANCE_RECORD_STRIDE,
+      cpuShadowBytes: this.cpuShadowBytes + physical.cpuBytes,
+      cpuStaticShadowBytes:
+        (shadowRecordBytes / GPU_INSTANCE_RECORD_STRIDE) * GPU_INSTANCE_STATIC_RECORD_STRIDE,
       cpuDynamicShadowBytes:
-        this.activeInstanceCount * GPU_INSTANCE_DYNAMIC_RECORD_STRIDE +
-        this.activeInstanceCount * Uint32Array.BYTES_PER_ELEMENT,
+        (shadowRecordBytes / GPU_INSTANCE_RECORD_STRIDE) * GPU_INSTANCE_DYNAMIC_RECORD_STRIDE +
+        shadowFrameBytes,
       bulkInstantiateCount: this.bulkInstantiateCount,
       bulkInstanceCount: this.bulkInstanceCount,
       patchBatchCount: this.patchBatchCount,
@@ -1129,7 +1705,7 @@ export class GpuScene {
       releaseCount: this.releaseCount,
       privateSubmitCount: 0,
       pendingMutation: this.pendingMutation,
-      lastPatch: this.lastPatch,
+      lastPatch: this.lastPatch
     });
   }
 
@@ -1144,7 +1720,7 @@ export class GpuScene {
       staticPatchBytes: this.staticPatchBytes - this.profiledStaticPatchBytes,
       transformPatchBytes: this.transformPatchBytes - this.profiledTransformPatchBytes,
       materialPatchBytes: this.materialPatchBytes - this.profiledMaterialPatchBytes,
-      visibilityPatchBytes: this.visibilityPatchBytes - this.profiledVisibilityPatchBytes,
+      visibilityPatchBytes: this.visibilityPatchBytes - this.profiledVisibilityPatchBytes
     });
     this.profiledStaticPatchBytes = this.staticPatchBytes;
     this.profiledTransformPatchBytes = this.transformPatchBytes;
@@ -1159,20 +1735,35 @@ export class GpuScene {
       throw new Error("GpuScene cannot be destroyed during a pending mutation");
     }
     this.destroyed = true;
-    this.destroyBuffer(this.buffer);
-    this.destroyBuffer(this.identityBuffer);
+    this.physical.destroy();
+    for (const buffer of this.ownedBuffers) {
+      this.destroyBuffer(buffer);
+    }
     for (const slot of this.slots) {
-      if (slot.entry !== undefined) slot.entry.state = "released";
+      if (slot.entry !== undefined) {
+        slot.entry.state = "released";
+        this.destroyBuffer(slot.entry.activeSlots);
+      }
       slot.entry = undefined;
     }
     this.freeSlots.length = 0;
+    this.activeInstanceCount = 0;
+    this.instanceSetCount = 0;
+    this.cpuShadowBytes = 0;
+    this.logicalBytes = 0;
+    this.retiringBytes = 0;
   }
 
-  private packSource(source: InstanceSource): Uint8Array<ArrayBuffer> {
+  private packSource(
+    source: InstanceSource,
+    retained?: Readonly<{ bytes: Uint8Array; indices: Int32Array }>
+  ): Uint8Array<ArrayBuffer> {
     const bytes = new Uint8Array(source.count * GPU_INSTANCE_RECORD_STRIDE);
     const view = new DataView(bytes.buffer);
+    const retainedView =
+      retained && new DataView(retained.bytes.buffer, retained.bytes.byteOffset, retained.bytes.byteLength);
     const geometryIdentities = source.geometryHandles.map((handle) =>
-      this.assets.publicationIdentity(handle),
+      this.assets.publicationIdentity(handle)
     );
     for (let index = 0; index < source.count; index++) {
       const base = index * GPU_INSTANCE_RECORD_STRIDE;
@@ -1185,26 +1776,26 @@ export class GpuScene {
       view.setUint32(
         base + GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index,
         source.virtualGeometry === undefined ? geometryIdentity!.slot : geometryLocal,
-        true,
+        true
       );
       view.setUint32(
         base + GPU_INSTANCE_RECORD_OFFSETS.geometry_generation,
         source.virtualGeometry === undefined
           ? geometryIdentity!.generation
           : (source.virtualGeometry.productGenerations?.[index] ?? source.virtualGeometry.productGeneration),
-        true,
+        true
       );
       view.setUint32(
         base + GPU_INSTANCE_RECORD_OFFSETS.product_table_slot,
         source.virtualGeometry === undefined
           ? 0
           : (source.virtualGeometry.productTableSlots?.[index] ?? source.virtualGeometry.productTableSlot),
-        true,
+        true
       );
       view.setUint32(
         base + GPU_INSTANCE_RECORD_OFFSETS.material_handle,
         source.materialHandles[index]!,
-        true,
+        true
       );
       let flags = (source.flags?.[index] ?? DEFAULT_INSTANCE_SHADOW_FLAGS) | GPU_INSTANCE_FLAGS.Active;
       if (source.virtualGeometry !== undefined) flags |= GPU_INSTANCE_FLAGS.VirtualGeometry;
@@ -1215,7 +1806,7 @@ export class GpuScene {
         source.boundsSpheres,
         index * 4,
         4,
-        "boundsSpheres",
+        "boundsSpheres"
       );
       if (source.boundsMin === undefined) {
         writeDefaultBounds(view, base + GPU_INSTANCE_RECORD_OFFSETS.bounds_min, -1);
@@ -1226,7 +1817,7 @@ export class GpuScene {
           source.boundsMin,
           index * 3,
           3,
-          "boundsMin",
+          "boundsMin"
         );
       }
       if (source.boundsMax === undefined) {
@@ -1238,7 +1829,7 @@ export class GpuScene {
           source.boundsMax,
           index * 3,
           3,
-          "boundsMax",
+          "boundsMax"
         );
       }
       writeGpuInstanceAffineMatrix(
@@ -1246,15 +1837,41 @@ export class GpuScene {
         base + GPU_INSTANCE_RECORD_OFFSETS.current_affine,
         source.currentTransforms,
         index * 16,
-        "currentTransforms",
+        "currentTransforms"
       );
+      const old = retained?.indices[index] ?? -1;
+      if (old >= 0 && source.deformationMotionValid === undefined) {
+        const oldBase = old * GPU_INSTANCE_RECORD_STRIDE;
+        let unchanged =
+          (source.deformationRevisions?.[index] ?? 0) ===
+          retainedView!.getUint32(oldBase + GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision, true);
+        for (let lane = 0; unchanged && lane < 48; lane++) {
+          const offset = GPU_INSTANCE_RECORD_OFFSETS.current_affine + lane;
+          unchanged = bytes[base + offset] === retained!.bytes[oldBase + offset];
+        }
+        if (unchanged) {
+          view.setUint32(
+            base + GPU_INSTANCE_RECORD_OFFSETS.flags,
+            flags & ~GPU_INSTANCE_FLAGS.MotionInvalid,
+            true
+          );
+          bytes.set(
+            retained!.bytes.subarray(
+              oldBase + GPU_INSTANCE_RECORD_OFFSETS.current_affine,
+              oldBase + GPU_INSTANCE_RECORD_OFFSETS.instance_lifetime_generation
+            ),
+            base + GPU_INSTANCE_RECORD_OFFSETS.current_affine
+          );
+          continue;
+        }
+      }
       const motionValid = computePreviousFromCurrent(
         this.motionScratch.previousFromCurrent,
         source.currentTransforms,
         source.previousTransforms ?? source.currentTransforms,
         index * 16,
         index * 16,
-        this.motionScratch,
+        this.motionScratch
       );
       flags &= ~GPU_INSTANCE_FLAGS.MotionInvalid;
       view.setUint32(base + GPU_INSTANCE_RECORD_OFFSETS.flags, flags >>> 0, true);
@@ -1263,43 +1880,111 @@ export class GpuScene {
         base + GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine,
         this.motionScratch.previousFromCurrent,
         0,
-        "previousFromCurrent",
+        "previousFromCurrent"
       );
       view.setUint32(
         base + GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision,
         source.deformationRevisions?.[index] ?? 0,
-        true,
+        true
       );
       const deformationMotionValid =
         source.deformationMotionValid === undefined || source.deformationMotionValid[index] !== 0;
       view.setUint32(
         base + GPU_INSTANCE_RECORD_OFFSETS.motion_flags,
         motionValid && deformationMotionValid ? 0 : GPU_INSTANCE_FLAGS.MotionInvalid,
-        true,
+        true
       );
     }
     return bytes;
   }
 
+  private createActiveSlots(slots: Uint32Array, command: GPUCommandContext | GpuSceneCommand): GPUBuffer {
+    const buffer = this.createBuffer({
+      label: "GpuScene/world active slots",
+      size: Math.max(4, slots.byteLength),
+      usage: STORAGE_USAGE
+    });
+    try {
+      if (slots.byteLength)
+        command.writeBuffer(buffer, 0, slots.buffer as ArrayBuffer, slots.byteOffset, slots.byteLength);
+      recordGpuQueueUpload(this.device.queue, "GpuScene/active-slots", slots.byteLength);
+      return buffer;
+    } catch (error) {
+      this.destroyBuffer(buffer);
+      throw error;
+    }
+  }
+
+  private stampPhysicalGenerations(records: Uint8Array, generations: Uint32Array): void {
+    const view = new DataView(records.buffer, records.byteOffset, records.byteLength);
+    for (let index = 0; index < generations.length; index++) {
+      view.setUint32(
+        index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.instance_lifetime_generation,
+        generations[index]!,
+        true
+      );
+    }
+  }
+
+  private writeScatteredRecords(
+    command: GPUCommandContext | GpuSceneCommand,
+    target: GPUBuffer,
+    bytes: Uint8Array,
+    slots: Uint32Array,
+    stride: number
+  ): number {
+    let calls = 0;
+    for (let first = 0; first < slots.length; ) {
+      let end = first + 1;
+      while (end < slots.length && slots[end] === slots[end - 1]! + 1) end++;
+      command.writeBuffer(
+        target,
+        slots[first]! * stride,
+        bytes.buffer as ArrayBuffer,
+        bytes.byteOffset + first * stride,
+        (end - first) * stride
+      );
+      calls++;
+      first = end;
+    }
+    recordGpuQueueUpload(this.device.queue, "GpuScene/records", bytes.byteLength);
+    return calls;
+  }
+
   private writeIdentities(
     command: GPUCommandContext | GpuSceneCommand,
     target: GPUBuffer,
-    first: number,
-    count: number,
+    slots: Uint32Array,
+    generations: Uint32Array,
     set: number,
     generation: number,
-    local: number,
-  ): void {
-    const words = new Uint32Array(count * 4);
-    for (let index = 0; index < count; index++) {
-      const offset = index * 4;
-      words[offset] = set;
-      words[offset + 1] = generation;
-      words[offset + 2] = local + index;
-      words[offset + 3] = generation;
+    local: number
+  ): number {
+    const words = new Uint32Array(slots.length * 4);
+    for (let index = 0; index < slots.length; index++) {
+      words.set([set, generations[index]!, local + index, generation], index * 4);
     }
-    command.writeBuffer(target, first * GPU_INSTANCE_IDENTITY_STRIDE, words.buffer, 0, words.byteLength);
-    recordGpuQueueUpload(this.device.queue, "GpuScene/identity", words.byteLength);
+    return this.writeScatteredRecords(
+      command,
+      target,
+      new Uint8Array(words.buffer),
+      slots,
+      GPU_INSTANCE_IDENTITY_STRIDE
+    );
+  }
+
+  private retireBuffer(buffer: GPUBuffer, fence: Promise<void>): void {
+    this.retiringBytes += buffer.size;
+    void fence.then(
+      () => {
+        if (this.destroyed) {
+          return;
+        }
+        this.destroyBuffer(buffer);
+        this.retiringBytes -= buffer.size;
+      },
+      () => undefined
+    );
   }
 
   private grow(requiredCount: number, command: GPUCommandContext | GpuSceneCommand): BufferReplacement {
@@ -1312,14 +1997,14 @@ export class GpuScene {
     const next = this.createBuffer({
       label: `GpuScene/instances/grow-${nextSize}`,
       size: nextSize,
-      usage: STORAGE_USAGE,
+      usage: STORAGE_USAGE
     });
     const previousIdentity = this.identityBuffer;
     let nextIdentity: GPUBuffer | undefined;
     try {
       nextIdentity = this.createZeroBuffer(
         "GpuScene/identity/grow",
-        Math.ceil(nextSize / GPU_INSTANCE_RECORD_STRIDE) * GPU_INSTANCE_IDENTITY_STRIDE,
+        Math.ceil(nextSize / GPU_INSTANCE_RECORD_STRIDE) * GPU_INSTANCE_IDENTITY_STRIDE
       );
       command.copyBufferToBuffer(previous, 0, next, 0, previous.size);
       command.copyBufferToBuffer(previousIdentity, 0, nextIdentity, 0, previousIdentity.size);
@@ -1333,7 +2018,7 @@ export class GpuScene {
     this.attemptedGrowCount++;
     this.peakAllocatedBytes = Math.max(
       this.peakAllocatedBytes,
-      previous.size + next.size + previousIdentity.size + nextIdentity.size + this.retiringBytes,
+      previous.size + next.size + previousIdentity.size + nextIdentity.size + this.retiringBytes
     );
     const replacement = { previous, next, previousIdentity, nextIdentity };
     this.pendingReplacement = replacement;
@@ -1348,12 +2033,17 @@ export class GpuScene {
     this.retiredBufferCount++;
     this.retiringBytes += replacement.previous.size + replacement.previousIdentity.size;
     const destroy = (): void => {
+      if (this.destroyed) {
+        return;
+      }
       this.destroyBuffer(replacement.previous);
       this.destroyBuffer(replacement.previousIdentity);
       this.retiringBytes -= replacement.previous.size + replacement.previousIdentity.size;
       this.destroyedRetiredBufferCount++;
     };
-    void this.device.queue.onSubmittedWorkDone().then(destroy, destroy);
+    void this.device.queue.onSubmittedWorkDone().then(destroy, () => {
+      this.poisoned = true;
+    });
   }
 
   private rollbackReplacement(replacement: BufferReplacement): void {
@@ -1384,7 +2074,7 @@ export class GpuScene {
 
   private assertMutation(
     command: GPUCommandContext | GpuSceneCommand,
-    kind: NonNullable<GpuSceneEvidence["pendingMutation"]>,
+    kind: NonNullable<GpuSceneEvidence["pendingMutation"]>
   ): void {
     this.assertAlive();
     if (command.device !== this.device) {
@@ -1414,7 +2104,7 @@ export class GpuScene {
     const requiredBytes = requiredCount * GPU_INSTANCE_RECORD_STRIDE;
     if (!Number.isSafeInteger(requiredBytes) || requiredBytes > this.storageLimit()) {
       throw new RangeError(
-        `Instance table requires ${requiredBytes} bytes, adapter storage limit is ${this.storageLimit()}`,
+        `Instance table requires ${requiredBytes} bytes, adapter storage limit is ${this.storageLimit()}`
       );
     }
   }
@@ -1422,7 +2112,7 @@ export class GpuScene {
   private storageLimit(): number {
     return Math.min(
       Number(this.device.limits.maxBufferSize ?? Number.MAX_SAFE_INTEGER),
-      Number(this.device.limits.maxStorageBufferBindingSize ?? Number.MAX_SAFE_INTEGER),
+      Number(this.device.limits.maxStorageBufferBindingSize ?? Number.MAX_SAFE_INTEGER)
     );
   }
 
@@ -1432,7 +2122,7 @@ export class GpuScene {
       label,
       size,
       usage: STORAGE_USAGE,
-      mappedAtCreation: true,
+      mappedAtCreation: true
     });
     new Uint8Array(buffer.getMappedRange()).fill(0);
     buffer.unmap();
@@ -1441,6 +2131,12 @@ export class GpuScene {
 
   private createBuffer(descriptor: GPUBufferDescriptor): GPUBuffer {
     const buffer = this.device.createBuffer(descriptor);
+    this.ownedBuffers.add(buffer);
+    let allocated = 0;
+    for (const owned of this.ownedBuffers) {
+      allocated += owned.size;
+    }
+    this.peakAllocatedBytes = Math.max(this.peakAllocatedBytes, allocated);
     if (this.resourceAccounting !== undefined) {
       this.accountedBuffers.set(
         buffer,
@@ -1449,14 +2145,17 @@ export class GpuScene {
           category: "resident",
           owner: "GpuScene",
           bytes: descriptor.size,
-          label: descriptor.label,
-        }),
+          label: descriptor.label
+        })
       );
     }
     return buffer;
   }
 
   private destroyBuffer(buffer: GPUBuffer): void {
+    if (!this.ownedBuffers.delete(buffer)) {
+      return;
+    }
     const handle = this.accountedBuffers.get(buffer);
     if (handle !== undefined) {
       this.accountedBuffers.delete(buffer);
@@ -1466,14 +2165,18 @@ export class GpuScene {
   }
 
   private assertAlive(): void {
-    if (this.destroyed) throw new Error("GpuScene has been destroyed");
+    if (this.destroyed || this.poisoned) {
+      throw new Error("GpuScene requires a live, unpoisoned device epoch");
+    }
   }
 }
 
 function validateInstanceSource(source: InstanceSource): void {
   assertU32(source.count, "Instance source count");
-  if (source.count === 0) throw new RangeError("Instance source count must be positive");
-  if (source.geometryHandles.length === 0 && source.virtualGeometry === undefined) {
+  if (source.motionFrameId !== undefined) {
+    assertU32(source.motionFrameId, "Instance motion publication frame");
+  }
+  if (source.count > 0 && source.geometryHandles.length === 0 && source.virtualGeometry === undefined) {
     throw new RangeError("Instance source must reference at least one geometry handle");
   }
   if (source.geometryHandles.length !== 0 && source.virtualGeometry !== undefined) {
@@ -1536,7 +2239,7 @@ function normalizePatch(
   values: ArrayLike<unknown> | undefined,
   valueStride: number,
   instanceCount: number,
-  label: string,
+  label: string
 ): Uint32Array {
   if (indices === undefined && values === undefined) return new Uint32Array(0);
   if (indices === undefined || values === undefined) {
@@ -1596,54 +2299,23 @@ function normalizeStaticPatch(patch: InstanceStaticPatch | undefined, instanceCo
   return orders;
 }
 
-function markPatchIndices(
-  dirtyMask: Uint8Array,
-  indices: Uint32Array | undefined,
-  orders: Uint32Array,
-): void {
-  if (indices === undefined) return;
-  for (const order of orders) dirtyMask[indices[order]!] = 1;
-}
-
-function compactDirtyIndices(mask: Uint8Array): Uint32Array {
-  let count = 0;
-  for (const value of mask) count += value;
-  const result = new Uint32Array(count);
-  let cursor = 0;
-  for (let index = 0; index < mask.length; index++) {
-    if (mask[index] !== 0) result[cursor++] = index;
-  }
-  return result;
-}
-
 function copyRecords(source: Uint8Array, indices: Uint32Array): Uint8Array<ArrayBuffer> {
   const result = new Uint8Array(indices.length * GPU_INSTANCE_RECORD_STRIDE);
   for (let cursor = 0; cursor < indices.length; cursor++) {
     const begin = indices[cursor]! * GPU_INSTANCE_RECORD_STRIDE;
     result.set(
       source.subarray(begin, begin + GPU_INSTANCE_RECORD_STRIDE),
-      cursor * GPU_INSTANCE_RECORD_STRIDE,
+      cursor * GPU_INSTANCE_RECORD_STRIDE
     );
   }
   return result;
-}
-
-function stampInstanceSetGeneration(records: Uint8Array, generation: number): void {
-  const view = new DataView(records.buffer, records.byteOffset, records.byteLength);
-  for (
-    let offset = GPU_INSTANCE_RECORD_OFFSETS.instance_set_generation;
-    offset < records.byteLength;
-    offset += GPU_INSTANCE_RECORD_STRIDE
-  ) {
-    view.setUint32(offset, generation, true);
-  }
 }
 
 function restoreRecords(destination: Uint8Array, indices: Uint32Array, records: Uint8Array): void {
   for (let cursor = 0; cursor < indices.length; cursor++) {
     destination.set(
       records.subarray(cursor * GPU_INSTANCE_RECORD_STRIDE, (cursor + 1) * GPU_INSTANCE_RECORD_STRIDE),
-      indices[cursor]! * GPU_INSTANCE_RECORD_STRIDE,
+      indices[cursor]! * GPU_INSTANCE_RECORD_STRIDE
     );
   }
 }
@@ -1654,7 +2326,7 @@ function copyFiniteF32(
   source: Float32Array,
   sourceOffset: number,
   count: number,
-  label: string,
+  label: string
 ): void {
   for (let index = 0; index < count; index++) {
     const value = source[sourceOffset + index]!;
@@ -1688,5 +2360,8 @@ function align4(value: number): number {
 }
 
 function nextGeneration(value: number): number {
-  return value >= U32_MAX ? 1 : value + 1;
+  if (value >= U32_MAX) {
+    throw new RangeError("Instance set identity generation exhausted");
+  }
+  return value + 1;
 }

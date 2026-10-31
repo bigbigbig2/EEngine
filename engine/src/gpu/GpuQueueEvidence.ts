@@ -3,6 +3,8 @@ export type GpuSubmitOwnerKind = "render-frame" | "one-shot" | "tool" | "debug-r
 
 const GPU_SUBMIT_OWNER_BY_LABEL = new Map<string, GpuSubmitOwnerKind>([
   ["Renderer/visibility-frame", "render-frame"],
+  ["Renderer/world publication", "tool"],
+  ["Renderer/content capacity", "tool"],
   ["GraphicsContext/one-shot-maintenance", "one-shot"],
   ["GPUCameraState/copy", "tool"],
   ["GPUDatabase/read", "debug-readback"],
@@ -76,7 +78,7 @@ export function gpuBufferWriteByteLength(
   size?: number
 ): number {
   const elementBytes = ArrayBuffer.isView(source)
-    ? (source as unknown as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1
+    ? ((source as unknown as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1)
     : 1;
   return size === undefined ? source.byteLength - dataOffset * elementBytes : size * elementBytes;
 }
@@ -106,19 +108,19 @@ export function gpuTextureWriteBytes(
       destination.aspect === "depth-only"
         ? { width: 1, height: 1, bytes: 4 }
         : destination.aspect === "stencil-only"
-        ? { width: 1, height: 1, bytes: 1 }
-        : undefined;
+          ? { width: 1, height: 1, bytes: 1 }
+          : undefined;
   }
   if (!block) return null;
   const extent = Array.isArray(size)
     ? (size as number[])
     : Symbol.iterator in size
-    ? [...(size as Iterable<number>)]
-    : null;
+      ? [...(size as Iterable<number>)]
+      : null;
   const shape = size as GPUExtent3DDict;
   const width = extent ? extent[0]! : shape.width;
-  const height = extent ? extent[1] ?? 1 : shape.height ?? 1;
-  const depth = extent ? extent[2] ?? 1 : shape.depthOrArrayLayers ?? 1;
+  const height = extent ? (extent[1] ?? 1) : (shape.height ?? 1);
+  const depth = extent ? (extent[2] ?? 1) : (shape.depthOrArrayLayers ?? 1);
   const rowBytes = Math.ceil(width / block.width) * block.bytes;
   const rows = Math.ceil(height / block.height);
   if (width === 0 || height === 0 || depth === 0) return { logicalBytes: 0, sourceFootprintBytes: 0 };

@@ -115,7 +115,7 @@ export class GeometryPageStreamingRuntimeV1 {
   #shadowWorkReadback: GpuGeometryDemandReadbackRingV1 | null = null;
   #workStatus: GeometryPageStreamingRuntimeEvidenceV1["workStatus"];
   readonly #scheduler: GeometryPageSchedulerV1;
-  readonly #residency: VirtualGeometryResidency;
+  #residency: VirtualGeometryResidency;
   readonly #residencies = new Map<number, VirtualGeometryResidency>();
   readonly #publicationSubscriptions = new Map<number, () => void>();
   #pollTail: Promise<unknown> = Promise.resolve();
@@ -308,6 +308,20 @@ export class GeometryPageStreamingRuntimeV1 {
         }
       })
     );
+  }
+
+  /** Shared content owner withdraws IO before retiring its last device lease. */
+  withdrawProduct(residency: VirtualGeometryResidency): void {
+    const generation = residency.productGeneration;
+    if (this.#residencies.get(generation) !== residency) return;
+    residency.releaseStagedPages(this.#scheduler.stagedPageIds(generation));
+    this.#scheduler.unregisterProduct(generation);
+    this.#publicationSubscriptions.get(generation)?.();
+    this.#publicationSubscriptions.delete(generation);
+    this.#residencies.delete(generation);
+    if (this.#residency === residency) {
+      this.#residency = this.#residencies.values().next().value ?? residency;
+    }
   }
 
   /** Cold publication preparation, including teleport prefetch. This requests

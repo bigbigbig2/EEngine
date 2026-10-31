@@ -1,8 +1,10 @@
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
-import { load_gltf } from "../../.test-dist/loaders/load_gltf.js";
+import { loadModel } from "../../.test-dist/loaders/loadModel.js";
+import { webCookCatalogSceneFraming } from "../../.test-dist/assets/web-cook/WebCookSceneBounds.js";
 import { createDefaultWebCookWorker } from "../../.test-dist/assets/web-cook/WebCookWorkerFactory.js";
+import { evaluationImageKernels } from "./texture-fixture.mjs";
 
 const check = (value, message) => {
   if (!value) throw new Error(message);
@@ -13,7 +15,7 @@ const distribution = (values) => {
     p50: sorted[Math.ceil(sorted.length * 0.5) - 1],
     p95: sorted[Math.ceil(sorted.length * 0.95) - 1],
     max: sorted.at(-1),
-    n: sorted.length,
+    n: sorted.length
   };
 };
 
@@ -25,13 +27,20 @@ export async function runTextureRendererGpuOracle() {
     .join("");
   check(
     hash === "cac0fc8c16d107e7ac4e69efde89c2cb6ef4bc66c34456a4dd0923218e5aafb1",
-    "Dungeon identity changed",
+    "Dungeon identity changed"
   );
-  const renderer = new Renderer({ autoExposure: false, fixedExposure: 1 });
+  const renderer = new Renderer({
+    autoExposure: false,
+    fixedExposure: 1,
+    imageTextureKernels: await evaluationImageKernels()
+  });
   const canvas = new OffscreenCanvas(1920, 1080);
   const scene = new Scene();
   const errors = [];
   let asset;
+  let instance;
+  let catalog;
+  let framing;
   try {
     await renderer.initialize({ context: canvas.getContext("webgpu") });
     renderer.resize(1920, 1080);
@@ -39,35 +48,36 @@ export async function runTextureRendererGpuOracle() {
     const worker = createDefaultWebCookWorker({
       maxCanonicalInputBytes: 128 * 1024 * 1024,
       maxDecodedProductBytes: 256 * 1024 * 1024,
-      createWorker: () => new Worker(
-        new URL("../../.test-dist/assets/web-cook/WebCookWorkerEntrypoint.js", import.meta.url),
-        { type: "module" },
-      ),
-    });
-    asset = load_gltf(`${location.origin}${url}`, {
-      worker,
-      bootstrap: { unitCount: 1024, maxSourceBytes: 128 * 1024 * 1024 },
+      createWorker: () =>
+        new Worker(new URL("../../.test-dist/assets/web-cook/WebCookWorkerEntrypoint.js", import.meta.url), {
+          type: "module"
+        })
     });
     const start = performance.now();
-    const handles = await renderer.uploadWebCookedMultiProductScene(scene, asset, {
-      fitHeight: 8,
-      fitBase: [0, 0, 0],
-      residency: { configuredCapacityBytes: 512 * 1024 * 1024 },
+    asset = await loadModel(new Blob([bytes], { type: "model/gltf-binary" }), {
+      cook: { worker, bootstrap: { unitCount: 1024, maxSourceBytes: 128 * 1024 * 1024 } },
+      onCatalogReady: (value) => {
+        catalog = value;
+        framing = webCookCatalogSceneFraming(value, { fitHeight: 8, fitBase: [0, 0, 0] });
+      }
     });
-    await handles.settled();
+    instance = asset.instantiate();
+    instance.scale.set(framing.scale, framing.scale, framing.scale);
+    instance.position.set(...framing.offset);
+    scene.add(instance);
+    await renderer.prepare(scene);
+    await asset.whenContentReady();
+    await renderer.prepare(scene);
     const uploadWallMs = performance.now() - start;
-    check(
-      asset.catalog.primitives.length === 798 && asset.catalog.images.length === 25,
-      "Full dungeon catalog missing",
-    );
+    check(catalog.primitives.length === 798 && catalog.images.length === 25, "Full dungeon catalog missing");
     const runtime = renderer.graphics.render_world.runtime(scene);
-    const expectedInstances = asset.catalog.primitives.reduce(
+    const expectedInstances = catalog.primitives.reduce(
       (sum, item) => sum + item.instanceNodeIndices.length,
-      0,
+      0
     );
     check(
       runtime.instanceCount === expectedInstances && runtime.materials.length === 25,
-      `Full dungeon publication missing: ${runtime.instanceCount}/${expectedInstances} instances, ${runtime.materials.length}/25 materials`,
+      `Full dungeon publication missing: ${runtime.instanceCount}/${expectedInstances} instances, ${runtime.materials.length}/25 materials`
     );
     const camera = new PerspectiveCamera();
     camera.aspect = 1920 / 1080;
@@ -85,13 +95,13 @@ export async function runTextureRendererGpuOracle() {
     }
     const ledger = renderer.graphics.texture_residency.evidence();
     check(ledger.residentTextureCount === 25, "Full texture catalog missing");
-    await renderer.releasePackedScene(scene);
+    await renderer.releaseScene(scene);
     await renderer.device.queue.onSubmittedWorkDone();
     await Promise.resolve();
     const afterRelease = renderer.graphics.texture_residency.evidence();
     check(
       afterRelease.residentTextureCount === 0 && afterRelease.retiringTextureCount === 0,
-      "Residency did not retire",
+      "Residency did not retire"
     );
     check(errors.length === 0, errors.join("\n"));
     return {
@@ -105,10 +115,15 @@ export async function runTextureRendererGpuOracle() {
       cpu: distribution(cpu),
       ledger,
       afterRelease,
-      errors,
+      errors
     };
   } finally {
-    if (asset) asset.dispose();
     renderer.destroy();
+    if (instance) {
+      scene.remove(instance);
+      instance.dispose();
+    }
+    asset?.release();
+    if (asset) await asset.released;
   }
 }

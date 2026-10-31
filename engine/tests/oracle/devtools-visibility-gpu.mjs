@@ -1,3 +1,4 @@
+import { productModelFixture } from "../helpers/product-model-fixture.mjs";
 import assert from "node:assert/strict";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
@@ -5,7 +6,7 @@ import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
 import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
-import { createPackedSceneSourceFromScene } from "../../.test-dist/gpu/GpuSceneAdapter.js";
+import { packedSceneFixture } from "../helpers/packed-scene-fixture.mjs";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
@@ -205,6 +206,7 @@ async function rendererCase(product) {
   const errors = [],
     reads = [];
   let multi;
+  let modelFixture;
   try {
     await renderer.initialize({ context: canvas.getContext("webgpu") });
     renderer.resize(13, 11);
@@ -271,11 +273,9 @@ async function rendererCase(product) {
         }
       ]);
       const streaming = new GeometryPageStreamingRuntimeV1(device, shard.residency);
-      await renderer.uploadVirtualGeometryScene(scene, source, shard.residency, streaming, undefined, {
-        bindings: multi.bindings(),
-        assetCount: source.assetCount,
-        multiRuntime: multi
-      });
+      modelFixture = await productModelFixture(source, multi.activeResidencies(), multi);
+      scene.add(...modelFixture.instances);
+      await renderer.prepare(scene);
     } else {
       const geometry = new BoxGeometry(1, 1, 1);
       scene.add(Mesh.from(geometry, material));
@@ -283,8 +283,8 @@ async function rendererCase(product) {
         buildBoxSourceGeometry(1, 1, 1),
         createGeometryCookRecipe()
       );
-      const mapped = createPackedSceneSourceFromScene(scene, [{ geometry, asset: cooked.asset }]);
-      await renderer.uploadPackedScene(scene, mapped.source);
+      const mapped = packedSceneFixture(scene, [{ geometry, asset: cooked.asset }]);
+      await renderer.prepare(scene);
     }
     const tick = async (world = scene) => {
       const before = renderer.frame_count,
@@ -531,6 +531,8 @@ async function rendererCase(product) {
       errors
     };
   } finally {
+    renderer.destroy();
+    await modelFixture?.dispose();
     for (const buffer of reads) buffer.destroy();
     renderer.destroy();
     if (renderer !== original) original.destroy();

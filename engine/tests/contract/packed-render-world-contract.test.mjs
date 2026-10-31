@@ -11,7 +11,7 @@ const [
   { FrameCoordinator },
   { ResourceAccounting },
   { GpuRenderWorld },
-  { createPackedSceneSourceFromScene },
+  { packedSceneFixture },
   { TextureResidency },
   { createEnvironmentManifest },
   { createWorkQueueReservationState, reserveWorkQueueGroupReference, GPU_WORK_QUEUE_INVALID_OFFSET },
@@ -25,13 +25,12 @@ const [
   { BoxGeometry },
   { Mesh },
   { Node3D },
-  { Scene },
-  { SkinnedMesh },
+  { Scene }
 ] = await Promise.all([
   import("../../.test-dist/render/FrameCoordinator.js"),
   import("../../.test-dist/gpu/ResourceAccounting.js"),
   import("../../.test-dist/gpu/GpuRenderWorld.js"),
-  import("../../.test-dist/gpu/GpuSceneAdapter.js"),
+  import("../helpers/packed-scene-fixture.mjs"),
   import("../../.test-dist/gpu/TextureResidency.js"),
   import("../../.test-dist/debug/EnvironmentManifest.js"),
   import("../../.test-dist/gpu/GpuWorkGenerationAbi.js"),
@@ -45,8 +44,7 @@ const [
   import("../../.test-dist/geometry/BoxGeometry.js"),
   import("../../.test-dist/scene/Mesh.js"),
   import("../../.test-dist/scene/Node3D.js"),
-  import("../../.test-dist/scene/Scene.js"),
-  import("../../.test-dist/scene/SkinnedMesh.js"),
+  import("../../.test-dist/scene/Scene.js")
 ]);
 
 test("benchmark environment preserves clean-build content provenance", () => {
@@ -56,7 +54,7 @@ test("benchmark environment preserves clean-build content provenance", () => {
       commit: "abc",
       dirty: false,
       dirtyReasons: [],
-      contentHash: "sha256-content",
+      contentHash: "sha256-content"
     },
     platform: { os: "test", browser: "test", userAgent: "test" },
     adapter: null,
@@ -66,7 +64,7 @@ test("benchmark environment preserves clean-build content provenance", () => {
       canvasHeight: 1,
       internalWidth: 1,
       internalHeight: 1,
-      dpr: 1,
+      dpr: 1
     },
     run: {
       runId: "run",
@@ -79,8 +77,8 @@ test("benchmark environment preserves clean-build content provenance", () => {
       sampleFrames: 480,
       gpuSampleInterval: 1,
       gpuCounterSampleInterval: 1,
-      readbackRingSlots: 4,
-    },
+      readbackRingSlots: 4
+    }
   });
   assert.equal(manifest.engine.contentHash, "sha256-content");
 });
@@ -100,7 +98,7 @@ test("FrameCoordinator owns one close path for each render tick", () => {
     frameIndex: 4,
     submitLabel: "main",
     closed: true,
-    submitted: true,
+    submitted: true
   });
   assert.equal(commands.length, 1);
   assert.equal(commands[0].submitted, true);
@@ -124,12 +122,12 @@ test("FrameCoordinator releases an active frame when submission fails", () => {
     abort(cause) {
       this.closed = true;
       abortCauses.push(cause);
-    },
+    }
   }));
   const failed = coordinator.beginFrame(0, "main");
   assert.throws(
     () => coordinator.submitFrame(failed),
-    (error) => error === failure,
+    (error) => error === failure
   );
   assert.deepEqual(abortCauses, [failure]);
   const next = coordinator.beginFrame(1, "main");
@@ -145,11 +143,11 @@ test("FrameCoordinator releases an active frame when submission fails", () => {
     },
     abort() {
       assert.fail("closed command must not be aborted twice");
-    },
+    }
   }));
   assert.throws(
     () => closedCoordinator.submitFrame(closedCoordinator.beginFrame(0, "main")),
-    (error) => error === failure,
+    (error) => error === failure
   );
   closedCoordinator.beginFrame(1, "main");
 });
@@ -185,7 +183,7 @@ test("FrameCoordinator bounds fence-retained frames and reopens after completion
   assert.equal(coordinator.canBeginFrame, false, "late fences must not reopen a destroyed coordinator");
 });
 
-test("Ordinary Scene adapter creates deterministic Packed dictionaries without GPU ownership", () => {
+test("Packed numeric fixture creates deterministic dictionaries without GPU ownership", () => {
   const scene = new Scene();
   const geometry = new BoxGeometry(2, 2, 2);
   const material = new StandardMaterial();
@@ -196,11 +194,11 @@ test("Ordinary Scene adapter creates deterministic Packed dictionaries without G
     package: { manifest: { contentHash: "scene-asset" } },
     directory: {
       boundsSphere: new Float32Array([7, 8, 9, 10]),
-      boundsBox: new Float32Array([-7, -8, -9, 7, 8, 9]),
-    },
+      boundsBox: new Float32Array([-7, -8, -9, 7, 8, 9])
+    }
   };
 
-  const adapted = createPackedSceneSourceFromScene(scene, [{ geometry, asset }]);
+  const adapted = packedSceneFixture(scene, [{ geometry, asset }]);
 
   assert.equal(adapted.source.count, 2);
   assert.deepEqual(adapted.meshes, [first, second]);
@@ -214,26 +212,11 @@ test("Ordinary Scene adapter creates deterministic Packed dictionaries without G
   assert.deepEqual([...adapted.source.currentTransforms.slice(12, 15)], [1, 2, 3]);
 });
 
-test("Ordinary Scene adapter fails visibly for missing residency and deferred skinning", () => {
+test("Packed numeric fixture fails visibly for missing residency", () => {
   const material = new StandardMaterial();
   const missing = new Scene();
   missing.add(Mesh.from(new BoxGeometry(1, 1, 1), material));
-  assert.throws(
-    () => createPackedSceneSourceFromScene(missing, []),
-    /has no cooked GeometryAssetPackage binding/,
-  );
-
-  const skinned = new Scene();
-  const geometry = new BoxGeometry(1, 1, 1);
-  const skinnedMesh = new SkinnedMesh();
-  skinnedMesh.geometry = geometry;
-  skinnedMesh.material = material;
-  skinnedMesh.updateMatrices();
-  skinned.add(skinnedMesh);
-  assert.throws(
-    () => createPackedSceneSourceFromScene(skinned, [{ geometry, asset: {} }]),
-    /SkinnedMesh is unsupported/,
-  );
+  assert.throws(() => packedSceneFixture(missing, []), /has no cooked GeometryAssetPackage binding/);
 });
 
 test("Bounded work queue overflow is fail-visible and never partially publishes a group", () => {
@@ -246,7 +229,7 @@ test("Bounded work queue overflow is fail-visible and never partially publishes 
     attempted: 5,
     peak: 3,
     overflow: 1,
-    fallback: 1,
+    fallback: 1
   });
   assert.equal(reserveWorkQueueGroupReference(state, 1), 3);
   assert.equal(state.written, 4);
@@ -256,7 +239,14 @@ test("Bounded work queue overflow is fail-visible and never partially publishes 
 test("GPU Render World publishes stage and release only when their command commits", async () => {
   const fixture = createPackedRegistryFixture();
   const command = new FakeCommand("packed-stage");
-  const handle = fixture.registry.stage(fixture.scene, fixture.manifest, fixture.assetHandles, command);
+  const handle = fixture.registry.stagePublication(
+    fixture.scene,
+    publicationSource(fixture),
+    { productTableSlot: 2, productGeneration: 1 },
+    new Int32Array(fixture.manifest.source.count).fill(-1),
+    0,
+    command
+  );
 
   assert.equal(fixture.registry.runtime(fixture.scene), null);
   assert.equal(fixture.registry.evidence().sceneCount, 0);
@@ -277,22 +267,6 @@ test("GPU Render World publishes stage and release only when their command commi
   assert.equal(shadingPublication.textureGeneration, runtime.textureGeneration);
   assert.equal(shadingPublication.materialPublicationRevision, runtime.materialPublicationRevision);
   assert.equal(Object.isFrozen(shadingPublication), true);
-  assert.equal(Object.isFrozen(shadingPublication.source), true);
-  assert.equal(Object.isFrozen(shadingPublication.source.materials), true);
-  assert.equal(Object.isFrozen(shadingPublication.source.geometries), true);
-  assert.equal(Object.isFrozen(shadingPublication.source.instances), true);
-  assert.equal(shadingPublication.source.geometries[0].id, 5);
-  assert.equal(shadingPublication.source.geometries[0].generation, 1);
-  assert.deepEqual(shadingPublication.source.instances, [
-    {
-      id: 0,
-      materialId: 0,
-      geometryId: 5,
-      active: true,
-      transparent: false,
-      generation: 1,
-    },
-  ]);
   assert.equal(decodeInstanceShadingBinId(fixture.calls.instanceSources[0].flags[0]), 4);
   assert.equal(fixture.registry.evidence().sceneCount, 1);
   assert.equal(fixture.registry.evidence().instanceCount, 1);
@@ -306,7 +280,7 @@ test("GPU Render World publishes stage and release only when their command commi
   assert.equal(fixture.registry.evidence().privateSubmitCount, 0);
 
   const release = new FakeCommand("packed-release");
-  assert.deepEqual(fixture.registry.release(fixture.scene, release), fixture.assetHandles);
+  fixture.registry.release(fixture.scene, release);
   assert.equal(fixture.registry.runtime(fixture.scene), runtime);
   release.finish();
   await settlePromises();
@@ -322,7 +296,14 @@ test("RenderWorld retains Appearance programs and awaits GPU publication readine
   const programs = installAppearanceDevice(fixture.graphics);
   const command = new FakeCommand("appearance-stage");
   command.device = fixture.graphics.device;
-  const handle = fixture.registry.stage(fixture.scene, fixture.manifest, fixture.assetHandles, command);
+  const handle = fixture.registry.stagePublication(
+    fixture.scene,
+    publicationSource(fixture),
+    { productTableSlot: 2, productGeneration: 1 },
+    new Int32Array(fixture.manifest.source.count).fill(-1),
+    0,
+    command
+  );
   const pending = fixture.registry.previewStagedRuntime(handle);
   assert.equal(pending.appearancePrograms.length, 1);
   assert.equal(pending.nativeMaterials, null);
@@ -333,7 +314,7 @@ test("RenderWorld retains Appearance programs and awaits GPU publication readine
   assert.equal(fixture.registry.runtime(fixture.scene).nativeMaterials, pending.nativeMaterials);
   assert.equal(
     fixture.registry.appearanceMemoryEvidence().residentBytes,
-    pending.nativeMaterials.evidence().residentBytes,
+    pending.nativeMaterials.evidence().residentBytes
   );
   const release = new FakeCommand("appearance-release");
   release.device = fixture.graphics.device;
@@ -350,10 +331,17 @@ test("RenderWorld async Appearance pipeline failure aborts without publishing a 
   const programs = installAppearanceDevice(fixture.graphics, new Error("injected async PSO failure"));
   const command = new FakeCommand("appearance-failure");
   command.device = fixture.graphics.device;
-  const handle = fixture.registry.stage(fixture.scene, fixture.manifest, fixture.assetHandles, command);
+  const handle = fixture.registry.stagePublication(
+    fixture.scene,
+    publicationSource(fixture),
+    { productTableSlot: 2, productGeneration: 1 },
+    new Int32Array(fixture.manifest.source.count).fill(-1),
+    0,
+    command
+  );
   await assert.rejects(
     fixture.registry.prepareNativeMaterials(handle, command),
-    /injected async PSO failure/,
+    /injected async PSO failure/
   );
   command.abort(new Error("PSO failed"));
   assert.equal(fixture.registry.runtime(fixture.scene), null);
@@ -384,7 +372,7 @@ function installAppearanceDevice(graphics, failure) {
       maxUniformBuffersPerShaderStage: 12,
       maxSampledTexturesPerShaderStage: 16,
       maxSamplersPerShaderStage: 16,
-      maxStorageTexturesPerShaderStage: 4,
+      maxStorageTexturesPerShaderStage: 4
     },
     lost: new Promise(() => {}),
     pushErrorScope() {},
@@ -396,13 +384,13 @@ function installAppearanceDevice(graphics, failure) {
     createComputePipelineAsync: async (descriptor) => {
       if (failure) throw failure;
       return { descriptor };
-    },
+    }
   });
   graphics.appearance_programs = new AppearanceProgramRegistry(graphics.device);
   return graphics.appearance_programs;
 }
 
-test("Virtual Product append keeps the instance handle across abort, commit, and release", async () => {
+test("Unified Product reconciliation keeps the instance handle across abort, commit, and release", async () => {
   const fixture = createPackedRegistryFixture();
   const profile = {
     hasAuthoredVertexColor: true,
@@ -410,7 +398,7 @@ test("Virtual Product append keeps the instance handle across abort, commit, and
     hasUv1: false,
     hasUv2: false,
     hasNormal: true,
-    hasTangent: true,
+    hasTangent: true
   };
   const bindings = { productTableSlot: 2, productGeneration: 1 };
   const source = (count) => ({
@@ -427,20 +415,20 @@ test("Virtual Product append keeps the instance handle across abort, commit, and
     productGenerations: new Uint32Array(count).fill(1),
     materialIndices: new Uint32Array(count),
     currentTransforms: identityMatrices(count),
-    boundsSpheres: new Float32Array(count * 4).fill(1),
+    boundsSpheres: new Float32Array(count * 4).fill(1)
   });
   const first = new FakeCommand("virtual-first");
-  fixture.registry.stageVirtualProduct(fixture.scene, source(1), bindings, first);
+  fixture.registry.stagePublication(fixture.scene, source(1), bindings, new Int32Array([-1]), 0, first);
   first.finish();
   const initial = fixture.registry.runtime(fixture.scene);
   const aborted = new FakeCommand("virtual-abort");
-  fixture.registry.stageVirtualProductAppend(fixture.scene, source(2), bindings, aborted);
+  fixture.registry.stagePublication(fixture.scene, source(2), bindings, new Int32Array([0, -1]), 1, aborted);
   aborted.abort();
   assert.strictEqual(fixture.registry.runtime(fixture.scene), initial);
   assert.equal(fixture.calls.appends.length, 1);
 
   const append = new FakeCommand("virtual-append");
-  fixture.registry.stageVirtualProductAppend(fixture.scene, source(2), bindings, append);
+  fixture.registry.stagePublication(fixture.scene, source(2), bindings, new Int32Array([0, -1]), 1, append);
   assert.strictEqual(fixture.registry.runtime(fixture.scene), initial);
   append.finish();
   const current = fixture.registry.runtime(fixture.scene);
@@ -448,7 +436,7 @@ test("Virtual Product append keeps the instance handle across abort, commit, and
   assert.strictEqual(current.counterSink, initial.counterSink);
   assert.equal(current.instanceCount, 2);
   assert.equal(fixture.calls.instanceSources.length, 1);
-  assert.equal(fixture.calls.appends[1].source.count, 1);
+  assert.equal(fixture.calls.appends[1].source.count, 2);
 
   const release = new FakeCommand("virtual-release");
   fixture.registry.release(fixture.scene, release);
@@ -465,11 +453,10 @@ test("GPU Render World publishes distinct material slots for geometry-dependent 
   const withoutColor = {
     clusters: [],
     meshlets: [{ triangleCount: 12 }],
-    vertexStreamDescriptors: [{ semantic: "position" }],
+    vertexStreamDescriptors: [{ semantic: "position" }]
   };
   fixture.manifest.source.geometries.push(withoutColor);
   fixture.manifest.packages = fixture.manifest.source.geometries;
-  fixture.assetHandles.push({});
   fixture.manifest.source.count = 2;
   fixture.manifest.source.geometryIndices = new Uint32Array([0, 1]);
   fixture.manifest.source.materialIndices = new Uint32Array([0, 0]);
@@ -477,18 +464,25 @@ test("GPU Render World publishes distinct material slots for geometry-dependent 
   fixture.manifest.source.boundsSpheres = new Float32Array([0, 0, 0, 1, 2, 0, 0, 1]);
 
   const command = new FakeCommand("geometry-dependent-material-stage");
-  fixture.registry.stage(fixture.scene, fixture.manifest, fixture.assetHandles, command);
+  fixture.registry.stagePublication(
+    fixture.scene,
+    publicationSource(fixture),
+    { productTableSlot: 2, productGeneration: 1 },
+    new Int32Array(fixture.manifest.source.count).fill(-1),
+    0,
+    command
+  );
   command.finish();
 
   assert.deepEqual(
     fixture.calls.materialAssociations[0].map(({ programId, textureBindingSetId }) => [
       programId,
-      textureBindingSetId,
+      textureBindingSetId
     ]),
     [
       [1, 0],
-      [0, 0],
-    ],
+      [0, 0]
+    ]
   );
   assert.deepEqual([...fixture.calls.instanceSources[0].materialHandles], [7, 8]);
   assert.deepEqual([...fixture.calls.instanceSources[0].flags].map(decodeInstanceShadingBinId), [1, 0]);
@@ -508,10 +502,9 @@ test("GPU Render World skips unused cross-UV pairs while publishing valid UV0 an
   fixture.manifest.source.geometries.push({
     clusters: [],
     meshlets: [{ triangleCount: 12 }],
-    vertexStreamDescriptors: [{ semantic: "position" }, { semantic: "normal" }, { semantic: "uv1" }],
+    vertexStreamDescriptors: [{ semantic: "position" }, { semantic: "normal" }, { semantic: "uv1" }]
   });
   fixture.manifest.packages = fixture.manifest.source.geometries;
-  fixture.assetHandles.push({});
   fixture.manifest.source.count = 2;
   fixture.manifest.source.geometryIndices = new Uint32Array([0, 1]);
   fixture.manifest.source.materialIndices = new Uint32Array([0, 1]);
@@ -519,15 +512,22 @@ test("GPU Render World skips unused cross-UV pairs while publishing valid UV0 an
   fixture.manifest.source.boundsSpheres = new Float32Array([0, 0, 0, 1, 2, 0, 0, 1]);
 
   const command = new FakeCommand("cross-uv-material-stage");
-  fixture.registry.stage(fixture.scene, fixture.manifest, fixture.assetHandles, command);
+  fixture.registry.stagePublication(
+    fixture.scene,
+    publicationSource(fixture),
+    { productTableSlot: 2, productGeneration: 1 },
+    new Int32Array(fixture.manifest.source.count).fill(-1),
+    0,
+    command
+  );
   command.finish();
 
   assert.deepEqual(
     fixture.calls.materialAssociations[0].map(({ material, programId }) => [material.name, programId]),
     [
       ["association-uv0", 5],
-      ["association-uv1", 5],
-    ],
+      ["association-uv1", 5]
+    ]
   );
   assert.deepEqual([...fixture.calls.instanceSources[0].materialHandles], [7, 8]);
 });
@@ -535,18 +535,32 @@ test("GPU Render World skips unused cross-UV pairs while publishing valid UV0 an
 test("GPU Render World abort leaves no published scene and release abort preserves ownership", () => {
   const fixture = createPackedRegistryFixture();
   const abortedStage = new FakeCommand("packed-stage-abort");
-  fixture.registry.stage(fixture.scene, fixture.manifest, fixture.assetHandles, abortedStage);
+  fixture.registry.stagePublication(
+    fixture.scene,
+    publicationSource(fixture),
+    { productTableSlot: 2, productGeneration: 1 },
+    new Int32Array(fixture.manifest.source.count).fill(-1),
+    0,
+    abortedStage
+  );
   abortedStage.abort(new Error("injected stage failure"));
 
   assert.equal(fixture.registry.runtime(fixture.scene), null);
   assert.equal(fixture.registry.evidence().sceneCount, 0);
   assert.equal(
     fixture.buffers.every((buffer) => buffer.destroyed),
-    true,
+    true
   );
 
   const committedStage = new FakeCommand("packed-stage-commit");
-  fixture.registry.stage(fixture.scene, fixture.manifest, fixture.assetHandles, committedStage);
+  fixture.registry.stagePublication(
+    fixture.scene,
+    publicationSource(fixture),
+    { productTableSlot: 2, productGeneration: 1 },
+    new Int32Array(fixture.manifest.source.count).fill(-1),
+    0,
+    committedStage
+  );
   committedStage.finish();
 
   const abortedRelease = new FakeCommand("packed-release-abort");
@@ -568,7 +582,14 @@ test("Packed material patch commits classification and restores the queued patch
   fixture.manifest.source.materials.push(transparent);
 
   const stage = new FakeCommand("packed-material-patch-stage");
-  fixture.registry.stage(fixture.scene, fixture.manifest, fixture.assetHandles, stage);
+  fixture.registry.stagePublication(
+    fixture.scene,
+    publicationSource(fixture),
+    { productTableSlot: 2, productGeneration: 1 },
+    new Int32Array(fixture.manifest.source.count).fill(-1),
+    0,
+    stage
+  );
   stage.finish();
   assert.equal(fixture.registry.transparentInstanceCount(fixture.scene), 0);
   const initialSummary = fixture.registry.runtime(fixture.scene).activeShadingSummary;
@@ -579,18 +600,9 @@ test("Packed material patch commits classification and restores the queued patch
     frameId: 11,
     materials: {
       indices: new Uint32Array([0]),
-      materialIndices: new Uint32Array([1]),
-    },
+      materialIndices: new Uint32Array([1])
+    }
   });
-  const preview = fixture.registry.previewNextShadingPublication(fixture.scene);
-  assert.equal(preview.revision, 2);
-  assert.equal(preview.summary.activeBinMaskLo, 0);
-  assert.equal(preview.summary.transparentLitReceiverCount, 1);
-  assert.strictEqual(
-    fixture.registry.runtime(fixture.scene).shadingPublication,
-    initialPublication,
-    "preview must not mutate or consume the live publication",
-  );
   const aborted = new FakeCommand("packed-material-patch-abort");
   const abortedResult = fixture.registry.encodePendingPatch(fixture.scene, aborted);
   assert.equal(abortedResult?.patchedMaterials, 1);
@@ -599,21 +611,11 @@ test("Packed material patch commits classification and restores the queued patch
   assert.equal(fixture.registry.runtime(fixture.scene).activeShadingSummary.activeBinMaskLo, 0);
   assert.equal(fixture.registry.runtime(fixture.scene).activeShadingSummary.transparentLitReceiverCount, 1);
   const abortedPublication = fixture.registry.runtime(fixture.scene).shadingPublication;
-  assert.notStrictEqual(abortedPublication, preview);
-  assert.deepEqual(abortedPublication, preview);
   assert.equal(abortedPublication.revision, 2);
   assert.strictEqual(
     abortedPublication.summary,
-    fixture.registry.runtime(fixture.scene).activeShadingSummary,
+    fixture.registry.runtime(fixture.scene).activeShadingSummary
   );
-  assert.deepEqual(abortedPublication.source.instances[0], {
-    id: 0,
-    materialId: 1,
-    geometryId: 5,
-    active: true,
-    transparent: true,
-    generation: 2,
-  });
   aborted.abort(new Error("injected material patch failure"));
   assert.equal(fixture.registry.transparentInstanceCount(fixture.scene), 0);
   assert.strictEqual(fixture.registry.runtime(fixture.scene).activeShadingSummary, initialSummary);
@@ -630,10 +632,17 @@ test("Packed material patch commits classification and restores the queued patch
   assert.equal(fixture.calls.patches.length, 2);
 });
 
-test("Packed material family counts use the prior instance classification during preview and abort", () => {
+test("Packed material family counts use the prior instance classification during candidate encoding and abort", () => {
   const fixture = createPackedRegistryFixture();
   const stage = new FakeCommand("packed-family-stage");
-  fixture.registry.stage(fixture.scene, fixture.manifest, fixture.assetHandles, stage);
+  fixture.registry.stagePublication(
+    fixture.scene,
+    publicationSource(fixture),
+    { productTableSlot: 2, productGeneration: 1 },
+    new Int32Array(fixture.manifest.source.count).fill(-1),
+    0,
+    stage
+  );
   stage.finish();
   const initial = fixture.registry.runtime(fixture.scene).activeShadingSummary;
   const setId = 4 >> 4;
@@ -643,13 +652,8 @@ test("Packed material family counts use the prior instance classification during
   fixture.manifest.source.materials[0].clearcoat_factor = 1;
   fixture.registry.queuePatch(fixture.scene, {
     frameId: 13,
-    materials: { indices: new Uint32Array([0]), materialIndices: new Uint32Array([0]) },
+    materials: { indices: new Uint32Array([0]), materialIndices: new Uint32Array([0]) }
   });
-  const preview = fixture.registry.previewNextShadingPublication(fixture.scene).summary;
-  assert.equal(preview.standardSetRefCounts[setId], 0);
-  assert.equal(preview.coatedSetRefCounts[setId], 1);
-  assert.strictEqual(fixture.registry.runtime(fixture.scene).activeShadingSummary, initial);
-
   const aborted = new FakeCommand("packed-family-abort");
   fixture.registry.encodePendingPatch(fixture.scene, aborted);
   const pending = fixture.registry.runtime(fixture.scene).activeShadingSummary;
@@ -668,7 +672,14 @@ test("Packed material family counts use the prior instance classification during
 test("Packed visibility patch updates ActiveShadingSummary once and abort restores its immutable revision", () => {
   const fixture = createPackedRegistryFixture();
   const stage = new FakeCommand("packed-visibility-patch-stage");
-  fixture.registry.stage(fixture.scene, fixture.manifest, fixture.assetHandles, stage);
+  fixture.registry.stagePublication(
+    fixture.scene,
+    publicationSource(fixture),
+    { productTableSlot: 2, productGeneration: 1 },
+    new Int32Array(fixture.manifest.source.count).fill(-1),
+    0,
+    stage
+  );
   stage.finish();
   const initialSummary = fixture.registry.runtime(fixture.scene).activeShadingSummary;
 
@@ -676,8 +687,8 @@ test("Packed visibility patch updates ActiveShadingSummary once and abort restor
     frameId: 12,
     visibility: {
       indices: new Uint32Array([0]),
-      flags: new Uint32Array([0]),
-    },
+      flags: new Uint32Array([0])
+    }
   });
   const aborted = new FakeCommand("packed-visibility-patch-abort");
   fixture.registry.encodePendingPatch(fixture.scene, aborted);
@@ -696,121 +707,28 @@ test("Packed visibility patch updates ActiveShadingSummary once and abort restor
   assert.equal(fixture.registry.runtime(fixture.scene).activeShadingSummary.activeBinMaskLo, 0);
 });
 
-test("Ordinary Scene registration consumes transform and material SceneChangeSet patches", () => {
-  const fixture = createPackedRegistryFixture();
-  const scene = new Scene();
-  const geometry = new BoxGeometry(1, 1, 1);
-  const firstMaterial = fixture.manifest.source.materials[0];
-  firstMaterial.transparency_mode = TransparencyMode.AlphaTested;
-  firstMaterial.draw_side = DrawSide.Double;
-  const secondMaterial = new StandardMaterial();
-  secondMaterial.name = "ordinary-second-material";
-  fixture.manifest.source.materials.push(secondMaterial);
-  const mesh = Mesh.from(geometry, firstMaterial);
-  const firstParent = new Node3D();
-  const secondParent = new Node3D();
-  secondParent.localTransform.position.set(10, 0, 0);
-  scene.add(firstParent);
-  scene.add(secondParent);
-  firstParent.add(mesh);
-
-  const stage = new FakeCommand("ordinary-scene-stage");
-  fixture.registry.stageOrdinaryScene(scene, fixture.manifest, fixture.assetHandles, [mesh], stage);
-  stage.finish();
-  const stagedFlags = fixture.calls.instanceSources.at(-1).flags[0];
-  assert.notEqual(stagedFlags & GPU_INSTANCE_FLAGS.AlphaTested, 0);
-  assert.notEqual(stagedFlags & GPU_INSTANCE_FLAGS.DoubleSided, 0);
-  assert.equal(fixture.registry.runtime(scene)?.sourceKind, "ordinary-scene");
-  assert.equal(fixture.registry.evidence().ordinarySceneAdapterCount, 1);
-  assert.throws(
-    () => fixture.registry.queuePatch(scene, { frameId: 1 }),
-    /patched only through SceneChangeSet/,
-  );
-
-  mesh.localTransform.position.set(2, 3, 4);
-  mesh.material = secondMaterial;
-  const patch = new FakeCommand("ordinary-scene-patch");
-  const result = fixture.registry.encodePendingPatch(scene, patch);
-  assert.equal(result?.patchedTransforms, 1);
-  assert.equal(result?.patchedMaterials, 1);
-  assert.deepEqual([...fixture.calls.patches.at(-1).transforms.indices], [0]);
-  assert.deepEqual([...fixture.calls.patches.at(-1).transforms.transforms.slice(12, 15)], [2, 3, 4]);
-  assert.deepEqual([...fixture.calls.patches.at(-1).materials.materialHandles], [8]);
-  patch.finish();
-  assert.equal(fixture.registry.evidence().ordinaryScenePatchCount, 1);
-
-  const stable = new FakeCommand("ordinary-scene-stable");
-  assert.equal(fixture.registry.encodePendingPatch(scene, stable), null);
-  stable.finish();
-  assert.equal(fixture.registry.evidence().ordinarySceneStableFrameCount, 1);
-
-  mesh.reparent(secondParent);
-  const reparent = new FakeCommand("ordinary-scene-reparent");
-  const reparentResult = fixture.registry.encodePendingPatch(scene, reparent);
-  assert.equal(reparentResult?.patchedTransforms, 1);
-  assert.deepEqual([...fixture.calls.patches.at(-1).transforms.transforms.slice(12, 15)], [12, 3, 4]);
-  reparent.finish();
-  assert.equal(fixture.registry.evidence().ordinaryScenePatchCount, 2);
-});
-
-test("Ordinary Scene patch abort retries and structural edits require explicit full resync", () => {
-  const fixture = createPackedRegistryFixture();
-  const scene = new Scene();
-  const geometry = new BoxGeometry(1, 1, 1);
-  const mesh = Mesh.from(geometry, fixture.manifest.source.materials[0]);
-  scene.add(mesh);
-  const stage = new FakeCommand("ordinary-scene-stage");
-  fixture.registry.stageOrdinaryScene(scene, fixture.manifest, fixture.assetHandles, [mesh], stage);
-  stage.finish();
-
-  mesh.localTransform.position.set(5, 0, 0);
-  const aborted = new FakeCommand("ordinary-scene-patch-abort");
-  assert.notEqual(fixture.registry.encodePendingPatch(scene, aborted), null);
-  aborted.abort(new Error("injected ordinary patch failure"));
-  const retry = new FakeCommand("ordinary-scene-patch-retry");
-  assert.notEqual(fixture.registry.encodePendingPatch(scene, retry), null);
-  retry.finish();
-  assert.equal(fixture.registry.evidence().ordinaryScenePatchCount, 1);
-
-  scene.add(Mesh.from(geometry, fixture.manifest.source.materials[0]));
-  assert.throws(
-    () => fixture.registry.encodePendingPatch(scene, new FakeCommand("ordinary-scene-structural-change")),
-    /requires explicit resyncScene\(\)/,
-  );
-  assert.equal(fixture.registry.evidence().ordinarySceneFullResyncRequiredCount, 1);
-});
-
-test("Ordinary Scene shadow patch retries after abort and does not reclassify material", () => {
-  const fixture = createPackedRegistryFixture();
-  const scene = new Scene();
-  const material = fixture.manifest.source.materials[0];
-  material.transparency_mode = TransparencyMode.AlphaTested;
-  material.draw_side = DrawSide.Double;
-  const mesh = Mesh.from(new BoxGeometry(1, 1, 1), material);
-  scene.add(mesh);
-  const stage = new FakeCommand("ordinary-shadow-stage");
-  fixture.registry.stageOrdinaryScene(scene, fixture.manifest, fixture.assetHandles, [mesh], stage);
-  stage.finish();
-  mesh.castShadow = false;
-  mesh.receiveShadow = false;
-  const expected = GPU_INSTANCE_FLAGS.Active;
-  const abandoned = new FakeCommand("ordinary-shadow-abort");
-  fixture.registry.encodePendingPatch(scene, abandoned);
-  assert.deepEqual([...fixture.calls.patches.at(-1).visibility.indices], [0]);
-  assert.equal(fixture.calls.patches.at(-1).visibility.flags[0], expected);
-  assert.equal(fixture.calls.patches.at(-1).materials, undefined);
-  abandoned.abort(new Error("injected shadow patch failure"));
-  const retry = new FakeCommand("ordinary-shadow-retry");
-  assert.notEqual(fixture.registry.encodePendingPatch(scene, retry), null);
-  assert.equal(fixture.calls.patches.at(-1).visibility.flags[0], expected);
-  retry.finish();
-  assert.equal(fixture.registry.evidence().ordinaryScenePatchCount, 1);
-  mesh.castShadow = true;
-  const enabled = new FakeCommand("ordinary-shadow-enable");
-  fixture.registry.encodePendingPatch(scene, enabled);
-  assert.equal(fixture.calls.patches.at(-1).visibility.flags[0], expected | GPU_INSTANCE_FLAGS.CastsShadow);
-  enabled.finish();
-});
+function publicationSource(fixture) {
+  const source = fixture.manifest.source;
+  return {
+    ...source,
+    assetCount: source.geometries.length,
+    hierarchyMaxDepth: 0,
+    hierarchyTraversalCapacity: source.count,
+    hierarchyVisibleClusterCapacity: source.count,
+    hierarchyRasterWorkCapacity: source.count,
+    geometryProfiles: source.geometries.map((geometry) => {
+      const attributes = new Set(geometry.vertexStreamDescriptors.map((item) => item.semantic));
+      return {
+        hasAuthoredVertexColor: attributes.has("color"),
+        hasUv0: attributes.has("uv0"),
+        hasUv1: attributes.has("uv1"),
+        hasUv2: attributes.has("uv2"),
+        hasNormal: attributes.has("normal"),
+        hasTangent: attributes.has("tangent")
+      };
+    })
+  };
+}
 
 function createPackedRegistryFixture() {
   const accounting = new ResourceAccounting();
@@ -821,7 +739,7 @@ function createPackedRegistryFixture() {
     patches: [],
     instanceSources: [],
     appends: [],
-    materialAssociations: [],
+    materialAssociations: []
   };
   const dummyBuffer = {};
   const dummyView = {};
@@ -835,8 +753,8 @@ function createPackedRegistryFixture() {
       { semantic: "normal" },
       { semantic: "tangent" },
       { semantic: "uv0" },
-      { semantic: "color" },
-    ],
+      { semantic: "color" }
+    ]
   };
   const source = {
     geometries: [geometry],
@@ -845,7 +763,7 @@ function createPackedRegistryFixture() {
     geometryIndices: new Uint32Array([0]),
     materialIndices: new Uint32Array([0]),
     currentTransforms: identityMatrices(1),
-    boundsSpheres: new Float32Array([0, 0, 0, 1]),
+    boundsSpheres: new Float32Array([0, 0, 0, 1])
   };
   const instanceHandle = {};
   const graphics = {
@@ -854,7 +772,7 @@ function createPackedRegistryFixture() {
       limits: {
         maxBufferSize: 256 * 1024 * 1024,
         maxStorageBufferBindingSize: 128 * 1024 * 1024,
-        maxComputeWorkgroupsPerDimension: 65535,
+        maxComputeWorkgroupsPerDimension: 65535
       },
       createBuffer(descriptor) {
         const buffer = {
@@ -870,12 +788,12 @@ function createPackedRegistryFixture() {
           destroyed: false,
           destroy() {
             this.destroyed = true;
-          },
+          }
         };
         buffers.push(buffer);
         return buffer;
       },
-      queue: { onSubmittedWorkDone: () => Promise.resolve() },
+      queue: { onSubmittedWorkDone: () => Promise.resolve() }
     },
     resource_accounting: accounting,
     texture_residency: {
@@ -892,21 +810,21 @@ function createPackedRegistryFixture() {
                 id: 0,
                 generation: 1,
                 textureBanks: Array.from({ length: 9 }, () => dummyView),
-                bankDescriptors: [],
-              },
-            ],
+                bankDescriptors: []
+              }
+            ]
           },
           materialBindingSetIds: new Map(materials.map((material) => [material, 0])),
           textureRefs: new Map(),
           textureMipRanges: new Map(),
           surfacePublications: new Map(),
-          materialTextureRoutingRefs: new Map(materials.map((material) => [material, new Map()])),
+          materialTextureRoutingRefs: new Map(materials.map((material) => [material, new Map()]))
         };
       },
       release(_materials, command) {
         calls.releases.push("texture");
         command.onAborted.addOne(() => calls.releases.push("texture-release-abort"));
-      },
+      }
     },
     material_store: {
       stage(associations, _textureRefs, command) {
@@ -919,24 +837,24 @@ function createPackedRegistryFixture() {
             abiVersion: 1,
             materialCapacity: 8192,
             materialRecords: dummyBuffer,
-            textureRouteRecords: dummyBuffer,
+            textureRouteRecords: dummyBuffer
           },
           associationSlots: associations.map((_association, index) => 7 + index),
           appearancePrograms: associations.map(
-            (association) => compileCanonicalMaterial(association.material).appearance,
+            (association) => compileCanonicalMaterial(association.material).appearance
           ),
           appearanceFieldVersions: associations.map((association) =>
-            updateAppearanceFieldVersions(compileCanonicalMaterial(association.material).appearance),
+            updateAppearanceFieldVersions(compileCanonicalMaterial(association.material).appearance)
           ),
           materialGeneration: 1,
           textureGeneration: 1,
-          publicationRevision: 1,
+          publicationRevision: 1
         };
       },
       release(_publication, command) {
         calls.releases.push("material");
         command.onAborted.addOne(() => calls.releases.push("material-release-abort"));
-      },
+      }
     },
     gpu_scene: {
       instantiate(source, command) {
@@ -945,9 +863,12 @@ function createPackedRegistryFixture() {
         command.onAborted.addOne(() => calls.stages.push("instance-abort"));
         return instanceHandle;
       },
-      append(handle, source, previousMaterialHandles, command) {
-        calls.appends.push({ handle, source, previousMaterialHandles });
+      reconcile(handle, source, retained, frameId, command) {
+        calls.appends.push({ handle, source, retained, frameId });
         command.onAborted.addOne(() => calls.stages.push("append-abort"));
+      },
+      domain() {
+        return { activeSlots: dummyBuffer };
       },
       range() {
         return { start: 3, count: 1 };
@@ -960,26 +881,25 @@ function createPackedRegistryFixture() {
         calls.patches.push(batch);
         return {
           patchedTransforms: batch.transforms?.indices.length ?? 0,
-          patchedMaterials: batch.materials?.indices.length ?? 0,
+          patchedMaterials: batch.materials?.indices.length ?? 0
         };
       },
       bindings() {
         return {};
-      },
+      }
     },
     assets: {
       bindings: () => ({}),
-      publicationIdentity: (_handle) => Object.freeze({ slot: 5, generation: 1 }),
-    },
+      publicationIdentity: (_handle) => Object.freeze({ slot: 5, generation: 1 })
+    }
   };
   return {
     registry: new GpuRenderWorld(graphics),
     graphics,
-    scene: {},
+    scene: new Scene(),
     manifest: { source, packages: source.geometries, materials: source.materials },
-    assetHandles: [{}],
     buffers,
-    calls,
+    calls
   };
 }
 
@@ -997,7 +917,7 @@ function createTextureResidencyFixture(options = {}) {
         maxTextureDimension2D: options.maxTextureDimension2D ?? 8192,
         maxSampledTexturesPerShaderStage: 16,
         maxSamplersPerShaderStage: 16,
-        maxComputeWorkgroupsPerDimension: 65535,
+        maxComputeWorkgroupsPerDimension: 65535
       },
       createBindGroupLayout: (descriptor) => descriptor,
       createPipelineLayout: (descriptor) => descriptor,
@@ -1012,7 +932,7 @@ function createTextureResidencyFixture(options = {}) {
           destroyed: false,
           destroy() {
             this.destroyed = true;
-          },
+          }
         };
       },
       createTexture(descriptor) {
@@ -1028,7 +948,7 @@ function createTextureResidencyFixture(options = {}) {
           },
           destroy() {
             texture.destroyed = true;
-          },
+          }
         };
         textures.push(texture);
         return texture;
@@ -1036,8 +956,8 @@ function createTextureResidencyFixture(options = {}) {
       queue: {
         writeTexture(destination, data, layout, size) {
           writes.push({ destination, data, layout, size });
-        },
-      },
+        }
+      }
     },
     resource_accounting: accounting,
     textures: {
@@ -1045,16 +965,16 @@ function createTextureResidencyFixture(options = {}) {
         return {
           width: source.image.width,
           height: source.image.height,
-          obtainView: () => ({ source }),
+          obtainView: () => ({ source })
         };
       },
       mipmaps: {
         flush() {},
-        generateMipmap() {},
-      },
+        generateMipmap() {}
+      }
     },
     bind_groups: { obtain: () => ({}) },
-    render_pipelines: { obtain: () => ({}) },
+    render_pipelines: { obtain: () => ({}) }
   };
   return { graphics, accounting, textures, writes };
 }
@@ -1158,6 +1078,10 @@ class FakeCommand {
   onFinished = new OneShotSignal();
   onAborted = new OneShotSignal();
   gpuDone = Promise.resolve();
+  observers = [];
+  observeSubmission(observer) {
+    this.observers.push(observer);
+  }
   closed = false;
   submitted = false;
 
@@ -1171,12 +1095,14 @@ class FakeCommand {
     this.onBeforeFinish.dispatch(this);
     this.closed = true;
     this.submitted = true;
+    for (const observer of this.observers) observer.submitted?.(this.gpuDone);
     this.onFinished.dispatch(this);
   }
 
   abort(cause) {
     if (this.closed) return;
     this.closed = true;
+    for (const observer of this.observers) observer.aborted?.(cause);
     this.onAborted.dispatch(this, cause);
   }
 
@@ -1196,7 +1122,7 @@ class FakeCommand {
       setPipeline() {},
       setBindGroup() {},
       draw() {},
-      end() {},
+      end() {}
     };
   }
 
@@ -1224,18 +1150,18 @@ function installWebGpuConstants() {
     UNIFORM: 64,
     STORAGE: 128,
     INDIRECT: 256,
-    QUERY_RESOLVE: 512,
+    QUERY_RESOLVE: 512
   });
   globalThis.GPUTextureUsage ??= Object.freeze({
     COPY_SRC: 1,
     COPY_DST: 2,
     TEXTURE_BINDING: 4,
     STORAGE_BINDING: 8,
-    RENDER_ATTACHMENT: 16,
+    RENDER_ATTACHMENT: 16
   });
   globalThis.GPUShaderStage ??= Object.freeze({
     VERTEX: 1,
     FRAGMENT: 2,
-    COMPUTE: 4,
+    COMPUTE: 4
   });
 }

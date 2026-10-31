@@ -8,7 +8,7 @@ let nextDefinition = 0;
 
 /**
  * Immutable, device-independent authored program/products. Replacing this object
- * requires an explicit material/scene republication (currently resyncScene). Construction does not
+ * is captured by the next scene source publication. Construction does not
  * compile, allocate or submit GPU work. Stale fields restore their source program;
  * unchanged fields keep their cooked data. Raw portable sources need content versions.
  */
@@ -17,7 +17,7 @@ export class AppearanceMaterialDefinition {
   readonly products: readonly AppearanceAssetPackage[];
   constructor(
     readonly graph: AppearanceGraph | null = null,
-    products: readonly AppearanceAssetPackage[] = [],
+    products: readonly AppearanceAssetPackage[] = []
   ) {
     this.products = Object.freeze([...products]);
     Object.freeze(this);
@@ -36,7 +36,7 @@ export interface AppearanceProductResolution {
 /** Exact CPU publication matching, including internal roots and independent lobe invalidation. */
 export function resolveAppearanceMaterialProducts(
   source: CompiledAppearanceGraph,
-  products: readonly AppearanceAssetPackage[],
+  products: readonly AppearanceAssetPackage[]
 ): AppearanceProductResolution {
   const bindings: AppearanceProductBinding[] = [],
     reused: string[] = [],
@@ -44,7 +44,7 @@ export function resolveAppearanceMaterialProducts(
   const selectors = new Map<string, number>();
   if (products.some((product) => product.kind === "reevaluated-mip-fields")) {
     source.instructions.forEach((_instruction, ref) =>
-      selectors.set(appearanceFieldIdentity(source, [ref]).key, ref),
+      selectors.set(appearanceFieldIdentity(source, [ref]).key, ref)
     );
   }
   for (const asset of products) {
@@ -83,6 +83,6 @@ export function resolveAppearanceMaterialProducts(
   return Object.freeze({
     program: bindAppearanceProducts(source, bindings),
     reused: Object.freeze(reused),
-    stale: Object.freeze(stale),
+    stale: Object.freeze(stale)
   });
 }

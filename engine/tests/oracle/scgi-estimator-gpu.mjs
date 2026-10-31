@@ -165,7 +165,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     query = await ScgiQueryScene.create(
       device,
       { deviceEpoch: 1, originEpoch: 1, primitiveCapacity: 8, maximumBytes: 8 * 1024 ** 2, subgroup: false },
-      { nativeMaterials: native, virtualGeometry: products },
+      { nativeMaterials: native, virtualGeometry: products, instanceHandle: handle },
       scene,
       [product.residency]
     );
@@ -612,7 +612,7 @@ export async function runScgiEstimatorGpuOracle(device) {
           subgroup: false,
           ...(domain ? { domain } : {})
         },
-        { nativeMaterials: native, virtualGeometry: products },
+        { nativeMaterials: native, virtualGeometry: products, instanceHandle: handle },
         scene,
         [product.residency]
       );
@@ -896,33 +896,42 @@ export async function runScgiEstimatorGpuOracle(device) {
       );
       shadowWindows.push({ batchRays, rays: result.estimate[4] });
     }
-      const secondDirectional = new DirectionalLight();
-      secondDirectional.setDirection([0, 0, 1]);
-      secondDirectional.intensity = 1;
-      lights.source.add(secondDirectional);
-      update = scgiCommand(graphics);
-      lights.update(update);
-      update.finish();
-      await update.gpuDone;
-      let multiLightReference;
-      for (const batchRays of [7, 1024]) {
-        const alternate = await createEstimator({}, {
-          hemisphereSamples: 256, connectionSamples: 1, lightSamples: 1, batchRays
-        });
-        retained.push(alternate);
-        const result = await run(alternate, { before: resetSerial });
-        assert.equal(result.u[2], 1);
-        multiLightReference ??= result;
-        for (let i = 0; i < 12; i++) assert.equal(result.f[i], multiLightReference.f[i], `two-light shadow window term ${i}`);
-        assert.equal(result.estimate[4], directionalLit.estimate[4] * 2);
-        assert.ok(Math.abs(evaluate(result.f)[0] - evaluate(directionalLit.f)[0] * 1.5) < 1e-5,
-          "two light contributions retain full energy across shadow windows");
-      }
-      lights.source.remove(secondDirectional);
-      update = scgiCommand(graphics);
-      lights.update(update);
-      update.finish();
-      await update.gpuDone;
+    const secondDirectional = new DirectionalLight();
+    secondDirectional.setDirection([0, 0, 1]);
+    secondDirectional.intensity = 1;
+    lights.source.add(secondDirectional);
+    update = scgiCommand(graphics);
+    lights.update(update);
+    update.finish();
+    await update.gpuDone;
+    let multiLightReference;
+    for (const batchRays of [7, 1024]) {
+      const alternate = await createEstimator(
+        {},
+        {
+          hemisphereSamples: 256,
+          connectionSamples: 1,
+          lightSamples: 1,
+          batchRays
+        }
+      );
+      retained.push(alternate);
+      const result = await run(alternate, { before: resetSerial });
+      assert.equal(result.u[2], 1);
+      multiLightReference ??= result;
+      for (let i = 0; i < 12; i++)
+        assert.equal(result.f[i], multiLightReference.f[i], `two-light shadow window term ${i}`);
+      assert.equal(result.estimate[4], directionalLit.estimate[4] * 2);
+      assert.ok(
+        Math.abs(evaluate(result.f)[0] - evaluate(directionalLit.f)[0] * 1.5) < 1e-5,
+        "two light contributions retain full energy across shadow windows"
+      );
+    }
+    lights.source.remove(secondDirectional);
+    update = scgiCommand(graphics);
+    lights.update(update);
+    update.finish();
+    await update.gpuDone;
     retained.push(estimator);
     estimator = null;
     await replaceScene([1, 1, 1], [0, 0, 0], { blocker: true });

@@ -1,14 +1,7 @@
 import assert from "node:assert/strict";
-import { GpuScene } from "../../.test-dist/gpu/GpuScene.js";
+import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
 import { GpuNativeMaterialScene } from "../../.test-dist/gpu/GpuNativeMaterialScene.js";
-import { AppearanceProgramRegistry } from "../../.test-dist/gpu/AppearanceProgramRegistry.js";
-import {
-  ShaderModuleCache,
-  PipelineLayoutCache,
-  RenderPipelineCache,
-} from "../../.test-dist/gpu/GPUDescriptorCaches.js";
-import { GPUSamplerCache } from "../../.test-dist/gpu/GPUSamplerCache.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
@@ -16,7 +9,7 @@ import { ScgiQueryArena } from "../../.test-dist/render/gi/ScgiQueryArena.js";
 import { ScgiQueryScene } from "../../.test-dist/render/gi/ScgiQueryScene.js";
 import { ScgiQueryBatch } from "../../.test-dist/render/gi/ScgiQueryBatch.js";
 import { triangleProductFixture } from "../helpers/geometry-product-fixture.mjs";
-import { scgiGraphics, scgiCommand } from "./scgi-fixture.mjs";
+import { scgiCommand } from "./scgi-fixture.mjs";
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
@@ -50,7 +43,7 @@ function triangle(origin, direction, vertices, tMin, tMax) {
   if (t < tMin || t > tMax) return null;
   const relative = sub(
     origin.map((v, i) => v + t * direction[i]),
-    vertices[0],
+    vertices[0]
   );
   const a = dot(e1, e1),
     b = dot(e1, e2),
@@ -61,17 +54,14 @@ function triangle(origin, direction, vertices, tMin, tMax) {
 }
 
 export async function runScgiQueryGpuOracle(device) {
-  const graphics = scgiGraphics(device);
-  graphics.appearance_programs = new AppearanceProgramRegistry(device);
-  graphics.samplers = new GPUSamplerCache(device);
-  graphics.render_pipelines = new RenderPipelineCache(
-    device,
-    new PipelineLayoutCache(device),
-    new ShaderModuleCache(device),
-  );
-  // No sampled textures in this fixture. VT has a separate real atlas oracle.
-  graphics.texture_residency = { virtualTextures: null, retainQuery: () => ({ valid: true, release() {} }) };
-  const scene = new GpuScene(device, {});
+  const graphics = new GraphicsContext(device);
+  const commands = [];
+  const createCommand = () => {
+    const value = scgiCommand(graphics);
+    commands.push(value);
+    return value;
+  };
+  const scene = graphics.gpu_scene;
   const products = new GeometryProductMultiRuntimeV1(device);
   const buffers = [],
     scenes = [],
@@ -91,10 +81,10 @@ export async function runScgiQueryGpuOracle(device) {
           pageId,
           bytes: page.slice().buffer,
           decodedHash128: hash,
-          decodedPageHash128: hash,
+          decodedPageHash128: hash
         };
       },
-      release() {},
+      release() {}
     });
     const material = new StandardMaterial(),
       alpha = new StandardMaterial();
@@ -123,7 +113,7 @@ export async function runScgiQueryGpuOracle(device) {
     flags[83] = 1 | 16;
     const materials = new Uint32Array(count);
     materials.fill(1, 81);
-    const upload = scgiCommand(graphics);
+    const upload = createCommand();
     const handle = scene.instantiate(
       {
         count,
@@ -131,7 +121,7 @@ export async function runScgiQueryGpuOracle(device) {
         virtualGeometry: {
           productTableSlot: product.productTableSlot,
           productGeneration: product.productGeneration,
-          assetCount: 1,
+          assetCount: 1
         },
         geometryIndices: new Uint32Array(count).fill(product.assetReferenceBegin),
         materialHandles: materials,
@@ -139,22 +129,35 @@ export async function runScgiQueryGpuOracle(device) {
         flags,
         boundsSpheres: new Float32Array(count * 4).fill(1),
         boundsMin: new Float32Array(Array.from({ length: count }, () => [-0.5, -0.5, 0]).flat()),
-        boundsMax: new Float32Array(Array.from({ length: count }, () => [0.5, 0.5, 0]).flat()),
+        boundsMax: new Float32Array(Array.from({ length: count }, () => [0.5, 0.5, 0]).flat())
       },
-      upload,
+      upload
     );
+    const textureStage = graphics.texture_residency.stage([alpha, material], upload);
     native = new GpuNativeMaterialScene(
       graphics,
       [
-        { materialSlot: 0, material: alpha, graph: graph(0), textureBindingSetId: 0, textureRefs: new Map() },
-        { materialSlot: 1, material, graph: graph(1), textureBindingSetId: 0, textureRefs: new Map() },
+        {
+          materialSlot: 0,
+          material: alpha,
+          graph: graph(0),
+          textureBindingSetId: textureStage.materialBindingSetIds.get(alpha),
+          textureRefs: textureStage.materialTextureRoutingRefs.get(alpha)
+        },
+        {
+          materialSlot: 1,
+          material,
+          graph: graph(1),
+          textureBindingSetId: textureStage.materialBindingSetIds.get(material),
+          textureRefs: textureStage.materialTextureRoutingRefs.get(material)
+        }
       ],
-      () => [{ id: 0, generation: 1, textureBanks: [] }],
+      () => textureStage.bindings.bindingSets,
       new Map(),
       new Map(),
       upload,
       true,
-      false,
+      false
     );
     await native.ready;
     upload.finish();
@@ -165,11 +168,11 @@ export async function runScgiQueryGpuOracle(device) {
       assert.ok(performance.now() < deadline, "Native query projection preparation timed out");
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
-    const prepare = scgiCommand(graphics);
+    const prepare = createCommand();
     native.prepareFrame(prepare);
     prepare.finish();
     await prepare.gpuDone;
-    const runtime = { nativeMaterials: native, virtualGeometry: products };
+    const runtime = { nativeMaterials: native, virtualGeometry: products, instanceHandle: handle };
     const profile = {
       deviceEpoch: 1,
       originEpoch: 0,
@@ -177,7 +180,7 @@ export async function runScgiQueryGpuOracle(device) {
       maximumBytes: 16 * 1024 ** 2,
       subgroup: false,
       directorySegmentBytes: 160,
-      domain: { min: [-20, -20, -20], max: [20, 20, 20] },
+      domain: { min: [-20, -20, -20], max: [20, 20, 20] }
     };
     const create = async (previous) => {
       const value = await ScgiQueryScene.create(
@@ -189,7 +192,7 @@ export async function runScgiQueryGpuOracle(device) {
         undefined,
         undefined,
         undefined,
-        previous,
+        previous
       );
       scenes.push(value);
       return value;
@@ -201,7 +204,7 @@ export async function runScgiQueryGpuOracle(device) {
     const allocate = (size, usage) => {
       const buffer = device.createBuffer({
         size,
-        usage: usage | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        usage: usage | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
       buffers.push(buffer);
       return buffer;
@@ -234,7 +237,7 @@ export async function runScgiQueryGpuOracle(device) {
       [7, [0, 0, -1, 0.001, 0, 0, -1, 10]],
       [8, [0, 0, 1, 0, 0, 0, -1e-20, 10]],
       [9, [0, 0, 1, 0, 0, 0, -1e20, 10]],
-      [10, [NaN, 0, 1, 0, 0, 0, -1, 10]],
+      [10, [NaN, 0, 1, 0, 0, 0, -1, 10]]
     ])
       rf.set(ray, i * 12);
     const settings = {
@@ -247,7 +250,7 @@ export async function runScgiQueryGpuOracle(device) {
       camera: [2, 3, 4],
       coneWidth: 0.01,
       coneSpread: 0.001,
-      count: { buffer: gpuCount, byteOffset: 0 },
+      count: { buffer: gpuCount, byteOffset: 0 }
     };
     const query = await ScgiQueryBatch.create(device, first, settings);
     batches.push(query);
@@ -257,19 +260,19 @@ export async function runScgiQueryGpuOracle(device) {
       const pass = command.gpu_encoder.beginComputePass({
         timestampWrites: {
           querySet,
-          ...(end ? { endOfPassWriteIndex: index } : { beginningOfPassWriteIndex: index }),
-        },
+          ...(end ? { endOfPassWriteIndex: index } : { beginningOfPassWriteIndex: index })
+        }
       });
       pass.end();
     };
-    const buildCommand = scgiCommand(graphics);
+    const buildCommand = createCommand();
     buildCommand.uploadRegions([
       { destination: batch, destinationOffset: 0, bytes: new Uint8Array(rays) },
       {
         destination: gpuCount,
         destinationOffset: 0,
-        bytes: new Uint8Array(new Uint32Array([rayCount]).buffer),
-      },
+        bytes: new Uint8Array(new Uint32Array([rayCount]).buffer)
+      }
     ]);
     stamp(buildCommand, 0);
     first.encode(buildCommand);
@@ -285,7 +288,7 @@ export async function runScgiQueryGpuOracle(device) {
     const local = [
       [-0.5, -0.5, 0],
       [0.5, -0.5, 0],
-      [0, 0.5, 0],
+      [0, 0.5, 0]
     ];
     for (let ray = 0; ray < rayCount; ray++) {
       if (ray === 3 || ray === 10) {
@@ -311,12 +314,12 @@ export async function runScgiQueryGpuOracle(device) {
         assert.ok(Math.abs(f[ray * 8] - expected.t) < 1e-5);
         assert.ok(Math.abs(f[ray * 8 + 1] - expected.u) < 1e-5);
         assert.ok(Math.abs(f[ray * 8 + 2] - expected.v) < 1e-5);
-        assert.equal(u[ray * 8 + 4], scene.range(handle).start + expected.instance);
+        assert.equal(u[ray * 8 + 4], expected.instance);
         assert.equal(u[ray * 8 + 7], Number(expected.front));
       }
     }
     const routeValues = new Uint32Array(
-      await bytes(device, graphics, query.routeCounters, 0, query.routeCounters.size),
+      await bytes(device, graphics, query.routeCounters, 0, query.routeCounters.size)
     );
     assert.ok(routeValues[0] < rayCount, "spatial routing excludes unrelated rays");
     assert.ok(routeValues[1] > 0 && routeValues[2] > 0, "diagnostics observe actual node and triangle work");
@@ -329,10 +332,10 @@ export async function runScgiQueryGpuOracle(device) {
       ...settings,
       output: geometryOutput,
       outputStride: 96,
-      kind: "geometry",
+      kind: "geometry"
     });
     batches.push(geometryQuery);
-    const geometric = scgiCommand(graphics);
+    const geometric = createCommand();
     geometryQuery.encode(geometric);
     geometric.finish();
     await geometric.gpuDone;
@@ -340,7 +343,7 @@ export async function runScgiQueryGpuOracle(device) {
     assert.deepEqual(
       [...geometryValues.subarray(0, 8)],
       Array(8).fill(0),
-      "geometry-only closest does not evaluate camera-dependent diffuse or emission",
+      "geometry-only closest does not evaluate camera-dependent diffuse or emission"
     );
     assert.equal(geometryValues[11], 1);
     assert.deepEqual([...geometryValues.subarray(12, 15)], [0, 0, -1]);
@@ -353,9 +356,9 @@ export async function runScgiQueryGpuOracle(device) {
     assert.equal(
       unchanged.arenas[0].buffer,
       first.arenas[0].buffer,
-      "rigid scene publications share packed AS and positions",
+      "rigid scene publications share packed AS and positions"
     );
-    const unchangedCommand = scgiCommand(graphics);
+    const unchangedCommand = createCommand();
     unchanged.encode(unchangedCommand);
     unchangedCommand.finish();
     await unchangedCommand.gpuDone;
@@ -363,17 +366,17 @@ export async function runScgiQueryGpuOracle(device) {
     assert.equal(clean[8], 0, "GPU dirty policy skips unchanged topology");
     const moved = [...identity];
     moved[14] = -1.5;
-    const patch = scgiCommand(graphics);
+    const patch = createCommand();
     scene.patch(
       handle,
       { frameId: 1, transforms: { indices: new Uint32Array([81]), transforms: new Float32Array(moved) } },
-      patch,
+      patch
     );
     patch.finish();
     await patch.gpuDone;
     transforms.set(moved, 81 * 16);
     const update = await create(unchanged);
-    const updateCommand = scgiCommand(graphics);
+    const updateCommand = createCommand();
     stamp(updateCommand, 2);
     update.encode(updateCommand);
     stamp(updateCommand, 3, true);
@@ -386,13 +389,13 @@ export async function runScgiQueryGpuOracle(device) {
     batches.push(queryUpdated);
     let previousResult;
     for (const actual of [1, 0, rayCount + 1, rayCount]) {
-      const command = scgiCommand(graphics);
+      const command = createCommand();
       command.uploadRegions([
         {
           destination: gpuCount,
           destinationOffset: 0,
-          bytes: new Uint8Array(new Uint32Array([actual]).buffer),
-        },
+          bytes: new Uint8Array(new Uint32Array([actual]).buffer)
+        }
       ]);
       queryUpdated.encode(command);
       command.finish();
@@ -406,16 +409,16 @@ export async function runScgiQueryGpuOracle(device) {
         assert.equal(
           new Float32Array(result.buffer)[0],
           2.5,
-          "updated rigid transform consumed by traversal",
+          "updated rigid transform consumed by traversal"
         );
       previousResult = result;
     }
     const any = await ScgiQueryBatch.create(device, update, {
       ...settings,
-      anyHit: true,
+      anyHit: true
     });
     batches.push(any);
-    const shadow = scgiCommand(graphics);
+    const shadow = createCommand();
     any.encode(shadow);
     shadow.finish();
     await shadow.gpuDone;
@@ -423,7 +426,7 @@ export async function runScgiQueryGpuOracle(device) {
     assert.equal(shadowResult[1 * 8 + 3], 0, "accepted backface can occlude without fake diffuse response");
     assert.equal(shadowResult[3 * 8 + 3], 5, "occlusion still rejects malformed rays");
     const resolved = allocate(48, GPUBufferUsage.QUERY_RESOLVE);
-    const resolve = scgiCommand(graphics);
+    const resolve = createCommand();
     resolve.gpu_encoder.resolveQuerySet(querySet, 0, 6, resolved, 0);
     resolve.finish();
     await resolve.gpuDone;
@@ -431,24 +434,24 @@ export async function runScgiQueryGpuOracle(device) {
     const gpuMs = {
       build: Number(timestamps[1] - timestamps[0]) / 1e6,
       update: Number(timestamps[3] - timestamps[2]) / 1e6,
-      query: Number(timestamps[5] - timestamps[4]) / 1e6,
+      query: Number(timestamps[5] - timestamps[4]) / 1e6
     };
     const warm = [];
     for (const [name, actual, x] of [
       ["alpha-dense", rayCount, 0],
       ["alpha-one", 1, 0],
       ["opaque-one", 1, -2],
-      ["empty", 0, 0],
+      ["empty", 0, 0]
     ]) {
-      const command = scgiCommand(graphics);
+      const command = createCommand();
       rf[0] = x;
       command.uploadRegions([
         {
           destination: gpuCount,
           destinationOffset: 0,
-          bytes: new Uint8Array(new Uint32Array([actual]).buffer),
+          bytes: new Uint8Array(new Uint32Array([actual]).buffer)
         },
-        { destination: batch, destinationOffset: 0, bytes: new Uint8Array(rays, 0, 48) },
+        { destination: batch, destinationOffset: 0, bytes: new Uint8Array(rays, 0, 48) }
       ]);
       stamp(command, 6);
       queryUpdated.encode(command);
@@ -460,31 +463,31 @@ export async function runScgiQueryGpuOracle(device) {
       warm.push({ name, actual, milliseconds: Number(sample[1] - sample[0]) / 1e6 });
     }
     // Active membership changes cannot reuse a refit-only topology.
-    const hide = scgiCommand(graphics);
+    const hide = createCommand();
     scene.patch(
       handle,
       { frameId: 2, visibility: { indices: new Uint32Array([83]), flags: new Uint32Array([0]) } },
-      hide,
+      hide
     );
     hide.finish();
     await hide.gpuDone;
     const changedMembership = await create(update);
-    const rebuild = scgiCommand(graphics);
+    const rebuild = createCommand();
     changedMembership.encode(rebuild);
     rebuild.finish();
     await rebuild.gpuDone;
     const rebuiltHeader = new Uint32Array(
-      await bytes(device, graphics, changedMembership.arenas[0].routes[0].tlas, 0, 64),
+      await bytes(device, graphics, changedMembership.arenas[0].routes[0].tlas, 0, 64)
     );
     assert.equal(rebuiltHeader[8], 3, "GPU membership change requires rebuild");
     assert.equal(rebuiltHeader[0], 2, "complete compact window excludes exactly one inactive slot");
     const abandoned = await create(changedMembership);
-    const cancel = scgiCommand(graphics);
+    const cancel = createCommand();
     abandoned.encode(cancel);
     cancel.abort(new Error("SCGI-5 update abort fixture"));
     assert.equal(abandoned.valid, false);
     const retry = await create(changedMembership);
-    const retryCommand = scgiCommand(graphics);
+    const retryCommand = createCommand();
     retry.encode(retryCommand);
     retryCommand.finish();
     await retryCommand.gpuDone;
@@ -504,20 +507,21 @@ export async function runScgiQueryGpuOracle(device) {
           pageId,
           bytes: extraFixture.page.slice().buffer,
           decodedHash128: hash,
-          decodedPageHash128: hash,
+          decodedPageHash128: hash
         };
       },
-      release() {},
+      release() {}
     });
-    const extraUpload = scgiCommand(graphics);
-    const extraHandle = scene.instantiate(
+    const extraUpload = createCommand();
+    scene.append(
+      handle,
       {
         count: 2,
         geometryHandles: [],
         virtualGeometry: {
           productTableSlot: extraProduct.productTableSlot,
           productGeneration: extraProduct.productGeneration,
-          assetCount: 1,
+          assetCount: 1
         },
         geometryIndices: new Uint32Array(2).fill(extraProduct.assetReferenceBegin),
         materialHandles: new Uint32Array(2).fill(1),
@@ -525,28 +529,34 @@ export async function runScgiQueryGpuOracle(device) {
         flags: new Uint32Array([1, 1]),
         boundsSpheres: new Float32Array(8).fill(1),
         boundsMin: new Float32Array([-0.5, -0.5, 0, -0.5, -0.5, 0]),
-        boundsMax: new Float32Array([0.5, 0.5, 0, 0.5, 0.5, 0]),
+        boundsMax: new Float32Array([0.5, 0.5, 0, 0.5, 0.5, 0])
       },
-      extraUpload,
+      materials,
+      extraUpload
     );
     extraUpload.finish();
     await extraUpload.gpuDone;
     const multi = await ScgiQueryScene.create(device, profile, runtime, scene, [
       product.residency,
-      extraProduct.residency,
+      extraProduct.residency
     ]);
     scenes.push(multi);
     assert.equal(multi.geometries.length, 2, "complete multi-Product geometry publication");
     const sharedShardCapacity = Math.max(...multi.geometries.map((geometry) => geometry.primitiveCount));
     assert.ok(
       multi.blasPlan.primitiveCapacity >= sharedShardCapacity && multi.blasPlan.primitiveCapacity <= 4096,
-      "shared build ceiling follows the largest admitted shard within the bounded size class",
+      "shared build ceiling follows the largest admitted shard within the bounded size class"
     );
     for (const geometry of multi.geometries) {
-      assert.equal(geometry.entry.plan.primitiveCapacity, geometry.primitiveCount,
-        "persistent BLAS capacity follows its chunk, not the shared build ceiling");
-      assert.ok(geometry.entry.buffer.size <= multi.blasPlan.hierarchy.bytes,
-        "persistent BLAS capacity stays within the shared build ceiling");
+      assert.equal(
+        geometry.entry.plan.primitiveCapacity,
+        geometry.primitiveCount,
+        "persistent BLAS capacity follows its chunk, not the shared build ceiling"
+      );
+      assert.ok(
+        geometry.entry.buffer.size <= multi.blasPlan.hierarchy.bytes,
+        "persistent BLAS capacity stays within the shared build ceiling"
+      );
     }
     for (const arena of multi.arenas) arena.destroy();
     multi.arenas.length = 0;
@@ -559,17 +569,17 @@ export async function runScgiQueryGpuOracle(device) {
           multi.transforms,
           multi.materialPublication,
           false,
-          profile.domain,
-        ),
+          profile.domain
+        )
       );
     }
     const multiQuery = await ScgiQueryBatch.create(device, multi, settings);
     batches.push(multiQuery);
-    const multiple = scgiCommand(graphics);
+    const multiple = createCommand();
     rf.set([0, 0, 1, 0, 0, 0, -1, 10], 0);
     multiple.uploadRegions([
       { destination: gpuCount, destinationOffset: 0, bytes: new Uint8Array(new Uint32Array([1]).buffer) },
-      { destination: batch, destinationOffset: 0, bytes: new Uint8Array(rays, 0, 48) },
+      { destination: batch, destinationOffset: 0, bytes: new Uint8Array(rays, 0, 48) }
     ]);
     multi.encode(multiple);
     multiQuery.encode(multiple);
@@ -578,13 +588,9 @@ export async function runScgiQueryGpuOracle(device) {
     const multiHit = new Uint32Array(await bytes(device, graphics, batch, rayCount * 48, 32));
     assert.equal(multiHit[3], 0);
     assert.equal(new Float32Array(multiHit.buffer)[0], 1, "global closest merges both physical arenas");
-    assert.equal(
-      multiHit[4],
-      scene.range(extraHandle).start,
-      "equal-t deterministically chooses the first stable scene slot",
-    );
+    assert.equal(multiHit[4], count, "equal-t deterministically chooses the first stable source ordinal");
     const multiCounters = new Uint32Array(
-      await bytes(device, graphics, multiQuery.routeCounters, 0, multiQuery.routeCounters.size),
+      await bytes(device, graphics, multiQuery.routeCounters, 0, multiQuery.routeCounters.size)
     );
     assert.ok(multiCounters.filter((_, i) => i % 8 === 0).some((value) => value > 0));
     return {
@@ -607,9 +613,12 @@ export async function runScgiQueryGpuOracle(device) {
       updatedBatchCost: queryUpdated.cost,
       gpuMs,
       warm,
-      scope: "small owner/correctness and coarse GPU cost fixture; no full Renderer performance claim",
+      scope: "small owner/correctness and coarse GPU cost fixture; no full Renderer performance claim"
     };
   } finally {
+    for (const pending of commands) {
+      if (!pending.closed) pending.abort(new Error("Query oracle cleanup"));
+    }
     await device.queue.onSubmittedWorkDone();
     for (const query of batches) query.destroy();
     for (const scene of scenes) {
@@ -621,8 +630,6 @@ export async function runScgiQueryGpuOracle(device) {
     scene.destroy();
     querySet?.destroy();
     for (const buffer of buffers) buffer.destroy();
-    graphics.appearance_programs.destroy();
-    graphics.buffer_allocator_main.destroy();
-    graphics.buffer_allocator_staging.destroy();
+    graphics.destroy();
   }
 }

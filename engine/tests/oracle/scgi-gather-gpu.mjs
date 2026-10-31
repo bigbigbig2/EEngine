@@ -6,8 +6,7 @@ import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
-import { cookSceneGeometryProductV1 } from "../../.test-dist/assets/geometry-product/SceneGeometryCanonicalizerV1.js";
-import { createDefaultWebGeometryCookerModule } from "../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js";
+
 import { DrawSide } from "../../.test-dist/material/enums.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { SCGI_GATHER_MATH_WGSL } from "../../.test-dist/render/gi/ScgiGatherLayout.js";
@@ -22,7 +21,7 @@ import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext
 async function readBuffer(device, source) {
   const read = device.createBuffer({
     size: source.size,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
   });
   const encoder = device.createCommandEncoder();
   encoder.copyBufferToBuffer(source, 0, read, 0, source.size);
@@ -40,12 +39,12 @@ async function readSource(lab) {
   const pitch = Math.ceil((source.width * 16) / 256) * 256;
   const read = device.createBuffer({
     size: pitch * source.height,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
   });
   const encoder = device.createCommandEncoder();
   encoder.copyTextureToBuffer({ texture: source }, { buffer: read, bytesPerRow: pitch }, [
     source.width,
-    source.height,
+    source.height
   ]);
   device.queue.submit([encoder.finish()]);
   await read.mapAsync(GPUMapMode.READ);
@@ -111,7 +110,7 @@ async function checkSource(lab) {
   const publication = lab.frame.scgi.publication;
   const anchors = new Float32Array(await readBuffer(lab.renderer.device, publication.anchors[0].buffer));
   const field = new Uint32Array(
-    await readBuffer(lab.renderer.device, publication.candidateWorldField.segments[0].buffer),
+    await readBuffer(lab.renderer.device, publication.candidateWorldField.segments[0].buffer)
   );
   let checked = 0,
     shadowed = 0,
@@ -144,30 +143,30 @@ async function checkSource(lab) {
       direction = delta.map((x) => x / distance);
     const origin = p.map((x, axis) => x + n[axis] * 0.0001);
     const blocked = lab.referenceBoxes.some(
-      (candidate) => boxIntersection(origin, direction, candidate) < distance - 0.001,
+      (candidate) => boxIntersection(origin, direction, candidate) < distance - 0.001
     );
     const cosine = Math.max(
       0,
-      n.reduce((sum, x, axis) => sum + x * direction[axis], 0),
+      n.reduce((sum, x, axis) => sum + x * direction[axis], 0)
     );
     const attenuation = Math.max(0, 1 - (distance / 15) ** 4) ** 2 / distance ** 2;
     const direct = blocked ? 0 : lab.light.intensity * attenuation * cosine;
     const diffuse = [mat.diffuse_color.r, mat.diffuse_color.g, mat.diffuse_color.b].map(
-      (v) => (v * (1 - mat.metallic_factor)) / Math.PI,
+      (v) => (v * (1 - mat.metallic_factor)) / Math.PI
     );
     const emission = [mat.emissive_factor.r, mat.emissive_factor.g, mat.emissive_factor.b];
     for (let channel = 0; channel < 3; channel++) {
       const world = Math.max(
         0,
         c[channel] / Math.sqrt(4 * Math.PI) +
-          Math.sqrt(3 / (4 * Math.PI)) * n.reduce((sum, x, axis) => sum + x * c[3 + axis * 3 + channel], 0),
+          Math.sqrt(3 / (4 * Math.PI)) * n.reduce((sum, x, axis) => sum + x * c[3 + axis * 3 + channel], 0)
       );
       const expected = emission[channel] + diffuse[channel] * (world + direct);
       const error = Math.abs(source[pixel * 4 + channel] - expected);
       maximumError = Math.max(maximumError, error);
       assert.ok(
         error < 0.002 + Math.abs(expected) * 0.002,
-        `diffuse source analytic mismatch pixel=${pixel} channel=${channel} actual=${source[pixel * 4 + channel]} expected=${expected}, blocked=${blocked}`,
+        `diffuse source analytic mismatch pixel=${pixel} channel=${channel} actual=${source[pixel * 4 + channel]} expected=${expected}, blocked=${blocked}`
       );
     }
     checked++;
@@ -178,7 +177,7 @@ async function checkSource(lab) {
   }
   assert.ok(
     checked > 100 && shadowed > 0 && lit > 0 && metallic > 0 && emissive > 0,
-    `source coverage ${JSON.stringify({ checked, shadowed, lit, metallic, emissive })}`,
+    `source coverage ${JSON.stringify({ checked, shadowed, lit, metallic, emissive })}`
   );
   return {
     checked,
@@ -191,7 +190,7 @@ async function checkSource(lab) {
     mapped,
     produced,
     missingShadow: work[12],
-    qualifiedReuse: work[13],
+    qualifiedReuse: work[13]
   };
 }
 
@@ -233,14 +232,14 @@ export async function scgiLabReference(lab) {
         phi = sample * 2.399963229728653,
         r = Math.sqrt(1 - z * z);
       const direction = n.map(
-        (x, axis) => x * z + tangent[axis] * r * Math.cos(phi) + bitangent[axis] * r * Math.sin(phi),
+        (x, axis) => x * z + tangent[axis] * r * Math.cos(phi) + bitangent[axis] * r * Math.sin(phi)
       );
       const origin = p.map((x, axis) => x + n[axis] * 0.00003);
       const distance = Math.min(...lab.referenceBoxes.map((box) => boxIntersection(origin, direction, box)));
       if (!(distance < gather.settings.gatherDistance)) continue;
       const hit = origin.map((x, axis) => x + direction[axis] * distance);
       const clip = [0, 1, 2, 3].map(
-        (row) => vp[row] * hit[0] + vp[4 + row] * hit[1] + vp[8 + row] * hit[2] + vp[12 + row],
+        (row) => vp[row] * hit[0] + vp[4 + row] * hit[1] + vp[8 + row] * hit[2] + vp[12 + row]
       );
       if (!(clip[3] > 0)) continue;
       const x = Math.floor((((clip[0] / clip[3]) * 0.5 + 0.5) * publication.extent[0]) / 2);
@@ -263,7 +262,7 @@ export async function scgiLabReference(lab) {
       (channel) =>
         probes[at + channel] / Math.sqrt(4 * Math.PI) +
         Math.sqrt(3 / (4 * Math.PI)) *
-          n.reduce((sum, value, axis) => sum + value * probes[at + 3 + axis * 3 + channel], 0),
+          n.reduce((sum, value, axis) => sum + value * probes[at + 3 + axis * 3 + channel], 0)
     );
     for (let channel = 0; channel < 3; channel++) {
       beforeSquared += delta[channel] ** 2;
@@ -281,7 +280,7 @@ export async function scgiLabReference(lab) {
     withGatherRmse: Math.sqrt(afterSquared / (checked * 3)),
     scope:
       "independent analytic box visibility + published diffuse source; paired near-field L1 target, not full path-traced GI",
-    details,
+    details
   };
 }
 
@@ -329,7 +328,7 @@ export async function scgiLabData(lab) {
     negative,
     confidence: confidence / Math.max(1, valid),
     residualValid,
-    residualEnergy,
+    residualEnergy
   };
 }
 
@@ -360,8 +359,8 @@ export async function createScgiLab(context, width = 160, height = 120, quality 
       gatherBatchRays: 1024,
       gatherDirections: 64,
       gatherDistance: 3,
-      gatherTile: 8,
-    },
+      gatherTile: 8
+    }
   });
   await renderer.initialize(context ? { context } : {});
   renderer.resize(width, height);
@@ -419,13 +418,8 @@ export async function createScgiLab(context, width = 160, height = 120, quality 
     };
   };
   observeNative();
-  const product = await cookSceneGeometryProductV1(scene, {
-    module: await createDefaultWebGeometryCookerModule(),
-    producerId: "scgi-lab",
-    producerVersion: "9",
-    maxDecodedProductBytes: 64 * 1024 ** 2,
-  });
-  await renderer.uploadCookedSceneProduct(scene, product);
+
+  await renderer.prepare(scene);
   const tick = async () => {
     const initial = renderer.frame_count;
     const deadline = performance.now() + 90000;
@@ -459,7 +453,7 @@ export async function createScgiLab(context, width = 160, height = 120, quality 
     },
     get frame() {
       return nativeFrame;
-    },
+    }
   };
 }
 
@@ -482,7 +476,7 @@ async function checkWindows(lab) {
       dummy,
       undefined,
       [frame.width, frame.height],
-      true,
+      true
     );
     const maximum =
       route === "full"
@@ -496,11 +490,11 @@ async function checkWindows(lab) {
           return {
             minStorageBufferOffsetAlignment: 256,
             maxBufferSize: 256 * 1024 ** 2,
-            maxStorageBufferBindingSize: maximum,
+            maxStorageBufferBindingSize: maximum
           };
         const value = Reflect.get(target, key, target);
         return typeof value === "function" ? value.bind(target) : value;
-      },
+      }
     });
     const directory = new FinalPixelLightingPublication(projected, renderer.graphics);
     const command = GPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
@@ -509,7 +503,7 @@ async function checkWindows(lab) {
         if (key === "device") return projected;
         const value = Reflect.get(target, key, target);
         return typeof value === "function" ? value.bind(target) : value;
-      },
+      }
     });
     const lighting = directory.prepare(
       original.plan.lookupCount,
@@ -517,12 +511,12 @@ async function checkWindows(lab) {
       view,
       undefined,
       [frame.width, frame.height],
-      true,
+      true
     );
     for (const [sourceOffset, targetOffset, bytes] of [
       [0, 0, original.plan.descriptorBytes],
       [original.plan.solarOffset, lighting.plan.solarOffset, original.plan.solarBytes],
-      [original.plan.lookupOffset, lighting.plan.lookupOffset, original.plan.lookupBytes],
+      [original.plan.lookupOffset, lighting.plan.lookupOffset, original.plan.lookupBytes]
     ])
       command.copyBufferToBuffer(original.buffer, sourceOffset, lighting.buffer, targetOffset, bytes);
     renderer._surface.prepareFrameNow({
@@ -532,18 +526,18 @@ async function checkWindows(lab) {
           ? { binding: 2, resource: { buffer: lighting.nativeBuffer } }
           : entry.binding === 9
             ? { binding: 9, resource: { buffer: lighting.ranges } }
-            : entry,
+            : entry
       ),
-      scgi: { ...frame.scgi, lighting, command },
+      scgi: { ...frame.scgi, lighting, command }
     });
     renderer._surface.encode(command.gpu_encoder);
     const read = device.createBuffer({
       size: pitch * frame.height,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
     });
     command.gpu_encoder.copyTextureToBuffer({ texture: frame.output }, { buffer: read, bytesPerRow: pitch }, [
       frame.width,
-      frame.height,
+      frame.height
     ]);
     command.finish();
     renderer._surface.commit(command.gpuDone);
@@ -580,18 +574,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   for (var i = 0u; i < 4u; i++) { c[i] = inputs[at + i].xyz; }
   let p = gather_prediction(c, inputs[at + 4u].xyz, inputs[at + 5u].xyz);
   outputs[id.x] = vec4f(p, 1.0);
-}`,
+}`
   });
   const pipeline = await device.createComputePipelineAsync({
     layout: "auto",
-    compute: { module, entryPoint: "main" },
+    compute: { module, entryPoint: "main" }
   });
   const inputs = new Float32Array(18 * 24);
   const expected = [];
   for (const n of [
     [0, 0, 1],
     [1, 0, 0],
-    [1 / Math.sqrt(3), 1 / Math.sqrt(3), 1 / Math.sqrt(3)],
+    [1 / Math.sqrt(3), 1 / Math.sqrt(3), 1 / Math.sqrt(3)]
   ]) {
     for (const L of [0.01, 10, 1e8]) {
       for (const d of [n, [0.3, 0.4, Math.sqrt(0.75)]]) {
@@ -610,11 +604,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   const source = device.createBuffer({
     size: inputs.byteLength,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
   });
   const output = device.createBuffer({
     size: 18 * 16,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
   });
   device.queue.writeBuffer(source, 0, inputs);
   const encoder = device.createCommandEncoder();
@@ -626,9 +620,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       layout: pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: source } },
-        { binding: 1, resource: { buffer: output } },
-      ],
-    }),
+        { binding: 1, resource: { buffer: output } }
+      ]
+    })
   );
   pass.dispatchWorkgroups(1);
   pass.end();
@@ -655,8 +649,8 @@ async function checkGatherProjection(device) {
     layout: "auto",
     compute: {
       module: device.createShaderModule({ code: scgiGatherWgsl(plan, 0) }),
-      entryPoint: "project",
-    },
+      entryPoint: "project"
+    }
   });
   const settings = new Uint32Array(76);
   settings[7] = count;
@@ -702,7 +696,7 @@ async function checkGatherProjection(device) {
       usage:
         (uniform ? GPUBufferUsage.UNIFORM : GPUBufferUsage.STORAGE) |
         GPUBufferUsage.COPY_DST |
-        GPUBufferUsage.COPY_SRC,
+        GPUBufferUsage.COPY_SRC
     });
     device.queue.writeBuffer(value, 0, data);
     allocated.push(value);
@@ -725,9 +719,9 @@ async function checkGatherProjection(device) {
           { binding: 0, resource: { buffer: params } },
           { binding: 3, resource: { buffer: output } },
           { binding: 4, resource: { buffer: previous } },
-          { binding: 8, resource: { buffer: input } },
-        ],
-      }),
+          { binding: 8, resource: { buffer: input } }
+        ]
+      })
     );
     pass.dispatchWorkgroups(1);
     pass.end();
@@ -743,7 +737,7 @@ async function checkGatherProjection(device) {
   for (let term = 0; term < 4; term++)
     assert.ok(
       Math.abs(projected[term] - reference[term]) < 0.025,
-      `near contact projection vs high-spp term ${term}: ${projected[term]} / ${reference[term]}`,
+      `near contact projection vs high-spp term ${term}: ${projected[term]} / ${reference[term]}`
     );
   // 3/4 missing coverage is zero correction, never accepted-count normalization.
   for (let p = 0; p < probes; p++)
@@ -755,7 +749,7 @@ async function checkGatherProjection(device) {
   for (let term = 0; term < 4; term++)
     assert.ok(
       Math.abs(partial[term] - reference[term] / 4) < 0.025,
-      `partial coverage must retain fixed N, term ${term}`,
+      `partial coverage must retain fixed N, term ${term}`
     );
   for (const resource of allocated) resource.destroy();
   return {
@@ -764,8 +758,7 @@ async function checkGatherProjection(device) {
     reference,
     projected,
     partial,
-    scope:
-      "production SH project kernel; analytic angular contact/color fixture, not whole-room path tracing",
+    scope: "production SH project kernel; analytic angular contact/color fixture, not whole-room path tracing"
   };
 }
 
@@ -775,8 +768,8 @@ async function checkInterpolation(device) {
     layout: "auto",
     compute: {
       module: device.createShaderModule({ code: scgiGatherWgsl(plan, 0) }),
-      entryPoint: "interpolate",
-    },
+      entryPoint: "interpolate"
+    }
   });
   const settings = new Uint32Array(76),
     sf = new Float32Array(settings.buffer);
@@ -809,7 +802,7 @@ async function checkInterpolation(device) {
       usage:
         (uniform ? GPUBufferUsage.UNIFORM : GPUBufferUsage.STORAGE) |
         GPUBufferUsage.COPY_DST |
-        GPUBufferUsage.COPY_SRC,
+        GPUBufferUsage.COPY_SRC
     });
     device.queue.writeBuffer(result, 0, data);
     resources.push(result);
@@ -834,9 +827,9 @@ async function checkInterpolation(device) {
           [1, anchorBuffer],
           [2, fields],
           [3, probeBuffer],
-          [20, output],
-        ].map(([binding, resource]) => ({ binding, resource: { buffer: resource } })),
-      }),
+          [20, output]
+        ].map(([binding, resource]) => ({ binding, resource: { buffer: resource } }))
+      })
     );
     pass.dispatchWorkgroups(1);
     pass.end();
@@ -849,7 +842,7 @@ async function checkInterpolation(device) {
   const decoded = decodeFloat16(valid[0] & 65535) * f[6];
   assert.ok(
     decoded < 0 && Math.abs(decoded + 1e8) / 1e8 < 0.001,
-    "signed HDR residual must preserve negative energy without overflow",
+    "signed HDR residual must preserve negative energy without overflow"
   );
   for (const mode of ["normal", "plane", "identity"]) {
     const original = anchors.slice();
@@ -864,7 +857,7 @@ async function checkInterpolation(device) {
     const rejected = await run();
     assert.ok(
       rejected.every((value) => value === 0),
-      `incompatible ${mode} must reject residual`,
+      `incompatible ${mode} must reject residual`
     );
     anchors.set(original);
   }
@@ -895,13 +888,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   scgi_native_source(pixel, vec3f(material, material * 2.0, material * 3.0),
     0.25, vec3f(material * 5.0), 0.5, vec3f(0.0, 0.0, 1.0), 4u);
   scgi_native_source_sun(pixel, 0.375, true);
-}`,
-      }),
-    },
+}`
+      })
+    }
   });
   const directory = device.createBuffer({
     size: 42 * 4,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
   });
   const ranges = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const u = new Uint32Array(32);
@@ -928,9 +921,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           layout: pipeline.getBindGroupLayout(0),
           entries: [
             { binding: 2, resource: { buffer: directory } },
-            { binding: 9, resource: { buffer: ranges } },
-          ],
-        }),
+            { binding: 9, resource: { buffer: ranges } }
+          ]
+        })
       );
       pass.dispatchWorkgroups(1);
       pass.end();
@@ -940,7 +933,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       assert.deepEqual(
         actual.slice(0, 30),
         words.slice(0, 30),
-        "Native source must not modify world/request inputs",
+        "Native source must not modify world/request inputs"
       );
       if (!requested) {
         assert.ok(actual.slice(30).every((v) => v === 0));
@@ -952,7 +945,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         const expected = 15 + 3 * (channel + 1) * 0.5 * 0.25 * world;
         assert.ok(
           Math.abs(f[34 + channel] - expected) < 0.00002,
-          `exact source/coat/world channel=${channel}`,
+          `exact source/coat/world channel=${channel}`
         );
         assert.equal(f[30 + channel], 1.5 * (channel + 1));
       }
@@ -985,7 +978,7 @@ export async function runScgiGatherGpuOracle() {
   const reference = await scgiLabReference(lab);
   assert.ok(
     reference.probes > 0 && reference.withGatherRmse < reference.worldOnlyRmse,
-    `near-field paired reference must improve with gather: ${JSON.stringify(reference)}`,
+    `near-field paired reference must improve with gather: ${JSON.stringify(reference)}`
   );
   const windows = await checkWindows(lab);
   await lab.tick();
@@ -993,7 +986,7 @@ export async function runScgiGatherGpuOracle() {
   assert.ok(data.accepted > 0, "triangle confirmed source samples must reach probes");
   assert.ok(
     data.residualValid > 0 && data.residualEnergy > 0,
-    "previous residual must reach Native next-frame directory",
+    "previous residual must reach Native next-frame directory"
   );
   const renderer = lab.renderer;
   // Periodic reuse is a distinct production path: a successful period=1
@@ -1013,10 +1006,16 @@ export async function runScgiGatherGpuOracle() {
     }
     reused++;
     assert.ok(frame.previousValid, "period reuse requires committed valid history");
-    assert.deepEqual(new Uint8Array(await readBuffer(renderer.device, frame.candidate)), beforeProbes,
-      "reuse must not integrate the same signed observation again");
-    assert.deepEqual(new Uint8Array(await readBuffer(renderer.device, frame.owner.work)), beforeWork,
-      "Native must not drain stale source requests into work on reuse frames");
+    assert.deepEqual(
+      new Uint8Array(await readBuffer(renderer.device, frame.candidate)),
+      beforeProbes,
+      "reuse must not integrate the same signed observation again"
+    );
+    assert.deepEqual(
+      new Uint8Array(await readBuffer(renderer.device, frame.owner.work)),
+      beforeWork,
+      "Native must not drain stale source requests into work on reuse frames"
+    );
   }
   assert.ok(reused > 0 && updated > 0, "period4 executes both transport and reuse");
   lab.camera.position.x += 0.1;
@@ -1033,16 +1032,16 @@ export async function runScgiGatherGpuOracle() {
   noFeedbackOwner.encode = (frame, ...rest) => {
     const buffers = [
       frame.transaction.publication.candidateWorld.buffer,
-      ...frame.transaction.publication.candidateWorldField.segments.map((segment) => segment.buffer),
+      ...frame.transaction.publication.candidateWorldField.segments.map((segment) => segment.buffer)
     ];
     feedbackCopies = buffers.map((source) => {
       const before = renderer.device.createBuffer({
         size: source.size,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
       });
       const after = renderer.device.createBuffer({
         size: source.size,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
       });
       frame.transaction.command.copyBufferToBuffer(source, 0, before, 0, source.size);
       return { source, before, after };
@@ -1059,7 +1058,7 @@ export async function runScgiGatherGpuOracle() {
     assert.deepEqual(
       new Uint8Array(after.getMappedRange()),
       new Uint8Array(before.getMappedRange()),
-      "Gather must not write world seed/history/cache",
+      "Gather must not write world seed/history/cache"
     );
     before.unmap();
     after.unmap();
@@ -1124,7 +1123,7 @@ export async function runScgiGatherGpuOracle() {
   assert.equal(
     lab.frame.scgi.gather.previousValid,
     false,
-    "lighting change rejects mismatched prediction history",
+    "lighting change rejects mismatched prediction history"
   );
   await lab.tick();
   lab.movingEmitter.localTransform.position.x *= -1;
@@ -1136,7 +1135,7 @@ export async function runScgiGatherGpuOracle() {
   await lab.tick();
   assert.ok(
     lab.frame.scgi.gather && !lab.frame.scgi.gather.previousValid,
-    "recovered device starts without stale residual roles",
+    "recovered device starts without stale residual roles"
   );
   await lab.tick();
   return {
@@ -1159,6 +1158,6 @@ export async function runScgiGatherGpuOracle() {
     enableDisable: true,
     nativeFsr3: true,
     oddResize: true,
-    lightInvalidation: true,
+    lightInvalidation: true
   };
 }

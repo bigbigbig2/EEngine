@@ -1,4 +1,9 @@
-import { beginRendererCapture, finishRendererCapture, ORACLE_DEVTOOLS_BUDGET } from "./diagnostic-fixture.mjs";
+import { productModelFixture } from "../helpers/product-model-fixture.mjs";
+import {
+  beginRendererCapture,
+  finishRendererCapture,
+  ORACLE_DEVTOOLS_BUDGET
+} from "./diagnostic-fixture.mjs";
 import { nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
 import { triangleProductFixture } from "../helpers/geometry-product-fixture.mjs";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
@@ -36,7 +41,8 @@ function distribution(values) {
 async function runCase(count, productCount) {
   const width = 1920,
     height = 1080;
-  const renderer = new Renderer({devtoolsBudget:ORACLE_DEVTOOLS_BUDGET,
+  const renderer = new Renderer({
+    devtoolsBudget: ORACLE_DEVTOOLS_BUDGET,
     autoExposure: false,
     fixedExposure: 1,
     requiredFeatures: ["timestamp-query"]
@@ -45,6 +51,7 @@ async function runCase(count, productCount) {
   const context = canvas.getContext("webgpu");
   check(context, "Scale canvas unavailable");
   let runtime;
+  let modelFixture;
   const buffers = [];
   const errors = [];
   const releases = new Uint32Array(productCount);
@@ -144,11 +151,9 @@ async function runCase(count, productCount) {
     }
     const source = mergeVirtualGeometryProductSceneSourcesV1(parts);
     check(source.count === count, "Incomplete procedural instance union");
-    await renderer.uploadVirtualGeometryScene(scene, source, shards[0].residency, null, undefined, {
-      bindings: runtime.bindings(),
-      assetCount: source.assetCount,
-      multiRuntime: runtime
-    });
+    modelFixture = await productModelFixture(source, runtime.activeResidencies(), runtime);
+    scene.add(...modelFixture.instances);
+    await renderer.prepare(scene);
     const surface = renderer._surface;
     let frame,
       inspectNext = false,
@@ -211,7 +216,7 @@ async function runCase(count, productCount) {
       throw new Error("Scale Scene never became renderable");
     };
     for (let frame = 0; frame < 16; frame++) await tick();
-    beginRendererCapture(renderer,16, { geometryHeaders: true });
+    beginRendererCapture(renderer, 16, { geometryHeaders: true });
     const first = renderer.frame_count,
       cpu = [];
     for (let frame = 0; frame < 16; frame++) {
@@ -219,23 +224,33 @@ async function runCase(count, productCount) {
       cpu.push(await tick());
     }
     inspectNext = false;
-    const timingCapture=await finishRendererCapture(renderer);
-    await Promise.all([captures.work, captures.counters, captures.hdr, captures.winner].map((b) => b.mapAsync(GPUMapMode.READ)));
+    const timingCapture = await finishRendererCapture(renderer);
+    await Promise.all(
+      [captures.work, captures.counters, captures.hdr, captures.winner].map((b) =>
+        b.mapAsync(GPUMapMode.READ)
+      )
+    );
     const workBytes = new Uint8Array(captures.work.getMappedRange());
     const workHeader = new DataView(workBytes.buffer, workBytes.byteOffset, 32);
     const workWritten = workHeader.getUint32(4, true);
     const work = new Uint32Array(workBytes.buffer, workBytes.byteOffset, workBytes.byteLength / 4);
     const sampledCounterBytes = captures.counters.getMappedRange().slice(0);
     const sampledCounters = new Uint32Array(sampledCounterBytes);
-    check(workWritten === count && workHeader.getUint32(16, true) === 0 && workHeader.getUint32(24, true) === 0,
-      `Scale work incomplete: ${workWritten}/${count}`);
+    check(
+      workWritten === count && workHeader.getUint32(16, true) === 0 && workHeader.getUint32(24, true) === 0,
+      `Scale work incomplete: ${workWritten}/${count}`
+    );
     const workInstances = new Set();
-    const instanceBegin = renderer.graphics.render_world.runtime(scene).instanceBegin;
+    const activeSlots = new Set(
+      renderer.graphics.gpu_scene.domain(
+        renderer.graphics.render_world.runtime(scene).instanceHandle
+      ).physicalSlots
+    );
     for (let slot = 0; slot < count; slot++) {
       const instance = work[8 + slot * 6];
       check(
-        instance >= instanceBegin && instance < instanceBegin + count && !workInstances.has(instance),
-        `Scale work lost/duplicated instance: slot=${slot} instance=${instance} begin=${instanceBegin} count=${count}`
+        activeSlots.has(instance) && !workInstances.has(instance),
+        `Scale work lost/duplicated instance: slot=${slot} instance=${instance} active=${activeSlots.size} count=${count}`
       );
       workInstances.add(instance);
     }
@@ -257,11 +272,20 @@ async function runCase(count, productCount) {
       }
     check(visibleInstances.size === count, `Raster lost ${count - visibleInstances.size} accepted instances`);
     for (const buffer of [captures.work, captures.counters, captures.hdr, captures.winner]) buffer.unmap();
-    const profiles=timingCapture.frames;
-    check(profiles.length===16&&profiles.every(frame=>frame.outcome==="submitted"&&frame.incompleteReasons.length===0),"Incomplete scale timing");
-    const geometryMetrics = profiles.at(-1).metrics.filter((metric) => metric.metricId.startsWith("geometry."));
+    const profiles = timingCapture.frames;
+    check(
+      profiles.length === 16 &&
+        profiles.every((frame) => frame.outcome === "submitted" && frame.incompleteReasons.length === 0),
+      "Incomplete scale timing"
+    );
+    const geometryMetrics = profiles
+      .at(-1)
+      .metrics.filter((metric) => metric.metricId.startsWith("geometry."));
     check(geometryMetrics.length >= 10, "Selected geometry profile did not publish its work metrics");
-    check(geometryMetrics.filter((metric) => metric.status === "available").length >= 6, "Selected geometry profile produced no useful GPU counters");
+    check(
+      geometryMetrics.filter((metric) => metric.status === "available").length >= 6,
+      "Selected geometry profile produced no useful GPU counters"
+    );
     if (productCount > 0) {
       const productBytes = geometryMetrics.find((metric) => metric.metricId === "geometry.productQueueBytes");
       const rawProductBytes = sampledCounters[127];
@@ -272,8 +296,11 @@ async function runCase(count, productCount) {
         `Product queue bytes mismatch: raw=${rawProductBytes} metric=${productBytes.value} written=${workWritten} stride=${GPU_MESHLET_RASTER_WORK_RECORD_STRIDE}`
       );
     }
-    const costs=profiles.map(frame=>nativeScopeSummary(renderer.devtools,frame));
-    check(costs.every(scope=>scope.complete),"Incomplete scale native scope coverage");
+    const costs = profiles.map((frame) => nativeScopeSummary(renderer.devtools, frame));
+    check(
+      costs.every((scope) => scope.complete),
+      "Incomplete scale native scope coverage"
+    );
     const result = {
       count,
       productCount,
@@ -283,12 +310,12 @@ async function runCase(count, productCount) {
       nativeScopeSumMs: distribution(costs.map((c) => c.scopeSumMs)),
       memory: renderer.memoryEvidence(),
       productCapacity: geometryProductGpuBudgetEvidence(device),
-      capture:timingCapture,
+      capture: timingCapture,
       sourceProfile:
         "Resident procedural position-only triangle; Unlit; no authored textures/streaming/shadow casters"
     };
     check(errors.length === 0, `Scale GPU errors: ${errors.join(" | ")}`);
-    await renderer.releaseVirtualGeometryScene(scene);
+    await renderer.releaseScene(scene);
     runtime.destroy();
     check(
       releases.every((value) => value === 1),
@@ -297,9 +324,10 @@ async function runCase(count, productCount) {
     check(geometryProductGpuBudgetEvidence(device).totalBytes === 0, "Scale Product budget leaked");
     return result;
   } finally {
+    renderer.destroy();
+    await modelFixture?.dispose();
     buffers.forEach((buffer) => buffer.destroy());
     runtime?.destroy();
-    renderer.destroy();
   }
 }
 

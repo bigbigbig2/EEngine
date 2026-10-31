@@ -1,6 +1,6 @@
 # Surface Cache GI 实验屋
 
-不需要下载模型。这个示例用程序化盒体和球体搭建连通室内场景，通过正常的 `cookSceneGeometryProductV1 → uploadCookedSceneProduct → Renderer.render` 路径运行现有 SCGI。不导入 oracle fixture，不访问或替换 Renderer 私有 owner，也没有另建 GI 渲染器。
+不需要下载模型。这个示例用程序化盒体和球体搭建连通室内场景，通过正常的 `Scene → Renderer.prepare → Renderer.render` 路径运行现有 SCGI。不导入 oracle fixture，不访问或替换 Renderer 私有 owner，也没有另建 GI 渲染器。
 
 这是供开发者和用户日常观察、调试的 demo，为后续 SCGI-10 准备实验条件；创建该示例不代表完成 SCGI-10 的画质、全组合、动态响应或性能验收。
 

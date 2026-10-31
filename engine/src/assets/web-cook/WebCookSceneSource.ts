@@ -169,6 +169,25 @@ export async function createWebCookSceneSourceAsync(
     });
     return result;
   }
+  const materials = await readWebCookMaterials(catalog, readImage, signal, options, catalogIndices);
+  const materialIndices = catalogIndices.map((index) => {
+    const authored = catalog.primitives[index]!.materialIndex;
+    return authored === 0xffffffff ? 0 : authored;
+  });
+  const { profiles, instances } = buildProfilesAndInstances(catalog, catalogIndices, materialIndices);
+  const result = buildVirtualGeometrySceneSourceV1(descriptor, profiles, instances, materials, options);
+  return result;
+}
+
+/** Device-independent authored material mapping. Call once per content owner;
+ * retains real image/sampler/UV/color-space behavior independently of placement. */
+export async function readWebCookMaterials(
+  catalog: WebCookSceneCatalogSnapshot,
+  readImage: WebCookImageReader,
+  signal?: AbortSignal,
+  options: WebCookSceneSourceOptions = {},
+  catalogIndices: readonly number[] = catalog.primitives.map((_, index) => index)
+): Promise<readonly StandardMaterial[]> {
   const materialByIndex = new Map<number, StandardMaterial>();
   const textureBySource = options.textureCache ?? new Map<string, Promise<Texture>>();
   const timing = options.onMappingTiming
@@ -271,19 +290,15 @@ export async function createWebCookSceneSourceAsync(
     return key;
   };
   const materials: StandardMaterial[] = [];
-  const materialIndices: number[] = [];
   for (const catalogIndex of catalogIndices) {
     const primitive = catalog.primitives[catalogIndex]!;
-    const materialIndex = await materialFor(primitive.materialIndex, primitive.material);
-    materialIndices.push(materialIndex);
+    await materialFor(primitive.materialIndex, primitive.material);
   }
   for (const [index, material] of materialByIndex) materials[index] = material;
   for (let index = 0; index < materials.length; index++)
     if (!materials[index]) materials[index] = new StandardMaterial();
-  const { profiles, instances } = buildProfilesAndInstances(catalog, catalogIndices, materialIndices);
-  const result = buildVirtualGeometrySceneSourceV1(descriptor, profiles, instances, materials, options);
   if (timing) options.onMappingTiming?.(timing);
-  return result;
+  return materials;
 }
 
 function sceneAssetIndices(

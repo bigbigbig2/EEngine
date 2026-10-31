@@ -1,6 +1,4 @@
 import {
-  cookSceneGeometryProductV1,
-  createDefaultWebGeometryCookerModule,
   FirstPersonControls,
   PerspectiveCamera,
   RenderDebugView,
@@ -101,13 +99,19 @@ function applySettings(): void {
     "screen-space-reflection-history-confidence": "History：显示反射历史重投影的接受程度。",
     "screen-space-reflection-samples": "真实反射样本数：黑=0，红=1，绿≈16，青≈32；不含 FSR3 颜色历史。",
     "screen-space-reflection-variance": "最终归一化方差：sqrt(clamp(v,0,1))；亮区容易触发下一帧独立射线。",
-    "screen-space-reflection-normal": "实际 Receiver 的 world-space 法线；来自生产 packed normal，非重建示意图。",
+    "screen-space-reflection-normal":
+      "实际 Receiver 的 world-space 法线；来自生产 packed normal，非重建示意图。",
     "screen-space-reflection-roughness": "实际 Receiver 的感知粗糙度 sqrt(alpha)，越白越粗糙。",
-    "screen-space-reflection-sampling": "蓝=基础射线，橙=方差增发，粉=边界补发，绿=quad 复制，白=镜面独立射线。",
-    "screen-space-reflection-reprojection-reason": "红=全局 reset，橙=motion 无效，粉=hard replacement，黄=surface 辐射拒绝/出屏，蓝=几何拒绝，绿=surface 接受，青=virtual 接受。",
-    "screen-space-reflection-raw": "实际 Main 追踪后、降噪前的辐射；仅显示当前有效反射接收面，不经过 FSR3 显示累积。",
-    "screen-space-reflection-reprojected": "实际重投影历史候选；黑色有效面可能是历史拒绝，结合 Reason/Samples 观察。",
-    "screen-space-reflection-endpoint": "黑=未追踪，紫=无效终点，橙=有效零长度；绿亮度=log2(1+世界长度)/8。终点有效不等于屏幕命中。",
+    "screen-space-reflection-sampling":
+      "蓝=基础射线，橙=方差增发，粉=边界补发，绿=quad 复制，白=镜面独立射线。",
+    "screen-space-reflection-reprojection-reason":
+      "红=全局 reset，橙=motion 无效，粉=hard replacement，黄=surface 辐射拒绝/出屏，蓝=几何拒绝，绿=surface 接受，青=virtual 接受。",
+    "screen-space-reflection-raw":
+      "实际 Main 追踪后、降噪前的辐射；仅显示当前有效反射接收面，不经过 FSR3 显示累积。",
+    "screen-space-reflection-reprojected":
+      "实际重投影历史候选；黑色有效面可能是历史拒绝，结合 Reason/Samples 观察。",
+    "screen-space-reflection-endpoint":
+      "黑=未追踪，紫=无效终点，橙=有效零长度；绿亮度=log2(1+世界长度)/8。终点有效不等于屏幕命中。"
   };
   element("hint").textContent = notes[view] ?? notes.none;
   settingsFrame = renderer.frame_count;
@@ -136,7 +140,9 @@ function resize(): void {
 
 function report() {
   return {
-    ready, disposed, failure,
+    ready,
+    disposed,
+    failure,
     scene: "procedural SSSR reflection gallery",
     geometry: { primitives: ["BoxGeometry", "UV sphere"], meshCount },
     frame: renderer?.frame_count ?? 0,
@@ -148,11 +154,11 @@ function report() {
     reflectionLobe: renderer?.screenSpaceReflectionDebugLobe ?? 0,
     reflectionProfile,
     lighting: scene.physical_environment.lightingDiagnostic,
-    temporal: initialized && !disposed ? renderer?.temporalHistoryEvidence() ?? null : null,
+    temporal: initialized && !disposed ? (renderer?.temporalHistoryEvidence() ?? null) : null,
     fsr3Enabled: input("fsr3").checked,
     movingTarget: input("animate").checked,
     submittedFps,
-    submission: initialized && !disposed ? renderer?.frameSubmissionEvidence() ?? null : null,
+    submission: initialized && !disposed ? (renderer?.frameSubmissionEvidence() ?? null) : null,
     viewport: { width: canvas.width, height: canvas.height, devicePixelRatio },
     gpuErrors: [...gpuErrors]
   };
@@ -252,9 +258,10 @@ async function start(): Promise<void> {
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("WebGPU canvas unavailable");
   renderer = new Renderer({
-    devtoolsBudget: new URLSearchParams(location.search).get("devtools") === "1"
-      ? (await import("../../shared/devtools-host")).DEMO_CAPTURE_BUDGET
-      : undefined,
+    devtoolsBudget:
+      new URLSearchParams(location.search).get("devtools") === "1"
+        ? (await import("../../shared/devtools-host")).DEMO_CAPTURE_BUDGET
+        : undefined,
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: false,
     enablePhysicalEnvironment: false,
@@ -265,27 +272,25 @@ async function start(): Promise<void> {
     screenSpaceReflections: SSSR_KITCHEN_PRESET,
     surfaceCacheGi: { enabled: false }
   });
-  initializing = renderer.initialize({ context }).then(() => { initialized = true; });
+  initializing = renderer.initialize({ context }).then(() => {
+    initialized = true;
+  });
   await initializing;
   if (disposed) return;
-  renderer.device.addEventListener("uncapturederror", (event) => {
-    if (gpuErrors.length < 64) gpuErrors.push(event.error.message);
-    fail(new Error(event.error.message));
-  }, { signal: events.signal });
+  renderer.device.addEventListener(
+    "uncapturederror",
+    (event) => {
+      if (gpuErrors.length < 64) gpuErrors.push(event.error.message);
+      fail(new Error(event.error.message));
+    },
+    { signal: events.signal }
+  );
   renderer.pixel_ratio = 1;
   renderer.bloom_enabled = false;
   renderer.devtools.setMode("off");
   resize();
   element("phase").textContent = "正在烘焙程序几何";
-  const cooker = await createDefaultWebGeometryCookerModule();
-  const product = await cookSceneGeometryProductV1(scene, {
-    module: cooker,
-    producerId: "sssr-geometry-lab",
-    producerVersion: "1",
-    maxDecodedProductBytes: 16 * 1024 * 1024
-  });
-  if (disposed) return;
-  publishing = renderer.uploadCookedSceneProduct(scene, product).then(() => undefined);
+  publishing = renderer.prepare(scene);
   await publishing;
   if (disposed) return;
   resetCamera();
@@ -319,17 +324,37 @@ async function start(): Promise<void> {
 }
 
 function guarded(action: () => void): () => void {
-  return () => { try { action(); } catch (error) { fail(error); } };
+  return () => {
+    try {
+      action();
+    } catch (error) {
+      fail(error);
+    }
+  };
 }
 function on(id: string, action: () => void, type = "click"): void {
   element(id).addEventListener(type, guarded(action), { signal: events.signal });
 }
-for (const id of ["view", "enabled", "quality", "variance", "lobe", "thickness", "lighting", "fsr3", "exposure"])
+for (const id of [
+  "view",
+  "enabled",
+  "quality",
+  "variance",
+  "lobe",
+  "thickness",
+  "lighting",
+  "fsr3",
+  "exposure"
+])
   on(id, applySettings, "change");
 for (const id of ["roughness", "strength", "stability"]) {
-  on(id, () => {
-    element(`${id}-value`).textContent = Number(input(id).value).toFixed(2);
-  }, "input");
+  on(
+    id,
+    () => {
+      element(`${id}-value`).textContent = Number(input(id).value).toFixed(2);
+    },
+    "input"
+  );
   on(id, applySettings, "change");
 }
 on("reset-camera", resetCamera);
@@ -352,59 +377,92 @@ on("reset-settings", () => {
   applySettings();
 });
 on("capture", () => {
-  if (ready) { controls.stop(); pendingCapture = true; }
+  if (ready) {
+    controls.stop();
+    pendingCapture = true;
+  }
 });
 on("export", () => {
   const snapshot = lastCapture ?? report();
-  download(new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" }),
-    `sssr-geometry-${snapshot.view}-${snapshot.frame}.json`);
+  download(
+    new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" }),
+    `sssr-geometry-${snapshot.view}-${snapshot.frame}.json`
+  );
 });
-on("dispose", () => { void release().catch(console.error); });
+on("dispose", () => {
+  void release().catch(console.error);
+});
 function togglePanel(): void {
   const hidden = element("panel").classList.toggle("hidden");
   element("toggle-panel").textContent = hidden ? "显示面板 · H" : "隐藏面板 · H";
 }
 on("toggle-panel", togglePanel);
-window.addEventListener("keydown", (event) => {
-  if ((event.target as HTMLElement)?.matches("input, select, textarea")) return;
-  if (event.code === "KeyH" && !event.repeat) togglePanel();
-}, { signal: events.signal });
-canvas.addEventListener("pointerdown", () => {
-  controls.enabled = true;
-  canvas.focus();
-}, { capture: true, signal: events.signal });
-element("panel").addEventListener("pointerdown", () => {
-  controls.stop();
-  controls.enabled = false;
-}, { signal: events.signal });
+window.addEventListener(
+  "keydown",
+  (event) => {
+    if ((event.target as HTMLElement)?.matches("input, select, textarea")) return;
+    if (event.code === "KeyH" && !event.repeat) togglePanel();
+  },
+  { signal: events.signal }
+);
+canvas.addEventListener(
+  "pointerdown",
+  () => {
+    controls.enabled = true;
+    canvas.focus();
+  },
+  { capture: true, signal: events.signal }
+);
+element("panel").addEventListener(
+  "pointerdown",
+  () => {
+    controls.stop();
+    controls.enabled = false;
+  },
+  { signal: events.signal }
+);
 window.addEventListener("resize", resize, { signal: events.signal });
-window.addEventListener("pagehide", () => { void release().catch(console.error); },
-  { once: true, signal: events.signal });
+window.addEventListener(
+  "pagehide",
+  () => {
+    void release().catch(console.error);
+  },
+  { once: true, signal: events.signal }
+);
 const metricsTimer = window.setInterval(() => {
   if (!renderer || !initialized || disposed) return;
   const now = performance.now();
-  submittedFps = (renderer.frame_count - previousMetricsFrame) * 1000 / (now - previousMetricsTime);
+  submittedFps = ((renderer.frame_count - previousMetricsFrame) * 1000) / (now - previousMetricsTime);
   previousMetricsFrame = renderer.frame_count;
   previousMetricsTime = now;
   element("fps").textContent = `${submittedFps.toFixed(1)} FPS · ${canvas.width} × ${canvas.height}`;
-  reflectionProfile = renderer.graphics.render_world.runtime(scene)?.nativeMaterials?.reflectionProfile ?? "off";
+  reflectionProfile =
+    renderer.graphics.render_world.runtime(scene)?.nativeMaterials?.reflectionProfile ?? "off";
   const temporal = renderer.temporalHistoryEvidence();
-  const reconstruction = temporal.reconstruction === "fsr3"
-    ? temporal.temporalPolicy === "native" ? "FSR3 Native AA" : "FSR3 Upscaling"
-    : "颜色时域关闭";
+  const reconstruction =
+    temporal.reconstruction === "fsr3"
+      ? temporal.temporalPolicy === "native"
+        ? "FSR3 Native AA"
+        : "FSR3 Upscaling"
+      : "颜色时域关闭";
   const lobes = reflectionProfile === "base-coat" ? 2 : reflectionProfile === "base" ? 1 : 0;
-  element("pipeline").textContent = `${reconstruction} · ${lobes} 个反射 lobe · 方差阈值 ${renderer.screenSpaceReflectionsSettings.varianceThreshold}`;
-  element("metrics").textContent = JSON.stringify({
-    frame: renderer.frame_count,
-    geometry: { primitives: ["BoxGeometry", "UV sphere"], meshCount },
-    reflections: renderer.screenSpaceReflectionsSettings,
-    reflectionDebugLobe: renderer.screenSpaceReflectionDebugLobe,
-    reflectionProfile,
-    temporal,
-    resolution: renderer.resolutionEvidence(),
-    submission: renderer.frameSubmissionEvidence(),
-    gpuErrors
-  }, null, 2);
+  element("pipeline").textContent =
+    `${reconstruction} · ${lobes} 个反射 lobe · 方差阈值 ${renderer.screenSpaceReflectionsSettings.varianceThreshold}`;
+  element("metrics").textContent = JSON.stringify(
+    {
+      frame: renderer.frame_count,
+      geometry: { primitives: ["BoxGeometry", "UV sphere"], meshCount },
+      reflections: renderer.screenSpaceReflectionsSettings,
+      reflectionDebugLobe: renderer.screenSpaceReflectionDebugLobe,
+      reflectionProfile,
+      temporal,
+      resolution: renderer.resolutionEvidence(),
+      submission: renderer.frameSubmissionEvidence(),
+      gpuErrors
+    },
+    null,
+    2
+  );
   element<HTMLButtonElement>("capture").disabled = !ready;
 }, 1000);
 Object.assign(window, { __sssrKitchen: { report, dispose: release } });

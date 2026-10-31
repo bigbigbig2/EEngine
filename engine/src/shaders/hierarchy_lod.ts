@@ -142,7 +142,7 @@ fn hierarchy_update_lod_anchor(
   for (var lane = 0u; lane < 4u; lane++) {
     signature = (signature ^ sse_words[lane]) * 16777619u;
   }
-  signature = (signature ^ instance.instance_set_generation) * 16777619u;
+  signature = (signature ^ instance.instance_lifetime_generation) * 16777619u;
   signature = (signature ^ eengine_instance_geometry_generation(instance)) * 16777619u;
   signature = (signature ^ instance.dynamic_revision) * 16777619u;
   signature = (signature ^ bitcast<u32>((*view).orthographic.x)) * 16777619u;

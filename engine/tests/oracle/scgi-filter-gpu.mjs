@@ -495,61 +495,121 @@ export async function runScgiFilterGpuOracle(device) {
     assert.equal(real.patches[0].count, 1);
     assert.equal(real.patches[0].a0[0], 1);
     scene++;
-    const nearbyOnly = await run({ positions: [[0.95, 0.4, 0]], lookupTaps: 128, before: tx => {
-      tx.command.uploadRegions([{ destination: tx.publication.anchors[0].buffer, destinationOffset: 0,
-        bytes: new Uint8Array(new Float32Array([1.01]).buffer) }]);
-    } });
-    assert.equal(nearbyOnly.field[11] & 3, 3, `jitter supports field even without center patch ${JSON.stringify({fault:nearbyOnly.fault,patches:nearbyOnly.patches,header:Array.from(nearbyOnly.wf.slice(24,40))})}`);
+    const nearbyOnly = await run({
+      positions: [[0.95, 0.4, 0]],
+      lookupTaps: 128,
+      before: (tx) => {
+        tx.command.uploadRegions([
+          {
+            destination: tx.publication.anchors[0].buffer,
+            destinationOffset: 0,
+            bytes: new Uint8Array(new Float32Array([1.01]).buffer)
+          }
+        ]);
+      }
+    });
+    assert.equal(
+      nearbyOnly.field[11] & 3,
+      3,
+      `jitter supports field even without center patch ${JSON.stringify({ fault: nearbyOnly.fault, patches: nearbyOnly.patches, header: Array.from(nearbyOnly.wf.slice(24, 40)) })}`
+    );
     const remote = await run({ positions: [[0.95, 0.4, 0]], valid: false, geometryEpoch: 2 });
-    assert.ok(remote.patches[0].confidence < nearbyOnly.patches[0].confidence,
-      "global geometry revision decays receiver outside local bounds");
+    assert.ok(
+      remote.patches[0].confidence < nearbyOnly.patches[0].confidence,
+      "global geometry revision decays receiver outside local bounds"
+    );
     assert.equal(remote.patches[0].count, nearbyOnly.patches[0].count);
     scene++;
-    const boundary = await run({ positions: [[0.2, 0.2, 1e-7]], lookupTaps: 1, before: tx => {
-      tx.command.uploadRegions([{ destination: tx.publication.anchors[0].buffer, destinationOffset: 8,
-        bytes: new Uint8Array(new Float32Array([-1e-7]).buffer) }]);
-    } });
+    const boundary = await run({
+      positions: [[0.2, 0.2, 1e-7]],
+      lookupTaps: 1,
+      before: (tx) => {
+        tx.command.uploadRegions([
+          {
+            destination: tx.publication.anchors[0].buffer,
+            destinationOffset: 8,
+            bytes: new Uint8Array(new Float32Array([-1e-7]).buffer)
+          }
+        ]);
+      }
+    });
     assert.equal(boundary.field[11] & 3, 3, "grid-plane rounding retains compatible support");
     scene++;
     const southSeam = await run({
       positions: [[0.2, 0.2, 0.1]],
       normals: [[0.0001, 0.0001, -Math.sqrt(1 - 2e-8)]],
       lookupTaps: 1,
-      before: tx => tx.command.uploadRegions([{
-        destination: tx.publication.anchors[0].buffer,
-        destinationOffset: 16,
-        bytes: new Uint8Array(new Float32Array([-0.0001, -0.0001, -Math.sqrt(1 - 2e-8)]).buffer)
-      }])
+      before: (tx) =>
+        tx.command.uploadRegions([
+          {
+            destination: tx.publication.anchors[0].buffer,
+            destinationOffset: 16,
+            bytes: new Uint8Array(new Float32Array([-0.0001, -0.0001, -Math.sqrt(1 - 2e-8)]).buffer)
+          }
+        ])
     });
     assert.equal(southSeam.field[11] & 3, 3, "octahedral south-pole seam retains almost identical normals");
     scene++;
     const identitySearch = await run({
-      positions: [[0.2, 0.2, 0.1], [0.2, 0.2, 0.1]],
-      normals: [[0.0001, 0, Math.sqrt(1 - 1e-8)], [-0.0001, 0, Math.sqrt(1 - 1e-8)]],
+      positions: [
+        [0.2, 0.2, 0.1],
+        [0.2, 0.2, 0.1]
+      ],
+      normals: [
+        [0.0001, 0, Math.sqrt(1 - 1e-8)],
+        [-0.0001, 0, Math.sqrt(1 - 1e-8)]
+      ],
       identities: [otherIdentity, identity],
       lookupTaps: 1,
-      before: tx => tx.command.uploadRegions([{
-        destination: tx.publication.anchors[0].buffer,
-        destinationOffset: 64,
-        bytes: new Uint8Array(identity.buffer)
-      }])
+      before: (tx) =>
+        tx.command.uploadRegions([
+          {
+            destination: tx.publication.anchors[0].buffer,
+            destinationOffset: 64,
+            bytes: new Uint8Array(identity.buffer)
+          }
+        ])
     });
-    assert.equal(identitySearch.field[11] & 3, 3, "wrong instance candidate cannot hide compatible same-instance support");
+    assert.equal(
+      identitySearch.field[11] & 3,
+      3,
+      "wrong instance candidate cannot hide compatible same-instance support"
+    );
     scene++;
-    const orientationBoundary = await run({ positions: [[0.2, 0.2, 0.1]], normals: [[1e-7, 0, 1]], lookupTaps: 1, before: tx => {
-      tx.command.uploadRegions([{ destination: tx.publication.anchors[0].buffer, destinationOffset: 16,
-        bytes: new Uint8Array(new Float32Array([-1e-7, 0, 1]).buffer) }]);
-    } });
+    const orientationBoundary = await run({
+      positions: [[0.2, 0.2, 0.1]],
+      normals: [[1e-7, 0, 1]],
+      lookupTaps: 1,
+      before: (tx) => {
+        tx.command.uploadRegions([
+          {
+            destination: tx.publication.anchors[0].buffer,
+            destinationOffset: 16,
+            bytes: new Uint8Array(new Float32Array([-1e-7, 0, 1]).buffer)
+          }
+        ]);
+      }
+    });
     assert.equal(orientationBoundary.field[11] & 3, 3, "octahedral bin rounding retains compatible support");
     scene++;
-    const curved = await run({ positions: [[0.2, 0.2, 0.1]], lookupTaps: 1, before: tx => {
-      tx.command.uploadRegions([
-        { destination: tx.publication.anchors[0].buffer, destinationOffset: 0,
-          bytes: new Uint8Array(new Float32Array([0.3, 0.2, 0.09]).buffer) },
-        { destination: tx.publication.anchors[0].buffer, destinationOffset: 16,
-          bytes: new Uint8Array(new Float32Array([0.1980198, 0, 0.980198]).buffer) }
-      ]);
-    } });
+    const curved = await run({
+      positions: [[0.2, 0.2, 0.1]],
+      lookupTaps: 1,
+      before: (tx) => {
+        tx.command.uploadRegions([
+          {
+            destination: tx.publication.anchors[0].buffer,
+            destinationOffset: 0,
+            bytes: new Uint8Array(new Float32Array([0.3, 0.2, 0.09]).buffer)
+          },
+          {
+            destination: tx.publication.anchors[0].buffer,
+            destinationOffset: 16,
+            bytes: new Uint8Array(new Float32Array([0.1980198, 0, 0.980198]).buffer)
+          }
+        ]);
+      }
+    });
     assert.equal(curved.field[11] & 3, 3, "mean tangent plane supports a smooth curved surface chord");
     // Cache compaction moves the actual A2 history together with its identity;
     // the filter must consume it at the destination rather than its old slot.
@@ -623,7 +683,20 @@ export async function runScgiFilterGpuOracle(device) {
           command
         );
       }
-      const snapshot = new GeometryQueryInstanceSnapshot(device, sceneOwner, undefined, command);
+      if (remove) {
+        handle = sceneOwner.instantiate(
+          {
+            count: 0,
+            geometryHandles: [],
+            geometryIndices: new Uint32Array(0),
+            materialHandles: new Uint32Array(0),
+            currentTransforms: new Float32Array(0),
+            boundsSpheres: new Float32Array(0)
+          },
+          command
+        );
+      }
+      const snapshot = new GeometryQueryInstanceSnapshot(device, sceneOwner, handle, undefined, command);
       snapshots.push(snapshot);
       snapshot.encode(command);
       const tx = runtime.prepare(command, { scene, view: 1 });

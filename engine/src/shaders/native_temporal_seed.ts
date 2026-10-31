@@ -65,7 +65,7 @@ ${
   let primary_motion = primary_surface_motion(position, previous_world.xyz, pixel, view.control.xy,
     current_view, view.previous_view, view.previous_projection, eengine_instance_motion_valid(instance));
   let clip = primary_motion.previous_clip;
-  var geometry_signature = seed_hash(2166136261u, instance.instance_set_generation);
+  var geometry_signature = seed_hash(2166136261u, instance.instance_lifetime_generation);
   geometry_signature = seed_hash(geometry_signature, eengine_instance_geometry_generation(instance));
   geometry_signature = seed_hash(geometry_signature, work.geometry_slot);
   var material_signature = seed_hash(2166136261u, instance.material_handle);

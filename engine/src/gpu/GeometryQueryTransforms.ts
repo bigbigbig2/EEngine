@@ -6,8 +6,8 @@ import type { GeometryQueryInstanceSnapshot } from "./GeometryQueryInstanceSnaps
 import { geometryQueryTransformsWgsl } from "../shaders/geometry_query_instances.js";
 
 /** One affine/bounds derivation per captured scene, shared by every TLAS shard.
- * Slot addressing is the original GpuScene slot; compact TLAS leaves keep that
- * slot as their primitive reference. Neither visibility nor CPU object walks
+ * Addressing is the captured world's compact ordinal; immutable lineage keeps
+ * logical identity independent from physical slots. Neither visibility nor CPU object walks
  * participate in selection. Lifetime belongs to the immutable query scene. */
 export class GeometryQueryTransforms {
   private encoded = false;
@@ -113,7 +113,9 @@ export class GeometryQueryTransforms {
     if (this.source.count === 0) {
       return;
     }
-    const pass = beginNativeComputePass(command.gpu_encoder, 101, { label: "Geometry/shared query transforms" });
+    const pass = beginNativeComputePass(command.gpu_encoder, 101, {
+      label: "Geometry/shared query transforms"
+    });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.group);
     pass.dispatchWorkgroups(Math.ceil(this.source.count / 128));

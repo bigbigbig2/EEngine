@@ -21,7 +21,7 @@ function refOrDeepEquals(a: unknown, b: unknown): boolean {
 
 export class StandardMaterial extends Material {
   declare readonly isStandardMaterial: boolean;
-  /** Immutable graph/products; explicitly republish with resyncScene after changes. No GPU ownership. */
+  /** Immutable graph/products; source publication observes replacements. No GPU ownership. */
   appearance_definition: AppearanceMaterialDefinition | undefined;
   /** Numeric frame inputs; GPU publication owns upload/versioning. */
   readonly appearance_inputs = new AppearanceRuntimeInputs();
@@ -97,7 +97,7 @@ export class StandardMaterial extends Material {
   translucency_weight = 0;
   ambient_factors = new LinearModifier(1, 1);
 
-  /** Numeric/raster publication changes; graph and texture topology still resync. */
+  /** Numeric/raster mutations; source publication separately captures topology. */
   readonly onChanged = new ChangeSignal();
 
   constructor() {
@@ -159,15 +159,15 @@ export class StandardMaterial extends Material {
           this.texture_specular_color,
           this.texture_clearcoat,
           this.texture_clearcoat_roughness,
-          this.texture_clearcoat_normal,
+          this.texture_clearcoat_normal
         ];
     return [
       ...new Set([
         ...textures.filter((e): e is Texture => e !== undefined),
         ...(this.appearance_definition?.graph?.nodes.flatMap((node) =>
-          node.kind === "texture" ? [node.binding.texture] : [],
-        ) ?? []),
-      ]),
+          node.kind === "texture" ? [node.binding.texture] : []
+        ) ?? [])
+      ])
     ];
   }
 
@@ -238,8 +238,8 @@ export class StandardMaterial extends Material {
         hashFloat(this[`${role}_uv_offset`][1]),
         hashFloat(this[`${role}_uv_scale`][0]),
         hashFloat(this[`${role}_uv_scale`][1]),
-        hashFloat(this[`${role}_uv_rotation`]),
-      ]),
+        hashFloat(this[`${role}_uv_rotation`])
+      ])
     );
   }
 
@@ -296,13 +296,13 @@ const EXTRA_UV_ROLES = [
   "specular_color",
   "clearcoat",
   "clearcoat_roughness",
-  "clearcoat_normal",
+  "clearcoat_normal"
 ] as const;
 
 function uvMappingEquals(
   left: StandardMaterial,
   right: StandardMaterial,
-  role: "normal" | "orm" | "occlusion" | "emissive" | (typeof EXTRA_UV_ROLES)[number],
+  role: "normal" | "orm" | "occlusion" | "emissive" | (typeof EXTRA_UV_ROLES)[number]
 ): boolean {
   return (
     left[`${role}_uv_set`] === right[`${role}_uv_set`] &&

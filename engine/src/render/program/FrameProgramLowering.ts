@@ -1,6 +1,11 @@
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { isSssrProfile, sssrReceiverStride } from "../reflections/SssrAbi.js";
-import { isSssrDebug, sssrDiagnosticMode, sssrSignalCaptureMode, type SssrDebug } from "../reflections/SssrDebug.js";
+import {
+  isSssrDebug,
+  sssrDiagnosticMode,
+  sssrSignalCaptureMode,
+  type SssrDebug
+} from "../reflections/SssrDebug.js";
 import { addFinalPixelSolarPublication } from "../environment/FinalPixelSolarPublication.js";
 import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
 import { nativeWinnerGeometry } from "../MeshletBucketRaster.js";
@@ -230,6 +235,11 @@ function compileSceneGraph(
     if (contentVersion === null) {
       throw new Error("Enabled VSM requires invalidation publication");
     }
+    const activeSlots = graph.import_resource(
+      "VSM/world active instance slots",
+      { kind: "imported" },
+      bind("vsm-active-instance-slots", (bindings) => bindings.runtime.activeSlots)
+    );
     const casterInvalidation = graph.withStage("vsm", "vsmDepthBounds", () =>
       owners.vsmDepthBounds.addToGraph(
         graph,
@@ -238,7 +248,7 @@ function compileSceneGraph(
           frame: vsmFrame,
           state: bindings.vsmGeneration,
           instances,
-          instanceBegin: bindings.runtime.instanceBegin,
+          activeSlots,
           instanceCount: bindings.runtime.instanceCount,
           contentVersion
         }))
@@ -996,7 +1006,10 @@ function compileSceneGraph(
   if (isSssrProfile(request.reflectionProfile)) {
     reflectionSurface = native.create("SSSR/Native receiver", {
       kind: "transient_buffer",
-      size: request.internalWidth * request.internalHeight * sssrReceiverStride(request.reflectionProfile === "base" ? 1 : 2),
+      size:
+        request.internalWidth *
+        request.internalHeight *
+        sssrReceiverStride(request.reflectionProfile === "base" ? 1 : 2),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     });
   }
@@ -1123,7 +1136,8 @@ function compileSceneGraph(
           };
           const camera = frame.view.gpu_camera_state;
           const diagnostic =
-            reflectionDiagnostic < 0 || frame.reflectionDebugLobe >= (request.reflectionProfile === "base" ? 1 : 2)
+            reflectionDiagnostic < 0 ||
+            frame.reflectionDebugLobe >= (request.reflectionProfile === "base" ? 1 : 2)
               ? undefined
               : {
                   mode: sssrDiagnosticMode(request.debugView)!,
@@ -1157,11 +1171,14 @@ function compileSceneGraph(
               settings: frame.screenSpaceReflections,
               reset: frame.reflectionReset,
               diagnostic,
-              capture: reflectionCapture < 0 ? undefined : {
-                texture: texture(reflectionCapture),
-                mode: sssrSignalCaptureMode(request.debugView)!,
-                lobe: frame.reflectionDebugLobe
-              }
+              capture:
+                reflectionCapture < 0
+                  ? undefined
+                  : {
+                      texture: texture(reflectionCapture),
+                      mode: sssrSignalCaptureMode(request.debugView)!,
+                      lobe: frame.reflectionDebugLobe
+                    }
             })
           ) {
             throw new Error("SSSR extent admission changed after frame preflight");
@@ -1200,9 +1217,7 @@ function compileSceneGraph(
         GPUTextureUsage.COPY_SRC |
         GPUTextureUsage.RENDER_ATTACHMENT
     });
-    if (
-      sssrDiagnosticMode(request.debugView) !== undefined
-    ) {
+    if (sssrDiagnosticMode(request.debugView) !== undefined) {
       if (!(request.reflectionProfile === "base" && request.reflectionDebugLobe === 1)) {
         reflectionDiagnostic = reflectionPass.create("SSSR/selected diagnostic", {
           kind: "transient_buffer",
@@ -1211,8 +1226,10 @@ function compileSceneGraph(
         });
       }
     }
-    if (sssrSignalCaptureMode(request.debugView) !== undefined &&
-        !(request.reflectionProfile === "base" && request.reflectionDebugLobe === 1)) {
+    if (
+      sssrSignalCaptureMode(request.debugView) !== undefined &&
+      !(request.reflectionProfile === "base" && request.reflectionDebugLobe === 1)
+    ) {
       reflectionCapture = reflectionPass.create("SSSR/selected signal capture", {
         kind: "transient_texture",
         width: request.internalWidth,

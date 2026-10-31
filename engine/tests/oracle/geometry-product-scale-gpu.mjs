@@ -7,7 +7,7 @@ import { VirtualGeometryMeshletWorkCandidate } from "../../.test-dist/render/Mes
 import {
   GPU_INSTANCE_ABI_VERSION,
   GPU_INSTANCE_FLAGS,
-  packGpuInstanceRecord,
+  packGpuInstanceRecord
 } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GPU_GEOMETRY_ABI_VERSION } from "../../.test-dist/gpu/GpuGeometryAbi.js";
 import { GPU_COUNTER_BYTE_SIZE } from "../../.test-dist/debug/GpuFrameCounters.js";
@@ -19,7 +19,7 @@ const view = {
   viewportHeight: 720,
   verticalFovRadians: Math.PI / 3,
   nearPlane: 0.1,
-  frustumPlanes: Array.from({ length: 6 }, () => [0, 0, 0, 1]),
+  frustumPlanes: Array.from({ length: 6 }, () => [0, 0, 0, 1])
 };
 
 /** Production Product publication → hierarchy → MeshletWork, with independent
@@ -32,7 +32,7 @@ export async function runGeometryProductScaleGpuOracle(device) {
   const buffers = [];
   const buffer = (
     size,
-    usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
   ) => {
     const result = device.createBuffer({ size, usage });
     buffers.push(result);
@@ -52,9 +52,9 @@ export async function runGeometryProductScaleGpuOracle(device) {
       @compute @workgroup_size(1) fn main() {
         for (var index = 0u; index < 4u; index++) { destination[index] = source[index]; }
       }
-    `,
-      }),
-    },
+    `
+      })
+    }
   });
   const results = [];
   const costs = [];
@@ -156,11 +156,11 @@ export async function runGeometryProductScaleGpuOracle(device) {
               pageId,
               decodedHash128: hash.subarray(0, 16),
               decodedPageHash128: hash.subarray(0, 16),
-              bytes: page.slice().buffer,
+              bytes: page.slice().buffer
             };
           },
-          release() {},
-        }),
+          release() {}
+        })
       );
     }
     for (const [name, population, fault] of [
@@ -176,9 +176,9 @@ export async function runGeometryProductScaleGpuOracle(device) {
         [
           [0, 3],
           [1, 2],
-          [2, 1],
+          [2, 1]
         ],
-        null,
+        null
       ],
       ["root-overflow", [[0, 65]], "traversal"],
       ["internal-overflow", [[1, 1]], "traversal"],
@@ -203,7 +203,7 @@ export async function runGeometryProductScaleGpuOracle(device) {
         const handle = handles[product];
         const bounds = geometryProductSceneWorkload(
           handle.descriptor,
-          Array.from({ length: count }, () => ({ assetIndex: 0 })),
+          Array.from({ length: count }, () => ({ assetIndex: 0 }))
         );
         maxDepth = Math.max(maxDepth, bounds.hierarchyMaxDepth);
         traversal += bounds.hierarchyTraversalCapacity;
@@ -234,8 +234,8 @@ export async function runGeometryProductScaleGpuOracle(device) {
               boundsMin: [-1, -1, -1],
               boundsMax: [1, 1, 1],
               currentObjectToWorld: matrix,
-              previousObjectToWorld: matrix,
-            }),
+              previousObjectToWorld: matrix
+            })
           );
           // The independent comb fixture has depth + 1 terminal groups.
           // Do not derive expected coverage from the capacity under test.
@@ -249,6 +249,12 @@ export async function runGeometryProductScaleGpuOracle(device) {
       const instanceBytes = new Uint8Array(records.length * 176);
       records.forEach((record, index) => instanceBytes.set(new Uint8Array(record), index * 176));
       const instances = buffer(instanceBytes.byteLength);
+      const activeSlots = buffer(records.length * 4);
+      device.queue.writeBuffer(
+        activeSlots,
+        0,
+        Uint32Array.from({ length: records.length }, (_, i) => i)
+      );
       device.queue.writeBuffer(instances, 0, instanceBytes);
       const scene = { abiVersion: GPU_INSTANCE_ABI_VERSION, instances, highWaterCount: records.length };
       const h = hierarchy.prepare(
@@ -257,38 +263,38 @@ export async function runGeometryProductScaleGpuOracle(device) {
             abiVersion: GPU_GEOMETRY_ABI_VERSION,
             geometryRecords: placeholder,
             clusterRecords: placeholder,
-            clusterChildren: placeholder,
+            clusterChildren: placeholder
           },
           scene,
-          instanceBegin: 0,
+          activeSlots,
           instanceCount: records.length,
           maxHierarchyDepth: maxDepth,
           traversalWorkCapacity: traversal,
           visibleClusterCapacity: fault === "selected" ? 1 : visible,
           rasterWorkCapacity: meshlets,
           counterBuffer: counters,
-          virtualGeometry: multi.bindings(),
+          virtualGeometry: multi.bindings()
         },
         {
           sseThreshold: 1,
           countersEnabled: true,
           diagnosticsEnabled: true,
           rasterExpansionEnabled: false,
-          traversalWorkCapacity: fault === "traversal" ? 1 : traversal,
-        },
+          traversalWorkCapacity: fault === "traversal" ? 1 : traversal
+        }
       );
       await hierarchy.prepareWorkPipelines(h);
       const w = candidate.prepare({
         virtualGeometry: multi.bindings(),
         visibleClusters: h.generated.visibleClusters,
         viewUniform: h.generated.viewUniform,
-      lodAnchors: h.generated.lodAnchors,
+        lodAnchors: h.generated.lodAnchors,
         visibleClusterCapacity: h.generated.visibleClusterCapacity,
         capacity: fault === "work" || fault === "sticky" ? 1 : meshlets,
         stickyFailure: fault === "sticky",
         counterBuffer: counters,
         countersEnabled: true,
-        scene,
+        scene
       });
       try {
         if (fault === "abort") {
@@ -324,9 +330,9 @@ export async function runGeometryProductScaleGpuOracle(device) {
             layout: drawCopy.getBindGroupLayout(0),
             entries: [
               { binding: 0, resource: { buffer: w.drawIndirect } },
-              { binding: 1, resource: { buffer: drawMirror } },
-            ],
-          }),
+              { binding: 1, resource: { buffer: drawMirror } }
+            ]
+          })
         );
         copy.dispatchWorkgroups(1);
         copy.end();
@@ -342,7 +348,12 @@ export async function runGeometryProductScaleGpuOracle(device) {
           assert.ok(failedOverflow > 0, "first bounded cut really overflows");
           candidate.rebind(w, { counterBuffer: counters, countersEnabled: false });
           const retry = device.createCommandEncoder();
-          hierarchy.encode(retry, h, { ...view, frustumPlanes: [[1, 0, 0, -100], ...view.frustumPlanes.slice(1)] }, { coneEnabled: false });
+          hierarchy.encode(
+            retry,
+            h,
+            { ...view, frustumPlanes: [[1, 0, 0, -100], ...view.frustumPlanes.slice(1)] },
+            { coneEnabled: false }
+          );
           candidate.encode({ gpu_encoder: retry }, w);
           retry.copyBufferToBuffer(w.queue, 0, read, 0, 32);
           device.queue.submit([retry.finish()]);
@@ -350,7 +361,11 @@ export async function runGeometryProductScaleGpuOracle(device) {
           const sticky = new Uint32Array(read.getMappedRange(0, 32).slice(0));
           read.unmap();
           assert.equal(sticky[1], 0, "failed cut never becomes a partial successful queue");
-          assert.equal(sticky[4], failedOverflow, "empty next view and counter rebinding retain failure until cold recreation");
+          assert.equal(
+            sticky[4],
+            failedOverflow,
+            "empty next view and counter rebinding retain failure until cold recreation"
+          );
         }
         const count = failed || fault === "empty" ? 0 : expected.length;
         assert.equal(words[1], count, `${name}: complete MeshletWork count`);

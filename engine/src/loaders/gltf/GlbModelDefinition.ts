@@ -95,5 +95,5 @@ export async function readGlbModelDefinition(
     ids,
     maxBytes - fixedBytes - primitives.length * 128
   );
-  return new ModelDefinition({ nodes, primitives, materials, animations });
+  return new ModelDefinition({ nodes, primitives, materials, textures: catalog.textures, animations });
 }

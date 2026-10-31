@@ -7,7 +7,7 @@ import { VsmGeneration } from "../../.test-dist/render/vsm/VsmGeneration.js";
 import { VsmInvalidationPass } from "../../.test-dist/render/vsm/VsmInvalidationPass.js";
 import { VsmResources } from "../../.test-dist/render/vsm/VsmResources.js";
 import { negotiateVsmCapabilities } from "../../.test-dist/render/vsm/VsmCapabilities.js";
-import { vsmWorldPageEntryIndex } from "../../.test-dist/render/vsm/VsmPageState.js";
+import { vsmWorldPageEntryIndex, VSM_STORED_MIPS } from "../../.test-dist/render/vsm/VsmPageState.js";
 
 const check = (condition, message) => {
   if (!condition) throw new Error(message);
@@ -29,6 +29,12 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     return buffer;
   };
   const instances = make(132 * 176, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  const activeSlots = make(132 * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  device.queue.writeBuffer(
+    activeSlots,
+    0,
+    Uint32Array.from({ length: 132 }, (_, i) => i)
+  );
   const inspect = async (source) => {
     const staging = make(source.size, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
     const encoder = device.createCommandEncoder();
@@ -86,6 +92,7 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
   ]);
   const frame = () => ({
     lightView: identity,
+    cameraPosition: [0, 0, 0],
     clipOriginExtent: clips,
     generation: currentState.generation,
     projectionEpoch: currentState.projectionEpoch,
@@ -120,7 +127,7 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
       state: currentState,
       contentVersion,
       instances: graph.import_resource("instances", { kind: "imported" }, instances),
-      instanceBegin: 0,
+      activeSlots: graph.import_resource("active slots", { kind: "imported" }, activeSlots),
       instanceCount: records.length
     });
     const consumer = graph.add("oracle depth consumer", {}, () => {});
@@ -138,11 +145,11 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     return new Float32Array(await inspect(resources.depthRange));
   };
   const caps = resources.capabilities;
-  // All six clips, every mip including coarse; negative world coordinates and
+  // All negotiated clips and stored mips; negative world coordinates and
   // a neighbour touched ONLY by the four-texel gutter.
   const coordinates = [];
   for (let level = 0; level < caps.clipLevels; level++)
-    for (let mip = 0; mip < 6; mip++) {
+    for (const mip of VSM_STORED_MIPS) {
       for (const x of [-1, 0, 1, 6]) coordinates.push({ level, mip, x, y: 0 });
     }
   const seed = () => {
@@ -341,9 +348,15 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     await submit();
     const tightenedPages = new Uint32Array(await inspect(resources.pageTable));
     const tightInside = tightenSeed.find((c) => c.level === 0 && c.mip === 0 && c.x === 0 && c.y === 0);
-    check((tightenedPages[tightInside.index * 12 + 3] & 2) !== 0, "page inside the proven influence must be dirty");
-    const tightOutside = tightenSeed.find((c) => c.level === 0 && c.mip === 0 && c.x === 6 && c.y === 0);
-    check((tightenedPages[tightOutside.index * 12 + 3] & 2) === 0, "page outside the proven influence must stay ready");
+    check(
+      (tightenedPages[tightInside.index * 12 + 3] & 2) !== 0,
+      "page inside the proven influence must be dirty"
+    );
+    const tightOutside = tightenSeed.find((c) => c.level === 0 && c.mip === 0 && c.x === 1 && c.y === 0);
+    check(
+      (tightenedPages[tightOutside.index * 12 + 3] & 2) === 0,
+      "page outside the proven influence must stay ready"
+    );
 
     // Unproven influence (empty) falls back to whole-instance damage.
     seed();
@@ -355,13 +368,18 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     assertions += 3;
 
     const contribution = (min, max, fullAsset = false) => ({
-      assetIndex: 0, min, max, fullAsset, revision: source.assetContentRevisions[0],
+      assetIndex: 0,
+      min,
+      max,
+      fullAsset,
+      revision: source.assetContentRevisions[0]
     });
     seed();
     source.assetContentRevisions[0]++;
+    const outsideCenter = ((tightOutside.x + 0.5) * clips[0][2]) / caps.virtualPagesPerAxis;
     pendingInfluences = [
       contribution([-0.4, -0.4, -1], [0.4, 0.4, 1]),
-      contribution([5.5, -0.4, -1], [6.5, 0.4, 1]),
+      contribution([outsideCenter - 0.4, -0.4, -1], [outsideCenter + 0.4, 0.4, 1])
     ];
     const beforeResidencyDepth = await inspect(resources.depthRange);
     await submit({ abort: true, residencyOnly: true });
@@ -370,9 +388,9 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     check(!currentState.rebuildDepthRange, "pure residency rebuilt the authored depth range");
     check(
       [...new Uint32Array(await inspect(resources.depthRange))].every(
-        (value, index) => value === new Uint32Array(beforeResidencyDepth)[index],
+        (value, index) => value === new Uint32Array(beforeResidencyDepth)[index]
       ),
-      "pure residency changed depth encoding",
+      "pure residency changed depth encoding"
     );
     const unionPages = new Uint32Array(await inspect(resources.pageTable));
     check((unionPages[tightInside.index * 12 + 3] & 2) !== 0, "first page influence was overwritten");
@@ -381,7 +399,7 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     source.assetContentRevisions[0]++;
     pendingInfluences = [
       contribution([0, 0, 0], [0, 0, 0], true),
-      contribution([-0.4, -0.4, -1], [0.4, 0.4, 1]),
+      contribution([-0.4, -0.4, -1], [0.4, 0.4, 1])
     ];
     await submit({ residencyOnly: true });
     const mixedPages = new Uint32Array(await inspect(resources.pageTable));
@@ -390,7 +408,7 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     return {
       assertions,
       clips: caps.clipLevels,
-      mips: 6,
+      mips: VSM_STORED_MIPS.length,
       initial: [...initial],
       expanded: [...expanded],
       oldNew: "passed",

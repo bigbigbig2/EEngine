@@ -1,10 +1,4 @@
-import {
-  cookSceneGeometryProductV1,
-  createDefaultWebGeometryCookerModule,
-  OrbitControls,
-  PerspectiveCamera,
-  Renderer
-} from "../../../engine/src/index.ts";
+import { OrbitControls, PerspectiveCamera, Renderer } from "../../../engine/src/index.ts";
 import { createBasicCubeScene } from "./scene.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 
@@ -138,16 +132,7 @@ async function start(): Promise<void> {
 
   resize();
   setPhase("烘焙 GeometryProduct");
-  const cooker = await createDefaultWebGeometryCookerModule();
-  const product = await cookSceneGeometryProductV1(scene, {
-    module: cooker,
-    producerId: "hello-cube",
-    producerVersion: "1",
-    maxDecodedProductBytes: 16 * 1024 * 1024
-  });
-
-  setPhase("发布 Virtual Geometry");
-  await renderer.uploadCookedSceneProduct(scene, product);
+  await renderer.prepare(scene);
   sceneState.textContent = `${metadata.instances} meshes · ${metadata.triangles} triangles`;
   setPhase("就绪 · 拖动旋转，滚轮缩放");
   running = true;

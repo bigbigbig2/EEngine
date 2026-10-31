@@ -2,7 +2,7 @@ import type { AnimationClip } from "../animation/AnimationClip.js";
 import { ReadonlyNumericView } from "../core/math/ReadonlyNumericView.js";
 import { Transform3D } from "../core/math/Transform3D.js";
 import { mat4Identity, mat4Multiply } from "../core/math/Mat4.js";
-import type { GlbCookMaterialDomain } from "../loaders/gltf/streaming/GlbSceneCatalog.js";
+import type { GlbCookMaterialDomain, GlbCookTextureInfo } from "../loaders/gltf/streaming/GlbSceneCatalog.js";
 
 export interface ModelNodeInput {
   readonly id: number;
@@ -37,6 +37,7 @@ export interface ModelPrimitiveInput {
   readonly geometryIndex: number;
   readonly materialSlot: number;
   readonly localMatrix?: ArrayLike<number>;
+  readonly flags?: number;
 }
 
 export interface ModelPrimitiveDefinition extends Omit<ModelPrimitiveInput, "localMatrix"> {
@@ -48,6 +49,7 @@ export class ModelDefinition {
   readonly nodes: readonly ModelNodeDefinition[];
   readonly primitives: readonly ModelPrimitiveDefinition[];
   readonly materials: readonly GlbCookMaterialDomain[];
+  readonly textures: readonly GlbCookTextureInfo[];
   readonly animations: readonly AnimationClip[];
   readonly #byId = new Map<number, ModelNodeDefinition>();
 
@@ -55,6 +57,7 @@ export class ModelDefinition {
     nodes: readonly ModelNodeInput[];
     primitives: readonly ModelPrimitiveInput[];
     materials: readonly GlbCookMaterialDomain[];
+    textures?: readonly GlbCookTextureInfo[];
     animations?: readonly AnimationClip[];
   }) {
     this.nodes = Object.freeze(
@@ -115,6 +118,9 @@ export class ModelDefinition {
     this.materials = Object.freeze(
       input.materials.map((value) => immutableRecord(value) as unknown as GlbCookMaterialDomain)
     );
+    this.textures = Object.freeze(
+      (input.textures ?? []).map((value) => immutableRecord(value) as unknown as GlbCookTextureInfo)
+    );
     this.primitives = Object.freeze(
       input.primitives.map((primitive) => {
         this.node(primitive.nodeId);
@@ -125,6 +131,11 @@ export class ModelDefinition {
           !this.materials[primitive.materialSlot]
         )
           throw new RangeError("Model primitive binding is invalid");
+        if (
+          primitive.flags !== undefined &&
+          (!Number.isInteger(primitive.flags) || primitive.flags < 0 || (primitive.flags & ~7) !== 0)
+        )
+          throw new RangeError("Model primitive flags are invalid");
         return Object.freeze({
           ...primitive,
           localMatrix: new ReadonlyNumericView(

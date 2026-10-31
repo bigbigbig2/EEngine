@@ -59,9 +59,7 @@ export class VsmDepthBoundsPass {
   private readonly layout: GPUBindGroupLayout;
   private readonly boundsPipeline: PreparedComputePipeline;
   private readonly publishPipeline: PreparedComputePipeline;
-  constructor(
-    private readonly device: GPUDevice
-  ) {
+  constructor(private readonly device: GPUDevice) {
     this.constants = device.createBuffer({
       label: "VSM/depth bounds constants",
       size: 96,
@@ -91,6 +89,7 @@ export class VsmDepthBoundsPass {
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
@@ -288,11 +287,12 @@ export class VsmDepthBoundsPass {
       frame: VsmDirectionalFrameConstants;
       state: VsmGenerationState;
       instances: ResourceId;
-      instanceBegin: number;
+      activeSlots: ResourceId;
       instanceCount: number;
       contentVersion: ResourceId;
     }
   ): { depthRange: ResourceId; contentVersion: ResourceId } {
+    const activeSlots = input.activeSlots;
     const product = graph.import_resource(
       "VSM/stable depth range",
       { kind: "imported" },
@@ -327,7 +327,7 @@ export class VsmDepthBoundsPass {
       new Float32Array(packed).set(data.frame.lightView);
       new Uint32Array(packed).set(
         [
-          data.instanceBegin,
+          0,
           data.instanceCount,
           groups,
           Number(data.state.fullInvalidate || data.instanceCount !== this.submittedInstanceCount)
@@ -389,6 +389,7 @@ export class VsmDepthBoundsPass {
         entries: [
           { binding: 0, resource: { buffer: this.constants } },
           { binding: 1, resource: { buffer: resolved.get(data.instances) as GPUBuffer } },
+          { binding: 8, resource: { buffer: resolved.get(activeSlots) as GPUBuffer } },
           { binding: 2, resource: { buffer: this.scratch } },
           { binding: 3, resource: { buffer: resolved.get(product) as GPUBuffer } },
           { binding: 4, resource: { buffer: this.snapshots } },
@@ -440,9 +441,10 @@ export class VsmDepthBoundsPass {
       dirty.end();
       // Publication amplification numerator: pages invalidated by caster damage.
       // Caster invalidation writes word 3 of the damage header in this pass.
-      command.diagnostics?.copyCounter( "vsmDirtyPagesInvalidated", this.damages, 12);
+      command.diagnostics?.copyCounter("vsmDirtyPagesInvalidated", this.damages, 12);
     });
     produce.read(input.instances);
+    produce.read(activeSlots);
     produce.write(mutation);
     produce.write(pages);
     produce.write(metas);

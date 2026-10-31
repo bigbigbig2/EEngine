@@ -2,7 +2,7 @@ import { NativeExecutionBins as S3Bins } from "./reference/s3/NativeExecutionBin
 import { NativeSurface as S3Surface } from "./reference/s3/NativeSurface.mjs";
 import { GpuNativeMaterialPublication as S3Publication } from "./reference/s3/GpuNativeMaterialPublication.mjs";
 import { nativeSurfacePublicationDescriptors as s3Descriptors } from "./reference/s3/native_surface.mjs";
-import { nativeSurfacePhysicalSunEntries as s3SunEntries } from "./reference/s3/native_surface_lighting.mjs";
+
 import { createNativeSurfaceFixture, identity } from "./native-surface-fixture.mjs";
 import { createNativeMaterialBindingFixture } from "./native-material-bindings-gpu.mjs";
 import { nativeMaterialDynamicInputs } from "../../.test-dist/shaders/native_material.js";
@@ -721,7 +721,7 @@ ${temporalV2 ? "  output[at + 7u] = bitcast<vec4u>(textureLoad(resolved_color, p
         // fixture stimuli, not GPU→CPU control or renderer publication claims.
         device.queue.writeBuffer(
           geometry.instances,
-          GPU_INSTANCE_RECORD_OFFSETS.instance_set_generation,
+          GPU_INSTANCE_RECORD_OFFSETS.instance_lifetime_generation,
           new Uint32Array([generation])
         );
         device.queue.writeBuffer(

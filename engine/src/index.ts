@@ -1,3 +1,16 @@
+export { loadModel } from "./loaders/loadModel.js";
+export type { LoadModelOptions } from "./loaders/loadModel.js";
+export { loadProductModel } from "./loaders/loadProductModel.js";
+export { ModelAsset } from "./assets/ModelAsset.js";
+export { ModelDefinition } from "./assets/ModelDefinition.js";
+export { ModelInstance } from "./scene/ModelInstance.js";
+export { InstanceSet } from "./scene/InstanceSet.js";
+export type {
+  RenderSource,
+  RenderSourceRecords,
+  RenderSourceChanges,
+  RenderSourceSnapshot
+} from "./scene/RenderSource.js";
 /**
  * 公共 API 入口：集中导出渲染器、场景、资源加载和基础类型。
  */
@@ -136,18 +149,6 @@ export { PerspectiveCamera } from "./camera/PerspectiveCamera.js";
 export { PointLight } from "./light/PointLight.js";
 export { ProjectionMappingType } from "./loaders/ProjectionMappingType.js";
 export { Renderer, type RendererCapabilities } from "./render/Renderer.js";
-export type {
-  MultiProductSceneHandles,
-  MultiProductSceneState,
-  OegPackSceneOptions,
-  PreparedSceneMaterials,
-  ProductSceneHandles,
-  ProductSceneOptions,
-  ProductSceneSourceMapper,
-  ProductSceneState,
-  WebCookProductPublicationTiming,
-  WebCookedSceneOptions
-} from "./render/pipeline/RendererCore.js";
 export {
   DEFAULT_RENDERER_CONFIG,
   mergeRendererConfig,
@@ -309,5 +310,12 @@ export { summarizeMetricCoverage } from "./devtools/Statistics.js";
 
 // Optional DOM UI; mounting/subscription is explicit and never part of rendering.
 export { mountDevTools, DevToolsPanel } from "./devtools-ui/index.js";
-export type { DevToolsPort, DevToolsReadPort, DevToolsControlPort, RendererControlRequest, ControlReceipt, DevToolsProfile } from "./devtools/DevToolsPort.js";
+export type {
+  DevToolsPort,
+  DevToolsReadPort,
+  DevToolsControlPort,
+  RendererControlRequest,
+  ControlReceipt,
+  DevToolsProfile
+} from "./devtools/DevToolsPort.js";
 export type { FrameOverview } from "./devtools/FrameStore.js";

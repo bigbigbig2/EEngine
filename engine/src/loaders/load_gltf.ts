@@ -326,7 +326,7 @@ function mergeSourceGeometryGroup(sources: readonly SourceGeometry[], sourceId: 
  * Public Product-first glTF facade.
  *
  * The facade owns only the Worker/Product provider. GPU admission and Scene
- * publication remain explicit `Renderer.uploadWebCookedScene` operations.
+ * publication belong to Renderer.prepare(), independently of the loader lifetime.
  * This keeps the public load path out of the legacy full-array-buffer
  * SceneBundle/V2 geometry route.
  */

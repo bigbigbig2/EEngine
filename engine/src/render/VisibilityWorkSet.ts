@@ -10,7 +10,7 @@ export interface VisibilityWorkSetKey {
   readonly runtime: GpuRenderWorldRuntime;
   readonly assetEpoch: number;
   readonly sceneResourceEpoch: number;
-  readonly instanceBegin: number;
+  readonly activeSlots: GPUBuffer;
   readonly instanceCount: number;
   readonly maxHierarchyDepth: number;
   readonly traversalCapacity: number;
@@ -44,7 +44,7 @@ export function sameVisibilityWorkSetKey(left: VisibilityWorkSetKey, right: Visi
     left.runtime === right.runtime &&
     left.assetEpoch === right.assetEpoch &&
     left.sceneResourceEpoch === right.sceneResourceEpoch &&
-    left.instanceBegin === right.instanceBegin &&
+    left.activeSlots === right.activeSlots &&
     left.instanceCount === right.instanceCount &&
     left.maxHierarchyDepth === right.maxHierarchyDepth &&
     left.traversalCapacity === right.traversalCapacity &&

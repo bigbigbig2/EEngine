@@ -227,7 +227,7 @@ fn generate_virtual_geometry_work(@builtin(workgroup_id) group: vec3u,
           let error = bitcast<f32>(product_bank_word(location.bank_index, header + 10u));
           let projected_error = hierarchy_projected_error_at_anchor(error,
             hierarchy_transform_sphere(sphere, transform), hierarchy_conservative_scale(transform),
-            product_lod_anchors[visible.instance_record_index - product_view.scene.x], &product_view);
+            product_lod_anchors[visible.instance_record_index], &product_view);
           keep = projected_error <= product_view.sse.x;
         } else {
           // Can't read refine metadata - keep coarse

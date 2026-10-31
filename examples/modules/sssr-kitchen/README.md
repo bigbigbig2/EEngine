@@ -1,6 +1,6 @@
 # SSSR / Reflection Gallery
 
-程序几何反射展厅，不下载 GLB 或纹理。盒体和球体共用两份源几何，启动时通过正常的 `cookSceneGeometryProductV1 → uploadCookedSceneProduct` 路径发布；不接旧 Scene adapter。
+程序几何反射展厅，不下载 GLB 或纹理。盒体和球体共用两份源几何，启动时通过正常的 `Scene → Renderer.prepare` 路径发布；不接旧 Scene adapter。
 
 ```powershell
 cd examples

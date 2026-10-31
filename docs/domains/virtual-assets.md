@@ -13,6 +13,12 @@ verifies:
     - engine/src/assets/ModelAsset.ts
     - engine/src/assets/ModelDefinition.ts
     - engine/src/scene/ModelInstance.ts
+    - engine/src/scene/InstanceSet.ts
+    - engine/src/scene/RenderSource.ts
+    - engine/src/gpu/ScenePublication.ts
+    - engine/src/gpu/GpuModelResidency.ts
+    - engine/src/gpu/InstanceSlotTable.ts
+    - engine/src/loaders/loadProductModel.ts
     - engine/src/loaders/loadModel.ts
     - engine/src/assets/geometry-product/ReusableGeometryProducts.ts
     - engine/src/assets/geometry-product/SceneGeometryCanonicalizerV1.ts
@@ -51,9 +57,9 @@ verifies:
 
 ## 当前 owner 与生产连接
 
-2026-10-31 U2 已增加 device-independent ModelAsset、紧凑 ModelInstance 和 NodeId 动画定义/实例状态；GLB 选择一个 scene，实例扩展不生成代理 Node。ReusableGeometryProducts 将一次性 Worker 输出转入有界 artifact store，供多个独立 content lease 重读；cook 完成可退休 Worker，图片和模型定义不随 task 消失。它们是 CPU/source 基础，尚未进入 Renderer 统一实例发布，不从 root package 提前导出 loadModel；现有 Renderer/普通 canonicalizer 遇到 ModelInstance 明确拒绝，不静默漏画或借旧 Mesh 上传实现兼容。实际验证及成本只读[用户世界执行第12节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#12-u2-实施复核与验证2026-10-31)。
+2026-10-31 U3 已将普通Mesh、GLB Worker/ModelAsset、compact ModelInstance、InstanceSet/external及offline Product切换到同一生产链：ScenePublication持有独立world cursor/成员，GpuModelResidency按同一Renderer/device epoch内的真实内容共享admission/streaming与独立reader lease，GpuRenderWorld/GpuScene只发布正式Product与fenced physical实例域。主/阴影/LOD/Surface/VSM和query/SCGI使用一致active-slot/lineage语义；query捕获本世界完整成员。用户使用scene.add/remove和renderer.prepare，render自动开始冷准备；删除普通Scene的GpuSceneAdapter/package binding、SceneResidencyManifest、显式upload/resync/command-patch及GPU checkpoint recovery owner。恢复保持Renderer facade，替换device epoch并重放当前CPU真值。U4的显式View尚未启动；能力、成本、失败边界与真实GPU验证只读[用户世界执行第13节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#13-u3-实施结果2026-10-31)。
 
-2026-10-31 U1 已将普通对象接入 owned immutable `Geometry`：Box、普通 glTF/USD 和 procedural 输入直接生成 SourceGeometry，Scene canonicalizer 不再读回旧 meshlet packing。Node/Camera 的受控变换及只读 world matrix、Scene container/root 已实际切换；Product/native/WASM、驻留、VG/VT 与 GPU 算法不变。已无 consumer 的旧 authoring packer 和 SourceGeometryAdapter 随之删除。仍在生产使用的 GpuSceneAdapter/package binding 和 ordinary Scene 显式 resync 保留，统一内容/source 发布属于后续 U3；验证范围只读[用户世界执行计划第11节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#11-u1-实施复核与验证2026-10-31)。
+U1/U2已实现owned immutable Geometry、受控Node/Camera变换、Scene container/root、NodeId动画definition/state及ReusableGeometryProducts。一次性Worker输出进入有界artifact store，多个content reader独立读取，Worker退休不销毁仍被引用的图片/模型内容；primitive instancing不生成代理Node。原Product/native/WASM算法、页格式、来源许可和单GPU writer仍保留，普通Scene canonicalizer只为工具/独立数值fixture服务，不再充当Renderer所有权桥接。
 
 2026-10-16 VT复审后的实际接线：VSM候选脏页经`VsmCasterRecordPass`先计数实际保守pair，再选择总量可容纳的完整页，per-page prefix/cursor生成记录；FrameProgram把同一筛选allocation交给clear/raster/commit。未选页继续dirty，最老页先行；单页超过pair容量仍保留完整implicit。VSM回收在原四类内先冷槽、后近期槽，使用已有last_visited的8帧间隔，不永久pin历史需求；当前帧请求仍全部保护。没有CPU同帧控制、额外submit或改变shadow geometry需求。既有72B延迟publication receipt拆出allocation/coarse misses、evictions、pairMode/failure/pending；caster不再擦掉allocator pending。limited不等于已收敛，`SceneRefinement`进入limited会撤销旧settled时间。Graphics device geometry ledger按共享bank+metadata只计一次，当时固定256KiB单页单槽的slack没有因此消失；后续GRS-1切换见下段。具体检查与剩余边界见当前VT执行§9。
 

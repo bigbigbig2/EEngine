@@ -73,7 +73,7 @@ export interface SceneGeometryProductOptions {
 export interface CookedSceneGeometryProductV1 {
   readonly revision: WasmGeometryProductRevisionV1;
   readonly canonicalization: SceneGeometryCanonicalizationV1;
-  /** Single-revision provider for `Renderer.uploadProductScene`. */
+  /** Single-revision provider for CPU Product model consumers. */
   readonly provider: GeometryProductProviderV1;
 }
 
@@ -88,7 +88,7 @@ import { geometryAppearanceProfile } from "../GeometryAppearanceProfile.js";
  * keeps `instance.material_handle` single-valued on the GPU.
  */
 export function canonicalizeSceneGeometryV1(scene: Scene): SceneGeometryCanonicalizationV1 {
-  if (scene.hasModelInstances)
+  if (scene.hasModelInstances || scene.sources.length > 0)
     throw new Error(
       "ModelInstance requires the unified source publisher; it cannot be cooked as ordinary Mesh nodes"
     );
@@ -183,7 +183,7 @@ export async function cookSceneGeometryProductV1(
 }
 
 /**
- * Provider over one already-cooked revision. `Renderer.uploadProductScene` calls
+ * Provider over one already-cooked revision. CPU Product model consumers calls
  * `revisions()` once; the revision stays re-readable because the WASM result
  * keeps its pages until `release()`.
  */
@@ -214,7 +214,7 @@ interface CanonicalGeometry {
   readonly profile: VirtualGeometryGeometryProfile;
 }
 
-function canonicalizeGeometry(
+export function canonicalizeGeometry(
   geometry: Geometry,
   material: StandardMaterial,
   materialId: number

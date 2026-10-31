@@ -108,7 +108,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let lineage = instance_identity[work.instance_slot];
   let entry = native_material_entry(work.material_slot_or_range);
   if instance.generation != meshlet_work.header.generation ||
-    !eengine_instance_active(instance.source) || lineage.x == 0u || lineage.y != instance.source.instance_set_generation ||
+    !eengine_instance_active(instance.source) || lineage.x == 0u || lineage.y != instance.source.instance_lifetime_generation ||
     lineage.w == 0u || entry.value_revision == 0u || entry.program_index == 0xffffffffu ||
     work.geometry_slot != instance.source.geometry_record_index ||
     work.material_slot_or_range != instance.source.material_handle {

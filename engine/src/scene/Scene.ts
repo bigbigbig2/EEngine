@@ -12,6 +12,7 @@ import type { Light } from "../light/Light.js";
 import type { Material } from "../material/Material.js";
 import type { Texture } from "../texture/Texture.js";
 import { SceneChangeSet, type SceneChangeSnapshot } from "./SceneChangeSet.js";
+import type { RenderSource } from "./RenderSource.js";
 import { PhysicalEnvironmentInput } from "../render/environment/PhysicalEnvironmentState.js";
 
 function max2(e: number, t: number): number {
@@ -996,6 +997,25 @@ export class Scene {
   physical_environment = new PhysicalEnvironmentInput();
   private readonly changeSet = new SceneChangeSet();
   private modelInstanceCount = 0;
+  private readonly attachedSources = new Set<RenderSource>();
+  private sourceList: readonly RenderSource[] = Object.freeze([]);
+  private disposedState = false;
+
+  get disposed(): boolean {
+    return this.disposedState;
+  }
+
+  /** Independent Scene membership; sources never become spatial parents. */
+  get sources(): readonly RenderSource[] {
+    for (const source of this.attachedSources) {
+      if (source.disposed) {
+        this.attachedSources.delete(source);
+        this.sourceList = Object.freeze([...this.attachedSources]);
+        this.changeSet.recordInstanceStructureChanged();
+      }
+    }
+    return this.sourceList;
+  }
 
   constructor() {
     this.root.onTransformChanged.add(this.onAttachedTransformChanged, this);
@@ -1036,20 +1056,85 @@ export class Scene {
     return this.instances.equals(other.instances);
   }
 
-  add(...nodes: Node3D[]): void {
+  add(...entries: (Node3D | RenderSource)[]): void {
+    this.assertAlive();
+    for (const entry of entries) {
+      if (!(entry instanceof Node3D)) {
+        if (
+          !entry ||
+          entry.disposed ||
+          typeof entry.snapshot !== "function" ||
+          typeof entry.changesSince !== "function" ||
+          !Number.isSafeInteger(entry.revision) ||
+          entry.revision < 0 ||
+          !Number.isSafeInteger(entry.generation) ||
+          entry.generation < 0
+        ) {
+          throw new TypeError("Scene.add requires live Nodes or CPU render sources");
+        }
+      }
+    }
+    const nodes = entries.filter((entry): entry is Node3D => entry instanceof Node3D);
     const detached = nodes.filter((node) => !this.isRegistered(node));
     this.root.add(...detached);
+    let changed = false;
+    for (const entry of entries) {
+      if (!(entry instanceof Node3D) && !this.attachedSources.has(entry)) {
+        this.attachedSources.add(entry);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.sourceList = Object.freeze([...this.attachedSources]);
+      this.changeSet.recordInstanceStructureChanged();
+    }
   }
 
-  remove(...nodes: Node3D[]): boolean {
+  remove(...entries: (Node3D | RenderSource)[]): boolean {
+    this.assertAlive();
     let removed = false;
-    for (const node of nodes) {
+    let sourceChanged = false;
+    for (const node of entries) {
+      if (!(node instanceof Node3D)) {
+        sourceChanged = this.attachedSources.delete(node) || sourceChanged;
+        continue;
+      }
       if (node === this.root || !this.isRegistered(node)) {
         continue;
       }
       removed = node.parent?.remove(node) || removed;
     }
-    return removed;
+    if (sourceChanged) {
+      this.sourceList = Object.freeze([...this.attachedSources]);
+      this.changeSet.recordInstanceStructureChanged();
+    }
+    return removed || sourceChanged;
+  }
+
+  dispose(): void {
+    if (this.disposedState) {
+      return;
+    }
+    for (const child of [...this.root.children]) {
+      this.remove(child);
+    }
+    if (this.attachedSources.size) {
+      this.attachedSources.clear();
+      this.sourceList = Object.freeze([]);
+      this.changeSet.recordInstanceStructureChanged();
+    }
+    this.root.onTransformChanged.remove(this.onAttachedTransformChanged, this);
+    this.root._onChildAdded.remove(this.onHierarchyChildAdded, this);
+    this.root._onChildRemoved.remove(this.onHierarchyChildRemoved, this);
+    this.pendingTransforms.clear();
+    this.pendingRoots.clear();
+    this.disposedState = true;
+  }
+
+  private assertAlive(): void {
+    if (this.disposedState) {
+      throw new Error("Scene has been disposed");
+    }
   }
 
   private isRegistered(node: Node3D): boolean {
@@ -1066,6 +1151,7 @@ export class Scene {
       if (this.isRegistered(node)) return;
       if ((node as Node3D & { isModelInstance?: boolean }).isModelInstance === true)
         this.modelInstanceCount++;
+      instanceStructureChanged ||= (node as Node3D & { isModelInstance?: boolean }).isModelInstance === true;
       if ((node as Light).isLight === true) {
         const light = node as Light;
         this.lights.add(light);
@@ -1093,11 +1179,12 @@ export class Scene {
   private unregisterSubtree(root: Node3D): void {
     let instanceStructureChanged = false;
     root.traverse((node) => {
-      if (
-        this.isRegistered(node) &&
-        (node as Node3D & { isModelInstance?: boolean }).isModelInstance === true
-      )
+      const modelRemoved =
+        this.isRegistered(node) && (node as Node3D & { isModelInstance?: boolean }).isModelInstance === true;
+      if (modelRemoved) {
         this.modelInstanceCount--;
+        instanceStructureChanged = true;
+      }
       this.pendingTransforms.delete(node);
       this.pendingRoots.delete(node);
       node.onTransformChanged.remove(this.onAttachedTransformChanged, this);

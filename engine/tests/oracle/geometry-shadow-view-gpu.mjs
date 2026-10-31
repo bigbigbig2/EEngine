@@ -1,4 +1,4 @@
-import { beginRendererCapture, finishRendererCapture, ORACLE_DEVTOOLS_BUDGET } from "./diagnostic-fixture.mjs";
+import { beginRendererCapture, finishRendererCapture } from "./diagnostic-fixture.mjs";
 import { nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
 import assert from "node:assert/strict";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
@@ -10,7 +10,7 @@ import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRe
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { TransparencyMode } from "../../.test-dist/material/enums.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
-import { createPackedSceneSourceFromScene } from "../../.test-dist/gpu/GpuSceneAdapter.js";
+import { packedSceneFixture } from "../helpers/packed-scene-fixture.mjs";
 import { GPU_MESHLET_RASTER_WORK_WGSL } from "../../.test-dist/gpu/GpuMeshletRasterWorkAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
@@ -107,8 +107,12 @@ fn main() {
     const mesh = Mesh.from(geometry, casterMaterial, matrix);
     distant.push(mesh);
   }
-  scene.add(distant);
-  const adapted = createPackedSceneSourceFromScene(scene, [{ geometry, asset: asset.asset }]);
+  scene.add(...distant);
+  receiver.castShadow = false;
+  caster.receiveShadow = false;
+  occluder.castShadow = false;
+  for (const mesh of distant) mesh.receiveShadow = false;
+  const adapted = packedSceneFixture(scene, [{ geometry, asset: asset.asset }]);
   const receiverSlot = adapted.meshes.indexOf(receiver),
     casterSlot = adapted.meshes.indexOf(caster);
   const occluderSlot = adapted.meshes.indexOf(occluder);
@@ -403,10 +407,12 @@ fn main() {
     };
   };
   try {
-    await renderer.uploadPackedScene(scene, adapted.source);
-    const instanceBegin = renderer.graphics.render_world.runtime(scene).instanceBegin;
-    const receiverIndex = instanceBegin + receiverSlot,
-      casterIndex = instanceBegin + casterSlot;
+    await renderer.prepare(scene);
+    const activeSlots = renderer.graphics.gpu_scene.domain(
+      renderer.graphics.render_world.runtime(scene).instanceHandle
+    ).physicalSlots;
+    const receiverIndex = activeSlots[receiverSlot],
+      casterIndex = activeSlots[casterSlot];
     baseline = true;
     await tick();
     await tick();
@@ -503,7 +509,7 @@ fn main() {
     for (const mode of ["clipmap", "broad", "clipmap-control", "clean-clipmap", "empty"]) {
       broad = mode.startsWith("broad");
       clipOverride = mode.startsWith("empty") ? [[20000, 20000, 1, 1]] : null;
-      beginRendererCapture(renderer,16);
+      beginRendererCapture(renderer, 16);
       const first = renderer.frame_count;
       const cpuSamples = [];
       for (let sample = 0; sample < 16; sample++) {
@@ -515,29 +521,53 @@ fn main() {
         await tick();
         cpuSamples.push(shadowCpuMs);
       }
-      const timingCapture=await finishRendererCapture(renderer);
+      const timingCapture = await finishRendererCapture(renderer);
       const selected = await inspect(mode);
-      const profiles=timingCapture.frames;
-      assert.equal(profiles.length,16,"Complete diagnostic sample set");
-      assert.ok(profiles.every(frame=>frame.outcome==="submitted"&&nativeScopeSummary(renderer.devtools,frame).complete),"Complete actual native scope coverage");
-      const scopeById=new Map(timingCapture.catalogs.scopes.map(scope=>[scope.id,scope]));
-      const topologyById=new Map(timingCapture.catalogs.topologies.map(topology=>[topology.id,topology]));
-      const nativeTimings=frame=>frame.timings.filter(timing=>scopeById.get(timing.scopeId).domain==="gpu");
-      const label=timing=>scopeById.get(timing.scopeId).name;
-      const physicalStage=timing=>topologyById.get(timing.topologyId)?.passes.find(pass=>pass.id===timing.passId)?.stage;
-      const labels=[...new Set(profiles.flatMap(frame=>nativeTimings(frame).map(label)))];
-      const percentile=values=>{const sorted=[...values].sort((a,b)=>a-b);return {p50:sorted[7],p95:sorted[15]};};
-      const totals=predicate=>percentile(profiles.map(frame=>nativeTimings(frame).filter(predicate).reduce((sum,timing)=>sum+timing.durationMs,0)));
-      const passMs=Object.fromEntries(labels.map(name=>[name,totals(timing=>label(timing)===name)]));
+      const profiles = timingCapture.frames;
+      assert.equal(profiles.length, 16, "Complete diagnostic sample set");
+      assert.ok(
+        profiles.every(
+          (frame) => frame.outcome === "submitted" && nativeScopeSummary(renderer.devtools, frame).complete
+        ),
+        "Complete actual native scope coverage"
+      );
+      const scopeById = new Map(timingCapture.catalogs.scopes.map((scope) => [scope.id, scope]));
+      const topologyById = new Map(
+        timingCapture.catalogs.topologies.map((topology) => [topology.id, topology])
+      );
+      const nativeTimings = (frame) =>
+        frame.timings.filter((timing) => scopeById.get(timing.scopeId).domain === "gpu");
+      const label = (timing) => scopeById.get(timing.scopeId).name;
+      const physicalStage = (timing) =>
+        topologyById.get(timing.topologyId)?.passes.find((pass) => pass.id === timing.passId)?.stage;
+      const labels = [...new Set(profiles.flatMap((frame) => nativeTimings(frame).map(label)))];
+      const percentile = (values) => {
+        const sorted = [...values].sort((a, b) => a - b);
+        return { p50: sorted[7], p95: sorted[15] };
+      };
+      const totals = (predicate) =>
+        percentile(
+          profiles.map((frame) =>
+            nativeTimings(frame)
+              .filter(predicate)
+              .reduce((sum, timing) => sum + timing.durationMs, 0)
+          )
+        );
+      const passMs = Object.fromEntries(
+        labels.map((name) => [name, totals((timing) => label(timing) === name)])
+      );
       measurements.push({
         mode,
         selected,
         passMs,
         shadowEncodeMs: percentile(cpuSamples),
-        mainNativeScopeSumMs: totals(timing=>physicalStage(timing)==="visibility"),
-        shadowNativeScopeSumMs: totals(timing=>physicalStage(timing)==="vsm"),
-        casterNativeScopeSumMs: totals(timing=>scopeById.get(timing.scopeId).owner==="VsmAtlasRasterPass"),
-        shadowPassCount: nativeTimings(profiles[0]).filter(timing=>physicalStage(timing)==="vsm").length,
+        mainNativeScopeSumMs: totals((timing) => physicalStage(timing) === "visibility"),
+        shadowNativeScopeSumMs: totals((timing) => physicalStage(timing) === "vsm"),
+        casterNativeScopeSumMs: totals(
+          (timing) => scopeById.get(timing.scopeId).owner === "VsmAtlasRasterPass"
+        ),
+        shadowPassCount: nativeTimings(profiles[0]).filter((timing) => physicalStage(timing) === "vsm")
+          .length,
         shadowHierarchyBytes: shadowOwner.hierarchy.evidence(actualJob.prepared.shadowGeometry.hierarchy)
           .transientBytes,
         mainInstances: actualJob.prepared.workSet.frameInstances.byteLength,

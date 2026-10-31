@@ -30,7 +30,7 @@ export async function runTemporalInputContractGpuOracle(device) {
     packGpuInstanceRecord({
       geometryRecordIndex: 0,
       geometryGeneration: generation,
-      instanceSetGeneration: 1,
+      instanceLifetimeGeneration: 1,
       materialHandle: 0,
       flags: 1,
       debugId: 0,

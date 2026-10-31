@@ -1,7 +1,7 @@
 import { GeometryProductBytePool } from "./GeometryProductBytePool.js";
 import {
   validateGeometryProductQuerySection,
-  verifyGeometryProductQueryContent,
+  verifyGeometryProductQueryContent
 } from "../assets/geometry-product/GeometryProductQuerySection.js";
 import {
   GEOMETRY_METADATA_SECTIONS,
@@ -9,7 +9,7 @@ import {
   geometryMetadataLayout,
   planGeometryProductCapacity,
   type GeometryMetadataCapacities,
-  type GeometryMetadataLayout,
+  type GeometryMetadataLayout
 } from "./GeometryProductCapacity.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import {
@@ -17,7 +17,7 @@ import {
   snapshotGeometryProductSourceV1,
   type GeometryPageProductV1,
   type GeometryProductDescriptorV1,
-  type GeometryProductRevisionSourceV1,
+  type GeometryProductRevisionSourceV1
 } from "../assets/geometry-product/GeometryProductV1.js";
 import {
   GEOMETRY_PAGE_LOCATION_STRIDE,
@@ -28,11 +28,11 @@ import {
   packGeometryProductAssetReferenceV1,
   packGeometryProductMetadataHeapHeaderV1,
   packGeometryProductTableRecordV1,
-  type GeometryProductTableRecordV1,
+  type GeometryProductTableRecordV1
 } from "./GeometryProductGpuAbiV1.js";
 import {
   selectGeometryProductResidencyProfileV1,
-  type GeometryProductResidencyProfilePlanV1,
+  type GeometryProductResidencyProfilePlanV1
 } from "./GeometryProductResidencyProfile.js";
 import { reserveGeometryProductMetadataBytes } from "./GeometryProductGpuBudget.js";
 import {
@@ -40,7 +40,7 @@ import {
   type GeometryPageLocationV1,
   type GeometryProductGpuBindingsV1,
   type GeometryProductPageLocationSinkV1,
-  type VirtualGeometryResidencyOptionsV1,
+  type VirtualGeometryResidencyOptionsV1
 } from "./VirtualGeometryResidency.js";
 
 /** Phase E logical multi-Product table and lifecycle ABI version. */
@@ -209,28 +209,28 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       readonly metadataBytes?: number;
       readonly descriptors?: readonly GeometryProductDescriptorV1[];
       readonly metadataCapacities?: GeometryMetadataCapacities;
-    }> = {},
+    }> = {}
   ) {
     this.#device = device;
     const limits = {
       maxBufferSize: Number(device.limits.maxBufferSize),
       maxStorageBufferBindingSize: Number(device.limits.maxStorageBufferBindingSize),
-      maxStorageBuffersPerShaderStage: device.limits.maxStorageBuffersPerShaderStage ?? 16,
+      maxStorageBuffersPerShaderStage: device.limits.maxStorageBuffersPerShaderStage ?? 16
     };
     const planned = planGeometryProductCapacity(options.descriptors ?? [], limits, options.residency);
     this.#residencyOptions = { ...planned.residency, ...options.residency };
     this.#metadataLimit = Math.min(
       options.metadataBytes ?? 256 * 1024 * 1024,
       limits.maxBufferSize,
-      limits.maxStorageBufferBindingSize,
+      limits.maxStorageBufferBindingSize
     );
     this.#profile = selectGeometryProductResidencyProfileV1(
       {
         maxBufferSize: Number(device.limits.maxBufferSize),
         maxStorageBufferBindingSize: Number(device.limits.maxStorageBufferBindingSize),
-        maxStorageBuffersPerShaderStage: device.limits.maxStorageBuffersPerShaderStage ?? 16,
+        maxStorageBuffersPerShaderStage: device.limits.maxStorageBuffersPerShaderStage ?? 16
       },
-      this.#residencyOptions,
+      this.#residencyOptions
     );
     if (!this.#profile.enabled) {
       throw new RangeError(`Geometry Product residency is unavailable: ${this.#profile.reason}`);
@@ -242,7 +242,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       slotCapacity >= 0xffffffff
     ) {
       throw new RangeError(
-        `Geometry Product multi-runtime slotCapacity must be an integer in [${GEOMETRY_PRODUCT_MULTI_RUNTIME_MIN_CAPACITY_V1}, 0xfffffffe]`,
+        `Geometry Product multi-runtime slotCapacity must be an integer in [${GEOMETRY_PRODUCT_MULTI_RUNTIME_MIN_CAPACITY_V1}, 0xfffffffe]`
       );
     }
     this.#slotCapacity = slotCapacity;
@@ -256,7 +256,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       tableBytes > maxStorageBinding
     ) {
       throw new RangeError(
-        "Geometry Product multi-runtime Product Table exceeds negotiated storage-buffer limits",
+        "Geometry Product multi-runtime Product Table exceeds negotiated storage-buffer limits"
       );
     }
 
@@ -265,14 +265,14 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
 
     this.#metadataLayout = geometryMetadataLayout(
       options.metadataCapacities ?? planned.metadata,
-      slotCapacity,
+      slotCapacity
     );
     if (this.#metadataLayout.byteLength > this.#metadataLimit) {
       throw new RangeError("Geometry planned metadata exceeds its configured/device budget");
     }
     const releaseMetadataReservation = reserveGeometryProductMetadataBytes(
       device,
-      this.#metadataLayout.byteLength,
+      this.#metadataLayout.byteLength
     );
     this.#ranges = {};
     for (const name of ["asset", "root", "hierarchy", "group", "page", "vertexFormat"] as const) {
@@ -283,7 +283,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       this.#metadata = metadata = device.createBuffer({
         label: "EEngine Geometry Product multi-runtime metadata heap V1",
         size: this.#metadataLayout.byteLength,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
       this.#releaseMetadataReservation = releaseMetadataReservation;
       device.queue.writeBuffer(
@@ -301,8 +301,8 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
           hierarchyWordOffset: this.#metadataLayout.hierarchyNodes / 4,
           groupDirectoryWordOffset: this.#metadataLayout.groupDirectory / 4,
           pageLocationWordOffset: this.#metadataLayout.pageLocations / 4,
-          vertexFormatWordOffset: this.#metadataLayout.vertexFormats / 4,
-        }),
+          vertexFormatWordOffset: this.#metadataLayout.vertexFormats / 4
+        })
       );
     } catch (error) {
       metadata?.destroy();
@@ -314,7 +314,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       this.#bankHeaderBytes = this.#pool.bankBytes;
       device.queue.writeBuffer(this.#metadata, 48, new Uint32Array([this.#pool.bankBytes]));
       this.#removePoolListener = this.#pool.onBindings((command, bankBytes) =>
-        this.prepareMetadataFrame(command, bankBytes),
+        this.prepareMetadataFrame(command, bankBytes)
       );
     } catch (error) {
       this.#metadata.destroy();
@@ -352,7 +352,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       this.#device.queue.writeBuffer(this.#metadata, 48, new Uint32Array([this.#bankHeaderBytes]));
     }
     const active = [...this.#current.values()].find(
-      (entry) => entry.state === "active" && entry.residency !== undefined,
+      (entry) => entry.state === "active" && entry.residency !== undefined
     );
     if (!active?.residency) throw new Error("Geometry Product multi-runtime has no active Product bindings");
     const owner = this;
@@ -382,14 +382,14 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       },
       get bindingEpoch() {
         return owner.#pool.bindingEpoch + "/" + (owner.#metadataCandidate?.epoch ?? owner.#metadataEpoch);
-      },
+      }
     });
   }
 
   pageLocationAddress(
     productTableSlot: number,
     productGeneration: number,
-    pageId: number,
+    pageId: number
   ): { readonly buffer: GPUBuffer; readonly byteOffset: number } | undefined {
     this.assertAlive();
     const entry =
@@ -403,7 +403,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       buffer: this.#metadataCandidate?.buffer ?? this.#metadata,
       byteOffset:
         (this.#metadataCandidate?.layout ?? this.#metadataLayout).pageLocations +
-        (allocation.pageBegin + pageId) * GEOMETRY_PAGE_LOCATION_STRIDE,
+        (allocation.pageBegin + pageId) * GEOMETRY_PAGE_LOCATION_STRIDE
     });
   }
 
@@ -411,7 +411,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     productTableSlot: number,
     productGeneration: number,
     pageId: number,
-    location: GeometryPageLocationV1 | undefined,
+    location: GeometryPageLocationV1 | undefined
   ): void {
     this.assertAlive();
     this.assertMetadataWritable();
@@ -425,7 +425,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     this.#device.queue.writeBuffer(
       this.#metadata,
       this.#metadataLayout.pageLocations + (allocation.pageBegin + pageId) * GEOMETRY_PAGE_LOCATION_STRIDE,
-      encodeGeometryProductGpuLocationV1(location),
+      encodeGeometryProductGpuLocationV1(location)
     );
   }
 
@@ -437,7 +437,8 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       /** Recovery preserves published instance identity and asset-reference range. */
       readonly productGeneration?: number;
       readonly assetReferenceBegin?: number;
-    }> = {},
+      readonly signal?: AbortSignal;
+    }> = {}
   ): Promise<GeometryProductShardHandleV1> {
     return this.loadSource(source, options);
   }
@@ -448,7 +449,8 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       productTableSlot?: number;
       productGeneration?: number;
       assetReferenceBegin?: number;
-    }>,
+      signal?: AbortSignal;
+    }>
   ): Promise<GeometryProductShardHandleV1> {
     try {
       source = snapshotGeometryProductSourceV1(source);
@@ -458,6 +460,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     }
     const admission = this.#admissionTail.then(async () => {
       this.assertAlive();
+      options.signal?.throwIfAborted();
       assertGeometryProductDescriptorV1(source.descriptor);
       await verifyGeometryProductQueryContent(validateGeometryProductQuerySection(source.descriptor));
       this.assertAlive();
@@ -465,8 +468,9 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       if (slot < this.#slotCapacity && this.slotOccupied(slot)) {
         throw new Error(`Geometry Product table slot ${slot} is already occupied`);
       }
-      await this.ensureCapacity(source.descriptor, slot + 1, options.assetReferenceBegin);
+      await this.ensureCapacity(source.descriptor, slot + 1, options.assetReferenceBegin, options.signal);
       this.assertAlive();
+      options.signal?.throwIfAborted();
       this.assertSlot(slot);
       if (this.slotOccupied(slot)) {
         throw new Error(`Geometry Product table slot ${slot} is already occupied`);
@@ -478,7 +482,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     });
     this.#admissionTail = admission.then(
       () => undefined,
-      () => undefined,
+      () => undefined
     );
     let entry: ProductEntry;
     try {
@@ -489,9 +493,12 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       throw error;
     }
     const slot = entry.slot;
+    const cancel = () => entry.abort.abort(options.signal!.reason);
+    options.signal?.addEventListener("abort", cancel, { once: true });
+    if (options.signal?.aborted) cancel();
     try {
       const residency = await entry.ready;
-      await this.waitForWritableMetadata();
+      await this.waitForWritableMetadata(entry.abort.signal);
       if (this.#destroyed || entry.abort.signal.aborted || this.#current.get(slot) !== entry) {
         residency.destroy();
         throw new Error("Geometry Product multi-runtime is destroyed");
@@ -508,6 +515,8 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       if (!this.#retiring.has(entryKey(slot, entry.generation))) this.freeMetadata(entry);
       if (!this.#destroyed && !this.#current.has(slot)) this.clearRecord(slot);
       throw error;
+    } finally {
+      options.signal?.removeEventListener("abort", cancel);
     }
   }
 
@@ -518,14 +527,14 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
    */
   async replace(
     productTableSlot: number,
-    source: GeometryProductRevisionSourceV1,
+    source: GeometryProductRevisionSourceV1
   ): Promise<GeometryProductShardHandleV1> {
     return this.replaceSource(productTableSlot, source);
   }
 
   private async replaceSource(
     productTableSlot: number,
-    source: GeometryProductRevisionSourceV1,
+    source: GeometryProductRevisionSourceV1
   ): Promise<GeometryProductShardHandleV1> {
     try {
       source = snapshotGeometryProductSourceV1(source);
@@ -557,7 +566,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     });
     this.#admissionTail = admission.then(
       () => undefined,
-      () => undefined,
+      () => undefined
     );
     let candidate: { previous: ProductEntry; replacement: ProductEntry };
     try {
@@ -593,7 +602,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
         if (previous.state === "active") {
           this.writeRecord(
             previous.slot,
-            productRecord(previous.descriptor, previous.generation, GEOMETRY_PRODUCT_TABLE_FLAG_ACTIVE_V1),
+            productRecord(previous.descriptor, previous.generation, GEOMETRY_PRODUCT_TABLE_FLAG_ACTIVE_V1)
           );
         } else {
           this.clearRecord(previous.slot);
@@ -629,7 +638,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     entry.state = "active";
     this.writeRecord(
       entry.slot,
-      productRecord(entry.descriptor, entry.generation, GEOMETRY_PRODUCT_TABLE_FLAG_ACTIVE_V1),
+      productRecord(entry.descriptor, entry.generation, GEOMETRY_PRODUCT_TABLE_FLAG_ACTIVE_V1)
     );
   }
 
@@ -655,7 +664,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
   async release(
     productTableSlot: number,
     productGeneration: number,
-    completion?: PromiseLike<void>,
+    completion?: PromiseLike<void>
   ): Promise<boolean> {
     this.assertAlive();
     this.abortCapacityFrame();
@@ -685,7 +694,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
   async retire(
     productTableSlot: number,
     productGeneration: number,
-    completion?: PromiseLike<void>,
+    completion?: PromiseLike<void>
   ): Promise<boolean> {
     this.assertAlive();
     const key = entryKey(productTableSlot, productGeneration);
@@ -723,7 +732,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
    */
   stagePage(
     identity: GeometryProductPageIdentityV1,
-    page: GeometryPageProductV1,
+    page: GeometryPageProductV1
   ): GeometryProductPageStageResultV1 {
     this.assertAlive();
     const entry = this.currentEntry(identity.productTableSlot, identity.productGeneration);
@@ -751,7 +760,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
   instanceIdentity(
     productTableSlot: number,
     productGeneration: number,
-    assetRecordIndex: number,
+    assetRecordIndex: number
   ): GeometryProductInstanceIdentityV1 | undefined {
     const entry = this.currentEntry(productTableSlot, productGeneration);
     if (!entry || entry.state !== "active" || !validAssetIndex(entry.descriptor, assetRecordIndex))
@@ -818,10 +827,10 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
               name
             ];
             return [name, Object.freeze({ usedRecords, capacityRecords, usedBytes: usedRecords * stride })];
-          }),
-        ),
+          })
+        )
       ),
-      lastError: this.#lastError,
+      lastError: this.#lastError
     });
   }
 
@@ -835,7 +844,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
         productTableSlot: entry.slot,
         productGeneration: entry.generation,
         assetReferenceBegin: entry.allocation!.assetBegin,
-        dormant: entry.state === "dormant",
+        dormant: entry.state === "dormant"
       }));
     for (const entry of this.#current.values()) {
       if (entry.state === "active" || entry.state === "dormant") {
@@ -848,8 +857,8 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
         slotCapacity: this.#slotCapacity,
         metadataBytes: this.#metadataLimit,
         metadataCapacities: { ...this.#metadataLayout },
-        residency: { ...this.#residencyOptions, configuredCapacityBytes: this.#profile.capacityBytes },
-      },
+        residency: { ...this.#residencyOptions, configuredCapacityBytes: this.#profile.capacityBytes }
+      }
     };
     this.destroy();
     return checkpoint;
@@ -888,7 +897,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     slot: number,
     source: GeometryProductRevisionSourceV1,
     preservedGeneration?: number,
-    assetReferenceBegin?: number,
+    assetReferenceBegin?: number
   ): ProductEntry {
     const generation = preservedGeneration ?? this.allocateGeneration();
     if (
@@ -896,7 +905,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       generation <= 0 ||
       generation >= 0xffffffff ||
       [...this.#current.values(), ...this.#retiring.values(), ...this.#candidates.values()].some(
-        (entry) => entry.generation === generation,
+        (entry) => entry.generation === generation
       )
     ) {
       throw new RangeError("Geometry Product generation is invalid or already owned");
@@ -911,11 +920,11 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       descriptor: source.descriptor,
       abort,
       state: "loading",
-      ready: Promise.resolve(undefined as never),
+      ready: Promise.resolve(undefined as never)
     };
     entry.ready = VirtualGeometryResidency.create(this.#device, source, generation, slot, abort.signal, {
       ...this.#residencyOptions,
-      directory: this,
+      directory: this
     }).then(
       (residency) => {
         entry.residency = residency;
@@ -924,7 +933,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       (error) => {
         entry.state = "failed";
         throw error;
-      },
+      }
     );
     return entry;
   }
@@ -937,11 +946,11 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     entry.state = "active";
     this.writeRecord(
       entry.slot,
-      productRecord(entry.descriptor, entry.generation, GEOMETRY_PRODUCT_TABLE_FLAG_ACTIVE_V1),
+      productRecord(entry.descriptor, entry.generation, GEOMETRY_PRODUCT_TABLE_FLAG_ACTIVE_V1)
     );
     this.#peakActive = Math.max(
       this.#peakActive,
-      [...this.#current.values()].filter((candidate) => candidate.state === "active").length,
+      [...this.#current.values()].filter((candidate) => candidate.state === "active").length
     );
   }
 
@@ -969,7 +978,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       assetCount: entry.allocation.assetCount,
       get state() {
         return entry.state;
-      },
+      }
     });
   }
 
@@ -986,6 +995,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     descriptor: GeometryProductDescriptorV1,
     products: number,
     assetReferenceBegin?: number,
+    signal?: AbortSignal
   ): Promise<void> {
     if (
       assetReferenceBegin !== undefined &&
@@ -998,12 +1008,13 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     const counts = geometryMetadataCounts(descriptor);
     for (;;) {
       this.assertAlive();
+      signal?.throwIfAborted();
       if (this.#metadataCandidate !== undefined) {
-        await this.waitForCapacity();
+        await this.waitForCapacity(signal);
         continue;
       }
       if (this.#pool.frozen) {
-        await this.#pool.waitForGrowth();
+        await this.#pool.waitForGrowth(signal);
         continue;
       }
       const capacity = { ...this.#metadataLayout };
@@ -1017,7 +1028,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
           capacity[name] = Math.max(
             neededEnd,
             Math.ceil(counts[name] * 2.25),
-            Math.ceil(this.#metadataLayout[name] * 1.5),
+            Math.ceil(this.#metadataLayout[name] * 1.5)
           );
           needsGrowth = true;
         }
@@ -1052,7 +1063,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
         this.#device.queue.writeBuffer(
           next.buffer,
           0,
-          this.metadataHeader(layout, requestedSlots, this.#pool.bankBytes),
+          this.metadataHeader(layout, requestedSlots, this.#pool.bankBytes)
         );
         for (const entry of this.#current.values()) {
           if (entry.allocation !== undefined) {
@@ -1062,7 +1073,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
                 entry.slot,
                 entry.generation,
                 page,
-                entry.residency?.pageLocation(page),
+                entry.residency?.pageLocation(page)
               );
             }
             const record = this.#records[entry.slot];
@@ -1076,13 +1087,30 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
         continue;
       }
       this.#growthRequest = { layout, slots: requestedSlots };
-      await this.waitForCapacity();
+      await this.waitForCapacity(signal);
     }
   }
 
-  private waitForCapacity(): Promise<void> {
+  private waitForCapacity(signal?: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.#capacityWaiters.push({ resolve, reject });
+      signal?.throwIfAborted();
+      const waiter = {
+        resolve: () => {
+          signal?.removeEventListener("abort", cancel);
+          resolve();
+        },
+        reject: (error: unknown) => {
+          signal?.removeEventListener("abort", cancel);
+          reject(error);
+        }
+      };
+      const cancel = () => {
+        const index = this.#capacityWaiters.indexOf(waiter);
+        if (index !== -1) this.#capacityWaiters.splice(index, 1);
+        waiter.reject(signal!.reason);
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+      this.#capacityWaiters.push(waiter);
     });
   }
 
@@ -1108,12 +1136,13 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     this.#pool.abortPendingFrame(reason);
   }
 
-  private async waitForWritableMetadata(): Promise<void> {
+  private async waitForWritableMetadata(signal?: AbortSignal): Promise<void> {
     while (this.#metadataCandidate !== undefined || this.#pool.frozen) {
+      signal?.throwIfAborted();
       if (this.#metadataCandidate !== undefined) {
-        await this.waitForCapacity();
+        await this.waitForCapacity(signal);
       } else {
-        await this.#pool.waitForGrowth();
+        await this.#pool.waitForGrowth(signal);
       }
     }
   }
@@ -1138,7 +1167,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       const buffer = this.#device.createBuffer({
         label: "EEngine Geometry metadata capacity candidate",
         size: layout.byteLength,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
       let released = false;
       return {
@@ -1149,7 +1178,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
             buffer.destroy();
             releaseBudget();
           }
-        },
+        }
       };
     } catch (error) {
       releaseBudget();
@@ -1160,7 +1189,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
   private metadataHeader(
     layout: MultiMetadataLayout,
     products: number,
-    bankBytes: number,
+    bankBytes: number
   ): Uint8Array<ArrayBuffer> {
     return packGeometryProductMetadataHeapHeaderV1({
       bankByteCapacity: bankBytes,
@@ -1174,7 +1203,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       hierarchyWordOffset: layout.hierarchyNodes / 4,
       groupDirectoryWordOffset: layout.groupDirectory / 4,
       pageLocationWordOffset: layout.pageLocations / 4,
-      vertexFormatWordOffset: layout.vertexFormats / 4,
+      vertexFormatWordOffset: layout.vertexFormats / 4
     });
   }
 
@@ -1192,8 +1221,8 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
           {
             destination: this.#metadata,
             destinationOffset: 48,
-            bytes: new Uint8Array(new Uint32Array([bankBytes]).buffer),
-          },
+            bytes: new Uint8Array(new Uint32Array([bankBytes]).buffer)
+          }
         ]);
         command.observeSubmission({
           submitted: () => {
@@ -1203,7 +1232,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
           aborted: () => {},
           failed: (error) => {
             this.#lastError = String(error);
-          },
+          }
         });
       }
       return;
@@ -1222,7 +1251,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       layout: request.layout,
       slots: request.slots,
       command,
-      epoch: ++this.#metadataSerial,
+      epoch: ++this.#metadataSerial
     };
     const previous = this.#metadata;
     const previousRelease = this.#releaseMetadataReservation;
@@ -1263,9 +1292,9 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
           },
           (error: unknown) => {
             this.#lastError = String(error);
-          },
+          }
         );
-      },
+      }
     });
     const old = this.#metadataLayout;
     for (const [field, bytes] of [
@@ -1276,7 +1305,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       ["hierarchyNodes", old.hierarchy * 48],
       ["groupDirectory", old.group * 16],
       ["pageLocations", old.page * 16],
-      ["vertexFormats", old.vertexFormat * 16],
+      ["vertexFormats", old.vertexFormat * 16]
     ] as const) {
       command.copyBufferToBuffer(previous, old[field], candidate.buffer, candidate.layout[field], bytes);
     }
@@ -1284,14 +1313,14 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       {
         destination: candidate.buffer,
         destinationOffset: 0,
-        bytes: this.metadataHeader(candidate.layout, candidate.slots, bankBytes),
-      },
+        bytes: this.metadataHeader(candidate.layout, candidate.slots, bankBytes)
+      }
     ]);
   }
 
   private allocateMetadata(
     descriptor: GeometryProductDescriptorV1,
-    assetReferenceBegin?: number,
+    assetReferenceBegin?: number
   ): ProductMetadataAllocation {
     const counts = descriptorCounts(descriptor);
     const names = ["asset", "root", "hierarchy", "group", "page", "vertexFormat"] as const;
@@ -1301,7 +1330,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       counts.hierarchy,
       counts.groups,
       counts.pages,
-      counts.formats,
+      counts.formats
     ];
     const values: Record<string, number> = {};
     let allocated = 0;
@@ -1349,39 +1378,39 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
           productTableSlot: entry.slot,
           productGeneration: entry.generation,
           assetRecordIndex: asset,
-          flags: 0,
+          flags: 0
         }),
-        asset * 16,
+        asset * 16
       );
     this.#device.queue.writeBuffer(
       this.#metadata,
       this.#metadataLayout.assetReferences + allocation.assetBegin * 16,
-      refs,
+      refs
     );
     this.#device.queue.writeBuffer(
       this.#metadata,
       this.#metadataLayout.assetRecords + allocation.assetBegin * 128,
-      assetRecords,
+      assetRecords
     );
     this.#device.queue.writeBuffer(
       this.#metadata,
       this.#metadataLayout.rootNodeIds + allocation.rootBegin * 4,
-      roots,
+      roots
     );
     this.#device.queue.writeBuffer(
       this.#metadata,
       this.#metadataLayout.hierarchyNodes + allocation.hierarchyBegin * 48,
-      hierarchy,
+      hierarchy
     );
     this.#device.queue.writeBuffer(
       this.#metadata,
       this.#metadataLayout.groupDirectory + allocation.groupBegin * 16,
-      groups,
+      groups
     );
     this.#device.queue.writeBuffer(
       this.#metadata,
       this.#metadataLayout.vertexFormats + allocation.vertexFormatBegin * 16,
-      copyBytes(descriptor.vertexFormats),
+      copyBytes(descriptor.vertexFormats)
     );
   }
 
@@ -1398,7 +1427,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
   private allocateGeneration(): number {
     const live = new Set<number>([
       ...[...this.#current.values()].map((entry) => entry.generation),
-      ...[...this.#retiring.values()].map((entry) => entry.generation),
+      ...[...this.#retiring.values()].map((entry) => entry.generation)
     ]);
     for (let attempt = 0; attempt < 0xfffffffe; attempt++) {
       const generation = this.#nextGeneration;
@@ -1421,14 +1450,14 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
             hierarchyBegin: allocation.hierarchyBegin,
             groupBegin: allocation.groupBegin,
             pageBegin: allocation.pageBegin,
-            vertexFormatBegin: allocation.vertexFormatBegin,
+            vertexFormatBegin: allocation.vertexFormatBegin
           });
     this.#records[slot] = Object.freeze({ ...published });
     const bytes = packGeometryProductTableRecordV1(published);
     this.#device.queue.writeBuffer(
       this.#metadata,
       this.#metadataLayout.productTable + slot * GEOMETRY_PRODUCT_TABLE_RECORD_STRIDE_V1,
-      bytes,
+      bytes
     );
   }
 
@@ -1439,7 +1468,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     this.#device.queue.writeBuffer(
       this.#metadata,
       this.#metadataLayout.productTable + slot * GEOMETRY_PRODUCT_TABLE_RECORD_STRIDE_V1,
-      bytes,
+      bytes
     );
   }
 
@@ -1463,7 +1492,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
 function productRecord(
   descriptor: GeometryProductDescriptorV1,
   generation: number,
-  flags: number,
+  flags: number
 ): GeometryProductTableRecordV1 {
   return Object.freeze({
     productGeneration: generation,
@@ -1479,7 +1508,7 @@ function productRecord(
     pageBegin: 0,
     pageCount: descriptor.pageRecords.byteLength / 32,
     vertexFormatBegin: 0,
-    vertexFormatCount: descriptor.vertexFormats.byteLength / 16,
+    vertexFormatCount: descriptor.vertexFormats.byteLength / 16
   });
 }
 
@@ -1513,13 +1542,13 @@ function descriptorCounts(descriptor: GeometryProductDescriptorV1): Readonly<{
     hierarchy: descriptor.hierarchyNodes.byteLength / 48,
     groups: descriptor.groupDirectory.byteLength / 16,
     pages: descriptor.pageRecords.byteLength / 32,
-    formats: descriptor.vertexFormats.byteLength / 16,
+    formats: descriptor.vertexFormats.byteLength / 16
   });
 }
 
 function relocateAssetRecords(
   source: Uint8Array,
-  allocation: ProductMetadataAllocation,
+  allocation: ProductMetadataAllocation
 ): Uint8Array<ArrayBuffer> {
   const bytes = copyBytes(source);
   const view = new DataView(bytes.buffer);
@@ -1546,7 +1575,7 @@ function relocateRoots(source: Uint32Array, hierarchyBegin: number): Uint8Array<
 
 function relocateHierarchy(
   source: Uint8Array,
-  allocation: ProductMetadataAllocation,
+  allocation: ProductMetadataAllocation
 ): Uint8Array<ArrayBuffer> {
   const bytes = copyBytes(source);
   const view = new DataView(bytes.buffer);
@@ -1616,7 +1645,7 @@ class MetadataRanges {
     return this.#free.some((range) =>
       begin === undefined
         ? range.count >= count
-        : begin >= range.begin && begin + count <= range.begin + range.count,
+        : begin >= range.begin && begin + count <= range.begin + range.count
     );
   }
   allocate(count: number): number {

@@ -135,7 +135,7 @@ export class ShadowGeometryWork {
       {
         assets: job.assets,
         scene: job.scene,
-        instanceBegin: job.runtime.instanceBegin,
+        activeSlots: job.runtime.activeSlots,
         instanceCount: job.runtime.instanceCount,
         maxHierarchyDepth: job.runtime.hierarchyMaxDepth,
         traversalWorkCapacity: job.runtime.hierarchyTraversalCapacity,

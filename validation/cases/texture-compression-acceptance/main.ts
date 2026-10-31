@@ -6,7 +6,9 @@ import {
   load_oegpack_product,
   parseOegPackSceneManifestV4,
   buildVirtualGeometrySceneSourceV1,
-  type ProductSceneHandles
+  loadProductModel,
+  type ModelAsset,
+  type ModelInstance
 } from "../../../engine/src/index.ts";
 import { Texture } from "../../../engine/src/texture/Texture.ts";
 import { ImageTextureSource } from "../../../engine/src/assets/ImageTextureSource.ts";
@@ -39,7 +41,8 @@ let renderer: Renderer | undefined;
 let scene: Scene | undefined;
 let asset: Awaited<ReturnType<typeof load_oegpack_product>> | undefined;
 const sources = new Set<ImageTextureSource>();
-let handles: ProductSceneHandles | undefined;
+let model: ModelAsset | undefined;
+let modelInstance: ModelInstance | undefined;
 let errors: ReturnType<typeof attachGpuErrorCollection> | undefined;
 const intentionallyDestroyedDevices = new WeakSet<GPUDevice>();
 let disposed = false;
@@ -69,14 +72,14 @@ async function drained() {
   await Promise.resolve();
 }
 async function releasePublishedScene() {
-  handles?.admission.cancel();
   await renderer!.releaseScene(scene!);
   await drained();
-  // uploadProductScene leaves its admitted Product with the caller. Withdraw
-  // the Scene and finish its fence before retiring that separate ownership.
-  handles?.streaming?.destroy();
-  handles?.admission.retireActive();
-  handles?.admission.retireReplaced();
+  // Device membership retires before releasing device-independent content.
+  if (modelInstance) {
+    scene?.remove(modelInstance);
+    modelInstance.dispose();
+  }
+  model?.release();
 }
 function zeroTextureOwner(ledger: TextureResidencyEvidence) {
   check(
@@ -218,31 +221,72 @@ async function inspect(alignSamplingPhase = false) {
   winners.destroy();
   winners = undefined;
   check(visible > 0 && nonzero > 0, "Empty authored surface");
-  return { width: prepared.width, height: prepared.height, visible, nonzero, hdrSum: sum,
-    frameIndex: prepared.frameIndex };
+  return {
+    width: prepared.width,
+    height: prepared.height,
+    visible,
+    nonzero,
+    hdrSum: sum,
+    frameIndex: prepared.frameIndex
+  };
 }
 async function costs() {
   renderer!.devtools.setMode("off");
-  for(let i=0;i<30;i++){await tick();}
-  const normal=[];
-  for(let i=0;i<120;i++){normal.push(await tick());}
-  const measured=await captureRendererFrames(renderer!,{frames:120,warmup:30,tick,vsmHeaders:true});
-  const profiles=measured.capture.frames,full=measured.hostSamples;
-  check(profiles.every(frame=>frame.outcome==="submitted"&&frame.context.submissionSerial!==null),"Incomplete submitted frame identity");
-  check(new Set(profiles.map(frame=>frame.context.submissionSerial)).size===120,"Submission identities reused");
-  const measuredScopes=measured.scopeSummaries;
-  check(measuredScopes.every(scope=>scope.scopeSumMs!==null&&scope.stageScopeSumMs.surface!==undefined),"No native scope/Surface evidence");
-  const stages=Object.keys(measuredScopes[0]!.stageScopeSumMs);
+  for (let i = 0; i < 30; i++) {
+    await tick();
+  }
+  const normal = [];
+  for (let i = 0; i < 120; i++) {
+    normal.push(await tick());
+  }
+  const measured = await captureRendererFrames(renderer!, {
+    frames: 120,
+    warmup: 30,
+    tick,
+    vsmHeaders: true
+  });
+  const profiles = measured.capture.frames,
+    full = measured.hostSamples;
+  check(
+    profiles.every((frame) => frame.outcome === "submitted" && frame.context.submissionSerial !== null),
+    "Incomplete submitted frame identity"
+  );
+  check(
+    new Set(profiles.map((frame) => frame.context.submissionSerial)).size === 120,
+    "Submission identities reused"
+  );
+  const measuredScopes = measured.scopeSummaries;
+  check(
+    measuredScopes.every((scope) => scope.scopeSumMs !== null && scope.stageScopeSumMs.surface !== undefined),
+    "No native scope/Surface evidence"
+  );
+  const stages = Object.keys(measuredScopes[0]!.stageScopeSumMs);
   return {
-    normalCpuMs:distribution(normal.map(sample=>sample.cpuMs)),profilingCpuMs:distribution(full.map(sample=>sample.cpuMs)),
-    completionWaitMs:distribution(normal.map(sample=>sample.completionWaitMs)),
-    nativeScopeSumMs:distribution(measuredScopes.map(scope=>scope.scopeSumMs!)),surfaceScopeSumMs:distribution(measuredScopes.map(scope=>scope.stageScopeSumMs.surface!)),
-    stageScopeSumMs:Object.fromEntries(stages.map(stage=>[stage,distribution(measuredScopes.map(scope=>scope.stageScopeSumMs[stage]!))])),
-    normalSamples:normal,profilingSamples:full,capture:measured.capture,output:await inspect(true)
+    normalCpuMs: distribution(normal.map((sample) => sample.cpuMs)),
+    profilingCpuMs: distribution(full.map((sample) => sample.cpuMs)),
+    completionWaitMs: distribution(normal.map((sample) => sample.completionWaitMs)),
+    nativeScopeSumMs: distribution(measuredScopes.map((scope) => scope.scopeSumMs!)),
+    surfaceScopeSumMs: distribution(measuredScopes.map((scope) => scope.stageScopeSumMs.surface!)),
+    stageScopeSumMs: Object.fromEntries(
+      stages.map((stage) => [
+        stage,
+        distribution(measuredScopes.map((scope) => scope.stageScopeSumMs[stage]!))
+      ])
+    ),
+    normalSamples: normal,
+    profilingSamples: full,
+    capture: measured.capture,
+    output: await inspect(true)
   };
 }
 async function initialize() {
-  renderer = new Renderer({ devtoolsBudget:VALIDATION_DEVTOOLS_BUDGET, imageTextureKernels: await validationImageKernels(), autoExposure: false, fixedExposure: 1, requiredFeatures: ["timestamp-query"] });
+  renderer = new Renderer({
+    devtoolsBudget: VALIDATION_DEVTOOLS_BUDGET,
+    imageTextureKernels: await validationImageKernels(),
+    autoExposure: false,
+    fixedExposure: 1,
+    requiredFeatures: ["timestamp-query"]
+  });
   await renderer.initialize({ context: canvas.getContext("webgpu")! });
   renderer.resize(1920, 1080);
   observeDeviceErrors();
@@ -257,64 +301,115 @@ async function load() {
   const response = await fetch(new URL("scene.materials.json", base));
   check(response.ok, "Final Dungeon image scene is not mounted");
   const manifest = await response.json();
-  check(manifest.schema === "eengine-image-scene-materials-v2" &&
-    manifest.source.sha256 === frozen.sha256 && manifest.source.cookedImages === frozen.images &&
-    manifest.source.primitives === frozen.primitives && manifest.source.triangles === frozen.triangles,
-    "Complete frozen authored scene missing");
+  check(
+    manifest.schema === "eengine-image-scene-materials-v2" &&
+      manifest.source.sha256 === frozen.sha256 &&
+      manifest.source.cookedImages === frozen.images &&
+      manifest.source.primitives === frozen.primitives &&
+      manifest.source.triangles === frozen.triangles,
+    "Complete frozen authored scene missing"
+  );
   const geometryResponse = await fetch(new URL(manifest.geometryManifest, base));
   check(geometryResponse.ok, "Missing immutable geometry manifest");
   const bytes = await geometryResponse.arrayBuffer();
-  check(await imageTextureHash(new Uint8Array(bytes)) === manifest.geometryManifestHash, "Geometry manifest changed");
+  check(
+    (await imageTextureHash(new Uint8Array(bytes))) === manifest.geometryManifestHash,
+    "Geometry manifest changed"
+  );
   const geometry = parseOegPackSceneManifestV4(bytes);
   check(geometry.packs.length === 1, "Dungeon fixture requires its complete single pack, not a subset");
-  const images = Array.from({ length: manifest.source.images }, () => TextureImage.fromEncodedImage(new ArrayBuffer(0), "image/png"));
-  const textures = manifest.gltf.textures.map((texture: any) => textureFromGltf(texture, images, manifest.gltf.samplers));
+  const images = Array.from({ length: manifest.source.images }, () =>
+    TextureImage.fromEncodedImage(new ArrayBuffer(0), "image/png")
+  );
+  const textures = manifest.gltf.textures.map((texture: any) =>
+    textureFromGltf(texture, images, manifest.gltf.samplers)
+  );
   const materials = manifest.gltf.materials.map((material: any) => parseGltfMaterial(material, textures));
   const byUri = new Map<string, ImageTextureSource>();
   for (const entry of manifest.products) {
-    const source = await ImageTextureSource.open(new URL(entry.uri, base).href, entry.identity, entry.byteLength);
+    const source = await ImageTextureSource.open(
+      new URL(entry.uri, base).href,
+      entry.identity,
+      entry.byteLength
+    );
     sources.add(source);
     byUri.set(entry.uri, source);
   }
   for (const [index, material] of materials.entries()) {
     for (const property of MATERIAL_TEXTURE_PROPERTIES) {
       const binding = manifest.bindings[index][property];
-      if (!binding) { check(!material[property], "Authored texture binding omitted"); continue; }
+      if (!binding) {
+        check(!material[property], "Authored texture binding omitted");
+        continue;
+      }
       const source = byUri.get(binding.uri);
       check(source && textures[binding.textureIndex], "Authored product/sampler missing");
       const texture = Texture.fromImageSource(source);
-      for (const name of ["minFilter", "magFilter", "mipmapFilter", "wrapS", "wrapT", "wrapR", "dimensions"] as const)
+      for (const name of [
+        "minFilter",
+        "magFilter",
+        "mipmapFilter",
+        "wrapS",
+        "wrapT",
+        "wrapR",
+        "dimensions"
+      ] as const)
         texture[name] = textures[binding.textureIndex][name];
       material[property] = texture;
     }
   }
-  asset = await load_oegpack_product({ kind: "http-range", url: new URL(geometry.packs[0]!.uri, base).href }, { manifest: bytes });
+  asset = await load_oegpack_product(
+    { kind: "http-range", url: new URL(geometry.packs[0]!.uri, base).href },
+    { manifest: bytes }
+  );
   const sourceTriangles = geometry.instances.reduce((sum, instance) => {
     const reference = geometry.assets[instance.asset]!;
     return sum + asset!.pack.assets[reference.assetRecordIndex]!.sourceTriangleCount;
   }, 0);
-  check(sourceTriangles === frozen.triangles && geometry.instances.length === manifest.instanceMaterials.length,
-    "Incomplete source triangle/instance union");
-  handles = await renderer!.uploadProductScene(scene!, asset, ({ descriptor }) => {
+  check(
+    sourceTriangles === frozen.triangles && geometry.instances.length === manifest.instanceMaterials.length,
+    "Incomplete source triangle/instance union"
+  );
+  model = await loadProductModel(asset, ({ descriptor }) => {
     const profiles = new Array(descriptor.assetRecords.byteLength / 128);
     const instances = geometry.instances.map((instance, index) => {
       const assetIndex = geometry.assets[instance.asset]!.assetRecordIndex;
       profiles[assetIndex] = manifest.instanceProfiles[index];
-      return { assetIndex, materialIndex: manifest.instanceMaterials[index], transform: instance.transform, flags: instance.flags };
+      return {
+        assetIndex,
+        materialIndex: manifest.instanceMaterials[index],
+        transform: instance.transform,
+        flags: instance.flags
+      };
     });
     check(profiles.filter(Boolean).length === profiles.length, "Uninstantiated Product profile");
-    return buildVirtualGeometrySceneSourceV1(descriptor, profiles, instances, materials, { fitHeight: 8, fitBase: [0, 0, 0] });
-  }, { residency: { requestedProfile: "HighEnd", configuredCapacityBytes: 512 * 1024 ** 2, configuredBankBytes: 128 * 1024 ** 2 } });
-  await handles.settled();
+    return buildVirtualGeometrySceneSourceV1(descriptor, profiles, instances, materials, {
+      fitHeight: 8,
+      fitBase: [0, 0, 0]
+    });
+  });
+  modelInstance = model.instantiate();
+  scene!.add(modelInstance);
+  await renderer!.prepare(scene!);
+  await model.whenContentReady();
   const settledMs = performance.now() - start;
   const runtime = renderer!.graphics.render_world.runtime(scene!)!;
-  check(runtime.instanceCount === geometry.instances.length && runtime.materials.length === frozen.images,
-    "Incomplete authored material/instance publication");
+  check(
+    runtime.instanceCount === geometry.instances.length && runtime.materials.length === frozen.images,
+    "Incomplete authored material/instance publication"
+  );
   const leaves = [...new Set(runtime.materials.flatMap((material) => [...materialTextureLeaves(material)]))];
   const uniqueTextureProducts = new Set(leaves.map((texture) => texture.image_source?.identity)).size;
-  check(leaves.length === frozen.images && leaves.every((texture) => texture.image_source &&
-    texture.image_source.directory.width === 2048 && texture.image_source.directory.height === 2048),
-    "Authored texture domain/resolution changed");
+  check(
+    leaves.length === frozen.images &&
+      leaves.every(
+        (texture) =>
+          texture.image_source &&
+          texture.image_source.directory.width === 2048 &&
+          texture.image_source.directory.height === 2048
+      ),
+    "Authored texture domain/resolution changed"
+  );
   await tick();
   const firstUsefulFrameMs = performance.now() - start;
   const virtual = renderer!.graphics.texture_residency.virtualTextures;
@@ -327,41 +422,78 @@ async function load() {
     controller.addEvidence("qualityProgress", {
       virtual: state ?? null,
       refinement,
-      geometry: handles.streaming?.refinementState() ?? null
+      geometry: renderer!.geometryStreamingEvidence(scene!) ?? null
     });
     check(!state?.error, `VT preparation failed: ${state?.error}`);
     check(!refinement?.error, `Geometry refinement failed: ${refinement?.error}`);
-    completeFrames = (!state || (state.complete && !state.limited)) && refinement?.phase === "view-settled"
-      ? completeFrames + 1 : 0;
+    completeFrames =
+      (!state || (state.complete && !state.limited)) && refinement?.phase === "view-settled"
+        ? completeFrames + 1
+        : 0;
     check(performance.now() < qualityDeadline, "Visible VG and VT fine/tail demand did not converge");
   }
   const fullQualityMs = performance.now() - start;
   const full = renderer!.graphics.texture_residency.evidence();
   const uploaded = full.virtual
-    ? full.virtual.sources === uniqueTextureProducts && full.virtual.complete && !full.virtual.limited &&
-      full.virtual.pinned > 0 && full.virtual.resident >= full.virtual.pinned &&
-      full.virtual.uploadBytes > 0 && full.virtual.physicalCopyBytes > 0
+    ? full.virtual.sources === uniqueTextureProducts &&
+      full.virtual.complete &&
+      !full.virtual.limited &&
+      full.virtual.pinned > 0 &&
+      full.virtual.resident >= full.virtual.pinned &&
+      full.virtual.uploadBytes > 0 &&
+      full.virtual.physicalCopyBytes > 0
     : full.mipUploadCount > 0;
-  check(full.residentTextureCount === uniqueTextureProducts && full.pendingTextureCount === 0 && uploaded,
-    "Complete image publication absent");
+  check(
+    full.residentTextureCount === uniqueTextureProducts && full.pendingTextureCount === 0 && uploaded,
+    "Complete image publication absent"
+  );
   const samplers = runtime.nativeMaterials!.bindings.flatMap((binding) =>
-    [...binding.program.source.matchAll(/reference, u32\(native_material_constant\(material_base, (\d+)u\)\)/gu)]
-      .map((match) => binding.program.constants[Number(match[1])]!));
+    [
+      ...binding.program.source.matchAll(
+        /reference, u32\(native_material_constant\(material_base, (\d+)u\)\)/gu
+      )
+    ].map((match) => binding.program.constants[Number(match[1])]!)
+  );
   const virtualRanges = runtime.nativeMaterials!.bindings.flatMap((binding) =>
-    [...binding.program.source.matchAll(/native_vt_sample\([^;]+?u32\(native_material_constant\(material_base, (\d+)u\)\), u32\(native_material_constant\(material_base, (\d+)u\)\)/gu)]
-      .map((match) => [binding.program.constants[Number(match[1])]!, binding.program.constants[Number(match[2])]!]));
-  check(samplers.length + virtualRanges.length >= frozen.images && samplers.every((value) =>
-    ((value & S.MipMask) >>> S.MipShift) === S.FullMipCode), "Native full logical mip publication missing");
-  check(virtualRanges.every(([levels, tail]) => levels === 12 && tail >= 0 && tail < levels),
-    "Native VT route omitted authored mip levels or its resident tail");
-  return { settledMs, firstUsefulFrameMs, fullQualityMs, qualityCompletion: virtual?.evidence() ?? null,
-    refinement: renderer!.sceneRefinementEvidence(scene!), uniqueTextureProducts,
-    products: 1, instances: runtime.instanceCount, triangles: sourceTriangles, authoredTextureCount: leaves.length,
-    quality: manifest.evidence, full, memory: renderer!.memoryEvidence(),
+    [
+      ...binding.program.source.matchAll(
+        /native_vt_sample\([^;]+?u32\(native_material_constant\(material_base, (\d+)u\)\), u32\(native_material_constant\(material_base, (\d+)u\)\)/gu
+      )
+    ].map((match) => [
+      binding.program.constants[Number(match[1])]!,
+      binding.program.constants[Number(match[2])]!
+    ])
+  );
+  check(
+    samplers.length + virtualRanges.length >= frozen.images &&
+      samplers.every((value) => (value & S.MipMask) >>> S.MipShift === S.FullMipCode),
+    "Native full logical mip publication missing"
+  );
+  check(
+    virtualRanges.every(([levels, tail]) => levels === 12 && tail >= 0 && tail < levels),
+    "Native VT route omitted authored mip levels or its resident tail"
+  );
+  return {
+    settledMs,
+    firstUsefulFrameMs,
+    fullQualityMs,
+    qualityCompletion: virtual?.evidence() ?? null,
+    refinement: renderer!.sceneRefinementEvidence(scene!),
+    uniqueTextureProducts,
+    products: 1,
+    instances: runtime.instanceCount,
+    triangles: sourceTriangles,
+    authoredTextureCount: leaves.length,
+    quality: manifest.evidence,
+    full,
+    memory: renderer!.memoryEvidence(),
     resourceLedger: renderer!.graphics.resource_accounting.snapshot(),
     geometry: geometryProductGpuBudgetEvidence(renderer!.device),
     preparation: cookedAssetPreparation().evidence(),
-    streaming: renderer!.geometryStreamingEvidence(scene!), producer: asset.evidence(), frames: await costs() };
+    streaming: renderer!.geometryStreamingEvidence(scene!),
+    producer: asset.evidence(),
+    frames: await costs()
+  };
 }
 async function releaseRun() {
   await releasePublishedScene();
@@ -374,14 +506,18 @@ async function releaseRun() {
   asset!.release();
   for (const source of sources) source.close();
   sources.clear();
-  check(cookedAssetPreparation().evidence().credit.used.total === 0, "Released scene retained preparation credit");
+  check(
+    cookedAssetPreparation().evidence().credit.used.total === 0,
+    "Released scene retained preparation credit"
+  );
   errors!.remove();
   intentionallyDestroyedDevices.add(renderer!.device);
   renderer!.destroy();
   renderer = undefined;
   scene = undefined;
   asset = undefined;
-  handles = undefined;
+  model = undefined;
+  modelInstance = undefined;
 }
 async function run() {
   try {
@@ -408,9 +544,10 @@ async function run() {
     const hdrSumDelta = Math.abs(cooked.frames.output.hdrSum - cold.frames.output.hdrSum);
     const hdrSumTolerance = Math.max(1e-5, Math.abs(cold.frames.output.hdrSum) * 1e-8);
     controller.addEvidence("coldWarmComparison", { hdrSumDelta, hdrSumTolerance });
-    check(cooked.frames.output.visible === cold.frames.output.visible &&
-      hdrSumDelta <= hdrSumTolerance,
-      "Cold/warm image publication changed Geometry coverage or HDR");
+    check(
+      cooked.frames.output.visible === cold.frames.output.visible && hdrSumDelta <= hdrSumTolerance,
+      "Cold/warm image publication changed Geometry coverage or HDR"
+    );
     for (let i = 0; i < 20; i++) {
       camera.position.set(10 + Math.sin(i * 0.3) * 3, 7, 12);
       camera.lookAt({ x: 0, y: 3, z: 0 });
@@ -443,8 +580,7 @@ async function run() {
     observeSurface();
     for (let i = 0; i < 8; i++) await tick();
     check(
-        renderer.graphics.texture_residency.evidence().residentTextureCount ===
-          cooked.uniqueTextureProducts &&
+      renderer.graphics.texture_residency.evidence().residentTextureCount === cooked.uniqueTextureProducts &&
         renderer.geometryStreamingError() === null &&
         renderer.geometryStreamingEvidence(scene!)?.products.length === cooked.products,
       "Recovery lost authored Products or recooked textures"

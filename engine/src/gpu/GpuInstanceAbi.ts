@@ -56,7 +56,7 @@ export const GPU_INSTANCE_RECORD_OFFSETS = Object.freeze({
   motion_flags: 164,
   /** Explicit ProductTableSlot for virtual-geometry instance identity. */
   product_table_slot: 168,
-  instance_set_generation: 172
+  instance_lifetime_generation: 172
 } as const);
 
 export const GPU_INSTANCE_RECORD_SCHEMA = Object.freeze({
@@ -72,8 +72,8 @@ export interface GpuInstanceRecordCpu {
   readonly geometryGeneration: number;
   /** ProductTableSlot for a virtual-geometry asset reference; zero for ordinary geometry. */
   readonly productTableSlot?: number;
-  /** Generation of the GpuScene set owning this physical instance slot. */
-  readonly instanceSetGeneration?: number;
+  /** Physical-slot lifetime generation, changed before a retired slot is reused. */
+  readonly instanceLifetimeGeneration?: number;
   readonly materialHandle: number;
   readonly flags: number;
   readonly debugId: number;
@@ -115,7 +115,7 @@ struct EEngineInstanceRecord {
   dynamic_revision: u32,
   motion_flags: u32,
   product_table_slot: u32,
-  instance_set_generation: u32,
+  instance_lifetime_generation: u32,
 }
 
 fn eengine_instance_current_object_to_world(instance: EEngineInstanceRecord) -> mat4x4f {
@@ -242,9 +242,9 @@ export function writeGpuInstanceRecord(
   );
   writeU32(
     view,
-    GPU_INSTANCE_RECORD_OFFSETS.instance_set_generation,
-    record.instanceSetGeneration ?? 0,
-    "instanceSetGeneration"
+    GPU_INSTANCE_RECORD_OFFSETS.instance_lifetime_generation,
+    record.instanceLifetimeGeneration ?? 0,
+    "instanceLifetimeGeneration"
   );
   writeU32(view, GPU_INSTANCE_RECORD_OFFSETS.material_handle, record.materialHandle, "materialHandle");
   const previousFromCurrent = scratch.previousFromCurrent;

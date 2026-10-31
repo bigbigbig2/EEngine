@@ -19,7 +19,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var low = vec3f(0.0);
   var high = vec3f(0.0);
   var valid = eengine_instance_active(instance) && eengine_instance_virtual_geometry(instance) &&
-    lineage.x != 0u && lineage.y == instance.instance_set_generation && lineage.w != 0u;
+    lineage.x != 0u && lineage.y == instance.instance_lifetime_generation && lineage.w != 0u;
   if (valid) {
     let model = eengine_instance_current_object_to_world(instance);
     // Invert the normalized linear part. Never normalize an object-space ray

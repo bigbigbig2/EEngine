@@ -1,6 +1,4 @@
 import {
-  cookSceneGeometryProductV1,
-  createDefaultWebGeometryCookerModule,
   OrbitControls,
   PerspectiveCamera,
   Renderer,
@@ -14,7 +12,12 @@ import {
   surfaceCacheGiSettings,
   type SurfaceCacheGiSettings
 } from "../../../engine/src/render/gi/SurfaceCacheGiSettings.ts";
-import { readDevToolsFrames, nativeScopeSummary, prepareRendererProfile, type CapturedFrame } from "../../../engine/src/devtools/index.ts";
+import {
+  readDevToolsFrames,
+  nativeScopeSummary,
+  prepareRendererProfile,
+  type CapturedFrame
+} from "../../../engine/src/devtools/index.ts";
 import {
   CAMERAS,
   createLabScene,
@@ -24,11 +27,7 @@ import {
   type ExperimentName,
   type SceneParameters
 } from "./scene.ts";
-import {
-  calendarSunDirection,
-  formatSunDay,
-  formatSunTime
-} from "./sun-calendar.ts";
+import { calendarSunDirection, formatSunDay, formatSunTime } from "./sun-calendar.ts";
 
 const element = <T extends HTMLElement>(id: string) => {
   const result = document.getElementById(id);
@@ -140,9 +139,6 @@ let appliedExperiment: ExperimentName = "sun";
 let effectiveScene: SceneParameters = { ...sceneParameters };
 let appliedPresentation = { ...presentation };
 let renderer: Renderer;
-let geometryProduct: Awaited<ReturnType<typeof cookSceneGeometryProductV1>>;
-let productUploaded = false;
-const cookerModule = createDefaultWebGeometryCookerModule();
 let disposed = false;
 let ready = false;
 let running = !new URLSearchParams(location.search).has("paused");
@@ -660,16 +656,12 @@ async function createRenderer(): Promise<void> {
       fail(new Error(`GPU device lost: ${info.reason} ${info.message}。请刷新示例重新初始化。`));
     }
   });
-  renderer.devtools.selectProfile(prepareRendererProfile(renderer.devtools,{mode:"live",timestampEveryAttempts:8}));
+  renderer.devtools.selectProfile(
+    prepareRendererProfile(renderer.devtools, { mode: "live", timestampEveryAttempts: 8 })
+  );
   renderer.devtools.setMode("live");
   void mountDemoDevTools(renderer);
-  if (productUploaded) {
-    // Admission owns a single-use provider and retires its pages with the old
-    // Renderer. Rebuild from the authored scene, never reuse a consumed provider.
-    geometryProduct = await cookLabProduct();
-  }
-  await renderer.uploadCookedSceneProduct(lab.scene, geometryProduct);
-  productUploaded = true;
+  await renderer.prepare(lab.scene);
   applyPresentation();
   appliedPresentation = { ...presentation };
 }
@@ -910,17 +902,30 @@ function snapshot() {
   };
 }
 
-let lastMetricsAt=0;
+let lastMetricsAt = 0;
 function updateMetrics(): void {
-  if(document.hidden||performance.now()-lastMetricsAt<200){return;}
-  lastMetricsAt=performance.now();
-  const frames=readDevToolsFrames(renderer.devtools,32);
-  lastProfile=frames.at(-1);
-  for(let index=frames.length-1;index>=0;index--){
-    const frame=frames[index]!,scopes=nativeScopeSummary(renderer.devtools,frame);
-    if(scopes.complete){sampledGpu={frame:frame.context.rendererFrameIndex,nativeScopeSumMs:scopes.scopeSumMs,complete:true,segments:frame.timings};break;}
+  if (document.hidden || performance.now() - lastMetricsAt < 200) {
+    return;
   }
-  const graphEncodeMs=lastProfile?.timings.find(timing=>timing.scopeId===14&&timing.status==="available")?.durationMs;
+  lastMetricsAt = performance.now();
+  const frames = readDevToolsFrames(renderer.devtools, 32);
+  lastProfile = frames.at(-1);
+  for (let index = frames.length - 1; index >= 0; index--) {
+    const frame = frames[index]!,
+      scopes = nativeScopeSummary(renderer.devtools, frame);
+    if (scopes.complete) {
+      sampledGpu = {
+        frame: frame.context.rendererFrameIndex,
+        nativeScopeSumMs: scopes.scopeSumMs,
+        complete: true,
+        segments: frame.timings
+      };
+      break;
+    }
+  }
+  const graphEncodeMs = lastProfile?.timings.find(
+    (timing) => timing.scopeId === 14 && timing.status === "available"
+  )?.durationMs;
 
   const resolution = renderer.resolutionEvidence();
   const scgi = renderer.surfaceCacheGiEvidence();
@@ -933,12 +938,7 @@ function updateMetrics(): void {
       "Query 已发布 AS 分片",
       scgi ? `${scgi.queryArenas}${scgi.queryArenas === 0 ? " · 冷准备 / 无分片" : ""}` : "未分配"
     ],
-    [
-      "CPU 主图编码",
-      graphEncodeMs != null
-        ? `${graphEncodeMs.toFixed(2)} ms`
-        : "等待采样"
-    ],
+    ["CPU 主图编码", graphEncodeMs != null ? `${graphEncodeMs.toFixed(2)} ms` : "等待采样"],
     [
       "执行 batch · Est / Gather",
       `${renderer.surfaceCacheGiSettings.batchRays} / ${renderer.surfaceCacheGiSettings.gatherBatchRays}`
@@ -1135,18 +1135,8 @@ element("diagnostics").parentElement!.addEventListener("toggle", () => {
   if (ready) updateMetrics();
 });
 
-async function cookLabProduct() {
-  return cookSceneGeometryProductV1(lab.scene, {
-    module: await cookerModule,
-    producerId: "surface-cache-gi-lab",
-    producerVersion: "1",
-    maxDecodedProductBytes: 64 * 1024 ** 2
-  });
-}
-
 async function start(): Promise<void> {
   message("程序化几何 cooking；无需下载模型…");
-  geometryProduct = await cookLabProduct();
   message("初始化 Renderer / 上传 GeometryProduct…");
   await createRenderer();
   setCamera("main");

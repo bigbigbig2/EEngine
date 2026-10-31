@@ -445,11 +445,14 @@ test("Instance V2 narrows stable, small, large, static, material, and visibility
   assert.equal(scene.bindings().highWaterCount, 0, "committed count has not advanced");
   assert.throws(() => scene.queryBindings(), /mutation command/);
   assert.throws(() => scene.queryBindings(new SceneCommand(device, writes)), /mutation command/);
-  assert.equal(candidate.instances, writes.find((write) => write.size === 4 * 176).buffer,
-    "query reads the actual candidate allocation");
-  const initialUpload = writes.find(value => value.size === source.count * GPU_INSTANCE_RECORD_STRIDE);
+  assert.equal(
+    candidate.instances,
+    writes.find((write) => write.size === 4 * 176).buffer,
+    "query reads the actual candidate allocation"
+  );
+  const initialUpload = writes.find((value) => value.size === source.count * GPU_INSTANCE_RECORD_STRIDE);
   const initialView = new DataView(initialUpload.data, initialUpload.dataOffset, initialUpload.size);
-  const lineageUpload = writes.find(value => value.size === source.count * 16);
+  const lineageUpload = writes.find((value) => value.size === source.count * 16);
   assert.ok(lineageUpload, "GpuScene publishes lineage beside the same instance transaction");
   const lineage = new Uint32Array(lineageUpload.data, lineageUpload.dataOffset, lineageUpload.size / 4);
   for (let index = 0; index < source.count; index++) {
@@ -466,7 +469,10 @@ test("Instance V2 narrows stable, small, large, static, material, and visibility
   assert.equal(scene.evidence().recordStride, 176);
   assert.equal(scene.evidence().staticRecordStride, GPU_INSTANCE_STATIC_RECORD_STRIDE);
   assert.equal(scene.evidence().dynamicRecordStride, GPU_INSTANCE_DYNAMIC_RECORD_STRIDE);
-  assert.equal(scene.evidence().cpuShadowBytes, 4 * (GPU_INSTANCE_RECORD_STRIDE + 4));
+  assert.equal(
+    scene.evidence().cpuShadowBytes - scene.evidence().cpuAllocatorBytes,
+    4 * (GPU_INSTANCE_RECORD_STRIDE + 12)
+  );
 
   const stable = scene.patch(handle, { frameId: 1 }, new SceneCommand(device, writes));
   assert.equal(stable.uploadedBytes, 0);
@@ -483,9 +489,14 @@ test("Instance V2 narrows stable, small, large, static, material, and visibility
   assert.equal(small.uploadedBytes, GPU_INSTANCE_DYNAMIC_RECORD_STRIDE);
   const smallUpload = writes.at(-1);
   const smallView = new DataView(smallUpload.data, smallUpload.dataOffset, smallUpload.size);
-  assert.equal(smallView.getUint32(
-    GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision - GPU_INSTANCE_STATIC_RECORD_STRIDE, true), 37,
-  "rigid motion must preserve shared deformation provenance");
+  assert.equal(
+    smallView.getUint32(
+      GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision - GPU_INSTANCE_STATIC_RECORD_STRIDE,
+      true
+    ),
+    37,
+    "rigid motion must preserve shared deformation provenance"
+  );
   smallCommand.finish();
   assert.equal(scene.queryBindings().highWaterCount, candidate.highWaterCount);
   assert.notEqual(scene.queryBindings().mutationSerial, candidate.mutationSerial);
@@ -512,9 +523,14 @@ test("Instance V2 narrows stable, small, large, static, material, and visibility
   for (let index = 0; index < source.count; index++) {
     const upload = largeUploads[index];
     const largeView = new DataView(upload.data, upload.dataOffset, upload.size);
-    assert.equal(largeView.getUint32(
-      GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision - GPU_INSTANCE_STATIC_RECORD_STRIDE, true),
-    source.deformationRevisions[index], "rigid frames do not fabricate deformation revisions");
+    assert.equal(
+      largeView.getUint32(
+        GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision - GPU_INSTANCE_STATIC_RECORD_STRIDE,
+        true
+      ),
+      source.deformationRevisions[index],
+      "rigid frames do not fabricate deformation revisions"
+    );
   }
   largeCommand.finish();
 
@@ -599,7 +615,7 @@ test("Instance V2 narrows stable, small, large, static, material, and visibility
   const release = new SceneCommand(device, writes);
   scene.release(handle, release);
   release.finish();
-  assert.throws(() => scene.range(handle), /stale|resident/);
+  assert.throws(() => scene.domain(handle), /stale|resident/);
   scene.destroy();
 });
 
@@ -628,7 +644,7 @@ test("multi-Product instances publish their own slot and generation lanes", () =
   };
   const command = new SceneCommand(device, writes);
   scene.instantiate(source, command);
-  const upload = writes.find(value => value.size === source.count * GPU_INSTANCE_RECORD_STRIDE);
+  const upload = writes.find((value) => value.size === source.count * GPU_INSTANCE_RECORD_STRIDE);
   const view = new DataView(upload.data, upload.dataOffset, upload.size);
   assert.equal(view.getUint32(GPU_INSTANCE_RECORD_OFFSETS.product_table_slot, true), 2);
   assert.equal(view.getUint32(GPU_INSTANCE_RECORD_OFFSETS.geometry_generation, true), 11);
@@ -664,20 +680,24 @@ test("GpuScene appends Product instances with a stable handle and rolls back an 
   const create = new SceneCommand(device, writes);
   const handle = scene.instantiate(source(2, 7), create);
   create.finish();
-  const begin = scene.range(handle).start;
+  const begin = scene.domain(handle).physicalSlots[0];
 
   const aborted = new SceneCommand(device, writes);
   scene.append(handle, source(3, 9), new Uint32Array([8]), aborted);
   assert.equal(scene.evidence().pendingMutation, "append");
   aborted.abort();
-  assert.equal(scene.range(handle).count, 1);
+  assert.equal(scene.domain(handle).count, 1);
   assert.equal(scene.evidence().activeInstanceCount, 1);
   assert.equal(scene.evidence().bulkInstantiateCount, 1);
 
   const append = new SceneCommand(device, writes);
   scene.append(handle, source(3, 9), new Uint32Array([8]), append);
-  const appendedLineage = writes.at(-1);
-  assert.deepEqual([...new Uint32Array(appendedLineage.data, appendedLineage.dataOffset, 4)], [1, 1, 1, 1]);
+  const appendedLineage = writes.findLast((write) => write.buffer.label?.includes("identity"));
+  assert.deepEqual(
+    [...new Uint32Array(appendedLineage.data, appendedLineage.dataOffset, 4)],
+    [1, 2, 1, 1],
+    "retry consumes a new physical lifetime instead of resurrecting the aborted candidate"
+  );
   assert.equal(appendedLineage.bufferOffset, (begin + 1) * 16);
   const remap = writes.findLast((write) => write.size === 4);
   assert.equal(
@@ -685,7 +705,8 @@ test("GpuScene appends Product instances with a stable handle and rolls back an 
     begin * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.material_handle
   );
   append.finish();
-  assert.deepEqual(scene.range(handle), { start: begin, count: 2 });
+  assert.equal(scene.domain(handle).physicalSlots[0], begin);
+  assert.equal(scene.domain(handle).count, 2);
   assert.equal(scene.evidence().activeInstanceCount, 2);
   assert.equal(scene.evidence().bulkInstantiateCount, 1);
   assert.equal(scene.evidence().releaseCount, 0);
@@ -698,7 +719,7 @@ test("GpuScene appends Product instances with a stable handle and rolls back an 
   scene.destroy();
 });
 
-test("GpuScene same-command replacement reuses the released range without duplicating a free slot", () => {
+test("GpuScene same-command replacement quarantines old slots and cannot duplicate later live ownership", async () => {
   const writes = [];
   const device = fakeDevice();
   const scene = new GpuScene(device, {
@@ -715,21 +736,29 @@ test("GpuScene same-command replacement reuses the released range without duplic
   const initialCommand = new SceneCommand(device, writes);
   const initial = scene.instantiate(source(4), initialCommand);
   initialCommand.finish();
-  const initialLineage = writes.find(value => value.buffer === scene.bindings().identities);
+  const initialLineage = writes.find((value) => value.buffer === scene.bindings().identities);
   const initialIdentity = new Uint32Array(initialLineage.data, initialLineage.dataOffset, 4).slice();
 
   const replacementCommand = new SceneCommand(device, writes);
   scene.release(initial, replacementCommand);
   const replacement = scene.instantiate(source(2), replacementCommand);
   replacementCommand.finish();
-  assert.equal(scene.range(replacement).start, 1);
+  assert.ok(scene.domain(replacement).physicalSlots[0] >= 5, "unfenced old slots cannot be reused");
+  assert.throws(() => scene.domain(initial), /stale/);
   assert.equal(scene.evidence().activeInstanceCount, 2);
-  const replacementLineage = writes.filter(value => value.buffer === scene.bindings().identities).at(-1);
+  const replacementLineage = writes.filter((value) => value.buffer === scene.bindings().identities).at(-1);
   const replacementIdentity = new Uint32Array(replacementLineage.data, replacementLineage.dataOffset, 4);
-  assert.equal(replacementIdentity[0], initialIdentity[0], "same set slot is reused");
+  assert.notEqual(
+    replacementIdentity[0],
+    initialIdentity[0],
+    "replacement has a distinct source namespace until retirement"
+  );
   assert.equal(replacementIdentity[2], initialIdentity[2], "same local instance is reused");
-  assert.ok(replacementIdentity[1] > initialIdentity[1], "set generation distinguishes replacement");
-  assert.ok(replacementIdentity[3] > initialIdentity[3], "slot lifetime distinguishes replacement");
+  assert.notDeepEqual(
+    [...replacementIdentity],
+    [...initialIdentity],
+    "full lineage distinguishes replacement"
+  );
 
   const releaseReplacement = new SceneCommand(device, writes);
   scene.release(replacement, releaseReplacement);
@@ -740,10 +769,10 @@ test("GpuScene same-command replacement reuses the released range without duplic
   const secondCommand = new SceneCommand(device, writes);
   const second = scene.instantiate(source(1), secondCommand);
   secondCommand.finish();
-  assert.doesNotThrow(() => scene.range(first));
+  assert.doesNotThrow(() => scene.domain(first));
   assert.notEqual(
-    scene.range(second).start,
-    scene.range(first).start,
+    scene.domain(second).physicalSlots[0],
+    scene.domain(first).physicalSlots[0],
     "a stale duplicate free slot must not overwrite a later live instance"
   );
   scene.destroy();
@@ -808,6 +837,11 @@ class SceneCommand {
   onAborted = new Signal();
   closed = false;
   copies = [];
+  observers = [];
+  gpuDone = Promise.resolve();
+  observeSubmission(observer) {
+    this.observers.push(observer);
+  }
   constructor(device, writes) {
     this.device = device;
     this.writes = writes;
@@ -820,10 +854,12 @@ class SceneCommand {
   }
   finish() {
     this.closed = true;
+    for (const observer of this.observers) observer.submitted(this.gpuDone);
     this.onFinished.dispatch();
   }
   abort() {
     this.closed = true;
+    for (const observer of this.observers) observer.aborted(new Error("aborted"));
     this.onAborted.dispatch();
   }
 }
@@ -835,6 +871,7 @@ function fakeDevice() {
     createBuffer(descriptor) {
       const storage = new ArrayBuffer(descriptor.size);
       return {
+        label: descriptor.label,
         size: descriptor.size,
         destroyed: false,
         getMappedRange: () => storage,

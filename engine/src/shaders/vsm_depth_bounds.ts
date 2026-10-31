@@ -48,6 +48,7 @@ struct LightBounds {
   caster_enabled: u32,
 }
 @group(0) @binding(0) var<uniform> constants: BoundsConstants;
+@group(0) @binding(8) var<storage, read> active_slots: array<u32>;
 @group(0) @binding(1) var<storage, read> instances: array<EEngineInstanceRecord>;
 @group(0) @binding(2) var<storage, read_write> scratch: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> depth_range: array<vec4f>;
@@ -130,7 +131,7 @@ fn caster_changed(a: EEngineInstanceRecord, b: EEngineInstanceRecord) -> bool {
   let masked = ((a.flags | b.flags) & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
   return (a.flags & mask) != (b.flags & mask) || a.geometry_record_index != b.geometry_record_index ||
     eengine_instance_geometry_generation(a) != eengine_instance_geometry_generation(b) ||
-    a.product_table_slot != b.product_table_slot || a.instance_set_generation != b.instance_set_generation ||
+    a.product_table_slot != b.product_table_slot || a.instance_lifetime_generation != b.instance_lifetime_generation ||
     a.dynamic_revision != b.dynamic_revision || any(a.bounds_min.xyz != b.bounds_min.xyz) ||
     any(a.bounds_max.xyz != b.bounds_max.xyz) || any(a.current_affine_0 != b.current_affine_0) ||
     any(a.current_affine_1 != b.current_affine_1) || any(a.current_affine_2 != b.current_affine_2) ||
@@ -153,7 +154,7 @@ fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3u) {
   var bounds = vec4f(1e20, -1e20, 0.0, 0.0);
   if (id.x < constants.domain.y) {
-    let slot = constants.domain.x + id.x;
+    let slot = active_slots[id.x];
     if (slot >= arrayLength(&instances) || id.x >= arrayLength(&snapshots)) {
       bounds.z = 1.0;
       atomicOr(&damages.invalid, 1u);

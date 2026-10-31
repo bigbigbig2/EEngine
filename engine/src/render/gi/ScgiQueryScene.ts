@@ -10,7 +10,7 @@ import type { NativeSceneQueryLease } from "../../gpu/GpuNativeMaterialScene.js"
 import type {
   GeometryQueryGeometryLease,
   GeometryQueryGeometrySegment,
-  VirtualGeometryResidency,
+  VirtualGeometryResidency
 } from "../../gpu/VirtualGeometryResidency.js";
 import { GeometryQueryTransforms } from "../../gpu/GeometryQueryTransforms.js";
 import { ScgiQueryBlas } from "./ScgiQueryBlas.js";
@@ -118,9 +118,15 @@ export class ScgiQueryScene {
     source: GpuScene,
     private readonly nativeLease: NativeSceneQueryLease,
     private readonly accounting?: ResourceAccounting,
-    command?: GPUCommandContext,
+    command?: GPUCommandContext
   ) {
-    this.sourceInstances = new GeometryQueryInstanceSnapshot(device, source, accounting, command);
+    this.sourceInstances = new GeometryQueryInstanceSnapshot(
+      device,
+      source,
+      runtime.instanceHandle,
+      accounting,
+      command
+    );
     let materials: GpuQueryMaterialPublication | undefined;
     try {
       materials = new GpuQueryMaterialPublication(device, nativeLease, accounting);
@@ -147,7 +153,7 @@ export class ScgiQueryScene {
     accounting?: ResourceAccounting,
     command?: GPUCommandContext,
     streaming?: GeometryPageStreamingRuntimeV1,
-    previous?: ScgiQueryScene,
+    previous?: ScgiQueryScene
   ): Promise<ScgiQueryScene> {
     scgiInteger(profile.deviceEpoch, "query device epoch");
     scgiInteger(profile.originEpoch, "query origin epoch", 0);
@@ -155,7 +161,7 @@ export class ScgiQueryScene {
     scgiInteger(profile.maximumBytes, "query maximum bytes");
     profile = Object.freeze({
       ...profile,
-      ...(profile.domain === undefined ? {} : { domain: geometryQueryDomain([profile.domain], 0) }),
+      ...(profile.domain === undefined ? {} : { domain: geometryQueryDomain([profile.domain], 0) })
     });
     if (runtime.nativeMaterials === null) {
       throw new Error("Query scene requires the existing native material runtime");
@@ -172,7 +178,7 @@ export class ScgiQueryScene {
     }
     // Negotiate the complete source-instance domain before allocating copies.
     // Raster visibility never limits the captured scene or its TLAS.
-    const sourceCount = scene.queryBindings(command).highWaterCount;
+    const sourceCount = scene.domain(runtime.instanceHandle).count;
     const sourceBytes = Math.max(1, sourceCount) * 192;
     if (
       sourceBytes > profile.maximumBytes ||
@@ -204,7 +210,7 @@ export class ScgiQueryScene {
         }
         signatures.add(key);
         owner.geometryLeases.push(
-          product.retainQueryGeometry(command, profile.directorySegmentBytes, cuts[index]),
+          product.retainQueryGeometry(command, profile.directorySegmentBytes, cuts[index])
         );
       }
       for (const lease of owner.geometryLeases) {
@@ -224,15 +230,12 @@ export class ScgiQueryScene {
       }
       owner.blasPlan = planScgiBvh(
         device.limits,
-        scgiQueryBuildCapacity(largestShard, profile.primitiveCapacity),
+        scgiQueryBuildCapacity(largestShard, profile.primitiveCapacity)
       );
       owner.assertBudget();
       owner.assertBudget(
         48 +
-          Math.max(
-            48,
-            owner.geometryLeases.reduce((count, lease) => count + lease.cut.assets.length, 0) * 48,
-          ),
+          Math.max(48, owner.geometryLeases.reduce((count, lease) => count + lease.cut.assets.length, 0) * 48)
       );
       const coverage = await GeometryQueryCoverage.create(
         device,
@@ -240,7 +243,7 @@ export class ScgiQueryScene {
         owner.geometryLeases,
         owner.materials.directory,
         accounting,
-        profile.domain,
+        profile.domain
       );
       if (owner.destroyed) {
         coverage.destroy();
@@ -254,7 +257,7 @@ export class ScgiQueryScene {
             ...profile.workingSet,
             errorFraction: 0.1,
             angularFootprint: 0,
-            maximumBytes: profile.maximumBytes - owner.bytes,
+            maximumBytes: profile.maximumBytes - owner.bytes
           });
           owner.workingSets.push(workingSet);
           owner.bytes += workingSet.byteLength;
@@ -262,7 +265,7 @@ export class ScgiQueryScene {
       }
       if (
         owner.geometryLeases.every((lease) =>
-          lease.segments.every((segment) => segment.queryAssets.every((asset) => asset.primitiveCount === 0)),
+          lease.segments.every((segment) => segment.queryAssets.every((asset) => asset.primitiveCount === 0))
         )
       ) {
         owner.assertBudget();
@@ -280,14 +283,14 @@ export class ScgiQueryScene {
       owner.blasScratch = owner.allocate(
         "SCGI/query BLAS build scratch",
         owner.blasPlan.scratch.bytes,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
       );
       // Build at the shared batch layout, then publish only each chunk's live
       // hierarchy. The admission ceiling is not a per-asset persistent size.
       owner.blasBuildHierarchy = owner.allocate(
         "SCGI/query BLAS build hierarchy",
         owner.blasPlan.hierarchy.bytes,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
       );
       for (const plan of [owner.blasPlan]) {
         owner.assertBudget(ScgiBvhBuild.allocationBytes(device, plan));
@@ -315,7 +318,7 @@ export class ScgiQueryScene {
                 asset,
                 offset,
                 count,
-                accounting,
+                accounting
               );
               let geometry: ScgiQueryGeometry;
               try {
@@ -329,7 +332,7 @@ export class ScgiQueryScene {
                   offset,
                   count,
                   acquired.entry.triangles,
-                  accounting,
+                  accounting
                 );
               } catch (error) {
                 acquired.entry.release();
@@ -352,8 +355,8 @@ export class ScgiQueryScene {
                   primitiveOffset: offset,
                   primitiveCount: count,
                   blas: acquired.entry.buffer,
-                  entry: acquired.entry,
-                }),
+                  entry: acquired.entry
+                })
               );
             }
           }
@@ -382,7 +385,7 @@ export class ScgiQueryScene {
             ? previous.arenas[owner!.arenas.length]
             : undefined,
           profile.maximumBytes - owner!.bytes,
-          accounting,
+          accounting
         );
         if (owner!.destroyed) {
           arena.destroy();
@@ -440,8 +443,8 @@ export class ScgiQueryScene {
       this.handles.push(
         this.accounting.created(
           { kind: "buffer", category: "resident", owner: "SCGI/query scene", label, bytes },
-          buffer,
-        ),
+          buffer
+        )
       );
     }
     return buffer;
@@ -549,7 +552,7 @@ export class ScgiQueryScene {
     // own failure; its caller still receives the original error.
     this.poisonSettlement = Promise.allSettled([
       this.nativeLease.releaseAfter(Promise.reject(cause)),
-      ...this.geometryLeases.map((lease) => lease.releaseAfter(Promise.reject(cause))),
+      ...this.geometryLeases.map((lease) => lease.releaseAfter(Promise.reject(cause)))
     ]);
   }
 
@@ -599,7 +602,7 @@ export class ScgiQueryScene {
           (cause) => {
             this.poison(cause);
             settle();
-          },
+          }
         );
       },
       aborted: () => {
@@ -609,7 +612,7 @@ export class ScgiQueryScene {
       failed: (cause) => {
         this.poison(cause);
         settle();
-      },
+      }
     });
   }
 
@@ -630,7 +633,7 @@ export class ScgiQueryScene {
         void fence.catch((cause) => this.poison(cause));
       },
       aborted: () => this.destroyResources(),
-      failed: (cause) => this.poison(cause),
+      failed: (cause) => this.poison(cause)
     });
     this.sourceInstances.encode(command);
     this.coverage!.encode(command);
@@ -647,7 +650,7 @@ export class ScgiQueryScene {
             source.offset,
             blas.entry.buffer,
             destination.offset,
-            destination.bytes,
+            destination.bytes
           );
         }
         blas.entry.observeBuild(command);
@@ -682,7 +685,7 @@ export class ScgiQueryScene {
               return;
             }
             const cuts = await Promise.all(
-              this.workingSets.map((workingSet) => workingSet.consumeCompleted(frame)),
+              this.workingSets.map((workingSet) => workingSet.consumeCompleted(frame))
             );
             if (
               cuts.length > 0 &&
@@ -701,7 +704,7 @@ export class ScgiQueryScene {
       aborted: () => {},
       failed: (error) => {
         this.demandFailure = error;
-      },
+      }
     });
   }
 

@@ -19,7 +19,7 @@ import { SpotLight } from "../../.test-dist/light/SpotLight.js";
 import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
-import { createPackedSceneSourceFromScene } from "../../.test-dist/gpu/GpuSceneAdapter.js";
+import { packedSceneFixture } from "../helpers/packed-scene-fixture.mjs";
 import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
 import {
@@ -584,9 +584,9 @@ fn inspect(@builtin(local_invocation_index) index: u32) {
     }
   };
   try {
-    const adapted = createPackedSceneSourceFromScene(scene, [{ geometry, asset: cooked.asset }]);
+    const adapted = packedSceneFixture(scene, [{ geometry, asset: cooked.asset }]);
     adapted.source.flags.fill(GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.ReceivesShadow);
-    await renderer.uploadPackedScene(scene, adapted.source);
+    await renderer.prepare(scene);
     await tick();
     // Inspect caster writes on the initial dirty-content frame. Stable VSM
     // content legitimately has zero current-frame caster writes.

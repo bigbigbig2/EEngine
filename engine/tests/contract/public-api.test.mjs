@@ -13,6 +13,12 @@ const entry = await import("../../.test-dist/index.js");
 
 test("the root entry exposes authoring, loading, rendering and capture capabilities", () => {
   for (const name of [
+    "loadModel",
+    "loadProductModel",
+    "ModelAsset",
+    "ModelDefinition",
+    "ModelInstance",
+    "InstanceSet",
     "Geometry",
     "Mesh",
     "Node3D",
@@ -53,8 +59,37 @@ test("GPU ownership and worker transport implementations stay outside the root A
   }
 });
 
-test("the root does not advertise unsupported skinning or U2-only model publication", () => {
-  for (const name of ["Skin", "SkinnedMesh", "loadModel", "ModelAsset", "ModelInstance"]) {
+test("the root does not advertise unsupported skinning or retired explicit publication", () => {
+  for (const name of ["Skin", "SkinnedMesh"]) {
     assert.equal(Object.hasOwn(entry, name), false, name);
   }
+});
+
+test("world preparation is public, retired upload/resync/command mutation APIs are absent", () => {
+  assert.equal(typeof entry.Renderer.prototype.prepare, "function");
+  for (const name of [
+    "uploadScene",
+    "uploadPackedScene",
+    "uploadCookedSceneProduct",
+    "uploadVirtualGeometryScene",
+    "uploadProductScene",
+    "uploadWebCookedScene",
+    "uploadWebCookedMultiProductScene",
+    "uploadOegPackScene",
+    "resyncScene",
+    "patchInstances",
+    "queuePackedScenePatch"
+  ]) {
+    assert.equal(Object.hasOwn(entry.Renderer.prototype, name), false, name);
+  }
+});
+
+test("shared geometry metadata capacity rejects invalid configuration before device allocation", () => {
+  for (const metadataBytes of [NaN, Infinity, -1, 0, 3, 1.5]) {
+    assert.throws(
+      () => entry.validateRendererConfig({ geometryProducts: { metadataBytes } }),
+      /metadataBytes/
+    );
+  }
+  assert.doesNotThrow(() => entry.validateRendererConfig({ geometryProducts: { metadataBytes: 1024 } }));
 });
