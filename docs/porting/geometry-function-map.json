@@ -76,10 +76,10 @@
       "id": "product-layout",
       "source": "MiniEngine/Model/MeshletStructs.h",
       "sourceSymbols": ["MeshletHeader", "GroupHeader", "HierarchyNode", "GroupDataLocation"],
-      "implementation": ["engine/src/assets/GeometryAbiV3.ts", "engine/src/assets/geometry-product/GeometryProductV1.ts", "engine/src/gpu/GeometryProductGpuAbiV1.ts"],
+      "implementation": ["engine/src/assets/GeometryAbiV4.ts", "engine/src/assets/geometry-product/GeometryProductV1.ts", "engine/src/gpu/GeometryProductGpuAbiV1.ts"],
       "consumer": ["engine/src/gpu/VirtualGeometryResidency.ts", "engine/src/shaders/virtual_geometry_product.ts"],
       "retainedInvariants": ["bounds and geometric error fields", "stable group/page identity", "generation checked before bank reads", "page-local payload"],
-      "webgpuAdaptation": "Little-endian V3 records and four bounded storage banks replace native struct/address layout.",
+      "webgpuAdaptation": "Little-endian canonical SoA4 records and four bounded storage banks replace native struct/address layout.",
       "fallback": "Record range, generation, page and group validation fails closed.",
       "oracle": ["engine/tests/contract/geometry-product-binary.test.mjs", "engine/tests/contract/virtual-geometry-product.test.mjs"],
       "status": "verified"

@@ -24,8 +24,9 @@ examples/
 | `integrated/bistro-texture-compression` | Bistro Exterior + authored materials + BC texture product；默认 Cooked，`?mode=raw` 走浏览器 Raw cook | `yarn demo:bistro` | 5174 |
 | `integrated/dungeon-warkarma-texture-compression` | Dungeon Warkarma 离线 cook 几何与 BC 贴图；控件与渲染默认值与 Bistro 示例一致 | `yarn demo:dungeon` | 5176 |
 | `integrated/surface-cache-gi-lab` | 程序化连通房间与 SCGI 近场残差调试实验屋，不依赖外部模型 | `yarn demo:scgi` | 5173 |
-| `modules/hello-cube` | 最小 GeometryProduct + Virtual Geometry 场景；薄地台、立方体、单个平行光和轨道控制 | `yarn demo:hello-cube` | 5177 |
+| `modules/hello-cube` | 普通 Mesh / Geometry + `renderer.prepare(scene)`；用户不操作 cooker / GPU publication | `yarn demo:hello-cube` | 5177 |
 | `modules/hello-hdr-gltf` | Venice Mask glTF + Venice Sunset authored HDR IBL / 可见背景，含运行时输出控制 | `yarn demo:hello-hdr-gltf` | 5178 |
+| `modules/forest` | 选择一个静态树 GLB，10 区 × 10k InstanceSet；100 条增量移动、中间区域卸载 / 重载，不缩规模 | `yarn dev` 后打开 `/modules/forest/` | 5173 |
 | `modules/xegtao-living-room` | 完整离线客厅；白模 / 原材质 / XeGTAO 诊断视图，自由第一人称观察 | `yarn demo:ao-room` | 5179 |
 | `modules/sssr-kitchen` | 程序几何反射展厅；金属球、三档粗糙度地面、Clearcoat、移动目标与 SSSR 调试 | `yarn demo:sssr-kitchen` | 5182 |
 | `modules/sky-atmosphere` | Mesa Commons 程序化户外场景；Physical Sky + VSM + FSR3 时域抗锯齿 | `yarn demo:sky` | 5175 |

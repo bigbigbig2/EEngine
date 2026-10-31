@@ -11,6 +11,11 @@ import {
 import { exampleImageKernels } from "../../shared/image-kernels";
 import {
   createDefaultWebCookWorker,
+  resolveWebCookRuntimeProfile,
+  webCookCatalogSceneFraming,
+  type WebCookSceneCatalogSnapshot
+} from "../../../engine/src/assets.ts";
+import {
   loadModel,
   type ModelAsset,
   type ModelInstance,
@@ -21,10 +26,7 @@ import {
   type RenderDebugViewName,
   type ExposureDiagnostics,
   type PhysicalLightingDiagnostic,
-  resolveWebCookRuntimeProfile,
-  Scene,
-  webCookCatalogSceneFraming,
-  type WebCookSceneCatalogSnapshot
+  Scene
 } from "../../../engine/src/index.ts";
 import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialTextures.ts";
 import { TransparencyMode } from "../../../engine/src/material/enums.ts";

@@ -945,11 +945,17 @@ function updateMetrics(): void {
     ],
     [
       "Gather rays 上界 / 帧",
-      scgi?.gather ? scgi.gather.reduce((sum, gather) => sum + (gather?.probeRaysUpperBound ?? 0), 0).toLocaleString() : "关闭 / 未分配"
+      scgi?.gather
+        ? scgi.gather.reduce((sum, gather) => sum + (gather?.probeRaysUpperBound ?? 0), 0).toLocaleString()
+        : "关闭 / 未分配"
     ],
     [
       "Gather dispatch 上界",
-      scgi?.gather ? scgi.gather.reduce((sum, gather) => sum + (gather?.maximumEncodedDispatches ?? 0), 0).toLocaleString() : "关闭 / 未分配"
+      scgi?.gather
+        ? scgi.gather
+            .reduce((sum, gather) => sum + (gather?.maximumEncodedDispatches ?? 0), 0)
+            .toLocaleString()
+        : "关闭 / 未分配"
     ],
     [
       "采样 GPU native scope sum*",

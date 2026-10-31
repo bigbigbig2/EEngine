@@ -14,6 +14,7 @@ verifies:
 ## 架构与模块
 
 - [Native Shading 架构母稿](architecture/native-shading.md)：全局架构不变量。
+- 用户 API 与包消费先读 [仓库 README](../README.md#user-api)：一个包的 root / assets / integration / devtools；真实 dist 验证不由源码示例构建替代。
 - 用户世界与运行时边界：[设计](design/eengine-user-world-runtime-boundaries-2026-10.md) / [执行计划](implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md)。覆盖 Scene、可复用模型、批量实例、统一发布和 View；目标与源码事实分开，不替换渲染算法母稿。
 - 总体粗路线：[设计](design/eengine-feature-expansion-roadmap-2026-10.md) / [执行记录](implementation/eengine-feature-expansion-execution-2026-10.md)。
 - 已有 SSSR 重建入口：[设计](design/eengine-sssr-reconstruction-2026-10.md) / [执行记录](implementation/eengine-sssr-reconstruction-execution-2026-10.md)。用户世界专项不继续该算法的实施。

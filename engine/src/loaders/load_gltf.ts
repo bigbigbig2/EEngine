@@ -327,8 +327,6 @@ function mergeSourceGeometryGroup(sources: readonly SourceGeometry[], sourceId: 
  *
  * The facade owns only the Worker/Product provider. GPU admission and Scene
  * publication belong to Renderer.prepare(), independently of the loader lifetime.
- * This keeps the public load path out of the legacy full-array-buffer
- * SceneBundle/V2 geometry route.
  */
 export function load_gltf(source: string | Blob, options: LoadGltfOptions = {}): WebCookRuntimeAsset {
   const budgets: WebCookBudgets = Object.freeze({
@@ -347,7 +345,7 @@ export function load_gltf(source: string | Blob, options: LoadGltfOptions = {}):
   const sessionId = options.sessionId ?? `load-gltf-${crypto.randomUUID()}`;
   const sessionGeneration = options.sessionGeneration ?? 1;
   const initialOutputPageCredits = options.initialOutputPageCredits ?? 64;
-  return load_gltf_web_product(source, {
+  return WebCookRuntimeAsset.open(source, {
     scene: options.scene,
     maxMetadataBytes: options.maxMetadataBytes,
     materialOverrides: options.materialOverrides,
@@ -385,17 +383,6 @@ export async function load_gltf_packed(
   if (fileMap) loader.fileMap = fileMap;
   const doc = await loader.loadFromUrl(url);
   return buildPackedGltfSource(doc);
-}
-
-/**
- * Opens the Web Runtime Cook GLB route and returns a CPU/Product-only asset
- * handle. GPU admission and Scene publication remain explicit renderer calls.
- */
-export function load_gltf_web_product(
-  source: string | Blob,
-  options: WebCookClientOptions
-): WebCookRuntimeAsset {
-  return WebCookRuntimeAsset.open(source, options);
 }
 
 export type { GltfFileMap };

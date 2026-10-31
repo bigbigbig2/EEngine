@@ -10,11 +10,13 @@ globalThis.GPUBufferUsage ??= Object.freeze({
 });
 
 const entry = await import("../../.test-dist/index.js");
+const assets = await import("../../.test-dist/assets.js");
+const integration = await import("../../.test-dist/integration.js");
+const devtools = await import("../../.test-dist/devtools.js");
 
-test("the root entry exposes authoring, loading, rendering and capture capabilities", () => {
+test("the root entry exposes ordinary authoring, model loading and rendering capabilities", () => {
   for (const name of [
     "loadModel",
-    "loadProductModel",
     "ModelAsset",
     "ModelDefinition",
     "ModelInstance",
@@ -29,16 +31,33 @@ test("the root entry exposes authoring, loading, rendering and capture capabilit
     "Texture",
     "ImageTextureSource",
     "AppearanceGraphBuilder",
-    "load_gltf",
-    "load_gltf_web_product",
-    "load_oegpack_product",
-    "cookSceneGeometryProductV1",
-    "mountDevTools",
-    "parseCaptureJson",
-    "compareCaptures"
+    "View"
   ]) {
     assert.equal(typeof entry[name], "function", name);
   }
+});
+
+test("advanced authoring, external sources and diagnostics have explicit subpaths", () => {
+  for (const name of [
+    "loadProductModel",
+    "load_gltf",
+    "load_oegpack_product",
+    "cookSceneGeometryProductV1"
+  ]) {
+    assert.equal(typeof assets[name], "function", name);
+    assert.equal(Object.hasOwn(entry, name), false, name);
+  }
+  for (const name of ["mountDevTools", "parseCaptureJson", "compareCaptures"]) {
+    assert.equal(typeof devtools[name], "function", name);
+    assert.equal(Object.hasOwn(entry, name), false, name);
+  }
+  assert.equal(integration.RENDER_SOURCE_FLAGS.Visible, 1);
+  assert.equal(Object.hasOwn(integration, "captureRenderSource"), false);
+  assert.equal(
+    Object.hasOwn(entry, "ModelNodeHandle"),
+    false,
+    "part handles are obtained from their model, not constructed as independent owners"
+  );
 });
 
 test("GPU ownership and worker transport implementations stay outside the root API", () => {
@@ -60,8 +79,9 @@ test("GPU ownership and worker transport implementations stay outside the root A
 });
 
 test("the root does not advertise unsupported skinning or retired explicit publication", () => {
-  for (const name of ["Skin", "SkinnedMesh"]) {
+  for (const name of ["Skin", "SkinnedMesh", "load_gltf_web_product"]) {
     assert.equal(Object.hasOwn(entry, name), false, name);
+    assert.equal(Object.hasOwn(assets, name), false, name);
   }
 });
 

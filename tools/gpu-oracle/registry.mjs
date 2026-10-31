@@ -18,7 +18,8 @@ export const oracles = Object.freeze([
     allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
     requiredFeatures: ["texture-formats-tier1"],
     timeoutMs: 180000,
-    description: "Production explicit View camera/target/history ownership, same-frame transaction and retirement."
+    description:
+      "Production explicit View camera/target/history ownership, same-frame transaction and retirement."
   }),
   Object.freeze({
     name: "source-lifecycle",
@@ -36,7 +37,7 @@ export const oracles = Object.freeze([
     file: "engine/tests/oracle/source-publication-gpu.mjs",
     url: "/engine/tests/oracle/source-publication-gpu.mjs",
     entry: "runSourcePublicationGpu",
-    allowPrefixes: ["engine/tests/helpers/", "engine/src/render/assets/"],
+    allowPrefixes: ["engine/tests/helpers/", "engine/src/render/assets/", "examples/shared/forest.mjs"],
     requiredFeatures: ["texture-compression-bc", "texture-formats-tier1", "indirect-first-instance"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 120000,

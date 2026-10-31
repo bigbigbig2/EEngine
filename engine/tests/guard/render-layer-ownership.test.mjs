@@ -38,13 +38,13 @@ test("one production Renderer delegates topology to Frame Program and owns submi
   assert.match(core, /lowerFrameProgram\(\s*program,\s*graphBindings/u);
   assert.match(core, /encodeCompiledGraph\(/u);
   assert.match(core, /_frameCoordinator\.submitFrame\(/u);
-  assert.match(core, /new NativeSurface\(/u);
+  assert.match(read("render", "ViewRenderState.ts"), /new NativeSurface\(/u);
+  assert.doesNotMatch(core, /new NativeSurface\(/u);
   assert.doesNotMatch(core, /SurfaceWorkRuntime|executionMode|useV4/u);
   assert.match(lowering, /addCurrentHzbLateRecheckToGraph/u);
   assert.match(lowering, /owners\.present\.addToGraph\(/u);
   assert.doesNotMatch(core, /compileVisibilityGraph|compileEmptyGraph|new FrameGraph\(/u);
   assert.doesNotMatch(core, /SparseShadingPublicationCoordinator|OptionalFrameFeatures|\.traverse\(/u);
-
 });
 
 test("frame lowering connects the reconstruction and presentation owners", () => {

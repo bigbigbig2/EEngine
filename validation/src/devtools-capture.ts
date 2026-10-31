@@ -1,9 +1,9 @@
 import {
   DEFAULT_RENDERER_DEVTOOLS_BUDGET,
   prepareRendererProfile,
-  nativeScopeSummary,
-  type Renderer
-} from "../../engine/src/index.ts";
+  nativeScopeSummary
+} from "../../engine/src/devtools.ts";
+import { type Renderer } from "../../engine/src/index.ts";
 
 /** Explicit host-side CPU reservation for up to 512 diagnostic attempts; GPU work/profile is unchanged. */
 export const VALIDATION_DEVTOOLS_BUDGET = Object.freeze({

@@ -21,6 +21,11 @@ verifies:
     - engine/src/gpu
     - engine/src/render
     - engine/src/index.ts
+    - engine/src/assets.ts
+    - engine/src/integration.ts
+    - engine/src/devtools.ts
+    - engine/tests/distribution/consumer.ts
+    - tools/verify-distribution.mjs
     - engine/tests
     - examples
     - validation
@@ -32,7 +37,7 @@ verifies:
 
 ## 1. 状态与执行纪律
 
-日期：2026-10-31。基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`，设计编写前工作区干净。唯一目标设计：[用户世界与运行时边界](../design/eengine-user-world-runtime-boundaries-2026-10.md)。U1、U2 已分别获授权实施、复核并提交，实际结果见第11、12节。U3 已完成统一生产 ownership 切换，实施、复核与实际验证见第13节。U4已完成显式View/同帧事务/生命周期闭包并集中验证，见第14节；U5未启动。
+日期：2026-10-31（U5结果更新至2026-11-01）。基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`，设计编写前工作区干净。唯一目标设计：[用户世界与运行时边界](../design/eengine-user-world-runtime-boundaries-2026-10.md)。U1、U2 已分别获授权实施、复核并提交，实际结果见第11、12节。U3 已完成统一生产 ownership 切换，实施、复核与实际验证见第13节。U4已完成显式View/同帧事务/生命周期闭包并集中验证，见第14节。U5用户入口与分发闭包、全库验证结果及仍未通过项见第15节；不能把单元实施完成解释为全库测试全绿或开源发布许可已完成。
 
 这不是按母稿章节拆成几十个任务，也不是先造框架再找消费者。五个工作包按真实依赖组织；U3 工作量最大，U4 次之，不把它们伪装成 API rename。U1/U2 的数据基础可以先完成编译和 CPU 检查，但新加载/批量入口不提前作为正式生产路径发布。U3 形成新闭包后一次切换全部 production consumers，删除旧 owner；U4 再闭合多视图状态；U5 收口用户包与集中验证。
 
@@ -46,7 +51,7 @@ verifies:
 | U2 可复用模型内容与紧凑实例     | 大：导入定义、source lease、Product 重读、ModelInstance/node attachment、动画 definition/state；不扩展 GPU 蒙皮    | U1 的空间/内容合同 | 已实施 CPU/内容闭包；结果见第12节 |
 | U3 统一发布、批量实例与生产切换 | 最大：source delta、任意集合生命周期、GPU active-slot 域、材质/coverage/query/VSM/恢复的原子一致性；集中清旧 owner | U1/U2 输入闭包     | 已实施并集中验证；见第13节       |
 | U4 显式 View 与同帧多视图       | 大：GPUCamera、targets、曝光/FSR/反射、shadow/GI 共享策略、动态资源版本及唯一 submit；不是新增 View facade         | U3 统一世界发布    | 已实施并集中验证；见第14节                         |
-| U5 用户入口、示例、包与集中验收 | 中：接口收口/仓内迁移、真实 dist/Worker/WASM、生命周期组合及成本核对；不再扩展功能                                 | U1–U4              | 未开始                         |
+| U5 用户入口、示例、包与集中验收 | 中：接口收口/仓内迁移、真实 dist/Worker/WASM、生命周期组合及成本核对；不再扩展功能                                 | U1–U4              | 已实施；实际通过与既有未通过项见第15节 |
 
 顺序是依赖关系，不是强制五次审批或五个固定提交。U3 内的 source、storage、消费者接线是同一切换的工作顺序，不产生长期 A/B production。提交按已经闭合的连贯意图组织，中文正文写真实验证及未通过原因，不为了凑提交数量拆 owner。
 
@@ -417,3 +422,37 @@ main visibility/LOD/frame geometry按实际View需求生成，world content admi
 - review修复了View替换后同号图cache误复用、释放后重建Scene的旧pipeline-readiness、Camera-keyed GPU状态、子viewport动态uniform、延迟visibility retirement、Scene.dispose解绑、诊断world选择、SCGI per-View address epoch，以及target格式变化的入场准备。测试seam改为实际新owner；没有恢复GPUCameraStateManager、GPUViewKey或camera-first调用兼容层，也没有放宽数值容差。
 
 验证命令、原失败和定位后重跑保存在ignored `.codex-temp/u4-*`。未运行全test suite、全部effect矩阵、完整Dungeon冷图像导入或全Renderer画质/FPS/P50/P95资格；U3记录的canonical image item容量问题不冒称解决。U5继续承担真实dist消费者/包subpath与最终全库集成。**U4单元关闭，停在U5边界。**
+
+## 15. U5 实施、复核与集中验证（2026-11-01）
+
+基线 `49e7b865`，启动时工作区干净。只收口用户入口、分发和直接消费者，不扩展渲染算法或进入后续功能开发。
+
+### 对外边界与消费者
+
+- 一个 `eengine` 包，root / assets / integration / devtools 四入口。源码 package exports 是唯一入口列表，Vite 多入口与 dist package exports 从它推导；同一次 Rollup 构建共享内部 chunks，声明由当前源码产生，不分别打包第二份 class/cache。root 显式导出项由263减至84（含type），保留普通对象、模型/InstanceSet、Renderer/View、常用材质与设置。高级 Product/authoring/Worker 配置移到assets，RenderSource typed合同与flags移到integration，诊断/capture/DOM面板移到devtools。GPU patch/slot/table、worker transport 等不从root导出；没有 advanced 通配入口。
+- ModelNodeHandle只作为root类型可命名，实例从ModelInstance.getNode获得，不公开独立构造owner。Renderer.graphics和可变devtools store从SDK声明隐藏，仓内观察/数值工具仍可显式使用源码内部seam；应用走devtoolsPort。修复stripInternal曾删除公开parent类型仍引用的ModelNodeParent、以及内部event漏标导致d.ts引用不存在类型的问题。严格下游skipLibCheck=false实际编译，不把源码typecheck当声明验证。
+- 删除无独立消费者的load_gltf_web_product转发函数；load_gltf直接开CPU WebCookRuntimeAsset，保留有用途的高级导入而非恢复upload/resync。仓内examples/validation已同步入口。Hello Cube没有手工cooker，增加普通Mesh移动/共享geometry添加和移除；Hello HDR从手工offline Product/材质字典切为loadModel→instantiate→add→prepare，保留真实纹理、HDR和资源生命周期。
+- 新森林页面由用户选择静态GLB，10区×10,000个placements，不创建placement Nodes。共享确定性affine生成器同时供source-publication真实GPU使用；100条移动、中间区卸载/重载均走正式API。不是随机大数据资产或共享应用框架；纹理kernel许可/容量错误明确失败，不减实例数。
+- dist包含当前第三方notices、licenses和receipts；原始upstream署名不改写。Spark kernel只由测试调用者显式提供并核对pin/hash/scope，不进入库，也不把local-evaluation复制成公开示例资产。dist仍private；根LICENSE未确定，不宣称可直接npm公开发布。
+
+### 实际发现并修复
+
+1. built consumer在enableVsm=false且已发布世界结构替换时触发未创建的VSM atlas owner；现在只在实际owner存在时退休，不造dummy owner、不启用不需要的VSM。
+2. 真实浏览器OPFS的page release与整库dispose并发removeEntry产生InvalidModificationError。每key合并pending retirement，dispose等待已有删除；不同默认Worker spill store使用独立随机namespace，避免两个session对相同content页交叉删除。namespace不参与Product/recipe identity。并发host测试强化为同文件删除重入直接失败，真实portable/pool/pthread重跑覆盖。
+3. 表示测试迁移到当前observeSubmission先于公共notification、device-loss直接退休dead-epoch资源、SCGI workingSets/arenas，以及NativeSurface由ViewRenderState持有。保留fence/abort/poison/numeric断言，不为旧mock恢复runtime兼容。
+4. 完整源码/引用review补齐来源function-map已退休GeometryAbiV3路径→实际GeometryAbiV4；meshlet源码证据连同它实际插入的hierarchy_lod owner检查。compact meshlet断言由已退休48B改成当前44B；保留所有range/triangle boundary断言。显式提供固定upstream checkout后source hash、Slang独立编译及meshlet reference均实跑。
+
+### Cost Card / 结果边界
+
+本单元不改变GPU布局、shader算法、dispatch或每帧submit。四entry只增加静态入口/共享chunks与来源文件，不复制device cache；声明裁剪不产生runtime开销。OPFS retirement map只保留正在删除的页，最后完成即删除；namespace每store一条字符串。森林fixture为64B/placement矩阵，GPU/CPU驻留成本沿用U3，100k并非FPS保证。下游浏览器真实验证class identity和同一renderer admission链，不以文件名相同冒称cache共享。
+
+### 实际验证与未通过项
+
+- 新鲜engine typecheck、production build、build:test通过；正式`test:distribution`通过。独立目录复制已构建dist为node_modules/eengine，无源码alias、无引擎asset plugin；严格编译所有四入口声明，Vite下游打包后Chrome实际跑portable-single/pool/isolated-pthreads、main-thread动态WASM、真实GLB及PNG导入/codec Worker/GPU BC上传和三帧Native绘制。无page error、失败请求、HTTP错误或GPU错误。静态分发测试另核对portable/pthread/codec/AVIF原始字节hash与所有URL闭包；notices随安装包验证。测试使用显式pinned local-evaluation kernel，不能据此授予分发权。
+- tools全测试18/18、examples全测试23/23、validation全测试14/14通过；examples全库typecheck、validation build、hello-cube与hello-hdr-gltf独立build通过。真实Hello浏览器画面检查两例均运行，HDR等待全部content加载和view-settled后检查，不拿最初残缺细化画面当完整结果；无console/page/request错误。Cube普通Mesh修改与跨世界/实例生命周期由GPU source测试共同覆盖。
+- 串行真实GPU source-publication、multi-view、source-lifecycle、native-surface-multi-product-production通过，包含100k/跨Scene admission共享、100条精确动态上传、非尾10k卸载和反复装卸、View独立像素/history/一次submit、GLB Worker、事务abort/late withdrawal/设备恢复、MASK/HDR/motion和退休。最后SDK声明隐藏仅有JSDoc/type export变化，无GPU算法变化；正式dist和新鲜build:test后的33项直接host、source-lifecycle及multi-view再次通过，不伪称所有历史报告同hash。
+- 全库正式`npm --prefix engine test`实际运行并失败；其中两个同步挂起文件需外部终止才返回，原始记录保留。随后全部173个测试文件在engine cwd逐文件外部60s上限执行，未跳过任何文件；最终显式UPSTREAM_GEOMETRY_SOURCE_DIR配置后157文件通过、14文件完成失败、2文件超时。完成文件共899测试，842通过、57失败、0skip/cancel；不把超时文件未完成测试编造进总数。两个超时为geometry-product-admission和web-cook-activation-reserve。失败主要为旧compact/query fixture、ABI旧mock、VT假graphics缺当前devtools runtime、shader文本表示断言；没有恢复旧ABI或放宽数值阈值。来源工具默认不猜开发者机器路径，显式配置后的完整source/Slang/reference通过。
+- 独立从U4 HEAD archive编译并跑同样173文件基线：143文件通过、28完成失败、同2超时；当前无新增失败名称。该基线未重建其本机native生成物，有一部分额外失败只是archive缺本地输出，不能把它们宣称为本轮修复；只将真实迁移的fence/SCGI/entry/SoA4/source-map检查列为修复。本轮仍不是全绿test suite，不隐去剩余57项。
+- examples全库build实际仍失败：缺少`examples/modules/xegtao-living-room/assets/cooked/scene.materials.json`。没有排除页面、造假资产或称全库build通过。Vite大chunk、codec Node模块externalization为实际warning。未运行全部effects/完整Dungeon冷图像导入、正式全Renderer画质/FPS/P50/P95资格；此前canonical大image item容量问题不冒称解决，完整Texture能力仍读其执行计划。
+
+日志、失败和重跑保存在ignored `.codex-temp/u5-*`，下游安装产物在`.local/distribution/`。U5实施与本任务分发闭包完成；全库残余测试/资产和发布license资格如实保留，不自动启动另一轮算法或资产重构。

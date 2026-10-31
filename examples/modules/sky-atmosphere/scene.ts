@@ -1,9 +1,4 @@
-import {
-  BoxGeometry,
-  Mesh,
-  Scene,
-  StandardMaterial
-} from "../../../engine/src/index.ts";
+import { BoxGeometry, Mesh, Scene, StandardMaterial } from "../../../engine/src/index.ts";
 import { Attribute } from "../../../engine/src/geometry/Attribute.ts";
 import { GeometryBuilder } from "../../../engine/src/geometry/GeometryBuilder.ts";
 import { Geometry } from "../../../engine/src/geometry/Geometry.ts";
@@ -41,9 +36,7 @@ export const SKY_SCENE_DEFAULTS: Readonly<SkySceneSettings> = Object.freeze({
 
 function srgbToLinear(value: number): number {
   const normalized = value / 255;
-  return normalized <= 0.04045
-    ? normalized / 12.92
-    : ((normalized + 0.055) / 1.055) ** 2.4;
+  return normalized <= 0.04045 ? normalized / 12.92 : ((normalized + 0.055) / 1.055) ** 2.4;
 }
 
 function material(name: string, hex: number, roughness: number, metallic = 0): StandardMaterial {
@@ -67,10 +60,18 @@ function createGroundGeometry(): Geometry {
   geometry.addAttribute(
     Attribute.from(
       new Float32Array([
-        -GROUND_HALF_EXTENT, 0, -GROUND_HALF_EXTENT,
-        GROUND_HALF_EXTENT, 0, -GROUND_HALF_EXTENT,
-        GROUND_HALF_EXTENT, 0, GROUND_HALF_EXTENT,
-        -GROUND_HALF_EXTENT, 0, GROUND_HALF_EXTENT
+        -GROUND_HALF_EXTENT,
+        0,
+        -GROUND_HALF_EXTENT,
+        GROUND_HALF_EXTENT,
+        0,
+        -GROUND_HALF_EXTENT,
+        GROUND_HALF_EXTENT,
+        0,
+        GROUND_HALF_EXTENT,
+        -GROUND_HALF_EXTENT,
+        0,
+        GROUND_HALF_EXTENT
       ]),
       3,
       GeometryAttribute.Position
@@ -79,9 +80,7 @@ function createGroundGeometry(): Geometry {
   geometry.addAttribute(
     Attribute.from(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3, GeometryAttribute.Normal)
   );
-  geometry.addAttribute(
-    Attribute.from(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2, GeometryAttribute.Uv0)
-  );
+  geometry.addAttribute(Attribute.from(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2, GeometryAttribute.Uv0));
   geometry.ensureNormals();
   geometry.computeTangents();
   return new Geometry(geometry.toSourceGeometry({ sourceId: geometry.name || "procedural" }));
@@ -130,11 +129,7 @@ function applyEnvironment(scene: Scene, settings: SkySceneSettings): void {
   const elevation = (settings.sunElevation * Math.PI) / 180;
   const azimuth = (settings.sunAzimuth * Math.PI) / 180;
   scene.physical_environment.setSun(
-    [
-      Math.sin(azimuth) * Math.cos(elevation),
-      Math.sin(elevation),
-      Math.cos(azimuth) * Math.cos(elevation)
-    ],
+    [Math.sin(azimuth) * Math.cos(elevation), Math.sin(elevation), Math.cos(azimuth) * Math.cos(elevation)],
     [
       SUN_IRRADIANCE[0] * settings.sunScale,
       SUN_IRRADIANCE[1] * settings.sunScale,
@@ -167,11 +162,7 @@ export function createSkyScene() {
       materialValue
     );
     mesh.name = name;
-    mesh.position.set(
-      position[0] * SCENE_SCALE,
-      position[1] * SCENE_SCALE,
-      position[2] * SCENE_SCALE
-    );
+    mesh.position.set(position[0] * SCENE_SCALE, position[1] * SCENE_SCALE, position[2] * SCENE_SCALE);
     scene.add(mesh);
     meshes.push(mesh);
     triangles += 12;
@@ -190,15 +181,20 @@ export function createSkyScene() {
   addBox("West sun wall", [4, 13, 28], [-30, 6.5, 2], platformMaterial);
 
   const pillars: readonly [number, number, number, number][] = [
-    [-24, 8, -24, 0], [24, 12, -22, 0], [-28, 5, 26, 0], [27, 9, 24, 0],
-    [-8, 18, -3, 1], [8, 24, 4, 1], [18, 14, -2, 1]
+    [-24, 8, -24, 0],
+    [24, 12, -22, 0],
+    [-28, 5, 26, 0],
+    [27, 9, 24, 0],
+    [-8, 18, -3, 1],
+    [8, 24, 4, 1],
+    [18, 14, -2, 1]
   ];
   for (const [x, height, z, variant] of pillars) {
     addBox(
       variant === 0 ? "Shadow pillar" : "Sun fin",
       variant === 0 ? [3.2, height, 3.2] : [2.2, height, 7],
       [x, height / 2, z],
-      variant === 0 ? basaltMaterial : (variant % 2 === 0 ? ceramicMaterial : tealMaterial)
+      variant === 0 ? basaltMaterial : variant % 2 === 0 ? ceramicMaterial : tealMaterial
     );
   }
 
@@ -210,11 +206,7 @@ export function createSkyScene() {
   ] as const) {
     const mesh = Mesh.from(sphereGeometry, materialValue);
     mesh.name = name;
-    mesh.position.set(
-      position[0] * SCENE_SCALE,
-      position[1] * SCENE_SCALE,
-      position[2] * SCENE_SCALE
-    );
+    mesh.position.set(position[0] * SCENE_SCALE, position[1] * SCENE_SCALE, position[2] * SCENE_SCALE);
     scene.add(mesh);
     meshes.push(mesh);
     triangles += sphereGeometry.getIndexCount() / 3;

@@ -1,4 +1,4 @@
-import { OrbitControls, PerspectiveCamera, Renderer } from "../../../engine/src/index.ts";
+import { Mesh, OrbitControls, PerspectiveCamera, Renderer } from "../../../engine/src/index.ts";
 import { createBasicCubeScene } from "./scene.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 
@@ -97,7 +97,22 @@ function frame(time: number): void {
   }
 }
 
-const { scene, metadata } = createBasicCubeScene();
+const { scene, cube, metadata } = createBasicCubeScene();
+let extra: Mesh | undefined;
+element<HTMLButtonElement>("move-cube").onclick = () => {
+  cube.position.x = cube.position.x === 0 ? 1.5 : 0;
+};
+element<HTMLButtonElement>("toggle-cube").onclick = () => {
+  if (extra) {
+    scene.remove(extra);
+    extra = undefined;
+  } else {
+    extra = new Mesh(cube.geometry, cube.material);
+    extra.position.set(-2.5, 1, 0);
+    scene.add(extra);
+  }
+  sceneState.textContent = `${extra ? 3 : 2} meshes · shared immutable geometry`;
+};
 
 async function start(): Promise<void> {
   if (!navigator.gpu) {
@@ -120,7 +135,6 @@ async function start(): Promise<void> {
     renderScale: 1
   });
   await renderer.initialize({ context });
-  void mountDemoDevTools(renderer);
 
   // Keep this example as a stable native baseline: no HZB, temporal
   // reconstruction, jitter, bloom, or post-process history.

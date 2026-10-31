@@ -149,6 +149,8 @@ Khronos glTF `59ecbdba704206bb656965ab4e202881806066f1` 的 EXT_mesh_gpu_instanc
 
 **U3 Local integration（基线 a2de61e9）**：ScenePublication、GpuModelResidency、InstanceSlotTable/active-slot 与独立world query capture为本地所有权集成；不是新donor算法。普通Mesh、GLB Worker、offline Product、compact ModelInstance与InstanceSet/external统一接到现有GpuRenderWorld/GpuScene，删除ordinary package/显式upload/resync旧owner。直接复用原instance affine/motion、hierarchy/LOD、VSM、query/SCGI、GPUCommandContext和真实ABI7 cooker，保留数值/接受拒绝/提交语义与原provenance；不改cook/页格式或曲面/照明算法。十万森林、真实GPU事务/恢复、Native多Product和query/SCGI验证与冷结构成本边界只读执行第13节；不提升外部adoption或正式性能资格。显式View及真实同帧多观察闭包见执行第14节。
 
+**U5 Local integration（基线 49e7b865）**：同包四入口/共享 Rollup chunks、严格声明消费者、原有 Vite Worker/资产 URL 插件与真实 ABI7 portable/pool/pthread 的分发接线。没有移植新算法、改写 shader 或更改第三方来源；dist 保留 meshoptimizer、zstd、Nyx-derived cooker、KTX/decoder/resampler、FSR3、XeGTAO、SSSR、VSM、Takram 的实际现存 notices/receipts。Spark 评估源码只由验证调用者显式提供并核对固定 revision/hash/scope，不放入库或公开示例分发，也不提升许可/adoption 声明。OPFS retire 合并和独立 Worker namespace 为本地生命周期修复，不修改 Product identity/recipe。实际验证与限制见执行第15节。
+
 Khronos glTF `59ecbdba704206bb656965ab4e202881806066f1` 的 Appendix C 与 EXT_mesh_gpu_instancing 表格/组合式 → AnimationChannel.sample、GlbSceneCatalog.expandInstances；STEP 边界、LINEAR quaternion shortest-path、CUBICSPLINE 区间长度/原切线与归一化、扩展默认 TRS/normalized rotation/count 全部按规范实现，cubic 不做 hemisphere 翻转。LINEAR rotation **直接复用已依赖的 gl-matrix 3.4.4（MIT）quat.slerp**；固定 three.js `cb0a902b668f848b2a0b6e1fb8f928f5a8ef1168` 的 GLTFLoader::GLTFCubicSplineInterpolant/interpolate_/GLTFCubicSplineQuaternionInterpolant 仅用于交叉核读公式与边界，无源代码复制。完整选定语义由独立数值、真实 Worker/WASM 与浏览器 OPFS 验证；不能据此称 GPU ModelInstance 已接通，结果只读执行第12节。既有 meshoptimizer/Nyx provenance、license 与 WASM receipts 不修改。
 
 ## Sky IBL / HDR 自动曝光局部修复（2026-10-10）

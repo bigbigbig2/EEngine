@@ -1,12 +1,8 @@
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { createDevToolsHost, DEMO_CAPTURE_BUDGET } from "../../shared/devtools-host.ts";
-import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import {
-  buildVirtualGeometrySceneSourceV1,
-  load_oegpack_product,
-  loadProductModel,
+  loadModel,
   load_environment_map,
-  parseOegPackSceneManifestV4,
   OrbitControls,
   PerspectiveCamera,
   ProjectionMappingType,
@@ -14,13 +10,7 @@ import {
   Scene
 } from "../../../engine/src/index.ts";
 import type { ModelAsset, ModelInstance } from "../../../engine/src/index.ts";
-import { ImageTextureSource } from "../../../engine/src/assets/ImageTextureSource.ts";
-import { imageTextureHash } from "../../../engine/src/assets/ImageTextureProduct.ts";
-import { MATERIAL_TEXTURE_PROPERTIES } from "../../../engine/src/assets/PcMaterialTextures.ts";
-import { parseGltfMaterial } from "../../../engine/src/loaders/gltf/gltfMaterials.ts";
-import { textureFromGltf } from "../../../engine/src/loaders/gltf/gltfTextures.ts";
-import { TextureImage } from "../../../engine/src/texture/TextureImage.ts";
-import { Texture } from "../../../engine/src/texture/Texture.ts";
+import { webCookCatalogSceneBounds } from "../../../engine/src/assets.ts";
 
 const element = <T extends HTMLElement>(id: string): T => {
   const value = document.getElementById(id);
@@ -49,7 +39,7 @@ const camera = new PerspectiveCamera();
 camera.fovDegrees = 45;
 camera.near = 0.001;
 camera.far = 10;
-camera.position.set(-0.045, 0.052, 0.058);
+camera.position.set(-0.06, 0.06, 0.085);
 camera.lookAt({ x: 0, y: 0.033, z: 0 });
 const orbit = new OrbitControls(camera, canvas);
 orbit.target.set(0, 0.033, 0);
@@ -66,10 +56,8 @@ let disposed = false;
 let lastTime = performance.now();
 let lastFpsTime = lastTime;
 let submittedFrameAtSample = 0;
-let activeAsset: Awaited<ReturnType<typeof load_oegpack_product>> | undefined;
 let model: ModelAsset | undefined;
 let modelInstance: ModelInstance | undefined;
-const imageSources = new Set<ImageTextureSource>();
 const loadAbort = new AbortController();
 const startupMarks: Record<string, number> = {};
 const devtoolsEnabled = new URLSearchParams(location.search).get("devtools") !== "0";
@@ -99,18 +87,8 @@ function diagnosticReport() {
     refinement: renderer?.sceneRefinementEvidence(scene) ?? null,
     memory: renderer?.graphics ? renderer.memoryEvidence() : null,
     accounting: renderer?.graphics?.resource_accounting.snapshot() ?? null,
-    geometry: renderer?.device ? geometryProductGpuBudgetEvidence(renderer.device) : null,
+    geometry: renderer?.sourcePublicationEvidence() ?? null,
     texture: renderer?.graphics?.texture_residency_if_created?.evidence() ?? null,
-    products: [...imageSources].map((source) => ({
-      identity: source.identity,
-      width: source.directory.width,
-      height: source.directory.height,
-      mipCount: source.directory.mipCount,
-      fullChain:
-        source.directory.mipCount ===
-        Math.floor(Math.log2(Math.max(source.directory.width, source.directory.height))) + 1,
-      planes: source.directory.planes.map((plane) => ({ semantic: plane.semantic, target: plane.target }))
-    })),
     camera: {
       position: [camera.position.x, camera.position.y, camera.position.z],
       target: [orbit.target.x, orbit.target.y, orbit.target.z]
@@ -135,7 +113,7 @@ async function releaseDiagnostic(): Promise<void> {
   devtoolsHost?.disposeUi();
   running = false;
   const owner = renderer;
-  if (owner?.device && activeAsset) {
+  if (owner?.device && model) {
     await owner.releaseScene(scene);
     await owner.device.queue.onSubmittedWorkDone();
     await Promise.resolve();
@@ -153,7 +131,7 @@ async function releaseDiagnostic(): Promise<void> {
             (texture.virtual.sources === 0 &&
               texture.virtual.resident === 0 &&
               texture.virtual.stagingBytes === 0))),
-      geometry: geometryProductGpuBudgetEvidence(owner.device)
+      geometry: owner.sourcePublicationEvidence()
     };
   }
   lastReport = diagnosticReport();
@@ -202,11 +180,7 @@ function releaseScene(): void {
   }
   model?.release();
   model = undefined;
-  activeAsset?.release();
-  activeAsset = undefined;
   renderer?.destroy();
-  for (const source of imageSources) source.close();
-  imageSources.clear();
 }
 
 function setPhase(message: string): void {
@@ -248,7 +222,7 @@ function updateExposure(): void {
 }
 
 function resetView(): void {
-  camera.position.set(-0.045, 0.052, 0.058);
+  camera.position.set(-0.06, 0.06, 0.085);
   camera.lookAt({ x: 0, y: 0.033, z: 0 });
   camera.update();
   orbit.target.set(0, 0.033, 0);
@@ -272,7 +246,7 @@ function frame(time: number): void {
         marks: startupMarks,
         refinement,
         renderer: renderer.initializationEvidence(scene),
-        geometry: activeAsset?.evidence(),
+        geometry: renderer?.sourcePublicationEvidence(),
         memory: renderer.memoryEvidence()
       });
     }
@@ -292,59 +266,12 @@ async function start(): Promise<void> {
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("无法创建 WebGPU canvas context。");
 
-  // Dev-only comparison against a local cook without replacing the published
-  // search-qualified closure: ?cooked=/@fs/<absolute-cook-directory>/
-  const cookedOverride = new URLSearchParams(location.search).get("cooked");
-  const base = cookedOverride
-    ? cookedOverride.endsWith("/")
-      ? cookedOverride
-      : `${cookedOverride}/`
-    : "/modules/hello-hdr-gltf/assets/cooked/";
   const environmentReady = load_environment_map(
     "/modules/hello-hdr-gltf/assets/venice_sunset_1k.hdr",
     ProjectionMappingType.Equirectangular,
     loadAbort.signal
-  ).then((environment) => {
-    markStartup("hdr-ready");
-    return environment;
-  });
-  const catalogReady = (async () => {
-    const response = await fetch(`${base}scene.materials.json`, { signal: loadAbort.signal });
-    if (!response.ok) throw new Error(`无法读取预烘焙材质清单 (${response.status})`);
-    const manifest = await response.json();
-    if (manifest.schema !== "eengine-image-scene-materials-v2") {
-      throw new Error("Expected schema4 image scene; recook required");
-    }
-    const sceneResponse = await fetch(`${base}${manifest.geometryManifest}`, { signal: loadAbort.signal });
-    if (!sceneResponse.ok) throw new Error(`无法读取预烘焙场景清单 (${sceneResponse.status})`);
-    const sceneBytes = await sceneResponse.arrayBuffer();
-    if ((await imageTextureHash(new Uint8Array(sceneBytes))) !== manifest.geometryManifestHash) {
-      throw new Error("Geometry manifest hash mismatch");
-    }
-    const sceneManifest = parseOegPackSceneManifestV4(sceneBytes);
-    markStartup("scene-catalog-ready");
-    return { manifest, sceneManifest, sceneBytes };
-  })();
-  const geometryReady = catalogReady.then(async ({ sceneManifest, sceneBytes }) => {
-    const asset = await load_oegpack_product(
-      {
-        kind: "http-range",
-        url: `${base}${sceneManifest.packs[0]!.uri}`,
-        init: { signal: loadAbort.signal }
-      },
-      { manifest: sceneBytes, signal: loadAbort.signal, verifyPageSha256: false }
-    );
-    if (loadAbort.signal.aborted) {
-      asset.release();
-      loadAbort.signal.throwIfAborted();
-    }
-    activeAsset = asset;
-    markStartup("geometry-directory-ready");
-    return asset;
-  });
-  // Observe concurrent failures immediately; the original promises retain their
-  // rejection and publication still awaits every required input.
-  void Promise.all([environmentReady, catalogReady, geometryReady]).catch(fail);
+  );
+  void environmentReady.catch(fail);
   setPhase("初始化原生 HDR 管线");
   const kernels = await exampleImageKernels();
   markStartup("kernels-ready");
@@ -375,103 +302,24 @@ async function start(): Promise<void> {
 
   resize();
 
-  setPhase("打开离线 GeometryProduct / AVIF 纹理");
-  const { manifest, sceneManifest } = await catalogReady;
-  if (diagnosticHost) {
-    sourceEvidence = {
-      ...manifest.source,
-      authoredHdr: "/modules/hello-hdr-gltf/assets/venice_sunset_1k.hdr",
-      alphaModes: manifest.gltf.materials.map(
-        (material: { alphaMode?: string }) => material.alphaMode ?? "OPAQUE"
-      )
-    };
-  }
-  const images = Array.from({ length: manifest.source.images }, () =>
-    TextureImage.fromEncodedImage(new ArrayBuffer(0), "image/png")
-  );
-  const textures = manifest.gltf.textures.map((texture: any) =>
-    textureFromGltf(texture, images, manifest.gltf.samplers)
-  );
-  const materials = manifest.gltf.materials.map((material: any) => parseGltfMaterial(material, textures));
-  const products = new Map<string, ImageTextureSource>();
-  await Promise.all(
-    manifest.products.map(async (product: { uri: string; identity: string; byteLength: number }) => {
-      const source = await ImageTextureSource.open(
-        new URL(base + product.uri, location.href).href,
-        product.identity,
-        product.byteLength,
-        loadAbort.signal
-      );
-      if (disposed || loadAbort.signal.aborted) {
-        source.close();
-        loadAbort.signal.throwIfAborted();
-        throw new Error("Scene was disposed");
-      }
-      imageSources.add(source);
-      products.set(product.identity, source);
-    })
-  );
-  markStartup("image-directories-ready");
-  for (const [materialIndex, material] of materials.entries()) {
-    const bindings = manifest.bindings[materialIndex];
-    for (const property of MATERIAL_TEXTURE_PROPERTIES) {
-      const binding = bindings[property];
-      if (!binding) continue;
-      const identity = manifest.products.find(
-        (candidate: { uri: string; identity: string }) => candidate.uri === binding.uri
-      )?.identity;
-      const product = identity ? products.get(identity) : undefined;
-      const sampler = textures[binding.textureIndex];
-      if (!product || !sampler) throw new Error(`预烘焙材质 ${materialIndex} 缺少 ${property} 纹理`);
-      const texture = Texture.fromImageSource(product);
-      for (const name of [
-        "minFilter",
-        "magFilter",
-        "mipmapFilter",
-        "wrapS",
-        "wrapT",
-        "wrapR",
-        "dimensions"
-      ] as const)
-        texture[name] = sampler[name];
-      material[property] = texture;
+  setPhase("加载可复用 GLB 模型");
+  let bounds: ReturnType<typeof webCookCatalogSceneBounds> | undefined;
+  model = await loadModel("/modules/hello-hdr-gltf/assets/venice_mask.glb", {
+    cook: { source: { init: { signal: loadAbort.signal } } },
+    onCatalogReady(catalog) {
+      bounds = webCookCatalogSceneBounds(catalog);
+      sourceEvidence = { primitives: catalog.primitives.length, bounds };
+      markStartup("scene-catalog-ready");
     }
-  }
-  markStartup("materials-started");
-  const asset = await geometryReady;
-  scene.lights.environment = await environmentReady;
+  });
   loadAbort.signal.throwIfAborted();
-  setPhase("等待材质着色器 / GPU 纹理就绪");
-  const mask = asset.pack.vertexFormats.reduce((value, format) => value | format.attributeMask, 0);
-  const profile = {
-    hasAuthoredVertexColor: (mask & (1 << 5)) !== 0,
-    hasUv0: (mask & (1 << 3)) !== 0,
-    hasUv1: (mask & (1 << 4)) !== 0,
-    hasUv2: false,
-    hasNormal: (mask & (1 << 1)) !== 0,
-    hasTangent: (mask & (1 << 2)) !== 0
-  };
-  model = await loadProductModel(
-    asset,
-    ({ descriptor }) => {
-      const profiles = Array.from({ length: descriptor.assetRecords.byteLength / 128 }, () => profile);
-      const instances = sceneManifest.instances.map((instance, index) => ({
-        assetIndex: sceneManifest.assets[instance.asset]!.assetRecordIndex,
-        materialIndex: manifest.instanceMaterials[index] ?? 0,
-        transform: instance.transform,
-        flags: instance.flags
-      }));
-      return buildVirtualGeometrySceneSourceV1(descriptor, profiles, instances, materials, {
-        fitHeight: 0.065,
-        fitBase: [0, 0, 0]
-      });
-    },
-    {
-      signal: loadAbort.signal
-    }
-  );
   modelInstance = model.instantiate();
+  if (!bounds || bounds.unknownBoundPrimitives !== 0) throw new Error("Model has no complete bounds");
+  const scale = 0.065 / (bounds.max[1] - bounds.min[1]);
+  modelInstance.scale.set(scale, scale, scale);
+  modelInstance.position.set(-bounds.center[0] * scale, -bounds.min[1] * scale, -bounds.center[2] * scale);
   scene.add(modelInstance);
+  scene.lights.environment = await environmentReady;
   await renderer.prepare(scene);
   markStartup("textures-ready");
   markStartup("material-pipelines-ready");
@@ -492,7 +340,7 @@ async function start(): Promise<void> {
         renderer: owner.initializationEvidence(scene),
         texture: owner.graphics.texture_residency.evidence(),
         preparation: owner.texturePreparationEvidence(),
-        geometry: activeAsset?.evidence(),
+        geometry: renderer?.sourcePublicationEvidence(),
         memory: owner.memoryEvidence()
       });
     }, fail);

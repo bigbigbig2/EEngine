@@ -33,12 +33,22 @@ test(
       await build({
         configFile: path.join(engine, "vite.config.ts"),
         logLevel: "error",
-        build: { outDir: library, sourcemap: false },
+        build: { outDir: library, sourcemap: false }
       });
       const entry = path.join(directory, "entry.js");
       await writeFile(
         entry,
-        `import * as EEngine from ${JSON.stringify(pathToFileURL(path.join(library, "eengine.js")).href)}; globalThis.EEngine = EEngine;`,
+        [
+          ["EEngine", "eengine.js"],
+          ["assets", "assets.js"],
+          ["integration", "integration.js"],
+          ["devtools", "devtools.js"]
+        ]
+          .map(
+            ([name, file]) =>
+              `import * as ${name} from ${JSON.stringify(pathToFileURL(path.join(library, file)).href)}; globalThis.${name} = ${name};`
+          )
+          .join("\n")
       );
       const output = path.join(directory, "consumer");
       await build({
@@ -52,8 +62,8 @@ test(
           outDir: output,
           minify: false,
           assetsInlineLimit: 0,
-          rollupOptions: { input: entry },
-        },
+          rollupOptions: { input: entry }
+        }
       });
       const files = await filesIn(output);
       const digests = new Set(await Promise.all(files.map(async (file) => hash(await readFile(file)))));
@@ -65,21 +75,19 @@ test(
         "assets/codec/vendor/image-resample/image_resample.wasm",
         "assets/web-cook/wasm/vendor/eengine-web-geometry-cooker.mjs",
         "assets/web-cook/wasm/vendor/eengine-web-geometry-cooker.wasm",
-        "assets/web-cook/wasm/vendor/threads/eengine-web-geometry-cooker.wasm",
+        "assets/web-cook/wasm/vendor/threads/eengine-web-geometry-cooker.wasm"
       ]) {
         assert.ok(digests.has(hash(await readFile(path.join(engine, "src", dependency)))), dependency);
       }
       const pthreadModule = await readFile(
         path.join(engine, "src/assets/web-cook/wasm/vendor/threads/eengine-web-geometry-cooker.mjs"),
-        "utf8",
+        "utf8"
       );
       assert.ok(
         digests.has(
-          hash(
-            preserveAssetUrl(pthreadModule, "eengine-web-geometry-cooker.mjs", "new URL(import.meta.url)"),
-          ),
+          hash(preserveAssetUrl(pthreadModule, "eengine-web-geometry-cooker.mjs", "new URL(import.meta.url)"))
         ),
-        "the pthread loader starts its own hashed module URL",
+        "the pthread loader starts its own hashed module URL"
       );
 
       const scripts = files.filter((file) => /\.m?js$/u.test(file));
@@ -95,9 +103,9 @@ test(
           // their unused default WASM filenames are not runtime dependencies.
           ...(file.endsWith(".js")
             ? code.matchAll(
-                /new URL\(\s*(?:\/\*[^*]*\*\/\s*)?["']([^"']+\.(?:js|mjs|wasm|json))["']\s*,\s*import\.meta\.url/gu,
+                /new URL\(\s*(?:\/\*[^*]*\*\/\s*)?["']([^"']+\.(?:js|mjs|wasm|json))["']\s*,\s*import\.meta\.url/gu
               )
-            : []),
+            : [])
         ];
         for (const [, reference] of references) {
           assert.equal(reference.startsWith("/"), false, `${file}: ${reference}`);
@@ -111,5 +119,5 @@ test(
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
-  },
+  }
 );

@@ -3,10 +3,9 @@ import {
   prepareRendererProfile,
   readDevToolsFrames,
   mountDevTools,
-  type Renderer,
-  type RendererConfig,
   type CaptureConditions
-} from "../../engine/src/index.ts";
+} from "../../engine/src/devtools.ts";
+import { type Renderer, type RendererConfig } from "../../engine/src/index.ts";
 
 export const DEMO_CAPTURE_BUDGET = Object.freeze({
   ...DEFAULT_RENDERER_DEVTOOLS_BUDGET,
@@ -20,16 +19,21 @@ export async function mountDemoDevTools(renderer: Renderer): Promise<() => void>
   if (new URLSearchParams(location.search).get("devtools") === "0") {
     return () => {};
   }
-  const { mountDevTools } = await import("../../engine/src/devtools-ui/index.ts");
+  const { mountDevTools } = await import("../../engine/src/devtools.ts");
   const host = document.createElement("div");
-  host.style.cssText =
-    "position:fixed;right:16px;bottom:16px;z-index:10000;pointer-events:none;";
+  host.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:10000;pointer-events:none;";
   const toggle = document.createElement("button");
   toggle.textContent = "⚙ EEngine Tools";
   toggle.style.cssText =
     "position:fixed;right:16px;bottom:16px;background:rgba(255,255,255,0.88);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid rgba(15,23,42,0.12);padding:6px 14px;border-radius:20px;font-family:Inter,-apple-system,sans-serif;font-size:11.5px;font-weight:600;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,0.1);color:#0f172a;transition:all 0.2s cubic-bezier(0.16,1,0.3,1);pointer-events:auto;z-index:10001;";
-  toggle.onmouseenter = () => { toggle.style.transform = "translateY(-2px)"; toggle.style.boxShadow = "0 8px 24px rgba(0,0,0,0.15)"; };
-  toggle.onmouseleave = () => { toggle.style.transform = "translateY(0)"; toggle.style.boxShadow = "0 6px 20px rgba(0,0,0,0.1)"; };
+  toggle.onmouseenter = () => {
+    toggle.style.transform = "translateY(-2px)";
+    toggle.style.boxShadow = "0 8px 24px rgba(0,0,0,0.15)";
+  };
+  toggle.onmouseleave = () => {
+    toggle.style.transform = "translateY(0)";
+    toggle.style.boxShadow = "0 6px 20px rgba(0,0,0,0.1)";
+  };
   host.append(toggle);
   document.body.append(host);
   const panel = mountDevTools(host, renderer.devtoolsPort);
@@ -42,7 +46,13 @@ export async function mountDemoDevTools(renderer: Renderer): Promise<() => void>
   };
   panel.setVisible(false);
   const keyHandler = (e: KeyboardEvent) => {
-    if (e.key === "`" && !e.ctrlKey && !e.altKey && !e.metaKey && (e.target === document.body || (e.target as HTMLElement)?.tagName === "CANVAS")) {
+    if (
+      e.key === "`" &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      (e.target === document.body || (e.target as HTMLElement)?.tagName === "CANVAS")
+    ) {
       panel.setVisible(panel.element.hidden);
     }
   };
@@ -80,7 +90,7 @@ export function createDevToolsHost(options: {
   observations?: () => unknown;
   resetSamples?: () => void;
 }) {
-  let panel: import("../../engine/src/devtools-ui/DevToolsPanel.ts").DevToolsPanel | null = null;
+  let panel: import("../../engine/src/devtools.ts").DevToolsPanel | null = null;
   let panelHost: HTMLElement | null = null;
   const owner = () => {
     const renderer = options.renderer();
@@ -101,14 +111,19 @@ export function createDevToolsHost(options: {
       const renderer = owner();
       if (!panel) {
         panelHost = document.createElement("div");
-        panelHost.style.cssText =
-          "position:fixed;right:16px;bottom:16px;z-index:10000;pointer-events:none;";
+        panelHost.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:10000;pointer-events:none;";
         const toggle = document.createElement("button");
         toggle.textContent = "⚙ EEngine Tools";
         toggle.style.cssText =
           "position:fixed;right:16px;bottom:16px;background:rgba(255,255,255,0.88);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid rgba(15,23,42,0.12);padding:6px 14px;border-radius:20px;font-family:Inter,-apple-system,sans-serif;font-size:11.5px;font-weight:600;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,0.1);color:#0f172a;transition:all 0.2s cubic-bezier(0.16,1,0.3,1);pointer-events:auto;z-index:10001;";
-        toggle.onmouseenter = () => { toggle.style.transform = "translateY(-2px)"; toggle.style.boxShadow = "0 8px 24px rgba(0,0,0,0.15)"; };
-        toggle.onmouseleave = () => { toggle.style.transform = "translateY(0)"; toggle.style.boxShadow = "0 6px 20px rgba(0,0,0,0.1)"; };
+        toggle.onmouseenter = () => {
+          toggle.style.transform = "translateY(-2px)";
+          toggle.style.boxShadow = "0 8px 24px rgba(0,0,0,0.15)";
+        };
+        toggle.onmouseleave = () => {
+          toggle.style.transform = "translateY(0)";
+          toggle.style.boxShadow = "0 6px 20px rgba(0,0,0,0.1)";
+        };
         toggle.onclick = () => {
           if (panel) {
             panel.setVisible(true);
@@ -122,7 +137,13 @@ export function createDevToolsHost(options: {
           toggle.style.display = v ? "none" : "block";
         };
         const keyHandler = (e: KeyboardEvent) => {
-          if (e.key === "`" && !e.ctrlKey && !e.altKey && !e.metaKey && (e.target === document.body || (e.target as HTMLElement)?.tagName === "CANVAS")) {
+          if (
+            e.key === "`" &&
+            !e.ctrlKey &&
+            !e.altKey &&
+            !e.metaKey &&
+            (e.target === document.body || (e.target as HTMLElement)?.tagName === "CANVAS")
+          ) {
             if (panel) panel.setVisible(panel.element.hidden);
           }
         };

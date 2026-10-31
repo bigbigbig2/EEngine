@@ -156,7 +156,7 @@ export class MemoryWebGeometryPageSpillStoreV1 implements WebGeometryPageSpillSt
       writes: this.#writes,
       reads: this.#reads,
       releases: this.#releases,
-      failures: this.#failures,
+      failures: this.#failures
     });
   }
 }
@@ -177,6 +177,7 @@ export class OpfsWebGeometryPageSpillStoreV1 implements WebGeometryPageSpillStor
   readonly #directory: FileSystemDirectoryHandle;
   readonly #namespace: string;
   readonly #owned = new Map<string, number>();
+  readonly #retirements = new Map<string, Promise<void>>();
   #currentBytes = 0;
   #peakBytes = 0;
   #writes = 0;
@@ -244,6 +245,22 @@ export class OpfsWebGeometryPageSpillStoreV1 implements WebGeometryPageSpillStor
   }
 
   async release(key: WebGeometryPageSpillKeyV1): Promise<void> {
+    assertKey(key);
+    const id = pageKey(key);
+    const pending = this.#retirements.get(id);
+    if (pending) {
+      return pending;
+    }
+    const retirement = this.removeArtifact(key);
+    this.#retirements.set(id, retirement);
+    try {
+      await retirement;
+    } finally {
+      this.#retirements.delete(id);
+    }
+  }
+
+  private async removeArtifact(key: WebGeometryPageSpillKeyV1): Promise<void> {
     try {
       assertKey(key);
       const id = pageKey(key),
@@ -265,13 +282,14 @@ export class OpfsWebGeometryPageSpillStoreV1 implements WebGeometryPageSpillStor
   }
 
   async dispose(): Promise<void> {
+    await Promise.all(this.#retirements.values());
     for (const id of [...this.#owned.keys()]) {
       const [product, revision, page, generation] = id.split(":");
       await this.release({
         productId: fromHex(product!),
         revision: Number(revision),
         pageId: Number(page),
-        ...(generation === undefined ? {} : { sessionGeneration: Number(generation) }),
+        ...(generation === undefined ? {} : { sessionGeneration: Number(generation) })
       });
     }
     this.#owned.clear();
@@ -288,7 +306,7 @@ export class OpfsWebGeometryPageSpillStoreV1 implements WebGeometryPageSpillStor
       writes: this.#writes,
       reads: this.#reads,
       releases: this.#releases,
-      failures: this.#failures,
+      failures: this.#failures
     });
   }
 
@@ -311,7 +329,7 @@ export class OpfsWebGeometryPageSpillStoreV1 implements WebGeometryPageSpillStor
 
 /** Select OPFS when the browser exposes it, with an explicit memory fallback. */
 export async function createPreferredWebGeometryPageSpillStoreV1(
-  options: WebGeometryPageSpillStoreOptionsV1,
+  options: WebGeometryPageSpillStoreOptionsV1
 ): Promise<WebGeometryPageSpillStoreV1> {
   const storage = (globalThis.navigator as Navigator & { readonly storage?: StorageManager }).storage;
   const getDirectory = storage?.getDirectory;
@@ -320,6 +338,7 @@ export async function createPreferredWebGeometryPageSpillStoreV1(
       return new OpfsWebGeometryPageSpillStoreV1({
         maxBytes: options.maxBytes,
         directory: await getDirectory.call(storage),
+        namespace: `cook-${crypto.randomUUID()}`
       });
     } catch {
       /* fall through to the bounded memory backend */
@@ -354,7 +373,7 @@ async function normalizeArtifact(input: WebGeometryPageArtifactInputV1): Promise
     decodedHash128: input.decodedHash128.slice(),
     decodedPageHash128,
     payloadChecksum: checksum,
-    bytes,
+    bytes
   });
 }
 
@@ -411,7 +430,7 @@ async function decodeArtifact(bytes: ArrayBuffer): Promise<WebGeometryPageArtifa
     decodedHash128,
     decodedPageHash128,
     payloadChecksum,
-    bytes: payload,
+    bytes: payload
   };
   assertKey(artifact);
   return Object.freeze(artifact);
@@ -424,7 +443,7 @@ function cloneArtifact(artifact: WebGeometryPageArtifactV1): WebGeometryPageArti
     decodedHash128: artifact.decodedHash128.slice(),
     decodedPageHash128: artifact.decodedPageHash128.slice(),
     payloadChecksum: artifact.payloadChecksum.slice(),
-    bytes: artifact.bytes.slice(0),
+    bytes: artifact.bytes.slice(0)
   });
 }
 function encodedArtifactBytes(payloadBytes: number): number {
@@ -467,7 +486,7 @@ function toHex(bytes: Uint8Array): string {
 function fromHex(value: string): Uint8Array {
   if (!/^[0-9a-f]{64}$/u.test(value)) throw new Error("spill ProductID is invalid");
   return Uint8Array.from({ length: 32 }, (_, index) =>
-    Number.parseInt(value.slice(index * 2, index * 2 + 2), 16),
+    Number.parseInt(value.slice(index * 2, index * 2 + 2), 16)
   );
 }
 function sanitizeNamespace(value: string): string {

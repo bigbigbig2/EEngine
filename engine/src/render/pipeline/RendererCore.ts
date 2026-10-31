@@ -730,7 +730,7 @@ export class Renderer {
         candidate.commit(command, retirement);
         if (previous) {
           this._visibilityFeature.release(previous, command);
-          this._vsmAtlasRaster.release(previous, command);
+          this._vsmAtlasRaster?.release(previous, command);
         }
         command.finish();
         // Cold publications are serialized through their complete reader fence.
@@ -997,6 +997,7 @@ export class Renderer {
     this.setAmbientOcclusionSettings(this._rendererConfig.ambientOcclusion ?? {});
     this.setScreenSpaceReflectionsSettings(this._rendererConfig.screenSpaceReflections ?? {});
   }
+  /** @internal Device ownership and mutation belong to the production runtime. */
   get graphics(): GraphicsContext {
     return this._graphics;
   }
@@ -1004,6 +1005,7 @@ export class Renderer {
   get devtoolsPort() {
     return (this._devtoolsPort ??= new RendererDevToolsPort(this)).port;
   }
+  /** @internal Applications use the controlled devtoolsPort, not the mutable store. */
   get devtools() {
     return this._instrumentation.runtime;
   }

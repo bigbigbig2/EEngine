@@ -3,13 +3,15 @@ import {
   Renderer,
   Scene,
   PerspectiveCamera,
-  load_oegpack_product,
-  parseOegPackSceneManifestV4,
-  buildVirtualGeometrySceneSourceV1,
-  loadProductModel,
   type ModelAsset,
   type ModelInstance
 } from "../../../engine/src/index.ts";
+import { loadProductModel } from "../../../engine/src/assets.ts";
+import {
+  load_oegpack_product,
+  parseOegPackSceneManifestV4,
+  buildVirtualGeometrySceneSourceV1
+} from "../../../engine/src/assets.ts";
 import { Texture } from "../../../engine/src/texture/Texture.ts";
 import { ImageTextureSource } from "../../../engine/src/assets/ImageTextureSource.ts";
 import { imageTextureHash } from "../../../engine/src/assets/ImageTextureProduct.ts";

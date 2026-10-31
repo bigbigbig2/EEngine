@@ -1,10 +1,4 @@
-import {
-  BoxGeometry,
-  DirectionalLight,
-  Mesh,
-  Scene,
-  StandardMaterial
-} from "../../../engine/src/index.ts";
+import { BoxGeometry, DirectionalLight, Mesh, Scene, StandardMaterial } from "../../../engine/src/index.ts";
 import { Attribute } from "../../../engine/src/geometry/Attribute.ts";
 import { GeometryBuilder } from "../../../engine/src/geometry/GeometryBuilder.ts";
 import { Geometry } from "../../../engine/src/geometry/Geometry.ts";
@@ -37,9 +31,9 @@ function sphere(): Geometry {
   const uv: number[] = [];
   const indices: number[] = [];
   for (let row = 0; row <= rows; row++) {
-    const phi = row / rows * Math.PI;
+    const phi = (row / rows) * Math.PI;
     for (let column = 0; column <= columns; column++) {
-      const theta = column / columns * Math.PI * 2;
+      const theta = (column / columns) * Math.PI * 2;
       const x = Math.sin(phi) * Math.cos(theta);
       const y = Math.cos(phi);
       const z = Math.sin(phi) * Math.sin(theta);
@@ -72,8 +66,13 @@ export function createSssrScene() {
   const instances: Mesh[] = [];
   const unitBox = new BoxGeometry(1, 1, 1);
   const unitSphere = sphere();
-  const add = (name: string, geometry: Geometry, size: Triple, position: Triple,
-    surface: StandardMaterial): Mesh => {
+  const add = (
+    name: string,
+    geometry: Geometry,
+    size: Triple,
+    position: Triple,
+    surface: StandardMaterial
+  ): Mesh => {
     const mesh = Mesh.from(geometry, surface);
     mesh.name = name;
     mesh.position.set(...position);
@@ -121,14 +120,22 @@ export function createSssrScene() {
 
   // Narrow bright bars reveal hit rejection, blur and ghost trails.
   for (let i = 0; i < 9; i++) {
-    box(`Back colour bar ${i + 1}`, [0.2 + (i % 3) * 0.12, 2.4 + (i % 2) * 0.7, 0.15],
-      [-5.45 + i * 0.55, 1.9, -5.57], i % 2 === 0 ? cyanLight : amberLight);
+    box(
+      `Back colour bar ${i + 1}`,
+      [0.2 + (i % 3) * 0.12, 2.4 + (i % 2) * 0.7, 0.15],
+      [-5.45 + i * 0.55, 1.9, -5.57],
+      i % 2 === 0 ? cyanLight : amberLight
+    );
   }
   box("Mirror frame", [4.3, 3.5, 0.25], [3.55, 2.25, -5.56], trim);
   box("Vertical mirror", [3.95, 3.15, 0.07], [3.55, 2.25, -5.38], chrome);
   for (let i = 0; i < 6; i++) {
-    box(`Mirror edge marker ${i}`, [0.15, 0.23, 0.05], [1.58, 0.9 + i * 0.53, -5.3],
-      i % 2 === 0 ? whiteLight : charcoal);
+    box(
+      `Mirror edge marker ${i}`,
+      [0.15, 0.23, 0.05],
+      [1.58, 0.9 + i * 0.53, -5.3],
+      i % 2 === 0 ? whiteLight : charcoal
+    );
   }
 
   const finishes = [chrome, brushed, gold];

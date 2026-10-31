@@ -1,10 +1,4 @@
-import {
-  BoxGeometry,
-  Mesh,
-  PointLight,
-  Scene,
-  StandardMaterial
-} from "../../../engine/src/index.ts";
+import { BoxGeometry, Mesh, PointLight, Scene, StandardMaterial } from "../../../engine/src/index.ts";
 import type { PhysicalLightingDiagnostic } from "../../../engine/src/index.ts";
 import { calendarSunDirection } from "./sun-calendar.ts";
 import { Attribute } from "../../../engine/src/geometry/Attribute.ts";

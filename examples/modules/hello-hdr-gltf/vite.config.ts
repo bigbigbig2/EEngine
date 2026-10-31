@@ -20,12 +20,7 @@ export default defineConfig({
       "Cross-Origin-Embedder-Policy": "require-corp"
     },
     fs: {
-      allow: [
-        examplesRoot,
-        resolve(examplesRoot, "../engine"),
-        // Dev-only ?cooked=/@fs/<local cook>/ comparison artifacts.
-        resolve(examplesRoot, "../.local/extreme-web-asset")
-      ]
+      allow: [examplesRoot, resolve(examplesRoot, "../engine")]
     }
   },
   build: {

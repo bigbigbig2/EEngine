@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EEngine · 100k Placements</title>
+  <style>
+    body {
+      margin: 0;
+      background: #172a23;
+      color: #ecf5d6;
+      font:
+        16px Georgia,
+        serif;
+    }
+    canvas {
+      width: 100vw;
+      height: 100vh;
+      display: block;
+    }
+    aside {
+      position: absolute;
+      top: 20px;
+      left: 20px;
+      max-width: min(420px, 85vw);
+      padding: 20px;
+      background: #15231de8;
+      border: 1px solid #8da776;
+    }
+    h1 {
+      margin-top: 0;
+      font-weight: normal;
+    }
+    button,
+    input {
+      margin: 4px 0;
+      max-width: 100%;
+    }
+    output {
+      display: block;
+      white-space: pre-wrap;
+      margin-top: 12px;
+    }
+  </style>
+  <canvas id="viewport"></canvas>
+  <aside>
+    <h1>One Model / 100,000 Placements</h1>
+    <p>选择静态树 GLB。十区共享一次内容，失败显示真实容量边界，不自动缩小实例数。</p>
+    <input id="model" type="file" accept=".glb" />
+    <div>
+      <button id="move" disabled>移动 100 棵</button>
+      <button id="region" disabled>卸载 / 重载中间区域</button>
+    </div>
+    <output id="status">等待 GLB（材质纹理需要显式授权的图像编码 kernel）。</output>
+  </aside>
+  <script type="module" src="./main.ts"></script>
+</html>
