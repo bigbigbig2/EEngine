@@ -28,6 +28,8 @@ paths:
   - docs/next-execution/eengine-sssr-execution-2026-10.md
   - docs/next-design/eengine-sssr-reconstruction-2026-10.md
   - docs/next-execution/eengine-sssr-reconstruction-execution-2026-10.md
+  - docs/next-design/eengine-scgi-reconstruction-2026-10.md
+  - docs/next-execution/eengine-scgi-reconstruction-execution-2026-10.md
   - docs/porting/shading.md
 currentDocs:
   - docs/domains/shading.md

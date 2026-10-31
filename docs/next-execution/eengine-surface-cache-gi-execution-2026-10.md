@@ -1,6 +1,6 @@
 ---
 id: eengine-surface-cache-gi-execution-2026-10
-state: current
+state: history
 verifies:
   files:
     - docs/next-design/eengine-surface-cache-gi-2026-10.md
@@ -13,9 +13,14 @@ verifies:
     - OEngine/src/framegraph
     - OEngine/src/material
     - OEngine/src/shaders
+    - examples/modules/scgi-cornell-box
+    - validation/labs/scgi-cornell
+    - examples/tests/scgi-cornell-views.test.mjs
 ---
 
 # EEngine Surface Cache GI：完整执行与验收计划
+
+> 2026-10-31后续施工转[SCGI重构执行计划](eengine-scgi-reconstruction-execution-2026-10.md)，唯一详细目标转[新设计](../next-design/eengine-scgi-reconstruction-2026-10.md)。本文保留原实施/测试/失败及未完成SCGI-10，不追认完成；仍相关的数值、生命周期、容量和集成责任已在新执行计划承接。下文“当前/唯一”不是新的施工入口。
 
 唯一详细设计为[SCGI设计](../next-design/eengine-surface-cache-gi-2026-10.md)。需求输入为[母稿](../reviews/EEngine_Surface_Cache_GI_WebGPU_Mother_Design_2026-10-17.md)；设计§17逐项映射母稿，设计§1列明勘误。本文件是细单元状态与实施结果唯一记录，workstream和粗执行不复制细状态。
 
@@ -1088,3 +1093,23 @@ VSM helper每invocation重置资格，只有实际fine/coarse查询通过且rece
 
 **完整场景构建峰值修复（2026-10-18，仍待整链验收）。** 完整 Dungeon 的首次运行曾把 Chrome GPU 进程推到约 11 GiB，不能作为可接受的 SCGI-10 行为。离线 shader 统计显示 BVH WGSL 本身约 33 KiB，主要风险是 pipeline 创建并发和按最坏容量构建。当前实现已将 query geometry pipeline 按 device/plan 复用，将共享 BVH builder 限制为最大4096 primitive的size class并把大asset拆成完整shard，将BVH/TLAS owner pipeline改为串行编译；材质 Appearance program 默认并发编译从16降为4，运行期渲染路径不变。Estimator在异步准备完成前不再打开SCGI transaction，并增加`currentPlan`只读规划产品；Dungeon cooked包通过`EENGINE_SCGI10_COOKED_ROOT`外部只读挂载，避免生成资产进入Git工作树。`typecheck`、`build:test`、Dungeon typecheck、`scgi-query`和`scgi-production`在小型真实GPU输入上通过；为避免再次触发设备内存压力，完整 Dungeon 本轮未重启，SCGI-10仍未关闭，下一步必须在独立受控进程中取得资源峰值和稳定帧证据。
 受控 Dungeon 重试使用独立进程保护器，保护线为3 GiB；浏览器在生成有效页面 report 前达到约3.28 GiB并被保护器终止，故本次结果分类为`environment/driver peak before report`，不是渲染通过或失败画质证据。无保护器的裸跑禁止继续。
+
+## 9. three.js Cornell 调试示例（2026-10-31；不启动 SCGI 算法修复）
+
+用户本轮要求先分析 three.js SSGI 示例，按同源场景建立本地 SCGI 演示/调试，后续再对照完善。只增加 `examples/modules/scgi-cornell-box/`、资产准备/校验、正常示例路由与独立 `validation/labs/scgi-cornell/smoke.mjs`；没有改 OEngine 生产 shader/owner、当前 workstream authority 或 SCGI-10 状态。
+
+**来源 / 资产。** three.js `0.187.0` npm gitHead `7e89746a687bb88271253698fa108b1dd59825d0`，MIT；下载固定 HTML / SSGINode / TRAANode / LICENSE。原例无外部模型，执行原 Cornell construction，用同版 GLTFExporter 导出本地 GLB，再走现有 offline cooker / scene package / `loadCookedScene`。GLB SHA256 `5b942148b3d10f4e6b8f8c446ac6ba8089c61f48bdb65ca233017f920e974074`，21104B；8 instances / 290 instanced triangles，对应6 unique mesh / 286 unique源三角形。最终离线包3文件21428B、无贴图，decoded GPU page/working set另计。`verify-assets.mjs`逐源顶点/法线/UV/index、矩阵、材质与 flags核对通过；JSON矩阵 -0→0按序列化等价检查，binary几何不放宽比较。源 cast/receive 经既有 node extras完整保存，flags `[4,4,4,4,4,6,6,0]`。所有大型/二进制/下载资产留本地，不新增依赖/lockfile。
+
+**可观察组合。** 默认128 updates / hemi16 / connection2 / lightPool32 / batch2048、R24/C3/K8192、voxel1、query64MiB / shard4096、几何capacity64MiB；DPR1/internal1，world-only、multi-bounce/A1/A2开启，FSR3 Native AA可选。保留原100cd顶点光与原相机。提供 Combined/Direct、world irradiance/confidence、无Gather appearance、signed residual/source/confidence、AO/depth/motion；Gather显式tile12/directions64/B65536/updatePeriod4，AO独立XeGTAO，默认均关。太阳/大气/VSM/SSSR/Bloom全部关。主线程serialized render/retry、清GI disable-submit-enable、参数替换、abort/release沿真实owner；没有独立effect submit或每帧GPU readback。无Gather的residual视图先拒绝且不改已应用状态，不创造假产物。
+
+**不等价 / 原始问题。** 本项目没有主视图点光阴影，不能匹配原1024 cube shadow；独立纯色背景与Ambient owner缺失，默认黑背景/ambient off，常量IBL近似显式标注。native diffuse-hit将Unlit base视作outgoing radiance；未额外加emissiveFactor/area light。FSR3/neutral present不称TRAA/NoToneMapping。截图可见红绿传色，也存在墙地块状不均匀及弱接触，不隐藏/修饰或认定画质合格。
+
+**验证边界。** `cook:scgi-cornell`、逐源资产校验、示例typecheck/build通过。真实Chrome/NVIDIA Turing串行运行独立smoke，1280×720完整原场景；Combined累计64提交、Direct/irradiance/confidence/Gather residual、AO/ambient开关、GI清空、hemi参数替换、resize及正常release检查通过，无page/console/GPU errors。原始数据/截图为`.local/validation/scgi-cornell/`，不作formal evidence/claim。world-only第65提交的SCGI currentOwned107004600B，排除借用资源、lighting目录、退休query/estimator与driver，不能外推总VRAM或性能。未运行高spp数值真值、长窗口/动态质量、device loss、全Renderer FPS/P50/P95；本轮不修改算法，不以示例smoke替代SCGI-10。
+
+失败分类保留：首次camera断言误用逐位整数相等，Orbit的acos/sin/cos往返产生`9.999999999999996`；改为基于32×binary64 epsilon的姿态舍入界而非画质容差。`failure-01-camera-exact-equality.json`保留。扩展smoke第一次未打开details就fill隐藏samples输入，属于宿主UI操作失败；`failure-02-collapsed-settings.json`保留，改为真实展开后操作。初版资产缺cast/receive extras在资产复核时发现，补全并recook、逐源核对后重跑production；初次未补flags的smoke/截图另存`initial-*-before-shadow-extras*`，不混称最终结果。GLB校验编写中先假设无byteStride、后误把JSON -0保留作为要求，均属校验工具预期错误，已按glTF实际layout/序列化语义修正；不改生产geometry或算法容差。
+
+文档检查`docs-verify`为0 findings/91 historical warnings，`git diff --check`通过。额外运行既有`check:examples`失败于原有`examples/shared/`退休目录与`integrated/xegtao-lab`对Dungeon的两个跨示例引用；与本次新增模块无关，不修改旧目录/示例来修测试。单独示例build保留既有vendor `node:module` browser externalization和大chunk警告，没有编译失败。
+
+**同日用户反馈的UI修正。** 删除页面“参考与差异”整块与外链；亮色白/蓝双面板，左侧266px显示本示例producer→consumer架构，按实际已应用GI/A1/A2/AO/Gather/FSR3更新ON/OFF，不冒称GPU调度采样。旧控件只修改表单、必须再点应用；Gather视图没有自动启用producer；诊断绕过颜色AA但仍显示勾选；暂停下相机/恢复/resize不主动提交。现改为选择/checkbox自动串行应用、数字350ms防抖，视图自动启用必要producer、关闭producer退出依赖视图；诊断AA显示实际关闭并恢复颜色视图偏好；暂停相机/参数/resize提交真实主帧。状态角标与每视图说明区分正常相同产品（Gather关闭时总场/world-only）、静止motion、reverse-Z与AO消费边界。没有改production shader或用额外AO遮盖GI问题。
+
+独立UI规则3/3通过；真实Chrome/Turing串行检查全部12个输出、Gather自动启用、AO/环境、point/exposure、GI/multi/A1/A2/voxel/updates/samples、暂停拖相机/恢复、清GI、AA状态恢复、桌面/手机resize、面板折叠/隐藏与release通过，page/console/GPU错误为空。实际Combined/Direct截图差异非零，原始UI检查与截图写`.local/validation/scgi-cornell-ui/`；旧smoke原件不覆盖。UI可操作不升级为算法数值、画质或性能资格；原块状场、弱接触与主视图点光阴影缺口保持。

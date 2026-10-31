@@ -11,8 +11,8 @@ roadmap:
   execution: docs/next-execution/eengine-feature-expansion-execution-2026-10.md
 # Only the selected module pair is the current authority; roadmap remains stable.
 authority:
-  design: docs/next-design/eengine-sssr-reconstruction-2026-10.md
-  execution: docs/next-execution/eengine-sssr-reconstruction-execution-2026-10.md
+  design: docs/next-design/eengine-scgi-reconstruction-2026-10.md
+  execution: docs/next-execution/eengine-scgi-reconstruction-execution-2026-10.md
 goal: >-
   Build an extreme-performance GPU-driven WebGPU-native AAA renderer for
   scalable GPUs, including measured low-memory profiles without a 4GB large-scene guarantee. Follow global V4 invariants
@@ -25,15 +25,20 @@ goal: >-
   historical measurements retain their original device and thermal-state identity.
 
 currentSlice:
-  id: sssr-reconstruction
-  title: SSSR history, denoiser execution and demand-driven reconstruction
+  id: scgi-reconstruction
+  title: SCGI spatial ownership, source behavior and compact reconstruction
   status: active
   goal: >-
-    Execute only the current owner slice in the execution authority, close its
-    producer-to-consumer path and focused verification, then stop at the next
-    owner boundary. Stage and unit status live in the execution authority; this
-    route file is not a progress report.
+    Prepare the user-requested SCGI reconstruction design and execution pair;
+    production implementation starts only with the subsequent unit authorization.
+    Preserve source algorithm semantics and correct WebGPU ownership without
+    treating the three.js scene as a GI benchmark. Unit states and results live
+    only in the execution authority.
 pausedModules:
+  - id: sssr-reconstruction
+    design: docs/next-design/eengine-sssr-reconstruction-2026-10.md
+    execution: docs/next-execution/eengine-sssr-reconstruction-execution-2026-10.md
+    reason: User prioritized SCGI reconstruction documents on 2026-10-31; preserve the existing SSSR implementation and recorded results without reopening its units or changing their status. Detailed completion and qualification remain in its execution document.
   - id: ao-lighting-consumption
     design: docs/next-design/eengine-ao-lighting-consumption-2026-10.md
     execution: docs/next-execution/eengine-ao-lighting-consumption-execution-2026-10.md
@@ -42,10 +47,6 @@ pausedModules:
     design: docs/next-design/eengine-extreme-web-asset-compression-2026-10.md
     execution: docs/next-execution/eengine-extreme-web-asset-compression-execution-2026-10.md
     reason: User explicitly started VSM reconstruction on 2026-10-23; retain asset implementation and unfinished E5 integration without changing its results.
-  - id: surface-cache-gi
-    design: docs/next-design/eengine-surface-cache-gi-2026-10.md
-    execution: docs/next-execution/eengine-surface-cache-gi-execution-2026-10.md
-    reason: User explicitly started VT transport; preserve all SCGI implementations, original failures and incomplete SCGI-10 qualification without automatically resuming them.
   - id: final-pixel-performance-v5
     design: docs/next-design/eengine-v5-final-pixel-performance-2026-10.md
     execution: docs/next-execution/eengine-v5-final-pixel-performance-execution-2026-10.md

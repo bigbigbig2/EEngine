@@ -1,0 +1,193 @@
+---
+id: eengine-scgi-reconstruction-execution-2026-10
+state: current
+verifies:
+  files:
+    - docs/next-design/eengine-scgi-reconstruction-2026-10.md
+    - docs/reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md
+    - docs/porting/next-renderer.md
+    - project/workstreams/active/eengine-next-clean-rebuild.yaml
+    - OEngine/src/render/gi
+    - OEngine/src/render/program
+    - OEngine/src/render/pipeline/RendererCore.ts
+    - OEngine/src/render/surface/SurfaceV4.ts
+    - OEngine/src/render/lighting
+    - OEngine/src/gpu/GeometryQueryWorkingSet.ts
+    - OEngine/src/gpu/GpuNativeMaterialScene.ts
+    - OEngine/src/shaders/scgi_anchor.ts
+    - OEngine/src/shaders/scgi_cache.ts
+    - OEngine/src/shaders/scgi_estimator.ts
+    - OEngine/src/shaders/scgi_filter.ts
+    - OEngine/src/shaders/scgi_native.ts
+    - OEngine/src/shaders/scgi_occlusion.ts
+    - OEngine/src/shaders/scgi_gather.ts
+    - OEngine/src/shaders/scgi_gather_source.ts
+    - OEngine/src/shaders/scgi_query_scene.ts
+    - examples/modules/scgi-cornell-box
+    - validation/labs/scgi-cornell
+---
+
+# SCGI 重构执行计划
+
+## 1. 范围、节奏与状态
+
+唯一详细设计为[SCGI重构设计](../next-design/eengine-scgi-reconstruction-2026-10.md)，依据为[当前源码对照/诊断](../reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md)。2026-10-31本次只获先生成文档的任务；**四个实施单元均未开始，停在R4之前**。用户认可重构方向不等于本次已授权写生产代码；后续按明确授权启动对应单元或连续范围。
+
+本计划替代原SCGI设计/执行作为未来施工依据；原SCGI-1～10、R1/R2/R3结果和失败保留在历史文件，不追认为修复，不重新开几十个旧单元。新的R4～R7按完整产品/ownership切换组织，不按文件、类、shader或测试拆成小步骤。
+
+| 单元 | 实际交付边界 | 体量/依赖 | 状态 |
+|---|---|---|---|
+| SCGI-R4 | 世界cache/事务/需求/代表刷新替换及全部世界consumer原子切换 | 大；先启动，跨Runtime、cache、seed、estimator/filter与Gather世界读取 | 未开始 |
+| SCGI-R5 | source-derived采样、A0/A1/A2、更新profile与能量消费闭合 | 中大；依赖R4，含同raw流独立对照和Native能量语义 | 未开始 |
+| SCGI-R6 | 紧凑receiver/field/history、源重建行为、Native全部route与资源生命周期切换 | 大；依赖R4/R5，跨产品ABI、FrameProgram、目录、seed/Gather/debug | 未开始 |
+| SCGI-R7 | Gather完整执行重构、原场景整链检查与模块收口 | 大；依赖R6，含残差能力、组合生命周期、资源峰值与质量/成本 | 未开始 |
+
+R4/R6是较大的原子架构切换，单元内部可暂时不可运行；R5集中算法数值，R7负责剩余近场与集成。四个单元不是四个patch或固定工期，也不是要求每单元先跑全Renderer后才允许写下一文件。已授权单元应连续完成闭包，单元完成后停在下一边界；若授权连续多个则按授权推进。
+
+## 2. 所有单元共同合同
+
+- 先构建新producer→产品→全部直接consumer、reset/capacity和提交/中止/重试/退休，再同单元切换production ownership并删除旧依赖。不能只换writer让旧reader做adapter，不能保legacy flag或A/B生产桥。
+- 源码事实高于文档。实际source stage/函数/保留步骤/Local差异在既有来源账本更新；Unity UCL仅行为参考，RadeonRays沿MIT/Bullet既有Adapt，Gather不冒称完整AMD port。
+- 开发按需typecheck、WGSL编译或极小targeted；单元末集中architecture review、直接相关编译和少量独立语义/生命周期检查，真实GPU串行。不按宽泛文件名扫整类测试，不为旧ABI恢复旧owner。
+- 预算在创建前算清：bytes、binding/workgroup/dispatch、完整写域、overflow、稳态/最坏/retiring；0/50/100%需求与break-even不能只写“GPU-driven会更快”。编译通过、预算有界不等于优化成功。
+- material/normal/HDR/motion、publication atomicity、abort/retry、唯一writer、device loss等语义迁给新owner；只有纯表示测试可随旧ABI退休。失败先分类定位，不放宽容差、不跳断言、不吞异常。
+- 最后基本连通时集中做新鲜build:test、公开Renderer画面/组合与峰值检查。已发现失效replacement、越界、漏工作等是实现错误，不能推为“只欠集成”。未运行验证写清责任，不冒称通过。
+
+## 3. SCGI-R4：世界缓存与生命周期完整重构
+
+### 交付目标与范围
+
+从当前严格身份锁格/代表冻结、多轮scan/defrag和整world复制，切到设计§5的空间cache：稳定slot、唯一winner刷新/替换、精确代表与空间支持资格分离、单份有序拓扑与必要数值双角色。完成后所有世界cache消费者只认新owner，不仅是CAS微优化。
+
+主要修改 `ScgiRuntime/Abi/Capacity/Cache/Layout/Invalidation/Anchors/Estimator/Filter/Renderer`、相应shader及Gather的world引用。复用GeometryProduct/query/Native物理真值，不重写AS或材质系统。
+
+### 连续工作
+
+统一cell地址、owner lifetime/transport version、空间资格与numeric版本；恢复源方向旋转/保守cascade规则，winner刷新代表，material/geometry变化可替换而非只拒绝。跨primitive相容借用与真正薄面冲突分清，invalid owner不被lookup touch续命，rank1成功continuation续命。
+
+用稳定slot和compact ID表替代物理defrag/ring搬迁；请求用有界group reservation或唯一索引，claim按真实touched域复位。slot/free/live必要prefix共享一次结果，不再四类priority与free/live多轮维护常规热路径。all-active/bounded接口所需列表在本单元闭合，不预建通用scheduler。
+
+Runtime删除整map/metadata/world bank复制，保单queue原位拓扑与A0/A2/stats必要previous/candidate；所有世界reader改用当前topology＋previous numeric版本验证。处理首次初始化、清理、origin/profile/resize、abort、in-flight与device loss；snapshot租约不能被原位metadata覆盖。
+
+恢复同提交post-estimator的rank1 demand消费，保空cell分配/有界overflow且不替换本帧已选中代表，新slot下一帧才估计；移除默认跨帧bounce bank。FrameGraph真实声明原位topology/touch/数值读写，不能靠ready token或CPU回读调度。
+
+保本单元尚未替换的screen输出ABI，但seed、estimator、filter、Gather的世界读取同时原子切到新闭包。R6才替换screen格式不是允许新旧world混接。更新对应观测：allocated/refreshed/replaced/conflict、actual live/selected、oldest age、rank1 touch、request overflow和touched clear域。
+
+### 删除与成本
+
+删除物理move/defrag shader、K×384B move scratch、ring搬迁/backreference修补、旧CAS预约、全C claim clear、重复维护scan、旧world全bank复制逻辑及无consumer的ABI/tests。当前8192容量约3MiB move与8MB/frame world copy是删除对象，不把其理论字节当实测DRAM收益。
+
+记录新增touched/ID/版本/数值carry成本；空/半/满live与dirty、Q全部同cell/不同cell都要有上界。若stable slot仍需全K扫描，明确次数/触发边界和break-even，不宣称零容量税。
+
+### 单元末必要验证与关闭条件
+
+一组最小真实GPU覆盖：material revision替换＋lookup不再保活旧owner、cell内代表刷新/越界重置、相容triangle交界与不相容薄面、rank1同提交分配/下一帧可估计和续命跨eviction age、full/capacity overflow、slot reuse/ABA、camera scroll/rebase、abort重试和连续提交次序。输入应独立构造，不只验证与生产相同helper的输出。
+
+完成受影响TS/WGSL编译与少量Runtime/publication/capacity合同，核对当前stage实际GPU输入→新cache→至少一个真实数值consumer。完整Renderer画面/峰值矩阵归R7，但本单元不能留旧reader或known replacement错误。关闭时记录新资源分配/dispatch/copy/clear和必要粗成本；不把此前CAS诊断数字当新成果。
+
+## 4. SCGI-R5：源采样、滤波与能量合同
+
+### 交付目标与范围
+
+建立可独立验证的source-derived数学profile，闭合Estimator→raw→A0/A1/A2→field availability→Native diffuse语义。不是只调三组hysteresis，也不是把无限running mean变体上线。
+
+主要修改 `ScgiEstimator/Layout/Filter/SurfaceCacheGiSettings`、sampler/address数学owner、shader及 `scgi_occlusion/native_surface`真实消费者；保现有完整query/Native/VT能力。
+
+### 连续工作
+
+逻辑patch独立Kronecker相位和维度、light-origin proposal/no-hit pool、reconnect PDF/Jacobian、hemi分类、whole cohort/fixed-N以及失败/提交serial按设计§3/6统一。source-derived all-active与显式bounded共用同一个实现，真实工作量、更新时间与admission公开，不让小U伪称source等响应。
+
+独立表达count32/startup shortMean/variance/drift/A2、seed effective16与real cohorts分离，保相对HDR安全但不改源数学含义。A1恢复源位置采样及patch/frame相位，四种spatial/post组合与reset从真实依赖决定。
+
+删除continuation completeness/count直接衰减已知transport的路径，field availability与质量统计分开；Native有效transport不重复叠完整diffuse IBL，invalid才fallback。保一次material AO/coat，XeGTAO不重复压暗已集成几何可见性的GI。raw未知、不支持continuation、合法物理零必须分别观测。
+
+### 删除与成本
+
+删除triangle共用seed、本地fixed stencil作为A1默认、无依据的旧filter分支和confidence能量乘数；保必要inside/unknown拒绝，不恢复source A0原地读写或invalid重复序列风险。pipeline/bind groups/参数对象仅按真实变化创建，不将更复杂本地代码当优化。
+
+同时保存同工作量诊断profile和新的source-derived参数记录；L/U/N/pool/tap变化的质量成本独立报告。不给“hemi16→2”直接算执行提速，不为了frame budget截掉选定profile必要ray。
+
+### 单元末必要验证与关闭条件
+
+同一固定raw流的独立CPU数学参考对照真实WGSL：constant与非恒定SH、count1/2/31/32/饱和、零variance、高HDR、seed/reset/灯光阶跃、失败保旧/合法零、A0/A2四组合。sampler检验维度/相位/范围/patch去相关和abort相位；不靠一个常量场证明所有滤波正确。
+
+最小真实query→Native hit→raw→filter消费核对Le、环境/方向光、point reconnect、previous-only多跳、missing continuation不再乘暗已知贡献；继承既有完整alpha/VT语义，不反复跑未受影响整个query矩阵。已知未覆盖的复杂动态图像归R7，源运行帧时仍未测则明确写未测。新profile切生产并删除旧算法分支后方可关闭。
+
+## 5. SCGI-R6：紧凑screen产品与全部Native消费者
+
+### 交付目标与范围
+
+以精确snapshot引用替代全像素完整identity重复，完成设计§7的receiver/field/history与新重建核；一次切换seed、Native、Gather source/residual、debug与FrameProgram所有消费者。此单元是跨ABI的大闭包，不拆成只改buffer stride的小阶段。
+
+主要修改 `ScgiAbi/Capacity/Runtime/Anchors/Filter/Publication/LightingWindow/NativeWindow`、`ScgiGather`绑定/重投影、FrameProgram/Lowering/Bindings、FinalPixelLighting目录、SurfaceV4/Native shader、settings/debug及示例的真实观测。
+
+### 连续工作
+
+先列新产品完整inventory、snapshot引用恢复完整身份的证明和lease寿命；默认half域不降档。目标64B receiver、64B field/role及new-seed compact工作，准确offset/极值在实际ABI owner核对，不能截身份凑64B。previous snapshot与新scene/设备/拓扑生命周期区分，page relocation不使身份失真。
+
+lookup恢复receiver相位、位置/方向采样、中心权重与rank0；Native一次执行盘状normal/plane重建并在真实shaded normal求值。保保守surface拒绝和所有odd/background完整写域，不多做一遍完整材质、不读自身HDR。
+
+full-directory按连续区间/segment合并copy，stripe/remap按真实halo分块；复用binding并完整验证满纹理/SSBO/多Product/VT/SSSR/太阳组合，不默认有空绑定。新schema/compound facts、清理/reset、screen role和history seed资格同时切换，debug必须读真实产物，不能以复制旧field作生产桥。
+
+### 删除与成本
+
+删除128B anchor、112B field生产ABI与其whole-H previous position/motion准备、旧2×2重建、逐row full-route拷贝/重复验证、旧directory ranges和无consumer的helper/PSO。继承而非删除它们承载的身份、motion、normal、scale、HDR与生命周期语义。
+
+记录新H字节/role、目录多帧槽、snapshot延寿/retiring峰值、Native taps/random loads、copy命令、CPU分配和dispatch。理论screen少约35MiB只是局部预算；若snapshot峰值抵消收益必须如实处理，不能挪账。
+
+### 单元末必要验证与关闭条件
+
+一组真实GPU ABI/producer→consumer：精确最大identity/reference、old/new snapshot、page relocation、material/geometry变化、motion seed与abort重试、odd extent、segment边界、normal-map评估、非恒定SH、薄面拒绝、HDR/scale。full/stripe/remap实际数值与覆盖一致，含合法容量极限，不能留“以后再接”的route。
+
+基本主链此时集中做新鲜build:test、示例实际接线和一次关闭/开启/resize/AA组合检查；完整动态和长窗口留R7。确认没有第二screen产品owner/旧ABI消费者；相关表示测试迁移，必要数值测试不能被删除。screen成本包含Native消费，不只量GI pass。
+
+## 6. SCGI-R7：Gather执行重构与整链收口
+
+### 交付目标与范围
+
+完整保留设计§8的Local signed residual能力，修时域触发/压紧与协作project，在新world/screen上闭合源共享和所有历史。随后集中完成本模块真实画质、组合生命周期、资源/成本检查，接续原SCGI-10尚未完成的责任。
+
+主要修改 `ScgiGather/Layout/Work`、source/request/project/reproject shader、Native source窗口/drain、FrameProgram宏依赖与debug；只修实际受影响的Temporal/view接线，不启动SSSR或主表面local-shadow模块。
+
+### 连续工作
+
+稳定camera/projection判transport依赖，真实jitter矩阵做重投影；period1/4、静止AA、运动、cut、lighting、geometry、freeze、abort全部处理。GPU有效probe与需transport集合压紧，source/query按真实count工作，保全部有效D方向。
+
+每probe协作归约保fixed-N/PDF/Gram/signed HDR、missing零修正与variance/history/插值；unique source请求→Native本次求值→完整visibility/PDF路径不丢。world/residual隔离、post到下一提交角色，不能引入同帧radiance环。复用稳定groups/scratch，count/overflow/source实际写域和上界可观测。
+
+在相同新world输入下比较world-only与world+Gather的独立near-field误差、时间响应、薄面/移动源/出屏行为和增量工作。没有改进或成本不合理就保失败、修订设计；不默认删功能、不换算法冒名、不宣称AMD完整port。
+
+### 删除与成本
+
+删除jitter精确比较导致的伪cameraChanged、无效probe全方向执行、每probe lane串行D归约和重复临时group/view/参数构造。不能删除必要reproject/interpolate/方向样本后算等质量收益。记录世界、screen、Native source、Gather、query/AS、Temporal/FSR各区间及整帧真实跨度。
+
+### 集中验证与关闭条件
+
+完整Cornell和既有复杂实验屋，720p/1080p、internal1、原始几何材质与明确灯/环境profile；静止cold/warm、相机近远/运动/cut、移动灯/发光体/刚体/材质版本、薄面/遮挡/离屏、all-active与显式bounded、AA/Gather/AO组合。非本轮主表面点光阴影缺口单列，不让GI背锅，也不加灯/封墙掩盖。
+
+组合生命周期集中验证disable/re-enable、resize、profile replacement、pre-submit abort/retry、提交后通知异常、异步validation、device loss/recovery、最后consumer退休，检查无残留owner和峰值资源失控。必需失败保存原样、定位修复后只重跑受影响项。
+
+性能固定记录设备/driver/browser/分辨率/所有采样参数、场景完整性与thermal/负载条件，交错短/长窗口避免单向顺序误导；GPU串行，cold加载与warm运行分开。统计每帧区间和/跨度后再求P50/P95，不能把各pass中位数相加当整帧。留慢帧；copy/clear声明量不冒充DRAM，registered bytes不冒充driver VRAM。
+
+完成来源核对、独立数学/真实production GPU消费与必要成本后更新adoption范围、`docs/domains/shading.md`、本执行结果和原失败处置；未运行Unity上游Compute不能写已超过源实现。模块完成后停在下一模块边界。
+
+## 7. 验证证据与旧失败承接
+
+旧诊断目录 `.local/research/scgi-review-2026-10-31/` 只作问题证据：CAS夹测、Gather jitter、identity replacement、orientation扰动、同场景buffers/图像和70点高采样参考。running-mean变体不是源滤波、最小cache/filter实验不是完整Renderer；旧通过不能代替新ABI证据。
+
+| 原缺口/失败 | 新责任 |
+|---|---|
+| 材质版本锁格、代表冻结、rank1没有续命、请求CAS/移动容量 | R4必须直接闭合，不延期到最终集成 |
+| source profile偏离、RNG空间相关、filter启动/variance、confidence重复衰减 | R5同raw流与真实能量消费闭合 |
+| 宽screen/目录税、重建台阶、seed/route/snapshot风险 | R6完整ABI/consumer切换；真实复杂画面由R7复查 |
+| Gather周期失效、可信残差弱、组合动态/峰值/长窗口、原SCGI-10未完 | R7保能力重构并集中验证 |
+| source Compute真实效果/帧时对照尚未运行 | R7如环境可运行则做；否则明确缺证，不阻真实本地修复，也不得宣称源性能等价/超越 |
+| 共享skin/morph、主表面local shadows、其他模块资格 | 保既有延期/模块归属，不因本轮顺手混入 |
+
+正式全Renderer最终evidence/claims仍遵循仓库VALIDATION；本模块需要的正确性、能力/容量、生命周期与必要成本不能推给它。新增功能允许有界必要ADD，但优化必须证明工作被删且画质/能力不缩水。
+
+## 8. 实施结果记录规则
+
+每个单元完成时仅在本文件增加一段实际记录：基线/改动范围、source保留与差异、producer→consumer切换及删除清单、实际编译/必要GPU检查、真实bytes/工作量/成本、失败/未运行与原因、停止点。表格状态由实际结果更新，不以预算临近或文档通过标完成，不创建重复status/progress文件。
+
+本次文档阶段不创建commit、不自动执行R4。文档验证通过后交付两份文件与四个工作单元说明，等待用户下一步实施指令。

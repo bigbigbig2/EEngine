@@ -1,6 +1,6 @@
 ---
 id: eengine-surface-cache-gi-2026-10
-state: current
+state: history
 verifies:
   files:
     - OEngine/src/render/program
@@ -31,10 +31,13 @@ verifies:
     - OEngine/src/shaders/primary_surface_motion.ts
     - OEngine/src/render/reflections
     - OEngine/src/render/temporal
+    - examples/modules/scgi-cornell-box
     - docs/reviews/EEngine_Surface_Cache_GI_WebGPU_Mother_Design_2026-10-17.md
 ---
 
 # EEngine Surface Cache GI：完整算法与生产接入设计
+
+> 2026-10-31被[SCGI重构设计](eengine-scgi-reconstruction-2026-10.md)与[新执行计划](../next-execution/eengine-scgi-reconstruction-execution-2026-10.md)替代，本文仅保留原设计与历次选择，不再约束未来施工。原实现、通过范围、失败和未完成项保留；下文“当前/唯一/必须”均按当时语境读取，不能覆盖新裁决。three.js仅场景来源，不是算法基准。
 
 本设计与[执行文档](../next-execution/eengine-surface-cache-gi-execution-2026-10.md)构成当前模块唯一施工依据。用户选定的[母稿](../reviews/EEngine_Surface_Cache_GI_WebGPU_Mother_Design_2026-10-17.md)保留为需求与研究输入；本文明确修正的内容以本文为准。总体位置见[路线](eengine-feature-expansion-roadmap-2026-10.md)。目标与实施事实分开：已完成/未完成项只读执行文档，不由设计采纳推断生产切换、来源采用或性能资格。
 
@@ -759,3 +762,14 @@ global light revision不是要求每帧全扫全清；确实持续改变的天�
 性能卡至少独立列build/refit/payload准备、maintenance/copy、traversal/coverage、material/VT、light reconnect、A0/A1/A2、field/目录copy、Native增量、source请求/补缺、gather和retiring峰值。固定1080p实验屋、相同灯/几何/样本与成熟度记录冷/暖、static/moving，再比较架构重构前后；GPU ms、CPU编码、dispatch/clear/copy和实际有效工作分别报告，不把CPU+GPU直接相加。R1/R2/R3先做各自必要编译与少量直接oracle，SCGI-10集中整链画面和成本。原316ms失败保留，不能靠降scale/方向/coverage改写为通过。
 
 **不作为此次重构前置的候选。** 自适应4/8方向、交错更新需要新的PDF/age/rejection数学；本轮保持16方向同条件对照。HZB/screen hit不能未经保守证明代替world closest，只可辅助候选/tMax或作为另行验证的近似质量档。更粗query LOD须有薄墙/MASK/source remap保真合同，不能绕过当前critical cut；BVH4/8、subgroup专用遍历与排序可在工作乘法移除后单独测收益。不用NRC/硬件RT换掉当前完整软件query，也不引入新渲染器。
+
+## 21. Cornell 对照示例边界（2026-10-31）
+
+用户授权先建立 three.js SSGI 同源场景的 SCGI 演示/调试入口，后续再授权算法完善；不恢复整个暂停模块、不改当前 SSSR authority、不把本示例代替 SCGI-10 原公开场景或降低其验收条件。
+入口为 `examples/modules/scgi-cornell-box/`，详细场景参数、管线分析和差异集中在该示例 README；实施只读执行§9，固定来源见既有 porting 账本。
+
+采用 three.js `0.187.0@7e89746a687bb88271253698fa108b1dd59825d0`（MIT）原例 Cornell construction，经同版 GLTFExporter → 既有离线 cook → GeometryProduct → 当前生产 Native/SCGI，不加载 three.js runtime、不移植 SSGINode/TRAANode 算法。保留所有源几何、单面、材质、实例变换与 cast/receive 语义；100cd 点光、40度相机、DPR1 同源配置。
+
+**明确不等价：** 主视图 point shadow、独立纯色背景与 AmbientLight 没有对应 owner；默认黑背景/无 Ambient，常量 IBL 只能显式标注为近似。FSR3 不是 TRAA，neutral present 不是 NoToneMapping；SCGI irradiance 不是 SSGI 的乘10屏幕信号。Unlit fixture 保留源材质，当前 diffuse-hit 会把其 base 作为 outgoing radiance，不暗改为 area light 或物理无发射面。示例必须显示这些缺口，不以加灯、AO、曝光或加厚墙遮盖。
+
+无新增生产 GPU owner/hot path；成本来自显式启用既有完整 SCGI。world-only 为默认，Gather/AO 可选并独立观察；报告只读 CPU bookkeeping、实际已应用参数和 owner 容量，不伪造执行计数/收敛或性能改善。后续接线/显示基线与算法误差分开定位，算法修改及正式质量/性能资格仍须后续授权。

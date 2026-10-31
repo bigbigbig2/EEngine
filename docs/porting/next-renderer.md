@@ -31,6 +31,7 @@ verifies:
     - OEngine/src/gpu/GeometryQueryCoverage.ts
     - OEngine/src/render/gi/ScgiQueryScenePublication.ts
     - OEngine/src/render/gi/ScgiGather.ts
+    - examples/modules/scgi-cornell-box
     - OEngine/src/shaders/scgi_gather.ts
     - OEngine/src/shaders/scgi_gather_source.ts
     - OEngine/src/gpu/GPUDescriptorCaches.ts
@@ -1826,7 +1827,23 @@ GRS-3集中复核补齐原始完整Page→真实Residency→production WGSL的�
 
 ## Surface Cache GI 2026-10-17
 
-本节对应[详细设计](../next-design/eengine-surface-cache-gi-2026-10.md)与[执行](../next-execution/eengine-surface-cache-gi-execution-2026-10.md)。来源状态：**Reference / Planned Adapt / Local，未production adopt**；SCGI-1事务与SCGI-3缓存本地实现/独立GPU验证见本节末及执行记录，其余部分仍待实施。设计阶段下载并核读下列固定源码的算法入口、关键分支/数据布局/宿主调度；未构建第三方工程，不宣称审计整个Unity/FidelityFX工程。论文支持数学判断，完整生产接线仍由后续执行单元完成。
+**2026-10-31 Cornell场景复用 / 非算法adoption。** three.js `0.187.0`，npm gitHead [`7e89746a687bb88271253698fa108b1dd59825d0`](https://github.com/mrdoob/three.js/tree/7e89746a687bb88271253698fa108b1dd59825d0)，MIT，notice随示例`THREE-LICENSE.txt`保留。`examples/webgpu_postprocessing_ssgi.html`的Cornell construction → `examples/modules/scgi-cornell-box/prepare.mjs::buildReferenceScene`执行固定源码 → 同版`examples/jsm/exporters/GLTFExporter.js::parseAsync`直接复用 → 本地GLB → 既有offline cooker / GeometryProduct → `loadCookedScene` / 当前Native和SCGI；保留几何、normal/UV/index、材质/Unlit、实例变换与cast/receive，shadow flags通过既有node extras适配，灯/相机由示例按源值配置。`SSGINode.js::setup/horizonSampling`、`TRAANode.js::setup/updateBefore`仅研究屏幕visibility-bitmask、合成与颜色history，不复制/移植为SCGI。无three runtime生产依赖。逐源数组/材质/flags校验与真实production页面smoke通过，仅支持场景复用；point shadow、独立background/Ambient、NoToneMapping/TRAA未覆盖，常量IBL只作为显式近似，不称完整效果采用。固定文件SHA、GLB身份与未覆盖项记`assets/scene-info.json`，详细结果见[SCGI执行§9](../next-execution/eengine-surface-cache-gi-execution-2026-10.md#9-threejs-cornell-调试示例2026-10-31不启动-scgi-算法修复)。
+
+本节沿用2026-10-17来源记录；原[设计](../next-design/eengine-surface-cache-gi-2026-10.md)与[执行](../next-execution/eengine-surface-cache-gi-execution-2026-10.md)已为历史，后续唯一目标/步骤转[重构设计](../next-design/eengine-scgi-reconstruction-2026-10.md)与[执行](../next-execution/eengine-scgi-reconstruction-execution-2026-10.md)。下文早期阶段的“待实施/未production adopt”按当时范围读取，后续具体采用以对应实际记录为准，不合并成整个Unity/Brixelizer已采用声明。已核固定源码算法入口、关键分支、数据布局和宿主调度，未构建第三方工程，不声称审计其全部框架；来源、旧结果或论文不能证明新重构已完成。
+
+### 2026-10-31 重构目标映射（Planned / Reference，未实施）
+
+Unity前缀：core=`Packages/com.unity.render-pipelines.core/Runtime/Lighting/SurfaceCache/`，URP=`Packages/com.unity.render-pipelines.universal/Runtime/RendererFeatures/SurfaceCacheGIRendererFeature/`；revision仍为`a7e4c051d256a781ab362c64316b125a1e104694`、UCL行为参考。下表只导航新设计§3～§8和执行R4～R7，不把目标升为adoption，也不建立第二份执行状态。
+
+| 源函数/机制 | 目标owner → 产品 → consumer | 保留、适配与未覆盖 |
+|---|---|---|
+| core `PatchUtil::GetDirectionIndex/ResolveVolumePosition`、URP `PatchAllocation::Allocate` | cache/address、receiver与winner → current空间代表/版本 → seed/estimator/filter | 保旋转oct、cascade和代表刷新；唯一winner、exact owner/空间资格与替换为Local；不复制源多writer geometry写 |
+| core `RingBuffer/Scrolling/Eviction/Defrag`、`PathTracing`的rank1访问及allocation request | Runtime/Cache → stable slot/live/free/touched与同提交rank1分配 → 全部世界reader | 保有限分配/淘汰/scroll/rank、unknown/overflow；删除物理defrag、改稳定slot/单拓扑/必要数值双角色属于明确Local重设计，不称移植source allocator |
+| `Sampling/QuasiRandom::QrngKronecker2D`、core `Estimation/TemporalFiltering/SpatialFiltering` | sampler/estimator/filter → raw/A0/A1/A2/effective32/real cohorts → lookup/previous-only continuation | 独立表达低差异机制、count32/seed16/variance/drift/三角色；保完整light-origin/reconnect/PDF。fixed-N/unknown整cohort、HDR安全、只读previous数值是Local差异；不能把hash替代序列或无限running mean冒称source |
+| URP `ScreenResolveLookup/Upsampling`、core `IrradianceCompression`、URP `GlobalIllumination::SampleScreenSpaceGI` | compact field/snapshot lease → directional SH/guide/reference → Native shaded-normal reconstruction/seed/Gather/debug | 保位置方向采样/权重/SH；default half不暗降quarter，精确引用/目录合并/Native求值/availability非能量confidence是Local；全部route与身份寿命需新GPU证据 |
+| FidelityFX SDK1.1.4 `c6efa6bf...`、MIT，`ffx_brixelizergi_main.h::ProjectScreenProbes`及reproject/fill/interpolate分解 | Gather → compact work/协作signed residual → 下一提交Native | 仅协作执行/stage参考；保本地fixed-N/PDF/Gram/signed/history/visibility完整闭包，paired residual不是AMD完整算法；不自动增加checkerboard或删有效方向 |
+
+RadeonRays `c8890b96b1f976bedd2cd280cc170dff5d655e0a`/MIT-Bullet选定query Adapt沿既有记录保留，Native graph/VT与GpuScene直接复用本仓库owner，不新移植Unity MaterialPool/WorldAdapter。source Compute真实运行和新profile整链画质/成本未完成，按新执行文记录，不以本表替代验证。
 
 **SCGI-6来源核对补充。** 重新核读下表固定Unity revision的`Estimation.hlsl::Estimate`、`PunctualLightSampling.hlsl::SamplePunctualLights`、`PathTracing.hlsl::SamplePunctualLightBounceRadiance`及其环境/方向光/cache continuation。它们保持UCL Reference身份；本地`ScgiEstimator.ts`、`ScgiEstimatorLayout.ts`与`shaders/scgi_estimator.ts`依据传输积分独立编写，不复制或逐行翻译Unity。保留完整light-origin池、no-hit、reconnect、Jacobian、Le/方向光/previous cache机制；明确改用预定分母、失败推进序列、整cohort invalid、EEngine既有range/spot衰减、normal-map shading/geometric比、publication事务。标准SH用上表论文；面积积分和两阶段抽样方差在本地oracle独立推导。query继续沿用已记录RadeonRays Adapt与Native/VT本地owner，不引入新的库依赖。真实GPU估计器/独立面积参考/多跳输入验证已完成，结果只读执行§7.12；Renderer尚未切换，不提升为完整production adoption。
 
@@ -1856,13 +1873,13 @@ GRS-3集中复核补齐原始完整Page→真实Residency→production WGSL的�
 | U-core PatchAllocation.compute、PatchAllocationRequest.hlsl | bounce请求→rank1，cell dedup/容量 | SCGI-3/6下一代请求消费，严格容量/公平/abort |
 | Estimation.hlsl::Estimate / SampleEnvironmentAndDirectionalBounceAndMultiBounceRadiance | hemisphere/PDF→SH；源invalid分支跳过count与rng.NextSample，最后除validSampleCount | SCGI-6保留光源/SH机制，明确修正归一化：固定cohort N，合法物理零保留，unknown/fault不发布整cohort；每尝试推进序号、pre-submit abort例外；不冒称逐分支同源 |
 | PathTracing.hlsl::OutgoingDirectionalBounceAndMultiBounceRadiance / IsValidSample | hit geometry/material、sun visibility、emission、cache→Lo；inside/backface invalid | SCGI-5/6 Native material projection、真实双面语义；Le不再乘albedo；unknown不当sky |
-| PunctualLightSampling.hlsl::SamplePunctualLights；PathTracing.hlsl::SamplePunctualLightBounceRadiance | light-origin ray→hit sample(PDF/albedo/normal/IDs)→patch reconnection/Jacobian/visibility | SCGI-6完整移植算法行为；LightDatabase为唯一真值；stable instance/primitive/generation+t一致性验证，不用屏幕tile列表 |
+| PunctualLightSampling.hlsl::SamplePunctualLights；PathTracing.hlsl::SamplePunctualLightBounceRadiance | light-origin ray→hit sample(PDF/albedo/normal/IDs)→patch reconnection/Jacobian/visibility | SCGI-6独立实现该传输分解，不是逐行为等价port；LightDatabase为唯一真值；stable instance/primitive/generation+t验证；pool规模、sampler、fixed-N/整cohort失败与Native材质范围不同，见2026-10-31复核 |
 | SurfaceCache.cs::RecordFiltering、TemporalFiltering.hlsl::FilterTemporallyVarianceGuided、Estimation统计、TemporalFiltering.compute | A0估计累计→可选A1空间→独立A2时域后滤波；short mean/variance/count驱动adaptive hysteresis | SCGI-7完整三角色，A0/A2持久、A1 scratch；开关四组合/seed/defrag/reset；仅A0真实cohort增长count；本地dirty/事务 |
 | SpatialFiltering.compute | tangent-plane jitter、voxel尺度、cache lookup→空间滤波L1 | SCGI-7读写分离、plane/normal/cascade rejection，不当全3D平均 |
 | IrradianceCompression.hlsl::Compress / Decompress | 正交SH、L0→逐颜色L1相对归一化 | SCGI-7数学实现；母稿oct压缩描述不成立；零L0/invalid/HDR独立处理 |
 | Common.hlsl::SphericalHarmonics::CosineConvolve / Eval | Y00、Y1与A0=π/A1=2π/3，源y/z/x次序 | 本地显式重排0/x/y/z，保持标准卷积；半球常量ng方向πL，撤销设计中间过程的5πL/4误算及自定义核。signed residual不使用L1/L0压缩 |
-| U-URP ScreenResolveLookup.compute::Lookup | 当前depth/flat normal、cache、rank0邻域→half-res L1+depth | SCGI-7当前anchor guide、full写域与confidence；screen touched stats仅candidate |
-| U-URP ScreenResolveUpsampling.compute::Upsample | 邻居L1、plane/normal权重、shaded normal→full irradiance | SCGI-8默认融合Native；能力route等价重建；修正low-res bounds检查，逐tap解压后混合 |
+| U-URP ScreenResolveLookup.compute::Lookup | 当前depth/flat normal、cache、rank0邻域→quarter-width/height L1+depth | SCGI-7为half-width/height anchor guide、full写域与confidence；本地fixed disk/无方向扰动/邻bin搜索不是同source filter，screen touched stats仅candidate |
+| U-URP ScreenResolveUpsampling.compute::Upsample | 盘状多tap、plane/normal权重、shaded normal→full irradiance | SCGI-8融合Native且各capacity route保持本地等价；本地2×2 bilinear/严格guide资格不等价source kernel；逐tap解压后混合，差异见2026-10-31复核 |
 
 本地差异包括：两bank事务、query Product/residency leases、native材质分桶与同提交完整alpha tail、固定cohort、coverage/unknown、AO去重、lighting reactivity、共享变形、origin重基、packed lighting-directory容量route与近场residual。这些不是Unity/PBRT既有WebGPU能力的adoption声明。Unity公开性能/稳定性描述不作为EEngine帧时或质量依据。
 
@@ -1924,6 +1941,8 @@ SCGI-8（2026-10-17）：`ScgiRenderer`、`ScgiLightingWindow`、`ScgiNativeWind
 R2实施前核读[pbrt-v4](https://github.com/mmp/pbrt-v4/tree/b4ce9687e6c695f5582997c61b0c66cf064bdb4a)，固定revision `b4ce9687e6c695f5582997c61b0c66cf064bdb4a`、Apache-2.0；具体`src/pbrt/wavefront/workitems.h::RaySamples/PixelSampleState/ShadowRayWorkItem`和`integrator.cpp::WavefrontPathIntegrator::Render`的finite queue reset→closest→material→shadow/样本state。作为 **Reference**：本地`ScgiEstimator`/layout与`scgi_estimator`按固定样本身份、独占path radiance、compact shadow、确定性reduce重组既有积分，不复制CUDA/OptiX、SOA模板、场景/film或C++队列，也不声称完整pbrt移植。稳定light page/slot CDF、WebGPU跨dispatch同步/indirect、固定pool与cohort、同publication事务均为 **Local integration**。真实GPU窗口独立性、独立积分与公开1080p消费见执行§8.5；这些结果不提升pbrt adoption。Unity仍是UCL Reference，未复制/逐行翻译。R1既有Adapt与TinyBVH Reference范围不变。
 
 R3实施复核固定FidelityFX 1.1.4同revision的`FfxBrixelizerGISpawnScreenProbes`、`FfxBrixelizerGIFillScreenProbes`及project/interpolate阶段，维持 **Reference**。`ScgiGatherWork`/`ScgiNativeWindow`/`scgi_gather_source`/`scgi_native`和Native/FrameProgram接线属于 **Local/Original integration**：GPU exact source请求、Native本次求值共享、窗口drain、VSM invocation资格与补ray不是AMD源码的逐行移植。本地固定N/PDF/Gram/signed residual及世界隔离不变。真实GPU exact 2×2/material/VT/满绑定/缺页和公开1080p消费见执行§8.6，不提升整个Brixelizer或第三方SDK adoption。
+
+**2026-10-31 源码架构复核，非adoption晋级。** 用户明确three.js仅为场景来源，不是GI算法/性能基准。重新核读同Unity revision的core/URP完整SCGI阶段，并扩至`Runtime/Sampling/QuasiRandom.hlsl::QrngKronecker2D`、`Runtime/UnifiedRayTracing/TraceRayAndQueryHit.hlsl::TraceRayClosestHit`、Compute `RayQuerySoftware.hlsl::RayTraversalStack/Proceed`及URP `ShaderLibrary/GlobalIllumination.hlsl::SampleScreenSpaceGI`。保持UCL Reference；不复制/逐行翻译为生产代码。新增事实：`PatchUtil.updateMax=32`，饱和后adaptive，fallback short=0.91/long=0.995；GetDirectionIndex在oct前固定旋转；screen allocation刷新已有patch geometry且seed count=16；screen lookup逐pixel固定QRNG并扰动位置/方向，A1/estimation才随frame推进；continuation读写同一A0 UAV；UnifiedRT存在Compute后端且SCGI helper强制opaque。上述不能被现有“完整三角色/半分辨率/融合Native”映射解释成行为相同。本地fixed representative、strict identity allocator却宽screen support、hash sampler、filter/reset、previous-only/budgeted传播、112B half-field/窗口搬运及paired residual均是需重新裁决的Local行为。最小GPU cache→filter实验确认revision替换被拒且lookup持续touch、代表不刷新；不是完整Renderer动态材质验证。完整对照/原始证据边界见[诊断§9～§12](../reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md#9-逐阶段源码架构对照用户澄清后追加)。不据来源成熟或局部编译/数值结果宣称已达到源画质、速度或完整port。
 
 ## VT 无损传输压缩研究（2026-10-20）
 

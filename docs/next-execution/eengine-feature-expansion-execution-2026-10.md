@@ -35,11 +35,11 @@ verifies:
 |---|---|---|
 | F0 粗计划与文档推进机制 | 已完成本轮融合；检查与既有 finding 见 §5 | 核对真实源码并评审讨论方案，维护粗→细设计/执行一对→实施→收口的唯一导航；不改生产源码 |
 | F1 AO 功能完善 | 已实施并完成模块集中验证：[设计](../next-design/eengine-ao-functionality-2026-10.md) / [执行及限制](eengine-ao-functionality-execution-2026-10.md#5-ao-1-实施与核对2026-10-14) | 已有scalar XeGTAO的settings/quality/debug/场景尺度与恢复；保留完整算法，不捆绑temporal/bent normal；停在SSR细设计边界 |
-| F2 SSR | 首次移植已实施：[历史执行及限制](eengine-sssr-execution-2026-10.md#5-ssr-2-生产接入与逐项复核2026-10-15)；2026-10-30启动[重构设计](../next-design/eengine-sssr-reconstruction-2026-10.md) / [执行](eengine-sssr-reconstruction-execution-2026-10.md) | 当前模块由workstream导航；新设计尚未编码，原验证不证明新画质/性能目标完成。详细单元状态只读新执行文 |
+| F2 SSR | 首次移植及2026-10-30重构结果保留：[重构设计](../next-design/eengine-sssr-reconstruction-2026-10.md) / [执行](eengine-sssr-reconstruction-execution-2026-10.md) | 当前模块由workstream导航；2026-10-31转SCGI文档不重开SSR单元，详细状态与资格限制只读SSR执行文 |
 | 启动可用性专项 | 已实施并复核：[设计](../next-design/eengine-initialization-scheduling-2026-10.md) / [执行结果与限制](eengine-initialization-scheduling-execution-2026-10.md) | 几何帧事务/VSM更新、有界Worker批准备、并行首屏/纹理分块/真实view-settled已接入；启动精化低帧率与4GB/整帧性能资格仍有限，详见唯一执行记录。不恢复F11、不降最终质量；2026-10-16用户随后选择先设计F4 |
 | F4 Streaming VT | 已实施并完成追加复审：[设计](../next-design/eengine-streaming-vt-2026-10.md) / [执行与限制](eengine-streaming-vt-execution-2026-10.md) | shading tile、完整过滤、反馈/背压与VSM完整页调度已接生产；几何固定槽和首帧剩余等待进入下列独立专项；不追认4GB或整Renderer性能资格 |
 | 几何驻留与首帧专项 | 模块闭合及限制：[设计](../next-design/eengine-geometry-residency-startup-2026-10.md) / [执行§8](eengine-geometry-residency-startup-execution-2026-10.md#8-grs-3-集中复核与返工2026-10-16) | 2026-10-16完成紧凑物理区间、metadata/容量增长、准确async PSO准备与完整场景集中验证；修复Native反射输出重复准备，保留完整质量。长任务、GPU波动及4GB/正式整Renderer资格限制见唯一执行记录；当时停在F3边界；2026-10-17用户选择SCGI |
-| SCGI Surface Cache GI | 已有实现及未完成事项保留：[设计](../next-design/eengine-surface-cache-gi-2026-10.md) / [执行](eengine-surface-cache-gi-execution-2026-10.md) | 当前暂停，具体状态只读模块执行文；合并原F5/F7漫反射方向，无4GB大场景保证，不随SSSR重构自动恢复 |
+| SCGI Surface Cache GI | 2026-10-31启动[重构设计](../next-design/eengine-scgi-reconstruction-2026-10.md) / [执行](eengine-scgi-reconstruction-execution-2026-10.md)；原实施与SCGI-10失败保留为历史 | 当前由workstream导航，本次先文档不编码；具体单元状态只读新执行文，不承诺4GB复杂大场景 |
 | F3 Local Specular Cache | 后置待细设计；尚无细文档 | 屏幕外镜面radiance、预滤波/选择/更新与SSSR/global IBL合成，具体表示不预先锁死传统probe |
 | F6 Local Shadows | 待细设计；尚无细文档 | 点/聚光的实际 caster、容量/过滤/更新、Native 消费与 lifecycle；先补直接光遮挡，不把 LocalLightWork 或方向光 VSM 当作已实现 |
 | F8 Transparency / Refraction | 待细设计；尚无细文档 | 先明确完整 BLEND，再按场景扩展透射/折射/水面；独立工作与正确合成，不恢复 retired owner |

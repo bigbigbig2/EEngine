@@ -105,7 +105,7 @@ verifies:
 
 默认顺序为 **已落地AO/SSSR/Streaming VT与几何驻留基础 → Surface Cache GI → Local Specular Cache → Local Shadows → Transparency/Refraction → Media → 重建/显示/后处理 → 集中组合与性能优化**。旧F3/F4等编号仅用于追溯，不决定当前顺序。
 
-当前选中模块只由workstream.authority/currentSlice导航；用户2026-10-30优先启动[SSSR重构设计](eengine-sssr-reconstruction-2026-10.md)与[执行计划](../next-execution/eengine-sssr-reconstruction-execution-2026-10.md)，本轮不自动编码。Geometry Residency原结果和限制保留；SCGI、AO等已实现结果及未完成事项仍读各自执行记录，不据粗路线自动恢复。SCGI提供自己的hit处world shadow query，不要求先建主表面local shadow maps；两者是不同consumer。4GB为可选低内存profile与实测对象，不承诺任意大场景。
+当前选中模块只由workstream.authority/currentSlice导航；用户2026-10-31启动[SCGI重构设计](eengine-scgi-reconstruction-2026-10.md)与[执行计划](../next-execution/eengine-scgi-reconstruction-execution-2026-10.md)，本次先生成文档、不自动编码。SSSR、Geometry Residency、AO等已实现结果及未完成事项保留，不据粗路线自动恢复。SCGI提供自己的hit处world shadow query，不要求先建主表面local shadow maps；两者是不同consumer。4GB为可选低内存profile与实测对象，不承诺任意大场景。
 
 ### 4.1 AO：完善已有 scalar 功能
 
@@ -131,7 +131,7 @@ v1 范围为可与 coverage 安全分离的 baseColor RGB、normal、ORM、emiss
 
 ### 4.5 Surface Cache GI：唯一动态间接漫反射主线
 
-完整能力由[详细设计](eengine-surface-cache-gi-2026-10.md)及[执行](../next-execution/eengine-surface-cache-gi-execution-2026-10.md)定义：camera-follow sparse patches、16方向分桶、完整allocator/scroll/evict/defrag、世界compute query、原生material/alpha/VT、全光源与multi-bounce、估计累计/空间/时域后滤波三角色、L1压缩、half-res field和Native融合。查询派生自当前GeometryProduct/GpuRenderWorld；共享变形、提交事务与满绑定容量route随本模块闭合，不能另建Renderer或复制完整高精geometry。
+完整能力与本轮替换目标由[重构设计](eengine-scgi-reconstruction-2026-10.md)及[执行](../next-execution/eengine-scgi-reconstruction-execution-2026-10.md)定义：空间patch生命周期、16方向分桶、世界compute query、Native material/alpha/VT、全光源/multi-bounce、A0/A1/A2、紧凑directional field及Native消费。物理allocator/defrag/记录布局不由粗路线锁死；旧设计/实施仅作历史，具体切换与删除只见本轮细文档。查询派生自GeometryProduct/GpuRenderWorld，skin/morph仍归后续共享动画，不另建Renderer或复制完整高精geometry。
 
 Screen Radiance Gather属于本模块完整近场增强，采用同源world预测残差和独立history；残差不进入world cache/seed，无同帧radiance环。独立Screen-Space Diffuse模块从待办删除；不叠全量SSGI。4GB按实际working-set/admission处理，双状态、完整身份、目录帧槽、AS、gather与retiring均计入，不承诺80–160MiB就是完整GI成本；详细数值只在模块设计维护。
 
