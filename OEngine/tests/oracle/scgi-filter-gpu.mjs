@@ -668,6 +668,19 @@ export async function runScgiFilterGpuOracle(device) {
       3,
       "lookup rejects wrong-instance center and finds compatible neighboring-cell support"
     );
+    for (const lane of [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11]) {
+      scene++;
+      const mismatch = await run({
+        positions: [[0.2, 0.2, 0.1]],
+        lookupTaps: 8,
+        before: tx => tx.command.uploadRegions([{
+          destination: lane === 6 ? tx.publication.anchors[0].buffer : tx.publication.receiverSnapshot.buffer,
+          destinationOffset: lane === 6 ? 52 : lane * 4,
+          bytes: new Uint8Array(new Uint32Array([0xffffffff]).buffer)
+        }])
+      });
+      assert.equal(mismatch.field[11], 0, `preloaded support preserves exact dependency lane ${lane}`);
+    }
     scene++;
     const orientationBoundary = await run({
       positions: [[0.2, 0.2, 0.1]],

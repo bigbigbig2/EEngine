@@ -96,6 +96,7 @@ const IDS: u32 = ${plan.work.ids}u;
 const PREPARATION: u32 = ${plan.work.preparation}u;
 const MAPPING: u32 = ${plan.work.mapping}u;
 const SHADOW: u32 = ${plan.work.shadow}u;
+const ACTIVE_PROBES: u32 = ${plan.work.activeProbes}u;
 const SOURCE_CAPACITY: u32 = ${plan.work.capacity}u;
 const RESULT: u32 = ${plan.batch * 12}u;
 const LIGHTS: u32 = ${lightsWord}u;
@@ -340,6 +341,48 @@ fn spawn(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
 }
+// Portable 64-lane prefix; one reservation per nonempty workgroup. Logical
+// probe IDs, not compact ordering, seed the estimator and index history/mapping.
+var<workgroup> active_prefix: array<u32, 64>;
+var<workgroup> active_base: u32;
+@compute @workgroup_size(64)
+fn compact_probes(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+  var valid = 0u;
+  if (id.x < ${plan.probes}u) { valid = u32(probes[id.x * 40u + 39u] != 0u); }
+  active_prefix[lane] = valid;
+  workgroupBarrier();
+  for (var offset = 1u; offset < 64u; offset *= 2u) {
+    var add = 0u;
+    if (lane >= offset) { add = active_prefix[lane - offset]; }
+    workgroupBarrier();
+    active_prefix[lane] += add;
+    workgroupBarrier();
+  }
+  if (lane == 0u) {
+    active_base = 0u;
+    if (active_prefix[63] != 0u) { active_base = atomicAdd(&work[16u], active_prefix[63]); }
+  }
+  workgroupBarrier();
+  if (valid != 0u) {
+    let index = active_base + active_prefix[lane] - 1u;
+    if (index >= ${plan.probes}u) { atomicStore(&work[28u], 1u); atomicStore(&work[2u], 1u); }
+    else { atomicStore(&work[ACTIVE_PROBES + index], id.x); }
+  }
+}
+@compute @workgroup_size(1)
+fn probe_count() {
+  let total = min(atomicLoad(&work[16u]), ${plan.probes}u);
+  let count = min(${plan.probeBatch}u, total - min(total, settings.segment.z));
+  let rays = count * DIRECTIONS;
+  atomicStore(&work[17u], rays);
+  atomicStore(&work[18u], count);
+  atomicStore(&work[20u], (rays + 63u) / 64u);
+  atomicStore(&work[21u], 1u);
+  atomicStore(&work[22u], 1u);
+  atomicStore(&work[24u], count);
+  atomicStore(&work[25u], 1u);
+  atomicStore(&work[26u], 1u);
+}
 fn source_light(lane: u32) -> u32 {
   let count = min(estimate[0u], settings.profile.x);
   let sum = bitcast<f32>(estimate[1u]);
@@ -482,8 +525,8 @@ fn source_finish(@builtin(global_invocation_id) id: vec3u) {
 }
 @compute @workgroup_size(64)
 fn probe_rays(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= settings.segment.w) { return; }
-  let probe = settings.segment.z + id.x / DIRECTIONS;
+  if (id.x >= atomicLoad(&work[17u])) { return; }
+  let probe = atomicLoad(&work[ACTIVE_PROBES + settings.segment.z + id.x / DIRECTIONS]);
   let sample = id.x % DIRECTIONS;
   let at = probe * 40u;
   let direction = sample_direction(probe, sample);
@@ -493,10 +536,10 @@ fn probe_rays(@builtin(global_invocation_id) id: vec3u) {
 }
 @compute @workgroup_size(64)
 fn request(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= settings.segment.w) { return; }
+  if (id.x >= atomicLoad(&work[17u])) { return; }
   let result = RESULT + id.x * 8u;
   if (batch[result + 3u] != 0u) { return; }
-  let probe = settings.segment.z + id.x / DIRECTIONS;
+  let probe = atomicLoad(&work[ACTIVE_PROBES + settings.segment.z + id.x / DIRECTIONS]);
   let p = probe * 40u;
   if (probes[p + 39u] == 0u) { return; }
   let position = hits[id.x * 6u + 3u].xyz;
@@ -524,7 +567,7 @@ fn request(@builtin(global_invocation_id) id: vec3u) {
       dot(anchor.normal, flat.xyz) < settings.parameters.y ||
       abs(dot(anchor.positionValid.xyz - position, flat.xyz)) > error ||
       abs(dot(anchor.positionValid.xyz - position, anchor.normal)) > error) { return; }
-  let mapping = MAPPING + (probe * DIRECTIONS + id.x % DIRECTIONS) * 4u;
+  let mapping = MAPPING + (probe * DIRECTIONS + id.x % DIRECTIONS) * 2u;
   atomicAdd(&work[11u], 1u);
   atomicStore(&work[mapping], index + 1u);
   atomicStore(&work[mapping + 1u], batch[result]);
@@ -540,10 +583,10 @@ fn request(@builtin(global_invocation_id) id: vec3u) {
 }
 @compute @workgroup_size(64)
 fn fill(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= settings.segment.w || atomicLoad(&work[2u]) != 0u) { return; }
-  let probe = settings.segment.z + id.x / DIRECTIONS;
+  if (id.x >= atomicLoad(&work[17u]) || atomicLoad(&work[2u]) != 0u) { return; }
+  let probe = atomicLoad(&work[ACTIVE_PROBES + settings.segment.z + id.x / DIRECTIONS]);
   let p = probe * 40u;
-  let mapping = MAPPING + (probe * DIRECTIONS + id.x % DIRECTIONS) * 4u;
+  let mapping = MAPPING + (probe * DIRECTIONS + id.x % DIRECTIONS) * 2u;
   let source_id = atomicLoad(&work[mapping]);
   if (source_id == 0u) { return; }
   let index = source_id - 1u;
@@ -560,58 +603,106 @@ fn fill(@builtin(global_invocation_id) id: vec3u) {
   directions[id.x * 2u] = vec4f(delta, 1.0);
   directions[id.x * 2u + 1u] = vec4f(direction, direction_pdf(probe, direction));
 }
-@compute @workgroup_size(64)
-fn project(@builtin(global_invocation_id) id: vec3u) {
-  let count = settings.segment.w / DIRECTIONS;
-  if (id.x >= count) { return; }
-  let probe = settings.segment.z + id.x;
+// One power-of-two workgroup owns a complete probe, with at most 64 lanes.
+// Workgroup-local tree reduction keeps
+// fixed N and all D directions, without wave-size or optional subgroup assumptions.
+const PROJECT_LANES: u32 = ${plan.projectLanes}u;
+var<workgroup> project_sh: array<vec4f, ${plan.projectLanes * 4}>;
+var<workgroup> project_stats: array<vec4f, ${plan.projectLanes}>;
+@compute @workgroup_size(${plan.projectLanes})
+fn project(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane_id: u32) {
+  // Exact GPU-produced workgroup count; no divergent pre-barrier return.
+  let probe = atomicLoad(&work[ACTIVE_PROBES + settings.segment.z + group.x]);
   let at = probe * 40u;
-  if (probes[at + 39u] == 0u) { return; }
-  var coefficients: array<vec3f, 4>;
+  var magnitude = 0.0;
+  for (var sample = lane_id; sample < DIRECTIONS; sample += PROJECT_LANES) {
+    let delta = directions[(group.x * DIRECTIONS + sample) * 2u].xyz;
+    magnitude = max(magnitude, max(abs(delta.x), max(abs(delta.y), abs(delta.z))));
+  }
+  project_stats[lane_id] = vec4f(magnitude, 0.0, 0.0, 0.0);
+  workgroupBarrier();
+  for (var stride = PROJECT_LANES / 2u; stride != 0u; stride /= 2u) {
+    if (lane_id < stride) { project_stats[lane_id].x = max(project_stats[lane_id].x, project_stats[lane_id + stride].x); }
+    workgroupBarrier();
+  }
+  let old = probes[at + 37u];
+  var scale = max(project_stats[0].x, 1e-30);
+  if (old != 0xffffffffu && settings.control.y != 0u) {
+    scale = max(scale, bitcast<f32>(previous_probes[old * 40u + 35u]));
+    for (var term = 0u; term < 4u; term++) {
+      let prior = abs(oldv(old * 40u + term * 3u));
+      scale = max(scale, max(prior.x, max(prior.y, prior.z)));
+    }
+  }
+  // Read the common magnitude before any invocation overwrites shared stats.
+  workgroupBarrier();
+  var partial: array<vec3f, 4>;
   var second = 0.0;
   var accepted = 0.0;
-  for (var sample = 0u; sample < DIRECTIONS; sample++) {
-    let lane = (id.x * DIRECTIONS + sample) * 2u;
+  for (var sample = lane_id; sample < DIRECTIONS; sample += PROJECT_LANES) {
+    let lane = (group.x * DIRECTIONS + sample) * 2u;
     let delta = directions[lane];
     let d = directions[lane + 1u].xyz;
     let pdf = directions[lane + 1u].w;
     let sh = vec4f(GATHER_Y0, GATHER_Y1 * d);
-    // Fixed N, including all missing/unknown/unsupported directions as zero
-    // correction. Coverage never renormalizes the estimator.
     for (var term = 0u; term < 4u; term++) {
-      if (pdf > 0.0) { coefficients[term] += delta.xyz * sh[term] / (pdf * f32(DIRECTIONS)); }
+      if (pdf > 0.0) { partial[term] += (delta.xyz / scale) * (sh[term] / (pdf * f32(DIRECTIONS))); }
     }
-    second += dot(delta.xyz, delta.xyz) / f32(DIRECTIONS);
+    second += dot(delta.xyz / scale, delta.xyz / scale) / f32(DIRECTIONS);
     accepted += delta.w;
   }
+  for (var term = 0u; term < 4u; term++) { project_sh[term * PROJECT_LANES + lane_id] = vec4f(partial[term], 0.0); }
+  project_stats[lane_id] = vec4f(second, accepted, 0.0, 0.0);
+  workgroupBarrier();
+  for (var stride = PROJECT_LANES / 2u; stride != 0u; stride /= 2u) {
+    if (lane_id < stride) {
+      for (var term = 0u; term < 4u; term++) {
+        project_sh[term * PROJECT_LANES + lane_id] += project_sh[term * PROJECT_LANES + lane_id + stride];
+      }
+      project_stats[lane_id] += project_stats[lane_id + stride];
+    }
+    workgroupBarrier();
+  }
+  if (lane_id != 0u) { return; }
+  var coefficients: array<vec3f, 4>;
+  for (var term = 0u; term < 4u; term++) { coefficients[term] = project_sh[term * PROJECT_LANES].xyz; }
+  second = project_stats[0].x;
+  accepted = project_stats[0].y;
   for (var term = 0u; term < 4u; term++) {
     coefficients[term] *= select(2.0 * GATHER_PI / 3.0, GATHER_PI, term == 0u);
   }
-  let old = probes[at + 37u];
   var count_history = 1.0;
   var variance = second;
   if (old != 0xffffffffu && settings.control.y != 0u) {
     let old_at = old * 40u;
-    let old_variance = bitcast<f32>(previous_probes[old_at + 36u]);
+    let old_scale = max(bitcast<f32>(previous_probes[old_at + 35u]), 1e-30);
+    let ratio = old_scale / scale;
+    let old_variance = bitcast<f32>(previous_probes[old_at + 36u]) * ratio * ratio;
     let old_count = bitcast<f32>(previous_probes[old_at + 37u]);
     count_history = min(32.0, old_count + 1.0);
     let alpha = max(settings.parameters.w, 1.0 / count_history);
     var change = 0.0;
     for (var term = 0u; term < 4u; term++) {
-      change += dot(coefficients[term] - oldv(old_at + term * 3u), coefficients[term] - oldv(old_at + term * 3u));
+      change += dot(coefficients[term] - oldv(old_at + term * 3u) / scale, coefficients[term] - oldv(old_at + term * 3u) / scale);
     }
     // Signed luminance/SH changes reject stale energy without clipping negative
     // samples or imposing a positive-L0 normalization.
-    if (change <= max(1e-8, (second + old_variance) * 16.0)) {
-      for (var term = 0u; term < 4u; term++) { coefficients[term] = mix(oldv(old_at + term * 3u), coefficients[term], alpha); }
+    if (change <= max((1e-8 / scale) / scale, (second + old_variance) * 16.0)) {
+      for (var term = 0u; term < 4u; term++) { coefficients[term] = mix(oldv(old_at + term * 3u) / scale, coefficients[term], alpha); }
       variance = mix(old_variance, second + change, alpha);
     } else { count_history = 1.0; }
   }
-  for (var term = 0u; term < 4u; term++) { putv(at + term * 3u, coefficients[term]); }
+  for (var term = 0u; term < 4u; term++) { putv(at + term * 3u, coefficients[term] * scale); }
+  probes[at + 35u] = bitcast<u32>(scale);
   probes[at + 36u] = bitcast<u32>(variance);
   probes[at + 37u] = bitcast<u32>(count_history);
   let energy = dot(coefficients[0], coefficients[0]);
-  let stability = 1.0 / (1.0 + variance / max(1e-6, energy + variance / count_history));
+  // At HDR the absolute epsilon may underflow after rescaling. Zero variance
+  // has the continuous-limit stability 1, including exact physical zero.
+  var stability = 1.0;
+  if (variance > 0.0) {
+    stability = 1.0 / (1.0 + variance / max((1e-6 / scale) / scale, energy + variance / count_history));
+  }
   probes[at + 19u] = bitcast<u32>(min(1.0, count_history / 4.0) * stability * accepted / f32(DIRECTIONS));
 }
 `;

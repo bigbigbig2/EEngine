@@ -840,8 +840,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // Isolate mandatory GI segmentation from the independent SSSR memory ceiling.
     // The full AO/GI/SSSR combination was exercised above at admitted extents.
     renderer.setScreenSpaceReflectionsSettings({ enabled: false });
-    renderer.resize(3840, 2160);
-    camera.aspect = 3840 / 2160;
+    renderer.resize(4096, 2160);
+    camera.aspect = 4096 / 2160;
     camera.update();
     await tick();
     assert.ok(
@@ -1000,7 +1000,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       combinations: true,
       storageBindings,
       sampledBindings,
-      internal4k: true,
+      internal4k: [4096, 2160],
       recovery: true,
       submittedNotification: true,
       localOverflow: true,

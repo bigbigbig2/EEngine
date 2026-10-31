@@ -16,6 +16,8 @@ import { scgiGatherPreparationWgsl, scgiGatherDrainWgsl } from "../../shaders/sc
 const ENTRIES = [
   "reproject",
   "spawn",
+  "compact_probes",
+  "probe_count",
   "clear_source",
   "source_count",
   "shadow_count",
@@ -71,7 +73,6 @@ export class ScgiGather {
   private readonly queryHits: GPUBuffer;
   private readonly directionScratch: GPUBuffer;
   private readonly sourceState: GPUBuffer;
-  private readonly count: GPUBuffer;
   private readonly defaults: GPUBuffer;
   private readonly black: GPUTexture;
   private readonly unusedOutput: GPUTexture;
@@ -82,7 +83,14 @@ export class ScgiGather {
   private debugPipeline!: GPUComputePipeline;
   private role = 0;
   private valid = false;
-  private readonly committedViewProjection = new Float32Array(16);
+  private readonly committedCamera = new Float32Array(32);
+  private readonly frameGroups = new WeakMap<ScgiFrameTransaction, Map<string, GPUBindGroup>>();
+  private readonly drainGroups = new WeakMap<GPUBuffer, WeakMap<GPUBuffer, GPUBindGroup>>();
+  private readonly preparationGroups = new WeakMap<ScgiFrameTransaction, Map<string, GPUBindGroup>>();
+  private readonly frameParameters = new WeakMap<ScgiFrameTransaction, Map<string, GPUBuffer>>();
+  private readonly sourceView: GPUTextureView;
+  private readonly blackView: GPUTextureView;
+  private readonly unusedOutputView: GPUTextureView;
   private transportFrames = 0;
   private reusedFrames = 0;
   private destroyed = false;
@@ -116,6 +124,10 @@ export class ScgiGather {
       Math.max(1, receiverCount) * SCGI_RECEIVER_SNAPSHOT_BYTES * 2 >
         Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize) ||
       device.limits.maxStorageBuffersPerShaderStage < 16 ||
+      device.limits.maxComputeWorkgroupStorageSize < this.plan.projectLanes * 80 ||
+      device.limits.maxComputeInvocationsPerWorkgroup < 64 ||
+      device.limits.maxComputeWorkgroupSizeX < 64 ||
+      Math.min(this.plan.probeBatch, this.plan.probes) > device.limits.maxComputeWorkgroupsPerDimension ||
       this.plan.work.capacity * shadowPhases > 0xffffffff ||
       Math.max(this.plan.halfWidth, this.plan.halfHeight) > device.limits.maxTextureDimension2D ||
       Math.ceil(
@@ -156,13 +168,12 @@ export class ScgiGather {
       this.queryHits = buffer("bounded query hit", this.plan.batch * 96);
       this.directionScratch = buffer("current directions", this.plan.directionBytes);
       this.sourceState = buffer("bounded source lighting", this.plan.batch * 16);
-      this.count = buffer("query actual count", 4);
       this.work = buffer("requests, Native preparation and direction mapping", this.plan.work.bytes);
       this.receivers = buffer(
         "current and previous receiver publications",
         Math.max(1, receiverCount) * SCGI_RECEIVER_SNAPSHOT_BYTES * 2
       );
-      this.indirect = buffer("request and shadow dispatch arguments", 48, GPUBufferUsage.INDIRECT);
+      this.indirect = buffer("request and shadow dispatch arguments", 112, GPUBufferUsage.INDIRECT);
       this.defaults = buffer("disabled atmosphere", 64, GPUBufferUsage.UNIFORM);
       this.source = device.createTexture({
         label: "SCGI/gather/diffuse unexposed source",
@@ -188,6 +199,9 @@ export class ScgiGather {
       });
       this.textures.push(this.unusedOutput);
       this.track(this.unusedOutput, 16, "texture", "unused source output");
+      this.sourceView = this.source.createView();
+      this.blackView = this.black.createView();
+      this.unusedOutputView = this.unusedOutput.createView();
       this.sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
       this.layout = device.createBindGroupLayout({
         label: "SCGI/gather owners",
@@ -326,7 +340,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         camera: estimator.input.camera,
         coneWidth: 0,
         coneSpread: estimator.input.coneSpread,
-        count: { buffer: owner.count, byteOffset: 0 }
+        count: { buffer: owner.work, byteOffset: 17 * 4 }
       };
       owner.closest = await ScgiQueryBatch.create(device, estimator.input.scene, {
         ...input,
@@ -359,21 +373,27 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       requestWorkBytes: this.plan.work.bytes,
       receiverPublicationStagingBytes: this.receivers.size,
       nativeExtraMaterialEvaluations: 0,
+      directionMappingBytes: this.plan.raysPerFrame * 8,
+      immutableGroupsPerFrame:
+        "deduplicated by segment/batch/phase/resource role; CPU upper-bound windows remain",
       probeCount: this.plan.probes,
       probeRaysUpperBound: this.plan.raysPerFrame,
+      actualProbeCount: "GPU work[16], complete active probe list; rays=batch probes*D",
+      compactProbeBytes: this.plan.probes * 4,
+      projectWorkgroupBytes: this.plan.projectLanes * 80,
       sourceShadowRaysUpperBound: this.plan.work.capacity * shadowPhases,
       historyBytes: this.plan.historyBytes + this.plan.halfWidth * this.plan.halfHeight * 64,
       reprojectedResidualBytes: this.plan.halfWidth * this.plan.halfHeight * 32,
       directionScratchBytes: this.plan.directionBytes,
       maximumEncodedDispatches:
-        1 +
+        2 +
         this.allocation.screen.length * 2 +
         this.allocation.screen.length ** 2 +
         sourceBatches *
           (3 +
             this.allocation.screen.length +
             shadowPhases * (3 + (this.shadow?.cost.totalDispatches ?? 0))) +
-        probeBatches * (3 + this.allocation.screen.length + (this.closest?.cost.totalDispatches ?? 0)),
+        probeBatches * (5 + this.allocation.screen.length + (this.closest?.cost.totalDispatches ?? 0)),
       sourceBatches,
       probeBatches,
       submittedTransportFrames: this.transportFrames,
@@ -395,14 +415,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     this.prepared.add(command);
     const publication = transaction.publication;
-    const viewProjection = view.camera.view_projection_matrix;
+    const stableView = view.camera.camera.view_matrix;
+    const stableProjection = view.camera.camera.projection_matrix;
     let cameraChanged = !this.valid;
     for (let i = 0; i < 16; i++) {
-      cameraChanged ||= viewProjection[i] !== this.committedViewProjection[i];
+      cameraChanged ||=
+        stableView[i] !== this.committedCamera[i] || stableProjection[i] !== this.committedCamera[16 + i];
     }
     // Candidate state is captured before encoding. A later camera edit or an
     // aborted command must never advance the submitted reuse boundary.
-    const candidateViewProjection = new Float32Array(viewProjection);
+    const candidateCamera = new Float32Array(32);
+    candidateCamera.set(stableView);
+    candidateCamera.set(stableProjection, 16);
     const candidate = this.history[1 - this.role]!;
     const frame = {
       owner: this,
@@ -430,7 +454,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         if (this.postEncoded.has(transaction)) {
           this.role = 1 - this.role;
           this.valid = true;
-          this.committedViewProjection.set(candidateViewProjection);
+          this.committedCamera.set(candidateCamera);
           if (frame.updateTransport && !(frame.settings.gatherFreeze && frame.previousValid)) {
             this.transportFrames++;
           } else {
@@ -469,6 +493,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     directional = 0,
     historySegment = segment
   ): GPUBuffer {
+    let cache = this.frameParameters.get(frame.transaction);
+    if (cache === undefined) {
+      cache = new Map();
+      this.frameParameters.set(frame.transaction, cache);
+    }
+    const key = `${segment}/${first}/${count}/${phase}/${directional}/${historySegment}`;
+    const cached = cache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
     const bytes = new ArrayBuffer(368);
     const u = new Uint32Array(bytes);
     const f = new Float32Array(bytes);
@@ -504,7 +538,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       72
     );
     f.set(frame.view.gpu_previous_camera_state.view_projection_matrix_inverse, 76);
-    return frame.transaction.command.allocateTransientBufferAndLoad(bytes);
+    const buffer = frame.transaction.command.allocateTransientBufferAndLoad(bytes);
+    cache.set(key, buffer);
+    return buffer;
   }
 
   private dispatch(
@@ -523,57 +559,69 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const { command, publication } = frame.transaction;
     const parameters = this.parameters(frame, segment, first, batchCount, phase, directional, historySegment);
     const input = this.estimator.input;
-    const entries: GPUBindGroupEntry[] = [
-      { binding: 0, resource: { buffer: parameters } },
-      ...[
-        [1, publication.anchors[segment]!.buffer],
-        [2, publication.candidateWorldField.segments[segment]!.buffer],
-        [3, frame.candidate],
-        [4, frame.previous],
-        [5, frame.residual[segment]!],
-        [6, this.rays],
-        [7, sourceStage ? this.sourceHits : this.queryHits],
-        [8, this.directionScratch],
-        [9, input.lights.buffer_data],
-        [10, this.estimator.buffer],
-        [11, this.sourceState],
-        [17, this.receivers],
-        [18, frame.previousResidual[historySegment]!],
-        [
-          19,
-          publication.previousWorldField?.segments[historySegment]!.buffer ??
-            publication.candidateWorldField.segments[historySegment]!.buffer
-        ],
-        [20, frame.candidateResidual[segment]!],
-        [21, this.work]
-      ].map(([binding, buffer]) => ({
-        binding: binding as number,
-        resource: { buffer: buffer as GPUBuffer }
-      })),
-      { binding: 12, resource: entry === "fill" ? this.source.createView() : this.black.createView() },
-      {
-        binding: 13,
-        resource:
-          entry === "source_finish" || entry === "clear_source"
-            ? this.source.createView()
-            : this.unusedOutput.createView()
-      },
-      { binding: 14, resource: { buffer: input.physical?.parameters ?? this.defaults } },
-      { binding: 15, resource: input.physical?.luts.views.transmittance ?? this.black.createView() },
-      { binding: 16, resource: this.sampler }
-    ];
-    // Source read and write bindings share one texture in the layout, but only
-    // source_finish statically uses storage, only fill statically uses sampled.
-    const group = this.device.createBindGroup({ layout: this.layout, entries });
+    let groups = this.frameGroups.get(frame.transaction);
+    if (groups === undefined) {
+      groups = new Map();
+      this.frameGroups.set(frame.transaction, groups);
+    }
+    const textureRole = entry === "fill" ? 1 : entry === "source_finish" || entry === "clear_source" ? 2 : 0;
+    const key = `${segment}/${first}/${batchCount}/${phase}/${directional}/${historySegment}/${Number(sourceStage)}/${textureRole}`;
+    let group = groups.get(key);
+    if (group === undefined) {
+      const entries: GPUBindGroupEntry[] = [
+        { binding: 0, resource: { buffer: parameters } },
+        ...[
+          [1, publication.anchors[segment]!.buffer],
+          [2, publication.candidateWorldField.segments[segment]!.buffer],
+          [3, frame.candidate],
+          [4, frame.previous],
+          [5, frame.residual[segment]!],
+          [6, this.rays],
+          [7, sourceStage ? this.sourceHits : this.queryHits],
+          [8, this.directionScratch],
+          [9, input.lights.buffer_data],
+          [10, this.estimator.buffer],
+          [11, this.sourceState],
+          [17, this.receivers],
+          [18, frame.previousResidual[historySegment]!],
+          [
+            19,
+            publication.previousWorldField?.segments[historySegment]!.buffer ??
+              publication.candidateWorldField.segments[historySegment]!.buffer
+          ],
+          [20, frame.candidateResidual[segment]!],
+          [21, this.work]
+        ].map(([binding, buffer]) => ({
+          binding: binding as number,
+          resource: { buffer: buffer as GPUBuffer }
+        })),
+        { binding: 12, resource: entry === "fill" ? this.sourceView : this.blackView },
+        {
+          binding: 13,
+          resource:
+            entry === "source_finish" || entry === "clear_source" ? this.sourceView : this.unusedOutputView
+        },
+        { binding: 14, resource: { buffer: input.physical?.parameters ?? this.defaults } },
+        { binding: 15, resource: input.physical?.luts.views.transmittance ?? this.blackView },
+        { binding: 16, resource: this.sampler }
+      ];
+      // Source read and write bindings share one texture in the layout, but only
+      // source_finish statically uses storage, only fill statically uses sampled.
+      group = this.device.createBindGroup({ layout: this.layout, entries });
+      groups.set(key, group);
+    }
     const pass = beginNativeComputePass(command, 147, { label: `SCGI/gather/${entry}` });
     pass.setPipeline(this.pipelines[entry]);
     pass.setBindGroup(0, group);
     if (indirectOffset === undefined) {
-      pass.dispatchWorkgroups(Math.ceil(count / 64));
+      pass.dispatchWorkgroups(entry === "project" ? count : Math.ceil(count / 64));
     } else {
       pass.dispatchWorkgroupsIndirect(this.indirect, indirectOffset);
     }
     pass.end();
+    if (entry === "probe_count") {
+      command.copyBufferToBuffer(this.work, 80, this.indirect, 80, 28);
+    }
     if (entry === "source_count" || entry === "shadow_count") {
       frame.transaction.command.copyBufferToBuffer(this.work, 16, this.indirect, 16, 28);
     }
@@ -643,9 +691,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         const parameters = this.parameters(frame, segment, first);
         const pass = beginNativeComputePass(command, 148, { label: "SCGI/unpack exact source anchors" });
         pass.setPipeline(this.preparation);
-        pass.setBindGroup(
-          0,
-          this.device.createBindGroup({
+        let groups = this.preparationGroups.get(frame.transaction);
+        if (groups === undefined) {
+          groups = new Map();
+          this.preparationGroups.set(frame.transaction, groups);
+        }
+        const key = `${segment}/${first}`;
+        let group = groups.get(key);
+        if (group === undefined) {
+          group = this.device.createBindGroup({
             layout: this.preparation.getBindGroupLayout(0),
             entries: [
               { binding: 0, resource: { buffer: parameters, size: 32 } },
@@ -653,8 +707,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
               { binding: 2, resource: { buffer: publication.anchors[segment]!.buffer } },
               { binding: 3, resource: { buffer: this.sourceHits } }
             ]
-          })
-        );
+          });
+          groups.set(key, group);
+        }
+        pass.setBindGroup(0, group);
         pass.dispatchWorkgroupsIndirect(this.indirect, 16);
         pass.end();
       }
@@ -673,11 +729,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       this.dispatch(frame, "source_finish", 0, 0, first, 0, 0, 0, true, 0, 16);
     }
     for (let firstProbe = 0; firstProbe < this.plan.probes; firstProbe += this.plan.probeBatch) {
-      const probeCount = Math.min(this.plan.probeBatch, this.plan.probes - firstProbe);
-      const rays = probeCount * this.plan.directions;
+      const rays = Math.min(this.plan.probeBatch, this.plan.probes - firstProbe) * this.plan.directions;
+      this.dispatch(frame, "probe_count", 0, 1, firstProbe, rays);
       command.clearBuffer(this.directionScratch);
-      this.dispatch(frame, "fill", 0, rays, firstProbe, rays);
-      this.dispatch(frame, "project", 0, probeCount, firstProbe, rays);
+      this.dispatch(frame, "fill", 0, 0, firstProbe, rays, 0, 0, false, 0, 80);
+      this.dispatch(frame, "project", 0, 0, firstProbe, rays, 0, 0, false, 0, 96);
     }
     for (let segment = 0; segment < publication.anchors.length; segment++) {
       this.dispatch(frame, "interpolate", segment, publication.anchors[segment]!.plan.ranges.anchors!.count);
@@ -687,14 +743,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
   encodeRequests(frame: ScgiGatherFrame): void {
     const { command, publication } = frame.transaction;
-    if (!frame.updateTransport && frame.previousValid) {
+    if ((!frame.updateTransport || frame.settings.gatherFreeze) && frame.previousValid) {
       return;
     }
     command.clearBuffer(this.work);
     this.dispatch(frame, "clear_source", 0, this.plan.halfWidth * this.plan.halfHeight);
-    if (frame.settings.gatherFreeze && frame.previousValid) {
-      return;
-    }
     command.clearBuffer(frame.candidate);
     const view = frame.view.camera;
     for (const query of [this.closest, this.shadow]) {
@@ -703,13 +756,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     for (let segment = 0; segment < publication.anchors.length; segment++) {
       this.dispatch(frame, "spawn", segment, this.plan.probes);
     }
+    this.dispatch(frame, "compact_probes", 0, this.plan.probes);
     for (let first = 0; first < this.plan.probes; first += this.plan.probeBatch) {
       const rays = Math.min(this.plan.probeBatch, this.plan.probes - first) * this.plan.directions;
-      command.writeBuffer(this.count, 0, new Uint32Array([rays]).buffer, 0, 4);
-      this.dispatch(frame, "probe_rays", 0, rays, first, rays);
+      this.dispatch(frame, "probe_count", 0, 1, first, rays);
+      this.dispatch(frame, "probe_rays", 0, 0, first, rays, 0, 0, false, 0, 80);
       this.closest.encode(command);
       for (let segment = 0; segment < publication.anchors.length; segment++) {
-        this.dispatch(frame, "request", segment, rays, first, rays);
+        this.dispatch(frame, "request", segment, 0, first, rays, 0, 0, false, segment, 80);
       }
     }
   }
@@ -724,17 +778,24 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       label: "SCGI/save Native preparation before window reuse"
     });
     pass.setPipeline(this.drain);
-    pass.setBindGroup(
-      0,
-      this.device.createBindGroup({
+    let byRanges = this.drainGroups.get(directory);
+    if (byRanges === undefined) {
+      byRanges = new WeakMap();
+      this.drainGroups.set(directory, byRanges);
+    }
+    let group = byRanges.get(ranges);
+    if (group === undefined) {
+      group = this.device.createBindGroup({
         layout: this.drain.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: ranges } },
           { binding: 1, resource: { buffer: directory } },
           { binding: 2, resource: { buffer: this.work } }
         ]
-      })
-    );
+      });
+      byRanges.set(ranges, group);
+    }
+    pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(Math.ceil(count / 64));
     pass.end();
   }
@@ -757,7 +818,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       this.device.createBindGroup({
         layout: this.debugPipeline.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: this.source.createView() },
+          { binding: 0, resource: this.sourceView },
           { binding: 1, resource: output.createView() },
           { binding: 2, resource: { buffer: parameters } }
         ]

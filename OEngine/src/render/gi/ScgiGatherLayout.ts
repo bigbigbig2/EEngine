@@ -4,13 +4,15 @@ import { planScgiGatherWork } from "./ScgiGatherWork.js";
 /** Screen gather owns its statistics; no byte aliases a world seed/history.
  * Residual: twelve signed half coefficients, f32 power-of-two scale, f32 confidence.
  * Probe: f32 SH (48), position/depth (16), normal/confidence (16), identity (64),
- * variance/count/anchor/source (16). Direction records are frame scratch only. */
+ * variance/count/anchor/source (16); the last reserved identity word stores
+ * the positive moment scale, with physical variance=storedVariance*scale^2.
+ * Direction records are frame scratch only. */
 export const SCGI_GATHER = Object.freeze({
   residualStride: 32,
   probeStride: 160,
   directionStride: 32,
   sourceStride: 16,
-  hitStride: 96,
+  hitStride: 96
 });
 
 export function planScgiGather(
@@ -19,7 +21,7 @@ export function planScgiGather(
   height: number,
   tile: number,
   directions: number,
-  batch: number,
+  batch: number
 ) {
   for (const [name, value] of Object.entries({ width, height, tile, directions, batch })) {
     scgiInteger(value, `gather ${name}`);
@@ -39,7 +41,7 @@ export function planScgiGather(
   const probeBytes = probes * SCGI_GATHER.probeStride;
   const probeBatch = Math.max(1, Math.floor(batch / directions));
   const directionBytes = probeBatch * directions * SCGI_GATHER.directionStride;
-  const work = planScgiGatherWork(halfWidth * halfHeight, probes * directions, batch);
+  const work = planScgiGatherWork(halfWidth * halfHeight, probes * directions, batch, probes);
   if (probeBytes > maximum || directionBytes > maximum || batch * 176 > maximum || work.bytes > maximum) {
     throw new RangeError("SCGI gather complete probe/direction domain exceeds negotiated binding capacity");
   }
@@ -55,13 +57,14 @@ export function planScgiGather(
     directions,
     batch,
     probeBatch,
+    projectLanes: 2 ** Math.ceil(Math.log2(Math.min(64, directions))),
     probeBytes,
     directionBytes,
     work,
     sourceBytes: halfWidth * halfHeight * SCGI_GATHER.sourceStride,
     historyBytes: probeBytes * 2,
     queryBytes: batch * 176,
-    raysPerFrame: probes * directions,
+    raysPerFrame: probes * directions
   });
 }
 
@@ -71,7 +74,7 @@ export function planScgiGather(
 export function scgiGatherPrediction(
   irradiance: ArrayLike<number>,
   normal: ArrayLike<number>,
-  direction: ArrayLike<number>,
+  direction: ArrayLike<number>
 ): readonly number[] {
   const result = [0, 0, 0];
   for (let channel = 0; channel < 3; channel++) {

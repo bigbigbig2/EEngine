@@ -52,9 +52,16 @@ struct Settings {
 @group(0) @binding(5) var<storage, read_write> field: array<ScgiHalfField>;
 @group(0) @binding(6) var<storage, read_write> numeric: array<u32>;
 @group(0) @binding(7) var<storage, read> receivers: array<ScgiReceiverSnapshotRecord>;
-fn anchor_identity(index: u32) -> array<u32, 16> {
-  let reference = anchors[index].receiverReference;
-  return scgi_receiver_identity(receivers[reference[0]], reference);
+struct SupportIdentity {
+  lineage: vec4u,
+  geometry: vec4u,
+  material: vec3u,
+}
+fn receiver_support(reference: array<u32, 4>) -> SupportIdentity {
+  let identity = receivers[reference[0]].identity;
+  return SupportIdentity(vec4u(identity[0], identity[1], identity[2], identity[3]),
+    vec4u(identity[4], identity[5], reference[1], identity[7]),
+    vec3u(identity[9], identity[10], identity[11]));
 }
 const K: u32 = ${plan.profile.patches}u;
 const PATCH: u32 = ${w("patches")}u;
@@ -121,14 +128,16 @@ fn tangent(n: vec3f) -> mat2x3f {
   let t = normalize(cross(a, n));
   return mat2x3f(t, cross(n, t));
 }
-fn related(at: u32, other: u32) -> bool {
-  // Cross primitive/meshlet, not lineage, material or deformation dependencies.
-  for (var i = 0u; i<12u; i++) {
-    if (scgi_support_identity_lane(i) && world[at+8u+i] != world[other+8u+i]) {
-      return false;
-    }
-  }
-  return true;
+fn patch_support(at: u32) -> SupportIdentity {
+  return SupportIdentity(vec4u(world[at+8u], world[at+9u], world[at+10u], world[at+11u]),
+    vec4u(world[at+12u], world[at+13u], world[at+14u], world[at+15u]),
+    vec3u(world[at+17u], world[at+18u], world[at+19u]));
+}
+fn supports(at: u32, identity: SupportIdentity) -> bool {
+  // All eleven dependency lanes remain exact; only meshlet/primitive may vary.
+  return all(vec4u(world[at+8u], world[at+9u], world[at+10u], world[at+11u]) == identity.lineage) &&
+    all(vec4u(world[at+12u], world[at+13u], world[at+14u], world[at+15u]) == identity.geometry) &&
+    all(vec3u(world[at+17u], world[at+18u], world[at+19u]) == identity.material);
 }
 fn compatible(at: u32, p: vec3f, n: vec3f, distance: f32) -> bool {
   let delta = vec(at)-p;
@@ -138,15 +147,11 @@ fn compatible(at: u32, p: vec3f, n: vec3f, distance: f32) -> bool {
   // cancel the error and incorrectly join distinct thin surfaces.
   return dot(n, normal) >= settings.normal_cosine && abs(dot(delta, n)) <= plane && abs(dot(delta, normal)) <= plane && length(delta) <= distance;
 }
-fn find_from(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0: bool, first: u32, anchor_index: u32) -> u32 {
+fn find_from(position: vec3f, guide: vec3f, normal: vec3f, guide_normal: vec3f, identity: SupportIdentity, rank0: bool) -> u32 {
   // Cone direction selects the orientation address; it is not a replacement
   // geometric surface plane. Reject chords against the actual receiver normal.
-  var guide_normal = normal;
-  if (anchor_index != 0xffffffffu) {
-    let source = anchors[anchor_index];
-    guide_normal = vec3f(source.normal[0], source.normal[1], source.normal[2]);
-  }
-  for (var c = first; c<${plan.profile.cascades}u; c++) {
+  let primary_bin = vec2i(scgi_bin_coordinate(normal));
+  for (var c = 0u; c<${plan.profile.cascades}u; c++) {
     let scale = wf(27u+c*4u);
     if (!(scale>0.0) || !scgi_inside_cascade(position, vec(8u), scale, ${plan.profile.resolution}u)) {
       continue;
@@ -171,7 +176,6 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0
       }
       let r = ${plan.profile.resolution};
       let xyz = ((vec3i(coord)%vec3i(r))+vec3i(r))%vec3i(r);
-      let primary_bin = vec2i(scgi_bin_coordinate(normal));
       // A curved receiver may have no patch in its exact orientation bin.
       // Search adjacent bins, accepting only the actual normal/plane tests.
       for (var orientation_tap = 0u; orientation_tap < 9u; orientation_tap++) {
@@ -196,26 +200,14 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0
         if (world[at+23u] != world[MAP+cell*2u+1u] || !valid(at) || (rank0 && world[at+68u] != 0u) || !compatible(at, guide, guide_normal, scale*max(1.0, settings.radius))) {
           continue;
         }
-        if (reference != 0xffffffffu && !related(reference, at)) {
+        if (!supports(at, identity)) {
           continue;
-        }
-        if (anchor_index != 0xffffffffu) {
-          var matching = true;
-          for (var i = 0u; i < 12u; i++) {
-            matching = matching && (!scgi_support_identity_lane(i) || world[at+8u+i] == anchor_identity(anchor_index)[i]);
-          }
-          if (!matching) {
-            continue;
-          }
         }
         return slot;
       }
     }
   }
   return 0xffffffffu;
-}
-fn find(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0: bool) -> u32 {
-  return find_from(position, guide, normal, reference, rank0, 0u, 0xffffffffu);
 }
 @compute @workgroup_size(64) fn qualify(@builtin(global_invocation_id) id: vec3u) {
   if (!live(id.x)) {
@@ -327,10 +319,11 @@ fn find(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0: boo
   let scale = wf(27u + cascade * 4u);
   if (settings.spatial != 0u) {
     let seed = scgi_patch_seed(slot, world[at + 23u]);
+    let identity = patch_support(at);
     for (var tap = 0u; tap < settings.taps; tap++) {
       let jitter = scgi_kronecker2(seed, settings.frame * settings.taps + tap, 0u, 4u) * 2.0 - 1.0;
       let position = vec(at) + (basis[0] * jitter.x + basis[1] * jitter.y) * scale * settings.radius;
-      let other = find(position, vec(at), normal, at, false);
+      let other = find_from(position, vec(at), normal, normal, identity, false);
       if (other == 0xffffffffu) {
         continue;
       }
@@ -429,11 +422,11 @@ fn find(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0: boo
   }
   let position = vec3f(anchor.positionValid[0], anchor.positionValid[1], anchor.positionValid[2]);
   let normal = vec3f(anchor.normal[0], anchor.normal[1], anchor.normal[2]);
-  let center = find_from(position, position, normal, 0xffffffffu, true, 0u, index);
-  var at = 0xffffffffu;
+  let identity = receiver_support(anchor.receiverReference);
+  let center = find_from(position, position, normal, normal, identity, true);
   var cascade = ${plan.profile.cascades - 1}u;
   if (center != 0xffffffffu) {
-    at = PATCH+center*76u;
+    let at = PATCH+center*76u;
     cascade = world[at+21u];
   } else {
     for (var c = 0u; c < ${plan.profile.cascades}u; c++) {
@@ -467,25 +460,15 @@ fn find(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0: boo
       let angle = cone.y * 6.283185307179586;
       sample_position = position + (basis[0] * jitter.x + basis[1] * jitter.y) * scale * settings.lookup_radius;
       sample_normal = basis[0] * (r * cos(angle)) + basis[1] * (r * sin(angle)) + normal * z;
-      slot = find_from(sample_position, position, sample_normal, at, true, 0u, index);
+      slot = find_from(sample_position, position, sample_normal, normal, identity, true);
       tap_weight = 1.0;
     }
     if (slot == 0xffffffffu || (scratch[VALID+slot]&1u) == 0u) {
       continue;
     }
-    var matching = true;
-    for (var i = 0u; i < 12u; i++) {
-      matching = matching && (!scgi_support_identity_lane(i) || world[PATCH+slot*76u+8u+i] == anchor_identity(index)[i]);
-    }
-    if (!matching) {
-      continue;
-    }
     {
       let selected = slot;
       let weight = tap_weight;
-      let selected_at = PATCH + selected * 76u;
-      let support_distance = wf(27u + world[selected_at + 21u] * 4u) * max(1.0, settings.radius);
-      if (!compatible(selected_at, position, normal, support_distance)) { continue; }
       let b = PATCH+selected*76u;
       let next = total+weight;
       // Separate reduction avoids racing writes to shared patch last-access.

@@ -27,7 +27,7 @@ goal: >-
 currentSlice:
   id: scgi-reconstruction
   title: SCGI spatial ownership, source behavior and compact reconstruction
-  status: active
+  status: complete
   goal: >-
     Execute the user-authorized SCGI reconstruction in complete architecture units.
     Preserve source algorithm semantics and correct WebGPU ownership without

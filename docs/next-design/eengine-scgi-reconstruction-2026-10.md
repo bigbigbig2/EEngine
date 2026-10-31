@@ -204,6 +204,12 @@ seed/debug/Gather/FrameProgram/Native全部route及capacity/reset同时消费新
 - project每probe协作归约全部D，用portable workgroup/barriers；保fixed-N、hemioctahedral PDF、Gram、signed HDR、missing零修正、variance/history/拒绝、edge-aware interpolate。
 - batch/scratch/工作表按admitted实际上界，复用稳定group/view。reuse仍付reproject/interpolate，不能称零工作。
 
+R7执行裁决：`ScgiGatherWork`保8B方向映射（sourceHalfPixel+1、distance），删除无人读取的reserved两lane，新增4B/probe compact ID和32word header；真实query count来自GPU，不再CPU写最大ray数。compact固定64lane组内prefix，每非空组一次reservation；logical probe ID保持随机序列/history地址，与压紧顺序无关。project每probe一个workgroup，lane数为`nextPow2(min(D,64))`，全部D按lane步进；共享内存80B/lane，D16为1280B、D64/256为5120B。不要求subgroups。归约前取共同magnitude，moment scale存probe word35（原reserved identity lane15），word36存physical variance/scale²；精确语义身份lane0～12不变，signed SH仍f32 scene-linear。时域判断和confidence以等价归一数学防HDR平方溢出，不clip、不删missing-zero。
+
+实际小样本Cost Card否决“协作project必然更快”：1024有效probe隔离交错测量D16约0.018→0.026ms、D64约0.059→0.081ms、D256约0.215→0.135ms。D16/64是有界ADD，换取完整HDR二阶矩和统一合作归约，不以它宣称净提速；低D收窄workgroup是同一算法的静态编译布局，不恢复单lane第二生产owner。Gather整体还含source/Native/query/reproject，最终成本见执行§12。
+
+R7实测发现screen lookup身份恢复在候选/lane循环反复加载snapshot和动态数组。改为每receiver预取11个完整支持依赖lane（lineage4＋Product/asset/geometry4＋material/deformation3）及guide normal，A1同样预取patch支持；候选一次精确比较，不比较被允许跨越的meshlet/primitive。中心相容identity的等价关系与find内已完成的双plane/distance使返回后的两次重复校验可删除；rank0、球形cascade、全部address/bin、center0.01、position/cone与完整tap域不变。无新buffer/history/dispatch；独立非恒定/每lane拒绝和同输入whole-field逐byte验证后才采用，局部测量不外推其他GPU。
+
 最后单元在修好的world上重新比较修正前后独立near-field误差、静动画面及增量成本。若收益仍不成立，保失败并修订方案，未经新的算法选择与确认不替换为另一GI或标完成。不为保现有代码无限叠cache/proof/history。
 
 ## 9. 成本与能力

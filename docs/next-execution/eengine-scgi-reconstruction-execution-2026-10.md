@@ -31,7 +31,7 @@ verifies:
 
 ## 1. 范围、节奏与状态
 
-唯一详细设计为[SCGI重构设计](../next-design/eengine-scgi-reconstruction-2026-10.md)，依据为[当前源码对照/诊断](../reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md)。2026-10-31用户追加授权：先提交已有示例/诊断/文档，再按本文档分阶段实施重构。R4/R5按完整单元已完成局部闭包，实际证据见§9/§10；R6局部闭包已完成，结果见§11，R7未开始，不以局部通过冒称整模块完成。
+唯一详细设计为[SCGI重构设计](../next-design/eengine-scgi-reconstruction-2026-10.md)，依据为[当前源码对照/诊断](../reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md)。2026-10-31用户追加授权：先提交已有示例/诊断/文档，再按本文档分阶段实施重构。R4/R5按完整单元已完成局部闭包，实际证据见§9/§10；R6局部闭包已完成，结果见§11；R7执行/整链检查已完成，结果及未满足的最终画质/性能目标见§12，不把局部提速或有限数值参考冒称AAA/源Compute资格。
 
 本计划替代原SCGI设计/执行作为未来施工依据；原SCGI-1～10、R1/R2/R3结果和失败保留在历史文件，不追认为修复，不重新开几十个旧单元。新的R4～R7按完整产品/ownership切换组织，不按文件、类、shader或测试拆成小步骤。
 
@@ -40,7 +40,7 @@ verifies:
 | SCGI-R4 | 世界cache/事务/需求/代表刷新替换及全部世界consumer原子切换 | 大；跨Runtime、cache、seed、estimator/filter与Gather世界读取 | 已完成（局部闭包，整链资格归R7） |
 | SCGI-R5 | source-derived采样、A0/A1/A2、更新profile与能量消费闭合 | 中大；依赖R4，含同raw流独立对照和Native能量语义 | 已完成（数值/能量闭包，画质资格归R7） |
 | SCGI-R6 | 紧凑receiver/field/history、源重建行为、Native全部route与资源生命周期切换 | 大；依赖R4/R5，跨产品ABI、FrameProgram、目录、seed/Gather/debug | 已完成（紧凑产品/Native闭包，完整画质/性能资格归R7） |
-| SCGI-R7 | Gather完整执行重构、原场景整链检查与模块收口 | 大；依赖R6，含残差能力、组合生命周期、资源峰值与质量/成本 | 未开始 |
+| SCGI-R7 | Gather完整执行重构、原场景整链检查与模块收口 | 大；依赖R6，含残差能力、组合生命周期、资源峰值与质量/成本 | 已完成（执行/整链检查；正式质量与源性能不作达标声明） |
 
 R4/R6是较大的原子架构切换，单元内部可暂时不可运行；R5集中算法数值，R7负责剩余近场与集成。四个单元不是四个patch或固定工期，也不是要求每单元先跑全Renderer后才允许写下一文件。已授权单元应连续完成闭包，单元完成后停在下一边界；若授权连续多个则按授权推进。
 
@@ -281,3 +281,60 @@ cache唯一winner刷新/分配时压紧new/reset代表seedList，GPU counter35�
 **失败分类与保留。** `.local/scgi-r6-*`保留各原失败与后续结果。实际实现错误：column affine误按row解释、cone方向误作surface plane，局部修复并重跑相关验证。夹具错误：112/128B旧表示、压缩后4K恰好可单binding（改4096-wide保持分片语义）、旧stripe压力不再产生多窗（重算真实152/64B+halo、不放宽多窗断言）、Gather材料静态server缺local texture allow-prefix、测试UV矩阵不相容、query-lifetime旧夹具未初始化现有workingSets/arenas/feedbackTail（补真实owner字段并明确核对snapshot释放）、错误把等价fence包装要求reference-equal、独立oracle tangent basis不一致；按事实修正。一次runner在运行期间源码修改导致freshness拒绝，固定新鲜build后重跑通过。完整`scgi-production --timeout360000`第二次宿主Node报`Committing semi space failed`主机内存耗尽，退出无summary（原空json与终端错误记录），没有追认为通过；R4旧timeout也未追认为通过。此模块R7仍负责独立完整4K/full-fault矩阵与正式动态画质/完整CPU-GPU/P50/P95/OS驻留成本，R6 focused slice没有跳断言冒称该全矩阵。未运行Unity Compute同条件实测，不称源效果/性能等价或超越。
 
 **关闭。** R6产品、全部直接consumer、reset/capacity/abort/retirement已闭合；提交后停止R7边界。噪声、有限空间支持、inside失败、Gather调度/协作project和正式质量/性能仍按R7处理，不将本次字节减少说成已达到最终性能目标。
+
+
+## 12. SCGI-R7 实施结果（2026-10-31）
+
+**范围与来源。** 基线`7d103301`，用户明确启动R7。保留完整Local paired signed residual，不增加GI算法、不修改原场景几何/材质/灯光、不启动主表面local-shadow或SSSR模块。重新核读FidelityFX1.1.4 pin `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`/MIT的`ffx_brixelizergi_main.h::SpawnScreenProbes/ReprojectScreenProbes/ProjectScreenProbes`；仅stage与协作执行Reference，不导入SDF、checkerboard、RGB9E5/packed-f16或AMD不同SH/PDF。Unity来源仍UCL行为/数学参考，没有复制/逐行翻译。源映射见设计§8与porting同日R7记录。
+
+**执行闭包与删除。** Gather比较unjittered view/projection，candidate在prepare捕获、只有成功提交post后推进；abort及晚camera mutation不能推进。实际jitter矩阵继续供重投影。period1/4、移动/cut/lighting/geometry/material源依赖、freeze、reuse不再被jitter误触发；reuse仍完整reproject/interpolate，不重复积分旧观察、不清写陈旧request。
+
+有效probe用64lane portable prefix压紧，每非空group一次atomic reservation；GPU word16/17/18给active probe/batch ray/probe count和indirect参数，query不再CPU写最大count。logical ID仍决定RNG/history/mapping，批次/压紧次序不改变所选方向。保全部有效D、exact source请求唯一化→Native本次真实graph/VT/coat/normal/Unlit求值共享→合格VSM visibility复用或missing软件ray→fill→project→下一提交消费；world/cache/seed与residual隔离、single submit不变。
+
+project每probe一个工作组，`nextPow2(min(D,64))`lane、D>64按lane循环，portable shared tree全归约。固定N（missing仍零）、hemioctahedral PDF、半球Gram、signed SH、history count/variance rejection/confidence/edge interpolation保留。共同magnitude避免HDR平方溢出；probe word35复用reserved身份lane15存scale，word36存physical variance/scale²，完整语义身份0～12不变。零variance用连续极限stability1，防HDR scale下绝对epsilon下溢导致0/0；不clip负值或把缺失改有效零。方向mapping16→8B，只删无consumer两reserved lane。删除单lane串行D归约和每kernel重复uniform/group/view；frame WeakMap按segment/batch/phase/history/资源role复用，资源变更不复用错group。CPU仍编码有界最坏窗口；无current-frame readback调度、无额外frame submit。
+
+**发现并闭合的screen瓶颈。** 首轮完整原Cornell分区计时lookup约45ms/720p、100ms/1080p。根因是候选×身份lane循环反复恢复112B snapshot和16word动态array、成功返回后再次做相同identity/plane验证。改为每receiver/A1预取11个完整支持依赖lane与真实guide normal，向候选传具名vec身份；保完整u32、不hash、不截断。find已经验证相同实例/几何/材质/形变以及实际receiver双plane/distance，中心identity的传递关系和map cell/cascade归属使外层重复测试等价。全部cascade、9bin×边界地址、rank0、中心0.01、原位置/cone维度与tap不变。没有新buffer/dispatch或有效域降档。
+
+独立局部fixture外，诊断隔离加载Git R6 lookup和当前shader，在同帧同buffer依次执行、old/new顺序逐帧交错；每次只重写相同field/touch，不推进transport。720p16帧每帧14,745,600B、1080p16帧每帧33,177,600B whole-field逐byte相同。局部timestamp P50/P95：720p旧44.354/46.066→新2.194/3.486ms；1080p旧95.558/98.177→新4.886/6.298ms。主因是删反复恢复/动态访问，不声称已测register spill或实际DRAM。旧shader仅`.local`诊断快照，不留生产A/B owner。
+
+**Cost Card。** active list ADD4Np，header ADD64B、indirect/常量几十B；compact读valid4Np、写4Lprobe、prefix/barrier与每非空组一次atomic。0/50/100% valid的方向工作0/0.5NpD/NpD，D不变；100%覆盖compact为真实额外税。mapping REMOVE8NpD，net work减少`8NpD-4Np-64`：Cornell tile12/D64时720p3,261,296B、1080p7,315,136B；实验屋原tile12/D16分别796,016B/1,785,536B。新增1compact＋每probe批次两次count（request/post），actual query/work随GPU count，CPU空window编码仍在。capabilities创建前检查16SSBO、64lane、实际project shared/工作组/dispatch；完整4K tile8/D64 request/mapping仍约191,565,312B，超过128MiB必须拒绝，不能因mapping减半谎称全profile都能4K。4K tile12/D16可准入只是另一显式配置，不作降档替代。
+
+project共享80B/lane：D16为1280B、D64/256为5120B；先max归约再完整SH/second归约，HDR代价真实计入。1024全有效probe独立交错8个保留样本：D16旧0.0177→新0.0264ms、D64旧0.0586→新0.0806ms、D256旧0.2152→新0.1349ms。最初固定64lane的D16约0.065ms，按实际D收窄后约0.026ms；保原失败与测量，不宣称所有D提速。低D有界ADD换完整HDR矩/合作归约与维护一致性；本轮净收益主要是lookup与剔除无效query，而不是此小kernel。没有为微秒级低D税恢复另一串行生产路径。
+
+720p/1080p Cornell Gather owned分别66,260,728/122,504,008B，另query private524,704B；source分别3,686,400/8,294,400B，历史与reprojected residual仍完整。实际有效probe4969/11130（能力6420/14400），全D64实际318016/712320ray对上界410880/921600；实验屋有效6279/13729，原D16实际100464/219664，不把D16与Cornell D64比较为提速。全场景当前SCGI owned（world/Gather）：Cornell720p61,230,504/128,015,936B、1080p116,526,504/239,555,216B；实验屋61,579,208/119,266,944B、116,875,208/219,405,264B。不含driver/借用纹理/退休query/目录，以各证据排除项为准。
+
+**真实整链与数值验证。** GPU串行，fresh build:test。`scgi-r7`真实compact/count/ray/project：65probe含尾组，0/50/100%有效，D1/7/64/256，独立f64非恒定signed输入、每三方向missing、HDR1e30、时域相同/阶跃/翻负/零、physical variance/scale与confidence，含保HDR scale的精确零variance、故意poison active count的overflow/canary；全部有效方向恰一次。归一coeff容差3e-6、temporal6e-6、variance2e-5，不放宽原断言。
+
+- `scgi-filter`独立非恒定center0.01/position-cone/归一、A0A1A2/HDR/2segment/odd完整写和thin/bin/grid边界通过；新增11个完整dependency lane逐一max-u32 mismatch全部拒绝。表示优化没有丢语义。
+- `scgi-gather`真实房间/Native source/软件阴影/Gram/project/interpolate、full/stripe/remap逐byte、freeze/启停/odd resize/motion/lighting/geometry/device recovery/abort通过；8帧period4 reused6/updated2、静止AA reused5/updated3。abort保持旧owner camera snapshot，重试或owner replacement由当前owner正确提交；另contract直接验证捕获后晚变更、abort/retry和稳定projection变化。
+- 相同新world输入的32probe×8192spp独立解析box visibility＋published source近场参考：world-only RMSE0.06704439475→withGather0.04339260504，约35.3%降低；和R6数值相同，说明执行改造保能力，不是整场path-traced GI truth。另8192方向project对262144spp独立近接触积分通过。没有声称全场所有像素都改善。
+- `scgi-gather-materials`17帧真实max16SSBO/16sampled、VT/MASK/custom/normal/coat/Unlit/HDR/太阳VSM/AO/SSSR/FSR/rigid/abort全部route通过；825个请求全部Native preparation，qualified810/missing15、合法visibility复用790，不把missing强行复用。
+- 完整`scgi-production --timeout420000`通过（最终lookup版亦重跑），含4096×2160实际跨segment、full/stripe/remap数值、满绑定/材质组合、pre-submit abort/retry、提交后通知异常、local overflow、scene switch/release、pending resize/cancel retry、device loss/recovery与最后lease释放。summary frame5是recovery后计数，非整个宿主只跑5帧。R4 timeout/R6主机内存失败保留，但该完整宿主资格现有新通过，未恢复旧owner。
+
+Engine/Cornell/实验屋typecheck，40项直接合同/FrameProgram、Cornell Vite production build通过；保既有codec `node:module` externalize/chunk-size warning。docs-verify与diff-check在提交前执行。未为既有无关模块跑全仓suite。
+
+**完整场景与探索性成本。** 原Cornell8实例/290tri、point100cd/exposure1；既有实验屋39实例/1324tri、原四房间/球/薄隔板/门/发光片，保其sun/sky/exposure8与原boundedU256/hemi16/connect2/pool32、D16（不改成Cornell采样）；两者720p/1080p internal1。Cornell每尺寸233提交、实验屋每尺寸435提交，warm48/64后短/长/交错窗口；每帧真实pass timestamp sum/span后求P50/P95，176＋304个测量帧及全部慢帧保留。cold初始化单独状态/工作，不混入warm百分位；这些不是正式加载时延资格。
+
+设备GTX1650Ti4GB、driver581.42、Chrome156.0.8078.76；原窗口多84～87°C、最高观察89°C，后续paired81/83°C，其他桌面进程未隔离，不能作为固定频率正式PERF/跨GPU结论。下表是完整frame已标记GPU区间跨度，不是FPS或把各pass中位数相加；不含CPU排队/显示等待。
+
+| 原场景/配置 | 720p span P50/P95 ms | 1080p span P50/P95 ms |
+|---|---|---|
+| Cornell all-active world warm | 13.65 / 17.71 | 28.47 / 30.47 |
+| Cornell world 24帧长窗口 | 14.51 / 15.65 | 30.63 / 32.17 |
+| Cornell Gather period4 | 15.50 / 24.42 | 34.81 / 54.09 |
+| Cornell Gather period1 | 24.85 / 26.31 | 55.51 / 59.13 |
+| 实验屋原bounded world warm | 26.11 / 30.44 | 55.06 / 57.26 |
+| 实验屋world 24帧长窗口 | 28.56 / 30.57 | 56.48 / 58.44 |
+| 实验屋Gather period4 | 30.99 / 41.51 | 59.48 / 80.23 |
+| 实验屋Gather period1 | 40.23 / 43.18 | 81.35 / 82.24 |
+| 实验屋all-active（仍hemi16，不同work） | 44.53 / 50.11 | 76.06 / 78.00 |
+
+world warm Cornell720p/1080p分区P50：anchors0.29/0.75、完整filter2.33/5.70、estimator0.69/0.81、query约1.52/1.76、Native winner3.28/8.74、FSR1.75/4.37ms；sum逐frame统计12.62/27.00，attemptWall2.85/2.64ms（准备/编码墙钟，不是CPU busy）。实验屋相同分区0.40/1.01、5.46/12.91、0.68/0.77、2.21/2.63、10.63/24.95、1.88/4.67ms。warm AS working-set kernel约0.01ms，冷建/动态AS不能由此忽略；source和query包含在各实际pass，不把Gather kernel总和当完整增量。Cornell period1 Gather kernels约3.53/9.38ms，query约5.54/11.37ms、Native也增加，明确不是免费效果。
+
+project按D收窄后的Cornell再次96测量帧接线：world13.76/30.26ms、period4 16.20/33.65ms、period1 24.33/55.89ms（P50）；1080p交错world24.73ms展示thermal/运行状态波动，保留而不挑最优报成绩。零variance连续极限仅修物理零，最终真实Gather/oracle/满材质回归通过，未据同数值重跑所有长窗口。实验屋emitter移动并熄灭、离屏blocker、薄隔板/contact、门开合、彩墙材质revision、roughness，以及overview/dark/emissive/corridor/contact相机切换均实际完整画面/状态、无GPU errors；Cornell近/远/运动与light step、AA/Gather/AO/all-active/bounded亦通过。动态截图只证明接线/行为可观察，不证明全场时间误差/薄面光照已正式收敛。
+
+**资源峰值/退休。** 原场景world↔Gather/profile replacement：Cornell Runtime观察peak75,777,024B/149,505,024B，实验屋76,179,968B/149,907,968B；最后pending null、Runtime retired0。引擎allocatedBytes观察最大Cornell226,772,936/474,334,404B、实验屋234,501,432/481,614,476B；transientPool观察126.7/285.2MB量级，属于不同计账字段，不能盲相加为显存。snapshot live/peak：Cornell1008/2016B、实验屋4480/8960B。NVIDIA系统memory.used观察到约2.2GiB且含桌面/browser/driver，其非独占峰/renderer精确驻留；没有用它承诺4GB复杂全效果能力。完整device/recovery/consumer retirement另由production oracle覆盖，不仅根据采样retired0推导无泄漏。
+
+**失败保留与诚实边界。** `.local/scgi-r7-*`保原失败/输入/截图/报告。实现问题：project atomic-dependent早退违反barrier uniformity，改exact indirect workgroup数量后删除早退；审查补HDR绝对epsilon下溢的零variance连续极限与数值测试。夹具问题：3840×2160 compact field仍可单128MiB binding，改4096宽保持原“必须分片”断言；错误认为4K tile8/D64因mapping减半可准入，真实191.6MB仍拒绝，合同恢复拒绝并另测可准入配置；abort重试可能替换Gather owner，测试改读实际当前owner而非已退休对象；诊断读关掉的Gather stale buffer导致device lost，修脚本owner/设置资格后原矩阵重跑；诊断旧shader相对import/容量/语法失败不当生产错误。没有放宽tolerance、吞GPU错误或缩最终场景。
+
+**结论与停止点。** R7执行产品/所有直接消费者、完整主链/组合生命周期和必要成本检查关闭，SCGI重构实施到此停止，不自动进入下一模块。lookup有同输入逐byte＋交错测量的大幅局部收益；Gather保原近场能力且修静止AA伪更新/无效方向工作，低D合作project税及周期transport长尾明确保留。当前图仍有边缘暗点、噪声、有限cache支持和inside拒绝；主表面point shadows仍未实现，Cornell接触阴影不能由GI弥补。实验屋1080p/full profile仍慢，未达极致实时/AAA最终目标。未运行Unity Compute同条件画质/帧时、全场独立path-traced reference、正式热稳频率/OS独占驻留/最终全Renderer evidence，不能写源效果/性能等价或更好。上述目标明确未达成，不将本次重构关闭等同最终质量/性能资格；后续若继续改善，应从这些实测瓶颈与画面残余另行定方案，不增加隐式cache/额外灯/加厚墙掩盖。

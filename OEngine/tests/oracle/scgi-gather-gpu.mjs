@@ -91,7 +91,7 @@ async function checkSource(lab) {
   let mapped = 0,
     produced = 0;
   for (let direction = 0; direction < owner.plan.raysPerFrame; direction++) {
-    const sourceId = work[layout.mapping + direction * 4];
+    const sourceId = work[layout.mapping + direction * 2];
     if (sourceId !== 0) {
       mapped++;
       assert.ok(unique.has(sourceId - 1), "every mapping resolves a requested source");
@@ -712,7 +712,12 @@ async function checkGatherProjection(device) {
   const params = buffer(settings, true),
     output = buffer(stats),
     previous = buffer(stats),
-    input = buffer(samples);
+    input = buffer(samples),
+    work = buffer(new Uint32Array(plan.work.bytes / 4));
+  const active = new Uint32Array(plan.work.bytes / 4);
+  active[18] = probes;
+  for (let i = 0; i < probes; i++) active[plan.work.activeProbes + i] = i;
+  device.queue.writeBuffer(work, 0, active);
   const run = async () => {
     device.queue.writeBuffer(output, 0, stats);
     const encoder = device.createCommandEncoder(),
@@ -726,11 +731,12 @@ async function checkGatherProjection(device) {
           { binding: 0, resource: { buffer: params } },
           { binding: 3, resource: { buffer: output } },
           { binding: 4, resource: { buffer: previous } },
-          { binding: 8, resource: { buffer: input } }
+          { binding: 8, resource: { buffer: input } },
+          { binding: 21, resource: { buffer: work } }
         ]
       })
     );
-    pass.dispatchWorkgroups(1);
+    pass.dispatchWorkgroups(probes);
     pass.end();
     device.queue.submit([encoder.finish()]);
     const result = new Float32Array(await readBuffer(device, output));
@@ -1031,6 +1037,22 @@ export async function runScgiGatherGpuOracle() {
     );
   }
   assert.ok(reused > 0 && updated > 0, "period4 executes both transport and reuse");
+  renderer.temporal_jitter_enabled = true;
+  let aaReuse = 0,
+    aaUpdates = 0;
+  for (let i = 0; i < 8; i++) {
+    await lab.tick();
+    if (lab.frame.scgi.gather.updateTransport) {
+      aaUpdates++;
+    } else {
+      aaReuse++;
+    }
+  }
+  assert.ok(
+    aaReuse >= 4 && aaUpdates > 0,
+    `stationary jitter must not force Gather: ${aaReuse}/${aaUpdates}`
+  );
+  renderer.temporal_jitter_enabled = false;
   lab.camera.transform.position.x += 0.1;
   lab.camera.update();
   await lab.tick();
@@ -1100,6 +1122,9 @@ export async function runScgiGatherGpuOracle() {
     }
   };
   const role = owner.role;
+  const committedCamera = [...owner.committedCamera];
+  lab.camera.transform.position.x += 0.17;
+  lab.camera.update();
   const frameCount = renderer.frame_count;
   let aborted = false;
   const deadline = performance.now() + 90000;
@@ -1114,8 +1139,22 @@ export async function runScgiGatherGpuOracle() {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   assert.equal(owner.role, role, "abort cannot advance screen role");
+  assert.deepEqual(
+    [...owner.committedCamera],
+    committedCamera,
+    "abort cannot advance stable camera dependency"
+  );
   assert.equal(renderer.frame_count, frameCount);
   await lab.tick();
+  assert.equal(
+    lab.frame.scgi.gather.updateTransport,
+    true,
+    "retry must still observe the uncommitted camera change"
+  );
+  assert.deepEqual(
+    [...lab.frame.scgi.gather.owner.committedCamera.slice(0, 16)],
+    [...lab.camera.view_matrix]
+  );
   renderer.setSurfaceCacheGiSettings({ gather: false });
   await lab.tick();
   assert.equal(lab.frame.scgi.gather, null);
@@ -1158,7 +1197,15 @@ export async function runScgiGatherGpuOracle() {
     math,
     projection,
     interpolation,
-    periodic: { reused, updated, ordinaryMotion: true, invalidation: true, staleRequestsSuppressed: true },
+    periodic: {
+      reused,
+      updated,
+      aaReuse,
+      aaUpdates,
+      ordinaryMotion: true,
+      invalidation: true,
+      staleRequestsSuppressed: true
+    },
     source,
     exactPreparation,
     reference,
