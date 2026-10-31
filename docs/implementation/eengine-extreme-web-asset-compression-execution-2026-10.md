@@ -20,6 +20,9 @@ verifies:
     - examples/modules/hello-hdr-gltf/index.html
     - examples/integrated/dungeon-warkarma-texture-compression/cooked-scene.ts
     - examples/lib/cooked-scene.ts
+    - examples/modules/xegtao-living-room/cook.mjs
+    - examples/modules/xegtao-living-room/README.md
+    - examples/tests/living-room-cook.test.mjs
 ---
 
 # 极致 Web 资产压缩：移植与 Clean-Cut 执行文档
@@ -616,3 +619,17 @@ Product，保留仅 IBL、GT7 默认和现有采样/画质。对照部署的 thr
 切换旧 roughness/metallic debug view 触发缺 producer 失败，原诊断保留，不将这些
 debug 截图计为验证。记录在 .local/validation/hello-startup-{before,after,final}、
 hello-three-reference、hello-startup-no-local-candidate。
+
+## 14. 2026-11-01 Web Dungeon 图像容量修复与 living-room 缺源阻塞
+
+本轮针对当前用户入口的原始 GLB 导入与全示例构建，不重开 E5 质量搜索，也不改变离线固定 High、AVIF 或 GPU BC 算法。完整 Dungeon 源为 `examples/assets/three/rendering-lab/dungeon_warkarma.glb`，SHA256 `cac0fc8c16d107e7ac4e69efde89c2cb6ef4bc66c34456a4dd0923218e5aafb1`，7,990,584B、798 primitive/instance、25 个材质/图像引用。首图 `Wall_Dark_Blue_metallicRoughness` 的原 WebP 为 241,196B，但旧 canonical PNG 固定 filter None 后为 4,490,290B，超过现行 4MiB/item；这是无损中间包装缺少行预测，不是允许缩图、拆掉 runtime mip 的完整 base image 或提高预算的理由。
+
+`ImageTextureImport::encodeCanonicalPng` 改用 PNG 标准 Up 预测，再交现有 `CompressionStream("deflate")`；按模256相减，首行预测0。完整 RGBA、straight alpha、尺寸、通道和 mip 语义不变，tool identity 更新为 `web-canonical-png-up-v2`，不兼容旧 recipe/cache。来源与本地表达边界见 [来源账本](../porting/renderer.md)。所有 encoded/item、2048²/item、工作信用与驻留预算保持原值；随机不可压缩项仍必须拒绝。
+
+**Cost Card：** 仅冷 CPU 编码对每个 canonical byte 多一次上一行读取（首行除外）与减法，复用原 rows 分配，不新增 image-sized 暂存；DEFLATE 输入长度不变，压缩耗时/输出量依数据而定，不宣称任意输入都更小。新增 GPU bytes/ALU/dispatch/submit、长期 owner 和稳定帧工作均为0。没有通过降质量、减 mip、减实例或放宽容量换通过。
+
+**实际验证：** 新增3项 canonical PNG contract，独立 zlib inflate/逆 Up 按 byte 比较 NPOT、1×1、透明 RGB、alpha 边界与溢出回绕；完整2048² Web导入验证原 None 超界、新包装在原预算内、所有像素不变且保留一个完整 runtime base item；超界项仍在持久化前拒绝。引擎 `npm test` 包含新鲜 production build、build:test 与全库 **923/923通过，0 skip/cancel**；validation build通过，示例测试 **24/24通过**。日志位于忽略目录 `.codex-temp/asset-repair-{full-tests,validation-build,examples-tests}.log`。
+
+真实 GPU `texture-renderer` 在1920×1080运行完整 Dungeon，等待全部798实例/25材质而非首个可见cut，累计50个实际提交帧。25 authored图像引用的尺寸均2048²、12mip；原图3/4内容相同，24个唯一GPU resident owner合计25个引用，全部 minimumResidentMip=0，释放后 resident/retiring均0，GPU错误为空。oracle按当前CPU/GPU readiness与内容共享合同修正旧夹具，不创建新上传owner。独立 `image-texture-transcode` 也通过14产品/22items、56 donor block/mip byte比较、682 exact coverage byte检查及原abort/fence/retry/cancel/device-loss断言；仅属既有本地evaluation，不升级分发、画质或正式性能资格。原失败现场及最终结果保留于 `.codex-temp/asset-repair-dungeon-gpu-{1..5}.json` 与 `asset-repair-image-transcode-gpu.json`。
+
+**按用户确认暂不继续的示例资源线：** 全示例 typecheck通过，`npm --prefix examples run build` 仍在 `xegtao-living-room-assets` 失败：缺 `examples/modules/xegtao-living-room/assets/cooked/scene.materials.json`。原始 `living_room_2_extended.glb`（SHA256 `ca63016604a24a317ed452c7194bbcc3fb7f7c3af2f233a933ba9027aa7e758e`）及完整历史cooked闭包在当前工作区/预期scratch均不存在，`scene-info.json`只是历史receipt，不能据此重建内容。生成脚本现接受显式原件路径并在任何写入前校验固定源hash；缺源/错源测试确认不改发布metadata，README说明真实前置。用户于2026-11-01确认本轮不再处理该示例资源线，允许提交已验证的修复与生成入口检查；这不表示全示例build或living-room真实GPU检查通过。后续若继续，仍需提供原件或完整cooked包，沿现有完整cook→closure/hash验证→发布链恢复。没有替代场景、伪造manifest、从构建中排除示例或缩内容，也不以Dungeon结果代替living-room验证。

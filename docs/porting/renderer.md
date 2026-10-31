@@ -13,6 +13,7 @@ verifies:
     - docs/implementation/eengine-vsm-quality-execution-2026-10.md
     - docs/design/eengine-extreme-web-asset-compression-2026-10.md
     - engine/src/assets/codec/ImageTextureCook.ts
+    - engine/src/assets/codec/ImageTextureImport.ts
     - engine/src/assets/geometry-product/GeometryProductResidentAttributes.ts
     - engine/tools/asset-core/vendor/meshoptimizer/source.json
     - tools
@@ -2259,3 +2260,9 @@ XeGTAO `a5b1686c7ea37788eeb3576b5be47f7c03db532c`（MIT），`ambient_occlusion.
 | Filament `d45158c6f175726a33b1236858fa3948c5d8dbb5` (Apache-2.0) `surface_ambient_occlusion.fs::SpecularAO_Cones` | `specular_ambient_occlusion` → base/coat GTSO → environment 与 receiver response/baseline | 采用同源 cap/cone 数学，perceptual先平方成alpha、再按 donor smoothstep(.01,.09,alpha)；各lobe使用自己的reflection/roughness；中性1严格返回1；保留本地single-scatter DFG，不称整套Filament或XeGTAO示例BRDF移植 |
 
 范围：不移植 donor 的 direct micro-shadow/point shadow host、probe系统、整套能量补偿/specular multi-bounce 或 raytracing；第一单元不改 SCGI 近场语义。生产 scalar pack/profile 已退休，没有双路径 bridge、AO history 或新 submit。source CPU expression + 真实 GPU raw/联合filter字节和正常 Renderer receiver/颜色消费的实际结果归 AO 执行计划，不由本账本替代验证。
+
+### 2026-11-01 · Web canonical PNG 的有界无损包装
+
+Reference：W3C [PNG Second Edition, 2003-11-10](https://www.w3.org/TR/2003/REC-PNG-20031110/)，§9.2 Table 9.1的filter2/Up：编码为当前原始byte减上一行原始byte，解码为filtered byte加上一行已解码byte，均mod256，首行预测0。`ImageTextureImport::encodeCanonicalPng`是此简单规范公式的本地表达，不复制第三方encoder源码；DEFLATE继续直接复用平台`CompressionStream`。保留straight RGBA、全部通道/尺寸/mip、原PNG framing与CRC，不借canvas或有损编码改变像素。PNG tool identity更新为`web-canonical-png-up-v2`，源像素identity不变，recipe/payload identity正常失效，不做旧缓存兼容映射。
+
+该冷导入改变不涉及AVIF质量/原生encoder、Basis canonical resampler、Spark BC内核或GPU所有权。已有4MiB/item、2048²/item、encoded/temporary/replay准入保持不变，不承诺任意不可压缩输入都能装入。NPOT/straight-alpha/byte-wrap独立逆变换、2K容量回归及超界拒绝由`canonical-png.test.mjs`保护；完整Dungeon与真实BC/精确coverage的本次结果读资产压缩执行文档，不从无损包装推导BC画质或性能提升。

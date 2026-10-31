@@ -42,7 +42,10 @@ Raw 已包含 finalValuePower，显示时还原内部 1.5 编码缩放；它不�
 
 ## 重新 cooking
 
-首次已生成的本地包位于本示例 `assets/cooked/`，大资源不上传 Git。
+源 GLB 与生成的本地包不随 Git 提供；不能假定 checkout 已包含 `assets/cooked/`。
+需要用户提供原始 GLB（SHA256 `ca63016604a24a317ed452c7194bbcc3fb7f7c3af2f233a933ba9027aa7e758e`），
+放在 `examples/assets/living_room_2_extended.glb`，或通过命令参数指定其真实路径。
+脚本先核对源 hash，再生成完整包；缺源或 hash 不符不会替换已有发布资源。
 源 GLB 及完整 cooked 包必须留在本机。相机/边界元数据位于 `assets/scene-info.json`，
 启动时核对其源 hash 与 cooked 清单一致。
 
@@ -52,6 +55,9 @@ npm run cook:ao-room
 npm run typecheck:ao-room
 npm run build:ao-room
 ```
+
+源文件位于其它目录时，使用 `npm run cook:ao-room -- "D:\assets\living_room_2_extended.glb"`。
+全库 `npm run build` 也会打包此完整闭包；它不会忽略缺失资源或排除本示例。
 
 重新 cooking 沿用现有 `cook-offline-scene.mjs`：完整几何和实例，schema4 virtual image products，
 固定 High / AVIF quality 80 / speed 4，无图像尺寸缩减。
