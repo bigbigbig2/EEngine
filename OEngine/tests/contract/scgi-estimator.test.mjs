@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
-const { planScgiEstimator, SCGI_ESTIMATOR } = await import(
-  "../../.test-dist/render/gi/ScgiEstimatorLayout.js"
-);
+const { planScgiEstimator, SCGI_ESTIMATOR } =
+  await import("../../.test-dist/render/gi/ScgiEstimatorLayout.js");
 const { ScgiEstimator } = await import("../../.test-dist/render/gi/ScgiEstimator.js");
 const { ChangeSignal } = await import("../../.test-dist/core/Signal.js");
 
@@ -171,8 +170,8 @@ test("estimator abort retires safely; submitted failure quarantines rather than 
       publication: {
         deviceEpoch: 1,
         cacheComplete: true,
-        activeWorld: null,
-        candidateWorld: { buffer },
+        previousNumeric: null,
+        world: { buffer },
         privateScratch: { buffer }
       }
     };

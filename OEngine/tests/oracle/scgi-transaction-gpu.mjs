@@ -223,7 +223,7 @@ ${assignments.join("\n")}
       scgiWriteKnown(transaction, value);
       if (submit) {
         const pub = transaction.publication;
-        const world = pub.candidateWorld;
+        const world = pub.world;
         const read = observe(command, world.buffer, 0, world.plan.bytes);
         const field = observe(command, pub.candidateWorldField.segments[0].buffer, 0, 4);
         observations.push({ value, read, field, plan: world.plan, generation: observations.length + 1 });
@@ -250,33 +250,34 @@ ${assignments.join("\n")}
       check(f32[(ranges.patches.offset + 160) / 4] === observation.value + 0.25, "known A0");
       check(f32[(ranges.patches.offset + 208) / 4] === observation.value + 0.5, "known A2");
       check(u32[16] === observation.value + 3, "allocator state");
-      check(u32[ranges.bounceRequests.offset / 4] === observation.value + 7, "bounce queue");
+
       check(new Uint32Array(await observation.field())[0] === observation.value + 8, "world field");
     }
-    // Fourth frame performs only the real full-state copy, with no fixture write.
+    // Fourth frame reuses the ordered topology with no fixture write or bank copy.
     const copiedCommand = scgiCommand(graphics);
     const copied = runtime.prepare(copiedCommand, { scene: 3, view: 7 });
-    check(copied.publication.activeWorld.buffer === lastWorld.buffer, "late-bound active bank");
+    check(copied.publication.world.buffer === lastWorld.buffer, "late-bound ordered topology");
     runtime.encode(copied);
     const copiedRead = observe(
       copiedCommand,
-      copied.publication.candidateWorld.buffer,
+      copied.publication.world.buffer,
       0,
-      copied.publication.candidateWorld.plan.bytes
+      copied.publication.world.plan.bytes
     );
     copiedCommand.finish();
     const copyBytes = new Uint32Array(await copiedRead());
-    const copyPlan = copied.publication.candidateWorld.plan;
-    check(copyBytes[copyPlan.ranges.map.offset / 4] === 33, "map full copied");
+    const copyPlan = copied.publication.world.plan;
+    check(copyBytes[copyPlan.ranges.map.offset / 4] === 33, "map preserved in place");
     check(
       new Float32Array(copyBytes.buffer)[(copyPlan.ranges.patches.offset + 208) / 4] === 33.5,
-      "A2 copied"
+      "A2 preserved in place"
     );
-    check(copyBytes[16] === 36, "allocator copied");
-    check(copyBytes[copyPlan.ranges.bounceRequests.offset / 4] === 40, "bounce copied");
-    results.push(
-      "real command staging: abort/retry, 3 in flight, complete bank copy including allocator/A2/bounce"
+    check(copyBytes[16] === 36, "allocator preserved in place");
+    check(
+      copied.publication.world.buffer === lastWorld.buffer,
+      "ordered topology has one stable physical owner"
     );
+    results.push("real command staging: abort/retry, 3 in flight, ordered in-place topology/allocator/A2");
 
     const layout = new FrameGraphBindingLayout();
     const bound = bindScgiPublication(layout, { gi: firstPublication }, (bindings) => bindings.gi);
@@ -286,28 +287,25 @@ ${assignments.join("\n")}
     const worldSlot = layout.slot(
       "scgi-world-buffer",
       { gi: firstPublication },
-      (bindings) => bindings.gi.candidateWorld.buffer
+      (bindings) => bindings.gi.world.buffer
     );
     const resource = graph.import_resource("SCGI candidate", { kind: "imported" }, worldSlot);
     const pass = graph.add("SCGI publication resolve", bound, (publication, resources) => {
-      resolved = publication.candidateWorld.buffer;
+      resolved = publication.world.buffer;
       check(resources.get(resource) === resolved, "imported buffer resolves current frame");
     });
     pass.read(resource);
     pass.make_side_effect();
     const compiled = graph.compile();
     compiled.execute(new FrameGraphContext(), { gi: copied.publication });
-    check(resolved === copied.publication.candidateWorld.buffer, "cached graph resolves current publication");
+    check(resolved === copied.publication.world.buffer, "cached graph resolves current publication");
     check(resource !== undefined, "graph resource");
 
     const resizeProfile = { ...scgiProfile, width: 17, height: 9 };
     await runtime.configure(demand, resizeProfile);
     const resizeCommand = scgiCommand(graphics);
     const resized = runtime.prepare(resizeCommand, { scene: 3, view: 7 });
-    check(
-      resized.publication.activeWorld.buffer === copied.publication.candidateWorld.buffer,
-      "resize preserves world"
-    );
+    check(resized.publication.world.buffer === copied.publication.world.buffer, "resize preserves world");
     check(resized.publication.previousWorldField === null, "resize rejects screen history");
     runtime.encode(resized);
     scgiWriteKnown(resized, 44);
@@ -336,7 +334,7 @@ ${assignments.join("\n")}
     const replacementCommand = scgiCommand(graphics);
     const replacement = runtime.prepare(replacementCommand, { scene: 3, view: 7 });
     check(
-      replacement.publication.activeWorld === null,
+      replacement.publication.previousNumeric === null,
       "replacement does not read mismatched world capacity"
     );
     runtime.encode(replacement);
@@ -381,15 +379,21 @@ ${assignments.join("\n")}
     const settlementCommand = scgiCommand(graphics);
     const settlementFailure = new Error("intentional resource settlement exception");
     settlementCommand.observeSubmission({
-      submitted() { throw settlementFailure; },
-      aborted() { throw new Error("submitted settlement must not abort"); },
+      submitted() {
+        throw settlementFailure;
+      },
+      aborted() {
+        throw new Error("submitted settlement must not abort");
+      },
       failed() {}
     });
     const settlementFrame = settlementRuntime.prepare(settlementCommand, { scene: 3, view: 7 });
     settlementRuntime.encode(settlementFrame);
     scgiWriteKnown(settlementFrame, 61);
     let legacyCommitted = false;
-    settlementCommand.onFinished.addOne(() => { legacyCommitted = true; });
+    settlementCommand.onFinished.addOne(() => {
+      legacyCommitted = true;
+    });
     let settlementFailed = false;
     try {
       settlementCommand.finish();
@@ -397,8 +401,10 @@ ${assignments.join("\n")}
       settlementFailed = cause === settlementFailure;
     }
     check(settlementFailed && legacyCommitted, "resource observer fault must settle legacy owners");
-    check(settlementRuntime.activeGeneration === 1 && settlementRuntime.poisoned,
-      "all resource observers settle before failure propagation");
+    check(
+      settlementRuntime.activeGeneration === 1 && settlementRuntime.poisoned,
+      "all resource observers settle before failure propagation"
+    );
     settlementRuntime.disable();
     await settlementCommand.gpuDone;
     await drain();
@@ -409,23 +415,31 @@ ${assignments.join("\n")}
     const abortCommand = scgiCommand(graphics);
     const abortFailure = new Error("intentional resource rollback exception");
     abortCommand.observeSubmission({
-      submitted() { throw new Error("aborted settlement must not submit"); },
-      aborted() { throw abortFailure; },
+      submitted() {
+        throw new Error("aborted settlement must not submit");
+      },
+      aborted() {
+        throw abortFailure;
+      },
       failed() {}
     });
     const abortFrame = abortedRuntime.prepare(abortCommand, { scene: 3, view: 7 });
     abortedRuntime.encode(abortFrame);
     scgiWriteKnown(abortFrame, 62);
     let legacyAborted = false;
-    abortCommand.onAborted.addOne(() => { legacyAborted = true; });
+    abortCommand.onAborted.addOne(() => {
+      legacyAborted = true;
+    });
     let abortFailed = false;
     try {
       abortCommand.abort();
     } catch (cause) {
       abortFailed = cause === abortFailure;
     }
-    check(abortFailed && legacyAborted && abortFrame.state === "aborted",
-      "resource rollback fault must settle all other owners");
+    check(
+      abortFailed && legacyAborted && abortFrame.state === "aborted",
+      "resource rollback fault must settle all other owners"
+    );
     check(abortedRuntime.activeGeneration === 0, "rollback fault cannot publish candidate");
     await drain();
     abortedRuntime.destroy();
@@ -440,7 +454,7 @@ ${assignments.join("\n")}
     const invalidCommand = scgiCommand(graphics);
     const invalidFrame = validationRuntime.prepare(invalidCommand, { scene: 3, view: 7 });
     validationRuntime.encode(invalidFrame);
-    invalidCommand.gpu_encoder.clearBuffer(invalidFrame.publication.candidateWorld.buffer, 1, 4);
+    invalidCommand.gpu_encoder.clearBuffer(invalidFrame.publication.world.buffer, 1, 4);
     invalidCommand.finish();
     const error = await device.popErrorScope();
     check(error !== null, "actual asynchronous GPU validation fault");
@@ -459,8 +473,13 @@ ${assignments.join("\n")}
     // can still report its own successful disposal and error scopes.
     const adapter = await navigator.gpu.requestAdapter();
     check(adapter !== null, "secondary loss adapter");
-    check(adapter.limits.maxStorageBuffersPerShaderStage >= 13, "loss fixture requires mixed geometry bindings");
-    const lostDevice = await adapter.requestDevice({ requiredLimits: { maxStorageBuffersPerShaderStage: 13 } });
+    check(
+      adapter.limits.maxStorageBuffersPerShaderStage >= 13,
+      "loss fixture requires mixed geometry bindings"
+    );
+    const lostDevice = await adapter.requestDevice({
+      requiredLimits: { maxStorageBuffersPerShaderStage: 13 }
+    });
     const lostGraphics = scgiGraphics(lostDevice);
     const lostRuntime = new ScgiRuntime(lostDevice, 10);
     try {

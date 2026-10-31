@@ -29,8 +29,7 @@ currentSlice:
   title: SCGI spatial ownership, source behavior and compact reconstruction
   status: active
   goal: >-
-    Prepare the user-requested SCGI reconstruction design and execution pair;
-    production implementation starts only with the subsequent unit authorization.
+    Execute the user-authorized SCGI reconstruction in complete architecture units.
     Preserve source algorithm semantics and correct WebGPU ownership without
     treating the three.js scene as a GI benchmark. Unit states and results live
     only in the execution authority.

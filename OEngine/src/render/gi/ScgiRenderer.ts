@@ -63,7 +63,7 @@ export class ScgiRenderer {
 
   constructor(
     private readonly graphics: GraphicsContext,
-    readonly deviceEpoch: number,
+    readonly deviceEpoch: number
   ) {
     this.runtime = new ScgiRuntime(graphics.device, deviceEpoch, graphics.resource_accounting);
   }
@@ -84,6 +84,7 @@ export class ScgiRenderer {
       queryArenas: this.scenes.current?.arenas.length ?? 0,
       estimator,
       invalidationBytes: invalidation,
+      cache: this.cache?.cost,
       gather: this.gather?.cost,
       currentOwnedBytes:
         runtime.totalBytes +
@@ -92,7 +93,7 @@ export class ScgiRenderer {
         invalidation +
         (this.gather?.cost.ownedBytes ?? 0) +
         (this.gather?.cost.queryPrivateBytes ?? 0),
-      note: "Excludes borrowed geometry/textures, retired query/estimator generations, directory and driver allocations",
+      note: "Excludes borrowed geometry/textures, retired query/estimator generations, directory and driver allocations"
     };
   }
 
@@ -125,7 +126,7 @@ export class ScgiRenderer {
         this.voxelSize = settings.voxelSize;
       },
       aborted: () => {},
-      failed: () => {},
+      failed: () => {}
     });
     const assertPreparing = (): void => {
       if (this.stopped || command.closed) {
@@ -143,7 +144,7 @@ export class ScgiRenderer {
       },
       failed: () => {
         this.runtime.poison(new Error("SCGI submission failed"), this.deviceEpoch);
-      },
+      }
     });
     const worldChanged = this.scenes.current?.runtime !== world;
     if (worldChanged) {
@@ -152,7 +153,7 @@ export class ScgiRenderer {
     const camera = [
       view.camera.camera.transform.matrix[12]!,
       view.camera.camera.transform.matrix[13]!,
-      view.camera.camera.transform.matrix[14]!,
+      view.camera.camera.transform.matrix[14]!
     ] as const;
     const configuration = JSON.stringify([
       width,
@@ -164,7 +165,7 @@ export class ScgiRenderer {
       settings.requests,
       settings.bounceRequests,
       settings.batchRays,
-      world.virtualGeometry !== null,
+      world.virtualGeometry !== null
     ]);
     if (this.configuration !== configuration) {
       const plan = await this.runtime.configure(
@@ -178,14 +179,14 @@ export class ScgiRenderer {
           updates: settings.updates,
           requests: settings.requests,
           bounceRequests: settings.bounceRequests,
-          rayBatch: settings.batchRays,
-        },
+          rayBatch: settings.batchRays
+        }
       );
       assertPreparing();
       [this.cache, this.anchors, this.filter] = await Promise.all([
         ScgiCache.create(command.device, plan!),
         ScgiAnchors.create(command.device, plan!, world.virtualGeometry !== null),
-        ScgiFilter.create(command.device, plan!),
+        ScgiFilter.create(command.device, plan!)
       ]);
       assertPreparing();
       this.configuration = configuration;
@@ -217,8 +218,8 @@ export class ScgiRenderer {
         ? cut
         : geometryQueryCut(
             cut.descriptor,
-            cut.assets.map(() => ({ active: false, domain: null, maximumError: 0 })),
-          ),
+            cut.assets.map(() => ({ active: false, domain: null, maximumError: 0 }))
+          )
     );
     if (query !== null) {
       // Revision mismatch is a normal new snapshot, not an exception hidden by
@@ -245,7 +246,7 @@ export class ScgiRenderer {
           maximumBytes: settings.queryMaximumBytes,
           queryCuts: cuts,
           workingSet: { voxelSize: settings.voxelSize, receiver: camera },
-          subgroup: command.device.features.has("subgroups"),
+          subgroup: command.device.features.has("subgroups")
         },
         world,
         this.graphics.gpu_scene,
@@ -253,7 +254,7 @@ export class ScgiRenderer {
         this.graphics.resource_accounting,
         command,
         undefined,
-        this.scenes.current ?? undefined,
+        this.scenes.current ?? undefined
       );
       if (this.stopped || command.closed) {
         candidate.destroy();
@@ -283,6 +284,8 @@ export class ScgiRenderer {
       }
       this.invalidation = invalidation;
     }
+    await this.invalidation.prepareRepresentatives(this.runtime.currentPlan!);
+    assertPreparing();
     const estimatorKey = JSON.stringify([
       configuration,
       settings.hemisphereSamples,
@@ -291,7 +294,7 @@ export class ScgiRenderer {
       settings.maximumLights,
       settings.multiBounce,
       input.authoredEnvironment,
-      input.physical !== null,
+      input.physical !== null
     ]);
     const environment = input.authoredEnvironment
       ? ("authored-preserve-asset" as const)
@@ -312,13 +315,13 @@ export class ScgiRenderer {
       environmentScale: 1,
       environmentEpoch: Math.max(
         1,
-        input.physical?.queryGeneration ?? input.lights.authoredIbl.publicationRevision,
+        input.physical?.queryGeneration ?? input.lights.authoredIbl.publicationRevision
       ),
       lightingEpoch: Math.max(1, input.lights.publicationRevision),
       multiBounce: settings.multiBounce,
       powerSampling: true,
       normalCosine: 0.9,
-      planeDistanceScale: 0.02,
+      planeDistanceScale: 0.02
     };
     if (
       this.estimator === null ||
@@ -341,9 +344,9 @@ export class ScgiRenderer {
           connectionSamples: settings.connectionSamples,
           lightSamples: settings.lightSamples,
           maximumLights: settings.maximumLights,
-          batchRays: settings.batchRays,
+          batchRays: settings.batchRays
         },
-        estimatorInput,
+        estimatorInput
       );
       if (this.stopped || command.closed) {
         this.estimator.destroy();
@@ -375,7 +378,7 @@ export class ScgiRenderer {
     },
     transaction: ScgiFrameTransaction,
     query: ScgiQueryScene,
-    camera: readonly [number, number, number],
+    camera: readonly [number, number, number]
   ): Promise<ScgiRendererFrame> {
     const estimatorInput = this.estimator!.input;
     const lighting = JSON.stringify([
@@ -386,14 +389,14 @@ export class ScgiRenderer {
       estimatorInput.physical?.queryGeneration ?? 0,
       query.sourceInstances.contentRevision,
       query.materials.source.revision,
-      this.queryRevisions.get(query),
+      this.queryRevisions.get(query)
     ]);
     const lightingChanged = lighting !== this.committedLighting;
     const gatherKey = JSON.stringify([
       input.settings.gatherTile,
       input.settings.gatherDirections,
       input.settings.gatherBatchRays,
-      input.settings.gatherDistance,
+      input.settings.gatherDistance
     ]);
     if (!input.settings.gather || this.gatherKey !== gatherKey) {
       this.gather?.retire();
@@ -407,7 +410,7 @@ export class ScgiRenderer {
         this.estimator!,
         input.settings,
         query.runtime.virtualGeometry !== null,
-        this.graphics.resource_accounting,
+        this.graphics.resource_accounting
       );
       if (this.stopped || input.command.closed) {
         candidate.retire();
@@ -422,14 +425,14 @@ export class ScgiRenderer {
         input.view,
         input.settings,
         camera,
-        input.previousValid && !lightingChanged && transaction.publication.previousWorldField !== null,
+        input.previousValid && !lightingChanged && transaction.publication.previousWorldField !== null
       ) ?? null;
     input.command.observeSubmission({
       submitted: () => {
         this.committedLighting = lighting;
       },
       aborted: () => {},
-      failed: () => {},
+      failed: () => {}
     });
     return {
       owner: this,
@@ -442,7 +445,7 @@ export class ScgiRenderer {
       previousValid: input.previousValid,
       lightingChanged,
       queryRevision: this.queryRevisions.get(query)!,
-      gather,
+      gather
     };
   }
 
@@ -455,7 +458,7 @@ export class ScgiRenderer {
       job.prepared.workSet.frameVertices,
       job.prepared.workSet.meshletWorkCandidate!.queue,
       job.prepared.workSet.frameInstances.records,
-      job.runtime,
+      job.runtime
     );
     const previous = view.gpu_previous_camera_state;
     this.anchors.encodeSceneAnchors(
@@ -471,7 +474,7 @@ export class ScgiRenderer {
         visibility,
         source: geometry.source,
         sourcePayload: geometry.sourcePayload,
-        product: job.runtime.virtualGeometry ?? undefined,
+        product: job.runtime.virtualGeometry ?? undefined
       },
       {
         currentView: view.camera.camera.view_matrix,
@@ -480,15 +483,20 @@ export class ScgiRenderer {
         previousProjection: previous.projection_matrix,
         previousInverseViewProjection: previous.view_projection_matrix_inverse,
         camera: frame.camera,
-        previousValid: frame.previousValid,
-      },
+        previousValid: frame.previousValid
+      }
     );
     const serial = transaction.publication.generation;
     const dirty = this.invalidation!.encode(
       transaction,
       query.sourceInstances,
       Math.max(1, query.materials.source.revision),
-      settings.voxelSize,
+      settings.voxelSize
+    );
+    this.invalidation!.encodeRepresentatives(
+      transaction,
+      query.sourceInstances,
+      query.materialPublication.data
     );
     this.cache.encode(transaction, {
       frame: serial,
@@ -497,24 +505,24 @@ export class ScgiRenderer {
       voxelSize: settings.voxelSize,
       bounceEnabled: settings.multiBounce,
       evictionAge: 120,
-      moveBudget: 64,
       normalCosine: 0.9,
       planeDistanceScale: 0.02,
       updateAge: 8,
       varianceThreshold: 0.1,
-      gpuDirty: dirty,
+      gpuDirty: dirty
     });
     this.anchors.encodeSeeds(transaction, {
       distance: settings.voxelSize * 0.02,
       normalCosine: 0.9,
-      tangentDistance: settings.voxelSize,
+      tangentDistance: settings.voxelSize
     });
     frame.estimator.encode(transaction, {
       view: view.camera.camera.view_matrix,
       camera: frame.camera,
       coneWidth: 0,
-      coneSpread: 2 / (transaction.publication.extent[1] * Math.abs(view.camera.projection_matrix[5]!)),
+      coneSpread: 2 / (transaction.publication.extent[1] * Math.abs(view.camera.projection_matrix[5]!))
     });
+    this.cache.encodeBounce(transaction);
     this.filter.encode(transaction, surfaceCacheGiFilter(settings, serial, frame.queryRevision));
     transaction.command.diagnostics?.hostFact("gi.queryRevision", frame.queryRevision);
     transaction.command.diagnostics?.hostFact("gi.historyInputValid", Number(frame.previousValid));

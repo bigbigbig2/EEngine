@@ -1,665 +1,525 @@
 import { ScgiRuntime } from "../../.test-dist/render/gi/ScgiRuntime.js";
 import { ScgiCache } from "../../.test-dist/render/gi/ScgiCache.js";
+import { ScgiInvalidation } from "../../.test-dist/render/gi/ScgiInvalidation.js";
+import { packGpuInstanceRecord } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import { ScgiFilter } from "../../.test-dist/render/gi/ScgiFilter.js";
 import { packScgiRecord } from "../../.test-dist/render/gi/ScgiAbi.js";
-import { scgiCacheRequestWgsl } from "../../.test-dist/shaders/scgi_cache.js";
-import { scgiGraphics, scgiCommand, scgiProfile } from "./scgi-fixture.mjs";
+import { scgiGraphics, scgiCommand } from "./scgi-fixture.mjs";
 
 const check = (condition, message) => {
   if (!condition) throw new Error(message);
 };
-const demand = { enabled: true, hasGeometry: true, hasLitMaterials: true };
-const baseSettings = {
+const settings = {
   originEpoch: 1,
   camera: [0, 0, 0],
   voxelSize: 1,
   bounceEnabled: true,
-  evictionAge: 100,
-  moveBudget: 0,
+  evictionAge: 3,
   normalCosine: 0.9,
-  planeDistanceScale: 0.1,
-  updateAge: 4,
-  varianceThreshold: 1,
+  planeDistanceScale: 0.02,
+  updateAge: 1,
+  varianceThreshold: 1
 };
-
-function request(position, normal = [0, 0, 1], rank = 0, identity = 7) {
+const filterSettings = {
+  geometryEpoch: 1,
+  filterEpoch: 1,
+  spatial: false,
+  post: false,
+  spatialTaps: 0,
+  lookupTaps: 0,
+  spatialRadius: 1,
+  lookupRadius: 1,
+  normalCosine: 0.9,
+  planeDistanceScale: 0.02,
+  shortHysteresis: 0.5,
+  longHysteresis: 0.98,
+  postHysteresis: 0.9,
+  driftScale: 0.25,
+  maximumCount: 4096,
+  maximumAge: 120,
+  invalidDecay: 0.8,
+  revisionDecay: 0.5
+};
+function request(x = 0.25, revision = 1, primitive = 0, z = 0.25, instance = 1) {
   return packScgiRecord("request", {
-    positionRadius: [...position, 0],
-    normal,
+    positionRadius: [x, 0.25, z, 0],
+    normal: [0, 0, 1],
     source: 0,
-    identity: new Uint32Array(12).fill(identity),
-    cellRankPixelStatus: [0, rank, 0, 0],
-    identityTail: [0, 0, 0, 0],
+    identity: [instance, 1, 0, 1, 1, 1, 1, 1, 0, 0, revision, 0],
+    cellRankPixelStatus: [0, 0, 0, 1],
+    identityTail: [primitive, 0, 0, 0]
   });
 }
-
-// Independent integer spatial model. Does not import the production shader or
-// its address helper; verifies cell↔patch, semantic identity and complete state.
-function expectedCell(position, normal, settings, profile) {
-  const d = Math.abs(normal[0]) + Math.abs(normal[1]) + Math.abs(normal[2]);
-  let [x, y, z] = normal.map((v) => v / d);
-  if (z < 0) [x, y] = [(1 - Math.abs(y)) * (x < 0 ? -1 : 1), (1 - Math.abs(x)) * (y < 0 ? -1 : 1)];
-  const bin = Math.min(3, Math.floor((y * 0.5 + 0.5) * 4)) * 4 + Math.min(3, Math.floor((x * 0.5 + 0.5) * 4));
+// Independent f64 cell model, literal rotation/profile rules, no production helper.
+function cellFor(position, profile, camera = [0, 0, 0], voxel = 1) {
+  const n = [0.888, 0.41629, 0.19536];
+  const d = n.reduce((sum, v) => sum + Math.abs(v), 0);
+  const bin =
+    Math.min(3, Math.floor(((n[1] / d) * 0.5 + 0.5) * 4)) * 4 +
+    Math.min(3, Math.floor(((n[0] / d) * 0.5 + 0.5) * 4));
   for (let c = 0; c < profile.cascades; c++) {
-    const scale = settings.voxelSize * 2 ** c;
-    const coordinate = position.map((v) => Math.floor(v / scale));
-    const origin = settings.camera.map((v) => Math.floor(v / scale) - Math.floor(profile.resolution / 2));
-    if (coordinate.every((v, i) => v >= origin[i] && v < origin[i] + profile.resolution)) {
-      const mod = coordinate.map((v) => ((v % profile.resolution) + profile.resolution) % profile.resolution);
-      return (
-        (c * profile.resolution ** 3 + (mod[0] * profile.resolution + mod[1]) * profile.resolution + mod[2]) *
-          16 +
-        bin
-      );
-    }
+    const size = voxel * 2 ** c,
+      radius = size * (profile.resolution * 0.5 - 0.5);
+    if (position.reduce((sum, v, i) => sum + (v - camera[i]) ** 2, 0) >= radius ** 2) continue;
+    const coord = position.map((v) => Math.floor(v / size));
+    const mod = coord.map((v) => ((v % profile.resolution) + profile.resolution) % profile.resolution);
+    return (
+      (c * profile.resolution ** 3 + (mod[0] * profile.resolution + mod[1]) * profile.resolution + mod[2]) *
+        16 +
+      bin
+    );
   }
   return 0xffffffff;
 }
 
 export async function runScgiCacheGpuOracle(device) {
-  const graphics = scgiGraphics(device);
-  const runtimes = [];
-  const results = [];
-  let submitted = 0;
-  const costs = [];
-  const create = async (profile) => {
-    const runtime = new ScgiRuntime(device, runtimes.length + 1);
-    runtimes.push(runtime);
-    const plan = await runtime.configure(demand, profile);
-    const cache = await ScgiCache.create(device, plan);
-    return { runtime, plan, cache, profile };
-  };
-  const step = async (state, frame, requests = [], options = {}) => {
-    const started = performance.now();
-    const command = scgiCommand(graphics);
-    const timing = options.measure ? device.createQuerySet({ type: "timestamp", count: 2 }) : null;
-    const timingResolve = timing
-      ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC })
-      : null;
-    const timingRead = timing
-      ? device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
-      : null;
-    let dispatches = 0;
-    const beginCompute = command.beginComputePass.bind(command);
-    command.beginComputePass = (...args) => {
-      dispatches++;
-      if (timing && (dispatches === 1 || args[0]?.label === "SCGI/cache/finish")) {
-        args[0] = {
-          ...args[0],
-          timestampWrites: {
-            querySet: timing,
-            ...(dispatches === 1 ? { beginningOfPassWriteIndex: 0 } : { endOfPassWriteIndex: 1 }),
-          },
-        };
-      }
-      return beginCompute(...args);
+  const graphics = scgiGraphics(device),
+    owners = [],
+    invalidators = [],
+    resources = [],
+    results = [];
+  let submissions = 0;
+  async function create(overrides = {}) {
+    const profile = {
+      width: 7,
+      height: 5,
+      resolution: 8,
+      cascades: 2,
+      patches: 8,
+      requests: 16,
+      bounceRequests: 4,
+      updates: 4,
+      rayBatch: 8,
+      ...overrides
     };
-    const transaction = state.runtime.prepare(command, { scene: 1, view: 1 });
-    state.runtime.encode(transaction);
-    const { publication } = transaction;
-    const world = publication.candidateWorld;
-    const scratch = publication.privateScratch;
-    const settings = { ...baseSettings, frame, ...options.settings };
-    const regions = [];
-    if (requests.length) {
-      const bytes = new Uint8Array(requests.length * 112);
-      requests.forEach((value, i) => bytes.set(value, i * 112));
-      regions.push({
-        destination: scratch.buffer,
-        destinationOffset: scratch.plan.ranges.requests.offset,
-        bytes,
+    const runtime = new ScgiRuntime(device, owners.length + 1);
+    owners.push(runtime);
+    const plan = await runtime.configure(
+      { enabled: true, hasGeometry: true, hasLitMaterials: true },
+      profile
+    );
+    return {
+      runtime,
+      plan,
+      profile,
+      cache: await ScgiCache.create(device, plan),
+      filter: await ScgiFilter.create(device, plan)
+    };
+  }
+  async function step(owner, frame, requests = [], options = {}) {
+    const command = scgiCommand(graphics);
+    const tx = owner.runtime.prepare(command, { scene: options.scene ?? 1, view: 1 });
+    owner.runtime.encode(tx);
+    const { world, privateScratch: scratch } = tx.publication;
+    const upload = [];
+    function put(buffer, offset, values, Type = Uint32Array) {
+      upload.push({
+        destination: buffer,
+        destinationOffset: offset,
+        bytes: new Uint8Array(new Type(values).buffer)
       });
     }
-    regions.push({
-      destination: scratch.buffer,
-      destinationOffset: scratch.plan.ranges.cacheControl.offset,
-      bytes: new Uint8Array(new Uint32Array([requests.length]).buffer),
-    });
-    if (options.write) options.write({ regions, world, scratch, transaction });
-    command.uploadRegions(regions);
-    if (options.producer) options.producer({ command, world, scratch });
-    try {
-      state.cache.encode(transaction, settings);
-    } catch (error) {
-      command.abort(error);
-      throw error;
+    requests.forEach((bytes, i) =>
+      upload.push({
+        destination: scratch.buffer,
+        destinationOffset: scratch.plan.ranges.requests.offset + i * 112,
+        bytes
+      })
+    );
+    put(scratch.buffer, scratch.plan.ranges.cacheControl.offset, [requests.length]);
+    options.write?.({ world, scratch, put });
+    command.uploadRegions(upload);
+    if (options.representatives) {
+      const { invalidator, source, material } = options.representatives;
+      if (options.representatives.track) {
+        invalidator.encode(tx, source, options.representatives.materialEpoch ?? 1, 0.25);
+      }
+      invalidator.encodeRepresentatives(tx, source, material);
     }
-    if (options.afterCache) {
-      const after = [];
-      options.afterCache({ regions: after, world, scratch, transaction });
-      command.uploadRegions(after);
+    owner.cache.encode(tx, { ...settings, ...options.settings, frame });
+    if (options.bounces) {
+      const bytes = new Uint8Array(options.bounces.length * 112);
+      options.bounces.forEach((record, i) => bytes.set(record, i * 112));
+      command.uploadRegions([
+        { destination: scratch.buffer, destinationOffset: scratch.plan.ranges.bounceRequests.offset, bytes },
+        {
+          destination: world.buffer,
+          destinationOffset: 80,
+          bytes: new Uint8Array(new Uint32Array([options.bounces.length]).buffer)
+        }
+      ]);
     }
-    if (options.afterGpu) options.afterGpu({ command, world, scratch });
-    const read = device.createBuffer({
-      size: world.plan.bytes + scratch.plan.bytes,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
-    command.copyBufferToBuffer(world.buffer, 0, read, 0, world.plan.bytes);
-    command.copyBufferToBuffer(scratch.buffer, 0, read, world.plan.bytes, scratch.plan.bytes);
-    if (timing) {
-      command.gpu_encoder.resolveQuerySet(timing, 0, 2, timingResolve, 0);
-      command.copyBufferToBuffer(timingResolve, 0, timingRead, 0, 16);
+    // Synthetic complete raw streams isolate cache/filter/version contracts.
+    // They do not replace production geometry or transport in the Renderer.
+    tx.publication.estimateComplete = true;
+    owner.cache.encodeBounce(tx);
+    if (options.raw) {
+      const words = new Uint32Array(owner.profile.updates * 16);
+      for (let i = 0; i < owner.profile.updates; i++) {
+        new Float32Array(words.buffer).set([1, 2, 3], i * 16);
+        words.set([16, 2, 1, 0], i * 16 + 12);
+      }
+      command.uploadRegions([
+        {
+          destination: scratch.buffer,
+          destinationOffset: scratch.plan.ranges.raw.offset,
+          bytes: new Uint8Array(words.buffer)
+        }
+      ]);
     }
+    if (options.anchor) {
+      const identity = [1, 1, 0, 1, 1, 1, 1, 1, 0, 0, options.anchor.revision, 0, 0, 0, 0, 0];
+      const anchor = packScgiRecord("anchor", {
+        positionValid: [0.75, 0.25, 0.25, 1],
+        normal: [0, 0, 1],
+        sourcePixel: 0,
+        previousPositionValid: [0.75, 0.25, 0.25, 1],
+        motionDepth: [0, 0, 1, 1],
+        identity
+      });
+      command.uploadRegions([
+        { destination: tx.publication.anchors[0].buffer, destinationOffset: 0, bytes: anchor }
+      ]);
+    }
+    owner.filter.encode(tx, { ...filterSettings, frame });
     if (options.abort) {
-      command.abort(new Error("cache oracle pre-submit abort"));
-      read.destroy();
-      return { transaction };
+      command.abort();
+      return null;
     }
+    const total = world.buffer.size + scratch.buffer.size + tx.publication.candidateNumeric.buffer.size + 112;
+    const read = device.createBuffer({
+      size: total,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+    });
+    command.copyBufferToBuffer(world.buffer, 0, read, 0, world.buffer.size);
+    command.copyBufferToBuffer(scratch.buffer, 0, read, world.buffer.size, scratch.buffer.size);
+    command.copyBufferToBuffer(
+      tx.publication.candidateNumeric.buffer,
+      0,
+      read,
+      world.buffer.size + scratch.buffer.size,
+      tx.publication.candidateNumeric.buffer.size
+    );
+    command.copyBufferToBuffer(
+      tx.publication.candidateWorldField.segments[0].buffer,
+      0,
+      read,
+      total - 112,
+      112
+    );
     command.finish();
-    submitted++;
+    submissions++;
     await command.gpuDone;
     await read.mapAsync(GPUMapMode.READ);
     const bytes = read.getMappedRange().slice(0);
     read.unmap();
     read.destroy();
-    const words = new Uint32Array(bytes, 0, world.plan.bytes / 4);
-    const floats = new Float32Array(bytes, 0, world.plan.bytes / 4);
-    const scratchWords = new Uint32Array(bytes, world.plan.bytes, scratch.plan.bytes / 4);
-    const control = scratchWords.slice(
-      scratch.plan.ranges.cacheControl.offset / 4,
-      scratch.plan.ranges.cacheControl.offset / 4 + 64,
+    const u = new Uint32Array(bytes),
+      f = new Float32Array(bytes);
+    const control = Array.from(
+      u.slice(
+        (world.buffer.size + scratch.plan.ranges.cacheControl.offset) / 4,
+        (world.buffer.size + scratch.plan.ranges.cacheControl.offset) / 4 + 64
+      )
     );
-    const patchBase = world.plan.ranges.patches.offset / 4;
-    const map = world.plan.ranges.map.offset / 4;
     const live = [];
-    for (let slot = 0; slot < state.profile.patches; slot++) {
-      const at = patchBase + slot * 76;
-      if (words[world.plan.ranges.cacheState.offset / 4 + slot * 4 + 3] === 0) continue;
-      const cell = words[at + 20];
-      check(cell < state.plan.cells, "live cell bounds");
-      check(words[map + cell * 2] === slot, "patch→cell→patch bijection");
-      check(words[map + cell * 2 + 1] === words[at + 23], "map generation follows slot lifetime");
+    const map = owner.plan.world.ranges.map.offset / 4;
+    for (let slot = 0; slot < owner.profile.patches; slot++) {
+      const at = owner.plan.world.ranges.patches.offset / 4 + slot * 76;
+      if (u[owner.plan.world.ranges.cacheState.offset / 4 + slot * 4 + 3] === 0) continue;
+      const cell = u[at + 20];
+      check(
+        u[map + cell * 2] === slot && u[map + cell * 2 + 1] === u[at + 23],
+        "cell/slot/generation bijection"
+      );
+      check(
+        cell ===
+          cellFor(
+            Array.from(f.slice(at, at + 3)),
+            owner.profile,
+            options.settings?.camera,
+            options.settings?.voxelSize
+          ),
+        "independent spatial address"
+      );
       live.push({
         slot,
         at,
         cell,
-        position: [...floats.slice(at, at + 3)],
-        normal: [...floats.slice(at + 4, at + 7)],
-        rank: words[at + 68],
+        generation: u[at + 23],
+        version: u[at + 31],
+        revision: u[at + 18],
+        primitive: u[at + 72],
+        rank: u[at + 68],
+        x: f[at],
+        z: f[at + 2],
+        count: u[at + 24],
+        access: u[at + 28]
       });
     }
-    const liveBySlot = new Map(live.map((record) => [record.slot, record]));
-    for (let cell = 0; cell < state.plan.cells; cell++) {
-      const slot = words[map + cell * 2];
-      check(slot === 0xffffffff || liveBySlot.get(slot)?.cell === cell, "no stale cell alias");
+    check(control[2] === live.length && u[18] === live.length, "exact live count");
+    if (!options.allowFault) {
+      check(control[9] === 0 && u[15] === 0, "no cache/numeric fault");
     }
-    check(words[18] === live.length && control[2] === live.length, "allocator live count");
-    check(words[16] < state.profile.patches && words[17] < state.profile.patches, "ring normalized cursors");
-    const activeBase = scratch.plan.ranges.cacheActive.offset / 4;
-    const ring = Array.from(
-      { length: live.length },
-      (_, i) => scratchWords[activeBase + ((words[16] + i) % state.profile.patches)],
+    const updates = Array.from(
+      u.slice(
+        (world.buffer.size + scratch.plan.ranges.updateList.offset) / 4,
+        (world.buffer.size + scratch.plan.ranges.updateList.offset) / 4 + control[28]
+      )
     );
     check(
-      new Set(ring).size === live.length && ring.every((slot) => live.some((v) => v.slot === slot)),
-      "logical ring names every physical live slot exactly once across wrap and holes",
+      new Set(updates).size === updates.length && updates.every((slot) => live.some((p) => p.slot === slot)),
+      "unique live update list"
     );
-    if (!options.allowFault) check(control[9] === 0, "no cache numeric/generation fault");
-    for (const record of live) {
-      check(
-        record.cell === expectedCell(record.position, record.normal, settings, state.profile),
-        "independent toroidal address",
-      );
-    }
-    const updateAt = scratch.plan.ranges.updateList.offset / 4;
-    const updates = [...scratchWords.slice(updateAt, updateAt + control[28])];
-    check(new Set(updates).size === updates.length, "update work has no duplicates");
-    check(
-      updates.every((slot) => live.some((v) => v.slot === slot)),
-      "update work only live slots",
-    );
-    let gpuCacheMs = null;
-    if (timing) {
-      await timingRead.mapAsync(GPUMapMode.READ);
-      const stamps = new BigUint64Array(timingRead.getMappedRange());
-      gpuCacheMs = Number(stamps[1] - stamps[0]) / 1e6;
-      timingRead.unmap();
-      timingRead.destroy();
-      timingResolve.destroy();
-      timing.destroy();
-    }
-    if (options.measure)
-      costs.push({
-        profile: state.profile,
-        dispatches,
-        allocatedBytes: state.plan.totalBytes,
-        worldCopyBytes: state.plan.world.bytes,
-        scratchClearBytes: state.plan.scratch.bytes + state.plan.batch.bytes,
-        gpuCacheMs,
-        wallIncludingDiagnosticReadbackMs: performance.now() - started,
-      });
-    return { transaction, words, floats, scratchWords, control, live, updates, settings };
-  };
-  try {
-    const profile = {
-      ...scgiProfile,
-      resolution: 24,
-      cascades: 2,
-      patches: 8,
-      requests: 512,
-      bounceRequests: 8,
-      updates: 2,
+    return {
+      u,
+      f,
+      live,
+      control,
+      updates,
+      world: world.buffer,
+      numeric: tx.publication.candidateNumeric.buffer,
+      fieldValid: (u[total / 4 - 17] & 3) === 3
     };
-    const state = await create(profile);
-    const duplicates = Array.from({ length: 400 }, () => request([0.25, 0.25, 0.25]));
-    let data = await step(state, 1, duplicates);
+  }
+  try {
+    let owner = await create();
+    let state = await step(owner, 1, [request()], { raw: true });
     check(
-      data.live.length === 1 && data.control[11] === 1,
-      "cross-workgroup duplicate claims allocate exactly once",
+      state.live.length === 1 && state.live[0].count === 1,
+      "real filter consumes allocated representative"
     );
-    check(data.words[data.live[0].at + 24] === 0, "allocation does not fake real query samples");
-    const generation = state.runtime.activeGeneration;
-    await step(state, 2, [request([1.25, 0.25, 0.25])], { abort: true });
-    check(state.runtime.activeGeneration === generation, "abort preserves active generation");
-    data = await step(state, 2, [request([1.25, 0.25, 0.25])]);
-    check(data.live.length === 2, "retry consumes request exactly once");
-    data = await step(state, 3, [request([0.25, 0.25, 0.25], [0, 0, -1])]);
-    check(data.live.length === 3, "opposing thin surface bins remain distinct");
-    data = await step(state, 4, [request([0.25, 0.25, 0.75])]);
-    check(data.control[6] === 1 && data.live.length === 3, "incompatible parallel plane explicitly rejected");
+    const slot = state.live[0].slot,
+      generation = state.live[0].generation,
+      version = state.live[0].version,
+      world = state.world;
+    state = await step(owner, 2, [request(0.75, 1, 1)], { raw: true });
     check(
-      data.scratchWords[state.plan.scratch.ranges.cacheRequestCells.offset / 4] === 0xffffffff,
-      "rejected surface cannot resolve to an incompatible mapped patch",
-    );
-    results.push("R24 signed modulo, cross-workgroup claims, thin opposing/parallel surfaces, abort/retry");
-
-    data = await step(
-      state,
-      5,
-      Array.from({ length: 10 }, (_, i) => request([i - 5 + 0.25, 2.25, 0.25])),
+      state.world === world &&
+        state.live[0].slot === slot &&
+        state.live[0].generation === generation &&
+        state.live[0].version === version,
+      "stable slot/world and compatible triangle history"
     );
     check(
-      data.live.length === 8 && data.control[5] === 5,
-      "full pool defers without losing existing patches",
+      state.live[0].x === 0.75 && state.live[0].primitive === 1 && state.live[0].count === 2,
+      "winner refreshes representative without losing compatible history"
     );
-    check(data.words[16] === data.words[17] && data.words[18] === 8, "full ring start=end is not empty");
-    const beforeScroll = data.live.map((v) => v.position.join());
-    data = await step(state, 6, [], { settings: { camera: [1, 0, 0] } });
-    check(data.live.length === 8, "one-cell scroll preserves overlap");
+    state = await step(owner, 3, [request(0.75, 2)], { anchor: { revision: 1 } });
     check(
-      data.live.every((v) => beforeScroll.includes(v.position.join())),
-      "scroll never relocates patch positions",
+      state.live[0].revision === 2 && state.live[0].version === version + 1 && state.live[0].count === 0,
+      "material revision replaces and invalidates transport"
     );
-    data = await step(state, 7, [], { settings: { camera: [100, 0, 0] } });
+    check(!state.fieldValid, "old-revision lookup cannot borrow/touch replacement");
+    const committed = owner.runtime.activeGeneration;
+    await step(owner, 4, [request(0.5, 3)], { abort: true });
+    check(owner.runtime.activeGeneration === committed, "abort does not advance publication");
+    state = await step(owner, 4, [request(0.75, 2)]);
     check(
-      data.live.length === 0 && data.words[16] === data.words[17] && data.words[18] === 0,
-      "jump empties complete cascades",
+      state.live[0].revision === 2 && state.live[0].version === version + 1,
+      "retry does not expose aborted in-place writes"
     );
-    data = await step(state, 8, [request([100.25, 0.25, 0.25])], { settings: { camera: [100, 0, 0] } });
-    check(data.live.length === 1, "full pool recovers after scroll");
-    results.push(
-      "full/empty ring distinction, deferred capacity, overlap scroll/jump and next-frame recovery",
-    );
-
-    const eviction = await create({ ...profile, requests: 16 });
-    data = await step(eviction, 1, [request([0.25, 0.25, 0.25])]);
-    data = await step(eviction, 4, [], { settings: { evictionAge: 2 } });
-    check(data.live.length === 1 && data.live[0].rank === 1, "aged visible demotes before eviction");
+    state = await step(owner, 5, [request(0.75, 2, 0, 0.5)]);
     check(
-      data.words[data.live[0].at + 28] === 1 &&
-        data.words[eviction.plan.world.ranges.cacheState.offset / 4 + data.live[0].slot * 4] === 4,
-      "demotion age separated from true access",
-    );
-    data = await step(eviction, 5, [request([0.25, 0.25, 0.25])], { settings: { evictionAge: 2 } });
-    check(data.live[0].rank === 0, "rank1 promotes on visible access");
-    data = await step(eviction, 8, [], { settings: { evictionAge: 2 } });
-    check(data.live[0].rank === 1, "second demotion");
-    data = await step(eviction, 11, [], { settings: { evictionAge: 2 } });
-    check(data.live.length === 0, "rank1 second age expires");
-    results.push("rank promotion and two-age demotion/eviction with independent access/update ages");
-
-    const bounce = await create({ ...profile, requests: 16 });
-    data = await step(bounce, 1, [request([0.25, 0.25, 0.25])], {
-      afterCache: ({ regions, world }) => {
-        regions.push({
-          destination: world.buffer,
-          destinationOffset: world.plan.ranges.bounceRequests.offset,
-          bytes: request([3.25, 0.25, 0.25], [0, 0, 1], 1),
-        });
-        regions.push({
-          destination: world.buffer,
-          destinationOffset: 80,
-          bytes: new Uint8Array(new Uint32Array([1]).buffer),
-        });
-      },
-    });
-    check(data.live.length === 1, "candidate bounce queue is not consumed recursively");
-    data = await step(bounce, 2);
-    check(
-      data.live.length === 2 && data.live.some((v) => v.rank === 1),
-      "previous generation bounce demand allocated rank1",
-    );
-    results.push("bounce requests consumed only from previous committed generation");
-
-    const priority = await create({ ...profile, patches: 2, requests: 16, updates: 1 });
-    data = await step(priority, 1, [
-      request([0.25, 0.25, 0.25], [0, 0, 1], 1),
-      request([1.25, 0.25, 0.25]),
-      request([2.25, 0.25, 0.25]),
-    ]);
-    check(
-      data.live.length === 2 && data.live.every((v) => v.rank === 0),
-      "rank0 new allocations precede rank1 under capacity pressure",
-    );
-    data = await step(priority, 3, [], { settings: { bounceEnabled: false, evictionAge: 1 } });
-    check(data.live.length === 0, "bounce disabled permits direct eviction");
-    results.push("rank0 allocation quota and direct eviction without bounce allocation");
-
-    const defrag = await create({ ...profile, patches: 8, requests: 16 });
-    const points = Array.from({ length: 4 }, (_, i) => [i + 0.25, 0.25, 0.25]);
-    data = await step(
-      defrag,
-      1,
-      points.map((v) => request(v)),
-    );
-    const sourceSlot = data.live[3].slot;
-    const sourceCell = data.live[3].cell;
-    const destinationGeneration = data.words[data.live[0].at + 23];
-    data = await step(defrag, 5, [request(data.live[3].position)], {
-      settings: { evictionAge: 2, moveBudget: 1 },
-      write: ({ regions, world, scratch }) => {
-        for (let slot = 0; slot < 4; slot++) {
-          const at = world.plan.ranges.patches.offset + slot * 304;
-          regions.push({
-            destination: world.buffer,
-            destinationOffset: at + 112,
-            bytes: new Uint8Array(new Uint32Array([slot === 0 ? 1 : 4, 2, 1, 1]).buffer),
-          });
-          regions.push({
-            destination: world.buffer,
-            destinationOffset: at + 272,
-            bytes: new Uint8Array(new Uint32Array([slot === 0 ? 1 : 0, 123, 456, 789]).buffer),
-          });
-        }
-        for (let slot = 0; slot < 4; slot++) {
-          regions.push({
-            destination: world.buffer,
-            destinationOffset: world.plan.ranges.cacheState.offset + slot * 16,
-            bytes: new Uint8Array(new Uint32Array([1, 1, 0, 1]).buffer),
-          });
-        }
-        for (const offset of [160, 208])
-          regions.push({
-            destination: world.buffer,
-            destinationOffset: world.plan.ranges.patches.offset + sourceSlot * 304 + offset,
-            bytes: new Uint8Array(
-              new Float32Array(Array.from({ length: 12 }, (_, i) => offset + i * 0.25)).buffer,
-            ),
-          });
-        regions.push({
-          destination: scratch.buffer,
-          destinationOffset: scratch.plan.ranges.a1.offset + sourceSlot * 48,
-          bytes: new Uint8Array(new Float32Array(12).fill(33.5).buffer),
-        });
-      },
-    });
-    const moved = data.live.find((v) => v.cell === sourceCell);
-    check(data.live.length === 3 && moved.slot === 0, "bounded defrag moves high live slot into low hole");
-    check(data.words[moved.at + 23] === destinationGeneration + 1, "defrag changes destination lifetime");
-    for (const offset of [160, 208])
-      for (let i = 0; i < 12; i++) {
-        check(
-          data.floats[moved.at + offset / 4 + i] === offset + i * 0.25,
-          "defrag preserves all signed A0/A2 lanes",
-        );
-      }
-    const a1 = defrag.plan.scratch.ranges.a1.offset / 4;
-    check(
-      data.scratchWords[a1] === new Uint32Array(new Float32Array([33.5]).buffer)[0],
-      "defrag preserves A1 scratch",
-    );
-    check(data.words[moved.at + 29] === 2, "update scheduling never fabricates estimator update age");
-    check(
-      data.words[moved.at + 69] === 123 &&
-        data.words[moved.at + 70] === 456 &&
-        data.words[moved.at + 71] === 789,
-      "cache-private state never aliases post/cohort/status",
-    );
-    const requestCell = data.scratchWords[defrag.plan.scratch.ranges.cacheRequestCells.offset / 4];
-    check(
-      requestCell === moved.cell &&
-        data.words[defrag.plan.world.ranges.map.offset / 4 + requestCell * 2] === moved.slot,
-      "request remains resolvable after defrag through semantic cell",
-    );
-    results.push("bounded defrag snapshot/copy/remap preserves A0/A1/A2, stats, generation and bijection");
-
-    // Hole-to-live chains are resolved by moving into disjoint free destinations;
-    // already dense pools (including would-be swap cycles) perform no moves.
-    const fragmented = await create({ ...profile, patches: 8, requests: 16 });
-    data = await step(
-      fragmented,
-      1,
-      Array.from({ length: 8 }, (_, i) => request([i + 0.25, 0.25, 0.25])),
-    );
-    data = await step(fragmented, 5, [], {
-      settings: { moveBudget: 1, evictionAge: 2, bounceEnabled: false },
-      write: ({ regions, world }) => {
-        for (const slot of [1, 3, 5, 7]) {
-          regions.push({
-            destination: world.buffer,
-            destinationOffset: world.plan.ranges.patches.offset + slot * 304 + 112,
-            bytes: new Uint8Array(new Uint32Array([4]).buffer),
-          });
-          regions.push({
-            destination: world.buffer,
-            destinationOffset: world.plan.ranges.cacheState.offset + slot * 16,
-            bytes: new Uint8Array(new Uint32Array([4]).buffer),
-          });
-        }
-      },
-    });
-    check(
-      data.live.length === 4 && data.control[8] === 2,
-      "partial budget retains remaining fragmented live sources",
-    );
-    data = await step(fragmented, 6, [], { settings: { moveBudget: 1 } });
-    check(
-      data.live.every((v) => v.slot < 4),
-      "next bounded frame closes remaining move chain",
-    );
-    data = await step(fragmented, 7, [], { settings: { moveBudget: 8 } });
-    check(data.control[8] === 0, "dense pool never creates in-place move cycles");
-    results.push("partial defrag chain completes across frames; cycle-producing destinations excluded");
-
-    const fair = await create({ ...profile, requests: 16, updates: 1 });
-    const visited = new Set();
-    for (let frame = 1; frame <= 12; frame++) {
-      data = await step(
-        fair,
-        frame,
-        points.map((v) => request(v)),
-        { settings: { updateAge: 1 } },
-      );
-      for (const slot of data.updates) visited.add(slot);
-    }
-    check(visited.size === 4, "U=1 scheduler actually visits every stable dirty patch");
-    const dirty = Array.from({ length: 33 }, () => ({ min: [100, 100, 100], max: [101, 101, 101] }));
-    data = await step(fair, 13, [], {
-      settings: { dirtyRegions: dirty },
-      write: ({ regions, world }) => {
-        for (let slot = 0; slot < 4; slot++)
-          regions.push({
-            destination: world.buffer,
-            destinationOffset: world.plan.ranges.cacheState.offset + slot * 16 + 4,
-            bytes: new Uint8Array(new Uint32Array([0]).buffer),
-          });
-      },
-    });
-    check(
-      data.live.every((v) => data.words[fair.plan.world.ranges.cacheState.offset / 4 + v.slot * 4 + 1] === 1),
-      "dirty overflow conservatively invalidates complete cache domain",
-    );
-    await step(fair, 0xfffffffd, []);
-    let boundaryRejected = false;
-    try {
-      await step(fair, 0xfffffffe, []);
-    } catch (error) {
-      boundaryRejected = /serial|frame/.test(error.message);
-    }
-    check(boundaryRejected, "frame wrap rejected before ABA");
-    results.push("U=1 real update fairness, dirty overflow escalation and u32 frame boundary rejection");
-
-    const epochs = await create({ ...profile, requests: 16 });
-    data = await step(epochs, 1, [request([0.25, 0.25, 0.25])]);
-    data = await step(epochs, 2, [], { settings: { originEpoch: 2 } });
-    check(data.live.length === 0, "origin rebase rejects stale world addresses");
-    data = await step(epochs, 3, [request([0.25, 0.25, 0.25])], { settings: { originEpoch: 2 } });
-    data = await step(epochs, 4, [], { settings: { originEpoch: 2, voxelSize: 2 } });
-    check(data.live.length === 0, "voxel size changes reject stale geometry even at same storage address");
-    epochs.runtime.disable();
-    epochs.plan = await epochs.runtime.configure(demand, epochs.profile);
-    epochs.cache = await ScgiCache.create(device, epochs.plan);
-    data = await step(epochs, 1, [request([0.25, 0.25, 0.25])]);
-    check(data.live.length === 1, "fresh world restarts frame serial without ABA");
-    results.push("origin/voxel change invalidation and disable/re-enable fresh world serial");
-
-    const hierarchy = await create({
-      ...profile,
-      resolution: 24,
-      patches: 257,
-      requests: 16385,
-      bounceRequests: 1,
-      updates: 4,
-    });
-    data = await step(
-      hierarchy,
-      1,
-      Array.from({ length: 16385 }, () => request([-0.25, -0.25, -0.25])),
-    );
-    check(data.live.length === 1 && data.control[11] === 1, "three-level scan and partial last workgroup");
-    results.push("16385 competing requests exercise three-level portable scan and partial workgroups");
-
-    const gpuProducer = await create({ ...profile, requests: 16 });
-    const payload = request([0.25, 0.25, 0.25]);
-    const payloadWords = new Uint32Array(payload.buffer);
-    const module = device.createShaderModule({
-      code: `
-      @group(0) @binding(0) var<storage, read_write> world: array<atomic<u32>>;
-      @group(0) @binding(1) var<storage, read_write> scratch: array<atomic<u32>>;
-      ${scgiCacheRequestWgsl(gpuProducer.plan)}
-      @compute @workgroup_size(64)
-      fn main(@builtin(global_invocation_id) id: vec3u) {
-        let record = array<u32, 28>(${[...payloadWords].map((v) => `${v}u`).join(",")});
-        let accepted = scgi_append_receiver_request(record);
-      }
-    `,
-    });
-    const pipeline = await device.createComputePipelineAsync({
-      layout: "auto",
-      compute: { module, entryPoint: "main" },
-    });
-    data = await step(gpuProducer, 1, [], {
-      producer: ({ command, world, scratch }) => {
-        const group = device.createBindGroup({
-          layout: pipeline.getBindGroupLayout(0),
-          entries: [{ binding: 1, resource: { buffer: scratch.buffer } }],
-        });
-        const pass = command.beginComputePass();
-        pass.setPipeline(pipeline);
-        pass.setBindGroup(0, group);
-        pass.dispatchWorkgroups(1);
-        pass.end();
-      },
-    });
-    check(
-      data.live.length === 1 && data.control[0] === 16 && data.control[7] === 48,
-      "real GPU request producer safely overflows bounded queue",
+      state.live[0].z === 0.5 && state.live[0].version === version + 2,
+      "parallel plane resets instead of borrowing"
     );
     results.push(
-      "production request writer GPU→claim→allocation and observable overflow without readback control",
+      "stable world/slot, cross-triangle refresh, revision replacement, thin-plane rejection, actual filter and abort/retry"
     );
 
-    const bounceModule = device.createShaderModule({
-      code: `
-      @group(0) @binding(0) var<storage, read_write> world: array<atomic<u32>>;
-      @group(0) @binding(1) var<storage, read_write> scratch: array<atomic<u32>>;
-      ${scgiCacheRequestWgsl(gpuProducer.plan)}
-      @compute @workgroup_size(64)
-      fn main() {
-        var record = array<u32, 28>(${[...payloadWords].map((v) => `${v}u`).join(",")});
-        record[0] = bitcast<u32>(3.25);
-        let accepted = scgi_append_bounce_request(record, 0u);
-      }
-    `,
-    });
-    const bouncePipeline = await device.createComputePipelineAsync({
-      layout: "auto",
-      compute: { module: bounceModule, entryPoint: "main" },
-    });
-    data = await step(gpuProducer, 2, [], {
-      afterGpu: ({ command, world }) => {
-        const group = device.createBindGroup({
-          layout: bouncePipeline.getBindGroupLayout(0),
-          entries: [{ binding: 0, resource: { buffer: world.buffer } }],
-        });
-        const pass = command.beginComputePass();
-        pass.setPipeline(bouncePipeline);
-        pass.setBindGroup(0, group);
-        pass.dispatchWorkgroups(1);
-        pass.end();
-      },
-    });
+    owner = await create();
+    state = await step(owner, 1, [request()], { bounces: [request(1.25)] });
     check(
-      data.words[20] === profile.bounceRequests && data.words[21] === 64 - profile.bounceRequests,
-      "rank0 scheduled GPU consumer produces bounded next-generation bounce queue",
+      state.live.length === 2 && state.live.some((p) => p.rank === 1 && p.count === 0),
+      "same-submit rank1 allocation without fake numeric"
     );
-    data = await step(gpuProducer, 3);
+    const bounce = state.live.find((p) => p.rank === 1);
+    check(!state.updates.includes(bounce.slot), "new rank1 waits until next update plan");
+    state = await step(owner, 2, [request()], { raw: true });
     check(
-      data.live.length === 2 && data.live.some((v) => v.rank === 1),
-      "GPU-produced duplicate bounce requests deduplicate in next transaction",
+      state.updates.includes(bounce.slot) && state.live.find((p) => p.slot === bounce.slot).count === 1,
+      "rank1 estimable next frame"
     );
-    results.push("scheduled rank0 GPU consumer→bounded bounce queue→next-generation dedup allocation");
+    for (let frame = 3; frame <= 10; frame++)
+      state = await step(owner, frame, [request()], { bounces: [request(1.25)], raw: true });
+    check(
+      state.live.some((p) => p.slot === bounce.slot && p.access === 10),
+      "rank1 compatible demand keeps alive beyond eviction age"
+    );
+    state = await step(owner, 11, [request()], { bounces: [request(0.75, 99)] });
+    check(
+      state.live.find((p) => p.slot === 0).revision === 1,
+      "post estimator cannot replace selected rank0"
+    );
+    results.push(
+      "same-submit rank1, next-frame estimation, keepalive and selected representative protection"
+    );
 
-    const fault = await create({ ...profile, requests: 16, patches: 1, updates: 1 });
-    data = await step(fault, 1, [request([0.25, 0.25, 0.25])], {
+    owner = await create({ patches: 2, updates: 1 });
+    state = await step(owner, 1, [request(), request(1.25), request(2.25)]);
+    check(
+      state.live.length === 2 && state.control[5] === 1,
+      "capacity overflow explicit, no truncation of valid slots"
+    );
+    const visited = new Set(state.updates);
+    for (let frame = 2; frame <= 8; frame++) {
+      state = await step(owner, frame, [request(), request(1.25)]);
+      state.updates.forEach((s) => visited.add(s));
+    }
+    check(visited.size === 2, "bounded U1 scheduling fairness");
+    const oldGeneration = state.live[0].generation;
+    state = await step(owner, 9, [], { settings: { camera: [100, 0, 0] } });
+    check(state.live.length === 0, "camera jump releases old cells");
+    state = await step(owner, 10, [request()]);
+    check(
+      state.live.length === 1 && state.live[0].generation > oldGeneration,
+      "slot reuse advances lifetime"
+    );
+    results.push("capacity overflow, U1 fairness, scroll eviction and slot ABA protection");
+
+    owner = await create();
+    const invalidator = await ScgiInvalidation.create(device, 1);
+    invalidators.push(invalidator);
+    await invalidator.prepareRepresentatives(owner.plan);
+    const matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const buffer = (data) => {
+      const resource = device.createBuffer({
+        size: data.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
+      device.queue.writeBuffer(resource, 0, data);
+      resources.push(resource);
+      return resource;
+    };
+    const sourceBuffer = buffer(
+      packGpuInstanceRecord({
+        geometryRecordIndex: 1,
+        geometryGeneration: 1,
+        materialHandle: 0,
+        flags: 1,
+        debugId: 0,
+        boundsSphere: [0, 0, 0, 1],
+        boundsMin: [-1, -1, -1],
+        boundsMax: [1, 1, 1],
+        currentObjectToWorld: matrix,
+        previousObjectToWorld: matrix,
+        instanceSetGeneration: 1
+      })
+    );
+    const lineageBuffer = buffer(new Uint32Array([1, 1, 0, 1]));
+    const nativeWords = new Uint32Array(12);
+    nativeWords.set([4, 1, 12, 0]);
+    nativeWords[9] = 2;
+    const materialBuffer = buffer(nativeWords);
+    const source = {
+      count: 1,
+      sourceSnapshot: sourceBuffer,
+      identitySnapshot: lineageBuffer,
+      assertCurrent() {}
+    };
+    const exact = request();
+    const exactWords = new Uint32Array(exact.buffer, exact.byteOffset, exact.byteLength / 4);
+    exactWords[12] = 0;
+    exactWords[13] = 0;
+    nativeWords[9] = 1;
+    device.queue.writeBuffer(materialBuffer, 0, nativeWords);
+    state = await step(owner, 1, [exact], {
+      raw: true,
+      representatives: { invalidator, source, material: materialBuffer, track: true }
+    });
+    state = await step(owner, 2, [exact], {
+      raw: true,
+      representatives: { invalidator, source, material: materialBuffer, track: true }
+    });
+    check(
+      state.live.length === 1 && state.live[0].count === 2,
+      "current exact representative survives validation"
+    );
+    const movedMatrix = [...matrix];
+    movedMatrix[12] = 0.5;
+    const movedSource = packGpuInstanceRecord({
+      geometryRecordIndex: 1,
+      geometryGeneration: 1,
+      materialHandle: 0,
+      flags: 1,
+      debugId: 0,
+      boundsSphere: [0, 0, 0, 1],
+      boundsMin: [-1, -1, -1],
+      boundsMax: [1, 1, 1],
+      currentObjectToWorld: movedMatrix,
+      previousObjectToWorld: matrix,
+      instanceSetGeneration: 1
+    });
+    device.queue.writeBuffer(sourceBuffer, 0, movedSource);
+    state = await step(owner, 3, [], {
+      representatives: { invalidator, source, material: materialBuffer, track: true }
+    });
+    check(state.live.length === 0, "rigid edit retires frozen world representative before any lookup");
+    state = await step(owner, 4, [exact], {
+      raw: true,
+      representatives: { invalidator, source, material: materialBuffer, track: true }
+    });
+    nativeWords[9] = 2;
+    device.queue.writeBuffer(materialBuffer, 0, nativeWords);
+    state = await step(owner, 5, [], {
+      anchor: { revision: 1 },
+      representatives: { invalidator, source, material: materialBuffer, track: true }
+    });
+    check(
+      state.live.length === 0 && !state.fieldValid,
+      "current material revision retires old owner even without new demand"
+    );
+    results.push(
+      "actual representative validator accepts current owner and retires rigid/material edits before lookup keepalive"
+    );
+
+    owner = await create();
+    state = await step(owner, 1, [request()]);
+    state = await step(owner, 5);
+    check(state.live.length === 1 && state.live[0].rank === 1, "unused rank0 demotes before eviction");
+    state = await step(owner, 6, [request()]);
+    check(state.live[0].rank === 0, "visible demand promotes rank1");
+    state = await step(owner, 10);
+    state = await step(owner, 14);
+    check(state.live.length === 0, "second age window retires rank1 without keepalive");
+    owner = await create();
+    state = await step(owner, 1, [request()], {
       allowFault: true,
-      write: ({ regions, world }) =>
-        regions.push({
-          destination: world.buffer,
-          destinationOffset: world.plan.ranges.patches.offset + 92,
-          bytes: new Uint8Array(new Uint32Array([0xfffffffe]).buffer),
-        }),
+      write: ({ world, put }) => {
+        put(world.buffer, owner.plan.world.ranges.patches.offset + 23 * 4, [0xfffffffe]);
+      }
     });
     check(
-      data.live.length === 0 && data.control[9] === 1 && data.words[15] === 1,
-      "exhausted slot generation faults complete cache instead of aliasing lifetime",
+      state.u[15] !== 0 && state.live.length === 0,
+      "exhausted generation faults rather than wrapping slot ABA"
     );
-    data = await step(fault, 2, [], { allowFault: true });
-    check(data.words[15] === 1, "fault remains sticky until fresh world epoch");
-    results.push("slot-generation exhaustion rejects ABA and poisons subsequent cache publications");
+    state = await step(owner, 2, [], { allowFault: true });
+    check(state.u[15] !== 0, "generation fault stays sticky until fresh scene/world");
+    results.push("rank promotion/two-age eviction and sticky generation-exhaustion rejection");
 
-    const scale = await create({
-      ...profile,
-      resolution: 32,
-      cascades: 4,
-      patches: 65536,
-      requests: 8192,
-      bounceRequests: 8192,
-      updates: 4096,
-    });
-    const grid = Array.from({ length: 1728 }, (_, i) =>
-      request([(i % 12) - 6 + 0.25, (Math.floor(i / 12) % 12) - 6 + 0.25, Math.floor(i / 144) - 6 + 0.25]),
+    owner = await create({ patches: 257, requests: 16385, updates: 257 });
+    state = await step(
+      owner,
+      1,
+      Array.from({ length: 16385 }, () => request())
     );
-    data = await step(scale, 1, grid, { measure: true });
     check(
-      data.live.length === grid.length && data.updates.length === grid.length,
-      "R32/C4/64K real allocation and update counts",
+      state.live.length === 1 && state.control[11] === 1,
+      "three-level request and vector slot scan with tails"
     );
-    data = await step(scale, 2, [], { measure: true, settings: { moveBudget: 64 } });
-    check(data.live.length === grid.length, "production-size arenas preserve next-frame publication");
-    results.push("R32/C4/65536-patch actual GPU capacity, commands and coarse wall-cost observation");
-
+    results.push("16385-request contention, multilevel vector/scalar prefix and partial workgroup");
     return {
       passed: true,
-      results,
-      submittedCacheFrames: submitted,
-      costs,
-      scope: "SCGI-3 cache infrastructure, production GI disabled; no radiance/image or performance claim",
+      submissions,
+      checks: results,
+      scope:
+        "R4 production Runtime/Cache/Filter with independent spatial and synthetic raw input; not full Renderer or performance qualification"
     };
   } finally {
-    for (const runtime of runtimes) runtime.destroy();
     await device.queue.onSubmittedWorkDone();
-    for (let i = 0; i < 12; i++) await Promise.resolve();
-    graphics.buffer_allocator_main.destroy();
-    graphics.buffer_allocator_staging.destroy();
+    for (const owner of owners) owner.destroy();
+    for (const owner of invalidators) owner.destroy();
+    for (const resource of resources) resource.destroy();
   }
 }

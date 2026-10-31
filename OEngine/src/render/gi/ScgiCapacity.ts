@@ -47,7 +47,7 @@ export function scgiAlign(bytes: number, alignment: number): number {
 /** Each arena is a single binding; disjoint producers can also bind aligned subranges. */
 export function planScgiArena(
   limits: ScgiBufferLimits,
-  parts: readonly (readonly [name: string, count: number, stride: number])[],
+  parts: readonly (readonly [name: string, count: number, stride: number])[]
 ): ScgiArenaPlan {
   const alignment = scgiInteger(limits.minStorageBufferOffsetAlignment, "storage alignment", 4);
   if (alignment % 4 !== 0) {
@@ -100,7 +100,12 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
     ["patches", profile.patches, SCGI_ABI.patch.stride],
     ["cacheState", profile.patches, SCGI_ABI.cacheState.stride],
     ["freeSlots", profile.patches, 4],
-    ["bounceRequests", profile.bounceRequests, SCGI_ABI.request.stride],
+    ["claims", cells, 4],
+    ["touchedCells", Math.min(cells, profile.requests + profile.bounceRequests), 4]
+  ]);
+  const numeric = planScgiArena(limits, [
+    ["header", 1, SCGI_ABI.worldHeader.stride],
+    ["irradiance", profile.patches, SCGI_ABI.numeric.stride]
   ]);
   const scratch = planScgiArena(limits, [
     ["a1", profile.patches, 48],
@@ -110,35 +115,35 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
     ["countersArgs", 16, 4],
     ["seedSources", profile.patches, 4],
     ["filterValidity", profile.patches, 4],
-    ...scgiCacheScratchParts(cells, profile.patches, profile.requests, profile.bounceRequests),
-    ["filterControl", 16 + profile.patches, 4],
+    ...scgiCacheScratchParts(profile.patches, profile.requests, profile.bounceRequests),
+    ["filterControl", 16 + profile.patches, 4]
   ]);
   const batch = planScgiArena(limits, [
     ["rays", profile.rayBatch, SCGI_ABI.ray.stride],
     ["results", profile.rayBatch, SCGI_ABI.result.stride],
     ["payloads", profile.rayBatch, SCGI_ABI.payload.stride],
-    ["cacheIndirect", 16, 4],
+    ["cacheIndirect", 16, 4]
   ]);
   const fieldStride = SCGI_ABI.halfField.stride;
   const pixelsPerSegment = Math.floor(
     Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) /
-      Math.max(fieldStride, SCGI_ABI.anchor.stride),
+      Math.max(fieldStride, SCGI_ABI.anchor.stride)
   );
   scgiInteger(pixelsPerSegment, "field pixels per segment");
   const screen: ScgiArenaPlan[] = [];
   for (let firstPixel = 0; firstPixel < halfPixels; firstPixel += pixelsPerSegment) {
     screen.push(
       planScgiArena(limits, [
-        ["worldField", Math.min(pixelsPerSegment, halfPixels - firstPixel), fieldStride],
-      ]),
+        ["worldField", Math.min(pixelsPerSegment, halfPixels - firstPixel), fieldStride]
+      ])
     );
   }
   const anchors = screen.map((segment) =>
-    planScgiArena(limits, [["anchors", segment.ranges.worldField!.count, SCGI_ABI.anchor.stride]]),
+    planScgiArena(limits, [["anchors", segment.ranges.worldField!.count, SCGI_ABI.anchor.stride]])
   );
   const anchorBytes = anchors.reduce((sum, segment) => sum + segment.bytes, 0);
   const screenRoleBytes = screen.reduce((bytes, segment) => bytes + segment.bytes, 0);
-  const worldBytes = world.bytes * 2;
+  const worldBytes = world.bytes + numeric.bytes * 2;
   const screenHistoryBytes = screenRoleBytes * 2;
   const privateScratchBytes = scratch.bytes + batch.bytes + anchorBytes;
   const totalBytes = worldBytes + screenHistoryBytes + privateScratchBytes;
@@ -151,6 +156,7 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
     halfPixels,
     cells,
     world,
+    numeric,
     scratch,
     batch,
     screen: Object.freeze(screen),
@@ -164,7 +170,7 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
     totalBytes,
     // These are external directory slots, not three extra GI-owned histories.
     externalFieldDirectoryPeakBytes: screenRoleBytes * 3,
-    copyBytesPerFrame: world.bytes,
+    copyBytesPerFrame: 0
   });
 }
 
@@ -195,10 +201,9 @@ export function assertScgiCacheCapabilities(limits: GPUSupportedLimits, plan: Sc
     limits.maxBindGroups < 1 ||
     limits.maxComputeInvocationsPerWorkgroup < size ||
     limits.maxComputeWorkgroupSizeX < size ||
-    limits.maxComputeWorkgroupStorageSize < size * 4 ||
-    Math.ceil(
-      Math.max(plan.cells, plan.profile.patches, plan.profile.requests + plan.profile.bounceRequests) / size,
-    ) > limits.maxComputeWorkgroupsPerDimension ||
+    limits.maxComputeWorkgroupStorageSize < size * 16 ||
+    Math.ceil(Math.max(plan.profile.patches, plan.profile.requests + plan.profile.bounceRequests) / size) >
+      limits.maxComputeWorkgroupsPerDimension ||
     plan.world.bytes > limits.maxStorageBufferBindingSize ||
     plan.scratch.bytes > limits.maxStorageBufferBindingSize
   ) {
@@ -253,7 +258,7 @@ export function planScgiLightingWindow(limits: ScgiBufferLimits, input: ScgiLigh
       windows: 1,
       slots: 3,
       directoryPeakBytes: fullBytes * 3,
-      remapLighting: false,
+      remapLighting: false
     });
   }
   const fit = (width: number, height: number, remap: boolean) => {
@@ -282,7 +287,7 @@ export function planScgiLightingWindow(limits: ScgiBufferLimits, input: ScgiLigh
         const candidate = fit(
           Math.min(input.width, columns * input.tileWidth),
           Math.min(input.height, rows * input.tileHeight),
-          remap,
+          remap
         );
         if (candidate.bytes <= limit && candidate.bytes / 4 <= 0xffffffff) {
           best = rows;
@@ -309,7 +314,7 @@ export function planScgiLightingWindow(limits: ScgiBufferLimits, input: ScgiLigh
         windows: windowColumns * windowRows,
         slots: 3,
         directoryPeakBytes: range.bytes * 3,
-        remapLighting: remap,
+        remapLighting: remap
       });
     }
   }
@@ -321,7 +326,7 @@ export function planScgiLightingWindow(limits: ScgiBufferLimits, input: ScgiLigh
 export function planScgiShards(
   limits: ScgiBufferLimits,
   clusters: readonly { readonly nodes: number; readonly triangles: number }[],
-  maxShards: number,
+  maxShards: number
 ) {
   scgiInteger(maxShards, "max shards");
   const shards: { firstCluster: number; clusterCount: number; arena: ScgiArenaPlan }[] = [];
@@ -332,7 +337,7 @@ export function planScgiShards(
     planScgiArena(limits, [
       ["nodes", n, 64],
       ["links", n, 8],
-      ["references", t, 16],
+      ["references", t, 16]
     ]);
   for (let index = 0; index < clusters.length; index++) {
     const cluster = clusters[index]!;
@@ -361,7 +366,7 @@ export function planScgiShards(
     shards.push({
       firstCluster,
       clusterCount: clusters.length - firstCluster,
-      arena: arena(nodes, triangles),
+      arena: arena(nodes, triangles)
     });
   }
   if (shards.length > maxShards) {
@@ -372,7 +377,7 @@ export function planScgiShards(
 
 export function validateScgiDescriptors(
   limits: GPUSupportedLimits,
-  groups: readonly (readonly GPUBindGroupLayoutEntry[])[],
+  groups: readonly (readonly GPUBindGroupLayoutEntry[])[]
 ) {
   const counts = { storage: 0, uniform: 0, sampled: 0, storageTexture: 0, sampler: 0 };
   if (groups.length > limits.maxBindGroups) {
@@ -425,7 +430,7 @@ export function validateScgiDescriptors(
 export function planScgiNativeDescriptors(
   limits: GPUSupportedLimits,
   profile: NativeSurfaceShaderProfile,
-  materialEntries: readonly GPUBindGroupLayoutEntry[],
+  materialEntries: readonly GPUBindGroupLayoutEntry[]
 ) {
   const groups = nativeSurfaceBindingGroups(materialEntries, profile);
   const counts = validateScgiDescriptors(limits, groups);
@@ -446,6 +451,6 @@ export function scgiExecutionProfile(device: Pick<GPUDevice, "features" | "limit
     scan: "portable",
     arithmetic: "f32",
     halfStorage: "pack2x16float",
-    workgroupSize: 128,
+    workgroupSize: 128
   });
 }

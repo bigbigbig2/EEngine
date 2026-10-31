@@ -10,7 +10,7 @@ import { triangleProductFixture } from "../helpers/geometry-product-fixture.mjs"
 import {
   packGpuInstanceRecord,
   GPU_INSTANCE_FLAGS,
-  GPU_INSTANCE_RECORD_WGSL,
+  GPU_INSTANCE_RECORD_WGSL
 } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GPU_MESHLET_RASTER_WORK_WGSL } from "../../.test-dist/gpu/GpuMeshletRasterWorkAbi.js";
 import { FINAL_PIXEL_DIRECTORY_WGSL } from "../../.test-dist/gpu/FinalPixelAbi.js";
@@ -18,11 +18,11 @@ import { nativeTemporalSeedWgsl } from "../../.test-dist/shaders/native_temporal
 import { SCGI_ABI_WGSL } from "../../.test-dist/render/gi/ScgiAbi.js";
 import {
   GPU_FRAME_INSTANCE_STRIDE,
-  GPU_FRAME_INSTANCE_OFFSETS,
+  GPU_FRAME_INSTANCE_OFFSETS
 } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import {
   packGpuMeshletWorkQueueHeader,
-  packGpuMeshletRasterWork,
+  packGpuMeshletRasterWork
 } from "../../.test-dist/gpu/GpuMeshletRasterWorkAbi.js";
 
 const check = (condition, message) => {
@@ -36,23 +36,31 @@ export async function runScgiAnchorGpuOracle(device) {
     width: 8,
     height: 8,
     cellPixels: 4,
-    instanceCount: 1,
+    instanceCount: 1
   });
   const resources = [];
   const storage = (data) => {
     const buffer = device.createBuffer({
       size: data.byteLength,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     });
     device.queue.writeBuffer(buffer, 0, data);
     resources.push(buffer);
     return buffer;
   };
   try {
-    const profile = { ...scgiProfile, width: 7, height: 5, patches: 32, requests: 32, updates: 8 };
+    const profile = {
+      ...scgiProfile,
+      width: 7,
+      height: 5,
+      resolution: 8,
+      patches: 32,
+      requests: 32,
+      updates: 8
+    };
     const plan = await runtime.configure(
       { enabled: true, hasGeometry: true, hasLitMaterials: true },
-      profile,
+      profile
     );
     const anchors = await ScgiAnchors.create(device, plan, false);
     // Compile the mixed Product decoder too; this alone is not Product runtime evidence.
@@ -73,7 +81,7 @@ export async function runScgiAnchorGpuOracle(device) {
       previousProjection,
       previousInverseViewProjection: identity,
       camera: [0, 0, 1],
-      previousValid: true,
+      previousValid: true
     };
     // Set dynamic revision zero in the authoritative fixture record. No fake
     // deformation publication is installed; missing-previous rejection is tested below.
@@ -90,7 +98,7 @@ export async function runScgiAnchorGpuOracle(device) {
       materials: material,
       visibility: fixture.visibility.createView(),
       source: fixture.geometry.source,
-      sourcePayload: fixture.geometry.sourcePayload,
+      sourcePayload: fixture.geometry.sourcePayload
     };
     const keys = new Uint32Array(64).fill(0xffffffff);
     // Single primitive across all pixels; plane oracle doesn't require rasterization.
@@ -104,16 +112,15 @@ export async function runScgiAnchorGpuOracle(device) {
       voxelSize: 1,
       bounceEnabled: true,
       evictionAge: 100,
-      moveBudget: 0,
       normalCosine: 0.9,
       planeDistanceScale: 0.1,
       updateAge: 4,
-      varianceThreshold: 1,
+      varianceThreshold: 1
     };
     const read = (command, buffer) => {
       const target = device.createBuffer({
         size: buffer.size,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
       });
       resources.push(target);
       command.copyBufferToBuffer(buffer, 0, target, 0, buffer.size);
@@ -131,7 +138,7 @@ export async function runScgiAnchorGpuOracle(device) {
     cache.encode(tx, settings);
     anchors.encodeSeeds(tx, { distance: 0.1, normalCosine: 0.9, tangentDistance: 1 });
     const getAnchors = read(command, tx.publication.anchors[0].buffer);
-    const getWorld = read(command, tx.publication.candidateWorld.buffer);
+    const getWorld = read(command, tx.publication.world.buffer);
     command.finish();
     await command.gpuDone;
     const anchorBytes = await getAnchors();
@@ -149,16 +156,19 @@ export async function runScgiAnchorGpuOracle(device) {
       check(Math.abs(floats[at + 2] - 0.5) < 1e-5, "analytic world plane");
       check(
         floats[at + 11] === 1 && Math.abs(floats[at + 12]) < 1e-7 && Math.abs(floats[at + 13]) < 1e-7,
-        `stationary jitter-consistent motion ${h}: ${floats[at + 11]}, ${floats[at + 12]}, ${floats[at + 13]}`,
+        `stationary jitter-consistent motion ${h}: ${floats[at + 11]}, ${floats[at + 12]}, ${floats[at + 13]}`
       );
       check(
         words[at + 16] === 1 && words[at + 17] === 7 && words[at + 26] === 23,
-        "full exact scene/material identity",
+        "full exact scene/material identity"
       );
     }
     const world = new Uint32Array(await getWorld());
     check(world[18] > 0, "real anchor requests feed cache allocation");
-    for (const [offset, label] of [[36, "geometry"], [44, "material"]]) {
+    for (const [offset, label] of [
+      [36, "geometry"],
+      [44, "material"]
+    ]) {
       device.queue.writeBuffer(input.work, offset, new Uint32Array([0xffffffff]));
       const rejectedCommand = scgiCommand(graphics);
       const rejected = runtime.prepare(rejectedCommand, { scene: 1, view: 1 });
@@ -168,8 +178,10 @@ export async function runScgiAnchorGpuOracle(device) {
       rejectedCommand.finish();
       await rejected.completion;
       const records = new Uint32Array(await getRejected());
-      check(records.every((value, lane) => value === (lane % 32 === 7 ? 0xffffffff : 0)),
-        `stale ${label} work fully overwrites invalid anchors`);
+      check(
+        records.every((value, lane) => value === (lane % 32 === 7 ? 0xffffffff : 0)),
+        `stale ${label} work fully overwrites invalid anchors`
+      );
       device.queue.writeBuffer(input.work, offset, new Uint32Array([0]));
     }
     await checkNativeParity(device, graphics, runtime, anchors, input, view, storage, resources);
@@ -199,8 +211,8 @@ export async function runScgiAnchorGpuOracle(device) {
         {
           destination: tx.publication.candidateWorldField.segments[0].buffer,
           destinationOffset: 0,
-          bytes: new Uint8Array(fields),
-        },
+          bytes: new Uint8Array(fields)
+        }
       ]);
       // Empty previous world forces allocation without falsifying newness after
       // allocation. Map and liveness form a consistent fixture publication.
@@ -208,20 +220,27 @@ export async function runScgiAnchorGpuOracle(device) {
       for (let cell = 0; cell < plan.cells; cell++) map[cell * 2] = 0xffffffff;
       command.uploadRegions([
         {
-          destination: tx.publication.candidateWorld.buffer,
+          destination: tx.publication.world.buffer,
           destinationOffset: plan.world.ranges.map.offset,
-          bytes: new Uint8Array(map.buffer),
+          bytes: new Uint8Array(map.buffer)
         },
         {
-          destination: tx.publication.candidateWorld.buffer,
+          destination: tx.publication.world.buffer,
           destinationOffset: 64,
-          bytes: new Uint8Array(16),
-        },
+          bytes: new Uint8Array(16)
+        }
       ]);
       command.gpu_encoder.clearBuffer(
-        tx.publication.candidateWorld.buffer,
+        tx.publication.world.buffer,
         plan.world.ranges.cacheState.offset,
-        plan.world.ranges.cacheState.bytes,
+        plan.world.ranges.cacheState.bytes
+      );
+      command.copyBufferToBuffer(
+        tx.publication.world.buffer,
+        0,
+        tx.publication.candidateNumeric.buffer,
+        0,
+        256
       );
       tx.markFieldComplete(2);
       command.finish();
@@ -243,7 +262,7 @@ export async function runScgiAnchorGpuOracle(device) {
         frame--;
         return seedCase(name + " retry", accepted, { ...options, abort: false });
       }
-      const get = read(command, tx.publication.candidateWorld.buffer);
+      const get = read(command, tx.publication.world.buffer);
       command.finish();
       await command.gpuDone;
       const bytes = await get();
@@ -259,8 +278,9 @@ export async function runScgiAnchorGpuOracle(device) {
           seeded++;
           for (let lane = 0; lane < 12; lane++) {
             check(
-              Math.abs(f[at + 40 + lane] - coefficients[lane]) <= 0.003 && Math.abs(f[at + 52 + lane] - coefficients[lane]) <= 0.003,
-              `${name}: A0/A2 preserve previous coefficient scale`,
+              Math.abs(f[at + 40 + lane] - coefficients[lane]) <= 0.003 &&
+                Math.abs(f[at + 52 + lane] - coefficients[lane]) <= 0.003,
+              `${name}: A0/A2 preserve previous coefficient scale`
             );
           }
           check(u[at + 24] === 0 && u[at + 25] === 0, `${name}: seed is not a query cohort`);
@@ -274,47 +294,47 @@ export async function runScgiAnchorGpuOracle(device) {
     await seedCase("instance slot reuse", false, {
       change: (u, f, at) => {
         u[at + 12]++;
-      },
+      }
     });
     await seedCase("same primitive in another local instance", false, {
       change: (u, f, at) => {
         u[at + 14]++;
-      },
+      }
     });
     await seedCase("same set and slot with another lifetime", false, {
       change: (u, f, at) => {
         u[at + 15]++;
-      },
+      }
     });
     await seedCase("material value", false, {
       change: (u, f, at) => {
         u[at + 22]++;
-      },
+      }
     });
     await seedCase("local primitive", false, {
       change: (u, f, at) => {
         u[at + 24]++;
-      },
+      }
     });
     await seedCase("opposite normal", false, {
       change: (u, f, at) => {
         u[at + 9] = 0x7fff7fff;
-      },
+      }
     });
     await seedCase("behind receiver", false, {
       change: (u, f, at) => {
         f[at + 8] = 0.9;
-      },
+      }
     });
     await seedCase("in front of receiver", false, {
       change: (u, f, at) => {
         f[at + 8] = 0.1;
-      },
+      }
     });
     await seedCase("invalid depth", false, {
       change: (u, f, at) => {
         f[at + 8] = NaN;
-      },
+      }
     });
     await seedCase("camera cut", false, { previousValid: false });
     await seedCase("view epoch", false, { viewEpoch: 2 });
@@ -333,7 +353,7 @@ export async function runScgiAnchorGpuOracle(device) {
     mutablePrevious[14] = -200;
     cache.encode(capturedTx, { ...settings, frame: ++frame });
     anchors.encodeSeeds(capturedTx, { distance: 0.1, normalCosine: 0.9, tangentDistance: 2 });
-    const getCaptured = read(capturedCommand, capturedTx.publication.candidateWorld.buffer);
+    const getCaptured = read(capturedCommand, capturedTx.publication.world.buffer);
     capturedCommand.finish();
     await capturedCommand.gpuDone;
     const captured = new Uint32Array(await getCaptured());
@@ -357,7 +377,7 @@ export async function runScgiAnchorGpuOracle(device) {
     for (let h = 0; h < plan.halfPixels; h++) check(sky[h * 32 + 3] === 0, "sky complete invalid write");
     const fairPlan = await runtime.configure(
       { enabled: true, hasGeometry: true, hasLitMaterials: true },
-      { ...profile, requests: 3 },
+      { ...profile, requests: 3 }
     );
     const fairAnchors = await ScgiAnchors.create(device, fairPlan, false);
     keys.fill(0);
@@ -388,7 +408,7 @@ export async function runScgiAnchorGpuOracle(device) {
       const expected = Array.from({ length: 3 }, (_, index) => (start + index) % 12);
       check(
         expected.every((value) => selected.includes(value)),
-        "bounded global request window exact membership",
+        "bounded global request window exact membership"
       );
       selected.forEach((value) => visited.add(value));
       const a = new Uint32Array(await getAnchor());
@@ -401,18 +421,18 @@ export async function runScgiAnchorGpuOracle(device) {
     const dimensions = [];
     for (const [width, height] of [
       [1, 1],
-      [1919, 1079],
+      [1919, 1079]
     ]) {
       const sizeProfile = { ...profile, width, height, requests: 3 };
       const sizePlan = await runtime.configure(
         { enabled: true, hasGeometry: true, hasLitMaterials: true },
-        sizeProfile,
+        sizeProfile
       );
       const sizeAnchors = await ScgiAnchors.create(device, sizePlan, false);
       const texture = device.createTexture({
         size: [width, height],
         format: "r32uint",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
       });
       resources.push(texture);
       const values = new Uint32Array(width * height).fill(0xffffffff);
@@ -429,8 +449,8 @@ export async function runScgiAnchorGpuOracle(device) {
       const command = scgiCommand(graphics);
       const tx = runtime.prepare(command, { scene: 1, view: 1 });
       check(
-        tx.publication.previousWorldField === null && tx.publication.activeWorld !== null,
-        "resize resets only screen roles",
+        tx.publication.previousWorldField === null && tx.publication.previousNumeric !== null,
+        "resize resets only screen roles"
       );
       runtime.encode(tx);
       const start = performance.now();
@@ -455,7 +475,7 @@ export async function runScgiAnchorGpuOracle(device) {
         halfPixels: sizePlan.halfPixels,
         anchorBytes: sizePlan.anchorBytes,
         wallMs: performance.now() - start,
-        includesReadback: true,
+        includesReadback: true
       });
     }
     return {
@@ -469,10 +489,11 @@ export async function runScgiAnchorGpuOracle(device) {
         "complete bounded request fairness cycle, actual winner phase and abort retry",
         "forced three-segment anchor/history allocation, cross-segment seed addressing and unique patch writes",
         "real GpuScene identity upload/grow/abort/retry/same-range replacement lifecycle",
-        "1x1 and 1919x1079 complete receiver domain, one-pixel rods, resize world retention and bounded deferred requests",
+        "1x1 and 1919x1079 complete receiver domain, one-pixel rods, resize world retention and bounded deferred requests"
       ],
       dimensions,
-      scope: "SCGI-4 anchor/seed numerical and lifecycle checks; full GI field producer/composition belongs to SCGI-7/8",
+      scope:
+        "SCGI-4 anchor/seed numerical and lifecycle checks; full GI field producer/composition belongs to SCGI-7/8"
     };
   } finally {
     runtime.destroy();
@@ -487,14 +508,14 @@ export async function runScgiAnchorGpuOracle(device) {
 async function checkRigidAnchors(device, graphics, runtime, anchors, input, view, read) {
   for (const scale of [
     [2, 0.5, 1],
-    [-1, 2, 0.5],
+    [-1, 2, 0.5]
   ]) {
     const fixture = await createNativeSurfaceFixture(device, {
       width: 8,
       height: 8,
       cellPixels: 4,
       instanceCount: 1,
-      scale,
+      scale
     });
     try {
       device.queue.writeBuffer(fixture.geometry.instances, 160, new Uint32Array([0]));
@@ -503,7 +524,7 @@ async function checkRigidAnchors(device, graphics, runtime, anchors, input, view
         { texture: fixture.visibility },
         new Uint32Array(64),
         { bytesPerRow: 32 },
-        [8, 8],
+        [8, 8]
       );
       const command = scgiCommand(graphics),
         tx = runtime.prepare(command, { scene: 1, view: 1 });
@@ -518,9 +539,9 @@ async function checkRigidAnchors(device, graphics, runtime, anchors, input, view
           vertices: fixture.geometry.vertexPayload,
           visibility: fixture.visibility.createView(),
           source: fixture.geometry.source,
-          sourcePayload: fixture.geometry.sourcePayload,
+          sourcePayload: fixture.geometry.sourcePayload
         },
-        view,
+        view
       );
       const get = read(command, tx.publication.anchors[0].buffer);
       command.finish();
@@ -539,25 +560,25 @@ async function checkRigidAnchors(device, graphics, runtime, anchors, input, view
           check(Math.abs(f[at + lane] - position[lane]) < 1e-6, "rigid current world position");
           check(
             Math.abs(f[at + 8 + lane] - position[lane] / scale[lane]) < 1e-6,
-            "rigid previous world position from inverse current transform",
+            "rigid previous world position from inverse current transform"
           );
         }
         check(
           Math.abs(f[at + 6] - Math.sign(scale[0] * scale[1])) < 1e-6,
-          "geometric normal follows negative determinant winding",
+          "geometric normal follows negative determinant winding"
         );
         const previousUV = [(position[0] / scale[0]) * 0.5 + 0.5, -(position[1] / scale[1]) * 0.5 + 0.5];
         const valid = previousUV.every((value) => value >= 0 && value < 1);
         check(f[at + 11] === Number(valid), "rigid previous viewport validity");
         check(
           Math.abs(f[at + 14] - 0.5) < 1e-6 && Math.abs(f[at + 15] - (1 - position[2])) < 1e-6,
-          "rigid positive depths",
+          "rigid positive depths"
         );
         if (valid) {
           check(
             Math.abs(f[at + 12] - ((x + 0.5) / 7 - previousUV[0])) < 1e-6 &&
               Math.abs(f[at + 13] - ((y + 0.5) / 5 - previousUV[1])) < 1e-6,
-            "rigid analytic motion",
+            "rigid analytic motion"
           );
         }
       }
@@ -579,7 +600,7 @@ async function checkSceneLineage(device, graphics, resources) {
       geometryIndices: new Uint32Array(count),
       materialHandles: new Uint32Array(count),
       currentTransforms: transforms,
-      boundsSpheres: new Float32Array(count * 4).fill(1),
+      boundsSpheres: new Float32Array(count * 4).fill(1)
     };
   };
   const observe = async () => {
@@ -587,7 +608,7 @@ async function checkSceneLineage(device, graphics, resources) {
       buffer = scene.bindings().identities;
     const read = device.createBuffer({
       size: buffer.size,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     resources.push(read);
     command.copyBufferToBuffer(buffer, 0, read, 0, buffer.size);
@@ -607,19 +628,19 @@ async function checkSceneLineage(device, graphics, resources) {
       initialBuffer = scene.bindings().identities;
     check(
       initial[4] === 1 && initial[5] === 1 && initial[6] === 0 && initial[7] === 1,
-      "real scene exact lineage record",
+      "real scene exact lineage record"
     );
     const aborted = scgiCommand(graphics);
     scene.append(handle, source(32), new Uint32Array(2), aborted);
     aborted.abort(new Error("lineage growth abort"));
     check(
       scene.bindings().identities === initialBuffer && scene.range(handle).count === 2,
-      "abort retains instance and identity publication together",
+      "abort retains instance and identity publication together"
     );
     const afterAbort = await observe();
     check(
       initial.every((value, lane) => value === afterAbort[lane]),
-      "aborted upload cannot mutate active lineage",
+      "aborted upload cannot mutate active lineage"
     );
     const retry = scgiCommand(graphics);
     scene.append(handle, source(32), new Uint32Array(2), retry);
@@ -631,7 +652,7 @@ async function checkSceneLineage(device, graphics, resources) {
       const at = (index + 1) * 4;
       check(
         grown[at] === 1 && grown[at + 1] === 1 && grown[at + 2] === index && grown[at + 3] === 1,
-        "growth copies old lineage and appends exact local slots",
+        "growth copies old lineage and appends exact local slots"
       );
     }
     const replacementCommand = scgiCommand(graphics);
@@ -646,7 +667,7 @@ async function checkSceneLineage(device, graphics, resources) {
         replaced[6] === initial[6] &&
         replaced[5] > initial[5] &&
         replaced[7] > initial[7],
-      "same physical range changes exact lifetime",
+      "same physical range changes exact lifetime"
     );
   } finally {
     await device.queue.onSubmittedWorkDone();
@@ -663,12 +684,12 @@ async function checkSegmentedSeed(device, graphics, fixture, input, view, settin
         return new Proxy(target.limits, {
           get(limits, name) {
             return name === "maxStorageBufferBindingSize" ? 65536 : Reflect.get(limits, name, limits);
-          },
+          }
         });
       }
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
-    },
+    }
   });
   const runtime = new ScgiRuntime(limitedDevice, 1);
   const limitedGraphics = { ...graphics, device: limitedDevice };
@@ -678,17 +699,17 @@ async function checkSegmentedSeed(device, graphics, fixture, input, view, settin
   const texture = device.createTexture({
     size: [width, height],
     format: "r32uint",
-    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
   });
   resources.push(texture);
   device.queue.writeTexture({ texture }, new Uint32Array(width * height), { bytesPerRow: width * 4 }, [
     width,
-    height,
+    height
   ]);
   const read = (command, source) => {
     const buffer = device.createBuffer({
       size: source.size,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     resources.push(buffer);
     command.copyBufferToBuffer(source, 0, buffer, 0, source.size);
@@ -702,7 +723,7 @@ async function checkSegmentedSeed(device, graphics, fixture, input, view, settin
   try {
     const plan = await runtime.configure(
       { enabled: true, hasGeometry: true, hasLitMaterials: true },
-      profile,
+      profile
     );
     check(plan.anchors.length === 3 && plan.screen.length === 3, "forced segmented physical profile");
     const owner = await ScgiAnchors.create(limitedDevice, plan, false);
@@ -749,7 +770,7 @@ async function checkSegmentedSeed(device, graphics, fixture, input, view, settin
         words.set(identityWords, at + 12);
       }
       historyCommand.uploadRegions([
-        { destination: segment.buffer, destinationOffset: 0, bytes: new Uint8Array(values) },
+        { destination: segment.buffer, destinationOffset: 0, bytes: new Uint8Array(values) }
       ]);
       firstPixel += count;
     }
@@ -757,15 +778,15 @@ async function checkSegmentedSeed(device, graphics, fixture, input, view, settin
     for (let cell = 0; cell < plan.cells; cell++) map[cell * 2] = 0xffffffff;
     historyCommand.uploadRegions([
       {
-        destination: history.publication.candidateWorld.buffer,
+        destination: history.publication.world.buffer,
         destinationOffset: plan.world.ranges.map.offset,
-        bytes: new Uint8Array(map.buffer),
-      },
+        bytes: new Uint8Array(map.buffer)
+      }
     ]);
     historyCommand.clearBuffer(
-      history.publication.candidateWorld.buffer,
+      history.publication.world.buffer,
       plan.world.ranges.cacheState.offset,
-      plan.world.ranges.cacheState.bytes,
+      plan.world.ranges.cacheState.bytes
     );
     history.markFieldComplete();
     historyCommand.finish();
@@ -776,7 +797,7 @@ async function checkSegmentedSeed(device, graphics, fixture, input, view, settin
     owner.encodeAnchors(tx, selectedInput, view);
     cache.encode(tx, { ...settings, frame: settings.frame + 1 });
     owner.encodeSeeds(tx, { distance: 0.1, normalCosine: 0.9, tangentDistance: 1 });
-    const get = read(command, tx.publication.candidateWorld.buffer);
+    const get = read(command, tx.publication.world.buffer);
     const getScratch = read(command, tx.publication.privateScratch.buffer);
     command.finish();
     await command.gpuDone;
@@ -821,19 +842,19 @@ fn main() {
   let currentView = mat4x4f(vec4f(1,0,0,0),vec4f(0,1,0,0),vec4f(0,0,1,0),vec4f(0,0,-1,1));
   seed_surface(pixel, vec3f(anchor.positionValid[0], anchor.positionValid[1], anchor.positionValid[2]),
     currentView, instances[0], work, entry, false);
-}`,
+}`
   });
   const errors = (await module.getCompilationInfo()).messages.filter((message) => message.type === "error");
   check(errors.length === 0, errors.map((value) => value.message).join("\n"));
   const pipeline = await device.createComputePipelineAsync({
     layout: "auto",
-    compute: { module, entryPoint: "main" },
+    compute: { module, entryPoint: "main" }
   });
   const texture = (format) => {
     const value = device.createTexture({
       size: [7, 5],
       format,
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC
     });
     resources.push(value);
     return value;
@@ -854,8 +875,8 @@ fn main() {
       boundsMax: [1, 1, 1],
       currentObjectToWorld: identity,
       previousObjectToWorld: identity,
-      dynamicRevision: 0,
-    }),
+      dynamicRevision: 0
+    })
   );
   const rotate = (angle) => {
     const matrix = [...view.previousView];
@@ -883,7 +904,7 @@ fn main() {
     words.set([7, 5, 1, 0], 64);
     const camera = device.createBuffer({
       size: 272,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
     resources.push(camera);
     device.queue.writeBuffer(camera, 0, bytes);
@@ -895,8 +916,8 @@ fn main() {
         { binding: 2, resource: response.createView() },
         { binding: 3, resource: identityTexture.createView() },
         { binding: 4, resource: { buffer: tx.publication.anchors[0].buffer } },
-        { binding: 5, resource: { buffer: sourceInstance } },
-      ],
+        { binding: 5, resource: { buffer: sourceInstance } }
+      ]
     });
     const pass = command.beginComputePass();
     pass.setPipeline(pipeline);
@@ -905,11 +926,11 @@ fn main() {
     pass.end();
     const read = device.createBuffer({
       size: 256 * 5 + 128,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     const anchorRead = device.createBuffer({
       size: 128,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     resources.push(read, anchorRead);
     command.gpu_encoder.copyTextureToBuffer({ texture: seed }, { buffer: read, bytesPerRow: 256 }, [7, 5]);
@@ -932,7 +953,7 @@ fn main() {
           matrix[row] * value[0] +
           matrix[row + 4] * value[1] +
           matrix[row + 8] * value[2] +
-          matrix[row + 12] * value[3],
+          matrix[row + 12] * value[3]
       );
     const position = [af[0], af[1], af[2], 1];
     const old = multiply(previousView, position),
@@ -944,13 +965,13 @@ fn main() {
       valid ? (x + 0.5) / 7 - uv[0] : 0,
       valid ? (y + 0.5) / 5 - uv[1] : 0,
       Math.max(-old[2], 0),
-      0.5,
+      0.5
     ];
     for (let lane = 0; lane < 4; lane++) {
       const anchorValue = lane < 2 && !valid ? 0 : af[12 + lane];
       check(
         Math.abs(actual[lane] - anchorValue) < 1e-6,
-        "Native seed and anchor same-primitive motion/depth parity",
+        "Native seed and anchor same-primitive motion/depth parity"
       );
       check(Math.abs(actual[lane] - expected[lane]) < 1e-6, "independent camera motion/depth projection");
     }
@@ -980,11 +1001,11 @@ async function checkProductAnchors(device, graphics, runtime, plan, fixture, inp
               pageId,
               decodedHash128: hash,
               decodedPageHash128: hash,
-              bytes: page.slice().buffer,
+              bytes: page.slice().buffer
             };
           },
-          release() {},
-        }),
+          release() {}
+        })
       );
       pages.push(page);
     }
@@ -1009,8 +1030,8 @@ async function checkProductAnchors(device, graphics, runtime, plan, fixture, inp
           boundsMax: [1, 1, 0],
           currentObjectToWorld: current,
           previousObjectToWorld: current,
-          dynamicRevision: 0,
-        }),
+          dynamicRevision: 0
+        })
       );
       new Float32Array(frame.buffer).set(current, GPU_FRAME_INSTANCE_OFFSETS.objectToClip / 4);
       new DataView(frame.buffer).setUint32(GPU_FRAME_INSTANCE_OFFSETS.generation, 11, true);
@@ -1023,8 +1044,8 @@ async function checkProductAnchors(device, graphics, runtime, plan, fixture, inp
           capacity: 1,
           overflowCount: 0,
           generation: 11,
-          invalidCount: 0,
-        }),
+          invalidCount: 0
+        })
       );
       work.set(
         packGpuMeshletRasterWork({
@@ -1033,9 +1054,9 @@ async function checkProductAnchors(device, graphics, runtime, plan, fixture, inp
           meshletSlot: products.tableRecord(handle.productTableSlot).groupBegin * 128,
           materialSlotOrRange: 0,
           packedRasterFlags: 0,
-          packedProfileLod: 0,
+          packedProfileLod: 0
         }),
-        32,
+        32
       );
       const binding = products.bindings();
       const product = [binding.metadata, ...binding.banks];
@@ -1052,20 +1073,22 @@ async function checkProductAnchors(device, graphics, runtime, plan, fixture, inp
         const u = new Uint32Array(bytes),
           f = new Float32Array(bytes);
         if (!expectedValid) {
-          check(u.every((value, lane) => value === (lane % 32 === 7 ? 0xffffffff : 0)),
-            "stale Product generation/slot/group fully overwrites invalid anchors");
+          check(
+            u.every((value, lane) => value === (lane % 32 === 7 ? 0xffffffff : 0)),
+            "stale Product generation/slot/group fully overwrites invalid anchors"
+          );
           return;
         }
         check(
           f[3] === 1 && Math.abs(f[2] - 0.5) < 1e-6,
-          `real resident Product position ${index}: ${[...f.slice(0, 4)]}, identity ${[...u.slice(16, 32)]}, reference ${handle.assetReferenceBegin}, slot ${handle.productTableSlot}`,
+          `real resident Product position ${index}: ${[...f.slice(0, 4)]}, identity ${[...u.slice(16, 32)]}, reference ${handle.assetReferenceBegin}, slot ${handle.productTableSlot}`
         );
         check(
           u[20] === handle.productTableSlot &&
             u[21] === handle.productGeneration &&
             u[22] === 0 &&
             u[24] === 0,
-          "global Product reference resolves exact local asset zero",
+          "global Product reference resolves exact local asset zero"
         );
         return u.slice(16, 32);
       };
@@ -1076,11 +1099,17 @@ async function checkProductAnchors(device, graphics, runtime, plan, fixture, inp
       device.queue.writeBuffer(productInput.instances, 168, new Uint32Array([handle.productTableSlot + 100]));
       await evaluate(productInput, false);
       device.queue.writeBuffer(productInput.instances, 168, new Uint32Array([handle.productTableSlot]));
-      device.queue.writeBuffer(productInput.work, 40,
-        new Uint32Array([(products.tableRecord(handle.productTableSlot).groupBegin + 1) * 128]));
+      device.queue.writeBuffer(
+        productInput.work,
+        40,
+        new Uint32Array([(products.tableRecord(handle.productTableSlot).groupBegin + 1) * 128])
+      );
       await evaluate(productInput, false);
-      device.queue.writeBuffer(productInput.work, 40,
-        new Uint32Array([products.tableRecord(handle.productTableSlot).groupBegin * 128]));
+      device.queue.writeBuffer(
+        productInput.work,
+        40,
+        new Uint32Array([products.tableRecord(handle.productTableSlot).groupBegin * 128])
+      );
       // Physical-address perturbation isolates identity from residency. Original
       // pages come from the real owner above; this deliberate address-table input
       // is not evidence for SCGI-2 page-lease/relocation transaction completion.
@@ -1095,12 +1124,12 @@ async function checkProductAnchors(device, graphics, runtime, plan, fixture, inp
       const after = await evaluate({ ...productInput, product: alteredBanks });
       check(
         before.every((value, lane) => value === after[lane]),
-        "page relocation preserves exact identity",
+        "page relocation preserves exact identity"
       );
       device.queue.writeBuffer(
         address.buffer,
         address.byteOffset + 4,
-        new Uint32Array([location.byteOffset]),
+        new Uint32Array([location.byteOffset])
       );
       values.push(before);
     }

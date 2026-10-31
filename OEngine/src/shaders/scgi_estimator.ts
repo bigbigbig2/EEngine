@@ -1,3 +1,4 @@
+import { SCGI_SPATIAL_WGSL } from "../render/gi/ScgiSpatial.js";
 import {
   LIGHT_DATABASE_READ_WGSL,
   POINT_LIGHT_DESCRIPTOR as POINT,
@@ -58,6 +59,7 @@ ${GPU_INSTANCE_RECORD_WGSL}
 ${PRIMARY_SURFACE_IDENTITY_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${atmosphereRuntimeWgsl()}
+${SCGI_SPATIAL_WGSL}
 struct Settings {
   window: u32,
   sample: u32,
@@ -251,57 +253,49 @@ fn save_hit(path: u32, lane: u32) {
   let identity = identity_for(lane);
   for (var item = 0u; item < 16u; item++) { atomicStore(&estimate[path + 32u + item], identity[item]); }
 }
-fn orientation(normal: vec3f) -> u32 {
-  let n = normal / (abs(normal.x) + abs(normal.y) + abs(normal.z));
-  var uv = n.xy;
-  if (n.z < 0.0) {
-    uv = (vec2f(1.0) - abs(uv.yx)) * select(vec2f(-1.0), vec2f(1.0), uv >= vec2f(0.0));
-  }
-  let bin = min(vec2u((uv * 0.5 + 0.5) * 4.0), vec2u(3u));
-  return bin.y * 4u + bin.x;
-}
 fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
   atomicAdd(&estimate[16u], 1u);
   let position = ev(path + 12u);
   let normal = ev(path + 20u);
-  let direction = orientation(normal);
+  let bin = vec2u(scgi_bin_coordinate(normal));
+  let direction = bin.y * 4u + bin.x;
   if (settings.previous_valid != 0u && previous[15u] == 0u && previous[1u] == atomicLoad(&world[1u]) &&
       previous[2u] == atomicLoad(&world[2u]) && previous[4u] == settings.lighting_epoch &&
       previous[5u] == settings.material_epoch && previous[6u] == settings.environment_epoch &&
       (settings.view_dependent == 0u || previous[7u] == settings.view_epoch)) {
     for (var c = 0u; c < ${plan.profile.cascades}u; c++) {
-      let scale = bitcast<f32>(previous[27u + c * 4u]);
-      if (!(scale > 0.0)) { continue; }
+      let scale = wf(27u + c * 4u);
+      if (!(scale > 0.0) || !scgi_inside_cascade(position, wv(8u), scale, ${plan.profile.resolution}u)) { continue; }
       let coordinate = floor(position / scale);
-      let origin = bitcast<vec3i>(vec3u(previous[40u + c * 4u], previous[41u + c * 4u], previous[42u + c * 4u]));
+      let origin = bitcast<vec3i>(vec3u(atomicLoad(&world[40u + c * 4u]), atomicLoad(&world[41u + c * 4u]), atomicLoad(&world[42u + c * 4u])));
       let relative = coordinate - vec3f(origin);
       if (any(relative < vec3f(0.0)) || any(relative >= vec3f(${plan.profile.resolution}.0))) { continue; }
       let r = ${plan.profile.resolution};
       let xyz = ((vec3i(coordinate) % vec3i(r)) + vec3i(r)) % vec3i(r);
       let spatial = u32((xyz.x * r + xyz.y) * r + xyz.z);
       let cell = (c * ${plan.profile.resolution ** 3}u + spatial) * 16u + direction;
-      let slot = previous[MAP + cell * 2u];
-      if (slot >= ${plan.profile.patches}u || previous[CACHE + slot * 4u + 3u] == 0u) { continue; }
+      let slot = atomicLoad(&world[MAP + cell * 2u]);
+      if (slot >= ${plan.profile.patches}u || atomicLoad(&world[CACHE + slot * 4u + 3u]) == 0u) { continue; }
       let patch_at = PATCH + slot * 76u;
-      if (previous[patch_at + 23u] != previous[MAP + cell * 2u + 1u] || previous[patch_at + 24u] == 0u) { continue; }
-      if (previous[patch_at + 64u] != settings.lighting_epoch ||
-          previous[patch_at + 65u] != settings.material_epoch ||
-          previous[patch_at + 66u] != settings.environment_epoch ||
-          (settings.view_dependent != 0u && previous[patch_at + 67u] != settings.view_epoch)) { continue; }
+      let numeric = ${plan.numeric.ranges.irradiance!.offset / 4}u + slot * 16u;
+      if (atomicLoad(&world[patch_at + 23u]) != atomicLoad(&world[MAP + cell * 2u + 1u]) ||
+          previous[numeric] != atomicLoad(&world[patch_at + 23u]) ||
+          previous[numeric + 1u] != atomicLoad(&world[patch_at + 31u]) || previous[numeric + 3u] == 0u) { continue; }
       var compatible = true;
       for (var i = 0u; i < 16u; i++) {
         let at = select(patch_at + 8u + i, patch_at + 72u + i - 12u, i >= 12u);
-        compatible = compatible && previous[at] == atomicLoad(&estimate[path + 32u + i]);
+        compatible = compatible && (!scgi_support_identity_lane(i) || atomicLoad(&world[at]) == atomicLoad(&estimate[path + 32u + i]));
       }
-      let delta = position - pv(patch_at);
-      let n = pv(patch_at + 4u);
+      let delta = position - wv(patch_at);
+      let n = wv(patch_at + 4u);
       if (!compatible || dot(n, normal) < settings.normal_cosine ||
           abs(dot(delta, n)) > scale * settings.plane_scale || abs(dot(delta, normal)) > scale * settings.plane_scale ||
           dot(delta, delta) > scale * scale) { continue; }
       atomicAdd(&estimate[17u], 1u);
+      atomicMax(&world[patch_at + 28u], atomicLoad(&world[19u]));
       let sh = vec4f(Y0, Y1 * ev(path + 8u));
       var irradiance = vec3f(0.0);
-      for (var term = 0u; term < 4u; term++) { irradiance += pv(patch_at + 40u + term * 3u) * sh[term]; }
+      for (var term = 0u; term < 4u; term++) { irradiance += pv(numeric + 4u + term * 3u) * sh[term]; }
       return max(irradiance, vec3f(0.0));
     }
   }
@@ -312,6 +306,7 @@ fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
     request[4u + i] = bitcast<u32>(normal[i]);
   }
   request[3u] = bitcast<u32>(ef(path + 23u));
+  request[7u] = atomicLoad(&estimate[path + 28u]);
   for (var i = 0u; i < 12u; i++) { request[8u + i] = atomicLoad(&estimate[path + 32u + i]); }
   for (var i = 0u; i < 4u; i++) { request[24u + i] = atomicLoad(&estimate[path + 44u + i]); }
   request[21u] = 1u;

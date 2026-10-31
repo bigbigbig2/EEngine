@@ -25,8 +25,10 @@ export interface ScgiAnchorInputs {
 
 /** Scene-backed entry: borrow the same frame records as Visibility/Surface.
  * The caller retains geometry and material leases through the command fence. */
-export interface ScgiSceneAnchorInputs
-  extends Omit<ScgiAnchorInputs, "instances" | "identities" | "materials" | "product"> {
+export interface ScgiSceneAnchorInputs extends Omit<
+  ScgiAnchorInputs,
+  "instances" | "identities" | "materials" | "product"
+> {
   readonly scene: GpuScene;
   readonly frameOwner: FrameInstanceTransforms;
   readonly frameInstances: PreparedFrameInstances;
@@ -195,6 +197,15 @@ export class ScgiAnchors {
     writeMatrix(cameras, 0, view.previousInverseViewProjection);
     writeMatrix(cameras, 16, view.previousView);
     const { publication, command } = transaction;
+    command.uploadRegions([
+      {
+        destination: publication.privateScratch.buffer,
+        destinationOffset: this.plan.scratch.ranges.cacheControl!.offset,
+        bytes: new Uint8Array(
+          new Uint32Array([Math.min(this.plan.profile.requests, this.plan.halfPixels)]).buffer
+        )
+      }
+    ]);
     let productGroup: GPUBindGroup | undefined;
     if (input.product !== undefined) {
       productGroup = this.device.createBindGroup({
@@ -271,7 +282,7 @@ export class ScgiAnchors {
     }
     const { command, publication } = transaction;
     const history = publication.previousWorldField;
-    if (anchorView.previousValid && history !== null && publication.activeWorld !== null) {
+    if (anchorView.previousValid && history !== null && publication.previousNumeric !== null) {
       let anchorFirst = 0;
       for (const anchor of publication.anchors) {
         let historyFirst = 0;
@@ -298,11 +309,11 @@ export class ScgiAnchors {
             layout: this.seedPipeline.getBindGroupLayout(0),
             entries: [
               { binding: 0, resource: { buffer: settings, size: 192 } },
-              { binding: 1, resource: { buffer: publication.candidateWorld.buffer } },
+              { binding: 1, resource: { buffer: publication.world.buffer } },
               { binding: 2, resource: { buffer: publication.privateScratch.buffer } },
               { binding: 3, resource: { buffer: anchor.buffer } },
               { binding: 4, resource: { buffer: segment.buffer } },
-              { binding: 5, resource: { buffer: publication.activeWorld.buffer } }
+              { binding: 5, resource: { buffer: publication.previousNumeric.buffer } }
             ]
           });
           const pass = beginNativeComputePass(command, 138, { label: "SCGI/new-patch-seed" });

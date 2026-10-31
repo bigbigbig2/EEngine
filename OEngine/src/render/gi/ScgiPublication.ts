@@ -25,8 +25,10 @@ export interface ScgiFramePublication {
   readonly radianceDomain: "linear-rec709-unexposed";
   coefficientScale: number;
   readonly previousCoefficientScale: number;
-  readonly activeWorld: ScgiBufferProduct | null;
-  readonly candidateWorld: ScgiBufferProduct;
+  /** Queue-ordered topology/current working state; never retained as history. */
+  readonly world: ScgiBufferProduct;
+  readonly previousNumeric: ScgiBufferProduct | null;
+  readonly candidateNumeric: ScgiBufferProduct;
   readonly previousWorldField: ScgiFieldProduct | null;
   readonly candidateWorldField: ScgiFieldProduct;
   readonly privateScratch: ScgiBufferProduct;
@@ -93,7 +95,7 @@ export function assertScgiCompoundFact(publication: ScgiFramePublication, fact: 
 export function bindScgiPublication<TBindings>(
   layout: FrameGraphBindingLayout<TBindings>,
   initial: TBindings,
-  resolve: (bindings: TBindings) => ScgiFramePublication,
+  resolve: (bindings: TBindings) => ScgiFramePublication
 ): ScgiFramePublication {
   return layout.slot("scgi-publication", initial, resolve);
 }

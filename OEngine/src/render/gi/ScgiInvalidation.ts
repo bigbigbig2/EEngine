@@ -1,9 +1,10 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-﻿import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GeometryQueryInstanceSnapshot } from "../../gpu/GeometryQueryInstanceSnapshot.js";
+import type { ScgiAllocationPlan } from "./ScgiCapacity.js";
 import type { ScgiFrameTransaction } from "./ScgiRuntime.js";
 import { scgiInteger } from "./ScgiCapacity.js";
-import { SCGI_INVALIDATION_WGSL } from "../../shaders/scgi_invalidation.js";
+import { SCGI_INVALIDATION_WGSL, scgiRepresentativeValidationWgsl } from "../../shaders/scgi_invalidation.js";
 
 /** Derived 128B world-bounds/identity/affine per source slot, double buffered.
  * No vertices/material evaluation duplicated. Same transaction as cache,
@@ -11,6 +12,8 @@ import { SCGI_INVALIDATION_WGSL } from "../../shaders/scgi_invalidation.js";
 export class ScgiInvalidation {
   readonly dirty: GPUBuffer;
   private readonly banks: readonly [GPUBuffer, GPUBuffer];
+  private representativePipeline: GPUComputePipeline | null = null;
+  private representativePlan: ScgiAllocationPlan | null = null;
   private role = 0;
   private valid = false;
   private pending = false;
@@ -20,14 +23,14 @@ export class ScgiInvalidation {
   private constructor(
     private readonly device: GPUDevice,
     readonly capacity: number,
-    private readonly pipeline: GPUComputePipeline,
+    private readonly pipeline: GPUComputePipeline
   ) {
     const allocated: GPUBuffer[] = [];
     const allocate = (label: string, size: number) => {
       const buffer = device.createBuffer({
         label,
         size,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
       allocated.push(buffer);
       return buffer;
@@ -35,7 +38,7 @@ export class ScgiInvalidation {
     try {
       this.banks = [
         allocate("SCGI/old dirty facts", capacity * 128),
-        allocate("SCGI/new dirty facts", capacity * 128),
+        allocate("SCGI/new dirty facts", capacity * 128)
       ];
       this.dirty = allocate("SCGI/dirty count overflow regions", 1040);
     } catch (error) {
@@ -62,24 +65,85 @@ export class ScgiInvalidation {
     const pipeline = await PipelineCompilationQueue.forDevice(device).run(() =>
       device.createComputePipelineAsync({
         layout: "auto",
-        compute: { module, entryPoint: "main" },
-      }),
+        compute: { module, entryPoint: "main" }
+      })
     );
     return new ScgiInvalidation(device, capacity, pipeline);
   }
+  async prepareRepresentatives(plan: ScgiAllocationPlan): Promise<void> {
+    if (this.destroyed || this.poisoned) {
+      throw new Error("SCGI representative preparation belongs to an expired owner");
+    }
+    if (this.representativePlan === plan) {
+      return;
+    }
+    const module = this.device.createShaderModule({
+      label: "SCGI/representative identity validation",
+      code: scgiRepresentativeValidationWgsl(
+        plan.profile.patches,
+        plan.world.ranges.patches!.offset / 4,
+        plan.world.ranges.cacheState!.offset / 4
+      )
+    });
+    this.representativePipeline = await PipelineCompilationQueue.forDevice(this.device).run(() =>
+      this.device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: "main" } })
+    );
+    if (this.destroyed || this.poisoned) {
+      throw new Error("SCGI representative preparation completed after owner retirement");
+    }
+    this.representativePlan = plan;
+  }
+
+  encodeRepresentatives(
+    transaction: ScgiFrameTransaction,
+    source: GeometryQueryInstanceSnapshot,
+    material: GPUBuffer
+  ): void {
+    if (
+      this.representativePlan !== transaction.workset.plan ||
+      this.representativePipeline === null ||
+      transaction.state !== "encoded" ||
+      transaction.publication.cacheComplete
+    ) {
+      throw new Error(
+        "SCGI representative validation requires its prepared current source before allocation"
+      );
+    }
+    source.assertCurrent(transaction.command);
+    const pipeline = this.representativePipeline;
+    const group = this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        source.sourceSnapshot,
+        source.identitySnapshot,
+        material,
+        transaction.publication.world.buffer,
+        this.banks[this.role]!
+      ].map((buffer, binding) => ({ binding, resource: { buffer } }))
+    });
+    const pass = beginNativeComputePass(transaction.command, 151, {
+      label: "SCGI/current representative validation"
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(Math.ceil(transaction.workset.plan.profile.patches / 64));
+    pass.end();
+  }
+
   get cost() {
     return {
       privateBytes: this.capacity * 256 + 1040,
       bytesPerSource: 256,
       maximumRegions: 32,
-      dispatches: 1,
+      dispatches: this.representativePipeline === null ? 1 : 2,
+      representativeCapacity: this.representativePlan?.profile.patches ?? 0
     };
   }
   encode(
     transaction: ScgiFrameTransaction,
     source: GeometryQueryInstanceSnapshot,
     materialEpoch: number,
-    guard: number,
+    guard: number
   ): GPUBuffer {
     const command = transaction.command;
     if (
@@ -115,8 +179,8 @@ export class ScgiInvalidation {
         { binding: 2, resource: { buffer: this.banks[this.role]! } },
         { binding: 3, resource: { buffer: this.banks[next]! } },
         { binding: 4, resource: { buffer: this.dirty } },
-        { binding: 5, resource: { buffer: settings, size: 48 } },
-      ],
+        { binding: 5, resource: { buffer: settings, size: 48 } }
+      ]
     });
     const pass = beginNativeComputePass(command, 151, { label: "SCGI/old new bounds invalidation" });
     pass.setPipeline(this.pipeline);
@@ -136,7 +200,7 @@ export class ScgiInvalidation {
           },
           () => {
             this.poisoned = true;
-          },
+          }
         );
       },
       aborted: () => {
@@ -145,7 +209,7 @@ export class ScgiInvalidation {
       },
       failed: () => {
         this.poisoned = true;
-      },
+      }
     });
     return this.dirty;
   }
@@ -167,7 +231,7 @@ export class ScgiInvalidation {
       },
       () => {
         this.poisoned = true;
-      },
+      }
     );
   }
   private release(): void {

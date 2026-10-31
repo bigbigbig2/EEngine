@@ -1831,7 +1831,7 @@ GRS-3集中复核补齐原始完整Page→真实Residency→production WGSL的�
 
 本节沿用2026-10-17来源记录；原[设计](../next-design/eengine-surface-cache-gi-2026-10.md)与[执行](../next-execution/eengine-surface-cache-gi-execution-2026-10.md)已为历史，后续唯一目标/步骤转[重构设计](../next-design/eengine-scgi-reconstruction-2026-10.md)与[执行](../next-execution/eengine-scgi-reconstruction-execution-2026-10.md)。下文早期阶段的“待实施/未production adopt”按当时范围读取，后续具体采用以对应实际记录为准，不合并成整个Unity/Brixelizer已采用声明。已核固定源码算法入口、关键分支、数据布局和宿主调度，未构建第三方工程，不声称审计其全部框架；来源、旧结果或论文不能证明新重构已完成。
 
-### 2026-10-31 重构目标映射（Planned / Reference，未实施）
+### 2026-10-31 重构映射（Reference / Local，按实际单元落地）
 
 Unity前缀：core=`Packages/com.unity.render-pipelines.core/Runtime/Lighting/SurfaceCache/`，URP=`Packages/com.unity.render-pipelines.universal/Runtime/RendererFeatures/SurfaceCacheGIRendererFeature/`；revision仍为`a7e4c051d256a781ab362c64316b125a1e104694`、UCL行为参考。下表只导航新设计§3～§8和执行R4～R7，不把目标升为adoption，也不建立第二份执行状态。
 
@@ -1842,6 +1842,8 @@ Unity前缀：core=`Packages/com.unity.render-pipelines.core/Runtime/Lighting/Su
 | `Sampling/QuasiRandom::QrngKronecker2D`、core `Estimation/TemporalFiltering/SpatialFiltering` | sampler/estimator/filter → raw/A0/A1/A2/effective32/real cohorts → lookup/previous-only continuation | 独立表达低差异机制、count32/seed16/variance/drift/三角色；保完整light-origin/reconnect/PDF。fixed-N/unknown整cohort、HDR安全、只读previous数值是Local差异；不能把hash替代序列或无限running mean冒称source |
 | URP `ScreenResolveLookup/Upsampling`、core `IrradianceCompression`、URP `GlobalIllumination::SampleScreenSpaceGI` | compact field/snapshot lease → directional SH/guide/reference → Native shaded-normal reconstruction/seed/Gather/debug | 保位置方向采样/权重/SH；default half不暗降quarter，精确引用/目录合并/Native求值/availability非能量confidence是Local；全部route与身份寿命需新GPU证据 |
 | FidelityFX SDK1.1.4 `c6efa6bf...`、MIT，`ffx_brixelizergi_main.h::ProjectScreenProbes`及reproject/fill/interpolate分解 | Gather → compact work/协作signed residual → 下一提交Native | 仅协作执行/stage参考；保本地fixed-N/PDF/Gram/signed/history/visibility完整闭包，paired residual不是AMD完整算法；不自动增加checkerboard或删有效方向 |
+
+2026-10-31 R4实现：`ScgiSpatial`对齐固定旋转oct与球形cascade数学参数；`ScgiCache/Runtime/Invalidation`为Local稳定slot、唯一winner、vector prefix、touched claims、完整代表验证与同提交rank1。previous numeric只有A0真实consumer，保64B/slot双角色，A2/stats按单queue原位先读后写，不复制源同UAV race。source刷新/rank1/scroll/age机制保留，物理ring/defrag明确替换；GPU cache/estimator/filter/seed/transaction与原Cornell有限接线见重构执行§9，不晋级整Unity/Brixelizer adoption或源性能等价。
 
 RadeonRays `c8890b96b1f976bedd2cd280cc170dff5d655e0a`/MIT-Bullet选定query Adapt沿既有记录保留，Native graph/VT与GpuScene直接复用本仓库owner，不新移植Unity MaterialPool/WorldAdapter。source Compute真实运行和新profile整链画质/成本未完成，按新执行文记录，不以本表替代验证。
 

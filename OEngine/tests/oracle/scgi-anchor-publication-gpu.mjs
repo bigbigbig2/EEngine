@@ -135,7 +135,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
     await frames.ready;
     upload.finish();
     await upload.gpuDone;
-    const profile = { ...scgiProfile, width: 1, height: 1 };
+    const profile = { ...scgiProfile, width: 1, height: 1, resolution: 4 };
     const plan = await runtime.configure(
       { enabled: true, hasGeometry: true, hasLitMaterials: true },
       profile
@@ -195,7 +195,6 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
       voxelSize: 1,
       bounceEnabled: false,
       evictionAge: 100,
-      moveBudget: 0,
       normalCosine: 0.9,
       planeDistanceScale: 0.1,
       updateAge: 4,
@@ -224,6 +223,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
         source: bindings.instances,
         work,
         workCapacity: 1,
+        instanceCapacity: bindings.highWaterCount
       });
       frames.encode(command.gpu_encoder, prepared);
       command.gpuDone.then(
@@ -298,12 +298,12 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
       cache.encode(tx, { ...settings, frame: ++settings.frame });
       command.uploadRegions([
         {
-          destination: tx.publication.candidateWorld.buffer,
+          destination: tx.publication.world.buffer,
           destinationOffset: plan.world.ranges.map.offset,
           bytes: new Uint8Array(map.buffer)
         },
         {
-          destination: tx.publication.candidateWorld.buffer,
+          destination: tx.publication.world.buffer,
           destinationOffset: 64,
           bytes: new Uint8Array(16)
         },
@@ -314,9 +314,16 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
         }
       ]);
       command.clearBuffer(
-        tx.publication.candidateWorld.buffer,
+        tx.publication.world.buffer,
         plan.world.ranges.cacheState.offset,
         plan.world.ranges.cacheState.bytes
+      );
+      command.copyBufferToBuffer(
+        tx.publication.world.buffer,
+        0,
+        tx.publication.candidateNumeric.buffer,
+        0,
+        256
       );
       tx.markFieldComplete(2);
       command.finish();
@@ -326,7 +333,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
       const tx = begin(command);
       cache.encode(tx, { ...settings, frame: ++settings.frame });
       anchors.encodeSeeds(tx, { distance: 0.1, normalCosine: 0.9, tangentDistance: 1 });
-      const getWorld = read(tx.command, tx.publication.candidateWorld.buffer);
+      const getWorld = read(tx.command, tx.publication.world.buffer);
       const getAnchor = read(tx.command, tx.publication.anchors[0].buffer);
       tx.command.finish();
       await tx.completion;
@@ -380,14 +387,14 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
     for (let i = 0; i < plan.cells; i++) emptyMap[i * 2] = 0xffffffff;
     filteredHistory.command.uploadRegions([
       {
-        destination: filteredHistory.publication.candidateWorld.buffer,
+        destination: filteredHistory.publication.world.buffer,
         destinationOffset: plan.world.ranges.map.offset,
         bytes: new Uint8Array(emptyMap.buffer)
       }
     ]);
-    filteredHistory.command.clearBuffer(filteredHistory.publication.candidateWorld.buffer, 64, 16);
+    filteredHistory.command.clearBuffer(filteredHistory.publication.world.buffer, 64, 16);
     filteredHistory.command.clearBuffer(
-      filteredHistory.publication.candidateWorld.buffer,
+      filteredHistory.publication.world.buffer,
       plan.world.ranges.cacheState.offset,
       plan.world.ranges.cacheState.bytes
     );

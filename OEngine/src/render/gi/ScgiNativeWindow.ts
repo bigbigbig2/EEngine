@@ -27,7 +27,7 @@ export function encodeScgiNativeWindow(
   visibility: GPUTexture,
   entries: readonly GPUBindGroupEntry[],
   surfaceSettings: GPUBuffer,
-  gather?: GPUComputePipeline,
+  gather?: GPUComputePipeline
 ): readonly [number, number, number, number] {
   const { lighting, publication, command } = input;
   const { plan } = lighting;
@@ -51,7 +51,9 @@ export function encodeScgiNativeWindow(
   const noiseOffset = plan.remapped ? FINAL_PIXEL_SOLAR_BYTES : plan.filterNoiseOffset;
   const lookupOffset = plan.remapped ? align(noiseOffset + plan.filterNoiseBytes) : plan.lookupOffset;
   const descriptorOffset = plan.remapped ? align(lookupOffset + w * h * 8) : plan.descriptorOffset;
-  const fieldOffset = plan.remapped ? align(descriptorOffset + w * h * VSM_RECEIVER_DESCRIPTOR_REFERENCES * 20) : plan.giOffset;
+  const fieldOffset = plan.remapped
+    ? align(descriptorOffset + w * h * VSM_RECEIVER_DESCRIPTOR_REFERENCES * 20)
+    : plan.giOffset;
   const fieldBytes = fieldWidth * fieldHeight * 112;
   const residualOffset = fieldOffset + fieldBytes;
   const residualBytes = input.gather == null ? 0 : fieldWidth * fieldHeight * 32;
@@ -92,7 +94,7 @@ export function encodeScgiNativeWindow(
       "residual",
       "gather-confidence",
       "gather-source",
-      "appearance-world-only",
+      "appearance-world-only"
     ].indexOf(input.debug),
     0,
     Number(plan.remapped),
@@ -106,9 +108,9 @@ export function encodeScgiNativeWindow(
     requestOffset / 4,
     preparationOffset / 4,
     fieldWidth * fieldHeight,
-    Number(prepareSource),
+    Number(prepareSource)
   ]);
-  ranges[19] = Number(input.publication.activeWorld === null || input.lightingChanged === true);
+  ranges[19] = Number(input.publication.previousNumeric === null || input.lightingChanged === true);
   command.writeBuffer(lighting.ranges, 0, ranges.buffer, 0, ranges.byteLength);
   if (prepareSource && preparationBytes !== 0) {
     command.clearBuffer(lighting.nativeBuffer, preparationOffset, preparationBytes);
@@ -122,7 +124,7 @@ export function encodeScgiNativeWindow(
       plan.solarOffset,
       lighting.nativeBuffer,
       solarOffset,
-      plan.solarBytes,
+      plan.solarBytes
     );
     if (plan.filterNoiseBytes !== 0) {
       command.copyBufferToBuffer(
@@ -130,7 +132,7 @@ export function encodeScgiNativeWindow(
         plan.filterNoiseOffset,
         lighting.nativeBuffer,
         noiseOffset,
-        plan.filterNoiseBytes,
+        plan.filterNoiseBytes
       );
     }
     const values = new ArrayBuffer(256);
@@ -159,9 +161,9 @@ export function encodeScgiNativeWindow(
           { binding: 6, resource: { buffer: lighting.buffer } },
           { binding: 7, resource: { buffer: lighting.nativeBuffer } },
           { binding: 8, resource: bufferEntry(1) },
-          { binding: 9, resource: bufferEntry(8) },
-        ],
-      }),
+          { binding: 9, resource: bufferEntry(8) }
+        ]
+      })
     ];
     if (geometry.productHeap !== undefined) {
       groups.push(
@@ -169,9 +171,9 @@ export function encodeScgiNativeWindow(
           layout: gather.getBindGroupLayout(1),
           entries: [geometry.productHeap, ...geometry.productBanks!].map((buffer, binding) => ({
             binding,
-            resource: { buffer },
-          })),
-        }),
+            resource: { buffer }
+          }))
+        })
       );
     }
     const pass = beginNativeComputePass(command, 152, { label: "SCGI/complete local VSM window gather" });
@@ -187,14 +189,14 @@ export function encodeScgiNativeWindow(
       publication,
       (firstY + row) * halfWidth + firstX,
       fieldWidth,
-      fieldOffset + row * fieldWidth * 112,
+      fieldOffset + row * fieldWidth * 112
     )) {
       command.copyBufferToBuffer(
         copy.source,
         copy.sourceOffset,
         lighting.nativeBuffer,
         copy.destinationOffset,
-        copy.bytes,
+        copy.bytes
       );
     }
     if (input.gather != null) {
@@ -204,7 +206,7 @@ export function encodeScgiNativeWindow(
           (input.gather.owner.plan.work.requests + ((firstY + row) * halfWidth + firstX) * 2) * 4,
           lighting.nativeBuffer,
           requestOffset + row * fieldWidth * 8,
-          fieldWidth * 8,
+          fieldWidth * 8
         );
       }
       let index = (firstY + row) * halfWidth + firstX;
@@ -220,7 +222,7 @@ export function encodeScgiNativeWindow(
             (index - segmentFirst) * 32,
             lighting.nativeBuffer,
             destination,
-            copied * 32,
+            copied * 32
           );
           index += copied;
           destination += copied * 32;

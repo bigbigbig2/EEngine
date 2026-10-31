@@ -31,7 +31,7 @@ verifies:
 
 ## 1. 决策与边界
 
-2026-10-31，用户接受重新设计和大胆重构，要求先生成设计与执行两份文档，步骤按实际工作量划分。本设计与[执行计划](../next-execution/eengine-scgi-reconstruction-execution-2026-10.md)是本轮SCGI唯一详细依据；本次只落文档，不启动生产编码。实施状态、验证和失败只记执行文档。
+2026-10-31，用户接受重新设计和大胆重构，要求先生成设计与执行两份文档，步骤按实际工作量划分。本设计与[执行计划](../next-execution/eengine-scgi-reconstruction-execution-2026-10.md)是本轮SCGI唯一详细依据；初次交付仅文档；随后用户已授权分阶段实施并提交。实施状态、验证和失败只记执行文档。
 
 源码基线 `fae4e16b21309ba70e4e6dc7ca65e63d349efb24`，叠加本聊天示例/UI和诊断工作树。依据是[源码对照与GPU诊断](../reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md)，不是旧文档的“已完整移植”措辞。原SCGI设计/执行转历史，保留原失败与通过范围；未完成的SCGI-10不追认为完成，其仍相关的质量、容量、生命周期责任由本计划接续。
 
@@ -137,7 +137,7 @@ cell仍是一个空间照度代表，不是primitive永久锁，不引入无限b
 - 请求采用workgroup prefix＋每组一次有限reservation，或唯一cyclic索引写；完整容量证明、overflow显式，不保逐laneCAS循环。
 - claim通过上次touched IDs或本次winner域有序复位，首帧/rebase可全初始化；不每帧clear整个C。不能跨abort破坏仍被GPU使用的scratch事实。
 - 单份空间topology/meta在同queue中有序原位维护；真实dispatch依赖保证写后可读，旧frame的consumer按queue先完成使用。
-- A0/A2/stats/版本保必要previous/candidate角色，candidate完整写live域，未更新/失败值只carry合法数值；inactive完整invalid资格。删除整map/owner/空容量world bank复制。
+- A0是唯一真实previous-frame数值consumer，保存独立双角色的64B/slot快照（generation/transport/count/valid与48B A0）；A2/stats是同queue先读后写的当前状态，不为无consumer制造第二份。快照header与全部slot完整写，inactive明确invalid；未更新/失败保合法数值，不复制整map/owner/world bank。
 
 rank1 demand恢复同提交消费：estimator输出的bounce请求在其全部query结束后，独立有序阶段去重并只为未占用cell分配/续命，不替换本帧已选中或仍在被读的rank0代表；新slot数值保持invalid，下一帧才获得真实估计。随后filter看到完整current拓扑并拒绝尚无数值的rank1。删除默认跨帧bounce请求bank及额外传播等待，保有限overflow/下一帧再发现语义。post-estimator分配不得复用仍被本帧数值writer引用的slot，free/版本完整性需GPU验证。
 
@@ -211,7 +211,7 @@ seed/debug/Gather/FrameProgram/Native全部route及capacity/reset同时消费新
 | 区域 | REMOVE / ADD及最坏情况 |
 |---|---|
 | cache | 删整world bank copy、defrag/move/搬迁修补、全C claim clear和重复scan；ADD稳定map/meta、touched IDs、有限分组prefix/必要slot scan。静态少变收益最大，全dirty仍完整维护 |
-| numeric | 保A0/A2/stats必要双角色；未更新/失败carry限数值域，all-active完整写；不能宣传没有history带宽 |
+| numeric | 保真实previous A0双角色；A2/stats同queue原位，未更新/失败保合法数值；snapshot完整写，不能宣传没有history带宽 |
 | screen | 目标192H对352H，另计snapshot/目录寿命；删冗余顺序写读和全速随机payload/copy命令；未减少H |
 | sampling | QRNG/旋转ADD少量ALU；U/N/pool/taps变化独立列。ray上界`pool+U(hemi+connect)+U*hemi*directionals`，alpha/node另计 |
 | Gather | 上界NpD不变，仅删无效工作；协作project ADD shared scratch/barriers，删lane串行D归约；source/history/visibility仍完整计费 |
@@ -236,4 +236,4 @@ Unity Compute对照须固定revision/profile/设备/输入并列MaterialPool/opa
 
 仅修CAS/jitter不能闭合身份、代表、数值与重建；全照搬Unity受UCL/多writer/UAV时序/wave/opaque能力限制；立即换SDF/probe/ReSTIR没有当前整链更优证据；造全局cache/history框架或把宽记录挪位置不删除实际成本。这些均不作为本轮主线。
 
-文档完成后停在R4实施之前。四单元完成后停止，不自动跨local shadows、SSSR、动画或最终全Renderer优化。质量/能力或来源算法发生额外变化先修订设计/执行，不在实现后改名解释。
+文档初次交付停在R4前；后续按用户已授权的阶段范围实施。四单元完成后停止，不自动跨local shadows、SSSR、动画或最终全Renderer优化。质量/能力或来源算法发生额外变化先修订设计/执行，不在实现后改名解释。

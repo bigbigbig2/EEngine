@@ -1,5 +1,5 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-﻿import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ScgiAllocationPlan } from "./ScgiCapacity.js";
 import { scgiInteger } from "./ScgiCapacity.js";
 import type { ScgiFrameTransaction } from "./ScgiRuntime.js";
@@ -29,7 +29,16 @@ export interface ScgiFilterSettings {
   readonly revisionDecay: number;
 }
 
-const ENTRIES = ["qualify", "integrate", "spatial", "post", "publish", "lookup", "touch"] as const;
+const ENTRIES = [
+  "qualify",
+  "integrate",
+  "spatial",
+  "post",
+  "publish",
+  "lookup",
+  "touch",
+  "export_numeric"
+] as const;
 
 /** Borrowed bank/scratch/anchor/field ownership; no persistent GPU allocations,
  * no submit and no readback. The real raw producer must precede this owner.
@@ -48,7 +57,7 @@ export class ScgiFilter {
 
   static async create(device: GPUDevice, plan: ScgiAllocationPlan): Promise<ScgiFilter> {
     if (
-      device.limits.maxStorageBuffersPerShaderStage < 5 ||
+      device.limits.maxStorageBuffersPerShaderStage < 6 ||
       device.limits.maxUniformBuffersPerShaderStage < 1 ||
       device.limits.maxUniformBufferBindingSize < 96 ||
       device.limits.maxComputeInvocationsPerWorkgroup < 64 ||
@@ -66,7 +75,8 @@ export class ScgiFilter {
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
       ]
     });
     const module = device.createShaderModule({
@@ -95,9 +105,10 @@ export class ScgiFilter {
       borrowedControlBytes: 64 + p.patches * 4,
       borrowedValidityBytes: p.patches * 4,
       a1Bytes: p.patches * 48,
-      persistentA0A2BytesPerBank: p.patches * 96,
+      persistentA0A2Bytes: p.patches * 96,
+      previousA0RoleBytes: this.plan.numeric.bytes * 2,
       fieldHistoryBytes: this.plan.screenHistoryBytes,
-      baseDispatches: 6,
+      baseDispatches: 7,
       lookupDispatches: this.plan.screen.length,
       access:
         "A0/stats sequential, A1 and field bounded map gathers, A2 sequential; no output-resolution allocation"
@@ -112,7 +123,8 @@ export class ScgiFilter {
       maximumMapProbes:
         (this.plan.profile.patches * (settings.spatial ? settings.spatialTaps * 2 + 1 : 0) +
           this.plan.halfPixels * (2 * settings.lookupTaps + 3)) *
-        this.plan.profile.cascades * 27,
+        this.plan.profile.cascades *
+        27,
       // Up to three grid-plane candidates and nine orientation bins. Normal,
       // plane, generation and instance tests still qualify every accepted tap.
       maximumAddressCandidatesPerCascade: 27
@@ -178,7 +190,7 @@ export class ScgiFilter {
       aborted: () => {},
       failed: () => {}
     });
-    const world = publication.candidateWorld.buffer;
+    const world = publication.world.buffer;
     const scratch = publication.privateScratch.buffer;
     const range = this.plan.scratch.ranges.filterControl!;
     command.clearBuffer(scratch, range.offset, range.bytes);
@@ -214,9 +226,9 @@ export class ScgiFilter {
         ],
         8
       );
-      u[19] = Number(publication.activeWorld !== null);
+      u[19] = Number(publication.previousNumeric !== null);
       u[20] = settings.geometryEpoch;
-      // An owner recreated against retained world banks must reset A2 even if
+      // An owner recreated against retained current numeric state must reset A2 even if
       // its local serial happens to equal the old owner's serial.
       u[21] = Number(changed);
       u[22] = segment * this.plan.pixelsPerSegment;
@@ -232,7 +244,8 @@ export class ScgiFilter {
           { binding: 2, resource: { buffer: uniform, size: 96 } },
           { binding: 3, resource: { buffer: scratch, offset: range.offset, size: range.bytes } },
           { binding: 4, resource: { buffer: anchor.buffer } },
-          { binding: 5, resource: { buffer: field.buffer } }
+          { binding: 5, resource: { buffer: field.buffer } },
+          { binding: 6, resource: { buffer: publication.candidateNumeric.buffer } }
         ]
       });
       const pass = beginNativeComputePass(command, 146, { label: `SCGI/filter/${entry}` });
@@ -250,6 +263,7 @@ export class ScgiFilter {
       dispatch("lookup", segment, publication.anchors[segment]!.plan.ranges.anchors!.count);
     }
     dispatch("touch", 0, this.plan.profile.patches);
+    dispatch("export_numeric", 0, Math.max(64, this.plan.profile.patches));
     publication.filteredComplete = true;
     // Scale is carried by each GPU field's flags and header58; CPU metadata
     // stays1 and must never be used in place of scgi_field_scale.

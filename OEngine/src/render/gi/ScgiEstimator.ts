@@ -178,14 +178,11 @@ export class ScgiEstimator {
       this.layout = device.createBindGroupLayout({
         label: "SCGI/estimator actual owners",
         entries: [
-          ...Array.from(
-            { length: 10 },
-            (_, binding): GPUBindGroupLayoutEntry => ({
-              binding,
-              visibility: GPUShaderStage.COMPUTE,
-              buffer: { type: [0, 1, 3, 4].includes(binding) ? "storage" : "read-only-storage" }
-            })
-          ),
+          ...Array.from({ length: 10 }, (_, binding): GPUBindGroupLayoutEntry => ({
+            binding,
+            visibility: GPUShaderStage.COMPUTE,
+            buffer: { type: [0, 1, 3, 4].includes(binding) ? "storage" : "read-only-storage" }
+          })),
           { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
           { binding: 11, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
           { binding: 12, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
@@ -477,7 +474,7 @@ export class ScgiEstimator {
         this.profile.hemisphereSamples,
         this.profile.connectionSamples,
         Number(this.input.multiBounce),
-        Number(publication.activeWorld !== null),
+        Number(publication.previousNumeric !== null),
         this.pointPages,
         this.spotPages,
         Number(this.input.powerSampling),
@@ -505,9 +502,9 @@ export class ScgiEstimator {
       u[26] = this.directionalSlots;
       const settings = command.allocateTransientBufferAndLoad(data);
       const buffers = [
-        publication.candidateWorld.buffer,
+        publication.world.buffer,
         publication.privateScratch.buffer,
-        publication.activeWorld?.buffer ?? this.defaults,
+        publication.previousNumeric?.buffer ?? this.defaults,
         this.buffer,
         this.batch,
         this.hits,

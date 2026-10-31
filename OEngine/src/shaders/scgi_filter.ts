@@ -1,4 +1,5 @@
-﻿import { SCGI_ABI_WGSL, SCGI_IRRADIANCE_WGSL } from "../render/gi/ScgiAbi.js";
+import { SCGI_SPATIAL_WGSL } from "../render/gi/ScgiSpatial.js";
+import { SCGI_ABI_WGSL, SCGI_IRRADIANCE_WGSL } from "../render/gi/ScgiAbi.js";
 import type { ScgiAllocationPlan } from "../render/gi/ScgiCapacity.js";
 
 /** Independent local filtering implementation. Unity UCL sources are behavioral
@@ -8,6 +9,7 @@ export function scgiFilterWgsl(plan: ScgiAllocationPlan): string {
   const w = (name: string) => plan.world.ranges[name]!.offset / 4;
   const s = (name: string) => plan.scratch.ranges[name]!.offset / 4;
   return /* wgsl */ `
+${SCGI_SPATIAL_WGSL}
 ${SCGI_ABI_WGSL}
 ${SCGI_IRRADIANCE_WGSL}
 struct Settings {
@@ -42,6 +44,7 @@ struct Settings {
 @group(0) @binding(3) var<storage, read_write> control: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read> anchors: array<ScgiAnchor>;
 @group(0) @binding(5) var<storage, read_write> field: array<ScgiHalfField>;
+@group(0) @binding(6) var<storage, read_write> numeric: array<u32>;
 const K: u32 = ${plan.profile.patches}u;
 const PATCH: u32 = ${w("patches")}u;
 const CACHE: u32 = ${w("cacheState")}u;
@@ -132,19 +135,10 @@ fn stencil(tap: u32, count: u32) -> vec2f {
   let angle = f32(tap)*2.399963229728653;
   return vec2f(cos(angle), sin(angle))*radius;
 }
-fn bin_coordinate(normal: vec3f) -> vec2f {
-  let n = normal/(abs(normal.x)+abs(normal.y)+abs(normal.z));
-  var uv = n.xy;
-  if (n.z<0.0) {
-    uv = (vec2f(1.0)-abs(uv.yx))*select(vec2f(-1.0), vec2f(1.0), uv >= vec2f(0.0));
-  }
-  return clamp((uv*0.5+0.5)*4.0, vec2f(0.0), vec2f(3.99999));
-}
 fn related(at: u32, other: u32) -> bool {
-  // Spatial taps can cross triangle/material boundaries of a continuous
-  // instance, but never silently borrow a parallel surface from another one.
-  for (var i = 0u; i<8u; i++) {
-    if (world[at+8u+i] != world[other+8u+i]) {
+  // Cross primitive/meshlet, not lineage, material or deformation dependencies.
+  for (var i = 0u; i<12u; i++) {
+    if (scgi_support_identity_lane(i) && world[at+8u+i] != world[other+8u+i]) {
       return false;
     }
   }
@@ -154,14 +148,14 @@ fn compatible(at: u32, p: vec3f, n: vec3f, distance: f32) -> bool {
   let delta = vec(at)-p;
   let normal = vec(at+4u);
   let plane = max(wf(at+7u), distance*settings.plane_scale);
-  // A chord on a smooth curved surface lies in the mean tangent plane.
-  // Testing each endpoint plane independently punches holes on curved meshes.
-  return dot(n, normal) >= settings.normal_cosine && abs(dot(delta, (n+normal)*0.5)) <= plane && length(delta) <= distance;
+  // Both endpoint planes must support this chord; a mean plane alone can
+  // cancel the error and incorrectly join distinct thin surfaces.
+  return dot(n, normal) >= settings.normal_cosine && abs(dot(delta, n)) <= plane && abs(dot(delta, normal)) <= plane && length(delta) <= distance;
 }
 fn find_from(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0: bool, first: u32, anchor_index: u32) -> u32 {
   for (var c = first; c<${plan.profile.cascades}u; c++) {
     let scale = wf(27u+c*4u);
-    if (!(scale>0.0)) {
+    if (!(scale>0.0) || !scgi_inside_cascade(position, vec(8u), scale, ${plan.profile.resolution}u)) {
       continue;
     }
     let origin = bitcast<vec3i>(vec3u(world[40u+c*4u], world[41u+c*4u], world[42u+c*4u]));
@@ -184,7 +178,7 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0
       }
       let r = ${plan.profile.resolution};
       let xyz = ((vec3i(coord)%vec3i(r))+vec3i(r))%vec3i(r);
-      let primary_bin = vec2i(bin_coordinate(normal));
+      let primary_bin = vec2i(scgi_bin_coordinate(normal));
       // A curved receiver may have no patch in its exact orientation bin.
       // Search adjacent bins, accepting only the actual normal/plane tests.
       for (var orientation_tap = 0u; orientation_tap < 9u; orientation_tap++) {
@@ -214,8 +208,8 @@ fn find_from(position: vec3f, guide: vec3f, normal: vec3f, reference: u32, rank0
         }
         if (anchor_index != 0xffffffffu) {
           var matching = true;
-          for (var i = 0u; i < 8u; i++) {
-            matching = matching && world[at+8u+i] == anchors[anchor_index].identity[i];
+          for (var i = 0u; i < 12u; i++) {
+            matching = matching && (!scgi_support_identity_lane(i) || world[at+8u+i] == anchors[anchor_index].identity[i]);
           }
           if (!matching) {
             continue;
@@ -534,8 +528,8 @@ fn coarse_weight(position: vec3f, slot: u32) -> f32 {
       continue;
     }
     var matching = true;
-    for (var i = 0u; i < 8u; i++) {
-      matching = matching && world[PATCH+slot*76u+8u+i] == anchor.identity[i];
+    for (var i = 0u; i < 12u; i++) {
+      matching = matching && (!scgi_support_identity_lane(i) || world[PATCH+slot*76u+8u+i] == anchor.identity[i]);
     }
     if (!matching) {
       continue;
@@ -597,6 +591,32 @@ fn touch(@builtin(global_invocation_id) id: vec3u) {
   let frame = atomicLoad(&control[16u+id.x]);
   if (frame != 0u) {
     world[PATCH+id.x*76u+28u] = frame;
+  }
+}
+@compute @workgroup_size(64)
+fn export_numeric(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x < 64u) {
+    numeric[id.x] = world[id.x];
+  }
+  if (id.x >= K) {
+    return;
+  }
+  let source = PATCH + id.x * 76u;
+  let destination = ${plan.numeric.ranges.irradiance!.offset / 4}u + id.x * 16u;
+  // Full slot domain is written, including invalid/recycled slots. Only A0 has
+  // a previous-frame consumer; A2/statistics remain ordered in-place state.
+  for (var lane = 0u; lane < 16u; lane++) {
+    numeric[destination + lane] = 0u;
+  }
+  if (!live(id.x)) {
+    return;
+  }
+  numeric[destination] = world[source + 23u];
+  numeric[destination + 1u] = world[source + 31u];
+  numeric[destination + 2u] = world[source + 24u];
+  numeric[destination + 3u] = u32(valid(source) && current(source) && world[15u] == 0u);
+  for (var lane = 0u; lane < 12u; lane++) {
+    numeric[destination + 4u + lane] = world[source + 40u + lane];
   }
 }
 `;

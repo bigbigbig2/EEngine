@@ -93,3 +93,80 @@ struct Settings {
   }
 }
 `;
+
+/** Exact representative validation against the current immutable scene and
+ * material publication. A stored source slot is only an acceleration index;
+ * full lineage is checked before it can certify a live representative. */
+export function scgiRepresentativeValidationWgsl(
+  patches: number,
+  patchBase: number,
+  stateBase: number
+): string {
+  return /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+@group(0) @binding(0) var<storage, read> source: array<OEngineInstanceRecord>;
+@group(0) @binding(1) var<storage, read> lineage: array<vec4u>;
+@group(0) @binding(2) var<storage, read> native: array<u32>;
+@group(0) @binding(3) var<storage, read_write> world: array<u32>;
+@group(0) @binding(4) var<storage, read> old_facts: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= ${patches}u) {
+    return;
+  }
+  let at = ${patchBase}u + id.x * 76u;
+  let state = ${stateBase}u + id.x * 4u;
+  if (world[state + 3u] == 0u) {
+    return;
+  }
+  let slot = world[at + 27u];
+  var valid = slot < arrayLength(&source) && slot < arrayLength(&lineage);
+  if (valid) {
+    let item = source[slot];
+    let exact = lineage[slot];
+    valid = (item.flags & 1u) != 0u;
+    for (var lane = 0u; lane < 4u; lane++) {
+      valid = valid && world[at + 8u + lane] == exact[lane];
+    }
+    let product = oengine_instance_virtual_geometry(item);
+    valid = valid && world[at + 12u] == select(0u, item.product_table_slot, product) &&
+    world[at + 13u] == select(0u, oengine_instance_geometry_generation(item), product) &&
+    world[at + 15u] == oengine_instance_geometry_generation(item) &&
+    world[at + 17u] == item.material_handle && world[at + 19u] == item.dynamic_revision;
+    if (!product) {
+      valid = valid && world[at + 14u] == item.geometry_record_index;
+    }
+    let old = slot * 32u;
+    // Replaced/grown invalidation storage cannot certify an old transform.
+    // Rediscovery is bounded and safer than retaining geometry without facts.
+    valid = valid && old + 31u < arrayLength(&old_facts) && old_facts[old] != 0u &&
+      old_facts[old + 1u] == item.geometry_record_index;
+    if (old_facts[old] != 0u) {
+      let a = bitcast<vec4u>(item.current_affine_0);
+      let b = bitcast<vec4u>(item.current_affine_1);
+      let c = bitcast<vec4u>(item.current_affine_2);
+      for (var lane = 0u; lane < 4u; lane++) {
+        valid = valid && a[lane] == old_facts[old + 20u + lane] &&
+        b[lane] == old_facts[old + 24u + lane] && c[lane] == old_facts[old + 28u + lane];
+      }
+    }
+    if (item.material_handle >= native[1u]) {
+      valid = false;
+    }
+    else {
+      valid = valid && world[at + 18u] == native[native[0u] + item.material_handle * 8u + 5u];
+    }
+  }
+  if (!valid) {
+    // Cache maintain removes the mapping and liveness before claims run.
+    // Do not let a stale owner pass spatial lookup and extend its lifetime.
+    world[state + 1u] = 1u;
+    world[at + 24u] = 0u;
+    world[at + 35u] = 0u;
+    world[at + 39u] = 0u;
+    world[at + 69u] = 0u;
+    world[at + 31u] = 0xffffffffu;
+  }
+}
+`;
+}

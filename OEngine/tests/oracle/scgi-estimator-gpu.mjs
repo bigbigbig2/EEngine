@@ -43,7 +43,6 @@ const cacheSettings = {
   voxelSize: 1,
   bounceEnabled: true,
   evictionAge: 1000,
-  moveBudget: 0,
   normalCosine: 0.9,
   planeDistanceScale: 0.1,
   updateAge: 1,
@@ -173,7 +172,15 @@ export async function runScgiEstimatorGpuOracle(device) {
     query.encode(build);
     build.finish();
     await build.gpuDone;
-    const profile = { ...scgiProfile, width: 1, height: 1, updates: 1, patches: 4, requests: 2 };
+    const profile = {
+      ...scgiProfile,
+      width: 1,
+      height: 1,
+      resolution: 8,
+      updates: 1,
+      patches: 4,
+      requests: 2
+    };
     const plan = await runtime.configure(
       { enabled: true, hasGeometry: true, hasLitMaterials: true },
       profile
@@ -230,7 +237,7 @@ export async function runScgiEstimatorGpuOracle(device) {
         normal: patchNormal,
         source: 0,
         identity: new Uint32Array(12).fill(1),
-        cellRankPixelStatus: [0, 0, 0, 0],
+        cellRankPixelStatus: [0, 0, 0, 1],
         identityTail: [0, 0, 0, 0]
       });
       command.uploadRegions([
@@ -255,6 +262,7 @@ export async function runScgiEstimatorGpuOracle(device) {
         pass.end();
       }
       owner.encode(tx);
+      cacheOwner.encodeBounce(tx);
       if (filtered) {
         filter.encode(tx, {
           frame: frame + 1,
@@ -286,8 +294,17 @@ export async function runScgiEstimatorGpuOracle(device) {
         command.gpu_encoder.resolveQuerySet(querySet, 0, 2, timestampBuffer, 0);
       }
       after?.(tx);
+      if (!filtered && tx.publication.previousNumeric !== null) {
+        command.copyBufferToBuffer(
+          tx.publication.previousNumeric.buffer,
+          0,
+          tx.publication.candidateNumeric.buffer,
+          0,
+          plan.numeric.bytes
+        );
+      }
       const read = device.createBuffer({
-        size: 64 + plan.world.bytes + owner.buffer.size + 16,
+        size: 64 + plan.world.bytes + owner.buffer.size + 16 + plan.scratch.ranges.bounceRequests.bytes,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
       });
       try {
@@ -298,8 +315,15 @@ export async function runScgiEstimatorGpuOracle(device) {
           0,
           64
         );
-        command.copyBufferToBuffer(tx.publication.candidateWorld.buffer, 0, read, 64, plan.world.bytes);
+        command.copyBufferToBuffer(tx.publication.world.buffer, 0, read, 64, plan.world.bytes);
         command.copyBufferToBuffer(owner.buffer, 0, read, 64 + plan.world.bytes, owner.buffer.size);
+        command.copyBufferToBuffer(
+          tx.publication.privateScratch.buffer,
+          plan.scratch.ranges.bounceRequests.offset,
+          read,
+          64 + plan.world.bytes + owner.buffer.size + 16,
+          plan.scratch.ranges.bounceRequests.bytes
+        );
         if (timestampBuffer)
           command.copyBufferToBuffer(timestampBuffer, 0, read, 64 + plan.world.bytes + owner.buffer.size, 16);
         if (abort) {
@@ -357,7 +381,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     const resetSerial = (tx) =>
       tx.command.uploadRegions([
         {
-          destination: tx.publication.candidateWorld.buffer,
+          destination: tx.publication.world.buffer,
           destinationOffset: plan.world.ranges.patches.offset + 25 * 4,
           bytes: new Uint8Array(new Uint32Array([0, 0]).buffer)
         }
@@ -410,7 +434,7 @@ export async function runScgiEstimatorGpuOracle(device) {
               normal: [0, 0, 1],
               source: 0,
               identity: new Uint32Array(12).fill(1),
-              cellRankPixelStatus: [0, 0, 0, 0],
+              cellRankPixelStatus: [0, 0, 0, 1],
               identityTail: [0, 0, 0, 0]
             })
           );
@@ -896,33 +920,42 @@ export async function runScgiEstimatorGpuOracle(device) {
       );
       shadowWindows.push({ batchRays, rays: result.estimate[4] });
     }
-      const secondDirectional = new DirectionalLight();
-      secondDirectional.forward = [0, 0, 1];
-      secondDirectional.intensity = 1;
-      lights.source.add(secondDirectional);
-      update = scgiCommand(graphics);
-      lights.update(update);
-      update.finish();
-      await update.gpuDone;
-      let multiLightReference;
-      for (const batchRays of [7, 1024]) {
-        const alternate = await createEstimator({}, {
-          hemisphereSamples: 256, connectionSamples: 1, lightSamples: 1, batchRays
-        });
-        retained.push(alternate);
-        const result = await run(alternate, { before: resetSerial });
-        assert.equal(result.u[2], 1);
-        multiLightReference ??= result;
-        for (let i = 0; i < 12; i++) assert.equal(result.f[i], multiLightReference.f[i], `two-light shadow window term ${i}`);
-        assert.equal(result.estimate[4], directionalLit.estimate[4] * 2);
-        assert.ok(Math.abs(evaluate(result.f)[0] - evaluate(directionalLit.f)[0] * 1.5) < 1e-5,
-          "two light contributions retain full energy across shadow windows");
-      }
-      lights.source.remove(secondDirectional);
-      update = scgiCommand(graphics);
-      lights.update(update);
-      update.finish();
-      await update.gpuDone;
+    const secondDirectional = new DirectionalLight();
+    secondDirectional.forward = [0, 0, 1];
+    secondDirectional.intensity = 1;
+    lights.source.add(secondDirectional);
+    update = scgiCommand(graphics);
+    lights.update(update);
+    update.finish();
+    await update.gpuDone;
+    let multiLightReference;
+    for (const batchRays of [7, 1024]) {
+      const alternate = await createEstimator(
+        {},
+        {
+          hemisphereSamples: 256,
+          connectionSamples: 1,
+          lightSamples: 1,
+          batchRays
+        }
+      );
+      retained.push(alternate);
+      const result = await run(alternate, { before: resetSerial });
+      assert.equal(result.u[2], 1);
+      multiLightReference ??= result;
+      for (let i = 0; i < 12; i++)
+        assert.equal(result.f[i], multiLightReference.f[i], `two-light shadow window term ${i}`);
+      assert.equal(result.estimate[4], directionalLit.estimate[4] * 2);
+      assert.ok(
+        Math.abs(evaluate(result.f)[0] - evaluate(directionalLit.f)[0] * 1.5) < 1e-5,
+        "two light contributions retain full energy across shadow windows"
+      );
+    }
+    lights.source.remove(secondDirectional);
+    update = scgiCommand(graphics);
+    lights.update(update);
+    update.finish();
+    await update.gpuDone;
     retained.push(estimator);
     estimator = null;
     await replaceScene([1, 1, 1], [0, 0, 0], { blocker: true });
@@ -997,18 +1030,54 @@ export async function runScgiEstimatorGpuOracle(device) {
     );
     const born = await run(estimator);
     assert.ok(born.world[20] > 0, "rank0 missing cache emits bounded rank1 demand");
-    const bounceOffset = plan.world.ranges.bounceRequests.offset / 4;
+    const bounceOffset = (64 + plan.world.bytes + estimator.buffer.size + 16) / 4;
+    async function exportBoundary(tx) {
+      const pipeline = await device.createComputePipelineAsync({
+        layout: "auto",
+        compute: {
+          entryPoint: "main",
+          module: device.createShaderModule({
+            code: `
+@group(0) @binding(0) var<storage,read> world:array<u32>;
+@group(0) @binding(1) var<storage,read_write> numeric:array<u32>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
+  if(id.x<64u){numeric[id.x]=world[id.x];}
+  if(id.x>=${profile.patches}u){return;}
+  let at=${patchBase}u+id.x*76u;
+  let n=${plan.numeric.ranges.irradiance.offset / 4}u+id.x*16u;
+  numeric[n]=world[at+23u]; numeric[n+1u]=world[at+31u]; numeric[n+2u]=world[at+24u];
+  numeric[n+3u]=u32(world[at+24u]>0u);
+  for(var i=0u;i<12u;i++){numeric[n+4u+i]=world[at+40u+i];}
+}`
+          })
+        }
+      });
+      const pass = tx.command.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: tx.publication.world.buffer } },
+            { binding: 1, resource: { buffer: tx.publication.candidateNumeric.buffer } }
+          ]
+        })
+      );
+      pass.dispatchWorkgroups(Math.ceil(Math.max(64, profile.patches) / 64));
+      pass.end();
+    }
     const seedCommand = scgiCommand(graphics);
     pending = seedCommand;
     const seedTx = runtime.prepare(seedCommand, { scene: sceneEpoch, view: 1 });
     runtime.encode(seedTx);
-    const sourcePoint = [...new Float32Array(born.bytes, 64 + plan.world.ranges.bounceRequests.offset, 3)];
+    const sourcePoint = [...new Float32Array(born.bytes, bounceOffset * 4, 3)];
     const req = packScgiRecord("request", {
       positionRadius: [0, 0, 0, 0],
       normal: [0, 0, 1],
       source: 0,
       identity: new Uint32Array(12).fill(1),
-      cellRankPixelStatus: [0, 0, 0, 0],
+      cellRankPixelStatus: [0, 0, 0, 1],
       identityTail: [0, 0, 0, 0]
     });
     seedCommand.uploadRegions([
@@ -1051,11 +1120,12 @@ export async function runScgiEstimatorGpuOracle(device) {
       0,
       device.createBindGroup({
         layout: seedPipeline.getBindGroupLayout(0),
-        entries: [{ binding: 0, resource: { buffer: seedTx.publication.candidateWorld.buffer } }]
+        entries: [{ binding: 0, resource: { buffer: seedTx.publication.world.buffer } }]
       })
     );
     seedPass.dispatchWorkgroups(1);
     seedPass.end();
+    await exportBoundary(seedTx);
     seedCommand.finish();
     await seedCommand.gpuDone;
     frame++;
@@ -1070,7 +1140,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     }
     assert.ok(
       bounced,
-      "multi-bounce scheduled rank0 must read previous committed A0 within update fairness cycle"
+      "multi-bounce scheduled rank0 must read previous committed A0 within update fairness cycle "
     );
     assert.equal(bounced.u[2], 1);
     assert.ok(bounced.estimate[17] > 0, "multi-bounce actually reads previous committed A0");
@@ -1087,7 +1157,7 @@ export async function runScgiEstimatorGpuOracle(device) {
       for (let slot = 0; slot < profile.patches; slot++) {
         tx.command.uploadRegions([
           {
-            destination: tx.publication.candidateWorld.buffer,
+            destination: tx.publication.world.buffer,
             destinationOffset: plan.world.ranges.patches.offset + slot * 304 + 160,
             bytes: new Uint8Array(new Float32Array(12).fill(1e20).buffer)
           }
@@ -1105,7 +1175,7 @@ export async function runScgiEstimatorGpuOracle(device) {
           for (let slot = 0; slot < profile.patches; slot++)
             tx.command.uploadRegions([
               {
-                destination: tx.publication.candidateWorld.buffer,
+                destination: tx.publication.world.buffer,
                 destinationOffset: plan.world.ranges.patches.offset + slot * 304 + 160,
                 bytes: new Uint8Array(
                   saved.slice(patchBase + slot * 76 + 40, patchBase + slot * 76 + 52).buffer
@@ -1183,11 +1253,12 @@ export async function runScgiEstimatorGpuOracle(device) {
         0,
         device.createBindGroup({
           layout: kernel.getBindGroupLayout(0),
-          entries: [{ binding: 0, resource: { buffer: tx.publication.candidateWorld.buffer } }]
+          entries: [{ binding: 0, resource: { buffer: tx.publication.world.buffer } }]
         })
       );
       pass.dispatchWorkgroups(1);
       pass.end();
+      await exportBoundary(tx);
       command.finish();
       await command.gpuDone;
       pending = null;

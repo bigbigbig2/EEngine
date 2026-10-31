@@ -11,7 +11,7 @@ export const scgiProfile = {
   requests: 16,
   bounceRequests: 4,
   updates: 4,
-  rayBatch: 8,
+  rayBatch: 8
 };
 
 /** Real command context and real pooled staging with diagnostics absent.
@@ -19,8 +19,9 @@ export const scgiProfile = {
 export function scgiGraphics(device) {
   return {
     device,
+    diagnosticExperiment: {},
     buffer_allocator_main: new GPUBufferAllocator(device),
-    buffer_allocator_staging: new GPUStagingBufferAllocator(device),
+    buffer_allocator_staging: new GPUStagingBufferAllocator(device)
   };
 }
 
@@ -30,7 +31,7 @@ export function scgiCommand(graphics) {
 
 export function scgiWriteKnown(transaction, value) {
   const { command, publication } = transaction;
-  const world = publication.candidateWorld;
+  const world = publication.world;
   const regions = [
     {
       destination: world.buffer,
@@ -53,8 +54,8 @@ export function scgiWriteKnown(transaction, value) {
       bytes: new Uint8Array(new Uint32Array([value + 3, value + 4, value + 5, value + 6]).buffer)
     },
     {
-      destination: world.buffer,
-      destinationOffset: world.plan.ranges.bounceRequests.offset,
+      destination: publication.privateScratch.buffer,
+      destinationOffset: publication.privateScratch.plan.ranges.bounceRequests.offset,
       bytes: new Uint8Array(new Uint32Array([value + 7]).buffer)
     },
     {

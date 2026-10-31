@@ -1,32 +1,52 @@
+import { SCGI_ABI } from "./ScgiAbi.js";
+
 /** Cache-private scratch. Counts are profile capacities, never output pixels.
  * Every scan has a portable hierarchical implementation without inter-group
  * polling. Parent sums are a separate dispatch's input. */
 export const SCGI_CACHE_WORKGROUP_SIZE = 128;
 export const SCGI_CACHE_DIRTY_CAPACITY = 32;
-// source/destination/old-generation/seed-source + 304B patch + 48B A1 + 16B cache state.
-export const SCGI_CACHE_MOVE_STRIDE = 384;
+/** Word offsets in the GPU cacheControl product; optional diagnostics may
+ * inspect this buffer after completion without driving production work. */
+export const SCGI_CACHE_COUNTER = Object.freeze({
+  receiverDomain: 0,
+  currentDemand: 1,
+  live: 2,
+  free: 3,
+  winners: 4,
+  capacityOverflow: 5,
+  conflict: 6,
+  deferredReceivers: 7,
+  fault: 9,
+  unsupported: 10,
+  allocated: 11,
+  selected: 28,
+  refreshed: 29,
+  replaced: 30,
+  rank1Touch: 31,
+  rank1Allocated: 32,
+  oldestUpdateAge: 33,
+  touchedClearCells: 34
+});
 
 export function scgiCacheScratchParts(
-  cells: number,
   patches: number,
   requests: number,
-  bounceRequests: number,
+  bounceRequests: number
 ): readonly (readonly [string, number, number])[] {
   const parts: [string, number, number][] = [
     ["cacheSettings", 64, 4],
-    ["cacheClaims", cells, 4],
     ["cacheRequestCells", requests + bounceRequests, 4],
     ["cacheActive", patches, 4],
     ["cachePriorityLists", patches * 4, 4],
-    ["cacheMoves", patches, SCGI_CACHE_MOVE_STRIDE],
+    ["bounceRequests", bounceRequests, SCGI_ABI.request.stride],
     ["cacheDirtyRegions", SCGI_CACHE_DIRTY_CAPACITY, 32],
-    ["cacheControl", 64, 4],
+    ["cacheControl", 64, 4]
   ];
-  for (const [name, capacity] of scgiCacheScanDomains(patches, requests + bounceRequests)) {
+  for (const [name, capacity, lanes] of scgiCacheScanDomains(patches, requests + bounceRequests)) {
     let count = capacity;
     let level = 0;
     for (;;) {
-      parts.push([`${name}Flags${level}`, count, 4], [`${name}Prefix${level}`, count, 4]);
+      parts.push([`${name}Flags${level}`, count, lanes * 4], [`${name}Prefix${level}`, count, lanes * 4]);
       if (count <= SCGI_CACHE_WORKGROUP_SIZE) {
         break;
       }
@@ -39,16 +59,10 @@ export function scgiCacheScratchParts(
 
 export function scgiCacheScanDomains(
   patches: number,
-  requests: number,
-): readonly (readonly [string, number])[] {
+  requests: number
+): readonly (readonly [string, number, number])[] {
   return [
-    ["cacheFree", patches],
-    ["cacheLive", patches],
-    ["cacheWinner", requests],
-    ["cacheVisibleWinner", requests],
-    ["cachePriority0", patches],
-    ["cachePriority1", patches],
-    ["cachePriority2", patches],
-    ["cachePriority3", patches],
+    ["cacheSlots", patches, 4],
+    ["cacheWinner", requests, 1]
   ];
 }

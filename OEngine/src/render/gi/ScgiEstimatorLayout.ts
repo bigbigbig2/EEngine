@@ -34,6 +34,7 @@ export function planScgiEstimator(
   scgiInteger(updates, "estimator updates");
   scgiInteger(profile.hemisphereSamples + profile.connectionSamples, "cohort samples");
   scgiInteger(updates * profile.hemisphereSamples, "hemisphere work");
+  scgiInteger(updates * profile.hemisphereSamples, "bounce attempt counter", 1, 0xfffffffe);
   scgiInteger(updates * profile.connectionSamples, "connection work");
   scgiInteger(lightPages, "light pages");
   return planScgiArena(limits, [

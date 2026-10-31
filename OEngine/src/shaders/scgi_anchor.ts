@@ -195,6 +195,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   request[4] = bitcast<u32>(normal.x);
   request[5] = bitcast<u32>(normal.y);
   request[6] = bitcast<u32>(normal.z);
+  request[7] = work.instance_slot;
   for (var lane = 0u; lane < 12u; lane++) {
     request[8u + lane] = result.identity[lane];
   }
@@ -202,7 +203,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     request[24u + lane] = result.identity[12u + lane];
   }
   request[22] = halfIndex;
-  let accepted = scgi_append_receiver_request(request);
+  scgi_store_receiver_request(request, demandPriority);
 }
 `;
 }
@@ -229,7 +230,7 @@ struct SeedSettings {
 @group(0) @binding(2) var<storage, read> scratch: array<u32>;
 @group(0) @binding(3) var<storage, read> anchors: array<ScgiAnchor>;
 @group(0) @binding(4) var<storage, read> history: array<ScgiHalfField>;
-@group(0) @binding(5) var<storage, read> previous_world: array<u32>;
+@group(0) @binding(5) var<storage, read> previous_numeric: array<u32>;
 fn finite(v: vec3f) -> bool {
   return all(abs(v) <= vec3f(3.402823466e38));
 }
@@ -245,12 +246,12 @@ fn decode_oct(packed: u32) -> vec3f {
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let slot = id.x;
   if slot >= ${plan.profile.patches}u || settings.control.x == 0u || world[15u] != 0u ||
-    previous_world[15u] != 0u || previous_world[43u] != world[43u] || previous_world[27u] != world[27u] {
+    previous_numeric[15u] != 0u || previous_numeric[43u] != world[43u] || previous_numeric[27u] != world[27u] {
     return;
   }
   for (var lane = 1u; lane < 8u; lane++) {
     // View cuts are a screen fact. Device/scene/numeric revisions must agree.
-    if lane != 3u && previous_world[lane] != world[lane] {
+    if lane != 3u && previous_numeric[lane] != world[lane] {
       return;
     }
   }

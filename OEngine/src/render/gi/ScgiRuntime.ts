@@ -1,7 +1,7 @@
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type {
   CommandSubmissionObserver,
-  ShadeGPUCommandContext,
+  ShadeGPUCommandContext
 } from "../../framegraph/ShadeGPUCommandContext.js";
 import { SCGI_CELL_EMPTY } from "./ScgiAbi.js";
 import {
@@ -11,7 +11,7 @@ import {
   scgiExecutionProfile,
   scgiInteger,
   type ScgiAllocationPlan,
-  type ScgiAllocationProfile,
+  type ScgiAllocationProfile
 } from "./ScgiCapacity.js";
 import type { ScgiBufferProduct, ScgiFieldProduct, ScgiFramePublication } from "./ScgiPublication.js";
 
@@ -28,11 +28,12 @@ interface Allocation {
 interface Workset {
   readonly plan: ScgiAllocationPlan;
   readonly world: Allocation;
+  readonly numeric: Allocation;
   readonly screen: Allocation;
   readonly scratch: Allocation;
   readonly fields: readonly [ScgiFieldProduct, ScgiFieldProduct];
   readonly fieldScales: [number, number];
-  worldRole: number;
+  numericRole: number;
   screenRole: number;
   worldValid: boolean;
   screenValid: boolean;
@@ -69,7 +70,7 @@ export class ScgiFrameTransaction implements CommandSubmissionObserver {
     readonly workset: Workset,
     readonly leases: readonly ScgiBorrowedLease[],
     publication: ScgiFramePublication,
-    replaced: readonly Allocation[],
+    replaced: readonly Allocation[]
   ) {
     this.publication = publication;
     this.replaced = replaced;
@@ -130,7 +131,7 @@ export class ScgiRuntime {
   constructor(
     readonly device: GPUDevice,
     readonly deviceEpoch: number,
-    readonly accounting?: ResourceAccounting,
+    readonly accounting?: ResourceAccounting
   ) {
     scgiInteger(deviceEpoch, "device epoch");
     this.#errorListener = (event) => this.poison(event.error, deviceEpoch);
@@ -195,7 +196,11 @@ export class ScgiRuntime {
         previous.plan.profile.cascades === profile.cascades &&
         same(previous.world.products[0]!, plan.world)
           ? previous.world
-          : this.#allocate("world", [plan.world, plan.world], created);
+          : this.#allocate("world", [plan.world], created);
+      const numeric =
+        world === previous?.world
+          ? previous.numeric
+          : this.#allocate("numeric", [plan.numeric, plan.numeric], created);
       const screen =
         previous !== null &&
         previous.plan.profile.width === profile.width &&
@@ -215,21 +220,22 @@ export class ScgiRuntime {
           ? previous.fields
           : [
               { segments: screen.products.slice(0, plan.screen.length) },
-              { segments: screen.products.slice(plan.screen.length) },
+              { segments: screen.products.slice(plan.screen.length) }
             ];
       workset = {
         plan,
         world,
+        numeric,
         screen,
         scratch,
         fields,
         fieldScales: screen === previous?.screen ? previous.fieldScales : [1, 1],
-        worldRole: world === previous?.world ? previous.worldRole : 0,
+        numericRole: world === previous?.world ? previous.numericRole : 0,
         screenRole: screen === previous?.screen ? previous.screenRole : 0,
         worldValid: world === previous?.world && previous.worldValid,
         screenValid: screen === previous?.screen && previous.screenValid,
         sceneEpoch: previous?.sceneEpoch ?? 0,
-        viewEpoch: previous?.viewEpoch ?? 0,
+        viewEpoch: previous?.viewEpoch ?? 0
       };
     } catch (cause) {
       failure = cause;
@@ -272,7 +278,7 @@ export class ScgiRuntime {
       fenceComplete: true,
       retired: false,
       accountedRetired: false,
-      destroyed: false,
+      destroyed: false
     };
     created.push(allocation);
     this.#allocations.push(allocation);
@@ -285,7 +291,7 @@ export class ScgiRuntime {
           GPUBufferUsage.STORAGE |
           GPUBufferUsage.COPY_SRC |
           GPUBufferUsage.COPY_DST |
-          (label === "scratch" ? GPUBufferUsage.INDIRECT : 0),
+          (label === "scratch" ? GPUBufferUsage.INDIRECT : 0)
       });
       products.push({ buffer, plan });
       this.#liveBytes += plan.bytes;
@@ -296,12 +302,17 @@ export class ScgiRuntime {
             {
               kind: "buffer",
               owner: "SCGI",
-              category: label === "screen" ? "history" : label === "world" ? "work-cache" : "transient",
+              category:
+                label === "screen" || label === "numeric"
+                  ? "history"
+                  : label === "world"
+                    ? "work-cache"
+                    : "transient",
               bytes: plan.bytes,
-              label: buffer.label,
+              label: buffer.label
             },
-            buffer,
-          ),
+            buffer
+          )
         );
       }
     }
@@ -311,7 +322,7 @@ export class ScgiRuntime {
   prepare(
     command: ShadeGPUCommandContext,
     epochs: { readonly scene: number; readonly view: number },
-    leases: readonly ScgiBorrowedLease[] = [],
+    leases: readonly ScgiBorrowedLease[] = []
   ): ScgiFrameTransaction | null {
     if (
       this.#destroyed ||
@@ -339,13 +350,13 @@ export class ScgiRuntime {
     const active = this.#active;
     const replaced: Allocation[] = [];
     if (active !== null) {
-      for (const key of ["world", "screen", "scratch"] as const) {
+      for (const key of ["world", "numeric", "screen", "scratch"] as const) {
         if (active[key] !== workset[key]) {
           replaced.push(active[key]);
         }
       }
     }
-    const worldRole = workset.worldValid ? 1 - workset.worldRole : 0;
+    const numericRole = workset.worldValid ? 1 - workset.numericRole : 0;
     const screenRole = workset.screenValid ? 1 - workset.screenRole : 0;
     const worldCompatible = workset.worldValid && workset.sceneEpoch === epochs.scene;
     const screenCompatible = workset.screenValid && worldCompatible && workset.viewEpoch === epochs.view;
@@ -359,7 +370,7 @@ export class ScgiRuntime {
           active === null ||
             active.world !== workset.world ||
             active.screen !== workset.screen ||
-            active.scratch !== workset.scratch,
+            active.scratch !== workset.scratch
         ),
       generation: this.#generation + 1,
       sampleSerial: this.#sampleSerial,
@@ -368,8 +379,9 @@ export class ScgiRuntime {
       radianceDomain: "linear-rec709-unexposed",
       coefficientScale: 1,
       previousCoefficientScale: screenCompatible ? workset.fieldScales[workset.screenRole]! : 1,
-      activeWorld: worldCompatible ? workset.world.products[workset.worldRole]! : null,
-      candidateWorld: workset.world.products[worldRole]!,
+      world: workset.world.products[0]!,
+      previousNumeric: worldCompatible ? workset.numeric.products[workset.numericRole]! : null,
+      candidateNumeric: workset.numeric.products[numericRole]!,
       previousWorldField: screenCompatible ? workset.fields[workset.screenRole]! : null,
       candidateWorldField: workset.fields[screenRole]!,
       privateScratch: workset.scratch.products[0]!,
@@ -392,7 +404,7 @@ export class ScgiRuntime {
     });
     void transaction.completion.then(
       () => {
-        for (const allocation of [workset.world, workset.screen, workset.scratch]) {
+        for (const allocation of [workset.world, workset.numeric, workset.screen, workset.scratch]) {
           if (allocation.lastFence === transaction.completion) {
             allocation.fenceComplete = true;
           }
@@ -408,22 +420,20 @@ export class ScgiRuntime {
         this.#releaseLeases(transaction);
         this.#forgetPublication(publication);
         this.collect();
-      },
+      }
     );
     return transaction;
   }
 
-  /** Full bank copy includes allocator, statistics, both A0/A2 and bounce queue.
-   * Initial map uses EMPTY, never zero. All writes are encoder ordered. */
+  /** A single queue owns the mutable topology. Abort discards the encoder;
+   * committed continuation reads immutable numeric roles, never old metadata. */
   encode(transaction: ScgiFrameTransaction): void {
     if (transaction !== this.#pending || transaction.state !== "prepared") {
       throw new Error("SCGI transaction does not own this encoding boundary");
     }
     const { command, publication, workset } = transaction;
-    const world = publication.candidateWorld;
-    if (publication.activeWorld !== null) {
-      command.copyBufferToBuffer(publication.activeWorld.buffer, 0, world.buffer, 0, world.plan.bytes);
-    } else {
+    const world = publication.world;
+    if (publication.previousNumeric === null) {
       command.clearBuffer(world.buffer);
       const map = world.plan.ranges.map!;
       const initialMap = new Uint32Array(map.bytes / 4);
@@ -434,8 +444,17 @@ export class ScgiRuntime {
         {
           destination: world.buffer,
           destinationOffset: map.offset,
-          bytes: new Uint8Array(initialMap.buffer),
-        },
+          bytes: new Uint8Array(initialMap.buffer)
+        }
+      ]);
+      const claims = world.plan.ranges.claims!;
+      const initialClaims = new Uint32Array(claims.count).fill(SCGI_CELL_EMPTY);
+      command.uploadRegions([
+        {
+          destination: world.buffer,
+          destinationOffset: claims.offset,
+          bytes: new Uint8Array(initialClaims.buffer)
+        }
       ]);
     }
     command.clearBuffer(publication.privateScratch.buffer);
@@ -443,37 +462,35 @@ export class ScgiRuntime {
     for (const segment of publication.candidateWorldField.segments) {
       command.clearBuffer(segment.buffer);
     }
-    // Header lanes not owned by this transaction remain part of the full copy.
-    // First frame clear initialized all other allocator/cascade state.
+    // Persistent header lanes not owned by this transaction remain unchanged.
     const header = new Uint32Array([
       publication.generation,
       this.deviceEpoch,
       publication.sceneEpoch,
-      publication.viewEpoch,
+      publication.viewEpoch
     ]);
     command.uploadRegions([
-      { destination: world.buffer, destinationOffset: 0, bytes: new Uint8Array(header.buffer) },
+      { destination: world.buffer, destinationOffset: 0, bytes: new Uint8Array(header.buffer) }
     ]);
-    // Header58/59 belong to GPU field scale/filter configuration, copied with
-    // the world bank. They must survive prepare for post-filter reset checks.
+    // GPU field scale/filter state survives prepare without a bank copy.
     const serial = new Uint32Array([publication.addressGeneration, publication.sampleSerial]);
     command.uploadRegions([
-      { destination: world.buffer, destinationOffset: 224, bytes: new Uint8Array(serial.buffer) },
+      { destination: world.buffer, destinationOffset: 224, bytes: new Uint8Array(serial.buffer) }
     ]);
     const ranges = world.plan.ranges;
-    if (publication.activeWorld === null) {
+    if (publication.previousNumeric === null) {
       const capacities = new Uint32Array([
         workset.plan.profile.patches,
         workset.plan.cells,
         workset.plan.profile.bounceRequests,
-        0,
+        0
       ]);
       command.uploadRegions([
         {
           destination: world.buffer,
           destinationOffset: ranges.header!.offset + 48,
-          bytes: new Uint8Array(capacities.buffer),
-        },
+          bytes: new Uint8Array(capacities.buffer)
+        }
       ]);
     }
     transaction.state = "encoded";
@@ -492,7 +509,7 @@ export class ScgiRuntime {
     const { workset, publication } = transaction;
     transaction.state = "submitted";
     publication.status = this.#poisoned ? "poisoned" : "submitted";
-    workset.worldRole = workset.world.products[0] === publication.candidateWorld ? 0 : 1;
+    workset.numericRole = workset.numeric.products[0] === publication.candidateNumeric ? 0 : 1;
     workset.screenRole = workset.fields[0] === publication.candidateWorldField ? 0 : 1;
     workset.fieldScales[workset.screenRole] = publication.coefficientScale;
     workset.worldValid = !this.#poisoned;
@@ -501,6 +518,8 @@ export class ScgiRuntime {
     workset.viewEpoch = publication.viewEpoch;
     workset.world.lastFence = transaction.completion;
     workset.world.fenceComplete = false;
+    workset.numeric.lastFence = transaction.completion;
+    workset.numeric.fenceComplete = false;
     workset.screen.lastFence = transaction.completion;
     workset.screen.fenceComplete = false;
     workset.scratch.lastFence = transaction.completion;
@@ -561,7 +580,7 @@ export class ScgiRuntime {
   }
 
   #retireUnused(workset: Workset, keep: Workset | null, alsoKeep: Workset | null = null): void {
-    for (const key of ["world", "screen", "scratch"] as const) {
+    for (const key of ["world", "numeric", "screen", "scratch"] as const) {
       if (workset[key] !== keep?.[key] && workset[key] !== alsoKeep?.[key]) {
         workset[key].retired = true;
       }
@@ -629,7 +648,7 @@ export class ScgiRuntime {
       retiredBytes,
       totalBytes: this.#liveBytes,
       peakBytes: this.#peakBytes,
-      pending: this.#pending?.state ?? null,
+      pending: this.#pending?.state ?? null
     });
   }
 

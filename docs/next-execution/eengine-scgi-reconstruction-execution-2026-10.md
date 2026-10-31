@@ -31,13 +31,13 @@ verifies:
 
 ## 1. 范围、节奏与状态
 
-唯一详细设计为[SCGI重构设计](../next-design/eengine-scgi-reconstruction-2026-10.md)，依据为[当前源码对照/诊断](../reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md)。2026-10-31本次只获先生成文档的任务；**四个实施单元均未开始，停在R4之前**。用户认可重构方向不等于本次已授权写生产代码；后续按明确授权启动对应单元或连续范围。
+唯一详细设计为[SCGI重构设计](../next-design/eengine-scgi-reconstruction-2026-10.md)，依据为[当前源码对照/诊断](../reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md)。2026-10-31用户追加授权：先提交已有示例/诊断/文档，再按本文档分阶段实施重构。R4按完整单元已完成局部闭包，实际证据见§9；R5～R7未开始，不以局部通过冒称整模块完成。
 
 本计划替代原SCGI设计/执行作为未来施工依据；原SCGI-1～10、R1/R2/R3结果和失败保留在历史文件，不追认为修复，不重新开几十个旧单元。新的R4～R7按完整产品/ownership切换组织，不按文件、类、shader或测试拆成小步骤。
 
 | 单元 | 实际交付边界 | 体量/依赖 | 状态 |
 |---|---|---|---|
-| SCGI-R4 | 世界cache/事务/需求/代表刷新替换及全部世界consumer原子切换 | 大；先启动，跨Runtime、cache、seed、estimator/filter与Gather世界读取 | 未开始 |
+| SCGI-R4 | 世界cache/事务/需求/代表刷新替换及全部世界consumer原子切换 | 大；跨Runtime、cache、seed、estimator/filter与Gather世界读取 | 已完成（局部闭包，整链资格归R7） |
 | SCGI-R5 | source-derived采样、A0/A1/A2、更新profile与能量消费闭合 | 中大；依赖R4，含同raw流独立对照和Native能量语义 | 未开始 |
 | SCGI-R6 | 紧凑receiver/field/history、源重建行为、Native全部route与资源生命周期切换 | 大；依赖R4/R5，跨产品ABI、FrameProgram、目录、seed/Gather/debug | 未开始 |
 | SCGI-R7 | Gather完整执行重构、原场景整链检查与模块收口 | 大；依赖R6，含残差能力、组合生命周期、资源峰值与质量/成本 | 未开始 |
@@ -190,4 +190,29 @@ full-directory按连续区间/segment合并copy，stripe/remap按真实halo分�
 
 每个单元完成时仅在本文件增加一段实际记录：基线/改动范围、source保留与差异、producer→consumer切换及删除清单、实际编译/必要GPU检查、真实bytes/工作量/成本、失败/未运行与原因、停止点。表格状态由实际结果更新，不以预算临近或文档通过标完成，不创建重复status/progress文件。
 
-本次文档阶段不创建commit、不自动执行R4。文档验证通过后交付两份文件与四个工作单元说明，等待用户下一步实施指令。
+文档首次交付未启动生产；后续用户已授权提交已有工作并分阶段重构。每个稳定阶段提交一个完整意图，不混入下一模块。
+
+## 9. SCGI-R4 实施结果（2026-10-31）
+
+**范围/切换。** 文档与示例基线已分别提交`b8a13a8b`/`11afcc04`。世界所有权切为单份queue-ordered world，slot lifetime内稳定；A2/stats是有序当前态，只有A0存在真正previous-frame consumer，因此按实际读域保双角色64B/slot数值快照，不复制无人消费的A2/stats第二份。header/slot全域导出，generation/transport/valid与epoch验证后才可continuation。FrameGraph真实声明world read/write和previous/next numeric，seed/estimator/filter/Native/Gather观测端同步切换；没有legacy bridge、旧world bank或独立submit。
+
+**空间/生命周期。** `ScgiSpatial`统一固定旋转oct与保守球形cascade，round focus中心。唯一cell winner刷新完整代表；空间资格只跨primitive/meshlet，不跨instance/Product/geometry/material/deformation依赖。双plane/distance拒绝薄面；换owner推进transport、清旧数值。`ScgiInvalidation`另验证当前immutable实例lineage/geometry/material/affine，旧revision或刚体代表即使无新需求也不能由lookup续命；局部bounds变化重启transport而非伪黑/混旧数值。旧facts owner替换时保守rediscovery。rank1同提交在estimator后分配/相容touch，不替换selected rank0，新slot下帧估计；成功continuation原子touch，rank0/1仍保两段age退休。
+
+**删除/执行。** 删除物理defrag、384B×K move scratch、ring搬迁/修补、四类独立priority scan、独立free/live重复维护、整C claim clear和两类逐lane CAS循环。slot四分类一次vector prefix同时给free/live/category；rank0/rank1各一次winner prefix共享free列表。receiver用已证明唯一cyclic index，invalid sparse请求显式status；bounce由admitted `U×Nhemi<2^32-1`给一次atomicAdd尝试上界，overflow明确。claims改persistent+touched ID，初始化/新epoch才全写EMPTY。K维维护、分类、scatter及数值导出仍有容量税，未宣称全部按L工作。
+
+**必要验证。** `typecheck`（engine与Cornell）、新鲜`build:test`和22项直接contract通过。真实GPU串行运行：
+
+- `scgi-cache`：39次提交，独立f64地址模型；代表refresh/material替换、跨triangle/薄面、U1公平、同提交rank1与下帧估计、长于eviction age的keepalive、post不改rank0、满容量overflow、scroll/slot reuse、rank晋降/两段age、generation耗尽sticky fault、abort/retry；16385竞争请求+257slot覆盖三级scalar/vector prefix尾组。真实validator对当前owner接受，对刚体/材质修改无新需求退休；synthetic raw只隔离cache/filter，不冒充transport。
+- `scgi-estimator`：89次提交，实际Product/Native/query/全灯与不同ray batch，previous numeric读与candidate毒化隔离；独立天空/面积/有色反射及18轮Jacobi边界检查通过。没有减少其数值断言/放宽容差。
+- `scgi-filter`：四种spatial/post、startup/step/HDR、3segment完整field、dirty输入检查通过。旧defrag表示测试改为稳定slot保A2/count；dirty现在推进transport后count=1。旧±Z无旋转的“双bin两实例”fixture不能再制造两个代表，改为真实相邻cell的wrong-instance拒绝/合法support搜索；没有将同cell不相容面说成可同时支持。
+- `scgi-anchor-publication`：真实Scene/Frame/Product/material→anchor→world-only seed及late mutation、material/instance lifetime、abort/retry通过。fixture补齐现有`instanceCapacity`，调大源率测试覆盖体积以匹配新球形cascade；不更改生产Cornell场景。
+- `scgi-transaction`：实际staging/3in-flight/abort重试、原位map/A2/allocator保存、cached graph late-bind、resize/退休、提交后异常/validation poison、4K分片和独立device loss通过。此4K只是基础设施生命周期输入，不是本模块画质负载要求。
+- 原Cornell `1280×720/internal1`、8实例/290tri、U128/hemi16/connect2/pool32/rayBatch2048、FSR3和Gather开/关，39帧提交完成，无page/GPU错误并dispose；`.local/scgi-r4-cornell-final-smoke.json`与截图保留。仅有限接线，不是R7动态/复杂场景/峰值或性能资格。
+
+**失败保留/分类。** `.local/scgi-r4-*.json`保原失败：WGSL保留字`target`是实现编译错误，已改名；fixture未按新半径覆盖bounce、缺`diagnosticExperiment`/`instanceCapacity`和旧dirty/defrag断言是测试适配，修后受影响项通过。`scgi-anchor`受共享Native fixture旧256B VSM constants不满足现432B阻塞，未改无关VSM；已有更直接的真实anchor publication通过。完整`scgi-production`180s超时，无完成summary，未放宽timeout或写为通过；R7保留该宿主资格责任，R4原Cornell有限接线已实际通过。未运行Unity Compute对照，不宣称同源性能。
+
+**Cost Card。** 同旧720p profile的Runtime计划`105,326,464→95,041,664B`，差`10,284,800B`；world+numeric从`16,040,448→11,700,992B`，scratch `7,955,776→2,010,432B`。删除每帧world copy `8,020,224B`及move scratch `3,145,728B`；ADD A0 snapshot导出`524,544B/frame`与固定两个role，touched IDs `34,816B`，claims仍`2,654,208B`但不常规全clear。资源账含本owner，不含directory/borrowed/retiring/driver，不称显存实测。
+
+0/50/100%请求占用时claim实际clear写约0/17,408/34,816B上界（前帧rank1+本帧rank0，二者各不超容量），替代旧2,654,208B clear；仍有两次按Q+B上界的早退dispatch、每唯一cell一次全局登记/claim min，all-same-cell最坏仍有竞争。slot四类prefix两级扫描3dispatch；同提交两次winner各3dispatch，cache共26dispatch，再ADD代表验证与numeric export各1。0/50/100% L时维护/分类/scan固定K、有效filter/snapshot payload随L；0/50/100% dirty时合法patch分别保历史/部分或全reset，不截更新/请求换预算。即使0% dirty仍删除整库copy与move容量，但新增snapshot/验证固定税；copy声明删除不能当净GPU收益，break-even须后续等工作量实测，不引用旧CAS 6.8→0.59诊断替代本次成绩。
+
+**边界。** R4局部架构闭包关闭并提交，停止在R5前。仍见屏幕分块/早期收敛与confidence能量问题，不调整曝光/几何掩盖，归R5/R6/R7；正式R7完整Renderer/画质/P50/P95/峰值与source Compute缺证尚未关闭。

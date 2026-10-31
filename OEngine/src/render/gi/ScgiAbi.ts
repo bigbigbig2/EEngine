@@ -43,27 +43,31 @@ export const SCGI_ABI = Object.freeze({
     ["materialValueRevision", "u32", 1],
     ["deformationRevision", "u32", 1],
     ["localPrimitive", "u32", 1],
-    ["reservedIdentity", "u32", 3],
+    ["reservedIdentity", "u32", 3]
   ]),
   cell: layout("ScgiCell", [
     ["patchIndex", "u32", 1],
-    ["patchSlotGeneration", "u32", 1],
+    ["patchSlotGeneration", "u32", 1]
   ]),
   cacheState: layout("ScgiCacheState", [
     ["demotionFrame", "u32", 1],
     ["dirty", "u32", 1],
     ["selectionFrame", "u32", 1],
-    ["live", "u32", 1],
+    ["live", "u32", 1]
+  ]),
+  numeric: layout("ScgiNumeric", [
+    ["slotGenerationTransportCountValid", "u32", 4],
+    ["a0", "f32", 12]
   ]),
   patch: layout("ScgiPatch", [
     ["positionRadius", "f32", 4],
     ["normalPlaneError", "f32", 4],
     ["identity", "u32", 12],
     ["cellCascadeOrientationGeneration", "u32", 4],
-    // count, sequence low, sequence high, flags. Estimator advances both
+    // count, sequence low, sequence high, exact source slot. Estimator advances both
     // sequence words on every attempted complete plan, including failed plans.
-    ["countSerialFlags", "u32", 4],
-    ["accessUpdateBirthDirty", "u32", 4],
+    ["countSerialSourceSlot", "u32", 4],
+    ["accessUpdateBirthTransport", "u32", 4],
     ["shortMeanConfidence", "f32", 4],
     // Relative short variance Var(L0)/meanScale², then seed confidence.
     ["varianceSeedConfidence", "f32", 4],
@@ -72,7 +76,7 @@ export const SCGI_ABI = Object.freeze({
     ["numericEpochs", "u32", 4],
     // rank, post state (0 absent/1 seed/2 filtered), cohort fault, missing A0.
     ["rankPostCohortStatus", "u32", 4],
-    ["identityTail", "u32", 4],
+    ["identityTail", "u32", 4]
   ]),
   request: layout("ScgiRequest", [
     ["positionRadius", "f32", 4],
@@ -80,7 +84,7 @@ export const SCGI_ABI = Object.freeze({
     ["source", "u32", 1],
     ["identity", "u32", 12],
     ["cellRankPixelStatus", "u32", 4],
-    ["identityTail", "u32", 4],
+    ["identityTail", "u32", 4]
   ]),
   halfField: layout("ScgiHalfField", [
     ["packedCoefficients", "u32", 8],
@@ -88,7 +92,7 @@ export const SCGI_ABI = Object.freeze({
     ["octNormal", "u32", 1],
     ["sourcePixel", "u32", 1],
     ["confidenceFlags", "u32", 1],
-    ["identity", "u32", 16],
+    ["identity", "u32", 16]
   ]),
   anchor: layout("ScgiAnchor", [
     ["positionValid", "f32", 4],
@@ -96,11 +100,11 @@ export const SCGI_ABI = Object.freeze({
     ["sourcePixel", "u32", 1],
     ["previousPositionValid", "f32", 4],
     ["motionDepth", "f32", 4],
-    ["identity", "u32", 16],
+    ["identity", "u32", 16]
   ]),
   raw: layout("ScgiRaw", [
     ["coefficients", "f32", 12],
-    ["cohortPlanCompletionFault", "u32", 4],
+    ["cohortPlanCompletionFault", "u32", 4]
   ]),
   node: layout("ScgiNode", [
     ["leftMin", "f32", 3],
@@ -110,36 +114,36 @@ export const SCGI_ABI = Object.freeze({
     ["rightMin", "f32", 3],
     ["rightRef", "u32", 1],
     ["rightMax", "f32", 3],
-    ["rightFlags", "u32", 1],
+    ["rightFlags", "u32", 1]
   ]),
   links: layout("ScgiLinks", [
     ["parent", "u32", 1],
-    ["escape", "u32", 1],
+    ["escape", "u32", 1]
   ]),
   triangle: layout("ScgiTriangle", [["pageGroupTriangleMaterial", "u32", 4]]),
   directory: layout("ScgiDirectory", [
     ["shardRootCountRef", "u32", 4],
-    ["leaseGeometryTopologyFlags", "u32", 4],
+    ["leaseGeometryTopologyFlags", "u32", 4]
   ]),
   instance: layout("ScgiInstance", [
     ["objectToWorld", "f32", 12],
     ["worldToObject", "f32", 12],
     ["slotSetLifetimeRoot", "u32", 4],
-    ["shardGenerationMaskFlags", "u32", 4],
+    ["shardGenerationMaskFlags", "u32", 4]
   ]),
   ray: layout("ScgiRay", [
     ["originTMin", "f32", 4],
     ["directionTMax", "f32", 4],
-    ["idMaskKindSnapshot", "u32", 4],
+    ["idMaskKindSnapshot", "u32", 4]
   ]),
   result: layout("ScgiResult", [
     ["tBarycentric", "f32", 3],
     ["status", "u32", 1],
-    ["instancePrimitiveGenerationFront", "u32", 4],
+    ["instancePrimitiveGenerationFront", "u32", 4]
   ]),
   payload: layout("ScgiPayload", [
     ["patchGenerationCohortSample", "u32", 4],
-    ["pdfPathLightFlags", "u32", 4],
+    ["pdfPathLightFlags", "u32", 4]
   ]),
   worldHeader: layout("ScgiWorldHeader", [
     ["generationDeviceSceneView", "u32", 4],
@@ -147,15 +151,15 @@ export const SCGI_ABI = Object.freeze({
     ["originScale", "f32", 4],
     ["capacityValidity", "u32", 4],
     ["allocatorStartEndCountSerial", "u32", 4],
-    // words20/21 bounce count/overflow; word22 filter geometry revision.
-    ["bounceCountOverflowStatus", "u32", 4],
+    // words20/21 bounce attempts/overflow; word22 geometry revision; word23 touched count.
+    ["bounceCountOverflowGeometryTouched", "u32", 4],
     ["cascadeOriginScale", "f32", 16],
     ["cascadeOffsetsRing", "u32", 16],
     // words56/57 address generation/sample serial; word58 GPU f32 scale,
     // word59 submitted filter configuration serial (preserved by prepare).
     ["addressGenerationSampleSerial", "u32", 4],
-    ["reserved", "u32", 4],
-  ]),
+    ["reserved", "u32", 4]
+  ])
 });
 
 export type ScgiRecordKind = keyof typeof SCGI_ABI;
@@ -212,7 +216,7 @@ export function unpackScgiRecord(kind: ScgiRecordKind, bytes: Uint8Array): Recor
 /** Half storage uses pack2x16float, independent of optional shader-f16 arithmetic. */
 export function packScgiCoefficients(
   coefficients: ArrayLike<number>,
-  scale: number,
+  scale: number
 ): Uint32Array<ArrayBuffer> {
   if (coefficients.length !== 12 || !Number.isFinite(scale) || scale <= 0) {
     throw new RangeError("SCGI requires 12 coefficients and positive finite scale");
