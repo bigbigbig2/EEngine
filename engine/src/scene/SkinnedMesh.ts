@@ -6,12 +6,6 @@ import { Mesh } from "./Mesh.js";
 
 export class SkinnedMesh extends Mesh {
   declare readonly isSkinnedMesh: boolean;
-
-  override clone(): SkinnedMesh {
-    const e = new SkinnedMesh();
-    e.copy(this);
-    return e;
-  }
 }
 
 Object.assign(SkinnedMesh.prototype, { isSkinnedMesh: true });

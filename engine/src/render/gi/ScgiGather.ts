@@ -385,7 +385,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     this.prepared.add(command);
     const publication = transaction.publication;
-    const viewProjection = view.camera.view_projection_matrix;
+    const viewProjection = view.camera.viewProjectionMatrix;
     let cameraChanged = !this.valid;
     for (let i = 0; i < 16; i++) {
       cameraChanged ||= viewProjection[i] !== this.committedViewProjection[i];
@@ -478,8 +478,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       12,
     );
     f.set(frame.camera, 16);
-    f.set(frame.view.camera.view_projection_matrix, 20);
-    f.set(frame.view.gpu_previous_camera_state.camera.view_matrix, 36);
+    f.set(frame.view.camera.viewProjectionMatrix, 20);
+    f.set(frame.view.gpu_previous_camera_state.camera.viewMatrix, 36);
     f.set([frame.settings.gatherDistance, 0.9, 0.02, 0.1], 52);
     u.set(
       [
@@ -666,7 +666,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     command.clearBuffer(frame.candidate);
     const view = frame.view.camera;
     for (const query of [this.closest, this.shadow]) {
-      query.updateView(command, view.camera.view_matrix, frame.camera, 0, this.estimator.input.coneSpread);
+      query.updateView(command, view.camera.viewMatrix, frame.camera, 0, this.estimator.input.coneSpread);
     }
     for (let segment = 0; segment < publication.anchors.length; segment++) {
       this.dispatch(frame, "spawn", segment, this.plan.probes);

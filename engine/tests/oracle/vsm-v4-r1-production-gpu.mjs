@@ -42,15 +42,15 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
   const disabled = Mesh.from(geometry, material, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 3, 0, 0, 1]);
   disabled.castShadow = false;
   disabled.receiveShadow = false;
-  scene.add([caster, ground, disabled]);
+  scene.add(caster, ground, disabled);
   let activeScene = scene;
   const sun = [0.4, 1, 0.3].map((value) => value / Math.hypot(0.4, 1, 0.3));
   scene.physical_environment.setSun(sun, [2, 2, 2]);
   const camera = new PerspectiveCamera();
   camera.aspect = 1.5;
   camera.far = 256;
-  camera.transform.position.set(0.21, 4, 7);
-  camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+  camera.position.set(0.21, 4, 7);
+  camera.lookAt({ x: 0, y: 0, z: 0 });
   camera.update();
   let frame = null,
     abort = false,
@@ -253,8 +253,8 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
     );
     const initialBoundsPassCount = boundsPasses.length;
     check(initialBoundsPassCount === 2, "Steady epoch repeated caster depth reduction");
-    const origin = camera.transform.position.toArray();
-    camera.transform.position.x += 0.001;
+    const origin = camera.position.toArray();
+    camera.position.x += 0.001;
     camera.update();
     await tick();
     const within = await inspect();
@@ -263,7 +263,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
         JSON.stringify(within.depth) === JSON.stringify(initial.depth),
       "Page-interior camera motion changed projection/depth"
     );
-    camera.transform.position.set(origin[0] + 0.4, origin[1] + 1, origin[2] + 0.3);
+    camera.position.set(origin[0] + 0.4, origin[1] + 1, origin[2] + 0.3);
     camera.update();
     await tick();
     const axial = await inspect();
@@ -272,7 +272,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
         JSON.stringify(axial.depth) === JSON.stringify(initial.depth),
       "Light-axis camera motion changed stable depth"
     );
-    camera.transform.position.x += 1;
+    camera.position.x += 1;
     camera.update();
     await tick();
     const rolled = await inspect();
@@ -341,7 +341,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
       (castsOn.flags[0] & 6) === 6 && castsOn.sourceCounts[0] > 0,
       "Live cast-on did not publish actual shadow work"
     );
-    caster.transform_local.position.y = 5;
+    caster.localTransform.position.y = 5;
     await tick();
     const transformed = await inspect();
     check(

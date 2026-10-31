@@ -81,7 +81,7 @@ async function run() {
     releaseScene = () => renderer!.releaseScene(scene);
     const camera = new PerspectiveCamera();
     camera.aspect = 1920 / 1080;
-    camera.fov_degrees = 60;
+    camera.fovDegrees = 60;
     handles = await loadAuthoredOfflineScene(renderer, scene,
       (phase) => { status.textContent = phase; }, geometryCapacityBytes);
     controller.addEvidence("publication", {

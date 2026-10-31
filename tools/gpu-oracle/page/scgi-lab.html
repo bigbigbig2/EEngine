@@ -90,7 +90,7 @@
     };
     document.querySelector("#step").onclick = () => draw();
     document.querySelector("#move").onclick = async () => {
-      lab.movingEmitter.transform_local.position.x *= -1;
+      lab.movingEmitter.position.x *= -1;
       lab.movingEmitter.updateMatrices();
       await draw();
     };

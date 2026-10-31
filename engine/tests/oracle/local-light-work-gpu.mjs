@@ -73,14 +73,14 @@ export async function runLocalLightWorkGpuOracle(device) {
       sampleDepth = 3
     } = {}
   ) => {
-    scene.remove(authored);
+    scene.remove(...authored);
     authored = Array.from({ length: count }, (_, index) => {
       const light = index % 2 ? new SpotLight() : new PointLight();
       light.position.set(((index % 7) - 3) * 0.35, ((index % 3) - 1) * 0.4, 0.5 - sampleDepth);
       light.distance = index % 11 === 0 ? 0 : 0.8;
       light.radius = 0.1;
       if (light.isSpotLight) {
-        light.forward = [0, 0, -1];
+        light.setDirection([0, 0, -1]);
         light.angle = 1;
       }
       scene.add(light);

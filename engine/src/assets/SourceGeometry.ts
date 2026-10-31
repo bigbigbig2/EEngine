@@ -4,6 +4,8 @@
  * change package identity or validation results.
  */
 
+import { decodeGeometryVertexComponent } from "./GeometryAssetPackage.js";
+
 export const SOURCE_DEFAULT_MATERIAL_ID = 0xffffffff;
 
 export type SourceAlphaMode = "opaque" | "mask" | "blend";
@@ -98,12 +100,12 @@ export function createSourceGeometry(input: SourceGeometryInput): SourceGeometry
     }
     if (!Number.isInteger(source.componentCount) || source.componentCount < 1 || source.componentCount > 16) {
       throw new RangeError(
-        `SourceGeometry attribute '${semantic}' componentCount must be an integer in [1, 16]`,
+        `SourceGeometry attribute '${semantic}' componentCount must be an integer in [1, 16]`
       );
     }
     if (source.data.length % source.componentCount !== 0) {
       throw new RangeError(
-        `SourceGeometry attribute '${semantic}' data length must be divisible by componentCount`,
+        `SourceGeometry attribute '${semantic}' data length must be divisible by componentCount`
       );
     }
     for (let component = 0; component < source.data.length; component++) {
@@ -115,7 +117,7 @@ export function createSourceGeometry(input: SourceGeometryInput): SourceGeometry
     if (vertexCount < 0) vertexCount = count;
     if (count !== vertexCount) {
       throw new RangeError(
-        `SourceGeometry attribute '${semantic}' vertex count ${count} does not match ${vertexCount}`,
+        `SourceGeometry attribute '${semantic}' vertex count ${count} does not match ${vertexCount}`
       );
     }
     const data = cloneNumericArray(source.data);
@@ -127,8 +129,8 @@ export function createSourceGeometry(input: SourceGeometryInput): SourceGeometry
         normalized: source.normalized === true,
         dataType: dataTypeOf(data),
         data,
-        vertexCount: count,
-      }),
+        vertexCount: count
+      })
     );
   }
 
@@ -148,7 +150,7 @@ export function createSourceGeometry(input: SourceGeometryInput): SourceGeometry
     const value = input.indices[index]!;
     if (!Number.isInteger(value) || value < 0 || value >= vertexCount) {
       throw new RangeError(
-        `SourceGeometry indices[${index}] ${value} is outside vertex count ${vertexCount}`,
+        `SourceGeometry indices[${index}] ${value} is outside vertex count ${vertexCount}`
       );
     }
     indices[index] = value;
@@ -156,7 +158,7 @@ export function createSourceGeometry(input: SourceGeometryInput): SourceGeometry
 
   const triangleCount = indices.length / 3;
   const materialRanges = validateMaterialRanges(input.materialRanges, triangleCount);
-  const bounds = calculateBounds(position.data);
+  const bounds = calculateBounds(position);
   return Object.freeze({
     topology: "triangle-list" as const,
     sourceId,
@@ -165,13 +167,13 @@ export function createSourceGeometry(input: SourceGeometryInput): SourceGeometry
     materialRanges,
     bounds,
     vertexCount,
-    triangleCount,
+    triangleCount
   });
 }
 
 function validateMaterialRanges(
   ranges: readonly SourceMaterialRange[] | undefined,
-  triangleCount: number,
+  triangleCount: number
 ): readonly SourceMaterialRange[] {
   if (ranges === undefined) {
     return Object.freeze([
@@ -180,8 +182,8 @@ function validateMaterialRanges(
         triangleCount,
         materialId: SOURCE_DEFAULT_MATERIAL_ID,
         alphaMode: "opaque" as const,
-        doubleSided: false,
-      }),
+        doubleSided: false
+      })
     ]);
   }
   let cursor = 0;
@@ -196,7 +198,7 @@ function validateMaterialRanges(
       range.firstTriangle + range.triangleCount > triangleCount
     ) {
       throw new RangeError(
-        "SourceGeometry materialRanges must cover every triangle exactly once in source order",
+        "SourceGeometry materialRanges must cover every triangle exactly once in source order"
       );
     }
     if (!Number.isInteger(range.materialId) || range.materialId < 0 || range.materialId > 0xffffffff) {
@@ -210,7 +212,7 @@ function validateMaterialRanges(
       triangleCount: range.triangleCount,
       materialId: range.materialId >>> 0,
       alphaMode: range.alphaMode,
-      doubleSided: range.doubleSided === true,
+      doubleSided: range.doubleSided === true
     });
     cursor += range.triangleCount;
   }
@@ -220,7 +222,8 @@ function validateMaterialRanges(
   return Object.freeze(output);
 }
 
-function calculateBounds(positions: SourceNumericArray): SourceGeometryBounds {
+function calculateBounds(position: SourceVertexStream): SourceGeometryBounds {
+  const positions = position.data;
   let minX = Infinity;
   let minY = Infinity;
   let minZ = Infinity;
@@ -228,9 +231,9 @@ function calculateBounds(positions: SourceNumericArray): SourceGeometryBounds {
   let maxY = -Infinity;
   let maxZ = -Infinity;
   for (let offset = 0; offset < positions.length; offset += 3) {
-    const x = positions[offset]!;
-    const y = positions[offset + 1]!;
-    const z = positions[offset + 2]!;
+    const x = decodeGeometryVertexComponent(positions[offset]!, position.dataType, position.normalized);
+    const y = decodeGeometryVertexComponent(positions[offset + 1]!, position.dataType, position.normalized);
+    const z = decodeGeometryVertexComponent(positions[offset + 2]!, position.dataType, position.normalized);
     minX = Math.min(minX, x);
     minY = Math.min(minY, y);
     minZ = Math.min(minZ, z);
@@ -244,7 +247,7 @@ function calculateBounds(positions: SourceNumericArray): SourceGeometryBounds {
   const radius = 0.5 * Math.hypot(maxX - minX, maxY - minY, maxZ - minZ);
   return Object.freeze({
     box: new Float32Array([minX, minY, minZ, maxX, maxY, maxZ]),
-    sphere: new Float32Array([centerX, centerY, centerZ, radius]),
+    sphere: new Float32Array([centerX, centerY, centerZ, radius])
   });
 }
 

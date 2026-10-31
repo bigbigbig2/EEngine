@@ -195,8 +195,8 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     camera.aspect = renderer.aspect_ratio;
     camera.near = 0.1 * units;
     camera.far = 100 * units;
-    camera.transform.position.set((2 + offset) * units, 2 * units, 5 * units);
-    camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+    camera.position.set((2 + offset) * units, 2 * units, 5 * units);
+    camera.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
   };
   let currentScene = scene;
@@ -357,7 +357,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     renderer.setAmbientOcclusionSettings(defaults);
     for (const [index, mesh] of meshes.entries()) {
       const [x, y, z, px, py, pz] = transforms[index].map((value) => value * 16);
-      mesh.transform_local.fromMatrix([x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, px, py, pz, 1]);
+      mesh.setLocalMatrix([x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, px, py, pz, 1]);
       mesh.updateMatrices();
     }
     renderer.setAmbientOcclusionSettings({ metersPerWorldUnit: 1 / 16 });
@@ -368,7 +368,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     check(unitError <= 1, `Same physical scene in 16x world units differs by ${unitError} R8 bytes`);
     for (const [index, mesh] of meshes.entries()) {
       const [x, y, z, px, py, pz] = transforms[index];
-      mesh.transform_local.fromMatrix([x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, px, py, pz, 1]);
+      mesh.setLocalMatrix([x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, px, py, pz, 1]);
       mesh.updateMatrices();
     }
     placeCamera();

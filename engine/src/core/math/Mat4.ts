@@ -8,12 +8,12 @@ export function mat4Identity(out: Float32Array = new Float32Array(16)): Float32A
   return out;
 }
 
-export function mat4Copy(out: Float32Array, a: Float32Array): Float32Array {
+export function mat4Copy(out: Float32Array, a: ArrayLike<number>): Float32Array {
   out.set(a);
   return out;
 }
 
-export function mat4Invert(out: Float32Array, a: Float32Array): boolean {
+export function mat4Invert(out: Float32Array, a: ArrayLike<number>): boolean {
   const a00 = a[0]!,
     a01 = a[1]!,
     a02 = a[2]!,
@@ -45,7 +45,7 @@ export function mat4Invert(out: Float32Array, a: Float32Array): boolean {
   const b11 = a22 * a33 - a23 * a32;
 
   let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
-  if (Math.abs(det) < 1e-12) return false;
+  if (!Number.isFinite(det) || det === 0) return false;
   det = 1 / det;
 
   out[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det;
@@ -64,10 +64,10 @@ export function mat4Invert(out: Float32Array, a: Float32Array): boolean {
   out[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det;
   out[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det;
   out[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
-  return true;
+  return out.every(Number.isFinite);
 }
 
-export function mat4Multiply(out: Float32Array, a: Float32Array, b: Float32Array): Float32Array {
+export function mat4Multiply(out: Float32Array, a: ArrayLike<number>, b: ArrayLike<number>): Float32Array {
   const a00 = a[0]!,
     a01 = a[1]!,
     a02 = a[2]!,
@@ -128,7 +128,7 @@ export function mat4Perspective(
   fovy: number,
   aspect: number,
   near: number,
-  far: number,
+  far: number
 ): Float32Array {
   const f = 1 / Math.tan(fovy / 2);
   out.fill(0);
@@ -144,7 +144,7 @@ export function mat4PerspectiveInfiniteReverseZ(
   out: Float32Array,
   fovy: number,
   aspect: number,
-  near: number,
+  near: number
 ): Float32Array {
   const s = 1 / Math.tan(0.5 * fovy);
   out.fill(0);
@@ -155,7 +155,7 @@ export function mat4PerspectiveInfiniteReverseZ(
   return out;
 }
 
-export function mat4ViewFromWorldTransform(out: Float32Array, world: Float32Array): Float32Array {
+export function mat4ViewFromWorldTransform(out: Float32Array, world: ArrayLike<number>): Float32Array {
   const n = world[12]!;
   const r = world[13]!;
   const s = world[14]!;
@@ -189,7 +189,7 @@ export function mat4ViewFromWorldTransform(out: Float32Array, world: Float32Arra
   return out;
 }
 
-export function mat4ExtractFrustumPlanes(out: Float32Array, vp: Float32Array): void {
+export function mat4ExtractFrustumPlanes(out: Float32Array, vp: ArrayLike<number>): void {
   const writePlane = (offset: number, x: number, y: number, z: number, w: number) => {
     const inverseLength = 1 / Math.hypot(x, y, z);
     out[offset] = x * inverseLength;
@@ -210,7 +210,7 @@ export function mat4LookAt(
   out: Float32Array,
   eye: { x: number; y: number; z: number },
   center: { x: number; y: number; z: number },
-  up: { x: number; y: number; z: number } = { x: 0, y: 1, z: 0 },
+  up: { x: number; y: number; z: number } = { x: 0, y: 1, z: 0 }
 ): Float32Array {
   let zx = eye.x - center.x;
   let zy = eye.y - center.y;
@@ -254,7 +254,7 @@ export function mat4LookAt(
 export function mat4FromTranslationScale(
   out: Float32Array,
   t: { x: number; y: number; z: number },
-  s: { x: number; y: number; z: number },
+  s: { x: number; y: number; z: number }
 ): Float32Array {
   out.fill(0);
   out[0] = s.x;
@@ -271,7 +271,7 @@ export function mat4FromTRS(
   out: Float32Array,
   t: { x: number; y: number; z: number },
   q: { x: number; y: number; z: number; w: number },
-  s: { x: number; y: number; z: number },
+  s: { x: number; y: number; z: number }
 ): Float32Array {
   const sx = q.x;
   const sy = q.y;
@@ -313,8 +313,8 @@ export function mat4FromTRS(
 
 export function mat4ApplyDirection(
   out: { x: number; y: number; z: number },
-  m: Float32Array,
-  v: { x: number; y: number; z: number },
+  m: ArrayLike<number>,
+  v: { x: number; y: number; z: number }
 ): { x: number; y: number; z: number } {
   const t = v.x;
   const n = v.y;
@@ -332,7 +332,7 @@ export function mat4ApplyDirection(
 export function mat4TransformAABB(
   out: Float32Array | { [i: number]: number },
   local: ArrayLike<number>,
-  m: Float32Array,
+  m: ArrayLike<number>
 ): void {
   out[0] = out[3] = m[12]!;
   out[1] = out[4] = m[13]!;
@@ -355,8 +355,8 @@ export function mat4TransformAABB(
 
 export function mat4TransformPoint(
   out: { x: number; y: number; z: number },
-  m: Float32Array,
-  p: { x: number; y: number; z: number },
+  m: ArrayLike<number>,
+  p: { x: number; y: number; z: number }
 ): void {
   const a = p.x;
   const i = p.y;
@@ -367,14 +367,14 @@ export function mat4TransformPoint(
   out.z = (m[2]! * a + m[6]! * i + m[10]! * o + m[14]!) * w;
 }
 
-export function mat4MaxColumnScale(m: Float32Array): number {
+export function mat4MaxColumnScale(m: ArrayLike<number>): number {
   const c0 = m[0]! * m[0]! + m[1]! * m[1]! + m[2]! * m[2]!;
   const c1 = m[4]! * m[4]! + m[5]! * m[5]! + m[6]! * m[6]!;
   const c2 = m[8]! * m[8]! + m[9]! * m[9]! + m[10]! * m[10]!;
   return Math.sqrt(Math.max(c0, c1, c2));
 }
 
-export function mat4Transpose(out: Float32Array, a: Float32Array): Float32Array {
+export function mat4Transpose(out: Float32Array, a: ArrayLike<number>): Float32Array {
   if (out === a) {
     const n = a[1]!;
     const r = a[2]!;
@@ -417,8 +417,8 @@ export function mat4Transpose(out: Float32Array, a: Float32Array): Float32Array 
 
 export function mat4Scale(
   out: Float32Array,
-  a: Float32Array,
-  v: { x: number; y: number; z: number } | ArrayLike<number>,
+  a: ArrayLike<number>,
+  v: { x: number; y: number; z: number } | ArrayLike<number>
 ): Float32Array {
   let r: number;
   let s: number;
@@ -453,7 +453,7 @@ export function mat4Scale(
   return out;
 }
 
-export function mat4RotateX(out: Float32Array, a: Float32Array, rad: number): Float32Array {
+export function mat4RotateX(out: Float32Array, a: ArrayLike<number>, rad: number): Float32Array {
   const r = Math.sin(rad);
   const s = Math.cos(rad);
   const a4 = a[4]!;
@@ -485,7 +485,7 @@ export function mat4RotateX(out: Float32Array, a: Float32Array, rad: number): Fl
   return out;
 }
 
-export function mat4RotateY(out: Float32Array, a: Float32Array, rad: number): Float32Array {
+export function mat4RotateY(out: Float32Array, a: ArrayLike<number>, rad: number): Float32Array {
   const r = Math.sin(rad);
   const s = Math.cos(rad);
   const a0 = a[0]!;
@@ -517,7 +517,7 @@ export function mat4RotateY(out: Float32Array, a: Float32Array, rad: number): Fl
   return out;
 }
 
-export function mat4RotateZ(out: Float32Array, a: Float32Array, rad: number): Float32Array {
+export function mat4RotateZ(out: Float32Array, a: ArrayLike<number>, rad: number): Float32Array {
   const r = Math.sin(rad);
   const s = Math.cos(rad);
   const a0 = a[0]!;
@@ -556,7 +556,7 @@ export function mat4Ortho(
   bottom: number,
   top: number,
   near: number,
-  far: number,
+  far: number
 ): Float32Array {
   const o = 1 / (left - right);
   const _ = 1 / (bottom - top);
@@ -584,7 +584,7 @@ export function mat4Create(): Float32Array {
   return mat4Identity();
 }
 
-export function mat4Clone(a: Float32Array | ArrayLike<number>): Float32Array {
+export function mat4Clone(a: ArrayLike<number>): Float32Array {
   const t = new Float32Array(16);
   for (let i = 0; i < 16; i++) t[i] = a[i]!;
   return t;
@@ -633,7 +633,7 @@ export function vec3Max(out: Float32Array, a: ArrayLike<number>, b: ArrayLike<nu
 export function vec3TransformMat4(
   out: Float32Array,
   a: ArrayLike<number>,
-  m: ArrayLike<number>,
+  m: ArrayLike<number>
 ): Float32Array {
   const r = a[0]!;
   const s = a[1]!;
@@ -654,8 +654,8 @@ export function quatCreate(): Float32Array {
 
 export function mat4Translate(
   out: Float32Array,
-  a: Float32Array,
-  v: { x: number; y: number; z: number } | ArrayLike<number>,
+  a: ArrayLike<number>,
+  v: { x: number; y: number; z: number } | ArrayLike<number>
 ): Float32Array {
   let m: number;
   let g: number;
@@ -710,7 +710,7 @@ export function aabbExtentLength(
   z0: number,
   x1: number,
   y1: number,
-  z1: number,
+  z1: number
 ): number {
   const dx = x1 - x0;
   const dy = y1 - y0;
@@ -725,7 +725,7 @@ export function aabbToBoundingSphere(
   z0: number,
   x1: number,
   y1: number,
-  z1: number,
+  z1: number
 ): Float32Array {
   out[0] = 0.5 * (x0 + x1);
   out[1] = 0.5 * (y0 + y1);

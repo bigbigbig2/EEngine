@@ -45,11 +45,11 @@ const resetCamera = element<HTMLButtonElement>("reset-camera");
 
 const scene = new Scene();
 const camera = new PerspectiveCamera();
-camera.fov_degrees = 45;
+camera.fovDegrees = 45;
 camera.near = 0.001;
 camera.far = 10;
-camera.transform.position.set(-0.045, 0.052, 0.058);
-camera.transform.lookAt({ x: 0, y: 0.033, z: 0 });
+camera.position.set(-0.045, 0.052, 0.058);
+camera.lookAt({ x: 0, y: 0.033, z: 0 });
 const orbit = new OrbitControls(camera, canvas);
 orbit.target.set(0, 0.033, 0);
 orbit.enableDamping = true;
@@ -109,7 +109,7 @@ function diagnosticReport() {
       planes: source.directory.planes.map((plane) => ({ semantic: plane.semantic, target: plane.target }))
     })),
     camera: {
-      position: [camera.transform.position.x, camera.transform.position.y, camera.transform.position.z],
+      position: [camera.position.x, camera.position.y, camera.position.z],
       target: [orbit.target.x, orbit.target.y, orbit.target.z]
     },
     renderState: renderer
@@ -240,8 +240,8 @@ function updateExposure(): void {
 }
 
 function resetView(): void {
-  camera.transform.position.set(-0.045, 0.052, 0.058);
-  camera.transform.lookAt({ x: 0, y: 0.033, z: 0 });
+  camera.position.set(-0.045, 0.052, 0.058);
+  camera.lookAt({ x: 0, y: 0.033, z: 0 });
   camera.update();
   orbit.target.set(0, 0.033, 0);
   orbit.reset();
@@ -513,14 +513,14 @@ if (diagnosticHost) {
     report: () => lastReport ? { ...lastReport, disposed, teardown, failure } : diagnosticReport(),
     release: releaseDiagnostic,
     setCamera(position, target, cut) {
-      camera.transform.position.set(...position);
+      camera.position.set(...position);
       orbit.target.set(...target);
       orbit.reset();
       camera.update();
       if (cut) renderer?.invalidateTemporalHistory();
     },
     closeView() {
-      camera.transform.position.set(-0.024, 0.043, 0.034);
+      camera.position.set(-0.024, 0.043, 0.034);
       orbit.target.set(0, 0.033, 0);
       orbit.reset();
       camera.update();

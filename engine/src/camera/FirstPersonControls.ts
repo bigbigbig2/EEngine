@@ -112,6 +112,7 @@ export class FirstPersonControls {
 
   // 状态保存与复位备份
   private readonly initialPosition = new Vec3();
+  private readonly worldPosition = new Vec3();
   private initialLat = 0;
   private initialLon = 0;
 
@@ -270,7 +271,7 @@ export class FirstPersonControls {
    * 保存当前位置与朝向作为复位基准。
    */
   saveState(): void {
-    this.initialPosition.copy(this.camera.transform.position);
+    this.initialPosition.copy(this.camera.getWorldPosition(this.worldPosition));
     this.initialLat = this.lat;
     this.initialLon = this.lon;
   }
@@ -280,7 +281,7 @@ export class FirstPersonControls {
    */
   reset(): void {
     this.stop();
-    this.camera.transform.position.copy(this.initialPosition);
+    this.camera.setWorldPosition(this.initialPosition);
     this.lat = this.initialLat;
     this.lon = this.initialLon;
     this.targetLat = this.initialLat;
@@ -294,9 +295,9 @@ export class FirstPersonControls {
    */
   lookAt(x: number | { x: number; y: number; z: number } | Vec3, y?: number, z?: number): this {
     if (typeof x === "object") {
-      this.camera.transform.lookAt(x);
+      this.camera.lookAt(x);
     } else {
-      this.camera.transform.lookAt({ x, y: y ?? 0, z: z ?? 0 });
+      this.camera.lookAt({ x, y: y ?? 0, z: z ?? 0 });
     }
     this.setOrientation();
     this.dispatch("change");
@@ -307,7 +308,7 @@ export class FirstPersonControls {
    * 从当前相机的朝向同步经纬角状态（Yaw/Pitch）。
    */
   setOrientation(): void {
-    const forward = this.camera.transform.forward;
+    const forward = this.camera.forward;
     const radius = Math.hypot(forward.x, forward.y, forward.z);
     if (radius <= EPS) {
       this.lat = 0;
@@ -332,9 +333,9 @@ export class FirstPersonControls {
       return false;
     }
 
-    const oldX = this.camera.transform.position.x;
-    const oldY = this.camera.transform.position.y;
-    const oldZ = this.camera.transform.position.z;
+    const oldX = this.camera.getWorldPosition(this.worldPosition).x;
+    const oldY = this.camera.getWorldPosition(this.worldPosition).y;
+    const oldZ = this.camera.getWorldPosition(this.worldPosition).z;
 
     let drive = (this.keyForward ? 1 : 0) - (this.keyBackward ? 1 : 0);
     let lookMove = (this.pointerForward ? 1 : 0) - (this.pointerBackward ? 1 : 0);
@@ -356,7 +357,7 @@ export class FirstPersonControls {
     let forwardSpeed = effectiveBaseSpeed;
 
     if (this.heightSpeed) {
-      const y = clamp(this.camera.transform.position.y, this.heightMin, this.heightMax);
+      const y = clamp(this.camera.getWorldPosition(this.worldPosition).y, this.heightMin, this.heightMax);
       forwardSpeed += (y - this.heightMin) * this.heightCoef;
     }
 
@@ -395,9 +396,11 @@ export class FirstPersonControls {
     const damping = clamp(this.dampingFactor, 0.01, 1);
     this.velocity.lerp(this.targetVelocity, damping);
 
-    this.camera.transform.position.x += this.velocity.x * delta;
-    this.camera.transform.position.y += this.velocity.y * delta;
-    this.camera.transform.position.z += this.velocity.z * delta;
+    this.camera.setWorldPosition({
+      x: oldX + this.velocity.x * delta,
+      y: oldY + this.velocity.y * delta,
+      z: oldZ + this.velocity.z * delta
+    });
 
     // 视角旋转计算
     let verticalLookRatio = 1;
@@ -447,9 +450,9 @@ export class FirstPersonControls {
 
     const changed =
       Math.hypot(
-        oldX - this.camera.transform.position.x,
-        oldY - this.camera.transform.position.y,
-        oldZ - this.camera.transform.position.z
+        oldX - this.camera.getWorldPosition(this.worldPosition).x,
+        oldY - this.camera.getWorldPosition(this.worldPosition).y,
+        oldZ - this.camera.getWorldPosition(this.worldPosition).z
       ) > EPS ||
       Math.abs(this.velocity.x) > 1e-4 ||
       Math.abs(this.velocity.y) > 1e-4 ||
@@ -471,9 +474,9 @@ export class FirstPersonControls {
       finalPhi = mapLinear(finalPhi, 0, Math.PI, this.verticalMin, this.verticalMax);
     }
 
-    const posX = this.camera.transform.position.x;
-    const posY = this.camera.transform.position.y;
-    const posZ = this.camera.transform.position.z;
+    const posX = this.camera.getWorldPosition(this.worldPosition).x;
+    const posY = this.camera.getWorldPosition(this.worldPosition).y;
+    const posZ = this.camera.getWorldPosition(this.worldPosition).z;
 
     this.targetPosition.set(
       posX + Math.sin(finalPhi) * Math.sin(finalTheta),
@@ -481,7 +484,7 @@ export class FirstPersonControls {
       posZ + Math.sin(finalPhi) * Math.cos(finalTheta)
     );
 
-    this.camera.transform.lookAt(this.targetPosition);
+    this.camera.lookAt(this.targetPosition);
     this.camera.update();
   }
 

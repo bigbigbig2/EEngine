@@ -1,3 +1,5 @@
+import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
+import { Node3D } from "../../.test-dist/scene/Node3D.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -113,20 +115,20 @@ test("new View seeds previous camera from the uploaded current camera within its
 
 test("GPUCameraState can update its CPU mirror without a separate GPU submission", () => {
   const mirror = Object.create(GPUCameraState.prototype);
-  let copiedCamera;
-  mirror.cameraValue = {
-    copy(value) {
-      copiedCamera = value;
-    }
-  };
+  mirror.cameraValue = new PerspectiveCamera();
   mirror.viewportOffset = new Float32Array(2);
   mirror.viewProjection = new Float32Array(16);
   mirror.currentProjection = new Float32Array(16);
   mirror.currentInverseProjection = new Float32Array(16);
   mirror.currentInverseView = new Float32Array(16);
   mirror.currentInverseViewProjection = new Float32Array(16);
+  const parent = new Node3D();
+  parent.position.set(3, 2, -1);
+  const camera = new PerspectiveCamera();
+  parent.add(camera);
+  camera.position.set(1, 0, 4);
   const source = {
-    camera: { id: 7 },
+    camera,
     viewportOffset: new Float32Array([0.2, -0.3]),
     viewProjection: Float32Array.from({ length: 16 }, (_, index) => index + 1),
     currentProjection: Float32Array.from({ length: 16 }, (_, index) => index + 17),
@@ -135,10 +137,11 @@ test("GPUCameraState can update its CPU mirror without a separate GPU submission
     currentInverseViewProjection: Float32Array.from({ length: 16 }, (_, index) => index + 65)
   };
   mirror.copyCpu(source);
-  assert.equal(copiedCamera, source.camera);
+  assert.deepEqual([...mirror.cameraValue.worldMatrix], [...source.camera.worldMatrix]);
+  assert.equal(mirror.cameraValue.parent, null);
   assert.deepEqual([...mirror.viewportOffset], [...source.viewportOffset]);
-  assert.deepEqual([...mirror.view_projection_matrix], [...source.viewProjection]);
-  assert.deepEqual([...mirror.projection_matrix], [...source.currentProjection]);
+  assert.deepEqual([...mirror.viewProjectionMatrix], [...source.viewProjection]);
+  assert.deepEqual([...mirror.projectionMatrix], [...source.currentProjection]);
   assert.deepEqual([...mirror.currentInverseProjection], [...source.currentInverseProjection]);
   assert.deepEqual([...mirror.currentInverseView], [...source.currentInverseView]);
   assert.deepEqual([...mirror.currentInverseViewProjection], [...source.currentInverseViewProjection]);

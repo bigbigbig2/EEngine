@@ -65,19 +65,19 @@ test("fitted geometry remains in the frustum through close approach, orbit and t
       [0, 1.55],
       [0, -1.55],
     ]) {
-      camera.transform.position.set(
+      camera.position.set(
         center.x + distance * Math.sin(yaw) * Math.cos(pitch),
         center.y + distance * Math.sin(pitch),
         center.z + distance * Math.cos(yaw) * Math.cos(pitch),
       );
-      camera.transform.lookAt(center);
+      camera.lookAt(center);
       camera.update();
       assert.ok(
         camera.frustum.every(Number.isFinite),
         "production PerspectiveCamera disables the infinite far plane",
       );
       const ndc = { x: 0, y: 0, z: 0 };
-      mat4TransformPoint(ndc, camera.view_projection_matrix, center);
+      mat4TransformPoint(ndc, camera.viewProjectionMatrix, center);
       assert.ok(
         Math.abs(ndc.x) < 1e-3 && Math.abs(ndc.y) < 1e-3 && ndc.z > 0 && ndc.z < 1,
         "rendered center is inside clip space",

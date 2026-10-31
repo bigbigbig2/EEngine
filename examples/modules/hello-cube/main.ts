@@ -26,7 +26,7 @@ const resetCamera = element<HTMLButtonElement>("reset-camera");
 const camera = new PerspectiveCamera();
 camera.near = 0.05;
 camera.far = 100;
-camera.fov_degrees = 42;
+camera.fovDegrees = 42;
 
 const orbit = new OrbitControls(camera, canvas);
 orbit.enableDamping = true;
@@ -34,8 +34,8 @@ orbit.dampingFactor = 0.08;
 orbit.minDistance = 4.5;
 orbit.maxDistance = 24;
 orbit.target.set(0, 0.8, 0);
-camera.transform.position.set(8.5, 6.2, 9.5);
-camera.transform.lookAt({ x: 0, y: 0.8, z: 0 });
+camera.position.set(8.5, 6.2, 9.5);
+camera.lookAt({ x: 0, y: 0.8, z: 0 });
 camera.update();
 orbit.reset();
 
@@ -72,8 +72,8 @@ function resize(): void {
 }
 
 function resetCameraView(): void {
-  camera.transform.position.set(8.5, 6.2, 9.5);
-  camera.transform.lookAt({ x: 0, y: 0.8, z: 0 });
+  camera.position.set(8.5, 6.2, 9.5);
+  camera.lookAt({ x: 0, y: 0.8, z: 0 });
   camera.update();
   orbit.target.set(0, 0.8, 0);
   orbit.reset();

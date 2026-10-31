@@ -20,15 +20,15 @@ test("instance default, explicit off and public Scene changes retain distinct se
   const scene = new Scene(),
     mesh = Mesh.from(new BoxGeometry(), new StandardMaterial());
   scene.add(mesh);
-  const revision = scene.change_revision;
+  const revision = scene.changeRevision;
   mesh.castShadow = false;
   mesh.receiveShadow = false;
   assert.deepEqual(scene.changesSince(revision).changedMeshShadowSemantics, [mesh]);
   assert.equal(instanceShadowFlagsFromExtras(mesh.clone()), 0);
   scene.remove(mesh);
-  const detachedRevision = scene.change_revision;
+  const detachedRevision = scene.changeRevision;
   mesh.castShadow = true;
-  assert.equal(scene.change_revision, detachedRevision);
+  assert.equal(scene.changeRevision, detachedRevision);
 });
 
 test("world page storage modulo preserves signed identity and mip plane separation", () => {

@@ -147,7 +147,7 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
       scene.add(Mesh.from(geometry, material));
       const sun = new DirectionalLight();
       sun.intensity = 2;
-      sun.forward = [0.3, -1, -0.4];
+      sun.setDirection([0.3, -1, -0.4]);
       scene.add(sun);
       const point = new PointLight();
       point.intensity = 2;
@@ -160,8 +160,8 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
       await renderer.uploadPackedScene(scene, adapted.source);
       const camera = new PerspectiveCamera();
       camera.aspect = 192 / 128;
-      camera.transform.position.set(0, 0, 4);
-      camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+      camera.position.set(0, 0, 4);
+      camera.lookAt({ x: 0, y: 0, z: 0 });
       camera.update();
       const prepare = renderer._surface.prepareFrameNow.bind(renderer._surface);
       renderer._surface.prepareFrameNow = (input, ...rest) => {
@@ -393,7 +393,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
     return Mesh.from(geometry, material, matrix);
   });
-  scene.add(meshes);
+  scene.add(...meshes);
   for (let index = 0; index < 8; index++) {
     const light = new PointLight();
     light.intensity = 2;
@@ -403,13 +403,13 @@ export async function runNativeSurfaceProductionGpuOracle(
   }
   const sun = new DirectionalLight();
   sun.intensity = 2;
-  sun.forward = [0.3, -1, -0.4];
+  sun.setDirection([0.3, -1, -0.4]);
   scene.add(sun);
   const camera = new PerspectiveCamera();
   camera.aspect = 384 / 224;
-  camera.fov_degrees = 60;
-  camera.transform.position.set(0, 0.5, 7);
-  camera.transform.lookAt({ x: 0, y: 0.5, z: 0 });
+  camera.fovDegrees = 60;
+  camera.position.set(0, 0.5, 7);
+  camera.lookAt({ x: 0, y: 0.5, z: 0 });
   camera.update();
   const buffers = [];
   let capture = null;
@@ -919,7 +919,7 @@ export async function runNativeSurfaceProductionGpuOracle(
                 coverage: {
                   publication: world.nativeMaterials.publication,
                   classIndex: route.classIndex,
-                  view: camera.view_matrix.elements ?? camera.view_matrix,
+                  view: camera.viewMatrix.elements ?? camera.viewMatrix,
                   camera: [-2.4, 0, 4],
                   coneWidth: 0.001,
                   coneSpread: 0.001
@@ -966,7 +966,7 @@ export async function runNativeSurfaceProductionGpuOracle(
                     directory: queryScene.materials.directory,
                     binIndex: bin.index,
                     output,
-                    view: camera.view_matrix.elements ?? camera.view_matrix,
+                    view: camera.viewMatrix.elements ?? camera.viewMatrix,
                     camera: [-2.4, 0, 4],
                     coneWidth: 0.001,
                     coneSpread: 0.001
@@ -1027,7 +1027,7 @@ export async function runNativeSurfaceProductionGpuOracle(
           rayCount: 1,
           resultByteOffset: 48,
           output,
-          view: camera.view_matrix,
+          view: camera.viewMatrix,
           camera: [-2.4, 0, 4],
           coneWidth: 0.001,
           coneSpread: 0.001
@@ -1125,7 +1125,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         // command. Its GPU copy would otherwise silently keep pre-edit truth.
         const stale = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
         completeBatch.encode(stale);
-        const moved = Float32Array.from(meshes[0].transform_global.matrix);
+        const moved = Float32Array.from(meshes[0].worldMatrix);
         moved[12] += 0.02;
         renderer.patchInstances(
           world.instanceHandle,
@@ -1168,7 +1168,7 @@ export async function runNativeSurfaceProductionGpuOracle(
           rayCount: 1,
           resultByteOffset: 48,
           output,
-          view: camera.view_matrix,
+          view: camera.viewMatrix,
           camera: [-2.4, 0, 4],
           coneWidth: 0.001,
           coneSpread: 0.001
@@ -1471,7 +1471,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       });
       device.queue.writeTexture({ texture: prediction }, new Float32Array([1]), {}, [1, 1]);
       const owner = renderer.graphics.current_hzb_recheck;
-      const originalTransform = Float32Array.from(meshes[0].transform_global.matrix);
+      const originalTransform = Float32Array.from(meshes[0].worldMatrix);
       const predict = owner.predict.bind(owner);
       const forcedView = prediction.createView();
       owner.predict = (encoder, prepared, _view, previousClip) => {
@@ -1494,8 +1494,8 @@ export async function runNativeSurfaceProductionGpuOracle(
                 transforms: { indices: new Uint32Array([0]), transforms: movedTransform }
               });
             }
-            camera.transform.position.set(offset, 0.5, 7);
-            camera.transform.lookAt({ x: 0, y: 0.5, z: 0 });
+            camera.position.set(offset, 0.5, 7);
+            camera.lookAt({ x: 0, y: 0.5, z: 0 });
             await tick();
             await inspect();
             owner.predict = (encoder, prepared, _view, previousClip) =>
@@ -1543,8 +1543,8 @@ export async function runNativeSurfaceProductionGpuOracle(
       } finally {
         owner.predict = predict;
         prediction.destroy();
-        camera.transform.position.set(0, 0.5, 7);
-        camera.transform.lookAt({ x: 0, y: 0.5, z: 0 });
+        camera.position.set(0, 0.5, 7);
+        camera.lookAt({ x: 0, y: 0.5, z: 0 });
         renderer.queuePackedScenePatch(scene, {
           frameId: renderer.frame_count,
           transforms: { indices: new Uint32Array([0]), transforms: originalTransform }
@@ -1557,7 +1557,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       const runtime = renderer.graphics.render_world.runtime(scene);
       const generation = renderer._vsmGeneration.currentGeneration;
       const snapshot = renderer._vsmDepthBounds.snapshots;
-      const directOriginal = Float32Array.from(meshes[0].transform_global.matrix);
+      const directOriginal = Float32Array.from(meshes[0].worldMatrix);
       const moved = directOriginal.slice();
       moved[12] += 0.02;
       const patch = GPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
@@ -1654,8 +1654,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     camera.aspect = 2;
     await tick();
     const resized = await inspect();
-    camera.transform.position.set(0.25, 0.5, 7);
-    camera.transform.lookAt({ x: 0, y: 0.5, z: 0 });
+    camera.position.set(0.25, 0.5, 7);
+    camera.lookAt({ x: 0, y: 0.5, z: 0 });
     await tick();
     const moved = await inspect();
     renderer.invalidateTemporalHistory();
@@ -1967,8 +1967,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     check(errors.length === 0, `Production WebGPU errors: ${errors.join(" | ")}`);
     const alternateScene = new Scene();
     alternateScene.add(
-      meshes.map((mesh, index) =>
-        Mesh.from(geometry, materials[index], Float32Array.from(mesh.transform_global.matrix))
+      ...meshes.map((mesh, index) =>
+        Mesh.from(geometry, materials[index], Float32Array.from(mesh.worldMatrix))
       )
     );
     const alternateLight = new PointLight();

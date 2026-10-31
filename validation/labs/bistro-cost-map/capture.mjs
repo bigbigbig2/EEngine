@@ -57,7 +57,7 @@ export async function install() {
   controls.update = function () {
     const progress = renderer.frame_count - startFrame;
     const angle = progress * (trajectory === "slow" ? 0.002 : trajectory === "fast" ? 0.012 : 0);
-    camera.transform.position.set(20 + Math.sin(angle) * 50, 5, 5 - Math.cos(angle) * 50);
+    camera.position.set(20 + Math.sin(angle) * 50, 5, 5 - Math.cos(angle) * 50);
     this.lookAt({ x: 20, y: 5, z: 5 });
     camera.update();
   };

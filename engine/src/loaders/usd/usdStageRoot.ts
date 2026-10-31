@@ -41,6 +41,6 @@ export function composeUsdStageRootMatrix(
 
 export function applyUsdStageRootToNode(node: Node3D, rootMatrix: Float32Array): void {
   const e = mat4Identity();
-  mat4Multiply(e, rootMatrix, node.transform_local.matrix);
-  node.transform_local.fromMatrix(e);
+  mat4Multiply(e, rootMatrix, node.localMatrix);
+  node.setLocalMatrix(e);
 }

@@ -3,9 +3,9 @@
  */
 
 import { Attribute } from "../../geometry/Attribute.js";
+import { GeometryBuilder } from "../../geometry/GeometryBuilder.js";
+import { GeometryAttribute } from "../../geometry/GeometryAttribute.js";
 import { Geometry } from "../../geometry/Geometry.js";
-import { MeshletAttrName } from "../../geometry/meshletPackedAttrs.js";
-import { niFromGeometry } from "../../geometry/niMeshlets.js";
 import { DrawSide } from "../../material/enums.js";
 import { StandardMaterial } from "../../material/StandardMaterial.js";
 import { Mesh } from "../../scene/Mesh.js";
@@ -66,17 +66,17 @@ export function gatherIndexedAttrUsd(
 }
 
 export function deindexUsdGeometry(
-  geometry: Geometry,
+  geometry: GeometryBuilder,
   positions: Float32Array,
   normals: Float32Array | null,
 ): void {
   geometry.index = null;
-  const position = Attribute.from(positions, 3, MeshletAttrName.Position);
-  geometry.removeAttribute(MeshletAttrName.Position);
+  const position = Attribute.from(positions, 3, GeometryAttribute.Position);
+  geometry.removeAttribute(GeometryAttribute.Position);
   geometry.addAttribute(position);
   if (normals) {
-    const normal = Attribute.from(normals, 3, MeshletAttrName.Normal);
-    geometry.removeAttribute(MeshletAttrName.Normal);
+    const normal = Attribute.from(normals, 3, GeometryAttribute.Normal);
+    geometry.removeAttribute(GeometryAttribute.Normal);
     geometry.addAttribute(normal);
   }
 }
@@ -94,7 +94,7 @@ export function buildUsdMeshNode(
   if (!faceVertexCountsRaw || !faceVertexIndicesRaw || !pointsRaw) {
     const node = new Node3D();
     node.name = name;
-    node.transform_local.fromMatrix(localXform);
+    node.setLocalMatrix(localXform);
     return node;
   }
 
@@ -113,8 +113,8 @@ export function buildUsdMeshNode(
 
   const positionSource = toFloat32Array(points);
   const { indices } = triangulateFaces(faceVertexCounts, faceVertexIndices);
-  const geometry = new Geometry();
-  geometry.addAttribute(Attribute.from(positionSource, 3, MeshletAttrName.Position));
+  const geometry = new GeometryBuilder();
+  geometry.addAttribute(Attribute.from(positionSource, 3, GeometryAttribute.Position));
   geometry.index = Attribute.from(indices, 1, "index");
 
   const normalsRaw = getAttrDefault(specs, path, "normals");
@@ -124,7 +124,7 @@ export function buildUsdMeshNode(
       const expandedNormals = expandFaceVaryingAttr(faceVertexCounts, normals, 3);
       deindexUsdGeometry(geometry, gatherIndexedAttrUsd(indices, positionSource, 3), expandedNormals);
     } else {
-      geometry.addAttribute(Attribute.from(normals, 3, MeshletAttrName.Normal));
+      geometry.addAttribute(Attribute.from(normals, 3, GeometryAttribute.Normal));
     }
   }
 
@@ -139,11 +139,11 @@ export function buildUsdMeshNode(
     }
     if (interpolation === "faceVarying") {
       st = expandFaceVaryingAttr(faceVertexCounts, st, 2);
-      if (!geometry.getAttribute(MeshletAttrName.Normal)) {
+      if (!geometry.getAttribute(GeometryAttribute.Normal)) {
         deindexUsdGeometry(geometry, gatherIndexedAttrUsd(indices, positionSource, 3), null);
       }
     }
-    geometry.addAttribute(Attribute.from(st, 2, MeshletAttrName.Uv0));
+    geometry.addAttribute(Attribute.from(st, 2, GeometryAttribute.Uv0));
   }
 
   const binding = specs[path + ".material:binding"];
@@ -162,8 +162,10 @@ export function buildUsdMeshNode(
 
   const mesh = new Mesh();
   mesh.name = name;
-  mesh.geometry = niFromGeometry(geometry);
+  geometry.ensureNormals();
+  geometry.computeTangents();
+  mesh.geometry = new Geometry(geometry.toSourceGeometry({ sourceId: path }));
   mesh.material = material;
-  mesh.transform_local.fromMatrix(localXform);
+  mesh.setLocalMatrix(localXform);
   return mesh;
 }

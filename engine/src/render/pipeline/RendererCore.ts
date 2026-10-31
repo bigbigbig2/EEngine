@@ -198,7 +198,7 @@ export interface RendererInitializeOptions {
 }
 
 function createPackedHierarchyView(camera: PerspectiveCamera, viewportHeight: number): GeometryHierarchyView {
-  const matrix = camera.transform.matrix;
+  const matrix = camera.worldMatrix;
   const planes: [number, number, number, number][] = [];
   for (let index = 0; index < 6; index++) {
     const offset = index * 4;
@@ -213,7 +213,7 @@ function createPackedHierarchyView(camera: PerspectiveCamera, viewportHeight: nu
     kind: "perspective",
     cameraPosition: [matrix[12]!, matrix[13]!, matrix[14]!],
     viewportHeight,
-    verticalFovRadians: camera.fov,
+    verticalFovRadians: camera.fovRadians,
     nearPlane: camera.near,
     frustumPlanes: planes
   };
@@ -260,7 +260,7 @@ function refreshProductSceneSourceForRecovery(
   const flags = new Uint32Array(source.count);
   for (let index = 0; index < meshes.length; index++) {
     const mesh = meshes[index]!;
-    currentTransforms.set(mesh.transform_global.matrix, index * 16);
+    currentTransforms.set(mesh.worldMatrix, index * 16);
     const materialIndex = source.materials.indexOf(mesh.material as StandardMaterial);
     if (materialIndex < 0) throw new Error("Product recovery material is outside the published dictionary");
     materialIndices[index] = materialIndex;
@@ -2854,8 +2854,8 @@ export class Renderer {
       }
       this._frameCoordinator.onFrameAvailable.send0();
     };
-    const capturedCamera = Array.from(camera.transform.matrix);
-    const capturedProjection = Array.from(camera.projection_matrix);
+    const capturedCamera = Array.from(camera.worldMatrix);
+    const capturedProjection = Array.from(camera.projectionMatrix);
     const resume = (result: IteratorResult<Promise<void>, boolean>): void => {
       if (result.done) {
         this._scgiPending = false;
@@ -2869,8 +2869,8 @@ export class Renderer {
           // cancellation. Never submit the old view together with new CPU facts.
           if (
             !cancelled &&
-            (capturedCamera.some((value, index) => value !== camera.transform.matrix[index]) ||
-              capturedProjection.some((value, index) => value !== camera.projection_matrix[index]))
+            (capturedCamera.some((value, index) => value !== camera.worldMatrix[index]) ||
+              capturedProjection.some((value, index) => value !== camera.projectionMatrix[index]))
           ) {
             this.cancelScgiPreparation();
           }
@@ -2925,7 +2925,7 @@ export class Renderer {
     }
     const runtime = this._graphics.render_world_if_created?.runtime(scene);
     if (!runtime) {
-      if (scene.instance_count !== 0) throw new Error("Scene has no GPU Render World publication");
+      if (scene.instanceCount !== 0) throw new Error("Scene has no GPU Render World publication");
       return this.renderEmptyScene();
     }
     // Resolve pending material edits before deciding whether any lit receiver
@@ -2998,7 +2998,7 @@ export class Renderer {
     const streaming = this._virtualProductScenes.get(scene)?.streamingRuntime;
     if (streaming) {
       const previous = this._streamingCameraMatrices.get(scene);
-      const current = Float32Array.from(camera.view_projection_matrix);
+      const current = Float32Array.from(camera.viewProjectionMatrix);
       let delta = previous === undefined ? Infinity : 0;
       if (previous)
         for (let i = 0; i < 16; i++) delta = Math.max(delta, Math.abs(current[i]! - previous[i]!));
@@ -3108,7 +3108,7 @@ export class Renderer {
       environmentGeneration = this._environmentRuntime?.record(
         command.gpu_encoder,
         scene.physical_environment.snapshot(),
-        [camera.transform.matrix[12]!, camera.transform.matrix[13]!, camera.transform.matrix[14]!]
+        [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!]
       );
       if (environmentGeneration !== undefined && environmentGeneration !== null) {
         this._environmentRuntime!.writeParameters((buffer, data) =>
@@ -3150,8 +3150,8 @@ export class Renderer {
       const giSettings = this._scgiSettings;
       let scgiFrame: ScgiRendererFrame | null = null;
       if (giSettings.enabled && hasLit) {
-        const capturedCamera = Array.from(camera.transform.matrix);
-        const capturedProjection = Array.from(camera.projection_matrix);
+        const capturedCamera = Array.from(camera.worldMatrix);
+        const capturedProjection = Array.from(camera.projectionMatrix);
         this._scgi ??= new ScgiRenderer(this._graphics, this.deviceEpoch);
         const productScene = this._virtualProductScenes.get(scene);
         const products =
@@ -3205,8 +3205,8 @@ export class Renderer {
         }
         viewPrepare = command.diagnostics?.beginCpu(11, null, 2);
         if (
-          capturedCamera.some((value, index) => value !== camera.transform.matrix[index]) ||
-          capturedProjection.some((value, index) => value !== camera.projection_matrix[index])
+          capturedCamera.some((value, index) => value !== camera.worldMatrix[index]) ||
+          capturedProjection.some((value, index) => value !== camera.projectionMatrix[index])
         ) {
           throw new Error("Camera changed during SCGI preparation; retry the frame");
         }
@@ -3220,9 +3220,9 @@ export class Renderer {
       const identityHistory = this._temporal.histories.state("identity");
       const colorHistory = this._temporal.histories.state("color");
       const cameraPosition: [number, number, number] = [
-        camera.transform.matrix[12]!,
-        camera.transform.matrix[13]!,
-        camera.transform.matrix[14]!
+        camera.worldMatrix[12]!,
+        camera.worldMatrix[13]!,
+        camera.worldMatrix[14]!
       ];
       const sunDirection = scene.physical_environment.snapshot().sunDirectionWorld;
       const vsmEnabled =
@@ -3240,8 +3240,8 @@ export class Renderer {
         command,
         frameIndex,
         JSON.stringify([
-          ...camera.view_projection_matrix,
-          scene.change_revision,
+          ...camera.viewProjectionMatrix,
+          scene.changeRevision,
           runtime.shadingPublication.revision,
           width,
           height,
@@ -3251,8 +3251,8 @@ export class Renderer {
       if (refinement && streaming) {
         refinement.begin(
           JSON.stringify([
-            ...camera.view_projection_matrix,
-            scene.change_revision,
+            ...camera.viewProjectionMatrix,
+            scene.changeRevision,
             scene.lights.version,
             scene.physical_environment.revision,
             runtime.shadingPublication.revision,
@@ -3318,8 +3318,8 @@ export class Renderer {
         height,
         width === this._output_resolution.x && height === this._output_resolution.y ? "native" : "upscale",
         {
-          view: camera.view_matrix,
-          projection: seedCamera.projection_matrix,
+          view: camera.viewMatrix,
+          projection: seedCamera.projectionMatrix,
           inverseView: seedCamera.view_matrix_inverse,
           inverseProjection: seedCamera.projection_matrix_inverse,
           jitter: frameJitter,
@@ -3341,7 +3341,7 @@ export class Renderer {
           jitter: frameJitter,
           cameraNear: camera.near,
           cameraFar: camera.far,
-          cameraFovY: camera.fov,
+          cameraFovY: camera.fovRadians,
           cameraInfiniteFar: camera.isInfiniteFar,
           frameTimeMs: Math.max(0, timeDeltaSeconds * 1000),
           reset: !colorHistory.readValid || !this._temporalSeed.frame.previousValid,
@@ -3377,7 +3377,7 @@ export class Renderer {
           this.packed_visibility_hzb_enabled &&
           runtime.virtualGeometry !== null &&
           this.packed_visibility_current_hzb_late_recheck_enabled
-            ? packedPreviousHzb(hzb, view.gpu_previous_camera_state.view_projection_matrix)
+            ? packedPreviousHzb(hzb, view.gpu_previous_camera_state.viewProjectionMatrix)
             : null,
         demandFrameRevisionLow: frameIndex >>> 0,
         streamingRuntime: streaming ?? undefined,
@@ -3439,12 +3439,12 @@ export class Renderer {
                   (camera.far * camera.near) / (camera.far - camera.near)
                 ],
             projection: [
-              view.gpu_camera_state.projection_matrix[0]!,
-              view.gpu_camera_state.projection_matrix[5]!,
-              -view.gpu_camera_state.projection_matrix[8]!,
-              -view.gpu_camera_state.projection_matrix[9]!
+              view.gpu_camera_state.projectionMatrix[0]!,
+              view.gpu_camera_state.projectionMatrix[5]!,
+              -view.gpu_camera_state.projectionMatrix[8]!,
+              -view.gpu_camera_state.projectionMatrix[9]!
             ],
-            view: camera.view_matrix
+            view: camera.viewMatrix
           },
           frameIndex,
           deviceEpoch: this.deviceEpoch,

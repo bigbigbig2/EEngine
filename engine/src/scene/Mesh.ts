@@ -3,15 +3,15 @@
  */
 
 import { Node3D } from "./Node3D.js";
-import type { MeshletGeometryBase } from "../geometry/BoxGeometry.js";
+import { Geometry } from "../geometry/Geometry.js";
 import type { Material } from "../material/Material.js";
-import { mat4MaxColumnScale, mat4TransformAABB, mat4TransformPoint } from "../core/math/Mat4.js";
+import { mat4TransformAABB, mat4TransformPoint } from "../core/math/Mat4.js";
 import { deepOrRefEquals } from "../core/math/mathUtils.js";
 import { ChangeSignal } from "../core/Signal.js";
 
 export class Mesh extends Node3D {
   declare isMesh: boolean;
-  private _geometry: MeshletGeometryBase | undefined;
+  private _geometry: Geometry | undefined;
   private _material: Material | undefined;
   private _castShadow = true;
   private _receiveShadow = true;
@@ -46,22 +46,46 @@ export class Mesh extends Node3D {
   }
   readonly onGeometryChanged = new ChangeSignal<Mesh>();
   readonly onMaterialChanged = new ChangeSignal<Mesh>();
-  bounding_box: Float32Array = new Float32Array(6);
-  bounding_sphere: Float32Array = new Float32Array(4);
+  readonly #boundingBox = new Float32Array(6);
+  readonly #boundingSphere = new Float32Array(4);
   #version = 0;
+
+  get bounding_box(): Float32Array {
+    void this.worldMatrix;
+    return this.#boundingBox;
+  }
+
+  get bounding_sphere(): Float32Array {
+    void this.worldMatrix;
+    return this.#boundingSphere;
+  }
+
+  constructor(geometry?: Geometry, material?: Material) {
+    super();
+    if (geometry) {
+      this.geometry = geometry;
+    }
+    if (material) {
+      this.material = material;
+    }
+  }
 
   get version(): number {
     return this.#version;
   }
 
-  get geometry(): MeshletGeometryBase {
+  get geometry(): Geometry {
     return this._geometry!;
   }
 
-  set geometry(value: MeshletGeometryBase) {
+  set geometry(value: Geometry) {
+    if (!(value instanceof Geometry)) {
+      throw new TypeError("Mesh.geometry requires an owned Geometry version");
+    }
     if (this._geometry === value) return;
     this._geometry = value;
     this.#version++;
+    this.updateBoundsBasic();
     this.onGeometryChanged.send1(this);
   }
 
@@ -81,24 +105,18 @@ export class Mesh extends Node3D {
   }
 
   static from(
-    geometry: MeshletGeometryBase,
+    geometry: Geometry,
     material: Material,
-    transform?: Float32Array | number[] | ArrayLike<number>,
+    transform?: Float32Array | number[] | ArrayLike<number>
   ): Mesh {
     const r = new Mesh();
     r.geometry = geometry;
     r.material = material;
     if (transform !== undefined) {
-      r.transform_local.fromMatrix(transform);
+      r.setLocalMatrix(transform);
     }
     r.updateMatrices();
     return r;
-  }
-
-  override clone(): Mesh {
-    const e = new Mesh();
-    e.copy(this);
-    return e;
   }
 
   override copy(other: Mesh): void {
@@ -109,8 +127,6 @@ export class Mesh extends Node3D {
     this.castShadow = other.castShadow;
     this.receiveShadow = other.receiveShadow;
     this.name = other.name;
-    this.bounding_box.set(other.bounding_box);
-    this.bounding_sphere.set(other.bounding_sphere);
     this.#version++;
   }
 
@@ -119,37 +135,42 @@ export class Mesh extends Node3D {
       this.name === other.name &&
       deepOrRefEquals(this.geometry, other.geometry) &&
       deepOrRefEquals(this.material, other.material) &&
-      this.transform_global.equals(other.transform_global)
+      Array.from(this.worldMatrix).every((value, index) => value === other.worldMatrix[index])
     );
   }
 
-  override updateMatrices(): void {
-    super.updateMatrices();
-    this.updateBoundsBasic();
+  protected override onWorldMatrixUpdated(): void {
+    if (this._geometry) {
+      this.updateBoundsBasic();
+    }
     this.#version++;
   }
 
   updateBoundsBasic(): void {
     const geo = this.geometry;
-    const m = this.transform_global.matrix;
-    mat4TransformAABB(this.bounding_box, geo.bounding_box, m);
+    const m = this.worldMatrix;
+    mat4TransformAABB(this.#boundingBox, geo.bounds.box, m);
 
-    const sc = geo.bounding_sphere;
+    const sc = geo.bounds.sphere;
     const center = { x: sc[0]!, y: sc[1]!, z: sc[2]! };
     const out = { x: 0, y: 0, z: 0 };
     mat4TransformPoint(out, m, center);
-    const rScale = mat4MaxColumnScale(m);
-    this.bounding_sphere[0] = out.x;
-    this.bounding_sphere[1] = out.y;
-    this.bounding_sphere[2] = out.z;
-    this.bounding_sphere[3] = sc[3]! * rScale;
-  }
-
-  updateBoundsTight(): void {
-    if (!this.transform_global.rotation.roughlyEquals({ x: 0, y: 0, z: 0, w: 1 })) {
-      throw new Error("not implemented");
-    }
-    this.updateBoundsBasic();
+    // sqrt(||A||1 * ||A||inf) bounds the spectral norm even for affine shear.
+    const columnSum = Math.max(
+      Math.abs(m[0]!) + Math.abs(m[1]!) + Math.abs(m[2]!),
+      Math.abs(m[4]!) + Math.abs(m[5]!) + Math.abs(m[6]!),
+      Math.abs(m[8]!) + Math.abs(m[9]!) + Math.abs(m[10]!)
+    );
+    const rowSum = Math.max(
+      Math.abs(m[0]!) + Math.abs(m[4]!) + Math.abs(m[8]!),
+      Math.abs(m[1]!) + Math.abs(m[5]!) + Math.abs(m[9]!),
+      Math.abs(m[2]!) + Math.abs(m[6]!) + Math.abs(m[10]!)
+    );
+    const rScale = Math.sqrt(columnSum * rowSum);
+    this.#boundingSphere[0] = out.x;
+    this.#boundingSphere[1] = out.y;
+    this.#boundingSphere[2] = out.z;
+    this.#boundingSphere[3] = sc[3]! * rScale;
   }
 }
 

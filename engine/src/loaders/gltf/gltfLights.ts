@@ -8,6 +8,7 @@ import { DirectionalLight } from "../../light/DirectionalLight.js";
 import type { Light } from "../../light/Light.js";
 import { PointLight } from "../../light/PointLight.js";
 import { SpotLight } from "../../light/SpotLight.js";
+import { Quat } from "../../core/math/Quat.js";
 import type { Node3D } from "../../scene/Node3D.js";
 import type { GltfPunctualLight } from "./GltfLoader.js";
 
@@ -58,6 +59,6 @@ export function applyDirSpotLookRotation(node: Node3D): void {
     isSpotLight?: boolean;
   };
   if (!any.isDirectionalLight && !any.isSpotLight) return;
-  const e = node.transform_local;
-  e.rotation.lookRotation(e.forward.negate());
+  const e = node.localTransform;
+  e.quaternion.copy(new Quat().lookRotation(e.forward.negate()));
 }

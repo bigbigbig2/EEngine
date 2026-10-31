@@ -192,9 +192,9 @@ export async function runCase({
   const scene = new Scene();
   const camera = new PerspectiveCamera();
   camera.aspect = width / height;
-  camera.fov_degrees = 60;
-  camera.transform.position.set(0, 0, cameraZ);
-  camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+  camera.fovDegrees = 60;
+  camera.position.set(0, 0, cameraZ);
+  camera.lookAt({ x: 0, y: 0, z: 0 });
   camera.update();
   await construction?.initialize(renderer, scene, camera);
   const textures = {
@@ -243,11 +243,11 @@ export async function runCase({
     ]);
     return Mesh.from(geometry, material, matrix);
   });
-  scene.add(meshes);
+  scene.add(...meshes);
   for (let index = 0; index < (lighting?.directionals ?? 0); index++) {
     const directional = new DirectionalLight();
     directional.intensity = 0.1;
-    directional.forward = [index ? 0.2 : -0.2, -0.3, -1];
+    directional.setDirection([index ? 0.2 : -0.2, -0.3, -1]);
     scene.add(directional);
   }
   const lights = [];
@@ -275,7 +275,7 @@ export async function runCase({
       if (spot) {
         light.angle = Math.PI / 3;
         light.penumbra = 0.25;
-        light.forward = [0, 0, -1];
+        light.setDirection([0, 0, -1]);
       }
       if (lighting?.boundary) lighting.boundary(light, i);
       lights.push(light);
@@ -337,8 +337,8 @@ export async function runCase({
           camera.far,
           0,
           camera.near,
-          camera.projection_matrix[0],
-          camera.projection_matrix[5],
+          camera.projectionMatrix[0],
+          camera.projectionMatrix[5],
           0,
           0
         ],

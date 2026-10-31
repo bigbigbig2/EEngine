@@ -125,18 +125,18 @@ export async function runVirtualGeometryInstanceCullingGpuOracle(device) {
         [0, 1.55],
         [0, -1.55],
       ]) {
-        camera.transform.position.set(
+        camera.position.set(
           center.x + distance * Math.sin(yaw) * Math.cos(pitch),
           center.y + distance * Math.sin(pitch),
           center.z + distance * Math.cos(yaw) * Math.cos(pitch),
         );
-        camera.transform.lookAt(center);
+        camera.lookAt(center);
         camera.update();
         const view = {
           kind: "perspective",
-          cameraPosition: [...camera.transform.matrix.slice(12, 15)],
+          cameraPosition: [...camera.worldMatrix.slice(12, 15)],
           viewportHeight: 720,
-          verticalFovRadians: camera.fov,
+          verticalFovRadians: camera.fovRadians,
           nearPlane: camera.near,
           frustumPlanes: Array.from({ length: 6 }, (_, i) => [...camera.frustum.slice(i * 4, i * 4 + 4)]),
         };

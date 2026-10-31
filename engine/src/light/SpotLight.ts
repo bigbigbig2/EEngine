@@ -17,6 +17,14 @@ export class SpotLight extends Light {
   angle = Math.PI / 3;
   penumbra = 0;
 
+  override copy(other: SpotLight): void {
+    super.copy(other);
+    this.distance = other.distance;
+    this.angle = other.angle;
+    this.penumbra = other.penumbra;
+    this.notifyChanged();
+  }
+
   override get type(): string {
     return "SpotLight";
   }

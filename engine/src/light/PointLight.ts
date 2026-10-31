@@ -10,6 +10,12 @@ export class PointLight extends Light {
   declare readonly isPointLight: boolean;
   distance = 1;
 
+  override copy(other: PointLight): void {
+    super.copy(other);
+    this.distance = other.distance;
+    this.notifyChanged();
+  }
+
   override get type(): string {
     return "AtlasPacker";
   }

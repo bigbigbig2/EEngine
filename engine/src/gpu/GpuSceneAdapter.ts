@@ -3,13 +3,13 @@ import type { Material } from "../material/Material.js";
 import type { StandardMaterial } from "../material/StandardMaterial.js";
 import type { Mesh } from "../scene/Mesh.js";
 import type { Scene } from "../scene/Scene.js";
-import type { MeshletGeometryBase } from "../geometry/BoxGeometry.js";
+import type { Geometry } from "../geometry/Geometry.js";
 import type { PackedSceneSource } from "./GpuRenderWorld.js";
 import { instanceShadowFlagsFromExtras } from "../core/InstanceShadowSemantics.js";
 
 /** Explicit CPU geometry-to-package binding used by the ordinary Scene adapter. */
 export interface SceneGeometryAssetBinding {
-  readonly geometry: MeshletGeometryBase;
+  readonly geometry: Geometry;
   readonly asset: GeometryAssetPackage;
 }
 
@@ -35,7 +35,7 @@ export function createPackedSceneSourceFromScene(
     throw new RangeError("Cannot register an empty ordinary Scene in the GPU Render World");
   }
 
-  const packageByGeometry = new Map<MeshletGeometryBase, GeometryAssetPackage>();
+  const packageByGeometry = new Map<Geometry, GeometryAssetPackage>();
   for (const binding of geometryAssets) {
     const previous = packageByGeometry.get(binding.geometry);
     if (previous !== undefined && previous !== binding.asset) {
@@ -45,7 +45,7 @@ export function createPackedSceneSourceFromScene(
   }
 
   const geometries: GeometryAssetPackage[] = [];
-  const geometryIndexByGeometry = new Map<MeshletGeometryBase, number>();
+  const geometryIndexByGeometry = new Map<Geometry, number>();
   const materials: StandardMaterial[] = [];
   const materialIndexByMaterial = new Map<StandardMaterial, number>();
   const geometryIndices = new Uint32Array(meshes.length);
@@ -82,7 +82,7 @@ export function createPackedSceneSourceFromScene(
     }
     geometryIndices[index] = geometryIndex;
     materialIndices[index] = materialIndex;
-    currentTransforms.set(mesh.transform_global.matrix, index * 16);
+    currentTransforms.set(mesh.worldMatrix, index * 16);
     // Culling bounds follow the cooked package that owns the GPU geometry,
     // not a mutable loader/runtime geometry object.
     boundsSpheres.set(asset.directory.boundsSphere, index * 4);

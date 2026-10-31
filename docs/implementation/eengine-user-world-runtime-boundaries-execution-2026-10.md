@@ -1,0 +1,281 @@
+---
+id: eengine-user-world-runtime-boundaries-execution-2026-10
+state: current
+verifies:
+  files:
+    - docs/design/eengine-user-world-runtime-boundaries-2026-10.md
+    - engine/src/scene
+    - engine/src/camera
+    - engine/src/geometry
+    - engine/src/animation
+    - engine/src/loaders
+    - engine/src/assets/geometry-product
+    - engine/src/assets/SourceGeometry.ts
+    - engine/src/assets/web-cook
+    - engine/src/gpu
+    - engine/src/render
+    - engine/src/index.ts
+    - engine/tests
+    - examples
+    - validation
+    - engine/package.json
+    - engine/vite.config.ts
+---
+
+# EEngine 用户世界与运行时边界执行计划
+
+## 1. 状态与执行纪律
+
+日期：2026-10-31。基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`，设计编写前工作区干净。唯一目标设计：[用户世界与运行时边界](../design/eengine-user-world-runtime-boundaries-2026-10.md)。母稿及计划先完成文档；用户随后明确授权实施 U1、复核并提交。当前实施结果见第11节；U2–U5 没有因本次授权自动启动。
+
+这不是按母稿章节拆成几十个任务，也不是先造框架再找消费者。五个工作包按真实依赖组织；U3 工作量最大，U4 次之，不把它们伪装成 API rename。U1/U2 的数据基础可以先完成编译和 CPU 检查，但新加载/批量入口不提前作为正式生产路径发布。U3 形成新闭包后一次切换全部 production consumers，删除旧 owner；U4 再闭合多视图状态；U5 收口用户包与集中验证。
+
+每包内可连续修改，允许阶段性断链；不每 patch 跑全套、不要求每个 helper 一个测试或新文档。单元稳定边界必须类型/构建闭合，或明确仍处于同一未完成切换，不能将半成品标完成。若 U1 的类型修改与 U3 物理切换不可分割，就连续推进该闭包，不为强行独立提交新增临时 adapter/alias。
+
+## 2. 工作量与依赖
+
+| 单元                            | 实际工作量与主要风险                                                                                               | 依赖               | 当前状态                       |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------ | ------------------------------ |
+| U1 用户世界与逻辑几何基础       | 中到大：Node/Scene/Camera/Controls、几何输入及全部字段消费者；风险在变换通知和坐标数学，不只是改继承               | 本设计             | 已实施；实际验证及边界见第11节 |
+| U2 可复用模型内容与紧凑实例     | 大：导入定义、source lease、Product 重读、ModelInstance/node attachment、动画 definition/state；不扩展 GPU 蒙皮    | U1 的空间/内容合同 | 未开始                         |
+| U3 统一发布、批量实例与生产切换 | 最大：source delta、任意集合生命周期、GPU active-slot 域、材质/coverage/query/VSM/恢复的原子一致性；集中清旧 owner | U1/U2 输入闭包     | 未开始                         |
+| U4 显式 View 与同帧多视图       | 大：GPUCamera、targets、曝光/FSR/反射、shadow/GI 共享策略、动态资源版本及唯一 submit；不是新增 View facade         | U3 统一世界发布    | 未开始                         |
+| U5 用户入口、示例、包与集中验收 | 中：接口收口/仓内迁移、真实 dist/Worker/WASM、生命周期组合及成本核对；不再扩展功能                                 | U1–U4              | 未开始                         |
+
+顺序是依赖关系，不是强制五次审批或五个固定提交。U3 内的 source、storage、消费者接线是同一切换的工作顺序，不产生长期 A/B production。提交按已经闭合的连贯意图组织，中文正文写真实验证及未通过原因，不为了凑提交数量拆 owner。
+
+本计划不编造人日和精确文件数。已确认同时涉及 CPU authoring、Worker/source、设备表、多种 GPU consumer 和多 View effect state，不能承诺“加两个类一天完成”。若涉及新质量/平台最低能力/算法，应停在那个真实决定点说明，不停止其余高置信工作。
+
+## 3. U1：用户世界和逻辑 Geometry
+
+### 实施范围
+
+1. 在现有 Node3D/Transform3D 上收紧公开修改：稳定 position/quaternion/scale、只读 hierarchy/world view、受控矩阵输入。修正 clone/copy/add/remove/reparent 内部直写，统一 dirty 通知；保留 affine、负缩放、父非均匀缩放和既有数学语义。
+2. Scene 改 container + root，统一 Node/source membership 接口；迁移 registry/change journal、environment、灯光、计数、scene traversal 和直接消费者，不保留 extends Node3D alias。
+3. Camera 进入 Node3D；全部 Controls、GPUCamera、Hierarchy view、Streaming、environment 调用改用正确 world transform。公开 fovDegrees 明确单位，View projection 修改留 U4，不能先留下相机双变换 authority。
+4. 复用已有 Geometry/SourceGeometry 表示；Box 等 authoring 不再立即生成 meshlet。Scene canonical input 改为读取 owned source version，Geometry/Material compatibility 只提取真实 cook 输入，不造新 cooker。
+5. 同步相关 public spelling 和受影响仓内调用；不要全仓机械改 shader/serialized ABI。对仍需旧 meshlet/package 的工具/oracle 按真实 consumer 隔离，不能新加 Geometry→Meshlet→source forwarding bridge。
+
+### 主要接点
+
+`scene/{Node3D,Scene,SceneChangeSet,Mesh}.ts`，`core/math/{Transform3D,Vec3,Quat}.ts`，`camera/`，`light/`，`geometry/{Geometry,BoxGeometry,SourceGeometryAdapter}.ts`，`assets/SourceGeometry.ts`，`assets/geometry-product/SceneGeometryCanonicalizerV1.ts`，`assets/GeometryAppearanceProfile.ts`，environment/GPUCamera 和对应 examples/validation 调用。
+
+### 验证与闭合
+
+复用现有场景/变换测试和几何数值 fixtures；集中补一组 owner 语义：树环/失败 reparent 不半拆、跨 Scene registry、组件 setter coalescing、raw backing 不外泄、矩阵/负缩放保持、Camera 跟随父节点、shared Geometry version 不被外部数组修改。
+
+运行 typecheck 和新鲜 build:test 后的受影响 CPU/contract；几何 canonical profile 与原 Product 数据保持可核验一致。此包不重复全 Renderer GPU qualification，不为尚未接入的 ModelAsset 宣称生产可用。若世界类型消费者未闭合，继续该工作包，不恢复旧字段 alias 取悦旧测试。
+
+## 4. U2：可复用模型内容、模型节点和动画状态
+
+### 实施范围
+
+1. 建立最少数据 owner：ModelAsset/definition、ModelInstance、source-backed content lease。优先放入现有 assets/scene/loaders 邻域，最终文件按职责确定，不预建 Manager/Registry/空目录。
+2. 将 WebCookRuntimeAsset 定位为任务/session；拆开 one-shot revisions 与可重读的固定 Product/page/image 内容。覆盖多个 reader、共享 pending task、独立 cancel、最后 lease release、Worker 退休和 validator 变化。保留当前 ArrayBuffer hand-off/完整性校验及 bounded queue。
+3. loadModel 选择一个 glTF scene，生成 compact definition；保留多节点共享 mesh，支持 EXT_mesh_gpu_instancing 的完整 TRS 数组展开、缺省分量、计数/类型校验和正确乘法顺序。复用现有 GLB range/accessor/cook 内核，不回到先全量构建 SceneBundle。
+4. ModelInstance 默认共享 defaults；建立 sparse override/必要 pose、按需 handle 和 authored node→普通 Camera/Node 的唯一挂接 edge。处理重名、过期 handle、挂接环、跨 Scene、dispose 前 detach；不默认展开完整代理树。
+5. AnimationClip/track 改 target NodeId，核验已有采样与 glTF Appendix C 的 STEP/LINEAR/CUBICSPLINE，尤其 quaternion 球面插值/归一化，不能只沿用旧 per-component curve。播放器与 pose 独立，定义 defaults→animation→manual override 顺序。Skin definition 可设备无关，但本单元不实现生产 skinning/morph；不支持输入明确拒绝，不退化成静态假成功。
+6. 引入实际 cook compatibility variant：参数变化不 recook；stream/profile/baked flags 变化正确生成候选。相同 ModelAsset 的 instantiate 不重复解析/cook。
+
+### 主要接点
+
+`loaders/load_gltf.ts`、`loaders/SceneBundle.ts`、`loaders/gltf/{GltfLoader,gltfAnimations,gltfGeometry}.ts`、`loaders/gltf/streaming/GlbSceneCatalog.ts`；`assets/web-cook/{WebCookRuntimeAsset,WebCookClient,WebCookSceneSource}.ts`；`assets/geometry-product/{GeometryProductV1,SceneGeometryCanonicalizerV1,WasmGeometryProductV1}.ts`；`animation/{AnimationClip,AnimationChannel,Skin}.ts`；材质 definition/inputs。
+
+### 验证与闭合
+
+用一个小型自包含 GLB fixture 验证两次实例化共享内容，节点变换/动画时间独立，重复名字不能误绑；相机挂 authored 部件不生成整棵对象树。独立数值期望验证 TRS/instance 扩展及曲线采样，不能只比较旧错误结果。
+
+用 host reader/真实 Worker 的现有 harness 验证两 source lease、abort 一方、重复 page hand-off、finish 后 image read、错误 validator 和最后 release。必要时只运行真实 WASM 小输入，不反复重建 provenance 工具；修改生成输入才真实再生成并核 receipt。
+
+这一包可以先验证 CPU/source 闭包，但不把新 ModelAsset facade 导向旧 SceneBundle 或整场 upload 再当正式新入口上线。新公开 loadModel/instantiate 的生产验收属于 U3。新增引用的内容来源必须能恢复，不保留无限完整 decoded 副本。
+
+## 5. U3：统一 source、实例发布与一次生产 ownership 切换
+
+### 这是最大单元，必须按闭包连续做
+
+先在同一未完成工作单元内构建以下候选，再切换全部生产。不要把它拆成“先上线新 Loader、以后再修 GPU 生命周期”。
+
+**输入与准备：**Scene journal、compact model、InstanceSet 和 external source 生成同一 snapshot/delta。捕获 namespace/generation/revision/content references，按真实依赖准备 Product/material/texture/program；多个 reader 独立 cursor，history overrun 明确 snapshot，不 consume 未提交事件。提供 prepare/pending/error 契约，重用现有 Worker/PSO 调度，不建任务系统第二份。
+
+**物理存储：**GpuScene 支持非尾 source 的局部增删和 fenced slot/range reuse；source-local ID→physical slot，Render World active-slot list 紧凑。移除用局部表修补，不只置 inactive 而永久扩大扫描范围；复用/尾收缩及 candidate+retired 峰值有上界。Scene 之间只共享内容，不混用成员列表。
+
+**设备消费者：**主/阴影 hierarchy、fused leaf、LOD anchor、meshlet work、FrameInstanceTransforms、VisibilityKey/Surface、VSM、query snapshots/cut/SCGI、picking/DevTools/recovery 同时改为一致实例域。先核 binding/limit 和原 stride，不顺手重写算法或压缩 ABI。query 使用完整该世界有效成员，不使用主相机可见集。
+
+**发布事务：**字段 patch、结构、material classification、coverage/query/geometry generations 一致提交。内容替换失败保留旧版；source 移除阻止晚到候选复活；提交前 abort 不推进 cursor/motion，submitted-error 不假装可撤销 GPU 工作。结构依赖 revision 与最新 transform 合并，不能每次移动都取消 cook。
+
+**恢复：**Renderer facade 保持身份，替换内部 device epoch；View 在 U4 保留 descriptor 并重建私有资源。外部注入设备的宿主显式供给新设备，不偷偷换 adapter。共享内容 lease 仅在同一个 renderer/device runtime 内去重可变 publication，不为两个独立 Renderer 建全局帧协调器。
+
+**用户操作：**实现 InstanceSet 的 bulk add/set/remove、source attach/detach、ModelInstance membership、普通 Mesh 结构变化；不要求用户 resyncScene、GPU handle、command。最小 external producer 与 InstanceSet 共用提取合同，无 ECS 依赖/代理树。
+
+**原子切换：**完整构建后，普通对象、GLB/runtime cook、offline Product、bulk/external、重试/设备恢复全部改走新 owner，立刻删除旧生产路径。阶段内可断链，稳定边界不能同时保留 sourceKind 分支的两套资产 ownership。
+
+### 全部必须核对的接线
+
+| 区域                                                  | 必需修改及退休                                                                                              |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| RendererCore upload/prepare/resync/release/recovery   | 改为内容引用/source 发布；移除用户 upload/resync/command patch 负担，composition root 不吸收算法            |
+| GpuRenderWorld / GpuScene                             | 去 ordinary adapter Mesh index 表、单 Scene 连续 range/尾 append 假设；保持唯一 allocator/transaction owner |
+| GeometryProduct/runtime/residency/byte pool/streaming | lease/content cache 跨 source/Scene，共享延迟需求不互 cancel；不把共享物理池误当去重                        |
+| NativeMaterialScene/publication、TextureResidency/VT  | 新材质/替换/refs/coverage 原子；保留动态参数、exact alpha、source identity、延迟反馈                        |
+| HierarchicalWorkGenerator/ShadowGeometryWork/WGSL     | active ordinal→slot，LOD anchors 身份稳定，工作仍全 GPU 产生                                                |
+| FrameInstanceTransforms/Visibility/NativeSurface      | slot 域、容量、generation/epoch 与绑定一致，abort/retry 不读未发布记录                                      |
+| GeometryQueryInstanceSnapshot/Query\*/SCGI            | 世界成员隔离、快照一致和所有 query fence，不遗失新遮挡物或读另一 Scene                                      |
+| DevTools/integration/oracles                          | 读同一 publication；观察真实 counts/bytes，不为测试保留旧生产 upload                                        |
+
+### 本单元结束直接验证
+
+把新增检查组织为三组，不为每方法新建测试工程：
+
+1. **发布与身份组：**source 多 reader、结构/字段合并、候选过期、shared cancel、局部 prepare 失败、提交前 abort/retry、提交后故障；安全整数 ID、generation 重用、grow/resource epoch、空 Scene、非尾 set 增删。
+2. **十万森林组：**一个自包含模型、10×10,000 placement；证明 cook/admit 次数按内容、无逐实例 Node；100 次变换只上传展开后的 dirty records；卸载中间区域减少 active domain，其他区域 IDs/内容不变；重复装卸容量/retired bytes 有界。主机版不能替代下项 GPU 检查。
+3. **真实 GPU 一致性组：**最小多 source 输入经主视图、shadow、query/SCGI 消费，校验完整身份、像素/遮挡和 motion；加一次 source remove/slot reuse 与 abort/retry。串行复用现有 oracle host，不每 patch 启动 browser。
+
+编译、focused contract 和上述最小 GPU 完成后，才将 loadModel/InstanceSet 新入口标记生产接通。多 View 的正确性仍归 U4，不因单 View 通过宣称全部完成。
+
+## 6. U4：View 状态隔离与同帧执行
+
+### 实施范围
+
+1. View 有独立身份，不只 Camera+Scene key；显式 View 绑定设备/target，默认便利 View 复用同一机制。Camera authored 参数不被 auto-aspect/jitter 改写；每 View 有有效相机快照和 previous state。
+2. 梳理 RendererCore 持有的 mutable state：RenderTargets、GpuRadiometryPass、NativeTemporalSeed/TemporalFabric、Fsr3UpscalerRuntime、SSSR、AO/lighting/Bloom/Present prepared resources。分开共享 programs 与 per-view 状态，不简单 new 整套 Renderer/PSO，也不把动态 uniform 最后一次写入复用给全部 View。
+3. 将 `render([views])` 接 FrameCoordinator：编码前捕获所有观察输入并完成 readiness/capacity admission；同世界提取/发布一次，world update/feedback 按明确阶段执行，各 View 编码，一次提交。不能新增每效果/每 source submit，也不能一次 render await 中途混入新 truth。
+4. VSM 需求/LOD 按同帧多 View 有界合并，保留真实缺页/overflow；SCGI cache/query 仍世界级，screen gather 独立；不能把全部效果机械 per-view 克隆或最后 View 状态覆盖所有 View。
+5. history 只在相应 View 实际提交后推进；同一逻辑帧 world previous 只推进一次。跳帧 View 的世界基线不匹配则显式 reset，不伪造上次观察的 motion。resize/cut/target/profile/dispose/device loss 作用于正确 owner。
+6. 本轮兑现现有 Perspective color canvas/offscreen，不新增 depth-only、XR 或新 projection 算法。borrowed target 不随 View 销毁，内部附件跟最后 fence 退休。
+
+### 验证与闭合
+
+一个真实双 View 场景即可覆盖核心组合：同相机不同尺寸/target、不同 jitter/曝光/质量；观察输出与单独参考结果、正常 motion 和 history reset；交换 View 顺序不能改变各自内容。再覆盖只绘制其中一个、dispose 一个、resize 一个、提交中止/重试及共享 VSM/SCGI 的正确作用域。
+
+FrameCoordinator 诊断证明一次数组调用一个 submit，多个 View 不重复更新世界/模拟。host 先验证事务，GPU 再验证实际 buffers/outputs；不能只测两个 JS View 对象不相等。
+
+集中复用 view-frame-transaction、temporal/反射 lifecycle 和原生 Surface 语义检查。此包不做所有效果重新 qualification，但 mutable state ownership 若未覆盖，不能延期为“只欠性能验收”。
+
+## 7. U5：用户入口、示例、包与最终复核
+
+### 收口范围
+
+- root 公开普通用户能力与 InstanceSet；assets/integration/devtools 用同一包 subpath，更新 source exports、Vite build、d.ts 和 public API contract。移除旧 alias，不导出 private mutation helper。
+- 迁移 hello-cube 与 hello-hdr-gltf 为正式用户体验；其余仍维护 examples、validation、tools、oracles 全部迁移实际调用，不靠恢复 Renderer.upload\* 兼容。保留观察/资产工具所需内部测试入口。
+- 用 built dist 的最小下游 consumer 检查所有公开入口是否共享 class identity/cache，Worker、dynamic import、WASM、图片来源及 notice 是否可解析；source-import examples 通过不能代替这一项。
+- 维护一个小型森林场景/确定性数据生成器供展示与 validation 共用，不提交海量随机输出，不新建共享应用框架。真实 100k 输入不为通过能力检查偷偷缩小；设备不足明确报容量边界。
+- 按 source consumer 最后审查：已退休 SceneBundle/adapter/session facade 删除；只保护旧表示的测试迁移/删除；当前数值和生命周期断言交给新 owner。更新 README/导航/相关事实 docs，不大规模整理历史文档。
+
+### 集中验证顺序
+
+先新鲜 build/build:test 与 focused host，后正式 full test suite 和 examples/validation build，再串行运行本任务最小 GPU 与完整组合 smoke。避免每单元反复跑所有 workload；已有正确性在本轮未变化的不重复重资格。
+
+```powershell
+npm --prefix engine run typecheck
+npm --prefix engine run build
+npm --prefix engine run build:test
+
+# cwd=engine，选择本单元实际改动所影响的现有/迁移后测试。
+# 示范的是当前存在的接点，不是每次必跑的固定清单。
+Push-Location engine
+node --test tests/contract/packed-render-world-contract.test.mjs tests/contract/view-frame-transaction.test.mjs
+Pop-Location
+
+# 最后集成时再跑；不得把下列命令写成已通过。
+npm --prefix engine test
+npm --prefix examples run build
+npm --prefix examples run build:hello-cube
+npm --prefix examples run build:hello-hdr-gltf
+npm --prefix validation run build
+npm --prefix validation test
+
+# 基于新鲜 build:test，GPU 作业串行；新增 oracle 用原 registry。
+node tools/gpu-oracle.mjs virtual-geometry-instance-culling
+node tools/gpu-oracle.mjs native-surface-production
+node tools/gpu-oracle.mjs framegraph-lifecycle
+```
+
+没有与本任务无关的重 benchmark 前置。集成时记录 CPU extraction/dirty packing、上传 bytes/calls、cook/admit 次数、active/high-water/retired bytes、同帧 View 数与 submit 数；GPU timing 用既有 DevTools。规模验证是成本上界/正确性，不以一次 100k 可运行宣称任意世界或 FPS 保证。
+
+## 8. 既有验证的保留与迁移
+
+| 当前检查区域                                                                    | 处理原则                                                                                                                 |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| runtime-geometry-instance-residency-v2 / runtime-scene-geometry-product         | 文件名不能决定删除；保留 affine/current-previous/identity/bounds/recovery 数值，将已退休 package 表示迁到 Product/source |
+| packed-render-world-contract / native-material-mutation/publication             | 保留原子分类、abort/retry、overflow、shared references；删除要求用户显式 resync 的旧表示断言                             |
+| geometry-product-budgeted-lifecycle / multi-runtime / web-cook-product-provider | 迁移 source lease 和重复消费；保留背压、完整性、输出预算、release 语义                                                   |
+| geometry-query-instance-snapshot / scgi-query-scene-publication/lifetime        | 保留不可变 snapshot、遮挡物完整性、世界隔离、fence，不改成只查可见物                                                     |
+| view-frame-transaction / temporal/reflection tests                              | 保留提交成功才推进、resize/cut/abort；扩展同相机两个 View，不只改 key 测试                                               |
+| public-api / dist / Worker/WASM contract                                        | 更新正式接口和下游闭包，不创建旧名称 alias                                                                               |
+| shader/normal/LOD/HDR/material oracle                                           | 未改变算法的独立参考保留；寻址或接线变化必须验证新 consumer，不能因旧 ABI 退休删除语义                                   |
+
+失败先分 implementation defect、过期表示/fixture、外部资产/能力缺失。保存原始失败；不删重要断言、不放宽容差、不 swallow error，不为旧 mock 恢复已退休接口。发现真实既有算法错误必须报告并修受影响单元，不泛化成另一次渲染架构重写。
+
+## 9. 最终验收矩阵
+
+| 场景                         | 必须观察到的事实                                                                |
+| ---------------------------- | ------------------------------------------------------------------------------- |
+| Hello Cube                   | 用户无 cooker/Product/producer/GPUCommandContext；正式链可画出且可移动/增删     |
+| 单模型 1,000 普通实例        | 内容共享，改 10 个实例不重复 cook，node handles/动画不串状态                    |
+| 100k Forest                  | 无 100k Node，10 区共享内容，100 变换增量、非尾卸载、重复装卸容量有界           |
+| ECS-shaped producer          | typed-array/稳定 ID 批输入，不创建代理 Mesh，writer 唯一、reader cursor 正确    |
+| Shared across scenes/devices | 卸载 A 不伤 B；同 Renderer/device runtime 内容共享，不同 device 独立 lease/恢复 |
+| Async failure/cancel         | 新内容失败或 remove 期间晚到 candidate 不破坏/复活旧发布                        |
+| 材质/几何替换                | cheap 参数零 geometry cook；compatible 复用，incompatible 全依赖候选一致切换    |
+| Compact articulated model    | 部件挂 Camera、两份独立刚体动画；明确不代替 GPU skinning                        |
+| Main + offscreen color View  | 同 pair 可两 View，aspect/jitter/曝光/history 独立；world 一次、submit 一次     |
+| Identity consumers           | 主/阴影/query/SCGI/picking 看到同 lineage；slot 重用不命中旧记录                |
+| Abort/retry/device loss      | 未提交不推进；逻辑 ID 保持，设备重建，历史 reset，最后 lease/fence 正确释放     |
+| Distribution                 | built package 多入口、d.ts、Worker/WASM 资产可被独立 bundler 消费               |
+
+这些是完成条件，不是新增十二个框架/阶段。尽量合并到少量小 fixture 与一个综合场景；host、GPU、browser 各负责不同事实，不重复用三套假设备证明同一接口存在。
+
+## 10. 风险、明确延期与本轮实际记录
+
+### 实施中不能掩盖的风险
+
+U3 改动实例地址域会影响全部 geometry/query/shadow consumer，是最主要回归风险；U4 把 Renderer mutable state 拆到 View 后会增加合理 per-view 内存，必须记录 old+candidate+multi-view 峰值。现有 ABI stride 可以保留，不代表消费者不用迁移。缺独立来源 lease/可恢复来源也不能用永久 pin 全部 decoded 数据替代。
+
+明确延期：GPU skin/morph、通用插件/内置 ECS、world partition/scene spatial hierarchy、XR/depth-only sensor、新图元/变形算法、正式全设备画质/FPS qualification。仍需完成本次实际能力的正确性/生命周期/容量，不把实现缺陷放进延期表。
+
+### 本轮文档工作实际结果
+
+- 已完整读取用户母稿，并核对本计划所列 production/source/consumer、测试入口、package/build 配置。
+- 已查固定版本 three.js/Filament/Bevy/Babylon 源码与许可证，并核对固定 glTF 格式/动画规范；为架构/格式参考，无代码移植/新增依赖，不升级 algorithm adoption。
+- **没有修改引擎源码，没有运行 typecheck/build/test/GPU；因此没有新的运行通过结论。**本文中的命令和验收矩阵是实施时要求。
+- 静态确认当前本机缺 `examples/modules/xegtao-living-room/assets/cooked/scene.materials.json`；最终 examples 全库 build 需先具备真实输入或如实记录阻塞，不删例子/跳过以冒充通过。历史 full suite/style 失败不能自动当成本 HEAD 新运行结果，实施时对受影响项重新分类。
+- 文档完成后检查本次新增链接、verifies.files、相对源码引用、目标/事实区分与 git diff whitespace；实际检查结果在交付说明中报告，不为它新建治理 CLI。
+
+以上“本轮文档工作”记录创建计划时的事实，不表示随后 U1 没有实施。后续从下一个获授权的工作包推进，不再为每个类写一份设计/执行计划。
+
+## 11. U1 实施、复核与验证（2026-10-31）
+
+### 真实切换
+
+- Scene 改为 container + 不可被 parent 的 root；保留现有 registry/change journal/environment owner，不引入第二个 World。普通 Node 使用 add/remove/reparent，变更前完整校验；同 Scene reparent 不伪造结构变化，跨 Scene 转移整棵子树和监听。
+- Node 的 parent/children/localTransform/position/quaternion/scale 为稳定受控入口，矩阵只读且不泄露 backing buffer；原 transform_local/transform_global、相机独立 transform、addChild/addChildren/removeChild、fov_degrees 等已迁移并删除，没有 alias。Matrix setter 保留 authored affine；shear 不经 TRS 分解后悄悄丢失，无法取得可编辑 TRS 时组件修改明确拒绝。
+- 变换使用 lazy world evaluation 和 dirty-child 路径。journal 在一次提取中保存第一次 previous world，避免多 setter/reparent 覆盖；未修改 sibling 不进入更新遍历。hierarchy 数组只在被读取且结构变更时产生冻结视图；只读 numeric view 的索引 getter 由所有实例共享，不逐 Node 创建16个 closure。
+- Camera 继承 Node，Controls、GPUCamera、Streaming、Hierarchy、lighting、temporal 读取正确 world pose。view 保持现有 +Z 到 view -Z、X 翻转和 reverse-Z 数学，但用完整 affine inverse 支持缩放父节点；CPU history mirror 捕获 world，而非脱离 parent 后的 local pose。小尺度可逆矩阵不再被固定 determinant epsilon 错拒；非有限 world composition/逆矩阵明确失败。
+- Geometry 是 owned immutable version，构造复制输入、snapshot 返回独立字节，替换 Mesh.geometry 表达编辑。原 attribute/normal/tangent 工程算法保留为内部 GeometryBuilder，直接生成 SourceGeometry；Box、USD、普通 glTF 几何、procedural examples 与 Scene canonicalizer 不再先 meshlet 化再反解。真实 UV/normal appearance metric 保留，cheap 数值材质参数不改变 canonical cook input。
+- 删除已无消费者的旧 authoring packer 闭包：niMeshlets、MeshletTypes、内嵌 meshoptimizer、DynamicBvh 和旧 packed-attribute codec；剩余 source attribute 名称收敛为 GeometryAttribute。SourceGeometryAdapter 的反向转换已无消费者，正向输入直接归 GeometryBuilder，整个 adapter 删除。当前 GeometryCooker/package oracle、Product/native/WASM 内核、VG/VT、shader 和来源/许可证不删除。
+- Renderer/普通 Scene package bridge 只改用新的 Geometry 和 world 数据，本单元没有删除仍被生产调用的 GpuSceneAdapter，也没有伪造 loadModel/InstanceSet/source 的提前接通。非节点 source membership、结构发布/resync 退休、共享模型内容与显式 View 分别仍归 U2/U3/U4。
+
+### Review 后修正
+
+集中复核发现并修正：同帧先移动再 reparent 的 previous 样本、Controls 对 parent 运动的识别、相机 mirror 的 world 捕获、共享 Geometry 外部数组别名、剪切下 CPU 球形包围体的保守上界、浮点组合溢出、小尺度 affine 逆，以及 dirty sibling 仍可能被遍历的问题。最后一轮补齐 lazy Mesh/Scene bounds、脱离父节点 clone 的本地 bounds、包含 Light 的 nodeCount、normalized position 的 source bounds 和 SCGI lab HTML 的直接调用。内置 Light 子类 clone/copy 保留 authored 参数与独立 Color，不复制源 GPU shadow ID；移除普通 glTF 在 Geometry 改为 immutable identity 后已失效的内容 interning，primitive cache 仍共享同一版本。关键变换/逆/重挂接结果以独立 gl-matrix 数值期望核对；没有修改 GPU shading/VG/效果算法。
+
+Hierarchy add/remove/reparent 先完成已校验的结构和 registry 通知，world composition 与其他 setter 一样 lazy；不在已经修改 parent 后先执行可能抛出的 world 更新而使注册半途退出。world 超出有限 float32 时在读取/提取明确拒绝，仍可 detach 或修正合法 local 输入，不吞错发布非法矩阵。
+
+U1 的成本边界：不新增 GPU record、buffer、texture、sample、atomic/barrier、dispatch 或 submit。每 Node 持有 local/world 和 local candidate 三份16×f32矩阵（192B typed storage，另有组件/view/信号的 JS 开销）；dirty 路径为祖先深度与受影响子树，第一次采样另存64B/节点的 previous matrix，连续 setter 不重复采样。未修改帧不全树遍历；hierarchy 只在结构变更后首次读取时复制 children 快照。Geometry 构造/snapshot 的 owned 字节复制属于内容创建/cook 冷路径，不放进稳定帧；移除旧 authoring meshlet/BVH/内嵌 WASM 工作。parented lookAt/world setter 的临时逆矩阵/变换有分配，只用于普通对象/Controls，不宣称支持任意剪切下的 TRS 编辑或作为未来 bulk hot path。未测堆总量/FPS，不据上述结构性变化宣称净性能提升。
+
+最初三项 focused 失败属于旧 fixture/访问形状：外国 geometry mock 现在应在 Mesh setter 拒绝；camera mirror fixture 改为带父节点的真实 Camera；position 的只读数值迭代不再依赖 TypedArray backing。后续新增 Controls fixture 补齐真实 DOM style 语义。保留原失败日志，不恢复旧 API 或放宽断言。
+
+第一轮真实 GPU 发现 oracle 仍调用 scene.add(meshes) 的数组形式；已迁为正式 variadic 调用，并检查相邻 remove/另一个 Scene 的 map 输入。修复的是 fixture 调用，不是新增 runtime 兼容分支。
+
+### 实际验证
+
+- engine production build（含 tsc noEmit、Vite 与 d.ts）和新鲜 build:test 通过；focused 9个文件共 **66 tests 全通过、无 skip/cancel**，含17项 user-world foundation（含普通 glTF/USD 与 normalized source bounds）、Orbit、Scene→真实WASM Product、instance residency/abort/retry、temporal input、camera history 与 public API。
+- examples 全库命令通过 typecheck 后，仍因缺 `modules/xegtao-living-room/assets/cooked/scene.materials.json` 在资产打包插件失败；不是 TypeScript/import 断链，不跳过例子伪装通过。hello-cube、hello-hdr-gltf 独立 build 通过；validation build 通过，只有既有 chunk size / browser externalization 提示。
+- 串行真实 GPU `native-surface-production` 与 `native-surface-product-production` 分别通过，前者消费普通 Packed 路径，后者实际消费 ordinary Scene→WASM Product；验证真实 Renderer 的 Visibility/Native/HDR/Temporal/FSR、更新、中止/重试及 resize。它们是本单元接线正确性，不是 streamed VG、完整性能或多设备资格。
+- 检查新增/修改文档的本地链接、source path、frontmatter，静态核对删除模块的 import/export、dynamic/URL、worker/tool/test 消费，git diff --check；最终 review 不留旧名称 forwarding API。
+
+诊断保留在 ignored `.codex-temp/u1-*`，没有提交输出、截图、benchmark 数据或新治理工具。完整 test suite、全量重 GPU workload、100k forest、shared ModelAsset、external ECS、显式多 View 和设备恢复重构的组合验收没有在 U1 冒称通过；它们按原分工在 U3–U5，既有未受影响算法资格不重复跑。
+
+### 边界与后续
+
+本单元使基础世界/相机/几何及全部直接消费者闭合；普通 Scene 结构改变仍沿现有显式 resync 合同，hello-cube 仍显式准备 Product，这两点必须在 U3 切换时消除，不以本次 CPU API 完成替代生产发布重构。U1 结束停在 U2 边界，不继续新增模型/批量 API。

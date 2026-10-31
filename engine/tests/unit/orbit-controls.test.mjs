@@ -32,8 +32,8 @@ function harness() {
     }
   };
   const camera = new PerspectiveCamera();
-  camera.transform.position.set(0, 0, 10);
-  camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+  camera.position.set(0, 0, 10);
+  camera.lookAt({ x: 0, y: 0, z: 0 });
   camera.update();
   const controls = new OrbitControls(camera, element);
   const emit = (type, data) =>
@@ -52,10 +52,10 @@ function harness() {
 test("pointer rotation, right pan and wheel accumulate until the interaction tick", () => {
   const { camera, controls, emit, sizeReads } = harness();
   controls.enableDamping = false;
-  const initial = camera.transform.position.clone();
+  const initial = camera.position.clone();
   emit("pointerdown", {});
   emit("pointermove", { clientX: 130 });
-  assert.ok(camera.transform.position.equals(initial));
+  assert.ok(camera.position.equals(initial));
   controls.update(1 / 60);
   assert.ok(controls.getAzimuthalAngle() < 0);
   emit("pointerup", {});
@@ -87,7 +87,7 @@ test("rotate/pan/dolly damping consumes equal impulses over equal real time at 3
     results.push({
       theta: controls.getAzimuthalAngle(),
       radius: controls.getDistance(),
-      position: [...camera.transform.position],
+      position: [...camera.position],
       target: [...controls.target]
     });
     controls.dispose();
@@ -110,16 +110,16 @@ test("60 Hz rotation preserves dampingFactor; zero time, reset and external came
   controls.update(1 / 60);
   assert.ok(Math.abs(controls.getAzimuthalAngle() + controls.dampingFactor) < 1e-12);
   controls.reset();
-  const afterReset = camera.transform.position.clone();
+  const afterReset = camera.position.clone();
   controls.update(1 / 60);
-  assert.ok(camera.transform.position.distanceTo(afterReset) < 1e-10);
-  camera.transform.position.set(4, 2, 8);
-  camera.transform.lookAt(controls.target);
+  assert.ok(camera.position.distanceTo(afterReset) < 1e-10);
+  camera.position.set(4, 2, 8);
+  camera.lookAt(controls.target);
   controls.reset();
   assert.ok(Math.abs(controls.getDistance() - Math.sqrt(84)) < 1e-10);
-  camera.transform.position.set(3, 2, 7);
+  camera.position.set(3, 2, 7);
   controls.update(1 / 60);
-  assert.ok(camera.transform.position.distanceTo({ x: 3, y: 2, z: 7 }) < 1e-10);
+  assert.ok(camera.position.distanceTo({ x: 3, y: 2, z: 7 }) < 1e-10);
   assert.throws(() => controls.update(NaN), /deltaTime/);
   assert.throws(() => controls.update(-1), /deltaTime/);
   controls.dispose();

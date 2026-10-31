@@ -581,10 +581,10 @@ export function packDirectionalLightRecord(light: DirectionalLight): Directional
 }
 
 export function packPointLightRecord(light: PointLight): PointLightRecord {
-  const position = light.transform_global.position;
-  pointPositionScratch[0] = position.x;
-  pointPositionScratch[1] = position.y;
-  pointPositionScratch[2] = position.z;
+  const world = light.worldMatrix;
+  pointPositionScratch[0] = world[12]!;
+  pointPositionScratch[1] = world[13]!;
+  pointPositionScratch[2] = world[14]!;
   writeLightColor(pointColorScratch, light);
   const castsShadow = hasShadow(light);
   return {
@@ -599,11 +599,11 @@ export function packPointLightRecord(light: PointLight): PointLightRecord {
 }
 
 export function packSpotLightRecord(light: SpotLight): SpotLightRecord {
-  const position = light.transform_global.position;
+  const world = light.worldMatrix;
   const direction = light.forward;
-  spotPositionScratch[0] = position.x;
-  spotPositionScratch[1] = position.y;
-  spotPositionScratch[2] = position.z;
+  spotPositionScratch[0] = world[12]!;
+  spotPositionScratch[1] = world[13]!;
+  spotPositionScratch[2] = world[14]!;
   spotDirectionScratch[0] = direction.x;
   spotDirectionScratch[1] = direction.y;
   spotDirectionScratch[2] = direction.z;

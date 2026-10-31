@@ -64,11 +64,11 @@ const query = new URLSearchParams(location.search);
 const autoExposure = query.get("exposure") === "auto";
 const fixedExposure = Number(query.get("fixedExposure") ?? 3.2);
 const camera = new PerspectiveCamera();
-camera.fov_degrees = 55;
+camera.fovDegrees = 55;
 camera.near = 0.25;
 camera.far = 1_000;
-camera.transform.position.set(72, 38, 92);
-camera.transform.lookAt({ x: 0, y: 12, z: 0 });
+camera.position.set(72, 38, 92);
+camera.lookAt({ x: 0, y: 12, z: 0 });
 const orbit = new OrbitControls(camera, canvas);
 orbit.target.set(0, 12, 0);
 orbit.minDistance = 8;
@@ -214,7 +214,7 @@ function report(): Record<string, unknown> {
     scene: sceneState,
     metadata: skyScene?.metadata ?? null,
     camera: {
-      position: { x: camera.transform.position.x, y: camera.transform.position.y, z: camera.transform.position.z },
+      position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
       target: { x: orbit.target.x, y: orbit.target.y, z: orbit.target.z }
     },
     vsm: {
@@ -314,8 +314,8 @@ function wireControls(): void {
     syncRendererSettings();
   });
   element("frame-scene").addEventListener("click", () => {
-    camera.transform.position.set(72, 38, 92);
-    camera.transform.lookAt({ x: 0, y: 12, z: 0 });
+    camera.position.set(72, 38, 92);
+    camera.lookAt({ x: 0, y: 12, z: 0 });
     orbit.target.set(0, 12, 0);
     renderer?.invalidateTemporalHistory();
   });

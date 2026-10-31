@@ -14,7 +14,7 @@ import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { Mesh } from "../scene/Mesh.js";
 import { Node3D } from "../scene/Node3D.js";
 import { SkinnedMesh } from "../scene/SkinnedMesh.js";
-import type { MeshletGeometryBase } from "../geometry/BoxGeometry.js";
+import type { Geometry } from "../geometry/Geometry.js";
 import {
   createSourceGeometry,
   type SourceGeometry,
@@ -109,7 +109,7 @@ function buildSceneBundle(doc: GltfDocument): SceneBundle {
   let geometryCount = 0;
   const geometryErrors: string[] = [];
 
-  function obtainGeometry(primitive: GltfPrimitive, primIndex: number): MeshletGeometryBase | null {
+  function obtainGeometry(primitive: GltfPrimitive, primIndex: number): Geometry | null {
     primitiveCount++;
     try {
       const geometry = primitiveToGeometry(doc, primitive, "", geomCtx);
@@ -148,7 +148,6 @@ function buildSceneBundle(doc: GltfDocument): SceneBundle {
       const shadowFlags = instanceShadowFlagsFromExtras(gltfNode.extras);
       u.castShadow = (shadowFlags & INSTANCE_CASTS_SHADOW) !== 0;
       u.receiveShadow = (shadowFlags & INSTANCE_RECEIVES_SHADOW) !== 0;
-      u.transform_global.fromMatrix(gltfNode.worldMatrix!);
       if (r.name !== undefined) u.name = r.name;
       o.push(u);
     }
@@ -176,7 +175,7 @@ function buildSceneBundle(doc: GltfDocument): SceneBundle {
       if (e.length === 1) i = e[0];
       else if (e.length > 1) {
         i = new Node3D();
-        i.addChildren(e);
+        i.add(...e);
       }
       if (skinIdx !== -1) c = e;
     }
@@ -186,17 +185,17 @@ function buildSceneBundle(doc: GltfDocument): SceneBundle {
     if (r.name !== undefined) i.name = r.name;
 
     if (r.matrix !== undefined) {
-      i.transform_local.fromMatrix(r.matrix);
+      i.setLocalMatrix(r.matrix);
     } else {
-      const e = i.transform_local;
+      const e = i.localTransform;
       if (r.translation !== undefined) e.position.fromArray(r.translation);
-      if (r.rotation !== undefined) e.rotation.fromArray(r.rotation);
+      if (r.rotation !== undefined) e.quaternion.fromArray(r.rotation);
       if (r.scale !== undefined) e.scale.fromArray(r.scale);
     }
 
     applyDirSpotLookRotation(i);
 
-    parent.addChild(i);
+    parent.add(i);
     if (c !== null) {
       skinPending.push({
         skin_index: skinIdx,

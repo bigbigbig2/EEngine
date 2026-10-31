@@ -72,7 +72,7 @@ function processPrim(
     const children = (o.primChildren as string[]) || [];
     for (const child of children) {
       const n = processPrim(`${path}/${child}`, specs, materials, worldish, options, null);
-      if (n !== null) w.addChild(n);
+      if (n !== null) w.add(n);
     }
     return w;
   }
@@ -89,11 +89,11 @@ function processPrim(
 
   const l = new Node3D();
   l.name = c;
-  l.transform_local.fromMatrix(localXform);
+  l.setLocalMatrix(localXform);
   const f = (o.primChildren as string[]) || [];
   for (const child of f) {
     const n = processPrim(`${path}/${child}`, specs, materials, worldish, options, extensions);
-    if (n !== null) l.addChild(n);
+    if (n !== null) l.add(n);
   }
   return l;
 }

@@ -262,9 +262,9 @@ export async function runNativeSurfaceIntegrationGpuOracle(
     const qualityCamera = new PerspectiveCamera();
     qualityCamera.aspect = width / height;
     qualityCamera.near = 0.1;
-    qualityCamera.fov = 1;
-    qualityCamera.transform.position.set(0, 0, 2);
-    qualityCamera.transform.lookAt({ x: 0, y: 0, z: 0.5 });
+    qualityCamera.fovRadians = 1;
+    qualityCamera.position.set(0, 0, 2);
+    qualityCamera.lookAt({ x: 0, y: 0, z: 0.5 });
     const qualityState = phase3Matrix ? new GPUCameraState(device, qualityCamera) : null;
     if (qualityState) resources.push(qualityState);
     const camera = qualityState?.buffer ?? fixture.uniform(cameraWords, "S1/current and previous camera");
@@ -407,17 +407,17 @@ export async function runNativeSurfaceIntegrationGpuOracle(
       if (qualityState) {
         const phase = index < 64 ? 0 : index < 192 ? index - 64 : 128;
         // Author screen-space speeds, not unexplained world-space increments.
-        const worldPerPixel = (3 * Math.tan(qualityCamera.fov / 2)) / height;
+        const worldPerPixel = (3 * Math.tan(qualityCamera.fovRadians / 2)) / height;
         const offset =
           phase3Matrix === "fast-reverse-stop"
             ? (phase < 64 ? phase : 128 - phase) * 8 * worldPerPixel
             : phase * 0.25 * worldPerPixel;
-        qualityCamera.transform.position.set(
+        qualityCamera.position.set(
           offset,
           0,
           2 + (phase3Matrix === "dolly-depth" ? phase * 0.001 : 0)
         );
-        qualityCamera.transform.lookAt({ x: offset, y: 0, z: 0.5 });
+        qualityCamera.lookAt({ x: offset, y: 0, z: 0.5 });
         frameJitter = [
           [-0.375, -0.375],
           [0.125, 0.375],
@@ -440,8 +440,8 @@ export async function runNativeSurfaceIntegrationGpuOracle(
         "native",
         qualityState
           ? {
-              view: qualityCamera.view_matrix,
-              projection: qualityState.projection_matrix,
+              view: qualityCamera.viewMatrix,
+              projection: qualityState.projectionMatrix,
               inverseView: qualityState.view_matrix_inverse,
               inverseProjection: qualityState.projection_matrix_inverse,
               jitter: frameJitter,
@@ -502,13 +502,13 @@ export async function runNativeSurfaceIntegrationGpuOracle(
         frameIndex: index,
         cameraPosition: phase3Matrix
           ? [
-              qualityCamera.transform.matrix[12],
-              qualityCamera.transform.matrix[13],
-              qualityCamera.transform.matrix[14]
+              qualityCamera.worldMatrix[12],
+              qualityCamera.worldMatrix[13],
+              qualityCamera.worldMatrix[14]
             ]
           : [0, 0, 3],
         preExposure: fixture.exposure,
-        viewMatrix: phase3Matrix ? qualityCamera.view_matrix : seedView,
+        viewMatrix: phase3Matrix ? qualityCamera.viewMatrix : seedView,
         camera,
         visibility: fixture.visibility,
         depth: fixture.depth,
@@ -563,11 +563,11 @@ export async function runNativeSurfaceIntegrationGpuOracle(
         publication,
         qualityState
           ? {
-              x: qualityCamera.transform.matrix[12],
-              distance: qualityCamera.transform.matrix[14] - 0.5,
-              scaleX: qualityState.projection_matrix[0],
-              jitterX: qualityState.projection_matrix[8],
-              jitterY: qualityState.projection_matrix[9]
+              x: qualityCamera.worldMatrix[12],
+              distance: qualityCamera.worldMatrix[14] - 0.5,
+              scaleX: qualityState.projectionMatrix[0],
+              jitterX: qualityState.projectionMatrix[8],
+              jitterY: qualityState.projectionMatrix[9]
             }
           : null
       );
@@ -585,7 +585,7 @@ export async function runNativeSurfaceIntegrationGpuOracle(
       if (qualityState) {
         const arenaIndex = foundation.indexOf(fixture.geometry.arena);
         const currentGeometry = graph.add("Seed quality/real FrameGeometryVertices", {}, () =>
-          fixture.encodeFrameGeometry(command.gpu_encoder, qualityState.view_projection_matrix)
+          fixture.encodeFrameGeometry(command.gpu_encoder, qualityState.viewProjectionMatrix)
         );
         for (const id of dependencies) currentGeometry.read(id);
         dependencies[arenaIndex] = currentGeometry.write(dependencies[arenaIndex]);

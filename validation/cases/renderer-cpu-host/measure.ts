@@ -279,8 +279,8 @@ export async function runCpuHostMeasurement(
   }
   // A single unwrapped control precedes instrumentation. All later baseline
   // wrappers merely forward; paired controls expose timer perturbation.
-  camera.transform.position.set(0, 5, 10);
-  camera.transform.lookAt({ x: 0, y: 5, z: 0 });
+  camera.position.set(0, 5, 10);
+  camera.lookAt({ x: 0, y: 5, z: 0 });
   camera.update();
   configure(false);
   for (let i = 0; i < 30; ++i) await tick(false);
@@ -297,8 +297,8 @@ export async function runCpuHostMeasurement(
       ["near", 10],
       ["far", 35]
     ] as const) {
-      camera.transform.position.set(0, 5, distance);
-      camera.transform.lookAt({ x: 0, y: 5, z: 0 });
+      camera.position.set(0, 5, distance);
+      camera.lookAt({ x: 0, y: 5, z: 0 });
       camera.update();
       // Reverse A/B order for far to expose warmed resource/thermal drift.
       const order = cameraName === "near" ? [false, true] : [true, false];

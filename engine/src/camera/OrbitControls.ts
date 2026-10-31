@@ -9,7 +9,6 @@
 
 import type { PerspectiveCamera } from "./PerspectiveCamera.js";
 import { ChangeSignal } from "../core/Signal.js";
-import { Transform3D } from "../core/math/Transform3D.js";
 import { Vec3 } from "../core/math/Vec3.js";
 
 const EPS = 1e-6;
@@ -61,7 +60,8 @@ export class OrbitControls {
   private scale = 1;
   private readonly panOffset = new Vec3();
   private readonly lastPosition = new Vec3();
-  private readonly lastRotation = { x: 0, y: 0, z: 0, w: 1 };
+  private readonly lastWorldMatrix = new Float32Array(16);
+  private readonly worldPosition = new Vec3();
   private readonly pointers = new Map<number, PointerState>();
   private state: "none" | "rotate" | "dolly" | "pan" = "none";
   private touchDistance = 0;
@@ -69,7 +69,6 @@ export class OrbitControls {
   private pointerConnected = false;
   private keyboardConnected = false;
   private readonly keyboardTarget: Document;
-  private readonly scratchTransform = new Transform3D();
   private readonly scratchOffset = new Vec3();
   private viewportHeight = 1;
   private readonly resizeObserver: ResizeObserver | undefined;
@@ -80,9 +79,8 @@ export class OrbitControls {
     this.domElement = domElement;
     this.keyboardTarget = domElement.ownerDocument;
     this.updateViewportSize();
-    this.resizeObserver = typeof ResizeObserver === "undefined"
-      ? undefined
-      : new ResizeObserver(() => this.updateViewportSize());
+    this.resizeObserver =
+      typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => this.updateViewportSize());
     this.resizeObserver?.observe(domElement);
     this.syncFromCamera();
     this.connectPointer();
@@ -138,7 +136,7 @@ export class OrbitControls {
     this.pointers.set(event.pointerId, {
       x: event.clientX,
       y: event.clientY,
-      pointerType: event.pointerType,
+      pointerType: event.pointerType
     });
     if (event.pointerType === "touch") {
       if (this.pointers.size === 1) this.state = "rotate";
@@ -166,10 +164,7 @@ export class OrbitControls {
     const height = this.viewportHeight;
     if (event.pointerType === "touch") {
       if (this.pointers.size === 1 && this.state === "rotate" && this.enableRotate) {
-        this.rotate(
-          (deltaX * TWO_PI) / height,
-          (deltaY * TWO_PI) / height,
-        );
+        this.rotate((deltaX * TWO_PI) / height, (deltaY * TWO_PI) / height);
       } else if (this.pointers.size >= 2) {
         const beforeX = this.touchMidpoint.x;
         const beforeY = this.touchMidpoint.y;
@@ -181,8 +176,7 @@ export class OrbitControls {
       }
     } else if (this.state === "rotate" && this.enableRotate) {
       this.rotate((deltaX * TWO_PI) / height, (deltaY * TWO_PI) / height);
-    } else if (this.state === "pan" && this.enablePan)
-      this.pan(deltaX, deltaY);
+    } else if (this.state === "pan" && this.enablePan) this.pan(deltaX, deltaY);
     else if (this.state === "dolly" && this.enableZoom) {
       const factor = Math.pow(0.95, this.zoomSpeed * Math.abs(deltaY * 0.01));
       if (deltaY < 0) this.dollyIn(factor);
@@ -294,8 +288,9 @@ export class OrbitControls {
 
   pan(deltaX: number, deltaY: number): void {
     const height = this.viewportHeight;
-    const distance = ((this.spherical.radius * Math.tan(this.camera.fov * 0.5)) / height) * 2 * this.panSpeed;
-    const matrix = this.camera.transform.matrix;
+    const distance =
+      ((this.spherical.radius * Math.tan(this.camera.fovRadians * 0.5)) / height) * 2 * this.panSpeed;
+    const matrix = this.camera.worldMatrix;
     // three.js cameras look down local -Z, while EEngine cameras look down local +Z.
     // Flip both screen axes so drag-panning follows the pointer in screen space.
     this.panOffset.x += deltaX * distance * matrix[0]!;
@@ -326,16 +321,16 @@ export class OrbitControls {
 
   /** 将外部设置的相机姿态同步回轨道状态。 */
   private syncFromCamera(): void {
-    const offset = this.scratchOffset.subVectors(this.camera.transform.position, this.target);
+    const offset = this.scratchOffset.subVectors(
+      this.camera.getWorldPosition(this.worldPosition),
+      this.target
+    );
     const radius = Math.max(EPS, offset.length());
     this.spherical.radius = clamp(radius, this.minDistance, this.maxDistance);
     this.spherical.theta = Math.atan2(offset.x, offset.z);
     this.spherical.phi = Math.acos(clamp(offset.y / radius, -1, 1));
-    this.lastPosition.copy(this.camera.transform.position);
-    this.lastRotation.x = this.camera.transform.rotation.x;
-    this.lastRotation.y = this.camera.transform.rotation.y;
-    this.lastRotation.z = this.camera.transform.rotation.z;
-    this.lastRotation.w = this.camera.transform.rotation.w;
+    this.lastPosition.copy(this.camera.getWorldPosition(this.worldPosition));
+    this.lastWorldMatrix.set(this.camera.worldMatrix);
   }
 
   reset(): void {
@@ -359,12 +354,8 @@ export class OrbitControls {
     if (!Number.isFinite(deltaTime) || deltaTime < 0) {
       throw new RangeError("OrbitControls deltaTime must be finite and non-negative");
     }
-    const externalChange =
-      !this.lastPosition.equals(this.camera.transform.position) ||
-      this.lastRotation.x !== this.camera.transform.rotation.x ||
-      this.lastRotation.y !== this.camera.transform.rotation.y ||
-      this.lastRotation.z !== this.camera.transform.rotation.z ||
-      this.lastRotation.w !== this.camera.transform.rotation.w;
+    const matrix = this.camera.worldMatrix;
+    const externalChange = this.lastWorldMatrix.some((value, index) => value !== matrix[index]);
     if (
       externalChange &&
       this.sphericalDelta.theta === 0 &&
@@ -388,12 +379,12 @@ export class OrbitControls {
     this.spherical.phi = clamp(
       this.spherical.phi,
       Math.max(EPS, this.minPolarAngle),
-      Math.min(Math.PI - EPS, this.maxPolarAngle),
+      Math.min(Math.PI - EPS, this.maxPolarAngle)
     );
     this.spherical.radius = clamp(
       this.spherical.radius * Math.pow(this.scale, damping),
       this.minDistance,
-      this.maxDistance,
+      this.maxDistance
     );
     this.target.addScaled(this.panOffset, damping);
     const targetLength = this.target.length();
@@ -403,29 +394,26 @@ export class OrbitControls {
     const offset = this.scratchOffset.setFromSphericalCoords(
       this.spherical.radius,
       this.spherical.phi,
-      this.spherical.theta,
+      this.spherical.theta
     );
-    this.scratchTransform.copy(this.camera.transform);
-    this.scratchTransform.position.copy(this.target).add(offset);
-    this.scratchTransform.lookAt(this.target);
-    this.camera.transform.copy(this.scratchTransform);
+    this.camera.setWorldPosition({
+      x: this.target.x + offset.x,
+      y: this.target.y + offset.y,
+      z: this.target.z + offset.z
+    });
+    this.camera.lookAt(this.target);
     this.camera.update();
-    this.lastPosition.copy(this.camera.transform.position);
-    this.lastRotation.x = this.camera.transform.rotation.x;
-    this.lastRotation.y = this.camera.transform.rotation.y;
-    this.lastRotation.z = this.camera.transform.rotation.z;
-    this.lastRotation.w = this.camera.transform.rotation.w;
+    this.lastPosition.copy(this.camera.getWorldPosition(this.worldPosition));
+    this.lastWorldMatrix.set(this.camera.worldMatrix);
     this.sphericalDelta.theta *= 1 - damping;
     this.sphericalDelta.phi *= 1 - damping;
     this.panOffset.multiplyScalar(1 - damping);
     // Dolly is multiplicative: decay its logarithm, so equal elapsed time
     // consumes the same total scale at any tick rate (including wheel impulses).
     this.scale = Math.pow(this.scale, 1 - damping);
-    const changed = Math.hypot(
-      oldX - this.lastPosition.x,
-      oldY - this.lastPosition.y,
-      oldZ - this.lastPosition.z,
-    ) > EPS || externalChange;
+    const changed =
+      Math.hypot(oldX - this.lastPosition.x, oldY - this.lastPosition.y, oldZ - this.lastPosition.z) > EPS ||
+      externalChange;
     if (changed) this.dispatch("change");
     return changed;
   }

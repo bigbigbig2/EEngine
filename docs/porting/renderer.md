@@ -3,6 +3,8 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - docs/design/eengine-user-world-runtime-boundaries-2026-10.md
+    - docs/implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md
     - docs/design/eengine-sssr-reconstruction-2026-10.md
     - docs/implementation/eengine-sssr-reconstruction-execution-2026-10.md
     - docs/design/EEngine-DevTools-System-Spec.md
@@ -123,6 +125,23 @@ verifies:
 # EEngine Next：开源迁移来源与采用边界
 
 > 当前SCGI来源决定只读[2026-10-17记录](#surface-cache-gi-2026-10-17)。本文较早的Atlas DDGI、独立Screen GI、Surface C缓存研究保留原始来源与采用身份，不再作为当前GI施工顺序。研究记录与生产adoption分开，不能据历史候选恢复旧owner。
+
+## 用户世界与运行时边界参考（2026-10-31）
+
+本地基线 `7c9d552ae166be97e7f2ee37b134fed92621ce4c`；目标 owner 为 Scene/Node/Geometry、ModelAsset/ModelInstance/InstanceSet、现有 GpuRenderWorld 与 View。完整决定及源码链接只读[设计第18节](../design/eengine-user-world-runtime-boundaries-2026-10.md#18-参考实现与本地采用边界)，实施与验证只读[执行计划](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md)。
+
+| Upstream / revision / license                                      | Source → 本地参考边界                                                                          |
+| ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| three.js `cb0a902b668f848b2a0b6e1fb8f928f5a8ef1168`，MIT           | Object3D、InstancedMesh、BatchedMesh → 节点编辑与批量体验，不复制对象树/draw ownership         |
+| Filament `fd9ec7ff9510df148011c5326bcb50d4bfb811ca`，Apache-2.0    | View.h 的 scene/camera/target/viewport/TAA settings → 显式观察与 per-view 状态                 |
+| Bevy `ae6152152d6fb8308ad6038314b48ef295e80fbc`，MIT OR Apache-2.0 | crates/bevy_extract 的 Extract / sync_world → 只读提取、身份映射，不引入 ECS/sub-app           |
+| Babylon.js `1b26881f8120797f5726b4aa23eaa16e62c479fe`，Apache-2.0  | assetContainer::instantiateModelsToScene → 内容与多次使用分离，不照搬节点 clone/Scene 生命周期 |
+
+**Reference only / not adopted as code**：已核固定源码与 license，无外部代码移植、依赖或新 shader 算法。source lease、局部 publication、active-slot 寻址、WebGPU frame/fence 集成为本地设计，U2–U5 尚未实施；应保留唯一 writer、独占 bytes hand-off、abort/retry、最后 fence 与多 View history。不提升外部 adoption 或性能状态。未来引入表达性代码时另补实际函数映射和 notice。
+
+**U1 Local integration / direct reuse**：复用上述本地基线的 `mat4FromTRS/mat4Multiply/mat4Invert`、`Quat.__setFromRotationMatrix/_lookRotation`；现有 Geometry 的 normal/tangent/attribute kernel 移至内部 GeometryBuilder → owned SourceGeometry/Geometry → SceneGeometryCanonicalizerV1 → 原有 Product/WASM producer。Node/Scene 的受控修改、dirty/journal 和 Camera 完整 world inverse 为本地集成；normalized source bounds 复用原 `decodeGeometryVertexComponent`。保留 affine/reflection、reverse-Z、appearance metric、实际 cook/驻留/publication 与 frame/fence 语义；删除的是无 consumer 的旧 authoring meshlet packer，不是当前 meshoptimizer/native/WASM 算法或其来源。独立 gl-matrix 3.4.4（现有 MIT 依赖）核对变换/逆数值；集中 host 与真实 Native Surface 接线验证结果见执行计划第11节，不据此宣称外部框架完整采用或性能改善。
+
+格式 reference：Khronos glTF `59ecbdba704206bb656965ab4e202881806066f1` 的 EXT_mesh_gpu_instancing README 与 Specification Appendix C，核对 accessor count、TRS 组合、quaternion LINEAR/CUBICSPLINE。仅引用规范，不复制文本/代码；本地 importer/sampler 的实现与数值对照尚未开展。
 
 ## Sky IBL / HDR 自动曝光局部修复（2026-10-10）
 

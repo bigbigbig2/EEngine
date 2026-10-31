@@ -419,10 +419,10 @@ function snapshot() {
       surfaceCacheGiEvidence: renderer?.surfaceCacheGiEvidence() ?? null,
       stages: renderer?.mainFrameGraphEvidence()?.program.stages ?? [],
       camera: {
-        position: [camera.transform.position.x, camera.transform.position.y, camera.transform.position.z],
+        position: [camera.position.x, camera.position.y, camera.position.z],
         near: camera.near,
         far: camera.far,
-        fov: camera.fov_degrees,
+        fov: camera.fovDegrees,
         target: controls ? [controls.target.x, controls.target.y, controls.target.z] : null
       },
       geometryActivity,
@@ -872,10 +872,10 @@ async function start(): Promise<void> {
     const values = query.get("performanceCamera")!.split(",").map(Number);
     if (values.length !== 6 || !values.every(Number.isFinite))
       throw new RangeError("Invalid diagnostic camera");
-    camera.transform.position.set(values[0]!, values[1]!, values[2]!);
+    camera.position.set(values[0]!, values[1]!, values[2]!);
     controls.target.set(values[3]!, values[4]!, values[5]!);
     controls.reset();
-    camera.transform.lookAt({ x: values[3]!, y: values[4]!, z: values[5]! });
+    camera.lookAt({ x: values[3]!, y: values[4]!, z: values[5]! });
     camera.update();
     renderer.invalidateTemporalHistory();
   }
@@ -1027,19 +1027,19 @@ function frameScene(): void {
   if (!framing || !controls || !renderer) return;
   const c = framing.center,
     r = framing.radius;
-  camera.fov_degrees = 60;
+  camera.fovDegrees = 60;
   element<HTMLInputElement>("fov").value = "60";
   element("fov-value").textContent = "60 deg";
   camera.near = Math.max(0.01, r / 5000);
   camera.far = r * 20;
   const halfFov = Math.atan(Math.tan(Math.PI / 6) * Math.min(1, camera.aspect));
   const distance = (r / Math.sin(halfFov)) * 1.12;
-  camera.transform.position.set(
+  camera.position.set(
     c[0] + distance * 0.6,
     c[1] + distance * 0.5,
     c[2] + distance * Math.sqrt(0.39)
   );
-  camera.transform.lookAt({ x: c[0], y: c[1], z: c[2] });
+  camera.lookAt({ x: c[0], y: c[1], z: c[2] });
   controls.target.set(c[0], c[1], c[2]);
   controls.minDistance = r / 1000;
   controls.maxDistance = r * 15;
@@ -1435,7 +1435,7 @@ for (const [id, format, apply] of [
     "fov",
     (v: number) => `${v} deg`,
     (v: number) => {
-      camera.fov_degrees = v;
+      camera.fovDegrees = v;
       camera.update();
     }
   ]
@@ -1620,15 +1620,15 @@ if(query.get("devtools")!=="0") {
       submissionScope:"Renderer onFrameFinished notifications; intervals are host submit notification intervals"}),
     resetSamples:resetFrameSamples,
     setCamera(position,target,cut){
-      camera.transform.position.set(...position);controls?.target.set(...target);controls?.reset();
-      camera.transform.lookAt({x:target[0],y:target[1],z:target[2]});camera.update();
+      camera.position.set(...position);controls?.target.set(...target);controls?.reset();
+      camera.lookAt({x:target[0],y:target[1],z:target[2]});camera.update();
       if(cut){renderer?.invalidateTemporalHistory();}
     },
     closeView(){
       if(!framing){throw new Error("Scene framing is not ready");}
       const c=framing.center,r=framing.radius;
-      camera.transform.position.set(c[0]+r*.08,c[1]+r*.08,c[2]+r*.22);
-      camera.transform.lookAt({x:c[0],y:c[1],z:c[2]});controls?.target.set(c[0],c[1],c[2]);camera.update();
+      camera.position.set(c[0]+r*.08,c[1]+r*.08,c[2]+r*.22);
+      camera.lookAt({x:c[0],y:c[1],z:c[2]});controls?.target.set(c[0],c[1],c[2]);camera.update();
       renderer?.invalidateTemporalHistory();
     }
   });

@@ -420,12 +420,12 @@ function compileSceneGraph(
           camera: cameraBuffer,
           frameInstances: shadow.frameInstances,
           cameraPosition: [
-            bindings.camera.transform.matrix[12]!,
-            bindings.camera.transform.matrix[13]!,
-            bindings.camera.transform.matrix[14]!
+            bindings.camera.worldMatrix[12]!,
+            bindings.camera.worldMatrix[13]!,
+            bindings.camera.worldMatrix[14]!
           ],
-          viewMatrix: bindings.camera.view_matrix,
-          clipFromWorld: bindings.camera.view_projection_matrix,
+          viewMatrix: bindings.camera.viewMatrix,
+          clipFromWorld: bindings.camera.viewProjectionMatrix,
           frameGeometry: result.frame.frameGeometry,
           depthRange: vsmDepthRange!,
           resources: bindings.vsm!,
@@ -880,12 +880,12 @@ function compileSceneGraph(
         frameIndex: frame.frameIndex,
         lightingDiagnostic: frame.view.environment.scene.physical_environment.lightingDiagnostic,
         cameraPosition: [
-          frame.camera.transform.matrix[12]!,
-          frame.camera.transform.matrix[13]!,
-          frame.camera.transform.matrix[14]!
+          frame.camera.worldMatrix[12]!,
+          frame.camera.worldMatrix[13]!,
+          frame.camera.worldMatrix[14]!
         ],
         preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
-        viewMatrix: frame.camera.view_matrix,
+        viewMatrix: frame.camera.viewMatrix,
         camera: frame.view.gpu_camera_state.buffer,
         output: texture(nativeHdr),
         reflections:
@@ -1147,11 +1147,11 @@ function compileSceneGraph(
               currentExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
               previousExposure: resources.get(gpuPriorExposure) as GPUBuffer,
               camera: {
-                projection: camera.projection_matrix,
+                projection: camera.projectionMatrix,
                 inverseProjection: camera.projection_matrix_inverse,
-                view: frame.camera.view_matrix,
+                view: frame.camera.viewMatrix,
                 inverseView: camera.view_matrix_inverse,
-                viewProjection: camera.view_projection_matrix,
+                viewProjection: camera.viewProjectionMatrix,
                 inverseViewProjection: camera.view_projection_matrix_inverse
               },
               settings: frame.screenSpaceReflections,

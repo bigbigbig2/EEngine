@@ -40,8 +40,8 @@ export async function runDevToolsUiGpu() {
       geometry = new BoxGeometry(1, 1, 1);
     scene.add(Mesh.from(geometry, new StandardMaterial()));
     camera.aspect = 32 / 24;
-    camera.transform.position.set(0, 0, 4);
-    camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+    camera.position.set(0, 0, 4);
+    camera.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
     const cooked = await cookGeometryAssetPackage(
       buildBoxSourceGeometry(1, 1, 1),

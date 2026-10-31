@@ -65,8 +65,8 @@ async function rendererCase(product) {
     const scene = new Scene();
     const camera = new PerspectiveCamera();
     camera.aspect = 1;
-    camera.transform.position.set(0, 0, 4);
-    camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+    camera.position.set(0, 0, 4);
+    camera.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
     const material = new StandardMaterial();
     material.is_unlit = false;
@@ -131,7 +131,7 @@ async function rendererCase(product) {
       });
     } else {
       const geometry = new BoxGeometry(1, 1, 1);
-      scene.add([Mesh.from(geometry, material), Mesh.from(geometry, material)]);
+      scene.add(Mesh.from(geometry, material), Mesh.from(geometry, material));
       const cooked = await cookGeometryAssetPackage(
         buildBoxSourceGeometry(1, 1, 1),
         createGeometryCookRecipe()
@@ -210,12 +210,12 @@ async function rendererCase(product) {
     beginRendererCapture(renderer, 8, { geometryHeaders: true });
     observe = true;
     await tick();
-    camera.transform.position.set(10000, 0, 4);
-    camera.transform.lookAt({ x: 10000, y: 0, z: 0 });
+    camera.position.set(10000, 0, 4);
+    camera.lookAt({ x: 10000, y: 0, z: 0 });
     camera.update();
     await tick();
-    camera.transform.position.set(0, 0, 4);
-    camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+    camera.position.set(0, 0, 4);
+    camera.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
     await tick();
     // Abort a fully encoded producer; retry reuses renderer index, never FrameKey.

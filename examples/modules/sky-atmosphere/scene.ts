@@ -5,10 +5,9 @@ import {
   StandardMaterial
 } from "../../../engine/src/index.ts";
 import { Attribute } from "../../../engine/src/geometry/Attribute.ts";
-import { MeshletGeometryBase } from "../../../engine/src/geometry/BoxGeometry.ts";
+import { GeometryBuilder } from "../../../engine/src/geometry/GeometryBuilder.ts";
 import { Geometry } from "../../../engine/src/geometry/Geometry.ts";
-import { MeshletAttrName } from "../../../engine/src/geometry/meshletPackedAttrs.ts";
-import { niFromGeometry } from "../../../engine/src/geometry/niMeshlets.ts";
+import { GeometryAttribute } from "../../../engine/src/geometry/GeometryAttribute.ts";
 
 const GROUND_HALF_EXTENT = 15_000;
 const SCENE_SCALE = 1.6;
@@ -61,8 +60,8 @@ function material(name: string, hex: number, roughness: number, metallic = 0): S
   return value;
 }
 
-function createGroundGeometry(): MeshletGeometryBase {
-  const geometry = new Geometry();
+function createGroundGeometry(): Geometry {
+  const geometry = new GeometryBuilder();
   geometry.name = "Mesa Commons ground";
   geometry.index = Attribute.from(new Uint32Array([0, 2, 1, 0, 3, 2]), 1, "index");
   geometry.addAttribute(
@@ -74,19 +73,21 @@ function createGroundGeometry(): MeshletGeometryBase {
         -GROUND_HALF_EXTENT, 0, GROUND_HALF_EXTENT
       ]),
       3,
-      MeshletAttrName.Position
+      GeometryAttribute.Position
     )
   );
   geometry.addAttribute(
-    Attribute.from(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3, MeshletAttrName.Normal)
+    Attribute.from(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3, GeometryAttribute.Normal)
   );
   geometry.addAttribute(
-    Attribute.from(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2, MeshletAttrName.Uv0)
+    Attribute.from(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2, GeometryAttribute.Uv0)
   );
-  return niFromGeometry(geometry, new MeshletGeometryBase());
+  geometry.ensureNormals();
+  geometry.computeTangents();
+  return new Geometry(geometry.toSourceGeometry({ sourceId: geometry.name || "procedural" }));
 }
 
-function createLowPolySphere(radius: number, rings = 20, segments = 32): MeshletGeometryBase {
+function createLowPolySphere(radius: number, rings = 20, segments = 32): Geometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
@@ -114,13 +115,15 @@ function createLowPolySphere(radius: number, rings = 20, segments = 32): Meshlet
     }
   }
 
-  const geometry = new Geometry();
+  const geometry = new GeometryBuilder();
   geometry.name = "Low-poly sun stone";
   geometry.index = Attribute.from(new Uint32Array(indices), 1, "index");
-  geometry.addAttribute(Attribute.from(new Float32Array(positions), 3, MeshletAttrName.Position));
-  geometry.addAttribute(Attribute.from(new Float32Array(normals), 3, MeshletAttrName.Normal));
-  geometry.addAttribute(Attribute.from(new Float32Array(uvs), 2, MeshletAttrName.Uv0));
-  return niFromGeometry(geometry, new MeshletGeometryBase());
+  geometry.addAttribute(Attribute.from(new Float32Array(positions), 3, GeometryAttribute.Position));
+  geometry.addAttribute(Attribute.from(new Float32Array(normals), 3, GeometryAttribute.Normal));
+  geometry.addAttribute(Attribute.from(new Float32Array(uvs), 2, GeometryAttribute.Uv0));
+  geometry.ensureNormals();
+  geometry.computeTangents();
+  return new Geometry(geometry.toSourceGeometry({ sourceId: geometry.name || "procedural" }));
 }
 
 function applyEnvironment(scene: Scene, settings: SkySceneSettings): void {
@@ -214,7 +217,7 @@ export function createSkyScene() {
     );
     scene.add(mesh);
     meshes.push(mesh);
-    triangles += sphereGeometry.primitive_count;
+    triangles += sphereGeometry.getIndexCount() / 3;
   }
 
   let applied: SkySceneSettings | undefined;

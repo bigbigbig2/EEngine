@@ -61,9 +61,9 @@ async function runCase(count, productCount) {
     const scene = new Scene();
     const camera = new PerspectiveCamera();
     camera.aspect = width / height;
-    camera.fov_degrees = 60;
-    camera.transform.position.set(0, 0, 4);
-    camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+    camera.fovDegrees = 60;
+    camera.position.set(0, 0, 4);
+    camera.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
     const material = new StandardMaterial();
     material.is_unlit = true;

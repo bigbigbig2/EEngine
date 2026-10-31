@@ -652,7 +652,7 @@ export class GpuRenderWorld {
       if (ordinaryMeshes !== undefined) {
         this.ordinaryAdapters.set(
           scene,
-          createOrdinarySceneAdapterState(ordinaryMeshes, source.materials, scene.change_revision)
+          createOrdinarySceneAdapterState(ordinaryMeshes, source.materials, scene.changeRevision)
         );
       }
     });
@@ -1015,7 +1015,7 @@ export class GpuRenderWorld {
       const index = adapter.instanceIndexByMesh.get(mesh);
       if (index === undefined) continue;
       transformIndices.push(index);
-      transformValues.push(...mesh.transform_global.matrix);
+      transformValues.push(...mesh.worldMatrix);
     }
 
     const materialIndices: number[] = [];

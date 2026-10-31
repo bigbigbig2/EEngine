@@ -5,6 +5,12 @@ owner: virtual-assets
 state: current
 verifies:
   files:
+    - engine/src/scene/Scene.ts
+    - engine/src/scene/Node3D.ts
+    - engine/src/geometry/Geometry.ts
+    - engine/src/geometry/GeometryBuilder.ts
+    - engine/src/assets/SourceGeometry.ts
+    - engine/src/assets/geometry-product/SceneGeometryCanonicalizerV1.ts
     - engine/src/gpu/GeometryProductAdmission.ts
     - engine/src/gpu/GeometryProductMultiRuntime.ts
     - engine/src/gpu/GeometryProductGpuAbiV1.ts
@@ -35,9 +41,12 @@ verifies:
     - engine/src/assets/geometry-product/GeometryProductQuerySection.ts
     - engine/src/gpu/GeometryQueryDomain.ts
 ---
+
 # Virtual Assets
 
 ## 当前 owner 与生产连接
+
+2026-10-31 U1 已将普通对象接入 owned immutable `Geometry`：Box、普通 glTF/USD 和 procedural 输入直接生成 SourceGeometry，Scene canonicalizer 不再读回旧 meshlet packing。Node/Camera 的受控变换及只读 world matrix、Scene container/root 已实际切换；Product/native/WASM、驻留、VG/VT 与 GPU 算法不变。已无 consumer 的旧 authoring packer 和 SourceGeometryAdapter 随之删除。仍在生产使用的 GpuSceneAdapter/package binding 和 ordinary Scene 显式 resync 保留，统一内容/source 发布属于后续 U3；验证范围只读[用户世界执行计划第11节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#11-u1-实施复核与验证2026-10-31)。
 
 2026-10-16 VT复审后的实际接线：VSM候选脏页经`VsmCasterRecordPass`先计数实际保守pair，再选择总量可容纳的完整页，per-page prefix/cursor生成记录；FrameProgram把同一筛选allocation交给clear/raster/commit。未选页继续dirty，最老页先行；单页超过pair容量仍保留完整implicit。VSM回收在原四类内先冷槽、后近期槽，使用已有last_visited的8帧间隔，不永久pin历史需求；当前帧请求仍全部保护。没有CPU同帧控制、额外submit或改变shadow geometry需求。既有72B延迟publication receipt拆出allocation/coarse misses、evictions、pairMode/failure/pending；caster不再擦掉allocator pending。limited不等于已收敛，`SceneRefinement`进入limited会撤销旧settled时间。Graphics device geometry ledger按共享bank+metadata只计一次，当时固定256KiB单页单槽的slack没有因此消失；后续GRS-1切换见下段。具体检查与剩余边界见当前VT执行§9。
 

@@ -71,10 +71,10 @@ export async function runTextureRendererGpuOracle() {
     );
     const camera = new PerspectiveCamera();
     camera.aspect = 1920 / 1080;
-    camera.fov_degrees = 60;
+    camera.fovDegrees = 60;
     camera.near = 0.05;
-    camera.transform.position.set(10, 7, 12);
-    camera.transform.lookAt({ x: 0, y: 3, z: 0 });
+    camera.position.set(10, 7, 12);
+    camera.lookAt({ x: 0, y: 3, z: 0 });
     camera.update();
     const cpu = [];
     for (let i = 0; i < 50; i++) {

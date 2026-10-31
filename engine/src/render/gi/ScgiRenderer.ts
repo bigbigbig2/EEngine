@@ -150,9 +150,9 @@ export class ScgiRenderer {
       this.retireEstimator();
     }
     const camera = [
-      view.camera.camera.transform.matrix[12]!,
-      view.camera.camera.transform.matrix[13]!,
-      view.camera.camera.transform.matrix[14]!,
+      view.camera.camera.worldMatrix[12]!,
+      view.camera.camera.worldMatrix[13]!,
+      view.camera.camera.worldMatrix[14]!,
     ] as const;
     const configuration = JSON.stringify([
       width,
@@ -304,10 +304,10 @@ export class ScgiRenderer {
       physical: input.physical,
       environment,
       authoredSolarDisk: input.authoredEnvironment ? ("embedded" as const) : ("absent" as const),
-      view: view.camera.camera.view_matrix,
+      view: view.camera.camera.viewMatrix,
       camera,
       coneWidth: 0,
-      coneSpread: 2 / (height * Math.abs(view.camera.projection_matrix[5]!)),
+      coneSpread: 2 / (height * Math.abs(view.camera.projectionMatrix[5]!)),
       rayDistance: Infinity,
       environmentScale: 1,
       environmentEpoch: Math.max(
@@ -474,10 +474,10 @@ export class ScgiRenderer {
         product: job.runtime.virtualGeometry ?? undefined,
       },
       {
-        currentView: view.camera.camera.view_matrix,
+        currentView: view.camera.camera.viewMatrix,
         inverseViewProjection: view.camera.view_projection_matrix_inverse,
-        previousView: previous.camera.view_matrix,
-        previousProjection: previous.projection_matrix,
+        previousView: previous.camera.viewMatrix,
+        previousProjection: previous.projectionMatrix,
         previousInverseViewProjection: previous.view_projection_matrix_inverse,
         camera: frame.camera,
         previousValid: frame.previousValid,
@@ -510,10 +510,10 @@ export class ScgiRenderer {
       tangentDistance: settings.voxelSize,
     });
     frame.estimator.encode(transaction, {
-      view: view.camera.camera.view_matrix,
+      view: view.camera.camera.viewMatrix,
       camera: frame.camera,
       coneWidth: 0,
-      coneSpread: 2 / (transaction.publication.extent[1] * Math.abs(view.camera.projection_matrix[5]!)),
+      coneSpread: 2 / (transaction.publication.extent[1] * Math.abs(view.camera.projectionMatrix[5]!)),
     });
     this.filter.encode(transaction, surfaceCacheGiFilter(settings, serial, frame.queryRevision));
     transaction.command.diagnostics?.hostFact("gi.queryRevision", frame.queryRevision);

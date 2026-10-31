@@ -822,7 +822,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     await replaceScene([1, 1, 1], [0, 0, 0], { second: true });
     const spot = new SpotLight();
     spot.position = [0, 0, 0];
-    spot.forward = [0, 0, 1];
+    spot.setDirection([0, 0, 1]);
     spot.angle = Math.PI / 3;
     spot.penumbra = 0.3;
     spot.distance = 4;
@@ -867,7 +867,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     estimator = null;
     lights.source.remove(spot);
     const directional = new DirectionalLight();
-    directional.forward = [0, 0, 1];
+    directional.setDirection([0, 0, 1]);
     directional.intensity = 2;
     lights.source.add(directional);
     update = scgiCommand(graphics);
@@ -897,7 +897,7 @@ export async function runScgiEstimatorGpuOracle(device) {
       shadowWindows.push({ batchRays, rays: result.estimate[4] });
     }
       const secondDirectional = new DirectionalLight();
-      secondDirectional.forward = [0, 0, 1];
+      secondDirectional.setDirection([0, 0, 1]);
       secondDirectional.intensity = 1;
       lights.source.add(secondDirectional);
       update = scgiCommand(graphics);

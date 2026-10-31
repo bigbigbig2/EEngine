@@ -99,7 +99,7 @@ fn main() {
   occluderMatrix[13] = 1.2;
   occluderMatrix[14] = 5;
   const occluder = Mesh.from(geometry, receiverMaterial, occluderMatrix);
-  scene.add([receiver, caster, occluder]);
+  scene.add(receiver, caster, occluder);
   const distant = [];
   for (let index = 0; index < 128; index++) {
     const matrix = [...casterMatrix];
@@ -120,9 +120,9 @@ fn main() {
       GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.AlphaTested;
   const camera = new PerspectiveCamera();
   camera.aspect = width / height;
-  camera.fov_degrees = 60;
-  camera.transform.position.set(0, 0, 8);
-  camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+  camera.fovDegrees = 60;
+  camera.position.set(0, 0, 8);
+  camera.lookAt({ x: 0, y: 0, z: 0 });
   camera.update();
   const makeRead = (size) => {
     const buffer = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -465,36 +465,33 @@ fn main() {
     const retry = await inspect("abort-retry");
     assert.deepEqual(retry.eligibleCasterInstances, [casterIndex]);
     assert.ok(retry.receiverRadiance < alphaDiscard.receiverRadiance * 0.8);
-    caster.transform_local.position.set(2, 5, 3);
-    caster.transform_local.updateMatrix();
+    caster.localTransform.position.set(2, 5, 3);
     caster.updateMatrices();
     caster.needsUpdate = true;
     renderer.graphics.render_world.queuePatch(scene, {
       frameId: renderer.frame_count,
       transforms: {
         indices: new Uint32Array([casterSlot]),
-        transforms: new Float32Array(caster.transform_global.matrix)
+        transforms: new Float32Array(caster.worldMatrix)
       }
     });
     await tick();
     const casterMoved = await inspect("caster-moved");
     assert.ok(
       casterMoved.receiverRadiance > independent.receiverRadiance + 0.1,
-      `Moving caster must update shadow: ${JSON.stringify({ casterMoved, matrix: [...caster.transform_global.matrix], generation: actualJob.shadowFrame.generation })}`
+      `Moving caster must update shadow: ${JSON.stringify({ casterMoved, matrix: [...caster.worldMatrix], generation: actualJob.shadowFrame.generation })}`
     );
-    caster.transform_local.position.set(0, 5, 3);
-    caster.transform_local.updateMatrix();
+    caster.localTransform.position.set(0, 5, 3);
     caster.updateMatrices();
     caster.needsUpdate = true;
-    receiver.transform_local.position.set(0.5, 0, 0);
-    receiver.transform_local.updateMatrix();
+    receiver.localTransform.position.set(0.5, 0, 0);
     receiver.updateMatrices();
     receiver.needsUpdate = true;
     renderer.graphics.render_world.queuePatch(scene, {
       frameId: renderer.frame_count,
       transforms: {
         indices: new Uint32Array([casterSlot, receiverSlot]),
-        transforms: new Float32Array([...caster.transform_global.matrix, ...receiver.transform_global.matrix])
+        transforms: new Float32Array([...caster.worldMatrix, ...receiver.worldMatrix])
       }
     });
     await tick();
@@ -569,23 +566,20 @@ fn main() {
     // Visible to the camera frustum but hidden by a non-shadow-casting blocker.
     // The light direction still projects this caster onto the visible center.
     scene.physical_environment.setSun([0, 2 / Math.hypot(2, 3), 3 / Math.hypot(2, 3)], [8, 8, 8]);
-    caster.transform_local.position.set(0, 2, 3);
-    caster.transform_local.updateMatrix();
+    caster.localTransform.position.set(0, 2, 3);
     caster.updateMatrices();
-    receiver.transform_local.position.set(0, 0, 0);
-    receiver.transform_local.updateMatrix();
+    receiver.localTransform.position.set(0, 0, 0);
     receiver.updateMatrices();
-    occluder.transform_local.position.set(0, 1.2, 5);
-    occluder.transform_local.updateMatrix();
+    occluder.localTransform.position.set(0, 1.2, 5);
     occluder.updateMatrices();
     renderer.graphics.render_world.queuePatch(scene, {
       frameId: renderer.frame_count,
       transforms: {
         indices: new Uint32Array([casterSlot, receiverSlot, occluderSlot]),
         transforms: new Float32Array([
-          ...caster.transform_global.matrix,
-          ...receiver.transform_global.matrix,
-          ...occluder.transform_global.matrix
+          ...caster.worldMatrix,
+          ...receiver.worldMatrix,
+          ...occluder.worldMatrix
         ])
       }
     });

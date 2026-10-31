@@ -57,12 +57,12 @@ export class GPUCameraState {
     this.cameraValue = value;
   }
 
-  get view_projection_matrix(): Float32Array {
+  get viewProjectionMatrix(): Float32Array {
     return this.viewProjection;
   }
 
   /** The projection actually uploaded for this frame, including view jitter. */
-  get projection_matrix(): Float32Array {
+  get projectionMatrix(): Float32Array {
     return this.currentProjection;
   }
 
@@ -74,14 +74,14 @@ export class GPUCameraState {
   update(command: GPUCommandContext): void {
     const camera = this.cameraValue;
     camera.update();
-    const projection = Float64Array.from(camera.projection_matrix);
+    const projection = Float64Array.from(camera.projectionMatrix);
     projection[8] = projection[8]! + this.viewportOffset[0]!;
     projection[9] = projection[9]! - this.viewportOffset[1]!;
     this.currentProjection.set(projection);
-    const viewProjection = multiplyMat4(projection, camera.view_matrix);
+    const viewProjection = multiplyMat4(projection, camera.viewMatrix);
     this.viewProjection.set(viewProjection);
-    const transformInverse = invertMat4(camera.transform.matrix);
-    const viewInverse = invertMat4(camera.view_matrix);
+    const transformInverse = invertMat4(camera.worldMatrix);
+    const viewInverse = invertMat4(camera.viewMatrix);
     const projectionInverse = invertMat4(projection);
     this.currentInverseProjection.set(projectionInverse);
     this.currentInverseView.set(viewInverse);
@@ -101,15 +101,15 @@ export class GPUCameraState {
       depthToView[0] = near / (far - near);
       depthToView[1] = (far * near) / (far - near);
     }
-    const fov = (camera as PerspectiveCamera).fov;
+    const fov = (camera as PerspectiveCamera).fovRadians;
     const cotangent = Math.cos(0.5 * fov) / Math.sin(0.5 * fov);
     depthToView[2] = 1 / (cotangent / camera.aspect);
     depthToView[3] = 1 / cotangent;
     writeWgslToBuffer(
       {
-        transform: camera.transform.matrix,
+        transform: camera.worldMatrix,
         transform_inverse: transformInverse,
-        view_matrix: camera.view_matrix,
+        view_matrix: camera.viewMatrix,
         view_matrix_inverse: viewInverse,
         projection_matrix: projection,
         projection_matrix_inverse: projectionInverse,
@@ -127,6 +127,8 @@ export class GPUCameraState {
   /** Commit the CPU mirror of an already encoded camera copy after submission. */
   copyCpu(source: GPUCameraState): void {
     this.cameraValue.copy(source.camera);
+    this.cameraValue.setWorldMatrix(source.camera.worldMatrix);
+    this.cameraValue.update();
     this.viewportOffset.set(source.viewportOffset);
     this.viewProjection.set(source.viewProjection);
     this.currentProjection.set(source.currentProjection);

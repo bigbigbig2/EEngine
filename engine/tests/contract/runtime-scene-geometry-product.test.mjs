@@ -207,16 +207,8 @@ test("the runtime Scene producer rejects unsupported or empty input", async () =
   const module = await cookerModule();
   const empty = new Scene();
   assert.throws(() => canonicalizeSceneGeometryV1(empty), /non-empty Scene/u);
-  const foreign = new Scene();
   const mesh = new Mesh();
-  mesh.geometry = {
-    name: "not-meshlet-packed",
-    bounding_box: new Float32Array([-1, -1, -1, 1, 1, 1]),
-    bounding_sphere: new Float32Array([0, 0, 0, 1]),
-  };
-  mesh.material = new StandardMaterial();
-  foreign.add(mesh);
-  assert.throws(() => canonicalizeSceneGeometryV1(foreign), /meshlet-packed geometry/u);
+  assert.throws(() => { mesh.geometry = { name: "foreign geometry" }; }, /owned Geometry version/);
   await assert.rejects(
     cookSceneGeometryProductV1(meshScene(), { ...COOK_OPTIONS, module: undefined }),
     /WASM cooker module/u,

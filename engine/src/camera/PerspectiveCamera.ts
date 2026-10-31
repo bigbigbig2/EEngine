@@ -1,67 +1,68 @@
-/**
- * 透视相机：根据视场角和宽高比生成无限远 reverse-Z 投影矩阵。
- */
-
 import { Camera } from "./Camera.js";
+import { Node3D } from "../scene/Node3D.js";
 import { mat4PerspectiveInfiniteReverseZ } from "../core/math/Mat4.js";
 
-const DEG2RAD = Math.PI / 180;
-const RAD2DEG = 180 / Math.PI;
+export interface PerspectiveCameraOptions {
+  readonly fovDegrees?: number;
+  readonly near?: number;
+  readonly far?: number;
+  readonly aspect?: number;
+}
 
 export class PerspectiveCamera extends Camera {
-  declare isPerspectiveCamera: boolean;
+  readonly isPerspectiveCamera = true;
+  private radians = Math.PI / 4;
 
-  private _fov = 45 * DEG2RAD;
+  constructor(options: PerspectiveCameraOptions = {}) {
+    super();
+    if (options.fovDegrees !== undefined) {
+      this.fovDegrees = options.fovDegrees;
+    }
+    if (options.near !== undefined) {
+      this.near = options.near;
+    }
+    if (options.far !== undefined) {
+      this.far = options.far;
+    }
+    if (options.aspect !== undefined) {
+      this.aspect = options.aspect;
+    }
+  }
 
   override get isInfiniteFar(): boolean {
     return true;
   }
-
-  get fov(): number {
-    return this._fov;
+  get fovRadians(): number {
+    return this.radians;
   }
-  set fov(fov_radians: number) {
-    this._fov = fov_radians;
+  set fovRadians(value: number) {
+    if (!Number.isFinite(value) || value <= 0 || value >= Math.PI) {
+      throw new RangeError("Perspective fov must be in (0, PI)");
+    }
+    this.radians = value;
   }
-
-  get fov_degrees(): number {
-    return this._fov * RAD2DEG;
+  get fovDegrees(): number {
+    return (this.radians * 180) / Math.PI;
   }
-  set fov_degrees(degrees: number) {
-    this._fov = degrees * DEG2RAD;
+  set fovDegrees(value: number) {
+    this.fovRadians = (value * Math.PI) / 180;
   }
 
   override equals(other: Camera): boolean {
-    return (
-      (other as PerspectiveCamera).isPerspectiveCamera === true &&
-      this._fov === (other as PerspectiveCamera).fov &&
-      super.equals(other)
-    );
+    return other instanceof PerspectiveCamera && this.radians === other.radians && super.equals(other);
   }
-
-  override copy(other: Camera): void {
+  override copy(other: Node3D): void {
+    if (!(other instanceof PerspectiveCamera)) {
+      throw new TypeError("PerspectiveCamera.copy requires a PerspectiveCamera");
+    }
+    this.radians = other.radians;
     super.copy(other);
-    this._fov = (other as PerspectiveCamera)._fov;
   }
-
-  override clone(): PerspectiveCamera {
-    const c = new PerspectiveCamera();
-    c.copy(this);
-    return c;
+  override updateFrustum(): void {
+    super.updateFrustum();
+    this.frustum.fill(0, 20, 24);
   }
-
-  override update_frustum(): void {
-    super.update_frustum();
-    const e = this.frustum;
-    e[20] = 0;
-    e[21] = 0;
-    e[22] = 0;
-    e[23] = 0;
-  }
-
-  override update_projection(): void {
-    mat4PerspectiveInfiniteReverseZ(this.projection_matrix, this._fov, this.aspect, this.near);
+  override updateProjection(): void {
+    mat4PerspectiveInfiniteReverseZ(this.projectionMatrix, this.radians, this.aspect, this.near);
   }
 }
-
-Object.assign(PerspectiveCamera.prototype, { isPerspectiveCamera: true });

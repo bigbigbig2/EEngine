@@ -203,7 +203,7 @@ export async function scgiLabReference(lab) {
   const field = new Uint32Array(await readBuffer(device, publication.candidateWorldField.segments[0].buffer));
   const anchors = new Float32Array(await readBuffer(device, publication.anchors[0].buffer));
   const source = await readSource(lab);
-  const vp = gather.view.camera.view_projection_matrix;
+  const vp = gather.view.camera.viewProjectionMatrix;
   const width = publication.halfExtent[0],
     height = publication.halfExtent[1];
   const spp = 8192;
@@ -405,8 +405,8 @@ export async function createScgiLab(context, width = 160, height = 120, quality 
   scene.add(light);
   const camera = new PerspectiveCamera();
   camera.aspect = width / height;
-  camera.transform.position.set(0, 0.3, 5.8);
-  camera.transform.lookAt({ x: 0, y: -0.3, z: -0.7 });
+  camera.position.set(0, 0.3, 5.8);
+  camera.lookAt({ x: 0, y: -0.3, z: -0.7 });
   camera.update();
   const errors = [];
   renderer.device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
@@ -1019,11 +1019,11 @@ export async function runScgiGatherGpuOracle() {
       "Native must not drain stale source requests into work on reuse frames");
   }
   assert.ok(reused > 0 && updated > 0, "period4 executes both transport and reuse");
-  lab.camera.transform.position.x += 0.1;
+  lab.camera.position.x += 0.1;
   lab.camera.update();
   await lab.tick();
   assert.equal(lab.frame.scgi.gather.updateTransport, true, "ordinary camera motion refreshes screen probes");
-  lab.camera.transform.position.x -= 0.1;
+  lab.camera.position.x -= 0.1;
   lab.camera.update();
   await lab.tick();
   renderer.setSurfaceCacheGiSettings({ gatherUpdatePeriod: 1 });
@@ -1127,7 +1127,7 @@ export async function runScgiGatherGpuOracle() {
     "lighting change rejects mismatched prediction history",
   );
   await lab.tick();
-  lab.movingEmitter.transform_local.position.x *= -1;
+  lab.movingEmitter.localTransform.position.x *= -1;
   lab.movingEmitter.updateMatrices();
   await lab.tick();
   assert.equal(lab.frame.scgi.gather.updateTransport, true, "geometry changes bypass the periodic schedule");

@@ -41,8 +41,8 @@ test("actual perspective raster displacement equals the FSR pixel offset at firs
       view.setJitter(jx, jy);
       state.update(command);
       // Project a fixed view point z=-2 and apply the real top-left viewport.
-      const p = state.projection_matrix;
-      const base = camera.projection_matrix;
+      const p = state.projectionMatrix;
+      const base = camera.projectionMatrix;
       const actual = [(-(p[8] - base[8]) * width) / 2, ((p[9] - base[9]) * height) / 2];
       assert.ok(Math.abs(actual[0] - jx) < 1e-6, `${width} x jitter`);
       assert.ok(Math.abs(actual[1] - jy) < 1e-6, `${height} y jitter`);

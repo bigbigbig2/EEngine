@@ -2,6 +2,7 @@
  * 公共 API 入口：集中导出渲染器、场景、资源加载和基础类型。
  */
 
+export { Geometry } from "./geometry/Geometry.js";
 export { BoxGeometry, buildBoxSourceGeometry } from "./geometry/BoxGeometry.js";
 export { SOURCE_DEFAULT_MATERIAL_ID, createSourceGeometry } from "./assets/SourceGeometry.js";
 export type {

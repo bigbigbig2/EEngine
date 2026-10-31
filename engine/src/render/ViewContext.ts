@@ -124,7 +124,7 @@ export class GPUViewContext {
       { x: 0.5 * this.width, y: 0.5 * this.height, z: 0 },
       { x: 0.5 * this.width, y: -0.5 * this.height, z: 1 },
     );
-    mat4Multiply(this.projectionMatrix, this.viewportMatrix, this.camera.view_projection_matrix);
+    mat4Multiply(this.projectionMatrix, this.viewportMatrix, this.camera.viewProjectionMatrix);
     writeWgslToBuffer(
       {
         projection_matrix: this.projectionMatrix,

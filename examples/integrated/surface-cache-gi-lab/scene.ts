@@ -8,10 +8,9 @@ import {
 import type { PhysicalLightingDiagnostic } from "../../../engine/src/index.ts";
 import { calendarSunDirection } from "./sun-calendar.ts";
 import { Attribute } from "../../../engine/src/geometry/Attribute.ts";
-import { MeshletGeometryBase } from "../../../engine/src/geometry/BoxGeometry.ts";
+import { GeometryBuilder } from "../../../engine/src/geometry/GeometryBuilder.ts";
 import { Geometry } from "../../../engine/src/geometry/Geometry.ts";
-import { MeshletAttrName } from "../../../engine/src/geometry/meshletPackedAttrs.ts";
-import { niFromGeometry } from "../../../engine/src/geometry/niMeshlets.ts";
+import { GeometryAttribute } from "../../../engine/src/geometry/GeometryAttribute.ts";
 
 type Triple = readonly [number, number, number];
 
@@ -123,7 +122,7 @@ function material(name: string, color: Triple, metallic = 0, roughness = 0.85): 
 }
 
 /** A small UV sphere, cooked through the same GeometryProduct path as boxes. */
-function sphere(radius: number): MeshletGeometryBase {
+function sphere(radius: number): Geometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const uv: number[] = [];
@@ -152,13 +151,15 @@ function sphere(radius: number): MeshletGeometryBase {
       }
     }
   }
-  const geometry = new Geometry();
+  const geometry = new GeometryBuilder();
   geometry.name = "Lab UV sphere";
   geometry.index = Attribute.from(new Uint32Array(indices), 1, "index");
-  geometry.addAttribute(Attribute.from(new Float32Array(positions), 3, MeshletAttrName.Position));
-  geometry.addAttribute(Attribute.from(new Float32Array(normals), 3, MeshletAttrName.Normal));
-  geometry.addAttribute(Attribute.from(new Float32Array(uv), 2, MeshletAttrName.Uv0));
-  return niFromGeometry(geometry, new MeshletGeometryBase());
+  geometry.addAttribute(Attribute.from(new Float32Array(positions), 3, GeometryAttribute.Position));
+  geometry.addAttribute(Attribute.from(new Float32Array(normals), 3, GeometryAttribute.Normal));
+  geometry.addAttribute(Attribute.from(new Float32Array(uv), 2, GeometryAttribute.Uv0));
+  geometry.ensureNormals();
+  geometry.computeTangents();
+  return new Geometry(geometry.toSourceGeometry({ sourceId: geometry.name || "procedural" }));
 }
 
 export function createLabScene() {

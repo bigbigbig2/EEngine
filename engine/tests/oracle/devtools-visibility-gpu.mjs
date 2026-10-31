@@ -218,8 +218,8 @@ async function rendererCase(product) {
     renderer.devtools.setMode("live");
     material.is_unlit = true;
     camera.aspect = 13 / 11;
-    camera.transform.position.set(0, 0, 4);
-    camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+    camera.position.set(0, 0, 4);
+    camera.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
     if (product) {
       multi = new GeometryProductMultiRuntimeV1(device, { slotCapacity: 1 });

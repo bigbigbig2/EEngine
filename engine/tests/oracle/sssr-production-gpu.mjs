@@ -383,8 +383,8 @@ export async function runSssrProductionGpuOracle() {
     camera.aspect = renderer.aspect_ratio;
     camera.near = 0.1;
     camera.far = 100;
-    camera.transform.position.set(2, 2, 5);
-    camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+    camera.position.set(2, 2, 5);
+    camera.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
     const cooked = await cookGeometryAssetPackage(buildBoxSourceGeometry(), createGeometryCookRecipe());
     await renderer.uploadScene(scene, [{ geometry, asset: cooked.asset }]);
@@ -624,13 +624,13 @@ export async function runSssrProductionGpuOracle() {
     );
     await tick();
     check(lastHistory, "numeric reset commits once");
-    camera.transform.position.x += 0.05;
-    camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+    camera.position.x += 0.05;
+    camera.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
     await tick();
     check(lastHistory, "ordinary motion retains SSR");
     const beforeMovement = await read("Qbase");
-    bright.transform_local.position.x += 0.5;
+    bright.localTransform.position.x += 0.5;
     await tick();
     await inspectEnergy();
     const afterMovement = await read("Qbase");
@@ -638,7 +638,7 @@ export async function runSssrProductionGpuOracle() {
       afterMovement.some((v, i) => i % 4 !== 3 && Math.abs(v - beforeMovement[i]) > 0.01),
       "moving bright target changes actual reflected radiance"
     );
-    bright.transform_local.position.x = 20;
+    bright.localTransform.position.x = 20;
     departureOracle = true;
     for (let frame = 0; frame < 6; frame++) {
       await tick();
@@ -690,7 +690,7 @@ export async function runSssrProductionGpuOracle() {
     );
     results.push({ name: "moving-target-source-temporal-and-bounded-departure", temporalSourceCheck,
       sixFrameMaximum, settledFrames, maxDeparted709: maxDeparted });
-    bright.transform_local.position.x = 0.5;
+    bright.localTransform.position.x = 0.5;
     await tick();
     const before = owner.phase;
     const committedKey = renderer._committedReflectionColorKey;
@@ -1189,7 +1189,7 @@ export async function runSssrProductionGpuOracle() {
     try {
       const directions=[[.8,.5,.3],[-.8,.5,.3]].map(n=>n.map(v=>v/Math.hypot(...n)));
       for(const cameraPosition of [[2,2,5],[-3,2,4]]) {
-        camera.transform.position.set(...cameraPosition);camera.transform.lookAt({x:0,y:0,z:0});camera.update();
+        camera.position.set(...cameraPosition);camera.lookAt({x:0,y:0,z:0});camera.update();
         directionalFixture={texture:fixtureAo,irradiance:gradient,world:[0,1,0],visibility:1};
         physicalScene.physical_environment.setLightingDiagnostic("all",false);
         await tick();neutralRecords=await receiver();
@@ -1227,8 +1227,8 @@ export async function runSssrProductionGpuOracle() {
       // Each ordinary light runs through its real finalized local-light list.
       // Compare the full Base/Coat direct BRDF against a neutral-AO frame;
       // independent per-pixel light directions determine the expected ratio.
-      camera.transform.position.set(2, 2, 5);
-      camera.transform.lookAt({ x: 0, y: 0, z: 0 }); camera.update();
+      camera.position.set(2, 2, 5);
+      camera.lookAt({ x: 0, y: 0, z: 0 }); camera.update();
       physicalScene.physical_environment.setSun([0, 1, 0], [0, 0, 0]);
       physicalScene.physical_environment.setLightingDiagnostic("direct-only", false);
       for (const [kind, Type] of [["sun", null], ["directional", DirectionalLight], ["point", PointLight], ["spot", SpotLight]]) {
@@ -1236,7 +1236,7 @@ export async function runSssrProductionGpuOracle() {
         if (light) {
           light.intensity = 3;
           light.position.set(2, 3, 1);
-          light.forward = normalize3([-2, -3, -1]);
+          light.setDirection(normalize3([-2, -3, -1]));
           if (kind !== "directional") { light.distance = 100; light.radius = .1; }
           if (kind === "spot") { light.angle = Math.PI / 2; light.penumbra = .2; }
           physicalScene.add(light);

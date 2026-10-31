@@ -42,8 +42,8 @@ export async function runDevToolsCutoverGpu() {
     const scene = new Scene(),
       camera = new PerspectiveCamera();
     camera.aspect = 1;
-    camera.transform.position.set(0, 0, 4);
-    camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+    camera.position.set(0, 0, 4);
+    camera.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
     const geometry = new BoxGeometry(1, 1, 1),
       material = new StandardMaterial();

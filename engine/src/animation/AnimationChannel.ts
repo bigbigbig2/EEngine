@@ -69,7 +69,7 @@ export class AnimationChannel {
 
   apply(t: number): void {
     const curves = this.curves;
-    const n = this.target!.transform_local;
+    const n = this.target!.localTransform;
     switch (this.property) {
       case AnimationChannelProperty.Position:
         if (curves.x !== undefined) n.position.setX(curves.x.evaluate(t));
@@ -81,8 +81,8 @@ export class AnimationChannel {
         const s = curves.y !== undefined ? curves.y.evaluate(t) : 0;
         const a = curves.z !== undefined ? curves.z.evaluate(t) : 0;
         const i = curves.w !== undefined ? curves.w.evaluate(t) : 1;
-        n.rotation.set(r, s, a, i);
-        n.rotation.normalize();
+        n.quaternion.set(r, s, a, i);
+        n.quaternion.normalize();
         break;
       }
       case AnimationChannelProperty.Scale:

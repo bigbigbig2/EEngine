@@ -116,7 +116,7 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
       releaseRecoveredScene = () => renderer!.releaseScene(scene);
       const camera = new PerspectiveCamera();
       camera.aspect = 1920 / 1080;
-      camera.fov_degrees = 60;
+      camera.fovDegrees = 60;
       handles = await loadAuthoredOfflineScene(renderer, scene,
         (phase) => { status.textContent = phase; }, geometryCapacityBytes);
       if (lighting) {
@@ -130,7 +130,7 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
           if (light instanceof SpotLight) {
             light.angle = Math.PI / 3;
             light.penumbra = 0.25;
-            light.forward = [0, 0, -1];
+            light.setDirection([0, 0, -1]);
           }
           scene.add(light);
           lights.push({
@@ -319,8 +319,8 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
         ["near", 10],
         ["far", 35],
       ] as const) {
-        camera.transform.position.set(0, 5, distance);
-        camera.transform.lookAt({ x: 0, y: 5, z: 0 });
+        camera.position.set(0, 5, distance);
+        camera.lookAt({ x: 0, y: 5, z: 0 });
         camera.update();
         const sampleFrames = lighting ? 120 : 48;
         const normalCpu: number[] = [];
@@ -368,8 +368,8 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
       }
       // Fast motion/cut and extent changes use the same complete publication.
       for (let frame = 0; frame < 20; ++frame) {
-        camera.transform.position.set(Math.sin(frame * 0.3) * 8, 5, 12);
-        camera.transform.lookAt({ x: 0, y: 5, z: 0 });
+        camera.position.set(Math.sin(frame * 0.3) * 8, 5, 12);
+        camera.lookAt({ x: 0, y: 5, z: 0 });
         camera.update();
         await tick();
       }

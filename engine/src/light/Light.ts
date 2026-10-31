@@ -30,6 +30,20 @@ export class Light extends Node3D {
     this.onTransformChanged.send1(this);
   }
 
+  override copy(other: Light): void {
+    if (this === other) {
+      return;
+    }
+    super.copy(other);
+    this.color.copy(other.color);
+    this.intensity = other.intensity;
+    this.radius = other.radius;
+    this.near_clip_distance = other.near_clip_distance;
+    this.casts_shadow = other.casts_shadow;
+    // The clone has its own runtime association, never the source's GPU ID.
+    this.notifyChanged();
+  }
+
   get type(): string {
     return "Light";
   }

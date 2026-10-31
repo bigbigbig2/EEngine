@@ -163,7 +163,7 @@ export class XeGtaoPreparationPass {
         const values = packXeGtaoPreparation({
           width: input.width,
           height: input.height,
-          projection: frame.camera.projection_matrix,
+          projection: frame.camera.projectionMatrix,
           radiusMeters: frame.radiusMeters,
           metersPerWorldUnit: frame.metersPerWorldUnit,
           tuning: frame.tuning,

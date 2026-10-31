@@ -167,7 +167,7 @@ export async function runScgiProductionGpuOracle(options = {}) {
   });
   if (options.gather === true) {
     const partition = Mesh.from(new BoxGeometry(0.035, 1.2, 0.6), materials[1]);
-    partition.transform_local.position.set(0.5, 0.15, 0.7);
+    partition.localTransform.position.set(0.5, 0.15, 0.7);
     partition.updateMatrices();
     scene.add(partition);
   }
@@ -183,8 +183,8 @@ export async function runScgiProductionGpuOracle(options = {}) {
   scene.add(light);
   const camera = new PerspectiveCamera();
   camera.aspect = 65 / 49;
-  camera.transform.position.set(0, 0, 4);
-  camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+  camera.position.set(0, 0, 4);
+  camera.lookAt({ x: 0, y: 0, z: 0 });
   camera.update();
   let nativeFrame;
   let giFrame;
@@ -695,7 +695,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.ok(graph.program.stages.indexOf("surface-cache-gi") < graph.program.stages.indexOf("surface"));
     const generation = renderer._scgi.runtime.activeGeneration;
     assert.equal(generation, 9);
-    camera.transform.position.x = 0.1;
+    camera.position.x = 0.1;
     camera.update();
     await tick();
     assert.equal(renderer._scgi.runtime.activeGeneration, generation + 1);
@@ -727,7 +727,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       "numeric light edits reuse pipelines/query batches",
     );
     const originalQuery = renderer._scgi.scenes.current;
-    meshes[0].transform_local.position.x += 0.05;
+    meshes[0].localTransform.position.x += 0.05;
     meshes[0].updateMatrices();
     enclosure.emissive_factor.set(10000, 3000, 1000);
     await tick();
@@ -833,7 +833,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     renderer.setSurfaceCacheGiSettings({ debug: "confidence" });
     await tick();
     renderer.setSurfaceCacheGiSettings({ debug: "off" });
-    camera.transform.position.x = 0;
+    camera.position.x = 0;
     camera.update();
     renderer.setSurfaceCacheGiSettings({ enabled: false });
     await tick();
@@ -913,7 +913,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const cancelledWaits = cancelled.timings.filter((timing) => timing.scopeId === 15);
     assert.equal(cancelledWaits.length, 1);
     assert.equal(cancelledWaits[0].status, "available");
-    camera.transform.position.x += 0.05;
+    camera.position.x += 0.05;
     camera.aspect = 69 / 53;
     camera.update();
     await tick();

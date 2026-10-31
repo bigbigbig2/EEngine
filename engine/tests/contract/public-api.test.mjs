@@ -13,6 +13,9 @@ const entry = await import("../../.test-dist/index.js");
 
 test("the root entry exposes authoring, loading, rendering and capture capabilities", () => {
   for (const name of [
+    "Geometry",
+    "Mesh",
+    "Node3D",
     "Renderer",
     "Scene",
     "PerspectiveCamera",

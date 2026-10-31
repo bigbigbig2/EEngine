@@ -591,8 +591,8 @@ let selectedCamera: CameraName;
 function setCamera(name: CameraName): void {
   const view = CAMERAS[name];
   orbit.target.set(view.target[0], view.target[1], view.target[2]);
-  camera.transform.position.set(view.eye[0], view.eye[1], view.eye[2]);
-  camera.transform.lookAt(orbit.target);
+  camera.position.set(view.eye[0], view.eye[1], view.eye[2]);
+  camera.lookAt(orbit.target);
   orbit.reset();
   camera.update();
   selectedCamera = name;
@@ -876,12 +876,12 @@ function snapshot() {
     rendererDebugView: renderer.render_debug_view,
     camera: {
       selectedView: selectedCamera,
-      eye: [camera.transform.position.x, camera.transform.position.y, camera.transform.position.z],
+      eye: [camera.position.x, camera.position.y, camera.position.z],
       target: [orbit.target.x, orbit.target.y, orbit.target.z],
       near: camera.near,
       far: camera.far,
-      projection: Array.from(camera.projection_matrix),
-      viewProjection: Array.from(camera.view_projection_matrix)
+      projection: Array.from(camera.projectionMatrix),
+      viewProjection: Array.from(camera.viewProjectionMatrix)
     },
     settings: { ...renderer.surfaceCacheGiSettings },
     presentation: { ...appliedPresentation },

@@ -4,18 +4,15 @@
 
 import { deepEquals, deepHash } from "../../core/deepHashEquals.js";
 import { HashMap } from "../../core/HashMap.js";
-import { HashSet } from "../../core/HashSet.js";
 import { Attribute, AttributeSpec } from "../../geometry/Attribute.js";
-import type { MeshletGeometryBase } from "../../geometry/BoxGeometry.js";
+import { Geometry } from "../../geometry/Geometry.js";
 import {
   SOURCE_DEFAULT_MATERIAL_ID,
   type SourceAlphaMode,
-  type SourceGeometry,
+  type SourceGeometry
 } from "../../assets/SourceGeometry.js";
-import { Geometry } from "../../geometry/Geometry.js";
-import { geometryToSourceGeometry, sourceGeometryToGeometry } from "../../geometry/SourceGeometryAdapter.js";
-import { MeshletAttrName } from "../../geometry/meshletPackedAttrs.js";
-import { niFromGeometry } from "../../geometry/niMeshlets.js";
+import { GeometryBuilder } from "../../geometry/GeometryBuilder.js";
+import { GeometryAttribute } from "../../geometry/GeometryAttribute.js";
 import { DataType, ctorFromDataType, type DataTypeName } from "../../texture/DataType.js";
 import type { GltfAccessor, GltfBufferView, GltfDocument, GltfPrimitive } from "./GltfLoader.js";
 
@@ -26,20 +23,18 @@ export interface GltfAttrCacheKey {
 
 export interface GltfGeometryBuildContext {
   attrCache: HashMap<GltfAttrCacheKey, Attribute>;
-  primJsonCache: Map<string, MeshletGeometryBase>;
+  primJsonCache: Map<string, Geometry>;
   sourcePrimJsonCache: Map<string, SourceGeometry>;
-  geomIntern: HashSet<MeshletGeometryBase>;
 }
 
 export function createGltfGeometryBuildContext(): GltfGeometryBuildContext {
   return {
     attrCache: new HashMap<GltfAttrCacheKey, Attribute>({
       keyHashFunction: (k) => deepHash(k),
-      keyEqualityFunction: (a, b) => deepEquals(a, b),
+      keyEqualityFunction: (a, b) => deepEquals(a, b)
     }),
     primJsonCache: new Map(),
-    sourcePrimJsonCache: new Map(),
-    geomIntern: new HashSet<MeshletGeometryBase>(),
+    sourcePrimJsonCache: new Map()
   };
 }
 
@@ -49,7 +44,7 @@ export const GLTF_COMPONENT = {
   SHORT: 5122,
   UNSIGNED_SHORT: 5123,
   UNSIGNED_INT: 5125,
-  FLOAT: 5126,
+  FLOAT: 5126
 } as const;
 
 export const GLTF_TRIANGLES = 4;
@@ -74,23 +69,23 @@ export function gltfTypeItemSize(type: string): number {
 export function gltfAttributeName(semantic: string): string {
   switch (semantic) {
     case "POSITION":
-      return MeshletAttrName.Position;
+      return GeometryAttribute.Position;
     case "NORMAL":
-      return MeshletAttrName.Normal;
+      return GeometryAttribute.Normal;
     case "TEXCOORD_0":
-      return MeshletAttrName.Uv0;
+      return GeometryAttribute.Uv0;
     case "TEXCOORD_1":
-      return MeshletAttrName.Uv1;
+      return GeometryAttribute.Uv1;
     case "TEXCOORD_2":
       return "uv2";
     case "TANGENT":
-      return MeshletAttrName.Tangent;
+      return GeometryAttribute.Tangent;
     case "COLOR_0":
-      return MeshletAttrName.Color;
+      return GeometryAttribute.Color;
     case "JOINTS_0":
-      return MeshletAttrName.Joints;
+      return GeometryAttribute.Joints;
     case "WEIGHTS_0":
-      return MeshletAttrName.Weights;
+      return GeometryAttribute.Weights;
     default:
       return semantic;
   }
@@ -207,7 +202,7 @@ export function readAccessor(doc: GltfDocument, accessorIndex: number, name: str
       const targetIndex = readComponent(
         indices,
         indicesBase + sparseIndex * indexBytes,
-        sparse.indices.componentType,
+        sparse.indices.componentType
       );
       if (targetIndex < 0 || targetIndex >= a.count) {
         throw new Error(`Sparse accessor index ${targetIndex} is out of range`);
@@ -216,7 +211,7 @@ export function readAccessor(doc: GltfDocument, accessorIndex: number, name: str
         d[targetIndex * itemSize + component] = readComponent(
           values,
           valuesBase + (sparseIndex * itemSize + component) * c,
-          a.componentType,
+          a.componentType
         );
       }
     }
@@ -227,7 +222,7 @@ export function readAccessor(doc: GltfDocument, accessorIndex: number, name: str
     count: a.count,
     normalized: a.normalized === true,
     data: d as unknown as ArrayLike<number> & { length: number },
-    typed: d,
+    typed: d
   };
 }
 
@@ -254,12 +249,12 @@ export function accessorToAttribute(
   doc: GltfDocument,
   accessorIndex: number,
   name: string,
-  ctx?: GltfGeometryBuildContext,
+  ctx?: GltfGeometryBuildContext
 ): Attribute {
   if (ctx) {
     const key: GltfAttrCacheKey = {
       attribute_accessor: accessorIndex,
-      name,
+      name
     };
     const hit = ctx.attrCache.get(key);
     if (hit !== undefined) return hit;
@@ -286,16 +281,16 @@ export const GLTF_ATTR_TARGET_SPEC: Record<
   string,
   { type: DataTypeName; itemSize: number; normalized: boolean }
 > = {
-  [MeshletAttrName.Position]: {
+  [GeometryAttribute.Position]: {
     type: DataType.Float32,
     itemSize: 3,
-    normalized: false,
+    normalized: false
   },
-  [MeshletAttrName.Color]: {
+  [GeometryAttribute.Color]: {
     type: DataType.Float32,
     itemSize: 3,
-    normalized: false,
-  },
+    normalized: false
+  }
 };
 
 type AttrConverter = (
@@ -303,7 +298,7 @@ type AttrConverter = (
   t: number,
   n: ArrayLike<number>,
   r: number,
-  s: number,
+  s: number
 ) => void;
 
 const GLTF_ATTR_CONVERTERS: Array<[AttributeSpec, AttributeSpec, AttrConverter]> = [
@@ -320,7 +315,7 @@ const GLTF_ATTR_CONVERTERS: Array<[AttributeSpec, AttributeSpec, AttrConverter]>
         e[i + 1] = o / 65535;
         e[i + 2] = _ / 65535;
       }
-    },
+    }
   ],
   [
     AttributeSpec.from(DataType.Uint8, 4, true),
@@ -335,7 +330,7 @@ const GLTF_ATTR_CONVERTERS: Array<[AttributeSpec, AttributeSpec, AttrConverter]>
         e[i + 1] = o / 255;
         e[i + 2] = _ / 255;
       }
-    },
+    }
   ],
   [
     AttributeSpec.from(DataType.Float32, 4, false),
@@ -348,15 +343,15 @@ const GLTF_ATTR_CONVERTERS: Array<[AttributeSpec, AttributeSpec, AttrConverter]>
         e[i + 1] = n[sOff + 1]!;
         e[i + 2] = n[sOff + 2]!;
       }
-    },
-  ],
+    }
+  ]
 ];
 
 function convertAttributeToTarget(
   e: Attribute,
   targetType: DataTypeName,
   targetItemSize: number,
-  targetNormalized: boolean,
+  targetNormalized: boolean
 ): Attribute {
   const s = e.spec;
   if (s.type === targetType && s.itemSize === targetItemSize && s.normalized === targetNormalized) {
@@ -387,8 +382,8 @@ function convertAttributeToTarget(
     `No converter found for ${s} -> ${JSON.stringify({
       target_type: targetType,
       target_count: targetItemSize,
-      target_normalized: targetNormalized,
-    })}`,
+      target_normalized: targetNormalized
+    })}`
   );
 }
 
@@ -402,13 +397,13 @@ function primitiveToSourceGeometryUncached(
   doc: GltfDocument,
   primitive: GltfPrimitive,
   name: string,
-  ctx?: GltfGeometryBuildContext,
+  ctx?: GltfGeometryBuildContext
 ): SourceGeometry {
   if ((primitive.mode ?? GLTF_TRIANGLES) !== GLTF_TRIANGLES) {
     throw new Error("Unsupported draw method");
   }
 
-  const n = new Geometry();
+  const n = new GeometryBuilder();
   const attrs = primitive.attributes;
   const accessors = doc.accessors!;
 
@@ -416,7 +411,7 @@ function primitiveToSourceGeometryUncached(
     const mapped = gltfAttributeName(semantic);
     if (n.getAttribute(mapped) !== undefined) {
       console.warn(
-        `attribute '${mapped}' already exists, skipping. Primitive.attributes = ${JSON.stringify(attrs)}`,
+        `attribute '${mapped}' already exists, skipping. Primitive.attributes = ${JSON.stringify(attrs)}`
       );
     }
     const accIdx = attrs[semantic]!;
@@ -444,7 +439,7 @@ function primitiveToSourceGeometryUncached(
   if (name) n.name = name;
 
   const material = primitive.material === undefined ? undefined : doc.materials?.[primitive.material];
-  return geometryToSourceGeometry(n, {
+  return n.toSourceGeometry({
     sourceId: name || `gltf:${JSON.stringify(primitive)}`,
     materialRanges: [
       {
@@ -452,9 +447,9 @@ function primitiveToSourceGeometryUncached(
         triangleCount: n.getPrimitiveCount(),
         materialId: primitive.material ?? SOURCE_DEFAULT_MATERIAL_ID,
         alphaMode: gltfAlphaMode(material?.alphaMode),
-        doubleSided: material?.doubleSided === true,
-      },
-    ],
+        doubleSided: material?.doubleSided === true
+      }
+    ]
   });
 }
 
@@ -462,7 +457,7 @@ export function primitiveToSourceGeometry(
   doc: GltfDocument,
   primitive: GltfPrimitive,
   name = "",
-  ctx?: GltfGeometryBuildContext,
+  ctx?: GltfGeometryBuildContext
 ): SourceGeometry {
   if (!ctx) {
     return primitiveToSourceGeometryUncached(doc, primitive, name);
@@ -486,18 +481,20 @@ function primitiveToGeometryUncached(
   doc: GltfDocument,
   primitive: GltfPrimitive,
   name: string,
-  ctx?: GltfGeometryBuildContext,
-): MeshletGeometryBase {
+  ctx?: GltfGeometryBuildContext
+): Geometry {
   const source = primitiveToSourceGeometry(doc, primitive, name, ctx);
-  return niFromGeometry(sourceGeometryToGeometry(source));
+  const geometry = new Geometry(source);
+  geometry.name = name;
+  return geometry;
 }
 
 export function primitiveToGeometry(
   doc: GltfDocument,
   primitive: GltfPrimitive,
   name = "",
-  ctx?: GltfGeometryBuildContext,
-): MeshletGeometryBase {
+  ctx?: GltfGeometryBuildContext
+): Geometry {
   if (!ctx) {
     return primitiveToGeometryUncached(doc, primitive, name);
   }
@@ -505,9 +502,6 @@ export function primitiveToGeometry(
   let r = ctx.primJsonCache.get(jsonKey);
   if (r === undefined) {
     r = primitiveToGeometryUncached(doc, primitive, name, ctx);
-    const s = ctx.geomIntern.get(r);
-    if (s !== undefined) r = s;
-    else ctx.geomIntern.add(r);
     ctx.primJsonCache.set(jsonKey, r);
   }
   return r;

@@ -22,7 +22,7 @@ export function aabbSetFromTransformedPositions(
   out: SceneAABB,
   positions: ArrayLike<number>,
   floatCount: number,
-  matrix: ArrayLike<number>,
+  matrix: ArrayLike<number>
 ): void {
   let s = Number.POSITIVE_INFINITY;
   let a = Number.POSITIVE_INFINITY;
@@ -59,7 +59,7 @@ function distanceAbovePlane(
   i: number,
   o: number,
   _: number,
-  c: number,
+  c: number
 ): number {
   return r + e * (e > 0 ? o : s) + t * (t > 0 ? _ : a) + n * (n > 0 ? c : i);
 }
@@ -74,7 +74,7 @@ function planeSide(
   i: number,
   o: number,
   _: number,
-  c: number,
+  c: number
 ): number {
   let d: number;
   let u: number;
@@ -238,7 +238,7 @@ export class SceneAABB {
       Number.POSITIVE_INFINITY,
       Number.NEGATIVE_INFINITY,
       Number.NEGATIVE_INFINITY,
-      Number.NEGATIVE_INFINITY,
+      Number.NEGATIVE_INFINITY
     );
   }
 
@@ -249,7 +249,7 @@ export class SceneAABB {
       Number.NEGATIVE_INFINITY,
       Number.POSITIVE_INFINITY,
       Number.POSITIVE_INFINITY,
-      Number.POSITIVE_INFINITY,
+      Number.POSITIVE_INFINITY
     );
   }
 
@@ -524,7 +524,7 @@ export class SceneAABB {
       z0: this.z0,
       x1: this.x1,
       y1: this.y1,
-      z1: this.z1,
+      z1: this.z1
     };
   }
 
@@ -660,7 +660,7 @@ export class SceneAABB {
           this.z0,
           this.x1,
           this.y1,
-          this.z1,
+          this.z1
         ) < 0
       ) {
         return false;
@@ -682,7 +682,7 @@ export class SceneAABB {
         this.z0,
         this.x1,
         this.y1,
-        this.z1,
+        this.z1
       );
       if (c < 0) return 0;
       if (c === 0) o = 1;
@@ -794,16 +794,17 @@ Object.assign(SceneAABB.prototype, {
   isAABB3: true,
   length: 6,
   toArray: SceneAABB.prototype.writeToArray,
-  fromArray: SceneAABB.prototype.readFromArray,
+  fromArray: SceneAABB.prototype.readFromArray
 });
 
 export class SceneInstances {
   private readonly _nodes: Node3D[] = [];
   private readonly _nodeSet = new Set<Node3D>();
+  private _nodesView: readonly Node3D[] | null = null;
   private _version = 0;
-  private _meshCache: Mesh[] = [];
+  private _meshCache: readonly Mesh[] = Object.freeze([]);
   private _meshCacheVersion = -1;
-  private _matCache: Material[] = [];
+  private _matCache: readonly Material[] = Object.freeze([]);
   private _matCacheVersion = -1;
 
   get version(): number {
@@ -814,27 +815,27 @@ export class SceneInstances {
     if (v) this._version++;
   }
 
-  get nodes(): Node3D[] {
-    return this._nodes;
+  get nodes(): readonly Node3D[] {
+    return (this._nodesView ??= Object.freeze(this._nodes.slice()));
   }
 
-  get instances(): Mesh[] {
+  get instances(): readonly Mesh[] {
     if (this._meshCacheVersion !== this._version) {
       const out: Mesh[] = [];
       for (const n of this._nodes) {
         if ((n as Mesh).isMesh === true) out.push(n as Mesh);
       }
-      this._meshCache = out;
+      this._meshCache = Object.freeze(out);
       this._meshCacheVersion = this._version;
     }
     return this._meshCache;
   }
 
-  get materials(): Material[] {
+  get materials(): readonly Material[] {
     if (this._matCacheVersion !== this._version) {
       const set = new Set<Material>();
       for (const m of this.instances) set.add(m.material);
-      this._matCache = Array.from(set);
+      this._matCache = Object.freeze(Array.from(set));
       this._matCacheVersion = this._version;
     }
     return this._matCache;
@@ -865,6 +866,7 @@ export class SceneInstances {
     if (this._nodeSet.has(node)) return;
     this._nodeSet.add(node);
     this._nodes.push(node);
+    this._nodesView = null;
     this._version++;
   }
 
@@ -872,6 +874,7 @@ export class SceneInstances {
     const t = arrayRemoveFirst(this._nodes, node);
     if (t) {
       this._nodeSet.delete(node);
+      this._nodesView = null;
       this._version++;
     }
     return t;
@@ -893,6 +896,7 @@ export class SceneInstances {
 export class SceneLights {
   private readonly _elements: Light[] = [];
   private readonly _elementSet = new Set<Light>();
+  private _elementsView: readonly Light[] | null = null;
   private _version = 0;
   private _environment!: Texture;
 
@@ -904,8 +908,8 @@ export class SceneLights {
     if (v) this._version++;
   }
 
-  get elements(): Light[] {
-    return this._elements;
+  get elements(): readonly Light[] {
+    return (this._elementsView ??= Object.freeze(this._elements.slice()));
   }
 
   get environment(): Texture {
@@ -921,6 +925,7 @@ export class SceneLights {
     if (this._elementSet.has(light)) return;
     this._elementSet.add(light);
     this._elements.push(light);
+    this._elementsView = null;
     this._version++;
   }
 
@@ -928,6 +933,7 @@ export class SceneLights {
     const removed = arrayRemoveFirst(this._elements, light);
     if (removed) {
       this._elementSet.delete(light);
+      this._elementsView = null;
       this._version++;
     }
     return removed;
@@ -966,7 +972,22 @@ export class SceneVolumetrics {
   }
 }
 
-export class Scene extends Node3D {
+class SceneRoot extends Node3D {
+  protected override get canHaveParent(): boolean {
+    return false;
+  }
+}
+
+let nextSceneId = 0;
+
+export class Scene {
+  readonly id = nextSceneId++;
+  readonly #root = new SceneRoot();
+  get root(): Node3D {
+    return this.#root;
+  }
+  private readonly pendingTransforms = new Map<Node3D, Float32Array>();
+  private readonly pendingRoots = new Set<Node3D>();
   declare readonly isScene: boolean;
   instances = new SceneInstances();
   lights = new SceneLights();
@@ -976,26 +997,31 @@ export class Scene extends Node3D {
   private readonly changeSet = new SceneChangeSet();
 
   constructor() {
-    super();
-    this.onTransformChanged.add(this.onAttachedTransformChanged, this);
-    this._onChildAdded.add(this.onHierarchyChildAdded, this);
-    this._onChildRemoved.add(this.onHierarchyChildRemoved, this);
+    this.root.onTransformChanged.add(this.onAttachedTransformChanged, this);
+    this.root._onChildAdded.add(this.onHierarchyChildAdded, this);
+    this.root._onChildRemoved.add(this.onHierarchyChildRemoved, this);
   }
 
-  get change_revision(): number {
+  updateMatrices(): void {
+    this.root.updateMatrices();
+  }
+
+  get changeRevision(): number {
+    this.flushTransforms();
     return this.changeSet.revision;
   }
 
   changesSince(lastRevision: number): SceneChangeSnapshot {
+    this.flushTransforms();
     return this.changeSet.changesSince(lastRevision);
   }
 
-  get instance_count(): number {
+  get instanceCount(): number {
     return this.instances.instances.length;
   }
 
-  get node_count(): number {
-    return this.instances.nodes.length + 1;
+  get nodeCount(): number {
+    return this.instances.nodes.length + this.lights.elements.length + 1;
   }
 
   hash(): number {
@@ -1006,34 +1032,25 @@ export class Scene extends Node3D {
     return this.instances.equals(other.instances);
   }
 
-  add(node: Node3D | Node3D[]): void {
-    if (Array.isArray(node)) {
-      for (const n of node) this.add(n);
-      return;
-    }
-    if (node === this || this.isRegistered(node)) return;
-    if (node.parent !== null) {
-      throw new Error("Scene.add expects a detached hierarchy root");
-    }
-    super.addChild(node);
+  add(...nodes: Node3D[]): void {
+    const detached = nodes.filter((node) => !this.isRegistered(node));
+    this.root.add(...detached);
   }
 
-  remove(node: Node3D | Node3D[]): boolean {
-    if (Array.isArray(node)) {
-      let removed = false;
-      for (const n of node) removed = this.remove(n) || removed;
-      return removed;
+  remove(...nodes: Node3D[]): boolean {
+    let removed = false;
+    for (const node of nodes) {
+      if (node === this.root || !this.isRegistered(node)) {
+        continue;
+      }
+      removed = node.parent?.remove(node) || removed;
     }
-
-    if (node === this || !this.isRegistered(node)) return false;
-    const parent = node.parent;
-    if (parent === null) return false;
-    return parent.removeChild(node);
+    return removed;
   }
 
   private isRegistered(node: Node3D): boolean {
     return (
-      node === this ||
+      node === this.root ||
       this.instances.has(node) ||
       ((node as Light).isLight === true && this.lights.has(node as Light))
     );
@@ -1049,7 +1066,7 @@ export class Scene extends Node3D {
         this.changeSet.recordLight(light);
       } else {
         this.instances.add(node);
-        instanceStructureChanged = true;
+        instanceStructureChanged ||= (node as Mesh).isMesh === true;
       }
       node.onTransformChanged.add(this.onAttachedTransformChanged, this);
       node._onChildAdded.add(this.onHierarchyChildAdded, this);
@@ -1070,6 +1087,8 @@ export class Scene extends Node3D {
   private unregisterSubtree(root: Node3D): void {
     let instanceStructureChanged = false;
     root.traverse((node) => {
+      this.pendingTransforms.delete(node);
+      this.pendingRoots.delete(node);
       node.onTransformChanged.remove(this.onAttachedTransformChanged, this);
       node._onChildAdded.remove(this.onHierarchyChildAdded, this);
       node._onChildRemoved.remove(this.onHierarchyChildRemoved, this);
@@ -1084,7 +1103,8 @@ export class Scene extends Node3D {
         const light = node as Light;
         if (this.lights.remove(light)) this.changeSet.recordLight(light);
       } else {
-        instanceStructureChanged = this.instances.remove(node) || instanceStructureChanged;
+        const removed = this.instances.remove(node);
+        instanceStructureChanged ||= removed && (node as Mesh).isMesh === true;
       }
     });
     if (instanceStructureChanged) {
@@ -1107,59 +1127,45 @@ export class Scene extends Node3D {
     }
     for (const change of event.previousGlobals) {
       const node = change.node;
-      if ((node as Light).isLight === true) {
-        const light = node as Light;
-        if (this.lights.has(light)) {
-          this.lights.markChanged(light);
-          this.changeSet.recordLight(light);
-        }
-      } else if (this.instances.has(node)) {
-        this.changeSet.recordTransform(node, change.matrix, (node as Mesh).isMesh === true);
+      if (this.isRegistered(node) && !this.pendingTransforms.has(node)) {
+        this.pendingTransforms.set(node, change.matrix);
       }
     }
   }
 
   private onAttachedTransformChanged(node: Node3D): void {
-    const changedNodes: Array<{
-      node: Node3D;
-      previousGlobal: Float32Array;
-    }> = [];
-
-    node.traverse((candidate) => {
-      if (candidate === this || this.instances.has(candidate)) {
-        changedNodes.push({
-          node: candidate,
-          previousGlobal: Float32Array.from(candidate.transform_global.matrix),
-        });
-      } else if ((candidate as Light).isLight === true) {
-        const light = candidate as Light;
-        if (this.lights.has(light)) {
-          changedNodes.push({
-            node: light,
-            previousGlobal: Float32Array.from(light.transform_global.matrix),
-          });
-        }
-      }
-    });
-
-    node.updateMatrices();
-    for (const change of changedNodes) {
-      if ((change.node as Light).isLight === true) {
-        const light = change.node as Light;
-        this.lights.markChanged(light);
-        this.changeSet.recordLight(light);
-      } else {
-        this.changeSet.recordTransform(
-          change.node,
-          change.previousGlobal,
-          (change.node as Mesh).isMesh === true,
-        );
+    for (let ancestor: Node3D | null = node; ancestor !== null; ancestor = ancestor.parent) {
+      if (this.pendingRoots.has(ancestor)) {
+        return;
       }
     }
+    this.pendingRoots.add(node);
+    node.traverse((candidate) => {
+      if (candidate !== this.root && this.isRegistered(candidate) && !this.pendingTransforms.has(candidate)) {
+        this.pendingTransforms.set(candidate, Float32Array.from(candidate.worldMatrix));
+      }
+    });
+  }
+
+  private flushTransforms(): void {
+    this.updateMatrices();
+    for (const [node, previous] of this.pendingTransforms) {
+      if ((node as Light).isLight === true) {
+        this.lights.markChanged(node as Light);
+        this.changeSet.recordLight(node as Light);
+      } else {
+        this.changeSet.recordTransform(node, previous, (node as Mesh).isMesh === true);
+      }
+    }
+    this.pendingTransforms.clear();
+    this.pendingRoots.clear();
   }
 
   private onMeshMaterialChanged(mesh: Mesh): void {
-    if (this.instances.has(mesh)) this.changeSet.recordMaterial(mesh);
+    if (this.instances.has(mesh)) {
+      this.instances.needsUpdate = true;
+      this.changeSet.recordMaterial(mesh);
+    }
   }
 
   private onMeshGeometryChanged(mesh: Mesh): void {

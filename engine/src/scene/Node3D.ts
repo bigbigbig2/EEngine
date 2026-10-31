@@ -1,173 +1,327 @@
-/**
- * 场景节点：维护局部与全局变换、父子层级，并提供方向查询和树遍历能力。
- */
-
 import { Transform3D } from "../core/math/Transform3D.js";
+import type { TransformVector3, TransformQuaternion } from "../core/math/Transform3D.js";
+import { ReadonlyNumericView } from "../core/math/ReadonlyNumericView.js";
 import { Vec3 } from "../core/math/Vec3.js";
+import { mat4Identity, mat4Invert, mat4Multiply } from "../core/math/Mat4.js";
 import { ChangeSignal } from "../core/Signal.js";
 
 let nextNodeId = 0;
+const worldScratch = mat4Identity();
 
-/** @internal 一次已完成 reparent 的确定性上下文。 */
+/** @internal Completed move; consumers capture the old world before relocation. */
 export interface NodeReparentEvent {
   readonly node: Node3D;
   readonly oldParent: Node3D;
   readonly newParent: Node3D;
-  readonly previousGlobals: readonly {
-    node: Node3D;
-    matrix: Float32Array;
-  }[];
+  readonly previousGlobals: readonly { node: Node3D; matrix: Float32Array }[];
 }
 
-/** 场景图的基础节点，局部变换通过父节点逐级合成为全局变换。 */
+/** Spatial identity and hierarchy only. GPU resources belong to the runtime. */
 export class Node3D {
-  readonly id: number = nextNodeId++;
+  readonly id = nextNodeId++;
   name = "";
-  transform_local = new Transform3D();
-  transform_global = new Transform3D();
-  parent: Node3D | null = null;
-  children: Node3D[] = [];
-  /** @internal Scene 用它维护运行时层级与 registry 的一致性。 */
+  readonly #local = new Transform3D();
+  readonly #world = mat4Identity();
+  readonly #worldView = new ReadonlyNumericView(this.#world);
+  #parent: Node3D | null = null;
+  #children: Node3D[] = [];
+  #childrenView: readonly Node3D[] | null = null;
+  #localDirty = false;
+  #subtreeDirty = false;
+  #dirtyChildren: Set<Node3D> | null = null;
+  #childrenNeedWorldUpdate = false;
+  #worldRevision = 0;
+  #parentRevision = -1;
+  /** @internal Registry notifications, not an application event bus. */
   readonly _onChildAdded = new ChangeSignal<Node3D, Node3D>();
-  /** @internal Scene 用它维护运行时层级与 registry 的一致性。 */
   readonly _onChildRemoved = new ChangeSignal<Node3D, Node3D>();
-  /** @internal Scene Synchronizer 的 transform dirty seam。 */
   readonly onTransformChanged = new ChangeSignal<Node3D>();
-  /** @internal Scene 用它区分同 Scene reparent 与 attach/detach。 */
   readonly _onReparented = new ChangeSignal<NodeReparentEvent>();
   declare readonly isNode3D: boolean;
 
   constructor() {
-    this.transform_local.subscribe(this.#onLocalTransformChanged, this);
+    this.#local.onChanged.add(this.onLocalChanged, this);
   }
 
-  #onLocalTransformChanged(): void {
+  get localTransform(): Transform3D {
+    return this.#local;
+  }
+  get localMatrix(): ReadonlyNumericView {
+    return this.#local.matrix;
+  }
+  get worldMatrix(): ReadonlyNumericView {
+    this.ensureWorldMatrix();
+    return this.#worldView;
+  }
+  get position(): TransformVector3 {
+    return this.#local.position;
+  }
+  get quaternion(): TransformQuaternion {
+    return this.#local.quaternion;
+  }
+  get scale(): TransformVector3 {
+    return this.#local.scale;
+  }
+  get parent(): Node3D | null {
+    return this.#parent;
+  }
+  get children(): readonly Node3D[] {
+    return (this.#childrenView ??= Object.freeze(this.#children.slice()));
+  }
+
+  private onLocalChanged(): void {
+    // The registry snapshots the last world value before lazy invalidation.
     this.onTransformChanged.send1(this);
+    this.#localDirty = true;
+    this.markSubtreeDirty();
+  }
+
+  private markSubtreeDirty(): void {
+    this.#subtreeDirty = true;
+    for (
+      let child: Node3D = this, parent = child.#parent;
+      parent !== null;
+      child = parent, parent = parent.#parent
+    ) {
+      (parent.#dirtyChildren ??= new Set()).add(child);
+      if (parent.#subtreeDirty) {
+        break;
+      }
+      parent.#subtreeDirty = true;
+    }
+  }
+
+  private ensureWorldMatrix(): void {
+    this.#parent?.ensureWorldMatrix();
+    const revision = this.#parent === null ? -1 : this.#parent.#worldRevision;
+    if (!this.#localDirty && this.#parentRevision === revision) {
+      return;
+    }
+    if (this.#parent === null) {
+      worldScratch.set(this.#local.matrix);
+    } else {
+      mat4Multiply(worldScratch, this.#parent.#world, this.#local.matrix);
+    }
+    if (!worldScratch.every(Number.isFinite)) {
+      throw new RangeError("World transform exceeds finite float32 range");
+    }
+    this.#world.set(worldScratch);
+    this.#localDirty = false;
+    this.#parentRevision = revision;
+    this.#worldRevision++;
+    this.#childrenNeedWorldUpdate = true;
+    this.onWorldMatrixUpdated();
+  }
+
+  protected onWorldMatrixUpdated(): void {}
+
+  updateMatrices(): void {
+    const revision = this.#worldRevision;
+    this.ensureWorldMatrix();
+    if (!this.#subtreeDirty && !this.#childrenNeedWorldUpdate && revision === this.#worldRevision) {
+      return;
+    }
+    const children = this.#childrenNeedWorldUpdate ? this.#children : this.#dirtyChildren;
+    for (const child of children ?? []) {
+      child.updateMatrices();
+    }
+    this.#dirtyChildren?.clear();
+    this.#childrenNeedWorldUpdate = false;
+    this.#subtreeDirty = false;
+  }
+
+  setLocalMatrix(matrix: ArrayLike<number>): void {
+    this.#local.setMatrix(matrix);
+  }
+
+  setWorldMatrix(matrix: ArrayLike<number>): void {
+    if (this.#parent === null) {
+      this.setLocalMatrix(matrix);
+      return;
+    }
+    const inverse = mat4Identity();
+    if (!mat4Invert(inverse, this.#parent.worldMatrix)) {
+      throw new RangeError("Parent transform is not invertible");
+    }
+    this.setLocalMatrix(mat4Multiply(inverse, inverse, matrix));
+  }
+
+  getWorldPosition(out = new Vec3()): Vec3 {
+    if (this.#parent === null) {
+      return out.copy(this.#local.position);
+    }
+    const matrix = this.worldMatrix;
+    return out.set(matrix[12]!, matrix[13]!, matrix[14]!);
+  }
+
+  setWorldPosition(value: { x: number; y: number; z: number }): void {
+    if (this.#parent === null && this.#local.isTrs) {
+      this.position.copy(value);
+      return;
+    }
+    const matrix = Float32Array.from(this.worldMatrix);
+    matrix[12] = value.x;
+    matrix[13] = value.y;
+    matrix[14] = value.z;
+    this.setWorldMatrix(matrix);
   }
 
   get forward(): Vec3 {
-    return this.transform_global.forward;
+    const m = this.worldMatrix;
+    return new Vec3(m[8]!, m[9]!, m[10]!).normalize();
   }
-
-  set forward(v: Vec3 | ArrayLike<number>) {
-    const t = v[0] as number;
-    const n = v[1] as number;
-    const r = v[2] as number;
-    if (t === 0 && n === 0 && r === 0) return;
-    this.transform_local.rotation._lookRotation(t, n, r, 0, 1, 0);
-    this.updateMatrices();
-  }
-
   get right(): Vec3 {
-    return this.transform_global.right;
+    const m = this.worldMatrix;
+    return new Vec3(m[0]!, m[1]!, m[2]!).normalize();
   }
 
-  get position(): Vec3 {
-    return this.transform_local.position;
+  setDirection(direction: ArrayLike<number>): void {
+    const x = direction[0]!,
+      y = direction[1]!,
+      z = direction[2]!;
+    if (![x, y, z].every(Number.isFinite) || Math.hypot(x, y, z) === 0) {
+      throw new RangeError("Direction must be a finite nonzero vector");
+    }
+    const position = this.getWorldPosition();
+    this.lookAt({ x: position.x + x, y: position.y + y, z: position.z + z });
   }
 
-  set position(v: Vec3 | ArrayLike<number>) {
-    this.transform_local.position.set(v[0] as number, v[1] as number, v[2] as number);
+  lookAt(target: { x: number; y: number; z: number }): void {
+    if (this.#parent === null) {
+      this.#local.lookAt(target);
+      return;
+    }
+    const world = new Transform3D().setMatrix(this.worldMatrix);
+    world.lookAt(target);
+    this.setWorldMatrix(world.matrix);
   }
 
   copy(other: Node3D): void {
-    this.transform_local.copy(other.transform_local);
-    this.transform_global.copy(other.transform_global);
+    if (this === other) {
+      return;
+    }
+    this.name = other.name;
+    this.#local.copy(other.#local);
   }
 
-  clone(): Node3D {
-    const e = new Node3D();
-    e.copy(this);
-    for (const child of this.children) {
-      const n = child.clone();
-      n.parent = e;
-      e.children.push(n);
+  clone(): this {
+    const Constructor = this.constructor as new () => this;
+    const node = new Constructor();
+    node.copy(this);
+    for (const child of this.#children) {
+      node.add(child.clone());
     }
-    return e;
+    return node;
   }
 
   traverse(callback: (node: Node3D) => void, thisArg?: unknown): void {
     callback.call(thisArg, this);
-    for (const c of this.children) c.traverse(callback, thisArg);
-  }
-
-  /** 更新当前节点及全部子节点的全局变换矩阵。 */
-  updateMatrices(): void {
-    if (this.parent === null) {
-      this.transform_global.copy(this.transform_local);
-    } else {
-      this.transform_global.multiplyTransforms(this.parent.transform_global, this.transform_local);
+    for (const child of this.#children) {
+      child.traverse(callback, thisArg);
     }
-    for (const c of this.children) c.updateMatrices();
   }
 
-  addChildren(children: Node3D[]): void {
-    for (const c of children) this.addChild(c);
-  }
-
-  addChild(child: Node3D): void {
-    if (child === this) throw new Error("Can't add to self");
-    if (child.parent !== null) throw new Error("node already attached to something");
-    for (let ancestor: Node3D | null = this; ancestor !== null; ancestor = ancestor.parent) {
-      if (ancestor === child) throw new Error("Can't create a scene hierarchy cycle");
+  add(...children: Node3D[]): void {
+    const unique = new Set(children);
+    for (const child of unique) {
+      if (!(child instanceof Node3D)) {
+        throw new TypeError("A node can only contain nodes");
+      }
+      if (child.#parent !== null) {
+        throw new Error("Node is already attached");
+      }
+      this.validateParent(child);
     }
-    child.parent = this;
-    this.children.push(child);
-    child.updateMatrices();
-    this._onChildAdded.send2(this, child);
+    for (const child of unique) {
+      child.#parent = this;
+      child.#parentRevision = -2;
+      this.#children.push(child);
+      child.markSubtreeDirty();
+      this.#childrenView = null;
+      this._onChildAdded.send2(this, child);
+    }
   }
 
-  removeChild(child: Node3D): boolean {
-    const index = this.children.indexOf(child);
-    if (index === -1) return false;
-    this.children.splice(index, 1);
-    child.parent = null;
-    child.updateMatrices();
-    this._onChildRemoved.send2(this, child);
+  protected get canHaveParent(): boolean {
     return true;
   }
 
-  reparent(parent: Node3D | null): void {
-    if (this.parent === parent) return;
-    if (parent === null) {
-      this.parent?.removeChild(this);
-      return;
+  private validateParent(child: Node3D): void {
+    if (!child.canHaveParent) {
+      throw new Error("A Scene root cannot be parented");
     }
-    // 在解除旧 parent 前完成校验；失败的 reparent 不得留下半拆状态。
-    for (let ancestor: Node3D | null = parent; ancestor !== null; ancestor = ancestor.parent) {
-      if (ancestor === this) {
-        throw new Error("Can't create a scene hierarchy cycle");
+    for (let ancestor: Node3D | null = this; ancestor !== null; ancestor = ancestor.#parent) {
+      if (ancestor === child) {
+        throw new Error("Cannot create a hierarchy cycle");
       }
     }
-    const oldParent = this.parent;
-    if (oldParent === null) {
-      parent.addChild(this);
+  }
+
+  remove(...children: Node3D[]): boolean {
+    let removed = false;
+    for (const child of new Set(children)) {
+      const index = this.#children.indexOf(child);
+      if (index === -1) {
+        continue;
+      }
+      this.#children.splice(index, 1);
+      this.#dirtyChildren?.delete(child);
+      this.#childrenView = null;
+      child.#parent = null;
+      child.#parentRevision = -2;
+      child.markSubtreeDirty();
+      this._onChildRemoved.send2(this, child);
+      removed = true;
+    }
+    return removed;
+  }
+
+  reparent(parent: Node3D | null, options: { preserveWorldTransform?: boolean } = {}): void {
+    if (this.#parent === parent) {
       return;
     }
-
-    const previousGlobals: NodeReparentEvent["previousGlobals"][number][] = [];
-    this.traverse((node) => {
-      previousGlobals.push({
-        node,
-        matrix: Float32Array.from(node.transform_global.matrix),
-      });
-    });
-    const oldIndex = oldParent.children.indexOf(this);
-    if (oldIndex === -1) {
-      throw new Error("Node parent/children relationship is inconsistent");
+    parent?.validateParent(this);
+    let local: Float32Array | undefined;
+    if (options.preserveWorldTransform) {
+      local = Float32Array.from(this.worldMatrix);
+      if (parent !== null) {
+        const inverse = mat4Identity();
+        if (!mat4Invert(inverse, parent.worldMatrix)) {
+          throw new RangeError("Parent transform is not invertible");
+        }
+        mat4Multiply(local, inverse, local);
+      }
     }
-    oldParent.children.splice(oldIndex, 1);
-    this.parent = parent;
-    parent.children.push(this);
-    this.updateMatrices();
-    this._onReparented.send1({
-      node: this,
-      oldParent,
-      newParent: parent,
-      previousGlobals,
-    });
-    // 新 Scene（跨 Scene reparent）通过目标 parent 的 attach 信号注册子树；
-    // 同 Scene 中 registerSubtree 会看到节点已注册，因此不会产生结构 dirty。
+    const oldParent = this.#parent;
+    if (oldParent === null) {
+      if (local) {
+        this.setLocalMatrix(local);
+      }
+      parent?.add(this);
+      return;
+    }
+    if (parent === null) {
+      oldParent.remove(this);
+      if (local) {
+        this.setLocalMatrix(local);
+      }
+      return;
+    }
+    const previousGlobals: { node: Node3D; matrix: Float32Array }[] = [];
+    this.traverse((node) => previousGlobals.push({ node, matrix: Float32Array.from(node.worldMatrix) }));
+    // Change local before moving, so registry observers still capture old ancestry.
+    if (local) {
+      this.setLocalMatrix(local);
+    }
+    oldParent.#children.splice(oldParent.#children.indexOf(this), 1);
+    oldParent.#dirtyChildren?.delete(this);
+    oldParent.#childrenView = null;
+    this.#parent = parent;
+    parent.#children.push(this);
+    parent.#childrenView = null;
+    this.#parentRevision = -2;
+    this.markSubtreeDirty();
+    this._onReparented.send1({ node: this, oldParent, newParent: parent, previousGlobals });
     parent._onChildAdded.send2(parent, this);
   }
 }

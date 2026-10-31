@@ -191,7 +191,7 @@ test("Ordinary Scene adapter creates deterministic Packed dictionaries without G
   const material = new StandardMaterial();
   const first = Mesh.from(geometry, material, translatedMatrix(1, 2, 3));
   const second = Mesh.from(geometry, material, translatedMatrix(4, 5, 6));
-  scene.add([first, second]);
+  scene.add(first, second);
   const asset = {
     package: { manifest: { contentHash: "scene-asset" } },
     directory: {
@@ -709,10 +709,10 @@ test("Ordinary Scene registration consumes transform and material SceneChangeSet
   const mesh = Mesh.from(geometry, firstMaterial);
   const firstParent = new Node3D();
   const secondParent = new Node3D();
-  secondParent.transform_local.position.set(10, 0, 0);
+  secondParent.localTransform.position.set(10, 0, 0);
   scene.add(firstParent);
   scene.add(secondParent);
-  firstParent.addChild(mesh);
+  firstParent.add(mesh);
 
   const stage = new FakeCommand("ordinary-scene-stage");
   fixture.registry.stageOrdinaryScene(scene, fixture.manifest, fixture.assetHandles, [mesh], stage);
@@ -727,7 +727,7 @@ test("Ordinary Scene registration consumes transform and material SceneChangeSet
     /patched only through SceneChangeSet/,
   );
 
-  mesh.transform_local.position.set(2, 3, 4);
+  mesh.localTransform.position.set(2, 3, 4);
   mesh.material = secondMaterial;
   const patch = new FakeCommand("ordinary-scene-patch");
   const result = fixture.registry.encodePendingPatch(scene, patch);
@@ -763,7 +763,7 @@ test("Ordinary Scene patch abort retries and structural edits require explicit f
   fixture.registry.stageOrdinaryScene(scene, fixture.manifest, fixture.assetHandles, [mesh], stage);
   stage.finish();
 
-  mesh.transform_local.position.set(5, 0, 0);
+  mesh.localTransform.position.set(5, 0, 0);
   const aborted = new FakeCommand("ordinary-scene-patch-abort");
   assert.notEqual(fixture.registry.encodePendingPatch(scene, aborted), null);
   aborted.abort(new Error("injected ordinary patch failure"));

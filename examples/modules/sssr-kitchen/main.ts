@@ -25,9 +25,9 @@ const { scene, meshCount, updateTarget } = createSssrScene();
 const camera = new PerspectiveCamera();
 camera.near = 0.05;
 camera.far = 100;
-camera.fov_degrees = 48;
-camera.transform.position.set(8, 4.2, 11.5);
-camera.transform.lookAt({ x: -0.4, y: 1.35, z: -1.1 });
+camera.fovDegrees = 48;
+camera.position.set(8, 4.2, 11.5);
+camera.lookAt({ x: -0.4, y: 1.35, z: -1.1 });
 camera.update();
 const controls = new FirstPersonControls(camera, canvas);
 controls.dampingFactor = 1;
@@ -116,7 +116,7 @@ function applySettings(): void {
 }
 
 function resetCamera(): void {
-  camera.transform.position.set(8, 4.2, 11.5);
+  camera.position.set(8, 4.2, 11.5);
   controls.lookAt(-0.4, 1.35, -1.1);
   controls.stop();
   controls.saveState();
@@ -143,7 +143,7 @@ function report() {
     settingsFrame,
     observationFrames: Math.max(0, (renderer?.frame_count ?? 0) - settingsFrame),
     view: select("view").value,
-    camera: { position: camera.transform.position.toArray(), forward: camera.transform.forward.toArray() },
+    camera: { position: camera.position.toArray(), forward: camera.forward.toArray() },
     reflections: renderer?.screenSpaceReflectionsSettings ?? null,
     reflectionLobe: renderer?.screenSpaceReflectionDebugLobe ?? 0,
     reflectionProfile,
@@ -299,7 +299,7 @@ async function start(): Promise<void> {
       report,
       release,
       setCamera(position, target, cut) {
-        camera.transform.position.set(...position);
+        camera.position.set(...position);
         controls.lookAt(...target);
         controls.stop();
         camera.update();

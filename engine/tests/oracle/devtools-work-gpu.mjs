@@ -51,8 +51,8 @@ export async function runDevToolsWorkGpu() {
     light.position.set(0, 2, 3);
     scene.add(light);
     camera.aspect = 32 / 24;
-    camera.transform.position.set(0, 0, 4);
-    camera.transform.lookAt({ x: 0, y: 0, z: 0 });
+    camera.position.set(0, 0, 4);
+    camera.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
     const cooked = await cookGeometryAssetPackage(
       buildBoxSourceGeometry(1, 1, 1),
