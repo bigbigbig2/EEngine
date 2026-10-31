@@ -122,7 +122,9 @@ export class ScgiRenderer {
         nativeTaps: 4,
         nativeMissRecoveryCandidates: 11,
         nativeHalfRadius: 5,
-        snapshotBytesPerInstance: 112
+        snapshotBytesPerInstance: 112,
+        snapshotForwardBytesPerPhysicalSlot: 4,
+        snapshotReverseBytesPerQueryInstance: 4
       },
       cacheDomain: {
         focusMode: this.committedFocusMode,

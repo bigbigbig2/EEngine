@@ -10,12 +10,15 @@ import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js"
 /** Immutable projection of an already captured scene/material publication, not a
  * per-pixel identity table. Each screen role leases this exact revision. */
 export const SCGI_RECEIVER_SNAPSHOT_BYTES = 112;
+/** Four u32 words: count, forward offset, physical domain, reverse offset.
+ * Both directory offsets are word-relative to the publication header. */
 export const SCGI_RECEIVER_SNAPSHOT_HEADER_BYTES = 16;
 export function scgiReceiverSnapshotByteLength(count: number, physicalDomain = count): number {
   return (
     SCGI_RECEIVER_SNAPSHOT_HEADER_BYTES +
     Math.max(1, count) * SCGI_RECEIVER_SNAPSHOT_BYTES +
-    Math.max(1, physicalDomain) * 4
+    Math.max(1, physicalDomain) * 4 +
+    Math.max(1, count) * 4
   );
 }
 export const SCGI_RECEIVER_SNAPSHOT_WGSL = /* wgsl */ `
@@ -40,6 +43,15 @@ fn scgi_receiver_at(publication: ptr<storage, ScgiReceiverPublication, read>, ba
     record.previous_from_current[i] = bitcast<vec4f>(vec4u((*publication).words[p], (*publication).words[p + 1u], (*publication).words[p + 2u], (*publication).words[p + 3u]));
   }
   return record;
+}
+fn scgi_receiver_lineage(publication: ptr<storage, ScgiReceiverPublication, read>, ordinal: u32) -> vec4u {
+  if (ordinal >= (*publication).words[0u]) { return vec4u(0u); }
+  let at = 4u + ordinal * 28u;
+  return vec4u((*publication).words[at], (*publication).words[at + 1u], (*publication).words[at + 2u], (*publication).words[at + 3u]);
+}
+fn scgi_receiver_physical(publication: ptr<storage, ScgiReceiverPublication, read>, ordinal: u32) -> u32 {
+  if (ordinal >= (*publication).words[0u]) { return 0xffffffffu; }
+  return (*publication).words[(*publication).words[3u] + ordinal];
 }
 fn scgi_receiver_load(publication: ptr<storage, ScgiReceiverPublication, read>, base: u32, physical: u32) -> ScgiReceiverSnapshotRecord {
   return scgi_receiver_at(publication, base, scgi_receiver_index(publication, base, physical));
@@ -219,15 +231,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     this.initialized = true;
     const directoryOffset = 4 + Math.max(1, this.count) * 28;
-    const directory = new Uint32Array(Math.max(1, this.physicalDomain)).fill(0xffffffff);
+    const forwardCount = Math.max(1, this.physicalDomain);
+    const directory = new Uint32Array(forwardCount + Math.max(1, this.count)).fill(0xffffffff);
     for (let ordinal = 0; ordinal < this.count; ordinal++) {
-      directory[this.physicalSlots?.[ordinal] ?? ordinal] = ordinal;
+      const physical = this.physicalSlots?.[ordinal] ?? ordinal;
+      directory[physical] = ordinal;
+      directory[forwardCount + ordinal] = physical;
     }
     command.uploadRegions([
       {
         destination: this.buffer,
         destinationOffset: 0,
-        bytes: new Uint8Array(new Uint32Array([this.count, directoryOffset, this.physicalDomain, 0]).buffer)
+        bytes: new Uint8Array(
+          new Uint32Array([this.count, directoryOffset, this.physicalDomain, directoryOffset + forwardCount])
+            .buffer
+        )
       },
       {
         destination: this.buffer,

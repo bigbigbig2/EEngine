@@ -13,6 +13,7 @@ import { scgiCacheRequestWgsl } from "./scgi_cache.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
 import { atmosphereRuntimeWgsl } from "./atmosphere/runtime.js";
 import { PRIMARY_SURFACE_IDENTITY_WGSL } from "./primary_surface_identity.js";
+import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../render/gi/ScgiReceiverSnapshot.js";
 
 /** Local estimator derived from transport integrals, not a translation of
  * Unity's UCL sources. One lane owns one sample path; a deterministic patch reducer owns SH. Only light compaction,
@@ -58,6 +59,7 @@ export function scgiEstimatorWgsl(
 ${LIGHT_DATABASE_READ_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${PRIMARY_SURFACE_IDENTITY_WGSL}
+${SCGI_RECEIVER_SNAPSHOT_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${atmosphereRuntimeWgsl()}
 ${SCGI_SPATIAL_WGSL}
@@ -101,7 +103,7 @@ struct Settings {
 @group(0) @binding(5) var<storage, read> hits: array<vec4f>;
 @group(0) @binding(6) var<storage, read> database: array<u32>;
 @group(0) @binding(7) var<storage, read> source: array<EEngineInstanceRecord>;
-@group(0) @binding(8) var<storage, read> lineage: array<vec4u>;
+@group(0) @binding(8) var<storage, read> receivers: ScgiReceiverPublication;
 @group(0) @binding(9) var<storage, read> native: array<u32>;
 @group(0) @binding(10) var<uniform> settings: Settings;
 @group(0) @binding(11) var<uniform> physical: PhysicalEnvironmentParameters;
@@ -229,7 +231,8 @@ fn identity_for(lane: u32) -> array<u32, 16> {
   let item = source[instance];
   let geometry = bitcast<vec4u>(hits[lane * 6u + 4u]);
   let revision = native[native[0u] + item.material_handle * 8u + 5u];
-  return primary_surface_identity(lineage[instance], item, geometry.x, geometry.y, geometry.z, revision);
+  return primary_surface_identity(scgi_receiver_lineage(&receivers, instance),
+    item, geometry.x, geometry.y, geometry.z, revision);
 }
 fn save_hit(path: u32, lane: u32) {
   // 0..23 Native hit (includes geometric normal/error), 24..31 query result,
@@ -246,66 +249,7 @@ fn save_hit(path: u32, lane: u32) {
   let identity = identity_for(lane);
   for (var item = 0u; item < 16u; item++) { atomicStore(&estimate[path + 32u + item], identity[item]); }
 }
-fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
-  atomicAdd(&estimate[16u], 1u);
-  let position = ev(path + 12u);
-  let normal = ev(path + 20u);
-  let bin = vec2u(scgi_bin_coordinate(normal));
-  let direction = bin.y * 4u + bin.x;
-  if (settings.previous_valid != 0u && previous[15u] == 0u && previous[1u] == atomicLoad(&world[1u]) &&
-      previous[2u] == atomicLoad(&world[2u]) && previous[4u] == settings.lighting_epoch &&
-      previous[5u] == settings.material_epoch && previous[6u] == settings.environment_epoch &&
-      (settings.view_dependent == 0u || previous[7u] == settings.view_epoch)) {
-    for (var c = 0u; c < ${plan.profile.cascades}u; c++) {
-      let scale = wf(27u + c * 4u);
-      if (!(scale > 0.0) || !scgi_inside_cascade(position, wv(8u), scale, ${plan.profile.resolution}u)) { continue; }
-      let coordinate = floor(position / scale);
-      let origin = bitcast<vec3i>(vec3u(atomicLoad(&world[40u + c * 4u]), atomicLoad(&world[41u + c * 4u]), atomicLoad(&world[42u + c * 4u])));
-      let relative = coordinate - vec3f(origin);
-      if (any(relative < vec3f(0.0)) || any(relative >= vec3f(${plan.profile.resolution}.0))) { continue; }
-      let r = ${plan.profile.resolution};
-      let xyz = ((vec3i(coordinate) % vec3i(r)) + vec3i(r)) % vec3i(r);
-      let spatial = u32((xyz.x * r + xyz.y) * r + xyz.z);
-      let cell = (c * ${plan.profile.resolution ** 3}u + spatial) * 16u + direction;
-      let slot = atomicLoad(&world[MAP + cell * 2u]);
-      if (slot >= ${plan.profile.patches}u || atomicLoad(&world[CACHE + slot * 4u + 3u]) == 0u) { continue; }
-      let patch_at = PATCH + slot * 76u;
-      let numeric = ${plan.numeric.ranges.irradiance!.offset / 4}u + slot * 16u;
-      if (atomicLoad(&world[patch_at + 23u]) != atomicLoad(&world[MAP + cell * 2u + 1u]) ||
-          previous[numeric] != atomicLoad(&world[patch_at + 23u]) ||
-          previous[numeric + 1u] != atomicLoad(&world[patch_at + 31u]) || previous[numeric + 3u] == 0u) { continue; }
-      var compatible = true;
-      for (var i = 0u; i < 16u; i++) {
-        let at = select(patch_at + 8u + i, patch_at + 72u + i - 12u, i >= 12u);
-        compatible = compatible && (!scgi_support_identity_lane(i) || atomicLoad(&world[at]) == atomicLoad(&estimate[path + 32u + i]));
-      }
-      let delta = position - wv(patch_at);
-      let n = wv(patch_at + 4u);
-      if (!compatible || dot(n, normal) < settings.normal_cosine ||
-          abs(dot(delta, n)) > scale * settings.plane_scale || abs(dot(delta, normal)) > scale * settings.plane_scale ||
-          dot(delta, delta) > scale * scale) { continue; }
-      atomicAdd(&estimate[17u], 1u);
-      atomicMax(&world[patch_at + 28u], atomicLoad(&world[19u]));
-      let sh = vec4f(Y0, Y1 * ev(path + 8u));
-      var irradiance = vec3f(0.0);
-      for (var term = 0u; term < 4u; term++) { irradiance += pv(numeric + 4u + term * 3u) * sh[term]; }
-      return max(irradiance, vec3f(0.0));
-    }
-  }
-  atomicAdd(&estimate[COHORTS + atomicLoad(&estimate[path + 55u]) * 24u + 20u], 1u);
-  var request: array<u32, 28>;
-  for (var i = 0u; i < 3u; i++) {
-    request[i] = bitcast<u32>(position[i]);
-    request[4u + i] = bitcast<u32>(normal[i]);
-  }
-  request[3u] = bitcast<u32>(ef(path + 23u));
-  request[7u] = atomicLoad(&estimate[path + 28u]);
-  for (var i = 0u; i < 12u; i++) { request[8u + i] = atomicLoad(&estimate[path + 32u + i]); }
-  for (var i = 0u; i < 4u; i++) { request[24u + i] = atomicLoad(&estimate[path + 44u + i]); }
-  request[21u] = 1u;
-  scgi_append_bounce_request(request, source_patch);
-  return vec3f(0.0);
-}
+${scgiPreviousIrradianceWgsl(plan)}
 ${scgiCacheRequestWgsl(plan)}
 @compute @workgroup_size(64)
 fn light_page_counts(@builtin(global_invocation_id) id: vec3u) {
@@ -763,6 +707,98 @@ fn finish_epochs() {
   atomicStore(&world[5u], settings.material_epoch);
   atomicStore(&world[6u], settings.environment_epoch);
   atomicStore(&world[7u], select(0u, settings.view_epoch, settings.view_dependent != 0u));
+}
+`;
+}
+
+/** Shared production continuation kernel, separately executable with literal
+ * immutable cache inputs in the GPU oracle. No alternate transport owner. */
+export function scgiPreviousIrradianceWgsl(plan: ScgiAllocationPlan): string {
+  return /* wgsl */ `
+fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
+  atomicAdd(&estimate[16u], 1u);
+  let position = ev(path + 12u);
+  let normal = ev(path + 20u);
+  let bin = vec2i(scgi_bin_coordinate(normal));
+  if (settings.previous_valid != 0u && previous[15u] == 0u && previous[1u] == atomicLoad(&world[1u]) &&
+      previous[2u] == atomicLoad(&world[2u]) && previous[4u] == settings.lighting_epoch &&
+      previous[5u] == settings.material_epoch && previous[6u] == settings.environment_epoch &&
+      (settings.view_dependent == 0u || previous[7u] == settings.view_epoch)) {
+    for (var c = 0u; c < ${plan.profile.cascades}u; c++) {
+      let scale = wf(27u + c * 4u);
+      if (!(scale > 0.0)) { continue; }
+      let center = vec3i(floor(position / scale));
+      let origin = bitcast<vec3i>(vec3u(atomicLoad(&world[40u + c * 4u]), atomicLoad(&world[41u + c * 4u]), atomicLoad(&world[42u + c * 4u])));
+      var irradiance = vec3f(0.0);
+      var total = 0.0;
+      let sh = vec4f(Y0, Y1 * ev(path + 8u));
+      for (var neighbor = 0u; neighbor < 27u; neighbor++) {
+        let coordinate = center + vec3i(i32(neighbor % 3u) - 1, i32((neighbor / 3u) % 3u) - 1, i32(neighbor / 9u) - 1);
+        let relative = coordinate - origin;
+        if (any(relative < vec3i(0)) || any(relative >= vec3i(${plan.profile.resolution}))) { continue; }
+        let r = ${plan.profile.resolution};
+        let xyz = ((coordinate % vec3i(r)) + vec3i(r)) % vec3i(r);
+        let spatial = u32((xyz.x * r + xyz.y) * r + xyz.z);
+        let cell = (c * ${plan.profile.resolution ** 3}u + spatial) * 16u;
+        for (var direction = 0u; direction < 9u; direction++) {
+          let step = (direction + 4u) % 9u;
+          var selected_bin = bin + vec2i(i32(step % 3u) - 1, i32(step / 3u) - 1);
+          if (selected_bin.x < 0 || selected_bin.x > 3) {
+            selected_bin.x = select(-1 - selected_bin.x, 7 - selected_bin.x, selected_bin.x > 3);
+            selected_bin.y = 3 - selected_bin.y;
+          }
+          if (selected_bin.y < 0 || selected_bin.y > 3) {
+            selected_bin.y = select(-1 - selected_bin.y, 7 - selected_bin.y, selected_bin.y > 3);
+            selected_bin.x = 3 - selected_bin.x;
+          }
+          let entry = MAP + (cell + u32(selected_bin.y * 4 + selected_bin.x)) * 2u;
+          let slot = atomicLoad(&world[entry]);
+          if (slot >= ${plan.profile.patches}u || atomicLoad(&world[CACHE + slot * 4u + 3u]) == 0u) { continue; }
+          let patch_at = PATCH + slot * 76u;
+          let numeric = ${plan.numeric.ranges.irradiance!.offset / 4}u + slot * 16u;
+          if (atomicLoad(&world[patch_at + 23u]) != atomicLoad(&world[entry + 1u]) ||
+              previous[numeric] != atomicLoad(&world[patch_at + 23u]) ||
+              previous[numeric + 1u] != atomicLoad(&world[patch_at + 31u]) || previous[numeric + 3u] == 0u) { continue; }
+          var compatible = true;
+          for (var i = 0u; i < 12u; i++) {
+            compatible = compatible && (!scgi_support_identity_lane(i) ||
+              atomicLoad(&world[patch_at + 8u + i]) == atomicLoad(&estimate[path + 32u + i]));
+          }
+          let delta = position - wv(patch_at);
+          let n = wv(patch_at + 4u);
+          let d2 = dot(delta, delta) / (scale * scale);
+          if (!compatible || dot(n, normal) < settings.normal_cosine ||
+              abs(dot(delta, n)) > scale * settings.plane_scale || abs(dot(delta, normal)) > scale * settings.plane_scale ||
+              d2 >= 1.0) { continue; }
+          let weight = (1.0 - d2) * (1.0 - d2);
+          let fraction = weight / (total + weight);
+          var value = vec3f(0.0);
+          for (var term = 0u; term < 4u; term++) { value += pv(numeric + 4u + term * 3u) * sh[term]; }
+          irradiance = irradiance * (1.0 - fraction) + value * fraction;
+          total += weight;
+          atomicMax(&world[patch_at + 28u], atomicLoad(&world[19u]));
+          break;
+        }
+      }
+      if (total > 0.0) {
+        atomicAdd(&estimate[17u], 1u);
+        return max(irradiance, vec3f(0.0));
+      }
+    }
+  }
+  atomicAdd(&estimate[COHORTS + atomicLoad(&estimate[path + 55u]) * 24u + 20u], 1u);
+  var request: array<u32, 28>;
+  for (var i = 0u; i < 3u; i++) {
+    request[i] = bitcast<u32>(position[i]);
+    request[4u + i] = bitcast<u32>(normal[i]);
+  }
+  request[3u] = bitcast<u32>(ef(path + 23u));
+  request[7u] = scgi_receiver_physical(&receivers, atomicLoad(&estimate[path + 28u]));
+  for (var i = 0u; i < 12u; i++) { request[8u + i] = atomicLoad(&estimate[path + 32u + i]); }
+  for (var i = 0u; i < 4u; i++) { request[24u + i] = atomicLoad(&estimate[path + 44u + i]); }
+  request[21u] = 1u;
+  scgi_append_bounce_request(request, source_patch);
+  return vec3f(0.0);
 }
 `;
 }

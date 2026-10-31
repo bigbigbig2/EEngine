@@ -355,6 +355,9 @@ export class ScgiEstimator {
       maximumShadowRays: shadows,
       maximumReconnectRays: reconnect,
       maximumCacheLookups: this.input.multiBounce ? hemisphere : 0,
+      maximumContinuationMapProbes: this.input.multiBounce
+        ? hemisphere * this.plan.profile.cascades * 27 * 9
+        : 0,
       queryBatchRays: p.batchRays,
       closestBatches: queryCalls,
       shadowBatches: shadowCalls,
@@ -519,7 +522,7 @@ export class ScgiEstimator {
           this.hits,
           this.lightBuffer,
           this.input.scene.sourceInstances.sourceSnapshot,
-          this.input.scene.sourceInstances.identitySnapshot,
+          this.input.scene.receiverSnapshot.buffer,
           this.input.scene.materialPublication.data
         ];
         group = this.device.createBindGroup({

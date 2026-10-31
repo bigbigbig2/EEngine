@@ -13,7 +13,8 @@ const output =
   ".local/validation/scgi-cornell-zoom-" +
   (process.env.QUALITY_WIDTH ?? "1280") +
   "-" +
-  (process.env.MOTION_MODE ?? "combined");
+  (process.env.MOTION_MODE ?? "combined") +
+  (process.env.QUALITY_TAG ? "-" + process.env.QUALITY_TAG : "");
 await fs.mkdir(output, { recursive: true });
 const result = {
   schemaVersion: 1,

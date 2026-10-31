@@ -233,7 +233,9 @@ export async function runScgiEstimatorGpuOracle(device) {
       pending = command;
       const tx = runtimeOwner.prepare(command, { scene: sceneEpoch, view: 1 });
       runtimeOwner.encode(tx);
-      if (filtered) { await scgiReceiverFixture(tx); }
+      if (filtered) {
+        await scgiReceiverFixture(tx);
+      }
       const request = packScgiRecord("request", {
         positionRadius: [...patchPosition, 0],
         normal: patchNormal,
@@ -1053,6 +1055,21 @@ export async function runScgiEstimatorGpuOracle(device) {
     const born = await run(estimator);
     assert.ok(born.world[20] > 0, "rank0 missing cache emits bounded rank1 demand");
     const bounceOffset = (64 + plan.world.bytes + estimator.buffer.size + 16) / 4;
+    const bounceWords = new Uint32Array(born.bytes, bounceOffset * 4);
+    const physicalSlots = scene.domain(handle).physicalSlots;
+    let checkedBounceSources = 0;
+    for (let i = 0; i < Math.min(born.world[20], profile.bounceRequests); i++) {
+      const at = i * 28;
+      if (!bounceWords[at + 23]) continue;
+      const local = bounceWords[at + 10];
+      assert.equal(
+        bounceWords[at + 7],
+        physicalSlots[local],
+        "query ordinal must become exact physical source before persistent representative validation"
+      );
+      checkedBounceSources++;
+    }
+    assert.ok(checkedBounceSources > 0, "real query generates physical-source bounce requests");
     async function exportBoundary(tx) {
       const pipeline = await device.createComputePipelineAsync({
         layout: "auto",

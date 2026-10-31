@@ -65,6 +65,8 @@ ${SCGI_RECEIVER_SNAPSHOT_WGSL}
   output[0] = scgi_receiver_load(&publication, 0u, 17u);
   output[1] = scgi_receiver_load(&publication, 0u, 3u);
   output[2] = scgi_receiver_load(&publication, 0u, 4u);
+  output[0].identity[14] = scgi_receiver_physical(&publication, 0u);
+  output[1].identity[14] = scgi_receiver_physical(&publication, 1u);
 }`
       })
     }
@@ -90,6 +92,8 @@ ${SCGI_RECEIVER_SNAPSHOT_WGSL}
   const actual = new Uint32Array(read.getMappedRange());
   assert.deepEqual([...actual.slice(0, 4)], [0xffffffff, 0xfffffffe, 77, 91]);
   assert.deepEqual([...actual.slice(28, 32)], [5, 0xfffffffd, 88, 92]);
+  assert.equal(actual[14], 17, "compact query ordinal0 retains exact physical source slot17");
+  assert.equal(actual[42], 3, "compact query ordinal1 retains exact physical source slot3");
   assert.equal(actual[10], 0xfffffff1);
   assert.equal(actual[38], 0xfffffff2);
   assert.ok(

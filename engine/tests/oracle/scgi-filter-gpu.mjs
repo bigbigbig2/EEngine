@@ -711,8 +711,13 @@ export async function runScgiFilterGpuOracle(device) {
     const fine = transition.patches.find((p) => p.cascade === 0),
       coarse = transition.patches.find((p) => p.cascade === 1);
     assert.ok(fine && coarse, "fine/coarse support fixture");
-    const fineWeight = Math.max(0.001, Math.min(1, 3.5 - Math.hypot(...transitionPosition))) * 0.125;
-    const coarseWeight = (1 - fineWeight) * 0.125;
+    const radialMass = (patch, scale) => {
+      const d2 =
+        patch.position.reduce((sum, p, i) => sum + (p - transitionPosition[i]) ** 2, 0) / (scale * scale);
+      return Math.max(0, 1 - d2) ** 2;
+    };
+    const fineWeight = Math.min(1, radialMass(fine, 1)) * 0.125;
+    const coarseWeight = (1 - fineWeight) * Math.min(1, radialMass(coarse, 2)) * 0.125;
     const expectedTransition =
       (fine.a0[0] * fineWeight + coarse.a0[0] * coarseWeight) / (fineWeight + coarseWeight);
     const transitionValue = unpackScgiIrradiance(
@@ -748,6 +753,60 @@ export async function runScgiFilterGpuOracle(device) {
       "global geometry revision decays receiver outside local bounds"
     );
     assert.equal(remote.patches[0].count, nearbyOnly.patches[0].count);
+    scene++;
+    const seamPositions = [
+      [3.7, 0.1, 0.1],
+      [3.8, 0.1, 0.1]
+    ];
+    let seam;
+    // Both levels are mature and deliberately nonconstant. The receiver is
+    // outside fine allocation, not outside the fine representatives' support.
+    for (let i = 0; i < 8; i++) {
+      seam = await run({
+        positions: [
+          [3.3, 0.1, 0.1],
+          [4.1, 0.1, 0.1]
+        ],
+        rawBySlot: true,
+        before: (tx) =>
+          tx.command.uploadRegions(
+            seamPositions.map((position, index) => ({
+              destination: tx.publication.anchors[0].buffer,
+              destinationOffset: index * 64,
+              bytes: new Uint8Array(new Float32Array([...position, 1]).buffer)
+            }))
+          )
+      });
+    }
+    for (const [index, position] of seamPositions.entries()) {
+      const levels = seam.patches
+        .map((patch) => {
+          assert.ok(patch.count >= 8, "allocation seam requires mature transport, not seed maturity");
+          const scale = 2 ** patch.cascade;
+          const d2 = patch.position.reduce((sum, v, axis) => sum + (v - position[axis]) ** 2, 0) / scale ** 2;
+          return { patch, mass: Math.min(1, Math.max(0, 1 - d2) ** 2) };
+        })
+        .sort((a, b) => a.patch.cascade - b.patch.cascade);
+      let remaining = 1,
+        total = 0,
+        numerator = 0;
+      for (const { patch, mass } of levels) {
+        const weight = remaining * mass;
+        numerator += patch.a0[0] * weight;
+        total += weight;
+        remaining *= 1 - mass;
+      }
+      const flags = seam.field[index * 16 + 11];
+      const actual = unpackScgiIrradiance(
+        seam.field.slice(index * 16, index * 16 + 8),
+        2 ** (((flags >>> 2) & 255) - 126)
+      );
+      const expected = numerator / total;
+      assert.ok(
+        Math.abs(actual[0] - expected) < 0.0025 * expected,
+        "mature allocation seam weights actual support mass, not the receiver focus sphere"
+      );
+    }
     scene++;
     const boundary = await run({
       positions: [[0.2, 0.2, 1e-7]],

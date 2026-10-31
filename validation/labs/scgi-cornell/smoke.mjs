@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { chromium } from "../../node_modules/playwright-core/index.mjs";
 import { launchChrome } from "../../../tools/gpu-oracle/browser.mjs";
 
-const output = ".local/validation/scgi-cornell-ui";
+const output = ".local/validation/scgi-cornell-ui" + (process.env.SCGI_TAG ? "-" + process.env.SCGI_TAG : "");
 const sharp = createRequire(new URL("../../../.local/offline-cook-deps/package.json", import.meta.url))(
   "sharp"
 );
@@ -29,7 +29,7 @@ try {
     if (message.type() === "error") result.errors.push(message.text());
   });
   await page.setViewportSize({ width: 1280, height: 720 });
-  await page.goto("http://127.0.0.1:5183/modules/scgi-cornell-box/index.html?paused", {
+  await page.goto(`${process.env.SCGI_ORIGIN ?? "http://127.0.0.1:5183"}/modules/scgi-cornell-box/index.html?paused`, {
     waitUntil: "domcontentloaded"
   });
   await page.waitForFunction(

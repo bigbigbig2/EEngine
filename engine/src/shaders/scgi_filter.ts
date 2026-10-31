@@ -459,13 +459,11 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
     if (support.weight == 0.0) {
       continue;
     }
-    let scale = wf(27u + c * 4u);
-    let radius = scale * (${plan.profile.resolution}.0 * 0.5 - 0.5);
-    // Retain a qualified outer-edge sample when no coarser support exists;
-    // normalization preserves its energy. Never manufacture support outside
-    // the candidate's exact identity/plane/radius acceptance.
-    let edge = max(0.001, clamp((radius - length(position - vec(8u))) / scale, 0.0, 1.0));
-    let blend = support.maturity * edge;
+    // Allocation's focus sphere is not receiver support. The compact kernel
+    // already fades each qualified representative continuously to zero. Using
+    // its actual mass prevents a distant coarse sliver from replacing a fully
+    // supported fine estimate at the allocation seam.
+    let blend = support.maturity * min(1.0, support.weight);
     let weight = remaining * blend;
     if (weight > 0.0) {
       let fraction = weight / (total + weight);

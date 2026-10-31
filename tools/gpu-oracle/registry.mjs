@@ -11,6 +11,14 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "scgi-continuation",
+    file: "engine/tests/oracle/scgi-continuation-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-continuation-gpu.mjs",
+    entry: "runScgiContinuationGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    description: "Nonconstant exact previous-A0 radial continuation, immutable numeric isolation, thin/identity/HDR rejection."
+  }),
+  Object.freeze({
     name: "multi-view",
     file: "engine/tests/oracle/multi-view-gpu.mjs",
     url: "/engine/tests/oracle/multi-view-gpu.mjs",

@@ -477,3 +477,29 @@ U4合并提交`659e3f86`后继续合入远程`44f9ec29`（含U5与测试修复�
 U5合并提交`917f0dca`。最后再次fetch，远程新增`f1dd2085`（Dungeon无损图像导入容量/真实场景验证），与SCGI无冲突，一并保留。不重复已不受影响的GI数值/画面矩阵；对新增PNG与living-room输入前置执行定向检查，使用当前新鲜test build，不将上游全库923结果冒称本次重跑。文档直接链接核对修正旧next-renderer入口。
 
 最新远程增量4项定向测试通过（canonical PNG像素/2K容量/不可压缩拒绝、living-room缺源/错误源不覆盖发布）；本次未重复远程Dungeon GPU和全库测试，其结果仍仅归上游提交。
+
+
+## 17. SCGI R11 合并后身份与支持修复（2026-11-01）
+
+**范围与方法。** 用户继续授权修低频块、噪声、运动慢铺；以已推送合并基线`d4ff6e2c`为准，不恢复旧API。新独立`validation/labs/scgi-cornell/convergence*.mjs`在原例模块注入诊断，取消自动RAF，每个pose严格一个真实生产frame，原8实例/290tri、1280×720、K8192/Q8192/hemi2/connect2/pool128/100cd/exposure1/cacheFocus[0,7,0]不变。单跳/多跳分别cold1/8、warm128/512、静止16帧、30次连续移动[0,10,30]→[8,10,10]、同终点stop1/8/32/128。保存A0/A1/A2世界floor atlas、field、coverage、valid-zero、confidence、Native原始HDR与display、完整patch身份/cohort/fault/misses以及cache/estimator计数。诊断copy/map独立submit只供离线观察，不控制生产GPU调度；world-only关闭AA/Gather/AO隔离输送，1080p combined/AA另跑zoom。`analyze-convergence.mjs`从实际文件计算同pose/同surface照度变化和静止CV，不把coverage当画质，也不把等待后的同一估计器当物理truth。
+
+**根因与生产修复。**
+
+- 合并错误：query hit是compact ordinal，bounce request.source却被后续validator当physical slot。原Cornell ordinal0..7/physical1..8，静止512帧175个隐藏rank1全部real0，每帧被退休/重建。receiver publication增加4N反向目录，estimator同binding8读取immutable lineage与精确反向physical，全部依赖/源槽不截断。正常Raster request仍physical，query内部仍compact。生产最终运行240个rank1全部real>=261、fault0，身份与真实physical一致；不是把失败染黑或增大历史权重。
+- field接缝：有合法fine支持却按receiver到allocation sphere的距离把fine压至0.001；稀薄coarse支持归一后主导能量。改用真实radial mass×maturity的层间剩余权，保持完整归一、原半径/normal/双plane/11lane与合法黑。数值oracle新增两个成熟非恒定接缝receiver，独立f64推导，不只改旧期望公式。
+- continuation只查center/single bin，合法邻cell支持丢失。改同radius1scale的27cell×9折叠bin、每cell一个合法代表归一，读immutable previous A0并核当前lifetime/version/epoch/全11依赖/双plane/normal，允许rank1；无支持仍发原有界请求、保Le/direct。没有A2反馈transport、新sample、binding、dispatch、screen history或frame submit。
+
+**实际改善与未改善。** `.local/validation/scgi-convergence-{baseline,support-fixed,identity-fixed,final}`保四轮数据；前三轮各1375frame，final为包含反向目录最终布局的688frame多跳重跑。原512帧continuation3327/2850hit（miss14.337%）；final3803/3791hit（miss0.316%）。同终点14400个真实receiver green相对stop128差P50/P95由2.921%/7.135%降至2.379%/3.769%，最大36.925%→12.724%；仍明显非零，不能称即时稳定。final运动终点field覆盖99.9996%、stop128为100%，valid-zero0；静止warm512覆盖99.7975%左右，仍有少量真实支持缺口，不放宽拒绝。静止16帧lumaCV P50/P95由0.1464%/0.7538%变0.1610%/0.7741%，**没有证明降噪成功**。中间identity-fixed多跳相邻同surface green最大跳变36.33%→22.51%，P95未普遍改善；低频块仍存在，不以最大值改善宣布无块。
+
+最终固定world代表2556个在move29→stop128保持同slot/lifetime/version；rank0的A0/A1/A2 green变化P50约2.96%/2.02%/2.39%，说明剩余爬升已经在world estimator，不是单纯screen覆盖或FSR拖影。floor A1→A2滞后512帧P50/P95约3.31%/5.83%，仍有时域延迟。新单跳84实际点×131072方向的独立f64原GLB三角形L1积分，A0/A1/A2 RGB RMSE约0.04416/0.02164/0.02157；A1确实降低部分方差但有空间偏差，不能以滤得平滑当truth，也不是全场多跳reference。输入/CSV/exe保`.local/scgi-r11-oracle-*`，C++独立积分沿R10只作分析，不是生产算法。
+
+**被否决的候选。** A2独立32B/patch moments虽然把A1→A2滞后压低，但同pose运动差P50/P95恶化到3.22%/10.50%，单跳也恶化；已完整撤回allocation/算法，原A2保留。另试continuation cell AABB/plane预拒绝，24个独立边界/large/tilted/thin/HDR/身份case通过，但探索中hemisphere_hits约3.55→3.18ms、整帧pass之和反而24.57→26.21ms，跨run/热态不够证明收益，撤回生产候选；不以减少map读推断净提速。失败/候选数据保`scgi-convergence-post-fixed`与`scgi-convergence-cull-final`，不能与final生产截图混称。下一轮若优化搜索，需相同输入配对测量，不能删支持或薄面资格。
+
+**成本。** snapshot新增4N bytes反向目录，Cornell每publication32B；包含旧screen/Gather/retiring lease，query admission按完整helper字节分配、Gather按实际buffer.size staging，未上传112N空record。continuation最坏Uhemi×C×27×9map（正常命中层及合法bin早停），明显ADD随机读/ALU；所有其他预算不变。GTX1650Ti4GB/581.42/Chrome156非隔离桌面约87°C，24帧pass GPU时长之和P50/P95：只读HEAD基线21.76/33.65ms，final720p24.57/25.88ms；基线缺工作，不能称等工作量性能比较。hemisphere_hits每帧median约0.262→3.545ms，lookup约5.73→5.79ms、A1约1.38→1.53ms，新增支持搜索是明确成本。final1080p52.33/103.32ms，lookup16.09ms、Native13.44ms、hemisphere_hits5.12ms；尾部不稳定，非热稳PERF/非FPS，不声明提速或4GB复杂全效果。只读baseline replay仅在独立diagnostic Vite load hook用git show，不改工作树或增加production A/B。
+
+**集中验证。** engine/Cornell typecheck、新鲜test build、33项直接SCGI合同通过。真实GPU串行：新增continuation24case含非恒定SH、负坐标/边界/large/tilted、全部11依赖/max-u32、thin、normal、epoch/version/invalid、HDR1e30、valid-zero与poison current A0，独立f64误差约1.1e-7；estimator89提交含新增真实bounce physical-slot断言、原Le/fixedN/unknown/alpha/abort/retry；r6 24576通道/21world seed/跨segment motion与physical17/3/hole；filter四A1/A2组合、1089分片、成熟fine/coarse接缝、HDR与原身份/plane；Gather signed/HDR/fixedN/目录/复用；multi-view私有产品与单world写；完整scgi-production29帧含4096×2160、full/stripe/remap、满16SSBO/16sampled、VT/太阳/SSSR/AA、focus/real camera、pre-submit abort/retry、resize/device recovery/scene switch均通过。原403来自harness非允许资源请求但数值runner成功，未吞GPU/page失败。CLI首次误传`--timeout420000`在启动前拒绝，保日志并用正确`--timeout 420000`完整重跑，不当GPU失败。
+
+1080p combined+AA原zoom完整15pose/454frame，z18→95→18，field覆盖最低99.4327%、最远同值，各pose unsupported0/focus[0,7,0]，page/GPU error0并dispose，保raw/display/field/valid-zero截图。拉远未整片褪光，但图片仍有不均匀低频块和边界噪点，主表面点光阴影缺口未动。没有Unity Compute同条件、全场多跳path-traced truth或正式热稳性能资格，不把该局部错误闭包称最终画质修复完成。
+
+
+R11收口补充：Cornell source/cooked identity再验仍8实例/290tri且flags不变；当前UI/lifecycle smoke覆盖所有debug view、Gather/AA/AO、GI disable/re-enable与resize/dispose，实际139帧capture后最终检查通过。首次独立server使用5183端口已被现有进程占用，未终止用户server，诊断新增可选origin/tag后改5193并原完整脚本重跑，保`.local/scgi-r11-ui.log`与`scgi-r11-ui-retry.log`。final production已撤回cell cull候选；新鲜build下continuation24case/estimator89提交再跑通过，候选边界case保留在当前oracle而非生产分支。修改文档直接链接均存在；无恢复退休治理CLI。当前仅局部错误闭包完成，剩余噪声/低频偏差/收敛与性能目标明确未完成。

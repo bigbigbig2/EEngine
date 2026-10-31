@@ -308,6 +308,34 @@ R10块斑补充诊断：target-focus细层live约2600（原270）后，原窄rad
 
 每个世界同一 command 只由首个稳定 View 更新 transport/A0/A2/allocator/numeric；其它 View 仅重建私有有效性（post=false 时重算同一确定性 A1）、lookup/Native/Gather，均不推进共享历史。各 View 的 field/history/receiver lease、motion 与 Gather 独立，缩放/释放不影响其它 View。
 
-不可变 receiver publication 为 `16B header + 112N compact records + 4D exact physical-slot directory`，D 为该世界最大物理槽+1（至少1），N 为 compact query count（记录分配至少1）。field 的第一引用仍为真实物理槽，seed/filter/Gather 经目录恢复 compact ordinal；query hit 本身已是 compact ordinal，直接取该记录，二者不能混用。无 hash、身份截断或额外 shader binding。目录成本对稀疏物理域是有界 ADD，能力/总预算在分配前计入；Gather staging 为当前/历史 publication 字节上界，不再按112N猜测。世界实例事实不扩回全局176D表。
+不可变 receiver publication 为 `16B header + 112N compact records + 4D physical→compact directory + 4N compact→physical directory`，D 为该世界最大物理槽+1（至少1），N 为 compact query count（记录分配至少1）。field 的第一引用仍为真实物理槽，seed/filter/Gather 经目录恢复 compact ordinal；query hit 本身已是 compact ordinal，直接取该记录，二者不能混用。无 hash、身份截断或额外 shader binding。目录成本对稀疏物理域是有界 ADD，能力/总预算在分配前计入；Gather staging 为当前/历史 publication 字节上界，不再按112N猜测。世界实例事实不扩回全局176D表。
 
 configure 在异步 error scope 期间持有候选 allocation；之前 frame fence 完成触发 collect 不能提前销毁尚未安装到 View 的候选 world/numeric。提交后角色推进、中止不推进、失败隔离与最后消费者 fence 保持原合同。完整验证与残余画质问题只记执行文档。
+
+
+## 16. R11 合并架构上的支持质量闭包（2026-11-01）
+
+用户授权继续修低频块、噪点和运动慢铺。基线`d4ff6e2c`，原8实例290tri/720p/hemi2/connect2/pool128/Q8192/K8192保持；先用单跳/多跳、A0/A1/A2世界floor atlas、field/coverage/valid-zero、patch/estimator计数及连续move/stop对照，不以图平滑或覆盖率代替物理truth。
+
+实证：静止512提交后单跳仍在cascade接缝出现~57.5%相邻采样跃变。世界点[1.279,15,-8.458]仍有3个合法fine支持（径向权重和1.13），但距focus11.71>fine分配半径11.5，原edge强压fine至0.001，粗层只1个距离1.933/半径2的权重0.0044样本被归一到满能量并主导输出；粗层几乎零的支持质量被误当满支持。修为按真实compact径向mass与maturity分配跨cascade残余，合格fine不再二次被receiver分配球拒绝；紧致kernel自身随候选距离消失，保持最终归一及黑值合法。不扩大原normal/双plane/身份或支持半径。
+
+多跳512提交每帧3327次continuation仅2850命中（约14.3%缺失），field覆盖99.79%并不证明transport完整；move结束覆盖99.999%仍在停128提交后增亮。原continuation只读中心cell/单oct bin，而screen/A1已使用有界周围支持。将continuation改为同一半径1scale compact radial、27cell×9折叠邻bin、每cell一个合格代表，读取immutable previous A0、当前topology与完整11依赖/lifetime/transport/version/normal/双plane。rank1允许，query hit/material shading normal、未知与已知Le语义不变。每cascade有合法质量才归一读取；无支持仍发同预算稀疏需求，不能把missing当环境或吞Le。不用A2反馈transport，不新建history或增加submit。
+
+来源：Unity Graphics `a7e4c051d256a781ab362c64316b125a1e104694` UCL `PathTracing::OutgoingDirectionalBounceAndMultiBounceRadiance`/`PatchUtil::FindPatchIndex`与`ScreenResolveLookup`仅行为Reference，现有本地拓扑/immutable previous数学继续Local。radial partition-of-unity是已采用R9/R10同一数学的本地一致性修复，不伪称Unity port；未引入新的GI算法或第三方代码。
+
+Cost Card（实现前）：不新增GPU产品、buffer、绑定、sample、history、dispatch或submit（identity reverse目录另见下文4N ADD）。field删除focus length/edge权重，新增支持mass的clamp/maturity乘法；continuation由每path最多C次单map变为最多C×27×9 map，合格cascade停止、每cell首合法bin停止，其后仅读取合格A0；ADD明显最坏随机读/ALU，0/50/100%半球hit分别0/0.5Uhemi/Uhemi实际查找，不宣称免费或净提速。需要独立非恒定/边界/thin/HDR/version/epoch/abort数值与原场景实测；若必要ADD太大，优化同一完整支持搜索而不是删工作。A2暂不改，先测当前两处修复剩余慢收敛，不能只调hysteresis。
+
+
+R11第二轮诊断：上述修复将512帧continuation miss从14.34%降至9.45%，multi接缝最大相邻跳变36.33%→22.32%，但P95并未普遍降低，停128提交同pose相对变化P50仍2.46%（原2.92%）。不能以此关单。A2仍将**原始cohort的短均值/方差**用于已进行A0时域＋A1径向滤波的输入，统计域不一致：128提交floor A1/A2相对滞后P50约7.3%、512提交约2.6%；A1已平滑，A2却依然用高方差raw判断变化，额外双层延迟遮挡新支持/多跳爬升。
+
+被否决候选（不在当前生产路径）：A2拥有自己的32B/patch short mean3/relative variance3/effective count/transport tag，输入必须为实际A1，不共享raw moments。前31成功输入running mean，32后沿用现有variance-guided权重与0.91/0.995/0.25常数不调参；计数与有效A1更新对应，不虚构真实transport cohorts。重置由配置/transport tag/合法性/原post状态决定；raw失败保原A2与post moments，abort不提交，observer不写；seed只初始化已有A0/A2，首次成功post从真实A1建立独立统计。A0/previous continuation数学和GPU numeric ABI不变。
+
+候选 Cost Card（已撤回）：ADD world内32K bytes（K8192=262144B，K32768=1MiB），每有效post sequential读写32B加3channel原短moments数学；无新binding/dispatch/像素history/submit。0%有效只检查，50/100%有效付0.5K/K记录；world clear/retirement预算自动计入且新布局不可与旧workset复用。source temporal公式仍Reference，A2统计域分离为Local修复，不称Unity原样移植。
+
+
+A2候选实测否决：虽A1→A2滞后下降，运动终点对停128提交的差P50/P95从2.46%/6.23%恶化到3.22%/10.50%，单跳亦恶化，故撤回该32K allocation/生产改动，不用它掩盖源头。原candidate输出保`.local/validation/scgi-convergence-post-fixed`。原共享moments暂保，真正反馈问题继续定位。
+
+R11第三轮已证实**合并残留错误**：query hit 的instance ordinal写入bounce request.source，随后representative validator按物理槽读，原场景ordinal0..7对应physical1..8；数值证据为512提交175个rank1的real全0，每帧淘汰再生。修复在既有receiver publication内增加4N精确reverse目录（header.word3为字偏移，不占semantic identity）；estimator现有binding8从raw lineage转同immutable snapshot，identity_for取record lineage，bounce.source用reverse slot，完整producer→consumer同时切换，无额外binding/buffer/截断；ADD4N字节和一次顺序CPU目录写入，仅scene publication变化时更新，不上传112N空记录。普通Raster request仍物理槽，query内部仍compact，不改全局GpuScene编号。
+
+
+R11搜索预拒绝候选未采用：cell AABB球/receiver-plane完整保守资格虽通过边界/large/tilted/thin独立数值，但跨run探索总GPU pass时间无可确认收益，生产撤回；不引入运行时选择分支。保持完整27cell资格并如实付ADD，未来优化须同输入paired测量。最终结果与未达标范围只见执行§17。

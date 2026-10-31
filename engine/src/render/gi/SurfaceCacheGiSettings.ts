@@ -182,7 +182,7 @@ export function surfaceCacheGiFilter(
   return {
     frame,
     geometryEpoch,
-    filterEpoch: 3,
+    filterEpoch: 4,
     spatial: settings.spatial,
     post: settings.post,
     spatialRadius: 2,

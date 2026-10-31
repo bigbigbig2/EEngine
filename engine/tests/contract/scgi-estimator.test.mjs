@@ -90,6 +90,7 @@ test("estimator abort retires safely; submitted failure quarantines rather than 
   const input = {
     scene: {
       profile: { deviceEpoch: 1 },
+      receiverSnapshot: { buffer },
       sourceInstances: {
         assertCurrent() {},
         sourceSnapshot: buffer,
