@@ -3,6 +3,7 @@ import { imageWorkerAssets } from "../OEngine/tools/image-worker-assets-plugin.m
 import { imageKernelsPlugin } from "./shared/image-kernels-plugin";
 import { helloImageAssetsPlugin } from "./shared/hello-image-assets-plugin";
 import { livingRoomAssets } from "./modules/xegtao-living-room/assets-plugin";
+import { cornellAssets } from "./modules/scgi-cornell-box/assets-plugin";
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,7 +36,7 @@ function collectExamplePages(directory: string): Record<string, string> {
 export default defineConfig({
   root: examplesRoot,
   worker: { format: "es", plugins: () => [imageWorkerAssets()] },
-  plugins: [imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), dungeonLocalModel(examplesRoot)],
+  plugins: [imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), cornellAssets(examplesRoot), bistroLocalModel(examplesRoot), dungeonLocalModel(examplesRoot)],
   server: {
     port: 5173,
     headers: {
