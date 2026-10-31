@@ -39,7 +39,10 @@ export async function runTextureRendererGpuOracle() {
     const worker = createDefaultWebCookWorker({
       maxCanonicalInputBytes: 128 * 1024 * 1024,
       maxDecodedProductBytes: 256 * 1024 * 1024,
-      createWorker: (url) => new Worker(new URL(url.href.replace(/\.ts$/, ".js")), { type: "module" }),
+      createWorker: () => new Worker(
+        new URL("../../.test-dist/assets/web-cook/WebCookWorkerEntrypoint.js", import.meta.url),
+        { type: "module" },
+      ),
     });
     asset = load_gltf(`${location.origin}${url}`, {
       worker,

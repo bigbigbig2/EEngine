@@ -22,7 +22,7 @@ export default defineConfig({
     fs: {
       allow: [
         examplesRoot,
-        resolve(examplesRoot, "../EEngine"),
+        resolve(examplesRoot, "../engine"),
         // Dev-only ?cooked=/@fs/<local cook>/ comparison artifacts.
         resolve(examplesRoot, "../.local/extreme-web-asset")
       ]

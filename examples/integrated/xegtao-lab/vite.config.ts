@@ -19,7 +19,7 @@ export default defineConfig({
       "Cross-Origin-Embedder-Policy": "require-corp"
     },
     fs: {
-      allow: [examplesRoot, resolve(examplesRoot, "../EEngine")]
+      allow: [examplesRoot, resolve(examplesRoot, "../engine")]
     }
   },
   build: {

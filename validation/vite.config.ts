@@ -168,7 +168,7 @@ export default defineConfig({
       "Cross-Origin-Opener-Policy": "same-origin",
       "Cross-Origin-Embedder-Policy": "require-corp"
     },
-    fs: { allow: [root, resolve(root, "../EEngine"), resolve(root, "../examples")] }
+    fs: { allow: [root, resolve(root, "../engine"), resolve(root, "../examples")] }
   },
   build: {
     target: "es2022",

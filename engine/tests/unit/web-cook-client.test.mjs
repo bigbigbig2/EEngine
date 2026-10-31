@@ -89,8 +89,8 @@ test("Web Cook Worker factory sends an explicit real-module bootstrap", () => {
     maxVerticesPerProduct: 524288,
     maxDomainsPerProduct: 64,
     catalogPriorityWindowMs: 10000,
-    createWorker: (url) => {
-      assert.match(url.href, /WebCookWorkerEntrypoint\.ts$/u);
+    createWorker: (...args) => {
+      assert.deepEqual(args, [], "custom factories own their Worker entrypoint");
       return worker;
     },
   });

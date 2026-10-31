@@ -16,7 +16,8 @@ export interface WebCookWorkerFactoryOptions {
   readonly maxDomainsPerProduct?: number;
   /** Maximum wait for main-thread catalog priorities before the Worker cooks its first cut. */
   readonly catalogPriorityWindowMs?: number;
-  readonly createWorker?: (url: URL) => WebCookWorkerPort;
+  /** A custom factory owns its Worker entrypoint URL. */
+  readonly createWorker?: () => WebCookWorkerPort;
   /** Number of Dedicated Workers used by portable-pool. Defaults to one. */
   readonly maxWorkers?: number;
 }
@@ -31,7 +32,8 @@ export interface DefaultWebCookWorkerFactoryOptions {
   readonly maxDomainsPerProduct?: number;
   /** Maximum wait for main-thread catalog priorities before the Worker cooks its first cut. */
   readonly catalogPriorityWindowMs?: number;
-  readonly createWorker?: (url: URL) => WebCookWorkerPort;
+  /** A custom factory owns its Worker entrypoint URL. */
+  readonly createWorker?: () => WebCookWorkerPort;
   /**
    * `isolated-pthreads` selects the pthread cooker when the document is
    * cross-origin isolated; otherwise the portable-single artifact is used.
@@ -147,7 +149,7 @@ export function createWebCookWorker(options: WebCookWorkerFactoryOptions): WebCo
     throw new RangeError("Web Cook Worker WASM budgets must be positive safe integers");
   }
   const worker = options.createWorker
-    ? options.createWorker(new URL("./WebCookWorkerEntrypoint.ts", import.meta.url))
+    ? options.createWorker()
     : new Worker(new URL("./WebCookWorkerEntrypoint.ts", import.meta.url), { type: "module" });
   worker.postMessage(
     {

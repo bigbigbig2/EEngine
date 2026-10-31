@@ -22,7 +22,7 @@ export default defineConfig({
       "Cross-Origin-Opener-Policy": "same-origin",
       "Cross-Origin-Embedder-Policy": "require-corp"
     },
-    fs: { allow: [examplesRoot, resolve(examplesRoot, "../EEngine")] }
+    fs: { allow: [examplesRoot, resolve(examplesRoot, "../engine")] }
   },
   build: {
     sourcemap: true,
