@@ -1,7 +1,7 @@
 import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
 import { ImageTextureSource } from "../../.test-dist/assets/ImageTextureSource.js";
 import { ImageTextureTranscoder, imageGpuFormat } from "../../.test-dist/gpu/ImageTextureTranscoder.js";
-import { imageTextureHash } from "../../.test-dist/assets/ImageTextureProduct.js";
+import { imagePlaneConstant, imageTextureHash } from "../../.test-dist/assets/ImageTextureProduct.js";
 import { LIGHTING_BRDF_TYPES_WGSL, LIGHTING_BRDF_MATH_WGSL } from "../../.test-dist/shaders/lighting_brdf.js";
 import { APPEARANCE_NORMAL_FILTER_WGSL } from "../../.test-dist/shaders/appearance_normal_filter.js";
 import { encodeMetricValues, MetricStripeEmitter } from "./metric-transport.mjs";
@@ -61,8 +61,19 @@ export async function createGpuImageEvaluator(device, identity) {
   device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
   const pipelines = new Map();
 
-  async function sample(texture, width, height, semantic, mip, originY, rows) {
-    let pipeline = pipelines.get(semantic);
+  async function sample(
+    texture,
+    width,
+    height,
+    semantic,
+    mip,
+    originY,
+    rows,
+    channelMap = null,
+    channelMask = 15
+  ) {
+    const pipelineKey = JSON.stringify([semantic, channelMap, channelMask]);
+    let pipeline = pipelines.get(pipelineKey);
     if (!pipeline) {
       const module = device.createShaderModule({
         code: `
@@ -80,7 +91,8 @@ ${APPEARANCE_NORMAL_FILTER_WGSL}
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   if id.x >= size.x || id.y >= size.y { return; }
-  let value = textureLoad(image, vec2i(id.xy + vec2u(0u, size.w)), 0, i32(size.z));
+  let physical = textureLoad(image, vec2i(id.xy + vec2u(0u, size.w)), 0, i32(size.z));
+  let value = ${channelMap ? `vec4f(${channelMap.map((channel, logical) => (channelMask & (1 << logical) ? `physical.${"rgba"[channel]}` : logical === 3 ? "1.0" : "0.0")).join(", ")})` : "physical"};
   let at = (id.y * size.x + id.x) * 7u;
   output[at] = value;
   var normal = vec3f(0.0, 0.0, 1.0);
@@ -120,7 +132,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         layout: "auto",
         compute: { module, entryPoint: "main" }
       });
-      pipelines.set(semantic, pipeline);
+      pipelines.set(pipelineKey, pipeline);
     }
     const bytes = width * rows * 7 * 16;
     if (bytes > device.limits.maxStorageBufferBindingSize || bytes > device.limits.maxBufferSize) {
@@ -176,10 +188,67 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   return {
     async evaluate(url, hash, length, emit, canonical = false) {
       const source = await ImageTextureSource.open(url, hash, length, undefined, preparation);
+      await transcoder.prepare(source.directory.planes);
       device.pushErrorScope("validation");
       let chunks = 0;
       const transport = new MetricStripeEmitter(emit);
       try {
+        // Constant planes bypass encoding/residency in production. Their exact
+        // analytic value is still evaluated by the same GPU material probes.
+        for (let planeIndex = 0; planeIndex < source.directory.planes.length; planeIndex++) {
+          const plane = source.directory.planes[planeIndex];
+          if (!imagePlaneConstant(plane)) continue;
+          for (let mip = 0; mip < source.directory.mipCount; mip++) {
+            const w = Math.max(1, Math.floor(source.directory.width / 2 ** mip)),
+              h = Math.max(1, Math.floor(source.directory.height / 2 ** mip));
+            for (let y = 0; y < h; y += 32)
+              for (let x = 0; x < w; x += 128) {
+                const width = Math.min(128, w - x),
+                  height = Math.min(32, h - y);
+                const texture = device.createTexture({
+                  size: [width, height],
+                  format: "rgba8unorm",
+                  usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
+                  viewFormats: plane.semantic.startsWith("color-") ? ["rgba8unorm-srgb"] : []
+                });
+                try {
+                  const rgba = new Uint8Array(width * height * 4);
+                  for (let at = 0; at < rgba.length; at += 4)
+                    rgba.set(
+                      plane.constants.map((value, channel) => value ?? (channel === 3 ? 255 : 0)),
+                      at
+                    );
+                  device.queue.writeTexture({ texture }, rgba, { bytesPerRow: width * 4 }, [width, height]);
+                  const semantic =
+                    planeIndex === 0 ? (source.directory.logicalSemantic ?? plane.semantic) : plane.semantic;
+                  const values = await sample(
+                    texture,
+                    width,
+                    height,
+                    semantic,
+                    0,
+                    0,
+                    height,
+                    planeIndex === 0 ? source.directory.channelMap : null,
+                    planeIndex === 0 ? source.directory.channelMask : 15
+                  );
+                  await transport.add({
+                    plane: planeIndex,
+                    mip,
+                    x,
+                    y,
+                    width,
+                    height,
+                    semantic,
+                    valuesBase64: encodeMetricValues(values)
+                  });
+                  chunks++;
+                } finally {
+                  texture.destroy();
+                }
+              }
+          }
+        }
         for (const item of source.directory.items) {
           const plane = source.directory.planes[item.plane];
           const plan =
@@ -234,14 +303,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                 const texture = textures[mip];
                 for (let row = 0; row < texture.height; row += 32) {
                   const rows = Math.min(32, texture.height - row);
+                  const logicalSemantic =
+                    item.plane === 0 ? (source.directory.logicalSemantic ?? plane.semantic) : plane.semantic;
                   const values = await sample(
                     canonical && logical ? logical[mip] : texture.texture,
                     texture.width,
                     texture.height,
-                    plane.semantic,
+                    logicalSemantic,
                     0,
                     row,
-                    rows
+                    rows,
+                    item.plane === 0 ? source.directory.channelMap : null,
+                    item.plane === 0 ? source.directory.channelMask : 15
                   );
                   if (!values.every(Number.isFinite)) throw new Error("Nonfinite final GPU material output");
                   await transport.add({
@@ -251,7 +324,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                     y: (page ? page.y * 128 - 8 : item.y) + row,
                     width: texture.width,
                     height: rows,
-                    semantic: plane.semantic,
+                    semantic: logicalSemantic,
                     valuesBase64: encodeMetricValues(values)
                   });
                   chunks++;

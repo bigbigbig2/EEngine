@@ -3,6 +3,7 @@ import { writeAssetSizeReport } from "./asset-size-accounting.mjs";
 import { readOfflineCatalog } from "./offline-asset-catalog.mjs";
 import { compileOfflineGeometry } from "./compile-offline-geometry.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
+import { compileAssetRelease } from "./compile-asset-release.mjs";
 import { createReadStream } from "node:fs";
 import { open, readFile, writeFile, mkdir, rename, unlink } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -75,10 +76,11 @@ async function textureTask(taskPath) {
     mode: task.virtual ? "virtual" : "resident",
     mips: provided ? "provided" : "runtime",
     inputs,
-    addressU: task.options.addressU,
-    addressV: task.options.addressV,
+    addressU: "clamp-to-edge",
+    addressV: "clamp-to-edge",
     canonicalToolHash,
     ...(task.options.exactAlpha ? { exactCoverage: inputs } : {}),
+    channelMask: task.options.channelMask,
     cellSize: 512
   };
   const fixed = task.cookMode === "fixed";
@@ -173,7 +175,7 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   // bit alone does not mean the material needs exact coverage. Only masked
   // coverage consumes it; opaque/transparent materials would otherwise ship a
   // constant opaque R8 plane and full provided color mips.
-  const textureIndices = new Map(textures.map((texture, index) => [texture, index]));
+  const textureIndices = materialInputs.textureIndices;
   const tasks = new Map();
   const demandTraces = process.env.EENGINE_IMAGE_DEMAND_TRACES
     ? await json(resolve(process.env.EENGINE_IMAGE_DEMAND_TRACES))
@@ -200,11 +202,19 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
 
       const options = {
         semantic,
+        channelMask: materialInputs.usages[index].textures
+          .filter((usage) => usage.texture === textureIndex)
+          .reduce((mask, usage) => mask | usage.channelMask, 0),
         exactAlpha: exact.has(texture),
         addressU: ["clamp-to-edge", "repeat", "mirror-repeat"][texture.wrapS],
         addressV: ["clamp-to-edge", "repeat", "mirror-repeat"][texture.wrapT]
       };
-      const key = hash(JSON.stringify([imageIndex, options]));
+      const key = hash(
+        JSON.stringify([
+          imageIndex,
+          { semantic: options.semantic, exactAlpha: options.exactAlpha, channelMask: options.channelMask }
+        ])
+      );
       const uri = `textures/${key}/directory.json`;
       if (!tasks.has(key)) {
         tasks.set(key, {
@@ -405,8 +415,56 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   await catalog.assertPlacements();
   await writeJson(pendingManifest, result);
   await rename(pendingManifest, join(output, "scene.materials.json"));
+  const textureProducts = new Map();
+  for (let materialIndex = 0; materialIndex < bindings.length; materialIndex++) {
+    for (const [property, binding] of Object.entries(bindings[materialIndex])) {
+      const index = list.findIndex(
+        ([, task]) => relative(output, task.output).replaceAll("\\", "/") === binding.uri
+      );
+      const texture = materials[materialIndex][property];
+      let images = textureProducts.get(texture);
+      if (!images) textureProducts.set(texture, (images = new Map()));
+      const decode =
+        property === "texture_albedo" ||
+        property === "texture_specular_color" ||
+        property === "texture_emissive"
+          ? "srgb-rgb"
+          : property === "texture_specular"
+            ? "linear-alpha"
+            : "linear-rgb";
+      const existing = images.get(decode);
+      if (existing && existing !== receipts[index].identity)
+        throw new Error("Same source/decode requires an explicit union image profile");
+      images.set(decode, receipts[index].identity);
+    }
+  }
+  const release = await compileAssetRelease({
+    output,
+    compiled: geometryReceipt,
+    catalog,
+    materials,
+    textureProducts,
+    imageProducts: receipts.map((receipt, index) => ({
+      identity: receipt.identity,
+      path: join(output, productUris[index]),
+      directory: dirname(list[index][1].output)
+    })),
+    qualityEvaluated: cookMode === "search"
+  });
+  log({
+    phase: "release",
+    releaseId: release.root.releaseId,
+    blobs: release.rows.length,
+    shards: release.shards.length
+  });
   const size = await writeAssetSizeReport(output, { producerEvidence: geometryReceipt });
-  log({ phase: "complete", output, ...result.evidence, sizeAccounting: size.TOTAL });
+  log({
+    phase: "complete",
+    output,
+    ...result.evidence,
+    wallMs: performance.now() - started,
+    sizeAccounting: size.TOTAL
+  });
 }
 
 try {

@@ -44,7 +44,7 @@ verifies:
 
 # EEngine Offline Asset Compiler：执行计划与研究记录
 
-配套唯一[设计](../design/eengine-offline-asset-compiler-2026-11.md)。研究源码基线`bc50a6398d1328c959c13d8373aa3defaf910293`，2026-11-01；P0-1/2已完成并提交为`d2d71600`，结果分别见§15、§16。用户随后授权连续实现P1-1、P1-2、P1-3；三单元已完成必要接线与集中检查，结果见[§17](#p1-results)，当前停在P1-4边界。稳定生产合同为OEGPACK5 / Geometry Product schema4 / Query4 / WebCook ABI8 / Image schema4；旧产物要求重新Cook，不提供永久兼容桥。未授权部署或全场recook。
+配套唯一[设计](../design/eengine-offline-asset-compiler-2026-11.md)。研究源码基线`bc50a6398d1328c959c13d8373aa3defaf910293`，2026-11-01；P0-1/2已完成并提交为`d2d71600`，结果分别见§15、§16。用户随后授权连续实现P1-1、P1-2、P1-3；三单元已完成必要接线与集中检查，结果见[§17](#p1-results)，本次连续授权的P1-4～P1-7结果见[§18](#p1-release-results)，停止边界为P2。稳定生产合同为OEGPACK5 / Geometry Product schema4 / Query4 / WebCook ABI8 / Image schema5 / Asset Release V1；旧产物要求重新Cook，不提供永久兼容桥。未授权部署或全场recook。
 
 原局部Cook设计与C1–C4计划由本对文档吸收并删除；来源合并到[同一账本](../porting/renderer.md#offline-asset-compiler-research-2026-11-01)，不保留旧文件redirect或另一份progress。已有图片传输Runtime的实施结果/失败继续属于[原执行记录](eengine-extreme-web-asset-compression-execution-2026-10.md)，未来Compiler目标和P0–P3由此处维护，不能恢复旧BC产品或把AVIF永久锁成唯一Offline候选。
 
@@ -411,4 +411,82 @@ P1-3 一次性切换 Geometry/Product/Query/transport：OEGPACK5、Geometry Prod
 
 Producer→Catalog/Canonical→Action/CAS→OEGPACK5/Query4→Provider/Worker→Resident/QueryDirectory→ScenePublication/SCGI 的直接闭包已接通。没有增加 OfflineWorld、AssetRuntimeManager、第二 Renderer、旧 ABI adapter、每帧解压、私有 submit 或 GPU→CPU→GPU work control。Runtime Product owner 仍是 ModelAsset/ModelInstance/InstanceSet/RenderSource/ScenePublication/GpuModelResidency/VirtualGeometry；Offline 只生成这些 owner 可消费的产品。
 
-P1-4 Image/Material Product 尚未开始；P1-5 Model/Scene columnar instance Product、P1-6 Global Package Planner、P1-7 完整 Exact 集成和所有 P2 codec 也未开始。按用户授权停在 P1-4 之前，下一单元须依据新的源码状态重新做 producer/consumer closure 与 Cost Card。
+以上为提交`891fb4c0`时的停止边界。用户随后授权连续完成P1-4～P1-7，禁止直接用Zorah构建，验证优先小型独立输入，必要时使用仓库其他完整模型；后续结果独立记录在§18。P2 codec仍未授权实施。
+
+<a id="p1-release-results"></a>
+## 18. P1-4～P1-7：统一产品与发布闭合（2026-11-02）
+
+### 18.1 已启动范围、合同与成本预算
+
+**状态：实现与集中验证已完成；本次停止在P2之前。正式画质/稳态性能资格仍单列，不由本段授予。** 基线`891fb4c0`。只使用仓库`.agents/skills/eengine-code-style`、`webgpu`，不使用子agent。完整Zorah构建目标在本次授权中替换为独立组合输入及仓库非Zorah完整模型；不得将未构建Zorah记作失败或伪造全场规模通过。
+
+| 单元 | 当前实现owner与合同 | Disk / Network | CPU / RAM | GPU / 稳定帧 / Quality | I / E / W与风险 |
+| --- | --- | --- | --- | --- | --- |
+| P1-4 Image5 | `ImageTextureProduct/Cook/Payload/Source`；item只含BlobID/codec/域，传输位置在source绑定；constant/raw/Zstd exact，R→BC4、RG→BC5，逻辑通道在材质编译时映射 | 常量无payload；独立帧压缩不盈利选raw；Image目录8MiB/65536 items有界；活跃目录/索引/locator引用按12×encoded、合计64MiB在读前准入，末引用退休；不能称全目录零成本 | 复用现有4MiB Zstd WASM，exact单owner≤512²B；原bitmap/credit/High闭包保留 | 无新每帧解码/submit；常量和remap在native graph编译，原normalXY/moment、mip、VT规则保留 | 全常量删除/普通有界节省/高熵raw；High必须实际评价，fixed保持false |
+| P1-4 Material | `MaterialProduct`：Definition、F32 bit参数、texture/sampler/transform intern及独立实例；沿用Appearance IR | 重复结构/参数/绑定共享，JSON索引自身有ADD；小输入可能比原glTF JSON更大 | 冷解析与既有native编译；Standard可变数值保持Standard owner，custom保留原图 | 0新shader VM、frame dispatch；同一参数与Application identity不合并 | 高结构复用/普通/全异质；参数和源采样语义遗漏会导致错误，独立图数值验证 |
+| P1-5 Scene/Instance | `InstanceProduct` default/constant/dense SoA、完整矩阵exceptions、稳定source ID；`loadAssetRelease` cell→既有ModelAsset/InstanceSet | identity/default约128+4N；普通TRS约40N+ID/flags；例外68N+headers，最差可能比64B矩阵大 | block≤4096行/512KiB；cell按需、Model字典先完整；Geometry metadata合计64MiB预准入，原型随末lease退休 | GPU矩阵stride不改；N×P publication不声称消失；主/VSM/query仍同owner | 多default/普通/全shear；F32逐位不等即exception，不用epsilon |
+| P1-6 Planner | `asset-package-planner`统一immutable blobs→稳定affinity桶/有界shards→SHA locator pages→root | 全局同blob只存一次；G/Q及RGB/exact邻近；无padding；增加locator/小shard税 | 流式copy/hash，local发布/GC互斥；Runtime≤4并发/合计64MiB encoded在途，locator按4×encoded收费合计8MiB，root≤128KiB | 既有Worker/credit/Range与residency，0新稳定帧工作 | 高重复/普通/无重复；bootstrap/stream×16个affinity桶内插入可能重写本桶shard，不宣称严格O(1)更新 |
+
+采用的压缩算法仍是既有完整Zstd1.5.7，未增加P2 codec。Native exact encoder直接使用Node24.1.0内置Zstd1.5.7；固定level9/windowLog19/checksum，candidate bytes小于raw才采用。Runtime复用`GeometryZstdDecoder.c`的完整上游frame parser/DCtx/熵/LZ/checksum与固定4MiB WASM，保留单frame/no-dictionary/known-size/window/checksum和trailing拒绝。此为已用依赖的消费者扩展，不声称自写Zstd或GPU解压。
+
+复核固定外部源码：Zstd `f8745da6ff1ad1e7bab384bd1f9d742439278e99`、BSD-3-Clause、`lib/decompress/zstd_decompress.c::ZSTD_getFrameHeader/ZSTD_findFrameCompressedSize/ZSTD_decompressDCtx`；glTF-Transform `8e2a94a2616d293c4b503d0fb6a4b42e6ec7c62f`、MIT、`list-texture-channels.ts`只作通道语义Reference，没有搬入其框架或默认量化。Bazel/O3DE/Cesium继续只借身份/阶段/空间目录思想；native graph/typed产品、F32 exception、locator/发布glue为Local。来源采用边界仍维护同一`docs/porting/renderer.md`账本。
+
+### 18.2 验证中的原失败与修复
+
+- 第一轮真实Release GPU暴露logical/data-rgba与physical/scalar-r混用，已修正为逻辑semantic与channelMap；随后的receipt错位来自把release locator整对象spread进Image item，locator的BlobID覆盖item ordinal。`bindImagePayloads`现在只快照uri/offset/objectBytes；保留完整receipt身份比较，并让失败批次传播原decoder/range原因，不被兄弟AbortError覆盖。
+- GPU第六轮小输入通过，日志`.codex-temp/p147-release-gpu-sixth.json`：6 placements、2cells、2models，main/VSM各6work、exact5461B逐字节相等、query lease在卸载后有效、迟到activation拒绝、重载成功。该结果不直接当最终源码证明；随后owner/Standard及预算收尾由最终新鲜build的GPU结果复核。
+- 既有常量纹理测试假定必分配、旧schema4内联位置、mock Worker version4均已迁移。页面/驻留测试改成实际非constant输入来保留IO/生命周期语义；常量删除另有独立零payload检查，未放宽原必要断言。当时owner集中46/46通过，图像批次31/32时最后失败为test pack重复同hash导致无意义间隙，已按Blob唯一写入迁移；最终88项联合批次已覆盖并通过。
+- High搜索第一次被历史GPU锁阻塞：2026-10-21记录PID45264不存在，原owner目录移入ignored`.codex-temp/offline-gpu-lock-retired-20261102`保留，未抢占活跃任务。后续第一次实际评价发现host未调用transcoder.prepare，已补齐真实owner准备；另一次被stale build合法拒绝。最终High只在新鲜build上串行重跑，不追认这些初始失败。
+
+
+### 18.3 最终集中验证与必要语义
+
+- 新鲜`build:test`以当前完整src生成，未在High评价/Worker读取期间重建。产品与图像28项、Model/共享owner/Query预算46项、严格Release Range独立检查通过；最终联合批次与生产构建结果见本节末。所有失败原日志保留于ignored`.codex-temp/p147-*`，不是待修复实现被改写成通过。
+- 旧`geometry-product-admission`14项初次全部阻断于schema3/padded页flags；原失败与超时保留。fixture迁到独立Query4 triangle、有效176B页、完整queryBytes与真实decoded page SHA，未改生产validator或放宽断言。原activation/rollback/cancel/recovery/跨device预算语义14/14通过。
+- `asset-release-sharing`真实GPU：2个concrete-material Model、6个placement共享**1次**Geometry Product admission；source稳定ID为0..5。独立CPU补首provider退出后仍为sibling保留Range source、各reader fence、metadata冲突拒绝与device teardown。
+- `asset-release` fixed与完整High搜索的发布结果分别经真实HTTP Range→原Worker→Material/Image5→Renderer。High保留每个resident图像20候选，3个typed Image Product完成整套搜索，最终root `qualityEvaluated=true`；main/VSM各6work，exact5461B逐字节相同，query lease卸载后有效、迟到activation拒绝、重载成功。High实际运行记录`p147-high-search-third.log`与`p147-high-release-gpu.json`；该资格只适用于这份小型完整源/profile，不外推Dungeon。
+- `asset-release-vt-scgi`完整256²组合源：3个typed图像、6 placements、2cells，main/VSM各6work，exact87381B逐字节相同，VT有实际resident tail/page，SCGI持有原生产query truth（queryBytes558892/1 arena），卸载/query lease/迟到/reload通过。原第一次等待首帧窗口不足，日志`p147-vt-scgi-first.json`保留；改为45秒有界冷准备deadline，未缩场或关闭SCGI，`p147-vt-scgi-second.json`通过。VT allocated约210.31MB、resident51840B；这是现有format banks/tail预算，不能把小纹理的运输节省称为相同比例VRAM节省。
+- 完整Dungeon：源7,990,584B、文件SHA `cac0fc8c16d107e7ac4e69efde89c2cb6ef4bc66c34456a4dd0923218e5aafb1`，798 meshes/primitives/placements、72137源tri、25图像全部Cook。初次全量图像编码后，最新产品通过`--publish-only --fixed --vt`复用receipt重新组装；source.sha256已修正为全源文件hash，Catalog metadata hash不再冒充源文件hash。
+- Dungeon全部798 Geometry Product、1611页由固定WASM解压、ResidentAttributes与Query validation验证；72137 source leaf primitive双射、798 stable placement全覆盖。真实GPU `asset-release-dungeon`完整加载798 Model/placement、25材质，4帧主/VSM/VT接线并卸载通过，cold约14911ms；这是该次本机loopback观察，不是同条件P50/P95或所有高分辨率mip都已驻留。加载时Release metadata读取3476次/4,029,662B，另有Worker G/Q与Image请求；**不能把它当全链总HTTP流量**。Geometry metadata收费7,228,416B，locator收费6,853,712B。VT allocated58,917,348B、resident601,344B，image scratch165120B；未测driver RSS/真实VRAM峰值。
+- `verify-offline-scene`验证完整新Release（含每个Native G/Q块、Source leaf、所有cell与exact decoded长度）；publisher只复制认证shard/locator/root。真实两个相同来源Release离线composition保留12个唯一placement、共享1个Geometry Product，4个独立材质实例，发布后再验证通过；复用同一Planner，没有第二套Runtime或manifest桥。Dungeon playground composer、共享示例loader、Cornell发布验证与Image5诊断消费者随新合同迁移。
+
+### 18.4 最终物理计量与当前代价
+
+Dungeon最终ReleaseID `02cc7fcc7eeeb0e02f307aeb87c8215822b02711ce210844a1e676d4efcd7e1f`。共5942个唯一Blob、32个shard、256个locator与root，共289个发布对象；source/encoder候选/QA/native pack不计发布体积。
+
+| 互斥分类 | 实测bytes |
+| --- | ---: |
+| Geometry（page+hierarchy） | 2,604,930 |
+| Query（唯一graph+payload） | 445,447 |
+| Image（encoded+directory） | 7,536,840 |
+| Material | 34,208 |
+| Instance | 157,696 |
+| Metadata（locator/model/cell/Native目录等） | 2,922,510 |
+| Packaging（Native prefix内header/alignment） | 286,768 |
+| **TOTAL** | **13,988,399** |
+
+这是7.99MB源经完整LOD/Query/Texture运行产品后的13.99MB发布闭包，**没有证明比源文件更小，也没有与同条件旧发布闭包比较出整体压缩倍率**。初次510 shard调整为稳定16桶后32 shard，最终locator JSON、每primitive Native prefix和多Model仍有明显税；P2需要独立比较二进制目录、metadata聚合、请求合并与codec，不将其隐藏为payload。
+
+嵌套逻辑计数：leaf72137tri/3,317,792B decoded payload，parent52680tri/2,384,032B；leaf POSITION1,754,280B、NORMAL584760B、UV0584760B，TANGENT/UV1/COLOR为0。Query按每Product引用汇总decoded1,386,768B/encoded680265B，其中leaf primitive map288536B、leaf vertex map584744B，parent map物理列0；这些逻辑引用计数与互斥TOTAL允许不同，不能再次加总。25材质只需2个Definition、25参数块、24 binding表、1 sampler、1 transform。CAS logical12,821,624B，物理唯一Blob12,228,852B，实际去重592772B；仍不等于构建CAS全盘占用。Optimization Remarks共1621条，包含真实属性保留/DCE、通道目标/常量、Query与发布原因。
+
+### 18.5 Clean cut与后续停止边界
+
+稳定合同详见[Asset Release V1](../specs/offline-asset-release-v1.md)。普通发布只支持Release root；`scene.oescene/scene.materials.json`是compiler中间结果，低级几何检查仍可读取，但旧内联Image位置与发布reader删除。Image5/Material/Scene/Instance/Release重Cook即可，不保永久schema adapter。原GPU矩阵、VG/VT/SCGI/native shading算法及Spark许可边界不变。
+
+当前列式Instance从exact world matrix选择TRS，没有新增独立carrier/custom列；custom无consumer仍拒绝。没有外存LOD或无上限巨型primitive承诺，没有remote CAS服务/全局CAS自动GC，没有GPU每帧解压、direct BC/XUASTC/XUBC7生产codec或Compact量化。小输入/完整Dungeon与原始Zorah论文体量不混同。本轮未运行Zorah、未部署、未运行最终正式画质/同条件稳态性能矩阵，接下来是P2评测选择，未经继续授权不实施。
+
+
+收口补充：静态asset插件统一枚举认证Release并显式输出release.json；Bistro dev route允许.oepack，Dungeon真实源路径统一为`examples/assets/three/rendering-lab/dungeon_warkarma.glb`。Playground从完整Dungeon Release与44个新增placement的本地产物组成同一新Release；未向外部部署。此前静态build遗漏旧枚举consumer和缺源路径的失败保留。最后的Image合计64MiB读前预准入与末引用清账不新增GPU工作；source.close共享同一完成promise，退休错误保留到显式close，不能后台吞掉。默认CAS路径按工具位置固定仓库根，避免从examples目录启动时意外分裂成第二个cache；显式cas路径仍受支持。
+
+
+### 18.6 最终收口检查
+
+最终引擎source test-build SHA `4dd58a62db743f601b0e9386e709b7006f858fabd588b27da99c84aca92781c8`，输出SHA `e952666ef9ed7559747dff416bfedd688f3686a726206ac0b9fcc22a7f983a02`。108项直接相关引擎检查集中通过（`p147-tests-closed.log`）；覆盖所有新产品/Range/计量、Image/VT、Material Usage、source canonical/CAS、Native Catalog与Range、Model共享/替换/取消/失败fence/设备退休。8项示例检查通过。`engine build:test`、生产`engine build`、Dungeon类型检查/静态build、Bistro/Cornell/room相关类型检查、全部修改MJS语法、文档直接链接/源码引用和`git diff --check`通过；保留Vite既有Node WASM wrapper externalization与chunk size提示，不将其当GPU错误。
+
+额外源语义检查暴露并修复：RGB data的A曾可能先被常量255折叠，绕过错误产品拒绝。Image Cook默认RGB mask为7，显式live A要求RGBA；图编译在constant folding之前标记不可用逻辑通道，仅真正活跃的读取拒绝，dead读仍可DCE。新specular源/Standard图、KTX/Basis/WebP、普通/Range/Native场景/default binding语义检查全部通过；未降低质量容差。最后日志的Cook总wallMs也包含产品组装/校验/计量，避免只报Geometry/Image producer阶段耗时。
+
+最终扩展GPU组合源覆盖四种用途：color、normal XY、specular A→scalar/BC4、clearcoat R与roughness G→RG/BC5。第一版用metallic/roughness作为RG fixture时实际Usage保留RGB：可变occlusion strength使ORM.R仍是潜在consumer；原`p147-high-four-gpu.json`的缺少RG断言失败保留，未把R强行删除或放宽断言。改为真实共同读取R/G的clearcoat输入后，完整4×20 High候选通过（`p147-high-four-final.log`），实际新Loader/原Worker/Renderer的`p147-high-four-gpu-final.json`通过且qualityEvaluated=true；该输入新增coat只是扩大验证范围，不改变生产算法。随后完整256² VT四用途输入与主/VSM/SCGI、exact87381B、query lease、迟到activation、重载/close计量全部通过（`p147-vt-four-gpu-final.json`），保留fixed未评价标记。
+
+最终完整Dungeon GPU同一source build通过（`p147-dungeon-gpu-closed.json`），cold观察17620.5ms；与前次14911/13213ms的环境/并发状态不同，不据此比较优化收益。Image metadata收费1,939,284B；四用途小源为133680B，close后清零。Dungeon最终物理计量仍13,988,399B、1621条Remarks，Source leaf72137与全部1611页/798 placement校验不变。新生成的Release/shards/locators仅保留本地，已按既有资产策略加入ignore，不提交大型Cook产物；原始输入与旧成功资产快照未覆盖。
+
+以上关闭P1-4/P1-5/P1-6/P1-7，下一边界是P2。当前没有已知实现失败留给后续集成；正式全Renderer画质、同条件P50/P95、真实网络trace/driver峰值、Zorah与P2 codec/Compact均未执行，也不由本节冒称通过。

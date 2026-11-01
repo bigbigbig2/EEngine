@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { zstdCompressSync, constants as zlibConstants } from "node:zlib";
 import { deflateSync } from "node:zlib";
 import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook.js";
 import { validateImageAvif } from "../../.test-dist/assets/codec/ImageTextureAvif.js";
@@ -49,6 +50,16 @@ export async function nativeCook(
     { ...request, toolHash },
     {
       encodeConcurrency: concurrency,
+      async encodeExact(input) {
+        const bytes = zstdCompressSync(input, {
+          params: {
+            [zlibConstants.ZSTD_c_compressionLevel]: 9,
+            [zlibConstants.ZSTD_c_checksumFlag]: 1,
+            [zlibConstants.ZSTD_c_windowLog]: 19
+          }
+        });
+        return { codec: "zstd", bytes: new Uint8Array(bytes) };
+      },
       async encodeAvif(input, semantic, quality) {
         const key = hash(input.rgba);
         const action = await store.action(
@@ -120,7 +131,7 @@ export async function nativeCook(
         return bytes;
       },
       async put(identity, bytes, kind) {
-        const name = `${identity}.${kind === "image" ? "avif" : "bin"}`;
+        const name = `${identity}.blob`;
         let pending = payloadWrites.get(name);
         if (!pending) {
           pending = (async () => {

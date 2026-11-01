@@ -129,12 +129,12 @@ export async function optimizeImage(request, output, evaluator, { trace = null, 
   const chosen = join(root, report.selected.directory);
   const product = JSON.parse(await readFile(join(chosen, "directory.json"), "utf8"));
   for (const item of product.items) {
-    const bytes = await readFile(join(chosen, item.uri));
+    const bytes = await readFile(join(chosen, `${item.sha256}.blob`));
     if (bytes.length !== item.bytes || contentHash(bytes) !== item.sha256)
       throw new Error("Chosen payload changed before publication");
     const pending = join(root, `${item.sha256}-${randomUUID()}.tmp`);
     await writeFile(pending, bytes, { flag: "wx" });
-    await rename(pending, join(root, item.uri));
+    await rename(pending, join(root, `${item.sha256}.blob`));
   }
   const summary = JSON.parse(
     JSON.stringify({

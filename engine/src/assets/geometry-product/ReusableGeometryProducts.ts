@@ -13,6 +13,7 @@ interface StoredRevision {
   readonly descriptor: GeometryProductDescriptorV1;
   readonly sceneAssetIndices?: readonly number[];
   readonly readyPages: Set<number>;
+  readonly source?: GeometryProductRevisionSourceV1;
   failure?: unknown;
 }
 
@@ -94,7 +95,7 @@ export class ReusableGeometryProducts {
               if (owner.#queuedReads >= 128) throw new RangeError("Model page read queue capacity exceeded");
               owner.#queuedReads++;
               try {
-                while (!stored.readyPages.has(pageId)) {
+                while (!stored.source && !stored.readyPages.has(pageId)) {
                   check(readSignal);
                   if (stored.failure) throw stored.failure;
                   if (owner.#done) throw owner.#failure ?? new Error("Geometry page was not materialized");
@@ -110,6 +111,21 @@ export class ReusableGeometryProducts {
               check(readSignal);
               owner.#activeReads++;
               try {
+                if (stored.source) {
+                  const page = await stored.source.readPage(pageId, readSignal);
+                  check(readSignal);
+                  if (
+                    page.pageId !== pageId ||
+                    page.revision !== stored.descriptor.revision ||
+                    !sameBytes(page.productId, stored.descriptor.productId) ||
+                    !sameBytes(
+                      page.decodedHash128,
+                      decodeGeometryProductPageRecordV1(stored.descriptor, pageId).decodedHash128
+                    )
+                  )
+                    throw new Error("Range replay page identity mismatch");
+                  return page;
+                }
                 const artifact = await owner.store.read({
                   productId: stored.descriptor.productId,
                   revision: stored.descriptor.revision,
@@ -192,10 +208,12 @@ export class ReusableGeometryProducts {
           stored = {
             descriptor,
             readyPages: new Set(),
+            ...(source.replayable ? { source } : {}),
             sceneAssetIndices: source.sceneAssetIndices && Object.freeze([...source.sceneAssetIndices])
           };
           this.#stored.push(stored);
           this.notify();
+          if (source.replayable) continue;
           const order = new Set<number>(descriptor.activationPageIds);
           for (let id = 0; id < count; id++) order.add(id);
           for (const pageId of order) {
@@ -221,7 +239,7 @@ export class ReusableGeometryProducts {
           if (stored) stored.failure = error;
           throw error;
         } finally {
-          source.release();
+          if (!source.replayable || stored?.failure) source.release();
         }
       }
       await this.onSettled();
@@ -238,6 +256,7 @@ export class ReusableGeometryProducts {
 
   private cleanup(): void {
     if (this.#released && this.#done && this.#activeReads === 0) {
+      for (const stored of this.#stored) stored.source?.release();
       this.#stored.length = 0;
       // Store disposal errors remain observable through the explicit close promise.
       this.#disposal ??= this.ownsStore ? this.store.dispose() : Promise.resolve();

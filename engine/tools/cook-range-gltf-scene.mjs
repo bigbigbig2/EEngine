@@ -3,8 +3,9 @@ import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readOfflineCatalog } from "./offline-asset-catalog.mjs";
 import { compileOfflineGeometry } from "./compile-offline-geometry.mjs";
-import { contentHash, canonicalJson } from "./asset-compiler-store.mjs";
+import { contentHash, canonicalJson, hashFile } from "./asset-compiler-store.mjs";
 import { writeAssetSizeReport } from "./asset-size-accounting.mjs";
+import { compileAssetRelease } from "./compile-asset-release.mjs";
 
 const GiB = 1024 ** 3;
 async function atomicJson(path, value) {
@@ -39,7 +40,7 @@ export async function cookRangeScene(options) {
   const source = {
     path: input,
     bytes: catalog.sourceBytes,
-    sha256: catalog.metadataHash,
+    sha256: await hashFile(input, options.signal),
     scene: catalog.scene,
     triangles: compiled.sourceTriangles,
     meshes: new Set(tasks.map((task) => task.mesh)).size,
@@ -81,12 +82,14 @@ export async function cookRangeScene(options) {
     wallMs: performance.now() - started
   };
   await atomicJson(join(output, "source-map.json"), { fullScene, instances: compiled.sourceInstances });
-  await atomicJson(join(output, "cook-report.json"), report);
+  await compileAssetRelease({ output, compiled, catalog, cas: options.cas, signal: options.signal });
   await writeAssetSizeReport(output, {
     manifestName: rootName,
     signal: options.signal,
     producerEvidence: compiled
   });
+  report.wallMs = performance.now() - started;
+  await atomicJson(join(output, "cook-report.json"), report);
   return report;
 }
 

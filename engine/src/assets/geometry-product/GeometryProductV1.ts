@@ -135,6 +135,9 @@ export interface GeometryProductRevisionSourceV1 {
   readonly descriptor: GeometryProductDescriptorV1;
   /** Optional source-scene asset mapping for bounded shard Products. */
   readonly sceneAssetIndices?: readonly number[];
+  /** Immutable range-backed source can remain open instead of eagerly spilling
+   * every declared page. The content owner retains it through all reader leases. */
+  readonly replayable?: true;
   readPage(pageId: number, signal?: AbortSignal): Promise<GeometryPageProductV1>;
   /** Shared bootstrap/streaming batch reader. Priority 0 is activation/current,
    * 1 shadow/background, 2 predictive; default is 0. */

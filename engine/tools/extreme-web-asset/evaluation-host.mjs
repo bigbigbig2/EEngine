@@ -147,7 +147,9 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
     const environment = {
       encoder: encoder.binaries["avifenc.exe"].sha256,
       argv: encodingSource,
-      target: contentHash(stableJson({ profile: "schema4-final-all-mips-pages-material-probes-v1", build })),
+      target: contentHash(
+        stableJson({ profile: "schema5-logical-channels-constant-mips-material-probes-v1", build })
+      ),
       metrics: contentHash(stableJson({ metricBinary, version: metricsVersion.stdout, evaluatorSource })),
       device: contentHash(stableJson(device))
     };
@@ -280,7 +282,9 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
           references.set(referenceIdentity, referenceDomains);
         }
         const expected = new Map(referenceDomains);
-        const quality = new ImageQualityMetrics(product.directory.planes[0].semantic);
+        const quality = new ImageQualityMetrics(
+          product.directory.logicalSemantic ?? product.directory.planes[0].semantic
+        );
         const ssim = new NativeSsimWindows(
           (frames, width, height) => nativeSsimBatch(ffmpeg, frames, width, height),
           (score, pixels) => quality.addPerceptual(score, pixels)

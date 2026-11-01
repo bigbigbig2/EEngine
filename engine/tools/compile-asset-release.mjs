@@ -1,0 +1,271 @@
+import { mkdir, readFile, writeFile, open } from "node:fs/promises";
+import { resolve, join } from "node:path";
+import {
+  AssetCompilerStore,
+  DEFAULT_ASSET_COMPILER_STORE,
+  canonicalJson,
+  contentHash,
+  hashFile
+} from "./asset-compiler-store.mjs";
+import { planAssetRelease } from "./asset-package-planner.mjs";
+import { compileMaterialProduct, productBytes } from "../.test-dist/assets/MaterialProduct.js";
+import { writeInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
+import { MemoryRangeReadablePackV5, openOegPackV5 } from "../.test-dist/assets/OegPackV5.js";
+import { offlineMaterialInputs } from "./offline-material-usage.mjs";
+
+/** Whole-scene products and global package assembly. Geometry and image Cook
+ * outputs are compiler intermediates, never another deployment layout. */
+export async function compileAssetRelease({
+  output,
+  cas = DEFAULT_ASSET_COMPILER_STORE,
+  compiled,
+  catalog,
+  imageProducts = [],
+  materials: preparedMaterials,
+  textureProducts = new Map(),
+  qualityEvaluated = false,
+  signal,
+  shardBytes
+}) {
+  output = resolve(output);
+  const store = new AssetCompilerStore(cas, signal),
+    blobs = [];
+  const scratch = join(output, ".compiler-products");
+  await mkdir(scratch, { recursive: true });
+  const put = async (bytes, kind, priority = 1, affinity = null, order = 0, decodedBytes = bytes.length) => {
+    const id = contentHash(bytes),
+      path = join(scratch, id);
+    await writeFile(path, bytes);
+    const blob = await store.put(path);
+    blobs.push({ ...blob, kind, priority, affinity: affinity ?? id, order, decodedBytes });
+    return id;
+  };
+  const geometry = [],
+    geometryBounds = [];
+  for (const sourcePack of compiled.scene.packs) {
+    const file = await open(join(output, sourcePack.uri), "r");
+    const read = async (offset, length) => {
+      if (offset > BigInt(Number.MAX_SAFE_INTEGER) || length > 64 * 1024 ** 2)
+        throw new Error("Geometry package slice exceeds bounded file read");
+      const bytes = Buffer.alloc(length);
+      let used = 0;
+      while (used < length) {
+        const next = await file.read(bytes, used, length - used, Number(offset) + used);
+        if (!next.bytesRead) throw new Error("Short geometry compiler input");
+        used += next.bytesRead;
+      }
+      return bytes;
+    };
+    try {
+      const header = await read(0n, 256),
+        prefixBytes = Number(header.readBigUInt64LE(128));
+      const prefix = await read(0n, prefixBytes);
+      const pack = await openOegPackV5(new MemoryRangeReadablePackV5(prefix));
+      geometryBounds.push(pack.assets.map((asset) => ({ min: asset.boundsMin, max: asset.boundsMax })));
+      const metadata = await put(prefix, "geometry-metadata", 0);
+      const pages = [];
+      for (let pageId = 0; pageId < pack.pages.length; pageId++) {
+        const page = pack.pages[pageId],
+          affinity = `${pack.header.productId}/${pageId}`;
+        const priority = pack.bootstrapPageIds.includes(pageId) ? 0 : 1;
+        const g = await read(page.geometry.offset, page.geometry.encodedBytes),
+          q = await read(page.query.offset, page.query.encodedBytes);
+        const geometryId = await put(g, "geometry", priority, affinity, 0, page.geometry.decodedBytes);
+        const queryId = await put(q, "query", priority, affinity, 1, page.query.decodedBytes);
+        if (geometryId !== page.geometry.blobId || queryId !== page.query.blobId)
+          throw new Error("Native block digest mismatch");
+        pages.push({ geometry: geometryId, query: queryId });
+      }
+      geometry.push(
+        await put(
+          Buffer.from(
+            canonicalJson({
+              schema: "eengine-geometry-release-v1",
+              productId: pack.header.productId,
+              metadata,
+              pages
+            })
+          ),
+          "geometry-product",
+          0
+        )
+      );
+    } finally {
+      await file.close();
+    }
+  }
+  const images = [];
+  for (const product of imageProducts) {
+    const bytes = await readFile(product.path),
+      directory = JSON.parse(bytes);
+    if (directory.schemaVersion !== 5 || contentHash(bytes) !== product.identity)
+      throw new Error("Image compiler product changed");
+    const id = await put(bytes, "image-product", 0);
+    images.push(id);
+    for (const item of directory.items) {
+      const payload = await readFile(join(product.directory, `${item.sha256}.blob`));
+      if (payload.length !== item.bytes || contentHash(payload) !== item.sha256)
+        throw new Error("Image compiler payload changed");
+      await put(
+        payload,
+        item.kind === "exact" ? "exact-alpha" : "image",
+        directory.planes[item.plane].mode === "resident" || item.mip >= directory.mipCount - 4 ? 0 : 1,
+        `${id}/${item.mip}/${item.x}/${item.y}`,
+        item.kind === "exact" ? 1 : 0,
+        item.decodedBytes
+      );
+    }
+  }
+  const materialInputs = offlineMaterialInputs(catalog.document);
+  const sourceMaterials = preparedMaterials ?? materialInputs.materials;
+  const liveMaterials = [...new Set(compiled.instanceMaterials)].sort((a, b) => a - b);
+  const materialMap = new Map(liveMaterials.map((index, slot) => [index, slot]));
+  const materials = liveMaterials.map((index) => sourceMaterials[index]);
+  const material = compileMaterialProduct(materials, (texture, decode) => {
+    const id = textureProducts.get(texture);
+    if (!id) throw new Error("Material texture has no compiled Image Product");
+    return typeof id === "string" ? id : id.get(decode);
+  });
+  const materialId = await put(Buffer.from(productBytes(material)), "material", 0);
+  const models = [],
+    modelIds = new Map(),
+    groups = new Map(),
+    bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  for (let index = 0; index < compiled.scene.instances.length; index++) {
+    const instance = compiled.scene.instances[index],
+      reference = compiled.scene.assets[instance.asset];
+    const model = {
+      schema: "eengine-model-product-v1",
+      geometry: geometry[reference.pack],
+      asset: reference.assetRecordIndex,
+      material: materialMap.get(compiled.instanceMaterials[index]),
+      profile: compiled.instanceProfiles[index]
+    };
+    const key = canonicalJson(model);
+    let modelIndex = modelIds.get(key);
+    if (modelIndex === undefined) {
+      modelIndex = models.length;
+      modelIds.set(key, modelIndex);
+      models.push(await put(Buffer.from(key), "model", 0));
+    }
+    // Spatial partition affects directory/locality only, never source matrix bits.
+    const coords = instance.transform.slice(12, 15).map((value) => Math.floor(value / 64));
+    const cell = coords.every((value) => Number.isSafeInteger(value) && Math.abs(value) < 2 ** 20)
+      ? coords.join(",")
+      : "global";
+    const groupKey = `${cell}/${modelIndex}`;
+    let group = groups.get(groupKey);
+    if (!group) groups.set(groupKey, (group = { key: cell, model: modelIndex, rows: [] }));
+    const worldBounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    const localBounds = geometryBounds[reference.pack][reference.assetRecordIndex],
+      m = instance.transform;
+    for (let corner = 0; corner < 8; corner++) {
+      const p = [0, 1, 2].map((axis) => (corner & (1 << axis) ? localBounds.max : localBounds.min)[axis]);
+      for (let axis = 0; axis < 3; axis++) {
+        const value = m[axis] * p[0] + m[4 + axis] * p[1] + m[8 + axis] * p[2] + m[12 + axis];
+        worldBounds[axis] = Math.min(worldBounds[axis], value);
+        worldBounds[axis + 3] = Math.max(worldBounds[axis + 3], value);
+        bounds[axis] = Math.min(bounds[axis], value);
+        bounds[axis + 3] = Math.max(bounds[axis + 3], value);
+      }
+    }
+    group.rows.push({
+      id: index,
+      matrix: instance.transform,
+      flags: instance.flags | 1,
+      bounds: worldBounds
+    });
+  }
+  const cells = new Map(),
+    cellBounds = new Map();
+  for (const group of groups.values()) {
+    let blocks = cells.get(group.key);
+    if (!blocks) cells.set(group.key, (blocks = []));
+    const bound = cellBounds.get(group.key) ?? [
+      Infinity,
+      Infinity,
+      Infinity,
+      -Infinity,
+      -Infinity,
+      -Infinity
+    ];
+    for (const row of group.rows)
+      for (let axis = 0; axis < 3; axis++) {
+        bound[axis] = Math.min(bound[axis], row.bounds[axis]);
+        bound[axis + 3] = Math.max(bound[axis + 3], row.bounds[axis + 3]);
+      }
+    cellBounds.set(group.key, bound);
+    for (let start = 0; start < group.rows.length; start += 4096) {
+      const rows = group.rows.slice(start, start + 4096),
+        matrices = Float32Array.from(rows.flatMap((row) => row.matrix));
+      const bytes = writeInstanceProduct({
+        ids: Uint32Array.from(rows, (row) => row.id),
+        matrices,
+        flags: Uint32Array.from(rows, (row) => row.flags)
+      });
+      blocks.push({
+        model: group.model,
+        blob: await put(bytes, "instance", 1, `cell/${group.key}`),
+        count: rows.length
+      });
+    }
+  }
+  const cellEntries = [];
+  for (const [key, blocks] of [...cells].sort(([a], [b]) => a.localeCompare(b))) {
+    const id = await put(
+      Buffer.from(canonicalJson({ schema: "eengine-cell-product-v1", key, blocks })),
+      "cell",
+      1,
+      `cell/${key}`
+    );
+    cellEntries.push({
+      key,
+      blob: id,
+      count: blocks.reduce((sum, block) => sum + block.count, 0),
+      bounds: cellBounds.get(key)
+    });
+  }
+  const cellPages = [];
+  for (let at = 0; at < cellEntries.length; at += 256)
+    cellPages.push(
+      await put(Buffer.from(canonicalJson(cellEntries.slice(at, at + 256))), "cell-directory", 0)
+    );
+  const sceneProduct = {
+    schema: "eengine-scene-product-v1",
+    material: materialId,
+    images,
+    models,
+    cellPages,
+    cellCount: cellEntries.length,
+    placements: compiled.scene.instances.length,
+    sourcePlacements: catalog.placements.length,
+    sourceTriangles: compiled.sourceTriangles,
+    bounds,
+    source: {
+      path: catalog.input,
+      bytes: catalog.sourceBytes,
+      sha256: await hashFile(catalog.input, signal),
+      triangles: compiled.sourceTriangles,
+      meshes: new Set(compiled.jobs.map((job) => job.mesh)).size,
+      primitives: compiled.jobs.length,
+      materials: materials.length,
+      textures: textureProducts.size,
+      images: images.length
+    },
+    evidence: { qualityEvaluated, cookMode: qualityEvaluated ? "search" : "fixed", runtimeGeometryCook: 0 }
+  };
+  const scene = await put(Buffer.from(canonicalJson(sceneProduct)), "scene", 0);
+  for (const task of catalog.tasks) await catalog.assertSnapshot(task);
+  await catalog.assertPlacements();
+  const result = await planAssetRelease({
+    output,
+    store,
+    blobs,
+    scene,
+    qualityEvaluated,
+    shardBytes,
+    signal
+  });
+  await writeFile(join(output, "compiler-release.json"), canonicalJson({ sceneProduct, ...result }) + "\n");
+  return result;
+}

@@ -82,7 +82,7 @@ test("canonical tool identity invalidates a source recipe without changing decod
   await assert.rejects(cookImageTexture({ ...request, canonicalToolHash: "invalid" }, sink));
 });
 const base = {
-  schemaVersion: 4,
+  schemaVersion: 5,
   sourceRevision: hash,
   recipe: hash,
   width: 4,
@@ -114,14 +114,11 @@ const base = {
       codec: "avif",
       bytes: 100,
       decodedBytes: 64,
-      sha256: hash,
-      uri: "test.avif",
-      offset: null,
-      objectBytes: "100"
+      sha256: hash
     }
   ]
 };
-test("schema4 roundtrip; rejects old product, holes, overlap, u64 wrap, and wrong semantic target", () => {
+test("schema5 roundtrip; rejects old product, holes, overlap, u64 wrap, and wrong semantic target", () => {
   assert.deepEqual(readImageTextureDirectory(writeImageTextureDirectory(base)), base);
   for (const mutate of [
     (d) => (d.schemaVersion = 3),
@@ -159,12 +156,14 @@ test("canonical normal reads original XYZ simultaneously, scalar extracts actual
   );
   const [x, y, z] = [180, 160, 240].map((v) => (v * 2) / 255 - 1),
     len = Math.hypot(x, y, z);
-  assert.deepEqual(
-    [...seen[0]],
-    [Math.round(((x / len) * 0.5 + 0.5) * 255), Math.round(((y / len) * 0.5 + 0.5) * 255), 0, 255]
-  );
+  assert.deepEqual(normal.directory.planes[0].constants, [
+    Math.round(((x / len) * 0.5 + 0.5) * 255),
+    Math.round(((y / len) * 0.5 + 0.5) * 255),
+    0,
+    255
+  ]);
   assert.equal(normal.directory.planes[0].target, "bc5-rg");
-  await cookImageTexture(
+  const scalar = await cookImageTexture(
     {
       semantic: "scalar-r",
       quality: "extreme",
@@ -176,7 +175,8 @@ test("canonical normal reads original XYZ simultaneously, scalar extracts actual
     },
     sink
   );
-  assert.deepEqual([...seen[1]], [231, 231, 231, 255]);
+  assert.deepEqual(scalar.directory.planes[0].constants, [231, 231, 231, 255]);
+  assert.equal(scalar.directory.items.length, 0);
   await assert.rejects(
     cookImageTexture(
       {
@@ -196,7 +196,7 @@ test("provided canonical owner domains split without overlap; exact coverage byt
   const inputs = [];
   for (let w = 256; w >= 1; w /= 2) {
     const rgba = new Uint8Array(w * 4);
-    for (let i = 0; i < rgba.length; i += 4) rgba.set([1, 2, 3, (i / 4) % 256], i);
+    for (let i = 0; i < rgba.length; i += 4) rgba.set([(i / 4) % 255, 2, 3, (i / 4) % 256], i);
     inputs.push({ width: w, height: 1, rgba });
   }
   const result = await cookImageTexture(
@@ -284,8 +284,9 @@ test("provided XY and XYZ/moment inputs are never renormalized by the cooker", a
     },
     put: async () => "image.avif"
   };
+  const constants = [];
   for (const semantic of ["normal-xy", "moment-xyz"]) {
-    await cookImageTexture(
+    const result = await cookImageTexture(
       {
         semantic,
         quality: "high",
@@ -298,8 +299,10 @@ test("provided XY and XYZ/moment inputs are never renormalized by the cooker", a
       },
       sink
     );
+    constants.push(result.directory.planes[0].constants);
   }
-  assert.deepEqual(seen, [
+  assert.deepEqual(seen, [], "whole-plane constants need no encoder call");
+  assert.deepEqual(constants, [
     [140, 145, 0, 255],
     [140, 145, 160, 255]
   ]);

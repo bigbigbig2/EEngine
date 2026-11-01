@@ -652,8 +652,7 @@ function refresh(): void {
   vsmCells.get("pendingPages")!.textContent = String(shadowStatus?.pendingPages ?? 0);
   const ao = renderer.ambientOcclusionSettings;
   sssrControls.refresh();
-  const materialAo =
-    cooked?.manifest.gltf.materials.filter((material) => material.occlusionTexture !== undefined).length ?? 0;
+  const materialAo = cooked?.materials.filter((material) => !!material.texture_occlusion).length ?? 0;
   const materialAoNote =
     materialAo > 0 ? ` Authored material AO (ORM.R): ${materialAo} materials.` : " No authored material AO.";
   element("ao-state").textContent =
@@ -842,7 +841,6 @@ async function start(): Promise<void> {
       abort.signal,
       setPhase,
       geometryCapacityBytes,
-      undefined,
       reflectionMaterials.register
     ).then((value) => {
       cooked = value;

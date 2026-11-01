@@ -140,10 +140,16 @@ test("interactive completion only retries a deferred RAF; repeated or stale wake
 test("quality reads immutable published samples once, invalidates on publication and release", () => {
   let reads = 0;
   const texture = {
-    image_source: { identity: "base-color-product", directory: {
-      schemaVersion: 4, width: 4, height: 4, mipCount: 3,
-      planes: [{ semantic: "color-rgb", target: "bc7-rgb", mips: "runtime" }]
-    } }
+    image_source: {
+      identity: "base-color-product",
+      directory: {
+        schemaVersion: 5,
+        width: 4,
+        height: 4,
+        mipCount: 3,
+        planes: [{ semantic: "color-rgb", target: "bc7-rgb", mips: "runtime" }]
+      }
+    }
   };
   const program = {
     get samples() {

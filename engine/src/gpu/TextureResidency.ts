@@ -1,10 +1,15 @@
+import { imagePlaneConstant } from "../assets/ImageTextureProduct.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { StandardMaterial } from "../material/StandardMaterial.js";
 import { compileCanonicalMaterial } from "../material/CanonicalMaterial.js";
 import { materialTextureLeaves } from "../assets/PcMaterialTextures.js";
 import type { ImageTextureSource } from "../assets/ImageTextureSource.js";
 import { imageTextureResidentLayout, type ImageTextureResidentLayout } from "./ImageTextureLayout.js";
-import { imageGpuFormat, type ImageRecordCommand, type ImageTextureTranscoder } from "./ImageTextureTranscoder.js";
+import {
+  imageGpuFormat,
+  type ImageRecordCommand,
+  type ImageTextureTranscoder
+} from "./ImageTextureTranscoder.js";
 import { VirtualTextureResidency } from "./VirtualTextureResidency.js";
 import type { VirtualTextureRoute } from "./VirtualTextureAbi.js";
 import type { Texture } from "../texture/Texture.js";
@@ -16,7 +21,7 @@ import {
   decodeTextureHandle,
   encodeTextureHandle,
   nextTextureHandleGeneration,
-  TEXTURE_HANDLE_MAX_SLOT,
+  TEXTURE_HANDLE_MAX_SLOT
 } from "./TextureHandleAbi.js";
 import type { ResourceHandle } from "./ResourceAccounting.js";
 import { textureBindingSetPolicy } from "./TextureBindingSetPolicy.js";
@@ -149,13 +154,21 @@ export class TextureResidency {
   }
   private source(texture: Texture): ResidentSource {
     const image = texture.image_source;
-    if (!image) throw new Error("Material texture requires a schema4 image source before staging");
+    if (!image) throw new Error("Material texture requires a schema5 image source before staging");
     let product = this.imageSources.get(image);
     if (!product) {
-      const planes = image.directory.planes.flatMap((plane, index) => plane.mode === "resident"
-        ? [imageTextureResidentLayout(image.directory, index, this.graphics.device.limits,
-            this.graphics.device.features.has("texture-compression-unaligned" as GPUFeatureName))]
-        : []);
+      const planes = image.directory.planes.flatMap((plane, index) =>
+        plane.mode === "resident" && !imagePlaneConstant(plane)
+          ? [
+              imageTextureResidentLayout(
+                image.directory,
+                index,
+                this.graphics.device.limits,
+                this.graphics.device.features.has("texture-compression-unaligned" as GPUFeatureName)
+              )
+            ]
+          : []
+      );
       product = { identity: image.identity, source: image, planes };
       this.imageSources.set(image, product);
     }
@@ -167,7 +180,7 @@ export class TextureResidency {
   }
   constructor(
     private readonly graphics: GraphicsContext,
-    private readonly virtualSettings?: Partial<import("./VirtualTextureAbi.js").VirtualTextureSettings>,
+    private readonly virtualSettings?: Partial<import("./VirtualTextureAbi.js").VirtualTextureSettings>
   ) {
     if (!graphics.device.features.has("texture-compression-bc")) {
       throw new Error("PC TextureResidency requires texture-compression-bc");
@@ -181,9 +194,12 @@ export class TextureResidency {
   private virtualRoute(texture: Texture, entry: Entry): VirtualTextureRoute | undefined {
     const source = entry.product.source;
     const sampler = encodeSamplerClass(texture).value;
-    const address = (value: number) => value === 0 ? "clamp-to-edge" : value === 2 ? "mirror-repeat" : "repeat";
+    const address = (value: number) =>
+      value === 0 ? "clamp-to-edge" : value === 2 ? "mirror-repeat" : "repeat";
     const expectedU = address(sampler & GPU_MATERIAL_VISIBILITY_SAMPLER.AddressMask);
-    const expectedV = address((sampler >> GPU_MATERIAL_VISIBILITY_SAMPLER.AddressVBits) & GPU_MATERIAL_VISIBILITY_SAMPLER.AddressMask);
+    const expectedV = address(
+      (sampler >> GPU_MATERIAL_VISIBILITY_SAMPLER.AddressVBits) & GPU_MATERIAL_VISIBILITY_SAMPLER.AddressMask
+    );
     const plane = source.directory.planes[0]!;
     if (plane.addressU !== expectedU || plane.addressV !== expectedV) {
       throw new Error("VT sampler and immutable image address recipe disagree; recook required");
@@ -213,7 +229,8 @@ export class TextureResidency {
       abort.signal.throwIfAborted();
       if (!entry.staging) return;
       if (entry.bootstrap) {
-        if (entry.bootstrap.command !== command) throw new Error("Image bootstrap belongs to another transaction");
+        if (entry.bootstrap.command !== command)
+          throw new Error("Image bootstrap belongs to another transaction");
         await entry.bootstrap.ready;
         return;
       }
@@ -234,12 +251,19 @@ export class TextureResidency {
             try {
               abort.signal.throwIfAborted();
               if (command.closed || this.destroyed) throw new Error("Image bootstrap was cancelled");
-              const destinations = (profile.mips === "runtime" ? layout.levels : [layout.levels[item.mip]!])
-                .map((level) => ({ texture: allocation.segment.texture!, mip: level.mip,
-                  layer: allocation.layer, x: item.x, y: item.y }));
+              const destinations = (
+                profile.mips === "runtime" ? layout.levels : [layout.levels[item.mip]!]
+              ).map((level) => ({
+                texture: allocation.segment.texture!,
+                mip: level.mip,
+                layer: allocation.layer,
+                x: item.x,
+                y: item.y
+              }));
               await batch((hidden) => {
                 abort.signal.throwIfAborted();
-                if (command.closed || this.destroyed) throw new Error("Image bootstrap was cancelled before recording");
+                if (command.closed || this.destroyed)
+                  throw new Error("Image bootstrap was cancelled before recording");
                 if (profile.target === "r8") {
                   this.transcoder!.recordExact(hidden, lease, destinations[0]!);
                 } else if (this.transcoder!.record(hidden, lease, destinations) !== "recorded") {
@@ -249,8 +273,10 @@ export class TextureResidency {
               this.mipUploads += destinations.length;
               const block = profile.target === "r8" ? 1 : 4;
               const blockBytes = profile.target === "r8" ? 1 : profile.target === "bc4-r" ? 8 : 16;
-              const bytes = profile.mips === "runtime" ? layout.bytesPerLayer
-                : Math.ceil(item.width / block) * Math.ceil(item.height / block) * blockBytes;
+              const bytes =
+                profile.mips === "runtime"
+                  ? layout.bytesPerLayer
+                  : Math.ceil(item.width / block) * Math.ceil(item.height / block) * blockBytes;
               this.uploadBytes += bytes;
               this.physicalCopyBytes += bytes;
               this.copyOperations += destinations.length;
@@ -262,7 +288,10 @@ export class TextureResidency {
         if (command.closed || this.destroyed) throw new Error("Image bootstrap was cancelled");
         bootstrap.complete = true;
         command.onFinished.addOne(() => {
-          this.committedUploadBytes += entry.product.planes.reduce((sum, plane) => sum + plane.bytesPerLayer, 0);
+          this.committedUploadBytes += entry.product.planes.reduce(
+            (sum, plane) => sum + plane.bytesPerLayer,
+            0
+          );
         });
       })();
       await bootstrap.ready;
@@ -283,7 +312,7 @@ export class TextureResidency {
     const results = await Promise.allSettled([consume(), consume()]);
     for (const result of results) {
       if (result.status === "rejected") {
-        throw result.reason;
+        throw abort.signal.aborted ? abort.signal.reason : result.reason;
       }
     }
   }
@@ -303,8 +332,10 @@ export class TextureResidency {
           const image = sample.binding.texture.image_source;
           if (image) {
             const coverage = image.directory.planes.some((plane) => plane.semantic === "exact-r");
-            if (((sample.readMask & 7) !== 0 || ((sample.readMask & 8) !== 0 && !coverage)) &&
-                image.directory.planes[0]!.mode === "virtual") {
+            if (
+              ((sample.readMask & 7) !== 0 || ((sample.readMask & 8) !== 0 && !coverage)) &&
+              image.directory.planes[0]!.mode === "virtual"
+            ) {
               throw new Error("Alpha/UV dependency requires a resident primary plane; recook required");
             }
           }
@@ -357,13 +388,17 @@ export class TextureResidency {
         }
         while (free.length && position < group.length) {
           const item = group[position++]!;
-          assignments.get(item.product.identity)![item.index] = { segment, layer: free.pop()!, layout: item.plane };
+          assignments.get(item.product.identity)![item.index] = {
+            segment,
+            layer: free.pop()!,
+            layout: item.plane
+          };
         }
       }
       while (position < group.length) {
         const length = Math.min(
           group.length - position,
-          Number(this.graphics.device.limits.maxTextureArrayLayers) - 1,
+          Number(this.graphics.device.limits.maxTextureArrayLayers) - 1
         );
         if (length <= 0) {
           throw new RangeError("Texture array requires neutral plus live layer");
@@ -375,7 +410,7 @@ export class TextureResidency {
           plane,
           capacity: length + 1,
           bytes: plane.bytesPerLayer * (length + 1),
-          free: Array.from({ length }, (_, index) => length - index),
+          free: Array.from({ length }, (_, index) => length - index)
         };
         plans.push(segment);
         for (let layer = 1; layer <= length; layer++) {
@@ -390,11 +425,11 @@ export class TextureResidency {
         textures.map((texture) => [
           texture,
           this.entries.get(this.source(texture).identity)?.planes ??
-            assignments.get(this.source(texture).identity)!,
-        ]),
+            assignments.get(this.source(texture).identity)!
+        ])
       );
       const tuple = new Set(
-        [...allocations.values()].flatMap((planes) => planes.map((plane) => plane.segment)),
+        [...allocations.values()].flatMap((planes) => planes.map((plane) => plane.segment))
       );
       if (tuple.size > GPU_TEXTURE_BANK_COUNT) {
         this.failures++;
@@ -406,8 +441,12 @@ export class TextureResidency {
       for (const sample of graph.samples) {
         const product = this.source(sample.binding.texture),
           planes = allocations.get(sample.binding.texture)!;
-        if ((sample.readMask & 8) !== 0 && product.source.directory.planes.some((plane) =>
-          plane.semantic === "exact-r" && plane.mode !== "resident")) {
+        if (
+          (sample.readMask & 8) !== 0 &&
+          product.source.directory.planes.some(
+            (plane) => plane.semantic === "exact-r" && plane.mode !== "resident"
+          )
+        ) {
           throw new Error("Material exact alpha requires a resident coverage plane; recook required");
         }
         const mask = sample.readMask;
@@ -422,24 +461,28 @@ export class TextureResidency {
           wrapT: sample.binding.sampler[5],
           minFilter: sample.binding.sampler[1],
           magFilter: sample.binding.sampler[2],
-          image_source: sample.binding.texture.image_source,
+          image_source: sample.binding.texture.image_source
         } as Texture);
         samplers.add(
           String(
             sampler.value &
               (GPU_MATERIAL_VISIBILITY_SAMPLER.AddressMask |
-                (GPU_MATERIAL_VISIBILITY_SAMPLER.AddressMask << GPU_MATERIAL_VISIBILITY_SAMPLER.AddressVBits) |
-                GPU_MATERIAL_VISIBILITY_SAMPLER.LinearBit),
-          ),
+                (GPU_MATERIAL_VISIBILITY_SAMPLER.AddressMask <<
+                  GPU_MATERIAL_VISIBILITY_SAMPLER.AddressVBits) |
+                GPU_MATERIAL_VISIBILITY_SAMPLER.LinearBit)
+          )
         );
       }
       const productTexture = graph.productReads?.some((read) => read.field.constant === undefined) ? 1 : 0;
       const virtualFormats = new Set(
         graph.samples.flatMap((sample) => {
           const image = sample.binding.texture.image_source;
-          return image?.directory.planes.filter((plane) => plane.mode === "virtual")
-            .map((plane) => imageGpuFormat(plane.semantic)) ?? [];
-        }),
+          return (
+            image?.directory.planes
+              .filter((plane) => plane.mode === "virtual" && !imagePlaneConstant(plane))
+              .map((plane) => imageGpuFormat(plane.semantic)) ?? []
+          );
+        })
       );
       if (
         // Final Pixel providers: Visibility, three IBL, VSM depth and AO.
@@ -450,7 +493,7 @@ export class TextureResidency {
       ) {
         this.failures++;
         throw new RangeError(
-          `Material '${material.name}' full native descriptor exceeds negotiated limits before allocation`,
+          `Material '${material.name}' full native descriptor exceeds negotiated limits before allocation`
         );
       }
     }
@@ -505,30 +548,40 @@ export class TextureResidency {
       this.cachedBindings = undefined;
       // A publication abort does not stop an already submitted hidden batch.
       // Do not return its destination layers while its producer is unwinding.
-      const producersStopped = Promise.all(created.map((entry) =>
-        entry.bootstrap?.ready.then(() => undefined, () => undefined)));
+      const producersStopped = Promise.all(
+        created.map((entry) =>
+          entry.bootstrap?.ready.then(
+            () => undefined,
+            () => undefined
+          )
+        )
+      );
       void producersStopped
         .then(() => this.graphics.device.queue.onSubmittedWorkDone())
-        .then(() => Promise.all(created.map((entry) => entry.virtual
-          ? this.virtualValue?.release(entry.product.source, Promise.resolve())
-          : undefined)))
+        .then(() =>
+          Promise.all(
+            created.map((entry) =>
+              entry.virtual ? this.virtualValue?.release(entry.product.source, Promise.resolve()) : undefined
+            )
+          )
+        )
         .then(
-        () => {
-          if (this.destroyed) {
-            return;
+          () => {
+            if (this.destroyed) {
+              return;
+            }
+            for (const entry of created) {
+              this.quarantined.delete(entry);
+              this.freeEntry(entry);
+            }
+            for (const segment of plans) {
+              this.reclaim(segment);
+            }
+          },
+          () => {
+            /* Rejected fence never grants reuse; destruction owns loss cleanup. */
           }
-          for (const entry of created) {
-            this.quarantined.delete(entry);
-            this.freeEntry(entry);
-          }
-          for (const segment of plans) {
-            this.reclaim(segment);
-          }
-        },
-        () => {
-          /* Rejected fence never grants reuse; destruction owns loss cleanup. */
-        },
-      );
+        );
     };
     command.onAborted.addOne(rollback);
     try {
@@ -538,7 +591,7 @@ export class TextureResidency {
           size: [segment.plane.width, segment.plane.height, segment.capacity],
           format: segment.plane.format,
           mipLevelCount: segment.plane.mipCount,
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
         });
         this.segments.add(segment);
         this.allocated += segment.bytes;
@@ -549,7 +602,7 @@ export class TextureResidency {
           category: "resident",
           owner: "TextureResidency",
           bytes: segment.bytes,
-          label: segment.texture.label,
+          label: segment.texture.label
         });
       }
       for (const product of fresh) {
@@ -561,9 +614,14 @@ export class TextureResidency {
           }
         }
         if (!this.transcoder) throw new Error("Prepare image pipelines before staging scene resources");
-        const virtual = product.source.directory.planes.some((plane) => plane.mode === "virtual")
-          ? (this.virtualValue ??= new VirtualTextureResidency(this.graphics, this.transcoder, this.virtualSettings))
-              .stage(product.source, command)
+        const virtual = product.source.directory.planes.some(
+          (plane) => plane.mode === "virtual" && !imagePlaneConstant(plane)
+        )
+          ? (this.virtualValue ??= new VirtualTextureResidency(
+              this.graphics,
+              this.transcoder,
+              this.virtualSettings
+            )).stage(product.source, command)
           : undefined;
         const slot = this.freeSlots.pop()!;
         const entry: Entry = {
@@ -576,7 +634,7 @@ export class TextureResidency {
           retirement: 0,
           revision: this.nextRevision++,
           minMip: 0,
-          staging: command,
+          staging: command
         };
         {
           command.onBeforeFinish.addOne(() => {
@@ -615,7 +673,7 @@ export class TextureResidency {
           set,
           retirement: 0,
           pendingReleases: 0,
-          staging: command,
+          staging: command
         };
         this.materials.set(material, entry);
         retained.push({ material, entry, prior, count, created: true });
@@ -646,17 +704,11 @@ export class TextureResidency {
           const entry = this.entries.get(this.source(texture).identity)!,
             primary = entry.planes.find((plane) => plane.layout.plane === 0);
           const bank = owner.set.bankDescriptors.findIndex(
-            (descriptor) => descriptor.segment === primary?.segment.id,
+            (descriptor) => descriptor.segment === primary?.segment.id
           );
           local.set(
             texture,
-            primary && !entry.virtual
-              ? encodeGpuTextureRef(
-                  bank,
-                  primary.layer,
-                  0,
-                )
-              : GPU_TEXTURE_REF_INVALID,
+            primary && !entry.virtual ? encodeGpuTextureRef(bank, primary.layer, 0) : GPU_TEXTURE_REF_INVALID
           );
           refs.set(texture, encodeTextureHandle(entry.slot, entry.generation));
           const ci = entry.product.planes.findIndex((plane) => plane.format === "r8unorm"),
@@ -674,8 +726,8 @@ export class TextureResidency {
               get currentMinimumMip() {
                 return entry.minMip;
               },
-              ...(coverage ? { coverage: { segment: coverage.segment.id, layer: coverage.layer } } : {}),
-            }),
+              ...(coverage ? { coverage: { segment: coverage.segment.id, layer: coverage.layer } } : {})
+            })
           );
         }
         routes.set(material, local);
@@ -691,7 +743,7 @@ export class TextureResidency {
         get textureMipRanges() {
           return residency.mipRanges([...counts.keys()]);
         },
-        surfacePublications: publications,
+        surfacePublications: publications
       });
     } catch (error) {
       rollback();
@@ -756,7 +808,7 @@ export class TextureResidency {
           throw error;
         }
         release();
-      },
+      }
     });
   }
 
@@ -826,7 +878,7 @@ export class TextureResidency {
           },
           () => {
             /* Device destruction owns loss cleanup. */
-          },
+          }
         );
       }
     });
@@ -836,8 +888,8 @@ export class TextureResidency {
     return (this.cachedBindings ??= Object.freeze({
       textureCapacity: TEXTURE_HANDLE_MAX_SLOT,
       bindingSets: Object.freeze(
-        [...this.sets.values()].map((value) => value.set).sort((a, b) => a.id - b.id),
-      ),
+        [...this.sets.values()].map((value) => value.set).sort((a, b) => a.id - b.id)
+      )
     }));
   }
   /** Scalar owner epoch for material consumers; no ledger/bank enumeration. */
@@ -875,21 +927,16 @@ export class TextureResidency {
       layer: plane.layer,
       logicalSize: [metadata.width, metadata.height],
       uvScaleBias: [1, 1, 0, 0],
-      residentMipRange: [entry.minMip, plane.segment.plane.mipCount - 1],
+      residentMipRange: [entry.minMip, plane.segment.plane.mipCount - 1]
     };
   }
-  private mipRanges(
-    materials: readonly StandardMaterial[],
-  ): ReadonlyMap<Texture, readonly [number, number]> {
+  private mipRanges(materials: readonly StandardMaterial[]): ReadonlyMap<Texture, readonly [number, number]> {
     const result = new Map<Texture, readonly [number, number]>();
     for (const material of materials) {
       for (const texture of this.materials.get(material)?.textures ?? []) {
         const entry = this.entries.get(this.source(texture).identity);
         if (entry) {
-          result.set(texture, [
-            entry.minMip,
-            entry.product.source.directory.mipCount - 1,
-          ]);
+          result.set(texture, [entry.minMip, entry.product.source.directory.mipCount - 1]);
         }
       }
     }
@@ -903,7 +950,7 @@ export class TextureResidency {
       values.reduce(
         (sum, entry) =>
           sum + entry.planes.reduce((total, plane) => total + plane.segment.plane.bytesPerLayer, 0),
-        0,
+        0
       );
     const distribution = new Map<GPUTextureFormat, { residentTextureCount: number; residentBytes: number }>();
     for (const entry of live) {
@@ -938,7 +985,7 @@ export class TextureResidency {
         residentTextureCount: resident,
         retiringTextureCount: retiring,
         freeLayerCount: segment.free.length,
-        allocatedBytes: segment.bytes,
+        allocatedBytes: segment.bytes
       };
     });
     return {
@@ -963,8 +1010,9 @@ export class TextureResidency {
       retiringBytes: bytes(retired),
       logicalResidentBytes: bytes(live),
       rgbaEquivalentResidentBytes: live.reduce(
-        (sum, entry) => sum + entry.product.source.directory.width * entry.product.source.directory.height * 4 * 4 / 3,
-        0,
+        (sum, entry) =>
+          sum + (entry.product.source.directory.width * entry.product.source.directory.height * 4 * 4) / 3,
+        0
       ),
       uploadBytes: this.uploadBytes,
       copyBytes: this.uploadBytes,
@@ -972,7 +1020,7 @@ export class TextureResidency {
       bankGrowCount: this.nextSegmentId - 1,
       cookedResidentTextureCount: live.length,
       compressedResidentTextureCount: live.filter((entry) =>
-        entry.product.planes.some((plane) => plane.format.startsWith("bc")),
+        entry.product.planes.some((plane) => plane.format.startsWith("bc"))
       ).length,
       segmentCount: this.segments.size,
       bindingSetCount: this.sets.size,
@@ -1004,11 +1052,11 @@ export class TextureResidency {
           minimumResidentMip: entry.minMip,
           logicalBytes: entry.product.source.directory.width * entry.product.source.directory.height * 4,
           residentBytes: plane.segment.plane.bytesPerLayer,
-          allocatedBytes: plane.segment.plane.bytesPerLayer,
-        })),
+          allocatedBytes: plane.segment.plane.bytesPerLayer
+        }))
       ),
       privateSubmitCount: 0,
-      mipUploadCount: this.mipUploads,
+      mipUploadCount: this.mipUploads
     };
   }
   destroy(): void {
@@ -1042,10 +1090,10 @@ export class TextureResidency {
             bindingSlot,
             formatClass: segment.plane.format,
             sizeClass: segment.plane.width,
-            segment: segment.id,
-          })),
+            segment: segment.id
+          }))
         ),
-        textureBankMask: (1 << segments.length) - 1 || 1,
+        textureBankMask: (1 << segments.length) - 1 || 1
       });
       owner = { set, refs: 0 };
       this.sets.set(key, owner);
@@ -1098,7 +1146,7 @@ export class TextureResidency {
       },
       () => {
         /* Rejected completion never grants reuse. */
-      },
+      }
     );
   }
   private reclaim(segment: Segment): void {

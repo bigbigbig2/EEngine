@@ -1,4 +1,5 @@
 import type { GpuRenderWorldRuntime } from "../../../engine/src/gpu/GpuRenderWorld.js";
+import { imageTarget } from "../../../engine/src/assets/ImageTextureProduct.ts";
 
 /** Published programs/products are immutable. Replacement, append and resync
  * create a new runtime; release drops the cached publication and summary. */
@@ -13,29 +14,24 @@ export function createTextureQualityReader() {
       ) ?? []
     );
     const products = new Map(
-      [...leaves].map((texture) => [
-        texture.image_source?.identity,
-        texture.image_source?.directory
-      ])
+      [...leaves].map((texture) => [texture.image_source?.identity, texture.image_source?.directory])
     );
-    let allLeavesHaveSchema4 = true;
+    let allLeavesHaveSchema5 = true;
     let allFullMips = true;
     let transferFunctions = true;
     for (const texture of leaves) {
       const metadata = texture.image_source?.directory;
-      allLeavesHaveSchema4 &&= metadata?.schemaVersion === 4;
-      allFullMips &&= !!metadata && metadata.mipCount ===
-        Math.floor(Math.log2(Math.max(metadata.width, metadata.height))) + 1;
-      transferFunctions &&= !!metadata && metadata.planes.every((plane) =>
-        plane.target === (plane.semantic === "exact-r" ? "r8"
-          : plane.semantic === "normal-xy" ? "bc5-rg"
-          : plane.semantic === "scalar-r" ? "bc4-r"
-          : plane.semantic === "color-rgba" ? "bc7-rgba" : "bc7-rgb"));
+      allLeavesHaveSchema5 &&= metadata?.schemaVersion === 5;
+      allFullMips &&=
+        !!metadata &&
+        metadata.mipCount === Math.floor(Math.log2(Math.max(metadata.width, metadata.height))) + 1;
+      transferFunctions &&=
+        !!metadata && metadata.planes.every((plane) => plane.target === imageTarget(plane.semantic));
     }
     return Object.freeze({
       productCount: [...products.values()].filter(Boolean).length,
       textureLeafCount: leaves.size,
-      allLeavesHaveSchema4,
+      allLeavesHaveSchema5,
       allFullMips,
       transferFunctions
     });

@@ -11,11 +11,74 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
-    name: "offline-compiler", file: "engine/tests/oracle/offline-compiler-gpu.mjs",
-    url: "/engine/tests/oracle/offline-compiler-gpu.mjs", entry: "runOfflineCompilerGpu",
+    name: "asset-release-vt-scgi",
+    file: "engine/tests/oracle/asset-release-gpu.mjs",
+    url: "/engine/tests/oracle/asset-release-gpu.mjs",
+    entry: "runAssetReleaseVtGpu",
+    allowPrefixes: [
+      ".local/validation/asset-release-gpu/",
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/"
+    ],
+    requiredFeatures: ["texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 180000,
+    description:
+      "Unified Image5 VT/exact/normal/material with main, VSM, SCGI query and fenced cell lifecycle."
+  }),
+  Object.freeze({
+    name: "asset-release-dungeon",
+    file: "engine/tests/oracle/asset-release-gpu.mjs",
+    url: "/engine/tests/oracle/asset-release-gpu.mjs",
+    entry: "runAssetReleaseDungeonGpu",
+    allowPrefixes: [
+      ".local/validation/asset-release-dungeon/",
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/"
+    ],
+    requiredFeatures: ["texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 300000,
+    description:
+      "Full Dungeon release, 798 models/placements, all materials, VT, main/VSM and complete unload."
+  }),
+  Object.freeze({
+    name: "asset-release-sharing",
+    file: "engine/tests/oracle/asset-release-gpu.mjs",
+    url: "/engine/tests/oracle/asset-release-gpu.mjs",
+    entry: "runAssetReleaseSharingGpu",
     allowPrefixes: [".local/validation/offline-compiler-gpu/", "engine/src/render/assets/"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 180000,
-    description: "Native Catalog/CAS/OEGPACK5 through actual Worker, prepared Model, ScenePublication, main/VSM and retained Query page."
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description:
+      "Different concrete-material Models share one Geometry Product admission and preserve source placement identity."
+  }),
+  Object.freeze({
+    name: "asset-release",
+    file: "engine/tests/oracle/asset-release-gpu.mjs",
+    url: "/engine/tests/oracle/asset-release-gpu.mjs",
+    entry: "runAssetReleaseGpu",
+    allowPrefixes: [
+      ".local/validation/asset-release-gpu/",
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/"
+    ],
+    requiredFeatures: ["texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 180000,
+    description:
+      "Unified release Range/Worker, Material/Image5, columnar cells, main/VSM/query and unload/reload."
+  }),
+  Object.freeze({
+    name: "offline-compiler",
+    file: "engine/tests/oracle/offline-compiler-gpu.mjs",
+    url: "/engine/tests/oracle/offline-compiler-gpu.mjs",
+    entry: "runOfflineCompilerGpu",
+    allowPrefixes: [".local/validation/offline-compiler-gpu/", "engine/src/render/assets/"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 180000,
+    description:
+      "Native Catalog/CAS/OEGPACK5 through actual Worker, prepared Model, ScenePublication, main/VSM and retained Query page."
   }),
   Object.freeze({
     name: "scgi-continuation",
@@ -23,7 +86,8 @@ export const oracles = Object.freeze([
     url: "/engine/tests/oracle/scgi-continuation-gpu.mjs",
     entry: "runScgiContinuationGpu",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    description: "Nonconstant exact previous-A0 radial continuation, immutable numeric isolation, thin/identity/HDR rejection."
+    description:
+      "Nonconstant exact previous-A0 radial continuation, immutable numeric isolation, thin/identity/HDR rejection."
   }),
   Object.freeze({
     name: "multi-view",
@@ -36,11 +100,58 @@ export const oracles = Object.freeze([
     description:
       "Production explicit View camera/target/history ownership, same-frame transaction and retirement."
   }),
-  Object.freeze({ name: "scgi-r8-demand", file: "engine/tests/oracle/scgi-r8-demand-gpu.mjs", url: "/engine/tests/oracle/scgi-r8-demand-gpu.mjs", entry: "runScgiR8DemandGpuOracle", description: "R8 exact spatially distributed demand priorities, complete-domain GPU bijection and bounded counts." }),
-  Object.freeze({ name: "scgi-r7", file: "engine/tests/oracle/scgi-r7-gpu.mjs", url: "/engine/tests/oracle/scgi-r7-gpu.mjs", entry: "runScgiR7GpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 120000, description: "R7 compact valid probes, exact GPU counts, complete directions and cooperative signed HDR project vs independent oracle." }),
-  Object.freeze({ name: "scgi-r6-production", file: "engine/tests/oracle/scgi-production-gpu.mjs", url: "/engine/tests/oracle/scgi-production-gpu.mjs", entry: "runScgiR6ProductionGpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 300000, allowPrefixes: [".local/extreme-web-asset/", "engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"], description: "R6 actual max-binding Native/material/VT/SSSR/sun and full/stripe/remap closure; not the independent 4K/full-fault matrix." }),
-  Object.freeze({ name: "scgi-r6", file: "engine/tests/oracle/scgi-r6-gpu.mjs", url: "/engine/tests/oracle/scgi-r6-gpu.mjs", entry: "runScgiR6GpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "R6 compact references, independent nonconstant Native bilinear/shaded-normal/HDR, committed spatial seed and thin-surface rejection." }),
-  Object.freeze({ name: "scgi-r5", file: "engine/tests/oracle/scgi-r5-gpu.mjs", url: "/engine/tests/oracle/scgi-r5-gpu.mjs", entry: "runScgiR5GpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 180000, description: "R5 independent f64 temporal streams and integer Kronecker sampling on real production GPU owners." }),
+  Object.freeze({
+    name: "scgi-r8-demand",
+    file: "engine/tests/oracle/scgi-r8-demand-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-r8-demand-gpu.mjs",
+    entry: "runScgiR8DemandGpuOracle",
+    description:
+      "R8 exact spatially distributed demand priorities, complete-domain GPU bijection and bounded counts."
+  }),
+  Object.freeze({
+    name: "scgi-r7",
+    file: "engine/tests/oracle/scgi-r7-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-r7-gpu.mjs",
+    entry: "runScgiR7GpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description:
+      "R7 compact valid probes, exact GPU counts, complete directions and cooperative signed HDR project vs independent oracle."
+  }),
+  Object.freeze({
+    name: "scgi-r6-production",
+    file: "engine/tests/oracle/scgi-production-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-production-gpu.mjs",
+    entry: "runScgiR6ProductionGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 300000,
+    allowPrefixes: [
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    description:
+      "R6 actual max-binding Native/material/VT/SSSR/sun and full/stripe/remap closure; not the independent 4K/full-fault matrix."
+  }),
+  Object.freeze({
+    name: "scgi-r6",
+    file: "engine/tests/oracle/scgi-r6-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-r6-gpu.mjs",
+    entry: "runScgiR6GpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    description:
+      "R6 compact references, independent nonconstant Native bilinear/shaded-normal/HDR, committed spatial seed and thin-surface rejection."
+  }),
+  Object.freeze({
+    name: "scgi-r5",
+    file: "engine/tests/oracle/scgi-r5-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-r5-gpu.mjs",
+    entry: "runScgiR5GpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 180000,
+    description:
+      "R5 independent f64 temporal streams and integer Kronecker sampling on real production GPU owners."
+  }),
 
   Object.freeze({
     name: "source-lifecycle",
@@ -187,7 +298,8 @@ export const oracles = Object.freeze([
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     allowPrefixes: [".local/extreme-web-asset/"],
     timeoutMs: 90000,
-    description: "Linear data alpha through shared preparation, BC7 RGBA, residency and the actual Standard specular graph."
+    description:
+      "Linear data alpha through shared preparation, BC7 RGBA, residency and the actual Standard specular graph."
   }),
   Object.freeze({
     name: "image-texture-residency",
@@ -254,7 +366,11 @@ export const oracles = Object.freeze([
     entry: "runScgiGatherMaterialsGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 300000,
-    allowPrefixes: [".local/extreme-web-asset/", "engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    allowPrefixes: [
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
     description: "SCGI gather on existing max-binding Native/VT/MASK/VSM production matrix."
   }),
   Object.freeze({

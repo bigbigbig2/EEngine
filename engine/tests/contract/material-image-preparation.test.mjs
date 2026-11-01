@@ -15,13 +15,20 @@ function source() {
   return {
     directory: { planes: [{ semantic: "color-rgba", addressU: "repeat", addressV: "repeat" }] },
     closed: false,
-    close() { this.closed = true; }
+    withAddress() {
+      return this;
+    },
+    close() {
+      this.closed = true;
+    }
   };
 }
 
 test("material preparation shares only within a batch and closes cancelled unpublished sources", async () => {
   const original = ImageTextureSource.importWeb;
-  const texture = Texture.from(TextureImage.fromArrayBuffer(new Uint8Array([5, 8, 9, 255]), 4, "uint8", 1, 1));
+  const texture = Texture.from(
+    TextureImage.fromArrayBuffer(new Uint8Array([5, 8, 9, 255]), 4, "uint8", 1, 1)
+  );
   const imported = [];
   const inputs = [];
   ImageTextureSource.importWeb = async (input) => {
@@ -31,7 +38,8 @@ test("material preparation shares only within a batch and closes cancelled unpub
     return { source: value, decodeMs: 0 };
   };
   try {
-    const first = material(texture), second = material(texture);
+    const first = material(texture),
+      second = material(texture);
     await prepareMaterialTextureProducts([first, second]);
     assert.equal(imported.length, 1);
     assert.equal(first.texture_albedo, second.texture_albedo);
@@ -45,7 +53,10 @@ test("material preparation shares only within a batch and closes cancelled unpub
 
     const controller = new AbortController();
     const cancelled = material(texture);
-    await assert.rejects(prepareMaterialTextureProducts([cancelled], controller.signal, () => controller.abort()), /abort/i);
+    await assert.rejects(
+      prepareMaterialTextureProducts([cancelled], controller.signal, () => controller.abort()),
+      /abort/i
+    );
     assert.equal(cancelled.texture_albedo, texture, "cancel must not publish partial CPU replacements");
     assert.equal(imported[2].closed, true);
     assert.deepEqual([...new Uint8Array(inputs[0].input)], [5, 8, 9, 255]);

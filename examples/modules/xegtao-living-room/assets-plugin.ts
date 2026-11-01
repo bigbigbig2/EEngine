@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { resolve, relative } from "node:path";
 import type { Plugin } from "vite";
 // @ts-expect-error Offline tooling is plain ESM.
-import { scenePackageFiles } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
+import { verifyAssetRelease } from "../../../engine/tools/asset-package-planner.mjs";
 
 export function livingRoomAssets(examplesRoot: string): Plugin {
   const route = "modules/xegtao-living-room/assets/";
@@ -66,7 +66,12 @@ export function livingRoomAssets(examplesRoot: string): Plugin {
       });
     },
     async generateBundle() {
-      const { files } = await scenePackageFiles(resolve(examplesRoot, route, "cooked"));
+      const { files } = await verifyAssetRelease(resolve(examplesRoot, route, "cooked"));
+      this.emitFile({
+        type: "asset",
+        fileName: route + "cooked/release.json",
+        source: await readFile(resolve(examplesRoot, route, "cooked/release.json"))
+      });
       for (const [uri, record] of files) {
         this.emitFile({
           type: "asset",

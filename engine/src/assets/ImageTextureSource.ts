@@ -1,3 +1,5 @@
+import { bindImagePayloads, type ImagePayloadLocation } from "./ImageTexturePayload.js";
+import { copyImagePayloadBinding } from "./ImageTexturePayload.js";
 import type { ImageTextureDirectory } from "./ImageTextureProduct.js";
 import { ImageTexturePages, imagePageSource, type ImagePagePlan } from "./ImageTexturePages.js";
 import { cookedAssetPreparation, type CookedAssetPreparation } from "./codec/CookedAssetPreparation.js";
@@ -10,6 +12,10 @@ import type { ImageTextureImportTask } from "./codec/ImageTextureImport.js";
  * outstanding work and exclusive ready images; re-open to establish a new lifetime.
  * Directory bytes/hash and complete source domains are checked before registration. */
 export class ImageTextureSource {
+  readonly #views = new Map<string, ImageTextureSource>();
+  #localOwner: ImageTextureSource | undefined;
+  #hasLocalPayloads = false;
+  #closeOwner: ImageTextureSource | undefined;
   readonly directory: ImageTextureDirectory;
   readonly pages: ImageTexturePages;
   readonly #session: string;
@@ -19,8 +25,10 @@ export class ImageTextureSource {
     readonly identity: string,
     readonly url: string,
     directory: ImageTextureDirectory,
-    private readonly preparation: CookedAssetPreparation
+    private readonly preparation: CookedAssetPreparation,
+    locations?: ReadonlyMap<string, ImagePayloadLocation>
   ) {
+    if (locations) bindImagePayloads(directory, locations);
     this.pages = new ImageTexturePages(directory);
     this.directory = this.pages.directory;
     this.#session = this.preparation.openSession();
@@ -43,6 +51,45 @@ export class ImageTextureSource {
     return new ImageTextureSource(identity, new URL(url).href, directory, preparation);
   }
 
+  /** Validated immutable directory from an authenticated Release blob. */
+  static fromDirectory(
+    identity: string,
+    url: string,
+    directory: ImageTextureDirectory,
+    locations: ReadonlyMap<string, ImagePayloadLocation>,
+    preparation = cookedAssetPreparation()
+  ): ImageTextureSource {
+    return new ImageTextureSource(identity, url, directory, preparation, locations);
+  }
+
+  /** Address affects VT border reconstruction, never interior payload identity. */
+  withAddress(
+    addressU: "clamp-to-edge" | "repeat" | "mirror-repeat",
+    addressV: "clamp-to-edge" | "repeat" | "mirror-repeat"
+  ): ImageTextureSource {
+    if (this.#closed) throw new Error("Image source closed");
+    if (this.directory.planes.every((plane) => plane.addressU === addressU && plane.addressV === addressV))
+      return this;
+    const key = `${addressU}/${addressV}`;
+    let source = this.#views.get(key);
+    if (!source) {
+      const directory = {
+        ...this.directory,
+        planes: this.directory.planes.map((plane) => ({ ...plane, addressU, addressV }))
+      };
+      copyImagePayloadBinding(this.directory, directory);
+      source = new ImageTextureSource(
+        this.identity + (directory.planes.some((plane) => plane.mode === "virtual") ? `/${key}` : ""),
+        this.url,
+        directory,
+        this.preparation
+      );
+      if (this.#hasLocalPayloads || this.#localOwner) source.#localOwner = this.#localOwner ?? this;
+      this.#views.set(key, source);
+    }
+    return source;
+  }
+
   static async importWeb(
     input: Omit<ImageTextureImportTask, "version" | "session" | "task">,
     signal?: AbortSignal,
@@ -55,14 +102,22 @@ export class ImageTextureSource {
         signal?.throwIfAborted();
         const identity = await imageTextureHash(writeImageTextureDirectory(result.directory));
         signal?.throwIfAborted();
-        const source = new ImageTextureSource(identity, "https://local.invalid/image-import/", result.directory, preparation);
+        const source = new ImageTextureSource(
+          identity,
+          "https://local.invalid/image-import/",
+          result.directory,
+          preparation
+        );
         try {
           preparation.registerLocalImagePayloads(source.#session, source.directory, result.payloads);
+          source.#hasLocalPayloads = true;
         } catch (error) {
           source.close();
           throw error;
         }
-        return { source, decodeMs: result.decodeMs };
+        const view = source.withAddress(input.addressU, input.addressV);
+        if (view !== source) view.#closeOwner = source;
+        return { source: view, decodeMs: result.decodeMs };
       } finally {
         result.release();
       }
@@ -79,6 +134,7 @@ export class ImageTextureSource {
     if (this.#closed) {
       return Promise.reject(new Error("Image texture source is closed"));
     }
+    if (this.#localOwner) return this.#localOwner.read(items, signal, priority);
     return this.preparation.readImageItems(this.#session, this.directory, items, this.url, signal, priority);
   }
 
@@ -96,7 +152,10 @@ export class ImageTextureSource {
   close(): void {
     if (!this.#closed) {
       this.#closed = true;
+      for (const view of this.#views.values()) view.close();
+      this.#views.clear();
       this.preparation.closeSession(this.#session);
+      this.#closeOwner?.close();
     }
   }
 

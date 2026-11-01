@@ -1,16 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook.js";
-import { ImageTexturePages, imagePageSource, assertImageTailLevel } from "../../.test-dist/assets/ImageTexturePages.js";
+import {
+  ImageTexturePages,
+  imagePageSource,
+  assertImageTailLevel
+} from "../../.test-dist/assets/ImageTexturePages.js";
 
 async function product(width, height, cellSize, addressU, addressV) {
   const inputs = [];
   for (let mip = 0; mip <= Math.floor(Math.log2(Math.max(width, height))); mip++) {
     const w = Math.max(1, Math.floor(width / 2 ** mip));
     const h = Math.max(1, Math.floor(height / 2 ** mip));
-    inputs.push({ width: w, height: h, rgba: new Uint8Array(w * h * 4).fill(127) });
+    inputs.push({
+      width: w,
+      height: h,
+      rgba: Uint8Array.from({ length: w * h * 4 }, (_, at) => (at % 4 === 3 ? 255 : 32 + ((at + mip) % 197)))
+    });
   }
-  return (
+  const directory = (
     await cookImageTexture(
       {
         semantic: "data-rgb",
@@ -29,6 +37,7 @@ async function product(width, height, cellSize, addressU, addressV) {
       }
     )
   ).directory;
+  return { ...directory, planes: directory.planes.map((plane) => ({ ...plane, addressU, addressV })) };
 }
 
 test("unique owner index covers every NPOT page texel including 16-owner repeat and tiny tails", async () => {
@@ -46,7 +55,7 @@ test("unique owner index covers every NPOT page texel including 16-owner repeat 
     [385, 385, 128],
     [513, 259, 256],
     [513, 385, 512],
-    [1, 1, 128]
+    [2, 1, 128]
   ]) {
     for (const u of ["repeat", "mirror-repeat", "clamp-to-edge"]) {
       for (const v of ["repeat", "mirror-repeat", "clamp-to-edge"]) {
@@ -105,7 +114,13 @@ test("index admission precedes allocation; caller mutation and forged plans cann
 });
 
 test("protected tail preserves every canonical mip in one block-aligned nonoverlapping 144 slot", async () => {
-  for (const [width, height] of [[385, 385], [513, 1], [64, 64], [1, 1], [129, 65]]) {
+  for (const [width, height] of [
+    [385, 385],
+    [513, 1],
+    [64, 64],
+    [2, 1],
+    [129, 65]
+  ]) {
     const pages = new ImageTexturePages(await product(width, height, 128, "repeat", "mirror-repeat"));
     const tail = pages.tail(0);
     assert.equal(tail.first + tail.levels.length, pages.directory.mipCount);

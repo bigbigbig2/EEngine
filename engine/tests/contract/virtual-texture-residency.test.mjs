@@ -11,28 +11,53 @@ globalThis.GPUMapMode ??= { READ: 1, WRITE: 2 };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 function deferred() {
   let resolve;
-  const promise = new Promise((done) => { resolve = done; });
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
   return { promise, resolve };
 }
 async function source(width = 1045, height = 133) {
   const inputs = [];
   for (let w = width, h = height; ; w = Math.max(1, Math.floor(w / 2)), h = Math.max(1, Math.floor(h / 2))) {
-    inputs.push({width: w, height: h, rgba: new Uint8Array(w * h * 4)});
+    inputs.push({ width: w, height: h, rgba: Uint8Array.from({ length: w * h * 4 }, (_, at) => at % 251) });
     if (w === 1 && h === 1) break;
   }
-  const {directory} = await cookImageTexture({ semantic: "scalar-r", quality: "high", mode: "virtual",
-    mips: "provided", inputs, toolHash: "a".repeat(64), cellSize: 128,
-    addressU: "repeat", addressV: "repeat"
-  }, { encodeAvif: async () => new Uint8Array([1]), put: async (hash) => hash + ".avif" });
-  const pages = new ImageTexturePages(directory);
-  const reads = [], leases = [];
+  const { directory } = await cookImageTexture(
+    {
+      semantic: "scalar-r",
+      quality: "high",
+      mode: "virtual",
+      mips: "provided",
+      inputs,
+      toolHash: "a".repeat(64),
+      cellSize: 128,
+      addressU: "repeat",
+      addressV: "repeat"
+    },
+    { encodeAvif: async () => new Uint8Array([1]), put: async (hash) => hash + ".avif" }
+  );
+  const pages = new ImageTexturePages({
+    ...directory,
+    planes: directory.planes.map((plane) => ({ ...plane, addressU: "repeat", addressV: "repeat" }))
+  });
+  const reads = [],
+    leases = [];
   return {
-    directory: pages.directory, pages, reads, leases,
+    directory: pages.directory,
+    pages,
+    reads,
+    leases,
     async readPage(plan, signal) {
       signal?.throwIfAborted();
       reads.push(plan);
       const result = plan.owners.map((id) => {
-        const lease = { item: directory.items[id], closed: false, close() { this.closed = true; } };
+        const lease = {
+          item: directory.items[id],
+          closed: false,
+          close() {
+            this.closed = true;
+          }
+        };
         leases.push(lease);
         return lease;
       });
@@ -44,8 +69,12 @@ function fixture(cold) {
   const loss = deferred();
   const transcoder = {
     async prepare() {},
-    recordTailLevel() { return "recorded"; },
-    recordPage() { return "recorded"; }
+    recordTailLevel() {
+      return "recorded";
+    },
+    recordPage() {
+      return "recorded";
+    }
   };
   const textures = [];
   const graphics = {
@@ -60,7 +89,7 @@ function fixture(cold) {
         maxSampledTexturesPerShaderStage: 19,
         maxSamplersPerShaderStage: 16,
         maxBufferSize: 256 * 1024 ** 2,
-        maxStorageBufferBindingSize: 128 * 1024 ** 2,
+        maxStorageBufferBindingSize: 128 * 1024 ** 2
       },
       lost: loss.promise,
       createTexture(descriptor) {
@@ -75,7 +104,7 @@ function fixture(cold) {
           },
           destroy() {
             this.destroyed = true;
-          },
+          }
         };
         if (descriptor.format === "rg32uint") {
           texture.words = new Uint32Array(descriptor.size[0] * descriptor.size[1] * 2);
@@ -95,7 +124,7 @@ function fixture(cold) {
           mapAsync: () => new Promise(() => {}),
           destroy() {
             this.destroyed = true;
-          },
+          }
         };
       },
       createBindGroupLayout: (value) => value,
@@ -107,9 +136,9 @@ function fixture(cold) {
         writeTexture({ texture }, values) {
           texture.words?.set(values);
         },
-        onSubmittedWorkDone: async () => {},
-      },
-    },
+        onSubmittedWorkDone: async () => {}
+      }
+    }
   };
   const command = () => {
     const finished = [],
@@ -123,7 +152,9 @@ function fixture(cold) {
       device: graphics.device,
       closed: false,
       gpuDone: done.promise,
-      observeSubmission(observer) { observers.push(observer); },
+      observeSubmission(observer) {
+        observers.push(observer);
+      },
       copies,
       onBeforeFinish: { addOne: (fn) => before.push(fn) },
       onFinished: { addOne: (fn) => finished.push(fn) },
@@ -149,8 +180,8 @@ function fixture(cold) {
           setBindGroup() {},
           dispatchWorkgroups() {},
           dispatchWorkgroupsIndirect() {},
-          end() {},
-        }),
+          end() {}
+        })
       },
       finish() {
         before.forEach((fn) => fn());
@@ -166,7 +197,7 @@ function fixture(cold) {
       },
       complete() {
         done.resolve();
-      },
+      }
     };
   };
   return {
@@ -175,7 +206,7 @@ function fixture(cold) {
     textures,
     source: cold,
     transcoder,
-    batch: async (record) => record(command()),
+    batch: async (record) => record(command())
   };
 }
 
@@ -184,17 +215,23 @@ function fixture(cold) {
 test("new image VT keeps query demand fair under primary pressure", async () => {
   const cold = await source(2048, 2048);
   const f = fixture(cold);
-  const vt = new VirtualTextureResidency(f.graphics, f.transcoder, {scalarBytes: 2654208});
+  const vt = new VirtualTextureResidency(f.graphics, f.transcoder, { scalarBytes: 2654208 });
   try {
     const command = f.command();
     vt.stage(cold, command);
     await vt.bootstrap(cold, command, f.batch);
-    command.finish(); command.complete();
+    command.finish();
+    command.complete();
     const pages = vt.snapshot.filter((page) => page && !page.pinned);
-    const primary = pages.slice(0, 256), query = pages.slice(256);
-    const observe = (wanted, frame, low = false) => vt.observe({frame, view: 0, snapshot: vt.snapshot,
-      wanted: wanted.map((page) => page.id), used: []}, low);
-    observe(primary, 1); observe(query, 1, true);
+    const primary = pages.slice(0, 256),
+      query = pages.slice(256);
+    const observe = (wanted, frame, low = false) =>
+      vt.observe(
+        { frame, view: 0, snapshot: vt.snapshot, wanted: wanted.map((page) => page.id), used: [] },
+        low
+      );
+    observe(primary, 1);
+    observe(query, 1, true);
     assert.ok([...vt.admitted].filter((page) => query.includes(page)).length >= Math.floor(255 / 8));
     observe(primary, 2);
     assert.ok(query.every((page) => vt.desired.has(page)));
@@ -206,28 +243,42 @@ test("new image VT keeps query demand fair under primary pressure", async () => 
     assert.equal(granted.size, query.length);
     observe([], 80, true);
     assert.ok(primary.every((page) => vt.desired.has(page)));
-  } finally { vt.destroy(); f.graphics.instrumentation.destroy(); await tick(); }
+  } finally {
+    vt.destroy();
+    f.graphics.instrumentation.destroy();
+    await tick();
+  }
 });
 
 test("new image VT hidden tail abort waits for its producer and retires ready leases", async () => {
   const cold = await source();
   const f = fixture(cold);
   const vt = new VirtualTextureResidency(f.graphics, f.transcoder);
-  const entered = deferred(), finish = deferred();
+  const entered = deferred(),
+    finish = deferred();
   try {
     const command = f.command();
     vt.stage(cold, command);
-    const pending = vt.bootstrap(cold, command, async () => { entered.resolve(); await finish.promise; });
+    const pending = vt.bootstrap(cold, command, async () => {
+      entered.resolve();
+      await finish.promise;
+    });
     await entered.promise;
     command.abort();
     await tick();
     assert.equal(vt.sourceCount, 1, "a running hidden producer keeps its destination alive");
     finish.resolve();
     await assert.rejects(pending, /abort|cancel/i);
-    await tick(); await tick();
+    await tick();
+    await tick();
     assert.equal(vt.sourceCount, 0);
     assert.ok(cold.leases.every((lease) => lease.closed));
-  } finally { finish.resolve(); vt.destroy(); f.graphics.instrumentation.destroy(); await tick(); }
+  } finally {
+    finish.resolve();
+    vt.destroy();
+    f.graphics.instrumentation.destroy();
+    await tick();
+  }
 });
 
 test("new image VT NPOT parent closure and failed encoder return free slots", async () => {
@@ -238,21 +289,34 @@ test("new image VT NPOT parent closure and failed encoder return free slots", as
     const boot = f.command();
     const route = vt.stage(cold, boot).get(0);
     await vt.bootstrap(cold, boot, f.batch);
-    boot.finish(); boot.complete(); await tick();
+    boot.finish();
+    boot.complete();
+    await tick();
     const page = vt.snapshot[route.mips[2].base + 2];
-    assert.deepEqual(page.parents, [route.mips[3].base, route.mips[3].base + 1, route.mips[4].base, route.mips[5].base]);
-    vt.observe({frame: 1, view: 0, snapshot: vt.snapshot, wanted: [page.id], used: []});
+    assert.deepEqual(page.parents, [
+      route.mips[3].base,
+      route.mips[3].base + 1,
+      route.mips[4].base,
+      route.mips[5].base
+    ]);
+    vt.observe({ frame: 1, view: 0, snapshot: vt.snapshot, wanted: [page.id], used: [] });
     await tick();
     const command = f.command();
     vt.prepareFrame(command, 2, "");
     const pool = [...vt.pools.values()][0];
     const before = pool.free.length;
-    f.transcoder.recordPage = () => { throw new Error("controlled image encoding failure"); };
+    f.transcoder.recordPage = () => {
+      throw new Error("controlled image encoding failure");
+    };
     assert.throws(() => vt.encodeUploads(command), /controlled image/);
     command.abort();
     assert.equal(pool.free.length, before);
     assert.equal(vt.mappingGeneration(), 1);
-  } finally { vt.destroy(); f.graphics.instrumentation.destroy(); await tick(); }
+  } finally {
+    vt.destroy();
+    f.graphics.instrumentation.destroy();
+    await tick();
+  }
 });
 
 test("dispatched image loads survive transient feedback and cancel on a new view", async () => {
@@ -264,18 +328,20 @@ test("dispatched image loads survive transient feedback and cancel on a new view
     const boot = f.command();
     vt.stage(cold, boot);
     await vt.bootstrap(cold, boot, f.batch);
-    boot.finish(); boot.complete();
+    boot.finish();
+    boot.complete();
     const read = cold.readPage.bind(cold);
     cold.readPage = (plan, signal) => {
       const gate = deferred();
       requests.push({ gate, signal });
       return gate.promise.then(() => read(plan, signal));
     };
-    const pages = vt.snapshot.filter((page) => page && !page.pinned &&
-      page.parents.every((id) => vt.snapshot[id].pinned));
+    const pages = vt.snapshot.filter(
+      (page) => page && !page.pinned && page.parents.every((id) => vt.snapshot[id].pinned)
+    );
     assert.ok(pages.length >= 1);
-    const observe = (wanted, frame) => vt.observe({ frame, view: 0,
-      snapshot: vt.snapshot, wanted: wanted.map((page) => page.id), used: [] });
+    const observe = (wanted, frame) =>
+      vt.observe({ frame, view: 0, snapshot: vt.snapshot, wanted: wanted.map((page) => page.id), used: [] });
     observe([pages[0]], 1);
     await tick();
     assert.equal(requests.length, 1);
@@ -287,10 +353,16 @@ test("dispatched image loads survive transient feedback and cancel on a new view
     const upload = f.command();
     vt.prepareFrame(upload, 3, "");
     vt.encodeUploads(upload);
-    upload.finish(); upload.complete();
+    upload.finish();
+    upload.complete();
     assert.notEqual(pages[0].slot, 0xffffffff, "completed IO becomes reusable residency");
-    const next = vt.snapshot.find((page) => page && !page.pinned && page.slot === 0xffffffff &&
-      page.parents.every((id) => vt.snapshot[id].slot !== 0xffffffff));
+    const next = vt.snapshot.find(
+      (page) =>
+        page &&
+        !page.pinned &&
+        page.slot === 0xffffffff &&
+        page.parents.every((id) => vt.snapshot[id].slot !== 0xffffffff)
+    );
     assert.ok(next);
     observe([next], 4);
     await tick();
@@ -304,7 +376,8 @@ test("dispatched image loads survive transient feedback and cancel on a new view
     assert.equal(vt.batches.size, 0);
   } finally {
     requests.forEach(({ gate }) => gate.resolve());
-    vt.destroy(); f.graphics.instrumentation.destroy();
+    vt.destroy();
+    f.graphics.instrumentation.destroy();
     await tick();
     assert.ok(cold.leases.every((lease) => lease.closed));
   }

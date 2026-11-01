@@ -12,8 +12,11 @@ import {
 } from "../assets/codec/ImageTexturePreparation.js";
 import type { CommandSubmissionObserver } from "../framegraph/GPUCommandContext.js";
 import {
-  IMAGE_PAGE_SIZE, imagePageSource, assertImageTailLevel,
-  type ImagePagePlan, type ImageTailLevel
+  IMAGE_PAGE_SIZE,
+  imagePageSource,
+  assertImageTailLevel,
+  type ImagePagePlan,
+  type ImageTailLevel
 } from "../assets/ImageTexturePages.js";
 import { imagePageAssemblySource, imagePageExactSource } from "./ImageTexturePageAssembly.js";
 
@@ -69,6 +72,7 @@ export function imageGpuFormat(semantic: ImageTextureSemantic): GPUTextureFormat
     case "data-rgba":
     case "moment-xyz":
       return "bc7-rgba-unorm";
+    case "data-rg":
     case "normal-xy":
       return "bc5-rg-unorm";
     case "scalar-r":
@@ -225,7 +229,7 @@ export class ImageTextureTranscoder {
       return new PreparedComputePipeline(device, {
         label,
         layout: "auto",
-        compute: { module, entryPoint },
+        compute: { module, entryPoint }
       });
     };
     const encoders = {} as Record<ImageEncoderVariant, PreparedComputePipeline>;
@@ -286,7 +290,9 @@ export class ImageTextureTranscoder {
       }
       if (plane.mips === "runtime") {
         if (this.#mipProfile === "fragment") {
-          jobs.add(this.#fragmentMips[plane.semantic.startsWith("color-") ? "rgba8unorm-srgb" : "rgba8unorm"]);
+          jobs.add(
+            this.#fragmentMips[plane.semantic.startsWith("color-") ? "rgba8unorm-srgb" : "rgba8unorm"]
+          );
         } else {
           jobs.add(this.#mips[plane.semantic === "color-rgba" ? "box" : "magic"]);
         }
@@ -329,9 +335,14 @@ export class ImageTextureTranscoder {
     slot: ImageEncodeDestination
   ): "recorded" | "needs-drain" {
     assertImageTailLevel(level);
-    return this.#recordInputs(command, leases, [{ ...slot,
-      x: slot.x + level.origin[0], y: slot.y + level.origin[1]
-    }], level.page, undefined, [level.width, level.height]);
+    return this.#recordInputs(
+      command,
+      leases,
+      [{ ...slot, x: slot.x + level.origin[0], y: slot.y + level.origin[1] }],
+      level.page,
+      undefined,
+      [level.width, level.height]
+    );
   }
 
   #recordInputs(
@@ -676,7 +687,9 @@ export class ImageTextureTranscoder {
         pass.end();
         this.#mipDispatches++;
       }
-      const pipeline = (exactPage ? this.#pageExact : this.#encoders[plane.target as ImageEncoderVariant]).requirePrepared();
+      const pipeline = (
+        exactPage ? this.#pageExact : this.#encoders[plane.target as ImageEncoderVariant]
+      ).requirePrepared();
       const pass = beginNativeComputePass(encoder, 108, {
         label: exactPage ? "Image exact page packing" : `Spark ${plane.target}/${this.precision}`
       });

@@ -1,10 +1,10 @@
 import { readFile, writeFile, rename, unlink, stat } from "node:fs/promises";
-import { createReadStream } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { scenePackageFiles } from "./extreme-web-asset/scene-package.mjs";
 import { inspectGeometryPack, geometryCounts, addCounts } from "./asset-size-geometry.mjs";
+import { accountAssetRelease } from "./asset-release-accounting.mjs";
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const safe = (value) => {
@@ -71,17 +71,6 @@ function memberBytes(bytes) {
   return result;
 }
 
-function unionBytes(intervals) {
-  intervals.sort(([a], [b]) => a - b);
-  let end = 0,
-    bytes = 0;
-  for (const [begin, next] of intervals) {
-    bytes += Math.max(0, next - Math.max(begin, end));
-    end = Math.max(end, next);
-  }
-  return safe(bytes);
-}
-
 /** Account only the actual published closure. Observational: no DCE, codec,
  * quality, schema or Runtime change is performed by this function. */
 export async function accountScene(
@@ -90,6 +79,14 @@ export async function accountScene(
 ) {
   const root = resolve(directory),
     started = performance.now();
+  {
+    try {
+      await stat(resolve(root, "release.json"));
+      return await accountAssetRelease(root, { signal, producerEvidence });
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
   const { manifest, scene, images, files } = await scenePackageFiles(root, { manifestName, signal });
   const materialManifest = manifest.schema === "eengine-image-scene-materials-v2" ? manifest : null;
   const producerCount = (key) => {
@@ -172,8 +169,6 @@ export async function accountScene(
     targetFullMipBytes: 0,
     virtualGutterTailBytes: null
   };
-  const physicalRanges = new Map(),
-    imageBlobs = new Map();
   let bootstrapPackBytes = 0;
   for (const [uri, record] of files) {
     signal?.throwIfAborted();
@@ -217,92 +212,6 @@ export async function accountScene(
       total.metadata += record.bytes - material - instance;
     }
   }
-  for (const { product, directory: imageDirectory } of images) {
-    const object = product.uri;
-    for (const [planeIndex, plane] of imageDirectory.planes.entries()) {
-      const items = imageDirectory.items.filter((item) => item.plane === planeIndex);
-      let constant = undefined,
-        exactBytes = 0;
-      for (const item of items) {
-        safe(item.decodedBytes);
-        safe(item.bytes);
-        const path = resolve(root, dirname(object), item.uri);
-        const start = item.offset === null ? 0 : Number(BigInt(item.offset));
-        const ranges = physicalRanges.get(path) ?? [];
-        physicalRanges.set(path, ranges);
-        ranges.push([start, start + item.bytes]);
-        blob(item.sha256, item.bytes, item.kind === "exact" ? "exact-alpha" : "image");
-        imageBlobs.set(item.sha256, item.bytes);
-        image.logicalPayloadBytes += item.bytes;
-        image.decodedItemBytes += item.decodedBytes;
-        image.items++;
-        for (const [table, key] of [
-          [image.bySemantic, plane.semantic],
-          [image.byMip, item.mip],
-          [image.byMode, plane.mode]
-        ]) {
-          addCounts((table[key] ??= { encodedBytes: 0, decodedBytes: 0, items: 0 }), {
-            encodedBytes: item.bytes,
-            decodedBytes: item.decodedBytes,
-            items: 1
-          });
-        }
-        if (item.kind === "exact") {
-          if (item.codec !== "raw") throw new Error("Current Exact plane accounting requires raw R8");
-          exactBytes += item.bytes;
-          for await (const bytes of createReadStream(path, { start, end: start + item.bytes - 1, signal })) {
-            for (const value of bytes) {
-              if (constant === undefined) constant = value;
-              else if (constant !== value) {
-                constant = null;
-                break;
-              }
-            }
-            if (constant === null) break;
-          }
-        }
-      }
-      if (exactBytes)
-        remark({
-          object: `${object}/plane/${planeIndex}`,
-          decision: "missed",
-          evidence: "measured",
-          consumer: "exact coverage / R8",
-          reason:
-            constant !== null && constant !== undefined
-              ? `All emitted exact mip bytes equal ${constant}; constant folding is not implemented`
-              : "Exact R8 is raw; lossless transport selection is not implemented",
-          before: { logicalBytes: exactBytes, physicalBytes: null },
-          after: { logicalBytes: exactBytes, physicalBytes: null }
-        });
-      let targetBytes = 0;
-      for (let mip = 0; mip < imageDirectory.mipCount; mip++) {
-        const w = Math.max(1, Math.floor(imageDirectory.width / 2 ** mip)),
-          h = Math.max(1, Math.floor(imageDirectory.height / 2 ** mip));
-        targetBytes +=
-          plane.target === "r8"
-            ? w * h
-            : Math.ceil(w / 4) * Math.ceil(h / 4) * (plane.target === "bc4-r" ? 8 : 16);
-      }
-      image.targetFullMipBytes += targetBytes;
-      remark({
-        object: `${object}/plane/${planeIndex}`,
-        decision: "retained",
-        consumer: plane.semantic,
-        reason: `Current ${plane.target}/${plane.mode}/${plane.mips} contract; channel liveness, sampler-independent identity and packing have not been compiled`
-      });
-    }
-  }
-  for (const record of files.values())
-    if (record.kind === "image-payload") {
-      const used = unionBytes(physicalRanges.get(record.path) ?? []);
-      if (used > record.bytes) throw new Error("Image physical interval accounting exceeds its object");
-      image.objects++;
-      image.physicalPayloadBytes += used;
-      total.image += used;
-      total.packaging += record.bytes - used;
-    }
-  image.uniquePayloadBytes = sum([...imageBlobs.values()]);
   const materials = materialManifest?.gltf?.materials ?? [],
     bindings = materialManifest?.bindings ?? [];
   const instance = {
@@ -374,7 +283,7 @@ export async function accountScene(
   }
   const report = {
     schema: "eengine-asset-size-report-v1",
-    profile: "Exact-first observational accounting; no quality qualification",
+    profile: "Low-level geometry compiler intermediate; no release or quality qualification",
     provenance: {
       analyzerSources,
       node: process.version,

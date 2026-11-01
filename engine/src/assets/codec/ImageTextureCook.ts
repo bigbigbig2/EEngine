@@ -1,5 +1,6 @@
 import {
   imageMipCount,
+  imagePlaneConstant,
   checkedImageHash,
   checkedImageInteger,
   imageTarget,
@@ -27,6 +28,7 @@ export interface ImageTextureCookRequest {
   readonly toolHash: string;
   /** Optional offline canonical decoder/filter build identity, before AVIF. */
   readonly canonicalToolHash?: string;
+  readonly channelMask?: number;
   readonly scalarChannel?: 0 | 1 | 2 | 3;
   readonly exactCoverage?: readonly CanonicalImageMip[];
   /** Production alpha dependencies stay resident even when RGB is virtual.
@@ -48,6 +50,7 @@ export interface ImageTextureCookSink {
     semantic: ImageTextureSemantic,
     quality: "high" | "extreme"
   ): Promise<Uint8Array>;
+  encodeExact?(input: Uint8Array): Promise<{ codec: "raw" | "zstd"; bytes: Uint8Array }>;
   /** Persist content-addressed immutable bytes before the directory can be published. */
   put(hash: string, bytes: Uint8Array, kind: "image" | "exact"): Promise<string>;
 }
@@ -108,7 +111,51 @@ export async function cookImageTexture(
     }
     request.exactCoverage.forEach(validateInput);
   }
-  const sourceHashes = await Promise.all(request.inputs.map((input) => imageTextureHash(input.rgba)));
+  let semantic = request.semantic;
+  const mask = request.channelMask ?? (request.semantic === "data-rgb" ? 7 : 15);
+  checkedImageInteger(mask, 1, 15);
+  if (request.semantic === "data-rgb" && mask & 8)
+    throw new Error("RGB data cannot preserve a live alpha channel; request data-rgba");
+  const scalar =
+    !request.exactCoverage &&
+    !semantic.startsWith("color-") &&
+    !["normal-xy", "moment-xyz"].includes(semantic) &&
+    (mask & (mask - 1)) === 0;
+  const selectedChannels = [0, 1, 2, 3].filter((channel) => (mask & (1 << channel)) !== 0);
+  const pair = !request.exactCoverage && semantic.startsWith("data-") && selectedChannels.length === 2;
+  const scalarChannel = scalar ? Math.log2(mask) : (request.scalarChannel ?? 0);
+  if (scalar) semantic = "scalar-r";
+  if (pair) semantic = "data-rg";
+  // Remove alpha only when it is exactly opaque at every supplied level.
+  if (
+    semantic === "color-rgba" &&
+    request.inputs.every((input) => {
+      for (let index = 3; index < input.rgba.length; index += 4) {
+        if (input.rgba[index] !== 255) {
+          return false;
+        }
+      }
+      return true;
+    })
+  ) {
+    semantic = "color-rgb";
+  }
+  const canonical = request.inputs.map((input) =>
+    canonicalize(input, semantic, scalarChannel, request.mips === "runtime")
+  );
+  if (pair) {
+    for (let mip = 0; mip < canonical.length; mip++) {
+      const output = canonical[mip]!.rgba,
+        source = request.inputs[mip]!.rgba;
+      for (let at = 0; at < output.length; at += 4) {
+        output[at] = source[at + selectedChannels[0]!]!;
+        output[at + 1] = source[at + selectedChannels[1]!]!;
+        output[at + 2] = 0;
+        output[at + 3] = 255;
+      }
+    }
+  }
+  const sourceHashes = await Promise.all(canonical.map((input) => imageTextureHash(input.rgba)));
   const coverageHashes = request.exactCoverage
     ? await Promise.all(request.exactCoverage.map((input) => imageTextureHash(input.rgba)))
     : [];
@@ -125,32 +172,16 @@ export async function cookImageTexture(
   const recipe = await imageTextureHash(
     new TextEncoder().encode(
       JSON.stringify({
-        version: 4,
+        version: 5,
         canonical: "unorm8-oriented-straight-v1",
         sourceRevision,
         ...Object.fromEntries(
-          Object.entries(request).filter(([key]) => key !== "inputs" && key !== "exactCoverage")
+          Object.entries(request).filter(
+            ([key]) => !["inputs", "exactCoverage", "addressU", "addressV"].includes(key)
+          )
         )
       })
     )
-  );
-  let semantic = request.semantic;
-  // Remove alpha only when it is exactly opaque at every supplied level.
-  if (
-    semantic === "color-rgba" &&
-    request.inputs.every((input) => {
-      for (let index = 3; index < input.rgba.length; index += 4) {
-        if (input.rgba[index] !== 255) {
-          return false;
-        }
-      }
-      return true;
-    })
-  ) {
-    semantic = "color-rgb";
-  }
-  const canonical = request.inputs.map((input) =>
-    canonicalize(input, semantic, request.scalarChannel ?? 0, request.mips === "runtime")
   );
   const constants = exactConstants(canonical);
   const plane: ImageTexturePlane = {
@@ -158,14 +189,15 @@ export async function cookImageTexture(
     target: imageTarget(semantic),
     mode: request.mode,
     mips: request.mips,
-    addressU: request.addressU ?? "clamp-to-edge",
-    addressV: request.addressV ?? "clamp-to-edge",
+    addressU: "clamp-to-edge",
+    addressV: "clamp-to-edge",
     alphaScales: request.alphaScales ?? [],
     constants
   };
   const planes: ImageTexturePlane[] = [plane];
   const items: ImageTextureItem[] = [];
   const emit = async (inputs: readonly CanonicalImageMip[], planeIndex: number, exact: boolean) => {
+    if (imagePlaneConstant(planes[planeIndex]!)) return;
     const jobs: {
       input: CanonicalImageMip;
       mip: number;
@@ -175,7 +207,13 @@ export async function cookImageTexture(
       height: number;
     }[] = [];
     const mode = planes[planeIndex]!.mode;
-    const cell = mode === "virtual" ? (request.cellSize ?? 512) : 2048;
+    const cell = exact
+      ? mode === "virtual"
+        ? (request.cellSize ?? 512)
+        : 512
+      : mode === "virtual"
+        ? (request.cellSize ?? 512)
+        : 2048;
     if (![128, 256, 512, 2048].includes(cell)) {
       throw new Error("Unsupported canonical owner grid");
     }
@@ -211,10 +249,18 @@ export async function cookImageTexture(
             rgba.set(input.rgba.subarray(offset, offset + width * 4), row * width * 4);
           }
           let payload: Uint8Array;
+          let exactCodec: "raw" | "zstd" = "raw";
           if (exact) {
             payload = new Uint8Array(width * height);
             for (let index = 0; index < payload.length; index++) {
               payload[index] = rgba[index * 4 + 3]!;
+            }
+            if (sink.encodeExact) {
+              const encoded = await sink.encodeExact(payload);
+              if (encoded.bytes.length < payload.length) {
+                payload = encoded.bytes;
+                exactCodec = encoded.codec;
+              }
             }
           } else {
             payload = await sink.encodeAvif({ width, height, rgba }, semantic, request.quality);
@@ -223,7 +269,7 @@ export async function cookImageTexture(
             throw new RangeError("Cooked image item exceeds the selected encoded/item capacity");
           }
           const sha256 = await imageTextureHash(payload);
-          const uri = await sink.put(sha256, payload, exact ? "exact" : "image");
+          await sink.put(sha256, payload, exact ? "exact" : "image");
           results[index] = {
             id: baseId + index,
             plane: planeIndex,
@@ -233,13 +279,10 @@ export async function cookImageTexture(
             width,
             height,
             kind: exact ? "exact" : "image",
-            codec: exact ? "raw" : (sink.imageCodec ?? "avif"),
+            codec: exact ? exactCodec : (sink.imageCodec ?? "avif"),
             bytes: payload.byteLength,
             decodedBytes: width * height * (exact ? 1 : 4),
-            sha256,
-            uri,
-            offset: null,
-            objectBytes: String(payload.byteLength)
+            sha256
           };
         } catch (error) {
           if (!failed) failure = error;
@@ -259,18 +302,27 @@ export async function cookImageTexture(
       target: "r8",
       mode: request.exactMode ?? "resident",
       mips: "provided",
-      constants: [null, 0, 0, 255]
+      constants: [exactConstants(request.exactCoverage)[3]!, 0, 0, 255]
     });
     await emit(request.exactCoverage, 1, true);
   }
   const directory: ImageTextureDirectory = {
-    schemaVersion: 4,
+    schemaVersion: 5,
     sourceRevision,
     recipe,
     width: base.width,
     height: base.height,
     mipCount,
     quality: request.quality,
+    channelMask: mask,
+    channelMap: [0, 1, 2, 3].map((channel) =>
+      scalar && channel === scalarChannel
+        ? 0
+        : pair && selectedChannels.includes(channel)
+          ? selectedChannels.indexOf(channel)
+          : channel
+    ),
+    logicalSemantic: request.semantic,
     planes,
     items
   };

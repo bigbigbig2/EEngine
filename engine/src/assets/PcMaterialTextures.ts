@@ -7,6 +7,7 @@ import { Texture } from "../texture/Texture.js";
 import type { TextureImage } from "../texture/TextureImage.js";
 import { ImageTextureSource } from "./ImageTextureSource.js";
 import type { ImageTextureSemantic } from "./ImageTextureProduct.js";
+import { imageTextureHash } from "./ImageTextureProduct.js";
 
 export interface MaterialImagePreparationEvidence {
   readonly decodeMs: number;
@@ -62,8 +63,11 @@ export function materialExactAlphaLeaves(material: StandardMaterial): readonly T
   const coverage = selectAppearanceProductProgram(compiled.appearance, {
     alpha: compiled.appearance.outputs.alpha!
   });
-  return [...new Set(coverage.samples.filter((sample) => (sample.readMask & 8) !== 0)
-    .map((sample) => sample.binding.texture))];
+  return [
+    ...new Set(
+      coverage.samples.filter((sample) => (sample.readMask & 8) !== 0).map((sample) => sample.binding.texture)
+    )
+  ];
 }
 
 /** Cold producer. It commits CPU material replacements only when the complete
@@ -75,7 +79,12 @@ export async function prepareMaterialTextureProducts(
   onCooked?: (evidence: MaterialImagePreparationEvidence) => void
 ): Promise<void> {
   const changes: Array<() => void> = [];
-  const preparedImages = new Map<object, Map<string, Promise<ImageTextureSource>>>();
+  const preparedImages = new Map<string, Map<string, Promise<ImageTextureSource>>>();
+  const masks = new Map<Texture, number>();
+  for (const material of materials)
+    for (const sample of compileCanonicalMaterial(material).appearance.samples) {
+      masks.set(sample.binding.texture, (masks.get(sample.binding.texture) ?? 0) | sample.readMask);
+    }
   const preparedTextures = new Map<Texture, Map<string, Texture>>();
   const createdSources = new Set<ImageTextureSource>();
   const assertLive = () => {
@@ -91,7 +100,7 @@ export async function prepareMaterialTextureProducts(
     assertLive();
     const existing = texture.image_source;
     if (existing) {
-      const actual = existing.directory.planes[0]!.semantic;
+      const actual = existing.directory.logicalSemantic ?? existing.directory.planes[0]!.semantic;
       const colorCompatible = semantic.startsWith("color-") && actual.startsWith("color-");
       if (actual !== semantic && !colorCompatible && !(semantic === "normal-xy" && actual === "moment-xyz")) {
         throw new Error(`Image semantic '${actual}' cannot serve '${semantic}' without recooking`);
@@ -105,31 +114,51 @@ export async function prepareMaterialTextureProducts(
     if (!image) {
       throw new Error("Material texture has no image source or cold source");
     }
-    const key = JSON.stringify([semantic, exactAlpha, texture.wrapS, texture.wrapT]);
+    const key = JSON.stringify([semantic, exactAlpha, masks.get(texture) ?? 15]);
     const known = preparedTextures.get(texture)?.get(key);
     if (known) {
       return known;
     }
-    let products = preparedImages.get(image);
+    const input = image.encoded_mime_type
+      ? (image.source as ArrayBuffer).slice(0)
+      : ((await imageRgba(image)).buffer as ArrayBuffer);
+    const imageIdentity = JSON.stringify([
+      await imageTextureHash(new Uint8Array(input)),
+      image.encoded_mime_type ?? null,
+      image.width,
+      image.height
+    ]);
+    let products = preparedImages.get(imageIdentity);
     if (!products) {
       products = new Map();
-      preparedImages.set(image, products);
+      preparedImages.set(imageIdentity, products);
     }
     let pending = products.get(key);
     if (!pending) {
       if (image.encoded_mime_type && (image.source as ArrayBuffer).byteLength > 16 * 1024 * 1024) {
         throw new RangeError("Encoded Web image exceeds cold input capacity");
       }
-      const input = image.encoded_mime_type
-        ? (image.source as ArrayBuffer).slice(0)
-        : (await imageRgba(image)).buffer as ArrayBuffer;
       assertLive();
-      const address = (value: number) => value === 0 ? "clamp-to-edge" as const
-        : value === 2 ? "mirror-repeat" as const : "repeat" as const;
-      pending = ImageTextureSource.importWeb({
-        input, mime: image.encoded_mime_type, width: image.width, height: image.height,
-        semantic, exactAlpha, addressU: address(texture.wrapS), addressV: address(texture.wrapT)
-      }, signal).then(({ source, decodeMs }) => {
+      const address = (value: number) =>
+        value === 0
+          ? ("clamp-to-edge" as const)
+          : value === 2
+            ? ("mirror-repeat" as const)
+            : ("repeat" as const);
+      pending = ImageTextureSource.importWeb(
+        {
+          input,
+          mime: image.encoded_mime_type,
+          width: image.width,
+          height: image.height,
+          semantic,
+          exactAlpha,
+          channelMask: masks.get(texture),
+          addressU: "clamp-to-edge",
+          addressV: "clamp-to-edge"
+        },
+        signal
+      ).then(({ source, decodeMs }) => {
         createdSources.add(source);
         onCooked?.({ decodeMs, encodeMs: 0 });
         return source;
@@ -143,7 +172,15 @@ export async function prepareMaterialTextureProducts(
     }
     const product = await pending;
     assertLive();
-    const result = Texture.fromImageSource(product);
+    const address = (value: number) =>
+      value === 0
+        ? ("clamp-to-edge" as const)
+        : value === 2
+          ? ("mirror-repeat" as const)
+          : ("repeat" as const);
+    const result = Texture.fromImageSource(
+      product.withAddress(address(texture.wrapS), address(texture.wrapT))
+    );
     for (const name of [
       "minFilter",
       "magFilter",
@@ -180,11 +217,7 @@ export async function prepareMaterialTextureProducts(
         const semantic = materialTextureSemantic(property);
 
         const exact = exactAlphaLeaves.has(texture);
-        const result = await prepare(
-          texture,
-          semantic,
-          exact
-        );
+        const result = await prepare(texture, semantic, exact);
         changes.push(() => {
           material[property] = result;
         });
@@ -214,12 +247,14 @@ export async function prepareMaterialTextureProducts(
           }
           const readsAlpha = queries.some((sample) => (sample.readMask & 8) !== 0);
           const semantic =
+            existing?.directory.logicalSemantic ??
             existing?.directory.planes[0]!.semantic ??
             (b.decode === "srgb-rgb" ? "color-rgba" : readsAlpha ? "data-rgba" : "data-rgb");
           if (readsAlpha && semantic === "data-rgb") {
             throw new Error("Linear graph alpha requires a data-rgba product; recook the source");
           }
-          if (semantic === "exact-r") throw new Error("Exact-only image cannot serve a general graph texture");
+          if (semantic === "exact-r")
+            throw new Error("Exact-only image cannot serve a general graph texture");
           const texture = await prepare(b.texture, semantic, exactAlpha);
           nodes.push({
             ...node,

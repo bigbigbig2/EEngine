@@ -1,6 +1,12 @@
 import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { resolve, join } from "node:path";
-import { AssetCompilerStore, hashFile, canonicalJson, contentHash } from "./asset-compiler-store.mjs";
+import {
+  AssetCompilerStore,
+  DEFAULT_ASSET_COMPILER_STORE,
+  hashFile,
+  canonicalJson,
+  contentHash
+} from "./asset-compiler-store.mjs";
 import { readOfflineCatalog, runNative } from "./offline-asset-catalog.mjs";
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
@@ -19,7 +25,7 @@ export async function compileOfflineGeometry(options) {
   const cooker = options.cooker ?? NATIVE_COOKER_PATH;
   const catalog = options.catalog ?? (await readOfflineCatalog(input, options));
   const materialInputs = options.materialInputs ?? offlineMaterialInputs(catalog.document);
-  const store = new AssetCompilerStore(options.cas ?? resolve(".local/asset-compiler"), options.signal);
+  const store = new AssetCompilerStore(options.cas ?? DEFAULT_ASSET_COMPILER_STORE, options.signal);
   const cookerHash = await hashFile(cooker, options.signal);
   const memoryLimit = options.memoryLimit ?? 2 * 1024 ** 3;
   if (!Number.isSafeInteger(memoryLimit) || memoryLimit < 256 * 1024 ** 2)

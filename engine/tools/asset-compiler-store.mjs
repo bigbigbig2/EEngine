@@ -2,6 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, open, readFile, rename, copyFile, rm, stat } from "node:fs/promises";
 import { resolve, join, relative, dirname, isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const DEFAULT_ASSET_COMPILER_STORE = fileURLToPath(
+  new URL("../../.local/asset-compiler", import.meta.url)
+);
 
 export function canonicalJson(value) {
   if (value === null || typeof value !== "object") {

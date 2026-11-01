@@ -1,6 +1,5 @@
 import { open, readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
 import { crc32, zstdDecompressSync } from "node:zlib";
 
 // Reuse the production layout source; this tool never creates or rewrites a pack.
@@ -42,16 +41,21 @@ function requireCount(value, label) {
 }
 
 /** A page and a small table slice at a time. No whole-pack or whole-query allocation. */
-export async function inspectGeometryPack(path, { signal, blob, remark } = {}) {
-  const file = await open(path, "r");
+export async function inspectGeometryPack(path, { signal, blob, remark, readRange, fileBytes } = {}) {
+  const file = readRange ? null : await open(path, "r");
   try {
-    const size = (await file.stat()).size;
+    const size = readRange ? fileBytes : (await file.stat()).size;
     const read = async (at, bytes) => {
       signal?.throwIfAborted();
       requireCount(at, "offset");
       requireCount(bytes, "length");
       if (bytes > 524288 || bytes > size - at)
         throw new Error("Pack accounting read exceeds its bounded extent");
+      if (readRange) {
+        const result = await readRange(at, bytes);
+        if (result.length !== bytes) throw new Error("Short release accounting read");
+        return Buffer.from(result.buffer, result.byteOffset, result.byteLength);
+      }
       const result = Buffer.alloc(bytes);
       let done = 0;
       while (done < bytes) {
@@ -60,6 +64,9 @@ export async function inspectGeometryPack(path, { signal, blob, remark } = {}) {
         done += bytesRead;
       }
       return result;
+    };
+    const stream = async function* (start, end) {
+      for (let at = start; at <= end; at += 524288) yield await read(at, Math.min(524288, end - at + 1));
     };
     const header = await read(0, 256);
     const u32 = (at) => header.readUInt32LE(at);
@@ -150,11 +157,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark } = {}) {
     indexHeader.fill(0, 80, 112);
     indexHash.update(indexHeader);
     if (queryBytes > 128)
-      for await (const chunk of createReadStream(path, {
-        start: queryOffset + 128,
-        end: queryOffset + queryBytes - 1,
-        signal
-      }))
+      for await (const chunk of stream(queryOffset + 128, queryOffset + queryBytes - 1))
         indexHash.update(chunk);
     if (indexHash.digest("hex") !== query.subarray(80, 112).toString("hex"))
       throw new Error("Query index content hash mismatch");
@@ -214,9 +217,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark } = {}) {
     const zeroedHeader = Buffer.from(header);
     zeroedHeader.fill(0, 176, 208);
     metadataHash.update(zeroedHeader);
-    if (prefix > 256)
-      for await (const bytes of createReadStream(path, { start: 256, end: prefix - 1, signal }))
-        metadataHash.update(bytes);
+    if (prefix > 256) for await (const bytes of stream(256, prefix - 1)) metadataHash.update(bytes);
     if (metadataHash.digest("hex") !== result.productHash) throw new Error("Pack metadata identity mismatch");
     for (let asset = 0; asset < result.assetCount; asset++) {
       const record = await read(u64(72) + asset * 128, 128);
@@ -466,6 +467,6 @@ export async function inspectGeometryPack(path, { signal, blob, remark } = {}) {
     }
     return result;
   } finally {
-    await file.close();
+    await file?.close();
   }
 }

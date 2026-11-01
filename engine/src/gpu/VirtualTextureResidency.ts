@@ -1,7 +1,12 @@
+import { imagePlaneConstant } from "../assets/ImageTextureProduct.js";
 import type { ImageTextureSource } from "../assets/ImageTextureSource.js";
 import type { ImageTextureLease } from "../assets/codec/ImageTexturePreparation.js";
 import type { ImagePagePlan, ImageTailPlan } from "../assets/ImageTexturePages.js";
-import { imageGpuFormat, type ImageTextureTranscoder, type ImageRecordCommand } from "./ImageTextureTranscoder.js";
+import {
+  imageGpuFormat,
+  type ImageTextureTranscoder,
+  type ImageRecordCommand
+} from "./ImageTextureTranscoder.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 import {
@@ -208,10 +213,7 @@ export class VirtualTextureResidency {
 
   /** Cold source publication. Every profile has independent border identity;
    * the allocator provides contiguous mip domains without truncating IDs. */
-  stage(
-    source: ImageTextureSource,
-    command: GPUCommandContext
-  ): ReadonlyMap<number, VirtualTextureRoute> {
+  stage(source: ImageTextureSource, command: GPUCommandContext): ReadonlyMap<number, VirtualTextureRoute> {
     const known = this.sources.get(source);
     if (known) {
       if (!known.live) {
@@ -220,8 +222,13 @@ export class VirtualTextureResidency {
       return known.routes;
     }
     const profiles = source.directory.planes;
-    const tails = new Map(profiles.flatMap((plane, index) =>
-      plane.mode === "virtual" ? [[index, source.pages.tail(index)] as const] : []));
+    const tails = new Map(
+      profiles.flatMap((plane, index) =>
+        plane.mode === "virtual" && !imagePlaneConstant(plane)
+          ? [[index, source.pages.tail(index)] as const]
+          : []
+      )
+    );
     let count = 0;
     let routeBytes = 0;
     let cpuBytes = 0;
@@ -277,8 +284,13 @@ export class VirtualTextureResidency {
           const height = Math.max(1, Math.floor(source.directory.height / 2 ** mip));
           const gridWidth = Math.ceil(width / 128);
           if (mip > tail.first) {
-            mips.push({ width, height, gridWidth: 1, base: tailId,
-              origin: tail.levels[mip - tail.first]!.origin });
+            mips.push({
+              width,
+              height,
+              gridWidth: 1,
+              base: tailId,
+              origin: tail.levels[mip - tail.first]!.origin
+            });
             continue;
           }
           const base = next;
@@ -289,10 +301,23 @@ export class VirtualTextureResidency {
             const x = tile % gridWidth;
             const y = Math.floor(tile / gridWidth);
             pages.push({
-              id: next++, plan: source.pages.page(index, mip, x, y),
-              ...(pinned ? { tail } : {}), source: record, profile: index, level: mip,
-              x, y, pool, pinned, parents: [], refs: 0, slot: VT_MISSING,
-              generation: 0, lastUsed: -1, attempts: 0, everResident: false
+              id: next++,
+              plan: source.pages.page(index, mip, x, y),
+              ...(pinned ? { tail } : {}),
+              source: record,
+              profile: index,
+              level: mip,
+              x,
+              y,
+              pool,
+              pinned,
+              parents: [],
+              refs: 0,
+              slot: VT_MISSING,
+              generation: 0,
+              lastUsed: -1,
+              attempts: 0,
+              everResident: false
             });
           }
           mips.push({ width, height, gridWidth, base, origin: [0, 0] });
@@ -409,11 +434,15 @@ export class VirtualTextureResidency {
         for (const level of page.tail.levels) {
           const leases = await source.readPage(level.page, combined, 0);
           try {
-            if (!record.live || publication.closed || this.stopped) throw new Error("VT bootstrap was cancelled");
+            if (!record.live || publication.closed || this.stopped)
+              throw new Error("VT bootstrap was cancelled");
             await batch((command) => {
-              if (!record.live || publication.closed || this.stopped) throw new Error("VT bootstrap was cancelled before recording");
+              if (!record.live || publication.closed || this.stopped)
+                throw new Error("VT bootstrap was cancelled before recording");
               if (this.transcoder.recordTailLevel(command, leases, level, destination) !== "recorded") {
-                throw new RangeError("One complete protected tail level cannot fit an empty preparation batch");
+                throw new RangeError(
+                  "One complete protected tail level cannot fit an empty preparation batch"
+                );
               }
               this.countImageUpload(page, leases, level.width, level.height);
             });
@@ -613,7 +642,10 @@ export class VirtualTextureResidency {
         slot = victim.slot;
       }
       try {
-        if (this.transcoder.recordPage(command, page.ready!, page.plan, this.destination(page, slot)) === "needs-drain") {
+        if (
+          this.transcoder.recordPage(command, page.ready!, page.plan, this.destination(page, slot)) ===
+          "needs-drain"
+        ) {
           if (!victim) page.pool.free.push(slot);
           break;
         }
@@ -682,13 +714,20 @@ export class VirtualTextureResidency {
   }
   /** Cumulative recorded work, including commands later aborted. Input upload
    * bytes and tight final texture copies are distinct from padded GPU scratch. */
-  private countImageUpload(page: Page, leases: readonly ImageTextureLease[], width: number, height: number): void {
+  private countImageUpload(
+    page: Page,
+    leases: readonly ImageTextureLease[],
+    width: number,
+    height: number
+  ): void {
     for (const lease of leases) {
       this.uploadedBytes += lease.item.decodedBytes;
     }
     const format = page.pool.texture.format;
-    this.physicalCopyBytes += format === "r8unorm" ? width * height
-      : Math.ceil(width / 4) * Math.ceil(height / 4) * (format === "bc4-r-unorm" ? 8 : 16);
+    this.physicalCopyBytes +=
+      format === "r8unorm"
+        ? width * height
+        : Math.ceil(width / 4) * Math.ceil(height / 4) * (format === "bc4-r-unorm" ? 8 : 16);
   }
   private observe(value: VirtualTextureObservation<readonly (Page | undefined)[]>, query = false): void {
     if (this.stopped) return;
@@ -925,13 +964,26 @@ export class VirtualTextureResidency {
     while (this.batches.size < 4 && pending.length) {
       const first = pending.shift()!;
       const pages = [first];
-      const batch: Batch = { view: this.view, controller: new AbortController(), pages, leases: null, remaining: 1 };
+      const batch: Batch = {
+        view: this.view,
+        controller: new AbortController(),
+        pages,
+        leases: null,
+        remaining: 1
+      };
       this.batches.add(batch);
       first.pending = batch;
-      void first.source.source.readPage(first.plan, batch.controller.signal)
+      void first.source.source
+        .readPage(first.plan, batch.controller.signal)
         .then((leases) => {
-          if (!this.batches.has(batch) || this.stopped || batch.controller.signal.aborted ||
-              !first.source.live || !this.admitted.has(first) || first.pending !== batch) {
+          if (
+            !this.batches.has(batch) ||
+            this.stopped ||
+            batch.controller.signal.aborted ||
+            !first.source.live ||
+            !this.admitted.has(first) ||
+            first.pending !== batch
+          ) {
             for (const lease of leases) lease.close();
             if (first.pending === batch) this.discard(first);
             return;
@@ -992,7 +1044,11 @@ export class VirtualTextureResidency {
     }
     // A hidden batch can still own a tail destination after publication aborts.
     // Settle the producer first, then fence its final queue prefix before reuse.
-    const producerStopped = record.bootstrap?.then(() => undefined, () => undefined) ?? Promise.resolve();
+    const producerStopped =
+      record.bootstrap?.then(
+        () => undefined,
+        () => undefined
+      ) ?? Promise.resolve();
     record.retirement = Promise.all([producerStopped, completion])
       .then(() => this.graphics.device.queue.onSubmittedWorkDone())
       .then(() => this.remove(record));
@@ -1056,8 +1112,11 @@ export class VirtualTextureResidency {
     const category = (value: GPUTextureFormat) =>
       value === "bc4-r-unorm" || value === "r8unorm" ? "scalar" : value.endsWith("srgb") ? "color" : "linear";
     const group = category(format);
-    const budget = scalar ? this.settings.scalarBytes
-      : group === "color" ? this.settings.colorBytes : this.settings.linearBytes;
+    const budget = scalar
+      ? this.settings.scalarBytes
+      : group === "color"
+        ? this.settings.colorBytes
+        : this.settings.linearBytes;
     let allocated = 0;
     for (const [otherFormat, pool] of this.pools) {
       if (category(otherFormat) === group) allocated += pool.bytes;
@@ -1172,8 +1231,13 @@ export class VirtualTextureResidency {
     }
   }
   private destination(page: Page, slot: number) {
-    return { texture: page.pool.texture, mip: 0, layer: Math.floor(slot / 256),
-      x: (slot % 16) * 144, y: Math.floor((slot % 256) / 16) * 144 };
+    return {
+      texture: page.pool.texture,
+      mip: 0,
+      layer: Math.floor(slot / 256),
+      x: (slot % 16) * 144,
+      y: Math.floor((slot % 256) / 16) * 144
+    };
   }
   state() {
     let pending = 0;
@@ -1202,8 +1266,10 @@ export class VirtualTextureResidency {
     let residentBytes = 0;
     let pinnedBytes = 0;
     for (const page of this.resident) {
-      const bytes = page.pool.texture.format === "r8unorm" ? 144 * 144
-        : 36 * 36 * (page.pool.texture.format === "bc4-r-unorm" ? 8 : 16);
+      const bytes =
+        page.pool.texture.format === "r8unorm"
+          ? 144 * 144
+          : 36 * 36 * (page.pool.texture.format === "bc4-r-unorm" ? 8 : 16);
       residentBytes += bytes;
       if (page.pinned) {
         pinnedBytes += bytes;

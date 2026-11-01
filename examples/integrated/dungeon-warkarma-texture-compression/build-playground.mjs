@@ -4,6 +4,9 @@ import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { composeAssetReleases } from "../../../engine/tools/compose-asset-releases.mjs";
+import { verifyAssetRelease } from "../../../engine/tools/asset-package-planner.mjs";
+import { readBlob } from "../../../engine/tools/asset-release-accounting.mjs";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 
 const demo = fileURLToPath(new URL("./", import.meta.url));
@@ -12,7 +15,7 @@ const require = createRequire(resolve(root, "engine/package.json"));
 const { mat4, vec3 } = require("gl-matrix");
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
-const sourceBytes = await readFile(resolve(demo, "assets/dungeon_warkarma.glb"));
+const sourceBytes = await readFile(resolve(root, "examples/assets/three/rendering-lab/dungeon_warkarma.glb"));
 const source = JSON.parse(sourceBytes.subarray(20, 20 + sourceBytes.readUInt32LE(12)));
 const min = [Infinity, Infinity, Infinity],
   max = [-Infinity, -Infinity, -Infinity];
@@ -296,95 +299,27 @@ binHeader.writeUInt32LE(0x004e4942, 4);
 const input = resolve(demo, "assets/playground.glb"),
   output = resolve(root, ".local/models/dungeon-playground-cooked");
 const dungeonRoot = resolve(demo, "assets/cooked");
-const dungeon = await readJson(resolve(dungeonRoot, "scene.materials.json"));
+const closure = await verifyAssetRelease(dungeonRoot);
+const dungeon = JSON.parse(await readBlob(dungeonRoot, closure.rows, closure.root.scene));
 await writeFile(input, Buffer.concat([header, jsonChunk, binHeader, binary]));
 const cook = spawnSync(
   process.execPath,
-  [resolve(root, "engine/tools/cook-offline-scene.mjs"), input, output, "4",
-    ...(dungeon.evidence?.cookMode === "fixed" ? ["--fixed"] : [])],
+  [
+    resolve(root, "engine/tools/cook-offline-scene.mjs"),
+    input,
+    output,
+    "4",
+    ...(dungeon.evidence.cookMode === "fixed" ? ["--fixed"] : [])
+  ],
   { cwd: root, stdio: "inherit", windowsHide: true }
 );
 if (cook.status !== 0) throw new Error(`Playground cook failed: ${cook.status}`);
-
 const destination = resolve(output, "composed");
-await mkdir(destination, { recursive: true });
-const playground = await readJson(resolve(output, "scene.materials.json"));
-if (dungeon.schema !== "eengine-image-scene-materials-v2" || playground.schema !== dungeon.schema) {
-  throw new Error("Playground composition requires schema4 image scenes; recook in E5");
-}
-const dungeonScene = await readJson(resolve(dungeonRoot, dungeon.geometryManifest));
-const playgroundScene = await readJson(resolve(output, playground.geometryManifest));
-if (dungeonScene.instanceSemantics !== playgroundScene.instanceSemantics)
-  throw new Error("Scene semantics mismatch");
-await publishScenePackage(dungeonRoot, resolve(destination, "dungeon"));
-for (const pack of playgroundScene.packs)
-  await copyFile(resolve(output, pack.uri), resolve(destination, pack.uri));
-const scene = {
-  schema: dungeonScene.schema,
-  instanceSemantics: dungeonScene.instanceSemantics,
-  packs: [...dungeonScene.packs.map((p) => ({ ...p, uri: `dungeon/${p.uri}` })), ...playgroundScene.packs],
-  assets: [
-    ...dungeonScene.assets,
-    ...playgroundScene.assets.map((a) => ({ ...a, pack: a.pack + dungeonScene.packs.length }))
-  ],
-  instances: [
-    ...dungeonScene.instances,
-    ...playgroundScene.instances.map((i) => ({ ...i, asset: i.asset + dungeonScene.assets.length }))
-  ]
+const framing = {
+  center: focusMin.map((value, axis) => (value + focusMax[axis]) / 2),
+  radius: Math.hypot(...focusMax.map((value, axis) => (value - focusMin[axis]) / 2))
 };
-const sceneBytes = Buffer.from(JSON.stringify(scene, null, 2) + "\n");
-const frameCenter = focusMin.map((value, axis) => (value + focusMax[axis]) / 2);
-const frameRadius = Math.hypot(...focusMax.map((value, axis) => (value - focusMin[axis]) / 2));
-const manifest = {
-  ...dungeon,
-  source: {
-    ...dungeon.source,
-    path: "dungeon_warkarma.glb + playground.glb",
-    bytes: dungeon.source.bytes + playground.source.bytes,
-    sha256: hash(Buffer.concat([sourceBytes, await readFile(input)])),
-    triangles: dungeon.source.triangles + playground.source.triangles,
-    meshes: dungeon.source.meshes + playground.source.meshes,
-    primitives: dungeon.source.primitives + playground.source.primitives,
-    materials: dungeon.source.materials + playground.source.materials,
-    cookedImages: dungeon.source.cookedImages + playground.source.cookedImages
-  },
-  geometryManifest: `scene-${hash(sceneBytes)}.oescene`,
-  geometryManifestHash: hash(sceneBytes),
-  gltf: { ...dungeon.gltf, materials: [...dungeon.gltf.materials, ...playground.gltf.materials] },
-  bindings: [
-    ...dungeon.bindings.map((b) =>
-      Object.fromEntries(
-        Object.entries(b).map(([key, value]) => [key, { ...value, uri: `dungeon/${value.uri}` }])
-      )
-    ),
-    ...playground.bindings
-  ],
-  products: dungeon.products.map((p) => ({
-    ...p, uri: `dungeon/${p.uri}`, receipt: `dungeon/${p.receipt}`,
-    ...(p.searchReport ? { searchReport: `dungeon/${p.searchReport}` } : {})
-  })),
-  instanceMaterials: [
-    ...dungeon.instanceMaterials,
-    ...playground.instanceMaterials.map((i) => i + dungeon.gltf.materials.length)
-  ],
-  instanceProfiles: [...dungeon.instanceProfiles, ...playground.instanceProfiles],
-  framing: { center: frameCenter, radius: frameRadius },
-  playground: { seed: "0x5741524b", counts, groundSize: planeSize, floor, dungeonBounds: { min, max } }
-};
-await writeFile(resolve(destination, manifest.geometryManifest), sceneBytes);
-const pendingManifest = resolve(destination, `scene.materials.json.${process.pid}.partial`);
-await writeFile(pendingManifest, JSON.stringify(manifest, null, 2) + "\n");
-await rename(pendingManifest, resolve(destination, "scene.materials.json"));
+const playground = { seed: "0x5741524b", counts, groundSize: planeSize, floor, dungeonBounds: { min, max } };
+await composeAssetReleases([dungeonRoot, output], destination, { framing, playground });
 await publishScenePackage(destination, resolve(demo, "assets/playground-cooked"));
-console.log(
-  JSON.stringify(
-    {
-      playground: manifest.playground,
-      framing: manifest.framing,
-      triangles: manifest.source.triangles,
-      materials: manifest.source.materials
-    },
-    null,
-    2
-  )
-);
+console.log(JSON.stringify({ playground, framing }, null, 2));

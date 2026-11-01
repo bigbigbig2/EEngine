@@ -1,5 +1,9 @@
 import { attachTriangleQuerySection } from "../helpers/geometry-query-fixture.mjs";
-import { writeTriangleProductPage, TRIANGLE_PRODUCT_PAYLOAD_BYTES } from "../helpers/geometry-product-fixture.mjs";
+import {
+  writeTriangleProductPage,
+  TRIANGLE_PRODUCT_PAYLOAD_BYTES,
+  triangleProductFixture
+} from "../helpers/geometry-product-fixture.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
@@ -17,77 +21,7 @@ const { resolveGeometryProductAssetFromHeapV1, unpackGeometryProductMetadataHeap
 );
 
 function makeFixture() {
-  const page = writeTriangleProductPage(new Uint8Array(262144));
-  const hash = createHash("sha256").update(page).digest();
-  const asset = new Uint8Array(128);
-  const av = new DataView(asset.buffer);
-  asset.fill(1, 0, 32);
-  for (const [at, value] of [
-    [72, 0],
-    [76, 1],
-    [80, 0],
-    [84, 1],
-    [88, 0],
-    [92, 1],
-    [96, 0],
-    [100, 1],
-    [104, 1],
-    [108, 1],
-    [112, 1],
-    [116, 0],
-  ])
-    av.setUint32(at, value, true);
-  for (const [at, value] of [
-    [32, 0],
-    [36, 0],
-    [37, 0],
-    [38, 1],
-  ])
-    av.setFloat32(at, value, true);
-  const hierarchy = new Uint8Array(48);
-  const hv = new DataView(hierarchy.buffer);
-  hv.setFloat32(12, 1, true);
-  hv.setUint32(44, 1, true);
-  const groups = new Uint8Array(16);
-  const gv = new DataView(groups.buffer);
-  gv.setUint32(8, TRIANGLE_PRODUCT_PAYLOAD_BYTES, true);
-  gv.setUint32(12, 1, true);
-  const pages = new Uint8Array(32);
-  pages.set(hash.subarray(0, 16));
-  const pv = new DataView(pages.buffer);
-  pv.setUint32(20, 1, true);
-  const formats = new Uint8Array(16);
-  const fv = new DataView(formats.buffer);
-  fv.setUint16(0, 16, true);
-  fv.setUint16(2, 3, true);
-  fv.setUint8(5, 12);
-  fv.setUint8(10, 2);
-  for (let channel = 6; channel < 10; channel++) {
-    fv.setUint8(channel, 255);
-  }
-  const descriptor = {
-    schemaVersion: 3,
-    productId: new Uint8Array(32).fill(2),
-    revision: 0,
-    producerKind: "offline-native",
-    producerId: "fixture",
-    producerVersion: "1",
-    sourceIdentityKind: "session",
-    sourceIdentityHash: new Uint8Array(32).fill(3),
-    recipeHash: new Uint8Array(32).fill(4),
-    runtimeProfile: "eengine-vg-v3-soa4-query3",
-    decodedPageBytes: 262144,
-    assetRecords: asset,
-    rootNodeIds: new Uint32Array([0]),
-    hierarchyNodes: hierarchy,
-    groupDirectory: groups,
-    pageRecords: pages,
-    bootstrapPageIds: new Uint32Array([0]),
-    vertexFormats: formats,
-    activationPageIds: new Uint32Array([0]),
-  };
-  attachTriangleQuerySection(descriptor);
-  return { descriptor, page };
+  return triangleProductFixture();
 }
 
 test("GeometryProductAdmission exposes explicit activation states and rollback", async () => {
@@ -101,7 +35,7 @@ test("GeometryProductAdmission exposes explicit activation states and rollback",
         d,
         destroy() {
           this.destroyed = true;
-        },
+        }
       };
       buffers.push(b);
       return b;
@@ -114,11 +48,11 @@ test("GeometryProductAdmission exposes explicit activation states and rollback",
           bytes: new Uint8Array(
             data.buffer ?? data,
             data.byteOffset ?? 0,
-            data.byteLength ?? data.byteLength,
-          ).slice(),
+            data.byteLength ?? data.byteLength
+          ).slice()
         });
-      },
-    },
+      }
+    }
   };
   let released = false;
   const source = {
@@ -129,13 +63,14 @@ test("GeometryProductAdmission exposes explicit activation states and rollback",
         revision: 0,
         pageId,
         decodedHash128: descriptor.pageRecords.slice(0, 16),
-        decodedPageHash128: descriptor.pageRecords.slice(0, 16),
+        decodedPageHash128: new Uint8Array(createHash("sha256").update(page).digest().subarray(0, 16)),
         bytes: page.slice().buffer,
+        queryBytes: descriptor.queryPages[0].slice().buffer
       };
     },
     release() {
       released = true;
-    },
+    }
   };
   const admission = new GeometryProductAdmission(device);
   const transaction = admission.offer(source);
@@ -144,12 +79,11 @@ test("GeometryProductAdmission exposes explicit activation states and rollback",
   assert.equal(transaction.state, "active");
   assert.equal(admission.evidence().active, 1);
   const productWrites = writes.filter(
-    (write) =>
-      write.buffer === transaction.residency.bindings().productTable && write.bytes.byteLength === 64,
+    (write) => write.buffer === transaction.residency.bindings().productTable && write.bytes.byteLength === 64
   );
   assert.deepEqual(
     productWrites.map((write) => new DataView(write.bytes.buffer).getUint32(4, true)),
-    [1],
+    [1]
   );
   transaction.beginRetire();
   transaction.retire();
@@ -175,11 +109,11 @@ test("non-zero ProductTableSlot addresses the matching sparse table record", asy
           bytes: new Uint8Array(
             data.buffer ?? data,
             data.byteOffset ?? 0,
-            data.byteLength ?? data.byteLength,
-          ).slice(),
+            data.byteLength ?? data.byteLength
+          ).slice()
         });
-      },
-    },
+      }
+    }
   };
   const source = () => ({
     descriptor,
@@ -189,11 +123,12 @@ test("non-zero ProductTableSlot addresses the matching sparse table record", asy
         revision: 0,
         pageId,
         decodedHash128: descriptor.pageRecords.slice(0, 16),
-        decodedPageHash128: descriptor.pageRecords.slice(0, 16),
+        decodedPageHash128: new Uint8Array(createHash("sha256").update(page).digest().subarray(0, 16)),
         bytes: page.slice().buffer,
+        queryBytes: descriptor.queryPages[0].slice().buffer
       };
     },
-    release() {},
+    release() {}
   });
   const admission = new GeometryProductAdmission(device);
   admission.offer(source()).cancel();
@@ -211,7 +146,7 @@ test("non-zero ProductTableSlot addresses the matching sparse table record", asy
   assert.equal(new DataView(heap.buffer).getUint32(64, true), 0);
   assert.deepEqual(
     resolveGeometryProductAssetFromHeapV1(heap, 0, transaction.generation)?.productTableSlot,
-    1,
+    1
   );
   transaction.beginRetire();
   transaction.retire();
@@ -227,12 +162,12 @@ test("activation page failure rolls back GPU ownership and releases Provider exa
         d,
         destroy() {
           this.destroyed = true;
-        },
+        }
       };
       buffers.push(buffer);
       return buffer;
     },
-    queue: { writeBuffer() {} },
+    queue: { writeBuffer() {} }
   };
   let releaseCount = 0;
   const transaction = new GeometryProductAdmission(device).offer({
@@ -242,7 +177,7 @@ test("activation page failure rolls back GPU ownership and releases Provider exa
     },
     release() {
       releaseCount++;
-    },
+    }
   });
   await assert.rejects(transaction.activate(), /source failed/);
   assert.equal(transaction.state, "failed");
@@ -260,7 +195,7 @@ test("cancel during asynchronous activation prevents late Product publication", 
         d,
         destroy() {
           this.destroyed = true;
-        },
+        }
       };
     },
     queue: {
@@ -271,11 +206,11 @@ test("cancel during asynchronous activation prevents late Product publication", 
           bytes: new Uint8Array(
             data.buffer ?? data,
             data.byteOffset ?? 0,
-            data.byteLength ?? data.byteLength,
-          ).slice(),
+            data.byteLength ?? data.byteLength
+          ).slice()
         });
-      },
-    },
+      }
+    }
   };
   let finishRead;
   const readPending = new Promise((resolve) => {
@@ -284,7 +219,9 @@ test("cancel during asynchronous activation prevents late Product publication", 
   let releaseCount = 0;
   let receivedSignal;
   let signalReadStarted;
-  const readStarted = new Promise((resolve) => { signalReadStarted = resolve; });
+  const readStarted = new Promise((resolve) => {
+    signalReadStarted = resolve;
+  });
   const admission = new GeometryProductAdmission(device);
   const transaction = admission.offer({
     descriptor,
@@ -297,13 +234,14 @@ test("cancel during asynchronous activation prevents late Product publication", 
         revision: 0,
         pageId,
         decodedHash128: descriptor.pageRecords.slice(0, 16),
-        decodedPageHash128: descriptor.pageRecords.slice(0, 16),
+        decodedPageHash128: new Uint8Array(createHash("sha256").update(page).digest().subarray(0, 16)),
         bytes: page.slice().buffer,
+        queryBytes: descriptor.queryPages[0].slice().buffer
       };
     },
     release() {
       releaseCount++;
-    },
+    }
   });
   const activation = transaction.activate();
   await Promise.race([
@@ -321,9 +259,9 @@ test("cancel during asynchronous activation prevents late Product publication", 
   assert.equal(releaseCount, 1);
   assert.equal(
     writes.filter(
-      (write) => write.bytes.byteLength === 64 && new DataView(write.bytes.buffer).getUint32(4, true) === 1,
+      (write) => write.bytes.byteLength === 64 && new DataView(write.bytes.buffer).getUint32(4, true) === 1
     ).length,
-    0,
+    0
   );
 });
 
@@ -343,15 +281,16 @@ function fakeDevice() {
           bytes: new Uint8Array(
             data.buffer ?? data,
             data.byteOffset ?? 0,
-            data.byteLength ?? data.byteLength,
-          ).slice(),
+            data.byteLength ?? data.byteLength
+          ).slice()
         });
-      },
-    },
+      }
+    }
   };
 }
 
 function sourceFor(descriptor, page, { fail = false } = {}) {
+  attachTriangleQuerySection(descriptor, page);
   let released = 0;
   return {
     descriptor,
@@ -363,8 +302,9 @@ function sourceFor(descriptor, page, { fail = false } = {}) {
         revision: descriptor.revision,
         pageId,
         decodedHash128: descriptor.pageRecords.slice(0, 16),
-        decodedPageHash128: descriptor.pageRecords.slice(0, 16),
+        decodedPageHash128: new Uint8Array(createHash("sha256").update(page).digest().subarray(0, 16)),
         bytes: page.slice().buffer,
+        queryBytes: descriptor.queryPages[0].slice().buffer
       };
     },
     release() {
@@ -372,7 +312,7 @@ function sourceFor(descriptor, page, { fail = false } = {}) {
     },
     get released() {
       return released;
-    },
+    }
   };
 }
 
@@ -402,7 +342,7 @@ test("failed richer revision leaves the previous active revision published", asy
     ...richer.descriptor,
     productId: first.descriptor.productId.slice(),
     revision: 1,
-    replaces: { productId: first.descriptor.productId.slice(), revision: first.descriptor.revision },
+    replaces: { productId: first.descriptor.productId.slice(), revision: first.descriptor.revision }
   };
   const device = fakeDevice(),
     oldSource = sourceFor(first.descriptor, first.page),
@@ -430,7 +370,7 @@ test("successful replacement switches active generation before retiring the old 
     ...richer.descriptor,
     productId: first.descriptor.productId.slice(),
     revision: 1,
-    replaces: { productId: first.descriptor.productId.slice(), revision: first.descriptor.revision },
+    replaces: { productId: first.descriptor.productId.slice(), revision: first.descriptor.revision }
   };
   const device = fakeDevice(),
     oldSource = sourceFor(first.descriptor, first.page),
@@ -494,13 +434,16 @@ test("controller cancellation aborts the in-flight activation and releases its s
         revision: 0,
         pageId,
         decodedHash128: fixture.descriptor.pageRecords.slice(0, 16),
-        decodedPageHash128: fixture.descriptor.pageRecords.slice(0, 16),
+        decodedPageHash128: new Uint8Array(
+          createHash("sha256").update(fixture.page).digest().subarray(0, 16)
+        ),
         bytes: fixture.page.slice().buffer,
+        queryBytes: fixture.descriptor.queryPages[0].slice().buffer
       };
     },
     release() {
       releaseCount++;
-    },
+    }
   };
   async function* provider() {
     yield source;
@@ -530,13 +473,16 @@ test("active Product recovery rebuilds GPU residency without releasing the CPU s
         revision: 0,
         pageId,
         decodedHash128: fixture.descriptor.pageRecords.slice(0, 16),
-        decodedPageHash128: fixture.descriptor.pageRecords.slice(0, 16),
+        decodedPageHash128: new Uint8Array(
+          createHash("sha256").update(fixture.page).digest().subarray(0, 16)
+        ),
         bytes: fixture.page.slice().buffer,
+        queryBytes: fixture.descriptor.queryPages[0].slice().buffer
       };
     },
     release() {
       this.released = (this.released ?? 0) + 1;
-    },
+    }
   };
   async function* provider() {
     yield source;
@@ -561,7 +507,7 @@ test("Product recovery disposes superseded GPU revisions before rebuilding the a
     ...richer.descriptor,
     productId: first.descriptor.productId.slice(),
     revision: 1,
-    replaces: { productId: first.descriptor.productId.slice(), revision: 0 },
+    replaces: { productId: first.descriptor.productId.slice(), revision: 0 }
   };
   const oldSource = sourceFor(first.descriptor, first.page),
     nextSource = sourceFor(richer.descriptor, richer.page);
@@ -587,7 +533,7 @@ test("candidate mapping/submit failure after cut fill preserves the old active g
       ...richer.descriptor,
       productId: first.descriptor.productId.slice(),
       revision: 1,
-      replaces: { productId: first.descriptor.productId.slice(), revision: 0 },
+      replaces: { productId: first.descriptor.productId.slice(), revision: 0 }
     };
     const oldSource = sourceFor(first.descriptor, first.page),
       nextSource = sourceFor(richer.descriptor, richer.page);
@@ -622,7 +568,7 @@ test("concurrent candidate cancellation cannot publish or release the old Produc
     ...richer.descriptor,
     productId: first.descriptor.productId.slice(),
     revision: 1,
-    replaces: { productId: first.descriptor.productId.slice(), revision: 0 },
+    replaces: { productId: first.descriptor.productId.slice(), revision: 0 }
   };
   const oldSource = sourceFor(first.descriptor, first.page),
     nextSource = sourceFor(richer.descriptor, richer.page);
@@ -661,7 +607,7 @@ test("GPUBuffer capacity is device-global while candidate and old revision share
   const owners = [];
   for (let index = 0; index < 3; index++) {
     const transaction = new GeometryProductAdmission(device).offer(
-      sourceFor(fixture.descriptor, fixture.page),
+      sourceFor(fixture.descriptor, fixture.page)
     );
     await transaction.activate();
     owners.push(transaction);
@@ -670,7 +616,10 @@ test("GPUBuffer capacity is device-global while candidate and old revision share
   assert.equal(before.allocations, 1);
   assert.equal(before.metadataAllocations, 3);
   assert.equal(before.allocatedBytes, 4 * 1024 * 1024);
-  assert.throws(() => reserveGeometryProductGpuBytes(device, 125 * 1024 * 1024, 128 * 1024 * 1024), /capacity budget exceeded/);
+  assert.throws(
+    () => reserveGeometryProductGpuBytes(device, 125 * 1024 * 1024, 128 * 1024 * 1024),
+    /capacity budget exceeded/
+  );
   const candidate = new GeometryProductAdmission(device).offer(sourceFor(fixture.descriptor, fixture.page));
   await candidate.activate();
   assert.equal(candidate.residency.bindings().banks[0], owners[0].residency.bindings().banks[0]);

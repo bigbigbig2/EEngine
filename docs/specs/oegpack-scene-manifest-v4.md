@@ -9,17 +9,17 @@ verifies:
 ---
 # OEGPACK Scene Manifest V4（`scene.oescene`）
 
-Status: candidate
-Owners: Native Offline Cooker（`tools/asset-core`）负责写入；Runtime Offline 路线（`load_oegpack_product` + `createOegPackSceneSource`）负责读取。
+Status: compiler intermediate / low-level authoring contract
+Owners: Native Offline Cooker（`tools/asset-core`）与离线编译步骤负责写入。正常离线发布与应用加载使用[Asset Release V1](offline-asset-release-v1.md)的Scene/Model/Instance产品及`loadAssetRelease`；本格式不再是发布根。低级OEGPACK authoring/provider仍可显式读取其索引，不构成旧发布格式兼容路径。
 
 ## 目的与所有权
 
-Native Offline Cooker 在写出一个或多个 `.oegpack` 的同时写出一份 `scene.oescene`。它把「这次 cook 覆盖了哪些 pack / 哪些 asset / 这些 asset 在场景里怎么摆放」冻成一个纯索引清单，供 Runtime 在 Geometry Product admission **之前** 构造 `VirtualGeometrySceneSource`。
+Native Offline Cooker 在写出一个或多个 `.oegpack` 的同时写出一份 `scene.oescene`。它把这次编译的pack、asset和placement保存为中间索引，后续编译步骤生成有限Model字典、cell目录及列式Instance块，再由统一Planner发布。
 
 所有权边界：
 
 - 生产者：Native Offline Cooker（`tools/asset-core`）。
-- 消费者：Runtime Offline 路线（`load_oegpack_product` + `createOegPackSceneSource`）。
+- 消费者：`compileAssetRelease`及显式低级OEGPACK authoring/provider；正常应用消费Release产品。
 - 本文件不携带 GPU 状态、物理地址、文件 offset、Page payload、Group/Meshlet 内容或材质 PBR 字段。Page Directory 只存在于 `.oegpack` 的 binary metadata 中。
 
 ## Contract

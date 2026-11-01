@@ -20,6 +20,15 @@ export interface CookedRangeSpan {
   readonly offset: bigint;
   readonly bytes: number;
   readonly pageIds: readonly number[];
+  readonly locations?: readonly {
+    readonly pageId: number;
+    readonly url: string;
+    readonly offset: string;
+    readonly bytes: number;
+    readonly queryUrl?: string;
+    readonly queryOffset?: string;
+    readonly geometryBytes?: number;
+  }[];
 }
 
 export interface CookedTaskHeader {

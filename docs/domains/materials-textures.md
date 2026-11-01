@@ -13,6 +13,8 @@ verifies:
     - engine/src/assets/ImageTexturePages.ts
     - engine/src/assets/PcMaterialTextures.ts
     - engine/src/assets/ImageTextureProduct.ts
+    - engine/src/assets/ImageTexturePayload.ts
+    - engine/src/assets/MaterialProduct.ts
     - engine/tools/cook-offline-scene.mjs
     - engine/tests/contract/offline-cook-semantics.test.mjs
     - engine/tests/oracle/offline-material-alpha-gpu.mjs
@@ -39,7 +41,9 @@ verifies:
 
 2026-10-20：本页只记录当前源码ownership，不代表最终集成通过或性能资格。唯一目标和阶段要求由[文档导航](../README.md)指向的设计/执行决定；不再把旧BC网络产品事实写成当前实现。
 
-普通与VT共用schema4图片目录和`ImageTextureSource`。目录/recipe/来源身份、逻辑mip、semantic/target、image/exact item由`ImageTextureProduct`定义；`ImageTexturePages`拥有immutable空间索引和完整页依赖。`Texture.fromImageSource`是cooked纹理入口，不再提供旧Product/tiled factory。source只拥有准备session，不创建长期GPU资源，close退休其CPU工作。
+普通与VT共用schema5图片目录和`ImageTextureSource`。目录/recipe/来源身份、逻辑mip、semantic/target、image/exact Blob由`ImageTextureProduct`定义；位置由`ImageTexturePayload`绑定source，`ImageTexturePages`拥有immutable空间索引和完整页依赖。`Texture.fromImageSource`是cooked纹理入口。source只拥有准备session，不创建长期GPU资源，close退休其CPU工作。稳定产品合同见[Asset Release V1](../specs/offline-asset-release-v1.md)。
+
+2026-11-02：全消费mip常量plane不存payload、不分配/上传texture，由冷native图编译折叠；live R/RG分别走原BC4/BC5，logical channelMap在图编译恢复。exact保留bit-exact R8，constant/raw/Zstd独立选择，复用既有Zstd WASM；图片item Worker协议7、几何仍6。interior与sampler/address分离，VT view按真实border地址区分身份；本地import view保留原payload/session寿命。`MaterialProduct`分别intern Definition/F32参数/texture binding/sampler/transform，Standard实例仍可修改原参数，custom仍是原AppearanceGraph，没有新VM。实际检查及资格边界只读[执行§18](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p1-release-results)。
 
 `CookedAssetPreparation`和现有`AssetWorkerPool`统一拥有IO、Worker、credit和image/exact receipt；不另建图片线程池。离线工具从canonical生成AVIF，合法Web输入经新冷导入成为图片item；canonical重采样和KTX冷输入解码是新链依赖，不是最终BC产品直接上传。几何已切为OEGPACK5/Query4/source-exact SoA4与Worker协议6，Zstd完整decoder由同一准备链按需加载，不保留旧几何ABI入口。
 

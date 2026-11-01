@@ -15,7 +15,7 @@ export async function cookImageTexture(request, directory) {
       imageCodec: "png",
       encodeAvif: async (input) => encodePng(input),
       async put(hash, bytes, kind) {
-        const name = hash + (kind === "exact" ? ".bin" : ".png");
+        const name = `${hash}.blob`;
         await writeFile(join(directory, name), bytes);
         return name;
       }
