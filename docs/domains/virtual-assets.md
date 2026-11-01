@@ -53,6 +53,12 @@ verifies:
     - engine/src/assets/geometry-product/OegPackProductProvider.ts
     - engine/src/assets/geometry-product/GeometryProductQuerySection.ts
     - engine/src/gpu/GeometryQueryDomain.ts
+    - engine/tools/asset-core/src/import/GltfImporter.cpp
+    - engine/tools/offline-scene-semantics.mjs
+    - engine/tools/cook-offline-scene.mjs
+    - engine/tools/cook-range-gltf-scene.mjs
+    - engine/tests/contract/offline-cook-semantics.test.mjs
+    - engine/tests/contract/geometry-query-necessity.test.mjs
 ---
 
 # Virtual Assets
@@ -64,6 +70,10 @@ U5 对外入口现为同一个 eengine 包：root 为 loadModel/ModelAsset/Model
 2026-10-31 U3 已将普通Mesh、GLB Worker/ModelAsset、compact ModelInstance、InstanceSet/external及offline Product切换到同一生产链：ScenePublication持有独立world cursor/成员，GpuModelResidency按同一Renderer/device epoch内的真实内容共享admission/streaming与独立reader lease，GpuRenderWorld/GpuScene只发布正式Product与fenced physical实例域。主/阴影/LOD/Surface/VSM和query/SCGI使用一致active-slot/lineage语义；query捕获本世界完整成员。用户使用scene.add/remove和renderer.prepare，render自动开始冷准备；删除普通Scene的GpuSceneAdapter/package binding、SceneResidencyManifest、显式upload/resync/command-patch及GPU checkpoint recovery owner。恢复保持Renderer facade，替换device epoch并重放当前CPU真值。U4的显式View隔离与同帧执行见[用户世界执行第14节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#14-u4-实施与集中复核2026-11-01)；U3的能力、成本、失败边界与真实GPU验证只读[用户世界执行第13节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#13-u3-实施结果2026-10-31)。
 
 U1/U2已实现owned immutable Geometry、受控Node/Camera变换、Scene container/root、NodeId动画definition/state及ReusableGeometryProducts。一次性Worker输出进入有界artifact store，多个content reader独立读取，Worker退休不销毁仍被引用的图片/模型内容；primitive instancing不生成代理Node。原Product/native/WASM算法、页格式、来源许可和单GPU writer仍保留，普通Scene canonicalizer只为工具/独立数值fixture服务，不再充当Renderer所有权桥接。
+
+2026-11-01 Offline：Native只解码选定scene的可达mesh并输出其可达node，普通Offline的primitive绑定/源计数及range完整任务选取对齐该源域。未绑定primitive引用追加的默认材质，避免误绑material 0。普通共享mesh仍保留；Native/Offline显式拒绝尚未实现的`EXT_mesh_gpu_instancing`，range仍拒绝node extension，不把Web实例能力写成Native能力。完整Catalog、列式Instance Product与有界任务尚未实现。
+
+Query仍为原OGQ2/version3生产合同，主视图resident校验也依赖它；本轮没有改Query表示、剪枝算法或SCGI路径。消费者必要性已核到页校验、Cut、Directory及共享几何decoder：leaf身份/对应必须保留，coarse默认map和关系有后续无损派生机会；当前无GPU deformation/picking consumer不能用于虚构额外常驻义务。独立DAG/身份/hash/bounds检查及具体字段归类只读[Offline执行§16](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p0-2-results)，不以审计完成声称已分页/压缩。
 
 2026-10-16 VT复审后的实际接线：VSM候选脏页经`VsmCasterRecordPass`先计数实际保守pair，再选择总量可容纳的完整页，per-page prefix/cursor生成记录；FrameProgram把同一筛选allocation交给clear/raster/commit。未选页继续dirty，最老页先行；单页超过pair容量仍保留完整implicit。VSM回收在原四类内先冷槽、后近期槽，使用已有last_visited的8帧间隔，不永久pin历史需求；当前帧请求仍全部保护。没有CPU同帧控制、额外submit或改变shadow geometry需求。既有72B延迟publication receipt拆出allocation/coarse misses、evictions、pairMode/failure/pending；caster不再擦掉allocator pending。limited不等于已收敛，`SceneRefinement`进入limited会撤销旧settled时间。Graphics device geometry ledger按共享bank+metadata只计一次，当时固定256KiB单页单槽的slack没有因此消失；后续GRS-1切换见下段。具体检查与剩余边界见当前VT执行§9。
 

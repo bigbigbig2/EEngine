@@ -1,4 +1,5 @@
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
+import { writeAssetSizeReport } from "./asset-size-accounting.mjs";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, open, readFile, rename, stat, writeFile, unlink } from "node:fs/promises";
@@ -313,7 +314,7 @@ export async function cookRangeScene(options) {
     const sourceBytes = encoded.length + identity.buffers.reduce((sum, b) => sum + b.bytes, 0);
     const selection =
       options.mesh === undefined
-        ? catalog.meshes.map((m) => m.index)
+        ? catalog.meshes.filter((mesh) => mesh.nodes.length > 0).map((m) => m.index)
         : [
             options.mesh === "largest"
               ? [...catalog.meshes].sort((a, b) => b.triangles - a.triangles)[0].index
@@ -473,7 +474,7 @@ export async function cookRangeScene(options) {
     );
     if (
       scene.instances.length !== coveredPrimitiveInstances ||
-      (fullScene && jobs.length !== document.meshes.length)
+      (fullScene && jobs.length !== catalog.meshes.filter((mesh) => mesh.nodes.length > 0).length)
     )
       throw new Error("Incomplete source coverage");
     const geometryName = fullScene ? "scene.oescene" : "probe.oescene";
@@ -538,12 +539,18 @@ export async function cookRangeScene(options) {
     );
     await atomicJson(join(output, "source-map.json"), { fullScene, sourceHash, instances: sourceInstances });
     await atomicJson(join(output, "cook-report.json"), report);
+    const size = await writeAssetSizeReport(output, {
+      manifestName: fullScene ? "scene.materials.json" : "probe.materials.json",
+      signal: options.signal,
+      producerEvidence: { sourceHash, cookerHash, jobs: report.jobs, peakWorkingBytes: report.processPeakWorkingBytes }
+    });
     log({
       phase: "complete",
       fullScene,
       meshes: selection.length,
       triangles: coveredTriangles,
       packageBytes,
+      sizeAccounting: size.TOTAL,
       peakWorkingBytes: report.processPeakWorkingBytes
     });
     return report;

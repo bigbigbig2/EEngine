@@ -88,6 +88,7 @@ export function validateEvaluation(value, semantic) {
             "materialErrorMean",
             "boundaryMax"
           ];
+  if (semantic === "data-rgba") required.push("channelA", "channelAMean", "channelAP95");
   if (!value.metrics || required.some((key) => !Number.isFinite(value.metrics[key]))) {
     throw new Error(`Incomplete ${semantic} final GPU quality vector`);
   }

@@ -309,7 +309,7 @@ function canonicalize(
       }
       rgba[index + 2] = 0;
     }
-    if (semantic !== "color-rgba") {
+    if (semantic !== "color-rgba" && semantic !== "data-rgba") {
       rgba[index + 3] = 255;
     }
   }

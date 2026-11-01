@@ -106,6 +106,10 @@ int main(int argc, char** argv) {
                   << ",\"p50PageFill\":" << e.p50PageFill << ",\"p95PageFill\":" << e.p95PageFill
                   << ",\"pageFillWarning\":" << (e.meanPageFill < 0.70 ? "true" : "false")
                   << ",\"vertexDuplicationRatio\":" << e.vertexDuplicationRatio
+                  << ",\"sourceCanonicalVertices\":" << e.sourceCanonicalVertices
+                  << ",\"sourceTriangles\":" << e.sourceTriangles
+                  << ",\"leafVertices\":" << e.leafVertices << ",\"parentVertices\":" << e.parentVertices
+                  << ",\"leafTriangles\":" << e.leafTriangles << ",\"parentTriangles\":" << e.parentTriangles
                   << ",\"simplificationFallbackGroups\":" << e.simplificationFallbackGroups
                   << ",\"cookWallMilliseconds\":" << e.cookWallMilliseconds
                   << ",\"peakWorkingBytes\":" << e.peakWorkingBytes << "}\n";

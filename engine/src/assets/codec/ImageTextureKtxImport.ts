@@ -5,14 +5,14 @@ import type { CanonicalImageMip } from "./ImageTextureCook.js";
 
 /** libktx remains a cold container/import dependency, never a final BC source.
  * Authored complete chains survive the conversion to canonical image items. */
-export async function importCanonicalKtx(input: ArrayBuffer, color: boolean): Promise<CanonicalImageMip[]> {
-  const identityResponse = await fetch(new URL("./vendor/image-ktx/source.json", import.meta.url));
-  if (!identityResponse.ok) throw new Error("KTX import identity fetch failed");
-  const identity = await identityResponse.json();
+export async function importCanonicalKtx(
+  input: ArrayBuffer,
+  color: boolean,
+  readResource: (url: URL) => Promise<ArrayBuffer> = fetchKtxResource
+): Promise<CanonicalImageMip[]> {
+  const identity = JSON.parse(new TextDecoder().decode(await readResource(new URL("./vendor/image-ktx/source.json", import.meta.url))));
   if (identity.pins.ktx !== "4d6fc70eaf62ad0558e63e8d97eb9766118327a6") throw new Error("KTX revision mismatch");
-  const binaryResponse = await fetch(new URL("./vendor/image-ktx/ktx_pc.wasm", import.meta.url));
-  if (!binaryResponse.ok) throw new Error("KTX import binary fetch failed");
-  const wasmBinary = await binaryResponse.arrayBuffer();
+  const wasmBinary = await readResource(new URL("./vendor/image-ktx/ktx_pc.wasm", import.meta.url));
   if (await imageTextureHash(new Uint8Array(wasmBinary)) !== identity.hashes["ktx_pc.wasm"]) throw new Error("KTX binary hash mismatch");
   const native = await createKtxPcModule({ wasmBinary });
   const texture = new native.Texture(new Uint8Array(input), true);
@@ -37,15 +37,14 @@ export async function importCanonicalKtx(input: ArrayBuffer, color: boolean): Pr
     }
     let decoder;
     if (!transcode && [139, 145, 146].includes(format)) {
-      const receipt = await (await fetch(new URL("./vendor/image-import/source.json", import.meta.url))).json();
-      const response = await fetch(new URL("./vendor/image-import/image_decode.wasm", import.meta.url));
-      if (!response.ok || receipt.revision !== "99f52d63aa6799cbdaecfe977111dc5ec3b31d47") throw new Error("Cold block decoder identity unavailable");
-      const binary = await response.arrayBuffer();
+      const receipt = JSON.parse(new TextDecoder().decode(await readResource(new URL("./vendor/image-import/source.json", import.meta.url))));
+      if (receipt.revision !== "99f52d63aa6799cbdaecfe977111dc5ec3b31d47") throw new Error("Cold block decoder identity unavailable");
+      const binary = await readResource(new URL("./vendor/image-import/image_decode.wasm", import.meta.url));
       if (await imageTextureHash(new Uint8Array(binary)) !== receipt.hashes["image_decode.wasm"]) throw new Error("Cold block decoder hash mismatch");
       decoder = await createImageDecodeModule({ wasmBinary: binary });
     }
     const inputs: CanonicalImageMip[] = [];
-    for (let level = 0; level < (levels === imageMipCount(width, height) ? levels : 1); level++) {
+    for (let level = 0; level < levels; level++) {
       const w = Math.max(1, Math.floor(width / 2 ** level));
       const h = Math.max(1, Math.floor(height / 2 ** level));
       const encoded = texture.image(level);
@@ -88,4 +87,12 @@ export async function importCanonicalKtx(input: ArrayBuffer, color: boolean): Pr
   } finally {
     texture.delete();
   }
+}
+
+async function fetchKtxResource(url: URL): Promise<ArrayBuffer> {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error("KTX import resource fetch failed");
+  }
+  return response.arrayBuffer();
 }

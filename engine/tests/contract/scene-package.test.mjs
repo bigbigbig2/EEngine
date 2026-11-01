@@ -30,6 +30,8 @@ test("scene publisher copies only the complete immutable closure and keeps prior
   await writeFile(join(source, geometryName), "corrupt");
   await assert.rejects(publishScenePackage(source, target), /hash mismatch/);
   assert.equal(await readFile(join(target, "scene.materials.json"), "utf8"), bytes);
+  await writeFile(join(source, "scene.materials.json"), geometry);
+  await assert.rejects(scenePackageFiles(source), /material schema/);
   manifest.geometryManifest = "../escape.oescene";
   await writeFile(join(source, "scene.materials.json"), JSON.stringify(manifest));
   await assert.rejects(scenePackageFiles(source), /escapes/);

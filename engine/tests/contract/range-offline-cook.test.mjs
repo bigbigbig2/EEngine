@@ -145,6 +145,13 @@ test("range native cook matches uncompressed geometry and preserves materials, i
   assert.equal(materials.source.cookedImages, 0);
   assert.ok(scenes.every((scene) => scene.schema === "eengine-scene-v4"));
   assert.deepEqual(materials.instanceMaterials, [0, 1, 0, 1]);
+  const size = JSON.parse(await readFile(join(compressedOut, "size-accounting.json"), "utf8"));
+  assert.equal(size.geometry.leaf.triangles, 900);
+  assert.equal(size.geometry.sourceTriangles, 900);
+  assert.equal(size.TOTAL.physicalBytes, size.files.reduce((sum, file) => sum + file.bytes, 0));
+  assert.equal(b.jobs.reduce((sum, job) => sum + job.sourceCanonicalVertices, 0), 512);
+  assert.equal(b.jobs.reduce((sum, job) => sum + job.leafVertices, 0), size.geometry.leaf.vertices);
+  assert.equal(b.jobs.reduce((sum, job) => sum + job.parentVertices, 0), size.geometry.parent.vertices);
   assert.deepEqual(
     scenes[1].instances.map((i) => i.transform.slice(12, 15)),
     [

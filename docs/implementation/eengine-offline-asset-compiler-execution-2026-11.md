@@ -1,0 +1,366 @@
+---
+id: eengine-offline-asset-compiler-execution-2026-11
+state: current
+verifies:
+  files:
+    - docs/design/eengine-offline-asset-compiler-2026-11.md
+    - docs/porting/renderer.md
+    - engine/tools/cook-offline-scene.mjs
+    - engine/tools/cook-range-gltf-scene.mjs
+    - engine/tools/offline-scene-semantics.mjs
+    - engine/src/loaders/gltf/GltfTextureSource.ts
+    - engine/tests/contract/offline-cook-semantics.test.mjs
+    - engine/tests/contract/geometry-query-necessity.test.mjs
+    - engine/tests/oracle/offline-material-alpha-gpu.mjs
+    - engine/tools/asset-size-accounting.mjs
+    - engine/tools/asset-size-geometry.mjs
+    - engine/tools/extreme-web-asset/scene-package.mjs
+    - engine/tests/contract/asset-size-accounting.test.mjs
+    - engine/tests/contract/range-offline-cook.test.mjs
+    - engine/tools/asset-core
+    - engine/tools/web-geometry-cooker
+    - engine/tools/extreme-web-asset
+    - engine/src/assets
+    - engine/src/material
+    - engine/src/loaders/loadProductModel.ts
+    - engine/src/loaders/gltf/streaming/GlbSceneCatalog.ts
+    - engine/src/scene/InstanceSet.ts
+    - engine/src/gpu/ScenePublication.ts
+    - engine/src/gpu/GpuModelResidency.ts
+    - engine/src/gpu/VirtualGeometryResidency.ts
+    - engine/src/gpu/GeometryQueryCut.ts
+    - engine/src/gpu/GeometryQueryDirectory.ts
+    - engine/src/gpu/TextureResidency.ts
+    - engine/src/gpu/VirtualTextureResidency.ts
+    - engine/tests/contract
+    - engine/tests/oracle
+---
+
+# EEngine Offline Asset Compiler：执行计划与研究记录
+
+配套唯一[设计](../design/eengine-offline-asset-compiler-2026-11.md)。源码基线`bc50a6398d1328c959c13d8373aa3defaf910293`，2026-11-01。**用户已连续授权P0-1与P0-2；两单元实现和必要检查完成，实际结果分别见§15、§16。当前停在P1-1之前，P1/P2未启动，P3仍为后续模块边界。** 当前生产仍为OEGPACK4 / Geometry Product schema3 / Query section3 / WebCook ABI7 / Image schema4；Image新增线性`data-rgba`语义，受影响旧错误图片必须重新Cook。未授权提交/部署或全场recook。
+
+原局部Cook设计与C1–C4计划由本对文档吸收并删除；来源合并到[同一账本](../porting/renderer.md#offline-asset-compiler-research-2026-11-01)，不保留旧文件redirect或另一份progress。已有图片传输Runtime的实施结果/失败继续属于[原执行记录](eengine-extreme-web-asset-compression-execution-2026-10.md)，未来Compiler目标和P0–P3由此处维护，不能恢复旧BC产品或把AVIF永久锁成唯一Offline候选。
+
+## 1. 执行约束与依赖
+
+Exact优先：DCE/constant/dedup/身份拆分/分页/无损transport先完成；图像遵守High与exact coverage合同，不把当前Extreme低Q档当Compact或Exact。Compact的量化/RDO/激进LOD不在本轮实现授权内。编译器应生成现有ModelAsset/InstanceSet/ScenePublication和GPU residency自然消费的产品，不新增Runtime世界/Manager。
+
+每单元启动重新读取源码与近目录规则，确认直接producer/consumer和固定来源；阶段内可临时断链，稳定边界完整切换并删除旧依赖，不按consumer渐进生产上线、不加伪造旧section或旧schema adapter。复杂算法按固定来源完整复用/移植，保留必要分支/数值/失败语义；适配布局和调度不等于允许算法简化。
+
+开发期间只做必要typecheck/Native或WASM编译、少量独立语义；单元完成集中architecture review、容量/生命周期及必要真实GPU检查，GPU串行。组件基本连通后再集中新鲜build:test、Renderer/画面/组合检查；不每patch或每helper跑全Renderer。按[VALIDATION失败合同](../VALIDATION.md#validation-failure-contract)保留失败、分类修根因，不吞异常、改容差或缩最终输入。正式整Renderer FPS/P50/P95集中集成，不作为所有前置单元的统一许可门禁。
+
+```text
+P0-1 Accounting + Remarks ── P0-2 Correctness / consumer oracles
+                  ↓                      ↓
+               P1-1 Unified Catalog / source coverage
+                  ↓
+               P1-2 Compiler actions / CAS foundation / Usage IR
+                  ↓
+               P1-3 Geometry identity + Query + prefix atomic cutover
+                  ↓
+               P1-4 Image / Material Product atomic cutover
+                  ↓
+               P1-5 Model / Scene / Instance Product
+                  ↓
+               P1-6 Global Package Planner / release cutover
+                  ↓
+               P1-7 Exact end-to-end integration
+                  ↓
+       P2-1 Geometry codecs / P2-2 Image codecs / P2-3 layout experiments
+                  ↓
+       selected Exact candidates integration / reject unprofitable candidates
+                  ↓
+       stop; re-design and separately authorize P3 Compact
+```
+
+这是依赖图，不是要求自动连续实施所有单元。独立研究/CPU读写可按实际依赖并行，GPU工作串行；没有连续实施授权时在下一单元边界停止。P1-3与P1-4分别是必须完整闭合的ABI切换，不能为中间可运行保留新旧owner。
+
+## 2. P0-1：统一Accounting与Optimization Remarks
+
+**状态：已实现并完成本单元必要检查，实际结果与限制见§15；后续授权的P0-2结果独立见§16。**
+
+**触及源码**：两条offline脚本、Native `CookEvidenceV4/GeometryCooker/DecodedGeometryProduct/OegPackWriter`、`extreme-web-asset/{cook,delivery,scene-package}`及Image目录。当前schema先做只读分析；正式compiler阶段将计数变成各producer输出。复用现有JSON报告体系，不新建registry/YAML或文档治理CLI。
+
+**合同/ABI**：增加一个统一size report与remarks数据合同；不改GPU/产品ABI。字段和包含关系按[设计§14](../design/eengine-offline-asset-compiler-2026-11.md#accounting)，每项附schema/source/build/profile与measurement/derived/projected分类。
+
+**收益与成本**：先保证各优化可测，不声称仅增加计数就减包或提速。stream字段/LOD计数为现有遍历上的有界ADD；源文件/发布闭包用流式统计，避免读整包到RAM。`TOTAL`以实际release物理文件对账，不重复加LOD/Query/Exact，不把scratch、source、旧Release当新部署量。
+
+**必要验证**：小型手算多LOD/多plane/共享blob/有padding fixture，分别验证logical/unique/physical与总和；压缩混合字段不能虚构encoded分摊。保留不可优化的理由；用现有Zorah样本、Venice、Dungeon做少量独立交叉统计，不为这个单元重Cook全场或跑browser。
+
+**风险/依赖/出口**：错误计账会误导后续全部决策，先闭合；旧`vertexDuplicationRatio`只保留原始解释，新增真实顶点份数。出口是可复核报告，不是codec或Runtime迁移。
+
+## 3. P0-2：语义缺陷与消费者必要性基线
+
+**状态：已实现并完成本单元必要检查，字段审计、原失败、成本与未覆盖项见§16；未推进P1-1。**
+
+**触及源码**：`PcMaterialTextures/materialTextureSemantic`、`StandardAppearanceGraph`、`ImageTextureCook::canonicalize`、offline texture source选择、`gltfTextures`、Importer选scene、QuerySection/ResidentAttributes/Cut/Directory及SCGI shaders。
+
+**合同/ABI**：明确logical channel与physical remap、extension source优先级、selected-scene源域、static query字段必要性。确需修复现有产品发射语义时更新对应recipe/schema并重新Cook受影响fixture，不授权旧错误输出继续命中缓存；不增加旧格式桥。
+
+**必要验证**：specular A存活且RGB不同的独立材质，非MASK不能被coverage专用plane掩盖；KHR_texture_basisu独占source及fallback source、WebP、unsupported decoder显式拒绝；两个scene与未引用节点的完整计数。Query按设计necessity matrix逐字段追consumer，叶primitive bijection、coarse identity、source vertex sentinel与bounds/refine保守性均有独立期望。GPU仅在需要证明真实材质/SCGI消费时串行跑最小输入输出，不泛扫整类测试。
+
+**收益/风险/依赖**：这是正确性工作，允许有界必要ADD，不要求相对错误旧输出净提速。依赖P0-1形成可观察baseline；规范/source oracle优先于“新旧输出相同”。已知具体错误必须在启动单元解决，不能延期成只欠集成。
+
+## 4. P1-1：统一Catalog、实例语义与有界源任务
+
+**触及源码**：`cook-offline-scene.mjs`、`cook-range-gltf-scene.mjs`、Native `GltfImporter.cpp`、cgltf accessor/view读取、GLB Catalog、Model源映射。对应旧C1的实例/覆盖/恢复范围。
+
+**合同/ABI**：统一选定scene、source mesh/primitive、extension instance ordinal、material slot/flags和view依赖Catalog；Native可读的任务描述与显式source mapping按实际实现冻结。几何按唯一prototype/profile，placement不进入几何内容key。输出当前可消费产品的阶段不能宣称尚未接通custom效果；custom列在IR中明确保留或按输入profile拒绝，不静默丢弃。
+
+**实现闭包**：Catalog只读metadata与实例accessor；mesh任务准入后加载所需压缩view，删除两脚本各自解释扩展/靠循环顺序绑定的逻辑。直接CLI大文件与range包装遵循同一内存预算；byte offsets为u64/BigInt，有界length才转Number。每任务临时文件→内容校验→原子完成，源依赖一致；中止不覆盖旧成功根，resume不能仅靠路径/mtime。
+
+**必要验证**：两primitive prototype、多个父分支、普通共享与EXT混合；N×P绑定、唯一几何Cook次数、本地顶点不变，矩阵按独立规范公式核对。覆盖缺省TRS、BYTE/SHORT normalized quaternion、sparse、stride/offset、压缩实例view、父shear、负/非均匀/零scale、两个scene。非法count/type/nonfinite/quaternion、无mesh carrier、坏URI/大offset拒绝。通过现有prepared model→ScenePublication串行验证最小真实GPU主/VSM/query消费与卸载重载；未运行全场明确记录。
+
+**收益/风险/出口**：完善标准实例能力；Zorah本身无EXT，不能称接线自动减小其包。单个超大mesh也要计source/canonical/LOD候选/encode/in-flight峰值；范围包装不代替底层有界。闭合后停下一单元，不自动全Zorah recook。
+
+## 5. P1-2：Action DAG、local CAS与Material Usage IR
+
+**触及源码**：现有离线入口/resume/native receipt、`extreme-web-asset/{search-cache,optimize,cook}`、`AppearanceGraphCompiler/CanonicalMaterial/StandardAppearanceGraph`、Geometry兼容profile。按实际需要放在现有tools/asset-core边界，不建立Manager/daemon框架。
+
+**合同/ABI**：规范化ActionKey→immutable结果，local CAS按BlobID存储；Consumption/Usage IR包含活inputs、readMask、logical channel、transfer、normal/exact、UV/sampler/transform/filter/mip及允许variants。此单元先准备编译中间结果与唯一cache决策owner；geometry/image生产合同的语义切换分别由P1-3/P1-4完成，不建立旧schema adapter。GPU ABI不改。
+
+**实现闭包**：source-span/canonical子资产依赖、工具/内核/encoder/evaluator指纹完整；阶段缓存与quality evaluator结果用同Action机制，保留不同语义依赖，删除重复失效/命中owner。literal与mutable parameter分开，当前零值不删存活texture。常量分析不读取无关巨大通道；依赖变更和partial source snapshot整体失败。local先闭合，remote cache协议仅记录契约，不启动服务部署。
+
+**必要验证**：改无关BIN span/材质参数仅失效真实consumer；改encoder只失效编码以后；改filter重做mip与其消费者；改pack policy不失效LOD/mip。相同canonical内容不同imageIndex/编码/路径复用，transfer/filter不同不误合并。并发同Action、损坏blob、工具变化、source中途修改、abort/retry、disk-full不发布伪成功。Usage针对custom graph、specular A、coat normal UV、vertexColor、动态参数和variant并集有独立期望。
+
+**收益/成本/风险**：少重复Cook与重复字节，新增hash/index/持久化ADD；0/50/100%cache-hit工作分别计量，不预估固定加速倍数。依赖P0/P1-1；出口为可重用中间产物与明确Usage，不是已切换全部Runtime。
+
+## 6. P1-3：Geometry身份、Query与有效prefix的原子切换
+
+**触及源码**：Native Canonical/GeometryCooker/DecodedProduct/Writer/validator、Geometry ABI/recipe、WASM ABI/manifest、WebCook product/spill/replay、`GeometryProductV1/Binary/QuerySection/ResidentAttributes`、OegPack reader/provider、admission/snapshot、VG/residency/profile/workload、QueryCut/Directory/Coverage/WorkingSet、SCGI直接CPU/WGSL consumers。
+
+**合同/ABI**：一次冻结新的Geometry Product/Query/WASM与必要容器版本。ProductID不再等于位置相关pack hash；concrete material移出canonical geometry，prototype+compatibility+slot/source identity清楚。把Usage用于LOD结果发射后的attribute DCE，保留原LOD/profile/精度。decoded length为有效prefix且≤逻辑256KiB，Query是分页graph/SoA/identity数据。引入最小统一block目录/locator写读能力供后续typed产品复用，P1-6负责全局布局策略，不造第二套writer。
+
+**实现闭包**：coarse base+exceptions、invalid constant+exceptions、refineGroup range替代展开arrays；完整u32身份和corner不变。graph bounds覆盖所有后代，CSR incoming/cohort/ancestor语义完整。主视图页准备联合读取geometry+对应Query块，不先分配全Q。块root/decoded hash、prepared generation/revision/依赖hash、独立frame/extent/window完整校验；一次捕获不可变metadata，消除重复slice和全cluster对象图。QueryDirectory按完整cut发布，SCGI仍借用同一几何banks，不另存精确网格。
+
+**删除边界**：切换全部生产consumer后立即删除OGQ2旧全section生产序列化/解析/完整Map/父对象树、旧OEGPACK reader及失效binary ABI；不建“解压后拼旧section”的adapter。旧ABI表示测试删除/迁移，source identity、数值和生命周期语义由新owner验证。已用库和有效SoA GPU解码保留，不恢复退休owner。
+
+**必要验证**：fork/diamond/cohort、跨group父关系、不同层停止简化roots、细后代超出coarse bbox；完整cut/无重复表示/leaf源primitive bijection、角点及source vertex对应。包括coarse非连续/部分非invalid的显式例外fixture，不能把Zorah样本特性写成所有源假设。损坏/截断/串联frame、全u32/sentinel、u64 range、overflow、hash/recipe mismatch整体拒绝。验证读一个几何页无需完整Query，全部逻辑数据可大于预算但同时在途/retained严格有界。
+
+串行最小真实GPU：主视图/VSM/query使用同一页，source primitive hit正确，missing/new membership产生pending；两reader单方取消、late IO、slot reuse、publication abort/retry、rejected fence、device loss和最后query fence退休均闭合。运行必要fresh Native/WASM build/receipt、typecheck/build:test与少量直接合同，不把整场Renderer FPS设为先决条件。
+
+**收益/风险/依赖**：最大的原子切换单元；依赖Usage/CAS与正确性基线。可减少startup RAM、raw Query和解码padding，但仍有cold chunk decode、目录/closure与old+candidate ADD；现有prefix VRAM优化不重复记账。全世界exact query可能超容量，不能用截断通过。出口为单一新Geometry生产合同，不是完整Compiler集成通过。
+
+## 7. P1-4：Image / Material Product与Exact Plane切换
+
+**触及源码**：`ImageTextureProduct/Source/Pages`、`ImageTextureCook/Import/KtxImport/Preparation/Delivery`、Worker协议/credit、`PcMaterialTextures`、`extreme-web-asset/*`、Material/Native bindings/publication、TextureResidency/VT/Transcoder及主/VSM/query exact alpha consumers。
+
+**合同/ABI**：Image VNext含content/semantic/mip与binding分离、logical channel remap、constant plane、raw/Zstd exact codec、Blob refs；Material Product含Definition/Parameters/Bindings/Sampler/Transform。所有现有producer（Native离线/Web/procedural/import）直接输出新合同。初始AVIF/PNG与Spark完整算法保留，High不降；**direct BC/XUBC7是P2选择，不在此单元恢复旧BC格式**。必要material route/coverage ABI改动一次闭合。
+
+**实现闭包**：Usage驱动scalar/通道映射与dead texture消除，全部mip常量折叠，source content而非imageIndex去重；可变材质实例与共享不可变参数字节分开。sampler/address/transform与interior payload分离，但真实border差异保留。exact非constant恢复bit-exact R8并保留coverage resident语义。provided/runtime mip、normal XY半球、moment长度、ICC/straight-alpha、NPOT、VT边界/tail完整保留；constant alpha消除不暗改RGB mip算法。
+
+**必要验证**：逐channel与transfer oracle、specular A/coat/ORM/AO/custom graph、全/部分constant、多mip中只有某层变化、非binary灰度mask；R8解码逐字节一致。重复imageIndex外内容、同图不同sampler/UV、不同address border、不同filter不可误合并。小真实GPU覆盖最终BC sample、normal角/长度、roughness/material response、主/VSM exact coverage、VT gutter/NPOT/tail，含publication rollback/retry/device loss及最后query lease退休。现有fixed必须保留未质量评价标记；替代初始编码质量以同High合同独立核验，不只看SSIM。
+
+**收益/风险/依赖**：优先获取constant、channel、dedup的零或负热成本；候选BC表示/packing仍须满足High，不能承诺固定压缩率。依赖P1-2/3的身份/目录能力；如活性语义要求新增必要绑定，先记录ADD/limit。删除旧Image schema/receipt决策owner与无效表示测试，不保双生产路径。
+
+## 8. P1-5：Model / Scene / Columnar Instance Product
+
+**触及源码**：Native scene writer、scene/material manifests、`ModelDefinition/ModelAsset/loadProductModel`、`InstanceSet/RenderSource/ScenePublication/GpuModelResidency`、源catalog与查询实例snapshot消费者。
+
+**合同/ABI**：Model prototype/slots/bindings与Geometry refs分离；Scene prototype/cell/index/instance blocks分页；TRS/default/flags/custom列、matrix exception与stable placement身份明确。改Scene/Product文件合同，默认不改GPU矩阵stride；精确重建失败不能用epsilon近似。EXT本身不提供标准逐实例材质，自定义效果须有真实consumer，不冒称自动生效。
+
+**实现闭包**：有限model完整字典先准备，Scene按cell写入现有RenderSource；不把世界实例放进一个巨型ModelDefinition。空间索引可Morton/availability，跨cell大对象只有一个成员身份；parent carrier/shear与矩阵组合顺序保持。membership变更、相同prototype重复、材质binding、主/VSM/query所需cell及取消/loss/recovery通过现有发布事务处理；不足query不能作为ray miss。
+
+**必要验证**：源TRS→指定F32矩阵运算与matrix例外独立对照，默认列/负scale/零scale/父shear，cell边界/大对象/稳定IDs；多cell进出、late load与移除、binding变更、shared model refcount。最小真实GPU验证一份几何被多个InstanceSet消费及全部正确flags/主/VSM/query身份。报告source placements与runtime N×P展开数，不能只报二进制TRS缩小。
+
+**收益/风险/依赖**：完整TRS原始40B vs matrix64B，实际多default/多例外另计；首屏/解析RAM下降，当前publication成本仍在。依赖新产品身份与Material Product；不通过引入OfflineWorld完成。
+
+## 9. P1-6：统一Global Package Planner与发布闭包
+
+**触及源码**：新统一block writer/locator、Native writer剩余位置逻辑、`extreme-web-asset/scene-package/delivery`、offline manifests、Range providers/Worker preparation；复用既有bounded Range/coalescing与信用。
+
+**合同/ABI**：ReleaseRoot/ReleaseID、paged BlobID locator、bootstrap/stream shards与u64 extents；typed ProductID/BlobID与存储位置独立。此单元对全部产品使用同一位置owner，删除各类产品私有发布路径/完整JSON实例位置绑定；现有算法语义和GPU ABI不因repack变化。
+
+**实现闭包**：geometry-query、RGB-exact、cell-model/material依赖闭包参与affinity；先正确的稳定分组/有界range，P2-3再选最优参数。不同urgency不等待凑range；严格206/Content-Range/identity encoding/hash，metadata本身分页。流式hash/copy；immutable依赖先发布、root最后切换。候选缓存、完整QA/commands归build artifacts，必要recipe/hash随产品，发布资格仍验证。GC从保留roots与在途lease可达性+宽限期回收。
+
+**必要验证**：repack只改ReleaseID，Product/Blob与LOD/mip Action cache不变；两Scene共享blob、多路径同内容、更新一资产不重写全场shards。完整闭包range可读、缺块/错误extent/损坏/跨profile引用拒绝；发布中断旧root可用、并发写同key不覆盖不同内容；GC保留active/publishing/root依赖。测请求数、useful/fetched bytes和目录，不把减少object数等同于减少总字节。
+
+**收益/风险/依赖**：全局去重、低首屏与部署复用；affinity错误会增加overfetch，分包扰动会增加更新量。依赖各typed新合同；不将CDN位置反写Product，不部署remote服务、不要求新Runtime owner。
+
+## 10. P1-7：Exact完整集成与规模闭合
+
+以新鲜build:test和实际Native/WASM/decoder module receipt贯通Source→Action→Products→CAS→Release→正常Loader/Model/Scene→主/VSM/VT/SCGI。先完成必要小组件oracle，再集中完整画面、功能组合、资源上界与粗成本；已有未受影响结果不重复跑。组件通过、完整离线覆盖、整场画面和正式性能分开记。
+
+完整Zorah目标保持2,068 meshes / 3,163 primitives / 16,988 mesh placements / 19,144 primitive placements / 1,627,207,159源三角形，身份/slot重组后用source mapping核对，不要求新物理包数等于旧2,150。原始输入与旧成功Cook不覆盖；完整新Cook在磁盘/进程预算明确的独立输出运行，不要求每个前置单元先跑它。全量包/页/correspondence可读取不等于整场Renderer已通过。
+
+带纹理至少覆盖既有Venice/Dungeon及包含normal/moment/exact/多通道的代表源；源范围不缩，全部mips/instances/material variants按合同完整。记录TOTAL、首屏、冷完整下载、模块、RAM/VRAM allocated/live/retiring/old+candidate、IO/decoder/dispatch及update/retry/retirement。容量失败是显式产品结果，不截断身份/像素；复杂全场或无限exact query不承诺4GB设备可运行。
+
+退出条件是当前选择的Exact基线实际连通且正确性/必要容量与成本无已知实现缺陷。未运行正式全Renderer同条件P50/P95仍明确归最终资格，不写“性能提升”；已发现错材质/漏query/容量失控不能延期为只欠集成。无后续授权停在P2边界。
+
+## 11. P2：只选择有依据的Exact codec与布局
+
+### P2-1 Geometry transport
+
+复用当前raw/Zstd，对照meshoptimizer vertex+Zstd与NVIDIA完整uint32 arithmetic+可选Zstd；所有raw盈利条件、bit-width、边界/错误和完整解码保留。topology仅比较保序方案或带角点恢复的meshlet codec；完整u32 maps不默认走IndexSequence。复用Zorah三样本，增加代表性大原型及带全部attribute、薄片、MASK、极值/跨符号F32的小fixture，不只选平面。
+
+要求CPU Native及真实WASM解码重建同SoA/identity/corners；逐字节oracle、malformed拒绝、小真实GPU读取、warm/cold/cancel/loss/reload。最终字节含目录/sideband/module；decoded/scratch上界和0/50/100%复用成本、网络/磁盘break-even完整。未盈利候选不注册默认codec，也不因已写了代码保留第二owner。
+
+### P2-2 Image transport与packing
+
+按同High/coverage合同比较A AVIF、B成熟BC7/5/4+Zstd、D XUBC7、C UASTC+Zstd；单codec不足再评估Hybrid。固定上游revision/license、输入semantic与mip/filter、目标format、device/browser/precision和完整模块inventory；pipeline编译与decoder冷下载不能漏算。XUASTC→BC与XUBC7→BC成本分别测，KTX工具支持不当新codec资格。
+
+对比最终sample/材质误差、normal角/长度、data通道、exact R8、VT/NPOT/gutter、主/VSM/query以及cold critical path；报告CPU decode/heap、RGBA或BC upload、GPU encode/assembly/dispatch、临时/最终VRAM。packing按真实共同采样域决定，RDO/DCT不自动开启；新表示即使transport无损也须重新获得High资格。采用direct BC时只实现新Image Product内的完整codec consumer，不恢复退休产品。
+
+### P2-3 Layout与exact mask候选
+
+比较owner/cell/tail大小、coalescing边界、bootstrap affinity、跨Scene共享与稳定shard策略；用稀疏/密集/移动、主/VSM/query完整需求trace。额外比较exact RLE/palette/bitplane/binary+exceptions与raw/Zstd，始终逐字节R8。所有header、decoder/module、overfetch、update amplification和0/50/100%命中计入，不为一个漂亮压缩率增加全资产强制字典。
+
+三个P2单元在选中方案后各自完成production encode/decode/consumer切换、来源映射与实际GPU消费证据，并重跑受影响P1集成；拒绝候选记录具体合同/成本原因。不能把Candidate表写为已采用，不能把upstream benchmark数字写为EEngine收益。
+
+## 12. P3与停止边界
+
+Exact必要优化和所选transport闭合后，停止并依据当时源码重新设计Compact。位置/UV量化、RDO/DCT、更激进LOD、ASTC target或GPU保持紧凑表示分别有error/quality/能力与稳定帧Cost Card；不把cold恢复F32与GPU stride减小合并，不预建完整后续单元详案。开始实施需用户另行授权，本计划不构成许可。
+
+<a id="evidence"></a>
+## 13. 已完成研究、原失败与证据限制
+
+以下是设计形成前的实际研究/诊断，**不是P0基础设施或P1/P2实现完成**：
+
+- 源码审计以本文件基线覆盖两离线入口、Native Canonical/LOD/product/writer、WebCook/WASM、Query/residency、Image/VT/Worker、Material/Model/Instance/发布与直接SCGI消费者。外部固定源码/许可/API核读结果归来源账本；未新增production vendor或adoption。
+- Zorah原始源与旧全量Cook位于`.local/validation/nyx-zorah/{extracted,cooked}`；已核对原BIN长度/首尾读取、source/instance计数与全部旧包header，不宣称本轮重新hash完整10GB或完成当前Renderer整场验证。历史`final-validation-progress.json`曾等待manifest失败，后续文件存在不追认该次成功。
+- 三样本当前Native v4诊断在`.codex-temp/zorah-v4-size-2026-11-01T07-49-52-859Z/{results.json,query-lossless-probe.json,size-breakdown.json}`。二进制SHA256 `a92695c53e8df4019177a2bc224519740b9bf363d044ebc195a736975abba677`，当时70项构建输入/receipt核对；Node libzstd1.5.7、levels9/15/19、window18、checksum/content-size、no dictionary、256KiB零填尾实验111块往返。不是已生成的合法新包或已验证浏览器decoder。
+- `analyze-size.mjs`读取264页、校验encoded CRC32和实际page identity、LOD0源覆盖；第一版误把page identity当raw whole-page SHA而失败。真实identity为domain `EENGINE-GEOMETRY-PAGE-IDENTITY-V1` + LE group count + 每ordered group ID/length/payload SHA，取最终SHA前16B；修正诊断假设后通过，原失败保留`size-breakdown-first-failure.txt`，没有改数据或放宽完整性。
+- 后续coarse map/alpha/material分析为会话内Node只读脚本，未写独立长期artifact：三个样本coarse全部连续/invalid；Venice exact55项全255、logical6,990,505B，unique11项1,398,101B；Zstd9分别1,035B/207B。Sponza exact33项4,194,303→627,939B。实际decode bytes逐项相同；Node单次耗时不当浏览器冷性能。
+- Image字节从`examples/modules/hello-hdr-gltf/assets/cooked/scene.materials.json`、`examples/integrated/dungeon-warkarma-texture-compression/assets/cooked/scene.materials.json`及`.local/models/scgi-sponza-cooked/scene.materials.json`引用的schema4目录/pack header统计。是现有资产快照，部分root保留旧命名，未重Cook或重获当前High资格；exact/dedup收益重叠。
+- Zorah3283→11是忽略name/extras的JSON内容统计，非完整defaults canonicalization或Runtime Program分析；3163个primitive accessor引用组合各异，未全量解码比较几何内容。不能由材质去重率预估几何收益。
+
+## 14. 本轮文档整理与删除映射
+
+| 原局部内容 | 新归属 |
+| --- | --- |
+| C1实例/有界导入/显式source mapping/恢复 | P0-2、P1-1及设计Catalog/Instance段 |
+| C2查询图/块、完整consumer切换 | P1-3；增加必要性矩阵、coarse派生、有效prefix、独立ProductID |
+| C3无损geometry kernel | P2-1；保留角点/位模式/raw条件和完整来源审查 |
+| C4完整Zorah/展示/source覆盖 | P1-7及受影响P2集成；扩充Image/Material/Scene/CAS/Release |
+| 原局部design/execution文件 | 删除；README、porting引用更新为本对文档，不留重复current入口 |
+| 原AVIF专项current文档 | 保留已有Runtime/实施证据；顶部明确未来Offline策略权归本设计，禁止旧排他条款覆盖新授权 |
+
+本轮只使用仓库`.agents/skills/writing-technical-design`及其仓库内参考，不使用子agent。整理后核对frontmatter/verifies路径、直接本地链接与anchors、旧文件入链、source引用及`git diff --check`；实际检查结果在完成时记入下一段。文档变更不需要编译、WASM、browser或GPU测试，不运行已退休治理CLI。
+
+### 设计整理阶段的文档检查结果
+
+2026-11-01文档收尾完成：
+
+- 先前检查发现的5处失效路径已修正：来源账本的GeometryCooker、GltfImporter、SurfaceMetadata及geometry-function-map路径，以及图片设计中的web-geometry-cooker目录，均指向当前实际文件/目录。
+- 原局部Cook设计/执行二文件已删除；仓库文本检索未发现残留旧文件名引用，不保留redirect或平行current入口。导航、来源账本和现有图片文档的职责说明均指向统一方案。
+- 对6份直接相关文档全文检查：221个`verifies.files`目标、157个本地Markdown链接及其锚点全部存在；无重复显式锚点或未闭合代码围栏。扩展到全文检查时另发现来源账本的一处历史Cornell章节链接失效，已改指实际保留的示例来源/验证说明与当前SCGI执行记录；不改变历史验证结论。
+- `git diff --check`通过；新二文档另检查尾部空白/冲突标记。工作树变更仅上述6份文档，源码HEAD保持本文件基线；未修改源码、资产或生成二进制，未提交/部署。
+
+这些是文档完整性检查，不是compiler实施或外部算法采用证据。未运行Native/WASM构建、engine tests、全量Cook、Renderer、跨codec GPU benchmark或正式性能资格。
+
+## 15. P0-1实施结果（2026-11-01）
+
+### 15.1 已接通的唯一计量路径
+
+- [asset-size-accounting](../../engine/tools/asset-size-accounting.mjs)负责`eengine-asset-size-report-v1`和Remarks；[geometry inspector](../../engine/tools/asset-size-geometry.mjs)只读当前OEGPACK4/Query3。两离线入口在完成产物后自动原子写`size-accounting.json`，完成日志包含`sizeAccounting`的TOTAL。Range完整/单mesh及resume都接通；报告本身是build artifact，不进入发布闭包/自己的TOTAL。
+- 复用[scenePackageFiles](../../engine/tools/extreme-web-asset/scene-package.mjs)枚举发布闭包，没有第二套闭包解释器。保留receipt、完整search或fixed资格、目录、payload extent/hash检查；payload对象改为流式hash、逐range校验，避免每个item重复整对象`readFile`。普通publisher和示例调用仍消费同一`files`，不改生产产品或发布资格。
+- Native `CookEvidenceV4/SerializeGroup/AddEvidence/CLI`增加`sourceCanonicalVertices/sourceTriangles/leafVertices/parentVertices/leafTriangles/parentTriangles`，沿现有domain/meshlet遍历加计数。未改页字节、recipe、产品/WASM ABI、LOD或材质算法。canonical输入顶点数可包含未引用顶点，不能冒称referenced unique；旧`vertexDuplicationRatio`仍只是packed bytes/canonical bytes。
+
+现有产物可独立只读复核，例如在仓库根运行：
+
+```powershell
+node engine/tools/asset-size-accounting.mjs <cooked-directory>
+node engine/tools/asset-size-accounting.mjs <native-output> --manifest scene.oescene --output <report.json>
+```
+
+CLI需要当前支持Zstd的Node（本次Node24.1.0），直接复用Node的完整Zstd/CRC32；不新增encoder、decoder模块或第三方依赖。报告输出父目录须已存在。坏输入/取消不覆盖旧成功报告，也不能把输出路径设成任何已发布输入。
+
+### 15.2 计量合同与Remarks解释
+
+`TOTAL`为真实发布文件的互斥物理分类：Geometry=encoded pages+hierarchy，Query=实际raw section，Image=物理对象内被引用范围的并集，Material=`gltf/bindings`实际UTF-8 JSON value spans，Instance=`instances/instanceMaterials/instanceProfiles`实际value spans，其余目录/键/空白等归Metadata，header/alignment/un引用对象区域/随包evidence归Packaging。Source不加进部署TOTAL，报告、scratch、旧文件、未发布候选均不入闭包。每个文件只算一次，和`files[].bytes`对账。
+
+Geometry额外报告leaf/parent/per-LOD、实际顶点出现份数、各属性/符号bitplane、原始triangle、vertex/group内alignment、headers、有效prefix、完整decoded、encoded与尾padding；嵌套计数不是可再次相加的物理分类。混LOD压缩流保留独立mixed列，不按raw比例伪摊encoded。Query用实际8列表公式复核，分leaf/parent primitive/vertex maps，逐页联合metadata/hash/CRC/Group身份校验。
+
+Image按semantic/mip/resident/VT报告logical bytes；物理对象range并集与全局同SHA encoded payload唯一量分开。`targetFullMipBytes`仅是无VT物理gutter/tail的全逻辑链推导，不当实际VRAM。CAS栏为已测内容复用机会，`implemented:false`，不声称已部署CAS；去重、constant收益不可相加。Material source JSON结构统计不当native Program/Definition数量；尚无正式Material/Instance binary产品的字段明确null。
+
+每个remark含object/action/consumer/decision/reason/before/after/evidence，当前是`retained/missed/unavailable`。已报告源属性缺Usage IR而保留、当前raw Query、exact全mip常量/RAW、semantic/packing未编译、JSON实例和encoded重复引用；不把静态猜测写成已删除。报告保存实际analyzer各源文件/hash、Node/Zstd版本、产品/recipe、源声明及传入Native evidence。没有真实source依赖闭包、Cook read spans、Runtime trace/peak/模块证据时写null并解释，不把未测记0。
+
+### 15.3 必要检查与原失败
+
+- 新鲜Native构建成功，独立输出`.codex-temp/p0-1-native/eengine-asset-cooker.exe`和`source.json`；继续使用原固定Nyx/cgltf、meshoptimizer与Zstd，无新算法adoption。编译仅有既有C作为C++、unused、strerror弃用警告。当前默认Native binary未覆盖。
+- `node --test engine/tests/contract/asset-size-accounting.test.mjs engine/tests/contract/scene-package.test.mjs`：5项通过。手工ABI fixture覆盖两asset、两LOD、非连续Group页成员、全部attribute/bitplane/alignment、raw/Zstd、精确Query公式；image fixture覆盖多plane/mip、共享range/重复object、constant R8、UTF-8/转义JSON、scratch排除。损坏/超界u64/取消/覆盖输入拒绝；失败不覆盖旧报告。既有publisher闭包与损坏拒绝仍通过。
+- 用新Native运行`range-offline-cook.test.mjs`：3项通过，raw/meshopt压缩输入、材料/实例/重试和损坏拒绝保留；实际900源tri、512canonical vertices、612leaf/498parent顶点出现份数与报告一致。完整/恢复路径自动输出并物理对账；未跑全场。
+- `npm run build:test --prefix engine`成功。首次普通offline smoke被既有stale build检查拒绝，未跳检查；生成新鲜test build后，完整`cook-offline-scene ... --fixed`最小无纹理GLB成功，TOTAL=2,900B且自动报告，仍明确`qualityEvaluated:false`。该smoke不证明带纹理AVIF重新Cook/画质资格。
+- 同一小GLB由旧基线Native和新Native分别Cook，`.oegpack`及`scene.oescene`逐字节一致；记录在`.codex-temp/p0-1-native/exact-comparison.json`。这验证本次计数未改该fixture产物，不外推全场画质/性能。
+- 只读交叉统计现有Zorah三样本和Venice：成功值见§15.4，独立旧报告断言结果保存在`.codex-temp/p0-1-cross-checks.json`。Dungeon首次遇到`Page group identity mismatch`，旧基线Native validator也以`decoded page identity mismatch`、exit1拒绝同一现有包；原输出/命令/exit保存在`.codex-temp/p0-1-dungeon-original-failures.json`。独立header/item声明计量仍核得geometry encoded2,328,140B、Query1,975,576B、Image logical7,726,448B，另存`p0-1-dungeon-header-only.json`，明确不是通过完整性校验的报告。没有输出伪成功报告、放宽身份断言、覆盖旧资产或全场recook；既有Dungeon快照完整性问题不作为P0计数修复。
+- 开发中曾错误假定page顺序=Group编号顺序、firstGroup+count表示连续编号。已对照真实owner改为按groupDirectory/page membership建立有界typed索引，保持完整覆盖/ascending identity；独立交错asset fixture与真实多asset Native接线通过。初始失败不追认为成功。
+- 收尾检查：最终8项定向检查通过，新鲜`build:test`及其receipt核对通过，`git diff --check`通过；6份相关文档的226个verifies路径、161个本地链接/锚点检查通过。变更仅离线tools/直接tests及对应文档，`engine/src`未修改。
+
+### 15.4 负载结果、成本与边界
+
+Zorah三个当前v4样本的报告仍与已有独立page分析核对；其完整Scene+pack物理闭包合计65,069,903B，原pack合计65,067,422B，差额为三个scene JSON。Geometry effective payload52,447,520B、encoded pages36,116,894B、Query28,831,348B；新增source/count字段不改变旧包。报告在原样本ignored目录`accounting-{1400,815,351}.json`。
+
+Venice报告`.codex-temp/p0-1-venice-accounting.json`：218个发布文件，TOTAL29,101,659B；Geometry10,025,360B（含hierarchy）、Query5,506,608B、Image12,873,120B、Material7,789B、Instance1,567B、Metadata85,829B、Packaging601,386B。Packaging包含实际发布的receipt/commands/search及真实alignment，不能漏算；不是证明这些文件已经从部署删除。
+
+P0 Cost Card：磁盘/网络产品变化0，增加build报告；Native只在既有遍历加6个u64累计，无新几何扫描。只读报告增加流式hash、一次逐页Zstd/CRC/Group hash、Query表扫描和exact常量扫描，IO近似额外若干顺序读，实际wall随报告记录，不称Cook提速。working set为有界页/目录slice、至多32MiB的当前pack Group membership索引，加闭包/blob/报告元数据；JSON单对象64MiB、对象与blob索引各100万项上限，超限明确拒绝，不伪造总峰值预算。Upload/VRAM/ALU/samples/atomics/barriers/dispatch/submit与稳定帧新增工作均0；0/50/100%重复内容仅改变观察到的机会，不在P0实际重写任何payload。
+
+Architecture review确认：唯一发布闭包枚举owner、单一report owner、常驻Runtime无新consumer，schema/Renderer所有权不变；没有CAS实施、DCE、codec替换或P0-2语义修复。未运行WASM生成、GPU/browser、全量Zorah/Dungeon重Cook或正式性能资格。以上为P0-1关闭时的历史边界；随后用户授权的P0-2如下，不追改P0-1证据。
+
+<a id="p0-2-results"></a>
+## 16. P0-2实施结果（2026-11-01）
+
+### 16.1 已修复的语义与产品边界
+
+**当前源码事实**：
+
+- [PcMaterialTextures](../../engine/src/assets/PcMaterialTextures.ts)将`texture_specular`映射到线性`data-rgba`；[canonicalize](../../engine/src/assets/codec/ImageTextureCook.ts)保留A，不再置255。[ImageTextureProduct](../../engine/src/assets/ImageTextureProduct.ts)选择`bc7-rgba`，CICP仍为线性`1/8/0`；[Transcoder](../../engine/src/gpu/ImageTextureTranscoder.ts)复用完整Spark BC7 RGBA内核，GPU格式为`bc7-rgba-unorm`。通用linear graph读A时也选此语义；旧`data-rgb`不能继续作为live A的合法source，显式要求重新Cook。没有增加swizzle ABI或把A擅自搬R。
+- 新`materialExactAlphaLeaves`复用已有`selectAppearanceProductProgram`提取MASK的alpha输出闭包；只有该闭包中真正读A的纹理请求exact R8，普通specular A不因材质同时为MASK而变成coverage数据。OPAQUE/BLEND不请求exact。Offline与CPU材质准备使用同一函数；保留既有exact coverage路径，未新增RGB驱动custom coverage的bit-exact能力。
+- [AVIF profile](../../engine/tools/extreme-web-asset/native-profiles.mjs)为data-rgba保留线性444/10-bit与`qalpha`；[metrics](../../engine/tools/extreme-web-asset/metrics.mjs)和[search](../../engine/tools/extreme-web-asset/search.mjs)增加A max/mean/P95必需指标，[GPU评价](../../engine/tools/extreme-web-asset/gpu-evaluate.mjs)的specular探针读取A。data alpha沿现有线性数据mip filter，不套color opacity加权。High仍为既有最终GPU donor-relative合同，普通shading alpha不是无损R8承诺。
+- [GltfTextureSource](../../engine/src/loaders/gltf/GltfTextureSource.ts)成为普通glTF、load-image selection、GLB Range Catalog和offline的共享选择函数：Basis source优先，其次WebP，再普通source；已声明的优先source缺失/非法时拒绝，不偷偷回退。Offline检查Basis所选GLB image的`image/ktx2`，PNG/JPEG/WebP继续用Sharp，KTX2复用[现有importer](../../engine/src/assets/codec/ImageTextureKtxImport.ts)及固定libktx/BC只读decoder；unsupported decoder明确拒绝。
+- KTX importer只增加资源读取注入，浏览器仍fetch，Offline读取同一vendor文件且核hash；保留所有已提供mips，缺尾层由原canonical resampler补齐。Decoder资源和wrapper指纹进入canonical工具身份；维持既有2D、最大2048、format/transfer和96MiB native decode准入约束，不声称任意KTX支持、直接BC上传或新decoder移植。
+- [Native importer](../../engine/tools/asset-core/src/import/GltfImporter.cpp)只解码选定scene可达mesh，只输出可达node；scene缺省为首scene，保留原node顺序。[offline helper](../../engine/tools/offline-scene-semantics.mjs)对齐此成员域，离线primitive binding和source统计不混入其它scene/unused node；[range入口](../../engine/tools/cook-range-gltf-scene.mjs)完整任务选择只取可达mesh。未绑定material的reachable primitive追加并引用真实默认`{}`材质，不再误用已创作的material 0。
+
+OEGPACK4 / Geometry schema3 / Query3 / Web ABI7 / Image schema4布局及GPU ABI均未改；Image合法semantic集合扩展，recipe本来包含semantic，任务key包含semantic/exact/address，受影响specular/coverage任务因此不能命中旧错误语义目录。旧错图要求recook，不提供旧输出adapter。Native binary/source hash改变使旧geometry checkpoint失效，原始GLB/source identity不因这些修复被冒充相同产物。
+
+这是P0局部正确性闭包：Native与普通Offline对选定`EXT_mesh_gpu_instancing`显式拒绝；range继续显式拒绝node extension。没有宣称Offline已支持该扩展；真正Prototype/InstanceSet、custom columns、压缩instance accessor和完整统一Catalog属于P1-1。两脚本仍有各自静态输入限制和顺序绑定；Native embedded data URI仍可能整buffer加载，本轮不把成员过滤等同有界编译器。
+
+### 16.2 Query Field Consumer Necessity Matrix
+
+**当前源码事实**：Query生产代码未改。以下按静态Product、全部直接消费者审计；`Derived`指后续表示可以无损推导，不能在当前schema中直接删字段。`Optional`须有显式产品能力/consumer；不能因未来可能需要就保持全量展开数组。
+
+| 字段/语义 | 直接消费者与实际作用 | Leaf required | Coarse required / 分类 | 后续决策约束 |
+| --- | --- | --- | --- | --- |
+| header/version/recipe、queryContentHash | [QuerySection](../../engine/src/assets/geometry-product/GeometryProductQuerySection.ts)、descriptor/admission、Worker resident receipt：结构/整内容身份，先于页上传 | 必需 | 必需 | 将来root认证chunk目录、chunk各验hash；不能只验证geometry hash |
+| asset范围、source triangle/count、cluster flags | QuerySection完整覆盖、leaf primitive bijection、Cut coverage-critical判定 | 必需 | 必需；leaf/approximate等可Derived | 保留原primitive身份域，不把coarse identity误当leaf ID |
+| page/group/local meshlet、triangle count、format | [ResidentAttributes](../../engine/src/assets/geometry-product/GeometryProductResidentAttributes.ts)与页header/count交叉校验；[Directory](../../engine/src/gpu/GeometryQueryDirectory.ts)生成GPU地址 | 必需 | 必需语义；部分Derived | page association和format必须可重建且联合校验，关GI也不能删除Query依赖 |
+| material domain/slot | ResidentAttributes校验meshlet material；Directory保留记录，query source/native coverage消费实际材质绑定 | 必需语义 | 必需语义；可用表/Derived | 将来拆concrete material identity不等于删material binding/domain正确性 |
+| bbox/error/lod | QuerySection数值/图检查、[Cut](../../engine/src/gpu/GeometryQueryCut.ts)需求与误差选择、resident bounds/lod交叉检查 | bounds必需；error0/lod0可Derived | 必需；误差不是exact coverage证明 | coarse自身bbox未必含后代；当前Cut会继续下钻，不能错误提前剪枝 |
+| source primitive map | QuerySection leaf bijection与身份检查；Directory复制所选map，[SCGI](../../engine/src/shaders/scgi_query_geometry.ts)恢复source hit identity | 每tri必需 | identity必需；连续base+local可Derived，例外显式 | 不能将所有coarse map标Debug后删除，也不必永远逐tri展开 |
+| source vertex map起点/长度与值 | ResidentAttributes核每meshlet范围长度；QuerySection核leaf非invalid和源对应、content hash覆盖值；当前Directory不上传此map | Exact对应必需 | 当前coarse invalid可Derived；保留非默认例外 | 没有当前GPU deformation reader；值不等于GPU常驻刚需。不能因此抹掉Exact源对应 |
+| refine children / fine group、incoming cohort | QuerySection DAG/reachability/refinement检查；Cut parents/cohort/ancestor closure；resident refineGroup交叉检查 | leaf无children | 关系必需；group→range可Derived | 多父共享DAG不能变树，同group每meshlet关系不能擅自合并为单child |
+| roots / minimum cut / minimum pages | QuerySection完整覆盖与minimum精确性、Cut和工作集page准入 | leaf分类与覆盖语义必需 | 根与page coverage必需；列表可Derived/紧凑索引 | 不把新图索引变成另一份无界常驻全量leaf数组 |
+| topology / deformation revision | [WorkingSet](../../engine/src/gpu/GeometryQueryWorkingSet.ts)的静态query合同，目前非零不受支持 | 当前静态0 | Derived constant；非零为Optional能力 | 不为未实现deformation保存每帧映射；未来单独定义consumer/失效合同 |
+| cut primitive prefix、physical bank/offset/generation | Directory由cut/retained locations派生；SCGI地址恢复，受binding limit分段 | Derived runtime | Derived runtime | 非Cook永久数据。+60/+64覆盖为原cluster ID/primitive prefix，不是第二份GPU refinement图 |
+| triangle corners、position/UV/normal/tangent/color | [SCGI geometry](../../engine/src/shaders/scgi_query_geometry.ts)与[scene](../../engine/src/shaders/scgi_query_scene.ts)通过共享raster page decoder做表面重建/coverage | 几何页必需 | 实际cut几何页必需 | 没有独立Query corner数组；不能为省Query改变corner order或属性合同 |
+| 源名称、可视化标签、未来picking辅助 | 当前无生产picking/deformation owner依赖这些Query列 | Optional / Debug only | Optional / Debug only | 另存显式debug/source metadata；不能虚构未来reader阻止DCE |
+
+当前确切字节仍为`160 + 32*assets + 80*clusters + 4*(children + roots + minimum + minimumPages + primitiveMap + vertexMap)`。全量Query位于`openOegPack` metadata prefix；metadata提取query slice、provider slice、admission descriptor snapshot与完整SHA，以及Cut的typed数组/parents/Set/Map都会产生CPU字节/对象成本。它们跨阶段/所有权的生命周期不同，不能直接说所有slice永久同时驻留；但首屏尚不能只取small root。本轮只建立基线，不删除认证或mutable snapshot来“优化”峰值。
+
+**设计建议**：保留small graph + paged query/details目标；source identity、leaf bijection、coarse例外和DAG闭包为硬条件。primitive/vertex coarse默认编码、children group range与SoA只在P1-3重新冻结表示和联合验证后切换；没有新格式、删除map或宣称已减少Query bytes。
+
+### 16.3 独立检查、真实GPU与原失败
+
+- Native新鲜构建到`.codex-temp/p0-2-native/eengine-asset-cooker.exe`并记录`source.json`，默认`.local/bin`未覆盖；沿用固定Nyx/cgltf、meshoptimizer、Zstd与原编译选项。既有C-as-C++、unused、strerror警告保留。
+- `npm run typecheck --prefix engine`与新鲜`npm run build:test --prefix engine`成功。最终CPU批次42/42：新增[offline语义](../../engine/tests/contract/offline-cook-semantics.test.mjs)、[Query必要性](../../engine/tests/contract/geometry-query-necessity.test.mjs)，及既有QuerySection、QueryCut、Image Product、Appearance graph检查；另Accounting/Range/publisher 8/8，通过同一新Native运行，无skip。最后补充fixture修正的重跑日志为`.codex-temp/p0-2-contracts-final-rerun.log`；包闭包/恢复记录为`p0-2-package-contracts.log`。
+- 输入检查实际运行普通Offline、range、Native两个scene/unused mesh/node/默认material；KTX extension-only和valid fallback均选择实际KTX并核encoded SHA/index/semantic，WebP使用真正lossless图且PNG fallback合法；unsupported BMP与非法优先source明确拒绝。KTX使用现有32² UASTC alpha fixture真实解码；provided mip A按独立`64/192/123`检查。补充EXT实例fixture确认helper、Native与普通Offline明确拒绝而非漏实例，同一文件5/5重跑通过（`p0-2-instancing-rejection.log`）。固定质量`--fixed`仅证明语义接线，不冒称完成High search资格。
+- Query手写三cluster独立DAG包含两个不同coarse identity、共享一个exact leaf、invalid coarse vertices；核leaf双射、hash mutation/sentinel/cycle拒绝。一个coarse自身bbox在需求域外而共享后代在域内，Cut仍发现后代，且只输出一次。既有Cut的正确分支保留，没有虚构一次生产“修复”。
+- [semantic-fixtures](../../engine/tools/extreme-web-asset/semantic-fixtures.mjs)可重生成8² native AVIF，独立固定avifdec核A0/255；两次目录identity均为`94f6f21424ae718aedbee87101dfab9b7084964131f5c304decd1d8694a5c24f`，encoded SHA为`01be62891b4e452222e731288e34733f9baf29d864c317579bc20ac2417cf2c8`。
+- `node tools/gpu-oracle.mjs offline-material-alpha --json`在新鲜test build上串行通过；[真实oracle](../../engine/tests/oracle/offline-material-alpha-gpu.mjs)使用共享Worker→完整Spark BC7 RGBA→TextureResidency→真实Standard native material evaluation，不用替代kernel或exact coverage plane。NVIDIA Turing / Chrome156，GPU/scoped errors、device loss均空；Web A0/128/255对应decoded codepoint0/129/255、specularWeight0/0.25294119119644165/0.5，Native AVIF A0/255对应0/0.5。retain/release后credit归零。最终`.codex-temp/p0-2-material-alpha-gpu-current.json`保存源码/build/oracle指纹；host有一次资源403控制台行，不是GPU错误，不将日志表述为全无诊断。
+- 收尾：本轮涉及的18个MJS文件语法检查与`git diff --check`通过；8份相关文档的320个verifies路径、203个本地链接/锚点全部有效。设计当前事实、两个domain页与同一来源账本同步，没有新增平行设计/状态文档。
+
+原失败保留并分类：初版fixture修改frozen descriptor、CPU evaluator用了错误context，以及stale语义拒绝测试意外先准备另一张cold albedo，均只修fixture，不放宽production immutability/Worker/语义检查。曾把读取`.test-dist`的测试与重建并行，导致缺失模块；改为等待新鲜构建完成后测试，保留旧log。首个GPU oracle在A128上以CPU F64比较恰好落边界的GPU F32，误差为一个UNORM8 codepoint加归一化舍入；原`p0-2-material-alpha-gpu.json`保留，改成独立codepoint差≤1及精确F32重建，端点仍0 codepoint，未增加画质预算。最终通过不追改原失败。
+
+### 16.4 Cost Card、architecture review与停止边界
+
+| 改动 | Disk/CDN与Network | CPU / RAM临时 | GPU upload / VRAM | Stable GPU / Complexity / Quality | ideal / expected / worst |
+| --- | --- | --- | --- | --- | --- |
+| 保留linear A | AVIF多出实际live A信息，量依图片；未全场测量，不报压缩收益 | canonical既有4B/texel；评价增加1KiB A histogram，离线增加A统计 | 原data-rgb已为16B/4×4 BC7，最终block/upload大小不变；完整RGBA kernel替代RGB分支，冷编码成本需后续比较 | 同一采样/BC7 decoder，无新增frame dispatch/资源owner；High保留，非普通alpha bit-exact | constant A开销小；常见live A正确；高熵A网络/冷编码成本增加，不能以旧错误255为正确性基线 |
+| coverage closure | 移除与coverage无关的exact请求；节省至多原该任务R8各mip之和，完整场景未计收益 | publication/offline有限图遍历，无逐帧扫描；旧source失配要求recook | 无关exact plane不再分配/上传；真正coverage保持原resident合同 | 稳定帧新增ALU/sample/dispatch为0；复用现有graph selector | 无误请求时0；MASK+specular常见可省R8；共享任务/不同usage可能让节省不成立，不能与dedup直接相加 |
+| 共享source/KTX冷导入 | 选正确source可能比错误fallback大或小；KTX输入不是新的发布codec | 复用完整decoder，RGBA输出`4*Σ mip(w*h)`；WASM与native heap维持原准入，Node总RSS未测 | 最终产品/驻留ABI不变；保留作者mip，可能增加此前遗漏的合法层 | 无新frame路径；既有解码器依赖/许可，cold工作 | 单层0额外mip；部分chain保留作者层；最大合法输入仍受96MiB native准入，不保证总RSS=96MiB |
+| scene域/默认材质 | 删除未选域几何/实例；默认`{}`及index有界增加；shared mesh仅Cook一次 | 额外可达bitset约nodes+meshes字节及迭代stack；少解码无关mesh | 正确域自然减少不必要上传；本轮无全场量化 | 相同主链/页ABI，未加Runtime实体或实例产品 | 单scene无冗余时近0；多scene避免错误额外域；选定scene很大仍可能全量Canonical峰值 |
+| Query基线 | 0变化 | 测试/审计成本，production新增0 | 0变化 | 没有删验证、map、page或SCGI分支 | 0/0/0运行成本收益；P1-3另立编码Cost Card |
+
+Architecture review：producer→semantic→recipe→image target→transcoder→真实材质消费闭合；覆盖请求有唯一图语义，source选择有共享函数。Loader没有长期GPU资源，现有TextureResidency/VT/ScenePublication仍唯一owner；未增加submit、稳定帧扫描、第二套Runtime、CAS/新codec或格式bridge。Query必要性矩阵不等于字段已删除；实例显式拒绝不等于实例能力实现。
+
+没有全场Zorah/Venice/Dungeon recook、WASM重生成、整Renderer画面/组合生命周期/跨codec性能或High全资产重新资格；既有Dungeon包身份失败仍按§15保存。本轮结果仅提升上述小输入语义与真实材质消费证据，不授予完整画质/部署/性能adoption。**P0-2完成，停在P1-1之前。**

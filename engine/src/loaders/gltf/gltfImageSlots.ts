@@ -3,6 +3,7 @@
  */
 
 import type { GltfDocument, GltfMaterial, GltfTextureDef } from "./GltfLoader.js";
+import { gltfTextureSourceIndex } from "./GltfTextureSource.js";
 
 export function collectLoadImageSources(
   materials: GltfMaterial[] | undefined,
@@ -18,11 +19,9 @@ export function collectLoadImageSources(
       const p = top[g] ?? pbr[g];
       if (p !== undefined) {
         const texture = textures![p.index]!;
-        a.add(
-          texture.extensions?.KHR_texture_basisu?.source ??
-            texture.extensions?.EXT_texture_webp?.source ??
-            texture.source!,
-        );
+        // This stage has no image array yet; the loader validates the final
+        // image-domain extent when constructing textures.
+        a.add(gltfTextureSourceIndex(texture, Number.MAX_SAFE_INTEGER));
       }
     }
   }

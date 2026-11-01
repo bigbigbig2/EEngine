@@ -24,7 +24,7 @@ verifies:
     - engine/src/framegraph/GPUCommandContext.ts
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/tools/asset-core
-    - engine/tools/eengine-web-geometry-cooker
+    - engine/tools/web-geometry-cooker
     - engine/tools/texture-codec
     - engine/tools/extreme-web-asset
     - engine/tools/cook-offline-scene.mjs
@@ -34,6 +34,8 @@ verifies:
 # 极致 Web 资产压缩：图片传输、GPU 编码与紧凑驻留
 
 日期：2026-10-20。设计初始源码快照为`5f3f4153`，不是当前实现状态；实际代码切换与未闭合事项只读唯一配套[执行文档](../implementation/eengine-extreme-web-asset-compression-execution-2026-10.md)§12，不把旧U0实验当生产迁移。
+
+**2026-11-01职责调整**：未来 Offline 编译、Product 身份、通道/常量消除、CAS、分包及 transport 取舍统一由[Offline Asset Compiler 设计](eengine-offline-asset-compiler-2026-11.md)与[执行计划](../implementation/eengine-offline-asset-compiler-execution-2026-11.md)负责。本文件保留当前 Image/VT/Spark Runtime 算法与采样合同；下文 AVIF 已定主线、非竞争实验与不回 XUBC7 的排他规定只描述原模块实施决策，不冻结新 Offline 候选。实际切换前 AVIF 仍是当前生产事实；新候选须完整保留语义、比较成本并在同一产品闭包切换，不恢复退休 BC 产品或双 Runtime。原 E0–E5 状态、失败、未完成资格与许可边界原样保留，本次未新增算法采用。
 
 本文件与配套执行文档完全替换并删除上一对 Web asset delivery/residency 文档，不保留并行设计、旧参数冻结或第二份 progress。准备与E0–E4已提交；当前用户已授权最终E5集中集成，实际结果与未完成项只读执行§12。按用户2026-10-20再次明确的节奏，前置阶段只连续实现、对照设计和最小正确性检查，全部场景cook/recook、部署与全路径集成测试集中到最后E5；不为中间阶段可运行保留旧路径兼容。
 

@@ -66,6 +66,7 @@ export function imageGpuFormat(semantic: ImageTextureSemantic): GPUTextureFormat
     case "color-rgba":
       return "bc7-rgba-unorm-srgb";
     case "data-rgb":
+    case "data-rgba":
     case "moment-xyz":
       return "bc7-rgba-unorm";
     case "normal-xy":

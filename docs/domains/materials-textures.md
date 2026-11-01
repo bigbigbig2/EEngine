@@ -12,6 +12,10 @@ verifies:
     - engine/src/assets/ImageTextureSource.ts
     - engine/src/assets/ImageTexturePages.ts
     - engine/src/assets/PcMaterialTextures.ts
+    - engine/src/assets/ImageTextureProduct.ts
+    - engine/tools/cook-offline-scene.mjs
+    - engine/tests/contract/offline-cook-semantics.test.mjs
+    - engine/tests/oracle/offline-material-alpha-gpu.mjs
     - engine/src/assets/codec
     - engine/src/assets/web-cook/WebCookSceneSource.ts
     - engine/src/loaders/gltf
@@ -44,6 +48,10 @@ verifies:
 `TextureResidency`是普通长期array/layer、handle、neutral层、refcount与fence退休owner；mandatory图片和完整resident exact coverage先隐藏准备，再沿scene事务发布。BC5在Native sample边界重建Z，provided XYZ/moment与之区分；padded物理尺寸不改变源逻辑尺寸，`image_texture_sampling`按逐层逻辑域过滤。
 
 2026-10-21：exact coverage只对masked coverage成立。标准appearance graph无条件输出alpha，因此不能仅凭base sample的readMask bit8判断coverage；cook与runtime统一按`compileCanonicalMaterial(...).coverage === "masked"`请求/要求exact R8。OPAQUE材质不再生成或要求常量R8 plane，颜色plane回到runtime mip；BLEND同理。该修正消除了hello固定Q80基线的6.99MB常量alpha，并使cook与runtime合同一致。
+
+2026-11-01：`materialExactAlphaLeaves`进一步按MASK的真实alpha输出闭包确定exact请求；specular等普通shading A不再仅因同材质为MASK就附带R8。`texture_specular`及live A的linear graph使用新`data-rgba`，canonical保留A、AVIF为linear 444/10-bit、冷GPU编码复用完整BC7 RGBA，最终为`bc7-rgba-unorm`。数据A沿线性mip合同，不套opacity颜色加权；旧data-rgb不能服务live A，要求recook。普通shading A遵守High合同，不声明bit-exact；RGB驱动custom coverage未新增exact能力。
+
+普通glTF、GLB Catalog与Offline共用`gltfTextureSourceIndex`：Basis→WebP→普通source，已声明的优先source非法则拒绝。Offline新增对既有受限KTX2 canonical importer的复用，注入本地资源读取、保持decoder hash/容量校验和作者mips；PNG/JPEG/WebP仍用Sharp。不是direct BC网络传输或任意KTX支持。以上源码与必要检查详见[Offline执行§16](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p0-2-results)。此前hello修复记录不证明当前磁盘快照已重Cook；P0-1只读现存快照仍测得6,990,505B常量exact项，需重新生成/后续DCE，不能把历史改动与该快照重复计作节省。
 
 `VirtualTextureResidency`唯一拥有页表、format atlas、protected tail、主/query需求、父级闭包、pending、victim/eviction/rescue及mapping/退休；`VirtualTextureFeedback`保留延迟wanted/used/union和overflow恢复。新图片lease经GPU装配/编码进入真实slot/layer，不再下载最终BC+Zstd纹理页。VT同源尾层和普通exact plane沿现有材质publication接线；全部实际组合语义留最终集成验证，不据源码接线宣称画面通过。
 

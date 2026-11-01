@@ -1,4 +1,6 @@
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
+import { writeAssetSizeReport } from "./asset-size-accounting.mjs";
+import { selectedSceneNodes } from "./offline-scene-semantics.mjs";
 import { createReadStream } from "node:fs";
 import { open, readFile, writeFile, mkdir, rename, unlink } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -16,12 +18,14 @@ import { imageMipCount } from "../.test-dist/assets/ImageTextureProduct.js";
 import {
   MATERIAL_TEXTURE_PROPERTIES,
   materialTextureSemantic,
-  materialTextureLeaves
+  materialTextureLeaves,
+  materialExactAlphaLeaves
 } from "../.test-dist/assets/PcMaterialTextures.js";
 import { parseGltfMaterial } from "../.test-dist/loaders/gltf/gltfMaterials.js";
 import { textureFromGltf } from "../.test-dist/loaders/gltf/gltfTextures.js";
+import { gltfTextureSourceIndex } from "../.test-dist/loaders/gltf/GltfTextureSource.js";
+import { importCanonicalKtx } from "../.test-dist/assets/codec/ImageTextureKtxImport.js";
 import { TextureImage } from "../.test-dist/texture/TextureImage.js";
-import { compileCanonicalMaterial } from "../.test-dist/material/CanonicalMaterial.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const self = fileURLToPath(import.meta.url);
@@ -69,16 +73,30 @@ async function textureTask(taskPath) {
   const task = await json(taskPath);
   const started = performance.now();
   const encoded = await range(task.source, task.offset, task.length);
-  const require = createRequire(resolve(root, ".local/offline-cook-deps/package.json"));
-  const sharp = require("sharp");
   const color = task.options.semantic.startsWith("color-");
   // Source orientation is applied before canonical extraction. Color ICC is
   // converted to sRGB; linear material channels are not gamma-adjusted.
-  let decoder = sharp(encoded).rotate();
-  if (color) decoder = decoder.toColourspace("srgb");
-  const { data, info } = await decoder.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-  if (info.channels !== 4) throw new Error("Canonical image must have straight RGBA");
-  const base = { width: info.width, height: info.height, rgba: new Uint8Array(data) };
+  let inputs, canonicalToolHash;
+  if (task.mimeType === "image/ktx2") {
+    const resources = {};
+    inputs = await importCanonicalKtx(encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength), color, async (url) => {
+      const bytes = await readFile(url);
+      resources[url.pathname] = hash(bytes);
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    });
+    canonicalToolHash = hash(JSON.stringify({ resources,
+      wrapper: hash(await readFile(new URL("../.test-dist/assets/codec/ImageTextureKtxImport.js", import.meta.url))) }));
+  } else {
+    if (!["image/png", "image/jpeg", "image/webp"].includes(task.mimeType)) throw new Error(`Unsupported offline image decoder: ${task.mimeType}`);
+    const require = createRequire(resolve(root, ".local/offline-cook-deps/package.json"));
+    const sharp = require("sharp");
+    let decoder = sharp(encoded).rotate();
+    if (color) decoder = decoder.toColourspace("srgb");
+    const { data, info } = await decoder.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    if (info.channels !== 4) throw new Error("Canonical image must have straight RGBA");
+    inputs = [{ width: info.width, height: info.height, rgba: new Uint8Array(data) }];
+  }
+  const base = inputs[0];
   let semantic = task.options.semantic;
   if (semantic === "normal-xy") {
     for (let at = 2; at < base.rgba.length; at += 4) {
@@ -92,9 +110,8 @@ async function textureTask(taskPath) {
     task.virtual ||
     task.options.exactAlpha ||
     semantic === "moment-xyz" ||
+    inputs.length > 1 ||
     Math.max(base.width, base.height) > 2048;
-  const inputs = [base];
-  let canonicalToolHash;
   if (provided) {
     const scratch = dirname(taskPath);
     const filterBuild = await json(executable + ".json");
@@ -104,10 +121,11 @@ async function textureTask(taskPath) {
     canonicalToolHash = hash(
       JSON.stringify({
         filterBuild,
+        sourceImport: canonicalToolHash ?? null,
         wrapper: hash(await readFile(new URL("./offline-image-resample.mjs", import.meta.url)))
       })
     );
-    for (let level = 1; level < imageMipCount(base.width, base.height); level++) {
+    for (let level = inputs.length; level < imageMipCount(base.width, base.height); level++) {
       const previous = inputs.at(-1);
       inputs.push(resampleOfflineImage(executable, scratch, previous, color, semantic === "normal-xy"));
     }
@@ -198,11 +216,8 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   const sourceBytes = header.readUInt32LE(8);
   const jsonLength = header.readUInt32LE(12);
   const document = JSON.parse((await range(input, 20, jsonLength)).toString("utf8"));
-  // Resolve the encoded WebP source before the ordinary material importer maps textures.
-  for (const texture of document.textures ?? []) {
-    const webpSource = texture.extensions?.EXT_texture_webp?.source;
-    if (webpSource !== undefined) texture.source = webpSource;
-  }
+  const selected = selectedSceneNodes(document);
+  const activeNodes = new Set(selected.nodes);
   const binHeader = await range(input, 20 + jsonLength, 8);
   if (binHeader.readUInt32LE(4) !== 0x004e4942 || document.buffers?.length !== 1)
     throw new Error("Expected one embedded GLB buffer");
@@ -218,7 +233,9 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
 
   const sourceImages = document.images ?? [];
   const sourceTextures = document.textures ?? [];
-  const sourceMaterials = document.materials ?? [];
+  const sourceMaterials = [...(document.materials ?? [])];
+  const defaultMaterial = sourceMaterials.length;
+  if (selected.meshes.some((mesh) => document.meshes[mesh].primitives.some((primitive) => primitive.material === undefined))) sourceMaterials.push({});
   const sourceSamplers = document.samplers ?? [];
   const images = sourceImages.map(() => TextureImage.fromEncodedImage(new ArrayBuffer(0), "image/png"));
   const textures = sourceTextures.map((value) => textureFromGltf(value, images, sourceSamplers));
@@ -227,33 +244,30 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   // bit alone does not mean the material needs exact coverage. Only masked
   // coverage consumes it; opaque/transparent materials would otherwise ship a
   // constant opaque R8 plane and full provided color mips.
-  const compiledMaterials = materials.map((material) => compileCanonicalMaterial(material));
   const textureIndices = new Map(textures.map((texture, index) => [texture, index]));
   const tasks = new Map();
   const demandTraces = process.env.EENGINE_IMAGE_DEMAND_TRACES
     ? await json(resolve(process.env.EENGINE_IMAGE_DEMAND_TRACES))
     : {};
-  const bindings = materials.map((material, materialIndex) => {
+  const bindings = materials.map((material) => {
     const result = {};
     const live = new Set(materialTextureLeaves(material));
+    const exact = new Set(materialExactAlphaLeaves(material));
     for (const property of MATERIAL_TEXTURE_PROPERTIES) {
       const texture = material[property];
       if (!texture || !live.has(texture)) continue;
       const textureIndex = textureIndices.get(texture);
-      const imageIndex = document.textures[textureIndex].source;
+      const imageIndex = gltfTextureSourceIndex(document.textures[textureIndex], sourceImages.length);
       const image = document.images[imageIndex];
+      if (document.textures[textureIndex].extensions?.KHR_texture_basisu && image.mimeType !== "image/ktx2") throw new Error("KHR_texture_basisu source must use image/ktx2");
+      if (!["image/png", "image/jpeg", "image/webp", "image/ktx2"].includes(image.mimeType)) throw new Error(`Unsupported offline image decoder: ${image.mimeType}`);
       if (image.bufferView === undefined) throw new Error("Expected embedded image");
       const view = document.bufferViews[image.bufferView];
       const semantic = materialTextureSemantic(property);
-      const compiled = compiledMaterials[materialIndex];
 
       const options = {
         semantic,
-        exactAlpha:
-          compiled.coverage === "masked" &&
-          compiled.appearance.samples.some(
-            (sample) => sample.binding.texture === texture && (sample.readMask & 8) !== 0
-          ),
+        exactAlpha: exact.has(texture),
         addressU: ["clamp-to-edge", "repeat", "mirror-repeat"][texture.wrapS],
         addressV: ["clamp-to-edge", "repeat", "mirror-repeat"][texture.wrapT]
       };
@@ -303,13 +317,12 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   const instanceMaterials = [],
     instanceProfiles = [];
   geometry.nodes = document.nodes.map((node) => {
-    if (node.skin !== undefined) throw new Error("Static offline scene does not support skinning");
     const result = structuredClone(node);
     delete result.mesh;
     return result;
   });
   for (const [nodeIndex, node] of document.nodes.entries()) {
-    if (node.mesh === undefined) continue;
+    if (!activeNodes.has(nodeIndex) || node.mesh === undefined) continue;
     for (const meshIndex of meshParts[node.mesh]) {
       const primitive = geometry.meshes[meshIndex].primitives[0];
       const a = primitive.attributes;
@@ -319,7 +332,7 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
         ...(node.extras === undefined ? {} : { extras: structuredClone(node.extras) })
       });
       (geometry.nodes[nodeIndex].children ??= []).push(child);
-      instanceMaterials.push(primitive.material ?? 0);
+      instanceMaterials.push(primitive.material ?? defaultMaterial);
       instanceProfiles.push({
         hasAuthoredVertexColor: a.COLOR_0 !== undefined,
         hasUv0: a.TEXCOORD_0 !== undefined,
@@ -458,7 +471,7 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
       throw new Error("Completed image checkpoint lacks the complete qualified search");
     }
   }
-  const triangles = document.meshes.reduce(
+  const triangles = selected.meshes.map((index) => document.meshes[index]).reduce(
     (sum, mesh) =>
       sum +
       mesh.primitives.reduce(
@@ -498,9 +511,10 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
       bytes: sourceBytes,
       sha256: sourceHash,
       triangles,
-      meshes: document.meshes.length,
-      primitives: geometry.meshes.length,
-      materials: materials.length,
+      scene: selected.sceneIndex,
+      meshes: selected.meshes.length,
+      primitives: selected.meshes.reduce((sum, index) => sum + document.meshes[index].primitives.length, 0),
+      materials: document.materials?.length ?? 0,
       textures: sourceTextures.length,
       images: sourceImages.length,
       cookedImages: cookedImages.size
@@ -536,7 +550,8 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   const pendingManifest = join(output, `scene.materials.json.${process.pid}.partial`);
   await writeJson(pendingManifest, result);
   await rename(pendingManifest, join(output, "scene.materials.json"));
-  log({ phase: "complete", output, ...result.evidence });
+  const size = await writeAssetSizeReport(output, { producerEvidence: geometryReceipt });
+  log({ phase: "complete", output, ...result.evidence, sizeAccounting: size.TOTAL });
 }
 
 try {

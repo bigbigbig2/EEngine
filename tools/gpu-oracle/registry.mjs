@@ -172,6 +172,17 @@ export const oracles = Object.freeze([
     description: "XeGTAO directional Main, RGBA8 codec and joint denoise vs pinned independent CPU fixtures."
   }),
   Object.freeze({
+    name: "offline-material-alpha",
+    file: "engine/tests/oracle/offline-material-alpha-gpu.mjs",
+    url: "/engine/tests/oracle/offline-material-alpha-gpu.mjs",
+    entry: "runOfflineMaterialAlphaGpu",
+    requiredFeatures: ["texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [".local/extreme-web-asset/"],
+    timeoutMs: 90000,
+    description: "Linear data alpha through shared preparation, BC7 RGBA, residency and the actual Standard specular graph."
+  }),
+  Object.freeze({
     name: "image-texture-residency",
     file: "engine/tests/oracle/image-texture-residency-gpu.mjs",
     url: "/engine/tests/oracle/image-texture-residency-gpu.mjs",

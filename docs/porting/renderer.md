@@ -5,6 +5,8 @@ verifies:
   files:
     - docs/design/eengine-user-world-runtime-boundaries-2026-10.md
     - docs/implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md
+    - docs/design/eengine-offline-asset-compiler-2026-11.md
+    - docs/implementation/eengine-offline-asset-compiler-execution-2026-11.md
     - docs/design/eengine-sssr-reconstruction-2026-10.md
     - docs/implementation/eengine-sssr-reconstruction-execution-2026-10.md
     - docs/design/EEngine-DevTools-System-Spec.md
@@ -14,6 +16,13 @@ verifies:
     - docs/design/eengine-extreme-web-asset-compression-2026-10.md
     - engine/src/assets/codec/ImageTextureCook.ts
     - engine/src/assets/codec/ImageTextureImport.ts
+    - engine/src/assets/codec/ImageTextureKtxImport.ts
+    - engine/src/assets/PcMaterialTextures.ts
+    - engine/src/loaders/gltf/GltfTextureSource.ts
+    - engine/tools/offline-scene-semantics.mjs
+    - engine/tests/contract/offline-cook-semantics.test.mjs
+    - engine/tests/contract/geometry-query-necessity.test.mjs
+    - engine/tests/oracle/offline-material-alpha-gpu.mjs
     - engine/src/assets/geometry-product/GeometryProductResidentAttributes.ts
     - engine/tools/asset-core/vendor/meshoptimizer/source.json
     - tools
@@ -112,12 +121,12 @@ verifies:
     - engine/src/render/FrameGeometryArena.ts
     - engine/src/assets/geometry-product/GeometryProductWorkload.ts
     - engine/tests/oracle/geometry-product-scale-gpu.mjs
-    - engine/tools/oengine-asset-core/src/geometry/GeometryCooker.cpp
+    - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
     - engine/tools/cook-range-gltf-scene.mjs
-    - engine/tools/oengine-asset-core/src/import/GltfImporter.cpp
-    - engine/tools/oengine-asset-core/include/oengine_asset/SurfaceMetadata.h
+    - engine/tools/asset-core/src/import/GltfImporter.cpp
+    - engine/tools/asset-core/include/eengine_asset/SurfaceMetadata.h
     - engine/tests/contract/range-offline-cook.test.mjs
-    - docs/porting/nyx-function-map.json
+    - docs/porting/geometry-function-map.json
     - examples/integrated/bistro-texture-compression/sun-calendar.ts
     - examples/integrated/bistro-texture-compression/main.ts
     - examples/tests/sun-calendar.test.mjs
@@ -1857,7 +1866,7 @@ GRS-3集中复核补齐原始完整Page→真实Residency→production WGSL的�
 
 ## Surface Cache GI 2026-10-17
 
-**2026-10-31 Cornell场景复用 / 非算法adoption。** three.js `0.187.0`，npm gitHead [`7e89746a687bb88271253698fa108b1dd59825d0`](https://github.com/mrdoob/three.js/tree/7e89746a687bb88271253698fa108b1dd59825d0)，MIT，notice随示例`THREE-LICENSE.txt`保留。`examples/webgpu_postprocessing_ssgi.html`的Cornell construction → `examples/modules/scgi-cornell-box/prepare.mjs::buildReferenceScene`执行固定源码 → 同版`examples/jsm/exporters/GLTFExporter.js::parseAsync`直接复用 → 本地GLB → 既有offline cooker / GeometryProduct → `loadCookedScene` / 当前Native和SCGI；保留几何、normal/UV/index、材质/Unlit、实例变换与cast/receive，shadow flags通过既有node extras适配，灯/相机由示例按源值配置。`SSGINode.js::setup/horizonSampling`、`TRAANode.js::setup/updateBefore`仅研究屏幕visibility-bitmask、合成与颜色history，不复制/移植为SCGI。无three runtime生产依赖。逐源数组/材质/flags校验与真实production页面smoke通过，仅支持场景复用；point shadow、独立background/Ambient、NoToneMapping/TRAA未覆盖，常量IBL只作为显式近似，不称完整效果采用。固定文件SHA、GLB身份与未覆盖项记`assets/scene-info.json`，详细结果见[SCGI执行§9](../implementation/eengine-surface-cache-gi-execution-2026-10.md#9-threejs-cornell-调试示例2026-10-31不启动-scgi-算法修复)。
+**2026-10-31 Cornell场景复用 / 非算法adoption。** three.js `0.187.0`，npm gitHead [`7e89746a687bb88271253698fa108b1dd59825d0`](https://github.com/mrdoob/three.js/tree/7e89746a687bb88271253698fa108b1dd59825d0)，MIT，notice随示例`THREE-LICENSE.txt`保留。`examples/webgpu_postprocessing_ssgi.html`的Cornell construction → `examples/modules/scgi-cornell-box/prepare.mjs::buildReferenceScene`执行固定源码 → 同版`examples/jsm/exporters/GLTFExporter.js::parseAsync`直接复用 → 本地GLB → 既有offline cooker / GeometryProduct → `loadCookedScene` / 当前Native和SCGI；保留几何、normal/UV/index、材质/Unlit、实例变换与cast/receive，shadow flags通过既有node extras适配，灯/相机由示例按源值配置。`SSGINode.js::setup/horizonSampling`、`TRAANode.js::setup/updateBefore`仅研究屏幕visibility-bitmask、合成与颜色history，不复制/移植为SCGI。无three runtime生产依赖。逐源数组/材质/flags校验与真实production页面smoke通过，仅支持场景复用；point shadow、独立background/Ambient、NoToneMapping/TRAA未覆盖，常量IBL只作为显式近似，不称完整效果采用。固定文件SHA、GLB身份与未覆盖项记`assets/scene-info.json`；保留的场景说明见[示例来源](../../examples/modules/scgi-cornell-box/README.md#原例到底是什么)，原始检查范围见[示例验证记录](../../examples/modules/scgi-cornell-box/README.md#验证与后续)，当前算法实施与资格见[SCGI重构执行](../implementation/eengine-scgi-reconstruction-execution-2026-10.md)。
 
 本节沿用2026-10-17来源记录；原[设计](../design/eengine-surface-cache-gi-2026-10.md)与[执行](../implementation/eengine-surface-cache-gi-execution-2026-10.md)已为历史，后续唯一目标/步骤转[重构设计](../design/eengine-scgi-reconstruction-2026-10.md)与[执行](../implementation/eengine-scgi-reconstruction-execution-2026-10.md)。下文早期阶段的“待实施/未production adopt”按当时范围读取，后续具体采用以对应实际记录为准，不合并成整个Unity/Brixelizer已采用声明。已核固定源码算法入口、关键分支、数据布局和宿主调度，未构建第三方工程，不声称审计其全部框架；来源、旧结果或论文不能证明新重构已完成。
 
@@ -2306,3 +2315,78 @@ XeGTAO `a5b1686c7ea37788eeb3576b5be47f7c03db532c`（MIT），`ambient_occlusion.
 Reference：W3C [PNG Second Edition, 2003-11-10](https://www.w3.org/TR/2003/REC-PNG-20031110/)，§9.2 Table 9.1的filter2/Up：编码为当前原始byte减上一行原始byte，解码为filtered byte加上一行已解码byte，均mod256，首行预测0。`ImageTextureImport::encodeCanonicalPng`是此简单规范公式的本地表达，不复制第三方encoder源码；DEFLATE继续直接复用平台`CompressionStream`。保留straight RGBA、全部通道/尺寸/mip、原PNG framing与CRC，不借canvas或有损编码改变像素。PNG tool identity更新为`web-canonical-png-up-v2`，源像素identity不变，recipe/payload identity正常失效，不做旧缓存兼容映射。
 
 该冷导入改变不涉及AVIF质量/原生encoder、Basis canonical resampler、Spark BC内核或GPU所有权。已有4MiB/item、2048²/item、encoded/temporary/replay准入保持不变，不承诺任意不可压缩输入都能装入。NPOT/straight-alpha/byte-wrap独立逆变换、2K容量回归及超界拒绝由`canonical-png.test.mjs`保护；完整Dungeon与真实BC/精确coverage的本次结果读资产压缩执行文档，不从无损包装推导BC画质或性能提升。
+
+<a id="offline-cook-research-2026-11-01"></a>
+<a id="offline-asset-compiler-research-2026-11-01"></a>
+
+### 2026-11-01 · 统一 Offline Asset Compiler 研究
+
+本节合并原局部Cook来源，记录截至2026-11-01的 **Reference / Candidate / Proposed reuse / Proposed port**；已有依赖的既有采用状态不变，没有新production adoption。目标、Cost Cards、Exact合同见[统一设计](../design/eengine-offline-asset-compiler-2026-11.md)，实施及原始诊断限制见[执行计划](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#evidence)。固定revision是本次核读快照，不声称各上游在未来保持最新；下列未进入生产的解码成本、质量与本地收益均待验证。
+
+**Geometry / Query / Instance**
+
+| 固定来源、许可与具体入口 | 拟议本地映射 / 保留与适配 / 当前状态 |
+| --- | --- |
+| cgltf 1.15，现有Nyx snapshot `MiniEngine/ThirdParty/cgltf/cgltf.h` SHA256 `123d322d3eff8db5dc34a690131037a89972dff91793050caa48353a5911b4d7`，MIT；另核读[upstream `85cd62382dfea638278962690cf515023f33ed00`](https://github.com/jkuhlmann/cgltf/blob/85cd62382dfea638278962690cf515023f33ed00/cgltf.h)的instancing结构、validate、accessor read/unpack和node transform | Proposed direct reuse：`GltfImporter.cpp`与两条offline工具的统一原型/placement catalog；保留同count、缺省TRS、normalized rotation、sparse/stride/offset和全部多primitive绑定。现有LoadView/meshopt decoder读取实例view，不照搬上游样例的未压缩view限制。既有parser pin不升级；尚未接通离线EXT消费。 |
+| [Khronos EXT_mesh_gpu_instancing](https://github.com/KhronosGroup/glTF/blob/59ecbdba704206bb656965ab4e202881806066f1/extensions/2.0/Vendor/EXT_mesh_gpu_instancing/README.md)，`59ecbdba704206bb656965ab4e202881806066f1`；[许可分类](https://github.com/KhronosGroup/glTF/blob/59ecbdba704206bb656965ab4e202881806066f1/LICENSE.adoc)将vendor扩展标为LicenseRef-TBD，不称其为MIT源码 | 规范Reference，无规范文字/源码移植；nodeWorld×instanceTRS、同count和自定义属性范围为语义依据。不将EXT不存在的标准逐实例材质/动画机制当已支持。实际parser复用cgltf MIT实现。 |
+| [meshoptimizer v1.3](https://github.com/zeux/meshoptimizer/tree/9e1f07b159d3cb777f1c67ed31fc11fd117986f4)，2026-09-25，MIT；`vertexcodec.cpp::meshopt_encodeVertexBuffer/meshopt_decodeVertexBuffer`，`indexcodec.cpp::*IndexSequence`，`meshletcodec.cpp::*Meshlet` | 沿用既有vendored pin；本轮新用途仅为Proposed reuse到transport encode/Worker decode。原始F32/已编码属性位模式、角点顺序与source maps完整保留。meshlet/index-buffer codec的循环角点旋转不能暗中接受；需恢复sideband或用保序方案，完整u32/sentinel另验。没有升级simplify/remesh profile。 |
+| [NVIDIA vk_lod_clusters `20352f04a5bce46938ca63871c1389b0fac921fa`](https://github.com/nvpro-samples/vk_lod_clusters/tree/20352f04a5bce46938ca63871c1389b0fac921fa)，2026-10-06，Apache-2.0；`src/scene_cluster_compression.cpp::ArithmeticCompressor/ArithmeticDeCompressor<uint32_t,DIM>`、`Scene::compressGroup/decompressGroup/compressGroupTriangles/decompressGroupTriangles`；`scene.hpp`配置与`docs/scenes.md` | Proposed port候选只包含dropBits=0的完整位模式编码/解码、raw盈利条件和必要边界，映射到现有pack transport/Worker preparation，重建原SoA4页；wrapper增加不可信extent校验。拒绝默认7尾数位丢弃、normal/tangent再量化、Vulkan/CLAS/meshshader/稀疏buffer框架。上游Zorah缓存数字不是本地无损体积资格。未复制到production、未运行本地该kernel，不声明采用或速度。 |
+| [Zstd 1.5.7](https://github.com/facebook/zstd/tree/f8745da6ff1ad1e7bab384bd1f9d742439278e99)，既有pin `f8745da6ff1ad1e7bab384bd1f9d742439278e99`，选BSD-3-Clause；`GeometryZstd.h::EncodeGeometryZstd`及既有完整WASM decoder | 既有direct reuse保持；Proposed extension为Query/Exact独立有界frame，保留window/checksum/content-size/no-dictionary及raw不膨胀规则，显式认证expected decoded length。111个256KiB Query实验块原字节往返，不等于新reader/浏览器通过；不把该实验块长强制成全部产品常量。 |
+| [AMD DGF SDK v1.2 `d97e46493b92d7b2e4445f740fc9dcc7ff53aff3`](https://github.com/GPUOpen-LibrariesAndSDKs/DGF-SDK/tree/d97e46493b92d7b2e4445f740fc9dcc7ff53aff3)，2026-05-06源码/05-07发布，核心文件MIT；`DGFBaker/source/{Quantization,DGFS}.cpp`、`include/DGFS.h`与README | Reference / 本轮不采用：DGFS精确恢复DGF块不代表原始F32/角点/属性无损；量化、重排和sideband及DX12/Vulkan/HLSL假设阻止直接替换本轮profile。 |
+
+补充meshoptimizer核读快照[`f0a684f11ead064e176775c9b796f82a55910e92`](https://github.com/zeux/meshoptimizer/tree/f0a684f11ead064e176775c9b796f82a55910e92)（2026-10-14，MIT）：`src/simplifier.cpp`、`gltf/mesh.cpp::filterStreams/dedupMeshes`及`gltf/gltfpack.cpp`的实例、合并/裁剪边界。Reference用于material-aware活性/共享分析，不把默认量化、拓扑重排、merge/prune全部套进Exact，也不自动升级现存v1.3算法依赖。
+
+| 补充来源、许可与入口 | 合同 / 访问与平台 / 拟议本地边界 |
+| --- | --- |
+| 本机Blender 5.2 exporter，`D:/blender/5.2/scripts/addons_core/io_scene_gltf2/blender/exp/exporter.py`，SHA256 `b6a4a3fd4bdf68713f7014b0ebe1cc4e3d106d26b3102fc5ee1406566864ee75`，文件SPDX Apache-2.0；[官方GPU Instances说明](https://docs.blender.org/manual/en/latest/addons/import_export/scene_gltf2.html#gpu-instances) | Source/behavior Reference；内置GPU Instances与GN选项、TRS及可选normalized SHORT rotation已核读，父子/共享mesh/材质限制由导出器决定。Exporter不是EEngine依赖，不把本机版本等同所有Blender版本；Offline catalog必须读取实际导出数据。 |
+| VMV论文[Meshlet Compression for Cluster-Based Rendering，v2](https://arxiv.org/abs/2404.06359v2)；开源[compressed-meshlet-paper](https://github.com/Bloodwyn/compressed-meshlet-paper/tree/ee07fed60f91479bb4bd1d70cc550dba2e9e98bf) `ee07fed60f91479bb4bd1d70cc550dba2e9e98bf`，MIT；`src/OptimalStrips.cpp`、`src/hlsl/{GTS,GTS-Reuse,Quantization}.hlsl` | Reference，不直接采用。GTS条带/MILP预处理、拓扑旋转/重排和量化须计完整remap/corner恢复；按meshlet访问不等于原F32/primitive身份无损。SCIP/Gurobi求解器及HLSL mesh shader不是WebGPU可直接消费的闭包；不凭论文吞吐预测本地成本。 |
+| [OctMesh v1](https://arxiv.org/abs/2610.04281v1)，2026-10-03；本轮未核得满足合同的固定开源decoder及代码许可 | 论文Reference / Reject当前生产依赖；学习式octree与无向面集合不能证明保持oriented corners、原F32及source identity，随机页独立与Web/WASM解码未资格化。无成熟可复用闭包，不用论文bits/face外推Zorah。 |
+
+**Image / Texture / Material**
+
+| 固定来源、许可与具体入口 | 合同 / 访问与平台 / 拟议本地映射与状态 |
+| --- | --- |
+| [Basis Universal](https://github.com/BinomialLLC/basis_universal/tree/073eb6a0a34a23d77e75e54f41dcd9653a52da83)，`073eb6a0a34a23d77e75e54f41dcd9653a52da83`（2026-10-30核读，v2.50发布2026-08-03），Apache-2.0及第三方；`encoder/basisu_xbc7_encode.{h,cpp}`、`transcoder/basisu_xbc7_decoder.inl`、`basisu_transcoder.{h,cpp}` | P2 Candidate → Image Compiler / 有界Worker codec。ETC1S偏码率、UASTC+Zstd需转码，均非源RGBA无损；XUBC7默认lossless是相对自己初始BC7 blocks，`pack_image`接原图并验证coded_log_blocks，不能称任意已有BC7透明导入。XUASTC自然ASTC，转BC另计质量/成本。stripe不是任意tile可独立Range；WASM/heap/module与实际BC5/4目标另验证，不照搬整个运行时。 |
+| [KTX-Software](https://github.com/KhronosGroup/KTX-Software/tree/9f841b1670cb6f0088cd0e51db1301cbe603eefb)，`9f841b1670cb6f0088cd0e51db1301cbe603eefb`，主代码Apache-2.0及第三方；`lib/src/{texture2.c,basis_transcode.cpp}` | 容器/导入Reference与P2 Candidate。KTX2 level/supercompression不自动提供EEngine tile独立访问；`TranscodeBasis`接受模型集合不能推导已支持全部新X codec。既有本地导入pin `4d6fc70eaf62ad0558e63e8d97eb9766118327a6`只证明冷KTX→RGBA，不证明direct GPU blocks。若采用仅接新Image产品，不恢复旧schema。 |
+| [bc7enc_rdo](https://github.com/richgel999/bc7enc_rdo/tree/b9438627eef73a1157e84201b6fa6eb2ffd6d9f0)，`b9438627eef73a1157e84201b6fa6eb2ffd6d9f0`，相关kernels MIT/Public Domain可选；`bc7enc*`、`rgbcx.{h,cpp}::encode_bc4_hq/encode_bc5_hq`、`ert.*` | P2 Candidate → Offline BC7/5/4编码后Zstd直传，cold只解frame/upload。初始BC编码为有损，须重获High/normal/data资格；RDO不是无损transport，不能自动启用。按独立tile编码适合Range，需正确mip/gutter与decoded length；不把本地encoder性能当GPU性能。 |
+| [ARM astc-encoder](https://github.com/ARM-software/astc-encoder/tree/d0f91386350222fcbf6da533c0f7a3f9b5c6b783)，`d0f91386350222fcbf6da533c0f7a3f9b5c6b783`，Apache-2.0；`Source/astcenc_entry.cpp`及public API | 其它target Candidate，不是当前BC主线依赖；块压缩有损，按tile直接上传需要WebGPU实际ASTC能力与完整材质质量资格。保留上游完整selected profile，不自写近似encoder或假定所有mobile浏览器支持。 |
+| [glTF-Transform](https://github.com/donmccurdy/glTF-Transform/tree/8e2a94a2616d293c4b503d0fb6a4b42e6ec7c62f)，`8e2a94a2616d293c4b503d0fb6a4b42e6ec7c62f`，MIT；`packages/functions/src/{list-texture-channels,dedup,prune,palette}.ts` | Reference / Proposed局部复用 → Usage IR、通道消费、常量/内容去重。保留extension/slot语义和实际字节比较；不把imageIndex或sampler当像素内容。大场hash索引替代无界两两比较，不盲搬palette额外UV/sample，不自动prune合法Application消费者。 |
+| [Godot texture importer](https://github.com/godotengine/godot/blob/95c0fa5fe8a019adc29d074c16b64469b04571f7/editor/import/resource_importer_texture.cpp)，`95c0fa5fe8a019adc29d074c16b64469b04571f7`，MIT | Reference → semantic normal RG/mips/target选择。不能将EEngine moment-xyz或负Z自动缩RG，不搬Godot Runtime/资源宿主；high contract与sampler/address边界由当前消费者决定。 |
+| [libavif v1.3.0](https://github.com/AOMediaCodec/libavif/tree/1aadfad932c98c069a1204261b1856f81f3bc199) `1aadfad932c98c069a1204261b1856f81f3bc199`，BSD-2-Clause及第三方；libaom v3.12.0 `3b624af45b86646a20b11a9ff803aeae588cdee6`，BSD-2-Clause/PATENTS及第三方；本地`sources.json`、`native/encoder`与search/evaluator | Existing reuse → 当前AVIF baseline；10-bit/444/High profile与颜色/标量/normal、候选搜索是当前实现，不代表最优。独立图片访问；browser AV1→RGBA→GPU BC/mip/VT成本完整计费。改变bit depth/subsampling/encoder必须重获High资格，不以RGB指标替代data/coverage。完整许可列表沿既有sources，不新增adoption。 |
+| [Spark.js](https://github.com/Ludicon/spark.js/tree/b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf) `b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf`；JS MIT，**shader EULA**；`src/spark.js`及所选BC7 RGB/RGBA、BC5/BC4、mip内核 | Existing integration范围/许可仍见本账本2026-10-20段；未记录production授权。保留当前完整内核、参数/normal/mip/错误语义及既有GPU owner，仅作为A路径基准，不重新声称许可或速度通过。新codec选择不授权暗中简化保留内核，也不因比较候选而恢复旧BC产品。 |
+| [Blosc2](https://github.com/Blosc/c-blosc2/blob/e5086bf5b23cbffc409c55ba19df0bf46b978f06/blosc/bitshuffle-generic.c)，`e5086bf5b23cbffc409c55ba19df0bf46b978f06`，BSD-3-Clause | P2可逆bitshuffle Candidate → Exact plane/列预编码；完整bitplane还原、边界与tail保留。按本地独立块访问，cold CPU/WASM可行性待测；需胜过简单raw/Zstd并覆盖module/scratch，不引入Blosc框架或常规热帧处理。 |
+
+**新检索候选的排除与实验边界**
+
+| 固定来源、许可与具体入口 | 已知合同 / 本轮决定 |
+| --- | --- |
+| [bc_packed](https://github.com/Geolm/bc_packed/tree/7d7bfef176ada9aac2d4f1acfb25722f18fcd3b2)，`7d7bfef176ada9aac2d4f1acfb25722f18fcd3b2`，zlib；`src/bc_decompress.metal`及BC1/4/5编码 | BC1/4/5 block-bit-exact supercompression值得实验；当前无BC7且decoder为Metal，不是WebGPU已可直接用。Candidate/Reference，WASM移植或cold WGSL须完整核验位语义、块独立与成本，不抄上游吞吐。 |
+| [NNTC](https://github.com/richgel999/nntc/tree/8e1864079ce4a768b3347b0580d7e5d4cbc5a5fe)，`8e1864079ce4a768b3347b0580d7e5d4cbc5a5fe`，Apache-2.0；`viewer/bin/nntc_view.hlsl::DecodeNNTC` | Reference / Reject默认路径：源RGB latent拟合/解码，alpha输入忽略；每次sample增加纹理访问/ALU，不满足本轮Exact coverage与稳定帧目标。无需引入模型/训练框架；不能将论文压缩率当BC7等价。 |
+| [NVIDIA RTXNTC](https://github.com/NVIDIA-RTX/RTXNTC/tree/0ffc32685134c50d6bd09689112fa756052c1b8c)，`0ffc32685134c50d6bd09689112fa756052c1b8c`，**NVIDIA RTX SDK许可**；SDK README及on-load/on-feedback BC链 | Reference，不称宽松开源依赖。冷边界转成BC的思想符合本地目标；CUDA/CoopVec/native host与decoder可移植性/许可阻止直接采用，须计完整module/heap/transcode，不能借用RTX速度证明WebGPU收益。 |
+| [NTBC v1](https://arxiv.org/abs/2407.09543v1)，2024-06-27；论文固定版本，无本轮选定源码及代码许可 | Reference：神经表示→BC1/BC4的on-load概念；未有满足当前BC7/5/4、High/Exact、Web/WASM及随机页合同的完整实现证据，不作生产依赖。 |
+
+**Asset Compiler / CAS / Scene / Package**
+
+| 固定来源、许可与具体入口 | 拟议本地映射 / 保留与适配 / 排除 |
+| --- | --- |
+| [O3DE](https://github.com/o3de/o3de/tree/703bbae65966a7f62f3449db986f9fcce493be33)，`703bbae65966a7f62f3449db986f9fcce493be33`，默认Apache-2.0/可选MIT及第三方；`Code/Tools/AssetProcessor/native/AssetManager/assetProcessorManager.cpp`、`native/resourcecompiler/rcjob.cpp`、`Gems/Atom/Asset/ImageProcessingAtom/Code/Source/Processing/ImageConvert.cpp` | Architecture Reference → source/job/intermediate/product、fingerprint/dependencies、semantic swizzle/mips/targets。EEngine只需有界Action DAG和少数typed compiler，不搬AP UI/daemon/Manager/整个Atom。重试、依赖变更、失败不发布语义保留，不能只有文件缓存无依赖合同。 |
+| [Bazel remote-apis](https://github.com/bazelbuild/remote-apis/blob/c2c07e3d718d3d490a4958344d9c3e47de0bfaf3/build/bazel/remote/execution/v2/remote_execution.proto)，`c2c07e3d718d3d490a4958344d9c3e47de0bfaf3`，Apache-2.0；`Action/Command/Digest/ActionResult`；[AC/CAS官方说明](https://bazel.build/remote/caching) | Adopt设计思想，**无代码采用** → ActionKey/immutable BlobID/Action result分离。输入/recipe/tool/profile/dependency hash完整，determinism与损坏cache拒绝保留；先local CAS+index，不引入Bazel/protobuf/gRPC/remote execution平台。remote GET/PUT仅后续可选部署。 |
+| [Stride](https://github.com/stride3d/stride/tree/36b8d14b259a2ffdc6329381b546ab2f5464c746)，`36b8d14b259a2ffdc6329381b546ab2f5464c746`，MIT；`sources/core/Stride.Core.Serialization/Storage/{ObjectDatabase,BundleOdbBackend}.cs` | Reference → 内容对象身份与bundle物理位置分离，支持repack without recook；不移植C#序列化/资源管理框架，不把磁盘内存映射假设搬到Web Range。EEngine ProductID/BlobID/ReleaseID与认证链自行明确定义。 |
+| [Bevy Asset Processor](https://github.com/bevyengine/bevy/tree/ae6152152d6fb8308ad6038314b48ef295e80fbc)，`ae6152152d6fb8308ad6038314b48ef295e80fbc`，MIT/Apache-2.0；`crates/bevy_asset/src/processor/{mod,process,log}.rs` | Reference → processed dependency hashes与事务/失败恢复。日志/Action index最小化，不引入Bevy Runtime/ECS，也不以processed文件存在即授权cache hit。 |
+| [3D Tiles Implicit Tiling](https://github.com/CesiumGS/3d-tiles/blob/b4eedf8fa441beb7360d25d30903a6672cff5f1e/specification/ImplicitTiling/README.adoc)，`b4eedf8fa441beb7360d25d30903a6672cff5f1e`，规范引用、未据此复制规范或宣称代码许可；[Cesium-native](https://github.com/CesiumGS/cesium-native/blob/d23e27e864280e551c16302490b04e20c08e29ba/Cesium3DTilesContent/src/SubtreeAvailability.cpp) `d23e27e864280e551c16302490b04e20c08e29ba`，Apache-2.0 | Reference → Morton/cell/subtree availability、paged scene目录；不导入3D Tiles Runtime格式/宿主。唯一placement、跨cell覆盖、query/shadow域、partial/pending与撤销生命周期由现有ScenePublication/InstanceSet保留，不按主相机省略阻挡物。 |
+
+**Local / Original integration，尚未实施**：Material Usage IR、Geometry compatibility/slot/source identity拆分、Query关系范围/列式/例外、geometry/query联合校验、columnar instances、CAS GC与全局package affinity由EEngine现有边界集成；不声称外部项目已有本地完整语义。算法保留refinement cohort/ancestor闭包、完整primitive/vertex与corner身份、coverage、缺页pending、信用准入及原子发布/退役。正式新codec只选少数，Exact先闭合，Compact独立授权。
+
+以上研究/设计整理阶段没有新vendor、port、Native/WASM build、production decoder或真实GPU采用证据。实施时按具体选择补完整source→local函数/阶段映射、许可证/NOTICE、CPU/Native/WASM oracle和真实production GPU消费/生命周期证据；不能以Candidate或“Adopt设计思想”升级算法adoption。既有图片模块失败、许可与验证边界仍在原账本/执行记录，不由本节追认为通过。
+
+**2026-11-01 P0-1 Local integration / direct reuse**：以本地基线`bc50a6398d1328c959c13d8373aa3defaf910293`扩展现有Native `CookEvidenceV4/SerializeGroup/AddEvidence/CLI`计数；现有`scenePackageFiles`保持唯一发布闭包枚举/receipt/quality/hash owner，改为流式payload与range校验 → `asset-size-accounting.mjs`；`geometry-layout-v4.json`和当前OEGPACK4/Query3合同 → `asset-size-geometry.mjs`只读逐页计量，保留完整CRC、metadata/Group identity与源计数对账。Node24.1.0内置完整Zstd/CRC32、fs stream、crypto直接复用，不新增codec/vendor或改变上表采用状态；JSON spans/range union/计数是本地简单工程glue，不冒称算法移植。无新GPU shader/Runtime owner/ABI；新Native、独立fixture、真实两离线入口和小输入byte-exact结果及Dungeon既有身份失败均只按[执行§15](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#15-p0-1实施结果2026-11-01)记录，不授予新外部adoption、全场正确性或性能资格。
+
+**2026-11-01 P0-2 Local integration / retained direct reuse**：本地基线仍为`bc50a6398d1328c959c13d8373aa3defaf910293`。结果/原失败/Cost Card及Query消费者必要性见[执行§16](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p0-2-results)；只修源语义与既有内核接线，不新增算法adoption或修改上表候选状态。
+
+| 固定来源 / license / 具体阶段 | 本地producer→产品→consumer，保留与差异 |
+| --- | --- |
+| Khronos glTF `59ecbdba704206bb656965ab4e202881806066f1`；[KHR_materials_specular](https://github.com/KhronosGroup/glTF/blob/59ecbdba704206bb656965ab4e202881806066f1/extensions/2.0/Khronos/KHR_materials_specular/README.md)、[KHR_texture_basisu](https://github.com/KhronosGroup/glTF/blob/59ecbdba704206bb656965ab4e202881806066f1/extensions/2.0/Khronos/KHR_texture_basisu/README.md)，文件标识`LicenseRef-KhronosSpecCopyright`，规范Reference | specular强度取linear A、color取sRGB RGB；支持Basis时选extension source，GLB MIME为image/ktx2。映射`PcMaterialTextures/ImageTextureCook/data-rgba`→既有图与native材质，及`GltfTextureSource`→普通/Range/Offline。独立fixture验证A和真实source bytes；不是从规范移植压缩算法，未复制上游规范正文。 |
+| libktx `4d6fc70eaf62ad0558e63e8d97eb9766118327a6`，Apache-2.0及原第三方；既有`KtxRead.cpp`/`vendor/image-ktx`；Basis decoder `99f52d63aa6799cbdaecfe977111dc5ec3b31d47`，Apache-2.0及原第三方，既有`vendor/image-import` | Retained direct reuse：同一`ImageTextureKtxImport`接Offline文件reader，不新写KTX/BC decoder。保留完整load/transcode/decode、transfer转换、alpha与所有提供mips、hash/format/capacity拒绝；资源/wrapper指纹进入canonical工具身份。限制仍是既有2D/≤2048受限profile，不输出直接BC网络产品。 |
+| Spark `b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf`，既有shader EULA/local evaluation；`spark_bc7_rgba.wgsl`及既有utils/mip内核 | Retained direct reuse：新linear semantic选择原完整RGBA kernel→TextureResidency→Standard native图，不改BC7算法或省必要阶段；linear data mip不变成color-alpha weighting。真实GPU小输入保留endpoints、有限codepoint误差与release；不代表获得公开shader分发许可、完整Renderer或High全资产资格。 |
+| libavif `1aadfad932c98c069a1204261b1856f81f3bc199` / libaom `3b624af45b86646a20b11a9ff803aeae588cdee6`，BSD-2-Clause及PATENTS/第三方，沿用原native build | Retained direct reuse：native profile为data-rgba设置原encoder的444/10-bit/linear CICP与qalpha；既有resampler补缺尾mip；独立avifdec hash确认A参考，CPU/GPU评价新增A指标。不新增AV1近似编码器，不将qalpha等同普通shading alpha无损。 |
+| Local，仓库自有简单glue与现有graph selector；未移植新算法 | `materialExactAlphaLeaves`复用`selectAppearanceProductProgram`→Offline/Runtime exact请求；`selectedSceneNodes`与Native reachability→当前manifest/default material。Query原合同与全部consumer保持，新增独立DAG/identity/bounds fixture。完整Catalog、实例扩展和Query新表示仍未进入生产，不将此项标为上游算法采用。 |

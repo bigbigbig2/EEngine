@@ -1,6 +1,6 @@
 /** Immutable image delivery contract shared by ordinary and virtual textures. */
 export type ImageTextureSemantic =
-  "color-rgb" | "color-rgba" | "normal-xy" | "data-rgb" | "moment-xyz" | "scalar-r" | "exact-r";
+  "color-rgb" | "color-rgba" | "normal-xy" | "data-rgb" | "data-rgba" | "moment-xyz" | "scalar-r" | "exact-r";
 
 export const IMAGE_TEXTURE_LIMITS = Object.freeze({
   directoryBytes: 8 * 1024 * 1024,
@@ -64,6 +64,7 @@ export function imageTarget(semantic: ImageTextureSemantic): ImageTexturePlane["
     case "moment-xyz":
       return "bc7-rgb";
     case "color-rgba":
+    case "data-rgba":
       return "bc7-rgba";
     case "normal-xy":
       return "bc5-rg";

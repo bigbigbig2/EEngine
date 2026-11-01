@@ -2,6 +2,7 @@ import type { StandardMaterial } from "../material/StandardMaterial.js";
 import { compileCanonicalMaterial } from "../material/CanonicalMaterial.js";
 import { snapshotAppearanceTexture } from "../material/AppearanceGraph.js";
 import { AppearanceMaterialDefinition } from "../material/AppearanceMaterialDefinition.js";
+import { selectAppearanceProductProgram } from "../material/AppearanceGraphCompiler.js";
 import { Texture } from "../texture/Texture.js";
 import type { TextureImage } from "../texture/TextureImage.js";
 import { ImageTextureSource } from "./ImageTextureSource.js";
@@ -36,9 +37,9 @@ export function materialTextureSemantic(property: Property): Exclude<ImageTextur
   if (property === "texture_normal" || property === "texture_clearcoat_normal") {
     return "normal-xy";
   }
-  // Multi-channel/alpha extension maps must preserve their authored channels.
-  if (property === "texture_occlusion" || property === "texture_clearcoat") {
-    return "data-rgb";
+  if (property === "texture_specular") {
+    // KHR_materials_specular strength is linear A, independently of coverage.
+    return "data-rgba";
   }
   return "data-rgb";
 }
@@ -49,6 +50,20 @@ export function materialTextureLeaves(material: StandardMaterial): readonly Text
   return [
     ...new Set(compileCanonicalMaterial(material).appearance.samples.map((sample) => sample.binding.texture))
   ];
+}
+
+/** Cold publication analysis. General shading alpha (for example specular A)
+ * does not require a bit-exact coverage plane unless it reaches alpha output. */
+export function materialExactAlphaLeaves(material: StandardMaterial): readonly Texture[] {
+  const compiled = compileCanonicalMaterial(material);
+  if (compiled.coverage !== "masked") {
+    return [];
+  }
+  const coverage = selectAppearanceProductProgram(compiled.appearance, {
+    alpha: compiled.appearance.outputs.alpha!
+  });
+  return [...new Set(coverage.samples.filter((sample) => (sample.readMask & 8) !== 0)
+    .map((sample) => sample.binding.texture))];
 }
 
 /** Cold producer. It commits CPU material replacements only when the complete
@@ -156,6 +171,7 @@ export async function prepareMaterialTextureProducts(
       // consumes an exact R8 plane; opaque/transparent materials must not demand
       // one merely because the base sample's readMask includes alpha.
       const compiled = compileCanonicalMaterial(material);
+      const exactAlphaLeaves = new Set(materialExactAlphaLeaves(material));
       for (const property of MATERIAL_TEXTURE_PROPERTIES) {
         const texture = material[property];
         if (!texture || !live.has(texture)) {
@@ -163,11 +179,7 @@ export async function prepareMaterialTextureProducts(
         }
         const semantic = materialTextureSemantic(property);
 
-        const exact =
-          compiled.coverage === "masked" &&
-          compiled.appearance.samples.some(
-            (sample) => sample.binding.texture === texture && (sample.readMask & 8) !== 0
-          );
+        const exact = exactAlphaLeaves.has(texture);
         const result = await prepare(
           texture,
           semantic,
@@ -192,9 +204,7 @@ export async function prepareMaterialTextureProducts(
             nodes.push(node);
             continue;
           }
-          const exactAlpha =
-            compiled.coverage === "masked" &&
-            queries.some((sample) => (sample.readMask & 8) !== 0);
+          const exactAlpha = exactAlphaLeaves.has(b.texture);
           const existing = b.texture.image_source;
           if (
             existing &&
@@ -202,8 +212,13 @@ export async function prepareMaterialTextureProducts(
           ) {
             throw new Error("Custom graph decode does not match Texture Product transfer function");
           }
+          const readsAlpha = queries.some((sample) => (sample.readMask & 8) !== 0);
           const semantic =
-            existing?.directory.planes[0]!.semantic ?? (b.decode === "srgb-rgb" ? "color-rgba" : "data-rgb");
+            existing?.directory.planes[0]!.semantic ??
+            (b.decode === "srgb-rgb" ? "color-rgba" : readsAlpha ? "data-rgba" : "data-rgb");
+          if (readsAlpha && semantic === "data-rgb") {
+            throw new Error("Linear graph alpha requires a data-rgba product; recook the source");
+          }
           if (semantic === "exact-r") throw new Error("Exact-only image cannot serve a general graph texture");
           const texture = await prepare(b.texture, semantic, exactAlpha);
           nodes.push({

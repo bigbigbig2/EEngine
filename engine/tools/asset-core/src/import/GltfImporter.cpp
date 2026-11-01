@@ -297,6 +297,23 @@ ImportedSceneV4 ImportGltfCanonical(const std::string& path) {
     std::unique_ptr<cgltf_data, CgltfDeleter> data(raw);
     const cgltf_result validation = cgltf_validate(data.get());
     if (validation != cgltf_result_success) throw std::runtime_error("cgltf_validate failed: " + std::to_string(validation));
+    const cgltf_scene* scene = data->scene ? data->scene : (data->scenes_count ? &data->scenes[0] : nullptr);
+    if (!scene) throw std::runtime_error("Static offline import requires a selected scene");
+    std::vector<std::uint8_t> reachable(data->nodes_count, 0u), usedMeshes(data->meshes_count, 0u);
+    std::vector<const cgltf_node*> pending;
+    for (cgltf_size root = 0u; root < scene->nodes_count; ++root) {
+        if (scene->nodes[root]->parent) throw std::runtime_error("Scene root has a parent");
+        pending.push_back(scene->nodes[root]);
+    }
+    while (!pending.empty()) {
+        const cgltf_node* node = pending.back(); pending.pop_back();
+        const auto index = std::size_t(node - data->nodes);
+        if (index >= reachable.size() || reachable[index]) throw std::runtime_error("Selected scene repeats/cycles a node");
+        reachable[index] = 1u;
+        if (node->has_mesh_gpu_instancing) throw std::runtime_error("Offline EXT_mesh_gpu_instancing requires the instance importer");
+        if (node->mesh) usedMeshes[std::size_t(node->mesh - data->meshes)] = 1u;
+        for (cgltf_size child = 0u; child < node->children_count; ++child) pending.push_back(node->children[child]);
+    }
     // Keep the existing embedded-data URI import capability. Large range jobs
     // contain external files and never enter cgltf's whole-buffer loader.
     bool hasDataUri = false;
@@ -310,6 +327,7 @@ ImportedSceneV4 ImportGltfCanonical(const std::string& path) {
     }
 
     for (cgltf_size mesh = 0u; mesh < data->meshes_count; ++mesh) {
+        if (!usedMeshes[mesh]) continue;
         for (cgltf_size primitive = 0u; primitive < data->meshes[mesh].primitives_count; ++primitive) {
             const auto& value = data->meshes[mesh].primitives[primitive];
             LoadAccessor(*data, value.indices, path);
@@ -323,6 +341,7 @@ ImportedSceneV4 ImportGltfCanonical(const std::string& path) {
     std::vector<std::uint32_t> meshToAsset(data->meshes_count, kInvalidId);
     std::unordered_map<std::string, std::uint32_t> deduplicated;
     for (cgltf_size meshIndex = 0; meshIndex < data->meshes_count; ++meshIndex) {
+        if (!usedMeshes[meshIndex]) continue;
         CanonicalGeometryAsset asset = DecodeMesh(*data, data->meshes[meshIndex], meshIndex);
         const std::string key = Hex(asset.sourceHash);
         const auto found = deduplicated.find(key);
@@ -337,6 +356,7 @@ ImportedSceneV4 ImportGltfCanonical(const std::string& path) {
     }
 
     for (cgltf_size nodeIndex = 0; nodeIndex < data->nodes_count; ++nodeIndex) {
+        if (!reachable[nodeIndex]) continue;
         const cgltf_node& node = data->nodes[nodeIndex];
         if (!node.mesh) continue;
         if (node.skin) {

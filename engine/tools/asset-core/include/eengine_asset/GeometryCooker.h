@@ -69,6 +69,14 @@ struct CookEvidenceV4 {
     std::uint64_t bootstrapGeometryBytes = 0u;
     std::uint64_t serializedVertexBytes = 0u;
     std::uint64_t uniqueReferencedVertexBytes = 0u;
+    // Counts, unlike vertexDuplicationRatio, never compare packed bytes to a
+    // 72-byte CanonicalVertex. Canonical input count includes unused vertices.
+    std::uint64_t sourceCanonicalVertices = 0u;
+    std::uint64_t sourceTriangles = 0u;
+    std::uint64_t leafVertices = 0u;
+    std::uint64_t parentVertices = 0u;
+    std::uint64_t leafTriangles = 0u;
+    std::uint64_t parentTriangles = 0u;
     std::uint64_t simplificationFallbackGroups = 0u;
     double meanPageFill = 0.0;
     double p50PageFill = 0.0;
@@ -89,6 +97,10 @@ inline void AddEvidence(CookEvidenceV4& target, const CookEvidenceV4& source) {
     target.bootstrapPageCount += source.bootstrapPageCount; target.bootstrapGeometryBytes += source.bootstrapGeometryBytes;
     target.serializedVertexBytes += source.serializedVertexBytes;
     target.uniqueReferencedVertexBytes += source.uniqueReferencedVertexBytes;
+    target.sourceCanonicalVertices += source.sourceCanonicalVertices;
+    target.sourceTriangles += source.sourceTriangles;
+    target.leafVertices += source.leafVertices; target.parentVertices += source.parentVertices;
+    target.leafTriangles += source.leafTriangles; target.parentTriangles += source.parentTriangles;
     target.simplificationFallbackGroups += source.simplificationFallbackGroups;
     target.cookWallMilliseconds += source.cookWallMilliseconds;
     target.peakWorkingBytes = std::max(target.peakWorkingBytes, source.peakWorkingBytes);

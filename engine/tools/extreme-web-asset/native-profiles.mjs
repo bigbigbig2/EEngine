@@ -14,8 +14,9 @@ export function nativeAvifArguments(semantic, quality, speed = 4) {
     return [...common, "-a", "tune=iq", "--yuv", "444", "--cicp", "1/13/6",
       ...(semantic === "color-rgba" ? ["--qalpha", String(quality)] : [])];
   }
-  if (semantic === "normal-xy" || semantic === "data-rgb" || semantic === "moment-xyz") {
-    return [...common, "-a", "tune=ssim", "--yuv", "444", "--cicp", "1/8/0"];
+  if (semantic === "normal-xy" || semantic === "data-rgb" || semantic === "data-rgba" || semantic === "moment-xyz") {
+    return [...common, "-a", "tune=ssim", "--yuv", "444", "--cicp", "1/8/0",
+      ...(semantic === "data-rgba" ? ["--qalpha", String(quality)] : [])];
   }
   if (semantic === "scalar-r") {
     return [...common, "-a", "tune=ssim", "--yuv", "400", "--cicp", "1/8/6"];

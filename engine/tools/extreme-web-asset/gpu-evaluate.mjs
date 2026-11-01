@@ -99,7 +99,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var material: StandardMaterial;
   material.diffuse = ${semantic.startsWith("color-") ? "value.rgb" : semantic === "data-rgb" ? "vec3f(0.5) * (1.0 - value.b)" : "vec3f(0.5)"};
   material.roughness = ${semantic === "data-rgb" ? "max(0.02, value.g)" : semantic === "moment-xyz" ? "max(0.02, filtered.roughness)" : "0.2"};
-  material.specularF0 = ${semantic === "data-rgb" ? "mix(vec3f(0.04), vec3f(0.5), value.b)" : "vec3f(0.04)"};
+  material.specularF0 = ${semantic === "data-rgb" ? "mix(vec3f(0.04), vec3f(0.5), value.b)" : semantic === "data-rgba" ? "vec3f(0.04) * value.a" : "vec3f(0.04)"};
   material.specularF90 = 1.0;
   material.energyCompensation = vec3f(1.0);
   material.coatFactor = 0.0;

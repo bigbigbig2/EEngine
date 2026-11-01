@@ -6,6 +6,7 @@ import { TextureImage, Texture } from "../../texture/Texture.js";
 import { TextureFilterType } from "../../texture/TextureFilterType.js";
 import type { GltfDocument } from "./GltfLoader.js";
 import { dedupeByHashEquals } from "./gltfDedup.js";
+import { gltfTextureSourceIndex } from "./GltfTextureSource.js";
 
 const GL_NEAREST = 9728;
 const GL_LINEAR = 9729;
@@ -72,11 +73,8 @@ export function textureFromGltf(
   images: (TextureImage | undefined)[],
   samplers: GltfSamplerDef[] | undefined,
 ): Texture {
-  let sourceIndex: number | undefined;
-  const s = texDef.extensions;
-  if (s !== undefined) sourceIndex = s.KHR_texture_basisu?.source ?? s.EXT_texture_webp?.source;
-  if (sourceIndex === undefined) sourceIndex = texDef.source;
-  const img = images[sourceIndex!]!;
+  const sourceIndex = gltfTextureSourceIndex(texDef, images.length);
+  const img = images[sourceIndex]!;
 
   const a: GltfSamplerDef = texDef.sampler === undefined ? DEFAULT_SAMPLER : samplers![texDef.sampler]!;
 
