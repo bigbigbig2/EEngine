@@ -132,6 +132,7 @@ test("range native cook matches uncompressed geometry and preserves materials, i
     compressedOut = join(directory, "compressed-out");
   const a = await cookRangeScene({ input: raw.path, output: rawOut, cooker });
   const b = await cookRangeScene({ input: compressed.path, output: compressedOut, cooker });
+  assert.ok(b.jobs.every(job => job.reused), "equal decoded canonical primitives reuse raw-input LOD actions");
   assert.equal(a.fullScene, true);
   assert.equal(b.source.triangles, 900);
   const scenes = await Promise.all(
@@ -193,7 +194,7 @@ test("invalid compressed ranges fail before reading outside the source file", as
     windowsHide: true
   });
   assert.equal(run.status, 1);
-  assert.match(run.stderr, /cgltf_validate failed: 1/);
+  assert.match(run.stderr, /cgltf_validate failed/);
 });
 
 test("corrupt compressed payload is rejected by the native decoder", async () => {

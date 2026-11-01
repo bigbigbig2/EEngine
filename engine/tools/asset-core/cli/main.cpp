@@ -1,4 +1,5 @@
 #include "eengine_asset/OegPackWriter.h"
+#include "eengine_asset/CanonicalGeometry.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -6,16 +7,24 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <limits>
 #include <windows.h>
 #include <psapi.h>
 
 namespace {
 
 std::uint64_t ParseU64(const std::string& value, const char* name) {
+    if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) throw std::runtime_error(std::string(name) + " must be an unsigned integer");
     std::size_t consumed = 0u;
     const std::uint64_t result = std::stoull(value, &consumed, 10);
     if (consumed != value.size()) throw std::runtime_error(std::string(name) + " must be an unsigned integer");
     return result;
+}
+
+std::uint32_t ParseU32(const std::string& value, const char* name) {
+    const auto parsed = ParseU64(value, name);
+    if (parsed > std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error(std::string(name) + " exceeds u32");
+    return std::uint32_t(parsed);
 }
 
 float ParseFloat(const std::string& value, const char* name) {
@@ -45,6 +54,11 @@ void PrintUsage() {
 int main(int argc, char** argv) {
     try {
         if (argc < 2) { PrintUsage(); return 2; }
+        if (std::string(argv[1]) == "catalog") {
+            if (argc != 3) throw std::runtime_error("catalog requires one source path");
+            std::cout << eengine::asset::InspectGltfCatalog(argv[2]) << "\n";
+            return 0;
+        }
         if (std::string(argv[1]) == "validate") {
             if (argc < 3) { PrintUsage(); return 2; }
             const bool metadataOnly = argc >= 4 && std::string(argv[3]) == "--metadata-only";
@@ -54,26 +68,34 @@ int main(int argc, char** argv) {
         }
         const std::string input = argv[1];
         std::string output;
+        std::string canonicalOutput;
         std::uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
         std::uint64_t shardBytes = 256ull * 1024ull * 1024ull;
-        std::uint64_t memoryLimit = 0u;
+        std::uint64_t memoryLimit = 2ull * 1024ull * 1024ull * 1024ull;
         eengine::asset::GeometryCookRecipeV4 recipe;
+        eengine::asset::GltfImportSelection selection;
         for (int i = 2; i < argc; ++i) {
             const std::string option = argv[i];
             if (i + 1 >= argc) throw std::runtime_error("missing value for " + option);
             const std::string value = argv[++i];
             if (option == "--out") output = value;
-            else if (option == "--threads") threads = std::uint32_t(ParseU64(value, "threads"));
+            else if (option == "--canonical-output") canonicalOutput = value;
+            else if (option == "--canonical-input") selection.canonicalInput = ParseU64(value, "canonical-input") == 1u;
+            else if (option == "--threads") threads = ParseU32(value, "threads");
             else if (option == "--memory-limit") memoryLimit = ParseU64(value, "memory-limit");
+            else if (option == "--mesh") selection.mesh = ParseU32(value, "mesh");
+            else if (option == "--primitive") selection.primitive = ParseU32(value, "primitive");
+            else if (option == "--prototype") selection.prototypeOnly = ParseU64(value, "prototype") == 1u;
+            else if (option == "--emit-mask") selection.emissionMask = ParseU32(value, "emit-mask");
             else if (option == "--shard-bytes") shardBytes = ParseU64(value, "shard-bytes");
-            else if (option == "--meshlet-vertices") recipe.meshletMaxVertices = std::uint32_t(ParseU64(value, "meshlet-vertices"));
-            else if (option == "--meshlet-triangles") recipe.meshletMaxTriangles = std::uint32_t(ParseU64(value, "meshlet-triangles"));
-            else if (option == "--group-meshlets") recipe.groupTargetMeshlets = std::uint32_t(ParseU64(value, "group-meshlets"));
+            else if (option == "--meshlet-vertices") recipe.meshletMaxVertices = ParseU32(value, "meshlet-vertices");
+            else if (option == "--meshlet-triangles") recipe.meshletMaxTriangles = ParseU32(value, "meshlet-triangles");
+            else if (option == "--group-meshlets") recipe.groupTargetMeshlets = ParseU32(value, "group-meshlets");
             else if (option == "--simplify-ratio") recipe.simplifyTargetRatio = ParseFloat(value, "simplify-ratio");
             else if (option == "--bootstrap-budget") recipe.bootstrapGeometryBudgetBytes = ParseU64(value, "bootstrap-budget");
             else throw std::runtime_error("unknown option: " + option);
         }
-        if (output.empty()) throw std::runtime_error("--out is required");
+        if (output.empty() && canonicalOutput.empty()) throw std::runtime_error("--out or --canonical-output is required");
         if (threads == 0u) throw std::runtime_error("--threads must be positive");
         struct JobHandle {
             HANDLE value = nullptr;
@@ -90,7 +112,18 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("cannot install process memory limit: " + std::to_string(GetLastError()));
             }
         }
-        const auto result = eengine::asset::CookAndWriteSceneV4(input, output, recipe, shardBytes, threads);
+        if (!canonicalOutput.empty()) {
+            selection.prototypeOnly = true;
+            const auto imported = eengine::asset::ImportGltfCanonical(input, selection);
+            eengine::asset::WriteCanonicalPrototype(canonicalOutput, imported.assets.at(0));
+            PROCESS_MEMORY_COUNTERS_EX counters{};
+            counters.cb = sizeof(counters);
+            if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters))) throw std::runtime_error("Cannot read canonical process peak");
+            std::cout << "{\"canonicalHash\":\"" << eengine::asset::Hex(imported.assets.at(0).sourceHash)
+                      << "\",\"peakWorkingBytes\":" << counters.PeakWorkingSetSize << "}\n";
+            return 0;
+        }
+        const auto result = eengine::asset::CookAndWriteSceneV4(input, output, recipe, shardBytes, threads, selection);
         const auto& e = result.evidence;
         std::string scenePath = result.scenePath;
         std::replace(scenePath.begin(), scenePath.end(), '\\', '/');

@@ -15,6 +15,7 @@ enum OengineWebGeometryCookSectionV1 : std::uint32_t {
     EENGINE_WEB_COOK_SECTION_PAGE_BYTES = 9u,
     EENGINE_WEB_COOK_SECTION_CONTENT_MANIFEST_HASH = 10u,
     EENGINE_WEB_COOK_SECTION_QUERY = 11u,
+    EENGINE_WEB_COOK_SECTION_QUERY_PAGE = 12u,
 };
 
 /** Result codes for the two-phase payload stage. */

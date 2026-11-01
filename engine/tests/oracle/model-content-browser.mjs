@@ -71,12 +71,13 @@ export async function runModelContentBrowser() {
     const [p1, p2] = await Promise.all([r1.readPage(0), r2.readPage(0)]);
     check(p1.bytes !== p2.bytes, "Page hand-offs alias");
     structuredClone(p1.bytes, { transfer: [p1.bytes] });
-    check(p1.bytes.byteLength === 0 && p2.bytes.byteLength === 262144, "Transfer broke another lease");
+    const pageBytes = new DataView(r2.descriptor.pageRecords.buffer).getUint32(24, true);
+    check(p1.bytes.byteLength === 0 && p2.bytes.byteLength === pageBytes, "Transfer broke another lease");
     one.release();
     one = undefined;
     await two.settled;
     check(created === terminated, "Settled worker did not retire after artifact hand-off");
-    check((await r2.readPage(0)).bytes.byteLength === 262144, "OPFS reread after worker termination failed");
+    check((await r2.readPage(0)).bytes.byteLength === pageBytes, "OPFS reread after worker termination failed");
     const image = await asset.readImageSource(0);
     check(new Uint8Array(image.bytes).join(",") === "1,2,3,4", "Authored image disappeared with session");
     const counts = [];

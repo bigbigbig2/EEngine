@@ -822,8 +822,8 @@ DomainProduct CookDomain(MaterialDomain source, const GeometryCookRecipeV4& reci
     std::vector<std::uint32_t> oldToSerialized(groups.size());
     for (std::uint32_t i = 0; i < order.size(); ++i) oldToSerialized[order[i]] = i;
     DomainProduct product;
-    product.vertexFormat = MakeVertexFormat(source.attributeMask);
-    if ((source.attributeMask & kAttributeTangent) && std::all_of(source.vertices.begin(), source.vertices.end(),
+    product.vertexFormat = MakeVertexFormat(source.attributeMask & source.emissionMask);
+    if ((source.attributeMask & source.emissionMask & kAttributeTangent) && std::all_of(source.vertices.begin(), source.vertices.end(),
         [](const auto& vertex) { return vertex.tangent[3] == -1.0f || vertex.tangent[3] == 1.0f; })) {
         product.vertexFormat.tangentSignEncoding = 1u;
         product.vertexFormat.streamBytesPerVertex -= 2u;

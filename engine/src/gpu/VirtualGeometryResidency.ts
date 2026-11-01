@@ -6,7 +6,7 @@ import {
   hierarchyNodeChildCountV4,
   hierarchyNodeChildStartV4,
   hierarchyNodeGroupIdV4,
-  hierarchyNodeIsGroupV4,
+  hierarchyNodeIsGroupV4
 } from "../assets/GeometryAbiV4.js";
 import {
   assertGeometryProductDescriptorV1,
@@ -17,7 +17,7 @@ import {
   snapshotGeometryProductSourceV1,
   type GeometryProductDescriptorV1,
   type GeometryPageProductV1,
-  type GeometryProductRevisionSourceV1,
+  type GeometryProductRevisionSourceV1
 } from "../assets/geometry-product/GeometryProductV1.js";
 import {
   GEOMETRY_PAGE_LOCATION_NON_RESIDENT,
@@ -29,41 +29,46 @@ import {
   packGeometryProductAssetReferenceV1,
   packGeometryProductMetadataHeapHeaderV1,
   packGeometryProductTableRecordV1,
-  encodeGeometryProductGpuLocationV1,
+  encodeGeometryProductGpuLocationV1
 } from "./GeometryProductGpuAbiV1.js";
 import {
   prepareProductResidentAttributes,
   geometryQueryContentHash,
   preparedResidentPage,
   releasePreparedPage,
-  type ProductResidentPage,
+  type ProductResidentPage
 } from "../assets/geometry-product/GeometryProductResidentAttributes.js";
 import {
   geometryProductGpuBudgetEvidence,
-  reserveGeometryProductMetadataBytes,
+  reserveGeometryProductMetadataBytes
 } from "./GeometryProductGpuBudget.js";
 import { GeometryProductBytePool, type GeometryPageLease } from "./GeometryProductBytePool.js";
 import { geometryPagePayloadBytes } from "../assets/geometry-product/GeometryPagePayload.js";
 import {
-  validateGeometryProductQuerySection,
-  verifyGeometryProductQueryContent,
-} from "../assets/geometry-product/GeometryProductQuerySection.js";
+  validateGeometryQueryIndex,
+  verifyGeometryQueryIndexContent,
+  verifyGeometryQueryPage,
+  geometryQueryIndex
+} from "../assets/geometry-product/GeometryQueryProduct.js";
+
+const queryCpuLedgers = new WeakMap<GPUDevice, { bytes: number }>();
+const QUERY_CPU_CAPACITY_BYTES = 64 * 1024 * 1024;
 import {
   GeometryRefineInfluenceV1,
-  GEOMETRY_REFINE_INFLUENCE_FLOATS,
+  GEOMETRY_REFINE_INFLUENCE_FLOATS
 } from "../assets/geometry-product/GeometryRefineInfluenceV1.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GeometryPagePublicationHintV1 } from "./GeometryPageScheduler.js";
 import {
   selectGeometryProductResidencyProfileV1,
   type GeometryProductResidencyProfileOptionsV1,
-  type GeometryProductResidencyProfilePlanV1,
+  type GeometryProductResidencyProfilePlanV1
 } from "./GeometryProductResidencyProfile.js";
 export {
   GEOMETRY_PAGE_LOCATION_NON_RESIDENT,
   GEOMETRY_PAGE_LOCATION_PINNED,
   GEOMETRY_PAGE_LOCATION_RESIDENT,
-  GEOMETRY_PAGE_LOCATION_STRIDE,
+  GEOMETRY_PAGE_LOCATION_STRIDE
 } from "./GeometryProductGpuAbiV1.js";
 
 export interface GeometryPageLocationV1 {
@@ -222,14 +227,14 @@ export interface GeometryProductPageLocationSinkV1 {
   pageLocationAddress(
     productTableSlot: number,
     productGeneration: number,
-    pageId: number,
+    pageId: number
   ): { readonly buffer: GPUBuffer; readonly byteOffset: number } | undefined;
   /** Immediate publication used only by the Product admission transaction. */
   publishPageLocation(
     productTableSlot: number,
     productGeneration: number,
     pageId: number,
-    location: GeometryPageLocationV1 | undefined,
+    location: GeometryPageLocationV1 | undefined
   ): void;
 }
 
@@ -316,6 +321,8 @@ export class VirtualGeometryResidency {
   /** Compact validated bounds, not payload bytes. Evaluate the reverse index at
    * publication/retirement, after later coarse pages may have added parents. */
   readonly #pageInfluence = new Map<number, ProductResidentPage>();
+  #queryRootBytes = 0;
+  #queryCpuBytes = 0;
   /** Asset changes whose tighten bounds are waiting for the frame that carries
    * their content revision. Drained by the VSM damage owner. */
   readonly #pendingInfluences = new Map<number, GeometryResidencyInfluenceV1>();
@@ -350,7 +357,7 @@ export class VirtualGeometryResidency {
     productTableSlot: number,
     profile: GeometryProductResidencyProfilePlanV1,
     signal?: AbortSignal,
-    directory?: GeometryProductPageLocationSinkV1,
+    directory?: GeometryProductPageLocationSinkV1
   ) {
     this.#source = source;
     this.#descriptor = source.descriptor;
@@ -371,12 +378,12 @@ export class VirtualGeometryResidency {
     const assets = new DataView(
       source.descriptor.assetRecords.buffer,
       source.descriptor.assetRecords.byteOffset,
-      source.descriptor.assetRecords.byteLength,
+      source.descriptor.assetRecords.byteLength
     );
     const groups = new DataView(
       source.descriptor.groupDirectory.buffer,
       source.descriptor.groupDirectory.byteOffset,
-      source.descriptor.groupDirectory.byteLength,
+      source.descriptor.groupDirectory.byteLength
     );
     for (let asset = 0; asset < assetCount; asset++) {
       const begin = assets.getUint32(asset * 128 + 88, true);
@@ -436,7 +443,7 @@ export class VirtualGeometryResidency {
         productGeneration,
         productTableSlot,
         assetCount,
-        profile.initialBankBytes,
+        profile.initialBankBytes
       );
       device.queue.writeBuffer(this.#metadata, 0, initial);
     } catch (error) {
@@ -452,7 +459,7 @@ export class VirtualGeometryResidency {
     productGeneration = 1,
     productTableSlot = 0,
     signal?: AbortSignal,
-    options: VirtualGeometryResidencyOptionsV1 = {},
+    options: VirtualGeometryResidencyOptionsV1 = {}
   ): Promise<VirtualGeometryResidency> {
     let owner: VirtualGeometryResidency | undefined;
     const cancel = () => owner?.destroy();
@@ -460,8 +467,17 @@ export class VirtualGeometryResidency {
       if (signal?.aborted) throw signal.reason ?? new Error("Geometry Product admission was cancelled");
       assertGeometryProductDescriptorV1(source.descriptor);
       source = snapshotGeometryProductSourceV1(source);
-      await verifyGeometryProductQueryContent(validateGeometryProductQuerySection(source.descriptor));
+      const query = geometryQueryIndex(source.descriptor);
+      await verifyGeometryQueryIndexContent(query);
       signal?.throwIfAborted();
+      const queryRootBytes =
+        query.bytes.byteLength +
+        query.incomingOffsets.byteLength +
+        query.incomingClusters.byteLength +
+        query.roots.byteLength;
+      if (queryRootBytes > QUERY_CPU_CAPACITY_BYTES - (queryCpuLedgers.get(device)?.bytes ?? 0)) {
+        throw new RangeError("Geometry query CPU working set exceeds the shared 64 MiB admission capacity");
+      }
       if (!Number.isInteger(productGeneration) || productGeneration <= 0 || productGeneration === 0xffffffff)
         throw new RangeError("productGeneration must be a non-zero u32");
       if (!Number.isInteger(productTableSlot) || productTableSlot < 0 || productTableSlot >= 0xffffffff)
@@ -470,9 +486,9 @@ export class VirtualGeometryResidency {
         {
           maxBufferSize: Number(device.limits.maxBufferSize),
           maxStorageBufferBindingSize: Number(device.limits.maxStorageBufferBindingSize),
-          maxStorageBuffersPerShaderStage: Number(device.limits.maxStorageBuffersPerShaderStage ?? 16),
+          maxStorageBuffersPerShaderStage: Number(device.limits.maxStorageBuffersPerShaderStage ?? 16)
         },
-        options,
+        options
       );
       if (!profile.enabled)
         throw new RangeError(`Geometry Product residency is unavailable: ${profile.reason}`);
@@ -483,8 +499,10 @@ export class VirtualGeometryResidency {
         productTableSlot,
         profile,
         signal,
-        options.directory,
+        options.directory
       );
+      owner.#queryRootBytes = queryRootBytes;
+      owner.#reserveQueryCpu(owner.#queryRootBytes);
       // Replaced Products can remain alive only through a query snapshot. They
       // no longer occur in the runtime's current directory at device loss.
       const weakOwner = new WeakRef(owner);
@@ -509,8 +527,8 @@ export class VirtualGeometryResidency {
       ...this.#residencyProfile,
       initialBankBytes: Math.min(
         this.#residencyProfile.bankBytes,
-        Math.max(this.#residencyProfile.initialBankBytes, initialPageBankBytes(this.#descriptor)),
-      ),
+        Math.max(this.#residencyProfile.initialBankBytes, initialPageBankBytes(this.#descriptor))
+      )
     });
     this.#removePoolListener = this.#bytePool.onBindings((command, bankBytes) => {
       if (this.#metadata !== undefined && bankBytes !== this.#standaloneBankBytes) {
@@ -518,8 +536,8 @@ export class VirtualGeometryResidency {
           {
             destination: this.#metadata,
             destinationOffset: 48,
-            bytes: new Uint8Array(new Uint32Array([bankBytes]).buffer),
-          },
+            bytes: new Uint8Array(new Uint32Array([bankBytes]).buffer)
+          }
         ]);
         command.observeSubmission({
           submitted: () => {
@@ -528,7 +546,7 @@ export class VirtualGeometryResidency {
           aborted: () => {},
           failed: (error) => {
             this.#retirementError = String(error);
-          },
+          }
         });
       }
     });
@@ -539,7 +557,7 @@ export class VirtualGeometryResidency {
         for (let index = 0; index < pages.length; index++) {
           this.#pageLeases.set(pages[index]!, leases[index]!);
         }
-      },
+      }
     );
     this.#signal?.throwIfAborted();
     const unowned = new Set(activation);
@@ -550,16 +568,15 @@ export class VirtualGeometryResidency {
       this.device.queue.writeBuffer(this.#metadata, 48, new Uint32Array([this.#bytePool.bankBytes]));
     }
     let prefetchedPages: (GeometryPageProductV1 | undefined)[] | undefined;
-    const bootstrapBatchPages = 64;
+    // At most 12 MiB encoded G/Q and 32 MiB ready/snapshot storage even for
+    // maximum pages, within the shared preparation owner's hard byte limits.
+    const bootstrapBatchPages = 16;
     try {
       for (let index = 0; index < pages.length; index++) {
         if (this.#source.readPages !== undefined && index % bootstrapBatchPages === 0) {
           try {
             prefetchedPages = [
-              ...(await this.#source.readPages(
-                pages.slice(index, index + bootstrapBatchPages),
-                this.#signal,
-              )),
+              ...(await this.#source.readPages(pages.slice(index, index + bootstrapBatchPages), this.#signal))
             ];
           } catch (error) {
             this.#failedPages++;
@@ -574,17 +591,18 @@ export class VirtualGeometryResidency {
           const page = snapshotUnverifiedGeometryPageV1(
             prefetchedPages !== undefined
               ? prefetchedPages[index % bootstrapBatchPages]!
-              : await this.#source.readPage(pageId, this.#signal),
+              : await this.#source.readPage(pageId, this.#signal)
           );
           if (this.#signal?.aborted)
             throw this.#signal.reason ?? new Error("Geometry Product admission was cancelled");
+          await verifyGeometryQueryPage(this.#descriptor, pageId, page.queryBytes);
           const expected = decodeGeometryProductPageRecordV1(this.#descriptor, pageId);
           if (
             page.productId.length !== 32 ||
             !sameBytes(page.productId, this.#descriptor.productId) ||
             page.revision !== this.#descriptor.revision ||
             page.pageId !== pageId ||
-            page.bytes.byteLength !== OEGPACK_V4_PAGE_BYTES ||
+            page.bytes.byteLength !== geometryPagePayloadBytes(this.#descriptor, page.pageId) ||
             !sameBytes(page.decodedHash128, expected.decodedHash128)
           )
             throw new Error(`page ${pageId} returned an invalid Product key, identity or size`);
@@ -602,7 +620,7 @@ export class VirtualGeometryResidency {
           const location = this.#writeResidentPage(
             page,
             lease,
-            GEOMETRY_PAGE_LOCATION_RESIDENT | GEOMETRY_PAGE_LOCATION_PINNED,
+            GEOMETRY_PAGE_LOCATION_RESIDENT | GEOMETRY_PAGE_LOCATION_PINNED
           );
           unowned.delete(lease);
           this.#pageLocations.set(pageId, location);
@@ -635,7 +653,7 @@ export class VirtualGeometryResidency {
     const groupView = new DataView(
       this.#descriptor.groupDirectory.buffer,
       this.#descriptor.groupDirectory.byteOffset,
-      this.#descriptor.groupDirectory.byteLength,
+      this.#descriptor.groupDirectory.byteLength
     );
     for (let groupId = 0; groupId < this.#descriptor.groupDirectory.byteLength / 16; groupId++) {
       const pageId = groupView.getUint32(groupId * 16, true),
@@ -645,8 +663,8 @@ export class VirtualGeometryResidency {
           groupId,
           Object.freeze({
             ...location,
-            byteOffset: location.byteOffset + groupView.getUint32(groupId * 16 + 4, true),
-          }),
+            byteOffset: location.byteOffset + groupView.getUint32(groupId * 16 + 4, true)
+          })
         );
     }
     for (const pageId of this.#descriptor.activationPageIds)
@@ -654,7 +672,7 @@ export class VirtualGeometryResidency {
     if (this.#signal?.aborted)
       throw this.#signal.reason ?? new Error("Geometry Product admission was cancelled");
     const locations = new Uint8Array(
-      Math.max(GEOMETRY_PAGE_LOCATION_STRIDE, this.#descriptor.pageRecords.byteLength / 2),
+      Math.max(GEOMETRY_PAGE_LOCATION_STRIDE, this.#descriptor.pageRecords.byteLength / 2)
     );
     const locationView = new DataView(locations.buffer);
     for (let pageId = 0; pageId < this.#descriptor.pageRecords.byteLength / 32; pageId++) {
@@ -690,9 +708,9 @@ export class VirtualGeometryResidency {
         ? {}
         : {
             readPages: (pageIds: ArrayLike<number>, signal?: AbortSignal, priority?: 0 | 1 | 2) =>
-              this.#source.readPages!(pageIds, signal, priority),
+              this.#source.readPages!(pageIds, signal, priority)
           }),
-      release: () => undefined,
+      release: () => undefined
     });
   }
   get productGeneration(): number {
@@ -713,7 +731,7 @@ export class VirtualGeometryResidency {
         this.#productTableSlot,
         this.#productGeneration,
         pageId,
-        this.#pageLocations.get(pageId),
+        this.#pageLocations.get(pageId)
       );
   }
   activatePublication(): void {
@@ -767,7 +785,7 @@ export class VirtualGeometryResidency {
       productTable: this.#metadata!,
       get banks() {
         return owner.#bytePool!.banks;
-      },
+      }
     });
   }
   pageLocationTable(): GPUBuffer {
@@ -793,7 +811,7 @@ export class VirtualGeometryResidency {
       (pageId) =>
         !this.#requestedRetirements.has(pageId) &&
         (this.#pageLocations.has(pageId) ||
-          (this.#candidateState?.pageIds.includes(pageId) === true && this.#stagedPages.has(pageId))),
+          (this.#candidateState?.pageIds.includes(pageId) === true && this.#stagedPages.has(pageId)))
     );
   }
 
@@ -866,7 +884,7 @@ export class VirtualGeometryResidency {
       failed: (error) => {
         poisoned = true;
         this.#retirementError = String(error);
-      },
+      }
     });
     return Object.freeze({
       get valid() {
@@ -887,7 +905,7 @@ export class VirtualGeometryResidency {
           throw error;
         }
         release();
-      },
+      }
     });
   }
 
@@ -895,14 +913,15 @@ export class VirtualGeometryResidency {
    * initiate IO or privately submit; missing coverage prevents publication.
    * The caller schedules pages through the existing geometry streaming owner. */
   queryCoveragePages(): readonly number[] {
-    const section = validateGeometryProductQuerySection(this.#descriptor);
+    const index = geometryQueryIndex(this.#descriptor);
     const pages = new Set<number>();
-    for (let asset = 0; asset < section.assetCount; asset++) {
-      const at = section.assets + asset * 32;
-      const begin = section.view.getUint32(at + 16, true);
-      const count = section.view.getUint32(at + 20, true);
-      for (let index = 0; index < count; index++) {
-        pages.add(section.view.getUint32(section.minimumPages + (begin + index) * 4, true));
+    for (let group = 0; group < index.groupCount; group++) {
+      const at = index.groups + group * 64,
+        begin = index.view.getUint32(at + 8, true),
+        count = index.view.getUint32(at + 12, true);
+      for (let cluster = begin; cluster < begin + count; cluster++) {
+        if (index.view.getUint32(index.clusters + cluster * 8, true) === 0xffffffff)
+          pages.add(index.view.getUint32(at, true));
       }
     }
     return Object.freeze([...pages]);
@@ -911,7 +930,7 @@ export class VirtualGeometryResidency {
   retainQueryGeometry(
     command?: GPUCommandContext,
     segmentBytes = this.device.limits.maxStorageBufferBindingSize,
-    cut: GeometryQueryCut = geometryQueryCut(this.#descriptor),
+    cut: GeometryQueryCut = geometryQueryCut(this.#descriptor)
   ): GeometryQueryGeometryLease {
     if (!Number.isSafeInteger(segmentBytes) || segmentBytes < 160) {
       throw new RangeError("Query directory segment budget must hold a complete cluster");
@@ -934,9 +953,10 @@ export class VirtualGeometryResidency {
         Math.min(
           segmentBytes,
           this.device.limits.maxBufferSize,
-          this.device.limits.maxStorageBufferBindingSize,
+          this.device.limits.maxStorageBufferBindingSize
         ),
         cut,
+        this.#pageInfluence
       );
       for (const segment of directory) {
         bytes += segment.bytes.byteLength;
@@ -949,7 +969,7 @@ export class VirtualGeometryResidency {
             label: `Geometry immutable query directory segment ${index}`,
             size: segment.bytes.byteLength,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-            mappedAtCreation: true,
+            mappedAtCreation: true
           });
           buffers.push(metadata);
           new Uint8Array(metadata.getMappedRange()).set(segment.bytes);
@@ -957,9 +977,9 @@ export class VirtualGeometryResidency {
           return Object.freeze({
             metadata,
             queryTrianglePrefixWordOffset: segment.prefixWordOffset,
-            queryAssets: segment.assets,
+            queryAssets: segment.assets
           });
-        }),
+        })
       );
     } catch (error) {
       for (const buffer of buffers) {
@@ -994,7 +1014,7 @@ export class VirtualGeometryResidency {
       aborted: release,
       failed: () => {
         poisoned = true;
-      },
+      }
     });
     return Object.freeze({
       cut,
@@ -1023,7 +1043,7 @@ export class VirtualGeometryResidency {
           throw error;
         }
         release();
-      },
+      }
     });
   }
   /** Drops all GPU allocations after device loss while retaining the Product source. */
@@ -1079,7 +1099,7 @@ export class VirtualGeometryResidency {
     frameIndex: number,
     visible: boolean,
     predictive: boolean,
-    refetchCost = 1,
+    refetchCost = 1
   ): void {
     this.#assertPageId(pageId);
     if (
@@ -1117,7 +1137,7 @@ export class VirtualGeometryResidency {
     frameIndex: number,
     maxBytes: number,
     minimumAge = 2,
-    maxPages = Infinity,
+    maxPages = Infinity
   ): readonly number[] {
     if (this.#destroyed) throw new Error("VirtualGeometryResidency is destroyed");
     if (
@@ -1136,7 +1156,7 @@ export class VirtualGeometryResidency {
         ([pageId, location]) =>
           (location.flags & GEOMETRY_PAGE_LOCATION_PINNED) === 0 &&
           !this.#requestedRetirements.has(pageId) &&
-          !this.#queryPages.has(pageId),
+          !this.#queryPages.has(pageId)
       )
       .filter(([pageId]) => {
         const history = this.#history(pageId);
@@ -1149,8 +1169,7 @@ export class VirtualGeometryResidency {
       })
       .sort(
         (a, b) =>
-          this.#evictionKeepScore(a[0], frameIndex) - this.#evictionKeepScore(b[0], frameIndex) ||
-          a[0] - b[0],
+          this.#evictionKeepScore(a[0], frameIndex) - this.#evictionKeepScore(b[0], frameIndex) || a[0] - b[0]
       );
     const selected: number[] = [];
     let bytes = 0;
@@ -1191,11 +1210,11 @@ export class VirtualGeometryResidency {
     this.#assertPageId(page.pageId);
     if (
       page.revision !== this.#descriptor.revision ||
-      page.bytes.byteLength !== OEGPACK_V4_PAGE_BYTES ||
+      page.bytes.byteLength !== geometryPagePayloadBytes(this.#descriptor, page.pageId) ||
       !sameBytes(page.productId, this.#descriptor.productId) ||
       !sameBytes(
         page.decodedHash128,
-        decodeGeometryProductPageRecordV1(this.#descriptor, page.pageId).decodedHash128,
+        decodeGeometryProductPageRecordV1(this.#descriptor, page.pageId).decodedHash128
       )
     ) {
       throw new Error("Geometry Product page identity or payload is invalid");
@@ -1222,7 +1241,7 @@ export class VirtualGeometryResidency {
       throw error;
     }
     this.#stagedPages.set(page.pageId, Object.freeze({ page, location, stagedAtMs: performance.now() }));
-    this.#pageInfluence.set(page.pageId, prepared);
+    this.#retainQueryPage(page.pageId, prepared);
     return true;
   }
   stagePage(page: GeometryPageProductV1): void {
@@ -1253,7 +1272,7 @@ export class VirtualGeometryResidency {
       regions.push({
         destination: address.buffer,
         destinationOffset: address.byteOffset,
-        bytes: encodeGeometryProductGpuLocationV1(staged.location),
+        bytes: encodeGeometryProductGpuLocationV1(staged.location)
       });
       encoded.push(pageId);
     }
@@ -1265,7 +1284,7 @@ export class VirtualGeometryResidency {
         GEOMETRY_PAGE_LOCATION_NON_RESIDENT,
         GEOMETRY_PAGE_LOCATION_NON_RESIDENT,
         0,
-        0,
+        0
       ]);
       regions.push({ destination: address.buffer, destinationOffset: address.byteOffset, bytes });
       retiring.push(pageId);
@@ -1296,7 +1315,7 @@ export class VirtualGeometryResidency {
           min: [0, 0, 0],
           max: [0, 0, 0],
           revision: nextRevision,
-          fullAsset: true,
+          fullAsset: true
         });
       }
       for (const [asset, bounds] of influence.bounds) {
@@ -1304,7 +1323,7 @@ export class VirtualGeometryResidency {
           assetIndex: asset,
           min: [bounds[0]!, bounds[1]!, bounds[2]!],
           max: [bounds[3]!, bounds[4]!, bounds[5]!],
-          revision: nextRevision,
+          revision: nextRevision
         });
       }
     }
@@ -1314,7 +1333,7 @@ export class VirtualGeometryResidency {
       retiringPageIds: retiring,
       nextRevision,
       candidateAssetRevisions,
-      influences: [...influences.values()],
+      influences: [...influences.values()]
     };
     this.#candidateState = candidate;
     command.observeSubmission({
@@ -1335,10 +1354,10 @@ export class VirtualGeometryResidency {
             (error: unknown) => {
               // A rejected fence never authorizes reuse, even before device.lost.
               this.#retirementError = String(error);
-            },
+            }
           );
         }
-      },
+      }
     });
     // Hooks already own rollback if encoding throws after some copies.
     command.uploadRegions(regions);
@@ -1373,7 +1392,7 @@ export class VirtualGeometryResidency {
       this.#requestedRetirements.delete(pageId);
       this.#pageLocations.delete(pageId);
       this.#retiringLocations.set(pageId, location);
-      this.#pageInfluence.delete(pageId);
+      this.#releaseQueryPage(pageId);
       this.#pageLastUsed.delete(pageId);
       for (const [groupId, group] of this.#groupLocations) {
         if (
@@ -1399,7 +1418,7 @@ export class VirtualGeometryResidency {
     }
     for (const pageId of pageIds) {
       if (this.#stagedPages.delete(pageId)) {
-        this.#pageInfluence.delete(pageId);
+        this.#releaseQueryPage(pageId);
         this.#releaseStagedSlot(pageId);
       }
     }
@@ -1420,18 +1439,18 @@ export class VirtualGeometryResidency {
     this.#pagePayloadBytes.delete(pageId);
   }
   #pageLocationAddress(
-    pageId: number,
+    pageId: number
   ): { readonly buffer: GPUBuffer; readonly byteOffset: number } | undefined {
     const sinkAddress = this.#pageLocationSink?.pageLocationAddress(
       this.#productTableSlot,
       this.#productGeneration,
-      pageId,
+      pageId
     );
     if (sinkAddress !== undefined) return sinkAddress;
     if (this.#pageLocationSink !== undefined || this.#metadata === undefined) return undefined;
     return Object.freeze({
       buffer: this.#metadata,
-      byteOffset: this.#metadataLayout.pageLocations + pageId * GEOMETRY_PAGE_LOCATION_STRIDE,
+      byteOffset: this.#metadataLayout.pageLocations + pageId * GEOMETRY_PAGE_LOCATION_STRIDE
     });
   }
   beginRetirePage(pageId: number): void {
@@ -1466,14 +1485,14 @@ export class VirtualGeometryResidency {
   }
   writePageLocation(
     location: GeometryPageLocationV1,
-    target = new ArrayBuffer(GEOMETRY_PAGE_LOCATION_STRIDE),
+    target = new ArrayBuffer(GEOMETRY_PAGE_LOCATION_STRIDE)
   ): ArrayBuffer {
     new Uint8Array(target).set(encodeGeometryProductGpuLocationV1(location));
     return target;
   }
   evidence(): VirtualGeometryResidencyEvidenceV1 {
     const pinnedPages = [...this.#pageLocations.values()].filter(
-      (location) => (location.flags & GEOMETRY_PAGE_LOCATION_PINNED) !== 0,
+      (location) => (location.flags & GEOMETRY_PAGE_LOCATION_PINNED) !== 0
     ).length;
     const global = geometryProductGpuBudgetEvidence(this.device);
     const residentBytes = this.#pagePhysicalBytes(this.#pageLocations);
@@ -1483,7 +1502,7 @@ export class VirtualGeometryResidency {
       queryPages: this.#queryPages.size,
       queryRetainedBytes: [...this.#queryPages.values()].reduce(
         (bytes, record) => bytes + record.allocation.allocatedBytes,
-        0,
+        0
       ),
       residencyProfile: this.#residencyProfile.profile,
       profileBankBytes: this.#residencyProfile.bankBytes,
@@ -1532,7 +1551,7 @@ export class VirtualGeometryResidency {
       shortTermRerequests: this.#shortTermRerequests,
       thrashBytes: this.#thrashBytes,
       invalidGeneration: 0,
-      failedPages: this.#failedPages,
+      failedPages: this.#failedPages
     });
   }
   #pagePhysicalBytes(pages: ReadonlyMap<number, GeometryPageLocationV1>): number {
@@ -1557,7 +1576,7 @@ export class VirtualGeometryResidency {
     if (!value) {
       value =
         preparedResidentPage(page) ??
-        prepareProductResidentAttributes(this.#descriptor, page.pageId, page.bytes);
+        prepareProductResidentAttributes(this.#descriptor, page.pageId, page.bytes, page.queryBytes);
       if (value.rawPayloadBytes !== geometryPagePayloadBytes(this.#descriptor, page.pageId)) {
         throw new Error("Geometry prepared payload differs from its authenticated directory");
       }
@@ -1570,6 +1589,39 @@ export class VirtualGeometryResidency {
       this.#refineInfluence.registerPage(page.pageId, value.refineEdges, value.groupBounds, value.groupBegin);
     }
     return value;
+  }
+  #reserveQueryCpu(bytes: number): void {
+    let ledger = queryCpuLedgers.get(this.device);
+    if (!ledger) {
+      ledger = { bytes: 0 };
+      queryCpuLedgers.set(this.device, ledger);
+    }
+    if (bytes > QUERY_CPU_CAPACITY_BYTES - ledger.bytes) {
+      throw new RangeError("Geometry query CPU working set exceeds the shared 64 MiB admission capacity");
+    }
+    ledger.bytes += bytes;
+    this.#queryCpuBytes += bytes;
+  }
+  #queryPageBytes(value: ProductResidentPage): number {
+    return (
+      value.queryBytes.byteLength +
+      value.queryGeometry.byteLength +
+      value.groupBounds.byteLength +
+      value.refineEdges.byteLength
+    );
+  }
+  #retainQueryPage(pageId: number, value: ProductResidentPage): void {
+    if (this.#pageInfluence.has(pageId)) return;
+    this.#reserveQueryCpu(this.#queryPageBytes(value));
+    this.#pageInfluence.set(pageId, value);
+  }
+  #releaseQueryPage(pageId: number): void {
+    const value = this.#pageInfluence.get(pageId);
+    if (!value) return;
+    const bytes = this.#queryPageBytes(value);
+    queryCpuLedgers.get(this.device)!.bytes -= bytes;
+    this.#queryCpuBytes -= bytes;
+    this.#pageInfluence.delete(pageId);
   }
   /** Conservative object-space influence of one prepared page, per asset. An
    * asset falls back to whole-instance damage when any of its groups cannot be
@@ -1588,7 +1640,7 @@ export class VirtualGeometryResidency {
         groupId,
         prepared.groupBounds,
         prepared.groupBegin,
-        scratch,
+        scratch
       );
       for (let owner = 0; owner < (shared?.length ?? 1); owner++) {
         const asset = shared === undefined ? this.#groupAsset[groupId] : shared[owner];
@@ -1631,7 +1683,7 @@ export class VirtualGeometryResidency {
       regions,
       triangleCount: prepared.triangleCount,
       // A scheduling estimate only. GPU projection remains the authoritative union.
-      damageUnits: influence.fallbackAssets.size > 0 ? 64 : Math.max(1, regions.length * 4),
+      damageUnits: influence.fallbackAssets.size > 0 ? 64 : Math.max(1, regions.length * 4)
     };
   }
   /** Snapshot, not drain: an aborted VSM command must not consume damage.
@@ -1661,7 +1713,7 @@ export class VirtualGeometryResidency {
   #writeResidentPage(
     page: GeometryPageProductV1,
     lease: GeometryPageLease,
-    flags: number,
+    flags: number
   ): GeometryPageLocationV1 {
     const prepared = this.#prepareResidentPage(page);
     if (
@@ -1676,8 +1728,9 @@ export class VirtualGeometryResidency {
     this.device.queue.writeBuffer(
       this.#bytePool!.banks[lease.bankIndex]!,
       lease.byteOffset,
-      new Uint8Array(page.bytes, 0, prepared.rawPayloadBytes),
+      new Uint8Array(page.bytes, 0, prepared.rawPayloadBytes)
     );
+    this.#retainQueryPage(page.pageId, prepared);
     this.#pageLeases.set(page.pageId, lease);
     this.#pagePayloadBytes.set(page.pageId, prepared.rawPayloadBytes);
     this.#uploadedBytes += prepared.rawPayloadBytes;
@@ -1686,7 +1739,7 @@ export class VirtualGeometryResidency {
       byteOffset: lease.byteOffset,
       payloadBytes: prepared.rawPayloadBytes,
       productGeneration: this.#productGeneration,
-      flags,
+      flags
     });
   }
   #history(pageId: number): PageEvictionHistory {
@@ -1702,7 +1755,7 @@ export class VirtualGeometryResidency {
         refetchCost: 1,
         lastEvicted: -1,
         rerequestNoted: false,
-        reloads: 0,
+        reloads: 0
       };
       this.#pageHistory.set(pageId, history);
     }
@@ -1736,12 +1789,12 @@ export class VirtualGeometryResidency {
     const nodes = new DataView(
       this.#descriptor.hierarchyNodes.buffer,
       this.#descriptor.hierarchyNodes.byteOffset,
-      this.#descriptor.hierarchyNodes.byteLength,
+      this.#descriptor.hierarchyNodes.byteLength
     );
     const groups = new DataView(
       this.#descriptor.groupDirectory.buffer,
       this.#descriptor.groupDirectory.byteOffset,
-      this.#descriptor.groupDirectory.byteLength,
+      this.#descriptor.groupDirectory.byteLength
     );
     const visited = new Set<number>();
     const walk = (nodeId: number, depth: number): void => {
@@ -1764,7 +1817,7 @@ export class VirtualGeometryResidency {
     const groupView = new DataView(
       this.#descriptor.groupDirectory.buffer,
       this.#descriptor.groupDirectory.byteOffset,
-      this.#descriptor.groupDirectory.byteLength,
+      this.#descriptor.groupDirectory.byteLength
     );
     for (let groupId = 0; groupId < this.#descriptor.groupDirectory.byteLength / 16; groupId++)
       if (groupView.getUint32(groupId * 16, true) === pageId)
@@ -1772,8 +1825,8 @@ export class VirtualGeometryResidency {
           groupId,
           Object.freeze({
             ...location,
-            byteOffset: location.byteOffset + groupView.getUint32(groupId * 16 + 4, true),
-          }),
+            byteOffset: location.byteOffset + groupView.getUint32(groupId * 16 + 4, true)
+          })
         );
   }
   #writeProductRecord(flags: number): void {
@@ -1792,7 +1845,7 @@ export class VirtualGeometryResidency {
       pageBegin: 0,
       pageCount: descriptor.pageRecords.byteLength / 32,
       vertexFormatBegin: 0,
-      vertexFormatCount: descriptor.vertexFormats.byteLength / 16,
+      vertexFormatCount: descriptor.vertexFormats.byteLength / 16
     });
     if (this.#metadata !== undefined) {
       this.device.queue.writeBuffer(this.#metadata, this.#metadataLayout.productRecord, record);
@@ -1813,7 +1866,7 @@ export class VirtualGeometryResidency {
   }
   #destroyGpuResources(): void {
     this.#bytePool?.abortPendingFrame(
-      new Error("Geometry residency ownership ended during capacity encoding"),
+      new Error("Geometry residency ownership ended during capacity encoding")
     );
     this.#removePoolListener?.();
     for (const [pageId, lease] of this.#pageLeases) {
@@ -1829,6 +1882,11 @@ export class VirtualGeometryResidency {
     this.#stagedPages.clear();
     this.#candidateState = undefined;
     this.#pageInfluence.clear();
+    if (this.#queryCpuBytes) {
+      queryCpuLedgers.get(this.device)!.bytes -= this.#queryCpuBytes;
+      this.#queryCpuBytes = 0;
+      this.#queryRootBytes = 0;
+    }
     this.#pendingInfluences.clear();
     this.#refineInfluence.clear();
     this.#retiringLocations.clear();
@@ -1913,14 +1971,14 @@ function metadataLayout(descriptor: GeometryProductDescriptorV1, productTableSlo
     hierarchyNodes,
     groupDirectory,
     pageLocations,
-    vertexFormats,
+    vertexFormats
   });
 }
 /** Union across pages and across publications not yet consumed by VSM.
  * One unproven contribution dominates all proven subsets for the same asset. */
 function mergeGeometryInfluence(
   target: Map<number, GeometryResidencyInfluenceV1>,
-  change: GeometryResidencyInfluenceV1,
+  change: GeometryResidencyInfluenceV1
 ): void {
   const previous = target.get(change.assetIndex);
   const fullAsset = previous?.fullAsset === true || change.fullAsset === true;
@@ -1933,14 +1991,14 @@ function mergeGeometryInfluence(
       min: Object.freeze([
         Math.min(previous?.min[0] ?? change.min[0], change.min[0]),
         Math.min(previous?.min[1] ?? change.min[1], change.min[1]),
-        Math.min(previous?.min[2] ?? change.min[2], change.min[2]),
+        Math.min(previous?.min[2] ?? change.min[2], change.min[2])
       ] as const),
       max: Object.freeze([
         Math.max(previous?.max[0] ?? change.max[0], change.max[0]),
         Math.max(previous?.max[1] ?? change.max[1], change.max[1]),
-        Math.max(previous?.max[2] ?? change.max[2], change.max[2]),
-      ] as const),
-    }),
+        Math.max(previous?.max[2] ?? change.max[2], change.max[2])
+      ] as const)
+    })
   );
 }
 
@@ -1950,7 +2008,7 @@ function buildMetadataHeap(
   productGeneration: number,
   productTableSlot: number,
   assetCount: number,
-  bankByteCapacity: number,
+  bankByteCapacity: number
 ): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(layout.byteLength);
   const header = packGeometryProductMetadataHeapHeaderV1({
@@ -1965,7 +2023,7 @@ function buildMetadataHeap(
     hierarchyWordOffset: layout.hierarchyNodes / 4,
     groupDirectoryWordOffset: layout.groupDirectory / 4,
     pageLocationWordOffset: layout.pageLocations / 4,
-    vertexFormatWordOffset: layout.vertexFormats / 4,
+    vertexFormatWordOffset: layout.vertexFormats / 4
   });
   bytes.set(header, 0);
   bytes.set(
@@ -1983,9 +2041,9 @@ function buildMetadataHeap(
       pageBegin: 0,
       pageCount: descriptor.pageRecords.byteLength / 32,
       vertexFormatBegin: 0,
-      vertexFormatCount: descriptor.vertexFormats.byteLength / 16,
+      vertexFormatCount: descriptor.vertexFormats.byteLength / 16
     }),
-    layout.productRecord,
+    layout.productRecord
   );
   for (let asset = 0; asset < assetCount; asset++)
     bytes.set(
@@ -1993,9 +2051,9 @@ function buildMetadataHeap(
         productTableSlot,
         productGeneration,
         assetRecordIndex: asset,
-        flags: 0,
+        flags: 0
       }),
-      layout.assetReferences + asset * 16,
+      layout.assetReferences + asset * 16
     );
   bytes.set(descriptor.assetRecords, layout.assetRecords);
   bytes.set(u32LittleEndian(descriptor.rootNodeIds), layout.rootNodeIds);

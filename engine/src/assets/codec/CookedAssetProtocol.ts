@@ -1,3 +1,4 @@
+import type { OegPackPageV5 } from "../OegPackV5.js";
 import type { GeometryProductDescriptorV1 } from "../geometry-product/GeometryProductV1.js";
 import type { ProductResidentPage } from "../geometry-product/GeometryProductResidentAttributes.js";
 import type {
@@ -7,7 +8,7 @@ import type {
 } from "../GeometryAbiV4.js";
 export interface CookedGeometryRegistration {
   readonly descriptor: GeometryProductDescriptorV1;
-  readonly pages: readonly GeometryPageDirectoryV4[];
+  readonly pages: readonly OegPackPageV5[];
   readonly groups: readonly GeometryGroupDirectoryV4[];
   readonly formats: readonly VertexFormatRecordV4[];
   readonly url: string;
@@ -37,6 +38,7 @@ export type CookedAssetTask = CookedTaskHeader & {
 export interface CookedPreparedPage {
   readonly pageId: number;
   readonly bytes: ArrayBuffer;
+  readonly queryBytes: ArrayBuffer;
   readonly integrity: "encoded-crc32" | "decoded-sha256";
   readonly decodedPageHash128?: string;
   readonly prepared: ProductResidentPage;
@@ -56,7 +58,7 @@ export type CookedAssetResult = CookedTaskHeader & { readonly decoderMemoryBytes
 
 /** Priority is decided before this offset sort; callers pass one urgency class only. */
 export function cookedGeometrySpans(
-  pages: readonly GeometryPageDirectoryV4[],
+  pages: readonly OegPackPageV5[],
   pageIds: ArrayLike<number>,
   maxBytes = 16 * 1024 * 1024
 ): readonly CookedRangeSpan[] {
@@ -78,7 +80,11 @@ export function cookedGeometrySpans(
     const page = pages[id]!;
     const last = spans.at(-1);
     const mergedBytes = last
-      ? Number(page.compressedFileOffset + BigInt(page.compressedBytes) - last.offset)
+      ? Number(
+          page.compressedFileOffset +
+            BigInt(page.geometry.encodedBytes + page.query.encodedBytes) -
+            last.offset
+        )
       : 0;
     if (
       last &&
@@ -88,10 +94,14 @@ export function cookedGeometrySpans(
       last.bytes = Math.max(last.bytes, mergedBytes);
       last.pageIds.push(id);
     } else {
-      if (page.compressedBytes > maxBytes) {
+      if (page.geometry.encodedBytes + page.query.encodedBytes > maxBytes) {
         throw new RangeError("Cooked encoded page exceeds range credit");
       }
-      spans.push({ offset: page.compressedFileOffset, bytes: page.compressedBytes, pageIds: [id] });
+      spans.push({
+        offset: page.compressedFileOffset,
+        bytes: page.geometry.encodedBytes + page.query.encodedBytes,
+        pageIds: [id]
+      });
     }
   }
   return spans;

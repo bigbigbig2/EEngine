@@ -15,45 +15,44 @@ const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const domain = { min: [-2, -2, -2], max: [2, 2, 2] };
 
 async function spatialProduct() {
-  const fixture = await streamingProductFixture(2);
-  const pages = [];
-  const descriptor = fixture.descriptor;
-  for (let index = 0; index < 2; index++) {
-    const source = await fixture.source.readPage(index);
-    const page = new Uint8Array(source.bytes);
-    const view = new DataView(page.buffer);
-    view.setUint8(46, 0);
-    view.setUint32(76, 0xffffffff, true);
-    view.setFloat32(40, 0, true);
-    if (index === 1) {
-      for (const at of [16, 28, 88, 100, 116, 132, 148]) {
-        view.setFloat32(at, view.getFloat32(at, true) + 100, true);
-      }
-      view.setFloat32(0, 100, true);
-    }
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", page));
-    descriptor.pageRecords.set(digest.subarray(0, 16), index * 32);
-    pages.push({ page, digest });
+  const fixture = await streamingProductFixture(2), descriptor = fixture.descriptor;
+  const near = new Uint8Array((await fixture.source.readPage(1)).bytes);
+  const far = near.slice(), fv = new DataView(far.buffer);
+  for (const at of [16,28,84,96,116,120,124]) fv.setFloat32(at,fv.getFloat32(at,true)+100,true);
+  const coarse=new Uint8Array(272),cv=new DataView(coarse.buffer),nv=new DataView(near.buffer);
+  coarse.set(near.subarray(0,64));cv.setUint16(44,2,true);coarse[46]=1;
+  cv.setUint32(52,160,true);cv.setUint32(56,176,true);cv.setUint32(60,272,true);
+  cv.setFloat32(28,100.5,true);cv.setFloat32(40,3.4028234663852886e38,true);
+  for(let m=0;m<2;m++) {
+    coarse.set((m?far:near).subarray(64,108),64+m*44);
+    cv.setUint32(68+m*44,176+m*48,true);cv.setUint32(72+m*44,160+m*4,true);
+    cv.setUint32(76+m*44,m+1,true);coarse.set([0,1,2],160+m*4);
+    coarse.set((m?far:near).subarray(116,164),176+m*48);
   }
-  const asset = new DataView(descriptor.assetRecords.buffer);
-  asset.setFloat32(60, 100.5, true);
-  asset.setUint32(104, 2, true);
-  asset.setUint32(108, 2, true);
-  attachTriangleQuerySection(descriptor, pages);
-  return {
-    descriptor,
-    async readPage(index) {
-      return {
-        productId: descriptor.productId.slice(),
-        revision: descriptor.revision,
-        pageId: index,
-        bytes: pages[index].page.slice().buffer,
-        decodedHash128: pages[index].digest.slice(0, 16),
-        decodedPageHash128: pages[index].digest.slice(0, 16)
-      };
-    },
-    release() {}
-  };
+  const first=new Uint8Array(448);first.set(coarse);first.set(near,272);
+  const pages=[first,far];descriptor.groupDirectory=new Uint8Array(48);descriptor.hierarchyNodes=new Uint8Array(144);
+  descriptor.rootNodeIds=new Uint32Array([0,1,2]);
+  const groups=new DataView(descriptor.groupDirectory.buffer),nodes=new DataView(descriptor.hierarchyNodes.buffer);
+  for(let g=0;g<3;g++) {
+    groups.setUint32(g*16,g===2?1:0,true);groups.setUint32(g*16+4,g===1?272:0,true);
+    groups.setUint32(g*16+8,g===0?272:176,true);groups.setUint32(g*16+12,g===0?1:0,true);
+    nodes.setUint32(g*48+44,1|(g<<1)|(g===0?1<<25:0),true);
+  }
+  const records=new DataView(descriptor.pageRecords.buffer);
+  for(let p=0;p<2;p++) {
+    const digest=new Uint8Array(await crypto.subtle.digest("SHA-256",pages[p]));
+    descriptor.pageRecords.set(digest.subarray(0,16),p*32);records.setUint32(p*32+16,p===0?0:2,true);
+    records.setUint32(p*32+20,p===0?2:1,true);records.setUint32(p*32+24,pages[p].length,true);
+  }
+  const asset=new DataView(descriptor.assetRecords.buffer);asset.setFloat32(60,100.5,true);
+  for(const [at,value]of [[76,3],[84,3],[92,3],[104,2],[108,2],[112,4]])asset.setUint32(at,value,true);
+  attachTriangleQuerySection(descriptor,pages);
+  return {descriptor,async readPage(index) {
+    const digest=new Uint8Array(await crypto.subtle.digest("SHA-256",pages[index]));
+    return {productId:descriptor.productId.slice(),revision:descriptor.revision,pageId:index,
+      bytes:pages[index].slice().buffer,queryBytes:descriptor.queryPages[index].slice().buffer,
+      decodedHash128:descriptor.pageRecords.slice(index*32,index*32+16),decodedPageHash128:digest.slice(0,16)};
+  },release(){}};
 }
 
 async function readStatus(device, graphics, coverage) {
@@ -185,7 +184,7 @@ export async function runScgiQueryCutGpuOracle(device) {
     );
     const cut = await demand.consumeCompleted(8, streaming);
     assert.ok(cut);
-    assert.deepEqual(cut.clusters, [0]);
+    assert.deepEqual(cut.clusters, [2]);
     assert.deepEqual(cut.pages, [0]);
     assert.equal(product.pageLocation(1), undefined, "far leaf was not pulled into the query working set");
     lease = product.retainQueryGeometry(undefined, 160, cut);

@@ -1,3 +1,4 @@
+import { compileMaterialUsage } from "../MaterialUsage.js";
 import { INSTANCE_CASTS_SHADOW, INSTANCE_RECEIVES_SHADOW } from "../../core/InstanceShadowSemantics.js";
 import type { Geometry } from "../../geometry/Geometry.js";
 import { decodeGeometryVertexComponent } from "../GeometryAssetPackage.js";
@@ -46,7 +47,7 @@ import type { VirtualGeometrySceneInstanceV1 } from "./VirtualGeometrySceneSourc
  * never uploads.
  */
 export interface SceneGeometryCanonicalizationV1 {
-  /** One canonical domain per (geometry, material) pair, in stable Scene order. */
+  /** One domain per geometry and cook compatibility, in stable Scene order. */
   readonly domains: readonly WebCanonicalGeometryDomainV1[];
   /** Per-domain geometry profile, index-aligned with `domains`. */
   readonly profiles: readonly VirtualGeometryGeometryProfile[];
@@ -83,9 +84,8 @@ import { geometryAppearanceProfile } from "../GeometryAppearanceProfile.js";
  * Canonicalizes one ordinary Scene into cookable geometry domains plus the
  * instance records the Product scene source needs.
  *
- * A geometry used with two materials becomes two domains, because the Product
- * asset dictionary is material-domain scoped exactly like the GLB route; that
- * keeps `instance.material_handle` single-valued on the GPU.
+ * Concrete material bindings remain on instances. Only flags, live attributes
+ * and the authored LOD metric can require a different geometry prototype.
  */
 export function canonicalizeSceneGeometryV1(scene: Scene): SceneGeometryCanonicalizationV1 {
   if (scene.hasModelInstances || scene.sources.length > 0)
@@ -118,10 +118,34 @@ export function canonicalizeSceneGeometryV1(scene: Scene): SceneGeometryCanonica
       materials.push(material);
       materialIndexByMaterial.set(material, materialIndex);
     }
-    const key = `${materialIndex}:${geometry.id}`;
+    const usage = compileMaterialUsage([material], () => 0);
+    const slots = [
+      "albedo",
+      "normal",
+      "orm",
+      "occlusion",
+      "emissive",
+      "specular",
+      "specular_color",
+      "clearcoat",
+      "clearcoat_roughness",
+      "clearcoat_normal"
+    ] as const;
+    const sampling = slots.map((slot) => {
+      const prefix = slot === "albedo" ? "base_color" : slot;
+      const values = material as unknown as Record<string, unknown>;
+      return values[`texture_${slot}`] ? [values[`${prefix}_uv_set`], values[`${prefix}_uv_scale`]] : null;
+    });
+    const key = JSON.stringify([
+      geometry.id,
+      material.transparency_mode,
+      material.draw_side,
+      usage.geometry,
+      sampling
+    ]);
     let domainIndex = domainByKey.get(key);
     if (domainIndex === undefined) {
-      const canonical = canonicalizeGeometry(geometry, material, materialIndex);
+      const canonical = canonicalizeGeometry(geometry, material, 0);
       domainIndex = domains.length;
       domains.push(canonical.domain);
       profiles.push(canonical.profile);
@@ -277,6 +301,7 @@ export function canonicalizeGeometry(
   return Object.freeze({
     domain: Object.freeze({
       materialId,
+      emissionMask: compileMaterialUsage([material], () => 0).geometry.attributeMask,
       meshletFlags,
       attributeMask,
       generateNormals: !attributes.has("normal"),

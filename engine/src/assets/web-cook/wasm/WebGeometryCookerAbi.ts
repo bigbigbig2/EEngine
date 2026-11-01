@@ -2,7 +2,7 @@ import { createGeometryCookRecipeV4, type GeometryCookRecipeV4 } from "../../Geo
 
 import type { GeometryAppearanceProfile } from "../../GeometryAppearanceProfile.js";
 
-export const WEB_GEOMETRY_COOKER_ABI_VERSION = 7;
+export const WEB_GEOMETRY_COOKER_ABI_VERSION = 8;
 export const WEB_GEOMETRY_CANONICAL_HEADER_BYTES = 128;
 export const WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES = 48;
 export const WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS = 18;
@@ -38,6 +38,7 @@ const enum Section {
   PageBytes = 9,
   ContentManifestHash = 10,
   Query = 11,
+  QueryPage = 12
 }
 
 /** Result codes for the two-phase payload stage (ADR-0017). */
@@ -49,6 +50,7 @@ export const WEB_GEOMETRY_COOK_PAGE_UNDECLARED = 3;
 
 export interface WebCanonicalGeometryDomainV1 {
   readonly materialId: number;
+  readonly emissionMask?: number;
   readonly meshletFlags: number;
   readonly attributeMask: number;
   readonly generateNormals: boolean;
@@ -69,7 +71,7 @@ export interface WebGeometryCookDescriptorSectionsV1 {
   readonly vertexFormats: Uint8Array;
   readonly recipeHash: Uint8Array;
   readonly contentManifestHash: Uint8Array;
-  readonly querySection: Uint8Array;
+  readonly queryIndex: Uint8Array;
 }
 
 export interface EmscriptenWebGeometryCookerModuleV1 {
@@ -82,24 +84,24 @@ export interface EmscriptenWebGeometryCookerModuleV1 {
     canonicalBytes: number,
     recipe: number,
     recipeBytes: number,
-    maxDecodedProductBytes: bigint,
+    maxDecodedProductBytes: bigint
   ): number;
   _eengine_web_geometry_cook_plan(
     canonical: number,
     canonicalBytes: number,
     recipe: number,
     recipeBytes: number,
-    maxDecodedProductBytes: bigint,
+    maxDecodedProductBytes: bigint
   ): number;
   _eengine_web_geometry_cook_builder_begin(
     recipe: number,
     recipeBytes: number,
-    maxDecodedProductBytes: bigint,
+    maxDecodedProductBytes: bigint
   ): number;
   _eengine_web_geometry_cook_builder_append(
     builder: number,
     canonical: number,
-    canonicalBytes: number,
+    canonicalBytes: number
   ): number;
   _eengine_web_geometry_cook_builder_finish(builder: number): number;
   _eengine_web_geometry_cook_builder_destroy(builder: number): void;
@@ -107,7 +109,7 @@ export interface EmscriptenWebGeometryCookerModuleV1 {
     handle: number,
     pageId: number,
     output: number,
-    outputBytes: number,
+    outputBytes: number
   ): number;
   _eengine_web_geometry_cook_page_status(handle: number, pageId: number): number;
   /** Optional Phase D hook. Older ABI-v2 artifacts may omit it. */
@@ -119,7 +121,7 @@ export interface EmscriptenWebGeometryCookerModuleV1 {
     section: number,
     index: number,
     output: number,
-    outputBytes: number,
+    outputBytes: number
   ): number;
   _eengine_web_geometry_cook_page_count(handle: number): number;
   _eengine_web_geometry_cook_last_error_size(): number;
@@ -141,7 +143,7 @@ export async function createDefaultWebGeometryCookerModule(): Promise<Emscripten
   const factory = loaded.default;
   if (factory === undefined) throw new Error("Web geometry cooker module has no default factory");
   return factory({
-    locateFile: (file: string) => (file.endsWith(".wasm") ? wasmUrl.href : new URL(file, moduleUrl).href),
+    locateFile: (file: string) => (file.endsWith(".wasm") ? wasmUrl.href : new URL(file, moduleUrl).href)
   });
 }
 
@@ -245,7 +247,7 @@ export function encodeWebCanonicalGeometryV1(domains: readonly WebCanonicalGeome
     const domain = domains[domainIndex]!,
       domainVertexCount = domain.vertices.length / WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS;
     const at = domainOffset + domainIndex * WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES;
-    view.setUint32(at, domain.materialId, true);
+    view.setUint32(at, domain.emissionMask ?? 63, true);
     view.setUint32(at + 4, domain.meshletFlags, true);
     view.setUint16(at + 8, domain.attributeMask, true);
     view.setUint16(at + 10, domain.generateNormals ? DOMAIN_GENERATE_NORMALS : 0, true);
@@ -259,7 +261,7 @@ export function encodeWebCanonicalGeometryV1(domains: readonly WebCanonicalGeome
     const domainVertexOffset = vertexOffset + vertexBegin * WEB_GEOMETRY_CANONICAL_VERTEX_BYTES;
     domain.vertices.forEach((value, index) => view.setFloat32(domainVertexOffset + index * 4, value, true));
     domain.indices.forEach((value, index) =>
-      view.setUint32(indexOffset + (indexBegin + index) * 4, value, true),
+      view.setUint32(indexOffset + (indexBegin + index) * 4, value, true)
     );
     vertexBegin += domainVertexCount;
     indexBegin += domain.indices.length;
@@ -327,7 +329,7 @@ export class WebGeometryCookWasmHandleV1 {
     // bootstrapPageIds keeps the per-asset ranges; the activation cut is the
     // sorted unique union, matching the OEGPACK Product adapter.
     const activationPageIds = Uint32Array.from(
-      [...new Set(bootstrapPageIds)].sort((left, right) => left - right),
+      [...new Set(bootstrapPageIds)].sort((left, right) => left - right)
     );
     return Object.freeze({
       assetRecords: this.copySection(Section.AssetRecords),
@@ -340,15 +342,21 @@ export class WebGeometryCookWasmHandleV1 {
       vertexFormats: this.copySection(Section.VertexFormats),
       recipeHash: requireHash(this.copySection(Section.RecipeHash), "recipeHash"),
       contentManifestHash: requireHash(this.copySection(Section.ContentManifestHash), "contentManifestHash"),
-      querySection: this.copySection(Section.Query),
+      queryIndex: this.copySection(Section.Query)
     });
+  }
+
+  copyQueryPage(pageId: number): ArrayBuffer {
+    this.requireOpen();
+    this.requirePageId(pageId);
+    return this.copySection(Section.QueryPage, pageId).buffer as ArrayBuffer;
   }
 
   copyPage(pageId: number): ArrayBuffer {
     this.requireOpen();
     this.requirePageId(pageId);
     const bytes = this.copySection(Section.PageBytes, pageId);
-    if (bytes.byteLength !== WEB_GEOMETRY_PAGE_BYTES)
+    if (bytes.byteLength < 1 || bytes.byteLength > WEB_GEOMETRY_PAGE_BYTES)
       throw new Error("Web geometry cooker emitted a non-256-KiB page");
     return bytes.buffer;
   }
@@ -448,19 +456,22 @@ export class WebGeometryCookWasmPlanV1 extends WebGeometryCookWasmHandleV1 {
   producePage(pageId: number): WebGeometryProducedPageV1 {
     if (!Number.isInteger(pageId) || pageId < 0)
       throw new RangeError("Web geometry pageId must be a non-negative integer");
+    if (pageId >= this.pageCount) {
+      return Object.freeze({ status: WEB_GEOMETRY_COOK_PAGE_UNDECLARED, bytes: null });
+    }
     const module = this.module;
-    const address = module._malloc(WEB_GEOMETRY_PAGE_BYTES);
+    const record = this.descriptorSections().pageRecords;
+    const pageBytes = new DataView(record.buffer, record.byteOffset, record.byteLength).getUint32(
+      pageId * 32 + 24,
+      true
+    );
+    const address = module._malloc(pageBytes);
     if (!address) throw new Error("Web geometry cooker page allocation failed");
     try {
-      const status = module._eengine_web_geometry_cook_produce_page(
-        this.handle,
-        pageId,
-        address,
-        WEB_GEOMETRY_PAGE_BYTES,
-      );
+      const status = module._eengine_web_geometry_cook_produce_page(this.handle, pageId, address, pageBytes);
       if (status === WEB_GEOMETRY_COOK_PAGE_READY) {
-        const output = new Uint8Array(WEB_GEOMETRY_PAGE_BYTES);
-        output.set(module.HEAPU8.subarray(address, address + WEB_GEOMETRY_PAGE_BYTES));
+        const output = new Uint8Array(pageBytes);
+        output.set(module.HEAPU8.subarray(address, address + pageBytes));
         return Object.freeze({ status, bytes: output.buffer });
       }
       if (status !== WEB_GEOMETRY_COOK_PAGE_PENDING && status !== WEB_GEOMETRY_COOK_PAGE_UNDECLARED) {
@@ -508,7 +519,7 @@ export function cookWebGeometryWasmV1(
   module: EmscriptenWebGeometryCookerModuleV1,
   canonicalInput: ArrayBuffer,
   recipeInput: ArrayBuffer,
-  maxDecodedProductBytes: number,
+  maxDecodedProductBytes: number
 ): WebGeometryCookWasmResultV1 {
   return withStagedInputs(
     module,
@@ -524,11 +535,11 @@ export function cookWebGeometryWasmV1(
             canonicalInput.byteLength,
             recipeAddress,
             recipeInput.byteLength,
-            BigInt(maxDecodedProductBytes),
+            BigInt(maxDecodedProductBytes)
           ),
-          module,
-        ),
-      ),
+          module
+        )
+      )
   );
 }
 
@@ -543,7 +554,7 @@ export function planWebGeometryWasmV1(
   module: EmscriptenWebGeometryCookerModuleV1,
   canonicalInput: ArrayBuffer,
   recipeInput: ArrayBuffer,
-  maxDecodedProductBytes: number,
+  maxDecodedProductBytes: number
 ): WebGeometryCookWasmPlanV1 {
   return withStagedInputs(
     module,
@@ -559,11 +570,11 @@ export function planWebGeometryWasmV1(
             canonicalInput.byteLength,
             recipeAddress,
             recipeInput.byteLength,
-            BigInt(maxDecodedProductBytes),
+            BigInt(maxDecodedProductBytes)
           ),
-          module,
-        ),
-      ),
+          module
+        )
+      )
   );
 }
 
@@ -572,7 +583,7 @@ export class WebGeometryCookWasmBuilderV1 {
   #handle: number;
   constructor(
     readonly module: EmscriptenWebGeometryCookerModuleV1,
-    handle: number,
+    handle: number
   ) {
     this.#handle = handle;
   }
@@ -588,7 +599,7 @@ export class WebGeometryCookWasmBuilderV1 {
         this.module._eengine_web_geometry_cook_builder_append(
           this.#handle,
           address,
-          canonicalInput.byteLength,
+          canonicalInput.byteLength
         ) !== 1
       )
         throw new Error(readLastError(this.module) || "Web geometry canonical window append failed");
@@ -613,7 +624,7 @@ export class WebGeometryCookWasmBuilderV1 {
 export function beginWebGeometryCookWasmBuilderV1(
   module: EmscriptenWebGeometryCookerModuleV1,
   recipeInput: ArrayBuffer,
-  maxDecodedProductBytes: number,
+  maxDecodedProductBytes: number
 ): WebGeometryCookWasmBuilderV1 {
   if (module._eengine_web_geometry_cook_abi_version() !== WEB_GEOMETRY_COOKER_ABI_VERSION)
     throw new Error("Web geometry cooker ABI version mismatch");
@@ -631,10 +642,10 @@ export function beginWebGeometryCookWasmBuilderV1(
         module._eengine_web_geometry_cook_builder_begin(
           address,
           recipeInput.byteLength,
-          BigInt(maxDecodedProductBytes),
+          BigInt(maxDecodedProductBytes)
         ),
-        module,
-      ),
+        module
+      )
     );
   } finally {
     module._free(address);
@@ -646,7 +657,7 @@ function withStagedInputs<T>(
   canonicalInput: ArrayBuffer,
   recipeInput: ArrayBuffer,
   maxDecodedProductBytes: number,
-  run: (canonicalAddress: number, recipeAddress: number) => T,
+  run: (canonicalAddress: number, recipeAddress: number) => T
 ): T {
   if (module._eengine_web_geometry_cook_abi_version() !== WEB_GEOMETRY_COOKER_ABI_VERSION)
     throw new Error("Web geometry cooker ABI version mismatch");

@@ -1,3 +1,4 @@
+import { webCookTransferFixture } from "../helpers/web-cook-transfer-fixture.mjs";
 import { attachTriangleQuerySection } from "../helpers/geometry-query-fixture.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -9,7 +10,7 @@ const { encodeGeometryProductDescriptorBinaryV1 } = await import(
   "../../.test-dist/assets/geometry-product/GeometryProductBinaryV1.js"
 );
 
-const PAGE_BYTES = 262144;
+const PAGE_BYTES = 786432;
 
 function makeGlb() {
   const document = {
@@ -49,79 +50,7 @@ function makeGlb() {
 
 /** Two-page Product: page 0 and page 1 are both activation pages. */
 function productFixture(revision = 1, productIdFill = 7) {
-  const pages = [new Uint8Array(PAGE_BYTES).fill(1), new Uint8Array(PAGE_BYTES).fill(2)];
-  const hashes = pages.map((bytes) => createHash("sha256").update(bytes).digest());
-  const productId = new Uint8Array(32).fill(productIdFill);
-  const asset = new Uint8Array(128);
-  const av = new DataView(asset.buffer);
-  asset.fill(1, 0, 32);
-  for (const [at, value] of [
-    [72, 0],
-    [76, 2],
-    [80, 0],
-    [84, 2],
-    [88, 0],
-    [92, 2],
-    [96, 0],
-    [100, 1],
-    [104, 2],
-    [108, 2],
-    [112, 2],
-    [116, 0],
-  ])
-    av.setUint32(at, value, true);
-  const hierarchy = new Uint8Array(96);
-  const hv = new DataView(hierarchy.buffer);
-  hv.setFloat32(12, 1, true);
-  hv.setUint32(44, 1, true);
-  hv.setFloat32(60, 1, true);
-  hv.setUint32(92, 3, true);
-  const groups = new Uint8Array(32);
-  const gv = new DataView(groups.buffer);
-  gv.setUint32(8, 64, true);
-  gv.setUint32(12, 1, true);
-  gv.setUint32(16, 1, true);
-  gv.setUint32(24, 64, true);
-  const records = new Uint8Array(64);
-  const pv = new DataView(records.buffer);
-  records.set(hashes[0].subarray(0, 16), 0);
-  records.set(hashes[1].subarray(0, 16), 32);
-  pv.setUint32(16, 0, true);
-  pv.setUint32(20, 1, true);
-  pv.setUint32(48, 1, true);
-  pv.setUint32(52, 1, true);
-  const formats = new Uint8Array(16);
-  const fv = new DataView(formats.buffer);
-  fv.setUint16(0, 16, true);
-  fv.setUint16(2, 3, true);
-  fv.setUint8(5, 12);
-  fv.setUint8(10, 2);
-  for (let channel = 6; channel < 10; channel++) {
-    fv.setUint8(channel, 255);
-  }
-  const descriptor = {
-    schemaVersion: 3,
-    productId,
-    revision,
-    producerKind: "web-runtime",
-    producerId: "web-test",
-    producerVersion: "1",
-    sourceIdentityKind: "session",
-    sourceIdentityHash: new Uint8Array(32).fill(3),
-    recipeHash: new Uint8Array(32).fill(4),
-    runtimeProfile: "eengine-vg-v3-soa4-query3",
-    decodedPageBytes: PAGE_BYTES,
-    assetRecords: asset,
-    rootNodeIds: new Uint32Array([0, 1]),
-    hierarchyNodes: hierarchy,
-    groupDirectory: groups,
-    pageRecords: records,
-    bootstrapPageIds: new Uint32Array([0]),
-    vertexFormats: formats,
-    activationPageIds: new Uint32Array([0, 1]),
-  };
-  attachTriangleQuerySection(descriptor);
-  return { descriptor, productId, pages, hashes, revision };
+  return webCookTransferFixture(2, revision, productIdFill);
 }
 
 function revisionHandle(product) {
@@ -135,7 +64,7 @@ function revisionHandle(product) {
         pageId,
         decodedHash128: product.hashes[pageId].subarray(0, 16),
         decodedPageHash128: product.hashes[pageId].subarray(0, 16),
-        bytes: product.pages[pageId].buffer,
+        queryBytes: product.descriptor.queryPages[pageId].slice().buffer, bytes: product.pages[pageId].buffer,
       };
     },
     release() {},
@@ -255,7 +184,7 @@ test("Web Cook coordinator re-serves an activation page re-read after the cut st
   coordinator.grantOutputCredits(2, PAGE_BYTES * 2);
   await consumeActivationCut(coordinator, product);
   // The consumer consumed the cut, so its output credit is back with the session.
-  coordinator.returnOutputCredits(2, PAGE_BYTES * 2);
+  coordinator.returnOutputCredits(2, 260 * 2);
 
   // The consumer dropped its GPU copy (device loss). The provider must be able
   // to re-serve the activation page through the same request path.
@@ -274,13 +203,13 @@ test("Web Cook coordinator conserves output credit across an activation re-read"
   await coordinator.open("https://example.test/credit.glb");
   coordinator.grantOutputCredits(3, PAGE_BYTES * 3);
   await consumeActivationCut(coordinator, product);
-  coordinator.returnOutputCredits(2, PAGE_BYTES * 2);
+  coordinator.returnOutputCredits(2, 260 * 2);
   await coordinator.requestPages(product.productId, product.revision, new Uint32Array([0, 1]), 0);
   const events = coordinator.drainEvents();
   assert.deepEqual(pageEvents(events), [0, 1]);
   // Two re-served pages stay owned by the consumer until it returns them, so
   // credit plus outstanding must equal the grant with no page leaked.
-  coordinator.returnOutputCredits(2, PAGE_BYTES * 2);
+  coordinator.returnOutputCredits(2, 260 * 2);
   const evidence = coordinator.evidence();
   assert.equal(evidence.emittedPages, 4, "the cut plus the re-read emitted four pages in total");
   coordinator.dispose();
@@ -292,7 +221,7 @@ test("Web Cook coordinator does not re-emit a page the consumer already holds", 
   await coordinator.open("https://example.test/precision.glb");
   coordinator.grantOutputCredits(2, PAGE_BYTES * 2);
   await consumeActivationCut(coordinator, product);
-  coordinator.returnOutputCredits(2, PAGE_BYTES * 2);
+  coordinator.returnOutputCredits(2, 260 * 2);
   await coordinator.requestPages(product.productId, product.revision, new Uint32Array([1]), 0);
   assert.deepEqual(pageEvents(coordinator.drainEvents()), [1], "only the requested page is emitted");
   coordinator.dispose();
@@ -302,7 +231,7 @@ test("Web Product provider serves a re-read after the first transfer was consume
   const product = productFixture();
   const credits = [],
     requests = [];
-  const stream = eventStream({ protocolVersion: 1, sessionId: "s-reserve", sessionGeneration: 5 });
+  const stream = eventStream({ protocolVersion: 2, sessionId: "s-reserve", sessionGeneration: 5 });
   const provider = new WebCookProductProvider(stream.iterable, {
     maxBufferedPages: 1,
     maxBufferedBytes: PAGE_BYTES,
@@ -316,7 +245,7 @@ test("Web Product provider serves a re-read after the first transfer was consume
         pageId,
         decodedHash128: product.hashes[pageId].subarray(0, 16),
         decodedPageHash128: product.hashes[pageId].subarray(0, 16),
-        bytes: product.pages[pageId].buffer,
+        queryBytes: product.descriptor.queryPages[pageId].slice().buffer, bytes: product.pages[pageId].buffer,
       });
     },
   });
@@ -348,7 +277,7 @@ test("Web Product provider keeps a second revision from stranding credit", async
     second = productFixture(2, 9);
   const credits = [],
     requests = [];
-  const stream = eventStream({ protocolVersion: 1, sessionId: "s-window", sessionGeneration: 6 });
+  const stream = eventStream({ protocolVersion: 2, sessionId: "s-window", sessionGeneration: 6 });
   const byRevision = new Map([
     [first.revision, first],
     [second.revision, second],
@@ -367,6 +296,7 @@ test("Web Product provider keeps a second revision from stranding credit", async
         pageId,
         decodedHash128: source.hashes[pageId].subarray(0, 16),
         decodedPageHash128: source.hashes[pageId].subarray(0, 16),
+        queryBytes: source.descriptor.queryPages[pageId].slice().buffer,
         bytes: source.pages[pageId].buffer,
       });
     },
@@ -392,6 +322,7 @@ test("Web Product provider keeps a second revision from stranding credit", async
     pageId: 0,
     decodedHash128: second.hashes[0].subarray(0, 16),
     decodedPageHash128: second.hashes[0].subarray(0, 16),
+        queryBytes: second.descriptor.queryPages[0].slice().buffer,
     bytes: second.pages[0].buffer,
   });
   await new Promise((resolve) => setImmediate(resolve));
@@ -417,7 +348,7 @@ test("Web Product provider keeps a second revision from stranding credit", async
 test("Web Product provider discards an unsolicited duplicate of a consumed page", async () => {
   const product = productFixture();
   const credits = [];
-  const stream = eventStream({ protocolVersion: 1, sessionId: "s-dup", sessionGeneration: 7 });
+  const stream = eventStream({ protocolVersion: 2, sessionId: "s-dup", sessionGeneration: 7 });
   const provider = new WebCookProductProvider(stream.iterable, {
     maxBufferedPages: 1,
     maxBufferedBytes: PAGE_BYTES,
@@ -436,6 +367,7 @@ test("Web Product provider discards an unsolicited duplicate of a consumed page"
     pageId: 0,
     decodedHash128: product.hashes[0].subarray(0, 16),
     decodedPageHash128: product.hashes[0].subarray(0, 16),
+        queryBytes: product.descriptor.queryPages[0].slice().buffer,
     bytes: product.pages[0].buffer,
   });
   stream.push(ready());

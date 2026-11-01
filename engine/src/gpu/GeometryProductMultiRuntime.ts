@@ -1,8 +1,8 @@
 import { GeometryProductBytePool } from "./GeometryProductBytePool.js";
 import {
-  validateGeometryProductQuerySection,
-  verifyGeometryProductQueryContent
-} from "../assets/geometry-product/GeometryProductQuerySection.js";
+  validateGeometryQueryIndex,
+  verifyGeometryQueryIndexContent
+} from "../assets/geometry-product/GeometryQueryProduct.js";
 import {
   GEOMETRY_METADATA_SECTIONS,
   geometryMetadataCounts,
@@ -462,7 +462,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       this.assertAlive();
       options.signal?.throwIfAborted();
       assertGeometryProductDescriptorV1(source.descriptor);
-      await verifyGeometryProductQueryContent(validateGeometryProductQuerySection(source.descriptor));
+      await verifyGeometryQueryIndexContent(validateGeometryQueryIndex(source.descriptor));
       this.assertAlive();
       const slot = options.productTableSlot ?? this.nextAvailableSlot();
       if (slot < this.#slotCapacity && this.slotOccupied(slot)) {
@@ -550,7 +550,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
         throw new Error(`Geometry Product table slot ${productTableSlot} has no replaceable active shard`);
       }
       assertGeometryProductDescriptorV1(source.descriptor);
-      await verifyGeometryProductQueryContent(validateGeometryProductQuerySection(source.descriptor));
+      await verifyGeometryQueryIndexContent(validateGeometryQueryIndex(source.descriptor));
       this.assertAlive();
       if (this.#candidates.has(productTableSlot)) {
         throw new Error("Geometry Product replacement already in progress");

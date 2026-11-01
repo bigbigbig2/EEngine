@@ -73,7 +73,7 @@ async function decoder(): Promise<Decoder> {
 
 /** Full upstream decompression with a fixed heap and independently validated frame contract. */
 export async function decodeGeometryZstd(encoded: Uint8Array, decodedBytes: number): Promise<Uint8Array> {
-  if (encoded.length < 1 || encoded.length > 262144 || decodedBytes !== 262144) {
+  if (encoded.length < 1 || encoded.length > 524288 || decodedBytes < 1 || decodedBytes > 524288) {
     throw new RangeError("Geometry Zstd extent exceeds the page contract");
   }
   const module = await decoder();

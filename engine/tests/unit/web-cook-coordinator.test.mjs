@@ -1,3 +1,4 @@
+import { webCookTransferFixture } from "../helpers/web-cook-transfer-fixture.mjs";
 import { attachTriangleQuerySection } from "../helpers/geometry-query-fixture.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -99,71 +100,7 @@ function makeLargePrimitiveGlb(vertexCount = 600) {
 }
 
 function productFixture() {
-  const page = new Uint8Array(262144);
-  const hash = createHash("sha256").update(page).digest();
-  const productId = new Uint8Array(32).fill(7);
-  const asset = new Uint8Array(128);
-  const av = new DataView(asset.buffer);
-  asset.fill(1, 0, 32);
-  for (const [at, value] of [
-    [72, 0],
-    [76, 1],
-    [80, 0],
-    [84, 1],
-    [88, 0],
-    [92, 1],
-    [96, 0],
-    [100, 1],
-    [104, 1],
-    [108, 1],
-    [112, 1],
-    [116, 0],
-  ])
-    av.setUint32(at, value, true);
-  const hierarchy = new Uint8Array(48);
-  const hv = new DataView(hierarchy.buffer);
-  hv.setFloat32(12, 1, true);
-  hv.setUint32(44, 1, true);
-  const groups = new Uint8Array(16);
-  const gv = new DataView(groups.buffer);
-  gv.setUint32(8, 64, true);
-  gv.setUint32(12, 1, true);
-  const pages = new Uint8Array(32);
-  pages.set(hash.subarray(0, 16));
-  const pv = new DataView(pages.buffer);
-  pv.setUint32(20, 1, true);
-  const formats = new Uint8Array(16);
-  const fv = new DataView(formats.buffer);
-  fv.setUint16(0, 16, true);
-  fv.setUint16(2, 3, true);
-  fv.setUint8(5, 12);
-  fv.setUint8(10, 2);
-  for (let channel = 6; channel < 10; channel++) {
-    fv.setUint8(channel, 255);
-  }
-  const descriptor = {
-    schemaVersion: 3,
-    productId,
-    revision: 1,
-    producerKind: "web-runtime",
-    producerId: "web-test",
-    producerVersion: "1",
-    sourceIdentityKind: "session",
-    sourceIdentityHash: new Uint8Array(32).fill(3),
-    recipeHash: new Uint8Array(32).fill(4),
-    runtimeProfile: "eengine-vg-v3-soa4-query3",
-    decodedPageBytes: 262144,
-    assetRecords: asset,
-    rootNodeIds: new Uint32Array([0]),
-    hierarchyNodes: hierarchy,
-    groupDirectory: groups,
-    pageRecords: pages,
-    bootstrapPageIds: new Uint32Array([0]),
-    vertexFormats: formats,
-    activationPageIds: new Uint32Array([0]),
-  };
-  attachTriangleQuerySection(descriptor);
-  return { descriptor, productId, page, hash };
+  return webCookTransferFixture();
 }
 
 for (const failure of ["activation", "remainder-spill"])
@@ -182,7 +119,7 @@ for (const failure of ["activation", "remainder-spill"])
           pageId,
           decodedHash128: product.hash.subarray(0, 16),
           decodedPageHash128: product.hash.subarray(0, 16),
-          bytes: product.page.buffer.slice(0),
+          queryBytes: product.descriptor.queryPages[0].slice().buffer, bytes: product.page.buffer.slice(0),
         };
       },
       release() {},
@@ -192,7 +129,7 @@ for (const failure of ["activation", "remainder-spill"])
         maxConcurrentWorkers: 1,
         maxSourceBytes: glb.byteLength,
         maxWasmBytes: 4096,
-        maxOutputBytes: 4 * 262144,
+        maxOutputBytes: 4 * 786432,
         maxQueuedEvents: 32,
       },
       source: {
@@ -219,7 +156,7 @@ for (const failure of ["activation", "remainder-spill"])
       },
     });
     await coordinator.open("https://example.test/required.glb");
-    coordinator.grantOutputCredits(4, 4 * 262144);
+    coordinator.grantOutputCredits(4, 4 * 786432);
     await coordinator.cookBootstrap();
     await assert.rejects(coordinator.waitForCookCompletion(), /required/);
     assert.equal(coordinator.evidence().state, "failed");
@@ -241,7 +178,7 @@ test("activation page already delivered can be reread before the cut completion 
       maxConcurrentWorkers: 1,
       maxSourceBytes: glb.byteLength,
       maxWasmBytes: 4096,
-      maxOutputBytes: 2 * 262144,
+      maxOutputBytes: 2 * 786432,
       maxQueuedEvents: 32,
     },
     source: {
@@ -279,7 +216,7 @@ test("activation page already delivered can be reread before the cut completion 
               pageId,
               decodedHash128: product.hash.subarray(0, 16),
               decodedPageHash128: product.hash.subarray(0, 16),
-              bytes: product.page.buffer.slice(0),
+              queryBytes: product.descriptor.queryPages[0].slice().buffer, bytes: product.page.buffer.slice(0),
             };
           },
           release() {},
@@ -288,7 +225,7 @@ test("activation page already delivered can be reread before the cut completion 
     },
   });
   await coordinator.open("https://example.test/reread.glb");
-  coordinator.grantOutputCredits(2, 2 * 262144);
+  coordinator.grantOutputCredits(2, 2 * 786432);
   await coordinator.cookBootstrap();
   await coordinator.waitForCookCompletion();
   await reread;
@@ -307,7 +244,7 @@ test("a current Product reread bypasses blocked future activation within two cre
   let secondBuffered = false;
   const coordinator = new WebCookCoordinator("bounded-reread-progress", 1, {
     budgets: { maxConcurrentWorkers: 1, maxSourceBytes: glb.byteLength,
-      maxWasmBytes: 4096, maxOutputBytes: 2 * 262144, maxQueuedEvents: 32 },
+      maxWasmBytes: 4096, maxOutputBytes: 2 * 786432, maxQueuedEvents: 32 },
     source: {
       fetch: async (_url, init) => {
         const range = String(init.headers.Range).match(/bytes=(\d+)-(\d+)/);
@@ -322,7 +259,7 @@ test("a current Product reread bypasses blocked future activation within two cre
       for (const event of pending.filter(event => event.type === "PageReady")) {
         if (event.productId[0] === products[0].productId[0]) {
           // The current reader consumes both its first transfer and reread.
-          coordinator.returnOutputCredits(1, 262144);
+          coordinator.returnOutputCredits(1, 260);
         } else if (event.productId[0] === products[1].productId[0]) {
           secondBuffered = true;
         }
@@ -334,7 +271,7 @@ test("a current Product reread bypasses blocked future activation within two cre
           descriptor: encodeGeometryProductDescriptorBinaryV1(product.descriptor),
           productId: product.productId, revision: 1, pageCount: 1, sceneAssetIndices: [0],
           async readPage(pageId) { return { pageId, decodedHash128: product.hash.subarray(0, 16),
-            decodedPageHash128: product.hash.subarray(0, 16), bytes: product.page.buffer.slice(0) }; },
+            decodedPageHash128: product.hash.subarray(0, 16), queryBytes: product.descriptor.queryPages[0].slice().buffer, bytes: product.page.buffer.slice(0) }; },
           release() {}
         });
       }
@@ -346,7 +283,7 @@ test("a current Product reread bypasses blocked future activation within two cre
   });
   try {
     await coordinator.open("https://example.test/bounded.glb");
-    coordinator.grantOutputCredits(2, 2 * 262144);
+    coordinator.grantOutputCredits(2, 2 * 786432);
     await coordinator.cookBootstrap();
     while (events.filter(event => event.type === "RevisionOffered").length !== 3) {
       await Promise.race([new Promise(resolve => setImmediate(resolve)), deadline]);
@@ -358,7 +295,7 @@ test("a current Product reread bypasses blocked future activation within two cre
     assert.equal(events.filter(event => event.type === "PageReady" &&
       event.productId[0] === products[0].productId[0]).length, 2, "current page really retransferred");
     // Only now advance the buffered second Product; the third cut may prefetch.
-    coordinator.returnOutputCredits(1, 262144);
+    coordinator.returnOutputCredits(1, 260);
     await Promise.race([coordinator.waitForCookCompletion(), deadline]);
     assert.equal(events.filter(event => event.type === "PageReady").length, 4);
     assert.equal(coordinator.evidence().state, "complete");
@@ -377,7 +314,7 @@ test("Web Cook coordinator bounds source work and emits credited Product events"
       maxConcurrentWorkers: 1,
       maxSourceBytes: glb.byteLength,
       maxWasmBytes: 1024,
-      maxOutputBytes: 262144,
+      maxOutputBytes: 786432,
       maxQueuedEvents: 8,
     },
     source: {
@@ -409,7 +346,7 @@ test("Web Cook coordinator bounds source work and emits credited Product events"
               pageId,
               decodedHash128: product.hash.subarray(0, 16),
               decodedPageHash128: product.hash.subarray(0, 16),
-              bytes: product.page.buffer,
+              queryBytes: product.descriptor.queryPages[0].slice().buffer, bytes: product.page.buffer,
             };
           },
           release() {},
@@ -418,7 +355,7 @@ test("Web Cook coordinator bounds source work and emits credited Product events"
     },
   });
   await coordinator.open("https://example.test/scene.glb");
-  coordinator.grantOutputCredits(1, 262144);
+  coordinator.grantOutputCredits(1, 786432);
   await coordinator.cookBootstrap();
   assert.equal(coordinator.evidence().state, "complete");
   assert.equal(coordinator.evidence().completedUnits, 1);
@@ -440,7 +377,7 @@ test("Web Cook coordinator admits a giant range only with a bounded live-source 
       maxConcurrentWorkers: 1,
       maxSourceBytes: glb.byteLength,
       maxWasmBytes: 1024,
-      maxOutputBytes: 262144,
+      maxOutputBytes: 786432,
       maxQueuedEvents: 8,
     },
     source: {
@@ -484,7 +421,7 @@ test("Web Cook coordinator admits a giant range only with a bounded live-source 
       maxConcurrentWorkers: 1,
       maxSourceBytes: glb.byteLength,
       maxWasmBytes: 1024,
-      maxOutputBytes: 262144,
+      maxOutputBytes: 786432,
       maxQueuedEvents: 8,
     },
     source: {
@@ -518,7 +455,7 @@ test("Web Cook coordinator admits a giant range only with a bounded live-source 
               pageId,
               decodedHash128: product.hash.subarray(0, 16),
               decodedPageHash128: product.hash.subarray(0, 16),
-              bytes: product.page.buffer,
+              queryBytes: product.descriptor.queryPages[0].slice().buffer, bytes: product.page.buffer,
             };
           },
           release() {},
@@ -527,7 +464,7 @@ test("Web Cook coordinator admits a giant range only with a bounded live-source 
     },
   });
   await bounded.open("https://example.test/giant-bounded.glb");
-  bounded.grantOutputCredits(1, 262144);
+  bounded.grantOutputCredits(1, 786432);
   await bounded.cookBootstrap();
   assert.equal(boundedCalls, 1, "a bounded producer must receive the giant unit");
   assert.equal(bounded.evidence().bootstrapSourceBytes, 64);
@@ -545,7 +482,7 @@ test("Web Cook coordinator waits for a whole page lease before copying output", 
       maxConcurrentWorkers: 1,
       maxSourceBytes: glb.byteLength,
       maxWasmBytes: 1024,
-      maxOutputBytes: 262144,
+      maxOutputBytes: 786432,
       maxQueuedEvents: 8,
     },
     source: {
@@ -575,7 +512,7 @@ test("Web Cook coordinator waits for a whole page lease before copying output", 
               pageId,
               decodedHash128: product.hash.subarray(0, 16),
               decodedPageHash128: product.hash.subarray(0, 16),
-              bytes: product.page.buffer,
+              queryBytes: product.descriptor.queryPages[0].slice().buffer, bytes: product.page.buffer,
             };
           },
           release() {
@@ -593,10 +530,10 @@ test("Web Cook coordinator waits for a whole page lease before copying output", 
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(reads, 0);
   assert.equal(settled, false);
-  coordinator.grantOutputCredits(1, 262144);
+  coordinator.grantOutputCredits(1, 786432);
   await cooking;
   assert.equal(reads, 1);
-  coordinator.returnOutputCredits(1, 262144);
+  coordinator.returnOutputCredits(1, 260);
   coordinator.dispose();
   assert.equal(released, 1);
 });
@@ -611,7 +548,7 @@ test("Web Cook coordinator prefers the whole-source immutable batch entry", asyn
       maxConcurrentWorkers: 1,
       maxSourceBytes: glb.byteLength,
       maxWasmBytes: 1024,
-      maxOutputBytes: 262144,
+      maxOutputBytes: 786432,
       maxQueuedEvents: 8,
     },
     source: {
@@ -646,7 +583,7 @@ test("Web Cook coordinator prefers the whole-source immutable batch entry", asyn
               pageId,
               decodedHash128: product.hash.subarray(0, 16),
               decodedPageHash128: product.hash.subarray(0, 16),
-              bytes: product.page.buffer,
+              queryBytes: product.descriptor.queryPages[0].slice().buffer, bytes: product.page.buffer,
             };
           },
           release() {},
@@ -655,7 +592,7 @@ test("Web Cook coordinator prefers the whole-source immutable batch entry", asyn
     },
   });
   await coordinator.open("https://example.test/batch.glb");
-  coordinator.grantOutputCredits(1, 262144);
+  coordinator.grantOutputCredits(1, 786432);
   await coordinator.cookBootstrap();
   assert.equal(batchCalls, 1);
   assert.equal(unitCalls, 0);
@@ -687,7 +624,7 @@ test("Web Cook coordinator streams a plan-backed revision without materialising 
         pageId,
         decodedHash128: product.hash.subarray(0, 16),
         decodedPageHash128: product.hash.subarray(0, 16),
-        bytes: product.page.buffer,
+        queryBytes: product.descriptor.queryPages[0].slice().buffer, bytes: product.page.buffer,
       };
     },
     release() {},
@@ -697,7 +634,7 @@ test("Web Cook coordinator streams a plan-backed revision without materialising 
       maxConcurrentWorkers: 1,
       maxSourceBytes: glb.byteLength,
       maxWasmBytes: 4096,
-      maxOutputBytes: 4 * 262144,
+      maxOutputBytes: 4 * 786432,
       maxQueuedEvents: 32,
     },
     source: {
@@ -725,12 +662,12 @@ test("Web Cook coordinator streams a plan-backed revision without materialising 
   await coordinator.open("https://example.test/plan.glb");
   // Drain the first cut as a real provider does. Later prefetch leaves one
   // transfer credit available to explicit readers, not another allocation.
-  coordinator.grantOutputCredits(2, 2 * 262144);
+  coordinator.grantOutputCredits(2, 2 * 786432);
   await coordinator.cookBootstrap();
   const firstEvents = coordinator.drainEvents();
   const consumed = firstEvents.filter(event => event.type === "PageReady").length;
   assert.equal(consumed, 1);
-  coordinator.returnOutputCredits(consumed, consumed * 262144);
+  coordinator.returnOutputCredits(consumed, consumed * 260);
   await coordinator.waitForCookCompletion();
   const events = [...firstEvents, ...coordinator.drainEvents()];
   const offered = events.filter((event) => event.type === "RevisionOffered");
@@ -771,7 +708,7 @@ test("Web Cook coordinator produces a pending page when GPU demand asks for it",
         pageId,
         decodedHash128: product.hash.subarray(0, 16),
         decodedPageHash128: product.hash.subarray(0, 16),
-        bytes: product.page.buffer,
+        queryBytes: product.descriptor.queryPages[0].slice().buffer, bytes: product.page.buffer,
       };
     },
     release() {},
@@ -781,7 +718,7 @@ test("Web Cook coordinator produces a pending page when GPU demand asks for it",
       maxConcurrentWorkers: 1,
       maxSourceBytes: glb.byteLength,
       maxWasmBytes: 4096,
-      maxOutputBytes: 4 * 262144,
+      maxOutputBytes: 4 * 786432,
       maxQueuedEvents: 32,
     },
     source: {
@@ -808,7 +745,7 @@ test("Web Cook coordinator produces a pending page when GPU demand asks for it",
     },
   });
   await coordinator.open("https://example.test/demand.glb");
-  coordinator.grantOutputCredits(2, 2 * 262144);
+  coordinator.grantOutputCredits(2, 2 * 786432);
   await coordinator.cookBootstrap();
   coordinator.drainEvents();
   produced.length = 0;
@@ -852,7 +789,7 @@ test("Web Cook coordinator re-serves a streamed activation page and survives a c
         pageId,
         decodedHash128: product.hash.subarray(0, 16),
         decodedPageHash128: product.hash.subarray(0, 16),
-        bytes: product.page.buffer,
+        queryBytes: product.descriptor.queryPages[0].slice().buffer, bytes: product.page.buffer,
       };
     },
     release() {
@@ -864,7 +801,7 @@ test("Web Cook coordinator re-serves a streamed activation page and survives a c
       maxConcurrentWorkers: 1,
       maxSourceBytes: glb.byteLength,
       maxWasmBytes: 4096,
-      maxOutputBytes: 8 * 262144,
+      maxOutputBytes: 8 * 786432,
       maxQueuedEvents: 32,
     },
     source: {
@@ -895,7 +832,7 @@ test("Web Cook coordinator re-serves a streamed activation page and survives a c
       .filter((event) => event.type === "PageReady")
       .map((event) => ({ revision: event.revision, pageId: event.pageId }));
   await coordinator.open("https://example.test/cache.glb");
-  coordinator.grantOutputCredits(4, 4 * 262144);
+  coordinator.grantOutputCredits(4, 4 * 786432);
   await coordinator.cookBootstrap();
   await coordinator.waitForCookCompletion();
   assert.deepEqual(

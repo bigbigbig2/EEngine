@@ -52,8 +52,8 @@ function key(generation = 4) {
 }
 
 test("memory page spill is checksum-verified, bounded, and generation-scoped", async () => {
-  const store = new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 2 * (262144 + 144) });
-  const first = await store.put({ ...key(), decodedHash128: new Uint8Array(16).fill(3), bytes: page(0x2a) });
+  const store = new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 2 * (262144 + 240) });
+  const first = await store.put({ ...key(), decodedHash128: new Uint8Array(16).fill(3), queryBytes: new ArrayBuffer(64), bytes: page(0x2a) });
   assert.equal(first.payloadChecksum.byteLength, 32);
   assert.equal(first.decodedPageHash128.length, 16);
   const reread = await store.read(key());
@@ -73,7 +73,7 @@ test("memory page spill is checksum-verified, bounded, and generation-scoped", a
     ]
   );
   await assert.rejects(
-    () => store.put({ ...key(), decodedHash128: new Uint8Array(16).fill(3), bytes: page(0x2b) }),
+    () => store.put({ ...key(), decodedHash128: new Uint8Array(16).fill(3), queryBytes: new ArrayBuffer(64), bytes: page(0x2b) }),
     /collides|different payload/i
   );
   assert.equal(
@@ -83,7 +83,7 @@ test("memory page spill is checksum-verified, bounded, and generation-scoped", a
   );
   const evidence = store.evidence();
   assert.equal(evidence.ownerCount, 1);
-  assert.equal(evidence.currentBytes, 262144 + 144);
+  assert.equal(evidence.currentBytes, 262144 + 240);
   assert.equal(evidence.peakBytes, evidence.currentBytes);
   await store.release(key());
   assert.equal(store.evidence().currentBytes, 0);
@@ -91,9 +91,9 @@ test("memory page spill is checksum-verified, bounded, and generation-scoped", a
 });
 
 test("memory page spill rejects a partial budget before publication", async () => {
-  const store = new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 262144 + 143 });
+  const store = new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 262144 + 239 });
   await assert.rejects(
-    () => store.put({ ...key(), decodedHash128: new Uint8Array(16), bytes: page(1) }),
+    () => store.put({ ...key(), decodedHash128: new Uint8Array(16), queryBytes: new ArrayBuffer(64), bytes: page(1) }),
     /maxBytes/i
   );
   assert.equal(store.evidence().ownerCount, 0);
@@ -180,9 +180,9 @@ test("OPFS concurrent release and disposal debit ownership exactly once", async 
   };
   const store = new OpfsWebGeometryPageSpillStoreV1({
     directory,
-    maxBytes: 262144 + 144
+    maxBytes: 262144 + 240
   });
-  await store.put({ ...key(), decodedHash128: new Uint8Array(16), bytes: page(3) });
+  await store.put({ ...key(), decodedHash128: new Uint8Array(16), queryBytes: new ArrayBuffer(64), bytes: page(3) });
   const retirement = Promise.all([store.release(key()), store.release(key()), store.dispose()]);
   await Promise.resolve();
   complete();
@@ -227,10 +227,10 @@ test("OPFS envelope re-reads exact bytes and rejects corruption", async () => {
   const directory = new FakeDirectory();
   const store = new OpfsWebGeometryPageSpillStoreV1({
     directory,
-    maxBytes: 2 * (262144 + 144),
+    maxBytes: 2 * (262144 + 240),
     namespace: "test-pages"
   });
-  const artifact = await store.put({ ...key(), decodedHash128: new Uint8Array(16).fill(8), bytes: page(5) });
+  const artifact = await store.put({ ...key(), decodedHash128: new Uint8Array(16).fill(8), queryBytes: new ArrayBuffer(64), bytes: page(5) });
   const filename = [...directory.files.keys()][0];
   assert.match(filename, /^test-pages-/u);
   const reread = await store.read(key());
@@ -255,7 +255,7 @@ test("plan-backed Product reads through spill and returns a stable copy after tr
     "function",
     "checked-in WASM artifact must carry the Phase D release hook"
   );
-  const store = new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 2 * (262144 + 144) });
+  const store = new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 2 * (262144 + 240) });
   const revision = await planWasmGeometryProductRevisionV1(
     module,
     triangleCanonical(),

@@ -14,11 +14,11 @@ Owners: `eengine-web-geometry-cooker`、Dedicated Worker glue、Web CookSession
 
 ## Version/Compatibility
 
-ABI major 7，仅接受7；SoA4输出改变recipe及Product身份，旧模块/bytes必须重建，无兼容decoder。公共V1 API名不代表binary version。
+ABI major 8，仅接受8；SoA4输出改变recipe及Product身份，旧模块/bytes必须重建，无兼容decoder。公共V1 API名不代表binary version。
 
 ## Contract
 
-本 ABI 只跨 `Dedicated Worker TypeScript <-> browser-first WASM` 边界。它把一个或多个已经按 glTF 语义 canonicalize 的 material domain 交给 Web geometry builder，并返回 `Geometry Product V1` 的 `eengine-vg-v3-soa4-query3` tables/pages。它不接受路径或 URL，不读取虚拟文件系统，不生成 OEGPACK，不创建 GPU object，也不拥有 Runtime publication。
+本 ABI 只跨 `Dedicated Worker TypeScript <-> browser-first WASM` 边界。它把一个或多个已经按 glTF 语义 canonicalize 的 material domain 交给 Web geometry builder，并返回 `Geometry Product V1` 的 `eengine-vg-v4-soa4-query4` tables/pages。它不接受路径或 URL，不读取虚拟文件系统，不生成 OEGPACK，不创建 GPU object，也不拥有 Runtime publication。
 
 cook 分两个可分离阶段。descriptor 阶段只冻结完整 ID graph（page count、每 PageID identity、page-to-Group 映射、activation cut），不产生任何 page payload；payload 阶段按 PageID 推进并把已就绪的页拷出。两阶段必须共用同一份装箱与 identity 推导实现，因此对同一输入，单体式入口与两阶段入口必须在 descriptor section 和逐页 payload 上 byte-identical。所有整数和 f32 都是 little-endian。所有 offset 从输入 buffer 起点计算；section 按下述顺序紧密排列并 16-byte 对齐；padding 必须为零。计数、offset 和总长度是 u32，任何乘加溢出均拒绝。
 
@@ -29,7 +29,7 @@ Header 固定 128 bytes：
 | Byte | Type | Field |
 | ---: | --- | --- |
 | 0..7 | `u8[8]` | `OEWGCAN\0` |
-| 8 | `u32` | ABI version = 7 |
+| 8 | `u32` | ABI version = 8 |
 | 12 | `u32` | header bytes = 128 |
 | 16 | `u32` | total bytes，含末尾 16-byte padding |
 | 20 | `u32` | domain count，必须非零 |
@@ -41,14 +41,13 @@ Header 固定 128 bytes：
 | 44 | `u32` | vertex stride = 72 |
 | 48 | `u32` | domain stride = 48 |
 | 52 | `u32` | flags = 0 |
-| 56..127 | `u8[72]` | normalUvSet u32，0/1或0xffffffff |
-| 32 | `f32[4]` | UV attribute weights |
+| 56..127 | `u8[72]` | reserved = 0 |
 
-每个 32-byte domain record：
+每个 48-byte domain record：
 
 | Byte | Type | Field |
 | ---: | --- | --- |
-| 0 | `u32` | material ID；`0xffffffff` 表示无 source material |
+| 0 | `u32` | Material Usage emission mask；POSITION/NORMAL bits必须保留，不再携带concrete material ID |
 | 4 | `u32` | V4 meshlet material flags；OPAQUE/MASK/BLEND 必须且只能选一项 |
 | 8 | `u16` | V4 attribute mask；POSITION 必需 |
 | 10 | `u16` | flags；bit 0 = generate normals，bits 1..15 = 0 |
@@ -65,7 +64,7 @@ Domain 必须按表顺序完整 partition vertex/index tables，不允许 alias�
 
 ### Recipe input
 
-Recipe 固定 96 bytes，magic 为 `OEWGRCP\0`，version = 7，bytes = 96。其余字段按顺序为：
+Recipe 固定 96 bytes，magic 为 `OEWGRCP\0`，version = 8，bytes = 96。其余字段按顺序为：
 
 ```text
 16 meshletMaxVertices u32
@@ -207,3 +206,10 @@ Catalog 只传递 source identity、buffer/image range、URI、mimeType、textur
 Accessor canonicalizer 保留 interleaved、normalized、non-indexed 与 sparse base-less/patch 语义；sparse index 越界、重复、range 越界和非有限结果必须失败。作者材质的 base-color、metallic-roughness、normal、occlusion、emissive 槽位保留 UV set/offset/scale/rotation、sampler 与 MASK cutoff。纹理解码在 Product Scene mapper 阶段完成，随后只通过既有 `TextureResidency.stage()`、`TextureBindingSet` 和 `StandardMaterial` 提交；任何 image/decode/sampler 失败都不得发布半纹理 Product。
 
 对于 `MASK`，只要材质声明 base-color texture，最低可采样 mip 必须和 geometry activation 一起进入同一 GPU command transaction；不可用时保留旧 active revision。Texture Mode A 仅表示网络读取、解码和上传的渐进顺序，不表示物理显存已经释放或节省。
+
+
+## ABI8 / Query4 当前补充
+
+`queryIndex`是section11；section12按PageID返回独立Query payload。page section9/producePage返回真实有效prefix，section-size不得继续报逻辑256KiB。32B page record bytes24/28为effective length/bootstrap flags。Query页、graph和Product身份按[OEGPACK5](oegpack-v5.md)；Web不写该容器，但返回相同语义表和Query4数据。
+
+WASM正常/plan/window producer均输出新合同；event protocol2传输G/Q两个ArrayBuffer并计实际bytes，spill artifact2对两者独立checksum。P1-3保留原完整meshoptimizer/Nyx LOD、seam/remap/attribute weights，Usage只作用于最终发射；输入domain ordinal为material slot，concrete binding留实例。旧ABI7和OGQ2产品必须重建。

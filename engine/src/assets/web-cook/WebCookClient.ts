@@ -4,7 +4,7 @@ import type {
 } from "../geometry-product/GeometryProductV1.js";
 import type { WebCookBudgetEvidence, WebCookBudgetLease, WebCookBudgetLedger } from "./WebCookBudget.js";
 import {
-  WEB_COOK_PAGE_BYTES,
+  WEB_COOK_TRANSFER_BYTES,
   WEB_COOK_PROTOCOL_VERSION,
   type WebCookBootstrapOptions,
   type WebCookBudgets,
@@ -190,11 +190,11 @@ export class WebCookClient implements GeometryProductProviderV1 {
       options.budgets.maxQueuedEvents
     );
     const maxBufferedPages = options.maxBufferedPages ?? options.initialOutputPageCredits;
-    const maxBufferedBytes = options.maxBufferedBytes ?? maxBufferedPages * WEB_COOK_PAGE_BYTES;
+    const maxBufferedBytes = options.maxBufferedBytes ?? maxBufferedPages * WEB_COOK_TRANSFER_BYTES;
     if (
       maxBufferedPages <= 0 ||
       maxBufferedPages > options.budgets.maxQueuedEvents ||
-      maxBufferedBytes < maxBufferedPages * WEB_COOK_PAGE_BYTES ||
+      maxBufferedBytes < maxBufferedPages * WEB_COOK_TRANSFER_BYTES ||
       maxBufferedBytes > options.budgets.maxOutputBytes
     ) {
       throw new RangeError("Web Cook client output buffer exceeds the session budget");
@@ -302,7 +302,7 @@ export class WebCookClient implements GeometryProductProviderV1 {
         // work starts so concurrent sessions cannot overcommit the page cap.
         this.#reserveWasm(this.#options.budgets.maxWasmBytes);
       }
-      this.#reserveOutput(this.#options.initialOutputPageCredits * WEB_COOK_PAGE_BYTES);
+      this.#reserveOutput(this.#options.initialOutputPageCredits * WEB_COOK_TRANSFER_BYTES);
       this.#send({
         type: "CreateSession",
         runtimeProfile: this.#options.runtimeProfile ?? "portable-single",
@@ -313,7 +313,7 @@ export class WebCookClient implements GeometryProductProviderV1 {
       this.#send({
         type: "GrantOutputCredits",
         blockCount: this.#options.initialOutputPageCredits,
-        bytes: this.#options.initialOutputPageCredits * WEB_COOK_PAGE_BYTES
+        bytes: this.#options.initialOutputPageCredits * WEB_COOK_TRANSFER_BYTES
       });
       const { signal: _sourceSignal, ...sourceInit } = this.#options.source?.init ?? {};
       void _sourceSignal;
@@ -594,7 +594,7 @@ function validateOptions(options: WebCookClientOptions): void {
     throw new RangeError("initialOutputPageCredits must be positive");
   if (
     options.initialOutputPageCredits > options.budgets.maxQueuedEvents ||
-    options.initialOutputPageCredits * WEB_COOK_PAGE_BYTES > options.budgets.maxOutputBytes
+    options.initialOutputPageCredits * WEB_COOK_TRANSFER_BYTES > options.budgets.maxOutputBytes
   )
     throw new RangeError("initial output credits exceed the session budget");
   for (const priority of options.initialSourcePriorities ?? []) {

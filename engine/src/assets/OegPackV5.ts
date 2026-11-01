@@ -1,5 +1,5 @@
 import { decodeVertexFormatV4, geometryVertexPayloadBytes } from "./GeometryAbiV4.js";
-import { decodeGeometryZstd } from "./codec/GeometryZstd.js";
+import { readAssetBlock, decodeAssetBlock, type AssetBlock } from "./AssetBlocks.js";
 import {
   OEGPACK_V4_ASSET_STRIDE,
   OEGPACK_V4_GROUP_DIRECTORY_STRIDE,
@@ -9,7 +9,6 @@ import {
   OEGPACK_V4_INVALID_ID,
   OEGPACK_V4_MESHLET_HEADER_BYTES,
   OEGPACK_V4_PAGE_BYTES,
-  OEGPACK_V4_PAGE_DIRECTORY_STRIDE,
   OEGPACK_V4_PAGE_SHIFT,
   OEGPACK_V4_VERTEX_FORMAT_STRIDE,
   decodeHierarchyNodeV4,
@@ -23,7 +22,7 @@ import {
   type GeometryGroupDirectoryV4,
   type GeometryHierarchyNodeV4,
   type GeometryPageDirectoryV4,
-  type VertexFormatRecordV4,
+  type VertexFormatRecordV4
 } from "./GeometryAbiV4.js";
 import { loadAssetBatch } from "./AssetLoadBatch.js";
 
@@ -32,81 +31,72 @@ const DEFAULT_COALESCED_MAX_BLOCK_BYTES = 16 * 1024 * 1024;
 const DEFAULT_COALESCED_MAX_GAP_BYTES = 64n * 1024n;
 const DEFAULT_COALESCED_CONCURRENCY = 4;
 
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let index = 0; index < 256; index++) {
-    let crc = index;
-    for (let bit = 0; bit < 8; bit++) {
-      crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
-    }
-    table[index] = crc >>> 0;
-  }
-  return table;
-})();
-
-export class OegPackV4Error extends Error {
+export class OegPackV5Error extends Error {
   constructor(message: string) {
     super(message);
-    this.name = "OegPackV4Error";
+    this.name = "OegPackV5Error";
   }
 }
 
-export interface RangeReadablePackV4 {
+export interface RangeReadablePackV5 {
   read(byteOffset: bigint, byteLength: number, signal?: AbortSignal): Promise<ArrayBuffer>;
 }
 
-export class MemoryRangeReadablePackV4 implements RangeReadablePackV4 {
+export class MemoryRangeReadablePackV5 implements RangeReadablePackV5 {
   readonly #bytes: Uint8Array;
   constructor(bytes: ArrayBuffer | Uint8Array) {
-    this.#bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    this.#bytes =
+      bytes instanceof Uint8Array
+        ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        : new Uint8Array(bytes);
   }
   async read(byteOffset: bigint, byteLength: number, signal?: AbortSignal): Promise<ArrayBuffer> {
     signal?.throwIfAborted();
     const offset = safeNumber(byteOffset, "memory range offset");
     if (!Number.isInteger(byteLength) || byteLength < 0 || offset + byteLength > this.#bytes.byteLength) {
-      throw new OegPackV4Error("memory range is outside pack bounds");
+      throw new OegPackV5Error("memory range is outside pack bounds");
     }
     return this.#bytes.slice(offset, offset + byteLength).buffer;
   }
 }
 
-export class HttpRangeReadablePackV4 implements RangeReadablePackV4 {
+export class HttpRangeReadablePackV5 implements RangeReadablePackV5 {
   constructor(
     readonly url: string,
-    readonly init: Omit<RequestInit, "headers"> = {},
+    readonly init: Omit<RequestInit, "headers"> = {}
   ) {}
   async read(byteOffset: bigint, byteLength: number, signal?: AbortSignal): Promise<ArrayBuffer> {
     if (!Number.isInteger(byteLength) || byteLength <= 0)
-      throw new OegPackV4Error("HTTP range length must be positive");
+      throw new OegPackV5Error("HTTP range length must be positive");
     const end = byteOffset + BigInt(byteLength) - 1n;
     const response = await fetch(this.url, {
       ...this.init,
       signal: signal ?? this.init.signal,
-      headers: { Range: `bytes=${byteOffset}-${end}`, "Accept-Encoding": "identity" },
+      headers: { Range: `bytes=${byteOffset}-${end}`, "Accept-Encoding": "identity" }
     });
     if (response.status !== 206) {
       await response.body?.cancel();
-      throw new OegPackV4Error(`server did not honor byte range (${response.status})`);
+      throw new OegPackV5Error(`server did not honor byte range (${response.status})`);
     }
     const contentRange = response.headers.get("content-range");
     const expectedRange = `bytes ${byteOffset}-${end}/`;
     if (!contentRange?.startsWith(expectedRange) || !/^bytes \d+-\d+\/(?:\d+|\*)$/u.test(contentRange)) {
       await response.body?.cancel();
-      throw new OegPackV4Error("HTTP Content-Range does not match the requested byte interval");
+      throw new OegPackV5Error("HTTP Content-Range does not match the requested byte interval");
     }
     const encoding = response.headers.get("content-encoding");
     if (encoding && encoding !== "identity") {
       await response.body?.cancel();
-      throw new OegPackV4Error(`oegpack range used forbidden Content-Encoding '${encoding}'`);
+      throw new OegPackV5Error(`oegpack range used forbidden Content-Encoding '${encoding}'`);
     }
     const declared = response.headers.get("content-length");
     if (declared !== null && Number(declared) !== byteLength) {
       await response.body?.cancel();
-      throw new OegPackV4Error("HTTP range response length mismatch");
+      throw new OegPackV5Error("HTTP range response length mismatch");
     }
     const reader = response.body?.getReader();
     if (!reader) {
-      throw new OegPackV4Error("HTTP range response has no body");
+      throw new OegPackV5Error("HTTP range response has no body");
     }
     const bytes = new Uint8Array(byteLength);
     let size = 0;
@@ -117,13 +107,13 @@ export class HttpRangeReadablePackV4 implements RangeReadablePackV4 {
           break;
         }
         if (size + chunk.value.byteLength > byteLength) {
-          throw new OegPackV4Error("HTTP range response exceeded its reserved byte domain");
+          throw new OegPackV5Error("HTTP range response exceeded its reserved byte domain");
         }
         bytes.set(chunk.value, size);
         size += chunk.value.byteLength;
       }
       if (size !== byteLength) {
-        throw new OegPackV4Error("HTTP range response length mismatch");
+        throw new OegPackV5Error("HTTP range response length mismatch");
       }
       return bytes.buffer;
     } finally {
@@ -136,8 +126,9 @@ export class HttpRangeReadablePackV4 implements RangeReadablePackV4 {
   }
 }
 
-export interface OegPackHeaderV4 {
-  readonly formatMajor: 4;
+export interface OegPackHeaderV5 {
+  readonly formatMajor: 5;
+  readonly productId: string;
   readonly formatMinor: 0;
   readonly pageShift: 18;
   readonly pageBytes: 262144;
@@ -161,11 +152,11 @@ export interface OegPackHeaderV4 {
   readonly fileBytes: bigint;
   readonly recipeHash: string;
   readonly packContentHash: string;
-  readonly querySectionOffset: bigint;
-  readonly querySectionBytes: bigint;
+  readonly queryIndexOffset: bigint;
+  readonly queryIndexBytes: bigint;
 }
 
-export interface OegPackOpenOptionsV4 {
+export interface OegPackOpenOptionsV5 {
   readonly signal?: AbortSignal;
   /**
    * When false, skips redundant whole-page SHA-256 digest computation after
@@ -174,41 +165,47 @@ export interface OegPackOpenOptionsV4 {
   readonly verifyPageSha256?: boolean;
 }
 
-export interface OegPackV4 {
-  readonly source: RangeReadablePackV4;
-  readonly header: OegPackHeaderV4;
+export interface OegPackV5 {
+  readonly source: RangeReadablePackV5;
+  readonly header: OegPackHeaderV5;
   readonly assets: readonly GeometryAssetRecordV4[];
   readonly rootNodeIndices: Uint32Array;
   readonly hierarchy: readonly GeometryHierarchyNodeV4[];
   readonly hierarchyBytes: Uint8Array;
   readonly groups: readonly GeometryGroupDirectoryV4[];
-  readonly pages: readonly GeometryPageDirectoryV4[];
+  readonly pages: readonly OegPackPageV5[];
   readonly vertexFormats: readonly VertexFormatRecordV4[];
   readonly bootstrapPageIds: Uint32Array;
-  readonly querySection: Uint8Array;
-  readPage(pageId: number, signal?: AbortSignal): Promise<OegPackDecodedPageV4>;
-  readPages?(pageIds: ArrayLike<number>, signal?: AbortSignal): Promise<readonly OegPackDecodedPageV4[]>;
+  readonly queryIndex: Uint8Array;
+  readPage(pageId: number, signal?: AbortSignal): Promise<OegPackDecodedPageV5>;
+  readPages?(pageIds: ArrayLike<number>, signal?: AbortSignal): Promise<readonly OegPackDecodedPageV5[]>;
 }
 
 /** Decoded page plus the whole-page digest. The digest is an integrity probe for this transport,
  *  not the page identity carried by the page directory (which rolls up Group payloads). */
-export interface OegPackDecodedPageV4 {
+export interface OegPackPageV5 extends GeometryPageDirectoryV4 {
+  readonly geometry: AssetBlock;
+  readonly query: AssetBlock;
+}
+
+export interface OegPackDecodedPageV5 {
+  readonly queryBytes: ArrayBuffer;
   readonly bytes: Uint8Array;
   readonly integrity: "decoded-sha256" | "encoded-crc32";
   /** Absent under the explicit encoded-CRC32 policy; never a Page identity. */
   readonly decodedPageHash128?: string;
 }
 
-export async function openOegPackV4(
-  source: RangeReadablePackV4,
-  options: OegPackOpenOptionsV4 = {},
-): Promise<OegPackV4> {
+export async function openOegPackV5(
+  source: RangeReadablePackV5,
+  options: OegPackOpenOptionsV5 = {}
+): Promise<OegPackV5> {
   const verifyPageSha256 = options.verifyPageSha256 !== false;
   const headerBytes = new Uint8Array(await source.read(0n, OEGPACK_V4_HEADER_BYTES, options.signal));
   const header = parseHeader(headerBytes);
   const metadataBytesLength = safeNumber(header.pageBlobOffset, "metadata byte length");
-  if (metadataBytesLength < OEGPACK_V4_HEADER_BYTES)
-    throw new OegPackV4Error("metadata ends before fixed header");
+  if (metadataBytesLength < OEGPACK_V4_HEADER_BYTES || metadataBytesLength > 64 * 1024 ** 2)
+    throw new OegPackV5Error("metadata ends before fixed header");
   const metadata = new Uint8Array(metadataBytesLength);
   metadata.set(headerBytes);
   if (metadata.byteLength > OEGPACK_V4_HEADER_BYTES) {
@@ -216,47 +213,83 @@ export async function openOegPackV4(
   }
   const expectedHash = header.packContentHash;
   metadata.fill(0, 176, 208);
-  if ((await sha256Hex(metadata)) !== expectedHash) throw new OegPackV4Error("pack content hash mismatch");
+  if ((await sha256Hex(metadata)) !== expectedHash) throw new OegPackV5Error("pack content hash mismatch");
   const view = new DataView(metadata.buffer);
   validateTableRanges(header, metadata.byteLength);
   const assets = Object.freeze(
     Array.from({ length: header.assetCount }, (_, index) =>
-      parseAsset(view, offset(header.assetDirectoryOffset) + index * OEGPACK_V4_ASSET_STRIDE),
-    ),
+      parseAsset(view, offset(header.assetDirectoryOffset) + index * OEGPACK_V4_ASSET_STRIDE)
+    )
   );
   const rootNodeIndices = readU32Table(view, header.rootNodeIndexOffset, header.rootNodeIndexCount);
   const hierarchyOffset = offset(header.hierarchyOffset);
   const hierarchy = Object.freeze(
     Array.from({ length: header.hierarchyNodeCount }, (_, index) =>
-      decodeHierarchyNodeV4(view, hierarchyOffset + index * OEGPACK_V4_HIERARCHY_STRIDE),
-    ),
+      decodeHierarchyNodeV4(view, hierarchyOffset + index * OEGPACK_V4_HIERARCHY_STRIDE)
+    )
   );
   const hierarchyBytes = metadata.slice(
     hierarchyOffset,
-    hierarchyOffset + header.hierarchyNodeCount * OEGPACK_V4_HIERARCHY_STRIDE,
+    hierarchyOffset + header.hierarchyNodeCount * OEGPACK_V4_HIERARCHY_STRIDE
   );
   const groups = Object.freeze(
     Array.from({ length: header.groupCount }, (_, index) =>
       parseGroupDirectory(
         view,
-        offset(header.groupDirectoryOffset) + index * OEGPACK_V4_GROUP_DIRECTORY_STRIDE,
-      ),
-    ),
+        offset(header.groupDirectoryOffset) + index * OEGPACK_V4_GROUP_DIRECTORY_STRIDE
+      )
+    )
   );
+  const blockOffset = (offset(header.queryIndexOffset + header.queryIndexBytes) + 15) & ~15;
+  if (blockOffset + header.pageCount * 128 > metadata.length)
+    throw new Error("Asset block directory escapes metadata");
+  let blockEnd = header.pageBlobOffset;
   const pages = Object.freeze(
-    Array.from({ length: header.pageCount }, (_, index) =>
-      parsePageDirectory(view, offset(header.pageDirectoryOffset) + index * OEGPACK_V4_PAGE_DIRECTORY_STRIDE),
-    ),
+    Array.from({ length: header.pageCount }, (_, pageId): OegPackPageV5 => {
+      const at = offset(header.pageDirectoryOffset) + pageId * 32;
+      const geometry = readAssetBlock(view, blockOffset + pageId * 128);
+      const query = readAssetBlock(view, blockOffset + pageId * 128 + 64);
+      for (const [block, kind] of [
+        [geometry, 0],
+        [query, 1]
+      ] as const) {
+        if (
+          block.kind !== kind ||
+          block.logicalId !== pageId ||
+          block.offset !== blockEnd ||
+          block.offset + BigInt(block.encodedBytes) > header.fileBytes
+        )
+          throw new Error("Noncanonical asset block coverage");
+        blockEnd += BigInt(block.encodedBytes);
+      }
+      const decodedBytes = view.getUint32(at + 24, true);
+      if (geometry.decodedBytes !== decodedBytes)
+        throw new Error("Geometry block differs from its page prefix");
+      return Object.freeze({
+        geometry,
+        query,
+        compressedFileOffset: geometry.offset,
+        compressedBytes: geometry.encodedBytes,
+        decodedBytes,
+        firstGroup: view.getUint32(at + 16, true),
+        groupCount: view.getUint32(at + 20, true),
+        codec: geometry.codec,
+        flags: view.getUint32(at + 28, true),
+        compressedChecksum: geometry.checksum,
+        decodedContentHash128: hex(metadata.subarray(at, at + 16))
+      });
+    })
   );
+  if (blockEnd !== header.fileBytes) throw new Error("Unindexed asset payload bytes");
   const vertexFormats = Object.freeze(
     Array.from({ length: header.vertexFormatCount }, (_, index) =>
-      parseVertexFormat(view, offset(header.vertexFormatOffset) + index * OEGPACK_V4_VERTEX_FORMAT_STRIDE),
-    ),
+      parseVertexFormat(view, offset(header.vertexFormatOffset) + index * OEGPACK_V4_VERTEX_FORMAT_STRIDE)
+    )
   );
   const bootstrapPageIds = readU32Table(view, header.bootstrapPageOffset, header.bootstrapPageCount);
-  const querySection = metadata.slice(
-    offset(header.querySectionOffset),
-    offset(header.querySectionOffset + header.querySectionBytes),
+  const queryIndex = metadata.slice(
+    offset(header.queryIndexOffset),
+    offset(header.queryIndexOffset + header.queryIndexBytes)
   );
   validateMetadata(
     header,
@@ -266,16 +299,55 @@ export async function openOegPackV4(
     groups,
     pages,
     vertexFormats,
-    bootstrapPageIds,
+    bootstrapPageIds
   );
 
-  const decodeAndValidateEncodedPage = async (
-    pageId: number,
-    encoded: Uint8Array,
-  ): Promise<OegPackDecodedPageV4> => {
-    return decodeOegPackPageV4(pageId, encoded, pages[pageId]!, groups, vertexFormats, verifyPageSha256);
+  const ranges = [
+    [header.assetDirectoryOffset, header.assetCount * 128],
+    [header.rootNodeIndexOffset, header.rootNodeIndexCount * 4],
+    [header.hierarchyOffset, header.hierarchyNodeCount * 48],
+    [header.groupDirectoryOffset, header.groupCount * 16],
+    [header.pageDirectoryOffset, header.pageCount * 32],
+    [header.bootstrapPageOffset, header.bootstrapPageCount * 4],
+    [header.vertexFormatOffset, header.vertexFormatCount * 16],
+    [header.queryIndexOffset, Number(header.queryIndexBytes)]
+  ] as const;
+  const parts: Uint8Array[] = [
+    new TextEncoder().encode("EENGINE-GEOMETRY-PRODUCT-V4"),
+    fromHex(header.recipeHash)
+  ];
+  for (let i = 0; i < ranges.length; i++) {
+    const [start, length] = ranges[i]!;
+    const record = new Uint8Array(12),
+      words = new DataView(record.buffer);
+    words.setUint32(0, i, true);
+    words.setBigUint64(4, BigInt(length), true);
+    const payload = metadata.subarray(offset(start), offset(start) + length);
+    parts.push(record, new Uint8Array(await crypto.subtle.digest("SHA-256", payload)));
+  }
+  const identity = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let cursor = 0;
+  for (const part of parts) {
+    identity.set(part, cursor);
+    cursor += part.length;
+  }
+  if ((await sha256Hex(identity)) !== header.productId) throw new Error("Geometry Product identity mismatch");
+  const readPage = async (pageId: number, signal?: AbortSignal): Promise<OegPackDecodedPageV5> => {
+    assertIndex(pageId, pages.length, "pageId");
+    const page = pages[pageId]!;
+    const encoded = new Uint8Array(
+      await source.read(page.geometry.offset, page.geometry.encodedBytes + page.query.encodedBytes, signal)
+    );
+    return decodeOegPackPageV5(
+      pageId,
+      encoded.subarray(0, page.geometry.encodedBytes),
+      encoded.subarray(page.geometry.encodedBytes),
+      page,
+      groups,
+      vertexFormats,
+      verifyPageSha256
+    );
   };
-
   return Object.freeze({
     source,
     header,
@@ -287,138 +359,103 @@ export async function openOegPackV4(
     pages,
     vertexFormats,
     bootstrapPageIds,
-    querySection,
-    async readPage(pageId: number, signal?: AbortSignal): Promise<OegPackDecodedPageV4> {
-      assertIndex(pageId, pages.length, "pageId");
-      const page = pages[pageId]!;
-      const encoded = new Uint8Array(
-        await source.read(page.compressedFileOffset, page.compressedBytes, signal),
-      );
-      return decodeAndValidateEncodedPage(pageId, encoded);
-    },
+    queryIndex,
+    readPage,
     async readPages(
       pageIds: ArrayLike<number>,
-      signal?: AbortSignal,
-    ): Promise<readonly OegPackDecodedPageV4[]> {
-      if (signal?.aborted) throw signal.reason ?? new Error("OEGPACK batch page read was aborted");
-      const count = pageIds.length;
-      if (count === 0) return Object.freeze([]);
-      const uniqueIds: number[] = [];
-      const seen = new Set<number>();
-      for (let i = 0; i < count; i++) {
-        const pageId = pageIds[i]!;
-        assertIndex(pageId, pages.length, "pageId");
-        if (!seen.has(pageId)) {
-          seen.add(pageId);
-          uniqueIds.push(pageId);
+      signal?: AbortSignal
+    ): Promise<readonly OegPackDecodedPageV5[]> {
+      if (pageIds.length > 64) throw new RangeError("OEGPACK batch exceeds 64 complete G/Q pairs");
+      const ids = [...new Set(Array.from(pageIds))];
+      for (const id of ids) assertIndex(id, pages.length, "pageId");
+      ids.sort((a, b) => (pages[a]!.geometry.offset < pages[b]!.geometry.offset ? -1 : 1));
+      const blocks: { offset: bigint; bytes: number; ids: number[] }[] = [];
+      for (const id of ids) {
+        const page = pages[id]!,
+          last = blocks.at(-1);
+        const end = page.query.offset + BigInt(page.query.encodedBytes);
+        if (
+          last &&
+          page.geometry.offset <= last.offset + BigInt(last.bytes) + DEFAULT_COALESCED_MAX_GAP_BYTES &&
+          end - last.offset <= BigInt(DEFAULT_COALESCED_MAX_BLOCK_BYTES)
+        ) {
+          last.bytes = Number(end - last.offset);
+          last.ids.push(id);
+        } else {
+          blocks.push({ offset: page.geometry.offset, bytes: Number(end - page.geometry.offset), ids: [id] });
         }
       }
-      uniqueIds.sort((a, b) => {
-        const left = pages[a]!.compressedFileOffset;
-        const right = pages[b]!.compressedFileOffset;
-        return left < right ? -1 : left > right ? 1 : a - b;
-      });
-      interface CoalescedSpan {
-        readonly startOffset: bigint;
-        readonly byteLength: number;
-        readonly pageIds: number[];
-      }
-      const spans: CoalescedSpan[] = [];
-      for (const pageId of uniqueIds) {
-        const entry = pages[pageId]!;
-        const start = entry.compressedFileOffset;
-        const end = start + BigInt(entry.compressedBytes);
-        const last = spans[spans.length - 1];
-        if (last !== undefined) {
-          const lastEnd = last.startOffset + BigInt(last.byteLength);
-          const mergedBytes = Number(end - last.startOffset);
-          if (
-            start >= last.startOffset &&
-            start <= lastEnd + DEFAULT_COALESCED_MAX_GAP_BYTES &&
-            mergedBytes <= DEFAULT_COALESCED_MAX_BLOCK_BYTES
-          ) {
-            spans[spans.length - 1] = {
-              startOffset: last.startOffset,
-              byteLength: Math.max(last.byteLength, mergedBytes),
-              pageIds: [...last.pageIds, pageId],
-            };
-            continue;
-          }
-        }
-        spans.push({
-          startOffset: start,
-          byteLength: entry.compressedBytes,
-          pageIds: [pageId],
-        });
-      }
-      const decodedByPageId = new Map<number, OegPackDecodedPageV4>();
+      const result = new Map<number, OegPackDecodedPageV5>();
       await loadAssetBatch(
-        spans,
+        blocks,
         DEFAULT_COALESCED_CONCURRENCY,
         signal ?? new AbortController().signal,
-        async (span, _index, batchSignal) => {
-          // Release each encoded span after decoding instead of retaining every
-          // transport block until the entire bootstrap read has completed.
-          const block = new Uint8Array(await source.read(span.startOffset, span.byteLength, batchSignal));
-          for (const pageId of span.pageIds) {
-            batchSignal.throwIfAborted();
-            const entry = pages[pageId]!;
-            const localOffset = Number(entry.compressedFileOffset - span.startOffset);
-            const encoded = block.subarray(localOffset, localOffset + entry.compressedBytes);
-            decodedByPageId.set(pageId, await decodeAndValidateEncodedPage(pageId, encoded));
+        async (block, _index, batchSignal) => {
+          const bytes = new Uint8Array(await source.read(block.offset, block.bytes, batchSignal));
+          for (const id of block.ids) {
+            const page = pages[id]!,
+              at = Number(page.geometry.offset - block.offset);
+            result.set(
+              id,
+              await decodeOegPackPageV5(
+                id,
+                bytes.subarray(at, at + page.geometry.encodedBytes),
+                bytes.subarray(
+                  at + page.geometry.encodedBytes,
+                  at + page.geometry.encodedBytes + page.query.encodedBytes
+                ),
+                page,
+                groups,
+                vertexFormats,
+                verifyPageSha256
+              )
+            );
           }
-        },
+        }
       );
-      const results = new Array<OegPackDecodedPageV4>(count);
-      for (let i = 0; i < count; i++) {
-        results[i] = decodedByPageId.get(pageIds[i]!)!;
-      }
-      return Object.freeze(results);
-    },
+      return Object.freeze(Array.from(pageIds, (id) => result.get(id)!));
+    }
   });
 }
 
 /** Shared CPU kernel for custom sources and Dedicated Worker cooked preparation. */
-export async function decodeOegPackPageV4(
+export async function decodeOegPackPageV5(
   pageId: number,
   encoded: Uint8Array,
-  page: GeometryPageDirectoryV4,
+  encodedQuery: Uint8Array,
+  page: OegPackPageV5,
   groups: readonly GeometryGroupDirectoryV4[],
   formats: readonly VertexFormatRecordV4[],
-  verifyPageSha256: boolean,
-): Promise<OegPackDecodedPageV4> {
-  if (encoded.byteLength !== page.compressedBytes || crc32(encoded) !== page.compressedChecksum) {
-    throw new OegPackV4Error(`page ${pageId} compressed checksum mismatch`);
-  }
-  const decoded = page.codec === 0 ? encoded.slice() : await decodeGeometryZstd(encoded, page.decodedBytes);
-  if (decoded.byteLength !== OEGPACK_V4_PAGE_BYTES) {
-    throw new OegPackV4Error(`page ${pageId} did not decode to 256 KiB`);
-  }
+  verifyPageSha256: boolean
+): Promise<OegPackDecodedPageV5> {
+  const decoded = await decodeAssetBlock(page.geometry, encoded);
+  const query = await decodeAssetBlock(page.query, encodedQuery);
   validateDecodedPage(pageId, decoded, page, groups, formats);
   return {
     bytes: decoded,
+    queryBytes: query.buffer as ArrayBuffer,
     decodedPageHash128: verifyPageSha256 ? await sha256Hex(decoded) : undefined,
-    integrity: verifyPageSha256 ? "decoded-sha256" : "encoded-crc32",
+    integrity: verifyPageSha256 ? "decoded-sha256" : "encoded-crc32"
   };
 }
 
-function parseHeader(bytes: Uint8Array): OegPackHeaderV4 {
+function parseHeader(bytes: Uint8Array): OegPackHeaderV5 {
   if (bytes.byteLength !== 256 || !MAGIC.every((value, index) => bytes[index] === value))
-    throw new OegPackV4Error("invalid OEGPACK V4 magic/header");
+    throw new OegPackV5Error("invalid OEGPACK V4 magic/header");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const u32 = (at: number) => view.getUint32(at, true);
   const u64 = (at: number) => view.getBigUint64(at, true);
-  if (u32(8) !== 4 || u32(12) !== 0) {
-    throw new OegPackV4Error("query geometry requires OEGPACK V4.0; recook source");
+  if (u32(8) !== 5 || u32(12) !== 0) {
+    throw new OegPackV5Error("query geometry requires OEGPACK V5.0; recook source");
   }
   if (u32(16) !== 0x01020304 || u32(20) !== 256)
-    throw new OegPackV4Error("invalid endian/header size marker");
+    throw new OegPackV5Error("invalid endian/header size marker");
   if (u32(24) !== OEGPACK_V4_PAGE_SHIFT || u32(28) !== OEGPACK_V4_PAGE_BYTES)
-    throw new OegPackV4Error("V4 page size must be 256 KiB");
-  if (u32(32) !== 0 || u32(36) !== 1 || u32(68) !== 0 || bytes.subarray(224).some((value) => value !== 0))
-    throw new OegPackV4Error("V4 header flags/default codec/reserved bytes are invalid");
+    throw new OegPackV5Error("V4 page size must be 256 KiB");
+  if (u32(32) !== 0 || u32(36) !== 1 || u32(68) !== 0)
+    throw new OegPackV5Error("V4 header flags/default codec/reserved bytes are invalid");
   return Object.freeze({
-    formatMajor: 4,
+    formatMajor: 5,
     formatMinor: 0,
     pageShift: 18,
     pageBytes: 262144,
@@ -442,8 +479,9 @@ function parseHeader(bytes: Uint8Array): OegPackHeaderV4 {
     fileBytes: u64(136),
     recipeHash: hex(bytes.subarray(144, 176)),
     packContentHash: hex(bytes.subarray(176, 208)),
-    querySectionOffset: u64(208),
-    querySectionBytes: u64(216),
+    productId: hex(bytes.subarray(224, 256)),
+    queryIndexOffset: u64(208),
+    queryIndexBytes: u64(216)
   });
 }
 
@@ -452,7 +490,7 @@ function parseAsset(view: DataView, at: number): GeometryAssetRecordV4 {
     Object.freeze(Array.from({ length: count }, (_, i) => view.getFloat32(at + offset + i * 4, true)));
   const u = (offset: number) => view.getUint32(at + offset, true);
   if (u(116) !== 0 || u(120) !== 0 || u(124) !== 0)
-    throw new OegPackV4Error("asset flags/reserved fields are invalid");
+    throw new OegPackV5Error("asset flags/reserved fields are invalid");
   return Object.freeze({
     assetId: hex(new Uint8Array(view.buffer, view.byteOffset + at, 32)),
     boundsSphere: f(32, 4) as [number, number, number, number],
@@ -469,7 +507,7 @@ function parseAsset(view: DataView, at: number): GeometryAssetRecordV4 {
     sourceTriangleCount: u(104),
     leafMeshletCount: u(108),
     totalMeshletCount: u(112),
-    flags: u(116),
+    flags: u(116)
   });
 }
 
@@ -478,29 +516,7 @@ function parseGroupDirectory(view: DataView, at: number): GeometryGroupDirectory
     pageId: view.getUint32(at, true),
     offsetInDecodedPage: view.getUint32(at + 4, true),
     payloadBytes: view.getUint32(at + 8, true),
-    flags: view.getUint32(at + 12, true),
-  });
-}
-
-function parsePageDirectory(view: DataView, at: number): GeometryPageDirectoryV4 {
-  const codec = view.getUint32(at + 24, true);
-  if (codec !== 0 && codec !== 1) throw new OegPackV4Error(`unsupported page codec ${codec}`);
-  if (
-    (view.getUint32(at + 28, true) & ~1) !== 0 ||
-    view.getUint32(at + 52, true) !== 0 ||
-    view.getBigUint64(at + 56, true) !== 0n
-  )
-    throw new OegPackV4Error("page flags/reserved fields are invalid");
-  return Object.freeze({
-    compressedFileOffset: view.getBigUint64(at, true),
-    compressedBytes: view.getUint32(at + 8, true),
-    decodedBytes: view.getUint32(at + 12, true),
-    firstGroup: view.getUint32(at + 16, true),
-    groupCount: view.getUint32(at + 20, true),
-    codec,
-    flags: view.getUint32(at + 28, true),
-    decodedContentHash128: hex(new Uint8Array(view.buffer, view.byteOffset + at + 32, 16)),
-    compressedChecksum: view.getUint32(at + 48, true),
+    flags: view.getUint32(at + 12, true)
   });
 }
 
@@ -508,40 +524,40 @@ function parseVertexFormat(view: DataView, at: number): VertexFormatRecordV4 {
   return decodeVertexFormatV4(view, at);
 }
 
-function validateTableRanges(header: OegPackHeaderV4, metadataBytes: number): void {
+function validateTableRanges(header: OegPackHeaderV5, metadataBytes: number): void {
   const tables: readonly [bigint, bigint, string][] = [
     [header.assetDirectoryOffset, BigInt(header.assetCount * OEGPACK_V4_ASSET_STRIDE), "asset"],
     [header.rootNodeIndexOffset, BigInt(header.rootNodeIndexCount * 4), "root"],
     [header.hierarchyOffset, BigInt(header.hierarchyNodeCount * OEGPACK_V4_HIERARCHY_STRIDE), "hierarchy"],
     [header.groupDirectoryOffset, BigInt(header.groupCount * OEGPACK_V4_GROUP_DIRECTORY_STRIDE), "group"],
-    [header.pageDirectoryOffset, BigInt(header.pageCount * OEGPACK_V4_PAGE_DIRECTORY_STRIDE), "page"],
+    [header.pageDirectoryOffset, BigInt(header.pageCount * 32), "page"],
     [header.bootstrapPageOffset, BigInt(header.bootstrapPageCount * 4), "bootstrap"],
     [
       header.vertexFormatOffset,
       BigInt(header.vertexFormatCount * OEGPACK_V4_VERTEX_FORMAT_STRIDE),
-      "vertex format",
+      "vertex format"
     ],
-    [header.querySectionOffset, header.querySectionBytes, "query section"],
+    [header.queryIndexOffset, header.queryIndexBytes, "query section"]
   ];
   let previous = 256n;
   for (const [start, length, name] of tables) {
     if (start < previous || start + length > BigInt(metadataBytes))
-      throw new OegPackV4Error(`${name} table range is invalid`);
+      throw new OegPackV5Error(`${name} table range is invalid`);
     previous = start + length;
   }
-  if (header.fileBytes < header.pageBlobOffset) throw new OegPackV4Error("fileBytes precedes page blob");
-  if (header.querySectionBytes < 128n) throw new OegPackV4Error("query section is truncated");
+  if (header.fileBytes < header.pageBlobOffset) throw new OegPackV5Error("fileBytes precedes page blob");
+  if (header.queryIndexBytes < 128n) throw new OegPackV5Error("query section is truncated");
 }
 
 function validateMetadata(
-  header: OegPackHeaderV4,
+  header: OegPackHeaderV5,
   assets: readonly GeometryAssetRecordV4[],
   roots: Uint32Array,
   hierarchy: readonly GeometryHierarchyNodeV4[],
   groups: readonly GeometryGroupDirectoryV4[],
   pages: readonly GeometryPageDirectoryV4[],
   formats: readonly VertexFormatRecordV4[],
-  bootstrap: Uint32Array,
+  bootstrap: Uint32Array
 ): void {
   if (
     !assets.length ||
@@ -552,7 +568,7 @@ function validateMetadata(
     !formats.length ||
     !bootstrap.length
   )
-    throw new OegPackV4Error("required V4 table is empty");
+    throw new OegPackV5Error("required V4 table is empty");
   for (const root of roots) assertIndex(root, hierarchy.length, "root node");
   const bootstrapSet = new Set(bootstrap);
   for (const pageId of bootstrap) assertIndex(pageId, pages.length, "bootstrap page");
@@ -564,10 +580,10 @@ function validateMetadata(
       asset.bootstrapPageBegin,
       asset.bootstrapPageCount,
       bootstrap.length,
-      "asset bootstrap pages",
+      "asset bootstrap pages"
     );
     if (!asset.rootNodeCount || !asset.bootstrapPageCount)
-      throw new OegPackV4Error("asset has no root/bootstrap cut");
+      throw new OegPackV5Error("asset has no root/bootstrap cut");
     const nodeEnd = asset.hierarchyBegin + asset.hierarchyCount;
     const groupEnd = asset.groupBegin + asset.groupCount;
     const reachedNodes = new Uint8Array(asset.hierarchyCount);
@@ -576,7 +592,7 @@ function validateMetadata(
     for (let i = 0; i < asset.rootNodeCount; i++) {
       const root = roots[asset.rootNodeBegin + i]!;
       if (root < asset.hierarchyBegin || root >= nodeEnd)
-        throw new OegPackV4Error("asset root escapes its hierarchy range");
+        throw new OegPackV5Error("asset root escapes its hierarchy range");
       stack.push(root);
     }
     while (stack.length) {
@@ -587,25 +603,25 @@ function validateMetadata(
       if (hierarchyNodeIsGroupV4(packed)) {
         const group = hierarchyNodeGroupIdV4(packed);
         if (group < asset.groupBegin || group >= groupEnd)
-          throw new OegPackV4Error("asset hierarchy leaf escapes its group range");
+          throw new OegPackV5Error("asset hierarchy leaf escapes its group range");
         reachedGroups[group - asset.groupBegin] = 1;
       } else {
         const begin = hierarchyNodeChildStartV4(packed);
         const count = hierarchyNodeChildCountV4(packed);
         if (begin < asset.hierarchyBegin || begin + count > nodeEnd)
-          throw new OegPackV4Error("asset hierarchy child escapes its hierarchy range");
+          throw new OegPackV5Error("asset hierarchy child escapes its hierarchy range");
         for (let child = begin; child < begin + count; child++) stack.push(child);
       }
     }
     if (reachedNodes.includes(0))
-      throw new OegPackV4Error("asset contains a hierarchy node unreachable from its roots");
+      throw new OegPackV5Error("asset contains a hierarchy node unreachable from its roots");
     if (reachedGroups.includes(0))
-      throw new OegPackV4Error("asset contains a group unreachable from its roots");
+      throw new OegPackV5Error("asset contains a group unreachable from its roots");
     const assetBootstrap = new Set<number>();
     for (let i = 0; i < asset.bootstrapPageCount; i++)
       assetBootstrap.add(bootstrap[asset.bootstrapPageBegin + i]!);
     if (assetBootstrap.size !== asset.bootstrapPageCount)
-      throw new OegPackV4Error("asset bootstrap page list contains duplicates");
+      throw new OegPackV5Error("asset bootstrap page list contains duplicates");
     const requiredBootstrap = new Set<number>();
     for (let group = asset.groupBegin; group < groupEnd; group++)
       if (groups[group]!.flags & 1) requiredBootstrap.add(groups[group]!.pageId);
@@ -614,19 +630,19 @@ function validateMetadata(
       requiredBootstrap.size !== assetBootstrap.size ||
       [...requiredBootstrap].some((page) => !assetBootstrap.has(page))
     ) {
-      throw new OegPackV4Error("asset bootstrap cut is incomplete or contains unrelated pages");
+      throw new OegPackV5Error("asset bootstrap cut is incomplete or contains unrelated pages");
     }
   }
   for (let index = 0; index < hierarchy.length; index++) {
     const node = hierarchy[index]!;
     if (![...node.boundsSphere, ...node.bboxMin, ...node.bboxMax, node.maxParentError].every(Number.isFinite))
-      throw new OegPackV4Error(`hierarchy node ${index} is non-finite`);
+      throw new OegPackV5Error(`hierarchy node ${index} is non-finite`);
     if (node.packedNodeData & 1)
       assertIndex(hierarchyNodeGroupIdV4(node.packedNodeData), groups.length, "hierarchy group");
     else {
       const count = node.packedNodeData >>> 28;
       assertRange((node.packedNodeData >>> 1) & 0x7ffffff, count, hierarchy.length, "hierarchy children");
-      if (count < 1 || count > 8) throw new OegPackV4Error("hierarchy child count is outside [1,8]");
+      if (count < 1 || count > 8) throw new OegPackV5Error("hierarchy child count is outside [1,8]");
     }
   }
   const pageCounts = new Uint32Array(pages.length);
@@ -639,35 +655,37 @@ function validateMetadata(
     if (
       group.offsetInDecodedPage & 15 ||
       !group.payloadBytes ||
-      group.offsetInDecodedPage + group.payloadBytes > OEGPACK_V4_PAGE_BYTES
+      group.offsetInDecodedPage + group.payloadBytes > pages[group.pageId]!.decodedBytes
     )
-      throw new OegPackV4Error("group is not wholly contained and 16-byte aligned in its page");
-    if ((group.flags & ~0xff) !== 0) throw new OegPackV4Error("group flags contain unknown V4 bits");
+      throw new OegPackV5Error("group is not wholly contained and 16-byte aligned in its page");
+    if ((group.flags & ~0xff) !== 0) throw new OegPackV5Error("group flags contain unknown V4 bits");
     if ((group.flags & 0xc0) !== 0)
-      throw new OegPackV4Error("Retired continuity payload requires recook with SoA v8");
+      throw new OegPackV5Error("Retired continuity payload requires recook with SoA v8");
     pageCounts[group.pageId] = pageCounts[group.pageId]! + 1;
     pageMinimumGroups[group.pageId] = Math.min(pageMinimumGroups[group.pageId]!, groupId);
     if (group.flags & 1) pageHasBootstrap[group.pageId] = 1;
     if (group.flags & 1 && !bootstrapSet.has(group.pageId))
-      throw new OegPackV4Error("bootstrap group is not in bootstrap page set");
+      throw new OegPackV5Error("bootstrap group is not in bootstrap page set");
   }
   let previousEnd = header.pageBlobOffset;
   for (let index = 0; index < pages.length; index++) {
     const page = pages[index]!;
     if (
-      page.decodedBytes !== OEGPACK_V4_PAGE_BYTES ||
-      (!page.compressedBytes || page.compressedBytes > OEGPACK_V4_PAGE_BYTES) ||
+      page.decodedBytes < 1 ||
+      page.decodedBytes > OEGPACK_V4_PAGE_BYTES ||
+      !page.compressedBytes ||
+      page.compressedBytes > OEGPACK_V4_PAGE_BYTES ||
       page.groupCount !== pageCounts[index] ||
       page.firstGroup !== pageMinimumGroups[index]
     )
-      throw new OegPackV4Error(`page ${index} directory is inconsistent`);
+      throw new OegPackV5Error(`page ${index} directory is inconsistent`);
     if (((page.flags & 1) !== 0) !== (pageHasBootstrap[index] !== 0))
-      throw new OegPackV4Error(`page ${index} bootstrap summary is inconsistent`);
+      throw new OegPackV5Error(`page ${index} bootstrap summary is inconsistent`);
     if (
       page.compressedFileOffset < previousEnd ||
       page.compressedFileOffset + BigInt(page.compressedBytes) > header.fileBytes
     )
-      throw new OegPackV4Error(`page ${index} compressed range overlaps or exceeds file`);
+      throw new OegPackV5Error(`page ${index} compressed range overlaps or exceeds file`);
     previousEnd = page.compressedFileOffset + BigInt(page.compressedBytes);
   }
   for (let index = 0; index < formats.length; index++) {
@@ -677,23 +695,20 @@ function validateMetadata(
       (format.attributeMask & ~0x3f) !== 0 ||
       !format.streamBytesPerVertex ||
       (format.positionOffset & 3) !== 0 ||
-      
       format.positionOffset + 12 > format.streamBytesPerVertex ||
       format.normalOffset + 4 > format.streamBytesPerVertex
     )
-      throw new OegPackV4Error(`vertex format ${index} is invalid`);
+      throw new OegPackV5Error(`vertex format ${index} is invalid`);
     const optionalAttributes: ReadonlyArray<readonly [number, number]> = [
       [format.tangentOffset, 4],
       [format.uv0Offset, 4],
       [format.uv1Offset, 4],
-      [format.colorOffset, 4],
+      [format.colorOffset, 4]
     ];
     for (const [attributeOffset, width] of optionalAttributes)
       if (attributeOffset !== 0xff && attributeOffset + width > format.streamBytesPerVertex)
-        throw new OegPackV4Error(`vertex format ${index} optional attribute range is invalid`);
+        throw new OegPackV5Error(`vertex format ${index} optional attribute range is invalid`);
   }
-  if (previousEnd !== header.fileBytes)
-    throw new OegPackV4Error("page directory does not cover file tail exactly");
 }
 
 function validateDecodedPage(
@@ -701,25 +716,28 @@ function validateDecodedPage(
   decoded: Uint8Array,
   page: GeometryPageDirectoryV4,
   groups: readonly GeometryGroupDirectoryV4[],
-  formats: readonly VertexFormatRecordV4[],
+  formats: readonly VertexFormatRecordV4[]
 ): void {
   const view = new DataView(decoded.buffer, decoded.byteOffset, decoded.byteLength);
   const firstGroup = page.firstGroup;
-  const groupEnd = firstGroup + page.groupCount;
+  const groupEnd = groups.length;
   for (let groupId = firstGroup; groupId < groupEnd; groupId++) {
     const directory = groups[groupId]!;
     if (directory.pageId !== pageId) continue;
     if (directory.payloadBytes < OEGPACK_V4_GROUP_HEADER_BYTES)
-      throw new OegPackV4Error(`group ${groupId} payload is too small`);
+      throw new OegPackV5Error(`group ${groupId} payload is too small`);
     const base = directory.offsetInDecodedPage;
+    if (base + directory.payloadBytes > decoded.byteLength) {
+      throw new OegPackV5Error(`group ${groupId} escapes its effective page prefix`);
+    }
     const group = decodeGroupHeaderV4(view, base);
     if (group.payloadBytes !== directory.payloadBytes || group.meshletCount < 1 || group.meshletCount > 128)
-      throw new OegPackV4Error(`group ${groupId} header is invalid`);
+      throw new OegPackV5Error(`group ${groupId} header is invalid`);
     assertIndex(group.vertexFormatId, formats.length, `group ${groupId} vertex format`);
     if (
       ![...group.boundsSphere, ...group.bboxMin, ...group.bboxMax, group.parentError].every(Number.isFinite)
     )
-      throw new OegPackV4Error(`group ${groupId} contains non-finite metadata`);
+      throw new OegPackV5Error(`group ${groupId} contains non-finite metadata`);
     const headersEnd = group.meshletHeaderOffset + group.meshletCount * OEGPACK_V4_MESHLET_HEADER_BYTES;
     if (
       group.meshletHeaderOffset !== OEGPACK_V4_GROUP_HEADER_BYTES ||
@@ -727,13 +745,13 @@ function validateDecodedPage(
       group.triangleDataOffset > group.vertexDataOffset ||
       group.vertexDataOffset > group.payloadBytes
     ) {
-      throw new OegPackV4Error(`group ${groupId} section offsets are invalid`);
+      throw new OegPackV5Error(`group ${groupId} section offsets are invalid`);
     }
     const format = formats[group.vertexFormatId]!;
     for (let meshletIndex = 0; meshletIndex < group.meshletCount; meshletIndex++) {
       const meshlet = decodeMeshletHeaderV4(
         view,
-        base + group.meshletHeaderOffset + meshletIndex * OEGPACK_V4_MESHLET_HEADER_BYTES,
+        base + group.meshletHeaderOffset + meshletIndex * OEGPACK_V4_MESHLET_HEADER_BYTES
       );
       if (
         meshlet.vertexCount < 1 ||
@@ -741,9 +759,9 @@ function validateDecodedPage(
         meshlet.triangleCount < 1 ||
         meshlet.triangleCount > 128
       )
-        throw new OegPackV4Error(`group ${groupId} meshlet ${meshletIndex} count is invalid`);
+        throw new OegPackV5Error(`group ${groupId} meshlet ${meshletIndex} count is invalid`);
       if ((meshlet.flags & ~0x1f) !== 0)
-        throw new OegPackV4Error(`group ${groupId} meshlet ${meshletIndex} flags are invalid`);
+        throw new OegPackV5Error(`group ${groupId} meshlet ${meshletIndex} flags are invalid`);
       if (meshlet.refineGroupId !== OEGPACK_V4_INVALID_ID)
         assertIndex(meshlet.refineGroupId, groups.length, `group ${groupId} refineGroupId`);
       const triangleEnd = meshlet.triangleByteOffset + meshlet.triangleCount * 3;
@@ -754,11 +772,11 @@ function validateDecodedPage(
         meshlet.vertexByteOffset < group.vertexDataOffset ||
         vertexEnd > group.payloadBytes
       )
-        throw new OegPackV4Error(`group ${groupId} meshlet ${meshletIndex} data range is invalid`);
+        throw new OegPackV5Error(`group ${groupId} meshlet ${meshletIndex} data range is invalid`);
       {
         for (let byte = meshlet.triangleByteOffset; byte < triangleEnd; byte++)
           if (decoded[base + byte]! >= meshlet.vertexCount)
-            throw new OegPackV4Error(`group ${groupId} meshlet ${meshletIndex} has an invalid local index`);
+            throw new OegPackV5Error(`group ${groupId} meshlet ${meshletIndex} has an invalid local index`);
       }
     }
   }
@@ -769,14 +787,6 @@ function readU32Table(view: DataView, start: bigint, count: number): Uint32Array
   const base = offset(start);
   for (let index = 0; index < count; index++) result[index] = view.getUint32(base + index * 4, true);
   return result;
-}
-
-function crc32(bytes: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < bytes.byteLength; i++) {
-    crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ bytes[i]!) & 0xff]!;
-  }
-  return ~crc >>> 0;
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
@@ -792,12 +802,12 @@ function offset(value: bigint): number {
 }
 function safeNumber(value: bigint, name: string): number {
   if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER))
-    throw new OegPackV4Error(`${name} exceeds exact JavaScript range`);
+    throw new OegPackV5Error(`${name} exceeds exact JavaScript range`);
   return Number(value);
 }
 function assertIndex(value: number, length: number, name: string): void {
   if (!Number.isInteger(value) || value < 0 || value >= length)
-    throw new OegPackV4Error(`${name} ${value} is outside [0,${length})`);
+    throw new OegPackV5Error(`${name} ${value} is outside [0,${length})`);
 }
 function assertRange(begin: number, count: number, length: number, name: string): void {
   if (
@@ -807,5 +817,9 @@ function assertRange(begin: number, count: number, length: number, name: string)
     begin < 0 ||
     begin + count > length
   )
-    throw new OegPackV4Error(`${name} range is invalid`);
+    throw new OegPackV5Error(`${name} range is invalid`);
+}
+
+function fromHex(value: string): Uint8Array {
+  return Uint8Array.from(value.match(/../g)!, (part) => Number.parseInt(part, 16));
 }

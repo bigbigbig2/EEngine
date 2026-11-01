@@ -9,26 +9,11 @@ import {
   searchIdentity,
   stableJson
 } from "../../tools/extreme-web-asset/search.mjs";
-import { ImageSearchCache } from "../../tools/extreme-web-asset/search-cache.mjs";
+
 import { imageRanges } from "../../tools/extreme-web-asset/delivery.mjs";
 import { fetchImageRange } from "../../.test-dist/assets/codec/ImageTextureDelivery.js";
 import { createServer } from "node:http";
 import { ImageQualityMetrics } from "../../tools/extreme-web-asset/metrics.mjs";
-
-test("concurrent immutable cache publishers retain one complete verified receipt", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "eengine-image-search-"));
-  try {
-    const cache = new ImageSearchCache(directory);
-    const key = cache.key("a".repeat(64), { quality: 80 });
-    await Promise.all(Array.from({ length: 8 }, (_, producer) => cache.write(key, { producer })));
-    const winner = await cache.read(key);
-    assert.ok(Number.isInteger(winner.producer) && winner.producer >= 0 && winner.producer < 8);
-    await cache.write(key, { producer: 99 });
-    assert.deepEqual(await cache.read(key), winner);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
 
 const hash = "a".repeat(64);
 function evaluation(error = 0.1, hard = true) {
@@ -87,36 +72,11 @@ test("finite exhaustive image search keeps donor, rejects smaller bad outputs an
   );
 });
 
-test("search cache binds full environment, rejects corrupt receipts and bounds entries", async () => {
-  const identity = Object.fromEntries(
-    ["canonical", "recipe", "encoder", "argv", "target", "evaluator", "metrics", "device"].map((key) => [
-      key,
-      hash
-    ])
-  );
-  const first = searchIdentity(identity);
-  assert.notEqual(first, searchIdentity({ ...identity, device: "b".repeat(64) }));
-  assert.throws(() => searchIdentity({ ...identity, metrics: "missing" }));
-  assert.equal(stableJson({ b: 1, a: 2 }), stableJson({ a: 2, b: 1 }));
-  const path = await mkdtemp(join(tmpdir(), "eengine-image-search-"));
-  try {
-    const cache = new ImageSearchCache(path, 1024);
-    const key = cache.key(first, { quality: 80 });
-    assert.equal(await cache.read(key), null);
-    await cache.write(key, evaluation());
-    assert.deepEqual(await cache.read(key), evaluation());
-    const file = JSON.parse(await readFile(cache.path(key)));
-    file.value.hardSemantics = false;
-    await writeFile(cache.path(key), JSON.stringify(file));
-    await assert.rejects(cache.read(key), /checksum/);
-    assert.throws(() => cache.path("../outside"));
-    await assert.rejects(cache.write(key, "x".repeat(2000)), /capacity/);
-  } finally {
-    // Node-created private temporary directory, not a computed workspace target.
-    if (!path.startsWith(join(tmpdir(), "eengine-image-search-")))
-      throw new Error("Unexpected temporary path");
-    await rm(path, { recursive: true });
-  }
+test("search identity binds the complete evaluation environment", () => {
+  const identity = Object.fromEntries(["canonical","recipe","encoder","argv","target","evaluator","metrics","device"].map(key=>[key,hash]));
+  assert.notEqual(searchIdentity(identity),searchIdentity({...identity,device:"b".repeat(64)}));
+  assert.throws(()=>searchIdentity({...identity,metrics:"missing"}));
+  assert.equal(stableJson({b:1,a:2}),stableJson({a:2,b:1}));
 });
 
 test("range coalescing respects urgency, stable object, byte/gap/overfetch bounds", () => {

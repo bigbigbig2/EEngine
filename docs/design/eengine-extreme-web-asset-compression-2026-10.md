@@ -11,7 +11,7 @@ verifies:
     - engine/src/assets/ImageTexturePages.ts
     - engine/src/assets/codec
     - engine/src/assets/GeometryAbiV4.ts
-    - engine/src/assets/OegPackV4.ts
+    - engine/src/assets/OegPackV5.ts
     - engine/src/assets/geometry-product
     - engine/src/gpu/TextureResidency.ts
     - engine/src/gpu/VirtualTextureResidency.ts
@@ -286,3 +286,5 @@ hello设计启动时15个旧纹理产品21,092,132 B、几何pack18,026,400 B，
 - 不把成熟内核重新做一轮路线资格选举；真实数值/生命周期失败修适配根因，只有明确的许可/平台/产品合同冲突才上报具名缺口，不悄悄恢复旧架构。
 
 当前授权推进最终E5，实际完成与具名未决事项只读配套执行§12。集成失败回到本设计的真实owner修复，不恢复旧路径或增加临时兼容；模块结束停在边界，不自动进入HDR重构、神经压缩、SCGI或其它效果。
+
+2026-11-01 P1-3 supersedes上述E4几何容器/Query描述：当前OEGPACK5、schema4/binary4/profile5、Web ABI8，geometry effective prefix与Query4独立page；既有SoA4 GPU payload和完整Zstd内核保留。Image schema4未在P1-3改版。当前合同见[OEGPACK5](../specs/oegpack-v5.md)，实施结果归[统一执行§17](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p1-results)。

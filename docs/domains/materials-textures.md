@@ -41,7 +41,7 @@ verifies:
 
 普通与VT共用schema4图片目录和`ImageTextureSource`。目录/recipe/来源身份、逻辑mip、semantic/target、image/exact item由`ImageTextureProduct`定义；`ImageTexturePages`拥有immutable空间索引和完整页依赖。`Texture.fromImageSource`是cooked纹理入口，不再提供旧Product/tiled factory。source只拥有准备session，不创建长期GPU资源，close退休其CPU工作。
 
-`CookedAssetPreparation`和现有`AssetWorkerPool`统一拥有IO、Worker、credit和image/exact receipt；不另建图片线程池。离线工具从canonical生成AVIF，合法Web输入经新冷导入成为图片item；canonical重采样和KTX冷输入解码是新链依赖，不是最终BC产品直接上传。几何已切为OEGPACK4/source-exact SoA4与Worker协议6，Zstd完整decoder由同一准备链按需加载，不保留旧几何ABI入口。
+`CookedAssetPreparation`和现有`AssetWorkerPool`统一拥有IO、Worker、credit和image/exact receipt；不另建图片线程池。离线工具从canonical生成AVIF，合法Web输入经新冷导入成为图片item；canonical重采样和KTX冷输入解码是新链依赖，不是最终BC产品直接上传。几何已切为OEGPACK5/Query4/source-exact SoA4与Worker协议6，Zstd完整decoder由同一准备链按需加载，不保留旧几何ABI入口。
 
 `ImageTextureTranscoder`只记录原Spark选定BC7 RGB/RGBA、BC5 RG、BC4 R及exact copy，拥有按设备epoch的pipeline和有限input/scratch；`ImageTexturePageAssembly`装配唯一decoded owner到物理页。scene隐藏批次由`RendererCore`原owner提交，最终scene command发布完整必需域；正常frame不为转码增加独立submit。Spark shader由显式kernel source提供，本地evaluation不等于公开生产再分发授权，未将原shader复制进公开vendor/dist。
 

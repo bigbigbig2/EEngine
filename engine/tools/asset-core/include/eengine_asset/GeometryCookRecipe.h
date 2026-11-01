@@ -29,7 +29,7 @@ struct GeometryCookRecipeV4 {
     std::string pageCodecPolicy = "zstd-9-15-19-or-raw";
     std::string vertexProfileVersion = "static-pbr-soa-f32-v8";
     std::string positionQuantization = "float32-object-space";
-    std::string queryProfile = "shared-meshlet-source-remap-cut-v3";
+    std::string queryProfile = "paged-group-graph-source-correspondence-v4";
     std::uint64_t bootstrapGeometryBudgetBytes = 64ull * 1024ull * 1024ull;
     std::string bootstrapBudgetPolicy = "scene-decoded-payload-hard-fail-v1";
     std::uint32_t deterministicSeed = 0u;

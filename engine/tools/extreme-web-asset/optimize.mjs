@@ -10,7 +10,7 @@ import {
   selectImageCandidate,
   validateEvaluation
 } from "./search.mjs";
-import { ImageSearchCache } from "./search-cache.mjs";
+import { AssetCompilerStore } from "../asset-compiler-store.mjs";
 import { deliveryCost } from "./delivery.mjs";
 import { retireSuccessfulImageJob } from "./scratch.mjs";
 
@@ -31,7 +31,10 @@ export async function optimizeImage(request, output, evaluator, { trace = null, 
   const { inputs, exactCoverage, ...rawRecipe } = request;
   const recipe = JSON.parse(JSON.stringify(rawRecipe));
   const root = resolve(output);
-  const cache = new ImageSearchCache(join(root, ".evaluation-cache"));
+  const store = new AssetCompilerStore(
+    fileURLToPath(new URL("../../../.local/asset-compiler", import.meta.url)),
+    signal
+  );
   const identity = searchIdentity({
     canonical,
     recipe: contentHash(
@@ -67,23 +70,34 @@ export async function optimizeImage(request, output, evaluator, { trace = null, 
       const commandsName = `commands-${commandsHash}.json`;
       await writeFile(join(root, commandsName), commands);
       const inputHash = contentHash(product.bytes);
-      const key = cache.key(identity, { ...candidate, inputHash });
-      let evaluation = await cache.read(key);
-      const cacheHit = evaluation !== null;
-      if (!evaluation) {
-        evaluation = await evaluator.evaluate({
-          product,
-          directory,
-          canonical: { ...request, ...(candidate.cell ? { cellSize: candidate.cell } : {}) },
-          trace,
-          signal
-        });
-        if (evaluation.identity !== environment.evaluator || evaluation.inputHash !== inputHash) {
-          throw new Error("GPU evaluation returned a different product or environment");
+      const evaluated = await store.action(
+        {
+          stage: "image-quality-v1",
+          tools: { evaluator: identity },
+          target: request.semantic,
+          recipe: candidate,
+          inputs: [inputHash],
+          dependencies: []
+        },
+        async (work) => {
+          const evaluation = await evaluator.evaluate({
+            product,
+            directory,
+            canonical: { ...request, ...(candidate.cell ? { cellSize: candidate.cell } : {}) },
+            trace,
+            signal
+          });
+          if (evaluation.identity !== environment.evaluator || evaluation.inputHash !== inputHash) {
+            throw new Error("GPU evaluation returned a different product or environment");
+          }
+          validateEvaluation(evaluation, request.semantic);
+          await writeFile(join(work, "evaluation.json"), stableJson(evaluation));
+          return { files: ["evaluation.json"], value: evaluation };
         }
-        validateEvaluation(evaluation, request.semantic);
-        await cache.write(key, evaluation);
-      }
+      );
+      const evaluation = evaluated.value,
+        cacheHit = evaluated.reused;
+      validateEvaluation(evaluation, request.semantic);
       if (evaluation.identity !== environment.evaluator || evaluation.inputHash !== inputHash) {
         throw new Error("Stale GPU evaluation cache receipt");
       }

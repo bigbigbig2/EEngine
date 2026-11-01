@@ -21,7 +21,7 @@ const { createOegPackSceneSource } = await import(
 const { OegPackSceneManifestError, parseOegPackSceneManifestV4 } = await import(
   "../../.test-dist/assets/geometry-product/OegPackSceneManifestV4.js"
 );
-const { OegPackV4Error } = await import("../../.test-dist/assets/OegPackV4.js");
+const { OegPackV5Error } = await import("../../.test-dist/assets/OegPackV5.js");
 
 const cooker = NATIVE_COOKER_PATH;
 
@@ -210,12 +210,12 @@ test("Offline Product asset serves hash-validated pages from a memory source", a
   for (const pageId of asset.descriptor.activationPageIds) {
     const page = await revision.readPage(pageId);
     assert.equal(page.pageId, pageId);
-    assert.equal(page.bytes.byteLength, 262144);
+    assert.equal(page.bytes.byteLength, asset.pack.pages[pageId].decodedBytes);
   }
   // The Offline source is a random-access artifact: the same page is re-readable,
   // which is what device-loss recovery depends on.
   const again = await revision.readPage(asset.descriptor.activationPageIds[0]);
-  assert.equal(again.bytes.byteLength, 262144);
+  assert.equal(again.bytes.byteLength, asset.pack.pages[asset.descriptor.activationPageIds[0]].decodedBytes);
   assert.equal(asset.evidence().revisionsOffered, 1);
   asset.release();
   assert.equal(asset.evidence().state, "released");
@@ -259,11 +259,11 @@ test("Offline Product asset requires honored HTTP ranges and reports failures", 
     asset.release();
     await assert.rejects(
       load_oegpack_product({ kind: "http-range", url: "https://offline.test/bad.oegpack" }),
-      (error) => error instanceof OegPackV4Error && /byte range/u.test(error.message),
+      (error) => error instanceof OegPackV5Error && /byte range/u.test(error.message),
     );
     await assert.rejects(
       load_oegpack_product({ kind: "http-range", url: "https://offline.test/missing.oegpack" }),
-      (error) => error instanceof OegPackV4Error && /byte range/u.test(error.message),
+      (error) => error instanceof OegPackV5Error && /byte range/u.test(error.message),
     );
   } finally {
     globalThis.fetch = originalFetch;

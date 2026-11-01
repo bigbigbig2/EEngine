@@ -25,6 +25,9 @@ struct MaterialDomain {
     std::uint32_t materialId = kInvalidId;
     std::uint32_t meshletFlags = kMeshletOpaque | kMeshletCastsShadow;
     std::uint16_t attributeMask = kAttributePosition | kAttributeNormal;
+    // LOD construction still sees all authored attributes. Only final streams
+    // are eliminated, after their actual material consumers are known.
+    std::uint16_t emissionMask = 0xffffu;
     // Cook-only appearance metadata, included in canonical content identity.
     std::int32_t normalUvSet = -1;
     float uvWeights[4]{0.1f, 0.1f, 0.1f, 0.1f};
@@ -46,6 +49,11 @@ struct SceneInstanceV4 {
     std::array<float, 16> worldTransform{};
     // Instance ABI, distinct from meshlet material classification bits.
     std::uint32_t flags = (1u << 1u) | (1u << 2u);
+    std::uint32_t sourceNode = kInvalidId;
+    std::uint32_t sourceMesh = kInvalidId;
+    std::uint32_t sourcePrimitive = kInvalidId;
+    std::uint32_t sourceInstance = kInvalidId;
+    std::uint32_t material = kInvalidId;
 };
 
 struct ImportedSceneV4 {
@@ -131,7 +139,18 @@ struct CookedAssetV4 {
     std::vector<VertexFormatRecordV4> vertexFormats;
 };
 
-ImportedSceneV4 ImportGltfCanonical(const std::string& path);
+struct GltfImportSelection {
+    std::uint32_t mesh = kInvalidId;
+    std::uint32_t primitive = kInvalidId;
+    bool prototypeOnly = false;
+    bool canonicalInput = false;
+    std::uint32_t emissionMask = kInvalidId;
+};
+
+/** Metadata and instance accessors only; geometry views are described as spans. */
+std::string InspectGltfCatalog(const std::string& path);
+ImportedSceneV4 ImportGltfPlacements(const std::string& path);
+ImportedSceneV4 ImportGltfCanonical(const std::string& path, GltfImportSelection selection = {});
 CookedAssetV4 CookGeometryAssetV4(
     const CanonicalGeometryAsset& source,
     const GeometryCookRecipeV4& recipe,

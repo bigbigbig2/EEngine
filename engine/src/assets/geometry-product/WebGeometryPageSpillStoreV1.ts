@@ -18,6 +18,7 @@ export interface WebGeometryPageArtifactInputV1 extends WebGeometryPageSpillKeyV
   /** Optional transport digest. The store computes and verifies it when present. */
   readonly decodedPageHash128?: Uint8Array;
   readonly bytes: ArrayBuffer;
+  readonly queryBytes: ArrayBuffer;
 }
 
 export interface WebGeometryPageArtifactV1 extends WebGeometryPageSpillKeyV1 {
@@ -25,7 +26,9 @@ export interface WebGeometryPageArtifactV1 extends WebGeometryPageSpillKeyV1 {
   readonly decodedPageHash128: Uint8Array;
   /** Full SHA-256 payload checksum persisted in the artifact envelope. */
   readonly payloadChecksum: Uint8Array;
+  readonly queryChecksum: Uint8Array;
   readonly bytes: ArrayBuffer;
+  readonly queryBytes: ArrayBuffer;
 }
 
 export interface WebGeometryPageSpillEvidenceV1 {
@@ -60,9 +63,9 @@ export interface WebGeometryPageSpillStoreOptionsV1 {
   readonly maxBytes: number;
 }
 
-export const WEB_GEOMETRY_PAGE_ARTIFACT_VERSION_V1 = 1;
+export const WEB_GEOMETRY_PAGE_ARTIFACT_VERSION_V1 = 2;
 const ARTIFACT_MAGIC = new Uint8Array([0x4f, 0x45, 0x47, 0x50, 0x41, 0x47, 0x31, 0x00]);
-const ARTIFACT_HEADER_BYTES = 144;
+const ARTIFACT_HEADER_BYTES = 176;
 const INVALID_U32 = 0xffffffff;
 
 /** In-memory spill used by tests, small assets, and explicit fallback paths. */
@@ -88,11 +91,12 @@ export class MemoryWebGeometryPageSpillStoreV1 implements WebGeometryPageSpillSt
     try {
       const artifact = await normalizeArtifact(input);
       const key = pageKey(artifact);
-      const encodedBytes = encodedArtifactBytes(artifact.bytes.byteLength);
+      const encodedBytes = encodedArtifactBytes(artifact.bytes.byteLength + artifact.queryBytes.byteLength);
       const existing = this.#entries.get(key);
       if (existing !== undefined) {
         if (
           !sameBytes(existing.artifact.payloadChecksum, artifact.payloadChecksum) ||
+          !sameBytes(existing.artifact.queryChecksum, artifact.queryChecksum) ||
           !sameBytes(existing.artifact.decodedHash128, artifact.decodedHash128)
         )
           throw new Error("spill artifact key collides with a different payload or generation");
@@ -201,6 +205,7 @@ export class OpfsWebGeometryPageSpillStoreV1 implements WebGeometryPageSpillStor
         if (
           !sameKey(existing, artifact) ||
           !sameBytes(existing.payloadChecksum, artifact.payloadChecksum) ||
+          !sameBytes(existing.queryChecksum, artifact.queryChecksum) ||
           !sameBytes(existing.decodedHash128, artifact.decodedHash128)
         )
           throw new Error("OPFS spill artifact key collides with a different payload or generation");
@@ -323,6 +328,8 @@ export class OpfsWebGeometryPageSpillStoreV1 implements WebGeometryPageSpillStor
       throw error;
     }
     const file = await handle.getFile();
+    if (file.size > ARTIFACT_HEADER_BYTES + 786432)
+      throw new Error("Page artifact exceeds bounded read capacity");
     return decodeArtifact(await file.arrayBuffer());
   }
 }
@@ -355,8 +362,19 @@ export function pageSpillKeyV1(key: WebGeometryPageSpillKeyV1): string {
 async function normalizeArtifact(input: WebGeometryPageArtifactInputV1): Promise<WebGeometryPageArtifactV1> {
   assertKey(input);
   if (input.decodedHash128.byteLength !== 16) throw new RangeError("decodedHash128 must be exactly 16 bytes");
-  if (!(input.bytes instanceof ArrayBuffer) || input.bytes.byteLength !== WEB_GEOMETRY_PAGE_BYTES)
+  if (
+    !(input.bytes instanceof ArrayBuffer) ||
+    input.bytes.byteLength < 1 ||
+    input.bytes.byteLength > WEB_GEOMETRY_PAGE_BYTES
+  )
     throw new RangeError(`page artifact bytes must be exactly ${WEB_GEOMETRY_PAGE_BYTES} bytes`);
+  if (
+    !(input.queryBytes instanceof ArrayBuffer) ||
+    input.queryBytes.byteLength < 64 ||
+    input.queryBytes.byteLength > 524288
+  )
+    throw new Error("Invalid query artifact capacity");
+  const queryBytes = input.queryBytes.slice(0);
   const bytes = input.bytes.slice(0),
     checksum = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
   const decodedPageHash128 = checksum.subarray(0, 16).slice();
@@ -373,12 +391,14 @@ async function normalizeArtifact(input: WebGeometryPageArtifactInputV1): Promise
     decodedHash128: input.decodedHash128.slice(),
     decodedPageHash128,
     payloadChecksum: checksum,
-    bytes
+    queryChecksum: new Uint8Array(await crypto.subtle.digest("SHA-256", queryBytes)),
+    bytes,
+    queryBytes
   });
 }
 
 function encodeArtifact(artifact: WebGeometryPageArtifactV1): ArrayBuffer {
-  const total = ARTIFACT_HEADER_BYTES + artifact.bytes.byteLength,
+  const total = ARTIFACT_HEADER_BYTES + artifact.bytes.byteLength + artifact.queryBytes.byteLength,
     output = new Uint8Array(total),
     view = new DataView(output.buffer);
   output.set(ARTIFACT_MAGIC, 0);
@@ -393,7 +413,10 @@ function encodeArtifact(artifact: WebGeometryPageArtifactV1): ArrayBuffer {
   output.set(artifact.decodedHash128, 68);
   output.set(artifact.decodedPageHash128, 84);
   output.set(artifact.payloadChecksum, 100);
+  view.setUint32(132, artifact.queryBytes.byteLength, true);
+  output.set(artifact.queryChecksum, 136);
   output.set(new Uint8Array(artifact.bytes), ARTIFACT_HEADER_BYTES);
+  output.set(new Uint8Array(artifact.queryBytes), ARTIFACT_HEADER_BYTES + artifact.bytes.byteLength);
   return output.buffer;
 }
 
@@ -409,19 +432,30 @@ async function decodeArtifact(bytes: ArrayBuffer): Promise<WebGeometryPageArtifa
     view.getUint32(8, true) !== WEB_GEOMETRY_PAGE_ARTIFACT_VERSION_V1 ||
     header !== ARTIFACT_HEADER_BYTES ||
     total !== bytes.byteLength ||
-    payloadBytes !== WEB_GEOMETRY_PAGE_BYTES ||
-    header + payloadBytes !== total ||
-    !new Uint8Array(bytes, 132, ARTIFACT_HEADER_BYTES - 132).every((value) => value === 0)
+    payloadBytes < 1 ||
+    payloadBytes > WEB_GEOMETRY_PAGE_BYTES ||
+    view.getUint32(132, true) < 64 ||
+    view.getUint32(132, true) > 524288 ||
+    header + payloadBytes + view.getUint32(132, true) !== total ||
+    !new Uint8Array(bytes, 168, ARTIFACT_HEADER_BYTES - 168).every((value) => value === 0)
   )
     throw new Error("OPFS page artifact header is invalid");
   const productId = new Uint8Array(bytes.slice(36, 68)),
     decodedHash128 = new Uint8Array(bytes.slice(68, 84)),
     decodedPageHash128 = new Uint8Array(bytes.slice(84, 100)),
     payloadChecksum = new Uint8Array(bytes.slice(100, 132)),
-    payload = bytes.slice(header);
+    payload = bytes.slice(header, header + payloadBytes);
   const computed = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", payload));
   if (!sameBytes(computed, payloadChecksum) || !sameBytes(computed.subarray(0, 16), decodedPageHash128))
     throw new Error("OPFS page artifact payload checksum is invalid");
+  const queryChecksum = new Uint8Array(bytes.slice(136, 168));
+  if (
+    !sameBytes(
+      queryChecksum,
+      new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.slice(header + payloadBytes)))
+    )
+  )
+    throw new Error("Query artifact checksum mismatch");
   const artifact: WebGeometryPageArtifactV1 = {
     productId,
     revision: view.getUint32(20, true),
@@ -430,7 +464,9 @@ async function decodeArtifact(bytes: ArrayBuffer): Promise<WebGeometryPageArtifa
     decodedHash128,
     decodedPageHash128,
     payloadChecksum,
-    bytes: payload
+    queryChecksum,
+    bytes: payload,
+    queryBytes: bytes.slice(header + payloadBytes)
   };
   assertKey(artifact);
   return Object.freeze(artifact);
@@ -443,7 +479,9 @@ function cloneArtifact(artifact: WebGeometryPageArtifactV1): WebGeometryPageArti
     decodedHash128: artifact.decodedHash128.slice(),
     decodedPageHash128: artifact.decodedPageHash128.slice(),
     payloadChecksum: artifact.payloadChecksum.slice(),
-    bytes: artifact.bytes.slice(0)
+    queryChecksum: artifact.queryChecksum.slice(),
+    bytes: artifact.bytes.slice(0),
+    queryBytes: artifact.queryBytes.slice(0)
   });
 }
 function encodedArtifactBytes(payloadBytes: number): number {

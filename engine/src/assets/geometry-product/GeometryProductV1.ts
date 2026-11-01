@@ -14,12 +14,12 @@ import {
   hierarchyNodeMeshletCountV4,
   type GeometryAssetRecordV4,
   type GeometryGroupDirectoryV4,
-  type VertexFormatRecordV4,
+  type VertexFormatRecordV4
 } from "../GeometryAbiV4.js";
-import { validateGeometryProductQuerySection } from "./GeometryProductQuerySection.js";
+import { validateGeometryQueryIndex } from "./GeometryQueryProduct.js";
 
-export const GEOMETRY_PRODUCT_SCHEMA_VERSION = 3;
-export const GEOMETRY_PRODUCT_RUNTIME_PROFILE = "eengine-vg-v3-soa4-query3" as const;
+export const GEOMETRY_PRODUCT_SCHEMA_VERSION = 4;
+export const GEOMETRY_PRODUCT_RUNTIME_PROFILE = "eengine-vg-v4-soa4-query4" as const;
 export const GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE = 32;
 
 export type GeometryProductProducerKind = "web-runtime" | "offline-native";
@@ -31,7 +31,7 @@ export interface GeometryProductRevisionKeyV1 {
 }
 
 export interface GeometryProductDescriptorV1 {
-  readonly schemaVersion: 3;
+  readonly schemaVersion: 4;
   readonly productId: Uint8Array;
   readonly revision: number;
   readonly replaces?: GeometryProductRevisionKeyV1;
@@ -51,15 +51,15 @@ export interface GeometryProductDescriptorV1 {
   readonly bootstrapPageIds: Uint32Array;
   readonly vertexFormats: Uint8Array;
   readonly activationPageIds: Uint32Array;
-  readonly querySection: Uint8Array;
+  readonly queryIndex: Uint8Array;
 }
 
 export interface GeometryProductPageRecordV1 {
   readonly decodedHash128: Uint8Array;
   readonly firstGroup: number;
   readonly groupCount: number;
-  readonly flags: 0;
-  readonly reserved: 0;
+  readonly decodedBytes: number;
+  readonly flags: number;
 }
 
 export interface GeometryPageProductV1 {
@@ -81,6 +81,7 @@ export interface GeometryPageProductV1 {
   readonly integrity?: "decoded-sha256" | "encoded-crc32";
   /** Ownership hand-off: providers must not retain mutable aliases after return. */
   readonly bytes: ArrayBuffer;
+  readonly queryBytes: ArrayBuffer;
 }
 
 const preverifiedIntegrityPages = new WeakMap<GeometryPageProductV1, ArrayBuffer>();
@@ -106,6 +107,16 @@ export function isPageIntegrityPreverifiedV1(page: GeometryPageProductV1): boole
 /** Copy unverified provider data before awaiting a digest, so later provider
  * writes cannot change the bytes that admission validates and uploads. */
 export function snapshotUnverifiedGeometryPageV1(page: GeometryPageProductV1): GeometryPageProductV1 {
+  if (
+    !(page.bytes instanceof ArrayBuffer) ||
+    page.bytes.byteLength < 1 ||
+    page.bytes.byteLength > 262144 ||
+    !(page.queryBytes instanceof ArrayBuffer) ||
+    page.queryBytes.byteLength < 64 ||
+    page.queryBytes.byteLength > 524288
+  ) {
+    throw new RangeError("Geometry/Query page exceeds its immutable snapshot capacity");
+  }
   if (isPageIntegrityPreverifiedV1(page)) {
     return page;
   }
@@ -116,6 +127,7 @@ export function snapshotUnverifiedGeometryPageV1(page: GeometryPageProductV1): G
     decodedPageHash128:
       page.decodedPageHash128 === undefined ? undefined : new Uint8Array(page.decodedPageHash128),
     bytes: page.bytes.slice(0),
+    queryBytes: page.queryBytes.slice(0)
   });
 }
 
@@ -126,8 +138,11 @@ export interface GeometryProductRevisionSourceV1 {
   readPage(pageId: number, signal?: AbortSignal): Promise<GeometryPageProductV1>;
   /** Shared bootstrap/streaming batch reader. Priority 0 is activation/current,
    * 1 shadow/background, 2 predictive; default is 0. */
-  readPages?(pageIds: ArrayLike<number>, signal?: AbortSignal,
-    priority?: 0 | 1 | 2): Promise<readonly GeometryPageProductV1[]>;
+  readPages?(
+    pageIds: ArrayLike<number>,
+    signal?: AbortSignal,
+    priority?: 0 | 1 | 2
+  ): Promise<readonly GeometryPageProductV1[]>;
   release(): void;
 }
 
@@ -138,7 +153,7 @@ const capturedGeometrySources = new WeakSet<GeometryProductRevisionSourceV1>();
  * still owns the single release. Sharing an already captured source avoids
  * copying the same tables at each admission layer. */
 export function snapshotGeometryProductSourceV1(
-  provider: GeometryProductRevisionSourceV1,
+  provider: GeometryProductRevisionSourceV1
 ): GeometryProductRevisionSourceV1 {
   if (capturedGeometrySources.has(provider)) {
     return provider;
@@ -153,9 +168,9 @@ export function snapshotGeometryProductSourceV1(
       ? {}
       : {
           readPages: (pageIds: ArrayLike<number>, signal?: AbortSignal, priority?: 0 | 1 | 2) =>
-            provider.readPages!(pageIds, signal, priority),
+            provider.readPages!(pageIds, signal, priority)
         }),
-    release: () => provider.release(),
+    release: () => provider.release()
   });
   capturedGeometrySources.add(source);
   return source;
@@ -185,7 +200,7 @@ export class GeometryProductValidationError extends Error {
 }
 
 export function validateGeometryProductDescriptorV1(
-  descriptor: GeometryProductDescriptorV1,
+  descriptor: GeometryProductDescriptorV1
 ): GeometryProductValidationReport {
   const issues: GeometryProductValidationIssue[] = [];
   const issue = (code: string, message: string, table?: string, index?: number): void => {
@@ -193,10 +208,11 @@ export function validateGeometryProductDescriptorV1(
       code,
       message,
       ...(table === undefined ? {} : { table }),
-      ...(index === undefined ? {} : { index }),
+      ...(index === undefined ? {} : { index })
     });
   };
-  if (descriptor.schemaVersion !== 3) issue("version", "Geometry Product schemaVersion must be 3; recook source");
+  if (descriptor.schemaVersion !== 4)
+    issue("version", "Geometry Product schemaVersion must be 4; recook source");
   if (descriptor.runtimeProfile !== GEOMETRY_PRODUCT_RUNTIME_PROFILE)
     issue("profile", "unsupported Geometry Product runtime profile");
   if (
@@ -208,7 +224,7 @@ export function validateGeometryProductDescriptorV1(
   for (const [name, value] of [
     ["productId", descriptor.productId],
     ["sourceIdentityHash", descriptor.sourceIdentityHash],
-    ["recipeHash", descriptor.recipeHash],
+    ["recipeHash", descriptor.recipeHash]
   ] as const) {
     if (!(value instanceof Uint8Array) || value.byteLength !== 32)
       issue("identity", `${name} must be exactly 32 bytes`);
@@ -241,33 +257,36 @@ export function validateGeometryProductDescriptorV1(
   const view = new DataView(
     descriptor.assetRecords.buffer,
     descriptor.assetRecords.byteOffset,
-    descriptor.assetRecords.byteLength,
+    descriptor.assetRecords.byteLength
   );
   const roots = descriptor.rootNodeIds;
   const hierarchyView = new DataView(
     descriptor.hierarchyNodes.buffer,
     descriptor.hierarchyNodes.byteOffset,
-    descriptor.hierarchyNodes.byteLength,
+    descriptor.hierarchyNodes.byteLength
   );
   const groupView = new DataView(
     descriptor.groupDirectory.buffer,
     descriptor.groupDirectory.byteOffset,
-    descriptor.groupDirectory.byteLength,
+    descriptor.groupDirectory.byteLength
   );
   const pageView = new DataView(
     descriptor.pageRecords.buffer,
     descriptor.pageRecords.byteOffset,
-    descriptor.pageRecords.byteLength,
+    descriptor.pageRecords.byteLength
   );
   const activation = new Set(descriptor.activationPageIds);
   const formatView = new DataView(
     descriptor.vertexFormats.buffer,
     descriptor.vertexFormats.byteOffset,
-    descriptor.vertexFormats.byteLength,
+    descriptor.vertexFormats.byteLength
   );
   for (let at = 0; at + 16 <= descriptor.vertexFormats.byteLength; at += 16) {
-    try { decodeVertexFormatV4(formatView, at); }
-    catch (error) { issue("vertex-format", String(error), "vertexFormats", at / 16); }
+    try {
+      decodeVertexFormatV4(formatView, at);
+    } catch (error) {
+      issue("vertex-format", String(error), "vertexFormats", at / 16);
+    }
   }
 
   const bootstrap = new Set(descriptor.bootstrapPageIds);
@@ -283,7 +302,7 @@ export function validateGeometryProductDescriptorV1(
         "payload-range",
         `group ${group} payload is not aligned and wholly contained in its page`,
         "groupDirectory",
-        group,
+        group
       );
     if ((flags & ~0xff) !== 0)
       issue("flags", `group ${group} contains unknown flags`, "groupDirectory", group);
@@ -292,7 +311,7 @@ export function validateGeometryProductDescriptorV1(
         "surface-version",
         `group ${group} contains retired continuity payload; recook lean v7`,
         "groupDirectory",
-        group,
+        group
       );
     const list = pageGroups.get(page) ?? [];
     list.push(group);
@@ -300,7 +319,11 @@ export function validateGeometryProductDescriptorV1(
   }
   for (let page = 0; page < pageCount; page++) {
     const at = page * GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE;
-    if (pageView.getUint32(at + 24, true) !== 0 || pageView.getUint32(at + 28, true) !== 0)
+    if (
+      pageView.getUint32(at + 24, true) < 1 ||
+      pageView.getUint32(at + 24, true) > OEGPACK_V4_PAGE_BYTES ||
+      (pageView.getUint32(at + 28, true) & ~1) !== 0
+    )
       issue("reserved", `page ${page} flags/reserved must be zero`, "pageRecords", page);
     const first = pageView.getUint32(at + 16, true),
       count = pageView.getUint32(at + 20, true);
@@ -365,7 +388,7 @@ export function validateGeometryProductDescriptorV1(
     }
     const declaredBootstrap = descriptor.bootstrapPageIds.slice(
         bootstrapBegin,
-        bootstrapBegin + bootstrapCount,
+        bootstrapBegin + bootstrapCount
       ),
       assetBootstrap = new Set<number>();
     for (const page of declaredBootstrap) {
@@ -374,7 +397,7 @@ export function validateGeometryProductDescriptorV1(
           "bootstrap-page",
           `asset ${asset} bootstrap page is invalid`,
           "bootstrapPageIds",
-          bootstrapBegin,
+          bootstrapBegin
         );
       else {
         assetBootstrap.add(page);
@@ -390,14 +413,14 @@ export function validateGeometryProductDescriptorV1(
             "bootstrap-cut",
             `asset ${asset} bootstrap group is unreachable from its roots`,
             "groupDirectory",
-            group,
+            group
           );
         if (!assetBootstrap.has(page))
           issue(
             "bootstrap-cut",
             `asset ${asset} bootstrap group page is not declared in its cut`,
             "groupDirectory",
-            group,
+            group
           );
       }
     }
@@ -415,7 +438,7 @@ export function validateGeometryProductDescriptorV1(
     const decoded = decodeHierarchyNodeV4(hierarchyView, node * 48);
     if (
       ![...decoded.boundsSphere, ...decoded.bboxMin, ...decoded.bboxMax, decoded.maxParentError].every(
-        Number.isFinite,
+        Number.isFinite
       )
     )
       issue("finite", `hierarchy node ${node} contains non-finite values`, "hierarchyNodes", node);
@@ -432,9 +455,9 @@ export function validateGeometryProductDescriptorV1(
   }
   if (issues.length === 0) {
     try {
-      validateGeometryProductQuerySection(descriptor);
+      validateGeometryQueryIndex(descriptor);
     } catch (error) {
-      issue("query-section", error instanceof Error ? error.message : String(error), "querySection");
+      issue("query-section", error instanceof Error ? error.message : String(error), "queryIndex");
     }
   }
   return Object.freeze({ valid: issues.length === 0, issues: Object.freeze(issues) });
@@ -447,7 +470,7 @@ export function assertGeometryProductDescriptorV1(descriptor: GeometryProductDes
 
 export function decodeGeometryProductPageRecordV1(
   descriptor: GeometryProductDescriptorV1,
-  pageId: number,
+  pageId: number
 ): GeometryProductPageRecordV1 {
   if (
     !Number.isInteger(pageId) ||
@@ -458,19 +481,19 @@ export function decodeGeometryProductPageRecordV1(
   const view = new DataView(
     descriptor.pageRecords.buffer,
     descriptor.pageRecords.byteOffset + pageId * GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE,
-    GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE,
+    GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE
   );
   return Object.freeze({
     decodedHash128: descriptor.pageRecords.slice(pageId * 32, pageId * 32 + 16),
     firstGroup: view.getUint32(16, true),
     groupCount: view.getUint32(20, true),
-    flags: 0,
-    reserved: 0,
+    decodedBytes: view.getUint32(24, true),
+    flags: view.getUint32(28, true)
   });
 }
 
 export function encodeGeometryProductPageRecordsV1(
-  records: readonly GeometryProductPageRecordV1[],
+  records: readonly GeometryProductPageRecordV1[]
 ): Uint8Array {
   const bytes = new Uint8Array(records.length * GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE),
     view = new DataView(bytes.buffer);
@@ -479,13 +502,29 @@ export function encodeGeometryProductPageRecordsV1(
     bytes.set(record.decodedHash128, index * 32);
     view.setUint32(index * 32 + 16, record.firstGroup, true);
     view.setUint32(index * 32 + 20, record.groupCount, true);
+    view.setUint32(index * 32 + 24, record.decodedBytes, true);
+    view.setUint32(index * 32 + 28, record.flags, true);
   });
   return bytes;
 }
 
 export function cloneGeometryProductDescriptorV1(
-  descriptor: GeometryProductDescriptorV1,
+  descriptor: GeometryProductDescriptorV1
 ): GeometryProductDescriptorV1 {
+  const queryIndex = descriptor.queryIndex;
+  const metadataBytes =
+    descriptor.assetRecords.byteLength +
+    descriptor.rootNodeIds.byteLength +
+    descriptor.hierarchyNodes.byteLength +
+    descriptor.groupDirectory.byteLength +
+    descriptor.pageRecords.byteLength +
+    descriptor.bootstrapPageIds.byteLength +
+    descriptor.vertexFormats.byteLength +
+    descriptor.activationPageIds.byteLength +
+    queryIndex.byteLength;
+  if (queryIndex.byteLength > 32 * 1024 ** 2 || metadataBytes > 64 * 1024 ** 2) {
+    throw new RangeError("Geometry metadata snapshot exceeds capacity; partition the Product");
+  }
   return Object.freeze({
     ...descriptor,
     productId: descriptor.productId.slice(),
@@ -499,15 +538,15 @@ export function cloneGeometryProductDescriptorV1(
     bootstrapPageIds: descriptor.bootstrapPageIds.slice(),
     vertexFormats: descriptor.vertexFormats.slice(),
     activationPageIds: descriptor.activationPageIds.slice(),
-    querySection: descriptor.querySection.slice(),
+    queryIndex: queryIndex.slice(),
     ...(descriptor.replaces
       ? {
           replaces: {
             productId: descriptor.replaces.productId.slice(),
-            revision: descriptor.replaces.revision,
-          },
+            revision: descriptor.replaces.revision
+          }
         }
-      : {}),
+      : {})
   });
 }
 
@@ -532,7 +571,7 @@ export function encodeAssetRecordsV4(records: readonly GeometryAssetRecordV4[]):
       record.sourceTriangleCount,
       record.leafMeshletCount,
       record.totalMeshletCount,
-      record.flags,
+      record.flags
     ].forEach((value, field) => view.setUint32(at + 72 + field * 4, value, true));
   });
   return bytes;
@@ -565,7 +604,7 @@ export function encodeVertexFormatsV4(records: readonly VertexFormatRecordV4[]):
       record.tangentOffset,
       record.uv0Offset,
       record.uv1Offset,
-      record.colorOffset,
+      record.colorOffset
     ].forEach((value, field) => view.setUint8(at + 4 + field, value));
   });
   return bytes;
@@ -575,7 +614,7 @@ function checkByteTable(
   bytes: Uint8Array,
   stride: number,
   name: string,
-  issue: (code: string, message: string, table?: string) => void,
+  issue: (code: string, message: string, table?: string) => void
 ): void {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength % stride !== 0)
     issue("stride", `${name} byte length must be a multiple of ${stride}`, name);
@@ -594,10 +633,10 @@ function writeF32(view: DataView, at: number, values: readonly number[]): void {
 }
 
 export function hierarchyNodesFromBytes(
-  bytes: Uint8Array,
+  bytes: Uint8Array
 ): readonly ReturnType<typeof decodeHierarchyNodeV4>[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return Object.freeze(
-    Array.from({ length: bytes.byteLength / 48 }, (_, index) => decodeHierarchyNodeV4(view, index * 48)),
+    Array.from({ length: bytes.byteLength / 48 }, (_, index) => decodeHierarchyNodeV4(view, index * 48))
   );
 }

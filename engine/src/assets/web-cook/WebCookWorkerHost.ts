@@ -250,7 +250,7 @@ export class WebCookWorkerHost {
         continue;
       }
       if (event.type === "PageReady") {
-        this.#emit(event, [event.bytes]);
+        this.#emit(event, [event.bytes, event.queryBytes]);
         continue;
       }
       this.#emit(event);

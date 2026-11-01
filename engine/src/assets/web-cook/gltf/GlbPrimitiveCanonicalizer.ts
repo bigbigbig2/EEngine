@@ -21,6 +21,7 @@ import {
 } from "../wasm/WebGeometryCookerAbi.js";
 
 import { geometryAppearanceProfile } from "../../GeometryAppearanceProfile.js";
+import { compileWebCookMaterialUsage } from "../WebCookSceneSource.js";
 
 export interface GlbPrimitiveRangeReader {
   readonly signal?: AbortSignal;
@@ -87,6 +88,8 @@ export async function canonicalizeGlbPrimitiveV1(
     WEB_GEOMETRY_MESHLET_CASTS_SHADOW;
   return Object.freeze({
     materialId: unit.material.materialIndex,
+    emissionMask: compileWebCookMaterialUsage(unit.material as unknown as Readonly<Record<string, unknown>>)
+      .geometry.attributeMask,
     meshletFlags,
     attributeMask,
     generateNormals: (attributeMask & WEB_GEOMETRY_ATTRIBUTE_NORMAL) === 0,

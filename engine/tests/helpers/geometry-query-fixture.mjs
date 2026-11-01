@@ -1,111 +1,73 @@
-// Synthetic triangle descriptor metadata only. Actual cooker tests consume the
-// cooker-produced section and independently compare it with decoded pages.
+// Independent Query4 fixtures. No production serializer is used here.
 export function attachTriangleQuerySection(descriptor, payloads) {
-  descriptor.schemaVersion = 3;
-  descriptor.runtimeProfile = "eengine-vg-v3-soa4-query3";
-  Object.defineProperty(descriptor, "querySection", {
-    configurable: true,
-    enumerable: true,
-    get() {
-      const assetCount = descriptor.assetRecords.byteLength / 128;
-      const assets = new DataView(descriptor.assetRecords.buffer, descriptor.assetRecords.byteOffset);
-      const groups = new DataView(descriptor.groupDirectory.buffer, descriptor.groupDirectory.byteOffset);
-      const hierarchy = new DataView(descriptor.hierarchyNodes.buffer, descriptor.hierarchyNodes.byteOffset);
-      const groupCounts = new Map();
-      for (let at = 44; at < descriptor.hierarchyNodes.byteLength; at += 48) {
-        const word = hierarchy.getUint32(at, true);
-        if (word & 1) groupCounts.set((word >>> 1) & 0xffffff, (word >>> 25) + 1);
+  descriptor.schemaVersion = 4;
+  descriptor.runtimeProfile = "eengine-vg-v4-soa4-query4";
+  const build = () => {
+    const groups = new DataView(descriptor.groupDirectory.buffer, descriptor.groupDirectory.byteOffset);
+    const assets = new DataView(descriptor.assetRecords.buffer, descriptor.assetRecords.byteOffset);
+    const hierarchy = new DataView(descriptor.hierarchyNodes.buffer, descriptor.hierarchyNodes.byteOffset);
+    const groupCount = descriptor.groupDirectory.length / 16, pageCount = descriptor.pageRecords.length / 32;
+    const counts = new Uint32Array(groupCount).fill(1);
+    for (let at = 44; at < hierarchy.byteLength; at += 48) {
+      const word = hierarchy.getUint32(at, true);
+      if (word & 1) counts[(word >>> 1) & 0xffffff] = (word >>> 25) + 1;
+    }
+    const begins = new Uint32Array(groupCount + 1);
+    for (let g = 0; g < groupCount; g++) begins[g + 1] = begins[g] + counts[g];
+    const clusterOffset = 128 + groupCount * 64, pageOffset = clusterOffset + begins[groupCount] * 8;
+    const index = new Uint8Array(pageOffset + pageCount * 48), view = new DataView(index.buffer);
+    const put = (at, value) => view.setUint32(at, value, true);
+    [0x3449474f,4,128,index.length].forEach((value,i)=>put(i*4,value));index.set(descriptor.recipeHash,16);
+    [groupCount,begins[groupCount],pageCount,descriptor.assetRecords.length/128,128,clusterOffset,pageOffset].forEach((value,i)=>put(48+i*4,value));
+    const records=Array.from({length:pageCount},()=>[]),nextPrimitive=new Uint32Array(descriptor.assetRecords.length/128);
+    for(let g=0;g<groupCount;g++) {
+      let owner=0;
+      for(let a=0;a<nextPrimitive.length;a++)if(g>=assets.getUint32(a*128+88,true)&&g<assets.getUint32(a*128+88,true)+assets.getUint32(a*128+92,true))owner=a;
+      const page=groups.getUint32(g*16,true),offset=groups.getUint32(g*16+4,true),at=128+g*64;
+      const raw=payloads instanceof Uint8Array?payloads:payloads?.[page]?.page??payloads?.[page];
+      const source=raw&&new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+      const lod=source?.getUint8(offset+46)??0;
+      [page,owner,begins[g],counts[g],source?.getUint8(offset+47)??0,lod,groups.getUint32(g*16+12,true),source?.getUint32(offset+40,true)??0].forEach((value,i)=>put(at+i*4,value));
+      for(let axis=0;axis<3;axis++) {
+        view.setFloat32(at+32+axis*4,source?.getFloat32(offset+16+axis*4,true)??-0.5,true);
+        view.setFloat32(at+44+axis*4,source?.getFloat32(offset+28+axis*4,true)??0.5,true);
       }
-      const clusters = [], roots = [], cut = [], pages = [], records = [], children = [];
-      const primitives = [], vertices = [];
-      for (let asset = 0; asset < assetCount; asset++) {
-        let sourcePrimitive = 0;
-        let coarsePrimitive = assets.getUint32(asset * 128 + 104, true);
-        const record = [roots.length, 0, cut.length, 0, pages.length, 0, 0, 0];
-        const pageSet = new Set();
-        const begin = assets.getUint32(asset * 128 + 88, true);
-        const count = assets.getUint32(asset * 128 + 92, true);
-        const groupBegins = new Map();
-        let nextCluster = clusters.length;
-        for (let group = begin; group < begin + count; group++) {
-          groupBegins.set(group, nextCluster);
-          nextCluster += groupCounts.get(group) ?? 1;
-        }
-        const incoming = new Set();
-        for (let group = begin; group < begin + count; group++) {
-          for (let local = 0; local < (groupCounts.get(group) ?? 1); local++) {
-            const pageId = groups.getUint32(group * 16, true);
-            const payload = payloads instanceof Uint8Array ? payloads : payloads?.[pageId]?.page ?? payloads?.[pageId];
-            const source = payload && new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-            const groupAt = groups.getUint32(group * 16 + 4, true);
-            const meshletAt = groupAt + (source?.getUint32(groupAt + 48, true) ?? 64) + local * 44;
-            const refine = source?.getUint32(meshletAt + 12, true) ?? 0xffffffff;
-            const childBegin = children.length;
-            if (refine !== 0xffffffff) {
-              for (let child = 0; child < (groupCounts.get(refine) ?? 1); child++) {
-                const childId = groupBegins.get(refine) + child;
-                children.push(childId);
-                incoming.add(childId);
-              }
-            } else {
-              cut.push(clusters.length);
-              pageSet.add(pageId);
-            }
-            const bounds = [];
-            for (let axis = 0; axis < 6; axis++) {
-              const fallback = new Float32Array([axis < 3 ? -0.5 : 0.5]);
-              bounds.push(source?.getUint32(meshletAt + 20 + axis * 4, true) ??
-                new Uint32Array(fallback.buffer)[0]);
-            }
-            clusters.push([pageId, group, local, source?.getUint8(meshletAt + 1) ?? 1,
-              source?.getUint32(meshletAt + 16, true) ?? 0, source?.getUint8(groupAt + 47) ?? 0,
-              refine === 0xffffffff ? 5 : 6, asset, ...bounds,
-              refine === 0xffffffff ? 0 : source.getUint32(groupAt + 40, true),
-              childBegin, children.length - childBegin, source?.getUint8(groupAt + 46) ?? 0,
-              primitives.length, vertices.length]);
-            for (let triangle = 0; triangle < (source?.getUint8(meshletAt + 1) ?? 1); triangle++) {
-              primitives.push(refine === 0xffffffff ? sourcePrimitive++ : coarsePrimitive++);
-            }
-            for (let vertex = 0; vertex < (source?.getUint8(meshletAt) ?? 3); vertex++) {
-              vertices.push(vertices.length);
-            }
-          }
-        }
-        for (let cluster = groupBegins.get(begin); cluster < nextCluster; cluster++) {
-          if (!incoming.has(cluster)) roots.push(cluster);
-        }
-        pages.push(...[...pageSet].sort((a, b) => a - b));
-        record[1] = roots.length - record[0];
-        record[3] = cut.length - record[2];
-        record[5] = pages.length - record[4];
-        records.push(record);
+      for(let m=0;m<counts[g];m++) {
+        const ma=offset+(source?.getUint32(offset+48,true)??64)+m*44,c=begins[g]+m;
+        const fine=source?.getUint32(ma+12,true)??0xffffffff,triangles=source?.getUint8(ma+1)??1,vertices=source?.getUint8(ma)??3;
+        put(clusterOffset+c*8,fine);put(clusterOffset+c*8+4,triangles|(vertices<<16));
+        const primitive=fine===0xffffffff?nextPrimitive[owner]:assets.getUint32(owner*128+104,true)+c;
+        if(fine===0xffffffff)nextPrimitive[owner]+=triangles;
+        records[page].push([c,0,primitive,fine===0xffffffff?0:2,fine===0xffffffff?0:0xffffffff]);
       }
-      const counts = [records.length, clusters.length, children.length, roots.length, cut.length, pages.length,
-        primitives.length, vertices.length];
-      const tables = [records.flat(), clusters.flat(), children, roots, cut, pages, primitives, vertices];
-      const bytes = new Uint8Array(160 + tables.reduce((sum, table) => sum + table.length * 4, 0));
-      const view = new DataView(bytes.buffer);
-      [0x3251474f, 3, 160, bytes.length].forEach((word, index) => view.setUint32(index * 4, word, true));
-      bytes.set(descriptor.recipeHash, 16);
-      let cursor = 160;
-      for (let table = 0; table < tables.length; table++) {
-        view.setUint32(table < 6 ? 48 + table * 4 : 96 + (table - 6) * 4, counts[table], true);
-        view.setUint32(table < 6 ? 72 + table * 4 : 104 + (table - 6) * 4, cursor, true);
-        for (const word of tables[table]) {
-          view.setUint32(cursor, word, true);
-          cursor += 4;
-        }
+    }
+    const order=Array.from({length:groupCount},(_,g)=>g).sort((a,b)=>view.getUint32(128+a*64+20,true)-view.getUint32(128+b*64+20,true));
+    for(const g of order)for(let c=begins[g];c<begins[g+1];c++) {
+      const fine=view.getUint32(clusterOffset+c*8,true);if(fine===0xffffffff)continue;
+      for(let axis=0;axis<3;axis++) {
+        const low=128+g*64+32+axis*4,high=low+12;
+        view.setFloat32(low,Math.min(view.getFloat32(low,true),view.getFloat32(128+fine*64+32+axis*4,true)),true);
+        view.setFloat32(high,Math.max(view.getFloat32(high,true),view.getFloat32(128+fine*64+44+axis*4,true)),true);
       }
-      bytes.set(sha256(bytes.subarray(160)), 128);
+    }
+    const pages=records.map((rows,page)=>{
+      const bytes=new Uint8Array(64+rows.length*20),v=new DataView(bytes.buffer);
+      [0x3450514f,4,page,rows.length,bytes.length,64,bytes.length].forEach((value,i)=>v.setUint32(i*4,value,true));
+      rows.flat().forEach((value,i)=>v.setUint32(64+i*4,value,true));
+      index.set(sha256(bytes),pageOffset+page*48);put(pageOffset+page*48+32,bytes.length);put(pageOffset+page*48+36,rows.length);
       return bytes;
-    },
-  });
+    });
+    index.set(sha256(index),80);
+    return {index,pages};
+  };
+  Object.defineProperty(descriptor,"queryIndex",{configurable:true,enumerable:true,get(){return build().index;}});
+  Object.defineProperty(descriptor,"queryPages",{configurable:true,enumerable:false,get(){return build().pages;}});
   return descriptor;
 }
 
 // Browser-compatible synchronous hashing for the synthetic descriptor getter.
 // Production uses WebCrypto; this fixture must also run in browser GPU oracles.
-function sha256(input) {
+export function sha256(input) {
   const constants = new Uint32Array(64);
   const state = new Uint32Array(8);
   let primeIndex = 0;

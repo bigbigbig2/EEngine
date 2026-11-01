@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { open, readFile } from "node:fs/promises";
 import { resolve, dirname, relative, isAbsolute } from "node:path";
-import { openOegPackV4 } from "../.test-dist/assets/OegPackV4.js";
+import { openOegPackV5 } from "../.test-dist/assets/OegPackV5.js";
 import { parseOegPackSceneManifestV4 } from "../.test-dist/assets/geometry-product/OegPackSceneManifestV4.js";
 import { readImageTextureDirectory, imageTextureHash } from "../.test-dist/assets/ImageTextureProduct.js";
 
@@ -19,14 +19,16 @@ function localPath(base, uri) {
 
 const directory = resolve(process.argv[2] ?? ".local/models/bistro-cooked");
 const geometryOnly = process.argv.includes("--geometry-only");
-const materials = geometryOnly ? null : JSON.parse(await readFile(resolve(directory, "scene.materials.json")));
+const materials = geometryOnly
+  ? null
+  : JSON.parse(await readFile(resolve(directory, "scene.materials.json")));
 const sceneBytes = await readFile(localPath(directory, materials?.geometryManifest ?? "scene.oescene"));
 const scene = parseOegPackSceneManifestV4(sceneBytes);
 const packs = [];
 for (const reference of scene.packs) {
   const file = await open(localPath(directory, reference.uri), "r");
   try {
-    const pack = await openOegPackV4({
+    const pack = await openOegPackV5({
       async read(offset, length) {
         const bytes = new Uint8Array(length);
         let read = 0;
@@ -67,7 +69,9 @@ if (geometryOnly) {
     identities = new Set(),
     receipts = [];
   const byUri = new Map();
-  const targets = {}, codecs = {}, objects = new Map();
+  const targets = {},
+    codecs = {},
+    objects = new Map();
   let payloadBytes = 0,
     packageBytes = 0;
   for (const entry of materials.products) {
@@ -88,7 +92,10 @@ if (geometryOnly) {
     assert.equal(search.report.selected.evaluation.inputHash, entry.identity);
     assert.equal(search.report.selected.accepted, true);
     assert.equal(search.report.selected.evaluation.hardSemantics, true);
-    assert.equal(search.report.rows.length, product.planes.some((plane) => plane.mode === "virtual") ? 60 : 20);
+    assert.equal(
+      search.report.rows.length,
+      product.planes.some((plane) => plane.mode === "virtual") ? 60 : 20
+    );
     images.add(receipt.imageIndex);
     identities.add(entry.identity);
     receipts.push(receipt);
@@ -119,7 +126,11 @@ if (geometryOnly) {
     if (!binding) continue;
     const metadata = byUri.get(binding.uri);
     assert.ok(metadata, "MASK image binding is absent from its product catalog");
-    assert.ok(metadata.planes.some((plane) => plane.semantic === "exact-r" && plane.target === "r8" && plane.mode === "resident"));
+    assert.ok(
+      metadata.planes.some(
+        (plane) => plane.semantic === "exact-r" && plane.target === "r8" && plane.mode === "resident"
+      )
+    );
   }
   console.log(
     JSON.stringify(
@@ -138,8 +149,7 @@ if (geometryOnly) {
           objectBytes: [...objects.values()].reduce((sum, bytes) => sum + bytes.length, 0),
           wallMsSum: receipts.reduce((sum, receipt) => sum + receipt.wallMs, 0)
         },
-        runtimeContract:
-          "Schema4 image/exact items; GPU encodes final BC; browser consumption is an E5 check"
+        runtimeContract: "Schema4 image/exact items; GPU encodes final BC; browser consumption is an E5 check"
       },
       null,
       2

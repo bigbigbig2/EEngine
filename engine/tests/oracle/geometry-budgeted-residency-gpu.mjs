@@ -797,7 +797,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
     // dirty count. This test needs caster work on every pressure tick.
     const shadowAllocation = buffer(48);
     // One real mip5 page at world (0, 0); its caster domain intersects the fixture.
-    const coarsePage = 16384 + 4096 + 1024 + 256 + 64;
+    const coarsePage = 64 * 64;
     device.queue.writeBuffer(
       shadowAllocation,
       0,
@@ -829,14 +829,20 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
       },
       virtualGeometry: runtime.bindings(),
       streamingRuntime: streaming,
-      shadowFrame: { generation: 1, lightView: identity, clipOriginExtent: [[-2, -2, 4, 1]] }
+      shadowFrame: { generation: 1, lightView: identity, clipOriginExtent: [[-2, -2, 4, 4 / (64 * 64)]] }
     };
-    await shadowOwner.preparePipelines({ ...shadowJob.runtime, virtualGeometry: shadowJob.virtualGeometry });
+    await shadowOwner.preparePipelines({ product: true, hierarchyMaxDepth: shadowJob.runtime.hierarchyMaxDepth });
+    const shadowMain = { key: {
+      runtime: shadowJob.runtime, assetEpoch: 1, sceneResourceEpoch: 1,
+      activeSlots, instanceCount: 2, maxHierarchyDepth: 0,
+      traversalCapacity: 12, visibleClusterCapacity: 12,
+      virtualProductGeneration: 1, virtualProductBankCount: 4, virtualProductBindingEpoch: "fixture-1",
+      meshletWorkCandidateCapacity: 12, meshletWorkCompactionPath: "portable",
+      frameGeometryBudget: { workCapacity: 12, filteredWorkCapacity: 12, vertexCapacity: 36, triangleCapacity: 12, maxBytes: 4096 }
+    } };
     const shadowPrepared = shadowOwner.prepare(
       shadowJob,
-      {
-        key: { traversalCapacity: 12, meshletWorkCandidateCapacity: 12 }
-      },
+      shadowMain,
       camera,
       {
         destroyAfterGpuDone() {
@@ -1011,7 +1017,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
     const beforeReplacement = frameInstances.allocatedBytes;
     const replaced = shadowOwner.prepare(
       shadowJob,
-      { key: { traversalCapacity: 12, meshletWorkCandidateCapacity: 12 } },
+      { key: { ...shadowMain.key, assetEpoch: 2 } },
       camera,
       retirement
     );

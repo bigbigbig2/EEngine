@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { encodePng } from "../../tools/extreme-web-asset/cook.mjs";
 import { NATIVE_COOKER_PATH } from "../../tools/native-compiler.mjs";
-import { selectedSceneNodes } from "../../tools/offline-scene-semantics.mjs";
+import { readOfflineCatalog } from "../../tools/offline-asset-catalog.mjs";
 import { cookRangeScene } from "../../tools/cook-range-gltf-scene.mjs";
 import { gltfTextureSourceIndex } from "../../.test-dist/loaders/gltf/GltfTextureSource.js";
 import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook.js";
@@ -118,9 +118,7 @@ function offline(input,output) {return spawnSync(process.execPath,[resolve("engi
 
 test("Native, range and ordinary offline import select one scene and preserve the unassigned default material", async () => {
   const root=await mkdtemp(join(tmpdir(),"cook-scenes-")),fixture=sourceFixture();
-  assert.deepEqual(selectedSceneNodes(fixture.document).nodes,[0]);
   delete fixture.document.scene;
-  assert.deepEqual(selectedSceneNodes(fixture.document).nodes,[0]);
   for(const scene of[0,1]) {
     fixture.document.scene=scene;const input=join(root,`scene${scene}.glb`),output=join(root,`native${scene}`);
     await writeGlb(input,fixture.document,fixture.bin);
@@ -137,17 +135,20 @@ test("Native, range and ordinary offline import select one scene and preserve th
   const rangeOut=join(root,"range");const result=await cookRangeScene({input:join(root,"scene.gltf"),output:rangeOut});
   assert.equal(result.source.meshes,1);assert.equal(result.source.triangles,2);
   assert.deepEqual(JSON.parse(await readFile(join(rangeOut,"scene.materials.json"))).instanceMaterials,[1]);
-  fixture.document.scenes[0].nodes=[0,0];assert.throws(()=>selectedSceneNodes(fixture.document),/repeated/);
+  fixture.document.scenes[0].nodes=[0,0];
+  await writeGlb(input,fixture.document,fixture.bin);
+  await assert.rejects(readOfflineCatalog(input), /repeated|cycle/i);
   const instanced=sourceFixture();
   instanced.document.extensionsUsed=["EXT_mesh_gpu_instancing"];
   instanced.document.extensionsRequired=["EXT_mesh_gpu_instancing"];
   instanced.document.nodes[0].extensions={EXT_mesh_gpu_instancing:{attributes:{TRANSLATION:0}}};
-  assert.throws(()=>selectedSceneNodes(instanced.document),/Offline EXT_mesh_gpu_instancing/);
   const instancedInput=join(root,"instanced.glb");await writeGlb(instancedInput,instanced.document,instanced.bin);
-  const rejected=spawnSync(NATIVE_COOKER_PATH,[instancedInput,"--out",join(root,"instanced-native"),"--threads","1"],{encoding:"utf8",windowsHide:true});
-  assert.equal(rejected.status,1);assert.match(rejected.stderr,/Offline EXT_mesh_gpu_instancing/);
-  const rejectedOffline=offline(instancedInput,join(root,"instanced-offline"));
-  assert.equal(rejectedOffline.status,1);assert.match(rejectedOffline.stderr,/Offline EXT_mesh_gpu_instancing/);
+  const catalog=await readOfflineCatalog(instancedInput);
+  assert.equal(catalog.placements.length,4);
+  const accepted=offline(instancedInput,join(root,"instanced-offline"));
+  assert.equal(accepted.status,0,accepted.stderr);
+  const scene=JSON.parse(await readFile(join(root,"instanced-offline","scene.oescene")));
+  assert.equal(scene.assets.length,1);assert.equal(scene.instances.length,4);
 });
 
 test("offline extension-only and fallback Basis sources decode selected KTX; unsupported MIME is explicit", async () => {

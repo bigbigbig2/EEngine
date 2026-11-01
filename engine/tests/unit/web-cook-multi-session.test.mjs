@@ -4,7 +4,7 @@ import test from "node:test";
 const { WebCookBudgetLedger } = await import("../../.test-dist/assets/web-cook/WebCookBudget.js");
 const { WebCookClient } = await import("../../.test-dist/assets/web-cook/WebCookClient.js");
 
-const PAGE_BYTES = 262144;
+const PAGE_BYTES = 786432;
 
 class FakeWorker {
   constructor() {
@@ -102,14 +102,14 @@ test("multi-session Web Cook pressure stays within shared source/WASM/output cap
   assert.equal(ledger.evidence().backpressureEvents, 2);
 
   workers[0].emitMessage({
-    protocolVersion: 1,
+    protocolVersion: 2,
     sessionId: "pressure-0",
     sessionGeneration: 1,
     type: "SceneCatalogReady",
     catalog: catalog(1024),
   });
   workers[1].emitMessage({
-    protocolVersion: 1,
+    protocolVersion: 2,
     sessionId: "pressure-1",
     sessionGeneration: 1,
     type: "SceneCatalogReady",
@@ -133,7 +133,7 @@ test("multi-session Web Cook pressure stays within shared source/WASM/output cap
   assert.equal(ledger.evidence().activeSessions, 2);
   assert.equal(ledger.evidence().waitingSessions, 1);
   workers[3].emitMessage({
-    protocolVersion: 1,
+    protocolVersion: 2,
     sessionId: "pressure-3",
     sessionGeneration: 1,
     type: "SceneCatalogReady",

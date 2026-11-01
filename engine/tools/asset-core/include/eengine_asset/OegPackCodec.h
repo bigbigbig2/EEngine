@@ -27,5 +27,6 @@ void DecodeRecordV4(const std::uint8_t* in, VertexFormatRecordV4* value);
 void DecodeRecordV4(const std::uint8_t* in, GroupHeaderV4* value);
 void DecodeRecordV4(const std::uint8_t* in, MeshletHeaderV4* value);
 void DecodeRecordV4(const std::uint8_t* in, std::uint32_t* value);
+void DecodeRecordV4(const std::uint8_t* in, float* value);
 
 }  // namespace eengine::asset

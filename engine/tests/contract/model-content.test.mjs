@@ -397,14 +397,14 @@ test(
     assert.notEqual(p1.bytes, p2.bytes);
     structuredClone(p1.bytes, { transfer: [p1.bytes] });
     assert.equal(p1.bytes.byteLength, 0);
-    assert.equal(p2.bytes.byteLength, 262144);
+    assert.equal(p2.bytes.byteLength, new DataView(r2.descriptor.pageRecords.buffer).getUint32(24, true));
     one.release();
     await assert.rejects(r1.readPage(0), /released/);
     await two.settled;
     workers[0]();
     near(new Uint8Array((await asset.readImageSource(0)).bytes), [1, 2, 3, 4]);
     const replay = await r2.readPage(0);
-    assert.equal(replay.bytes.byteLength, 262144);
+    assert.equal(replay.bytes.byteLength, p2.bytes.byteLength);
     assert.equal(asset.definition.nodes.length, 3);
     assert.equal(asset.definition.primitives.length, 2);
     assert.equal(a.nodeHandleCount, 0);
@@ -489,7 +489,7 @@ test("shared IO cancellation is per reader, retries get fresh owned output and v
       maxConcurrentWorkers: 1,
       maxSourceBytes: 1024,
       maxWasmBytes: 1024,
-      maxOutputBytes: 262144,
+      maxOutputBytes: 786432,
       maxQueuedEvents: 8
     },
     source: {
@@ -505,7 +505,7 @@ test("shared IO cancellation is per reader, retries get fresh owned output and v
   for (const listener of workers)
     listener({
       data: {
-        protocolVersion: 1,
+        protocolVersion: 2,
         sessionId: "image",
         sessionGeneration: 1,
         type: "SceneCatalogReady",
@@ -749,7 +749,7 @@ test(
         },
         disposeArtifacts: async () => ({ currentBytes: 0 })
       });
-      const header = { protocolVersion: 1, sessionId: "cancel-worker", sessionGeneration: 1 };
+      const header = { protocolVersion: 2, sessionId: "cancel-worker", sessionGeneration: 1 };
       await host.receive({
         ...header,
         type: "CreateSession",
@@ -763,7 +763,7 @@ test(
           maxQueuedEvents: 64
         }
       });
-      await host.receive({ ...header, type: "GrantOutputCredits", blockCount: 2, bytes: 2 * 262144 });
+      await host.receive({ ...header, type: "GrantOutputCredits", blockCount: 2, bytes: 2 * 786432 });
       const opening = host.receive({
         ...header,
         type: "OpenSource",

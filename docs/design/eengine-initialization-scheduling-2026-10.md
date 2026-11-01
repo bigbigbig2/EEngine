@@ -8,7 +8,7 @@ verifies:
     - engine/src/render/SceneRefinement.ts
     - engine/src/gpu/GpuNativeMaterialScene.ts
     - engine/src/assets/AssetLoadBatch.ts
-    - engine/src/assets/OegPackV4.ts
+    - engine/src/assets/OegPackV5.ts
     - engine/src/assets/ImageTextureSource.ts
     - engine/src/assets/RuntimeAssetPackage.ts
     - engine/src/assets/RuntimeAssetManifestV2.ts

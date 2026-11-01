@@ -12,6 +12,7 @@ import {
 import type { WebCookSceneCatalogSnapshot } from "./WebCookClient.js";
 import type { VirtualGeometryGeometryProfile } from "../../gpu/GpuRenderWorld.js";
 import { OEGPACK_V4_ASSET_STRIDE } from "../GeometryAbiV4.js";
+import { compileMaterialUsage, type MaterialUsage } from "../MaterialUsage.js";
 
 export type WebCookSceneSourceOptions = VirtualGeometrySceneSourceOptionsV1 & {
   /** Map geometry and instances without reading authored images or materials. */
@@ -314,6 +315,30 @@ function sceneAssetIndices(
   )
     throw new Error("The Web Cook Product sceneAssetIndices do not identify catalog primitives");
   return values;
+}
+
+/** Metadata-only counterpart of readWebCookMaterials. The same authored
+ * material and UV lowering determines emission; no image or GPU work occurs. */
+export function compileWebCookMaterialUsage(value: Readonly<Record<string, unknown>>): MaterialUsage {
+  const material = createMaterial(value);
+  const indices = new Map<Texture, number>();
+  const slots = [
+    ["baseColorTexture", "texture_albedo", "base_color"],
+    ["normalTexture", "texture_normal", "normal"],
+    ["metallicRoughnessTexture", "texture_orm", "orm"],
+    ["occlusionTexture", "texture_occlusion", "occlusion"],
+    ["emissiveTexture", "texture_emissive", "emissive"]
+  ] as const;
+  for (const [name, property, role] of slots) {
+    if (material.is_unlit && name !== "baseColorTexture") continue;
+    const slot = value[name] as Readonly<Record<string, unknown>> | undefined;
+    if (!slot) continue;
+    const texture = new Texture();
+    indices.set(texture, requireTextureIndex(slot, name));
+    material[property] = texture;
+    applyUv(material, role, slot);
+  }
+  return compileMaterialUsage([material], (texture) => indices.get(texture)!);
 }
 
 function createMaterial(value: Readonly<Record<string, unknown>>): StandardMaterial {

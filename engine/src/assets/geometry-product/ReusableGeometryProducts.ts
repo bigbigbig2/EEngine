@@ -124,7 +124,8 @@ export class ReusableGeometryProducts {
                   pageId,
                   decodedHash128: artifact.decodedHash128,
                   decodedPageHash128: artifact.decodedPageHash128,
-                  bytes: artifact.bytes
+                  bytes: artifact.bytes,
+                  queryBytes: artifact.queryBytes
                 });
               } finally {
                 owner.#activeReads--;

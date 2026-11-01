@@ -39,7 +39,7 @@ export interface GeometryCookRecipeV4 {
   readonly pageCodecPolicy: "zstd-9-15-19-or-raw";
   readonly vertexProfileVersion: "static-pbr-soa-f32-v8";
   readonly positionQuantization: "float32-object-space";
-  readonly queryProfile: "shared-meshlet-source-remap-cut-v3";
+  readonly queryProfile: "paged-group-graph-source-correspondence-v4";
   readonly bootstrapGeometryBudgetBytes: number;
   readonly bootstrapBudgetPolicy: "scene-decoded-payload-hard-fail-v1";
   readonly deterministicSeed: number;
@@ -72,12 +72,12 @@ export function createGeometryCookRecipeV4(input: Partial<GeometryCookRecipeV4> 
     pageCodecPolicy: "zstd-9-15-19-or-raw",
     vertexProfileVersion: "static-pbr-soa-f32-v8",
     positionQuantization: "float32-object-space",
-    queryProfile: "shared-meshlet-source-remap-cut-v3",
+    queryProfile: "paged-group-graph-source-correspondence-v4",
     bootstrapGeometryBudgetBytes: 64 * 1024 * 1024,
     bootstrapBudgetPolicy: "scene-decoded-payload-hard-fail-v1",
     deterministicSeed: 0,
     floatMode: "ieee754-nearest-no-fast-math",
-    ...input,
+    ...input
   };
   if (
     recipe.recipeVersion !== 4 ||
@@ -96,7 +96,7 @@ export function createGeometryCookRecipeV4(input: Partial<GeometryCookRecipeV4> 
     recipe.simplifyTargetRatio,
     1,
     true,
-    "simplifyFailureRatio",
+    "simplifyFailureRatio"
   );
   if (
     recipe.hierarchyFanout !== 8 ||
@@ -104,7 +104,7 @@ export function createGeometryCookRecipeV4(input: Partial<GeometryCookRecipeV4> 
     recipe.pagePackingAlgorithmVersion !== "tier-locality-bounded-best-fit-16-v1" ||
     recipe.pageCodecPolicy !== "zstd-9-15-19-or-raw" ||
     recipe.positionQuantization !== "float32-object-space" ||
-    recipe.queryProfile !== "shared-meshlet-source-remap-cut-v3" ||
+    recipe.queryProfile !== "paged-group-graph-source-correspondence-v4" ||
     recipe.bootstrapBudgetPolicy !== "scene-decoded-payload-hard-fail-v1"
   )
     throw new RangeError("Geometry V4 ABI constants cannot be specialized per pack");
@@ -113,7 +113,7 @@ export function createGeometryCookRecipeV4(input: Partial<GeometryCookRecipeV4> 
     recipe.simplifyTargetRatio,
     1,
     true,
-    "simplifyUpdateFailureRatio",
+    "simplifyUpdateFailureRatio"
   );
   assertFiniteInRange(recipe.minimumLodReduction, 0, 1, true, "minimumLodReduction");
   if (!Number.isFinite(recipe.attributeErrorScale) || recipe.attributeErrorScale < 1)
@@ -153,7 +153,7 @@ export function geometryCookRecipeV4Key(recipe: GeometryCookRecipeV4): string {
     simplifyTargetRatio: canonicalRecipeF32(recipe.simplifyTargetRatio),
     simplifyUpdateFailureRatio: canonicalRecipeF32(recipe.simplifyUpdateFailureRatio),
     simplifyWithUpdate: recipe.simplifyWithUpdate,
-    vertexProfileVersion: recipe.vertexProfileVersion,
+    vertexProfileVersion: recipe.vertexProfileVersion
   });
 }
 
@@ -267,7 +267,7 @@ export function createGeometryCookRecipe(input: GeometryCookRecipeInput = {}): G
     simplificationTargetRatio,
     1,
     true,
-    "simplificationFailureRatio",
+    "simplificationFailureRatio"
   );
   assertIntegerInRange(hierarchyTargetFanout, 2, 32, "hierarchyTargetFanout");
   assertIntegerInRange(hierarchyMaxDepth, 1, 64, "hierarchyMaxDepth");
@@ -290,7 +290,7 @@ export function createGeometryCookRecipe(input: GeometryCookRecipeInput = {}): G
   }
   if (vertexQuantizationBits !== expectedQuantizationBits || vertexQuantizationRange !== "source-bounds") {
     throw new RangeError(
-      `${vertexProfile} requires ${expectedQuantizationBits}-bit source-bounds position quantization`,
+      `${vertexProfile} requires ${expectedQuantizationBits}-bit source-bounds position quantization`
     );
   }
   if (missingAttributePolicy !== "preserve-optional") {
@@ -336,7 +336,7 @@ export function createGeometryCookRecipe(input: GeometryCookRecipeInput = {}): G
     nonManifoldPolicy,
     nonManifoldEdgeThreshold,
     deterministicSeed,
-    floatingPointMode: "ieee754-nearest-no-fast-math",
+    floatingPointMode: "ieee754-nearest-no-fast-math"
   });
 }
 
@@ -368,7 +368,7 @@ export function geometryCookRecipeKey(recipe: GeometryCookRecipe): string {
     nonManifoldPolicy: recipe.nonManifoldPolicy,
     nonManifoldEdgeThreshold: recipe.nonManifoldEdgeThreshold,
     deterministicSeed: recipe.deterministicSeed,
-    floatingPointMode: recipe.floatingPointMode,
+    floatingPointMode: recipe.floatingPointMode
   });
 }
 
@@ -383,7 +383,7 @@ function assertFiniteInRange(
   minimum: number,
   maximum: number,
   inclusive: boolean,
-  name: string,
+  name: string
 ): void {
   const inRange = inclusive ? value >= minimum && value <= maximum : value > minimum && value < maximum;
   if (!Number.isFinite(value) || !inRange) {

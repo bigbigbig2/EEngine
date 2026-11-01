@@ -7,7 +7,9 @@ verifies:
     - docs/porting/renderer.md
     - engine/tools/cook-offline-scene.mjs
     - engine/tools/cook-range-gltf-scene.mjs
-    - engine/tools/offline-scene-semantics.mjs
+    - engine/tools/offline-asset-catalog.mjs
+    - engine/tools/compile-offline-geometry.mjs
+    - engine/tools/asset-compiler-store.mjs
     - engine/src/loaders/gltf/GltfTextureSource.ts
     - engine/tests/contract/offline-cook-semantics.test.mjs
     - engine/tests/contract/geometry-query-necessity.test.mjs
@@ -21,6 +23,10 @@ verifies:
     - engine/tools/web-geometry-cooker
     - engine/tools/extreme-web-asset
     - engine/src/assets
+    - engine/src/assets/OegPackV5.ts
+    - engine/src/assets/AssetBlocks.ts
+    - engine/src/assets/MaterialUsage.ts
+    - engine/src/assets/geometry-product/GeometryQueryProduct.ts
     - engine/src/material
     - engine/src/loaders/loadProductModel.ts
     - engine/src/loaders/gltf/streaming/GlbSceneCatalog.ts
@@ -38,7 +44,7 @@ verifies:
 
 # EEngine Offline Asset Compiler：执行计划与研究记录
 
-配套唯一[设计](../design/eengine-offline-asset-compiler-2026-11.md)。源码基线`bc50a6398d1328c959c13d8373aa3defaf910293`，2026-11-01。**用户已连续授权P0-1与P0-2；两单元实现和必要检查完成，实际结果分别见§15、§16。当前停在P1-1之前，P1/P2未启动，P3仍为后续模块边界。** 当前生产仍为OEGPACK4 / Geometry Product schema3 / Query section3 / WebCook ABI7 / Image schema4；Image新增线性`data-rgba`语义，受影响旧错误图片必须重新Cook。未授权提交/部署或全场recook。
+配套唯一[设计](../design/eengine-offline-asset-compiler-2026-11.md)。研究源码基线`bc50a6398d1328c959c13d8373aa3defaf910293`，2026-11-01；P0-1/2已完成并提交为`d2d71600`，结果分别见§15、§16。用户随后授权连续实现P1-1、P1-2、P1-3；三单元已完成必要接线与集中检查，结果见[§17](#p1-results)，当前停在P1-4边界。稳定生产合同为OEGPACK5 / Geometry Product schema4 / Query4 / WebCook ABI8 / Image schema4；旧产物要求重新Cook，不提供永久兼容桥。未授权部署或全场recook。
 
 原局部Cook设计与C1–C4计划由本对文档吸收并删除；来源合并到[同一账本](../porting/renderer.md#offline-asset-compiler-research-2026-11-01)，不保留旧文件redirect或另一份progress。已有图片传输Runtime的实施结果/失败继续属于[原执行记录](eengine-extreme-web-asset-compression-execution-2026-10.md)，未来Compiler目标和P0–P3由此处维护，不能恢复旧BC产品或把AVIF永久锁成唯一Offline候选。
 
@@ -92,7 +98,7 @@ P0-1 Accounting + Remarks ── P0-2 Correctness / consumer oracles
 
 ## 3. P0-2：语义缺陷与消费者必要性基线
 
-**状态：已实现并完成本单元必要检查，字段审计、原失败、成本与未覆盖项见§16；未推进P1-1。**
+**状态：已实现并完成本单元必要检查，字段审计、原失败、成本与未覆盖项见§16；P0-2关闭时未推进P1-1，随后获授权的P1结果见§17。**
 
 **触及源码**：`PcMaterialTextures/materialTextureSemantic`、`StandardAppearanceGraph`、`ImageTextureCook::canonicalize`、offline texture source选择、`gltfTextures`、Importer选scene、QuerySection/ResidentAttributes/Cut/Directory及SCGI shaders。
 
@@ -309,7 +315,7 @@ Architecture review确认：唯一发布闭包枚举owner、单一report owner�
 - [AVIF profile](../../engine/tools/extreme-web-asset/native-profiles.mjs)为data-rgba保留线性444/10-bit与`qalpha`；[metrics](../../engine/tools/extreme-web-asset/metrics.mjs)和[search](../../engine/tools/extreme-web-asset/search.mjs)增加A max/mean/P95必需指标，[GPU评价](../../engine/tools/extreme-web-asset/gpu-evaluate.mjs)的specular探针读取A。data alpha沿现有线性数据mip filter，不套color opacity加权。High仍为既有最终GPU donor-relative合同，普通shading alpha不是无损R8承诺。
 - [GltfTextureSource](../../engine/src/loaders/gltf/GltfTextureSource.ts)成为普通glTF、load-image selection、GLB Range Catalog和offline的共享选择函数：Basis source优先，其次WebP，再普通source；已声明的优先source缺失/非法时拒绝，不偷偷回退。Offline检查Basis所选GLB image的`image/ktx2`，PNG/JPEG/WebP继续用Sharp，KTX2复用[现有importer](../../engine/src/assets/codec/ImageTextureKtxImport.ts)及固定libktx/BC只读decoder；unsupported decoder明确拒绝。
 - KTX importer只增加资源读取注入，浏览器仍fetch，Offline读取同一vendor文件且核hash；保留所有已提供mips，缺尾层由原canonical resampler补齐。Decoder资源和wrapper指纹进入canonical工具身份；维持既有2D、最大2048、format/transfer和96MiB native decode准入约束，不声称任意KTX支持、直接BC上传或新decoder移植。
-- [Native importer](../../engine/tools/asset-core/src/import/GltfImporter.cpp)只解码选定scene可达mesh，只输出可达node；scene缺省为首scene，保留原node顺序。[offline helper](../../engine/tools/offline-scene-semantics.mjs)对齐此成员域，离线primitive binding和source统计不混入其它scene/unused node；[range入口](../../engine/tools/cook-range-gltf-scene.mjs)完整任务选择只取可达mesh。未绑定material的reachable primitive追加并引用真实默认`{}`材质，不再误用已创作的material 0。
+- [Native importer](../../engine/tools/asset-core/src/import/GltfImporter.cpp)只解码选定scene可达mesh，只输出可达node；scene缺省为首scene，保留原node顺序。[offline helper](../../engine/tools/offline-asset-catalog.mjs)对齐此成员域，离线primitive binding和source统计不混入其它scene/unused node；[range入口](../../engine/tools/cook-range-gltf-scene.mjs)完整任务选择只取可达mesh。未绑定material的reachable primitive追加并引用真实默认`{}`材质，不再误用已创作的material 0。
 
 OEGPACK4 / Geometry schema3 / Query3 / Web ABI7 / Image schema4布局及GPU ABI均未改；Image合法semantic集合扩展，recipe本来包含semantic，任务key包含semantic/exact/address，受影响specular/coverage任务因此不能命中旧错误语义目录。旧错图要求recook，不提供旧输出adapter。Native binary/source hash改变使旧geometry checkpoint失效，原始GLB/source identity不因这些修复被冒充相同产物。
 
@@ -321,7 +327,7 @@ OEGPACK4 / Geometry schema3 / Query3 / Web ABI7 / Image schema4布局及GPU ABI�
 
 | 字段/语义 | 直接消费者与实际作用 | Leaf required | Coarse required / 分类 | 后续决策约束 |
 | --- | --- | --- | --- | --- |
-| header/version/recipe、queryContentHash | [QuerySection](../../engine/src/assets/geometry-product/GeometryProductQuerySection.ts)、descriptor/admission、Worker resident receipt：结构/整内容身份，先于页上传 | 必需 | 必需 | 将来root认证chunk目录、chunk各验hash；不能只验证geometry hash |
+| header/version/recipe、queryContentHash | [QuerySection](../../engine/src/assets/geometry-product/GeometryQueryProduct.ts)、descriptor/admission、Worker resident receipt：结构/整内容身份，先于页上传 | 必需 | 必需 | 将来root认证chunk目录、chunk各验hash；不能只验证geometry hash |
 | asset范围、source triangle/count、cluster flags | QuerySection完整覆盖、leaf primitive bijection、Cut coverage-critical判定 | 必需 | 必需；leaf/approximate等可Derived | 保留原primitive身份域，不把coarse identity误当leaf ID |
 | page/group/local meshlet、triangle count、format | [ResidentAttributes](../../engine/src/assets/geometry-product/GeometryProductResidentAttributes.ts)与页header/count交叉校验；[Directory](../../engine/src/gpu/GeometryQueryDirectory.ts)生成GPU地址 | 必需 | 必需语义；部分Derived | page association和format必须可重建且联合校验，关GI也不能删除Query依赖 |
 | material domain/slot | ResidentAttributes校验meshlet material；Directory保留记录，query source/native coverage消费实际材质绑定 | 必需语义 | 必需语义；可用表/Derived | 将来拆concrete material identity不等于删material binding/domain正确性 |
@@ -363,4 +369,46 @@ OEGPACK4 / Geometry schema3 / Query3 / Web ABI7 / Image schema4布局及GPU ABI�
 
 Architecture review：producer→semantic→recipe→image target→transcoder→真实材质消费闭合；覆盖请求有唯一图语义，source选择有共享函数。Loader没有长期GPU资源，现有TextureResidency/VT/ScenePublication仍唯一owner；未增加submit、稳定帧扫描、第二套Runtime、CAS/新codec或格式bridge。Query必要性矩阵不等于字段已删除；实例显式拒绝不等于实例能力实现。
 
-没有全场Zorah/Venice/Dungeon recook、WASM重生成、整Renderer画面/组合生命周期/跨codec性能或High全资产重新资格；既有Dungeon包身份失败仍按§15保存。本轮结果仅提升上述小输入语义与真实材质消费证据，不授予完整画质/部署/性能adoption。**P0-2完成，停在P1-1之前。**
+没有全场Zorah/Venice/Dungeon recook、整Renderer画面/组合生命周期/跨codec性能或High全资产重新资格；既有Dungeon包身份失败仍按§15保存。本轮结果仅提升上述小输入语义与真实材质消费证据，不授予完整画质/部署/性能adoption。**P0-2完成，停在P1-1之前。**
+
+<a id="p1-results"></a>
+## 17. P1-1～P1-3实施结果（2026-11-01）
+
+### 17.1 当前源码事实与原子切换
+
+P1-1 将 `offline-asset-catalog.mjs` 作为两条离线入口的唯一成员与实例解释 owner；Native `GltfImporter.cpp` 负责选定 scene 可达域、普通共享 mesh、`EXT_mesh_gpu_instancing` 的 TRS accessor、父矩阵组合和 source mapping。BYTE/SHORT normalized quaternion、sparse/stride/meshopt view、负/零/非均匀 scale、shear carrier 和有界 placement/source spans 已进入同一 Catalog。自定义 instance columns 显式拒绝，未把“支持 WebCook”写成 Native 能力。primitive action 以 `(mesh, primitive)` 显式绑定，不依赖 node/loop 顺序；严格 Runtime scene manifest 不携带 `sourceNode/sourceMesh/material`，这些溯源字段写入独立 `source-map.json`。
+
+P1-2 增加 `AssetCompilerStore`：canonical JSON → ActionKey → immutable SHA-256 blob → receipt，含原子临时文件、fsync、跨进程 PID lock、死 owner 二次确认、损坏 blob/receipt fail-closed、取消/失败工作目录保留和 materialize 校验。Canonical Primitive import action 与 LOD/Product action 分离；raw glTF、external glTF 和 meshopt 输入在解码后的 canonical blob 汇合，后续 LOD action 可复用。`MaterialUsage.ts` 使用现有 Appearance graph，记录 readMask、transfer、normal/coverage、UV/sampler/transform 和 Geometry attribute emission mask；Optimization Remarks 会说明 retained/eliminated attribute 与 prototype reuse。Image canonical decode/mip 两阶段和 Extreme quality evaluation 已接到同一 CAS owner，旧 `search-cache.mjs` 与 `offline-scene-semantics.mjs` production 路径删除。
+
+Canonical Primitive 中间格式为 `OECAN001`，保存完整作者属性与原LOD兼容状态；Usage只控制最终stream发射，未从简化输入中删除属性。Native import与LOD action当前以完整cooker binary作工具指纹，正确性偏保守：仅改writer也可能使import/LOD失效，不宣称已实现每个内核独立的最细增量粒度。不同PNG压缩/不同imageIndex在canonical RGBA内容汇合，transfer、exact/provided mip需求与filter工具变化仍分别进入消费者key；正式Image/Material Product身份优化属于P1-4。
+
+P1-3 一次性切换 Geometry/Product/Query/transport：OEGPACK5、Geometry Product schema4/binary4/profile5、Query4、WebCook ABI8/protocol2、page artifact2。Query root 是 128B header + group/cluster/page tables，correspondence 按独立 Query page 保存；sequence/base、coarse invalid constant 和显式 raw exceptions 均经验证，leaf primitive bijection 与 source vertex correspondence 保留。Geometry 与 Query block 具有独立 BlobID/CRC/decoded extent，物理布局为 `[G][Q]` pair；effective prefix 取真实使用长度。ProductID 对语义表和 Query root 求 hash，与包含 offset/codec 的 packContentHash 分离，因此 re-pack 不触发 Geometry recook。`GeometryQueryDirectory`、resident validation、scheduler、Worker preparation、spill/replay、Virtual Geometry CPU Query ledger、主视图/VSM/SCGI consumer 均使用 Query4；旧 OEGPACK4/Query3 reader、旧 QuerySection production owner 和旧测试表示已删除/迁移，不保 adapter。
+
+### 17.2 Cost Cards
+
+| 单元 | Disk/CDN 与 Network | CPU/RAM | GPU upload/VRAM 与稳定帧 | Quality / 风险 | 结果 |
+| --- | --- | --- | --- | --- | --- |
+| Catalog + primitive actions | source bytes 不因 Catalog 增加；每个 action receipt/blob 有 metadata ADD；canonical/LOD hit 可避免重复后续 Cook | 每任务读取被引用 spans；Native 默认 2GiB process commit 上限；Canonical blob 在 CAS 中复用 | 0 upload/VRAM/稳定帧变化 | Exact source mapping、TRS 和 rejection 更严格；单个超大 primitive 仍须在有界任务内可处理 | Adopt，未做全场 recook |
+| local CAS + Usage IR | 同内容 blobs 跨 action/scene 共享；receipt、lock、CAS index 是发布外 build overhead | SHA/IO、并发 lock 和失败 work retention；没有 daemon/remote service | 0 Runtime GPU ADD | Action identity 若漏依赖会错误命中，工具/recipe/source spans 均入 key | Adopt，本地并发/损坏/取消测试通过 |
+| Query4 + G/Q transport | 旧 full Query prefix 改为 root + paged payload；G/Q pair 可一次 Range；有效 prefix 去除 geometry tail padding | startup root + CSR + resident Query page 受 device 共享64MiB ledger；读取预算按真实 G/Q/derived bytes；Query decode cold-only | Geometry upload 只计有效 prefix；Query 不新增 GPU dispatch/submit/稳定帧工作 | Exact map/leaf identity/角点/coverage-critical 下钻保留；容量不足明确失败 | Adopt，GPU main/shadow/query 与 Worker/spill checks 通过 |
+| Product identity split | re-pack 改 physical package hash，不改语义 ProductID；directory/CRC/Blob locator 有小额 ADD | metadata table/block directory 一次校验；custom Range 不下载整包 | 0 stable frame ADD | Product semantic hash 与 package locator 分离，旧包必须 recook | Adopt，repack contract 通过 |
+
+这些是结构成本与可测结果，不是“包体积已降低”的全场 claim。当前 Geometry codec 仍是既有 raw/Zstd；没有在 P1 引入 meshoptimizer arithmetic、DGF、UASTC/BC transport 或 Compact 量化。
+
+### 17.3 验证结果
+
+- 新鲜 Native cooker、portable/pthread WASM、Zstd module、TypeScript typecheck、`build:test`和production `npm run build --prefix engine`均通过；Native output 位于 ignored `.codex-temp/p1-native/eengine-asset-cooker.exe`，未覆盖默认 `.local/bin`。最终test build的source SHA为`5a80d0b665b08bd6f5e6e1a769f4363beb024d8bebf6a63bff9bdedd0fb3a9f5`，output SHA为`6115baa5bf03f760ed4cf3d964ef081d368046826d74eb6425107b4751b70f6f`；提交前再次核对receipt而非跳过stale检查。
+- 集中 CPU/contract 批次记录为 **184 passed, 0 failed, 0 cancelled, 0 skipped**（`.codex-temp/p1-targeted-final.log`），覆盖 Catalog 实例/稀疏/stride/meshopt/source snapshot、CAS 进程并发/死 owner/损坏/取消、Material Usage、OEGPACK5/Query4、repack、Range、worker G/Q transfer、protocol2、spill/replay、scheduler、Scene mapper 和旧表示迁移。收尾owner检查43/43，新增/受影响图像canonical、Catalog、CAS和离线语义检查17/17，custom graph Usage与WASM source/artifact检查11/11通过；这些批次有重复覆盖，不相加冒称独立用例总数。custom graph独立期望确认仅G与UV1存活，dead UV0/vertexColor及未用Standard texture不进入Usage。
+- Native/Web geometry differential corpus 选定的 5 项通过；Query necessity 的 DAG/cohort、coarse bounds、shared leaf、u32 identity、partial invalid exceptions 通过。OEGPACK5 测试确认 root-only open、单页 G/Q Range、批量相邻 pair coalesce、header/block/query corruption fail closed。
+- 真实 WebGPU `scgi-query-cut` 通过：GPU domain demand、exact spatial cut、far page 缺失、delayed feedback、abort/retry、old cut surviving page retirement、negative nonuniform transform 和 empty-domain unknown 均通过。
+- 真实 WebGPU `geometry-budgeted-residency` 通过：Query page snapshot、resident/retiring bank lifecycle、VSM/main shared residency、shadow coarse coverage、missing-page feedback、pressure eviction、abort/device-loss boundary 和 source query hit work 均通过。测试曾因 fixture 仍使用旧 mip/page index 和 Shadow WorkSet key 失败，已修正 fixture/准备调用；原日志保留在 `.codex-temp/p1-geometry-budgeted-gpu-first.json`、`...second.json`、`...final.json`，不将初始失败追认为成功。
+- Browser `model-content-browser`在新鲜build上通过（`.codex-temp/p1-model-content-browser-current.json`）：真实Worker/WASM+OPFS，2个worker创建/退出对应，store peak436B，最终bytes/owner均0。先前stale build被harness拒绝的日志保留，不追认为生产失败或成功。
+- 新增可重生成的[Native输入fixture](../../engine/tests/helpers/generate-offline-compiler-gpu.mjs)和[offline-compiler GPU oracle](../../engine/tests/oracle/offline-compiler-gpu.mjs)。真实Native Catalog/CAS/OEGPACK5→HTTP Range→Dedicated Worker→loadProductModel→ModelAsset→ScenePublication→Renderer main/VSM→Query闭包通过（`.codex-temp/p1-native-runtime-gpu-second.json`）：两primitive不同concrete color，EXT两实例+普通共享node最终6个primitive placements、1个prototype/admission，main/VSM各6份work；Query单primitive/单page，卸载时旧Query lease仍有效。fixture pack1137B，3次Range共1137B，仅证明小输入完整接线。首次host只回200被production严格206拒绝；修复oracle server的single-Range/416和有界文件流，原`...first.json`保留，未放宽production检查。
+- 上述真实浏览器检查使用NVIDIA Turing / Chrome156，GPU/scoped errors、device loss均空。host有403资源控制台行与Windows powerPreference warning，取消时存在预期blob请求中止，不表述为“全部日志无诊断”。正式全Renderer、Zorah/Venice/Dungeon全量recook、High全资产画质、P2 codec benchmark和同条件P50/P95未运行；这些不属于本单元出口。
+- 提交前重新构建Native并核binary receipt，OEGPACK5四项格式/Range/损坏/repack检查全部通过；15份变更文档的352个verifies路径与224个本地链接/锚点有效，MJS语法和`git diff --check`通过。未运行整仓全量测试、distribution consumer打包验证或独立upstream reference harness；既有目标构建与直接consumer/GPU证据不外推这些范围。
+
+### 17.4 架构复核与停止边界
+
+Producer→Catalog/Canonical→Action/CAS→OEGPACK5/Query4→Provider/Worker→Resident/QueryDirectory→ScenePublication/SCGI 的直接闭包已接通。没有增加 OfflineWorld、AssetRuntimeManager、第二 Renderer、旧 ABI adapter、每帧解压、私有 submit 或 GPU→CPU→GPU work control。Runtime Product owner 仍是 ModelAsset/ModelInstance/InstanceSet/RenderSource/ScenePublication/GpuModelResidency/VirtualGeometry；Offline 只生成这些 owner 可消费的产品。
+
+P1-4 Image/Material Product 尚未开始；P1-5 Model/Scene columnar instance Product、P1-6 Global Package Planner、P1-7 完整 Exact 集成和所有 P2 codec 也未开始。按用户授权停在 P1-4 之前，下一单元须依据新的源码状态重新做 producer/consumer closure 与 Cost Card。

@@ -2,63 +2,69 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { triangleProductFixture } from "../helpers/geometry-product-fixture.mjs";
-import { cloneGeometryProductDescriptorV1 } from "../../.test-dist/assets/geometry-product/GeometryProductV1.js";
-import { validateGeometryProductQuerySection, verifyGeometryProductQueryContent, geometryProductQueryPrimitiveIdentity } from "../../.test-dist/assets/geometry-product/GeometryProductQuerySection.js";
+import { attachTriangleQuerySection } from "../helpers/geometry-query-fixture.mjs";
+import { validateGeometryQueryIndex, verifyGeometryQueryIndexContent, verifyGeometryQueryPage, decodeGeometryQueryPage, geometryQueryPrimitiveIdentity } from "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
 import { geometryQueryCut } from "../../.test-dist/gpu/GeometryQueryCut.js";
 
-// Two coarse meshlets in one replacement cohort share one exact child.
-// This is a DAG, with distinct coarse identities and invalid coarse vertices.
 function cohortFixture() {
-  const descriptor = { ...cloneGeometryProductDescriptorV1(triangleProductFixture().descriptor) };
+  const { descriptor, page } = triangleProductFixture();
+  descriptor.groupDirectory = new Uint8Array(48);
+  descriptor.hierarchyNodes = new Uint8Array(144);
+  descriptor.rootNodeIds = new Uint32Array([0, 1, 2]);
+  descriptor.pageRecords = new Uint8Array(64);
+  const groups = new DataView(descriptor.groupDirectory.buffer);
+  const nodes = new DataView(descriptor.hierarchyNodes.buffer);
   const assets = new DataView(descriptor.assetRecords.buffer);
-  assets.setUint32(76,2,true);assets.setUint32(84,2,true);assets.setUint32(92,2,true);assets.setUint32(112,3,true);
-  descriptor.groupDirectory = new Uint8Array(32);
-  new DataView(descriptor.groupDirectory.buffer).setUint32(16,1,true);
-  descriptor.hierarchyNodes = new Uint8Array(96);
-  const hierarchy = new DataView(descriptor.hierarchyNodes.buffer);
-  hierarchy.setUint32(44,1|(1<<25),true);hierarchy.setUint32(92,3,true);
-  descriptor.rootNodeIndices = new Uint32Array([0,1]);
-  const records = [
-    [0,0,0,1,0,0,6,0, 100,0,0,101,1,1, 1,0,1,1,0,0],
-    [0,0,1,1,0,0,6,0, 0,0,0,1,1,1, 1,1,1,1,1,3],
-    [1,1,0,1,0,0,5,0, 0,0,0,1,1,1, 0,2,0,0,2,6]
-  ];
-  const tables = [[0,2,0,1,0,1,0,0],records.flat(),[2,2],[0,1],[2],[1],[1,2,0],[0xffffffff,0xffffffff,0xffffffff,0xffffffff,0xffffffff,0xffffffff,0,1,2]];
-  const counts = [1,3,2,2,1,1,3,9],bytes = new Uint8Array(504),view = new DataView(bytes.buffer);
-  [0x3251474f,3,160,504].forEach((x,i)=>view.setUint32(i*4,x,true));bytes.set(descriptor.recipeHash,16);
-  let cursor=160;
-  tables.forEach((table,i)=>{
-    view.setUint32(i<6?48+i*4:96+(i-6)*4,counts[i],true);view.setUint32(i<6?72+i*4:104+(i-6)*4,cursor,true);
-    table.forEach((x,j)=>{
-      const field=j%20;
-      if(i===1&&field>=8&&field<=14)view.setFloat32(cursor,x,true);else view.setUint32(cursor,x,true);
-      cursor+=4;
-    });
-  });
-  bytes.set(createHash("sha256").update(bytes.subarray(160)).digest(),128);
-  descriptor.querySection=bytes;
+  for (let group = 0; group < 3; group++) {
+    groups.setUint32(group * 16, group < 2 ? 0 : 1, true);
+    groups.setUint32(group * 16 + 4, group === 1 ? 176 : 0, true);
+    groups.setUint32(group * 16 + 8, 176, true);
+    groups.setUint32(group * 16 + 12, group < 2 ? 1 : 0, true);
+    nodes.setUint32(group * 48 + 44, 1 | (group << 1), true);
+  }
+  for (const at of [76, 84, 92, 112]) assets.setUint32(at, 3, true);
+  const coarse = new Uint8Array(352);
+  coarse.set(page); coarse.set(page, 176);
+  const cv = new DataView(coarse.buffer);
+  for (const at of [0, 176]) { cv.setUint32(at + 76, 2, true); coarse[at + 46] = 1; }
+  cv.setFloat32(16, 100, true); cv.setFloat32(28, 101, true);
+  attachTriangleQuerySection(descriptor, [coarse, page]);
+  const index = descriptor.queryIndex, pages = descriptor.queryPages;
+  Object.defineProperty(descriptor, "queryIndex", { value: index, writable: true });
+  Object.defineProperty(descriptor, "queryPages", { value: pages });
+  const raw = new Uint8Array(128), view = new DataView(raw.buffer);
+  raw.set(pages[0]); view.setUint32(16, 128, true);
+  view.setUint32(72, 0xfffffffe, true);
+  view.setUint32(76, 1, true); view.setUint32(80, 0, true);
+  view.setUint32(96, 1, true); view.setUint32(100, 3, true);
+  [0xffffffff, 19, 0xffffffff, 23, 29, 31].forEach((value, i) => view.setUint32(104 + i * 4, value, true));
+  pages[0] = raw;
+  const iv = new DataView(index.buffer), directory = iv.getUint32(72, true);
+  index.set(createHash("sha256").update(raw).digest(), directory);
+  iv.setUint32(directory + 32, 128, true);
+  index.fill(0, 80, 112); index.set(createHash("sha256").update(index).digest(), 80);
   return descriptor;
 }
 
-test("coarse identity and invalid vertex correspondence remain authenticated; exact leaf keeps its bijection", async () => {
-  const descriptor=cohortFixture(),section=validateGeometryProductQuerySection(descriptor);
-  await verifyGeometryProductQueryContent(section);
-  assert.deepEqual([0,1,2].map(id=>geometryProductQueryPrimitiveIdentity(section,id,0)),[1,2,0]);
-  assert.equal(section.view.getUint32(section.vertices,true),0xffffffff);
-  const cut=geometryQueryCut(descriptor,[{active:true,domain:null,maximumError:1e20}]);
-  assert.deepEqual(cut.clusters,[2]);assert.deepEqual(cut.pages,[1]);assert.equal(cut.primitiveCount,1);
-  section.view.setUint32(section.vertices+6*4,0xffffffff,true);
-  assert.throws(()=>validateGeometryProductQuerySection(descriptor),/source vertex correspondence/);
-  await assert.rejects(verifyGeometryProductQueryContent(section),/content hash mismatch/);
+test("coarse u32 identity and partial-invalid vertex exceptions remain authenticated", async () => {
+  const descriptor = cohortFixture(), index = validateGeometryQueryIndex(descriptor);
+  await verifyGeometryQueryIndexContent(index);
+  await verifyGeometryQueryPage(descriptor, 0, descriptor.queryPages[0].buffer);
+  const page = decodeGeometryQueryPage(descriptor, 0, descriptor.queryPages[0].buffer);
+  assert.equal(geometryQueryPrimitiveIdentity(page, 0, 0), 0xfffffffe);
+  assert.equal(page.view.getUint32(page.data + 4, true), 19);
+  assert.deepEqual([...index.incomingClusters], [0, 1]);
+  const cut = geometryQueryCut(descriptor, [{ active: true, domain: null, maximumError: 1e20 }]);
+  assert.deepEqual(cut.clusters, [2]); assert.deepEqual(cut.pages, [1]);
+  descriptor.queryPages[0][108] ^= 1;
+  await assert.rejects(verifyGeometryQueryPage(descriptor, 0, descriptor.queryPages[0].buffer), /hash mismatch/);
 });
 
-test("out-of-domain coarse bounds cannot prune a relevant descendant; shared children are emitted once", () => {
-  const descriptor=cohortFixture();
-  // Root 0 is completely outside this finite domain; its shared exact child is inside.
-  const demand={active:true,domain:{min:[0.3,0.2,0.2],max:[0.4,0.4,0.4]},maximumError:0};
-  assert.deepEqual(geometryQueryCut(descriptor,[demand]).clusters,[2]);
-  assert.deepEqual(geometryQueryCut(descriptor,[{...demand,domain:{min:[7,7,7],max:[8,8,8]}}]).clusters,[]);
-  const section=validateGeometryProductQuerySection(descriptor);
-  section.view.setUint32(section.children,0,true);
-  assert.throws(()=>validateGeometryProductQuerySection(descriptor),/cycle|refinement/);
+test("descendant bounds survive outside coarse geometry; shared leaf appears once and cycles fail", () => {
+  const descriptor = cohortFixture();
+  const demand = { active: true, domain: { min: [0.1, 0.1, -0.1], max: [0.2, 0.2, 0.1] }, maximumError: 0 };
+  assert.deepEqual(geometryQueryCut(descriptor, [demand]).clusters, [2]);
+  const view = new DataView(descriptor.queryIndex.buffer);
+  view.setUint32(view.getUint32(68, true), 0, true);
+  assert.throws(() => validateGeometryQueryIndex(descriptor), /cycle|refinement/);
 });

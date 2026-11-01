@@ -1,3 +1,4 @@
+import { webCookTransferFixture } from "../helpers/web-cook-transfer-fixture.mjs";
 import { attachTriangleQuerySection } from "../helpers/geometry-query-fixture.mjs";
 import { createHash } from "node:crypto";
 import test from "node:test";
@@ -56,73 +57,7 @@ function makeGlb() {
 }
 
 function productFixture() {
-  const page = new Uint8Array(262144),
-    hash = createHash("sha256").update(page).digest(),
-    productId = new Uint8Array(32).fill(17);
-  const asset = new Uint8Array(128),
-    av = new DataView(asset.buffer);
-  asset.fill(1, 0, 32);
-  for (const [at, value] of [
-    [72, 0],
-    [76, 1],
-    [80, 0],
-    [84, 1],
-    [88, 0],
-    [92, 1],
-    [96, 0],
-    [100, 1],
-    [104, 1],
-    [108, 1],
-    [112, 1],
-    [116, 0],
-  ])
-    av.setUint32(at, value, true);
-  const hierarchy = new Uint8Array(48),
-    hv = new DataView(hierarchy.buffer);
-  hv.setFloat32(12, 1, true);
-  hv.setUint32(44, 1, true);
-  const groups = new Uint8Array(16),
-    gv = new DataView(groups.buffer);
-  gv.setUint32(8, 64, true);
-  gv.setUint32(12, 1, true);
-  const pages = new Uint8Array(32);
-  pages.set(hash.subarray(0, 16));
-  new DataView(pages.buffer).setUint32(20, 1, true);
-  const formats = new Uint8Array(16),
-    fv = new DataView(formats.buffer);
-  fv.setUint16(0, 16, true);
-  fv.setUint16(2, 3, true);
-  fv.setUint8(5, 12);
-  fv.setUint8(10, 2);
-  for (let channel = 6; channel < 10; channel++) {
-    fv.setUint8(channel, 255);
-  }
-  return {
-    page,
-    hash,
-    productId,
-    descriptor: attachTriangleQuerySection({
-      schemaVersion: 3,
-      productId,
-      revision: 0,
-      producerKind: "web-runtime",
-      producerId: "phase-f-contract",
-      producerVersion: "1",
-      sourceIdentityKind: "session",
-      sourceIdentityHash: new Uint8Array(32).fill(3),
-      recipeHash: new Uint8Array(32).fill(4),
-      runtimeProfile: "eengine-vg-v3-soa4-query3",
-      decodedPageBytes: 262144,
-      assetRecords: asset,
-      rootNodeIds: new Uint32Array([0]),
-      hierarchyNodes: hierarchy,
-      groupDirectory: groups,
-      pageRecords: pages,
-      bootstrapPageIds: new Uint32Array([0]),
-      vertexFormats: formats,
-      activationPageIds: new Uint32Array([0]),
-    }),
-  };
+  return webCookTransferFixture(1,0);
 }
 
 test("Phase F contract separates first activation from total progressive completion", async () => {
@@ -146,7 +81,7 @@ test("Phase F contract separates first activation from total progressive complet
       maxConcurrentWorkers: 1,
       maxSourceBytes: glb.byteLength,
       maxWasmBytes: 4096,
-      maxOutputBytes: 2 * 262144,
+      maxOutputBytes: 2 * 786432,
       maxQueuedEvents: 32,
     },
     source: { fetch },
@@ -163,7 +98,7 @@ test("Phase F contract separates first activation from total progressive complet
               pageId,
               decodedHash128: product.hash.subarray(0, 16),
               decodedPageHash128: product.hash.subarray(0, 16),
-              bytes: product.page.buffer,
+              queryBytes: product.descriptor.queryPages[0].slice().buffer, bytes: product.page.slice().buffer,
             };
           },
           release() {},
@@ -173,7 +108,7 @@ test("Phase F contract separates first activation from total progressive complet
     },
   });
   await coordinator.open("https://example.test/phase-f-contract.glb");
-  coordinator.grantOutputCredits(1, 262144);
+  coordinator.grantOutputCredits(1, 786432);
   await coordinator.cookBootstrap();
   assert.equal(coordinator.evidence().state, "cooking");
   assert.equal(typeof coordinator.evidence().firstMeaningfulFrameMs, "number");
@@ -192,7 +127,7 @@ test("Phase F rejects a producer that never offers a first revision", async () =
       maxConcurrentWorkers: 1,
       maxSourceBytes: glb.byteLength,
       maxWasmBytes: 4096,
-      maxOutputBytes: 262144,
+      maxOutputBytes: 786432,
       maxQueuedEvents: 16,
     },
     source: {
@@ -213,7 +148,7 @@ test("Phase F rejects a producer that never offers a first revision", async () =
     cooker: { async cookProgressive() {} },
   });
   await coordinator.open("https://example.test/phase-f-no-revision.glb");
-  coordinator.grantOutputCredits(1, 262144);
+  coordinator.grantOutputCredits(1, 786432);
   await assert.rejects(coordinator.cookBootstrap(), /without offering a revision/);
   assert.equal(coordinator.evidence().state, "failed");
   coordinator.dispose();

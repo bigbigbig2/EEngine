@@ -11,6 +11,13 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "offline-compiler", file: "engine/tests/oracle/offline-compiler-gpu.mjs",
+    url: "/engine/tests/oracle/offline-compiler-gpu.mjs", entry: "runOfflineCompilerGpu",
+    allowPrefixes: [".local/validation/offline-compiler-gpu/", "engine/src/render/assets/"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 180000,
+    description: "Native Catalog/CAS/OEGPACK5 through actual Worker, prepared Model, ScenePublication, main/VSM and retained Query page."
+  }),
+  Object.freeze({
     name: "scgi-continuation",
     file: "engine/tests/oracle/scgi-continuation-gpu.mjs",
     url: "/engine/tests/oracle/scgi-continuation-gpu.mjs",

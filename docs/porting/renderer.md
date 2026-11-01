@@ -19,7 +19,7 @@ verifies:
     - engine/src/assets/codec/ImageTextureKtxImport.ts
     - engine/src/assets/PcMaterialTextures.ts
     - engine/src/loaders/gltf/GltfTextureSource.ts
-    - engine/tools/offline-scene-semantics.mjs
+    - engine/tools/offline-asset-catalog.mjs
     - engine/tests/contract/offline-cook-semantics.test.mjs
     - engine/tests/contract/geometry-query-necessity.test.mjs
     - engine/tests/oracle/offline-material-alpha-gpu.mjs
@@ -2390,3 +2390,10 @@ Reference：W3C [PNG Second Edition, 2003-11-10](https://www.w3.org/TR/2003/REC-
 | Spark `b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf`，既有shader EULA/local evaluation；`spark_bc7_rgba.wgsl`及既有utils/mip内核 | Retained direct reuse：新linear semantic选择原完整RGBA kernel→TextureResidency→Standard native图，不改BC7算法或省必要阶段；linear data mip不变成color-alpha weighting。真实GPU小输入保留endpoints、有限codepoint误差与release；不代表获得公开shader分发许可、完整Renderer或High全资产资格。 |
 | libavif `1aadfad932c98c069a1204261b1856f81f3bc199` / libaom `3b624af45b86646a20b11a9ff803aeae588cdee6`，BSD-2-Clause及PATENTS/第三方，沿用原native build | Retained direct reuse：native profile为data-rgba设置原encoder的444/10-bit/linear CICP与qalpha；既有resampler补缺尾mip；独立avifdec hash确认A参考，CPU/GPU评价新增A指标。不新增AV1近似编码器，不将qalpha等同普通shading alpha无损。 |
 | Local，仓库自有简单glue与现有graph selector；未移植新算法 | `materialExactAlphaLeaves`复用`selectAppearanceProductProgram`→Offline/Runtime exact请求；`selectedSceneNodes`与Native reachability→当前manifest/default material。Query原合同与全部consumer保持，新增独立DAG/identity/bounds fixture。完整Catalog、实例扩展和Query新表示仍未进入生产，不将此项标为上游算法采用。 |
+
+
+**2026-11-01 P1-1～P1-3 Local integration / direct reuse**：cgltf1.15（MIT，本地源SHA `123d322d3eff8db5dc34a690131037a89972dff91793050caa48353a5911b4d7`）的JSON parser、TRS/world transform、base64与accessor定义 → `GltfImporter.cpp` bounded Catalog/EXT import。`EXT_mesh_gpu_instancing`规范固定[Khronos glTF 59ecbdba](https://github.com/KhronosGroup/glTF/tree/59ecbdba704206bb656965ab4e202881806066f1/extensions/2.0/Vendor/EXT_mesh_gpu_instancing)的nodeWorld×instanceTRS、默认TRS、FLOAT/normalized BYTE/SHORT rotation与同count条件完整保留；custom attributes当前无consumer，显式拒绝。meshoptimizer1.3 `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`（MIT）的decodeVertex/decodeIndex/decodeFilter与既有LOD/simplify内核完整复用，未引入近似新decimator。Nyx既有MeshletBuilder映射和许可证边界不变，仅material slot/属性发射及task生命周期作本地适配。
+
+Zstd1.5.7 `f8745da6ff1ad1e7bab384bd1f9d742439278e99`（BSD选项）的完整encode/decode frame → G/Q独立block；保留checksum/content size/window/dict/单frame校验，扩展bounded Query上限512KiB，fixed4MiB WASM heap。不是新几何压缩算法或GPU解码移植。SHA增量state复用既有round内核，仅移除整输入副本，Node SHA交叉校验覆盖metadata/Product/blocks。
+
+[Bazel8.4.0 cache文档](https://github.com/bazelbuild/bazel/blob/8.4.0/site/en/remote/caching.md)仅Reference：ActionCache/CAS分离思想 → `asset-compiler-store.mjs`；没有复用Bazel代码、daemon或remote execution。Canonical Primitive格式、Query4 graph/CSR/page columns、OEGPACK5语义identity、G/Q pair Range及Memory/OPFS artifact2为Local integration；成熟meshopt/Zstd内核不简化。来源状态不提升全Renderer性能或全场High资格；Native/Web/Worker/GPU消费的实际范围见[执行§17](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p1-results)。

@@ -1,10 +1,11 @@
 import { geometryZstdMemoryBytes } from "../GeometryZstd.js";
-import { decodeOegPackPageV4, HttpRangeReadablePackV4 } from "../../OegPackV4.js";
+import { decodeOegPackPageV5, HttpRangeReadablePackV5 } from "../../OegPackV5.js";
 import { prepareProductResidentAttributes } from "../../geometry-product/GeometryProductResidentAttributes.js";
 import {
-  validateGeometryProductQuerySection,
-  verifyGeometryProductQueryContent
-} from "../../geometry-product/GeometryProductQuerySection.js";
+  validateGeometryQueryIndex,
+  verifyGeometryQueryIndexContent,
+  verifyGeometryQueryPage
+} from "../../geometry-product/GeometryQueryProduct.js";
 import type {
   CookedAssetTask,
   CookedAssetResult,
@@ -81,16 +82,14 @@ async function prepare(task: CookedAssetTask): Promise<void> {
     }
     if (task.kind === "geometry") {
       if (task.registration) {
-        await verifyGeometryProductQueryContent(
-          validateGeometryProductQuerySection(task.registration.descriptor)
-        );
+        await verifyGeometryQueryIndexContent(validateGeometryQueryIndex(task.registration.descriptor));
         registrations.set(task.session, task.registration);
       }
       const registration = registrations.get(task.session);
       if (!registration) {
         throw new Error("Cooked geometry descriptor is not registered");
       }
-      const source = new HttpRangeReadablePackV4(registration.url, registration.init);
+      const source = new HttpRangeReadablePackV5(registration.url, registration.init);
       const started = performance.now();
       const encoded = new Uint8Array(await source.read(task.span.offset, task.span.bytes));
       const ioMs = performance.now() - started;
@@ -102,25 +101,38 @@ async function prepare(task: CookedAssetTask): Promise<void> {
           throw new Error("Cooked page is outside the registered descriptor");
         }
         const offset = Number(entry.compressedFileOffset - task.span.offset);
-        if (offset < 0 || offset + entry.compressedBytes > encoded.byteLength) {
+        if (offset < 0 || offset + entry.compressedBytes + entry.query.encodedBytes > encoded.byteLength) {
           throw new Error("Cooked span does not contain its full page domain");
         }
-        const decoded = await decodeOegPackPageV4(
+        const decoded = await decodeOegPackPageV5(
           pageId,
           encoded.subarray(offset, offset + entry.compressedBytes),
+          encoded.subarray(
+            offset + entry.compressedBytes,
+            offset + entry.compressedBytes + entry.query.encodedBytes
+          ),
           entry,
           registration.groups,
           registration.formats,
           registration.verifyPageSha256
         );
         const bytes = decoded.bytes.buffer as ArrayBuffer;
-        const prepared = prepareProductResidentAttributes(registration.descriptor, pageId, bytes);
+        await verifyGeometryQueryPage(registration.descriptor, pageId, decoded.queryBytes);
+        const prepared = prepareProductResidentAttributes(
+          registration.descriptor,
+          pageId,
+          bytes,
+          decoded.queryBytes
+        );
         transfer.add(bytes);
+        transfer.add(decoded.queryBytes);
+        transfer.add(prepared.queryGeometry.buffer as ArrayBuffer);
         transfer.add(prepared.groupBounds.buffer as ArrayBuffer);
         transfer.add(prepared.refineEdges.buffer as ArrayBuffer);
         pages.push({
           pageId,
           bytes,
+          queryBytes: decoded.queryBytes,
           integrity: decoded.integrity,
           decodedPageHash128: decoded.decodedPageHash128,
           prepared

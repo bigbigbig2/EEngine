@@ -8,7 +8,7 @@ import { deflateSync } from "node:zlib";
 import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook.js";
 import { validateImageAvif } from "../../.test-dist/assets/codec/ImageTextureAvif.js";
 import { nativeAvifArguments, qualityAnchors } from "./native-profiles.mjs";
-import { ImageSearchCache } from "./search-cache.mjs";
+import { AssetCompilerStore } from "../asset-compiler-store.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -41,100 +41,83 @@ export async function nativeCook(
   await mkdir(working, { recursive: true });
   const invocations = [];
   const payloadWrites = new Map();
-  const pendingEncodes = new Map();
   const concurrency = Number(
     process.env.EENGINE_AVIF_CONCURRENCY ?? Math.min(8, Math.max(1, Math.floor(availableParallelism() / 2)))
   );
-  const encodedCache = new ImageSearchCache(
-    join(root, ".local/extreme-web-asset/encoded-cache"),
-    8 * 1024 * 1024
-  );
+  const store = new AssetCompilerStore(join(root, ".local/asset-compiler"));
   const result = await cookImageTexture(
     { ...request, toolHash },
     {
       encodeConcurrency: concurrency,
       async encodeAvif(input, semantic, quality) {
         const key = hash(input.rgba);
-        const name = `${key}-${randomUUID()}`;
-        const png = join(working, `${name}.png`);
-        const avif = join(working, `${name}.avif`);
-        const args = [
-          ...nativeAvifArguments(semantic, candidate.quality, candidate.speed),
-          "-j",
-          "2",
-          png,
-          avif
-        ];
-        const cacheKey = encodedCache.key(toolHash, {
-          input: key,
-          width: input.width,
-          height: input.height,
-          argv: args.slice(0, -2),
-          semantic
-        });
-        const cached = await encodedCache.read(cacheKey);
-        if (cached) {
-          const bytes = new Uint8Array(Buffer.from(cached.bytes, "base64"));
-          if (hash(bytes) !== cached.hash) throw new Error("Encoded cache payload hash mismatch");
-          if (!Array.isArray(cached.invocation?.argv) || cached.invocation.status !== 0) {
-            throw new Error("Encoded cache is missing its actual native command receipt");
-          }
-          validateImageAvif(bytes, input, semantic);
-          invocations.push({ ...cached.invocation, cacheHit: true });
-          return bytes;
-        }
-        const prior = pendingEncodes.get(cacheKey);
-        if (prior) return prior;
-        const pending = (async () => {
-          await writeFile(png, encodePng(input));
-          const run = await new Promise((accept, reject) => {
-            const child = spawn(encoder, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-            let stdout = "",
-              stderr = "";
-            let failure;
-            const append = (kind, bytes) => {
-              if (failure) return;
-              if (kind === "stdout") stdout += bytes;
-              else stderr += bytes;
-              if (stdout.length + stderr.length > 4 * 1024 * 1024) {
-                failure = new Error("Native AVIF diagnostic output exceeded capacity");
-                child.kill();
-              }
-            };
-            child.stdout.on("data", (bytes) => append("stdout", bytes));
-            child.stderr.on("data", (bytes) => append("stderr", bytes));
-            child.once("error", (error) => {
-              failure = error;
+        const action = await store.action(
+          {
+            stage: "avif-encode-v1",
+            tools: { encoder: toolHash },
+            target: semantic,
+            recipe: {
+              quality: candidate.quality,
+              speed: candidate.speed,
+              width: input.width,
+              height: input.height
+            },
+            inputs: [key],
+            dependencies: []
+          },
+          async (work) => {
+            const png = join(work, "input.png"),
+              avif = join(work, "image.avif");
+            const args = [
+              ...nativeAvifArguments(semantic, candidate.quality, candidate.speed),
+              "-j",
+              "2",
+              png,
+              avif
+            ];
+            await writeFile(png, encodePng(input));
+            const run = await new Promise((accept, reject) => {
+              const child = spawn(encoder, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+              let stdout = "",
+                stderr = "";
+              let failure;
+              const append = (kind, bytes) => {
+                if (failure) return;
+                if (kind === "stdout") stdout += bytes;
+                else stderr += bytes;
+                if (stdout.length + stderr.length > 4 * 1024 * 1024) {
+                  failure = new Error("Native AVIF diagnostic output exceeded capacity");
+                  child.kill();
+                }
+              };
+              child.stdout.on("data", (bytes) => append("stdout", bytes));
+              child.stderr.on("data", (bytes) => append("stderr", bytes));
+              child.once("error", (error) => {
+                failure = error;
+              });
+              child.once("close", (status) =>
+                failure ? reject(failure) : accept({ status, stdout, stderr })
+              );
             });
-            child.once("close", (status) => (failure ? reject(failure) : accept({ status, stdout, stderr })));
-          });
-          const invocation = {
-            argv: [encoder, ...args],
-            status: run.status,
-            stdout: run.stdout,
-            stderr: run.stderr
-          };
-          invocations.push(invocation);
-          await writeFile(join(working, `${name}.command.json`), JSON.stringify(invocation, null, 2));
-          if (run.status !== 0) throw new Error(`Native AVIF failed: ${run.stderr}`);
-          const bytes = new Uint8Array(await readFile(avif));
-          validateImageAvif(bytes, { ...input }, semantic);
-          await encodedCache.write(cacheKey, {
-            hash: hash(bytes),
-            bytes: Buffer.from(bytes).toString("base64"),
-            invocation
-          });
-          // Persist diagnostics/cache first; retain the complete native input on failure.
-          await unlink(png);
-          await unlink(avif);
-          return bytes;
-        })();
-        pendingEncodes.set(cacheKey, pending);
-        try {
-          return await pending;
-        } finally {
-          pendingEncodes.delete(cacheKey);
-        }
+            const invocation = {
+              argv: [encoder, ...args],
+              status: run.status,
+              stdout: run.stdout,
+              stderr: run.stderr
+            };
+            await writeFile(join(work, "command.json"), JSON.stringify(invocation, null, 2));
+            if (run.status !== 0) throw new Error(`Native AVIF failed: ${run.stderr}`);
+            const bytes = new Uint8Array(await readFile(avif));
+            validateImageAvif(bytes, { ...input }, semantic);
+            return { files: ["image.avif", "command.json"], value: { invocation } };
+          }
+        );
+        const image = action.outputs.find((output) => output.name === "image.avif");
+        if (!image || image.bytes > 8 * 1024 ** 2) throw new Error("Encoded AVIF action exceeds capacity");
+        const bytes = new Uint8Array(await readFile(await store.blob(image.id, image.bytes)));
+        validateImageAvif(bytes, input, semantic);
+        invocations.push({ ...action.value.invocation, cacheHit: action.reused });
+        return bytes;
       },
       async put(identity, bytes, kind) {
         const name = `${identity}.${kind === "image" ? "avif" : "bin"}`;

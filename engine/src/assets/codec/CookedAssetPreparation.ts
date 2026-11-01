@@ -35,6 +35,7 @@ import {
   type ImageTextureTask
 } from "./ImageTexturePreparation.js";
 import type { ImageTextureImportTask, ImageTextureImportResult } from "./ImageTextureImport.js";
+import { geometryQueryIndex } from "../geometry-product/GeometryQueryProduct.js";
 
 import { imageRanges, fetchImageRange } from "./ImageTextureDelivery.js";
 
@@ -771,7 +772,16 @@ export class CookedAssetPreparation {
     }
     const pages = new Map<number, GeometryPageProductV1>();
     const combined = this.#signal(session, signal);
-    const decodedBytes = spans.reduce((bytes, span) => bytes + span.pageIds.length * 262144, 0);
+    const query = geometryQueryIndex(registration.descriptor);
+    const pageCharge = (pageId: number) => {
+      const page = registration.pages[pageId]!;
+      const clusters = query.view.getUint32(query.pages + pageId * 48 + 36, true);
+      return page.decodedBytes + page.query.decodedBytes + clusters * 40 + page.groupCount * 24;
+    };
+    const decodedBytes = spans.reduce(
+      (bytes, span) => bytes + span.pageIds.reduce((sum, id) => sum + pageCharge(id), 0),
+      0
+    );
     const encodedBytes = spans.reduce((bytes, span) => bytes + span.bytes, 0);
     const readyBytes = decodedBytes * 2;
     // Admit the entire result domain atomically. Partial ready reservations can
@@ -791,12 +801,12 @@ export class CookedAssetPreparation {
       combined.throwIfAborted();
       throw new Error("Cooked asset session is closed");
     }
-    const lease = geometryReadyLease(release, decodedBytes / 262144, () => leases.delete(lease));
+    const lease = geometryReadyLease(release, decodedBytes, () => leases.delete(lease));
     leases.add(lease);
     try {
       await loadAssetBatch(spans, 4, combined, async (span, _index, batchSignal) => {
         const header = this.#header(session);
-        const decodedBytes = span.pageIds.length * 262144;
+        const decodedBytes = span.pageIds.reduce((sum, id) => sum + pageCharge(id), 0);
         const result = await this.#submit(
           { ...header, kind: "geometry", span },
           span.bytes * 2 + decodedBytes * 3,
@@ -813,7 +823,7 @@ export class CookedAssetPreparation {
           const descriptor = registration.descriptor;
           if (
             value.pageId !== pageId ||
-            value.bytes.byteLength !== descriptor.decodedPageBytes ||
+            value.bytes.byteLength !== registration.pages[pageId]!.decodedBytes ||
             value.integrity !== (registration.verifyPageSha256 ? "decoded-sha256" : "encoded-crc32") ||
             (registration.verifyPageSha256 && !/^[0-9a-f]{64}$/u.test(value.decodedPageHash128 ?? ""))
           ) {
@@ -832,7 +842,8 @@ export class CookedAssetPreparation {
                       parseInt(s, 16)
                     ),
               integrity: value.integrity,
-              bytes: value.bytes
+              bytes: value.bytes,
+              queryBytes: value.queryBytes
             })
           );
           const record = new DataView(
@@ -846,7 +857,9 @@ export class CookedAssetPreparation {
           ) {
             throw new Error("Cooked geometry prepared group domain mismatch");
           }
-          importPreparedResidentPage(result, page, value.prepared, lease.releasePage);
+          importPreparedResidentPage(result, page, value.prepared, () =>
+            lease.releasePage(pageCharge(pageId))
+          );
           pages.set(pageId, page);
         }
       });
@@ -962,14 +975,14 @@ export class CookedAssetPreparation {
 /** Separate closure holds only counters/credit, never a batch's payload map. */
 function geometryReadyLease(
   release: (remaining?: { total: number; encoded: number; ready: number }) => void,
-  pageCount: number,
+  decodedBytes: number,
   finished: () => void
 ) {
-  let remaining = pageCount;
+  let remaining = decodedBytes;
   let imported = false;
   let active = true;
   const shrink = () => {
-    const bytes = remaining * 2 * 262144;
+    const bytes = remaining * 2;
     release({ total: bytes, encoded: 0, ready: bytes });
     if (remaining === 0) {
       active = false;
@@ -977,11 +990,11 @@ function geometryReadyLease(
     }
   };
   return {
-    releasePage() {
+    releasePage(bytes: number) {
       if (!active) {
         return;
       }
-      remaining--;
+      remaining -= bytes;
       if (imported) {
         shrink();
       }

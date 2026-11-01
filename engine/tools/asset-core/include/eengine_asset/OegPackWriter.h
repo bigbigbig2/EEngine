@@ -26,7 +26,8 @@ WriteSceneResultV4 CookAndWriteSceneV4(
     const std::string& outputDirectory,
     const GeometryCookRecipeV4& recipe,
     std::uint64_t targetShardBytes,
-    std::uint32_t workerCount);
+    std::uint32_t workerCount,
+    GltfImportSelection selection = {});
 
 void ValidateOegPackV4File(const std::string& path, bool verifyPagePayloads);
 

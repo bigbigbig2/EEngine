@@ -5,7 +5,7 @@ verifies:
   files:
     - engine/tools/cook-offline-scene.mjs
     - engine/tools/cook-range-gltf-scene.mjs
-    - engine/tools/offline-scene-semantics.mjs
+    - engine/tools/offline-asset-catalog.mjs
     - engine/tools/asset-core/src/import/GltfImporter.cpp
     - engine/tools/asset-core/src/geometry/CanonicalGeometry.cpp
     - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
@@ -15,7 +15,7 @@ verifies:
     - engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp
     - engine/tools/extreme-web-asset
     - engine/src/assets/geometry-product
-    - engine/src/assets/OegPackV4.ts
+    - engine/src/assets/OegPackV5.ts
     - engine/src/assets/ImageTextureProduct.ts
     - engine/src/assets/ImageTexturePages.ts
     - engine/src/assets/PcMaterialTextures.ts
@@ -60,18 +60,18 @@ Compact只定义后续授权边界，不预建详案。正式GPU ABI、二进制
 
 | 链路 | 已读取的producer→consumer | 当前事实与问题 |
 | --- | --- | --- |
-| Native几何 | [offline脚本](../../engine/tools/cook-offline-scene.mjs)、[range脚本](../../engine/tools/cook-range-gltf-scene.mjs) → [Importer](../../engine/tools/asset-core/src/import/GltfImporter.cpp) → [CanonicalGeometry](../../engine/tools/asset-core/src/geometry/CanonicalGeometry.cpp) → [GeometryCooker](../../engine/tools/asset-core/src/geometry/GeometryCooker.cpp) | 普通共享mesh保留。P0-2已统一选定scene的可达节点/mesh域，Native与offline显式拒绝尚不支持的`EXT_mesh_gpu_instancing`，range仍拒绝node extension。完整Catalog/实例扩展与多primitive顺序绑定改造属于P1-1。 |
-| 内存与增量 | `CookAndWriteSceneV4/WritePack`、range task key、offline resume | Native先保留全Canonical/全Cooked，再同时保留decoded pages、encoded pages和完整文件buffer；shard目标不是内存上限。Range每mesh任务缓解全场峰值，但整体sourceHash、cookerHash和shard参数扩大失效范围。 |
-| 几何身份/属性 | `DomainKey`、`FinalizeCanonicalGeometryAssetV4`、`GeometryCookCompatibility/GeometryAppearanceProfile` | Native domain/hash含concrete materialId。源有TANGENT/UV1/COLOR就保留；UV权重也保留潜在未来用途，不是实际material liveness。Web compatibility已局部排除数值材质参数，但最终canonical/product链仍须一致拆分。 |
-| 几何产品 | [DecodedGeometryProduct](../../engine/tools/asset-core/src/product/DecodedGeometryProduct.cpp) → [Writer](../../engine/tools/asset-core/src/package/OegPackWriter.cpp) → [OegPackV4](../../engine/src/assets/OegPackV4.ts) → [Provider](../../engine/src/assets/geometry-product/OegPackProductProvider.ts) | OEGPACK4 / Product schema3 / Query section3 / WebCook ABI7；独立256KiB raw/Zstd页，完整Query放metadata prefix；packContentHash被当ProductID，耦合offset/分包/压缩布局。 |
-| 驻留 | `GeometryProductAdmission`、`GeometryProductResidentAttributes` → `GpuModelResidency/VirtualGeometryResidency/GeometryProductBytePool` | 主视图页准备也交叉读取Query。最新Runtime已按有效前缀上传并以16B单位分配，不把全部256KiB尾padding搬入VRAM；这套机制保留。 |
-| Query | [QuerySection](../../engine/src/assets/geometry-product/GeometryProductQuerySection.ts) → [Cut](../../engine/src/gpu/GeometryQueryCut.ts) → [Directory](../../engine/src/gpu/GeometryQueryDirectory.ts) → WorkingSet/SCGI | 全量复制、hash、Set/Map、parents对象图；每coarse cluster展开同一finer group children；所有LOD保存primitive/vertex maps。coverage-critical coarse不提供exact覆盖证明。 |
-| Image生产 | [PcMaterialTextures](../../engine/src/assets/PcMaterialTextures.ts)、[ImageTextureCook](../../engine/src/assets/codec/ImageTextureCook.ts)、`extreme-web-asset/*` | 有material叶子DCE、不透明alpha与常量通道检测；P0-2保留specular线性A为`data-rgba`，exact请求只看MASK alpha输出闭包；readMask尚未指导通道收窄。任务以imageIndex/semantic/address区分，hash payload主要在各任务目录内复用。Exact alpha始终RAW R8；constant检测未消除整个产品。 |
+| Native几何 | [Catalog](../../engine/tools/offline-asset-catalog.mjs) → [Importer](../../engine/tools/asset-core/src/import/GltfImporter.cpp) → [统一编译](../../engine/tools/compile-offline-geometry.mjs) | 两入口统一选定scene/primitive/instance域。普通共享与EXT TRS实例均生成prototype+placement；custom列明确拒绝，列式Scene Product留P1-5。 |
+| 内存与增量 | Canonical Primitive → [Action/CAS](../../engine/tools/asset-compiler-store.mjs) → LOD Product | 一次准入一个primitive；Native进程默认2GiB硬commit预算。单primitive仍在此上限内运行现有完整LOD算法，不宣称外存LOD或任意巨大primitive可处理。import与LOD分别缓存，等价编码在Canonical blob汇合。 |
+| 几何身份/属性 | Canonical hash、[MaterialUsage](../../engine/src/assets/MaterialUsage.ts)、GeometryCooker | concrete material ID移出hash；保留alpha/two-sided、完整原LOD权重和属性。活性只控制最终发射，删除无consumer的TANGENT/UV/COLOR，不改简化精度。 |
+| 几何产品 | DecodedGeometryProduct → Writer → [OegPackV5](../../engine/src/assets/OegPackV5.ts) → Provider | OEGPACK5 / schema4 / binary4 / profile5 / WebCook ABI8；逻辑页上限256KiB，transport保存有效prefix。独立ProductID与package hash分离；G/Q块独立hash并物理相邻。 |
+| 驻留 | ResidentAttributes → GpuModelResidency/VirtualGeometryResidency/BytePool | 继续复用既有SoA4和16B分配。Query root+CSR+resident页在device共享64MiB CPU准入账本计费；读取/ready预算按G/Q实际extent，GPU上传只算geometry。 |
+| Query | [QueryProduct](../../engine/src/assets/geometry-product/GeometryQueryProduct.ts) → Cut → Directory → WorkingSet/SCGI | small graph + 独立页correspondence；连续base、coarse invalid constant与raw例外，refineGroup+CSR替代展开children/parents对象图。coarse仍无exact覆盖证明，query cut下钻精确leaf；source身份/角点不变。 |
+| Image生产 | [PcMaterialTextures](../../engine/src/assets/PcMaterialTextures.ts)、[ImageTextureCook](../../engine/src/assets/codec/ImageTextureCook.ts)、`extreme-web-asset/*` | 有material叶子DCE、不透明alpha与常量通道检测；P0-2保留specular线性A为`data-rgba`，exact请求只看MASK alpha输出闭包；readMask尚未指导通道收窄。任务仍以imageIndex/semantic/address区分，canonical decode/mip、AVIF encode与quality evaluation已统一到本地CAS，相同像素可跨imageIndex复用中间结果。发布侧正式Image Product身份与全局payload布局留后续单元。Exact alpha始终RAW R8；constant检测未消除整个产品。 |
 | Image消费 | `ImageTextureImport/KtxImport/Preparation/Pages` → [Transcoder](../../engine/src/gpu/ImageTextureTranscoder.ts) → [TextureResidency](../../engine/src/gpu/TextureResidency.ts)/[VT](../../engine/src/gpu/VirtualTextureResidency.ts) | Web冷导入PNG/Canonical KTX；P0-2使Offline复用同一受限KTX importer与扩展source选择。Offline AVIF→browser bitmap→RGBA upload→GPU mip/assembly/BC7/BC5/BC4，`data-rgba`走线性BC7 RGBA，exact R8独立且coverage常驻。KTX输入能力不等于direct BC transport。 |
-| Material/发布 | [AppearanceGraphCompiler](../../engine/src/material/AppearanceGraphCompiler.ts)、`CanonicalMaterial`、`shaders/native_material`、`AppearanceProgramRegistry`、`GpuNativeMaterialPublication` | 已有图DCE/readMask、native code、literal/parameter分离；Offline仍主要输出重复glTF材质JSON及绑定，没有统一Usage IR/正式Material Product。 |
+| Material/发布 | [AppearanceGraphCompiler](../../engine/src/material/AppearanceGraphCompiler.ts)、`CanonicalMaterial`、`shaders/native_material`、`AppearanceProgramRegistry`、`GpuNativeMaterialPublication` | 已有图DCE/readMask、native code、literal/parameter分离；Offline仍主要输出重复glTF材质JSON及绑定，已有统一Usage IR，尚无正式Material Product。 |
 | Model/Scene | `ModelDefinition/ModelAsset/InstanceSet/RenderSource` → [ScenePublication](../../engine/src/gpu/ScenePublication.ts) | 有共享内容和批量实例；sourcePlacements仍展开placement×model primitives的CPU记录，不能因文件列式化就声称Runtime复杂度变O(N+P)。 |
 
-P0-2已修复原specular A被`data-rgb`置255、Offline忽略Basis扩展source、Native导入全部scene节点和未绑定primitive误用材质0的问题。独立小输入已验证Web PNG与Native AVIF经真实BC7 RGBA→Standard材质消费，未用exact coverage掩盖普通shading alpha；完整结果、消费者必要性与限制见[执行§16](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p0-2-results)。原有错误输出不是Exact基准；这不证明全场High画质/性能资格，亦不表示通道收窄、扩展实例或Query新格式已实现。
+P0-2已修复原specular A被`data-rgb`置255、Offline忽略Basis扩展source、Native导入全部scene节点和未绑定primitive误用材质0的问题。独立小输入已验证Web PNG与Native AVIF经真实BC7 RGBA→Standard材质消费，未用exact coverage掩盖普通shading alpha；完整结果、消费者必要性与限制见[执行§16](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p0-2-results)。原有错误输出不是Exact基准；这不证明全场High画质/性能资格，P1-1～P1-3随后完成实例与Query切换；通道收窄与正式Image/Material Product仍未实施。
 
 ## 3. 负载与已测字节依据
 
@@ -348,7 +348,7 @@ Optimization remark至少含对象/Action/consumer、decision、before/after log
 
 | 决策 | 依据与具体入口 | 状态 |
 | --- | --- | --- |
-| cgltf实例/现有meshopt内核 | 现有1.15 pinned header；meshoptimizer v1.3 vertex/index/meshlet/LOD | 直接复用现有依赖，Offline EXT接线待实施；不因2026新提交升级简化profile |
+| cgltf实例/现有meshopt内核 | 现有1.15 pinned header；meshoptimizer v1.3 vertex/index/meshlet/LOD | 直接复用现有依赖，Offline EXT已接入统一Catalog；不因2026新提交升级简化profile |
 | attribute/channel分析 | gltfpack `mesh.cpp::filterStreams`；glTF-Transform `list-texture-channels/dedup` | 拟采纳分析思想/可许可局部逻辑；不套默认quantize/merge/prune |
 | Geometry无损编码 | meshoptimizer vertex codec；NVIDIA uint32 arithmetic与raw条件 | Candidate；角点、F32与全部异常分支本地验证后选 |
 | DGF/DGFS、VMV GTS | DGF `Quantization/DGFS.cpp`；VMV `OptimalStrips.cpp/GTS*.hlsl` | DGF不作Exact ABI；GTS/量化/mesh shader只Reference，Compact另议 |
@@ -365,7 +365,7 @@ P2需要确定的不是“哪种格式现代”，而是同质量、同目标设
 
 Compact在Exact闭合后单独设计/授权：位置/UV量化、RDO/DCT、激进LOD与可证明error预算。明确区分cold恢复F32（部署小但GPU stride不变）与GPU保持量化（改GPU ABI/有稳定ALU成本）；跨group/LOD裂缝、error/bounds传播、C/X/Y/LOD、normal/moment和coverage不得省略。当前不冻结其编码或范围。
 
-新版本暂称OEGPACK5、Geometry Product/Query VNext、Image VNext、Model/Scene VNext；编号在各自单元一次冻结，容器不等于所有typed schema。Native/WASM/原生writer-validator/reader-provider/descriptor-capture/spill/Worker/全部实际consumer、reset/capacity/abort/retry/retire必须在对应unit一并切换。旧产物重Cook，稳定边界删除旧parser/writer/exports/vendor/build依赖与过期表示测试；只迁移必要语义oracle，不建V3/V4/V5永久adapter或伪造旧全Query的bridge。
+Geometry合同已冻结为OEGPACK5、Geometry Product schema4/binary4/profile5、Query4及WebCook ABI8；Image VNext、Model/Scene VNext编号在各自单元一次冻结，当前Image仍为schema4，容器不等于所有typed schema。Native/WASM/原生writer-validator/reader-provider/descriptor-capture/spill/Worker/全部实际consumer、reset/capacity/abort/retry/retire必须在对应unit一并切换。旧产物重Cook，稳定边界删除旧parser/writer/exports/vendor/build依赖与过期表示测试；只迁移必要语义oracle，不建V3/V4/V5永久adapter或伪造旧全Query的bridge。
 
 原局部C1的catalog/实例/恢复保留为新P1输入单元；C2扩为Query/身份/有效prefix；C3保留为P2无损geometry比较；C4扩为统一产品/完整source/release集成。删除“全LOD完整map数组必须永久保存”“任何块固定256KiB”“pack hash等于Product”“47GB是新方案目标”的解释。旧局部两文件删除，导航和来源引用更新；仅Git/原始诊断追溯，不留redirect文档。
 

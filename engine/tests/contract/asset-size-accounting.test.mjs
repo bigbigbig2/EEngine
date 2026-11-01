@@ -33,44 +33,52 @@ async function geometryFixture(root) {
     }
     return { ids, decoded, encoded: page ? decoded : zstdCompressSync(decoded), codec: page ? 0 : 1, identity: identity.digest().subarray(0, 16) };
   });
-  const query = Buffer.alloc(656);
-  query.writeUInt32LE(0x3251474f); query.writeUInt32LE(3, 4); query.writeUInt32LE(160, 8); query.writeUInt32LE(656, 12);
-  let cursor = 160;
-  for (const [count, countAt, offsetAt, stride] of [[2,48,72,32],[4,52,76,80],[2,56,80,4],
-    [2,60,84,4],[2,64,88,4],[2,68,92,4],[6,96,104,4],[14,100,108,4]]) {
-    query.writeUInt32LE(count, countAt); query.writeUInt32LE(cursor, offsetAt); cursor += count * stride;
-  }
-  let vertex = 0;
-  for (let i = 0; i < 4; i++) {
-    const at = 224 + i * 80;
-    query.writeUInt32LE(i % 2 ? 1 : 2, at + 12); query.writeUInt32LE(i % 2 ? 6 : 5, at + 24);
-    query.writeUInt32LE(vertex, at + 76); vertex += i % 2 ? 3 : 4;
-  }
-  const header = Buffer.alloc(256); header.write("OEGPACK\0");
-  for (const [at, value] of [[8,4],[16,0x01020304],[20,256],[24,18],[28,262144],[36,1],
-    [40,2],[44,2],[48,4],[52,4],[56,2],[60,1],[64,1]]) header.writeUInt32LE(value, at);
-  for (const [at, value] of [[72,256],[80,512],[88,528],[96,720],[104,784],[120,912],[112,928],[208,944],[216,656],[128,1792]]) header.writeBigUInt64LE(BigInt(value), at);
-  const file = Buffer.alloc(1792 + pages[0].encoded.length + pages[1].encoded.length);
-  header.writeBigUInt64LE(BigInt(file.length), 136); header.copy(file);
-  file.writeUInt32LE(2, 256 + 104); file.writeUInt32LE(2, 384 + 104);
-  // Format has all optional streams plus a one-bit tangent sign per vertex.
-  file.writeUInt16LE(32, 928); file.writeUInt16LE(63, 930);
-  file[932] = 0; file[933] = 12; file[934] = 16; file[935] = 20; file[936] = 24; file[937] = 28; file[938] = 2; file[939] = 1;
-  query.copy(file, 944);
-  let encodedAt = 1792;
-  pages.forEach((page, index) => {
-    const pa = 784 + index * 64;
-    file.writeBigUInt64LE(BigInt(encodedAt), pa);
-    for (const [at, value] of [[8,page.encoded.length],[12,262144],[16,page.ids[0]],[20,2],[24,page.codec],[28,index ? 0 : 1],[48,crc32(page.encoded)]]) file.writeUInt32LE(value, pa + at);
-    page.identity.copy(file, pa + 32); page.encoded.copy(file, encodedAt); encodedAt += page.encoded.length;
-    let offset = 0;
-    page.ids.forEach((id) => {
-      const ga = 720 + id * 16;
-      file.writeUInt32LE(index, ga); file.writeUInt32LE(offset, ga + 4); file.writeUInt32LE(groups[id].length, ga + 8);
-      offset += groups[id].length;
+  // Query4 root and independently authenticated per-page correspondence.
+  const query = Buffer.alloc(512);
+  [0x3449474f,4,128,512].forEach((value,i)=>query.writeUInt32LE(value,i*4));
+  [4,4,2,2,128,384,416].forEach((value,i)=>query.writeUInt32LE(value,48+i*4));
+  const queryPages=pages.map((page,pageId)=>{
+    const counts=page.ids.map(id=>({triangles:id%2?1:2,vertices:id%2?3:4}));
+    const values=counts.reduce((n,c)=>n+c.triangles+c.vertices,0);
+    const bytes=Buffer.alloc(104+values*4);
+    [0x3450514f,4,pageId,2,bytes.length,64,104].forEach((value,i)=>bytes.writeUInt32LE(value,i*4));
+    let cursor=0;
+    page.ids.forEach((id,i)=>{
+      const at=64+i*20,c=counts[i];
+      bytes.writeUInt32LE(id,at);bytes.writeUInt32LE(1,at+4);bytes.writeUInt32LE(cursor,at+8);cursor+=c.triangles;
+      bytes.writeUInt32LE(1,at+12);bytes.writeUInt32LE(cursor,at+16);cursor+=c.vertices;
+      query.writeUInt32LE(id%2?id-1:0xffffffff,384+id*8);
+      query.writeUInt32LE(c.triangles|(c.vertices<<16),388+id*8);
     });
+    Buffer.from(hash(bytes),"hex").copy(query,416+pageId*48);
+    query.writeUInt32LE(bytes.length,448+pageId*48);query.writeUInt32LE(2,452+pageId*48);
+    return bytes;
   });
-  Buffer.from(hash(file.subarray(0, 1792)), "hex").copy(file, 176);
+  Buffer.from(hash(query),"hex").copy(query,80);
+  const header = Buffer.alloc(256); header.write("OEGPACK\0");
+  for (const [at,value] of [[8,5],[16,0x01020304],[20,256],[24,18],[28,262144],[36,1],[40,2],[44,2],[48,4],[52,4],[56,2],[60,1],[64,1]])header.writeUInt32LE(value,at);
+  for(const [at,value]of [[72,256],[80,512],[88,528],[96,720],[104,784],[120,848],[112,864],[208,880],[216,512],[128,1792]])header.writeBigUInt64LE(BigInt(value),at);
+  // Effective prefixes have no decoded 256KiB tail.
+  pages.forEach((page,index)=>{page.decoded=page.decoded.subarray(0,index?544:480);page.encoded=index?page.decoded:zstdCompressSync(page.decoded);});
+  const file=Buffer.alloc(1792+pages.reduce((sum,page,i)=>sum+page.encoded.length+queryPages[i].length,0));
+  header.writeBigUInt64LE(BigInt(file.length),136);header.copy(file);
+  file.writeUInt32LE(2,360);file.writeUInt32LE(2,488);
+  file.writeUInt16LE(32,864);file.writeUInt16LE(63,866);
+  file[868]=0;file[869]=12;file[870]=16;file[871]=20;file[872]=24;file[873]=28;file[874]=2;file[875]=1;
+  query.copy(file,880);
+  let encodedAt=1792;
+  pages.forEach((page,index)=>{
+    const pa=784+index*32;page.identity.copy(file,pa);
+    file.writeUInt32LE(page.ids[0],pa+16);file.writeUInt32LE(2,pa+20);file.writeUInt32LE(page.decoded.length,pa+24);
+    for(const [kind,encoded,decoded,codec]of [[0,page.encoded,page.decoded.length,page.codec],[1,queryPages[index],queryPages[index].length,0]]){
+      const at=1392+index*128+kind*64;
+      Buffer.from(hash(encoded),"hex").copy(file,at);file.writeBigUInt64LE(BigInt(encodedAt),at+32);
+      [encoded.length,decoded,codec,crc32(encoded),kind,index].forEach((value,i)=>file.writeUInt32LE(value,at+40+i*4));
+      encoded.copy(file,encodedAt);encodedAt+=encoded.length;
+    }
+    let offset=0;page.ids.forEach(id=>{const at=720+id*16;file.writeUInt32LE(index,at);file.writeUInt32LE(offset,at+4);file.writeUInt32LE(groups[id].length,at+8);offset+=groups[id].length;});
+  });
+  Buffer.from(hash(file.subarray(0,1792)),"hex").copy(file,176);
   await writeFile(join(root, "geometry.oegpack"), file);
   const scene = { schema: "eengine-scene-v4", packs: [{ uri: "geometry.oegpack" }], assets: [{}, {}],
     instances: [{ asset: 0, flags: 6, transform: matrix }, { asset: 1, flags: 6, transform: matrix }] };
@@ -88,14 +96,14 @@ test("hand-counted LOD/attributes/Query/padding and interleaved page membership 
   assert.equal(leaf.positionBytes, 96); assert.equal(leaf.tangentSignBytes, 2); assert.equal(leaf.uv1Bytes, 32);
   assert.equal(leaf.vertexAlignmentBytes, 6); assert.equal(leaf.internalAlignmentBytes, 58);
   assert.equal(parent.internalAlignmentBytes, 64);
-  assert.equal(pack.encodedPageBytes, 262144 + parentEncodedBytes);
-  assert.equal(pack.effectivePrefixBytes, 1024); assert.equal(pack.decodedPageBytes, 524288);
-  assert.equal(pack.packagingBytes, 468); assert.equal(pack.directoryBytes, 476); assert.equal(pack.hierarchyBytes, 192);
-  assert.equal(report.query.encodedBytes, 656); assert.equal(report.query.primitiveMapBytes, 24); assert.equal(report.query.vertexMapBytes, 56);
+  assert.equal(pack.encodedPageBytes, 544 + parentEncodedBytes);
+  assert.equal(pack.effectivePrefixBytes, 1024); assert.equal(pack.decodedPageBytes, 1024);
+  assert.equal(pack.packagingBytes, 420); assert.equal(pack.directoryBytes, 668); assert.equal(pack.hierarchyBytes, 192);
+  assert.equal(report.query.encodedBytes, 800); assert.equal(report.query.primitiveMapBytes, 24); assert.equal(report.query.vertexMapBytes, 56);
   assert.equal(report.query.leafVertexMapBytes, 32); assert.equal(report.query.parentVertexMapBytes, 24);
   assert.equal(report.TOTAL.physicalBytes, file.length + (await stat(join(root, "scene.oescene"))).size);
   assert.equal(report.runtime.vramPeakBytes, null);
-  assert.ok(report.remarks.some((r) => /liveness|Usage IR/.test(r.reason)));
+  assert.ok(report.remarks.some((r) => /Material Usage/.test(r.reason)));
 });
 
 test("shared ranges, duplicate objects, exact mips and source JSON spans are distinct accounting domains", async () => {
@@ -147,7 +155,7 @@ test("corrupt pages, unsupported u64, cancellation and output collisions fail wi
   await assert.rejects(accountScene(root, { manifestName: "scene.oescene", signal: controller.signal }), /abort/i);
   const bad = Buffer.from(file); bad[bad.length - 1] ^= 1;
   await writeFile(join(root, "geometry.oegpack"), bad);
-  await assert.rejects(writeAssetSizeReport(root, { manifestName: "scene.oescene" }), /checksum/);
+  await assert.rejects(writeAssetSizeReport(root, { manifestName: "scene.oescene" }), /identity mismatch/);
   bad.writeBigUInt64LE(0xffffffffffffffffn, 104); await writeFile(join(root, "geometry.oegpack"), bad);
   await assert.rejects(accountScene(root, { manifestName: "scene.oescene" }), /extent/);
   await assert.rejects(stat(join(root, "size-accounting.json")), { code: "ENOENT" });

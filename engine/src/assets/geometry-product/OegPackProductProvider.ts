@@ -1,5 +1,5 @@
 import { OEGPACK_V4_PAGE_BYTES } from "../GeometryAbiV4.js";
-import { openOegPackV4, type OegPackDecodedPageV4, type OegPackV4 } from "../OegPackV4.js";
+import { openOegPackV5, type OegPackDecodedPageV5, type OegPackV5 } from "../OegPackV5.js";
 import {
   assertGeometryProductDescriptorV1,
   encodeAssetRecordsV4,
@@ -11,7 +11,7 @@ import {
   type GeometryProductDescriptorV1,
   type GeometryProductProviderV1,
   type GeometryProductRevisionSourceV1,
-  type GeometryPageProductV1,
+  type GeometryPageProductV1
 } from "./GeometryProductV1.js";
 
 export interface OegPackPreparedReader {
@@ -29,11 +29,11 @@ export interface OegPackPreparation {
 }
 
 export class OegPackProductProvider implements GeometryProductProviderV1 {
-  readonly #packPromise: Promise<OegPackV4>;
+  readonly #packPromise: Promise<OegPackV5>;
   #released = false;
 
   constructor(
-    pack: OegPackV4 | Promise<OegPackV4>,
+    pack: OegPackV5 | Promise<OegPackV5>,
     readonly preparation?: OegPackPreparation
   ) {
     this.#packPromise = Promise.resolve(pack);
@@ -56,24 +56,24 @@ export class OegPackProductProvider implements GeometryProductProviderV1 {
   }
 }
 
-export function descriptorFromOegPack(pack: OegPackV4): GeometryProductDescriptorV1 {
-  const productId = fromHex(pack.header.packContentHash);
+export function descriptorFromOegPack(pack: OegPackV5): GeometryProductDescriptorV1 {
+  const productId = fromHex(pack.header.productId);
   const pageRecords = encodeGeometryProductPageRecordsV1(
     pack.pages.map((page) => ({
       decodedHash128: fromHexBytes(page.decodedContentHash128, 16),
       firstGroup: page.firstGroup,
       groupCount: page.groupCount,
-      flags: 0,
-      reserved: 0,
-    })),
+      decodedBytes: page.decodedBytes,
+      flags: page.flags
+    }))
   );
   const descriptor: GeometryProductDescriptorV1 = Object.freeze({
-    schemaVersion: 3,
+    schemaVersion: 4,
     productId,
     revision: 0,
     producerKind: "offline-native",
-    producerId: "eengine-oegpack-v4",
-    producerVersion: "4.0-soa-query3",
+    producerId: "eengine-oegpack-v5",
+    producerVersion: "5.0-soa-query4",
     sourceIdentityKind: "content-sha256",
     sourceIdentityHash: productId.slice(),
     recipeHash: fromHex(pack.header.recipeHash),
@@ -81,13 +81,13 @@ export function descriptorFromOegPack(pack: OegPackV4): GeometryProductDescripto
     decodedPageBytes: OEGPACK_V4_PAGE_BYTES,
     assetRecords: encodeAssetRecordsV4(pack.assets),
     rootNodeIds: pack.rootNodeIndices.slice(),
-    hierarchyNodes: pack.hierarchyBytes.slice(),
+    hierarchyNodes: pack.hierarchyBytes,
     groupDirectory: encodeGroupDirectoryV4(pack.groups),
     pageRecords,
     bootstrapPageIds: pack.bootstrapPageIds.slice(),
     vertexFormats: encodeVertexFormatsV4(pack.vertexFormats),
     activationPageIds: Uint32Array.from([...new Set(pack.bootstrapPageIds)].sort((a, b) => a - b)),
-    querySection: pack.querySection.slice(),
+    queryIndex: pack.queryIndex
   });
   return descriptor;
 }
@@ -95,15 +95,15 @@ export function descriptorFromOegPack(pack: OegPackV4): GeometryProductDescripto
 export class OegPackProductRevisionSource implements GeometryProductRevisionSourceV1 {
   #released = false;
   constructor(
-    readonly pack: OegPackV4,
+    readonly pack: OegPackV5,
     readonly descriptor: GeometryProductDescriptorV1,
-    readonly prepared?: OegPackPreparedReader,
+    readonly prepared?: OegPackPreparedReader
   ) {}
-  #toPageProduct(pageId: number, page: OegPackDecodedPageV4): GeometryPageProductV1 {
+  #toPageProduct(pageId: number, page: OegPackDecodedPageV5): GeometryPageProductV1 {
     const recordOffset = pageId * 32;
     const expectedHash = this.descriptor.pageRecords.slice(recordOffset, recordOffset + 16);
     const decoded = page.bytes;
-    if (decoded.byteLength !== OEGPACK_V4_PAGE_BYTES)
+    if (decoded.byteLength !== this.pack.pages[pageId]!.decodedBytes)
       throw new Error("OEGPACK adapter returned a non-256 KiB page");
     // The pack's public decoded view must not alias a published Product page.
     const bytes = decoded.slice().buffer;
@@ -119,7 +119,8 @@ export class OegPackProductRevisionSource implements GeometryProductRevisionSour
             ? undefined
             : fromHexBytes(page.decodedPageHash128.slice(0, 32), 16),
         bytes,
-      }),
+        queryBytes: page.queryBytes.slice(0)
+      })
     );
   }
   async readPage(pageId: number, signal?: AbortSignal): Promise<GeometryPageProductV1> {
@@ -136,7 +137,7 @@ export class OegPackProductRevisionSource implements GeometryProductRevisionSour
   async readPages(
     pageIds: ArrayLike<number>,
     signal?: AbortSignal,
-    priority: 0 | 1 | 2 = 0,
+    priority: 0 | 1 | 2 = 0
   ): Promise<readonly GeometryPageProductV1[]> {
     throwIfAborted(signal);
     if (this.#released) throw new Error("OEGPACK Product revision has been released");
@@ -175,7 +176,7 @@ function fromHexBytes(value: string, byteLength: number): Uint8Array {
   if (!new RegExp(`^[0-9a-f]{${byteLength * 2}}$`, "u").test(value))
     throw new Error(`expected ${byteLength}-byte lowercase hex`);
   return Uint8Array.from({ length: byteLength }, (_, index) =>
-    Number.parseInt(value.slice(index * 2, index * 2 + 2), 16),
+    Number.parseInt(value.slice(index * 2, index * 2 + 2), 16)
   );
 }
 function throwIfAborted(signal?: AbortSignal): void {

@@ -50,7 +50,7 @@ std::array<std::uint8_t, 16> ComputeGeometryPageIdentityV1(
 namespace {
 
 struct PendingPage {
-    std::vector<std::uint8_t> decoded = std::vector<std::uint8_t>(kGeometryPageBytesV4, 0u);
+    std::vector<std::uint8_t> decoded;
     std::vector<std::uint32_t> groups;
     /** Per-Group payload digest, parallel to `groups`, used for page identity. */
     std::vector<Hash256> groupDigests;
@@ -59,138 +59,137 @@ struct PendingPage {
     bool bootstrap = false;
 };
 
-/** Query section V3 is a descriptor index over the same decoded page bytes.
- * Coarse simplification has no coverage proof, so the minimum guaranteed cut
- * contains every refinement leaf. No simplified hull is labelled exact. */
-std::vector<std::uint8_t> BuildQuerySection(
-    const DecodedGeometryProductPlanV1& product,
-    const std::vector<SerializedGroupV4>& groups,
-    const Hash256& recipeHash) {
-    constexpr std::uint32_t headerBytes = 160u;
-    constexpr std::uint32_t assetStride = 32u;
-    constexpr std::uint32_t clusterStride = 80u;
-    std::vector<std::uint32_t> groupBegins(groups.size() + 1u, 0u);
-    for (std::size_t group = 0u; group < groups.size(); ++group) {
-        GroupHeaderV4 header{};
-        DecodeRecordV4(groups[group].bytes.data(), &header);
-        if (header.meshletCount == 0u || header.meshletCount > 128u ||
-            std::uint64_t(header.meshletHeaderOffset) +
-                std::uint64_t(header.meshletCount) * sizeof(MeshletHeaderV4) > groups[group].bytes.size()) {
-            throw std::runtime_error("query source has an invalid meshlet range");
-        }
-        const auto next = std::uint64_t(groupBegins[group]) + header.meshletCount;
-        if (next >= kInvalidId) throw std::runtime_error("query cluster identity exhausted");
-        groupBegins[group + 1u] = std::uint32_t(next);
+
+/** Small group graph + per-page identity payload. The graph does not expand
+ * refinement children or source maps, and never contains package locators. */
+void BuildQueryProduct(DecodedGeometryProductPlanV1& product,
+    const std::vector<SerializedGroupV4>& groups, const Hash256& recipeHash) {
+    constexpr std::uint32_t headerBytes = 128u, groupBytes = 64u, clusterBytes = 8u, pageBytes = 48u;
+    std::vector<GroupHeaderV4> headers(groups.size());
+    std::vector<std::uint32_t> begins(groups.size()+1u, 0u), owners(groups.size());
+    for (std::uint32_t a = 0u; a < product.assets.size(); ++a) {
+        const auto& asset = product.assets[a];
+        for (auto g = asset.groupBegin; g < asset.groupBegin + asset.groupCount; ++g) owners[g] = a;
     }
-    std::vector<std::uint32_t> children, roots, minimum, pages, primitives, vertices;
-    std::vector<std::array<std::uint32_t, 8>> assets;
-    std::vector<std::array<std::uint32_t, 20>> clusters;
-    clusters.reserve(groupBegins.back());
-    const auto floatBits = [](float value) {
-        if (!std::isfinite(value)) throw std::runtime_error("query source bounds/error are non-finite");
-        std::uint32_t bits;
-        std::memcpy(&bits, &value, sizeof(bits));
-        return bits;
+    for (std::uint32_t g = 0u; g < groups.size(); ++g) {
+        DecodeRecordV4(groups[g].bytes.data(), &headers[g]);
+        const auto& h = headers[g];
+        if (h.meshletCount < 1u || h.meshletCount > 128u ||
+            std::uint64_t(h.meshletHeaderOffset)+std::uint64_t(h.meshletCount)*sizeof(MeshletHeaderV4)>groups[g].bytes.size())
+            throw std::runtime_error("Query group meshlet domain is invalid");
+        if (std::uint64_t(begins[g])+h.meshletCount >= kInvalidId) throw std::runtime_error("Query cluster identity exhausted");
+        begins[g+1u] = begins[g]+h.meshletCount;
+    }
+    const std::uint64_t total = headerBytes + std::uint64_t(groups.size())*groupBytes +
+        std::uint64_t(begins.back())*clusterBytes + std::uint64_t(product.pages.size())*pageBytes;
+    if (total > 32u*1024u*1024u) throw std::runtime_error("Query graph exceeds admitted root capacity; partition the product");
+    product.queryIndex.assign(std::size_t(total), 0u);
+    auto& index = product.queryIndex;
+    const auto put = [&](std::size_t at, std::uint32_t value) { EncodeRecordV4(index.data()+at,value); };
+    const auto bits = [](float value) {
+        if (!std::isfinite(value)) throw std::runtime_error("Nonfinite query bounds/error");
+        std::uint32_t result; std::memcpy(&result,&value,4u); return result;
     };
-    for (std::uint32_t assetId = 0u; assetId < product.assets.size(); ++assetId) {
-        const auto& asset = product.assets[assetId];
-        const auto rootBegin = std::uint32_t(roots.size());
-        const auto cutBegin = std::uint32_t(minimum.size());
-        const auto pageBegin = std::uint32_t(pages.size());
-        std::vector<std::uint32_t> assetPages;
-        for (std::uint32_t groupId = asset.groupBegin;
-             groupId < asset.groupBegin + asset.groupCount; ++groupId) {
-            const auto& source = groups[groupId];
-            const auto& directory = product.groups[groupId];
-            GroupHeaderV4 header{};
-            DecodeRecordV4(source.bytes.data(), &header);
-            std::uint32_t sourcePrimitive = 0u, sourceVertex = 0u;
-            for (std::uint32_t meshletId = 0u; meshletId < header.meshletCount; ++meshletId) {
-                MeshletHeaderV4 meshlet{};
-                DecodeRecordV4(source.bytes.data() + header.meshletHeaderOffset +
-                    meshletId * sizeof(meshlet), &meshlet);
-                const auto clusterId = groupBegins[groupId] + meshletId;
-                if (clusterId != clusters.size()) throw std::runtime_error("query asset group ranges overlap");
-                const auto childBegin = std::uint32_t(children.size());
-                const bool leaf = meshlet.refineGroupId == kInvalidId;
-                if (!leaf) {
-                    if (meshlet.refineGroupId < asset.groupBegin ||
-                        meshlet.refineGroupId >= asset.groupBegin + asset.groupCount) {
-                        throw std::runtime_error("query refinement escapes its asset");
-                    }
-                    for (auto child = groupBegins[meshlet.refineGroupId];
-                         child < groupBegins[meshlet.refineGroupId + 1u]; ++child) {
-                        children.push_back(child);
-                    }
-                }
-                if (source.flags & kGroupBootstrap) roots.push_back(clusterId);
-                if (leaf) {
-                    minimum.push_back(clusterId);
-                    assetPages.push_back(directory.pageId);
-                }
-                // All unproven coarse surfaces are coverage-critical. Error
-                // class 0 is exact leaf; class 1 is approximate raster geometry.
-                const auto flags = (leaf ? 1u : 2u) | 4u;
-                clusters.push_back({
-                    directory.pageId, groupId, meshletId, meshlet.triangleCount,
-                    meshlet.materialId, header.vertexFormatId, flags, assetId,
-                    floatBits(meshlet.bboxMin[0]), floatBits(meshlet.bboxMin[1]), floatBits(meshlet.bboxMin[2]),
-                    floatBits(meshlet.bboxMax[0]), floatBits(meshlet.bboxMax[1]), floatBits(meshlet.bboxMax[2]),
-                    floatBits(leaf ? 0.0f : header.parentError), childBegin,
-                    std::uint32_t(children.size()) - childBegin, header.lodLevel,
-                    std::uint32_t(primitives.size()), std::uint32_t(vertices.size())});
-                if (std::uint64_t(sourcePrimitive) + meshlet.triangleCount > source.stablePrimitiveIds.size() ||
-                    std::uint64_t(sourceVertex) + meshlet.vertexCount > source.sourceVertexIds.size()) {
-                    throw std::runtime_error("query source correspondence is incomplete");
-                }
-                for (std::uint32_t triangle = 0u; triangle < meshlet.triangleCount; ++triangle) {
-                    primitives.push_back(source.stablePrimitiveIds[sourcePrimitive++]);
-                }
-                for (std::uint32_t vertex = 0u; vertex < meshlet.vertexCount; ++vertex) {
-                    vertices.push_back(source.sourceVertexIds[sourceVertex++]);
-                }
-            }
-            if (sourcePrimitive != source.stablePrimitiveIds.size() || sourceVertex != source.sourceVertexIds.size()) {
-                throw std::runtime_error("query source correspondence contains unowned records");
-            }
+    const auto groupsOffset = headerBytes;
+    const auto clustersOffset = groupsOffset+std::uint32_t(groups.size())*groupBytes;
+    const auto pagesOffset = clustersOffset+begins.back()*clusterBytes;
+    put(0u,0x3449474fu); put(4u,4u); put(8u,headerBytes); put(12u,std::uint32_t(total));
+    std::copy(recipeHash.begin(),recipeHash.end(),index.begin()+16u);
+    put(48u,std::uint32_t(groups.size())); put(52u,begins.back());
+    put(56u,std::uint32_t(product.pages.size())); put(60u,std::uint32_t(product.assets.size()));
+    put(64u,groupsOffset); put(68u,clustersOffset); put(72u,pagesOffset);
+    std::vector<std::vector<std::array<std::uint32_t,5>>> records(product.pages.size());
+    std::vector<std::vector<std::uint32_t>> values(product.pages.size());
+    std::vector<std::vector<std::uint8_t>> leafSeen(product.assets.size());
+    std::vector<std::uint32_t> leafCounts(product.assets.size(),0u);
+    for (std::uint32_t a=0u;a<product.assets.size();++a) leafSeen[a].resize((std::uint64_t(product.assets[a].sourceTriangleCount)+7u)/8u,0u);
+    const auto appendMap = [](const std::vector<std::uint32_t>& map, std::size_t begin, std::size_t count,
+        bool vertices, std::vector<std::uint32_t>& target) -> std::pair<std::uint32_t,std::uint32_t> {
+        if (begin > map.size() || count > map.size()-begin || count == 0u) throw std::runtime_error("Missing source correspondence");
+        bool sequence = map[begin] != kInvalidId && std::uint64_t(map[begin])+count <= kInvalidId;
+        bool invalid = vertices;
+        for (std::size_t i=0u;i<count;++i) {
+            sequence &= map[begin+i] == std::uint64_t(map[begin])+i;
+            invalid &= map[begin+i] == kInvalidId;
+            if (!vertices && map[begin+i] == kInvalidId) throw std::runtime_error("Invalid source primitive identity");
         }
-        std::sort(assetPages.begin(), assetPages.end());
-        assetPages.erase(std::unique(assetPages.begin(), assetPages.end()), assetPages.end());
-        pages.insert(pages.end(), assetPages.begin(), assetPages.end());
-        assets.push_back({rootBegin, std::uint32_t(roots.size()) - rootBegin,
-            cutBegin, std::uint32_t(minimum.size()) - cutBegin,
-            pageBegin, std::uint32_t(pages.size()) - pageBegin, 0u, 0u});
+        if (invalid) return {2u,kInvalidId};
+        if (sequence) return {0u,map[begin]};
+        const auto offset = std::uint32_t(target.size());
+        target.insert(target.end(),map.begin()+begin,map.begin()+begin+count);
+        return {1u,offset};
+    };
+    for (std::uint32_t g=0u;g<groups.size();++g) {
+        const auto& h=headers[g]; const auto& source=groups[g]; const auto& directory=product.groups[g];
+        const auto a=owners[g], at=groupsOffset+g*groupBytes;
+        put(at,directory.pageId); put(at+4u,a); put(at+8u,begins[g]); put(at+12u,h.meshletCount);
+        put(at+16u,h.vertexFormatId); put(at+20u,h.lodLevel); put(at+24u,source.flags);
+        put(at+28u,bits(h.parentError));
+        for (unsigned axis=0u;axis<3u;++axis) {put(at+32u+axis*4u,bits(h.bboxMin[axis]));put(at+44u+axis*4u,bits(h.bboxMax[axis]));}
+        std::size_t primitive=0u, vertex=0u;
+        for (std::uint32_t m=0u;m<h.meshletCount;++m) {
+            MeshletHeaderV4 meshlet{}; DecodeRecordV4(source.bytes.data()+h.meshletHeaderOffset+m*sizeof(meshlet),&meshlet);
+            const auto c=begins[g]+m;
+            const bool leaf=meshlet.refineGroupId==kInvalidId;
+            if (!leaf && (meshlet.refineGroupId>=groups.size() || owners[meshlet.refineGroupId]!=a || headers[meshlet.refineGroupId].lodLevel>=h.lodLevel))
+                throw std::runtime_error("Query refinement cycle/asset escape");
+            put(clustersOffset+c*clusterBytes,meshlet.refineGroupId);
+            put(clustersOffset+c*clusterBytes+4u,std::uint32_t(meshlet.triangleCount)|(std::uint32_t(meshlet.vertexCount)<<16u));
+            auto& data=values[directory.pageId];
+            const auto p=appendMap(source.stablePrimitiveIds,primitive,meshlet.triangleCount,false,data);
+            const auto v=appendMap(source.sourceVertexIds,vertex,meshlet.vertexCount,true,data);
+            records[directory.pageId].push_back({c,p.first,p.second,v.first,v.second});
+            if (leaf) {
+                if (h.lodLevel!=0u) throw std::runtime_error("Exact query leaf has nonzero LOD");
+                for (std::uint32_t t=0u;t<meshlet.triangleCount;++t) {
+                    const auto id=source.stablePrimitiveIds[primitive+t];
+                    if (id>=product.assets[a].sourceTriangleCount || (leafSeen[a][id/8u]&(1u<<(id%8u))))
+                        throw std::runtime_error("Exact query primitive mapping is not a bijection");
+                    leafSeen[a][id/8u]|=std::uint8_t(1u<<(id%8u)); ++leafCounts[a];
+                }
+                for (std::uint32_t t=0u;t<meshlet.vertexCount;++t)
+                    if (source.sourceVertexIds[vertex+t]==kInvalidId) throw std::runtime_error("Exact query leaf has no source vertex correspondence");
+            }
+            primitive+=meshlet.triangleCount; vertex+=meshlet.vertexCount;
+        }
+        if (primitive!=source.stablePrimitiveIds.size() || vertex!=source.sourceVertexIds.size()) throw std::runtime_error("Unowned query correspondence");
     }
-    const std::uint64_t total = headerBytes + assets.size() * assetStride +
-        clusters.size() * clusterStride + 4u * (children.size() + roots.size() + minimum.size() + pages.size() +
-            primitives.size() + vertices.size());
-    if (total >= kInvalidId) throw std::runtime_error("query section exceeds u32 byte addressing");
-    std::vector<std::uint8_t> bytes(std::size_t(total), 0u);
-    const auto put = [&](std::size_t at, std::uint32_t value) { EncodeRecordV4(bytes.data() + at, value); };
-    put(0u, 0x3251474fu); // OGQ2
-    put(4u, 3u); put(8u, headerBytes); put(12u, std::uint32_t(total));
-    std::copy(recipeHash.begin(), recipeHash.end(), bytes.begin() + 16u);
-    const std::size_t counts[] = {assets.size(), clusters.size(), children.size(), roots.size(), minimum.size(), pages.size()};
-    for (std::size_t i = 0u; i < 6u; ++i) put(48u + i * 4u, std::uint32_t(counts[i]));
-    std::uint32_t cursor = headerBytes;
-    put(72u, cursor);
-    for (const auto& asset : assets) for (auto word : asset) { put(cursor, word); cursor += 4u; }
-    put(76u, cursor);
-    for (const auto& cluster : clusters) for (auto word : cluster) { put(cursor, word); cursor += 4u; }
-    const std::vector<std::uint32_t>* tables[] = {&children, &roots, &minimum, &pages};
-    for (std::size_t i = 0u; i < 4u; ++i) {
-        put(80u + i * 4u, cursor);
-        for (auto word : *tables[i]) { put(cursor, word); cursor += 4u; }
+    for (std::uint32_t a=0u;a<product.assets.size();++a)
+        if (leafCounts[a]!=product.assets[a].sourceTriangleCount) throw std::runtime_error("Exact query cut omits source primitives");
+    // Fine groups precede their coarse consumers in this pass, regardless of
+    // serialized GroupID order. Union includes every reachable descendant.
+    std::vector<std::uint32_t> order(groups.size()); std::iota(order.begin(),order.end(),0u);
+    std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){return headers[a].lodLevel<headers[b].lodLevel;});
+    for (auto g:order) for (auto c=begins[g];c<begins[g+1u];++c) {
+        std::uint32_t fine; DecodeRecordV4(index.data()+clustersOffset+c*clusterBytes,&fine);
+        if (fine==kInvalidId) continue;
+        for (unsigned axis=0u;axis<3u;++axis) {
+            const auto low=groupsOffset+g*groupBytes+32u+axis*4u, high=low+12u;
+            float a,b,x,y; DecodeRecordV4(index.data()+low,&a);DecodeRecordV4(index.data()+high,&b);
+            DecodeRecordV4(index.data()+groupsOffset+fine*groupBytes+32u+axis*4u,&x);
+            DecodeRecordV4(index.data()+groupsOffset+fine*groupBytes+44u+axis*4u,&y);
+            put(low,bits(std::min(a,x)));put(high,bits(std::max(b,y)));
+        }
     }
-    put(96u, std::uint32_t(primitives.size()));
-    put(100u, std::uint32_t(vertices.size()));
-    put(104u, cursor);
-    for (auto word : primitives) { put(cursor, word); cursor += 4u; }
-    put(108u, cursor);
-    for (auto word : vertices) { put(cursor, word); cursor += 4u; }
-    const auto contentHash = Sha256(bytes.data() + headerBytes, bytes.size() - headerBytes);
-    std::copy(contentHash.begin(), contentHash.end(), bytes.begin() + 128u);
-    return bytes;
+    product.queryPages.resize(product.pages.size());
+    for (std::uint32_t p=0u;p<product.pages.size();++p) {
+        const auto dataOffset=64u+std::uint32_t(records[p].size())*20u;
+        const auto bytes=std::uint64_t(dataOffset)+values[p].size()*4u;
+        if (bytes>512u*1024u) throw std::runtime_error("Query page exceeds independent decode capacity");
+        auto& page=product.queryPages[p]; page.assign(std::size_t(bytes),0u);
+        const auto write=[&](std::size_t at,std::uint32_t value){EncodeRecordV4(page.data()+at,value);};
+        write(0u,0x3450514fu);write(4u,4u);write(8u,p);write(12u,std::uint32_t(records[p].size()));
+        write(16u,std::uint32_t(bytes));write(20u,64u);write(24u,dataOffset);
+        for (std::size_t i=0u;i<records[p].size();++i) for (std::size_t field=0u;field<5u;++field)
+            write(64u+i*20u+field*4u,records[p][i][field]);
+        for (std::size_t i=0u;i<values[p].size();++i) write(dataOffset+i*4u,values[p][i]);
+        const auto digest=Sha256(page);
+        const auto at=pagesOffset+p*pageBytes;
+        std::copy(digest.begin(),digest.end(),index.begin()+at);
+        put(at+32u,std::uint32_t(bytes));put(at+36u,std::uint32_t(records[p].size()));
+    }
+    const auto digest=Sha256(index);
+    std::copy(digest.begin(),digest.end(),index.begin()+80u);
 }
 
 std::uint64_t AlignUp64(std::uint64_t value, std::uint64_t alignment) {
@@ -340,9 +339,7 @@ DecodedGeometryProductPlanV1 PackDecodedGeometryProductV1(
         if (offset + group.bytes.size() > kGeometryPageBytesV4) {
             throw std::runtime_error("group does not fit in an empty decoded page");
         }
-        if (materializePages) {
-            std::copy(group.bytes.begin(), group.bytes.end(), page.decoded.begin() + offset);
-        }
+        (void)materializePages;
         GeometryGroupDirectoryV4& directory = product.groups[groupId];
         directory.offsetInDecodedPage = offset;
         directory.payloadBytes = std::uint32_t(group.bytes.size());
@@ -406,7 +403,7 @@ DecodedGeometryProductPlanV1 PackDecodedGeometryProductV1(
             throw std::runtime_error("asset has no complete bootstrap page cut");
         }
     }
-    product.querySection = BuildQuerySection(product, serializedGroups, recipeHash);
+    BuildQueryProduct(product, serializedGroups, recipeHash);
     if (retainedGroups) *retainedGroups = std::move(serializedGroups);
     return product;
 }
@@ -440,7 +437,7 @@ DecodedGeometryPageV1 MaterializeDecodedGeometryPageV1(
         throw std::runtime_error("planned decoded page references an unknown group");
     }
     DecodedGeometryPageV1 page;
-    page.bytes.assign(kGeometryPageBytesV4, 0u);
+    page.bytes.assign(planned.usedBytes, 0u);
     std::vector<std::uint32_t> identityGroupIds;
     std::vector<std::uint32_t> identityPayloadBytes;
     std::vector<Hash256> identityPayloadDigests;
@@ -494,7 +491,8 @@ DecodedGeometryProductV1 AssembleDecodedGeometryProductV1(
             MaterializeDecodedGeometryPageV1(plan, retained, pageId));
     }
     DecodedGeometryProductV1 product;
-    product.querySection = std::move(plan.querySection);
+    product.queryIndex = std::move(plan.queryIndex);
+    product.queryPages = std::move(plan.queryPages);
     product.assets = std::move(plan.assets);
     product.roots = std::move(plan.roots);
     product.hierarchy = std::move(plan.hierarchy);

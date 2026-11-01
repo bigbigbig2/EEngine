@@ -10,7 +10,12 @@ import { geometryProductWorkload } from "./GeometryProductWorkload.js";
 import type { GeometryPageProductV1 } from "./GeometryProductV1.js";
 import { assertAssetWorkerResult } from "../codec/AssetWorkerPool.js";
 import { geometryPagePayloadBytes } from "./GeometryPagePayload.js";
-import { geometryProductQueryMeshletIndex } from "./GeometryProductQuerySection.js";
+import {
+  geometryQueryIndex,
+  decodeGeometryQueryPage,
+  geometryQueryContentHash
+} from "./GeometryQueryProduct.js";
+export { geometryQueryContentHash } from "./GeometryQueryProduct.js";
 
 const preparedPages = new WeakMap<GeometryPageProductV1, ProductResidentPage>();
 const pageCredits = new WeakMap<GeometryPageProductV1, () => void>();
@@ -29,7 +34,8 @@ export function importPreparedResidentPage(
 ): void {
   assertAssetWorkerResult(receipt);
   if (
-    page.bytes.byteLength !== OEGPACK_V4_PAGE_BYTES ||
+    page.bytes.byteLength < 1 ||
+    page.bytes.byteLength > OEGPACK_V4_PAGE_BYTES ||
     typeof prepared.queryContentHash !== "string" ||
     !/^[0-9a-f]{64}$/.test(prepared.queryContentHash) ||
     prepared.groupBounds.length !== prepared.groupCount * 6 ||
@@ -54,6 +60,8 @@ export function preparedResidentPage(page: GeometryPageProductV1): ProductReside
 export interface ProductResidentPage {
   /** Query metadata against which the worker validated the decoded payload. */
   readonly queryContentHash: string;
+  readonly queryBytes: ArrayBuffer;
+  readonly queryGeometry: Uint8Array;
   readonly rawPayloadBytes: number;
   readonly uploadBytes: number;
   readonly triangleCount: number;
@@ -73,7 +81,8 @@ export interface ProductResidentPage {
 export function prepareProductResidentAttributes(
   descriptor: GeometryProductDescriptorV1,
   pageId: number,
-  bytes: ArrayBuffer
+  bytes: ArrayBuffer,
+  queryBytes: ArrayBuffer
 ): ProductResidentPage {
   const page = new DataView(bytes);
   const directory = new DataView(
@@ -86,19 +95,19 @@ export function prepareProductResidentAttributes(
     descriptor.vertexFormats.byteOffset,
     descriptor.vertexFormats.byteLength
   );
-  if (bytes.byteLength !== OEGPACK_V4_PAGE_BYTES) {
+  if (bytes.byteLength !== geometryPagePayloadBytes(descriptor, pageId)) {
     throw new RangeError("Product resident page must be 256 KiB");
   }
   const rawPayloadBytes = geometryPagePayloadBytes(descriptor, pageId);
   let triangleCount = 0;
   const pageRecord = decodeGeometryProductPageRecordV1(descriptor, pageId);
   const workload = geometryProductWorkload(descriptor);
-  let queryIndices: ReadonlyMap<number, number> | undefined;
-  const query = new DataView(
-    descriptor.querySection.buffer,
-    descriptor.querySection.byteOffset,
-    descriptor.querySection.byteLength
-  );
+  const index = geometryQueryIndex(descriptor);
+  const query = index.view;
+  const queryPage = decodeGeometryQueryPage(descriptor, pageId, queryBytes);
+  const queryGeometry = new Uint8Array(queryPage.clusterCount * 32);
+  const geometry = new DataView(queryGeometry.buffer);
+  let queryCursor = 0;
   const groupBounds = new Float32Array(pageRecord.groupCount * 6);
   const refineEdges: number[] = [];
   for (let group = pageRecord.firstGroup; group < pageRecord.firstGroup + pageRecord.groupCount; group++) {
@@ -153,54 +162,38 @@ export function prepareProductResidentAttributes(
       ) {
         throw new RangeError("Product resident meshlet layout is invalid");
       }
-      queryIndices ??= geometryProductQueryMeshletIndex(descriptor);
-      const queryAt = queryIndices.get(group * 128 + local);
+      const graphAt = index.groups + group * 64;
+      const cluster = query.getUint32(graphAt + 8, true) + local;
+      const packed = query.getUint32(index.clusters + cluster * 8 + 4, true);
       if (
-        queryAt === undefined ||
-        query.getUint32(queryAt, true) !== pageId ||
-        query.getUint32(queryAt + 12, true) !== meshlet.triangleCount ||
-        query.getUint32(queryAt + 16, true) !== meshlet.materialId ||
-        query.getUint32(queryAt + 20, true) !== header.vertexFormatId ||
-        query.getUint32(queryAt + 68, true) !== header.lodLevel
+        query.getUint32(graphAt, true) !== pageId ||
+        query.getUint32(graphAt + 12, true) !== header.meshletCount ||
+        query.getUint32(graphAt + 16, true) !== header.vertexFormatId ||
+        query.getUint32(graphAt + 20, true) !== header.lodLevel ||
+        (packed & 65535) !== meshlet.triangleCount ||
+        packed >>> 16 !== meshlet.vertexCount ||
+        query.getUint32(index.clusters + cluster * 8, true) !== meshlet.refineGroupId ||
+        queryCursor >= queryPage.clusterCount ||
+        queryPage.view.getUint32(64 + queryCursor * 20, true) !== cluster
       ) {
-        throw new RangeError("Product query cluster disagrees with shared meshlet payload");
+        throw new Error("Query graph, identity page and shared meshlet disagree");
       }
-      const clusterCount = query.getUint32(52, true);
-      const clustersOffset = query.getUint32(76, true);
-      const clusterIndex = (queryAt - clustersOffset) / 80;
-      const vertexBegin = query.getUint32(queryAt + 76, true);
-      const vertexEnd =
-        clusterIndex + 1 < clusterCount
-          ? query.getUint32(queryAt + 80 + 76, true)
-          : query.getUint32(100, true);
-      if (vertexEnd - vertexBegin !== meshlet.vertexCount) {
-        throw new RangeError("Product query source vertex remap disagrees with shared meshlet payload");
-      }
+      geometry.setUint32(queryCursor * 32, meshlet.materialId, true);
       for (let axis = 0; axis < 3; axis++) {
+        const low = meshlet.bboxMin[axis]!,
+          high = meshlet.bboxMax[axis]!;
         if (
-          query.getFloat32(queryAt + 32 + axis * 4, true) > meshlet.bboxMin[axis]! ||
-          query.getFloat32(queryAt + 44 + axis * 4, true) < meshlet.bboxMax[axis]!
-        ) {
-          throw new RangeError("Product query bounds do not enclose shared meshlet payload");
-        }
+          !Number.isFinite(low) ||
+          !Number.isFinite(high) ||
+          low > high ||
+          query.getFloat32(graphAt + 32 + axis * 4, true) > low ||
+          query.getFloat32(graphAt + 44 + axis * 4, true) < high
+        )
+          throw new Error("Query graph does not enclose shared meshlet");
+        geometry.setFloat32(queryCursor * 32 + 4 + axis * 4, low, true);
+        geometry.setFloat32(queryCursor * 32 + 16 + axis * 4, high, true);
       }
-      const childBegin = query.getUint32(queryAt + 60, true);
-      const childCount = query.getUint32(queryAt + 64, true);
-      if (meshlet.refineGroupId === 0xffffffff) {
-        if (childCount !== 0) throw new RangeError("Product query invents refinement children");
-      } else {
-        const childrenOffset = query.getUint32(80, true);
-        const clustersOffset = query.getUint32(76, true);
-        if (
-          childCount === 0 ||
-          query.getUint32(
-            clustersOffset + query.getUint32(childrenOffset + childBegin * 4, true) * 80 + 4,
-            true
-          ) !== meshlet.refineGroupId
-        ) {
-          throw new RangeError("Product query refinement disagrees with shared meshlet payload");
-        }
-      }
+      queryCursor++;
       triangleCount += meshlet.triangleCount;
       // The refine id names the finer group this coarse meshlet simplifies, so
       // the pair is (fine group, this coarse group). Roots carry no refine id.
@@ -228,8 +221,8 @@ export function prepareProductResidentAttributes(
             coordinate > meshlet.bboxMax[axis]! ||
             coordinate < header.bboxMin[axis]! ||
             coordinate > header.bboxMax[axis]! ||
-            coordinate < query.getFloat32(queryAt + 32 + axis * 4, true) ||
-            coordinate > query.getFloat32(queryAt + 44 + axis * 4, true)
+            coordinate < query.getFloat32(graphAt + 32 + axis * 4, true) ||
+            coordinate > query.getFloat32(graphAt + 44 + axis * 4, true)
           ) {
             throw new RangeError("Product query/shared bounds do not contain decoded vertex");
           }
@@ -254,7 +247,11 @@ export function prepareProductResidentAttributes(
   if (pageRecord.groupCount === 0) {
     throw new RangeError("Product resident page has no groups");
   }
+  if (queryCursor !== queryPage.clusterCount)
+    throw new Error("Query page does not cover every resident meshlet");
   return Object.freeze({
+    queryBytes,
+    queryGeometry,
     queryContentHash: geometryQueryContentHash(descriptor),
     rawPayloadBytes,
     uploadBytes: rawPayloadBytes,
@@ -264,12 +261,4 @@ export function prepareProductResidentAttributes(
     groupBounds,
     refineEdges: Uint32Array.from(refineEdges)
   });
-}
-
-export function geometryQueryContentHash(descriptor: GeometryProductDescriptorV1): string {
-  let hash = "";
-  for (let at = 128; at < 160; at++) {
-    hash += descriptor.querySection[at]!.toString(16).padStart(2, "0");
-  }
-  return hash;
 }

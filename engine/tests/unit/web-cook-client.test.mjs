@@ -43,7 +43,7 @@ test("graceful disposal waits for matching cleanup acknowledgement before termin
       maxConcurrentWorkers: 1,
       maxSourceBytes: 1024,
       maxWasmBytes: 1024,
-      maxOutputBytes: 262144,
+      maxOutputBytes: 786432,
       maxQueuedEvents: 8,
     },
     initialOutputPageCredits: 1,
@@ -52,7 +52,7 @@ test("graceful disposal waits for matching cleanup acknowledgement before termin
   const disposed = client.disposeAsync();
   assert.equal(worker.terminated, false);
   worker.emitMessage({
-    protocolVersion: 1,
+    protocolVersion: 2,
     sessionId: "dispose",
     sessionGeneration: 2,
     type: "Progress",
@@ -63,7 +63,7 @@ test("graceful disposal waits for matching cleanup acknowledgement before termin
   });
   assert.equal(worker.terminated, false);
   worker.emitMessage({
-    protocolVersion: 1,
+    protocolVersion: 2,
     sessionId: "dispose",
     sessionGeneration: 1,
     type: "Progress",
@@ -146,7 +146,7 @@ function options(worker) {
       maxConcurrentWorkers: 1,
       maxSourceBytes: 1024 * 1024,
       maxWasmBytes: 2 * 1024 * 1024,
-      maxOutputBytes: 2 * 262144,
+      maxOutputBytes: 2 * 786432,
       maxQueuedEvents: 4,
     },
     initialOutputPageCredits: 2,
@@ -162,7 +162,7 @@ test("Web Cook client opens a bounded session in protocol order", () => {
     ["CreateSession", "GrantOutputCredits", "OpenSource"],
   );
   assert.equal(worker.sent[1].message.blockCount, 2);
-  assert.equal(worker.sent[1].message.bytes, 2 * 262144);
+  assert.equal(worker.sent[1].message.bytes, 2 * 786432);
   assert.equal(client.state, "open");
   client.setSourcePriority("asset-0", 3.5, 2);
   client.requestPages(new Uint8Array(32).fill(5), 0, new Uint32Array([1, 2]), 9);
@@ -208,7 +208,7 @@ test("Web Cook client accounts source and WASM reservations and releases all own
   const worker = new FakeWorker();
   const ledger = new WebCookBudgetLedger({
     maxActiveSessions: 1,
-    maxOutputBytes: 2 * 262144,
+    maxOutputBytes: 2 * 786432,
     maxSourceBytes: 4096,
     maxWasmBytes: 2 * 1024 * 1024,
   });
@@ -217,7 +217,7 @@ test("Web Cook client accounts source and WASM reservations and releases all own
   await new Promise((resolve) => setImmediate(resolve));
   const revisions = client.revisions();
   worker.emitMessage({
-    protocolVersion: 1,
+    protocolVersion: 2,
     sessionId: "client-session",
     sessionGeneration: 7,
     type: "SceneCatalogReady",
@@ -237,7 +237,7 @@ test("Web Cook client accounts source and WASM reservations and releases all own
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(ledger.evidence().sourceBytes, 2048);
   assert.equal(ledger.evidence().wasmBytes, options(worker).budgets.maxWasmBytes);
-  assert.equal(ledger.evidence().outputBytes, 2 * 262144);
+  assert.equal(ledger.evidence().outputBytes, 2 * 786432);
   client.cancel();
   assert.deepEqual(
     {
@@ -258,7 +258,7 @@ test("Web Cook client charges a large catalog by live source-window capacity", a
   const worker = new FakeWorker();
   const ledger = new WebCookBudgetLedger({
     maxActiveSessions: 1,
-    maxOutputBytes: 2 * 262144,
+    maxOutputBytes: 2 * 786432,
     maxSourceBytes: 1024,
     maxWasmBytes: 2 * 1024 * 1024,
   });
@@ -268,7 +268,7 @@ test("Web Cook client charges a large catalog by live source-window capacity", a
   await new Promise((resolve) => setImmediate(resolve));
   void client.revisions();
   worker.emitMessage({
-    protocolVersion: 1,
+    protocolVersion: 2,
     sessionId: "client-session",
     sessionGeneration: 7,
     type: "SceneCatalogReady",

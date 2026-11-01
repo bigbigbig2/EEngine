@@ -2,7 +2,10 @@
 id: specs/oegpack-scene-manifest-v4
 state: current
 verifies:
-  - engine/src
+  files:
+    - engine/src/assets/geometry-product/OegPackSceneManifestV4.ts
+    - engine/src/assets/geometry-product/OegPackSceneSourceV1.ts
+    - engine/tools/asset-core/src/package/OegPackWriter.cpp
 ---
 # OEGPACK Scene Manifest V4（`scene.oescene`）
 
@@ -43,7 +46,7 @@ UTF-8 JSON，`schema` 字段固定为 `eengine-scene-v4`。未知字段、缺失
 
 | 字段 | 类型 | 约束 |
 | --- | --- | --- |
-| `packId` | `string` | 64 位小写 hex，等于该 pack 的 `packContentHash`，也等于 Runtime 侧该 Product 的 `ProductID` |
+| `packId` | `string` | 64 位小写 hex，等于该 pack 的 `packContentHash`；与独立Geometry `ProductID`不同 |
 | `uri` | `string` | 非空，相对于 manifest URL 的 pack 文件名 |
 
 ### `assets[]`
@@ -83,5 +86,7 @@ UTF-8 JSON，`schema` 字段固定为 `eengine-scene-v4`。未知字段、缺失
 ## Validation
 
 - `engine/tests/contract/oegpack-offline-product.test.mjs`：用真实 Native cooker 产物作为 golden，覆盖严格解析、负例矩阵（未知字段、缺字段、非法 hex、越界索引、非有限 transform、超范围 flags、错误 schema）、Product 身份/activation cut 校验、HTTP Range 与 memory 两种 source selection、source failure 显式报错，以及 manifest → `VirtualGeometrySceneSource` 映射与跨 pack 拒绝。
-- `engine/tests/contract/oegpack-v4.test.mjs`：cooker determinism 与 corruption matrix。
+- `engine/tests/contract/oegpack-v5.test.mjs`：cooker determinism 与 corruption matrix。
 - ADR-0014 宿主 `virtual-product-offline` case：真实浏览器里两条 source selection 的 GPU topology/覆盖率平价、source failure、Product 替换、GPU demand 与 Shadow/Visibility 消费。
+
+P1-1～P1-3没有改变Scene schema。溯源node/mesh/primitive/extension ordinal与concrete material在compiler source map中保存，不加入严格Runtime root。列式实例/正式Material binding由后续P1-5单独切换。

@@ -39,7 +39,7 @@ import { packedSceneFixture } from "../helpers/packed-scene-fixture.mjs";
 
 import { ScgiQueryScene } from "../../.test-dist/render/gi/ScgiQueryScene.js";
 import { ScgiQueryTraversal } from "../../.test-dist/render/gi/ScgiQueryTraversal.js";
-import { validateGeometryProductQuerySection } from "../../.test-dist/assets/geometry-product/GeometryProductQuerySection.js";
+import { validateGeometryQueryIndex } from "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
 import { GeometryQueryCoverage } from "../../.test-dist/gpu/GeometryQueryCoverage.js";
 import { ScgiQueryHitWork } from "../../.test-dist/render/gi/ScgiQueryHitWork.js";
 import { ScgiQueryBatch } from "../../.test-dist/render/gi/ScgiQueryBatch.js";
@@ -753,9 +753,9 @@ export async function runNativeSurfaceProductionGpuOracle(
       // one-cluster stress route while admitting the complete largest cluster.
       let directorySegmentBytes = 160;
       for (const product of queryProducts) {
-        const section = validateGeometryProductQuerySection(product.descriptor);
+        const section = validateGeometryQueryIndex(product.descriptor);
         for (let cluster = 0; cluster < section.clusterCount; cluster++) {
-          const triangles = section.view.getUint32(section.clusters + cluster * 80 + 12, true);
+          const triangles = section.view.getUint32(section.clusters + cluster * 8 + 4, true) & 65535;
           directorySegmentBytes = Math.max(directorySegmentBytes, Math.ceil((152 + triangles * 4) / 16) * 16);
         }
       }

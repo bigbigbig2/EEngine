@@ -4,6 +4,11 @@
 #include <cstring>
 
 namespace eengine::asset {
+void DecodeRecordV4(const std::uint8_t* in, float* value) {
+    std::uint32_t bits;
+    DecodeRecordV4(in, &bits);
+    std::memcpy(value, &bits, sizeof(bits));
+}
 namespace {
 
 void U16(std::uint8_t* out, std::uint32_t at, std::uint16_t value) {
@@ -47,6 +52,7 @@ void EncodeRecordV4(std::uint8_t* out, const OegPackHeaderV4& v) {
     for (std::uint32_t i = 0u; i < 9u; ++i) U64(out, 72u + i * 8u, offsets[i]);
     std::copy(v.recipeHash, v.recipeHash + 32u, out + 144u); std::copy(v.packContentHash, v.packContentHash + 32u, out + 176u);
     U64(out, 208u, v.querySectionOffset); U64(out, 216u, v.querySectionBytes);
+    std::copy(v.productId, v.productId+32u, out+224u);
 }
 void DecodeRecordV4(const std::uint8_t* in, OegPackHeaderV4* v) {
     *v = {}; std::copy(in, in + 8u, v->magic);
@@ -56,7 +62,7 @@ void DecodeRecordV4(const std::uint8_t* in, OegPackHeaderV4* v) {
     for (std::uint32_t i = 0u; i < 9u; ++i) *offsets[i] = U64(in, 72u + i * 8u);
     std::copy(in + 144u, in + 176u, v->recipeHash); std::copy(in + 176u, in + 208u, v->packContentHash);
     v->querySectionOffset = U64(in, 208u); v->querySectionBytes = U64(in, 216u);
-    std::copy(in + 224u, in + 256u, v->reserved);
+    std::copy(in + 224u, in + 256u, v->productId);
 }
 
 void EncodeRecordV4(std::uint8_t* out, const GeometryAssetRecordV4& v) {

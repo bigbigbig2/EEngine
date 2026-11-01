@@ -21,7 +21,7 @@ namespace {
 
 using namespace eengine::asset;
 
-constexpr std::uint32_t kAbiVersion = 7u;
+constexpr std::uint32_t kAbiVersion = 8u;
 /** Upper bound on per-cook worker threads; the pthread pool is sized the same. */
 [[maybe_unused]] constexpr std::uint32_t kMaxCookThreads = 8u;
 constexpr std::uint32_t kCanonicalHeaderBytes = 128u;
@@ -244,7 +244,9 @@ CanonicalGeometryAsset DecodeCanonicalInput(
     for (std::uint32_t domainIndex = 0u; domainIndex < domainCount; ++domainIndex) {
         const std::size_t at = domainOffset + std::size_t(domainIndex) * kCanonicalDomainBytes;
         MaterialDomain domain;
-        domain.materialId = ReadU32(bytes, at);
+        domain.materialId = std::uint32_t(domainIndex);
+        domain.emissionMask = std::uint16_t(ReadU32(bytes, at));
+        if ((ReadU32(bytes, at) & ~63u) || (domain.emissionMask & 3u) != 3u) throw std::runtime_error("Invalid material usage emission mask");
         domain.meshletFlags = ReadU32(bytes, at + 4u);
         domain.attributeMask = ReadU16(bytes, at + 8u);
         const auto normalUv = ReadU32(bytes, at + 28u);
@@ -373,6 +375,8 @@ std::unique_ptr<CookResult> FinishBuilder(CookBuilder&& builder) {
         std::copy(page.decodedHash128.begin(), page.decodedHash128.end(), record);
         WriteU32(record, 16u, page.firstGroup);
         WriteU32(record, 20u, page.groupCount);
+        WriteU32(record, 24u, page.usedBytes);
+        WriteU32(record, 28u, page.bootstrap ? kGroupBootstrap : 0u);
     }
     return result;
 }
@@ -414,7 +418,8 @@ void SealContentManifest(CookResult& result) {
     AddManifestPart(contentManifest, 5u, result.pageRecords);
     AddManifestPart(contentManifest, 6u, result.bootstrapPageIds);
     AddManifestPart(contentManifest, 7u, result.vertexFormats);
-    AddManifestPart(contentManifest, 11u, result.plan.querySection);
+    AddManifestPart(contentManifest, 11u, result.plan.queryIndex);
+    for (const auto& page:result.plan.queryPages) AddManifestPart(contentManifest,12u,page);
     AddU32(contentManifest, 8u);
     AddU64(contentManifest, result.plan.pages.size());
     for (std::size_t pageIndex = 0u; pageIndex < pageDigests.size(); ++pageIndex) {
@@ -436,6 +441,7 @@ bool EnsurePageMaterialized(CookResult& result, std::uint32_t pageId) {
 
 const std::vector<std::uint8_t>* Section(
     const CookResult& result, std::uint32_t section, std::uint32_t index) {
+    if (section == EENGINE_WEB_COOK_SECTION_QUERY_PAGE) return index < result.plan.queryPages.size() ? &result.plan.queryPages[index] : nullptr;
     if (index != 0u && section != EENGINE_WEB_COOK_SECTION_PAGE_BYTES) return nullptr;
     switch (section) {
         case EENGINE_WEB_COOK_SECTION_ASSET_RECORDS: return &result.assetRecords;
@@ -445,7 +451,7 @@ const std::vector<std::uint8_t>* Section(
         case EENGINE_WEB_COOK_SECTION_PAGE_RECORDS: return &result.pageRecords;
         case EENGINE_WEB_COOK_SECTION_BOOTSTRAP_PAGE_IDS: return &result.bootstrapPageIds;
         case EENGINE_WEB_COOK_SECTION_VERTEX_FORMATS: return &result.vertexFormats;
-        case EENGINE_WEB_COOK_SECTION_QUERY: return &result.plan.querySection;
+        case EENGINE_WEB_COOK_SECTION_QUERY: return &result.plan.queryIndex;
         default: return nullptr;
     }
 }
@@ -578,14 +584,14 @@ std::uint32_t eengine_web_geometry_cook_produce_page(
             return EENGINE_WEB_COOK_PAGE_UNDECLARED;
         }
         if (!result.pages[pageId]) {
-            if (!output || outputBytes != kGeometryPageBytesV4) {
+            if (!output || outputBytes != result.plan.pages[pageId].usedBytes) {
                 // A pending page reports PENDING; the caller may retry with a
                 // correctly sized destination.
                 return EENGINE_WEB_COOK_PAGE_PENDING;
             }
             EnsurePageMaterialized(result, pageId);
         }
-        if (!output || outputBytes != kGeometryPageBytesV4) {
+        if (!output || outputBytes != result.plan.pages[pageId].usedBytes) {
             throw std::runtime_error(
                 "Web geometry cook page destination must be exactly one decoded page");
         }
@@ -649,7 +655,7 @@ std::size_t eengine_web_geometry_cook_section_size(
             if (index >= result.plan.pages.size()) {
                 throw std::runtime_error("decoded page index is out of range");
             }
-            return kGeometryPageBytesV4;
+            return result.plan.pages[index].usedBytes;
         }
         const std::vector<std::uint8_t>* bytes = Section(result, section, index);
         if (!bytes) throw std::runtime_error("unknown Web geometry cook section");
