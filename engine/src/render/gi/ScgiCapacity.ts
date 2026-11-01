@@ -30,7 +30,8 @@ export interface ScgiArenaPlan {
 export type ScgiBufferLimits = Pick<
   GPUSupportedLimits,
   "maxBufferSize" | "maxStorageBufferBindingSize" | "minStorageBufferOffsetAlignment"
->;
+> &
+  Partial<Pick<GPUSupportedLimits, "minUniformBufferOffsetAlignment">>;
 
 export function scgiInteger(value: number, name: string, minimum = 1, maximum = 0xffffffff): number {
   if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
@@ -118,9 +119,21 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
     ...scgiCacheScratchParts(profile.patches, profile.requests, profile.bounceRequests),
     ["filterControl", 16 + profile.patches, 4]
   ]);
-  const batch = planScgiArena(limits, [
-    ["cacheIndirect", 16, 4]
-  ]);
+  const batch = planScgiArena(limits, [["cacheIndirect", 16, 4]]);
+  const support = planScgiArena(
+    {
+      maxBufferSize: limits.maxBufferSize,
+      maxStorageBufferBindingSize: limits.maxStorageBufferBindingSize,
+      minStorageBufferOffsetAlignment: Math.max(
+        limits.minStorageBufferOffsetAlignment,
+        limits.minUniformBufferOffsetAlignment ?? 256
+      )
+    },
+    [
+      ["occupancy", cells / 16, 4],
+      ["filterSettings", 24, 4]
+    ]
+  );
   const fieldStride = SCGI_ABI.halfField.stride;
   const pixelsPerSegment = Math.floor(
     Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) /
@@ -142,7 +155,7 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
   const screenRoleBytes = screen.reduce((bytes, segment) => bytes + segment.bytes, 0);
   const worldBytes = world.bytes + numeric.bytes * 2;
   const screenHistoryBytes = screenRoleBytes * 2;
-  const privateScratchBytes = scratch.bytes + batch.bytes + anchorBytes;
+  const privateScratchBytes = scratch.bytes + batch.bytes + support.bytes + anchorBytes;
   const totalBytes = worldBytes + screenHistoryBytes + privateScratchBytes;
   scgiInteger(totalBytes, "allocation total", 1, Number.MAX_SAFE_INTEGER);
   return Object.freeze({
@@ -156,6 +169,7 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
     numeric,
     scratch,
     batch,
+    support,
     screen: Object.freeze(screen),
     anchors: Object.freeze(anchors),
     anchorBytes,
@@ -201,6 +215,7 @@ export function assertScgiCacheCapabilities(limits: GPUSupportedLimits, plan: Sc
     limits.maxComputeWorkgroupStorageSize < size * 16 ||
     Math.ceil(Math.max(plan.profile.patches, plan.profile.requests + plan.profile.bounceRequests) / size) >
       limits.maxComputeWorkgroupsPerDimension ||
+    Math.ceil(plan.cells / 1024) > limits.maxComputeWorkgroupsPerDimension ||
     plan.world.bytes > limits.maxStorageBufferBindingSize ||
     plan.scratch.bytes > limits.maxStorageBufferBindingSize
   ) {

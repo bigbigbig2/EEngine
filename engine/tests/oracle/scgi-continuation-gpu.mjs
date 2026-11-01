@@ -1,3 +1,4 @@
+import { scgiSupportOccupancyWgsl } from "../../.test-dist/shaders/scgi_support.js";
 import assert from "node:assert/strict";
 import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../../.test-dist/render/gi/ScgiReceiverSnapshot.js";
 import { scgiPreviousIrradianceWgsl } from "../../.test-dist/shaders/scgi_estimator.js";
@@ -50,6 +51,18 @@ export async function runScgiContinuationGpu(device) {
   const read = buffer(16, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
   const receivers = buffer(136, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
   device.queue.writeBuffer(receivers, 0, new Uint32Array([1, 32, 1, 33]));
+  const occupancy = buffer(plan.support.bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  const build = await device.createComputePipelineAsync({
+    layout: "auto",
+    compute: {
+      entryPoint: "main",
+      module: device.createShaderModule({ code: scgiSupportOccupancyWgsl(plan) })
+    }
+  });
+  const buildGroup = device.createBindGroup({
+    layout: build.getBindGroupLayout(0),
+    entries: [world, occupancy].map((buffer, binding) => ({ binding, resource: { buffer } }))
+  });
   const code = `
 ${SCGI_RECEIVER_SNAPSHOT_WGSL}
 ${SCGI_SPATIAL_WGSL}
@@ -62,6 +75,7 @@ struct Settings {previous_valid:u32,lighting_epoch:u32,material_epoch:u32,enviro
 @group(0) @binding(4) var<storage,read_write> output:vec4f;
 @group(0) @binding(5) var<uniform> settings:Settings;
 @group(0) @binding(6) var<storage,read> receivers:ScgiReceiverPublication;
+@group(0) @binding(7) var<storage,read> support_occupancy:array<u32>;
 const PATCH:u32=${patchBase}u; const CACHE:u32=${cacheBase}u; const MAP:u32=${mapBase}u;
 const COHORTS:u32=64u; const Y0:f32=0.28209479177387814; const Y1:f32=0.4886025119029199;
 fn wf(at:u32)->f32{return bitcast<f32>(atomicLoad(&world[at]));}
@@ -88,7 +102,7 @@ ${scgiPreviousIrradianceWgsl(plan)}
   });
   const group = device.createBindGroup({
     layout: pipeline.getBindGroupLayout(0),
-    entries: [world, scratch, previous, estimate, output, params, receivers].map((b, binding) => ({
+    entries: [world, scratch, previous, estimate, output, params, receivers, occupancy].map((b, binding) => ({
       binding,
       resource: { buffer: b }
     }))
@@ -199,10 +213,15 @@ ${scgiPreviousIrradianceWgsl(plan)}
         device.queue.writeBuffer(b, 0, bytes);
       const encoder = device.createCommandEncoder(),
         pass = encoder.beginComputePass();
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(1);
+      pass.setPipeline(build);
+      pass.setBindGroup(0, buildGroup);
+      pass.dispatchWorkgroups(Math.ceil(plan.cells / 1024));
       pass.end();
+      const queryPass = encoder.beginComputePass();
+      queryPass.setPipeline(pipeline);
+      queryPass.setBindGroup(0, group);
+      queryPass.dispatchWorkgroups(1);
+      queryPass.end();
       encoder.copyBufferToBuffer(output, 0, read, 0, 16);
       device.queue.submit([encoder.finish()]);
       await read.mapAsync(GPUMapMode.READ);

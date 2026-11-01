@@ -172,8 +172,15 @@ test("SCGI capacity: total arena, binding ranges, full/window/remap, finite shar
       plan.screenRoleBytes * 2 +
       plan.scratch.bytes +
       plan.batch.bytes +
+      plan.support.bytes +
       plan.anchorBytes
   );
+  assert.equal(plan.support.ranges.occupancy.bytes, (plan.cells / 16) * 4);
+  const mixedAlignment = planScgiAllocation(
+    { ...limits, minStorageBufferOffsetAlignment: 64, minUniformBufferOffsetAlignment: 256 },
+    scgiProfile
+  );
+  assert.equal(mixedAlignment.support.ranges.filterSettings.offset % 256, 0);
   assert.equal(plan.batch.ranges.spill, undefined);
   assert.equal(plan.batch.ranges.continuations, undefined);
   assert.equal(plan.world.ranges.cacheState.bytes, scgiProfile.patches * 16);

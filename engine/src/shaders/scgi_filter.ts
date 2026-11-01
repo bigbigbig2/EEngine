@@ -1,3 +1,4 @@
+import { SCGI_SUPPORT_CANDIDATE_WGSL } from "./scgi_support.js";
 import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../render/gi/ScgiReceiverSnapshot.js";
 import { SCGI_FILTERING_WGSL } from "../render/gi/ScgiFiltering.js";
 import { SCGI_SPATIAL_WGSL } from "../render/gi/ScgiSpatial.js";
@@ -12,6 +13,7 @@ export function scgiFilterWgsl(plan: ScgiAllocationPlan): string {
   const s = (name: string) => plan.scratch.ranges[name]!.offset / 4;
   return /* wgsl */ `
 ${SCGI_SPATIAL_WGSL}
+${SCGI_SUPPORT_CANDIDATE_WGSL}
 ${SCGI_FILTERING_WGSL}
 ${SCGI_ABI_WGSL}
 ${SCGI_RECEIVER_SNAPSHOT_WGSL}
@@ -50,6 +52,7 @@ struct Settings {
 @group(0) @binding(5) var<storage, read_write> field: array<ScgiHalfField>;
 @group(0) @binding(6) var<storage, read_write> numeric: array<u32>;
 @group(0) @binding(7) var<storage, read> receivers: ScgiReceiverPublication;
+@group(0) @binding(8) var<storage, read> support_occupancy: array<u32>;
 struct SupportIdentity {
   lineage: vec4u,
   geometry: vec4u,
@@ -164,20 +167,11 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
     let r = ${plan.profile.resolution};
     let xyz = ((coord % vec3i(r)) + vec3i(r)) % vec3i(r);
     let cell = (c * ${plan.profile.resolution ** 3}u + u32((xyz.x * r + xyz.y) * r + xyz.z)) * 16u;
+    if (support_occupancy[cell / 16u] == 0u) { continue; }
     // One representative per spatial cell, not one vote per occupied oct bin.
     // Fold octahedral edges; all candidate identities remain lossless.
     for (var direction = 0u; direction < 9u; direction++) {
-      let step = (direction + 4u) % 9u;
-      var bin = primary_bin + vec2i(i32(step % 3u) - 1, i32(step / 3u) - 1);
-      if (bin.x < 0 || bin.x > 3) {
-        bin.x = select(-1 - bin.x, 7 - bin.x, bin.x > 3);
-        bin.y = 3 - bin.y;
-      }
-      if (bin.y < 0 || bin.y > 3) {
-        bin.y = select(-1 - bin.y, 7 - bin.y, bin.y > 3);
-        bin.x = 3 - bin.x;
-      }
-      let entry = MAP + (cell + u32(bin.y * 4 + bin.x)) * 2u;
+      let entry = MAP + (cell + scgi_support_bin(primary_bin, direction)) * 2u;
       let slot = world[entry];
       if (!live(slot)) {
         continue;

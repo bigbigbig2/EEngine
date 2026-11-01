@@ -310,7 +310,8 @@ export class ScgiAnchors {
         entries: [
           { binding: 0, resource: { buffer: publication.world.buffer } },
           { binding: 1, resource: { buffer: publication.privateScratch.buffer } },
-          { binding: 2, resource: { buffer: publication.previousNumeric.buffer } }
+          { binding: 2, resource: { buffer: publication.previousNumeric.buffer } },
+          { binding: 3, resource: { buffer: publication.supportOccupancy.buffer } }
         ]
       });
       const pass = beginNativeComputePass(command, 138, { label: "SCGI/new-patch-world-seed" });

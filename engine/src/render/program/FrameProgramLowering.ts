@@ -809,6 +809,7 @@ function compileSceneGraph(
         bind("scgi-scratch", (bindings) => ({
           scratch: bindings.scgi!.transaction.publication.privateScratch,
           anchors: bindings.scgi!.transaction.publication.anchors,
+          supportOccupancy: bindings.scgi!.transaction.publication.supportOccupancy,
           cacheArguments: bindings.scgi!.transaction.publication.queryBatch,
           transport: bindings.scgi!.owner.graphWork(bindings.scgi!)
         }))

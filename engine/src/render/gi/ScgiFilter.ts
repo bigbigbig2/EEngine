@@ -1,3 +1,4 @@
+import { ScgiSupport } from "./ScgiSupport.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ScgiAllocationPlan } from "./ScgiCapacity.js";
@@ -44,12 +45,15 @@ export class ScgiFilter {
   private readonly encoded = new WeakSet<ScgiFrameTransaction>();
   private committedConfiguration = "";
   private committedSerial = 0;
+  private readonly bindingCache: Array<{ buffers: readonly GPUBuffer[]; group: GPUBindGroup }> = [];
+  private parameterData = new ArrayBuffer(0);
 
   private constructor(
     private readonly device: GPUDevice,
     readonly plan: ScgiAllocationPlan,
     private readonly layout: GPUBindGroupLayout,
-    private readonly pipelines: Readonly<Record<(typeof ENTRIES)[number], GPUComputePipeline>>
+    private readonly pipelines: Readonly<Record<(typeof ENTRIES)[number], GPUComputePipeline>>,
+    private readonly support: ScgiSupport
   ) {}
 
   /** Same physical shader layout, independent mutable encoding/history bookkeeping. */
@@ -57,12 +61,12 @@ export class ScgiFilter {
     if (JSON.stringify(plan) !== JSON.stringify(this.plan)) {
       throw new Error("SCGI program layout mismatch");
     }
-    return new ScgiFilter(this.device, plan, this.layout, this.pipelines);
+    return new ScgiFilter(this.device, plan, this.layout, this.pipelines, this.support.forPlan(plan));
   }
 
   static async create(device: GPUDevice, plan: ScgiAllocationPlan): Promise<ScgiFilter> {
     if (
-      device.limits.maxStorageBuffersPerShaderStage < 7 ||
+      device.limits.maxStorageBuffersPerShaderStage < 8 ||
       device.limits.maxUniformBuffersPerShaderStage < 1 ||
       device.limits.maxUniformBufferBindingSize < 96 ||
       device.limits.maxComputeInvocationsPerWorkgroup < 64 ||
@@ -82,7 +86,8 @@ export class ScgiFilter {
         { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     });
     const module = device.createShaderModule({
@@ -101,7 +106,7 @@ export class ScgiFilter {
         })
       );
     }
-    return new ScgiFilter(device, plan, layout, pipelines);
+    return new ScgiFilter(device, plan, layout, pipelines, await ScgiSupport.create(device, plan));
   }
 
   get cost() {
@@ -114,9 +119,12 @@ export class ScgiFilter {
       persistentA0A2Bytes: p.patches * 96,
       previousA0RoleBytes: this.plan.numeric.bytes * 2,
       fieldHistoryBytes: this.plan.screenHistoryBytes,
-      baseDispatches: 7,
+      baseDispatches: 8,
+      supportOccupancyBytes: this.plan.support.bytes,
+      supportOccupancyBuilds: 1,
       lookupDispatches: this.plan.screen.length,
-      immutableParameterGroupsPerEncode: this.plan.screen.length,
+      immutableParameterBytesPerEncode: this.plan.screen.length * 96,
+      maximumCachedRoleGroups: this.plan.screen.length * 4,
       access:
         "A0/stats sequential, A1 and field bounded map gathers, A2 sequential; no output-resolution allocation"
     });
@@ -193,79 +201,108 @@ export class ScgiFilter {
     command.clearBuffer(scratch, range.offset, range.bytes);
     // Storage control has a separate aligned binding, never aliases the bound
     // scratch read/write range in a dispatch. Bind scratch only before control.
-    const segmentGroups: GPUBindGroup[] = [];
+    const parameterBytes = this.plan.screen.length * 96;
+    if (this.parameterData.byteLength !== parameterBytes) {
+      this.parameterData = new ArrayBuffer(parameterBytes);
+    }
+    const occupancy = publication.supportOccupancy.buffer;
+    const parameterRange = this.plan.support.ranges.filterSettings!;
+    for (let segment = 0; segment < this.plan.screen.length; segment++) {
+      const u = new Uint32Array(this.parameterData, segment * 96, 24);
+      const f = new Float32Array(this.parameterData, segment * 96, 24);
+      u.fill(0);
+      u.set([
+        settings.frame,
+        Number(settings.spatial),
+        Number(settings.post),
+        serial,
+        0,
+        0,
+        SCGI_FILTER_COUNT,
+        settings.maximumAge
+      ]);
+      f.set(
+        [
+          settings.shortHysteresis,
+          settings.longHysteresis,
+          0,
+          settings.driftScale,
+          settings.spatialRadius,
+          0,
+          settings.normalCosine,
+          settings.planeDistanceScale,
+          settings.invalidDecay,
+          settings.revisionDecay,
+          0
+        ],
+        8
+      );
+      u[19] = Number(publication.previousNumeric !== null);
+      u[20] = settings.geometryEpoch;
+      u[21] = Number(changed);
+      u[22] = segment * this.plan.pixelsPerSegment;
+      u[23] = publication.anchors[segment]!.plan.ranges.anchors!.count;
+    }
+    const slab = command.allocateTransientBufferAndLoad(this.parameterData, GPUBufferUsage.COPY_SRC);
+    let currentSegment = -1;
     const dispatch = (entry: (typeof ENTRIES)[number], segment: number, count: number) => {
-      let bindings = segmentGroups[segment];
-      if (bindings === undefined) {
-        const data = new ArrayBuffer(96),
-          u = new Uint32Array(data),
-          f = new Float32Array(data);
-        u.set([
-          settings.frame,
-          Number(settings.spatial),
-          Number(settings.post),
-          serial,
-          0,
-          0,
-          SCGI_FILTER_COUNT,
-          settings.maximumAge
-        ]);
-        f.set(
-          [
-            settings.shortHysteresis,
-            settings.longHysteresis,
-            0,
-            settings.driftScale,
-            settings.spatialRadius,
-            0,
-            settings.normalCosine,
-            settings.planeDistanceScale,
-            settings.invalidDecay,
-            settings.revisionDecay,
-            0
-          ],
-          8
-        );
-        u[19] = Number(publication.previousNumeric !== null);
-        u[20] = settings.geometryEpoch;
-        // An owner recreated against retained current numeric state must reset A2 even if
-        // its local serial happens to equal the old owner's serial.
-        u[21] = Number(changed);
-        u[22] = segment * this.plan.pixelsPerSegment;
-        u[23] = publication.anchors[segment]!.plan.ranges.anchors!.count;
-        const uniform = command.allocateTransientBufferAndLoad(data);
-        const anchor = publication.anchors[segment]!;
-        const field = publication.candidateWorldField.segments[segment]!;
-        bindings = this.device.createBindGroup({
-          layout: this.layout,
-          entries: [
-            { binding: 0, resource: { buffer: world } },
-            { binding: 1, resource: { buffer: scratch, offset: 0, size: range.offset } },
-            { binding: 2, resource: { buffer: uniform, size: 96 } },
-            { binding: 3, resource: { buffer: scratch, offset: range.offset, size: range.bytes } },
-            { binding: 4, resource: { buffer: anchor.buffer } },
-            { binding: 5, resource: { buffer: field.buffer } },
-            { binding: 6, resource: { buffer: publication.candidateNumeric.buffer } },
-            { binding: 7, resource: { buffer: publication.receiverSnapshot!.buffer } }
-          ]
-        });
-        segmentGroups[segment] = bindings;
+      if (currentSegment !== segment) {
+        command.copyBufferToBuffer(slab, segment * 96, occupancy, parameterRange.offset, 96);
+        currentSegment = segment;
+      }
+      const buffers = [
+        world,
+        scratch,
+        occupancy,
+        publication.anchors[segment]!.buffer,
+        publication.candidateWorldField.segments[segment]!.buffer,
+        publication.candidateNumeric.buffer,
+        publication.receiverSnapshot!.buffer
+      ];
+      let binding = this.bindingCache.find((item) =>
+        item.buffers.every((buffer, index) => buffer === buffers[index])
+      );
+      if (binding === undefined) {
+        binding = {
+          buffers,
+          group: this.device.createBindGroup({
+            layout: this.layout,
+            entries: [
+              { binding: 0, resource: { buffer: world } },
+              { binding: 1, resource: { buffer: scratch, offset: 0, size: range.offset } },
+              { binding: 2, resource: { buffer: occupancy, offset: parameterRange.offset, size: 96 } },
+              { binding: 3, resource: { buffer: scratch, offset: range.offset, size: range.bytes } },
+              { binding: 4, resource: { buffer: buffers[3]! } },
+              { binding: 5, resource: { buffer: buffers[4]! } },
+              { binding: 6, resource: { buffer: buffers[5]! } },
+              { binding: 7, resource: { buffer: buffers[6]! } },
+              { binding: 8, resource: { buffer: occupancy, size: this.plan.support.ranges.occupancy!.bytes } }
+            ]
+          })
+        };
+        const maximumGroups = this.plan.screen.length * 4;
+        if (this.bindingCache.length === maximumGroups) {
+          this.bindingCache.shift();
+        }
+        this.bindingCache.push(binding);
       }
       const pass = beginNativeComputePass(command, 146, { label: `SCGI/filter/${entry}` });
       pass.setPipeline(this.pipelines[entry]);
-      pass.setBindGroup(0, bindings);
+      pass.setBindGroup(0, binding.group);
       pass.dispatchWorkgroups(entry === "publish" ? 1 : Math.ceil(count / 64));
       pass.end();
     };
     if (transaction.worldWriter) {
       dispatch("qualify", 0, this.plan.profile.patches);
       dispatch("integrate", 0, this.plan.profile.updates);
+      this.support.encode(transaction);
       dispatch("spatial", 0, this.plan.profile.patches);
       dispatch("post", 0, this.plan.profile.patches);
       dispatch("publish", 0, 1);
     } else {
       // A1 is private scratch; recompute the same deterministic reconstruction
       // when post filtering is disabled, without integrating A0 or advancing A2.
+      this.support.encode(transaction);
       if (!settings.post) {
         dispatch("spatial", 0, this.plan.profile.patches);
       }

@@ -560,3 +560,16 @@ Query阶段现有16 SSBO不能超：新栈/sidecar复用query-work arena binding
 3. **新production整合**：新鲜build、原完整Sponza720p全需求冷/满cache/运动、Cornell fixed点、多View/Gather/所有effect组合、resize/释放/取消/abort重试/device recovery；1080p单独完整admission/transition检查，原OOM保留直到同路径通过。分别记录GPUspan、全stage、host encode、dispatch/copy/clear、真实ray/访存计数、owner active/candidate/retiring峰值、thermal/driver；不重复未受影响全库oracles、不缩场景过验收。
 
 本次方案不承诺60FPS或GTX1650Ti4GB满效果。即使消除query大税，SSSR/AO/AA和Native基础仍约30ms级；“能否达到目标分辨率/响应/画质”由新链完整实测回答。若已选栈式query完整合法实现仍不盈利或支持表示本身需换算法，保原失败和证据，停在单元边界修订该决策，不能继续堆patch/blur/history，也不能偷偷恢复旧production owner。
+
+
+### 18.8 R13-S 实测裁决后的生产设计（2026-11-02）
+
+本节替换§18.5E中尚未验证的物理表达选择，不替换原支持数学。实际结果/原失败在[执行§19.7](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#197-r13-s-支持搜索与重建执行2026-11-02)。最终**不采用96B slot hot read-view，不采用合作27-cell LDS缓存，不新增Native tile/guide缓存或更小halo**。它们仅留在隔离诊断候选，生产无A/B开关；不能因为已写提案就强行增加不盈利producer。
+
+生产采用`ScgiSupport`的current cell occupancy，单独runtime scratch product，布局为`4*R^3*C`字节精确16bit occupancy＋storage-aligned96B filter参数。每lane遍历16个map entry，只有完整slot range/live/generation匹配置位；每cell完整覆写，不需全buffer clear，不存dirty/effectiveCount/numeric/post资格。rank0 cache完成后build供world-seed与continuation；rank1完成、qualify/integrate后重建供A1/field；observer只建private产品、不写世界或推进serial。此产品不是history，queue顺序保护pre/post复用，abort丢命令、resize/retire/loss沿runtime原fence闭包。SSBO world-seed3→4、Estimator10→11、Filter7→8；query和Gather最大16不变，Native零新增binding。
+
+`scgi_support_bin`统一原16bin×9direction折叠，仍按原direction顺序访问、每cell首合法代表、原权重与浮点归一顺序。occupancy只跳过经当前map证明真空的整个cell；非空cell继续原slot/generation/full11lane/双plane/normal/radius/nearest/rank/epoch/maturity/valid-zero检查，不用hash、不减邻域、不改单cell为少tap。未用occupancy位重排或去重，防止改变首合法者。continuation仍读immutable previous A0，seed刚写的numeric不成为previous；A1/A2/half/Native/Gather数学与history未改。A1/field/debug继续共用原重建函数；Gather消费同half field，不重复world搜索。
+
+Filter参数改一次immutable-per-command upload、ordered copy到同support product的独立uniform范围；有限4×physical segment role组缓存完整world/scratch/anchor/field/numeric/receiver资源key，避免逐segment/window新group与unbounded retired resource持有。uniform与occupancy storage绑定不重叠，真实绑定offset/size由plan统一定义；support构建只绑定occupancy范围，无storage写与uniform读usage重叠。
+
+**Cost Card（最终选择）**：新增每View165984B（SponzaR24/C3：mask165888B＋96B参数，对齐256），无96K=1572864B read-view、无新屏幕history；world writer每帧2次648WG×64占用构建，每次顺序读取5308416B map＋存活entry的live/generation随机校验、写165888B，2dispatch/2有限group、无原子/跨WGspin；observer1次。consumer每合法cell新增1个mask load，空cell省9个map/bin/slot检查，非空不省必要候选；满占用最坏只增税。实际producer合计约0.420ms P50探索值（非固定预算），密集压力约1–5%额外成本保留，不宣称全占用也盈利。0/50/原需求/合成满占用分别实测；break-even是这些已计producer的同输入区间，不能由stride直接推断内存带宽收益。常用稀疏域显著净盈利；满域高税的96B/LDS候选已拒绝。未根据本帧CPUreadback选择工作。

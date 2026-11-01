@@ -114,6 +114,7 @@ export class ScgiRenderer {
     return {
       runtime,
       queryBytes: query,
+      supportOccupancyBytesPerView: this.runtime.currentPlan?.support.bytes ?? 0,
       receiverPublications: scgiReceiverSnapshotCost(this.graphics.device),
       retainedReceiverBytes,
       screenProduct: {

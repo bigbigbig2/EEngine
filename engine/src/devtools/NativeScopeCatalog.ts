@@ -833,5 +833,6 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     name: "VisibilityCounterPass/constructComputePass/225",
     domain: "gpu",
     role: "instrumentation"
-  }
+  },
+  { id: 226, owner: "ScgiSupport", name: "ScgiSupport/encode/occupancy", domain: "gpu", role: "production" }
 ];

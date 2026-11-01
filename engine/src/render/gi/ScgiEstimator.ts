@@ -111,12 +111,12 @@ export class ScgiEstimator {
       "shadow candidate window"
     );
     if (
-      device.limits.maxStorageBuffersPerShaderStage < 10 ||
+      device.limits.maxStorageBuffersPerShaderStage < 11 ||
       device.limits.maxSampledTexturesPerShaderStage < 2 ||
       device.limits.maxUniformBuffersPerShaderStage < 2 ||
       device.limits.maxUniformBufferBindingSize < SCGI_ESTIMATOR.settingsBytes ||
       device.limits.maxSamplersPerShaderStage < 1 ||
-      device.limits.maxBindingsPerBindGroup < 15 ||
+      device.limits.maxBindingsPerBindGroup < 16 ||
       Math.ceil(
         Math.max(
           plan.profile.updates,
@@ -192,7 +192,8 @@ export class ScgiEstimator {
           { binding: 11, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
           { binding: 12, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
           { binding: 13, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-          { binding: 14, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
+          { binding: 14, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+          { binding: 15, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
         ]
       });
     } catch (error) {
@@ -545,7 +546,8 @@ export class ScgiEstimator {
       this.lightBuffer,
       this.input.scene.sourceInstances.sourceSnapshot,
       this.input.scene.receiverSnapshot.buffer,
-      this.input.scene.materialPublication.data
+      this.input.scene.materialPublication.data,
+      publication.supportOccupancy.buffer
     ];
     let binding = this.bindingCache.find((item) =>
       item.buffers.every((buffer, index) => buffer === buffers[index])
@@ -557,7 +559,7 @@ export class ScgiEstimator {
           label: "SCGI/estimator prepared publication roles",
           layout: this.layout,
           entries: [
-            ...buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
+            ...buffers.map((buffer, index) => ({ binding: index === 10 ? 15 : index, resource: { buffer } })),
             { binding: 10, resource: { buffer: this.settingsBuffer, size: SCGI_ESTIMATOR.settingsBytes } },
             { binding: 11, resource: { buffer: this.physicalParameters, size: 64 } },
             { binding: 12, resource: this.environmentView },

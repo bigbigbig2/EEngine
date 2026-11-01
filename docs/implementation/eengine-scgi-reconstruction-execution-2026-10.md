@@ -18,6 +18,7 @@ verifies:
     - engine/src/shaders/scgi_anchor.ts
     - engine/src/shaders/scgi_cache.ts
     - engine/src/shaders/scgi_estimator.ts
+    - engine/src/shaders/scgi_support.ts
     - engine/src/shaders/scgi_filter.ts
     - engine/src/shaders/scgi_native.ts
     - engine/src/shaders/scgi_occlusion.ts
@@ -608,3 +609,35 @@ Sponza隔离Chrome/独立5194、原262267tri/25material/69image与所有默认�
 **原失败与修复/缺口**：保留reserved WGSL `ref`编译失败→改名；accepted helper参数错位导致unknown→修正并重跑；immutable slab缺COPY_SRC→修正并重跑。AS page size-class尾部不足多开整页→加最大shard有界slack、103332864→52470016B；descriptor独立小staging→一个uploadRegions。前三次Sponza冷启动CreateHeap OOM保留，系统当时commit余量不足1GB，修后更低分配仍失败，环境回升后同profile完整运行成功；不能追认前次通过或称OOM根因已完全关闭。既有1080 resize OOM仍未验证修复，归I。`scgi-query-cut`在fixture decoded-bounds校验、`scgi-query-vt`在旧TextureResidency fixture初始化先失败，均未到新query，不伪称通过、不为恢复旧fixture改生产。满16SSBO Native+VT实链由production与Sponza覆盖，专用fixture仍是明确缺口。
 
 Q没有support read-view/occupancy/合作候选或tap/数学改变；接下来仅按已授权S实施并独立裁决，停在I前。
+
+
+### 19.7 R13-S 支持搜索与重建执行（2026-11-02）
+
+按用户连续授权Q提交后实施S；Q commit=`b942722c`。不调用设计skill、不使用子agent、不接触用户`prototypes/`。先研究固定WickedEngine `df44c3db4c4927492bc9c791eac715d98d7ed091` MIT `surfel_coverageCS.hlsl`的group cell vote/shared候选加载与完整tail；仅Reference，不复制其时域skip/amortization、moment/clamp/blur。Unity仍UCL Reference only；本轮不改变源或Local支持数学。
+
+**生产切换**：`ScgiSupport.ts`/`scgi_support.ts`拥有单producer cell mask与统一oct fold，buffer由Runtime scratch分配/retire；Cache rank0后与Filter rank1/A0后完整build。world-seed/Estimator continuation/A1/half/debug全部消费同current topology mask；非空cell的原资格/顺序/权重不动。Gather保原half field consumer，无新增binding。未采用96B hot read-view、合作邻域缓存、geometry-first filter候选（稀疏小益、满占用不稳）或Native新cache；radius5 halo/4tap＋11miss recovery完全保留。Filter immutable参数slab和有限role组缓存替换逐segment参数组，真实资源/提交/abort语义不变。每View165984B，writer2dispatch/observer1；每次mask完整写域，无stale/history/CPU可见性控制。
+
+**独立候选实验**：`validation/labs/sponza/support-replay-instrument.mjs`仅注入隔离浏览器，不是运行时fallback。在原完整Sponza131帧warm后，于实际A1/field/hemisphere_hits输入边界冻结world/scratch/anchor/96B hit/64B path/previousNumeric/receiver，反向交替执行同输入，比较world/scratch/control/field完整u32输出；计时包含每个候选的producer＋consumer，reset/copy/readback在区间外。Native immutable材料publication借原只读对象，暂停场景且持原owner，不偷偷给生产加COPY_SRC。未缩最终场景，early replay不是全纹理需求暖态。
+
+`.local/validation/sponza-perf-r13-s-production-frozen-2/result.json` passed/errors空，10轮去前2、median ms（每行含一次build，故比真实A1＋lookup共享一次build更保守）：
+
+| 冻结cell模式 | A1原/occupancy生产 | lookup原/occupancy生产 | 96B hot裁决 | 合作lookup原输入/occupancy叠加 |
+| --- | --- | --- | --- | --- |
+| map全部清空 | 1.41096 / 0.41554 | 4.19541 / 1.83626 | 1.44981 / 4.22501，亏 | 9.44654 / 2.62990，亏 |
+| 原map清空偶数cell（不是声称50%真实占用） | 4.56288 / 3.19338 | 6.89973 / 5.03915 | 4.58296 / 6.93907，无净益 | 14.42304 / 9.65154，亏 |
+| 原map完整保留 | 6.91130 / 5.07842 | 9.38594 / 8.05477 | 6.91331 / 9.41158，无净益 | 18.82214 / 15.42739，亏 |
+| 合成所有entry live/generation匹配（重复patch映射的压力域，不冒称合法源场景） | 52.73115 / 54.27058 | 43.85280 / 44.35549 | 不稳定/无整体净益 | 66.17174 / 68.57486，亏 |
+
+所有输出逐bit0差异。hot＋mask也未赢mask单独版本，不为显式96B stride好看而常驻。合作候选为64lane、每cascade 27×16完整ref的LDS加载，超共享域照原global完整tail；无跨WGbarrier/未减少candidate，读取与barrier税导致失败，明确拒绝而非移植donor整效果。原masked input大约A1净省26.5%、field14.2%，不能把全部proposal宣称成功。full stress证实mask并非所有工作集稳赚，记录边界而不是放宽验证。
+
+`.local/validation/sponza-perf-r13-s-transport-frozen-2/result.json`最终生产param绑定下，16轮去前2，同Native hit/previous/world实际样本，hemisphere_hits原7.7342→含mask build4.8318ms，Estimator arena输出逐bit0差异；A1 6.9131→5.0736、field9.3261→7.9947。该run也重现hot无益与coop亏；不是仅看layout字节或跨帧总时间。`geometry-first`候选另测稀疏A1约5.17→5.03/lookup8.07→7.80，但full stress无净益/波动，未进入生产；原R12continuation geometry-first不撤回。
+
+**集中验证**：engine fresh build:test、Sponza typecheck/build、21直接capacity/ABI/abort/loss/resize/observer合同通过。GPU filter新增全写域mask oracle（空/全16bin/stale generation/inactive/high u32 ID）与16×9 oct fold独立CPU对照；filter全部A0/A1/A2组合、HDR/valid-zero/thin/segment通过。continuation24case、anchor、93提交Estimator、Gather、production29frame、multi-view通过；参数组切换后production/Gather/multi-view新鲜build再次通过。R6实际Native24576case（原4tap/radius5、非恒定/薄面/normal/instance/HDR/invalid/provenance）与world-seed21case、非零segment seed通过；R5 16×90frame temporal/seed/HDR/sampling通过；anchor-publication exact lineage/motion/late mutation/abort通过。artifact `.local/r13-s-*.json`，没有称未运行的旧专项fixture通过。
+
+完整Sponza `.local/validation/sponza-perf-r13-s-720-full`1314frame settled，原262267tri/25material/69image及Bistro效果不改，query仍54.083344MB，GPUspan P50/P95=79.777792/134.908512ms，wall90.0517ms、5s52提交约10.00FPS；205pass/278dispatch，mask两pass合计P50约0.420ms，A1=10.497ms、field9.286ms、hemisphere_hits6.136ms。与Q93.43/243.15ms跨run仅探索，不具热稳同条件资格，仍远非60FPS/全部性能闭合。图片保阴影偏暗/低频块状，不以变亮/coverage冒称精度。Cornell原8instance/290tri多跳688frame（warm512/静止16/逐pose移动30/stop128），warm coverage99.795%、stop128100%、valid-zero0、errors空，实际HDR有限、隐藏rank1代表积累真实cohort；截图/原量化结果在`scgi-convergence-r13-s-move-stop`。未重做独立pathtrace truth或把S当数学修复。
+
+`.local/validation/sponza-r13-s-lifecycle`passed/errors空：Gather切换、所有debug/效果恢复、arcade/upper/motion、720/mobile resize、release/reload/cold cancel；textureOwnerZero=true、geometry总0、accounting最终0。prod GPU另有loss/recovery、multi-view唯一writer、abort/retry。1080 resize旧OOM、正式热稳性能资格与完整同机上游比较仍归R13-I，未因720通过追认为已修复。
+
+**原失败**：诊断第一次拷贝UNIFORM-only缺COPY_SRC，改为原参数CPU字节复制（后续稳定参数range本身COPY_SRC）；合作无producer时auto空layout错误，修正为不创建空producer；大诊断readback累积导致进程中断，改每stage和每次下载及时destroy后完整矩阵重跑；production诊断误把紧凑mask producer绑定到旧hot-offset consumer导致逐bit失败，修正明确pipeline pairing后矩阵通过；transport误copy Native/material publication无COPY_SRC，改借不可变原只读binding，未改生产usage。原文件/失败均保忽略artifact。所有修复只在诊断，不删断言、放宽容差或减少工作通过。
+
+S到此完成“实测裁决＋盈利机制统一切换”，不是所有提案机制都上线。停止在R13-I前。

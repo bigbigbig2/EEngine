@@ -1,3 +1,4 @@
+import { scgiSupportOccupancyWgsl } from "../../.test-dist/shaders/scgi_support.js";
 import assert from "node:assert/strict";
 import { SCGI_NATIVE_WGSL } from "../../.test-dist/shaders/scgi_native.js";
 import {
@@ -401,6 +402,13 @@ async function checkWorldSeed(device) {
       cascades: 2
     }
   );
+  const build = await device.createComputePipelineAsync({
+    layout: "auto",
+    compute: {
+      entryPoint: "main",
+      module: device.createShaderModule({ code: scgiSupportOccupancyWgsl(plan) })
+    }
+  });
   const module = device.createShaderModule({ code: scgiWorldSeedWgsl(plan) });
   const pipeline = await device.createComputePipelineAsync({
     layout: "auto",
@@ -489,8 +497,20 @@ async function checkWorldSeed(device) {
         sb = buffer(scratch),
         old = buffer(previous),
         read = buffer(world, true);
+      const occupancy = buffer(new Uint32Array(plan.support.bytes / 4));
       const e = device.createCommandEncoder(),
-        pass = e.beginComputePass();
+        buildPass = e.beginComputePass();
+      buildPass.setPipeline(build);
+      buildPass.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: build.getBindGroupLayout(0),
+          entries: [wb, occupancy].map((buffer, binding) => ({ binding, resource: { buffer } }))
+        })
+      );
+      buildPass.dispatchWorkgroups(Math.ceil(plan.cells / 1024));
+      buildPass.end();
+      const pass = e.beginComputePass();
       pass.setPipeline(pipeline);
       pass.setBindGroup(
         0,
@@ -499,7 +519,8 @@ async function checkWorldSeed(device) {
           entries: [
             [0, wb],
             [1, sb],
-            [2, old]
+            [2, old],
+            [3, occupancy]
           ].map(([binding, buffer]) => ({ binding, resource: { buffer } }))
         })
       );

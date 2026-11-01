@@ -297,10 +297,11 @@ export class ScgiRuntime {
         previous !== null &&
         same(previous.scratch.products[0]!, plan.scratch) &&
         same(previous.scratch.products[1]!, plan.batch) &&
+        same(previous.scratch.products[2]!, plan.support) &&
         previous.plan.profile.width === profile.width &&
         previous.plan.profile.height === profile.height
           ? previous.scratch
-          : this.#allocate("scratch", [plan.scratch, plan.batch, ...plan.anchors], created);
+          : this.#allocate("scratch", [plan.scratch, plan.batch, plan.support, ...plan.anchors], created);
       const fields: readonly [ScgiFieldProduct, ScgiFieldProduct] =
         screen === previous?.screen
           ? previous.fields
@@ -391,7 +392,7 @@ export class ScgiRuntime {
           GPUBufferUsage.STORAGE |
           GPUBufferUsage.COPY_SRC |
           GPUBufferUsage.COPY_DST |
-          (label === "scratch" ? GPUBufferUsage.INDIRECT : 0)
+          (label === "scratch" ? GPUBufferUsage.INDIRECT | GPUBufferUsage.UNIFORM : 0)
       });
       products.push({ buffer, plan });
       this.#liveBytes += plan.bytes;
@@ -505,7 +506,8 @@ export class ScgiRuntime {
       candidateWorldField: workset.fields[screenRole]!,
       privateScratch: workset.scratch.products[0]!,
       queryBatch: workset.scratch.products[1]!,
-      anchors: workset.scratch.products.slice(2),
+      supportOccupancy: workset.scratch.products[2]!,
+      anchors: workset.scratch.products.slice(3),
       status: "prepared",
       fieldComplete: false,
       cacheComplete: false,

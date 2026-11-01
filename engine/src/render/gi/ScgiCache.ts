@@ -1,3 +1,4 @@
+import { ScgiSupport } from "./ScgiSupport.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { scgiCacheScanWgsl, scgiCacheWgsl } from "../../shaders/scgi_cache.js";
@@ -73,7 +74,8 @@ export class ScgiCache {
     private readonly scanLayout: GPUBindGroupLayout,
     private readonly argsLayout: GPUBindGroupLayout,
     private readonly pipelines: Readonly<Record<(typeof ENTRIES)[number], GPUComputePipeline>>,
-    private readonly scans: ReadonlyMap<string, Scan>
+    private readonly scans: ReadonlyMap<string, Scan>,
+    private readonly support: ScgiSupport
   ) {}
 
   get cost() {
@@ -92,7 +94,9 @@ export class ScgiCache {
       claimClearCapacity: plan.world.ranges.touchedCells!.count,
       maximumClaimClearWrites:
         Math.min(plan.cells, plan.profile.requests) + Math.min(plan.cells, plan.profile.bounceRequests),
-      preEstimatorDispatches: 11 + scanDispatches("cacheSlots") + scanDispatches("cacheWinner"),
+      supportOccupancyBytes: plan.support.bytes,
+      supportOccupancyCells: plan.cells / 16,
+      preEstimatorDispatches: 12 + scanDispatches("cacheSlots") + scanDispatches("cacheWinner"),
       postEstimatorDispatches: 6 + scanDispatches("cacheWinner"),
       numericExportBytes: plan.numeric.bytes,
       note: "Slot maintenance/classification remains capacity-bounded; claim writes follow touched IDs. Declared bytes are not measured DRAM traffic."
@@ -111,7 +115,8 @@ export class ScgiCache {
       this.scanLayout,
       this.argsLayout,
       this.pipelines,
-      this.scans
+      this.scans,
+      this.support.forPlan(plan)
     );
   }
 
@@ -187,7 +192,16 @@ export class ScgiCache {
       }
       scans.set(name, { up, down, counts });
     }
-    return new ScgiCache(device, plan, layout, scanLayout, argsLayout, pipelines, scans);
+    return new ScgiCache(
+      device,
+      plan,
+      layout,
+      scanLayout,
+      argsLayout,
+      pipelines,
+      scans,
+      await ScgiSupport.create(device, plan)
+    );
   }
 
   encode(transaction: ScgiFrameTransaction, settings: ScgiCacheSettings): void {
@@ -290,6 +304,7 @@ export class ScgiCache {
     dispatch("quotas", 1);
     dispatch("select_updates", 0, 32);
     dispatch("finish", 1);
+    this.support.encode(transaction);
     publication.cacheComplete = true;
   }
 

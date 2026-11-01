@@ -106,9 +106,13 @@ try {
       return device;
     };
   });
-  const replay = process.env.SPONZA_QUERY_REPLAY === "1";
+  const supportReplay = process.env.SPONZA_SUPPORT_REPLAY === "1";
+  const replay = process.env.SPONZA_QUERY_REPLAY === "1" || supportReplay;
   let injected = await readFile(new URL("./performance-instrument.mjs", import.meta.url), "utf8");
-  if (replay) injected += await readFile(new URL("./query-replay-instrument.mjs", import.meta.url), "utf8");
+  if (supportReplay)
+    injected += await readFile(new URL("./support-replay-instrument.mjs", import.meta.url), "utf8");
+  else if (replay)
+    injected += await readFile(new URL("./query-replay-instrument.mjs", import.meta.url), "utf8");
   injected = injected.replaceAll("__ROOT__", root.replaceAll("\\", "/"));
   await page.route("**/integrated/sponza/main.ts", async (route) => {
     const response = await route.fetch();
@@ -193,7 +197,12 @@ try {
       })
     );
   };
-  if (replay) {
+  if (supportReplay) {
+    result.supportReplay = await page.evaluate(
+      (fullMatrix) => window.sponzaSupportReplay({ fullMatrix }),
+      process.env.SPONZA_SUPPORT_MATRIX === "1"
+    );
+  } else if (replay) {
     result.queryReplay = await page.evaluate(
       (diagnostics) =>
         window.sponzaQueryReplay(diagnostics ? { diagnostics: true, sizes: [1024, 8192, 32768] } : {}),

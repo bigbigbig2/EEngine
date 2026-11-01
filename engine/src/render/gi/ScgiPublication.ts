@@ -36,6 +36,8 @@ export interface ScgiFramePublication {
   readonly candidateWorldField: ScgiFieldProduct;
   readonly privateScratch: ScgiBufferProduct;
   readonly queryBatch: ScgiBufferProduct;
+  /** Current cell membership only; rebuilt after topology writes, never history. */
+  readonly supportOccupancy: ScgiBufferProduct;
   readonly anchors: readonly ScgiBufferProduct[];
   status: "prepared" | "encoded" | "submitted" | "aborted" | "poisoned";
   /** Declared by the real producer after its complete write domain is encoded. */

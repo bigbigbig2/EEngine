@@ -73,3 +73,32 @@ nodes. See `sponza-perf-execution-review-rays` for the recorded run.
 The dated investigation, measured numbers, source locations and remaining
 optimization units are in
 [`docs/performance/2026-11-01-sponza-integrated-audit.md`](../../../docs/performance/2026-11-01-sponza-integrated-audit.md).
+
+
+## R13-S frozen support candidates
+
+Use the same isolated host (GPU jobs serial):
+
+```powershell
+$env:SPONZA_RUN = "r13-s-support-replay"
+$env:SPONZA_SUPPORT_REPLAY = "1"
+$env:SPONZA_SUPPORT_MATRIX = "1"
+node validation/labs/sponza/performance.mjs
+```
+
+`support-replay-instrument.mjs` captures actual stage inputs and compares original
+ordered search, production occupancy, 96B hot layout and cooperative complete LDS
+neighborhood candidates. No renderer backend/profile flag is installed. Each
+candidate includes its producer; replay resets and readback are outside timing.
+All field/scratch/control/world u32 outputs are compared, transport arena likewise.
+The density labels mean cleared map, half of original cells cleared, original map,
+and a fully populated synthetic stress map; they are not reduced production quality
+or a claim that the original has 100% cell occupancy. `fullMatrix` can be omitted
+for the original-input-only repeat. Native/VT immutable publications remain retained;
+readback never controls production GPU work. Failed runs are not passing evidence.
+
+Current decisions and numbers live only in the SCGI execution record section19.7.
+Hot layout and cooperative candidates lose and remain diagnostic-only; production
+has no alternate search backend. Default full-performance runs may set
+`SPONZA_R13_Q=1` to measure only the unchanged all-effects combination (despite the
+historical variable name), without running effect-off attribution experiments.

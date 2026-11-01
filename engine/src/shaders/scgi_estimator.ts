@@ -1,3 +1,4 @@
+import { SCGI_SUPPORT_CANDIDATE_WGSL } from "./scgi_support.js";
 import { SCGI_SAMPLING_WGSL } from "../render/gi/ScgiSampling.js";
 import { SCGI_SPATIAL_WGSL } from "../render/gi/ScgiSpatial.js";
 import {
@@ -110,6 +111,7 @@ struct Settings {
 @group(0) @binding(12) var environment: texture_2d<f32>;
 @group(0) @binding(13) var transmittance: texture_2d<f32>;
 @group(0) @binding(14) var atmosphere_sampler: sampler;
+@group(0) @binding(15) var<storage, read> support_occupancy: array<u32>;
 const LIGHTS: u32 = ${e("lights")}u;
 const LIGHT_PAGES: u32 = ${e("lightPages")}u;
 const PATHS: u32 = ${e("paths")}u;
@@ -582,6 +584,7 @@ fn finish_epochs() {
  * immutable cache inputs in the GPU oracle. No alternate transport owner. */
 export function scgiPreviousIrradianceWgsl(plan: ScgiAllocationPlan): string {
   return /* wgsl */ `
+${SCGI_SUPPORT_CANDIDATE_WGSL}
 fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
   atomicAdd(&estimate[16u], 1u);
   let identity = path_identity(path);
@@ -608,18 +611,9 @@ fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
         let xyz = ((coordinate % vec3i(r)) + vec3i(r)) % vec3i(r);
         let spatial = u32((xyz.x * r + xyz.y) * r + xyz.z);
         let cell = (c * ${plan.profile.resolution ** 3}u + spatial) * 16u;
+        if (support_occupancy[cell / 16u] == 0u) { continue; }
         for (var direction = 0u; direction < 9u; direction++) {
-          let step = (direction + 4u) % 9u;
-          var selected_bin = bin + vec2i(i32(step % 3u) - 1, i32(step / 3u) - 1);
-          if (selected_bin.x < 0 || selected_bin.x > 3) {
-            selected_bin.x = select(-1 - selected_bin.x, 7 - selected_bin.x, selected_bin.x > 3);
-            selected_bin.y = 3 - selected_bin.y;
-          }
-          if (selected_bin.y < 0 || selected_bin.y > 3) {
-            selected_bin.y = select(-1 - selected_bin.y, 7 - selected_bin.y, selected_bin.y > 3);
-            selected_bin.x = 3 - selected_bin.x;
-          }
-          let entry = MAP + (cell + u32(selected_bin.y * 4 + selected_bin.x)) * 2u;
+          let entry = MAP + (cell + scgi_support_bin(bin, direction)) * 2u;
           let slot = atomicLoad(&world[entry]);
           if (slot >= ${plan.profile.patches}u || atomicLoad(&world[CACHE + slot * 4u + 3u]) == 0u) { continue; }
           let patch_at = PATCH + slot * 76u;

@@ -1,3 +1,4 @@
+import { SCGI_SUPPORT_CANDIDATE_WGSL } from "./scgi_support.js";
 import { PRIMARY_SURFACE_MOTION_WGSL } from "./primary_surface_motion.js";
 import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../render/gi/ScgiReceiverSnapshot.js";
 import { scgiDemandWgsl } from "../render/gi/ScgiDemand.js";
@@ -363,10 +364,12 @@ export function scgiWorldSeedWgsl(plan: ScgiAllocationPlan): string {
   const numeric = plan.numeric.ranges.irradiance!.offset / 4;
   return /* wgsl */ `
 ${SCGI_SPATIAL_WGSL}
+${SCGI_SUPPORT_CANDIDATE_WGSL}
 ${SCGI_FILTERING_WGSL}
 @group(0) @binding(0) var<storage, read_write> world: array<u32>;
 @group(0) @binding(1) var<storage, read> scratch: array<u32>;
 @group(0) @binding(2) var<storage, read> previous: array<u32>;
+@group(0) @binding(3) var<storage, read> support_occupancy: array<u32>;
 fn value(at: u32) -> vec3f {
   return bitcast<vec3f>(vec3u(world[at], world[at + 1u], world[at + 2u]));
 }
@@ -409,18 +412,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let r = ${plan.profile.resolution};
       let xyz = ((coord % vec3i(r)) + vec3i(r)) % vec3i(r);
       let cell = (c * ${plan.profile.resolution ** 3}u + u32((xyz.x * r + xyz.y) * r + xyz.z)) * 16u;
+      if (support_occupancy[cell / 16u] == 0u) { continue; }
       for (var direction = 0u; direction < 9u; direction++) {
-        let step = (direction + 4u) % 9u;
-        var selected = bin + vec2i(i32(step % 3u) - 1, i32(step / 3u) - 1);
-        if (selected.x < 0 || selected.x > 3) {
-          selected.x = select(-1 - selected.x, 7 - selected.x, selected.x > 3);
-          selected.y = 3 - selected.y;
-        }
-        if (selected.y < 0 || selected.y > 3) {
-          selected.y = select(-1 - selected.y, 7 - selected.y, selected.y > 3);
-          selected.x = 3 - selected.x;
-        }
-        let entry = ${map}u + (cell + u32(selected.y * 4 + selected.x)) * 2u;
+        let entry = ${map}u + (cell + scgi_support_bin(bin, direction)) * 2u;
         let candidate = world[entry];
         if (candidate >= ${plan.profile.patches}u || candidate == slot || world[${state}u + candidate * 4u + 3u] == 0u) {
           continue;

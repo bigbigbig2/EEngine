@@ -178,7 +178,8 @@ test("estimator abort retires safely; submitted failure quarantines rather than 
         cacheComplete: true,
         previousNumeric: null,
         world: { buffer },
-        privateScratch: { buffer }
+        privateScratch: { buffer },
+        supportOccupancy: { buffer }
       }
     };
   };
