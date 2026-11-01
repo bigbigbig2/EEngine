@@ -866,6 +866,7 @@ class SceneCommand {
 
 function fakeDevice() {
   return {
+    lost: new Promise(() => {}),
     limits: { maxBufferSize: 1 << 24, maxStorageBufferBindingSize: 1 << 24 },
     queue: { onSubmittedWorkDone: () => Promise.resolve() },
     createBuffer(descriptor) {

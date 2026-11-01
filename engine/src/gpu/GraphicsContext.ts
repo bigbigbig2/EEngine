@@ -46,6 +46,9 @@ import { ResourceAccounting, type ResourceAccountingSnapshot } from "./ResourceA
 
 export interface GraphicsMemoryEvidence {
   readonly schemaVersion: 1;
+  /** Registered buffer bytes and estimated texture footprints, including effect
+   * owners and retiring generations. Not driver allocations or VRAM residency. */
+  readonly accounting: ResourceAccountingSnapshot;
   readonly allocatedBytes: number;
   readonly residentLogicalBytes: number;
   readonly transientPoolBytes: number;
@@ -347,6 +350,13 @@ export class GraphicsContext {
     this.buffer_allocator_main.update();
   }
 
+  /** Reclaim completed frame scratch before an extent transition allocates
+   * replacements. No submit/wait/readback, histories and active leases untouched. */
+  discardCompletedFrameScratch(): void {
+    this.allocator_textures.discardCompletedCache();
+    this.buffer_allocator_main.discardCompletedCache();
+  }
+
   /** Explicit one-shot maintenance for tools that do not own a render frame. */
   update(): void {
     const command = GPUCommandContext.create(this, "GraphicsContext/one-shot-maintenance");
@@ -476,6 +486,7 @@ export class GraphicsContext {
     );
     return Object.freeze({
       schemaVersion: 1,
+      accounting: this.resource_accounting.snapshot(),
       allocatedBytes: this.gpu_memory_usage,
       residentLogicalBytes,
       transientPoolBytes,
@@ -535,7 +546,8 @@ export class GraphicsContext {
         transientTextures: Object.freeze({ ...textures })
       }),
       limitations: Object.freeze([
-        "allocatedBytes sums registered owners and allocators, including raw native Surface scratch once; it is not driver VRAM residency",
+        "allocatedBytes is the legacy GraphicsContext owner subtotal, not the complete renderer; accounting includes registered effect owners and retiring generations",
+        "accounting texture bytes are estimated footprints; neither number includes driver heaps, residency, pipelines or unregistered external targets",
         "fragmentationBytes covers capacity slack in asset, scene and material tables",
         "transientPoolBytes reports shared allocator allocation after graph execution",
         "non-table persistent textures are included in allocatedBytes but not residentLogicalBytes",

@@ -158,7 +158,7 @@ export class ScgiRenderer {
     };
   }
 
-  async prepare(input: {
+  prepare(input: {
     command: GPUCommandContext;
     settings: SurfaceCacheGiSettings;
     world: GpuRenderWorldRuntime;
@@ -173,7 +173,38 @@ export class ScgiRenderer {
     physical: PhysicalEnvironmentRuntime | null;
     authoredEnvironment: boolean;
     previousValid: boolean;
-  }): Promise<ScgiRendererFrame> {
+  }): ScgiRendererFrame | Promise<ScgiRendererFrame> {
+    const steps = this.prepareSteps(input);
+    const first = steps.next();
+    if (first.done) {
+      return first.value;
+    }
+    const resume = async (pending: Promise<unknown>): Promise<ScgiRendererFrame> => {
+      let result: IteratorResult<Promise<unknown>, ScgiRendererFrame> = first;
+      while (!result.done) {
+        let value: unknown;
+        try {
+          value = await pending;
+        } catch (error) {
+          result = steps.throw(error);
+          if (!result.done) {
+            pending = result.value;
+          }
+          continue;
+        }
+        result = steps.next(value);
+        if (!result.done) {
+          pending = result.value;
+        }
+      }
+      return result.value;
+    };
+    return resume(first.value);
+  }
+
+  private *prepareSteps(
+    input: Parameters<ScgiRenderer["prepare"]>[0]
+  ): Generator<Promise<unknown>, ScgiRendererFrame, any> {
     if (this.stopped) {
       throw new Error("SCGI renderer has retired");
     }
@@ -237,7 +268,7 @@ export class ScgiRenderer {
       world.virtualGeometry !== null
     ]);
     if (screen.configuration !== configuration) {
-      const plan = await this.runtime.configure(
+      const plan = yield this.runtime.configure(
         { enabled: true, hasGeometry: true, hasLitMaterials: true },
         {
           width,
@@ -270,7 +301,7 @@ export class ScgiRenderer {
         screen.anchors = donor.anchors!.forPlan(plan!);
         screen.filter = donor.filter!.forPlan(plan!);
       } else {
-        [screen.cache, screen.anchors, screen.filter] = await Promise.all([
+        [screen.cache, screen.anchors, screen.filter] = yield Promise.all([
           ScgiCache.create(command.device, plan!),
           ScgiAnchors.create(command.device, plan!, world.virtualGeometry !== null),
           ScgiFilter.create(command.device, plan!)
@@ -291,7 +322,7 @@ export class ScgiRenderer {
         throw new Error("SCGI observation has no private field allocation");
       }
       this.runtime.attachReceiverSnapshot(transaction, master.query.receiverSnapshot);
-      return this.frame(input, transaction, master.query, camera);
+      return yield* this.frame(input, transaction, master.query, camera);
     }
     let query = worldChanged ? null : this.scenes.current;
     const delayed = query?.delayedCuts;
@@ -338,7 +369,7 @@ export class ScgiRenderer {
       }
     }
     if (query === null) {
-      const candidate = await ScgiQueryScene.create(
+      const candidate: ScgiQueryScene = yield ScgiQueryScene.create(
         command.device,
         {
           deviceEpoch: this.deviceEpoch,
@@ -371,6 +402,9 @@ export class ScgiRenderer {
     } else {
       query.observeUse(command);
     }
+    if (query === null) {
+      throw new Error("SCGI query preparation produced no scene");
+    }
     const sourceCount = Math.max(1, query.sourceInstances.count);
     if (this.invalidation === null || this.invalidation.capacity < sourceCount) {
       const previous = this.invalidation;
@@ -378,14 +412,17 @@ export class ScgiRenderer {
       // Retire before awaiting replacement: cancellation must not lose the
       // previous owner when the new allocation has not been installed yet.
       previous?.retire(this.lastFence);
-      const invalidation = await ScgiInvalidation.create(command.device, sourceCount);
+      const invalidation: ScgiInvalidation = yield ScgiInvalidation.create(command.device, sourceCount);
       if (this.stopped || command.closed) {
         invalidation.destroy();
         assertPreparing();
       }
       this.invalidation = invalidation;
     }
-    await this.invalidation.prepareRepresentatives(this.runtime.currentPlan!);
+    const representatives = this.invalidation!.prepareRepresentatives(this.runtime.currentPlan!);
+    if (representatives) {
+      yield representatives;
+    }
     assertPreparing();
     const estimatorKey = JSON.stringify([
       configuration,
@@ -435,7 +472,7 @@ export class ScgiRenderer {
       if (plan === null) {
         throw new Error("SCGI runtime has no configured allocation plan");
       }
-      this.estimator = await ScgiEstimator.create(
+      this.estimator = yield ScgiEstimator.create(
         command.device,
         plan,
         {
@@ -451,7 +488,7 @@ export class ScgiRenderer {
         estimatorInput
       );
       if (this.stopped || command.closed) {
-        this.estimator.destroy();
+        this.estimator!.destroy();
         this.estimator = null;
         assertPreparing();
       }
@@ -465,7 +502,7 @@ export class ScgiRenderer {
       throw new Error("SCGI runtime did not provide a transaction for the existing estimator");
     }
     try {
-      const frame = await this.frame(input, transaction, query, camera);
+      const frame = yield* this.frame(input, transaction, query, camera);
       this.frames.set(command, frame);
       return frame;
     } catch (error) {
@@ -476,7 +513,7 @@ export class ScgiRenderer {
     }
   }
 
-  private async frame(
+  private *frame(
     input: {
       command: GPUCommandContext;
       settings: SurfaceCacheGiSettings;
@@ -486,7 +523,7 @@ export class ScgiRenderer {
     transaction: ScgiFrameTransaction,
     query: ScgiQueryScene,
     camera: readonly [number, number, number]
-  ): Promise<ScgiRendererFrame> {
+  ): Generator<Promise<unknown>, ScgiRendererFrame, any> {
     const screen = this.screen(input.view);
     const estimatorInput = this.estimator!.input;
     const lighting = JSON.stringify([
@@ -517,7 +554,7 @@ export class ScgiRenderer {
       screen.gatherKey = "";
     }
     if (input.settings.gather && screen.gather === null) {
-      const candidate = await ScgiGather.create(
+      const candidate = yield ScgiGather.create(
         input.command.device,
         transaction.workset.plan,
         this.estimator!,

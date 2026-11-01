@@ -677,7 +677,7 @@ function refresh(): void {
     "metrics/images": String(s.asset?.images ?? "--"),
     "metrics/textures": `${s.quality.liveProducts} live / full mips ${s.quality.fullMips}`,
     "metrics/geometry": mib(s.geometry?.totalBytes),
-    "metrics/memory": mib(s.memory?.allocatedBytes),
+    "metrics/memory": mib(s.accounting?.totalBytes),
     "metrics/cpu": fmt(s.timing.renderCallMs),
     "metrics/gpu": fmt(s.timing.profiledPassSumMs),
     "scope/asset": "Pinned Khronos Sponza; all original primitives and materials",

@@ -192,7 +192,9 @@ export async function runScgiProductionGpuOracle(options = {}) {
   let injectNotification = false;
   let records;
   let localOverflowRead;
-  const prepareNative = renderer._defaultViewState.surface.prepareFrameNow.bind(renderer._defaultViewState.surface);
+  const prepareNative = renderer._defaultViewState.surface.prepareFrameNow.bind(
+    renderer._defaultViewState.surface
+  );
   renderer._defaultViewState.surface.prepareFrameNow = (input, ...rest) => {
     nativeFrame = input;
     if (input.scgi) {
@@ -350,6 +352,22 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       await device.queue.onSubmittedWorkDone();
     };
     for (let warm = 0; warm < 8; warm++) await tick();
+    const preparedOwner = renderer.worldStates.get(scene).scgi;
+    const prepare = preparedOwner.prepare;
+    const preparationKinds = [];
+    preparedOwner.prepare = function (...args) {
+      const value = prepare.apply(this, args);
+      preparationKinds.push(value instanceof Promise);
+      return value;
+    };
+    await tick();
+    await tick();
+    preparedOwner.prepare = prepare;
+    assert.deepEqual(
+      preparationKinds,
+      [false, false],
+      "R13-I unchanged production frames prepare synchronously"
+    );
     capture = true;
     await tick();
     const read = async () => {
@@ -543,10 +561,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           }
         });
         const directory = new FinalPixelLightingPublication(projected, renderer.graphics);
-        const command = GPUCommandContext.create(
-          renderer.graphics,
-          "GraphicsContext/one-shot-maintenance"
-        );
+        const command = GPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
         const commandView = new Proxy(command, {
           get(target, key) {
             if (key === "device") return projected;
@@ -698,7 +713,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.ok(graph.program.products.includes("indirect-diffuse"));
     assert.ok(graph.program.stages.indexOf("surface-cache-gi") < graph.program.stages.indexOf("surface"));
     const generation = renderer.worldStates.get(scene)?.scgi.runtime.activeGeneration;
-    assert.equal(generation, 9);
+    assert.equal(generation, 11);
     const explicitFocus = [0, 0.25, 0];
     renderer.setSurfaceCacheGiSettings({ cacheFocus: explicitFocus });
     explicitFocus[0] = 999;
@@ -713,9 +728,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     );
     assert.deepEqual(
       renderer.worldStates.get(scene).scgi.estimator.input.camera,
-      [camera.position.x, camera.position.y, camera.position.z].map(
-        Math.fround
-      ),
+      [camera.position.x, camera.position.y, camera.position.z].map(Math.fround),
       "estimator still uses real camera, not cache focus"
     );
     // Abort after all producers and Native encoded: active roles stay put and
@@ -771,8 +784,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     renderer.setScreenSpaceReflectionsSettings({ enabled: true });
     await tick();
     assert.ok(renderer.mainFrameGraphEvidence().program.stages.includes("sssr"));
-    const inventory = renderer.worldStates.get(scene)?.scgi.estimator.input.scene.materials.source.materials
-      .filter(
+    const inventory = renderer.worldStates
+      .get(scene)
+      ?.scgi.estimator.input.scene.materials.source.materials.filter(
         (material) =>
           material.binding.layoutEntries.filter((entry) => entry.texture !== undefined).length === 10
       )
@@ -886,7 +900,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     await tick();
     // Same existing local-light producer, forced finite index admission. Its
     // complete DIRECT overflow mode must survive the GI directory consumer.
-    const prepareLights = renderer._defaultViewState.localLights.prepare.bind(renderer._defaultViewState.localLights);
+    const prepareLights = renderer._defaultViewState.localLights.prepare.bind(
+      renderer._defaultViewState.localLights
+    );
     renderer._defaultViewState.localLights.prepare = (request) => {
       const frame = prepareLights({ ...request, indexCapacity: 1, taskBudget: 1 });
       localOverflowRead = {
@@ -959,6 +975,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     renderer.temporal_jitter_enabled = false;
     await tick();
     renderer.devtools.setMode("live");
+    // Suspend actual cold work, not an unconditional already-resolved Promise.
+    renderer.setSurfaceCacheGiSettings({ gather: !renderer.surfaceCacheGiSettings.gather });
     const submitCountBeforeCancel = renderer.frame_count;
     renderer.render(scene, camera);
     const cancelledKey = renderer.devtools.frameOverviews(1)[0].key;
@@ -970,8 +988,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.equal(cancelled.outcome, "aborted");
     assert.notEqual(cancelled.cpuEndMs, null);
     const cancelledWaits = cancelled.timings.filter((timing) => timing.scopeId === 15);
-    assert.equal(cancelledWaits.length, 1);
-    assert.equal(cancelledWaits[0].status, "available");
+    assert.deepEqual(cancelledWaits.map((timing) => timing.occurrence), [0, 1]);
+    assert.ok(cancelledWaits.every((timing) => timing.status === "available"));
     camera.position.x += 0.05;
     camera.aspect = 69 / 53;
     camera.update();
@@ -996,7 +1014,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     await device.queue.onSubmittedWorkDone();
-    assert.equal(renderer.worldStates.get(scene)?.scgi.screens.size, 0, "leaving a default View retires its screen domain, not another world cache");
+    assert.equal(
+      renderer.worldStates.get(scene)?.scgi.screens.size,
+      0,
+      "leaving a default View retires its screen domain, not another world cache"
+    );
     await tick();
     const alternate = new Scene();
     const alternateMaterial = new StandardMaterial();

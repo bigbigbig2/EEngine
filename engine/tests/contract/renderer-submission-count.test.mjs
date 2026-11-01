@@ -59,6 +59,7 @@ function harness(failure) {
   renderer._frameCoordinator = new FrameCoordinator({}, () => command);
   renderer.beginDiagnostics = () => null;
   renderer.observationsCurrent = () => true;
+  renderer.encodeObservationOutput = () => {};
   renderer.renderFrame = function* (observation, batch) {
     batch.aborts.push(() => aborts.push(observation));
     if (failure === "encode" && observation === 2) {

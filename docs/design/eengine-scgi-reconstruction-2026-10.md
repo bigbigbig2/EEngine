@@ -4,6 +4,11 @@ state: current
 verifies:
   files:
     - engine/src/render/gi
+    - engine/src/gpu/GPUBufferAllocator.ts
+    - engine/src/gpu/GPUTextureAllocator.ts
+    - engine/src/gpu/GraphicsContext.ts
+    - engine/src/render/ViewRenderState.ts
+    - engine/src/render/ViewOutputPass.ts
     - engine/src/gpu/GeometryQueryWorkingSet.ts
     - engine/src/gpu/GpuNativeMaterialScene.ts
     - engine/src/render/GPUCameraState.ts
@@ -573,3 +578,21 @@ Query阶段现有16 SSBO不能超：新栈/sidecar复用query-work arena binding
 Filter参数改一次immutable-per-command upload、ordered copy到同support product的独立uniform范围；有限4×physical segment role组缓存完整world/scratch/anchor/field/numeric/receiver资源key，避免逐segment/window新group与unbounded retired resource持有。uniform与occupancy storage绑定不重叠，真实绑定offset/size由plan统一定义；support构建只绑定occupancy范围，无storage写与uniform读usage重叠。
 
 **Cost Card（最终选择）**：新增每View165984B（SponzaR24/C3：mask165888B＋96B参数，对齐256），无96K=1572864B read-view、无新屏幕history；world writer每帧2次648WG×64占用构建，每次顺序读取5308416B map＋存活entry的live/generation随机校验、写165888B，2dispatch/2有限group、无原子/跨WGspin；observer1次。consumer每合法cell新增1个mask load，空cell省9个map/bin/slot检查，非空不省必要候选；满占用最坏只增税。实际producer合计约0.420ms P50探索值（非固定预算），密集压力约1–5%额外成本保留，不宣称全占用也盈利。0/50/原需求/合成满占用分别实测；break-even是这些已计producer的同输入区间，不能由stride直接推断内存带宽收益。常用稀疏域显著净盈利；满域高税的96B/LDS候选已拒绝。未根据本帧CPUreadback选择工作。
+
+### 18.9 R13-I 集成执行与尺寸域退休（2026-11-02）
+
+本单元不改Q/S算法、采样和效果profile。`ScgiRenderer.prepare`用同一生成器执行闭包：资源/程序确实未准备时才yield，稳态直接返回Frame；同步throw及异步reject仍进入同一Renderer abort/retry。Native GI pipeline与representative program同样只在真实缺失时返回Promise。没有第二套fast-path owner或本帧readback控制。
+
+Gather的368B参数按设备uniform alignment放入每command独占slab。完整参数域上界为`S² + S*ceil(P/PB) + (S+L)*ceil(Q/B) + S + 1`，S为screen segments、P为probe容量、PB为probe batch、Q为source容量、L为完整shadow phases；每条参数仍保存原camera/previous matrices/receiver sizes/first/count/phase，dynamic offset不改变着色数学。一个queue.writeBuffer在提交前上传整块不可变数据，buffer lease未完成前不复用；正常Gather bind group只按segment/history/source/texture角色创建，不按窗口创建。全部probe/source/query/NEE窗口仍编码执行，不增加batch或更新周期、不少任何方向/样本。WebGPU dynamic uniform offset与queue ordering沿既有GPUWeb规范pin，本地glue不称新算法移植。
+
+尺寸变化使旧像素history在新域不可用。先按各owner最后fence退休FSR3/Native Seed/Native Surface/SSSR/SCGI View屏幕资源，再准入替代分配；保留SCGI world/numeric与query AS。该显式尺寸cut后abort/retry不能读取旧尺寸history，非尺寸普通帧的publication atomicity不变。completed transient cache在extent epoch变化时立即清理；active/pending lease不提前destroy，fence后obsolete epoch不回缓存。同尺寸、多View交替不触发逐帧清池。没有同步GPU等待、独立submit或质量降档。物理OOM仍受系统commit/driver heaps影响，不能把逻辑账有界当4GB可运行保证。
+
+多View中先编码的canvas可能遇到后View冷准备跨RAF，已取得的swapchain会过期。因此仅multi-View canvas和既有viewport使用View私有color暂存，全部准备完后在同command末尾取得当前canvas texture并呈现。单View full-target保持直接输出，普通借用GPUTexture亦不加copy。私有输出计入`View/output`、按lastFence退休，target仍借用。GPU device loss允许最终销毁被stranded的GpuScene mutation；live-device destroy仍拒绝pending mutation，不以回滚已提交GPU状态冒称恢复。
+
+成本：steady sync删除无条件microtask，GPU bytes/ALU/dispatch零变化。Gather slab以512B stride计，Sponza720/1080为204288/456192B/command；相对368B独立record有alignment ADD，但替代数百buffer/staging/write/copy和数千窗口组，测总CPU/GPU而非以字节宣称收益。extent retirement新尺寸首帧有一次fence调度延迟，删除无效旧像素资源与新分配重叠，steady零额外dispatch/scan；活跃GPU lease仍是必要峰值。multi-View canvas每View新增`W*H*bytesPerTexel`及一次完整读写present，1080 BGRA为8294400B，单View为0；这是正确性必要ADD，不冒充性能优化。完整GPU计时为独立诊断两query marker与16B resolve/readback，无遗漏SCGI/Gather；详细逐pass只作小窗口归因，不混入粗计时P50/P95。
+
+R13-I强引用复核补充：`GeometryQueryInstanceSnapshot`在immutable copy提交后保copied标志但不再持encodedCommand；`ScgiQueryScene`在拓扑copy编码后放updateSource、build fence后放buildCommand。`GPUCommandContext`在全部submitted/failed或aborted通知完成后清空观察者、signals与已释放临时数组，last-fence未来仍由实际reader闭包持有，不能提前清除失败通知或资源退休。这删除查询快照→已关闭command→各View frame/旧allocation的强引用保留链，不改变GPU工作。SSSR把其原实际texture/buffer创建、退休/释放接入既有ResourceAccounting，registered总数不再遗漏该大owner；borrowed Native输出不重复记账。旧GraphicsContext subtotal仍显式标为subtotal，不当renderer总量或driver驻留。
+
+R13-I在途容量：FrameGraphResourceManager统计本command唯一physical lease（不按logical alias重复），GPUCommandContext加上command private transient，提交时传给FrameCoordinator；512MiB只是overlap准入上界，不是图像/样本工作预算。正常2/3帧上限与此上界取交集，空队列始终允许一个完整frame，即单帧大于512MiB也不丢工作。pending bytes＋上次同链实际descriptor footprint超过上界时只等原fence，完成后coalesced唤醒；不新增submit/readback，不降低采样/分辨率/Gather period。首次未知footprint按既有slot准入，extent首帧已通过尺寸退休避免旧域重叠，记录首新frame大小后后续受限。稳态无新GPU bytes/ALU/dispatch，仅CPU有界求和；最坏全场单帧吞吐可能因无法CPU/GPU并行降低，但避免多份数百MB scratch叠加触发paging/OOM；实际收益不能用较低inFlight数代替GPU实测。
+
+R13-I overcommit实测更正：720p约200MB/1080p约451MB是两帧池合计，真实per-command lease分别约100.19MB/225.50MB；最终overlap上界选256MiB（不是512MiB）。720双帧约200MB继续并行；1080每帧完整225.5MB，第二帧等上一帧完成，不再形成451MB fence-retained叠峰。512MiB初值仍允许1080双帧，已被原路径OOM反例否决，失败artifact保留。首次未知domain的必要单帧分配仍不承诺在任意系统commit下成功。

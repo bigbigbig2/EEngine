@@ -26,7 +26,13 @@ function fixture() {
     buffer_allocator_staging: {}
   };
   const create = () => GPUCommandContext.create(graphics, "Renderer/visibility-frame");
-  return { create, fences, failFence(cause) { fenceFailure = cause; } };
+  return {
+    create,
+    fences,
+    failFence(cause) {
+      fenceFailure = cause;
+    }
+  };
 }
 
 test("submission captures one exact queue-prefix fence shared by all owners", async () => {
@@ -51,6 +57,9 @@ test("submission captures one exact queue-prefix fence shared by all owners", as
   first.finish();
   assert.equal(f.fences.length, 1);
   assert.equal(first.gpuDone, early, "pre/post-submit owners must observe the same future");
+  assert.equal(first.onBeforeFinish.hasHandlers(), false);
+  assert.equal(first.onFinished.hasHandlers(), false);
+  assert.equal(first.onAborted.hasHandlers(), false);
   const second = f.create();
   second.finish();
   // Submit again in the same JS turn, before early observers' microtasks run.
@@ -70,19 +79,38 @@ test("submitted owner failure still commits all legacy publications before repor
   const command = f.create();
   const cause = new Error("owner settlement failed");
   const events = [];
+  command.onFinished.add(() => events.push("persistent-commit"));
   command.observeSubmission({
-    submitted() { events.push("first"); throw cause; },
-    failed(error) { assert.equal(error, cause); events.push("poison-first"); },
-    aborted() { assert.fail("submitted work cannot abort"); }
+    submitted() {
+      events.push("first");
+      throw cause;
+    },
+    failed(error) {
+      assert.equal(error, cause);
+      events.push("poison-first");
+    },
+    aborted() {
+      assert.fail("submitted work cannot abort");
+    }
   });
   command.observeSubmission({
-    submitted() { events.push("second"); },
-    failed() { events.push("poison-second"); },
-    aborted() { assert.fail("submitted work cannot abort"); }
+    submitted() {
+      events.push("second");
+    },
+    failed() {
+      events.push("poison-second");
+    },
+    aborted() {
+      assert.fail("submitted work cannot abort");
+    }
   });
   command.onFinished.addOne(() => events.push("legacy-commit"));
-  assert.throws(() => command.finish(), error => error === cause);
-  assert.deepEqual(events, ["first", "second", "legacy-commit", "poison-first", "poison-second"]);
+  assert.throws(
+    () => command.finish(),
+    (error) => error === cause
+  );
+  assert.deepEqual(events, ["first", "second", "persistent-commit", "legacy-commit", "poison-first", "poison-second"]);
+  assert.equal(command.onFinished.hasHandlers(), false, "closed commands cannot keep persistent callback captures alive");
   assert.equal(command.wasSubmitted, true);
   f.fences[0].resolve();
   await command.gpuDone;
@@ -96,20 +124,35 @@ test("abort observer failure cannot strand later rollback callbacks", async () =
   const observerFailure = new Error("abort observer failed");
   const events = [];
   command.observeSubmission({
-    submitted() { assert.fail("aborted work cannot submit"); },
+    submitted() {
+      assert.fail("aborted work cannot submit");
+    },
     failed() {},
-    aborted() { events.push("first"); throw observerFailure; }
+    aborted() {
+      events.push("first");
+      throw observerFailure;
+    }
   });
   command.observeSubmission({
-    submitted() { assert.fail("aborted work cannot submit"); },
+    submitted() {
+      assert.fail("aborted work cannot submit");
+    },
     failed() {},
-    aborted() { events.push("second"); }
+    aborted() {
+      events.push("second");
+    }
   });
-  command.onAborted.addOne(() => { events.push("legacy-first"); throw new Error("rollback failure"); });
+  command.onAborted.addOne(() => {
+    events.push("legacy-first");
+    throw new Error("rollback failure");
+  });
   command.onAborted.addOne(() => events.push("legacy-second"));
-  assert.throws(() => command.abort(cause), error => error === observerFailure);
+  assert.throws(
+    () => command.abort(cause),
+    (error) => error === observerFailure
+  );
   assert.deepEqual(events, ["first", "second", "legacy-first", "legacy-second"]);
-  await assert.rejects(completion, error => error === cause);
+  await assert.rejects(completion, (error) => error === cause);
   assert.equal(command.wasSubmitted, false);
 });
 
@@ -121,14 +164,24 @@ test("fence acquisition failure poisons owners after every submitted publication
   const events = [];
   f.failFence(cause);
   command.observeSubmission({
-    submitted() { events.push("commit"); },
-    failed(error) { assert.equal(error, cause); events.push("poison"); },
-    aborted() { assert.fail("submitted work cannot abort"); }
+    submitted() {
+      events.push("commit");
+    },
+    failed(error) {
+      assert.equal(error, cause);
+      events.push("poison");
+    },
+    aborted() {
+      assert.fail("submitted work cannot abort");
+    }
   });
   command.onFinished.addOne(() => events.push("legacy-commit"));
-  assert.throws(() => command.finish(), error => error === cause);
+  assert.throws(
+    () => command.finish(),
+    (error) => error === cause
+  );
   assert.deepEqual(events, ["commit", "legacy-commit", "poison"]);
-  await assert.rejects(completion, error => error === cause);
+  await assert.rejects(completion, (error) => error === cause);
 });
 
 test("unsubmitted abort rejects completion and protects resources used by prior work", async () => {

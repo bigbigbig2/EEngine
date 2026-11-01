@@ -167,7 +167,13 @@ export class NativeSurface {
   private readonly bindGroups = new GpuBindGroupCache();
   private scgiFrame: NativeSurfaceFrame | null = null;
   private readonly giGatherPipelines: Map<boolean, GPUComputePipeline>;
-  async prepareGiPipeline(product: boolean): Promise<void> {
+  prepareGiPipeline(product: boolean): void | Promise<void> {
+    if (this.giGatherPipelines.has(product)) {
+      return;
+    }
+    return this.prepareGiGatherPipeline(product);
+  }
+  private async prepareGiGatherPipeline(product: boolean): Promise<void> {
     if (this.giGatherPipelines.has(product)) {
       return;
     }

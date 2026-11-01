@@ -9,6 +9,15 @@ verifies:
     - validation/labs/sponza
     - examples/integrated/sponza
     - engine/src/render/gi
+    - engine/src/framegraph/GPUCommandContext.ts
+    - engine/src/gpu/GPUBufferAllocator.ts
+    - engine/src/gpu/GPUTextureAllocator.ts
+    - engine/src/gpu/GeometryQueryInstanceSnapshot.ts
+    - engine/src/gpu/GpuScene.ts
+    - engine/src/gpu/GraphicsContext.ts
+    - engine/src/render/ViewRenderState.ts
+    - engine/src/render/ViewOutputPass.ts
+    - engine/src/render/reflections/SssrRuntime.ts
     - engine/src/render/program
     - engine/src/render/pipeline/RendererCore.ts
     - engine/src/render/surface/SurfaceV4.ts
@@ -641,3 +650,17 @@ Q没有support read-view/occupancy/合作候选或tap/数学改变；接下来�
 **原失败**：诊断第一次拷贝UNIFORM-only缺COPY_SRC，改为原参数CPU字节复制（后续稳定参数range本身COPY_SRC）；合作无producer时auto空layout错误，修正为不创建空producer；大诊断readback累积导致进程中断，改每stage和每次下载及时destroy后完整矩阵重跑；production诊断误把紧凑mask producer绑定到旧hot-offset consumer导致逐bit失败，修正明确pipeline pairing后矩阵通过；transport误copy Native/material publication无COPY_SRC，改借不可变原只读binding，未改生产usage。原文件/失败均保忽略artifact。所有修复只在诊断，不删断言、放宽容差或减少工作通过。
 
 S到此完成“实测裁决＋盈利机制统一切换”，不是所有提案机制都上线。停止在R13-I前。
+
+### 19.8 R13-I 中止时的提交快照（2026-11-02，未完成）
+
+用户要求停止开发后提交当前代码。本节记录中间实现，不将R13-I标为完成，不进入下一模块。没有减采样、关闭效果或改变Sponza默认profile；`prototypes/`未纳入提交。物理执行与成本设计见[设计§18.9](../design/eengine-scgi-reconstruction-2026-10.md#189-r13-i-集成执行与尺寸域退休2026-11-02)。
+
+已写入：SCGI单闭包稳态同步prepare、Gather完整368B参数slab/dynamic offset与窗口组复用、extent epoch临时池退休、不兼容像素history的fence退休、多View canvas末尾呈现、已关闭command/查询构建引用清理、SSSR实际分配计账，以及基于CPU descriptor footprint的256MiB在途scratch背压。背压只限制同时在途帧数，空队列允许一个完整frame，不裁任何像素/方向/工作。隔离宿主增加两query完整GPU计时、固定revision单实现基线加载、独立buffer/texture创建销毁审计与Windows/thermal观测；强制GC仅保留为显式诊断，不是生产修复或验收条件。
+
+阶段内验证：新鲜build:test与定向unit/contract多批通过；最终256MiB改动后`frame-completion-evidence`与`framegraph-executor`共18项通过（`.local/r13-i-admission256-unit.log`）。更早快照的production 31帧、Gather独立数值/abort/recovery、多View跨RAF/独立history/唯一world writer真实GPU通过；原始报告分别为`.local/r13-i-production-retention.json`、`.local/r13-i-gather-retention.json`、`.local/r13-i-multiview-admission.json`。它们不是最终全部源码快照的完整验收；一次multi-view因build过期被harness拒绝，未冒称通过。用户停止后未补跑编译、browser或性能测试。
+
+性能只报告已完成窗口：同S基线`r13-i-baseline-a1`的完整720p、满VT后128帧GPU P50/P95=85.641216/264.784160ms；最新完成的`r13-i-ledger-b8`窗口为82.275296/231.673376ms。各次候选中位数约79--88ms，未完成交错热稳资格，不能认定稳定提速。Gather720 GPU仍约256ms；参数slab阶段CPU编码中位数约31.84ms降至15ms，GPU成本并未同幅下降。热状态约88--91C且降频active，系统提交量紧张；保留全部慢帧，不从最好一次升级性能结论。
+
+**未闭合/失败保留：** 完整Sponza1080 resize在多次候选继续OOM；256MiB背压已将新域在途scratch从双帧约451MB降到单帧约225.5MB，仍在低系统commit下发生`A valid external Instance reference no longer exists`设备丢失，不能称OOM修复。`r13-i-ledger-b8`独立创建/销毁审计最终buffer与texture活账为0，但不证明driver驻留/提交压力或设备丢失根因已解决。`r13-i-candidate-b2`曾出1080/Gather图，之后多View报过期swapchain；已加末尾呈现及真实GPU回归，但最终完整Sponza多View/生命周期矩阵仍未通过。原始失败留`.local/validation/sponza-perf-r13-i-*`。最后`r13-i-gc-diagnostic-b9`被用户中止，未完成、未取得任何修复结论。未完成Cornell新鲜整合及最终多轮同条件P50/P95对比，不沿用S结果冒充I验收。
+
+当前提交仅保存可追溯的未完成工作。R13-I未关闭，1080/长尾与全链验收仍待后续明确授权；不自动继续。

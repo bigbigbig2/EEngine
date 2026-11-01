@@ -30,13 +30,15 @@ export class GPUTextureAllocator {
   readonly texture_cache: GPUTextureContext[] = [];
   private readonly pending = new Set<GPUTextureContext>();
   private destroyed = false;
+  private cacheEpoch = 0;
+  private readonly resourceEpoch = new WeakMap<GPUTextureContext, number>();
   private readonly lastUse = new WeakMap<GPUTextureContext, number>();
   private scanIndex = 0;
   private lastScanTime = now();
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly resourceAccounting?: ResourceAccounting,
+    private readonly resourceAccounting?: ResourceAccounting
   ) {}
 
   get(descriptor: GPUTexturePoolDescriptor): GPUTextureContext {
@@ -62,22 +64,23 @@ export class GPUTextureAllocator {
           dimension: normalized.dimension,
           format: normalized.format,
           usage: normalized.usage,
-          mipLevelCount: normalized.mipLevelCount,
+          mipLevelCount: normalized.mipLevelCount
         },
         {
           accounting: this.resourceAccounting,
           category: "transient",
-          owner: "GPUTextureAllocator",
-        },
+          owner: "GPUTextureAllocator"
+        }
       );
     }
     this.lastUse.set(context, now());
+    this.resourceEpoch.set(context, this.cacheEpoch);
     this.active.add(context);
     return context;
   }
 
   release(context: GPUTextureContext, reuseAfter?: Promise<void>): void {
-    if (this.pending.has(context) || this.texture_cache.includes(context)) {
+    if (!this.active.has(context)) {
       return;
     }
     void context.gpu_texture;
@@ -87,14 +90,29 @@ export class GPUTextureAllocator {
       context.setRetired(true);
       void reuseAfter.then(
         () => this.finishPendingRelease(context),
-        () => this.finishPendingRelease(context),
+        () => this.finishPendingRelease(context)
       );
       return;
     }
     this.cacheReleased(context);
   }
 
+  /** Extent transitions discard only completed scratch. Pending/active readers
+   * keep their resources until their fence, then obsolete epochs are destroyed. */
+  discardCompletedCache(): void {
+    this.cacheEpoch++;
+    for (const context of this.texture_cache) {
+      context.destroy();
+    }
+    this.texture_cache.length = 0;
+    this.scanIndex = 0;
+  }
+
   private cacheReleased(context: GPUTextureContext): void {
+    if (this.resourceEpoch.get(context) !== this.cacheEpoch) {
+      context.destroy();
+      return;
+    }
     const descriptor = descriptorFromContext(context);
     const index = this.lowerBound(descriptor);
     this.texture_cache.splice(index, 0, context);
@@ -142,7 +160,7 @@ export class GPUTextureAllocator {
       pendingBytes,
       cachedBytes,
       pendingCount: this.pending.size,
-      cachedCount: this.texture_cache.length,
+      cachedCount: this.texture_cache.length
     });
   }
 
@@ -193,7 +211,7 @@ export class GPUTextureAllocator {
     const indices = Array.from({ length: count }, (_, index) => index);
     indices.sort(
       (a, b) =>
-        (this.lastUse.get(this.texture_cache[a]!) ?? 0) - (this.lastUse.get(this.texture_cache[b]!) ?? 0),
+        (this.lastUse.get(this.texture_cache[a]!) ?? 0) - (this.lastUse.get(this.texture_cache[b]!) ?? 0)
     );
     const remove = indices.slice(0, count - 512).sort((a, b) => b - a);
     for (const index of remove) this.destroyAt(index);
@@ -229,7 +247,7 @@ function normalizeDescriptor(descriptor: GPUTexturePoolDescriptor): Required<GPU
     dimension: descriptor.dimension ?? "2d",
     format: descriptor.format,
     usage: descriptor.usage,
-    mipLevelCount: Math.max(1, descriptor.mipLevelCount ?? 1),
+    mipLevelCount: Math.max(1, descriptor.mipLevelCount ?? 1)
   };
 }
 
@@ -242,7 +260,7 @@ function descriptorFromContext(context: GPUTextureContext): Required<GPUTextureP
     dimension: context.descriptor.dimension ?? "2d",
     format: context.descriptor.format,
     usage: context.descriptor.usage,
-    mipLevelCount: context.descriptor.mipLevelCount ?? 1,
+    mipLevelCount: context.descriptor.mipLevelCount ?? 1
   };
 }
 
@@ -252,7 +270,7 @@ function compareTexture(request: GPUTexturePoolDescriptor, context: GPUTextureCo
 
 function compareDescriptors(
   a: Required<GPUTexturePoolDescriptor>,
-  b: Required<GPUTexturePoolDescriptor>,
+  b: Required<GPUTexturePoolDescriptor>
 ): number {
   let result = a.dimension.localeCompare(b.dimension);
   if (result !== 0) return result;

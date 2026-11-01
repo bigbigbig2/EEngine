@@ -32,7 +32,12 @@ function fixture() {
   };
   const world = {};
   const domain = { activeSlots: {}, count: 3, physicalSlots: Uint32Array.of(0, 1, 2) };
-  const scene = { queryBindings: () => binding, domain: () => domain, hasDomain: () => true };
+  const scene = {
+    queryBindings: () => binding,
+    domain: () => domain,
+    hasDomain: () => true,
+    queryGeometryKeys: () => new Uint32Array(domain.count * 4)
+  };
   const command = () => ({
     device,
     closed: false,
@@ -72,6 +77,7 @@ test("query shards share exactly one immutable scene/lineage copy", () => {
   command.closed = true;
   command.observers[0].submitted(Promise.resolve());
   command.onFinished.send1(command);
+  assert.equal(snapshot.encodedCommand, null, "submitted immutable source must not retain the frame command");
   f.mutate();
   const consumer = f.command();
   snapshot.encode(consumer);

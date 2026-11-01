@@ -2,6 +2,11 @@ import { FinalPixelLightingPublication } from "./lighting/FinalPixelLightingPubl
 import { LocalLightWorkGenerator } from "./lighting/LocalLightWorkGenerator.js";
 import { PerspectiveCamera } from "../camera/PerspectiveCamera.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
+import {
+  estimateTextureBytes,
+  type ResourceAccounting,
+  type ResourceHandle
+} from "../gpu/ResourceAccounting.js";
 import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
 import type { RendererConfig } from "./RendererConfig.js";
 import { TemporalFabric } from "./TemporalFabric.js";
@@ -50,10 +55,14 @@ export class ViewRenderState {
   lastFence: Promise<void> = Promise.resolve();
   output: GPUTexture | null = null;
   readonly retiredOutputs = new Set<GPUTexture>();
+  private readonly outputHandles = new Map<GPUTexture, ResourceHandle>();
+  private readonly accounting: ResourceAccounting;
   width = 1;
   height = 1;
   outputWidth = 1;
   outputHeight = 1;
+  scratchExtent = "";
+  extentRetirement: Promise<void> | null = null;
   format: GPUTextureFormat = "bgra8unorm";
   renderScale = 1;
   temporalEnabled = true;
@@ -67,6 +76,7 @@ export class ViewRenderState {
     deviceEpoch = 1
   ) {
     const device = graphics.device!;
+    this.accounting = graphics.resource_accounting;
     this.seed = new NativeTemporalSeed(device, graphics.resource_accounting, programs?.seed);
     this.exposure = new GpuRadiometryPass(
       device,
@@ -89,6 +99,34 @@ export class ViewRenderState {
     this.seed.invalidate();
   }
 
+  trackOutput(texture: GPUTexture): void {
+    this.outputHandles.set(
+      texture,
+      this.accounting.created(
+        {
+          owner: "View/output",
+          kind: "texture",
+          category: "transient",
+          bytes: estimateTextureBytes({
+            width: texture.width,
+            height: texture.height,
+            format: texture.format
+          })
+        },
+        texture
+      )
+    );
+  }
+
+  destroyOutput(texture: GPUTexture): void {
+    const handle = this.outputHandles.get(texture);
+    if (handle) {
+      this.outputHandles.delete(texture);
+      this.accounting.destroyed(handle);
+    }
+    texture.destroy();
+  }
+
   destroy(): void {
     if (this.stopped) {
       return;
@@ -103,10 +141,12 @@ export class ViewRenderState {
     this.reflection?.destroy();
     this.targets.destroy();
     for (const output of this.retiredOutputs) {
-      output.destroy();
+      this.destroyOutput(output);
     }
     this.retiredOutputs.clear();
-    this.output?.destroy();
+    if (this.output) {
+      this.destroyOutput(this.output);
+    }
     this.output = null;
   }
 }

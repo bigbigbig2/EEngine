@@ -13,10 +13,13 @@ const { GpuScene } = await import("../../.test-dist/gpu/GpuScene.js");
 /** Host command model: staged writes execute only at submission, not preparation.
  * Completion is controlled separately so tests can exercise real fence ordering. */
 export function instanceSceneFixture() {
+  let lose;
   const buffers = [];
   const device = {
     limits: { maxBufferSize: 64 * 1024 * 1024, maxStorageBufferBindingSize: 64 * 1024 * 1024 },
-    lost: new Promise(() => {}),
+    lost: new Promise((resolve) => {
+      lose = resolve;
+    }),
     queue: { onSubmittedWorkDone: () => Promise.resolve() },
     createBuffer(descriptor) {
       const buffer = {
@@ -89,7 +92,7 @@ export function instanceSceneFixture() {
       reject
     };
   };
-  return { device, scene, command, buffers };
+  return { device, scene, command, buffers, lose };
 }
 
 export function instanceSource(count, x = 0) {

@@ -287,6 +287,7 @@ export class GpuScene {
   private contentRevision = 1;
   private destroyed = false;
   private poisoned = false;
+  private deviceLost = false;
   private readonly ownedBuffers = new Set<GPUBuffer>();
   private pendingMutation: GpuSceneEvidence["pendingMutation"] = null;
   private pendingMutationCommand: GPUCommandContext | GpuSceneCommand | null = null;
@@ -341,6 +342,9 @@ export class GpuScene {
       throw cause;
     }
     this.peakAllocatedBytes = this.buffer.size + this.identityBuffer.size;
+    void device.lost.then(() => {
+      this.deviceLost = true;
+    });
   }
 
   instantiate(source: InstanceSource, command: GPUCommandContext | GpuSceneCommand): InstanceSetHandle {
@@ -1752,9 +1756,11 @@ export class GpuScene {
 
   destroy(): void {
     if (this.destroyed) return;
-    if (this.pendingMutation !== null) {
+    if (this.pendingMutation !== null && !this.deviceLost) {
       throw new Error("GpuScene cannot be destroyed during a pending mutation");
     }
+    this.pendingMutation = null;
+    this.pendingMutationCommand = null;
     this.destroyed = true;
     this.physical.destroy();
     for (const buffer of this.ownedBuffers) {

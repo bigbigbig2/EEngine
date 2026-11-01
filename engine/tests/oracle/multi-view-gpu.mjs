@@ -73,7 +73,6 @@ export async function runMultiViewGpu() {
       for (
         const deadline = performance.now() + 60000;
         performance.now() < deadline && renderer.frame_count === start;
-
       ) {
         renderer.render(views);
         await tick();
@@ -247,6 +246,28 @@ export async function runMultiViewGpu() {
       renderer.viewStates.get(canvasA).width === 32 && renderer.viewStates.get(canvasB).height === 32,
       "two canvas targets must keep independent extent and presentation resources"
     );
+    // A later View can compile/allocate asynchronously after an earlier canvas
+    // has encoded. Force that boundary across real presentation ticks.
+    const viewGi = renderer.worldStates.get(scene).scgi;
+    const originalPrepare = viewGi.prepare;
+    let delayedCanvas = false;
+    viewGi.prepare = function (input) {
+      const prepared = originalPrepare.call(this, input);
+      if (input.view === renderer.views.peek(canvasB)) {
+        delayedCanvas = true;
+        return Promise.resolve(prepared).then(async (frame) => {
+          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          return frame;
+        });
+      }
+      return prepared;
+    };
+    await draw([canvasA, canvasB]);
+    viewGi.prepare = originalPrepare;
+    check(
+      delayedCanvas && !renderer.deviceLost,
+      "deferred canvas presentation survives a later cold View across RAF"
+    );
     canvasA.dispose();
     canvasB.dispose();
     const otherScene = new Scene();
@@ -307,7 +328,7 @@ export async function runMultiViewGpu() {
       return command;
     };
     try {
-      for (const deadline = performance.now() + 60000; !aborted && performance.now() < deadline; ) {
+      for (const deadline = performance.now() + 60000; !aborted && performance.now() < deadline;) {
         try {
           renderer.render([a, b]);
         } catch (error) {

@@ -697,6 +697,7 @@ export class ScgiQueryScene {
     for (const arena of this.arenas) {
       arena.encode(command, reusePrevious);
     }
+    this.updateSource = undefined;
     this.buildCommand = command;
     this.state = "encoded";
     this.observeUse(command);
@@ -774,6 +775,7 @@ export class ScgiQueryScene {
     if (this.destroyed) {
       return;
     }
+    this.buildCommand = null;
     for (const arena of this.arenas) {
       const before = arena.byteLength;
       arena.retireBuildResources();
@@ -804,6 +806,8 @@ export class ScgiQueryScene {
       return;
     }
     this.state = "destroyed";
+    this.buildCommand = null;
+    this.updateSource = undefined;
     for (const workingSet of this.workingSets) {
       workingSet.retire();
     }

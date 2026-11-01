@@ -2362,3 +2362,9 @@ canonical AS页/OffsetAllocator范围、16B instance×shard ref（同TLAS buffer
 来源仍为WickedEngine `df44c3db4c4927492bc9c791eac715d98d7ed091` / MIT `WickedEngine/shaders/surfel_coverageCS.hlsl`的group base-cell vote、完整shared fill＋global tail，**Reference / evaluated, not adopted**。本地隔离WGSL合作27-cell×16ref缓存保全部候选但producer/同步税实测亏，未移植其kernel或skip/history/temporal/blur/quality profile，不提升adoption。96B derived read-view为Local candidate，实测无净益而拒绝，生产不存在该range/owner。
 
 生产Local为`scgi_support.ts::scgiSupportOccupancyWgsl/SCGI_SUPPORT_CANDIDATE_WGSL`→`ScgiSupport`→Cache rank0/Filter post-rank1完整mask→world-seed、Estimator continuation、A1/field/debug；Gather仍同field、Native仍原radius5窗口。原固定Unity/Local支持数学、11lane、顺序、previous-only/seed/temporal完整保留。直接GPU producer/consumer、独立mask/fold/f64/Native、冻结逐bit＋含producer成本见[执行§19.7](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#197-r13-s-支持搜索与重建执行2026-11-02)。本地完整mask不是Wicked surfel算法port；仅将有证据盈利的Local物理表达投入生产。
+
+#### R13-I 本地集成边界（2026-11-02）
+
+本单元不增加第三方算法port或adoption：RadeonRays `c8890b96b1f976bedd2cd280cc170dff5d655e0a`/MIT的Q near-first栈、WickedEngine `df44c3db4c4927492bc9c791eac715d98d7ed091`/MIT的S Reference-only边界及Unity UCL Reference-only均不变。`ScgiRenderer.prepareSteps`同步/异步单闭包、`ScgiGather.parameters/dispatch`完整368B不可变slab＋dynamic offset、GPU allocator extent epoch和View尺寸退休/末尾canvas呈现为 **Local integration**，直接复用已有FrameCoordinator/GPUCommandContext/fence/owner与ResourceAccounting；不是源算法简化。CPU没有据GPU计数控制当前工作，不变batch、方向、tap、采样和更新周期。
+
+GPUWeb `4e829b310ba7381034b93b974eb1a6aabfb464f7` / W3C Software and Document License，`spec/index.bs`的`GPUQueue.writeBuffer`、queue timeline、dynamic uniform offsets、texture destroy与canvas current texture自动过期为 **Specification Reference**：Gather独占lease提交前上传、动态offset对齐且`offset+368<=buffer.size`；multi-View跨RAF必须延后取得canvas current texture；extent切换只清completed cache，不销毁未完成reader。两query完整command计时为隔离诊断，包含全部SCGI/Gather与copy/clear；不将逐pass子集叫总成本。实际验证/失败/性能范围只读执行§19.8。

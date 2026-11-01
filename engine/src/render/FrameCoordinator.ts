@@ -40,6 +40,9 @@ export class FrameCoordinator {
   private completedCount = 0;
   private failedCompletionCount = 0;
   private peakInFlight = 0;
+  private transientInFlightBytes = 0;
+  private nextTransientBytes = 0;
+  private readonly transientOverlapBudget = 256 * 1024 ** 2;
   /** Bounded desktop admission policy; changing it never releases resources. */
   get maxFramesInFlight(): number {
     return FRAME_ADMISSION_LIMITS[this.profile];
@@ -61,7 +64,10 @@ export class FrameCoordinator {
       inFlightLimit: FRAME_ADMISSION_LIMITS[this.profile],
       admissionProfile: this.profile,
       frameContextCapacity: this.slots.length,
-      peakInFlight: this.peakInFlight
+      peakInFlight: this.peakInFlight,
+      transientInFlightBytes: this.transientInFlightBytes,
+      predictedNextTransientBytes: this.nextTransientBytes,
+      transientOverlapBudget: this.transientOverlapBudget
     });
   }
 
@@ -69,7 +75,11 @@ export class FrameCoordinator {
    * This observes completion only; it never reads GPU work/visibility data. */
   get canBeginFrame(): boolean {
     return (
-      !this.destroyed && this.active === null && this.inFlight.size < FRAME_ADMISSION_LIMITS[this.profile]
+      !this.destroyed &&
+      this.active === null &&
+      this.inFlight.size < FRAME_ADMISSION_LIMITS[this.profile] &&
+      (this.inFlight.size === 0 ||
+        this.transientInFlightBytes + this.nextTransientBytes <= this.transientOverlapBudget)
     );
   }
 
@@ -166,9 +176,13 @@ export class FrameCoordinator {
     if (this.inFlight.has(frame)) return;
     this.submittedCount++;
     this.inFlight.add(frame);
+    const transientBytes = frame.command.submittedTransientBytes ?? 0;
+    this.nextTransientBytes = transientBytes;
+    this.transientInFlightBytes += transientBytes;
     this.peakInFlight = Math.max(this.peakInFlight, this.inFlight.size);
     const completed = () => {
       this.inFlight.delete(frame);
+      this.transientInFlightBytes -= transientBytes;
       if (this.slots[frame.slotIndex] === frame) this.slots[frame.slotIndex] = null;
       if (this.destroyed) return;
       this.completedCount++;
@@ -185,6 +199,7 @@ export class FrameCoordinator {
     };
     void frame.command.gpuDone.then(completed, () => {
       this.inFlight.delete(frame);
+      this.transientInFlightBytes -= transientBytes;
       if (this.slots[frame.slotIndex] === frame) this.slots[frame.slotIndex] = null;
       if (!this.destroyed) this.failedCompletionCount++;
     });

@@ -16,6 +16,7 @@ export class GeometryQueryInstanceSnapshot {
   private readonly domain: ReturnType<GpuScene["domain"]>;
   private readonly handles: ResourceHandle[] = [];
   private encodedCommand: GPUCommandContext | null = null;
+  private copied = false;
   private publishedRevision: number | null = null;
   private destroyed = false;
   private poisoned = false;
@@ -25,7 +26,7 @@ export class GeometryQueryInstanceSnapshot {
     private readonly scene: GpuScene,
     private readonly world: InstanceSetHandle,
     private readonly accounting?: ResourceAccounting,
-    private readonly mutationCommand?: GPUCommandContext
+    private mutationCommand?: GPUCommandContext
   ) {
     this.source = scene.queryBindings(mutationCommand);
     this.domain = scene.domain(world);
@@ -130,8 +131,8 @@ export class GeometryQueryInstanceSnapshot {
     if (!this.valid || command.closed || command.device !== this.device) {
       throw new Error("Query source snapshot requires its live device and command");
     }
-    if (this.encodedCommand !== null) {
-      if (this.encodedCommand !== command && !this.encodedCommand.closed) {
+    if (this.copied) {
+      if (this.encodedCommand !== null && this.encodedCommand !== command && !this.encodedCommand.closed) {
         throw new Error("Query source snapshot has an unsubmitted producer");
       }
       return;
@@ -150,12 +151,15 @@ export class GeometryQueryInstanceSnapshot {
       throw new Error("GpuScene changed while preparing the query snapshot; prepare a fresh candidate");
     }
     this.encodedCommand = command;
+    this.copied = true;
     command.onBeforeFinish.addOne(() => this.assertCurrent(command));
     // GpuScene registers its publication before consumers capture it. Capture
     // the committed revision after that callback; candidate admission itself
     // already checked buffer identity, count and the non-ABA mutation serial.
     command.onFinished.addOne(() => {
       this.publishedRevision = this.scene.queryBindings().contentRevision;
+      this.encodedCommand = null;
+      this.mutationCommand = undefined;
     });
     command.observeSubmission({
       submitted: (fence) => {
@@ -198,6 +202,8 @@ export class GeometryQueryInstanceSnapshot {
       return;
     }
     this.destroyed = true;
+    this.encodedCommand = null;
+    this.mutationCommand = undefined;
     this.sourceSnapshot.destroy();
     this.identitySnapshot.destroy();
     for (const handle of this.handles) {

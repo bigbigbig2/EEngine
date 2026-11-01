@@ -39,6 +39,43 @@ comparisons are not an identical-input proof. Thermal/driver/desktop state is
 recorded, not controlled. No 1080p/full-demand promise; earlier resize OOM stays
 in the integration artifacts.
 
+## R13-I Complete Integration Comparison
+
+```powershell
+$env:SPONZA_R13_I = "1"
+$env:SPONZA_QUERY_REPLAY = "0"
+$env:SPONZA_RUN = "candidate"
+$env:SPONZA_MULTI_VIEW = "1"
+node validation/labs/sponza/performance.mjs
+# A separate browser run loads all modified engine modules from this fixed pin.
+$env:SPONZA_BASELINE = "b17b0fe5"
+$env:SPONZA_RUN = "baseline"
+Remove-Item Env:SPONZA_MULTI_VIEW -ErrorAction SilentlyContinue
+node validation/labs/sponza/performance.mjs
+Remove-Item Env:SPONZA_BASELINE -ErrorAction SilentlyContinue
+node validation/labs/sponza/compare-integrated.mjs <baseline-result.json> <candidate-result.json>
+```
+
+Use interleaved A/B/B/A runs, never concurrent GPU jobs. Full original texture
+demand must settle before 192 soak frames and four 32-frame measurement blocks.
+The two timestamp markers bracket the complete command, including copies and
+all SCGI work, using 2 queries/16 bytes rather than one interval per pass.
+Eight separately detailed frames attribute tails; they are not pooled with the
+coarse samples. Gather retains its exact default 64 directions/tile8/period1,
+then the host moves the camera and resizes from 720 to 1080, measures the full
+combination and Gather again. The optional second View is also full 720, with
+its own Gather and the same scene; it verifies one world update per frame and
+reads nonblack output. This readback never drives production work.
+
+Raw failures are retained, including the first diagnostic pass-capacity failure,
+the expired multi-View canvas texture and the subsequent pressured 1080 OOM.
+Memory reports distinguish the legacy GraphicsContext subtotal, registered
+effect-inclusive accounting, and Windows dedicated/shared/committed residency.
+Thermal and system commit pressure are measured, not silently controlled.
+Performance distributions retain every timed frame; no outlier filtering or
+claim of isolated thermal clocks. Baseline/candidate modules never coexist in
+one production browser run. A successful resize is not a universal 4GB promise.
+
 ## Frozen Closest-Query Batch Comparison
 
 ```powershell

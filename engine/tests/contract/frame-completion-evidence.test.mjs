@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { FrameCoordinator } from "../../.test-dist/render/FrameCoordinator.js";
 
-function harness() {
+function harness(transientBytes = 0) {
   const pending = [];
   const coordinator = new FrameCoordinator({}, (_, label) => {
     let resolve, reject;
@@ -14,6 +14,7 @@ function harness() {
       label,
       gpuDone,
       closed: false,
+      submittedTransientBytes: transientBytes,
       submittedAtMs: null,
       finish() {
         this.submittedAtMs = performance.now();
@@ -28,6 +29,29 @@ function harness() {
   });
   return { coordinator, pending };
 }
+
+test("descriptor footprint backpressure bounds overlap without rejecting a large complete frame", async () => {
+  for (const bytes of [100 * 1024 ** 2, 225 * 1024 ** 2, 800 * 1024 ** 2]) {
+    const { coordinator, pending } = harness(bytes);
+    coordinator.submitFrame(coordinator.beginFrame(0, "complete frame"));
+    assert.equal(coordinator.evidence().transientInFlightBytes, bytes);
+    assert.equal(coordinator.canBeginFrame, bytes * 2 <= 256 * 1024 ** 2);
+    coordinator.deferFrame();
+    let wakes = 0;
+    coordinator.onFrameAvailable.add(() => { wakes++; });
+    pending[0].resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(coordinator.canBeginFrame, true);
+    assert.equal(coordinator.evidence().transientInFlightBytes, 0);
+    assert.equal(wakes, 1);
+    coordinator.submitFrame(coordinator.beginFrame(1, "same complete frame"));
+    pending[1].reject(new Error("device lost"));
+    await Promise.resolve();
+    assert.equal(coordinator.evidence().transientInFlightBytes, 0);
+    coordinator.destroy();
+  }
+});
 
 test("completion evidence observes the existing two-frame fence and separates failures", async () => {
   const { coordinator, pending } = harness();

@@ -428,6 +428,24 @@ export class FrameGraphResourceManager {
   private readonly pooledTextures = new Set<GPUTextureContext>();
   private readonly availableBuffers: GPUBuffer[] = [];
   private readonly availableTextures: GPUTextureContext[] = [];
+  private completedLeaseBytes = 0;
+
+  get leasedBytes(): number {
+    let bytes = this.completedLeaseBytes;
+    for (const buffer of this.pooledBuffers) {
+      bytes += buffer.size;
+    }
+    for (const texture of this.pooledTextures) {
+      bytes += texture.gpu_memory_usage;
+    }
+    for (const buffer of this.availableBuffers) {
+      bytes += buffer.size;
+    }
+    for (const texture of this.availableTextures) {
+      bytes += texture.gpu_memory_usage;
+    }
+    return bytes;
+  }
 
   constructor(
     device?: GPUDevice | null,
@@ -667,10 +685,12 @@ export class FrameGraphResourceManager {
       return;
     }
     for (const buffer of this.availableBuffers) {
+      this.completedLeaseBytes += buffer.size;
       this.graphics.buffer_allocator_main.release(buffer, this.reuseAfter);
     }
     this.availableBuffers.length = 0;
     for (const texture of this.availableTextures) {
+      this.completedLeaseBytes += texture.gpu_memory_usage;
       this.graphics.allocator_textures.release(texture, this.reuseAfter);
     }
     this.availableTextures.length = 0;

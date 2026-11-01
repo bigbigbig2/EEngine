@@ -70,7 +70,17 @@ export class ScgiInvalidation {
     );
     return new ScgiInvalidation(device, capacity, pipeline);
   }
-  async prepareRepresentatives(plan: ScgiAllocationPlan): Promise<void> {
+  prepareRepresentatives(plan: ScgiAllocationPlan): void | Promise<void> {
+    if (this.destroyed || this.poisoned) {
+      throw new Error("SCGI representative preparation belongs to an expired owner");
+    }
+    if (this.representativePlan === plan) {
+      return;
+    }
+    return this.prepareRepresentativeProgram(plan);
+  }
+
+  private async prepareRepresentativeProgram(plan: ScgiAllocationPlan): Promise<void> {
     if (this.destroyed || this.poisoned) {
       throw new Error("SCGI representative preparation belongs to an expired owner");
     }

@@ -10,6 +10,17 @@ import {
 } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GeometryQueryInstanceSnapshot } from "../../.test-dist/gpu/GeometryQueryInstanceSnapshot.js";
 
+test("device loss permits final destruction of a stranded instance mutation, not live-device rollback", async () => {
+  const f = instanceSceneFixture();
+  f.scene.instantiate(instanceSource(4), f.command());
+  assert.throws(() => f.scene.destroy(), /pending mutation/);
+  f.lose({ reason: "destroyed" });
+  await f.device.lost;
+  f.scene.destroy();
+  assert.equal(f.scene.evidence().allocatedBytes, 0);
+  assert(f.buffers.every((buffer) => buffer.destroyed));
+});
+
 test("middle removal repairs only its compact-list hole and an abort never destroys the reused buffer", () => {
   const f = instanceSceneFixture();
   const initial = f.command();

@@ -1,10 +1,7 @@
 /**
  * GPUBufferAllocator：负责 GPU 资源、数据上传或 GPU 驱动渲染基础设施。
  */
-import type {
-  ResourceAccounting,
-  ResourceHandle as AccountingResourceHandle,
-} from "./ResourceAccounting.js";
+import type { ResourceAccounting, ResourceHandle as AccountingResourceHandle } from "./ResourceAccounting.js";
 
 export type GPUBufferPoolDescriptor = {
   size: number;
@@ -40,6 +37,8 @@ export class GPUBufferAllocator {
   private readonly active = new Set<GPUBuffer>();
   private readonly pending = new Set<GPUBuffer>();
   private destroyed = false;
+  private cacheEpoch = 0;
+  private readonly resourceEpoch = new WeakMap<GPUBuffer, number>();
   private time = 0;
   private scanIndex = 0;
   private creationCount = 0;
@@ -48,7 +47,7 @@ export class GPUBufferAllocator {
 
   constructor(
     private device: GPUDevice,
-    private readonly resourceAccounting?: ResourceAccounting,
+    private readonly resourceAccounting?: ResourceAccounting
   ) {}
 
   increment_time(): void {
@@ -68,13 +67,13 @@ export class GPUBufferAllocator {
     if (!buffer) {
       if (request.size > this.device.limits.maxBufferSize) {
         throw new Error(
-          `Buffer size ${request.size} is larger than max buffer size ${this.device.limits.maxBufferSize}`,
+          `Buffer size ${request.size} is larger than max buffer size ${this.device.limits.maxBufferSize}`
         );
       }
       buffer = this.device.createBuffer({
         label: "GPUBufferAllocator/shared transient",
         size: request.size,
-        usage: request.usage,
+        usage: request.usage
       });
       if (this.resourceAccounting !== undefined) {
         this.accountingHandles.set(
@@ -84,10 +83,10 @@ export class GPUBufferAllocator {
               kind: "buffer",
               category: "transient",
               owner: "GPUBufferAllocator",
-              bytes: request.size,
+              bytes: request.size
             },
-            buffer,
-          ),
+            buffer
+          )
         );
       }
       this.creationCount++;
@@ -101,6 +100,7 @@ export class GPUBufferAllocator {
       }
     }
 
+    this.resourceEpoch.set(buffer, this.cacheEpoch);
     this.active.add(buffer);
     return buffer;
   }
@@ -118,7 +118,7 @@ export class GPUBufferAllocator {
       }
       void reuseAfter.then(
         () => this.finishPendingRelease(buffer),
-        () => this.finishPendingRelease(buffer),
+        () => this.finishPendingRelease(buffer)
       );
       return true;
     }
@@ -164,7 +164,7 @@ export class GPUBufferAllocator {
       activeCount: this.active.size,
       pendingCount: this.pending.size,
       cachedCount: this.recent.length + this.aged.length,
-      creationCount: this.creationCount,
+      creationCount: this.creationCount
     });
   }
 
@@ -181,7 +181,28 @@ export class GPUBufferAllocator {
     this.agedBytes = 0;
   }
 
+  /** Called at an extent transition, never as a steady-frame scan. A resource
+   * already leased by an encoder remains alive until its normal release fence. */
+  discardCompletedCache(): void {
+    this.cacheEpoch++;
+    for (const entry of this.recent) {
+      this.destroyBuffer(entry.buffer);
+    }
+    for (const entry of this.aged) {
+      this.destroyBuffer(entry.buffer);
+    }
+    this.recent.length = 0;
+    this.aged.length = 0;
+    this.recentBytes = 0;
+    this.agedBytes = 0;
+    this.scanIndex = 0;
+  }
+
   private cacheReleased(buffer: GPUBuffer): void {
+    if (this.resourceEpoch.get(buffer) !== this.cacheEpoch) {
+      this.destroyBuffer(buffer);
+      return;
+    }
     const entry: CachedBuffer = { buffer, last_use_time: this.time };
     insertSorted(this.recent, entry);
     this.recentBytes += buffer.size;
@@ -205,7 +226,7 @@ export class GPUBufferAllocator {
   private takeCompatible(
     cache: CachedBuffer[],
     request: GPUBufferPoolDescriptor,
-    recent: boolean,
+    recent: boolean
   ): GPUBuffer | null {
     const index = findCompatible(cache, request);
     if (index < 0) return null;
@@ -292,7 +313,7 @@ function normalizeDescriptor(descriptor: GPUBufferPoolDescriptor): GPUBufferPool
   return {
     size: Math.max(4, Math.ceil(descriptor.size / 4) * 4),
     usage: descriptor.usage,
-    ensure_cleared: descriptor.ensure_cleared,
+    ensure_cleared: descriptor.ensure_cleared
   };
 }
 
@@ -316,7 +337,7 @@ function insertSorted(cache: CachedBuffer[], entry: CachedBuffer): void {
 
 function lowerBound(
   cache: CachedBuffer[],
-  value: Pick<GPUBuffer, "size" | "usage"> | GPUBufferPoolDescriptor,
+  value: Pick<GPUBuffer, "size" | "usage"> | GPUBufferPoolDescriptor
 ): number {
   let low = 0;
   let high = cache.length;

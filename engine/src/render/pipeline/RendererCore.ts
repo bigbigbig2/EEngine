@@ -1394,7 +1394,8 @@ export class Renderer {
     const device = this.device;
     state.reflectionReady = SssrRuntime.create(
       device,
-      this._initializationConfig?.screenSpaceReflectionsMemory
+      this._initializationConfig?.screenSpaceReflectionsMemory,
+      this._graphics.resource_accounting
     ).then(
       (owner) => {
         if (
@@ -1823,6 +1824,13 @@ export class Renderer {
       Math.max(1, Math.floor(outputWidth * this.resolutionScale)),
       Math.max(1, Math.floor(outputHeight * this.resolutionScale))
     );
+    this.prepareScratchExtent(
+      this._defaultViewState,
+      this._render_resolution.x,
+      this._render_resolution.y,
+      outputWidth,
+      outputHeight
+    );
     this._defaultViewState.targets.resize(
       this._render_resolution.x,
       this._render_resolution.y,
@@ -2076,7 +2084,24 @@ export class Renderer {
     return null;
   }
 
-  private captureObservation(view: View): ViewObservation {
+  private prepareScratchExtent(
+    state: ViewRenderState,
+    width: number,
+    height: number,
+    outputWidth: number,
+    outputHeight: number
+  ): void {
+    const extent = `${width}/${height}/${outputWidth}/${outputHeight}`;
+    if (state.scratchExtent === extent) {
+      return;
+    }
+    if (state.scratchExtent !== "") {
+      this._graphics.discardCompletedFrameScratch();
+    }
+    state.scratchExtent = extent;
+  }
+
+  private captureObservation(view: View, deferCanvasPresentation: boolean): ViewObservation {
     if (!this.ownedViews.has(view) || view.disposed || view.scene.disposed) {
       throw new Error("Render requires live Views owned by this Renderer");
     }
@@ -2145,6 +2170,33 @@ export class Renderer {
     ) {
       state.invalidate();
     }
+    if (
+      state.width !== width ||
+      state.height !== height ||
+      state.outputWidth !== viewport.width ||
+      state.outputHeight !== viewport.height
+    ) {
+      this.prepareScratchExtent(state, width, height, viewport.width, viewport.height);
+      // Incompatible pixel histories cannot be used at the new extent. Retire
+      // them before replacement allocation, while retaining the GI world/AS.
+      state.fsr3.releaseHistory();
+      state.seed.releaseHistory();
+      state.surface.releaseFrameResources();
+      state.reflection?.releaseHistory();
+      const context = this._views.peek(view);
+      if (context) {
+        this.worldStates.get(view.scene)?.scgi?.releaseView(context);
+      }
+      const retirement = state.lastFence.then(() => {
+        if (state.extentRetirement === retirement) {
+          state.extentRetirement = null;
+        }
+      });
+      state.extentRetirement = retirement;
+      void retirement.catch(() => {
+        this._deviceLost = true;
+      });
+    }
     state.width = width;
     state.height = height;
     state.outputWidth = viewport.width;
@@ -2168,7 +2220,7 @@ export class Renderer {
       state.invalidate();
     }
     if (
-      view.options.viewport &&
+      (view.options.viewport || (context && deferCanvasPresentation)) &&
       (!state.output ||
         state.output.width !== viewport.width ||
         state.output.height !== viewport.height ||
@@ -2176,29 +2228,30 @@ export class Renderer {
     ) {
       const previous = state.output;
       state.output = this.device.createTexture({
-        label: "View/viewport color",
+        label: "View/deferred output color",
         size: [viewport.width, viewport.height],
         format,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
       });
+      state.trackOutput(state.output);
       if (previous) {
         state.retiredOutputs.add(previous);
         void state.lastFence.then(
           () => {
-            previous.destroy();
+            state.destroyOutput(previous);
             state.retiredOutputs.delete(previous);
           },
           () => {}
         );
       }
     }
-    if (!view.options.viewport && state.output) {
+    if (!view.options.viewport && !(context && deferCanvasPresentation) && state.output) {
       const previous = state.output;
       state.output = null;
       state.retiredOutputs.add(previous);
       void state.lastFence.then(
         () => {
-          previous.destroy();
+          state.destroyOutput(previous);
           state.retiredOutputs.delete(previous);
         },
         () => {}
@@ -2236,12 +2289,17 @@ export class Renderer {
     return observation.state.output ?? this.observationTarget(observation, batch);
   }
   private encodeObservationOutput(observation: ViewObservation, batch: ViewFrameBatch): void {
-    if (observation.view.options.viewport) {
+    if (observation.state.output) {
       this.viewOutput.encode(
         batch.frame.command,
         observation.state.output!,
         this.observationTarget(observation, batch),
-        observation.view.options.viewport
+        observation.view.options.viewport ?? {
+          x: 0,
+          y: 0,
+          width: observation.state.outputWidth,
+          height: observation.state.outputHeight
+        }
       );
     }
   }
@@ -2370,7 +2428,9 @@ export class Renderer {
     if (this.pixel_ratio !== this.appliedPixelRatio) {
       this.resize(this._width, this._height);
     }
-    const observations = [...views].sort((a, b) => a.id - b.id).map((view) => this.captureObservation(view));
+    const observations = [...views]
+      .sort((a, b) => a.id - b.id)
+      .map((view) => this.captureObservation(view, views.length > 1));
     let pending = false;
     for (const scene of new Set(observations.map((o) => o.scene))) {
       if (this._preparingScenes.has(scene)) {
@@ -2393,7 +2453,7 @@ export class Renderer {
       if (!this.canRenderObservation(observation)) {
         pending = true;
       }
-      if (observation.view.options.viewport) {
+      if (observation.state.output) {
         let ready = this.viewOutputReady.get(observation.state.format);
         if (!ready) {
           ready = { ready: false };
@@ -2502,6 +2562,11 @@ export class Renderer {
 
   private canRenderObservation(observation: ViewObservation): boolean {
     const { scene, state, world } = observation;
+    if (state.extentRetirement !== null) {
+      this._lastFrameDeferral = "gpu-completion";
+      this._frameCoordinator.deferFrame();
+      return false;
+    }
     const runtime = this._graphics.render_world_if_created?.runtime(scene);
     if (!runtime) {
       return true;
@@ -2799,40 +2864,44 @@ export class Renderer {
         viewPrepare = null;
         const pipelineWait = command.diagnostics?.beginCpu(15, null, 0);
         try {
-          yield pipelinePreparation;
+          if (pipelinePreparation) {
+            yield pipelinePreparation;
+          }
         } finally {
           if (pipelineWait) {
             command.diagnostics!.endCpu(pipelineWait);
           }
         }
         viewPrepare = command.diagnostics?.beginCpu(11, null, 1);
-        const scenePreparation = world.scgi
-          .prepare({
-            command,
-            settings: giSettings,
-            world: runtime,
-            products,
-            streaming: streaming ?? undefined,
-            width,
-            height,
-            sceneEpoch: world.sceneEpoch,
-            viewEpoch: Math.max(1, state.cameraRevision),
-            view,
-            lights: environment.lights,
-            physical: world.physical,
-            authoredEnvironment: scene.lights.environment !== undefined,
-            previousValid: !cameraCut && !cameraChanged && view.frame_index > 0
-          })
-          .then((prepared) => {
-            scgiFrame = prepared;
-          });
+        const scenePreparation = world.scgi.prepare({
+          command,
+          settings: giSettings,
+          world: runtime,
+          products,
+          streaming: streaming ?? undefined,
+          width,
+          height,
+          sceneEpoch: world.sceneEpoch,
+          viewEpoch: Math.max(1, state.cameraRevision),
+          view,
+          lights: environment.lights,
+          physical: world.physical,
+          authoredEnvironment: scene.lights.environment !== undefined,
+          previousValid: !cameraCut && !cameraChanged && view.frame_index > 0
+        });
         if (viewPrepare) {
           command.diagnostics!.endCpu(viewPrepare);
         }
         viewPrepare = null;
         const sceneWait = command.diagnostics?.beginCpu(15, null, 1);
         try {
-          yield scenePreparation;
+          if (scenePreparation instanceof Promise) {
+            yield scenePreparation.then((prepared) => {
+              scgiFrame = prepared;
+            });
+          } else {
+            scgiFrame = scenePreparation;
+          }
         } finally {
           if (sceneWait) {
             command.diagnostics!.endCpu(sceneWait);
@@ -3072,8 +3141,7 @@ export class Renderer {
         )
       };
       let finalPixelLighting:
-        | import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame
-        | null = null;
+        import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame | null = null;
       if (hasLit) {
         const publication = localLightPublication(environment.lights);
         const lookupCount =
@@ -3302,7 +3370,6 @@ export class Renderer {
         streaming && (this.devtools.mode === "capture" || frameIndex % 30 === 0)
           ? this.devtools.beginObservedJob("GeometryPageStreamingRuntime", "feedback-consume")
           : null;
-      this.encodeObservationOutput(observation, batch);
       batch.commits.push((fence) => {
         state.resetPending = false;
         state.aoKey = ambientOcclusionKey;
@@ -3446,7 +3513,6 @@ export class Renderer {
       ]
     });
     pass.end();
-    this.encodeObservationOutput(observation, batch);
     batch.commits.push((fence) => {
       state.invalidate();
       state.historyRuntime = null;
@@ -3515,6 +3581,11 @@ export class Renderer {
       this._devtoolsPort?.observeCommand(command, diagnosticFrame);
       for (const observation of observations) {
         yield* this.renderFrame(observation, batch, timeDeltaSeconds);
+      }
+      // A later View can await cold preparation across RAF. Canvas textures
+      // expire at presentation, so acquire them only after every View is ready.
+      for (const observation of observations) {
+        this.encodeObservationOutput(observation, batch);
       }
       const convenience = observations.find((o) => o.view === this.pendingDefaultView);
       if (convenience) {

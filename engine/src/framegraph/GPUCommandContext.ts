@@ -63,6 +63,8 @@ export class GPUCommandContext {
   #graphics!: GraphicsContext;
   #transientBuffers: GPUBuffer[] = [];
   #stagingBuffers: GPUBuffer[] = [];
+  readonly #graphResources: FrameGraphResourceManager[] = [];
+  #submittedTransientBytes = 0;
   #finished = false;
   #submitted = false;
   #submittedAtMs: number | null = null;
@@ -182,13 +184,20 @@ export class GPUCommandContext {
   }
 
   createFrameGraphContext(): FrameGraphContext {
+    const resources = new FrameGraphResourceManager(this.device, this.gpuDone);
+    this.#graphResources.push(resources);
     return new FrameGraphContext({
       encoder: this,
       device: this.device,
       graphics: this.#graphics,
-      resource_manager: new FrameGraphResourceManager(this.device, this.gpuDone),
+      resource_manager: resources,
       diagnostics: this.diagnostics ?? undefined
     });
+  }
+
+  /** CPU descriptor footprint retained behind this submission's exact fence. */
+  get submittedTransientBytes(): number {
+    return this.#submittedTransientBytes;
   }
 
   encodeGraph(graph: FrameGraph): void {
@@ -529,8 +538,17 @@ export class GPUCommandContext {
     }
     if (failure !== undefined) {
       this.#notifySubmissionFailure(failure.cause);
+      this.#releaseObservers();
       throw failure.cause;
     }
+    this.#releaseObservers();
+  }
+
+  #releaseObservers(): void {
+    this.#submissionObservers.length = 0;
+    this.onBeforeFinish.removeAll();
+    this.onFinished.removeAll();
+    this.onAborted.removeAll();
   }
 
   #notifySubmissionFailure(cause: unknown): void {
@@ -579,11 +597,24 @@ export class GPUCommandContext {
       failure ??= { cause: error };
     }
     if (failure !== undefined) {
+      this.#releaseObservers();
       throw failure.cause;
     }
+    this.#releaseObservers();
   }
 
   #releaseBuffers(reuseAfter?: Promise<void>): void {
+    let bytes = 0;
+    for (const resources of this.#graphResources) {
+      bytes += resources.leasedBytes;
+    }
+    this.#graphResources.length = 0;
+    for (const buffer of this.#transientBuffers) {
+      bytes += buffer.size;
+    }
+    if (reuseAfter) {
+      this.#submittedTransientBytes = bytes;
+    }
     const transientAllocator = this.#graphics.buffer_allocator_main;
     for (let index = this.#transientBuffers.length - 1; index >= 0; index--) {
       transientAllocator.release(this.#transientBuffers[index]!, reuseAfter);
@@ -592,5 +623,7 @@ export class GPUCommandContext {
     for (const buffer of this.#stagingBuffers) {
       stagingAllocator.release(buffer, reuseAfter);
     }
+    this.#transientBuffers.length = 0;
+    this.#stagingBuffers.length = 0;
   }
 }

@@ -12,8 +12,9 @@ const SOURCE = /* wgsl */ `
 }
 `;
 
-/** Only sub-viewports need a staging color attachment. Full-target views write
- * directly, without an extra image or pass. All programs are format-shared. */
+/** Sub-viewports and multi-View canvases stage color. Canvas presentation is
+ * deferred until all asynchronous View preparation finishes. Single full-target
+ * Views still write directly. All programs are format-shared. */
 export class ViewOutputPass {
   private readonly pipelines = new Map<GPUTextureFormat, PreparedRenderPipeline>();
   private readonly origins: GPUBuffer;

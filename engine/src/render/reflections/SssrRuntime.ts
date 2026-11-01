@@ -2,6 +2,11 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
+import {
+  estimateTextureBytes,
+  type ResourceAccounting,
+  type ResourceHandle
+} from "../../gpu/ResourceAccounting.js";
 import { sssrClassifyWgsl } from "../../shaders/sssr_classify.js";
 import { SSSR_INTERSECT_WGSL } from "../../shaders/sssr_intersect.js";
 import { SSSR_REPROJECT_WGSL } from "../../shaders/sssr_reproject.js";
@@ -172,12 +177,14 @@ export class SssrRuntime {
   private globalsAlive = true;
   private destroyed = false;
   private lost = false;
+  private readonly handles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
 
   private constructor(
     private readonly device: GPUDevice,
     tables: ArrayBuffer,
     memory: SssrMemorySettings,
-    programs?: SssrPrograms
+    programs?: SssrPrograms,
+    private readonly accounting?: ResourceAccounting
   ) {
     this.stageLayouts = programs?.stages ?? new Map();
     if (programs) {
@@ -208,6 +215,7 @@ export class SssrRuntime {
       size: tables.byteLength,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     });
+    this.track(this.noiseTables, "buffer", tables.byteLength);
     device.queue.writeBuffer(this.noiseTables, 0, tables);
     this.initializationFence = device.queue.onSubmittedWorkDone();
     this.noise = device.createTexture({
@@ -216,11 +224,13 @@ export class SssrRuntime {
       format: "rg8unorm",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
     });
+    this.track(this.noise, "texture", 128 * 128 * 2);
     this.dummyDiagnostic = device.createBuffer({
       label: "SSSR/no diagnostic consumer",
       size: 4,
       usage: GPUBufferUsage.STORAGE
     });
+    this.track(this.dummyDiagnostic, "buffer", 4);
     this.sampler = device.createSampler({
       minFilter: "linear",
       magFilter: "linear",
@@ -229,7 +239,11 @@ export class SssrRuntime {
     });
   }
 
-  static async create(device: GPUDevice, memory: SssrMemorySettings = {}): Promise<SssrRuntime> {
+  static async create(
+    device: GPUDevice,
+    memory: SssrMemorySettings = {},
+    accounting?: ResourceAccounting
+  ): Promise<SssrRuntime> {
     // Preflight the complete profile BEFORE allocating even device-local tables.
     planSssrCapacity(1, 1, device.limits, memory);
     if (!device.features.has("texture-formats-tier1")) {
@@ -237,7 +251,13 @@ export class SssrRuntime {
     }
     const tables = await loadSssrNoiseTables();
     const existing = programsByDevice.get(device);
-    const runtime = new SssrRuntime(device, tables, memory, existing ? await existing : undefined);
+    const runtime = new SssrRuntime(
+      device,
+      tables,
+      memory,
+      existing ? await existing : undefined,
+      accounting
+    );
     let programs = existing;
     if (!programs) {
       programs = runtime.initializePipelines().then(() => ({
@@ -685,31 +705,34 @@ export class SssrRuntime {
           (format === "rgba16float" ? GPUTextureUsage.COPY_DST : 0)
       });
       textures.push(resource);
+      this.track(
+        resource,
+        "texture",
+        estimateTextureBytes({ format, width, height, depthOrArrayLayers: layers, mipLevelCount })
+      );
       return resource;
     };
     const buffer = (name: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
       const resource = this.device.createBuffer({ label: `SSSR/${name}`, size, usage });
       buffers.push(resource);
+      this.track(resource, "buffer", size);
       return resource;
     };
     try {
-      const lobes = Array.from(
-        { length: capacity.lobeCount },
-        (_, lobe): LobeResources => ({
-          radiance: [
-            texture(`lobe${lobe}/radiance0`, "rgba16float"),
-            texture(`lobe${lobe}/radiance1`, "rgba16float")
-          ],
-          statistics: [
-            texture(`lobe${lobe}/statistics0`, "rg16float"),
-            texture(`lobe${lobe}/statistics1`, "rg16float")
-          ],
-          average: [
-            texture(`lobe${lobe}/average0`, "rgba16float", capacity.tilesX, capacity.tilesY),
-            texture(`lobe${lobe}/average1`, "rgba16float", capacity.tilesX, capacity.tilesY)
-          ]
-        })
-      );
+      const lobes = Array.from({ length: capacity.lobeCount }, (_, lobe): LobeResources => ({
+        radiance: [
+          texture(`lobe${lobe}/radiance0`, "rgba16float"),
+          texture(`lobe${lobe}/radiance1`, "rgba16float")
+        ],
+        statistics: [
+          texture(`lobe${lobe}/statistics0`, "rg16float"),
+          texture(`lobe${lobe}/statistics1`, "rg16float")
+        ],
+        average: [
+          texture(`lobe${lobe}/average0`, "rgba16float", capacity.tilesX, capacity.tilesY),
+          texture(`lobe${lobe}/average1`, "rgba16float", capacity.tilesX, capacity.tilesY)
+        ]
+      }));
       const depth = texture(
         "full precision nearest depth",
         "r32float",
@@ -780,7 +803,7 @@ export class SssrRuntime {
       };
     } catch (error) {
       for (const resource of [...textures, ...buffers]) {
-        resource.destroy();
+        this.releaseResource(resource);
       }
       throw error;
     }
@@ -1146,7 +1169,7 @@ export class SssrRuntime {
     }
     const release = (): void => {
       for (const resource of [...set.textures, ...set.buffers]) {
-        resource.destroy();
+        this.releaseResource(resource);
       }
       if (fence) {
         this.retiredBytes -= set.charge;
@@ -1154,6 +1177,10 @@ export class SssrRuntime {
       }
     };
     if (fence) {
+      for (const resource of [...set.textures, ...set.buffers]) {
+        const handle = this.handles.get(resource);
+        if (handle) this.accounting!.setRetired(handle, true);
+      }
       this.retiredBytes += set.charge;
       this.retiredGpuBytes += set.gpuBytes;
       // Both outcomes release resources; the submitting frame retains the
@@ -1238,9 +1265,9 @@ export class SssrRuntime {
     this.retire(this.active, this.lastFence);
     this.active = null;
     const releaseGlobals = (): void => {
-      this.noiseTables.destroy();
-      this.noise.destroy();
-      this.dummyDiagnostic.destroy();
+      this.releaseResource(this.noiseTables);
+      this.releaseResource(this.noise);
+      this.releaseResource(this.dummyDiagnostic);
       this.globalsAlive = false;
     };
     void (this.lastFence ?? this.initializationFence).then(releaseGlobals, releaseGlobals);
@@ -1252,6 +1279,27 @@ export class SssrRuntime {
     if (this.destroyed || this.lost) {
       throw new Error("SSSR owner is destroyed or its device was lost");
     }
+  }
+
+  private track(resource: GPUBuffer | GPUTexture, kind: "buffer" | "texture", bytes: number): void {
+    if (this.accounting) {
+      this.handles.set(
+        resource,
+        this.accounting.created(
+          { owner: "SSSR", category: "history", kind, bytes, label: resource.label },
+          resource
+        )
+      );
+    }
+  }
+
+  private releaseResource(resource: GPUBuffer | GPUTexture): void {
+    const handle = this.handles.get(resource);
+    if (handle) {
+      this.handles.delete(resource);
+      this.accounting!.destroyed(handle);
+    }
+    resource.destroy();
   }
 
   private requirePending(): PendingFrame {

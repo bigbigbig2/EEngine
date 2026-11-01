@@ -37,8 +37,18 @@ PerformanceCommand.create = function (graphics, label) {
   if (perf.timestamps && !device.features.has("timestamp-query")) {
     throw new Error("Sponza GPU attribution requires timestamp-query");
   }
-  const query = perf.timestamps ? device.createQuerySet({ type: "timestamp", count: 4096 }) : null;
+  const coarse = perf.timestamps === "coarse";
+  const query = perf.timestamps
+    ? device.createQuerySet({ type: "timestamp", count: coarse ? 2 : 4096 })
+    : null;
+  const marker = encoder.beginComputePass.bind(encoder);
+  if (coarse)
+    marker({
+      label: "diagnostic/frame begin",
+      timestampWrites: { querySet: query, beginningOfPassWriteIndex: 0 }
+    }).end();
   for (const name of ["beginComputePass", "beginRenderPass"]) {
+    if (coarse) continue;
     const begin = encoder[name].bind(encoder);
     encoder[name] = (descriptor = {}) => {
       const index = row.passes.length;
@@ -53,7 +63,7 @@ PerformanceCommand.create = function (graphics, label) {
       };
       row.passes.push(record);
       const pass = begin(
-        query
+        query && !coarse
           ? {
               ...descriptor,
               timestampWrites: {
@@ -113,14 +123,20 @@ PerformanceCommand.create = function (graphics, label) {
   }
   let resolved, read, control;
   command.onBeforeFinish.addOne(() => {
-    if (!query || row.passes.length === 0) return;
-    const size = row.passes.length * 16;
+    if (!query || (!coarse && row.passes.length === 0)) return;
+    if (coarse)
+      marker({
+        label: "diagnostic/frame end",
+        timestampWrites: { querySet: query, endOfPassWriteIndex: 1 }
+      }).end();
+    const count = coarse ? 2 : row.passes.length * 2;
+    const size = count * 8;
     resolved = device.createBuffer({ size, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
     read = device.createBuffer({ size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    encoder.resolveQuerySet(query, 0, row.passes.length * 2, resolved, 0);
+    encoder.resolveQuerySet(query, 0, count, resolved, 0);
     encoder.copyBufferToBuffer(resolved, 0, read, 0, size);
     const tx = perf.lastTransaction;
-    if (tx?.command === command) {
+    if (!coarse && tx?.command === command) {
       control = device.createBuffer({ size: 256, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
       encoder.copyBufferToBuffer(
         tx.publication.privateScratch.buffer,
@@ -147,17 +163,22 @@ PerformanceCommand.create = function (graphics, label) {
       if (!read) return;
       await read.mapAsync(GPUMapMode.READ);
       const values = new BigUint64Array(read.getMappedRange());
-      row.gpuPassSumMs = 0;
-      let first, last;
-      for (let i = 0; i < row.passes.length; i++) {
-        const a = values[i * 2],
-          b = values[i * 2 + 1];
-        row.passes[i].ms = Number(b - a) / 1e6;
-        row.gpuPassSumMs += row.passes[i].ms;
-        if (first === undefined || a < first) first = a;
-        if (last === undefined || b > last) last = b;
+      if (coarse) {
+        row.gpuSpanMs = Number(values[1] - values[0]) / 1e6;
+        row.timestampMode = "complete-frame/2-query";
+      } else {
+        row.gpuPassSumMs = 0;
+        let first, last;
+        for (let i = 0; i < row.passes.length; i++) {
+          const a = values[i * 2],
+            b = values[i * 2 + 1];
+          row.passes[i].ms = Number(b - a) / 1e6;
+          row.gpuPassSumMs += row.passes[i].ms;
+          if (first === undefined || a < first) first = a;
+          if (last === undefined || b > last) last = b;
+        }
+        row.gpuSpanMs = Number(last - first) / 1e6;
       }
-      row.gpuSpanMs = Number(last - first) / 1e6;
       read.unmap();
       if (control) {
         await control.mapAsync(GPUMapMode.READ);
@@ -184,7 +205,12 @@ PerformanceGi.prototype.prepare = function (...args) {
   const start = performance.now(),
     result = perfPrepare.apply(this, args),
     syncMs = performance.now() - start;
-  if (perf.enabled) perf.calls.push({ owner: "ScgiRenderer.prepare sync", ms: syncMs });
+  if (perf.enabled)
+    perf.calls.push({
+      owner: "ScgiRenderer.prepare sync",
+      ms: syncMs,
+      asynchronous: result instanceof Promise
+    });
   return result;
 };
 const perfEstimate = PerformanceEstimator.prototype.encode;
@@ -200,6 +226,74 @@ PerformanceEstimator.prototype.encode = function (...args) {
 window.sponzaPerformance = {
   renderer: () => renderer,
   state: () => window.sponzaDemo.report(),
+  async multiView() {
+    const a = renderer.defaultView;
+    if (!a) throw Error("Sponza default View is missing");
+    const target = renderer.device.createTexture({
+      label: "diagnostic/Sponza second full 720 View",
+      size: [1280, 720],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC
+    });
+    const b = renderer.createView({ scene, camera, target });
+    const gi = renderer.worldStates.get(scene).scgi;
+    const draw = async (views) => {
+      const initial = renderer.frame_count;
+      const deadline = performance.now() + 120000;
+      while (renderer.frame_count === initial) {
+        if (performance.now() > deadline)
+          throw Error(
+            "Sponza multi-View timed out: " +
+              JSON.stringify({
+                lost: renderer.deviceLost,
+                pending: renderer._scgiPending,
+                frame: renderer.frame_count,
+                submission: renderer.frameSubmissionEvidence()
+              })
+          );
+        renderer.render(views);
+        await new Promise((done) => setTimeout(done, 5));
+      }
+      await renderer.device.queue.onSubmittedWorkDone();
+    };
+    const serial = gi.runtime.sampleSerial;
+    try {
+      for (let i = 0; i < 8; i++) await draw(i % 2 ? [a, b] : [b, a]);
+      if (gi.runtime.sampleSerial !== serial + 8)
+        throw Error("Multi-View advanced the world more than once per frame");
+      const ga = gi.screens.get(renderer.views.peek(a)).gather;
+      const gb = gi.screens.get(renderer.views.peek(b)).gather;
+      if (!ga || !gb || ga === gb) throw Error("Multi-View Gather history aliases or is absent");
+      const buffer = renderer.device.createBuffer({
+        size: 1280 * 720 * 4,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+      });
+      try {
+        const encoder = renderer.device.createCommandEncoder();
+        encoder.copyTextureToBuffer({ texture: target }, { buffer, bytesPerRow: 1280 * 4 }, [1280, 720]);
+        renderer.device.queue.submit([encoder.finish()]);
+        await buffer.mapAsync(GPUMapMode.READ);
+        const pixels = new Uint8Array(buffer.getMappedRange());
+        let rgb = 0;
+        for (let i = 0; i < pixels.length; i++) if (i % 4 !== 3) rgb += pixels[i];
+        buffer.unmap();
+        if (rgb === 0) throw Error("Second complete Sponza View is black");
+        return {
+          frames: 8,
+          worldSamples: gi.runtime.sampleSerial - serial,
+          uniqueGather: true,
+          secondRgbSum: rgb,
+          memory: renderer.memoryEvidence()
+        };
+      } finally {
+        buffer.destroy();
+      }
+    } finally {
+      b.dispose();
+      await draw([a]);
+      target.destroy();
+    }
+  },
   async measure(count, timestamps = false) {
     perf.commands = [];
     perf.calls = [];
