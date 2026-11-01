@@ -60,8 +60,6 @@ const LAB_GI: SurfaceCacheGiSettings = surfaceCacheGiSettings({
   bounceRequests: 256,
   voxelSize: 0.25,
   hemisphereSamples: 16,
-  connectionSamples: 2,
-  lightSamples: 32,
   batchRays: 4096,
   maximumLights: 32,
   primitiveCapacity: 4096,
@@ -429,8 +427,6 @@ function buildControls(): void {
   number(cache, gi, "patches", "Patch 容量", 512, 32768, 512);
   number(cache, gi, "updates", "每帧 Patch 更新", 16, 512, 16);
   number(cache, gi, "hemisphereSamples", "半球样本 / 更新", 1, 64);
-  number(cache, gi, "connectionSamples", "连接样本 / 更新", 1, 16);
-  number(cache, gi, "lightSamples", "光源候选样本", 1, 128);
   toggle(cache, gi, "multiBounce", "多跳传播");
   toggle(cache, gi, "spatial", "空间过滤");
   toggle(cache, gi, "post", "后置过滤");

@@ -66,11 +66,11 @@ ${SCGI_SPATIAL_WGSL}
 ${SCGI_SAMPLING_WGSL}
 struct Settings {
   window: u32,
-  sample: u32,
-  directional: u32,
-  stage: u32,
+  reserved_sample: u32,
+  reserved_directional: u32,
+  reserved_stage: u32,
   n_hemi: u32,
-  n_connect: u32,
+  reserved_plan: u32,
   multi_bounce: u32,
   previous_valid: u32,
   point_pages: u32,
@@ -89,7 +89,7 @@ struct Settings {
   environment_scale: f32,
   normal_cosine: f32,
   plane_scale: f32,
-  sample_serial: u32,
+  reserved_serial: u32,
   shadow_window: u32,
   directional_count: u32,
   reserved2: u32,
@@ -112,7 +112,6 @@ struct Settings {
 @group(0) @binding(14) var atmosphere_sampler: sampler;
 const LIGHTS: u32 = ${e("lights")}u;
 const LIGHT_PAGES: u32 = ${e("lightPages")}u;
-const POOL: u32 = ${e("pool")}u;
 const PATHS: u32 = ${e("paths")}u;
 const SHADOW: u32 = ${e("shadow")}u;
 const SHADOW_MAP: u32 = ${e("shadowMap")}u;
@@ -194,21 +193,19 @@ fn fail(index: u32, status: u32) {
 @compute @workgroup_size(1)
 fn window_count() {
   let updates = min(atomicLoad(&scratch[CONTROL + 28u]), ${plan.profile.updates}u);
-  var total = ${profile.lightSamples}u;
-  if (settings.stage == 1u) { total = updates * settings.n_hemi; }
-  if (settings.stage == 2u) { total = updates * settings.n_connect; }
+  let total = updates * settings.n_hemi;
   let count = min(CAPACITY, total - min(total, settings.window));
-  atomicStore(&estimate[6u], select(count, 0u, settings.stage == 0u && atomicLoad(&estimate[0u]) == 0u));
+  atomicStore(&estimate[6u], count);
   atomicStore(&estimate[7u], count);
   atomicStore(&estimate[18u], (count + 63u) / 64u);
   atomicStore(&estimate[19u], 1u);
   atomicStore(&estimate[20u], 1u);
 }
 fn sample_index(lane: u32) -> u32 {
-  return (settings.window + lane) / select(settings.n_hemi, settings.n_connect, settings.stage == 2u);
+  return (settings.window + lane) / settings.n_hemi;
 }
 fn sample_number(lane: u32) -> u32 {
-  return (settings.window + lane) % select(settings.n_hemi, settings.n_connect, settings.stage == 2u);
+  return (settings.window + lane) % settings.n_hemi;
 }
 fn sample_active(lane: u32) -> bool { return lane < atomicLoad(&estimate[7u]); }
 fn add_radiance(path: u32, value: vec3f, index: u32) {
@@ -326,82 +323,9 @@ fn begin_cohorts(@builtin(global_invocation_id) id: vec3u) {
   atomicStore(&estimate[cohort + 19u], settings.mapping_generation);
   if (slot >= ${plan.profile.patches}u || atomicLoad(&world[15u]) != 0u ||
       atomicLoad(&estimate[2u]) != 0u ||
-      (atomicLoad(&world[patch_at + 26u]) == 0xffffffffu && serial > 0xffffffffu - settings.n_hemi - settings.n_connect)) {
+      (atomicLoad(&world[patch_at + 26u]) == 0xffffffffu && serial > 0xffffffffu - settings.n_hemi)) {
     fail(id.x, 5u);
   }
-}
-@compute @workgroup_size(64)
-fn pool_rays(@builtin(global_invocation_id) id: vec3u) {
-  let index = settings.window + id.x;
-  if (index >= ${profile.lightSamples}u || id.x >= CAPACITY) { return; }
-  let count = min(atomicLoad(&estimate[0u]), ${profile.maximumLights}u);
-  atomicStore(&estimate[POOL + index * 48u + 27u], 1u);
-  if (count == 0u) { write_ray(id.x, vec3f(0.0), vec3f(0.0, 0.0, 1.0), 0.0, 0u); return; }
-  // Pool proposals are transaction-attempt stable across pre-submit retries.
-  let seed = scgi_hash(index ^ scgi_hash(settings.lighting_epoch));
-  let selection_target = scgi_kronecker2(seed, settings.sample_serial, 0u, 2u).x * ef(1u);
-  var low = 0u;
-  var high = count - 1u;
-  loop {
-    if (low >= high) { break; }
-    let middle = low + (high - low) / 2u;
-    if (ef(LIGHTS + middle * 4u + 3u) <= selection_target) { low = middle + 1u; }
-    else { high = middle; }
-  }
-  let light = LIGHTS + low * 4u;
-  let kind = atomicLoad(&estimate[light]);
-  let light_index = atomicLoad(&estimate[light + 1u]);
-  var position: vec3f;
-  var direction = vec3f(0.0, 0.0, 1.0);
-  var cosine = -1.0;
-  var source_range = 0.0;
-  if (kind == 0u) {
-    let record = ${POINT.marshalling_method_read}(&database, light_index);
-    position = record.position;
-    source_range = record.distance;
-  } else {
-    let record = ${SPOT.marshalling_method_read}(&database, light_index);
-    position = record.position;
-    direction = record.direction;
-    cosine = record.coneCos;
-    source_range = record.distance;
-  }
-  let ray_direction = cone(scgi_kronecker2(seed, settings.sample_serial, 0u, 3u), direction, cosine);
-  let path = PATHS + id.x * ${ABI.pathStride / 4}u;
-  atomicStore(&estimate[path + 48u], low);
-  storef(path + 49u, (2.0 * PI * (1.0 - cosine)) * ef(1u) / ef(light + 2u));
-  storev(path + 50u, ray_direction);
-  // A range-limited source is identically zero outside its support. An
-  // arbitrary finite transport cutoff is not such a proof.
-  storef(path + 53u, source_range);
-  let distance = select(settings.ray_distance, min(settings.ray_distance, source_range), source_range > 0.0);
-  write_ray(id.x, position, ray_direction, distance, 0u);
-  atomicAdd(&estimate[3u], 1u);
-}
-@compute @workgroup_size(64)
-fn pool_hits(@builtin(global_invocation_id) id: vec3u) {
-  let index = settings.window + id.x;
-  if (index >= ${profile.lightSamples}u || id.x >= CAPACITY || atomicLoad(&estimate[0u]) == 0u) { return; }
-  let status = batch[RESULT + id.x * 8u + 3u];
-  let pool = POOL + index * 48u;
-  atomicStore(&estimate[pool + 27u], status);
-  if (status > 1u) { return; }
-  let path = PATHS + id.x * ${ABI.pathStride / 4}u;
-  if (status == 1u) {
-    if (bitcast<u32>(settings.ray_distance) != 0x7f800000u &&
-        !(ef(path + 53u) > 0.0 && ef(path + 53u) <= settings.ray_distance)) {
-      atomicStore(&estimate[pool + 27u], 2u);
-    }
-    return;
-  }
-  save_hit(path, id.x);
-  // Fixed pool record: hit facts + query endpoint; exact lineage is retained
-  // by the immutable scene, and copied here for semantic diagnostics.
-  for (var i = 0u; i < 48u; i++) { atomicStore(&estimate[pool + i], atomicLoad(&estimate[path + i])); }
-  // Unused alpha/emission lanes hold proposal metadata, not transport energy.
-  atomicStore(&estimate[pool + 3u], atomicLoad(&estimate[path + 48u]));
-  atomicStore(&estimate[pool + 7u], atomicLoad(&estimate[path + 49u]));
-  for (var i = 0u; i < 3u; i++) { atomicStore(&estimate[pool + 4u + i], atomicLoad(&estimate[path + 50u + i])); }
 }
 @compute @workgroup_size(64)
 fn hemisphere_rays(@builtin(global_invocation_id) id: vec3u) {
@@ -446,13 +370,55 @@ fn hemisphere_hits(@builtin(global_invocation_id) id: vec3u) {
   }
   add_radiance(path, radiance, index);
 }
+fn selected_punctual(path: u32) -> u32 {
+  let count = atomicLoad(&estimate[0u]);
+  if (count == 0u || atomicLoad(&estimate[2u]) != 0u) { return 0xffffffffu; }
+  let index = (path - PATHS) / ${ABI.pathStride / 4}u;
+  let cohort = COHORTS + sample_index(index) * 24u;
+  let selection_target = cohort_sample(cohort, sample_number(index), 1u).x * ef(1u);
+  var low = 0u;
+  var high = count - 1u;
+  loop {
+    if (low >= high) { break; }
+    let middle = low + (high - low) / 2u;
+    if (ef(LIGHTS + middle * 4u + 3u) <= selection_target) { low = middle + 1u; }
+    else { high = middle; }
+  }
+  return LIGHTS + low * 4u;
+}
+fn punctual_position(at: u32) -> vec3f {
+  let index = atomicLoad(&estimate[at + 1u]);
+  if (atomicLoad(&estimate[at]) == 0u) { return ${POINT.marshalling_method_read}(&database, index).position; }
+  return ${SPOT.marshalling_method_read}(&database, index).position;
+}
 fn directional_incident(path: u32, directional: u32) -> mat2x3f {
   if (directional == 0u) {
-    if (settings.physical == 0u) { return mat2x3f(vec3f(0.0, 1.0, 0.0), vec3f(0.0)); }
+    let at = selected_punctual(path);
+    if (at == 0xffffffffu) { return mat2x3f(vec3f(0.0, 1.0, 0.0), vec3f(0.0)); }
+    let index = atomicLoad(&estimate[at + 1u]);
+    var color: vec3f;
+    var radius = 0.0;
+    var range = 0.0;
+    if (atomicLoad(&estimate[at]) == 0u) {
+      let light = ${POINT.marshalling_method_read}(&database, index);
+      color = light.color; radius = light.radius; range = light.distance;
+    } else {
+      let light = ${SPOT.marshalling_method_read}(&database, index);
+      color = light.color; radius = light.radius; range = light.distance;
+      let from_light = normalize(ev(path + 12u) - light.position);
+      color *= light_get_spot_attenuation(light.coneCos, light.penumbraCos, dot(light.direction, from_light));
+    }
+    let delta = punctual_position(at) - ev(path + 12u);
+    let distance = length(delta);
+    if (!(distance > 0.0)) { return mat2x3f(vec3f(0.0, 1.0, 0.0), vec3f(0.0)); }
+    let pdf = ef(at + 2u) / ef(1u);
+    return mat2x3f(delta / distance, color * light_sphere_distance_attenuation(distance, radius, range) / pdf);
+  }
+  if (directional == 1u && settings.physical != 0u) {
     return mat2x3f(normalize(physical.sun_direction_world),
       atmosphere_sun_irradiance(ev(path + 12u), physical, transmittance, atmosphere_sampler));
   }
-  let index = directional - 1u;
+  let index = directional - 1u - settings.physical;
   let page_index = index / ${DIRECTIONAL.elements_per_page}u;
   let slot = index % ${DIRECTIONAL.elements_per_page}u;
   let page = database[${DIRECTIONAL.page_lookup_address}u + page_index];
@@ -473,12 +439,12 @@ fn shadow_reset() {
 }
 @compute @workgroup_size(64)
 fn shadow_rays(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) li: u32) {
-  let directions = settings.physical + settings.directional_count;
+  let directions = 1u + settings.physical + settings.directional_count;
   let total = atomicLoad(&estimate[7u]) * directions;
   let flat = settings.shadow_window + id.x;
   let candidate_valid = id.x < CAPACITY && flat < total;
   let path_lane = flat / max(directions, 1u);
-  let directional = flat % max(directions, 1u) + select(1u, 0u, settings.physical != 0u);
+  let directional = flat % directions;
   let path = PATHS + path_lane * ${ABI.pathStride / 4}u;
   var queued = false;
   var incident = mat2x3f(vec3f(0.0, 1.0, 0.0), vec3f(0.0));
@@ -513,8 +479,16 @@ fn shadow_rays(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocati
     let ticket = shadow_base + shadow_prefix[li] - 1u;
     if (ticket >= CAPACITY) { atomicStore(&estimate[24u], 1u); return; }
     atomicStore(&estimate[SHADOW_MAP + ticket], id.x);
-    write_ray(ticket, offset_origin(ev(path + 12u), ev(path + 20u), ef(path + 23u)),
-      incident[0], settings.ray_distance, 1u);
+    let origin = offset_origin(ev(path + 12u), ev(path + 20u), ef(path + 23u));
+    var direction = incident[0];
+    var distance = settings.ray_distance;
+    if (directional == 0u) {
+      let delta = punctual_position(selected_punctual(path)) - origin;
+      let endpoint_distance = length(delta);
+      distance = max(0.0, endpoint_distance - ef(path + 23u));
+      direction = delta / max(endpoint_distance, 1.17549435e-38);
+    }
+    write_ray(ticket, origin, direction, distance, 1u);
     atomicAdd(&estimate[4u], 1u);
   }
 }
@@ -530,24 +504,28 @@ fn shadow_count() {
 fn shadow_hits(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= min(atomicLoad(&estimate[6u]), CAPACITY)) { return; }
   let candidate = atomicLoad(&estimate[SHADOW_MAP + id.x]);
-  let directions = settings.physical + settings.directional_count;
+  let directions = 1u + settings.physical + settings.directional_count;
   let flat = settings.shadow_window + candidate;
   let path_lane = flat / directions;
   let path = PATHS + path_lane * ${ABI.pathStride / 4}u;
   let index = sample_index(path_lane);
   let status = batch[RESULT + id.x * 8u + 3u];
   if (status > 1u) { fail(index, status); return; }
-  if (status == 0u) { return; }
-  if (bitcast<u32>(settings.ray_distance) != 0x7f800000u) { fail(index, 2u); return; }
-  let directional = flat % directions + select(1u, 0u, settings.physical != 0u);
+  let directional = flat % directions;
+  if (status == 0u) {
+    if (directional == 0u) { atomicAdd(&estimate[21u], 1u); }
+    return;
+  }
+  if (directional != 0u && bitcast<u32>(settings.ray_distance) != 0x7f800000u) { fail(index, 2u); return; }
   let incident = directional_incident(path, directional);
   let radiance = ev(path) * ef(path + 7u) * incident[1] * max(0.0, dot(ev(path + 8u), incident[0]));
   storev(SHADOW + candidate * 4u, radiance);
+  if (directional == 0u) { atomicAdd(&estimate[22u], 1u); }
 }
 @compute @workgroup_size(64)
 fn shadow_reduce(@builtin(global_invocation_id) id: vec3u) {
   if (!sample_active(id.x)) { return; }
-  let directions = settings.physical + settings.directional_count;
+  let directions = 1u + settings.physical + settings.directional_count;
   let first = max(id.x * directions, settings.shadow_window);
   let end = min((id.x + 1u) * directions, settings.shadow_window + CAPACITY);
   if (first >= end) { return; }
@@ -560,107 +538,16 @@ fn shadow_reduce(@builtin(global_invocation_id) id: vec3u) {
 }
 @compute @workgroup_size(64)
 fn sample_reduce(@builtin(global_invocation_id) id: vec3u) {
-  let samples = select(settings.n_hemi, settings.n_connect, settings.stage == 2u);
+  let samples = settings.n_hemi;
   let index = settings.window / samples + id.x;
   if (!selected(index)) { return; }
   let first = max(index * samples, settings.window);
   let end = min((index + 1u) * samples, settings.window + atomicLoad(&estimate[7u]));
   for (var flat = first; flat < end; flat++) {
     let path = PATHS + (flat - settings.window) * ${ABI.pathStride / 4}u;
-    let weight = select(2.0 * PI / f32(samples), 1.0 / f32(samples), settings.stage == 2u);
+    let weight = 2.0 * PI / f32(samples);
     add_sh(index, ev(path + 56u), ev(path + 48u), weight);
   }
-}
-@compute @workgroup_size(64)
-fn connection_rays(@builtin(global_invocation_id) id: vec3u) {
-  let index = sample_index(id.x);
-  if (!sample_active(id.x)) { return; }
-  let patch_at = PATCH + atomicLoad(&scratch[UPDATES + index]) * 76u;
-  let cohort = COHORTS + index * 24u;
-  let sample = cohort_sample(cohort, settings.n_hemi + sample_number(id.x), 1u);
-  let pool_index = min(u32(sample.x * f32(${profile.lightSamples}u)), ${profile.lightSamples - 1}u);
-  let pool = POOL + pool_index * 48u;
-  let status = atomicLoad(&estimate[pool + 27u]);
-  let path = PATHS + id.x * ${ABI.pathStride / 4}u;
-  atomicStore(&estimate[path + 54u], 0u);
-  storev(path + 48u, vec3f(0.0, 0.0, 1.0));
-  storev(path + 56u, vec3f(0.0));
-  atomicStore(&estimate[path + 55u], pool_index);
-  atomicAdd(&estimate[cohort + 13u], 1u);
-  if (status > 1u) { fail(index, status); }
-  let delta = ev(pool + 12u) - wv(patch_at);
-  let distance = length(delta);
-  let error = patch_error(patch_at) + ef(pool + 23u);
-  var direction = vec3f(0.0, 0.0, 1.0);
-  if (distance > error && status == 0u && dot(delta, wv(patch_at + 4u)) > 0.0) {
-    let origin = offset_origin(wv(patch_at), wv(patch_at + 4u), patch_error(patch_at));
-    direction = normalize(ev(pool + 12u) - origin);
-    atomicStore(&estimate[path + 54u], 1u);
-    storev(path + 48u, normalize(delta));
-    storef(path + 51u, distance * distance);
-    storef(path + 52u, length(ev(pool + 12u) - origin));
-    write_ray(id.x, origin, direction, ef(path + 52u) + error, 0u);
-    atomicAdd(&estimate[5u], 1u);
-  } else {
-    write_ray(id.x, wv(patch_at), direction, 0.0, 0u);
-  }
-}
-@compute @workgroup_size(64)
-fn connection_hits(@builtin(global_invocation_id) id: vec3u) {
-  let index = sample_index(id.x);
-  if (!sample_active(id.x)) { return; }
-  let path = PATHS + id.x * ${ABI.pathStride / 4}u;
-  if (atomicLoad(&estimate[path + 54u]) == 0u) { return; }
-  let status = batch[RESULT + id.x * 8u + 3u];
-  if (status > 1u) { fail(index, status); return; }
-  if (status == 1u) { return; }
-  let pool = POOL + atomicLoad(&estimate[path + 55u]) * 48u;
-  let result = RESULT + id.x * 8u;
-  if (batch[result + 4u] != atomicLoad(&estimate[pool + 28u]) ||
-      batch[result + 5u] != atomicLoad(&estimate[pool + 29u]) ||
-      batch[result + 6u] != atomicLoad(&estimate[pool + 30u])) {
-    atomicAdd(&estimate[21u], 1u);
-    return;
-  }
-  let patch_at = PATCH + atomicLoad(&scratch[UPDATES + index]) * 76u;
-  let tolerance = patch_error(patch_at) + ef(pool + 23u) + hits[id.x * 6u + 5u].w;
-  if (abs(bitcast<f32>(batch[result]) - ef(path + 52u)) > tolerance) { return; }
-  let identity = identity_for(id.x);
-  for (var i = 0u; i < 16u; i++) {
-    if (identity[i] != atomicLoad(&estimate[pool + 32u + i])) { return; }
-  }
-  let light_at = LIGHTS + atomicLoad(&estimate[pool + 3u]) * 4u;
-  let light_index = atomicLoad(&estimate[light_at + 1u]);
-  let light_distance = ef(pool + 24u);
-  var intensity: vec3f;
-  var attenuation: f32;
-  if (atomicLoad(&estimate[light_at]) == 0u) {
-    let light = ${POINT.marshalling_method_read}(&database, light_index);
-    intensity = light.color;
-    attenuation = light_sphere_distance_attenuation(light_distance, light.radius, light.distance);
-  } else {
-    let light = ${SPOT.marshalling_method_read}(&database, light_index);
-    intensity = light.color;
-    attenuation = light_sphere_distance_attenuation(light_distance, light.radius, light.distance) *
-      light_get_spot_attenuation(light.coneCos, light.penumbraCos, dot(light.direction, ev(pool + 4u)));
-  }
-  let toward_patch = -ev(path + 48u);
-  if (dot(ev(pool + 20u), toward_patch) <= 0.0) { return; }
-  let selection_target = hits[id.x * 6u];
-  let normal = hits[id.x * 6u + 2u].xyz;
-  let source_geometric_cosine = dot(ev(pool + 20u), -ev(pool + 4u));
-  let source_shading_cosine = max(0.0, dot(ev(pool + 8u), -ev(pool + 4u)));
-  if (source_geometric_cosine <= 0.0 || source_shading_cosine == 0.0) { return; }
-  // E_l's source cosine cancels p_A analytically. Radius attenuation remains
-  // authoritative; the d_l^2 term is NOT discarded for finite-radius lights.
-  // With normal maps, E_l uses shading cosine while area density uses flat
-  // geometry. The residual ratio is required; no artificial grazing clamp.
-  let source_normal_ratio = source_shading_cosine / source_geometric_cosine;
-  let scale = attenuation * light_distance * light_distance * source_normal_ratio *
-    max(0.0, dot(normal, toward_patch)) * ef(pool + 7u) / ef(path + 51u);
-  let radiance_over_pdf = selection_target.rgb * hits[id.x * 6u + 1u].w * intensity * scale;
-  atomicAdd(&estimate[22u], 1u);
-  add_radiance(path, radiance_over_pdf, index);
 }
 @compute @workgroup_size(64)
 fn finish_cohorts(@builtin(global_invocation_id) id: vec3u) {
@@ -670,7 +557,6 @@ fn finish_cohorts(@builtin(global_invocation_id) id: vec3u) {
   let raw = RAW + id.x * 16u;
   var fault = atomicLoad(&estimate[cohort + 14u]);
   if (atomicLoad(&estimate[cohort + 12u]) != settings.n_hemi ||
-      atomicLoad(&estimate[cohort + 13u]) != settings.n_connect ||
       atomicLoad(&world[patch_at + 23u]) != atomicLoad(&estimate[cohort + 17u])) { fault |= 32u; }
   var coefficients: array<vec3f, 4>;
   for (var term = 0u; term < 4u; term++) {
@@ -685,11 +571,11 @@ fn finish_cohorts(@builtin(global_invocation_id) id: vec3u) {
   // One invocation publishes a whole raw cohort. SCGI-7 is the sole owner of
   // statistical count/A0/A2. Failed attempts still consume their serials.
   atomicStore(&scratch[raw + 12u], settings.n_hemi);
-  atomicStore(&scratch[raw + 13u], settings.n_connect);
+  atomicStore(&scratch[raw + 13u], 0u);
   atomicStore(&scratch[raw + 14u], u32(fault == 0u));
   atomicStore(&scratch[raw + 15u], fault);
   let old_serial = atomicLoad(&estimate[cohort + 16u]);
-  let advance = settings.n_hemi + settings.n_connect;
+  let advance = settings.n_hemi;
   let next_serial = old_serial + advance;
   let epoch = atomicLoad(&estimate[cohort + 21u]);
   if (next_serial < old_serial && epoch == 0xffffffffu) {
@@ -759,17 +645,20 @@ fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
           if (atomicLoad(&world[patch_at + 23u]) != atomicLoad(&world[entry + 1u]) ||
               previous[numeric] != atomicLoad(&world[patch_at + 23u]) ||
               previous[numeric + 1u] != atomicLoad(&world[patch_at + 31u]) || previous[numeric + 3u] == 0u) { continue; }
+          let delta = position - wv(patch_at);
+          let n = wv(patch_at + 4u);
+          let d2 = dot(delta, delta) / (scale * scale);
+          if (dot(n, normal) < settings.normal_cosine ||
+              abs(dot(delta, n)) > scale * settings.plane_scale || abs(dot(delta, normal)) > scale * settings.plane_scale ||
+              d2 >= 1.0) { continue; }
+          // Most map neighbors fail geometry. Read the lossless dependency
+          // tuple only for survivors; candidate order and acceptance are exact.
           var compatible = true;
           for (var i = 0u; i < 12u; i++) {
             compatible = compatible && (!scgi_support_identity_lane(i) ||
               atomicLoad(&world[patch_at + 8u + i]) == atomicLoad(&estimate[path + 32u + i]));
           }
-          let delta = position - wv(patch_at);
-          let n = wv(patch_at + 4u);
-          let d2 = dot(delta, delta) / (scale * scale);
-          if (!compatible || dot(n, normal) < settings.normal_cosine ||
-              abs(dot(delta, n)) > scale * settings.plane_scale || abs(dot(delta, normal)) > scale * settings.plane_scale ||
-              d2 >= 1.0) { continue; }
+          if (!compatible) { continue; }
           let weight = (1.0 - d2) * (1.0 - d2);
           let fraction = weight / (total + weight);
           var value = vec3f(0.0);

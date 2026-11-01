@@ -18,8 +18,6 @@ const ENTRIES = [
   "light_distribution",
   "begin_cohorts",
   "window_count",
-  "pool_rays",
-  "pool_hits",
   "hemisphere_rays",
   "hemisphere_hits",
   "shadow_reset",
@@ -28,8 +26,6 @@ const ENTRIES = [
   "shadow_hits",
   "shadow_reduce",
   "sample_reduce",
-  "connection_rays",
-  "connection_hits",
   "finish_cohorts",
   "finish_epochs"
 ] as const;
@@ -107,7 +103,7 @@ export class ScgiEstimator {
       Math.max(1, input.lights.pointLights.dispatch_page_count + input.lights.spotLights.dispatch_page_count)
     );
     scgiInteger(
-      profile.batchRays * Math.max(1, input.lights.directionalLights.count + Number(input.physical !== null)),
+      profile.batchRays * (1 + input.lights.directionalLights.count + Number(input.physical !== null)),
       "shadow candidate window"
     );
     if (
@@ -143,7 +139,7 @@ export class ScgiEstimator {
       return buffer;
     };
     try {
-      this.buffer = allocate("pool/path/cohorts", this.arena.bytes);
+      this.buffer = allocate("path/cohorts", this.arena.bytes);
       this.batch = allocate("finite rays/results", profile.batchRays * 80);
       this.hits = allocate("native hit geometry", profile.batchRays * 96);
       this.indirect = allocate("window dispatch", 12, GPUBufferUsage.INDIRECT);
@@ -291,8 +287,7 @@ export class ScgiEstimator {
       return false;
     }
     scgiInteger(
-      this.profile.batchRays *
-        Math.max(1, input.lights.directionalLights.count + Number(input.physical !== null)),
+      this.profile.batchRays * (1 + input.lights.directionalLights.count + Number(input.physical !== null)),
       "shadow candidate window"
     );
     if (
@@ -323,20 +318,17 @@ export class ScgiEstimator {
     const p = this.profile;
     const updates = this.plan.profile.updates;
     const hemisphere = updates * p.hemisphereSamples;
-    const shadows = hemisphere * (this.directionalSlots + Number(this.input.physical !== null));
-    const reconnect = updates * p.connectionSamples;
+    const directionalCount = 1 + this.directionalSlots + Number(this.input.physical !== null);
+    const shadows = hemisphere * directionalCount;
     const hemiWindows = Math.ceil(hemisphere / p.batchRays);
-    const reconnectWindows = Math.ceil(reconnect / p.batchRays);
-    const poolWindows = Math.ceil(p.lightSamples / p.batchRays);
-    const directionalCount = this.directionalSlots + Number(this.input.physical !== null);
-    const queryCalls = poolWindows + hemiWindows + reconnectWindows;
+    const queryCalls = hemiWindows;
     const fullWindows = Math.floor(hemisphere / p.batchRays);
     const remainder = hemisphere % p.batchRays;
     const shadowCalls =
       fullWindows * directionalCount + Math.ceil((remainder * directionalCount) / p.batchRays);
-    const localDispatches = 7 + poolWindows * 3 + hemiWindows * 4 + reconnectWindows * 4 + shadowCalls * 5;
+    const localDispatches = 7 + hemiWindows * 4 + shadowCalls * 5;
     const uniformAlignment = this.device.limits.minUniformBufferOffsetAlignment;
-    const parameterGroups = 1 + poolWindows + hemiWindows + reconnectWindows + shadowCalls;
+    const parameterGroups = 1 + hemiWindows + shadowCalls;
     return Object.freeze({
       privateBytes:
         this.buffer.size +
@@ -347,13 +339,11 @@ export class ScgiEstimator {
         8 +
         this.closest.cost.privateBytes +
         this.shadow.cost.privateBytes,
-      poolBytes: this.arena.ranges.pool!.bytes,
       admittedUpdateCapacity: updates,
       actualSelectedCount: "GPU cacheControl.selected; no synchronous readback",
-      maximumLightOriginRays: p.lightSamples,
       maximumHemisphereRays: hemisphere,
       maximumShadowRays: shadows,
-      maximumReconnectRays: reconnect,
+      maximumPunctualShadowRays: hemisphere,
       maximumCacheLookups: this.input.multiBounce ? hemisphere : 0,
       maximumContinuationMapProbes: this.input.multiBounce
         ? hemisphere * this.plan.profile.cascades * 27 * 9
@@ -362,7 +352,6 @@ export class ScgiEstimator {
       closestBatches: queryCalls,
       shadowBatches: shadowCalls,
       hemisphereWindows: hemiWindows,
-      reconnectWindows,
       maximumEncodedDispatches:
         localDispatches +
         queryCalls * this.closest.cost.totalDispatches +
@@ -372,9 +361,9 @@ export class ScgiEstimator {
         parameterGroups * Math.ceil(SCGI_ESTIMATOR.settingsBytes / uniformAlignment) * uniformAlignment,
       query: this.closest.cost,
       shadowQuery: this.shadow.cost,
-      ideal: "environment misses: no directional shadows/cache reads; fixed no-hit pool slots retained",
-      normal: "opaque hits: hemisphere + active directional visibility + fixed reconnect count",
-      worst: "all hits/all directionals/all reconnects plus complete bounded alpha traversal per query"
+      ideal: "environment misses: no shadow/cache reads",
+      normal: "opaque hits: hemisphere + one CDF punctual light and active directional visibility",
+      worst: "all hits/all directionals/one punctual shadow plus complete bounded alpha traversal per query"
     });
   }
 
@@ -465,14 +454,11 @@ export class ScgiEstimator {
     const dispatch = (
       entry: Entry,
       window = 0,
-      sample = 0,
-      directional = 0,
-      stage = 1,
       count = this.profile.batchRays,
       indirect = true,
       shadowWindow = 0
     ): void => {
-      const parameterKey = `${window}/${sample}/${directional}/${stage}/${shadowWindow}`;
+      const parameterKey = `${window}/${shadowWindow}`;
       let group = parameterGroups.get(parameterKey);
       if (group === undefined) {
         const data = new ArrayBuffer(SCGI_ESTIMATOR.settingsBytes);
@@ -480,11 +466,11 @@ export class ScgiEstimator {
           f = new Float32Array(data);
         u.set([
           window,
-          sample,
-          directional,
-          stage,
+          0,
+          0,
+          0,
           this.profile.hemisphereSamples,
-          this.profile.connectionSamples,
+          0,
           Number(this.input.multiBounce),
           Number(publication.previousNumeric !== null),
           this.pointPages,
@@ -561,58 +547,46 @@ export class ScgiEstimator {
       }
       pass.end();
     };
-    dispatch("light_page_counts", 0, 0, 0, 1, Math.max(1, this.pointPages + this.spotPages), false);
-    dispatch("light_page_offsets", 0, 0, 0, 1, 1, false);
-    dispatch("publish_lights", 0, 0, 0, 1, Math.max(1, this.pointPages, this.spotPages), false);
-    dispatch("light_distribution", 0, 0, 0, 1, 1, false);
-    dispatch("begin_cohorts", 0, 0, 0, 1, this.plan.profile.updates, false);
-    const windows = (total: number, stage: number, body: (window: number) => void) => {
+    dispatch("light_page_counts", 0, Math.max(1, this.pointPages + this.spotPages), false);
+    dispatch("light_page_offsets", 0, 1, false);
+    dispatch("publish_lights", 0, Math.max(1, this.pointPages, this.spotPages), false);
+    dispatch("light_distribution", 0, 1, false);
+    dispatch("begin_cohorts", 0, this.plan.profile.updates, false);
+    const windows = (total: number, body: (window: number) => void) => {
       for (let window = 0; window < total; window += this.profile.batchRays) {
-        dispatch("window_count", window, 0, 0, stage, 1, false);
+        dispatch("window_count", window, 1, false);
         command.copyBufferToBuffer(this.buffer, 18 * 4, this.indirect, 0, 12);
         body(window);
       }
     };
-    windows(this.profile.lightSamples, 0, (window) => {
-      dispatch("pool_rays", window, 0, 0, 0);
-      this.closest.encode(command);
-      dispatch("pool_hits", window, 0, 0, 0);
-    });
     // Windows cover flattened (patch, sample) work; no per-sample query loop.
     // Query capacity controls temporary memory, never the sample denominator.
     const hemiTotal = this.plan.profile.updates * this.profile.hemisphereSamples;
-    const connections = this.plan.profile.updates * this.profile.connectionSamples;
-    const directions = this.directionalSlots + Number(this.input.physical !== null);
+    const directions = this.directionalSlots + Number(this.input.physical !== null) + 1;
     scgiInteger(this.profile.batchRays * Math.max(1, directions), "shadow candidate window");
-    const reduce = (window: number, samples: number, stage: number) => {
+    const reduce = (window: number, samples: number) => {
       const count = Math.min(this.plan.profile.updates, Math.ceil(this.profile.batchRays / samples) + 1);
-      dispatch("sample_reduce", window, 0, 0, stage, count, false);
+      dispatch("sample_reduce", window, count, false);
     };
-    windows(hemiTotal, 1, (window) => {
+    windows(hemiTotal, (window) => {
       dispatch("hemisphere_rays", window);
       this.closest.encode(command);
       dispatch("hemisphere_hits", window);
       const lanes = Math.min(this.profile.batchRays, hemiTotal - window);
       for (let shadowWindow = 0; shadowWindow < lanes * directions; shadowWindow += this.profile.batchRays) {
-        dispatch("shadow_reset", window, 0, 0, 1, 1, false, shadowWindow);
-        dispatch("shadow_rays", window, 0, 0, 1, this.profile.batchRays, false, shadowWindow);
-        dispatch("shadow_count", window, 0, 0, 1, 1, false, shadowWindow);
+        dispatch("shadow_reset", window, 1, false, shadowWindow);
+        dispatch("shadow_rays", window, this.profile.batchRays, false, shadowWindow);
+        dispatch("shadow_count", window, 1, false, shadowWindow);
         command.copyBufferToBuffer(this.buffer, 18 * 4, this.indirect, 0, 12);
         this.shadow.encode(command);
-        dispatch("shadow_hits", window, 0, 0, 1, this.profile.batchRays, true, shadowWindow);
+        dispatch("shadow_hits", window, this.profile.batchRays, true, shadowWindow);
         // Each path adds its light contributions in source directional order.
-        dispatch("shadow_reduce", window, 0, 0, 1, lanes, false, shadowWindow);
+        dispatch("shadow_reduce", window, lanes, false, shadowWindow);
       }
-      reduce(window, this.profile.hemisphereSamples, 1);
+      reduce(window, this.profile.hemisphereSamples);
     });
-    windows(connections, 2, (window) => {
-      dispatch("connection_rays", window, 0, 0, 2);
-      this.closest.encode(command);
-      dispatch("connection_hits", window, 0, 0, 2);
-      reduce(window, this.profile.connectionSamples, 2);
-    });
-    dispatch("finish_cohorts", 0, 0, 0, 1, this.plan.profile.updates, false);
-    dispatch("finish_epochs", 0, 0, 0, 1, 1, false);
+    dispatch("finish_cohorts", 0, this.plan.profile.updates, false);
+    dispatch("finish_epochs", 0, 1, false);
     publication.estimateComplete = true;
   }
 

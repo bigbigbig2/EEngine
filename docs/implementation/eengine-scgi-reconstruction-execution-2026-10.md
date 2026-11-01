@@ -503,3 +503,47 @@ U5合并提交`917f0dca`。最后再次fetch，远程新增`f1dd2085`（Dungeon�
 
 
 R11收口补充：Cornell source/cooked identity再验仍8实例/290tri且flags不变；当前UI/lifecycle smoke覆盖所有debug view、Gather/AA/AO、GI disable/re-enable与resize/dispose，实际139帧capture后最终检查通过。首次独立server使用5183端口已被现有进程占用，未终止用户server，诊断新增可选origin/tag后改5193并原完整脚本重跑，保`.local/scgi-r11-ui.log`与`scgi-r11-ui-retry.log`。final production已撤回cell cull候选；新鲜build下continuation24case/estimator89提交再跑通过，候选边界case保留在当前oracle而非生产分支。修改文档直接链接均存在；无恢复退休治理CLI。当前仅局部错误闭包完成，剩余噪声/低频偏差/收敛与性能目标明确未完成。
+
+
+## 18. SCGI R12 固定点估计器与配对搜索（2026-11-01）
+
+**范围。** 基线`b9ff02d5`。用户要求继续修低频块/噪点/运动慢铺，不增加模糊、历史或采样；固定世界点独立误差与同输入搜索成本必须分开。本轮只闭合既有SCGI transport支路/输出响应/搜索执行，不改模型、灯、曝光、voxel、K/Q、主视图阴影或其他renderer owner，不推送。设计§17与来源账本记录Local/Reference边界。
+
+### 固定点证据与参考纠错
+
+`convergence-instrument::fixed`在原Cornell720p、warm128后锁84个rank0代表（7实例×12），连续256个真实生产提交保存slot/lifetime/version/position/full依赖、raw/A0/A1/A2/variance/count/fault，任一变更不能当同点；追加half receiver、HDR/field/coverage/confidence与运动多视图。原single/multi各128+256帧，未动生产预算；patch.sourcePhysical与所有query身份沿R11。诊断曾在hemisphere reduction后/connection前copy cohort，独立拆出发光/环境与旧punctual重连接；最终实现已没有该分支，临时注入不进production。
+
+独立f64原GLB三角形262144方向/点的单跳L1卷积，输入在`.local/scgi-r12-fixed-input.*`。发现R10/R11旧C++调用普通closest来测试shadow，错误把CastsShadow=false表面也挡光。新`validation/labs/scgi-cornell/single-bounce-reference.cpp`仅shadow过滤原casts、transport保完整surface，无新光/厚墙，原100cd/[0,13,0]/range100/Unlit语义；重跑参考与已校正临时source的84点CSV逐值一致0。旧truth/数字保留，不追认为过去物理结论有效。`reference-input.mjs`可从固定diagnostic提取原scene全部三角形与点，`analyze-fixed.mjs`逐帧assert同身份和raw有效后计算误差；仅单跳，不是多跳pathtrace truth。
+
+旧punctual池+重连独立重放几乎逐值匹配GPU，但强长尾/零贡献比例高（一个实际点256帧203次零，另点峰值约20），数米patch之间的估计误差成块后沿多跳扩散。固定84点原raw RGB RMSE0.0641564、bias-0.0408226、平均时间方差0.322924；A0/A1/A2 RMSE0.0587645/0.0503400/0.0496657。不是仅Native或FSR问题；fixed多跳即使身份/coverage稳定仍在爬升，不能把move/stop差全归camera。
+
+### 生产切换
+
+punctual整体从light-origin pool/reconnection切为半球命中点next-event estimation。固定读取pbrt-v4 `b4ce9687e6c695f5582997c61b0c66cf064bdb4a` Apache2.0 `cpu/integrators.cpp::PathIntegrator::SampleLd`/LICENSE，仅行为Reference；本地复用Gather原CDF/light incidence、Native diffuse与现有exact query阴影队列，非复制pbrt框架/UCL翻译。每实际hit一份全光源CDF采样，正确1/PDF、point/spot/finite-radius/range/angle、shaded-normal/material/underlayer，有限endpoint shadow/alpha/VT/unknown保留；directional/physical独立全量，完整fixed hemi N含nohit/occluded零，不重归一成功数。删除pool192B records、light-origin/connection dispatch与公开lightSamples/connectionSamples全部消费者/UI/fixture。每patch attempt serial按真实hemi N推进，失败继续/abort不推进；source/material/geometry invalidation与immutable previous-A0不变，无新submit/binding/screen history。
+
+同原84代表最终`r12-closed-fixed` raw RGB RMSE0.00801043、bias0.000527406、时间方差0.208271；A0/A1/A2 RMSE0.00975673/0.01394054/0.01526139，输出偏差仍非零，不能由单跳外推全场多跳精度。A1 footprint/radius与Native4tap原样，不靠额外blur。原hemi2+connect2+pool128变hemi2+最多每hit一个anyHit shadow，积分方向不增加；query材质重连被geometry shadow替换，无盲增采样。
+
+搜索仍完整27cell×9bin与原精确11lane/normal/plane/radius/version/epoch，改成先做便宜几何资格、后读取lossless依赖tuple；候选顺序、归一浮点运算未变。独立diagnostic在真实hemisphere query完成之后、shadow前冻结同world/previousNumeric/paths/scratch/snapshot，`search-replay.mjs`对identity-first与geometry-first用同2048path交替AB/BA24次GPU timestamp、每lane逐bit相等。两轮warm22pair median约1.138624→0.804896ms、复跑1.130768→0.797488ms，约29.5%搜索kernel减少；不拿跨frame/world变化当同输入加速，非整renderer正式PERF。路径仍含真实物理miss，不减少bin/cell，失败/薄面资格不松。
+
+### 时域候选裁决
+
+双均值差的白噪声方差系数 `g=(1-s)/(1+s)+(1-l)/(1+l)-2(1-s)(1-l)/(1-sl)`，s=.91/l=.995时g=.0401079114，提出drift variance统计域校正，常数和history长度不改。A0+A2同时改的`r12-response`运动差虽P50/P95降0.462%/1.761%，但fixed single A0 RMSE0.01830/bias0.01309（原NEE0.00858/0.00210）恶化；改读previous moments的`r12-lagged`更糟，A0 RMSE0.06749/bias0.04754。两者已撤回，原数据全留。不能以更快铺光接受偏亮；QMC/AR输入不满足白噪声最优假设，不能只靠公式宣布修好。
+
+最终A0完全保源派生公式；仅**输出A2**用`scgi_post_temporal_weight`统计域校正，A1→A2而非反馈transport，0.91/0.995/0.25/count/seed/failure/epoch保留，filterEpoch6。无新moments/history/dispatch；常数ALU折叠。最终单跳同点A2误差0.01526，原NEE+A2为0.01750，未以运动收益掩盖A0偏差。最激进0.46%数字不归最终实现。
+
+### 画面、运动与成本
+
+`.local/validation/scgi-convergence-r12-final`1375提交验证NEE+搜索但原temporal，`r12-post-only`688提交为最终多跳/输出响应；`r12-closed-fixed`773提交为最终固定点single/multi；每pose严格one frame，原AA-off/world-only隔离，保A0/A1/A2 atlas、raw HDR、field/coverage/valid-zero/confidence/display。较R11 final同终点14400probe green变化P50/P95/最大2.379%/3.769%/12.724%→2.275%/3.075%/8.612%；静止16帧lumaCV P50/P95约0.1610%/0.7741%→0.1528%/0.7177%，稀少边界最大CV仍约60%，不宣布无噪声/无块。最终stop128覆盖100%、valid-zero0，warm512约99.7%有少量真实支持缺口。
+
+固定多跳84点仍有raw/world上升：128→384采样阶段A0/A1/A2的代表green末首变化中位约7.70%/7.30%/8.31%，已不是纯screen补全；当前previous-A0 Jacobi＋源A0长期统计仍有限收敛，尚未解决所有移动慢铺。最终图片保显著低频不均匀与薄边碎点，不以coverage或平均变亮替代画质验收。主视图point shadow未实施，three仍仅场景。
+
+GPU必要工作：移除192×poolN（Cornell24576B）与pool/重连接closest及相关dispatch/parameter，换每hit≤1个finite anyHit punctual shadow；相同binding10SSBO/2uniform/2texture/1sampler，所有新整数域创建前检查。最坏hemi×(physical+directionals+1)候选按batch完整drain，0/50/100%hit0/0.5/1倍实际compact punctual，0%空窗口仍有编码税；没有削减geometry/material/alpha范围。GTX1650Ti/581.42/Chrome156、非隔离桌面热态探索，24帧GPU pass之和R11 P50/P95=24.57/25.88ms，最终20.68/21.43ms；hemisphere_hits3.55→2.45ms（搜索＋实际输送不同，只有冻结replay才纯搜索比较），lookup5.63ms/A1 1.48ms。不能冒称热稳FPS、Unity等价或复杂4GB全效果；最终1080正式成本仍未配对资格。
+
+### 集中验证与失败保存
+
+engine和全examples typecheck、新鲜test build、33直接SCGI合同通过。GPU串行：estimator93提交保原环境/emission/normal/unknown/HDR/finite-ray/alpha/inside/固定N/abort-retry/多窗口，新增两同位置punctual随机选光PDF恢复精确双倍能量；独立area second-moment换receiver hemisphere测度，未放宽容差；temporal16组90帧/HDR1e30/seed/count/失败/abort/QRNG+A1原语义，post期望用16384项独立impulse平方和而非生产闭式，最大相对误差1.64015e-6；filter所有A1/A2组合/observer/identity/thin/segment/HDR；continuation24case；Gather47帧signed/fixedN/高spp/route，满绑定materials17帧、multi-view单writer、完整production29帧4K/full-stripe-remap/VT/MASK/normal/sun/AO/SSSR/AA/focus/abort/resize/device loss/retry通过。
+
+1080 combined+AA zoom15pose/454frame，z18→95→18，minimum/最远coverage99.4630%、unsupported0、focus不漂，无page/GPU错误，source模型再验8instance/290tri flags不变；UI全部debug/AA/Gather/AO、GI开关/resize/dispose smoke通过。没有为未变化功能重跑全库或Dungeon。原失败保存：首次WGSL用保留词target，编译scope明确失败，改名后同oracle成功；旧endpoint-reconnection测试的构图在NEE下光源位于hit背后，不应发shadow，用真实zero-response断言，遮挡语义由point/spot生产控制和满场参考保留，不能简单删失败；旧reference shadow flags错误、新A0响应偏差、lagged恶化均留。所有runtime report/frozen input/kernel候选在忽略artifact，不提交GB级raw。未获得全场多跳pathtrace truth/Unity Compute同条件/正式PERF，剩余质量目标不标完成。
+
+
+R12终审：删除退休pool阶段的host参数key和window_count分支，单production只剩hemi窗口/真实shadow窗口；128B uniform的旧lane明确reserved，不造旧profile桥。精确同语义的新鲜build后estimator93提交与完整production29帧重跑通过，10直接相关host合同再验通过；其余未受影响GPU结果不重复冒称新覆盖。固定参考输入生成器复现全部290triangle逐值一致，独立C++重新编译/运行84点262144方向与修正truth逐值一致0。新增diagnostic README给出fixed/reference/search复现命令；raw/candidate数据仍不提交。

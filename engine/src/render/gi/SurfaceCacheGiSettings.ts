@@ -18,8 +18,6 @@ export interface SurfaceCacheGiSettings {
    * Copied immutably by surfaceCacheGiSettings; changes scroll, not reset, cache. */
   readonly cacheFocus: readonly [number, number, number] | null;
   readonly hemisphereSamples: number;
-  readonly connectionSamples: number;
-  readonly lightSamples: number;
   readonly batchRays: number;
   readonly maximumLights: number;
   readonly primitiveCapacity: number;
@@ -59,8 +57,6 @@ export const SURFACE_CACHE_GI_DEFAULTS: SurfaceCacheGiSettings = Object.freeze({
   voxelSize: 0.5,
   cacheFocus: null,
   hemisphereSamples: 2,
-  connectionSamples: 2,
-  lightSamples: 128,
   batchRays: 1024,
   maximumLights: 4096,
   primitiveCapacity: 16384,
@@ -87,7 +83,6 @@ export const SURFACE_CACHE_GI_PRESETS = Object.freeze({
     enabled: true,
     patches: 32768,
     hemisphereSamples: 4,
-    lightSamples: 128,
     batchRays: 2048
   }),
   diagnostic: Object.freeze({
@@ -95,8 +90,7 @@ export const SURFACE_CACHE_GI_PRESETS = Object.freeze({
     enabled: true,
     updateMode: "bounded" as const,
     updates: 128,
-    hemisphereSamples: 16,
-    lightSamples: 32
+    hemisphereSamples: 16
   })
 });
 
@@ -118,8 +112,6 @@ export function surfaceCacheGiSettings(
     "requests",
     "bounceRequests",
     "hemisphereSamples",
-    "connectionSamples",
-    "lightSamples",
     "batchRays",
     "maximumLights",
     "primitiveCapacity",
@@ -182,7 +174,7 @@ export function surfaceCacheGiFilter(
   return {
     frame,
     geometryEpoch,
-    filterEpoch: 4,
+    filterEpoch: 6,
     spatial: settings.spatial,
     post: settings.post,
     spatialRadius: 2,

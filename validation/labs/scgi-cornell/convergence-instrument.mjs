@@ -6,6 +6,7 @@ import { unpackScgiIrradiance as diagnosticUnpack } from "/@fs/__ROOT__/engine/s
 import { GPUCommandContext as DiagnosticCommand } from "/@fs/__ROOT__/engine/src/framegraph/GPUCommandContext.ts";
 
 let diagnosticTransaction, diagnosticHdr, diagnosticEstimator;
+let diagnosticReplay;
 let diagnosticMeasure = false,
   diagnosticTimes = [],
   diagnosticJobs = [];
@@ -75,7 +76,52 @@ DiagnosticSurface.prototype.encode = function (...args) {
 const encodeEstimator = DiagnosticEstimator.prototype.encode;
 DiagnosticEstimator.prototype.encode = function (...args) {
   diagnosticEstimator = this;
-  return encodeEstimator.apply(this, args);
+  if (!diagnosticReplay?.armed) return encodeEstimator.apply(this, args);
+  const tx = args[0],
+    encoder = tx.command.gpu_encoder,
+    begin = encoder.beginComputePass;
+  encoder.beginComputePass = function (descriptor = {}) {
+    if (diagnosticReplay.armed && descriptor.label === "SCGI/estimator/shadow_reset") {
+      diagnosticReplay.armed = false;
+      const owner = diagnosticEstimator,
+        p = tx.publication;
+      diagnosticReplay.plan = tx.workset.plan;
+      diagnosticReplay.arena = owner.arena;
+      diagnosticReplay.profile = owner.profile;
+      const sources = [
+        p.world.buffer,
+        p.previousNumeric.buffer,
+        owner.buffer,
+        p.privateScratch.buffer,
+        owner.input.scene.receiverSnapshot.buffer
+      ];
+      diagnosticReplay.buffers = sources.map((source) =>
+        renderer.device.createBuffer({
+          size: source.size,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | GPUBufferUsage.STORAGE
+        })
+      );
+      sources.forEach((source, i) =>
+        this.copyBufferToBuffer(source, 0, diagnosticReplay.buffers[i], 0, source.size)
+      );
+      diagnosticReplay.settings = {
+        previous_valid: 1,
+        lighting_epoch: owner.input.lightingEpoch,
+        material_epoch: owner.input.scene.materials.source.revision,
+        environment_epoch: owner.input.environmentEpoch,
+        view_dependent: Number(owner.closest.viewDependent),
+        view_epoch: p.viewEpoch,
+        normal_cosine: owner.input.normalCosine,
+        plane_scale: owner.input.planeDistanceScale
+      };
+    }
+    return begin.call(this, descriptor);
+  };
+  try {
+    return encodeEstimator.apply(this, args);
+  } finally {
+    encoder.beginComputePass = begin;
+  }
 };
 const diagnosticEvaluate = (coefficients, normal) =>
   [0, 1, 2].map((c) =>
@@ -153,6 +199,16 @@ async function diagnosticSnapshot(images) {
     stateBase = plan.world.ranges.cacheState.offset / 4;
   const a1Base = plan.scratch.ranges.a1.offset / 4,
     control = plan.scratch.ranges.cacheControl.offset / 4;
+  const rawBySlot = new Map();
+  for (let i = 0; i < scratch[control + 28]; i++) {
+    const slot = scratch[plan.scratch.ranges.updateList.offset / 4 + i];
+    const at = plan.scratch.ranges.raw.offset / 4 + i * 16;
+    rawBySlot.set(slot, {
+      coefficients: [...sf.slice(at, at + 12)],
+      valid: scratch[at + 14],
+      fault: scratch[at + 15]
+    });
+  }
   const patches = [];
   for (let slot = 0; slot < plan.profile.patches; slot++) {
     if (!world[stateBase + slot * 4 + 3]) continue;
@@ -178,6 +234,7 @@ async function diagnosticSnapshot(images) {
       continuationMisses: world[at + 71],
       mean: [...wf.slice(at + 32, at + 35)],
       variance: [...wf.slice(at + 36, at + 39)],
+      raw: rawBySlot.get(slot),
       a0,
       a1,
       a2,
@@ -368,5 +425,61 @@ window.__convergence = {
     applySettings();
     await draw();
   },
+  async fixed(count, move) {
+    const series = [];
+    let targets;
+    for (let frame = 0; frame < count; frame++) {
+      if (move && frame >= 64 && frame < 94) {
+        const t = (frame - 63) / 30;
+        await this.pose(8 * t, 10, 30 - 20 * t);
+      }
+      await frames(1);
+      const snapshot = await diagnosticSnapshot(false);
+      if (!targets) {
+        targets = [];
+        for (let instance = 0; instance < 7; instance++) {
+          const patches = snapshot.patches.filter(
+            (p) => p.rank === 0 && p.identity[2] === instance && p.real >= 16
+          );
+          for (let i = 0; i < Math.min(12, patches.length); i++) {
+            const patch = patches[Math.floor((i * patches.length) / Math.min(12, patches.length))];
+            targets.push({
+              slot: patch.slot,
+              lifetime: patch.lifetime,
+              version: patch.version,
+              position: patch.position,
+              normal: patch.normal,
+              identity: patch.identity
+            });
+          }
+        }
+      }
+      const slots = new Map(snapshot.patches.map((p) => [p.slot, p]));
+      series.push({
+        frame: snapshot.frame,
+        estimator: snapshot.estimator,
+        counters: snapshot.counters,
+        points: targets.map((target) => {
+          const p = slots.get(target.slot);
+          if (!p || p.lifetime !== target.lifetime || p.version !== target.version) return null;
+          return p;
+        })
+      });
+    }
+    return { targets, series };
+  },
+  async captureSearch() {
+    diagnosticReplay = { armed: true };
+    await frames(1);
+    await renderer.device.queue.onSubmittedWorkDone();
+    if (diagnosticReplay.armed) throw new Error("Actual hemisphere query input was not captured");
+    return {
+      plan: diagnosticReplay.plan,
+      arena: diagnosticReplay.arena,
+      profile: diagnosticReplay.profile,
+      settings: diagnosticReplay.settings
+    };
+  },
+  searchInputs: () => diagnosticReplay,
   report: () => report()
 };

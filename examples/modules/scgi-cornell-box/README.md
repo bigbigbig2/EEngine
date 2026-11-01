@@ -4,7 +4,7 @@
 
 ## 更新 Profile
 
-默认使用源派生全 active 更新：hemi2/connect2/pool128、A1确定性世界空间滤波；screen field使用连续空间支持，Native使用安全四点重建。高级面板可切到显式诊断预算U128/hemi16/connect2/pool32；两者不是等工作量，不能直接将帧时差当执行优化。`Updates / frame`只在预算模式生效；全 active 的真实上界为8192，实际更新数由GPU live列表给出，超能力明确拒绝，不静默截断。
+默认使用源派生全 active 更新：hemi2，每命中点一个CDF点光/聚光灯可见性样本、A1确定性世界空间滤波；screen field使用连续空间支持，Native使用安全四点重建。高级面板可切到显式诊断预算U128/hemi16；两者不是等工作量，不能直接将帧时差当执行优化。`Updates / frame`只在预算模式生效；全 active 的真实上界为8192，实际更新数由GPU live列表给出，超能力明确拒绝，不静默截断。
 
 世界cache围绕Orbit target（默认`[0,7,0]`），zoom不改变关注点；平移target会正常滚动缓存。引擎`cacheFocus:null`仍跟随真实相机，范围有限；本例不靠增大voxel或加样本补远景。主视图/Native/query锥/运动仍使用真实camera，不把target当观察位置。
 
@@ -121,7 +121,7 @@ XeGTAO：单独 depth/normal producer → Native IBL / micro-shadow consumer
 ## 成本与边界
 
 无新增 production GPU 算法、资源 owner、每帧 readback 或 submit。新页面复用已有真实链；可选调试 JSON 是 CPU bookkeeping，不导出 GPU counter 假数据。
-显式配置：24³ ×3 cascades、8192 patches、128 updates、16 hemisphere +2 connection samples、32 light pool、batch2048，query上界64 MiB / primitive shard4096；geometry runtime budget64 MiB。创建前沿现有 capability/capacity negotiation，不承诺总显存或4GB效果资格。
+显式配置：24³ ×3 cascades、8192 patches、128 updates、16 hemisphere samples、每hit一个点光/聚光灯直接采光、batch2048，query上界64 MiB / primitive shard4096；geometry runtime budget64 MiB。创建前沿现有 capability/capacity negotiation，不承诺总显存或4GB效果资格。
 可选 Gather tile12/directions64/batch65536/distance3/updatePeriod4，只有开启才有相应产品；不把它默认为“免费”。
 1280×720 观察记录中 world-only SCGI `currentOwnedBytes=107004600`（约102 MiB），明确排除借用几何/贴图、lighting directory、退休 query/estimator 与 driver；不与 Renderer 表机械相加，也不是正式峰值资格。样本/dispatch上界只读报告，不当实际执行计数或 GPU 时间。
 

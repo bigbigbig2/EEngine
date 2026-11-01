@@ -352,8 +352,7 @@ export async function createScgiLab(context, width = 160, height = 120, quality 
       bounceRequests: 128,
       voxelSize: quality ? 1 : 2,
       hemisphereSamples: quality ? 16 : 8,
-      connectionSamples: 2,
-      lightSamples: 16,
+
       batchRays: 128,
       primitiveCapacity: 256,
       queryMaximumBytes: 64 * 1024 ** 2,

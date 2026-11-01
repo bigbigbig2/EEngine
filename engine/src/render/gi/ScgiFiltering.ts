@@ -52,4 +52,17 @@ fn scgi_temporal_weight(count: u32, shortMean: f32, relativeVariance: f32,
   }
   return scgi_lerp(longHysteresis, shortHysteresis, response);
 }
+
+// Output filtering compares means, not raw cohorts. A0 keeps source statistics;
+// this covariance correction does not feed back into transport.
+fn scgi_post_temporal_weight(count: u32, shortMean: f32, relativeVariance: f32,
+    longMean: f32, shortHysteresis: f32, longHysteresis: f32, driftScale: f32) -> f32 {
+  let short_noise = (1.0 - shortHysteresis) / (1.0 + shortHysteresis);
+  let long_noise = (1.0 - longHysteresis) / (1.0 + longHysteresis);
+  let covariance = (1.0 - shortHysteresis) * (1.0 - longHysteresis) /
+    (1.0 - shortHysteresis * longHysteresis);
+  let mean_difference_variance = max(0.0, short_noise + long_noise - 2.0 * covariance);
+  return scgi_temporal_weight(count, shortMean, relativeVariance * mean_difference_variance,
+    longMean, shortHysteresis, longHysteresis, driftScale);
+}
 `;

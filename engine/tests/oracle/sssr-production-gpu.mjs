@@ -1638,8 +1638,6 @@ export async function runSssrProductionGpuOracle() {
       bounceRequests: 64,
       voxelSize: 4,
       hemisphereSamples: 2,
-      connectionSamples: 1,
-      lightSamples: 4,
       batchRays: 64,
       primitiveCapacity: 32,
       queryMaximumBytes: 32 * 1024 * 1024

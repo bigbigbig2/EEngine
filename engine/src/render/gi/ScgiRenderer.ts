@@ -221,8 +221,6 @@ export class ScgiRenderer {
     // unrepresentable work before configuring any persistent GI allocation.
     const updateCapacity = surfaceCacheGiUpdateCapacity(settings);
     scgiInteger(updateCapacity * settings.hemisphereSamples, "admitted hemisphere work", 1, 0xfffffffe);
-    scgiInteger(updateCapacity * settings.connectionSamples, "admitted connection work");
-    scgiInteger(settings.hemisphereSamples + settings.connectionSamples, "admitted cohort samples");
     const configuration = JSON.stringify([
       width,
       height,
@@ -385,8 +383,6 @@ export class ScgiRenderer {
     const estimatorKey = JSON.stringify([
       configuration,
       settings.hemisphereSamples,
-      settings.connectionSamples,
-      settings.lightSamples,
       settings.maximumLights,
       settings.multiBounce,
       input.authoredEnvironment,
@@ -437,8 +433,6 @@ export class ScgiRenderer {
         plan,
         {
           hemisphereSamples: settings.hemisphereSamples,
-          connectionSamples: settings.connectionSamples,
-          lightSamples: settings.lightSamples,
           maximumLights: settings.maximumLights,
           batchRays: settings.batchRays
         },

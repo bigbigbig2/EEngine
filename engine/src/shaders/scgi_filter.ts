@@ -384,7 +384,7 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
   let reset = settings.reset_post != 0u || world[59u] != settings.filter_epoch || world[at + 69u] == 0u || !current(at) || world[CACHE + slot * 4u + 1u] != 0u || world[at + 39u] <= 1u || (scratch[VALID + slot] & 2u) != 0u;
   if (settings.post != 0u && !reset) {
     for (var c = 0u; c < 3u; c++) {
-      let weight = scgi_temporal_weight(world[at + 39u], wf(at + 32u + c), wf(at + 36u + c), wf(at + 52u + c),
+      let weight = scgi_post_temporal_weight(world[at + 39u], wf(at + 32u + c), wf(at + 36u + c), wf(at + 52u + c),
       settings.short_hysteresis, settings.long_hysteresis, settings.drift_scale);
       for (var term = 0u; term < 4u; term++) {
         let i = term * 3u + c;

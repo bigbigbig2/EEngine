@@ -339,3 +339,22 @@ R11第三轮已证实**合并残留错误**：query hit 的instance ordinal写�
 
 
 R11搜索预拒绝候选未采用：cell AABB球/receiver-plane完整保守资格虽通过边界/large/tilted/thin独立数值，但跨run探索总GPU pass时间无可确认收益，生产撤回；不引入运行时选择分支。保持完整27cell资格并如实付ADD，未来优化须同输入paired测量。最终结果与未达标范围只见执行§17。
+
+
+## 17. R12 固定世界点估计与搜索成本（2026-11-01）
+
+用户明确授权不加模糊/历史/采样，按真实固定点误差修输送。基线b9ff02d5，在原scene同84个长期稳定代表逐提交捕获raw/A0/A1/A2与hemisphere/connection分量。独立f64三角形重放匹配实际单跳raw，光源发射池重连接存在强长尾；同2条半球样本下命中点next-event estimation离线green均值RMSE0.04640→0.01177，平均raw variance0.3683→0.1462。不能据离线结果直接称GPU改善。
+
+研究复用pbrt-v4固定`b4ce9687e6c695f5582997c61b0c66cf064bdb4a`/Apache2.0 `cpu/integrators.cpp::PathIntegrator::SampleLd`：hit→选择完整光源/PDF→SampleLi→BRDF/cos→可见性→delta完整权重；纯行为Reference，复用本地Gather既有CDF/point-spot入射/finite endpoint与Native diffuse facts，非逐行复制pbrt框架。独立表达把punctual支路整体替换为每hemisphere hit一个CDF光源、原hit shaded normal/diffuse/underlayer/material AO一次、point/spot原radius/range/角衰减、exact shadow query与物理miss/unknown。环境/emission/physical/authored directional/previous-A0 continuation不变；full fixed hemi N归一不按成功数缩分母。pool/proposal/reconnect ABI、dispatch、owner与公开lightSamples/connectionSamples一并退休，不留production A/B。hemisphere attempt serial按真实N推进，abort不推进；transport配置epoch切换不混旧数值。
+
+Cost Card：删除192×lightSamples pool、两轮closest查询（光源发射/重连）、两轮radiance准备/reduce、其uniform与bind组；新增每实际半球hit至多1个CDF选择及endpoint阴影（用既有shadow compact队列，与directionals同窗）。hemi2/connect2不变为hemi2+每hit1shadow，不增加估计积分方向；opaque时替代同数量的material closest reconnection为geometry anyHit，零hit不发shadow。无新persistent pixel/history/binding/submit；最多hemi×(physical+directionals+1)候选，整数工作与bind/admission在创建前核。0/50/100%hit按真实compact发0/0.5H/H punctual shadow，完全不响应光源的BRDF/cos可跳；缺页/overflow失败必须保留。阴影capacity不截断、多光/VT/MASK与完整生命周期同单元验证。
+
+搜索优化必须同一world/topology/previousNumeric/path输入做配对GPU时序与逐bit结果比较；先改变数据读取/执行方式，不能扩大plane、删bin/cell或用A2反馈换速度。画质复测固定点truth/多跳raw趋势与原相机30move/128stop，仍有残余则如实记录，不以coverage或平均变亮替代验收。
+
+
+R12时域候选（需运动指标裁决）：fixed raw→A0→A2表明低频bootstrap变化被单cohort方差压制。独立数学对比的是short/long两个均值，而非raw-cohort与mean；对相同白噪声输入，差值滤波器方差系数 `g=(1-s)/(1+s)+(1-l)/(1+l)-2(1-s)(1-l)/(1-sl)`，现s=.91/l=.995得到g=.0401079114。候选仅将drift的标准差改为sqrt(rawVariance*g)，相同0.91/0.995/0.25和count/seed/failure/epoch，未增加历史；新元数据/dispatch/buffer为0，ALU常量折叠。由于真实QMC/自回归并非独立白噪声，不能直接假设最优或源等价，必须看静态噪声/同pose运动与真实bootstrap；若更差撤回，不调整阈值以通过。
+
+
+R12候选裁决：A0+A2同时缩放drift方差虽然motion P50/P95降到0.46%/1.76%，fixed单跳A0 RGB RMSE由0.00858恶化到0.01830、bias0.00210→0.01309；改读previous moments反而RMSE0.06749/bias0.04754，均撤回，不能以运动更快接受偏置。最终A0完全保原source-derived统计；仅A2输出端用上式均值差方差，既有A1/A2中间量不反馈transport。fixed同输入A0保持不变且A2误差下降，运动收益较小但P95/最大变化降低。当前不声称解完多跳slow convergence。
+
+独立参考修正：此前R10/R11 C++ shadow误用普通closest，没有检查原triangle CastsShadow；新reference严格只在shadow过滤该标志、transport保持完整surface。旧reference与数值仍保存，不能追认为先前物理误差有效。新point-only和full参考分离，不拿错误truth判断更亮就一定偏置。

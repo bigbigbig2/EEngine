@@ -102,12 +102,12 @@ test("source-derived all-active admission and explicit diagnostic budget remain 
   assert.equal(source.updateMode, "all-active");
   assert.equal(surfaceCacheGiUpdateCapacity(source), 1024);
   assert.equal(source.hemisphereSamples, 2);
-  assert.equal(source.lightSamples, 128);
+  assert.equal("lightSamples" in source, false);
   assert.equal("spatialTaps" in source, false);
   const diagnostic = surfaceCacheGiSettings(SURFACE_CACHE_GI_PRESETS.diagnostic);
   assert.equal(surfaceCacheGiUpdateCapacity(diagnostic), 128);
   assert.equal(diagnostic.hemisphereSamples, 16);
-  assert.equal(diagnostic.lightSamples, 32);
+  assert.equal("connectionSamples" in diagnostic, false);
 
   assert.equal("lookupTaps" in diagnostic, false, "retired stochastic reconstruction control");
   assert.throws(() => surfaceCacheGiSettings({ updateMode: "automatic" }), /quality/);

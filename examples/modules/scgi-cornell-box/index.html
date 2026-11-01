@@ -46,7 +46,7 @@
           </li>
           <li data-stage="query">
             <b>04</b
-            ><span><strong>World Query / Estimator</strong><small>BVH / 材质求交 / 光源重连接</small></span
+            ><span><strong>World Query / Estimator</strong><small>BVH / 材质求交 / 命中点直接采光</small></span
             ><em id="stage-query">ON</em>
           </li>
           <li data-stage="filter">
@@ -164,8 +164,8 @@
           <label>Spatial A1<input id="spatial" type="checkbox" checked /></label>
           <label>Temporal A2<input id="post" type="checkbox" checked /></label>
           <p class="note">
-            24³ × 3 cascades / 8192 patches。全 active：hemi2 / pool128；诊断：U128 / hemi16 /
-            pool32。不同工作量不直接比较帧时。
+            24³ × 3 cascades / 8192 patches。全 active：hemi2；诊断：U128 / hemi16。
+            每个命中点选择一个点光或聚光灯并查询遮挡。不同工作量不直接比较帧时。
           </p>
         </details>
         <div class="action-section">

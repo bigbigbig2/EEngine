@@ -81,9 +81,14 @@ try {
   page.on("console", (m) => {
     if (m.type() === "error") report.errors.push(m.text());
   });
-  const instrument = (
+  let instrument = (
     await readFile(new URL("./convergence-instrument.mjs", import.meta.url), "utf8")
   ).replaceAll("__ROOT__", resolve(".").replaceAll("\\", "/"));
+  if (process.env.SCGI_SEARCH)
+    instrument += (await readFile(new URL("./search-replay.mjs", import.meta.url), "utf8")).replaceAll(
+      "__ROOT__",
+      resolve(".").replaceAll("\\", "/")
+    );
   await page.route("**/modules/scgi-cornell-box/main.ts", async (route) => {
     const response = await route.fetch();
     await route.fulfill({ response, body: (await response.text()) + instrument });
@@ -149,6 +154,23 @@ try {
     const prefix = single ? "single" : "multi";
     await page.evaluate(() => window.__convergence.pose(0, 10, 30));
     await page.evaluate((single) => window.__convergence.configure(single), single);
+    if (process.env.SCGI_SEARCH) {
+      await page.evaluate(() => window.__convergence.run(128, false));
+      const input = await page.evaluate(() => window.__convergence.captureSearch());
+      const replay = await page.evaluate(() => window.__replaySearch());
+      await writeFile(resolve(output, "search.json"), JSON.stringify({ input, replay }));
+      break;
+    }
+    if (process.env.SCGI_FIXED) {
+      await capture(`${prefix}-fixed-start`, 128, false);
+      const fixed = await page.evaluate(
+        (move) => window.__convergence.fixed(256, move),
+        Boolean(process.env.SCGI_FIXED_MOVE)
+      );
+      await writeFile(resolve(output, `${prefix}-fixed.json`), JSON.stringify(fixed));
+      await capture(`${prefix}-fixed-end`, 1, true);
+      continue;
+    }
     for (const [name, count] of [
       ["cold1", 1],
       ["cold8", 7],

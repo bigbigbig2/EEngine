@@ -13,10 +13,19 @@ import { scgiGraphics, scgiCommand } from "./scgi-fixture.mjs";
 
 // f64 reference, independent from production shader helpers and stored relative
 // variance. A physical variance is representable in f64 for all these inputs.
-function weight(count, mean, variance, old) {
+// Independent impulse-response energy, not the production closed form.
+const meanDifferenceEnergy = (() => {
+  let energy = 0;
+  for (let age = 0; age < 16384; age++) {
+    const impulse = 0.09 * 0.91 ** age - 0.005 * 0.995 ** age;
+    energy += impulse * impulse;
+  }
+  return energy;
+})();
+function weight(count, mean, variance, old, post = false) {
   if (!count) return 1;
   if (count < 32) return 1 - 1 / count;
-  const deviation = Math.sqrt(Math.max(0, variance));
+  const deviation = Math.sqrt(Math.max(0, variance) * (post ? meanDifferenceEnergy : 1));
   const drift = Math.abs(mean - old);
   const t = deviation === 0 ? Number(drift !== 0) : Math.min(1, (drift / deviation) * 0.25);
   const response = t * t * (3 - 2 * t);
@@ -48,7 +57,8 @@ function integrate(state, value, post, reset = false, failed = false, resetPost 
       const i = term * 3 + c;
       result.a0[i] = value[i] * (1 - w0) + state.a0[i] * w0;
     }
-    const w2 = !post || reset || resetPost || count <= 1 ? 0 : weight(count, mean, variance, state.a2[c]);
+    const w2 =
+      !post || reset || resetPost || count <= 1 ? 0 : weight(count, mean, variance, state.a2[c], true);
     for (let term = 0; term < 4; term++) {
       const i = term * 3 + c;
       result.a2[i] = result.a0[i] * (1 - w2) + state.a2[i] * w2;

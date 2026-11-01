@@ -191,7 +191,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     estimator = await ScgiEstimator.create(
       device,
       plan,
-      { lightSamples: 4, hemisphereSamples: 512, connectionSamples: 4, maximumLights: 256, batchRays: 4 },
+      { hemisphereSamples: 512, maximumLights: 256, batchRays: 4 },
       {
         scene: query,
         lights,
@@ -411,7 +411,7 @@ export async function runScgiEstimatorGpuOracle(device) {
       const alternate = await ScgiEstimator.create(
         device,
         multiPlan,
-        { ...estimator.profile, hemisphereSamples: 19, connectionSamples: 5, batchRays },
+        { ...estimator.profile, hemisphereSamples: 19, batchRays },
         estimator.input
       );
       retained.push(alternate);
@@ -477,7 +477,7 @@ export async function runScgiEstimatorGpuOracle(device) {
       assert.equal(words[48], 3, "three actual selected patches");
       for (let patch = 0; patch < 3; patch++) {
         assert.equal(words[patch * 16 + 12], 19);
-        assert.equal(words[patch * 16 + 13], 5);
+        assert.equal(words[patch * 16 + 13], 0);
         assert.equal(words[patch * 16 + 14], 1, "complete cohort across patch/window boundary");
       }
       multiPatchReference ??= words;
@@ -488,7 +488,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     await run(estimator, { abort: true });
     const retry = await run(estimator);
     const patchBase = plan.world.ranges.patches.offset / 4;
-    assert.equal(retry.world[patchBase + 25], 2 * (512 + 4));
+    assert.equal(retry.world[patchBase + 25], 2 * 512);
     assert.equal(retry.u[2], 1);
     sceneEpoch++;
     const tilted = await run(estimator, { patchNormal: [0.6, 0, 0.8] });
@@ -649,9 +649,8 @@ export async function runScgiEstimatorGpuOracle(device) {
         device,
         plan,
         {
-          lightSamples: 2048,
           hemisphereSamples: 64,
-          connectionSamples: 256,
+
           maximumLights: 256,
           batchRays: 256,
           ...samples
@@ -723,19 +722,19 @@ export async function runScgiEstimatorGpuOracle(device) {
               kernel;
             sum[c] += (8 / steps ** 2) * density;
             if (c === 0 && cosLight > 0) {
-              const proposalArea = cosLight / (2 * Math.PI * (1 - coneCos) * dl2);
+              const proposalArea = cosPatch / (2 * Math.PI * dp2);
               secondMoment += ((8 / steps ** 2) * density ** 2) / proposalArea;
             }
           }
         }
-      // Two-stage sampling with replacement: total variance of the final mean
-      // is Var(g)/Npool + (1-1/Npool)*Var(g)/Nconnect. No-hit g=0 is included.
+      // The estimator integrates uniform receiver-hemisphere samples. Derive
+      // its second moment in area measure, including physical no-hit zeros.
       const variance = Math.max(0, secondMoment - sum[0] ** 2);
-      return { value: sum, standardError: Math.sqrt(variance * (1 / 2048 + (1 - 1 / 2048) / 256)) };
+      return { value: sum, standardError: Math.sqrt(variance / 64) };
     };
     const evaluate = (f) => [0, 1, 2].map((c) => f[c] * 0.28209479177387814 + f[9 + c] * 0.4886025119029199);
     await replaceScene([0, 0, 0], [1, 2, 4], { shadow: false, second: true });
-    estimator = await createEstimator({}, { hemisphereSamples: 256, connectionSamples: 1, lightSamples: 1 });
+    estimator = await createEstimator({}, { hemisphereSamples: 256 });
     const emission = await run(estimator, { before: resetSerial });
     assert.equal(emission.u[2], 1);
     assert.ok(evaluate(emission.f)[0] > 0.2, "emission survives zero diffuse albedo and CastsShadow=false");
@@ -788,16 +787,36 @@ export async function runScgiEstimatorGpuOracle(device) {
       Math.abs(actual[0] - reference.value[0]) < 6 * reference.standardError + 1e-4,
       `area integral ${actual[0]} vs ${reference.value[0]} (SE ${reference.standardError})`
     );
-    const e = punctual.estimate,
-      poolRange = estimator.arena.ranges.pool;
-    const pool = e.slice(poolRange.offset / 4, (poolRange.offset + poolRange.bytes) / 4);
-    assert.ok(
-      Array.from({ length: 2048 }, (_, i) => pool[i * 48 + 27]).some((v) => v === 1),
-      "fixed pool retains physical no-hit slots"
-    );
-    assert.ok(punctual.estimate[5] > 0, "actual endpoint reconnection issued");
+    // Same scene/ray sequence, two co-located delta lights. Selection PDF must
+    // recover their sum, not average energy or light-list first-N behavior.
+    const twinPoint = new PointLight();
+    twinPoint.position.set(0, 0, 0);
+    twinPoint.distance = 4;
+    twinPoint.intensity = 2;
+    twinPoint.updateMatrices();
+    lights.source.add(twinPoint);
+    update = scgiCommand(graphics);
+    lights.update(update);
+    update.finish();
+    await update.gpuDone;
+    const twinEstimator = await createEstimator({ powerSampling: true });
+    const twinResult = await run(twinEstimator, { before: resetSerial });
+    assert.equal(twinResult.u[2], 1);
+    for (let i = 0; i < 12; i++)
+      assert.ok(
+        Math.abs(twinResult.f[i] - punctual.f[i] * 2) < 1e-5,
+        "sampled punctual PDF retains the full sum of identical lights"
+      );
+    twinEstimator.destroy();
+    lights.source.remove(twinPoint);
+    update = scgiCommand(graphics);
+    lights.update(update);
+    update.finish();
+    await update.gpuDone;
+    assert.ok(estimator.refresh({ ...estimator.input, lightingEpoch: lights.publicationRevision }));
+    assert.ok(punctual.estimate[4] > 0, "actual hit-to-light visibility issued");
     const punctualCost = estimator.cost;
-    assert.ok(punctual.estimate[22] > 0, "correct instance endpoints contribute");
+    assert.ok(punctual.estimate[22] > 0, "visible punctual shadow contributes");
     const reconnectWindows = [];
     let reconnectReference;
     for (const batchRays of [256, 63, 1024]) {
@@ -818,11 +837,10 @@ export async function runScgiEstimatorGpuOracle(device) {
       fresh.destroy();
       assert.equal(result.u[2], 1);
       reconnectReference ??= result;
-      for (let i = 0; i < 12; i++)
-        assert.equal(result.f[i], reconnectReference.f[i], `pool and reconnect window term ${i}`);
-      reconnectWindows.push({ batchRays, rays: result.estimate[5], accepted: result.estimate[22] });
+      for (let i = 0; i < 12; i++) assert.equal(result.f[i], reconnectReference.f[i], `NEE window term ${i}`);
+      reconnectWindows.push({ batchRays, rays: result.estimate[4], accepted: result.estimate[22] });
     }
-    // A changed light snapshot is rejected before an old pool can be reused.
+    // A changed light snapshot is rejected before old CDF facts can be reused.
     lights.source.remove(point);
     update = scgiCommand(graphics);
     lights.update(update);
@@ -853,13 +871,14 @@ export async function runScgiEstimatorGpuOracle(device) {
     lights.update(update);
     update.finish();
     await update.gpuDone;
-    estimator = await createEstimator(
-      {},
-      { hemisphereSamples: 4, connectionSamples: 128, lightSamples: 256 }
-    );
+    estimator = await createEstimator({}, { hemisphereSamples: 4 });
     const endpointBlocked = await run(estimator);
     assert.equal(endpointBlocked.u[2], 1);
-    assert.ok(endpointBlocked.estimate[21] > 0, "same primitive in a different instance rejects endpoint");
+    assert.equal(
+      endpointBlocked.estimate[4],
+      0,
+      "back-facing hit-to-light response must not issue a shadow ray"
+    );
     assert.ok(
       Array.from(endpointBlocked.f).every((x) => x === 0),
       "occluded endpoint contributes physical zero"
@@ -904,7 +923,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     lights.update(update);
     update.finish();
     await update.gpuDone;
-    estimator = await createEstimator({}, { hemisphereSamples: 4, connectionSamples: 32, lightSamples: 32 });
+    estimator = await createEstimator({}, { hemisphereSamples: 4 });
     const rangeZero = await run(estimator);
     assert.equal(rangeZero.u[2], 1);
     assert.ok(
@@ -922,16 +941,13 @@ export async function runScgiEstimatorGpuOracle(device) {
     lights.update(update);
     update.finish();
     await update.gpuDone;
-    estimator = await createEstimator({}, { hemisphereSamples: 256, connectionSamples: 1, lightSamples: 1 });
+    estimator = await createEstimator({}, { hemisphereSamples: 256 });
     const directionalLit = await run(estimator, { before: resetSerial });
     assert.equal(directionalLit.u[2], 1);
     assert.ok(evaluate(directionalLit.f)[0] > 0.2, "authored directional uses world-space visibility at hit");
     const shadowWindows = [];
     for (const batchRays of [7, 1024]) {
-      const alternate = await createEstimator(
-        {},
-        { hemisphereSamples: 256, connectionSamples: 1, lightSamples: 1, batchRays }
-      );
+      const alternate = await createEstimator({}, { hemisphereSamples: 256, batchRays });
       retained.push(alternate);
       const result = await run(alternate, { before: resetSerial });
       assert.equal(result.u[2], 1);
@@ -958,8 +974,6 @@ export async function runScgiEstimatorGpuOracle(device) {
         {},
         {
           hemisphereSamples: 256,
-          connectionSamples: 1,
-          lightSamples: 1,
           batchRays
         }
       );
@@ -983,7 +997,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     retained.push(estimator);
     estimator = null;
     await replaceScene([1, 1, 1], [0, 0, 0], { blocker: true });
-    estimator = await createEstimator({}, { hemisphereSamples: 32, connectionSamples: 1, lightSamples: 1 });
+    estimator = await createEstimator({}, { hemisphereSamples: 32 });
     const directionalBlocked = await run(estimator);
     assert.equal(directionalBlocked.u[2], 1);
     assert.ok(
@@ -993,7 +1007,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     retained.push(estimator);
     estimator = null;
     await replaceScene([1, 1, 1], [0, 0, 0], { blocker: true, blockerCasts: false });
-    estimator = await createEstimator({}, { hemisphereSamples: 32, connectionSamples: 1, lightSamples: 1 });
+    estimator = await createEstimator({}, { hemisphereSamples: 32 });
     const noCast = await run(estimator);
     assert.equal(noCast.u[2], 1);
     assert.ok(evaluate(noCast.f)[0] > 0.2, "shadow mask is independent of transport surface membership");
@@ -1005,10 +1019,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     update.finish();
     await update.gpuDone;
     await replaceScene([0, 0, 0], [0, 0, 0], { alpha: true });
-    estimator = await createEstimator(
-      { environment: "authored-preserve-asset" },
-      { hemisphereSamples: 256, connectionSamples: 1, lightSamples: 1 }
-    );
+    estimator = await createEstimator({ environment: "authored-preserve-asset" }, { hemisphereSamples: 256 });
     const throughAlpha = await run(estimator);
     assert.equal(throughAlpha.u[2], 1);
     assert.ok(
@@ -1018,10 +1029,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     retained.push(estimator);
     estimator = null;
     await replaceScene([1, 1, 1], [0, 0, 0], { domain: { min: [-5, -5, -5], max: [5, 5, 5] } });
-    estimator = await createEstimator(
-      { environment: "authored-preserve-asset" },
-      { hemisphereSamples: 4, connectionSamples: 1, lightSamples: 1 }
-    );
+    estimator = await createEstimator({ environment: "authored-preserve-asset" }, { hemisphereSamples: 4 });
     const unknown = await run(estimator);
     assert.equal(unknown.u[2], 0);
     assert.ok((unknown.u[3] & 4) !== 0, "escaped unknown invalidates entire cohort");
@@ -1033,13 +1041,13 @@ export async function runScgiEstimatorGpuOracle(device) {
     assert.equal(unknownAgain.u[2], 0);
     assert.equal(
       unknownAgain.world[patchBase + 25],
-      unknown.world[patchBase + 25] + 5,
+      unknown.world[patchBase + 25] + 4,
       "failed attempts advance the sequence instead of resampling failed directions"
     );
     retained.push(estimator);
     estimator = null;
     await replaceScene([1, 1, 1], [0, 0, 0], { doubleSided: false, scale: 100 });
-    estimator = await createEstimator({}, { hemisphereSamples: 32, connectionSamples: 1, lightSamples: 1 });
+    estimator = await createEstimator({}, { hemisphereSamples: 32 });
     const inside = await run(estimator);
     assert.equal(inside.u[2], 0, "single-sided backface invalidates the cohort");
     assert.ok(Array.from(inside.f).every((x) => x === 0));
@@ -1048,10 +1056,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     await replaceScene([0.8, 0.2, 0.1], [0, 0, 0]);
     // Seed a previous committed A0 through real query-hit identities. This is
     // an isolated cache-input oracle, not an SCGI-7 filtering implementation.
-    estimator = await createEstimator(
-      { multiBounce: true },
-      { hemisphereSamples: 64, connectionSamples: 1, lightSamples: 1 }
-    );
+    estimator = await createEstimator({ multiBounce: true }, { hemisphereSamples: 64 });
     const born = await run(estimator);
     assert.ok(born.world[20] > 0, "rank0 missing cache emits bounded rank1 demand");
     const bounceOffset = (64 + plan.world.bytes + estimator.buffer.size + 16) / 4;
@@ -1234,10 +1239,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     );
     retained.push(estimator);
     estimator = null;
-    estimator = await createEstimator(
-      { multiBounce: false },
-      { hemisphereSamples: 32, connectionSamples: 1, lightSamples: 1 }
-    );
+    estimator = await createEstimator({ multiBounce: false }, { hemisphereSamples: 32 });
     const bounceOff = await run(estimator);
     assert.equal(bounceOff.u[2], 1);
     assert.ok(
@@ -1253,10 +1255,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     sceneEpoch++;
     voxelSize = 1000;
     await replaceScene([0.8, 0.2, 0.1], [0, 0, 0], { scale: 100, xy: 100 });
-    estimator = await createEstimator(
-      { multiBounce: true },
-      { hemisphereSamples: 256, connectionSamples: 1, lightSamples: 1 }
-    );
+    estimator = await createEstimator({ multiBounce: true }, { hemisphereSamples: 256 });
     await run(estimator, { patchPosition: [100, 100, 0] }); // One coarse rank1 wall entry.
     const seedBoundary = async (irradiance) => {
       const command = scgiCommand(graphics);
@@ -1365,20 +1364,14 @@ export async function runScgiEstimatorGpuOracle(device) {
     environmentCommand.finish();
     await environmentCommand.gpuDone;
     pending = null;
-    estimator = await createEstimator(
-      { physical, multiBounce: false },
-      { hemisphereSamples: 32, connectionSamples: 1, lightSamples: 1 }
-    );
+    estimator = await createEstimator({ physical, multiBounce: false }, { hemisphereSamples: 32 });
     const physicalSun = await run(estimator);
     assert.equal(physicalSun.u[2], 1);
     assert.ok(evaluate(physicalSun.f)[0] > 0, "physical solar LUT is consumed at world hit");
     retained.push(estimator);
     estimator = null;
     await replaceScene([0.8, 0.2, 0.1], [0, 0, 0], { blocker: true });
-    estimator = await createEstimator(
-      { physical },
-      { hemisphereSamples: 32, connectionSamples: 1, lightSamples: 1 }
-    );
+    estimator = await createEstimator({ physical }, { hemisphereSamples: 32 });
     const physicalBlocked = await run(estimator);
     assert.equal(physicalBlocked.u[2], 1);
     assert.ok(
@@ -1404,10 +1397,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     lights.update(update);
     update.finish();
     await update.gpuDone;
-    estimator = await createEstimator(
-      { powerSampling: true },
-      { hemisphereSamples: 4, connectionSamples: 1, lightSamples: 1 }
-    );
+    estimator = await createEstimator({ powerSampling: true }, { hemisphereSamples: 4 });
     const fullLights = await run(estimator);
     assert.equal(fullLights.estimate[0], 70);
     assert.equal(fullLights.u[2], 1);
@@ -1428,10 +1418,7 @@ export async function runScgiEstimatorGpuOracle(device) {
     assert.equal(indices.size, 70);
     retained.push(estimator);
     estimator = null;
-    estimator = await createEstimator(
-      {},
-      { maximumLights: 64, hemisphereSamples: 4, connectionSamples: 1, lightSamples: 1 }
-    );
+    estimator = await createEstimator({}, { maximumLights: 64, hemisphereSamples: 4 });
     const lightOverflow = await run(estimator);
     assert.equal(lightOverflow.u[2], 0);
     assert.ok(Array.from(lightOverflow.f).every((x) => x === 0));
