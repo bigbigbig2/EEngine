@@ -42,7 +42,7 @@ import { ScgiQueryTraversal } from "../../.test-dist/render/gi/ScgiQueryTraversa
 import { validateGeometryProductQuerySection } from "../../.test-dist/assets/geometry-product/GeometryProductQuerySection.js";
 import { GeometryQueryCoverage } from "../../.test-dist/gpu/GeometryQueryCoverage.js";
 import { ScgiQueryHitWork } from "../../.test-dist/render/gi/ScgiQueryHitWork.js";
-import { ScgiQueryBatch } from "../../.test-dist/render/gi/ScgiQueryBatch.js";
+import { ScgiQueryExecution } from "../../.test-dist/render/gi/ScgiQueryExecution.js";
 
 const check = (condition, message) => {
   if (!condition) {
@@ -922,7 +922,7 @@ export async function runNativeSurfaceProductionGpuOracle(
           directorySegmentBytes,
           batchCost: null
         };
-        completeBatch = await ScgiQueryBatch.create(device, queryScene, {
+        completeBatch = await ScgiQueryExecution.create(device, queryScene, {
           batch,
           rayCount: 1,
           resultByteOffset: 48,
@@ -1063,7 +1063,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         freshScene.encode(freshBuild);
         freshBuild.finish();
         await freshBuild.gpuDone;
-        const freshBatch = await ScgiQueryBatch.create(device, freshScene, {
+        const freshBatch = await ScgiQueryExecution.create(device, freshScene, {
           batch,
           rayCount: 1,
           resultByteOffset: 48,

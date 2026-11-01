@@ -8,6 +8,11 @@ globalThis.GPUBufferUsage = { STORAGE: 128, COPY_SRC: 4, COPY_DST: 8 };
 test("static BLAS reuse requires a submitted exact cut and retires with its last holder", async () => {
   const buffers = [];
   const device = {
+    limits: {
+      minStorageBufferOffsetAlignment: 256,
+      maxStorageBufferBindingSize: 128 * 1024 * 1024,
+      maxBufferSize: 128 * 1024 * 1024
+    },
     createBuffer(descriptor) {
       const buffer = {
         ...descriptor,
@@ -54,7 +59,14 @@ test("static BLAS reuse requires a submitted exact cut and retires with its last
 });
 
 test("failed shared BLAS submission is quarantined from later candidates", async () => {
-  const device = { createBuffer: (descriptor) => ({ ...descriptor, destroy() {} }) };
+  const device = {
+    limits: {
+      minStorageBufferOffsetAlignment: 256,
+      maxStorageBufferBindingSize: 128 * 1024 * 1024,
+      maxBufferSize: 128 * 1024 * 1024
+    },
+    createBuffer: (descriptor) => ({ ...descriptor, destroy() {} })
+  };
   const plan = { primitiveCapacity: 1, hierarchy: { bytes: 256 } };
   const lease = {
     cut: { descriptor: {}, clusters: new Uint32Array([0]) },

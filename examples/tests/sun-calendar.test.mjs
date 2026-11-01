@@ -5,7 +5,7 @@ import {
   calendarSunDirection,
   formatSunDay,
   formatSunTime
-} from "../integrated/bistro-texture-compression/sun-calendar.ts";
+} from "../shared/sun-calendar.ts";
 
 const parameters = { dayOfYear: 172, timeOfDay: 10, latitude: 35, longitude: 0 };
 

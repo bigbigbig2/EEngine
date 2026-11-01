@@ -8,7 +8,7 @@ verifies:
     - engine/src/render/pipeline/RendererCore.ts
     - examples/integrated/dungeon-warkarma-texture-compression/main.ts
     - examples/integrated/dungeon-warkarma-texture-compression/index.html
-    - examples/integrated/dungeon-warkarma-texture-compression/frame-pacing.ts
+    - examples/shared/frame-pacing.ts
     - examples/integrated/dungeon-warkarma-texture-compression/texture-quality.ts
     - engine/tests/unit/orbit-controls.test.mjs
     - engine/tests/contract/renderer-submission-count.test.mjs

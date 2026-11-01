@@ -562,7 +562,7 @@ function buildControls(): void {
     "06 · 工作容量 / 执行",
     "超过设备或工作集上界会明确报错，不截断几何。batchRays 是执行批大小，不是每像素 ray 数。参数上限仅是本 demo 的交互范围。"
   );
-  number(advanced, gi, "batchRays", "Estimator batch", 32, 65536, 32);
+  number(advanced, gi, "batchRays", "Estimator slice (0=auto)", 0, 65536, 32);
   number(advanced, gi, "requests", "请求容量", 512, 8192, 512);
   number(advanced, gi, "bounceRequests", "Bounce 请求容量", 64, 2048, 64);
   number(advanced, gi, "primitiveCapacity", "Query primitive 容量", 1024, 32768, 1024);
@@ -935,7 +935,7 @@ function updateMetrics(): void {
     ["CPU 主图编码", graphEncodeMs != null ? `${graphEncodeMs.toFixed(2)} ms` : "等待采样"],
     [
       "执行 batch · Est / Gather",
-      `${renderer.surfaceCacheGiSettings.batchRays} / ${renderer.surfaceCacheGiSettings.gatherBatchRays}`
+      `${renderer.surfaceCacheGiSettings.batchRays || "auto"} / ${renderer.surfaceCacheGiSettings.gatherBatchRays}`
     ],
     [
       "Gather rays 上界 / 帧",

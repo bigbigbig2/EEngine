@@ -9,8 +9,10 @@ import type { ScgiQueryScene } from "./ScgiQueryScene.js";
 import { scgiInteger } from "./ScgiCapacity.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 
-export interface ScgiQueryBatchInput {
+export interface ScgiQueryExecutionInput {
   readonly batch: GPUBuffer;
+  /** Serial closest/visibility phases may borrow one route/stack scratch. */
+  readonly routeScratch?: GPUBuffer;
   readonly rayCount: number;
   readonly resultByteOffset: number;
   readonly output: GPUBuffer;
@@ -33,7 +35,7 @@ export interface ScgiQueryBatchInput {
  * Each traversal invocation completes its tree, including inline MASK.
  * No internal submit/readback or quantum tail exists.
  * Creation is asynchronous preparation; encoding creates no GPU objects. */
-export class ScgiQueryBatch {
+export class ScgiQueryExecution {
   private readonly traversal: ScgiQueryTraversal[] = [];
   private readonly diffuse: ScgiQueryTraversal[] = [];
   private readonly work: ScgiQueryHitWork[] = [];
@@ -52,6 +54,10 @@ export class ScgiQueryBatch {
 
   /** Borrowed last-encode diagnostics; caller must retain this batch through
    * the copy fence. Rows: routed/node/triangle/coverage/xyz/active, 32B each. */
+  get routeScratch(): GPUBuffer | undefined {
+    return this.routing?.buffer;
+  }
+
   get routeCounters(): GPUBuffer | undefined {
     return this.routing?.counters;
   }
@@ -72,7 +78,9 @@ export class ScgiQueryBatch {
       privateBytes:
         (this.routing === undefined
           ? 0
-          : this.routing.buffer.size + this.routing.indirect.size + (this.routing.counters?.size ?? 0)) +
+          : (this.input.routeScratch === undefined ? this.routing.buffer.size : 0) +
+            this.routing.indirect.size +
+            (this.routing.counters?.size ?? 0)) +
         this.buffers.reduce((bytes, buffer) => bytes + buffer.size, 0) +
         this.work.reduce((bytes, work) => bytes + work.buffer.size + work.indirect.size, 0) +
         traversals.reduce((bytes, traversal) => bytes + traversal.byteLength, 0) +
@@ -94,24 +102,24 @@ export class ScgiQueryBatch {
           storage: Math.max(maximum.storage, traversal.descriptors.storage),
           sampled: Math.max(maximum.sampled, traversal.descriptors.sampled),
           sampler: Math.max(maximum.sampler, traversal.descriptors.sampler),
-          uniform: Math.max(maximum.uniform, traversal.descriptors.uniform),
+          uniform: Math.max(maximum.uniform, traversal.descriptors.uniform)
         }),
-        { storage: 0, sampled: 0, sampler: 0, uniform: 0 },
-      ),
+        { storage: 0, sampled: 0, sampler: 0, uniform: 0 }
+      )
     });
   }
 
   private constructor(
     private readonly device: GPUDevice,
     private readonly scene: ScgiQueryScene,
-    private readonly input: ScgiQueryBatchInput,
+    private readonly input: ScgiQueryExecutionInput
   ) {
     void device.lost.then(() => this.destroyResources());
   }
 
   private async retainPrepared<T extends { destroy(): void }>(
     resources: T[],
-    pending: Promise<T>,
+    pending: Promise<T>
   ): Promise<T> {
     const resource = await pending;
     if (this.destroyed) {
@@ -125,8 +133,8 @@ export class ScgiQueryBatch {
   static async create(
     device: GPUDevice,
     scene: ScgiQueryScene,
-    input: ScgiQueryBatchInput,
-  ): Promise<ScgiQueryBatch> {
+    input: ScgiQueryExecutionInput
+  ): Promise<ScgiQueryExecution> {
     scgiInteger(input.rayCount, "query batch ray capacity", 1);
     if (
       (input.kind === "geometry" && input.outputStride !== 96) ||
@@ -147,7 +155,7 @@ export class ScgiQueryBatch {
     if (!scene.prepared && !scene.valid) {
       throw new Error("Query batch requires its complete live scene");
     }
-    const owner = new ScgiQueryBatch(device, scene, input);
+    const owner = new ScgiQueryExecution(device, scene, input);
     try {
       {
         const rayWork = await ScgiQueryRayCount.create(
@@ -157,7 +165,7 @@ export class ScgiQueryBatch {
           input.resultByteOffset,
           input.count,
           scene.coverageStatus,
-          input.anyHit ? undefined : { buffer: input.output, stride: input.outputStride ?? 64 },
+          input.anyHit ? undefined : { buffer: input.output, stride: input.outputStride ?? 64 }
         );
         if (owner.destroyed) {
           rayWork.destroy();
@@ -181,6 +189,7 @@ export class ScgiQueryBatch {
         owner.rayWork!,
         input.anyHit ?? false,
         input.diagnostics ?? false,
+        input.routeScratch
       );
       const source = scene.sourceInstances.sourceSnapshot;
       const publication = scene.materialPublication;
@@ -208,14 +217,14 @@ export class ScgiQueryBatch {
                 input.rayCount,
                 input.resultByteOffset,
                 scene.materials.bins.length,
-                owner.rayWork,
-              ),
+                owner.rayWork
+              )
             );
       const view = {
         view: input.view,
         camera: input.camera,
         coneWidth: input.coneWidth,
-        coneSpread: input.coneSpread,
+        coneSpread: input.coneSpread
       };
       for (const arena of scene.arenas) {
         for (const route of arena.routes) {
@@ -235,8 +244,8 @@ export class ScgiQueryBatch {
               merge: true,
               rayWork: owner.rayWork,
               routing: { work: owner.routing, route },
-              coverage: { publication, classIndex: route.classIndex, ...view },
-            }),
+              coverage: { publication, classIndex: route.classIndex, ...view }
+            })
           );
         }
         // Attributes are evaluated once per accepted ray/source segment and
@@ -246,8 +255,9 @@ export class ScgiQueryBatch {
           const route = {
             ...arena.routes[0]!,
             segment: segments[sourceGroup]!,
-            sourceGroup,
-            lease: arena.geometries.find((item) => item.segment === segments[sourceGroup])!.lease,
+            sourceGroup: arena.geometries.find((item) => item.segment === segments[sourceGroup])!.entry
+              .sourceGroup,
+            lease: arena.geometries.find((item) => item.segment === segments[sourceGroup])!.lease
           };
           const common = {
             diagnostics: input.diagnostics,
@@ -259,7 +269,7 @@ export class ScgiQueryBatch {
             coverageStatus: scene.coverageStatus,
             rayCount: input.rayCount,
             resultByteOffset: input.resultByteOffset,
-            rayWork: owner.rayWork,
+            rayWork: owner.rayWork
           };
           if (input.anyHit) {
             continue;
@@ -271,8 +281,8 @@ export class ScgiQueryBatch {
                 ...common,
                 geometryOnly: true,
                 geometryOutput: input.output,
-                outputStride: input.outputStride,
-              }),
+                outputStride: input.outputStride
+              })
             );
           } else {
             for (const bin of scene.materials.bins) {
@@ -292,9 +302,9 @@ export class ScgiQueryBatch {
                     ...(owner.usesVirtualTextures && input.feedback === undefined
                       ? { feedbackBuffers: scene.virtualTextures!.queryFeedbackBuffers }
                       : {}),
-                    ...view,
-                  },
-                }),
+                    ...view
+                  }
+                })
               );
             }
           }
@@ -361,10 +371,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   batch[result + 6u] = 0u;
   batch[result + 7u] = 0u;
 }
-`,
+`
     });
     const pipeline = await PipelineCompilationQueue.forDevice(this.device).run(() =>
-      this.device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: "main" } }),
+      this.device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: "main" } })
     );
     if (this.destroyed) {
       throw new Error("Query device was lost during empty-domain preparation");
@@ -373,14 +383,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       label: "SCGI/empty query parameters",
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      mappedAtCreation: true,
+      mappedAtCreation: true
     });
     this.buffers.push(settings);
     new Uint32Array(settings.getMappedRange()).set([
       this.input.rayCount,
       this.input.resultByteOffset / 4,
       0,
-      0,
+      0
     ]);
     settings.unmap();
     const group = this.device.createBindGroup({
@@ -388,8 +398,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       entries: [
         { binding: 0, resource: { buffer: settings } },
         { binding: 1, resource: { buffer: this.input.batch } },
-        { binding: 2, resource: { buffer: this.scene.coverageStatus } },
-      ],
+        { binding: 2, resource: { buffer: this.scene.coverageStatus } }
+      ]
     });
     this.emptyScene = { pipeline, group, settings };
   }
@@ -439,18 +449,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       : ""
   }`
   }
-}`,
+}`
     });
     const pipeline = await PipelineCompilationQueue.forDevice(this.device).run(() =>
-      this.device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: "main" } }),
+      this.device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: "main" } })
     );
     const group = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.scene.sourceInstances.sourceSnapshot } },
         { binding: 1, resource: { buffer: this.input.batch } },
-        ...(!this.input.anyHit ? [{ binding: 2, resource: { buffer: this.input.output } }] : []),
-      ],
+        ...(!this.input.anyHit ? [{ binding: 2, resource: { buffer: this.input.output } }] : [])
+      ]
     });
     this.resolve = { pipeline, group };
   }
@@ -480,7 +490,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             },
             () => {
               this.poisoned = true;
-            },
+            }
           );
         },
         aborted: () => {
@@ -488,7 +498,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         },
         failed: () => {
           this.poisoned = true;
-        },
+        }
       });
     }
     this.rayWork?.encode(command);
@@ -541,7 +551,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     view: ArrayLike<number>,
     camera: ArrayLike<number>,
     coneWidth: number,
-    coneSpread: number,
+    coneSpread: number
   ): void {
     for (const traversal of [...this.traversal, ...this.diffuse]) {
       traversal.updateView(command, view, camera, coneWidth, coneSpread);

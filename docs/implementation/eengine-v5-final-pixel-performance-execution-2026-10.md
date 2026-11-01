@@ -12,7 +12,7 @@ verifies:
     - engine/src/render/environment/PhysicalSkyIblResources.ts
     - engine/tests/contract/physical-sky-cache.test.mjs
     - engine/tests/oracle/physical-sky-motion-gpu.mjs
-    - examples/integrated/dungeon-warkarma-texture-compression/frame-pacing.ts
+    - examples/shared/frame-pacing.ts
     - examples/tests/dungeon-frame-pacing.test.mjs
     - validation/tools/run-dungeon-camera-motion.mjs
     - engine/src/render/surface

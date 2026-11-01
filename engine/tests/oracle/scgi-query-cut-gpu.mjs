@@ -5,7 +5,7 @@ import { GeometryQueryInstanceSnapshot } from "../../.test-dist/gpu/GeometryQuer
 import { GeometryQueryWorkingSet } from "../../.test-dist/gpu/GeometryQueryWorkingSet.js";
 import { GeometryQueryCoverage } from "../../.test-dist/gpu/GeometryQueryCoverage.js";
 import { GeometryPageStreamingRuntimeV1 } from "../../.test-dist/gpu/GeometryPageStreamingRuntime.js";
-import { ScgiQueryBatch } from "../../.test-dist/render/gi/ScgiQueryBatch.js";
+import { ScgiQueryExecution } from "../../.test-dist/render/gi/ScgiQueryExecution.js";
 import { geometryQueryCut } from "../../.test-dist/gpu/GeometryQueryCut.js";
 import { streamingProductFixture } from "../helpers/geometry-product-fixture.mjs";
 import { attachTriangleQuerySection } from "../helpers/geometry-query-fixture.mjs";
@@ -89,7 +89,7 @@ async function emptyDomainBatch(device, graphics, certificate) {
   try {
     // Isolate the zero-shard consumer with the real GPU certificate above.
     // Complete Renderer composition remains the SCGI-8 integration boundary.
-    query = await ScgiQueryBatch.create(
+    query = await ScgiQueryExecution.create(
       device,
       { prepared: true, valid: true, arenas: [], coverageStatus: certificate.status, observeUse() {} },
       {

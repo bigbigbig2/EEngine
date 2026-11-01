@@ -7,9 +7,85 @@ import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGrap
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { ScgiQueryArena } from "../../.test-dist/render/gi/ScgiQueryArena.js";
 import { ScgiQueryScene } from "../../.test-dist/render/gi/ScgiQueryScene.js";
-import { ScgiQueryBatch } from "../../.test-dist/render/gi/ScgiQueryBatch.js";
+import { ScgiQueryExecution } from "../../.test-dist/render/gi/ScgiQueryExecution.js";
 import { triangleProductFixture } from "../helpers/geometry-product-fixture.mjs";
 import { scgiCommand } from "./scgi-fixture.mjs";
+
+import { scgiQueryStackWgsl } from "../../.test-dist/shaders/scgi_query_stack.js";
+
+async function verifyStack(device) {
+  const work = device.createBuffer({ size: 4 * (8 + 64 + 64 * 136), usage: GPUBufferUsage.STORAGE });
+  const output = device.createBuffer({
+    size: 64 * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+  });
+  const read = device.createBuffer({
+    size: output.size,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+  });
+  try {
+    const pipeline = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: {
+        entryPoint: "main",
+        module: device.createShaderModule({
+          code: `
+@group(0) @binding(0) var<storage, read_write> ray_route: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4u>;
+${scgiQueryStackWgsl(64)}
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_index) lane: u32) {
+  stack_lane = lane; stack_ray = lane;
+  var errors = 0u;
+  for (var depth = 1u; depth <= 136u; depth++) {
+    stack_depth = 0u; stack_local = 0u;
+    for (var word = 0u; word < depth; word++) {
+      if (!stack_push(lane * 1024u + word)) { errors++; }
+    }
+    if (depth == 136u && stack_push(0xbadu)) { errors++; }
+    for (var word = depth; word > 0u; word--) {
+      if (stack_pop() != lane * 1024u + word - 1u) { errors++; }
+      // Refill a partially popped hot block as real traversal does.
+      if (!stack_push(0x12340000u + lane) || stack_pop() != 0x12340000u + lane) { errors++; }
+    }
+    if (stack_pop() != 0xffffffffu) { errors++; }
+  }
+  output[lane] = vec4u(errors, stack_peak, stack_spills, stack_depth);
+}`
+        })
+      }
+    });
+    const group = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [work, output].map((buffer, binding) => ({ binding, resource: { buffer } }))
+    });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    encoder.copyBufferToBuffer(output, 0, read, 0, output.size);
+    device.queue.submit([encoder.finish()]);
+    await read.mapAsync(GPUMapMode.READ);
+    const words = new Uint32Array(read.getMappedRange()).slice();
+    read.unmap();
+    for (let lane = 0; lane < 64; lane++) {
+      assert.equal(
+        words[lane * 4],
+        0,
+        "all depth/push/pop/refill/overflow states preserve lane-private stack"
+      );
+      assert.equal(words[lane * 4 + 1], 136);
+      assert.ok(words[lane * 4 + 2] > 0);
+      assert.equal(words[lane * 4 + 3], 0);
+    }
+  } finally {
+    work.destroy();
+    output.destroy();
+    read.destroy();
+  }
+}
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
@@ -54,6 +130,7 @@ function triangle(origin, direction, vertices, tMin, tMax) {
 }
 
 export async function runScgiQueryGpuOracle(device) {
+  await verifyStack(device);
   const graphics = new GraphicsContext(device);
   const commands = [];
   const createCommand = () => {
@@ -252,7 +329,7 @@ export async function runScgiQueryGpuOracle(device) {
       coneSpread: 0.001,
       count: { buffer: gpuCount, byteOffset: 0 }
     };
-    const query = await ScgiQueryBatch.create(device, first, settings);
+    const query = await ScgiQueryExecution.create(device, first, settings);
     batches.push(query);
     assert.equal(query.viewDependent, true);
     querySet = device.createQuerySet({ type: "timestamp", count: 8 });
@@ -328,7 +405,7 @@ export async function runScgiQueryGpuOracle(device) {
     assert.deepEqual([...shaded.subarray(4, 7)], [2, 3, 4], "real camera survives diffuse projection");
     assert.ok(Math.abs(shaded[0] - 0.2 / Math.PI) < 1e-7);
     const geometryOutput = allocate(rayCount * 96, GPUBufferUsage.STORAGE);
-    const geometryQuery = await ScgiQueryBatch.create(device, first, {
+    const geometryQuery = await ScgiQueryExecution.create(device, first, {
       ...settings,
       output: geometryOutput,
       outputStride: 96,
@@ -385,7 +462,7 @@ export async function runScgiQueryGpuOracle(device) {
     const changed = new Uint32Array(await bytes(device, graphics, update.arenas[0].routes[0].tlas, 0, 64));
     assert.ok(changed[8] === 1 || changed[8] === 2, "GPU dirty leaf chooses refit/restructure");
     assert.equal(changed[2], 0, "updated topology remains valid");
-    const queryUpdated = await ScgiQueryBatch.create(device, update, { ...settings });
+    const queryUpdated = await ScgiQueryExecution.create(device, update, { ...settings });
     batches.push(queryUpdated);
     let previousResult;
     for (const actual of [1, 0, rayCount + 1, rayCount]) {
@@ -413,7 +490,7 @@ export async function runScgiQueryGpuOracle(device) {
         );
       previousResult = result;
     }
-    const any = await ScgiQueryBatch.create(device, update, {
+    const any = await ScgiQueryExecution.create(device, update, {
       ...settings,
       anyHit: true
     });
@@ -554,8 +631,8 @@ export async function runScgiQueryGpuOracle(device) {
         "persistent BLAS capacity follows its chunk, not the shared build ceiling"
       );
       assert.ok(
-        geometry.entry.buffer.size <= multi.blasPlan.hierarchy.bytes,
-        "persistent BLAS capacity stays within the shared build ceiling"
+        geometry.entry.plan.hierarchy.bytes <= multi.blasPlan.hierarchy.bytes,
+        "canonical BLAS range stays within the shared build ceiling"
       );
     }
     for (const arena of multi.arenas) arena.destroy();
@@ -573,7 +650,7 @@ export async function runScgiQueryGpuOracle(device) {
         )
       );
     }
-    const multiQuery = await ScgiQueryBatch.create(device, multi, settings);
+    const multiQuery = await ScgiQueryExecution.create(device, multi, settings);
     batches.push(multiQuery);
     const multiple = createCommand();
     rf.set([0, 0, 1, 0, 0, 0, -1, 10], 0);

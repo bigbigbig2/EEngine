@@ -30,7 +30,7 @@ import {
   Scene,
   SURFACE_CACHE_GI_PRESETS
 } from "../../../engine/src/index.ts";
-import { DungeonFramePacing } from "./frame-pacing.ts";
+import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { createTextureQualityReader } from "./texture-quality.ts";
 import { dungeonResourceBudget } from "./resource-budget.ts";
 import { TransparencyMode } from "../../../engine/src/material/enums.ts";
@@ -150,7 +150,7 @@ let teardown: unknown = null;
 let progressTimings: Readonly<Record<string, number>> | null = null;
 let lastSnapshot: ReturnType<typeof snapshot> | undefined;
 let paused = false;
-let framePacing: DungeonFramePacing | undefined;
+let framePacing: ExampleFramePacing | undefined;
 let sampleResetFrame = 0;
 let geometryActivity = "PENDING";
 let geometryDelta = { uploadedBytes: 0, evicted: 0, reloads: 0 };
@@ -1022,7 +1022,7 @@ async function start(): Promise<void> {
       return false;
     }
   };
-  framePacing = new DungeonFramePacing(
+  framePacing = new ExampleFramePacing(
     performanceCapture ? "max-throughput" : "interactive",
     (interactionDelta) => {
       const begin = performance.now();

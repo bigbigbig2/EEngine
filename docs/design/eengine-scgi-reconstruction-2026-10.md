@@ -24,6 +24,8 @@ verifies:
     - engine/src/shaders/primary_surface_identity.ts
     - examples/modules/scgi-cornell-box
     - docs/porting/renderer.md
+    - validation/labs/sponza
+    - examples/integrated/sponza
 ---
 
 # SCGI 重构设计：空间缓存、源行为与紧凑重建
@@ -37,6 +39,8 @@ verifies:
 **目标：重建源行为可解释、低固定税、适合WebGPU的完整SCGI生产链。** 恢复成熟算法必要机制，修本地语义冲突；允许重构GI内部ABI、资源和执行，不为保住现有类而保留旧结构。显著改善现有效果与成本是工程目标；达到或超过源实现需要实际证据，不是文档承诺。
 
 **three.js只提供测试场景，不是算法、画质或性能基准。** 不把点光阴影、背景、材质、曝光的非GI变化算成本轮收益。
+
+2026-11-01 Sponza综合性能复审的最新执行架构提案见本文§18；它在执行调度、遍历和存储选择上优先于前文旧目标，**尚未实施或授权实施**。R4-R12的已实现行为及原失败保留；本次不调用设计skill、不使用子agent，不把新的设计裁决写成实现事实。
 
 保留单Renderer/FrameGraph、GeometryProduct/GpuScene、Native材质与VT、完整世界query及现有提交机制。不建Unity world adapter、全局SurfaceRecord、通用ray VM、第二套production GI、当帧GPU→CPU→GPU控制或独立effect submit。主表面local shadows、SSSR、skin/morph、镜面cache、SDF和ReSTIR不在本轮范围。
 
@@ -358,3 +362,201 @@ R12时域候选（需运动指标裁决）：fixed raw→A0→A2表明低频boot
 R12候选裁决：A0+A2同时缩放drift方差虽然motion P50/P95降到0.46%/1.76%，fixed单跳A0 RGB RMSE由0.00858恶化到0.01830、bias0.00210→0.01309；改读previous moments反而RMSE0.06749/bias0.04754，均撤回，不能以运动更快接受偏置。最终A0完全保原source-derived统计；仅A2输出端用上式均值差方差，既有A1/A2中间量不反馈transport。fixed同输入A0保持不变且A2误差下降，运动收益较小但P95/最大变化降低。当前不声称解完多跳slow convergence。
 
 独立参考修正：此前R10/R11 C++ shadow误用普通closest，没有检查原triangle CastsShadow；新reference严格只在shadow过滤该标志、transport保持完整surface。旧reference与数值仍保存，不能追认为先前物理误差有效。新point-only和full参考分离，不拿错误truth判断更亮就一定偏置。
+
+
+## 18. R13 提案：SCGI执行架构复审与重构（2026-11-01）
+
+### 18.1 范围、事实等级与不变量
+
+提案时用户只授权重新审查和设计；后续已授权并实施R13-Q，实际映射/验证与原失败见执行§19.6；R13-S已另获授权。源码基线为`bc50a6398d1328c959c13d8373aa3defaf910293`及当前Sponza示例/诊断工作树；本节不恢复旧owner，不改变采样/质量，不把设计中的类型或产品说成已存在。详细基线见[性能诊断](../performance/2026-11-01-sponza-integrated-audit.md)；步骤/停止点只维护在[执行§19](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#19-r13-执行架构重构提案2026-11-01)。
+
+结论不是“禁止场景射线”，也不是“换一个大batch”。当前成本来自三层相互独立的问题：
+
+1. **执行域不匹配**：完整all-active任务被串行排成许多1024-ray窗口，重做count/route/bin/material/reduce；冻结等工作量实测确认损失。
+2. **遍历物理表达偏离donor**：parent-return反复读取父/子节点、多个物理shard串接、每次命中做descriptor搜索；与成熟栈式child-pair traversal不同。高访问量已测，但“每种改造分别占多少ms”尚未分离。
+3. **本地支持/通用能力增加真实工作**：完整Native/VT/MASK，continuation邻域、A1三维邻域、half field和Native严格重建等。它们不能靠关掉恢复源速度；先保语义降低执行税，表示/质量替换另作有证据裁决。
+
+**锁定的比较合同**：同原模型/262267三角形、材质/曝光/灯、voxel/focus/K/Q、all-active、hemi2、完整directional/physical/punctual NEE、MASK、normal-map/coat-underlayer/material AO、VT需求和原half场/4tap+miss recovery；Gather开关能力保留。世界transport只读immutable previous A0，A1/A2不反馈；fixed-N、失败整cohort、不截断身份、unknown不当天空、真实零合法、attempt serial/abort规则不变。默认不开更多history、不冻GI、不改bounded64、不稀疏更新、不加blur、不换SDF/粗几何或低精度。基本Renderer/FrameGraph/Native所有权不推倒。
+
+事实等级分开：下表实测来自旧生产链；新栈/布局/协作搜索仅具源码与成本依据，未获得新生产性能；同输入batch重放不能证明其他改造，也不能代替新算法的阴影/质量/生命周期验证。
+
+### 18.2 新鲜证据与误区纠正
+
+复用已完成720p全需求结果，不再重复八分钟warm：GPU span P50/P95=407.90/416.28ms，场景query标签合计P50=289.28ms，hemisphere_hits=38.16ms，A1=12.38ms、lookup=10.37ms，Native=18.42ms；只关闭GI为30.79ms GPU。这不是等质量收益，只定位主要owner。温度86-87C、降频/桌面显存压力限制泛化。
+
+本次新增**诊断计数打开的冻结重放**：`.local/validation/sponza-perf-execution-review-rays/result.json`。在原完整Sponza第131帧捕获21556条真实半球射线，固定场景/VT/Native输入，1024/8192/32768三组轮换8轮，首轮不计；诊断buffer不反馈VT。它不是全纹理需求暖态，不能与前述帧时配对。
+
+| 同一输入，完整closest-query链 | B1024 | B8192 | B32768 |
+| --- | ---: | ---: | ---: |
+| 实际窗口数 | 22 | 3 | 1 |
+| GPU median，含相同诊断计数 | 110.705ms | 26.795ms | 23.904ms |
+| host encode median | 0.885ms | 0.225ms | 0.170ms |
+| routed ray-invocations，跨两route合计 | 25398 | 25398 | 25398 |
+| 节点循环访问（含parent重复访问） | 6637709 | 6637709 | 6637709 |
+| triangle tests / MASK coverage tests | 133213 / 1212 | 相同 | 相同 |
+| 全result / 18959个实际hit的96B Native结果差异 | 0 / 0 | 0 / 0 | 0 / 0 |
+
+实际1 arena、144物理BLAS shard、2 coverage routes、3 Native bins。平均每输入射线约308次节点循环、6.18次triangle test；不能把node循环等同独立node或由此断言BVH质量差多少。8192到32768只再减少约10.8%该链时间，因此“大batch”只消除一部分损失。当前缺少阴影同输入计数、唯一node/栈深/child load分解、原Unity Compute同机A/B；这些是实施首单元的明确验证，不伪造来源性能。
+
+**已核实重复存储**：`ScgiQueryBlas.acquire`分配并保留静态hierarchy+48B/triangle，`ScgiQueryArena.create/encode`复制它们到arena，同时保留entry引用。账本逐shard静态BLAS=51451132B，shared static arena=51483648B，总query=106130884B。约49.1MiB重复常驻不是页面重定位必须的第二语义副本；它有跨场景共享动机，但当前复制粒度不合适。它对稳态ms的独立影响尚未实测。
+
+**不作错误优化**：Sponza主表面只有3个program dispatch，不是25材质逐个全屏。静止帧没有BVH rebuild pass；不能把重写builder当作已定位的首要提速。shadow的两个candidate窗口交错punctual与sun，不等于其中一个整窗全空；不能因无punctual就删除一半现存窗口而声称等价。
+
+### 18.3 成熟实现取舍与固定来源
+
+本次固定源码和许可都重新读取，SHA256保`.local/research/scgi-execution-review-2026-11-01/manifest.json`；Unity研究文件按既有manifest复核。来源导航在[renderer账本](../porting/renderer.md#2026-11-01-scgi-r13-执行架构复审提案)。
+
+| 来源/固定revision/license | 已读实际入口与保留profile | 决定 / 不采用部分 |
+| --- | --- | --- |
+| Unity Graphics `a7e4c051d256a781ab362c64316b125a1e104694` / UCL | core `Estimation.hlsl::Estimate`、`PathTracing`、`SurfaceCache.cs::Estimate`、`PatchUtil`，URP lookup/upsample，URT Compute `RayQuerySoftware/ComputeRayTracingShader` | **Reference only**：all-active、2sample、single estimator-wide invocation域、closest/太阳/previous cache成立。UCL不复制/逐行翻译。专用MaterialPool/ForceOpaque、单cell、4/6/2随机tap不是本地等能力替代；硬件RT不是唯一源路径 |
+| RadeonRays `c8890b96b1f976bedd2cd280cc170dff5d655e0a` / MIT，builder保Bullet notice | `dx/kernels/{top_level_intersector,intersector,intersector_common}.hlsl::TraceRays/PushStack/PopStack/IntersectInternalNode`，`fallback_intersector.cpp`；既有Morton/refit/treelet | **选定忠实Adapt目标**：二叉near-first、far-child显式栈、LDS热段+storage spill、TLAS/BLAS切换、closest/any。适配arena offset/精确MASK/finite t/tie/error；不复制NonUniformResourceIndex、epsilon替换方向、D3D封装，不省overflow/未完成 |
+| TinyBVH `c9be3103cc9693b456b0a0353927c11cac7d710f` / MIT | `kernels/traverse_tlas.cl::{traverse_tlas,isoccluded_tlas}`、BVH4/CWBVH kernels | **Reference**：实例直接BLAS descriptor、node自带child-pair bounds。不选压缩BVH4/CWBVH为本轮核心：需另一转换/量化/深栈/alpha完整闭包，当前binary已有两child bounds却未正确利用；先修已证实成本，不称宽BVH无价值 |
+| pbrt-v4 `b4ce9687e6c695f5582997c61b0c66cf064bdb4a` / Apache2.0 | `wavefront/aggregate.{h,cpp}`、`workitems.h`、`gpu/optix/aggregate.cpp::IntersectClosest/IntersectShadow`及R12 SampleLd | **Reference**：大域typed队列、closest与visibility不同输出、material后分类；本地保R12 NEE，不恢复pool重连。不移植OptiX/CUDA/medium/pathtracer/动态kernel launch；新队列不是PBRT完整port |
+| WickedEngine `df44c3db4c4927492bc9c791eac715d98d7ed091` / MIT | `surfel_coverageCS.hlsl` cooperative base-cell vote/cache+完整tail，`ShaderInterop_SurfelGI.h`、`surfel_denoiseCS.hlsl` | **Reference**：合作加载空间相近候选且不截tail、output不反馈transport。不是donor整套surfel；不带它的sample/update amortization、radiance clamp、额外a-trous/屏幕history，避免暗降质 |
+| GPUWeb `4e829b310ba7381034b93b974eb1a6aabfb464f7` / W3C | `spec/index.bs` feature/limits、compute indirect、usage scope | **规范**：本次读到的标准表面没有RT或GPU生成可变command list；indirect只能提供尺寸，不消除预录命令。无GPU→CPU→GPU控制/新submit，跨workgroup真实依赖用dispatch边界；不假设固定wave/可跨组spin barrier |
+
+选择**完整大域wavefront，但不是每sample都拆一条小管线，也不是一切塞进megakernel**。Unity融合 estimator适合简单专用材质，本地Native/VT/MASK已接近16 SSBO并存在多个program/resource bins；硬把所有材质/lighting/query塞一kernel会产生binding与代码/寄存器笛卡尔积。保留确有全局依赖与program边界的有限stage，消除按窗口反复重建相同事实。最终仍只一套production路径。
+
+### 18.4 本地改造逐项裁决
+
+| 本地owner/机制 | 必要性与实际成本 | 本轮裁决 |
+| --- | --- | --- |
+| full world query、Product精确cut、coverage certificate | 物理命中和offscreen遮挡必需；Sponza query106.1MB/289ms大标签包含所有查询 | **保**完整域/缺页unknown，不视锥删遮挡物；延迟working set仍只能对未来publication建议 |
+| all-active、fixed-N、每patch QRNG/attempt serial、NEE | 源all-active成立；固定分母/失败cohort/R12 NEE是已验证Local数学，不是源原样 | **保**真实L×N，不以稳定/远处/黑值少发样本；不恢复已退休池 |
+| parent-return traversal | 避免栈内存但反复node loads；本次663.8万循环 | **替换**成熟显式栈child-pair traversal；新增栈上界与数值对照，禁止未测宣称收益 |
+| 4096-build shard、同instance逐descriptor续接 | 控制builder shader规模，不等于合理trace hierarchy；144 shard会被大asset实例串接 | **保物理分块，改变trace root组织**：TLAS leaf直接对应instance×shard，bounds为真实shard world bounds；不顺扫不相交shard；无语义身份截断 |
+| descriptor二分/线性查source primitive | 当前TLAS ref只有instance，命中材质阶段重找descriptor | **替换**16B exact leaf-ref→instance/descriptor/primitive range；material分桶携带4B内部descriptor索引，不存hash identity |
+| donor node存两child bounds，本地重新load child求union | 布局与算法不匹配，父节点已有足够信息却重复随机访存 | **直接利用**父节点两child bounds；保原f32 bounds、build/refit/treelet；本轮不量化 |
+| static BLAS+arena双副本、长期builder scratch | sharing和binding打包混在一起，约51.45MB重复；build-only资源未按last writer退休 | **改canonical page ownership**，build直接入最终arena page分配范围；只保真实共享引用，builder scratch按最后build fence回收 |
+| Runtime.queryBatch预留rays/results/payload、重复整域clear | 当前ScgiCapacity按112B×B预留，但直接消费者只用cacheIndirect64B；Estimator另有真实batch；Runtime/Estimator/Filter重复清部分域与lookup零写 | **删无人读取范围**，queryBatch改明确cache/seed args；清除按producer完整写域证明收窄，不删feedback/错误/未写lane初始化。K/H域零写与clear成本单独计，不混成射线提速 |
+| 两route，opaque+MASK class/segment | 有限binding实现任意coverage，源helper ForceOpaque不能替换 | **保**完整route覆盖，按完整slice一次route而非每1024重做；无native binding数组假设 |
+| Native material bins+VT feedback | 材质/normal/coat/LOD/alpha是真能力；closest accepted约6.9ms、query布局上界16SSBO | **保**现有native graph投影，按Program/resource/source-segment一次分类；anyHit不做diffuse/full hit输出，geometry-only消费者只写需要的几何 |
+| 240B path复制96B hit/32B result/64B identity | phase传递有必要，重复大record是执行表达；hemi_hits38ms含搜索，未分配独立copy耗时 | **删重复拷贝**：持有ray/result/hit至reduce，路径只存64B方向/累积Lo/flags/logical mapping，identity按命中publication恢复一次 |
+| 每帧light CDF扫描与serial loop | Sponza无punctual，四light pass总约0.02ms；非当前主因 | 零灯通过不可变snapshot确定不生成proposal；light revision不变复用CDF，变化才更新。完整PDF/支持/容量保持，不能缓存不含revision的CDF |
+| current dirty/完整11lane/源snapshot/reverse目录 | 防ABA/薄面/材质变更/物理槽和compact ordinal混淆；representative约0.073ms | **保**，不删身份换速度；新支持read-view沿真实publication/fence |
+| stable slots、touched claims、rank、同提交bounce分配 | 本地替代ring/defrag避免移动，实际cache单项小于query | **保**唯一topology，不恢复物理defrag；稀疏支持产品由同拓扑派生，不另建cache/history owner |
+| previous-only A0、双numeric、失败隔离 | 避免源同UAV读写次序依赖；约128K numeric bytes（K=patch数） | **保**，不改Gauss-Seidel或在本帧消费更新后的A0换收敛速度 |
+| continuation 27×9×C、world seed同类搜索 | 源单cell为Local支持扩展，已修多跳缺口；38ms标签不是全归此搜索 | **保数学/顺序/完整候选**，引入只供本帧使用的hot support view；geometry先于identity，无新时域cache |
+| A1 125×9、half lookup27×9×C | Local确定性径向支持，不是Unity4tap/6tap；合计22.7ms量级 | **保既有kernel与归一**，改占用掩码、hot/cold读、合作候选加载/完整tail；禁止换回少tap并称同质量 |
+| Native4tap+11miss recovery、64B field、snapshot验证 | Local代替源2tap、half代quarter；NativeGI增量约6.7ms非单纯upsample测量 | **保**采样/资格，缩重复source Visibility/guide读取；不从总体Native标签虚构精确upsample成本 |
+| Gather paired residual/Gram/source共享 | Local非完整Brixelizer，默认off不解释基线慢；开启时仍大方向域 | **保**全部D/visibility/signed/history，复用同query执行owner，独立验证和计账；不扩大默认能力范围 |
+| async prepare/每窗Map+bindgroup+staging | UI render-call漏async，真实encode8ms/estimator4ms；40个accounted buffer/frame创建销毁不等于全GPU对象统计 | 稳态同步encode、准备完成后无await；预建role/resource groups与一次immutable参数slab。不得跨in-flight覆写uniform |
+| VT四单页pump/重复owner upload | 约525s精化，9.81GB输入/105MB最终页，独立texture owner问题 | **本轮只保需求完整**并记录cold/settled；多页/owner-local transcoding归Texture专项，不让SCGI拥有loader/VT缓存或独立submit |
+
+### 18.5 目标数据流和owner
+
+```text
+GpuRenderWorld / Product lease / Native material publication
+  -> ScgiQueryScene: canonical AS pages + exact leaf refs + coverage routes
+     (only change/build/refit publishes new immutable scene; no per-frame rebuild)
+
+one command, one world writer:
+  anchors -> current representative validation -> cache rank0 maintain/allocate/select
+  -> frame-read support view (current topology + immutable previous A0) -> sparse seed
+  -> global admitted slice plan (GPU real counts)
+  -> hemisphere ray generation
+  -> complete coverage-route closest traversal (stack kernel)
+  -> accepted-hit binning -> Native diffuse/material hit
+  -> transport prepare (Le + previous-A0 continuation, logical IDs unchanged)
+  -> per-light-phase compact shadow candidates -> geometry anyHit traversal
+  -> deterministic path/patch reduction -> finish cohorts
+  -> same-command rank1 allocation
+  -> qualify/integrate A0 -> publish hot support view -> A1 -> A2
+  -> private half field -> existing lighting directory -> Native at shaded normal
+  -> numeric export / submit publication
+
+observer View: no world transport/allocator/A0/A2 writes;
+  private anchors/validity/field/Gather only, deterministic A1 reuse per plan.
+Gather: same complete query executor, its own logical IDs/history/source lifecycle.
+```
+
+职责不新增“万能GI manager”：`ScgiRuntime`继续world/numeric/screen transaction；`ScgiEstimator`改为typed transport队列及确定性cohort reducer；`ScgiQueryScene/Arena`拥有AS canonical storage和immutable publication；`ScgiQueryBatch/Traversal/HitWork`整体替换为一个内部`ScgiQueryExecution`产品接口（提案名），唯一生产query owner供Estimator/Gather消费。FrameGraph只声明trace/material/transport/filter宏依赖和实际buffer read/write，不调shader内部stack。`ScgiFilter`拥有hot支持view构建/重建，Native仍融合着色。所有后续View必须读取同world提交，不重复推进世界序号。
+
+#### A. 真实工作域与有限大slice，不是改一个batch常量
+
+令`U`为GPU selected、`N`为不变hemi数、`H=U*N`；`Hcap=updateCapacity*N`。创建前选可完整承载的物理slice `T`，通常Sponza `T=Hcap=32768`，而非默认1024；它只受buffer binding/总scratch/admission约束，不暗改U/N。H>单binding时按完整物理slice依次处理，不截断。GPU写每slice/每route/每bin的实际xyz indirect参数；CPU只预录`ceil(Hcap/T)`固定上界，没有GPU可变command buffer或readback控制。2D workgroup flatten处理总groups超过一维上限。现有公开`batchRays`作为执行内存分块请求重新定义或退休需同一API/UI/tests切换：不能仍显示1024却内部无视；新能力推导的T必须公开到evidence，并明确不改变采样。若保留该选项就遵守其物理上界，示例默认改为auto execution capacity而非偷偷强制32768。
+
+每slice的ray/result/hit仅一份；closest完成后transport prepare消费result/descriptor并把后续仍需的compact instance、状态、逻辑ID写入64B path；96B hit保持只读到阴影完成。随后ray/result及descriptor sidecar可分别复用为shadow ray/result与ticket→path映射，anyHit不清写hit96，最后reduce只读path方向/Lo。不会为shadow另持一份完整closest队列，也不能覆盖尚有consumer的结果。shader按global logical path `selectedIndex*N+sample`索引，cohort sample seed/serial与物理批次无关。64B path明分16B方向、16B累积Lo、32B完整状态/compact instance/sample/cohort/light映射；不打包截断ID。结果写回原logical ray ID，不以压紧ticket作随机种子。保既有采样加法次序：每path按punctual→physical→authored directionals原序累积，每patch按sample序reduce。T非N整数倍时，跨slice cohort只保存已完成的原序前缀，下一slice继续，最后一个sample后才finish；不能各slice归一后再平均或重复增加attempt。即使shadow在队列中重排也不能用float atomic或乱序sum改变数值。
+
+阴影按**有语义光源phase** drain，而非`path×allLights`巨大中间：每phase最多T candidates，GPU compact只保非零响应且真需遮挡者，anyHit结果scatter回同path，然后按原序增加。灯phase数来自已经捕获的完整LightDatabase snapshot，物理容量空洞不建假光。Sponza没有punctual源时不预录那个phase；不是删太阳或改变样本。所有phase数在bind/work预算中计算，极多灯明拒绝无法承载的profile而不截断。每一个真实global依赖仍分dispatch。
+
+原估计1575dispatch上界替换为`W*(closest(C,M,S)+D*visibility(C,S)+finite transport stages)+world filters`，`W=ceil(Hcap/T)`，C为coverage routes，M为实际Program/resource/source-segment bins，S为物理AS页。命令不与材质实例或patch数量同比。不要承诺“固定十几个dispatch”：WebGPU仍必须编码有限route/bin/segment命令，即使GPU count=0。 以当前完整query阶段分解为保守预算模板，Sponza C2/M3/S1/W1的closest为`2 count/init + 2*(compact/finalize/trace) + 5 bin + 3 material + 1 status =17`，visibility为`2+2*3+1=9`；一次太阳phase、无punctual时，transport本地begin/gen/prepare/shadow-gen/args/scatter/reduce/finish/epochs约9阶段，合计约35次（light revision变更另4，world/cache/filter不含）。这是设计排程账，不是最终kernel数或性能结果；任何为合法binding/usage所需新增阶段必须更新此账，不能省工作凑数字。
+
+#### B. 选定的遍历profile：RadeonRays栈式binary child-pair
+
+保已存在f32 node两child bounds，构建结束验证header实际depth<=64（检查当前balanced rescue是否把非法深度置fault，而非猜测）。一次load当前internal node，立即测试两child区间并near-first；far child只压栈，pop的node仍会用更新best测试它的child区间，不额外压near值到栈改变内存账；不重访父节点、不为near排序再load两个child node。每ray保存world/object-space t语义，非均匀/反射变换不normalize方向。stack只保存node/sentinel，当前descriptor与TLAS返回状态在invocation寄存器内，不把原triangle/source ID塞高位编码。
+
+选64-laneWG、每lane16个u32 workgroup热栈槽=4096B；far-node栈的其余部分为storage spill，**不得照搬donor64-word全局栈后假设TLAS+BLAS总深度<=64**。本地两棵树各可深64，含TLAS sentinel/页root，按`2*64+8=136 u32/ray`保守全spill=544T bytes，先实现checked push/pop和完整spill。lane私有stack区域互不重叠，无跨lane依赖，不在发散循环放workgroup barrier。条件发生溢出视为内部不变量失败/unknown并保整cohort，不能成功miss；合法admitted树必须由深度证明保证不会溢出。新profileshader编译时核storage<=limit，无假设wave32/64。
+
+slab沿本地严格0-direction/finite/无限t规则，不复制donor `safe_invdir`把小方向改为1e-5；运算次序变化在独立axis/parallel/boundary/HDR-scale几何oracle中核对，不能用大容差吞薄面。closest保持完整stable instance/sourcePrimitive tie-break；near顺序变化不得改变同t身份。anyHit只需boolean/status，不暴露任意遮挡endpoint为稳定身份；MASK被拒继续原栈，unknown/fault保留。opaque fast path只在真opaque route，不能套ForceOpaque到MASK。
+
+#### C. shard-aware leaf和canonical AS存储
+
+不为了消灭144shard重新引入大builder shader。物理shard用于编译/build scratch边界，查询TLAS leaf用`{compactInstance, descriptorIndex, primitiveBegin, primitiveCount}`完整16B引用；它的bounds来自该shard真实object root经实例affine变换，不是整个asset bounds。一个instance多个shard是多个精确leaf，剪枝由TLAS完成；不按instance命中后顺扫该asset所有shard。material阶段携带4B内部descriptor index，原32B公共query result/source primitive保持；ordinal不是语义身份替代。
+
+每个node仍f32/64B，TLAS hierarchy尾部的独立16B leaf-ref表存完整引用（Q实施选择，复用同一storage binding）；BLAS leaf保持原source primitive/原几何，不把父bounds需要的存储覆写成ID，也不高位截断。builder reference publication、membership/update key必须同时切换。TLAS capacity改为真实instance×参与shard对数，capability/overflow在分配前核；不是简单沿用source.count，坏case记更大TLAS/重建成本。共享同一BLAS的多个实例不复制triangle/node，只增加TLAS精确leaf/transform索引；`pairs=sum(active instances × that asset参与shards)`必须用实际Product目录计算。三角形48B位置/原meshlet/primitive保留，不预计算压缩edges换数值或复制另一mesh。
+
+最终AS pages为canonical、device+Product+cut持有；**不可变指已发布range**，不是禁止同一page中其它未发布range写入。分配/退回范围由AS owner掌握，不能覆写尚有consumer的range。现有builder用4096容量shader而published shard按真实count紧凑规划，**不能直接假设两者range offset一致**：保一个共享有界build hierarchy/scratch，build后按header/nodes/links/references的真实count范围一次发布到canonical page，随后不保留逐shard源副本；可兼容offset的布局才直接写最终range，不为省一次cold copy制造每shard PSO。必要build临时hierarchy仅一个有界scratch，不逐shard长期留source+copy。多个pages的共享引用与multi-product场景通过AS局部page owner的stable范围解决；range分配直接复用本仓库`gpu/OffsetAllocator.ts`（已采用sebbbi MIT固定revision），不另写allocator、不把AS allocation绑进Loader或几何页池；不能为每scene打包再复制整BLAS。旧publication/pages保最后consumer，更新在candidate ranges（TLAS另candidate），共享static只读；abort未提交range退回、submitted失败隔离。无consumer的page在最后lease/fence后释放，不建无界idle AS cache。估计可删约49.1MiB重复payload，但页碎片/metadata/transition需新账本实算，不把它预先称净省一半query。
+
+#### D. 材质与coverage：保能力，不强行全融合
+
+coverage route继续按opaque/真实Native coverage program/resource/source segment分组，query root与route包围域先做完整保守路由，再stack trace。每slice只一次完整closest traversal链，之后对最终accepted rays一次binning，以`Program+resource identity+source-segment`为key。当前各segment×all bins的空组合可在准备时由真实publication inventory删除；不能根据本帧CPU可见性删bin。
+
+任何MASK候选都保exact geometry/UV/derivative/LOD/view输入、alpha cutoff和双面。为了shader binding成立，route-specific inline coverage继续存在；不同coverage route的closest按同stable key合并。anyHit只可在某route有真实accepted遮挡后跳过后续，其输出为visibility/status。完整shadow flags、finite light endpoint和未知coverage保留。Native材料只在accepted closest结果求一次；query payload保96B供真实消费者，不对shadow强写无人读取的96B。
+
+storage binding账：当前closest最大16SSBO、shadow14；栈不能简单加第17个buffer。先将route count/ID、descriptor sidecar和spill放同一个query-work storage arena，用u32 offset定位，不与INDirect buffer同时绑定；xyz先copy至专用INDIRECT。这样query slot总数不增加；material pass无栈binding。每个确实发生的binding复制/参数copy计成本，不承诺零copy。pipeline layout按阶段真实consumer声明，无需输入则不绑全世界。
+
+#### E. 本帧hot support view：保完整搜索，不再随机读304B原record
+
+当前304B patch把geometry/identity/count/epochs/A0/A2揉在一起；continuation/filter热随机读与writer atomic混在同array。提案新增**可复用的本帧派生read-view，不是历史或通用closure cache**：每slot96B（32B position/radius+normal/plane，48B完整支持11lane+padding，16B slot generation/transport/rank/live）；A0/previousNumeric和A1/A2仍原owner；confidence/maturity/源有效count只在通过资格的survivor读取，不能因hot view没复制它们而改变权重。96K bytes、无像素域新增history。support+occupancy同一只读buffer的两个对齐range，Estimator从10→11SSBO、Filter从7→8、world-seed从3→4，均在现有16上限内；其他seed/Native布局按真实consumer核对，Native不增加binding，Gather仍消费field而不变16SSBO。304B与96B首先是record pitch差异，**不意味着旧shader每probe实际读304B，也不自动减少所有逻辑读字节**；获益假设是geometry-first/cold身份延后与更好的cache locality，必须包含view producer成本实测，不能据stride直接宣称带宽降68%。
+
+cache rank0完成后构建pre-estimator view，只快照current geometry/identity、slot generation/transport和不被seed改变的live/rank；**dirty、effectiveCount、numeric validity仍读各阶段当前owner，不压进旧快照**。world-seed会写A0/统计并清dirty，必须保留这个可观察顺序；后续continuation仍只读immutable previous A0并用各自原valid条件。不得把seed刚写的numeric发布为previous，也不得把只对world-seed成立的资格通用化。rank1分配+A0 integrate后完整刷新post view供A1/lookup；两phase复用同buffer，前者reader先结束。同一frame后续observer不得overwrite尚被前consumer读取的角色；post阶段rank/post有效性仍按当前原owner读取，不能因A2随后写post标志而变成过期view。queue依赖明确，无同dispatch跨组写读。
+
+每空间cell一个u32精确16-bit occupancy（约`4*R^3*C`，Sponza165888B）由当前map产生，build时穷举map16slot并验证slot lifetime，或同cache writer维护；当前选择**单producer full cell-domain build**，避免atomic更新遗漏，cost单列；Sponza每次读`41472*16*8=5308416B` map，两phase约10.125MiB顺序读，另含lifetime校验/165888B mask写，不能只计算mask本身的0.158MiB。它只是候选bit提示，consumer仍查slot/generation/identity/plane/radius/数值。每normal bin的9方向折叠顺序预制16×9表；occupied bits过滤但不改原direction顺序/每cell首合法代表/候选归一顺序。折叠方向可能产生重复bin时也不随意去重，除非独立证明与原每cell首合法规则完全一致。空cell直接退出不读9条map；密集cell最坏加一mask load，不能宣称100%占用稳赚。
+
+A1与continuation先读geometry拒绝，再读11lane。不得用hash/domain token代替精确相等。receiver normal、stored normal双plane、radius、lifetime/version/epoch/rank、nearest fallback、成熟fine/coarse mass全部保持。candidate table/occupancy可能为空只能表示map真空，不能复用上帧过期提示跳过工作。world seed与debug复用相同当前read-view合同；Gather现行world prediction实际来自half field，并不直接读world map，不强加新的support binding或重复搜索，继续消费已经由该view生成的完整field。
+
+half lookup采用8×8 receiver tile WG，完整tile一组；共同base cell/cascade时合作缓存邻域map，所有lane uniform到barrier，背景lane不提前return。cache最多27cell×16bin×8B=3456B的map；phase逐cascade循环。非共同cell走同helper直接读取，**同一kernel内工作分支，不是另一个低质backend**；原候选序、完整tail保留。Wicked只参考共同cell投票/完整tail，不移植其surfels/history/fade。若tile协作ADD在高分歧场景不赚，则不采用该协作候选，hot-view和精确mask不依赖它；无常规低收益税。
+
+Native融合着色保持4tap与11个zero-support恢复候选，half field64B/Visibility witness完全不改。利用既有8×8 Program tile，合作读6×6 half-cell正常tap halo（2304B field；原`(pixel-.5)/2`坐标使8像素tile的4tap并集每轴从-1到4，不是5格），在所有lane分歧返回前装载；radius5 recovery仍完整直接读或完整tile radius5并集14×14 halo按limit成本单独验证，不能只缓存前若干tap截tail。不默认cache全部196×64B造成全tile固定税。源sourcePixel、exact instance、normal/dual-plane判断仍每receiver；SH在shaded normal求值，Gather correction同权。
+
+#### F. 稳态宿主与观测
+
+scene/profile/extent变更时异步prepare所有资源/PSO/groups，完成后正常frame prepare只验证当前snapshot并返回已准备handle，不因每帧`async`包装强制generator多次yield。资源真的未ready依旧推迟/abort，不提交混合快照。mutable frame参数写入预分配immutable-per-command slab，按frame slot与GPU fence轮换或encode-order copy到固定GPU参数；不同frame不可queue.writeBuffer覆写前frame尚未执行的uniform。cache groups key包含world/numeric role/scratch/snapshot/light/VT feedback资源身份，失败/retirement销毁。
+
+新增coarse完整stage GPU intervals（AS update / cache / hemisphere query / material / continuation / shadow / reduce / reconstruction / Native），计时预算不随每个microdispatch膨胀；细timing仅诊断。支持实际H/shadow数、routed/unique node区分、stack spill/max、bin/route空工作、bytes/copies/host active段。默认无强制每帧readback；诊断开关不控制当前工作。内存主表使用同一ResourceAccounting完整owner覆盖并列driver未知，不再把GraphicsContext枚举值当total。
+
+### 18.6 Cost Card与能力边界
+
+以下是实施前上界/取舍，不是性能承诺。`T=32768,K=16384`数字仅本例，所有乘法/对齐、u32 ID、dispatch flatten、total active+candidate+retiring在分配前核。新transient总上限建议32MiB（world transport scratch，非含AS/Gather/screen）；能力不足可选择更小物理slice但必须完整drain，不能降U/N/quality。具体T是能力/字节推导，不是adapter显存猜测。
+
+| 机制 | 新增/删除bytes | GPU工作/上界与break-even |
+| --- | --- | --- |
+| 大域typed slice | 每ray ray48+result32+hit96+path64+descriptor4=244T；T32768为7.625MiB；cohort96K=1.5MiB；控制/route/bin另算 | sample/triangle/material数不减；删W重复的count/route/bin/reduce和parameter objects；0%命中仍完整trace，0个selected只保有限args/初始化，所有transport dispatch xyz=0 |
+| 显式stack | 16×64×4=4KiB WG；全spill544T=17MiB复用closest/shadow不相加；两者合计主scratch约26.125MiB+route/bin小账 | 删除parent返程/child load/反复slab与descriptor搜索；ADD Push/Pop+spill。合法深树峰值额外128个以上word有明确空间，不能只验证浅场景。0/50/100% hit不等于stack压力，分别记录深度/分歧/实际node load；只有frozen全链含spill盈利才切生产，不以donor名称证明；若失败回到设计边界，不自动恢复另一production算法 |
+| path去重复复制 | 240B/B path改64B/T且持96B hit/32B result至reduce；不复制16word身份入path | 避免每hit重复192B读写量级；不是说总scratch比B1024更小。raw/cohort加法序保留，无float atomic |
+| one canonical AS page | 删除双持的约51.45MB，ADD exact leaf ref16×pairs、descriptor sidecar4T、page metadata/空洞 | 不在每frame复制AS，不加query payload；首次build按紧凑range发布一次，dynamic/refit写候选range，TLAS leaf数上升需测剪枝收益与cold/update成本；canonical页immutable chunk共享会保必要碎片，预算不通过时分更多完整page而不截geometry |
+| support96K+cell mask | 1.5MiB+0.158MiB，两个phase复用；至少两遍source读和96K写，mask两phase顺序map读10.125MiB（本例）+slot验证 | 304B→96B record pitch（非整record读取量），11lane只survivor。mask空/半/满分别省大量/部分/0候选map，满额ADD4B/cell；实测含producer必须过break-even，hot-view和occupancy分别消融，任一不盈利就不装进生产 |
+| 协作map/Native tile | WG map3456B或normal field2304B，静态pipeline校验总WG storage；无persistent像素产品 | 0%共同cell为vote/barrier税，50/100%复用只减少重复loads，不减合法candidate；`saved bytes/带宽 > vote+producer+barrier`且P95不恶化方可采用。disjoint thin edge/full noise场景必须测 |
+| immutable参数slab/预建groups | 一个按frame context数/phase数有界slab，删每frame97参数group分配；opaque query可不建coverage参数 | 稳态JS/GPU对象创建不按窗口增长；CPU8ms不是GPU408ms的主解释，需分别测host主动编码与async墙钟 |
+| 整体 | 约+26MiB transport+1.66MiB support相对旧约2MiB estimator和原runtime query scratch，减约49MiB重复AS，尚有route/bin/page/transition未精算 | 不把粗算净余量当admission或4GB保证；32MiB传输预算必须包含route/bin对齐与spill。该值不是截工作预算：大M/S时完整drain更小T并重算pass上界；不能为了守建议32MiB拒绝原本能力可承载的完整profile或裁掉bins。多views仅world writer分配transport，Gather自己另账 |
+
+Query阶段现有16 SSBO不能超：新栈/sidecar复用query-work arena binding，INDIRECT args独立copy；writable ranges与storage/indirect usage分开dispatch。各stage的uniform/sample/storage纹理完整清点，Native仍零新增binding，baseline f32/portable prefix，不依赖subgroup/f16、bindless或RT。大program数/极大source segment数先计算command upper bound和资源，不能无声省route/texture/geometry；overflow返回明确failure而非裁掉实例。
+
+0/50/100% selected、hit、MASK接受、map占用、共同cell各自独立，不混成一个“命中率”。表中优化若理想100%都不赚直接拒绝；平均盈利而最坏高税的候选不能常规hot path，需静态/局部工作条件或不采用。不会为凑净收益把新增必要能力关闭。
+
+### 18.7 生命周期、原子切换与完整验收
+
+- 单Renderer command、原submit owner；没有本帧readback控制、私有queue submit或GPU跨组spin。新scene/page/ray scratch都进入实际FrameGraph依赖/账本。
+- CPU只prepare immutable scene/plan，GPU数量/accepted/bin产生工作。cache/writer仍同world唯一，observer View只读；Gather使用新query的所有closest/anyHit/geometry-only消费者同一切换，不能留下旧Traversal被部分消费者调用。
+- pre-submit abort：不推进sampleSerial/角色/CDF版本/页可共享状态，丢候选写并保最后有效快照；retry保相同logical随机序列。submitted failure：不回滚GPU已写状态，不将failed cache/page标成ready，隔离至loss/recovery。
+- slot lifetime/transport/instance/material/VT mapping/scene epoch、physical↔compact reverse ID完整跨owner。release/resize/disable/scene switch/view release必须持全部已编码未提交和已提交consumer，fence后释放canonical page/scratch/receiver lease。profile变更把旧/新峰值一并admit，不先破坏旧publication换内存假通过。
+- producer→payload→Estimator/Gather→Filter/Native全部连通后一次切生产ownership；立即删除parent query、旧240B path、per-window参数group、重复静态AS副本依赖；不得做永久legacy/candidate开关。研究重放允许临时两kernel，同一输入证明，不进入production。
+
+验证分三类，不互相替代：
+
+1. **执行等价**：冻结相同scene/VT/rays，old/current与新kernel交替；opaque/MASK+reject继续、closest stable tie、shadow casts/finite endpoint、geometry-only/source IDs、完整Native96B/feedback集合、0/1/max count、非整窗、multiple segments/arenas、深TLAS+BLAS/spill。same expression改调度逐bit相同；浮点slab不同次序则另以独立f64交点/边界数学确定合法差异，绝不宽容差掩漏遮挡。shadow不以anyHit任意endpoint逐位相等，比较status/visibility、必要stable closest语义。
+2. **支持/统计**：同world/previous/paths/anchors，所有11lane依次扰动、max-u32/ABA、rank/thin/parallel、cascade边界/negative坐标、非恒定SH/HDR/valid-black、exact候选顺序/weight、world seed/Native full/stripe/remap/Gather；occupancy/read-view producer成本算在timing内。A0/A1/A2/attempt和多跳Jacobi数学不改，原84固定点truth和move/stop数字只作受影响回归，不拿旧错误reference。
+3. **新production整合**：新鲜build、原完整Sponza720p全需求冷/满cache/运动、Cornell fixed点、多View/Gather/所有effect组合、resize/释放/取消/abort重试/device recovery；1080p单独完整admission/transition检查，原OOM保留直到同路径通过。分别记录GPUspan、全stage、host encode、dispatch/copy/clear、真实ray/访存计数、owner active/candidate/retiring峰值、thermal/driver；不重复未受影响全库oracles、不缩场景过验收。
+
+本次方案不承诺60FPS或GTX1650Ti4GB满效果。即使消除query大税，SSSR/AO/AA和Native基础仍约30ms级；“能否达到目标分辨率/响应/画质”由新链完整实测回答。若已选栈式query完整合法实现仍不盈利或支持表示本身需换算法，保原失败和证据，停在单元边界修订该决策，不能继续堆patch/blur/history，也不能偷偷恢复旧production owner。

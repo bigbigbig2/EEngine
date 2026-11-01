@@ -14,7 +14,7 @@ const hooks = registerHooks({
     return nextResolve(specifier, context);
   }
 });
-const { setupAoControls } = await import("../integrated/bistro-texture-compression/ao-controls.ts");
+const { setupAoControls } = await import("../shared/ao-controls.ts");
 const { AO_DEMO_PRESET } = await import("../shared/ao-preset.ts");
 const { resolveAmbientOcclusionSettings } = await import("../../engine/src/render/ao/AmbientOcclusionSettings.ts");
 const { setupVsmControls, VSM_DEMO_PRESET } = await import("../shared/vsm-controls.ts");

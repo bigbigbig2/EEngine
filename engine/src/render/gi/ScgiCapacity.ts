@@ -119,9 +119,6 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
     ["filterControl", 16 + profile.patches, 4]
   ]);
   const batch = planScgiArena(limits, [
-    ["rays", profile.rayBatch, SCGI_ABI.ray.stride],
-    ["results", profile.rayBatch, SCGI_ABI.result.stride],
-    ["payloads", profile.rayBatch, SCGI_ABI.payload.stride],
     ["cacheIndirect", 16, 4]
   ]);
   const fieldStride = SCGI_ABI.halfField.stride;

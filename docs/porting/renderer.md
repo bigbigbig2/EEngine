@@ -118,7 +118,7 @@ verifies:
     - engine/tools/oengine-asset-core/include/oengine_asset/SurfaceMetadata.h
     - engine/tests/contract/range-offline-cook.test.mjs
     - docs/porting/nyx-function-map.json
-    - examples/integrated/bistro-texture-compression/sun-calendar.ts
+    - examples/shared/sun-calendar.ts
     - examples/integrated/bistro-texture-compression/main.ts
     - examples/tests/sun-calendar.test.mjs
     - docs/design/eengine-v4-vt-transport-transcode-2026-10.md
@@ -2306,3 +2306,52 @@ XeGTAO `a5b1686c7ea37788eeb3576b5be47f7c03db532c`（MIT），`ambient_occlusion.
 Reference：W3C [PNG Second Edition, 2003-11-10](https://www.w3.org/TR/2003/REC-PNG-20031110/)，§9.2 Table 9.1的filter2/Up：编码为当前原始byte减上一行原始byte，解码为filtered byte加上一行已解码byte，均mod256，首行预测0。`ImageTextureImport::encodeCanonicalPng`是此简单规范公式的本地表达，不复制第三方encoder源码；DEFLATE继续直接复用平台`CompressionStream`。保留straight RGBA、全部通道/尺寸/mip、原PNG framing与CRC，不借canvas或有损编码改变像素。PNG tool identity更新为`web-canonical-png-up-v2`，源像素identity不变，recipe/payload identity正常失效，不做旧缓存兼容映射。
 
 该冷导入改变不涉及AVIF质量/原生encoder、Basis canonical resampler、Spark BC内核或GPU所有权。已有4MiB/item、2048²/item、encoded/temporary/replay准入保持不变，不承诺任意不可压缩输入都能装入。NPOT/straight-alpha/byte-wrap独立逆变换、2K容量回归及超界拒绝由`canonical-png.test.mjs`保护；完整Dungeon与真实BC/精确coverage的本次结果读资产压缩执行文档，不从无损包装推导BC画质或性能提升。
+
+
+### 2026-11-01 · Sponza integrated 场景集成
+
+**Asset reuse / Local integration，非新GI移植。** KhronosGroup/glTF-Sample-Assets
+`8f492390ddc7a2ae221a1369ef560589cf8c70fb` 的 `Models/Sponza/glTF/` →
+`examples/integrated/sponza/source-lock.json`/`prepare.mjs` → 无损embedded GLB →
+既有Native geometry与fixed High/VT cooker → schema4/exact产品 →
+`examples/lib/cooked-scene.ts`/统一Scene publication → 既有Native/VSM/SCGI/SSSR/FSR3。
+所有原103primitive/262267triangle/25material/69image、0.008节点缩放、切线、sampler、
+MASK cutoff保留；不新增补光或材质覆盖。模型许可按上游CryEngine Limited License
+Agreement及原署名，不继承three.js MIT。原文件/派生产物仅本地，逐文件SHA和
+具体URL见lock，工具差异/实际输出见示例assets/SOURCE与scene-info。
+
+three.js `ea074ee9d4118fd31d3ab3ec6bfecf1d39e6ed98` 的
+`examples/webgl_lightprobes_sponza.html::init/getSponzaModelURL`仅用于确定模型和
+初始相机；不复制LightProbeGrid、烘焙、多跳或three运行时。SCGI保留现有Local/Reference
+来源和R12限制，不称LightProbe算法adoption，也不称three示例画质等价。
+Bistro共享VSM/XeGTAO/SSSR默认值直接复用；SCGI balanced transport配完整模型有界工作域，
+Gather默认关。现有Spark固定revision与local-evaluation许可不变，静态build不暗带评估shader。
+
+集成中修复ReusableGeometryProducts存储后的producer ready lease遗漏，保持成功/失败/取消
+闭包；staging上传按size class及完成缓存上界管理，不删GPU工作。Scene withdrawal仅提交
+时丢弃未提交patch，abort保持重试。实际运行失败、容量/成本、画面和生命周期结果只读
+[示例记录](../../examples/integrated/sponza/README.md#validation)，不由本账本提升性能或
+全场物理画质声明。
+
+
+### 2026-11-01 SCGI R13 执行架构复审提案
+
+用户本轮只授权设计；新kernel/ownership尚未实施。唯一提案为[SCGI设计§18](../design/eengine-scgi-reconstruction-2026-10.md#18-r13-提案scgi执行架构复审与重构2026-11-01)，实施单元及新鲜研究只读[执行§19](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#19-r13-执行架构重构提案2026-11-01)。旧parent-return为Local，不可因早期“RadeonRays Adapt”措辞认定源执行结构/成本已保留。此次读取的源文件及SHA256在`.local/research/scgi-execution-review-2026-11-01/manifest.json`，不是产品依赖；Unity旧pin文件重新SHA核对。
+
+| 源码 / revision / license | 具体输入→阶段→输出 | 本地owner/拟消费、保留与差异 / 状态 |
+| --- | --- | --- |
+| [RadeonRays](https://github.com/GPUOpen-LibrariesAndSDKs/RadeonRays_SDK/tree/c8890b96b1f976bedd2cd280cc170dff5d655e0a) `c8890b96b1f976bedd2cd280cc170dff5d655e0a` / MIT，既有builder Bullet notice不变 | `src/core/src/dx/kernels/top_level_intersector.hlsl::TraceRays/PushStack/PopStack`、`intersector.hlsl::TraceRays`、`intersector_common.hlsl::IntersectInternalNode`：rays+child-pair BVH→near-first/LDS热栈/storage spill/TLAS sentinel/closest或any→hit；`fallback_intersector.cpp` dispatch与scratch核对 | **Planned Adapt**→新`ScgiQueryExecution`内部栈kernel→Estimator/Gather。保完整far-child continuation和checked spill；arena offsets替代NonUniformResourceIndex，WG64/16热槽、按TLAS+BLAS各64深度总上界分配，不照搬64全局槽。完整MASK/finite/unknown/stable tie和严格0-direction为本地能力/数值约束；不复制safe_invdir小方向epsilon或D3D封装。新实现/CPU-WGSL/新production验证未发生，不提升adoption |
+| Unity Graphics `a7e4c051d256a781ab362c64316b125a1e104694` / UCL，沿既有链接 | `SurfaceCache.cs::Estimate`一次PatchCapacity dispatch，`Estimation.hlsl::Estimate`只跳未使用slot；`PathTracing`closest/sun/previous patch；`Compute/RayQuerySoftware`shared stack+spill；`TraceRayAndQueryHit`ForceOpaque | **Reference only**→真实all-active工作域与source核对。不可把上游compute路径说成必须硬件RT，也不可移植专用MaterialPool/ForceOpaque删本地MASK。UCL不复制/逐行翻译；当前Local完整候选/identity/NEE/previous-only差异明列设计 |
+| [TinyBVH](https://github.com/jbikker/tinybvh/tree/c9be3103cc9693b456b0a0353927c11cac7d710f) `c9be3103cc9693b456b0a0353927c11cac7d710f` / MIT | `kernels/traverse_tlas.cl::traverse_tlas/isoccluded_tlas`：实例直接BLAS descriptor→object traversal；`traverse_bvh4.cl/traverse_cwbvh.cl`节点量化/宽遍历比较 | **Reference**→shard-aware leaf/ref与canonical AS页组织；不复制高位打包身份/CL指针/框架。BVH4/CWBVH不是已移植也不是本轮必选，完整量化/转换/边界闭包成本未知，先利用现有binary child bounds |
+| [pbrt-v4](https://github.com/mmp/pbrt-v4/tree/b4ce9687e6c695f5582997c61b0c66cf064bdb4a) `b4ce9687e6c695f5582997c61b0c66cf064bdb4a` / Apache2.0 | `src/pbrt/wavefront/aggregate.{h,cpp}::IntersectClosest/IntersectShadow`、`workitems.h`、`gpu/optix/aggregate.cpp`：typed whole-domain ray queues→closest/material和shadow不同consumer | **Reference**→有限大slice的GPU实际数量、单次accepted binning、专用visibility输出。不能称PBRT WebGPU port，不移植OptiX/CUDA/medium/full pathtracer；保R12已选NEE/PDF而非恢复Unity pool重连 |
+| [WickedEngine](https://github.com/turanszkij/WickedEngine/tree/df44c3db4c4927492bc9c791eac715d98d7ed091) `df44c3db4c4927492bc9c791eac715d98d7ed091` / MIT | `WickedEngine/shaders/surfel_coverageCS.hlsl`共同base cell投票→shared候选cache→溢出tail完整读取，`ShaderInterop_SurfelGI.h`、`surfel_denoiseCS.hlsl` output-side隔离 | **Reference**→半场共同cell map协作/Native halo候选；本地96B support/cell occupancy是Local read-view，不是surfel port。原16bin/候选顺序/11lane/plane/SH不变；不带更新稀疏化、ray预算削减、HDR clamp、额外屏幕history/a-trous。收益需含producer/barrier的frozen验证；未采用 |
+| [GPUWeb](https://github.com/gpuweb/gpuweb/blob/4e829b310ba7381034b93b974eb1a6aabfb464f7/spec/index.bs) `4e829b310ba7381034b93b974eb1a6aabfb464f7` / W3C Software and Document License | `GPUFeatureName`、`GPUComputePassEncoder.dispatchWorkgroupsIndirect`、supported limits/usage scope | **Specification reference**：所核规范不暴露hardware ray tracing或GPU可变command list；不同consumer的绑定/SSBO/INDIRECT互斥与barrier约束真实清点，不凭HLSL表达假设浏览器支持。不是API实现依赖 |
+
+canonical AS pages（删除逐shard源buffer与arena重复常驻）、直接16B instance×shard leaf reference、descriptor sidecar、frame-only hot support/occupancy、immutable参数slab/role组与完整coarse timing均是 **Local integration / Planned**。源使用的显式栈及child-pair检验应优先忠实Adapt，不因本地更熟悉parent遍历而另写近似；任何算法/质量变化必须另获确认。实测只证明原链batch执行与同工作计数，未证明新stack、新AS页或新read-view盈利。
+
+
+#### R13-Q 实际切换（2026-11-02）
+
+Q已实现，完整验证/失败/成本只维护[执行§19.6](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#196-r13-q-实施收口2026-11-02)。RadeonRays `c8890b96b1f976bedd2cd280cc170dff5d655e0a` / MIT的`top_level_intersector.hlsl::TraceRays/PushStack/PopStack`和`intersector_common.hlsl::IntersectInternalNode`→`shaders/scgi_query_scene.ts` child-pair near-first/sentinel、`scgi_query_stack.ts` checked hot block/spill→`ScgiQueryExecution`→Estimator/Gather。该内核现为**Adapt implemented / targeted real-GPU validated**，不是整个RadeonRays框架或正式性能资格；保留MIT notice。WG64、两树64-depth的136slot、严格零方向/finite/稳定tie/精确MASK是明确适配，未暗删donor必要continuation。生产同一stack函数的深度1..136/overflow/partial refill穷举与独立求交、全部consumer实链已运行。
+
+canonical AS页/OffsetAllocator范围、16B instance×shard ref（同TLAS buffer尾表，不覆写bounds）、descriptor/page scratch、64B transport、phase shadow/immutable slab是**Local integration implemented**；TinyBVH/pbrt仍仅Reference，Unity仍UCL Reference only。support读布局/occupancy/合作重建尚未采用，不能由Q的数字提升S来源状态。

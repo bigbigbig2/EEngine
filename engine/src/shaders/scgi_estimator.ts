@@ -209,9 +209,9 @@ fn sample_number(lane: u32) -> u32 {
 }
 fn sample_active(lane: u32) -> bool { return lane < atomicLoad(&estimate[7u]); }
 fn add_radiance(path: u32, value: vec3f, index: u32) {
-  let next = ev(path + 56u) + value;
+  let next = ev(path + 4u) + value;
   if (!finite3(value) || !finite3(next)) { fail(index, 5u); return; }
-  storev(path + 56u, next);
+  storev(path + 4u, next);
 }
 fn add_sh(index: u32, radiance: vec3f, direction: vec3f, weight: f32) {
   if (!finite3(radiance) || !finite3(direction)) { fail(index, 5u); return; }
@@ -223,28 +223,20 @@ fn add_sh(index: u32, radiance: vec3f, direction: vec3f, weight: f32) {
     storev(at + term * 3u, value);
   }
 }
-fn identity_for(lane: u32) -> array<u32, 16> {
-  let instance = batch[RESULT + lane * 8u + 4u];
+fn path_lane(path: u32) -> u32 { return (path - PATHS) / ${ABI.pathStride / 4}u; }
+fn hitv(path: u32, word: u32) -> vec3f {
+  return hits[path_lane(path) * 6u + word / 4u].xyz;
+}
+fn hitf(path: u32, word: u32) -> f32 {
+  return hits[path_lane(path) * 6u + word / 4u][word % 4u];
+}
+fn path_identity(path: u32) -> array<u32, 16> {
+  let instance = atomicLoad(&estimate[path + 9u]);
   let item = source[instance];
-  let geometry = bitcast<vec4u>(hits[lane * 6u + 4u]);
+  let geometry = bitcast<vec4u>(hits[path_lane(path) * 6u + 4u]);
   let revision = native[native[0u] + item.material_handle * 8u + 5u];
   return primary_surface_identity(scgi_receiver_lineage(&receivers, instance),
     item, geometry.x, geometry.y, geometry.z, revision);
-}
-fn save_hit(path: u32, lane: u32) {
-  // 0..23 Native hit (includes geometric normal/error), 24..31 query result,
-  // 32..47 exact semantic identity. Higher lanes are phase-owned metadata.
-  for (var item = 0u; item < 6u; item++) {
-    let value = bitcast<vec4u>(hits[lane * 6u + item]);
-    for (var channel = 0u; channel < 4u; channel++) {
-      atomicStore(&estimate[path + item * 4u + channel], value[channel]);
-    }
-  }
-  for (var item = 0u; item < 8u; item++) {
-    atomicStore(&estimate[path + 24u + item], batch[RESULT + lane * 8u + item]);
-  }
-  let identity = identity_for(lane);
-  for (var item = 0u; item < 16u; item++) { atomicStore(&estimate[path + 32u + item], identity[item]); }
 }
 ${scgiPreviousIrradianceWgsl(plan)}
 ${scgiCacheRequestWgsl(plan)}
@@ -336,8 +328,8 @@ fn hemisphere_rays(@builtin(global_invocation_id) id: vec3u) {
   let sample = cohort_sample(cohort, sample_number(id.x), 0u);
   let direction = cone(sample, wv(patch_at + 4u), 0.0);
   let path = PATHS + id.x * ${ABI.pathStride / 4}u;
-  storev(path + 48u, direction);
-  storev(path + 56u, vec3f(0.0));
+  storev(path + 0u, direction);
+  storev(path + 4u, vec3f(0.0));
   write_ray(id.x, offset_origin(wv(patch_at), wv(patch_at + 4u), patch_error(patch_at)), direction, settings.ray_distance, 0u);
   atomicAdd(&estimate[3u], 1u);
 }
@@ -347,8 +339,8 @@ fn hemisphere_hits(@builtin(global_invocation_id) id: vec3u) {
   if (!sample_active(id.x)) { return; }
   let status = batch[RESULT + id.x * 8u + 3u];
   let path = PATHS + id.x * ${ABI.pathStride / 4}u;
-  atomicStore(&estimate[path + 53u], status);
-  atomicStore(&estimate[path + 55u], index);
+  atomicStore(&estimate[path + 8u], status);
+  atomicStore(&estimate[path + 10u], index);
   atomicAdd(&estimate[COHORTS + index * 24u + 12u], 1u);
   if (status > 1u) { fail(index, status); return; }
   if (status == 1u) {
@@ -357,16 +349,16 @@ fn hemisphere_hits(@builtin(global_invocation_id) id: vec3u) {
     if (bitcast<u32>(settings.ray_distance) != 0x7f800000u) { fail(index, 2u); return; }
     var radiance = vec3f(0.0);
     if (settings.environment_mode != 0u) {
-      radiance = sample_native_environment_mip(environment, ev(path + 48u), 0u) * settings.environment_scale;
+      radiance = sample_native_environment_mip(environment, ev(path + 0u), 0u) * settings.environment_scale;
     }
     add_radiance(path, radiance, index);
     return;
   }
-  save_hit(path, id.x);
-  var radiance = ev(path + 4u);
+  atomicStore(&estimate[path + 9u], batch[RESULT + id.x * 8u + 4u]);
+  var radiance = hitv(path, 4u);
   if (settings.multi_bounce != 0u) {
     let irradiance = previous_irradiance(path, atomicLoad(&scratch[UPDATES + index]));
-    radiance += ev(path) * ef(path + 7u) * irradiance;
+    radiance += hitv(path, 0u) * hitf(path, 7u) * irradiance;
   }
   add_radiance(path, radiance, index);
 }
@@ -405,10 +397,10 @@ fn directional_incident(path: u32, directional: u32) -> mat2x3f {
     } else {
       let light = ${SPOT.marshalling_method_read}(&database, index);
       color = light.color; radius = light.radius; range = light.distance;
-      let from_light = normalize(ev(path + 12u) - light.position);
+      let from_light = normalize(hitv(path, 12u) - light.position);
       color *= light_get_spot_attenuation(light.coneCos, light.penumbraCos, dot(light.direction, from_light));
     }
-    let delta = punctual_position(at) - ev(path + 12u);
+    let delta = punctual_position(at) - hitv(path, 12u);
     let distance = length(delta);
     if (!(distance > 0.0)) { return mat2x3f(vec3f(0.0, 1.0, 0.0), vec3f(0.0)); }
     let pdf = ef(at + 2u) / ef(1u);
@@ -416,7 +408,7 @@ fn directional_incident(path: u32, directional: u32) -> mat2x3f {
   }
   if (directional == 1u && settings.physical != 0u) {
     return mat2x3f(normalize(physical.sun_direction_world),
-      atmosphere_sun_irradiance(ev(path + 12u), physical, transmittance, atmosphere_sampler));
+      atmosphere_sun_irradiance(hitv(path, 12u), physical, transmittance, atmosphere_sampler));
   }
   let index = directional - 1u - settings.physical;
   let page_index = index / ${DIRECTIONAL.elements_per_page}u;
@@ -428,8 +420,8 @@ fn directional_incident(path: u32, directional: u32) -> mat2x3f {
   let light = ${DIRECTIONAL.marshalling_method_read}(&database, index);
   return mat2x3f(-light.direction, light.color);
 }
-// A finite shadow window flattens path x directional. Candidate order stays
-// immutable; only query slots are compacted. Each candidate owns its RGB.
+// One immutable semantic light phase at a time. Compaction only changes
+// query tickets; each path keeps its logical sample and ordered Lo accumulation.
 var<workgroup> shadow_prefix: array<u32, 64>;
 var<workgroup> shadow_base: u32;
 @compute @workgroup_size(1)
@@ -439,26 +431,23 @@ fn shadow_reset() {
 }
 @compute @workgroup_size(64)
 fn shadow_rays(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) li: u32) {
-  let directions = 1u + settings.physical + settings.directional_count;
-  let total = atomicLoad(&estimate[7u]) * directions;
-  let flat = settings.shadow_window + id.x;
-  let candidate_valid = id.x < CAPACITY && flat < total;
-  let path_lane = flat / max(directions, 1u);
-  let directional = flat % directions;
+  let candidate_valid = sample_active(id.x);
+  let path_lane = id.x;
+  let directional = settings.shadow_window;
   let path = PATHS + path_lane * ${ABI.pathStride / 4}u;
   var queued = false;
   var incident = mat2x3f(vec3f(0.0, 1.0, 0.0), vec3f(0.0));
   if (candidate_valid) {
     storev(SHADOW + id.x * 4u, vec3f(0.0));
-    if (atomicLoad(&estimate[path + 53u]) == 0u) {
+    if (atomicLoad(&estimate[path + 8u]) == 0u) {
       incident = directional_incident(path, directional);
-      let cosine = max(0.0, dot(ev(path + 8u), incident[0]));
-      let radiance = ev(path) * ef(path + 7u) * incident[1] * cosine;
+      let cosine = max(0.0, dot(hitv(path, 8u), incident[0]));
+      let radiance = hitv(path, 0u) * hitf(path, 7u) * incident[1] * cosine;
       let index = sample_index(path_lane);
       if (!finite3(incident[0]) || !finite3(incident[1]) || !finite3(radiance)) {
         fail(index, 5u);
       } else if (cosine > 0.0 && any(radiance != vec3f(0.0))) {
-        if ((atomicLoad(&estimate[path + 15u]) & 4u) == 0u) {
+        if ((bitcast<u32>(hitf(path, 15u)) & 4u) == 0u) {
           storev(SHADOW + id.x * 4u, radiance);
         } else { queued = true; }
       }
@@ -479,13 +468,13 @@ fn shadow_rays(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocati
     let ticket = shadow_base + shadow_prefix[li] - 1u;
     if (ticket >= CAPACITY) { atomicStore(&estimate[24u], 1u); return; }
     atomicStore(&estimate[SHADOW_MAP + ticket], id.x);
-    let origin = offset_origin(ev(path + 12u), ev(path + 20u), ef(path + 23u));
+    let origin = offset_origin(hitv(path, 12u), hitv(path, 20u), hitf(path, 23u));
     var direction = incident[0];
     var distance = settings.ray_distance;
     if (directional == 0u) {
       let delta = punctual_position(selected_punctual(path)) - origin;
       let endpoint_distance = length(delta);
-      distance = max(0.0, endpoint_distance - ef(path + 23u));
+      distance = max(0.0, endpoint_distance - hitf(path, 23u));
       direction = delta / max(endpoint_distance, 1.17549435e-38);
     }
     write_ray(ticket, origin, direction, distance, 1u);
@@ -504,37 +493,29 @@ fn shadow_count() {
 fn shadow_hits(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= min(atomicLoad(&estimate[6u]), CAPACITY)) { return; }
   let candidate = atomicLoad(&estimate[SHADOW_MAP + id.x]);
-  let directions = 1u + settings.physical + settings.directional_count;
-  let flat = settings.shadow_window + candidate;
-  let path_lane = flat / directions;
+  let path_lane = candidate;
   let path = PATHS + path_lane * ${ABI.pathStride / 4}u;
   let index = sample_index(path_lane);
   let status = batch[RESULT + id.x * 8u + 3u];
   if (status > 1u) { fail(index, status); return; }
-  let directional = flat % directions;
+  let directional = settings.shadow_window;
   if (status == 0u) {
     if (directional == 0u) { atomicAdd(&estimate[21u], 1u); }
     return;
   }
   if (directional != 0u && bitcast<u32>(settings.ray_distance) != 0x7f800000u) { fail(index, 2u); return; }
   let incident = directional_incident(path, directional);
-  let radiance = ev(path) * ef(path + 7u) * incident[1] * max(0.0, dot(ev(path + 8u), incident[0]));
+  let radiance = hitv(path, 0u) * hitf(path, 7u) * incident[1] * max(0.0, dot(hitv(path, 8u), incident[0]));
   storev(SHADOW + candidate * 4u, radiance);
   if (directional == 0u) { atomicAdd(&estimate[22u], 1u); }
 }
 @compute @workgroup_size(64)
 fn shadow_reduce(@builtin(global_invocation_id) id: vec3u) {
   if (!sample_active(id.x)) { return; }
-  let directions = 1u + settings.physical + settings.directional_count;
-  let first = max(id.x * directions, settings.shadow_window);
-  let end = min((id.x + 1u) * directions, settings.shadow_window + CAPACITY);
-  if (first >= end) { return; }
   let path = PATHS + id.x * ${ABI.pathStride / 4}u;
   let index = sample_index(id.x);
   if (atomicLoad(&estimate[24u]) != 0u) { fail(index, 5u); return; }
-  for (var flat = first; flat < end; flat++) {
-    add_radiance(path, ev(SHADOW + (flat - settings.shadow_window) * 4u), index);
-  }
+  add_radiance(path, ev(SHADOW + id.x * 4u), index);
 }
 @compute @workgroup_size(64)
 fn sample_reduce(@builtin(global_invocation_id) id: vec3u) {
@@ -546,7 +527,7 @@ fn sample_reduce(@builtin(global_invocation_id) id: vec3u) {
   for (var flat = first; flat < end; flat++) {
     let path = PATHS + (flat - settings.window) * ${ABI.pathStride / 4}u;
     let weight = 2.0 * PI / f32(samples);
-    add_sh(index, ev(path + 56u), ev(path + 48u), weight);
+    add_sh(index, ev(path + 4u), ev(path + 0u), weight);
   }
 }
 @compute @workgroup_size(64)
@@ -603,8 +584,9 @@ export function scgiPreviousIrradianceWgsl(plan: ScgiAllocationPlan): string {
   return /* wgsl */ `
 fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
   atomicAdd(&estimate[16u], 1u);
-  let position = ev(path + 12u);
-  let normal = ev(path + 20u);
+  let identity = path_identity(path);
+  let position = hitv(path, 12u);
+  let normal = hitv(path, 20u);
   let bin = vec2i(scgi_bin_coordinate(normal));
   if (settings.previous_valid != 0u && previous[15u] == 0u && previous[1u] == atomicLoad(&world[1u]) &&
       previous[2u] == atomicLoad(&world[2u]) && previous[4u] == settings.lighting_epoch &&
@@ -617,7 +599,7 @@ fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
       let origin = bitcast<vec3i>(vec3u(atomicLoad(&world[40u + c * 4u]), atomicLoad(&world[41u + c * 4u]), atomicLoad(&world[42u + c * 4u])));
       var irradiance = vec3f(0.0);
       var total = 0.0;
-      let sh = vec4f(Y0, Y1 * ev(path + 8u));
+      let sh = vec4f(Y0, Y1 * hitv(path, 8u));
       for (var neighbor = 0u; neighbor < 27u; neighbor++) {
         let coordinate = center + vec3i(i32(neighbor % 3u) - 1, i32((neighbor / 3u) % 3u) - 1, i32(neighbor / 9u) - 1);
         let relative = coordinate - origin;
@@ -656,7 +638,7 @@ fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
           var compatible = true;
           for (var i = 0u; i < 12u; i++) {
             compatible = compatible && (!scgi_support_identity_lane(i) ||
-              atomicLoad(&world[patch_at + 8u + i]) == atomicLoad(&estimate[path + 32u + i]));
+              atomicLoad(&world[patch_at + 8u + i]) == identity[i]);
           }
           if (!compatible) { continue; }
           let weight = (1.0 - d2) * (1.0 - d2);
@@ -675,16 +657,16 @@ fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
       }
     }
   }
-  atomicAdd(&estimate[COHORTS + atomicLoad(&estimate[path + 55u]) * 24u + 20u], 1u);
+  atomicAdd(&estimate[COHORTS + atomicLoad(&estimate[path + 10u]) * 24u + 20u], 1u);
   var request: array<u32, 28>;
   for (var i = 0u; i < 3u; i++) {
     request[i] = bitcast<u32>(position[i]);
     request[4u + i] = bitcast<u32>(normal[i]);
   }
-  request[3u] = bitcast<u32>(ef(path + 23u));
-  request[7u] = scgi_receiver_physical(&receivers, atomicLoad(&estimate[path + 28u]));
-  for (var i = 0u; i < 12u; i++) { request[8u + i] = atomicLoad(&estimate[path + 32u + i]); }
-  for (var i = 0u; i < 4u; i++) { request[24u + i] = atomicLoad(&estimate[path + 44u + i]); }
+  request[3u] = bitcast<u32>(hitf(path, 23u));
+  request[7u] = scgi_receiver_physical(&receivers, atomicLoad(&estimate[path + 9u]));
+  for (var i = 0u; i < 12u; i++) { request[8u + i] = identity[i]; }
+  for (var i = 0u; i < 4u; i++) { request[24u + i] = identity[12u + i]; }
   request[21u] = 1u;
   scgi_append_bounce_request(request, source_patch);
   return vec3f(0.0);

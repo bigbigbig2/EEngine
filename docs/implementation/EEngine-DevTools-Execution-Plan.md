@@ -45,7 +45,7 @@ verifies:
     - examples/shared/devtools-host.ts
     - examples/integrated/bistro-texture-compression/main.ts
     - examples/integrated/dungeon-warkarma-texture-compression/main.ts
-    - examples/integrated/dungeon-warkarma-texture-compression/frame-pacing.ts
+    - examples/shared/frame-pacing.ts
     - examples/tests/dungeon-frame-pacing.test.mjs
     - examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked/scene.materials.json
     - validation

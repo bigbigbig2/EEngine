@@ -6,6 +6,8 @@ verifies:
     - docs/design/eengine-scgi-reconstruction-2026-10.md
     - docs/reviews/eengine-scgi-cornell-diagnosis-2026-10-31.md
     - docs/porting/renderer.md
+    - validation/labs/sponza
+    - examples/integrated/sponza
     - engine/src/render/gi
     - engine/src/render/program
     - engine/src/render/pipeline/RendererCore.ts
@@ -547,3 +549,62 @@ engine和全examples typecheck、新鲜test build、33直接SCGI合同通过。G
 
 
 R12终审：删除退休pool阶段的host参数key和window_count分支，单production只剩hemi窗口/真实shadow窗口；128B uniform的旧lane明确reserved，不造旧profile桥。精确同语义的新鲜build后estimator93提交与完整production29帧重跑通过，10直接相关host合同再验通过；其余未受影响GPU结果不重复冒称新覆盖。固定参考输入生成器复现全部290triangle逐值一致，独立C++重新编译/运行84点262144方向与修正truth逐值一致0。新增diagnostic README给出fixed/reference/search复现命令；raw/candidate数据仍不提交。
+
+
+## 19. R13 执行架构重构提案（2026-11-01）
+
+### 19.1 本轮交付与授权边界
+
+用户授权“重新审查并设计完整方案”，明确不调用设计skill、不使用子agent、不降采样/关闭效果。本轮只改设计/执行/来源记录与独立诊断，不修改生产shader、preset、Renderer或资产。实际实施必须取得后续授权；该段为提案时事实；后续R13-Q授权与实施结果见§19.6，R13-S另获连续授权。方案唯一依据是[设计§18](../design/eengine-scgi-reconstruction-2026-10.md#18-r13-提案scgi执行架构复审与重构2026-11-01)，原R4-R12结果/失败/残余质量不改写为通过。
+
+复审基线`bc50a6398d1328c959c13d8373aa3defaf910293`+当前Sponza工作树。已读直接生产owner：Estimator/Layout、QueryScene/Arena/Blas/Traversal/RayCount/HitWork/RouteWork、BvhBuild/Layout、Cache/Runtime/Invalidation、Filter/Anchors/NativeWindow、Gather、NativeSurface/ExecutionBins、GpuQueryMaterialPublication、GraphicsContext、VT，以及直接shader与source ledger。没有因文件名跑无关测试或修旧ABI。
+
+### 19.2 新鲜研究与验证事实
+
+- 复用同日完整Sponza测量：原全需求720p GPU407.90ms、query289.28ms、hemi_hits38.16ms、A1/lookup22.7ms；逐pass诊断与原失败保[性能报告](../performance/2026-11-01-sponza-integrated-audit.md)。不再重复长warm作为设计前置。
+- 重新获取固定RadeonRays intersector/common/top-level与license、TinyBVH TLAS/BVH4/CWBVH与license、pbrt aggregate/workitems/OptiX与license、Wicked coverage/interop/denoise与license；Unity既有pin研究文件SHA逐项核对。manifest在`.local/research/scgi-execution-review-2026-11-01/manifest.json`。没有构建或测量上游工程，没有提升adoption。
+- 新鲜GPU作业`execution-review-rays`：原完整Sponza130帧warm后冻结21556条真实ray，分别B1024/8192/32768，含同样diagnostic route计数、8轮轮换去首轮。GPU median110.7048/26.795456/23.904256ms；25398 route invocations、6637709 node-loop、133213triangle、1212coverage tests每组完全相同；18959实际hit的全部96B Native和全部result逐位一致。1arena/144shard/2coverage route/3program bins，证据只限closest链/此冻帧/未满VT需求，不证明shadow或新stack。
+- `.local/validation/sponza-perf-execution-review-rays/result.json` passed，page/GPU errors空；textureOwnerZero true、geometry total0、完整ResourceAccounting0。末GPU86C/1845MHz、thermal flag Not Active仅末采样，不是全程热稳。独立server5194/隔离Chrome退出，不触碰用户浏览器。
+- 源码+旧稳态账本确认static BLAS51451132B和copied shared arena51483648B同时保留。它是新设计内存项，不宣称已测出对帧时的独立贡献。
+
+### 19.3 授权后单元与停止点
+
+| 单元 | 连贯交付/全部consumer | 必须删除/替换 | 验证与收口 |
+| --- | --- | --- | --- |
+| R13-Q：完整query与transport执行闭包 | typed大域slice/逻辑ID/确定性reduce；RadeonRays binary显式栈+完整MASK/finite shadow；shard TLAS leaf直ref；canonical AS pages+candidate/refit/lease；Estimator与Gather所有query种类同切；FrameGraph/capacity/错误/提交/退休 | parent-return/descriptor搜索续链、old QueryBatch/Traversal所有consumer、240B重复path、per1024全流水线、static BLAS双常驻副本、窗口immutable Map组；不保运行时A/B | 源kernel→本地source map；冻结closest/阴影/geometry/Native/feedback集合、deep stack/溢出证明、多arena/MASK/tie、fixed-N/raw/serial/abort、canonical页cold/update/retire；新鲜build后真实Sponza与Gather/多View/取消；单元末报告成本，停在R13-S前 |
+| R13-S：支持搜索/重建执行闭包 | 96B support读产品、当前cell occupancy、统一完整候选helper；seed/continuation/A1/field/debug统一支持读取，Gather继续消费同field，不加新的world binding；Native正常tile halo；确有收益的合作map读取候选 | scattered304B身份先读、多reader重复变体、逐窗新groups；保原数学，不删任何资格/tap/radius/历史 | 同frozen world/anchor/paths逐bit、全部11lane/薄面/接缝/HDR/valid-zero；producer+consumer总时间及0/50/100%cell/demand，原fixed点/move/stop/全route；read-view/occupancy/合作候选各自含producer不盈利则不采用，不留下常规高税/双production owner；停在R13-I前 |
+| R13-I：完整集成/宿主观测与资格 | 稳态同步prepare/immutable slab/role组缓存；有界coarse全GPU计时+完整accounting；原Sponza/Cornell/全部直接consumer/resize与资源峰值 | 假CPU即时调用解释、漏SCGI GPU总数解释、GraphicsContext枚举冒充total；不扩大VT owner职责 | 冷/满VT/满cache/运动、Gather开关/多View、scene switch/release/reload、abort/retry/loss/recovery、720/1080能力；同输入局部和同条件全链分别报告；原1080 resize OOM未通过不得关单；结束后停在后续模块边界 |
+
+R13-Q虽较大，但query owner不能先让Estimator用新query而Gather保旧query。内部可先独立完整构建/编译/冻结验证，再原子切所有production消费者；稳定边界只有一套ownership。不把AS重复去除变成仓库通用allocator重构，不为恢复旧测试增加adapter。R13-S不以“先恢复源4/6/2tap”通过性能；若本地支持表示不能以同数学达到成本目标，提交具名替代表示及独立质量证据，再由用户确认，不自动换算法。
+
+### 19.4 验证顺序与失败合同
+
+实施开发中仅需编译/小oracle；Q/S各自产品连通后集中审查和少量相关语义/生命周期验证，最终I统一完整场景。GPU作业串行，不每patch全Renderer跑一轮。保原始失败，按validation/能力/数值/画质/成本/环境分类；不因为更快就放宽coverage、物理miss、身份、normal/LOD或HDR断言。
+
+Frozen执行等价与现场性能分开：栈改变遍历顺序要求closest stable tie，不把anyHit任意endpoint当稳定identity；纯重排/布局逐bit，同浮点公式变化先独立f64说明合法边界差异。新场景query feedback必须保集合和unknown语义，不以减少query纹理需求作弊。hot支持mask producer/shadow scatter/参数copy/clear均算完整GPU成本，不只测节省的kernel。
+
+正式热稳全Renderer P50/P95仍未完成；探索成本在真实场景先报告，不以预算有界宣称速度改善。固定K/N/同sampling response/完整能力不动；依能力更小T可以完整多slice drain，不是降低quality。32MiB transport预算需详细resource/descriptor planner证明，极大Program/arena/View/Gather/旧新transition另账，不作4GB保证。
+
+### 19.5 本轮文档/诊断收口
+
+本轮把设计纳入现有唯一SCGI设计§18、步骤和实际研究纳入本文§19、来源映射纳入renderer账本；没有新增第二套current设计/执行authority，也没有把domains事实改为新架构。诊断新增可选完整route计数与32768全域replay，不改变默认2-size复现；语法/格式、manifest SHA、引用/本地链接和成功artifact release断言集中核对。无生产实现变化，所以不重复生产typecheck/build/test或旧GPU oracles；新stack/AS/page/read-view尚未编码，相关性能/正确性只能在后续授权实施验证。
+
+
+### 19.6 R13-Q 实施收口（2026-11-02）
+
+用户随后明确授权完整Q、全部consumer同切，不减采样/关效果；2026-11-02继续授权Q提交后实施S，官网原型`prototypes/`属于用户、不纳入提交。生产唯一query接口为`ScgiQueryExecution`，Estimator closest/visibility、Gather geometry-only/visibility及直接诊断/测试统一消费；旧`ScgiQueryBatch.ts`删除。`ScgiQueryTraversal`现为新owner内部的阶段编码器，不保parent-return或旧query fallback。
+
+- RadeonRays固定pin的near-first child-pair/explicit far stack移植到`scgi_query_scene.ts`和`scgi_query_stack.ts`：WG64、每lane16热槽、136-word checked storage spill与TLAS sentinel；严格zero-direction/finite/parametric t、MASK和stable tie原样。真实GPU穷举64lane×depth1..136的push/pop/partial refill/overflow/empty；额外第137次push明确拒绝，不覆写。合法两棵depth64树的pending far≤128＋sentinel，136留裕量；错误不是physical miss。
+- `ScgiQueryBlas`复用既有OffsetAllocator，device canonical page拥有稳定descriptor/node/triangle范围；仅submitted精确cut/Product来源可共享，末lease/fence后退回，无idle payload cache。`GpuScene.queryGeometryKeys(command)`从同一admitted CPU shadow构建完整instance×shard域，不读GPU、不按可见实例裁剪；GPU仍做material/active/domain资格与实际count。TLAS保存完整16B叶ref，world bounds来自shard root；材质阶段直接descriptor+page scratch，删除搜索和分块顺扫。一个有界shared build hierarchy按实际header/nodes/links/references发布；build-only资源在build fence后退休。
+- Native hit只保一份96B，path240→64B，完整semantic identity仅continuation需要时从publication恢复；closest ray/result随后被visibility复用。每光源phase≤T候选、GPU压紧ticket、logical path/sample不变，逐phase/逐sample原序加法。无punctual snapshot不发假phase，CDF只在revision/采样策略变化时更新；abort不提交key。Runtime删除无人消费的ray/result/payload预留，只留64B cache/seed args。`batchRays=0`为公开auto（默认与quality preset均auto），正值仍是物理ceiling；不是改N或selected数。SponzaT32768、transport实算28248560B，1closest＋1太阳visibility、保守42encoded dispatch预算；没有宣称所有profile都受32MiB硬总额保证。
+- Estimator用一次immutable parameter slab＋ordered copies与有限publication-role组缓存，不再逐window Map/group；FrameGraph导入真实scratch/cache args/transport。Gather复用同执行器及串行stack scratch，保全部D/Gram/signed residual/history。
+
+**验证**：engine fresh `build:test`、Sponza typecheck/build通过；31项直接SCGI合同/生命周期通过。真实GPU Query（137ray、81层MASK、multi-Product/multi-arena/tie/empty/overflow/update/refit/abort）、Estimator（fixed-N、非整除slice、NEE、HDR/normal/unknown/serial）、Gather、continuation24case（最大误差1.04063e-7）、production29frame（含resize/abort/loss/recovery）通过。最后stack提取仅共享同一生产函数，fresh build后Query深栈+全query重跑通过。`.local/r13-q-*.json`保原始结果。
+
+Sponza隔离Chrome/独立5194、原262267tri/25material/69image与所有默认效果：`sponza-perf-r13-q-720-full`完整需求1314frame settled，GPUspan P50/P95=93.4325/243.1549ms，wall107.457ms、5s47提交约9.01FPS；203pass/276dispatch/99copy，query标签7pass合计P50=9.654ms、hemisphere_hits12.081ms、A1=12.368ms、lookup10.453ms。旧记录407.90/416.28ms、1740pass/1813dispatch/845copy仅作探索跨run对照；未做同热稳交错A/B，长尾仍明显，不提升正式PERF等级。canonical page52470016B，query总54083344B（旧106130884B），包含未用page容量，非只报live payload。剩余支持搜索明确交S，不隐瞒9FPS仍未达到实时目标。
+
+`r13-q-720-retry-freecommit`冻结21706真实ray：B1024/8192/32768的result和18918实际96B hit逐bit差异0，计数全相同25597routed/2053633node/136731triangle/1113coverage，GPUmedian36.9130/7.2202/3.97094ms。与旧21556ray输入不同，不能据此单独分配新stack提速或视为旧新等价；新shader数值由独立brute force/语义oracle验证。`sponza-r13-q-lifecycle-isolated`passed/errors空，覆盖GI切换、各debug、完整效果恢复、Gather、arcade/upper/motion、720/mobile resize、release/reload/cold cancel；texture/geometry/accounting最终0。画面已查看，阴影区偏暗/低频不均和有限收敛仍存在，不冒称画质全闭合。
+
+**原失败与修复/缺口**：保留reserved WGSL `ref`编译失败→改名；accepted helper参数错位导致unknown→修正并重跑；immutable slab缺COPY_SRC→修正并重跑。AS page size-class尾部不足多开整页→加最大shard有界slack、103332864→52470016B；descriptor独立小staging→一个uploadRegions。前三次Sponza冷启动CreateHeap OOM保留，系统当时commit余量不足1GB，修后更低分配仍失败，环境回升后同profile完整运行成功；不能追认前次通过或称OOM根因已完全关闭。既有1080 resize OOM仍未验证修复，归I。`scgi-query-cut`在fixture decoded-bounds校验、`scgi-query-vt`在旧TextureResidency fixture初始化先失败，均未到新query，不伪称通过、不为恢复旧fixture改生产。满16SSBO Native+VT实链由production与Sponza覆盖，专用fixture仍是明确缺口。
+
+Q没有support read-view/occupancy/合作候选或tap/数学改变；接下来仅按已授权S实施并独立裁决，停在I前。

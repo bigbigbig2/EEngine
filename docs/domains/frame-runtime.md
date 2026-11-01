@@ -26,7 +26,7 @@ verifies:
     - engine/src/render/lighting/LocalLightWorkGenerator.ts
     - engine/src/render/passes/fsr3/Fsr3PrepareInputsPass.ts
     - engine/src/render/environment/PhysicalSkyIblResources.ts
-    - examples/integrated/dungeon-warkarma-texture-compression/frame-pacing.ts
+    - examples/shared/frame-pacing.ts
     - engine/src/render/program/FrameProgram.ts
     - engine/src/render/RendererConfig.ts
     - engine/src/render/ao/AmbientOcclusionSettings.ts

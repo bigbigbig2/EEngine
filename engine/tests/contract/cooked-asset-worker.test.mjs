@@ -13,6 +13,8 @@ import {
 import { isPageIntegrityPreverifiedV1 } from "../../.test-dist/assets/geometry-product/GeometryProductV1.js";
 import { VirtualGeometryResidency } from "../../.test-dist/gpu/VirtualGeometryResidency.js";
 import { CookedAssetCredit } from "../../.test-dist/assets/codec/CookedAssetCredit.js";
+import { ReusableGeometryProducts } from "../../.test-dist/assets/geometry-product/ReusableGeometryProducts.js";
+import { MemoryWebGeometryPageSpillStoreV1 } from "../../.test-dist/assets/geometry-product/WebGeometryPageSpillStoreV1.js";
 
 globalThis.GPUBufferUsage ??= { STORAGE: 128, COPY_DST: 8 };
 
@@ -348,4 +350,85 @@ test("returned ready storage blocks new admission until consumption or cancellat
   assert.equal(credit.evidence().used.total, 256, "one full-size texture eventually gets its entire credit");
   large();
   assert.deepEqual(credit.evidence().used, { total: 0, encoded: 0, ready: 0 });
+});
+
+test("reusable content releases real Worker ready pages after durable put, failure and cancellation", async () => {
+  const f = await fixture();
+  const server = createServer((request, response) => {
+    const match = /^bytes=(\d+)-(\d+)$/u.exec(request.headers.range ?? "");
+    if (!match) return response.writeHead(400).end();
+    const start = Number(match[1]),
+      end = Number(match[2]);
+    response.writeHead(206, {
+      "content-length": end - start + 1,
+      "content-range": `bytes ${start}-${end}/${f.payload.length}`
+    });
+    response.end(f.payload.subarray(start, end + 1));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const preparation = new CookedAssetPreparation({
+    maxWorkers: 1,
+    createWorker: () => new DedicatedWorker()
+  });
+  const session = preparation.openSession();
+  const registration = { ...f.registration, url: `http://127.0.0.1:${server.address().port}/geometry` };
+  try {
+    for (const mode of ["success", "storage-failure", "identity-failure", "cancel"]) {
+      const store = new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 4 * 1024 * 1024 });
+      let released = 0;
+      let products;
+      const put = store.put.bind(store);
+      store.put = async (page) => {
+        assert(
+          preparation.evidence().credit.used.ready > 0,
+          "ready credit remains held throughout storage IO"
+        );
+        if (mode === "storage-failure") throw new Error("deliberate storage failure");
+        if (mode === "cancel") products.release();
+        return put(page);
+      };
+      products = new ReusableGeometryProducts(
+        {
+          async *revisions() {
+            yield {
+              descriptor: f.registration.descriptor,
+              async readPage(id, signal) {
+                const page = (await preparation.readGeometry(session, registration, [id], signal))[0];
+                if (mode === "identity-failure") page.productId[0] ^= 1;
+                return page;
+              },
+              release() {
+                released++;
+              }
+            };
+          }
+        },
+        store
+      );
+      if (mode === "success") await products.settled;
+      else
+        await assert.rejects(
+          products.settled,
+          mode === "storage-failure"
+            ? /storage failure/
+            : mode === "identity-failure"
+              ? /identity/
+              : /lease released/
+        );
+      assert.equal(released, 1);
+      assert.equal(
+        preparation.evidence().credit.used.ready,
+        0,
+        `${mode} must retire the producer page lease`
+      );
+      assert.equal(preparation.evidence().credit.used.total, 0);
+      products.release();
+      await products.waitForRelease();
+      assert.equal(store.evidence().currentBytes, 0);
+    }
+  } finally {
+    preparation.dispose();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+  }
 });

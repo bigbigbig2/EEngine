@@ -139,7 +139,7 @@ export const SCGI_ABI = Object.freeze({
   ray: layout("ScgiRay", [
     ["originTMin", "f32", 4],
     ["directionTMax", "f32", 4],
-    ["idMaskKindSnapshot", "u32", 4]
+    ["descriptorMaskKindPage", "u32", 4]
   ]),
   result: layout("ScgiResult", [
     ["tBarycentric", "f32", 3],

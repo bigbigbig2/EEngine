@@ -18,6 +18,7 @@ export class ScgiQueryRouteWork {
     private readonly finalize: GPUComputePipeline,
     private readonly groups: ReadonlyMap<ScgiQueryArenaRoute, GPUBindGroup>,
     private readonly rayWork: ScgiQueryRayCount,
+    private readonly ownsBuffer: boolean
   ) {}
 
   static async create(
@@ -29,15 +30,22 @@ export class ScgiQueryRouteWork {
     rayWork: ScgiQueryRayCount,
     anyHit: boolean,
     diagnostics: boolean,
+    sharedBuffer?: GPUBuffer
   ): Promise<ScgiQueryRouteWork> {
-    const bytes = 32 + capacity * 4;
+    const bytes = 32 + capacity * (4 + 136 * 4);
+    if (
+      sharedBuffer !== undefined &&
+      (sharedBuffer.size < bytes || !(sharedBuffer.usage & GPUBufferUsage.STORAGE))
+    ) {
+      throw new RangeError("Borrowed traversal scratch must cover the complete admitted slice");
+    }
     if (bytes > Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize)) {
       throw new RangeError("Complete query route list exceeds negotiated capacity");
     }
     const entries: GPUBindGroupLayoutEntry[] = [0, 1, 2, 3].map((binding) => ({
       binding,
       visibility: GPUShaderStage.COMPUTE,
-      buffer: { type: binding === 3 ? "storage" : "read-only-storage" },
+      buffer: { type: binding === 3 ? "storage" : "read-only-storage" }
     }));
     const cache = geometryQueryPipelines(device);
     const layout = cache.layouts.obtainBindGroupLayout({ entries });
@@ -110,29 +118,31 @@ fn finalize() {
         cache.prepare({
           label: `SCGI/route ${entryPoint}`,
           layout: { bindGroupLayouts: [{ entries }] },
-          compute: { module: { code }, entryPoint },
-        }),
-      ),
+          compute: { module: { code }, entryPoint }
+        })
+      )
     );
-    const buffer = device.createBuffer({
-      label: "SCGI/reusable routed rays",
-      size: bytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-    });
+    const buffer =
+      sharedBuffer ??
+      device.createBuffer({
+        label: "SCGI/reusable routed rays",
+        size: bytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      });
     let indirect: GPUBuffer | undefined;
     let counters: GPUBuffer | undefined;
     try {
       indirect = device.createBuffer({
         label: "SCGI/routed dispatch",
         size: 32,
-        usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+        usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
       });
       const routeCount = scene.arenas.reduce((count, arena) => count + arena.routes.length, 0);
       if (diagnostics) {
         counters = device.createBuffer({
           label: "SCGI/last batch route counters",
           size: routeCount * 32,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
         });
       }
       const groups = new Map<ScgiQueryArenaRoute, GPUBindGroup>();
@@ -144,9 +154,9 @@ fn finalize() {
               layout,
               entries: [batch, route.tlas, rayWork.buffer, buffer].map((resource, binding) => ({
                 binding,
-                resource: { buffer: resource },
-              })),
-            }),
+                resource: { buffer: resource }
+              }))
+            })
           );
         }
       }
@@ -158,9 +168,12 @@ fn finalize() {
         pipelines[1]!,
         groups,
         rayWork,
+        sharedBuffer === undefined
       );
     } catch (error) {
-      buffer.destroy();
+      if (sharedBuffer === undefined) {
+        buffer.destroy();
+      }
       indirect?.destroy();
       counters?.destroy();
       throw error;
@@ -185,6 +198,9 @@ fn finalize() {
       pass.end();
     }
     command.copyBufferToBuffer(this.buffer, 0, this.indirect, 0, 32);
+    if (this.counters !== undefined) {
+      command.clearBuffer(this.buffer, 20, 8);
+    }
   }
 
   capture(command: GPUCommandContext, route: ScgiQueryArenaRoute): void {
@@ -203,7 +219,9 @@ fn finalize() {
   }
 
   destroy(): void {
-    this.buffer.destroy();
+    if (this.ownsBuffer) {
+      this.buffer.destroy();
+    }
     this.indirect.destroy();
     this.counters?.destroy();
   }

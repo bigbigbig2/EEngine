@@ -1,3 +1,4 @@
+import { scgiExecutionCapacity } from "./ScgiEstimatorLayout.js";
 import { scgiReceiverSnapshotCost } from "./ScgiReceiverSnapshot.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
@@ -246,7 +247,12 @@ export class ScgiRenderer {
           updates: updateCapacity,
           requests: settings.requests,
           bounceRequests: settings.bounceRequests,
-          rayBatch: settings.batchRays
+          rayBatch: scgiExecutionCapacity(
+            command.device.limits,
+            updateCapacity,
+            settings.hemisphereSamples,
+            settings.batchRays
+          )
         }
       );
       assertPreparing();
@@ -434,7 +440,12 @@ export class ScgiRenderer {
         {
           hemisphereSamples: settings.hemisphereSamples,
           maximumLights: settings.maximumLights,
-          batchRays: settings.batchRays
+          batchRays: scgiExecutionCapacity(
+            command.device.limits,
+            updateCapacity,
+            settings.hemisphereSamples,
+            settings.batchRays
+          )
         },
         estimatorInput
       );

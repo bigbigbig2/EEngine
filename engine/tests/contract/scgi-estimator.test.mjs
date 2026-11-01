@@ -20,12 +20,12 @@ const profile = {
 test("estimator working set follows bounded batch and selected updates; never pixels times spp", () => {
   const plan = planScgiEstimator(limits, profile, 2048);
   assert.equal("pool" in plan.ranges, false);
-  assert.equal(plan.ranges.paths.bytes, 256 * 240);
+  assert.equal(plan.ranges.paths.bytes, 256 * 64);
   assert.equal(plan.ranges.cohorts.bytes, 2048 * 96);
   assert.equal(SCGI_ESTIMATOR.hitStride, 96);
   assert.equal(plan.ranges.shadow.bytes, 256 * 16);
   assert.equal(plan.ranges.shadowMap.bytes, 256 * 4);
-  assert.equal(plan.bytes, 329216);
+  assert.equal(plan.bytes, 284160);
   assert.equal(planScgiEstimator(limits, { ...profile, hemisphereSamples: 128 }, 2048).bytes, plan.bytes);
   for (const range of Object.values(plan.ranges)) assert.equal(range.offset % 256, 0);
 });
@@ -85,6 +85,7 @@ test("estimator abort retires safely; submitted failure quarantines rather than 
       return {};
     }
   };
+  globalThis.GPUBufferUsage = { COPY_SRC: 4 };
   const input = {
     scene: {
       profile: { deviceEpoch: 1 },
@@ -101,7 +102,9 @@ test("estimator abort retires safely; submitted failure quarantines rather than 
       publicationRevision: 1,
       source: { version: 1 },
       buffer_data: buffer,
-      authoredIbl: { publicationRevision: 1 }
+      authoredIbl: { publicationRevision: 1 },
+      pointLights: { count: 0 },
+      spotLights: { count: 0 }
     },
     physical: null,
     environment: "black",
@@ -135,6 +138,10 @@ test("estimator abort retires safely; submitted failure quarantines rather than 
       hits: buffer,
       indirect: buffer,
       defaults: buffer,
+      settingsBuffer: buffer,
+      parameterData: new ArrayBuffer(0),
+      bindingCache: [],
+      lightDistributionKey: "",
       black: buffer
     });
   const makeTx = () => {

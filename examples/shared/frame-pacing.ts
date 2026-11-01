@@ -1,5 +1,5 @@
-/** Dungeon host clocks only. GPU admission and submission remain Renderer-owned. */
-export class DungeonFramePacing {
+/** Example host clocks only. GPU admission and submission remain Renderer-owned. */
+export class ExampleFramePacing {
   private interactionAt: number | null = null;
   private submittedAt: number | null = null;
   private paused = false;

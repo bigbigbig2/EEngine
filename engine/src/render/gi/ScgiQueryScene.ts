@@ -320,6 +320,30 @@ export class ScgiQueryScene {
         owner.builders.push(builder);
         owner.bytes += builder.byteLength;
       }
+      const alignment = device.limits.minStorageBufferOffsetAlignment;
+      let canonicalBytes = Math.ceil((16 + 2048 * 96) / alignment) * alignment;
+      for (const lease of owner.geometryLeases) {
+        for (const segment of lease.segments) {
+          for (const range of segment.queryAssets) {
+            for (let offset = 0; offset < range.primitiveCount; offset += owner.blasPlan.primitiveCapacity) {
+              const count = Math.min(owner.blasPlan.primitiveCapacity, range.primitiveCount - offset);
+              const size = planScgiBvh(device.limits, count).hierarchy.bytes;
+              canonicalBytes +=
+                Math.ceil(size / alignment) * alignment + Math.ceil((count * 48) / alignment) * alignment;
+            }
+          }
+        }
+      }
+      // OffsetAllocator uses conservative size classes. One maximum shard of
+      // slack prevents a class-rounded final range from forcing a second full
+      // scene-sized page despite enough exact free bytes.
+      canonicalBytes = Math.min(
+        canonicalBytes +
+          owner.blasPlan.hierarchy.bytes +
+          owner.blasPlan.primitiveCapacity * 48 +
+          alignment * 2,
+        64 * 1024 * 1024
+      );
       for (const lease of owner.geometryLeases) {
         for (const segment of lease.segments) {
           for (let asset = 0; asset < segment.queryAssets.length; asset++) {
@@ -336,7 +360,8 @@ export class ScgiQueryScene {
                 asset,
                 offset,
                 count,
-                accounting
+                accounting,
+                canonicalBytes
               );
               let geometry: ScgiQueryGeometry;
               try {
@@ -350,7 +375,8 @@ export class ScgiQueryScene {
                   offset,
                   count,
                   acquired.entry.triangles,
-                  accounting
+                  accounting,
+                  acquired.entry.triangleOffset
                 );
               } catch (error) {
                 acquired.entry.release();
@@ -362,7 +388,7 @@ export class ScgiQueryScene {
                 throw new Error("Query device was lost during BLAS preparation");
               }
               owner.staticBlas.push({ ...acquired, geometry, count });
-              owner.bytes += acquired.entry.buffer.size + acquired.entry.triangles.size + 64;
+              owner.bytes += 64;
               owner.geometries.push(
                 Object.freeze({
                   index: owner.geometries.length,
@@ -383,50 +409,31 @@ export class ScgiQueryScene {
       owner.assertBudget();
       // Arena boundaries follow actual physical limits, never asset count.
       // Every source chunk is admitted; overflow rejects preparation, not rays.
-      const limit = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
-      const alignment = device.limits.minStorageBufferOffsetAlignment;
-      let pending: ScgiQuerySceneGeometry[] = [];
-      let arenaBytes = alignment;
-      const publishArena = async (): Promise<void> => {
-        if (pending.length === 0) {
-          return;
-        }
+      const pages = new Set(owner.geometries.map((geometry) => geometry.entry.page));
+      for (const page of pages) {
+        owner.assertBudget(page.buffer.size);
         const arena = await ScgiQueryArena.create(
           device,
-          pending,
-          owner!.sourceInstances,
+          owner.geometries.filter((geometry) => geometry.entry.page === page),
+          owner.sourceInstances,
           transforms,
-          owner!.materialPublication,
+          owner.materialPublication,
           profile.subgroup,
           profile.domain,
           previous?.state === "submitted" && !previous.retiring
-            ? previous.arenas[owner!.arenas.length]
+            ? previous.arenas.find((arena) => arena.buffer === page.buffer)
             : undefined,
-          profile.maximumBytes - owner!.bytes,
+          profile.maximumBytes - owner.bytes,
           accounting
         );
-        if (owner!.destroyed) {
+        if (owner.destroyed) {
           arena.destroy();
-          throw new Error("Query device was lost during shared arena preparation");
+          throw new Error("Query device lost during AS page preparation");
         }
-        owner!.arenas.push(arena);
-        owner!.bytes += arena.byteLength;
-        owner!.assertBudget();
-        pending = [];
-        arenaBytes = alignment;
-      };
-      for (const geometry of owner.geometries) {
-        const added =
-          Math.ceil(geometry.entry.buffer.size / alignment) * alignment +
-          Math.ceil(geometry.entry.triangles.size / alignment) * alignment +
-          alignment;
-        if (arenaBytes + added > limit) {
-          await publishArena();
-        }
-        pending.push(geometry);
-        arenaBytes += added;
+        owner.arenas.push(arena);
+        owner.bytes += arena.byteLength;
+        owner.assertBudget();
       }
-      await publishArena();
       owner.updateSource = previous?.state === "submitted" && !previous.retiring ? previous : undefined;
       if (!nativeLease.valid || owner.geometryLeases.some((lease) => !lease.valid)) {
         throw new Error("Query source changed during asynchronous AS preparation");
@@ -648,7 +655,10 @@ export class ScgiQueryScene {
     command.observeSubmission({
       submitted: (fence) => {
         this.state = "submitted";
-        void fence.catch((cause) => this.poison(cause));
+        void fence.then(
+          () => this.retireBuildResources(),
+          (cause) => this.poison(cause)
+        );
       },
       aborted: () => this.destroyResources(),
       failed: (cause) => this.poison(cause)
@@ -673,7 +683,7 @@ export class ScgiQueryScene {
             this.blasBuildHierarchy,
             source.offset,
             blas.entry.buffer,
-            destination.offset,
+            blas.entry.byteOffset + destination.offset,
             destination.bytes
           );
         }
@@ -758,6 +768,35 @@ export class ScgiQueryScene {
       throw new Error("Query publication is retained by a GPU command or failed submission");
     }
     this.destroyResources();
+  }
+
+  private retireBuildResources(): void {
+    if (this.destroyed) {
+      return;
+    }
+    for (const arena of this.arenas) {
+      const before = arena.byteLength;
+      arena.retireBuildResources();
+      this.bytes -= before - arena.byteLength;
+    }
+    for (const builder of this.builders) {
+      this.bytes -= builder.byteLength;
+      builder.destroy();
+    }
+    this.builders.length = 0;
+    for (const blas of this.staticBlas) {
+      this.bytes -= 64;
+      blas.geometry.destroy();
+    }
+    for (const buffer of this.buffers) {
+      this.bytes -= buffer.size;
+      buffer.destroy();
+    }
+    this.buffers.length = 0;
+    for (const handle of this.handles) {
+      this.accounting!.destroyed(handle);
+    }
+    this.handles.length = 0;
   }
 
   private destroyResources(): void {

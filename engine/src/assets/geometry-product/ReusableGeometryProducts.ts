@@ -8,6 +8,7 @@ import {
   type GeometryPageProductV1
 } from "./GeometryProductV1.js";
 import type { WebGeometryPageSpillStoreV1 } from "./WebGeometryPageSpillStoreV1.js";
+import { releasePreparedPage } from "./GeometryProductResidentAttributes.js";
 
 interface StoredRevision {
   readonly descriptor: GeometryProductDescriptorV1;
@@ -200,20 +201,28 @@ export class ReusableGeometryProducts {
           for (const pageId of order) {
             check(this.#cancel.signal);
             const page = await source.readPage(pageId, this.#cancel.signal);
-            if (
-              page.pageId !== pageId ||
-              page.revision !== descriptor.revision ||
-              !sameBytes(page.productId, descriptor.productId) ||
-              !sameBytes(
-                page.decodedHash128,
-                decodeGeometryProductPageRecordV1(descriptor, pageId).decodedHash128
-              )
-            ) {
-              throw new Error("Geometry content producer returned a different page identity");
+            try {
+              check(this.#cancel.signal);
+              if (
+                page.pageId !== pageId ||
+                page.revision !== descriptor.revision ||
+                !sameBytes(page.productId, descriptor.productId) ||
+                !sameBytes(
+                  page.decodedHash128,
+                  decodeGeometryProductPageRecordV1(descriptor, pageId).decodedHash128
+                )
+              ) {
+                throw new Error("Geometry content producer returned a different page identity");
+              }
+              await this.store.put({ ...page, bytes: page.bytes });
+              check(this.#cancel.signal);
+              stored.readyPages.add(pageId);
+              this.notify();
+            } finally {
+              // The store owns its artifact after put settles. Producer ready
+              // storage must retire on success, rejected identity, IO or abort.
+              releasePreparedPage(page);
             }
-            await this.store.put({ ...page, bytes: page.bytes });
-            stored.readyPages.add(pageId);
-            this.notify();
           }
           check(this.#cancel.signal);
         } catch (error) {

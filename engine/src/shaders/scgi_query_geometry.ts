@@ -10,7 +10,7 @@ import { frameGeometrySourceWgsl, FRAME_ATTRIBUTE_OCT_DECODE_WGSL } from "./geom
 /* Altered WGSL adaptation of RadeonRays
  * c8890b96b1f976bedd2cd280cc170dff5d655e0a,
  * src/core/src/dx/kernels/intersector_common.hlsl: triangle intersection.
- * Slabs use explicit zero-direction handling; traversal uses parent continuation.
+ * Slabs use explicit zero-direction handling; scene traversal uses a checked explicit stack.
  *
  * Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
  *

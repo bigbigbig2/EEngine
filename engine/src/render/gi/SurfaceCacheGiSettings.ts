@@ -18,6 +18,7 @@ export interface SurfaceCacheGiSettings {
    * Copied immutably by surfaceCacheGiSettings; changes scroll, not reset, cache. */
   readonly cacheFocus: readonly [number, number, number] | null;
   readonly hemisphereSamples: number;
+  /** Physical query slice ceiling; zero selects capacity automatically, not fewer samples. */
   readonly batchRays: number;
   readonly maximumLights: number;
   readonly primitiveCapacity: number;
@@ -57,7 +58,7 @@ export const SURFACE_CACHE_GI_DEFAULTS: SurfaceCacheGiSettings = Object.freeze({
   voxelSize: 0.5,
   cacheFocus: null,
   hemisphereSamples: 2,
-  batchRays: 1024,
+  batchRays: 0,
   maximumLights: 4096,
   primitiveCapacity: 16384,
   queryMaximumBytes: 512 * 1024 * 1024,
@@ -83,7 +84,7 @@ export const SURFACE_CACHE_GI_PRESETS = Object.freeze({
     enabled: true,
     patches: 32768,
     hemisphereSamples: 4,
-    batchRays: 2048
+    batchRays: 0
   }),
   diagnostic: Object.freeze({
     ...SURFACE_CACHE_GI_DEFAULTS,
@@ -112,7 +113,6 @@ export function surfaceCacheGiSettings(
     "requests",
     "bounceRequests",
     "hemisphereSamples",
-    "batchRays",
     "maximumLights",
     "primitiveCapacity",
     "queryMaximumBytes",
@@ -124,6 +124,9 @@ export function surfaceCacheGiSettings(
     if (!Number.isSafeInteger(value[key]) || value[key] < 1 || value[key] > 0xfffffffd) {
       throw new RangeError(`SCGI ${key} must be a positive bounded integer`);
     }
+  }
+  if (!Number.isSafeInteger(value.batchRays) || value.batchRays < 0 || value.batchRays > 0xfffffffd) {
+    throw new RangeError("SCGI batchRays must be zero (automatic) or a positive bounded ceiling");
   }
   if (
     value.cascades > 4 ||

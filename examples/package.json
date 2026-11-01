@@ -43,7 +43,11 @@
     "demo:scgi-cornell": "vite --config modules/scgi-cornell-box/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/scgi-cornell-box/index.html",
     "cook:scgi-cornell": "node modules/scgi-cornell-box/prepare.mjs",
     "typecheck:scgi-cornell": "tsc --noEmit -p modules/scgi-cornell-box/tsconfig.json",
-    "build:scgi-cornell": "vite build --config modules/scgi-cornell-box/vite.config.ts"
+    "build:scgi-cornell": "vite build --config modules/scgi-cornell-box/vite.config.ts",
+    "demo:sponza": "vite --config integrated/sponza/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/sponza/index.html",
+    "cook:sponza": "node integrated/sponza/prepare.mjs",
+    "typecheck:sponza": "tsc --noEmit -p integrated/sponza/tsconfig.json",
+    "build:sponza": "vite build --config integrated/sponza/vite.config.ts"
   },
   "dependencies": {
     "astronomy-engine": "2.1.19",

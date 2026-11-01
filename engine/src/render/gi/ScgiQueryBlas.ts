@@ -1,6 +1,8 @@
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GeometryQueryGeometryLease } from "../../gpu/VirtualGeometryResidency.js";
+import { OffsetAllocator, type OffsetAllocation } from "../../gpu/OffsetAllocator.js";
+import { scgiAlign } from "./ScgiCapacity.js";
 import type { ScgiBvhPlan } from "./ScgiBvhLayout.js";
 
 interface BlasCut {
@@ -8,11 +10,31 @@ interface BlasCut {
   readonly cuts: Map<string, BlasCut>;
   readonly entries: Map<string, ScgiQueryBlas>;
   liveEntries: number;
+  readonly sourceGroups: Map<string, number>;
 }
 
 interface BlasDevice {
   readonly products: WeakMap<object, Map<string, BlasCut>>;
   readonly leases: WeakMap<GeometryQueryGeometryLease, BlasCut>;
+  readonly pages: Set<ScgiQueryPage>;
+  nextPage: number;
+  nextSourceGroup: number;
+}
+
+const DESCRIPTORS = 2048;
+const DESCRIPTOR_BYTES = 16 + DESCRIPTORS * 96;
+
+/** Canonical immutable ranges, not a second packed copy of static geometry.
+ * Free ranges can be written while other submitted ranges are being read. */
+export interface ScgiQueryPage {
+  readonly buffer: GPUBuffer;
+  readonly id: number;
+  readonly allocator: OffsetAllocator;
+  readonly slots: number[];
+  readonly pages: Set<ScgiQueryPage>;
+  readonly accounting?: ResourceAccounting;
+  readonly handle?: ResourceHandle;
+  live: number;
 }
 
 /** Immutable static BLAS sharing, scoped to a device and immutable Product
@@ -26,32 +48,26 @@ export class ScgiQueryBlas {
   private submitted = false;
   private poisoned = false;
   private released = false;
-  private readonly handles: ResourceHandle[] = [];
+  readonly triangles: GPUBuffer;
+  readonly buffer: GPUBuffer;
+  readonly triangleOffset: number;
+  readonly byteOffset: number;
+  readonly sourceGroup: number;
 
   private constructor(
-    readonly buffer: GPUBuffer,
-    readonly triangles: GPUBuffer,
+    readonly page: ScgiQueryPage,
+    readonly descriptor: number,
+    readonly allocation: OffsetAllocation,
     readonly plan: ScgiBvhPlan,
     private readonly cut: BlasCut,
     private readonly key: string,
-    private readonly accounting?: ResourceAccounting,
+    segmentIndex: number,
+    alignment: number
   ) {
-    if (accounting !== undefined) {
-      for (const resource of [buffer, triangles]) {
-        this.handles.push(
-          accounting.created(
-            {
-              kind: "buffer",
-              category: "resident",
-              owner: "SCGI/static BLAS",
-              label: resource.label,
-              bytes: resource.size,
-            },
-            resource,
-          ),
-        );
-      }
-    }
+    this.buffer = this.triangles = page.buffer;
+    this.byteOffset = allocation.offset * alignment;
+    this.triangleOffset = this.byteOffset + scgiAlign(plan.hierarchy.bytes, alignment);
+    this.sourceGroup = segmentIndex;
   }
 
   static acquire(
@@ -63,10 +79,17 @@ export class ScgiQueryBlas {
     offset: number,
     count: number,
     accounting?: ResourceAccounting,
+    pageBytes = 1024 * 1024
   ): { entry: ScgiQueryBlas; build: boolean } {
     let state = this.devices.get(device);
     if (state === undefined) {
-      state = { products: new WeakMap(), leases: new WeakMap() };
+      state = {
+        products: new WeakMap(),
+        leases: new WeakMap(),
+        pages: new Set(),
+        nextPage: 1,
+        nextSourceGroup: 1
+      };
       this.devices.set(device, state);
     }
     let cut = state.leases.get(lease);
@@ -81,38 +104,118 @@ export class ScgiQueryBlas {
       const cutKey = `${lease.segments.map((segment) => segment.metadata.size).join(",")}/${lease.cut.clusters.join(",")}`;
       cut = cuts.get(cutKey);
       if (cut === undefined) {
-        cut = { key: cutKey, cuts, entries: new Map(), liveEntries: 0 };
+        cut = { key: cutKey, cuts, entries: new Map(), liveEntries: 0, sourceGroups: new Map() };
         cuts.set(cutKey, cut);
       }
       state.leases.set(lease, cut);
     }
-    const key = `${plan.primitiveCapacity}/${segmentIndex}/${asset}/${offset}/${count}`;
+    const key = `${lease.productTableSlot}/${lease.productGeneration}/${lease.assetReferenceBegin}/${plan.primitiveCapacity}/${segmentIndex}/${asset}/${offset}/${count}`;
     const existing = cut.entries.get(key);
     if (existing !== undefined && existing.submitted && !existing.poisoned && !existing.released) {
       existing.references++;
       return { entry: existing, build: false };
     }
-    const buffer = device.createBuffer({
-      label: "SCGI/shared static BLAS",
-      size: plan.hierarchy.bytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-    });
-    let triangles: GPUBuffer;
-    try {
-      triangles = device.createBuffer({
-        label: "SCGI/shared intersection positions",
-        size: Math.max(48, count * 48),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-      });
-    } catch (error) {
-      buffer.destroy();
-      throw error;
+    const alignment = device.limits.minStorageBufferOffsetAlignment;
+    const units = Math.ceil((scgiAlign(plan.hierarchy.bytes, alignment) + count * 48) / alignment);
+    let page: ScgiQueryPage | undefined;
+    let allocation: OffsetAllocation | undefined;
+    for (const candidate of state.pages) {
+      if (candidate.slots.length === 0) {
+        continue;
+      }
+      const range = candidate.allocator.allocate(units);
+      if (range !== undefined) {
+        page = candidate;
+        allocation = range;
+        break;
+      }
     }
-    const entry = new ScgiQueryBlas(buffer, triangles, plan, cut, key, accounting);
+    if (page === undefined) {
+      const prefix = scgiAlign(DESCRIPTOR_BYTES, alignment);
+      const size = Math.min(
+        device.limits.maxStorageBufferBindingSize,
+        device.limits.maxBufferSize,
+        Math.max(pageBytes, prefix + units * alignment)
+      );
+      if (size < prefix + units * alignment) {
+        throw new RangeError("Canonical query shard exceeds the negotiated AS page");
+      }
+      const buffer = device.createBuffer({
+        label: "SCGI/canonical AS page",
+        size,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      });
+      const allocator = new OffsetAllocator(Math.floor(size / alignment), DESCRIPTORS * 2 + 4);
+      allocator.allocate(prefix / alignment);
+      page = {
+        buffer,
+        id: state.nextPage++,
+        allocator,
+        slots: [],
+        pages: state.pages,
+        live: 0,
+        accounting,
+        handle: accounting?.created(
+          {
+            kind: "buffer",
+            category: "resident",
+            owner: "SCGI/canonical AS page",
+            label: buffer.label,
+            bytes: size
+          },
+          buffer
+        )
+      };
+      for (let index = DESCRIPTORS - 1; index >= 0; index--) {
+        page.slots.push(index);
+      }
+      state.pages.add(page);
+      allocation = allocator.allocate(units);
+    }
+    if (allocation === undefined) {
+      throw new Error("Canonical AS page allocation failed");
+    }
+    page.live++;
+    const sourceKey = `${lease.productTableSlot}/${lease.productGeneration}/${lease.assetReferenceBegin}/${segmentIndex}`;
+    let sourceGroup = cut.sourceGroups.get(sourceKey);
+    if (sourceGroup === undefined) {
+      sourceGroup = state.nextSourceGroup++;
+      if (sourceGroup >= 0xffffffff) {
+        throw new RangeError("Query source group identity exhausted");
+      }
+      cut.sourceGroups.set(sourceKey, sourceGroup);
+    }
+    const entry = new ScgiQueryBlas(
+      page,
+      page.slots.pop()!,
+      allocation,
+      plan,
+      cut,
+      key,
+      sourceGroup,
+      alignment
+    );
     cut.liveEntries++;
     // A concurrently prepared candidate may build separately. Only a submitted
     // entry replaces this index; that does not change any retained old entry.
     return { entry, build: true };
+  }
+
+  descriptorUpload(words: Uint32Array):
+    | {
+        destination: GPUBuffer;
+        destinationOffset: number;
+        bytes: Uint8Array;
+      }
+    | undefined {
+    if (this.submitted) {
+      return undefined;
+    }
+    return {
+      destination: this.buffer,
+      destinationOffset: 16 + this.descriptor * 96,
+      bytes: new Uint8Array(words.buffer, words.byteOffset, words.byteLength)
+    };
   }
 
   observeBuild(command: GPUCommandContext): void {
@@ -127,7 +230,7 @@ export class ScgiQueryBlas {
       aborted: () => {},
       failed: () => {
         this.poisoned = true;
-      },
+      }
     });
   }
 
@@ -146,10 +249,14 @@ export class ScgiQueryBlas {
     if (--this.cut.liveEntries === 0) {
       this.cut.cuts.delete(this.cut.key);
     }
-    this.buffer.destroy();
-    this.triangles.destroy();
-    for (const handle of this.handles) {
-      this.accounting!.destroyed(handle);
+    this.page.allocator.free(this.allocation);
+    this.page.slots.push(this.descriptor);
+    if (--this.page.live === 0) {
+      this.page.pages.delete(this.page);
+      this.page.buffer.destroy();
+      if (this.page.handle !== undefined) {
+        this.page.accounting!.destroyed(this.page.handle);
+      }
     }
   }
 }

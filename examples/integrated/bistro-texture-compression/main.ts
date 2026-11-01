@@ -46,11 +46,11 @@ import {
 import "./style.css";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { VSM_DEMO_PRESET, setupVsmControls } from "../../shared/vsm-controls.ts";
-import { setupAoControls } from "./ao-controls.ts";
+import { setupAoControls } from "../../shared/ao-controls.ts";
 import { setupSssrControls } from "../../shared/sssr-controls.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
-import { calendarSunDirection, formatSunDay, formatSunTime, SUN_CALENDAR_YEAR } from "./sun-calendar.ts";
+import { calendarSunDirection, formatSunDay, formatSunTime, SUN_CALENDAR_YEAR } from "../../shared/sun-calendar.ts";
 
 const MiB = 1024 ** 2;
 const query = new URLSearchParams(location.search);

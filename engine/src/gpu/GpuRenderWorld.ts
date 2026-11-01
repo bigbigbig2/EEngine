@@ -505,9 +505,6 @@ export class GpuRenderWorld {
     if (this.releasingScenes.has(scene)) {
       throw new Error("GPU Render World release is already pending");
     }
-    if (this.pendingPatches.has(scene)) {
-      throw new Error("GPU Render World runtime must not be released with a queued patch");
-    }
     this.releasingScenes.add(scene);
     this.releasingCommands.set(scene, command);
     try {
@@ -525,6 +522,9 @@ export class GpuRenderWorld {
         if (this.byScene.get(scene) === runtime) {
           this.byScene.delete(scene);
           this.classificationByScene.delete(scene);
+          // Withdrawal supersedes unsubmitted edits. Abort leaves the patch
+          // intact, so the still-published world can retry it unchanged.
+          this.pendingPatches.delete(scene);
         }
         this.releasingScenes.delete(scene);
         this.releasingCommands.delete(scene);
@@ -544,6 +544,9 @@ export class GpuRenderWorld {
   queuePatch(scene: Scene, batch: PackedScenePatchBatch): void {
     const runtime = this.byScene.get(scene);
     if (runtime === undefined) throw new Error("Scene has no GPU Render World registration");
+    if (this.releasingScenes.has(scene)) {
+      throw new Error("Cannot queue a patch while Scene withdrawal is pending");
+    }
     this.pendingPatches.set(scene, { batch });
   }
 

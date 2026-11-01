@@ -7,7 +7,7 @@ import type { ScgiFrameTransaction } from "./ScgiRuntime.js";
 import type { ScgiEstimator } from "./ScgiEstimator.js";
 import type { SurfaceCacheGiSettings } from "./SurfaceCacheGiSettings.js";
 import type { GPUViewContext } from "../ViewContext.js";
-import { ScgiQueryBatch } from "./ScgiQueryBatch.js";
+import { ScgiQueryExecution } from "./ScgiQueryExecution.js";
 import { planScgiGather } from "./ScgiGatherLayout.js";
 import { scgiGatherWgsl } from "../../shaders/scgi_gather.js";
 import { scgiGatherPreparationWgsl, scgiGatherDrainWgsl } from "../../shaders/scgi_gather_source.js";
@@ -76,8 +76,8 @@ export class ScgiGather {
   private readonly black: GPUTexture;
   private readonly unusedOutput: GPUTexture;
   private readonly sampler: GPUSampler;
-  private closest!: ScgiQueryBatch;
-  private shadow!: ScgiQueryBatch;
+  private closest!: ScgiQueryExecution;
+  private shadow!: ScgiQueryExecution;
   private deviceLost = false;
   private debugPipeline!: GPUComputePipeline;
   private role = 0;
@@ -337,13 +337,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         coneSpread: estimator.input.coneSpread,
         count: { buffer: owner.work, byteOffset: 17 * 4 }
       };
-      owner.closest = await ScgiQueryBatch.create(device, estimator.input.scene, {
+      owner.closest = await ScgiQueryExecution.create(device, estimator.input.scene, {
         ...input,
         kind: "geometry"
       });
-      owner.shadow = await ScgiQueryBatch.create(device, estimator.input.scene, {
+      owner.shadow = await ScgiQueryExecution.create(device, estimator.input.scene, {
         ...input,
         anyHit: true,
+        routeScratch: owner.closest.routeScratch,
         count: { buffer: owner.work, byteOffset: owner.plan.work.countByteOffset }
       });
       return owner;

@@ -574,6 +574,38 @@ test("GPU Render World abort leaves no published scene and release abort preserv
   assert.equal(fixture.registry.runtime(fixture.scene), null);
 });
 
+test("world withdrawal supersedes a queued patch only on submit and preserves it on abort", () => {
+  const fixture = createPackedRegistryFixture();
+  const stage = new FakeCommand("withdraw-patch-stage");
+  fixture.registry.stagePublication(
+    fixture.scene,
+    publicationSource(fixture),
+    { productTableSlot: 2, productGeneration: 1 },
+    new Int32Array(fixture.manifest.source.count).fill(-1),
+    0,
+    stage
+  );
+  stage.finish();
+  const patch = {
+    frameId: 1,
+    materials: { indices: new Uint32Array([0]), materialIndices: new Uint32Array([0]) }
+  };
+  fixture.registry.queuePatch(fixture.scene, patch);
+  const aborted = new FakeCommand("withdraw-patch-abort");
+  fixture.registry.release(fixture.scene, aborted);
+  assert.throws(() => fixture.registry.queuePatch(fixture.scene, patch), /withdrawal/);
+  aborted.abort(new Error("withdrawal retry"));
+  assert.notEqual(fixture.registry.runtime(fixture.scene), null);
+  const retryPatch = new FakeCommand("withdraw-patch-reader");
+  assert.notEqual(fixture.registry.encodePendingPatch(fixture.scene, retryPatch), null);
+  retryPatch.abort(new Error("reader abort"));
+  const release = new FakeCommand("withdraw-patch-submit");
+  fixture.registry.release(fixture.scene, release);
+  release.finish();
+  assert.equal(fixture.registry.runtime(fixture.scene), null);
+  assert.equal(fixture.registry.encodePendingPatch(fixture.scene, new FakeCommand("no-stale-patch")), null);
+});
+
 test("Packed material patch commits classification and restores the queued patch on abort", () => {
   const fixture = createPackedRegistryFixture();
   const transparent = new StandardMaterial();

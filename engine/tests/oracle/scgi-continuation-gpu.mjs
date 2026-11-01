@@ -68,6 +68,13 @@ fn wf(at:u32)->f32{return bitcast<f32>(atomicLoad(&world[at]));}
 fn wv(at:u32)->vec3f{return vec3f(wf(at),wf(at+1u),wf(at+2u));}
 fn ef(at:u32)->f32{return bitcast<f32>(atomicLoad(&estimate[at]));}
 fn ev(at:u32)->vec3f{return vec3f(ef(at),ef(at+1u),ef(at+2u));}
+fn hitv(path:u32,word:u32)->vec3f{return ev(path+word);}
+fn hitf(path:u32,word:u32)->f32{return ef(path+word);}
+fn path_identity(path:u32)->array<u32,16>{
+ var identity:array<u32,16>;
+ for(var i=0u;i<16u;i++){identity[i]=atomicLoad(&estimate[path+32u+i]);}
+ return identity;
+}
 fn pv(at:u32)->vec3f{return bitcast<vec3f>(vec3u(previous[at],previous[at+1u],previous[at+2u]));}
 ${scgiCacheRequestWgsl(plan)}
 ${scgiPreviousIrradianceWgsl(plan)}

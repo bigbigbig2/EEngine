@@ -29,7 +29,7 @@ export class ScgiQueryTraversal {
     private readonly rayWork: ScgiQueryRayCount | undefined,
     private readonly feedbackGroups: ReadonlyMap<GPUBuffer, GPUBindGroup> | undefined,
     readonly descriptors: ReturnType<typeof validateScgiDescriptors>,
-    private readonly routing?: { work: ScgiQueryRouteWork; route: ScgiQueryArenaRoute },
+    private readonly routing?: { work: ScgiQueryRouteWork; route: ScgiQueryArenaRoute }
   ) {}
   get byteLength(): number {
     return this.settings.size + this.buffers.reduce((n, b) => n + b.size, 0);
@@ -76,7 +76,7 @@ export class ScgiQueryTraversal {
       };
       geometryOutput?: GPUBuffer;
       outputStride?: 64 | 96;
-    },
+    }
   ): Promise<ScgiQueryTraversal> {
     const coverage = input.coverage;
     const diffuse = input.diffuse;
@@ -90,17 +90,17 @@ export class ScgiQueryTraversal {
             program: diffuse.material.binding.program,
             layoutEntries: diffuse.material.binding.layoutEntries,
             materialEntries: diffuse.material.binding.entries,
-            frameInputs: new Float32Array(Math.max(1, diffuse.material.binding.program.inputCount) * 4),
+            frameInputs: new Float32Array(Math.max(1, diffuse.material.binding.program.inputCount) * 4)
           };
     const storage = (binding: number, writable = false): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: GPUShaderStage.COMPUTE,
-      buffer: { type: writable ? "storage" : "read-only-storage" },
+      buffer: { type: writable ? "storage" : "read-only-storage" }
     });
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: GPUShaderStage.COMPUTE,
-      buffer: { type: "uniform" },
+      buffer: { type: "uniform" }
     });
     const queryEntries = [
       uniform(0),
@@ -109,45 +109,45 @@ export class ScgiQueryTraversal {
       storage(4),
       storage(5, true),
       storage(7),
-      ...(attributes ? [storage(8), storage(9), storage(10), storage(11), storage(12)] : []),
+      ...(attributes ? [storage(8), storage(9), storage(10), storage(11), storage(12)] : [])
     ];
     const coverageEntries = [
       storage(0),
       ...(coverageClass.program === null ? [] : [storage(1), uniform(2)]),
-      ...(coverageClass.program === null ? [] : [storage(3), uniform(4), uniform(5)]),
+      ...(coverageClass.program === null ? [] : [storage(3), uniform(4), uniform(5)])
     ];
     const outputEntries = [
       ...(diffuse === undefined && !input.geometryOnly ? [] : [storage(0, true)]),
       ...(diffuse?.material.binding.program.virtualTextures ? [storage(1, true)] : []),
-      ...(input.work === undefined && input.routing === undefined ? [] : [storage(2, true)]),
+      ...(input.work === undefined && input.routing === undefined ? [] : [storage(2, true)])
     ];
     const materialEntries = coverageClass.layoutEntries.map((entry) => ({
       ...entry,
-      visibility: GPUShaderStage.COMPUTE,
+      visibility: GPUShaderStage.COMPUTE
     }));
     const descriptors = validateScgiDescriptors(device.limits, [
       queryEntries,
       coverageEntries,
       outputEntries,
-      materialEntries,
+      materialEntries
     ]);
     const cache = geometryQueryPipelines(device);
     const layouts = [queryEntries, coverageEntries, outputEntries, materialEntries].map((entries) =>
-      cache.layouts.obtainBindGroupLayout({ entries }),
+      cache.layouts.obtainBindGroupLayout({ entries })
     );
     const [queryLayout, coverageLayout, outputLayout, materialLayout] = layouts as [
       GPUBindGroupLayout,
       GPUBindGroupLayout,
       GPUBindGroupLayout,
-      GPUBindGroupLayout,
+      GPUBindGroupLayout
     ];
     const mode = input.geometryOnly ? "geometry" : diffuse === undefined ? "trace" : "material";
     const pipeline = await cache.prepare({
       label: `SCGI/scene query ${mode}`,
       layout: {
         bindGroupLayouts: [queryEntries, coverageEntries, outputEntries, materialEntries].map((entries) => ({
-          entries,
-        })),
+          entries
+        }))
       },
       compute: {
         module: {
@@ -160,16 +160,18 @@ export class ScgiQueryTraversal {
             input.work?.listWordOffset,
             input.routing !== undefined,
             input.diagnostics ?? false,
-          ),
+            input.rayCount,
+            input.arena.geometries[0]!.entry.page.id
+          )
         },
-        entryPoint: "main",
-      },
+        entryPoint: "main"
+      }
     });
     const settings = device.createBuffer({
       label: "SCGI/scene query settings",
       size: 32,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      mappedAtCreation: true,
+      mappedAtCreation: true
     });
     const coverageBuffers: GPUBuffer[] = [];
     let frameView: GPUBuffer | undefined;
@@ -182,7 +184,7 @@ export class ScgiQueryTraversal {
         input.route.sourceGroup,
         diffuse?.binIndex ?? 0,
         0,
-        0,
+        0
       ]);
       settings.unmap();
       const group = device.createBindGroup({
@@ -197,10 +199,10 @@ export class ScgiQueryTraversal {
           ...(attributes
             ? [
                 { binding: 8, resource: { buffer: input.route.segment.metadata } },
-                ...input.route.lease.banks.map((buffer, i) => ({ binding: 9 + i, resource: { buffer } })),
+                ...input.route.lease.banks.map((buffer, i) => ({ binding: 9 + i, resource: { buffer } }))
               ]
-            : []),
-        ],
+            : [])
+        ]
       });
       let coverageGroup: GPUBindGroup | undefined;
       let materialGroup: GPUBindGroup | undefined;
@@ -212,7 +214,7 @@ export class ScgiQueryTraversal {
             label,
             size: bytes.byteLength,
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-            mappedAtCreation: true,
+            mappedAtCreation: true
           });
           coverageBuffers.push(buffer);
           new Uint8Array(buffer.getMappedRange()).set(bytes);
@@ -225,8 +227,8 @@ export class ScgiQueryTraversal {
             : uniformBuffer(
                 "SCGI/native coverage class",
                 new Uint8Array(
-                  new Uint32Array([coverage?.classIndex ?? diffuse?.binIndex ?? 0, 0, 0, 0]).buffer,
-                ),
+                  new Uint32Array([coverage?.classIndex ?? diffuse?.binIndex ?? 0, 0, 0, 0]).buffer
+                )
               );
         const entries: GPUBindGroupEntry[] = [
           { binding: 0, resource: { buffer: input.source } },
@@ -235,10 +237,10 @@ export class ScgiQueryTraversal {
             : [
                 {
                   binding: 1,
-                  resource: { buffer: diffuse?.directory ?? coverage!.publication.rasterDirectory },
+                  resource: { buffer: diffuse?.directory ?? coverage!.publication.rasterDirectory }
                 },
-                { binding: 2, resource: { buffer: route! } },
-              ]),
+                { binding: 2, resource: { buffer: route! } }
+              ])
         ];
         if (coverageClass.program !== null) {
           const viewFacts = diffuse ?? coverage!;
@@ -266,8 +268,8 @@ export class ScgiQueryTraversal {
             new Uint8Array(
               coverageClass.frameInputs.buffer,
               coverageClass.frameInputs.byteOffset,
-              coverageClass.frameInputs.byteLength,
-            ),
+              coverageClass.frameInputs.byteLength
+            )
           );
           let constants = diffuse?.constants ?? coverage?.publication.rasterConstants;
           if (diffuse !== undefined && constants === undefined) {
@@ -276,7 +278,7 @@ export class ScgiQueryTraversal {
               label: "SCGI/native diffuse constants",
               size: Math.max(4, data.byteLength),
               usage: GPUBufferUsage.STORAGE,
-              mappedAtCreation: true,
+              mappedAtCreation: true
             });
             coverageBuffers.push(constants);
             new Float32Array(constants.getMappedRange()).set(data);
@@ -285,13 +287,13 @@ export class ScgiQueryTraversal {
           entries.push(
             { binding: 3, resource: { buffer: constants! } },
             { binding: 4, resource: { buffer: viewBuffer } },
-            { binding: 5, resource: { buffer: frameInputs } },
+            { binding: 5, resource: { buffer: frameInputs } }
           );
         }
         coverageGroup = device.createBindGroup({ layout: coverageLayout, entries });
         materialGroup = device.createBindGroup({
           layout: materialLayout,
-          entries: coverageClass.materialEntries,
+          entries: coverageClass.materialEntries
         });
       }
       if (outputEntries.length > 0) {
@@ -303,11 +305,11 @@ export class ScgiQueryTraversal {
                 { binding: 0, resource: { buffer: diffuse.output } },
                 ...(diffuse.material.binding.program.virtualTextures
                   ? [{ binding: 1, resource: { buffer: diffuse.feedback ?? diffuse.feedbackBuffers![0]! } }]
-                  : []),
+                  : [])
               ]),
           ...(input.work === undefined && input.routing === undefined
             ? []
-            : [{ binding: 2, resource: { buffer: input.work?.buffer ?? input.routing!.work.buffer } }]),
+            : [{ binding: 2, resource: { buffer: input.work?.buffer ?? input.routing!.work.buffer } }])
         ];
         outputGroup = device.createBindGroup({ layout: outputLayout, entries: outputEntries });
         if (diffuse?.material.binding.program.virtualTextures && diffuse.feedbackBuffers !== undefined) {
@@ -318,9 +320,9 @@ export class ScgiQueryTraversal {
               device.createBindGroup({
                 layout: outputLayout,
                 entries: outputEntries.map((entry) =>
-                  entry.binding === 1 ? { binding: 1, resource: { buffer } } : entry,
-                ),
-              }),
+                  entry.binding === 1 ? { binding: 1, resource: { buffer } } : entry
+                )
+              })
             );
           }
         }
@@ -340,7 +342,7 @@ export class ScgiQueryTraversal {
         input.rayWork,
         feedbackGroups,
         descriptors,
-        input.routing,
+        input.routing
       );
       result.frameView = frameView;
       return result;
@@ -357,7 +359,7 @@ export class ScgiQueryTraversal {
     view: ArrayLike<number>,
     camera: ArrayLike<number>,
     coneWidth: number,
-    coneSpread: number,
+    coneSpread: number
   ): void {
     if (this.frameView === undefined) {
       return;

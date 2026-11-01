@@ -1,6 +1,6 @@
-import type { Renderer, RenderDebugViewName } from "../../../engine/src/index.ts";
-import type { AmbientOcclusionSettings } from "../../../engine/src/render/ao/AmbientOcclusionSettings.ts";
-import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
+import type { Renderer, RenderDebugViewName } from "../../engine/src/index.ts";
+import type { AmbientOcclusionSettings } from "../../engine/src/render/ao/AmbientOcclusionSettings.ts";
+import { AO_DEMO_PRESET } from "./ao-preset.ts";
 
 const controls = [
   ["ao-quality", "quality"],

@@ -202,14 +202,7 @@ export interface GpuSceneEvidence {
   readonly releaseCount: number;
   readonly privateSubmitCount: 0;
   readonly pendingMutation:
-    | "instantiate"
-    | "append"
-    | "patch"
-    | "remove"
-    | "release"
-    | "replace"
-    | "reconcile"
-    | null;
+    "instantiate" | "append" | "patch" | "remove" | "release" | "replace" | "reconcile" | null;
   readonly lastPatch: InstancePatchResult | null;
 }
 
@@ -286,6 +279,7 @@ export class GpuScene {
     handle: InstanceSetHandle;
     activeSlots: GPUBuffer;
     physicalSlots: Uint32Array;
+    bytes: Uint8Array<ArrayBuffer>;
   } | null = null;
   private activeInstanceCount = 0;
   private instanceSetCount = 0;
@@ -539,7 +533,7 @@ export class GpuScene {
       physicalGenerations.set(entry.physicalGenerations.subarray(0, entry.count));
       physicalGenerations.set(reservation.generations, entry.count);
       activeSlots = this.createActiveSlots(physicalSlots, command);
-      this.candidateDomain = { handle, activeSlots, physicalSlots };
+      this.candidateDomain = { handle, activeSlots, physicalSlots, bytes };
       const lastTransformFrame = new Uint32Array(physicalSlots.length).fill(NEVER_PATCHED_FRAME);
       lastTransformFrame.set(entry.lastTransformFrame.subarray(0, entry.count));
       const nextEntry: InstanceSetEntry = {
@@ -806,7 +800,7 @@ export class GpuScene {
         uploadedBytes += physicalSlots.byteLength;
       } else {
         activeSlots = previous.activeSlots;
-        for (let first = 0; first < physicalSlots.length; ) {
+        for (let first = 0; first < physicalSlots.length;) {
           if (first < previous.count && physicalSlots[first] === previous.physicalSlots[first]) {
             first++;
             continue;
@@ -826,7 +820,7 @@ export class GpuScene {
           first = end;
         }
       }
-      this.candidateDomain = { handle, activeSlots, physicalSlots };
+      this.candidateDomain = { handle, activeSlots, physicalSlots, bytes };
       const target = replacement?.next ?? this.buffer;
       const changedRecords: number[] = [];
       for (let index = 0; index < source.count; index++) {
@@ -1404,7 +1398,8 @@ export class GpuScene {
       this.candidateDomain = {
         handle,
         activeSlots: entry.activeSlots,
-        physicalSlots: entry.physicalSlots.subarray(0, count)
+        physicalSlots: entry.physicalSlots.subarray(0, count),
+        bytes: entry.bytes
       };
       command.observeSubmission({
         submitted: (fence) => {
@@ -1575,6 +1570,32 @@ export class GpuScene {
       physicalSlots: domain.physicalSlots.subarray(0, count),
       count
     });
+  }
+
+  /** Low-frequency query topology capture from the same admitted CPU records
+   * as queryBindings(command). Never a GPU readback or visible-work decision. */
+  queryGeometryKeys(handle: InstanceSetHandle, command?: GPUCommandContext): Uint32Array {
+    this.queryBindings(command);
+    const entry = this.requireEntry(
+      handle,
+      "pending",
+      "resident",
+      "pending-patch",
+      "pending-append",
+      "pending-remove",
+      "pending-reconcile"
+    );
+    const domain = this.candidateDomain?.handle === handle ? this.candidateDomain : entry;
+    const count = domain === entry ? entry.count : domain.physicalSlots.length;
+    const view = new DataView(domain.bytes.buffer, domain.bytes.byteOffset, domain.bytes.byteLength);
+    const keys = new Uint32Array(count * 3);
+    for (let index = 0; index < count; index++) {
+      const at = index * GPU_INSTANCE_RECORD_STRIDE;
+      keys[index * 3] = view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.product_table_slot, true);
+      keys[index * 3 + 1] = view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.geometry_generation, true);
+      keys[index * 3 + 2] = view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index, true);
+    }
+    return keys;
   }
 
   hasDomain(handle: InstanceSetHandle): boolean {
@@ -1934,7 +1955,7 @@ export class GpuScene {
     stride: number
   ): number {
     let calls = 0;
-    for (let first = 0; first < slots.length; ) {
+    for (let first = 0; first < slots.length;) {
       let end = first + 1;
       while (end < slots.length && slots[end] === slots[end - 1]! + 1) end++;
       command.writeBuffer(
@@ -2261,7 +2282,7 @@ function normalizePatch(
     return delta === 0 ? left - right : delta;
   });
   let write = 0;
-  for (let read = 0; read < orders.length; ) {
+  for (let read = 0; read < orders.length;) {
     const index = indices[orders[read]!]!;
     let lastOrder = orders[read]!;
     read++;

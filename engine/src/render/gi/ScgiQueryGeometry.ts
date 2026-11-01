@@ -3,7 +3,7 @@ import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccou
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type {
   GeometryQueryGeometryLease,
-  GeometryQueryGeometrySegment,
+  GeometryQueryGeometrySegment
 } from "../../gpu/VirtualGeometryResidency.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { scgiQueryGeometryWgsl } from "../../shaders/scgi_query_geometry.js";
@@ -14,10 +14,7 @@ import { GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES } from "../../gpu/GeometryQueryDi
 /** An immutable asset/shard binding. Its source geometry owner retains pages;
  * this binding borrows them and owns only 64B of immutable scalar settings. */
 export class ScgiQueryGeometry {
-  private static readonly pipelines = new WeakMap<
-    GPUDevice,
-    Map<string, Promise<GPUComputePipeline>>
-  >();
+  private static readonly pipelines = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePipeline>>>();
   private destroyed = false;
 
   private constructor(
@@ -31,7 +28,7 @@ export class ScgiQueryGeometry {
     private readonly bindings: GPUBindGroup,
     private readonly plan: ScgiBvhPlan,
     private readonly accounting?: ResourceAccounting,
-    private readonly handle?: ResourceHandle,
+    private readonly handle?: ResourceHandle
   ) {}
 
   static async create(
@@ -45,6 +42,7 @@ export class ScgiQueryGeometry {
     primitiveCount = segment.queryAssets[asset]?.primitiveCount ?? 0,
     triangles?: GPUBuffer,
     accounting?: ResourceAccounting,
+    triangleOffset = 0
   ): Promise<ScgiQueryGeometry> {
     scgiInteger(asset, "query asset", 0, segment.queryAssets.length - 1);
     const range = segment.queryAssets[asset]!;
@@ -69,14 +67,14 @@ export class ScgiQueryGeometry {
     if (pipelinePromise === undefined) {
       const module = device.createShaderModule({
         label: "SCGI/shared Product triangle bounds",
-        code: scgiQueryGeometryWgsl(plan, triangles !== undefined),
+        code: scgiQueryGeometryWgsl(plan, triangles !== undefined)
       });
       pipelinePromise = PipelineCompilationQueue.forDevice(device).run(() =>
         device.createComputePipelineAsync({
           label: "SCGI/shared Product triangle bounds",
           layout: "auto",
-          compute: { module, entryPoint: "bounds" },
-        }),
+          compute: { module, entryPoint: "bounds" }
+        })
       );
       devicePipelines.set(pipelineKey, pipelinePromise);
     }
@@ -88,7 +86,7 @@ export class ScgiQueryGeometry {
       label: "SCGI/query geometry parameters",
       size: 64,
       usage: GPUBufferUsage.UNIFORM,
-      mappedAtCreation: true,
+      mappedAtCreation: true
     });
     try {
       new Uint32Array(settings.getMappedRange()).set([
@@ -106,11 +104,11 @@ export class ScgiQueryGeometry {
         0,
         new DataView(
           lease.cut.descriptor.assetRecords.buffer,
-          lease.cut.descriptor.assetRecords.byteOffset,
+          lease.cut.descriptor.assetRecords.byteOffset
         ).getUint32(asset * 128 + 88, true),
         0,
         0,
-        0,
+        0
       ]);
       settings.unmap();
       const bindings = device.createBindGroup({
@@ -118,10 +116,21 @@ export class ScgiQueryGeometry {
         entries: [
           { binding: 0, resource: { buffer: settings } },
           { binding: 1, resource: { buffer: scratch, size: plan.scratch.bytes } },
-          ...(triangles === undefined ? [] : [{ binding: 13, resource: { buffer: triangles } }]),
+          ...(triangles === undefined
+            ? []
+            : [
+                {
+                  binding: 13,
+                  resource: {
+                    buffer: triangles,
+                    offset: triangleOffset,
+                    size: Math.max(48, primitiveCount * 48)
+                  }
+                }
+              ]),
           { binding: 8, resource: { buffer: segment.metadata } },
-          ...lease.banks.map((buffer, index) => ({ binding: 9 + index, resource: { buffer } })),
-        ],
+          ...lease.banks.map((buffer, index) => ({ binding: 9 + index, resource: { buffer } }))
+        ]
       });
       return new ScgiQueryGeometry(
         lease,
@@ -140,10 +149,10 @@ export class ScgiQueryGeometry {
             owner: "SCGI/query geometry",
             category: "resident",
             label: settings.label,
-            bytes: settings.size,
+            bytes: settings.size
           },
-          settings,
-        ),
+          settings
+        )
       );
     } catch (error) {
       settings.destroy();
@@ -161,7 +170,9 @@ export class ScgiQueryGeometry {
     ) {
       throw new Error("Query geometry requires its live immutable publication");
     }
-    const pass = beginNativeComputePass(command.gpu_encoder, 156, { label: "SCGI/shared Product triangle bounds" });
+    const pass = beginNativeComputePass(command.gpu_encoder, 156, {
+      label: "SCGI/shared Product triangle bounds"
+    });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.bindings);
     pass.dispatchWorkgroups(Math.ceil(this.primitiveCount / 128));

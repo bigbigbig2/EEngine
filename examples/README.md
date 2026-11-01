@@ -21,6 +21,7 @@ examples/
 
 | 示例 | 内容 | 独立命令 | 端口 |
 | --- | --- | --- | --- |
+| `integrated/sponza` | 完整离线 Sponza + Bistro 默认效果 + SCGI，Gather 可选；资产仅本地 | `yarn demo:sponza` | 5184 |
 | `integrated/bistro-texture-compression` | Bistro Exterior + authored materials + BC texture product；默认 Cooked，`?mode=raw` 走浏览器 Raw cook | `yarn demo:bistro` | 5174 |
 | `integrated/dungeon-warkarma-texture-compression` | Dungeon Warkarma 离线 cook 几何与 BC 贴图；控件与渲染默认值与 Bistro 示例一致 | `yarn demo:dungeon` | 5176 |
 | `integrated/surface-cache-gi-lab` | 程序化连通房间与 SCGI 近场残差调试实验屋，不依赖外部模型 | `yarn demo:scgi` | 5173 |
@@ -40,6 +41,7 @@ Set-Location examples
 yarn install
 
 yarn dev                 # 5173，一个 dev server 提供全部示例
+yarn demo:sponza         # 5184，离线 Sponza 综合效果
 yarn demo:bistro         # 5174，只启动 Bistro 示例
 yarn demo:dungeon        # 5176，只启动 Dungeon 示例
 yarn demo:scgi           # 5173，只启动 SCGI 实验屋

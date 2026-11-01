@@ -423,15 +423,15 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   },
   {
     id: 154,
-    owner: "ScgiQueryBatch",
-    name: "ScgiQueryBatch/encode/compute-1",
+    owner: "ScgiQueryExecution",
+    name: "ScgiQueryExecution/encode/compute-1",
     domain: "gpu",
     role: "production"
   },
   {
     id: 155,
-    owner: "ScgiQueryBatch",
-    name: "ScgiQueryBatch/encode/compute-2",
+    owner: "ScgiQueryExecution",
+    name: "ScgiQueryExecution/encode/compute-2",
     domain: "gpu",
     role: "production"
   },

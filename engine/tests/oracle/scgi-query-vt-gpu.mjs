@@ -18,7 +18,7 @@ import {
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
 import { ScgiQueryScene } from "../../.test-dist/render/gi/ScgiQueryScene.js";
-import { ScgiQueryBatch } from "../../.test-dist/render/gi/ScgiQueryBatch.js";
+import { ScgiQueryExecution } from "../../.test-dist/render/gi/ScgiQueryExecution.js";
 import { ScgiQueryTraversal } from "../../.test-dist/render/gi/ScgiQueryTraversal.js";
 import { ScgiQueryHitWork } from "../../.test-dist/render/gi/ScgiQueryHitWork.js";
 import { createNativeMaterialBindings } from "../../.test-dist/gpu/NativeMaterialBindings.js";
@@ -306,7 +306,7 @@ export async function runScgiQueryVtGpuOracle(device) {
     const batch = allocate(80, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     const output = allocate(64, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     const read = allocate(96, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
-    const query = await ScgiQueryBatch.create(device, queryScene, {
+    const query = await ScgiQueryExecution.create(device, queryScene, {
       batch,
       rayCount: 1,
       resultByteOffset: 48,

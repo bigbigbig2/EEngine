@@ -1,3 +1,30 @@
+/* Altered WGSL adaptation of RadeonRays
+ * c8890b96b1f976bedd2cd280cc170dff5d655e0a,
+ * rr/src/core/src/dx/kernels/{top_level_intersector,intersector_common}.hlsl:
+ * near-first child-pair traversal with LDS hot stack and storage spill.
+ * Slabs use explicit zero-direction handling; scene traversal uses a checked explicit stack.
+ *
+ * Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+import { scgiQueryStackWgsl } from "./scgi_query_stack.js";
 import type { ScgiBvhPlan } from "../render/gi/ScgiBvhLayout.js";
 import type { NativeMaterialProgram } from "./native_material.js";
 import { scgiQuerySourceWgsl, SCGI_QUERY_INTERSECTION_WGSL } from "./scgi_query_geometry.js";
@@ -12,6 +39,8 @@ export function scgiQuerySceneWgsl(
   listWord?: number,
   routed = false,
   diagnostics = false,
+  capacity = 1,
+  pageId = 0
 ): string {
   const material = mode === "material";
   const attributes = material || (mode === "trace" && program !== null);
@@ -40,31 +69,6 @@ ${
 }`
     : ""
 }
-fn descriptor_for(slot: u32, primitive: u32, match_primitive: bool) -> u32 {
-  if (slot >= arrayLength(&query_source)) { return 0xffffffffu; }
-  let item = query_source[slot];
-  var lo = 0u;
-  var hi = arena[0];
-  loop {
-    if (lo >= hi) { break; }
-    let mid = lo + (hi - lo) / 2u;
-    let at = 4u + mid * 24u;
-    let before = arena[at + 8u] < item.product_table_slot ||
-      (arena[at + 8u] == item.product_table_slot && (arena[at + 3u] < eengine_instance_geometry_generation(item) ||
-       (arena[at + 3u] == eengine_instance_geometry_generation(item) && arena[at + 9u] < item.geometry_record_index)));
-    if (before) { lo = mid + 1u; } else { hi = mid; }
-  }
-  if (!match_primitive) { return lo; }
-  for (var i = 0u; i < arena[1]; i++) {
-    let index = lo + i;
-    if (index >= arena[0]) { break; }
-    let at = 4u + index * 24u;
-    if (arena[at + 8u] != item.product_table_slot || arena[at + 3u] != eengine_instance_geometry_generation(item) ||
-        arena[at + 9u] != item.geometry_record_index) { break; }
-    if (primitive >= arena[at + 4u] && primitive - arena[at + 4u] < arena[at + 5u]) { return index; }
-  }
-  return 0xffffffffu;
-}
 fn select_geometry(index: u32) {
   let at = 4u + index * 24u;
   geometry = GeometrySettings(arena[at], arena[at + 1u], arena[at + 2u], arena[at + 3u],
@@ -91,14 +95,12 @@ fn node_word(top: bool, base: u32, word: u32) -> u32 {
   if (top) { return tlas[word]; }
   return arena[base + word];
 }
-fn node_bounds(top: bool, base: u32, nodes: u32, node: u32) -> mat2x3f {
-  let at = nodes + node * 16u;
-  let a = bitcast<vec3f>(vec3u(node_word(top, base, at), node_word(top, base, at + 1u), node_word(top, base, at + 2u)));
-  let b = bitcast<vec3f>(vec3u(node_word(top, base, at + 8u), node_word(top, base, at + 9u), node_word(top, base, at + 10u)));
-  let c = bitcast<vec3f>(vec3u(node_word(top, base, at + 4u), node_word(top, base, at + 5u), node_word(top, base, at + 6u)));
-  let d = bitcast<vec3f>(vec3u(node_word(top, base, at + 12u), node_word(top, base, at + 13u), node_word(top, base, at + 14u)));
-  return mat2x3f(min(a, b), max(c, d));
+fn child_bounds(top: bool, base: u32, at: u32) -> mat2x3f {
+  return mat2x3f(
+    bitcast<vec3f>(vec3u(node_word(top, base, at), node_word(top, base, at + 1u), node_word(top, base, at + 2u))),
+    bitcast<vec3f>(vec3u(node_word(top, base, at + 4u), node_word(top, base, at + 5u), node_word(top, base, at + 6u))));
 }
+${mode === "trace" && routed ? scgiQueryStackWgsl(capacity) : ""}
 fn finite3(value: vec3f) -> bool {
   return all((bitcast<vec3u>(value) & vec3u(0x7f800000u)) != vec3u(0x7f800000u));
 }
@@ -106,7 +108,7 @@ ${
   mode === "trace"
     ? /* wgsl */ `
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3u) {
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
   ${
     routed
       ? `if (id.x >= atomicLoad(&ray_route[0])) { return; }
@@ -151,10 +153,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       batch[result + 3u] = 2u; return;
     }
   }
+  stack_lane = lane;
+  stack_ray = id.x;
+  stack_depth = 0u;
+  stack_local = 0u;
+  stack_peak = 0u;
+  stack_spills = 0u;
+  var best_descriptor = batch[ray + 8u];
   var top = true;
   var node = tlas[1];
-  var previous = 0xffffffffu;
-  var return_node = 0xffffffffu;
   var slot = 0xffffffffu;
   var descriptor = 0u;
   var base = 0u;
@@ -169,92 +176,63 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var origin = world_origin;
   var direction = world_direction;
   if (tlas[2] != 0u) { status = 5u; node = 0xffffffffu; }
+  if (count == 0u) { node = 0xffffffffu; }
   loop {
-    if (node == 0xffffffffu) {
-      if (top) { break; }
-      // One TLAS leaf per instance. All chunks of that Product asset are
-      // traversed here, so an unrelated large asset never multiplies the
-      // complete scene instance capacity.
-      let next_descriptor = descriptor + 1u;
-      if (next_descriptor < arena[0]) {
-        let old = 4u + descriptor * 24u;
-        let next = 4u + next_descriptor * 24u;
-        if (arena[next + 8u] == arena[old + 8u] && arena[next + 3u] == arena[old + 3u] &&
-            arena[next + 9u] == arena[old + 9u] &&
-            (trace.source_group == 0xffffffffu || arena[next + 21u] == trace.source_group)) {
-          descriptor = next_descriptor;
-          base = arena[next + 16u]; nodes = arena[next + 17u]; links = arena[next + 18u];
-          if (arena[base + 2u] != 0u) { status = 5u; break; }
-          count = arena[base]; node = arena[base + 1u]; previous = 0xffffffffu; visits = 0u;
-          continue;
-        }
-      }
+    if (node == 0xffffffffu) { break; }
+    if (node == 0xfffffffeu) {
       top = true;
-      previous = return_node;
-      node = tlas[${plan.hierarchy.ranges.links!.offset / 4}u + return_node * 2u];
-      base = 0u; nodes = ${plan.hierarchy.ranges.nodes!.offset / 4}u;
-      links = ${plan.hierarchy.ranges.links!.offset / 4}u; count = tlas[0];
-      origin = world_origin; direction = world_direction;
+      base = 0u;
+      nodes = ${plan.hierarchy.ranges.nodes!.offset / 4}u;
+      count = tlas[0];
+      origin = world_origin;
+      direction = world_direction;
+      node = stack_pop();
       continue;
     }
     node_visits++;
     if (top) { top_visits++; } else { visits++; }
     if (count == 0u || node >= count * 2u - 1u ||
-        (top && top_visits > (count * 2u - 1u) * 3u) ||
-        (!top && visits > (count * 2u - 1u) * 3u)) { status = 5u; break; }
-    let parent = node_word(top, base, links + node * 2u);
-    let bounds = node_bounds(top, base, nodes, node);
-    if (previous == parent && !box_hit(origin, direction, bounds[0], bounds[1], t_min, best)) {
-      previous = node; node = parent; continue;
+        (top && top_visits > count * 2u - 1u) || (!top && visits > count * 2u - 1u)) {
+      status = 5u; break;
     }
     let at = nodes + node * 16u;
     if (node < count - 1u) {
       let left = node_word(top, base, at + 3u);
       let right = node_word(top, base, at + 11u);
       if (left >= count * 2u - 1u || right >= count * 2u - 1u || left == right) { status = 5u; break; }
-      let l = node_bounds(top, base, nodes, left);
-      let r = node_bounds(top, base, nodes, right);
+      let l = child_bounds(top, base, at);
+      let r = child_bounds(top, base, at + 8u);
+      let lh = box_hit(origin, direction, l[0], l[1], t_min, best);
+      let rh = box_hit(origin, direction, r[0], r[1], t_min, best);
+      if (!lh && !rh) { node = stack_pop(); continue; }
       let ln = box_near(origin, direction, l[0], l[1], t_min);
       let rn = box_near(origin, direction, r[0], r[1], t_min);
-      let right_first = rn < ln || (rn == ln && right < left);
-      let first = select(left, right, right_first);
-      let second = select(right, left, right_first);
-      var next = parent;
-      if (previous == parent) { next = first; }
-      else if (previous == first) { next = second; }
-      else if (previous != second) { status = 5u; break; }
-      previous = node; node = next; continue;
+      let right_first = !lh || (rh && (rn < ln || (rn == ln && right < left)));
+      node = select(left, right, right_first);
+      if (lh && rh && !stack_push(select(right, left, right_first))) { status = 5u; break; }
+      continue;
     }
     let primitive = node_word(top, base, at + 3u);
     if (top) {
       if (primitive >= count) { status = 5u; break; }
       let pair = tlas[${plan.hierarchy.ranges.references!.offset / 4}u + primitive];
-      slot = pair;
-      if (slot >= arrayLength(&instances)) { status = 5u; break; }
+      let leaf_ref = ${plan.hierarchy.bytes / 4}u + pair * 4u;
+      if (leaf_ref + 4u > arrayLength(&tlas)) { status = 5u; break; }
+      slot = tlas[leaf_ref];
+      descriptor = tlas[leaf_ref + 1u];
+      if (slot >= arrayLength(&instances) || 4u + descriptor * 24u + 24u > arrayLength(&arena)) { status = 5u; break; }
       let instance = instances[slot];
       if ((instance.shardGenerationMaskFlags[3] & 0x80000000u) != 0u) { status = 3u; break; }
       if (((batch[ray + 10u] & 1u) != 0u && (instance.shardGenerationMaskFlags[3] & 2u) == 0u) ||
           (instance.shardGenerationMaskFlags[2] & batch[ray + 9u]) == 0u) {
-        previous = node; node = parent; continue;
+        node = stack_pop(); continue;
       }
-      descriptor = descriptor_for(slot, 0u, false);
-      if (trace.source_group != 0xffffffffu) {
-        loop {
-          if (descriptor >= arena[0]) { break; }
-          let d = 4u + descriptor * 24u;
-          if (arena[d + 8u] != query_source[slot].product_table_slot ||
-              arena[d + 3u] != eengine_instance_geometry_generation(query_source[slot]) ||
-              arena[d + 9u] != query_source[slot].geometry_record_index ||
-              arena[d + 21u] == trace.source_group) { break; }
-          descriptor++;
-        }
-      }
-      if (descriptor >= arena[0]) { status = 5u; break; }
       let d = 4u + descriptor * 24u;
-      base = arena[d + 16u]; nodes = arena[d + 17u]; links = arena[d + 18u];
+      base = arena[d + 16u]; nodes = arena[d + 17u];
       if (arena[base + 2u] != 0u) { status = 5u; break; }
       count = arena[base];
-      return_node = node; top = false; node = arena[base + 1u]; previous = 0xffffffffu; visits = 0u;
+      if (count == 0u || !stack_push(0xfffffffeu)) { status = 5u; break; }
+      top = false; node = arena[base + 1u]; visits = 0u;
       origin = affine_point(instance.worldToObject, world_origin, 1.0);
       direction = affine_point(instance.worldToObject, world_direction, 0.0);
       continue;
@@ -281,26 +259,31 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         (hit.t == best && (slot < best_slot || (slot == best_slot && stable < best_primitive))))) {
       best = hit.t; best_bary = hit.bary; best_slot = slot; best_primitive = stable;
       best_generation = arena[d + 3u];
+      best_descriptor = descriptor;
+      batch[ray + 11u] = ${pageId}u;
       let affine = instances[slot].objectToWorld;
       let determinant = dot(vec3f(affine[0], affine[1], affine[2]), cross(vec3f(affine[4], affine[5], affine[6]), vec3f(affine[8], affine[9], affine[10])));
       best_front = hit.front ^ select(0u, 1u, determinant < 0.0); status = 0u;
       if (trace.query_kind == 1u) { break; }
     }
-    previous = node; node = parent;
+    node = stack_pop();
   }
   ${
     routed && diagnostics
       ? `route_counter_add(1u, node_visits);
   route_counter_add(2u, triangle_tests);
-  route_counter_add(3u, coverage_tests);`
+  route_counter_add(3u, coverage_tests);
+  atomicMax(&ray_route[5], stack_peak);
+  route_counter_add(6u, stack_spills);`
       : ""
   }
+  batch[ray + 8u] = best_descriptor;
   batch[result] = bitcast<u32>(best); batch[result + 1u] = bitcast<u32>(best_bary.x);
   batch[result + 2u] = bitcast<u32>(best_bary.y); batch[result + 3u] = status;
   batch[result + 4u] = best_slot; batch[result + 5u] = best_primitive;
   batch[result + 6u] = best_generation; batch[result + 7u] = best_front;
 }`
-    : scgiAcceptedHitWgsl(material, outputStride, listWord, diagnostics)
+    : scgiAcceptedHitWgsl(material, outputStride, listWord, diagnostics, pageId)
 }
 `;
 }
@@ -310,6 +293,7 @@ function scgiAcceptedHitWgsl(
   stride: number,
   listWord?: number,
   diagnostics = false,
+  pageId = 0
 ): string {
   return /* wgsl */ `
 @compute @workgroup_size(64)
@@ -328,8 +312,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let slot = batch[result + 4u];
   if (slot >= arrayLength(&query_source)) { batch[result + 3u] = 5u; return; }
   let primitive = batch[result + 5u];
-  let descriptor = descriptor_for(slot, primitive, true);
-  if (descriptor >= arena[0]) { return; }
+  if (batch[ray_index * 12u + 11u] != ${pageId}u) { return; }
+  let descriptor = batch[ray_index * 12u + 8u];
+  if (4u + descriptor * 24u + 24u > arrayLength(&arena)) { batch[result + 3u] = 5u; return; }
   let at = 4u + descriptor * 24u;
   if (arena[at + 21u] != trace.source_group) { return; }
   select_geometry(descriptor);

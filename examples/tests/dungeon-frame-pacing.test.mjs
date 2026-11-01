@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DungeonFramePacing } from "../integrated/dungeon-warkarma-texture-compression/frame-pacing.ts";
+import { ExampleFramePacing } from "../shared/frame-pacing.ts";
 import { createTextureQualityReader } from "../integrated/dungeon-warkarma-texture-compression/texture-quality.ts";
 
 function harness(mode) {
@@ -8,7 +8,7 @@ function harness(mode) {
     attempts = [];
   let admitted = true,
     camera = 0;
-  const pacing = new DungeonFramePacing(
+  const pacing = new ExampleFramePacing(
     mode,
     (delta) => {
       interactions.push(delta);
