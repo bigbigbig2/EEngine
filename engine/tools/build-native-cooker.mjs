@@ -89,7 +89,7 @@ for (const path of [...sources, ...((await readdir(join(coreDir, "include/eengin
     createHash("sha256").update(await readFile(path)).digest("hex");
 }
 await writeFile(join(dirname(output), "source.json"), JSON.stringify({
-  profile: "OEGPACK5 Query4 SoA4 WebABI8 Zstd1.5.7 independent effective-prefix blocks",
+  profile: "OEGPACK5 Query4 SoA4 WebABI8 Zstd1.5.7 + meshoptimizer vertex-v1/stride4 Exact transport",
   compiler: spawnSync(compiler, ["--version"], { encoding: "utf8", windowsHide: true }).stdout.trim(),
   args, inputs, zstdRevision: zstd.revision,
   binarySha256: createHash("sha256").update(await readFile(output)).digest("hex"),

@@ -1,4 +1,4 @@
-import { decodeGeometryZstd } from "./codec/GeometryZstd.js";
+import { decodeGeometryZstd, decodeGeometryMeshZstd } from "./codec/GeometryZstd.js";
 import { imageTextureHash } from "./ImageTextureProduct.js";
 
 export const ASSET_BLOCK_DIRECTORY_BYTES = 64;
@@ -7,7 +7,7 @@ export interface AssetBlock {
   readonly offset: bigint;
   readonly encodedBytes: number;
   readonly decodedBytes: number;
-  readonly codec: 0 | 1;
+  readonly codec: 0 | 1 | 2;
   readonly checksum: number;
   readonly kind: 0 | 1;
   readonly logicalId: number;
@@ -38,7 +38,7 @@ export function readAssetBlock(view: DataView, at: number): AssetBlock {
     logicalId: view.getUint32(at + 60, true)
   };
   if (
-    block.codec > 1 ||
+    block.codec > 2 ||
     block.kind > 1 ||
     block.encodedBytes < 1 ||
     block.encodedBytes > 524288 ||
@@ -59,7 +59,12 @@ export async function decodeAssetBlock(block: AssetBlock, encoded: Uint8Array): 
     (await imageTextureHash(encoded)) !== block.blobId
   )
     throw new Error("Asset block content identity mismatch");
-  const decoded = block.codec === 0 ? encoded.slice() : await decodeGeometryZstd(encoded, block.decodedBytes);
+  const decoded =
+    block.codec === 0
+      ? encoded.slice()
+      : block.codec === 2
+        ? await decodeGeometryMeshZstd(encoded, block.decodedBytes)
+        : await decodeGeometryZstd(encoded, block.decodedBytes);
   if (decoded.length !== block.decodedBytes) throw new Error("Asset block decoded extent mismatch");
   return decoded;
 }

@@ -2,18 +2,10 @@ import { imageTextureHash, checkedImageHash, checkedImageU64 } from "./ImageText
 import { HttpRangeReadablePackV5 } from "./OegPackV5.js";
 import { productBytes } from "./MaterialProduct.js";
 
-export interface ReleaseBlobLocation {
-  readonly id: string;
-  readonly bytes: number;
-  readonly uri: string;
-  readonly offset: string;
-  readonly objectBytes: string;
-  readonly kind: string;
-  readonly kinds: readonly string[];
-  readonly decodedBytes: number;
-}
+import { readReleaseLocators, type ReleaseLocator } from "./ReleaseLocator.js";
+export type ReleaseBlobLocation = ReleaseLocator;
 export interface ReleaseRoot {
-  readonly schema: "eengine-asset-release-v1";
+  readonly schema: "eengine-asset-release-v2";
   readonly profile: "exact-soa4-query4-image5-scene1";
   readonly releaseId: string;
   readonly scene: string;
@@ -48,7 +40,7 @@ export class AssetRelease {
     const bytes = await boundedResponse(response, 128 * 1024);
     const root = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as ReleaseRoot;
     if (
-      root.schema !== "eengine-asset-release-v1" ||
+      root.schema !== "eengine-asset-release-v2" ||
       root.profile !== "exact-soa4-query4-image5-scene1" ||
       !Number.isInteger(root.blobCount) ||
       root.blobCount < 1 ||
@@ -141,9 +133,8 @@ export class AssetRelease {
           this.#fetchedBytes += bytes.length;
           if ((await imageTextureHash(bytes)) !== entry.id)
             throw new Error("Release locator page hash mismatch");
-          const rows = JSON.parse(
-            new TextDecoder("utf-8", { fatal: true }).decode(bytes)
-          ) as ReleaseBlobLocation[];
+          const rows = readReleaseLocators(bytes, prefix);
+          this.#abort.signal.throwIfAborted();
           if (!Array.isArray(rows) || rows.length > 4096)
             throw new Error("Release locator page capacity exceeded");
           const records = new Map<string, ReleaseBlobLocation>();
@@ -163,13 +154,13 @@ export class AssetRelease {
               throw new Error("Invalid or duplicate release blob locator");
             records.set(row.id, Object.freeze({ ...row, uri: new URL(row.uri, this.url).href }));
           }
-          while (this.#pages.size && this.#metadataBytes + bytes.length * 4 > 8 * 1024 ** 2) {
+          while (this.#pages.size && this.#metadataBytes + bytes.length * 8 > 8 * 1024 ** 2) {
             const key = this.#pages.keys().next().value!;
             this.#metadataBytes -= this.#pages.get(key)!.bytes;
             this.#pages.delete(key);
           }
-          this.#metadataBytes += bytes.length * 4;
-          this.#pages.set(prefix, { bytes: bytes.length * 4, records });
+          this.#metadataBytes += bytes.length * 8;
+          this.#pages.set(prefix, { bytes: bytes.length * 8, records });
           return records;
         }).finally(() => this.#pending.delete(prefix));
         this.#pending.set(prefix, pending);

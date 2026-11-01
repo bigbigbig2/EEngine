@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { resolve, join, dirname, relative, isAbsolute } from "node:path";
 import { AssetCompilerStore, contentHash, canonicalJson, hashFile } from "./asset-compiler-store.mjs";
+import { writeReleaseLocators, readReleaseLocators } from "../.test-dist/assets/ReleaseLocator.js";
 import { readInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
 
 /** Stable affinity buckets bound update amplification. Layout never changes a
@@ -133,16 +134,16 @@ async function planUnlocked({
   const locatorPages = {};
   await mkdir(join(output, "locators"), { recursive: true });
   for (const [prefix, page] of pages) {
-    const bytes = Buffer.from(canonicalJson(page));
+    const bytes = Buffer.from(writeReleaseLocators(page));
     if (page.length > 4096 || bytes.length > 512 * 1024)
       throw new RangeError("Locator prefix capacity exceeded; partition release");
     const id = contentHash(bytes),
-      uri = `locators/${id}.json`;
+      uri = `locators/${id}.oelc`;
     await immutableBytes(join(output, uri), bytes);
     locatorPages[prefix] = { uri, id, bytes: bytes.length };
   }
   const content = {
-    schema: "eengine-asset-release-v1",
+    schema: "eengine-asset-release-v2",
     profile: "exact-soa4-query4-image5-scene1",
     scene,
     locatorPages,
@@ -197,7 +198,7 @@ export async function verifyAssetRelease(output, root = null, signal) {
   output = resolve(output);
   root ??= JSON.parse(await readFile(join(output, "release.json")));
   const { releaseId, ...content } = root;
-  if (root.schema !== "eengine-asset-release-v1" || contentHash(canonicalJson(content)) !== releaseId)
+  if (root.schema !== "eengine-asset-release-v2" || contentHash(canonicalJson(content)) !== releaseId)
     throw new Error("Release root hash/schema mismatch");
   const files = new Map(),
     rows = [];
@@ -207,7 +208,7 @@ export async function verifyAssetRelease(output, root = null, signal) {
     if (bytes.length !== page.bytes || contentHash(bytes) !== page.id)
       throw new Error("Locator page hash/length mismatch");
     files.set(page.uri, { path, bytes: bytes.length, sha256: page.id, kind: "metadata" });
-    const entries = JSON.parse(bytes);
+    const entries = readReleaseLocators(bytes, prefix);
     if (entries.length > 4096) throw new Error("Locator page capacity exceeded");
     for (const row of entries) {
       if (

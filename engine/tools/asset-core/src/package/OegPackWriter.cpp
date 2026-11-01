@@ -4,6 +4,7 @@
 #include "eengine_asset/OegPackCodec.h"
 
 #include "eengine_asset/GeometryZstd.h"
+#include "eengine_asset/GeometryMeshTransport.h"
 
 #include <algorithm>
 #include <chrono>
@@ -41,6 +42,11 @@ EncodedBlock EncodeBlock(const std::vector<std::uint8_t>& decoded, std::uint32_t
     block.encoded = EncodeGeometryZstd(decoded);
     block.decodedBytes = std::uint32_t(decoded.size());
     block.codec = block.encoded.size() < decoded.size() ? 1u : 0u;
+    auto mesh = EncodeGeometryMeshTransport(decoded);
+    if (!mesh.empty() && mesh.size() < block.encoded.size()) {
+        block.encoded = std::move(mesh);
+        block.codec = 2u;
+    }
     block.blobId = Sha256(block.encoded);
     block.checksum = Crc32(block.encoded.data(),block.encoded.size());
     block.kind = kind; block.logicalId = id;
@@ -65,7 +71,7 @@ std::vector<std::uint8_t> DecodeBlock(const std::vector<std::uint8_t>& file, con
     const std::uint64_t offset=Word(record,32u)|(std::uint64_t(Word(record,36u))<<32u);
     const auto encoded=Word(record,40u),decoded=Word(record,44u),codec=Word(record,48u);
     if (offset!=cursor || offset>file.size() || encoded>file.size()-offset || encoded==0u || encoded>524288u ||
-        decoded==0u || decoded>(kind==0u?262144u:524288u) || codec>1u || (codec==0u && encoded!=decoded) ||
+        decoded==0u || decoded>(kind==0u?262144u:524288u) || codec>2u || (codec==0u && encoded!=decoded) ||
         Word(record,56u)!=kind || Word(record,60u)!=id) throw std::runtime_error("Invalid independent asset block extent/identity");
     cursor+=encoded;
     if (!decode) return {};
@@ -75,7 +81,10 @@ std::vector<std::uint8_t> DecodeBlock(const std::vector<std::uint8_t>& file, con
         throw std::runtime_error("Asset block content identity mismatch");
     std::vector<std::uint8_t> result(decoded);
     if (codec==0u) std::memcpy(result.data(),input,decoded);
-    else {
+    else if (codec==2u) {
+        if (!DecodeGeometryMeshTransport(input,encoded,result.data(),decoded))
+            throw std::runtime_error("Asset mesh transport decode failed");
+    } else {
         if (!IsGeometryZstdFrame(input,encoded,decoded)) throw std::runtime_error("Invalid independent asset Zstd frame");
         const auto count=ZSTD_decompress(result.data(),result.size(),input,encoded);
         if (ZSTD_isError(count) || count!=decoded) throw std::runtime_error("Asset block decode failed");

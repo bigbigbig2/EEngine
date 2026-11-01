@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { zstdCompressSync, constants as zlibConstants } from "node:zlib";
+import { encodeExactMask } from "../exact-mask-transport.mjs";
 import { deflateSync } from "node:zlib";
 import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook.js";
 import { validateImageAvif } from "../../.test-dist/assets/codec/ImageTextureAvif.js";
@@ -32,6 +32,7 @@ export async function nativeCook(
           await readFile(new URL("../../.test-dist/assets/codec/ImageTextureCook.js", import.meta.url))
         ),
         nativeGlue: hash(await readFile(fileURLToPath(import.meta.url))),
+        exactMask: hash(await readFile(new URL("../exact-mask-transport.mjs", import.meta.url))),
         candidate
       })
     )
@@ -51,14 +52,7 @@ export async function nativeCook(
     {
       encodeConcurrency: concurrency,
       async encodeExact(input) {
-        const bytes = zstdCompressSync(input, {
-          params: {
-            [zlibConstants.ZSTD_c_compressionLevel]: 9,
-            [zlibConstants.ZSTD_c_checksumFlag]: 1,
-            [zlibConstants.ZSTD_c_windowLog]: 19
-          }
-        });
-        return { codec: "zstd", bytes: new Uint8Array(bytes) };
+        return encodeExactMask(input);
       },
       async encodeAvif(input, semantic, quality) {
         const key = hash(input.rgba);

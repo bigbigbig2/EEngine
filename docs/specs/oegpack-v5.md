@@ -7,6 +7,9 @@ verifies:
     - engine/tools/asset-core/src/product/DecodedGeometryProduct.cpp
     - engine/src/assets/OegPackV5.ts
     - engine/src/assets/AssetBlocks.ts
+    - engine/src/assets/codec/GeometryZstd.ts
+    - engine/tools/asset-core/include/eengine_asset/GeometryMeshTransport.h
+    - engine/tools/asset-core/src/GeometryMeshDecoder.cpp
     - engine/src/assets/geometry-product/GeometryQueryProduct.ts
     - engine/src/assets/geometry-product/OegPackProductProvider.ts
 ---
@@ -46,7 +49,7 @@ verifies:
 | 48/52 | codec / CRC32(encoded) |
 | 56/60 | kind / logical PageID |
 
-codec0为raw且encoded=decoded；codec1为完整独立Zstd frame。必须checksum、已知content size、无字典、受限window、无尾字节或串联frame。G decoded≤256KiB，Q≤512KiB；固定4MiB Zstd WASM heap。每块校验长度、CRC和encoded SHA；Query index另认证decoded Query SHA。G/Q可合并一次Range，分别解码/验证，不能把整个Q放入启动prefix。
+codec0为raw且encoded=decoded；codec1为完整独立Zstd frame。必须checksum、已知content size、无字典、受限window、无尾字节或串联frame。codec2为EMV1包裹的meshoptimizer vertex v1 stride4 + Zstd：12B LE头依次为magic `0x31564d45`、原decoded长度、meshopt intermediate长度，后接与codec1相同的独立checksummed Zstd frame。intermediate≤512KiB，原decoded长度必须与block目录一致且是4的倍数；恢复后调用完整上游vertex decoder，不使用浮点filter、remap或三角codec。Native只有含12B头实际小于raw/Zstd时才选2。G decoded≤256KiB，Q≤512KiB；固定4MiB共享WASM heap内增加512KiB static intermediate，不新增第二module/heap。每块校验长度、CRC和encoded SHA；Query index另认证decoded Query SHA。G/Q可合并一次Range，分别解码/验证，不能把整个Q放入启动prefix。
 
 ## Query index
 

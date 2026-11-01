@@ -11,6 +11,16 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "geometry-transport",
+    file: "engine/tests/oracle/geometry-transport-gpu.mjs",
+    url: "/engine/tests/oracle/geometry-transport-gpu.mjs",
+    entry: "runGeometryTransportGpu",
+    allowPrefixes: [".local/validation/geometry-transport/"],
+    timeoutMs: 120000,
+    description:
+      "Native Exact codec2 through shared Worker to GPU u32 readback and cold/cancel/reload/device replacement."
+  }),
+  Object.freeze({
     name: "asset-release-vt-scgi",
     file: "engine/tests/oracle/asset-release-gpu.mjs",
     url: "/engine/tests/oracle/asset-release-gpu.mjs",

@@ -1,6 +1,7 @@
 import { open, readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { crc32, zstdDecompressSync } from "node:zlib";
+import { decodeMeshTransport } from "./decode-asset-transport.mjs";
 
 // Reuse the production layout source; this tool never creates or rewrites a pack.
 const layout = JSON.parse(
@@ -197,7 +198,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
         encodedBytes > 524288 ||
         !decodedBytes ||
         decodedBytes > (kind ? 524288 : PAGE_BYTES) ||
-        ![0, 1].includes(codec) ||
+        ![0, 1, 2].includes(codec) ||
         (codec === 0 && encodedBytes !== decodedBytes)
       )
         throw new Error("Invalid asset block extent");
@@ -207,8 +208,44 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
         createHash("sha256").update(encoded).digest("hex") !== record.subarray(0, 32).toString("hex")
       )
         throw new Error("Asset block identity mismatch");
-      const decoded = codec === 0 ? encoded : zstdDecompressSync(encoded, { maxOutputLength: decodedBytes });
+      const decoded =
+        codec === 0
+          ? encoded
+          : codec === 2
+            ? await decodeMeshTransport(encoded, decodedBytes)
+            : zstdDecompressSync(encoded, { maxOutputLength: decodedBytes });
       if (decoded.length !== decodedBytes) throw new Error("Block decode extent mismatch");
+      result.transport ??= {};
+      const transport = (result.transport[`${kind ? "query" : "geometry"}/${codec}`] ??= {
+        blocks: 0,
+        encodedBytes: 0,
+        decodedBytes: 0
+      });
+      transport.blocks++;
+      transport.encodedBytes += encodedBytes;
+      transport.decodedBytes += decodedBytes;
+      if (codec === 2)
+        remark?.({
+          object: `${kind ? "Query" : "Geometry"} page ${id}`,
+          action: "exact-transport",
+          decision: "encoded",
+          evidence: "measured",
+          reason:
+            "meshoptimizer vertex v1 stride4 + Zstd selected including its 12-byte wrapper; decoded bytes preserve identity and corner order",
+          before: { logicalBytes: decodedBytes },
+          after: { physicalBytes: encodedBytes }
+        });
+      else
+        remark?.({
+          object: `${kind ? "Query" : "Geometry"} page ${id}`,
+          action: "exact-transport",
+          decision: "retained",
+          evidence: "derived",
+          reason:
+            "Raw/Zstd retained; the eligible independent checksummed mesh+Zstd candidate including its 12-byte wrapper must be strictly smaller to be selected",
+          before: { logicalBytes: decodedBytes },
+          after: { physicalBytes: encodedBytes }
+        });
       blob?.(record.subarray(0, 32).toString("hex"), encodedBytes, kind ? "query" : "geometry");
       return { at, encodedBytes, decodedBytes, decoded };
     };

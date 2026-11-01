@@ -1,5 +1,5 @@
 ---
-id: specs/offline-asset-release-v1
+id: specs/offline-asset-release-v2
 state: current
 verifies:
   files:
@@ -9,6 +9,8 @@ verifies:
     - engine/tools/asset-release-accounting.mjs
     - engine/tools/verify-offline-scene.mjs
     - engine/src/assets/AssetRelease.ts
+    - engine/src/assets/ReleaseLocator.ts
+    - engine/tools/exact-mask-transport.mjs
     - engine/src/assets/ImageTextureProduct.ts
     - engine/src/assets/ImageTexturePayload.ts
     - engine/src/assets/MaterialProduct.ts
@@ -17,7 +19,7 @@ verifies:
     - engine/src/gpu/GpuModelResidency.ts
 ---
 
-# Offline Asset Release V1
+# Offline Asset Release V2
 
 目标与阶段边界见[统一设计](../design/eengine-offline-asset-compiler-2026-11.md)，实际检查与限制见[执行§18](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p1-release-results)。本文只冻结当前生产合同；旧产物重新 Cook，不提供旧 Image 或 Scene 发布 reader。
 
@@ -25,7 +27,7 @@ verifies:
 
 `ProductID`标识产品语义；`BlobID = SHA256(exact encoded bytes)`标识不可变字节；`ReleaseID = SHA256(canonical JSON(root without releaseId))`标识本次位置布局。Product不包含CDN地址。多个语义角色可引用相同Blob，locator保留`kind/kinds`；位置不参与产品身份。
 
-唯一可变入口`release.json`采用`eengine-asset-release-v1`与profile `exact-soa4-query4-image5-scene1`，含scene BlobID、最多256个locator页、blobCount与qualityEvaluated。根≤128KiB。locator页由BlobID前2个hex分区，各≤4096项/512KiB。每项包含`id/bytes/decodedBytes/kind/kinds/priority/uri/offset/objectBytes`；位置是相对URI和十进制u64。每个shard无重叠、无未归属尾部，完整hash与typed依赖在root切换前验证。
+唯一可变入口`release.json`采用`eengine-asset-release-v2`与profile `exact-soa4-query4-image5-scene1`，含scene BlobID、最多256个locator页、blobCount与qualityEvaluated。根≤128KiB。locator页由BlobID前2个hex分区，各≤4096项/512KiB。二进制页采用OELC1；解析后保持`id/bytes/decodedBytes/kind/kinds/priority/uri/offset/objectBytes`视图。页长为`32 + 40*shardCount + 64*blobCount`：32B头含magic/version/counts与保留零，40B shard行含完整SHA256与u64 objectBytes；64B blob行含SHA256、u64 offset、u32 shardIndex/encodedBytes/decodedBytes/kindMask、u16 primaryKind、u8 priority与保留零。shard表及blob表严格按hash排序、拒绝重复/越界/未知kind/非法保留位。URI由完整shard hash导出，不在每行重复。Runtime继续使用BigInt，不把u64身份域降为Number。旧V1 JSON locator重新发布或Cook，不提供生产兼容reader。每个shard无重叠、无未归属尾部，完整hash与typed依赖在root切换前验证。
 
 Planner先按bootstrap/stream与affinity hash前1个hex形成最多32个桶；桶内按affinity、order、BlobID稳定排序，再形成默认≤16MiB、允许1KiB～64MiB的shard。G/Q与RGB/exact优先邻近，重复Blob或不同urgency可能使其分离，reader支持分开读取。桶内插入可能重写本桶多个shard；此合同不承诺严格O(1)更新。
 
@@ -37,7 +39,7 @@ Planner先按bootstrap/stream与affinity hash前1个hex形成最多32个桶；�
 | --- | --- |
 | Geometry Release | `eengine-geometry-release-v1`，保持既有ProductID，引用Native OEGPACK5 metadata prefix和每页geometry/query Blob。Native容器是编译中间结果；位置重排不重新LOD Cook。 |
 | Image | schemaVersion5；content/recipe、logicalSemantic/channelMask/channelMap、完整mip/plane域。item只存SHA、codec、长度与域，不内联位置；source用独立locator绑定。R→BC4、RG→BC5、RGB/RGBA→原BC7。 |
-| Exact Plane | 全域同UNORM8常量时零payload；否则raw或独立Zstd。Native level9/windowLog19/checksum，压缩不小于raw则用raw；解码必须逐字节R8相同。单owner≤512²B，复用既有固定4MiB Zstd WASM。 |
+| Exact Plane | 全域同UNORM8常量时零payload；否则raw或独立Zstd。Native levels9/15/19择实际最小值，windowLog19/checksum，压缩不小于raw则用raw；解码必须逐字节R8相同。单owner≤512²B，复用既有固定4MiB Zstd WASM。 |
 | Material | `eengine-material-product-v1`，Definition/参数/texture binding/sampler/transform分别intern。参数与图constant以F32 bit words保存；Standard恢复可变参数和typed slots，custom恢复原AppearanceGraph。Application实例保持独立。 |
 | Model | `eengine-model-product-v1`，geometry ref+asset index+material index+geometry profile。具体Material不制造新的Geometry Product，兼容性仍由几何Cook合同决定。 |
 | Scene | `eengine-scene-product-v1`，Material引用、Image/Model有限字典、cell目录页、源/展开placement计数、source/bounds/evidence。cell目录每页≤256项；cell含有界instance block refs。按64单位空间桶归属，完整world AABB支撑跨cell需求，大对象只有一个稳定成员。 |
@@ -53,7 +55,7 @@ Image interior不绑定sampler/address。`withAddress`恢复binding语义，resi
 
 Loader不创建长期GPU资源。`Renderer.prepare/render/releaseScene`继续使用原ScenePublication、GpuModelResidency、VG、VT与query。`GpuModelResidency`按ProductID/revision与逐字节descriptor一致性共享一次物理geometry admission，材质appearance独立；首个Range provider保留到全部共享消费者与publication/query fences退休。失败fence隔离到device teardown，不伪造退休成功。
 
-Replayable离线source不主动物化所有声明页，不进入全量spill；原Web producer仍使用既有有界artifact store。Range经原Worker/credit/hash验证，G/Q可一次邻近Range或分开读取。metadata读取最多4并发、合计64MiB encoded在途信用；locator cache按4×encoded估算并限制8MiB，Geometry CPU metadata按6×prefix收费、合计64MiB预准入，Image目录/索引/locator引用按12×directory encoded收费、独立合计64MiB并在读取目录前准入，GPU共享descriptor合计32MiB。上述收费是显式容量合同，不等于JS/browser RSS精确峰值。已返回且consumer持有的decoded数据不计入在途信用。
+Replayable离线source不主动物化所有声明页，不进入全量spill；原Web producer仍使用既有有界artifact store。Range经原Worker/credit/hash验证，G/Q可一次邻近Range或分开读取。metadata读取最多4并发、合计64MiB encoded在途信用；locator cache按8×encoded估算并限制8MiB，Geometry CPU metadata按6×prefix收费、合计64MiB预准入，Image目录/索引/locator引用按12×directory encoded收费、独立合计64MiB并在读取目录前准入，GPU共享descriptor合计32MiB。上述收费是显式容量合同，不等于JS/browser RSS精确峰值。已返回且consumer持有的decoded数据不计入在途信用。
 
 调用方应先撤cell并完成Renderer/query退休，再`close()` source；close等待末Model content退休，不能关闭仍借用它的GPU consumer后让source复活。`.close()`取消source IO；显式lease/fence错误须可观察。
 
@@ -62,3 +64,5 @@ Replayable离线source不主动物化所有声明页，不进入全量spill；�
 `asset-size-accounting`以当前root可达的唯一物理闭包计TOTAL，分类互斥；逐LOD/leaf/parent属性、header、Query graph/maps、Image semantic/mip/mode/exact、Material intern数、Instance与CAS另列嵌套计数。CAS logical/dedup来自匹配ReleaseID的构建receipt；release-only拷贝缺少receipt时为null，不猜测。首屏bootstrap为所有priority0 blobs及根/locator的保守计数，不代表真实相机网络trace。Runtime RAM/VRAM与cold Range另用真实证据。
 
 fixed保持`qualityEvaluated=false`；High搜索必须保留全部resident20/VT60候选及现有GPU material/normal/alpha/边界评价合同。P1不新增direct BC/UASTC/XUBC7网络codec，不取得Spark shader公开再分发许可，不授予Compact或整场性能资格。
+
+P2 transport与布局选择、Cost Cards、候选拒绝与测试记录统一见[执行§19](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p2-results)。二进制locator不改变BlobID与ProductID；repack只改变位置/ReleaseID。

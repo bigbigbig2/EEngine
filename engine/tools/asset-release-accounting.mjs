@@ -147,6 +147,19 @@ export async function accountAssetRelease(directory, { signal, producerEvidence 
       }
     for (const item of directoryProduct.items) {
       const plane = directoryProduct.planes[item.plane];
+      if (item.kind === "exact")
+        remarks.push({
+          object: `${row.id}/${item.id}`,
+          action: "exact-mask-transport",
+          decision: item.codec === "raw" ? "retained" : "encoded",
+          evidence: "measured",
+          reason:
+            item.codec === "raw"
+              ? "Exact R8 owner retained raw; an independent compressed frame must be strictly smaller including its header"
+              : "Independent checksummed Zstd frame restores the identical R8 owner; exact does not require raw storage",
+          before: { logicalBytes: item.decodedBytes },
+          after: { physicalBytes: item.bytes }
+        });
       for (const [table, key] of [
         [image.bySemantic, plane.semantic],
         [image.byMip, item.mip],

@@ -1,8 +1,9 @@
 {
   "revision": "f8745da6ff1ad1e7bab384bd1f9d742439278e99",
-  "license": "BSD-3-Clause",
+  "meshoptimizer": "9e1f07b159d3cb777f1c67ed31fc11fd117986f4",
+  "license": "BSD-3-Clause AND MIT",
   "recipe": "engine/tools/build-geometry-zstd.mjs",
-  "buildScriptHash": "1d04d4c2a869f288f571d81bf197c18f79d8a2022c1b962049cc250ee5e000e7",
+  "buildScriptHash": "98b2bfedc0303e2ebfcb707802f5aa1499862da913ea9f86c89aa9c8b3f29b9a",
   "compiler": "emcc (Emscripten gcc/clang-like replacement + linker emulating GNU ld) 6.0.9 (4e4223852a0835923411059a3929907d7df1232e)\r\nCopyright (C) 2026 the Emscripten authors (see AUTHORS.txt)\r\nThis is free and open source software under the MIT license.\r\nThere is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.",
   "args": [
     "-O3",
@@ -11,6 +12,9 @@
     "-DZSTD_DISABLE_ASM=1",
     "-ID:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\zstd\\lib",
     "D:\\shu\\engine\\engine\\tools\\asset-core\\src\\GeometryZstdDecoder.c",
+    "-ID:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\meshoptimizer",
+    "D:\\shu\\engine\\engine\\tools\\asset-core\\src\\GeometryMeshDecoder.cpp",
+    "D:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\meshoptimizer\\vertexcodec.cpp",
     "D:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\zstd\\lib\\common\\debug.c",
     "D:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\zstd\\lib\\common\\entropy_common.c",
     "D:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\zstd\\lib\\common\\error_private.c",
@@ -32,14 +36,15 @@
     "-sINITIAL_MEMORY=4194304",
     "-sSTACK_SIZE=1048576",
     "-sABORTING_MALLOC=0",
-    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_geometry_zstd_decode']",
+    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_geometry_zstd_decode','_geometry_mesh_zstd_decode']",
     "-sEXPORTED_RUNTIME_METHODS=['HEAPU8']"
   ],
   "glueHash": "6fb02e75e5f2d8da252498630b84226cb82bbb69cab65904df13644aae4a78a5",
+  "meshGlueHash": "17c99caf1ceba24d4176648a09dfc60794025af24eb3b712664cf234856e9e0d",
   "memoryBytes": 4194304,
-  "profile": "one checksummed frame, no dictionary, exactly 256KiB, window <=256KiB",
+  "profile": "one checksummed Zstd frame, no dictionary, decoded/window <=512KiB; optional byte-exact meshopt vertex v1 stride4",
   "hashes": {
-    "geometry_zstd.js": "0fb7f5b1928c8f59bdca48eaeb7f37a8fc60ce9349bec18946aaed25913da376",
-    "geometry_zstd.wasm": "7d4913b7cfb1288f4173a58235c5253bb03f6eb4a524afa6d1d68a4b6d9857c1"
+    "geometry_zstd.js": "8dd4029a9c46d416e658076a1cc7b40e4ab4b951ec79fa8b0746c0fa6a904b8a",
+    "geometry_zstd.wasm": "718532aa6d170835b6ad2fa3f59281072f039cd30ae5e73935e78e08942f8dde"
   }
 }

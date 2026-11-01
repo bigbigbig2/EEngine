@@ -84,6 +84,24 @@ test("Release Range rejects status/hash/extent corruption; cancelled locator wai
     assert.equal((await sibling).id, scene.id);
     pendingRelease.close();
     await assert.rejects(pendingRelease.read(scene.id), /closed/);
+    mode = "valid";
+    const lateRelease = await AssetRelease.open("https://release.test/release.json");
+    const lateEntered = new Promise((resolve) => {
+      entered = resolve;
+    });
+    mode = "blocked";
+    const late = lateRelease.location(scene.id);
+    await lateEntered;
+    lateRelease.close();
+    unblock();
+    await assert.rejects(late, /closed/);
+    // The caller rejects immediately; wait for the shared IO finally before
+    // asserting its credit. A closed source must never repopulate its cache.
+    const deadline = Date.now() + 1000;
+    while (lateRelease.evidence().inFlight && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    assert.equal(lateRelease.evidence().locatorRetainedBytes, 0);
+    assert.equal(lateRelease.evidence().inFlightEncodedBytes, 0);
   } finally {
     globalThis.fetch = fetch;
   }

@@ -10,7 +10,7 @@ verifies:
 # OEGPACK Scene Manifest V4（`scene.oescene`）
 
 Status: compiler intermediate / low-level authoring contract
-Owners: Native Offline Cooker（`tools/asset-core`）与离线编译步骤负责写入。正常离线发布与应用加载使用[Asset Release V1](offline-asset-release-v1.md)的Scene/Model/Instance产品及`loadAssetRelease`；本格式不再是发布根。低级OEGPACK authoring/provider仍可显式读取其索引，不构成旧发布格式兼容路径。
+Owners: Native Offline Cooker（`tools/asset-core`）与离线编译步骤负责写入。正常离线发布与应用加载使用[Asset Release V1](offline-asset-release-v2.md)的Scene/Model/Instance产品及`loadAssetRelease`；本格式不再是发布根。低级OEGPACK authoring/provider仍可显式读取其索引，不构成旧发布格式兼容路径。
 
 ## 目的与所有权
 

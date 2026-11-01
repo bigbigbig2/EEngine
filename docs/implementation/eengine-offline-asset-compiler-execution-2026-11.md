@@ -44,7 +44,7 @@ verifies:
 
 # EEngine Offline Asset Compiler：执行计划与研究记录
 
-配套唯一[设计](../design/eengine-offline-asset-compiler-2026-11.md)。研究源码基线`bc50a6398d1328c959c13d8373aa3defaf910293`，2026-11-01；P0-1/2已完成并提交为`d2d71600`，结果分别见§15、§16。用户随后授权连续实现P1-1、P1-2、P1-3；三单元已完成必要接线与集中检查，结果见[§17](#p1-results)，本次连续授权的P1-4～P1-7结果见[§18](#p1-release-results)，停止边界为P2。稳定生产合同为OEGPACK5 / Geometry Product schema4 / Query4 / WebCook ABI8 / Image schema5 / Asset Release V1；旧产物要求重新Cook，不提供永久兼容桥。未授权部署或全场recook。
+配套唯一[设计](../design/eengine-offline-asset-compiler-2026-11.md)。研究源码基线`bc50a6398d1328c959c13d8373aa3defaf910293`，2026-11-01；P0-1/2已完成并提交为`d2d71600`，结果分别见§15、§16。用户随后授权连续实现P1-1、P1-2、P1-3；三单元已完成必要接线与集中检查，结果见[§17](#p1-results)，本次连续授权的P1-4～P1-7结果见[§18](#p1-release-results)，用户随后授权P2-1～P2-3连续实施，当前结果与停止边界见[§19](#p2-results)。稳定生产合同为OEGPACK5 / Geometry Product schema4 / Query4 / WebCook ABI8 / Image schema5 / Asset Release V2；旧产物要求重新Cook，不提供永久兼容桥。未授权部署或全场recook。
 
 原局部Cook设计与C1–C4计划由本对文档吸收并删除；来源合并到[同一账本](../porting/renderer.md#offline-asset-compiler-research-2026-11-01)，不保留旧文件redirect或另一份progress。已有图片传输Runtime的实施结果/失败继续属于[原执行记录](eengine-extreme-web-asset-compression-execution-2026-10.md)，未来Compiler目标和P0–P3由此处维护，不能恢复旧BC产品或把AVIF永久锁成唯一Offline候选。
 
@@ -198,7 +198,7 @@ P0-1 Accounting + Remarks ── P0-2 Correctness / consumer oracles
 
 ### P2-1 Geometry transport
 
-复用当前raw/Zstd，对照meshoptimizer vertex+Zstd与NVIDIA完整uint32 arithmetic+可选Zstd；所有raw盈利条件、bit-width、边界/错误和完整解码保留。topology仅比较保序方案或带角点恢复的meshlet codec；完整u32 maps不默认走IndexSequence。复用Zorah三样本，增加代表性大原型及带全部attribute、薄片、MASK、极值/跨符号F32的小fixture，不只选平面。
+复用当前raw/Zstd，对照meshoptimizer vertex+Zstd与NVIDIA完整uint32 arithmetic+可选Zstd；所有raw盈利条件、bit-width、边界/错误和完整解码保留。topology仅比较保序方案或带角点恢复的meshlet codec；完整u32 maps不默认走IndexSequence。按用户本轮明确要求不使用Zorah，以完整Dungeon与Venice替代，并增加代表性大原型及带全部attribute、薄片、MASK、极值/跨符号F32的小fixture，不只选平面。
 
 要求CPU Native及真实WASM解码重建同SoA/identity/corners；逐字节oracle、malformed拒绝、小真实GPU读取、warm/cold/cancel/loss/reload。最终字节含目录/sideband/module；decoded/scratch上界和0/50/100%复用成本、网络/磁盘break-even完整。未盈利候选不注册默认codec，也不因已写了代码保留第二owner。
 
@@ -471,7 +471,7 @@ Dungeon最终ReleaseID `02cc7fcc7eeeb0e02f307aeb87c8215822b02711ce210844a1e676d4
 
 ### 18.5 Clean cut与后续停止边界
 
-稳定合同详见[Asset Release V1](../specs/offline-asset-release-v1.md)。普通发布只支持Release root；`scene.oescene/scene.materials.json`是compiler中间结果，低级几何检查仍可读取，但旧内联Image位置与发布reader删除。Image5/Material/Scene/Instance/Release重Cook即可，不保永久schema adapter。原GPU矩阵、VG/VT/SCGI/native shading算法及Spark许可边界不变。
+稳定合同详见[Asset Release V1](../specs/offline-asset-release-v2.md)。普通发布只支持Release root；`scene.oescene/scene.materials.json`是compiler中间结果，低级几何检查仍可读取，但旧内联Image位置与发布reader删除。Image5/Material/Scene/Instance/Release重Cook即可，不保永久schema adapter。原GPU矩阵、VG/VT/SCGI/native shading算法及Spark许可边界不变。
 
 当前列式Instance从exact world matrix选择TRS，没有新增独立carrier/custom列；custom无consumer仍拒绝。没有外存LOD或无上限巨型primitive承诺，没有remote CAS服务/全局CAS自动GC，没有GPU每帧解压、direct BC/XUASTC/XUBC7生产codec或Compact量化。小输入/完整Dungeon与原始Zorah论文体量不混同。本轮未运行Zorah、未部署、未运行最终正式画质/同条件稳态性能矩阵，接下来是P2评测选择，未经继续授权不实施。
 
@@ -490,3 +490,76 @@ Dungeon最终ReleaseID `02cc7fcc7eeeb0e02f307aeb87c8215822b02711ce210844a1e676d4
 最终完整Dungeon GPU同一source build通过（`p147-dungeon-gpu-closed.json`），cold观察17620.5ms；与前次14911/13213ms的环境/并发状态不同，不据此比较优化收益。Image metadata收费1,939,284B；四用途小源为133680B，close后清零。Dungeon最终物理计量仍13,988,399B、1621条Remarks，Source leaf72137与全部1611页/798 placement校验不变。新生成的Release/shards/locators仅保留本地，已按既有资产策略加入ignore，不提交大型Cook产物；原始输入与旧成功资产快照未覆盖。
 
 以上关闭P1-4/P1-5/P1-6/P1-7，下一边界是P2。当前没有已知实现失败留给后续集成；正式全Renderer画质、同条件P50/P95、真实网络trace/driver峰值、Zorah与P2 codec/Compact均未执行，也不由本节冒称通过。
+
+<a id="p2-results"></a>
+## 19. P2-1～P2-3：Exact transport与发布布局
+
+本轮源码基线为`55be5fbe4a1a2519013475403319f8768bb0fbf0`，用户授权三个单元连续实施后集中测试，明确不使用Zorah；没有Compact、部署或新Renderer授权。三个单元已按本节完成实现、候选拒绝与集中检查，停止于P3之前；不授予Compact或全Renderer性能资格。
+
+### 19.1 Geometry选择与完整合同
+
+比较原raw/Zstd、meshoptimizer vertex v1（stride4/16、level3）+Zstd、NVIDIA完整uint32 arithmetic（DIM1、1024B独立块、raw盈利分支）+Zstd。全部输入按原始字节解释，没有F32减法预测、量化、vertex remap、index sequence、triangle/corner旋转或丢coarse mapping。NVIDIA试验完整提取上游namespace，不移植有损normal/tangent/Vulkan结构，未注册生产codec。异常位模式fixture含正负零、subnormal、跨符号极值、Inf和不同NaN payload；Exact比较Uint8，不用float相等。
+
+| 样本 | raw B | raw/Zstd B | stride4+Zstd B（全用） | stride16+Zstd B（全用） | arithmetic+Zstd B（全用） | 原baseline/stride4逐块选小 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dungeon 2004个真实unique G/Q块 + 极值fixture | 6,151,120 | 2,537,434 | 3,352,110 | 4,209,967 | 2,637,955 | 2,503,937 |
+| Venice 295600源tri / 204个完整G/Q块 | 15,983,728 | 10,736,639 | 10,817,478 | 11,892,799 | 11,459,246 | 10,489,539 |
+| 小MASK/用途fixture + 极值，4块 | 65,988 | 240 | 524 | 738 | 274 | 240 |
+
+表含mesh transport每块12B头；NVIDIA含每1024B的4B mode/extent头与raw条件。跨样本总量不是最终Scene包大小，unique块和Native pack页引用次数不同，不能相加伪称完整发布节省。测试专用完整kernel WASM为11468B、固定4MiB heap；6639次Native→WASM解码逐字节和截断/尾字节/超容量/非法header通过，Node冷实例约2.33ms，累计77.46ms，非浏览器或P50/P95 claim。
+
+生产只采纳**逐块**vertex v1 stride4+Zstd；包裹EMV1，原decoded域和intermediate均预验证。Native writer/validator、TS block parser、唯一Worker decoder、Node accounting及真实产品验证全部消费同一合同。Native每块比较raw、Zstd9/15/19、meshopt+Zstd9/15/19，含头严格小于原baseline才选2。生产WASM从66604B到70377B（+3773B），沿用同一4MiB module heap，内部新增512KiB static intermediate；不新增第二decoder heap/Worker/常驻几何或每帧shader。codec与物理locator不进入ProductID。
+
+### 19.2 Image候选与High拒绝边界
+
+候选使用固定Basis Universal v2.50 revision、完整CPU BC7E scalar level6（BC4/5为其DDS exporter完整kernel）、UASTC level4+Zstd、XUBC7 Q100/RDO0/单stripe、XUASTC 4x4 effort6且关闭lossy supercompression。所有源canonical mip来自原import/filter；BC条带复用原GPU material/normal/SSIM指标与donor-relative逐字段AND合同。转码候选逐项比较Native输出与真实WASI WASM BC字节，不以RGBA解压自比当质量资格。实验BC入口只在offline evaluator，不注册Image Product codec、不进入Renderer。
+
+| 完整64² provided mip链 | AVIF+exact B | direct BC+Zstd B / High | UASTC+Zstd B / High | XUBC7 B / High | XUASTC B / High |
+| --- | ---: | --- | --- | --- | --- |
+| color RGBA / exact coverage | 7052 | 5064 / 通过 | 6827 / 拒绝 | 6566 / 通过 | 6586 / 拒绝 |
+| normal XY | 2203 | 271 / 拒绝 | 1653 / 拒绝 | 2074 / 拒绝 | 2316 / 拒绝 |
+| data RG | 3085 | 897 / 通过 | 4214 / 拒绝 | 4383 / 拒绝 | 3392 / 拒绝 |
+| scalar R | 2403 | 412 / 拒绝 | 2289 / 拒绝 | 2857 / 拒绝 | 3014 / 拒绝 |
+
+例：direct BC normal的materialErrorMean从donor `0.0001711688`变为`0.0002412604`，angleP50从`.072°`变为`.161°`；scalar的materialErrorMean与channelRMean也变差。没有放宽阈值。XUBC7 lossless只相对其初始BC，不是源RGBA；XUASTC→BC与XUBC7→BC分别执行。2348248B完整WASI transcoder冷compile/init约65ms，明显大于小样本收益；这是Node实验模块，尚非浏览器部署inventory/冷路径资格。四用途所有mip保持原目标BC7/BC5/BC4和exact R8；不把native质量提升或局部通过视为全场High资格。
+
+完整Dungeon源image0另按2048²、完整VT分页/gutter/mips比较，未裁剪或降分辨率：原AVIF 589668B，BC+Zstd4633147B、UASTC5377744B、XUBC74206264B、XUASTC4832160B，四项均High失败。以上是全部owner payload与已有KTX headers，不冒称新Image Product完整发布布局。NPOT 131×67全部mip/gutter及exact：AVIF16444B，BC+Zstd11540B/通过、UASTC15149B/失败、XUBC715670B/通过、XUASTC16007B/失败；局部通过不覆盖真实图失败。若某codec拒绝，不引入hybrid调度来掩盖失败。当前生产Image5继续原AVIF+GPU BC路径；无新增payload codec、dispatch、稳定帧分支或新BC shader再分发许可。
+
+### 19.3 Layout、mask与clean cut
+
+采用OELC1二进制locator与Release V2，删除生产JSON row reader/writer；冻结V1 receipt仅是测试oracle。每页`32 + 40*S + 64*N`，完整Blob/SHA及u64 extent保留，kind mask与priority保留，所有未知/重复/排序/容量/保留位检查在publish前与read时一致。Runtime解码仍绑定现有AssetRelease与ModelAsset/InstanceSet；没有第二Scene/runtime。cache按8×encoded保守收费、8MiB上限，close后pending locator不能重新写回cache。Release/typed-product/blob身份与package位置分离，repack不调用Cook。
+
+完整Dungeon5942个Blob的locator从1713428B降至559120B（-67.37%）。只做repack、payload逐Blob保持相同时，总包13988399B→12834090B，省1154309B（8.25%）；32个shard、256个locator页，HTTP对象数未下降，不把字节下降写成请求数量下降。1/4/16/64MiB shard上限四组都得到相同布局/ReleaseID：该样本最大实际shard850892B，无法证明更大shard更优，因此保留16MiB默认。单blob变更最坏可能改其bucket全部shards，实测该样本bucket≤850892B，不承诺任意大场景O(1)更新。
+
+synthetic trace覆盖main/VSM/query全部对应类型，分别sparse/dense/moving、0/50/100% cache hit、gap0/4096/65536，共324行。它是完整声明域角色需求模型，**不是捕获相机trace**。例如dense main，gap0为1347请求/0 overfetch；4096为697请求/+227161B，65536为696请求/+262377B，仅少1请求多35216B；query分别1089/892/891请求。保留原有有界coalescing，不把所有urgency合批或全资产字典写进hot path。
+
+513×257 NPOT全mip owner实验：128/256/512分别36/26/22 items；sparse fetched29137/25875/33659B，dense203493/226751/275867B，moving128298/142424/175302B，decoded峰394752/526336/527364B（dense）。没有一个owner尺寸全局占优，继续由原完整High search选择，而非改全局常量。protected tail最大64时完整小mip/gutter能放入144 slot；32会额外留出64独立页，128单level含gutter就占满144，没有余量容纳完整tail。Dungeon完整798placements在32/64/128/256单位均为1个cell，样本不支持改64默认，不伪造空间流送收益。
+
+exact比较raw、Zstd9/19、RLE、palette、8-bitplane+Zstd、binary+exceptions+Zstd，所有候选独立还原Uint8并逐字节核对；palette/header/padding和exception indices均计入。fixture+三种合成mask：raw283989B、Zstd9为1794B、Zstd19为1006B、bitplane+Zstd960B，仅额外46B收益；binary+exceptions为250035B，软alpha反例很差。因此生产只增加现有Zstd9/15/19逐owner选小，无新mask decoder/module。极小/噪声不盈利保持raw；仍共享4MiB codec heap。
+
+### 19.4 Cost Cards与采用判断
+
+| 单元 | Disk / CDN / Network | CPU / RAM | GPU upload / 临时与最终VRAM | Stable GPU / Complexity / Quality | ideal / expected / worst |
+| --- | --- | --- | --- | --- | --- |
+| meshopt+Zstd逐块选择 | 相对原payload仅减不增；冷module +3773B，12B头已计 | Offline再做一次vertex encode及3个Zstd effort；stream-in一个Zstd+完整vertex decode；共享4MiB heap内占512KiB静态scratch，ready bytes不变 | 0变化，decoded SoA/Query与原upload完全相同 | 新codec2及小wrapper，无新每帧ALU/sample/dispatch/submit；Exact字节 | 全命中codec2才有压缩收益；本地Dungeon33KB/Venice247KB；不盈利raw/Zstd、冷module仍+3773B |
+| AVIF保留 | 上表是含完整mip的实际candidate bytes，生产新增0 | 保留原decode/RGBA/GPU encode；不另载2.35MB Basis module | 原scratch/upload/VRAM，无新分配 | 新候选未达全High资格，明确拒绝注册；stable新增0 | direct BC局部可能省CPU/dispatch；正常维持现状；worst候选质量失败已拒绝 |
+| OELC Release V2 | Dungeon减1.154MB；请求对象数量不变；二进制无decoder下载 | 编解码冷路径线性记录；cache收费8×encoded/8MiB，临时buffer≤512KiB+有界records | 0变化 | 无frame GPU工作；一个共享schema owner；位置/u64/typed hash Exact | 高record复用省重复URI；本地-67% locator；极小页32B+40B开销可能比JSON大，边界明确 |
+| mask effort | 每owner连完整frame不大于raw/旧9，fixture省788B | offline三effort，stream-in仍原Zstd或raw；固定heap不变 | exact R8 upload/resident无变化 | 新decoder/steady-frame成本0，UNORM8 bit-exact | 可压mask收益；软alpha仍按实际编码；tiny/noise选择raw |
+| owner/cell/tail/shard参数 | 本轮数据不支持全局改变默认；完整search/原布局保留 | 没有额外Runtime选择器/cache | 0新增 | Reference/retain，非性能采用 | sparse/dense不同最优，不能相加成单数字 |
+
+mesh codec冷network break-even：新增module3773B；扣module后的样本净收益Dungeon29724B、Venice243327B。固定完整传输场景在0/50/100% encoded cache命中且module未命中时，分别`S-3773`、`0.5*S-3773`、`-3773`；module已缓存时税0。0/50/100%是网络复用模型，不保证任意相机只请求有收益的页；单页冷载可能不赚。完整dependency inventory：JS6127→6235B、WASM66604→70377B、manifest2777→3252B、原license1549B不变、meshoptimizer license+1079B，共77057→82492B（+5435B）。完全冷的部署字节break-even应以5435B为税；以上3773B只代表WASM本体。没有把未测网络下载时间或浏览器RSS填成0。
+
+### 19.5 集中验证与停止边界
+
+最终完整Dungeon Release为`f4aba5e5e6789c99635a18960f8bdc41bbb3f6ede0316d6aa40151d751025ac3`，5942 blobs/32 shards/256 locator页。总包**12788483B**，比P1同源13988399B减少1199916B（8.58%）。分类：Geometry2604930、Query412280、Image7536840、Material34208、Instance157696、Metadata1755761、Packaging286768B。仅repack对照在§19.3，不能把其收益和最终收益重复相加。Dungeon的codec2实际用于363个Query页引用，geometry仍全codec1；unique块实验的118个可盈利样本不等于页引用次数。最终locator546680B；4843条remarks。完整798 placement的稳定ID/flags、全部16个矩阵F32位（含signed zero）、logical Geometry ProductID、材质/图像身份及源hash与冻结P1逐项相同。
+
+- 新鲜`build:test`、引擎typecheck/build、Dungeon typecheck与静态build通过；独立installed-dist consumer真实GPU三帧通过（显式local-evaluation kernels），consumer errors为空。两份本地示例生成包只做V2 repack，分别5942/6002 blobs与原Scene BlobID完整保留。18个相关contract文件共88测试通过，0 failed/skipped。包括Release Range/损坏/取消、binary locator/u64、CAS publication/GC、geometry admission/Worker budget、Image5/VT/材质/卸载生命周期及两Offline入口。
+- Native完整成熟kernel和生产WASM的Exact/malformed/fixed4MiB oracle通过；实验Native/WASM6639次逐字节与malformed通过。完整Venice5个prototype的ProductID保持，102页/204块全部生产WASM读取；54个codec2块省247100B。新增薄片MASK/all-attributes为512tri、4页、attributeMask63、3个codec2块，全部解码通过。
+- `verify-offline-scene`对最终Dungeon全部1611页、5701824B decoded geometry、1067264B Query、72137源leaf覆盖及798 placements通过；VT fixture完整87381B exact与12-placement跨Scene组合也通过。跨Scene后image payload36→36、geometry payload2→2，12 instances/4cells没有漏成员。
+- 真实NVIDIA Turing / Chrome156串行：`geometry-transport`经唯一Worker→GPU逐u32对比、取消/冷热/session reload/auxiliary device销毁与新adapter/device上传通过；主`asset-release`、`asset-release-vt-scgi`及完整`asset-release-dungeon`全部通过。resident完整4×20候选High search，6 placements/main6/VSM6、exact5461B；VT/SCGI exact87381B，query lease/迟到activation拒绝/unload/reload/close归零。完整Dungeon798Model/placement、4帧及卸载通过，不宣称全高mip驻留/全场画质或P50/P95。
+- codec2代表页213792B：cold wall92.7ms/Worker busy31.4ms；同内容baseline warm14.9/7.4ms与codec2 warm11.2/5.8ms，encoded164565→164548B。此页只省17B，冷module必然不break-even；几次热样本含JIT/IO/hash/validation，**不足以证明decode提速**。采用依据是大原型/完整发布的字节收益、位合同、冷路径有界以及stable-frame新增0。
+- NPOT evaluator的cold prepare361ms（原canonical首次prepare，非shader-only GPU时间），保留RGBA slots709972B/block scratch225280B；实际AVIF9 encode+9 assembly dispatch、9 owner uploads，direct BC候选0 encode/assembly及RGBA upload。WASI候选heap21102592B。metric host wall含readback/RPC/SSIM，不能当GPU transcode时间；完整模块下载和全browser CPU/RSS未获资格，拒绝候选不借此宣称性能优胜。
+
+原失败保留：第一次2048²无损PNG reference超过4MiB owner上限，改完整VT页域验证，未缩图；GPU oracle曾误用未实现assert.rejects、复用已consumed的adapter，修测试后重跑，未改production或容差。实验中间receipt的JSON丢signed zero，已在helper按Native catalog恢复，并以独立全placement bit oracle验证；production直接传内存catalog没有这个实验中转。分发consumer最初缺显式kernel scope被拒，随后用固定kernels+local-evaluation执行。示例build发现本地旧V1生成包，按原scene/blob集合重新打包V2，未删内容或加兼容reader。原日志在`.codex-temp/p2-*`，完整候选数据在`.local/p2-research`与`.local/extreme-web-asset/p2-image-transport`。
+
+GPU/scoped errors与意外device loss为0；host仍有既有资源403/Windows powerPreference warning，不称console完全干净。没有运行Zorah、Compact、RDO/DCT或全Renderer同条件性能/全场High资格。执行终点为P3之前。

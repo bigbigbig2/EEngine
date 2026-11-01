@@ -186,9 +186,94 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   return {
+    /** Offline experiment only: mature external encoders produce complete BC
+     * owners. Use the same final GPU sample/material metric as AVIF. This does
+     * not add a codec or a second path to any runtime Image Product. */
+    async evaluateBlocks(url, hash, length, emit) {
+      const started = performance.now();
+      if (!Number.isSafeInteger(length) || length < 1 || length > 8 * 1024 ** 2)
+        throw new Error("Candidate BC manifest capacity exceeded");
+      const manifest = new Uint8Array(await (await fetch(url)).arrayBuffer());
+      if (manifest.length !== length || (await imageTextureHash(manifest)) !== hash)
+        throw new Error("Candidate BC manifest identity mismatch");
+      const entries = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifest));
+      const transport = new MetricStripeEmitter(emit);
+      device.pushErrorScope("validation");
+      let chunks = 0;
+      try {
+        for (const entry of entries) {
+          const bytes = new Uint8Array(await (await fetch(new URL(entry.uri, url))).arrayBuffer());
+          if ((await imageTextureHash(bytes)) !== entry.hash) throw new Error("Candidate BC hash mismatch");
+          const blockSize = entry.format === "r8unorm" ? 1 : 4;
+          const width = Math.ceil(entry.width / blockSize) * blockSize;
+          const height = Math.ceil(entry.height / blockSize) * blockSize;
+          const blockBytes = entry.format === "bc4-r-unorm" ? 8 : entry.format === "r8unorm" ? 1 : 16;
+          if (bytes.length !== (((width / blockSize) * height) / blockSize) * blockBytes)
+            throw new Error("Candidate BC extent mismatch");
+          const texture = device.createTexture({
+            size: [width, height],
+            format: entry.format,
+            usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
+          });
+          try {
+            device.queue.writeTexture({ texture }, bytes, { bytesPerRow: (width / blockSize) * blockBytes }, [
+              width,
+              height
+            ]);
+            for (let y = 0; y < entry.height; y += 32) {
+              const rows = Math.min(32, entry.height - y);
+              const values = await sample(
+                texture,
+                entry.width,
+                entry.height,
+                entry.semantic,
+                0,
+                y,
+                rows,
+                entry.channelMap ?? null,
+                entry.channelMask ?? 15
+              );
+              if (!values.every(Number.isFinite)) throw new Error("Nonfinite candidate material output");
+              await transport.add({
+                plane: entry.plane,
+                mip: entry.mip,
+                x: entry.x,
+                y: entry.y + y,
+                width: entry.width,
+                height: rows,
+                semantic: entry.semantic,
+                valuesBase64: encodeMetricValues(values)
+              });
+              chunks++;
+            }
+          } finally {
+            texture.destroy();
+          }
+        }
+        await transport.flush();
+        if (errors.length) throw new Error(errors.join("\n"));
+        return {
+          chunks,
+          cost: {
+            wallMs: performance.now() - started,
+            bcUpload: true,
+            encodeDispatches: 0,
+            assemblyDispatches: 0,
+            rgbaUploadBytes: 0
+          }
+        };
+      } finally {
+        const error = await device.popErrorScope();
+        if (error) throw new Error(error.message);
+      }
+    },
     async evaluate(url, hash, length, emit, canonical = false) {
+      const started = performance.now();
+      const before = transcoder.evidence();
       const source = await ImageTextureSource.open(url, hash, length, undefined, preparation);
+      const prepareStart = performance.now();
       await transcoder.prepare(source.directory.planes);
+      const prepareMs = performance.now() - prepareStart;
       device.pushErrorScope("validation");
       let chunks = 0;
       const transport = new MetricStripeEmitter(emit);
@@ -341,7 +426,29 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         }
         await transport.flush();
         if (errors.length) throw new Error(errors.join("\n"));
-        return { identity, inputHash: hash, representation: "gpu-final-samples", chunks };
+        const after = transcoder.evidence();
+        return {
+          identity,
+          inputHash: hash,
+          representation: "gpu-final-samples",
+          chunks,
+          cost: {
+            wallMs: performance.now() - started,
+            prepareMs,
+            preparation: preparation.evidence(),
+            retainedScratch: {
+              rgbaBytes: after.rgbaBytes,
+              blockBytes: after.scratchBytes,
+              slots: after.slots
+            },
+            encodeDispatches: after.encodeDispatches - before.encodeDispatches,
+            mipDispatches: after.mipDispatches - before.mipDispatches,
+            assemblyDispatches: after.assemblyDispatches - before.assemblyDispatches,
+            ownerUploads: after.ownerUploads - before.ownerUploads,
+            scope:
+              "offline host wall time including metric readback/RPC; shared slot retention is not GPU duration or whole-browser RSS"
+          }
+        };
       } finally {
         source.close();
         const error = await device.popErrorScope();

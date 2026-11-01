@@ -62,7 +62,7 @@ verifies:
 
 Compact只定义后续授权边界，不预建详案。正式GPU ABI、二进制record宽度和新类接口在启动对应单元时依据当时源码冻结；本文不把拟议名称当已落地格式。
 
-2026-11-02落地边界：P1-4～P1-7以[Asset Release V1](../specs/offline-asset-release-v1.md)冻结Image5、Material/Scene/Instance及统一发布合同。Instance使用exact world matrix→可逐F32位重建的TRS列，否则matrix exception；没有预设独立carrier/custom列。空间目录采用简单64单位桶与完整world bounds，不引入3D Tiles/Morton框架；Planner采用bootstrap/stream×16个稳定affinity桶及有界shards。当前选择保留Exact语义和既有GPU owners，codec/二进制目录/更优空间布局的实测选择留P2；实际状态只读执行计划。
+2026-11-02落地边界：P1-4～P1-7以[Asset Release V1](../specs/offline-asset-release-v2.md)冻结Image5、Material/Scene/Instance及统一发布合同。Instance使用exact world matrix→可逐F32位重建的TRS列，否则matrix exception；没有预设独立carrier/custom列。空间目录采用简单64单位桶与完整world bounds，不引入3D Tiles/Morton框架；Planner采用bootstrap/stream×16个稳定affinity桶及有界shards。当前选择保留Exact语义和既有GPU owners，P2采用逐块meshoptimizer vertex v1 stride4+Zstd与OELC二进制locator，exact mask仅增加离线Zstd effort选择，未采纳新的图像codec；当前合同见[Release V2](../specs/offline-asset-release-v2.md)，实际数据与验证边界只读执行计划§19。
 
 ## 2. 当前源码事实与直接问题
 
@@ -79,7 +79,7 @@ Compact只定义后续授权边界，不预建详案。正式GPU ABI、二进制
 | Material/发布 | [AppearanceGraphCompiler](../../engine/src/material/AppearanceGraphCompiler.ts)、`CanonicalMaterial`、`shaders/native_material`、`AppearanceProgramRegistry`、`GpuNativeMaterialPublication` | 图DCE/readMask、native code、literal/parameter分离保留；正式Material Product分别intern Definition/F32参数/bindings/samplers/transforms，恢复独立Standard可变参数或原custom图；发布消费统一Release，不再加载原glTF材质JSON。 |
 | Model/Scene | `ModelDefinition/ModelAsset/InstanceSet/RenderSource` → [ScenePublication](../../engine/src/gpu/ScenePublication.ts) | Scene/cell/列式Instance经loadAssetRelease进入既有ModelAsset/InstanceSet；Geometry admission按独立Product身份共享。sourcePlacements仍展开placement×model primitives的CPU记录，不能因文件列式化就声称Runtime复杂度变O(N+P)。 |
 
-P0-2已修复原specular A被`data-rgb`置255、Offline忽略Basis扩展source、Native导入全部scene节点和未绑定primitive误用材质0的问题。独立小输入已验证Web PNG与Native AVIF经真实BC7 RGBA→Standard材质消费，未用exact coverage掩盖普通shading alpha；完整结果、消费者必要性与限制见[执行§16](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p0-2-results)。原有错误输出不是Exact基准；这不证明全场High画质/性能资格，P1-1～P1-3随后完成实例与Query切换；通道收窄、常量/Exact transport与正式Image/Material/Scene/Release产品现已按[稳定合同](../specs/offline-asset-release-v1.md)切换，实际验证范围以执行§18为准。
+P0-2已修复原specular A被`data-rgb`置255、Offline忽略Basis扩展source、Native导入全部scene节点和未绑定primitive误用材质0的问题。独立小输入已验证Web PNG与Native AVIF经真实BC7 RGBA→Standard材质消费，未用exact coverage掩盖普通shading alpha；完整结果、消费者必要性与限制见[执行§16](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p0-2-results)。原有错误输出不是Exact基准；这不证明全场High画质/性能资格，P1-1～P1-3随后完成实例与Query切换；通道收窄、常量/Exact transport与正式Image/Material/Scene/Release产品现已按[稳定合同](../specs/offline-asset-release-v2.md)切换，实际验证范围以执行§18为准。
 
 ## 3. 负载与已测字节依据
 
@@ -373,7 +373,7 @@ P2需要确定的不是“哪种格式现代”，而是同质量、同目标设
 
 Compact在Exact闭合后单独设计/授权：位置/UV量化、RDO/DCT、激进LOD与可证明error预算。明确区分cold恢复F32（部署小但GPU stride不变）与GPU保持量化（改GPU ABI/有稳定ALU成本）；跨group/LOD裂缝、error/bounds传播、C/X/Y/LOD、normal/moment和coverage不得省略。当前不冻结其编码或范围。
 
-Geometry合同已冻结为OEGPACK5、Geometry Product schema4/binary4/profile5、Query4及WebCook ABI8；Image5、Material/Model/Scene/Instance/Release V1已在对应原子单元冻结，完整布局与容量见[稳定合同](../specs/offline-asset-release-v1.md)，容器不等于所有typed schema。Native/WASM/原生writer-validator/reader-provider/descriptor-capture/spill/Worker/全部实际consumer、reset/capacity/abort/retry/retire必须在对应unit一并切换。旧产物重Cook，稳定边界删除旧parser/writer/exports/vendor/build依赖与过期表示测试；只迁移必要语义oracle，不建V3/V4/V5永久adapter或伪造旧全Query的bridge。
+Geometry合同已冻结为OEGPACK5、Geometry Product schema4/binary4/profile5、Query4及WebCook ABI8；Image5、Material/Model/Scene/Instance/Release V2已在对应原子单元冻结，完整布局与容量见[稳定合同](../specs/offline-asset-release-v2.md)，容器不等于所有typed schema。Native/WASM/原生writer-validator/reader-provider/descriptor-capture/spill/Worker/全部实际consumer、reset/capacity/abort/retry/retire必须在对应unit一并切换。旧产物重Cook，稳定边界删除旧parser/writer/exports/vendor/build依赖与过期表示测试；只迁移必要语义oracle，不建V3/V4/V5永久adapter或伪造旧全Query的bridge。
 
 原局部C1的catalog/实例/恢复保留为新P1输入单元；C2扩为Query/身份/有效prefix；C3保留为P2无损geometry比较；C4扩为统一产品/完整source/release集成。删除“全LOD完整map数组必须永久保存”“任何块固定256KiB”“pack hash等于Product”“47GB是新方案目标”的解释。旧局部两文件删除，导航和来源引用更新；仅Git/原始诊断追溯，不留redirect文档。
 
