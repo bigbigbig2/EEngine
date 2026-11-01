@@ -1,3 +1,4 @@
+import { webCookTransferFixture } from "../helpers/web-cook-transfer-fixture.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
@@ -11,74 +12,9 @@ const {
   reserveGeometryPageDemandV1,
 } = await import("../../.test-dist/gpu/GeometryPageDemandAbiV1.js");
 
-function fixture() {
-  const page = new Uint8Array(262144);
-  const digest = createHash("sha256").update(page).digest();
-  const asset = new Uint8Array(128);
-  const av = new DataView(asset.buffer);
-  asset.fill(1, 0, 32);
-  for (const [at, value] of [
-    [72, 0],
-    [76, 1],
-    [80, 0],
-    [84, 1],
-    [88, 0],
-    [92, 1],
-    [96, 0],
-    [100, 1],
-    [104, 1],
-    [108, 1],
-    [112, 1],
-    [116, 0],
-  ])
-    av.setUint32(at, value, true);
-  for (const [at, value] of [
-    [32, 0],
-    [36, 0],
-    [37, 0],
-    [38, 1],
-  ])
-    av.setFloat32(at, value, true);
-  const hierarchy = new Uint8Array(48);
-  const hv = new DataView(hierarchy.buffer);
-  hv.setFloat32(12, 1, true);
-  hv.setUint32(44, 1, true);
-  const groups = new Uint8Array(16);
-  const gv = new DataView(groups.buffer);
-  gv.setUint32(8, 64, true);
-  gv.setUint32(12, 1, true);
-  const records = new Uint8Array(32);
-  records.set(digest.subarray(0, 16));
-  const rv = new DataView(records.buffer);
-  rv.setUint32(20, 1, true);
-  const formats = new Uint8Array(16);
-  const fv = new DataView(formats.buffer);
-  fv.setUint16(0, 16, true);
-  fv.setUint16(2, 3, true);
-  fv.setUint8(5, 12);
-  fv.setUint8(10, 1);
-  const descriptor = {
-    schemaVersion: 2,
-    productId: new Uint8Array(32).fill(2),
-    revision: 0,
-    producerKind: "offline-native",
-    producerId: "fixture",
-    producerVersion: "1",
-    sourceIdentityKind: "session",
-    sourceIdentityHash: new Uint8Array(32).fill(3),
-    recipeHash: new Uint8Array(32).fill(4),
-    runtimeProfile: "eengine-vg-v2-v3-decoded-query3",
-    decodedPageBytes: 262144,
-    assetRecords: asset,
-    rootNodeIds: new Uint32Array([0]),
-    hierarchyNodes: hierarchy,
-    groupDirectory: groups,
-    pageRecords: records,
-    bootstrapPageIds: new Uint32Array([0]),
-    vertexFormats: formats,
-    activationPageIds: new Uint32Array([0]),
-  };
-  return { descriptor, page, hash: digest.subarray(0, 16), integrity: digest.subarray(0, 16) };
+function fixture(count=1) {
+ const fixture=webCookTransferFixture(count,0,2);
+ return {...fixture,hash:fixture.hash.subarray(0,16),integrity:fixture.hash.subarray(0,16)};
 }
 
 function demand(flags = {}) {
@@ -95,9 +31,8 @@ function demand(flags = {}) {
 }
 
 test("stable scheduler batches one urgency class before offset coalescing", async () => {
-  const original = fixture();
-  const descriptor = { ...original.descriptor, pageRecords: new Uint8Array(4 * 32) };
-  for (let id = 0; id < 4; id++) descriptor.pageRecords.set(original.descriptor.pageRecords, id * 32);
+  const original = fixture(4);
+  const descriptor = original.descriptor;
   const calls = [];
   let resume;
   const scheduler = new GeometryPageSchedulerV1({
@@ -111,7 +46,7 @@ test("stable scheduler batches one urgency class before offset coalescing", asyn
       if (calls.length === 1) await new Promise(resolve => { resume = resolve; });
       return ids.map(pageId => ({ productId: descriptor.productId, revision: 0, pageId,
         decodedHash128: original.hash, decodedPageHash128: original.integrity,
-        bytes: original.page.slice().buffer }));
+        queryBytes: descriptor.queryPages[pageId].slice().buffer, bytes: original.page.slice().buffer }));
     },
     release() {},
   });
@@ -133,10 +68,8 @@ test("stable scheduler batches one urgency class before offset coalescing", asyn
 });
 
 test("publication groups overlapping damage, admits a heavy oldest page and expires lower priority work", async () => {
-  const original = fixture();
-  const records = new Uint8Array(96);
-  for (let pageId = 0; pageId < 3; pageId++) records.set(original.descriptor.pageRecords, pageId * 32);
-  const descriptor = { ...original.descriptor, pageRecords: records };
+  const original = fixture(3);
+  const descriptor = original.descriptor;
   const scheduler = new GeometryPageSchedulerV1({
     maxConcurrentReads: 3, maxInFlightBytes: 3 * 262144, adaptive: false,
   });
@@ -145,7 +78,7 @@ test("publication groups overlapping damage, admits a heavy oldest page and expi
     async readPage(pageId) {
       return { productId: descriptor.productId, revision: 0, pageId,
         decodedHash128: original.hash, decodedPageHash128: original.integrity,
-        bytes: original.page.slice().buffer };
+        queryBytes: descriptor.queryPages[pageId].slice().buffer, bytes: original.page.slice().buffer };
     },
     release() {},
   });
@@ -204,7 +137,7 @@ test("page scheduler rejects a Product whose page cannot fit the configured budg
   const scheduler = new GeometryPageSchedulerV1({
     maxConcurrentReads: 1,
     maxInFlightBytes: 262144,
-    maxUploadBytesPerFrame: 131072,
+    maxUploadBytesPerFrame: 88,
   });
   assert.throws(() => scheduler.registerProduct(3, 9, source), /page budget/);
 });
@@ -223,7 +156,7 @@ test("page scheduler verifies identity/hash, retries transient source errors, an
         pageId,
         decodedHash128: hash.slice(),
         decodedPageHash128: integrity.slice(),
-        bytes: page.slice().buffer,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer, bytes: page.slice().buffer,
       };
     },
     release() {},
@@ -247,7 +180,7 @@ test("page scheduler verifies identity/hash, retries transient source errors, an
         uploaded.push(value);
       },
     }),
-    262144,
+    176,
   );
   assert.equal(uploaded.length, 1);
   assert.equal(
@@ -260,19 +193,20 @@ test("page scheduler verifies identity/hash, retries transient source errors, an
   assert.equal(evidence.retries, 1);
   assert.equal(evidence.lastError, null, "a recovered transient failure must not poison the live streaming state");
   assert.ok(evidence.lastRetryError, "the original failure remains available for diagnosis");
-  assert.equal(evidence.uploadedBytes, 262144);
+  assert.equal(evidence.uploadedBytes, 176);
   assert.equal(calls, 2);
 });
 
 test("page scheduler hashes and uploads one owned snapshot across asynchronous verification", async (t) => {
   const { descriptor, page, hash, integrity } = fixture();
+  const expectedSnapshot = page.slice();
   const returned = {
     productId: descriptor.productId.slice(),
     revision: 0,
     pageId: 0,
     decodedHash128: hash.slice(),
     decodedPageHash128: integrity.slice(),
-    bytes: page.buffer,
+    queryBytes: descriptor.queryPages[0].slice().buffer, bytes: page.buffer,
   };
   const digest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
   let entered;
@@ -312,7 +246,7 @@ test("page scheduler hashes and uploads one owned snapshot across asynchronous v
     },
   });
   assert.equal(uploaded.length, 1);
-  assert.ok(new Uint8Array(uploaded[0].bytes).every((value) => value === 0));
+  assert.deepEqual(new Uint8Array(uploaded[0].bytes), expectedSnapshot);
   assert.deepEqual(uploaded[0].productId, descriptor.productId);
 });
 
@@ -327,7 +261,7 @@ test("page scheduler rejects deterministic hash corruption and stale generations
         pageId,
         decodedHash128: hash.slice(),
         decodedPageHash128: integrity.slice(),
-        bytes: page.slice().fill(7).buffer,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer, bytes: page.slice().fill(7).buffer,
       };
     },
     release() {},
@@ -362,7 +296,7 @@ test("page scheduler aborts an in-flight source on generation cancellation", asy
             pageId,
             decodedHash128: descriptor.pageRecords.slice(0, 16),
             decodedPageHash128: hash.slice(),
-            bytes: new Uint8Array(262144).buffer,
+            queryBytes: descriptor.queryPages[pageId].slice().buffer, bytes: new Uint8Array(176).buffer,
           });
       });
     },
@@ -423,7 +357,7 @@ test("scheduler consumes bounded demand readback records and preserves overflow 
         pageId,
         decodedHash128: hash.slice(),
         decodedPageHash128: integrity.slice(),
-        bytes: page.slice().buffer,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer, bytes: page.slice().buffer,
       };
     },
     release() {},

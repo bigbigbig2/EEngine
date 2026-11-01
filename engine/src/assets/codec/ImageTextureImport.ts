@@ -1,5 +1,10 @@
 import { cookImageTexture, type CanonicalImageMip } from "./ImageTextureCook.js";
-import { imageTextureHash, type ImageTextureDirectory, type ImageTexturePlane, type ImageTextureSemantic } from "../ImageTextureProduct.js";
+import {
+  imageTextureHash,
+  type ImageTextureDirectory,
+  type ImageTexturePlane,
+  type ImageTextureSemantic
+} from "../ImageTextureProduct.js";
 
 export interface ImageTextureImportTask {
   readonly version: 5;
@@ -11,24 +16,33 @@ export interface ImageTextureImportTask {
   readonly height: number;
   readonly semantic: Exclude<ImageTextureSemantic, "exact-r">;
   readonly exactAlpha: boolean;
+  readonly channelMask?: number;
   readonly addressU: ImageTexturePlane["addressU"];
   readonly addressV: ImageTexturePlane["addressV"];
 }
 
 export type ImageTextureImportResult = Pick<ImageTextureImportTask, "version" | "session" | "task"> & {
   readonly decoderMemoryBytes: number;
-} & ({ readonly ok: false; readonly message: string } | {
-  readonly ok: true;
-  readonly directory: ImageTextureDirectory;
-  readonly payloads: ReadonlyMap<string, ArrayBuffer>;
-  readonly decodeMs: number;
-});
+} & (
+    | { readonly ok: false; readonly message: string }
+    | {
+        readonly ok: true;
+        readonly directory: ImageTextureDirectory;
+        readonly payloads: ReadonlyMap<string, ArrayBuffer>;
+        readonly decodeMs: number;
+      }
+  );
 
 /** Local Web inputs become lossless PNG image items, not CPU-generated BC.
  * The ordinary source then uses exactly the shared image receipt/GPU path.
  * Offline deployment uses native AVIF; no browser AVIF encoder is assumed. */
 export async function importImageTexture(task: ImageTextureImportTask): Promise<ImageTextureImportResult> {
-  const header = { version: task.version, session: task.session, task: task.task, decoderMemoryBytes: 0 as const };
+  const header = {
+    version: task.version,
+    session: task.session,
+    task: task.task,
+    decoderMemoryBytes: 0 as const
+  };
   let bitmap: ImageBitmap | undefined;
   try {
     const started = performance.now();
@@ -49,21 +63,31 @@ export async function importImageTexture(task: ImageTextureImportTask): Promise<
       }
       [width, height] = webImageDimensions(new Uint8Array(task.input), task.mime);
     }
-    if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1 ||
-        width > 2048 || height > 2048) {
-      throw new RangeError("Web image import requires a bounded 1..2048 source; larger inputs need offline provided mips");
+    if (
+      !Number.isSafeInteger(width) ||
+      !Number.isSafeInteger(height) ||
+      width < 1 ||
+      height < 1 ||
+      width > 2048 ||
+      height > 2048
+    ) {
+      throw new RangeError(
+        "Web image import requires a bounded 1..2048 source; larger inputs need offline provided mips"
+      );
     }
     let rgba: Uint8Array;
     if (imported) {
       rgba = imported[0]!.rgba;
     } else if (task.mime) {
       bitmap = await createImageBitmap(new Blob([task.input], { type: task.mime }), {
-        imageOrientation: "from-image", premultiplyAlpha: "none",
+        imageOrientation: "from-image",
+        premultiplyAlpha: "none",
         colorSpaceConversion: task.semantic.startsWith("color-") ? "default" : "none"
       });
       if (bitmap.width !== width || bitmap.height !== height) {
         // Orientation may exchange dimensions, but never increase the admitted pixel count.
-        if (bitmap.width !== height || bitmap.height !== width) throw new Error("Web image decode dimension mismatch");
+        if (bitmap.width !== height || bitmap.height !== width)
+          throw new Error("Web image decode dimension mismatch");
         [width, height] = [height, width];
       }
       // A 2D canvas round trip quantizes low-alpha RGB through premultiplication.
@@ -71,7 +95,10 @@ export async function importImageTexture(task: ImageTextureImportTask): Promise<
       const frame = new VideoFrame(bitmap, { timestamp: 0 });
       try {
         rgba = new Uint8Array(width * height * 4);
-        const layout = await frame.copyTo(rgba, { format: "RGBA", layout: [{ offset: 0, stride: width * 4 }] });
+        const layout = await frame.copyTo(rgba, {
+          format: "RGBA",
+          layout: [{ offset: 0, stride: width * 4 }]
+        });
         if (layout.length !== 1 || layout[0]!.offset !== 0 || layout[0]!.stride !== width * 4) {
           throw new Error("Canonical Web image copy differs from its admitted RGBA layout");
         }
@@ -99,41 +126,55 @@ export async function importImageTexture(task: ImageTextureImportTask): Promise<
       // Preserve the existing pinned full-resolution-to-1x1 canonical resampler.
       const { resampleCanonicalMip } = await import("./ImageTextureResample.js");
       while (Math.max(inputs.at(-1)!.width, inputs.at(-1)!.height) > 1) {
-        inputs.push(await resampleCanonicalMip(inputs.at(-1)!, semantic.startsWith("color-"), semantic === "normal-xy"));
+        inputs.push(
+          await resampleCanonicalMip(inputs.at(-1)!, semantic.startsWith("color-"), semantic === "normal-xy")
+        );
       }
       if (task.exactAlpha) coverage = inputs;
     }
     if (provided && semantic === "normal-xy") {
       for (const input of inputs) {
         for (let at = 0; at < input.rgba.length; at += 4) {
-          const x = input.rgba[at]! * 2 / 255 - 1;
-          const y = input.rgba[at + 1]! * 2 / 255 - 1;
-          const z = input.rgba[at + 2]! * 2 / 255 - 1;
+          const x = (input.rgba[at]! * 2) / 255 - 1;
+          const y = (input.rgba[at + 1]! * 2) / 255 - 1;
+          const z = (input.rgba[at + 2]! * 2) / 255 - 1;
           const length = Math.hypot(x, y, z);
           if (z < 0 || length === 0) throw new Error("Normal XY cannot discard this hemisphere/direction");
-          input.rgba[at] = Math.round((x / length * 0.5 + 0.5) * 255);
-          input.rgba[at + 1] = Math.round((y / length * 0.5 + 0.5) * 255);
+          input.rgba[at] = Math.round(((x / length) * 0.5 + 0.5) * 255);
+          input.rgba[at + 1] = Math.round(((y / length) * 0.5 + 0.5) * 255);
           input.rgba[at + 2] = 0;
         }
       }
     }
     const payloads = new Map<string, ArrayBuffer>();
-    const result = await cookImageTexture({
-      inputs, semantic, mode: "resident", mips: provided ? "provided" : "runtime", quality: "high",
-      addressU: task.addressU, addressV: task.addressV, exactCoverage: coverage,
-      toolHash: await imageTextureHash(new TextEncoder().encode("web-canonical-png-up-v2"))
-    }, {
-      imageCodec: "png",
-      async encodeAvif(input) {
-        return encodeCanonicalPng(input);
+    const result = await cookImageTexture(
+      {
+        inputs,
+        semantic,
+        channelMask: task.channelMask,
+        mode: "resident",
+        mips: provided ? "provided" : "runtime",
+        quality: "high",
+        addressU: task.addressU,
+        addressV: task.addressV,
+        exactCoverage: coverage,
+        toolHash: await imageTextureHash(new TextEncoder().encode("web-canonical-png-up-v2"))
       },
-      async put(hash, bytes) {
-        payloads.set(hash, bytes.slice().buffer);
-        return hash;
+      {
+        imageCodec: "png",
+        async encodeAvif(input) {
+          return encodeCanonicalPng(input);
+        },
+        async put(hash, bytes) {
+          payloads.set(hash, bytes.slice().buffer);
+          return hash;
+        }
       }
-    });
-    const directory: ImageTextureDirectory = { ...result.directory,
-      items: result.directory.items.map((item) => item.kind === "image" ? { ...item, codec: "png" } : item) };
+    );
+    const directory: ImageTextureDirectory = {
+      ...result.directory,
+      items: result.directory.items.map((item) => (item.kind === "image" ? { ...item, codec: "png" } : item))
+    };
     return { ...header, ok: true, directory, payloads, decodeMs };
   } catch (error) {
     return { ...header, ok: false, message: error instanceof Error ? error.message : String(error) };
@@ -164,9 +205,9 @@ export async function encodeCanonicalPng(input: CanonicalImageMip): Promise<Uint
         input.rgba[source + column]! - (row === 0 ? 0 : input.rgba[source - stride + column]!);
     }
   }
-  const compressed = new Uint8Array(await new Response(
-    new Blob([rows]).stream().pipeThrough(new CompressionStream("deflate"))
-  ).arrayBuffer());
+  const compressed = new Uint8Array(
+    await new Response(new Blob([rows]).stream().pipeThrough(new CompressionStream("deflate"))).arrayBuffer()
+  );
   const chunk = (name: string, payload: Uint8Array): Uint8Array<ArrayBuffer> => {
     const output = new Uint8Array(payload.length + 12);
     const fields = new DataView(output.buffer);
@@ -177,24 +218,31 @@ export async function encodeCanonicalPng(input: CanonicalImageMip): Promise<Uint
     for (let index = 4; index < output.length - 4; index++) {
       crc ^= output[index]!;
       for (let bit = 0; bit < 8; bit++) {
-        crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+        crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
       }
     }
     fields.setUint32(output.length - 4, (crc ^ 0xffffffff) >>> 0);
     return output;
   };
-  return new Uint8Array(await new Blob([
-    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
-    chunk("IHDR", header), chunk("IDAT", compressed), chunk("IEND", new Uint8Array())
-  ]).arrayBuffer());
+  return new Uint8Array(
+    await new Blob([
+      new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+      chunk("IHDR", header),
+      chunk("IDAT", compressed),
+      chunk("IEND", new Uint8Array())
+    ]).arrayBuffer()
+  );
 }
 
 /** Container headers are inspected before browser pixel allocation. Full decode
  * remains the platform decoder's responsibility; malformed/truncated data rejects. */
 function webImageDimensions(bytes: Uint8Array, mime: string): [number, number] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (mime === "image/png" && bytes.length >= 24 &&
-      [137, 80, 78, 71, 13, 10, 26, 10].every((value, i) => bytes[i] === value)) {
+  if (
+    mime === "image/png" &&
+    bytes.length >= 24 &&
+    [137, 80, 78, 71, 13, 10, 26, 10].every((value, i) => bytes[i] === value)
+  ) {
     return [view.getUint32(16), view.getUint32(20)];
   }
   if (mime === "image/jpeg" && bytes[0] === 255 && bytes[1] === 216) {
@@ -208,20 +256,28 @@ function webImageDimensions(bytes: Uint8Array, mime: string): [number, number] {
       if (offset + 2 > bytes.length) break;
       const length = view.getUint16(offset);
       if (length < 2 || offset + length > bytes.length) break;
-      if ([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(marker) && length >= 8) {
+      if (
+        [0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(marker) &&
+        length >= 8
+      ) {
         return [view.getUint16(offset + 5), view.getUint16(offset + 3)];
       }
       offset += length;
     }
   }
-  if (mime === "image/webp" && bytes.length >= 30 &&
-      String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF" &&
-      String.fromCharCode(...bytes.subarray(8, 12)) === "WEBP") {
+  if (
+    mime === "image/webp" &&
+    bytes.length >= 30 &&
+    String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF" &&
+    String.fromCharCode(...bytes.subarray(8, 12)) === "WEBP"
+  ) {
     const kind = String.fromCharCode(...bytes.subarray(12, 16));
     if (kind === "VP8X") {
       if (bytes[20]! & 2) throw new Error("Animated WebP is not a material image");
-      return [1 + bytes[24]! + (bytes[25]! << 8) + (bytes[26]! << 16),
-        1 + bytes[27]! + (bytes[28]! << 8) + (bytes[29]! << 16)];
+      return [
+        1 + bytes[24]! + (bytes[25]! << 8) + (bytes[26]! << 16),
+        1 + bytes[27]! + (bytes[28]! << 8) + (bytes[29]! << 16)
+      ];
     }
     if (kind === "VP8 " && bytes[23] === 0x9d && bytes[24] === 1 && bytes[25] === 0x2a) {
       return [view.getUint16(26, true) & 0x3fff, view.getUint16(28, true) & 0x3fff];

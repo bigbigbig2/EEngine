@@ -1,7 +1,8 @@
+import { Color } from "../core/Color.js";
 import {
   APPEARANCE_F32_MAX,
   appearanceNodeArguments,
-  evaluateAppearanceOperation,
+  evaluateAppearanceOperation
 } from "./AppearanceGraph.js";
 import type {
   AppearanceGraph,
@@ -9,7 +10,7 @@ import type {
   AppearanceNode,
   AppearanceOp,
   AppearanceRange,
-  AppearanceTextureBinding,
+  AppearanceTextureBinding
 } from "./AppearanceGraph.js";
 import type { AppearanceAssetPackage, AppearanceAssetField } from "../assets/AppearanceAssetPackage.js";
 
@@ -20,14 +21,14 @@ export const APPEARANCE_DEPENDENCY = Object.freeze({
   Dynamic: 8,
   View: 16,
   Nonlocal: 32,
-  Material: 64,
+  Material: 64
 } as const);
 const INPUT_DEPENDENCY: Readonly<Record<AppearanceInputDomain, number>> = Object.freeze({
   surface: APPEARANCE_DEPENDENCY.Surface,
   geometry: APPEARANCE_DEPENDENCY.Geometry,
   dynamic: APPEARANCE_DEPENDENCY.Dynamic,
   view: APPEARANCE_DEPENDENCY.View,
-  nonlocal: APPEARANCE_DEPENDENCY.Nonlocal,
+  nonlocal: APPEARANCE_DEPENDENCY.Nonlocal
 });
 
 export interface AppearanceInstruction {
@@ -97,8 +98,7 @@ export function appearanceCoatIsAbsent(graph: CompiledAppearanceGraph): boolean 
     return false;
   }
   const root = graph.instructions[output[0]!]!;
-  return (root.kind === "constant" && root.value === 0) ||
-    (root.range?.low === 0 && root.range.high === 0);
+  return (root.kind === "constant" && root.value === 0) || (root.range?.low === 0 && root.range.high === 0);
 }
 
 export interface CompiledAppearanceProductRead {
@@ -118,10 +118,11 @@ export interface CompiledAppearanceProductRead {
  */
 export function compileAppearanceGraph(
   graph: AppearanceGraph,
-  demands?: Readonly<Record<string, number>>,
+  demands?: Readonly<Record<string, number>>
 ): CompiledAppearanceGraph {
   const order = validateAndSort(graph);
   const instructions: AppearanceInstruction[] = [];
+  const unavailableChannels = new Set<number>();
   const channels: number[][] = Array.from({ length: graph.nodes.length }, () => []);
   const cse = new Map<string, number>();
   const sourceIds = new Map<object, number>();
@@ -146,7 +147,7 @@ export function compileAppearanceGraph(
       dependency: 0,
       coordinateDomains: [],
       range: { low: rounded, high: rounded },
-      filter: "constant",
+      filter: "constant"
     });
   };
   for (const id of order) {
@@ -166,8 +167,8 @@ export function compileAppearanceGraph(
             dependency: APPEARANCE_DEPENDENCY.Material,
             coordinateDomains: [],
             range: f32Range(node.range),
-            filter: "constant",
-          }),
+            filter: "constant"
+          })
         );
         break;
       }
@@ -178,8 +179,8 @@ export function compileAppearanceGraph(
             name: node.name,
             width: node.width,
             domain: node.domain,
-            range: Object.freeze(f32Range(node.range)),
-          }),
+            range: Object.freeze(f32Range(node.range))
+          })
         );
         channels[id] = Array.from({ length: node.width }, (_, channel) =>
           append(`input:${JSON.stringify([node.name, channel])}`, {
@@ -190,8 +191,8 @@ export function compileAppearanceGraph(
             dependency: INPUT_DEPENDENCY[node.domain],
             coordinateDomains: node.coordinateDomain === undefined ? [] : [node.coordinateDomain],
             range: f32Range(node.range),
-            filter: "affine",
-          }),
+            filter: "affine"
+          })
         );
         break;
       }
@@ -209,7 +210,7 @@ export function compileAppearanceGraph(
           offset: Object.freeze([...node.binding.offset]) as readonly [number, number],
           scale: Object.freeze([...node.binding.scale]) as readonly [number, number],
           fallback: Object.freeze([...node.binding.fallback]) as readonly [number, number, number, number],
-          range: Object.freeze(f32Range(node.binding.range)),
+          range: Object.freeze(f32Range(node.binding.range))
         });
         let source = sourceIds.get(binding.source);
         if (source === undefined) {
@@ -227,7 +228,7 @@ export function compileAppearanceGraph(
           binding.rotation,
           binding.range,
           binding.fallback,
-          uv,
+          uv
         ]);
         let sample = sampleIds.get(key);
         if (sample === undefined) {
@@ -236,18 +237,68 @@ export function compileAppearanceGraph(
           sampleIds.set(key, sample);
         }
         const metadata = dependencies(uv, instructions);
-        channels[id] = Array.from({ length: 4 }, (_, channel) =>
-          append(`texture:${sample}:${channel}`, {
+        const image = binding.texture.image_source?.directory;
+        const primary = image?.planes[0];
+        channels[id] = Array.from({ length: 4 }, (_, logicalChannel) => {
+          const physical = image?.channelMap?.[logicalChannel] ?? logicalChannel;
+          if (
+            (image?.channelMask !== undefined && !(image.channelMask & (1 << logicalChannel))) ||
+            ((image?.logicalSemantic ?? primary?.semantic) === "data-rgb" && logicalChannel === 3)
+          ) {
+            const invalid = append(`unavailable-texture:${sample}:${logicalChannel}`, {
+              kind: "texture",
+              args: [...uv],
+              sample,
+              channel: physical,
+              ...metadata,
+              dependency: metadata.dependency | APPEARANCE_DEPENDENCY.Texture,
+              range: samples[sample]!.binding.range,
+              filter: "affine"
+            });
+            unavailableChannels.add(invalid);
+            return invalid;
+          }
+          const exact =
+            logicalChannel === 3 ? image?.planes.find((plane) => plane.semantic === "exact-r") : undefined;
+          if (
+            primary?.semantic === "normal-xy" &&
+            logicalChannel === 2 &&
+            primary.constants[0] !== null &&
+            primary.constants[1] !== null
+          ) {
+            const f = Math.fround;
+            const x = f(f(primary.constants[0]! / 255) * 2 - 1),
+              y = f(f(primary.constants[1]! / 255) * 2 - 1);
+            return constant(f(0.5 + f(0.5 * f(Math.sqrt(Math.max(0, f(1 - f(f(x * x) + f(y * y)))))))));
+          }
+          const byte =
+            primary?.semantic === "normal-xy" && logicalChannel === 2
+              ? null
+              : exact
+                ? exact.constants[0]
+                : primary?.constants[physical];
+          if (byte !== undefined && byte !== null) {
+            const value = byte / 255;
+            return constant(
+              binding.decode === "srgb-rgb" && logicalChannel < 3
+                ? Color.from_sRGB_to_linear([value, value, value]).r
+                : value
+            );
+          }
+          const instruction = append(`texture:${sample}:${physical}`, {
             kind: "texture",
             args: [...uv],
             sample,
-            channel,
+            channel: physical,
             ...metadata,
             dependency: metadata.dependency | APPEARANCE_DEPENDENCY.Texture,
             range: samples[sample]!.binding.range,
-            filter: "affine",
-          }),
-        );
+            filter: "affine"
+          });
+          if (image?.channelMask !== undefined && !(image.channelMask & (1 << logicalChannel)))
+            unavailableChannels.add(instruction);
+          return instruction;
+        });
         break;
       }
       case "operation": {
@@ -256,11 +307,13 @@ export function compileAppearanceGraph(
           const operands = args.map((arg) => instructions[arg]!);
           // Transcendentals and composite mix retain the GPU operation even for
           // literal ancestors. JS-double folding is not a GPU math oracle.
-          if (!["sin", "cos", "pow", "sqrt", "mix"].includes(node.op) &&
-            operands.every((arg) => arg.kind === "constant")) {
+          if (
+            !["sin", "cos", "pow", "sqrt", "mix"].includes(node.op) &&
+            operands.every((arg) => arg.kind === "constant")
+          ) {
             const value = evaluateAppearanceOperation(
               node.op,
-              operands.map((arg) => arg.value!),
+              operands.map((arg) => arg.value!)
             );
             if (!Number.isFinite(value))
               throw new RangeError(`Appearance constant ${node.op} has a nonfinite result`);
@@ -274,7 +327,7 @@ export function compileAppearanceGraph(
             args,
             ...dependencies(args, instructions),
             range: operationRange(node.op, operands),
-            filter: operationFilter(node.op, operands),
+            filter: operationFilter(node.op, operands)
           });
         });
         break;
@@ -304,6 +357,8 @@ export function compileAppearanceGraph(
   while (pending.length > 0) {
     const id = pending.pop()!;
     if (live.has(id)) continue;
+    if (unavailableChannels.has(id))
+      throw new Error("Material reads an eliminated image channel; recook source");
     live.add(id);
     pending.push(...instructions[id]!.args);
   }
@@ -329,11 +384,11 @@ export function compileAppearanceGraph(
       args: Object.freeze(instruction.args.map((arg) => remap.get(arg)!)),
       sample: instruction.sample === undefined ? undefined : liveSamples.get(instruction.sample)!.id,
       coordinateDomains: Object.freeze([...instruction.coordinateDomains]),
-      range: instruction.range === undefined ? undefined : Object.freeze({ ...instruction.range }),
-    }),
+      range: instruction.range === undefined ? undefined : Object.freeze({ ...instruction.range })
+    })
   );
   const finalOutputs = Object.fromEntries(
-    Object.entries(outputs).map(([name, refs]) => [name, Object.freeze(refs.map((ref) => remap.get(ref)!))]),
+    Object.entries(outputs).map(([name, refs]) => [name, Object.freeze(refs.map((ref) => remap.get(ref)!))])
   );
   const usedInputNames = new Set(finalInstructions.filter((i) => i.kind === "input").map((i) => i.input!));
   return Object.freeze({
@@ -347,18 +402,18 @@ export function compileAppearanceGraph(
         return Object.freeze({
           binding: source.binding,
           readMask: sample.readMask,
-          uv: Object.freeze(source.uv.map((ref) => remap.get(ref)!)) as readonly [number, number],
+          uv: Object.freeze(source.uv.map((ref) => remap.get(ref)!)) as readonly [number, number]
         });
-      }),
+      })
     ),
-    products: Object.freeze(productRoots(finalInstructions, finalOutputs)),
+    products: Object.freeze(productRoots(finalInstructions, finalOutputs))
   });
 }
 
 /** Extract actual reusable field roots, retaining only their inputs and source reads. */
 export function selectAppearanceProductProgram(
   program: CompiledAppearanceGraph,
-  roots: Readonly<Record<string, readonly number[]>>,
+  roots: Readonly<Record<string, readonly number[]>>
 ): CompiledAppearanceGraph {
   const live = new Set<number>();
   const pending: number[] = [];
@@ -422,19 +477,19 @@ export function selectAppearanceProductProgram(
       ...instruction,
       args: Object.freeze(instruction.args.map((arg) => remap.get(arg)!)),
       product: instruction.product === undefined ? undefined : productIndices.get(instruction.product)!,
-      sample: instruction.sample === undefined ? undefined : samples.get(instruction.sample)!.id,
-    }),
+      sample: instruction.sample === undefined ? undefined : samples.get(instruction.sample)!.id
+    })
   );
   const outputs = Object.freeze(
     Object.fromEntries(
-      Object.entries(roots).map(([name, refs]) => [name, Object.freeze(refs.map((ref) => remap.get(ref)!))]),
-    ),
+      Object.entries(roots).map(([name, refs]) => [name, Object.freeze(refs.map((ref) => remap.get(ref)!))])
+    )
   );
   return Object.freeze({
     instructions: Object.freeze(instructions),
     outputs,
     outputMasks: Object.freeze(
-      Object.fromEntries(Object.entries(roots).map(([name, refs]) => [name, (1 << refs.length) - 1])),
+      Object.fromEntries(Object.entries(roots).map(([name, refs]) => [name, (1 << refs.length) - 1]))
     ),
     inputs: Object.freeze(program.inputs.filter((input) => inputNames.has(input.name))),
     samples: Object.freeze(
@@ -443,9 +498,9 @@ export function selectAppearanceProductProgram(
         return Object.freeze({
           binding: source.binding,
           readMask: sample.readMask,
-          uv: Object.freeze(source.uv.map((ref) => remap.get(ref)!)) as readonly [number, number],
+          uv: Object.freeze(source.uv.map((ref) => remap.get(ref)!)) as readonly [number, number]
         });
-      }),
+      })
     ),
     productReads: Object.freeze(
       [...productIndices.keys()].map((index) => {
@@ -455,11 +510,11 @@ export function selectAppearanceProductProgram(
           uv:
             read.uv === null
               ? null
-              : (Object.freeze(read.uv.map((ref) => remap.get(ref)!)) as readonly [number, number]),
+              : (Object.freeze(read.uv.map((ref) => remap.get(ref)!)) as readonly [number, number])
         });
-      }),
+      })
     ),
-    products: Object.freeze(productRoots(instructions, outputs)),
+    products: Object.freeze(productRoots(instructions, outputs))
   });
 }
 
@@ -497,7 +552,7 @@ function validateAndSort(graph: AppearanceGraph): number[] {
             (value) =>
               Number.isFinite(Math.fround(value)) &&
               Math.fround(value) >= Math.fround(node.range.low) &&
-              Math.fround(value) <= Math.fround(node.range.high),
+              Math.fround(value) <= Math.fround(node.range.high)
           )
         ) {
           throw new RangeError(`Invalid appearance parameter '${node.name}'`);
@@ -505,7 +560,7 @@ function validateAndSort(graph: AppearanceGraph): number[] {
         const signature = JSON.stringify([
           node.width,
           node.range,
-          node.value.map((value) => numericKey(Math.fround(value))),
+          node.value.map((value) => numericKey(Math.fround(value)))
         ]);
         const prior = parameterSignatures.get(node.name);
         if (prior !== undefined && prior !== signature)
@@ -539,7 +594,7 @@ function validateAndSort(graph: AppearanceGraph): number[] {
           node.binding.offset.length !== 2 ||
           node.binding.scale.length !== 2 ||
           ![...node.binding.offset, ...node.binding.scale, node.binding.rotation].every((value) =>
-            Number.isFinite(Math.fround(value)),
+            Number.isFinite(Math.fround(value))
           ) ||
           node.binding.sampler.length !== 9 ||
           !node.binding.sampler.every(Number.isInteger) ||
@@ -555,7 +610,7 @@ function validateAndSort(graph: AppearanceGraph): number[] {
           node.channels.length !== node.width ||
           !node.channels.every(
             (channel) =>
-              Number.isInteger(channel) && channel >= 0 && channel < graph.nodes[node.source]!.width,
+              Number.isInteger(channel) && channel >= 0 && channel < graph.nodes[node.source]!.width
           )
         )
           throw new RangeError(`Invalid appearance swizzle ${id}`);
@@ -579,7 +634,7 @@ function validateAndSort(graph: AppearanceGraph): number[] {
           abs: 1,
           sqrt: 1,
           mix: 3,
-          clamp: 3,
+          clamp: 3
         };
         if (
           !Object.hasOwn(arities, node.op) ||
@@ -629,17 +684,17 @@ function f32Range(range: AppearanceRange): AppearanceRange {
 }
 function dependencies(
   args: readonly number[],
-  instructions: readonly AppearanceInstruction[],
+  instructions: readonly AppearanceInstruction[]
 ): Pick<AppearanceInstruction, "dependency" | "coordinateDomains"> {
   return {
     dependency: args.reduce((mask, arg) => mask | instructions[arg]!.dependency, 0),
-    coordinateDomains: [...new Set(args.flatMap((arg) => instructions[arg]!.coordinateDomains))].sort(),
+    coordinateDomains: [...new Set(args.flatMap((arg) => instructions[arg]!.coordinateDomains))].sort()
   };
 }
 function identityArgument(
   op: AppearanceOp,
   args: readonly number[],
-  instructions: readonly AppearanceInstruction[],
+  instructions: readonly AppearanceInstruction[]
 ): number | undefined {
   const a = instructions[args[0]!]!;
   const b = args[1] === undefined ? undefined : instructions[args[1]]!;
@@ -661,7 +716,7 @@ function identityArgument(
 }
 function operationFilter(
   op: AppearanceOp,
-  args: readonly AppearanceInstruction[],
+  args: readonly AppearanceInstruction[]
 ): AppearanceInstruction["filter"] {
   if (args.every((arg) => arg.filter === "constant")) return "constant";
   if (args.some((arg) => arg.filter === "nonlinear")) return "nonlinear";
@@ -673,7 +728,7 @@ function operationFilter(
 }
 function operationRange(
   op: AppearanceOp,
-  args: readonly AppearanceInstruction[],
+  args: readonly AppearanceInstruction[]
 ): AppearanceRange | undefined {
   const ranges = args.map((arg) => arg.range);
   if (ranges.some((range) => range === undefined)) return undefined;
@@ -706,7 +761,7 @@ function operationRange(
     case "abs":
       candidates = [
         a.low <= 0 && a.high >= 0 ? 0 : Math.min(Math.abs(a.low), Math.abs(a.high)),
-        Math.max(Math.abs(a.low), Math.abs(a.high)),
+        Math.max(Math.abs(a.low), Math.abs(a.high))
       ];
       break;
     case "sin":
@@ -724,7 +779,7 @@ function operationRange(
       // Use the actual f32 evaluation sequence. Rounding can exceed the ideal convex hull.
       if (c.low !== c.high) return undefined;
       candidates = [a.low, a.high].flatMap((x) =>
-        [b.low, b.high].map((y) => evaluateAppearanceOperation("mix", [x, y, c.low])),
+        [b.low, b.high].map((y) => evaluateAppearanceOperation("mix", [x, y, c.low]))
       );
       break;
   }
@@ -733,7 +788,7 @@ function operationRange(
 }
 function productRoots(
   instructions: readonly AppearanceInstruction[],
-  outputs: Readonly<Record<string, readonly number[]>>,
+  outputs: Readonly<Record<string, readonly number[]>>
 ): AppearanceProductRoot[] {
   const targetMask =
     APPEARANCE_DEPENDENCY.Geometry | APPEARANCE_DEPENDENCY.View | APPEARANCE_DEPENDENCY.Nonlocal;
@@ -792,7 +847,7 @@ function productRoots(
         operationCost,
         parameters: Object.freeze([...parameters].sort()),
         dynamicInputs: Object.freeze([...dynamicInputs].sort()),
-        sourceSamples: Object.freeze([...sourceSamples].sort((a, b) => a - b)),
+        sourceSamples: Object.freeze([...sourceSamples].sort((a, b) => a - b))
       });
     });
 }

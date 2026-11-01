@@ -264,6 +264,25 @@ export async function startStaticServer({ root, harnessRoot, allowPrefixes, vend
         return;
       }
     }
+    // Assets exercise the production Range reader. Keep byte offsets strict;
+    // never answer a Range request with the complete object and status200.
+    if (request.headers.range) {
+      const range = /^bytes=(\d+)-(\d+)$/u.exec(request.headers.range);
+      const start = Number(range?.[1]), end = Number(range?.[2]);
+      if (!range || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || end >= stats.size) {
+        send(416, "invalid byte range", { "content-range": `bytes */${stats.size}` });
+        return;
+      }
+      response.writeHead(206, { "content-type": contentType, "content-length": end - start + 1,
+        "content-range": `bytes ${start}-${end}/${stats.size}`, "content-encoding": "identity",
+        "accept-ranges": "bytes", "cache-control": "no-store" });
+      if (request.method === "HEAD") { response.end(); return; }
+      const stream = createReadStream(resolved.absolute, { start, end });
+      stream.on("error", () => response.destroy());
+      response.once("close", () => stream.destroy());
+      stream.pipe(response);
+      return;
+    }
     response.writeHead(200, {
       "content-type": contentType,
       "content-length": stats.size,

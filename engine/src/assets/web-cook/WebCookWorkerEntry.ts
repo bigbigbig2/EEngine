@@ -5,7 +5,7 @@ import type { GeometryCookRecipeV4 } from "../GeometryCookRecipe.js";
 import type { EmscriptenWebGeometryCookerModuleV1 } from "./wasm/WebGeometryCookerAbi.js";
 import {
   createPreferredWebGeometryPageSpillStoreV1,
-  type WebGeometryPageSpillStoreV1,
+  type WebGeometryPageSpillStoreV1
 } from "../geometry-product/WebGeometryPageSpillStoreV1.js";
 import { cleanupOrphanedSpatialShardScratchV1 } from "./SpatialShardPlanner.js";
 
@@ -36,7 +36,7 @@ export interface WebCookWorkerEntryOptions {
  * while the Emscripten module initializes are retained in a bounded queue.
  */
 export async function installWebCookWorkerEntry(
-  options: WebCookWorkerEntryOptions,
+  options: WebCookWorkerEntryOptions
 ): Promise<WebCookWorkerHost> {
   const pending: unknown[] = [];
   let host: WebCookWorkerHost | undefined;
@@ -62,7 +62,7 @@ export async function installWebCookWorkerEntry(
     const spillStore =
       options.spillStore ??
       (await createPreferredWebGeometryPageSpillStoreV1({
-        maxBytes: options.maxSessionSpillBytes ?? checkedFallbackSpillBudget(options.maxDecodedProductBytes),
+        maxBytes: options.maxSessionSpillBytes ?? checkedFallbackSpillBudget(options.maxDecodedProductBytes)
       }));
     const cooker = new WebGeometryRuntimeCooker(module, {
       recipe: options.recipe,
@@ -72,7 +72,7 @@ export async function installWebCookWorkerEntry(
       maxTrianglesPerProduct: options.maxTrianglesPerProduct,
       maxVerticesPerProduct: options.maxVerticesPerProduct,
       maxDomainsPerProduct: options.maxDomainsPerProduct,
-      spillStore,
+      spillStore
     });
     host = new WebCookWorkerHost({
       port: options.port,
@@ -86,9 +86,9 @@ export async function installWebCookWorkerEntry(
           spillCurrentBytes: evidence.currentBytes,
           spillOwnerCount: evidence.ownerCount,
           spillReleases: evidence.releases,
-          spillWrites: evidence.writes,
+          spillWrites: evidence.writes
         };
-      },
+      }
     });
     options.port.removeEventListener("message", listener);
     for (const value of pending.splice(0)) await host.receive(value);
@@ -115,16 +115,16 @@ function postFailure(port: WebCookWorkerHostPort, value: unknown, code: string):
   if (!value || typeof value !== "object") return;
   const header = value as { protocolVersion?: unknown; sessionId?: unknown; sessionGeneration?: unknown };
   if (
-    header.protocolVersion !== 1 ||
+    header.protocolVersion !== 2 ||
     typeof header.sessionId !== "string" ||
     !Number.isInteger(header.sessionGeneration)
   )
     return;
   port.postMessage({
-    protocolVersion: 1,
+    protocolVersion: 2,
     sessionId: header.sessionId,
     sessionGeneration: header.sessionGeneration,
     type: "FatalSessionFailure",
-    code,
+    code
   });
 }

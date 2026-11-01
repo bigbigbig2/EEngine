@@ -186,7 +186,7 @@ function snapshot() {
   const quality = {
     productCount: [...products.values()].filter(Boolean).length,
     textureLeafCount: leaves.length,
-    allLeavesHaveSchema4: leaves.every((t) => t.image_source?.directory?.schemaVersion === 4),
+    allLeavesHaveSchema5: leaves.every((t) => t.image_source?.directory?.schemaVersion === 5),
     allFullMips: leaves.every((t) => {
       const m = t.image_source?.directory;
       return !!m && m.mipCount === Math.floor(Math.log2(Math.max(m.width, m.height))) + 1;

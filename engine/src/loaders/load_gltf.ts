@@ -1,4 +1,5 @@
 import { instanceShadowFlagsFromExtras } from "../core/InstanceShadowSemantics.js";
+import { WEB_COOK_TRANSFER_BYTES } from "../assets/web-cook/protocol/CookSessionProtocol.js";
 /**
  * glTF 加载入口：读取 GLB 或 glTF 资源，并转换为场景、材质、纹理和动画对象。
  */
@@ -358,7 +359,7 @@ export function load_gltf(source: string | Blob, options: LoadGltfOptions = {}):
     recipe: options.recipe,
     initialOutputPageCredits,
     maxBufferedPages: options.maxBufferedPages ?? initialOutputPageCredits,
-    maxBufferedBytes: options.maxBufferedBytes ?? initialOutputPageCredits * 262144,
+    maxBufferedBytes: options.maxBufferedBytes ?? initialOutputPageCredits * WEB_COOK_TRANSFER_BYTES,
     ledger: options.ledger ?? DEFAULT_LOAD_GLTF_LEDGER,
     priority: options.priority,
     initialSourcePriorities: options.initialSourcePriorities,

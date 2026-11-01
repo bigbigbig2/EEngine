@@ -37,7 +37,7 @@ export function writeTriangleProductPage(page) {
 }
 
 export function triangleProductFixture() {
-  const page = writeTriangleProductPage(new Uint8Array(262144));
+  const page = writeTriangleProductPage(new Uint8Array(TRIANGLE_PRODUCT_PAYLOAD_BYTES));
   const assetRecords = new Uint8Array(128);
   const asset = new DataView(assetRecords.buffer);
   asset.setFloat32(44, 1, true);
@@ -59,6 +59,8 @@ export function triangleProductFixture() {
   group.setUint32(12, 1, true);
   const pageRecords = new Uint8Array(32);
   new DataView(pageRecords.buffer).setUint32(20, 1, true);
+  new DataView(pageRecords.buffer).setUint32(24, TRIANGLE_PRODUCT_PAYLOAD_BYTES, true);
+  new DataView(pageRecords.buffer).setUint32(28, 1, true);
   const vertexFormats = new Uint8Array(16);
   const format = new DataView(vertexFormats.buffer);
   format.setUint16(0, 16, true);
@@ -67,7 +69,7 @@ export function triangleProductFixture() {
   format.setUint8(10, 2);
   vertexFormats.fill(255, 6, 10);
   const descriptor = {
-    schemaVersion: 3,
+    schemaVersion: 4,
     productId: new Uint8Array(32).fill(2),
     revision: 0,
     producerKind: "web-runtime",
@@ -76,7 +78,7 @@ export function triangleProductFixture() {
     sourceIdentityKind: "session",
     sourceIdentityHash: new Uint8Array(32).fill(3),
     recipeHash: new Uint8Array(32).fill(4),
-    runtimeProfile: "eengine-vg-v3-soa4-query3",
+    runtimeProfile: "eengine-vg-v4-soa4-query4",
     decodedPageBytes: 262144,
     assetRecords,
     rootNodeIds: new Uint32Array([0]),
@@ -146,6 +148,8 @@ export function addTriangleProductPages(descriptor, pageCount) {
     groups.setUint32(index * 16 + 12, index === 0 ? 1 : 0, true);
     pages.setUint32(index * 32 + 16, index, true);
     pages.setUint32(index * 32 + 20, 1, true);
+    pages.setUint32(index * 32 + 24, TRIANGLE_PRODUCT_PAYLOAD_BYTES, true);
+    pages.setUint32(index * 32 + 28, index === 0 ? 1 : 0, true);
   }
   for (const offset of [76, 84, 92, 104, 108, 112]) {
     asset.setUint32(offset, pageCount, true);
@@ -157,7 +161,9 @@ export function addTriangleProductPages(descriptor, pageCount) {
 // Independent spatial forest: each internal node has a terminal left child
 // and a continuing right child. Refinement groups occur at different depths.
 export function deepProductFixture(depth) {
-  const { descriptor, page } = triangleProductFixture();
+  const { descriptor, page: originalPage } = triangleProductFixture();
+  const page = new Uint8Array((depth + 1) * TRIANGLE_PRODUCT_PAYLOAD_BYTES);
+  page.set(originalPage);
   descriptor.hierarchyNodes = new Uint8Array((2 * depth + 1) * 48);
   descriptor.groupDirectory = new Uint8Array((depth + 1) * 16);
   const nodes = new DataView(descriptor.hierarchyNodes.buffer);
@@ -187,6 +193,7 @@ export function deepProductFixture(depth) {
     page.set(triangle, group * TRIANGLE_PRODUCT_PAYLOAD_BYTES);
   }
   new DataView(descriptor.pageRecords.buffer).setUint32(20, depth + 1, true);
+  new DataView(descriptor.pageRecords.buffer).setUint32(24, page.length, true);
   attachTriangleQuerySection(descriptor, page);
   return { descriptor, page };
 }
@@ -200,7 +207,7 @@ export async function streamingProductFixture(pageCount = 4, revision = 0) {
   addTriangleProductPages(descriptor, pageCount);
   const pages = [];
   for (let pageId = 0; pageId < pageCount; pageId++) {
-    const page = writeTriangleProductPage(new Uint8Array(262144));
+    const page = writeTriangleProductPage(new Uint8Array(TRIANGLE_PRODUCT_PAYLOAD_BYTES));
     const view = new DataView(page.buffer);
     view.setUint8(46, pageCount - pageId - 1);
     view.setUint32(76, pageId + 1 < pageCount ? pageId + 1 : 0xffffffff, true);
@@ -225,7 +232,7 @@ export async function streamingProductFixture(pageCount = 4, revision = 0) {
       reads++;
       const { page, hash } = pages[pageId];
       return { productId: descriptor.productId.slice(), revision, pageId,
-        bytes: page.slice().buffer, decodedHash128: hash.slice(), decodedPageHash128: hash.slice() };
+        bytes: page.slice().buffer, queryBytes: descriptor.queryPages[pageId].slice().buffer, decodedHash128: hash.slice(), decodedPageHash128: hash.slice() };
     },
     release() { releases++; },
   };

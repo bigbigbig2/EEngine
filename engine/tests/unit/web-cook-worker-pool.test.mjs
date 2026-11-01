@@ -37,7 +37,7 @@ class FakeWorker {
 }
 
 function header(sessionId, sessionGeneration, type, extra = {}) {
-  return { protocolVersion: 1, sessionId, sessionGeneration, type, ...extra };
+  return { protocolVersion: 2, sessionId, sessionGeneration, type, ...extra };
 }
 
 test("portable-pool pins a session generation and recovers a crashed slot", () => {

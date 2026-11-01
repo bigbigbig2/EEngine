@@ -5,8 +5,82 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <fstream>
+#include <filesystem>
 
 namespace eengine::asset {
+namespace {
+constexpr std::size_t kCanonicalHeaderBytes = 80u;
+using CanonicalHeader = std::array<std::uint8_t, kCanonicalHeaderBytes>;
+void StoreCanonicalWord(CanonicalHeader& header, std::size_t at, std::uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) header[at + i] = std::uint8_t(value >> (i * 8u));
+}
+std::uint32_t CanonicalWord(const CanonicalHeader& header, std::size_t at) {
+    std::uint32_t value = 0u;
+    for (unsigned i = 0; i < 4; ++i) value |= std::uint32_t(header[at + i]) << (i * 8u);
+    return value;
+}
+void RequireCanonicalHost() {
+    const std::uint32_t marker = 1u;
+    if (*reinterpret_cast<const std::uint8_t*>(&marker) != 1u) throw std::runtime_error("Canonical intermediate requires a little-endian host");
+    static_assert(sizeof(CanonicalVertex) == 72u);
+}
+}
+
+void WriteCanonicalPrototype(const std::string& path, const CanonicalGeometryAsset& asset) {
+    RequireCanonicalHost();
+    if (asset.domains.size() != 1u) throw std::runtime_error("Canonical intermediate requires one primitive");
+    const auto& domain = asset.domains.front();
+    if (domain.vertices.size() >= kInvalidId || domain.indices.size() >= kInvalidId) throw std::runtime_error("Canonical intermediate exceeds u32");
+    CanonicalHeader header{};
+    std::memcpy(header.data(), "OECAN001", 8u);
+    StoreCanonicalWord(header, 8u, domain.meshletFlags);
+    StoreCanonicalWord(header, 12u, domain.attributeMask);
+    StoreCanonicalWord(header, 16u, domain.emissionMask);
+    StoreCanonicalWord(header, 20u, std::uint32_t(domain.normalUvSet));
+    std::memcpy(header.data() + 24u, domain.uvWeights, 16u);
+    StoreCanonicalWord(header, 40u, std::uint32_t(domain.vertices.size()));
+    StoreCanonicalWord(header, 44u, std::uint32_t(domain.indices.size()));
+    std::copy(asset.sourceHash.begin(), asset.sourceHash.end(), header.begin() + 48u);
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(reinterpret_cast<const char*>(header.data()), header.size());
+    output.write(reinterpret_cast<const char*>(domain.vertices.data()), domain.vertices.size() * sizeof(CanonicalVertex));
+    output.write(reinterpret_cast<const char*>(domain.indices.data()), domain.indices.size() * 4u);
+    if (!output) throw std::runtime_error("Cannot write canonical intermediate");
+}
+
+CanonicalGeometryAsset ReadCanonicalPrototype(const std::string& path) {
+    RequireCanonicalHost();
+    const auto bytes = std::filesystem::file_size(path);
+    if (bytes < kCanonicalHeaderBytes || bytes > 2ull * 1024u * 1024u * 1024u) throw std::runtime_error("Canonical intermediate exceeds capacity");
+    std::ifstream input(path, std::ios::binary);
+    CanonicalHeader header{};
+    input.read(reinterpret_cast<char*>(header.data()), header.size());
+    if (!input || std::memcmp(header.data(), "OECAN001", 8u)) throw std::runtime_error("Invalid canonical intermediate version");
+    const auto vertices = CanonicalWord(header, 40u), indices = CanonicalWord(header, 44u);
+    if (80ull + std::uint64_t(vertices) * 72u + std::uint64_t(indices) * 4u != bytes ||
+        CanonicalWord(header, 12u) > 63u ||
+        (CanonicalWord(header, 16u) != 65535u && ((CanonicalWord(header, 16u) & ~63u) || (CanonicalWord(header, 16u) & 3u) != 3u))) {
+        throw std::runtime_error("Canonical intermediate has invalid extents/masks");
+    }
+    CanonicalGeometryAsset asset;
+    asset.domains.emplace_back();
+    auto& domain = asset.domains.front();
+    domain.materialId = 0u;
+    domain.meshletFlags = CanonicalWord(header, 8u);
+    domain.attributeMask = std::uint16_t(CanonicalWord(header, 12u));
+    domain.emissionMask = std::uint16_t(CanonicalWord(header, 16u));
+    domain.normalUvSet = std::int32_t(CanonicalWord(header, 20u));
+    std::memcpy(domain.uvWeights, header.data() + 24u, 16u);
+    domain.vertices.resize(vertices); domain.indices.resize(indices);
+    input.read(reinterpret_cast<char*>(domain.vertices.data()), std::uint64_t(vertices) * 72u);
+    input.read(reinterpret_cast<char*>(domain.indices.data()), std::uint64_t(indices) * 4u);
+    if (!input) throw std::runtime_error("Truncated canonical intermediate");
+    FinalizeCanonicalGeometryAssetV4(asset);
+    if (!std::equal(asset.sourceHash.begin(), asset.sourceHash.end(), header.begin() + 48u)) throw std::runtime_error("Canonical intermediate identity mismatch");
+    return asset;
+}
+
 namespace {
 
 void AddU32(Sha256Builder& hash, std::uint32_t value) {
@@ -146,12 +220,12 @@ void FinalizeCanonicalGeometryAssetV4(CanonicalGeometryAsset& asset) {
     asset.boundsSphere[3] = radius;
 
     Sha256Builder hash;
-    hash.Add("EENGINE-CANONICAL-GEOMETRY-V3");
+    hash.Add("EENGINE-CANONICAL-GEOMETRY-V4-SLOTS");
     AddU32(hash, std::uint32_t(asset.domains.size()));
     for (const MaterialDomain& domain : asset.domains) {
-        AddU32(hash, domain.materialId);
         AddU32(hash, domain.meshletFlags);
         AddU32(hash, domain.attributeMask);
+        AddU32(hash, domain.emissionMask & domain.attributeMask);
         AddU32(hash, std::uint32_t(domain.normalUvSet));
         for (float weight : domain.uvWeights) AddF32(hash, weight);
         AddU32(hash, std::uint32_t(domain.vertices.size()));

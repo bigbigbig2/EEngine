@@ -4,6 +4,9 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildReferenceScene, THREE_REVISION } from "./prepare.mjs";
+import { verifyAssetRelease } from "../../../engine/tools/asset-package-planner.mjs";
+import { readBlob } from "../../../engine/tools/asset-release-accounting.mjs";
+import { readInstanceProduct } from "../../../engine/.test-dist/assets/InstanceProduct.js";
 
 const directory = fileURLToPath(new URL("./", import.meta.url));
 const root = resolve(directory, "../../..");
@@ -86,15 +89,23 @@ for (const [index, mesh] of meshes.entries()) {
     assert.equal(material.emissiveFactor, undefined);
   }
 }
-const manifest = JSON.parse(await readFile(resolve(directory, "assets/cooked/scene.materials.json"), "utf8"));
+const releaseDirectory = resolve(directory, "assets/cooked"),
+  closure = await verifyAssetRelease(releaseDirectory);
+const manifest = JSON.parse(await readBlob(releaseDirectory, closure.rows, closure.root.scene));
 assert.equal(manifest.source.sha256, info.sourceSha256);
-assert.equal(manifest.instanceMaterials.length, 8);
+assert.equal(manifest.placements, 8);
 assert.equal(manifest.source.images, 0);
-const cooked = JSON.parse(
-  await readFile(resolve(directory, "assets/cooked", manifest.geometryManifest), "utf8")
-);
+const flags = new Map();
+for (const page of manifest.cellPages)
+  for (const cell of JSON.parse(await readBlob(releaseDirectory, closure.rows, page))) {
+    const value = JSON.parse(await readBlob(releaseDirectory, closure.rows, cell.blob));
+    for (const block of value.blocks) {
+      const rows = readInstanceProduct(await readBlob(releaseDirectory, closure.rows, block.blob));
+      rows.ids.forEach((id, index) => flags.set(id, rows.flags[index] & 6));
+    }
+  }
 assert.deepEqual(
-  cooked.instances.map((instance) => instance.flags),
+  [...flags].sort(([a], [b]) => a - b).map(([, value]) => value),
   [4, 4, 4, 4, 4, 6, 6, 0]
 );
 console.log(

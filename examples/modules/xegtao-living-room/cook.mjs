@@ -159,7 +159,7 @@ const info = {
   scaleBasis: "glTF metre convention; no normalization or instance rescaling",
   bounds: { min, max, size: max.map((value, axis) => value - min[axis]) },
   camera,
-  cookProfile: "existing full geometry + schema4 virtual images / fixed High",
+  cookProfile: "existing full geometry + Image5 virtual images / fixed High / immutable release",
   imageEncoder: nativeBuild.binaries["avifenc.exe"],
   imageEncoderDifference: nativeBuild.encoderDifference ?? null,
   publication: result

@@ -17,12 +17,12 @@ const {
 const Module = (await import("../../src/assets/web-cook/wasm/vendor/eengine-web-geometry-cooker.mjs"))
   .default;
 
-test("portable and pthread artifacts bind ABI7 to their actual source/build hashes", async () => {
+test("portable and pthread artifacts bind ABI8 to their actual source/build hashes", async () => {
   for (const profile of ["", "threads/"]) {
     const base = new URL(`../../src/assets/web-cook/wasm/vendor/${profile}`, import.meta.url);
     const receipt = JSON.parse(await readFile(new URL("source.json", base), "utf8"));
-    assert.equal(receipt.abiVersion, 7);
-    assert.equal(receipt.geometryMajor, 4);
+    assert.equal(receipt.abiVersion, 8);
+    assert.equal(receipt.geometryMajor, 5);
     for (const [name, expected] of Object.entries(receipt.hashes)) {
       assert.equal(createHash("sha256").update(await readFile(new URL(name, base))).digest("hex"), expected);
     }
@@ -46,8 +46,8 @@ async function loadArtifact() {
 }
 
 test("actual cooker query metadata covers every shared meshlet and exact refinement leaf", async () => {
-  const { validateGeometryProductQuerySection } = await import(
-    "../../.test-dist/assets/geometry-product/GeometryProductQuerySection.js"
+  const { validateGeometryQueryIndex } = await import(
+    "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js"
   );
   const { prepareProductResidentAttributes } = await import(
     "../../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js"
@@ -69,15 +69,15 @@ test("actual cooker query metadata covers every shared meshlet and exact refinem
   );
   try {
     const descriptor = revision.product;
-    const section = validateGeometryProductQuerySection(descriptor);
+    const section = validateGeometryQueryIndex(descriptor);
     const workload = geometryProductWorkload(descriptor);
     assert.equal(section.clusterCount,
       workload.groupMeshletCounts.reduce((sum, count) => sum + count, 0));
     for (let pageId = 0; pageId < revision.pageCount; pageId++) {
       const page = await revision.readPage(pageId);
-      prepareProductResidentAttributes(descriptor, pageId, page.bytes);
+      prepareProductResidentAttributes(descriptor, pageId, page.bytes, page.queryBytes);
     }
-    assert.ok(section.view.getUint32(section.assets + 12, true) > 0);
+    assert.ok(section.roots.length > 0);
   } finally {
     revision.release();
   }
@@ -417,7 +417,7 @@ test("checked-in Web geometry artifact consumes independent canonical windows", 
 test("checked-in Web geometry artifact executes the Product ABI", async () => {
   const module = await loadArtifact();
   assert.equal(module._eengine_web_geometry_cook_abi_version(), WEB_GEOMETRY_COOKER_ABI_VERSION);
-  assert.equal(WEB_GEOMETRY_COOKER_ABI_VERSION, 7);
+  assert.equal(WEB_GEOMETRY_COOKER_ABI_VERSION, 8);
   const result = cookWebGeometryWasmV1(
     module,
     triangleCanonical(),
@@ -426,7 +426,7 @@ test("checked-in Web geometry artifact executes the Product ABI", async () => {
   );
   try {
     assert.ok(result.pageCount >= 1);
-    assert.equal(result.copyPage(0).byteLength, 262144);
+    assert.equal(result.copyPage(0).byteLength, 176);
     assert.equal(result.descriptorSections().pageRecords.byteLength, result.pageCount * 32);
   } finally {
     result.release();
@@ -455,7 +455,7 @@ test("checked-in Web geometry artifact publishes a descriptor before any payload
       "activationPageIds",
       "vertexFormats",
       "recipeHash",
-      "querySection",
+      "queryIndex",
     ]) {
       assert.deepEqual(
         planDescriptor[key],
@@ -523,7 +523,7 @@ test("plan-backed revision re-reads a page after its first buffer was transferre
     let payload;
     for (let attempt = 0; attempt < 3; attempt++) {
       const page = await revision.readPage(0);
-      assert.equal(page.bytes.byteLength, 262144, `read ${attempt} must return the full payload`);
+      assert.equal(page.bytes.byteLength, 176, `read ${attempt} must return the full payload`);
       const current = new Uint8Array(page.bytes.slice(0));
       if (payload !== undefined) assert.deepEqual(current, payload, `read ${attempt} must be byte-identical`);
       payload = current;

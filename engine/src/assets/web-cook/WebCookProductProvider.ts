@@ -3,7 +3,7 @@ import {
   decodeGeometryProductPageRecordV1,
   type GeometryPageProductV1,
   type GeometryProductProviderV1,
-  type GeometryProductRevisionSourceV1,
+  type GeometryProductRevisionSourceV1
 } from "../geometry-product/GeometryProductV1.js";
 import type { WebCookEvent } from "./protocol/CookSessionProtocol.js";
 import { OEGPACK_V4_ASSET_STRIDE } from "../GeometryAbiV4.js";
@@ -94,7 +94,7 @@ export class WebCookProductProvider implements GeometryProductProviderV1 {
       deliveredPages: this.#deliveredPages,
       discardedPages: this.#discardedPages,
       staleEvents: this.#staleEvents,
-      failures: this.#failures,
+      failures: this.#failures
     });
   }
 
@@ -131,7 +131,7 @@ export class WebCookProductProvider implements GeometryProductProviderV1 {
       const source = new LiveWebCookRevisionSource(
         descriptor,
         this,
-        event.sceneAssetIndices === undefined ? undefined : Object.freeze([...event.sceneAssetIndices]),
+        event.sceneAssetIndices === undefined ? undefined : Object.freeze([...event.sceneAssetIndices])
       );
       this.#sources.set(key, source);
       this.#offeredRevisions++;
@@ -148,8 +148,8 @@ export class WebCookProductProvider implements GeometryProductProviderV1 {
           stage: event.stage,
           units: event.units,
           bytes: event.bytes,
-          timings: Object.freeze({ ...event.timings }),
-        }),
+          timings: Object.freeze({ ...event.timings })
+        })
       );
       // End descriptor enumeration while retaining the event pump for page
       // rereads, streaming and device recovery after producer settlement.
@@ -165,8 +165,8 @@ export class WebCookProductProvider implements GeometryProductProviderV1 {
         Object.freeze({
           scope: event.scope,
           code: event.code,
-          ...(event.retryAfterMs === undefined ? {} : { retryAfterMs: event.retryAfterMs }),
-        }),
+          ...(event.retryAfterMs === undefined ? {} : { retryAfterMs: event.retryAfterMs })
+        })
       );
       return;
     }
@@ -174,13 +174,13 @@ export class WebCookProductProvider implements GeometryProductProviderV1 {
       const source = this.#sources.get(productKey(event.productId, event.revision));
       if (!source) {
         this.#staleEvents++;
-        this._discardPage(event.bytes.byteLength);
+        this._discardPage(event.bytes.byteLength + event.queryBytes.byteLength);
         return;
       }
       try {
         source.acceptPage(event);
       } catch (error) {
-        this._discardPage(event.bytes.byteLength);
+        this._discardPage(event.bytes.byteLength + event.queryBytes.byteLength);
         throw error;
       }
       return;
@@ -239,7 +239,7 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
   constructor(
     readonly descriptor: ReturnType<typeof decodeGeometryProductDescriptorBinaryV1>,
     readonly owner: WebCookProductProvider,
-    readonly sceneAssetIndices?: readonly number[],
+    readonly sceneAssetIndices?: readonly number[]
   ) {}
 
   async readPage(pageId: number, signal?: AbortSignal): Promise<GeometryPageProductV1> {
@@ -250,7 +250,7 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
     if (ready) {
       this.#pages.delete(pageId);
       this.#delivered.add(pageId);
-      this.owner._deliverBufferedPage(ready.bytes.byteLength);
+      this.owner._deliverBufferedPage(ready.bytes.byteLength + ready.queryBytes.byteLength);
       return ready;
     }
     if (this.#finished && !this.owner._hasPageRequester())
@@ -278,7 +278,7 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
 
   acceptPage(event: Extract<WebCookEvent, { type: "PageReady" }>): void {
     if (this.#released) {
-      this.owner._discardPage(event.bytes.byteLength);
+      this.owner._discardPage(event.bytes.byteLength + event.queryBytes.byteLength);
       return;
     }
     const expected = decodeGeometryProductPageRecordV1(this.descriptor, event.pageId);
@@ -288,7 +288,7 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
       event.decodedHash128.byteLength !== 16 ||
       !sameBytes(event.decodedHash128, expected.decodedHash128) ||
       event.decodedPageHash128.byteLength !== 16 ||
-      event.bytes.byteLength !== this.descriptor.decodedPageBytes
+      event.bytes.byteLength !== expected.decodedBytes
     )
       throw new Error("Web Cook page does not match its immutable Product descriptor");
     if (this.#pages.has(event.pageId)) throw new Error(`Web Cook emitted duplicate page ${event.pageId}`);
@@ -299,12 +299,13 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
       decodedHash128: event.decodedHash128.slice(),
       decodedPageHash128: event.decodedPageHash128.slice(),
       bytes: event.bytes,
+      queryBytes: event.queryBytes
     });
     const waiter = this.#waiters.get(event.pageId);
     if (waiter) {
       this.#waiters.delete(event.pageId);
       this.#delivered.add(event.pageId);
-      this.owner._deliverIncomingPage(event.bytes.byteLength);
+      this.owner._deliverIncomingPage(event.bytes.byteLength + event.queryBytes.byteLength);
       waiter.resolve(page);
       return;
     }
@@ -314,10 +315,10 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
     // Page content is immutable and hash-validated, so buffering the copy would
     // only hold output credit that a later demand or recovery read needs.
     if (this.#delivered.has(event.pageId)) {
-      this.owner._discardPage(event.bytes.byteLength);
+      this.owner._discardPage(event.bytes.byteLength + event.queryBytes.byteLength);
       return;
     }
-    this.owner._reservePage(event.bytes.byteLength);
+    this.owner._reservePage(event.bytes.byteLength + event.queryBytes.byteLength);
     this.#pages.set(event.pageId, page);
   }
 
@@ -337,7 +338,8 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
     if (this.#released) return;
     this.#released = true;
     this.#delivered.clear();
-    for (const page of this.#pages.values()) this.owner._discardBufferedPage(page.bytes.byteLength);
+    for (const page of this.#pages.values())
+      this.owner._discardBufferedPage(page.bytes.byteLength + page.queryBytes.byteLength);
     this.#pages.clear();
     for (const waiter of this.#waiters.values()) waiter.reject(new Error("Web Product revision released"));
     this.#waiters.clear();
@@ -402,9 +404,9 @@ class AsyncValueQueue<T> {
             } finally {
               signal?.removeEventListener("abort", abort);
             }
-          },
+          }
         };
-      },
+      }
     };
   }
 }

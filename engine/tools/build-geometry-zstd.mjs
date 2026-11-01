@@ -29,6 +29,11 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
   const compiler = join(sdk, "upstream/emscripten/emcc.exe");
   const out = join(root, "engine/src/assets/codec/vendor/geometry-zstd");
   const glue = join(root, "engine/tools/asset-core/src/GeometryZstdDecoder.c");
+  const mesh = join(root, "engine/tools/asset-core/vendor/meshoptimizer");
+  const meshManifest = JSON.parse(await readFile(join(mesh, "source.json")));
+  for (const [name, expected] of Object.entries(meshManifest.files))
+    if (hash(await readFile(join(mesh, name))) !== expected)
+      throw new Error("Meshoptimizer source changed: " + name);
   await mkdir(out, { recursive: true });
   const args = [
     "-O3",
@@ -37,6 +42,9 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
     "-DZSTD_DISABLE_ASM=1",
     `-I${source.include}`,
     glue,
+    `-I${mesh}`,
+    join(root, "engine/tools/asset-core/src/GeometryMeshDecoder.cpp"),
+    join(mesh, "vertexcodec.cpp"),
     ...source.files,
     "-o",
     join(out, "geometry_zstd.js"),
@@ -47,12 +55,13 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
     "-sINITIAL_MEMORY=4194304",
     "-sSTACK_SIZE=1048576",
     "-sABORTING_MALLOC=0",
-    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_geometry_zstd_decode']",
+    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_geometry_zstd_decode','_geometry_mesh_zstd_decode']",
     "-sEXPORTED_RUNTIME_METHODS=['HEAPU8']"
   ];
   const result = spawnSync(compiler, args, { encoding: "utf8", windowsHide: true });
   if (result.status !== 0) throw new Error(result.error?.message ?? result.stdout + result.stderr);
   await copyFile(join(vendor, "LICENSE"), join(out, "LICENSE"));
+  await copyFile(join(mesh, "LICENSE.md"), join(out, "LICENSE.meshoptimizer"));
   const hashes = {};
   for (const name of ["geometry_zstd.js", "geometry_zstd.wasm"])
     hashes[name] = hash(await readFile(join(out, name)));
@@ -61,14 +70,17 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
     JSON.stringify(
       {
         revision: source.revision,
-        license: "BSD-3-Clause",
+        meshoptimizer: meshManifest.revision,
+        license: "BSD-3-Clause AND MIT",
         recipe: "engine/tools/build-geometry-zstd.mjs",
         buildScriptHash: hash(await readFile(fileURLToPath(import.meta.url))),
         compiler: spawnSync(compiler, ["--version"], { encoding: "utf8", windowsHide: true }).stdout.trim(),
         args,
         glueHash: hash(await readFile(glue)),
+        meshGlueHash: hash(await readFile(join(root, "engine/tools/asset-core/src/GeometryMeshDecoder.cpp"))),
         memoryBytes: 4194304,
-        profile: "one checksummed frame, no dictionary, exactly 256KiB, window <=256KiB",
+        profile:
+          "one checksummed Zstd frame, no dictionary, decoded/window <=512KiB; optional byte-exact meshopt vertex v1 stride4",
         hashes
       },
       null,

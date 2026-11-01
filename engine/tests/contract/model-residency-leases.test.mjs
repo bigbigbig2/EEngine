@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { GpuModelResidency } from "../../.test-dist/gpu/GpuModelResidency.js";
+import { triangleProductFixture } from "../helpers/geometry-product-fixture.mjs";
 
 function deferred() {
   let resolve, reject;
@@ -18,8 +19,14 @@ function fixture(replacement) {
     destroyed = 0;
   const active = new Map(),
     released = [];
-  const initial = { productId: Uint8Array.of(1), revision: 0 };
-  const next = { productId: Uint8Array.of(2), revision: 1, replaces: initial };
+  const initial = triangleProductFixture().descriptor;
+  initial.productId.fill(1);
+  const next = {
+    ...initial,
+    productId: new Uint8Array(32).fill(2),
+    revision: 1,
+    replaces: { productId: initial.productId, revision: 0 }
+  };
   const device = { queue: { onSubmittedWorkDone: () => Promise.resolve() } };
   const owner = new GpuModelResidency(device);
   owner.productsValue = {
@@ -143,9 +150,63 @@ test("a rejected old-revision reader fence quarantines CPU content until device 
   await first.release(Promise.resolve());
   await assert.rejects(second.release(Promise.resolve()), /old query fence failed/);
   assert.deepEqual(f.released, []);
-  assert.equal(f.counts().retains, 1, "failed GPU retirement cannot drop its CPU source");
+  assert.equal(
+    f.counts().retains,
+    3,
+    "entry and both shared source leases survive the failed GPU retirement"
+  );
   f.owner.destroy();
   assert.equal(f.counts().retains, 0);
+});
+
+test("different material contents share geometry; first provider survives until the last sibling fence", async () => {
+  const f = fixture();
+  const secondContent = { ...f.content, identity: {} };
+  const first = f.owner.acquire(f.content),
+    second = f.owner.acquire(secondContent);
+  await Promise.all([first.ready, second.ready]);
+  assert.equal(f.owner.evidence().admissions, 1);
+  assert.equal(f.counts().starts, 2);
+  await first.release(Promise.resolve());
+  assert.equal(f.counts().cancels, 0, "the first provider owns the shared Range source");
+  assert.deepEqual(f.released, []);
+  const fence = deferred(),
+    retiring = second.release(fence.promise);
+  await Promise.resolve();
+  assert.deepEqual(f.released, []);
+  fence.resolve();
+  await retiring;
+  assert.deepEqual(f.released, [1]);
+  assert.deepEqual(f.counts(), { retains: 0, starts: 2, cancels: 2, destroyed: 1 });
+  f.owner.destroy();
+});
+
+test("equal product IDs with conflicting metadata reject without revoking the admitted sibling", async () => {
+  const f = fixture(),
+    first = f.owner.acquire(f.content);
+  await first.ready;
+  const content = {
+    ...f.content,
+    identity: {},
+    acquireGeometry() {
+      const descriptor = triangleProductFixture().descriptor;
+      descriptor.productId.fill(1);
+      descriptor.producerVersion = "conflict";
+      return {
+        async *revisions() {
+          yield { descriptor, release() {} };
+        },
+        release() {}
+      };
+    }
+  };
+  const sibling = f.owner.acquire(content);
+  await assert.rejects(sibling.ready, /conflicting metadata/);
+  assert.deepEqual(f.released, []);
+  await sibling.release(Promise.resolve());
+  await first.release(Promise.resolve());
+  assert.equal(f.counts().retains, 0);
+  f.owner.destroy();
 });
 
 test("a provider that yields after epoch teardown releases its source without creating a GPU owner", async () => {

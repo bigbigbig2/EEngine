@@ -1,3 +1,5 @@
+import { imagePlaneConstant } from "../../.test-dist/assets/ImageTextureProduct.js";
+import { locateImageItem } from "../../.test-dist/assets/ImageTexturePayload.js";
 import { ImageTexturePages } from "../../.test-dist/assets/ImageTexturePages.js";
 import { writeImageTextureDirectory } from "../../.test-dist/assets/ImageTextureProduct.js";
 
@@ -22,7 +24,10 @@ export function deliveryCost(directory, trace = null, limits = {}) {
     if (![0, 1, 2].includes(entry.priority)) throw new Error("Trace urgency must be 0..2");
     const page = pages.page(entry.plane, entry.mip, entry.x, entry.y);
     const ranges = imageRanges(
-      page.owners.map((id) => ({ ...directory.items[id], priority: entry.priority })),
+      page.owners.map((id) => ({
+        ...locateImageItem(directory, directory.items[id]),
+        priority: entry.priority
+      })),
       limits
     );
     const fetched = ranges.reduce((sum, range) => sum + range.fetchedBytes, 0);
@@ -43,7 +48,7 @@ export function deliveryCost(directory, trace = null, limits = {}) {
     });
   }
   const unique = new Map();
-  for (const item of directory.items) unique.set(`${item.uri}/${item.offset}`, item.bytes);
+  for (const item of directory.items) unique.set(item.sha256, item.bytes);
   const residentBytes = directory.items
     .filter((item) => directory.planes[item.plane].mode === "resident")
     .reduce((sum, item) => sum + item.bytes, 0);
@@ -51,7 +56,7 @@ export function deliveryCost(directory, trace = null, limits = {}) {
     worstDecodedBytes = 0;
   if (!trace) {
     for (let plane = 0; plane < directory.planes.length; plane++) {
-      if (directory.planes[plane].mode !== "virtual") continue;
+      if (directory.planes[plane].mode !== "virtual" || imagePlaneConstant(directory.planes[plane])) continue;
       for (let mip = 0; mip < directory.mipCount; mip++) {
         const columns = Math.ceil(Math.max(1, Math.floor(directory.width / 2 ** mip)) / 128);
         const rows = Math.ceil(Math.max(1, Math.floor(directory.height / 2 ** mip)) / 128);

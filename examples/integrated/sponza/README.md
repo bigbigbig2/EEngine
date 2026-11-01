@@ -29,11 +29,16 @@ yarn cook:sponza
 Preparation downloads ONLY the pinned model's glTF/bin/69 images and its upstream
 license records. It validates every SHA256, embeds GLB losslessly, builds the
 current TS/native tools, cooks fixed High + VT and publishes a hash-verified
-immutable package with the mutable material root last. It requires the existing
+immutable Release V2 package with `release.json` last. It requires the existing
 canonical resampler, Sharp and pinned AVIF tools; it never repairs the retired
 `scgi-sponza-cooked` package by relabeling its schema. `prepare.mjs --download-only`
 only downloads/verifies/embeds the source. Provenance is in [SOURCE](assets/SOURCE.md),
 the lock and generated `assets/scene-info.json`.
+
+After merging the unified offline compiler, runtime and static packaging consume
+Release V2 / Image Product 5. Existing local schema4 cooked files must be recooked
+from the pinned source; do not relabel them. The merge does not recook assets or
+renew the earlier browser, image, lifecycle or performance results.
 
 Static builds include the complete cooked closure, not the source GLB. Local
 evaluation Spark shaders are deliberately not emitted by the existing kernel

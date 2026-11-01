@@ -1,3 +1,5 @@
+import { locateImageItem, type LocatedImageItem } from "../ImageTexturePayload.js";
+import { decodeGeometryZstd, geometryZstdMemoryBytes } from "./GeometryZstd.js";
 import type { ImageTextureDirectory, ImageTextureItem, ImageTexturePlane } from "../ImageTextureProduct.js";
 import { checkedImageU64, imageTextureHash, validateImageTextureDirectory } from "../ImageTextureProduct.js";
 import { validateImageAvif } from "./ImageTextureAvif.js";
@@ -5,7 +7,7 @@ import { assertAssetWorkerResult } from "./AssetWorkerPool.js";
 const validatedDirectories = new WeakSet<ImageTextureDirectory>();
 
 export interface ImageTextureTask {
-  readonly version: 4;
+  readonly version: 7;
   readonly kind: "image-item";
   readonly session: string;
   readonly epoch: number;
@@ -14,7 +16,7 @@ export interface ImageTextureTask {
   readonly recipe: string;
   readonly baseUrl: string;
   /** Bounded per-item records avoid transferring the complete product directory. */
-  readonly item: ImageTextureItem;
+  readonly item: LocatedImageItem;
   readonly plane: ImageTexturePlane;
   /** Local Web import only; exclusive task copy, never a second replay cache. */
   readonly input?: ArrayBuffer;
@@ -185,7 +187,7 @@ export function imageTextureTask(
     throw new RangeError("Image item is outside its product");
   }
   return {
-    version: 4,
+    version: 7,
     kind: "image-item",
     session,
     epoch: 1,
@@ -193,7 +195,7 @@ export function imageTextureTask(
     sourceRevision: directory.sourceRevision,
     recipe: directory.recipe,
     baseUrl,
-    item: structuredClone(item),
+    item: locateImageItem(directory, item),
     plane: structuredClone(directory.planes[item.plane]!)
   };
 }
@@ -211,7 +213,7 @@ export async function prepareImageTextureTask(task: ImageTextureTask): Promise<I
   };
   let image: ImageBitmap | undefined;
   try {
-    if (task.version !== 4) {
+    if (task.version !== 7) {
       throw new Error("Unsupported image preparation protocol");
     }
     const started = performance.now();
@@ -276,11 +278,14 @@ export async function prepareImageTextureTask(task: ImageTextureTask): Promise<I
     const ioMs = performance.now() - started;
     const busy = performance.now();
     if (item.kind === "exact") {
+      const decoded = item.codec === "zstd" ? await decodeGeometryZstd(encoded, item.decodedBytes) : encoded;
+      if (decoded.length !== item.decodedBytes) throw new Error("Exact plane decoded length mismatch");
       return {
         ...header,
+        decoderMemoryBytes: item.codec === "zstd" ? geometryZstdMemoryBytes() : 0,
         ok: true,
         representation: "exact-bytes",
-        bytes: encoded.buffer,
+        bytes: decoded.buffer as ArrayBuffer,
         encodedBytes: item.bytes,
         ioMs,
         busyMs: performance.now() - busy

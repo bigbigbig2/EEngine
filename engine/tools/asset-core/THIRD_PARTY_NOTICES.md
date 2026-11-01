@@ -30,6 +30,13 @@ SOFTWARE.
 
 ## meshoptimizer
 
+The pinned standalone vendor is revision
+`9e1f07b159d3cb777f1c67ed31fc11fd117986f4` (1.3). In addition to geometry
+construction, its complete vertex codec is used for byte-preserving offline
+transport (version 1, stride 4, no vertex filters or remapping). The runtime
+WASM contains the same upstream vertex decoder; attribution is also shipped
+beside the shared decoder as `LICENSE.meshoptimizer`.
+
 MIT License
 
 Copyright (c) 2016-2025 Arseny Kapoulkine

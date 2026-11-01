@@ -1,3 +1,4 @@
+import { webCookTransferFixture } from "../helpers/web-cook-transfer-fixture.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
@@ -18,71 +19,11 @@ function spillStore(pageCapacity = 8) {
 }
 
 function productSections() {
-  const page = new Uint8Array(262144),
-    pageHash = createHash("sha256").update(page).digest();
-  const asset = new Uint8Array(128),
-    assetView = new DataView(asset.buffer);
-  asset.fill(1, 0, 32);
-  for (const [at, value] of [
-    [72, 0],
-    [76, 1],
-    [80, 0],
-    [84, 1],
-    [88, 0],
-    [92, 1],
-    [96, 0],
-    [100, 1],
-    [104, 1],
-    [108, 1],
-    [112, 1],
-    [116, 0]
-  ])
-    assetView.setUint32(at, value, true);
-  const hierarchy = new Uint8Array(48),
-    hierarchyView = new DataView(hierarchy.buffer);
-  hierarchyView.setFloat32(12, 1, true);
-  hierarchyView.setUint32(44, 1, true);
-  const group = new Uint8Array(16),
-    groupView = new DataView(group.buffer);
-  groupView.setUint32(8, 64, true);
-  groupView.setUint32(12, 1, true);
-  const pageRecords = new Uint8Array(32);
-  pageRecords.set(pageHash.subarray(0, 16));
-  const pageView = new DataView(pageRecords.buffer);
-  pageView.setUint32(20, 1, true);
-  const formats = new Uint8Array(16),
-    formatView = new DataView(formats.buffer);
-  formatView.setUint16(0, 16, true);
-  formatView.setUint16(2, 3, true);
-  formatView.setUint8(5, 12);
-  formatView.setUint8(10, 2);
-  for (let channel = 6; channel < 10; channel++) {
-    formatView.setUint8(channel, 255);
-  }
-  const u32 = (values) => {
-    const bytes = new Uint8Array(values.length * 4),
-      view = new DataView(bytes.buffer);
-    values.forEach((value, index) => view.setUint32(index * 4, value, true));
-    return bytes;
-  };
-  const queryDescriptor = attachTriangleQuerySection({
-    assetRecords: asset, hierarchyNodes: hierarchy, groupDirectory: group,
-    recipeHash: new Uint8Array(32).fill(4),
-  });
-  return {
-    11: queryDescriptor.querySection,
-    1: asset,
-    2: u32([0]),
-    3: hierarchy,
-    4: group,
-    5: pageRecords,
-    6: u32([0]),
-    7: formats,
-    8: new Uint8Array(32).fill(4),
-    10: new Uint8Array(32).fill(5),
-    page,
-    pageHash
-  };
+  const {descriptor:d,page,hash:pageHash}=webCookTransferFixture();
+  const bytes=value=>new Uint8Array(value.buffer,value.byteOffset,value.byteLength);
+  return {1:d.assetRecords,2:bytes(d.rootNodeIds),3:d.hierarchyNodes,4:d.groupDirectory,
+    5:d.pageRecords,6:bytes(d.bootstrapPageIds),7:d.vertexFormats,8:d.recipeHash,
+    10:new Uint8Array(32).fill(5),11:d.queryIndex,12:d.queryPages[0],page,pageHash};
 }
 
 function fakeModule(sections) {
@@ -128,7 +69,7 @@ function fakeModule(sections) {
     },
     _free() {},
     _eengine_web_geometry_cook_abi_version() {
-      return 7;
+      return 8;
     },
     _eengine_web_geometry_cook(address, bytes) {
       canonicalInput = heap.slice(address, address + bytes);
@@ -304,7 +245,7 @@ test("Web Geometry Runtime Cooker assembles an immutable revision and validates 
   assert.equal(descriptor.revision, 0);
   assert.equal(revision.pageCount, 1);
   const page = await revision.readPage(0);
-  assert.equal(page.bytes.byteLength, 262144);
+  assert.equal(page.bytes.byteLength, 176);
   revision.release();
   await assert.rejects(() => revision.readPage(0), /released/i);
 });
@@ -332,9 +273,10 @@ test("Web Geometry Runtime Cooker emits one asset per GLB domain in the catalog'
   const view = new DataView(canonical.buffer, canonical.byteOffset, canonical.byteLength);
   assert.equal(view.getUint32(20, true), 2, "canonical input carries one domain per unit");
   const domainTable = view.getUint32(32, true);
-  assert.equal(view.getUint32(domainTable, true), 0, "node 0 domain sorts first regardless of input order");
-  // ABI3 retains material/geometry words and appends four f32 UV weights.
-  assert.equal(view.getUint32(domainTable + 48, true), 2, "node 1 domain sorts second");
+  assert.deepEqual(revision.sceneAssetIndices, [0, 1], "catalog source mapping keeps stable domain order");
+  // ABI8 word0 is the emission mask; concrete material identity is external.
+  assert.equal(view.getUint32(domainTable, true), 35);
+  assert.equal(view.getUint32(domainTable + 48, true), 35);
   for (let axis = 0; axis < 4; axis++) {
     assert.equal(view.getFloat32(domainTable + 32 + axis * 4, true), Math.fround(0.1));
   }
@@ -568,7 +510,7 @@ test("Web Geometry Runtime Cooker re-reads a published page from spill without r
   const revision = revisions[0];
   const readsAfterPublication = store.evidence().reads;
   const page = await revision.readPage(0);
-  assert.equal(page.bytes.byteLength, 262144);
+  assert.equal(page.bytes.byteLength, 176);
   await revision.readPage(0);
   assert.deepEqual(module.mutation.produceCalls, [0], "publication is the only WASM production");
   assert.deepEqual(module.mutation.releaseCalls, [0]);

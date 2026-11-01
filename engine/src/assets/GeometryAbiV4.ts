@@ -33,7 +33,7 @@ export interface GeometryPageDirectoryV4 {
   readonly decodedBytes: number;
   readonly firstGroup: number;
   readonly groupCount: number;
-  readonly codec: 0 | 1;
+  readonly codec: 0 | 1 | 2;
   readonly flags: number;
   readonly decodedContentHash128: string;
   readonly compressedChecksum: number;

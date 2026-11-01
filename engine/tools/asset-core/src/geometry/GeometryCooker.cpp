@@ -736,6 +736,13 @@ SerializedGroupV4 SerializeGroup(
         }
         const auto vertexBytes = GeometryVertexPayloadBytes(meshletHeader.vertexCount, format);
         evidence.serializedVertexBytes += vertexBytes;
+        if (group.lodLevel == 0u) {
+            evidence.leafVertices += meshletHeader.vertexCount;
+            evidence.leafTriangles += meshletHeader.triangleCount;
+        } else {
+            evidence.parentVertices += meshletHeader.vertexCount;
+            evidence.parentTriangles += meshletHeader.triangleCount;
+        }
         vertexCursor += vertexBytes;
     }
     return output;
@@ -815,8 +822,8 @@ DomainProduct CookDomain(MaterialDomain source, const GeometryCookRecipeV4& reci
     std::vector<std::uint32_t> oldToSerialized(groups.size());
     for (std::uint32_t i = 0; i < order.size(); ++i) oldToSerialized[order[i]] = i;
     DomainProduct product;
-    product.vertexFormat = MakeVertexFormat(source.attributeMask);
-    if ((source.attributeMask & kAttributeTangent) && std::all_of(source.vertices.begin(), source.vertices.end(),
+    product.vertexFormat = MakeVertexFormat(source.attributeMask & source.emissionMask);
+    if ((source.attributeMask & source.emissionMask & kAttributeTangent) && std::all_of(source.vertices.begin(), source.vertices.end(),
         [](const auto& vertex) { return vertex.tangent[3] == -1.0f || vertex.tangent[3] == 1.0f; })) {
         product.vertexFormat.tangentSignEncoding = 1u;
         product.vertexFormat.streamBytesPerVertex -= 2u;
@@ -891,6 +898,8 @@ CookedAssetV4 CookGeometryAssetV4(
             throw std::runtime_error("Surface sharing domain identity exceeds u32 capacity");
         output.sourceTriangleCount += std::uint32_t(triangleCount);
         evidence.uniqueReferencedVertexBytes += domain.vertices.size() * sizeof(CanonicalVertex);
+        evidence.sourceCanonicalVertices += domain.vertices.size();
+        evidence.sourceTriangles += triangleCount;
         DomainProduct product = CookDomain(domain, recipe, evidence, nextSurfaceDomain);
         // Asset culling must enclose relocated parent geometry as well as leaves.
         for (const auto& serialized : product.groups) {

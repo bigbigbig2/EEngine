@@ -3,7 +3,7 @@ import {
   OEGPACK_V4_GROUP_DIRECTORY_STRIDE,
   OEGPACK_V4_HIERARCHY_STRIDE,
   OEGPACK_V4_PAGE_BYTES,
-  OEGPACK_V4_VERTEX_FORMAT_STRIDE,
+  OEGPACK_V4_VERTEX_FORMAT_STRIDE
 } from "../GeometryAbiV4.js";
 import {
   GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE,
@@ -11,25 +11,25 @@ import {
   assertGeometryProductDescriptorV1,
   type GeometryProductDescriptorV1,
   type GeometryProductProducerKind,
-  type GeometryProductSourceIdentityKind,
+  type GeometryProductSourceIdentityKind
 } from "./GeometryProductV1.js";
 
 export const GEOMETRY_PRODUCT_BINARY_MAGIC_V1 = 0x5047454f;
-export const GEOMETRY_PRODUCT_BINARY_VERSION_V1 = 3;
+export const GEOMETRY_PRODUCT_BINARY_VERSION_V1 = 4;
 export const GEOMETRY_PRODUCT_BINARY_HEADER_BYTES_V1 = 272;
 
-const PROFILE_V1 = 4;
+const PROFILE_V1 = 5;
 const FLAG_REPLACES = 1;
 const SECTION_ALIGNMENT = 16;
 
 const PRODUCER_KIND: Readonly<Record<GeometryProductProducerKind, number>> = Object.freeze({
   "web-runtime": 1,
-  "offline-native": 2,
+  "offline-native": 2
 });
 const SOURCE_KIND: Readonly<Record<GeometryProductSourceIdentityKind, number>> = Object.freeze({
   "content-sha256": 1,
   "strong-http-validator": 2,
-  session: 3,
+  session: 3
 });
 
 interface Section {
@@ -40,7 +40,7 @@ interface Section {
 }
 
 export function encodeGeometryProductDescriptorBinaryV1(
-  descriptor: GeometryProductDescriptorV1,
+  descriptor: GeometryProductDescriptorV1
 ): ArrayBuffer {
   assertGeometryProductDescriptorV1(descriptor);
   const encoder = new TextEncoder();
@@ -59,7 +59,7 @@ export function encodeGeometryProductDescriptorBinaryV1(
     section(u32Bytes(descriptor.activationPageIds), 4),
     section(producerId, 1),
     section(producerVersion, 1),
-    section(descriptor.querySection, 1),
+    section(descriptor.queryIndex, 1)
   ];
   let cursor = GEOMETRY_PRODUCT_BINARY_HEADER_BYTES_V1;
   for (const item of sections) {
@@ -85,7 +85,7 @@ export function encodeGeometryProductDescriptorBinaryV1(
   writeU32(view, 72, producerId.byteLength);
   writeU32(view, 76, producerVersion.byteLength);
   sections.slice(0, 10).forEach((item, index) => writeU32(view, 80 + index * 4, item.offset));
-  writeU32(view, 256, descriptor.querySection.byteLength);
+  writeU32(view, 256, descriptor.queryIndex.byteLength);
   writeU32(view, 260, sections[10]!.offset);
   writeU32(view, 120, descriptor.replaces?.revision ?? 0);
   writeU32(view, 124, 0);
@@ -115,12 +115,12 @@ export function decodeGeometryProductDescriptorBinaryV1(buffer: ArrayBuffer): Ge
   const producerKind = decodeEnum(
     view.getUint32(20, true),
     ["web-runtime", "offline-native"] as const,
-    "producer kind",
+    "producer kind"
   );
   const sourceIdentityKind = decodeEnum(
     view.getUint32(24, true),
     ["content-sha256", "strong-http-validator", "session"] as const,
-    "source identity kind",
+    "source identity kind"
   );
   const flags = view.getUint32(28, true);
   if ((flags & ~FLAG_REPLACES) !== 0 || view.getUint32(124, true) !== 0)
@@ -136,7 +136,7 @@ export function decodeGeometryProductDescriptorBinaryV1(buffer: ArrayBuffer): Ge
     4,
     1,
     1,
-    1,
+    1
   ];
   const counts = Array.from({ length: 8 }, (_, index) => view.getUint32(40 + index * 4, true));
   counts.push(view.getUint32(72, true), view.getUint32(76, true));
@@ -173,7 +173,7 @@ export function decodeGeometryProductDescriptorBinaryV1(buffer: ArrayBuffer): Ge
   if (!hasReplacement && (view.getUint32(120, true) !== 0 || replacesBytes.some((value) => value !== 0)))
     throw new RangeError("Geometry Product empty replacement fields must be zero");
   const descriptor: GeometryProductDescriptorV1 = Object.freeze({
-    schemaVersion: 3,
+    schemaVersion: 4,
     productId: bytes.slice(128, 160),
     revision: view.getUint32(32, true),
     ...(hasReplacement
@@ -195,7 +195,7 @@ export function decodeGeometryProductDescriptorBinaryV1(buffer: ArrayBuffer): Ge
     bootstrapPageIds: u32Array(sliceRange(bytes, ranges[5]!)),
     vertexFormats: sliceRange(bytes, ranges[6]!),
     activationPageIds: u32Array(sliceRange(bytes, ranges[7]!)),
-    querySection: sliceRange(bytes, ranges[10]!),
+    queryIndex: sliceRange(bytes, ranges[10]!)
   });
   assertGeometryProductDescriptorV1(descriptor);
   return descriptor;
@@ -219,7 +219,7 @@ function u32Array(bytes: Uint8Array): Uint32Array {
 }
 function sliceRange(
   bytes: Uint8Array,
-  range: { offset: number; byteLength: number },
+  range: { offset: number; byteLength: number }
 ): Uint8Array<ArrayBuffer> {
   return bytes.slice(range.offset, range.offset + range.byteLength);
 }

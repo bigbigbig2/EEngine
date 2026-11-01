@@ -5,6 +5,7 @@ interface Decoder {
   _malloc(bytes: number): number;
   _free(address: number): void;
   _geometry_zstd_decode(input: number, bytes: number, output: number, decoded: number): number;
+  _geometry_mesh_zstd_decode(input: number, bytes: number, output: number, decoded: number): number;
 }
 let pending: Promise<Decoder> | undefined;
 
@@ -73,7 +74,15 @@ async function decoder(): Promise<Decoder> {
 
 /** Full upstream decompression with a fixed heap and independently validated frame contract. */
 export async function decodeGeometryZstd(encoded: Uint8Array, decodedBytes: number): Promise<Uint8Array> {
-  if (encoded.length < 1 || encoded.length > 262144 || decodedBytes !== 262144) {
+  return decode(encoded, decodedBytes, false);
+}
+
+export async function decodeGeometryMeshZstd(encoded: Uint8Array, decodedBytes: number): Promise<Uint8Array> {
+  return decode(encoded, decodedBytes, true);
+}
+
+async function decode(encoded: Uint8Array, decodedBytes: number, mesh: boolean): Promise<Uint8Array> {
+  if (encoded.length < 1 || encoded.length > 524288 || decodedBytes < 1 || decodedBytes > 524288) {
     throw new RangeError("Geometry Zstd extent exceeds the page contract");
   }
   const module = await decoder();
@@ -82,7 +91,9 @@ export async function decodeGeometryZstd(encoded: Uint8Array, decodedBytes: numb
   try {
     if (!input || !output) throw new Error("Geometry Zstd fixed heap exhausted");
     module.HEAPU8.set(encoded, input);
-    const result = module._geometry_zstd_decode(input, encoded.length, output, decodedBytes);
+    const result = mesh
+      ? module._geometry_mesh_zstd_decode(input, encoded.length, output, decodedBytes)
+      : module._geometry_zstd_decode(input, encoded.length, output, decodedBytes);
     if (result !== 0) throw new Error(`Geometry Zstd frame rejected (${result})`);
     return module.HEAPU8.slice(output, output + decodedBytes);
   } finally {

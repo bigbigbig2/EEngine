@@ -129,9 +129,7 @@ async function main() {
   const publication = await publishScenePackage(scratch, resolve(directory, "assets/cooked"));
   const manifest = JSON.parse(await readFile(resolve(scratch, "scene.materials.json"), "utf8"));
   assert.equal(manifest.source.sha256, sha256(bytes));
-  const cookedScene = JSON.parse(
-    await readFile(resolve(directory, "assets/cooked", manifest.geometryManifest), "utf8")
-  );
+  const cookedScene = JSON.parse(await readFile(resolve(scratch, manifest.geometryManifest), "utf8"));
   assert.equal(cookedScene.instances.length, meshes.length);
   meshes.forEach((mesh, index) => {
     assert.equal(

@@ -42,7 +42,7 @@ export class ImageQualityMetrics {
     this.semantic = semantic;
     this.max = [0, 0, 0, 0];
     this.sum = [0, 0, 0, 0];
-    this.channelHistogram = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
+    this.channelHistogram = Array.from({ length: semantic === "data-rgba" ? 4 : 3 }, () => new Uint32Array(256));
     this.materialError = 0;
     this.materialErrorSum = 0;
     this.materialSamples = 0;
@@ -66,9 +66,7 @@ export class ImageQualityMetrics {
         const delta = Math.abs(reference[at + channel] - candidate[at + channel]);
         this.max[channel] = Math.max(this.max[channel], delta);
         this.sum[channel] += delta;
-        if (channel < 3) {
-          this.channelHistogram[channel][Math.min(255, Math.round(delta * 255))]++;
-        }
+        if (channel < this.channelHistogram.length) this.channelHistogram[channel][Math.min(255, Math.round(delta * 255))]++;
         // All source texels and all gutter texels participate, not just a
         // single one-pixel boundary that could hide cell-side artifacts.
         this.boundaryMax = Math.max(this.boundaryMax, delta);
@@ -140,6 +138,11 @@ export class ImageQualityMetrics {
       };
     return {
       ...common,
+      ...(this.semantic === "data-rgba" ? {
+        channelA: this.max[3],
+        channelAMean: this.sum[3] / this.pixels,
+        channelAP95: errorPercentile(this.channelHistogram[3], this.pixels, 0.95)
+      } : {}),
       channelR: this.max[0],
       channelG: this.max[1],
       channelB: this.max[2],

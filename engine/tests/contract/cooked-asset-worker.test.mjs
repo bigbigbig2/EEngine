@@ -1,4 +1,5 @@
 import { geometryVertexFormat } from "../../.test-dist/assets/GeometryAbiV4.js";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
@@ -73,18 +74,15 @@ function crc32(bytes) {
 async function fixture() {
   const f = await streamingProductFixture(2);
   const pages = await Promise.all([0, 1].map((id) => f.source.readPage(id)));
-  const payload = new Uint8Array(2 * 262144);
-  pages.forEach((page, id) => payload.set(new Uint8Array(page.bytes), id * 262144));
-  const directories = pages.map((page, id) => ({
-    compressedFileOffset: BigInt(id * 262144),
-    compressedBytes: 262144,
-    decodedBytes: 262144,
-    codec: 0,
-    firstGroup: id,
-    groupCount: 1,
-    compressedChecksum: crc32(new Uint8Array(page.bytes)),
-    decodedContentHash128: "00".repeat(16),
-  }));
+  const payload = new Uint8Array(520);
+  const directories = pages.map((page,id)=>{
+    const geometry=new Uint8Array(page.bytes),query=new Uint8Array(page.queryBytes);
+    payload.set(geometry,id*260);payload.set(query,id*260+176);
+    const block=(bytes,kind,offset)=>({blobId:createHash("sha256").update(bytes).digest("hex"),offset:BigInt(offset),encodedBytes:bytes.length,decodedBytes:bytes.length,codec:0,checksum:crc32(bytes),kind,logicalId:id});
+    return {compressedFileOffset:BigInt(id*260),compressedBytes:176,decodedBytes:176,codec:0,firstGroup:id,groupCount:1,
+      compressedChecksum:crc32(geometry),decodedContentHash128:"00".repeat(16),
+      geometry:block(geometry,0,id*260),query:block(query,1,id*260+176)};
+  });
   const registration = {
     descriptor: f.descriptor,
     pages: directories,
@@ -154,7 +152,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     assert.equal(requests.length, 1, "adjacent pages share one HTTP range");
     assert.ok(pages.every(isPageIntegrityPreverifiedV1));
     assert.equal(preparedResidentPage(pages[0]).triangleCount, 1);
-    assert.equal(preparation.evidence().credit.used.ready, 4 * 262144);
+    assert.equal(preparation.evidence().credit.used.ready, 4 * (260 + 40 + 24));
     pages.forEach(releasePreparedPage);
     assert.equal(preparation.evidence().credit.used.total, 0);
     await waitUntil(() => workers[0].detached.length >= 1);
@@ -167,14 +165,18 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     // Deterministic transport, layout and resident numeric failures each keep
     // their original validation owner, including with decoded SHA disabled.
     for (const [offset, value, pattern, updateCrc] of [
-      [200, 1, /checksum/, false],
+      [12, 1, /identity mismatch/, false],
       [48, 0, /offset|section|header/, true],
       [116, 0x7f800000, /nonfinite/, true],
     ]) {
       bytes = f.payload.slice();
       new DataView(bytes.buffer).setUint32(offset, value, true);
       const corrupt = structuredClone(registration);
-      if (updateCrc) corrupt.pages[0].compressedChecksum = crc32(bytes.subarray(0, 262144));
+      if (updateCrc) {
+        corrupt.pages[0].compressedChecksum = crc32(bytes.subarray(0,176));
+        corrupt.pages[0].geometry.checksum = corrupt.pages[0].compressedChecksum;
+        corrupt.pages[0].geometry.blobId = createHash("sha256").update(bytes.subarray(0,176)).digest("hex");
+      }
       corrupt.verifyPageSha256 = false;
       const badSession = preparation.openSession();
       await assert.rejects(preparation.readGeometry(badSession, corrupt, [0]), pattern);
@@ -311,7 +313,7 @@ test("range coalescing preserves its caller-selected domain and encoded bound", 
   const { registration } = await fixture();
   assert.equal(cookedGeometrySpans(registration.pages, [0, 1]).length, 1);
   assert.deepEqual(cookedGeometrySpans(registration.pages, [1])[0].pageIds, [1]);
-  assert.equal(cookedGeometrySpans(registration.pages, [0, 1], 262144).length, 2);
+  assert.equal(cookedGeometrySpans(registration.pages, [0, 1], 260).length, 2);
   assert.throws(() => cookedGeometrySpans(registration.pages, [3]), /directory/);
 });
 

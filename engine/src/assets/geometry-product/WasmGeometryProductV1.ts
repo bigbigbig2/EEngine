@@ -5,7 +5,7 @@ import {
   decodeGeometryProductPageRecordV1,
   type GeometryProductDescriptorV1,
   type GeometryProductSourceIdentityKind,
-  type GeometryPageProductV1,
+  type GeometryPageProductV1
 } from "./GeometryProductV1.js";
 import {
   beginWebGeometryCookWasmBuilderV1,
@@ -15,12 +15,12 @@ import {
   WEB_GEOMETRY_PAGE_BYTES,
   type EmscriptenWebGeometryCookerModuleV1,
   type WebGeometryCookWasmHandleV1,
-  type WebGeometryCookWasmPlanV1,
+  type WebGeometryCookWasmPlanV1
 } from "../web-cook/wasm/WebGeometryCookerAbi.js";
 import type {
   WebGeometryPageArtifactInputV1,
   WebGeometryPageSpillKeyV1,
-  WebGeometryPageSpillStoreV1,
+  WebGeometryPageSpillStoreV1
 } from "./WebGeometryPageSpillStoreV1.js";
 import { pageSpillKeyV1 } from "./WebGeometryPageSpillStoreV1.js";
 
@@ -91,13 +91,13 @@ export async function deriveGeometryProductIdV1(
   sourceIdentityHash: Uint8Array,
   recipeHash: Uint8Array,
   contentManifestHash: Uint8Array,
-  productScopeHash: Uint8Array,
+  productScopeHash: Uint8Array
 ): Promise<Uint8Array> {
   for (const [name, value] of [
     ["sourceIdentityHash", sourceIdentityHash],
     ["recipeHash", recipeHash],
     ["contentManifestHash", contentManifestHash],
-    ["productScopeHash", productScopeHash],
+    ["productScopeHash", productScopeHash]
   ] as const) {
     if (value.byteLength !== 32) throw new RangeError(`${name} must be exactly 32 bytes`);
   }
@@ -111,7 +111,7 @@ export async function deriveGeometryProductIdV1(
     recipeHash.slice(),
     textBytes(GEOMETRY_PRODUCT_RUNTIME_PROFILE),
     contentManifestHash.slice(),
-    productScopeHash.slice(),
+    productScopeHash.slice()
   ];
   const encoded = encodeLengthPrefixed(fields);
   return new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", encoded));
@@ -122,18 +122,18 @@ export async function cookWasmGeometryProductRevisionV1(
   module: EmscriptenWebGeometryCookerModuleV1,
   canonicalInput: ArrayBuffer,
   recipeInput: ArrayBuffer,
-  options: Readonly<WasmGeometryProductIdentifyInputV1 & { readonly maxDecodedProductBytes: number }>,
+  options: Readonly<WasmGeometryProductIdentifyInputV1 & { readonly maxDecodedProductBytes: number }>
 ): Promise<WasmGeometryProductRevisionV1> {
   const result = cookWebGeometryWasmV1(module, canonicalInput, recipeInput, options.maxDecodedProductBytes);
   try {
     const productScopeHash = await resolveProductScopeHash(options, [
-      await digestCanonicalWindow(canonicalInput),
+      await digestCanonicalWindow(canonicalInput)
     ]);
     return await assembleWasmGeometryProductRevisionV1(
       result,
       options,
       productScopeHash,
-      () => new MonolithicPageSource(result),
+      () => new MonolithicPageSource(result)
     );
   } catch (error) {
     result.release();
@@ -161,12 +161,12 @@ export async function planWasmGeometryProductRevisionV1(
   module: EmscriptenWebGeometryCookerModuleV1,
   canonicalInput: ArrayBuffer,
   recipeInput: ArrayBuffer,
-  options: Readonly<WasmGeometryProductIdentifyInputV1 & { readonly maxDecodedProductBytes: number }>,
+  options: Readonly<WasmGeometryProductIdentifyInputV1 & { readonly maxDecodedProductBytes: number }>
 ): Promise<WasmGeometryProductRevisionV1> {
   const result = planWebGeometryWasmV1(module, canonicalInput, recipeInput, options.maxDecodedProductBytes);
   try {
     const productScopeHash = await resolveProductScopeHash(options, [
-      await digestCanonicalWindow(canonicalInput),
+      await digestCanonicalWindow(canonicalInput)
     ]);
     return await assembleWasmGeometryProductRevisionV1(
       result,
@@ -178,8 +178,8 @@ export async function planWasmGeometryProductRevisionV1(
           descriptor,
           options.spillStore,
           options.sessionGeneration,
-          options.signal,
-        ),
+          options.signal
+        )
     );
   } catch (error) {
     result.release();
@@ -192,7 +192,7 @@ export async function planWasmGeometryProductRevisionWindowsV1(
   module: EmscriptenWebGeometryCookerModuleV1,
   canonicalWindows: AsyncIterable<ArrayBuffer>,
   recipeInput: ArrayBuffer,
-  options: Readonly<WasmGeometryProductIdentifyInputV1 & { readonly maxDecodedProductBytes: number }>,
+  options: Readonly<WasmGeometryProductIdentifyInputV1 & { readonly maxDecodedProductBytes: number }>
 ): Promise<WasmGeometryProductRevisionV1> {
   const builder = beginWebGeometryCookWasmBuilderV1(module, recipeInput, options.maxDecodedProductBytes);
   let result: WebGeometryCookWasmPlanV1 | undefined;
@@ -217,8 +217,8 @@ export async function planWasmGeometryProductRevisionWindowsV1(
           descriptor,
           options.spillStore,
           options.sessionGeneration,
-          options.signal,
-        ),
+          options.signal
+        )
     );
   } catch (error) {
     result?.release();
@@ -232,6 +232,7 @@ interface GeometryProductPageSourceV1 {
   readonly hasPendingPages: boolean;
   /** Produces (if needed) and returns one page payload, or null when undeclared. */
   copyPage(pageId: number): Promise<ArrayBuffer | null>;
+  copyQueryPage(pageId: number): ArrayBuffer;
   spillAllPages(): Promise<void>;
   release(): void;
 }
@@ -240,7 +241,7 @@ async function assembleWasmGeometryProductRevisionV1(
   result: WebGeometryCookWasmHandleV1,
   options: Readonly<WasmGeometryProductIdentifyInputV1 & { readonly maxDecodedProductBytes: number }>,
   productScopeHash: Uint8Array,
-  createPageSource: (descriptor: GeometryProductDescriptorV1) => GeometryProductPageSourceV1,
+  createPageSource: (descriptor: GeometryProductDescriptorV1) => GeometryProductPageSourceV1
 ): Promise<WasmGeometryProductRevisionV1> {
   const sections = result.descriptorSections();
   const productId = await deriveGeometryProductIdV1(
@@ -250,10 +251,10 @@ async function assembleWasmGeometryProductRevisionV1(
     options.sourceIdentityHash,
     sections.recipeHash,
     sections.contentManifestHash,
-    productScopeHash,
+    productScopeHash
   );
   const descriptor: GeometryProductDescriptorV1 = Object.freeze({
-    schemaVersion: 3,
+    schemaVersion: 4,
     productId,
     revision: options.revision,
     ...(options.replaces === undefined
@@ -261,8 +262,8 @@ async function assembleWasmGeometryProductRevisionV1(
       : {
           replaces: Object.freeze({
             productId: options.replaces.productId.slice(),
-            revision: options.replaces.revision,
-          }),
+            revision: options.replaces.revision
+          })
         }),
     producerKind: "web-runtime",
     producerId: options.producerId,
@@ -280,7 +281,7 @@ async function assembleWasmGeometryProductRevisionV1(
     bootstrapPageIds: sections.bootstrapPageIds,
     activationPageIds: sections.activationPageIds,
     vertexFormats: sections.vertexFormats,
-    querySection: sections.querySection,
+    queryIndex: sections.queryIndex
   });
   assertGeometryProductDescriptorV1(descriptor);
   return new WasmGeometryProductRevision(createPageSource(descriptor), descriptor, options.sceneAssetIndices);
@@ -290,6 +291,9 @@ async function assembleWasmGeometryProductRevisionV1(
 class MonolithicPageSource implements GeometryProductPageSourceV1 {
   readonly hasPendingPages = false;
   constructor(private readonly handle: WebGeometryCookWasmHandleV1) {}
+  copyQueryPage(pageId: number): ArrayBuffer {
+    return this.handle.copyQueryPage(pageId);
+  }
   async copyPage(pageId: number): Promise<ArrayBuffer> {
     return this.handle.copyPage(pageId);
   }
@@ -325,7 +329,7 @@ class WasmPlanPageSource implements GeometryProductPageSourceV1 {
     descriptor: GeometryProductDescriptorV1,
     spillStore?: WebGeometryPageSpillStoreV1,
     sessionGeneration?: number,
-    signal?: AbortSignal,
+    signal?: AbortSignal
   ) {
     this.#plan = plan;
     this.#descriptor = descriptor;
@@ -339,6 +343,9 @@ class WasmPlanPageSource implements GeometryProductPageSourceV1 {
     return (this.#spillStore ? this.#ownedSpill.size : this.#produced.size) < this.#plan.pageCount;
   }
 
+  copyQueryPage(pageId: number): ArrayBuffer {
+    return this.#plan.copyQueryPage(pageId);
+  }
   async copyPage(pageId: number): Promise<ArrayBuffer | null> {
     if (this.#released) throw new Error("WASM Geometry Product plan has been released");
     this.throwIfAborted();
@@ -382,7 +389,7 @@ class WasmPlanPageSource implements GeometryProductPageSourceV1 {
 
   private async readOrMaterialize(
     pageId: number,
-    key: WebGeometryPageSpillKeyV1,
+    key: WebGeometryPageSpillKeyV1
   ): Promise<ArrayBuffer | null> {
     if (this.#released) throw new Error("WASM Geometry Product plan has been released");
     if (this.#spillStore !== undefined) {
@@ -425,6 +432,7 @@ class WasmPlanPageSource implements GeometryProductPageSourceV1 {
       ...key,
       decodedHash128: expected.decodedHash128,
       bytes: produced.bytes,
+      queryBytes: this.#plan.copyQueryPage(pageId)
     };
     const artifact = await this.#spillStore.put(input);
     if (this.#released || this.#signal?.aborted) {
@@ -443,7 +451,7 @@ class WasmPlanPageSource implements GeometryProductPageSourceV1 {
       productId: this.#descriptor.productId.slice(),
       revision: this.#descriptor.revision,
       pageId,
-      ...(this.#sessionGeneration === undefined ? {} : { sessionGeneration: this.#sessionGeneration }),
+      ...(this.#sessionGeneration === undefined ? {} : { sessionGeneration: this.#sessionGeneration })
     };
   }
   private throwIfAborted(): void {
@@ -463,7 +471,7 @@ class WasmGeometryProductRevision implements WasmGeometryProductRevisionV1 {
   constructor(
     source: GeometryProductPageSourceV1,
     readonly product: GeometryProductDescriptorV1,
-    sceneAssetIndices?: readonly number[],
+    sceneAssetIndices?: readonly number[]
   ) {
     this.#source = source;
     this.descriptor = encodeGeometryProductDescriptorBinaryV1(product);
@@ -479,7 +487,7 @@ class WasmGeometryProductRevision implements WasmGeometryProductRevisionV1 {
   }
 
   async readPage(
-    pageId: number,
+    pageId: number
   ): Promise<GeometryPageProductV1 & { readonly decodedPageHash128: Uint8Array }> {
     const source = this.#source;
     if (!source) throw new Error("WASM Geometry Product revision has been released");
@@ -498,6 +506,7 @@ class WasmGeometryProductRevision implements WasmGeometryProductRevisionV1 {
       decodedHash128: expected.decodedHash128.slice(),
       decodedPageHash128: digest.subarray(0, 16).slice(),
       bytes,
+      queryBytes: source.copyQueryPage(pageId)
     });
   }
 
@@ -534,7 +543,7 @@ async function digestCanonicalWindow(canonical: ArrayBuffer): Promise<Uint8Array
 
 async function resolveProductScopeHash(
   options: Readonly<WasmGeometryProductIdentifyInputV1>,
-  canonicalWindowHashes: readonly Uint8Array[],
+  canonicalWindowHashes: readonly Uint8Array[]
 ): Promise<Uint8Array> {
   if (options.productScopeHash !== undefined) {
     if (options.productScopeHash.byteLength !== 32)
@@ -558,7 +567,7 @@ async function resolveProductScopeHash(
     textBytes("EENGINE-GEOMETRY-PRODUCT-SCOPE-V2"),
     textBytes(options.partitionIdentity ?? "canonical-content"),
     mapping,
-    ...canonicalWindowHashes.map((hash) => hash.slice()),
+    ...canonicalWindowHashes.map((hash) => hash.slice())
   ]);
   return new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", encoded));
 }

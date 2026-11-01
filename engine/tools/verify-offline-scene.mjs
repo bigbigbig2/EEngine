@@ -1,148 +1,161 @@
 import assert from "node:assert/strict";
 import { open, readFile } from "node:fs/promises";
-import { resolve, dirname, relative, isAbsolute } from "node:path";
-import { openOegPackV4 } from "../.test-dist/assets/OegPackV4.js";
-import { parseOegPackSceneManifestV4 } from "../.test-dist/assets/geometry-product/OegPackSceneManifestV4.js";
-import { readImageTextureDirectory, imageTextureHash } from "../.test-dist/assets/ImageTextureProduct.js";
+import { resolve, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
+import { verifyAssetRelease } from "./asset-package-planner.mjs";
+import {
+  openOegPackV5,
+  MemoryRangeReadablePackV5,
+  decodeOegPackPageV5
+} from "../.test-dist/assets/OegPackV5.js";
+import { descriptorFromOegPack } from "../.test-dist/assets/geometry-product/OegPackProductProvider.js";
+import { prepareProductResidentAttributes } from "../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js";
+import {
+  geometryQueryIndex,
+  verifyGeometryQueryPage,
+  decodeGeometryQueryPage,
+  geometryQueryClusterGroup,
+  geometryQueryPrimitiveIdentity
+} from "../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
+import { readInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
 
-function localPath(base, uri) {
-  if (typeof uri !== "string" || /[?#\\]|^[a-z][a-z0-9+.-]*:/i.test(uri)) {
-    throw new Error("Offline product must reference an immutable local object");
-  }
-  const path = resolve(base, uri);
-  const child = relative(base, path);
-  if (isAbsolute(child) || child === ".." || child.startsWith("../") || child.startsWith("..\\")) {
-    throw new Error("Offline product reference escapes its owner directory");
-  }
-  return path;
-}
-
-const directory = resolve(process.argv[2] ?? ".local/models/bistro-cooked");
-const geometryOnly = process.argv.includes("--geometry-only");
-const materials = geometryOnly ? null : JSON.parse(await readFile(resolve(directory, "scene.materials.json")));
-const sceneBytes = await readFile(localPath(directory, materials?.geometryManifest ?? "scene.oescene"));
-const scene = parseOegPackSceneManifestV4(sceneBytes);
-const packs = [];
-for (const reference of scene.packs) {
-  const file = await open(localPath(directory, reference.uri), "r");
+const directory = resolve(process.argv[2] ?? ".local/validation/asset-release-gpu");
+const { root, rows } = await verifyAssetRelease(directory),
+  entries = new Map(rows.map((row) => [row.id, row]));
+const read = async (id, max = 64 * 1024 ** 2) => {
+  const row = entries.get(id);
+  if (!row || row.bytes > max) throw new Error("Verification blob capacity/membership failure");
+  const file = await open(join(directory, row.uri), "r");
   try {
-    const pack = await openOegPackV4({
-      async read(offset, length) {
-        const bytes = new Uint8Array(length);
-        let read = 0;
-        while (read < length) {
-          const result = await file.read(bytes, read, length - read, Number(offset) + read);
-          if (!result.bytesRead) throw new Error("Pack range EOF");
-          read += result.bytesRead;
-        }
-        return bytes.buffer;
-      }
-    });
-    assert.equal(pack.header.packContentHash, reference.packId);
-    packs.push(pack);
+    const bytes = new Uint8Array(row.bytes);
+    let used = 0;
+    while (used < bytes.length) {
+      const result = await file.read(bytes, used, bytes.length - used, Number(BigInt(row.offset)) + used);
+      if (!result.bytesRead) throw new Error("Verification EOF");
+      used += result.bytesRead;
+    }
+    return bytes;
   } finally {
     await file.close();
   }
-}
-const triangles = scene.instances.reduce((sum, instance) => {
-  const reference = scene.assets[instance.asset];
-  return sum + packs[reference.pack].assets[reference.assetRecordIndex].sourceTriangleCount;
-}, 0);
-const geometry = {
-  packs: packs.length,
-  uniqueAssets: scene.assets.length,
-  instances: scene.instances.length,
-  triangles,
-  fileBytes: packs.reduce((sum, pack) => sum + Number(pack.header.fileBytes), 0),
-  pages: packs.reduce((sum, pack) => sum + pack.pages.length, 0)
 };
-if (geometryOnly) {
-  console.log(JSON.stringify({ geometry }, null, 2));
-} else {
-  assert.equal(materials.schema, "eengine-image-scene-materials-v2");
-  assert.equal(materials.geometryManifestHash, await imageTextureHash(sceneBytes));
-  assert.equal(materials.instanceMaterials.length, scene.instances.length);
-  assert.equal(materials.bindings.length, materials.gltf.materials.length);
-  const images = new Set(),
-    identities = new Set(),
-    receipts = [];
-  const byUri = new Map();
-  const targets = {}, codecs = {}, objects = new Map();
-  let payloadBytes = 0,
-    packageBytes = 0;
-  for (const entry of materials.products) {
-    const path = localPath(directory, entry.uri);
-    const bytes = await readFile(path);
-    assert.equal(bytes.length, entry.byteLength);
-    assert.equal(await imageTextureHash(bytes), entry.identity);
-    const product = readImageTextureDirectory(bytes);
-    const receipt = JSON.parse(await readFile(localPath(directory, entry.receipt)));
-    assert.equal(receipt.identity, entry.identity);
-    assert.deepEqual(receipt.directory, product);
-    const reportPath = localPath(directory, entry.searchReport);
-    const reportBytes = await readFile(reportPath);
-    assert.equal(await imageTextureHash(reportBytes), entry.searchReportHash);
-    assert.equal(entry.searchReportHash, receipt.searchReportHash);
-    const search = JSON.parse(reportBytes);
-    assert.equal(search.identity, receipt.searchIdentity);
-    assert.equal(search.report.selected.evaluation.inputHash, entry.identity);
-    assert.equal(search.report.selected.accepted, true);
-    assert.equal(search.report.selected.evaluation.hardSemantics, true);
-    assert.equal(search.report.rows.length, product.planes.some((plane) => plane.mode === "virtual") ? 60 : 20);
-    images.add(receipt.imageIndex);
-    identities.add(entry.identity);
-    receipts.push(receipt);
-    byUri.set(entry.uri, product);
-    packageBytes += bytes.length;
-    for (const plane of product.planes) targets[plane.target] = (targets[plane.target] ?? 0) + 1;
-    for (const item of product.items) {
-      const object = localPath(dirname(path), item.uri);
-      let payload = objects.get(object);
-      if (!payload) {
-        payload = await readFile(object);
-        objects.set(object, payload);
+const json = async (id) => JSON.parse(new TextDecoder().decode(await read(id, 8 * 1024 ** 2)));
+const originalFetch = globalThis.fetch,
+  vendor = fileURLToPath(new URL("../.test-dist/assets/codec/vendor/geometry-zstd/", import.meta.url));
+globalThis.fetch = async (input, init) => {
+  if (input instanceof URL && input.protocol === "file:") {
+    const child = relative(vendor, fileURLToPath(input));
+    if (!["source.json", "geometry_zstd.wasm"].includes(child))
+      throw new Error("Node decoder resource outside pinned vendor");
+    return new Response(await readFile(input));
+  }
+  return originalFetch(input, init);
+};
+const counts = {
+  geometryProducts: 0,
+  pages: 0,
+  decodedGeometryBytes: 0,
+  decodedQueryBytes: 0,
+  leafTriangles: 0,
+  exactBytes: 0,
+  imageItems: 0,
+  instances: 0,
+  cells: 0
+};
+try {
+  const scene = await json(root.scene),
+    stableIds = new Set();
+  for (const row of rows.filter((row) => row.kind === "geometry-product")) {
+    const product = await json(row.id),
+      pack = await openOegPackV5(new MemoryRangeReadablePackV5(await read(product.metadata)));
+    assert.equal(product.productId, pack.header.productId);
+    const descriptor = descriptorFromOegPack(pack),
+      index = geometryQueryIndex(descriptor);
+    const leafCoverage = pack.assets.map((asset) => new Uint8Array(asset.sourceTriangleCount));
+    for (let pageId = 0; pageId < pack.pages.length; pageId++) {
+      const entry = pack.pages[pageId],
+        refs = product.pages[pageId];
+      const decoded = await decodeOegPackPageV5(
+        pageId,
+        await read(refs.geometry, 512 * 1024),
+        await read(refs.query, 512 * 1024),
+        entry,
+        pack.groups,
+        pack.vertexFormats,
+        true
+      );
+      await verifyGeometryQueryPage(descriptor, pageId, decoded.queryBytes);
+      prepareProductResidentAttributes(descriptor, pageId, decoded.bytes.buffer, decoded.queryBytes);
+      const page = decodeGeometryQueryPage(descriptor, pageId, decoded.queryBytes);
+      for (let record = 0; record < page.clusterCount; record++) {
+        const cluster = page.view.getUint32(64 + record * 20, true);
+        if (index.view.getUint32(index.clusters + cluster * 8, true) !== 0xffffffff) continue;
+        const group = geometryQueryClusterGroup(index, cluster),
+          owner = index.view.getUint32(index.groups + group * 64 + 4, true);
+        const triangles = index.view.getUint32(index.clusters + cluster * 8 + 4, true) & 65535;
+        for (let triangle = 0; triangle < triangles; triangle++) {
+          const source = geometryQueryPrimitiveIdentity(page, cluster, triangle);
+          assert.equal(leafCoverage[owner][source], 0, "duplicate source primitive");
+          leafCoverage[owner][source] = 1;
+          counts.leafTriangles++;
+        }
       }
-      assert.equal(BigInt(payload.length), BigInt(item.objectBytes));
-      const start = item.offset === null ? 0 : Number(BigInt(item.offset));
-      assert.equal(await imageTextureHash(payload.subarray(start, start + item.bytes)), item.sha256);
-      payloadBytes += item.bytes;
-      codecs[item.codec] = (codecs[item.codec] ?? 0) + 1;
+      counts.pages++;
+      counts.decodedGeometryBytes += decoded.bytes.length;
+      counts.decodedQueryBytes += decoded.queryBytes.byteLength;
+    }
+    assert.ok(
+      leafCoverage.every((values) => values.every((value) => value === 1)),
+      "complete source leaf primitive bijection"
+    );
+    counts.geometryProducts++;
+  }
+  for (const row of rows.filter((row) => row.kind === "image-product")) {
+    const product = await json(row.id);
+    for (const item of product.items) {
+      const encoded = await read(item.sha256, 4 * 1024 ** 2);
+      if (item.kind === "exact") {
+        const bytes = item.codec === "zstd" ? zstdDecompressSync(encoded) : encoded;
+        assert.equal(bytes.length, item.decodedBytes);
+        counts.exactBytes += bytes.length;
+      } else counts.imageItems++;
     }
   }
-  assert.equal(images.size, materials.source.cookedImages);
-  let masks = 0;
-  for (const [index, material] of materials.gltf.materials.entries()) {
-    if (material.alphaMode !== "MASK") continue;
-    masks++;
-    const binding = materials.bindings[index].texture_albedo;
-    // Constant alpha has no image dependency or exact-plane allocation.
-    if (!binding) continue;
-    const metadata = byUri.get(binding.uri);
-    assert.ok(metadata, "MASK image binding is absent from its product catalog");
-    assert.ok(metadata.planes.some((plane) => plane.semantic === "exact-r" && plane.target === "r8" && plane.mode === "resident"));
-  }
+  for (const id of scene.cellPages)
+    for (const cell of await json(id)) {
+      const product = await json(cell.blob);
+      let count = 0;
+      for (const block of product.blocks) {
+        const input = readInstanceProduct(await read(block.blob, 512 * 1024));
+        assert.equal(input.ids.length, block.count);
+        for (const id of input.ids) {
+          assert.ok(!stableIds.has(id));
+          assert.ok(id < scene.placements);
+          stableIds.add(id);
+        }
+        count += input.ids.length;
+      }
+      assert.equal(count, cell.count);
+      counts.instances += count;
+      counts.cells++;
+    }
+  assert.equal(counts.instances, scene.placements);
+  assert.equal(counts.cells, scene.cellCount);
   console.log(
     JSON.stringify(
       {
-        source: materials.source,
-        geometry,
-        texture: {
-          products: materials.products.length,
-          uniqueProducts: identities.size,
-          sourceImages: images.size,
-          targets,
-          codecs,
-          maskMaterials: masks,
-          payloadBytes,
-          directoryBytes: packageBytes,
-          objectBytes: [...objects.values()].reduce((sum, bytes) => sum + bytes.length, 0),
-          wallMsSum: receipts.reduce((sum, receipt) => sum + receipt.wallMs, 0)
-        },
-        runtimeContract:
-          "Schema4 image/exact items; GPU encodes final BC; browser consumption is an E5 check"
+        releaseId: root.releaseId,
+        source: scene.source,
+        qualityEvaluated: root.qualityEvaluated,
+        ...counts,
+        contract:
+          "All release blobs + all geometry/query pages through pinned WASM and resident validation; complete source leaf and placement coverage"
       },
       null,
       2
     )
   );
+} finally {
+  globalThis.fetch = originalFetch;
 }

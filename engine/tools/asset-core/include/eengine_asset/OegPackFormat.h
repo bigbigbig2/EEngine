@@ -10,7 +10,7 @@ namespace eengine::asset {
 
 inline constexpr std::array<std::uint8_t, 8> kOegPackMagicV4 = {
     'O', 'E', 'G', 'P', 'A', 'C', 'K', 0};
-inline constexpr std::uint32_t kOegPackFormatMajorV4 = 4u;
+inline constexpr std::uint32_t kOegPackFormatMajorV4 = 5u;
 inline constexpr std::uint32_t kOegPackFormatMinorV4 = 0u;
 inline constexpr std::uint32_t kOegPackEndianMarker = 0x01020304u;
 inline constexpr std::uint32_t kOegPackHeaderBytesV4 = 256u;
@@ -53,7 +53,7 @@ struct OegPackHeaderV4 {
     std::uint8_t packContentHash[32];
     std::uint64_t querySectionOffset;
     std::uint64_t querySectionBytes;
-    std::uint8_t reserved[32];
+    std::uint8_t productId[32];
 };
 
 struct GeometryAssetRecordV4 {

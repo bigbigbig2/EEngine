@@ -28,7 +28,7 @@ const {
   hierarchyNodeChildCountV4,
   hierarchyNodeGroupIdV4,
 } = await import("../../.test-dist/assets/GeometryAbiV4.js");
-const { MemoryRangeReadablePackV4, openOegPackV4 } = await import("../../.test-dist/assets/OegPackV4.js");
+const { MemoryRangeReadablePackV5, openOegPackV5 } = await import("../../.test-dist/assets/OegPackV5.js");
 const { descriptorFromOegPack } = await import("../../.test-dist/assets/geometry-product/index.js");
 
 const cooker = NATIVE_COOKER_PATH;
@@ -219,8 +219,8 @@ async function cookWithNativeOffline(glb) {
   const files = await readdir(output);
   const packName = files.find((name) => name.endsWith(".oegpack"));
   assert.ok(packName, "native cooker must emit one .oegpack");
-  const pack = await openOegPackV4(
-    new MemoryRangeReadablePackV4(new Uint8Array(await readFile(join(output, packName)))),
+  const pack = await openOegPackV5(
+    new MemoryRangeReadablePackV5(new Uint8Array(await readFile(join(output, packName)))),
   );
   const descriptor = descriptorFromOegPack(pack);
   const pages = [];

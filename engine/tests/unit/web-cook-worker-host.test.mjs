@@ -1,3 +1,4 @@
+import { webCookTransferFixture } from "../helpers/web-cook-transfer-fixture.mjs";
 import { attachTriangleQuerySection } from "../helpers/geometry-query-fixture.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -55,73 +56,7 @@ function glbFixture() {
 }
 
 function productFixture() {
-  const page = new Uint8Array(262144),
-    hash = createHash("sha256").update(page).digest(),
-    productId = new Uint8Array(32).fill(7);
-  const asset = new Uint8Array(128),
-    av = new DataView(asset.buffer);
-  asset.fill(1, 0, 32);
-  for (const [at, value] of [
-    [72, 0],
-    [76, 1],
-    [80, 0],
-    [84, 1],
-    [88, 0],
-    [92, 1],
-    [96, 0],
-    [100, 1],
-    [104, 1],
-    [108, 1],
-    [112, 1],
-    [116, 0],
-  ])
-    av.setUint32(at, value, true);
-  const hierarchy = new Uint8Array(48),
-    hv = new DataView(hierarchy.buffer);
-  hv.setFloat32(12, 1, true);
-  hv.setUint32(44, 1, true);
-  const groups = new Uint8Array(16),
-    gv = new DataView(groups.buffer);
-  gv.setUint32(8, 64, true);
-  gv.setUint32(12, 1, true);
-  const pages = new Uint8Array(32),
-    pv = new DataView(pages.buffer);
-  pages.set(hash.subarray(0, 16));
-  pv.setUint32(20, 1, true);
-  const formats = new Uint8Array(16),
-    fv = new DataView(formats.buffer);
-  fv.setUint16(0, 16, true);
-  fv.setUint16(2, 3, true);
-  fv.setUint8(5, 12);
-  fv.setUint8(10, 2);
-  for (let channel = 6; channel < 10; channel++) {
-    fv.setUint8(channel, 255);
-  }
-  return {
-    page,
-    productId,
-    descriptor: attachTriangleQuerySection({
-      schemaVersion: 3,
-      productId,
-      revision: 0,
-      producerKind: "web-runtime",
-      producerId: "host-test",
-      producerVersion: "1",
-      sourceIdentityKind: "session",
-      sourceIdentityHash: new Uint8Array(32).fill(3),
-      recipeHash: new Uint8Array(32).fill(4),
-      runtimeProfile: "eengine-vg-v3-soa4-query3",
-      decodedPageBytes: 262144,
-      assetRecords: asset,
-      rootNodeIds: new Uint32Array([0]),
-      hierarchyNodes: hierarchy,
-      groupDirectory: groups,
-      pageRecords: pages,
-      bootstrapPageIds: new Uint32Array([0]),
-      vertexFormats: formats,
-      activationPageIds: new Uint32Array([0]),
-    }),
-  };
+  return webCookTransferFixture(1, 0);
 }
 
 test("Dedicated Worker host runs CPU cook session and transfers descriptor/page ownership", async () => {
@@ -156,7 +91,7 @@ test("Dedicated Worker host runs CPU cook session and transfers descriptor/page 
               pageId,
               decodedHash128: product.descriptor.pageRecords.slice(0, 16),
               decodedPageHash128: product.descriptor.pageRecords.slice(0, 16),
-              bytes: product.page.buffer,
+              queryBytes: product.descriptor.queryPages[0].slice().buffer, bytes: product.page.buffer,
             };
           },
           release() {},
@@ -164,7 +99,7 @@ test("Dedicated Worker host runs CPU cook session and transfers descriptor/page 
       },
     },
   });
-  const header = { protocolVersion: 1, sessionId: "worker-host", sessionGeneration: 4 };
+  const header = { protocolVersion: 2, sessionId: "worker-host", sessionGeneration: 4 };
   port.dispatch({
     ...header,
     type: "CreateSession",
@@ -174,11 +109,11 @@ test("Dedicated Worker host runs CPU cook session and transfers descriptor/page 
       maxConcurrentWorkers: 1,
       maxSourceBytes: glb.byteLength,
       maxWasmBytes: 4096,
-      maxOutputBytes: 262144,
+      maxOutputBytes: 786432,
       maxQueuedEvents: 8,
     },
   });
-  port.dispatch({ ...header, type: "GrantOutputCredits", blockCount: 1, bytes: 262144 });
+  port.dispatch({ ...header, type: "GrantOutputCredits", blockCount: 1, bytes: 786432 });
   port.dispatch({ ...header, type: "OpenSource", source: { url: "https://example.test/worker.glb" } });
   for (
     let attempt = 0;
@@ -194,14 +129,14 @@ test("Dedicated Worker host runs CPU cook session and transfers descriptor/page 
     page = port.sent.find((entry) => entry.message.type === "PageReady");
   assert.ok(offered.transfer.includes(offered.message.descriptor));
   assert.ok(page.transfer.includes(page.message.bytes));
-  port.dispatch({ ...header, type: "ReturnOutputCredits", blockCount: 1, bytes: 262144 });
+  port.dispatch({ ...header, type: "ReturnOutputCredits", blockCount: 1, bytes: 260 });
   port.dispatch({ ...header, type: "DisposeSession" });
   host.close();
 });
 
 test("Worker entry retains session identity when WASM bootstrap fails", async () => {
   const port = new Port(),
-    header = { protocolVersion: 1, sessionId: "entry-failure", sessionGeneration: 9 };
+    header = { protocolVersion: 2, sessionId: "entry-failure", sessionGeneration: 9 };
   const boot = installWebCookWorkerEntry({
     port,
     moduleFactory: async () => {
@@ -219,7 +154,7 @@ test("Worker entry retains session identity when WASM bootstrap fails", async ()
       maxConcurrentWorkers: 1,
       maxSourceBytes: 1,
       maxWasmBytes: 4096,
-      maxOutputBytes: 262144,
+      maxOutputBytes: 786432,
       maxQueuedEvents: 8,
     },
   });

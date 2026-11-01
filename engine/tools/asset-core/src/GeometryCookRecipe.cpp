@@ -27,7 +27,7 @@ void ValidateRecipe(const GeometryCookRecipeV4& r) {
     if (r.pagePackingAlgorithmVersion != "tier-locality-bounded-best-fit-16-v1") throw std::runtime_error("unsupported V4 page packing algorithm");
     if (r.pageCodecPolicy != "zstd-9-15-19-or-raw") throw std::runtime_error("V4 codec policy must be zstd-9-15-19-or-raw");
     if (r.positionQuantization != "float32-object-space") throw std::runtime_error("V4 position quantization must be float32-object-space");
-    if (r.queryProfile != "shared-meshlet-source-remap-cut-v3") throw std::runtime_error("unsupported query profile");
+    if (r.queryProfile != "paged-group-graph-source-correspondence-v4") throw std::runtime_error("unsupported query profile");
     if (r.bootstrapBudgetPolicy != "scene-decoded-payload-hard-fail-v1") throw std::runtime_error("unsupported bootstrap budget policy");
     if (r.floatMode != "ieee754-nearest-no-fast-math") throw std::runtime_error("unsupported floatMode");
 }

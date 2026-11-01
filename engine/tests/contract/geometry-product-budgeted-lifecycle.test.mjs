@@ -72,11 +72,11 @@ test("query digest rejection precedes capacity growth, source IO and Product pub
   let reads = 0;
   try {
     const fixture = await streamingProductFixture(3);
-    const sectionBytes = fixture.descriptor.querySection;
-    Object.defineProperty(fixture.descriptor, "querySection", { value: sectionBytes });
+    const sectionBytes = fixture.descriptor.queryIndex;
+    Object.defineProperty(fixture.descriptor, "queryIndex", { value: sectionBytes });
     const view = new DataView(sectionBytes.buffer, sectionBytes.byteOffset, sectionBytes.byteLength);
-    const vertexOffset = view.getUint32(108, true);
-    view.setUint32(vertexOffset, view.getUint32(vertexOffset, true) ^ 1, true);
+    // The graph remains structurally legal, but its authenticated identity is stale.
+    view.setUint32(80, view.getUint32(80, true) ^ 1, true);
     const before = gpu.buffers.length;
     await assert.rejects(runtime.load({
       descriptor: fixture.descriptor,
@@ -137,21 +137,7 @@ test("pre-entry admission rejection returns the untransferred source once", asyn
 
 test("page content stamps cover all referencing assets without dirtying unrelated asset ranges", async () => {
   for (const shared of [false, true]) {
-    const fixture = await streamingProductFixture(3);
-    const records = new Uint8Array(256);
-    records.set(fixture.descriptor.assetRecords, 0);
-    records.set(fixture.descriptor.assetRecords, 128);
-    if (!shared) {
-      const view = new DataView(records.buffer);
-      // The unrelated asset references only the terminal group. A bootstrap
-      // meshlet that refines outside its asset is not a legal query forest.
-      for (const offset of [72, 80, 88]) view.setUint32(128 + offset, 2, true);
-      fixture.descriptor.bootstrapPageIds = new Uint32Array([0, 2]);
-      fixture.descriptor.activationPageIds = new Uint32Array([0, 2]);
-      view.setUint32(128 + 96, 1, true);
-      for (const offset of [76, 84, 92, 100, 104, 108, 112]) view.setUint32(128 + offset, 1, true);
-    }
-    fixture.descriptor.assetRecords = records;
+    const fixture = await sharedPageFixture(shared);
     const runtime = new GeometryProductMultiRuntimeV1(device(), {
       metadataBytes: 64 * 1024,
       residency: { configuredCapacityBytes: 2 * MiB },
@@ -535,7 +521,7 @@ test("query prefetch uses existing scheduler and ordinary atomic publication, in
     assert.equal(streaming.requestQueryCoverage(residency, 0), 1);
     assert.equal(residency.pageLocation(2), undefined);
     await streaming.scheduler.drainReads();
-    assert.equal(streaming.scheduler.evidence().verifiedBytes, 262144);
+    assert.equal(streaming.scheduler.evidence().verifiedBytes, 260);
     await streaming.consumeCompleted(0, 0);
     assert.equal(residency.pageLocation(2), undefined, "IO completion must not publish a query page");
     const abort = geometryPublicationCommand();
@@ -586,7 +572,7 @@ test("Product withdrawal cancels verified/late IO before fenced retirement and d
   streaming.registerProduct(source);
   streaming.scheduler.ingestDemands([demand(0, first.productGeneration, 1)]);
   await streaming.scheduler.drainReads();
-  assert.equal(streaming.scheduler.evidence().verifiedBytes, 262144);
+  assert.equal(streaming.scheduler.evidence().verifiedBytes, 260);
   runtime.setDormant(0, first.productGeneration);
   assert.equal(streaming.scheduler.evidence().verifiedBytes, 0);
   assert.equal(streaming.scheduler.state(first.productGeneration, 1), "absent");
@@ -722,7 +708,8 @@ test("page mapping publication is a frame transaction: staged pages stay invisib
   runtime.destroy();
 });
 
-async function spatialInfluenceFixture(parents = [0xffffffff, 0xffffffff, 0xffffffff]) {
+async function spatialInfluenceFixture(parents = [1, 2, 0xffffffff]) {
+  parents = [1, parents[1] === 0xffffffff ? 2 : parents[1], 0xffffffff];
   const fixture = await streamingProductFixture(3);
   const leafCount = parents.filter((parent) => parent === 0xffffffff).length;
   const asset = new DataView(fixture.descriptor.assetRecords.buffer);
@@ -754,7 +741,7 @@ async function spatialInfluenceFixture(parents = [0xffffffff, 0xffffffff, 0xffff
     pages.push({ ...page, decodedHash128: hash, decodedPageHash128: hash });
   }
   attachTriangleQuerySection(fixture.descriptor, pages.map((page) => new Uint8Array(page.bytes)));
-  return { ...fixture, source: { ...fixture.source, async readPage(id) { return pages[id]; } } };
+  return { ...fixture, source: { ...fixture.source, async readPage(id) { return { ...pages[id], queryBytes: fixture.descriptor.queryPages[id].slice().buffer }; } } };
 }
 
 test("direct staging across Products shares the frame cap and teardown aborts its candidate", async () => {
@@ -870,3 +857,38 @@ test("fine retirement uses later coarse dependencies and only its successful fra
     runtime.destroy();
   }
 });
+
+
+async function sharedPageFixture(shared) {
+  const { descriptor } = await streamingProductFixture(1);
+  const triangle = new Uint8Array((await (await streamingProductFixture(1)).source.readPage(0)).bytes);
+  descriptor.assetRecords = new Uint8Array(256);
+  descriptor.groupDirectory = new Uint8Array(64);
+  descriptor.hierarchyNodes = new Uint8Array(192);
+  descriptor.rootNodeIds = new Uint32Array([0,1,2,3]);
+  const pageGroups=shared?[[0],[1,2],[3]]:[[0],[1],[2],[3]];
+  descriptor.pageRecords=new Uint8Array(pageGroups.length*32);
+  descriptor.bootstrapPageIds=new Uint32Array([0,pageGroups.length-1]);
+  descriptor.activationPageIds=descriptor.bootstrapPageIds.slice();
+  const assets=new DataView(descriptor.assetRecords.buffer),groups=new DataView(descriptor.groupDirectory.buffer),nodes=new DataView(descriptor.hierarchyNodes.buffer),records=new DataView(descriptor.pageRecords.buffer);
+  for(let a=0;a<2;a++) {
+    for(const [at,value]of [[72,a*2],[76,2],[80,a*2],[84,2],[88,a*2],[92,2],[96,a],[100,1],[104,1],[108,1],[112,2]])assets.setUint32(a*128+at,value,true);
+  }
+  const pages=[];
+  for(let pageId=0;pageId<pageGroups.length;pageId++) {
+    const ids=pageGroups[pageId],bytes=new Uint8Array(ids.length*176);
+    for(let local=0;local<ids.length;local++) {
+      const g=ids[local],root=g===0||g===3;
+      const value=triangle.slice(),view=new DataView(value.buffer);
+      view.setUint32(76,root?(g===0?1:2):0xffffffff,true);value[46]=root?1:0;
+      bytes.set(value,local*176);
+      groups.setUint32(g*16,pageId,true);groups.setUint32(g*16+4,local*176,true);groups.setUint32(g*16+8,176,true);groups.setUint32(g*16+12,root?1:0,true);
+      nodes.setUint32(g*48+44,1|(g<<1),true);
+    }
+    const hash=new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)).slice(0,16);
+    descriptor.pageRecords.set(hash,pageId*32);records.setUint32(pageId*32+16,ids[0],true);records.setUint32(pageId*32+20,ids.length,true);records.setUint32(pageId*32+24,bytes.length,true);records.setUint32(pageId*32+28,pageId===0||pageId===pageGroups.length-1?1:0,true);
+    pages.push({bytes:bytes.buffer,hash});
+  }
+  attachTriangleQuerySection(descriptor,pages.map(page=>new Uint8Array(page.bytes)));
+  return {descriptor,source:{descriptor,async readPage(pageId){const page=pages[pageId];return {productId:descriptor.productId,revision:0,pageId,bytes:page.bytes.slice(0),queryBytes:descriptor.queryPages[pageId].slice().buffer,decodedHash128:page.hash,decodedPageHash128:page.hash};},release(){}}};
+}

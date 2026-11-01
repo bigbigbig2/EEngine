@@ -32,11 +32,7 @@ export function bistroLocalModel(examplesRoot: string): Plugin {
           const root = resolve(examplesRoot, directory!);
           const candidate = resolve(root, decodeURIComponent(url.slice(prefix!.length)));
           const path = relative(root, candidate);
-          if (
-            !path.startsWith("..") &&
-            !path.includes(":") &&
-            /\.(?:oegpack|oescene|avif|png|bin|json)$/u.test(path)
-          ) {
+          if (!path.startsWith("..") && !path.includes(":") && /\.(?:oepack|json)$/u.test(path)) {
             source = candidate;
           }
         }

@@ -1,4 +1,8 @@
 import {
+  geometryQueryIndex,
+  verifyGeometryQueryPage
+} from "../assets/geometry-product/GeometryQueryProduct.js";
+import {
   GeometryPageDemandBatchV1,
   GEOMETRY_PAGE_DEMAND_FLAG_RESIDENT_USAGE,
   unpackGeometryPageDemandHeaderV1,
@@ -145,6 +149,9 @@ interface RegisteredProduct {
   readonly productTableSlot: number;
   readonly source: GeometryProductRevisionSourceV1;
   readonly pageCount: number;
+  readonly readBytes: Uint32Array;
+  readonly maximumReadBytes: number;
+  readonly maximumUploadBytes: number;
   readonly ownsSource: boolean;
   readonly operations: Map<number, Operation>;
   readsServed: number;
@@ -185,6 +192,7 @@ export class GeometryPageSchedulerV1 {
   readonly #inFlight = new Set<Promise<void>>();
   #budget: GeometryPageSchedulerBudgetV1;
   #minimumPageBytes = 0;
+  #minimumUploadBytes = 0;
   #requested = 0;
   #deduplicated = 0;
   #stale = 0;
@@ -280,7 +288,19 @@ export class GeometryPageSchedulerV1 {
     options: GeometryPageRegistrationOptionsV1 = {}
   ): void {
     const pageCount = source.descriptor.pageRecords.byteLength / GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE;
-    const pageBytes = source.descriptor.decodedPageBytes;
+    const index = geometryQueryIndex(source.descriptor);
+    const readBytes = new Uint32Array(pageCount);
+    let pageBytes = 0,
+      maximumUploadBytes = 0;
+    for (let page = 0; page < pageCount; page++) {
+      const geometryBytes = decodeGeometryProductPageRecordV1(source.descriptor, page).decodedBytes;
+      const queryBytes = index.view.getUint32(index.pages + page * 48 + 32, true);
+      // An unverified custom provider needs an immutable snapshot while the
+      // original batch still exists. Worker preparation has its own scratch credit.
+      readBytes[page] = (geometryBytes + queryBytes) * 2;
+      pageBytes = Math.max(pageBytes, readBytes[page]!);
+      maximumUploadBytes = Math.max(maximumUploadBytes, geometryBytes);
+    }
     if (
       !Number.isInteger(productTableSlot) ||
       productTableSlot < 0 ||
@@ -292,7 +312,7 @@ export class GeometryPageSchedulerV1 {
       !Number.isInteger(pageBytes) ||
       pageBytes <= 0 ||
       pageBytes > this.#options.maxInFlightBytes ||
-      pageBytes > this.#options.maxUploadBytesPerFrame
+      maximumUploadBytes > this.#options.maxUploadBytesPerFrame
     ) {
       throw new RangeError("invalid Geometry Product scheduler registration or page budget");
     }
@@ -310,12 +330,16 @@ export class GeometryPageSchedulerV1 {
       generation,
       source,
       pageCount,
+      readBytes,
+      maximumReadBytes: pageBytes,
+      maximumUploadBytes,
       ownsSource: options.sourceOwnership !== "external",
       operations: new Map(),
       readsServed: 0,
       uploadsServed: 0
     });
     this.#minimumPageBytes = Math.max(this.#minimumPageBytes, pageBytes);
+    this.#minimumUploadBytes = Math.max(this.#minimumUploadBytes, maximumUploadBytes);
     this.#budget = this.#makeBudget(this.#readScale, this.#uploadScale);
   }
 
@@ -333,7 +357,11 @@ export class GeometryPageSchedulerV1 {
     product.operations.clear();
     this.#products.delete(generation);
     this.#minimumPageBytes = [...this.#products.values()].reduce(
-      (max, candidate) => Math.max(max, candidate.source.descriptor.decodedPageBytes),
+      (max, candidate) => Math.max(max, candidate.maximumReadBytes),
+      0
+    );
+    this.#minimumUploadBytes = [...this.#products.values()].reduce(
+      (max, candidate) => Math.max(max, candidate.maximumUploadBytes),
       0
     );
     this.#budget = this.#makeBudget(this.#readScale, this.#uploadScale);
@@ -499,14 +527,15 @@ export class GeometryPageSchedulerV1 {
         );
         candidates.sort((a, b) => priority(b.demand) + b.age - priority(a.demand) - a.age);
         for (const candidate of candidates) {
+          const candidateBytes = this.#readReservationBytes(candidate);
           if (
             batch.length >= this.#options.maxReadBatchPages ||
-            this.#inFlightBytes + this.#verifiedBytes + bytes + pageBytes > this.#budget.maxInFlightBytes
+            this.#inFlightBytes + this.#verifiedBytes + bytes + candidateBytes > this.#budget.maxInFlightBytes
           ) {
             break;
           }
           batch.push(candidate);
-          bytes += pageBytes;
+          bytes += candidateBytes;
         }
       }
       if (this.#inFlightBytes + this.#verifiedBytes + bytes > this.#budget.maxInFlightBytes) {
@@ -520,18 +549,22 @@ export class GeometryPageSchedulerV1 {
       this.#inFlightBytes += bytes;
       this.#peakBufferedBytes = Math.max(this.#peakBufferedBytes, this.#inFlightBytes + this.#verifiedBytes);
       this.#peakInFlightBytes = Math.max(this.#peakInFlightBytes, this.#inFlightBytes);
-      const task = this.produceBatch(batch, nowMs);
+      let heldBytes = bytes;
+      const task = this.produceBatch(batch, nowMs, (readyBytes) => {
+        heldBytes -= readyBytes;
+        this.#inFlightBytes -= readyBytes;
+      });
       this.#inFlight.add(task);
       void task.then(
         () => {
           this.#inFlight.delete(task);
-          this.#inFlightBytes -= bytes;
+          this.#inFlightBytes -= heldBytes;
           this.pump(nowMs);
         },
         (error) => {
           this.#lastError = String(error);
           this.#inFlight.delete(task);
-          this.#inFlightBytes -= bytes;
+          this.#inFlightBytes -= heldBytes;
           this.pump(nowMs);
         }
       );
@@ -843,8 +876,13 @@ export class GeometryPageSchedulerV1 {
   refinementState() {
     let pending = 0;
     for (const operation of this.#operations) {
-      if (operation.state === "queued" || operation.state === "producing-or-reading" ||
-        operation.state === "upload-queued" || operation.state === "submitted" || operation.state === "verified") {
+      if (
+        operation.state === "queued" ||
+        operation.state === "producing-or-reading" ||
+        operation.state === "upload-queued" ||
+        operation.state === "submitted" ||
+        operation.state === "verified"
+      ) {
         pending++;
       }
     }
@@ -852,7 +890,7 @@ export class GeometryPageSchedulerV1 {
   }
 
   #readReservationBytes(operation: Operation): number {
-    return operation.product.source.descriptor.decodedPageBytes;
+    return operation.product.readBytes[operation.demand.pageId]!;
   }
 
   #makeBudget(scale: number, uploadScale = scale): GeometryPageSchedulerBudgetV1 {
@@ -868,7 +906,7 @@ export class GeometryPageSchedulerV1 {
       Math.min(this.#options.maxInFlightBytes, Math.floor(this.#options.maxInFlightBytes * bounded))
     );
     const maxUploadBytesPerFrame = Math.max(
-      this.#minimumPageBytes,
+      this.#minimumUploadBytes,
       this.#options.minUploadBytesPerFrame,
       Math.min(
         this.#options.maxUploadBytesPerFrame,
@@ -880,13 +918,17 @@ export class GeometryPageSchedulerV1 {
 
   private dropVerified(operation: Operation): void {
     if (operation.page !== undefined) {
-      this.#verifiedBytes -= operation.page.bytes.byteLength;
+      this.#verifiedBytes -= operation.page.bytes.byteLength + operation.page.queryBytes.byteLength;
       releasePreparedPage(operation.page);
       operation.page = undefined;
     }
   }
 
-  private async produceBatch(batch: readonly Operation[], nowMs: number): Promise<void> {
+  private async produceBatch(
+    batch: readonly Operation[],
+    nowMs: number,
+    transferReadyCredit: (bytes: number) => void
+  ): Promise<void> {
     const first = batch[0]!;
     const startedAt = performance.now();
     let pages: readonly GeometryPageProductV1[] = [];
@@ -921,6 +963,8 @@ export class GeometryPageSchedulerV1 {
     }
     for (let index = 0; index < batch.length; index++) {
       await this.produce(batch[index]!, nowMs, pages[index], failure);
+      const ready = batch[index]!.page;
+      if (ready) transferReadyCredit(ready.bytes.byteLength + ready.queryBytes.byteLength);
     }
     for (const page of pages) {
       if (!batch.some((operation) => operation.page === page)) {
@@ -953,10 +997,11 @@ export class GeometryPageSchedulerV1 {
         page.revision !== descriptor.revision ||
         page.pageId !== operation.demand.pageId ||
         !sameBytes(page.productId, descriptor.productId) ||
-        page.bytes.byteLength !== descriptor.decodedPageBytes ||
+        page.bytes.byteLength !== expected.decodedBytes ||
         !sameBytes(page.decodedHash128, expected.decodedHash128)
       )
         throw new Error("page key/size/identity mismatch");
+      await verifyGeometryQueryPage(descriptor, page.pageId, page.queryBytes);
       if (!isPageIntegrityPreverifiedV1(page)) {
         if (page.decodedPageHash128?.byteLength !== 16) {
           throw new Error("page integrity digest is missing");
@@ -974,7 +1019,7 @@ export class GeometryPageSchedulerV1 {
         return;
       }
       operation.page = page;
-      this.#verifiedBytes += operation.page.bytes.byteLength;
+      this.#verifiedBytes += operation.page.bytes.byteLength + operation.page.queryBytes.byteLength;
       operation.state = "verified";
       operation.state = "upload-queued";
     } catch (error) {

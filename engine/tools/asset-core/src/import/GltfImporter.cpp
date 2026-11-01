@@ -15,6 +15,9 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <sstream>
+#include <iomanip>
+#include <set>
 #include <unordered_map>
 
 namespace eengine::asset {
@@ -70,18 +73,32 @@ std::vector<unsigned char> ReadBufferRange(
         return {bytes + offset, bytes + offset + size};
     }
     if (!buffer.uri) {
-        if (&buffer != data.buffers || !data.bin || offset > data.bin_size || size > data.bin_size - offset) {
-            throw std::runtime_error("glTF buffer has no readable payload");
-        }
-        const auto* bytes = static_cast<const unsigned char*>(data.bin);
-        return {bytes + offset, bytes + offset + size};
+        if (&buffer != data.buffers) throw std::runtime_error("glTF has no embedded buffer");
+        std::ifstream input(path, std::ios::binary);
+        std::uint32_t header[5]{};
+        input.read(reinterpret_cast<char*>(header), sizeof(header));
+        if (!input || header[0] != 0x46546c67u || header[1] != 2u || header[4] != 0x4e4f534au)
+            throw std::runtime_error("glTF buffer has no readable GLB payload");
+        const std::uint64_t begin = 28ull + header[3];
+        std::uint32_t chunk[2]{};
+        input.seekg(std::streamoff(begin - 8u));
+        input.read(reinterpret_cast<char*>(chunk), sizeof(chunk));
+        if (!input || chunk[1] != 0x004e4942u || offset > chunk[0] || size > chunk[0] - offset)
+            throw std::runtime_error("GLB BIN extent is invalid");
+        std::vector<unsigned char> bytes(size);
+        input.seekg(std::streamoff(begin + offset));
+        input.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(size));
+        if (!input) throw std::runtime_error("short GLB BIN read");
+        return bytes;
     }
     std::string uri(buffer.uri);
-    if (uri.rfind("data:", 0u) == 0u || uri.find("://") != std::string::npos) {
+    if (uri.rfind("data:", 0u) == 0u || uri.find(":") != std::string::npos || uri.find("%00") != std::string::npos) {
         throw std::runtime_error("range importer requires a local external buffer");
     }
     cgltf_decode_uri(uri.data());
     uri.resize(std::strlen(uri.c_str()));
+    if (std::filesystem::path(uri).is_absolute() || uri.find(':') != std::string::npos)
+        throw std::runtime_error("Offline buffer URI must be a local relative path");
     const auto source = std::filesystem::path(path).parent_path() / std::filesystem::path(uri);
     std::ifstream input(source, std::ios::binary | std::ios::ate);
     if (!input) throw std::runtime_error("cannot open glTF buffer: " + source.string());
@@ -164,6 +181,15 @@ void LoadAccessor(cgltf_data& data, const cgltf_accessor* accessor, const std::s
     if (accessor->is_sparse) {
         LoadView(data, accessor->sparse.indices_buffer_view, path);
         LoadView(data, accessor->sparse.values_buffer_view, path);
+        const auto& sparse=accessor->sparse;
+        const auto* bytes=cgltf_buffer_view_data(sparse.indices_buffer_view)+sparse.indices_byte_offset;
+        const auto width=cgltf_component_size(sparse.indices_component_type);
+        std::uint32_t previous=0u;
+        for(std::size_t i=0u;i<sparse.count;++i) {
+            std::uint32_t value=0u;std::memcpy(&value,bytes+i*width,width);
+            if(value>=accessor->count || (i && value<=previous))throw std::runtime_error("Sparse indices are not strictly ascending in the accessor domain");
+            previous=value;
+        }
     }
 }
 
@@ -176,8 +202,36 @@ const cgltf_accessor* FindAttribute(
     return nullptr;
 }
 
+cgltf_accessor ResolveAccessorElement(const cgltf_accessor* accessor, cgltf_size& index) {
+    cgltf_accessor element = *accessor;
+    if (accessor->is_sparse) {
+        const auto& sparse = accessor->sparse;
+        const auto* bytes = cgltf_buffer_view_data(sparse.indices_buffer_view) + sparse.indices_byte_offset;
+        const auto width = cgltf_component_size(sparse.indices_component_type);
+        const auto sparseIndex = [&](std::size_t i) {
+            std::uint32_t value = 0u;
+            std::memcpy(&value, bytes + i * width, width);
+            return value;
+        };
+        std::size_t low = 0u, high = sparse.count;
+        while (low < high) {
+            const auto middle = low + (high - low) / 2u;
+            if (sparseIndex(middle) < index) low = middle + 1u; else high = middle;
+        }
+        element.is_sparse = false;
+        if (low < sparse.count && sparseIndex(low) == index) {
+            element.buffer_view = sparse.values_buffer_view;
+            element.stride = cgltf_calc_size(accessor->type, accessor->component_type);
+            element.offset = sparse.values_byte_offset + low * element.stride;
+            index = 0u;
+        }
+    }
+    return element;
+}
+
 void ReadFloat(const cgltf_accessor* accessor, cgltf_size index, float* values, cgltf_size count) {
-    if (!cgltf_accessor_read_float(accessor, index, values, count)) {
+    const auto element = ResolveAccessorElement(accessor, index);
+    if (!cgltf_accessor_read_float(&element, index, values, count)) {
         throw std::runtime_error("cgltf failed to decode a vertex accessor");
     }
     for (cgltf_size component = 0; component < count; ++component) {
@@ -197,7 +251,7 @@ std::uint32_t MaterialFlags(const cgltf_material* material) {
 MaterialDomain DecodePrimitive(const cgltf_data& data, const cgltf_primitive& primitive) {
     if (primitive.type != cgltf_primitive_type_triangles) throw std::runtime_error("OEG V3 accepts triangle primitives only");
     const cgltf_accessor* position = FindAttribute(primitive, cgltf_attribute_type_position);
-    if (!position || position->count < 3u) throw std::runtime_error("glTF primitive is missing POSITION");
+    if (!position || position->count < 3u || position->count >= kInvalidId) throw std::runtime_error("glTF primitive POSITION count is invalid");
     const cgltf_accessor* normal = FindAttribute(primitive, cgltf_attribute_type_normal);
     const cgltf_accessor* tangent = FindAttribute(primitive, cgltf_attribute_type_tangent);
     const cgltf_accessor* uv0 = FindAttribute(primitive, cgltf_attribute_type_texcoord, 0);
@@ -205,7 +259,7 @@ MaterialDomain DecodePrimitive(const cgltf_data& data, const cgltf_primitive& pr
     const cgltf_accessor* color = FindAttribute(primitive, cgltf_attribute_type_color, 0);
 
     MaterialDomain domain;
-    domain.materialId = primitive.material ? std::uint32_t(primitive.material - data.materials) : kInvalidId;
+    domain.materialId = 0u;
     domain.meshletFlags = MaterialFlags(primitive.material);
     if (const auto* m = primitive.material) {
         const auto uvSet = [](const cgltf_texture_view& slot) {
@@ -213,7 +267,9 @@ MaterialDomain DecodePrimitive(const cgltf_data& data, const cgltf_primitive& pr
         };
         const cgltf_texture_view* slots[] = {&m->pbr_metallic_roughness.base_color_texture,
             &m->pbr_metallic_roughness.metallic_roughness_texture, &m->normal_texture,
-            &m->occlusion_texture, &m->emissive_texture};
+            &m->occlusion_texture, &m->emissive_texture, &m->specular.specular_texture,
+            &m->specular.specular_color_texture, &m->clearcoat.clearcoat_texture,
+            &m->clearcoat.clearcoat_roughness_texture, &m->clearcoat.clearcoat_normal_texture};
         for (const auto* slot : slots) if (slot->texture) {
             const auto uv = uvSet(*slot);
             if (uv < 0 || uv > 1) throw std::runtime_error("Geometry cooking supports UV0/UV1 only");
@@ -244,7 +300,12 @@ MaterialDomain DecodePrimitive(const cgltf_data& data, const cgltf_primitive& pr
     if (indexCount == 0u || indexCount % 3u != 0u) throw std::runtime_error("glTF primitive indices are not a triangle list");
     domain.indices.resize(indexCount);
     for (std::size_t i = 0; i < indexCount; ++i) {
-        const std::size_t index = primitive.indices ? cgltf_accessor_read_index(primitive.indices, i) : i;
+        std::size_t index=i;
+        if(primitive.indices) {
+            cgltf_size elementIndex=i;
+            const auto element=ResolveAccessorElement(primitive.indices,elementIndex);
+            index=cgltf_accessor_read_index(&element,elementIndex);
+        }
         if (index >= domain.vertices.size()) throw std::runtime_error("glTF index exceeds primitive vertex count");
         domain.indices[i] = std::uint32_t(index);
     }
@@ -252,106 +313,346 @@ MaterialDomain DecodePrimitive(const cgltf_data& data, const cgltf_primitive& pr
     return domain;
 }
 
-std::uint64_t DomainKey(const MaterialDomain& domain) {
-    return (std::uint64_t(domain.materialId) << 32u) |
-           (std::uint64_t(domain.meshletFlags & 0xffffu) << 16u) |
-           domain.attributeMask;
-}
 
-void AppendDomain(MaterialDomain& target, MaterialDomain source) {
-    const std::uint32_t vertexBase = std::uint32_t(target.vertices.size());
-    target.vertices.insert(target.vertices.end(), source.vertices.begin(), source.vertices.end());
-    target.indices.reserve(target.indices.size() + source.indices.size());
-    for (std::uint32_t index : source.indices) target.indices.push_back(vertexBase + index);
-}
+struct ParsedSource {
+    // JSON storage outlives cgltf's metadata and embedded extras references.
+    std::vector<char> json;
+    std::unique_ptr<cgltf_data, CgltfDeleter> data;
+    std::vector<std::uint8_t> reachable;
+    std::uint32_t sceneIndex = 0u;
+};
 
-CanonicalGeometryAsset DecodeMesh(const cgltf_data& data, const cgltf_mesh& mesh, std::size_t meshIndex) {
-    CanonicalGeometryAsset asset;
-    asset.sourceName = mesh.name ? mesh.name : ("mesh-" + std::to_string(meshIndex));
-    std::map<std::uint64_t, std::size_t> compatibleDomains;
-    for (cgltf_size primitiveIndex = 0; primitiveIndex < mesh.primitives_count; ++primitiveIndex) {
-        const cgltf_primitive& primitive = mesh.primitives[primitiveIndex];
-        if (primitive.type != cgltf_primitive_type_triangles) continue;
-        MaterialDomain decoded = DecodePrimitive(data, primitive);
-        const std::uint64_t key = DomainKey(decoded);
-        const auto found = compatibleDomains.find(key);
-        if (found == compatibleDomains.end()) {
-            compatibleDomains.emplace(key, asset.domains.size());
-            asset.domains.push_back(std::move(decoded));
+ParsedSource ParseSource(const std::string& path) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) throw std::runtime_error("cannot open glTF source");
+    const auto bytes = input.tellg();
+    input.seekg(0);
+    std::uint32_t header[5]{};
+    input.read(reinterpret_cast<char*>(header), sizeof(header));
+    const bool glb = header[0] == 0x46546c67u;
+    const auto jsonBytes = glb ? std::uint64_t(header[3]) : std::uint64_t(bytes);
+    if (jsonBytes == 0u || jsonBytes > 64ull * 1024u * 1024u ||
+        (glb && (header[1] != 2u || header[4] != 0x4e4f534au || header[2] != std::uint64_t(bytes) || 20u + jsonBytes > std::uint64_t(bytes))))
+        throw std::runtime_error("glTF metadata exceeds capacity or has invalid extent");
+    input.clear(); input.seekg(glb ? 20 : 0);
+    ParsedSource source;
+    source.json.resize(std::size_t(jsonBytes));
+    input.read(source.json.data(), std::streamsize(jsonBytes));
+    if (!input) throw std::runtime_error("short glTF metadata read");
+    cgltf_options options{};
+    cgltf_data* raw = nullptr;
+    const auto parsed = cgltf_parse(&options, source.json.data(), source.json.size(), &raw);
+    if (parsed != cgltf_result_success) throw std::runtime_error("cgltf metadata parse failed: " + std::to_string(parsed));
+    source.data.reset(raw);
+    if (cgltf_validate(raw) != cgltf_result_success) throw std::runtime_error("cgltf_validate failed");
+    const auto* scene = raw->scene ? raw->scene : (raw->scenes_count ? raw->scenes : nullptr);
+    if (!scene) throw std::runtime_error("Static offline import requires a selected scene");
+    source.sceneIndex = std::uint32_t(scene - raw->scenes);
+    source.reachable.resize(raw->nodes_count, 0u);
+    std::vector<const cgltf_node*> pending;
+    for (cgltf_size root = 0u; root < scene->nodes_count; ++root) {
+        if (scene->nodes[root]->parent) throw std::runtime_error("Scene root has a parent");
+        pending.push_back(scene->nodes[root]);
+    }
+    while (!pending.empty()) {
+        const auto* node = pending.back(); pending.pop_back();
+        const auto index = std::size_t(node - raw->nodes);
+        if (index >= source.reachable.size() || source.reachable[index]) throw std::runtime_error("Selected scene repeats/cycles a node");
+        source.reachable[index] = 1u;
+        if (node->skin) throw std::runtime_error("Static offline import does not support skinning");
+        if (node->has_matrix) {
+            for (float value : node->matrix) if (!std::isfinite(value)) throw std::runtime_error("Nonfinite node matrix");
+            if (node->has_translation || node->has_rotation || node->has_scale) throw std::runtime_error("Node cannot combine matrix and TRS");
         } else {
-            AppendDomain(asset.domains[found->second], std::move(decoded));
+            for (float value : node->translation) if (!std::isfinite(value)) throw std::runtime_error("Nonfinite node translation");
+            for (float value : node->scale) if (!std::isfinite(value)) throw std::runtime_error("Nonfinite node scale");
+            if (node->has_rotation) {
+                const auto* q = node->rotation;
+                const float length = std::sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]);
+                if (!std::isfinite(length) || std::abs(length-1.0f) > 1e-4f) throw std::runtime_error("Node quaternion is not unit length");
+            }
+        }
+        if (node->has_mesh_gpu_instancing && !node->mesh) throw std::runtime_error("Instancing carrier requires a mesh");
+        for (cgltf_size child = 0u; child < node->children_count; ++child) pending.push_back(node->children[child]);
+    }
+    // Decode only the bounded inline domain. cgltf_load_buffers would also
+    // eagerly read every unrelated external buffer if any one data URI exists.
+    std::uint64_t inlineBytes = 0u;
+    for (cgltf_size i = 0u; i < raw->buffers_count; ++i) {
+        auto& buffer = raw->buffers[i];
+        if (!buffer.uri || std::strncmp(buffer.uri, "data:", 5u) != 0) continue;
+        const char* comma = std::strchr(buffer.uri, ',');
+        if (!comma || comma - buffer.uri < 7 || std::strncmp(comma - 7, ";base64", 7u) != 0 ||
+            buffer.size > 64u * 1024u * 1024u - inlineBytes)
+            throw std::runtime_error("Inline glTF buffer exceeds metadata capacity/encoding");
+        inlineBytes += buffer.size;
+        if (cgltf_load_buffer_base64(&options, buffer.size, comma + 1, &buffer.data) != cgltf_result_success)
+            throw std::runtime_error("embedded glTF buffer decode failed");
+        buffer.data_free_method = cgltf_data_free_method_memory_free;
+    }
+    return source;
+}
+
+std::vector<std::array<float, 16>> InstanceMatrices(cgltf_data& data, const cgltf_node& node, const std::string& path) {
+    std::vector<std::array<float, 16>> matrices;
+    if (!node.has_mesh_gpu_instancing) {
+        matrices.resize(1u);
+        cgltf_node_transform_world(&node, matrices[0].data());
+    } else {
+        const auto& extension = node.mesh_gpu_instancing;
+        if (extension.attributes_count == 0u) throw std::runtime_error("Instancing requires attributes");
+        const cgltf_accessor *translation = nullptr, *rotation = nullptr, *scale = nullptr;
+        std::size_t count = 0u;
+        for (cgltf_size i = 0u; i < extension.attributes_count; ++i) {
+            const auto& attribute = extension.attributes[i];
+            const std::string name(attribute.name ? attribute.name : "");
+            const auto* accessor = attribute.data;
+            if (!accessor || accessor->count == 0u || (count && count != accessor->count)) throw std::runtime_error("Instancing count mismatch");
+            if (accessor->count > (64u * 1024u * 1024u) / sizeof(std::array<float, 16>)) throw std::runtime_error("Instancing metadata exceeds capacity");
+            const bool quaternion = name == "ROTATION";
+            if (name != "TRANSLATION" && name != "ROTATION" && name != "SCALE")
+                throw std::runtime_error("Unsupported instance custom attribute: " + name);
+            if (accessor->type != (quaternion ? cgltf_type_vec4 : cgltf_type_vec3) ||
+                (quaternion ? !((accessor->component_type == cgltf_component_type_r_32f && !accessor->normalized) ||
+                    ((accessor->component_type == cgltf_component_type_r_8 || accessor->component_type == cgltf_component_type_r_16) && accessor->normalized)) :
+                    accessor->component_type != cgltf_component_type_r_32f || accessor->normalized))
+                throw std::runtime_error("Instancing accessor type/normalization is invalid");
+            auto& destination = name == "TRANSLATION" ? translation : name == "ROTATION" ? rotation : scale;
+            if (destination) throw std::runtime_error("Repeated instancing attribute");
+            destination = accessor;
+            count = accessor->count;
+            std::uint64_t retained = 0u;
+            for (cgltf_size v = 0u; v < data.buffer_views_count; ++v)
+                if (data.buffer_views[v].data) retained += data.buffer_views[v].size;
+            const cgltf_buffer_view* required[] = {accessor->buffer_view,
+                accessor->is_sparse ? accessor->sparse.indices_buffer_view : nullptr,
+                accessor->is_sparse ? accessor->sparse.values_buffer_view : nullptr};
+            for (const auto* view : required) if (view && !view->data) retained += view->size;
+            if (retained > 64u * 1024u * 1024u) throw std::runtime_error("Instance view working set exceeds metadata capacity");
+            LoadAccessor(data, accessor, path);
+        }
+        // This is an admitted metadata block, not an unbounded scene allocation.
+        if (count > (64u * 1024u * 1024u) / sizeof(std::array<float, 16>)) throw std::runtime_error("Instancing metadata exceeds capacity");
+        matrices.resize(count);
+        for (std::size_t index = 0u; index < count; ++index) {
+            cgltf_node local{};
+            local.parent = const_cast<cgltf_node*>(&node);
+            local.has_translation = local.has_rotation = local.has_scale = 1;
+            local.rotation[3] = 1.0f;
+            local.scale[0] = local.scale[1] = local.scale[2] = 1.0f;
+            if (translation) ReadFloat(translation, index, local.translation, 3u);
+            if (rotation) ReadFloat(rotation, index, local.rotation, 4u);
+            if (scale) ReadFloat(scale, index, local.scale, 3u);
+            const float* q = local.rotation;
+            if (std::abs(std::sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3])-1.0f) > 1e-4f)
+                throw std::runtime_error("Instance rotation is not a unit quaternion");
+            cgltf_node_transform_world(&local, matrices[index].data());
         }
     }
-    if (asset.domains.empty()) throw std::runtime_error("glTF mesh has no supported triangle primitives");
-    FinalizeCanonicalGeometryAssetV4(asset);
-    return asset;
+    for (const auto& matrix : matrices) for (float value : matrix)
+        if (!std::isfinite(value)) throw std::runtime_error("Nonfinite instance world transform");
+    return matrices;
+}
+
+std::string JsonString(const std::string& value) {
+    std::ostringstream output;
+    output << '"';
+    for (unsigned char c : value) {
+        if (c == '"' || c == '\\') output << '\\' << char(c);
+        else if (c < 32u) output << "\\u" << std::hex << std::setw(4) << std::setfill('0') << unsigned(c) << std::dec;
+        else output << char(c);
+    }
+    output << '"';
+    return output.str();
+}
+
+void CollectAccessorViews(const cgltf_accessor* accessor, std::set<const cgltf_buffer_view*>& views) {
+    if (!accessor) return;
+    if (accessor->buffer_view) views.insert(accessor->buffer_view);
+    if (accessor->is_sparse) {
+        views.insert(accessor->sparse.indices_buffer_view);
+        views.insert(accessor->sparse.values_buffer_view);
+    }
 }
 
 }  // namespace
 
-ImportedSceneV4 ImportGltfCanonical(const std::string& path) {
-    cgltf_options options{};
-    cgltf_data* raw = nullptr;
-    const cgltf_result parse = cgltf_parse_file(&options, path.c_str(), &raw);
-    if (parse != cgltf_result_success) throw std::runtime_error("cgltf_parse_file failed: " + std::to_string(parse));
-    std::unique_ptr<cgltf_data, CgltfDeleter> data(raw);
-    const cgltf_result validation = cgltf_validate(data.get());
-    if (validation != cgltf_result_success) throw std::runtime_error("cgltf_validate failed: " + std::to_string(validation));
-    // Keep the existing embedded-data URI import capability. Large range jobs
-    // contain external files and never enter cgltf's whole-buffer loader.
-    bool hasDataUri = false;
-    for (cgltf_size index = 0u; index < data->buffers_count; ++index) {
-        const char* uri = data->buffers[index].uri;
-        hasDataUri |= uri && std::strncmp(uri, "data:", 5u) == 0;
+std::string InspectGltfCatalog(const std::string& path) {
+    auto source = ParseSource(path);
+    auto& data = *source.data;
+    std::vector<std::uint8_t> used(data.meshes_count, 0u);
+    for (std::size_t i = 0u; i < data.nodes_count; ++i)
+        if (source.reachable[i] && data.nodes[i].mesh) used[data.nodes[i].mesh - data.meshes] = 1u;
+    std::ostringstream out;
+    out << std::setprecision(9) << "{\"schema\":\"eengine-offline-catalog-v1\",\"scene\":" << source.sceneIndex << ",\"tasks\":[";
+    bool comma = false;
+    for (std::uint32_t m = 0u; m < data.meshes_count; ++m) if (used[m]) {
+        const auto& mesh = data.meshes[m];
+        for (std::uint32_t p = 0u; p < mesh.primitives_count; ++p) {
+            const auto& primitive = mesh.primitives[p];
+            if (primitive.type != cgltf_primitive_type_triangles || primitive.targets_count || primitive.has_draco_mesh_compression)
+                throw std::runtime_error("Offline static profile requires triangle geometry without morph/Draco");
+            const auto* position = FindAttribute(primitive, cgltf_attribute_type_position);
+            if (!position) throw std::runtime_error("Primitive is missing POSITION");
+            const auto indices = primitive.indices ? primitive.indices->count : position->count;
+            if (!indices || indices % 3u) throw std::runtime_error("Invalid triangle count");
+            if (comma) out << ',';
+            comma = true;
+            out << "{\"mesh\":" << m << ",\"primitive\":" << p << ",\"material\":"
+                << (primitive.material ? std::uint32_t(primitive.material - data.materials) : kInvalidId)
+                << ",\"vertices\":" << position->count << ",\"triangles\":" << indices / 3u << ",\"attributes\":[";
+            std::set<const cgltf_buffer_view*> views;
+            CollectAccessorViews(primitive.indices, views);
+            for (std::size_t a = 0u; a < primitive.attributes_count; ++a) CollectAccessorViews(primitive.attributes[a].data, views);
+            const auto localView = [&](const cgltf_buffer_view* view) -> std::int64_t {
+                return view ? std::distance(views.begin(), views.find(view)) : -1;
+            };
+            Sha256Builder metadata;
+            const auto accessorKey = [&](const cgltf_accessor* a) {
+                if (!a) { metadata.Add("none;"); return; }
+                metadata.Add(std::to_string(a->type)+":"+std::to_string(a->component_type)+":"+std::to_string(a->normalized)+":"+
+                    std::to_string(a->offset)+":"+std::to_string(a->count)+":"+std::to_string(a->stride)+":"+
+                    std::to_string(a->is_sparse)+":"+std::to_string(a->sparse.count)+":"+
+                    std::to_string(a->sparse.indices_byte_offset)+":"+std::to_string(a->sparse.values_byte_offset)+":"+
+                    std::to_string(a->sparse.indices_component_type)+":"+
+                    std::to_string(localView(a->buffer_view))+":"+
+                    std::to_string(a->is_sparse ? localView(a->sparse.indices_buffer_view) : -1)+":"+
+                    std::to_string(a->is_sparse ? localView(a->sparse.values_buffer_view) : -1)+";");
+            };
+            accessorKey(primitive.indices);
+            for (std::size_t a = 0u; a < primitive.attributes_count; ++a) {
+                const auto& attribute = primitive.attributes[a];
+                if (a) out << ',';
+                out << JsonString(attribute.name);
+                metadata.Add(attribute.name); accessorKey(attribute.data);
+                CollectAccessorViews(attribute.data, views);
+            }
+            out << "],\"metadataHash\":" << JsonString(Hex(metadata.Finish())) << ",\"views\":[";
+            bool viewComma = false;
+            for (const auto* view : views) {
+                if (viewComma) out << ',';
+                viewComma = true;
+                const auto& c = view->meshopt_compression;
+                const auto* buffer = view->has_meshopt_compression ? c.buffer : view->buffer;
+                const auto offset = view->has_meshopt_compression ? c.offset : view->offset;
+                const auto size = view->has_meshopt_compression ? c.size : view->size;
+                out << "{\"index\":" << (view-data.buffer_views) << ",\"buffer\":" << (buffer-data.buffers)
+                    << ",\"offset\":" << JsonString(std::to_string(offset)) << ",\"bytes\":" << JsonString(std::to_string(size))
+                    << ",\"decodedBytes\":" << view->size << ",\"stride\":" << view->stride
+                    << ",\"compression\":[" << view->has_meshopt_compression << ',' << c.mode << ',' << c.filter << ',' << c.stride << ',' << c.count << "]}";
+            }
+            out << "]}";
+        }
     }
-    if (hasDataUri) {
-        const auto buffers = cgltf_load_buffers(&options, data.get(), path.c_str());
-        if (buffers != cgltf_result_success) throw std::runtime_error("cgltf_load_buffers failed: " + std::to_string(buffers));
+    out << "],\"placements\":[";
+    comma = false;
+    std::uint64_t placementBytes = 0u;
+    for (std::uint32_t n = 0u; n < data.nodes_count; ++n) {
+        const auto& node = data.nodes[n];
+        if (!source.reachable[n] || !node.mesh) continue;
+        const auto matrices = InstanceMatrices(data, node, path);
+        if ((placementBytes += matrices.size() * 128u) > 64u*1024u*1024u) throw std::runtime_error("Catalog placement capacity exceeded");
+        for (std::uint32_t i = 0u; i < matrices.size(); ++i) {
+            if (comma) out << ',';
+            comma = true;
+            out << "{\"node\":" << n << ",\"mesh\":" << (node.mesh-data.meshes) << ",\"ordinal\":"
+                << (node.has_mesh_gpu_instancing ? i : kInvalidId) << ",\"flags\":" << InstanceShadowFlags(node.extras) << ",\"transform\":[";
+            for (std::size_t axis = 0u; axis < 16u; ++axis) out << (axis ? "," : "") << matrices[i][axis];
+            out << "]}";
+        }
     }
+    out << "]}";
+    return out.str();
+}
 
-    for (cgltf_size mesh = 0u; mesh < data->meshes_count; ++mesh) {
-        for (cgltf_size primitive = 0u; primitive < data->meshes[mesh].primitives_count; ++primitive) {
-            const auto& value = data->meshes[mesh].primitives[primitive];
-            LoadAccessor(*data, value.indices, path);
-            for (cgltf_size attribute = 0u; attribute < value.attributes_count; ++attribute) {
-                LoadAccessor(*data, value.attributes[attribute].data, path);
+ImportedSceneV4 ImportGltfPlacements(const std::string& path) {
+    auto source = ParseSource(path);
+    auto& data = *source.data;
+    ImportedSceneV4 output;
+    for (std::uint32_t n = 0u; n < data.nodes_count; ++n) {
+        const auto& node = data.nodes[n];
+        if (!source.reachable[n] || !node.mesh) continue;
+        const auto matrices = InstanceMatrices(data, node, path);
+        const auto m = std::uint32_t(node.mesh - data.meshes);
+        for (std::uint32_t i = 0u; i < matrices.size(); ++i) {
+            for (std::uint32_t p = 0u; p < node.mesh->primitives_count; ++p) {
+                SceneInstanceV4 instance;
+                instance.worldTransform = matrices[i]; instance.flags = InstanceShadowFlags(node.extras);
+                instance.sourceNode = n; instance.sourceMesh = m; instance.sourcePrimitive = p;
+                instance.sourceInstance = node.has_mesh_gpu_instancing ? i : kInvalidId;
+                const auto* material = node.mesh->primitives[p].material;
+                instance.material = material ? std::uint32_t(material - data.materials) : kInvalidId;
+                if ((output.instances.size() + 1u) * sizeof(SceneInstanceV4) > 64ull * 1024u * 1024u)
+                    throw std::runtime_error("Scene placement metadata exceeds capacity");
+                output.instances.push_back(instance);
             }
         }
     }
+    return output;
+}
 
+ImportedSceneV4 ImportGltfCanonical(const std::string& path, GltfImportSelection selection) {
+    auto source = ParseSource(path);
+    auto& data = *source.data;
+    std::set<std::uint32_t> used;
+    for (std::size_t n = 0u; n < data.nodes_count; ++n)
+        if (source.reachable[n] && data.nodes[n].mesh) used.insert(std::uint32_t(data.nodes[n].mesh - data.meshes));
+    if (selection.mesh != kInvalidId && !used.count(selection.mesh)) throw std::runtime_error("Selected mesh is not reachable");
     ImportedSceneV4 output;
-    std::vector<std::uint32_t> meshToAsset(data->meshes_count, kInvalidId);
-    std::unordered_map<std::string, std::uint32_t> deduplicated;
-    for (cgltf_size meshIndex = 0; meshIndex < data->meshes_count; ++meshIndex) {
-        CanonicalGeometryAsset asset = DecodeMesh(*data, data->meshes[meshIndex], meshIndex);
-        const std::string key = Hex(asset.sourceHash);
-        const auto found = deduplicated.find(key);
-        if (found != deduplicated.end()) {
-            meshToAsset[meshIndex] = found->second;
-        } else {
-            const std::uint32_t assetIndex = std::uint32_t(output.assets.size());
-            deduplicated.emplace(key, assetIndex);
-            meshToAsset[meshIndex] = assetIndex;
-            output.assets.push_back(std::move(asset));
+    std::map<std::pair<std::uint32_t,std::uint32_t>,std::uint32_t> mapping;
+    std::unordered_map<std::string,std::uint32_t> dedup;
+    for (auto m : used) {
+        if (selection.mesh != kInvalidId && m != selection.mesh) continue;
+        const auto& mesh = data.meshes[m];
+        for (std::uint32_t p = 0u; p < mesh.primitives_count; ++p) {
+            if (selection.primitive != kInvalidId && p != selection.primitive) continue;
+            const auto& primitive = mesh.primitives[p];
+            if (primitive.targets_count || primitive.has_draco_mesh_compression) throw std::runtime_error("Unsupported static primitive deformation/compression");
+            LoadAccessor(data, primitive.indices, path);
+            for (std::size_t a = 0u; a < primitive.attributes_count; ++a) LoadAccessor(data, primitive.attributes[a].data, path);
+            CanonicalGeometryAsset asset;
+            asset.sourceName = (mesh.name ? mesh.name : "mesh") + std::string(":") + std::to_string(p);
+            asset.domains.push_back(DecodePrimitive(data, primitive));
+            if (selection.emissionMask != kInvalidId) {
+                if ((selection.emissionMask & 3u) != 3u || (selection.emissionMask & ~63u)) throw std::runtime_error("Invalid geometry emission mask");
+                asset.domains.back().emissionMask = std::uint16_t(selection.emissionMask);
+            }
+            FinalizeCanonicalGeometryAssetV4(asset);
+            const auto key = Hex(asset.sourceHash);
+            const auto found = dedup.find(key);
+            const auto id = found == dedup.end() ? std::uint32_t(output.assets.size()) : found->second;
+            mapping[{m,p}] = id;
+            if (found == dedup.end()) { dedup.emplace(key,id); output.assets.push_back(std::move(asset)); }
         }
     }
-
-    for (cgltf_size nodeIndex = 0; nodeIndex < data->nodes_count; ++nodeIndex) {
-        const cgltf_node& node = data->nodes[nodeIndex];
-        if (!node.mesh) continue;
-        if (node.skin) {
-            throw std::runtime_error(
-                "OEGPACK V3 static geometry import does not accept skinned mesh nodes");
-        }
-        const std::size_t meshIndex = std::size_t(node.mesh - data->meshes);
-        if (meshIndex >= meshToAsset.size() || meshToAsset[meshIndex] == kInvalidId) continue;
+    if (selection.prototypeOnly) {
+        if (output.assets.size() != 1u) throw std::runtime_error("Prototype task requires one selected primitive");
         SceneInstanceV4 instance;
-        instance.assetIndex = meshToAsset[meshIndex];
-        instance.flags = InstanceShadowFlags(node.extras);
-        cgltf_node_transform_world(&node, instance.worldTransform.data());
+        instance.worldTransform = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+        instance.sourceMesh = selection.mesh;
+        instance.sourcePrimitive = selection.primitive;
         output.instances.push_back(instance);
+        return output;
     }
-    if (output.assets.empty() || output.instances.empty()) throw std::runtime_error("glTF scene contains no instanced triangle geometry");
+    for (std::uint32_t n = 0u; n < data.nodes_count; ++n) {
+        const auto& node = data.nodes[n];
+        if (!source.reachable[n] || !node.mesh) continue;
+        const auto m = std::uint32_t(node.mesh - data.meshes);
+        if (selection.mesh != kInvalidId && m != selection.mesh) continue;
+        const auto matrices = InstanceMatrices(data, node, path);
+        for (std::uint32_t i = 0u; i < matrices.size(); ++i) for (std::uint32_t p = 0u; p < node.mesh->primitives_count; ++p) {
+            const auto found = mapping.find({m,p});
+            if (found == mapping.end()) continue;
+            SceneInstanceV4 instance;
+            instance.assetIndex = found->second; instance.worldTransform = matrices[i];
+            instance.flags = InstanceShadowFlags(node.extras); instance.sourceNode = n; instance.sourceMesh = m;
+            instance.sourcePrimitive = p; instance.sourceInstance = node.has_mesh_gpu_instancing ? i : kInvalidId;
+            const auto* material = node.mesh->primitives[p].material;
+            instance.material = material ? std::uint32_t(material-data.materials) : kInvalidId;
+            output.instances.push_back(instance);
+        }
+    }
+    if (output.assets.empty() || output.instances.empty()) throw std::runtime_error("Selected scene has no triangle geometry");
     return output;
 }
 

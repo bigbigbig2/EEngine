@@ -613,7 +613,7 @@ R32/C4/K65536/Q8192/B8192/U4096、7×5 screen真实hardware fixture分配117,033
 | 旧 stash 范围 | 当前处理 |
 |---|---|
 | `GeometryCooker.h/.cpp` source primitive/vertex correspondence | 恢复 cook 期间 source triangle/vertex remap；多材质 domain 分开 source 编号，leaf 与源三角形严格双射 |
-| `GeometryProductQueryV2.ts` 与 `GeometryProductQuery.cpp` | 不恢复第二套 decoder/格式；由现有 `GeometryProductQuerySection.ts`、`DecodedGeometryProduct.cpp` 与原生 reader 统一实现 v3 |
+| `GeometryProductQueryV2.ts` 与 `GeometryProductQuery.cpp` | 不恢复第二套 decoder/格式；由现有 `GeometryQueryProduct.ts`、`DecodedGeometryProduct.cpp` 与原生 reader 统一实现 v3 |
 | Product/OEGPACK/WASM serializer/provider、recipe/build wiring | 沿 master 已接通的家族更新；schema2、binary descriptor v2/header272、OEGPACK3.1保持一致；query section升至v3/header160，Web input ABI6、runtimeProfile query3与新recipe同步 |
 | residency query pin | 与 master 的物理 page/bank lease 合并；完整 query metadata 分段持有，最后 consumer fence 后退休，失败 fence 隔离 |
 | 旧 build/CMake/ABI 测试 | 核对当前已有接线，不重复加另一个 query library；native/portable/pthread 生产者重新构建验证 |

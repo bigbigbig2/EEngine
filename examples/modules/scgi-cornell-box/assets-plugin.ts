@@ -3,7 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { resolve, relative } from "node:path";
 import type { Plugin } from "vite";
 // @ts-expect-error Offline tooling is plain ESM.
-import { scenePackageFiles } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
+import { verifyAssetRelease } from "../../../engine/tools/asset-package-planner.mjs";
 
 export function cornellAssets(examplesRoot: string): Plugin {
   const route = "modules/scgi-cornell-box/assets/";
@@ -60,7 +60,12 @@ export function cornellAssets(examplesRoot: string): Plugin {
       });
     },
     async generateBundle() {
-      const { files } = await scenePackageFiles(resolve(root, "cooked"));
+      const { files } = await verifyAssetRelease(resolve(root, "cooked"));
+      this.emitFile({
+        type: "asset",
+        fileName: route + "cooked/release.json",
+        source: await readFile(resolve(root, "cooked/release.json"))
+      });
       for (const [uri, record] of files) {
         this.emitFile({
           type: "asset",

@@ -1,7 +1,7 @@
 # EEngine Web Geometry Cooker
 
 Current artifacts (2026-10-31 identity convergence / compression E4): native, portable-single and pthread
-producers use input ABI 7, `static-pbr-soa-f32-v8` and hierarchy
+producers use input ABI 8, `static-pbr-soa-f32-v8` and hierarchy
 recipe `eengine-geometry-hierarchy-v4.1-conservative-spheres`. Sphere merge recomputes the
 required radius about the stored f32 center and rounds outward; the independent
 translated-hierarchy oracle tests strict double containment. E4 additionally changes
@@ -106,3 +106,5 @@ shared-position bits and terminal LOD error after a rejected simplification.
 Historical 2026-09-30 record before the Surface phase-one rebuild: experimental historical hierarchy v3.3 (retired identity) artifact pairs. The Nyx 0.25 sloppy extension carries source triangle-corner attributes separately from clustered positions, compacts coarse wedges and preserves fine vertices. Prior builds and targeted geometry tests passed, but same-close-camera barrel artifacts remain. This is not visual/performance acceptance or a meshoptimizer v1.3 port. The candidate is described in docs/design/virtual-geometry-attribute-simplification-2026.md and docs/porting/renderer.md. Always copy WASM with matching .mjs; recipe changes require recooking old products.
 
 E4 uses compact SoA4 pages and 44-byte meshlet headers. Publish both native-built WASM profiles with `node engine/tools/publish-web-geometry-cooker.mjs`; paired artifacts and source/build SHA256 receipts are emitted together. Offline transport is independent Zstd/raw, not a second Web cooker path. Full scene recook and integration belong to E5.
+
+ABI8 carries Material Usage emission masks, effective geometry prefixes and independently authenticated Query4 pages. Old ABI7 artifacts must be regenerated. See `docs/specs/oegpack-v5.md` and the unified Offline execution plan.

@@ -3,7 +3,7 @@ import {
   WEB_GEOMETRY_ATTRIBUTE_NORMAL,
   WEB_GEOMETRY_ATTRIBUTE_TANGENT,
   WEB_GEOMETRY_ATTRIBUTE_UV0,
-  WEB_GEOMETRY_ATTRIBUTE_UV1,
+  WEB_GEOMETRY_ATTRIBUTE_UV1
 } from "../web-cook/wasm/WebGeometryCookerAbi.js";
 import { StandardMaterial } from "../../material/StandardMaterial.js";
 import type { VirtualGeometryGeometryProfile } from "../../gpu/GpuRenderWorld.js";
@@ -12,7 +12,7 @@ import {
   buildVirtualGeometrySceneSourceV1,
   type VirtualGeometrySceneInstanceV1,
   type VirtualGeometrySceneSourceOptionsV1,
-  type VirtualGeometrySceneSourceResultV1,
+  type VirtualGeometrySceneSourceResultV1
 } from "./VirtualGeometrySceneSourceV1.js";
 
 /**
@@ -26,12 +26,12 @@ import {
  */
 export function createOegPackSceneSource(
   asset: OegPackProductAsset,
-  options: VirtualGeometrySceneSourceOptionsV1 = {},
+  options: VirtualGeometrySceneSourceOptionsV1 = {}
 ): VirtualGeometrySceneSourceResultV1 {
   const manifest = asset.manifest;
   if (manifest === undefined)
     throw new Error("Offline Product scene publication requires a scene.oescene manifest");
-  const packId = hex(asset.descriptor.productId);
+  const packId = asset.pack.header.packContentHash;
   const packIndex = manifest.packs.findIndex((pack) => pack.packId === packId);
   if (packIndex < 0) throw new Error("scene manifest does not reference this Product pack");
   const assetCount = asset.descriptor.assetRecords.byteLength / 128;
@@ -48,7 +48,7 @@ export function createOegPackSceneSource(
     hasUv1: (mask & WEB_GEOMETRY_ATTRIBUTE_UV1) !== 0,
     hasUv2: false,
     hasNormal: true,
-    hasTangent: (mask & WEB_GEOMETRY_ATTRIBUTE_TANGENT) !== 0,
+    hasTangent: (mask & WEB_GEOMETRY_ATTRIBUTE_TANGENT) !== 0
   });
   const profiles: VirtualGeometryGeometryProfile[] = Array.from({ length: assetCount }, () => profile);
   const instances: VirtualGeometrySceneInstanceV1[] = [];
@@ -56,11 +56,11 @@ export function createOegPackSceneSource(
     const reference = manifest.assets[instance.asset]!;
     if (reference.pack !== packIndex)
       throw new Error(
-        `scene manifest instance ${index} references another pack; one Scene publishes one Product at a time`,
+        `scene manifest instance ${index} references another pack; one Scene publishes one Product at a time`
       );
     if (instance.materialBindingTable !== 0)
       throw new Error(
-        `scene manifest instance ${index} uses material binding table ${instance.materialBindingTable}, which this manifest version does not define`,
+        `scene manifest instance ${index} uses material binding table ${instance.materialBindingTable}, which this manifest version does not define`
       );
     if (reference.assetRecordIndex >= assetCount)
       throw new Error(`scene manifest instance ${index} asset record is outside the Product dictionary`);
@@ -68,21 +68,11 @@ export function createOegPackSceneSource(
       assetIndex: reference.assetRecordIndex,
       materialIndex: 0,
       transform: instance.transform,
-      flags: instance.flags,
+      flags: instance.flags
     });
   }
   // Offline material binding tables arrive with the material manifest; until
   // then every instance uses the single default material.
   const materials = [new StandardMaterial()];
-  return buildVirtualGeometrySceneSourceV1(
-    asset.descriptor,
-    profiles,
-    instances,
-    materials,
-    options,
-  );
-}
-
-function hex(bytes: Uint8Array): string {
-  return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+  return buildVirtualGeometrySceneSourceV1(asset.descriptor, profiles, instances, materials, options);
 }

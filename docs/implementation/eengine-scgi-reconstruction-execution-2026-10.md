@@ -664,3 +664,11 @@ S到此完成“实测裁决＋盈利机制统一切换”，不是所有提案�
 **未闭合/失败保留：** 完整Sponza1080 resize在多次候选继续OOM；256MiB背压已将新域在途scratch从双帧约451MB降到单帧约225.5MB，仍在低系统commit下发生`A valid external Instance reference no longer exists`设备丢失，不能称OOM修复。`r13-i-ledger-b8`独立创建/销毁审计最终buffer与texture活账为0，但不证明driver驻留/提交压力或设备丢失根因已解决。`r13-i-candidate-b2`曾出1080/Gather图，之后多View报过期swapchain；已加末尾呈现及真实GPU回归，但最终完整Sponza多View/生命周期矩阵仍未通过。原始失败留`.local/validation/sponza-perf-r13-i-*`。最后`r13-i-gc-diagnostic-b9`被用户中止，未完成、未取得任何修复结论。未完成Cornell新鲜整合及最终多轮同条件P50/P95对比，不沿用S结果冒充I验收。
 
 当前提交仅保存可追溯的未完成工作。R13-I未关闭，1080/长尾与全链验收仍待后续明确授权；不自动继续。
+
+### 19.9 远程资产编译合并（2026-11-02）
+
+用户授权拉取/合并/提交/推送，不恢复R13-I开发。合并本地`1cb1ec71`与远程`a36e645f`，保留双方历史。来源账本冲突保留SCGI与Offline Compiler两节，frontmatter使用实际存在的geometry function map及shared sun calendar。远程生产loader已切Release V2 / Image Product5，Sponza质量检查同步schema5、静态打包使用`verifyAssetRelease`并发射`release.json`，释放等待新异步dispose；不加旧格式adapter、不回退资产owner。
+
+本地旧schema4离线包没有重cook，不能用旧产物证明合并后的Sponza可运行。合并只做编译/少量直接合同检查，不启动GPU、画面或性能实验；R13-I未完成、1080设备丢失与性能资格缺口维持§19.8，不由Git合并关闭。
+
+合并检查：engine与Sponza typecheck、新鲜build:test通过；query cut/necessity、Model content、Release Range及command completion共23项通过，Sponza source与示例frame pacing共11项通过。静态build依赖新Release产物，未用旧包强跑；日志保留`.local/merge-2026-11-02-{contract,examples}.log`。

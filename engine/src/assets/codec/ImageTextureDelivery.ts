@@ -1,4 +1,4 @@
-import type { ImageTextureItem } from "../ImageTextureProduct.js";
+import type { LocatedImageItem } from "../ImageTexturePayload.js";
 
 export interface ImageDeliveryRange {
   uri: string;
@@ -15,7 +15,7 @@ export interface ImageDeliveryRange {
 
 /** Coalesce only already requested items of one urgency; never wait to fill a range. */
 export function imageRanges(
-  items: readonly (Pick<ImageTextureItem, "id" | "uri" | "offset" | "bytes" | "objectBytes"> & {
+  items: readonly (Pick<LocatedImageItem, "id" | "uri" | "offset" | "bytes" | "objectBytes"> & {
     priority: number;
   })[],
   { maxBytes = 256 * 1024, maxGapBytes = 4096, maxOverfetchRatio = 0.125 } = {}
@@ -51,6 +51,19 @@ export function imageRanges(
     const gap = last ? start - BigInt(last.end) : 0n;
     const span = last ? end - BigInt(last.start) : 0n;
     const useful = (last?.usefulBytes ?? 0) + item.bytes;
+    if (
+      last &&
+      item.offset !== null &&
+      last.ranged &&
+      last.uri === item.uri &&
+      last.priority === item.priority &&
+      last.objectBytes === item.objectBytes &&
+      start >= BigInt(last.start) &&
+      end <= BigInt(last.end)
+    ) {
+      last.items.push(item.id);
+      continue;
+    }
     if (
       last &&
       item.offset !== null &&

@@ -16,7 +16,7 @@ import { INSTANCE_SHADOW_SEMANTICS } from "../../core/InstanceShadowSemantics.js
 export const OEGPACK_SCENE_MANIFEST_SCHEMA_V4 = "eengine-scene-v4";
 
 export interface OegPackSceneManifestPackV4 {
-  /** 32-byte pack content hash as lowercase hex; equals the Product identity. */
+  /** Physical pack metadata hash; independent of Geometry Product identity. */
   readonly packId: string;
   /** Pack file reference, relative to the manifest URL. */
   readonly uri: string;

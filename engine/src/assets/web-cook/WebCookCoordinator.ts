@@ -44,6 +44,7 @@ export interface WebCookProductPage {
   readonly decodedHash128: Uint8Array;
   readonly decodedPageHash128: Uint8Array;
   readonly bytes: ArrayBuffer;
+  readonly queryBytes: ArrayBuffer;
 }
 
 export interface WebCookProductRevision {
@@ -1105,7 +1106,7 @@ export class WebCookCoordinator {
     // deadlock a current-page reread. No extra budget or page storage is added.
     // A sole bootstrap page cannot hide another unread activation page. It
     // remains eagerly publishable even in a one-credit session.
-    const creditBytes = WEB_COOK_PAGE_BYTES * (!requested && !singlePageBootstrap ? 2 : 1);
+    const creditBytes = 786432 * (!requested && !singlePageBootstrap ? 2 : 1);
     for (;;) {
       if (!requested && this.#deliveredPageKeys.has(key)) {
         return;
@@ -1140,7 +1141,7 @@ export class WebCookCoordinator {
       throw new Error("Web Cook producer requires a complete decoded-page digest");
     }
     this.#activationReadMs += Date.now() - readStartedAt;
-    if (page.pageId !== pageId || page.bytes.byteLength !== WEB_COOK_PAGE_BYTES)
+    if (page.pageId !== pageId || page.bytes.byteLength < 1 || page.bytes.byteLength > WEB_COOK_PAGE_BYTES)
       throw new Error(
         `Web Cook producer returned the wrong page (revision ${revision.revision}, requested page ${pageId}, got page ${page.pageId} with ${page.bytes.byteLength} bytes, expected ${WEB_COOK_PAGE_BYTES})`
       );
@@ -1154,7 +1155,8 @@ export class WebCookCoordinator {
           pageId,
           decodedHash128: page.decodedHash128,
           decodedPageHash128: page.decodedPageHash128,
-          bytes: page.bytes
+          bytes: page.bytes,
+          queryBytes: page.queryBytes
         })
       )
     )
@@ -1186,10 +1188,10 @@ export class WebCookCoordinator {
   }
   private header<const T extends Record<string, unknown>>(
     message: T
-  ): T & { protocolVersion: 1; sessionId: string; sessionGeneration: number } {
+  ): T & { protocolVersion: typeof WEB_COOK_PROTOCOL_VERSION; sessionId: string; sessionGeneration: number } {
     return Object.assign(
       {
-        protocolVersion: WEB_COOK_PROTOCOL_VERSION as 1,
+        protocolVersion: WEB_COOK_PROTOCOL_VERSION as typeof WEB_COOK_PROTOCOL_VERSION,
         sessionId: this.sessionId,
         sessionGeneration: this.#session.sessionGeneration
       },

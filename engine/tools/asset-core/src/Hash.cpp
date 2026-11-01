@@ -45,25 +45,11 @@ void WriteBig32(std::uint8_t* p, std::uint32_t value) {
 
 }  // namespace
 
-Hash256 Sha256(const void* bytes, std::size_t size) {
-    const auto* input = static_cast<const std::uint8_t*>(bytes);
-    const std::uint64_t bitCount = std::uint64_t(size) * 8ull;
-    const std::size_t paddedSize = ((size + 9u + 63u) / 64u) * 64u;
-    std::vector<std::uint8_t> padded(paddedSize, 0u);
-    if (size != 0u) std::memcpy(padded.data(), input, size);
-    padded[size] = 0x80u;
-    for (std::uint32_t i = 0; i < 8u; ++i) {
-        padded[paddedSize - 1u - i] = std::uint8_t(bitCount >> (i * 8u));
-    }
-
-    std::uint32_t state[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
-    };
-    for (std::size_t block = 0; block < paddedSize; block += 64u) {
+void Sha256Builder::Block(const std::uint8_t* block) {
+    auto& state = state_;
         std::uint32_t words[64]{};
         for (std::uint32_t i = 0; i < 16u; ++i) {
-            words[i] = ReadBig32(padded.data() + block + i * 4u);
+            words[i] = ReadBig32(block + i * 4u);
         }
         for (std::uint32_t i = 16u; i < 64u; ++i) {
             const std::uint32_t s0 = RotateRight(words[i - 15u], 7u) ^
@@ -88,10 +74,12 @@ Hash256 Sha256(const void* bytes, std::size_t size) {
         }
         state[0] += a; state[1] += b; state[2] += c; state[3] += d;
         state[4] += e; state[5] += f; state[6] += g; state[7] += h;
-    }
-    Hash256 output{};
-    for (std::uint32_t i = 0; i < 8u; ++i) WriteBig32(output.data() + i * 4u, state[i]);
-    return output;
+}
+
+Hash256 Sha256(const void* bytes, std::size_t size) {
+    Sha256Builder hash;
+    hash.Add(bytes, size);
+    return hash.Finish();
 }
 
 Hash256 Sha256(const std::vector<std::uint8_t>& bytes) {
@@ -123,10 +111,28 @@ std::uint32_t Crc32(const void* bytes, std::size_t size) {
 
 void Sha256Builder::Add(const void* bytes, std::size_t size) {
     const auto* input = static_cast<const std::uint8_t*>(bytes);
-    bytes_.insert(bytes_.end(), input, input + size);
+    bytes_ += size;
+    while (size > 0u) {
+        const auto count = std::min(size, block_.size() - used_);
+        std::memcpy(block_.data() + used_, input, count);
+        input += count; size -= count; used_ += count;
+        if (used_ == block_.size()) { Block(block_.data()); used_ = 0u; }
+    }
 }
 
 void Sha256Builder::Add(const std::string& text) { Add(text.data(), text.size()); }
-Hash256 Sha256Builder::Finish() const { return Sha256(bytes_); }
+Hash256 Sha256Builder::Finish() const {
+    auto final = *this;
+    const std::uint64_t bits = bytes_ * 8u;
+    std::uint8_t padding[128]{};
+    padding[0] = 0x80u;
+    const auto count = used_ < 56u ? 56u - used_ : 120u - used_;
+    final.Add(padding, count);
+    for (std::uint32_t i = 0u; i < 8u; ++i) padding[i] = std::uint8_t(bits >> ((7u - i) * 8u));
+    final.Add(padding, 8u);
+    Hash256 output{};
+    for (std::uint32_t i = 0u; i < 8u; ++i) WriteBig32(output.data() + i * 4u, final.state_[i]);
+    return output;
+}
 
 }  // namespace eengine::asset

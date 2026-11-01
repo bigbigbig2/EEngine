@@ -124,6 +124,8 @@ export type {
 } from "./loaders/gltf/streaming/GlbSceneCatalog.js";
 export { load_usd } from "./loaders/load_usd.js";
 export { loadProductModel } from "./loaders/loadProductModel.js";
+export { loadAssetRelease, AssetReleaseScene } from "./loaders/loadAssetRelease.js";
+export { AssetRelease } from "./assets/AssetRelease.js";
 export type { LoadProductModelOptions } from "./loaders/loadProductModel.js";
 export type { ModelContentSource, ModelProductTask, ModelProductAppearance } from "./assets/ModelAsset.js";
 export type {

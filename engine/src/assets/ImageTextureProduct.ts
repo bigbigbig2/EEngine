@@ -1,6 +1,14 @@
 /** Immutable image delivery contract shared by ordinary and virtual textures. */
 export type ImageTextureSemantic =
-  "color-rgb" | "color-rgba" | "normal-xy" | "data-rgb" | "moment-xyz" | "scalar-r" | "exact-r";
+  | "color-rgb"
+  | "color-rgba"
+  | "normal-xy"
+  | "data-rg"
+  | "data-rgb"
+  | "data-rgba"
+  | "moment-xyz"
+  | "scalar-r"
+  | "exact-r";
 
 export const IMAGE_TEXTURE_LIMITS = Object.freeze({
   directoryBytes: 8 * 1024 * 1024,
@@ -19,14 +27,10 @@ export interface ImageTextureItem {
   readonly width: number;
   readonly height: number;
   readonly kind: "image" | "exact";
-  readonly codec: "avif" | "png" | "raw";
+  readonly codec: "avif" | "png" | "raw" | "zstd";
   readonly bytes: number;
   readonly decodedBytes: number;
   readonly sha256: string;
-  readonly uri: string;
-  /** Decimal u64, or null for one bounded external object. */
-  readonly offset: string | null;
-  readonly objectBytes: string;
 }
 
 export interface ImageTexturePlane {
@@ -42,13 +46,17 @@ export interface ImageTexturePlane {
 }
 
 export interface ImageTextureDirectory {
-  readonly schemaVersion: 4;
+  readonly schemaVersion: 5;
   readonly sourceRevision: string;
   readonly recipe: string;
   readonly width: number;
   readonly height: number;
   readonly mipCount: number;
   readonly quality: "high" | "extreme";
+  /** Logical source channels retained by this product; physical remapping is cold compiler work. */
+  readonly channelMask?: number;
+  readonly channelMap?: readonly number[];
+  readonly logicalSemantic?: ImageTextureSemantic;
   readonly planes: readonly ImageTexturePlane[];
   readonly items: readonly ImageTextureItem[];
 }
@@ -64,7 +72,9 @@ export function imageTarget(semantic: ImageTextureSemantic): ImageTexturePlane["
     case "moment-xyz":
       return "bc7-rgb";
     case "color-rgba":
+    case "data-rgba":
       return "bc7-rgba";
+    case "data-rg":
     case "normal-xy":
       return "bc5-rg";
     case "scalar-r":
@@ -108,9 +118,16 @@ export function checkedImageU64(value: string): bigint {
 }
 
 export function validateImageTextureDirectory(directory: ImageTextureDirectory): void {
-  if (directory.schemaVersion !== 4 || !["high", "extreme"].includes(directory.quality)) {
+  if (directory.schemaVersion !== 5 || !["high", "extreme"].includes(directory.quality)) {
     throw new Error("Unsupported image texture product");
   }
+  if (directory.channelMask !== undefined) checkedImageInteger(directory.channelMask, 1, 15);
+  if (
+    directory.channelMap &&
+    (directory.channelMap.length !== 4 ||
+      directory.channelMap.some((value) => !Number.isInteger(value) || value < 0 || value > 3))
+  )
+    throw new Error("Invalid logical channel remap");
   checkedImageHash(directory.sourceRevision);
   checkedImageHash(directory.recipe);
   checkedImageInteger(directory.width, 1, IMAGE_TEXTURE_LIMITS.logicalDimension);
@@ -119,10 +136,10 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
     throw new Error("Image texture must declare its full logical mip domain");
   }
   checkedImageInteger(directory.planes.length, 1, 16);
-  checkedImageInteger(directory.items.length, 1, IMAGE_TEXTURE_LIMITS.items);
+  checkedImageInteger(directory.items.length, 0, IMAGE_TEXTURE_LIMITS.items);
   let metadataUpperBound = 512 + directory.planes.length * 512;
   const domains = new Map<string, ImageTextureItem[]>();
-  const ranges = new Map<string, ImageTextureItem[]>();
+
   for (const plane of directory.planes) {
     if (
       plane.target !== imageTarget(plane.semantic) ||
@@ -188,38 +205,18 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
     const exact = plane.semantic === "exact-r";
     if (
       item.kind !== (exact ? "exact" : "image") ||
-      (exact ? item.codec !== "raw" : !["avif", "png"].includes(item.codec)) ||
+      (exact ? !["raw", "zstd"].includes(item.codec) : !["avif", "png"].includes(item.codec)) ||
       item.decodedBytes !== item.width * item.height * (exact ? 1 : 4)
     ) {
       throw new Error("Image item encoded/decoded domain mismatch");
     }
-    if (
-      typeof item.uri !== "string" ||
-      item.uri.length < 1 ||
-      item.uri.length > 2048 ||
-      /[\u0000-\u001f]/.test(item.uri)
-    ) {
-      throw new Error("Invalid image source URI");
+    if (Object.hasOwn(item, "uri") || Object.hasOwn(item, "offset") || Object.hasOwn(item, "objectBytes")) {
+      throw new Error("Image Product must not contain transport locations; recook source");
     }
-    metadataUpperBound += 512 + item.uri.length * 6;
-    if (metadataUpperBound > IMAGE_TEXTURE_LIMITS.directoryBytes) {
-      throw new RangeError("Image directory metadata exceeds bounded object/string accounting");
-    }
-    const objectBytes = checkedImageU64(item.objectBytes);
-    if (item.offset === null) {
-      if (objectBytes !== BigInt(item.bytes)) {
-        throw new Error("External image object length mismatch");
-      }
-    } else {
-      const offset = checkedImageU64(item.offset);
-      if (offset + BigInt(item.bytes) > objectBytes) {
-        throw new Error("Image range is outside its immutable object");
-      }
-      const sameSource = ranges.get(item.uri) ?? [];
-      sameSource.push(item);
-      ranges.set(item.uri, sameSource);
-    }
-    if (exact && item.bytes !== item.decodedBytes) {
+    metadataUpperBound += 512;
+    if (metadataUpperBound > IMAGE_TEXTURE_LIMITS.directoryBytes)
+      throw new RangeError("Image metadata capacity exceeded");
+    if (exact && item.codec === "raw" && item.bytes !== item.decodedBytes) {
       throw new Error("Raw exact image byte count mismatch");
     }
     if (
@@ -233,22 +230,14 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
     domain.push(item);
     domains.set(key, domain);
   }
-  for (const items of ranges.values()) {
-    items.sort((a, b) => (checkedImageU64(a.offset!) < checkedImageU64(b.offset!) ? -1 : 1));
-    for (let index = 1; index < items.length; index++) {
-      const previous = items[index - 1]!;
-      const item = items[index]!;
-      if (
-        previous.objectBytes !== item.objectBytes ||
-        checkedImageU64(previous.offset!) + BigInt(previous.bytes) > checkedImageU64(item.offset!)
-      ) {
-        throw new Error("Image encoded ranges overlap or disagree on source length");
-      }
-    }
-  }
   // Sweep rows: exact area plus disjoint row intervals proves full rectangular coverage.
   for (let planeIndex = 0; planeIndex < directory.planes.length; planeIndex++) {
     const plane = directory.planes[planeIndex]!;
+    if (imagePlaneConstant(plane)) {
+      if (directory.items.some((item) => item.plane === planeIndex))
+        throw new Error("Constant plane must not store payload");
+      continue;
+    }
     for (let mip = 0; mip < (plane.mips === "runtime" ? 1 : directory.mipCount); mip++) {
       const width = Math.max(1, Math.floor(directory.width / 2 ** mip));
       const height = Math.max(1, Math.floor(directory.height / 2 ** mip));
@@ -308,4 +297,17 @@ export function writeImageTextureDirectory(directory: ImageTextureDirectory): Ui
 export async function imageTextureHash(bytes: Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>);
   return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+/** Whole consumed mip domain, never just a base-image or single-tile claim. */
+export function imagePlaneConstant(plane: ImageTexturePlane): boolean {
+  const count =
+    plane.target === "r8" || plane.target === "bc4-r"
+      ? 1
+      : plane.target === "bc5-rg"
+        ? 2
+        : plane.target === "bc7-rgba"
+          ? 4
+          : 3;
+  return plane.constants.slice(0, count).every((value) => value !== null);
 }

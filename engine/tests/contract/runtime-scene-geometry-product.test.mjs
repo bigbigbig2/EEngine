@@ -88,22 +88,22 @@ test("an ordinary Scene canonicalizes into one cookable domain", () => {
   );
 });
 
-test("a geometry used with two materials becomes two Product assets", () => {
+test("compatible materials share a geometry prototype and keep separate instance bindings", () => {
   const shared = new BoxGeometry(2, 2, 2);
   const scene = meshScene({ materials: 2, geometry: () => shared });
   const canonical = canonicalizeSceneGeometryV1(scene);
-  assert.equal(canonical.domains.length, 2, "each material domain owns its own Product asset");
+  assert.equal(canonical.domains.length, 1, "concrete material parameters do not duplicate geometry");
   assert.equal(canonical.instances.length, 2);
   assert.deepEqual(
     canonical.instances.map((instance) => instance.assetIndex),
-    [0, 1],
+    [0, 0],
   );
   assert.deepEqual(
     canonical.instances.map((instance) => instance.materialIndex),
     [0, 1],
   );
   assert.equal(canonical.domains[0].materialId, 0);
-  assert.equal(canonical.domains[1].materialId, 1);
+
 });
 
 test("an ordinary Scene cooks into a valid, re-readable Geometry Product", async () => {
@@ -130,13 +130,13 @@ test("an ordinary Scene cooks into a valid, re-readable Geometry Product", async
     const page = await cooked.revision.readPage(pageId);
     const expected = decodeGeometryProductPageRecordV1(descriptor, pageId);
     assert.equal(page.pageId, pageId);
-    assert.equal(page.bytes.byteLength, 262144);
+    assert.equal(page.bytes.byteLength, expected.decodedBytes);
     assert.deepEqual(page.decodedHash128, expected.decodedHash128);
   }
   // The runtime producer keeps every page re-readable, like every other Product
   // source, because the WASM result only releases on `release()`.
   const again = await cooked.revision.readPage(descriptor.activationPageIds[0]);
-  assert.equal(again.bytes.byteLength, 262144);
+  assert.equal(again.bytes.byteLength, decodeGeometryProductPageRecordV1(descriptor, descriptor.activationPageIds[0]).decodedBytes);
 
   const mapped = buildVirtualGeometrySceneSourceV1(
     descriptor,

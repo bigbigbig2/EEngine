@@ -29,6 +29,8 @@ verifies:
 
 日期：2026-10-20。唯一目标依据：[设计](../design/eengine-extreme-web-asset-compression-2026-10.md)。设计最初核对源码为`5f3f4153`，准备提交为`1f856ea0`，E0/E1提交为`eddb8669`；后续施工状态只读§12，不把初始快照当当前源码事实。
 
+**2026-11-01职责调整**：本文件继续保存原 Image/VT 模块的 E0–E5 实施证据、失败、未完成资格与许可边界；不重写历史结果。未来 Offline 编译/Product/CAS/发布及 AVIF、direct BC、Basis 候选选择以[统一设计](../design/eengine-offline-asset-compiler-2026-11.md)和[统一执行计划](eengine-offline-asset-compiler-execution-2026-11.md)为准。下文“路线已定、不重新选路线、不回 XUBC7”不限制此次新授权的 Offline 研究与设计；实际生产仍沿当前 AVIF 路径，直到新合同完整切换。不得借此复活退休产品、增加双生产 owner，或把候选写为已采用；本轮未实施代码。
+
 **用户已授权先提交E4，再推进最终E5；E4已提交为`f6398625`。** P为`1f856ea0`，E0/E1为`eddb8669`，E2为`4ee234cf`，E3为`9329af7d`；E4实现与最小检查见§12。E0–E4以连续实现、设计对照与必要编译/少量正确性检查收口，不保兼容旧路径；完整场景cook/recook、部署、GPU全路径与组合成本统一E5。E5发现问题必须回到设计规定的owner修复，不打兼容补丁，不自动启动其他模块。
 
 ## 1. 执行合同：连续实现，最后集中验证

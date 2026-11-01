@@ -37,9 +37,17 @@ engine/tools/web-geometry-cooker/build-wasm-threads/
 examples/integrated/dungeon-warkarma-texture-compression/assets/cooked/*.oegpack
 examples/integrated/dungeon-warkarma-texture-compression/assets/cooked/*.oescene
 examples/integrated/dungeon-warkarma-texture-compression/assets/cooked/textures/
+examples/integrated/dungeon-warkarma-texture-compression/assets/cooked/release.json
+examples/integrated/dungeon-warkarma-texture-compression/assets/cooked/releases/
+examples/integrated/dungeon-warkarma-texture-compression/assets/cooked/locators/
+examples/integrated/dungeon-warkarma-texture-compression/assets/cooked/shards/
 examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked/*.oegpack
 examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked/*.oescene
 examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked/dungeon/
+examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked/release.json
+examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked/releases/
+examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked/locators/
+examples/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked/shards/
 
 # Sponza SCGI observation module keeps the pinned source and cooked package local.
 examples/modules/scgi-sponza/assets/source/

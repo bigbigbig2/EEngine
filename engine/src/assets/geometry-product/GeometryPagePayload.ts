@@ -7,7 +7,7 @@ export function geometryPagePayloadBytes(descriptor: GeometryProductDescriptorV1
   const groups = new DataView(
     descriptor.groupDirectory.buffer,
     descriptor.groupDirectory.byteOffset,
-    descriptor.groupDirectory.byteLength,
+    descriptor.groupDirectory.byteLength
   );
   let end = 0;
   for (let group = record.firstGroup; group < record.firstGroup + record.groupCount; group++) {
@@ -26,7 +26,7 @@ export function geometryPagePayloadBytes(descriptor: GeometryProductDescriptorV1
     end = Math.max(end, offset + bytes);
   }
   end = Math.ceil(end / 4) * 4;
-  if (end > OEGPACK_V4_PAGE_BYTES) {
+  if (end > OEGPACK_V4_PAGE_BYTES || end !== record.decodedBytes) {
     throw new RangeError("Geometry directory page prefix exceeds its logical page");
   }
   return end;

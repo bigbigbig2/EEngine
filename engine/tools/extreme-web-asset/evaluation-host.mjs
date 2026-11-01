@@ -147,7 +147,9 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
     const environment = {
       encoder: encoder.binaries["avifenc.exe"].sha256,
       argv: encodingSource,
-      target: contentHash(stableJson({ profile: "schema4-final-all-mips-pages-material-probes-v1", build })),
+      target: contentHash(
+        stableJson({ profile: "schema5-logical-channels-constant-mips-material-probes-v1", build })
+      ),
       metrics: contentHash(stableJson({ metricBinary, version: metricsVersion.stdout, evaluatorSource })),
       device: contentHash(stableJson(device))
     };
@@ -164,6 +166,7 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
     // Offline disk references only; cells change assembly domains, so each
     // canonical recipe (including cell size and coverage) has a distinct key.
     const references = new Map();
+    const referenceCosts = new Map();
     await page.exposeBinding("receiveImageMetricChunk", async (_source, chunks) => {
       if (!receiver) throw new Error("GPU metric chunk has no active job");
       if (
@@ -216,10 +219,13 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
               !child.startsWith("..\\")
             );
           });
-          if (owned) references.delete(identity);
+          if (owned) {
+            references.delete(identity);
+            referenceCosts.delete(identity);
+          }
         }
       },
-      async evaluate({ product, directory, canonical, signal }) {
+      async evaluate({ product, directory, canonical, signal, candidateBlocks = null }) {
         signal?.throwIfAborted();
         const job = resolve(directory);
         const child = relative(local, job);
@@ -271,16 +277,24 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
             referenceDomains.set(name, path);
           };
           try {
-            await run(referenceRoot, reference.bytes, true);
+            referenceCosts.set(referenceIdentity, (await run(referenceRoot, reference.bytes, true)).cost);
           } finally {
             receiver = undefined;
           }
           if (failures.length) throw new Error("Canonical GPU evaluation failed: " + failures.join("\n"));
-          if (references.size >= 3) references.delete(references.keys().next().value);
+          if (references.size >= 3) {
+            const retired = references.keys().next().value;
+            references.delete(retired);
+            referenceCosts.delete(retired);
+          }
           references.set(referenceIdentity, referenceDomains);
         }
         const expected = new Map(referenceDomains);
-        const quality = new ImageQualityMetrics(product.directory.planes[0].semantic);
+        let evaluatedInputHash = contentHash(product.bytes);
+        let observed;
+        const quality = new ImageQualityMetrics(
+          product.directory.logicalSemantic ?? product.directory.planes[0].semantic
+        );
         const ssim = new NativeSsimWindows(
           (frames, width, height) => nativeSsimBatch(ffmpeg, frames, width, height),
           (score, pixels) => quality.addPerceptual(score, pixels)
@@ -309,7 +323,24 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
           expected.delete(name);
         };
         try {
-          await run(job, product.bytes, false);
+          if (candidateBlocks) {
+            const candidatePath = relative(job, resolve(job, candidateBlocks));
+            if (!candidatePath || candidatePath.startsWith("..") || isAbsolute(candidatePath))
+              throw new Error("Candidate blocks must remain in the evaluation job");
+            const candidateBytes = await readFile(resolve(job, candidateBlocks));
+            evaluatedInputHash = contentHash(candidateBytes);
+            observed = await page.evaluate(
+              async ({ url, hash, length }) =>
+                imageEvaluator.evaluateBlocks(url, hash, length, (chunk) => receiveImageMetricChunk(chunk)),
+              {
+                url: new URL(candidateBlocks, url(job)).href,
+                hash: evaluatedInputHash,
+                length: candidateBytes.length
+              }
+            );
+          } else {
+            observed = await run(job, product.bytes, false);
+          }
         } finally {
           receiver = undefined;
         }
@@ -319,9 +350,10 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
         return {
           representation: "gpu-final",
           identity: environment.evaluator,
-          inputHash: contentHash(product.bytes),
+          inputHash: evaluatedInputHash,
           hardSemantics: exact,
-          metrics: quality.vector()
+          metrics: quality.vector(),
+          cost: { canonicalCold: referenceCosts.get(referenceIdentity), candidate: observed.cost }
         };
       },
       close

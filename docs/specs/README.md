@@ -2,7 +2,8 @@
 id: specs/readme
 state: current
 verifies:
-  - engine/src
+  files:
+    - engine/src
 ---
 # EEngine 规范
 
@@ -19,7 +20,7 @@ spec 是实现之间的精确合同，不负责解释长期取舍或报告进度
 
 ## 索引
 
-- [OEGPACK V4.0](./oegpack-v4.md) — candidate Offline container 与 SoA4 decoded profile。
+- [OEGPACK 5 / Query 4](./oegpack-v5.md) — 当前 Offline container、分页查询与 SoA4 decoded profile。
 - [OEGPACK Scene Manifest V4](./oegpack-scene-manifest-v4.md) — candidate  pack/asset/instance 索引合同。
 - [Geometry Product V1](./geometry-product-v1.md) — draft producer-neutral descriptor/page/provider 合同。
 - [Virtual Geometry Runtime V1](./virtual-geometry-runtime-v1.md) — draft admission/residency/feedback/publication 合同。

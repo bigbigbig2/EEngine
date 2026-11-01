@@ -1,0 +1,202 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import { AssetCompilerStore, contentHash as hash } from "./asset-compiler-store.mjs";
+import { importCanonicalKtx } from "../.test-dist/assets/codec/ImageTextureKtxImport.js";
+import { imageMipCount } from "../.test-dist/assets/ImageTextureProduct.js";
+import { resampleOfflineImage } from "./offline-image-resample.mjs";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const executable = resolve(root, ".local/image-resample-build/image-resample.exe");
+const json = async (path) => JSON.parse(await readFile(path, "utf8"));
+const store = new AssetCompilerStore(resolve(root, ".local/asset-compiler"));
+
+async function storeMips(work, inputs) {
+  const files = [],
+    mips = [];
+  for (let index = 0; index < inputs.length; index++) {
+    const name = `mip-${index}.rgba`,
+      mip = inputs[index];
+    await writeFile(join(work, name), mip.rgba);
+    files.push(name);
+    mips.push({ name, width: mip.width, height: mip.height });
+  }
+  return { files, mips };
+}
+async function readMips(action) {
+  const inputs = [];
+  for (const mip of action.value.mips) {
+    const blob = action.outputs.find((output) => output.name === mip.name);
+    const rgba = new Uint8Array(await readFile(await store.blob(blob.id, blob.bytes)));
+    if (rgba.length !== mip.width * mip.height * 4) throw new Error("Canonical mip domain mismatch");
+    inputs.push({ width: mip.width, height: mip.height, rgba });
+  }
+  return inputs;
+}
+
+export async function prepareOfflineImage(task, encoded) {
+  const decoderFiles =
+    task.mimeType === "image/ktx2"
+      ? [
+          "../.test-dist/assets/codec/ImageTextureKtxImport.js",
+          "../.test-dist/assets/codec/vendor/image-ktx/source.json",
+          "../.test-dist/assets/codec/vendor/image-ktx/ktx_pc.js",
+          "../.test-dist/assets/codec/vendor/image-ktx/ktx_pc.wasm",
+          "../.test-dist/assets/codec/vendor/image-import/source.json",
+          "../.test-dist/assets/codec/vendor/image-import/image_decode.js",
+          "../.test-dist/assets/codec/vendor/image-import/image_decode.wasm"
+        ]
+      : [];
+  const tools = { canonicalImport: hash(await readFile(fileURLToPath(import.meta.url))) };
+  for (const name of decoderFiles) tools[name] = hash(await readFile(new URL(name, import.meta.url)));
+  if (task.mimeType !== "image/ktx2")
+    tools.sharp = createRequire(resolve(root, ".local/offline-cook-deps/package.json"))("sharp").versions;
+  const decoded = await store.action(
+    {
+      stage: "image-canonical-decode-v1",
+      tools,
+      recipe: { mime: task.mimeType, color: task.options.semantic.startsWith("color-") },
+      inputs: [hash(encoded)],
+      dependencies: []
+    },
+    async (work) => {
+      const color = task.options.semantic.startsWith("color-");
+      // Source orientation is applied before canonical extraction. Color ICC is
+      // converted to sRGB; linear material channels are not gamma-adjusted.
+      let inputs, canonicalToolHash;
+      if (task.mimeType === "image/ktx2") {
+        const resources = {};
+        inputs = await importCanonicalKtx(
+          encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength),
+          color,
+          async (url) => {
+            const bytes = await readFile(url);
+            resources[url.pathname] = hash(bytes);
+            return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+          }
+        );
+        canonicalToolHash = hash(
+          JSON.stringify({
+            resources,
+            wrapper: hash(
+              await readFile(new URL("../.test-dist/assets/codec/ImageTextureKtxImport.js", import.meta.url))
+            )
+          })
+        );
+      } else {
+        if (!["image/png", "image/jpeg", "image/webp"].includes(task.mimeType))
+          throw new Error(`Unsupported offline image decoder: ${task.mimeType}`);
+        const require = createRequire(resolve(root, ".local/offline-cook-deps/package.json"));
+        const sharp = require("sharp");
+        let decoder = sharp(encoded).rotate();
+        if (color) decoder = decoder.toColourspace("srgb");
+        const { data, info } = await decoder.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+        if (info.channels !== 4) throw new Error("Canonical image must have straight RGBA");
+        inputs = [{ width: info.width, height: info.height, rgba: new Uint8Array(data) }];
+      }
+
+      const stored = await storeMips(work, inputs);
+      return {
+        files: stored.files,
+        value: { mips: stored.mips, canonicalToolHash: canonicalToolHash ?? null }
+      };
+    }
+  );
+  const decodedMips = await readMips(decoded);
+  const baseMip = decodedMips[0];
+  const needsFilter =
+    task.virtual ||
+    task.options.exactAlpha ||
+    task.options.semantic === "normal-xy" ||
+    task.options.semantic === "moment-xyz" ||
+    decodedMips.length > 1 ||
+    Math.max(baseMip.width, baseMip.height) > 2048;
+  const filterBuild = needsFilter ? await json(executable + ".json") : null;
+  if (filterBuild && filterBuild.binaryHash !== hash(await readFile(executable)))
+    throw new Error("Canonical filter binary mismatch");
+  const filtered = await store.action(
+    {
+      stage: "image-canonical-mips-v1",
+      tools: {
+        filterBuild,
+        canonicalMips: hash(await readFile(fileURLToPath(import.meta.url))),
+        mipContract: hash(await readFile(new URL("../.test-dist/assets/ImageTextureProduct.js", import.meta.url))),
+        wrapper: hash(await readFile(new URL("./offline-image-resample.mjs", import.meta.url)))
+      },
+      recipe: { semantic: task.options.semantic, virtual: task.virtual, exactAlpha: task.options.exactAlpha },
+      inputs: decoded.value.mips.map((mip) => ({
+        width: mip.width,
+        height: mip.height,
+        blob: decoded.outputs.find((output) => output.name === mip.name).id
+      })),
+      dependencies: []
+    },
+    async (work) => {
+      const color = task.options.semantic.startsWith("color-");
+      const inputs = await readMips(decoded);
+      let canonicalToolHash = decoded.value.canonicalToolHash;
+      const base = inputs[0];
+      let semantic = task.options.semantic;
+      if (semantic === "normal-xy") {
+        for (let at = 2; at < base.rgba.length; at += 4) {
+          if (base.rgba[at] < 128) {
+            semantic = "moment-xyz";
+            break;
+          }
+        }
+      }
+      const provided =
+        task.virtual ||
+        task.options.exactAlpha ||
+        semantic === "moment-xyz" ||
+        inputs.length > 1 ||
+        Math.max(base.width, base.height) > 2048;
+      if (provided) {
+        const scratch = work;
+        const filterBuild = await json(executable + ".json");
+        if (filterBuild.binaryHash !== hash(await readFile(executable))) {
+          throw new Error("Offline canonical resampler build identity mismatch");
+        }
+        canonicalToolHash = hash(
+          JSON.stringify({
+            filterBuild,
+            sourceImport: canonicalToolHash ?? null,
+            wrapper: hash(await readFile(new URL("./offline-image-resample.mjs", import.meta.url)))
+          })
+        );
+        for (let level = inputs.length; level < imageMipCount(base.width, base.height); level++) {
+          const previous = inputs.at(-1);
+          inputs.push(resampleOfflineImage(executable, scratch, previous, color, semantic === "normal-xy"));
+        }
+      }
+      // Provided XY chains retain the canonical normal direction at each level.
+      if (provided && semantic === "normal-xy") {
+        for (const input of inputs) {
+          for (let i = 0; i < input.rgba.length; i += 4) {
+            const x = (input.rgba[i] * 2) / 255 - 1;
+            const y = (input.rgba[i + 1] * 2) / 255 - 1;
+            const z = (input.rgba[i + 2] * 2) / 255 - 1;
+            const length = Math.hypot(x, y, z);
+            if (z < 0 || length === 0) throw new Error("Normal XY cannot discard this hemisphere/direction");
+            input.rgba[i] = Math.round(((x / length) * 0.5 + 0.5) * 255);
+            input.rgba[i + 1] = Math.round(((y / length) * 0.5 + 0.5) * 255);
+            input.rgba[i + 2] = 0;
+          }
+        }
+      }
+
+      const stored = await storeMips(work, inputs);
+      return {
+        files: stored.files,
+        value: { mips: stored.mips, semantic, provided, canonicalToolHash: canonicalToolHash ?? null }
+      };
+    }
+  );
+  return {
+    inputs: await readMips(filtered),
+    ...filtered.value,
+    canonicalToolHash: filtered.value.canonicalToolHash ?? undefined,
+    canonicalAction: filtered.key
+  };
+}

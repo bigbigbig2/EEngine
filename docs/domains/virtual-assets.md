@@ -20,6 +20,12 @@ verifies:
     - engine/src/gpu/InstanceSlotTable.ts
     - engine/src/loaders/loadProductModel.ts
     - engine/src/loaders/loadModel.ts
+    - engine/src/loaders/loadAssetRelease.ts
+    - engine/src/assets/AssetRelease.ts
+    - engine/src/assets/ReleaseLocator.ts
+    - engine/src/assets/InstanceProduct.ts
+    - engine/tools/compile-asset-release.mjs
+    - engine/tools/asset-package-planner.mjs
     - engine/src/assets.ts
     - engine/src/integration.ts
     - engine/src/assets/geometry-product/ReusableGeometryProducts.ts
@@ -51,19 +57,31 @@ verifies:
     - engine/src/shaders/geometry_source_decode.ts
     - engine/src/assets/geometry-product/GeometryProductV1.ts
     - engine/src/assets/geometry-product/OegPackProductProvider.ts
-    - engine/src/assets/geometry-product/GeometryProductQuerySection.ts
+    - engine/src/assets/geometry-product/GeometryQueryProduct.ts
     - engine/src/gpu/GeometryQueryDomain.ts
+    - engine/tools/asset-core/src/import/GltfImporter.cpp
+    - engine/tools/offline-asset-catalog.mjs
+    - engine/tools/cook-offline-scene.mjs
+    - engine/tools/cook-range-gltf-scene.mjs
+    - engine/tests/contract/offline-cook-semantics.test.mjs
+    - engine/tests/contract/geometry-query-necessity.test.mjs
 ---
 
 # Virtual Assets
 
 ## 当前 owner 与生产连接
 
+2026-11-02：离线正常发布入口是`release.json`→`loadAssetRelease`；Scene/Model/Material/Image/列式Instance产品共享不可变CAS Blob与同一Range locator。cell activation向现有Scene加入InstanceSet，不新增World/GPU owner；末content lease后释放Model、Image source与Geometry CPU metadata。`GpuModelResidency`对同ProductID/revision且descriptor逐字节相同的不同concrete-material内容共享一次物理几何准入；首个Range provider与content保留到所有共享者及publication/query fences完成。replayable离线source仅按需读页，不主动物化全场spill。格式与容量见[Asset Release V2](../specs/offline-asset-release-v2.md)，实施结果见[执行§18](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p1-release-results)。
+
 U5 对外入口现为同一个 eengine 包：root 为 loadModel/ModelAsset/ModelInstance/InstanceSet 和普通对象；`assets` 承接 loadProductModel、高级导入/authoring/Worker 配置，`integration` 只公开 CPU RenderSource 合同与 flags。没有从主入口暴露 GPU instance patch/handle、worker transport 或 page scheduler；没有新的 upload/resync facade。库的四入口共享 chunks，d.ts、Worker/动态模块/WASM 和来源 notices 随 dist 交付；实际验证及未通过项只读用户世界执行第15节。
 
 2026-10-31 U3 已将普通Mesh、GLB Worker/ModelAsset、compact ModelInstance、InstanceSet/external及offline Product切换到同一生产链：ScenePublication持有独立world cursor/成员，GpuModelResidency按同一Renderer/device epoch内的真实内容共享admission/streaming与独立reader lease，GpuRenderWorld/GpuScene只发布正式Product与fenced physical实例域。主/阴影/LOD/Surface/VSM和query/SCGI使用一致active-slot/lineage语义；query捕获本世界完整成员。用户使用scene.add/remove和renderer.prepare，render自动开始冷准备；删除普通Scene的GpuSceneAdapter/package binding、SceneResidencyManifest、显式upload/resync/command-patch及GPU checkpoint recovery owner。恢复保持Renderer facade，替换device epoch并重放当前CPU真值。U4的显式View隔离与同帧执行见[用户世界执行第14节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#14-u4-实施与集中复核2026-11-01)；U3的能力、成本、失败边界与真实GPU验证只读[用户世界执行第13节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#13-u3-实施结果2026-10-31)。
 
 U1/U2已实现owned immutable Geometry、受控Node/Camera变换、Scene container/root、NodeId动画definition/state及ReusableGeometryProducts。一次性Worker输出进入有界artifact store，多个content reader独立读取，Worker退休不销毁仍被引用的图片/模型内容；primitive instancing不生成代理Node。原Product/native/WASM算法、页格式、来源许可和单GPU writer仍保留，普通Scene canonicalizer只为工具/独立数值fixture服务，不再充当Renderer所有权桥接。
+
+2026-11-01 Offline Compiler：两入口经统一Native Catalog、Canonical Primitive action、LOD/Product action和本地CAS产生同一生产合同。选定scene、普通共享mesh、EXT实例TRS、sparse/stride/meshopt accessor和显式primitive mapping已接通；custom实例列明确拒绝。默认材质与shadow flags保持原语义。Native每primitive有界任务不等于任意巨大primitive的外存构建；列式Instance/Scene Product尚属P1-5。
+
+Geometry现为OEGPACK5 / Product schema4 / binary4 / profile5 / WebCook ABI8 / protocol2 / artifact2，旧产物要求recook。Query4 root保存group graph、cluster counts/refinement与页hash目录，correspondence随G/Q页读取；source primitive/vertex默认派生与显式例外同时保留。主视图resident validation、QueryCut、Directory、WorkingSet/SCGI共用新合同；完整cut与GPU目录仍有既有容量限制。启动不读取全量correspondence；不是任意无限域查询可以装入设备。具体检查与成本见[Offline执行§17](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p1-results)。
 
 2026-10-16 VT复审后的实际接线：VSM候选脏页经`VsmCasterRecordPass`先计数实际保守pair，再选择总量可容纳的完整页，per-page prefix/cursor生成记录；FrameProgram把同一筛选allocation交给clear/raster/commit。未选页继续dirty，最老页先行；单页超过pair容量仍保留完整implicit。VSM回收在原四类内先冷槽、后近期槽，使用已有last_visited的8帧间隔，不永久pin历史需求；当前帧请求仍全部保护。没有CPU同帧控制、额外submit或改变shadow geometry需求。既有72B延迟publication receipt拆出allocation/coarse misses、evictions、pairMode/failure/pending；caster不再擦掉allocator pending。limited不等于已收敛，`SceneRefinement`进入limited会撤销旧settled时间。Graphics device geometry ledger按共享bank+metadata只计一次，当时固定256KiB单页单槽的slack没有因此消失；后续GRS-1切换见下段。具体检查与剩余边界见当前VT执行§9。
 
@@ -93,9 +111,9 @@ Scene卸载区分caller admission与Renderer创建/recovery replay的Product责�
 
 ## 边界与验证
 
-当前 vertex cook profile 为 `static-pbr-soa-f32-v8`，query recipe 为 `shared-meshlet-source-remap-cut-v3`，WASM input ABI7。raw Product/OEGPACK 不再携带无 runtime reader 的64B/triangle continuity；旧flag bits6/7明确要求recook，旧WASM ABI在规划前拒绝。cook内部 seam/domain/lineage/误差数学保留，float32 position及normal/tangent/UV/color编码不变。新真实payload bytes参与分组与LOD acceptance，可能改变cut和page packing；不能据删除字段直接推断质量或整bank VRAM收益。实际验证和限制只读执行计划G2.2。
+当前vertex cook profile仍为`static-pbr-soa-f32-v8`，Query recipe切为`paged-group-graph-source-correspondence-v4`，WASM ABI8。原LOD/seam/attribute保护完整保留，Usage只控制输出attributes；Group flags6/7和旧Product/Query版本明确拒绝。新root/page/身份合同见[OEGPACK5](../specs/oegpack-v5.md)，本轮结果见[统一执行§17](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p1-results)。
 
-SCGI query 扩展采用同一 schema3 Product，runtime profile 为 `eengine-vg-v3-soa4-query3`：OGQ2 v3 section含160B header、32B/asset、80B/cluster、完整 source primitive/vertex remap与内容SHA256，native/portable/pthread producer一致更新。admission在异步等待前复制provider metadata，摘要校验在GPU分配和page IO前完成；Worker resident receipt绑定同一query内容摘要，不能把另一份descriptor的验证结果用于上传。query lease保持原始四bank/page payload，并派生按binding limit分段的v2地址目录，内含所选三角形的source remap；group/meshlet和属性解码仍共用raster helper。GPU世界域需求经独立分窗延迟ring归并为asset局部包络，cut选择相交clusters并只retain其pages；请求沿现有scheduler及普通frame publication，未齐备不能形成完整lease，普通压力eviction不挑选仍被query持有的页。当前实例与cut包络不匹配、越域ray、未支持形变均为unknown。现有Product coarse没有保真证明，critical条件强制精确叶节点，不能据误差预算宣称已支持有损coarse减量。全空cut消费和scene提交/中止/退休具有独立owner；这不代表默认生产GI已接通。详细单元状态只读[SCGI执行](../implementation/eengine-surface-cache-gi-execution-2026-10.md)。
+SCGI query使用schema4/profile5、Query4 graph+pages；跨异步metadata只捕获一次，root/pages分别认证。GPU目录仍为按完整cut分段的112B cluster ABI，source primitive remap与raster共享SoA4 geometry。页IO、query unknown/pending、publication/abort/fence与owner均保留，未增加独立精确网格或稳定帧解码。
 
 来源及阶段映射集中在[geometry ledger](../porting/geometry.md)，既有 ABI/容器细节保留在对应 specs。本页不复制旧 Phase 标签、固定 asset 字节数、预算或 claim accepted 状态。
 
@@ -104,3 +122,5 @@ SCGI query 扩展采用同一 schema3 Product，runtime profile 为 `eengine-vg-
 当前目标和退出要求由 [文档导航](../README.md) 导航；已完成 Geometry 单元的结果按日期回看历史执行记录。paused 工作保留其历史/待做范围，不成为活跃 currentSlice 或源码完成证明。
 
 2026-10-21 E4：Offline OEGPACK4.0、scene-v4、Product schema3/binary3/profile4、Web ABI7和geometry Worker协议6已同切。F32 component SoA保留原位置bits，44B meshlet header、optional属性stream与精确±1/SNORM16 sign尾流直读；Surface frame-cache恢复vertexCount。完整Zstd1.5.7独立frame按9/15/19选最小，不省字节raw；Worker固定4MiB堆从temporary预留，图片任务不得虚报已释放。E4只进行必要编译和少量独立往返，真实GPU全路径/完整资产/组合生命周期与成本在E5，不由旧结果追认通过。
+
+2026-11-02 P2：生产Release根切为V2/OELC1二进制locator；shared shard table保留完整SHA/u64，旧JSON发布须重新Cook或repack。Native G/Q transport逐块比较raw/Zstd与完整meshoptimizer vertex v1 stride4+Zstd（codec2），严格还原原SoA/Query字节；沿用同一4MiB Worker codec heap和既有GPU owners，没有每帧压缩表示。当前合同见[Release V2](../specs/offline-asset-release-v2.md)与[OEGPACK5](../specs/oegpack-v5.md)，实测及资格范围见[执行§19](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p2-results)。

@@ -28,7 +28,10 @@ async function fixture() {
   const inputs = [];
   for (let size = 385; ; size = Math.max(1, Math.floor(size / 2))) {
     const rgba = new Uint8Array(size * size * 4);
-    for (let i = 3; i < rgba.length; i += 4) rgba[i] = (i * 31) & 255;
+    for (let i = 0; i < rgba.length; i += 4) {
+      rgba[i] = (i >> 2) % 251;
+      rgba[i + 3] = (i * 31) & 255;
+    }
     inputs.push({ width: size, height: size, rgba });
     if (size === 1) break;
   }
@@ -49,13 +52,19 @@ async function fixture() {
     {
       encodeAvif: async () => new Uint8Array([1]),
       put: async (hash, bytes, kind) => {
-        const uri = hash + (kind === "exact" ? ".bin" : ".avif");
+        const uri = hash + ".blob";
         payloads.set("/" + uri, bytes);
         return uri;
       }
     }
   );
-  return { directory, payloads };
+  return {
+    directory: {
+      ...directory,
+      planes: directory.planes.map((plane) => ({ ...plane, addressU: "repeat", addressV: "repeat" }))
+    },
+    payloads
+  };
 }
 
 test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/retry and source retirement", async () => {
@@ -85,7 +94,7 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
     }
     if (delay) await new Promise((resolve) => setTimeout(resolve, 100));
     const data = original.slice();
-    if (corrupt && request.url.endsWith(".bin")) data[0] ^= 255;
+    if (corrupt && request.url.endsWith(".blob")) data[0] ^= 255;
     response.writeHead(200, { "content-length": data.byteLength });
     response.end(data);
   });
@@ -134,7 +143,7 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
     assert.equal(lease.length, 16);
     for (const item of lease) {
       assert.equal(item.result.representation, "exact-bytes");
-      assert.deepEqual(new Uint8Array(item.result.bytes), payloads.get("/" + item.item.uri));
+      assert.deepEqual(new Uint8Array(item.result.bytes), payloads.get("/" + (item.item.sha256 + ".blob")));
     }
     const held = preparation.evidence().credit.used.ready;
     assert.equal(held, page.decodedBytes * 2);
@@ -186,25 +195,31 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
     assert.equal(preparation.evidence().sessions, 0);
     assert.equal(preparation.evidence().credit.used.total, 0);
     const packed = structuredClone(directory);
-    const parts = [];
+    const parts = [],
+      locations = new Map();
     let offset = 0;
     for (const item of packed.items) {
       if (item.kind !== "exact") continue;
-      const bytes = payloads.get("/" + item.uri);
+      if (locations.has(item.sha256)) continue;
+      const bytes = payloads.get("/" + item.sha256 + ".blob");
       parts.push(bytes);
-      item.uri = "pack.bin";
-      item.offset = String(offset);
+      locations.set(item.sha256, { uri: "pack.bin", offset: String(offset), objectBytes: "0" });
       offset += bytes.length;
     }
-    for (const item of packed.items) if (item.kind === "exact") item.objectBytes = String(offset);
+    for (const location of locations.values()) location.objectBytes = String(offset);
+    for (const item of packed.items)
+      if (item.kind !== "exact")
+        locations.set(item.sha256, {
+          uri: item.sha256 + ".blob",
+          offset: null,
+          objectBytes: String(item.bytes)
+        });
     payloads.set("/pack.bin", Buffer.concat(parts));
-    const packedBytes = writeImageTextureDirectory(packed);
-    payloads.set("/directory.json", packedBytes);
-    source = await ImageTextureSource.open(
+    source = ImageTextureSource.fromDirectory(
+      await imageTextureHash(writeImageTextureDirectory(packed)),
       url,
-      await imageTextureHash(packedBytes),
-      packedBytes.length,
-      undefined,
+      packed,
+      locations,
       preparation
     );
     const before = requests;
@@ -236,7 +251,7 @@ test("decoded neighborhood cache shares immutable handles and retires source gen
       queueMicrotask(() =>
         this.onmessage?.({
           data: {
-            version: 4,
+            version: 7,
             session: task.session,
             epoch: task.epoch,
             task: task.task,

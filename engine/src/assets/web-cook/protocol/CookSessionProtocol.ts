@@ -1,8 +1,9 @@
 import { OEGPACK_V4_ASSET_STRIDE } from "../../GeometryAbiV4.js";
 import type { WebCookProductTaskTraceEventV1 } from "../ProductTaskTrace.js";
 
-export const WEB_COOK_PROTOCOL_VERSION = 1;
+export const WEB_COOK_PROTOCOL_VERSION = 2;
 export const WEB_COOK_PAGE_BYTES = 262144;
+export const WEB_COOK_TRANSFER_BYTES = WEB_COOK_PAGE_BYTES + 524288;
 
 export type WebCookRuntimeProfile = "portable-single" | "portable-pool" | "isolated-pthreads";
 
@@ -100,6 +101,7 @@ export type WebCookEvent =
       readonly decodedHash128: Uint8Array;
       readonly decodedPageHash128: Uint8Array;
       readonly bytes: ArrayBuffer;
+      readonly queryBytes: ArrayBuffer;
     })
   | (WebCookSessionHeader & {
       readonly type: "Progress";
@@ -149,7 +151,7 @@ export class WebCookSessionProtocol {
   #droppedLateMessages = 0;
   constructor(
     readonly sessionId: string,
-    readonly sessionGeneration: number,
+    readonly sessionGeneration: number
   ) {
     if (
       !sessionId ||
@@ -180,7 +182,8 @@ export class WebCookSessionProtocol {
         !Number.isInteger(command.blockCount) ||
         command.blockCount < 0 ||
         !Number.isInteger(command.bytes) ||
-        command.bytes !== command.blockCount * WEB_COOK_PAGE_BYTES
+        command.bytes < command.blockCount ||
+        command.bytes > command.blockCount * 786432
       )
         throw new RangeError("output credits must describe whole 256-KiB page blocks");
       if (
@@ -257,17 +260,21 @@ export class WebCookSessionProtocol {
         !Number.isInteger(event.pageId) ||
         event.pageId < 0 ||
         event.pageId === 0xffffffff ||
-        event.bytes.byteLength !== WEB_COOK_PAGE_BYTES ||
+        event.bytes.byteLength < 1 ||
+        event.bytes.byteLength > WEB_COOK_PAGE_BYTES ||
+        !(event.queryBytes instanceof ArrayBuffer) ||
+        event.queryBytes.byteLength < 64 ||
+        event.queryBytes.byteLength > 524288 ||
         event.decodedHash128.byteLength !== 16 ||
         event.decodedPageHash128.byteLength !== 16 ||
         this.#creditsBlocks < 1 ||
-        this.#creditsBytes < event.bytes.byteLength
+        this.#creditsBytes < event.bytes.byteLength + event.queryBytes.byteLength
       )
         return false;
       this.#creditsBlocks--;
-      this.#creditsBytes -= event.bytes.byteLength;
+      this.#creditsBytes -= event.bytes.byteLength + event.queryBytes.byteLength;
       this.#outstandingBlocks++;
-      this.#outstandingBytes += event.bytes.byteLength;
+      this.#outstandingBytes += event.bytes.byteLength + event.queryBytes.byteLength;
     }
     this.#events.push(event);
     this.#peakOutputBytes = Math.max(this.#peakOutputBytes, maxOutputBytes(this.#events));
@@ -294,7 +301,8 @@ export class WebCookSessionProtocol {
       !Number.isInteger(blockCount) ||
       blockCount < 0 ||
       !Number.isInteger(bytes) ||
-      bytes !== blockCount * WEB_COOK_PAGE_BYTES ||
+      bytes < blockCount ||
+      bytes > blockCount * 786432 ||
       blockCount > this.#outstandingBlocks ||
       bytes > this.#outstandingBytes
     )
@@ -319,7 +327,7 @@ export class WebCookSessionProtocol {
       outstandingOutputBlocks: this.#outstandingBlocks,
       outstandingOutputBytes: this.#outstandingBytes,
       peakOutputBytes: this.#peakOutputBytes,
-      droppedLateMessages: this.#droppedLateMessages,
+      droppedLateMessages: this.#droppedLateMessages
     });
   }
   private validateHeader(message: WebCookSessionHeader): void {
@@ -357,6 +365,10 @@ function validateBootstrapOptions(bootstrap: WebCookBootstrapOptions | undefined
     throw new RangeError("bootstrap maxSourceBytes must be a positive safe integer");
 }
 function maxOutputBytes(events: readonly WebCookEvent[]): number {
-  return events.reduce((sum, event) => sum + (event.type === "PageReady" ? event.bytes.byteLength : 0), 0);
+  return events.reduce(
+    (sum, event) =>
+      sum + (event.type === "PageReady" ? event.bytes.byteLength + event.queryBytes.byteLength : 0),
+    0
+  );
 }
 import { decodeGeometryProductDescriptorBinaryV1 } from "../../geometry-product/GeometryProductBinaryV1.js";

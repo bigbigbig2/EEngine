@@ -3,16 +3,17 @@ import { readFile, stat } from "node:fs/promises";
 import { resolve, relative } from "node:path";
 import type { Plugin } from "vite";
 // @ts-expect-error Offline Node tooling is intentionally plain ESM.
-import { scenePackageFiles } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
+import { verifyAssetRelease } from "../../../engine/tools/asset-package-planner.mjs";
 
 const assetRoute = "/integrated/dungeon-warkarma-texture-compression/assets/";
 
 /** The dungeon owns its assets in both development and static builds. */
 export function dungeonLocalModel(
   examplesRoot: string,
-  packages: readonly string[] = ["cooked", "playground-cooked"],
+  packages: readonly string[] = ["cooked", "playground-cooked"]
 ): Plugin {
   const root = resolve(examplesRoot, "integrated/dungeon-warkarma-texture-compression/assets");
+  const sourceRoot = resolve(examplesRoot, "assets/three/rendering-lab");
   // SCGI-10 validation may point at a generated cooked package under .local.
   // Keep that package outside the repository and mount it read-only only for
   // the development server; it is never emitted by a production build.
@@ -30,6 +31,7 @@ export function dungeonLocalModel(
         let source: string;
         let servingRoot = root;
         let relativeUrl = url.slice(assetRoute.length);
+        if (relativeUrl === "dungeon_warkarma.glb") servingRoot = sourceRoot;
         if (externalScgiRoot !== undefined && relativeUrl.startsWith(externalPrefix)) {
           servingRoot = externalScgiRoot;
           relativeUrl = relativeUrl.slice(externalPrefix.length);
@@ -85,11 +87,25 @@ export function dungeonLocalModel(
       });
     },
     async generateBundle() {
+      this.emitFile({
+        type: "asset",
+        fileName: assetRoute.slice(1) + "dungeon_warkarma.glb",
+        source: await readFile(resolve(sourceRoot, "dungeon_warkarma.glb"))
+      });
       for (const packageName of packages) {
-        const { files } = await scenePackageFiles(resolve(root, packageName));
+        const packageRoot = resolve(root, packageName);
+        const { files } = await verifyAssetRelease(packageRoot);
+        this.emitFile({
+          type: "asset",
+          fileName: assetRoute.slice(1) + packageName + "/release.json",
+          source: await readFile(resolve(packageRoot, "release.json"))
+        });
         for (const [uri, record] of files) {
-          this.emitFile({ type: "asset", fileName: assetRoute.slice(1) + packageName + "/" + uri,
-            source: await readFile(record.path) });
+          this.emitFile({
+            type: "asset",
+            fileName: assetRoute.slice(1) + packageName + "/" + uri,
+            source: await readFile(record.path)
+          });
         }
       }
     }

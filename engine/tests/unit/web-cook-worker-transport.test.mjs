@@ -34,7 +34,7 @@ test("Worker transport filters generations and forwards explicit transfer owners
   const worker = new FakeWorker();
   const transport = new WebCookWorkerTransport(worker, "cook", 3, 2);
   const command = {
-    protocolVersion: 1,
+    protocolVersion: 2,
     sessionId: "cook",
     sessionGeneration: 3,
     type: "OpenSource",
@@ -44,7 +44,7 @@ test("Worker transport filters generations and forwards explicit transfer owners
   transport.send(command, [block]);
   assert.strictEqual(worker.sent[0].transfer[0], block);
   worker.emit("message", {
-    protocolVersion: 1,
+    protocolVersion: 2,
     sessionId: "cook",
     sessionGeneration: 2,
     type: "Progress",
@@ -56,7 +56,7 @@ test("Worker transport filters generations and forwards explicit transfer owners
   const iterator = transport[Symbol.asyncIterator]();
   const pending = iterator.next();
   worker.emit("message", {
-    protocolVersion: 1,
+    protocolVersion: 2,
     sessionId: "cook",
     sessionGeneration: 3,
     type: "Progress",

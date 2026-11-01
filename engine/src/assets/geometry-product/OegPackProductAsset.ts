@@ -1,9 +1,9 @@
-import { OegPackV4Error, openOegPackV4, type OegPackV4, type RangeReadablePackV4 } from "../OegPackV4.js";
-import { MemoryRangeReadablePackV4, HttpRangeReadablePackV4 } from "../OegPackV4.js";
+import { OegPackV5Error, openOegPackV5, type OegPackV5, type RangeReadablePackV5 } from "../OegPackV5.js";
+import { MemoryRangeReadablePackV5, HttpRangeReadablePackV5 } from "../OegPackV5.js";
 import type {
   GeometryProductDescriptorV1,
   GeometryProductProviderV1,
-  GeometryProductRevisionSourceV1,
+  GeometryProductRevisionSourceV1
 } from "./GeometryProductV1.js";
 import { descriptorFromOegPack, OegPackProductProvider } from "./OegPackProductProvider.js";
 import { parseOegPackSceneManifestV4, type OegPackSceneManifestV4 } from "./OegPackSceneManifestV4.js";
@@ -57,7 +57,7 @@ export interface OegPackProductAssetEvidenceV1 {
  * quality pack.
  */
 export class OegPackProductAsset implements GeometryProductProviderV1 {
-  readonly #pack: OegPackV4;
+  readonly #pack: OegPackV5;
   readonly #descriptor: GeometryProductDescriptorV1;
   readonly #provider: OegPackProductProvider;
   readonly #source: InstrumentedRangeSource;
@@ -68,7 +68,7 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
   #workerEvidence: () => { ranges?: number; encodedBytes?: number } = () => ({});
 
   private constructor(
-    pack: OegPackV4,
+    pack: OegPackV5,
     descriptor: GeometryProductDescriptorV1,
     source: InstrumentedRangeSource,
     selectionKind: "http-range" | "memory",
@@ -147,7 +147,7 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
     const { source, selectionKind, defaultManifestUrl } = createSelectionSource(selection);
     let manifest: OegPackSceneManifestV4 | undefined;
     try {
-      const pack = await openOegPackV4(source, {
+      const pack = await openOegPackV5(source, {
         verifyPageSha256: options.verifyPageSha256,
         signal: options.signal
       });
@@ -159,8 +159,7 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
           typeof payload === "object" && payload !== null && "schema" in payload
             ? (payload as OegPackSceneManifestV4)
             : parseOegPackSceneManifestV4(payload as string | ArrayBuffer | Uint8Array);
-      }
-      else if (defaultManifestUrl !== undefined)
+      } else if (defaultManifestUrl !== undefined)
         manifest = parseOegPackSceneManifestV4(await fetchManifest(defaultManifestUrl, options.signal));
       return new OegPackProductAsset(
         pack,
@@ -172,9 +171,9 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
         options.verifyPageSha256 !== false
       );
     } catch (error) {
-      throw error instanceof OegPackV4Error
+      throw error instanceof OegPackV5Error
         ? error
-        : new OegPackV4Error(
+        : new OegPackV5Error(
             `OEGPACK Offline Product source failed: ${error instanceof Error ? error.message : String(error)}`
           );
     }
@@ -186,10 +185,10 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
   get manifest(): OegPackSceneManifestV4 | undefined {
     return this.#manifest;
   }
-  get pack(): OegPackV4 {
+  get pack(): OegPackV5 {
     return this.#pack;
   }
-  get source(): RangeReadablePackV4 {
+  get source(): RangeReadablePackV5 {
     return this.#source;
   }
 
@@ -242,7 +241,7 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
  */
 export function load_oegpack_product(
   selection: OegPackProductSourceSelectionV4,
-  options: OegPackProductAssetOptions = {},
+  options: OegPackProductAssetOptions = {}
 ): Promise<OegPackProductAsset> {
   return OegPackProductAsset.open(selection, options);
 }
@@ -253,35 +252,35 @@ function createSelectionSource(selection: OegPackProductSourceSelectionV4): {
   readonly defaultManifestUrl: string | undefined;
 } {
   if (!selection || typeof selection !== "object")
-    throw new OegPackV4Error("OEGPACK Product source selection must be an object");
+    throw new OegPackV5Error("OEGPACK Product source selection must be an object");
   if (selection.kind === "memory") {
     if (!(selection.bytes instanceof Uint8Array) && !(selection.bytes instanceof ArrayBuffer))
-      throw new OegPackV4Error("memory source selection requires bytes");
+      throw new OegPackV5Error("memory source selection requires bytes");
     return {
-      source: new InstrumentedRangeSource(new MemoryRangeReadablePackV4(selection.bytes)),
+      source: new InstrumentedRangeSource(new MemoryRangeReadablePackV5(selection.bytes)),
       selectionKind: "memory",
-      defaultManifestUrl: undefined,
+      defaultManifestUrl: undefined
     };
   }
   if (selection.kind === "http-range") {
     if (typeof selection.url !== "string" || selection.url.length === 0)
-      throw new OegPackV4Error("HTTP range source selection requires a URL");
+      throw new OegPackV5Error("HTTP range source selection requires a URL");
     const manifestUrl =
       selection.manifestUrl ??
       new URL("scene.oescene", new URL(selection.url, globalThis.location?.href ?? "http://localhost/")).href;
     return {
-      source: new InstrumentedRangeSource(new HttpRangeReadablePackV4(selection.url, selection.init)),
+      source: new InstrumentedRangeSource(new HttpRangeReadablePackV5(selection.url, selection.init)),
       selectionKind: "http-range",
-      defaultManifestUrl: manifestUrl,
+      defaultManifestUrl: manifestUrl
     };
   }
-  throw new OegPackV4Error("unsupported OEGPACK Product source selection");
+  throw new OegPackV5Error("unsupported OEGPACK Product source selection");
 }
 
-class InstrumentedRangeSource implements RangeReadablePackV4 {
+class InstrumentedRangeSource implements RangeReadablePackV5 {
   reads = 0;
   readBytes = 0;
-  constructor(readonly inner: RangeReadablePackV4) {}
+  constructor(readonly inner: RangeReadablePackV5) {}
   async read(byteOffset: bigint, byteLength: number, signal?: AbortSignal): Promise<ArrayBuffer> {
     const bytes = await this.inner.read(byteOffset, byteLength, signal);
     this.reads++;
@@ -292,7 +291,7 @@ class InstrumentedRangeSource implements RangeReadablePackV4 {
 
 async function fetchManifest(url: string, signal?: AbortSignal): Promise<ArrayBuffer> {
   const response = await fetch(url, { signal, headers: { "Accept-Encoding": "identity" } });
-  if (!response.ok) throw new OegPackV4Error(`failed to fetch scene.oescene (${response.status})`);
+  if (!response.ok) throw new OegPackV5Error(`failed to fetch scene.oescene (${response.status})`);
   return response.arrayBuffer();
 }
 

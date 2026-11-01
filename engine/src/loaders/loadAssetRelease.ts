@@ -1,0 +1,619 @@
+import { AssetRelease } from "../assets/AssetRelease.js";
+import { readImageTextureDirectory } from "../assets/ImageTextureProduct.js";
+import { ImageTextureSource } from "../assets/ImageTextureSource.js";
+import { instantiateMaterialProduct, type MaterialProduct } from "../assets/MaterialProduct.js";
+import { readInstanceProduct } from "../assets/InstanceProduct.js";
+import { MemoryRangeReadablePackV5, openOegPackV5, type OegPackV5 } from "../assets/OegPackV5.js";
+import { descriptorFromOegPack } from "../assets/geometry-product/OegPackProductProvider.js";
+import { cookedAssetPreparation } from "../assets/codec/CookedAssetPreparation.js";
+import { ModelAsset } from "../assets/ModelAsset.js";
+import { ModelDefinition } from "../assets/ModelDefinition.js";
+import { MemoryWebGeometryPageSpillStoreV1 } from "../assets/geometry-product/WebGeometryPageSpillStoreV1.js";
+import { InstanceSet } from "../scene/InstanceSet.js";
+import type { Scene } from "../scene/Scene.js";
+import type { VirtualGeometryGeometryProfile } from "../gpu/GpuRenderWorld.js";
+import type { GeometryProductRevisionSourceV1 } from "../assets/geometry-product/GeometryProductV1.js";
+import type { CookedGeometryRegistration, CookedRangeSpan } from "../assets/codec/CookedAssetProtocol.js";
+import { mat4Identity } from "../core/math/Mat4.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
+
+interface SceneProduct {
+  schema: "eengine-scene-product-v1";
+  material: string;
+  images: string[];
+  models: string[];
+  cellPages: string[];
+  cellCount: number;
+  placements: number;
+  sourcePlacements: number;
+  sourceTriangles: number;
+  bounds: number[];
+  source: {
+    path: string;
+    bytes: number;
+    sha256: string;
+    triangles: number;
+    meshes: number;
+    primitives: number;
+    materials: number;
+    textures: number;
+    images: number;
+  };
+  evidence: { qualityEvaluated: boolean; cookMode: string; runtimeGeometryCook: number };
+}
+interface ModelProduct {
+  schema: "eengine-model-product-v1";
+  geometry: string;
+  asset: number;
+  material: number;
+  profile: VirtualGeometryGeometryProfile;
+}
+interface GeometryProduct {
+  schema: "eengine-geometry-release-v1";
+  productId: string;
+  metadata: string;
+  pages: { geometry: string; query: string }[];
+}
+interface CellEntry {
+  key: string;
+  blob: string;
+  count: number;
+  bounds: number[];
+}
+interface CellProduct {
+  schema: "eengine-cell-product-v1";
+  key: string;
+  blocks: { model: number; blob: string; count: number }[];
+}
+
+/** CPU source/activation handle. Cells publish existing InstanceSets, never a
+ * second world or GPU owner. prepare/render/releaseScene remain Renderer work.
+ * Attachments retain image/source lifetimes until their last device consumer. */
+export class AssetReleaseScene {
+  readonly #abort = new AbortController();
+  readonly #images = new Map<string, ImageTextureSource>();
+  readonly #imageLoads = new Map<string, Promise<ImageTextureSource>>();
+  readonly #materialLoads = new Map<number, Promise<StandardMaterial>>();
+  readonly #materialInstances = new Map<number, StandardMaterial>();
+  readonly #materialUsers = new Map<number, number>();
+  readonly #imageUsers = new Map<string, number>();
+  readonly #imageCharges = new Map<string, number>();
+  #imageMetadataBytes = 0;
+  readonly #models = new Map<number, Promise<ModelAsset>>();
+  readonly #modelUsers = new Map<number, number>();
+  readonly #geometryUsers = new Map<string, number>();
+  readonly #geometryCharges = new Map<string, number>();
+  readonly #retirements = new Set<Promise<void>>();
+  readonly #retirementErrors: unknown[] = [];
+  #closing: Promise<void> | undefined;
+  #metadataBytes = 0;
+  readonly #geometry = new Map<string, Promise<{ product: GeometryProduct; pack: OegPackV5 }>>();
+  readonly #active = new Map<
+    string,
+    { scene: Scene; sets: InstanceSet[]; ids: Uint32Array[]; runtimeIds: Float64Array[]; models: number[] }
+  >();
+  readonly #epochs = new Map<string, number>();
+  readonly #activeIds = new Set<number>();
+  readonly #loading = new Map<string, Promise<void>>();
+  #closed = false;
+  private constructor(
+    readonly release: AssetRelease,
+    readonly product: SceneProduct,
+    readonly materialProduct: MaterialProduct
+  ) {}
+  get materials(): readonly StandardMaterial[] {
+    return [...this.#materialInstances].sort(([a], [b]) => a - b).map(([, material]) => material);
+  }
+
+  static async open(url: string, signal?: AbortSignal): Promise<AssetReleaseScene> {
+    const release = await AssetRelease.open(url, signal);
+    try {
+      const scene = await release.json<SceneProduct>(release.root.scene, 8 * 1024 ** 2, signal);
+      if (
+        scene.schema !== "eengine-scene-product-v1" ||
+        !Array.isArray(scene.models) ||
+        scene.models.length > 65536 ||
+        !Array.isArray(scene.images) ||
+        scene.images.length > 65536 ||
+        !Array.isArray(scene.cellPages) ||
+        scene.cellPages.length > 4096 ||
+        !Number.isSafeInteger(scene.placements) ||
+        scene.placements < 0 ||
+        scene.placements > 0xfffffffe
+      )
+        throw new Error("Invalid scene product domain/capacity");
+      const material = await release.json<MaterialProduct>(scene.material, 8 * 1024 ** 2, signal);
+      if (material.schema !== "eengine-material-product-v1" || material.instances.length > 65536)
+        throw new Error("Invalid Material Product");
+      return new AssetReleaseScene(release, scene, material);
+    } catch (error) {
+      release.close();
+      throw error;
+    }
+  }
+
+  async #material(index: number): Promise<StandardMaterial> {
+    this.#materialUsers.set(index, (this.#materialUsers.get(index) ?? 0) + 1);
+    let pending = this.#materialLoads.get(index);
+    if (!pending) {
+      pending = (async () => {
+        const instance = this.materialProduct.instances[index];
+        if (!instance) throw new Error("Model material index is out of range");
+        const table = this.materialProduct.bindings[instance.bindings];
+        if (!table) throw new Error("Material binding table missing");
+        const ids = [...new Set(table.flatMap((binding) => (binding.image === null ? [] : [binding.image])))];
+        if (ids.some((id) => !this.product.images.includes(id)))
+          throw new Error("Material references an undeclared scene image");
+        for (const id of ids) this.#imageUsers.set(id, (this.#imageUsers.get(id) ?? 0) + 1);
+        try {
+          for (const id of ids) {
+            let image = this.#imageLoads.get(id);
+            if (!image) {
+              image = (async () => {
+                const location = await this.release.location(id, this.#abort.signal);
+                const charge = location.bytes * 12;
+                if (this.#imageMetadataBytes + charge > 64 * 1024 ** 2)
+                  throw new RangeError(
+                    "Release Image CPU metadata exceeds 64MiB; reduce active image working set"
+                  );
+                this.#imageMetadataBytes += charge;
+                this.#imageCharges.set(id, charge);
+                try {
+                  const directory = readImageTextureDirectory(
+                    await this.release.read(id, 8 * 1024 ** 2, this.#abort.signal)
+                  );
+                  const locations = new Map();
+                  for (const item of directory.items)
+                    locations.set(item.sha256, await this.release.location(item.sha256, this.#abort.signal));
+                  this.#abort.signal.throwIfAborted();
+                  const source = ImageTextureSource.fromDirectory(id, this.release.url, directory, locations);
+                  this.#images.set(id, source);
+                  return source;
+                } catch (error) {
+                  this.#imageMetadataBytes -= charge;
+                  this.#imageCharges.delete(id);
+                  throw error;
+                }
+              })();
+              this.#imageLoads.set(id, image);
+              const owned = image;
+              void image.catch(() => {
+                if (this.#imageLoads.get(id) === owned) this.#imageLoads.delete(id);
+              });
+            }
+            await image;
+          }
+          const material = instantiateMaterialProduct(this.materialProduct, this.#images, [index])[0]!;
+          this.#materialInstances.set(index, material);
+          return material;
+        } catch (error) {
+          this.#releaseImages(ids);
+          throw error;
+        }
+      })();
+      this.#materialLoads.set(index, pending);
+      const owned = pending;
+      void pending.catch(() => {
+        if (this.#materialLoads.get(index) === owned) this.#materialLoads.delete(index);
+      });
+    }
+    try {
+      return await pending;
+    } catch (error) {
+      const users = (this.#materialUsers.get(index) ?? 1) - 1;
+      if (users) this.#materialUsers.set(index, users);
+      else this.#materialUsers.delete(index);
+      throw error;
+    }
+  }
+
+  #releaseImages(ids: readonly string[]): void {
+    for (const id of ids) {
+      const users = (this.#imageUsers.get(id) ?? 1) - 1;
+      if (users) this.#imageUsers.set(id, users);
+      else {
+        this.#imageUsers.delete(id);
+        this.#images.get(id)?.close();
+        this.#images.delete(id);
+        this.#imageLoads.delete(id);
+        this.#imageMetadataBytes -= this.#imageCharges.get(id) ?? 0;
+        this.#imageCharges.delete(id);
+      }
+    }
+  }
+
+  #releaseMaterial(index: number): void {
+    const users = (this.#materialUsers.get(index) ?? 1) - 1;
+    if (users) {
+      this.#materialUsers.set(index, users);
+      return;
+    }
+    this.#materialUsers.delete(index);
+    this.#materialInstances.delete(index);
+    this.#materialLoads.delete(index);
+    const instance = this.materialProduct.instances[index]!;
+    this.#releaseImages([
+      ...new Set(
+        this.materialProduct.bindings[instance.bindings]!.flatMap((binding) =>
+          binding.image === null ? [] : [binding.image]
+        )
+      )
+    ]);
+  }
+
+  #releaseGeometry(id: string): void {
+    const users = (this.#geometryUsers.get(id) ?? 1) - 1;
+    if (users) {
+      this.#geometryUsers.set(id, users);
+      return;
+    }
+    this.#geometryUsers.delete(id);
+    this.#geometry.delete(id);
+    this.#metadataBytes -= this.#geometryCharges.get(id) ?? 0;
+    this.#geometryCharges.delete(id);
+  }
+
+  async *cells(signal?: AbortSignal): AsyncGenerator<CellEntry> {
+    let count = 0;
+    for (const id of this.product.cellPages) {
+      const entries = await this.release.json<CellEntry[]>(id, 256 * 1024, signal);
+      if (!Array.isArray(entries) || entries.length > 256)
+        throw new Error("Cell directory page capacity exceeded");
+      for (const entry of entries) {
+        if (
+          typeof entry.key !== "string" ||
+          !Number.isSafeInteger(entry.count) ||
+          entry.count < 1 ||
+          entry.count > this.product.placements
+        )
+          throw new Error("Invalid cell directory entry");
+        count++;
+        yield entry;
+      }
+    }
+    if (count !== this.product.cellCount) throw new Error("Cell directory count mismatch");
+  }
+
+  async #model(index: number, signal: AbortSignal): Promise<ModelAsset> {
+    if (!Number.isInteger(index) || !this.product.models[index])
+      throw new Error("Cell references an undeclared model");
+    let pending = this.#models.get(index);
+    if (!pending) {
+      pending = (async () => {
+        const model = await this.release.json<ModelProduct>(
+          this.product.models[index]!,
+          256 * 1024,
+          this.#abort.signal
+        );
+        if (
+          model.schema !== "eengine-model-product-v1" ||
+          !this.materialProduct.instances[model.material] ||
+          !Number.isSafeInteger(model.asset) ||
+          model.asset < 0
+        )
+          throw new Error("Invalid Model Product binding");
+        this.#geometryUsers.set(model.geometry, (this.#geometryUsers.get(model.geometry) ?? 0) + 1);
+        let acquiredMaterial = false;
+        try {
+          let geometry = this.#geometry.get(model.geometry);
+          if (!geometry) {
+            geometry = (async () => {
+              const product = await this.release.json<GeometryProduct>(
+                model.geometry,
+                8 * 1024 ** 2,
+                this.#abort.signal
+              );
+              if (product.schema !== "eengine-geometry-release-v1")
+                throw new Error("Invalid geometry release product");
+              const location = await this.release.location(product.metadata, this.#abort.signal);
+              const charge = location.bytes * 6;
+              if (this.#metadataBytes + charge > 64 * 1024 ** 2)
+                throw new RangeError(
+                  "Release Geometry CPU metadata exceeds 64MiB; reduce active cell/model working set"
+                );
+              this.#metadataBytes += charge;
+              this.#geometryCharges.set(model.geometry, charge);
+              try {
+                const metadata = await this.release.read(
+                  product.metadata,
+                  64 * 1024 ** 2,
+                  this.#abort.signal
+                );
+                const pack = await openOegPackV5(new MemoryRangeReadablePackV5(metadata));
+                if (
+                  pack.header.productId !== product.productId ||
+                  product.pages.length !== pack.pages.length ||
+                  product.pages.some(
+                    (page, i) =>
+                      page.geometry !== pack.pages[i]!.geometry.blobId ||
+                      page.query !== pack.pages[i]!.query.blobId
+                  )
+                )
+                  throw new Error("Geometry release/Native descriptor identity mismatch");
+                return { product, pack };
+              } catch (error) {
+                this.#metadataBytes -= charge;
+                this.#geometryCharges.delete(model.geometry);
+                throw error;
+              }
+            })();
+            this.#geometry.set(model.geometry, geometry);
+            const owned = geometry;
+            void geometry.catch(() => {
+              if (this.#geometry.get(model.geometry) === owned) this.#geometry.delete(model.geometry);
+            });
+          }
+          const { product, pack } = await geometry;
+          if (model.asset >= pack.assets.length) throw new Error("Model geometry asset is out of bounds");
+          const descriptor = descriptorFromOegPack(pack),
+            preparation = cookedAssetPreparation(),
+            owner = this;
+          const provider = {
+            async *revisions(sourceSignal?: AbortSignal) {
+              const session = preparation.openSession(),
+                controller = new AbortController();
+              const registration: CookedGeometryRegistration = {
+                descriptor,
+                pages: pack.pages,
+                groups: pack.groups,
+                formats: pack.vertexFormats,
+                url: owner.release.url,
+                init: {},
+                verifyPageSha256: true
+              };
+              let released = false;
+              const source: GeometryProductRevisionSourceV1 = {
+                descriptor,
+                replayable: true,
+                readPage: async (id, readSignal) => (await source.readPages!([id], readSignal))[0]!,
+                readPages: async (ids, readSignal, priority = 0) => {
+                  if (released || ids.length > 64)
+                    throw new Error("Geometry source released/batch too large");
+                  const combined = AbortSignal.any([
+                    controller.signal,
+                    owner.#abort.signal,
+                    ...(sourceSignal ? [sourceSignal] : []),
+                    ...(readSignal ? [readSignal] : [])
+                  ]);
+                  const locations: NonNullable<CookedRangeSpan["locations"]>[number][] = [];
+                  for (const id of Array.from(ids)) {
+                    const page = product.pages[id];
+                    if (!page) throw new Error("Undeclared geometry page");
+                    const g = await owner.release.location(page.geometry, combined),
+                      q = await owner.release.location(page.query, combined);
+                    const adjacent =
+                      g.uri === q.uri && BigInt(g.offset) + BigInt(g.bytes) === BigInt(q.offset);
+                    locations.push({
+                      pageId: id,
+                      url: g.uri,
+                      offset: g.offset,
+                      bytes: g.bytes + q.bytes,
+                      ...(adjacent ? {} : { queryUrl: q.uri, queryOffset: q.offset, geometryBytes: g.bytes })
+                    });
+                  }
+                  return preparation.readGeometry(session, registration, ids, combined, priority, locations);
+                },
+                release() {
+                  if (!released) {
+                    released = true;
+                    controller.abort();
+                    preparation.closeSession(session);
+                  }
+                }
+              };
+              yield source;
+            }
+          };
+          const material = await this.#material(model.material);
+          acquiredMaterial = true;
+          const definition = new ModelDefinition({
+            nodes: [{ id: 0, parentId: null, localMatrix: mat4Identity() }],
+            primitives: [{ nodeId: 0, geometryIndex: model.asset, materialSlot: 0, flags: 7 }],
+            materials: [
+              {
+                materialIndex: 0,
+                alphaMode:
+                  material.transparency_mode === 1
+                    ? "MASK"
+                    : material.transparency_mode === 2
+                      ? "BLEND"
+                      : "OPAQUE",
+                doubleSided: material.draw_side === 1,
+                baseColorFactor: [1, 1, 1, 1],
+                metallicFactor: 1,
+                roughnessFactor: 1,
+                emissiveFactor: [0, 0, 0],
+                alphaCutoff: 0.5,
+                unlit: material.is_unlit
+              }
+            ]
+          });
+          return ModelAsset.from(definition, {
+            store: new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 32 * 1024 ** 2 }),
+            task: { provider, finish: async () => {}, release: () => {} },
+            mapProduct: async () => ({
+              materials: [material],
+              profiles: pack.assets.map(() => model.profile)
+            }),
+            release: () => {
+              this.#releaseMaterial(model.material);
+              this.#releaseGeometry(model.geometry);
+            }
+          });
+        } catch (error) {
+          if (acquiredMaterial) this.#releaseMaterial(model.material);
+          this.#releaseGeometry(model.geometry);
+          throw error;
+        }
+      })();
+      this.#models.set(index, pending);
+      pending.catch(() => {
+        if (this.#models.get(index) === pending) this.#models.delete(index);
+      });
+    }
+    const model = await pending;
+    signal.throwIfAborted();
+    return model;
+  }
+
+  async activateCell(entry: CellEntry, scene: Scene, signal?: AbortSignal): Promise<void> {
+    if (this.#closed) throw new Error("Release scene closed");
+    if (this.#active.has(entry.key) || this.#loading.has(entry.key))
+      throw new Error("Cell already active or loading");
+    const epoch = (this.#epochs.get(entry.key) ?? 0) + 1;
+    this.#epochs.set(entry.key, epoch);
+    const pending = (async () => {
+      const combined = AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]);
+      const cell = await this.release.json<CellProduct>(entry.blob, 1024 * 1024, combined);
+      if (
+        cell.schema !== "eengine-cell-product-v1" ||
+        cell.key !== entry.key ||
+        cell.blocks.length > 65536 ||
+        cell.blocks.reduce((sum, block) => sum + block.count, 0) !== entry.count
+      )
+        throw new Error("Cell product domain mismatch");
+      const sets: InstanceSet[] = [],
+        ids: Uint32Array[] = [],
+        runtimeIds: Float64Array[] = [],
+        models: number[] = [],
+        identities = new Set<number>();
+      let publishing = false;
+      try {
+        for (const block of cell.blocks) {
+          const input = readInstanceProduct(await this.release.read(block.blob, 512 * 1024, combined));
+          if (input.ids.length !== block.count) throw new Error("Cell instance count mismatch");
+          for (const id of input.ids) {
+            if (id >= this.product.placements || identities.has(id))
+              throw new Error("Cell stable identity collision");
+            identities.add(id);
+          }
+          this.#modelUsers.set(block.model, (this.#modelUsers.get(block.model) ?? 0) + 1);
+          models.push(block.model);
+          const model = await this.#model(block.model, combined),
+            set = new InstanceSet(model, { maxInstances: 4096 });
+          sets.push(set);
+          ids.push(input.ids);
+          runtimeIds.push(set.addMany(input.matrices, input.flags));
+        }
+        combined.throwIfAborted();
+        if (this.#closed || this.#epochs.get(entry.key) !== epoch)
+          throw new Error("Cell activation retired during IO");
+        if (
+          this.#activeIds.size + identities.size > 1_048_576 ||
+          [...identities].some((id) => this.#activeIds.has(id))
+        )
+          throw new RangeError("Active cell placement capacity/collision");
+        publishing = true;
+        for (const id of identities) this.#activeIds.add(id);
+        scene.add(...sets);
+        this.#active.set(entry.key, { scene, sets, ids, runtimeIds, models });
+      } catch (error) {
+        if (publishing) {
+          scene.remove(...sets);
+          for (const id of identities) this.#activeIds.delete(id);
+        }
+        for (const set of sets) set.dispose();
+        for (const model of models) this.#releaseModel(model);
+        throw error;
+      }
+    })();
+    this.#loading.set(entry.key, pending);
+    try {
+      await pending;
+    } finally {
+      if (this.#loading.get(entry.key) === pending) this.#loading.delete(entry.key);
+    }
+  }
+  deactivateCell(key: string): void {
+    this.#epochs.set(key, (this.#epochs.get(key) ?? 0) + 1);
+    const active = this.#active.get(key);
+    if (active) {
+      active.scene.remove(...active.sets);
+      for (const ids of active.ids) for (const id of ids) this.#activeIds.delete(id);
+      for (const set of active.sets) set.dispose();
+      for (const model of active.models) this.#releaseModel(model);
+      this.#active.delete(key);
+    }
+  }
+  #releaseModel(index: number): void {
+    const users = (this.#modelUsers.get(index) ?? 1) - 1;
+    if (users) {
+      this.#modelUsers.set(index, users);
+      return;
+    }
+    this.#modelUsers.delete(index);
+    const pending = this.#models.get(index);
+    this.#models.delete(index);
+    if (!pending) return;
+    const retired = pending
+      .then(
+        async (model) => {
+          model.release();
+          await model.released;
+        },
+        () => {}
+      )
+      .finally(() => this.#retirements.delete(retired));
+    this.#retirements.add(retired);
+    void retired.catch((error) => {
+      this.#retirementErrors.push(error);
+    });
+  }
+  /** Stable source ID -> current InstanceSet handle; IDs survive storage/repack,
+   * while runtime handle generations correctly change after cell retirement. */
+  placements(key: string): readonly { sourceId: number; source: InstanceSet; id: number }[] {
+    const cell = this.#active.get(key);
+    if (!cell) return [];
+    return cell.ids.flatMap((ids, block) =>
+      Array.from(ids, (sourceId, row) => ({
+        sourceId,
+        source: cell.sets[block]!,
+        id: cell.runtimeIds[block]![row]!
+      }))
+    );
+  }
+  close(): Promise<void> {
+    return (this.#closing ??= this.#close());
+  }
+  async #close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#abort.abort();
+    for (const key of [...this.#active.keys()]) this.deactivateCell(key);
+    await Promise.allSettled(this.#loading.values());
+    await Promise.allSettled(this.#materialLoads.values());
+    await Promise.allSettled(this.#imageLoads.values());
+    const models = await Promise.allSettled(this.#models.values());
+    for (const model of models) if (model.status === "fulfilled") model.value.release();
+    await Promise.all(
+      models.flatMap((model) => (model.status === "fulfilled" ? [model.value.released] : []))
+    );
+    await Promise.allSettled(this.#retirements);
+    for (const source of this.#images.values()) source.close();
+    this.#images.clear();
+    this.#imageLoads.clear();
+    this.#imageCharges.clear();
+    this.#imageMetadataBytes = 0;
+    this.release.close();
+    if (this.#retirementErrors.length)
+      throw new AggregateError(this.#retirementErrors, "Asset release Model retirement failed");
+  }
+  evidence() {
+    return {
+      cells: this.#active.size,
+      loading: this.#loading.size,
+      models: this.#models.size,
+      geometryMetadataBytes: this.#metadataBytes,
+      imageMetadataBytes: this.#imageMetadataBytes,
+      retiringModels: this.#retirements.size,
+      instances: [...this.#active.values()].reduce(
+        (sum, entry) => sum + entry.sets.reduce((n, set) => n + set.count, 0),
+        0
+      ),
+      ...this.release.evidence()
+    };
+  }
+}
+
+export const loadAssetRelease = (url: string, signal?: AbortSignal): Promise<AssetReleaseScene> =>
+  AssetReleaseScene.open(url, signal);

@@ -1,3 +1,5 @@
+import { copyImagePayloadBinding } from "./ImageTexturePayload.js";
+import { imagePlaneConstant } from "./ImageTextureProduct.js";
 import {
   checkedImageInteger,
   validateImageTextureDirectory,
@@ -12,7 +14,15 @@ export const IMAGE_PAGE_MAX_OWNERS = 16;
 const pageSources = new WeakMap<ImagePagePlan, ImageTextureDirectory>();
 const tailLevels = new WeakSet<ImageTailLevel>();
 // Preserve the established protected-tail packing, including block-aligned gutters.
-const tailOrigins = [[0, 0], [80, 0], [0, 80], [32, 80], [56, 80], [76, 80], [96, 80]] as const;
+const tailOrigins = [
+  [0, 0],
+  [80, 0],
+  [0, 80],
+  [32, 80],
+  [56, 80],
+  [76, 80],
+  [96, 80]
+] as const;
 
 export interface ImageTailLevel {
   readonly page: ImagePagePlan;
@@ -58,6 +68,7 @@ export class ImageTexturePages {
   ) {
     validateImageTextureDirectory(directory);
     this.directory = structuredClone(directory);
+    copyImagePayloadBinding(directory, this.directory);
     for (const plane of this.directory.planes) {
       Object.freeze(plane.constants);
       Object.freeze(plane.alphaScales);
@@ -73,7 +84,7 @@ export class ImageTexturePages {
     checkedImageInteger(maxIndexBytes, 4, 32 * 1024 * 1024);
     let bytes = 0;
     for (let plane = 0; plane < directory.planes.length; plane++) {
-      if (directory.planes[plane]!.mode !== "virtual") {
+      if (directory.planes[plane]!.mode !== "virtual" || imagePlaneConstant(directory.planes[plane]!)) {
         continue;
       }
       for (let mip = 0; mip < directory.mipCount; mip++) {
@@ -172,7 +183,9 @@ export class ImageTexturePages {
       if (!origin) {
         throw new RangeError("Protected image tail exceeds its finite slot packing");
       }
-      const level = Object.freeze({ page, origin,
+      const level = Object.freeze({
+        page,
+        origin,
         width: Math.ceil((page.logicalWidth + 16) / 4) * 4,
         height: Math.ceil((page.logicalHeight + 16) / 4) * 4
       });

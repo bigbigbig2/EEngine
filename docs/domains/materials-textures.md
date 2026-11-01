@@ -12,6 +12,13 @@ verifies:
     - engine/src/assets/ImageTextureSource.ts
     - engine/src/assets/ImageTexturePages.ts
     - engine/src/assets/PcMaterialTextures.ts
+    - engine/src/assets/ImageTextureProduct.ts
+    - engine/src/assets/ImageTexturePayload.ts
+    - engine/src/assets/MaterialProduct.ts
+    - engine/tools/cook-offline-scene.mjs
+    - engine/tools/exact-mask-transport.mjs
+    - engine/tests/contract/offline-cook-semantics.test.mjs
+    - engine/tests/oracle/offline-material-alpha-gpu.mjs
     - engine/src/assets/codec
     - engine/src/assets/web-cook/WebCookSceneSource.ts
     - engine/src/loaders/gltf
@@ -35,15 +42,21 @@ verifies:
 
 2026-10-20：本页只记录当前源码ownership，不代表最终集成通过或性能资格。唯一目标和阶段要求由[文档导航](../README.md)指向的设计/执行决定；不再把旧BC网络产品事实写成当前实现。
 
-普通与VT共用schema4图片目录和`ImageTextureSource`。目录/recipe/来源身份、逻辑mip、semantic/target、image/exact item由`ImageTextureProduct`定义；`ImageTexturePages`拥有immutable空间索引和完整页依赖。`Texture.fromImageSource`是cooked纹理入口，不再提供旧Product/tiled factory。source只拥有准备session，不创建长期GPU资源，close退休其CPU工作。
+普通与VT共用schema5图片目录和`ImageTextureSource`。目录/recipe/来源身份、逻辑mip、semantic/target、image/exact Blob由`ImageTextureProduct`定义；位置由`ImageTexturePayload`绑定source，`ImageTexturePages`拥有immutable空间索引和完整页依赖。`Texture.fromImageSource`是cooked纹理入口。source只拥有准备session，不创建长期GPU资源，close退休其CPU工作。稳定产品合同见[Asset Release V2](../specs/offline-asset-release-v2.md)。
 
-`CookedAssetPreparation`和现有`AssetWorkerPool`统一拥有IO、Worker、credit和image/exact receipt；不另建图片线程池。离线工具从canonical生成AVIF，合法Web输入经新冷导入成为图片item；canonical重采样和KTX冷输入解码是新链依赖，不是最终BC产品直接上传。几何已切为OEGPACK4/source-exact SoA4与Worker协议6，Zstd完整decoder由同一准备链按需加载，不保留旧几何ABI入口。
+2026-11-02：全消费mip常量plane不存payload、不分配/上传texture，由冷native图编译折叠；live R/RG分别走原BC4/BC5，logical channelMap在图编译恢复。exact保留bit-exact R8，constant/raw/Zstd独立选择，复用既有Zstd WASM；图片item Worker协议7、几何仍6。interior与sampler/address分离，VT view按真实border地址区分身份；本地import view保留原payload/session寿命。`MaterialProduct`分别intern Definition/F32参数/texture binding/sampler/transform，Standard实例仍可修改原参数，custom仍是原AppearanceGraph，没有新VM。实际检查及资格边界只读[执行§18](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p1-release-results)。
+
+`CookedAssetPreparation`和现有`AssetWorkerPool`统一拥有IO、Worker、credit和image/exact receipt；不另建图片线程池。离线工具从canonical生成AVIF，合法Web输入经新冷导入成为图片item；canonical重采样和KTX冷输入解码是新链依赖，不是最终BC产品直接上传。几何已切为OEGPACK5/Query4/source-exact SoA4与Worker协议6，Zstd完整decoder由同一准备链按需加载，不保留旧几何ABI入口。
 
 `ImageTextureTranscoder`只记录原Spark选定BC7 RGB/RGBA、BC5 RG、BC4 R及exact copy，拥有按设备epoch的pipeline和有限input/scratch；`ImageTexturePageAssembly`装配唯一decoded owner到物理页。scene隐藏批次由`RendererCore`原owner提交，最终scene command发布完整必需域；正常frame不为转码增加独立submit。Spark shader由显式kernel source提供，本地evaluation不等于公开生产再分发授权，未将原shader复制进公开vendor/dist。
 
 `TextureResidency`是普通长期array/layer、handle、neutral层、refcount与fence退休owner；mandatory图片和完整resident exact coverage先隐藏准备，再沿scene事务发布。BC5在Native sample边界重建Z，provided XYZ/moment与之区分；padded物理尺寸不改变源逻辑尺寸，`image_texture_sampling`按逐层逻辑域过滤。
 
 2026-10-21：exact coverage只对masked coverage成立。标准appearance graph无条件输出alpha，因此不能仅凭base sample的readMask bit8判断coverage；cook与runtime统一按`compileCanonicalMaterial(...).coverage === "masked"`请求/要求exact R8。OPAQUE材质不再生成或要求常量R8 plane，颜色plane回到runtime mip；BLEND同理。该修正消除了hello固定Q80基线的6.99MB常量alpha，并使cook与runtime合同一致。
+
+2026-11-01：`materialExactAlphaLeaves`进一步按MASK的真实alpha输出闭包确定exact请求；specular等普通shading A不再仅因同材质为MASK就附带R8。`texture_specular`及live A的linear graph使用新`data-rgba`，canonical保留A、AVIF为linear 444/10-bit、冷GPU编码复用完整BC7 RGBA，最终为`bc7-rgba-unorm`。数据A沿线性mip合同，不套opacity颜色加权；旧data-rgb不能服务live A，要求recook。普通shading A遵守High合同，不声明bit-exact；RGB驱动custom coverage未新增exact能力。
+
+普通glTF、GLB Catalog与Offline共用`gltfTextureSourceIndex`：Basis→WebP→普通source，已声明的优先source非法则拒绝。Offline新增对既有受限KTX2 canonical importer的复用，注入本地资源读取、保持decoder hash/容量校验和作者mips；PNG/JPEG/WebP仍用Sharp。不是direct BC网络传输或任意KTX支持。以上源码与必要检查详见[Offline执行§16](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p0-2-results)。此前hello修复记录不证明当前磁盘快照已重Cook；P0-1只读现存快照仍测得6,990,505B常量exact项，需重新生成/后续DCE，不能把历史改动与该快照重复计作节省。
 
 `VirtualTextureResidency`唯一拥有页表、format atlas、protected tail、主/query需求、父级闭包、pending、victim/eviction/rescue及mapping/退休；`VirtualTextureFeedback`保留延迟wanted/used/union和overflow恢复。新图片lease经GPU装配/编码进入真实slot/layer，不再下载最终BC+Zstd纹理页。VT同源尾层和普通exact plane沿现有材质publication接线；全部实际组合语义留最终集成验证，不据源码接线宣称画面通过。
 
@@ -68,3 +81,5 @@ Environment/HDR/IBL及其GPUTextureManager/MipmapGenerator保持各自真实owne
 ## 来源与验证导航
 
 来源pin、license、具体函数与移植/本地glue差异见[来源账本](../porting/renderer.md#extreme-web-asset-compression-2026-10-20)。实际已运行与未运行结果只读[当前执行§12](../implementation/eengine-extreme-web-asset-compression-execution-2026-10.md#12-本轮p准备记录与后续实施结果)；历史纹理/VT执行记录不约束当前owner或要求恢复旧ABI。当前设计见[极致资产压缩](../design/eengine-extreme-web-asset-compression-2026-10.md)，全局不变量见[V4母稿](../architecture/native-shading.md)。
+
+2026-11-02 P2：exact R8仅增加原Zstd levels9/15/19逐owner选小，frame/checksum/window与bit-exact R8合同不变；tiny/noise可保持raw。direct BC、UASTC、XUBC7与XUASTC只在offline实验host比较，当前High失败或总成本不支持新production codec；Image5继续原AVIF→原GPU BC路径。owner/cell/tail不改全局默认，完整High search继续决定。结果与限制见[统一执行§19](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p2-results)。

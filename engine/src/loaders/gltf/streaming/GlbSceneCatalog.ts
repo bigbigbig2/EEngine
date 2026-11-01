@@ -1,5 +1,6 @@
 import { readGlbAccessorValues } from "../../../assets/web-cook/gltf/GlbPrimitiveCanonicalizer.js";
 import { mat4FromTRS } from "../../../core/math/Mat4.js";
+import { gltfTextureSourceIndex } from "../GltfTextureSource.js";
 import { instanceShadowFlagsFromExtras } from "../../../core/InstanceShadowSemantics.js";
 import type { GlbRangeReadableSource } from "./GlbRangeSource.js";
 
@@ -939,10 +940,7 @@ function textureSlot(
 function textureInfos(document: GltfCatalogDocument): readonly GlbCookTextureInfo[] {
   return Object.freeze(
     (document.textures ?? []).map((texture, index) => {
-      const source =
-        texture.extensions?.KHR_texture_basisu?.source ??
-        texture.extensions?.EXT_texture_webp?.source ??
-        texture.source;
+      const source = gltfTextureSourceIndex(texture, (document.images ?? []).length);
       if (!Number.isSafeInteger(source) || (source as number) < 0) {
         throw new Error(`GLB texture ${index} source is invalid`);
       }

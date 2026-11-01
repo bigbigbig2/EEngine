@@ -14,11 +14,11 @@ Owners: Web Runtime Cooker、Offline/OEGPACK adapter、geometry admission owner
 
 ## Version/Compatibility
 
-本规范定义 Producer 与 Geometry Runtime 之间的逻辑合同，不规定 Cooker 的源码、算法、线程模型、缓存容器或文件布局。V1 仅接受 runtime profile `eengine-vg-v3-soa4-query3`；新增 page、vertex 或 hierarchy 布局必须使用新的 profile id，并在 consumer 存在后更新本规范。
+本规范定义 Producer 与 Geometry Runtime 之间的逻辑合同，不规定 Cooker 的源码、算法、线程模型、缓存容器或文件布局。V1 仅接受 runtime profile `eengine-vg-v4-soa4-query4`；新增 page、vertex 或 hierarchy 布局必须使用新的 profile id，并在 consumer 存在后更新本规范。
 
-V1 profile 复用 [OEGPACK V4](./oegpack-v4.md) 的 decoded Group/Meshlet payload、AssetRecord、HierarchyNode、GroupDirectory 和 VertexFormat 布局，但不包含 OEGPACK header、compressed offset、codec、CRC 或文件 hash。OEGPACK 只是该 profile 的一个 source adapter。
+V1 profile 复用 [OEGPACK V5](./oegpack-v5.md) 的 decoded Group/Meshlet payload、AssetRecord、HierarchyNode、GroupDirectory 和 VertexFormat 布局，但不包含 OEGPACK header、compressed offset、codec、CRC 或文件 hash。OEGPACK 只是该 profile 的一个 source adapter。
 
-当前cook profile为 `static-pbr-soa-f32-v8`，WASM输入ABI7；recipe参与内容identity。Group flags只接受bits0–5，旧serialized continuity bits6/7必须拒绝并要求recook，不保兼容decoder。删除的是无runtime reader的64B/triangle尾部，cook内部seam/lineage/error/attribute质量数学仍保留；当前Product schema3/binary3/profile4，旧schema2及交错页明确拒绝。实际原子producer/consumer切换与验证见[V4执行§8.4.1](../implementation/eengine-v4-native-shading-execution-2026-10.md#841-g22-实施结果与停止边界2026-10-08)。
+当前cook profile为 `static-pbr-soa-f32-v8`，WASM输入ABI8；recipe参与内容identity。Group flags只接受bits0–5，旧serialized continuity bits6/7必须拒绝并要求recook，不保兼容decoder。已退休的是无runtime reader的64B/triangle尾部，cook内部seam/lineage/error/attribute质量数学仍保留；当前Product schema4/binary4/profile5，旧schema及交错页明确拒绝。当前分页Query与有效prefix的原子producer/consumer切换见[统一Offline执行§17](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p1-results)；此前continuity退休结果保留在[V4执行§8.4.1](../implementation/eengine-v4-native-shading-execution-2026-10.md#841-g22-实施结果与停止边界2026-10-08)。
 
 本 spec 冻结字段、作用域、状态和校验语义。跨 Worker 的二进制 descriptor transport 使用下述 `GeometryProductDescriptorBinaryV1`；任何 producer 必须生成 canonical offsets，Runtime 必须拒绝 alias、越界、非零 reserved 和 trailing bytes。WASM mirror 与 golden oracle 仍是 candidate gate。
 
@@ -46,7 +46,7 @@ V1 的几何生产算法必须以用户提供的本地 Nyx 只读快照为来源
 | `MiniEngine/Model/ModelConvert.cpp` | `8bdf016e0f36e70f0c1aa46d679ab0e1b4f57ea30e0748a6549675620cc8a059` | glTF scene/material/mesh ownership and cook assembly |
 | `MiniEngine/Model/MeshletStructs.h` | `1edfaa25d2e12067b98d93599142b110e2509be96471fa09a00b029484ef9b23` | Group/Meshlet/Hierarchy semantic fields and invariants |
 
-V1 生产者必须逐项保留 Nyx 的 position-remap topology、material-domain boundary、same-LOD grouping、seam/attribute protection locks、attribute-aware simplification 与显式 fallback flag、coarse `refineGroup`、parent/error monotonicity、conservative bounds、per-LOD/top BVH、page-local payload、bootstrap/legal cut 和 fixed-page independence。允许将 C++ 翻译为 WASM 或改变内存/任务编排；不允许以均匀 LOD、独立自研 decimator、扁平 BVH、只生成 LOD0 或删除任一上述阶段来满足本 spec。
+V1 生产者必须逐项保留 Nyx 的 position-remap topology、material-domain boundary、same-LOD grouping、seam/attribute protection locks、attribute-aware simplification 与显式 fallback flag、coarse `refineGroup`、parent/error monotonicity、conservative bounds、per-LOD/top BVH、page-local payload、bootstrap/legal cut 和 bounded logical-page independence。允许将 C++ 翻译为 WASM 或改变内存/任务编排；不允许以均匀 LOD、独立自研 decimator、扁平 BVH、只生成 LOD0 或删除任一上述阶段来满足本 spec。
 
 每个 producer 的实现记录必须包含 Nyx function map、保留不变量、engine/WASM 差异、license/notice、differential corpus 和 negative corpus。Web 与 Offline 输出可以有不同 ProductID/PageID/参数/字节，但必须分别证明相同 Nyx 算法不变量和本 spec conformance。
 
@@ -99,7 +99,7 @@ Scene publication 在分配资源前检查 u32、r32 winner 24-bit work-slot nam
 | `recipeHash` | canonical producer recipe 的 SHA-256 |
 | `sourceIdentityKind` | `content-sha256`、`strong-http-validator` 或 `session` |
 | `sourceIdentityHash` | 对应 identity 的 32-byte hash；`session` 值只在本次加载稳定 |
-| `runtimeProfile` | V1 固定为 `eengine-vg-v3-soa4-query3` |
+| `runtimeProfile` | V1 固定为 `eengine-vg-v4-soa4-query4` |
 
 同一 producer identity、source identity、recipe hash、runtime profile、product scope、ProductID 和 revision 必须得到 byte-identical descriptor、PageID 顺序、activation cut 与 decoded page hash。无法保证确定性的并行算法必须改变 producer version 或 identity，不能复用同一 cache key。`session` identity 不承诺跨加载复用 ProductID 或持久 cache，但同一 CookSession 的多个 Product partition 必须由 scope 隔离，同一 partition 的多个 revision 必须保持其 ProductID 语义稳定。
 
@@ -108,7 +108,8 @@ Scene publication 在分配资源前检查 u32、r32 winner 24-bit work-slot nam
 `GeometryProductDescriptorV1` 至少包含：
 
 ```text
-schemaVersion = 1
+schemaVersion = 4
+queryIndex: bounded authenticated Query4 root
 productId: bytes[32]
 revision: u32
 replaces: optional(ProductID + revision)
@@ -116,7 +117,7 @@ producerKind / producerId / producerVersion
 sourceIdentityKind: enum
 sourceIdentityHash: bytes[32]
 recipeHash: bytes[32]
-runtimeProfile = "eengine-vg-v3-soa4-query3"
+runtimeProfile = "eengine-vg-v4-soa4-query4"
 decodedPageBytes = 262144
 assetRecords: byte array, stride 128
 rootNodeIds: u32 array
@@ -135,8 +136,8 @@ activationPageIds: sorted unique u32 array
 | 0 | `u8[16]` | page identity 前 128 bit（由 Group payload 上卷，见下） |
 | 16 | `u32` | first GroupID |
 | 20 | `u32` | group count |
-| 24 | `u32` | flags；V1 必须为 0 |
-| 28 | `u32` | reserved；必须为 0 |
+| 24 | `u32` | effective decoded prefix bytes，1…262144 |
+| 28 | `u32` | flags；bit0为bootstrap，其余0 |
 
 `GeometryProductPageRecordV1` 的 page identity 由该页承载的 Group payload 按 GroupID 升序的确定性上卷得出，而不是由整页 bytes 单独决定。上卷输入为每个 Group 的 GroupID、payload 字节数与 payload 摘要，按 GroupID 严格升序排列；GroupID 非升序、重复或缺失时必须拒绝。上卷算法必须是可复现的固定算法并冻结在 producer version 中。
 
@@ -151,10 +152,10 @@ activationPageIds: sorted unique u32 array
 | Byte | 类型 | 字段 |
 | ---: | --- | --- |
 | 0 | `u32` | magic = `0x5047454f` |
-| 4 | `u32` | transport version = 3 |
-| 8 | `u32` | header bytes = 256 |
+| 4 | `u32` | transport version = 4 |
+| 8 | `u32` | header bytes = 272 |
 | 12 | `u32` | total bytes |
-| 16 | `u32` | runtime profile；SoA4 = 4 |
+| 16 | `u32` | runtime profile；SoA4/Query4 = 5 |
 | 20 | `u32` | producer kind；web-runtime = 1，offline-native = 2 |
 | 24 | `u32` | source identity kind；content-sha256 = 1，strong-http-validator = 2，session = 3 |
 | 28 | `u32` | flags；bit 0 = has replacement，bits 1..31 = 0 |
@@ -170,9 +171,9 @@ activationPageIds: sorted unique u32 array
 | 192..223 | `u8[32]` | recipe hash |
 | 224..255 | `u8[32]` | replaces ProductID；无 replacement 时必须全 0 |
 
-Canonical section 顺序固定为 `assetRecords -> rootNodeIds -> hierarchyNodes -> groupDirectory -> pageRecords -> bootstrapPageIds -> vertexFormats -> activationPageIds -> producerId -> producerVersion -> querySection`；每段结束向 16 byte 对齐。count 乘 stride、offset 加 byte length 和最终总长度均须以防溢出的方式验证。Transport decode 后仍必须运行完整 `GeometryProductDescriptorV1` validator；binary validation 不能替代跨表/tree/activation 校验。
+Canonical section 顺序固定为 `assetRecords -> rootNodeIds -> hierarchyNodes -> groupDirectory -> pageRecords -> bootstrapPageIds -> vertexFormats -> activationPageIds -> producerId -> producerVersion -> queryIndex`；每段结束向 16 byte 对齐。count 乘 stride、offset 加 byte length 和最终总长度均须以防溢出的方式验证。Transport decode 后仍必须运行完整 `GeometryProductDescriptorV1` validator；binary validation 不能替代跨表/tree/activation 校验。
 
-descriptor 中的 V3-compatible table 必须通过 OEGPACK V4 的范围、树、Group、payload 和 vertex-format 不变量。Page record 的 Group range 必须连续、互不重叠并与 GroupDirectory 中的 PageID 一致。所有 PageID 都必须有且仅有一个 page record。AssetRecord 的 bootstrap range 引用 `bootstrapPageIds`；该表保留 per-asset range/order，元素必须合法且对应 asset 的可绘制 cut。
+descriptor 中的 V3-compatible table 必须通过 OEGPACK V5 的范围、树、Group、payload 和 vertex-format 不变量。Page record 的 Group range 必须连续、互不重叠并与 GroupDirectory 中的 PageID 一致。所有 PageID 都必须有且仅有一个 page record。AssetRecord 的 bootstrap range 引用 `bootstrapPageIds`；该表保留 per-asset range/order，元素必须合法且对应 asset 的可绘制 cut。
 
 `activationPageIds` 定义该 revision 可被 Runtime 激活所需的最小完整 cut：
 
@@ -238,7 +239,7 @@ CookSession、source cook priority、Worker 消息和 WASM allocator 不属于�
 
 - descriptor ready 前只能按 scene/accessor bounds、依赖、camera hint 和 age 调度 source cook，不能伪造 GPU Page demand；
 - descriptor ready 后，Runtime 的 `(ProductID, revision, PageID)` demand 可以提升对应 cook unit；
-- output block 采用 byte credit；未取得 credit 不得产生新的 256 KiB transferable page；
+- output block 采用 byte credit；未取得覆盖G/Q实际bytes的credit不得产生transferable page pair；
 - 普通 WASM linear memory 不能直接转移，必须复制到独占 `ArrayBuffer`；SharedArrayBuffer/pthread specialization 也不产生 ownership transfer；
 - GPU object 不跨 Worker 边界，默认由 render/GPU owner 上传；
 - pthread/SAB specialization 要求 `crossOriginIsolated` 和受控共享内存；非隔离多 Worker specialization 必须产生相同 Product 合同。
@@ -304,4 +305,4 @@ recoverable refinement。只有完整 coverage 已经成立后的可选 replacem
 
 作者材质映射必须覆盖 base-color、metallic-roughness、normal、occlusion、emissive 及 `MASK` cutoff，并通过既有 `TextureResidency`/`TextureBindingSet` 完成原子 staging。Draco、`EXT_meshopt_compression`、skin、morph 等未支持 profile 必须拒绝；不能忽略 `extensionsRequired` 或静默回退 V2。Mode A 只表示网络/上传渐进，不作物理显存节省承诺。
 
-E4同切：querySection byteLength/offset位于header256/260，264..271为零；query为OGQ2 v3、160B header及80B cluster，source primitive/vertex remap不变。geometry准备协议6，图片准备4/冷导入5保持独立；Worker回执带真实0或4MiB decoder retained bytes。全部reader共用SoA4及缓存恢复的vertexCount，GPU publication/generation/银行增长/abort/fence所有权不变。
+P1-3原子切换：queryIndex byteLength/offset位于header256/260，264…271为零；Query4 graph/pages的完整布局见[OEGPACK5](oegpack-v5.md)。Page record bytes24/28分别为effectiveDecodedBytes/flags，不再为0；readPage交付geometry prefix和queryBytes，spill artifact2认证两份payload。geometry准备协议6，图片准备4/冷导入5保持独立；Worker回执带真实0或4MiB decoder retained bytes。共享SoA4 GPU页、publication/generation/abort/fence所有权不变。

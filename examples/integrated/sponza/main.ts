@@ -124,7 +124,7 @@ function quality() {
     fullMips: [...leaves].every((texture) => {
       const d = texture.image_source?.directory;
       return (
-        !!d && d.schemaVersion === 4 && d.mipCount === Math.floor(Math.log2(Math.max(d.width, d.height))) + 1
+        !!d && d.schemaVersion === 5 && d.mipCount === Math.floor(Math.log2(Math.max(d.width, d.height))) + 1
       );
     }),
     maskMaterials: masks.length,
@@ -461,7 +461,7 @@ async function releaseAll(): Promise<void> {
         teardown = { cancelledLoad: String(error) };
       }
     }
-    cooked?.dispose();
+    await cooked?.dispose();
     cooked = undefined;
     const texture = textureOwner?.evidence() ?? null;
     const geometry = initialized && active ? geometryProductGpuBudgetEvidence(active.device) : null;
@@ -488,7 +488,7 @@ async function releaseAll(): Promise<void> {
   } catch (error) {
     releaseError = error;
   } finally {
-    cooked?.dispose();
+    await cooked?.dispose();
     cooked = undefined;
     active?.destroy();
     await Promise.resolve();

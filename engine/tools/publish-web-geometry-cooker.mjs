@@ -84,8 +84,8 @@ for (const [build, subdirectory, profile] of [
     join(out, "source.json"),
     JSON.stringify(
       {
-        abiVersion: 7,
-        geometryMajor: 4,
+        abiVersion: 8,
+        geometryMajor: 5,
         profile,
         compiler: compiler.stdout.trim(),
         inputs,
@@ -96,5 +96,5 @@ for (const [build, subdirectory, profile] of [
       2
     ) + "\n"
   );
-  console.log(`${profile}: copied paired ABI7 JS/WASM with source/build hashes`);
+  console.log(`${profile}: copied paired ABI8 JS/WASM with source/build hashes`);
 }
