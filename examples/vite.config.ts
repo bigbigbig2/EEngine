@@ -53,6 +53,7 @@ export default defineConfig({
     emptyOutDir: true,
     rollupOptions: {
       input: {
+        index: resolve(examplesRoot, "index.html"),
         ...collectExamplePages(integratedRoot),
         ...collectExamplePages(modulesRoot)
       },

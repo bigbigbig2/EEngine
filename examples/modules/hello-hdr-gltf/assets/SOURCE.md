@@ -18,9 +18,9 @@
 
 ## Pre-cooked runtime products
 
-- Geometry and material products are generated from `venice_mask.glb` with `node engine/tools/cook-offline-scene.mjs examples/modules/hello-hdr-gltf/assets/venice_mask.glb .local/models/hello-hdr-gltf-cooked 4`.
-- The committed `assets/cooked/` artifacts use the repository's Native Offline Cooker and BC texture product pipeline; regeneration and verification require the same pinned toolchain described in the Bistro offline-cook instructions.
+- Runtime products are generated from `venice_mask.glb` with `node engine/tools/cook-offline-scene.mjs examples/modules/hello-hdr-gltf/assets/venice_mask.glb .local/models/hello-hdr-gltf-cooked 4 --fixed`, then published with `engine/tools/extreme-web-asset/scene-package.mjs`.
+- `assets/cooked/release.json` owns the immutable runtime closure in `locators/` and `shards/`: Model V2, Geometry/Query, Material/Instance and Image5 products. Image payloads are AVIF; BC7 is the GPU residency target, not the stored image codec. The fixed High cook records `qualityEvaluated: false` and does not claim completed quality selection.
 - Source GLB SHA-256: `fe5873882034b3071fab964d72b58f8184b8a86f8b20dc539dfb8da75f0227be`.
 
-- Cooked geometry is the repository's Native Offline GeometryProduct; geometry profile and conversion limits remain those of that cooker.
+- The source GLB is retained for provenance and regeneration, not emitted in the static runtime package. Cooked geometry is the repository's Native Offline GeometryProduct; geometry profile and conversion limits remain those of that cooker.
 

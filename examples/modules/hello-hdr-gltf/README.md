@@ -1,6 +1,6 @@
 # Hello HDR + glTF
 
-Venice Mask uses `loadModel("/…/venice_mask.glb")`, `model.instantiate()`, `scene.add(instance)` and `renderer.prepare(scene)`. The model owns reusable CPU content and a bounded geometry Worker; the Renderer owns device residency and publication. No Product dictionary or GPU command is assembled by this example. Encoded images follow the canonical image import / GPU BC path during preparation. The local Venice Sunset HDR is assigned to `scene.lights.environment` for authored IBL and the visible background.
+Venice Mask uses `loadCookedScene` and the production `loadAssetRelease` loader. Cells activate precompiled Model V2 geometry, materials and instances; the Renderer owns device residency and publication. No runtime geometry cook, Product dictionary or GPU command is assembled by this example. AVIF image payloads follow the canonical image preparation / GPU BC path. The local Venice Sunset HDR is assigned to `scene.lights.environment` for authored IBL and the visible background.
 
 The sample follows Hello Cube's baseline: no extra light, HZB off, TAA/FSR3/jitter off, AO/VSM/Bloom off. Runtime controls are routed to renderer owners: exposure to Radiometry, tone mapping to Present's display LUT, and intensity/blur to the authored background pass only.
 
@@ -8,14 +8,17 @@ The upstream Venice Mask requires Draco and uses WebP textures. The checked-in G
 
 Asset sources and licenses are recorded in `assets/SOURCE.md`.
 
-## Runtime Assets And Optional Offline Recook
+## Runtime Assets And Offline Recook
 
 The source GLB remains checked in as the provenance and recook input. To regenerate the runtime products, follow the pinned offline-cook prerequisites in the Bistro example and run:
 
 ```powershell
 node engine/tools/build-image-resampler-native.mjs
-node engine/tools/cook-offline-scene.mjs examples/modules/hello-hdr-gltf/assets/venice_mask.glb .local/models/hello-hdr-gltf-cooked 4
+node engine/tools/cook-offline-scene.mjs examples/modules/hello-hdr-gltf/assets/venice_mask.glb .local/models/hello-hdr-gltf-cooked 4 --fixed
 node engine/tools/verify-offline-scene.mjs .local/models/hello-hdr-gltf-cooked
+node engine/tools/extreme-web-asset/scene-package.mjs .local/models/hello-hdr-gltf-cooked examples/modules/hello-hdr-gltf/assets/cooked
 ```
 
-The current hello asset plugin emits the source GLB, HDR and attribution; it does not require the offline scene package. The optional recook above remains useful for asset tools, but its output is not this example's runtime input. Spark kernels require explicit scoped sources and applicable redistribution rights; local evaluation does not grant production distribution. This sample is not a renderer benchmark or a claim of improved frame time.
+The asset plugin emits only the current `release.json` dependency closure, HDR and attribution. The source GLB remains available locally for provenance and recooking, but is not copied into static deployment. Retired loose geometry, scene manifests and texture directories are not runtime inputs.
+
+The current package is a fixed High cook (`qualityEvaluated: false`), not a completed quality search. Omit `--fixed` to run the separate full search; successful encoding or package verification alone does not establish image quality. Spark kernels require explicit scoped sources and applicable redistribution rights; local evaluation does not grant production distribution. This sample is not a renderer benchmark or a claim of improved frame time.

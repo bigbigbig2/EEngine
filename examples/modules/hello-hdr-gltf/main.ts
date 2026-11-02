@@ -1,7 +1,6 @@
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { createDevToolsHost, DEMO_CAPTURE_BUDGET } from "../../shared/devtools-host.ts";
 import {
-  loadModel,
   load_environment_map,
   OrbitControls,
   PerspectiveCamera,
@@ -9,8 +8,7 @@ import {
   Renderer,
   Scene
 } from "../../../engine/src/index.ts";
-import type { ModelAsset, ModelInstance } from "../../../engine/src/index.ts";
-import { webCookCatalogSceneBounds } from "../../../engine/src/assets.ts";
+import { loadCookedScene } from "../../lib/cooked-scene.ts";
 
 const element = <T extends HTMLElement>(id: string): T => {
   const value = document.getElementById(id);
@@ -56,8 +54,9 @@ let disposed = false;
 let lastTime = performance.now();
 let lastFpsTime = lastTime;
 let submittedFrameAtSample = 0;
-let model: ModelAsset | undefined;
-let modelInstance: ModelInstance | undefined;
+let cookedScene: Awaited<ReturnType<typeof loadCookedScene>> | undefined;
+let defaultCameraPosition = [-0.06, 0.06, 0.085];
+let defaultCameraTarget = [0, 0.033, 0];
 const loadAbort = new AbortController();
 const startupMarks: Record<string, number> = {};
 const devtoolsEnabled = new URLSearchParams(location.search).get("devtools") !== "0";
@@ -113,8 +112,8 @@ async function releaseDiagnostic(): Promise<void> {
   devtoolsHost?.disposeUi();
   running = false;
   const owner = renderer;
-  if (owner?.device && model) {
-    await owner.releaseScene(scene);
+  if (owner?.device && cookedScene) {
+    await cookedScene.dispose();
     await owner.device.queue.onSubmittedWorkDone();
     await Promise.resolve();
     const texture = owner.graphics.texture_residency_if_created?.evidence();
@@ -173,13 +172,10 @@ function markStartup(name: string): void {
 
 function releaseScene(): void {
   loadAbort.abort();
-  if (modelInstance) {
-    scene.remove(modelInstance);
-    modelInstance.dispose();
-    modelInstance = undefined;
+  if (cookedScene) {
+    void cookedScene.dispose().catch(() => {});
+    cookedScene = undefined;
   }
-  model?.release();
-  model = undefined;
   renderer?.destroy();
 }
 
@@ -222,10 +218,10 @@ function updateExposure(): void {
 }
 
 function resetView(): void {
-  camera.position.set(-0.06, 0.06, 0.085);
-  camera.lookAt({ x: 0, y: 0.033, z: 0 });
+  camera.position.set(defaultCameraPosition[0], defaultCameraPosition[1], defaultCameraPosition[2]);
+  camera.lookAt({ x: defaultCameraTarget[0], y: defaultCameraTarget[1], z: defaultCameraTarget[2] });
   camera.update();
-  orbit.target.set(0, 0.033, 0);
+  orbit.target.set(defaultCameraTarget[0], defaultCameraTarget[1], defaultCameraTarget[2]);
   orbit.reset();
 }
 
@@ -302,30 +298,42 @@ async function start(): Promise<void> {
 
   resize();
 
-  setPhase("加载可复用 GLB 模型");
-  let bounds: ReturnType<typeof webCookCatalogSceneBounds> | undefined;
-  model = await loadModel("/modules/hello-hdr-gltf/assets/venice_mask.glb", {
-    cook: { source: { init: { signal: loadAbort.signal } } },
-    onCatalogReady(catalog) {
-      bounds = webCookCatalogSceneBounds(catalog);
-      sourceEvidence = { primitives: catalog.primitives.length, bounds };
-      markStartup("scene-catalog-ready");
-    }
-  });
-  loadAbort.signal.throwIfAborted();
-  modelInstance = model.instantiate();
-  if (!bounds || bounds.unknownBoundPrimitives !== 0) throw new Error("Model has no complete bounds");
-  const scale = 0.065 / (bounds.max[1] - bounds.min[1]);
-  modelInstance.scale.set(scale, scale, scale);
-  modelInstance.position.set(-bounds.center[0] * scale, -bounds.min[1] * scale, -bounds.center[2] * scale);
-  scene.add(modelInstance);
+  setPhase("加载离线烘焙场景 (Offline Cooked AssetRelease)");
+  markStartup("scene-load-started");
   scene.lights.environment = await environmentReady;
-  await renderer.prepare(scene);
+
+  cookedScene = await loadCookedScene(
+    renderer,
+    scene,
+    new URL("/modules/hello-hdr-gltf/assets/cooked/", window.location.origin).href,
+    loadAbort.signal,
+    setPhase
+  );
+  loadAbort.signal.throwIfAborted();
+
+  sourceEvidence = {
+    schema: cookedScene.manifest.schema,
+    bounds: cookedScene.manifest.bounds,
+    placements: cookedScene.manifest.placements,
+    images: cookedScene.manifest.images.length
+  };
+
+  const { center, radius } = cookedScene.framing;
+  defaultCameraTarget = [center[0], center[1], center[2]];
+  defaultCameraPosition = [center[0] - 0.06, center[1] + 0.027, center[2] + 0.085];
+  camera.position.set(defaultCameraPosition[0], defaultCameraPosition[1], defaultCameraPosition[2]);
+  camera.lookAt({ x: defaultCameraTarget[0], y: defaultCameraTarget[1], z: defaultCameraTarget[2] });
+  camera.update();
+  orbit.target.set(defaultCameraTarget[0], defaultCameraTarget[1], defaultCameraTarget[2]);
+  orbit.minDistance = Math.max(radius * 0.4, 0.02);
+  orbit.maxDistance = Math.max(radius * 5, 0.3);
+  orbit.reset();
+
   markStartup("textures-ready");
   markStartup("material-pipelines-ready");
   markStartup("scene-published");
   loadAbort.signal.throwIfAborted();
-  void model.whenContentReady().then(() => undefined, fail);
+  void cookedScene.settled().then(() => undefined, fail);
   running = true;
   lastTime = performance.now();
   lastFpsTime = lastTime;
@@ -346,8 +354,8 @@ async function start(): Promise<void> {
     }, fail);
   });
   requestAnimationFrame(frame);
-  setPhase("基础层就绪 · 正在细化几何");
-  sceneState.textContent = "Venice Mask · Venice Sunset HDR";
+  setPhase("就绪 · 拖动旋转，滚轮缩放");
+  sceneState.textContent = "Venice Mask (Cooked) · Venice Sunset HDR";
 }
 
 panelToggle.addEventListener("click", () => {

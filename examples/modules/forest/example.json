@@ -1,0 +1,6 @@
+{
+  "id": "forest",
+  "title": "Forest · 100,000 Placements",
+  "description": "One static tree GLB with 10 regions × 10k InstanceSets (100,000 trees total), 100 incremental moves, dynamic unloads and reloads without scaling down.",
+  "tags": ["module", "instancing", "virtual-geometry", "capacity", "webgpu"]
+}
