@@ -1,0 +1,29 @@
+{
+  "sponza": {
+    "poster": "/media/examples/sponza/poster.avif",
+    "width": 1280,
+    "height": 720,
+    "source": ".local/validation/sponza-lifecycle-closed/atrium-combined.png",
+    "sourceSha256": "2a28d742bff5296abdc98f035b714026f16e8628b59bb8b87f2f1ffae9bb41d4",
+    "capture": "Historical local EEngine validation capture, October 2026; not current runtime qualification",
+    "rights": "Local preview only. Review scene attribution and applicable Spark evaluation scope before public redistribution."
+  },
+  "sssr-kitchen": {
+    "poster": "/media/examples/sssr-kitchen/poster.avif",
+    "width": 1440,
+    "height": 810,
+    "source": ".local/validation/sssr-reconstruction-2026-10-30/final/high-static.png",
+    "sourceSha256": "834083d033aed51798c783b4aa38d4f34dd6dfe482fb3c29defd16aea41dc3f3",
+    "capture": "Historical local EEngine validation capture, October 2026; not current runtime qualification",
+    "rights": "Local preview only. Review scene attribution and applicable Spark evaluation scope before public redistribution."
+  },
+  "xegtao-living-room": {
+    "poster": "/media/examples/xegtao-living-room/poster.avif",
+    "width": 1280,
+    "height": 720,
+    "source": ".local/validation/xegtao-living-room/2026-10-28T13-41-37-642Z/material-on.png",
+    "sourceSha256": "0a1c38d54dce71644010ffe3141b05399c550268aa564526ad2a25217d6d6756",
+    "capture": "Historical local EEngine validation capture, October 2026; not current runtime qualification",
+    "rights": "Local preview only. Review scene attribution and applicable Spark evaluation scope before public redistribution."
+  }
+}

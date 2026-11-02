@@ -1,0 +1,50 @@
+{
+  "sponza": {
+    "title": "Sponza Integrated",
+    "description": "A complete offline scene combining native materials, virtual textures, VSM, XeGTAO, SSSR and experimental SCGI."
+  },
+  "forest": {
+    "title": "Forest / 100,000 placements",
+    "description": "One user-supplied tree model, ten regions and 100,000 placements. Inspect incremental movement, unload and reload."
+  },
+  "sssr-kitchen": {
+    "title": "SSSR / Reflection Gallery",
+    "description": "Roughness, metallic surfaces and clearcoat. A procedural stage for stochastic reflections and temporal behavior."
+  },
+  "xegtao-living-room": {
+    "title": "XeGTAO / Living Room",
+    "description": "An offline interior for inspecting ambient occlusion, authored materials, normals and free-camera motion."
+  },
+  "sky-atmosphere": {
+    "title": "Mesa Commons / Atmosphere",
+    "description": "Physical sky, aerial perspective, directional shadows and temporal reconstruction in a procedural outdoor scene."
+  },
+  "hello-hdr-gltf": {
+    "title": "Venice Mask / HDR",
+    "description": "A precompiled glTF model with authored HDR lighting and background. The offline release feeds the native renderer."
+  },
+  "dungeon-warkarma-texture-compression": {
+    "title": "Dungeon / Asset Products",
+    "description": "A complete cooked dungeon and procedural playground with geometry streaming, image products and rendering controls."
+  },
+  "scgi-cornell-box": {
+    "title": "SCGI / Cornell Box",
+    "description": "A pinned Cornell scene for inspecting experimental world-space indirect diffuse and composition."
+  },
+  "hello-cube": {
+    "title": "Hello Cube",
+    "description": "The smallest complete scene: a cube, a ground plane, one directional light and orbit controls."
+  },
+  "xegtao-lab": {
+    "title": "XeGTAO / Dungeon",
+    "description": "Inspect raw visibility, edges, reconstructed normals and depth pyramids in the complete dungeon."
+  },
+  "surface-cache-gi-lab": {
+    "title": "Surface Cache GI / Lab",
+    "description": "Connected procedural rooms, off-screen occluders and bounded residual gathering. An experimental research surface."
+  },
+  "bistro-texture-compression": {
+    "title": "Bistro Exterior",
+    "description": "An optional local Bistro scene. Not part of the current curated gallery."
+  }
+}

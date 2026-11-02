@@ -1,0 +1,122 @@
+{
+  "nav": {
+    "features": "核心能力",
+    "examples": "示例库",
+    "docs": "文档",
+    "architecture": "架构",
+    "start": "开始探索",
+    "menu": "菜单",
+    "close": "关闭菜单",
+    "language": "切换语言",
+    "skip": "跳到主要内容"
+  },
+  "hero": {
+    "eyebrow": "GPU-FIRST / WEBGPU NATIVE",
+    "title": "围绕 GPU，\n重构实时渲染。",
+    "strap": "GPU-first · WebGPU Native · 不再围绕传统 Draw Call 架构构建。",
+    "description": "一个实验性的 GPU-first 实时渲染引擎。将虚拟几何、GPU 可见性、原生着色、虚拟阴影与驻留式流送连接为统一的现代渲染管线。",
+    "explore": "探索示例库",
+    "architecture": "阅读架构",
+    "preview": "公开预览 / PRE-V0.1",
+    "caption": "Sponza / 原生渲染器实景",
+    "mediaNote": "真实引擎输出。历史截图，不作为性能证据。",
+    "scroll": "探索整个系统"
+  },
+  "statement": {
+    "label": "从不同的起点出发",
+    "title": "GPU 不是流程的终点，而是架构的组织原则。",
+    "text": "显式产品，清晰所有权。从源内容到最终像素，采用同一条原生渲染路径。"
+  },
+  "systems": {
+    "eyebrow": "01 / 核心系统",
+    "title": "作为一个系统构建，\n而非效果的堆叠。",
+    "description": "十二项相互连接的能力，围绕数据产物及其真实消费者组织。",
+    "groups": ["场景与驻留", "几何与可见性", "表面与光照"],
+    "experimental": "实验性",
+    "temporal": "时域重建与最终呈现",
+    "temporalText": "时域分类 → FSR3 原生抗锯齿 / 重建 → 辐射度与曝光 → 泛光 → 呈现",
+    "source": "查看实现"
+  },
+  "featured": {
+    "eyebrow": "02 / 精选体验",
+    "title": "在真实场景中，\n观察渲染器。",
+    "description": "由 EEngine 实际渲染。打开场景检查真实运行时，而非模拟的展示画面。",
+    "all": "全部示例",
+    "open": "打开示例",
+    "capture": "引擎实景",
+    "noCapture": "尚无可用截图",
+    "noCaptureText": "不使用替代渲染。可直接启动真实示例。",
+    "historical": "EEngine 历史截图",
+    "local": "本地运行时",
+    "module": "模块",
+    "integrated": "综合场景"
+  },
+  "pipeline": {
+    "eyebrow": "03 / 渲染管线",
+    "title": "一帧画面，\n由显式 GPU 产品构成。",
+    "description": "这是依赖关系图，而非严格串行的 Pass 列表。独立生产者为表面光照提供输入；历史与驻留分别由真实所有者管理。",
+    "main": "主链",
+    "dependency": "依赖输入",
+    "resource": "资源与反馈",
+    "focus": "选择一个阶段，查看其输入输出关系。",
+    "consumes": "输入",
+    "produces": "输出到",
+    "source": "源码实现",
+    "empty": "外部来源 / 最终输出",
+    "lanes": ["内容与驻留", "几何与可见性", "表面与光照", "时域与显示"]
+  },
+  "code": {
+    "eyebrow": "04 / 从公开 API 开始",
+    "title": "管理你的场景，\n让渲染器管理 GPU。",
+    "description": "场景、可复用模型与显式准备。不暴露内部 Buffer 句柄，也不要求手工组装 GPU 发布。",
+    "note": "这是 API 形态示例，不是完整应用。含编码图片的模型需要显式配置有授权的 imageTextureKernels。请在动画循环中调用 render，并在结束时释放资源。",
+    "copy": "复制代码",
+    "copied": "已复制",
+    "file": "first-scene.ts",
+    "source": "公开 API 与生命周期"
+  },
+  "cta": {
+    "title": "探索渲染效果，\n审视架构决策。",
+    "text": "公开预览，持续开发。选择工作负载之前，请先阅读真实实现及其边界。",
+    "github": "在 GitHub 查看",
+    "docs": "阅读开发者文档"
+  },
+  "footer": {
+    "tagline": "GPU-first · WebGPU Native",
+    "status": "实验性 / pre-v0.1",
+    "source": "源代码",
+    "docs": "工程文档",
+    "notice": "不声明生产就绪、跨设备性能或公开再分发许可。场景与 Kernel 的许可证分别适用。",
+    "media": "历史截图仅用于本地视觉评审。"
+  },
+  "gallery": {
+    "eyebrow": "示例库",
+    "title": "让渲染，\n可以被观察。",
+    "description": "真实场景、独立效果与 GPU 架构实验。只有主动启动示例后才加载模型、创建 GPU 设备和运行渲染循环。",
+    "search": "搜索示例",
+    "placeholder": "搜索场景、系统或渲染技术…",
+    "filters": "筛选示例",
+    "all": "全部",
+    "integrated": "综合场景",
+    "geometry": "几何",
+    "lighting": "光照",
+    "gi": "全局光照",
+    "reflections": "反射",
+    "atmosphere": "大气",
+    "temporal": "时域",
+    "basics": "基础",
+    "count": "个示例",
+    "empty": "没有符合当前条件的示例。",
+    "reset": "清除筛选",
+    "open": "启动本地示例",
+    "viewSource": "查看源码",
+    "newTab": "在新标签页打开",
+    "runtimeNote": "跳转到独立运行的 Vite 示例服务器。本画廊不会嵌入渲染器。",
+    "runtimeMissing": "启动示例前，请先在 5173 端口运行示例服务器。",
+    "captures": "精选实景",
+    "catalog": "全部实验",
+    "experimental": "实验性",
+    "input": "需提供模型",
+    "back": "返回首页"
+  }
+}

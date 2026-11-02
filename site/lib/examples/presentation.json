@@ -1,0 +1,27 @@
+{
+  "featured": ["sponza", "sssr-kitchen"],
+  "hidden": ["bistro-texture-compression"],
+  "order": [
+    "sponza",
+    "forest",
+    "sssr-kitchen",
+    "xegtao-living-room",
+    "sky-atmosphere",
+    "hello-hdr-gltf",
+    "dungeon-warkarma-texture-compression",
+    "scgi-cornell-box",
+    "hello-cube",
+    "xegtao-lab",
+    "surface-cache-gi-lab"
+  ],
+  "categories": {
+    "integrated": ["sponza", "dungeon-warkarma-texture-compression"],
+    "geometry": ["forest", "hello-cube", "hello-hdr-gltf"],
+    "lighting": ["sky-atmosphere", "scgi-cornell-box", "xegtao-living-room"],
+    "gi": ["sponza", "scgi-cornell-box", "surface-cache-gi-lab"],
+    "reflections": ["sssr-kitchen", "sponza"],
+    "atmosphere": ["sky-atmosphere"],
+    "temporal": ["sky-atmosphere", "sssr-kitchen", "xegtao-living-room"],
+    "basics": ["hello-cube", "hello-hdr-gltf"]
+  }
+}

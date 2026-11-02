@@ -1,0 +1,187 @@
+[
+  {
+    "id": "bistro-texture-compression",
+    "title": "Bistro Exterior · Texture Compression",
+    "description": "Bistro Exterior with authored materials and BC texture products; Cooked by default, ?mode=raw selects the browser Raw cook.",
+    "tags": [
+      "gltf",
+      "offline-cook",
+      "texture-compression",
+      "vsm",
+      "xegtao",
+      "sssr",
+      "fsr3"
+    ],
+    "kind": "integrated",
+    "route": "/integrated/bistro-texture-compression/index.html",
+    "source": "examples/integrated/bistro-texture-compression"
+  },
+  {
+    "id": "dungeon-warkarma-texture-compression",
+    "title": "Dungeon Warkarma · Texture Compression",
+    "description": "Dungeon Warkarma with locally owned offline geometry and BC texture products; the same controls and rendering defaults as the Bistro example.",
+    "tags": [
+      "gltf",
+      "offline-cook",
+      "texture-compression",
+      "texture-quality",
+      "frame-pacing"
+    ],
+    "kind": "integrated",
+    "route": "/integrated/dungeon-warkarma-texture-compression/index.html",
+    "source": "examples/integrated/dungeon-warkarma-texture-compression"
+  },
+  {
+    "id": "forest",
+    "title": "Forest · 100,000 Placements",
+    "description": "One static tree GLB with 10 regions × 10k InstanceSets (100,000 trees total), 100 incremental moves, dynamic unloads and reloads without scaling down.",
+    "tags": [
+      "module",
+      "instancing",
+      "virtual-geometry",
+      "capacity",
+      "webgpu"
+    ],
+    "kind": "module",
+    "route": "/modules/forest/index.html",
+    "source": "examples/modules/forest"
+  },
+  {
+    "id": "hello-cube",
+    "title": "Hello Cube",
+    "description": "A minimal Product-backed scene with a ground slab, one cube, one authored directional light and orbit controls.",
+    "tags": [
+      "module",
+      "basics",
+      "geometry-product",
+      "virtual-geometry",
+      "webgpu"
+    ],
+    "kind": "module",
+    "route": "/modules/hello-cube/index.html",
+    "source": "examples/modules/hello-cube"
+  },
+  {
+    "id": "hello-hdr-gltf",
+    "title": "Hello HDR + glTF",
+    "description": "A product-backed Venice Mask lit and backgrounded by an authored HDR environment, with native display controls.",
+    "tags": [
+      "module",
+      "gltf",
+      "hdr",
+      "ibl",
+      "virtual-geometry",
+      "webgpu"
+    ],
+    "kind": "module",
+    "route": "/modules/hello-hdr-gltf/index.html",
+    "source": "examples/modules/hello-hdr-gltf"
+  },
+  {
+    "id": "scgi-cornell-box",
+    "title": "SCGI / three.js Cornell Box",
+    "description": "Pinned three.js SSGI Cornell scene, exported and offline cooked; production SCGI wiring and composition diagnostics.",
+    "tags": [
+      "module",
+      "scgi",
+      "gi",
+      "cornell",
+      "webgpu",
+      "offline-cooked"
+    ],
+    "kind": "module",
+    "route": "/modules/scgi-cornell-box/index.html",
+    "source": "examples/modules/scgi-cornell-box"
+  },
+  {
+    "id": "sky-atmosphere",
+    "title": "Mesa Commons · Sky & Atmosphere",
+    "description": "A new procedural outdoor scene for Physical Sky, VSM shadows and temporal anti-aliasing.",
+    "tags": [
+      "module",
+      "sky",
+      "atmosphere",
+      "vsm",
+      "fsr3",
+      "webgpu"
+    ],
+    "kind": "module",
+    "route": "/modules/sky-atmosphere/index.html",
+    "source": "examples/modules/sky-atmosphere"
+  },
+  {
+    "id": "sponza",
+    "title": "Sponza Integrated",
+    "description": "Pinned offline Sponza with native materials, VT, VSM, XeGTAO, SSSR, SCGI and FSR3 Native AA.",
+    "tags": [
+      "integrated",
+      "sponza",
+      "scgi",
+      "vsm",
+      "vt",
+      "sssr"
+    ],
+    "kind": "integrated",
+    "route": "/integrated/sponza/index.html",
+    "source": "examples/integrated/sponza"
+  },
+  {
+    "id": "sssr-kitchen",
+    "title": "SSSR / Reflection Gallery",
+    "description": "程序几何反射展厅：粗糙度分区地面、金属球、clearcoat、彩色灯条与移动反射目标。",
+    "tags": [
+      "module",
+      "sssr",
+      "screen-space-reflections",
+      "procedural",
+      "webgpu"
+    ],
+    "kind": "module",
+    "route": "/modules/sssr-kitchen/index.html",
+    "source": "examples/modules/sssr-kitchen"
+  },
+  {
+    "id": "surface-cache-gi-lab",
+    "title": "Surface Cache GI · 实验屋",
+    "description": "程序化连通房间、门窗与离屏遮挡实验、SCGI 与近场残差调试、同条件截图和数据导出。不依赖外部模型。",
+    "tags": [
+      "webgpu",
+      "gi",
+      "surface-cache",
+      "debug"
+    ],
+    "kind": "integrated",
+    "route": "/integrated/surface-cache-gi-lab/index.html",
+    "source": "examples/integrated/surface-cache-gi-lab"
+  },
+  {
+    "id": "xegtao-lab",
+    "title": "XeGTAO · Dungeon",
+    "description": "本地完整 Dungeon 模型的屏幕空间 AO 诊断：原始可见性、边缘、重建法线与深度金字塔。",
+    "tags": [
+      "AO",
+      "XeGTAO",
+      "Dungeon",
+      "WebGPU",
+      "diagnostics"
+    ],
+    "kind": "integrated",
+    "route": "/integrated/xegtao-lab/index.html",
+    "source": "examples/integrated/xegtao-lab"
+  },
+  {
+    "id": "xegtao-living-room",
+    "title": "XeGTAO / Living Room",
+    "description": "离线 cooked 客厅：白模、原材质与生产 XeGTAO 输入/输出观察，自由室内漫游。",
+    "tags": [
+      "module",
+      "xegtao",
+      "ambient-occlusion",
+      "cooked",
+      "webgpu"
+    ],
+    "kind": "module",
+    "route": "/modules/xegtao-living-room/index.html",
+    "source": "examples/modules/xegtao-living-room"
+  }
+]

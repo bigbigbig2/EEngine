@@ -1,0 +1,50 @@
+{
+  "sponza": {
+    "title": "Sponza 综合渲染",
+    "description": "完整离线场景，结合原生材质、虚拟纹理、VSM、XeGTAO、SSSR 与实验性 SCGI。"
+  },
+  "forest": {
+    "title": "森林 / 十万个放置实例",
+    "description": "选择一个树木模型，在十个区域中放置十万个实例，观察增量移动、区域卸载与重新加载。"
+  },
+  "sssr-kitchen": {
+    "title": "SSSR / 反射展厅",
+    "description": "粗糙度、金属表面与清漆材质。用于观察随机屏幕空间反射和时域行为的程序化场景。"
+  },
+  "xegtao-living-room": {
+    "title": "XeGTAO / 客厅",
+    "description": "离线室内场景，用于观察环境光遮蔽、原始材质、法线及自由相机移动。"
+  },
+  "sky-atmosphere": {
+    "title": "Mesa Commons / 天空与大气",
+    "description": "程序化室外场景中的物理天空、空气透视、方向光阴影与时域重建。"
+  },
+  "hello-hdr-gltf": {
+    "title": "威尼斯面具 / HDR",
+    "description": "预编译 glTF 模型，采用 HDR 环境光照与背景。离线发布包直接进入原生渲染器。"
+  },
+  "dungeon-warkarma-texture-compression": {
+    "title": "Dungeon / 离线资产产品",
+    "description": "完整离线地牢与程序化场地，包含几何流送、图片产品及各项渲染控制。"
+  },
+  "scgi-cornell-box": {
+    "title": "SCGI / Cornell Box",
+    "description": "固定来源的 Cornell 场景，用于检查实验性的世界空间间接漫反射与最终合成。"
+  },
+  "hello-cube": {
+    "title": "Hello Cube / 立方体",
+    "description": "最小完整场景：立方体、地面、一盏方向光与轨道相机控制。"
+  },
+  "xegtao-lab": {
+    "title": "XeGTAO / 地牢",
+    "description": "在完整地牢中观察原始可见性、边缘、重建法线与深度金字塔。"
+  },
+  "surface-cache-gi-lab": {
+    "title": "表面缓存 GI / 实验屋",
+    "description": "程序化连通房间、离屏遮挡与有界残差收集，用于实验性研究与观察。"
+  },
+  "bistro-texture-compression": {
+    "title": "Bistro 室外场景",
+    "description": "可选本地 Bistro 模型，不属于当前精选画廊。"
+  }
+}

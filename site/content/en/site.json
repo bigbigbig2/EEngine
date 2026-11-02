@@ -1,0 +1,122 @@
+{
+  "nav": {
+    "features": "Features",
+    "examples": "Examples",
+    "docs": "Docs",
+    "architecture": "Architecture",
+    "start": "Get started",
+    "menu": "Menu",
+    "close": "Close menu",
+    "language": "Change language",
+    "skip": "Skip to content"
+  },
+  "hero": {
+    "eyebrow": "GPU-FIRST / WEBGPU NATIVE",
+    "title": "Rebuilding Real-Time Rendering Around the GPU.",
+    "strap": "GPU-first. WebGPU-native. Built beyond the legacy draw-call pipeline.",
+    "description": "An experimental renderer connecting virtual geometry, GPU-driven visibility, native shading, virtual shadows and residency-driven streaming into one coherent pipeline.",
+    "explore": "Explore examples",
+    "architecture": "Read the architecture",
+    "preview": "PUBLIC PREVIEW / PRE-V0.1",
+    "caption": "Sponza / native renderer capture",
+    "mediaNote": "Real renderer output. Historical capture; not a benchmark.",
+    "scroll": "Explore the system"
+  },
+  "statement": {
+    "label": "A DIFFERENT STARTING POINT",
+    "title": "The GPU is not the last stop. It is the organizing principle.",
+    "text": "Explicit products. Deliberate ownership. One native rendering path, from source content to the final pixel."
+  },
+  "systems": {
+    "eyebrow": "01 / CORE SYSTEMS",
+    "title": "Built as a system.\nNot a stack of effects.",
+    "description": "Twelve connected capabilities, organized around the data they produce and the work that consumes it.",
+    "groups": ["Scene & residency", "Geometry & visibility", "Surface & lighting"],
+    "experimental": "Experimental",
+    "temporal": "Temporal reconstruction & presentation",
+    "temporalText": "Temporal classification → FSR3 Native AA / reconstruction → Radiometry → Bloom → Present",
+    "source": "Inspect implementation"
+  },
+  "featured": {
+    "eyebrow": "02 / SELECTED EXPERIENCES",
+    "title": "The renderer,\nin the real world.",
+    "description": "Captured in EEngine. Open a scene to inspect the actual runtime, not a simulated preview.",
+    "all": "All examples",
+    "open": "Open example",
+    "capture": "ENGINE CAPTURE",
+    "noCapture": "CAPTURE NOT YET AVAILABLE",
+    "noCaptureText": "No substitute render. Launch the actual example.",
+    "historical": "Historical EEngine capture",
+    "local": "Local runtime",
+    "module": "Module",
+    "integrated": "Integrated"
+  },
+  "pipeline": {
+    "eyebrow": "03 / RENDER PIPELINE",
+    "title": "A frame built as\nexplicit GPU products.",
+    "description": "A dependency map, not a promise of strictly serial passes. Independent producers feed surface lighting; histories and residency keep their own owners.",
+    "main": "Main flow",
+    "dependency": "Dependency",
+    "resource": "Resource / feedback",
+    "focus": "Select a stage to inspect its connections.",
+    "consumes": "Consumes",
+    "produces": "Feeds",
+    "source": "Implementation",
+    "empty": "External source / final output",
+    "lanes": ["Content / residency", "Geometry / visibility", "Surface / lighting", "Temporal / display"]
+  },
+  "code": {
+    "eyebrow": "04 / START WITH THE PUBLIC API",
+    "title": "Own your scene.\nLet the renderer own the GPU.",
+    "description": "Scenes, reusable models and explicit preparation. No internal buffer handles or manually assembled GPU publication.",
+    "note": "API shape, not a complete application. Encoded image models require explicitly authorized imageTextureKernels. Call render in your animation loop and release resources on teardown.",
+    "copy": "Copy code",
+    "copied": "Copied",
+    "file": "first-scene.ts",
+    "source": "Public API & lifecycle"
+  },
+  "cta": {
+    "title": "Explore the rendering.\nInspect the decisions.",
+    "text": "Public preview. Active development. Read the implementation and its limits before choosing a workload.",
+    "github": "View on GitHub",
+    "docs": "Read developer documentation"
+  },
+  "footer": {
+    "tagline": "GPU-first. WebGPU-native.",
+    "status": "Experimental / pre-v0.1",
+    "source": "Source code",
+    "docs": "Engineering docs",
+    "notice": "No production-readiness, cross-device performance or public redistribution claim. Scene and kernel licenses apply.",
+    "media": "Historical captures for local visual review."
+  },
+  "gallery": {
+    "eyebrow": "THE EXAMPLE LIBRARY",
+    "title": "Rendering,\nmade inspectable.",
+    "description": "Real scenes, isolated rendering features and GPU architecture experiments. No model loading, GPU devices or render loops until you launch an example.",
+    "search": "Search examples",
+    "placeholder": "Search scenes, systems, or techniques…",
+    "filters": "Filter examples",
+    "all": "All",
+    "integrated": "Integrated",
+    "geometry": "Geometry",
+    "lighting": "Lighting",
+    "gi": "GI",
+    "reflections": "Reflections",
+    "atmosphere": "Atmosphere",
+    "temporal": "Temporal",
+    "basics": "Basics",
+    "count": "examples",
+    "empty": "No examples match this view.",
+    "reset": "Clear filters",
+    "open": "Launch local demo",
+    "viewSource": "View source",
+    "newTab": "Opens in a new tab",
+    "runtimeNote": "Launches your independently running Vite example server. No renderer is embedded in this gallery.",
+    "runtimeMissing": "Start the example server on port 5173 before launching a demo.",
+    "captures": "Featured captures",
+    "catalog": "All experiments",
+    "experimental": "Experimental",
+    "input": "User-supplied model",
+    "back": "Back to home"
+  }
+}
