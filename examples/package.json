@@ -12,7 +12,7 @@
     "typecheck:bistro": "tsc --noEmit -p integrated/bistro-texture-compression/tsconfig.json",
     "build:bistro": "vite build --config integrated/bistro-texture-compression/vite.config.ts",
     "demo:dungeon": "vite --config integrated/dungeon-warkarma-texture-compression/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/dungeon-warkarma-texture-compression/index.html",
-    "cook:dungeon-base": "node ../engine/tools/cook-offline-scene.mjs assets/three/rendering-lab/dungeon_warkarma.glb ../.local/extreme-web-asset/ao-dungeon-high 4 --vt --fixed && node ../engine/tools/extreme-web-asset/scene-package.mjs ../.local/extreme-web-asset/ao-dungeon-high integrated/dungeon-warkarma-texture-compression/assets/cooked",
+    "cook:dungeon-base": "node tools/cook-scene.mjs dungeon",
     "cook:dungeon": "npm run cook:dungeon-base && node integrated/dungeon-warkarma-texture-compression/build-playground.mjs",
     "typecheck:dungeon": "tsc --noEmit -p integrated/dungeon-warkarma-texture-compression/tsconfig.json",
     "build:dungeon": "vite build --config integrated/dungeon-warkarma-texture-compression/vite.config.ts",
@@ -47,7 +47,11 @@
     "demo:sponza": "vite --config integrated/sponza/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/sponza/index.html",
     "cook:sponza": "node integrated/sponza/prepare.mjs",
     "typecheck:sponza": "tsc --noEmit -p integrated/sponza/tsconfig.json",
-    "build:sponza": "vite build --config integrated/sponza/vite.config.ts"
+    "build:sponza": "vite build --config integrated/sponza/vite.config.ts",
+    "cook:bistro": "node tools/cook-scene.mjs bistro",
+    "cook:bistro-smoke": "node tools/cook-scene.mjs bistro-smoke",
+    "assets:check": "node tools/check-local-assets.mjs",
+    "cook:hello-hdr-gltf": "node tools/cook-scene.mjs hello-hdr-gltf"
   },
   "dependencies": {
     "astronomy-engine": "2.1.19",

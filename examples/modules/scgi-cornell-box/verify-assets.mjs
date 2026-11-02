@@ -8,13 +8,16 @@ import { verifyAssetRelease } from "../../../engine/tools/asset-package-planner.
 import { readBlob } from "../../../engine/tools/asset-release-accounting.mjs";
 import { readInstanceProduct } from "../../../engine/.test-dist/assets/InstanceProduct.js";
 
+import { localAssetPaths } from "../../lib/local-asset-paths.mjs";
+
 const directory = fileURLToPath(new URL("./", import.meta.url));
 const root = resolve(directory, "../../..");
+const paths = localAssetPaths(root, "scgi-cornell-box");
 const THREE = await import(
   pathToFileURL(resolve(root, ".local/three-cornell/0.187.0/package/build/three.module.js")).href
 );
 const source = resolve(directory, "assets/source");
-const info = JSON.parse(await readFile(resolve(directory, "assets/scene-info.json"), "utf8"));
+const info = JSON.parse(await readFile(resolve(paths.root, "scene-info.json"), "utf8"));
 assert.equal(info.upstream.revision, THREE_REVISION);
 for (const file of info.upstream.files) {
   const bytes = await readFile(resolve(source, file.file));
@@ -89,7 +92,7 @@ for (const [index, mesh] of meshes.entries()) {
     assert.equal(material.emissiveFactor, undefined);
   }
 }
-const releaseDirectory = resolve(directory, "assets/cooked"),
+const releaseDirectory = paths.root,
   closure = await verifyAssetRelease(releaseDirectory);
 const manifest = JSON.parse(await readBlob(releaseDirectory, closure.rows, closure.root.scene));
 assert.equal(manifest.source.sha256, info.sourceSha256);

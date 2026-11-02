@@ -446,7 +446,7 @@ try {
     const input = resolve(
       process.argv[2] ?? resolve(root, ".local/models/BistroExterior_static_fixed_occlusion.glb")
     );
-    const output = resolve(process.argv[3] ?? resolve(root, ".local/models/bistro-cooked"));
+    const output = resolve(process.argv[3] ?? resolve(root, ".local/assets/bistro/.cook"));
     const workers = Number(process.argv[4] ?? 4);
     if (!Number.isInteger(workers) || workers < 1 || workers > 8) throw new Error("Workers must be 1..8");
     await cookScene(

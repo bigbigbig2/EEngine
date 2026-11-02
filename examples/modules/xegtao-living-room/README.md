@@ -42,7 +42,7 @@ Raw 已包含 finalValuePower，显示时还原内部 1.5 编码缩放；它不�
 
 ## 重新 cooking
 
-源 GLB 与生成的本地包不随 Git 提供；不能假定 checkout 已包含 `assets/cooked/`。
+源 GLB 与生成的本地包不随 Git 提供；不能假定 checkout 已包含 `.local/assets/xegtao-living-room/`。
 需要用户提供原始 GLB（SHA256 `ca63016604a24a317ed452c7194bbcc3fb7f7c3af2f233a933ba9027aa7e758e`），
 放在 `examples/assets/living_room_2_extended.glb`，或通过命令参数指定其真实路径。
 脚本先核对源 hash，再生成完整包；缺源或 hash 不符不会替换已有发布资源。

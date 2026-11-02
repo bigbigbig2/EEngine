@@ -11,7 +11,7 @@ npm run demo:ao
 ```
 
 `cook:ao` 使用已有离线 cooker，以固定 High 配置生成几何包、schema4 纹理与材质清单，
-完整核验后发布到 Dungeon 示例的 `assets/cooked/`。需要已构建的原生几何 cooker、
+完整核验后发布到 `.local/assets/dungeon/`，与 Dungeon 示例共享同一模型产物。需要已构建的原生几何 cooker、
 固定版本 AVIF 工具、canonical resampler 与 `EEngine` 的 `build:test` 输出。
 重新生成引擎工具输出可在 `engine/` 中运行 `npm run build:test`。
 

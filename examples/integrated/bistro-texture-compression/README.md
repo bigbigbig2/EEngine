@@ -3,7 +3,7 @@
 Independent EEngine demo using the current production Renderer and authored
 materials. Default mode is Cooked; `?mode=raw` explicitly selects browser Raw cook.
 The development cooked route currently serves the complete repaired fixed-High
-products in `.local/extreme-web-asset/bistro-fixed-high-r2`. These products have
+products in `.local/assets/bistro/`. These products have
 not passed the exhaustive quality search; successful loading is not quality acceptance.
 Offline products deliver AVIF and exact planes; the runtime encodes BC7/BC5/BC4
 with explicitly configured Spark kernels. Source resolution, alpha cutoff and

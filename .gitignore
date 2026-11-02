@@ -3,6 +3,7 @@ dist
 *.tsbuildinfo
 .DS_Store
 *.local
+.local/
 .local/validation/
 docs/status.generated.md
 validation/evidence/verification.json

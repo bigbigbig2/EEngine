@@ -60,7 +60,7 @@ npm run build:scgi-cornell
 
 - 本地 GLB：`assets/source/three-ssgi-cornell.glb`，21104 bytes，SHA-256 `5b942148b3d10f4e6b8f8c446ac6ba8089c61f48bdb65ca233017f920e974074`。
 - 8 个实例、290 个实例三角形；共享 mesh 后为 6 个 mesh / 286 个唯一源三角形，不能把这两个统计误当几何丢失。
-- `assets/cooked/`：正常 `.oegpack`、`.oescene`、`scene.materials.json`；3 个文件约 21 KiB。GPU decoded page 与 runtime allocation 远大于下载包，不把压缩体积当显存占用。
+- `.local/assets/scgi-cornell-box/`：当前 immutable release 发布包，场景信息同目录，cook 中间文件在 `.cook/`。GPU decoded page 与 runtime allocation 远大于下载包，不把压缩体积当显存占用。
 - `verify-assets.mjs` 逐源 POSITION / NORMAL / UV / index 对照 GLB，并核对矩阵、材质、Unlit、单面、无额外 emission、8 instances 与 cast/receive flags。
 - glTF 本身没有 shadow flags；通过既有 cooker 的 node extras `castShadow/receiveShadow` 保留，最终 flags `[4,4,4,4,4,6,6,0]`。仅元数据适配，不改算法。
 - 二进制资产、下载源码与 vendor 在本地忽略；可复现脚本、许可证和带身份信息的 `assets/scene-info.json` 入库。

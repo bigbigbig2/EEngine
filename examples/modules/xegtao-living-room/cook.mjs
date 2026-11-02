@@ -6,14 +6,17 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 
+import { localAssetPaths } from "../../lib/local-asset-paths.mjs";
+
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 if (process.argv.length > 3) throw new Error("Usage: npm run cook:ao-room -- [original-living-room.glb]");
 const source = process.argv[2]
   ? resolve(process.argv[2])
   : resolve(root, "examples/assets/living_room_2_extended.glb");
 const expectedSourceSha256 = "ca63016604a24a317ed452c7194bbcc3fb7f7c3af2f233a933ba9027aa7e758e";
-const scratch = resolve(root, ".local/models/xegtao-living-room-cooked");
-const assets = fileURLToPath(new URL("./assets/", import.meta.url));
+const paths = localAssetPaths(root, "xegtao-living-room");
+const scratch = paths.cook;
+const assets = paths.root;
 const require = createRequire(new URL("../../../engine/package.json", import.meta.url));
 const { mat4, vec3 } = require("gl-matrix");
 
@@ -145,7 +148,7 @@ await run("engine/tools/cook-offline-scene.mjs", [
   "--fixed",
   "--resume"
 ]);
-const result = await publishScenePackage(scratch, resolve(assets, "cooked"));
+const result = await publishScenePackage(scratch, paths.root);
 const cookedManifest = JSON.parse(await readFile(resolve(scratch, "cook-receipt.json"), "utf8"));
 const nativeBuild = JSON.parse(
   await readFile(resolve(root, ".local/extreme-web-asset/native-build.json"), "utf8")

@@ -9,13 +9,17 @@ import { verifyAssetRelease } from "../../../engine/tools/asset-package-planner.
 import { readBlob } from "../../../engine/tools/asset-release-accounting.mjs";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 
+import { localAssetPaths } from "../../lib/local-asset-paths.mjs";
+
 const demo = fileURLToPath(new URL("./", import.meta.url));
 const root = resolve(demo, "../../..");
 const require = createRequire(resolve(root, "engine/package.json"));
 const { mat4, vec3 } = require("gl-matrix");
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
-const sourceBytes = await readFile(resolve(root, "examples/assets/three/rendering-lab/dungeon_warkarma.glb"));
+const sourceBytes = await readFile(
+  resolve(root, "examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb")
+);
 const source = JSON.parse(sourceBytes.subarray(20, 20 + sourceBytes.readUInt32LE(12)));
 const min = [Infinity, Infinity, Infinity],
   max = [-Infinity, -Infinity, -Infinity];
@@ -296,9 +300,11 @@ const header = Buffer.alloc(20),
 );
 binHeader.writeUInt32LE(binary.length);
 binHeader.writeUInt32LE(0x004e4942, 4);
-const input = resolve(demo, "assets/playground.glb"),
-  output = resolve(root, ".local/models/dungeon-playground-cooked");
-const dungeonRoot = resolve(demo, "assets/cooked");
+const paths = localAssetPaths(root, "dungeon-playground");
+await mkdir(paths.cook, { recursive: true });
+const input = resolve(paths.cook, "playground.glb"),
+  output = paths.cook;
+const dungeonRoot = localAssetPaths(root, "dungeon").root;
 const closure = await verifyAssetRelease(dungeonRoot);
 const dungeon = JSON.parse(await readBlob(dungeonRoot, closure.rows, closure.root.scene));
 await writeFile(input, Buffer.concat([header, jsonChunk, binHeader, binary]));
@@ -321,5 +327,5 @@ const framing = {
 };
 const playground = { seed: "0x5741524b", counts, groundSize: planeSize, floor, dungeonBounds: { min, max } };
 await composeAssetReleases([dungeonRoot, output], destination, { framing, playground });
-await publishScenePackage(destination, resolve(demo, "assets/playground-cooked"));
+await publishScenePackage(destination, paths.root);
 console.log(JSON.stringify({ playground, framing }, null, 2));

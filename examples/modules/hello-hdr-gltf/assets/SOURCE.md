@@ -18,8 +18,8 @@
 
 ## Pre-cooked runtime products
 
-- Runtime products are generated from `venice_mask.glb` with `node engine/tools/cook-offline-scene.mjs examples/modules/hello-hdr-gltf/assets/venice_mask.glb .local/models/hello-hdr-gltf-cooked 4 --fixed`, then published with `engine/tools/extreme-web-asset/scene-package.mjs`.
-- `assets/cooked/release.json` owns the immutable runtime closure in `locators/` and `shards/`: Model V2, Geometry/Query, Material/Instance and Image5 products. Image payloads are AVIF; BC7 is the GPU residency target, not the stored image codec. The fixed High cook records `qualityEvaluated: false` and does not claim completed quality selection.
+- Runtime products are generated from `venice_mask.glb` with `npm run cook:hello-hdr-gltf --prefix examples`. Intermediates stay in `.local/assets/hello-hdr-gltf/.cook/`; the verified release is published directly into `.local/assets/hello-hdr-gltf/`.
+- `.local/assets/hello-hdr-gltf/release.json` owns the immutable runtime closure in `locators/` and `shards/`: Model V2, Geometry/Query, Material/Instance and Image5 products. The plugin keeps the browser route `modules/hello-hdr-gltf/assets/cooked/` unchanged. Image payloads are AVIF; BC7 is the GPU residency target, not the stored image codec. The fixed High cook records `qualityEvaluated: false` and does not claim completed quality selection.
 - Source GLB SHA-256: `fe5873882034b3071fab964d72b58f8184b8a86f8b20dc539dfb8da75f0227be`.
 
 - The source GLB is retained for provenance and regeneration, not emitted in the static runtime package. Cooked geometry is the repository's Native Offline GeometryProduct; geometry profile and conversion limits remain those of that cooker.

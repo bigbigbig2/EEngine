@@ -14,9 +14,8 @@ The source GLB remains checked in as the provenance and recook input. To regener
 
 ```powershell
 node engine/tools/build-image-resampler-native.mjs
-node engine/tools/cook-offline-scene.mjs examples/modules/hello-hdr-gltf/assets/venice_mask.glb .local/models/hello-hdr-gltf-cooked 4 --fixed
-node engine/tools/verify-offline-scene.mjs .local/models/hello-hdr-gltf-cooked
-node engine/tools/extreme-web-asset/scene-package.mjs .local/models/hello-hdr-gltf-cooked examples/modules/hello-hdr-gltf/assets/cooked
+npm run cook:hello-hdr-gltf --prefix examples
+node engine/tools/verify-offline-scene.mjs .local/assets/hello-hdr-gltf
 ```
 
 The asset plugin emits only the current `release.json` dependency closure, HDR and attribution. The source GLB remains available locally for provenance and recooking, but is not copied into static deployment. Retired loose geometry, scene manifests and texture directories are not runtime inputs.

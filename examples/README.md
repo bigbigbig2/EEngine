@@ -78,9 +78,13 @@ yarn build:sky      # 单个模块示例构建
 
 ## 资源归属
 
-- 示例私有资源放在示例自己的 `assets/`（例如 Dungeon 的 `cooked/` 与 `playground-cooked/`），由该示例的 Vite 插件挂载，dev 与构建都由示例自己负责。
-- 需要外部大模型时，示例用 dev-only 路由从 `.local/` 只读挂载（例如 Bistro 的 `/assets/local-bistro/...`），模型不复制进仓库、也不进构建产物。
-- `examples/assets/` 只保留引擎 oracle 测试与 validation 仍要读取的共享 fixture（Dungeon 源模型、HDRI 及其 license/source 说明）；共享代码使用 `shared/` / `lib/`，不通过恢复旧目录结构规则来限制实际消费者。
+- Cook 产物按模型集中在 `.local/assets/<模型名>/`，不按 cook/cooked/metadata 拆分顶层目录，也不再写进示例源码目录。
+- 每个模型目录直接包含 `release.json`、`releases/`、`locators/`、`shards/` 等发布依赖；需要的 `scene-info.json` 放在同一目录。中间文件、进度和缓存收在该模型目录的 `.cook/` 中，不向浏览器开放。
+- 示例保留既有浏览器 URL，由 `lib/local-assets-plugin.mjs` 只读挂载对应模型目录；dev 支持 GET/HEAD 与字节 Range，静态构建核验并复制同一个 release 的完整闭包。不会开放整个 `.local`。
+- 当前模型目录包括 `dungeon`、`dungeon-playground`、`hello-hdr-gltf`、`sponza`、`xegtao-living-room`、`scgi-cornell-box`。AO 与 Dungeon 共享 `dungeon`，不重复 cook；Bistro 不属于本轮必需资产。
+- 在 `examples/` 运行 `npm run assets:check` 检查本机发布包；缺失或旧格式产物必须运行对应 `cook:*` 命令重新生成，不回退到旧 ABI。`cook:bistro` 和 `cook:bistro-smoke` 分别生成 Bistro 与小型 fixture 发布包。
+- 原始模型、HDR 与许可证仍放在已有源资产目录（包括 `.local/models/`）；纯程序化示例不需要额外 cook。Hello HDR GLTF 使用当前 `loadAssetRelease` 离线包；源 GLB 仅用于来源追溯和重新 cook，静态部署不复制源 GLB。
+- `examples/assets/` 保留共享源模型和 fixture；Dungeon 源模型由综合示例自己的 `assets/dungeon_warkarma.glb` 提供。共享代码使用 `shared/` / `lib/`，不通过恢复旧目录结构规则来限制实际消费者。
 
 ## 定位
 

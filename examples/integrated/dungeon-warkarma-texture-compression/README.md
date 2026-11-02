@@ -1,10 +1,10 @@
 # Dungeon Warkarma: Texture Compression
 
-当前默认`assets/playground-cooked/`组合完整离线 Dungeon 与 playground；`assets/cooked/`是同一份 Dungeon 本体。固定High产物明确未执行完整质量选优，不把成功加载视为画质或性能验收。
+当前默认 `.local/assets/dungeon-playground/` 组合完整离线 Dungeon 与 playground；`.local/assets/dungeon/` 是同一份 Dungeon 本体。固定High产物明确未执行完整质量选优，不把成功加载视为画质或性能验收。
 
 独立复制 `bistro-texture-compression` 的页面、样式、太阳日历、控制项和场景加载代码，
-默认加载本目录 `assets/playground-cooked/` 中的组合场景，包含 Dungeon Warkarma
-及其周围的 playground。Dungeon 原始离线产物保留在本例 `assets/cooked/`。
+默认加载 `.local/assets/dungeon-playground/` 中的组合场景，包含 Dungeon Warkarma
+及其周围的 playground。Dungeon 原始离线产物保留在 `.local/assets/dungeon/`。
 VSM 和日期太阳默认开启：2026 年第 44 天（2 月 13 日）、13:00、纬度 35°、
 经度 0°、直射太阳 2.20、天空能量 3.00，固定曝光 5。
 引擎和 npm 依赖仍使用工作区版本；模型资源不引用 Bistro。SSSR 参数预设与
@@ -110,9 +110,9 @@ $env:CXX = (Resolve-Path .local/toolchains/llvm-mingw-20261006-ucrt-x86_64/bin/c
 node engine/tools/build-native-cooker.mjs
 node engine/tools/build-image-resampler-native.mjs
 $env:EENGINE_IMAGE_QUALITY = "high"
-node engine/tools/cook-offline-scene.mjs examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb .local/models/dungeon-warkarma-cooked 1 --vt
-node engine/tools/verify-offline-scene.mjs .local/models/dungeon-warkarma-cooked
-node engine/tools/extreme-web-asset/scene-package.mjs .local/models/dungeon-warkarma-cooked examples/integrated/dungeon-warkarma-texture-compression/assets/cooked
+node engine/tools/cook-offline-scene.mjs examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb .local/assets/dungeon/.cook 1 --vt
+node engine/tools/verify-offline-scene.mjs .local/assets/dungeon/.cook
+node engine/tools/extreme-web-asset/scene-package.mjs .local/assets/dungeon/.cook .local/assets/dungeon
 node examples/integrated/dungeon-warkarma-texture-compression/build-playground.mjs
 ```
 

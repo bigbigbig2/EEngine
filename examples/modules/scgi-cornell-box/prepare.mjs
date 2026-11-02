@@ -5,6 +5,11 @@ import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
+import { verifyAssetRelease } from "../../../engine/tools/asset-package-planner.mjs";
+import { readBlob } from "../../../engine/tools/asset-release-accounting.mjs";
+import { readInstanceProduct } from "../../../engine/.test-dist/assets/InstanceProduct.js";
+
+import { localAssetPaths } from "../../lib/local-asset-paths.mjs";
 
 export const THREE_REVISION = "7e89746a687bb88271253698fa108b1dd59825d0";
 const THREE_VERSION = "0.187.0";
@@ -12,7 +17,8 @@ const INTEGRITY = "Qiu7R+Cmh8CstZsY1uJOSWnVlfo7ZtNLV7mF8Jltk3LB3AtDu9cRZlcnRKkAk
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const directory = fileURLToPath(new URL("./", import.meta.url));
 const source = resolve(directory, "assets/source");
-const scratch = resolve(root, ".local/models/scgi-cornell-box");
+const paths = localAssetPaths(root, "scgi-cornell-box");
+const scratch = paths.cook;
 const vendor = resolve(root, `.local/three-cornell/${THREE_VERSION}`);
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -61,14 +67,14 @@ async function main() {
   await mkdir(source, { recursive: true });
   await mkdir(vendor, { recursive: true });
   await mkdir(scratch, { recursive: true });
-  const paths = [
+  const sourceFiles = [
     "examples/webgpu_postprocessing_ssgi.html",
     "examples/jsm/tsl/display/SSGINode.js",
     "examples/jsm/tsl/display/TRAANode.js",
     "LICENSE"
   ];
   const provenance = [];
-  for (const path of paths) {
+  for (const path of sourceFiles) {
     const url = `https://raw.githubusercontent.com/mrdoob/three.js/${THREE_REVISION}/${path}`;
     const filename = path.split("/").at(-1);
     const dest = resolve(source, filename);
@@ -137,7 +143,7 @@ async function main() {
     "--fixed",
     "--resume"
   ]);
-  const publication = await publishScenePackage(scratch, resolve(directory, "assets/cooked"));
+  const publication = await publishScenePackage(scratch, paths.root);
   const manifest = JSON.parse(await readFile(resolve(scratch, "cook-receipt.json"), "utf8"));
   assert.equal(manifest.source.sha256, sha256(bytes));
   const { readOfflineCatalog } = await import("../../../engine/tools/offline-asset-catalog.mjs");
@@ -149,6 +155,18 @@ async function main() {
       Number(mesh.castShadow) * 2 + Number(mesh.receiveShadow) * 4
     )
   );
+  const closure = await verifyAssetRelease(paths.root);
+  const product = JSON.parse(await readBlob(paths.root, closure.rows, closure.root.scene));
+  const cookedFlags = new Map();
+  for (const page of product.cellPages) {
+    for (const cell of JSON.parse(await readBlob(paths.root, closure.rows, page))) {
+      const record = JSON.parse(await readBlob(paths.root, closure.rows, cell.blob));
+      for (const block of record.blocks) {
+        const instances = readInstanceProduct(await readBlob(paths.root, closure.rows, block.blob));
+        instances.ids.forEach((id, index) => cookedFlags.set(id, instances.flags[index]));
+      }
+    }
+  }
   const info = {
     upstream: { revision: THREE_REVISION, version: THREE_VERSION, license: "MIT", files: provenance },
     source: "assets/source/three-ssgi-cornell.glb",
@@ -186,7 +204,7 @@ async function main() {
     bounds: { min: box.min.toArray(), max: box.max.toArray() },
     triangles: meshes.reduce((sum, mesh) => sum + mesh.geometry.index.count / 3, 0),
     uniqueSourceTriangles: manifest.source.triangles,
-    cookedInstanceFlags: cookedScene.instances.map((instance) => instance.flags),
+    cookedInstanceFlags: [...cookedFlags].sort(([a], [b]) => a - b).map(([, flags]) => flags),
     cook: { profile: "full source geometry; fixed offline product; no images", publication },
     differences: [
       "No external model exists upstream; GLB exports the exact pinned procedural mesh construction.",
@@ -197,7 +215,8 @@ async function main() {
       "FSR3 Native AA is optional, not TRAA. EEngine neutral present is not three.js NoToneMapping."
     ]
   };
-  await writeFile(resolve(directory, "assets/scene-info.json"), JSON.stringify(info, null, 2) + "\n");
+  await mkdir(paths.root, { recursive: true });
+  await writeFile(resolve(paths.root, "scene-info.json"), JSON.stringify(info, null, 2) + "\n");
   console.log(
     JSON.stringify({ sourceSha256: info.sourceSha256, triangles: info.triangles, publication }, null, 2)
   );

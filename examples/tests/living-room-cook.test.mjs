@@ -9,12 +9,17 @@ import { fileURLToPath } from "node:url";
 
 const run = promisify(execFile);
 const script = fileURLToPath(new URL("../modules/xegtao-living-room/cook.mjs", import.meta.url));
-const receipt = new URL("../modules/xegtao-living-room/assets/scene-info.json", import.meta.url);
+const receipt = new URL("../../.local/assets/xegtao-living-room/scene-info.json", import.meta.url);
+const readReceipt = () =>
+  readFile(receipt).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
 const sourceHash = "ca63016604a24a317ed452c7194bbcc3fb7f7c3af2f233a933ba9027aa7e758e";
 
 test("living-room cooking requires the original source and preserves publication on missing/wrong inputs", async () => {
   const directory = await mkdtemp(join(tmpdir(), "eengine-living-room-"));
-  const before = await readFile(receipt);
+  const before = await readReceipt();
   try {
     const source = join(directory, "original source.glb");
     await assert.rejects(run(process.execPath, [script, source], { windowsHide: true }), (error) => {
@@ -29,7 +34,7 @@ test("living-room cooking requires the original source and preserves publication
       assert.ok(error.stderr.includes(sourceHash));
       return true;
     });
-    assert.deepEqual(await readFile(receipt), before);
+    assert.deepEqual(await readReceipt(), before);
   } finally {
     assert.equal(dirname(await realpath(directory)), await realpath(tmpdir()));
     assert.ok(basename(directory).startsWith("eengine-living-room-"));

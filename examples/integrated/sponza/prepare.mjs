@@ -6,10 +6,13 @@ import { fileURLToPath } from "node:url";
 import { atomicWrite, embedGltf, fetchSourceFile, sha256, sourcePath } from "./source.mjs";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 
+import { localAssetPaths } from "../../lib/local-asset-paths.mjs";
+
 const root = fileURLToPath(new URL("../../../", import.meta.url));
-const assets = fileURLToPath(new URL("./assets/", import.meta.url));
-const source = resolve(assets, "source");
-const scratch = resolve(root, ".local/models/sponza-integrated-cooked");
+const paths = localAssetPaths(root, "sponza");
+const assets = paths.root;
+const source = fileURLToPath(new URL("./assets/source/", import.meta.url));
+const scratch = paths.cook;
 const lock = JSON.parse(await readFile(new URL("./source-lock.json", import.meta.url), "utf8"));
 const allowed = new Set(["--download-only"]);
 for (const argument of process.argv.slice(2)) {
@@ -72,7 +75,7 @@ if (!process.argv.includes("--download-only")) {
   assert.equal(manifest.source.materials, 25);
   assert.equal(manifest.source.images, 69);
   assert.equal(document.materials.filter((m) => m.alphaMode === "MASK").length, 3);
-  const published = await publishScenePackage(scratch, resolve(assets, "cooked"));
+  const published = await publishScenePackage(scratch, paths.root);
   const nativeBuild = JSON.parse(
     await readFile(resolve(root, ".local/extreme-web-asset/native-build.json"), "utf8")
   );
