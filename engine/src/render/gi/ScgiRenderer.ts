@@ -114,13 +114,14 @@ export class ScgiRenderer {
     return {
       runtime,
       queryBytes: query,
-      supportOccupancyBytesPerView: this.runtime.currentPlan?.support.bytes ?? 0,
+      supportIndexBytesPerView: this.runtime.currentPlan?.support.bytes ?? 0,
       receiverPublications: scgiReceiverSnapshotCost(this.graphics.device),
       retainedReceiverBytes,
       screenProduct: {
         receiverStride: 64,
         fieldStride: 64,
         halfPixels: this.runtime.currentPlan?.halfPixels ?? 0,
+        screenDivisor: this.runtime.currentPlan?.profile.screenDivisor ?? 0,
         nativeTaps: 4,
         nativeMissRecoveryCandidates: 11,
         nativeHalfRadius: 5,
@@ -257,6 +258,8 @@ export class ScgiRenderer {
     const configuration = JSON.stringify([
       width,
       height,
+      settings.screenDivisor,
+      settings.spatial ? settings.spatialRadius : 1,
       settings.resolution,
       settings.cascades,
       settings.patches,
@@ -273,6 +276,8 @@ export class ScgiRenderer {
         {
           width,
           height,
+          screenDivisor: settings.screenDivisor,
+          spatialRadius: settings.spatial ? settings.spatialRadius : 1,
           resolution: settings.resolution,
           cascades: settings.cascades,
           patches: settings.patches,
@@ -309,9 +314,11 @@ export class ScgiRenderer {
       }
       assertPreparing();
       screen.configuration = configuration;
-      if (!master) {
-        this.retireEstimator();
-      }
+      // A View extent/divisor change invalidates its screen history, not the
+      // world transport PSOs or every other View's Gather owner.
+      screen.gather?.retire();
+      screen.gather = null;
+      screen.gatherKey = "";
     }
     if (master) {
       const transaction = this.runtime.prepare(command, {
@@ -425,7 +432,19 @@ export class ScgiRenderer {
     }
     assertPreparing();
     const estimatorKey = JSON.stringify([
-      configuration,
+      settings.resolution,
+      settings.cascades,
+      settings.patches,
+      updateCapacity,
+      settings.requests,
+      settings.bounceRequests,
+      settings.spatial ? settings.spatialRadius : 1,
+      scgiExecutionCapacity(
+        command.device.limits,
+        updateCapacity,
+        settings.hemisphereSamples,
+        settings.batchRays
+      ),
       settings.hemisphereSamples,
       settings.maximumLights,
       settings.multiBounce,
@@ -462,6 +481,7 @@ export class ScgiRenderer {
     if (
       this.estimator === null ||
       this.estimatorKey !== estimatorKey ||
+      !this.estimator.matchesPlan(this.runtime.currentPlan!) ||
       !this.estimator.refresh(estimatorInput)
     ) {
       this.retireEstimator();

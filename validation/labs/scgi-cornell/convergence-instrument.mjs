@@ -4,8 +4,10 @@ import { NativeSurface as DiagnosticSurface } from "/@fs/__ROOT__/engine/src/ren
 import { ScgiEstimator as DiagnosticEstimator } from "/@fs/__ROOT__/engine/src/render/gi/ScgiEstimator.ts";
 import { unpackScgiIrradiance as diagnosticUnpack } from "/@fs/__ROOT__/engine/src/render/gi/ScgiAbi.ts";
 import { GPUCommandContext as DiagnosticCommand } from "/@fs/__ROOT__/engine/src/framegraph/GPUCommandContext.ts";
+import { readDevToolsFrames as diagnosticFrames } from "/@fs/__ROOT__/engine/src/devtools/FrameQueries.ts";
 
 let diagnosticTransaction, diagnosticHdr, diagnosticEstimator;
+let diagnosticResponse;
 let diagnosticReplay;
 let diagnosticMeasure = false,
   diagnosticTimes = [],
@@ -13,6 +15,58 @@ let diagnosticMeasure = false,
 const diagnosticCreate = DiagnosticCommand.create;
 DiagnosticCommand.create = function (graphics, label) {
   const command = diagnosticCreate.call(this, graphics, label);
+  if (diagnosticResponse) {
+    const observation = diagnosticResponse;
+    command.onBeforeFinish.addOne(() => {
+      const tx = diagnosticTransaction;
+      if (tx?.command !== command) return;
+      const index = observation.rows.length;
+      if (index >= observation.count) throw Error("Response reduction capacity exceeded");
+      const row = {
+        sampleSerial: tx.publication.sampleSerial,
+        issuedAtHostMs: null,
+        completedAtHostMs: null
+      };
+      observation.rows.push(row);
+      const params = command.allocateTransientBufferAndLoad(
+        new Uint32Array([
+          observation.targets.length,
+          observation.plan.world.ranges.patches.offset / 4,
+          index,
+          observation.plan.world.ranges.cacheState.offset / 4
+        ]).buffer
+      );
+      const pass = command.beginComputePass({ label: "diagnostic/fixed-world response reduction" });
+      pass.setPipeline(observation.pipeline);
+      pass.setBindGroup(
+        0,
+        graphics.device.createBindGroup({
+          layout: observation.pipeline.getBindGroupLayout(0),
+          entries: [tx.publication.world.buffer, observation.targetBuffer, params, observation.output].map(
+            (buffer, binding) => ({ binding, resource: { buffer } })
+          )
+        })
+      );
+      pass.dispatchWorkgroups(1);
+      pass.end();
+      command.observeSubmission({
+        submitted: () => {
+          row.issuedAtHostMs = performance.now() - observation.changedAt;
+        },
+        aborted: () => {
+          throw Error("Response observation was aborted");
+        },
+        failed: (error) => {
+          throw error;
+        }
+      });
+      observation.jobs.push(
+        command.gpuDone.then(() => {
+          row.completedAtHostMs = performance.now() - observation.changedAt;
+        })
+      );
+    });
+  }
   if (!diagnosticMeasure) return command;
   const device = graphics.device,
     encoder = command.gpu_encoder;
@@ -135,6 +189,126 @@ const diagnosticEvaluate = (coefficients, normal) =>
     )
   );
 const diagnosticLuma = (rgb) => rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+function diagnosticPatchSupport(plan, world, scratch, index, patches) {
+  const f = new Float32Array(world.buffer);
+  const base = plan.world.ranges.patches.offset / 4;
+  const state = plan.world.ranges.cacheState.offset / 4;
+  const counts = plan.support.ranges.counts.offset / 4;
+  const offsets = plan.support.ranges.offsets.offset / 4;
+  const radiusCells = plan.profile.spatialRadius;
+  const members = plan.support.ranges[radiusCells === 1 ? "narrow" : "wide"].offset / 4;
+  const momentBase = plan.world.ranges.visibility.offset / 4;
+  const resolution = plan.profile.resolution + 4;
+  const cells = resolution ** 3 * plan.profile.cascades;
+  const vector = (at) => [...f.subarray(at, at + 3)];
+  const dot = (a, b) => a.reduce((sum, value, i) => sum + value * b[i], 0);
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const unit = (v) => v.map((x) => x / Math.hypot(...v));
+  const valid = (slot) => {
+    const at = base + slot * 76;
+    return (
+      world[state + slot * 4 + 3] !== 0 &&
+      world[state + slot * 4 + 1] === 0 &&
+      world[at + 39] > 0 &&
+      [0, 1, 2, 3].every((i) => world[at + 64 + i] === world[4 + i])
+    );
+  };
+  const visibility = (slot, normal, delta, scale) => {
+    const distance = Math.hypot(...delta);
+    if (distance <= scale * 1e-5) return 1;
+    const direction = delta.map((x) => x / distance);
+    const tangent = unit(cross(normal, Math.abs(normal[0]) > 0.99 ? [0, 0, 1] : [1, 0, 0]));
+    const bitangent = unit(cross(normal, tangent));
+    const local = [dot(tangent, direction), dot(bitangent, direction), Math.max(0, dot(normal, direction))];
+    const denominator = Math.max(Math.abs(local[0]) + Math.abs(local[1]) + local[2], 1e-20);
+    const p = local.slice(0, 2).map((x) => x / denominator);
+    const uv = [p[0] + p[1], p[0] - p[1]].map((x) => Math.max(0, Math.min(3, (x * 0.5 + 0.5) * 4 - 0.5)));
+    const low = uv.map(Math.floor),
+      fraction = uv.map((x, i) => x - low[i]);
+    const moment = [0, 0];
+    for (let corner = 0; corner < 4; corner++) {
+      const step = [corner & 1, corner >> 1];
+      const pixel = low.map((x, i) => Math.min(3, x + step[i]));
+      const weight = step.reduce((value, s, i) => value * (s ? fraction[i] : 1 - fraction[i]), 1);
+      const at = momentBase + (slot * 16 + pixel[1] * 4 + pixel[0]) * 2;
+      moment[0] += f[at] * weight;
+      moment[1] += f[at + 1] * weight;
+    }
+    const normalized = distance / (scale * 2);
+    if (normalized <= moment[0]) return 1;
+    const variance = Math.abs(moment[1] - moment[0] ** 2);
+    return (variance / Math.max(variance + (normalized - moment[0]) ** 2, 1e-30)) ** 3;
+  };
+  const rows = [];
+  for (const target of patches) {
+    if (!valid(target.slot)) continue;
+    const c = target.cascade,
+      scale = f[27 + c * 4];
+    const signed = new Int32Array(world.buffer);
+    const relative = target.position.map((x, i) => Math.floor(x / scale) - signed[40 + c * 4 + i] + 2);
+    if (relative.some((x) => x < 0 || x >= resolution)) continue;
+    const cell =
+      (radiusCells === 1 ? 0 : cells) +
+      c * resolution ** 3 +
+      (relative[0] * resolution + relative[1]) * resolution +
+      relative[2];
+    let geometric = 0,
+      accepted = 0,
+      weightSum = 0,
+      weightSquared = 0;
+    for (let i = 0; i < index[counts + cell]; i++) {
+      const slot = index[members + index[offsets + cell] + i],
+        at = base + slot * 76;
+      if (
+        !valid(slot) ||
+        ![0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11].every((lane) => world[at + 8 + lane] === target.identity[lane])
+      )
+        continue;
+      const normal = vector(at + 4),
+        position = vector(at);
+      const delta = position.map((x, axis) => target.position[axis] - x);
+      const tolerance = Math.max(f[at + 7], scale * 0.02),
+        distance = dot(delta, delta),
+        radius = scale * radiusCells;
+      if (
+        dot(normal, target.normal) < 0.9 ||
+        Math.abs(dot(delta, normal)) > tolerance ||
+        Math.abs(dot(delta, target.normal)) > tolerance ||
+        distance > radius * radius
+      )
+        continue;
+      const radial = Math.max(0, 1 - distance / (radius * radius)) ** 2;
+      if (radial === 0) continue;
+      geometric++;
+      const weight = radial * visibility(slot, normal, delta, scale);
+      if (weight > 0) {
+        accepted++;
+        weightSum += weight;
+        weightSquared += weight * weight;
+      }
+    }
+    rows.push({ geometric, accepted, effective: weightSum ** 2 / Math.max(weightSquared, 1e-30) });
+  }
+  const distribution = (key) => {
+    const values = rows.map((row) => row[key]).sort((a, b) => a - b);
+    return {
+      minimum: values[0] ?? 0,
+      p50: values[Math.floor(values.length * 0.5)] ?? 0,
+      p95: values[Math.floor(values.length * 0.95)] ?? 0,
+      maximum: values.at(-1) ?? 0
+    };
+  };
+  return {
+    scope:
+      "Independent f64 replay of actual A1 world/index/moments on every current valid patch, not a capacity proxy or GPU timing",
+    patches: rows.length,
+    geometric: distribution("geometric"),
+    visibilityAccepted: distribution("accepted"),
+    effectiveContributors: distribution("effective"),
+    singleSupport: rows.filter((row) => row.accepted === 1).length,
+    zeroSupport: rows.filter((row) => row.accepted === 0).length
+  };
+}
 function diagnosticImage(width, height, pixel) {
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -161,7 +335,8 @@ async function diagnosticSnapshot(images) {
     p.privateScratch.buffer,
     p.anchors[0].buffer,
     p.candidateWorldField.segments[0].buffer,
-    diagnosticEstimator.buffer
+    diagnosticEstimator.buffer,
+    p.supportIndex.buffer
   ];
   const readbacks = sources.map((source) =>
     renderer.device.createBuffer({
@@ -185,7 +360,7 @@ async function diagnosticSnapshot(images) {
     ]);
   renderer.device.queue.submit([encoder.finish()]);
   await Promise.all(readbacks.map((buffer) => buffer.mapAsync(GPUMapMode.READ)));
-  const [world, scratch, anchors, field, estimate] = readbacks.map(
+  const [world, scratch, anchors, field, estimate, supportIndex] = readbacks.map(
     (buffer) => new Uint32Array(buffer.getMappedRange().slice(0))
   );
   for (const buffer of readbacks) {
@@ -229,6 +404,7 @@ async function diagnosticSnapshot(images) {
       effective: world[at + 39],
       sourcePhysical: world[at + 27],
       version: world[at + 31],
+      updateAge: Math.max(0, world[19] - world[at + 29]),
       rank: world[at + 68],
       fault: world[at + 70],
       continuationMisses: world[at + 71],
@@ -270,14 +446,58 @@ async function diagnosticSnapshot(images) {
   }
   const result = {
     frame: renderer.frame_count,
+    observedAtHostMs: performance.now(),
     receivers,
     valid,
     zero,
     epochs: [...world.slice(0, 8)],
+    worldFault: world[15],
     estimator: [...estimate.slice(0, 32)],
     counters: [...scratch.slice(control, control + 64)],
+    filterControl: [
+      ...scratch.slice(
+        plan.scratch.ranges.filterControl.offset / 4,
+        plan.scratch.ranges.filterControl.offset / 4 + 16
+      )
+    ],
+    supportControl: [...supportIndex.slice(0, 16)],
     patches,
-    probes
+    probes,
+    observations: {
+      patchSupport: images ? diagnosticPatchSupport(plan, world, scratch, supportIndex, patches) : null,
+      selectedUpdates: scratch[control + 28],
+      actualHemisphereRays: estimate[3],
+      actualVisibilityRays: estimate[4],
+      punctualOccluded: estimate[21],
+      punctualVisible: estimate[22],
+      continuationQueries: estimate[16],
+      continuationHits: estimate[17],
+      oldestUpdateAge: scratch[control + 33],
+      completeCohorts: [...rawBySlot.values()].filter((raw) => raw.valid === 1).length,
+      failedCohorts: [...rawBySlot.values()].filter((raw) => raw.valid !== 1).length,
+      support: Array.from({ length: plan.profile.spatialRadius === 1 ? 1 : 2 }, (_, tier) => {
+        const cells = (plan.profile.resolution + 4) ** 3 * plan.profile.cascades;
+        const first = plan.support.ranges.counts.offset / 4 + tier * cells;
+        const counts = [...supportIndex.slice(first, first + cells)].sort((a, b) => a - b);
+        const nonempty = counts.filter((value) => value > 0);
+        return {
+          radiusCells: tier + 1,
+          memberships: supportIndex[tier],
+          cells,
+          occupiedCells: nonempty.length,
+          emptyCells: cells - nonempty.length,
+          occupiedP50: nonempty[Math.floor(nonempty.length * 0.5)] ?? 0,
+          occupiedP95: nonempty[Math.floor(nonempty.length * 0.95)] ?? 0,
+          maximum: counts.at(-1) ?? 0
+        };
+      }),
+      cascades: Array.from({ length: plan.profile.cascades }, (_, cascade) => ({
+        cascade,
+        live: patches.filter((patch) => patch.cascade === cascade).length,
+        rank0: patches.filter((patch) => patch.cascade === cascade && patch.rank === 0).length,
+        rank1: patches.filter((patch) => patch.cascade === cascade && patch.rank === 1).length
+      }))
+    }
   };
   if (images) {
     await hdrRead.mapAsync(GPUMapMode.READ);
@@ -373,6 +593,195 @@ async function diagnosticSnapshot(images) {
   return result;
 }
 window.__convergence = {
+  async response(candela, count = 128) {
+    const snapshot = await diagnosticSnapshot(false);
+    const targets = [];
+    for (let instance = 0; instance < 7; instance++) {
+      const candidates = snapshot.patches.filter(
+        (p) => p.rank === 0 && p.identity[2] === instance && p.real >= 16
+      );
+      for (let i = 0; i < Math.min(12, candidates.length); i++)
+        targets.push(candidates[Math.floor((i * candidates.length) / Math.min(12, candidates.length))]);
+    }
+    if (targets.length === 0) throw Error("Response needs mature real fixed world points");
+    const targetWords = new Uint32Array(targets.length * 20),
+      targetFloats = new Float32Array(targetWords.buffer);
+    targets.forEach((target, i) => {
+      const at = i * 20;
+      targetWords.set([target.slot, target.lifetime], at);
+      targetFloats.set(target.position, at + 2);
+      targetFloats.set(target.normal, at + 5);
+      targetWords.set(target.identity, at + 8);
+    });
+    const device = renderer.device;
+    const targetBuffer = device.createBuffer({
+      size: targetWords.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    });
+    const output = device.createBuffer({
+      size: count * 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+    });
+    const read = device.createBuffer({
+      size: count * 16,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+    });
+    device.queue.writeBuffer(targetBuffer, 0, targetWords);
+    try {
+      const pipeline = await device.createComputePipelineAsync({
+        layout: "auto",
+        compute: {
+          entryPoint: "main",
+          module: device.createShaderModule({
+            code: `
+@group(0) @binding(0) var<storage,read> world:array<u32>;
+@group(0) @binding(1) var<storage,read> targets:array<u32>;
+@group(0) @binding(2) var<uniform> params:vec4u;
+@group(0) @binding(3) var<storage,read_write> output:array<vec4f>;
+var<workgroup> sums:array<vec4f,64>;
+fn f(at:u32)->f32{return bitcast<f32>(world[at]);}
+fn irradiance(at:u32,offset:u32)->f32 {
+  let n=vec3f(f(at+4u),f(at+5u),f(at+6u));
+  var color=vec3f(0.0);
+  for(var c=0u;c<3u;c++) {
+    color[c]=max(0.0,0.28209479177387814*f(at+offset+c)+0.4886025119029199*
+      (n.x*f(at+offset+3u+c)+n.y*f(at+offset+6u+c)+n.z*f(at+offset+9u+c)));
+  }
+  return dot(color,vec3f(.2126,.7152,.0722));
+}
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_index) lane:u32) {
+  var sum=vec4f(0.0);
+  for(var i=lane;i<params.x;i+=64u) {
+    let record=i*20u;let slot=targets[record];let at=params.y+slot*76u;
+    var matches=world[params.w+slot*4u+3u]!=0u&&world[at+23u]==targets[record+1u];
+    for(var k=0u;k<3u;k++) {matches=matches&&world[at+k]==targets[record+2u+k]&&world[at+4u+k]==targets[record+5u+k];}
+    for(var k=0u;k<12u;k++) {matches=matches&&world[at+8u+k]==targets[record+8u+k];}
+    if(matches) {sum+=vec4f(irradiance(at,40u),irradiance(at,52u),1.0,0.0);}
+  }
+  sums[lane]=sum;workgroupBarrier();
+  for(var stride=32u;stride>0u;stride>>=1u) {
+    if(lane<stride) {sums[lane]+=sums[lane+stride];} workgroupBarrier();
+  }
+  if(lane==0u) {output[params.z]=vec4f(sums[0].xy/max(sums[0].z,1.0),sums[0].z,0.0);}
+}`
+          })
+        }
+      });
+      const before = {
+        a0: targets.reduce((sum, p) => sum + diagnosticLuma(p.values[0]), 0) / targets.length,
+        a2: targets.reduce((sum, p) => sum + diagnosticLuma(p.values[2]), 0) / targets.length
+      };
+      const observation = {
+        pipeline,
+        targetBuffer,
+        output,
+        targets,
+        count,
+        plan: diagnosticTransaction.workset.plan,
+        rows: [],
+        jobs: [],
+        changedAt: performance.now()
+      };
+      diagnosticResponse = observation;
+      point.intensity = candela;
+      await frames(count);
+      diagnosticResponse = null;
+      await Promise.all(observation.jobs);
+      const encoder = device.createCommandEncoder();
+      encoder.copyBufferToBuffer(output, 0, read, 0, read.size);
+      device.queue.submit([encoder.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const values = new Float32Array(read.getMappedRange());
+      const rows = observation.rows.map((row, i) => ({
+        ...row,
+        frame: i + 1,
+        a0: values[i * 4],
+        a2: values[i * 4 + 1],
+        matched: values[i * 4 + 2]
+      }));
+      if (rows.length !== count || rows.some((row) => row.matched !== targets.length))
+        throw Error("Response lost an exact fixed world point");
+      read.unmap();
+      return {
+        candela,
+        before,
+        targets: targets.map((p) => ({
+          slot: p.slot,
+          position: p.position,
+          normal: p.normal,
+          identity: p.identity
+        })),
+        rows,
+        scope:
+          "Continuous production frame sequence with one diagnostic GPU reduction per command; no intermediate readback or CPU work control. Host submit/completion observations, not display latency. All exact point identities/positions/normals retained."
+      };
+    } finally {
+      diagnosticResponse = null;
+      targetBuffer.destroy();
+      output.destroy();
+      read.destroy();
+    }
+  },
+  async measure(count = 32) {
+    const runtime = renderer.devtools;
+    const id = "scgi-complete-command";
+    if (!runtime.profile(id))
+      runtime.registerProfile(
+        {
+          id,
+          mode: "live",
+          groups: ["command-span"],
+          timestampScopes: [227],
+          timestampEveryAttempts: 1,
+          maxGpuIntervals: 2,
+          maxReadbackBytesPerSample: 32,
+          experimentId: null
+        },
+        []
+      );
+    runtime.selectProfile(id);
+    runtime.setMode("live");
+    const commands = [];
+    try {
+      for (let i = 0; i < count; i++) {
+        await frames(1);
+        await renderer.device.queue.onSubmittedWorkDone();
+        const deadline = performance.now() + 10000;
+        let latest;
+        do {
+          latest = diagnosticFrames(runtime, 1)[0];
+          if (latest?.timings.some((timing) => timing.scopeId === 227 && timing.status === "available"))
+            break;
+          if (performance.now() >= deadline) throw new Error("Complete command timing did not settle");
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        } while (true);
+        commands.push({
+          frame: renderer.frame_count,
+          timing: latest.timings.find((timing) => timing.scopeId === 227)
+        });
+      }
+    } finally {
+      runtime.setMode("off");
+    }
+    return {
+      commands,
+      evidence: renderer.surfaceCacheGiEvidence(),
+      scope: "Complete command GPU span including copy/clear/present; serial diagnostic pacing, not wall FPS"
+    };
+  },
+  async quality(divisor, updates, hemisphereSamples = 2) {
+    renderer.setSurfaceCacheGiSettings({
+      screenDivisor: divisor,
+      updateMode: "bounded",
+      updates,
+      hemisphereSamples,
+      batchRays: 0
+    });
+  },
+  async light(candela) {
+    point.intensity = candela;
+  },
   async stop() {
     cancelAnimationFrame(raf);
     await frameTask;
@@ -422,7 +831,7 @@ window.__convergence = {
   },
   async view(name) {
     element("view").value = name;
-    applySettings();
+    renderer.setSurfaceCacheGiSettings({ debug: name });
     await draw();
   },
   async fixed(count, move) {
@@ -457,6 +866,8 @@ window.__convergence = {
       const slots = new Map(snapshot.patches.map((p) => [p.slot, p]));
       series.push({
         frame: snapshot.frame,
+        observedAtHostMs: snapshot.observedAtHostMs,
+        observations: snapshot.observations,
         estimator: snapshot.estimator,
         counters: snapshot.counters,
         points: targets.map((target) => {

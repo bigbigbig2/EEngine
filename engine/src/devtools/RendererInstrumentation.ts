@@ -255,12 +255,15 @@ export function prepareRendererProfile(
     vsmHeaders?: boolean;
     geometryHeaders?: boolean;
     visibilityCounters?: boolean;
+    /** Two opt-in timestamp marker passes around this command, independent of native scope coverage. */
+    commandSpan?: boolean;
     producerGroups?: readonly string[];
   }
 ): string {
   const timestamps = options.timestampEveryAttempts ?? (options.mode === "live" ? 4 : 1);
   const counters = options.counterEveryAttempts ?? timestamps;
   const selectedGroups = [
+    ...(options.commandSpan ? ["command-span"] : []),
     ...(options.vsmHeaders ? ["vsm"] : []),
     ...(options.geometryHeaders ? ["geometry"] : []),
     ...(options.visibilityCounters ? ["visibility"] : []),
@@ -284,6 +287,8 @@ export function prepareRendererProfile(
     Boolean(options.geometryHeaders) +
     "-" +
     Boolean(options.visibilityCounters) +
+    "-" +
+    Boolean(options.commandSpan) +
     "-" +
     [...(options.producerGroups ?? [])].sort().join("+");
   if (!runtime.profile(id)) {

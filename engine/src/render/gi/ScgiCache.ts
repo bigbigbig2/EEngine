@@ -94,9 +94,9 @@ export class ScgiCache {
       claimClearCapacity: plan.world.ranges.touchedCells!.count,
       maximumClaimClearWrites:
         Math.min(plan.cells, plan.profile.requests) + Math.min(plan.cells, plan.profile.bounceRequests),
-      supportOccupancyBytes: plan.support.bytes,
-      supportOccupancyCells: plan.cells / 16,
-      preEstimatorDispatches: 12 + scanDispatches("cacheSlots") + scanDispatches("cacheWinner"),
+      supportIndexBytes: plan.support.bytes,
+      supportIndexCells: plan.support.ranges.counts!.count,
+      preEstimatorDispatches: 14 + scanDispatches("cacheSlots") + scanDispatches("cacheWinner"),
       postEstimatorDispatches: 6 + scanDispatches("cacheWinner"),
       numericExportBytes: plan.numeric.bytes,
       note: "Slot maintenance/classification remains capacity-bounded; claim writes follow touched IDs. Declared bytes are not measured DRAM traffic."

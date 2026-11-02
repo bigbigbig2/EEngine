@@ -148,15 +148,15 @@
           <summary>缓存与滤波 <span>ADVANCED</span></summary>
           <label
             >更新 profile<select id="update-profile">
-              <option value="all-active">源派生 / 全 active</option>
-              <option value="bounded">同工作量诊断 / U128</option>
+              <option value="all-active">全 active / 高成本</option>
+              <option value="bounded" selected>实时预算 / bounded</option>
             </select></label
           >
           <label
             >Voxel / m<input id="voxel" type="number" min="0.125" max="4" step="0.125" value="1"
           /></label>
           <label
-            >Updates / frame<input id="updates" type="number" min="1" max="8192" step="1" value="128"
+            >Updates / frame<input id="updates" type="number" min="1" max="8192" step="1" value="2048"
           /></label>
           <label
             >Hemisphere samples<input id="samples" type="number" min="1" max="64" step="1" value="2"

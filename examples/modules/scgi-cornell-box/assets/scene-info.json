@@ -422,9 +422,9 @@
   "cook": {
     "profile": "full source geometry; fixed offline product; no images",
     "publication": {
-      "products": 0,
-      "files": 3,
-      "bytes": 21429
+      "products": 42,
+      "files": 55,
+      "bytes": 42959
     }
   },
   "differences": [

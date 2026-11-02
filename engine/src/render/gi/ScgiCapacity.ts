@@ -2,8 +2,11 @@ import { nativeSurfaceBindingGroups } from "../../shaders/native_surface.js";
 import type { NativeSurfaceShaderProfile } from "../../shaders/native_surface.js";
 import { SCGI_ABI, SCGI_MAX_CASCADES } from "./ScgiAbi.js";
 import { scgiCacheScratchParts, SCGI_CACHE_WORKGROUP_SIZE } from "./ScgiCacheLayout.js";
+import { scgiInfluenceLayout } from "./ScgiInfluenceLayout.js";
 
 export interface ScgiAllocationProfile {
+  readonly screenDivisor?: 2 | 4;
+  readonly spatialRadius?: 1 | 2;
   readonly width: number;
   readonly height: number;
   readonly resolution: number;
@@ -90,10 +93,19 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
     throw new RangeError("SCGI update/patch/sentinel capacity is not representable");
   }
   const pixels = scgiInteger(profile.width * profile.height, "source pixel domain");
-  const halfWidth = Math.ceil(profile.width / 2);
-  const halfHeight = Math.ceil(profile.height / 2);
+  const screenDivisor = profile.screenDivisor ?? 2;
+  const spatialRadius = profile.spatialRadius ?? 2;
+  if (screenDivisor !== 2 && screenDivisor !== 4) {
+    throw new RangeError("SCGI screen divisor must be two or four");
+  }
+  if (spatialRadius !== 1 && spatialRadius !== 2) {
+    throw new RangeError("SCGI spatial radius must be one or two cells");
+  }
+  const halfWidth = Math.ceil(profile.width / screenDivisor);
+  const halfHeight = Math.ceil(profile.height / screenDivisor);
   const halfPixels = halfWidth * halfHeight;
-  const cells = scgiInteger(profile.resolution ** 3 * 16 * profile.cascades, "cell domain");
+  const mapLayers = 4;
+  const cells = scgiInteger(profile.resolution ** 3 * 16 * mapLayers * profile.cascades, "cell domain");
   const world = planScgiArena(limits, [
     ["header", 1, SCGI_ABI.worldHeader.stride],
     ["map", cells, SCGI_ABI.cell.stride],
@@ -101,15 +113,19 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
     ["cacheState", profile.patches, SCGI_ABI.cacheState.stride],
     ["freeSlots", profile.patches, 4],
     ["claims", cells, 4],
-    ["touchedCells", Math.min(cells, profile.requests + profile.bounceRequests), 4]
+    ["touchedCells", Math.min(cells, profile.requests + profile.bounceRequests), 4],
+    ["visibility", profile.patches * 16, 8],
+    ["visibilityVersion", profile.patches, 8]
   ]);
   const numeric = planScgiArena(limits, [
     ["header", 1, SCGI_ABI.worldHeader.stride],
-    ["irradiance", profile.patches, SCGI_ABI.numeric.stride]
+    ["irradiance", profile.patches, SCGI_ABI.numeric.stride],
+    ["visibility", profile.patches * 16, 8]
   ]);
   const scratch = planScgiArena(limits, [
     ["a1", profile.patches, 48],
     ["raw", profile.updates, SCGI_ABI.raw.stride],
+    ["rawVisibility", profile.updates * 16, 16],
     ["requests", profile.requests, SCGI_ABI.request.stride],
     ["updateList", profile.updates, 4],
     ["countersArgs", 16, 4],
@@ -129,10 +145,7 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
         limits.minUniformBufferOffsetAlignment ?? 256
       )
     },
-    [
-      ["occupancy", cells / 16, 4],
-      ["filterSettings", 24, 4]
-    ]
+    scgiInfluenceLayout(profile).parts
   );
   const fieldStride = SCGI_ABI.halfField.stride;
   const pixelsPerSegment = Math.floor(
@@ -159,12 +172,13 @@ export function planScgiAllocation(limits: ScgiBufferLimits, profile: ScgiAlloca
   const totalBytes = worldBytes + screenHistoryBytes + privateScratchBytes;
   scgiInteger(totalBytes, "allocation total", 1, Number.MAX_SAFE_INTEGER);
   return Object.freeze({
-    profile: Object.freeze({ ...profile }),
+    profile: Object.freeze({ ...profile, screenDivisor, spatialRadius }),
     pixels,
     halfWidth,
     halfHeight,
     halfPixels,
     cells,
+    mapLayers,
     world,
     numeric,
     scratch,
@@ -207,6 +221,7 @@ export function assertScgiAnchorCapabilities(limits: GPUSupportedLimits, plan: S
 /** Validate physical cache dispatches before the runtime allocates any arenas. */
 export function assertScgiCacheCapabilities(limits: GPUSupportedLimits, plan: ScgiAllocationPlan): void {
   const size = SCGI_CACHE_WORKGROUP_SIZE;
+  const influence = scgiInfluenceLayout(plan.profile);
   if (
     limits.maxStorageBuffersPerShaderStage < 4 ||
     limits.maxBindGroups < 1 ||
@@ -216,8 +231,11 @@ export function assertScgiCacheCapabilities(limits: GPUSupportedLimits, plan: Sc
     Math.ceil(Math.max(plan.profile.patches, plan.profile.requests + plan.profile.bounceRequests) / size) >
       limits.maxComputeWorkgroupsPerDimension ||
     Math.ceil(plan.cells / 1024) > limits.maxComputeWorkgroupsPerDimension ||
+    Math.ceil(Math.max(influence.cells * influence.tiers, plan.profile.patches) / 64) >
+      limits.maxComputeWorkgroupsPerDimension ||
     plan.world.bytes > limits.maxStorageBufferBindingSize ||
-    plan.scratch.bytes > limits.maxStorageBufferBindingSize
+    plan.scratch.bytes > limits.maxStorageBufferBindingSize ||
+    plan.support.bytes > limits.maxStorageBufferBindingSize
   ) {
     throw new RangeError("SCGI cache physical arenas/dispatch exceed negotiated capabilities");
   }

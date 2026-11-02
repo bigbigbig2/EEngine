@@ -2,6 +2,7 @@ import { ScgiReceiverSnapshot } from "../../.test-dist/render/gi/ScgiReceiverSna
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
+import { ScgiSupport } from "../../.test-dist/render/gi/ScgiSupport.js";
 
 export const scgiProfile = {
   width: 7,
@@ -14,6 +15,16 @@ export const scgiProfile = {
   updates: 4,
   rayBatch: 8
 };
+
+export async function createScgiSupportFixture(device, plan) {
+  const owner = await ScgiSupport.create(device, plan);
+  return (encoder, world, output) => owner.encode({
+    state: "encoded",
+    workset: { plan },
+    publication: { world: { buffer: world }, supportIndex: { buffer: output } },
+    command: { device, gpu_encoder: encoder, clearBuffer: (...args) => encoder.clearBuffer(...args) }
+  });
+}
 
 /** Real command context and real pooled staging with diagnostics absent.
  * This is a transaction fixture, not a substitute renderer or GI producer. */

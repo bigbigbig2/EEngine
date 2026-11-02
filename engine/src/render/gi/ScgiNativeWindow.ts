@@ -34,15 +34,16 @@ export function encodeScgiNativeWindow(
   const { plan } = lighting;
   const [width, height] = publication.extent;
   const [halfWidth, halfHeight] = publication.halfExtent;
+  const divisor = publication.screenDivisor;
   const columns = Math.ceil(width / plan.windowWidth);
   const x = (window % columns) * plan.windowWidth;
   const y = Math.floor(window / columns) * plan.windowRows;
   const w = Math.min(plan.windowWidth, width - x);
   const h = Math.min(plan.windowRows, height - y);
-  const firstX = Math.max(0, Math.floor(x / 2) - 5);
-  const firstY = Math.max(0, Math.floor(y / 2) - 5);
-  const endX = Math.min(halfWidth, Math.ceil((x + w) / 2) + 5);
-  const endY = Math.min(halfHeight, Math.ceil((y + h) / 2) + 5);
+  const firstX = Math.max(0, Math.floor(x / divisor) - 5);
+  const firstY = Math.max(0, Math.floor(y / divisor) - 5);
+  const endX = Math.min(halfWidth, Math.ceil((x + w) / divisor) + 5);
+  const endY = Math.min(halfHeight, Math.ceil((y + h) / divisor) + 5);
   const fieldWidth = endX - firstX;
   const fieldHeight = endY - firstY;
   const align = (bytes: number) =>
@@ -113,6 +114,7 @@ export function encodeScgiNativeWindow(
     Number(prepareSource)
   ]);
   ranges[19] = Number(input.publication.previousNumeric === null || input.lightingChanged === true);
+  ranges[27] = divisor;
   command.writeBuffer(lighting.ranges, 0, ranges.buffer, 0, ranges.byteLength);
   if (prepareSource && preparationBytes !== 0) {
     command.clearBuffer(lighting.nativeBuffer, preparationOffset, preparationBytes);

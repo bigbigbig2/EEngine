@@ -73,6 +73,7 @@ export async function runMultiViewGpu() {
       for (
         const deadline = performance.now() + 60000;
         performance.now() < deadline && renderer.frame_count === start;
+
       ) {
         renderer.render(views);
         await tick();
@@ -195,6 +196,51 @@ export async function runMultiViewGpu() {
       gi.screens.get(renderer.views.peek(a)).gather !== gi.screens.get(renderer.views.peek(b)).gather,
       "GI screen history must not alias between Views"
     );
+    let unchanged = 0;
+    let queryScene = gi.scenes.current;
+    for (let frame = 0; frame < 24 && unchanged < 3; frame++) {
+      await draw([a,b]);
+      unchanged = queryScene === gi.scenes.current ? unchanged + 1 : 0;
+      queryScene = gi.scenes.current;
+    }
+    check(unchanged === 3, "world query/material publication must settle before PSO reuse assertion");
+    const estimator = gi.estimator;
+    const retired = [];
+    const retire = gi.retireEstimator.bind(gi);
+    gi.retireEstimator = () => {
+      retired.push(new Error("world transport retirement").stack);
+      return retire();
+    };
+    const refresh = estimator.refresh.bind(estimator);
+    let rejectedRefresh;
+    estimator.refresh = (input) => {
+      const accepted = refresh(input);
+      if (!accepted) rejectedRefresh = {
+        scene: input.scene === estimator.input.scene,
+        physical: input.physical === estimator.input.physical,
+        environment: input.environment === estimator.input.environment,
+        lights: input.lights.buffer_data === estimator.lightBuffer
+      };
+      return accepted;
+    };
+    const gatherA = gi.screens.get(renderer.views.peek(a)).gather;
+    const gatherB = gi.screens.get(renderer.views.peek(b)).gather;
+    for (const views of [
+      [b, a],
+      [a, b],
+      [b, a]
+    ]) {
+      await draw(views);
+      check(gi.estimator === estimator, "View ordering/extents must not rebuild world transport PSOs: " +
+        JSON.stringify({retired,rejectedRefresh,key:gi.estimatorKey,planMatches:estimator.matchesPlan(gi.runtime.currentPlan)}));
+      check(
+        gi.screens.get(renderer.views.peek(a)).gather === gatherA &&
+          gi.screens.get(renderer.views.peek(b)).gather === gatherB,
+        "View ordering must retain both independent committed Gather owners"
+      );
+    }
+    gi.retireEstimator = retire;
+    estimator.refresh = refresh;
     renderer.setScreenSpaceReflectionsSettings({ enabled: true });
     await draw([a, b]);
     await draw([a, b]);
@@ -328,7 +374,7 @@ export async function runMultiViewGpu() {
       return command;
     };
     try {
-      for (const deadline = performance.now() + 60000; !aborted && performance.now() < deadline;) {
+      for (const deadline = performance.now() + 60000; !aborted && performance.now() < deadline; ) {
         try {
           renderer.render([a, b]);
         } catch (error) {

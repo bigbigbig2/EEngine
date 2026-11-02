@@ -261,9 +261,14 @@ window.sponzaPerformance = {
       for (let i = 0; i < 8; i++) await draw(i % 2 ? [a, b] : [b, a]);
       if (gi.runtime.sampleSerial !== serial + 8)
         throw Error("Multi-View advanced the world more than once per frame");
-      const ga = gi.screens.get(renderer.views.peek(a)).gather;
-      const gb = gi.screens.get(renderer.views.peek(b)).gather;
-      if (!ga || !gb || ga === gb) throw Error("Multi-View Gather history aliases or is absent");
+      const sa = gi.screens.get(renderer.views.peek(a));
+      const sb = gi.screens.get(renderer.views.peek(b));
+      if (!sa || !sb || sa === sb || sa.anchors === sb.anchors || sa.filter === sb.filter)
+        throw Error("Multi-View screen ownership aliases or is absent");
+      const gatherEnabled = renderer.surfaceCacheGiSettings.gather;
+      if (gatherEnabled && (!sa.gather || !sb.gather || sa.gather === sb.gather))
+        throw Error("Enabled Multi-View Gather history aliases or is absent");
+      if (!gatherEnabled && (sa.gather || sb.gather)) throw Error("Disabled Gather still owns a history");
       const buffer = renderer.device.createBuffer({
         size: 1280 * 720 * 4,
         usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
@@ -281,7 +286,8 @@ window.sponzaPerformance = {
         return {
           frames: 8,
           worldSamples: gi.runtime.sampleSerial - serial,
-          uniqueGather: true,
+          uniqueScreens: true,
+          uniqueGather: gatherEnabled,
           secondRgbSum: rgb,
           memory: renderer.memoryEvidence()
         };
@@ -317,6 +323,16 @@ window.sponzaPerformance = {
     };
   },
   configure(values) {
+    if (values.screenDivisor !== undefined || values.updates !== undefined || values.hemisphereSamples !== undefined || values.patches !== undefined) {
+      renderer.setSurfaceCacheGiSettings({
+        screenDivisor: values.screenDivisor ?? renderer.surfaceCacheGiSettings.screenDivisor,
+        updates: values.updates ?? renderer.surfaceCacheGiSettings.updates,
+        hemisphereSamples: values.hemisphereSamples ?? renderer.surfaceCacheGiSettings.hemisphereSamples,
+        patches: values.patches ?? renderer.surfaceCacheGiSettings.patches,
+        updateMode: "bounded",
+        batchRays: 0
+      });
+    }
     if (values.gi !== undefined) renderer.setSurfaceCacheGiSettings({ enabled: values.gi });
     if (values.gather !== undefined) renderer.setSurfaceCacheGiSettings({ gather: values.gather });
     if (values.ao !== undefined) renderer.setAmbientOcclusionSettings({ enabled: values.ao });

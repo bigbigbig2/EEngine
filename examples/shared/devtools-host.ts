@@ -210,6 +210,7 @@ export function createDevToolsHost(options: {
       runtime.selectProfile(
         prepareRendererProfile(runtime, {
           mode: "live",
+          commandSpan: true,
           timestampEveryAttempts: options.timestampEveryAttempts ?? 4,
           vsmHeaders: options.vsmHeaders,
           geometryHeaders: options.geometryHeaders
@@ -236,6 +237,7 @@ export function createDevToolsHost(options: {
       runtime.startCapture({
         profileId: prepareRendererProfile(runtime, {
           mode: "capture",
+          commandSpan: true,
           timestampEveryAttempts: options.timestampEveryAttempts ?? 1,
           vsmHeaders: options.vsmHeaders,
           geometryHeaders: options.geometryHeaders,

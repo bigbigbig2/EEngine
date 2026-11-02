@@ -1333,14 +1333,15 @@ export class NativeSurface {
         !(frame.scgi.gather.settings.gatherFreeze && frame.scgi.gather.previousValid)
       ) {
         const input = frame.scgi;
+        const divisor = input.publication.screenDivisor;
         // Complete the owning window before the next window overwrites its
         // shared directory. Gather owns the compact destination and its fence.
         const halfWidth =
-          Math.min(input.publication.halfExtent[0], Math.ceil((extent[0] + extent[2]) / 2) + 2) -
-          Math.max(0, Math.floor(extent[0] / 2) - 2);
+          Math.min(input.publication.halfExtent[0], Math.ceil((extent[0] + extent[2]) / divisor) + 5) -
+          Math.max(0, Math.floor(extent[0] / divisor) - 5);
         const halfHeight =
-          Math.min(input.publication.halfExtent[1], Math.ceil((extent[1] + extent[3]) / 2) + 2) -
-          Math.max(0, Math.floor(extent[1] / 2) - 2);
+          Math.min(input.publication.halfExtent[1], Math.ceil((extent[1] + extent[3]) / divisor) + 5) -
+          Math.max(0, Math.floor(extent[1] / divisor) - 5);
         frame.scgi.gather.owner.drainNativeWindow(
           input.command,
           input.lighting.nativeBuffer,

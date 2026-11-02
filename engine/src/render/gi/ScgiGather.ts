@@ -123,7 +123,8 @@ export class ScgiGather {
       allocation.profile.height,
       settings.gatherTile,
       settings.gatherDirections,
-      settings.gatherBatchRays
+      settings.gatherBatchRays,
+      allocation.profile.screenDivisor
     );
     const shadowPhases =
       1 + Number(estimator.input.physical !== null) + estimator.input.lights.directionalLights.count;
@@ -259,9 +260,13 @@ export class ScgiGather {
           { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
         ]
       });
+      const owner = new WeakRef(this);
       void device.lost.then(() => {
-        this.deviceLost = true;
-        this.destroyResources();
+        const current = owner.deref();
+        if (current) {
+          current.deviceLost = true;
+          current.destroyResources();
+        }
       });
     } catch (error) {
       for (const resource of [...this.buffers, ...this.textures]) {
@@ -346,7 +351,7 @@ export class ScgiGather {
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= textureDimensions(output))) { return; }
-  let value = textureLoad(source, vec2i(id.xy / 2u), 0);
+  let value = textureLoad(source, vec2i(id.xy / ${owner.plan.screenDivisor}u), 0);
   let working = mat3x3f(vec3f(0.6274039, 0.0690973, 0.0163914),
     vec3f(0.3292830, 0.9195404, 0.0880133), vec3f(0.0433131, 0.0113623, 0.8955953)) * value.xyz;
   textureStore(output, vec2i(id.xy), vec4f(select(vec3f(0.2, 0.0, 0.2), working * exposure.x, value.w == 1.0), 1.0));

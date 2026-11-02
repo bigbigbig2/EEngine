@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
-const { planScgiEstimator, SCGI_ESTIMATOR } =
-  await import("../../.test-dist/render/gi/ScgiEstimatorLayout.js");
+const { planScgiEstimator, scgiEstimatorLayoutKey, SCGI_ESTIMATOR } = await import(
+  "../../.test-dist/render/gi/ScgiEstimatorLayout.js"
+);
+const { planScgiAllocation } = await import("../../.test-dist/render/gi/ScgiCapacity.js");
 const { ScgiEstimator } = await import("../../.test-dist/render/gi/ScgiEstimator.js");
 const { ChangeSignal } = await import("../../.test-dist/core/Signal.js");
 
@@ -17,15 +19,43 @@ const profile = {
   batchRays: 256
 };
 
+test("world estimator layout ignores View extents but preserves every transport range", () => {
+  const profile = {
+    width: 65,
+    height: 49,
+    screenDivisor: 4,
+    spatialRadius: 1,
+    resolution: 4,
+    cascades: 2,
+    patches: 128,
+    updates: 64,
+    requests: 256,
+    bounceRequests: 64,
+    rayBatch: 128
+  };
+  const key = (patch = {}) => scgiEstimatorLayoutKey(planScgiAllocation(limits, { ...profile, ...patch }));
+  assert.equal(key(), key({ width: 1920, height: 1080, screenDivisor: 2 }));
+  for (const patch of [
+    { patches: 256 },
+    { updates: 32 },
+    { requests: 512 },
+    { bounceRequests: 128 },
+    { resolution: 8 },
+    { cascades: 3 },
+    { spatialRadius: 2 }
+  ])
+    assert.notEqual(key(), key(patch));
+});
+
 test("estimator working set follows bounded batch and selected updates; never pixels times spp", () => {
   const plan = planScgiEstimator(limits, profile, 2048);
   assert.equal("pool" in plan.ranges, false);
   assert.equal(plan.ranges.paths.bytes, 256 * 64);
-  assert.equal(plan.ranges.cohorts.bytes, 2048 * 96);
+  assert.equal(plan.ranges.cohorts.bytes, 2048 * 288, "SH cohort plus sixteen depth moment sums");
   assert.equal(SCGI_ESTIMATOR.hitStride, 96);
   assert.equal(plan.ranges.shadow.bytes, 256 * 16);
   assert.equal(plan.ranges.shadowMap.bytes, 256 * 4);
-  assert.equal(plan.bytes, 284160);
+  assert.equal(plan.bytes, 677376);
   assert.equal(planScgiEstimator(limits, { ...profile, hemisphereSamples: 128 }, 2048).bytes, plan.bytes);
   for (const range of Object.values(plan.ranges)) assert.equal(range.offset % 256, 0);
 });
@@ -130,6 +160,7 @@ test("estimator abort retires safely; submitted failure quarantines rather than 
       destroyed: false,
       poisoned: false,
       encoded: new WeakSet(),
+      compatiblePlans: new WeakMap([[plan, true]]),
       pipelines: {},
       closest: { encode() {}, destroy() {} },
       shadow: { encode() {}, destroy() {} },
@@ -179,7 +210,7 @@ test("estimator abort retires safely; submitted failure quarantines rather than 
         previousNumeric: null,
         world: { buffer },
         privateScratch: { buffer },
-        supportOccupancy: { buffer }
+        supportIndex: { buffer }
       }
     };
   };

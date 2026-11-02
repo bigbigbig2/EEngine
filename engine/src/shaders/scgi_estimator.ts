@@ -1,4 +1,5 @@
-import { SCGI_SUPPORT_CANDIDATE_WGSL } from "./scgi_support.js";
+import { SCGI_VISIBILITY_WGSL } from "../render/gi/ScgiVisibility.js";
+import { scgiInfluenceQueryWgsl, scgiVisibilityQueryWgsl } from "../render/gi/ScgiReconstruction.js";
 import { SCGI_SAMPLING_WGSL } from "../render/gi/ScgiSampling.js";
 import { SCGI_SPATIAL_WGSL } from "../render/gi/ScgiSpatial.js";
 import {
@@ -65,6 +66,7 @@ ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${atmosphereRuntimeWgsl()}
 ${SCGI_SPATIAL_WGSL}
 ${SCGI_SAMPLING_WGSL}
+${SCGI_VISIBILITY_WGSL}
 struct Settings {
   window: u32,
   reserved_sample: u32,
@@ -111,7 +113,7 @@ struct Settings {
 @group(0) @binding(12) var environment: texture_2d<f32>;
 @group(0) @binding(13) var transmittance: texture_2d<f32>;
 @group(0) @binding(14) var atmosphere_sampler: sampler;
-@group(0) @binding(15) var<storage, read> support_occupancy: array<u32>;
+@group(0) @binding(15) var<storage, read> support_index: array<u32>;
 const LIGHTS: u32 = ${e("lights")}u;
 const LIGHT_PAGES: u32 = ${e("lightPages")}u;
 const PATHS: u32 = ${e("paths")}u;
@@ -189,7 +191,7 @@ fn selected(index: u32) -> bool {
   return index < min(atomicLoad(&scratch[CONTROL + 28u]), ${plan.profile.updates}u);
 }
 fn fail(index: u32, status: u32) {
-  atomicOr(&estimate[COHORTS + index * 24u + 14u], 1u << min(status, 31u));
+  atomicOr(&estimate[COHORTS + index * ${ABI.cohortStride / 4}u + 14u], 1u << min(status, 31u));
   atomicAdd(&estimate[8u + min(status, 5u)], 1u);
 }
 @compute @workgroup_size(1)
@@ -218,7 +220,7 @@ fn add_radiance(path: u32, value: vec3f, index: u32) {
 fn add_sh(index: u32, radiance: vec3f, direction: vec3f, weight: f32) {
   if (!finite3(radiance) || !finite3(direction)) { fail(index, 5u); return; }
   let coefficients = vec4f(Y0, Y1 * direction);
-  let at = COHORTS + index * 24u;
+  let at = COHORTS + index * ${ABI.cohortStride / 4}u;
   for (var term = 0u; term < 4u; term++) {
     let value = ev(at + term * 3u) + radiance * (coefficients[term] * weight);
     if (!finite3(value)) { fail(index, 5u); return; }
@@ -306,7 +308,7 @@ fn begin_cohorts(@builtin(global_invocation_id) id: vec3u) {
   if (!selected(id.x)) { return; }
   let slot = atomicLoad(&scratch[UPDATES + id.x]);
   let patch_at = PATCH + slot * 76u;
-  let cohort = COHORTS + id.x * 24u;
+  let cohort = COHORTS + id.x * ${ABI.cohortStride / 4}u;
   let seed = scgi_patch_seed(slot, atomicLoad(&world[patch_at + 23u]));
   atomicStore(&estimate[cohort + 15u], seed);
   let serial = atomicLoad(&world[patch_at + 25u]);
@@ -326,7 +328,7 @@ fn hemisphere_rays(@builtin(global_invocation_id) id: vec3u) {
   let index = sample_index(id.x);
   if (!sample_active(id.x)) { return; }
   let patch_at = PATCH + atomicLoad(&scratch[UPDATES + index]) * 76u;
-  let cohort = COHORTS + index * 24u;
+  let cohort = COHORTS + index * ${ABI.cohortStride / 4}u;
   let sample = cohort_sample(cohort, sample_number(id.x), 0u);
   let direction = cone(sample, wv(patch_at + 4u), 0.0);
   let path = PATHS + id.x * ${ABI.pathStride / 4}u;
@@ -342,8 +344,12 @@ fn hemisphere_hits(@builtin(global_invocation_id) id: vec3u) {
   let status = batch[RESULT + id.x * 8u + 3u];
   let path = PATHS + id.x * ${ABI.pathStride / 4}u;
   atomicStore(&estimate[path + 8u], status);
+  let surface_at = PATCH + atomicLoad(&scratch[UPDATES + index]) * 76u;
+  let diameter = wf(27u + atomicLoad(&world[surface_at + 21u]) * 4u) * 2.0;
+  let distance = select(clamp(bitcast<f32>(batch[RESULT + id.x * 8u]) / diameter, 0.0, 1.0), 1.0, status != 0u);
+  storef(path + 3u, distance);
   atomicStore(&estimate[path + 10u], index);
-  atomicAdd(&estimate[COHORTS + index * 24u + 12u], 1u);
+  atomicAdd(&estimate[COHORTS + index * ${ABI.cohortStride / 4}u + 12u], 1u);
   if (status > 1u) { fail(index, status); return; }
   if (status == 1u) {
     // A finite transport segment does not certify the rest of the hemisphere
@@ -368,7 +374,7 @@ fn selected_punctual(path: u32) -> u32 {
   let count = atomicLoad(&estimate[0u]);
   if (count == 0u || atomicLoad(&estimate[2u]) != 0u) { return 0xffffffffu; }
   let index = (path - PATHS) / ${ABI.pathStride / 4}u;
-  let cohort = COHORTS + sample_index(index) * 24u;
+  let cohort = COHORTS + sample_index(index) * ${ABI.cohortStride / 4}u;
   let selection_target = cohort_sample(cohort, sample_number(index), 1u).x * ef(1u);
   var low = 0u;
   var high = count - 1u;
@@ -530,12 +536,24 @@ fn sample_reduce(@builtin(global_invocation_id) id: vec3u) {
     let path = PATHS + (flat - settings.window) * ${ABI.pathStride / 4}u;
     let weight = 2.0 * PI / f32(samples);
     add_sh(index, ev(path + 4u), ev(path + 0u), weight);
+    let slot = atomicLoad(&scratch[UPDATES + index]);
+    let normal = wv(PATCH + slot * 76u + 4u);
+    let distance = ef(path + 3u);
+    let cohort = COHORTS + index * ${ABI.cohortStride / 4}u;
+    for (var bin = 0u; bin < 16u; bin++) {
+      let alignment = max(0.0, dot(scgi_visibility_direction(normal, bin), ev(path)) + 0.01);
+      let depth_weight = pow(alignment, 32.0);
+      if (depth_weight > 1e-5) {
+        let at = cohort + 24u + bin * 3u;
+        storev(at, ev(at) + vec3f(distance, distance * distance, 1.0) * depth_weight);
+      }
+    }
   }
 }
 @compute @workgroup_size(64)
 fn finish_cohorts(@builtin(global_invocation_id) id: vec3u) {
   if (!selected(id.x)) { return; }
-  let cohort = COHORTS + id.x * 24u;
+  let cohort = COHORTS + id.x * ${ABI.cohortStride / 4}u;
   let patch_at = PATCH + atomicLoad(&scratch[UPDATES + id.x]) * 76u;
   let raw = RAW + id.x * 16u;
   var fault = atomicLoad(&estimate[cohort + 14u]);
@@ -550,6 +568,14 @@ fn finish_cohorts(@builtin(global_invocation_id) id: vec3u) {
     for (var c = 0u; c < 3u; c++) {
       atomicStore(&scratch[raw + term * 3u + c], bitcast<u32>(select(0.0, coefficients[term][c], fault == 0u)));
     }
+  }
+  for (var bin = 0u; bin < 16u; bin++) {
+    let moments = ev(cohort + 24u + bin * 3u);
+    let destination_moment = ${plan.scratch.ranges.rawVisibility!.offset / 4}u + (id.x * 16u + bin) * 4u;
+    atomicStore(&scratch[destination_moment], bitcast<u32>(moments.x));
+    atomicStore(&scratch[destination_moment + 1u], bitcast<u32>(moments.y));
+    atomicStore(&scratch[destination_moment + 2u], bitcast<u32>(moments.z));
+    atomicStore(&scratch[destination_moment + 3u], u32(fault == 0u));
   }
   // One invocation publishes a whole raw cohort. SCGI-7 is the sole owner of
   // statistical count/A0/A2. Failed attempts still consume their serials.
@@ -584,13 +610,14 @@ fn finish_epochs() {
  * immutable cache inputs in the GPU oracle. No alternate transport owner. */
 export function scgiPreviousIrradianceWgsl(plan: ScgiAllocationPlan): string {
   return /* wgsl */ `
-${SCGI_SUPPORT_CANDIDATE_WGSL}
+${scgiInfluenceQueryWgsl(plan)}
+${scgiVisibilityQueryWgsl(plan, true, false)}
+
 fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
   atomicAdd(&estimate[16u], 1u);
   let identity = path_identity(path);
   let position = hitv(path, 12u);
   let normal = hitv(path, 20u);
-  let bin = vec2i(scgi_bin_coordinate(normal));
   if (settings.previous_valid != 0u && previous[15u] == 0u && previous[1u] == atomicLoad(&world[1u]) &&
       previous[2u] == atomicLoad(&world[2u]) && previous[4u] == settings.lighting_epoch &&
       previous[5u] == settings.material_epoch && previous[6u] == settings.environment_epoch &&
@@ -603,23 +630,13 @@ fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
       var irradiance = vec3f(0.0);
       var total = 0.0;
       let sh = vec4f(Y0, Y1 * hitv(path, 8u));
-      for (var neighbor = 0u; neighbor < 27u; neighbor++) {
-        let coordinate = center + vec3i(i32(neighbor % 3u) - 1, i32((neighbor / 3u) % 3u) - 1, i32(neighbor / 9u) - 1);
-        let relative = coordinate - origin;
-        if (any(relative < vec3i(0)) || any(relative >= vec3i(${plan.profile.resolution}))) { continue; }
-        let r = ${plan.profile.resolution};
-        let xyz = ((coordinate % vec3i(r)) + vec3i(r)) % vec3i(r);
-        let spatial = u32((xyz.x * r + xyz.y) * r + xyz.z);
-        let cell = (c * ${plan.profile.resolution ** 3}u + spatial) * 16u;
-        if (support_occupancy[cell / 16u] == 0u) { continue; }
-        for (var direction = 0u; direction < 9u; direction++) {
-          let entry = MAP + (cell + scgi_support_bin(bin, direction)) * 2u;
-          let slot = atomicLoad(&world[entry]);
-          if (slot >= ${plan.profile.patches}u || atomicLoad(&world[CACHE + slot * 4u + 3u]) == 0u) { continue; }
+      let range = scgi_influence_range(position, scale, c, origin, false);
+      for (var member = 0u; member < range.y; member++) {
+        let slot = support_index[range.x + member];
+        if (slot >= ${plan.profile.patches}u || atomicLoad(&world[CACHE + slot * 4u + 3u]) == 0u) { continue; }
           let patch_at = PATCH + slot * 76u;
           let numeric = ${plan.numeric.ranges.irradiance!.offset / 4}u + slot * 16u;
-          if (atomicLoad(&world[patch_at + 23u]) != atomicLoad(&world[entry + 1u]) ||
-              previous[numeric] != atomicLoad(&world[patch_at + 23u]) ||
+          if (previous[numeric] != atomicLoad(&world[patch_at + 23u]) ||
               previous[numeric + 1u] != atomicLoad(&world[patch_at + 31u]) || previous[numeric + 3u] == 0u) { continue; }
           let delta = position - wv(patch_at);
           let n = wv(patch_at + 4u);
@@ -635,15 +652,14 @@ fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
               atomicLoad(&world[patch_at + 8u + i]) == identity[i]);
           }
           if (!compatible) { continue; }
-          let weight = (1.0 - d2) * (1.0 - d2);
-          let fraction = weight / (total + weight);
+          let weight = (1.0 - d2) * (1.0 - d2) * scgi_support_visibility(slot, n, delta, scale);
+          if (weight <= 0.0) { continue; }
+          let fraction = clamp(weight / (total + weight), 0.0, 1.0);
           var value = vec3f(0.0);
           for (var term = 0u; term < 4u; term++) { value += pv(numeric + 4u + term * 3u) * sh[term]; }
           irradiance = irradiance * (1.0 - fraction) + value * fraction;
           total += weight;
           atomicMax(&world[patch_at + 28u], atomicLoad(&world[19u]));
-          break;
-        }
       }
       if (total > 0.0) {
         atomicAdd(&estimate[17u], 1u);
@@ -651,7 +667,7 @@ fn previous_irradiance(path: u32, source_patch: u32) -> vec3f {
       }
     }
   }
-  atomicAdd(&estimate[COHORTS + atomicLoad(&estimate[path + 10u]) * 24u + 20u], 1u);
+  atomicAdd(&estimate[COHORTS + atomicLoad(&estimate[path + 10u]) * ${ABI.cohortStride / 4}u + 20u], 1u);
   var request: array<u32, 28>;
   for (var i = 0u; i < 3u; i++) {
     request[i] = bitcast<u32>(position[i]);

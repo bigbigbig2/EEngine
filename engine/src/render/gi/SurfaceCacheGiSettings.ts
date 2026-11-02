@@ -4,6 +4,8 @@ import type { ScgiFilterSettings } from "./ScgiFilter.js";
  * device-memory-size guess silently changes geometry or material coverage. */
 export interface SurfaceCacheGiSettings {
   readonly enabled: boolean;
+  /** Diffuse GI field divisor, independently of full-rate Native material shading. */
+  readonly screenDivisor: 2 | 4;
   readonly resolution: number;
   readonly cascades: number;
   readonly patches: number;
@@ -25,6 +27,8 @@ export interface SurfaceCacheGiSettings {
   readonly queryMaximumBytes: number;
   readonly multiBounce: boolean;
   readonly spatial: boolean;
+  /** Finite A1 reconstruction radius in cells; one reduces cross-feature bias. */
+  readonly spatialRadius: 1 | 2;
   readonly post: boolean;
   readonly gather: boolean;
   readonly gatherTile: number;
@@ -48,11 +52,12 @@ export interface SurfaceCacheGiSettings {
 
 export const SURFACE_CACHE_GI_DEFAULTS: SurfaceCacheGiSettings = Object.freeze({
   enabled: false,
+  screenDivisor: 4,
   resolution: 16,
   cascades: 3,
   patches: 16384,
-  updateMode: "all-active",
-  updates: 64,
+  updateMode: "bounded",
+  updates: 2048,
   requests: 4096,
   bounceRequests: 512,
   voxelSize: 0.5,
@@ -64,6 +69,7 @@ export const SURFACE_CACHE_GI_DEFAULTS: SurfaceCacheGiSettings = Object.freeze({
   queryMaximumBytes: 512 * 1024 * 1024,
   multiBounce: true,
   spatial: true,
+  spatialRadius: 1,
   post: true,
   gather: false,
   gatherTile: 8,
@@ -82,6 +88,8 @@ export const SURFACE_CACHE_GI_PRESETS = Object.freeze({
   quality: Object.freeze({
     ...SURFACE_CACHE_GI_DEFAULTS,
     enabled: true,
+    screenDivisor: 2,
+    updates: 4096,
     patches: 32768,
     hemisphereSamples: 4,
     batchRays: 0
@@ -100,6 +108,15 @@ export function surfaceCacheGiSettings(
   base = SURFACE_CACHE_GI_DEFAULTS
 ): SurfaceCacheGiSettings {
   const value = { ...base, ...input };
+  if (input.updates === undefined && input.patches !== undefined) {
+    value.updates = Math.min(base.updates, value.patches);
+  }
+  if (value.screenDivisor !== 2 && value.screenDivisor !== 4) {
+    throw new RangeError("SCGI screen divisor must select the half or quarter quality domain");
+  }
+  if (value.spatialRadius !== 1 && value.spatialRadius !== 2) {
+    throw new RangeError("SCGI spatial radius must select one or two cells");
+  }
   for (const key of ["enabled", "multiBounce", "spatial", "post", "gather", "gatherFreeze"] as const) {
     if (typeof value[key] !== "boolean") {
       throw new TypeError(`SCGI ${key} must be boolean`);
@@ -177,14 +194,14 @@ export function surfaceCacheGiFilter(
   return {
     frame,
     geometryEpoch,
-    filterEpoch: 6,
+    filterEpoch: 7,
     spatial: settings.spatial,
     post: settings.post,
-    spatialRadius: 2,
+    spatialRadius: settings.spatialRadius,
     normalCosine: 0.9,
     planeDistanceScale: 0.02,
-    shortHysteresis: 0.91,
-    longHysteresis: 0.995,
+    shortHysteresis: 0.85,
+    longHysteresis: 0.97,
     driftScale: 0.25,
     maximumAge: 120,
     invalidDecay: 0.8,

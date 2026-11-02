@@ -70,15 +70,26 @@ async function main() {
   const provenance = [];
   for (const path of paths) {
     const url = `https://raw.githubusercontent.com/mrdoob/three.js/${THREE_REVISION}/${path}`;
-    const bytes = await download(url);
     const filename = path.split("/").at(-1);
-    await writeFile(resolve(source, filename), bytes);
+    const dest = resolve(source, filename);
+    let bytes;
+    try {
+      bytes = await readFile(dest);
+    } catch {
+      bytes = await download(url);
+      await writeFile(dest, bytes);
+    }
     provenance.push({ url, file: filename, bytes: bytes.length, sha256: sha256(bytes) });
   }
-  const archive = await download(`https://registry.npmjs.org/three/-/three-${THREE_VERSION}.tgz`);
-  assert.equal(createHash("sha512").update(archive).digest("base64"), INTEGRITY);
   const archivePath = resolve(vendor, "three.tgz");
-  await writeFile(archivePath, archive);
+  let archive;
+  try {
+    archive = await readFile(archivePath);
+  } catch {
+    archive = await download(`https://registry.npmjs.org/three/-/three-${THREE_VERSION}.tgz`);
+    await writeFile(archivePath, archive);
+  }
+  assert.equal(createHash("sha512").update(archive).digest("base64"), INTEGRITY);
   await run("tar", ["-xf", archivePath, "-C", vendor]);
   const THREE = await import(pathToFileURL(resolve(vendor, "package/build/three.module.js")).href);
   const { GLTFExporter } = await import(

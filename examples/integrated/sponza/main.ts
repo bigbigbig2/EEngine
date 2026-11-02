@@ -145,7 +145,7 @@ function liveReport() {
   const gpu = active
     ? capturedFrames
         .map((frame) => nativeScopeSummary(active.devtools, frame))
-        .filter((scope) => scope.complete && scope.scopeSumMs !== null)
+        .filter((scope) => scope.commandSpanMs !== null)
     : [];
   return {
     schema: "sponza-integrated-v1",
@@ -210,8 +210,10 @@ function liveReport() {
     timing: {
       renderCallMs: percentile(cpu),
       submissionIntervalMs: percentile(intervals),
-      profiledPassSumMs: percentile(gpu.map((scope) => scope.scopeSumMs!)),
-      note: "CPU render() calls exclude async resumes. Bounded named-pixel-pass profile excludes constructed SCGI/query loops; its sum is neither total GPU work nor command span."
+      completeCommandGpuMs: percentile(
+        gpu.flatMap((scope) => (scope.commandSpanMs === null ? [] : [scope.commandSpanMs]))
+      ),
+      note: "CPU render() calls exclude async resumes. GPU uses the complete command span, including SCGI/query loops and copies; serial samples are not wall FPS."
     },
     budget: SPONZA_RESOURCE_BUDGET,
     exposureDiagnostic
@@ -679,7 +681,7 @@ function refresh(): void {
     "metrics/geometry": mib(s.geometry?.totalBytes),
     "metrics/memory": mib(s.accounting?.totalBytes),
     "metrics/cpu": fmt(s.timing.renderCallMs),
-    "metrics/gpu": fmt(s.timing.profiledPassSumMs),
+    "metrics/gpu": fmt(s.timing.completeCommandGpuMs),
     "scope/asset": "Pinned Khronos Sponza; all original primitives and materials",
     "scope/runtime": "Offline AVIF/exact products; runtime BC7/BC5/BC4 + VT",
     "scope/license": "CryEngine asset terms / Spark explicit local evaluation rights",
@@ -691,7 +693,7 @@ function refresh(): void {
     ? (1000 / s.timing.submissionIntervalMs.p50).toFixed(1)
     : "--";
   element("quick-cpu").textContent = s.timing.renderCallMs?.p50.toFixed(2) ?? "--";
-  element("quick-gpu").textContent = s.timing.profiledPassSumMs?.p50.toFixed(2) ?? "--";
+  element("quick-gpu").textContent = s.timing.completeCommandGpuMs?.p50.toFixed(2) ?? "--";
   element("gi-state").textContent =
     `${r?.surfaceCacheGiSettings.enabled ? "SCGI on" : "SCGI off"} / ${s.scgi?.runtime.sampleSerial ?? 0} world samples / ${mib(s.scgi?.currentOwnedBytes)}`;
   element("fsr3-generation").textContent = String(r?.temporalHistoryEvidence().fsr3Generation ?? 0);
@@ -803,15 +805,14 @@ input("pause").checked = paused;
 element<HTMLButtonElement>("step").disabled = !paused;
 element("profile").addEventListener("change", () => {
   if (!renderer) return;
-  // Full SCGI transport can exceed the existing 384-interval query page.
-  // Observe a named, bounded subset rather than report dropped totals as zero.
-  const id = "sponza-named-pixel-passes";
+  // Reserve the complete interval before potentially saturating native scopes.
+  const id = "sponza-complete-command";
   if (!renderer.devtools.profile(id)) {
     renderer.devtools.registerProfile(
       {
         id,
         mode: "live",
-        groups: [],
+        groups: ["command-span"],
         timestampScopes: renderer.devtools.catalog.scopes
           .filter(
             (scope) =>

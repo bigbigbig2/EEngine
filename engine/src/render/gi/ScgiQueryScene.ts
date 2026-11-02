@@ -143,7 +143,8 @@ export class ScgiQueryScene {
       this.sourceInstances.sourceSnapshot.size +
       this.sourceInstances.identitySnapshot.size +
       this.materials.byteLength;
-    void device.lost.then(() => this.destroyResources());
+    const owner = new WeakRef(this);
+    void device.lost.then(() => owner.deref()?.destroyResources());
   }
 
   static async create(

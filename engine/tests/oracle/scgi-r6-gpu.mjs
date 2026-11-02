@@ -1,4 +1,4 @@
-import { scgiSupportOccupancyWgsl } from "../../.test-dist/shaders/scgi_support.js";
+import { createScgiSupportFixture } from "./scgi-fixture.mjs";
 import assert from "node:assert/strict";
 import { SCGI_NATIVE_WGSL } from "../../.test-dist/shaders/scgi_native.js";
 import {
@@ -402,13 +402,7 @@ async function checkWorldSeed(device) {
       cascades: 2
     }
   );
-  const build = await device.createComputePipelineAsync({
-    layout: "auto",
-    compute: {
-      entryPoint: "main",
-      module: device.createShaderModule({ code: scgiSupportOccupancyWgsl(plan) })
-    }
-  });
+  const build = await createScgiSupportFixture(device, plan);
   const module = device.createShaderModule({ code: scgiWorldSeedWgsl(plan) });
   const pipeline = await device.createComputePipelineAsync({
     layout: "auto",
@@ -451,6 +445,7 @@ async function checkWorldSeed(device) {
         scratch = new Uint32Array(plan.scratch.bytes / 4),
         previous = new Uint32Array(plan.numeric.bytes / 4),
         pf = new Float32Array(previous.buffer);
+      pf.fill(1, plan.numeric.ranges.visibility.offset / 4, (plan.numeric.ranges.visibility.offset + plan.numeric.ranges.visibility.bytes) / 4);
       world.set([1, 1, 1, 1, 1, 1, 1, 0]);
       previous.set(world.subarray(0, 8));
       wf.set([0, 0, 0], 8);
@@ -498,18 +493,8 @@ async function checkWorldSeed(device) {
         old = buffer(previous),
         read = buffer(world, true);
       const occupancy = buffer(new Uint32Array(plan.support.bytes / 4));
-      const e = device.createCommandEncoder(),
-        buildPass = e.beginComputePass();
-      buildPass.setPipeline(build);
-      buildPass.setBindGroup(
-        0,
-        device.createBindGroup({
-          layout: build.getBindGroupLayout(0),
-          entries: [wb, occupancy].map((buffer, binding) => ({ binding, resource: { buffer } }))
-        })
-      );
-      buildPass.dispatchWorkgroups(Math.ceil(plan.cells / 1024));
-      buildPass.end();
+      const e = device.createCommandEncoder();
+      build(e, wb, occupancy);
       const pass = e.beginComputePass();
       pass.setPipeline(pipeline);
       pass.setBindGroup(

@@ -30,10 +30,8 @@ export interface ScgiAnchorInputs {
 
 /** Scene-backed entry: borrow the same frame records as Visibility/Surface.
  * The caller retains geometry and material leases through the command fence. */
-export interface ScgiSceneAnchorInputs extends Omit<
-  ScgiAnchorInputs,
-  "instances" | "identities" | "materials" | "product"
-> {
+export interface ScgiSceneAnchorInputs
+  extends Omit<ScgiAnchorInputs, "instances" | "identities" | "materials" | "product"> {
   readonly scene: GpuScene;
   readonly frameOwner: FrameInstanceTransforms;
   readonly frameInstances: PreparedFrameInstances;
@@ -256,7 +254,15 @@ export class ScgiAnchors {
       const demandStart = Number(
         (BigInt(publication.sampleSerial) * BigInt(this.plan.profile.requests)) % BigInt(this.plan.halfPixels)
       );
-      words.set([publication.sampleSerial % 4, Number(view.previousValid), demandStart, 0], 56);
+      words.set(
+        [
+          publication.sampleSerial % this.plan.profile.screenDivisor ** 2,
+          Number(view.previousValid),
+          demandStart,
+          0
+        ],
+        56
+      );
       const settings = command.allocateTransientBufferAndLoad(bytes);
       const buffers = [input.work, input.metadata, input.vertices, input.instances];
       const entries: GPUBindGroupEntry[] = [
@@ -311,7 +317,7 @@ export class ScgiAnchors {
           { binding: 0, resource: { buffer: publication.world.buffer } },
           { binding: 1, resource: { buffer: publication.privateScratch.buffer } },
           { binding: 2, resource: { buffer: publication.previousNumeric.buffer } },
-          { binding: 3, resource: { buffer: publication.supportOccupancy.buffer } }
+          { binding: 3, resource: { buffer: publication.supportIndex.buffer } }
         ]
       });
       const pass = beginNativeComputePass(command, 138, { label: "SCGI/new-patch-world-seed" });

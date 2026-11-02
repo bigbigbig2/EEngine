@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { chromium } from "../../node_modules/playwright-core/index.mjs";
 import { launchChrome } from "../../../tools/gpu-oracle/browser.mjs";
+import { sourceIdentity } from "../../../tools/test-build.mjs";
 import { createServer, loadConfigFromFile } from "../../../examples/node_modules/vite/dist/node/index.js";
 
 const root = resolve(import.meta.dirname, "../../..");
@@ -13,8 +14,9 @@ await mkdir(output, { recursive: true });
 const width = Number(process.env.SPONZA_WIDTH ?? 1280),
   height = (width * 9) / 16;
 const result = {
+  sourceSha256: await sourceIdentity(),
   passed: false,
-  scope: "Exploratory complete-scene performance attribution, no quality reduction or formal speed claim",
+  scope: "Exploratory complete-scene performance attribution; quality budgets are explicit per run, no formal speed claim",
   errors: [],
   runs: [],
   thermal: [],
@@ -28,41 +30,8 @@ result.revision = execFileSync("git", ["rev-parse", "HEAD"], {
 result.sourceDiffSha256 = createHash("sha256")
   .update(execFileSync("git", ["diff", "--", "engine/src"], { cwd: root, windowsHide: true }))
   .digest("hex");
-// A whole module is pinned before Vite transforms it. There is one production
-// implementation per browser run, never a runtime baseline/candidate bridge.
-const baseline = process.env.SPONZA_BASELINE;
-const baselineSources = new Map();
-if (baseline) {
-  assert.equal(baseline, "b17b0fe5");
-  for (const file of [
-    "gpu/GPUBufferAllocator.ts",
-    "gpu/GPUTextureAllocator.ts",
-    "gpu/GraphicsContext.ts",
-    "render/gi/ScgiInvalidation.ts",
-    "render/gi/ScgiRenderer.ts",
-    "render/gi/ScgiGather.ts",
-    "render/pipeline/RendererCore.ts",
-    "render/surface/NativeSurface.ts",
-    "render/ViewRenderState.ts",
-    "render/ViewOutputPass.ts",
-    "gpu/GpuScene.ts",
-    "framegraph/GPUCommandContext.ts",
-    "gpu/GeometryQueryInstanceSnapshot.ts",
-    "render/gi/ScgiQueryScene.ts",
-    "render/reflections/SssrRuntime.ts",
-    "render/FrameCoordinator.ts",
-    "framegraph/FrameGraph.ts"
-  ]) {
-    baselineSources.set(
-      resolve(root, "engine/src", file).replaceAll("\\", "/"),
-      execFileSync("git", ["show", `${baseline}:engine/src/${file}`], {
-        cwd: root,
-        encoding: "utf8",
-        windowsHide: true
-      })
-    );
-  }
-}
+assert.ok(!process.env.SPONZA_BASELINE,
+  "Partial R13 owner replay retired with R14; use its complete historical checkout, not mixed production modules");
 let server, chrome, page;
 const save = () => writeFile(resolve(output, "result.json"), JSON.stringify(result, null, 2));
 function telemetry(label) {
@@ -102,16 +71,7 @@ try {
   server = await createServer({
     ...config.config,
     configFile: false,
-    plugins: [
-      ...(config.config.plugins ?? []),
-      {
-        name: "r13-i-pinned-baseline",
-        enforce: "pre",
-        load(id) {
-          return baselineSources.get(id.split("?")[0]);
-        }
-      }
-    ],
+    plugins: config.config.plugins,
     server: {
       ...config.config.server,
       host: "127.0.0.1",
@@ -193,12 +153,10 @@ try {
       return device;
     };
   }, root.replaceAll("\\", "/"));
-  const supportReplay = process.env.SPONZA_SUPPORT_REPLAY === "1";
-  const replay = process.env.SPONZA_QUERY_REPLAY === "1" || supportReplay;
+  assert.notEqual(process.env.SPONZA_SUPPORT_REPLAY, "1", "R13 bin/occupancy replay is retired with its production representation; use the historical revision for those experiments");
+  const replay = process.env.SPONZA_QUERY_REPLAY === "1";
   let injected = await readFile(new URL("./performance-instrument.mjs", import.meta.url), "utf8");
-  if (supportReplay)
-    injected += await readFile(new URL("./support-replay-instrument.mjs", import.meta.url), "utf8");
-  else if (replay)
+  if (replay)
     injected += await readFile(new URL("./query-replay-instrument.mjs", import.meta.url), "utf8");
   injected = injected.replaceAll("__ROOT__", root.replaceAll("\\", "/"));
   await page.route("**/integrated/sponza/main.ts", async (route) => {
@@ -211,7 +169,7 @@ try {
     height,
     chromeVersion: chrome.chromeVersion,
     queryReplay: replay,
-    source: baseline ?? "R13-I working tree",
+    source: "Current complete working tree",
     timestampMode: "complete-frame/2-query"
   };
   await page.goto("http://127.0.0.1:5194/integrated/sponza/index.html?paused&devtools=0", {
@@ -266,7 +224,34 @@ try {
   }
   result.warmState = await page.evaluate(() => window.sponzaDemo.report());
   if (!replay) assert.equal(result.warmState.refinement.phase, "view-settled");
-  if (process.env.SPONZA_R13_I === "1") {
+  if (process.env.SPONZA_R14 === "1") {
+    result.environment.source = "R14 complete current production closure";
+    result.environment.qualityScope = "Full original scene/materials; receiver/update budgets are explicit profile tradeoffs";
+    for (const [name, settings] of [
+      ["low-budget", { gi: true, screenDivisor: 4, updates: 512, hemisphereSamples: 1, patches: 16384 }],
+      ["balanced", { gi: true, screenDivisor: 4, updates: 2048, hemisphereSamples: 2, patches: 16384 }],
+      ["half-high-update", { gi: true, screenDivisor: 2, updates: 4096, hemisphereSamples: 2, patches: 16384 }],
+      ["quality", { gi: true, screenDivisor: 2, updates: 4096, hemisphereSamples: 4, patches: 32768 }],
+      ["without-gi", { gi: false }]
+    ]) {
+      await page.evaluate((value) => window.sponzaPerformance.configure(value), settings);
+      await page.evaluate(() => window.sponzaDemo.frames(128));
+      const sample = await page.evaluate(() => window.sponzaPerformance.measure(32, "coarse"));
+      assert.equal(sample.report.failure, null);
+      assert.deepEqual(sample.report.gpuErrors, []);
+      assert.equal(sample.report.refinement.phase, "view-settled");
+      result.runs.push({ name, settings, sample });
+      telemetry(name);
+      await save();
+      await page.screenshot({ path: resolve(output, name + ".png") });
+    }
+    await page.evaluate(() => window.sponzaPerformance.configure({ gi: true, screenDivisor: 4, updates: 2048, hemisphereSamples: 2, patches: 16384 }));
+    await page.evaluate(() => window.sponzaDemo.frames(32));
+    result.attribution = await page.evaluate(() => window.sponzaPerformance.measure(8, true));
+    result.multiView = await page.evaluate(() => window.sponzaPerformance.multiView());
+    assert.equal(await sourceIdentity(), result.sourceSha256, "production sources stayed frozen");
+    result.measurementsComplete = true;
+  } else if (process.env.SPONZA_R13_I === "1") {
     result.thermalBlocks = [];
     for (let block = 0; block < 6; block++) {
       await page.evaluate(() => window.sponzaDemo.frames(32));
@@ -355,12 +340,7 @@ try {
         })
       );
     };
-    if (supportReplay) {
-      result.supportReplay = await page.evaluate(
-        (fullMatrix) => window.sponzaSupportReplay({ fullMatrix }),
-        process.env.SPONZA_SUPPORT_MATRIX === "1"
-      );
-    } else if (replay) {
+    if (replay) {
       result.queryReplay = await page.evaluate(
         (diagnostics) =>
           window.sponzaQueryReplay(diagnostics ? { diagnostics: true, sizes: [1024, 8192, 32768] } : {}),

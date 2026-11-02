@@ -3158,7 +3158,8 @@ export class Renderer {
           command,
           undefined,
           scgiFrame === null ? undefined : [width, height],
-          (scgiFrame as ScgiRendererFrame | null)?.gather != null
+          (scgiFrame as ScgiRendererFrame | null)?.gather != null,
+          scgiFrame?.transaction.publication.screenDivisor ?? 2
         );
         localLightWork = state.localLights.prepare({
           publication,

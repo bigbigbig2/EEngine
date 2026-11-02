@@ -5,35 +5,24 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chromium } from "../../node_modules/playwright-core/index.mjs";
 import { launchChrome } from "../../../tools/gpu-oracle/browser.mjs";
+import { sourceIdentity } from "../../../tools/test-build.mjs";
 import { createServer, loadConfigFromFile } from "../../../examples/node_modules/vite/dist/node/index.js";
 
 const output = resolve(".local/validation/scgi-convergence-" + (process.env.SCGI_RUN ?? "baseline"));
 await mkdir(output, { recursive: true });
 const report = {
+  sourceSha256: await sourceIdentity(),
   revision: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true }).trim(),
   workingDiffSha256: createHash("sha256")
     .update(execFileSync("git", ["diff", "--", "engine/src"], { windowsHide: true }))
     .digest("hex"),
   scope:
-    "Original 8-instance/290-triangle scene, unchanged transport budget; diagnostic readbacks/timestamps only",
+    "Original 8-instance/290-triangle scene; diagnostic readbacks/timestamps; quality profiles explicitly change receiver/update budgets",
   errors: [],
   runs: []
 };
-const baselineSources = new Set([
-  "engine/src/render/gi/ScgiEstimator.ts",
-  "engine/src/render/gi/ScgiReceiverSnapshot.ts",
-  "engine/src/render/gi/ScgiRenderer.ts",
-  "engine/src/render/gi/SurfaceCacheGiSettings.ts",
-  "engine/src/shaders/scgi_estimator.ts",
-  "engine/src/shaders/scgi_filter.ts"
-]);
-if (process.env.SCGI_BASELINE) {
-  assert.ok(
-    process.env.SCGI_COST_ONLY,
-    "baseline replay is a separate cost experiment, not a production A/B path"
-  );
-  report.baselineRevision = process.env.SCGI_BASELINE === "1" ? report.revision : process.env.SCGI_BASELINE;
-}
+assert.ok(!process.env.SCGI_BASELINE,
+  "Partial old-owner module replay retired with R14; use a complete historical checkout for the original baseline");
 let server, chrome;
 try {
   const config = await loadConfigFromFile(
@@ -42,22 +31,7 @@ try {
   );
   server = await createServer({
     ...config.config,
-    plugins: [
-      ...(config.config.plugins ?? []),
-      {
-        name: "diagnostic-readonly-baseline",
-        enforce: "pre",
-        load(id) {
-          if (!process.env.SCGI_BASELINE) return;
-          const path = id.replaceAll("\\", "/").replace(resolve(".").replaceAll("\\", "/") + "/", "");
-          if (baselineSources.has(path))
-            return execFileSync("git", ["show", `${report.baselineRevision}:${path}`], {
-              encoding: "utf8",
-              windowsHide: true
-            });
-        }
-      }
-    ],
+    plugins: config.config.plugins,
     configFile: false,
     server: {
       ...config.config.server,
@@ -84,11 +58,21 @@ try {
   let instrument = (
     await readFile(new URL("./convergence-instrument.mjs", import.meta.url), "utf8")
   ).replaceAll("__ROOT__", resolve(".").replaceAll("\\", "/"));
+  assert.ok(
+    !process.env.SCGI_INFLUENCE,
+    "The retired map/bin candidate replay belongs to the pre-cutover R14 snapshot, not the current representation"
+  );
   if (process.env.SCGI_SEARCH)
     instrument += (await readFile(new URL("./search-replay.mjs", import.meta.url), "utf8")).replaceAll(
       "__ROOT__",
       resolve(".").replaceAll("\\", "/")
     );
+  if (process.env.SCGI_CLOSURE) {
+    instrument += (await readFile(new URL("./closure-replay.mjs", import.meta.url), "utf8")).replaceAll(
+      "__ROOT__",
+      resolve(".").replaceAll("\\", "/")
+    );
+  }
   await page.route("**/modules/scgi-cornell-box/main.ts", async (route) => {
     const response = await route.fetch();
     await route.fulfill({ response, body: (await response.text()) + instrument });
@@ -119,8 +103,10 @@ try {
     for (const [key, bytes] of Object.entries(result.images ?? {}))
       await writeFile(resolve(output, `${name}-${key}.png`), Buffer.from(bytes, "base64"));
     delete result.images;
+    await writeFile(resolve(output, `${name}.json`), JSON.stringify(result));
+    assert.equal(result.worldFault, 0, `${name}: no poisoned cache/filter publication`);
     if (result.hdr) assert.equal(result.hdr.nonfinite, 0, `${name}: finite Native HDR`);
-    if (name === "multi-warm512" && !process.env.SCGI_BASELINE) {
+    if (name === "multi-warm512") {
       const hidden = result.patches.filter((patch) => patch.rank === 1);
       assert.ok(hidden.length > 0, "exercise real bounce-demand patches");
       assert.ok(
@@ -150,10 +136,73 @@ try {
     });
     console.log(JSON.stringify(report.runs.at(-1)));
   };
-  for (const single of process.env.SCGI_MULTI_ONLY || process.env.SCGI_COST_ONLY ? [false] : [false, true]) {
+  for (const single of process.env.SCGI_SINGLE_ONLY
+    ? [true]
+    : process.env.SCGI_MULTI_ONLY || process.env.SCGI_COST_ONLY
+      ? [false]
+      : [false, true]) {
     const prefix = single ? "single" : "multi";
     await page.evaluate(() => window.__convergence.pose(0, 10, 30));
     await page.evaluate((single) => window.__convergence.configure(single), single);
+    if (process.env.SCGI_CLOSURE) {
+      await page.evaluate(() => window.__convergence.run(128, false));
+      await page.evaluate(() => window.__convergence.pose(1, 10, 28));
+      const frozen = await page.evaluate(() => window.__scgiClosureReplay());
+      await writeFile(resolve(output, "closure.json"), JSON.stringify(frozen, null, 2));
+      break;
+    }
+    if (process.env.SCGI_PROFILES) {
+      for (const [name, divisor, updates, samples] of [
+        ["balanced", 4, 2048, 2],
+        ["quality", 2, 4096, 4]
+      ]) {
+        await page.evaluate(({ divisor, updates, samples }) => window.__convergence.quality(divisor, updates, samples), {
+          divisor,
+          updates,
+          samples
+        });
+        await capture(`${name}-warm`, 128, true);
+        const timing = await page.evaluate(() => window.__convergence.measure(32));
+        await writeFile(resolve(output, `${name}-timing.json`), JSON.stringify(timing, null, 2));
+        await page.evaluate(() => window.__convergence.view("appearance-world-only"));
+        await page.screenshot({ path: resolve(output, `${name}-appearance.png`) });
+        await page.evaluate(() => window.__convergence.view("world-only"));
+        for (const [label, candela] of [
+          ["off", 0],
+          ["on", 100]
+        ]) {
+          await page.evaluate((candela) => window.__convergence.light(candela), candela);
+          for (const [countLabel, count] of [
+            ["1", 1],
+            ["8", 7],
+            ["32", 24]
+          ])
+            await capture(`${name}-${label}${countLabel}`, count, false);
+        }
+        for (const [label, candela] of [
+          ["off", 0],
+          ["on", 100]
+        ]) {
+          const response = await page.evaluate(
+            (candela) => window.__convergence.response(candela, 128),
+            candela
+          );
+          await writeFile(
+            resolve(output, `${name}-continuous-${label}.json`),
+            JSON.stringify(response, null, 2)
+          );
+        }
+      }
+      break;
+    }
+    if (process.env.SCGI_QUICK) {
+      if (process.env.SCGI_AUDIT_EACH) {
+        for (let i = 0; i < Number(process.env.SCGI_QUICK); i++) await capture(`frame${i}`, 1, false);
+        break;
+      }
+      await capture("wiring8", Number(process.env.SCGI_QUICK));
+      break;
+    }
     if (process.env.SCGI_SEARCH) {
       await page.evaluate(() => window.__convergence.run(128, false));
       const input = await page.evaluate(() => window.__convergence.captureSearch());
@@ -194,6 +243,11 @@ try {
       await capture(`${prefix}-${name}`, count);
   }
   report.final = await page.evaluate(() => window.__convergence.report());
+  assert.equal(
+    await sourceIdentity(),
+    report.sourceSha256,
+    "production sources remain frozen through the run"
+  );
   assert.deepEqual(report.errors, []);
   assert.deepEqual(report.final.gpuErrors, []);
   report.passed = true;

@@ -22,6 +22,32 @@ export const oracles = Object.freeze([
       "Aggregated prototype, 100 logical placements, three material/query domains, main/VSM and fenced reload."
   }),
   Object.freeze({
+    name: "scgi-influence",
+    file: "engine/tests/oracle/scgi-influence-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-influence-gpu.mjs",
+    entry: "runScgiInfluenceGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description: "Complete surfel influence lists against independent dense sphere/cell membership, incl empty/reset/halo."
+  }),
+  Object.freeze({
+    name: "scgi-visibility",
+    file: "engine/tests/oracle/scgi-visibility-gpu.mjs",
+    url: "/engine/tests/oracle/scgi-visibility-gpu.mjs",
+    entry: "runScgiVisibilityGpu",
+    timeoutMs: 120000,
+    description: "Directional hemi-oct moments, occluder rejection and open-birth semantics against f64 reference."
+  }),
+  Object.freeze({
+    name: "devtools-command-span",
+    file: "engine/tests/oracle/devtools-core-gpu.mjs",
+    url: "/engine/tests/oracle/devtools-core-gpu.mjs",
+    entry: "runDevToolsCommandSpanGpu",
+    requiredFeatures: ["timestamp-query"],
+    timeoutMs: 120000,
+    description: "Complete command GPU timestamp survives saturated native scopes and covers copy/clear work."
+  }),
+  Object.freeze({
     name: "geometry-transport",
     file: "engine/tests/oracle/geometry-transport-gpu.mjs",
     url: "/engine/tests/oracle/geometry-transport-gpu.mjs",

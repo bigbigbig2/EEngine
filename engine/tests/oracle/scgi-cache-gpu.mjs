@@ -249,7 +249,7 @@ export async function runScgiCacheGpuOracle(device) {
         "cell/slot/generation bijection"
       );
       check(
-        cell ===
+        Math.floor(cell / 4) ===
           cellFor(
             Array.from(f.slice(at, at + 3)),
             owner.profile,
@@ -339,8 +339,11 @@ export async function runScgiCacheGpuOracle(device) {
     );
     state = await step(owner, 5, [request(0.75, 2, 0, 0.5)]);
     check(
-      state.live[0].z === 0.5 && state.live[0].version === version + 2,
-      "parallel plane resets instead of borrowing"
+      state.live.length === 2 &&
+        state.live.some((patch) => patch.z === 0.25 && patch.version === version + 1) &&
+        state.live.some((patch) => patch.z === 0.5 && patch.count === 0) &&
+        new Set(state.live.map((patch) => patch.cell)).size === 2,
+      "parallel planes coexist in separate exact owner layers without borrowing history"
     );
     results.push(
       "stable world/slot, cross-triangle refresh, revision replacement, thin-plane rejection, actual filter and abort/retry"
@@ -455,6 +458,32 @@ export async function runScgiCacheGpuOracle(device) {
       "slot reuse advances lifetime"
     );
     results.push("capacity overflow, U1 fairness, scroll eviction and slot ABA protection");
+
+    owner = await create();
+    for (let frame = 1; frame <= 4; frame++) {
+      state = await step(owner, frame, [request(0.25, 1, 0, 0.25, frame)]);
+      check(state.live.length === frame, "all four exact owner layers remain live");
+      check(
+        new Set(state.live.map((patch) => patch.cell)).size === frame,
+        "owner layer addresses are unique"
+      );
+    }
+    const preserved = state.live.map((patch) => [patch.slot, patch.version, patch.generation]);
+    state = await step(owner, 5, [request(0.25, 1, 0, 0.25, 5)]);
+    check(
+      state.live.length === 4 && state.control[6] === 1,
+      "full owner set explicitly replaces one incompatible representative"
+    );
+    check(
+      state.live.filter((patch) =>
+        preserved.some(
+          ([slot, version, generation]) =>
+            patch.slot === slot && patch.version === version && patch.generation === generation
+        )
+      ).length === 3,
+      "layer replacement does not mutate the other three exact histories"
+    );
+    results.push("four same-cell owners, complete exact layer addresses and bounded fifth-owner replacement");
 
     owner = await create();
     const invalidator = await ScgiInvalidation.create(device, 1);

@@ -242,8 +242,12 @@ export async function scgiLabReference(lab) {
         (row) => vp[row] * hit[0] + vp[4 + row] * hit[1] + vp[8 + row] * hit[2] + vp[12 + row]
       );
       if (!(clip[3] > 0)) continue;
-      const x = Math.floor((((clip[0] / clip[3]) * 0.5 + 0.5) * publication.extent[0]) / 2);
-      const y = Math.floor((((-clip[1] / clip[3]) * 0.5 + 0.5) * publication.extent[1]) / 2);
+      const x = Math.floor(
+        (((clip[0] / clip[3]) * 0.5 + 0.5) * publication.extent[0]) / publication.screenDivisor
+      );
+      const y = Math.floor(
+        (((-clip[1] / clip[3]) * 0.5 + 0.5) * publication.extent[1]) / publication.screenDivisor
+      );
       if (x < 0 || y < 0 || x >= width || y >= height) continue;
       const index = y * width + x,
         a = index * 16;
@@ -334,7 +338,7 @@ export async function scgiLabData(lab) {
 
 /** Reusable public-Renderer lab scene: closed room, colored walls, contact
  * blockers, thin partition, metallic control and independently movable emitter. */
-export async function createScgiLab(context, width = 160, height = 120, quality = false) {
+export async function createScgiLab(context, width = 160, height = 120, quality = false, screenDivisor = 2) {
   let renderer = new Renderer({
     enablePhysicalEnvironment: false,
     enableVsm: false,
@@ -342,6 +346,7 @@ export async function createScgiLab(context, width = 160, height = 120, quality 
     fixedExposure: 4,
     surfaceCacheGi: {
       updateMode: "bounded",
+      screenDivisor,
       enabled: true,
       gather: true,
       resolution: quality ? 8 : 4,
@@ -411,7 +416,9 @@ export async function createScgiLab(context, width = 160, height = 120, quality 
   renderer.device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
   let nativeFrame;
   const observeNative = () => {
-    const prepare = renderer._defaultViewState.surface.prepareFrameNow.bind(renderer._defaultViewState.surface);
+    const prepare = renderer._defaultViewState.surface.prepareFrameNow.bind(
+      renderer._defaultViewState.surface
+    );
     renderer._defaultViewState.surface.prepareFrameNow = (frame, ...rest) => {
       nativeFrame = frame;
       return prepare(frame, ...rest);
@@ -475,12 +482,16 @@ async function checkWindows(lab) {
       dummy,
       undefined,
       [frame.width, frame.height],
-      true
+      true,
+      frame.scgi.publication.screenDivisor
     );
     const maximum =
       route === "full"
         ? 128 * 1024 ** 2
-        : base.plan.giOffset + (route === "stripe" ? Math.ceil(frame.width / 2) * 152 * 20 : 256);
+        : base.plan.giOffset +
+          (route === "stripe"
+            ? Math.ceil(frame.width / frame.scgi.publication.screenDivisor) * 152 * 20
+            : 256);
     dummy.abort();
     preliminary.destroy();
     const projected = new Proxy(device, {
@@ -510,7 +521,8 @@ async function checkWindows(lab) {
       view,
       undefined,
       [frame.width, frame.height],
-      true
+      true,
+      frame.scgi.publication.screenDivisor
     );
     for (const [sourceOffset, targetOffset, bytes] of [
       [0, 0, original.plan.descriptorBytes],
@@ -994,6 +1006,13 @@ export async function runScgiGatherGpuOracle() {
     `near-field paired reference must improve with gather: ${JSON.stringify(reference)}`
   );
   const windows = await checkWindows(lab);
+  // The tiny analytic source fixture needs its half-rate samples to cover the
+  // contact-shadow patch. Independently exercise the production quarter domain
+  // without weakening that source/energy assertion.
+  lab.renderer.setSurfaceCacheGiSettings({ screenDivisor: 4 });
+  for (let frame = 0; frame < 4; frame++) await lab.tick();
+  assert.deepEqual(lab.frame.scgi.publication.halfExtent, [40, 30]);
+  const quarterWindows = await checkWindows(lab);
   await lab.tick();
   assert.ok(data.valid > 0, "screen probes must spawn on actual world receivers");
   assert.ok(data.accepted > 0, "triangle confirmed source samples must reach probes");
@@ -1145,10 +1164,7 @@ export async function runScgiGatherGpuOracle() {
     true,
     "retry must still observe the uncommitted camera change"
   );
-  assert.deepEqual(
-    [...lab.frame.scgi.gather.owner.committedCamera.slice(0, 16)],
-    [...lab.camera.viewMatrix]
-  );
+  assert.deepEqual([...lab.frame.scgi.gather.owner.committedCamera.slice(0, 16)], [...lab.camera.viewMatrix]);
   renderer.setSurfaceCacheGiSettings({ gather: false });
   await lab.tick();
   assert.equal(lab.frame.scgi.gather, null);
@@ -1161,7 +1177,7 @@ export async function runScgiGatherGpuOracle() {
   renderer.setResolutionScale(1);
   renderer.resize(161, 121);
   await lab.tick();
-  assert.deepEqual([...lab.frame.scgi.publication.halfExtent], [81, 61]);
+  assert.deepEqual([...lab.frame.scgi.publication.halfExtent], [41, 31]);
   lab.light.intensity = 4;
   renderer.setSurfaceCacheGiSettings({ gatherUpdatePeriod: 16 });
   await lab.tick();
@@ -1204,6 +1220,7 @@ export async function runScgiGatherGpuOracle() {
     exactPreparation,
     reference,
     windows,
+    quarterWindows,
     noWorldFeedback: true,
     movingEmitter: true,
     deviceRecovery: true,

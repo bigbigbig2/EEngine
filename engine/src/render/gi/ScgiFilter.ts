@@ -120,23 +120,23 @@ export class ScgiFilter {
       previousA0RoleBytes: this.plan.numeric.bytes * 2,
       fieldHistoryBytes: this.plan.screenHistoryBytes,
       baseDispatches: 8,
-      supportOccupancyBytes: this.plan.support.bytes,
-      supportOccupancyBuilds: 1,
+      supportIndexBytes: this.plan.support.bytes,
+      supportIndexBuilds: 1,
       lookupDispatches: this.plan.screen.length,
       immutableParameterBytesPerEncode: this.plan.screen.length * 96,
       maximumCachedRoleGroups: this.plan.screen.length * 4,
       access:
-        "A0/stats sequential, A1 and field bounded map gathers, A2 sequential; no output-resolution allocation"
+        "A0/stats sequential, A1 and field complete influence-list gathers, A2 sequential; no output-resolution allocation"
     });
   }
 
   estimateCost(settings: ScgiFilterSettings) {
     return {
       ...this.cost,
-      maximumSpatialMapProbes: settings.spatial ? this.plan.profile.patches * 125 * 9 : 0,
-      maximumFieldCells: this.plan.halfPixels * this.plan.profile.cascades * 27,
-      maximumFieldMapProbes: this.plan.halfPixels * this.plan.profile.cascades * 27 * 9,
-      maximumAddressCandidatesPerCascade: 27
+      maximumSpatialCandidates: settings.spatial ? this.plan.profile.patches ** 2 : 0,
+      maximumFieldCells: this.plan.halfPixels * this.plan.profile.cascades,
+      maximumFieldCandidates: this.plan.halfPixels * this.plan.profile.patches,
+      note: "Complete cell influence lists; worst-case all surfels overlap, never a fixed per-cell truncated tail"
     };
   }
 
@@ -164,6 +164,9 @@ export class ScgiFilter {
       if (!Number.isFinite(Math.fround(settings[key])) || settings[key] <= 0) {
         throw new RangeError(`Invalid SCGI ${key}`);
       }
+    }
+    if (settings.spatial && settings.spatialRadius > this.plan.profile.spatialRadius) {
+      throw new RangeError("SCGI filter radius exceeds its complete influence allocation");
     }
     if (settings.spatialRadius > 2) {
       throw new RangeError("SCGI spatial radius exceeds its complete two-cell neighborhood");
@@ -205,7 +208,7 @@ export class ScgiFilter {
     if (this.parameterData.byteLength !== parameterBytes) {
       this.parameterData = new ArrayBuffer(parameterBytes);
     }
-    const occupancy = publication.supportOccupancy.buffer;
+    const supportIndex = publication.supportIndex.buffer;
     const parameterRange = this.plan.support.ranges.filterSettings!;
     for (let segment = 0; segment < this.plan.screen.length; segment++) {
       const u = new Uint32Array(this.parameterData, segment * 96, 24);
@@ -247,13 +250,13 @@ export class ScgiFilter {
     let currentSegment = -1;
     const dispatch = (entry: (typeof ENTRIES)[number], segment: number, count: number) => {
       if (currentSegment !== segment) {
-        command.copyBufferToBuffer(slab, segment * 96, occupancy, parameterRange.offset, 96);
+        command.copyBufferToBuffer(slab, segment * 96, supportIndex, parameterRange.offset, 96);
         currentSegment = segment;
       }
       const buffers = [
         world,
         scratch,
-        occupancy,
+        supportIndex,
         publication.anchors[segment]!.buffer,
         publication.candidateWorldField.segments[segment]!.buffer,
         publication.candidateNumeric.buffer,
@@ -270,13 +273,16 @@ export class ScgiFilter {
             entries: [
               { binding: 0, resource: { buffer: world } },
               { binding: 1, resource: { buffer: scratch, offset: 0, size: range.offset } },
-              { binding: 2, resource: { buffer: occupancy, offset: parameterRange.offset, size: 96 } },
+              { binding: 2, resource: { buffer: supportIndex, offset: parameterRange.offset, size: 96 } },
               { binding: 3, resource: { buffer: scratch, offset: range.offset, size: range.bytes } },
               { binding: 4, resource: { buffer: buffers[3]! } },
               { binding: 5, resource: { buffer: buffers[4]! } },
               { binding: 6, resource: { buffer: buffers[5]! } },
               { binding: 7, resource: { buffer: buffers[6]! } },
-              { binding: 8, resource: { buffer: occupancy, size: this.plan.support.ranges.occupancy!.bytes } }
+              {
+                binding: 8,
+                resource: { buffer: supportIndex, size: this.plan.support.ranges.filterSettings!.offset }
+              }
             ]
           })
         };

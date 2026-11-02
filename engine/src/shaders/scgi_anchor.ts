@@ -1,4 +1,4 @@
-import { SCGI_SUPPORT_CANDIDATE_WGSL } from "./scgi_support.js";
+import { scgiInfluenceQueryWgsl, scgiVisibilityQueryWgsl } from "../render/gi/ScgiReconstruction.js";
 import { PRIMARY_SURFACE_MOTION_WGSL } from "./primary_surface_motion.js";
 import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../render/gi/ScgiReceiverSnapshot.js";
 import { scgiDemandWgsl } from "../render/gi/ScgiDemand.js";
@@ -66,15 +66,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let halfIndex = settings.segment.x + id.x;
-  let halfExtent = (settings.dimensions.xy + vec2u(1u)) / 2u;
-  let base = vec2u(halfIndex % halfExtent.x, halfIndex / halfExtent.x) * 2u;
+  let halfExtent = (settings.dimensions.xy + vec2u(${plan.profile.screenDivisor - 1}u)) / ${plan.profile.screenDivisor}u;
+  let base = vec2u(halfIndex % halfExtent.x, halfIndex / halfExtent.x) * ${plan.profile.screenDivisor}u;
   var result: ScgiAnchor;
   result.sourcePixel = 0xffffffffu;
   var pixel = base;
   var key = EENGINE_VISIBILITY_KEY_EMPTY;
-  for (var step = 0u; step < 4u; step++) {
-    let corner = (settings.control.x + step) % 4u;
-    let candidate = base + vec2u(corner & 1u, corner >> 1u);
+  for (var step = 0u; step < ${plan.profile.screenDivisor ** 2}u; step++) {
+    let corner = (settings.control.x + step) % ${plan.profile.screenDivisor ** 2}u;
+    let candidate = base + vec2u(corner % ${plan.profile.screenDivisor}u, corner / ${plan.profile.screenDivisor}u);
     if any(candidate >= settings.dimensions.xy) {
       continue;
     }
@@ -280,8 +280,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) {
     return;
   }
-  let halfExtent = (settings.extent_segment.xy + vec2u(1u)) / 2u;
-  let oldPixel = vec2u(uv * vec2f(settings.extent_segment.xy)) / 2u;
+  let halfExtent = (settings.extent_segment.xy + vec2u(${plan.profile.screenDivisor - 1}u)) / ${plan.profile.screenDivisor}u;
+  let oldPixel = vec2u(uv * vec2f(settings.extent_segment.xy)) / ${plan.profile.screenDivisor}u;
   let oldIndex = oldPixel.y * halfExtent.x + oldPixel.x;
   if oldIndex < settings.history_segment.x || oldIndex - settings.history_segment.x >= settings.history_segment.y {
     return;
@@ -302,7 +302,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let oldSource = vec2u(old.sourcePixel % settings.extent_segment.x, old.sourcePixel / settings.extent_segment.x);
-  if any(oldSource / 2u != oldPixel) {
+  if any(oldSource / ${plan.profile.screenDivisor}u != oldPixel) {
     return;
   }
   let ndc = (vec2f(oldSource) + 0.5) / vec2f(settings.extent_segment.xy) * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
@@ -363,13 +363,15 @@ export function scgiWorldSeedWgsl(plan: ScgiAllocationPlan): string {
   const count = plan.scratch.ranges.cacheControl!.offset / 4 + 35;
   const numeric = plan.numeric.ranges.irradiance!.offset / 4;
   return /* wgsl */ `
+${scgiInfluenceQueryWgsl(plan)}
+${scgiVisibilityQueryWgsl(plan, true)}
+
 ${SCGI_SPATIAL_WGSL}
-${SCGI_SUPPORT_CANDIDATE_WGSL}
 ${SCGI_FILTERING_WGSL}
 @group(0) @binding(0) var<storage, read_write> world: array<u32>;
 @group(0) @binding(1) var<storage, read> scratch: array<u32>;
 @group(0) @binding(2) var<storage, read> previous: array<u32>;
-@group(0) @binding(3) var<storage, read> support_occupancy: array<u32>;
+@group(0) @binding(3) var<storage, read> support_index: array<u32>;
 fn value(at: u32) -> vec3f {
   return bitcast<vec3f>(vec3u(world[at], world[at + 1u], world[at + 2u]));
 }
@@ -393,7 +395,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   let position = value(at);
   let normal = value(at + 4u);
-  let bin = vec2i(scgi_bin_coordinate(normal));
   var coefficients: array<f32, 12>;
   var total = 0.0;
   for (var c = world[at + 21u]; c < ${plan.profile.cascades}u; c++) {
@@ -403,25 +404,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     let center = vec3i(floor(position / scale));
     let origin = bitcast<vec3i>(vec3u(world[40u + c * 4u], world[41u + c * 4u], world[42u + c * 4u]));
-    for (var neighbor = 0u; neighbor < 27u; neighbor++) {
-      let coord = center + vec3i(i32(neighbor % 3u) - 1, i32((neighbor / 3u) % 3u) - 1, i32(neighbor / 9u) - 1);
-      let rel = coord - origin;
-      if (any(rel < vec3i(0)) || any(rel >= vec3i(${plan.profile.resolution}))) {
-        continue;
-      }
-      let r = ${plan.profile.resolution};
-      let xyz = ((coord % vec3i(r)) + vec3i(r)) % vec3i(r);
-      let cell = (c * ${plan.profile.resolution ** 3}u + u32((xyz.x * r + xyz.y) * r + xyz.z)) * 16u;
-      if (support_occupancy[cell / 16u] == 0u) { continue; }
-      for (var direction = 0u; direction < 9u; direction++) {
-        let entry = ${map}u + (cell + scgi_support_bin(bin, direction)) * 2u;
-        let candidate = world[entry];
-        if (candidate >= ${plan.profile.patches}u || candidate == slot || world[${state}u + candidate * 4u + 3u] == 0u) {
-          continue;
-        }
+    let range = scgi_influence_range(position, scale, c, origin, false);
+    for (var member = 0u; member < range.y; member++) {
+      let candidate = support_index[range.x + member];
+      if (candidate >= ${plan.profile.patches}u || candidate == slot || world[${state}u + candidate * 4u + 3u] == 0u) { continue; }
         let source = ${patch}u + candidate * 76u;
         let old = ${numeric}u + candidate * 16u;
-        if (world[source + 23u] != world[entry + 1u] || previous[old] != world[source + 23u] ||
+        if (previous[old] != world[source + 23u] ||
             previous[old + 1u] != world[source + 31u] || previous[old + 3u] == 0u || previous[old + 2u] < 8u) {
           continue;
         }
@@ -444,14 +433,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             abs(dot(delta, source_normal)) > tolerance || d2 >= 1.0) {
           continue;
         }
-        let weight = (1.0 - d2) * (1.0 - d2);
-        let fraction = weight / (total + weight);
+        let weight = (1.0 - d2) * (1.0 - d2) * scgi_support_visibility(candidate, source_normal, -delta, scale);
+        if (weight <= 0.0) { continue; }
+        let fraction = clamp(weight / (total + weight), 0.0, 1.0);
         for (var lane = 0u; lane < 12u; lane++) {
           coefficients[lane] = coefficients[lane] * (1.0 - fraction) + bitcast<f32>(previous[old + 4u + lane]) * fraction;
         }
         total += weight;
-        break;
-      }
     }
     if (total > 0.0) {
       break;

@@ -134,7 +134,8 @@ export class ScgiReceiverSnapshot {
     totals.liveBytes += bytes;
     totals.publications++;
     totals.peakBytes = Math.max(totals.peakBytes, totals.liveBytes);
-    void device.lost.then(() => this.destroy());
+    const owner = new WeakRef(this);
+    void device.lost.then(() => owner.deref()?.destroy());
   }
 
   static async create(
@@ -243,8 +244,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         destination: this.buffer,
         destinationOffset: 0,
         bytes: new Uint8Array(
-          new Uint32Array([this.count, directoryOffset, this.physicalDomain, directoryOffset + forwardCount])
-            .buffer
+          new Uint32Array([
+            this.count,
+            directoryOffset,
+            this.physicalDomain,
+            directoryOffset + forwardCount
+          ]).buffer
         )
       },
       {

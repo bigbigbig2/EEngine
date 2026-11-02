@@ -62,6 +62,7 @@ export class CommandDiagnostics {
       passId: null,
       fact: (id, value) => this.hostFact(id, value)
     });
+    this.timer.begin(encoder);
     if (owner.sampleCounters(frame) || this.visibilityCountersEnabled) {
       encoder.clearBuffer(owner.counterBuffer!);
     }

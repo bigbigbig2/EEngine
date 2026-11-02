@@ -1,7 +1,4 @@
-import {
-  scgiSupportOccupancyWgsl,
-  SCGI_SUPPORT_CANDIDATE_WGSL
-} from "../../.test-dist/shaders/scgi_support.js";
+import { runScgiInfluenceGpu } from "./scgi-influence-gpu.mjs";
 import { planScgiAllocation } from "../../.test-dist/render/gi/ScgiCapacity.js";
 import { scgiReceiverFixture } from "./scgi-fixture.mjs";
 import assert from "node:assert/strict";
@@ -52,157 +49,8 @@ const request = (position, normal = [0, 0, 1], id = identity) =>
     identityTail: id.slice(12)
   });
 
-async function verifySupportOccupancy(device) {
-  const foldOutput = device.createBuffer({
-    size: 16 * 9 * 4,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
-  });
-  const foldRead = device.createBuffer({
-    size: foldOutput.size,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
-  });
-  try {
-    const pipeline = await device.createComputePipelineAsync({
-      layout: "auto",
-      compute: {
-        entryPoint: "main",
-        module: device.createShaderModule({
-          code: `
-${SCGI_SUPPORT_CANDIDATE_WGSL}
-@group(0) @binding(0) var<storage,read_write> output:array<u32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
- if(id.x<144u){let bin=id.x/9u;output[id.x]=scgi_support_bin(vec2i(i32(bin%4u),i32(bin/4u)),id.x%9u);}
-}`
-        })
-      }
-    });
-    const group = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: { buffer: foldOutput } }]
-    });
-    const encoder = device.createCommandEncoder(),
-      pass = encoder.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(3);
-    pass.end();
-    encoder.copyBufferToBuffer(foldOutput, 0, foldRead, 0, foldRead.size);
-    device.queue.submit([encoder.finish()]);
-    await foldRead.mapAsync(GPUMapMode.READ);
-    const actual = new Uint32Array(foldRead.getMappedRange());
-    for (let bin = 0; bin < 16; bin++)
-      for (let direction = 0; direction < 9; direction++) {
-        const step = (direction + 4) % 9;
-        let x = (bin % 4) + (step % 3) - 1,
-          y = Math.floor(bin / 4) + Math.floor(step / 3) - 1;
-        if (x < 0 || x > 3) {
-          x = x > 3 ? 7 - x : -1 - x;
-          y = 3 - y;
-        }
-        if (y < 0 || y > 3) {
-          y = y > 3 ? 7 - y : -1 - y;
-          x = 3 - x;
-        }
-        assert.equal(
-          actual[bin * 9 + direction],
-          y * 4 + x,
-          "all oct edge/corner folds retain original direction order"
-        );
-      }
-    foldRead.unmap();
-  } finally {
-    foldOutput.destroy();
-    foldRead.destroy();
-  }
-  const plan = planScgiAllocation(device.limits, { ...scgiProfile, patches: 32, resolution: 2, cascades: 1 });
-  const data = new Uint32Array(plan.world.bytes / 4);
-  const map = plan.world.ranges.map.offset / 4,
-    patch = plan.world.ranges.patches.offset / 4,
-    cache = plan.world.ranges.cacheState.offset / 4;
-  data.fill(0xffffffff, map, map + plan.cells * 2);
-  const expected = [];
-  for (let cell = 0; cell < 8; cell++) {
-    let mask = 0;
-    for (let bin = 0; bin < 16; bin++) {
-      const slot = cell * 3 + (bin % 3);
-      const generation = 0xfffffffe - (bin % 3);
-      data[patch + slot * 76 + 23] = generation;
-      data[cache + slot * 4 + 3] = 1;
-      const at = map + (cell * 16 + bin) * 2;
-      if (cell === 0 || (cell === 1 && bin % 2 === 0)) {
-        continue;
-      }
-      data[at] = slot;
-      data[at + 1] = generation;
-      if (cell === 3) {
-        data[at + 1] = 1;
-        continue;
-      }
-      if (cell === 4) {
-        data[at] = 0xfffffffe;
-        continue;
-      }
-      if (cell === 5) {
-        data[cache + slot * 4 + 3] = 0;
-        continue;
-      }
-      mask |= 1 << bin;
-    }
-    expected.push(mask);
-  }
-  const world = device.createBuffer({
-    size: plan.world.bytes,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-  });
-  const occupancy = device.createBuffer({
-    size: plan.support.bytes,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
-  });
-  const read = device.createBuffer({
-    size: plan.support.bytes,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
-  });
-  try {
-    device.queue.writeBuffer(world, 0, data);
-    device.queue.writeBuffer(occupancy, 0, new Uint32Array(plan.support.bytes / 4).fill(0xdeadbeef));
-    const pipeline = await device.createComputePipelineAsync({
-      layout: "auto",
-      compute: {
-        entryPoint: "main",
-        module: device.createShaderModule({ code: scgiSupportOccupancyWgsl(plan) })
-      }
-    });
-    const group = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [world, occupancy].map((buffer, binding) => ({ binding, resource: { buffer } }))
-    });
-    const encoder = device.createCommandEncoder(),
-      pass = encoder.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(1);
-    pass.end();
-    encoder.copyBufferToBuffer(occupancy, 0, read, 0, read.size);
-    device.queue.submit([encoder.finish()]);
-    await read.mapAsync(GPUMapMode.READ);
-    assert.deepEqual(
-      [...new Uint32Array(read.getMappedRange(), 0, 8)],
-      expected,
-      "full write incl empty, all bins, stale, inactive and high u32 IDs"
-    );
-    read.unmap();
-  } finally {
-    world.destroy();
-    occupancy.destroy();
-    read.destroy();
-  }
-}
-
-/** Isolated real cache/filter owners. Raw cohorts are explicit estimator inputs,
- * not a replacement transport implementation. An additional oracle exercises
- * the real estimator->filter chain. CPU expected values use closed form means. */
 export async function runScgiFilterGpuOracle(device) {
-  await verifySupportOccupancy(device);
+  await runScgiInfluenceGpu(device);
   const graphics = scgiGraphics(device),
     runtime = new ScgiRuntime(device, 1);
   const profile = {
@@ -572,6 +420,57 @@ export async function runScgiFilterGpuOracle(device) {
         assert.equal(step.patches[0].effective, 24, "lighting revision restarts effective count");
         combinations.push({ spatial, post, count: step.patches[0].count, end: step.patches[0].a2[0] });
       }
+    scene++;
+    const momentInput = (depth, weight) => (tx) => {
+      const values = new Float32Array(profile.updates * 16 * 4);
+      for (let update = 0; update < profile.updates; update++) {
+        values.set([depth * weight, depth * depth * weight, weight, 1], update * 64);
+      }
+      tx.command.uploadRegions([
+        {
+          destination: tx.publication.privateScratch.buffer,
+          destinationOffset: plan.scratch.ranges.rawVisibility.offset,
+          bytes: new Uint8Array(values.buffer)
+        }
+      ]);
+    };
+    const newborn = await run({ before: momentInput(0.25, 1) });
+    const momentAt = plan.world.ranges.visibility.offset / 4 + newborn.patches[0].slot * 32;
+    assert.equal(newborn.wf[momentAt], 0.25, "newborn observed bin initializes from a real cohort");
+    assert.equal(newborn.wf[momentAt + 1], 0.0625);
+    assert.equal(newborn.wf[momentAt + 2], 1, "unobserved bin stays explicitly open");
+    const failedMoment = await run({ valid: false, before: momentInput(0.75, 1) });
+    assert.equal(failedMoment.wf[momentAt], 0.25, "failed cohort cannot change visibility");
+    const matureMoment = await run({ before: momentInput(0.75, 1) });
+    assert.ok(
+      Math.abs(matureMoment.wf[momentAt] - 0.26) < 1e-7,
+      "mature bin keeps the donor 0.02 observed update"
+    );
+    const unsampledMoment = await run({ before: momentInput(0.5, 0) });
+    assert.equal(
+      unsampledMoment.world[momentAt],
+      matureMoment.world[momentAt],
+      "zero-weight bin is not an occlusion observation"
+    );
+    await run({ abort: true, before: momentInput(0.1, 1) });
+    const retryMoment = await run({ before: momentInput(0.5, 0) });
+    assert.equal(
+      retryMoment.world[momentAt],
+      matureMoment.world[momentAt],
+      "abort does not publish candidate moments"
+    );
+    scene++;
+    const zeroBlue = await run({
+      positions: [
+        [0.1, 0.1, 0],
+        [1.1, 0.1, 0]
+      ],
+      value: [1e20, 2e20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      spatial: true,
+      post: true
+    });
+    assert.equal(zeroBlue.fault, 0, "convex reconstruction must not create a negative zero channel");
+    assert.ok(zeroBlue.patches.every((patch) => patch.a2[2] === 0 && patch.a2.every(Number.isFinite)));
     scene++;
     const hdr = await run({ value: coeff(1e30), post: true });
     assert.equal(hdr.fault, 0);
@@ -1229,8 +1128,10 @@ export async function runScgiFilterGpuOracle(device) {
     const overflow = await dirtyFrame({ count: 40 });
     assert.ok(overflow.u[0] > 32 && overflow.u[1] === 1, "overflow upgrades full dirty");
     const segmented = await checkSegmentedFilter(device);
+    const quarter = await checkSegmentedFilter(device, 4);
     return {
       segmented,
+      quarter,
       combinations,
       hdrScale: hdr.wf[58],
       hdr: Array.from(hdrDecode),
@@ -1259,7 +1160,7 @@ export async function runScgiFilterGpuOracle(device) {
   }
 }
 
-async function checkSegmentedFilter(device) {
+async function checkSegmentedFilter(device, screenDivisor = 2) {
   const limited = new Proxy(device, {
     get(target, key) {
       if (key === "limits")
@@ -1279,9 +1180,9 @@ async function checkSegmentedFilter(device) {
   try {
     const plan = await runtime.configure(
       { enabled: true, hasGeometry: true, hasLitMaterials: true },
-      { ...scgiProfile, width: 65, height: 65 }
+      { ...scgiProfile, width: 65, height: 65, screenDivisor }
     );
-    assert.equal(plan.screen.length, 2);
+    assert.equal(plan.screen.length, screenDivisor === 2 ? 2 : 1);
     const cache = await ScgiCache.create(limited, plan),
       filter = await ScgiFilter.create(limited, plan);
     command = scgiCommand(graphics);
@@ -1325,7 +1226,8 @@ async function checkSegmentedFilter(device) {
         f.set([0.1, 0.1, 0, pixel === plan.halfPixels - 1 ? 0 : 1], i * 16);
         f[i * 16 + 6] = 1;
         f[i * 16 + 8] = 2;
-        u[i * 16 + 7] = Math.floor(pixel / plan.halfWidth) * 130 + (pixel % plan.halfWidth) * 2;
+        u[i * 16 + 7] =
+          Math.floor(pixel / plan.halfWidth) * 65 * screenDivisor + (pixel % plan.halfWidth) * screenDivisor;
         u.set([0, identity[6], identity[8], identity[12]], i * 16 + 12);
       }
       command.uploadRegions([
@@ -1337,6 +1239,17 @@ async function checkSegmentedFilter(device) {
       ]);
     }
     tx.publication.estimateComplete = true;
+    // Runtime no longer clears the field. Every lane, including invalid tails,
+    // must be overwritten by lookup rather than happen to start at zero.
+    for (const segment of tx.publication.candidateWorldField.segments) {
+      command.uploadRegions([
+        {
+          destination: segment.buffer,
+          destinationOffset: 0,
+          bytes: new Uint8Array(new Uint32Array(segment.buffer.size / 4).fill(0x7fc00000).buffer)
+        }
+      ]);
+    }
     filter.encode(tx, { ...filterSettings, frame: 1, spatial: true, post: true });
     for (const segment of tx.publication.candidateWorldField.segments) {
       const buffer = device.createBuffer({
@@ -1357,12 +1270,16 @@ async function checkSegmentedFilter(device) {
           assert.ok(words.subarray(i * 16, (i + 1) * 16).every((v) => v === 0));
         } else {
           assert.equal(words[i * 16 + 11] & 3, 3, "complete field across physical segments");
-          assert.equal(words[i * 16 + 10], Math.floor(visited / 33) * 130 + (visited % 33) * 2);
+          assert.equal(
+            words[i * 16 + 10],
+            Math.floor(visited / plan.halfWidth) * 65 * screenDivisor +
+              (visited % plan.halfWidth) * screenDivisor
+          );
         }
       }
       buffer.unmap();
     }
-    assert.equal(visited, 1089);
+    assert.equal(visited, Math.ceil(65 / screenDivisor) ** 2);
     return { segments: reads.length, halfPixels: visited };
   } catch (error) {
     if (command && !command.closed) command.abort(error);

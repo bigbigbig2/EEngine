@@ -23,6 +23,7 @@ export interface ScgiFramePublication {
   readonly sampleSerial: number;
   readonly extent: readonly [number, number];
   readonly halfExtent: readonly [number, number];
+  readonly screenDivisor: 2 | 4;
   readonly radianceDomain: "linear-rec709-unexposed";
   coefficientScale: number;
   readonly previousCoefficientScale: number;
@@ -37,7 +38,7 @@ export interface ScgiFramePublication {
   readonly privateScratch: ScgiBufferProduct;
   readonly queryBatch: ScgiBufferProduct;
   /** Current cell membership only; rebuilt after topology writes, never history. */
-  readonly supportOccupancy: ScgiBufferProduct;
+  readonly supportIndex: ScgiBufferProduct;
   readonly anchors: readonly ScgiBufferProduct[];
   status: "prepared" | "encoded" | "submitted" | "aborted" | "poisoned";
   /** Declared by the real producer after its complete write domain is encoded. */

@@ -15,7 +15,8 @@ verifies:
     - engine/src/render/ViewContext.ts
     - engine/src/render/program
     - engine/src/render/pipeline/RendererCore.ts
-    - engine/src/render/surface/SurfaceV4.ts
+    - engine/src/render/surface/NativeSurface.ts
+    - engine/src/shaders/scgi_influence.ts
     - engine/src/render/lighting
     - engine/src/shaders/scgi_anchor.ts
     - engine/src/shaders/scgi_cache.ts
@@ -34,6 +35,33 @@ verifies:
 ---
 
 # SCGI 重构设计：空间缓存、源行为与紧凑重建
+
+## 2026-11-02 用户授权：R14 真值、候选裁决与预算化表面缓存
+
+用户已连续授权按[最新审计](../reviews/eengine-scgi-architecture-audit-2026-11-02.md)四步实施：真实cosine/多跳/L1误差分离和完整命令计时；冻结producer＋所有consumer裁决；完整缓存闭包原子切换；Cornell/Dungeon/Sponza真实场景定档。不再以“必须无损”限制质量档，但所有空间精度/样本/更新/去噪取舍单独记录。主视图点光阴影不在范围。旧R13-I未完成的容量、生命周期与完整计时责任仍在，不追认为已通过。
+
+候选来源：Wicked MIT固定`df44c3db4c4927492bc9c791eac715d98d7ed091`的完整influence count→offset→scatter组织（`surfel_updateCS.hlsl`、`surfel_gridoffsetsCS.hlsl`、`surfel_binningCS.hlsl`）及4×4depth moments写入/测试；保半径/cell交集、完整list，不截tail。移植绑定/布局/调度，不能照搬其截位身份、bindless或跳工作溢出行为。实际裁决前仅candidate，不提升adoption。pbrt Apache-2.0固定`b4ce9687e6c695f5582997c61b0c66cf064bdb4a`的`PathIntegrator::Li/SampleLd`作为独立f64 Lambert参考；Unity UCL只Reference，不翻译代码。
+
+成本先验：r=1s/r=2s的membership保守≤27K/125K，u32 list合计608K bytes，cell count/offset/cursor三lane×两个域另24C R³；K8192/R24/C3约4.98MB list＋1.0MB cell头，另计控制、参数、生命周期。完整构建至少clear/count/offset/scatter四dispatch，所有consumer算入冻结比较；空域和高overlap不预设盈利。4×4f32 depth/depth²为128K/role，双角色256K；统计/有效性/初始化另账。具体能力在分配前按buffer/dispatch/u32 membership界准入。
+
+独立reference同时输出真实cosine和相同路径首段L1投影；下游bounce始终物理cosine，不读缓存。finite-depth必须做独立seed/样本数/深度收敛，不把depth8直接命名无限多跳truth。fixture保持原几何/灯/材质，范围明确限原无纹理Lambert Cornell，不冒充任意Native/MASK/VT真值。完整GPU命令计时为显式`command-span`仪器profile的两marker/一个query区间，预留在native scopes之前，包含中间copy/clear/Present，不把区间与其子pass相加；无此profile仍零marker。
+
+新缓存/索引/统计/预算的最终选择由独立数值和冻结成本裁决。候选不盈利或损失不可接受时保留失败并否决，不为了预定“切换”结果而上线。稳定边界只保留一个production owner；全部直接消费者、observer、多View、Gather、目录、abort/retry/fence/loss同单元闭合。
+
+### R14 选定架构与非等价边界
+
+实际实现结果与运行资格只读[执行记录 R14](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#scgi-r14-results)，源码为最高事实。来源及完整 MIT notice 见[来源闭包](../porting/renderer.md#2026-11-02-scgi-r14-来源闭包)。
+
+1. **表示/身份**：每个 cascade cell × normal bin 为四个完整精确 owner layer；每个 slot 的 RGB L1、统计、lifetime/transport version 保留，新增 4×4 半球 depth/depth²。这提高同格多表面共存能力，不把四层说成无界空间表示。第五 owner 可有界替换，计数显式；同一个代表的材质 revision 必须替换/失效，而不同材质/实例能共存。没有截短 identity、固定 list tail、哈希碰撞当相同 owner。
+2. **索引**：运行时只剩 count→offset→scatter 的完整 sphere/cell membership。默认半径1只分配/构建最多27K的narrow列表；显式`spatialRadius:2`另准入最多125K的wide列表。receiver halo 是 `(R+4)^3*C`，不是只分配 R³ 后在边界丢支持。控制/count/offset/cursor clear 是 buffer clear，不是第四个 compute kernel。每个 world writer 在 Cache 后和 rank1/积分后各 build 一次；observer 在私有 scratch 建只读世界索引。无旧 map/bin occupancy reader 或生产 A/B 路径。
+3. **全部消费者**：A1、screen lookup、Estimator previous continuation、world seed 都读取完整合格 surfel 列表及对应矩；不再沿旧格/normal bin 选一个代表。该 normalized radial kernel 是明确的算法变化，不能称逐 bit 保留旧 one-vote-per-cell。精确依赖、normal、双 plane、有限半径、previous-only 与 unknown 不当 black 保留。Native、Gather 通过同一 64B field、receiver witness、divisor 和完整窗口消费；没有另开一个 GI backend。
+4. **遮挡**：复用真实 transport 射线积累 16 个深度矩，未观测 bin 保持 open；只有完整 cohort 可更新，newborn 首次真实观测直接初始化，mature 观测按 0.02 更新。world 数值/previous immutable role 带完整 moments；重建采用 bilinear moments 和 Chebyshev³。距离按 support diameter 归一化，不能将统计近似说成逐 receiver 精确 visibility ray。几何/transport 失效、abort/retry、slot reuse 必须一起失效/保留矩。
+5. **预算/档位**：默认 bounded U2048、N2、screen divisor4，质量档 U4096/N4/divisor2/K32768；显式 all-active 仍可研究原工作量。完整 Native 材质/几何始终 full rate。screen divisor4 会损失薄/高频 diffuse 边界，U/N 减少会降低更新密度和多跳响应；这些不记为结构性提速。局部物理 query batch 自动按完整 slice 规划，不少发剩余射线。
+6. **历史/重建范围**：短/长历史从 0.91/0.995 改为 0.85/0.97，明确更快响应但增加噪声；没有拉长 history 掩盖差异。保留原 compact radial A1/A2，不新增全屏模糊链。L1 表示和软件 traversal 仍是实际画质/成本边界，不因采用距离矩或增加候选就变成无偏 physical path tracing。
+
+Cost Card：新增 world moments128K、previous 双角色256K、raw moments256U bytes，cohort 从96U→288U；owner map/claims 由单层变四层，额外36·R³·16·C bytes。默认完整影响列表108K＋12·(R+4)³·C的cell三lane头；显式半径2为608K＋24·(R+4)³·C，均另计对齐参数。删除旧 occupancy mask、field 重复全域 clear、旧消费者扫描；没有删除 field→Native 目录 copy。writer 正常增加两次三 compute pass 的 build、每个 accepted query 最多4个 moment tap及相应随机读，visibility accumulation 每射线16个方向权重；没有新 transport ray。最坏 overlap 仍可达到 H×K / K²，必须测空/半/全原输入 owner occupancy，不以容量上界宣称常态吞吐。最终实际 bytes、producer＋全部consumer、完整命令和原场景成本见执行记录。
+
+**多View/退休补充**：Estimator的兼容域是world/numeric/scratch/index完整layout和真实transport profile，不包括screen width/height/divisor。仅View域变化时退休该View的Gather/screen，不能让共享world重新编译整组query PSO；真实query/geometry/material/environment改变仍完整重建，不借旧publication。设备丢失回调以WeakRef观察真实owner，显式退休/fence仍由原owner执行；不让永不settle的`device.lost` promise保活已退休pipeline/场景/数值闭包。无强制GC、全局新history/cache或GPU工作删减。
 
 ## 1. 决策与边界
 

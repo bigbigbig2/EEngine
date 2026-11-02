@@ -92,6 +92,7 @@ export async function runScgiEstimatorGpuOracle(device) {
           revision: descriptor.revision,
           pageId,
           bytes: page.slice().buffer,
+          queryBytes: descriptor.queryPages[pageId].slice().buffer,
           decodedHash128: hash,
           decodedPageHash128: hash
         };
@@ -1092,6 +1093,10 @@ export async function runScgiEstimatorGpuOracle(device) {
   numeric[n]=world[at+23u]; numeric[n+1u]=world[at+31u]; numeric[n+2u]=world[at+24u];
   numeric[n+3u]=u32(world[at+24u]>0u);
   for(var i=0u;i<12u;i++){numeric[n+4u+i]=world[at+40u+i];}
+  for(var i=0u;i<32u;i++) {
+    numeric[${plan.numeric.ranges.visibility.offset / 4}u+id.x*32u+i]=
+      world[${plan.world.ranges.visibility.offset / 4}u+id.x*32u+i];
+  }
 }`
           })
         }

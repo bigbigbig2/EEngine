@@ -2,10 +2,11 @@
   "revision": "8f492390ddc7a2ae221a1369ef560589cf8c70fb",
   "sourceSha256": "cfeb63690478031757a1629ae7602896f8f6bd35522380d084b1a47b2c4d28fe",
   "source": {
-    "path": "D:\\code\\EEngine - 副本\\examples\\integrated\\sponza\\assets\\source\\Sponza.source.glb",
+    "path": "D:\\shu\\engine\\examples\\integrated\\sponza\\assets\\source\\Sponza.source.glb",
     "bytes": 52620848,
     "sha256": "cfeb63690478031757a1629ae7602896f8f6bd35522380d084b1a47b2c4d28fe",
     "triangles": 262267,
+    "scene": 0,
     "meshes": 1,
     "primitives": 103,
     "materials": 25,
@@ -17,35 +18,744 @@
     "cookMode": "fixed",
     "qualityEvaluated": false,
     "products": 69,
-    "directoryBytes": 342181,
-    "payloadBytes": 34455464,
+    "directoryBytes": 234785,
+    "payloadBytes": 30871642,
     "imageCodec": "native-avif-10bit-444-high",
     "runtimeTextureEncoding": "Spark BC7/BC5/BC4, exact R8",
     "runtimeMipGeneration": "GPU for runtime profile, canonical provided otherwise",
-    "wallMs": 54417.7506
+    "wallMs": 117706.4311
   },
   "nativeBuild": {
-    "scope": "Local example cook using upstream libavif v1.3.0 release binaries; not the E0 source-build baseline",
-    "url": "https://github.com/AOMediaCodec/libavif/releases/download/v1.3.0/windows-artifacts.zip",
-    "archiveSha256": "a862255ec55d711ccc6c4982a7409cc1a69e3e1a1473275b57346462d715fc97",
-    "encoderDifference": "Official release bundles aom 3.12.1, rather than E0 aom 3.12.0; fixed High q80/s4 arguments unchanged; no bit-identity or quality-search claim",
+    "startedAt": "2026-10-20T08:22:58.326Z",
+    "completedAt": "2026-10-20T08:24:46.915Z",
+    "recipeSha256": "1538c0e824ed3594d64d5f5c98e4a13dcf91042e5cd302028fb18a68d8fd7853",
+    "sourceManifestSha256": "d72266182b52ab383fbaa2098d163671fc643c67d3e4809f95aad3d8fdcc31c0",
+    "sourceIdentitySha256": "f87354e2b799213015088e22fec47c21fc7c9d631f1d9e465c28446eb2caba39",
+    "cmake": "cmake version 4.4.2\n\nCMake suite maintained and supported by Kitware (kitware.com/cmake).",
+    "compiler": {
+      "path": "D:/devTool/vs2026/VC/Tools/MSVC/14.51.36231/bin/Hostx64/x64/cl.exe",
+      "sha256": "315a654ea116864516a1674858e587e535e3bc3045ff32ed2f2739a2c1ec5640",
+      "configurationSha256": "9465c0696e5c5c03991cd8d195bbf2d56a9e7b9973a7c3e42a8d18d4bf0f09fc",
+      "version": "19.51.36257.0"
+    },
+    "nasm": {
+      "url": "https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip",
+      "sha256": "3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6",
+      "version": "2.16.03",
+      "license": "BSD-2-Clause; retain archive license"
+    },
+    "perl": {
+      "path": "D:\\devTool\\Git\\usr\\bin\\perl.exe",
+      "sha256": "ed45197b8c2681834c56b6a52cabe3711fb1b8ba44e94916e511b42387c22714",
+      "version": "This is perl 5, version 38, subversion 2 (v5.38.2) built for x86_64-msys-thread-multi\n\nCopyright 1987-2023, Larry Wall\n\nPerl may be copied only under the terms of either the Artistic License or the\nGNU General Public License, which may be found in the Perl 5 source kit.\n\nComplete documentation for Perl, including FAQ lists, should be found on\nthis system using \"man perl\" or \"perldoc perl\".  If you have access to the\nInternet, point your browser at https://www.perl.org/, the Perl Home Page."
+    },
+    "sources": {
+      "spark": {
+        "url": "https://github.com/Ludicon/spark.js.git",
+        "ref": "b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf",
+        "revision": "b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf",
+        "license": "JS MIT; shaders Spark EULA, production authorization not recorded",
+        "path": ".local/extreme-web-asset/sources/spark",
+        "trackedTreeSha256": "4baac9699ed522241f3e814c58ebb0e92257be02cd88f241e4ce0f616fddea20",
+        "files": {
+          "LICENSE": "e0e87a90e61cbe399cdb8600543ee9e17113229b76858061a766cd3ffcf4ef8c",
+          "src/index.d.ts": "2c498bda556bc159f02c2fa7163147be364abad89cbe1105fa9ad6b9bdb541c3",
+          "src/index.js": "c0b1ef9c45a021ad744c1bb192b839269e50aadcb56625e309871e129eb7c54a",
+          "src/shaders/glsl-shaders.js": "279907dbfee03953911d6aaf6fc8fd473abd5c4a6f53c6d2188b822a88c8b63e",
+          "src/shaders/spark_astc_rgb.glsl": "6f4a4ce02fcdca714b062240740ad7b6f17c49011f25657c618032b07314cc57",
+          "src/shaders/spark_astc_rgb.wgsl": "50d72c26d0e3eb5cb4180744061bd9d858e041bd6640cfe5c9c89c02338d7744",
+          "src/shaders/spark_astc_rgba.glsl": "8dc4460d04bc66c5a3136a88c75bbdc56fe612adabd8dc0765f7052b7ecaaefb",
+          "src/shaders/spark_astc_rgba.wgsl": "df7e3381d5f4bc6a3d11eb1b2aac23f85f702916401f986be8335e613c43bf9a",
+          "src/shaders/spark_bc1_rgb.glsl": "d19271c046803fb21989362777300b0915a67225f0e1a7376daa06f2ca9019cb",
+          "src/shaders/spark_bc1_rgb.wgsl": "227ce42e88eacdc88f04f8629ebce242b54b5d73bd2ee51afa1b7254b1f211c9",
+          "src/shaders/spark_bc4_r.glsl": "7f0d3c66bd17f5cd74e1d36c8bef65ffb6ba657e954270554440b48b4aa8cd33",
+          "src/shaders/spark_bc4_r.wgsl": "43606b5b0f54b4de01bbc307812aed67d2f4d10256ddf4f67b065a61c5007024",
+          "src/shaders/spark_bc5_rg.glsl": "f9385f58567a02011477dda47ec380b8d95e5477273b91ddee95d92c8b3a3436",
+          "src/shaders/spark_bc5_rg.wgsl": "d48044aa25375c216186bcf30c3bcce01fb771c8d7c247020da422f3fad6d8f4",
+          "src/shaders/spark_bc7_rgb.glsl": "e6cb7b5d3db105bff5426f3309f664046884f92beb41a3948e31d9735dc5bf83",
+          "src/shaders/spark_bc7_rgb.wgsl": "41a7df8c69bc254bfe0decadbaee7013433cb0c6d16a3ce6e27feeffb7ad37bb",
+          "src/shaders/spark_bc7_rgba.glsl": "34d578c6bb0651ed65134a40a06f3a626fb21c1a741fc34ab21f07cd24b141e1",
+          "src/shaders/spark_bc7_rgba.wgsl": "5220cd06787b1aeb1092df53be3db5f95436fcaaaffa7b449eaff7ecb773fe27",
+          "src/shaders/spark_eac_r.glsl": "a32dd4d9f940e35650df56780f1b182d522f7b07d5944a68bf2148b4ef9678e0",
+          "src/shaders/spark_eac_r.wgsl": "5ea228a6ab9678fb0b67404c4c5772247024081652214dc3bb358cbbee792a2c",
+          "src/shaders/spark_eac_rg.glsl": "35263df0b7d64c2d17fe1993d861664804791551357443170b7f759308624797",
+          "src/shaders/spark_eac_rg.wgsl": "2d1c14bdf7ca483454e5cd6e2c4cedc983ff47adad43f835fff65955df19170f",
+          "src/shaders/spark_etc2_rgb.glsl": "822748d913aacc3954d6f790b7533fdcf25aef1892644b49df0e6fe7fe6c89c5",
+          "src/shaders/spark_etc2_rgb.wgsl": "1af353d686a7a9fd240ffa604405588d5b1eb63300fa326c4c222f7be10d5c6b",
+          "src/shaders/utils.wgsl": "7007da01dff41c9a07d91dffd75dd4a4b1fa721a2c365cbf56046a645aaaceb7",
+          "src/shaders/wgsl-shaders.js": "726a81034cad69aa49d2c9f444e5c0165c9b1b80488c3e79129a114c95a157d4",
+          "src/spark-gl.js": "5bd6df2c98e99c0c99f3da2db1e911402f70ad2c1ffe535cf25832dbb80098b5",
+          "src/spark.js": "7d3cfe62db69ac317d8288ec6820fc896ab5a39731aa8f6802d34151e69dc469",
+          "src/three-gltf.d.ts": "ad3ee344286c6e4aa511761cc2926a7491cc8beb39f73a93aaed200db34bce1b",
+          "src/three-gltf.js": "78cf8cd5d113b9cf4d63d78d4e92faa7097817b37cb16e47d673e5d08a7defad",
+          "src/utils.js": "8fa5c321921382e2a8543896b544fa952698a8d13db27845dcbed9942078f328"
+        }
+      },
+      "gltf-tex": {
+        "url": "https://github.com/Ludicon/gltf-tex.git",
+        "ref": "a05bd5950fb46fdffb813542f4258192ce6aa889",
+        "revision": "a05bd5950fb46fdffb813542f4258192ce6aa889",
+        "license": "MIT declared in package/README; no standalone notice at this revision",
+        "path": ".local/extreme-web-asset/sources/gltf-tex",
+        "trackedTreeSha256": "568d3cfa0d711f5a6511894ae1536a658a5ff5581cb856df3c0449f98148c4eb",
+        "files": {
+          "README.md": "af647d500e2a8791f6ece6f72d4f665eaaff420d79840a35512bc5786cd51d22",
+          "package.json": "aedf6f1550172eda8411acb7ffed2929ce59244a933e8b0717868ca11af8a687",
+          "src/processors/avif.js": "40d28df041a93947618385afcaf734c7eba65129873e21672d0e91879ffe1404"
+        }
+      },
+      "spark-pbr": {
+        "url": "https://github.com/Ludicon/webgpu-clustered-shading.git",
+        "ref": "42ba9b8e0db0707207c38a1c2d0bd5bc09bce37d",
+        "revision": "42ba9b8e0db0707207c38a1c2d0bd5bc09bce37d",
+        "license": "reference only; individual-file permissions required before copying",
+        "path": ".local/extreme-web-asset/sources/spark-pbr",
+        "trackedTreeSha256": "3c9a4e977d2c641ecf4bc9e200a498474724f5e27dc876c2f2c75ce15395bfd8",
+        "files": {
+          "js/third-party/gl-matrix/LICENSE.md": "51eca09f84d678a3f73fb69ff3e515ad87f2638d6370abd9a4fcc614f60a338a"
+        }
+      },
+      "libavif": {
+        "url": "https://github.com/AOMediaCodec/libavif.git",
+        "ref": "v1.3.0",
+        "revision": "1aadfad932c98c069a1204261b1856f81f3bc199",
+        "license": "BSD-2-Clause and third-party notices",
+        "path": ".local/extreme-web-asset/sources/libavif",
+        "trackedTreeSha256": "2bb7a76c6eae9eb2a27d4a99e62e7191690cda2cfdd093f0650f1d36283904ba",
+        "files": {
+          "LICENSE": "6aaa88e4054f8bf2c4fa926cacc3a97fa3e0ec72d2ffc2e4cdaca6bb0eb16ec1"
+        }
+      },
+      "aom": {
+        "url": "https://aomedia.googlesource.com/aom",
+        "ref": "v3.12.0",
+        "revision": "3b624af45b86646a20b11a9ff803aeae588cdee6",
+        "license": "BSD-2-Clause, PATENTS and third-party notices",
+        "path": ".local/extreme-web-asset/sources/aom",
+        "trackedTreeSha256": "e335d00bf170f83364ad5b3174115193836fee31f7f7a052a67aafc82eba35df",
+        "files": {
+          "LICENSE": "bf4a52612302050351bb2712f997bb0e2b1dc48c62d68bef64126a8c8249fb4e",
+          "PATENTS": "3ce8b2cc54e6c2245bfbf607ba1cc1fd9ce0d7c03e8d559da3b64c3d37068c8a",
+          "third_party/SVT-AV1/LICENSE.md": "cd194fd72a4ba0378a843457879c6a5299c9934e049a697ec51f6d43a241fc43",
+          "third_party/SVT-AV1/PATENTS.md": "e0ceb644e386248cb12d3e757637cc27aa2df1c0a7e6ecd218377daf16ca16e4",
+          "third_party/fastfeat/LICENSE": "592dee6bf39640ab2ed80c7f739947d1bac76bb3a6f81daf50506af0e34350b2",
+          "third_party/googletest/src/LICENSE": "46c35a3c9ac8ef63c16ca69b5cf0166df9fcdb789e318175c92a219de517b8e7",
+          "third_party/libwebm/LICENSE.TXT": "17c029a902ad45a199dfe8e3a1c39305ab28d302b0703360c4a27351a4673dcb",
+          "third_party/libwebm/PATENTS.TXT": "d578b7a471d48406a16c64e3c6a8685e66292f3c6709214c49ca55b2f22ed7cd",
+          "third_party/libyuv/LICENSE": "91b2be0a4696a7f98e38ec95d53fb3c1e8a476ce7246f54390276f94d9508ec2",
+          "third_party/vector/LICENSE": "00998186557b91a97de6cadffe0e625a447a1a86552768fbaf94fa1c7968a631",
+          "third_party/x86inc/LICENSE": "82ce590310c9ebdbe383764ce6f1756db6a408b584d6bc1ec89f3e75da5a4de9"
+        }
+      },
+      "zlib": {
+        "url": "https://github.com/madler/zlib.git",
+        "ref": "v1.3.1",
+        "revision": "51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf",
+        "license": "Zlib",
+        "path": ".local/extreme-web-asset/sources/zlib",
+        "trackedTreeSha256": "ebf5ff429046ed9c8282ad89177e0eccddc61bf5d4378ff5bbdbfc85c5a802fe",
+        "files": {
+          "LICENSE": "18dbd37f0ab175c37877e9053ff870a7de2809a3e9b9673b2696aa5009264638",
+          "contrib/dotzlib/LICENSE_1_0.txt": "36266a8fd073568394cb81cdb2b124f7fdae2c64c1a7ed09db34b4d22efa2951"
+        }
+      },
+      "libpng": {
+        "url": "https://github.com/pnggroup/libpng.git",
+        "ref": "v1.6.47",
+        "revision": "872555f4ba910252783af1507f9e7fe1653be252",
+        "license": "libpng-2.0",
+        "path": ".local/extreme-web-asset/sources/libpng",
+        "trackedTreeSha256": "61869461accc958115f2f753ffd697c8280b2bdd7e74d92cb4bc8c19e963499a",
+        "files": {
+          "LICENSE": "8d0a6513b85553bf05ed1cd388d514abd7477f22563a9ea593298747786b5555",
+          "ci/LICENSE_MIT.txt": "9eb6f69d48a1dd764e8a33f14a584f460d3cec653477c136a95dd6df9c249211",
+          "contrib/gregbook/COPYING": "f77926ade9d6c7c3e48c3868ceedd5c9fc4bc79cfa186bb0001d067f59492af8",
+          "contrib/gregbook/LICENSE": "e2eb2ac0e798b3903a8f23b245c7c188e2e1378b3ad5d73680aba890083f6575",
+          "contrib/pngexif/LICENSE_MIT.txt": "9eb6f69d48a1dd764e8a33f14a584f460d3cec653477c136a95dd6df9c249211",
+          "contrib/pngminus/LICENSE.txt": "f2fbaf5100c0eece13c353792ab71cf27ba20643c685105ffef6beb9c14e699d"
+        }
+      },
+      "jpeg": {
+        "url": "https://github.com/libjpeg-turbo/libjpeg-turbo.git",
+        "ref": "3.1.0",
+        "revision": "20ade4dea9589515a69793e447a6c6220b464535",
+        "license": "IJG, Modified BSD and Zlib; see LICENSE.md",
+        "path": ".local/extreme-web-asset/sources/jpeg",
+        "trackedTreeSha256": "2de1debf19c3dbdb085b2cb5ca02d21927e6a4168b51b7feebe0fbf2cba98947",
+        "files": {
+          "LICENSE.md": "be2b2b5ab168bce87bc3e31f2a5c5adba4b7f6e9e51d618e958d1d46972ebd95",
+          "java/doc/legal/ADDITIONAL_LICENSE_INFO": "2be95e456091b5b296d604e845fdf07e5c7df283cea0190479ebe41e2c47e842",
+          "java/doc/legal/LICENSE": "b71b9ac72f1b646d1baf99ebe68c2afa040c8874d76f7c393e92a02287b90e8e",
+          "release/License.rtf": "5db1db6eb9dba2a5ad3edc01c90a45294b928f8af3757ebb727c3a8809c9e3cd"
+        }
+      }
+    },
+    "notices": {
+      "spark/LICENSE": "e0e87a90e61cbe399cdb8600543ee9e17113229b76858061a766cd3ffcf4ef8c",
+      "spark-pbr/js/third-party/gl-matrix/LICENSE.md": "51eca09f84d678a3f73fb69ff3e515ad87f2638d6370abd9a4fcc614f60a338a",
+      "libavif/LICENSE": "6aaa88e4054f8bf2c4fa926cacc3a97fa3e0ec72d2ffc2e4cdaca6bb0eb16ec1",
+      "aom/LICENSE": "bf4a52612302050351bb2712f997bb0e2b1dc48c62d68bef64126a8c8249fb4e",
+      "aom/PATENTS": "3ce8b2cc54e6c2245bfbf607ba1cc1fd9ce0d7c03e8d559da3b64c3d37068c8a",
+      "aom/third_party/SVT-AV1/LICENSE.md": "cd194fd72a4ba0378a843457879c6a5299c9934e049a697ec51f6d43a241fc43",
+      "aom/third_party/SVT-AV1/PATENTS.md": "e0ceb644e386248cb12d3e757637cc27aa2df1c0a7e6ecd218377daf16ca16e4",
+      "aom/third_party/fastfeat/LICENSE": "592dee6bf39640ab2ed80c7f739947d1bac76bb3a6f81daf50506af0e34350b2",
+      "aom/third_party/googletest/src/LICENSE": "46c35a3c9ac8ef63c16ca69b5cf0166df9fcdb789e318175c92a219de517b8e7",
+      "aom/third_party/libwebm/LICENSE.TXT": "17c029a902ad45a199dfe8e3a1c39305ab28d302b0703360c4a27351a4673dcb",
+      "aom/third_party/libwebm/PATENTS.TXT": "d578b7a471d48406a16c64e3c6a8685e66292f3c6709214c49ca55b2f22ed7cd",
+      "aom/third_party/libyuv/LICENSE": "91b2be0a4696a7f98e38ec95d53fb3c1e8a476ce7246f54390276f94d9508ec2",
+      "aom/third_party/vector/LICENSE": "00998186557b91a97de6cadffe0e625a447a1a86552768fbaf94fa1c7968a631",
+      "aom/third_party/x86inc/LICENSE": "82ce590310c9ebdbe383764ce6f1756db6a408b584d6bc1ec89f3e75da5a4de9",
+      "zlib/LICENSE": "18dbd37f0ab175c37877e9053ff870a7de2809a3e9b9673b2696aa5009264638",
+      "zlib/contrib/dotzlib/LICENSE_1_0.txt": "36266a8fd073568394cb81cdb2b124f7fdae2c64c1a7ed09db34b4d22efa2951",
+      "libpng/LICENSE": "8d0a6513b85553bf05ed1cd388d514abd7477f22563a9ea593298747786b5555",
+      "libpng/ci/LICENSE_MIT.txt": "9eb6f69d48a1dd764e8a33f14a584f460d3cec653477c136a95dd6df9c249211",
+      "libpng/contrib/gregbook/COPYING": "f77926ade9d6c7c3e48c3868ceedd5c9fc4bc79cfa186bb0001d067f59492af8",
+      "libpng/contrib/gregbook/LICENSE": "e2eb2ac0e798b3903a8f23b245c7c188e2e1378b3ad5d73680aba890083f6575",
+      "libpng/contrib/pngexif/LICENSE_MIT.txt": "9eb6f69d48a1dd764e8a33f14a584f460d3cec653477c136a95dd6df9c249211",
+      "libpng/contrib/pngminus/LICENSE.txt": "f2fbaf5100c0eece13c353792ab71cf27ba20643c685105ffef6beb9c14e699d",
+      "jpeg/LICENSE.md": "be2b2b5ab168bce87bc3e31f2a5c5adba4b7f6e9e51d618e958d1d46972ebd95",
+      "jpeg/java/doc/legal/ADDITIONAL_LICENSE_INFO": "2be95e456091b5b296d604e845fdf07e5c7df283cea0190479ebe41e2c47e842",
+      "jpeg/java/doc/legal/LICENSE": "b71b9ac72f1b646d1baf99ebe68c2afa040c8874d76f7c393e92a02287b90e8e",
+      "jpeg/release/License.rtf": "5db1db6eb9dba2a5ad3edc01c90a45294b928f8af3757ebb727c3a8809c9e3cd"
+    },
+    "commands": [
+      {
+        "command": "git",
+        "args": [
+          "rev-parse",
+          "--verify",
+          "HEAD"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/spark"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/spark"
+      },
+      {
+        "command": "git",
+        "args": [
+          "rev-parse",
+          "--verify",
+          "HEAD"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/gltf-tex"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/gltf-tex"
+      },
+      {
+        "command": "git",
+        "args": [
+          "rev-parse",
+          "--verify",
+          "HEAD"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/spark-pbr"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/spark-pbr"
+      },
+      {
+        "command": "git",
+        "args": [
+          "rev-parse",
+          "--verify",
+          "HEAD"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/libavif"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/libavif"
+      },
+      {
+        "command": "git",
+        "args": [
+          "rev-parse",
+          "--verify",
+          "HEAD"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/aom"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/aom"
+      },
+      {
+        "command": "git",
+        "args": [
+          "rev-parse",
+          "--verify",
+          "HEAD"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/zlib"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/zlib"
+      },
+      {
+        "command": "git",
+        "args": [
+          "rev-parse",
+          "--verify",
+          "HEAD"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/libpng"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/libpng"
+      },
+      {
+        "command": "git",
+        "args": [
+          "rev-parse",
+          "--verify",
+          "HEAD"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/jpeg"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/jpeg"
+      },
+      {
+        "command": "git",
+        "args": [
+          "ls-files"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/spark"
+      },
+      {
+        "command": "git",
+        "args": [
+          "ls-files"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/gltf-tex"
+      },
+      {
+        "command": "git",
+        "args": [
+          "ls-files"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/spark-pbr"
+      },
+      {
+        "command": "git",
+        "args": [
+          "ls-files"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/libavif"
+      },
+      {
+        "command": "git",
+        "args": [
+          "ls-files"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/aom"
+      },
+      {
+        "command": "git",
+        "args": [
+          "ls-files"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/zlib"
+      },
+      {
+        "command": "git",
+        "args": [
+          "ls-files"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/libpng"
+      },
+      {
+        "command": "git",
+        "args": [
+          "ls-files"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/jpeg"
+      },
+      {
+        "command": "where.exe",
+        "args": [
+          "git.exe"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "git",
+        "args": [
+          "ls-files"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/zlib"
+      },
+      {
+        "command": "cmake",
+        "args": [
+          "-S",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\build-sources\\zlib",
+          "-B",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\build\\zlib-isolated",
+          "-G",
+          "Visual Studio 18 2026",
+          "-A",
+          "x64",
+          "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+          "-DCMAKE_INSTALL_PREFIX=D:\\shu\\engine\\.local\\extreme-web-asset\\native",
+          "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL",
+          "-DCMAKE_PREFIX_PATH=D:\\shu\\engine\\.local\\extreme-web-asset\\native",
+          "-DZLIB_BUILD_EXAMPLES=OFF"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "cmake",
+        "args": [
+          "--build",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\build\\zlib-isolated",
+          "--config",
+          "Release",
+          "--target",
+          "INSTALL",
+          "--parallel",
+          "4"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "cmake",
+        "args": [
+          "-S",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\sources\\libpng",
+          "-B",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\build\\libpng",
+          "-G",
+          "Visual Studio 18 2026",
+          "-A",
+          "x64",
+          "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+          "-DCMAKE_INSTALL_PREFIX=D:\\shu\\engine\\.local\\extreme-web-asset\\native",
+          "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL",
+          "-DCMAKE_PREFIX_PATH=D:\\shu\\engine\\.local\\extreme-web-asset\\native",
+          "-DPNG_SHARED=OFF",
+          "-DPNG_TESTS=OFF",
+          "-DPNG_TOOLS=OFF",
+          "-DPNG_EXECUTABLES=OFF",
+          "-DZLIB_USE_STATIC_LIBS=ON"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "cmake",
+        "args": [
+          "--build",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\build\\libpng",
+          "--config",
+          "Release",
+          "--target",
+          "INSTALL",
+          "--parallel",
+          "4"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "cmake",
+        "args": [
+          "-S",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\sources\\jpeg",
+          "-B",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\build\\jpeg",
+          "-G",
+          "Visual Studio 18 2026",
+          "-A",
+          "x64",
+          "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+          "-DCMAKE_INSTALL_PREFIX=D:\\shu\\engine\\.local\\extreme-web-asset\\native",
+          "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL",
+          "-DCMAKE_PREFIX_PATH=D:\\shu\\engine\\.local\\extreme-web-asset\\native",
+          "-DENABLE_SHARED=OFF",
+          "-DENABLE_STATIC=ON",
+          "-DWITH_TURBOJPEG=OFF",
+          "-DWITH_CRT_DLL=ON"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "cmake",
+        "args": [
+          "--build",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\build\\jpeg",
+          "--config",
+          "Release",
+          "--target",
+          "INSTALL",
+          "--parallel",
+          "4"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "cmake",
+        "args": [
+          "-S",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\sources\\aom",
+          "-B",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\build\\aom",
+          "-G",
+          "Visual Studio 18 2026",
+          "-A",
+          "x64",
+          "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+          "-DCMAKE_INSTALL_PREFIX=D:\\shu\\engine\\.local\\extreme-web-asset\\native",
+          "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL",
+          "-DCMAKE_PREFIX_PATH=D:\\shu\\engine\\.local\\extreme-web-asset\\native",
+          "-DPERL_EXECUTABLE=D:\\devTool\\Git\\usr\\bin\\perl.exe",
+          "-DBUILD_SHARED_LIBS=OFF",
+          "-DENABLE_TESTS=OFF",
+          "-DENABLE_EXAMPLES=OFF",
+          "-DENABLE_TOOLS=OFF",
+          "-DENABLE_DOCS=OFF",
+          "-DCONFIG_AV1_ENCODER=1",
+          "-DCONFIG_AV1_DECODER=1"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "cmake",
+        "args": [
+          "--build",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\build\\aom",
+          "--config",
+          "Release",
+          "--target",
+          "INSTALL",
+          "--parallel",
+          "4"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "cmake",
+        "args": [
+          "-S",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\sources\\libavif",
+          "-B",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\build\\libavif",
+          "-G",
+          "Visual Studio 18 2026",
+          "-A",
+          "x64",
+          "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+          "-DCMAKE_INSTALL_PREFIX=D:\\shu\\engine\\.local\\extreme-web-asset\\native",
+          "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL",
+          "-DCMAKE_PREFIX_PATH=D:\\shu\\engine\\.local\\extreme-web-asset\\native",
+          "-DBUILD_SHARED_LIBS=OFF",
+          "-DAVIF_BUILD_APPS=ON",
+          "-DAVIF_BUILD_TESTS=OFF",
+          "-DAVIF_CODEC_AOM=SYSTEM",
+          "-DAVIF_CODEC_DAV1D=OFF",
+          "-DAVIF_CODEC_LIBGAV1=OFF",
+          "-DAVIF_CODEC_RAV1E=OFF",
+          "-DAVIF_CODEC_SVT=OFF",
+          "-DAVIF_LIBYUV=OFF",
+          "-DAVIF_ZLIBPNG=SYSTEM",
+          "-DAVIF_JPEG=SYSTEM",
+          "-DZLIB_USE_STATIC_LIBS=ON",
+          "-DJPEG_LIBRARY=D:\\shu\\engine\\.local\\extreme-web-asset\\native/lib/jpeg-static.lib"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "cmake",
+        "args": [
+          "--build",
+          "D:\\shu\\engine\\.local\\extreme-web-asset\\build\\libavif",
+          "--config",
+          "Release",
+          "--target",
+          "INSTALL",
+          "--parallel",
+          "4"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "D:\\shu\\engine\\.local\\extreme-web-asset\\native\\bin\\avifenc.exe",
+        "args": [
+          "--version"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "D:\\shu\\engine\\.local\\extreme-web-asset\\native\\bin\\avifdec.exe",
+        "args": [
+          "--version"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "cmake",
+        "args": [
+          "--version"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/spark"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/gltf-tex"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/spark-pbr"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/libavif"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/aom"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/zlib"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/libpng"
+      },
+      {
+        "command": "git",
+        "args": [
+          "status",
+          "--porcelain",
+          "--untracked-files=no"
+        ],
+        "cwd": ".local/extreme-web-asset/sources/jpeg"
+      },
+      {
+        "command": "cmake",
+        "args": [
+          "--version"
+        ],
+        "cwd": ""
+      },
+      {
+        "command": "D:\\devTool\\Git\\usr\\bin\\perl.exe",
+        "args": [
+          "-v"
+        ],
+        "cwd": ""
+      }
+    ],
+    "caches": {
+      "zlib": "85a2bc42864c18b92d35b32a23fc00d6886961cf1cef9368830cd38d256fd75d",
+      "libpng": "2ee75a4f2100a8cb42198e38335d7cbfa8ce1754b1fec92c5ac78708665b1e46",
+      "jpeg": "792ad7bc5332c17dff9ea5aca3294443d49737b0c95072ca5018f6fbe45327e7",
+      "aom": "ed091c7263fc8b5cb9bef557a5e3e090e9a574690d07ff133c7819dd7e48b84f",
+      "libavif": "161698707067987442984fc360e6a6da77be87b25a907c3d267439db04b44012"
+    },
     "binaries": {
       "avifenc.exe": {
-        "path": ".local/ao-setup/libavif/avifenc.exe",
-        "sha256": "c3182e2babfa691bea22646713e6167f679cc8ad093441418fabc5070fdaca92",
-        "version": "Version: 1.3.0 (dav1d [dec]:1.5.1-0-g42b2b24, aom [enc]:3.12.1)\r\nlibyuv : available (1909)"
+        "path": ".local/extreme-web-asset/native/bin/avifenc.exe",
+        "sha256": "c2b8e632f6c8cf85ce953316eb6405f276eeb70958cb89dc6d5691f315761d32",
+        "version": "Version: 1.3.0 (aom [enc/dec]:v3.12.0)\r\nlibyuv : unavailable"
       },
       "avifdec.exe": {
-        "path": ".local/ao-setup/libavif/avifdec.exe",
-        "sha256": "f9bf39473481172c77dd472c61a7a203d44999d6faf6fca8eb61cf5e0ed5c68c",
-        "version": "Version: 1.3.0 (dav1d [dec]:1.5.1-0-g42b2b24, aom [enc]:3.12.1)\r\nlibyuv : available (1909)"
+        "path": ".local/extreme-web-asset/native/bin/avifdec.exe",
+        "sha256": "1f7f31eb6f9effe11c23d02ca8273bce1f234fbfee5cbb42da9986e96392055e",
+        "version": "Version: 1.3.0 (aom [enc/dec]:v3.12.0)\r\nlibyuv : unavailable"
       }
     }
   },
   "published": {
-    "products": 69,
-    "files": 1194,
-    "bytes": 51355199
+    "products": 2315,
+    "files": 289,
+    "bytes": 37540067
   },
   "sourceBytes": 52686624,
   "bounds": {

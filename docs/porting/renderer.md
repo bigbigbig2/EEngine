@@ -43,6 +43,11 @@ verifies:
     - engine/src/gpu/GeometryQueryCoverage.ts
     - engine/src/render/gi/ScgiQueryScenePublication.ts
     - engine/src/render/gi/ScgiGather.ts
+    - engine/src/render/gi/ScgiSupport.ts
+    - engine/src/render/gi/ScgiVisibility.ts
+    - engine/src/render/gi/ScgiReconstruction.ts
+    - engine/src/shaders/scgi_influence.ts
+    - validation/labs/scgi-cornell/path-reference.cpp
     - examples/modules/scgi-cornell-box
     - engine/src/shaders/scgi_gather.ts
     - engine/src/shaders/scgi_gather_source.ts
@@ -2503,3 +2508,42 @@ P2来源采用出口：完整vertex decoder已由生产Worker/固定heap→实�
 基线9966204413be91930be840c3caf2e5f8044e9541。semantic accessor gather/full-source snapshot、logical placement清理、可选冷IO observer、trace候选与CLI/replay均为Local integration；不宣称外部planner算法移植。JS compressed-view semantic hashing直接复用仓库锁定meshoptimizer包的`meshopt_decoder.mjs::decodeGltfBuffer`（MIT，engine/package-lock.json固定1.0.0及sha512 integrity），Native仍为上述9e1f07b pin；raw/EXT压缩、sparse/stride契约保持。没有自行实现meshopt decoder或换简化算法。
 
 PNG实验直接复用`evaluation-input.mjs`/既有PNG encoder、Image5/Worker/原Spark preparation/evaluator；BC4/5/7、UASTC/XUBC7/XUASTC继续使用上述Basis073eb6a完整官方CLI/WASI目标，Zstd继续原fixed-4MiB decoder。新增完整2048²数据图及131×67 NPOT/alpha对照不改变许可、profile或production codec adoption。官方WASI候选不是已可分发Web模块；拒绝原因与实际成本见执行§21。Parent验证新增的plane/mirrored-UV oracle不替代meshoptimizer步骤；真实全场所有LOD逐位对比及GPU near/far/equal/overflow使用当前ABI，未改生产阈值。
+
+## 2026-11-02 SCGI R14 来源闭包
+
+本轮不是完整 GIBS、WickedEngine 或 Unity SCGI 的移植。生产 profile 是本地精确 owner 缓存、L1 irradiance、预算更新、完整空间影响列表与方向距离矩的组合。世界 SH 仍有表示偏差，四层 owner、2/4 像素 screen stride、U×N 更新预算均为明确的本地质量取舍。不得用“成熟实现”替代整链画质或性能证据。
+
+| 固定来源、许可、具体阶段 | 本地映射与保留 | 适配与未覆盖 |
+| --- | --- | --- |
+| [WickedEngine](https://github.com/turanszkij/WickedEngine/tree/df44c3db4c4927492bc9c791eac715d98d7ed091)，`df44c3db4c4927492bc9c791eac715d98d7ed091`，根 `LICENSE.txt` 为 MIT；`surfel_updateCS.hlsl` / `surfel_gridoffsetsCS.hlsl` / `surfel_binningCS.hlsl` 的 count→atomic offset→完整 scatter | Adapt 算法组织 → `ScgiInfluenceLayout/ScgiSupport`、`scgi_influence.ts`；A1、world seed、Estimator continuation 和 screen lookup 共用完整列表，无固定 cell tail，无 overflow 截断，reset 后重建。实际 sphere/AABB memberships 有独立真实 GPU dense/empty/reset oracle。 | 两档固定 radius、cascade receiver halo、u32 atomics、三个独立 WebGPU dispatch；不搬 D3D12/bindless/wave/框架，不采用其完整 surfel 分配器或颜色表示。四 owner layer 是 Local，不称 Wicked 分配算法。 |
+| 同一 Wicked revision，`globals.hlsli::{get_tangentspace,encode_hemioct,decode_hemioct}`、`surfel_integrateCS.hlsl` 距离/距离平方 4×4 半球图、`ShaderInterop_SurfelGI.h::surfel_moment_weight` | Adapt 数学内核 → `ScgiVisibility.ts`、`ScgiReconstruction.ts`、`scgi_estimator.ts` cohort moments、`scgi_filter.ts` integrate/export；保留 16 bins、directional weight、仅真实观测 bin 更新、新生 open、mature 0.02 当前观测、Chebyshev cubed 和双线性查询；continuation 只读 immutable previous moments，与 lifetime/version 同资格。 | 距离按本地 support diameter 归一化再平方，以 f32 保存；复用实际 transport 射线而非新增 visibility rays，未观测方向保持 open，不能宣称已证明无遮挡。保留 finite ray-distance 的本地 profile，不称源无限距离完全等价。方向/旋转/权重 f64 oracle 已运行，实际 cache/filter/Native 闭包另见执行记录。 |
+| [pbrt-v4](https://github.com/mmp/pbrt-v4/blob/b4ce9687e6c695f5582997c61b0c66cf064bdb4a/src/pbrt/cpu/integrators.cpp)，`b4ce9687e6c695f5582997c61b0c66cf064bdb4a`，Apache-2.0，`PathIntegrator::{Li,SampleLd}` | Reference 算法、独立表达，不复制源码 → `validation/labs/scgi-cornell/path-reference.cpp`；NEE delta point light、Lambert cosine continuation、吞吐补偿的 Russian roulette，独立 f64 triangle/scene reference。 | 仅原 Cornell 无纹理材质、黑环境、单点光；不是 MASK/VT/任意 Native 图参考。首段同一条路径同时积分 true cosine 与 L1 投影；后续顶点是 physical cosine，不读取 GPU cache。depth0 为 RR；positive depth 明确截断，不把 depth8 当无限跳真值。 |
+| [GIBS SIGGRAPH 2021](https://advances.realtimerendering.com/s2021/SIGGRAPH%20Advances%202021%20-%20Surfel%20GI.pdf) | Architecture Reference：表面代表、真实射线预算、支持/遮挡、更新年龄和响应；无源码移植声明。 | 未实现完整 guiding、可变每 surfel ray count、D/B 分离、自适应 surfel radius，不冒称完整 GIBS。 |
+| Unity Graphics `a7e4c051d256a781ab362c64316b125a1e104694`，Unity Companion License；本轮核读 `SurfaceCache.cs`、Allocation/Estimation/Filtering/ScreenResolve、UnifiedRT software traversal | Reference only；已有本地 L1/QMC/历史结构的行为比较和误差拆分，无 UCL 代码复制或逐行翻译。 | 同时明确其 workload/platform/质量档，不凭项目名推断 WebGPU 性能。 |
+| NVIDIA SHARC `4e21b585c33c83d723ca9a1e11bbb1090d145793`，NVIDIA RTX SDKs License | Reference / not adopted。核读 HashGrid/SharcCommon/Integration 的缓存与平台假设。 | **不是 MIT**；不是本轮唯一 writer、精确身份、表面空间 profile 的 drop-in，不引入 RTX 管线或 HashGrid owner。 |
+
+原文件快照和 SHA256 位于 ignored `.local/research/scgi-architecture-2026-11-02/manifest.json`，永久定位使用表中固定 revision；其中递归树里的第三方 `LICENSE` 不能误当 Wicked 根许可，根文件快照为 `wicked-root-LICENSE.txt`。具体结果、原失败和未覆盖项只读 [SCGI 执行记录](../implementation/eengine-scgi-reconstruction-execution-2026-10.md)。
+
+### WickedEngine MIT Notice
+
+The MIT License (MIT)
+
+Copyright (c) 2026 Turánszki János
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.

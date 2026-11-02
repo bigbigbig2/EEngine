@@ -1,4 +1,5 @@
-import { scgiSupportOccupancyWgsl } from "../../.test-dist/shaders/scgi_support.js";
+import { SCGI_VISIBILITY_WGSL } from "../../.test-dist/render/gi/ScgiVisibility.js";
+import { createScgiSupportFixture } from "./scgi-fixture.mjs";
 import assert from "node:assert/strict";
 import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../../.test-dist/render/gi/ScgiReceiverSnapshot.js";
 import { scgiPreviousIrradianceWgsl } from "../../.test-dist/shaders/scgi_estimator.js";
@@ -52,20 +53,12 @@ export async function runScgiContinuationGpu(device) {
   const receivers = buffer(136, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
   device.queue.writeBuffer(receivers, 0, new Uint32Array([1, 32, 1, 33]));
   const occupancy = buffer(plan.support.bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-  const build = await device.createComputePipelineAsync({
-    layout: "auto",
-    compute: {
-      entryPoint: "main",
-      module: device.createShaderModule({ code: scgiSupportOccupancyWgsl(plan) })
-    }
-  });
-  const buildGroup = device.createBindGroup({
-    layout: build.getBindGroupLayout(0),
-    entries: [world, occupancy].map((buffer, binding) => ({ binding, resource: { buffer } }))
-  });
+  const build = await createScgiSupportFixture(device, plan);
+
   const code = `
 ${SCGI_RECEIVER_SNAPSHOT_WGSL}
 ${SCGI_SPATIAL_WGSL}
+${SCGI_VISIBILITY_WGSL}
 struct Settings {previous_valid:u32,lighting_epoch:u32,material_epoch:u32,environment_epoch:u32,
  view_dependent:u32,view_epoch:u32,normal_cosine:f32,plane_scale:f32,}
 @group(0) @binding(0) var<storage,read_write> world:array<atomic<u32>>;
@@ -75,7 +68,7 @@ struct Settings {previous_valid:u32,lighting_epoch:u32,material_epoch:u32,enviro
 @group(0) @binding(4) var<storage,read_write> output:vec4f;
 @group(0) @binding(5) var<uniform> settings:Settings;
 @group(0) @binding(6) var<storage,read> receivers:ScgiReceiverPublication;
-@group(0) @binding(7) var<storage,read> support_occupancy:array<u32>;
+@group(0) @binding(7) var<storage,read> support_index:array<u32>;
 const PATCH:u32=${patchBase}u; const CACHE:u32=${cacheBase}u; const MAP:u32=${mapBase}u;
 const COHORTS:u32=64u; const Y0:f32=0.28209479177387814; const Y1:f32=0.4886025119029199;
 fn wf(at:u32)->f32{return bitcast<f32>(atomicLoad(&world[at]));}
@@ -134,6 +127,7 @@ ${scgiPreviousIrradianceWgsl(plan)}
         wf = new Float32Array(w.buffer);
       const n = new Uint32Array(plan.numeric.bytes / 4),
         nf = new Float32Array(n.buffer);
+      nf.fill(1, plan.numeric.ranges.visibility.offset / 4, (plan.numeric.ranges.visibility.offset + plan.numeric.ranges.visibility.bytes) / 4);
       const e = new Uint32Array(256),
         ef = new Float32Array(e.buffer);
       const s = new Uint32Array(plan.scratch.bytes / 4);
@@ -213,10 +207,8 @@ ${scgiPreviousIrradianceWgsl(plan)}
         device.queue.writeBuffer(b, 0, bytes);
       const encoder = device.createCommandEncoder(),
         pass = encoder.beginComputePass();
-      pass.setPipeline(build);
-      pass.setBindGroup(0, buildGroup);
-      pass.dispatchWorkgroups(Math.ceil(plan.cells / 1024));
       pass.end();
+      build(encoder, world, occupancy);
       const queryPass = encoder.beginComputePass();
       queryPass.setPipeline(pipeline);
       queryPass.setBindGroup(0, group);

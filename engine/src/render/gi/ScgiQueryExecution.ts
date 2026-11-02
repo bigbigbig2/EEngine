@@ -114,7 +114,8 @@ export class ScgiQueryExecution {
     private readonly scene: ScgiQueryScene,
     private readonly input: ScgiQueryExecutionInput
   ) {
-    void device.lost.then(() => this.destroyResources());
+    const owner = new WeakRef(this);
+    void device.lost.then(() => owner.deref()?.destroyResources());
   }
 
   private async retainPrepared<T extends { destroy(): void }>(

@@ -61,7 +61,7 @@ const limits = {
   maxRecordDurationMs: 5000,
   drainTimeoutMs: 5000
 };
-function makeRuntime(id) {
+function makeRuntime(id, commandSpan = false) {
   const catalog = new MetricCatalog(
     [
       { id: "host.encode", scalar: "f64", origin: "cpu", group: "cpu" },
@@ -77,7 +77,10 @@ function makeRuntime(id) {
       source: "devtools-core-gpu kernel",
       ...metric
     })),
-    [{ id: 7, owner: "fixture", name: "single native compute pass", domain: "gpu", role: "production" }]
+    [
+      { id: 7, owner: "fixture", name: "single native compute pass", domain: "gpu", role: "production" },
+      ...(commandSpan ? [{ id: 227, owner: "Command", name: "Complete command GPU span", domain: "gpu", role: "instrumentation" }] : [])
+    ]
   );
   const runtime = new DevToolsRuntime({
     sessionId: id,
@@ -100,10 +103,10 @@ function makeRuntime(id) {
       {
         id: mode,
         mode,
-        groups: ["cpu", "work"],
-        timestampScopes: [7],
+        groups: ["cpu", "work", ...(commandSpan ? ["command-span"] : [])],
+        timestampScopes: [7, ...(commandSpan ? [227] : [])],
         maxGpuIntervals: 4,
-        maxReadbackBytesPerSample: 32,
+        maxReadbackBytesPerSample: commandSpan ? 64 : 32,
         experimentId: null
       },
       [0, 1, 2].map((metric) => ({ metric, capability: "supported", everyAttempts: 1, reason: null }))
@@ -173,6 +176,7 @@ export async function runDevToolsCoreGpu(device) {
   header[2] = signature;
   header[3] = 0x80000000u;
 }
+
 `
       })
     }
@@ -366,4 +370,52 @@ export async function runDevToolsCoreGpu(device) {
     scope:
       "Real native GPU headers/timestamps and bounded diagnostic lifecycle; no renderer performance qualification"
   };
+}
+
+
+export async function runDevToolsCommandSpanGpu(device) {
+  const runtime = makeRuntime("complete-command-span", true);
+  const ring = new GPUFrameTimingRing(device, 1, 4);
+  const timing = new GpuTimingRuntime(runtime, ring);
+  const source = device.createBuffer({ size: 4096, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+  const target = device.createBuffer({ size: 4096, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  try {
+    timing.prepare();
+    const frame = runtime.beginAttempt(context(0));
+    const sample = timing.beginFrame(frame);
+    const encoder = device.createCommandEncoder();
+    sample.begin(encoder);
+    // Saturate native scope storage deliberately. The command pair was reserved
+    // before these scopes, and includes every copy even after scope truncation.
+    for (let i = 0; i < 12; i++) {
+      encoder.clearBuffer(source);
+      encoder.copyBufferToBuffer(source, 0, target, 0, 4096);
+      const pass = encoder.beginComputePass({ timestampWrites: sample.writes({ ...scope, occurrence: i }, "compute") });
+      pass.end();
+    }
+    sample.resolve(encoder);
+    device.queue.submit([encoder.finish()]);
+    const issue = runtime.issueSubmission(frame, 1);
+    sample.markIssued(issue);
+    runtime.endAttempt(frame, "submitted");
+    await sample.readback();
+    const snapshot = runtime.snapshot(frame);
+    const command = snapshot.timings.find((entry) => entry.scopeId === 227);
+    check(command?.status === "available", "Native scope saturation lost complete command timing");
+    check(command.durationMs >= 0, "Finite nonnegative command GPU span");
+    for (const entry of snapshot.timings) {
+      if (entry.scopeId !== 227 && entry.status === "available") {
+        check(BigInt(command.rawStartNs) <= BigInt(entry.rawStartNs), "Command missed an early pass");
+        check(BigInt(command.rawEndNs) >= BigInt(entry.rawEndNs), "Command missed a late pass");
+      }
+    }
+    await target.mapAsync(GPUMapMode.READ);
+    check(new Uint32Array(target.getMappedRange()).every((value) => value === 0), "Copy/clear work changed with profiling");
+    target.unmap();
+    check(sample.evidence().markerPasses === 2, "Explicit command profile declares exactly two marker passes");
+    check(sample.evidence().queries === 8, "Command timing stays within the prepared query capacity");
+    return { passed: true, command, evidence: sample.evidence(), nativeScopeSaturation: "command span remains available" };
+  } finally {
+    ring.destroy(); runtime.dispose(); source.destroy(); target.destroy();
+  }
 }

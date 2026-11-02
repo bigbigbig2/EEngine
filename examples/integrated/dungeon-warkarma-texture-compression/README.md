@@ -10,6 +10,12 @@ VSM 和日期太阳默认开启：2026 年第 44 天（2 月 13 日）、13:00�
 引擎和 npm 依赖仍使用工作区版本；模型资源不引用 Bistro。SSSR 参数预设与
 `sssr-kitchen` 共用 `examples/shared/sssr-preset.ts`，不修改引擎全局默认值。
 
+## SCGI
+
+本页现显式默认启用 Balanced SCGI：bounded U2048/hemi2、quarter diffuse field、半径1重建；Native几何和完整材质能力不降采样。页面 SCGI 选择器可切 Off / Balanced / Quality；`?gi=0`关闭，`?gi=1`开启Balanced，`?gi=quality`为U4096/hemi4、K32768和half field。Quality是更高工作量，不保证该场景实时。关闭GI仍保留原其他效果，不将其整帧成本冒称GI成本。
+
+DevTools的GPU总数使用两marker完整command span，包含SCGI/query、copy/clear/Present；饱和的子pass scope不再使总数漏尾。首帧前的报告没有View历史，返回null而不是让加载面板抛错。完整Release V2包通过原Range/Worker/材质链加载；没有旧包fallback或省略模型。原加载/整场资格与本轮数据见仓库SCGI执行记录。
+
 ## SSSR 默认与调试
 
 SSSR、VSM、XeGTAO 与 FSR3 默认开启。SSSR 使用 Kitchen 参数：Balanced、variance threshold

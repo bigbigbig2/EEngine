@@ -6,7 +6,12 @@ import type { PhysicalEnvironmentRuntime } from "../environment/PhysicalEnvironm
 import type { ScgiFrameTransaction } from "./ScgiRuntime.js";
 import type { ScgiAllocationPlan } from "./ScgiCapacity.js";
 import { scgiInteger } from "./ScgiCapacity.js";
-import { planScgiEstimator, SCGI_ESTIMATOR, type ScgiEstimatorProfile } from "./ScgiEstimatorLayout.js";
+import {
+  planScgiEstimator,
+  scgiEstimatorLayoutKey,
+  SCGI_ESTIMATOR,
+  type ScgiEstimatorProfile
+} from "./ScgiEstimatorLayout.js";
 import { ScgiQueryExecution } from "./ScgiQueryExecution.js";
 import type { ScgiQueryScene } from "./ScgiQueryScene.js";
 import { scgiEstimatorWgsl } from "../../shaders/scgi_estimator.js";
@@ -93,6 +98,8 @@ export class ScgiEstimator {
   private destroyed = false;
   private poisoned = false;
   private readonly encoded = new WeakSet<ScgiFrameTransaction>();
+  private readonly layoutKey: string;
+  private readonly compatiblePlans = new WeakMap<ScgiAllocationPlan, boolean>();
 
   private constructor(
     private readonly device: GPUDevice,
@@ -100,6 +107,8 @@ export class ScgiEstimator {
     readonly profile: ScgiEstimatorProfile,
     public input: ScgiEstimatorInput
   ) {
+    this.layoutKey = scgiEstimatorLayoutKey(plan);
+    this.compatiblePlans.set(plan, true);
     this.arena = planScgiEstimator(
       device.limits,
       profile,
@@ -183,11 +192,14 @@ export class ScgiEstimator {
       this.layout = device.createBindGroupLayout({
         label: "SCGI/estimator actual owners",
         entries: [
-          ...Array.from({ length: 10 }, (_, binding): GPUBindGroupLayoutEntry => ({
-            binding,
-            visibility: GPUShaderStage.COMPUTE,
-            buffer: { type: [0, 1, 3, 4].includes(binding) ? "storage" : "read-only-storage" }
-          })),
+          ...Array.from(
+            { length: 10 },
+            (_, binding): GPUBindGroupLayoutEntry => ({
+              binding,
+              visibility: GPUShaderStage.COMPUTE,
+              buffer: { type: [0, 1, 3, 4].includes(binding) ? "storage" : "read-only-storage" }
+            })
+          ),
           { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
           { binding: 11, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
           { binding: 12, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
@@ -203,7 +215,18 @@ export class ScgiEstimator {
       black?.destroy();
       throw error;
     }
-    void device.lost.then(() => this.destroyResources(true));
+    const owner = new WeakRef(this);
+    void device.lost.then(() => owner.deref()?.destroyResources(true));
+  }
+
+  /** Only layout equality is cached, not GPU products, View history or identity. */
+  matchesPlan(plan: ScgiAllocationPlan): boolean {
+    let compatible = this.compatiblePlans.get(plan);
+    if (compatible === undefined) {
+      compatible = scgiEstimatorLayoutKey(plan) === this.layoutKey;
+      this.compatiblePlans.set(plan, compatible);
+    }
+    return compatible;
   }
 
   static async create(
@@ -359,9 +382,7 @@ export class ScgiEstimator {
       maximumShadowRays: shadows,
       maximumPunctualShadowRays: hemisphere,
       maximumCacheLookups: this.input.multiBounce ? hemisphere : 0,
-      maximumContinuationMapProbes: this.input.multiBounce
-        ? hemisphere * this.plan.profile.cascades * 27 * 9
-        : 0,
+      maximumContinuationCandidates: this.input.multiBounce ? hemisphere * this.plan.profile.patches : 0,
       queryBatchRays: p.batchRays,
       closestBatches: queryCalls,
       shadowBatches: shadowCalls,
@@ -430,7 +451,7 @@ export class ScgiEstimator {
       publication.deviceEpoch !== this.input.scene.profile.deviceEpoch ||
       transaction.state !== "encoded" ||
       !publication.cacheComplete ||
-      transaction.workset.plan !== this.plan ||
+      !this.matchesPlan(transaction.workset.plan) ||
       this.encoded.has(transaction)
     ) {
       throw new Error("SCGI estimator requires its complete selected cache transaction exactly once");
@@ -547,7 +568,7 @@ export class ScgiEstimator {
       this.input.scene.sourceInstances.sourceSnapshot,
       this.input.scene.receiverSnapshot.buffer,
       this.input.scene.materialPublication.data,
-      publication.supportOccupancy.buffer
+      publication.supportIndex.buffer
     ];
     let binding = this.bindingCache.find((item) =>
       item.buffers.every((buffer, index) => buffer === buffers[index])

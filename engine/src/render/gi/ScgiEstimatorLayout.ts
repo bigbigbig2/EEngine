@@ -1,4 +1,23 @@
 import { planScgiArena, scgiInteger, type ScgiBufferLimits } from "./ScgiCapacity.js";
+import type { ScgiAllocationPlan } from "./ScgiCapacity.js";
+
+/** Transport reads world/scratch/index products, never View field extents.
+ * Equal layouts can share one estimator while each View retains private fields. */
+export function scgiEstimatorLayoutKey(plan: ScgiAllocationPlan): string {
+  const profile = plan.profile;
+  return JSON.stringify([
+    profile.resolution,
+    profile.cascades,
+    profile.patches,
+    profile.requests,
+    profile.bounceRequests,
+    profile.updates,
+    plan.world,
+    plan.numeric,
+    plan.scratch,
+    plan.support
+  ]);
+}
 
 /** Scalar-word ABI shared by estimator and host. Every planned hemisphere
  * sample remains in the measure, including physical no-hit/occluded zeros. */
@@ -6,7 +25,7 @@ export const SCGI_ESTIMATOR = Object.freeze({
   // Direction 16B, accumulated Lo 16B, exact status/instance/logical IDs 32B.
   pathStride: 64,
   shadowStride: 16,
-  cohortStride: 96,
+  cohortStride: 288,
   lightStride: 16,
   settingsBytes: 128,
   hitStride: 96 as const,

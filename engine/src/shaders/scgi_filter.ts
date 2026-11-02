@@ -1,4 +1,4 @@
-import { SCGI_SUPPORT_CANDIDATE_WGSL } from "./scgi_support.js";
+import { scgiInfluenceQueryWgsl, scgiVisibilityQueryWgsl } from "../render/gi/ScgiReconstruction.js";
 import { SCGI_RECEIVER_SNAPSHOT_WGSL } from "../render/gi/ScgiReceiverSnapshot.js";
 import { SCGI_FILTERING_WGSL } from "../render/gi/ScgiFiltering.js";
 import { SCGI_SPATIAL_WGSL } from "../render/gi/ScgiSpatial.js";
@@ -13,7 +13,8 @@ export function scgiFilterWgsl(plan: ScgiAllocationPlan): string {
   const s = (name: string) => plan.scratch.ranges[name]!.offset / 4;
   return /* wgsl */ `
 ${SCGI_SPATIAL_WGSL}
-${SCGI_SUPPORT_CANDIDATE_WGSL}
+${scgiInfluenceQueryWgsl(plan)}
+${scgiVisibilityQueryWgsl(plan, false)}
 ${SCGI_FILTERING_WGSL}
 ${SCGI_ABI_WGSL}
 ${SCGI_RECEIVER_SNAPSHOT_WGSL}
@@ -52,7 +53,7 @@ struct Settings {
 @group(0) @binding(5) var<storage, read_write> field: array<ScgiHalfField>;
 @group(0) @binding(6) var<storage, read_write> numeric: array<u32>;
 @group(0) @binding(7) var<storage, read> receivers: ScgiReceiverPublication;
-@group(0) @binding(8) var<storage, read> support_occupancy: array<u32>;
+@group(0) @binding(8) var<storage, read> support_index: array<u32>;
 struct SupportIdentity {
   lineage: vec4u,
   geometry: vec4u,
@@ -152,32 +153,13 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
   }
   let origin = bitcast<vec3i>(vec3u(world[40u + c * 4u], world[41u + c * 4u], world[42u + c * 4u]));
   let center = vec3i(floor(position / scale));
-  let primary_bin = vec2i(scgi_bin_coordinate(normal));
   let radius = scale * select(1.0, settings.radius, spatial);
-  let width = select(3u, 5u, spatial);
-  let half_width = i32(width / 2u);
-  var nearest = 0xffffffffu;
-  var nearest_distance = 3.402823466e38;
-  for (var neighbor = 0u; neighbor < width * width * width; neighbor++) {
-    let coord = center + vec3i(i32(neighbor % width), i32((neighbor / width) % width), i32(neighbor / (width * width))) - vec3i(half_width);
-    let rel = coord - origin;
-    if (any(rel < vec3i(0)) || any(rel >= vec3i(${plan.profile.resolution}))) {
-      continue;
-    }
-    let r = ${plan.profile.resolution};
-    let xyz = ((coord % vec3i(r)) + vec3i(r)) % vec3i(r);
-    let cell = (c * ${plan.profile.resolution ** 3}u + u32((xyz.x * r + xyz.y) * r + xyz.z)) * 16u;
-    if (support_occupancy[cell / 16u] == 0u) { continue; }
-    // One representative per spatial cell, not one vote per occupied oct bin.
-    // Fold octahedral edges; all candidate identities remain lossless.
-    for (var direction = 0u; direction < 9u; direction++) {
-      let entry = MAP + (cell + scgi_support_bin(primary_bin, direction)) * 2u;
-      let slot = world[entry];
-      if (!live(slot)) {
-        continue;
-      }
+  let range = scgi_influence_range(position, scale, c, origin, spatial);
+  for (var member = 0u; member < range.y; member++) {
+    let slot = support_index[range.x + member];
+    if (!live(slot)) { continue; }
       let at = PATCH + slot * 76u;
-      if (world[at + 23u] != world[entry + 1u] || !valid(at) || (!spatial && world[at + 68u] != 0u) ||
+      if (!valid(at) || (!spatial && world[at + 68u] != 0u) ||
           !supports(at, identity) || dot(vec(at + 4u), normal) < settings.normal_cosine ||
           abs(dot(vec(at) - position, normal)) > max(wf(at + 7u), scale * settings.plane_scale) ||
           abs(dot(vec(at) - position, vec(at + 4u))) > max(wf(at + 7u), scale * settings.plane_scale) ||
@@ -189,14 +171,12 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
       }
       let delta = vec(at) - position;
       let distance = dot(delta, delta);
-      if (distance < nearest_distance) {
-        nearest = slot;
-        nearest_distance = distance;
-      }
       let radial = max(0.0, 1.0 - distance / (radius * radius));
-      let weight = radial * radial;
+      let weight = radial * radial * scgi_support_visibility(slot, vec(at + 4u), position - vec(at), scale);
       if (weight > 0.0) {
-        let fraction = weight / (result.weight + weight);
+        // The normalized weight is mathematically in [0,1]. Clamp the
+        // approximate GPU divide so a zero channel cannot become negative.
+        let fraction = clamp(weight / (result.weight + weight), 0.0, 1.0);
         for (var i = 0u; i < 12u; i++) {
           var value = wf(at + 40u + i);
           if (!spatial) {
@@ -213,23 +193,6 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
           atomicMax(&control[16u + slot], settings.frame);
         }
       }
-      break;
-    }
-  }
-  if (result.weight == 0.0 && nearest != 0xffffffffu) {
-    let at = PATCH + nearest * 76u;
-    for (var i = 0u; i < 12u; i++) {
-      result.coefficients[i] = wf(at + 40u + i);
-      if (!spatial) {
-        result.coefficients[i] = select(bitcast<f32>(scratch[A1 + nearest * 12u + i]), wf(at + 52u + i), settings.post != 0u);
-      }
-    }
-    result.confidence = wf(at + 35u);
-    result.maturity = clamp(f32(world[at + 24u]) / 8.0, 0.125, 1.0);
-    result.weight = 1.0;
-    if (!spatial) {
-      atomicMax(&control[16u + nearest], settings.frame);
-    }
   }
   return result;
 }
@@ -316,6 +279,26 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
   world[at + 24u] = min(world[at + 24u], 0xfffffffeu) + 1u;
   world[at + 29u] = settings.frame;
   world[CACHE + slot * 4u + 1u] = 0u;
+  let version = ${plan.world.ranges.visibilityVersion!.offset / 4}u + slot * 2u;
+  let reset_visibility = world[version] != world[at + 23u] || world[version + 1u] != world[at + 31u];
+  for (var bin = 0u; bin < 16u; bin++) {
+    let input = ${plan.scratch.ranges.rawVisibility!.offset / 4}u + (id.x * 16u + bin) * 4u;
+    let destination_moment = ${plan.world.ranges.visibility!.offset / 4}u + (slot * 16u + bin) * 2u;
+    let sum = bitcast<vec3f>(vec3u(scratch[input], scratch[input + 1u], scratch[input + 2u]));
+    if (reset_visibility) {
+      world[destination_moment] = bitcast<u32>(1.0);
+      world[destination_moment + 1u] = bitcast<u32>(1.0);
+    }
+    if (sum.z > 1e-5) {
+      let observed = sum.xy / sum.z;
+      let old = bitcast<vec2f>(vec2u(world[destination_moment], world[destination_moment + 1u]));
+      let value = select(old * 0.98 + observed * 0.02, observed, reset_visibility);
+      world[destination_moment] = bitcast<u32>(value.x);
+      world[destination_moment + 1u] = bitcast<u32>(value.y);
+    }
+  }
+  world[version] = world[at + 23u];
+  world[version + 1u] = world[at + 31u];
   for (var i = 0u; i < 4u; i++) {
     world[at + 64u + i] = world[4u + i];
   }
@@ -422,7 +405,7 @@ fn reconstruct_cascade(position: vec3f, normal: vec3f, identity: SupportIdentity
   world[58u] = bitcast<u32>(scale);
   world[59u] = settings.filter_epoch;
   world[22u] = settings.geometry_epoch;
-  if (atomicLoad(&control[1u]) != 0u) {
+  if (atomicLoad(&control[1u]) != 0u || support_index[2u] != 0u) {
     world[15u] = world[15u]|0x100u;
   }
 }
@@ -520,6 +503,8 @@ fn export_numeric(@builtin(global_invocation_id) id: vec3u) {
     numeric[destination + lane] = 0u;
   }
   if (!live(id.x)) {
+    let visibility = ${plan.numeric.ranges.visibility!.offset / 4}u + id.x * 32u;
+    for (var lane = 0u; lane < 32u; lane++) { numeric[visibility + lane] = 0u; }
     return;
   }
   numeric[destination] = world[source + 23u];
@@ -528,6 +513,11 @@ fn export_numeric(@builtin(global_invocation_id) id: vec3u) {
   numeric[destination + 3u] = u32(valid(source) && current(source) && world[15u] == 0u);
   for (var lane = 0u; lane < 12u; lane++) {
     numeric[destination + 4u + lane] = world[source + 40u + lane];
+  }
+  let visibility = ${plan.numeric.ranges.visibility!.offset / 4}u + id.x * 32u;
+  let current_visibility = ${plan.world.ranges.visibility!.offset / 4}u + id.x * 32u;
+  for (var lane = 0u; lane < 32u; lane++) {
+    numeric[visibility + lane] = world[current_visibility + lane];
   }
 }
 `;

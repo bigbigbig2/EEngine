@@ -163,7 +163,7 @@ test("SCGI exact nonzero/max ABI and literal offsets", () => {
 
 test("SCGI capacity: total arena, binding ranges, full/window/remap, finite shards", () => {
   const plan = planScgiAllocation(limits, scgiProfile);
-  assert.equal(plan.cells, 2 ** 3 * 16 * 2);
+  assert.equal(plan.cells, 2 ** 3 * 16 * 4 * 2);
   assert.equal(plan.halfPixels, 12);
   assert.equal(
     plan.totalBytes,
@@ -175,7 +175,7 @@ test("SCGI capacity: total arena, binding ranges, full/window/remap, finite shar
       plan.support.bytes +
       plan.anchorBytes
   );
-  assert.equal(plan.support.ranges.occupancy.bytes, (plan.cells / 16) * 4);
+  assert.equal(plan.support.ranges.counts.bytes, (scgiProfile.resolution + 4) ** 3 * scgiProfile.cascades * 8);
   const mixedAlignment = planScgiAllocation(
     { ...limits, minStorageBufferOffsetAlignment: 64, minUniformBufferOffsetAlignment: 256 },
     scgiProfile
@@ -536,6 +536,26 @@ test("SCGI cache rejects dispatch limits before allocating any GPU arena", async
   await assert.rejects(runtime.configure(demand, { ...scgiProfile, requests: 129 }), /cache physical/);
   assert.equal(device.created, 0);
   runtime.destroy();
+});
+
+test("SCGI complete influence halo dispatch is admitted before arena allocation", async () => {
+  const device = fakeDevice();
+  // R2/C2 has one map-clear group, but 864 halo/tier cells require 14 groups.
+  device.limits = { ...limits, maxComputeWorkgroupsPerDimension: 13 };
+  const runtime = new ScgiRuntime(device, 1);
+  await assert.rejects(runtime.configure(demand, scgiProfile), /cache physical/);
+  assert.equal(device.created, 0);
+  runtime.destroy();
+});
+
+test("SCGI radius-one allocation has no unused wide producer or list", () => {
+  const narrow = planScgiAllocation(limits, { ...scgiProfile, spatialRadius: 1 });
+  const wide = planScgiAllocation(limits, { ...scgiProfile, spatialRadius: 2 });
+  assert.equal(narrow.support.ranges.wide.bytes, 0);
+  assert.equal(narrow.support.ranges.counts.count * 2, wide.support.ranges.counts.count);
+  assert.equal(narrow.world.bytes, wide.world.bytes, "spatial choice does not replace exact topology");
+  assert.ok(narrow.support.bytes < wide.support.bytes);
+  assert.throws(() => planScgiAllocation(limits, { ...scgiProfile, spatialRadius: 3 }), /radius/);
 });
 
 test("SCGI anchor rejects mixed geometry capability before allocating world or history", async () => {

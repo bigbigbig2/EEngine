@@ -152,11 +152,15 @@ export class ScgiRuntime {
     scgiInteger(deviceEpoch, "device epoch");
     this.#errorListener = (event) => this.poison(event.error, deviceEpoch);
     device.addEventListener("uncapturederror", this.#errorListener);
+    const owner = new WeakRef(this);
     void device.lost.then((info) => {
-      this.#deviceLost = true;
-      this.poison(info, deviceEpoch);
-      this.destroy();
-      this.collect();
+      const current = owner.deref();
+      if (current) {
+        current.#deviceLost = true;
+        current.poison(info, deviceEpoch);
+        current.destroy();
+        current.collect();
+      }
     });
   }
 
@@ -290,7 +294,8 @@ export class ScgiRuntime {
       const screen =
         previous !== null &&
         previous.plan.profile.width === profile.width &&
-        previous.plan.profile.height === profile.height
+        previous.plan.profile.height === profile.height &&
+        previous.plan.profile.screenDivisor === plan.profile.screenDivisor
           ? previous.screen
           : this.#allocate("screen", [...plan.screen, ...plan.screen], created);
       const scratch =
@@ -299,7 +304,8 @@ export class ScgiRuntime {
         same(previous.scratch.products[1]!, plan.batch) &&
         same(previous.scratch.products[2]!, plan.support) &&
         previous.plan.profile.width === profile.width &&
-        previous.plan.profile.height === profile.height
+        previous.plan.profile.height === profile.height &&
+        previous.plan.profile.screenDivisor === plan.profile.screenDivisor
           ? previous.scratch
           : this.#allocate("scratch", [plan.scratch, plan.batch, plan.support, ...plan.anchors], created);
       const fields: readonly [ScgiFieldProduct, ScgiFieldProduct] =
@@ -490,6 +496,7 @@ export class ScgiRuntime {
       sampleSerial: this.#sampleSerial,
       extent: [workset.plan.profile.width, workset.plan.profile.height],
       halfExtent: [workset.plan.halfWidth, workset.plan.halfHeight],
+      screenDivisor: workset.plan.profile.screenDivisor,
       radianceDomain: "linear-rec709-unexposed",
       coefficientScale: 1,
       previousCoefficientScale: screenCompatible ? workset.fieldScales[workset.screenRole]! : 1,
@@ -506,7 +513,7 @@ export class ScgiRuntime {
       candidateWorldField: workset.fields[screenRole]!,
       privateScratch: workset.scratch.products[0]!,
       queryBatch: workset.scratch.products[1]!,
-      supportOccupancy: workset.scratch.products[2]!,
+      supportIndex: workset.scratch.products[2]!,
       anchors: workset.scratch.products.slice(3),
       status: "prepared",
       fieldComplete: false,
@@ -592,9 +599,8 @@ export class ScgiRuntime {
     const { command, publication, workset } = transaction;
     command.clearBuffer(publication.privateScratch.buffer);
     command.clearBuffer(publication.queryBatch.buffer);
-    for (const segment of publication.candidateWorldField.segments) {
-      command.clearBuffer(segment.buffer);
-    }
+    // Lookup writes an explicit invalid record before every early return;
+    // clearing the same complete field here would duplicate a full-domain write.
     if (transaction.worldWriter) {
       const world = publication.world;
       if (publication.previousNumeric === null) {

@@ -59,6 +59,8 @@ import { calendarSunDirection, formatSunDay, formatSunTime, SUN_CALENDAR_YEAR } 
 
 const MiB = 1024 ** 2;
 const query = new URLSearchParams(location.search);
+const giProfile = document.getElementById("gi-profile") as HTMLSelectElement;
+giProfile.value = query.get("gi") === "quality" ? "quality" : query.get("gi") === "0" ? "off" : "1";
 const performanceCapture = query.get("performanceCapture") === "1";
 const textureQuality = createTextureQualityReader();
 const fixture = false;
@@ -219,8 +221,8 @@ function snapshot() {
       continue;
     }
     const scopes = nativeScopeSummary(renderer!.devtools, frame);
-    if (scopes.complete && scopes.scopeSumMs !== null) {
-      gpu.push(scopes.scopeSumMs);
+    if (scopes.commandSpanMs !== null) {
+      gpu.push(scopes.commandSpanMs);
     }
     const surfaceMs = scopes.stageScopeSumMs.surface;
     if (surfaceMs !== undefined) {
@@ -357,7 +359,7 @@ function snapshot() {
       normal: { renderCallMs: percentile(cpu.normal), gpuFrameMs: null, surfaceMs: null },
       profiled: {
         renderCallMs: percentile(cpu.profiled),
-        nativeScopeSumMs: percentile(gpu),
+        completeCommandGpuMs: percentile(gpu),
         surfaceScopeSumMs: percentile(surface)
       },
       rafIntervalMs: percentile(
@@ -423,7 +425,7 @@ function snapshot() {
             rotateSpeed: controls.rotateSpeed
           }
         : null,
-      temporal: renderer?.temporalHistoryEvidence() ?? null,
+      temporal: renderer && renderer.frame_count > 0 ? renderer.temporalHistoryEvidence() : null,
       resolution: renderer?.resolutionEvidence() ?? null,
       exposure: {
         autoExposure,
@@ -615,8 +617,8 @@ function refresh(): void {
   const activeCpu = profiled ? s.stable.profiled.renderCallMs : s.stable.normal.renderCallMs;
   element("quick-cpu").textContent = activeCpu ? `${activeCpu.p50.toFixed(1)} ms` : "--";
   element("quick-gpu").textContent =
-    profiled && s.stable.profiled.nativeScopeSumMs
-      ? `${s.stable.profiled.nativeScopeSumMs.p50.toFixed(1)} ms`
+    profiled && s.stable.profiled.completeCommandGpuMs
+      ? `${s.stable.profiled.completeCommandGpuMs.p50.toFixed(1)} ms`
       : "--";
   element("fsr3-generation").textContent = String(state.temporal?.fsr3Generation ?? 0);
   const vsm = renderer.vsmCapabilities;
@@ -761,7 +763,7 @@ function refresh(): void {
     profiledCompletion: pair(s.stable.completionLatencyMs.profiled),
     inFlight: `${s.stable.submission?.inFlight ?? 0} / ${s.stable.submission?.inFlightLimit ?? 0}`,
     deferrals: `${s.stable.submission?.completionDeferredTicks ?? 0} / ${s.stable.submission?.publicationDeferredTicks ?? 0}`,
-    gpu: pair(s.stable.profiled.nativeScopeSumMs),
+    gpu: pair(s.stable.profiled.completeCommandGpuMs),
     surface: pair(s.stable.profiled.surfaceScopeSumMs),
     total: bytes(s.memory?.allocatedBytes)
   };
@@ -813,9 +815,9 @@ async function start(): Promise<void> {
     fixedExposure,
     exposure: exposureSettings,
     surfaceCacheGi:
-      query.get("gi") === "quality"
+      giProfile.value === "quality"
         ? SURFACE_CACHE_GI_PRESETS.quality
-        : query.get("gi") === "1"
+        : giProfile.value === "1"
           ? SURFACE_CACHE_GI_PRESETS.balanced
           : { enabled: false },
     renderScale: 1
@@ -1655,7 +1657,11 @@ element<HTMLInputElement>("profile").addEventListener("change", (event) => {
   resetFrameSamples();
   if (renderer) {
     renderer.devtools.selectProfile(
-      prepareRendererProfile(renderer.devtools, { mode: "live", timestampEveryAttempts: 1 })
+      prepareRendererProfile(renderer.devtools, {
+        mode: "live",
+        timestampEveryAttempts: 1,
+        commandSpan: true
+      })
     );
     renderer.devtools.setMode(profiled ? "live" : "off");
   }
@@ -1675,6 +1681,20 @@ element("export").addEventListener("click", () => {
 });
 // Read-only browser inspection and the same lifecycle action as the Release button.
 Object.assign(window, { dungeonDemo: { report, release } });
+giProfile.addEventListener("change", () => {
+  renderer?.setSurfaceCacheGiSettings(
+    giProfile.value === "quality"
+      ? SURFACE_CACHE_GI_PRESETS.quality
+      : giProfile.value === "1"
+        ? SURFACE_CACHE_GI_PRESETS.balanced
+        : { enabled: false }
+  );
+  const url = new URL(location.href);
+  if (giProfile.value === "off") url.searchParams.set("gi", "0");
+  else url.searchParams.set("gi", giProfile.value);
+  history.replaceState(null, "", url);
+  resetFrameSamples();
+});
 
 if (query.get("devtools") !== "0") {
   const host = createDevToolsHost({

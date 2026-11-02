@@ -84,6 +84,7 @@ export async function runScgiAnchorPublicationGpuOracle(device) {
           revision: descriptor.revision,
           pageId,
           bytes: page.slice().buffer,
+          queryBytes: descriptor.queryPages[pageId].slice().buffer,
           decodedHash128: hash,
           decodedPageHash128: hash
         };

@@ -100,8 +100,12 @@ export function planFinalPixelLightingDirectory(
   descriptorCount: number,
   filterNoiseBytes = 0,
   giExtent?: readonly [number, number],
-  residual = false
+  residual = false,
+  giDivisor: 2 | 4 = 2
 ): FinalPixelLightingDirectoryPlan {
+  if (giDivisor !== 2 && giDivisor !== 4) {
+    throw new RangeError("GI directory divisor must be two or four");
+  }
   for (const count of [lookupCount, descriptorCount]) {
     if (!Number.isSafeInteger(count) || count < 1 || count > 0xffffffff) {
       throw new RangeError("Final Pixel directory requires complete nonempty u32 domains");
@@ -124,8 +128,8 @@ export function planFinalPixelLightingDirectory(
   const filterNoiseOffset = lookupOffset + lookupBytes;
   const baseBytes = filterNoiseOffset + filterNoiseBytes;
   const giOffset = Math.ceil(baseBytes / alignment) * alignment;
-  const giWidth = giExtent === undefined ? 0 : Math.ceil(giExtent[0] / 2);
-  const giHeight = giExtent === undefined ? 0 : Math.ceil(giExtent[1] / 2);
+  const giWidth = giExtent === undefined ? 0 : Math.ceil(giExtent[0] / giDivisor);
+  const giHeight = giExtent === undefined ? 0 : Math.ceil(giExtent[1] / giDivisor);
   if (giExtent !== undefined && giExtent.some((v) => !Number.isSafeInteger(v) || v < 1)) {
     throw new RangeError("GI directory requires a complete internal extent");
   }
@@ -145,7 +149,8 @@ export function planFinalPixelLightingDirectory(
   const rowCapacity = giWidth === 0 ? 0 : Math.floor(available / (giWidth * fieldStride));
   // Radius-five half-domain disk requires five complete rows on each side.
   // Windows shade multiples of eight full rows, matching Native work tiles.
-  let windowRows = giHeight <= rowCapacity ? (giExtent?.[1] ?? 0) : Math.floor((rowCapacity - 10) / 4) * 8;
+  let windowRows =
+    giHeight <= rowCapacity ? (giExtent?.[1] ?? 0) : Math.floor(((rowCapacity - 10) * giDivisor) / 8) * 8;
   const remapped = giWidth > 0 && windowRows < 1;
   let windowWidth = giExtent?.[0] ?? 0;
   let nativeBytes = 0;
@@ -157,7 +162,7 @@ export function planFinalPixelLightingDirectory(
     const windowBytes = (width: number, height: number) =>
       fixed +
       width * height * (8 + VSM_RECEIVER_DESCRIPTOR_REFERENCES * 20) +
-      (Math.ceil(width / 2) + 10) * (Math.ceil(height / 2) + 10) * fieldStride +
+      (Math.ceil(width / giDivisor) + 10) * (Math.ceil(height / giDivisor) + 10) * fieldStride +
       alignment * 3;
     windowRows = 8;
     while (windowWidth > 8 && windowBytes(windowWidth, windowRows) > maximum) {
@@ -171,7 +176,9 @@ export function planFinalPixelLightingDirectory(
     }
     nativeBytes = windowBytes(windowWidth, windowRows);
   }
-  const giBytes = remapped ? 0 : giWidth * Math.min(giHeight, Math.ceil(windowRows / 2) + 10) * fieldStride;
+  const giBytes = remapped
+    ? 0
+    : giWidth * Math.min(giHeight, Math.ceil(windowRows / giDivisor) + 10) * fieldStride;
   const bytes = giWidth === 0 || remapped ? baseBytes : giOffset + giBytes;
   if (
     !Number.isSafeInteger(bytes) ||
@@ -247,7 +254,7 @@ struct FinalPixelLightingRanges {
   window: vec4u, // first x, width, height, first y
   extent_debug: vec4u,
   remap: vec4u,
-  residual: vec4u, // signed coefficient word offset/length, enabled, reserved
+  residual: vec4u, // signed coefficient word offset/length, enabled, screen divisor
   source: vec4u, // request offset, preparation offset, half pixel count, enabled
 }
 @group(1) @binding(9) var<uniform> lighting_ranges: FinalPixelLightingRanges;

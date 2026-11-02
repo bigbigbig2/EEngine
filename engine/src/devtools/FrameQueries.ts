@@ -28,13 +28,18 @@ export function nativeScopeSummary(
   count: number;
   complete: boolean;
   scopeSumMs: number | null;
+  commandSpanMs: number | null;
   stageScopeSumMs: Record<string, number>;
 } {
   let count = 0,
     sum = 0,
     complete = frame.incompleteReasons.length === 0;
   const byStage = new Map<string, { sum: number; complete: boolean }>();
+  let commandSpanMs: number | null = null;
   for (const timing of frame.timings) {
+    if (timing.scopeId === 227 && timing.status === "available") {
+      commandSpanMs = timing.durationMs;
+    }
     const scope = runtime.catalog.scope(timing.scopeId);
     if (scope.domain !== "gpu" || scope.role !== "production") {
       continue;
@@ -61,6 +66,7 @@ export function nativeScopeSummary(
     count,
     complete,
     scopeSumMs: complete ? sum : null,
+    commandSpanMs,
     stageScopeSumMs: Object.fromEntries(
       [...byStage].filter(([, value]) => value.complete).map(([stage, value]) => [stage, value.sum])
     )

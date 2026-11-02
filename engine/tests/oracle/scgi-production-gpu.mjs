@@ -103,7 +103,11 @@ export async function runScgiProductionGpuOracle(options = {}) {
         return {
           logicalWidth: extent,
           logicalHeight: extent,
-          payload: Uint8Array.from({ length: extent * extent * 4 }, (_, lane) => (lane % 4 === 3 ? 255 : 96))
+          // Nonconstant authored texels prevent the current Image compiler from
+          // correctly folding away the maximum-binding material under test.
+          payload: Uint8Array.from({ length: extent * extent * 4 }, (_, lane) =>
+            lane % 4 === 3 ? 255 : 80 + ((Math.floor(lane / 4) + level + index) % 3) * 16
+          )
         };
       })
     );
@@ -554,7 +558,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                     : sourceGi.lighting.plan.giOffset +
                       (remap
                         ? 256
-                        : Math.ceil(sourceFrame.width / 2) * (options.gather === true ? 152 : 64) * 20)
+                        : Math.ceil(sourceFrame.width / sourceGi.publication.screenDivisor) *
+                          (options.gather === true ? 152 : 64) *
+                          12)
               };
             const value = Reflect.get(target, key, target);
             return typeof value === "function" ? value.bind(target) : value;
@@ -576,7 +582,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           commandView,
           original.plan.filterNoiseBytes === 0 ? undefined : renderer._vsmFilterData,
           [65, 49],
-          options.gather === true
+          options.gather === true,
+          sourceGi.publication.screenDivisor
         );
         command.copyBufferToBuffer(original.buffer, 0, lighting.buffer, 0, original.plan.descriptorBytes);
         command.copyBufferToBuffer(
@@ -863,10 +870,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         errors
       };
     }
+    console.info("SCGI production oracle: full 4K segmentation boundary");
     renderer.setResolutionScale(1);
     // Isolate mandatory GI segmentation from the independent SSSR memory ceiling.
     // The full AO/GI/SSSR combination was exercised above at admitted extents.
     renderer.setScreenSpaceReflectionsSettings({ enabled: false });
+    renderer.setSurfaceCacheGiSettings({ screenDivisor: 2 });
     renderer.resize(4096, 2160);
     camera.aspect = 4096 / 2160;
     camera.update();
@@ -929,6 +938,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const overflowSource = renderer.mainFrameGraphEvidence();
     assert.ok(overflowSource.program.stages.includes("local-light-work"));
     const beforeNotification = renderer.frame_count;
+    console.info("SCGI production oracle: submitted failure and recovery boundary");
     const notifiedOwner = renderer.worldStates.get(scene)?.scgi;
     injectNotification = true;
     let notification = false;
@@ -975,6 +985,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     renderer.temporal_jitter_enabled = false;
     await tick();
     renderer.devtools.setMode("live");
+    console.info("SCGI production oracle: recovered, diagnostic cancellation boundary");
     // Suspend actual cold work, not an unconditional already-resolved Promise.
     renderer.setSurfaceCacheGiSettings({ gather: !renderer.surfaceCacheGiSettings.gather });
     const submitCountBeforeCancel = renderer.frame_count;
@@ -988,7 +999,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.equal(cancelled.outcome, "aborted");
     assert.notEqual(cancelled.cpuEndMs, null);
     const cancelledWaits = cancelled.timings.filter((timing) => timing.scopeId === 15);
-    assert.deepEqual(cancelledWaits.map((timing) => timing.occurrence), [0, 1]);
+    assert.deepEqual(
+      cancelledWaits.map((timing) => timing.occurrence),
+      [0, 1]
+    );
     assert.ok(cancelledWaits.every((timing) => timing.status === "available"));
     camera.position.x += 0.05;
     camera.aspect = 69 / 53;

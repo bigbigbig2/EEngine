@@ -21,8 +21,12 @@ export function planScgiGather(
   height: number,
   tile: number,
   directions: number,
-  batch: number
+  batch: number,
+  screenDivisor: 2 | 4 = 2
 ) {
+  if (screenDivisor !== 2 && screenDivisor !== 4) {
+    throw new RangeError("SCGI gather screen divisor must be two or four");
+  }
   for (const [name, value] of Object.entries({ width, height, tile, directions, batch })) {
     scgiInteger(value, `gather ${name}`);
   }
@@ -32,8 +36,8 @@ export function planScgiGather(
   if (batch < directions) {
     throw new RangeError("SCGI gather batch must contain one complete probe");
   }
-  const halfWidth = Math.ceil(width / 2);
-  const halfHeight = Math.ceil(height / 2);
+  const halfWidth = Math.ceil(width / screenDivisor);
+  const halfHeight = Math.ceil(height / screenDivisor);
   const columns = Math.ceil(width / tile);
   const rows = Math.ceil(height / tile);
   const probes = scgiInteger(columns * rows, "screen probes");
@@ -50,6 +54,7 @@ export function planScgiGather(
     height,
     halfWidth,
     halfHeight,
+    screenDivisor,
     columns,
     rows,
     probes,

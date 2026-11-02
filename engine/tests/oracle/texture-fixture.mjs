@@ -89,7 +89,9 @@ export async function fixtureImageSource(semantic, inputs, { exactAlpha = false,
   try {
     const { source } = await ImageTextureSource.importWeb({
       input: new ArrayBuffer(1), width: inputs[0].width, height: inputs[0].height,
-      semantic, exactAlpha, addressU: "repeat", addressV: "repeat"
+      semantic, exactAlpha,
+      addressU: result.directory.planes[0].addressU,
+      addressV: result.directory.planes[0].addressV
     }, undefined, preparation);
     return { source, preparation };
   } catch (error) {

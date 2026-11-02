@@ -834,5 +834,6 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     domain: "gpu",
     role: "instrumentation"
   },
-  { id: 226, owner: "ScgiSupport", name: "ScgiSupport/encode/occupancy", domain: "gpu", role: "production" }
+  { id: 226, owner: "ScgiSupport", name: "ScgiSupport/encode/influence", domain: "gpu", role: "production" },
+  { id: 227, owner: "Command", name: "Complete command GPU span", domain: "gpu", role: "instrumentation" }
 ];

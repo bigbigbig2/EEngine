@@ -5,12 +5,13 @@ import { SCGI_ABI_WGSL, SCGI_IRRADIANCE_WGSL } from "../render/gi/ScgiAbi.js";
 export const SCGI_NATIVE_WGSL = /* wgsl */ `
 ${SCGI_ABI_WGSL}
 ${SCGI_IRRADIANCE_WGSL}
+fn scgi_screen_divisor() -> u32 { return max(2u, lighting_ranges.residual.w); }
 // Only the exact anchor source invocation owns this 48B record. World-only SH
 // comes from that receiver, before spatial reconstruction or residual injection.
 fn scgi_native_source(pixel: vec2u, diffuse: vec3f, occlusion: f32,
     emission: vec3f, underlayer: f32, normal: vec3f, flags: u32) {
   if (lighting_ranges.source.w == 0u) { return; }
-  let half_pixel = pixel / 2u;
+  let half_pixel = pixel / scgi_screen_divisor();
   let local = half_pixel - lighting_ranges.remap.yz;
   if (any(half_pixel < lighting_ranges.remap.yz) || local.x >= lighting_ranges.remap.w) { return; }
   let index = local.y * lighting_ranges.remap.w + local.x;
@@ -40,7 +41,7 @@ fn scgi_native_source(pixel: vec2u, diffuse: vec3f, occlusion: f32,
 }
 fn scgi_native_source_sun(pixel: vec2u, value: f32, qualified: bool) {
   if (lighting_ranges.source.w == 0u || !qualified) { return; }
-  let half_pixel = pixel / 2u;
+  let half_pixel = pixel / scgi_screen_divisor();
   let local = half_pixel - lighting_ranges.remap.yz;
   if (any(half_pixel < lighting_ranges.remap.yz) || local.x >= lighting_ranges.remap.w) { return; }
   let index = local.y * lighting_ranges.remap.w + local.x;
@@ -75,8 +76,8 @@ fn scgi_native_irradiance(normal: vec3f, pixel: vec2u) -> vec4f {
     return vec4f(0.0);
   }
   scgi_reactivity = f32(lighting_ranges.extent_debug.w != 0u);
-  let base = vec2i(pixel / 2u);
-  let coordinate = (vec2f(pixel) - vec2f(0.5)) * 0.5;
+  let base = vec2i(pixel / scgi_screen_divisor());
+  let coordinate = (vec2f(pixel) + vec2f(0.5)) / f32(scgi_screen_divisor()) - vec2f(0.5);
   let lower = vec2i(floor(coordinate));
   let fraction = fract(coordinate);
   var coefficients: array<f32, 12>;

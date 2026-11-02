@@ -59,6 +59,16 @@ test("window partition allocates one classification with complete stripe/bin ran
   assert.equal(plan.dispatches, 2);
 });
 
+test("quarter GI directories preserve odd extents and complete halo admission", () => {
+  const plan = planFinalPixelLightingDirectory(limits, 1, 1, 0, [65, 49], true, 4);
+  assert.equal(plan.giWidth, 17);
+  assert.equal(plan.giHeight, 13);
+  assert.equal(plan.windowRows, 49);
+  assert.equal(plan.giBytes, 17 * 13 * 152);
+  assert.throws(() => planFinalPixelLightingDirectory(limits, 1, 1, 0, [65, 49], false, 3), /divisor/);
+  assert.throws(() => surfaceCacheGiSettings({ screenDivisor: 3 }), /divisor/);
+});
+
 test("segmented window copy preserves every 64-byte record across odd row boundaries", () => {
   const buffers = [{ size: 64 * 5 }, { size: 64 * 7 }];
   const publication = {
@@ -97,8 +107,8 @@ test("GI settings reject invalid capacities without guessing physical VRAM", () 
   assert.throws(() => surfaceCacheGiSettings({ voxelSize: Infinity }), /quality/);
 });
 
-test("source-derived all-active admission and explicit diagnostic budget remain distinct", () => {
-  const source = surfaceCacheGiSettings({ enabled: true, patches: 1024 });
+test("explicit all-active admission and budgeted real-time profiles remain distinct", () => {
+  const source = surfaceCacheGiSettings({ enabled: true, patches: 1024, updateMode: "all-active" });
   assert.equal(source.updateMode, "all-active");
   assert.equal(surfaceCacheGiUpdateCapacity(source), 1024);
   assert.equal(source.hemisphereSamples, 2);
@@ -112,9 +122,12 @@ test("source-derived all-active admission and explicit diagnostic budget remain 
   assert.equal("lookupTaps" in diagnostic, false, "retired stochastic reconstruction control");
   assert.throws(() => surfaceCacheGiSettings({ updateMode: "automatic" }), /quality/);
   const filter = surfaceCacheGiFilter(source, 1, 1);
-  assert.equal(filter.shortHysteresis, 0.91);
-  assert.equal(filter.longHysteresis, 0.995);
-  assert.equal(filter.spatialRadius, 2);
+  assert.equal(filter.shortHysteresis, 0.85);
+  assert.equal(filter.longHysteresis, 0.97);
+  assert.equal(filter.spatialRadius, 1);
+  assert.equal(SURFACE_CACHE_GI_PRESETS.balanced.screenDivisor, 4);
+  assert.equal(SURFACE_CACHE_GI_PRESETS.balanced.updateMode, "bounded");
+  assert.equal(SURFACE_CACHE_GI_PRESETS.quality.screenDivisor, 2);
 });
 
 test("cache focus is explicit, immutable and independent of caller-owned tuples", () => {

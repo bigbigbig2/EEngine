@@ -40,6 +40,9 @@ export class GpuTimingFrame {
   private resolved = false;
   private reading = false;
   private intervals = 0;
+  private commandWrites: GPUTimerTimestampWrites | undefined;
+  private markerPasses = 0;
+  private begun = false;
 
   constructor(
     private readonly runtime: DevToolsRuntime,
@@ -51,8 +54,41 @@ export class GpuTimingFrame {
     session?.bindSourceReceipt(frame);
   }
 
-  /** Native scope mode deliberately adds no empty marker passes. */
-  begin(_encoder: GPUCommandEncoder): void {}
+  /** Explicit command-span profiles include copies/clears between two markers.
+   * Reserve the pair first so a saturated native-scope budget cannot lose it. */
+  begin(encoder: GPUCommandEncoder): void {
+    if (this.begun || this.resolved) {
+      throw new Error("GPU command timing has already begun or ended");
+    }
+    this.begun = true;
+    if (!this.runtime.frameProfile(this.frame)?.groups.includes("command-span")) {
+      return;
+    }
+    this.commandWrites = this.writes(
+      {
+        scopeId: 227,
+        occurrence: 0,
+        topologyId: null,
+        passId: null,
+        parentTimingIndex: null,
+        clockDomain: this.frame.sessionId + "/device-" + this.frame.deviceEpoch,
+        startMs: null
+      },
+      "compute"
+    );
+    if (this.commandWrites) {
+      encoder
+        .beginComputePass({
+          label: "DevTools/command span begin",
+          timestampWrites: {
+            querySet: this.commandWrites.querySet,
+            beginningOfPassWriteIndex: this.commandWrites.beginningOfPassWriteIndex
+          }
+        })
+        .end();
+      this.markerPasses++;
+    }
+  }
 
   writes(scope: GpuNativeScope, type: "compute" | "render"): GPUTimerTimestampWrites | undefined {
     if (this.resolved) {
@@ -96,6 +132,18 @@ export class GpuTimingFrame {
   resolve(encoder: GPUCommandEncoder): void {
     if (this.resolved) {
       throw new Error("GPU timing frame is already resolved");
+    }
+    if (this.commandWrites) {
+      encoder
+        .beginComputePass({
+          label: "DevTools/command span end",
+          timestampWrites: {
+            querySet: this.commandWrites.querySet,
+            endOfPassWriteIndex: this.commandWrites.endOfPassWriteIndex
+          }
+        })
+        .end();
+      this.markerPasses++;
     }
     this.session?.resolve(encoder);
     this.resolved = true;
@@ -173,6 +221,7 @@ export class GpuTimingFrame {
     this.resolved = true;
   }
   evidence() {
-    return this.session?.evidence() ?? null;
+    const evidence = this.session?.evidence();
+    return evidence ? { ...evidence, markerPasses: this.markerPasses } : null;
   }
 }

@@ -51,6 +51,7 @@ export class FinalPixelLightingPublication {
     filterData?: Uint8Array<ArrayBuffer>,
     giExtent?: readonly [number, number],
     residual = false,
+    giDivisor: 2 | 4 = 2,
   ): FinalPixelLightingFrame {
     if (this.destroyed || command.closed || command.device !== this.device) {
       throw new Error("Final lighting publication requires a live frame command on its device");
@@ -62,6 +63,7 @@ export class FinalPixelLightingPublication {
       filterData?.byteLength ?? 0,
       giExtent,
       residual,
+      giDivisor,
     );
     let allocation = this.allocations.find(
       (value) =>

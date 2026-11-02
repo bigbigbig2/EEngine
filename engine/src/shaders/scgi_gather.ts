@@ -547,7 +547,7 @@ fn request(@builtin(global_invocation_id) id: vec3u) {
   if (!(clip.w > 0.0)) { return; }
   let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
   if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0))) { return; }
-  let pixel = min(vec2u(uv * vec2f(settings.extent.xy)) / 2u, settings.extent.zw - vec2u(1u));
+  let pixel = min(vec2u(uv * vec2f(settings.extent.xy)) / ${plan.screenDivisor}u, settings.extent.zw - vec2u(1u));
   let index = pixel.y * settings.extent.z + pixel.x;
   if (index < settings.segment.x || index - settings.segment.x >= settings.segment.y) { return; }
   let anchor = gather_anchor(anchors[index - settings.segment.x]);

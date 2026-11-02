@@ -3,7 +3,7 @@ import { SCGI_SPATIAL_WGSL } from "../render/gi/ScgiSpatial.js";
 import type { ScgiAllocationPlan } from "../render/gi/ScgiCapacity.js";
 import { SCGI_CACHE_WORKGROUP_SIZE as W, SCGI_CACHE_COUNTER } from "../render/gi/ScgiCacheLayout.js";
 
-/** Stable slots, one winner per cell and queue-ordered topology. No source code
+/** Stable slots, one winner per owner layer and queue-ordered topology. No source code
  * from Unity is included. Each cross-workgroup dependency is a new dispatch. */
 export function scgiCacheWgsl(plan: ScgiAllocationPlan): string {
   const w = (name: string) => `${plan.world.ranges[name]!.offset / 4}u`;
@@ -18,6 +18,7 @@ const EMPTY: u32 = 0xffffffffu;
 const K: u32 = ${p.patches}u;
 const R: i32 = ${p.resolution};
 const C: u32 = ${p.cascades}u;
+const LAYERS: u32 = ${plan.mapLayers}u;
 const CELLS: u32 = ${plan.cells}u;
 const Q: u32 = ${p.requests}u;
 const B: u32 = ${p.bounceRequests}u;
@@ -73,7 +74,7 @@ fn origin(c: u32) -> vec3i {
 fn scale(c: u32) -> f32 {
   return sf(4u) * f32(1u << c);
 }
-fn stored_cell(pos: vec3f, c: u32, direction: u32) -> u32 {
+fn stored_cell(pos: vec3f, c: u32, direction: u32, layer: u32) -> u32 {
   if (c >= C || direction >= 16u || !scgi_inside_cascade(pos, vec3f(sf(32u), sf(33u), sf(34u)), scale(c), u32(R))) {
     return EMPTY;
   }
@@ -83,15 +84,42 @@ fn stored_cell(pos: vec3f, c: u32, direction: u32) -> u32 {
     return EMPTY;
   }
   let xyz = ((vec3i(coordinate) % vec3i(R)) + vec3i(R)) % vec3i(R);
-  return (c * u32(R * R * R) + u32((xyz.x * R + xyz.y) * R + xyz.z)) * 16u + direction;
+  return ((c * u32(R * R * R) + u32((xyz.x * R + xyz.y) * R + xyz.z)) * 16u + direction) * LAYERS + layer;
 }
-fn cell_for(pos: vec3f, normal: vec3f) -> vec3u {
+fn cell_for(id: u32, pos: vec3f, normal: vec3f) -> vec3u {
   let bin = vec2u(scgi_bin_coordinate(normal));
   let direction = bin.y * 4u + bin.x;
   for (var c = 0u; c < C; c++) {
-    let cell = stored_cell(pos, c, direction);
-    if (cell != EMPTY) {
-      return vec3u(cell, c, direction);
+    let base = stored_cell(pos, c, direction, 0u);
+    if (base != EMPTY) {
+      var empty = EMPTY;
+      var replacement = base;
+      var oldest = 0xffffffffu;
+      var dirty_owner = EMPTY;
+      for (var layer = 0u; layer < LAYERS; layer++) {
+        let cell = base + layer;
+        let slot = atomicLoad(&world[MAP + cell * 2u]);
+        if (slot == EMPTY) {
+          empty = min(empty, cell);
+          continue;
+        }
+        if (slot >= K) { return vec3u(cell, c, direction); }
+        let at = patch_address(slot);
+        if (same_surface(id, at, c)) { return vec3u(cell, c, direction); }
+        var same_owner = true;
+        for (var lane = 0u; lane < 10u; lane++) {
+          if (lane != 8u) {
+            same_owner = same_owner && req_word(id, 8u + lane) == atomicLoad(&world[at + 8u + lane]);
+          }
+        }
+        if (same_owner && !identity_compatible(id, at)) { dirty_owner = cell; }
+        let access = atomicLoad(&world[at + 28u]);
+        if (access < oldest) { oldest = access; replacement = cell; }
+      }
+      // Exact owner revisions replace their dirty state instead of leaving
+      // stale versions alive in a different layer. Unrelated surfaces coexist.
+      if (dirty_owner != EMPTY) { return vec3u(dirty_owner, c, direction); }
+      return vec3u(select(replacement, empty, empty != EMPTY), c, direction);
     }
   }
   return vec3u(EMPTY);
@@ -154,6 +182,13 @@ fn reset_numeric(at: u32) {
   }
   atomicStore(&world[at + 69u], 0u);
   atomicStore(&world[at + 31u], version + 1u);
+  let slot = (at - PATCH) / 76u;
+  for (var bin = 0u; bin < 16u; bin++) {
+    let visibility = ${plan.world.ranges.visibility!.offset / 4}u + (slot * 16u + bin) * 2u;
+    atomicStore(&world[visibility], bitcast<u32>(1.0));
+    atomicStore(&world[visibility + 1u], bitcast<u32>(1.0));
+  }
+  atomicStore(&world[${plan.world.ranges.visibilityVersion!.offset / 4}u + slot * 2u], 0u);
 }
 fn refresh(id: u32, slot: u32, reset: bool) {
   let at = patch_address(slot);
@@ -225,7 +260,7 @@ fn maintain(@builtin(global_invocation_id) id: vec3u) {
     atomicAdd(&scratch[CONTROL + 9u], 1u);
     return;
   }
-  let expired = atomicLoad(&world[at + 31u]) == EMPTY || atomicLoad(&world[43u + c * 4u]) != setting(1u) || wf(27u + c * 4u) != scale(c) || stored_cell(position(at), c, direction) != cell;
+  let expired = atomicLoad(&world[at + 31u]) == EMPTY || atomicLoad(&world[43u + c * 4u]) != setting(1u) || wf(27u + c * 4u) != scale(c) || stored_cell(position(at), c, direction, cell % LAYERS) != cell;
   let claim = atomicLoad(&world[CLAIM + cell]);
   if (!expired && claim != EMPTY) {
     let request = (claim + setting(0u) % T) % T;
@@ -271,7 +306,7 @@ fn claim_requests(@builtin(global_invocation_id) id: vec3u) {
   let pos = req_pos(id.x);
   var address = vec3u(EMPTY);
   if (all(abs(pos) <= vec3f(3.402823466e38)) && dot(normal, normal) > 0.99 && dot(normal, normal) < 1.01) {
-    address = cell_for(pos, normal);
+    address = cell_for(id.x, pos, normal);
   }
   atomicStore(&scratch[REQUEST_CELL + id.x], address.x);
   if (address.x == EMPTY) {
@@ -424,7 +459,10 @@ fn allocate(@builtin(global_invocation_id) tid: vec3u) {
     atomicStore(&world[at + lane], 0u);
   }
   atomicStore(&world[at + 23u], generation + 1u);
-  let address = cell_for(req_pos(id), req_normal(id));
+  // Consume the immutable claim address. Re-running the layer search while
+  // sibling allocations publish map entries would introduce a writer race.
+  let claimed = atomicLoad(&scratch[REQUEST_CELL + id]);
+  let address = vec3u(claimed, claimed / (u32(R * R * R) * 16u * LAYERS), (claimed / LAYERS) % 16u);
   atomicStore(&world[at + 20u], address.x);
   atomicStore(&world[at + 21u], address.y);
   atomicStore(&world[at + 22u], address.z);

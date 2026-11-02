@@ -20,14 +20,14 @@ verifies:
     - engine/src/render/reflections/SssrRuntime.ts
     - engine/src/render/program
     - engine/src/render/pipeline/RendererCore.ts
-    - engine/src/render/surface/SurfaceV4.ts
+    - engine/src/render/surface/NativeSurface.ts
     - engine/src/render/lighting
     - engine/src/gpu/GeometryQueryWorkingSet.ts
     - engine/src/gpu/GpuNativeMaterialScene.ts
     - engine/src/shaders/scgi_anchor.ts
     - engine/src/shaders/scgi_cache.ts
     - engine/src/shaders/scgi_estimator.ts
-    - engine/src/shaders/scgi_support.ts
+    - engine/src/shaders/scgi_influence.ts
     - engine/src/shaders/scgi_filter.ts
     - engine/src/shaders/scgi_native.ts
     - engine/src/shaders/scgi_occlusion.ts
@@ -39,6 +39,10 @@ verifies:
 ---
 
 # SCGI 重构执行计划
+
+## R14 连续授权范围（2026-11-02，实施中）
+
+用户连续授权真值/观测→冻结候选裁决→完整缓存闭包原子切换→原场景定档。对应[设计R14](../design/eengine-scgi-reconstruction-2026-10.md#2026-11-02-用户授权r14-真值候选裁决与预算化表面缓存)，允许公开质量取舍，非必须无损。各阶段结果在完成后记录，不以本授权或旧R13通过声明关闭；GPU工作串行，不使用子agent，不修改主视图点光阴影。
 
 ## 1. 范围、节奏与状态
 
@@ -672,3 +676,66 @@ S到此完成“实测裁决＋盈利机制统一切换”，不是所有提案�
 本地旧schema4离线包没有重cook，不能用旧产物证明合并后的Sponza可运行。合并只做编译/少量直接合同检查，不启动GPU、画面或性能实验；R13-I未完成、1080设备丢失与性能资格缺口维持§19.8，不由Git合并关闭。
 
 合并检查：engine与Sponza typecheck、新鲜build:test通过；query cut/necessity、Model content、Release Range及command completion共23项通过，Sponza source与示例frame pacing共11项通过。静态build依赖新Release产物，未用旧包强跑；日志保留`.local/merge-2026-11-02-{contract,examples}.log`。
+
+<a id="scgi-r14-results"></a>
+
+## 20. R14 真值、影响列表与预算化缓存（2026-11-02）
+
+用户连续授权四阶段实施，不要求无损。基线 `7055dd163a68136bd3bbfb01c77444c37ec30ce5`，保留进入本轮时用户已有的 Sponza/Cornell `prepare.mjs`、`assets/scene-info.json` 四文件修改，没有重cook/覆盖它们。无子agent，无主视图点光阴影改动，无额外production submit/GPU读回控制，无commit。最终源码哈希与具体运行结果另记本节定档，不从历史R13结果推断本轮通过。
+
+### 20.1 独立参考与观测
+
+新增 `validation/labs/scgi-cornell/path-reference.cpp`，f64 triangle/instance bounds、Lambert BSDF、NEE点光、cosine多跳、吞吐补偿Russian roulette；不包含cache读取。沿原Cornell GLB的geometry/transform/normal/Unlit albedo、castShadow和100cd点光、100距离窗口；黑环境；不是任意纹理/MASK/Native图的完整参考。第一段 uniform hemisphere 同路径分别积真实cosine与L1卷积，后续顶点均physical cosine。depth0是无偏RR，positive depth显式截断，4096安全界触发抛错不发截断结果。点光强度可独立设为0检查关灯残留，其中Unlit灯具仍是实际光源，不能把正确的非零能量当ghost。
+
+`check-path-reference.mjs`不读生产shader或采样器：巨大unit-radiance半球积分π、任意instance17 emitter分组、背面不发光、独立两跳colored Lambert ceiling→unit emitter（depth1为0、depth2/8/0为π·albedo）通过。多跳原84点262144spp RR种子5与131072spp种子6差值RMSE0.006986，合并SE RMS0.007276；depth64与RR差0.005442，合并SE0.005823，差异在当前采样不确定度量级。depth8/16没有被当无限跳truth。
+
+改造前固定84点、256真实提交：单跳L1表示误差RMSE0.049731，raw mean对physical/L1分别0.051091/0.008013，A2为0.051230/0.015283；多跳RR参考SE RMS0.004202、首段表示误差0.073113，raw physical/L1=0.180303/0.146423，A0=0.211397/0.180857，A2=0.231435/0.200771。**原L1 oracle通过不代表physical cosine正确，多跳缺失/模型反馈与历史偏差也不是单纯MC噪声。** 路径参考输出与原snapshot分别在`.local/scgi-r14/`和`scgi-convergence-r14-baseline-fixed/`，分析器不把unknown/未更新当0。
+
+每帧观测实际selected、hemisphere/visibility rays、punctual可见/遮挡、continuation查询/命中、完整/失败cohort、cascade/rank/更新年龄、完整membership分布。另以实际world/index/moments对每个有效patch作独立f64 A1支持重放，分别报几何合格数、可见权重合格数和有效支持数 `(sum w)^2/sum(w²)`，不是把capacity当覆盖。连续灯变化用固定84点精确identity/位置/法线，在同一production command末尾加一个诊断GPU reduction，128帧之间不逐帧读回；submit/completion主机时间与提交帧数分开，不把串行调试readback间隙当交互响应。
+
+`GpuTimingRuntime`显式`command-span` profile在native scope之前保留一个完整query interval，用两个compute marker覆盖实际command的copy/clear/Present；默认无该profile仍0 marker。`FrameQueries.commandSpanMs`与production scope sum分开，避免子pass重复相加。shared DevTools、Dungeon和Sponza UI改读完整区间；384 interval饱和不再漏掉尾部Present然后伪报总GPU。真实GPU饱和oracle验证两marker、8query/4interval例子、完整区间可用，native-only零marker、abort/map/device-loss既有语义通过。
+
+### 20.2 冻结裁决
+
+原Cornell真实A1/lookup/hemisphere_hits边界冻结world/scratch/anchor/path/hit/previous/receiver，不把随机下一帧当相同输入；index producer包含在每个consumer计时里，真实图共享build，因此逐stage相加是保守实验而不是整帧。保留三组原报告`scgi-convergence-r14-influence-{frozen-retry,direct-retry,direct-oracle}/influence.json`。
+
+- **拒绝 exact-order mask candidate**：完整sphere count/offset/scatter再折成旧cell/bin四word mask，输出保持原算法（bounce原子ticket用完整record multiset核对），但producer+全部consumer更慢。不因dispatch更“现代”上线。
+- **选择完整合格surfel列表**：不再每格/bin取第一代表或one-vote。Cornell局部A1约0.77→0.36～0.62ms，lookup约1.2→0.74ms，transport约0.48→0.365ms；这是短冻结探索，不是全场FPS声明。dense f64 A1 oracle覆盖27204 channels，最大绝对差1.062e-6，最多32 contributors；CPU不读旧map或新list，独立扫全live域。
+- **遮挡单测不能代替画质**：完整当前4consumer为seed/transport/A1/lookup，补做0/50/100%原live输入的frozen replay；0/50是synthetic删owner压力，不称等质量。每次包含完整producer、全部输出资源恢复、不额外改变Native材料/射线输入。open-visibility候选仅实验，绝不进入Renderer；当前单跳84点它与有矩的A1 L1误差分别0.047209/0.047235，说明此处主要问题不是矩。没有以“加了遮挡”声称消除全部漏光。
+- **裁决A1半径**：同一份A0、同84个点与262144spp参考，radius2 A1 physical/L1 RMSE0.070919/0.047235；radius1为0.058677/0.019217，原同输入A0 L1误差0.027536。含完整index build的A1中位约1.070/1.047ms，缩半径的主要收益首先是减少跨光照特征的bias，不能把它说成靠模糊降噪。最终默认选radius1，radius2仅显式spatialRadius选项；默认不分配或构建无消费者的wide list。候选数据在`scgi-convergence-r14-radius-candidate/closure.json`、`.local/scgi-r14/radius-decision.json`。
+
+当前closure replay保留可复现入口`SCGI_CLOSURE=1`；原map/bin candidate脚本和R13 occupancy replay随表示退休。历史Git/.local证据保留；不为了旧fixture恢复`scgi_support.ts`、旧owner或逐文件生产模块混接。`SCGI_BASELINE`/`SPONZA_BASELINE`显式拒绝部分旧模块注入，需要旧基线时用完整历史checkout。
+
+### 20.3 一次切换的闭包
+
+`ScgiCapacity/Runtime/Cache/Support/Estimator/Filter/Anchors/Publication/Renderer`及shader、FrameProgram scratch、Native目录/窗口、Gather统一新owner：四exact-owner layer、完整membership、可选radius、4×4方向距离矩、完整previous数值、288B cohort、bounded U×N统计与divisor-aware屏幕产品。旧occupancy shader/消费者已删，map仍仅负责allocator精确地址，不是旧重建reader。
+
+同一owner的revision必须取代旧版本，不趁空layer留旧历史；same-surface健康代表保持原位置，薄平行面/不同实例/材料可占不同layer。claim地址编码后不可在并发allocate时重搜，保持唯一writer；第五owner有界替换并计数，不伪称无损或无界surfel表示。更新沿既有priority/age/fair quota，未实现完整GIBS guiding、variable rays/surfel、自适应radius或D/B split。
+
+MIT采用点仅Wicked固定revision的count/offset/scatter组织与hemi-oct/方向矩/Chebyshev³数学，完整source→local/差异/未覆盖与MIT notice见[来源闭包](../porting/renderer.md#2026-11-02-scgi-r14-来源闭包)。保16 bins、真实观测才更新、新生open、成熟0.02、bilinear矩、全部原拒绝条件；本地支持直径归一化防平方HDR尺度失控。没有复制Unity UCL源码，没有将SHARC误记MIT，没有称完整GIBS/Wicked移植。
+
+出现过一个真实numeric错误：直接合格列表重建时GPU近似除法使`weight/(sum+weight)`略大于1，零blue通道变成-2.127e-9，严格L0合法断言正确地使whole-world fault256、field全失效。三consumer的凸组合权重夹至其数学定义域[0,1]，没有放宽合法断言/容差；新增HDR单零通道实际GPU回归。原失败与修复后连续32帧worldFault0证据分别保留，不以最初“无GPU validation error”追认为画面正确。
+
+Cost Card最终规则：默认radius1 list108K bytes、头12·(R+4)³·C，对比显式radius2 list608K、头24·(R+4)³·C；default没有wide生产工作。新增world moments128K、previous双role256K、raw256U、cohort96U→288U；owner map/claims额外36·R³·16·C。每writer两次三compute-pass完整build、observer一次私有build；无新增transport ray，矩归约每射线16方向权重。删除重复field clear，并用poison-filled field验证每lane/invalid tail完整覆盖；仍有field→Native目录copy，没有宣称zero-copy。settings U/N/screenDivisor/radius都是明确质量参数，Native material/normal/MASK/VT/geometry full rate不变。
+
+### 20.4 集中验证与真实场景定档
+
+生产源码冻结哈希`fe867887ac8f72243fb02fa53b8dae7461aec12d49ccec1b6112292151709d88`。engine typecheck、fresh build:test与40个直接合同通过；Dungeon/Sponza/Cornell独立typecheck通过。新鲜真实GPU：
+
+- `radius1-scgi-influence.json`：radius1/2共41472个独立sphere/AABB membership检查，dense64/empty/half32/reset、负坐标、halo、完整cursors；没有fixed tail截断。
+- `radius1-scgi-filter.json`：全部A1/A2组合、immutable observer世界与field、HDR/零通道、moment新生/未观测/失败/成熟0.02/abort、poison field每lane、1089跨segment与289 quarter odd域。
+- `closure-scgi-cache.json`：52提交，四同cell owner＋第五替换且其他三历史不变、材质revision、thin、rank1、U1公平、scroll、slot ABA、sticky fault、16385请求多层scan和abort/retry；radius-only改动不改变cache拓扑shader。
+- `radius1-scgi-continuation.json`、`radius1-scgi-r6.json`：previous-only、thin/identity/HDR、24576 Native nonconstant/shaded-normal采样、world seed、物理洞；Estimator完整实际query/光照/previous边界另在`estimator-oracle-final.json`，没有用旧cohort96B伪造输入。
+- `radius1-scgi-production-retry.json`：真实公开Renderer31帧、16storage+16sampled材质、MASK/VT/SSSR/sun/AA、full/stripe/remap、4096×2160完整域、场景切换、rigid/HDR变更、overflow完整DIRECT、提交失败隔离、resize/诊断取消、loss/recovery、query lease释放通过。180s初次超时原报告保留，重跑只增外部host等待到600s，内部语义/工作和断言未删；实际oracle约195.6s，不说原失败通过。
+- `radius1-scgi-gather.json`：独立box/source公式、signed HDR residual、half与quarter full/stripe/remap bit-exact、period/freeze/运动/光变/abort/odd resize/loss；半率微场景566源点包含4shadowed/38metallic/4emissive，max source abs error1.02e-7，原32probe近场L1 paired RMSE0.05799→0.04678。该结果是近场残差参考，不是物理多跳truth。
+- `closure-scgi-anchor-publication.json`、`closure-devtools-{core,command-span}.json`：原完整身份/motion/late mutation和abort、native-only零marker、完整计时饱和通过。全量场景多View的真实结果与最终档位记下文，不仅凭CPU mock宣称通过。
+
+原失败分类：Query4旧测试source遗漏`queryBytes`、恒定纹理被当前合法compiler折叠导致满绑定fixture失去纹理、旧半率测试坐标/窗口容量和quarter小fixture没采到shadowed点，均迁移fixture而非删必须断言。完整source shadow语义在明确half fixture保留，另对quarter执行整条Native/Gather路由。原f32`.2²`不是精确zero variance，zero-variance fixture改用精确binary .25/.0625，不增容差。诊断frozen auto-layout不能二次作为显式layout、seed storage误标uniform、response shader用WGSL保留字，均保原失败后修诊断；不归咎production或吞错。
+
+最终场景artifact、实测档位和仍未达成的目标随下面结果记录；仅本节列出的语义通过，不自动提升旧R13-I 1080 OOM/正式热稳对比或AAA画质资格。
+
+**全量Sponza暴露的真实退休修复**：`sponza-perf-r14-radius1-qualified`完整五档成本均已记录、262267tri/25材质/69图完整且VT pending0；但随后reenable→多View发生D3D12 `SCGI/scene query trace` pipeline E_OUTOFMEMORY。该run不合格，保留errors/driver温度/VRAM与释放账。buffer/texture ledger最终0不证明driver PSO已退休。
+
+查到并修复两条实际路径：（1）Runtime、Estimator、QueryScene/QueryExecution、ReceiverSnapshot、Gather的长寿命`device.lost.then(() => this...)`把已显式退休对象及其pipeline/场景闭包保活至device死亡，改为WeakRef观察真实owner，原fence/abort/loss动作不变，不做强制GC。（2）Estimator key混入View尺寸/divisor，新首View还无条件退休全world Estimator/Gather，导致多View顺序变化/resize重编大量query PSO并使全部Gather重置。现按完整world/numeric/scratch/index layout＋实际transport profile兼容，仅screen变化退休该View产品；query/material/environment实际替换仍重建。WeakMap只缓存immutable plan兼容布尔，不是新GPU cache/history，不掩盖布局不等。
+
+新增独立layout合同（不同View域同key，K/U/request/bounce/cascade/radius任一变化拒绝），真实multi-view在query/material publication连续三帧稳定后交替顺序，断言同一个world Estimator和两份原Gather owner不变；同时保1次world sample/command、不同world、borrowed target/viewports、abort/retry、resize退休与loss/recovery。`lifecycle-multi-view-settled.json`已通过。刚加载两帧时query本来会继续refine，最初在该状态强断言PSO不变的诊断失败保留，改为先证明真实输入稳定，不禁止合法query更新。后续全量Sponza重跑结果必须单独列明，不能从该小GPU测试追认OOM已修复。
