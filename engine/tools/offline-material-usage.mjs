@@ -43,28 +43,9 @@ export function offlineMaterialInputs(document) {
     twoSided: material.doubleSided === true,
     normalUvSet: usages[index].geometry.normalUvSet,
     uvWeights: usages[index].geometry.uvWeights,
-    attributeMask: usages[index].geometry.attributeMask,
-    // Keep the existing LOD metric's full authored slot set until a separately
-    // measured profile changes it. Emission DCE happens after simplification.
-    authoredSampling: [
-      material.pbrMetallicRoughness?.baseColorTexture,
-      material.pbrMetallicRoughness?.metallicRoughnessTexture,
-      material.normalTexture,
-      material.occlusionTexture,
-      material.emissiveTexture,
-      material.extensions?.KHR_materials_specular?.specularTexture,
-      material.extensions?.KHR_materials_specular?.specularColorTexture,
-      material.extensions?.KHR_materials_clearcoat?.clearcoatTexture,
-      material.extensions?.KHR_materials_clearcoat?.clearcoatRoughnessTexture,
-      material.extensions?.KHR_materials_clearcoat?.clearcoatNormalTexture
-    ].map((slot) =>
-      slot
-        ? {
-            uv: slot.extensions?.KHR_texture_transform?.texCoord ?? slot.texCoord ?? 0,
-            scale: slot.extensions?.KHR_texture_transform?.scale ?? [1, 1]
-          }
-        : null
-    )
+    attributeMask: usages[index].geometry.attributeMask
+    // Sampling scales/normal basis come from the actual graph consumer union,
+    // not every authored texture declaration or concrete material/image ID.
   }));
   // Native uses the standard missing-material sentinel; the Scene manifest uses
   // the actual appended default binding. The compatibility itself has no ID.

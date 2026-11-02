@@ -21,6 +21,7 @@ const basis = resolve(
 );
 const exe = join(basis, "bin/basisu.exe");
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const binaryHash = hash(await readFile(exe));
 const decoder = await basisCandidateWasm(
   join(basis, "python/basisu_py/wasm/basisu_transcoder_module_st.wasm")
 );
@@ -41,6 +42,23 @@ const run = (args) => {
   if (result.status) throw new Error(result.stdout + result.stderr);
   return performance.now() - start;
 };
+// Restartable experiments authenticate both the complete argv and every input
+// before reusing an expensive native encode. Runtime never sees this cache.
+async function cachedRun(args, input, output) {
+  const key = hash(JSON.stringify({ binaryHash, args, input: hash(await readFile(input)) }));
+  try {
+    const receipt = JSON.parse(await readFile(output + ".receipt.json"));
+    if (receipt.key === key && receipt.output === hash(await readFile(output))) return receipt.ms;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  const ms = run(args);
+  await writeFile(
+    output + ".receipt.json",
+    JSON.stringify({ key, output: hash(await readFile(output)), ms })
+  );
+  return ms;
+}
 const ddsBlocks = (bytes) => {
   assert.equal(bytes.toString("ascii", 0, 4), "DDS ");
   return bytes.subarray(bytes.toString("ascii", 84, 88) === "DX10" ? 148 : 128);
@@ -67,7 +85,9 @@ for (const semantic of ["color-rgba", "normal-xy", "data-rg", "scalar-r"]) {
   fixtures.push({ name: semantic, semantic, encoded: encodePng({ width, height, rgba }), mode: "resident" });
 }
 // Real repository image, full source resolution. No Zorah, no scene reduction.
-const glb = await readFile("examples/assets/three/rendering-lab/dungeon_warkarma.glb");
+const glb = await readFile(
+  "examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb"
+);
 const jsonBytes = glb.readUInt32LE(12),
   doc = JSON.parse(glb.toString("utf8", 20, 20 + jsonBytes));
 const image = doc.images[0],
@@ -76,6 +96,14 @@ const image = doc.images[0],
 fixtures.push({
   name: "dungeon-image0",
   semantic: "color-rgb",
+  encoded: glb.subarray(bin + (bv.byteOffset ?? 0), bin + (bv.byteOffset ?? 0) + bv.byteLength),
+  mimeType: image.mimeType,
+  mode: "virtual"
+});
+fixtures.push({
+  name: "dungeon-metallic-roughness",
+  semantic: "data-rgba",
+  channelMask: 6,
   encoded: glb.subarray(bin + (bv.byteOffset ?? 0), bin + (bv.byteOffset ?? 0) + bv.byteLength),
   mimeType: image.mimeType,
   mode: "virtual"
@@ -93,6 +121,28 @@ fixtures.push({
 const evaluator = await createOfflineEvaluator();
 const results = [];
 const selectedFixture = process.argv.find((arg) => arg.startsWith("--fixture="))?.slice(10);
+const selectedCodec = process.argv.find((arg) => arg.startsWith("--codec="))?.slice(8);
+const resultPath = join(
+  root,
+  `results${selectedFixture ? `-${selectedFixture}` : ""}${selectedCodec ? `-${selectedCodec}` : ""}.json`
+);
+async function checkpoint() {
+  await writeFile(
+    resultPath,
+    JSON.stringify(
+      {
+        basisRevision: "073eb6a0a34a23d77e75e54f41dcd9653a52da83",
+        binaryHash,
+        moduleBytes: decoder.moduleBytes,
+        coldMs: decoder.coldMs,
+        environment: await evaluator.identity(),
+        results
+      },
+      null,
+      2
+    ) + "\n"
+  );
+}
 try {
   for (const fixture of fixtures.filter((entry) => !selectedFixture || entry.name === selectedFixture)) {
     const directory = join(root, fixture.name);
@@ -113,6 +163,7 @@ try {
       inputs: prepared.inputs,
       canonicalToolHash: prepared.canonicalToolHash,
       cellSize: 512,
+      ...(fixture.channelMask ? { channelMask: fixture.channelMask } : {}),
       ...(fixture.semantic === "data-rg"
         ? { channelMask: 3 }
         : fixture.semantic === "scalar-r"
@@ -124,6 +175,7 @@ try {
     };
     const product = await nativeCook(request, directory);
     const donor = await evaluator.evaluate({ product, directory, canonical: request });
+    const delivery = await evaluator.delivery({ product, directory });
     const captured = new Map();
     const canonicalProduct = await cookImageTexture(
       { ...request, toolHash: hash(Buffer.from("p2-capture")) },
@@ -156,8 +208,12 @@ try {
               for (let ox = 0; ox < 144; ox++) {
                 const sx = Math.max(0, Math.min(input.width - 1, x + ox - 8)),
                   sy = Math.max(0, Math.min(input.height - 1, y + oy - 8));
+                const source = input.rgba.subarray(
+                  (sy * input.width + sx) * 4,
+                  (sy * input.width + sx) * 4 + 4
+                );
                 rgba.set(
-                  input.rgba.subarray((sy * input.width + sx) * 4, (sy * input.width + sx) * 4 + 4),
+                  fixture.channelMask === 6 ? [source[1], source[2], 0, 255] : source,
                   (oy * 144 + ox) * 4
                 );
               }
@@ -179,10 +235,14 @@ try {
       height: request.inputs[0].height,
       inputHash: hash(fixture.encoded),
       donor,
+      delivery,
       avifBytes: product.directory.items.reduce((s, i) => s + i.bytes, 0),
       candidates: []
     };
-    for (const codec of ["bc-zstd", "uastc-zstd", "xubc7", "xuastc"]) {
+    results.push(fixtureResults);
+    for (const codec of ["bc-zstd", "uastc-zstd", "xubc7", "xuastc"].filter(
+      (codec) => !selectedCodec || codec === selectedCodec
+    )) {
       const entries = [];
       let encodedBytes = 0,
         uploadBytes = 0,
@@ -190,7 +250,10 @@ try {
         decodeMs = 0,
         heapBytes = 0,
         unsupported = null;
+      const ownerCosts = [];
       for (let index = 0; index < owners.length; index++) {
+        const encodedBefore = encodedBytes,
+          decodeBefore = decodeMs;
         const owner = owners[index],
           stem = `${codec}-${index}`,
           blockPath = join(directory, `${stem}.blocks`);
@@ -200,10 +263,15 @@ try {
             : owner.semantic === "scalar-r"
               ? "BC4"
               : "BC7";
-        let blocks;
+        let blocks, transport;
         if (owner.semantic === "exact-r") {
           blocks = owner.bytes;
           encodedBytes += Math.min(blocks.length, zstd(blocks).length);
+          const packed = zstd(blocks);
+          transport =
+            packed.length < blocks.length
+              ? { codec: "zstd", bytes: packed }
+              : { codec: "raw", bytes: blocks };
         } else {
           const png = join(directory, `owner-${index}.png`);
           await writeFile(png, encodePng(owner));
@@ -227,7 +295,7 @@ try {
                       "1"
                     ]
                   : ["-xuastc_ldr_4x4", "-effort", "6", "-xyd"];
-          encodeMs += run([png, ...args, transfer, "-output_file", output]);
+          encodeMs += await cachedRun([png, ...args, transfer, "-output_file", output], png, output);
           const encoded = await readFile(output);
           if (codec === "bc-zstd") {
             blocks = ddsBlocks(encoded);
@@ -236,6 +304,10 @@ try {
             assert.deepEqual(zstdDecompressSync(packed), blocks);
             decodeMs += performance.now() - start;
             encodedBytes += Math.min(blocks.length, packed.length);
+            transport =
+              packed.length < blocks.length
+                ? { codec: "zstd", bytes: packed }
+                : { codec: "raw", bytes: blocks };
           } else {
             encodedBytes += encoded.length;
             try {
@@ -244,7 +316,7 @@ try {
               decodeMs += decoded.ms;
               heapBytes = Math.max(heapBytes, decoded.heapBytes);
               const native = join(directory, `${stem}-native.dds`);
-              run([output, "-export_dds", format, "-output_file", native]);
+              await cachedRun([output, "-export_dds", format, "-output_file", native], output, native);
               assert.deepEqual(
                 Buffer.from(blocks),
                 ddsBlocks(await readFile(native)),
@@ -257,7 +329,15 @@ try {
           }
         }
         await writeFile(blockPath, blocks);
+        if (transport) await writeFile(join(directory, `${stem}.transport`), transport.bytes);
         uploadBytes += blocks.length;
+        ownerCosts.push({
+          mip: owner.mip,
+          kind: owner.kind,
+          encodedBytes: encodedBytes - encodedBefore,
+          decodeMs: decodeMs - decodeBefore,
+          uploadBytes: blocks.length
+        });
         entries.push({
           uri: `${stem}.blocks`,
           hash: hash(blocks),
@@ -279,7 +359,15 @@ try {
                     ? "bc7-rgba-unorm-srgb"
                     : "bc7-rgba-unorm",
           channelMap: canonicalProduct.directory.channelMap,
-          channelMask: canonicalProduct.directory.channelMask
+          channelMask: canonicalProduct.directory.channelMask,
+          ...(transport
+            ? {
+                transportUri: `${stem}.transport`,
+                transportHash: hash(transport.bytes),
+                transportCodec: transport.codec,
+                decodedBytes: blocks.length
+              }
+            : {})
         });
       }
       const manifest = `${codec}.json`;
@@ -287,6 +375,10 @@ try {
       const evaluation = unsupported
         ? null
         : await evaluator.evaluate({ product, directory, canonical: request, candidateBlocks: manifest });
+      const directDelivery =
+        codec === "bc-zstd" && !unsupported
+          ? await evaluator.delivery({ product, directory, candidateBlocks: manifest })
+          : null;
       fixtureResults.candidates.push({
         codec,
         encodedBytes,
@@ -294,8 +386,10 @@ try {
         encodeMs,
         decodeMs,
         heapBytes,
+        ownerCosts,
         unsupported,
         evaluation,
+        delivery: directDelivery,
         high: evaluation ? donorRelativeAccept(evaluation, donor, request.semantic) : false
       });
       console.log(
@@ -307,23 +401,54 @@ try {
           high: fixtureResults.candidates.at(-1).high
         })
       );
+      await checkpoint();
     }
-    results.push(fixtureResults);
-    await writeFile(
-      join(root, selectedFixture ? `results-${selectedFixture}.json` : "results.json"),
-      JSON.stringify(
-        {
-          basisRevision: "073eb6a0a34a23d77e75e54f41dcd9653a52da83",
-          binaryHash: hash(await readFile(exe)),
-          moduleBytes: decoder.moduleBytes,
-          coldMs: decoder.coldMs,
-          environment: await evaluator.identity(),
-          results
-        },
-        null,
-        2
-      )
-    );
+    const direct = fixtureResults.candidates.find((candidate) => candidate.codec === "bc-zstd");
+    if (direct && !direct.unsupported) {
+      // Match the production protected VT tail (largest level <=64), not an
+      // arbitrary four-level subset which would undercount bootstrap cost.
+      const tailMip =
+        fixture.mode === "virtual"
+          ? Math.max(0, Math.ceil(Math.log2(Math.max(fixtureResults.width, fixtureResults.height) / 64)))
+          : Math.max(0, canonicalProduct.directory.mipCount - 4);
+      const evaluation = await evaluator.evaluate({
+        product,
+        directory,
+        canonical: request,
+        candidateBlocks: "bc-zstd.json",
+        hybridTailMip: tailMip
+      });
+      fixtureResults.hybrid = {
+        tailMip,
+        encodedBytes:
+          direct.ownerCosts
+            .filter((owner) => owner.mip >= tailMip)
+            .reduce((sum, owner) => sum + owner.encodedBytes, 0) +
+          product.directory.items
+            .filter((item) => item.mip < tailMip)
+            .reduce((sum, item) => sum + item.bytes, 0),
+        tailDecodeMs: direct.ownerCosts
+          .filter((owner) => owner.mip >= tailMip)
+          .reduce((sum, owner) => sum + owner.decodeMs, 0),
+        delivery: await evaluator.deliveryHybrid({
+          product,
+          directory,
+          candidateBlocks: "bc-zstd.json",
+          tailMip
+        }),
+        evaluation,
+        high: donorRelativeAccept(evaluation, donor, request.semantic),
+        tailPerMipHigh:
+          evaluation.perMip && donor.perMip
+            ? Object.entries(evaluation.perMip)
+                .filter(([mip]) => Number(mip) >= tailMip)
+                .every(([mip, candidate]) =>
+                  donorRelativeAccept(candidate, donor.perMip[mip], request.semantic)
+                )
+            : null
+      };
+    }
+    await checkpoint();
   }
 } finally {
   await evaluator.close();

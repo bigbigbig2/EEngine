@@ -205,6 +205,77 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
       async identity() {
         return environment;
       },
+      async delivery({ product, directory, candidateBlocks = null, minimumMip = 0, maximumMip = null }) {
+        const job = resolve(directory);
+        const path = relative(local, job);
+        if (!path || path.startsWith("..") || isAbsolute(path))
+          throw new Error("Delivery job escapes evaluation root");
+        return page.evaluate(
+          async ({ base, bytes, candidateBlocks, minimumMip, maximumMip, identity }) => {
+            const { createGpuImageEvaluator } =
+              await import("/engine/tools/extreme-web-asset/gpu-evaluate.mjs");
+            const fresh = await createGpuImageEvaluator(evaluationDevice, identity);
+            try {
+              return candidateBlocks
+                ? await fresh.deliveryBlocks(new URL(candidateBlocks, base).href, minimumMip)
+                : await fresh.delivery(base, bytes.hash, bytes.length, maximumMip ?? Infinity);
+            } finally {
+              fresh.close();
+            }
+          },
+          {
+            base: new URL(
+              `/.local/extreme-web-asset/${path.replaceAll("\\", "/")}/directory.json`,
+              server.origin
+            ).href,
+            bytes: { hash: contentHash(product.bytes), length: product.bytes.length },
+            candidateBlocks,
+            minimumMip,
+            maximumMip,
+            identity: environment.evaluator
+          }
+        );
+      },
+      async deliveryHybrid({ product, directory, candidateBlocks, tailMip }) {
+        const path = relative(local, resolve(directory));
+        if (!path || path.startsWith("..") || isAbsolute(path))
+          throw new Error("Hybrid job escapes evaluation root");
+        return page.evaluate(
+          async ({ base, hash, length, candidateBlocks, tailMip, identity }) => {
+            const { createGpuImageEvaluator } =
+              await import("/engine/tools/extreme-web-asset/gpu-evaluate.mjs");
+            const fresh = await createGpuImageEvaluator(evaluationDevice, identity);
+            const started = performance.now();
+            try {
+              const tail = await fresh.deliveryBlocks(new URL(candidateBlocks, base).href, tailMip);
+              const refinement = await fresh.delivery(base, hash, length, tailMip);
+              return {
+                wallMs: performance.now() - started,
+                firstResidentMipMs: tail.firstResidentMipMs,
+                tail,
+                refinement,
+                uploadBytes: tail.uploadBytes + refinement.uploadBytes,
+                finalVram: tail.finalVram + refinement.finalVram,
+                scope:
+                  "Fresh owners, BC-ready independent tail pages first, then all unchanged AVIF refinement; no packed-tail runtime adoption or network latency simulation"
+              };
+            } finally {
+              fresh.close();
+            }
+          },
+          {
+            base: new URL(
+              `/.local/extreme-web-asset/${path.replaceAll("\\", "/")}/directory.json`,
+              server.origin
+            ).href,
+            hash: contentHash(product.bytes),
+            length: product.bytes.length,
+            candidateBlocks,
+            tailMip,
+            identity: environment.evaluator
+          }
+        );
+      },
       releaseJob(directory) {
         if (receiver) throw new Error("Cannot retire reference domains during GPU evaluation");
         const job = resolve(directory);
@@ -225,7 +296,14 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
           }
         }
       },
-      async evaluate({ product, directory, canonical, signal, candidateBlocks = null }) {
+      async evaluate({
+        product,
+        directory,
+        canonical,
+        signal,
+        candidateBlocks = null,
+        hybridTailMip = null
+      }) {
         signal?.throwIfAborted();
         const job = resolve(directory);
         const child = relative(local, job);
@@ -295,6 +373,25 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
         const quality = new ImageQualityMetrics(
           product.directory.logicalSemantic ?? product.directory.planes[0].semantic
         );
+        const mipMetrics = new Map();
+        const metricForMip = (mip) => {
+          let metric = mipMetrics.get(mip);
+          if (!metric) {
+            const quality = new ImageQualityMetrics(
+              product.directory.logicalSemantic ?? product.directory.planes[0].semantic
+            );
+            metric = {
+              quality,
+              exact: true,
+              ssim: new NativeSsimWindows(
+                (frames, width, height) => nativeSsimBatch(ffmpeg, frames, width, height),
+                (score, pixels) => quality.addPerceptual(score, pixels)
+              )
+            };
+            mipMetrics.set(mip, metric);
+          }
+          return metric;
+        };
         const ssim = new NativeSsimWindows(
           (frames, width, height) => nativeSsimBatch(ffmpeg, frames, width, height),
           (score, pixels) => quality.addPerceptual(score, pixels)
@@ -310,14 +407,20 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
             bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
           );
           const values = decodeMetricValues(chunk);
+          const mipMetric = metricForMip(chunk.mip);
           if (chunk.semantic === "exact-r") {
             for (let at = 0; at < values.length; at += 28) {
-              if (Math.round(reference[at] * 255) !== Math.round(values[at] * 255)) exact = false;
+              if (Math.round(reference[at] * 255) !== Math.round(values[at] * 255)) {
+                exact = false;
+                mipMetric.exact = false;
+              }
             }
           } else {
             quality.add(reference, values, chunk);
+            mipMetric.quality.add(reference, values, chunk);
             if (chunk.semantic.startsWith("color-")) {
               ssim.add(reference, values, chunk.width, chunk.height);
+              mipMetric.ssim.add(reference, values, chunk.width, chunk.height);
             }
           }
           expected.delete(name);
@@ -330,14 +433,46 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
             const candidateBytes = await readFile(resolve(job, candidateBlocks));
             evaluatedInputHash = contentHash(candidateBytes);
             observed = await page.evaluate(
-              async ({ url, hash, length }) =>
-                imageEvaluator.evaluateBlocks(url, hash, length, (chunk) => receiveImageMetricChunk(chunk)),
+              async ({ url, hash, length, hybridTailMip }) =>
+                imageEvaluator.evaluateBlocks(
+                  url,
+                  hash,
+                  length,
+                  (chunk) => receiveImageMetricChunk(chunk),
+                  hybridTailMip ?? 0
+                ),
               {
                 url: new URL(candidateBlocks, url(job)).href,
                 hash: evaluatedInputHash,
-                length: candidateBytes.length
+                length: candidateBytes.length,
+                hybridTailMip
               }
             );
+            if (hybridTailMip !== null) {
+              const refinement = await page.evaluate(
+                async ({ url, hash, length, maximumMip }) =>
+                  imageEvaluator.evaluate(
+                    url,
+                    hash,
+                    length,
+                    (chunk) => receiveImageMetricChunk(chunk),
+                    false,
+                    maximumMip
+                  ),
+                {
+                  url: url(job),
+                  hash: contentHash(product.bytes),
+                  length: product.bytes.length,
+                  maximumMip: hybridTailMip
+                }
+              );
+              observed.cost = {
+                tail: observed.cost,
+                refinement: refinement.cost,
+                scope:
+                  "BC-ready mip tail plus unchanged AVIF full-resolution refinement; metrics cover their disjoint union"
+              };
+            }
           } else {
             observed = await run(job, product.bytes, false);
           }
@@ -347,12 +482,24 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
         if (expected.size || failures.length)
           throw new Error("Incomplete GPU evaluation or browser errors: " + failures.join("\n"));
         ssim.flush();
+        const perMip = {};
+        for (const [mip, metric] of mipMetrics) {
+          metric.ssim.flush();
+          perMip[mip] = {
+            representation: "gpu-final",
+            identity: environment.evaluator,
+            inputHash: evaluatedInputHash,
+            hardSemantics: metric.exact,
+            metrics: metric.quality.vector()
+          };
+        }
         return {
           representation: "gpu-final",
           identity: environment.evaluator,
           inputHash: evaluatedInputHash,
           hardSemantics: exact,
           metrics: quality.vector(),
+          perMip,
           cost: { canonicalCold: referenceCosts.get(referenceIdentity), candidate: observed.cost }
         };
       },

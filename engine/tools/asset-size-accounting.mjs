@@ -121,7 +121,7 @@ export async function accountScene(
         evidence: "measured",
         asset: `mesh:${job.mesh}/primitive:${job.primitive}`,
         consumer: "Material Usage variant union",
-        reason: `${name} ${retained ? "retained because the material graph consumes it" : "removed at emission because no material consumer is live; authored LOD metric preserved"}`
+        reason: `${name} ${retained ? "retained because the material graph consumes it" : "removed from cook-domain identity, weld and LOD because no consumer is live"}`
       });
     }
     if (job.reused)

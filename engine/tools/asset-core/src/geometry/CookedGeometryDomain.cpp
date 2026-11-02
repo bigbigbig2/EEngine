@@ -1,0 +1,177 @@
+#include "eengine_asset/CookedGeometryDomain.h"
+#include "eengine_asset/OegPackCodec.h"
+
+#include <cstring>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+
+namespace eengine::asset {
+namespace {
+constexpr std::uint64_t kDomainCapacity = 512ull * 1024u * 1024u;
+
+struct DomainWriter {
+    std::ofstream output;
+    std::uint64_t written = 0u;
+    explicit DomainWriter(const std::string& path) : output(path, std::ios::binary | std::ios::trunc) {}
+    void Bytes(const void* bytes, std::size_t count) {
+        if (count > kDomainCapacity - written) throw std::runtime_error("Cooked domain exceeds capacity");
+        output.write(static_cast<const char*>(bytes), count);
+        if (!output) throw std::runtime_error("Cannot write cooked domain");
+        written += count;
+    }
+    void Word(std::uint32_t value) {
+        std::uint8_t bytes[4]; EncodeRecordV4(bytes, value); Bytes(bytes, 4u);
+    }
+    void Real(float value) {
+        std::uint32_t bits; std::memcpy(&bits, &value, 4u); Word(bits);
+    }
+    void Words(const std::vector<std::uint32_t>& values) {
+        if (values.size() >= kInvalidId) throw std::runtime_error("Cooked domain count exceeds u32");
+        Word(std::uint32_t(values.size()));
+        for (auto value : values) Word(value);
+    }
+};
+
+struct DomainReader {
+    std::ifstream input;
+    std::uint64_t remaining;
+    explicit DomainReader(const std::string& path) : input(path, std::ios::binary), remaining(std::filesystem::file_size(path)) {
+        if (remaining > kDomainCapacity) throw std::runtime_error("Cooked domain exceeds capacity");
+    }
+    void Bytes(void* bytes, std::size_t count) {
+        if (count > remaining) throw std::runtime_error("Truncated cooked domain");
+        input.read(static_cast<char*>(bytes), count);
+        if (!input) throw std::runtime_error("Cannot read cooked domain");
+        remaining -= count;
+    }
+    std::uint32_t Word() {
+        std::uint8_t bytes[4]; Bytes(bytes, 4u); std::uint32_t value; DecodeRecordV4(bytes, &value); return value;
+    }
+    float Real() {
+        const auto bits = Word(); float value; std::memcpy(&value, &bits, 4u); return value;
+    }
+    std::uint32_t Count(std::size_t stride) {
+        const auto count = Word();
+        if (count >= kInvalidId || std::uint64_t(count) * stride > remaining) throw std::runtime_error("Cooked domain count exceeds extent");
+        return count;
+    }
+    std::vector<std::uint32_t> Words() {
+        std::vector<std::uint32_t> values(Count(4u));
+        for (auto& value : values) value = Word();
+        return values;
+    }
+};
+}
+
+void WriteCookedGeometryDomain(const std::string& path, const CookedAssetV4& asset) {
+    DomainWriter file(path);
+    file.Bytes("OELOD001", 8u);
+    file.Bytes(asset.assetId.data(), 32u); file.Bytes(asset.recipeHash.data(), 32u);
+    for (float value : asset.boundsSphere) file.Real(value);
+    for (float value : asset.boundsMin) file.Real(value);
+    for (float value : asset.boundsMax) file.Real(value);
+    file.Word(asset.sourceTriangleCount); file.Word(asset.leafMeshletCount); file.Word(asset.totalMeshletCount);
+    file.Words(asset.rootNodeIndices);
+    file.Word(std::uint32_t(asset.hierarchy.size()));
+    for (const auto& node : asset.hierarchy) {
+        std::uint8_t bytes[48]; EncodeRecordV4(bytes, node); file.Bytes(bytes, sizeof(bytes));
+    }
+    file.Word(std::uint32_t(asset.vertexFormats.size()));
+    for (const auto& format : asset.vertexFormats) {
+        std::uint8_t bytes[16]; EncodeRecordV4(bytes, format); file.Bytes(bytes, sizeof(bytes));
+    }
+    file.Word(std::uint32_t(asset.groups.size()));
+    for (const auto& group : asset.groups) {
+        file.Word(group.flags); file.Word(group.lodLevel); file.Word(group.localStableId);
+        file.Word(std::uint32_t(group.bytes.size())); file.Bytes(group.bytes.data(), group.bytes.size());
+        file.Words(group.stablePrimitiveIds); file.Words(group.sourceVertexIds);
+    }
+}
+
+CookedAssetV4 ReadCookedGeometryDomain(const std::string& path) {
+    DomainReader file(path);
+    char magic[8]; file.Bytes(magic, 8u);
+    if (std::memcmp(magic, "OELOD001", 8u)) throw std::runtime_error("Invalid cooked domain version");
+    CookedAssetV4 asset;
+    file.Bytes(asset.assetId.data(), 32u); file.Bytes(asset.recipeHash.data(), 32u);
+    for (float& value : asset.boundsSphere) value = file.Real();
+    for (float& value : asset.boundsMin) value = file.Real();
+    for (float& value : asset.boundsMax) value = file.Real();
+    asset.sourceTriangleCount = file.Word(); asset.leafMeshletCount = file.Word(); asset.totalMeshletCount = file.Word();
+    asset.rootNodeIndices = file.Words();
+    asset.hierarchy.resize(file.Count(48u));
+    for (auto& node : asset.hierarchy) {
+        std::uint8_t bytes[48]; file.Bytes(bytes, sizeof(bytes)); DecodeRecordV4(bytes, &node);
+    }
+    const auto formats = file.Count(16u);
+    if (formats > 255u) throw std::runtime_error("Cooked domain format capacity exceeded");
+    asset.vertexFormats.resize(formats);
+    for (auto& format : asset.vertexFormats) {
+        std::uint8_t bytes[16]; file.Bytes(bytes, sizeof(bytes)); DecodeRecordV4(bytes, &format);
+        if (!IsGeometryVertexFormatV4(format)) throw std::runtime_error("Cooked domain vertex format is invalid");
+    }
+    asset.groups.resize(file.Count(20u));
+    for (auto& group : asset.groups) {
+        group.flags = file.Word();
+        const auto lod = file.Word();
+        if (lod > 255u) throw std::runtime_error("Cooked domain LOD capacity exceeded");
+        group.lodLevel = std::uint8_t(lod); group.localStableId = file.Word();
+        group.bytes.resize(file.Count(1u)); file.Bytes(group.bytes.data(), group.bytes.size());
+        group.stablePrimitiveIds = file.Words(); group.sourceVertexIds = file.Words();
+    }
+    if (file.remaining || asset.groups.empty() || asset.hierarchy.empty() || asset.rootNodeIndices.empty())
+        throw std::runtime_error("Cooked domain is incomplete or has trailing bytes");
+    if (!asset.sourceTriangleCount || !asset.leafMeshletCount || asset.leafMeshletCount > asset.totalMeshletCount ||
+        asset.groups.size() >= (1u << 24u)) throw std::runtime_error("Cooked domain count is invalid");
+    for (float value : asset.boundsSphere) if (!std::isfinite(value)) throw std::runtime_error("Nonfinite cooked domain bounds");
+    if (asset.boundsSphere[3] < 0.0f) throw std::runtime_error("Invalid cooked domain sphere radius");
+    for (unsigned axis = 0u; axis < 3u; ++axis) {
+        if (!std::isfinite(asset.boundsMin[axis]) || !std::isfinite(asset.boundsMax[axis]) || asset.boundsMin[axis] > asset.boundsMax[axis])
+            throw std::runtime_error("Invalid cooked domain bounds");
+    }
+    for (auto root : asset.rootNodeIndices) if (root >= asset.hierarchy.size()) throw std::runtime_error("Cooked domain root is out of bounds");
+    for (const auto& node : asset.hierarchy) {
+        const auto packed = node.packedNodeData;
+        const auto begin = IsGroupLeafV4(packed) ? (packed >> 1u) & 0x00ffffffu : (packed >> 1u) & 0x07ffffffu;
+        const auto count = IsGroupLeafV4(packed) ? 1u : packed >> 28u;
+        const auto size = IsGroupLeafV4(packed) ? asset.groups.size() : asset.hierarchy.size();
+        if (!count || begin >= size || count > size - begin) throw std::runtime_error("Cooked domain hierarchy edge is out of bounds");
+    }
+    std::uint64_t meshlets = 0u, leafMeshlets = 0u;
+    for (std::size_t id = 0u; id < asset.groups.size(); ++id) {
+        const auto& group = asset.groups[id];
+        if (group.localStableId != id || group.bytes.size() < 64u || group.bytes.size() > kGeometryPageBytesV4)
+            throw std::runtime_error("Cooked domain group extent is invalid");
+        GroupHeaderV4 header{}; DecodeRecordV4(group.bytes.data(), &header);
+        if (header.payloadBytes != group.bytes.size() || header.vertexFormatId >= asset.vertexFormats.size() ||
+            header.lodLevel != group.lodLevel || !header.meshletCount || header.meshletCount > 128u ||
+            header.meshletHeaderOffset < 64u || header.meshletHeaderOffset > group.bytes.size() ||
+            std::uint64_t(header.meshletHeaderOffset) + header.meshletCount * layout_v4::meshletHeaderBytes > group.bytes.size())
+            throw std::runtime_error("Cooked domain group metadata is invalid");
+        std::uint64_t triangles = 0u, vertices = 0u;
+        for (std::uint32_t local = 0u; local < header.meshletCount; ++local) {
+            MeshletHeaderV4 meshlet{};
+            DecodeRecordV4(group.bytes.data() + header.meshletHeaderOffset + local * layout_v4::meshletHeaderBytes, &meshlet);
+            ++meshlets;
+            if (meshlet.refineGroupId == kInvalidId) ++leafMeshlets;
+            if (!meshlet.vertexCount || !meshlet.triangleCount || meshlet.vertexCount > 128u || meshlet.triangleCount > 128u ||
+                (meshlet.refineGroupId != kInvalidId && meshlet.refineGroupId >= asset.groups.size()) ||
+                std::uint64_t(meshlet.triangleByteOffset) + meshlet.triangleCount * 3u > group.bytes.size() ||
+                std::uint64_t(meshlet.vertexByteOffset) + GeometryVertexPayloadBytes(meshlet.vertexCount, asset.vertexFormats[header.vertexFormatId]) > group.bytes.size())
+                throw std::runtime_error("Cooked domain meshlet extent is invalid");
+            for (std::uint32_t corner = 0u; corner < meshlet.triangleCount * 3u; ++corner)
+                if (group.bytes[meshlet.triangleByteOffset + corner] >= meshlet.vertexCount)
+                    throw std::runtime_error("Cooked domain local index is invalid");
+            triangles += meshlet.triangleCount; vertices += meshlet.vertexCount;
+        }
+        if (triangles != group.stablePrimitiveIds.size() || vertices != group.sourceVertexIds.size())
+            throw std::runtime_error("Cooked domain source correspondence is incomplete");
+    }
+    if (meshlets != asset.totalMeshletCount || leafMeshlets != asset.leafMeshletCount)
+        throw std::runtime_error("Cooked domain meshlet counts disagree with payload");
+    return asset;
+}
+
+}  // namespace eengine::asset

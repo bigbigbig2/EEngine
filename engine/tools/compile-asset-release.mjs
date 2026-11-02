@@ -7,7 +7,7 @@ import {
   contentHash,
   hashFile
 } from "./asset-compiler-store.mjs";
-import { planAssetRelease } from "./asset-package-planner.mjs";
+import { planAssetRelease, imageBootstrapPayloads } from "./asset-package-planner.mjs";
 import { compileMaterialProduct, productBytes } from "../.test-dist/assets/MaterialProduct.js";
 import { writeInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
 import { MemoryRangeReadablePackV5, openOegPackV5 } from "../.test-dist/assets/OegPackV5.js";
@@ -40,6 +40,11 @@ export async function compileAssetRelease({
     blobs.push({ ...blob, kind, priority, affinity: affinity ?? id, order, decodedBytes });
     return id;
   };
+  const layout = (id, hints) =>
+    Object.assign(
+      blobs.findLast((blob) => blob.id === id),
+      hints
+    );
   const geometry = [],
     geometryBounds = [];
   for (const sourcePack of compiled.scene.packs) {
@@ -63,7 +68,10 @@ export async function compileAssetRelease({
       const pack = await openOegPackV5(new MemoryRangeReadablePackV5(prefix));
       geometryBounds.push(pack.assets.map((asset) => ({ min: asset.boundsMin, max: asset.boundsMax })));
       const metadata = await put(prefix, "geometry-metadata", 0);
+      const dependencyGroup = `geometry/${pack.header.productId}`;
+      layout(metadata, { dependencyGroup, firstUseClass: 1 });
       const pages = [];
+      const bootstrap = [];
       for (let pageId = 0; pageId < pack.pages.length; pageId++) {
         const page = pack.pages[pageId],
           affinity = `${pack.header.productId}/${pageId}`;
@@ -72,6 +80,9 @@ export async function compileAssetRelease({
           q = await read(page.query.offset, page.query.encodedBytes);
         const geometryId = await put(g, "geometry", priority, affinity, 0, page.geometry.decodedBytes);
         const queryId = await put(q, "query", priority, affinity, 1, page.query.decodedBytes);
+        layout(geometryId, { dependencyGroup, accessUnit: affinity, firstUseClass: priority === 0 ? 2 : 5 });
+        layout(queryId, { dependencyGroup, accessUnit: affinity, firstUseClass: priority === 0 ? 2 : 5 });
+        if (priority === 0) bootstrap.push(geometryId, queryId);
         if (geometryId !== page.geometry.blobId || queryId !== page.query.blobId)
           throw new Error("Native block digest mismatch");
         pages.push({ geometry: geometryId, query: queryId });
@@ -90,6 +101,7 @@ export async function compileAssetRelease({
           0
         )
       );
+      layout(geometry.at(-1), { dependencyGroup, firstUseClass: 0, dependencies: [metadata, ...bootstrap] });
     } finally {
       await file.close();
     }
@@ -101,20 +113,27 @@ export async function compileAssetRelease({
     if (directory.schemaVersion !== 5 || contentHash(bytes) !== product.identity)
       throw new Error("Image compiler product changed");
     const id = await put(bytes, "image-product", 0);
+    const dependencyGroup = `image/${id}`,
+      bootstrap = [],
+      firstUse = imageBootstrapPayloads(directory);
     images.push(id);
     for (const item of directory.items) {
+      const isBootstrap = firstUse.has(item.sha256);
       const payload = await readFile(join(product.directory, `${item.sha256}.blob`));
       if (payload.length !== item.bytes || contentHash(payload) !== item.sha256)
         throw new Error("Image compiler payload changed");
-      await put(
+      const payloadId = await put(
         payload,
         item.kind === "exact" ? "exact-alpha" : "image",
-        directory.planes[item.plane].mode === "resident" || item.mip >= directory.mipCount - 4 ? 0 : 1,
+        isBootstrap ? 0 : 1,
         `${id}/${item.mip}/${item.x}/${item.y}`,
         item.kind === "exact" ? 1 : 0,
         item.decodedBytes
       );
+      layout(payloadId, { dependencyGroup, firstUseClass: isBootstrap ? 2 : 5 });
+      if (isBootstrap) bootstrap.push(payloadId);
     }
+    layout(id, { dependencyGroup, firstUseClass: 0, dependencies: bootstrap });
   }
   const materialInputs = offlineMaterialInputs(catalog.document);
   const sourceMaterials = preparedMaterials ?? materialInputs.materials;
@@ -127,19 +146,27 @@ export async function compileAssetRelease({
     return typeof id === "string" ? id : id.get(decode);
   });
   const materialId = await put(Buffer.from(productBytes(material)), "material", 0);
+  layout(materialId, { dependencyGroup: "scene-root", firstUseClass: 1, dependencies: images });
   const models = [],
     modelIds = new Map(),
     groups = new Map(),
     bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-  for (let index = 0; index < compiled.scene.instances.length; index++) {
-    const instance = compiled.scene.instances[index],
-      reference = compiled.scene.assets[instance.asset];
+  for (let index = 0; index < compiled.modelPlacements.length; index++) {
+    const instance = compiled.modelPlacements[index],
+      prototype = compiled.prototypes[instance.prototype],
+      references = prototype.domains.map((domain) => compiled.scene.assets[domain.asset]);
+    if (new Set(references.map((reference) => reference.pack)).size !== 1)
+      throw new Error("Prototype crosses geometry products");
+    const bindings = [...new Set(prototype.domains.map((domain) => materialMap.get(domain.material)))];
     const model = {
-      schema: "eengine-model-product-v1",
-      geometry: geometry[reference.pack],
-      asset: reference.assetRecordIndex,
-      material: materialMap.get(compiled.instanceMaterials[index]),
-      profile: compiled.instanceProfiles[index]
+      schema: "eengine-model-product-v2",
+      geometry: geometry[references[0].pack],
+      materials: bindings,
+      domains: prototype.domains.map((domain, slot) => ({
+        asset: references[slot].assetRecordIndex,
+        slot: bindings.indexOf(materialMap.get(domain.material)),
+        source: domain.sourcePrimitive
+      }))
     };
     const key = canonicalJson(model);
     let modelIndex = modelIds.get(key);
@@ -147,6 +174,11 @@ export async function compileAssetRelease({
       modelIndex = models.length;
       modelIds.set(key, modelIndex);
       models.push(await put(Buffer.from(key), "model", 0));
+      layout(models.at(-1), {
+        dependencyGroup: blobs.find((blob) => blob.id === model.geometry).dependencyGroup,
+        firstUseClass: 0,
+        dependencies: [model.geometry, materialId]
+      });
     }
     // Spatial partition affects directory/locality only, never source matrix bits.
     const coords = instance.transform.slice(12, 15).map((value) => Math.floor(value / 64));
@@ -157,8 +189,15 @@ export async function compileAssetRelease({
     let group = groups.get(groupKey);
     if (!group) groups.set(groupKey, (group = { key: cell, model: modelIndex, rows: [] }));
     const worldBounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-    const localBounds = geometryBounds[reference.pack][reference.assetRecordIndex],
-      m = instance.transform;
+    const localBounds = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+    for (const reference of references) {
+      const domainBounds = geometryBounds[reference.pack][reference.assetRecordIndex];
+      for (let axis = 0; axis < 3; axis++) {
+        localBounds.min[axis] = Math.min(localBounds.min[axis], domainBounds.min[axis]);
+        localBounds.max[axis] = Math.max(localBounds.max[axis], domainBounds.max[axis]);
+      }
+    }
+    const m = instance.transform;
     for (let corner = 0; corner < 8; corner++) {
       const p = [0, 1, 2].map((axis) => (corner & (1 << axis) ? localBounds.max : localBounds.min)[axis]);
       for (let axis = 0; axis < 3; axis++) {
@@ -203,9 +242,11 @@ export async function compileAssetRelease({
         matrices,
         flags: Uint32Array.from(rows, (row) => row.flags)
       });
+      const blob = await put(bytes, "instance", 1, `cell/${group.key}`);
+      layout(blob, { spatialKey: group.key, dependencyGroup: `cell/${group.key}`, firstUseClass: 4 });
       blocks.push({
         model: group.model,
-        blob: await put(bytes, "instance", 1, `cell/${group.key}`),
+        blob,
         count: rows.length
       });
     }
@@ -218,6 +259,12 @@ export async function compileAssetRelease({
       1,
       `cell/${key}`
     );
+    layout(id, {
+      spatialKey: key,
+      dependencyGroup: `cell/${key}`,
+      firstUseClass: 3,
+      dependencies: blocks.map((block) => block.blob)
+    });
     cellEntries.push({
       key,
       blob: id,
@@ -237,7 +284,7 @@ export async function compileAssetRelease({
     models,
     cellPages,
     cellCount: cellEntries.length,
-    placements: compiled.scene.instances.length,
+    placements: compiled.modelPlacements.length,
     sourcePlacements: catalog.placements.length,
     sourceTriangles: compiled.sourceTriangles,
     bounds,
@@ -255,6 +302,11 @@ export async function compileAssetRelease({
     evidence: { qualityEvaluated, cookMode: qualityEvaluated ? "search" : "fixed", runtimeGeometryCook: 0 }
   };
   const scene = await put(Buffer.from(canonicalJson(sceneProduct)), "scene", 0);
+  layout(scene, {
+    dependencyGroup: "scene-root",
+    firstUseClass: 0,
+    dependencies: [materialId, ...cellPages]
+  });
   for (const task of catalog.tasks) await catalog.assertSnapshot(task);
   await catalog.assertPlacements();
   const result = await planAssetRelease({

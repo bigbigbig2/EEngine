@@ -185,6 +185,19 @@ void GenerateCanonicalNormalsV4(MaterialDomain& domain) {
 
 void FinalizeCanonicalGeometryAssetV4(CanonicalGeometryAsset& asset) {
     if (asset.domains.empty()) throw std::runtime_error("canonical geometry asset has no domains");
+    const CanonicalVertex defaults;
+    for (auto& domain : asset.domains) {
+        domain.emissionMask &= domain.attributeMask;
+        // Full-record meshopt welds must not observe authored-only padding/data.
+        for (auto& vertex : domain.vertices) {
+            if (!(domain.attributeMask & kAttributeTangent)) std::copy_n(defaults.tangent, 4u, vertex.tangent);
+            if (!(domain.attributeMask & kAttributeUv0)) std::copy_n(defaults.uv0, 2u, vertex.uv0);
+            if (!(domain.attributeMask & kAttributeUv1)) std::copy_n(defaults.uv1, 2u, vertex.uv1);
+            if (!(domain.attributeMask & kAttributeColor)) std::copy_n(defaults.color, 4u, vertex.color);
+        }
+        if (!(domain.attributeMask & kAttributeUv0)) domain.uvWeights[0] = domain.uvWeights[1] = 0.0f;
+        if (!(domain.attributeMask & kAttributeUv1)) domain.uvWeights[2] = domain.uvWeights[3] = 0.0f;
+    }
     float minimum[3] = {
         std::numeric_limits<float>::infinity(),
         std::numeric_limits<float>::infinity(),

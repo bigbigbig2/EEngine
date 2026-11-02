@@ -248,20 +248,25 @@ std::uint32_t MaterialFlags(const cgltf_material* material) {
     return flags;
 }
 
-MaterialDomain DecodePrimitive(const cgltf_data& data, const cgltf_primitive& primitive) {
+MaterialDomain DecodePrimitive(const cgltf_data& data, const cgltf_primitive& primitive, const GltfImportSelection& selection) {
     if (primitive.type != cgltf_primitive_type_triangles) throw std::runtime_error("OEG V3 accepts triangle primitives only");
     const cgltf_accessor* position = FindAttribute(primitive, cgltf_attribute_type_position);
     if (!position || position->count < 3u || position->count >= kInvalidId) throw std::runtime_error("glTF primitive POSITION count is invalid");
     const cgltf_accessor* normal = FindAttribute(primitive, cgltf_attribute_type_normal);
-    const cgltf_accessor* tangent = FindAttribute(primitive, cgltf_attribute_type_tangent);
-    const cgltf_accessor* uv0 = FindAttribute(primitive, cgltf_attribute_type_texcoord, 0);
-    const cgltf_accessor* uv1 = FindAttribute(primitive, cgltf_attribute_type_texcoord, 1);
-    const cgltf_accessor* color = FindAttribute(primitive, cgltf_attribute_type_color, 0);
+    const auto live = [&](std::uint32_t bit) { return selection.cookMask == kInvalidId || (selection.cookMask & bit); };
+    const cgltf_accessor* tangent = live(kAttributeTangent) ? FindAttribute(primitive, cgltf_attribute_type_tangent) : nullptr;
+    const cgltf_accessor* uv0 = live(kAttributeUv0) ? FindAttribute(primitive, cgltf_attribute_type_texcoord, 0) : nullptr;
+    const cgltf_accessor* uv1 = live(kAttributeUv1) ? FindAttribute(primitive, cgltf_attribute_type_texcoord, 1) : nullptr;
+    const cgltf_accessor* color = live(kAttributeColor) ? FindAttribute(primitive, cgltf_attribute_type_color, 0) : nullptr;
 
     MaterialDomain domain;
     domain.materialId = 0u;
     domain.meshletFlags = MaterialFlags(primitive.material);
-    if (const auto* m = primitive.material) {
+    if (selection.cookMask != kInvalidId) {
+        if ((selection.cookMask & 3u) != 3u || (selection.cookMask & ~63u)) throw std::runtime_error("Invalid cook-live attribute mask");
+        domain.normalUvSet = selection.normalUvSet;
+        std::copy(selection.uvWeights.begin(), selection.uvWeights.end(), domain.uvWeights);
+    } else if (const auto* m = primitive.material) {
         const auto uvSet = [](const cgltf_texture_view& slot) {
             return slot.has_transform && slot.transform.has_texcoord ? slot.transform.texcoord : slot.texcoord;
         };
@@ -609,10 +614,19 @@ ImportedSceneV4 ImportGltfCanonical(const std::string& path, GltfImportSelection
             const auto& primitive = mesh.primitives[p];
             if (primitive.targets_count || primitive.has_draco_mesh_compression) throw std::runtime_error("Unsupported static primitive deformation/compression");
             LoadAccessor(data, primitive.indices, path);
-            for (std::size_t a = 0u; a < primitive.attributes_count; ++a) LoadAccessor(data, primitive.attributes[a].data, path);
+            for (std::size_t a = 0u; a < primitive.attributes_count; ++a) {
+                const auto& attribute = primitive.attributes[a];
+                std::uint32_t bit = 0u;
+                if (attribute.type == cgltf_attribute_type_position) bit = kAttributePosition;
+                if (attribute.type == cgltf_attribute_type_normal) bit = kAttributeNormal;
+                if (attribute.type == cgltf_attribute_type_tangent) bit = kAttributeTangent;
+                if (attribute.type == cgltf_attribute_type_texcoord && attribute.index <= 1) bit = attribute.index ? kAttributeUv1 : kAttributeUv0;
+                if (attribute.type == cgltf_attribute_type_color && attribute.index == 0) bit = kAttributeColor;
+                if (selection.cookMask == kInvalidId || (selection.cookMask & bit)) LoadAccessor(data, attribute.data, path);
+            }
             CanonicalGeometryAsset asset;
             asset.sourceName = (mesh.name ? mesh.name : "mesh") + std::string(":") + std::to_string(p);
-            asset.domains.push_back(DecodePrimitive(data, primitive));
+            asset.domains.push_back(DecodePrimitive(data, primitive, selection));
             if (selection.emissionMask != kInvalidId) {
                 if ((selection.emissionMask & 3u) != 3u || (selection.emissionMask & ~63u)) throw std::runtime_error("Invalid geometry emission mask");
                 asset.domains.back().emissionMask = std::uint16_t(selection.emissionMask);

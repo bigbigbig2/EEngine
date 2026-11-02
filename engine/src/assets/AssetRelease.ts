@@ -200,6 +200,72 @@ export class AssetRelease {
       new TextDecoder("utf-8", { fatal: true }).decode(await this.read(id, maxBytes, signal))
     ) as T;
   }
+  /** Cold activation only: exact adjacent spans share one Range request. No
+   * overfetch/cache and no per-frame work. At most 64 blobs / 8MiB per batch. */
+  async readMany(
+    ids: readonly string[],
+    signal?: AbortSignal
+  ): Promise<ReadonlyMap<string, Uint8Array<ArrayBuffer>>> {
+    this.#abort.signal.throwIfAborted();
+    signal?.throwIfAborted();
+    if (ids.length > 64) {
+      throw new RangeError("Release read batch exceeds 64 blobs");
+    }
+    const locations: ReleaseBlobLocation[] = [];
+    let totalBytes = 0;
+    for (const id of new Set(ids)) {
+      const location = await this.location(id, signal);
+      totalBytes += location.bytes;
+      if (totalBytes > 8 * 1024 ** 2) {
+        throw new RangeError("Release read batch exceeds 8MiB");
+      }
+      locations.push(location);
+    }
+    locations.sort(
+      (a, b) =>
+        a.uri.localeCompare(b.uri) ||
+        (BigInt(a.offset) < BigInt(b.offset) ? -1 : BigInt(a.offset) > BigInt(b.offset) ? 1 : 0)
+    );
+    const result = new Map<string, Uint8Array<ArrayBuffer>>();
+    for (let first = 0; first < locations.length;) {
+      const begin = locations[first]!;
+      let last = first + 1;
+      let bytes = begin.bytes;
+      while (
+        last < locations.length &&
+        locations[last]!.uri === begin.uri &&
+        BigInt(locations[last]!.offset) === BigInt(begin.offset) + BigInt(bytes)
+      ) {
+        bytes += locations[last]!.bytes;
+        last++;
+      }
+      await this.#io(
+        async (bounded) => {
+          const payload = new Uint8Array(
+            await new HttpRangeReadablePackV5(begin.uri).read(BigInt(begin.offset), bytes, bounded)
+          );
+          this.#reads++;
+          this.#fetchedBytes += payload.length;
+          for (let index = first; index < last; index++) {
+            const location = locations[index]!;
+            const offset = Number(BigInt(location.offset) - BigInt(begin.offset));
+            const view = payload.subarray(offset, offset + location.bytes);
+            if ((await imageTextureHash(view)) !== location.id) {
+              throw new Error("Release batch blob hash mismatch");
+            }
+            bounded.throwIfAborted();
+            result.set(location.id, view);
+          }
+        },
+        signal,
+        bytes
+      );
+      first = last;
+    }
+    this.#abort.signal.throwIfAborted();
+    signal?.throwIfAborted();
+    return result;
+  }
   evidence() {
     return {
       reads: this.#reads,

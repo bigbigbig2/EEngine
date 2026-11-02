@@ -21,8 +21,10 @@ import { AssetCompilerStore } from "../../tools/asset-compiler-store.mjs";
 import {
   planAssetRelease,
   verifyAssetRelease,
-  collectReleaseGarbage
+  collectReleaseGarbage,
+  imageBootstrapPayloads
 } from "../../tools/asset-package-planner.mjs";
+import { ImageTexturePages } from "../../.test-dist/assets/ImageTexturePages.js";
 import { ReusableGeometryProducts } from "../../.test-dist/assets/geometry-product/ReusableGeometryProducts.js";
 import { MemoryWebGeometryPageSpillStoreV1 } from "../../.test-dist/assets/geometry-product/WebGeometryPageSpillStoreV1.js";
 import { streamingProductFixture } from "../helpers/geometry-product-fixture.mjs";
@@ -302,4 +304,126 @@ test("global planner verifies closure, repacks without changing blobs, retains o
   bytes[0] ^= 1;
   await writeFile(shard, bytes);
   await assert.rejects(verifyAssetRelease(output), /hash/);
+});
+
+test("access-aware layout is deterministic, closes bootstrap dependencies and keeps bounded geometry/query units adjacent", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "eengine-locality-")),
+    store = new AssetCompilerStore(join(directory, "cas")),
+    blobs = [];
+  async function put(name, bytes, hints) {
+    const path = join(directory, name);
+    await writeFile(path, bytes);
+    const blob = { ...(await store.put(path)), ...hints };
+    blobs.push(blob);
+    return blob.id;
+  }
+  const dependency = await put("first-use", Buffer.alloc(100, 99), { kind: "image", priority: 1 });
+  const material = await put(
+    "material",
+    JSON.stringify({ schema: "eengine-material-product-v1", bindings: [] }),
+    { kind: "material", priority: 1, dependencies: [dependency] }
+  );
+  const scene = await put(
+    "scene",
+    JSON.stringify({ schema: "eengine-scene-product-v1", material, images: [], models: [], cellPages: [] }),
+    { kind: "scene", priority: 0, dependencies: [material] }
+  );
+  const pairs = [];
+  for (let pair = 0; pair < 3; pair++) {
+    const ids = [];
+    for (let side = 0; side < 2; side++)
+      ids.push(
+        await put(`pair-${pair}-${side}`, Buffer.alloc(300, pair * 2 + side), {
+          kind: side ? "query" : "geometry",
+          priority: 1,
+          dependencyGroup: "prototype",
+          affinity: `page-${pair}`,
+          accessUnit: `page-${pair}`,
+          firstUseClass: 5,
+          order: side
+        })
+      );
+    pairs.push(ids);
+  }
+  const plan = (name, input, trace = []) =>
+    planAssetRelease({
+      output: join(directory, name),
+      store,
+      blobs: input,
+      scene,
+      shardBytes: 1400,
+      trace
+    });
+  const a = await plan("a", blobs),
+    b = await plan("b", [...blobs].reverse()),
+    traced = await plan("trace", blobs, [pairs[2][0], pairs[0][0], pairs[1][0]]);
+  assert.equal(a.root.releaseId, b.root.releaseId, "enumeration order cannot affect fallback layout");
+  assert.notEqual(a.root.releaseId, traced.root.releaseId);
+  assert.equal(a.root.scene, traced.root.scene);
+  assert.deepEqual(
+    a.rows.map((row) => row.id),
+    traced.rows.map((row) => row.id)
+  );
+  for (const release of [a, traced]) {
+    for (const id of [material, dependency])
+      assert.equal(release.rows.find((row) => row.id === id).priority, 0);
+    for (const [geometry, query] of pairs) {
+      const g = release.rows.find((row) => row.id === geometry),
+        q = release.rows.find((row) => row.id === query);
+      assert.equal(g.uri, q.uri);
+      assert.equal(BigInt(g.offset) + BigInt(g.bytes), BigInt(q.offset));
+    }
+    assert.ok(release.shards.every((shard) => shard.bytes <= 1400));
+    for (const card of release.layoutCosts) {
+      if (card.selected === "dependency-locality" && release === a)
+        assert.ok(card.local.accessRuns <= card.affinity.accessRuns);
+    }
+  }
+});
+
+test("image bootstrap closure covers the actual complete protected NPOT tail and all resident exact planes", async () => {
+  const inputs = [];
+  for (let mip = 0; mip < 8; mip++) {
+    const width = Math.max(1, Math.floor(131 / 2 ** mip)),
+      height = Math.max(1, Math.floor(67 / 2 ** mip)),
+      rgba = Uint8Array.from({ length: width * height * 4 }, (_, index) => (index * 17 + mip * 19) % 256);
+    inputs.push({ width, height, rgba });
+  }
+  const product = await cookImageTexture(
+    {
+      semantic: "color-rgba",
+      quality: "high",
+      mode: "virtual",
+      mips: "provided",
+      toolHash: "b".repeat(64),
+      inputs,
+      exactCoverage: inputs,
+      cellSize: 128
+    },
+    {
+      imageCodec: "png",
+      encodeAvif: async (input) => input.rgba,
+      put: async (id) => id
+    }
+  );
+  const directory = product.directory,
+    pages = new ImageTexturePages(directory),
+    expected = new Set(
+      directory.items
+        .filter((item) => directory.planes[item.plane].mode === "resident")
+        .map((item) => item.sha256)
+    );
+  assert.equal(pages.tail(0).first, 2);
+  for (const level of pages.tail(0).levels)
+    for (const id of level.page.owners) expected.add(directory.items[id].sha256);
+  const actual = imageBootstrapPayloads(directory);
+  assert.deepEqual(actual, expected);
+  assert.ok(
+    directory.items.some((item) => item.plane === 0 && item.mip === 2 && actual.has(item.sha256)),
+    "last-four-mip heuristic misses the largest protected level"
+  );
+  assert.ok(
+    directory.items.some((item) => item.plane === 0 && item.mip === 0 && !actual.has(item.sha256)),
+    "refinement must not be promoted to bootstrap"
+  );
 });

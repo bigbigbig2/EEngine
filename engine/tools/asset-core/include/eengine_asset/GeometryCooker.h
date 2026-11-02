@@ -25,8 +25,8 @@ struct MaterialDomain {
     std::uint32_t materialId = kInvalidId;
     std::uint32_t meshletFlags = kMeshletOpaque | kMeshletCastsShadow;
     std::uint16_t attributeMask = kAttributePosition | kAttributeNormal;
-    // LOD construction still sees all authored attributes. Only final streams
-    // are eliminated, after their actual material consumers are known.
+    // attributeMask is cook-live (runtime + required LOD/topology inputs).
+    // Authored-only fields use CanonicalVertex defaults before hashing/welding.
     std::uint16_t emissionMask = 0xffffu;
     // Cook-only appearance metadata, included in canonical content identity.
     std::int32_t normalUvSet = -1;
@@ -144,7 +144,11 @@ struct GltfImportSelection {
     std::uint32_t primitive = kInvalidId;
     bool prototypeOnly = false;
     bool canonicalInput = false;
+    bool domainList = false;
     std::uint32_t emissionMask = kInvalidId;
+    std::uint32_t cookMask = kInvalidId;
+    std::int32_t normalUvSet = -1;
+    std::array<float, 4> uvWeights{0.1f, 0.1f, 0.1f, 0.1f};
 };
 
 /** Metadata and instance accessors only; geometry views are described as spans. */

@@ -336,7 +336,7 @@ export async function runAssetReleaseSharingGpu() {
     const ids = cells.flatMap((cell) => content.placements(cell.key).map((placement) => placement.sourceId));
     assert.deepEqual(
       ids.slice().sort((a, b) => a - b),
-      [0, 1, 2, 3, 4, 5]
+      [0, 1, 2]
     );
     const query = renderer._publications.get(scene).products[0].retainQueryGeometry(undefined, 4096);
     for (const cell of cells) content.deactivateCell(cell.key);
@@ -344,7 +344,8 @@ export async function runAssetReleaseSharingGpu() {
     assert.equal(query.valid, true);
     query.release();
     return {
-      placements: 6,
+      placements: 3,
+      physicalDomainRows: 6,
       models: state.contents,
       geometryAdmissions: state.admissions,
       sharedGeometryProducts: state.sharedGeometryProducts,

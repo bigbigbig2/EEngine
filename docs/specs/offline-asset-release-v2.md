@@ -6,6 +6,7 @@ verifies:
     - engine/tools/compile-asset-release.mjs
     - engine/tools/compose-asset-releases.mjs
     - engine/tools/asset-package-planner.mjs
+    - engine/tools/repack-asset-release.mjs
     - engine/tools/asset-release-accounting.mjs
     - engine/tools/verify-offline-scene.mjs
     - engine/src/assets/AssetRelease.ts
@@ -29,7 +30,7 @@ verifies:
 
 唯一可变入口`release.json`采用`eengine-asset-release-v2`与profile `exact-soa4-query4-image5-scene1`，含scene BlobID、最多256个locator页、blobCount与qualityEvaluated。根≤128KiB。locator页由BlobID前2个hex分区，各≤4096项/512KiB。二进制页采用OELC1；解析后保持`id/bytes/decodedBytes/kind/kinds/priority/uri/offset/objectBytes`视图。页长为`32 + 40*shardCount + 64*blobCount`：32B头含magic/version/counts与保留零，40B shard行含完整SHA256与u64 objectBytes；64B blob行含SHA256、u64 offset、u32 shardIndex/encodedBytes/decodedBytes/kindMask、u16 primaryKind、u8 priority与保留零。shard表及blob表严格按hash排序、拒绝重复/越界/未知kind/非法保留位。URI由完整shard hash导出，不在每行重复。Runtime继续使用BigInt，不把u64身份域降为Number。旧V1 JSON locator重新发布或Cook，不提供生产兼容reader。每个shard无重叠、无未归属尾部，完整hash与typed依赖在root切换前验证。
 
-Planner先按bootstrap/stream与affinity hash前1个hex形成最多32个桶；桶内按affinity、order、BlobID稳定排序，再形成默认≤16MiB、允许1KiB～64MiB的shard。G/Q与RGB/exact优先邻近，重复Blob或不同urgency可能使其分离，reader支持分开读取。桶内插入可能重写本桶多个shard；此合同不承诺严格O(1)更新。
+Planner先闭合显式first-use dependencies，再按bootstrap/stream与dependencyGroup（无则spatialKey/affinity）hash前1个hex形成最多32个桶；桶内比较dependency locality和affinity两种bounded next-fit候选，先最小化access runs，再最小化locality-shard references。可选trace只改首次需求顺序，fallback使用firstUseClass、affinity/order/BlobID稳定排序。形成默认≤16MiB、允许1KiB～64MiB的shard。G/Q通过accessUnit共同准入shard；重复Blob或不同urgency仍可能分离，reader保留独立读取。桶内插入可能重写本桶多个shard；不承诺严格O(1)更新。`repack-asset-release`只改物理位置，不调用Cook，产品/blob身份不变；composition也从typed graph恢复相同locality hints。
 
 不可变依赖先完成，root最后rename。`publishScenePackage`只复制当前认证闭包；source、QA、commands、receipts、`.compiler-products`、Native `.oegpack`与JSON中间文件不发布。中断保留旧root。本地发布/GC由同一`.release-lock`互斥。GC需caller提供保留/在用roots与宽限期，不自动感知远端Runtime lease，也不自动清理全局构建CAS。
 
@@ -41,13 +42,15 @@ Planner先按bootstrap/stream与affinity hash前1个hex形成最多32个桶；�
 | Image | schemaVersion5；content/recipe、logicalSemantic/channelMask/channelMap、完整mip/plane域。item只存SHA、codec、长度与域，不内联位置；source用独立locator绑定。R→BC4、RG→BC5、RGB/RGBA→原BC7。 |
 | Exact Plane | 全域同UNORM8常量时零payload；否则raw或独立Zstd。Native levels9/15/19择实际最小值，windowLog19/checksum，压缩不小于raw则用raw；解码必须逐字节R8相同。单owner≤512²B，复用既有固定4MiB Zstd WASM。 |
 | Material | `eengine-material-product-v1`，Definition/参数/texture binding/sampler/transform分别intern。参数与图constant以F32 bit words保存；Standard恢复可变参数和typed slots，custom恢复原AppearanceGraph。Application实例保持独立。 |
-| Model | `eengine-model-product-v1`，geometry ref+asset index+material index+geometry profile。具体Material不制造新的Geometry Product，兼容性仍由几何Cook合同决定。 |
+| Model | `eengine-model-product-v2`，geometry ref、去重materials字典和最多8项`{asset,slot,source}`domain表。slot索引本Model materials，source为源primitive ordinal；profile从OEGPACK group/vertexFormat推导。独立asset保留Query/裁剪，具体material不制造Geometry Product。旧Model重新Cook，无V1 production reader。 |
 | Scene | `eengine-scene-product-v1`，Material引用、Image/Model有限字典、cell目录页、源/展开placement计数、source/bounds/evidence。cell目录每页≤256项；cell含有界instance block refs。按64单位空间桶归属，完整world AABB支撑跨cell需求，大对象只有一个稳定成员。 |
 | Instance | magic `EINS0001`，版本1、128B header；ID/T/R/S/flags五列，模式0 default、1 constant、2 dense。ID必须dense；record指定offset/bytes/mode/width。末尾异常块每项68B：row u32+16个F32 bits。≤4096行/512KiB。 |
 
 Instance的TRS只是一种候选表示，按既有`mat4FromTRS`逐F32位复现原world矩阵才接受；非TRS/shear、负/零scale、signed zero等不能精确重建时写matrix exception，禁止epsilon。当前没有独立source carrier/custom列；源custom attributes仍因无真实consumer而显式拒绝。源node/EXT语义已在Catalog完整展开为prototype placement；GPU仍消费原矩阵ABI，Runtime N×P行成本仍存在。
 
 Image interior不绑定sampler/address。`withAddress`恢复binding语义，resident可共享identity；VT view identity包含真实address以隔离border/tail。local payload view仍回原source读取。仅当所有消费mip一致才折叠constant；normal XY的Z重建留在原sample合同，不能把stored B=0当逻辑Z。Material remap与常量折叠发生在冷native图编译，无新稳定帧解码或VM。
+
+物理bootstrap分类包含全部resident planes和`ImageTexturePages.tail()`完整protected level/page owner依赖（含NPOT/gutter），而不是最后四级mip近似；compiler、repack、composition使用同一规则。补齐漏计只改物理分类/布局，不改变Image Product或payload identity。
 
 ## Runtime与寿命
 
@@ -66,3 +69,5 @@ Replayable离线source不主动物化所有声明页，不进入全量spill；�
 fixed保持`qualityEvaluated=false`；High搜索必须保留全部resident20/VT60候选及现有GPU material/normal/alpha/边界评价合同。P1不新增direct BC/UASTC/XUBC7网络codec，不取得Spark shader公开再分发许可，不授予Compact或整场性能资格。
 
 P2 transport与布局选择、Cost Cards、候选拒绝与测试记录统一见[执行§19](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p2-results)。二进制locator不改变BlobID与ProductID；repack只改变位置/ReleaseID。
+
+Whole-Asset的Prototype/Model V2、cook-domain liveness、完整transport资格和access-aware实际结果见[执行§20](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#whole-asset-results)。低mip逐级质量失败不能被全图aggregate High通过掩盖；当前没有新的生产texture transport codec。

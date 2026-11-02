@@ -38,6 +38,8 @@ export interface ModelPrimitiveInput {
   readonly materialSlot: number;
   readonly localMatrix?: ArrayLike<number>;
   readonly flags?: number;
+  /** Offline source primitive ordinal; query triangle IDs remain domain-local. */
+  readonly sourcePrimitive?: number;
 }
 
 export interface ModelPrimitiveDefinition extends Omit<ModelPrimitiveInput, "localMatrix"> {
@@ -136,6 +138,14 @@ export class ModelDefinition {
           (!Number.isInteger(primitive.flags) || primitive.flags < 0 || (primitive.flags & ~7) !== 0)
         )
           throw new RangeError("Model primitive flags are invalid");
+        if (
+          primitive.sourcePrimitive !== undefined &&
+          (!Number.isSafeInteger(primitive.sourcePrimitive) ||
+            primitive.sourcePrimitive < 0 ||
+            primitive.sourcePrimitive >= 0xffffffff)
+        ) {
+          throw new RangeError("Model source primitive identity is invalid");
+        }
         return Object.freeze({
           ...primitive,
           localMatrix: new ReadonlyNumericView(

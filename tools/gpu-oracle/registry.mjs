@@ -11,6 +11,17 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "offline-semantic",
+    file: "engine/tests/oracle/offline-semantic-gpu.mjs",
+    url: "/engine/tests/oracle/offline-semantic-gpu.mjs",
+    entry: "runOfflineSemanticGpu",
+    allowPrefixes: [".local/validation/offline-semantic-final/", "engine/src/render/assets/"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description:
+      "Aggregated prototype, 100 logical placements, three material/query domains, main/VSM and fenced reload."
+  }),
+  Object.freeze({
     name: "geometry-transport",
     file: "engine/tests/oracle/geometry-transport-gpu.mjs",
     url: "/engine/tests/oracle/geometry-transport-gpu.mjs",

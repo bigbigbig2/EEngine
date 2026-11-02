@@ -5,6 +5,7 @@ import { imagePlaneConstant, imageTextureHash } from "../../.test-dist/assets/Im
 import { LIGHTING_BRDF_TYPES_WGSL, LIGHTING_BRDF_MATH_WGSL } from "../../.test-dist/shaders/lighting_brdf.js";
 import { APPEARANCE_NORMAL_FILTER_WGSL } from "../../.test-dist/shaders/appearance_normal_filter.js";
 import { encodeMetricValues, MetricStripeEmitter } from "./metric-transport.mjs";
+import { decodeGeometryZstd } from "../../.test-dist/assets/codec/GeometryZstd.js";
 
 function command(device) {
   const observers = [];
@@ -186,10 +187,153 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   return {
+    /** Fresh-owner cold delivery without metric readback/RPC. Queue-fence wall
+     * is explicitly not a GPU timestamp; dimensions and every mip are intact. */
+    async delivery(url, hash, length, maximumMip = Infinity) {
+      const started = performance.now();
+      const source = await ImageTextureSource.open(url, hash, length, undefined, preparation);
+      const prepareStart = performance.now();
+      await transcoder.prepare(source.directory.planes);
+      const pipelineWallMs = performance.now() - prepareStart;
+      let firstResidentMipMs = null,
+        gpuPreparationFenceWallMs = 0,
+        uploadBytes = 0,
+        finalVram = 0;
+      const before = transcoder.evidence();
+      try {
+        const items = source.directory.items
+          .filter((item) => item.mip < maximumMip)
+          .sort((a, b) => b.mip - a.mip || a.plane - b.plane || a.id - b.id);
+        for (const item of items) {
+          const plane = source.directory.planes[item.plane];
+          if (plane.mips === "runtime")
+            throw new Error("Delivery qualification requires the complete provided mip chain");
+          const pages = [];
+          if (plane.mode === "virtual") {
+            for (let y = item.y; y < item.y + item.height; y += 128)
+              for (let x = item.x; x < item.x + item.width; x += 128)
+                pages.push(source.pages.page(item.plane, item.mip, x / 128, y / 128));
+          } else pages.push(null);
+          for (const page of pages) {
+            const leases = page ? await source.readPage(page) : await source.read([item.id]);
+            const width = page ? 144 : item.width,
+              height = page ? 144 : item.height;
+            const block = plane.target === "r8" ? 1 : 4;
+            const size = [Math.ceil(width / block) * block, Math.ceil(height / block) * block];
+            const bytes =
+              (size[0] / block) *
+              (size[1] / block) *
+              (plane.target === "r8" ? 1 : plane.target === "bc4-r" ? 8 : 16);
+            const texture = device.createTexture({
+              size,
+              format: imageGpuFormat(plane.semantic),
+              usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
+            });
+            const cmd = command(device);
+            const fenceStart = performance.now();
+            try {
+              const destination = { texture, mip: 0, layer: 0, x: 0, y: 0 };
+              const status = page
+                ? transcoder.recordPage(cmd, leases, page, destination)
+                : plane.target === "r8"
+                  ? (transcoder.recordExact(cmd, leases[0], destination), "recorded")
+                  : transcoder.record(cmd, leases[0], [destination]);
+              if (status !== "recorded") throw new Error("Delivery cannot record one bounded owner");
+              await cmd.submit();
+              gpuPreparationFenceWallMs += performance.now() - fenceStart;
+              firstResidentMipMs ??= performance.now() - started;
+              uploadBytes += plane.target === "r8" ? item.decodedBytes : width * height * 4;
+              finalVram += bytes;
+            } catch (error) {
+              cmd.abort(error);
+              throw error;
+            } finally {
+              leases.forEach((lease) => lease.close());
+              texture.destroy();
+            }
+          }
+        }
+        const after = transcoder.evidence();
+        return {
+          wallMs: performance.now() - started,
+          firstResidentMipMs,
+          pipelineWallMs,
+          gpuPreparationFenceWallMs,
+          uploadBytes,
+          finalVram,
+          temporaryGpuBytes: after.rgbaBytes + after.scratchBytes,
+          encodeDispatches: after.encodeDispatches - before.encodeDispatches,
+          preparation: preparation.evidence(),
+          scope:
+            "Fresh Worker/transcoder owners; full provided mips; fence wall includes CPU record/submit, no metrics; finalVram sums requested independent page/mip bytes, not atlas reservation"
+        };
+      } finally {
+        source.close();
+      }
+    },
+    async deliveryBlocks(url, minimumMip = 0) {
+      const started = performance.now();
+      const entries = await (await fetch(url)).json();
+      let firstResidentMipMs = null,
+        encodedBytes = 0,
+        decodeCpuMs = 0,
+        uploadBytes = 0,
+        gpuPreparationFenceWallMs = 0,
+        temporaryCpuBytes = 0;
+      for (const entry of entries.filter((entry) => entry.mip >= minimumMip).sort((a, b) => b.mip - a.mip)) {
+        const encoded = new Uint8Array(await (await fetch(new URL(entry.transportUri, url))).arrayBuffer());
+        if ((await imageTextureHash(encoded)) !== entry.transportHash)
+          throw new Error("Direct transport hash mismatch");
+        const decodeStart = performance.now();
+        const bytes =
+          entry.transportCodec === "zstd" ? await decodeGeometryZstd(encoded, entry.decodedBytes) : encoded;
+        decodeCpuMs += performance.now() - decodeStart;
+        if ((await imageTextureHash(bytes)) !== entry.hash) throw new Error("Direct BC identity mismatch");
+        encodedBytes += encoded.length;
+        temporaryCpuBytes = Math.max(temporaryCpuBytes, encoded.length + bytes.length);
+        const block = entry.format === "r8unorm" ? 1 : 4;
+        const width = Math.ceil(entry.width / block) * block,
+          height = Math.ceil(entry.height / block) * block;
+        const blockBytes = entry.format === "bc4-r-unorm" ? 8 : block === 1 ? 1 : 16;
+        const texture = device.createTexture({
+          size: [width, height],
+          format: entry.format,
+          usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
+        });
+        try {
+          const before = performance.now();
+          device.queue.writeTexture({ texture }, bytes, { bytesPerRow: (width / block) * blockBytes }, [
+            width,
+            height
+          ]);
+          await device.queue.onSubmittedWorkDone();
+          gpuPreparationFenceWallMs += performance.now() - before;
+          uploadBytes += bytes.length;
+          firstResidentMipMs ??= performance.now() - started;
+        } finally {
+          texture.destroy();
+        }
+      }
+      return {
+        wallMs: performance.now() - started,
+        firstResidentMipMs,
+        encodedBytes,
+        decodeCpuMs,
+        temporaryCpuBytes,
+        decoderHeapBytes: 4194304,
+        gpuPreparationFenceWallMs,
+        uploadBytes,
+        temporaryGpuBytes: 0,
+        finalVram: uploadBytes,
+        encodeDispatches: 0,
+        scope:
+          "Browser fixed-4MiB production Zstd decoder + direct BC upload; complete independent mips/pages; no metric readback"
+      };
+    },
     /** Offline experiment only: mature external encoders produce complete BC
      * owners. Use the same final GPU sample/material metric as AVIF. This does
      * not add a codec or a second path to any runtime Image Product. */
-    async evaluateBlocks(url, hash, length, emit) {
+    async evaluateBlocks(url, hash, length, emit, minimumMip = 0) {
       const started = performance.now();
       if (!Number.isSafeInteger(length) || length < 1 || length > 8 * 1024 ** 2)
         throw new Error("Candidate BC manifest capacity exceeded");
@@ -202,6 +346,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let chunks = 0;
       try {
         for (const entry of entries) {
+          if (entry.mip < minimumMip) continue;
           const bytes = new Uint8Array(await (await fetch(new URL(entry.uri, url))).arrayBuffer());
           if ((await imageTextureHash(bytes)) !== entry.hash) throw new Error("Candidate BC hash mismatch");
           const blockSize = entry.format === "r8unorm" ? 1 : 4;
@@ -267,7 +412,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         if (error) throw new Error(error.message);
       }
     },
-    async evaluate(url, hash, length, emit, canonical = false) {
+    async evaluate(url, hash, length, emit, canonical = false, maximumMip = Infinity) {
       const started = performance.now();
       const before = transcoder.evidence();
       const source = await ImageTextureSource.open(url, hash, length, undefined, preparation);
@@ -284,6 +429,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           const plane = source.directory.planes[planeIndex];
           if (!imagePlaneConstant(plane)) continue;
           for (let mip = 0; mip < source.directory.mipCount; mip++) {
+            if (mip >= maximumMip) continue;
             const w = Math.max(1, Math.floor(source.directory.width / 2 ** mip)),
               h = Math.max(1, Math.floor(source.directory.height / 2 ** mip));
             for (let y = 0; y < h; y += 32)
@@ -335,6 +481,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           }
         }
         for (const item of source.directory.items) {
+          if (item.mip >= maximumMip) continue;
           const plane = source.directory.planes[item.plane];
           const plan =
             plane.mode === "virtual"

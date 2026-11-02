@@ -194,7 +194,7 @@ export async function accountAssetRelease(directory, { signal, producerEvidence 
         action: retained ? "retain-attribute" : "eliminate-attribute",
         decision: retained ? "retained" : "eliminated",
         evidence: "measured",
-        reason: `${name} ${retained ? "has a live Material Usage consumer" : "has no live consumer; removed only at emission after unchanged authored LOD construction"}`
+        reason: `${name} ${retained ? "has a live Material Usage consumer" : "has no runtime/LOD/topology consumer; canonical default precedes hash, weld and simplification"}`
       });
     }
   let logicalBytes = null;

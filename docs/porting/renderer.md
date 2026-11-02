@@ -2482,3 +2482,17 @@ Zstd1.5.7 `f8745da6ff1ad1e7bab384bd1f9d742439278e99`（BSD选项）的完整enco
 | Local integration | `ReleaseLocator.ts` → 全局planner/verification/AssetRelease；Release V2/OELC1 → 原Scene/Model/Image sources | 固定record/shared shard table、全hash/u64/kinds/priority验证；新旧JSON locator生产路径原子clean cut。冻结V1 receipts只在实验测试中读取。没有O3DE/Bazel框架移植或新runtime owner。 |
 
 P2来源采用出口：完整vertex decoder已由生产Worker/固定heap→实际GPU逐u32消费、完整Venice/Dungeon与生命周期验证闭合；只提升该Exact transport内核的实际复用状态，不提升meshoptimizer全库/完整Renderer性能等级。图像候选仍为未采纳生产；全部最终数据和原失败只读执行§19。
+
+### 2026-11-02 Whole-Asset Semantic Optimization 来源映射
+
+本轮基线`7055dd163a68136bd3bbfb01c77444c37ec30ce5`。原CAS/ActionCache、OEGPACK5/Query4/Image5、Range与Renderer owner保留。Prototype兼容分组、compiler-only完整LOD序列化、Model V2 binding字典、deterministic access locality和exact-adjacent cold Range batching是Local integration，不冒称O3DE/Bazel/图优化算法移植。
+
+| 固定来源与许可 | 完整内核/阶段 → 本地owner与消费者 | 保留/适配/资格边界 |
+| --- | --- | --- |
+| meshoptimizer `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`，MIT，现有vendor | `simplifier.cpp`完整attribute-aware/WithUpdate/locks/error处理；`indexgenerator.cpp`full-record weld；`tangentspace.cpp` → 原GeometryCooker，Canonical cook-live mask先于这些消费者 | 不改simplify ratio、接受拒绝、fold protection、border、normal/UV metric、tangent regeneration或LOD error算法。只将已证明无消费者的authored字段默认化/清mask。Query源index不焊接、不重编号。OELOD保存完整group payload、全部source correspondence、hierarchy/roots/formats/bounds，不丢必要阶段来省Cook。 |
+| cgltf 1.15，既有Nyx snapshot SHA256 `123d322d3eff8db5dc34a690131037a89972dff91793050caa48353a5911b4d7`，MIT | accessor/sparse/stride/instance TRS与validate → GltfImporter/Catalog → bounded primitive import/placement | 只减少dead属性的LoadAccessor/ReadFloat，不修改仍活跃属性及instance读取。未实现的material variants显式拒绝，不静默删variant consumer。 |
+| Basis Universal `073eb6a0a34a23d77e75e54f41dcd9653a52da83`，Apache-2.0及third-party | 官方CLI完整BC7E scalar6、BC4/5、UASTC level4、XUBC7 Q100/RDO0/self_validate/stripe、XUASTC effort6/no-DCT；官方WASI API → `benchmark-image-transport` → 原GPU sample/BRDF | 本轮重新核对remote HEAD等于该pin，构建CLI；Native/WASM目标BC字节逐项对照。候选cache认证binary+argv+input+output，不把中断旧文件当通过。新增Hybrid是BC tail+原AVIF refinement的完整不相交mip union，逐mip资格另列，未获生产资格不注册codec。 |
+| Zstd `f8745da6ff1ad1e7bab384bd1f9d742439278e99`，BSD-3-Clause，既有fixed-4MiB decoder | Native/Node encode experiment → 浏览器原`decodeGeometryZstd`完整frame验证 → direct BC delivery实验 | window/checksum/decoded extent与bit identity保留。只实验cold decode/upload，非新production texture decoder；queue-fence wall不当GPU timestamp。 |
+| 原Spark `b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf` shader EULA/local-evaluation；libavif v1.3.0官方包（本机aom3.12.1） | 原AVIF→Worker bitmap→完整Spark BC kernels → 实际Renderer/VT | 保留channel DCE/normal/mip/gutter/exact与显式evaluation scope。不新增Spark公开分发许可；固定编码不是High全search资格。 |
+
+实际测试/失败/Cost Card以[执行记录](../implementation/eengine-offline-asset-compiler-execution-2026-11.md)本轮章节为准。来源研究不自动证明性能、生产codec采用或完整Renderer画质。

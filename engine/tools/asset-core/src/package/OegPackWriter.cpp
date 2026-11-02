@@ -1,5 +1,7 @@
 #include "eengine_asset/OegPackWriter.h"
 #include "eengine_asset/CanonicalGeometry.h"
+#include "eengine_asset/CookedGeometryDomain.h"
+#include <filesystem>
 #include "eengine_asset/DecodedGeometryProduct.h"
 #include "eengine_asset/OegPackCodec.h"
 
@@ -384,7 +386,27 @@ WriteSceneResultV4 CookAndWriteSceneV4(
     CreateDirectories(outputDirectory);
     std::cerr << "phase=import\n";
     ImportedSceneV4 imported;
-    if (selection.canonicalInput) {
+    std::vector<std::string> domainPaths;
+    if (selection.domainList) {
+        std::ifstream list(inputPath);
+        std::string path;
+        std::uint64_t domainBytes = 0u;
+        while (std::getline(list, path)) {
+            if (path.empty() || domainPaths.size() >= 8u) throw std::runtime_error("Prototype domain list exceeds capacity");
+            if (path.find_first_of("/\\:") != std::string::npos || path == "." || path == "..")
+                throw std::runtime_error("Prototype domain must be a local canonical file");
+            path = JoinPath(std::filesystem::path(inputPath).parent_path().string(), path);
+            domainBytes += FileSize(path);
+            if (domainBytes > 512ull * 1024u * 1024u) throw std::runtime_error("Prototype cooked working set exceeds capacity");
+            SceneInstanceV4 instance;
+            instance.sourceMesh = 0u;
+            instance.sourcePrimitive = std::uint32_t(domainPaths.size());
+            instance.worldTransform = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+            imported.instances.push_back(instance);
+            domainPaths.push_back(path);
+        }
+        if (!list.eof()) throw std::runtime_error("Cannot read prototype domain list");
+    } else if (selection.canonicalInput) {
         imported.assets.push_back(ReadCanonicalPrototype(inputPath));
         SceneInstanceV4 instance;
         instance.worldTransform = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
@@ -406,30 +428,42 @@ WriteSceneResultV4 CookAndWriteSceneV4(
     for (const auto& instance : imported.instances) tasks.emplace(std::make_pair(instance.sourceMesh, instance.sourcePrimitive), kInvalidId);
     std::unordered_map<std::string, std::uint32_t> assetsByContent;
     std::vector<CookedAssetV4> cooked;
+    std::vector<CookedAssetV4> prototypeDomains;
+    std::vector<std::uint32_t> prototypeIndices;
     std::vector<double> pageFills;
     std::uint64_t bootstrapPayloadBytes = 0u;
     for (auto& [task, assetIndex] : tasks) {
         ImportedSceneV4 primitive;
-        if (selection.prototypeOnly) {
-            primitive.assets = std::move(imported.assets);
+        CookedAssetV4 asset;
+        std::string identity;
+        if (selection.domainList) {
+            asset = ReadCookedGeometryDomain(domainPaths.at(task.second));
+            if (asset.recipeHash != Sha256(CanonicalRecipeJson(recipe))) throw std::runtime_error("Cooked domain recipe mismatch");
+            identity = Hex(asset.assetId);
         } else {
-            GltfImportSelection selected;
-            selected.mesh = task.first; selected.primitive = task.second;
-            selected.prototypeOnly = true; selected.emissionMask = selection.emissionMask;
-            primitive = ImportGltfCanonical(inputPath, selected);
+            if (selection.prototypeOnly) {
+                primitive.assets = std::move(imported.assets);
+            } else {
+                GltfImportSelection selected = selection;
+                selected.mesh = task.first; selected.primitive = task.second;
+                selected.prototypeOnly = true;
+                primitive = ImportGltfCanonical(inputPath, selected);
+            }
+            if (primitive.assets.size() != 1u) throw std::runtime_error("Primitive task has more than one canonical asset");
+            const auto& canonical = primitive.assets[0];
+            identity = Hex(canonical.sourceHash);
+            const auto found = assetsByContent.find(identity);
+            if (found != assetsByContent.end()) { assetIndex = found->second; continue; }
+            CookEvidenceV4 evidence;
+            asset = CookGeometryAssetV4(canonical, recipe, evidence);
+            AddEvidence(result.evidence, evidence);
+            for (const auto& domain : canonical.domains)
+                result.evidence.uniqueGeometryBytes += domain.vertices.size() * sizeof(CanonicalVertex) + domain.indices.size() * sizeof(std::uint32_t);
         }
-        if (primitive.assets.size() != 1u) throw std::runtime_error("Primitive task has more than one canonical asset");
-        const auto& canonical = primitive.assets[0];
-        const auto identity = Hex(canonical.sourceHash);
         const auto existing = assetsByContent.find(identity);
         if (existing != assetsByContent.end()) { assetIndex = existing->second; continue; }
         assetIndex = std::uint32_t(cooked.size());
         assetsByContent.emplace(identity, assetIndex);
-        CookEvidenceV4 evidence;
-        auto asset = CookGeometryAssetV4(canonical, recipe, evidence);
-        AddEvidence(result.evidence, evidence);
-        for (const auto& domain : canonical.domains)
-            result.evidence.uniqueGeometryBytes += domain.vertices.size() * sizeof(CanonicalVertex) + domain.indices.size() * sizeof(std::uint32_t);
         for (const auto& group : asset.groups) if (group.flags & kGroupBootstrap) bootstrapPayloadBytes += group.bytes.size();
         if (bootstrapPayloadBytes > recipe.bootstrapGeometryBudgetBytes) throw std::runtime_error("scene bootstrap geometry budget exceeded");
         // A task owns one canonical/LOD/encoded candidate at a time. Shard
@@ -441,7 +475,15 @@ WriteSceneResultV4 CookAndWriteSceneV4(
         metadata.assetId = packAssets[0].assetId;
         primitive.assets.clear();
         cooked.push_back(std::move(metadata));
-        result.packs.push_back(WritePack(outputDirectory, std::move(packAssets), {assetIndex}, recipe, std::max(1u, workerCount), result.evidence, pageFills));
+        if (selection.domainList) {
+            prototypeDomains.push_back(std::move(packAssets[0]));
+            prototypeIndices.push_back(assetIndex);
+        } else {
+            result.packs.push_back(WritePack(outputDirectory, std::move(packAssets), {assetIndex}, recipe, std::max(1u, workerCount), result.evidence, pageFills));
+        }
+    }
+    if (selection.domainList) {
+        result.packs.push_back(WritePack(outputDirectory, std::move(prototypeDomains), prototypeIndices, recipe, std::max(1u, workerCount), result.evidence, pageFills));
     }
     for (auto& instance : imported.instances) instance.assetIndex = tasks.at({instance.sourceMesh, instance.sourcePrimitive});
     result.scenePath = JoinPath(outputDirectory, "scene.oescene");

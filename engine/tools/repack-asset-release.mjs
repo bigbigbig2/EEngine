@@ -1,0 +1,151 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { resolve, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { AssetCompilerStore, DEFAULT_ASSET_COMPILER_STORE } from "./asset-compiler-store.mjs";
+import { planAssetRelease, verifyAssetRelease, imageBootstrapPayloads } from "./asset-package-planner.mjs";
+import { readBlob } from "./asset-release-accounting.mjs";
+import { openOegPackV5, MemoryRangeReadablePackV5 } from "../.test-dist/assets/OegPackV5.js";
+
+/** Release-only physical repack. No catalog, source, compiler or codec input. */
+export async function repackAssetRelease(
+  input,
+  output,
+  { cas = DEFAULT_ASSET_COMPILER_STORE, shardBytes, trace, signal } = {}
+) {
+  input = resolve(input);
+  output = resolve(output);
+  const closure = await verifyAssetRelease(input, null, signal);
+  const store = new AssetCompilerStore(cas, signal),
+    blobs = [];
+  const scratch = join(output, ".repack");
+  await mkdir(scratch, { recursive: true });
+  for (const row of closure.rows) {
+    signal?.throwIfAborted();
+    const path = join(scratch, row.id);
+    await writeFile(path, await readBlob(input, closure.rows, row.id, 64 * 1024 ** 2));
+    const blob = await store.put(path);
+    if (blob.id !== row.id) throw new Error("Repack source changed");
+    blobs.push({
+      ...blob,
+      kind: row.kind,
+      kinds: row.kinds,
+      priority: row.priority,
+      decodedBytes: row.decodedBytes
+    });
+  }
+  await assignReleaseLocality(blobs, closure.root.scene, (id, limit) =>
+    readBlob(input, closure.rows, id, limit)
+  );
+  return planAssetRelease({
+    output,
+    store,
+    blobs,
+    scene: closure.root.scene,
+    qualityEvaluated: closure.root.qualityEvaluated,
+    shardBytes,
+    trace,
+    signal
+  });
+}
+
+/** Typed dependency hints shared by release-only repack and composition. */
+export async function assignReleaseLocality(blobs, sceneId, read) {
+  const byId = new Map(blobs.map((blob) => [blob.id, blob]));
+  const aliases = new Map();
+  for (const blob of blobs) {
+    let rows = aliases.get(blob.id);
+    if (!rows) aliases.set(blob.id, (rows = []));
+    rows.push(blob);
+  }
+  const hint = (id, value) => {
+    const rows = aliases.get(id);
+    if (!rows) throw new Error("Repack dependency is missing");
+    for (const blob of rows) Object.assign(blob, value);
+  };
+  const json = async (id) => JSON.parse(await read(id));
+  for (const blob of byId.values()) {
+    if (blob.kind === "geometry-product") {
+      const product = await json(blob.id);
+      const pack = await openOegPackV5(
+        new MemoryRangeReadablePackV5(await read(product.metadata, 64 * 1024 ** 2))
+      );
+      const dependencyGroup = `geometry/${product.productId}`,
+        dependencies = [product.metadata];
+      hint(product.metadata, { dependencyGroup, firstUseClass: 1 });
+      for (const [page, pair] of product.pages.entries()) {
+        const bootstrap = pack.bootstrapPageIds.includes(page),
+          accessUnit = `${product.productId}/${page}`;
+        for (const [order, id] of [pair.geometry, pair.query].entries()) {
+          hint(id, {
+            dependencyGroup,
+            affinity: accessUnit,
+            accessUnit,
+            order,
+            firstUseClass: bootstrap ? 2 : 5
+          });
+          if (bootstrap) dependencies.push(id);
+        }
+      }
+      hint(blob.id, { dependencyGroup, firstUseClass: 0, dependencies });
+    } else if (blob.kind === "image-product") {
+      const product = await json(blob.id),
+        dependencyGroup = `image/${blob.id}`,
+        dependencies = [],
+        firstUse = imageBootstrapPayloads(product);
+      for (const item of product.items) {
+        const bootstrap = firstUse.has(item.sha256);
+        hint(item.sha256, {
+          dependencyGroup,
+          affinity: `${blob.id}/${item.mip}/${item.x}/${item.y}`,
+          order: item.kind === "exact" ? 1 : 0,
+          firstUseClass: bootstrap ? 2 : 5
+        });
+        if (bootstrap) dependencies.push(item.sha256);
+      }
+      hint(blob.id, { dependencyGroup, firstUseClass: 0, dependencies });
+    } else if (blob.kind === "cell") {
+      const cell = await json(blob.id),
+        dependencyGroup = `cell/${cell.key}`;
+      hint(blob.id, {
+        dependencyGroup,
+        spatialKey: cell.key,
+        firstUseClass: 3,
+        dependencies: cell.blocks.map((block) => block.blob)
+      });
+      for (const block of cell.blocks)
+        hint(block.blob, { dependencyGroup, spatialKey: cell.key, firstUseClass: 4 });
+    }
+  }
+  const scene = await json(sceneId);
+  hint(scene.material, { dependencyGroup: "scene-root", firstUseClass: 1, dependencies: scene.images });
+  hint(sceneId, {
+    dependencyGroup: "scene-root",
+    firstUseClass: 0,
+    dependencies: [scene.material, ...scene.cellPages]
+  });
+  for (const id of scene.models) {
+    const model = await json(id);
+    hint(id, {
+      dependencyGroup: byId.get(model.geometry).dependencyGroup,
+      firstUseClass: 0,
+      dependencies: [model.geometry, scene.material]
+    });
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const [input, output, shardBytes] = process.argv.slice(2);
+  if (!input || !output) throw new Error("Usage: repack-asset-release.mjs <release> <output> [shard-bytes]");
+  const result = await repackAssetRelease(input, output, {
+    shardBytes: shardBytes ? Number(shardBytes) : undefined
+  });
+  console.log(
+    JSON.stringify({
+      releaseId: result.root.releaseId,
+      scene: result.root.scene,
+      blobs: result.rows.length,
+      shards: result.shards.length,
+      layoutCosts: result.layoutCosts
+    })
+  );
+}

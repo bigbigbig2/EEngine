@@ -9,6 +9,7 @@ verifies:
     - engine/tools/asset-core/src/import/GltfImporter.cpp
     - engine/tools/asset-core/src/geometry/CanonicalGeometry.cpp
     - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
+    - engine/tools/asset-core/src/geometry/CookedGeometryDomain.cpp
     - engine/tools/asset-core/src/product/DecodedGeometryProduct.cpp
     - engine/tools/asset-core/src/package/OegPackWriter.cpp
     - engine/tools/asset-core/include/eengine_asset/GeometryZstd.h
@@ -22,6 +23,7 @@ verifies:
     - engine/src/loaders/loadAssetRelease.ts
     - engine/tools/compile-asset-release.mjs
     - engine/tools/asset-package-planner.mjs
+    - engine/tools/repack-asset-release.mjs
     - engine/src/assets/ImageTextureProduct.ts
     - engine/src/assets/ImageTexturePages.ts
     - engine/src/assets/PcMaterialTextures.ts
@@ -378,3 +380,21 @@ Geometry合同已冻结为OEGPACK5、Geometry Product schema4/binary4/profile5�
 原局部C1的catalog/实例/恢复保留为新P1输入单元；C2扩为Query/身份/有效prefix；C3保留为P2无损geometry比较；C4扩为统一产品/完整source/release集成。删除“全LOD完整map数组必须永久保存”“任何块固定256KiB”“pack hash等于Product”“47GB是新方案目标”的解释。旧局部两文件删除，导航和来源引用更新；仅Git/原始诊断追溯，不留redirect文档。
 
 实施次序、各unit数据合同/ABI/验证/停止点只维护在[执行计划](../implementation/eengine-offline-asset-compiler-execution-2026-11.md)。初次设计整理授权止于文档；后续实施仅按用户明确授权的单元推进，不由目标设计自动授权代码、WASM/资产生成、提交/部署或全Zorah recook。
+
+## 18. Whole-Asset Semantic Optimization（2026-11-02）
+
+本轮源码起点为`7055dd163a68136bd3bbfb01c77444c37ec30ce5`，fetch后本地master与origin/master一致。本节替代此前“活性只控制最终发射”和“primitive天然等于最终产品”的当前实现描述；早期计量与失败仍保留其日期语义。
+
+Primitive只拥有bounded import和LOD任务。Canonical Primitive CAS之后新增compiler-only `OELOD001`完整LOD/domain产物，再由兼容prototype assembly生成OEGPACK5。改变同组一个primitive不重新LOD Cook未变siblings；中间文件不发布。Runtime只保留Model V2消费路径。
+
+Prototype使用现有Product多asset字典，不把不同材质网格焊成一个asset。每个domain保留bounds、hierarchy/refine DAG、Query leaf身份和页需求。最多8个source domains、32MiB canonical聚合总量、512MiB cooked domain总量；alpha classification、two-sided/culling、live vertex mask及normal UV basis不兼容即拆分；AABB间距大于两倍较大domain extent则拆分。聚合限制不截断primitive；单大canonical可独立成组，任务仍受原2GiB进程预算，单LOD intermediate超过512MiB显式拒绝，不伪装成功或漏输出。具体material表不进入geometry identity；`materialId`仍是独立geometry domain的local slot（当前静态Offline为0），Model domain→material slot由冷publication映射到现有GPU material columns。
+
+Model V2含geometry引用、去重materials字典及`{asset,slot,source}`domain表。profile直接由OEGPACK Query group→vertexFormat推导，不在每个Model复制。Instance Product按兼容prototype placement写一行原F32矩阵。GPU Scene仍按独立domain发布物理裁剪行，没有声称GPU row从N×D降为N。稳定帧沿用revision journal，无新增逐帧prototype rebuilding、decompression或JS slot lookup。
+
+静态Cook属性分类：position/normal恒为runtime+LOD live；实际图使用的UV/color为runtime+LOD live；normal-map需要的authored tangent及UV orientation为runtime/topology live。无消费者字段用CanonicalVertex确定默认值并清mask，不参与hash、full-record weld、simplify attributes、seam/orientation和LOD error。保留72B fixed vertex，不声称canonical bytes减少。indices/source vertex numbering不改，不跨domain weld Query identity。未实现的KHR_materials_variants显式拒绝，不能用当前材质DCE破坏尚未发布的variant。未来新增variant先提供cook union，不能后加载不兼容图复用已DCE数据。
+
+物理布局继续CAS/immutable shard/OELC1与Release V2，新增first-use dependencies、dependencyGroup/spatialKey/firstUseClass及可选BlobID demand顺序。priority0 closure只含显式启动依赖，不把cell目录递归升级为整场instance。G/Q为不可拆access unit，stable bucket内做deterministic locality排序和bounded next-fit，无solver或新Manager。`repack-asset-release`只输入发布闭包，不调用source/import/LOD/image encoder；trace只改shard与ReleaseID。冷cell激活最多16个instance block/8MiB批量读取，精确邻接合并，无overfetch/cache或逐帧工作。
+
+Texture first-use closure直接复用`ImageTexturePages.tail()`全部protected levels的page owners（含NPOT/gutter）及全部resident planes，不再使用最后四级mip近似。提交前复查发现并修正该计量遗漏；最终repack/加载数值见执行§20.7，不能继续沿用修正前偏低的bootstrap收益。
+
+Transport先资格后迁移：A保留AVIF→RGBA→原Spark BC；B固定Basis完整BC7E/BC4/5→Zstd直传；C官方UASTC+Zstd/XUBC7/XUASTC；D为完整BC-ready tail+原AVIF refinement。候选用原final GPU sample/BRDF/normal/exact evaluator，不降低阈值。冷delivery另测完整provided mip的Worker/decode、queue-fence wall、upload、scratch、first-resident和目标VRAM；metric readback时间不冒充GPU时间。只有质量、平台闭包和整体成本真实胜出才改production。实际结果和拒绝见执行记录，不由本文宣告通过。

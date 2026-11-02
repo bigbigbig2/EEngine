@@ -11,7 +11,6 @@ import { ModelDefinition } from "../assets/ModelDefinition.js";
 import { MemoryWebGeometryPageSpillStoreV1 } from "../assets/geometry-product/WebGeometryPageSpillStoreV1.js";
 import { InstanceSet } from "../scene/InstanceSet.js";
 import type { Scene } from "../scene/Scene.js";
-import type { VirtualGeometryGeometryProfile } from "../gpu/GpuRenderWorld.js";
 import type { GeometryProductRevisionSourceV1 } from "../assets/geometry-product/GeometryProductV1.js";
 import type { CookedGeometryRegistration, CookedRangeSpan } from "../assets/codec/CookedAssetProtocol.js";
 import { mat4Identity } from "../core/math/Mat4.js";
@@ -42,11 +41,14 @@ interface SceneProduct {
   evidence: { qualityEvaluated: boolean; cookMode: string; runtimeGeometryCook: number };
 }
 interface ModelProduct {
-  schema: "eengine-model-product-v1";
+  schema: "eengine-model-product-v2";
   geometry: string;
-  asset: number;
-  material: number;
-  profile: VirtualGeometryGeometryProfile;
+  materials: number[];
+  domains: {
+    asset: number;
+    slot: number;
+    source: number;
+  }[];
 }
 interface GeometryProduct {
   schema: "eengine-geometry-release-v1";
@@ -286,14 +288,31 @@ export class AssetReleaseScene {
           this.#abort.signal
         );
         if (
-          model.schema !== "eengine-model-product-v1" ||
-          !this.materialProduct.instances[model.material] ||
-          !Number.isSafeInteger(model.asset) ||
-          model.asset < 0
+          model.schema !== "eengine-model-product-v2" ||
+          !Array.isArray(model.materials) ||
+          !model.materials.length ||
+          model.materials.length > 8 ||
+          model.materials.some(
+            (index) => !Number.isInteger(index) || index < 0 || !this.materialProduct.instances[index]
+          ) ||
+          !Array.isArray(model.domains) ||
+          !model.domains.length ||
+          model.domains.length > 8 ||
+          model.domains.some(
+            (domain) =>
+              !Number.isSafeInteger(domain.asset) ||
+              domain.asset < 0 ||
+              !Number.isInteger(domain.slot) ||
+              domain.slot < 0 ||
+              domain.slot >= model.materials.length ||
+              !Number.isSafeInteger(domain.source) ||
+              domain.source < 0 ||
+              domain.source >= 0xffffffff
+          )
         )
           throw new Error("Invalid Model Product binding");
         this.#geometryUsers.set(model.geometry, (this.#geometryUsers.get(model.geometry) ?? 0) + 1);
-        let acquiredMaterial = false;
+        const acquiredMaterials: number[] = [];
         try {
           let geometry = this.#geometry.get(model.geometry);
           if (!geometry) {
@@ -344,7 +363,14 @@ export class AssetReleaseScene {
             });
           }
           const { product, pack } = await geometry;
-          if (model.asset >= pack.assets.length) throw new Error("Model geometry asset is out of bounds");
+          if (model.domains.some((domain) => domain.asset >= pack.assets.length))
+            throw new Error("Model geometry asset is out of bounds");
+          if (
+            new Set(model.domains.map((domain) => domain.asset)).size !== pack.assets.length ||
+            new Set(model.domains.map((domain) => domain.source)).size !== model.domains.length
+          ) {
+            throw new Error("Model prototype domain/source dictionary is incomplete or duplicated");
+          }
           const descriptor = descriptorFromOegPack(pack),
             preparation = cookedAssetPreparation(),
             owner = this;
@@ -404,44 +430,71 @@ export class AssetReleaseScene {
               yield source;
             }
           };
-          const material = await this.#material(model.material);
-          acquiredMaterial = true;
+          const materials: StandardMaterial[] = [];
+          for (const index of model.materials) {
+            materials.push(await this.#material(index));
+            acquiredMaterials.push(index);
+          }
           const definition = new ModelDefinition({
             nodes: [{ id: 0, parentId: null, localMatrix: mat4Identity() }],
-            primitives: [{ nodeId: 0, geometryIndex: model.asset, materialSlot: 0, flags: 7 }],
-            materials: [
-              {
-                materialIndex: 0,
-                alphaMode:
-                  material.transparency_mode === 1
-                    ? "MASK"
-                    : material.transparency_mode === 2
-                      ? "BLEND"
-                      : "OPAQUE",
-                doubleSided: material.draw_side === 1,
-                baseColorFactor: [1, 1, 1, 1],
-                metallicFactor: 1,
-                roughnessFactor: 1,
-                emissiveFactor: [0, 0, 0],
-                alphaCutoff: 0.5,
-                unlit: material.is_unlit
-              }
-            ]
+            primitives: model.domains.map((domain) => ({
+              nodeId: 0,
+              geometryIndex: domain.asset,
+              materialSlot: domain.slot,
+              flags: 7,
+              sourcePrimitive: domain.source
+            })),
+            materials: materials.map((material, slot) => ({
+              materialIndex: slot,
+              alphaMode:
+                material.transparency_mode === 1
+                  ? "MASK"
+                  : material.transparency_mode === 2
+                    ? "BLEND"
+                    : "OPAQUE",
+              doubleSided: material.draw_side === 1,
+              baseColorFactor: [1, 1, 1, 1],
+              metallicFactor: 1,
+              roughnessFactor: 1,
+              emissiveFactor: [0, 0, 0],
+              alphaCutoff: 0.5,
+              unlit: material.is_unlit
+            }))
           });
           return ModelAsset.from(definition, {
             store: new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 32 * 1024 ** 2 }),
             task: { provider, finish: async () => {}, release: () => {} },
             mapProduct: async () => ({
-              materials: [material],
-              profiles: pack.assets.map(() => model.profile)
+              materials,
+              profiles: pack.assets.map((record) => {
+                let mask = 3;
+                const query = new DataView(
+                  pack.queryIndex.buffer,
+                  pack.queryIndex.byteOffset,
+                  pack.queryIndex.byteLength
+                );
+                const groups = query.getUint32(64, true);
+                for (let group = record.groupBegin; group < record.groupBegin + record.groupCount; group++) {
+                  const format = query.getUint32(groups + group * 64 + 16, true);
+                  mask |= pack.vertexFormats[format]!.attributeMask;
+                }
+                return {
+                  hasNormal: true,
+                  hasTangent: !!(mask & 4),
+                  hasUv0: !!(mask & 8),
+                  hasUv1: !!(mask & 16),
+                  hasUv2: false,
+                  hasAuthoredVertexColor: !!(mask & 32)
+                };
+              })
             }),
             release: () => {
-              this.#releaseMaterial(model.material);
+              for (const index of acquiredMaterials) this.#releaseMaterial(index);
               this.#releaseGeometry(model.geometry);
             }
           });
         } catch (error) {
-          if (acquiredMaterial) this.#releaseMaterial(model.material);
+          for (const index of acquiredMaterials) this.#releaseMaterial(index);
           this.#releaseGeometry(model.geometry);
           throw error;
         }
@@ -479,21 +532,30 @@ export class AssetReleaseScene {
         identities = new Set<number>();
       let publishing = false;
       try {
-        for (const block of cell.blocks) {
-          const input = readInstanceProduct(await this.release.read(block.blob, 512 * 1024, combined));
-          if (input.ids.length !== block.count) throw new Error("Cell instance count mismatch");
-          for (const id of input.ids) {
-            if (id >= this.product.placements || identities.has(id))
-              throw new Error("Cell stable identity collision");
-            identities.add(id);
+        for (let first = 0; first < cell.blocks.length; first += 16) {
+          const batch = cell.blocks.slice(first, first + 16);
+          const payloads = await this.release.readMany(
+            batch.map((block) => block.blob),
+            combined
+          );
+          for (const block of batch) {
+            const bytes = payloads.get(block.blob)!;
+            if (bytes.length > 512 * 1024) throw new RangeError("Instance block exceeds read budget");
+            const input = readInstanceProduct(bytes);
+            if (input.ids.length !== block.count) throw new Error("Cell instance count mismatch");
+            for (const id of input.ids) {
+              if (id >= this.product.placements || identities.has(id))
+                throw new Error("Cell stable identity collision");
+              identities.add(id);
+            }
+            this.#modelUsers.set(block.model, (this.#modelUsers.get(block.model) ?? 0) + 1);
+            models.push(block.model);
+            const model = await this.#model(block.model, combined),
+              set = new InstanceSet(model, { maxInstances: 4096 });
+            sets.push(set);
+            ids.push(input.ids);
+            runtimeIds.push(set.addMany(input.matrices, input.flags));
           }
-          this.#modelUsers.set(block.model, (this.#modelUsers.get(block.model) ?? 0) + 1);
-          models.push(block.model);
-          const model = await this.#model(block.model, combined),
-            set = new InstanceSet(model, { maxInstances: 4096 });
-          sets.push(set);
-          ids.push(input.ids);
-          runtimeIds.push(set.addMany(input.matrices, input.flags));
         }
         combined.throwIfAborted();
         if (this.#closed || this.#epochs.get(entry.key) !== epoch)

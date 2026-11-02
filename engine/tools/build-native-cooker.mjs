@@ -57,6 +57,7 @@ const sources = [
   join(coreDir, "src", "OegPackCodec.cpp"),
   join(coreDir, "src", "import", "GltfImporter.cpp"),
   join(coreDir, "src", "geometry", "CanonicalGeometry.cpp"),
+  join(coreDir, "src", "geometry", "CookedGeometryDomain.cpp"),
   join(coreDir, "src", "geometry", "GeometryCooker.cpp"),
   join(coreDir, "src", "product", "DecodedGeometryProduct.cpp"),
   join(coreDir, "src", "package", "OegPackWriter.cpp"),

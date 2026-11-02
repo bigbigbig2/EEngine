@@ -47,6 +47,7 @@ add_executable(eengine-asset-cooker
     src/OegPackCodec.cpp
     src/import/GltfImporter.cpp
     src/geometry/CanonicalGeometry.cpp
+    src/geometry/CookedGeometryDomain.cpp
     src/geometry/GeometryCooker.cpp
     src/product/DecodedGeometryProduct.cpp
     src/package/OegPackWriter.cpp

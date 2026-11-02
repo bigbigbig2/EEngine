@@ -107,7 +107,7 @@ export async function hashSpan(span, signal) {
     if (span.offset + span.bytes > BigInt((await file.stat()).size))
       throw new Error("Source range exceeds file");
     const scratch = Buffer.alloc(Number(span.bytes < 1024n * 1024n ? span.bytes : 1024n * 1024n));
-    for (let at = 0n; at < span.bytes; ) {
+    for (let at = 0n; at < span.bytes;) {
       signal?.throwIfAborted();
       const count = Number(
         span.bytes - at < BigInt(scratch.length) ? span.bytes - at : BigInt(scratch.length)
@@ -142,6 +142,10 @@ export async function readOfflineCatalog(input, { cooker = NATIVE_COOKER_PATH, s
   let closureBytes = 0;
   for (const path of sourcePaths) closureBytes += (await stat(path)).size;
   for (const task of catalog.tasks) {
+    if (source.document.meshes?.[task.mesh]?.primitives?.[task.primitive]?.extensions?.KHR_materials_variants)
+      throw new Error(
+        "Offline static Model Product does not yet publish KHR_materials_variants; refusing to discard variant consumers"
+      );
     task.spans = task.views.map((view) => sourceSpan(input, source, view));
     const hashes = [];
     for (const span of task.spans) hashes.push(await hashSpan(span, signal));

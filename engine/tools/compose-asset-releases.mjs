@@ -1,4 +1,4 @@
-import { mkdir, open, writeFile } from "node:fs/promises";
+import { mkdir, open, writeFile, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import {
   AssetCompilerStore,
@@ -9,6 +9,7 @@ import {
 import { verifyAssetRelease, planAssetRelease } from "./asset-package-planner.mjs";
 import { readBlob } from "./asset-release-accounting.mjs";
 import { readInstanceProduct, writeInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
+import { assignReleaseLocality } from "./repack-asset-release.mjs";
 
 /** Offline composition only. Reuses immutable geometry/image blobs and the same
  * planner. Remaps finite material/model dictionaries and stable placement IDs. */
@@ -113,6 +114,7 @@ export async function composeAssetReleases(inputs, output, extras = {}) {
           used += next.bytesRead;
         }
         const id = await put(bytes, row.kind, row.priority ?? 1, row.id);
+        blobs.at(-1).kinds = row.kinds;
         if (id !== row.id) throw new Error("Composition source changed");
       } finally {
         await file.close();
@@ -121,7 +123,9 @@ export async function composeAssetReleases(inputs, output, extras = {}) {
     for (const id of scene.images) images.add(id);
     for (const id of scene.models) {
       const model = JSON.parse(await readBlob(input, closure.rows, id));
-      models.push(await json({ ...model, material: model.material + materialBase }, "model"));
+      models.push(
+        await json({ ...model, materials: model.materials.map((index) => index + materialBase) }, "model")
+      );
     }
     for (const page of scene.cellPages)
       for (const cell of JSON.parse(await readBlob(input, closure.rows, page))) {
@@ -187,5 +191,10 @@ export async function composeAssetReleases(inputs, output, extras = {}) {
     },
     "scene"
   );
+  await assignReleaseLocality(blobs, scene, async (id, limit = 8 * 1024 ** 2) => {
+    const bytes = await readFile(join(scratch, id));
+    if (bytes.length > limit) throw new RangeError("Composition metadata exceeds locality read budget");
+    return bytes;
+  });
   return planAssetRelease({ output, store, blobs, scene, qualityEvaluated });
 }

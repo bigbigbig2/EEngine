@@ -1,5 +1,7 @@
 #include "eengine_asset/OegPackWriter.h"
 #include "eengine_asset/CanonicalGeometry.h"
+#include "eengine_asset/CookedGeometryDomain.h"
+#include <chrono>
 
 #include <algorithm>
 #include <cstdlib>
@@ -69,6 +71,7 @@ int main(int argc, char** argv) {
         const std::string input = argv[1];
         std::string output;
         std::string canonicalOutput;
+        std::string domainOutput;
         std::uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
         std::uint64_t shardBytes = 256ull * 1024ull * 1024ull;
         std::uint64_t memoryLimit = 2ull * 1024ull * 1024ull * 1024ull;
@@ -81,12 +84,21 @@ int main(int argc, char** argv) {
             if (option == "--out") output = value;
             else if (option == "--canonical-output") canonicalOutput = value;
             else if (option == "--canonical-input") selection.canonicalInput = ParseU64(value, "canonical-input") == 1u;
+            else if (option == "--domain-list") selection.domainList = ParseU64(value, "domain-list") == 1u;
+            else if (option == "--domain-output") domainOutput = value;
             else if (option == "--threads") threads = ParseU32(value, "threads");
             else if (option == "--memory-limit") memoryLimit = ParseU64(value, "memory-limit");
             else if (option == "--mesh") selection.mesh = ParseU32(value, "mesh");
             else if (option == "--primitive") selection.primitive = ParseU32(value, "primitive");
             else if (option == "--prototype") selection.prototypeOnly = ParseU64(value, "prototype") == 1u;
             else if (option == "--emit-mask") selection.emissionMask = ParseU32(value, "emit-mask");
+            else if (option == "--cook-mask") selection.cookMask = ParseU32(value, "cook-mask");
+            else if (option == "--normal-uv") {
+                if (value != "-1" && value != "0" && value != "1") throw std::runtime_error("Invalid normal UV set");
+                selection.normalUvSet = std::stoi(value);
+            }
+            else if (option.starts_with("--uv-weight-") && option.size() == 13u && option.back() >= '0' && option.back() <= '3')
+                selection.uvWeights[option.back() - '0'] = ParseFloat(value, "UV weight");
             else if (option == "--shard-bytes") shardBytes = ParseU64(value, "shard-bytes");
             else if (option == "--meshlet-vertices") recipe.meshletMaxVertices = ParseU32(value, "meshlet-vertices");
             else if (option == "--meshlet-triangles") recipe.meshletMaxTriangles = ParseU32(value, "meshlet-triangles");
@@ -95,7 +107,7 @@ int main(int argc, char** argv) {
             else if (option == "--bootstrap-budget") recipe.bootstrapGeometryBudgetBytes = ParseU64(value, "bootstrap-budget");
             else throw std::runtime_error("unknown option: " + option);
         }
-        if (output.empty() && canonicalOutput.empty()) throw std::runtime_error("--out or --canonical-output is required");
+        if (output.empty() && canonicalOutput.empty() && domainOutput.empty()) throw std::runtime_error("--out, --domain-output or --canonical-output is required");
         if (threads == 0u) throw std::runtime_error("--threads must be positive");
         struct JobHandle {
             HANDLE value = nullptr;
@@ -112,7 +124,17 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("cannot install process memory limit: " + std::to_string(GetLastError()));
             }
         }
-        if (!canonicalOutput.empty()) {
+        eengine::asset::CookEvidenceV4 domainEvidence;
+        if (!domainOutput.empty()) {
+            const auto canonical = eengine::asset::ReadCanonicalPrototype(input);
+            const auto domain = eengine::asset::CookGeometryAssetV4(canonical, recipe, domainEvidence);
+            eengine::asset::WriteCookedGeometryDomain(domainOutput, domain);
+            PROCESS_MEMORY_COUNTERS_EX counters{}; counters.cb = sizeof(counters);
+            if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
+                throw std::runtime_error("Cannot read domain process peak");
+            domainEvidence.peakWorkingBytes = counters.PeakWorkingSetSize;
+        } else if (!canonicalOutput.empty()) {
+            const auto started = std::chrono::steady_clock::now();
             selection.prototypeOnly = true;
             const auto imported = eengine::asset::ImportGltfCanonical(input, selection);
             eengine::asset::WriteCanonicalPrototype(canonicalOutput, imported.assets.at(0));
@@ -120,11 +142,17 @@ int main(int argc, char** argv) {
             counters.cb = sizeof(counters);
             if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters))) throw std::runtime_error("Cannot read canonical process peak");
             std::cout << "{\"canonicalHash\":\"" << eengine::asset::Hex(imported.assets.at(0).sourceHash)
-                      << "\",\"peakWorkingBytes\":" << counters.PeakWorkingSetSize << "}\n";
+                      << "\",\"boundsMin\":[";
+            for (unsigned axis = 0u; axis < 3u; ++axis) std::cout << (axis ? "," : "") << imported.assets.at(0).boundsMin[axis];
+            std::cout << "],\"boundsMax\":[";
+            for (unsigned axis = 0u; axis < 3u; ++axis) std::cout << (axis ? "," : "") << imported.assets.at(0).boundsMax[axis];
+            std::cout << "],\"canonicalMs\":" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count()
+                      << ",\"peakWorkingBytes\":" << counters.PeakWorkingSetSize << "}\n";
             return 0;
         }
-        const auto result = eengine::asset::CookAndWriteSceneV4(input, output, recipe, shardBytes, threads, selection);
-        const auto& e = result.evidence;
+        const auto result = domainOutput.empty() ? eengine::asset::CookAndWriteSceneV4(input, output, recipe, shardBytes, threads, selection)
+            : eengine::asset::WriteSceneResultV4{};
+        const auto& e = domainOutput.empty() ? result.evidence : domainEvidence;
         std::string scenePath = result.scenePath;
         std::replace(scenePath.begin(), scenePath.end(), '\\', '/');
         std::cout << "{\"scene\":\"" << scenePath << "\",\"packs\":" << result.packs.size()

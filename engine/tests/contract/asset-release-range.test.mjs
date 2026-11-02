@@ -6,6 +6,80 @@ import { join } from "node:path";
 import { AssetCompilerStore } from "../../tools/asset-compiler-store.mjs";
 import { planAssetRelease } from "../../tools/asset-package-planner.mjs";
 import { AssetRelease } from "../../.test-dist/assets/AssetRelease.js";
+import { contentHash } from "../../tools/asset-compiler-store.mjs";
+import { writeReleaseLocators } from "../../.test-dist/assets/ReleaseLocator.js";
+
+test("adjacent cold batches share one Range and still authenticate every blob; corruption and capacity reject", async () => {
+  const payloads = [Buffer.from("first payload"), Buffer.from("second payload")];
+  const ids = payloads.map(contentHash),
+    shard = Buffer.concat(payloads),
+    shardId = contentHash(shard);
+  const rows = payloads.map((bytes, index) => ({
+    id: ids[index],
+    bytes: bytes.length,
+    decodedBytes: bytes.length,
+    offset: String(index ? payloads[0].length : 0),
+    objectBytes: String(shard.length),
+    uri: `shards/${shardId}.oepack`,
+    kind: "instance",
+    kinds: ["instance"],
+    priority: 1
+  }));
+  const locators = new Map();
+  const pages = {};
+  for (const prefix of new Set(ids.map((id) => id.slice(0, 2)))) {
+    const bytes = Buffer.from(writeReleaseLocators(rows.filter((row) => row.id.startsWith(prefix))));
+    const id = contentHash(bytes),
+      uri = `locators/${id}.oelc`;
+    pages[prefix] = { uri, id, bytes: bytes.length };
+    locators.set(`/${uri}`, bytes);
+  }
+  const { canonicalJson } = await import("../../tools/asset-compiler-store.mjs");
+  const root = {
+    schema: "eengine-asset-release-v2",
+    profile: "exact-soa4-query4-image5-scene1",
+    scene: ids[0],
+    locatorPages: pages,
+    blobCount: 2,
+    qualityEvaluated: false
+  };
+  const originalFetch = globalThis.fetch;
+  let requests = 0,
+    corrupt = false;
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/release.json")
+      return new Response(canonicalJson({ ...root, releaseId: contentHash(canonicalJson(root)) }));
+    if (locators.has(path)) return new Response(locators.get(path));
+    const range = new Headers(init?.headers).get("Range");
+    const [, first, last] = /bytes=(\d+)-(\d+)/.exec(range).map(Number);
+    const bytes = shard.subarray(first, last + 1).slice();
+    if (corrupt) bytes[bytes.length - 1] ^= 1;
+    requests++;
+    return new Response(bytes, {
+      status: 206,
+      headers: { "Content-Range": `bytes ${first}-${last}/${shard.length}` }
+    });
+  };
+  let release;
+  try {
+    release = await AssetRelease.open("https://fixture.test/release.json");
+    const batch = await release.readMany(ids);
+    assert.equal(requests, 1);
+    for (const [index, id] of ids.entries()) assert.deepEqual(Buffer.from(batch.get(id)), payloads[index]);
+    corrupt = true;
+    await assert.rejects(release.readMany(ids), /hash mismatch/);
+    await assert.rejects(release.readMany(new Array(65).fill(ids[0])), /64 blobs/);
+    const aborted = new AbortController();
+    aborted.abort(new Error("cancelled empty batch"));
+    await assert.rejects(release.readMany([], aborted.signal), /cancelled empty batch/);
+    release.close(new Error("closed empty batch"));
+    await assert.rejects(release.readMany([]), /closed empty batch/);
+  } finally {
+    release?.close();
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test("Release Range rejects status/hash/extent corruption; cancelled locator waiter cannot revoke a sibling", async () => {
   const root = await mkdtemp(join(tmpdir(), "release-range-")),

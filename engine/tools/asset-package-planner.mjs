@@ -5,6 +5,23 @@ import { resolve, join, dirname, relative, isAbsolute } from "node:path";
 import { AssetCompilerStore, contentHash, canonicalJson, hashFile } from "./asset-compiler-store.mjs";
 import { writeReleaseLocators, readReleaseLocators } from "../.test-dist/assets/ReleaseLocator.js";
 import { readInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
+import { ImageTexturePages } from "../.test-dist/assets/ImageTexturePages.js";
+import { imagePlaneConstant } from "../.test-dist/assets/ImageTextureProduct.js";
+
+/** Physical first-use hints must match the runtime's complete protected tail,
+ * including NPOT/gutter owner dependencies, rather than an arbitrary mip count. */
+export function imageBootstrapPayloads(directory) {
+  const pages = new ImageTexturePages(directory),
+    ids = new Set();
+  for (const item of directory.items)
+    if (directory.planes[item.plane].mode === "resident") ids.add(item.sha256);
+  for (let plane = 0; plane < directory.planes.length; plane++) {
+    if (directory.planes[plane].mode !== "virtual" || imagePlaneConstant(directory.planes[plane])) continue;
+    for (const level of pages.tail(plane).levels)
+      for (const owner of level.page.owners) ids.add(directory.items[owner].sha256);
+  }
+  return ids;
+}
 
 /** Stable affinity buckets bound update amplification. Layout never changes a
  * Product/Blob ID or invokes a compiler/encoder. All extents remain u64. */
@@ -18,6 +35,7 @@ async function planUnlocked({
   scene,
   qualityEvaluated = false,
   shardBytes = 16 * 1024 ** 2,
+  trace = [],
   signal
 }) {
   output = resolve(output);
@@ -34,45 +52,159 @@ async function planUnlocked({
     const prior = unique.get(blob.id);
     if (prior && prior.bytes !== blob.bytes) throw new Error("Conflicting immutable blob extent");
     await store.blob(blob.id, blob.bytes);
-    if (!prior) unique.set(blob.id, { ...blob, kinds: [blob.kind] });
+    if (!prior)
+      unique.set(blob.id, { ...blob, kinds: [...new Set([blob.kind, ...(blob.kinds ?? [])])].sort() });
     else {
-      const kinds = [...new Set([...prior.kinds, blob.kind])].sort();
-      unique.set(blob.id, { ...(blob.priority < prior.priority ? blob : prior), kinds });
+      const kinds = [...new Set([...prior.kinds, blob.kind, ...(blob.kinds ?? [])])].sort();
+      const rank = (value) =>
+        canonicalJson([
+          value.priority === 0 ? 0 : 1,
+          value.dependencyGroup ?? value.spatialKey ?? value.affinity ?? value.id,
+          value.kind,
+          value.affinity ?? value.id,
+          value.accessUnit ?? "",
+          value.firstUseClass ?? 3,
+          value.order ?? 0,
+          value.decodedBytes ?? value.bytes
+        ]);
+      unique.set(blob.id, {
+        ...(rank(blob) < rank(prior) ? blob : prior),
+        kinds,
+        dependencies: [...new Set([...(prior.dependencies ?? []), ...(blob.dependencies ?? [])])].sort()
+      });
     }
   }
   if (!unique.has(scene)) throw new Error("Release scene root is absent");
+  // Explicit first-use dependencies, not every transitive scene resource. A
+  // cell directory is discoverable at bootstrap; its cells remain demand-only.
+  const queue = [...unique.values()].filter((blob) => blob.priority === 0).map((blob) => blob.id);
+  const visited = new Set();
+  for (let at = 0; at < queue.length; at++) {
+    const id = queue[at];
+    if (visited.has(id)) continue;
+    visited.add(id);
+    const blob = unique.get(id);
+    if (!blob) throw new Error("Planner first-use dependency is missing");
+    blob.priority = 0;
+    for (const dependency of blob.dependencies ?? []) queue.push(dependency);
+    if (queue.length > 8_000_000) throw new RangeError("Planner dependency edge capacity exceeded");
+  }
+  if (!Array.isArray(trace) || trace.length > 1_000_000)
+    throw new RangeError("Planner trace exceeds capacity");
+  const firstDemand = new Map();
+  for (let index = 0; index < trace.length; index++) {
+    if (!unique.has(trace[index])) throw new Error("Trace references an undeclared blob");
+    if (!firstDemand.has(trace[index])) firstDemand.set(trace[index], index);
+  }
+  const accessDemand = new Map();
+  for (const blob of unique.values()) {
+    if (blob.accessUnit && firstDemand.has(blob.id))
+      accessDemand.set(
+        blob.accessUnit,
+        Math.min(accessDemand.get(blob.accessUnit) ?? Infinity, firstDemand.get(blob.id))
+      );
+  }
+  const demandOrder = (blob) =>
+    blob.accessUnit
+      ? (accessDemand.get(blob.accessUnit) ?? Infinity)
+      : (firstDemand.get(blob.id) ?? Infinity);
   const buckets = new Map();
   for (const blob of unique.values()) {
-    const bucket = `${blob.priority === 0 ? "bootstrap" : "stream"}/${contentHash(blob.affinity ?? blob.id).slice(0, 1)}`;
+    const locality = blob.dependencyGroup ?? blob.spatialKey ?? blob.affinity ?? blob.id;
+    const bucket = `${blob.priority === 0 ? "bootstrap" : "stream"}/${contentHash(locality).slice(0, 1)}`;
     let group = buckets.get(bucket);
     if (!group) buckets.set(bucket, (group = []));
     group.push(blob);
   }
   await mkdir(join(output, "shards"), { recursive: true });
   const rows = [],
-    shards = [];
+    shards = [],
+    layoutCosts = [];
   for (const [bucket, group] of [...buckets].sort(([a], [b]) => a.localeCompare(b))) {
-    group.sort(
+    const affinityOrder = [...group].sort(
       (a, b) =>
         (a.affinity ?? a.id).localeCompare(b.affinity ?? b.id) ||
         (a.order ?? 0) - (b.order ?? 0) ||
         a.id.localeCompare(b.id)
     );
-    const batches = [];
-    let current = [],
-      bytes = 0;
-    for (const blob of group) {
-      if (blob.bytes > shardBytes)
-        throw new RangeError("One blob exceeds package shard capacity; split its producer domain");
-      if (bytes + blob.bytes > shardBytes && current.length) {
-        batches.push(current);
-        current = [];
+    group.sort(
+      (a, b) =>
+        (a.dependencyGroup ?? a.spatialKey ?? a.affinity ?? a.id).localeCompare(
+          b.dependencyGroup ?? b.spatialKey ?? b.affinity ?? b.id
+        ) ||
+        demandOrder(a) - demandOrder(b) ||
+        (a.firstUseClass ?? 3) - (b.firstUseClass ?? 3) ||
+        (a.affinity ?? a.id).localeCompare(b.affinity ?? b.id) ||
+        (a.order ?? 0) - (b.order ?? 0) ||
+        a.id.localeCompare(b.id)
+    );
+    const pack = (ordered) => {
+      const batches = [];
+      let current = [],
         bytes = 0;
+      // A geometry/query affinity pair is an indivisible Range access, even at a
+      // shard boundary. Deterministic next-fit bounds bytes without a solver.
+      const units = [];
+      for (const blob of ordered) {
+        const last = units.at(-1);
+        if (last && blob.accessUnit && last[0].accessUnit === blob.accessUnit) last.push(blob);
+        else units.push([blob]);
       }
-      current.push(blob);
-      bytes += blob.bytes;
-    }
-    if (current.length) batches.push(current);
+      for (const unit of units) {
+        const unitBytes = unit.reduce((sum, blob) => sum + blob.bytes, 0);
+        if (unitBytes > shardBytes)
+          throw new RangeError("One blob exceeds package shard capacity; split its producer domain");
+        if (bytes + unitBytes > shardBytes && current.length) {
+          batches.push(current);
+          current = [];
+          bytes = 0;
+        }
+        current.push(...unit);
+        bytes += unitBytes;
+      }
+      if (current.length) batches.push(current);
+      return batches;
+    };
+    const cost = (batches) => {
+      let runs = 0,
+        encodedBytes = 0;
+      const groupShards = new Map();
+      for (let shard = 0; shard < batches.length; shard++) {
+        let previous = null;
+        for (const blob of batches[shard]) {
+          const demand =
+            blob.accessUnit ?? blob.dependencyGroup ?? blob.spatialKey ?? blob.affinity ?? blob.id;
+          if (demand !== previous) runs++;
+          previous = demand;
+          encodedBytes += blob.bytes;
+          const group = blob.dependencyGroup ?? demand;
+          let shards = groupShards.get(group);
+          if (!shards) groupShards.set(group, (shards = new Set()));
+          shards.add(shard);
+        }
+      }
+      const localityShardReferences = [...groupShards.values()].reduce((sum, shards) => sum + shards.size, 0);
+      return { accessRuns: runs, localityShardReferences, encodedBytes, shards: batches.length };
+    };
+    const local = pack(group),
+      prior = pack(affinityOrder);
+    const localCost = cost(local),
+      priorCost = cost(prior);
+    // Request count is primary: exact-adjacent reads have no overfetch. Equal
+    // request cost prefers fewer shard references, then deterministic locality.
+    // Trace explicitly chooses first-use ordering, never semantic product data.
+    const useLocal =
+      trace.length > 0 ||
+      localCost.accessRuns < priorCost.accessRuns ||
+      (localCost.accessRuns === priorCost.accessRuns &&
+        localCost.localityShardReferences <= priorCost.localityShardReferences);
+    const batches = useLocal ? local : prior;
+    layoutCosts.push({
+      bucket,
+      selected: useLocal ? "dependency-locality" : "affinity",
+      local: localCost,
+      affinity: priorCost
+    });
     for (const batch of batches) {
       signal?.throwIfAborted();
       const pending = join(output, "shards", `${randomUUID()}.partial`),
@@ -165,6 +297,7 @@ async function planUnlocked({
     rows,
     logicalBytes: blobs.reduce((sum, blob) => sum + blob.bytes, 0),
     uniqueBytes: rows.reduce((sum, row) => sum + row.bytes, 0),
+    layoutCosts,
     paddingBytes: 0
   };
 }
@@ -295,7 +428,28 @@ export async function verifyAssetRelease(output, root = null, signal) {
       value.models.forEach((id) => requireBlob(id, "model"));
       value.cellPages.forEach((id) => requireBlob(id, "cell-directory"));
     } else if (row.kind === "model") {
-      if (value.schema !== "eengine-model-product-v1") throw new Error("Invalid Model Product schema");
+      if (
+        value.schema !== "eengine-model-product-v2" ||
+        !Array.isArray(value.domains) ||
+        !value.domains.length ||
+        value.domains.length > 8 ||
+        !Array.isArray(value.materials) ||
+        !value.materials.length ||
+        value.materials.length > 8 ||
+        value.materials.some((index) => !Number.isInteger(index) || index < 0 || index >= 65536) ||
+        value.domains.some(
+          (domain) =>
+            !Number.isSafeInteger(domain.asset) ||
+            domain.asset < 0 ||
+            !Number.isInteger(domain.slot) ||
+            domain.slot < 0 ||
+            domain.slot >= value.materials.length ||
+            !Number.isSafeInteger(domain.source) ||
+            domain.source < 0 ||
+            domain.source >= 0xffffffff
+        )
+      )
+        throw new Error("Invalid Model Product schema/bindings");
       requireBlob(value.geometry, "geometry-product");
     } else if (row.kind === "geometry-product") {
       if (value.schema !== "eengine-geometry-release-v1") throw new Error("Invalid Geometry release schema");
