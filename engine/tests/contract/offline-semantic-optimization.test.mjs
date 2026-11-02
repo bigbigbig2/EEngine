@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { offlineSemanticFixture } from "../helpers/offline-semantic-fixture.mjs";
@@ -13,6 +13,20 @@ import { AssetReleaseScene } from "../../.test-dist/loaders/loadAssetRelease.js"
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { repackAssetRelease } from "../../tools/repack-asset-release.mjs";
 import { composeAssetReleases } from "../../tools/compose-asset-releases.mjs";
+import { geometryLivenessFixture } from "../helpers/geometry-liveness-fixture.mjs";
+import { installGeometryZstdNodeHost } from "../helpers/geometry-zstd-node-host.mjs";
+import {
+  openOegPackV5,
+  MemoryRangeReadablePackV5,
+  decodeOegPackPageV5
+} from "../../.test-dist/assets/OegPackV5.js";
+import {
+  decodeGroupHeaderV4,
+  decodeMeshletHeaderV4,
+  OEGPACK_V4_MESHLET_HEADER_BYTES
+} from "../../.test-dist/assets/GeometryAbiV4.js";
+import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
+installGeometryZstdNodeHost();
 
 const root = await mkdtemp(join(tmpdir(), "offline-semantic-"));
 async function compile(name, options = {}) {
@@ -28,8 +42,8 @@ test("compatible primitive tasks publish one prototype/model and 100 exact logic
   const { output, compiled, catalog } = await compile("prototype");
   assert.equal(catalog.tasks.length, 3);
   assert.equal(compiled.prototypes.length, 1);
-  assert.equal(compiled.scene.packs.length, 1);
-  assert.equal(compiled.scene.assets.length, 3, "independent query/hierarchy/culling domains survive");
+  assert.equal(compiled.packs.length, 1);
+  assert.equal(compiled.assets.length, 3, "independent query/hierarchy/culling domains survive");
   const release = await compileAssetRelease({ output, compiled, catalog, cas: join(root, "cas") });
   const sceneProduct = JSON.parse(await readBlob(output, release.rows, release.root.scene));
   assert.equal(sceneProduct.models.length, 1);
@@ -52,6 +66,30 @@ test("compatible primitive tasks publish one prototype/model and 100 exact logic
   });
   assert.equal(repacked.root.scene, release.root.scene);
   assert.deepEqual(repacked.rows.map((row) => row.id).sort(), release.rows.map((row) => row.id).sort());
+  await assert.rejects(
+    repackAssetRelease(output, join(root, "wrong-trace"), {
+      cas: join(root, "cas"),
+      trace: { schema: "eengine-asset-access-trace-v1", scene: "0".repeat(64), events: [] }
+    }),
+    /trace schema\/scene/
+  );
+  const trace = {
+    schema: "eengine-asset-access-trace-v1",
+    scene: release.root.scene,
+    events: release.rows
+      .filter((row) => row.kind === "geometry")
+      .map((row, index) => ({ ids: [row.id], startedMs: index, priority: 1, cacheHit: false }))
+  };
+  const tracedCompile = await compileAssetRelease({
+    output,
+    compiled,
+    catalog,
+    cas: join(root, "cas"),
+    trace,
+    layout: "trace"
+  });
+  assert.equal(tracedCompile.root.scene, release.root.scene);
+  assert.deepEqual(tracedCompile.rows.map((row) => row.id).sort(), release.rows.map((row) => row.id).sort());
   const composed = await composeAssetReleases([output, output], join(root, "composed"));
   const combined = JSON.parse(await readBlob(join(root, "composed"), composed.rows, composed.root.scene));
   assert.equal(combined.placements, 200);
@@ -115,8 +153,12 @@ test("dead UV1 and unconsumed authored tangent converge before canonical hash, w
     a.compiled.jobs.map((j) => j.canonicalBlob),
     b.compiled.jobs.map((j) => j.canonicalBlob)
   );
-  assert.deepEqual(a.compiled.scene.packs, b.compiled.scene.packs);
-  assert.ok(b.compiled.jobs.every((j) => j.reused));
+  assert.deepEqual(a.compiled.packs, b.compiled.packs);
+  assert.ok(
+    b.compiled.jobs.every(
+      (j) => j.reused && j.canonicalReused && j.canonicalExecutions === 0 && j.lodExecutions === 0
+    )
+  );
   const tangentOnly = await compile("dead-tangent-only", { uv1: 0, tangent: -1 });
   assert.deepEqual(
     tangentOnly.compiled.jobs.map((job) => job.canonicalBlob),
@@ -126,6 +168,11 @@ test("dead UV1 and unconsumed authored tangent converge before canonical hash, w
   const liveA = await compile("live-a", { uv1: 0, liveUv1: true });
   const liveB = await compile("live-b", { uv1: 0.375, liveUv1: true });
   assert.ok(liveA.compiled.jobs.every((j, i) => j.canonicalBlob !== liveB.compiled.jobs[i].canonicalBlob));
+  assert.ok(
+    liveB.compiled.jobs.every(
+      (j) => !j.canonicalReused && !j.reused && j.canonicalExecutions === 1 && j.lodExecutions === 1
+    )
+  );
   const normal = await compile("normal-tangent", {
     liveUv1: true,
     edit(document) {
@@ -135,6 +182,18 @@ test("dead UV1 and unconsumed authored tangent converge before canonical hash, w
   assert.ok(normal.compiled.jobs.every((job) => job.cookAttributeMask & 4));
   assert.ok(
     normal.compiled.jobs.every((job, i) => job.canonicalBlob !== liveA.compiled.jobs[i].canonicalBlob)
+  );
+  const normalChanged = await compile("normal-uv1-changed", {
+    liveUv1: true,
+    uv1: 0.25,
+    edit(document) {
+      for (const material of document.materials) material.normalTexture = { index: 0, texCoord: 1 };
+    }
+  });
+  assert.ok(
+    normalChanged.compiled.jobs.every(
+      (job) => !job.canonicalReused && !job.reused && job.canonicalExecutions === 1 && job.lodExecutions === 1
+    )
   );
 });
 
@@ -196,8 +255,12 @@ test("concrete material changes do not recook geometry and identical domains pre
       document.materials[1].pbrMetallicRoughness.baseColorFactor = [0.25, 0.75, 0.5, 1];
     }
   });
-  assert.deepEqual(a.compiled.scene.packs, b.compiled.scene.packs);
-  assert.ok(b.compiled.jobs.every((job) => job.reused));
+  assert.deepEqual(a.compiled.packs, b.compiled.packs);
+  assert.ok(
+    b.compiled.jobs.every(
+      (job) => job.reused && job.canonicalReused && job.canonicalExecutions === 0 && job.lodExecutions === 0
+    )
+  );
   assert.equal(b.compiled.prototypes.length, 1);
   const domains = b.compiled.prototypes[0].domains;
   assert.equal(new Set(domains.map((domain) => domain.asset)).size, 1);
@@ -212,6 +275,21 @@ test("concrete material changes do not recook geometry and identical domains pre
     cas: join(root, "cas")
   });
   const scene = JSON.parse(await readBlob(b.output, release.rows, release.root.scene));
+  const originalRelease = await compileAssetRelease({
+    output: a.output,
+    compiled: a.compiled,
+    catalog: a.catalog,
+    cas: join(root, "cas")
+  });
+  const originalScene = JSON.parse(
+    await readBlob(a.output, originalRelease.rows, originalRelease.root.scene)
+  );
+  assert.notEqual(scene.material, originalScene.material, "material parameter product updates independently");
+  assert.equal(
+    scene.models[0],
+    originalScene.models[0],
+    "unchanged geometry and binding dictionary preserve Model identity"
+  );
   const model = JSON.parse(await readBlob(b.output, release.rows, scene.models[0]));
   assert.deepEqual(
     model.domains.map((domain) => domain.source),
@@ -222,6 +300,12 @@ test("concrete material changes do not recook geometry and identical domains pre
     [0, 1, 2]
   );
   assert.deepEqual(model.materials, [0, 1, 2]);
+  const conflict = structuredClone(b.compiled);
+  conflict.prototypes[0].domains[1].materialSlot = 0;
+  await assert.rejects(
+    compileAssetRelease({ output: b.output, compiled: conflict, catalog: b.catalog, cas: join(root, "cas") }),
+    /slot has conflicting/
+  );
 });
 
 test("changing one primitive rebuilds assembly but reuses sibling LOD domains", async () => {
@@ -263,4 +347,247 @@ test("changing one primitive rebuilds assembly but reuses sibling LOD domains", 
       /cooked domain/i
     );
   }
+});
+
+test("semantic import keys ignore placements while full snapshots detect dead data and reject publication races", async () => {
+  const a = await compile("transform-a");
+  const b = await compile("transform-b", {
+    edit(document) {
+      document.nodes[0].translation[0] = 17;
+    }
+  });
+  assert.notEqual(a.catalog.sourceSnapshot, b.catalog.sourceSnapshot);
+  assert.ok(
+    b.compiled.jobs.every(
+      (job) => job.canonicalReused && job.reused && job.canonicalExecutions === 0 && job.lodExecutions === 0
+    )
+  );
+  assert.notDeepEqual(a.compiled.modelPlacements[0].transform, b.compiled.modelPlacements[0].transform);
+  const release = await compileAssetRelease({
+    output: a.output,
+    compiled: a.compiled,
+    catalog: a.catalog,
+    cas: join(root, "cas")
+  });
+  const transformed = await compileAssetRelease({
+    output: b.output,
+    compiled: b.compiled,
+    catalog: b.catalog,
+    cas: join(root, "cas")
+  });
+  const sceneA = JSON.parse(await readBlob(a.output, release.rows, release.root.scene)),
+    sceneB = JSON.parse(await readBlob(b.output, transformed.rows, transformed.root.scene));
+  assert.deepEqual(sceneA.models, sceneB.models, "placement changes preserve Model identity");
+  assert.notDeepEqual(sceneA.cellPages, sceneB.cellPages, "placement changes update Instance/Cell products");
+  const original = await readFile(a.input),
+    mutated = Buffer.from(original);
+  mutated[mutated.length - 1] ^= 1;
+  await writeFile(a.input, mutated);
+  await assert.rejects(a.catalog.assertSnapshot(), /dependency changed/);
+  await assert.rejects(
+    compileAssetRelease({
+      output: a.output,
+      compiled: a.compiled,
+      catalog: a.catalog,
+      cas: join(root, "cas")
+    }),
+    /dependency changed/
+  );
+  assert.equal(JSON.parse(await readFile(join(a.output, "release.json"))).releaseId, release.root.releaseId);
+  await writeFile(a.input, original);
+  const fresh = await readOfflineCatalog(a.input);
+  let checks = 0;
+  const race = {
+    ...fresh,
+    assertSnapshot: async () => {
+      if (++checks === 2) await writeFile(a.input, mutated);
+      await fresh.assertSnapshot();
+    }
+  };
+  await assert.rejects(
+    compileAssetRelease({ output: a.output, compiled: a.compiled, catalog: race, cas: join(root, "cas") }),
+    /dependency changed/
+  );
+  assert.equal(checks, 2, "snapshot is rechecked after packaging and before root publication");
+  assert.equal(JSON.parse(await readFile(join(a.output, "release.json"))).releaseId, release.root.releaseId);
+  assert.equal(
+    await stat(join(a.output, "scene.oescene")).then(
+      () => true,
+      (error) => (error.code === "ENOENT" ? false : Promise.reject(error))
+    ),
+    false
+  );
+});
+
+test("semantic accessor hashes exclude dead interleaved fields and padding, not the complete source snapshot", async () => {
+  const make = (dead) => ({
+    edit(document, accessor) {
+      const rows = new Float32Array([0, 0, 0, dead, dead, 1, 0, 0, dead, dead, 0, 1, 0, dead, dead]);
+      const storage = accessor(rows, "SCALAR");
+      const view = document.accessors[storage].bufferView;
+      document.accessors[storage].count = 3;
+      document.bufferViews[view].byteStride = 20;
+      const position =
+        document.accessors.push({
+          bufferView: view,
+          byteOffset: 0,
+          componentType: 5126,
+          count: 3,
+          type: "VEC3"
+        }) - 1;
+      const uv1 =
+        document.accessors.push({
+          bufferView: view,
+          byteOffset: 12,
+          componentType: 5126,
+          count: 3,
+          type: "VEC2"
+        }) - 1;
+      for (const primitive of document.meshes[0].primitives)
+        primitive.attributes = { POSITION: position, TEXCOORD_1: uv1 };
+    }
+  });
+  const a = await compile("stride-dead-a", make(0.125)),
+    b = await compile("stride-dead-b", make(0.875));
+  assert.notEqual(a.catalog.sourceSnapshot, b.catalog.sourceSnapshot);
+  assert.ok(
+    b.compiled.jobs.every(
+      (job) => job.canonicalReused && job.reused && job.canonicalExecutions === 0 && job.lodExecutions === 0
+    )
+  );
+  assert.equal(
+    b.catalog.metrics.semanticAccessorHashes,
+    1,
+    "one shared position accessor is hashed once across tasks"
+  );
+});
+
+test("all six live streams preserve authored leaf values and finite parent LOD attributes/error", async () => {
+  const input = join(root, "all-live.glb"),
+    output = join(root, "all-live");
+  await writeFile(input, geometryLivenessFixture(0, true, true).glb);
+  const catalog = await readOfflineCatalog(input),
+    compiled = await compileOfflineGeometry({ input, output, catalog, cas: join(root, "cas") });
+  assert.equal(compiled.jobs[0].cookAttributeMask, 63);
+  assert.ok(compiled.jobs[0].parentVertices > 0);
+  const job = compiled.jobs[0],
+    canonical = await readFile(join(root, "cas", "blobs", job.canonicalBlob.slice(0, 2), job.canonicalBlob));
+  const authored = new Map();
+  for (let vertex = 0; vertex < canonical.readUInt32LE(40); vertex++) {
+    const at = 80 + vertex * 72;
+    const key = [0, 1, 2].map((axis) => canonical.readFloatLE(at + axis * 4)).join(",");
+    let list = authored.get(key);
+    if (!list) authored.set(key, (list = []));
+    list.push(Array.from({ length: 18 }, (_, word) => canonical.readFloatLE(at + word * 4)));
+  }
+  const packBytes = await readFile(join(output, compiled.packs[0].uri)),
+    pack = await openOegPackV5(new MemoryRangeReadablePackV5(packBytes));
+  const oct = (view, at) => {
+    let x = view.getInt16(at, true) / 32767,
+      y = view.getInt16(at + 2, true) / 32767,
+      z = 1 - Math.abs(x) - Math.abs(y);
+    if (z < 0) {
+      const old = x;
+      x = (1 - Math.abs(y)) * (old >= 0 ? 1 : -1);
+      y = (1 - Math.abs(old)) * (y >= 0 ? 1 : -1);
+    }
+    const length = Math.hypot(x, y, z);
+    return [x / length, y / length, z / length];
+  };
+  let leafTriangles = 0,
+    parentTriangles = 0;
+  for (const [pageId, page] of pack.pages.entries()) {
+    const slice = (span) => packBytes.subarray(Number(span.offset), Number(span.offset) + span.encodedBytes);
+    const decoded = await decodeOegPackPageV5(
+      pageId,
+      slice(page.geometry),
+      slice(page.query),
+      page,
+      pack.groups,
+      pack.vertexFormats,
+      true
+    );
+    const view = new DataView(decoded.bytes.buffer, decoded.bytes.byteOffset, decoded.bytes.byteLength);
+    for (let group = page.firstGroup; group < page.firstGroup + page.groupCount; group++) {
+      const begin = pack.groups[group].offsetInDecodedPage,
+        header = decodeGroupHeaderV4(view, begin),
+        format = pack.vertexFormats[header.vertexFormatId];
+      assert.equal(format.attributeMask, 63);
+      assert.ok(Number.isFinite(header.parentError) && header.parentError >= 0);
+      for (let cluster = 0; cluster < header.meshletCount; cluster++) {
+        const meshlet = decodeMeshletHeaderV4(
+            view,
+            begin + header.meshletHeaderOffset + cluster * OEGPACK_V4_MESHLET_HEADER_BYTES
+          ),
+          leaf = meshlet.refineGroupId === 0xffffffff;
+        if (leaf) leafTriangles += meshlet.triangleCount;
+        else parentTriangles += meshlet.triangleCount;
+        const base = begin + meshlet.vertexByteOffset,
+          count = meshlet.vertexCount;
+        for (let vertex = 0; vertex < count; vertex++) {
+          const p = [0, 1, 2].map((axis) => view.getFloat32(base + axis * count * 4 + vertex * 4, true));
+          const normal = oct(view, base + format.normalOffset * count + vertex * 4),
+            tangent = oct(view, base + format.tangentOffset * count + vertex * 4);
+          const uv = [format.uv0Offset, format.uv1Offset].flatMap((offset) =>
+            [0, 2].map((axis) =>
+              decodeFloat16(view.getUint16(base + offset * count + vertex * 4 + axis, true))
+            )
+          );
+          const color = [0, 1, 2, 3].map(
+            (axis) => view.getUint8(base + format.colorOffset * count + vertex * 4 + axis) / 255
+          );
+          const signBase =
+            base + count * (format.streamBytesPerVertex - (format.tangentSignEncoding === 2 ? 2 : 0));
+          const sign =
+            format.tangentSignEncoding === 1
+              ? (view.getUint8(signBase + (vertex >> 3)) >> (vertex & 7)) & 1
+                ? -1
+                : 1
+              : view.getInt16(signBase + vertex * 2, true) / 32767;
+          assert.ok([...p, ...normal, ...tangent, ...uv, ...color, sign].every(Number.isFinite));
+          assert.equal(Math.abs(sign), 1);
+          if (!leaf) {
+            assert.equal(p[2], 0, "planar parent stays in the source plane");
+            assert.ok(
+              Math.abs(normal[0]) < 1e-4 && Math.abs(normal[1]) < 1e-4 && Math.abs(normal[2] - 1) < 1e-4,
+              "parent normal preserves the oriented source plane"
+            );
+            assert.ok(
+              Math.abs(tangent[0] + 1) < 1e-4 &&
+                Math.abs(tangent[1]) < 1e-4 &&
+                Math.abs(tangent[2]) < 1e-4 &&
+                sign === -1,
+              "parent tangent basis preserves mirrored UV1 handedness"
+            );
+            // WithUpdate optimizes position and attributes independently. The
+            // invariant is the two live UV maps' mirrored relationship, not
+            // bit-exact UV == new position / 40 after lossy simplification.
+            assert.ok(
+              Math.abs(uv[0] + uv[2]) <= 0.0005 && Math.abs(uv[1] - uv[3]) <= 0.0005,
+              "parent UV maps preserve their analytic mirror relationship within existing half precision"
+            );
+          }
+          if (leaf) {
+            const candidates = authored.get(p.join(","));
+            assert.ok(candidates, "F32 leaf position must be authored");
+            assert.ok(
+              candidates.some(
+                (a) =>
+                  normal.every((v, i) => Math.abs(v - a[3 + i]) <= 1e-4) &&
+                  tangent.every((v, i) => Math.abs(v - a[6 + i]) <= 1e-4) &&
+                  sign === a[9] &&
+                  uv.every(
+                    (v, i) => Math.abs(v - a[10 + i]) <= Math.max(0.0005, Math.abs(a[10 + i]) * 0.0005)
+                  ) &&
+                  color.every((v, i) => Math.abs(v - a[14 + i]) <= 0.5 / 255 + 1e-7)
+              ),
+              "live leaf values obey only existing oct/half/UNORM8 encoding error"
+            );
+          }
+        }
+      }
+    }
+  }
+  assert.equal(leafTriangles, 3200);
+  assert.ok(parentTriangles > 0);
 });

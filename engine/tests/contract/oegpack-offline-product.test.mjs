@@ -5,22 +5,13 @@ import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { productDescriptorForAssetRecords } from "../helpers/geometry-product-fixture.mjs";
-import { attachTriangleQuerySection } from "../helpers/geometry-query-fixture.mjs";
 import { installGeometryZstdNodeHost } from "../helpers/geometry-zstd-node-host.mjs";
 
 globalThis.GPUBufferUsage ??= Object.freeze({ COPY_DST: 8, STORAGE: 128 });
 installGeometryZstdNodeHost();
 
-const { load_oegpack_product } = await import(
-  "../../.test-dist/assets/geometry-product/OegPackProductAsset.js"
-);
-const { createOegPackSceneSource } = await import(
-  "../../.test-dist/assets/geometry-product/OegPackSceneSourceV1.js"
-);
-const { OegPackSceneManifestError, parseOegPackSceneManifestV4 } = await import(
-  "../../.test-dist/assets/geometry-product/OegPackSceneManifestV4.js"
-);
+const { load_oegpack_product } =
+  await import("../../.test-dist/assets/geometry-product/OegPackProductAsset.js");
 const { OegPackV5Error } = await import("../../.test-dist/assets/OegPackV5.js");
 
 const cooker = NATIVE_COOKER_PATH;
@@ -62,7 +53,7 @@ function buildGridGlb(size = 9) {
   }
   const binary = new Uint8Array((binaryBytes + 3) & ~3);
   chunks.forEach((chunk, index) =>
-    binary.set(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength), offsets[index]),
+    binary.set(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength), offsets[index])
   );
   const json = {
     asset: { version: "2.0", generator: "EEngine ADR-0016 offline parity corpus" },
@@ -70,7 +61,7 @@ function buildGridGlb(size = 9) {
     bufferViews: chunks.map((chunk, index) => ({
       buffer: 0,
       byteOffset: offsets[index],
-      byteLength: chunk.byteLength,
+      byteLength: chunk.byteLength
     })),
     accessors: [
       {
@@ -79,22 +70,22 @@ function buildGridGlb(size = 9) {
         count: vertexCount,
         type: "VEC3",
         min: [0, 0, -1],
-        max: [(size - 1) * 0.125, (size - 1) * 0.125, 1],
+        max: [(size - 1) * 0.125, (size - 1) * 0.125, 1]
       },
       { bufferView: 1, componentType: 5126, count: vertexCount, type: "VEC3" },
       { bufferView: 2, componentType: 5126, count: vertexCount, type: "VEC2" },
-      { bufferView: 3, componentType: 5125, count: indices.length, type: "SCALAR" },
+      { bufferView: 3, componentType: 5125, count: indices.length, type: "SCALAR" }
     ],
     materials: [{ name: "offline-opaque" }],
     meshes: [
       {
         name: `offline-${size}`,
-        primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: 3, material: 0 }],
-      },
+        primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: 3, material: 0 }]
+      }
     ],
     nodes: [{ mesh: 0 }],
     scenes: [{ nodes: [0] }],
-    scene: 0,
+    scene: 0
   };
   const jsonSource = new TextEncoder().encode(JSON.stringify(json)),
     jsonBytes = (jsonSource.byteLength + 3) & ~3;
@@ -116,7 +107,7 @@ function buildGridGlb(size = 9) {
 }
 
 let cached;
-/** Cooks one GLB with the Native Offline Cooker and returns pack + manifest bytes. */
+/** Cooks one GLB with the Native Offline Cooker and returns pack bytes. */
 async function cookedFixture(recipe = []) {
   if (cached) return cached;
   const root = await mkdtemp(join(tmpdir(), "eengine-offline-"));
@@ -125,76 +116,23 @@ async function cookedFixture(recipe = []) {
   await writeFile(input, buildGridGlb());
   const run = spawnSync(cooker, [input, "--out", output, "--threads", "1", ...recipe], {
     encoding: "utf8",
-    windowsHide: true,
+    windowsHide: true
   });
   assert.equal(run.status, 0, run.stderr || run.stdout);
   const packName = (await readdir(output)).find((name) => name.endsWith(".oegpack"));
   assert.ok(packName, "the native cooker must emit one .oegpack");
   cached = {
     pack: new Uint8Array(await readFile(join(output, packName))),
-    manifest: await readFile(join(output, "scene.oescene"), "utf8"),
-    packName,
+    packName
   };
   return cached;
 }
-
-test("scene manifest parser accepts the native writer output and rejects malformed manifests", async () => {
-  const fixture = await cookedFixture();
-  const manifest = parseOegPackSceneManifestV4(fixture.manifest);
-  assert.equal(manifest.schema, "eengine-scene-v4");
-  assert.equal(manifest.packs.length, 1);
-  assert.match(manifest.packs[0].packId, /^[0-9a-f]{64}$/u);
-  assert.equal(manifest.assets.length, 1);
-  assert.equal(manifest.instances.length, 1);
-  assert.equal(manifest.instances[0].materialBindingTable, 0);
-  assert.equal(manifest.instances[0].transform.length, 16);
-  assert.ok(manifest.instances[0].transform.every(Number.isFinite));
-
-  const original = JSON.parse(fixture.manifest);
-  const reject = (mutate, pattern) => {
-    const copy = structuredClone(original);
-    mutate(copy);
-    assert.throws(() => parseOegPackSceneManifestV4(JSON.stringify(copy)), pattern);
-  };
-  reject((value) => {
-    value.schema = "eengine-scene-v3";
-  }, OegPackSceneManifestError);
-  reject((value) => {
-    value.packs[0].packId = value.packs[0].packId.toUpperCase();
-  }, /lowercase hex/u);
-  reject((value) => {
-    value.packs[0].packId = "abc";
-  }, /lowercase hex/u);
-  reject((value) => {
-    value.assets[0].pack = 7;
-  }, /outside packs/u);
-  reject((value) => {
-    value.instances[0].asset = 3;
-  }, /outside assets/u);
-  reject((value) => {
-    value.instances[0].transform[3] = "x";
-  }, /finite number/u);
-  reject((value) => {
-    value.instances[0].transform = [1, 2, 3];
-  }, /16 entries/u);
-  reject((value) => {
-    value.instances[0].flags = -1;
-  }, /u32/u);
-  reject((value) => {
-    value.extra = 1;
-  }, /unknown key/u);
-  reject((value) => {
-    delete value.instances;
-  }, /missing 'instances'/u);
-  assert.throws(() => parseOegPackSceneManifestV4("{"), /not valid JSON/u);
-});
 
 test("Offline Product asset serves hash-validated pages from a memory source", async () => {
   const fixture = await cookedFixture();
   const asset = await load_oegpack_product({
     kind: "memory",
-    bytes: fixture.pack,
-    manifest: fixture.manifest,
+    bytes: fixture.pack
   });
   const before = asset.evidence();
   assert.equal(before.selection, "memory");
@@ -202,7 +140,6 @@ test("Offline Product asset serves hash-validated pages from a memory source", a
   assert.equal(before.pageCount, asset.pack.pages.length);
   assert.equal(before.activationPageCount, asset.descriptor.activationPageIds.length);
   assert.ok(before.activationPageCount >= 1 && before.activationPageCount <= before.pageCount);
-  assert.equal(before.manifestReady, true);
   const iterator = asset.revisions()[Symbol.asyncIterator]();
   const revision = (await iterator.next()).value;
   assert.equal(revision.descriptor.revision, 0);
@@ -228,8 +165,10 @@ test("Offline Product asset requires honored HTTP ranges and reports failures", 
   const rangeReads = [];
   try {
     globalThis.fetch = async (url, init) => {
-      if (String(url).endsWith("scene.oescene"))
-        return new Response(fixture.manifest, { status: 200, headers: { "content-encoding": "identity" } });
+      assert.ok(
+        !String(url).endsWith("scene.oescene"),
+        "pure Geometry Provider cannot request an implicit legacy scene"
+      );
       if (String(url).endsWith("bad.oegpack"))
         return new Response("no ranges here", { status: 200, headers: { "content-encoding": "identity" } });
       if (String(url).endsWith("missing.oegpack")) return new Response("", { status: 404 });
@@ -244,115 +183,26 @@ test("Offline Product asset requires honored HTTP ranges and reports failures", 
         status: 206,
         headers: {
           "content-range": `bytes ${start}-${end}/${fixture.pack.byteLength}`,
-          "content-encoding": "identity",
-        },
+          "content-encoding": "identity"
+        }
       });
     };
     const asset = await load_oegpack_product({
       kind: "http-range",
-      url: "https://offline.test/pack.oegpack",
-      manifestUrl: "https://offline.test/scene.oescene",
+      url: "https://offline.test/pack.oegpack"
     });
-    assert.equal(asset.evidence().manifestReady, true);
     assert.ok(rangeReads.length >= 1, "opening the pack must issue range reads");
     assert.equal(asset.evidence().rangeReads, rangeReads.length);
     asset.release();
     await assert.rejects(
       load_oegpack_product({ kind: "http-range", url: "https://offline.test/bad.oegpack" }),
-      (error) => error instanceof OegPackV5Error && /byte range/u.test(error.message),
+      (error) => error instanceof OegPackV5Error && /byte range/u.test(error.message)
     );
     await assert.rejects(
       load_oegpack_product({ kind: "http-range", url: "https://offline.test/missing.oegpack" }),
-      (error) => error instanceof OegPackV5Error && /byte range/u.test(error.message),
+      (error) => error instanceof OegPackV5Error && /byte range/u.test(error.message)
     );
   } finally {
     globalThis.fetch = originalFetch;
   }
-});
-
-test("Offline scene mapper builds the shared Virtual Geometry scene source", async () => {
-  const fixture = await cookedFixture();
-  const asset = await load_oegpack_product({
-    kind: "memory",
-    bytes: fixture.pack,
-    manifest: fixture.manifest,
-  });
-  const mapped = createOegPackSceneSource(asset, { fitHeight: 2, fitBase: [0, -1, 0] });
-  const source = mapped.source;
-  assert.equal(source.assetCount, asset.descriptor.assetRecords.byteLength / 128);
-  assert.equal(source.geometryProfiles.length, source.assetCount);
-  assert.equal(mapped.materials.length, 1);
-  const manifest = parseOegPackSceneManifestV4(fixture.manifest);
-  assert.equal(source.count, manifest.instances.length);
-  assert.equal(source.geometryIndices.length, source.count);
-  assert.equal(source.currentTransforms.length, source.count * 16);
-  assert.equal(source.boundsSpheres.length, source.count * 4);
-  assert.equal(source.geometryProfiles[0].hasNormal, true);
-  assert.equal(source.geometryProfiles[0].hasUv0, true);
-  assert.equal(source.geometryProfiles[0].hasTangent, false);
-  // fitHeight frames the model: base at -1, height 2.
-  let minY = Infinity,
-    maxY = -Infinity;
-  const { mat4TransformAABB } = await import("../../.test-dist/core/math/Mat4.js");
-  for (let index = 0; index < source.count; index++) {
-    const world = new Float32Array(6);
-    mat4TransformAABB(
-      world,
-      [
-        ...source.boundsMin.slice(index * 3, index * 3 + 3),
-        ...source.boundsMax.slice(index * 3, index * 3 + 3),
-      ],
-      source.currentTransforms.slice(index * 16, index * 16 + 16),
-    );
-    minY = Math.min(minY, world[1]);
-    maxY = Math.max(maxY, world[4]);
-  }
-  assert.ok(Math.abs(minY - -1) < 1e-3, `fitted base must be -1, got ${minY}`);
-  assert.ok(Math.abs(maxY - 1) < 1e-3, `fitted height must be 2, got ${maxY - minY}`);
-  assert.equal(source.flags?.length, source.count);
-
-  // The Offline mapper refuses to mix assets from another pack.
-  const raw = JSON.parse(fixture.manifest);
-  raw.packs = [{ packId: "0".repeat(64), uri: raw.packs[0].uri }];
-  const foreignAsset = await load_oegpack_product({
-    kind: "memory",
-    bytes: fixture.pack,
-    manifest: JSON.stringify(raw),
-  });
-  assert.throws(() => createOegPackSceneSource(foreignAsset), /does not reference this Product pack/u);
-  foreignAsset.release();
-  asset.release();
-});
-
-test("Offline scene mapper supports Product assets that share deduplicated vertex formats", async () => {
-  const fixture = await cookedFixture();
-  const asset = await load_oegpack_product({
-    kind: "memory",
-    bytes: fixture.pack,
-    manifest: fixture.manifest,
-  });
-  const manifest = structuredClone(asset.manifest);
-  manifest.assets.push({ ...manifest.assets[0], assetRecordIndex: 1 });
-  manifest.instances.push({
-    ...manifest.instances[0],
-    asset: 1,
-    transform: Float32Array.from(manifest.instances[0].transform),
-  });
-  // The mapper fixture needs two complete asset domains, not a second asset
-  // record pointing into the first asset's query metadata. Both use format 0.
-  const descriptor = productDescriptorForAssetRecords(
-    Uint8Array.from([...asset.descriptor.assetRecords, ...asset.descriptor.assetRecords]));
-  descriptor.productId = asset.descriptor.productId.slice();
-  descriptor.vertexFormats = asset.descriptor.vertexFormats.slice();
-  attachTriangleQuerySection(descriptor);
-  const sharedFormatAsset = {
-    descriptor,
-    pack: asset.pack,
-    manifest,
-  };
-  assert.equal(asset.pack.vertexFormats.length, 1);
-  const mapped = createOegPackSceneSource(sharedFormatAsset);
-  assert.equal(mapped.source.geometryProfiles.length, 2);
-  assert.ok(mapped.source.geometryProfiles.every((profile) => profile.hasNormal && profile.hasUv0));
-  asset.release();
 });

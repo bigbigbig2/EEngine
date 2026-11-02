@@ -775,3 +775,149 @@ Sponza/Dungeon final JS heap这次增加；GC/异步需求时序不一致，不�
 `review-native-build.log`、fresh `review-test-build.log`、含typecheck的production `review-build.log`通过。集中相关5文件**22 tests，0 fail/skip**（`review-concentrated-tests.log`）；`review-gpu.json`真实GPU oracle通过、无page errors/runFailure；四组`review-load-scenes.json` errors均空。增强的Native reader另读取完整Venice的8020180B真实LOD domain并组装36页，通过最终pack完整验证（`review-domain-read/receipt.json`），没有只测三角形toy就声称大domain可用。物理闭包完整哈希验证通过，`review-scene-report.json`分类互斥核账。未改LOD算法、threshold、shader或texture codec，不为局部防御性修正再跑全Zorah/高代价候选。所有旧失败保留，源码/文档/测试均纳入本次连贯提交；用户原有`prototypes/`不纳入。
 
 复核结论：没有用“全换codec”、取消fine culling、不同缓存时间相除、减少输入内容或跳过直接消费者来凑完成。保留已明确的资格限制和GPU物理行瓶颈；这些不是承诺已完成的优化收益。仍停在Compact之前。
+
+
+<a id="offline-final-results"></a>
+## 21. 最后阶段收敛与真实访问闭环（2026-11-02）
+
+### 21.1 源码基线、范围与唯一数据流
+
+开始和收口各执行`git fetch origin master`，HEAD/origin master均为`9966204413be91930be840c3caf2e5f8044e9541`。不是重新执行§20的优化：该基线已经具备Prototype/Model V2、cook-domain DCE和Range Release。实际发现的是编译中仍构建旧primitive placement数组、Canonical import action依赖全部源views、trace没有正常Runtime→CLI消费闭环。本节取代§20.1中“中间展开仍保留”的当前描述，旧数值/失败保留原日期语义。
+
+Whole-scene唯一表示现在是`Catalog placements → compatible Prototype Domains → Model V2 → logical Instance/Cell → CAS → physical Release`。删除`scene.instances`、`instanceMaterials/instanceProfiles/sourceInstances`、`geometryManifest`及两次whole-scene JSON复制；不为每个placement重做material dictionary/model bounds。assembly写无矩阵的`prototype.json`；`source-map.json`只存model级id/prototype/node/EXT ordinal，source primitive仍在domains/source。`cook-receipt.json`只保留source与image checkpoint/evidence，非Runtime root。删除依赖旧展开receipt的`republish-transport-model.mjs`，并删除Runtime `OegPackSceneManifestV4.ts`/`OegPackSceneSourceV1.ts`及公开exports；低级OegPackProductAsset不再解析/自动HTTP请求manifest，观察实验已迁到Release/Model V2。Examples、Range cook、Texture/Geometry/CPU验证宿主及compiler GPU oracle全部迁移实际Release消费者。独立Native geometry-only writer/pack inspector保留其低级manifest用于直接pack API，不是第二条Scene发布路径；Whole-scene不再创建或消费它。没有新Manager/adapter、没有Model V1生产reader。
+
+完整Sponza×100基线的冗余中间`scene.oescene`为1,431,341B/10,300行，`scene.materials.json`为1,892,566B（两个10,300项映射）；新cook-receipt32,985B，不再生成这两份展开。普通Sponza对应33,706+83,842B→33,000B，Dungeon402,795+176,345B→12,515B。这是编译中间数据与分配的删除，不伪算为CDN节省；旧文件在复用scratch目录可残留，但新writer不创建/读取它们，publisher只枚举新root认证闭包。
+
+### 21.2 Semantic Action Cache
+
+`offline-asset-catalog`完整哈希source闭包（GLB及所有外部buffers）并核对元数据属于同一快照；在阶段边界用size/mtimeNs/ctimeNs拒绝修改，最终在物理包装完成、mutable root rename前再完整哈希。故dead数据变化仍改变sourceHash/snapshot，cache hit仍受快照验证。`compileAssetRelease`的beforePublish回调在root最后切换前执行；失败保留旧release。
+
+Canonical action改为`geometry-import-semantic-v3`：只哈希实际live accessor元素与indices/mode，加兼容alpha/culling、live mask、normalUV/LOD weights、tool/profile。排除buffer offsets、interleaved dead字段/padding、concrete material和placement。共享accessor只算一次；view缓存限32MiB，单source view限512MiB，sparse覆盖取有效值，meshopt view使用既有锁定1.0.0 MIT JS decoder，不重写decoder。Canonical固定72B/vertex未改；LOD action继续按Canonical Blob复用。
+
+执行计数在实际action build callback内增加，不用最终Blob相等冒充cache hit。小fixture明确断言：dead UV1/tangent更改Canonical/LOD均reused且执行0；normal-map liveUV1更改两者miss且执行1；baseColorFactor只改Material Product，Model/Geometry不变；transform只改Instance/Cell，Model/Geometry不变。interleaved POSITION+dead UV1的三个primitive只哈希一个position accessor；snapshot仍变化。源文件在包装中改变会拒绝发布且旧root不变。
+
+40×40 wedge fixture：canonical仍499,280B；after dead0首次Canonical/LOD执行各1，dead1各0，Canonical与LOD Blob均一致；墙钟1005.4→116.6ms（一次小fixture样本，不是稳态性能比）。对应102,982B encoded geometry、6400 leaf vertices、5511 parent vertices、192 meshlets/10 groups；LOD receipt207.991ms是原action时间，cache hit没有再次执行LOD。旧fixture两dead variant Canonical不同、encoded106,964/103,907B；不能把它们LOD质量/顶点差异混为本轮Semantic Action收益。新增节省来自真正跳过import/LOD；canonical字节缩减0。本轮完整Sponza×100复用普通Sponza的全部103个Canonical/LOD actions，实际执行均0。
+
+### 21.3 实际Trace、确定性Planner与Release-only对照
+
+冷IO observer选项贯通AssetRelease/readMany、ImageTextureSource/preparation、G/Q Worker读取。事件保存请求开始/完成、完整Blob IDs、priority、kind、cache hit、实际字节/useful/ranges；G/Q有accessUnit/page，image有plane/mip/x/y，cell/instance block有cell key。记录logical demand batch，不把原layout拆好的Range当永远不可合并的需求；成功完整认证后才记录，decoded命中记0字节/Range。关闭时没有帧回调/逐帧分配，只有冷IO optional branch/session lookup；无常驻全局trace。记录器由验证host提供100万event上限。
+
+正常compile的trace参数、scene CLI `EENGINE_ASSET_TRACE`、range/repack CLI `--trace`都接受`eengine-asset-access-trace-v1`文件并验证scene identity。CLI新增`--layout affinity|locality|trace|cost --shard-bytes N`。Planner不再以trace非空强制locality：三候选真实需求成本比较；trace started/first-use优先于dependencyGroup字典序，未覆盖数据稳定fallback。G/Q先形成整个accessUnit再next-fit；stable hash buckets与priority闭包保持，trace不能改变Product/Blob/Scene身份。无trace默认不变、trace是物理选项，不重Cook。测试含不同dependencyGroup同stable bucket的真实event顺序、逆序枚举确定性、G/Q邻接与bootstrap闭包。
+
+真实Venice全源/相同相机采集148个冷访问批次，包含Scene/Model/Cell/Instance/G/Q/Image，实际149个IO Range（一个image邻域两次请求）；原始metadata请求由host另记。只repack完整453 blobs到1MiB目标shards，A Affinity、B Dependency Locality、C真实Trace均41 shards/453 locator entries；geometry bootstrap payload相同，locality-shard references均56。完整Blob集合和Scene ID逐项不变，没有调用source/geometry/image producer。
+
+同一实际trace、同一顺序、三轮round-robin认证IO replay（使用生产readMany/imageRanges，不是planner估算）：
+
+| Replay | Affinity | Dependency Locality | Trace |
+| --- | ---: | ---: | ---: |
+| 实际Range请求（每轮） | 150 | 148 | 148 |
+| host实际release请求B（含root/locator） | 383409 | 383409 | 383409 |
+| useful payload B / overfetch B | 311574 / 0 | 311574 / 0 | 311574 / 0 |
+| G/Q完整unit单Range次数 | 8 | 8 | 8 |
+| IO replay wall P50 / P95 ms（n=3） | 1147.0 / 1344.8 | 1202.7 / 1215.1 | 1188.4 / 1371.6 |
+| 首G/Q payload P50 ms | 381.2 | 410.8 | 380.5 |
+| 首Texture payload P50 ms（非resident） | 433.6 | 467.8 | 442.6 |
+
+另用相同相机/全cell、新Chrome/device、loopback no-store、16成功帧预热+48帧timestamp采样，布局按round-robin各3次：
+
+| 完整Renderer测量 | Affinity | Dependency Locality | Trace |
+| --- | ---: | ---: | ---: |
+| 实际Range / metadata请求 | 150 / 158 | 148 / 158 | 148 / 158 |
+| 实际请求B | 392873 | 392833 | 392833 |
+| settled加载P50 / P95 ms | 9141.4 / 9567.7 | 9331.1 / 9957.0 | 9332.7 / 9342.6 |
+| 首resident geometry P50 / P95 ms | 1526.1 / 1562.9 | 1464.4 / 1562.1 | 1482.0 / 1579.2 |
+| 首resident texture P50 / P95 ms | 7001.1 / 7413.6 | 7061.4 / 7656.3 | 7178.8 / 7189.5 |
+| 稳定48帧CPU P50中位 / 帧P95中位 ms | 3.6 / 4.9 | 3.5 / 5.1 | 3.6 / 5.3 |
+| 稳定GPU native scope sum P50中位 ms | 1.3440 | 1.3412 | 1.3423 |
+| 注册GPU allocated B | 248321265 | 248321265 | 248321265 |
+
+结论：本场景Dependency Locality已取得2个Range收益，Trace对顺序真实生效但无额外Range收益，更没有稳定端到端提速证据。cost默认不会因为有trace强选它；不宣传微秒噪声或三次P95为高置信统计。无WAN限速/CDN RTT测试，不把loopback当公网。bootstrap payload完全相同；40B请求差额为locator布局，不是DCE。trace排序成本在offline，Runtime稳定帧新增GPU bytes/ALU/samples/dispatch为0。
+
+### 21.4 Texture生产决策：保留现有Image5
+
+补齐PNG：同一完整2048² Dungeon metallic/roughness输入、全provided mip链、原High final GPU evaluator、全独立page delivery；与既有Basis pin/BC/AVIF完全同一source hash。metric readback/SSIM/RPC时间不用于delivery性能。下表delivery是fresh owner、已有device的单次原始墙钟，GPU preparation fence wall不是GPU timestamp，CPU busy包括Worker decode/prepare而非纯codec函数。
+
+| 完整2048² MR | AVIF | PNG | BC5+Zstd | Hybrid BC-tail+AVIF |
+| --- | ---: | ---: | ---: | ---: |
+| 唯一payload B | 240561 | 2828500 | 3086072 | 241859 |
+| 实际Worker重复owner读取B | 972655 | 10845050 | 3086072 | 973953（tail+refinement） |
+| Worker busy / browser Zstd decode ms | 670.7 | 269.4 | 61.6 | tail0.7 + refinement855.0 |
+| admitted CPU peak B（非RSS） | 16833066 | 17328994 | scratch34304 + decoder4194304 | 原路径上界+tail scratch |
+| temporary GPU B | 9023828 | 9023828 | 0 | refinement8224256 |
+| GPU preparation fence wall ms | 1308.3 | 1266.5 | 128.6 | tail6.6 + refinement1350.7 |
+| upload B | 28864512 | 28864512 | 7216128 | 28429056 |
+| 首resident mip ms | 81.1 | 61.8 | 27.9 | 14.4 |
+| 完整delivery ms | 2365.1 | 1927.4 | 1141.4 | 2709.6 |
+| final独立page VRAM B | 7216128 | 7216128 | 7216128 | 7216128 |
+
+PNG是lossless canonical参考，通过hard语义；BC5与Hybrid（tail mip5..11逐mip）此次High通过。该fixture Hybrid首mip胜出但完整加载更慢；BC5本地更快却比AVIF实际传输多2.11MB，不能只看decode胜利。粗break-even：完整BC相对AVIF本地节省1223.7ms，但多传2113417B；忽略RTT/并行/缓存时网络带宽低于约1.73MB/s即抵消该收益，不能当通用CDN结论。
+
+补测131×67 NPOT/透明边界（all exact alpha保留）：AVIF/PNG/BC7+Zstd payload16444/25974/11540B，完整delivery177.9/170.4/85.5ms，首mip72.2/78.6/28.8ms；Hybrid14827B、163.8ms/8.7ms。BC/PNG/Hybrid此fixture High+tail逐mip通过。它说明候选可在特定图胜出，不掩盖既有normal/scalar fixture质量失败或完整纹理集合的不同成本。NPOT/gutter/alpha仍经实际ImagePages/原GPU evaluator，没有更小输入、删除mips或降低质量门槛。
+
+固定Basis073eb6a的既有完整MR候选UASTC+Zstd/XUBC7/XUASTC分别3317186/3149718/3135207B，Native/WASI目标一致但High失败；WASI transcode约249.9/422.1/334.5ms、heap21102592B，module2348248B。它们没有通过浏览器生产部署闭包，不为失败方案增加生产codec。既有Zstd WASM70377B/fixed4MiB heap；image_decode WASM19226B不能冒充浏览器AVIF/PNG内建decoder或Spark全部module网络成本，未提供真实部署inventory的module总量记不可测。
+
+生产决策：保留AVIF/PNG、exact raw/Zstd、原Spark BC4/5/7 residency，不升级ImageTextureProduct ABI、不保双codec生产路径。此次texture生产network/CPU收益为0；完成的是有证据的保留/拒绝决策。仍需在目标公网/设备和完整deployment许可/inventory上另行qualify候选，不从实验局部胜出自动迁移。
+
+### 21.5 全场语义、Parent、GPU生命周期与成本
+
+以下before是99662044 reviewed Release，after是本轮新source recook/复用原已认证完整image checkpoints；`--publish-only`没有重新跑High search，全部仍qualityEvaluated=false，不能升级High资格。全source无缩减，geometry/query/image/material/instance字节全部不变，只有locator metadata顺序造成几十/几百B差额。
+
+| 源 / 产品 | Sponza | Venice | Dungeon | Sponza×100 |
+| --- | ---: | ---: | ---: | ---: |
+| source meshes / primitives / placements | 1/103/1 | 5/5/5 | 798/798/798 | 1/103/100 |
+| source triangles | 262267 | 295600 | 72137 | 262267 |
+| geometry prototypes / models | 45/45 | 5/5 | 798/798 | 45/45 |
+| material definitions / binding tables / Model slot bindings | 3/25/89 | 1/5/5 | 2/24/798 | 3/25/89 |
+| logical Instance rows / GPU physical rows | 45/103 | 5/5 | 798/798 | 4500/10300 |
+| images / blobs=locator entries / shards | 69/2106/32 | 15/453/28 | 25/5942/32 | 69/4912/32 |
+| before → after total B | 37462749→37462829 | 19050681→19050681 | 12717334→12717094 | 38440843→38440883 |
+| geometry B | 8520787 | 9965367 | 2604930 | 8520787 |
+| query B | 527955 | 626916 | 412280 | 527955 |
+| image B | 27879381 | 8312823 | 7536840 | 27879381 |
+| material B | 34159 | 10837 | 34208 | 34159 |
+| instance B | 6480 | 720 | 157696 | 462600 |
+| metadata / packaging B | 475515/18552 | 131954/2064 | 1684372/286768 | 997449/18552 |
+| after bootstrap B | 1932137 | 394799 | 3164617 | 2184643 |
+
+Instance/model行数相对本轮基线**不再下降**：Model V2此前已经生效，本轮不重复领取§20中10300→4500的收益；消除的是编译中仍必经的10300旧rows。小3primitive+普通node+EXT100-placement fixture维持1 Model/100 logical rows/3 slots，GPU300独立domain行不变。没有giant product、吞primitive、削弱fine culling或Query粒度。
+
+`compare-offline-semantics`已比较全部源域与全部LOD：position F32、normal/tangent packed oct、tangent sign、UV0/UV1 half、color UNORM8、meshlet flags、LOD level/error F32、Query triangle identity、domain bounds、Material Product、F32 placement矩阵、flags、stable ID/source slot严格相同。四场景分别覆盖103/5/798/10300 domain placements和256518/295335/52680/256518 parent triangles。编码before/after容差0，无新量化。新增mask63 fixture另以authored canonical逐顶点核对leaf（oct1e-4、half现有相对半精度、color半UNORM8步长）；parent独立验证平面、法线、镜像UV1切线handedness与两套UV的镜像关系。WithUpdate独立优化position/attribute，错误的“parent UV必须等于新position/40且仅half误差”断言已按真实算法合同改为关系不变量，没有放宽现有生产质量预算。所有LOD exact comparison仍为0容差。
+
+集中Native10契约通过。真实GPU：offline-semantic 100 logical/300物理域、3 material slots进main、main10/VSM300、Query3，query lease跨retire有效、reload成功，close后models/instances/metadata/locator/inflight全0、Geometry GPU allocations/bytes0、Texture allocated0。迁移后的offline-compiler通过6 GPU域/1 geometry Query域（相同内容去重但两个source/material槽保留）。Parent near/far/equal/missing/overflow/invalid等50个真实GPU handoff场景通过；旧fixture曾按过时48B meshlet/triangle bit16构造，改用当前44B生成ABI/bit8，生产shader/阈值未修改。
+
+所有load helper都在16成功帧预热、48稳定帧采样后报告，而非四帧结论。完整场景单轮诊断：
+
+| Load after（单轮，不是加载分布） | Sponza | Dungeon | Sponza×100 |
+| --- | ---: | ---: | ---: |
+| Range / metadata /实际请求B | 1138/257/6437882 | 6001/257/5367859 | 2893/257/3580794 |
+| first geometry / texture / settled ms | 2506.9/2969.6/13948.2 | 11722.3/18902.9/23117.0 | 7402.1/8017.9/19101.4 |
+| 稳定CPU P50/P95 ms（n48） | 3.8/5.2 | 4.8/6.7 | 9.0/10.1 |
+| 稳定GPU native scope sum P50/P95 ms | 1.7198/1.9842 | 1.5258/1.7717 | 不可测：384 interval上限 |
+| sampled JS heap peak / final B | 129921101/129921101 | 170048794/162011440 | 182026098/182026098 |
+| charged CPU metadata B | 6269788 | 13518740 | 8179100 |
+| registered GPU allocated / peak B | 301898029/323935117 | 104417085/120228581 | 405934929/407254737 |
+
+更长settling/采样会流入更多页，故不能同§20四帧Range/heap相除得“退化/收益”。JS heap不是进程RSS，GPU数字是注册/估算allocated footprint不是驱动物理驻留，20ms首次resident采样不是精确GPU时间；完整GPU scope sum也不含未instrumented copy。Sponza×100产生497个native scope超出现有384 query-profile和512 span预算，全部GPU总和显式null并保留每个missing reason，未过滤掉失败帧来制造P95；没有为了本任务扩大生产诊断owner。其加载、48帧CPU、完整内容/生命周期仍真实验证，完整GPU P95须独立诊断容量工作后再测。
+
+### 21.6 收口验证、失败与收益归属
+
+fresh test build、engine typecheck、validation完整tsc、engine production build通过。最终9个直接相关contract文件34 tests，0 failed/skipped；Native pack三个契约文件中退休3项旧parser/mapper表示测试，保留Geometry source/range/pack6项并迁移flags到Model V2契约；clean-cut后计数见追加验证。真实GPU三个oracles通过，无pageErrors/runFailure；原宿主favicon403/Windows powerPreference warning仍保留。Runtime稳定帧不增加work，IO trace关闭无额外GPU资源。完整四场景all-page哈希闭包/Query/所有live streams/parent语义严格通过。未跑完整Zorah/Bistro、WAN/CDN、全部image High search或driver物理RSS/VRAM；不把这些未测项写成已通过。
+
+失败原件留`.local/validation/offline-final`：首次DevTools128-frame store仍给128MiB超预算→只在验证host显式256MiB；Range fixture错误期待忽略不兼容alpha组的两个placements→明确正确4 rows；interleaved fixture遗留SCALAR count15越extent→修合法fixture count3；无EENGINE_FFMPEG拒绝transport→设置实际固定binary后运行；旧handoff ABI fixture错误→按当前生成ABI修；Sponza×100 GPU timing overflow→明确不可测null，不缩场景、过滤frame或宣称GPU通过。中断末轮contract日志没有最终计数不当作通过；fresh `completed-contracts.log`34/34及最终image/semantic targeted10/10才作证据。
+
+原始文件：`scenes.json`、`*-exact.json`、`layouts.json`、`trace-venice-final.json.trace-0.json`、`repack-cli.json`、`replay-venice-authenticated.json`、`load-layouts-roundrobin.json`、`load-real-scenes.json`、`load-instanced-final.json`、`verified-{gpu,handoff,compiler}.json`、`completed-contracts.log`、`native-contracts.log`、`last-semantic-image.log`、`final-{typecheck,validation-typecheck,test-build}.log`、`production-build.log`。Texture新增`results-dungeon-metallic-roughness-bc-zstd.json`/`results-npot-vt-bc-zstd.json`，既有完整Basis多codec结果保持原日期和pin，不把WASI说成browser已部署。
+
+收益拆分：旧展开删除减少编译中间JSON/矩阵/material映射，发布bytes基本0变化；Semantic Cache真正消除dead-only改动Canonical/LOD执行（0 vs1），struct bytes不变；Texture当前生产收益0，拒绝没有整体优势/质量资格的切换；Package真实小场景150→148 Range，Trace相对已有locality额外收益0。不能把原CAS dedup和§20聚合节省再算一次。剩余瓶颈是每primitive Native进程/metadata开销、重复CAS验证/IO、AVIF decode→BC preparation、GPU独立domain物理行以及renderer固定容量；trace不是万能求解器。Compact可以在这些稳定语义边界上另行设计，但本轮没有实施position UNORM16、UV量化、RDO或新lossy budget，停止在Compact之前。
+
+
+### 21.7 最终clean-cut复查
+
+提交前直接搜索生产消费者，又发现`assets.ts`公开的旧manifest parser/scene mapper和virtual-product-observer仍可绕过Model V2。现已删除两个Runtime文件及全部导出，OegPackProductAsset只保留纯Geometry Provider/Range/memory能力，不再保存manifest、自动请求scene.oescene或装配primitive场景；lab改为loadAssetRelease/activateCell，配原image kernels。原parser/mapper表示测试删除，pack/replay/range与cast/receive必要语义保留并由Model V2验证；history spec降为history，入口和source map更新。独立Native低级manifest仅为pack诊断，不进入runtime。此处不是为测试保留旧Production路径。
+
+最终Native源重新构建（`closed-native-build.log`），PE重建工具hash变化记录`native-rebuild-identity.log`，新的14项Native/semantic/image小契约通过（`closed-native-semantic.log`）；这是source provenance/工具版本正常失效，不当作CAS产品差异。现有真实Scene页/所有LOD证据对应相同算法和生产payload，最后纯API删除后再fresh build/typecheck/相关契约与GPU闭环，不为已核对的相同payload重复全场重Cook。最终结果见clean-cut日志；任何未测项保留§21.5的资格限制。
+
+
+最终clean-cut验证：`clean-cut-test-build.log`、`clean-cut-typecheck.log`、`clean-cut-validation-typecheck.log`和`clean-cut-production-build.log`通过；12个直接相关contract文件共**41 tests，0 failed/skipped**（`clean-cut-contracts.log`）。`clean-cut-{gpu,handoff,compiler}.json`三个真实GPU oracle均passed、pageErrors空、runFailure null；包含Model V2 lifecycle/final zero-allocation与50个LOD handoff条件。过时的3项manifest表示测试已删除，cast/receive flags现直接核对Model V2 Instance Product，不丢必要语义。最终纯provider不再发起implicit scene.oescene请求有明确负断言。没有把尚未完成的GPU计量/许可/WAN资格藏在“全部通过”里；§21.5不可测项保持不变。
+
+
+提交前补充：Model编译现在显式校验并消费Prototype `materialSlot`，相同slot出现不同concrete binding立即拒绝；既有正常Model字节不变，`slot-contracts.log`9/9通过。纯Geometry Provider的implicit manifest负断言及Image冷trace/缓存诊断`review-direct-contracts.log`4/4通过。观察lab不在默认validation tsconfig include中，因此额外将其加入同一tsconfig构建Program，`observer-typecheck-final.log`通过；同时修其历史错误类型导入并把UI入口改成release.json。最初临时ts host用相对config路径导致WebGPU ambient types解析失败的日志保留，不冒充源码失败或跳过类型验证。文档链接/frontmatter检查通过。用户原有未跟踪`prototypes/`保持原样，不纳入提交。

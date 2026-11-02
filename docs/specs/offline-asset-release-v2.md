@@ -30,7 +30,7 @@ verifies:
 
 唯一可变入口`release.json`采用`eengine-asset-release-v2`与profile `exact-soa4-query4-image5-scene1`，含scene BlobID、最多256个locator页、blobCount与qualityEvaluated。根≤128KiB。locator页由BlobID前2个hex分区，各≤4096项/512KiB。二进制页采用OELC1；解析后保持`id/bytes/decodedBytes/kind/kinds/priority/uri/offset/objectBytes`视图。页长为`32 + 40*shardCount + 64*blobCount`：32B头含magic/version/counts与保留零，40B shard行含完整SHA256与u64 objectBytes；64B blob行含SHA256、u64 offset、u32 shardIndex/encodedBytes/decodedBytes/kindMask、u16 primaryKind、u8 priority与保留零。shard表及blob表严格按hash排序、拒绝重复/越界/未知kind/非法保留位。URI由完整shard hash导出，不在每行重复。Runtime继续使用BigInt，不把u64身份域降为Number。旧V1 JSON locator重新发布或Cook，不提供生产兼容reader。每个shard无重叠、无未归属尾部，完整hash与typed依赖在root切换前验证。
 
-Planner先闭合显式first-use dependencies，再按bootstrap/stream与dependencyGroup（无则spatialKey/affinity）hash前1个hex形成最多32个桶；桶内比较dependency locality和affinity两种bounded next-fit候选，先最小化access runs，再最小化locality-shard references。可选trace只改首次需求顺序，fallback使用firstUseClass、affinity/order/BlobID稳定排序。形成默认≤16MiB、允许1KiB～64MiB的shard。G/Q通过accessUnit共同准入shard；重复Blob或不同urgency仍可能分离，reader保留独立读取。桶内插入可能重写本桶多个shard；不承诺严格O(1)更新。`repack-asset-release`只改物理位置，不调用Cook，产品/blob身份不变；composition也从typed graph恢复相同locality hints。
+Planner先闭合显式first-use dependencies，再按bootstrap/stream与dependencyGroup（无则spatialKey/affinity）hash前1个hex形成最多32个桶；桶内构造affinity、dependency locality和可选trace三种bounded next-fit候选。trace按真实startedMs/first-use先排序，再以dependencyGroup/firstUseClass/affinity/order/BlobID作确定性fallback，不被dependencyGroup字典序覆盖。cost模式先比较同一需求批次的Range数和overfetch，再比较access runs/locality-shard references；不因trace非空强制选trace。Image成本复用生产imageRanges边界，G/Q先形成完整accessUnit再装箱。显式affinity/locality/trace模式只用于固定条件对照或调用方选择。形成默认≤16MiB、允许1KiB～64MiB的shard。G/Q通过accessUnit共同准入shard；重复Blob或不同urgency仍可能分离，reader保留独立读取。桶内插入可能重写本桶多个shard；不承诺严格O(1)更新。`repack-asset-release`只改物理位置，不调用Cook，产品/blob身份不变；composition也从typed graph恢复相同locality hints。
 
 不可变依赖先完成，root最后rename。`publishScenePackage`只复制当前认证闭包；source、QA、commands、receipts、`.compiler-products`、Native `.oegpack`与JSON中间文件不发布。中断保留旧root。本地发布/GC由同一`.release-lock`互斥。GC需caller提供保留/在用roots与宽限期，不自动感知远端Runtime lease，也不自动清理全局构建CAS。
 
@@ -71,3 +71,14 @@ fixed保持`qualityEvaluated=false`；High搜索必须保留全部resident20/VT6
 P2 transport与布局选择、Cost Cards、候选拒绝与测试记录统一见[执行§19](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p2-results)。二进制locator不改变BlobID与ProductID；repack只改变位置/ReleaseID。
 
 Whole-Asset的Prototype/Model V2、cook-domain liveness、完整transport资格和access-aware实际结果见[执行§20](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#whole-asset-results)。低mip逐级质量失败不能被全图aggregate High通过掩盖；当前没有新的生产texture transport codec。
+
+
+## Semantic Cache 与冷访问 Trace（2026-11-02 收尾）
+
+完整source snapshot与semantic cook key严格分离。Catalog完整哈希GLB/外部buffer闭包；元数据与Native catalog必须属于该快照。阶段前后stat(size/mtimeNs/ctimeNs)作快速拒绝，阶段闭合和root最终rename前重新完整哈希；缓存命中也不跳过源验证。Canonical Action只包含live accessor有效元素、拓扑、mode、兼容alpha/culling、normal UV/LOD weights、Exact profile及工具hash。padding/stride内dead字段、buffer offset、concrete material/placement不进入该key；等价源编码继续在Canonical Blob/LOD层汇合。accessor digest与最多32MiB view cache只活在本Catalog，单view最多512MiB，压缩view复用固定安装的meshoptimizer decoder，不引入全局缓存。
+
+Whole-scene编译只产出`packs/assets/prototypes/modelPlacements`；`prototype.json`无placement矩阵，Prototype Domains拥有`materialSlot/material/sourcePrimitive`。Model V2一次建立binding字典与local bounds，Instance/Cell直接消费logical placements。`geometry-cook.json`与model级`source-map.json`保留诊断来源；`cook-receipt.json`只存source、image checkpoint refs与evidence。Whole-scene不再生成`scene.oescene`、`scene.materials.json`或primitive级映射数组。独立Native低级pack writer/inspector仍可输出geometry诊断manifest，但Runtime parser/scene mapper及公开manifest入口已删除，纯OegPackProductAsset只提供Geometry Provider/Range。该诊断输出不是Scene发布路径，也不被Whole-scene编译依赖。
+
+`loadAssetRelease(url, signal?, observeAccess?)`可选观察完成的冷IO；不存全局log，不在render loop回调。事件包含Blob IDs、started/completedMs、kind、priority、cacheHit、actual bytes/usefulBytes/ranges；G/Q含accessUnit/page，Image page含plane/mip/x/y，cell/instance批次含cell key。logical batch先于物理coalescing记录，失败/未认证批次不冒充成功访问；decoded cache hit记录0字节/0 Range。关闭诊断无逐帧遍历/分配；调用方负责有界存储且observer不得抛异常。
+
+Trace文件`{schema:"eengine-asset-access-trace-v1", scene, events}`可由正常编译的`trace`参数、scene CLI的`EENGINE_ASSET_TRACE`、range CLI的`--trace`及repack CLI消费。trace scene必须匹配当前Scene BlobID；原始event数组仍可供程序内调用。`repack-asset-release.mjs <input> <output> --trace <file> --layout cost|affinity|locality|trace --shard-bytes N`只输入已认证typed graph，绝不启动Geometry/Texture producer。trace不是Product、Blob或Scene identity的一部分。raw trace最多100万events、每批64 Blob；未覆盖资源仍稳定fallback。真实收益与未测指标见执行§21，不能从排序可变推导任何场景必然提速。

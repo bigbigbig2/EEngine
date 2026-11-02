@@ -40,19 +40,6 @@ export type {
   OegPackProductAssetOptions,
   OegPackProductSourceSelectionV4
 } from "./assets/geometry-product/OegPackProductAsset.js";
-export { createOegPackSceneSource } from "./assets/geometry-product/OegPackSceneSourceV1.js";
-export {
-  OEGPACK_SCENE_MANIFEST_SCHEMA_V4,
-  OegPackSceneManifestError,
-  parseOegPackSceneManifestV4,
-  resolveOegPackScenePackUrlV4
-} from "./assets/geometry-product/OegPackSceneManifestV4.js";
-export type {
-  OegPackSceneManifestAssetV4,
-  OegPackSceneManifestInstanceV4,
-  OegPackSceneManifestPackV4,
-  OegPackSceneManifestV4
-} from "./assets/geometry-product/OegPackSceneManifestV4.js";
 export {
   buildVirtualGeometrySceneSourceV1,
   mergeVirtualGeometryProductSceneSourcesV1
@@ -126,6 +113,7 @@ export { load_usd } from "./loaders/load_usd.js";
 export { loadProductModel } from "./loaders/loadProductModel.js";
 export { loadAssetRelease, AssetReleaseScene } from "./loaders/loadAssetRelease.js";
 export { AssetRelease } from "./assets/AssetRelease.js";
+export type { AssetAccessEvent, AssetAccessObserver } from "./assets/AssetRelease.js";
 export type { LoadProductModelOptions } from "./loaders/loadProductModel.js";
 export type { ModelContentSource, ModelProductTask, ModelProductAppearance } from "./assets/ModelAsset.js";
 export type {

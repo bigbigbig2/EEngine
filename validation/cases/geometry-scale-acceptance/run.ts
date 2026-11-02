@@ -70,10 +70,10 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
         check(ownerBytes === 0, "Lighting owner retained allocations after fenced teardown");
         controller.addEvidence("releasedLightingBytes", ownerBytes);
       }
-      handles?.dispose();
+      await handles?.dispose();
       disposed = true;
     }
-    return { disposed, offline: handles?.geometry ?? null };
+    return { disposed, offline: handles?.manifest ?? null };
   }
   return run();
   async function run() {
@@ -163,16 +163,16 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
           threshold: "NONE/SPARSE; automatic nonzero DIRECT disabled"
         });
       }
-      const productCount = handles.geometry.packs;
+      const productCount = renderer.sourcePublicationEvidence()!.products!.active;
       controller.addEvidence("publication", {
         route: "native-offline",
         settledMs: performance.now() - started,
         products: productCount,
-        coveredPrimitives: handles.geometry.instances,
-        triangles: handles.geometry.sourceTriangles,
+        coveredPrimitives: handles.manifest.source.primitives,
+        triangles: handles.manifest.sourceTriangles,
         instanceCount: renderer.graphics.render_world.runtime(scene)!.instanceCount,
         runtime: renderer.sourcePublicationEvidence()?.products,
-        offline: handles.geometry,
+        offline: handles.manifest,
         initialization: handles.initialization
       });
       controller.transition("ready");
@@ -457,7 +457,9 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
       for (let frame = 0; frame < 8; ++frame) await tick();
       const afterRecovery = renderer.geometryStreamingEvidence(scene);
       check(
-        Reflect.get(renderer, "deviceEpoch") === 2 && afterRecovery?.products.length === productCount,
+        Reflect.get(renderer, "deviceEpoch") === 2 &&
+          afterRecovery !== null &&
+          afterRecovery.products.length === productCount,
         "Device recovery did not replay every authored Product"
       );
       check(
@@ -489,7 +491,7 @@ export async function runAuthoredScaleAcceptance(lighting = false) {
     } catch (error) {
       controller.addEvidence("failureOwners", {
         runtime: renderer?.sourcePublicationEvidence()?.products ?? null,
-        offline: handles?.geometry ?? null,
+        offline: handles?.manifest ?? null,
         memory: renderer?.memoryEvidence() ?? null,
         textures: renderer?.graphics.texture_residency_if_created?.evidence() ?? null,
         productCapacity: renderer ? geometryProductGpuBudgetEvidence(renderer.device) : null

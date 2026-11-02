@@ -12,6 +12,7 @@ import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook
 import { createOfflineEvaluator } from "../../tools/extreme-web-asset/evaluation-host.mjs";
 import { donorRelativeAccept } from "../../tools/extreme-web-asset/search.mjs";
 import { basisCandidateWasm } from "./basis-candidate-wasm.mjs";
+import { cookImageTexture as cookPng } from "../../tools/extreme-web-asset/evaluation-input.mjs";
 
 const root = resolve(".local/extreme-web-asset/p2-image-transport");
 const basis = resolve(
@@ -176,6 +177,21 @@ try {
     const product = await nativeCook(request, directory);
     const donor = await evaluator.evaluate({ product, directory, canonical: request });
     const delivery = await evaluator.delivery({ product, directory });
+    const pngDirectory = join(directory, "png");
+    const pngProduct = await cookPng(request, pngDirectory);
+    const png = {
+      encodedBytes: pngProduct.directory.items.reduce((sum, item) => sum + item.bytes, 0),
+      evaluation: await evaluator.evaluate({
+        product: pngProduct,
+        directory: pngDirectory,
+        canonical: request
+      }),
+      delivery: await evaluator.delivery({ product: pngProduct, directory: pngDirectory })
+    };
+    png.high = donorRelativeAccept(png.evaluation, donor, request.semantic);
+    console.log(
+      JSON.stringify({ fixture: fixture.name, codec: "png", encodedBytes: png.encodedBytes, high: png.high })
+    );
     const captured = new Map();
     const canonicalProduct = await cookImageTexture(
       { ...request, toolHash: hash(Buffer.from("p2-capture")) },
@@ -236,6 +252,7 @@ try {
       inputHash: hash(fixture.encoded),
       donor,
       delivery,
+      png,
       avifBytes: product.directory.items.reduce((s, i) => s + i.bytes, 0),
       candidates: []
     };

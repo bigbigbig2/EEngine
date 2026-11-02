@@ -39,6 +39,7 @@ import type { ImageTextureImportTask, ImageTextureImportResult } from "./ImageTe
 import { geometryQueryIndex } from "../geometry-product/GeometryQueryProduct.js";
 
 import { imageRanges, fetchImageRange } from "./ImageTextureDelivery.js";
+import type { AssetAccessObserver, AssetAccessEvent } from "../AssetRelease.js";
 
 const MiB = 1024 * 1024;
 interface ImageDirectoryRegistration {
@@ -81,6 +82,7 @@ export class CookedAssetPreparation {
   #busyMs = 0;
   #ranges = 0;
   readonly #sessionMetrics = new Map<string, { encodedBytes: number; ranges: number }>();
+  readonly #accessObservers = new Map<string, AssetAccessObserver>();
 
   constructor(
     options: {
@@ -164,7 +166,14 @@ export class CookedAssetPreparation {
     return session;
   }
 
+  /** Cold diagnostics only; caller owns storage and must not throw from observer. */
+  observeSession(session: string, observer: AssetAccessObserver): void {
+    this.#assertSession(session);
+    this.#accessObservers.set(session, observer);
+  }
+
   closeSession(session: string): void {
+    this.#accessObservers.delete(session);
     this.#sessions.get(session)?.abort();
     for (const lease of this.#imageLeases.get(session) ?? []) {
       lease.close();
@@ -307,13 +316,19 @@ export class CookedAssetPreparation {
     itemIds: readonly number[],
     baseUrl: string,
     signal?: AbortSignal,
-    priority: 0 | 1 | 2 = 1
+    priority: 0 | 1 | 2 = 1,
+    context?: Pick<AssetAccessEvent, "mip" | "plane" | "pageX" | "pageY">
   ): Promise<readonly ImageTextureLease[]> {
     this.#assertSession(session, signal);
     if (itemIds.length < 1 || itemIds.length > 16) {
       throw new RangeError("Image dependency batch must contain 1..16 item IDs");
     }
     const ids = [...new Set(itemIds)];
+    const observer = this.#accessObservers.get(session),
+      startedMs = observer ? performance.now() : 0;
+    let fetchedBytes = 0,
+      usefulBytes = 0,
+      rangeCount = 0;
     // Freeze the caller's complete generation before an asynchronous admission wait.
     const admitted = this.#registerImageDirectory(session, directory);
     const snapshot = admitted.directory;
@@ -333,6 +348,19 @@ export class CookedAssetPreparation {
         this.#decodedImages.set(`${session}/${admitted.cacheIdentity}/${id}`, cached);
         hits.set(id, cached.lease.retain());
         this.#decodedImageHits++;
+        this.#accessObservers.get(session)?.({
+          ...context,
+          ids: [snapshot.items[id]!.sha256],
+          kind: "image",
+          priority,
+          cacheHit: true,
+          bytes: 0,
+          usefulBytes: 0,
+          ranges: 0,
+          mip: snapshot.items[id]!.mip,
+          startedMs: performance.now(),
+          completedMs: performance.now()
+        });
       }
     }
     const controller = new AbortController();
@@ -416,6 +444,11 @@ export class CookedAssetPreparation {
           const releaseIo = await this.#io.acquire({ total: 1, encoded: 0, ready: 0 }, priority, combined);
           try {
             const bytes = await fetchImageRange(range, baseUrl, combined);
+            if (observer) {
+              fetchedBytes += bytes.length;
+              usefulBytes += range.usefulBytes;
+              rangeCount++;
+            }
             this.#ranges++;
             this.#encodedBytes += bytes.length;
             const metrics = this.#sessionMetrics.get(session);
@@ -490,6 +523,29 @@ export class CookedAssetPreparation {
           ? failure.reason
           : new Error("Image batch failed without an observable cause");
     }
+    const misses = observer
+      ? ids.filter((id) => !hits.has(id) && !this.#localImagePayloads.has(directory))
+      : [];
+    for (const id of misses)
+      if (!ranges.some((range) => range.items.includes(id))) {
+        fetchedBytes += snapshot.items[id]!.bytes;
+        usefulBytes += snapshot.items[id]!.bytes;
+        rangeCount++;
+      }
+    if (observer && misses.length)
+      observer({
+        ...context,
+        ids: misses.map((id) => snapshot.items[id]!.sha256),
+        kind: "image",
+        priority,
+        cacheHit: false,
+        bytes: fetchedBytes,
+        usefulBytes,
+        ranges: rangeCount,
+        mip: context?.mip ?? snapshot.items[misses[0]!]!.mip,
+        startedMs,
+        completedMs: performance.now()
+      });
     return Object.freeze(
       results.map((result) => {
         if (result.status !== "fulfilled") {

@@ -1,8 +1,8 @@
 # Extreme Web Asset Tooling
 
-The authority is
-`docs/design/eengine-extreme-web-asset-compression-2026-10.md` and its paired
-execution document. This directory owns offline image encoding, finite quality
+The compiler authority is `docs/design/eengine-offline-asset-compiler-2026-11.md`
+and its paired execution document; the earlier extreme-web-asset documents retain
+the image research provenance. This directory owns offline image encoding, finite quality
 search/evaluation, fixtures and immutable scene publication. It is not a runtime
 codec, a production shader vendor or a second progress tracker.
 
@@ -101,6 +101,6 @@ checkpoints and reconstructs the immutable scene closure without running another
 search. It does not manufacture missing search results. Always run the verifier
 before deployment. The publisher checks closure hashes/extents and immutable
 object conflicts, copies dependencies first, then atomically replaces only
-`scene.materials.json`. Static build plugins enumerate this closure rather than
+`release.json`. Static build plugins enumerate this closure rather than
 copying scratch, candidates or obsolete files. Per-product reports explicitly
 leave module/network totals unknown until a real deployment inventory is supplied.

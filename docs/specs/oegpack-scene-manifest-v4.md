@@ -1,13 +1,10 @@
 ---
 id: specs/oegpack-scene-manifest-v4
-state: current
-verifies:
-  files:
-    - engine/src/assets/geometry-product/OegPackSceneManifestV4.ts
-    - engine/src/assets/geometry-product/OegPackSceneSourceV1.ts
-    - engine/tools/asset-core/src/package/OegPackWriter.cpp
+state: history
 ---
-# OEGPACK Scene Manifest V4（`scene.oescene`）
+# OEGPACK Scene Manifest V4（历史）
+
+2026-11-02：Runtime parser、scene mapper和公开manifest入口已删除。正常Scene唯一使用[Asset Release V2](offline-asset-release-v2.md)的Model V2/Instance/Cell；下面为原合同追溯，不是现行架构。Native pack诊断输出仍可在低级工具中查看，但不能作为Runtime scene root。
 
 Status: compiler intermediate / low-level authoring contract
 Owners: Native Offline Cooker（`tools/asset-core`）与离线编译步骤负责写入。正常离线发布与应用加载使用[Asset Release V1](offline-asset-release-v2.md)的Scene/Model/Instance产品及`loadAssetRelease`；本格式不再是发布根。低级OEGPACK authoring/provider仍可显式读取其索引，不构成旧发布格式兼容路径。

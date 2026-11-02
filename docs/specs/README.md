@@ -21,7 +21,7 @@ spec 是实现之间的精确合同，不负责解释长期取舍或报告进度
 ## 索引
 
 - [OEGPACK 5 / Query 4](./oegpack-v5.md) — 当前 Offline container、分页查询与 SoA4 decoded profile。
-- [OEGPACK Scene Manifest V4](./oegpack-scene-manifest-v4.md) — candidate  pack/asset/instance 索引合同。
+- [OEGPACK Scene Manifest V4（历史）](./oegpack-scene-manifest-v4.md) — Runtime parser/mapper已退休；现行Scene使用Asset Release V2。
 - [Geometry Product V1](./geometry-product-v1.md) — draft producer-neutral descriptor/page/provider 合同。
 - [Virtual Geometry Runtime V1](./virtual-geometry-runtime-v1.md) — draft admission/residency/feedback/publication 合同。
 - [Web Geometry Cooker ABI V1](./web-geometry-cooker-abi-v1.md) — draft Dedicated Worker/WASM canonical input、recipe、Product section 与 ownership 合同。

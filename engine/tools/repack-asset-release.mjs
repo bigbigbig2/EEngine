@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, writeFile, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { AssetCompilerStore, DEFAULT_ASSET_COMPILER_STORE } from "./asset-compiler-store.mjs";
@@ -10,11 +10,16 @@ import { openOegPackV5, MemoryRangeReadablePackV5 } from "../.test-dist/assets/O
 export async function repackAssetRelease(
   input,
   output,
-  { cas = DEFAULT_ASSET_COMPILER_STORE, shardBytes, trace, signal } = {}
+  { cas = DEFAULT_ASSET_COMPILER_STORE, shardBytes, trace, layout, signal } = {}
 ) {
   input = resolve(input);
   output = resolve(output);
   const closure = await verifyAssetRelease(input, null, signal);
+  if (trace && !Array.isArray(trace)) {
+    if (trace.schema !== "eengine-asset-access-trace-v1" || trace.scene !== closure.root.scene)
+      throw new Error("Access trace schema/scene identity mismatch");
+    trace = trace.events;
+  }
   const store = new AssetCompilerStore(cas, signal),
     blobs = [];
   const scratch = join(output, ".repack");
@@ -44,6 +49,7 @@ export async function repackAssetRelease(
     qualityEvaluated: closure.root.qualityEvaluated,
     shardBytes,
     trace,
+    layout,
     signal
   });
 }
@@ -134,11 +140,22 @@ export async function assignReleaseLocality(blobs, sceneId, read) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const [input, output, shardBytes] = process.argv.slice(2);
-  if (!input || !output) throw new Error("Usage: repack-asset-release.mjs <release> <output> [shard-bytes]");
-  const result = await repackAssetRelease(input, output, {
-    shardBytes: shardBytes ? Number(shardBytes) : undefined
-  });
+  const [input, output, ...args] = process.argv.slice(2);
+  if (!input || !output)
+    throw new Error(
+      "Usage: repack-asset-release.mjs <release> <output> [--trace file.json] [--layout affinity|locality|trace|cost] [--shard-bytes N]"
+    );
+  const options = {};
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--trace") {
+      const value = JSON.parse(await readFile(args[++i]));
+      options.trace = value;
+    } else if (args[i] === "--layout") options.layout = args[++i];
+    else if (args[i] === "--shard-bytes") options.shardBytes = Number(args[++i]);
+    else if (i === 0 && /^\d+$/.test(args[i])) options.shardBytes = Number(args[i]);
+    else throw new Error(`Unknown repack option ${args[i]}`);
+  }
+  const result = await repackAssetRelease(input, output, options);
   console.log(
     JSON.stringify({
       releaseId: result.root.releaseId,

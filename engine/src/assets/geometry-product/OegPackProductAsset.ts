@@ -6,27 +6,23 @@ import type {
   GeometryProductRevisionSourceV1
 } from "./GeometryProductV1.js";
 import { descriptorFromOegPack, OegPackProductProvider } from "./OegPackProductProvider.js";
-import { parseOegPackSceneManifestV4, type OegPackSceneManifestV4 } from "./OegPackSceneManifestV4.js";
 import { cookedAssetPreparation } from "../codec/CookedAssetPreparation.js";
 
 /**
- * Offline second-route source selection.
+ * Low-level immutable geometry source selection.
  *
  * The fork between the Web Runtime Cooker and the Native Offline Cooker happens
- * here and nowhere later: both produce a `GeometryProductProviderV1` that the
+ * before admission: both produce a `GeometryProductProviderV1` that the
  * shared admission, residency, streaming and renderer path consumes.
  */
 export type OegPackProductSourceSelectionV4 =
-  | Readonly<{ kind: "http-range"; url: string; init?: Omit<RequestInit, "headers">; manifestUrl?: string }>
+  | Readonly<{ kind: "http-range"; url: string; init?: Omit<RequestInit, "headers"> }>
   | Readonly<{
       kind: "memory";
       bytes: ArrayBuffer | Uint8Array;
-      manifest?: string | ArrayBuffer | Uint8Array;
     }>;
 
 export interface OegPackProductAssetOptions {
-  /** Explicit `scene.oescene` payload, overriding any selection-provided source. */
-  readonly manifest?: OegPackSceneManifestV4 | string | ArrayBuffer | Uint8Array;
   readonly signal?: AbortSignal;
   /** When false, skips redundant whole-page SHA-256 after compressed CRC32 validation. Defaults to true. */
   readonly verifyPageSha256?: boolean;
@@ -44,13 +40,12 @@ export interface OegPackProductAssetEvidenceV1 {
   readonly rangeReads: number;
   readonly rangeReadBytes: number;
   readonly revisionsOffered: number;
-  readonly manifestReady: boolean;
 }
 
 /**
  * Runtime-side handle for the pre-cooked OEGPACK Offline route.
  *
- * It owns only the range source and the parsed pack/manifest; GPU admission,
+ * It owns only the range source and the parsed pack; GPU admission,
  * residency and Scene publication stay explicit renderer-owner operations, so
  * releasing this handle can never destroy a GPU resource. Source failures
  * propagate unchanged - the loader never substitutes another source or a lower
@@ -62,7 +57,6 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
   readonly #provider: OegPackProductProvider;
   readonly #source: InstrumentedRangeSource;
   readonly #selectionKind: "http-range" | "memory";
-  readonly #manifest: OegPackSceneManifestV4 | undefined;
   #state: "open" | "released" | "failed" = "open";
   #revisionsOffered = 0;
   #workerEvidence: () => { ranges?: number; encodedBytes?: number } = () => ({});
@@ -72,7 +66,6 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
     descriptor: GeometryProductDescriptorV1,
     source: InstrumentedRangeSource,
     selectionKind: "http-range" | "memory",
-    manifest: OegPackSceneManifestV4 | undefined,
     selection: OegPackProductSourceSelectionV4,
     verifyPageSha256: boolean
   ) {
@@ -136,7 +129,6 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
     }
     this.#source = source;
     this.#selectionKind = selectionKind;
-    this.#manifest = manifest;
   }
 
   static async open(
@@ -144,8 +136,7 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
     options: OegPackProductAssetOptions = {}
   ): Promise<OegPackProductAsset> {
     throwIfAborted(options.signal);
-    const { source, selectionKind, defaultManifestUrl } = createSelectionSource(selection);
-    let manifest: OegPackSceneManifestV4 | undefined;
+    const { source, selectionKind } = createSelectionSource(selection);
     try {
       const pack = await openOegPackV5(source, {
         verifyPageSha256: options.verifyPageSha256,
@@ -153,20 +144,11 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
       });
       throwIfAborted(options.signal);
       const descriptor = descriptorFromOegPack(pack);
-      const payload = options.manifest ?? ("manifest" in selection ? selection.manifest : undefined);
-      if (payload !== undefined) {
-        manifest =
-          typeof payload === "object" && payload !== null && "schema" in payload
-            ? (payload as OegPackSceneManifestV4)
-            : parseOegPackSceneManifestV4(payload as string | ArrayBuffer | Uint8Array);
-      } else if (defaultManifestUrl !== undefined)
-        manifest = parseOegPackSceneManifestV4(await fetchManifest(defaultManifestUrl, options.signal));
       return new OegPackProductAsset(
         pack,
         descriptor,
         source,
         selectionKind,
-        manifest,
         selection,
         options.verifyPageSha256 !== false
       );
@@ -181,9 +163,6 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
 
   get descriptor(): GeometryProductDescriptorV1 {
     return this.#descriptor;
-  }
-  get manifest(): OegPackSceneManifestV4 | undefined {
-    return this.#manifest;
   }
   get pack(): OegPackV5 {
     return this.#pack;
@@ -222,8 +201,7 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
       fileBytes: Number(this.#pack.header.fileBytes),
       rangeReads: this.#source.reads + (this.#workerEvidence().ranges ?? 0),
       rangeReadBytes: this.#source.readBytes + (this.#workerEvidence().encodedBytes ?? 0),
-      revisionsOffered: this.#revisionsOffered,
-      manifestReady: this.#manifest !== undefined
+      revisionsOffered: this.#revisionsOffered
     });
   }
 
@@ -235,9 +213,9 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
 }
 
 /**
- * Opens the Offline second route from an explicit source selection. The
+ * Opens a low-level Geometry Product from an explicit source selection. The
  * returned handle yields exactly one frozen revision: an OEGPACK pack is a
- * distributed artifact, not a live cook session.
+ * geometry artifact, not a live cook session.
  */
 export function load_oegpack_product(
   selection: OegPackProductSourceSelectionV4,
@@ -249,7 +227,6 @@ export function load_oegpack_product(
 function createSelectionSource(selection: OegPackProductSourceSelectionV4): {
   readonly source: InstrumentedRangeSource;
   readonly selectionKind: "http-range" | "memory";
-  readonly defaultManifestUrl: string | undefined;
 } {
   if (!selection || typeof selection !== "object")
     throw new OegPackV5Error("OEGPACK Product source selection must be an object");
@@ -258,20 +235,15 @@ function createSelectionSource(selection: OegPackProductSourceSelectionV4): {
       throw new OegPackV5Error("memory source selection requires bytes");
     return {
       source: new InstrumentedRangeSource(new MemoryRangeReadablePackV5(selection.bytes)),
-      selectionKind: "memory",
-      defaultManifestUrl: undefined
+      selectionKind: "memory"
     };
   }
   if (selection.kind === "http-range") {
     if (typeof selection.url !== "string" || selection.url.length === 0)
       throw new OegPackV5Error("HTTP range source selection requires a URL");
-    const manifestUrl =
-      selection.manifestUrl ??
-      new URL("scene.oescene", new URL(selection.url, globalThis.location?.href ?? "http://localhost/")).href;
     return {
       source: new InstrumentedRangeSource(new HttpRangeReadablePackV5(selection.url, selection.init)),
-      selectionKind: "http-range",
-      defaultManifestUrl: manifestUrl
+      selectionKind: "http-range"
     };
   }
   throw new OegPackV5Error("unsupported OEGPACK Product source selection");
@@ -287,12 +259,6 @@ class InstrumentedRangeSource implements RangeReadablePackV5 {
     this.readBytes += bytes.byteLength;
     return bytes;
   }
-}
-
-async function fetchManifest(url: string, signal?: AbortSignal): Promise<ArrayBuffer> {
-  const response = await fetch(url, { signal, headers: { "Accept-Encoding": "identity" } });
-  if (!response.ok) throw new OegPackV5Error(`failed to fetch scene.oescene (${response.status})`);
-  return response.arrayBuffer();
 }
 
 function hex(bytes: Uint8Array): string {

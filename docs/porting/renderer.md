@@ -2496,3 +2496,10 @@ P2来源采用出口：完整vertex decoder已由生产Worker/固定heap→实�
 | 原Spark `b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf` shader EULA/local-evaluation；libavif v1.3.0官方包（本机aom3.12.1） | 原AVIF→Worker bitmap→完整Spark BC kernels → 实际Renderer/VT | 保留channel DCE/normal/mip/gutter/exact与显式evaluation scope。不新增Spark公开分发许可；固定编码不是High全search资格。 |
 
 实际测试/失败/Cost Card以[执行记录](../implementation/eengine-offline-asset-compiler-execution-2026-11.md)本轮章节为准。来源研究不自动证明性能、生产codec采用或完整Renderer画质。
+
+
+### 2026-11-02 Offline Compiler 收尾补充
+
+基线9966204413be91930be840c3caf2e5f8044e9541。semantic accessor gather/full-source snapshot、logical placement清理、可选冷IO observer、trace候选与CLI/replay均为Local integration；不宣称外部planner算法移植。JS compressed-view semantic hashing直接复用仓库锁定meshoptimizer包的`meshopt_decoder.mjs::decodeGltfBuffer`（MIT，engine/package-lock.json固定1.0.0及sha512 integrity），Native仍为上述9e1f07b pin；raw/EXT压缩、sparse/stride契约保持。没有自行实现meshopt decoder或换简化算法。
+
+PNG实验直接复用`evaluation-input.mjs`/既有PNG encoder、Image5/Worker/原Spark preparation/evaluator；BC4/5/7、UASTC/XUBC7/XUASTC继续使用上述Basis073eb6a完整官方CLI/WASI目标，Zstd继续原fixed-4MiB decoder。新增完整2048²数据图及131×67 NPOT/alpha对照不改变许可、profile或production codec adoption。官方WASI候选不是已可分发Web模块；拒绝原因与实际成本见执行§21。Parent验证新增的plane/mirrored-UV oracle不替代meshoptimizer步骤；真实全场所有LOD逐位对比及GPU near/far/equal/overflow使用当前ABI，未改生产阈值。

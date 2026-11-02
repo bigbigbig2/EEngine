@@ -3,6 +3,7 @@ import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { loadAssetRelease } from "../../.test-dist/loaders/loadAssetRelease.js";
+import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
 
 export async function runOfflineSemanticGpu() {
   const content = await loadAssetRelease("/.local/validation/offline-semantic-final/release.json");
@@ -101,6 +102,17 @@ export async function runOfflineSemanticGpu() {
     assert.equal(renderer.graphics.render_world.runtime(scene).instanceCount, 300);
     for (const cell of cells) content.deactivateCell(cell.key);
     await renderer.releaseScene(scene);
+    await content.close();
+    const retired = content.evidence(),
+      geometry = geometryProductGpuBudgetEvidence(renderer.device);
+    assert.equal(retired.instances, 0);
+    assert.equal(retired.models, 0);
+    assert.equal(retired.geometryMetadataBytes, 0);
+    assert.equal(retired.imageMetadataBytes, 0);
+    assert.equal(retired.locatorRetainedBytes, 0);
+    assert.equal(geometry.totalBytes, 0);
+    assert.equal(geometry.allocations, 0);
+    assert.equal(renderer.graphics.texture_residency.evidence().allocatedBytes, 0);
     assert.deepEqual(errors, []);
     return {
       logicalPlacements: 100,
@@ -112,6 +124,7 @@ export async function runOfflineSemanticGpu() {
       vsmWork: queues[1][1],
       materialSlots: [...materialSlots],
       release: evidence,
+      retired,
       lifecycle: "activate/query/fenced retire/reload passed"
     };
   } finally {

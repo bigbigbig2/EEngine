@@ -33,13 +33,13 @@
     <aside>
       <h1>Virtual Product Observer</h1>
       <label for="sourceKind">Source</label>
-      <select id="sourceKind"><option value="web">Web GLB / glTF</option><option value="offline">Offline OEGPACK</option></select>
+      <select id="sourceKind"><option value="web">Web GLB / glTF</option><option value="offline">Offline Asset Release</option></select>
       <label for="profile">Runtime profile</label>
       <select id="profile"><option value="portable-single">portable-single</option><option value="portable-pool">portable-pool</option><option value="isolated-pthreads">isolated-pthreads</option></select>
-      <label for="sourceUrl">URL / scene manifest</label>
+      <label for="sourceUrl">URL / release.json</label>
       <input id="sourceUrl" type="url" value="/assets/eengine/glb-web-product-v1.glb" spellcheck="false">
       <label for="sourceFile">File / Blob (Web GLB only)</label>
-      <input id="sourceFile" type="file" accept=".glb,.gltf,.oegpack,.oescene,model/gltf-binary,model/gltf+json">
+      <input id="sourceFile" type="file" accept=".glb,.gltf,model/gltf-binary,model/gltf+json">
       <div class="grid" style="margin-top:9px"><button id="load" type="button">Load</button><button id="cancel" type="button">Cancel</button><button id="replace" type="button">Replace</button><button id="breakSource" type="button">Break source</button></div>
       <h2>Camera / recovery</h2>
       <div class="grid"><button id="cameraClose" type="button">Camera close</button><button id="cameraCut" type="button">Camera cut</button><button id="deviceLoss" type="button">Device loss</button><button id="recover" type="button">Recover device</button></div>
@@ -48,7 +48,7 @@
       <dl id="metrics"></dl>
       <h2>Detailed evidence</h2>
       <pre id="detail" class="detail">等待 Product...</pre>
-      <div class="hint">这是 ADR-0016 第七步的用户观察/验证宿主。它证明功能路径、可见首帧、revision 与 owner 账本；不会把 smoke 结果宣称为 60 FPS、显存物理节省或正式 PERF。Offline 本地文件若没有可解析的 scene.oescene manifest 会明确失败。</div>
+      <div class="hint">这是用户观察/验证宿主。它检查功能路径、可见首帧、revision 与 owner 账本；不会把 smoke 结果宣称为 60 FPS、显存物理节省或正式 PERF。Offline 使用 release.json 与完整不可变依赖，不接受旧 scene.oescene。</div>
     </aside>
     <script type="module" src="./main.ts"></script>
   </body>

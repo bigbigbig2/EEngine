@@ -72,7 +72,7 @@ async function run(): Promise<void> {
         if (activationIds.has(pageId)) {
           // Packing-only CPU cost accounting; no GPU upload or attribute oracle
           // shortcut. All pages still undergo both complete checksum reads.
-          const resident = prepareProductResidentAttributes(descriptor, pageId, first.bytes);
+          const resident = prepareProductResidentAttributes(descriptor, pageId, first.bytes, first.queryBytes!);
           activationSlots += Math.ceil(resident.rawPayloadBytes / 16);
           activationUploadBytes += resident.uploadBytes;
         }

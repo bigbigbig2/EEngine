@@ -146,7 +146,7 @@ await run("engine/tools/cook-offline-scene.mjs", [
   "--resume"
 ]);
 const result = await publishScenePackage(scratch, resolve(assets, "cooked"));
-const cookedManifest = JSON.parse(await readFile(resolve(scratch, "scene.materials.json"), "utf8"));
+const cookedManifest = JSON.parse(await readFile(resolve(scratch, "cook-receipt.json"), "utf8"));
 const nativeBuild = JSON.parse(
   await readFile(resolve(root, ".local/extreme-web-asset/native-build.json"), "utf8")
 );

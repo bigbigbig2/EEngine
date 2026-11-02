@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { VirtualGeometryMeshletWorkCandidate } from "../../.test-dist/render/MeshletWorkCandidate.js";
 import { packGpuInstanceRecord } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GPU_COUNTER_BYTE_SIZE } from "../../.test-dist/debug/GpuFrameCounters.js";
+import { GEOMETRY_LAYOUT_V4 as L } from "../../.test-dist/assets/GeometryLayoutV4.generated.js";
 import {
   GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1,
-  encodeGeometryProductGpuLocationV1,
+  encodeGeometryProductGpuLocationV1
 } from "../../.test-dist/gpu/GeometryProductGpuAbiV1.js";
 
 /** Focused oracle for the production owner; caller supplies an actual GPUDevice. */
@@ -14,7 +15,7 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
     const data = typeof bytes === "number" ? null : bytes;
     const value = device.createBuffer({
       size: data?.byteLength ?? bytes,
-      usage: usage | GPUBufferUsage.COPY_DST,
+      usage: usage | GPUBufferUsage.COPY_DST
     });
     if (data) device.queue.writeBuffer(value, 0, data);
     buffers.push(value);
@@ -41,10 +42,10 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
           payloadBytes: 262144,
           productGeneration: 1,
           flags: slot === 0 ? 3 : 1,
-          byteOffset: slot * 262144,
-        }).buffer,
+          byteOffset: slot * 262144
+        }).buffer
       ),
-      112 + slot * 4,
+      112 + slot * 4
     );
   }
   heap.set([16 | (3 << 16), 12 << 8, 1 << 16, 0], 120);
@@ -76,8 +77,8 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
       boundsMin: [-1, -1, -1],
       boundsMax: [1, 1, 1],
       currentObjectToWorld: identity,
-      previousObjectToWorld: identity,
-    }),
+      previousObjectToWorld: identity
+    })
   );
   const viewBytes = new Float32Array(64);
   viewBytes[2] = 10;
@@ -93,17 +94,17 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
     @group(0) @binding(1) var<storage,read_write> destination: array<u32>;
     @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
       if(id.x<arrayLength(&source)){destination[id.x]=source[id.x];}
-    }`,
+    }`
   });
   const copy = device.createComputePipeline({
     layout: "auto",
-    compute: { module: copyModule, entryPoint: "main" },
+    compute: { module: copyModule, entryPoint: "main" }
   });
   function capture(encoder, source) {
     const mirror = buffer(source.size, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
     const read = device.createBuffer({
       size: source.size,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
     });
     buffers.push(read);
     const pass = encoder.beginComputePass();
@@ -114,9 +115,9 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
         layout: copy.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: source } },
-          { binding: 1, resource: { buffer: mirror } },
-        ],
-      }),
+          { binding: 1, resource: { buffer: mirror } }
+        ]
+      })
     );
     pass.dispatchWorkgroups(Math.ceil(source.size / 256));
     pass.end();
@@ -136,17 +137,18 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
         "overflow",
         "invalid",
         "old-abi",
-        "hierarchy-overflow",
+        "hierarchy-overflow"
       ]) {
         heap[0] =
           mode === "old-abi" ? GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1 - 1 : GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1;
         words[11] = count;
         for (let m = 0; m < count; m++) {
-          const at = 16 + m * 12;
-          words[at] = 3 | (1 << 16);
+          const at = 16 + m * (L.meshletHeaderBytes / 4);
+          words[at] = 3 | (1 << (L.meshlet.triangleCount * 8));
           words[at + 3] = mode === "leaf" || (mode === "mixed" && m % 2 === 0) ? 0xffffffff : 3;
         }
-        if (mode === "invalid") words[16 + (count - 1) * 12] = 3 | (129 << 16);
+        if (mode === "invalid")
+          words[16 + (count - 1) * (L.meshletHeaderBytes / 4)] = 3 | (129 << (L.meshlet.triangleCount * 8));
         heap[116] = mode === "missing" ? 0xffffffff : 4;
         viewBytes[2] = mode === "far" ? 100 : 10;
         viewBytes[28] = mode === "equal" ? 1 : 2;
@@ -162,7 +164,8 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
         device.queue.writeBuffer(lodAnchors, 0, new Float32Array([0, 0, viewBytes[2], 0, 0, 0, 0, 0]));
         // Overflow must retain enough survivors to exercise bounded reservation.
         if (mode === "overflow") {
-          for (let m = 0; m < count; m++) words[16 + m * 12 + 3] = 0xffffffff;
+          for (let m = 0; m < count; m++)
+            words[16 + m * (L.meshletHeaderBytes / 4) + L.meshlet.refineGroupId / 4] = 0xffffffff;
           device.queue.writeBuffer(bank, 0, bankBytes);
         }
         const capacity = mode === "overflow" ? Math.max(1, count - 1) : 128;
@@ -175,7 +178,7 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
           capacity,
           counterBuffer,
           countersEnabled: false,
-          scene: { instances },
+          scene: { instances }
         });
         // Rebind also exercises the production sampled/unsampled counter seam.
         owner.rebind(prepared, { counterBuffer, countersEnabled: true });
@@ -191,21 +194,29 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
         drawRead.unmap();
         const overflow = mode === "overflow" && count > capacity;
         const expected =
-          mode === "near" || mode === "invalid" || mode === "old-abi" || mode === "hierarchy-overflow" || overflow
+          mode === "near" ||
+          mode === "invalid" ||
+          mode === "old-abi" ||
+          mode === "hierarchy-overflow" ||
+          overflow
             ? 0
             : mode === "mixed"
               ? Math.ceil(count / 2)
               : count;
         assert.equal(draw[1], expected, `${count}/${mode}: draw count`);
         assert.equal(queue[4], overflow ? count : 0, `${count}/${mode}: overflow`);
-        assert.equal(queue[6], mode === "invalid" || mode === "old-abi" || mode === "hierarchy-overflow" ? 1 : 0, `${count}/${mode}: invalid`);
+        assert.equal(
+          queue[6],
+          mode === "invalid" || mode === "old-abi" || mode === "hierarchy-overflow" ? 1 : 0,
+          `${count}/${mode}: invalid`
+        );
         assert.equal(queue[1], expected, `${count}/${mode}: all consumers see the same complete count`);
         if (expected) {
           const ids = Array.from({ length: expected }, (_, i) => queue[8 + i * 6 + 2] & 127);
           assert.deepEqual(
             ids,
             Array.from({ length: expected }, (_, i) => (mode === "mixed" ? i * 2 : i)),
-            `${count}/${mode}: exact compacted IDs`,
+            `${count}/${mode}: exact compacted IDs`
           );
         }
         owner.release(prepared);

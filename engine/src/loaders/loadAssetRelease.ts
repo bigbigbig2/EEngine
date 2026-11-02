@@ -1,4 +1,4 @@
-import { AssetRelease } from "../assets/AssetRelease.js";
+import { AssetRelease, type AssetAccessObserver } from "../assets/AssetRelease.js";
 import { readImageTextureDirectory } from "../assets/ImageTextureProduct.js";
 import { ImageTextureSource } from "../assets/ImageTextureSource.js";
 import { instantiateMaterialProduct, type MaterialProduct } from "../assets/MaterialProduct.js";
@@ -107,8 +107,12 @@ export class AssetReleaseScene {
     return [...this.#materialInstances].sort(([a], [b]) => a - b).map(([, material]) => material);
   }
 
-  static async open(url: string, signal?: AbortSignal): Promise<AssetReleaseScene> {
-    const release = await AssetRelease.open(url, signal);
+  static async open(
+    url: string,
+    signal?: AbortSignal,
+    observeAccess?: AssetAccessObserver
+  ): Promise<AssetReleaseScene> {
+    const release = await AssetRelease.open(url, signal, observeAccess);
     try {
       const scene = await release.json<SceneProduct>(release.root.scene, 8 * 1024 ** 2, signal);
       if (
@@ -169,6 +173,7 @@ export class AssetReleaseScene {
                     locations.set(item.sha256, await this.release.location(item.sha256, this.#abort.signal));
                   this.#abort.signal.throwIfAborted();
                   const source = ImageTextureSource.fromDirectory(id, this.release.url, directory, locations);
+                  if (this.release.observeAccess) source.observeAccess(this.release.observeAccess);
                   this.#images.set(id, source);
                   return source;
                 } catch (error) {
@@ -417,7 +422,33 @@ export class AssetReleaseScene {
                       ...(adjacent ? {} : { queryUrl: q.uri, queryOffset: q.offset, geometryBytes: g.bytes })
                     });
                   }
-                  return preparation.readGeometry(session, registration, ids, combined, priority, locations);
+                  const startedMs = owner.release.observeAccess ? performance.now() : 0;
+                  const pages = await preparation.readGeometry(
+                    session,
+                    registration,
+                    ids,
+                    combined,
+                    priority,
+                    locations
+                  );
+                  if (owner.release.observeAccess)
+                    for (const location of locations) {
+                      const page = product.pages[location.pageId]!;
+                      owner.release.observeAccess({
+                        ids: [page.geometry, page.query],
+                        kind: "geometry-query",
+                        priority,
+                        cacheHit: false,
+                        bytes: location.bytes,
+                        usefulBytes: location.bytes,
+                        ranges: location.queryUrl ? 2 : 1,
+                        accessUnit: `${product.productId}/${location.pageId}`,
+                        page: location.pageId,
+                        startedMs,
+                        completedMs: performance.now()
+                      });
+                    }
+                  return pages;
                 },
                 release() {
                   if (!released) {
@@ -517,7 +548,12 @@ export class AssetReleaseScene {
     this.#epochs.set(entry.key, epoch);
     const pending = (async () => {
       const combined = AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]);
-      const cell = await this.release.json<CellProduct>(entry.blob, 1024 * 1024, combined);
+      const cell = await this.release.json<CellProduct>(
+        entry.blob,
+        1024 * 1024,
+        combined,
+        this.release.observeAccess ? { cell: entry.key } : undefined
+      );
       if (
         cell.schema !== "eengine-cell-product-v1" ||
         cell.key !== entry.key ||
@@ -536,7 +572,8 @@ export class AssetReleaseScene {
           const batch = cell.blocks.slice(first, first + 16);
           const payloads = await this.release.readMany(
             batch.map((block) => block.blob),
-            combined
+            combined,
+            this.release.observeAccess ? { cell: entry.key } : undefined
           );
           for (const block of batch) {
             const bytes = payloads.get(block.blob)!;
@@ -677,5 +714,8 @@ export class AssetReleaseScene {
   }
 }
 
-export const loadAssetRelease = (url: string, signal?: AbortSignal): Promise<AssetReleaseScene> =>
-  AssetReleaseScene.open(url, signal);
+export const loadAssetRelease = (
+  url: string,
+  signal?: AbortSignal,
+  observeAccess?: AssetAccessObserver
+): Promise<AssetReleaseScene> => AssetReleaseScene.open(url, signal, observeAccess);

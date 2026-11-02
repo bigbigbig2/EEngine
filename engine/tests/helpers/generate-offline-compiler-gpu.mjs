@@ -20,9 +20,20 @@ const { glb } = modelGlbFixture((document, accessor) => {
 });
 const input = join(root, "source.glb");
 await writeFile(input, glb);
-const run = spawnSync(process.execPath, [resolve("engine/tools/cook-offline-scene.mjs"), input, root, "1", "--fixed"],
-  { encoding: "utf8", windowsHide: true, env: { ...process.env, EENGINE_NATIVE_COOKER_OUTPUT: NATIVE_COOKER_PATH } });
+const run = spawnSync(
+  process.execPath,
+  [resolve("engine/tools/cook-offline-scene.mjs"), input, root, "1", "--fixed"],
+  {
+    encoding: "utf8",
+    windowsHide: true,
+    env: { ...process.env, EENGINE_NATIVE_COOKER_OUTPUT: NATIVE_COOKER_PATH }
+  }
+);
 if (run.status !== 0) throw new Error(run.stderr || run.stdout);
-const manifest = JSON.parse(await readFile(join(root, "scene.oescene")));
-if (manifest.assets.length !== 1 || manifest.instances.length !== 6) throw new Error("GPU fixture lost source prototype/placements");
-console.log(JSON.stringify({ root, prototypes: 1, primitivePlacements: 6, packs: manifest.packs.length }));
+const { verifyAssetRelease } = await import("../../tools/asset-package-planner.mjs");
+const { readBlob } = await import("../../tools/asset-release-accounting.mjs");
+const release = await verifyAssetRelease(root);
+const scene = JSON.parse(await readBlob(root, release.rows, release.root.scene));
+if (scene.models.length !== 1 || scene.placements !== 3)
+  throw new Error("GPU fixture lost prototype/placements");
+console.log(JSON.stringify({ root, prototypes: 1, logicalPlacements: 3, physicalDomains: 6 }));

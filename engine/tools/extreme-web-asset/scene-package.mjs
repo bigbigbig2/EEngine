@@ -23,7 +23,7 @@ function packagePath(root, uri) {
 
 /** Low-level geometry compiler-intermediate inspector. Published images and
  * materials are enumerated exclusively by verifyAssetRelease. */
-export async function scenePackageFiles(directory, { manifestName = "scene.materials.json", signal } = {}) {
+export async function scenePackageFiles(directory, { manifestName = "scene.oescene", signal } = {}) {
   const root = resolve(directory),
     files = new Map();
   const add = async (uri, expected, kind = "metadata") => {
@@ -45,15 +45,9 @@ export async function scenePackageFiles(directory, { manifestName = "scene.mater
   };
   const rootBytes = await add(manifestName);
   const manifest = JSON.parse(rootBytes);
-  const geometryOnly = manifest.schema === "eengine-scene-v4";
-  if (geometryOnly && manifestName === "scene.materials.json")
-    throw new Error("Scene package requires the current material schema");
-  if (!geometryOnly && manifest.schema !== "eengine-image-scene-materials-v2")
-    throw new Error("Scene package requires the current material schema");
-  const scene = geometryOnly
-    ? manifest
-    : JSON.parse(await add(manifest.geometryManifest, manifest.geometryManifestHash));
-  if (scene.schema !== "eengine-scene-v4") throw new Error("Scene package requires geometry V4");
+  const scene = manifest;
+  if (scene.schema !== "eengine-scene-v4")
+    throw new Error("Low-level inspector requires native geometry V4; publish scenes through release.json");
   const addObject = async (uri, kind) => {
     const path = packagePath(root, uri),
       key = relative(root, path).replaceAll("\\", "/");
@@ -76,8 +70,6 @@ export async function scenePackageFiles(directory, { manifestName = "scene.mater
   for (const pack of scene.packs) {
     await addObject(pack.uri, "geometry");
   }
-  if (!geometryOnly && manifest.products?.length)
-    throw new Error("Image/Material accounting and publication require release.json; recook the source");
   const images = [];
   return { manifest, scene, images, files };
 }

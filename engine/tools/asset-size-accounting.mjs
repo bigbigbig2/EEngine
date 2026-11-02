@@ -75,7 +75,7 @@ function memberBytes(bytes) {
  * quality, schema or Runtime change is performed by this function. */
 export async function accountScene(
   directory,
-  { manifestName = "scene.materials.json", signal, producerEvidence = null } = {}
+  { manifestName = "scene.oescene", signal, producerEvidence = null } = {}
 ) {
   const root = resolve(directory),
     started = performance.now();
@@ -87,8 +87,7 @@ export async function accountScene(
       if (error.code !== "ENOENT") throw error;
     }
   }
-  const { manifest, scene, images, files } = await scenePackageFiles(root, { manifestName, signal });
-  const materialManifest = manifest.schema === "eengine-image-scene-materials-v2" ? manifest : null;
+  const { scene, images, files } = await scenePackageFiles(root, { manifestName, signal });
   const producerCount = (key) => {
     const rows = producerEvidence?.jobs ?? (producerEvidence ? [producerEvidence] : []);
     return rows.length && rows.every((row) => Number.isSafeInteger(row[key]) && row[key] >= 0)
@@ -203,17 +202,13 @@ export async function accountScene(
       const bytes = await readFile(record.path, { signal }),
         members = memberBytes(bytes);
       if (sha(bytes) !== record.sha256) throw new Error("Scene metadata changed during accounting");
-      const material = sum(["gltf", "bindings"].map((key) => members[key] ?? 0));
-      const instance = sum(
-        ["instances", "instanceMaterials", "instanceProfiles"].map((key) => members[key] ?? 0)
-      );
-      total.material += material;
+      const instance = members.instances ?? 0;
       total.instance += instance;
-      total.metadata += record.bytes - material - instance;
+      total.metadata += record.bytes - instance;
     }
   }
-  const materials = materialManifest?.gltf?.materials ?? [],
-    bindings = materialManifest?.bindings ?? [];
+  const materials = [],
+    bindings = [];
   const instance = {
     count: scene.instances?.length ?? 0,
     prototypes: scene.assets?.length ?? 0,
@@ -256,15 +251,8 @@ export async function accountScene(
     before: { logicalBytes, physicalBytes: null },
     after: { logicalBytes, physicalBytes: null }
   });
-  const declaredSource = materialManifest?.source ?? null;
-  let sourcePhysicalBytes = null;
-  if (declaredSource?.path) {
-    try {
-      sourcePhysicalBytes = (await stat(declaredSource.path)).size;
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
-  }
+  const declaredSource = null;
+  const sourcePhysicalBytes = null;
   remark({
     object: "runtime/working-set",
     decision: "unavailable",
@@ -333,7 +321,7 @@ export async function accountScene(
       ).size,
       bindingJsonBytes: Buffer.byteLength(JSON.stringify(bindings)),
       definitionCount: null,
-      samplerCount: materialManifest?.gltf?.samplers?.length ?? 0
+      samplerCount: 0
     },
     instance,
     cas: {

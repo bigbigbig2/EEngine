@@ -398,3 +398,14 @@ Model V2含geometry引用、去重materials字典及`{asset,slot,source}`domain�
 Texture first-use closure直接复用`ImageTexturePages.tail()`全部protected levels的page owners（含NPOT/gutter）及全部resident planes，不再使用最后四级mip近似。提交前复查发现并修正该计量遗漏；最终repack/加载数值见执行§20.7，不能继续沿用修正前偏低的bootstrap收益。
 
 Transport先资格后迁移：A保留AVIF→RGBA→原Spark BC；B固定Basis完整BC7E/BC4/5→Zstd直传；C官方UASTC+Zstd/XUBC7/XUASTC；D为完整BC-ready tail+原AVIF refinement。候选用原final GPU sample/BRDF/normal/exact evaluator，不降低阈值。冷delivery另测完整provided mip的Worker/decode、queue-fence wall、upload、scratch、first-resident和目标VRAM；metric readback时间不冒充GPU时间。只有质量、平台闭包和整体成本真实胜出才改production。实际结果和拒绝见执行记录，不由本文宣告通过。
+
+
+## 19. 收敛边界（2026-11-02，基线99662044）
+
+§18的Prototype/Model/Runtime语义保留，本轮只消除编译中必经的primitive placement展开，并补齐semantic import action与真实trace闭环。唯一流向是Catalog → Material Usage → primitive Canonical/LOD Actions → compatible Prototype Domains/slots → once-per-prototype Model V2 → logical Instance/Cell → CAS → physical planner → Release V2。Native geometry-only诊断工具不作为另一条Scene生产路径。
+
+完整source snapshot负责来源可信与拒绝编译中变更；semantic key负责增量复用。二者不可替换。Dead authored data的变化必须让snapshot变化而不重跑Canonical/LOD；Live UV/normal basis变化必须失效；material factor与placement只影响各自typed products。固定72B canonical struct、现有LOD/Query/编码精度不变。
+
+真实冷访问observer是可关闭的IO诊断，不是新Manager/遥测平台。planner在stable buckets里比较三种有界布局；trace first-use可影响顺序，但无净收益时cost模式保留更低成本候选。Runtime访问采集、repack CLI、同trace认证IO replay和相同相机Renderer对照共用现有helper。没有新的每帧material lookup、decompression或prototype rebuilding。
+
+Transport加上PNG对照；AVIF/PNG/BC+Zstd的decode、准备、upload、首次/完整mip成本与质量一起比较。Basis候选仍固定既有pin，未通过完整质量/Web部署闭包者不升级ABI。整体未胜出则保留Image5 AVIF/PNG与exact raw/Zstd；局部tail或toy图胜出不授权所有texture切换。精确结果及不可测指标见[执行§21](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-final-results)。本轮不进入Compact Geometry。

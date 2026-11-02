@@ -34,6 +34,9 @@ for (const before of [true, false])
         lodBlob: job.lodBlob ?? null,
         lodBytes: job.lodBytes ?? null,
         casHit: job.reused,
+        canonicalReused: job.canonicalReused ?? null,
+        canonicalExecutions: job.canonicalExecutions ?? null,
+        lodExecutions: job.lodExecutions ?? null,
         cookMs: job.cookWallMilliseconds,
         leafVertices: job.leafVertices,
         parentVertices: job.parentVertices,
@@ -42,7 +45,9 @@ for (const before of [true, false])
         encodedGeometryBytes: job.compressedPageBytes,
         packBytes: (
           await Promise.all(
-            result.scene.packs.map(async (pack) => (await readFile(join(output, name, pack.uri))).length)
+            (before ? result.scene.packs : result.packs).map(
+              async (pack) => (await readFile(join(output, name, pack.uri))).length
+            )
           )
         ).reduce((s, n) => s + n, 0)
       });

@@ -139,7 +139,19 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
     } finally {
       constrained.dispose();
     }
+    const events = [];
+    source.observeAccess((event) => events.push(event));
+    const beforeRead = requests;
     const lease = await source.readPage(page);
+    assert.equal(events.length, 1, "trace preserves the logical neighborhood batch");
+    assert.equal(events[0].ranges, requests - beforeRead, "trace counts actual completed HTTP requests");
+    assert.equal(events[0].ids.length, page.owners.length);
+    assert.equal(events[0].mip, page.mip);
+    assert.equal(events[0].plane, page.plane);
+    assert.equal(events[0].pageX, page.x);
+    assert.equal(events[0].pageY, page.y);
+    assert.equal(events[0].bytes, page.encodedBytes);
+    assert.equal(events[0].usefulBytes, page.encodedBytes);
     assert.equal(lease.length, 16);
     for (const item of lease) {
       assert.equal(item.result.representation, "exact-bytes");
@@ -163,6 +175,7 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
 
     corrupt = true;
     await assert.rejects(source.readPage(page));
+    assert.equal(events.length, 1, "failed neighborhoods are not successful access trace batches");
     assert.equal(preparation.evidence().credit.used.total, 0);
     corrupt = false;
     delay = true;
@@ -223,12 +236,17 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
       preparation
     );
     const before = requests;
+    const packedEvents = [];
+    source.observeAccess((event) => packedEvents.push(event));
     const batch = await source.readPage(source.pages.page(1, 0, 0, 0));
     assert.equal(
       requests - before,
       1,
       "one bounded range supplies the complete requested exact neighborhood"
     );
+    assert.equal(packedEvents.length, 1);
+    assert.equal(packedEvents[0].ranges, 1);
+    assert.equal(packedEvents[0].ids.length, 16);
     for (const lease of batch) lease.close();
     source.close();
     assert.equal(preparation.evidence().credit.used.total, 0);
@@ -279,6 +297,8 @@ test("decoded neighborhood cache shares immutable handles and retires source gen
   }
   const preparation = new CookedAssetPreparation({ maxWorkers: 1, createWorker: () => new BitmapWorker() });
   const session = preparation.openSession();
+  const events = [];
+  preparation.observeSession(session, (event) => events.push(event));
   const id = directory.items.find((item) => item.kind === "image").id;
   try {
     const first = await preparation.readImageItem(session, directory, id, "http://localhost/");
@@ -286,6 +306,9 @@ test("decoded neighborhood cache shares immutable handles and retires source gen
     const sibling = first.retain();
     first.close();
     const hit = await preparation.readImageItem(session, directory, id, "http://localhost/");
+    assert.equal(events.at(-1).cacheHit, true);
+    assert.equal(events.at(-1).bytes, 0);
+    assert.equal(events.at(-1).ranges, 0);
     assert.equal(tasks, 1);
     assert.equal(preparation.evidence().credit.used.ready, held);
     hit.close();

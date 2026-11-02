@@ -92,10 +92,7 @@ await writeFile(
   JSON.stringify(buildProvenance?.sources ?? fingerprint, null, 2)
 );
 const manifest = JSON.parse(
-  await readFile(resolve(root, demo, "assets/playground-cooked/scene.materials.json"), "utf8")
-);
-const modelManifest = JSON.parse(
-  await readFile(resolve(root, demo, "assets/cooked/scene.materials.json"), "utf8")
+  await readFile(resolve(root, demo, "assets/playground-cooked/cook-receipt.json"), "utf8")
 );
 function modelBounds(glb) {
   const { mat4, vec3 } = createRequire(resolve(root, "engine/package.json"))("gl-matrix");

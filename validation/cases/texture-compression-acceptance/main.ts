@@ -1,25 +1,10 @@
 import { captureRendererFrames, VALIDATION_DEVTOOLS_BUDGET } from "../../src/devtools-capture.ts";
-import {
-  Renderer,
-  Scene,
-  PerspectiveCamera,
-  type ModelAsset,
-  type ModelInstance
-} from "../../../engine/src/index.ts";
-import { loadProductModel } from "../../../engine/src/assets.ts";
-import {
-  load_oegpack_product,
-  parseOegPackSceneManifestV4,
-  buildVirtualGeometrySceneSourceV1
-} from "../../../engine/src/assets.ts";
+import { Renderer, Scene, PerspectiveCamera } from "../../../engine/src/index.ts";
+import { loadAssetRelease, type AssetReleaseScene } from "../../../engine/src/assets.ts";
 import { Texture } from "../../../engine/src/texture/Texture.ts";
 import { ImageTextureSource } from "../../../engine/src/assets/ImageTextureSource.ts";
 import { imageTextureHash } from "../../../engine/src/assets/ImageTextureProduct.ts";
 import { cookedAssetPreparation } from "../../../engine/src/assets/codec/CookedAssetPreparation.ts";
-import { MATERIAL_TEXTURE_PROPERTIES } from "../../../engine/src/assets/PcMaterialTextures.ts";
-import { TextureImage } from "../../../engine/src/texture/TextureImage.ts";
-import { parseGltfMaterial } from "../../../engine/src/loaders/gltf/gltfMaterials.ts";
-import { textureFromGltf } from "../../../engine/src/loaders/gltf/gltfTextures.ts";
 import { validationImageKernels } from "../../harness/image-kernels.ts";
 import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialTextures.ts";
 import { decodeFloat16 } from "../../../engine/src/core/Float16.ts";
@@ -41,10 +26,8 @@ const canvas = document.querySelector<HTMLCanvasElement>("#output")!;
 const status = document.querySelector<HTMLPreElement>("#status")!;
 let renderer: Renderer | undefined;
 let scene: Scene | undefined;
-let asset: Awaited<ReturnType<typeof load_oegpack_product>> | undefined;
+let asset: AssetReleaseScene | undefined;
 const sources = new Set<ImageTextureSource>();
-let model: ModelAsset | undefined;
-let modelInstance: ModelInstance | undefined;
 let errors: ReturnType<typeof attachGpuErrorCollection> | undefined;
 const intentionallyDestroyedDevices = new WeakSet<GPUDevice>();
 let disposed = false;
@@ -74,14 +57,9 @@ async function drained() {
   await Promise.resolve();
 }
 async function releasePublishedScene() {
+  if (asset) for await (const cell of asset.cells()) asset.deactivateCell(cell.key);
   await renderer!.releaseScene(scene!);
   await drained();
-  // Device membership retires before releasing device-independent content.
-  if (modelInstance) {
-    scene?.remove(modelInstance);
-    modelInstance.dispose();
-  }
-  model?.release();
 }
 function zeroTextureOwner(ledger: TextureResidencyEvidence) {
   check(
@@ -111,7 +89,7 @@ async function dispose() {
       controller.addEvidence("teardown", { texture, geometry });
       await renderer.releaseScene(scene);
     }
-    asset?.release();
+    await asset?.close();
     for (const source of sources) source.close();
     sources.clear();
     errors?.remove();
@@ -300,104 +278,22 @@ async function initialize() {
 async function load() {
   const start = performance.now();
   const base = new URL("/assets/texture-dungeon/cooked/", location.href);
-  const response = await fetch(new URL("scene.materials.json", base));
-  check(response.ok, "Final Dungeon image scene is not mounted");
-  const manifest = await response.json();
+  asset = await loadAssetRelease(new URL("release.json", base).href);
+  const manifest = asset.product;
   check(
-    manifest.schema === "eengine-image-scene-materials-v2" &&
-      manifest.source.sha256 === frozen.sha256 &&
-      manifest.source.cookedImages === frozen.images &&
+    manifest.source.sha256 === frozen.sha256 &&
+      manifest.source.images === frozen.images &&
       manifest.source.primitives === frozen.primitives &&
-      manifest.source.triangles === frozen.triangles,
+      manifest.sourceTriangles === frozen.triangles,
     "Complete frozen authored scene missing"
   );
-  const geometryResponse = await fetch(new URL(manifest.geometryManifest, base));
-  check(geometryResponse.ok, "Missing immutable geometry manifest");
-  const bytes = await geometryResponse.arrayBuffer();
-  check(
-    (await imageTextureHash(new Uint8Array(bytes))) === manifest.geometryManifestHash,
-    "Geometry manifest changed"
-  );
-  const geometry = parseOegPackSceneManifestV4(bytes);
-  check(geometry.packs.length === 1, "Dungeon fixture requires its complete single pack, not a subset");
-  const images = Array.from({ length: manifest.source.images }, () =>
-    TextureImage.fromEncodedImage(new ArrayBuffer(0), "image/png")
-  );
-  const textures = manifest.gltf.textures.map((texture: any) =>
-    textureFromGltf(texture, images, manifest.gltf.samplers)
-  );
-  const materials = manifest.gltf.materials.map((material: any) => parseGltfMaterial(material, textures));
-  const byUri = new Map<string, ImageTextureSource>();
-  for (const entry of manifest.products) {
-    const source = await ImageTextureSource.open(
-      new URL(entry.uri, base).href,
-      entry.identity,
-      entry.byteLength
-    );
-    sources.add(source);
-    byUri.set(entry.uri, source);
-  }
-  for (const [index, material] of materials.entries()) {
-    for (const property of MATERIAL_TEXTURE_PROPERTIES) {
-      const binding = manifest.bindings[index][property];
-      if (!binding) {
-        check(!material[property], "Authored texture binding omitted");
-        continue;
-      }
-      const source = byUri.get(binding.uri);
-      check(source && textures[binding.textureIndex], "Authored product/sampler missing");
-      const texture = Texture.fromImageSource(source);
-      for (const name of [
-        "minFilter",
-        "magFilter",
-        "mipmapFilter",
-        "wrapS",
-        "wrapT",
-        "wrapR",
-        "dimensions"
-      ] as const)
-        texture[name] = textures[binding.textureIndex][name];
-      material[property] = texture;
-    }
-  }
-  asset = await load_oegpack_product(
-    { kind: "http-range", url: new URL(geometry.packs[0]!.uri, base).href },
-    { manifest: bytes }
-  );
-  const sourceTriangles = geometry.instances.reduce((sum, instance) => {
-    const reference = geometry.assets[instance.asset]!;
-    return sum + asset!.pack.assets[reference.assetRecordIndex]!.sourceTriangleCount;
-  }, 0);
-  check(
-    sourceTriangles === frozen.triangles && geometry.instances.length === manifest.instanceMaterials.length,
-    "Incomplete source triangle/instance union"
-  );
-  model = await loadProductModel(asset, ({ descriptor }) => {
-    const profiles = new Array(descriptor.assetRecords.byteLength / 128);
-    const instances = geometry.instances.map((instance, index) => {
-      const assetIndex = geometry.assets[instance.asset]!.assetRecordIndex;
-      profiles[assetIndex] = manifest.instanceProfiles[index];
-      return {
-        assetIndex,
-        materialIndex: manifest.instanceMaterials[index],
-        transform: instance.transform,
-        flags: instance.flags
-      };
-    });
-    check(profiles.filter(Boolean).length === profiles.length, "Uninstantiated Product profile");
-    return buildVirtualGeometrySceneSourceV1(descriptor, profiles, instances, materials, {
-      fitHeight: 8,
-      fitBase: [0, 0, 0]
-    });
-  });
-  modelInstance = model.instantiate();
-  scene!.add(modelInstance);
+  for await (const cell of asset.cells()) await asset.activateCell(cell, scene!);
+  const sourceTriangles = manifest.sourceTriangles;
   await renderer!.prepare(scene!);
-  await model.whenContentReady();
   const settledMs = performance.now() - start;
   const runtime = renderer!.graphics.render_world.runtime(scene!)!;
   check(
-    runtime.instanceCount === geometry.instances.length && runtime.materials.length === frozen.images,
+    runtime.instanceCount === frozen.primitives && runtime.materials.length === frozen.images,
     "Incomplete authored material/instance publication"
   );
   const leaves = [...new Set(runtime.materials.flatMap((material) => [...materialTextureLeaves(material)]))];
@@ -482,7 +378,7 @@ async function load() {
     qualityCompletion: virtual?.evidence() ?? null,
     refinement: renderer!.sceneRefinementEvidence(scene!),
     uniqueTextureProducts,
-    products: 1,
+    products: renderer!.sourcePublicationEvidence()?.products?.active,
     instances: runtime.instanceCount,
     triangles: sourceTriangles,
     authoredTextureCount: leaves.length,
@@ -505,7 +401,7 @@ async function releaseRun() {
     geometry.totalBytes === 0 && geometry.allocations === 0 && geometry.metadataAllocations === 0,
     "Run retained Geometry allocations"
   );
-  asset!.release();
+  await asset!.close();
   for (const source of sources) source.close();
   sources.clear();
   check(
@@ -518,8 +414,6 @@ async function releaseRun() {
   renderer = undefined;
   scene = undefined;
   asset = undefined;
-  model = undefined;
-  modelInstance = undefined;
 }
 async function run() {
   try {

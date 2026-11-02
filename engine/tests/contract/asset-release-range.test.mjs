@@ -63,12 +63,21 @@ test("adjacent cold batches share one Range and still authenticate every blob; c
   };
   let release;
   try {
-    release = await AssetRelease.open("https://fixture.test/release.json");
-    const batch = await release.readMany(ids);
+    const events = [];
+    release = await AssetRelease.open("https://fixture.test/release.json", undefined, (event) =>
+      events.push(event)
+    );
+    const batch = await release.readMany(ids, undefined, { cell: "0/0/0" });
     assert.equal(requests, 1);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].ranges, requests);
+    assert.equal(events[0].bytes, shard.length);
+    assert.equal(events[0].cell, "0/0/0");
+    assert.deepEqual([...events[0].ids].sort(), [...ids].sort());
     for (const [index, id] of ids.entries()) assert.deepEqual(Buffer.from(batch.get(id)), payloads[index]);
     corrupt = true;
     await assert.rejects(release.readMany(ids), /hash mismatch/);
+    assert.equal(events.length, 1, "failed unauthenticated reads cannot enter demand evidence");
     await assert.rejects(release.readMany(new Array(65).fill(ids[0])), /64 blobs/);
     const aborted = new AbortController();
     aborted.abort(new Error("cancelled empty batch"));

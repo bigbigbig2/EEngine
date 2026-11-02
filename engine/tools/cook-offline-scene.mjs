@@ -4,7 +4,6 @@ import { readOfflineCatalog } from "./offline-asset-catalog.mjs";
 import { compileOfflineGeometry } from "./compile-offline-geometry.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
 import { compileAssetRelease } from "./compile-asset-release.mjs";
-import { createReadStream } from "node:fs";
 import { open, readFile, writeFile, mkdir, rename, unlink } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -147,8 +146,10 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   }
   const sourceBytes = header.readUInt32LE(8);
   const jsonLength = header.readUInt32LE(12);
-  const document = JSON.parse((await range(input, 20, jsonLength)).toString("utf8"));
   const catalog = await readOfflineCatalog(input);
+  const document = catalog.document;
+  if (header.readUInt32LE(8) !== catalog.sourceBytes)
+    throw new Error("Source changed before catalog admission");
   const selected = {
     sceneIndex: catalog.scene,
     meshes: [...new Set(catalog.tasks.map((task) => task.mesh))]
@@ -157,13 +158,7 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   if (binHeader.readUInt32LE(4) !== 0x004e4942 || document.buffers?.length !== 1)
     throw new Error("Expected one embedded GLB buffer");
   const binOffset = 28 + jsonLength;
-  const sourceHash = await new Promise((accept, reject) => {
-    const digest = createHash("sha256");
-    const stream = createReadStream(input);
-    stream.on("data", (bytes) => digest.update(bytes));
-    stream.once("error", reject);
-    stream.once("end", () => accept(digest.digest("hex")));
-  });
+  const sourceHash = catalog.sourceHash;
   log({ phase: "catalog", sourceBytes, sourceHash });
 
   const sourceImages = document.images ?? [];
@@ -243,7 +238,6 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   await mkdir(join(output, "textures"), { recursive: true });
 
   const geometryReceipt = await compileOfflineGeometry({ input, output, catalog, materialInputs });
-  const { scene, instanceMaterials, instanceProfiles } = geometryReceipt;
   log({ phase: "geometry", state: "ready", jobs: geometryReceipt.jobs.length });
   const list = [...tasks.entries()];
   let next = 0,
@@ -334,10 +328,6 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
         ),
       0
     );
-  const geometryManifestBytes = await readFile(join(output, "scene.oescene"));
-  const geometryManifestHash = hash(geometryManifestBytes);
-  const geometryManifest = `scene-${geometryManifestHash}.oescene`;
-  await writeFile(join(output, geometryManifest), geometryManifestBytes);
   const productUris = receipts.map(
     (receipt, index) => `textures/${list[index][0]}/directory-${receipt.identity}.json`
   );
@@ -354,19 +344,8 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
       return uri;
     })
   );
-  const publishedBindings = bindings.map((material) =>
-    Object.fromEntries(
-      Object.entries(material).map(([property, binding]) => {
-        const index = list.findIndex(
-          ([, task]) => relative(output, task.output).replaceAll("\\", "/") === binding.uri
-        );
-        if (index < 0) throw new Error("Material binding has no completed image product");
-        return [property, { ...binding, uri: productUris[index] }];
-      })
-    )
-  );
   const result = {
-    schema: "eengine-image-scene-materials-v2",
+    schema: "eengine-offline-cook-receipt-v1",
     source: {
       path: input,
       bytes: sourceBytes,
@@ -380,12 +359,6 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
       images: sourceImages.length,
       cookedImages: cookedImages.size
     },
-    geometryManifest,
-    geometryManifestHash,
-    gltf: { materials: sourceMaterials, textures: sourceTextures, samplers: sourceSamplers },
-    bindings: publishedBindings,
-    instanceMaterials,
-    instanceProfiles,
     products: receipts.map((receipt, index) => ({
       uri: productUris[index],
       identity: receipt.identity,
@@ -410,11 +383,10 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
       wallMs: performance.now() - started
     }
   };
-  const pendingManifest = join(output, `scene.materials.json.${process.pid}.partial`);
-  for (const task of catalog.tasks) await catalog.assertSnapshot(task);
-  await catalog.assertPlacements();
+  const pendingManifest = join(output, `cook-receipt.json.${process.pid}.partial`);
+  await catalog.assertSnapshot();
   await writeJson(pendingManifest, result);
-  await rename(pendingManifest, join(output, "scene.materials.json"));
+  await rename(pendingManifest, join(output, "cook-receipt.json"));
   const textureProducts = new Map();
   for (let materialIndex = 0; materialIndex < bindings.length; materialIndex++) {
     for (const [property, binding] of Object.entries(bindings[materialIndex])) {
@@ -449,7 +421,8 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
       path: join(output, productUris[index]),
       directory: dirname(list[index][1].output)
     })),
-    qualityEvaluated: cookMode === "search"
+    qualityEvaluated: cookMode === "search",
+    trace: process.env.EENGINE_ASSET_TRACE ? await json(resolve(process.env.EENGINE_ASSET_TRACE)) : []
   });
   log({
     phase: "release",

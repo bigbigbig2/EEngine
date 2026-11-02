@@ -4,8 +4,7 @@ import {
   AssetCompilerStore,
   DEFAULT_ASSET_COMPILER_STORE,
   canonicalJson,
-  contentHash,
-  hashFile
+  contentHash
 } from "./asset-compiler-store.mjs";
 import { planAssetRelease, imageBootstrapPayloads } from "./asset-package-planner.mjs";
 import { compileMaterialProduct, productBytes } from "../.test-dist/assets/MaterialProduct.js";
@@ -25,7 +24,9 @@ export async function compileAssetRelease({
   textureProducts = new Map(),
   qualityEvaluated = false,
   signal,
-  shardBytes
+  shardBytes,
+  trace = [],
+  layout: packageLayout = "cost"
 }) {
   output = resolve(output);
   const store = new AssetCompilerStore(cas, signal),
@@ -47,7 +48,7 @@ export async function compileAssetRelease({
     );
   const geometry = [],
     geometryBounds = [];
-  for (const sourcePack of compiled.scene.packs) {
+  for (const sourcePack of compiled.packs) {
     const file = await open(join(output, sourcePack.uri), "r");
     const read = async (offset, length) => {
       if (offset > BigInt(Number.MAX_SAFE_INTEGER) || length > 64 * 1024 ** 2)
@@ -137,7 +138,9 @@ export async function compileAssetRelease({
   }
   const materialInputs = offlineMaterialInputs(catalog.document);
   const sourceMaterials = preparedMaterials ?? materialInputs.materials;
-  const liveMaterials = [...new Set(compiled.instanceMaterials)].sort((a, b) => a - b);
+  const liveMaterials = [
+    ...new Set(compiled.prototypes.flatMap((prototype) => prototype.domains.map((domain) => domain.material)))
+  ].sort((a, b) => a - b);
   const materialMap = new Map(liveMaterials.map((index, slot) => [index, slot]));
   const materials = liveMaterials.map((index) => sourceMaterials[index]);
   const material = compileMaterialProduct(materials, (texture, decode) => {
@@ -151,24 +154,47 @@ export async function compileAssetRelease({
     modelIds = new Map(),
     groups = new Map(),
     bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-  for (let index = 0; index < compiled.modelPlacements.length; index++) {
-    const instance = compiled.modelPlacements[index],
-      prototype = compiled.prototypes[instance.prototype],
-      references = prototype.domains.map((domain) => compiled.scene.assets[domain.asset]);
+  const modelPrototypes = compiled.prototypes.map((prototype) => {
+    const references = prototype.domains.map((domain) => compiled.assets[domain.asset]);
     if (new Set(references.map((reference) => reference.pack)).size !== 1)
       throw new Error("Prototype crosses geometry products");
-    const bindings = [...new Set(prototype.domains.map((domain) => materialMap.get(domain.material)))];
+    const slotMaterials = new Map();
+    for (const domain of prototype.domains) {
+      const material = materialMap.get(domain.material);
+      if (
+        !Number.isInteger(domain.materialSlot) ||
+        domain.materialSlot < 0 ||
+        domain.materialSlot >= 8 ||
+        material === undefined
+      )
+        throw new Error("Invalid prototype-local material slot");
+      if (slotMaterials.has(domain.materialSlot) && slotMaterials.get(domain.materialSlot) !== material)
+        throw new Error("Prototype-local material slot has conflicting concrete bindings");
+      slotMaterials.set(domain.materialSlot, material);
+    }
+    const bindings = [...new Set(slotMaterials.values())];
     const model = {
       schema: "eengine-model-product-v2",
       geometry: geometry[references[0].pack],
       materials: bindings,
       domains: prototype.domains.map((domain, slot) => ({
         asset: references[slot].assetRecordIndex,
-        slot: bindings.indexOf(materialMap.get(domain.material)),
+        slot: bindings.indexOf(slotMaterials.get(domain.materialSlot)),
         source: domain.sourcePrimitive
       }))
     };
-    const key = canonicalJson(model);
+    const localBounds = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+    for (const reference of references) {
+      const domainBounds = geometryBounds[reference.pack][reference.assetRecordIndex];
+      for (let axis = 0; axis < 3; axis++) {
+        localBounds.min[axis] = Math.min(localBounds.min[axis], domainBounds.min[axis]);
+        localBounds.max[axis] = Math.max(localBounds.max[axis], domainBounds.max[axis]);
+      }
+    }
+    return { model, key: canonicalJson(model), localBounds };
+  });
+  const prototypeModels = [];
+  for (const { model, key } of modelPrototypes) {
     let modelIndex = modelIds.get(key);
     if (modelIndex === undefined) {
       modelIndex = models.length;
@@ -180,6 +206,12 @@ export async function compileAssetRelease({
         dependencies: [model.geometry, materialId]
       });
     }
+    prototypeModels.push(modelIndex);
+  }
+  for (let index = 0; index < compiled.modelPlacements.length; index++) {
+    const instance = compiled.modelPlacements[index],
+      modelIndex = prototypeModels[instance.prototype],
+      { localBounds } = modelPrototypes[instance.prototype];
     // Spatial partition affects directory/locality only, never source matrix bits.
     const coords = instance.transform.slice(12, 15).map((value) => Math.floor(value / 64));
     const cell = coords.every((value) => Number.isSafeInteger(value) && Math.abs(value) < 2 ** 20)
@@ -189,14 +221,6 @@ export async function compileAssetRelease({
     let group = groups.get(groupKey);
     if (!group) groups.set(groupKey, (group = { key: cell, model: modelIndex, rows: [] }));
     const worldBounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-    const localBounds = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
-    for (const reference of references) {
-      const domainBounds = geometryBounds[reference.pack][reference.assetRecordIndex];
-      for (let axis = 0; axis < 3; axis++) {
-        localBounds.min[axis] = Math.min(localBounds.min[axis], domainBounds.min[axis]);
-        localBounds.max[axis] = Math.max(localBounds.max[axis], domainBounds.max[axis]);
-      }
-    }
     const m = instance.transform;
     for (let corner = 0; corner < 8; corner++) {
       const p = [0, 1, 2].map((axis) => (corner & (1 << axis) ? localBounds.max : localBounds.min)[axis]);
@@ -291,7 +315,7 @@ export async function compileAssetRelease({
     source: {
       path: catalog.input,
       bytes: catalog.sourceBytes,
-      sha256: await hashFile(catalog.input, signal),
+      sha256: catalog.sourceHash,
       triangles: compiled.sourceTriangles,
       meshes: new Set(compiled.jobs.map((job) => job.mesh)).size,
       primitives: compiled.jobs.length,
@@ -302,13 +326,17 @@ export async function compileAssetRelease({
     evidence: { qualityEvaluated, cookMode: qualityEvaluated ? "search" : "fixed", runtimeGeometryCook: 0 }
   };
   const scene = await put(Buffer.from(canonicalJson(sceneProduct)), "scene", 0);
+  if (!Array.isArray(trace)) {
+    if (trace?.schema !== "eengine-asset-access-trace-v1" || trace.scene !== scene)
+      throw new Error("Access trace schema/scene identity mismatch");
+    trace = trace.events;
+  }
   layout(scene, {
     dependencyGroup: "scene-root",
     firstUseClass: 0,
     dependencies: [materialId, ...cellPages]
   });
-  for (const task of catalog.tasks) await catalog.assertSnapshot(task);
-  await catalog.assertPlacements();
+  await catalog.assertSnapshot();
   const result = await planAssetRelease({
     output,
     store,
@@ -316,6 +344,9 @@ export async function compileAssetRelease({
     scene,
     qualityEvaluated,
     shardBytes,
+    trace,
+    layout: packageLayout,
+    beforePublish: () => catalog.assertSnapshot(),
     signal
   });
   await writeFile(join(output, "compiler-release.json"), canonicalJson({ sceneProduct, ...result }) + "\n");

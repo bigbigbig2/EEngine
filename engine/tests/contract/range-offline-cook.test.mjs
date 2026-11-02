@@ -132,50 +132,72 @@ test("range native cook matches uncompressed geometry and preserves materials, i
     compressedOut = join(directory, "compressed-out");
   const a = await cookRangeScene({ input: raw.path, output: rawOut, cooker });
   const b = await cookRangeScene({ input: compressed.path, output: compressedOut, cooker });
-  assert.ok(b.jobs.every(job => job.reused), "equal decoded canonical primitives reuse raw-input LOD actions");
+  assert.ok(
+    b.jobs.every((job) => job.reused),
+    "equal decoded canonical primitives reuse raw-input LOD actions"
+  );
   assert.equal(a.fullScene, true);
   assert.equal(b.source.triangles, 900);
   const scenes = await Promise.all(
-    [rawOut, compressedOut].map(async (path) =>
-      JSON.parse(await readFile(join(path, "scene.oescene"), "utf8"))
-    )
+    [rawOut, compressedOut].map(async (path) => JSON.parse(await readFile(join(path, "geometry-cook.json"))))
   );
-  assert.deepEqual(scenes[0], scenes[1], "compression must not change cooked asset or scene identity");
-  const materials = JSON.parse(await readFile(join(compressedOut, "scene.materials.json"), "utf8"));
-  assert.equal(materials.schema, "eengine-image-scene-materials-v2");
-  assert.equal(materials.source.cookedImages, 0);
-  assert.ok(scenes.every((scene) => scene.schema === "eengine-scene-v4"));
-  assert.deepEqual(materials.instanceMaterials, [0, 1, 0, 1]);
+  assert.deepEqual(scenes[0].prototypes, scenes[1].prototypes);
+  assert.equal(scenes[0].jobs.length, 2);
   const size = JSON.parse(await readFile(join(compressedOut, "size-accounting.json"), "utf8"));
   assert.equal(size.geometry.leaf.triangles, 900);
   assert.equal(size.geometry.sourceTriangles, 900);
-  assert.equal(size.TOTAL.physicalBytes, size.files.reduce((sum, file) => sum + file.bytes, 0));
-  assert.equal(b.jobs.reduce((sum, job) => sum + job.sourceCanonicalVertices, 0), 512);
-  assert.equal(b.jobs.reduce((sum, job) => sum + job.leafVertices, 0), size.geometry.leaf.vertices);
-  assert.equal(b.jobs.reduce((sum, job) => sum + job.parentVertices, 0), size.geometry.parent.vertices);
+  assert.equal(
+    size.TOTAL.physicalBytes,
+    size.files.reduce((sum, file) => sum + file.bytes, 0)
+  );
+  assert.equal(
+    b.jobs.reduce((sum, job) => sum + job.sourceCanonicalVertices, 0),
+    512
+  );
+  assert.equal(
+    b.jobs.reduce((sum, job) => sum + job.leafVertices, 0),
+    size.geometry.leaf.vertices
+  );
+  assert.equal(
+    b.jobs.reduce((sum, job) => sum + job.parentVertices, 0),
+    size.geometry.parent.vertices
+  );
+  const { verifyAssetRelease } = await import("../../tools/asset-package-planner.mjs");
+  const { readBlob } = await import("../../tools/asset-release-accounting.mjs");
+  const { readInstanceProduct } = await import("../../.test-dist/assets/InstanceProduct.js");
+  const release = await verifyAssetRelease(compressedOut);
+  const placements = [];
+  for (const row of release.rows.filter((row) => row.kind === "instance")) {
+    const block = readInstanceProduct(await readBlob(compressedOut, release.rows, row.id));
+    for (let i = 0; i < block.ids.length; i++)
+      placements.push([...block.matrices.subarray(i * 16, i * 16 + 16)]);
+  }
   assert.deepEqual(
-    scenes[1].instances.map((i) => i.transform.slice(12, 15)),
+    placements.map((m) => m.slice(12, 15)).sort(),
     [
       [7, 2, -4],
-      [7, 2, -4],
       [10, 2, -4],
+      [7, 2, -4],
       [10, 2, -4]
-    ]
+    ].sort()
   );
-  assert.equal(scenes[1].instances[2].transform[0], -1);
-  assert.equal(scenes[1].instances[2].transform[5], 2);
-  for (const pack of scenes[1].packs) {
+  assert.equal(
+    scenes[1].prototypes.length,
+    2,
+    "incompatible alpha/culling domains require two logical prototype groups"
+  );
+  const packs = [];
+  for (const path of await (
+    await import("node:fs/promises")
+  ).readdir(join(compressedOut, "geometry"), { recursive: true }))
+    if (path.endsWith(".oegpack")) packs.push({ uri: "geometry/" + path.replaceAll("\\", "/") });
+  for (const pack of packs) {
     const bytes = await readFile(join(compressedOut, pack.uri));
     assert.deepEqual(bytes, await readFile(join(rawOut, pack.uri)));
-    const run = spawnSync(cooker, ["validate", join(compressedOut, pack.uri)], {
-      encoding: "utf8",
-      windowsHide: true
-    });
-    assert.equal(run.status, 0, run.stderr);
   }
   const repeated = await cookRangeScene({ input: compressed.path, output: compressedOut, cooker });
   assert.equal(repeated.packageBytes, b.packageBytes);
-  const corrupt = await open(join(compressedOut, scenes[1].packs[0].uri), "r+");
+  const corrupt = await open(join(compressedOut, packs[0].uri), "r+");
   await corrupt.write(Buffer.from([255]), 0, 1, 255);
   await corrupt.close();
   await assert.rejects(

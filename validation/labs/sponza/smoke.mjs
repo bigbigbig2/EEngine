@@ -300,12 +300,12 @@ try {
     result.reloadRelease = await state();
     assert.equal(result.reloadRelease.phase, "Released");
     stage("cold load cancellation and final teardown");
-    await page.route("**/integrated/sponza/assets/cooked/scene.materials.json", async (route) => {
+    await page.route("**/integrated/sponza/assets/cooked/release.json", async (route) => {
       await new Promise((done) => setTimeout(done, 500));
       await route.continue();
     });
     const coldRequest = page.waitForRequest((request) =>
-      request.url().endsWith("/assets/cooked/scene.materials.json")
+      request.url().endsWith("/assets/cooked/release.json")
     );
     await page.goto(url, { waitUntil: "domcontentloaded" });
     await coldRequest;

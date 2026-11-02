@@ -29,7 +29,9 @@ for (const directory of directories) {
   let cook = null;
   try {
     const geometry = JSON.parse(await readFile(join(directory, "geometry-cook.json"))),
-      material = JSON.parse(await readFile(join(directory, "scene.materials.json")));
+      material = JSON.parse(
+        await readFile(join(directory, before ? "scene.materials.json" : "cook-receipt.json"))
+      );
     cook = {
       canonicalBytes: geometry.jobs.reduce((sum, job) => sum + job.canonicalBytes, 0),
       canonicalMs: before ? null : geometry.jobs.reduce((sum, job) => sum + job.canonicalMs, 0),
@@ -37,7 +39,10 @@ for (const directory of directories) {
       nativeCookScope: before ? "import/LOD/assembly/compression" : "LOD only; compression/assembly separate",
       lodHits: geometry.jobs.filter((job) => job.reused).length,
       lodMisses: geometry.jobs.filter((job) => !job.reused).length,
-      imagePhaseAndGeometryWallMs: material.evidence.wallMs,
+      canonicalHits: geometry.jobs.filter((job) => job.canonicalReused).length,
+      canonicalExecutions: geometry.jobs.reduce((sum, job) => sum + (job.canonicalExecutions ?? 0), 0),
+      lodExecutions: geometry.jobs.reduce((sum, job) => sum + (job.lodExecutions ?? 0), 0),
+      receiptPreparationWallMs: material.evidence.wallMs,
       leafVertices: report.geometry.leaf.vertices,
       parentVertices: report.geometry.parent.vertices,
       groups: report.geometry.leaf.groups + report.geometry.parent.groups,

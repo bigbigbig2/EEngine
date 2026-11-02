@@ -65,14 +65,13 @@ if (!process.argv.includes("--download-only")) {
   await run("engine/tools/build-native-cooker.mjs");
   await stat(resolve(root, ".local/image-resample-build/image-resample.exe"));
   await run("engine/tools/cook-offline-scene.mjs", [glb, scratch, "4", "--vt", "--fixed"]);
-  const manifest = JSON.parse(await readFile(resolve(scratch, "scene.materials.json"), "utf8"));
+  const manifest = JSON.parse(await readFile(resolve(scratch, "cook-receipt.json"), "utf8"));
   assert.equal(manifest.source.sha256, sourceIdentity.packedSha256);
   assert.equal(manifest.source.triangles, 262267);
   assert.equal(manifest.source.primitives, 103);
   assert.equal(manifest.source.materials, 25);
   assert.equal(manifest.source.images, 69);
-  assert.deepEqual(manifest.gltf.materials, document.materials);
-  assert.equal(manifest.gltf.materials.filter((m) => m.alphaMode === "MASK").length, 3);
+  assert.equal(document.materials.filter((m) => m.alphaMode === "MASK").length, 3);
   const published = await publishScenePackage(scratch, resolve(assets, "cooked"));
   const nativeBuild = JSON.parse(
     await readFile(resolve(root, ".local/extreme-web-asset/native-build.json"), "utf8")

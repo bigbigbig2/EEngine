@@ -1,9 +1,9 @@
-import { mkdir, readFile, writeFile, rename, stat } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readOfflineCatalog } from "./offline-asset-catalog.mjs";
 import { compileOfflineGeometry } from "./compile-offline-geometry.mjs";
-import { contentHash, canonicalJson, hashFile } from "./asset-compiler-store.mjs";
+import { canonicalJson, hashFile } from "./asset-compiler-store.mjs";
 import { writeAssetSizeReport } from "./asset-size-accounting.mjs";
 import { compileAssetRelease } from "./compile-asset-release.mjs";
 
@@ -36,7 +36,6 @@ export async function cookRangeScene(options) {
     throw new Error("Invalid mesh selection");
   const compiled = await compileOfflineGeometry({ ...options, input, output, catalog, mesh });
   const tasks = catalog.tasks.filter((task) => mesh === undefined || task.mesh === mesh);
-  const materials = [...(catalog.document.materials ?? []), {}];
   const source = {
     path: input,
     bytes: catalog.sourceBytes,
@@ -50,45 +49,36 @@ export async function cookRangeScene(options) {
     images: 0,
     cookedImages: 0
   };
-  const manifest = {
-    schema: "eengine-image-scene-materials-v2",
-    source,
-    geometryManifest: compiled.geometryManifest,
-    geometryManifestHash: compiled.geometryManifestHash,
-    gltf: { materials, textures: [], samplers: [] },
-    bindings: materials.map(() => ({})),
-    instanceMaterials: compiled.instanceMaterials,
-    instanceProfiles: compiled.instanceProfiles,
-    products: [],
-    evidence: {
-      products: 0,
-      runtimeGeometryCook: 0,
-      runtimeDecode: 0,
-      runtimeEncode: 0,
-      wallMs: performance.now() - started
-    }
-  };
   const fullScene = mesh === undefined;
-  const rootName = fullScene ? "scene.materials.json" : "probe.materials.json";
-  // The only mutable release root is replaced after the complete closure exists.
-  await atomicJson(join(output, rootName), manifest);
   const report = {
     source,
     fullScene,
     selection: [...new Set(tasks.map((task) => task.mesh))],
-    instances: compiled.scene.instances.length,
+    instances: compiled.modelPlacements.length,
     jobs: compiled.jobs,
     processPeakWorkingBytes: compiled.peakWorkingBytes,
     wallMs: performance.now() - started
   };
-  await atomicJson(join(output, "source-map.json"), { fullScene, instances: compiled.sourceInstances });
-  await compileAssetRelease({ output, compiled, catalog, cas: options.cas, signal: options.signal });
+  await compileAssetRelease({
+    output,
+    compiled,
+    catalog,
+    cas: options.cas,
+    signal: options.signal,
+    trace: options.trace,
+    layout: options.layout
+  });
   await writeAssetSizeReport(output, {
-    manifestName: rootName,
     signal: options.signal,
     producerEvidence: compiled
   });
   report.wallMs = performance.now() - started;
+  await atomicJson(join(output, "cook-receipt.json"), {
+    schema: "eengine-offline-cook-receipt-v1",
+    source,
+    evidence: { wallMs: report.wallMs },
+    products: []
+  });
   await atomicJson(join(output, "cook-report.json"), report);
   return report;
 }
@@ -106,6 +96,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (value === undefined) throw new Error(`Missing value for ${option}`);
     if (option === "--mesh") options.mesh = value;
     else if (option === "--memory-gib") options.memoryLimit = Number(value) * GiB;
+    else if (option === "--trace") options.trace = JSON.parse(await readFile(resolve(value), "utf8"));
+    else if (option === "--layout") options.layout = value;
     else throw new Error(`Unknown option ${option}`);
   }
   const abort = new AbortController();

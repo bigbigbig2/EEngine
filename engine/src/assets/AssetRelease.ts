@@ -4,6 +4,29 @@ import { productBytes } from "./MaterialProduct.js";
 
 import { readReleaseLocators, type ReleaseLocator } from "./ReleaseLocator.js";
 export type ReleaseBlobLocation = ReleaseLocator;
+/** Opt-in cold IO diagnostics. No frame callbacks or retained production log.
+ * Caller owns bounded storage and must not throw; events describe authenticated
+ * completed reads, not GPU residency. */
+export interface AssetAccessEvent {
+  readonly ids: readonly string[];
+  readonly kind: string;
+  readonly priority: number;
+  readonly cacheHit: boolean;
+  readonly bytes: number;
+  readonly usefulBytes: number;
+  readonly ranges: number;
+  readonly startedMs: number;
+  readonly completedMs: number;
+  readonly accessUnit?: string;
+  readonly cell?: string;
+  readonly mip?: number;
+  readonly page?: number;
+  readonly plane?: number;
+  readonly pageX?: number;
+  readonly pageY?: number;
+}
+export type AssetAccessObserver = (event: AssetAccessEvent) => void;
+type AccessContext = Pick<AssetAccessEvent, "cell">;
 export interface ReleaseRoot {
   readonly schema: "eengine-asset-release-v2";
   readonly profile: "exact-soa4-query4-image5-scene1";
@@ -31,10 +54,15 @@ export class AssetRelease {
   #fetchedBytes = 0;
   private constructor(
     readonly url: string,
-    readonly root: ReleaseRoot
+    readonly root: ReleaseRoot,
+    readonly observeAccess?: AssetAccessObserver
   ) {}
 
-  static async open(url: string, signal?: AbortSignal): Promise<AssetRelease> {
+  static async open(
+    url: string,
+    signal?: AbortSignal,
+    observeAccess?: AssetAccessObserver
+  ): Promise<AssetRelease> {
     const target = new URL(url, globalThis.location?.href).href;
     const response = await fetch(target, { signal });
     const bytes = await boundedResponse(response, 128 * 1024);
@@ -65,7 +93,7 @@ export class AssetRelease {
         throw new Error("Invalid locator page extent");
       relativeUri(page.uri);
     }
-    const release = new AssetRelease(target, root);
+    const release = new AssetRelease(target, root, observeAccess);
     if (signal) {
       signal.throwIfAborted();
       signal.addEventListener("abort", () => release.close(signal.reason), { once: true });
@@ -174,11 +202,17 @@ export class AssetRelease {
     return location;
   }
 
-  async read(id: string, maxBytes = 8 * 1024 ** 2, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+  async read(
+    id: string,
+    maxBytes = 8 * 1024 ** 2,
+    signal?: AbortSignal,
+    context?: AccessContext
+  ): Promise<Uint8Array<ArrayBuffer>> {
     const location = await this.location(id, signal);
     if (location.bytes > maxBytes) throw new RangeError("Product exceeds consumer read budget");
     return this.#io(
       async (bounded) => {
+        const startedMs = this.observeAccess ? performance.now() : 0;
         const bytes = new Uint8Array(
           await new HttpRangeReadablePackV5(location.uri).read(
             BigInt(location.offset),
@@ -189,22 +223,35 @@ export class AssetRelease {
         this.#reads++;
         this.#fetchedBytes += bytes.length;
         if ((await imageTextureHash(bytes)) !== id) throw new Error("Release blob hash mismatch");
+        this.observeAccess?.({
+          ...context,
+          ids: [id],
+          kind: location.kind,
+          priority: location.priority ?? 1,
+          cacheHit: false,
+          bytes: bytes.length,
+          usefulBytes: bytes.length,
+          ranges: 1,
+          startedMs,
+          completedMs: performance.now()
+        });
         return bytes;
       },
       signal,
       location.bytes
     );
   }
-  async json<T>(id: string, maxBytes?: number, signal?: AbortSignal): Promise<T> {
+  async json<T>(id: string, maxBytes?: number, signal?: AbortSignal, context?: AccessContext): Promise<T> {
     return JSON.parse(
-      new TextDecoder("utf-8", { fatal: true }).decode(await this.read(id, maxBytes, signal))
+      new TextDecoder("utf-8", { fatal: true }).decode(await this.read(id, maxBytes, signal, context))
     ) as T;
   }
   /** Cold activation only: exact adjacent spans share one Range request. No
    * overfetch/cache and no per-frame work. At most 64 blobs / 8MiB per batch. */
   async readMany(
     ids: readonly string[],
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    context?: AccessContext
   ): Promise<ReadonlyMap<string, Uint8Array<ArrayBuffer>>> {
     this.#abort.signal.throwIfAborted();
     signal?.throwIfAborted();
@@ -227,6 +274,8 @@ export class AssetRelease {
         (BigInt(a.offset) < BigInt(b.offset) ? -1 : BigInt(a.offset) > BigInt(b.offset) ? 1 : 0)
     );
     const result = new Map<string, Uint8Array<ArrayBuffer>>();
+    const startedMs = this.observeAccess ? performance.now() : 0;
+    let rangeCount = 0;
     for (let first = 0; first < locations.length;) {
       const begin = locations[first]!;
       let last = first + 1;
@@ -256,6 +305,7 @@ export class AssetRelease {
             bounded.throwIfAborted();
             result.set(location.id, view);
           }
+          rangeCount++;
         },
         signal,
         bytes
@@ -264,6 +314,21 @@ export class AssetRelease {
     }
     this.#abort.signal.throwIfAborted();
     signal?.throwIfAborted();
+    // Keep the logical request batch, not just today's coalesced spans. Repack
+    // can then compare the same demand against a different physical layout.
+    if (locations.length)
+      this.observeAccess?.({
+        ...context,
+        ids: locations.map((location) => location.id),
+        kind: locations[0]!.kind,
+        priority: Math.min(...locations.map((location) => location.priority ?? 1)),
+        cacheHit: false,
+        bytes: totalBytes,
+        usefulBytes: totalBytes,
+        ranges: rangeCount,
+        startedMs,
+        completedMs: performance.now()
+      });
     return result;
   }
   evidence() {

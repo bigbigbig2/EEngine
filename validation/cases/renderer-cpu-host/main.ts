@@ -30,13 +30,13 @@ function check(value: unknown, message: string): asserts value {
 async function dispose() {
   if (!disposed) {
     await releaseScene?.();
-    handles?.dispose();
+    await handles?.dispose();
     errors?.remove();
     intentionalLoss = true;
     renderer?.destroy();
     disposed = true;
   }
-  return { disposed, offline: handles?.geometry ?? null };
+  return { disposed, offline: handles?.manifest ?? null };
 }
 void run();
 async function run() {
@@ -101,12 +101,12 @@ async function run() {
     controller.addEvidence("publication", {
       route: "native-offline",
       settledMs: performance.now() - started,
-      products: handles.geometry.packs,
-      coveredPrimitives: handles.geometry.instances,
-      triangles: handles.geometry.sourceTriangles,
+      products: renderer.sourcePublicationEvidence()!.products!.active,
+      coveredPrimitives: handles.manifest.source.primitives,
+      triangles: handles.manifest.sourceTriangles,
       instanceCount: renderer.graphics.render_world.runtime(scene)!.instanceCount,
       runtime: renderer.sourcePublicationEvidence()?.products,
-      offline: handles.geometry,
+      offline: handles.manifest,
       initialization: handles.initialization
     });
     controller.transition("ready");

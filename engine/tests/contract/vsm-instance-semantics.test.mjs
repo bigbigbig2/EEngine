@@ -8,14 +8,13 @@ import {
   instanceShadowFlagsFromExtras,
   INSTANCE_SHADOW_SEMANTICS
 } from "../../.test-dist/core/InstanceShadowSemantics.js";
-import { parseOegPackSceneManifestV4 } from "../../.test-dist/assets/geometry-product/OegPackSceneManifestV4.js";
 import {
   geometryCookRecipeV4Key,
   createGeometryCookRecipeV4
 } from "../../.test-dist/assets/GeometryCookRecipe.js";
 import { createHash } from "node:crypto";
 
-test("fresh Native cook agrees with source semantics and refuses legacy manifests", async () => {
+test("Native pack and Model V2 release preserve explicit cast/receive flags", async () => {
   const root = resolve(import.meta.dirname, "../../..");
   const directory = resolve(root, ".local/validation/vsm-v4-r1/instance-cook");
   await mkdir(directory, { recursive: true });
@@ -65,10 +64,25 @@ test("fresh Native cook agrees with source semantics and refuses legacy manifest
     .digest("hex");
   const pack = await readFile(resolve(directory, "cooked", manifest.packs[0].uri));
   assert.equal(pack.subarray(144, 176).toString("hex"), recipeHash);
-  parseOegPackSceneManifestV4(JSON.stringify(manifest));
-  const legacy = { ...manifest };
-  delete legacy.instanceSemantics;
-  assert.throws(() => parseOegPackSceneManifestV4(JSON.stringify(legacy)), /re-cook/);
+  const { readOfflineCatalog } = await import("../../tools/offline-asset-catalog.mjs");
+  const { compileOfflineGeometry } = await import("../../tools/compile-offline-geometry.mjs");
+  const { compileAssetRelease } = await import("../../tools/compile-asset-release.mjs");
+  const { readBlob } = await import("../../tools/asset-release-accounting.mjs");
+  const { readInstanceProduct } = await import("../../.test-dist/assets/InstanceProduct.js");
+  const input = resolve(directory, "source.glb"),
+    output = resolve(directory, "release");
+  const catalog = await readOfflineCatalog(input);
+  const compiled = await compileOfflineGeometry({ input, output, catalog });
+  const release = await compileAssetRelease({ output, compiled, catalog });
+  const flags = [];
+  for (const row of release.rows.filter((row) => row.kind === "instance")) {
+    const block = readInstanceProduct(await readBlob(output, release.rows, row.id));
+    for (const [index, id] of block.ids.entries()) flags[id] = block.flags[index];
+  }
+  assert.deepEqual(
+    flags,
+    variants.map((extras) => instanceShadowFlagsFromExtras(extras) | 1)
+  );
   document.nodes[0].extras = { castShadow: 0 };
   await save();
   const invalid = run();

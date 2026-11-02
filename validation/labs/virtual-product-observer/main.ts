@@ -10,17 +10,12 @@ import {
   type ModelAsset,
   type ModelInstance
 } from "../../../engine/src/index.ts";
-import { loadProductModel } from "../../../engine/src/assets.ts";
 import {
   createDefaultWebCookWorker,
-  createOegPackSceneSource,
   webCookCatalogSceneFraming,
-  load_oegpack_product,
-  parseOegPackSceneManifestV4,
-  resolveOegPackScenePackUrlV4,
   resolveWebCookRuntimeProfile,
-  type OegPackProductAsset,
-  type WebCookRuntimeAsset
+  loadAssetRelease,
+  type AssetReleaseScene
 } from "../../../engine/src/assets.ts";
 import { createValidationController, type ValidationController } from "../../harness/browser.ts";
 import {
@@ -31,11 +26,11 @@ import {
   snapshotGpuLimits
 } from "../../harness/browser.ts";
 import dungeonSourceUrl from "../../../examples/assets/three/rendering-lab/dungeon_warkarma.glb?url";
+import { validationImageKernels } from "../../harness/image-kernels.ts";
 
 const DEFAULT_WEB = dungeonSourceUrl;
-const DEFAULT_OFFLINE = "/assets/eengine/offline-product-a/scene.oescene";
+const DEFAULT_OFFLINE = "/assets/texture-dungeon/cooked/release.json";
 type SourceKind = "web" | "offline";
-type SourceHandle = WebCookRuntimeAsset | OegPackProductAsset;
 type ReadbackEvidence = {
   readonly width: number;
   readonly height: number;
@@ -64,11 +59,12 @@ let renderer: Renderer | undefined;
 let scene: Scene | undefined;
 let camera: PerspectiveCamera | undefined;
 let controls: OrbitControls | undefined;
-let asset: SourceHandle | undefined;
+let asset: AssetReleaseScene | undefined;
+const activeCells: string[] = [];
 let model: ModelAsset | undefined;
 let instance: ModelInstance | undefined;
 let fit = { center: [0, 0, 0] as [number, number, number], radius: 5 };
-let catalog: import("../../../engine/src/index.ts").WebCookSceneCatalogSnapshot | undefined;
+let catalog: import("../../../engine/src/assets.ts").WebCookSceneCatalogSnapshot | undefined;
 let abortController: AbortController | undefined;
 let localUrl: string | undefined;
 let operation = 0;
@@ -101,6 +97,7 @@ function sourceEvidence(): Record<string, unknown> {
   return {
     sourceKind: sourceKind.value,
     catalog: catalog ?? null,
+    release: asset?.evidence() ?? null,
     content: model
       ? {
           nodes: model.definition.nodes.length,
@@ -115,7 +112,7 @@ function sourceEvidence(): Record<string, unknown> {
 }
 function updateView(): void {
   const evidence = sourceEvidence();
-  metricsElement.textContent = `Sources: ${model ? 1 : 0}; primitives: ${model?.definition.primitives.length ?? 0}`;
+  metricsElement.textContent = `Models: ${asset?.evidence().models ?? (model ? 1 : 0)}; source primitives: ${asset?.product.source.primitives ?? model?.definition.primitives.length ?? 0}`;
   detailElement.textContent = JSON.stringify(evidence, null, 2);
 }
 
@@ -135,6 +132,7 @@ async function ensureRenderer(): Promise<void> {
       })
   });
   renderer = new Renderer({
+    imageTextureKernels: await validationImageKernels(),
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: false,
     screenSpaceReflections: { enabled: false },
@@ -176,54 +174,11 @@ function resize(): void {
   camera.aspect = width / height;
   camera.update();
 }
-function bounds(source: import("../../../engine/src/gpu/GpuRenderWorld.ts").VirtualGeometrySceneSource): {
-  center: [number, number, number];
-  radius: number;
-} {
-  const min = [Infinity, Infinity, Infinity],
-    max = [-Infinity, -Infinity, -Infinity];
-  for (let i = 0; i < source.count; i++) {
-    const m = source.currentTransforms.subarray(i * 16, i * 16 + 16);
-    for (let corner = 0; corner < 8; corner++) {
-      const p = [0, 1, 2].map(
-        (axis) => (corner & (1 << axis) ? source.boundsMax! : source.boundsMin!)[i * 3 + axis]!
-      );
-      for (let axis = 0; axis < 3; axis++) {
-        const value = m[axis]! * p[0]! + m[axis + 4]! * p[1]! + m[axis + 8]! * p[2]! + m[axis + 12]!;
-        min[axis] = Math.min(min[axis]!, value);
-        max[axis] = Math.max(max[axis]!, value);
-      }
-    }
-  }
-  return {
-    center: min.map((v, i) => (v + max[i]!) / 2) as [number, number, number],
-    radius: Math.max(0.01, Math.hypot(...max.map((v, i) => (v - min[i]!) / 2)))
-  };
-}
-async function openOffline(url: string, signal: AbortSignal): Promise<OegPackProductAsset> {
-  const response = await fetch(url, { signal, headers: { "Accept-Encoding": "identity" } });
-  if (!response.ok) throw new Error(`scene manifest request failed (${response.status})`);
-  const manifest = parseOegPackSceneManifestV4(await response.text());
-  if (manifest.packs.length !== 1)
-    throw new Error("This observer fixture requires one complete Product pack");
-  const manifestUrl = new URL(url, window.location.href).href;
-  const packUrl = resolveOegPackScenePackUrlV4(manifestUrl, manifest.packs[0]!);
-  if (sourceFile.files?.length)
-    throw new Error("Offline File/Blob 需要显式 scene.oescene manifest URL，不能猜测 pack identity");
-  if (query.get("offlineSource") === "memory") {
-    const bytes = await (
-      await fetch(packUrl, { signal, headers: { "Accept-Encoding": "identity" } })
-    ).arrayBuffer();
-    return load_oegpack_product(
-      { kind: "memory", bytes, manifest: await (await fetch(manifestUrl, { signal })).text() },
-      { signal }
-    );
-  }
-  return load_oegpack_product({ kind: "http-range", url: packUrl, manifestUrl }, { signal });
-}
 async function releaseScene(): Promise<void> {
   controls?.dispose();
   controls = undefined;
+  if (asset) for (const key of activeCells) asset.deactivateCell(key);
+  activeCells.length = 0;
   if (renderer && scene) await renderer.releaseScene(scene);
   if (instance) {
     scene?.remove(instance);
@@ -235,8 +190,7 @@ async function releaseScene(): Promise<void> {
   scene = undefined;
   camera = undefined;
   catalog = undefined;
-  if (asset && "dispose" in asset) asset.dispose();
-  else if (asset && "release" in asset) asset.release();
+  await asset?.close();
   asset = undefined;
   updateView();
 }
@@ -251,9 +205,10 @@ async function loadModel(): Promise<void> {
     const selected = sourceKind.value as SourceKind;
     const file = sourceFile.files?.[0];
     if (selected === "offline" && file)
-      throw new Error("Offline File/Blob 需要显式 scene.oescene manifest URL");
+      throw new Error("Offline File/Blob requires an explicit release.json URL");
     if (localUrl) URL.revokeObjectURL(localUrl);
     localUrl = file ? URL.createObjectURL(file) : undefined;
+    scene = new Scene();
     const selectedProfile = resolveWebCookRuntimeProfile(
       profile.value as "portable-single" | "portable-pool" | "isolated-pthreads"
     );
@@ -297,27 +252,22 @@ async function loadModel(): Promise<void> {
       fit = { center: [...framing.center], radius: framing.radius };
       controller?.addEvidence("runtimeProfile", selectedProfile);
     } else {
-      asset = await openOffline(sourceUrl.value.trim() || DEFAULT_OFFLINE, abortController.signal);
-      model = await loadProductModel(
-        asset as OegPackProductAsset,
-        ({ descriptor }) => {
-          const mapped = createOegPackSceneSource(asset as OegPackProductAsset, {
-            fitHeight: 5.4,
-            fitBase: [0, -1, 0]
-          });
-          fit = bounds(mapped.source);
-          return mapped;
-        },
-        { signal: abortController.signal }
-      );
-      instance = model.instantiate();
+      asset = await loadAssetRelease(sourceUrl.value.trim() || DEFAULT_OFFLINE, abortController.signal);
+      for await (const cell of asset.cells(abortController.signal)) {
+        await asset.activateCell(cell, scene, abortController.signal);
+        activeCells.push(cell.key);
+      }
+      const box = asset.product.bounds;
+      fit = {
+        center: [0, 1, 2].map((axis) => (box[axis]! + box[axis + 3]!) / 2) as [number, number, number],
+        radius: Math.max(0.01, Math.hypot(...[0, 1, 2].map((axis) => (box[axis + 3]! - box[axis]!) / 2)))
+      };
     }
-    if (ticket !== operation || abortController.signal.aborted || !instance) {
+    if (ticket !== operation || abortController.signal.aborted) {
       await releaseScene();
       return;
     }
-    scene = new Scene();
-    scene.add(instance);
+    if (instance) scene.add(instance);
     await renderer!.prepare(scene);
     camera = new PerspectiveCamera();
     camera.near = 0.01;
@@ -342,7 +292,7 @@ async function loadModel(): Promise<void> {
   }
 }
 function moveCamera(close: boolean): void {
-  if (!camera || !model) return;
+  if (!camera || !scene) return;
   camera.position.set(fit.center[0], fit.center[1], fit.center[2] + fit.radius * (close ? 0.6 : 2.5));
   camera.lookAt({ x: fit.center[0], y: fit.center[1], z: fit.center[2] });
   camera.update();

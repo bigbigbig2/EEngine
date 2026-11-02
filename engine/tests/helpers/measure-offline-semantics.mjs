@@ -29,7 +29,9 @@ const result = {
       : 0,
     models: receipt.sceneProduct.models.length,
     instances: receipt.sceneProduct.placements,
-    materialBindings: new Set(compiled.instanceMaterials).size,
+    materialBindings: new Set(
+      compiled.prototypes.flatMap((prototype) => prototype.domains.map((domain) => domain.material))
+    ).size,
     blobs: release.rows.length,
     locators: release.rows.length,
     shards: release.shards.length

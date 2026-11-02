@@ -1,9 +1,10 @@
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { writeFile, mkdir } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { nativeCook, encodePng } from "../../tools/extreme-web-asset/cook.mjs";
 import { prepareOfflineImage } from "../../tools/offline-image-canonical.mjs";
 import { ImageTexturePages } from "../../.test-dist/assets/ImageTexturePages.js";
 import { deliveryCost } from "../../tools/extreme-web-asset/delivery.mjs";
+import { readOfflineCatalog } from "../../tools/offline-asset-catalog.mjs";
 
 const output = resolve(".local/extreme-web-asset/p2-image-layout");
 await mkdir(output, { recursive: true });
@@ -61,10 +62,12 @@ for (const cellSize of [128, 256, 512]) {
     traces
   });
 }
-const scene = JSON.parse(await readFile(".local/validation/asset-release-dungeon/scene.oescene"));
+const catalog = await readOfflineCatalog(
+  "examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb"
+);
 const cells = [32, 64, 128, 256].map((size) => {
   const counts = new Map();
-  for (const placement of scene.instances) {
+  for (const placement of catalog.placements) {
     const key = placement.transform
       .slice(12, 15)
       .map((value) => Math.floor(value / size))
@@ -74,7 +77,7 @@ const cells = [32, 64, 128, 256].map((size) => {
   return {
     size,
     cells: counts.size,
-    placements: scene.instances.length,
+    placements: catalog.placements.length,
     maxPlacementsPerCell: Math.max(...counts.values()),
     scope: "complete source placement partition; no invented camera visibility"
   };

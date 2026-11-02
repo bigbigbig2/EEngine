@@ -248,9 +248,9 @@ test("Native, range and ordinary offline import select one scene and preserve th
   await writeGlb(input, fixture.document, fixture.bin);
   const run = offline(input, output);
   assert.equal(run.status, 0, run.stderr);
-  const material = JSON.parse(await readFile(join(output, "scene.materials.json")));
-  assert.deepEqual(material.instanceMaterials, [1]);
-  assert.deepEqual(material.gltf.materials[1], {});
+  const material = JSON.parse(await readFile(join(output, "cook-receipt.json")));
+  assert.equal(material.instanceMaterials, undefined);
+  assert.equal(material.geometryManifest, undefined);
   assert.equal(material.source.meshes, 1);
   assert.equal(material.source.primitives, 1);
   await writeFile(join(root, "data.bin"), fixture.bin);
@@ -260,7 +260,7 @@ test("Native, range and ordinary offline import select one scene and preserve th
   const result = await cookRangeScene({ input: join(root, "scene.gltf"), output: rangeOut });
   assert.equal(result.source.meshes, 1);
   assert.equal(result.source.triangles, 2);
-  assert.deepEqual(JSON.parse(await readFile(join(rangeOut, "scene.materials.json"))).instanceMaterials, [1]);
+  assert.equal(JSON.parse(await readFile(join(rangeOut, "cook-receipt.json"))).source.primitives, 1);
   fixture.document.scenes[0].nodes = [0, 0];
   await writeGlb(input, fixture.document, fixture.bin);
   await assert.rejects(readOfflineCatalog(input), /repeated|cycle/i);
@@ -274,9 +274,12 @@ test("Native, range and ordinary offline import select one scene and preserve th
   assert.equal(catalog.placements.length, 4);
   const accepted = offline(instancedInput, join(root, "instanced-offline"));
   assert.equal(accepted.status, 0, accepted.stderr);
-  const scene = JSON.parse(await readFile(join(root, "instanced-offline", "scene.oescene")));
-  assert.equal(scene.assets.length, 1);
-  assert.equal(scene.instances.length, 4);
+  const { verifyAssetRelease } = await import("../../tools/asset-package-planner.mjs");
+  const { readBlob } = await import("../../tools/asset-release-accounting.mjs");
+  const release = await verifyAssetRelease(join(root, "instanced-offline"));
+  const scene = JSON.parse(await readBlob(join(root, "instanced-offline"), release.rows, release.root.scene));
+  assert.equal(scene.models.length, 1);
+  assert.equal(scene.placements, 4);
 });
 
 test("offline extension-only and fallback Basis sources decode selected KTX; unsupported MIME is explicit", async () => {
@@ -304,7 +307,7 @@ test("offline extension-only and fallback Basis sources decode selected KTX; uns
     await writeGlb(input, document, bin);
     const run = offline(input, output);
     assert.equal(run.status, 0, run.stderr);
-    const manifest = JSON.parse(await readFile(join(output, "scene.materials.json")));
+    const manifest = JSON.parse(await readFile(join(output, "cook-receipt.json")));
     assert.equal(manifest.products.length, 1);
     const receipt = JSON.parse(await readFile(join(output, manifest.products[0].receipt)));
     assert.equal(receipt.imageIndex, 1);
@@ -341,7 +344,7 @@ test("offline extension-only and fallback Basis sources decode selected KTX; uns
   await writeGlb(input, document, bin);
   const run = offline(input, output);
   assert.equal(run.status, 0, run.stderr);
-  const material = JSON.parse(await readFile(join(output, "scene.materials.json")));
+  const material = JSON.parse(await readFile(join(output, "cook-receipt.json")));
   const receipt = JSON.parse(await readFile(join(output, material.products[0].receipt)));
   assert.equal(receipt.imageIndex, 1);
   assert.equal(receipt.encodedHash, hash(webp));

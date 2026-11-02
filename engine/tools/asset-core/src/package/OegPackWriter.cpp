@@ -350,13 +350,15 @@ std::string JsonEscape(const std::string& text) {
 
 void WriteSceneManifest(
     const std::string& path, const ImportedSceneV4& imported,
-    const std::vector<CookedAssetV4>& cooked, const std::vector<WrittenPackV4>& packs) {
+    const std::vector<CookedAssetV4>& cooked, const std::vector<WrittenPackV4>& packs, bool prototype = false) {
     struct Location { std::uint32_t pack = 0u; std::uint32_t record = 0u; };
     std::vector<Location> locations(cooked.size());
     for (std::uint32_t packIndex = 0; packIndex < packs.size(); ++packIndex) for (std::uint32_t record = 0; record < packs[packIndex].sourceAssetIndices.size(); ++record) locations[packs[packIndex].sourceAssetIndices[record]] = {packIndex, record};
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     if (!output) throw std::runtime_error("cannot create scene manifest");
-    output << std::setprecision(9) << "{\n  \"schema\": \"eengine-scene-v4\",\n  \"instanceSemantics\": \"cast-receive-explicit-v1\",\n  \"packs\": [\n";
+    output << std::setprecision(9) << "{\n  \"schema\": " << (prototype ? "\"eengine-geometry-prototype-v1\"" : "\"eengine-scene-v4\"") << ",\n";
+    if (!prototype) output << "  \"instanceSemantics\": \"cast-receive-explicit-v1\",\n";
+    output << "  \"packs\": [\n";
     for (std::size_t i = 0; i < packs.size(); ++i) {
         output << "    {\"packId\":\"" << Hex(packs[i].packId) << "\",\"uri\":\"" << JsonEscape(FileName(packs[i].path)) << "\"}" << (i + 1u == packs.size() ? "\n" : ",\n");
     }
@@ -364,9 +366,13 @@ void WriteSceneManifest(
     for (std::size_t i = 0; i < cooked.size(); ++i) {
         output << "    {\"assetId\":\"" << Hex(cooked[i].assetId) << "\",\"pack\":" << locations[i].pack << ",\"assetRecordIndex\":" << locations[i].record << "}" << (i + 1u == cooked.size() ? "\n" : ",\n");
     }
-    output << "  ],\n  \"instances\": [\n";
+    output << "  ],\n  \"" << (prototype ? "domains" : "instances") << "\": [\n";
     for (std::size_t i = 0; i < imported.instances.size(); ++i) {
         const SceneInstanceV4& instance = imported.instances[i];
+        if (prototype) {
+            output << "    {\"asset\":" << instance.assetIndex << "}" << (i + 1u == imported.instances.size() ? "\n" : ",\n");
+            continue;
+        }
         output << "    {\"asset\":" << instance.assetIndex << ",\"materialBindingTable\":0,\"flags\":" << instance.flags << ",\"transform\":[";
         for (std::size_t m = 0; m < 16u; ++m) output << (m ? "," : "") << instance.worldTransform[m];
         output << "]}" << (i + 1u == imported.instances.size() ? "\n" : ",\n");
@@ -486,19 +492,21 @@ WriteSceneResultV4 CookAndWriteSceneV4(
         result.packs.push_back(WritePack(outputDirectory, std::move(prototypeDomains), prototypeIndices, recipe, std::max(1u, workerCount), result.evidence, pageFills));
     }
     for (auto& instance : imported.instances) instance.assetIndex = tasks.at({instance.sourceMesh, instance.sourcePrimitive});
-    result.scenePath = JoinPath(outputDirectory, "scene.oescene");
-    WriteSceneManifest(result.scenePath, imported, cooked, result.packs);
+    result.scenePath = JoinPath(outputDirectory, selection.domainList ? "prototype.json" : "scene.oescene");
+    WriteSceneManifest(result.scenePath, imported, cooked, result.packs, selection.domainList);
     // Provenance is compiler metadata, separate from the strict Runtime root.
-    std::ofstream sourceMap(JoinPath(outputDirectory, "source-map.json"), std::ios::binary | std::ios::trunc);
-    sourceMap << "{\"instances\":[";
-    for (std::size_t i = 0; i < imported.instances.size(); ++i) {
-        const auto& instance = imported.instances[i];
-        sourceMap << (i ? "," : "") << "{\"node\":" << instance.sourceNode << ",\"mesh\":" << instance.sourceMesh
-            << ",\"primitive\":" << instance.sourcePrimitive << ",\"instance\":" << instance.sourceInstance
-            << ",\"material\":" << instance.material << "}";
+    if (!selection.domainList) {
+        std::ofstream sourceMap(JoinPath(outputDirectory, "source-map.json"), std::ios::binary | std::ios::trunc);
+        sourceMap << "{\"instances\":[";
+        for (std::size_t i = 0; i < imported.instances.size(); ++i) {
+            const auto& instance = imported.instances[i];
+            sourceMap << (i ? "," : "") << "{\"node\":" << instance.sourceNode << ",\"mesh\":" << instance.sourceMesh
+                << ",\"primitive\":" << instance.sourcePrimitive << ",\"instance\":" << instance.sourceInstance
+                << ",\"material\":" << instance.material << "}";
+        }
+        sourceMap << "]}\n";
+        if (!sourceMap) throw std::runtime_error("Cannot write source provenance");
     }
-    sourceMap << "]}\n";
-    if (!sourceMap) throw std::runtime_error("Cannot write source provenance");
     result.evidence.vertexDuplicationRatio = result.evidence.uniqueReferencedVertexBytes == 0u ? 0.0 :
         double(result.evidence.serializedVertexBytes) / double(result.evidence.uniqueReferencedVertexBytes);
     std::sort(pageFills.begin(), pageFills.end());

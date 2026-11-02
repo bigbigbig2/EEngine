@@ -7,6 +7,7 @@ import { writeReleaseLocators, readReleaseLocators } from "../.test-dist/assets/
 import { readInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
 import { ImageTexturePages } from "../.test-dist/assets/ImageTexturePages.js";
 import { imagePlaneConstant } from "../.test-dist/assets/ImageTextureProduct.js";
+import { imageRanges } from "../.test-dist/assets/codec/ImageTextureDelivery.js";
 
 /** Physical first-use hints must match the runtime's complete protected tail,
  * including NPOT/gutter owner dependencies, rather than an arbitrary mip count. */
@@ -36,6 +37,8 @@ async function planUnlocked({
   qualityEvaluated = false,
   shardBytes = 16 * 1024 ** 2,
   trace = [],
+  layout = "cost",
+  beforePublish,
   signal
 }) {
   output = resolve(output);
@@ -89,12 +92,38 @@ async function planUnlocked({
     for (const dependency of blob.dependencies ?? []) queue.push(dependency);
     if (queue.length > 8_000_000) throw new RangeError("Planner dependency edge capacity exceeded");
   }
-  if (!Array.isArray(trace) || trace.length > 1_000_000)
+  if (
+    !Array.isArray(trace) ||
+    trace.length > 1_000_000 ||
+    !["cost", "affinity", "locality", "trace"].includes(layout)
+  )
     throw new RangeError("Planner trace exceeds capacity");
-  const firstDemand = new Map();
-  for (let index = 0; index < trace.length; index++) {
-    if (!unique.has(trace[index])) throw new Error("Trace references an undeclared blob");
-    if (!firstDemand.has(trace[index])) firstDemand.set(trace[index], index);
+  if (
+    trace.some(
+      (event) =>
+        typeof event !== "string" &&
+        (!event ||
+          !Number.isFinite(event.startedMs ?? 0) ||
+          (event.priority !== undefined &&
+            (!Number.isInteger(event.priority) || event.priority < 0 || event.priority > 2)))
+    )
+  )
+    throw new Error("Invalid trace ordering/priority");
+  const firstDemand = new Map(),
+    traceBatches = [];
+  const demandTrace = [...trace].sort((a, b) =>
+    typeof a === "string" || typeof b === "string" ? 0 : (a.startedMs ?? 0) - (b.startedMs ?? 0)
+  );
+  for (let index = 0; index < demandTrace.length; index++) {
+    const event = demandTrace[index],
+      ids = typeof event === "string" ? [event] : event.ids;
+    if (!Array.isArray(ids) || ids.length > 64) throw new Error("Invalid bounded trace batch");
+    for (const id of ids) {
+      if (!unique.has(id)) throw new Error("Trace references an undeclared blob");
+      if (!firstDemand.has(id)) firstDemand.set(id, index);
+    }
+    if (typeof event === "string" || !event.cacheHit)
+      traceBatches.push({ ids: [...new Set(ids)], kind: event.kind, priority: event.priority ?? 1 });
   }
   const accessDemand = new Map();
   for (const blob of unique.values()) {
@@ -132,7 +161,6 @@ async function planUnlocked({
         (a.dependencyGroup ?? a.spatialKey ?? a.affinity ?? a.id).localeCompare(
           b.dependencyGroup ?? b.spatialKey ?? b.affinity ?? b.id
         ) ||
-        demandOrder(a) - demandOrder(b) ||
         (a.firstUseClass ?? 3) - (b.firstUseClass ?? 3) ||
         (a.affinity ?? a.id).localeCompare(b.affinity ?? b.id) ||
         (a.order ?? 0) - (b.order ?? 0) ||
@@ -142,18 +170,25 @@ async function planUnlocked({
       const batches = [];
       let current = [],
         bytes = 0;
-      // A geometry/query affinity pair is an indivisible Range access, even at a
-      // shard boundary. Deterministic next-fit bounds bytes without a solver.
-      const units = [];
+      const units = [],
+        byUnit = new Map();
+      // Form whole access units before packing; trace order cannot interleave G/Q.
       for (const blob of ordered) {
-        const last = units.at(-1);
-        if (last && blob.accessUnit && last[0].accessUnit === blob.accessUnit) last.push(blob);
-        else units.push([blob]);
+        const key = blob.accessUnit ?? blob.id;
+        let unit = byUnit.get(key);
+        if (!unit) {
+          unit = [];
+          byUnit.set(key, unit);
+          units.push(unit);
+        }
+        unit.push(blob);
       }
+      for (const unit of units)
+        unit.sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.id.localeCompare(b.id));
       for (const unit of units) {
         const unitBytes = unit.reduce((sum, blob) => sum + blob.bytes, 0);
         if (unitBytes > shardBytes)
-          throw new RangeError("One blob exceeds package shard capacity; split its producer domain");
+          throw new RangeError("One access unit exceeds package shard capacity; split its producer domain");
         if (bytes + unitBytes > shardBytes && current.length) {
           batches.push(current);
           current = [];
@@ -188,22 +223,91 @@ async function planUnlocked({
     };
     const local = pack(group),
       prior = pack(affinityOrder);
-    const localCost = cost(local),
-      priorCost = cost(prior);
-    // Request count is primary: exact-adjacent reads have no overfetch. Equal
-    // request cost prefers fewer shard references, then deterministic locality.
-    // Trace explicitly chooses first-use ordering, never semantic product data.
-    const useLocal =
-      trace.length > 0 ||
-      localCost.accessRuns < priorCost.accessRuns ||
-      (localCost.accessRuns === priorCost.accessRuns &&
-        localCost.localityShardReferences <= priorCost.localityShardReferences);
-    const batches = useLocal ? local : prior;
+    const traced = pack(
+      [...group].sort(
+        (a, b) =>
+          demandOrder(a) - demandOrder(b) ||
+          (a.dependencyGroup ?? a.spatialKey ?? a.affinity ?? a.id).localeCompare(
+            b.dependencyGroup ?? b.spatialKey ?? b.affinity ?? b.id
+          ) ||
+          (a.firstUseClass ?? 3) - (b.firstUseClass ?? 3) ||
+          (a.affinity ?? a.id).localeCompare(b.affinity ?? b.id) ||
+          (a.order ?? 0) - (b.order ?? 0) ||
+          a.id.localeCompare(b.id)
+      )
+    );
+    const observedCost = (batches) => {
+      const locations = new Map();
+      const shardSizes = batches.map((batch) => batch.reduce((sum, blob) => sum + blob.bytes, 0));
+      batches.forEach((batch, shard) => {
+        let at = 0;
+        for (const blob of batch) {
+          locations.set(blob.id, { shard, at, end: at + blob.bytes });
+          at += blob.bytes;
+        }
+      });
+      let ranges = 0,
+        usefulBytes = 0,
+        overfetchBytes = 0;
+      for (const event of traceBatches) {
+        const ids = event.ids;
+        if (event.kind === "image") {
+          const items = ids
+            .filter((id) => locations.has(id))
+            .map((id, index) => {
+              const span = locations.get(id);
+              return {
+                id: index,
+                uri: String(span.shard),
+                objectBytes: String(shardSizes[span.shard]),
+                offset: String(span.at),
+                bytes: span.end - span.at,
+                priority: event.priority
+              };
+            });
+          const image = imageRanges(items);
+          ranges += image.length;
+          usefulBytes += image.reduce((sum, range) => sum + range.usefulBytes, 0);
+          overfetchBytes += image.reduce((sum, range) => sum + range.overfetchBytes, 0);
+          continue;
+        }
+        const spans = ids
+          .map((id) => locations.get(id))
+          .filter(Boolean)
+          .sort((a, b) => a.shard - b.shard || a.at - b.at);
+        let last;
+        for (const span of spans) {
+          usefulBytes += span.end - span.at;
+          if (!last || last.shard !== span.shard || last.end !== span.at) ranges++;
+          last = span;
+        }
+      }
+      return { ranges, usefulBytes, overfetchBytes };
+    };
+    const candidates = [
+      ["affinity", prior],
+      ["locality", local],
+      ...(trace.length ? [["trace", traced]] : [])
+    ].map(([name, batches]) => ({ name, batches, cost: cost(batches), observed: observedCost(batches) }));
+    let chosen;
+    if (layout !== "cost") chosen = candidates.find((candidate) => candidate.name === layout);
+    else
+      chosen = [...candidates].sort(
+        (a, b) =>
+          (trace.length ? a.observed.ranges - b.observed.ranges : 0) ||
+          (trace.length ? a.observed.overfetchBytes - b.observed.overfetchBytes : 0) ||
+          a.cost.accessRuns - b.cost.accessRuns ||
+          a.cost.localityShardReferences - b.cost.localityShardReferences ||
+          a.name.localeCompare(b.name)
+      )[0];
+    if (!chosen) throw new Error("Trace layout requires a nonempty trace");
+    const batches = chosen.batches;
     layoutCosts.push({
       bucket,
-      selected: useLocal ? "dependency-locality" : "affinity",
-      local: localCost,
-      affinity: priorCost
+      selected: chosen.name,
+      candidates: candidates.map(({ name, cost, observed }) => ({ name, ...cost, trace: observed })),
+      local: cost(local),
+      affinity: cost(prior)
     });
     for (const batch of batches) {
       signal?.throwIfAborted();
@@ -289,6 +393,8 @@ async function planUnlocked({
   await verifyAssetRelease(output, root, signal);
   const temporary = join(output, `release.${randomUUID()}.partial`);
   await writeFile(temporary, bytes, { flag: "wx" });
+  signal?.throwIfAborted();
+  await beforePublish?.();
   signal?.throwIfAborted();
   await rename(temporary, join(output, "release.json"));
   return {

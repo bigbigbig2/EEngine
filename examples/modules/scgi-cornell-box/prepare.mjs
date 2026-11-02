@@ -127,17 +127,17 @@ async function main() {
     "--resume"
   ]);
   const publication = await publishScenePackage(scratch, resolve(directory, "assets/cooked"));
-  const manifest = JSON.parse(await readFile(resolve(scratch, "scene.materials.json"), "utf8"));
+  const manifest = JSON.parse(await readFile(resolve(scratch, "cook-receipt.json"), "utf8"));
   assert.equal(manifest.source.sha256, sha256(bytes));
-  const cookedScene = JSON.parse(await readFile(resolve(scratch, manifest.geometryManifest), "utf8"));
-  assert.equal(cookedScene.instances.length, meshes.length);
-  meshes.forEach((mesh, index) => {
+  const { readOfflineCatalog } = await import("../../../engine/tools/offline-asset-catalog.mjs");
+  const catalog = await readOfflineCatalog(glbPath);
+  assert.equal(catalog.placements.length, meshes.length);
+  meshes.forEach((mesh, index) =>
     assert.equal(
-      cookedScene.instances[index].flags & 6,
-      Number(mesh.castShadow) * 2 + Number(mesh.receiveShadow) * 4,
-      `${mesh.name}: offline cast/receive semantics differ`
-    );
-  });
+      catalog.placements[index].flags & 6,
+      Number(mesh.castShadow) * 2 + Number(mesh.receiveShadow) * 4
+    )
+  );
   const info = {
     upstream: { revision: THREE_REVISION, version: THREE_VERSION, license: "MIT", files: provenance },
     source: "assets/source/three-ssgi-cornell.glb",

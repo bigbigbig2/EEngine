@@ -17,7 +17,7 @@ import {
   validateImageTextureDirectory
 } from "../../.test-dist/assets/ImageTextureProduct.js";
 import { mat4Identity, mat4FromTRS } from "../../.test-dist/core/math/Mat4.js";
-import { AssetCompilerStore } from "../../tools/asset-compiler-store.mjs";
+import { AssetCompilerStore, contentHash } from "../../tools/asset-compiler-store.mjs";
 import {
   planAssetRelease,
   verifyAssetRelease,
@@ -329,6 +329,11 @@ test("access-aware layout is deterministic, closes bootstrap dependencies and ke
     { kind: "scene", priority: 0, dependencies: [material] }
   );
   const pairs = [];
+  const dependencies = [];
+  for (let index = 0; dependencies.length < 3; index++) {
+    const key = `prototype-${index}`;
+    if (contentHash(key)[0] === "a") dependencies.push(key);
+  }
   for (let pair = 0; pair < 3; pair++) {
     const ids = [];
     for (let side = 0; side < 2; side++)
@@ -336,7 +341,7 @@ test("access-aware layout is deterministic, closes bootstrap dependencies and ke
         await put(`pair-${pair}-${side}`, Buffer.alloc(300, pair * 2 + side), {
           kind: side ? "query" : "geometry",
           priority: 1,
-          dependencyGroup: "prototype",
+          dependencyGroup: dependencies[pair],
           affinity: `page-${pair}`,
           accessUnit: `page-${pair}`,
           firstUseClass: 5,
@@ -352,11 +357,40 @@ test("access-aware layout is deterministic, closes bootstrap dependencies and ke
       blobs: input,
       scene,
       shardBytes: 1400,
-      trace
+      trace,
+      layout: trace.length ? "trace" : "cost"
     });
   const a = await plan("a", blobs),
     b = await plan("b", [...blobs].reverse()),
-    traced = await plan("trace", blobs, [pairs[2][0], pairs[0][0], pairs[1][0]]);
+    traced = await plan("trace", blobs, [pairs[2][0], pairs[0][0], pairs[1][0]]),
+    repeated = await plan("trace-repeat", [...blobs].reverse(), [pairs[2][0], pairs[0][0], pairs[1][0]]);
+  assert.equal(traced.root.releaseId, repeated.root.releaseId);
+  const realTrace = pairs
+    .slice()
+    .reverse()
+    .map((ids, order) => ({
+      ids,
+      cacheHit: false,
+      startedMs: order * 10,
+      bytes: 600,
+      usefulBytes: 600,
+      ranges: 1
+    }));
+  const eventPlan = await plan("event-trace", blobs, realTrace);
+  assert.notEqual(eventPlan.root.releaseId, a.root.releaseId, "real first-use events change physical order");
+  const physicalOrder = eventPlan.shards
+    .flatMap((shard) =>
+      eventPlan.rows
+        .filter((row) => row.uri === shard.uri)
+        .sort((a, b) => Number(BigInt(a.offset) - BigInt(b.offset)))
+    )
+    .filter((row) => pairs.flat().includes(row.id))
+    .map((row) => row.id);
+  assert.deepEqual(
+    physicalOrder,
+    pairs.slice().reverse().flat(),
+    "trace demand outranks distinct dependency-group lexical order inside a stable bucket"
+  );
   assert.equal(a.root.releaseId, b.root.releaseId, "enumeration order cannot affect fallback layout");
   assert.notEqual(a.root.releaseId, traced.root.releaseId);
   assert.equal(a.root.scene, traced.root.scene);
@@ -375,7 +409,7 @@ test("access-aware layout is deterministic, closes bootstrap dependencies and ke
     }
     assert.ok(release.shards.every((shard) => shard.bytes <= 1400));
     for (const card of release.layoutCosts) {
-      if (card.selected === "dependency-locality" && release === a)
+      if (card.selected === "locality" && release === a)
         assert.ok(card.local.accessRuns <= card.affinity.accessRuns);
     }
   }

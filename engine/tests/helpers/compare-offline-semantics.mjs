@@ -22,6 +22,7 @@ import {
   OEGPACK_V4_MESHLET_HEADER_BYTES
 } from "../../.test-dist/assets/GeometryAbiV4.js";
 import { readInstanceProduct } from "../../.test-dist/assets/InstanceProduct.js";
+import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const originalFetch = globalThis.fetch;
@@ -45,6 +46,8 @@ async function inspect(directory) {
   const scene = await json(receipt.root.scene),
     material = await json(scene.material);
   const geometry = new Map();
+  let parentTriangles = 0;
+  let liveAttributeUnion = 0;
   for (const row of rows.filter((row) => row.kind === "geometry-product")) {
     const product = await json(row.id);
     const pack = await openOegPackV5(
@@ -53,6 +56,7 @@ async function inspect(directory) {
     const descriptor = descriptorFromOegPack(pack),
       query = geometryQueryIndex(descriptor);
     const triangles = pack.assets.map((asset) => new Array(asset.sourceTriangleCount));
+    const allLods = pack.assets.map(() => new Map());
     for (const [pageId, page] of pack.pages.entries()) {
       const pair = product.pages[pageId];
       const decoded = await decodeOegPackPageV5(
@@ -76,26 +80,74 @@ async function inspect(directory) {
             view,
             entry.offsetInDecodedPage + header.meshletHeaderOffset + cluster * OEGPACK_V4_MESHLET_HEADER_BYTES
           );
-          if (meshlet.refineGroupId !== 0xffffffff) continue;
+          const leaf = meshlet.refineGroupId === 0xffffffff;
+          if (!leaf) parentTriangles += meshlet.triangleCount;
+          const format = pack.vertexFormats[header.vertexFormatId];
+          liveAttributeUnion |= format.attributeMask;
+          assert.ok(
+            Number.isFinite(header.parentError) && header.parentError >= 0,
+            "finite nonnegative LOD error"
+          );
           for (let triangle = 0; triangle < meshlet.triangleCount; triangle++) {
             const id = geometryQueryPrimitiveIdentity(mapping, firstCluster + cluster, triangle);
-            const bits = Buffer.alloc(36);
+            const chunks = [];
+            for (const field of [format.attributeMask, header.lodLevel, meshlet.flags]) {
+              const word = Buffer.alloc(4);
+              word.writeUInt32LE(field);
+              chunks.push(word);
+            }
+            const error = Buffer.alloc(4);
+            error.writeFloatLE(header.parentError);
+            chunks.push(error);
+            const positionBits = Buffer.alloc(36);
             for (let corner = 0; corner < 3; corner++) {
               const local = view.getUint8(
-                entry.offsetInDecodedPage + meshlet.triangleByteOffset + triangle * 3 + corner
-              );
-              for (let axis = 0; axis < 3; axis++)
-                bits.writeUInt32LE(
-                  view.getUint32(
-                    entry.offsetInDecodedPage +
-                      meshlet.vertexByteOffset +
-                      axis * meshlet.vertexCount * 4 +
-                      local * 4,
-                    true
-                  ),
-                  (corner * 3 + axis) * 4
-                );
+                  entry.offsetInDecodedPage + meshlet.triangleByteOffset + triangle * 3 + corner
+                ),
+                base = entry.offsetInDecodedPage + meshlet.vertexByteOffset,
+                count = meshlet.vertexCount;
+              for (let axis = 0; axis < 3; axis++) {
+                const at = base + axis * count * 4 + local * 4,
+                  value = view.getFloat32(at, true);
+                assert.ok(Number.isFinite(value));
+                positionBits.writeUInt32LE(view.getUint32(at, true), (corner * 3 + axis) * 4);
+                chunks.push(Buffer.from(decoded.bytes.subarray(at, at + 4)));
+              }
+              for (const offset of [
+                format.normalOffset,
+                format.tangentOffset,
+                format.uv0Offset,
+                format.uv1Offset,
+                format.colorOffset
+              ]) {
+                if (offset === 255) continue;
+                const at = base + offset * count + local * 4;
+                chunks.push(Buffer.from(decoded.bytes.subarray(at, at + 4)));
+                if (offset === format.uv0Offset || offset === format.uv1Offset) {
+                  assert.ok(Number.isFinite(decodeFloat16(view.getUint16(at, true))));
+                  assert.ok(Number.isFinite(decodeFloat16(view.getUint16(at + 2, true))));
+                }
+              }
+              if (format.tangentSignEncoding) {
+                const at =
+                  base + count * (format.streamBytesPerVertex - (format.tangentSignEncoding === 2 ? 2 : 0));
+                const sign =
+                  format.tangentSignEncoding === 1
+                    ? (view.getUint8(at + (local >> 3)) >> (local & 7)) & 1
+                      ? -32767
+                      : 32767
+                    : view.getInt16(at + local * 2, true);
+                const word = Buffer.alloc(4);
+                word.writeInt32LE(sign);
+                chunks.push(word);
+              }
             }
+            const bits = positionBits,
+              semantic = hash(Buffer.concat(chunks));
+            const key = `${header.lodLevel}/${id}`;
+            assert.equal(allLods[owner].has(key), false, "all LOD query triangle identities must be unique");
+            allLods[owner].set(key, semantic);
+            if (!leaf) continue;
             assert.equal(triangles[owner][id], undefined, "leaf Query source identity must be bijective");
             triangles[owner][id] = bits;
           }
@@ -119,6 +171,8 @@ async function inspect(directory) {
             }
         return {
           hash: hash(Buffer.concat(list)),
+          liveAndParentHash: hash(JSON.stringify([...allLods[asset]].sort(([a], [b]) => a.localeCompare(b)))),
+          allLodTriangles: allLods[asset].size,
           triangles: list.length,
           bounds: [pack.assets[asset].boundsMin, pack.assets[asset].boundsMax]
         };
@@ -127,6 +181,7 @@ async function inspect(directory) {
   }
   const models = await Promise.all(scene.models.map(json));
   const expanded = [];
+  const logical = [];
   for (const page of scene.cellPages)
     for (const cell of await json(page)) {
       const product = await json(cell.blob);
@@ -141,7 +196,19 @@ async function inspect(directory) {
                 asset: domain.asset,
                 material: model.materials[domain.slot]
               }));
-        for (let row = 0; row < instances.ids.length; row++)
+        for (let row = 0; row < instances.ids.length; row++) {
+          logical.push(
+            JSON.stringify({
+              id: instances.ids[row],
+              domains: model.domains?.map((domain) => ({ source: domain.source, slot: domain.slot })),
+              matrix: Buffer.from(
+                instances.matrices.buffer,
+                instances.matrices.byteOffset + row * 64,
+                64
+              ).toString("hex"),
+              flags: instances.flags[row]
+            })
+          );
           for (const domain of domains) {
             const matrix = Buffer.from(
               instances.matrices.buffer,
@@ -152,21 +219,39 @@ async function inspect(directory) {
               JSON.stringify({
                 geometry: geometry.get(model.geometry)[domain.asset].hash,
                 bounds: geometry.get(model.geometry)[domain.asset].bounds,
+                liveAndParentHash: geometry.get(model.geometry)[domain.asset].liveAndParentHash,
                 matrix: matrix.toString("hex"),
                 flags: instances.flags[row],
                 material: material.instances[domain.material]
               })
             );
           }
+        }
       }
     }
-  return { scene, material, expanded: expanded.sort(), geometry, rows, receipt };
+  return {
+    parentTriangles,
+    liveAttributeUnion,
+    logical: logical.sort(),
+    scene,
+    material,
+    expanded: expanded.sort(),
+    geometry,
+    rows,
+    receipt
+  };
 }
 
 try {
   const before = await inspect(resolve(process.argv[2])),
     after = await inspect(resolve(process.argv[3]));
   assert.deepEqual(after.material, before.material, "material appearance must be identical");
+  if (!process.argv[2].endsWith("-before"))
+    assert.deepEqual(
+      after.logical,
+      before.logical,
+      "stable placement IDs, source primitive slots, flags and F32 transforms remain exact"
+    );
   assert.deepEqual(
     after.expanded,
     before.expanded,
@@ -178,7 +263,13 @@ try {
     afterPlacements: after.scene.placements,
     beforeModels: before.scene.models.length,
     afterModels: after.scene.models.length,
-    exactLeafPlacementMaterialEquivalence: true
+    exactLeafPlacementMaterialEquivalence: true,
+    allLiveEncodedAttributesBitExact: true,
+    parentTriangles: after.parentTriangles,
+    liveAttributeUnion: after.liveAttributeUnion,
+    parentLodErrorAndSemanticEquivalence: true,
+    tolerance:
+      "Encoded live runtime streams and LOD error F32 bits compare exactly (0 additional tolerance); no quantization changes. Authored->existing half/octahedral encodings retain their existing precision."
   };
   if (process.argv[4]) await writeFile(resolve(process.argv[4]), JSON.stringify(result, null, 2) + "\n");
   console.log(JSON.stringify(result, null, 2));

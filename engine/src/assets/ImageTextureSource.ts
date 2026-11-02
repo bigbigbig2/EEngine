@@ -6,6 +6,7 @@ import { cookedAssetPreparation, type CookedAssetPreparation } from "./codec/Coo
 import type { ImageTextureLease } from "./codec/ImageTexturePreparation.js";
 import { imageTextureHash, writeImageTextureDirectory } from "./ImageTextureProduct.js";
 import type { ImageTextureImportTask } from "./codec/ImageTextureImport.js";
+import type { AssetAccessObserver } from "./AssetRelease.js";
 
 /** Device-independent immutable ordinary/VT source. Owns one session in the existing
  * CPU preparation owner, never a GPU object or a second Worker pool. close retires
@@ -20,6 +21,7 @@ export class ImageTextureSource {
   readonly pages: ImageTexturePages;
   readonly #session: string;
   #closed = false;
+  #observeAccess: AssetAccessObserver | undefined;
 
   private constructor(
     readonly identity: string,
@@ -62,6 +64,13 @@ export class ImageTextureSource {
     return new ImageTextureSource(identity, url, directory, preparation, locations);
   }
 
+  /** Optional cold-read observation inherited by sampler/address views. */
+  observeAccess(observer: AssetAccessObserver): void {
+    this.#observeAccess = observer;
+    this.preparation.observeSession(this.#session, observer);
+    for (const source of this.#views.values()) source.observeAccess(observer);
+  }
+
   /** Address affects VT border reconstruction, never interior payload identity. */
   withAddress(
     addressU: "clamp-to-edge" | "repeat" | "mirror-repeat",
@@ -85,6 +94,7 @@ export class ImageTextureSource {
         this.preparation
       );
       if (this.#hasLocalPayloads || this.#localOwner) source.#localOwner = this.#localOwner ?? this;
+      if (this.#observeAccess) source.observeAccess(this.#observeAccess);
       this.#views.set(key, source);
     }
     return source;
@@ -146,7 +156,22 @@ export class ImageTextureSource {
     if (imagePageSource(page) !== this.directory) {
       throw new Error("Image page belongs to another immutable source lifetime");
     }
-    return this.read(page.owners, signal, priority);
+    if (this.#closed) return Promise.reject(new Error("Image texture source is closed"));
+    if (!this.#observeAccess || this.#localOwner) return this.read(page.owners, signal, priority);
+    return this.preparation.readImageItems(
+      this.#session,
+      this.directory,
+      page.owners,
+      this.url,
+      signal,
+      priority,
+      {
+        mip: page.mip,
+        plane: page.plane,
+        pageX: page.x,
+        pageY: page.y
+      }
+    );
   }
 
   close(): void {

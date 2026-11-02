@@ -18,34 +18,25 @@ export async function loadAuthoredOfflineScene(
   geometryCapacityBytes: number
 ) {
   const base = new URL("/assets/web-authored-large/cooked/", location.href).href;
-  const response = await fetch(new URL("scene.materials.json", base));
-  if (!response.ok)
-    throw new Error("Complete authored offline package is not mounted; run its native cook first");
-  const manifest = await response.json();
-  if (
-    manifest.source.sha256 !== AUTHORED_SOURCE.sha256 ||
-    manifest.source.bytes !== AUTHORED_SOURCE.bytes ||
-    manifest.source.triangles !== AUTHORED_SOURCE.triangles ||
-    manifest.source.primitives !== AUTHORED_SOURCE.primitives
-  ) {
-    throw new Error("Authored offline package does not contain the complete frozen source");
-  }
   const loaded = await loadCookedScene(
     renderer,
     scene,
     base,
     new AbortController().signal,
     phase,
-    geometryCapacityBytes,
-    10
+    geometryCapacityBytes
   );
+  const manifest = loaded.manifest;
   if (
-    loaded.geometry.sourceTriangles !== AUTHORED_SOURCE.triangles ||
-    loaded.geometry.instances !== AUTHORED_SOURCE.primitives ||
-    renderer.sourcePublicationEvidence()?.products?.active !== loaded.geometry.packs
+    manifest.source.sha256 !== AUTHORED_SOURCE.sha256 ||
+    manifest.source.bytes !== AUTHORED_SOURCE.bytes ||
+    manifest.source.primitives !== AUTHORED_SOURCE.primitives ||
+    loaded.manifest.sourceTriangles !== AUTHORED_SOURCE.triangles ||
+    !loaded.manifest.placements ||
+    !renderer.sourcePublicationEvidence()?.products?.active
   ) {
     await renderer.releaseScene(scene);
-    loaded.dispose();
+    await loaded.dispose();
     throw new Error("Authored offline geometry publication is incomplete");
   }
   return loaded;

@@ -30,15 +30,9 @@ export async function compileOfflineGeometry(options) {
   const memoryLimit = options.memoryLimit ?? 2 * 1024 ** 3;
   if (!Number.isSafeInteger(memoryLimit) || memoryLimit < 256 * 1024 ** 2)
     throw new Error("Invalid Native memory budget");
-  const scene = {
-    schema: "eengine-scene-v4",
-    instanceSemantics: "cast-receive-explicit-v1",
-    packs: [],
-    assets: [],
-    instances: []
-  };
-  const jobs = [],
-    taskAssets = new Map(),
+  const packs = [],
+    assets = [],
+    jobs = [],
     packIds = new Map(),
     assetIds = new Map(),
     domains = [];
@@ -58,25 +52,28 @@ export async function compileOfflineGeometry(options) {
     // graph normal consumer requires them. Indices/source vertex IDs are never
     // welded or renumbered by this elimination.
     const liveMask = sourceMask & usage.geometry.attributeMask;
-    task.profile = {
-      hasNormal: true,
-      hasTangent: !!(liveMask & 4),
-      hasUv0: !!(liveMask & 8),
-      hasUv1: !!(liveMask & 16),
-      hasUv2: false,
-      hasAuthoredVertexColor: !!(liveMask & 32)
-    };
+    let canonicalExecutions = 0,
+      lodExecutions = 0;
     const canonical = await store.action(
       {
-        stage: "geometry-import-live-v2",
+        stage: "geometry-import-semantic-v3",
         tools: { importer: cookerHash },
         profile: "exact",
-        inputs: [task.inputHash],
-        recipe: { compatibility, usage: usage?.geometry ?? null },
+        inputs: [await catalog.semanticInput(task, liveMask)],
+        recipe: {
+          alphaMode: compatibility.alphaMode,
+          twoSided: compatibility.twoSided,
+          mask: liveMask,
+          normalUvSet: usage.geometry.normalUvSet,
+          uvWeights: usage.geometry.uvWeights.map((weight, index) =>
+            liveMask & (index < 2 ? 8 : 16) ? weight : 0
+          )
+        },
         dependencies: []
       },
       async (work) => {
-        await catalog.assertSnapshot(task);
+        canonicalExecutions++;
+        await catalog.assertUnchanged();
         if ((await hashFile(cooker, options.signal)) !== cookerHash)
           throw new Error("Cooker changed during compilation");
         const args = [
@@ -104,7 +101,7 @@ export async function compileOfflineGeometry(options) {
           String(64 * 1024 ** 2)
         ];
         const result = JSON.parse(await runNative(cooker, args, { signal: options.signal }));
-        await catalog.assertSnapshot(task);
+        await catalog.assertUnchanged();
         return { files: ["primitive.oecanonical"], value: result };
       }
     );
@@ -122,6 +119,7 @@ export async function compileOfflineGeometry(options) {
         dependencies: []
       },
       async (work) => {
+        lodExecutions++;
         if ((await hashFile(cooker, options.signal)) !== cookerHash)
           throw new Error("Cooker changed during compilation");
         const value = JSON.parse(
@@ -154,7 +152,9 @@ export async function compileOfflineGeometry(options) {
       canonicalPath,
       lod,
       lodBlob,
-      lodPath
+      lodPath,
+      canonicalExecutions,
+      lodExecutions
     });
   }
   // Authoring tasks are bounded import domains, not deployment products. Keep
@@ -200,7 +200,7 @@ export async function compileOfflineGeometry(options) {
   for (const group of groups) {
     const action = await store.action(
       {
-        stage: "geometry-prototype-assembly-v3",
+        stage: "geometry-prototype-assembly-v4",
         tools: { cooker: cookerHash },
         profile: "exact",
         inputs: group.map((domain) => domain.lodBlob.id),
@@ -231,15 +231,15 @@ export async function compileOfflineGeometry(options) {
             { signal: options.signal }
           )
         );
-        const local = JSON.parse(await readFile(join(work, "scene.oescene"), "utf8"));
-        if (local.instances.length !== group.length || local.packs.length !== 1)
+        const local = JSON.parse(await readFile(join(work, "prototype.json"), "utf8"));
+        if (local.domains.length !== group.length || local.packs.length !== 1)
           throw new Error("Prototype action changed its domain dictionary");
-        return { files: ["scene.oescene", ...local.packs.map((pack) => pack.uri)], value: result };
+        return { files: ["prototype.json", ...local.packs.map((pack) => pack.uri)], value: result };
       }
     );
     const directory = join(output, "geometry", action.key);
     await store.materialize(action, directory);
-    const local = JSON.parse(await readFile(join(directory, "scene.oescene"), "utf8"));
+    const local = JSON.parse(await readFile(join(directory, "prototype.json"), "utf8"));
     const packMap = [];
     for (const pack of local.packs) {
       await store.materialize(
@@ -248,38 +248,36 @@ export async function compileOfflineGeometry(options) {
       );
       let index = packIds.get(pack.packId);
       if (index === undefined) {
-        index = scene.packs.length;
+        index = packs.length;
         packIds.set(pack.packId, index);
-        scene.packs.push({ ...pack, uri: `geometry/${pack.packId}/${pack.uri}` });
+        packs.push({ ...pack, uri: `geometry/${pack.packId}/${pack.uri}` });
       }
       packMap.push(index);
     }
-    const assets = local.assets.map((asset) => {
+    const localAssets = local.assets.map((asset) => {
       const assetKey = `${packMap[asset.pack]}/${asset.assetRecordIndex}`;
       let index = assetIds.get(assetKey);
       if (index === undefined) {
-        index = scene.assets.length;
+        index = assets.length;
         assetIds.set(assetKey, index);
-        scene.assets.push({ ...asset, pack: packMap[asset.pack] });
+        assets.push({ ...asset, pack: packMap[asset.pack] });
       }
       return index;
     });
     prototypes.push({
       mesh: group[0].task.mesh,
       domains: group.map((domain, slot) => ({
-        asset: assets[local.instances[slot].asset],
+        asset: localAssets[local.domains[slot].asset],
         // The pack's independent geometry domain uses slot 0. The prototype
         // dictionary maps that domain to a model-local concrete binding, once.
         materialSlot: slot,
         material:
           domain.task.material === invalid ? (catalog.document.materials?.length ?? 0) : domain.task.material,
-        profile: domain.task.profile,
         sourcePrimitive: domain.task.primitive
       }))
     });
     for (const [ordinal, domain] of group.entries()) {
       const { task, usage, canonical, canonicalBlob, lod, lodBlob } = domain;
-      taskAssets.set(`${task.mesh}:${task.primitive}`, assets[local.instances[ordinal].asset]);
       const sourceMask = task.attributes.reduce(
         (mask, attribute) =>
           mask |
@@ -300,6 +298,8 @@ export async function compileOfflineGeometry(options) {
         lodBytes: lodBlob.bytes,
         canonicalMs: canonical.value.canonicalMs,
         canonicalReused: canonical.reused,
+        canonicalExecutions: domain.canonicalExecutions,
+        lodExecutions: domain.lodExecutions,
         assemblyReused: action.reused,
         attributeMask: sourceMask,
         cookAttributeMask: sourceMask & usage.geometry.attributeMask,
@@ -341,77 +341,43 @@ export async function compileOfflineGeometry(options) {
       });
     }
   }
-  const instanceMaterials = [],
-    instanceProfiles = [],
-    sourceInstances = [],
-    modelPlacements = [];
-  const defaultMaterial = catalog.document.materials?.length ?? 0;
-  const tasksByMesh = new Map();
-  for (const task of catalog.tasks) {
-    let list = tasksByMesh.get(task.mesh);
-    if (!list) tasksByMesh.set(task.mesh, (list = []));
-    list.push(task);
+  const modelPlacements = [],
+    prototypesByMesh = new Map();
+  for (let prototype = 0; prototype < prototypes.length; prototype++) {
+    const mesh = prototypes[prototype].mesh;
+    let list = prototypesByMesh.get(mesh);
+    if (!list) prototypesByMesh.set(mesh, (list = []));
+    list.push(prototype);
   }
-  for (const placement of catalog.placements) {
-    for (let prototype = 0; prototype < prototypes.length; prototype++) {
-      if (prototypes[prototype].mesh === placement.mesh)
-        modelPlacements.push({
-          prototype,
-          flags: placement.flags,
-          transform: placement.transform,
-          node: placement.node,
-          ordinal: placement.ordinal
-        });
-    }
-    for (const task of tasksByMesh.get(placement.mesh) ?? []) {
-      const asset = taskAssets.get(`${task.mesh}:${task.primitive}`);
-      if (asset === undefined) continue;
-      scene.instances.push({
-        asset,
-        materialBindingTable: 0,
+  for (const placement of catalog.placements)
+    for (const prototype of prototypesByMesh.get(placement.mesh) ?? [])
+      modelPlacements.push({
+        prototype,
         flags: placement.flags,
-        transform: placement.transform
-      });
-      instanceMaterials.push(task.material === invalid ? defaultMaterial : task.material);
-      instanceProfiles.push(task.profile);
-      sourceInstances.push({
+        transform: placement.transform,
         node: placement.node,
-        mesh: task.mesh,
-        primitive: task.primitive,
-        instance: placement.ordinal
+        ordinal: placement.ordinal
       });
-    }
-  }
-  // All dependencies must still match before publishing a new root. Partial
-  // actions may survive cancellation in CAS; a partial scene cannot publish.
-  for (const task of catalog.tasks) await catalog.assertSnapshot(task);
-  await catalog.assertPlacements();
-  const manifestHash = contentHash(canonicalJson(scene) + "\n");
-  const geometryManifest = `geometry-${manifestHash}.oescene`;
-  await atomicJson(join(output, geometryManifest), scene);
-  await atomicJson(join(output, "scene.oescene"), scene);
+  await catalog.assertSnapshot();
   const result = {
-    geometryManifest,
-    geometryManifestHash: manifestHash,
-    scene,
+    packs,
+    assets,
     jobs,
-    instanceMaterials,
-    instanceProfiles,
-    sourceInstances,
     prototypes,
     modelPlacements,
-    sourceTriangles: catalog.tasks
-      .filter((task) => taskAssets.has(`${task.mesh}:${task.primitive}`))
-      .reduce((sum, task) => sum + task.triangles, 0),
-    sourceCanonicalVertices: catalog.tasks.reduce((sum, task) => sum + task.vertices, 0),
+    sourceTriangles: domains.reduce((sum, domain) => sum + domain.task.triangles, 0),
+    sourceCanonicalVertices: domains.reduce((sum, domain) => sum + domain.task.vertices, 0),
     peakWorkingBytes: Math.max(0, ...jobs.map((job) => job.peakWorkingBytes))
   };
   await atomicJson(join(output, "geometry-cook.json"), {
     jobs,
-    geometryManifest,
-    geometryManifestHash: manifestHash,
+    prototypes,
     sourceTriangles: result.sourceTriangles,
     peakWorkingBytes: result.peakWorkingBytes
+  });
+  await atomicJson(join(output, "source-map.json"), {
+    schema: "eengine-offline-source-map-v1",
+    placements: modelPlacements.map(({ prototype, node, ordinal }, id) => ({ id, prototype, node, ordinal }))
   });
   return result;
 }
