@@ -138,9 +138,12 @@ export class Quat extends Float64VectorBase {
   }
 
   normalize(): this {
-    const e = this.length();
-    if (e < EPS) return this.set(0, 0, 0, 1);
-    return this.multiplyScalar(1 / e);
+    // Avoid the TypedArray length name collision after JIT warmup.
+    const length = Math.hypot(this.x, this.y, this.z, this.w);
+    if (length < EPS) {
+      return this.set(0, 0, 0, 1);
+    }
+    return this.multiplyScalar(1 / length);
   }
 
   length(): number {
