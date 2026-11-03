@@ -13,6 +13,11 @@ verifies:
     - engine/src/shaders/world_ray_inline.ts
     - engine/src/shaders/surfel_integrate.ts
     - examples/integrated/sponza
+    - examples/modules/surfel-gi
+    - examples/shared/debug-panel.ts
+    - examples/shared/debug-panel.css
+    - examples/shared/physical-sky-controls.ts
+    - examples/shared/surfel-gi-controls.ts
     - engine/src/render/program
     - engine/src/render/surface/NativeSurface.ts
     - engine/src/gpu/GpuAuthoredEnvironment.ts
@@ -283,3 +288,13 @@ shard run：Dungeon798instances/25materials、active926/GI15040/probe231/sun2480
 - 真实页面：929×861、原场景/相机、scale 1、完整 Balanced 与 VSM/Ultra AO/SSSR/FSR3。原基线约 93 s 首次 view-settled；修复后首次约 35 s，后续零星 texture demand 到约 45 s；积分编译 10→1。首次出图仍约 19 s，单次积分编译仍约 7 s。非 cold-cache/thermal/1080p 或稳态 FPS 资格。
 - GI 画面检查：覆盖视图大部分有效；关 GI 会恢复天空 IBL，不能据此期待关后必然更暗。示例增加 direct-only/完整/间接光对比与实时显示曝光，Integrated 默认 +1 EV、Bistro 0 EV，仅修改显示映射。0 EV 的回查保留既有输运效果；不把整体提亮称为 GI 算法精度改善。
 - 验证：engine typecheck / fresh build:test、Sponza typecheck / build、6 项直接 example 测试通过；当前页面对比与曝光切换无 reload、无新增积分编译、无 GPU errors。本地报告在 `.local/sponza-startup-optimization/`；先前完整模块性能/画质资格边界保持原记录。
+
+### 2026-11-03：Surfel 示例共享 Tweakpane 参数面板
+
+- 直接依赖 Tweakpane 4.0.5 / 类型依赖 @tweakpane/core 2.0.5，固定 revision、MIT、源函数与本地映射见[既有来源账本](../porting/renderer.md)。共享宿主/主题/scalar binding 与 GI/physical sky sections 归 examples/shared，单示例只组合 scene/camera/diagnostic actions。无手机适配、无渲染算法/质量参数变更。
+- 参数真实 owner 保持 Renderer / PhysicalEnvironmentInput。只提交变更字段，拖动结束提交，程序刷新有来源保护，同值不调用 setter，编辑焦点保护、拒绝回填和错误显示。Renderer 增加 O(1) desired default fixedExposure getter，不读取 GPU、不改变曝光写路径。
+- 一个500ms可见调度器读有限标量，未变化不改DOM，折叠分组跳过；隐藏/后台/销毁停刷新。移除原逐帧表单DOM读取与1500ms自动 counters/JSON；GPU exposure/counters/capture只在显式动作请求，异步结果核对当前scene/panel。时间采集按scope独立显示valid样本数，缺失不当0、不相加为整帧。
+- DevTools仍只作诊断/Views，不增加效果调参；同时闭合其既有全局mousemove/mouseup解绑，并在隐藏时不进入timeline hover。重复mount/dispose三次新增6个鼠标监听全部释放。
+- 成本边界：被动参数UI GPU ADD 0 query/readback/resource/dispatch/submit；CPU/DOM随控件数有界，仍有定时标量读、样式/layout及库下载/解析成本。不宣称FPS提升或完整性能资格。
+- 验证：engine/examples typecheck、Surfel production build、5项独立物理输入/动画/生命周期/交互时钟语义检查通过。真实页面验证GI/Sky互斥、外部GI回显、场景切换、相机拖动、一次counters读取与24/24有效GPU scope采集。独立无GPU控件检查：拖动中0次setter、松手1次；读入不回写；焦点不覆盖；拒绝恢复；稳定DOM；隐藏/模拟后台/detach/dispose停采样。后台检查为合成visibility事件，不冒充真实浏览器后台节流资格。
+- 原失败分类保留在本地 .local/gui-research-2026-11-03：Node strip-only不支持parameter property，已改显式字段；一次Playwright误点Tweakpane零尺寸原生checkbox超时，按可见label重跑通过。未放宽生产断言。未进行同条件UI自耗时/GC/提交吞吐P50/P95基准；只有功能采集，不提升GI或面板的性能状态。

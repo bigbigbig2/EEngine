@@ -1164,6 +1164,12 @@ export class Renderer {
     }
     state.exposure.resetExposure();
   }
+  /** Desired fixed exposure for the default render(scene, camera) view.
+   * Available before initialization; O(1), no allocation/readback. This is not
+   * the GPU metered exposure or an explicit View's exposure override. */
+  get fixedExposure(): number {
+    return this.defaultFixedExposure ?? this._rendererConfig.fixedExposure ?? 1;
+  }
   setFixedExposure(value: number, view?: View): void {
     if (view) {
       if (!this.ownedViews.has(view)) {

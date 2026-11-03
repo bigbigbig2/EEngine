@@ -136,6 +136,12 @@ verifies:
     - engine/tests/contract/range-offline-cook.test.mjs
     - docs/porting/geometry-function-map.json
     - examples/shared/sun-calendar.ts
+    - examples/package.json
+    - examples/yarn.lock
+    - examples/shared/debug-panel.ts
+    - examples/shared/debug-panel.css
+    - examples/shared/physical-sky-controls.ts
+    - examples/shared/surfel-gi-controls.ts
     - examples/integrated/bistro-texture-compression/main.ts
     - examples/tests/sun-calendar.test.mjs
     - docs/design/eengine-v4-vt-transport-transcode-2026-10.md
@@ -144,6 +150,16 @@ verifies:
 # EEngine Next：开源迁移来源与采用边界
 
 > 当前SCGI来源决定只读[2026-10-17记录](#surface-cache-gi-2026-10-17)。本文较早的Atlas DDGI、独立Screen GI、Surface C缓存研究保留原始来源与采用身份，不再作为当前GI施工顺序。研究记录与生产adoption分开，不能据历史候选恢复旧owner。
+
+## 示例参数 GUI：Tweakpane（2026-11-03）
+
+- Adoption：direct dependency；examples 固定 tweakpane 4.0.5，类型依赖 @tweakpane/core 2.0.5。不是渲染算法移植，不引入 engine runtime 依赖或第二状态管理器。
+- Upstream：[cocopon/tweakpane](https://github.com/cocopon/tweakpane/tree/f3312dd5c61905611cce79d0bffa36b2e7340daa)，revision f3312dd5c61905611cce79d0bffa36b2e7340daa，MIT；完整许可保留在 examples/shared/TWEAKPANE-LICENSE.txt 和共享 CSS legal comment，随构建保留。
+- Source → local：packages/core/src/blade/binding/api/binding.ts、common/binding/value/input-binding.ts → debug-panel.ts 的只绑定 draft、refresh 来源保护和 gesture-end 提交；blade/folder/api/folder.ts / packages/tweakpane/src/main/ts/pane/pane.ts → 公共 Folder/Pane 与 dispose；packages/core/lib/sass/view/placeholder/_theme.scss → debug-panel.css 公开主题变量。
+- Retained invariants：直接使用完整上游控件/约束/事件/fold/dispose，不复制或简化内部算法。程序刷新可能触发 change，必须防止 setter 回写；不启用 listen 或默认 monitor timer。不使用插件、第二 GPU device 或当前帧 readback 控制工作。
+- Local integration/lifecycle：共享 host、scalar binder、GI/Sky sections 只管理 DOM/draft，实际参数继续由 Renderer/PhysicalEnvironmentInput 管理。可见时一个500ms timer核对有限标量；隐藏/后台停新刷新，销毁解绑 timer/events/DOM。详细 counters/exposure/capture 由明确用户动作触发，晚到结果核对 scene 与 panel 生命周期。
+- Cost card：被动参数面板 GPU ADD 0 resources/query/readback/dispatch/submit；CPU/DOM O(控件数)，每次只刷新变化且未编辑的可见分组；隐藏仍保留有界 DOM，dispose 释放。删除逐帧 DOM 查询与每1500ms自动详细诊断/JSON；依赖下载/解析和 DOM/layout 成本仍存在，无净FPS资格声明。
+- Local validation：Surfel 示例 typecheck/build、物理输入/动画/释放的定向语义检查及真实页面接线检查；最小交互与更新证据见本地 .local/gui-research-2026-11-03。完整同条件 UI 自耗时、GC、FPS P50/P95 未评估，不因库采用或测试通过宣称性能提升。
 
 ## 用户世界与运行时边界参考（2026-10-31）
 

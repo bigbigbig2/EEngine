@@ -1,0 +1,339 @@
+import { Pane } from "tweakpane";
+import type { BindingApi, BindingParams, FolderApi } from "@tweakpane/core";
+import { createElement, PanelRightClose, PanelRightOpen } from "lucide";
+import "./debug-panel.css";
+
+type SettingValue = string | number | boolean;
+type Setting<T extends SettingValue> = {
+  label: string;
+  read: () => T;
+  write: (value: T) => void;
+  disabled?: () => boolean;
+  options?: BindingParams;
+};
+
+/** Optional example UI. Owns DOM/drafts only; rendering settings stay in their
+ * domain owners. One visible-only timer reads small current-state slices. */
+export class ExampleDebugPanel {
+  readonly element = document.createElement("aside");
+  readonly pane: Pane;
+  private readonly body = document.createElement("div");
+  private readonly error = document.createElement("p");
+  private readonly actions = document.createElement("nav");
+  private readonly metrics = document.createElement("div");
+  private readonly syncers = new Set<() => void>();
+  private readonly parents = new WeakMap<FolderApi, FolderApi>();
+  private readonly cleanups: (() => void)[] = [];
+  private readonly abort = new AbortController();
+  private readonly toggle = document.createElement("button");
+  private timer: ReturnType<typeof setInterval> | undefined;
+  private refreshFrame = 0;
+  private collapsed = false;
+  private stopped = false;
+  private enabled = false;
+  private refreshes = 0;
+  private writes = 0;
+
+  constructor(options: { title: string; subtitle: string; container?: HTMLElement }) {
+    this.element.className = "example-debug-panel";
+    this.element.setAttribute("aria-label", `${options.title} controls`);
+    const header = document.createElement("header");
+    header.className = "example-panel-header";
+    const heading = document.createElement("div");
+    const title = document.createElement("h1");
+    title.textContent = options.title;
+    const subtitle = document.createElement("span");
+    subtitle.textContent = options.subtitle;
+    heading.append(title, subtitle);
+    this.toggle.type = "button";
+    this.toggle.className = "example-icon-button";
+    this.toggle.addEventListener("click", () => this.setCollapsed(!this.collapsed), {
+      signal: this.abort.signal
+    });
+    header.append(heading, this.toggle);
+    this.actions.className = "example-panel-actions";
+    this.metrics.className = "example-panel-metrics";
+    this.body.className = "example-panel-body";
+    const controls = document.createElement("div");
+    controls.className = "example-pane";
+    this.error.className = "example-panel-error";
+    this.error.setAttribute("role", "alert");
+    this.body.append(this.actions, this.metrics, controls, this.error);
+    this.element.append(header, this.body);
+    (options.container ?? document.body).append(this.element);
+    this.pane = new Pane({ container: controls });
+    this.pane.element.classList.add("example-pane-root");
+    this.pane.disabled = true;
+    // Camera controls listen outside the panel. Stop keyboard bubbling without
+    // preventing Tweakpane's own editing, focus or pointer handling.
+    for (const name of ["keydown", "keyup"] as const) {
+      this.element.addEventListener(name, (event) => event.stopPropagation(), {
+        signal: this.abort.signal
+      });
+    }
+    this.element.addEventListener("focusout", () => this.invalidate(), { signal: this.abort.signal });
+    document.addEventListener("visibilitychange", () => this.updateScheduler(), {
+      signal: this.abort.signal
+    });
+    this.setCollapsed(false);
+  }
+
+  get active(): boolean {
+    return (
+      !this.stopped && !this.collapsed && !this.element.hidden && !document.hidden && this.element.isConnected
+    );
+  }
+
+  get disposed(): boolean {
+    return this.stopped;
+  }
+
+  get errorMessage(): string {
+    return this.error.textContent ?? "";
+  }
+
+  get stats() {
+    return { refreshes: this.refreshes, writes: this.writes, scheduled: this.timer !== undefined };
+  }
+
+  setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+    this.pane.disabled = !enabled;
+    this.invalidate();
+  }
+
+  setCollapsed(collapsed: boolean): void {
+    this.collapsed = collapsed;
+    this.body.hidden = collapsed;
+    const label = collapsed ? "Expand panel" : "Collapse panel";
+    this.toggle.title = label;
+    this.toggle.setAttribute("aria-label", label);
+    this.toggle.setAttribute("aria-expanded", String(!collapsed));
+    this.toggle.replaceChildren(createElement(collapsed ? PanelRightOpen : PanelRightClose));
+    this.updateScheduler();
+  }
+
+  setVisible(visible: boolean): void {
+    this.element.hidden = !visible;
+    this.updateScheduler();
+  }
+
+  onRefresh(sync: () => void): () => void {
+    this.syncers.add(sync);
+    return () => this.syncers.delete(sync);
+  }
+
+  onDispose(cleanup: () => void): void {
+    this.cleanups.push(cleanup);
+  }
+
+  invalidate(): void {
+    if (!this.active || this.refreshFrame) return;
+    this.refreshFrame = requestAnimationFrame(() => {
+      this.refreshFrame = 0;
+      this.refresh();
+    });
+  }
+
+  private updateScheduler(): void {
+    if (this.timer !== undefined) clearInterval(this.timer);
+    this.timer = undefined;
+    if (this.active) {
+      this.timer = setInterval(() => this.refresh(), 500);
+      this.invalidate();
+    } else {
+      cancelAnimationFrame(this.refreshFrame);
+      this.refreshFrame = 0;
+    }
+  }
+
+  private refresh(): void {
+    if (!this.active) {
+      this.updateScheduler();
+      return;
+    }
+    this.refreshes++;
+    try {
+      for (const sync of this.syncers) sync();
+    } catch (error) {
+      this.showError(error);
+    }
+  }
+
+  showError(error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    if (this.error.textContent !== message) this.error.textContent = message;
+  }
+
+  folder(title: string, expanded = true, parent: FolderApi = this.pane): FolderApi {
+    const folder = parent.addFolder({ title, expanded });
+    folder.element.classList.add(parent === this.pane ? "example-panel-section" : "example-panel-subsection");
+    this.parents.set(folder, parent);
+    folder.on("fold", () => this.invalidate());
+    return folder;
+  }
+
+  private expanded(folder: FolderApi): boolean {
+    let current: FolderApi | undefined = folder;
+    while (current) {
+      if (!current.expanded) return false;
+      current = this.parents.get(current);
+    }
+    return true;
+  }
+
+  /** A mutable editing draft is never bound directly to Renderer settings.
+   * refresh() can emit change in Tweakpane: syncing prevents a write-back loop.
+   * All edits commit at gesture end; polling never calls a setter. */
+  bind<T extends SettingValue>(folder: FolderApi, setting: Setting<T>): BindingApi<unknown, T> {
+    const draft = { value: setting.read() };
+    let lastRead = draft.value;
+    let needsRead = false;
+    const binding = folder.addBinding(draft, "value", { ...setting.options, label: setting.label });
+    binding.element.classList.add("example-setting");
+    for (const input of binding.element.querySelectorAll("input, select")) {
+      input.setAttribute("aria-label", setting.label);
+      if (input instanceof HTMLInputElement && input.type === "checkbox") {
+        binding.element.classList.add("example-setting-boolean");
+        input.parentElement?.classList.add("example-toggle");
+        input.nextElementSibling?.classList.add("example-toggle-track");
+      } else if (input instanceof HTMLSelectElement) {
+        binding.element.classList.add("example-setting-select");
+      }
+    }
+    let syncing = false;
+    let editing = false;
+    const sync = () => {
+      if (!this.expanded(folder)) return;
+      binding.disabled = !this.enabled || (setting.disabled?.() ?? false);
+      if (editing || binding.element.contains(document.activeElement)) return;
+      const value = setting.read();
+      if (!needsRead && Object.is(value, lastRead)) return;
+      syncing = true;
+      try {
+        lastRead = value;
+        needsRead = false;
+        draft.value = value;
+        binding.refresh();
+      } finally {
+        syncing = false;
+      }
+    };
+    binding.on("change", (event) => {
+      if (syncing || this.stopped) return;
+      editing = !event.last;
+      if (!event.last) return;
+      if (!this.enabled || setting.disabled?.()) return;
+      try {
+        if (!Object.is(event.value, setting.read())) {
+          setting.write(event.value);
+          this.writes++;
+        }
+        this.error.textContent = "";
+      } catch (error) {
+        this.showError(error);
+      }
+      needsRead = true;
+      this.invalidate();
+    });
+    // A cancelled drag/focus loss cannot leave external synchronization latched.
+    binding.element.addEventListener(
+      "focusout",
+      () => {
+        editing = false;
+      },
+      {
+        signal: this.abort.signal
+      }
+    );
+    this.syncers.add(sync);
+    return binding;
+  }
+
+  note(folder: FolderApi, text: string): HTMLElement {
+    const note = document.createElement("p");
+    note.className = "example-panel-note";
+    note.textContent = text;
+    this.content(folder, note);
+    return note;
+  }
+
+  /** Custom notes/results use public folder events, never internal CSS classes. */
+  content(folder: FolderApi, element: HTMLElement): void {
+    element.hidden = !folder.expanded;
+    folder.on("fold", (event) => {
+      element.hidden = !event.expanded;
+    });
+    folder.element.append(element);
+  }
+
+  metric(label: string, read: () => string): void {
+    const cell = document.createElement("div");
+    const name = document.createElement("span");
+    name.textContent = label;
+    const value = document.createElement("strong");
+    cell.append(name, value);
+    this.metrics.append(cell);
+    this.syncers.add(() => {
+      const next = read();
+      if (value.textContent !== next) value.textContent = next;
+    });
+  }
+
+  action(folder: FolderApi, title: string, run: () => void | Promise<void>): void {
+    const button = folder.addButton({ title });
+    let pending = false;
+    button.on("click", () => {
+      if (!this.enabled || !this.active || !this.expanded(folder) || pending) return;
+      pending = true;
+      button.disabled = true;
+      Promise.resolve()
+        .then(() => {
+          if (this.active && this.expanded(folder)) return run();
+        })
+        .catch((error) => {
+          if (!this.stopped) this.showError(error);
+        })
+        .finally(() => {
+          pending = false;
+          if (!this.stopped) button.disabled = false;
+        });
+    });
+  }
+
+  headerAction(label: string, run: () => void | Promise<void>): void {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    this.actions.append(button);
+    button.addEventListener(
+      "click",
+      () => {
+        if (this.stopped) return;
+        Promise.resolve()
+          .then(() => {
+            if (!this.stopped) return run();
+          })
+          .catch((error) => {
+            if (!this.stopped) this.showError(error);
+          });
+      },
+      { signal: this.abort.signal }
+    );
+  }
+
+  dispose(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.abort.abort();
+    if (this.timer !== undefined) clearInterval(this.timer);
+    this.timer = undefined;
+    cancelAnimationFrame(this.refreshFrame);
+    this.refreshFrame = 0;
+    for (const cleanup of this.cleanups) cleanup();
+    this.cleanups.length = 0;
+    this.syncers.clear();
+    this.pane.dispose();
+    this.element.remove();
+  }
+}

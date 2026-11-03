@@ -13,55 +13,56 @@ export const DEMO_CAPTURE_BUDGET = Object.freeze({
   maxBytes: 512 * 1024 * 1024
 });
 
-/** Optional DOM host. A recovered Renderer must dispose this binding and mount its new port. */
-/** Optional DOM host. Mounted by default across examples (starts hidden/collapsed). Pass ?devtools=0 to disable. */
-export async function mountDemoDevTools(renderer: Renderer): Promise<() => void> {
-  if (new URLSearchParams(location.search).get("devtools") === "0") {
-    return () => {};
-  }
-  const { mountDevTools } = await import("../../engine/src/devtools.ts");
+/** Shared launcher for manual examples and automation hosts. */
+function createDemoDevToolsUi(renderer: Renderer) {
   const host = document.createElement("div");
-  host.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:10000;pointer-events:none;";
+  host.style.cssText = "position:fixed;left:16px;bottom:16px;z-index:10000;pointer-events:none;";
   const toggle = document.createElement("button");
-  toggle.textContent = "⚙ EEngine Tools";
+  toggle.type = "button";
+  toggle.textContent = "EEngine DevTools";
+  toggle.setAttribute("aria-label", "Open EEngine DevTools");
+  toggle.setAttribute("aria-expanded", "false");
   toggle.style.cssText =
-    "position:fixed;right:16px;bottom:16px;background:rgba(255,255,255,0.88);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid rgba(15,23,42,0.12);padding:6px 14px;border-radius:20px;font-family:Inter,-apple-system,sans-serif;font-size:11.5px;font-weight:600;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,0.1);color:#0f172a;transition:all 0.2s cubic-bezier(0.16,1,0.3,1);pointer-events:auto;z-index:10001;";
-  toggle.onmouseenter = () => {
-    toggle.style.transform = "translateY(-2px)";
-    toggle.style.boxShadow = "0 8px 24px rgba(0,0,0,0.15)";
-  };
-  toggle.onmouseleave = () => {
-    toggle.style.transform = "translateY(0)";
-    toggle.style.boxShadow = "0 6px 20px rgba(0,0,0,0.1)";
-  };
+    'background:#ffffffe8;border:1px solid #d3dae1;padding:7px 12px;border-radius:6px;font:600 12px "Segoe UI",sans-serif;cursor:pointer;box-shadow:0 2px 12px #00000014;color:#252a30;pointer-events:auto;';
   host.append(toggle);
   document.body.append(host);
   const panel = mountDevTools(host, renderer.devtoolsPort);
   panel.element.style.pointerEvents = "auto";
-  panel.onVisibilityChange = (visible) => {
-    toggle.style.display = visible ? "none" : "block";
-  };
-  toggle.onclick = () => {
-    panel.setVisible(true);
-  };
   panel.setVisible(false);
-  const keyHandler = (e: KeyboardEvent) => {
+  panel.onVisibilityChange = (visible) => {
+    toggle.hidden = visible;
+    toggle.style.display = visible ? "none" : "inline-flex";
+    toggle.setAttribute("aria-expanded", String(visible));
+    if (!visible) toggle.focus({ preventScroll: true });
+  };
+  toggle.onclick = () => panel.setVisible(true);
+  const keyHandler = (event: KeyboardEvent) => {
     if (
-      e.key === "`" &&
-      !e.ctrlKey &&
-      !e.altKey &&
-      !e.metaKey &&
-      (e.target === document.body || (e.target as HTMLElement)?.tagName === "CANVAS")
+      event.key === "`" &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      (event.target === document.body || (event.target as HTMLElement)?.tagName === "CANVAS")
     ) {
+      event.preventDefault();
       panel.setVisible(panel.element.hidden);
     }
   };
   window.addEventListener("keydown", keyHandler);
-  return () => {
-    window.removeEventListener("keydown", keyHandler);
-    panel.dispose();
-    host.remove();
+  return {
+    panel,
+    dispose() {
+      window.removeEventListener("keydown", keyHandler);
+      panel.dispose();
+      host.remove();
+    }
   };
+}
+
+/** Recovered Renderers must dispose this binding and mount their new port. */
+export async function mountDemoDevTools(renderer: Renderer): Promise<() => void> {
+  if (new URLSearchParams(location.search).get("devtools") === "0") return () => {};
+  return createDemoDevToolsUi(renderer).dispose;
 }
 
 export function demoDiagnosticExperiment(query: URLSearchParams): RendererConfig["diagnosticExperiment"] {
@@ -91,7 +92,7 @@ export function createDevToolsHost(options: {
   resetSamples?: () => void;
 }) {
   let panel: import("../../engine/src/devtools.ts").DevToolsPanel | null = null;
-  let panelHost: HTMLElement | null = null;
+  let uiBinding: ReturnType<typeof createDemoDevToolsUi> | null = null;
   const owner = () => {
     const renderer = options.renderer();
     if (!renderer?.device) {
@@ -100,54 +101,17 @@ export function createDevToolsHost(options: {
     return renderer;
   };
   const disposeUi = () => {
-    panel?.dispose();
+    uiBinding?.dispose();
+    uiBinding = null;
     panel = null;
-    panelHost?.remove();
-    panelHost = null;
   };
   const host = {
     disposeUi,
     async ui(visible: boolean) {
       const renderer = owner();
       if (!panel) {
-        panelHost = document.createElement("div");
-        panelHost.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:10000;pointer-events:none;";
-        const toggle = document.createElement("button");
-        toggle.textContent = "⚙ EEngine Tools";
-        toggle.style.cssText =
-          "position:fixed;right:16px;bottom:16px;background:rgba(255,255,255,0.88);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid rgba(15,23,42,0.12);padding:6px 14px;border-radius:20px;font-family:Inter,-apple-system,sans-serif;font-size:11.5px;font-weight:600;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,0.1);color:#0f172a;transition:all 0.2s cubic-bezier(0.16,1,0.3,1);pointer-events:auto;z-index:10001;";
-        toggle.onmouseenter = () => {
-          toggle.style.transform = "translateY(-2px)";
-          toggle.style.boxShadow = "0 8px 24px rgba(0,0,0,0.15)";
-        };
-        toggle.onmouseleave = () => {
-          toggle.style.transform = "translateY(0)";
-          toggle.style.boxShadow = "0 6px 20px rgba(0,0,0,0.1)";
-        };
-        toggle.onclick = () => {
-          if (panel) {
-            panel.setVisible(true);
-          }
-        };
-        panelHost.append(toggle);
-        document.body.append(panelHost);
-        panel = mountDevTools(panelHost, renderer.devtoolsPort);
-        panel.element.style.pointerEvents = "auto";
-        panel.onVisibilityChange = (v) => {
-          toggle.style.display = v ? "none" : "block";
-        };
-        const keyHandler = (e: KeyboardEvent) => {
-          if (
-            e.key === "`" &&
-            !e.ctrlKey &&
-            !e.altKey &&
-            !e.metaKey &&
-            (e.target === document.body || (e.target as HTMLElement)?.tagName === "CANVAS")
-          ) {
-            if (panel) panel.setVisible(panel.element.hidden);
-          }
-        };
-        window.addEventListener("keydown", keyHandler);
+        uiBinding = createDemoDevToolsUi(renderer);
+        panel = uiBinding.panel;
       }
       panel.setVisible(visible);
       return panel.viewStats;

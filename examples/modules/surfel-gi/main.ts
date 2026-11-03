@@ -1,91 +1,173 @@
-import {
-  OrbitControls,
-  PerspectiveCamera,
-  Renderer,
-  SURFEL_GI_DEBUG_VIEWS,
-  SURFEL_GI_PRESETS,
-  type SurfelGiDebugView
-} from "../../../engine/src/index.ts";
+import { OrbitControls, PerspectiveCamera, Renderer, SURFEL_GI_PRESETS } from "../../../engine/src/index.ts";
 import { createSurfelScene, type SurfelScene } from "./scene.ts";
 import { prepareRendererProfile, readDevToolsFrames } from "../../../engine/src/devtools.ts";
+import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
+import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
+import { addPhysicalSkyControls } from "../../shared/physical-sky-controls.ts";
+import { addSurfelGiControls } from "../../shared/surfel-gi-controls.ts";
+import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 
-const get = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-const canvas = get<HTMLCanvasElement>("viewport");
+const canvas = document.getElementById("viewport") as HTMLCanvasElement;
+const phase = document.getElementById("phase")!;
 const camera = new PerspectiveCamera();
 camera.near = 0.05;
 camera.far = 150;
 camera.fovDegrees = 52;
 camera.position.set(0, 2.7, 10.5);
+camera.lookAt({ x: 0, y: 2, z: 0 });
 const orbit = new OrbitControls(camera, canvas);
 orbit.target.set(0, 2, 0);
 orbit.enableDamping = false;
-camera.lookAt({ x: 0, y: 2, z: 0 });
+orbit.reset();
 const renderer = new Renderer({
   autoExposure: false,
   fixedExposure: 1,
+  enablePhysicalEnvironment: true,
   enableVsm: true,
   ambientOcclusion: { enabled: false },
   screenSpaceReflections: { enabled: false },
   surfelGi: { ...SURFEL_GI_PRESETS.balanced, diagnostics: true }
 });
-let content = createSurfelScene("cornell"),
-  ready = false,
-  disposed = false,
-  busy = false;
-let previous = performance.now(),
-  lastStats = 0,
-  animationTime = 0;
-let awaitingFrame = false;
+let content = createSurfelScene("cornell");
+let ready = false;
+let disposed = false;
+let busy = false;
+let animationTime = 0;
+let pacing: ExampleFramePacing | undefined;
+let frameId = 0;
 let capturePending = false;
-const enabled = (id: string) => get<HTMLInputElement>(id).checked;
-const number = (id: string) => Number(get<HTMLInputElement>(id).value);
-const debug = get<HTMLSelectElement>("debug");
-for (const value of SURFEL_GI_DEBUG_VIEWS) debug.add(new Option(value, value));
-
-function settings(): void {
-  if (!ready) return;
-  renderer.setSurfelGiSettings({
-    enabled: enabled("gi"),
-    baseSamples: number("samples"),
-    guiding: enabled("guiding"),
-    guidingStrength: number("strength"),
-    radialDepth: enabled("radial"),
-    multiBounce: enabled("bounce"),
-    environmentScale: number("environment"),
-    directScale: number("direct"),
-    indirectScale: number("indirect"),
-    albedoBoost: number("albedo-boost"),
-    debug: debug.value as SurfelGiDebugView
-  });
-}
-for (const id of [
-  "gi",
-  "samples",
-  "guiding",
-  "strength",
-  "radial",
-  "bounce",
-  "environment",
-  "direct",
-  "indirect",
-  "albedo-boost",
-  "debug"
-]) {
-  get(id).addEventListener("change", settings);
-}
-get("scene").addEventListener("change", async () => {
-  if (busy) return;
-  busy = true;
-  try {
-    await renderer.releaseScene(content.scene);
-    content = createSurfelScene(get<HTMLSelectElement>("scene").value as SurfelScene);
-    await renderer.prepare(content.scene);
-  } catch (error) {
-    fail(error);
-  } finally {
-    busy = false;
+let completeCapture: (() => void) | undefined;
+let disposeDevTools: (() => void) | undefined;
+let sceneTask: Promise<void> | undefined;
+let sceneKind: SurfelScene = "cornell";
+let timingText = "Not captured";
+let counterText = "Not requested. Read counters explicitly on an ordinary frame.";
+const lifetime = new AbortController();
+const motion = { camera: false, rigid: false };
+const panel = new ExampleDebugPanel({
+  title: "Surfel GI V2",
+  subtitle: "Native shading / World diffuse GI / Physical sky"
+});
+const display = panel.folder("Display");
+panel.bind(display, {
+  label: "Scene",
+  read: () => sceneKind,
+  write: (value) => {
+    sceneTask = switchScene(value);
+    void sceneTask.catch(fail);
+  },
+  options: {
+    options: {
+      "Cornell / interior": "cornell",
+      "Room / showcase": "showcase",
+      "Thin walls / floors": "thin-geometry"
+    }
   }
 });
+addSurfelGiControls(
+  panel,
+  () => renderer,
+  display,
+  () => {
+    const environment = content.scene.physical_environment;
+    if (environment.lightingDiagnostic !== "all")
+      environment.setLightingDiagnostic("all", environment.aerialPerspectiveEnabled);
+  }
+);
+const sky = addPhysicalSkyControls(panel, {
+  display,
+  environment: () => content.scene.physical_environment,
+  renderer: () => renderer,
+  clearGiDebug: () => {
+    if (renderer.surfelGiSettings.debug !== "off") renderer.setSurfelGiSettings({ debug: "off" });
+  }
+});
+const cameraFolder = panel.folder("Camera / motion", false);
+panel.bind(cameraFolder, {
+  label: "Auto camera orbit",
+  read: () => motion.camera,
+  write: (value) => {
+    motion.camera = value;
+  }
+});
+panel.bind(cameraFolder, {
+  label: "Rigid motion",
+  read: () => motion.rigid,
+  write: (value) => {
+    motion.rigid = value;
+  }
+});
+panel.note(
+  cameraFolder,
+  "Left drag: orbit. Right / Shift drag: pan. Wheel: zoom. WASD / arrows: pan. Dragging or zooming stops auto orbit."
+);
+panel.headerAction("Reset camera", resetCamera);
+panel.headerAction("Release GPU", release);
+panel.metric("Submitted", () => String(pacing?.submittedFrames ?? 0));
+panel.metric("Surfel GI", () => (renderer.surfelGiSettings.enabled ? "On" : "Off"));
+panel.metric("Output", () => `${canvas.width} × ${canvas.height}`);
+const diagnostics = panel.folder("GPU diagnostics", false);
+const timingOutput = document.createElement("pre");
+timingOutput.className = "example-panel-output";
+const counterOutput = document.createElement("pre");
+counterOutput.className = "example-panel-output";
+panel.content(diagnostics, timingOutput);
+panel.content(diagnostics, counterOutput);
+panel.action(diagnostics, "Capture 24 GPU frames", captureFrames);
+panel.action(diagnostics, "Read cache counters / memory", async () => {
+  if (!panel.active || !diagnostics.expanded) return;
+  const source = content.scene;
+  counterText = "Waiting for the next ordinary submitted frame…";
+  panel.invalidate();
+  const evidence = await renderer.readSurfelGiDiagnostics(source);
+  if (disposed || source !== content.scene || panel.disposed) return;
+  counterText = JSON.stringify(evidence, null, 2);
+  panel.invalidate();
+});
+panel.note(
+  diagnostics,
+  "Explicit diagnostics only. WorldRay and radial timing are included in Integrate, not extra additive stages. Counters never schedule work."
+);
+panel.onRefresh(() => {
+  if (!diagnostics.expanded) return;
+  if (timingOutput.textContent !== timingText) timingOutput.textContent = timingText;
+  if (counterOutput.textContent !== counterText) counterOutput.textContent = counterText;
+});
+orbit.addEventListener("start", stopCameraMotion);
+canvas.addEventListener("pointerdown", () => canvas.focus({ preventScroll: true }), {
+  signal: lifetime.signal
+});
+function stopCameraMotion(): void {
+  motion.camera = false;
+  panel.invalidate();
+}
+function resetCamera(): void {
+  if (disposed) return;
+  stopCameraMotion();
+  camera.position.set(0, 2.7, 10.5);
+  orbit.target.set(0, 2, 0);
+  camera.lookAt(orbit.target);
+  orbit.reset();
+  if (ready) renderer.invalidateTemporalHistory();
+}
+async function switchScene(value: SurfelScene): Promise<void> {
+  if (busy || !ready || disposed || value === sceneKind) return;
+  busy = true;
+  panel.setEnabled(false);
+  try {
+    await renderer.releaseScene(content.scene);
+    if (disposed) return;
+    content = createSurfelScene(value);
+    sceneKind = value;
+    sky.setDynamic(false);
+    counterText = "Scene changed. Read cache counters again.";
+    await renderer.prepare(content.scene);
+  } finally {
+    busy = false;
+    if (!disposed) panel.setEnabled(ready);
+    panel.invalidate();
+  }
+}
 function resize(): void {
   if (!ready) return;
   renderer.resize(window.innerWidth, window.innerHeight);
@@ -93,25 +175,44 @@ function resize(): void {
   camera.update();
   orbit.updateViewportSize();
 }
-window.addEventListener("resize", resize);
+window.addEventListener("resize", resize, { signal: lifetime.signal });
 function fail(error: unknown): void {
-  get("error").textContent = String(error instanceof Error ? (error.stack ?? error.message) : error);
+  panel.showError(error);
+  phase.textContent = error instanceof Error ? error.message : String(error);
   console.error(error);
   ready = false;
+  stopHost();
+}
+function stopHost(): void {
+  cancelAnimationFrame(frameId);
+  pacing?.dispose();
+  completeCapture?.();
+  completeCapture = undefined;
+  sky.dispose();
+  panel.dispose();
+  disposeDevTools?.();
+  lifetime.abort();
+  orbit.removeEventListener("start", stopCameraMotion);
+  renderer.onFrameFinished.remove(submitted);
+  renderer.onFrameAvailable.remove(wake);
 }
 async function release(): Promise<void> {
   if (disposed) return;
   disposed = true;
   ready = false;
+  stopHost();
   orbit.dispose();
-  await renderer.releaseScene(content.scene);
-  renderer.destroy();
+  try {
+    await sceneTask;
+    await renderer.releaseScene(content.scene);
+  } finally {
+    renderer.destroy();
+  }
 }
-get("release").addEventListener("click", () => void release().catch(fail));
-get("capture").addEventListener("click", () => {
+function captureFrames(): Promise<void> | undefined {
   if (!ready || capturePending) return;
-  const runtime = renderer.devtools,
-    capacity = runtime.capacities;
+  const runtime = renderer.devtools;
+  const capacity = runtime.capacities;
   runtime.startCapture({
     profileId: prepareRendererProfile(runtime, { mode: "capture", timestampEveryAttempts: 1 }),
     limits: {
@@ -129,91 +230,122 @@ get("capture").addEventListener("click", () => {
   });
   runtime.capturePrepared();
   capturePending = true;
-  get("timings").textContent = "Capturing 24 ordinary frames...";
-});
+  timingText = "Capturing 24 ordinary frames…";
+  panel.invalidate();
+  return new Promise<void>((resolve) => {
+    completeCapture = resolve;
+  });
+}
 async function start(): Promise<void> {
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("WebGPU unavailable");
   await renderer.initialize({ context });
+  if (disposed) {
+    renderer.destroy();
+    return;
+  }
   renderer.bloom_enabled = false;
   renderer.devtools.setMode("off");
-  renderer.device.addEventListener("uncapturederror", (event) => fail(new Error(event.error.message)));
+  renderer.device.addEventListener("uncapturederror", (event) => fail(new Error(event.error.message)), {
+    signal: lifetime.signal
+  });
   await renderer.prepare(content.scene);
+  if (disposed) return;
   ready = true;
+  panel.setEnabled(true);
+  disposeDevTools = await mountDemoDevTools(renderer);
+  if (disposed) {
+    disposeDevTools();
+    return;
+  }
   resize();
-  get("phase").textContent = "Sparse world cache / WebGIYA 0cd7f968";
-  requestAnimationFrame(frame);
+  pacing = new ExampleFramePacing(
+    "interactive",
+    (delta) => {
+      animationTime += delta;
+      if (motion.camera)
+        camera.position.set(Math.cos(animationTime * 0.2) * 12, 6, Math.sin(animationTime * 0.2) * 12);
+      if (motion.rigid) content.moving.position.x = -1.25 + Math.sin(animationTime) * 0.5;
+      sky.animate(animationTime);
+      orbit.update(delta);
+    },
+    (_now, delta) => {
+      const before = renderer.frame_count;
+      renderer.render(content.scene, camera, delta);
+      return renderer.frame_count > before;
+    }
+  );
+  pacing.setVisible(document.visibilityState === "visible");
+  renderer.onFrameFinished.add(submitted);
+  renderer.onFrameAvailable.add(wake);
+  phase.textContent = "Sparse world cache / WebGIYA 0cd7f968";
+  frameId = requestAnimationFrame(frame);
 }
+function submitted(): void {
+  pacing?.submitted(performance.now());
+}
+function wake(): void {
+  if (ready && !busy && !disposed && document.visibilityState === "visible") {
+    try {
+      pacing?.ready(performance.now());
+    } catch (error) {
+      fail(error);
+    }
+  }
+}
+function visibilityChanged(): void {
+  pacing?.setVisible(document.visibilityState === "visible");
+}
+document.addEventListener("visibilitychange", visibilityChanged, { signal: lifetime.signal });
 function frame(now: number): void {
   if (disposed) return;
-  const delta = Math.min(0.05, (now - previous) / 1000);
-  previous = now;
   if (ready && !busy) {
-    if (!awaitingFrame) {
-      animationTime += delta;
-      if (enabled("camera-motion"))
-        camera.position.set(Math.cos(animationTime * 0.2) * 12, 6, Math.sin(animationTime * 0.2) * 12);
-      if (enabled("rigid-motion")) content.moving.position.x = -1.25 + Math.sin(animationTime) * 0.5;
-      if (enabled("dynamic-light")) {
-        const azimuth = animationTime * 0.2;
-        content.scene.physical_environment.setSun(
-          [Math.cos(azimuth) * 0.5, Math.sqrt(0.75), Math.sin(azimuth) * 0.5],
-          [1.474, 1.8504, 1.91198]
-        );
-      }
-      orbit.update();
+    try {
+      pacing?.raf(now);
+    } catch (error) {
+      fail(error);
+      return;
     }
-    const before = renderer.frame_count;
-    renderer.render(content.scene, camera, delta);
-    awaitingFrame = renderer.frame_count === before;
-    if (capturePending && renderer.devtools.captureState === "finalized") {
+    if (
+      capturePending &&
+      (renderer.devtools.captureState === "finalized" || renderer.devtools.captureState === "partial")
+    ) {
       const capture = renderer.devtools.captureDocument();
       const rows = [];
       for (let scope = 229; scope <= 243; scope++) {
-        const values = capture.frames
-          .map((frame) =>
-            frame.timings
-              .filter((timing) => timing.scopeId === scope && timing.status === "available")
-              .reduce((total, timing) => total + timing.durationMs!, 0)
-          )
-          .sort((a, b) => a - b);
-        const p50 = values[Math.ceil(values.length * 0.5) - 1],
-          p95 = values[Math.ceil(values.length * 0.95) - 1];
+        const values: number[] = [];
+        for (const frame of capture.frames) {
+          const samples = frame.timings.filter((timing) => timing.scopeId === scope);
+          if (
+            samples.length &&
+            samples.every((sample) => sample.status === "available" && sample.durationMs !== null)
+          ) {
+            values.push(samples.reduce((sum, sample) => sum + sample.durationMs!, 0));
+          }
+        }
+        values.sort((a, b) => a - b);
+        const p50 = values[Math.ceil(values.length * 0.5) - 1];
+        const p95 = values[Math.ceil(values.length * 0.95) - 1];
         rows.push(
-          `${renderer.devtools.catalog.scope(scope)!.name}: ${p50?.toFixed(3)} / ${p95?.toFixed(3)} ms`
+          `${renderer.devtools.catalog.scope(scope)!.name}: ${p50?.toFixed(3) ?? "--"} / ${p95?.toFixed(3) ?? "--"} ms (${values.length}/${capture.frames.length} valid)`
         );
       }
-      get("timings").textContent = "P50 / P95\n" + rows.join("\n");
+      timingText = renderer.devtools.captureState + " / P50 / P95\n" + rows.join("\n");
+      panel.invalidate();
       renderer.devtools.releaseCapture();
       renderer.devtools.setMode("off");
       capturePending = false;
-    }
-    if (now - lastStats > 1500) {
-      lastStats = now;
-      void renderer
-        .readSurfelGiDiagnostics(content.scene)
-        .then((value) => {
-          const evidence = value as ReturnType<Renderer["surfelGiEvidence"]>;
-          get("stats").textContent = JSON.stringify(
-            evidence === null
-              ? null
-              : {
-                  views: evidence.views,
-                  frames: evidence.frames,
-                  memoryBytes: evidence.memoryBytes,
-                  memoryScope: evidence.memoryScope,
-                  diagnostics: evidence.diagnostics,
-                  accountedBytes: evidence.resourceAccounting.totalBytes,
-                  accountedPeak: evidence.resourceAccounting.peakBytes
-                },
-            null,
-            2
-          );
-        })
-        .catch(fail);
+      completeCapture?.();
+      completeCapture = undefined;
+    } else if (capturePending && renderer.devtools.captureState === null) {
+      timingText = "Capture was released through another control. No timing result retained.";
+      capturePending = false;
+      completeCapture?.();
+      completeCapture = undefined;
+      panel.invalidate();
     }
   }
-  requestAnimationFrame(frame);
+  if (ready && !disposed) frameId = requestAnimationFrame(frame);
 }
 Object.assign(window, {
   surfelGiDemo: {
@@ -223,11 +355,29 @@ Object.assign(window, {
       busy,
       disposed,
       frames: renderer.frame_count,
-      scene: get<HTMLSelectElement>("scene").value,
+      scene: sceneKind,
+      motion: { ...motion, sun: sky.dynamic },
+      panel: panel.stats,
+      camera: {
+        position: [...camera.position],
+        target: [...orbit.target],
+        matrix: Array.from(camera.worldMatrix)
+      },
+      lighting: content.scene.physical_environment.snapshot(),
+      gi: renderer.surfelGiSettings,
+      submission: renderer.frameSubmissionEvidence(),
+      error: panel.errorMessage,
       cache: renderer.surfelGiEvidence(content.scene),
       timings: readDevToolsFrames(renderer.devtools).length
     }),
     release
   }
 });
+window.addEventListener(
+  "pagehide",
+  () => {
+    void release().catch(fail);
+  },
+  { once: true }
+);
 void start().catch(fail);

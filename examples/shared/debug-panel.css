@@ -1,0 +1,285 @@
+/*! Tweakpane 4.0.5 / @tweakpane/core 2.0.5
+Copyright (c) 2016 cocopon <cocopon@me.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+/* Shared integrated palette: compact glass surface, scoped Tweakpane styling.
+ * Backdrop blur is limited to this panel; no animated filters or remote fonts. */
+.example-debug-panel {
+  box-sizing: border-box;
+  color-scheme: light;
+  position: fixed;
+  z-index: 20;
+  top: 16px;
+  right: 16px;
+  width: 312px;
+  max-width: calc(100% - 32px);
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid #ffffffb3;
+  border-radius: 12px;
+  background: linear-gradient(145deg, #f7fafbd4, #e8eef2b8);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow:
+    0 12px 36px #0c19242b,
+    0 2px 6px #0c192414,
+    inset 0 1px 0 #ffffffb3;
+  color: #24333d;
+  font:
+    13px/1.45 "Segoe UI",
+    system-ui,
+    sans-serif;
+  --tp-base-background-color: transparent;
+  --tp-base-border-radius: 0;
+  --tp-base-font-family: "Segoe UI", system-ui, sans-serif;
+  --tp-base-shadow-color: transparent;
+  --tp-container-background-color: transparent;
+  --tp-container-background-color-active: #ffffff5c;
+  --tp-container-background-color-focus: #ffffff80;
+  --tp-container-background-color-hover: #ffffff66;
+  --tp-container-foreground-color: #24333d;
+  --tp-container-horizontal-padding: 9px;
+  --tp-container-vertical-padding: 5px;
+  --tp-container-unit-size: 24px;
+  --tp-container-unit-spacing: 6px;
+  --tp-blade-value-width: 120px;
+  --tp-blade-border-radius: 5px;
+  --tp-label-foreground-color: #465661;
+  --tp-input-background-color: #ffffff70;
+  --tp-input-background-color-active: #d2e5df;
+  --tp-input-background-color-focus: #ffffffcf;
+  --tp-input-background-color-hover: #ffffffb3;
+  --tp-input-foreground-color: #24333d;
+  --tp-button-background-color: #ffffff66;
+  --tp-button-background-color-active: #c6dfd4;
+  --tp-button-background-color-focus: #d4e9df;
+  --tp-button-background-color-hover: #ffffffb3;
+  --tp-button-foreground-color: #34524a;
+  --tp-groove-foreground-color: #829f972e;
+  --tp-monitor-background-color: #ffffff70;
+  --tp-monitor-foreground-color: #228267;
+}
+.example-debug-panel * {
+  box-sizing: border-box;
+}
+.example-debug-panel [hidden] {
+  display: none !important;
+}
+.example-panel-header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 15px 15px 12px;
+  border-bottom: 1px solid #ffffff80;
+  background: linear-gradient(110deg, #ffffff45, transparent);
+}
+.example-panel-header h1 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.3px;
+}
+.example-panel-header span {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  color: #62747e;
+  line-height: 1.45;
+}
+.example-panel-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #7f96965c transparent;
+  padding-bottom: 6px;
+}
+.example-panel-actions {
+  display: flex;
+  gap: 6px;
+  padding: 10px 12px 8px;
+}
+.example-debug-panel .example-panel-actions button,
+.example-debug-panel .example-icon-button {
+  min-height: 26px;
+  padding: 3px 9px;
+  font: inherit;
+  font-size: 12px;
+  color: #4c626a;
+  border: 1px solid #ffffff91;
+  border-radius: 6px;
+  background: #ffffff42;
+  cursor: pointer;
+}
+.example-debug-panel .example-icon-button {
+  display: flex;
+  padding: 5px;
+  border-color: transparent;
+  background: transparent;
+}
+.example-icon-button svg {
+  width: 16px;
+  height: 16px;
+}
+.example-panel-actions button:hover,
+.example-icon-button:hover {
+  background: #ffffffa6;
+}
+.example-panel-actions button:focus-visible,
+.example-icon-button:focus-visible {
+  outline: 2px solid #27977a;
+  outline-offset: 2px;
+}
+.example-panel-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0 12px 10px;
+  padding: 8px 10px;
+  border: 1px solid #ffffff80;
+  border-radius: 7px;
+  background: #ffffff30;
+}
+.example-panel-metrics span {
+  display: block;
+  font-size: 11px;
+  color: #62747e;
+}
+.example-panel-metrics strong {
+  display: block;
+  margin-top: 2px;
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.example-pane {
+  padding: 0 8px;
+}
+.example-debug-panel .example-pane-root {
+  font-size: 13px;
+}
+.example-panel-section {
+  margin-bottom: 7px;
+  border: 1px solid #ffffff75;
+  border-radius: 8px;
+  background: #ffffff24;
+  overflow: hidden;
+}
+.example-panel-section > button {
+  min-height: 32px;
+  font-weight: 650;
+  letter-spacing: 0.1px;
+}
+.example-panel-subsection {
+  margin-top: 4px;
+  border-top: 1px solid #8ca59e26;
+}
+.example-panel-subsection > button {
+  min-height: 28px;
+  color: #61716f;
+}
+.example-setting > :first-child {
+  padding-left: 1px;
+  padding-right: 7px;
+}
+.example-setting input,
+.example-setting select {
+  font-variant-numeric: tabular-nums;
+}
+.example-setting-select > :last-child {
+  width: 156px;
+}
+.example-setting-boolean > :last-child {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  height: 24px;
+}
+.example-debug-panel .example-toggle {
+  width: 30px;
+}
+.example-debug-panel .example-toggle-track {
+  position: relative;
+  width: 30px;
+  height: 16px;
+  margin: 4px 0;
+  border-radius: 10px;
+  background: #8093915c;
+  box-shadow: inset 0 1px 2px #20352e14;
+}
+.example-debug-panel .example-toggle-track svg {
+  display: none;
+}
+.example-toggle-track::after {
+  content: "";
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  top: 2px;
+  left: 2px;
+  border-radius: 50%;
+  background: #ffffffed;
+  box-shadow: 0 1px 3px #172e2933;
+}
+.example-debug-panel .example-toggle input:checked + .example-toggle-track {
+  background: #329679;
+}
+.example-toggle input:checked + .example-toggle-track::after {
+  transform: translateX(14px);
+}
+.example-toggle input:focus-visible + .example-toggle-track {
+  outline: 2px solid #27977a;
+  outline-offset: 3px;
+}
+.example-panel-note {
+  margin: 6px 11px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #61747c;
+}
+.example-panel-output {
+  max-height: 260px;
+  margin: 8px 10px 10px;
+  padding: 8px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid #ffffff80;
+  border-radius: 6px;
+  background: #ffffff45;
+  color: #405861;
+  font:
+    12px/1.55 Consolas,
+    monospace;
+}
+.example-panel-error {
+  margin: 10px 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #a13f3f;
+  font-size: 12px;
+}
+.example-panel-error:empty {
+  display: none;
+}

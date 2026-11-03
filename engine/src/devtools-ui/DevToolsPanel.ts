@@ -10,7 +10,7 @@ import { streamExport, type ExportFileSink, type ExportWriteStats } from "./Expo
 const OFFLINE_BYTES = 32 * 1024 * 1024;
 
 const STYLE = `
-@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap");
+
 
 :host([hidden]) { display: none !important; }
 
@@ -57,19 +57,19 @@ const STYLE = `
   flex-direction: column;
   color: var(--text-main);
   background: var(--bg-panel);
-  backdrop-filter: blur(28px) saturate(190%);
-  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--border-glass);
-  border-radius: 16px;
+  border-radius: 8px;
   box-shadow: var(--shadow-panel);
-  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: "Segoe UI", sans-serif;
   font-size: 13px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   width: min(1100px, calc(100vw - 32px));
   max-width: calc(100vw - 32px);
-  min-width: 320px;
+  min-width: min(320px, calc(100vw - 32px));
   height: min(780px, calc(100vh - 48px));
   max-height: calc(100vh - 48px);
   overflow: hidden;
@@ -112,67 +112,6 @@ const STYLE = `
 
   --scrollbar-thumb: rgba(255, 255, 255, 0.18);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.35);
-}
-
-:host([minimized]) .layout,
-:host([minimized]) .macro-frame-strip,
-:host([minimized]) footer {
-  display: none !important;
-}
-
-/* Mini HUD 监控模式：极小占用，防遮挡画面 */
-:host([data-mode="mini"]) {
-  width: 320px !important;
-  height: auto !important;
-  max-height: 290px !important;
-  border-radius: 14px;
-  box-shadow: 0 16px 40px -8px rgba(0, 0, 0, 0.28);
-  margin-left: auto;
-}
-:host([data-mode="mini"]) header .toolbar select,
-:host([data-mode="mini"]) header .toolbar input,
-:host([data-mode="mini"]) header .toolbar details,
-:host([data-mode="mini"]) header .toolbar button[data-action="Export JSON"],
-:host([data-mode="mini"]) header .toolbar button[data-action="Capture"] {
-  display: none !important;
-}
-:host([data-mode="mini"]) .macro-frame-strip {
-  height: 44px;
-}
-:host([data-mode="mini"]) .strip-meta {
-  height: 18px;
-  padding: 0 10px;
-  font-size: 9.5px;
-}
-:host([data-mode="mini"]) .strip-meta .legend {
-  display: none;
-}
-:host([data-mode="mini"]) .strip-canvas-wrapper {
-  height: 26px;
-}
-:host([data-mode="mini"]) .layout main {
-  display: none !important;
-}
-:host([data-mode="mini"]) .layout aside {
-  width: 100% !important;
-  border-right: none;
-  padding: 8px 10px;
-  gap: 6px;
-}
-:host([data-mode="mini"]) .layout aside .controls-group,
-:host([data-mode="mini"]) .layout aside .rail-container,
-:host([data-mode="mini"]) .layout aside .section-title:nth-of-type(2),
-:host([data-mode="mini"]) .layout aside .section-title:nth-of-type(3) {
-  display: none !important;
-}
-:host([data-mode="mini"]) footer {
-  height: 26px;
-  padding: 0 10px;
-  font-size: 10px;
-}
-:host([data-mode="mini"]) footer .footer-right .spec-chip,
-:host([data-mode="mini"]) footer .footer-left .perf-chip {
-  display: none;
 }
 
 /* 全局极窄半透明药丸滚动条 */
@@ -226,7 +165,7 @@ header {
   color: var(--color-primary);
 }
 .brand .tag {
-  font-family: "JetBrains Mono", Consolas, monospace;
+  font-family: Consolas, monospace;
   font-size: 10px;
   font-weight: 600;
   padding: 2px 7px;
@@ -246,7 +185,7 @@ header {
 
 /* 按钮通用 */
 button, select, input {
-  font-family: "Inter", sans-serif;
+  font-family: "Segoe UI", sans-serif;
   font-size: 12px;
 }
 button {
@@ -322,7 +261,7 @@ select:focus, input:focus {
   align-items: center;
   justify-content: space-between;
   font-size: 11px;
-  font-family: "JetBrains Mono", Consolas, monospace;
+  font-family: Consolas, monospace;
   color: var(--text-subtle);
   border-bottom: 1px dashed var(--border-subtle);
   flex-shrink: 0;
@@ -365,7 +304,7 @@ select:focus, input:focus {
 
 /* 左侧控制与检查侧栏 (320px) */
 aside {
-  width: 320px;
+  width: 250px;
   background: rgba(255, 255, 255, 0.5);
   border-right: 1px solid var(--border-subtle);
   display: flex;
@@ -411,7 +350,7 @@ aside {
   color: var(--text-muted);
 }
 .stat-card .val {
-  font-family: "JetBrains Mono", Consolas, monospace;
+  font-family: Consolas, monospace;
   font-size: 14px;
   font-weight: 700;
   color: var(--text-main);
@@ -425,64 +364,6 @@ aside {
 .stat-card .hint {
   font-size: 9.5px;
   color: var(--text-subtle);
-}
-
-/* 胶囊开关组 (统一固定 86px 宽) */
-.controls-group {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-.control-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11.5px;
-}
-.control-label {
-  color: var(--text-muted);
-  font-weight: 500;
-}
-.pill-switch {
-  display: flex;
-  width: 86px;
-  height: 24px;
-  background: rgba(15, 23, 42, 0.06);
-  border: 1px solid var(--border-subtle);
-  border-radius: 9999px;
-  padding: 2px;
-  cursor: pointer;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.05);
-  flex-shrink: 0;
-}
-:host([data-theme="dark"]) .pill-switch {
-  background: rgba(0, 0, 0, 0.4);
-}
-.pill-opt {
-  flex: 1;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--text-muted);
-  border-radius: 9999px;
-  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-  border: none;
-  background: transparent;
-  padding: 0;
-  cursor: pointer;
-}
-.pill-opt.active {
-  background: var(--color-primary);
-  color: #ffffff;
-  box-shadow: 0 2px 8px var(--color-primary-glow);
-}
-.pill-opt.active.off-state {
-  background: var(--bg-hover);
-  color: var(--text-muted);
-  box-shadow: none;
 }
 
 /* 侧栏紧凑帧列表 (Frame Attempt Rail 填满剩余高度) */
@@ -1058,7 +939,7 @@ table {
   table-layout: fixed;
   border-collapse: collapse;
   font-size: 11.5px;
-  font-family: "JetBrains Mono", Consolas, monospace;
+  font-family: Consolas, monospace;
 }
 th, td {
   text-align: left;
@@ -1100,7 +981,7 @@ footer {
   height: 36px;
   padding: 0 16px;
   border-top: 1px solid var(--border-subtle);
-  font: 11px "JetBrains Mono", Consolas, monospace;
+  font: 11px Consolas, monospace;
   color: var(--text-subtle);
   display: flex;
   align-items: center;
@@ -1204,6 +1085,25 @@ footer {
   backdrop-filter: blur(12px);
   font-family: "JetBrains Mono", monospace;
 }
+header { flex-wrap: wrap; padding: 10px 14px; }
+.toolbar { gap: 6px; }
+header .toolbar { margin-left: auto; }
+header details { position: relative; }
+header details[open] { flex-basis: 100%; }
+header details label { display: inline-flex; align-items: center; gap: 6px; padding: 4px; }
+button { border-radius: 5px; box-shadow: none; }
+button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+@media (max-width: 700px) {
+  :host { height: min(720px, calc(100dvh - 32px)); }
+  .layout { flex-direction: column; overflow: auto; }
+  .layout aside { width: 100%; max-height: 220px; flex-shrink: 0; border-right: 0; border-bottom: 1px solid var(--border-subtle); }
+  .layout main { min-height: 280px; flex-shrink: 0; }
+  .quick-stats-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .stat-card { min-width: 0; padding: 6px; }
+  .stat-card .val { font-size: 12px; overflow-wrap: anywhere; }
+  header .toolbar { margin-left: 0; }
+}
+
 `;
 
 /** Disposable view caches only. Runtime owns frames, Capture, controls and resource observations. */
@@ -1255,6 +1155,19 @@ export class DevToolsPanel {
   private timelinePanX = 0;
   private isDraggingTimeline = false;
   private dragStartX = 0;
+  private readonly timelineMove = (event: MouseEvent): void => {
+    if (this.disposed || !this.visible || document.hidden || !this.element.isConnected) {
+      return;
+    }
+    if (this.isDraggingTimeline) {
+      this.timelinePanX = event.clientX - this.dragStartX;
+      this.dirty = true;
+    }
+    this.handleTimelineHover(event);
+  };
+  private readonly timelineUp = (): void => {
+    this.isDraggingTimeline = false;
+  };
   private activeHighlightScopeId: string | null = null;
   private renderedScopeBoxes: Array<{
     id: string;
@@ -1312,7 +1225,7 @@ export class DevToolsPanel {
     const header = this.node("header");
     const brand = this.node("div");
     brand.className = "brand";
-    brand.innerHTML = `<span>EEngine</span><span class="accent">/</span><span>Tools</span><span class="tag">NEXT V4</span>`;
+    brand.innerHTML = `<span>EEngine</span><span class="accent">/</span><span>DevTools</span>`;
     header.append(brand);
 
     const toolbar = this.node("div");
@@ -1377,24 +1290,17 @@ export class DevToolsPanel {
     );
     captureBtn.className = "primary";
 
-    const themeBtn = this.button("◐ Theme", () => {
+    const themeBtn = this.button("Theme", () => {
       const current = this.element.getAttribute("data-theme") || "light";
       const next = current === "light" ? "dark" : "light";
       this.element.setAttribute("data-theme", next);
       this.dirty = true;
     });
 
-    const modeBtn = this.button("🗕 Mini", () => {
-      const isMini = this.getMode() === "mini";
-      this.setMode(isMini ? "full" : "mini");
-      modeBtn.textContent = isMini ? "🗕 Mini" : "🗖 Full";
-    });
-    modeBtn.title = "Toggle Mini HUD mode to prevent occluding scene";
-
-    const hideBtn = this.button("✕", () => {
+    const hideBtn = this.button("Close", () => {
       this.setVisible(false);
     });
-    hideBtn.title = "Hide DevTools (collapse to floating pill button)";
+    hideBtn.title = "Close DevTools; reopen from the launcher";
 
     toolbar.append(
       profile,
@@ -1403,7 +1309,6 @@ export class DevToolsPanel {
       captureBtn,
       this.button("Export JSON", () => this.download()),
       themeBtn,
-      modeBtn,
       hideBtn
     );
     header.append(toolbar);
@@ -1434,10 +1339,12 @@ export class DevToolsPanel {
     const layout = this.node("div");
     layout.className = "layout";
 
-    // 3.1 左侧侧边栏 (KPI看板 + 控制开关 + 帧列表)
+    // Frame statistics and selection; effect settings belong to the host.
     const aside = this.node("aside");
 
-    aside.append(this.node("div", "CURRENT ATTEMPT STATS"));
+    const statsTitle = this.node("div", "Selected attempt");
+    statsTitle.className = "section-title";
+    aside.append(statsTitle);
     const statsGrid = this.node("div");
     statsGrid.className = "quick-stats-grid";
 
@@ -1452,7 +1359,7 @@ export class DevToolsPanel {
       return { card, val };
     };
 
-    const cpuCard = createStatCard("CPU Encode");
+    const cpuCard = createStatCard("Attempt wall");
     const gpuCard = createStatCard("GPU Scope Sum", true);
     const subCard = createStatCard("Submission");
     const covCard = createStatCard("Coverage");
@@ -1465,15 +1372,10 @@ export class DevToolsPanel {
     statsGrid.append(cpuCard.card, gpuCard.card, subCard.card, covCard.card);
     aside.append(statsGrid);
 
-    // 侧栏中的管线特征开关
-    aside.append(this.node("div", "PIPELINE FEATURE CONTROLS"));
-    const controlsContainer = this.node("div");
-    controlsContainer.className = "controls-group";
-    this.buildControlsList(controlsContainer);
-    aside.append(controlsContainer);
-
     // 侧栏中的紧凑帧选择器
-    aside.append(this.node("div", "FRAME ATTEMPT RAIL"));
+    const railTitle = this.node("div", "Frame attempts");
+    railTitle.className = "section-title";
+    aside.append(railTitle);
     const railBox = this.node("div");
     railBox.className = "rail-container";
 
@@ -1630,92 +1532,6 @@ export class DevToolsPanel {
     this.refresh();
   }
 
-  private buildControlsList(container: HTMLElement): void {
-    const features = [
-      { id: "ao", label: "AO pipeline" },
-      { id: "sssr", label: "SSSR pipeline" },
-      { id: "temporal", label: "TEMPORAL pipeline" },
-      { id: "hzb", label: "HZB pipeline" }
-    ] as const;
-
-    for (const feat of features) {
-      const row = this.node("div");
-      row.className = "control-row";
-      row.append(this.node("span", feat.label));
-
-      const pill = this.node("div");
-      pill.className = "pill-switch";
-
-      const onBtn = this.node("button", "ON");
-      onBtn.className = "pill-opt active";
-      onBtn.dataset.action = `${feat.label} ON`;
-      onBtn.onclick = () => {
-        onBtn.classList.add("active");
-        onBtn.classList.remove("off-state");
-        offBtn.classList.remove("active", "off-state");
-        this.request({ id: feat.id, value: true });
-      };
-
-      const offBtn = this.node("button", "OFF");
-      offBtn.className = "pill-opt";
-      offBtn.dataset.action = `${feat.label} OFF`;
-      offBtn.onclick = () => {
-        offBtn.classList.add("active", "off-state");
-        onBtn.classList.remove("active");
-        this.request({ id: feat.id, value: false });
-      };
-
-      pill.append(onBtn, offBtn);
-      row.append(pill);
-      container.append(row);
-    }
-
-    const scaleRow = this.node("div");
-    scaleRow.className = "control-row";
-    const scaleLabel = this.node("span", "Render Scale");
-    scaleLabel.className = "control-label";
-    scaleRow.append(scaleLabel);
-
-    const scalePill = this.node("div");
-    scalePill.className = "pill-switch";
-    const s1 = this.node("button", "1.0×");
-    s1.className = "pill-opt active";
-    s1.dataset.action = "Scale 1×";
-    s1.onclick = () => {
-      s1.classList.add("active");
-      s2.classList.remove("active");
-      this.request({ id: "renderScale", value: 1 });
-    };
-    const s2 = this.node("button", "0.75×");
-    s2.className = "pill-opt";
-    s2.dataset.action = "Scale 0.75×";
-    s2.onclick = () => {
-      s2.classList.add("active");
-      s1.classList.remove("active");
-      this.request({ id: "renderScale", value: 0.75 });
-    };
-    scalePill.append(s1, s2);
-    scaleRow.append(scalePill);
-    container.append(scaleRow);
-
-    const extraRow = this.node("div");
-    extraRow.style.display = "grid";
-    extraRow.style.gridTemplateColumns = "1fr 1fr 1fr";
-    extraRow.style.gap = "4px";
-    extraRow.style.marginTop = "3px";
-    const b1 = this.button("VSM 64 pages", () => this.request({ id: "vsmBudget", value: 64 }));
-    b1.style.padding = "3px 2px";
-    b1.style.fontSize = "10px";
-    const b2 = this.button("Latency", () => this.request({ id: "admission", value: "latency" }));
-    b2.style.padding = "3px 2px";
-    b2.style.fontSize = "10px";
-    const b3 = this.button("Throughput", () => this.request({ id: "admission", value: "throughput" }));
-    b3.style.padding = "3px 2px";
-    b3.style.fontSize = "10px";
-    extraRow.append(b1, b2, b3);
-    container.append(extraRow);
-  }
-
   private setupTimelineGestures(): void {
     this.canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
@@ -1734,17 +1550,8 @@ export class DevToolsPanel {
       this.dragStartX = e.clientX - this.timelinePanX;
     });
 
-    window.addEventListener("mousemove", (e) => {
-      if (this.isDraggingTimeline) {
-        this.timelinePanX = e.clientX - this.dragStartX;
-        this.dirty = true;
-      }
-      this.handleTimelineHover(e);
-    });
-
-    window.addEventListener("mouseup", () => {
-      this.isDraggingTimeline = false;
-    });
+    window.addEventListener("mousemove", this.timelineMove);
+    window.addEventListener("mouseup", this.timelineUp);
   }
 
   private handleTimelineHover(e: MouseEvent): void {
@@ -1808,19 +1615,6 @@ export class DevToolsPanel {
     this.dirty = true;
   }
 
-  setMode(mode: "full" | "mini"): void {
-    if (mode === "mini") {
-      this.element.setAttribute("data-mode", "mini");
-    } else {
-      this.element.removeAttribute("data-mode");
-    }
-    this.dirty = true;
-  }
-
-  getMode(): "full" | "mini" {
-    return this.element.getAttribute("data-mode") === "mini" ? "mini" : "full";
-  }
-
   dispose(): void {
     if (this.disposed) {
       return;
@@ -1832,6 +1626,8 @@ export class DevToolsPanel {
     clearInterval(this.timer);
     this.unsubscribe();
     document.removeEventListener("visibilitychange", this.visibilityChanged);
+    window.removeEventListener("mousemove", this.timelineMove);
+    window.removeEventListener("mouseup", this.timelineUp);
     this.element.remove();
   }
 
@@ -1947,8 +1743,8 @@ export class DevToolsPanel {
       const dotClass = row.dropped
         ? "rail-status-dot dropped"
         : row.pending
-        ? "rail-status-dot pending"
-        : "rail-status-dot";
+          ? "rail-status-dot pending"
+          : "rail-status-dot";
 
       button.innerHTML = `
         <span class="rail-serial-tag">#${row.key.attemptSerial}</span>
@@ -1956,7 +1752,7 @@ export class DevToolsPanel {
           <span class="wall">wall ${this.ms(row.attemptWallMs)}</span>
           <span class="gpu">gpu ${this.ms(row.gpuScopeSumMs)}</span>
         </div>
-        <span class="${dotClass}" title="${row.dropped ? 'dropped' : row.pending ? 'pending' : 'ok'}"></span>
+        <span class="${dotClass}" title="${row.dropped ? "dropped" : row.pending ? "pending" : "ok"}"></span>
       `;
       this.rail.append(button);
     }
@@ -1987,7 +1783,10 @@ export class DevToolsPanel {
     } else if (this.tab === "Resources") {
       this.resources();
     } else if (frame) {
-      const headerTitle = this.node("h2", "Attempt " + frame.key.attemptSerial + " / epoch " + frame.key.deviceEpoch);
+      const headerTitle = this.node(
+        "h2",
+        "Attempt " + frame.key.attemptSerial + " / epoch " + frame.key.deviceEpoch
+      );
       headerTitle.style.margin = "0 0 4px 0";
       headerTitle.style.fontSize = "15px";
       headerTitle.style.fontWeight = "700";
@@ -2032,14 +1831,25 @@ export class DevToolsPanel {
       if (groups[this.tab]) {
         this.metrics(frame, groups[this.tab]!);
       }
+    } else if (!this.selected) {
+      this.content.append(
+        this.node("h2", "Inspect a frame"),
+        this.notice(
+          "Choose Live to collect samples, or Capture to retain a sequence. Select an attempt in the frame rail to inspect its timings and evidence. Effect settings remain in the example panel."
+        )
+      );
     }
 
     // 格式化更新底部状态栏
     const reservedMb = (state.capacities.reservedTypedArrayBytes / 1048576).toFixed(1);
     const budgetMb = (state.capacities.budgetBytes / 1048576).toFixed(1);
-    const pct = state.capacities.budgetBytes > 0
-      ? Math.min(100, (state.capacities.reservedTypedArrayBytes / state.capacities.budgetBytes) * 100).toFixed(0)
-      : "0";
+    const pct =
+      state.capacities.budgetBytes > 0
+        ? Math.min(
+            100,
+            (state.capacities.reservedTypedArrayBytes / state.capacities.budgetBytes) * 100
+          ).toFixed(0)
+        : "0";
     const epoch = frame ? frame.key.deviceEpoch : 0;
 
     this.footerEpochChip.innerHTML = `<span class="pulse-dot"></span><span>Epoch <span class="val">${epoch}</span></span>`;
@@ -2236,9 +2046,12 @@ export class DevToolsPanel {
       const isHighlighted = this.activeHighlightScopeId === scope.name;
 
       let color = isDark ? "#38bdf8" : "#2563eb";
-      if (scope.name.includes("Surface") || scope.name.includes("surface")) color = isDark ? "#fb923c" : "#ea580c";
-      else if (scope.name.includes("Visibility") || scope.name.includes("visibility")) color = isDark ? "#06b6d4" : "#0891b2";
-      else if (scope.name.includes("Present") || scope.name.includes("Background")) color = isDark ? "#4ade80" : "#16a34a";
+      if (scope.name.includes("Surface") || scope.name.includes("surface"))
+        color = isDark ? "#fb923c" : "#ea580c";
+      else if (scope.name.includes("Visibility") || scope.name.includes("visibility"))
+        color = isDark ? "#06b6d4" : "#0891b2";
+      else if (scope.name.includes("Present") || scope.name.includes("Background"))
+        color = isDark ? "#4ade80" : "#16a34a";
 
       ctx.fillStyle = color;
       if (this.activeHighlightScopeId && !isHighlighted) ctx.globalAlpha = 0.25;
@@ -2279,7 +2092,8 @@ export class DevToolsPanel {
 
   private renderRankings(frame: CapturedFrame): void {
     const gpu = frame.timings.filter(
-      (timing) => this.port.read.catalog.scope(timing.scopeId).domain === "gpu" && timing.status === "available"
+      (timing) =>
+        this.port.read.catalog.scope(timing.scopeId).domain === "gpu" && timing.status === "available"
     );
     const totalDuration = gpu.reduce((acc, cur) => acc + (cur.durationMs ?? 0), 0);
     const sorted = [...gpu].sort((a, b) => (b.durationMs ?? -1) - (a.durationMs ?? -1)).slice(0, 5);
@@ -2300,14 +2114,17 @@ export class DevToolsPanel {
 
     sorted.forEach((timing, idx) => {
       const scope = this.port.read.catalog.scope(timing.scopeId);
-      const percent = totalDuration > 0 ? (((timing.durationMs ?? 0) / totalDuration) * 100).toFixed(1) : "0.0";
+      const percent =
+        totalDuration > 0 ? (((timing.durationMs ?? 0) / totalDuration) * 100).toFixed(1) : "0.0";
       const item = this.node("div");
       item.className = "ranking-item";
 
       let color = "var(--color-geometry)";
       if (scope.name.includes("Surface") || scope.name.includes("surface")) color = "var(--color-surface)";
-      else if (scope.name.includes("Visibility") || scope.name.includes("visibility")) color = "var(--color-visibility)";
-      else if (scope.name.includes("Present") || scope.name.includes("Background")) color = "var(--color-post)";
+      else if (scope.name.includes("Visibility") || scope.name.includes("visibility"))
+        color = "var(--color-visibility)";
+      else if (scope.name.includes("Present") || scope.name.includes("Background"))
+        color = "var(--color-post)";
 
       item.innerHTML = `
         <div class="ranking-bar-bg" style="width: ${percent}%; background: ${color};"></div>
