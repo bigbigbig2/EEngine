@@ -32,21 +32,15 @@ const scene = {
   physicalEnvironment: true,
 };
 
-test("SCGI screen residual has a post-Surface producer and a next-frame GI consumer", () => {
-  const program = buildFrameProgram({ ...scene, surfaceCacheGi: true, surfaceCacheGiGather: true });
-  assert.ok(program.stages.indexOf("surface-cache-gi") < program.stages.indexOf("surface"));
-  assert.ok(program.stages.indexOf("surface-cache-gi-gather") > program.stages.indexOf("surface"));
-  const residual = program.facts.find((fact) => fact.product === "indirect-diffuse-residual");
-  assert.equal(residual.version, "history-role");
-  assert.deepEqual(residual.consumers, ["surface-cache-gi"]);
-  assert.deepEqual(residual.extent, [320, 180]);
-  const request = program.facts.find((fact) => fact.product === "gi-source-requests");
-  const preparation = program.facts.find((fact) => fact.product === "gi-source-preparation");
-  assert.equal(request.producer, "surface-cache-gi");
-  assert.deepEqual(request.consumers, ["surface"]);
-  assert.equal(preparation.producer, "surface");
-  assert.deepEqual(preparation.consumers, ["surface-cache-gi-gather"]);
-  assert.equal(preparation.domain, "gpu-work");
+test("Surfel GI publishes one full-rate diffuse product before Surface", () => {
+  const program = buildFrameProgram({ ...scene, surfelGi: true });
+  assert.ok(program.stages.indexOf("surfel-gi") < program.stages.indexOf("surface"));
+  const diffuse = program.facts.find((fact) => fact.product === "indirect-diffuse");
+  assert.equal(diffuse.version, "frame");
+  assert.equal(diffuse.format, "rgba16float");
+  assert.deepEqual(diffuse.consumers, ["surface"]);
+  assert.deepEqual(diffuse.extent, [640, 360]);
+  assert.equal(program.facts.some(fact => /residual|gi-source/.test(fact.product)), false);
 });
 
 test("Bloom upsamples each mip at its high input extent", () => {

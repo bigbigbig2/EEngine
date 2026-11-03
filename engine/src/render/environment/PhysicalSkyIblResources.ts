@@ -24,6 +24,7 @@ type SkySet = {
   readonly lutViews: readonly GPUTextureView[];
   readonly lutSampler: GPUSampler;
   readonly source: GPUTexture;
+  readonly radiance: GPUTextureView;
   readonly filtered: GPUTexture;
   readonly specular: GPUTextureView;
   readonly diffuseTexture: GPUTexture;
@@ -41,8 +42,8 @@ export class PhysicalSkyIblResources {
         this.mipPipeline,
         this.prefilterPipeline,
         this.dfgPipeline,
-        this.diffusePipeline,
-      ].map((pipeline) => pipeline.prepare()),
+        this.diffusePipeline
+      ].map((pipeline) => pipeline.prepare())
     );
   }
 
@@ -114,10 +115,20 @@ export class PhysicalSkyIblResources {
     this.dfgView = this.dfgTexture.createView();
   }
 
-  get views(): Readonly<{ specular: GPUTextureView; diffuse: GPUTextureView; dfg: GPUTextureView }> {
+  get views(): Readonly<{
+    radiance: GPUTextureView;
+    specular: GPUTextureView;
+    diffuse: GPUTextureView;
+    dfg: GPUTextureView;
+  }> {
     const selected = this.pending ?? this.active;
     if (selected === null) throw new Error("Physical sky IBL has no recorded generation");
-    return Object.freeze({ specular: selected.specular, diffuse: selected.diffuse, dfg: this.dfgView });
+    return Object.freeze({
+      radiance: selected.radiance,
+      specular: selected.specular,
+      diffuse: selected.diffuse,
+      dfg: this.dfgView
+    });
   }
   get specularTexture(): GPUTexture {
     const selected = this.pending ?? this.active;
@@ -185,7 +196,7 @@ export class PhysicalSkyIblResources {
       const group = this.device.createBindGroup({
         label,
         layout: pipeline.requirePrepared().getBindGroupLayout(0),
-        entries: resources.map((resource, binding) => ({ binding, resource })),
+        entries: resources.map((resource, binding) => ({ binding, resource }))
       });
       const pass = beginNativeComputePass(encoder, 136, { label });
       pass.setPipeline(pipeline.requirePrepared());
@@ -360,6 +371,7 @@ export class PhysicalSkyIblResources {
         lutViews,
         lutSampler,
         source,
+        radiance: source.createView(),
         filtered,
         specular: filtered.createView(),
         diffuseTexture,

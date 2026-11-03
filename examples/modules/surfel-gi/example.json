@@ -1,0 +1,6 @@
+{
+  "id": "surfel-gi",
+  "title": "Surfel GI V2 / Sparse Transport",
+  "description": "WebGIYA donor core, procedural Cornell/interior/thin geometry, Physical Sun, guided surfel sampling and radial visibility.",
+  "tags": ["module", "surfel-gi", "gi", "webgpu"]
+}

@@ -675,7 +675,6 @@ function compileSceneGraph(
   let reflectionSurface = -1;
   let reflectionCapture = -1;
   let nativeHdr = -1;
-  let giResidual: ResourceId | undefined;
   let reactive = -1;
   let seed = -1;
   let identity = -1;
@@ -704,14 +703,12 @@ function compileSceneGraph(
     );
   }
   let giField: ResourceId | undefined;
-  let giRequests: ResourceId | undefined;
-  let giPreparation: ResourceId | undefined;
-  if (request.surfaceCacheGi) {
-    const gi = graph.withStage("surface-cache-gi", "SCGI", () =>
-      graph.add("SCGI/world transport and directional field", nativeFrame, (data, resources, context) => {
+  if (request.surfelGi) {
+    const gi = graph.withStage("surfel-gi", "SurfelGI", () =>
+      graph.add("SurfelGI/cache update and screen resolve", nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
-        frame.scgi!.owner.encode(
-          frame.scgi!,
+        frame.surfelGi!.owner.encode(
+          frame.surfelGi!,
           frame.job,
           resolveTextureView(resources.get(result.frame.visibilityKey))
         );
@@ -741,88 +738,18 @@ function compileSceneGraph(
     if (vtFeedback !== undefined) {
       vtFeedback = gi.write(vtFeedback);
     }
-    // Imported compound products keep topology independent of segment count.
-    // Their existing owners retain all physical buffers; the graph records
-    // the complete macro dependency, including late-bound history roles.
-    gi.write(
-      graph.import_resource(
-        "SCGI/query scene and delayed working-set feedback",
-        { kind: "imported" },
-        bind("scgi-query", (bindings) => bindings.scgi!.query)
-      )
-    );
-    gi.read(
-      graph.import_resource(
-        "SCGI/previous numeric and immutable field",
-        { kind: "imported" },
-        bind("scgi-history", (bindings) => ({
-          numeric: bindings.scgi!.transaction.publication.previousNumeric,
-          field: bindings.scgi!.transaction.publication.previousWorldField,
-          receivers: bindings.scgi!.transaction.publication.previousReceiverSnapshot
-        }))
-      )
-    );
-    if (request.surfaceCacheGiGather) {
-      giRequests = gi.write(
-        graph.import_resource(
-          "SCGI/exact source requests and direction mapping",
-          { kind: "imported" },
-          bind("scgi-gather-requests", (bindings) => bindings.scgi!.gather!.owner.work)
-        )
-      );
-      gi.read(
-        graph.import_resource(
-          "SCGI/previous independent residual and probe history",
-          { kind: "imported" },
-          bind("scgi-gather-previous", (bindings) => ({
-            probes: bindings.scgi!.gather!.previous,
-            residual: bindings.scgi!.gather!.previousResidual
-          }))
-        )
-      );
-      giResidual = gi.write(
-        graph.import_resource(
-          "SCGI/current reprojected signed residual",
-          { kind: "imported" },
-          bind("scgi-gather-current", (bindings) => bindings.scgi!.gather!.residual)
-        )
-      );
-    }
-    const giWorld = graph.import_resource(
-      "SCGI/ordered topology and current numeric state",
+    const cache = graph.import_resource(
+      "SurfelGI/persistent pool grid and lifecycle",
       { kind: "imported" },
-      bind("scgi-world", (bindings) => bindings.scgi!.transaction.publication.world)
+      bind("surfel-gi-cache", (bindings) => bindings.surfelGi!.state)
     );
-    gi.read(giWorld);
-    gi.write(giWorld);
-    gi.write(
-      graph.import_resource(
-        "SCGI/next immutable numeric role",
-        { kind: "imported" },
-        bind("scgi-next-numeric", (bindings) => bindings.scgi!.transaction.publication.candidateNumeric)
-      )
-    );
-    gi.write(
-      graph.import_resource(
-        "SCGI/private scratch anchors and cache arguments",
-        { kind: "imported" },
-        bind("scgi-scratch", (bindings) => ({
-          scratch: bindings.scgi!.transaction.publication.privateScratch,
-          anchors: bindings.scgi!.transaction.publication.anchors,
-          supportIndex: bindings.scgi!.transaction.publication.supportIndex,
-          cacheArguments: bindings.scgi!.transaction.publication.queryBatch,
-          transport: bindings.scgi!.owner.graphWork(bindings.scgi!)
-        }))
-      )
-    );
+    gi.read(cache);
+    gi.write(cache);
     giField = gi.write(
       graph.import_resource(
-        "SCGI/directional field",
+        "SurfelGI/full-resolution indirect diffuse",
         { kind: "imported" },
-        bind("scgi-field", (bindings) => ({
-          field: bindings.scgi!.transaction.publication.candidateWorldField,
-          receivers: bindings.scgi!.transaction.publication.receiverSnapshot
-        }))
+        bind("surfel-gi-diffuse", (bindings) => bindings.surfelGi!.diffuse)
       )
     );
   }
@@ -845,10 +772,7 @@ function compileSceneGraph(
           {
             binding: 2,
             resource: {
-              buffer:
-                frame.scgi == null
-                  ? (resources.get(clusters!.lookup) as GPUBuffer)
-                  : frame.finalPixelLighting!.nativeBuffer
+              buffer: resources.get(clusters!.lookup) as GPUBuffer
             }
           },
           { binding: 9, resource: { buffer: resources.get(lightingRanges!) as GPUBuffer } },
@@ -887,18 +811,11 @@ function compileSceneGraph(
           );
         }
       }
+      if (giField !== undefined) {
+        entries.push({ binding: 17, resource: frame.surfelGi!.screen.diffuseView });
+      }
       owners.surface.prepareFrameNow({
-        scgi:
-          frame.scgi == null
-            ? undefined
-            : {
-                publication: frame.scgi.transaction.publication,
-                lighting: frame.finalPixelLighting!,
-                command: context.encoder as GPUCommandContext,
-                debug: frame.scgi.settings.debug,
-                lightingChanged: frame.scgi.lightingChanged,
-                gather: frame.scgi.gather
-              },
+        giDebug: frame.surfelGi != null && frame.surfelGi.settings.debug !== "off",
         virtualFeedback: frame.virtualTextures?.frameFeedback,
         width: request.internalWidth,
         height: request.internalHeight,
@@ -953,22 +870,6 @@ function compileSceneGraph(
       }
     })
   );
-  if (request.surfaceCacheGi) {
-    native.write(
-      graph.import_resource(
-        "SCGI/Native complete directory window",
-        { kind: "imported" },
-        bind("scgi-native-directory", (bindings) => bindings.finalPixelLighting!.nativeBuffer)
-      )
-    );
-    native.write(lightingRanges!);
-  }
-  if (giRequests !== undefined) {
-    // Native consumes GPU requests and drains each physical window into the
-    // same GI-owned publication before its directory is reused.
-    native.read(giRequests);
-    giPreparation = native.write(giRequests);
-  }
   for (const resource of vtResources) {
     native.read(resource);
   }
@@ -997,7 +898,6 @@ function compileSceneGraph(
     vsmContentVersion,
     lightingRanges,
     giField,
-    giResidual,
     physicalEnvironmentSun,
     atmosphereEnvironment,
     virtualMetadata,
@@ -1033,54 +933,6 @@ function compileSceneGraph(
   reactive = native.write(seedProducts.response);
   seed = native.write(seedProducts.seed);
   identity = native.write(seedProducts.identity);
-  if (request.surfaceCacheGiGather) {
-    const gatherHdr = nativeHdr;
-    const gather = graph.withStage("surface-cache-gi-gather", "SCGI", () =>
-      graph.add("SCGI/surface-cache-gi-gather", nativeFrame, (data, resources) => {
-        const frame = data.bindings;
-        frame.scgi!.owner.encodeGather(frame.scgi!);
-        const output = resources.get(gatherHdr) as GPUTexture & { gpu_texture?: GPUTexture };
-        frame.scgi!.gather!.owner.encodeDebug(
-          frame.scgi!.gather!,
-          output.gpu_texture ?? output,
-          resources.get(gpuPreviousExposure) as GPUBuffer
-        );
-      })
-    );
-    gather.read(nativeHdr);
-    gather.read(gpuPreviousExposure);
-    gather.read(giField!);
-    gather.read(giPreparation!);
-    gather.read(result.frame.visibilityKey);
-    gather.read(result.frame.meshletWork.records);
-    gather.read(result.frame.frameInstances);
-    gather.read(result.frame.frameGeometry);
-    gather.read(vertexPayload);
-    gather.read(lightRecords!);
-    for (const resource of [
-      ...vtResources,
-      virtualMetadata,
-      ...(virtualBanks ?? []),
-      physicalEnvironmentSun,
-      atmosphereEnvironment
-    ]) {
-      if (resource !== undefined && resource !== null) {
-        gather.read(resource);
-      }
-    }
-    if (vtFeedback !== undefined) {
-      vtFeedback = gather.write(vtFeedback);
-    }
-    gather.write(
-      graph.import_resource(
-        "SCGI/next signed residual probe history and source",
-        { kind: "imported" },
-        bind("scgi-gather-next", (bindings) => bindings.scgi!.gather!)
-      )
-    );
-    gather.make_side_effect();
-    nativeHdr = gather.write(nativeHdr);
-  }
   if (vtFeedback !== undefined) {
     const finish = graph.withStage("surface", "VirtualTexture", () =>
       graph.add("VT/feedback finalize and delayed readback", nativeFrame, (data, _resources, context) => {

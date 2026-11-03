@@ -14,6 +14,7 @@ import { encodeGpuTextureRef } from "../../.test-dist/gpu/GpuTextureRefAbi.js";
 import { ChangeSignal, Signal } from "../../.test-dist/core/Signal.js";
 import { Color } from "../../.test-dist/core/Color.js";
 import { LinearModifier } from "../../.test-dist/material/LinearModifier.js";
+import { planWorldRayMaterials } from "../../.test-dist/render/rayquery/WorldRayMaterial.js";
 import { fixtureImageSource } from "../oracle/texture-fixture.mjs";
 
 globalThis.GPUShaderStage = { COMPUTE: 4, FRAGMENT: 2, VERTEX: 1 };
@@ -21,29 +22,51 @@ globalThis.GPUBufferUsage = { STORAGE: 128, UNIFORM: 64, COPY_DST: 8, COPY_SRC: 
 const { GpuNativeMaterialScene } = await import("../../.test-dist/gpu/GpuNativeMaterialScene.js");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-test("native scene query snapshot survives scene retirement until its final fence", async () => {
+test("native GI snapshot survives scene retirement until its final fence", async () => {
   const f = fixture();
   let textureReferences = 0;
   f.graphics.texture_residency.retainQuery = () => {
     textureReferences++;
     let valid = true;
     return {
-      get valid() { return valid; },
-      release() { if (valid) { valid = false; textureReferences--; } },
+      get valid() {
+        return valid;
+      },
+      release() {
+        if (valid) {
+          valid = false;
+          textureReferences--;
+        }
+      }
     };
   };
   const material = new StandardMaterial();
   const upload = f.command();
-  const scene = new GpuNativeMaterialScene(f.graphics, [{ materialSlot: 0, material,
-    graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
-    textureBindingSetId: 0, textureRefs: new Map(),
-  }], () => [{ id: 0, generation: 1, textureBanks: [] }],
-  new Map(), new Map(), upload, true, false);
+  const scene = new GpuNativeMaterialScene(
+    f.graphics,
+    [
+      {
+        materialSlot: 0,
+        material,
+        graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
+        textureBindingSetId: 0,
+        textureRefs: new Map()
+      }
+    ],
+    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
+    new Map(),
+    new Map(),
+    upload,
+    true,
+    false,
+    "off",
+    true
+  );
   await scene.ready;
-  assert.throws(() => scene.retainQuery(), /prepared or committed/);
+  assert.throws(() => scene.retainGi(f.command()), /prepared or committed/);
   upload.onBeforeFinish.send1(upload);
   upload.onFinished.send1(upload);
-  const query = scene.retainQuery();
+  const query = scene.retainGi(f.command());
   assert.equal(query.isCurrent(f.command()), true);
   assert.equal(textureReferences, 1);
   const retired = f.command();
@@ -51,9 +74,9 @@ test("native scene query snapshot survives scene retirement until its final fenc
   retired.onFinished.send1(retired);
   await tick();
   assert.equal(query.valid, true);
-  assert.equal(query.isCurrent(f.command()), false, "retention does not mean current scene truth");
+  assert.equal(query.isCurrent(f.command()), false);
   assert.ok(f.buffers.every((buffer) => !buffer.destroyed));
-  assert.throws(() => scene.retainQuery(), /live scene/);
+  assert.throws(() => scene.retainGi(f.command()), /live scene/);
   await query.releaseAfter(Promise.resolve());
   assert.equal(textureReferences, 0);
   assert.equal(query.valid, false);
@@ -61,61 +84,87 @@ test("native scene query snapshot survives scene retirement until its final fenc
   f.registry.destroy();
 });
 
-test("query projection demand follows native candidate commit/abort and preserves custom numeric inputs", async () => {
+test("GI projection uses exact prepared values across late edits, abort and retry", async () => {
   const f = fixture();
+  f.graphics.texture_residency.retainQuery = () => ({ valid: true, release() {} });
   const material = new StandardMaterial();
-  material.appearance_inputs.set("queryEmission", [2, 3, 4]);
+  material.appearance_inputs.set("diffuse", [0.2, 0.3, 0.4]);
+  material.appearance_inputs.set("ignoredEmission", [2, 3, 4]);
   const graph = new AppearanceGraphBuilder();
-  graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
-  graph.output("emissive", graph.input("queryEmission", 3, "dynamic"));
+  graph.output("baseColor", graph.input("diffuse", 3, "dynamic"));
+  graph.output("emissive", graph.input("ignoredEmission", 3, "dynamic"));
   const upload = f.command();
-  const scene = new GpuNativeMaterialScene(f.graphics, [{ materialSlot: 0, material,
-    graph: compileAppearanceGraph(graph.build()), textureBindingSetId: 0, textureRefs: new Map(),
-  }], () => [{ id: 0, generation: 1, textureBanks: [] }],
-  new Map(), new Map(), upload, true, false);
+  const scene = new GpuNativeMaterialScene(
+    f.graphics,
+    [
+      {
+        materialSlot: 0,
+        material,
+        graph: compileAppearanceGraph(graph.build()),
+        textureBindingSetId: 0,
+        textureRefs: new Map()
+      }
+    ],
+    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
+    new Map(),
+    new Map(),
+    upload,
+    true,
+    false
+  );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
   upload.onFinished.send1(upload);
-  assert.equal(scene.active.queryMaterials.length, 0);
-  scene.setQueryProjectionEnabled(true);
+  assert.equal(scene.active.giMaterials.length, 0);
+  scene.setSurfelGiEnabled(true);
   assert.equal(scene.canPrepareFrame(), false);
   await tick();
   assert.equal(scene.canPrepareFrame(), true);
   const candidate = scene.candidate;
-  const projected = candidate.queryMaterials[0];
-  assert.deepEqual(Object.keys(projected.binding.program.outputs), ["baseColor", "emissive"]);
-  const slot = projected.binding.program.inputs.findIndex((input) => input.name === "queryEmission");
-  const offset = projected.binding.program.constants.length + 2 + slot * 4;
-  assert.deepEqual([...projected.constants.subarray(offset, offset + 3)], [2, 3, 4]);
+  const projected = candidate.giMaterials[0];
+  assert.deepEqual(Object.keys(projected.binding.program.outputs), ["baseColor"]);
+  assert.equal(
+    projected.binding.program.inputs.some((input) => input.name === "ignoredEmission"),
+    false
+  );
+  const slot = projected.binding.program.inputs.findIndex((input) => input.name === "diffuse");
+  const offset = projected.binding.program.constants.length + slot * 4;
+  const expected = [0.2, 0.3, 0.4].map(Math.fround);
+  assert.deepEqual([...projected.constants.subarray(offset, offset + 3)], expected);
   const aborted = f.command();
   scene.prepareFrame(aborted);
-  f.graphics.texture_residency.retainQuery = () => ({ valid: true, release() {} });
-  assert.throws(() => scene.retainQuery(), /native frame command/);
-  assert.throws(() => scene.retainQuery(f.command()), /native frame command/);
-  const candidateLease = scene.retainQuery(aborted);
-  assert.equal(candidateLease.revision, candidate.revision);
-  assert.equal(candidateLease.isCurrent(aborted), true);
-  assert.equal(candidateLease.isCurrent(f.command()), false);
-  candidateLease.release();
+  assert.throws(() => scene.retainGi(f.command()), /native frame command/);
+  material.appearance_inputs.set("diffuse", [0.7, 0.8, 0.9]);
+  const lease = scene.retainGi(aborted);
+  assert.equal(lease.materials[0], projected, "late authored edits cannot contaminate a selected snapshot");
+  assert.equal(lease.isCurrent(aborted), true);
+  assert.equal(lease.isCurrent(f.command()), false);
+  lease.release();
   aborted.onAborted.send1(aborted);
-  assert.equal(scene.active.queryMaterials.length, 0);
-  assert.equal(scene.candidate, candidate);
+  assert.equal(scene.active.giMaterials.length, 0);
+  scene.canPrepareFrame();
+  await tick();
+  const replacement = scene.candidate;
+  assert.deepEqual([...projected.constants.subarray(offset, offset + 3)], expected);
+  assert.deepEqual(
+    [...replacement.giMaterials[0].constants.subarray(offset, offset + 3)],
+    [0.7, 0.8, 0.9].map(Math.fround)
+  );
   const commit = f.command();
   scene.prepareFrame(commit);
   commit.onFinished.send1(commit);
-  assert.equal(scene.active.queryMaterials[0], projected);
-  material.appearance_inputs.set("queryEmission", [7, 8, 9]);
-  scene.canPrepareFrame();
-  await tick();
-  assert.deepEqual([...projected.constants.subarray(offset, offset + 3)], [2, 3, 4],
-    "old query numeric data remains immutable");
-  assert.deepEqual([...scene.candidate.queryMaterials[0].constants.subarray(offset, offset + 3)], [7, 8, 9]);
+  assert.equal(scene.active, replacement);
+  const retained = scene.retainGi(f.command());
+  const plan = planWorldRayMaterials(retained.materials);
+  assert.match(plan.source, /native_material_constant\(base,/);
+  retained.release();
   scene.destroy();
   f.registry.destroy();
 });
 
-test("query camera semantics remain view dependent even under a geometry input domain", async () => {
+test("view-dependent coverage remains raster truth but is explicitly rejected by world GI", async () => {
   const f = fixture();
+  f.graphics.texture_residency.retainQuery = () => ({ valid: true, release() {} });
   const material = new StandardMaterial();
   material.transparency_mode = TransparencyMode.AlphaTested;
   const graph = new AppearanceGraphBuilder();
@@ -123,18 +172,33 @@ test("query camera semantics remain view dependent even under a geometry input d
   graph.output("baseColor", camera);
   graph.output("alpha", graph.swizzle(camera, [0]));
   const upload = f.command();
-  const scene = new GpuNativeMaterialScene(f.graphics, [{ materialSlot: 0, material,
-    graph: compileAppearanceGraph(graph.build()), textureBindingSetId: 0, textureRefs: new Map(),
-  }], () => [{ id: 0, generation: 1, textureBanks: [] }],
-  new Map(), new Map(), upload, true, false);
+  const scene = new GpuNativeMaterialScene(
+    f.graphics,
+    [
+      {
+        materialSlot: 0,
+        material,
+        graph: compileAppearanceGraph(graph.build()),
+        textureBindingSetId: 0,
+        textureRefs: new Map()
+      }
+    ],
+    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
+    new Map(),
+    new Map(),
+    upload,
+    true,
+    false,
+    "off",
+    true
+  );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
   upload.onFinished.send1(upload);
-  scene.setQueryProjectionEnabled(true);
-  scene.canPrepareFrame();
-  await tick();
-  assert.equal(scene.candidate.queryMaterials[0].viewDependent, true);
-  assert.equal(scene.candidate.viewDependentCoverage, true);
+  assert.equal(scene.viewDependentCoverage, true);
+  const lease = scene.retainGi(f.command());
+  assert.throws(() => planWorldRayMaterials(lease.materials), /cameraPosition.*explicit hit semantic/);
+  lease.release();
   scene.destroy();
   f.registry.destroy();
 });
@@ -145,13 +209,22 @@ test("initial native reflection output is ready without an off-to-on candidate r
   const upload = f.command();
   const scene = new GpuNativeMaterialScene(
     f.graphics,
-    [{
-      materialSlot: 0, material,
-      graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
-      textureBindingSetId: 0, textureRefs: new Map(),
-    }],
-    () => [{ id: 0, generation: 1, textureBanks: [] }],
-    new Map(), new Map(), upload, true, false, "base-coat",
+    [
+      {
+        materialSlot: 0,
+        material,
+        graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
+        textureBindingSetId: 0,
+        textureRefs: new Map()
+      }
+    ],
+    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
+    new Map(),
+    new Map(),
+    upload,
+    true,
+    false,
+    "base-coat"
   );
   try {
     await scene.ready;
@@ -177,7 +250,7 @@ test("Surface has no alpha evaluator while coverage-only edits remain atomic and
   const graph = new AppearanceGraphBuilder();
   graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
   graph.output("alpha", graph.input("opacity", 1, "dynamic", { low: 0, high: 1 }));
-  const set = { id: 0, generation: 1, textureBanks: [] };
+  const set = { id: 0, generation: 1, textureBanks: [], bankDescriptors: [] };
   const upload = f.command();
   const scene = new GpuNativeMaterialScene(
     f.graphics,
@@ -330,7 +403,7 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
   const material = new StandardMaterial();
   const graph = compileAppearanceGraph(lowerStandardAppearanceGraph(material, []));
   const upload = f.command();
-  const set = { id: 0, generation: 1, textureBanks: [] };
+  const set = { id: 0, generation: 1, textureBanks: [], bankDescriptors: [] };
   const scene = new GpuNativeMaterialScene(
     f.graphics,
     [{ materialSlot: 3, material, graph, textureBindingSetId: 0, textureRefs: new Map() }],
@@ -409,8 +482,11 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
   await tick();
   assert.equal(scene.canPrepareFrame(), true);
   assert.notEqual(scene.candidate.bindings[0], bindings);
-  assert.notEqual(scene.candidate.publication.entries[0].valueRevision, previousResourceRevision,
-    "exact resource publication changes invalidate GI/history identity even with equal numeric values");
+  assert.notEqual(
+    scene.candidate.publication.entries[0].valueRevision,
+    previousResourceRevision,
+    "exact resource publication changes invalidate GI/history identity even with equal numeric values"
+  );
   const resources = f.command();
   scene.prepareFrame(resources);
   resources.onFinished.send1(resources);
@@ -431,10 +507,16 @@ test("binding reuse observes route values, physical bank identity, generation an
   const image = async (size) => {
     const inputs = [];
     for (let mip = size; mip >= 1; mip /= 2) {
-      inputs.push({ width: mip, height: mip, rgba: new Uint8Array(mip * mip * 4).fill(255) });
+      const rgba = new Uint8Array(mip * mip * 4).fill(255);
+      // White is folded to a constant by the cooker and cannot test routing.
+      for (let pixel = 0; pixel < mip * mip; pixel++) rgba[pixel * 4] = pixel % 2 ? 63 : 127;
+      inputs.push({ width: mip, height: mip, rgba });
     }
     const cold = await fixtureImageSource("color-rgba", inputs);
-    t.after(() => { cold.source.close(); cold.preparation.dispose(); });
+    t.after(() => {
+      cold.source.close();
+      cold.preparation.dispose();
+    });
     return Texture.fromImageSource(cold.source);
   };
   const compile = (texture) => {

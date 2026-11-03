@@ -28,7 +28,7 @@ import {
   type ExposureDiagnostics,
   type PhysicalLightingDiagnostic,
   Scene,
-  SURFACE_CACHE_GI_PRESETS
+  SURFEL_GI_PRESETS
 } from "../../../engine/src/index.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { createTextureQualityReader } from "./texture-quality.ts";
@@ -348,7 +348,7 @@ function snapshot() {
     },
     stable: {
       cpuScope:
-        "Synchronous render() calls including deferred ticks, not submitted-frame CPU; interaction sampled separately; async resumes and preparation callbacks excluded. Canonical View prepare scopes cover admitted synchronous segments; SCGI wait scopes are async wall, not CPU busy.",
+        "Synchronous render() calls including deferred ticks, not submitted-frame CPU; interaction sampled separately; async resumes and preparation callbacks excluded. Canonical View prepare scopes cover admitted synchronous segments; Surfel GI wait scopes are async wall, not CPU busy.",
       interactionCpuMs: percentile(interactionCpu),
       pacing: {
         mode: framePacing?.mode ?? (performanceCapture ? "max-throughput" : "interactive"),
@@ -442,8 +442,8 @@ function snapshot() {
       authoredLights: 0,
       authoredHdr: false,
       ssr: renderer?.screenSpaceReflectionsSettings ?? null,
-      surfaceCacheGi: renderer?.surfaceCacheGiSettings ?? null,
-      surfaceCacheGiEvidence: renderer?.surfaceCacheGiEvidence() ?? null,
+      surfelGi: renderer?.surfelGiSettings ?? null,
+      surfelGiEvidence: renderer?.surfelGiEvidence() ?? null,
       stages: renderer?.mainFrameGraphEvidence()?.program.stages ?? [],
       camera: {
         position: [camera.position.x, camera.position.y, camera.position.z],
@@ -814,11 +814,11 @@ async function start(): Promise<void> {
     autoExposure,
     fixedExposure,
     exposure: exposureSettings,
-    surfaceCacheGi:
+    surfelGi:
       giProfile.value === "quality"
-        ? SURFACE_CACHE_GI_PRESETS.quality
+        ? SURFEL_GI_PRESETS.quality
         : giProfile.value === "1"
-          ? SURFACE_CACHE_GI_PRESETS.balanced
+          ? SURFEL_GI_PRESETS.balanced
           : { enabled: false },
     renderScale: 1
   });
@@ -961,7 +961,7 @@ async function start(): Promise<void> {
       })
       .catch(fail);
   };
-  // SCGI can submit after render() returns. Observe the real submit signal,
+  // Surfel GI can submit after render() returns. Observe the real submit signal,
   // rather than assuming a synchronous frame_count delta proves all submissions.
   renderer.onFrameFinished.add(observeFrameCompletion);
   observeSubmission = () => {
@@ -1682,11 +1682,11 @@ element("export").addEventListener("click", () => {
 // Read-only browser inspection and the same lifecycle action as the Release button.
 Object.assign(window, { dungeonDemo: { report, release } });
 giProfile.addEventListener("change", () => {
-  renderer?.setSurfaceCacheGiSettings(
+  renderer?.setSurfelGiSettings(
     giProfile.value === "quality"
-      ? SURFACE_CACHE_GI_PRESETS.quality
+      ? SURFEL_GI_PRESETS.quality
       : giProfile.value === "1"
-        ? SURFACE_CACHE_GI_PRESETS.balanced
+        ? SURFEL_GI_PRESETS.balanced
         : { enabled: false }
   );
   const url = new URL(location.href);

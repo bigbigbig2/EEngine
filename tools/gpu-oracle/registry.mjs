@@ -11,6 +11,106 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "surfel-gi-sponza-replay",
+    file: "engine/tests/oracle/surfel-gi-scenes-gpu.mjs",
+    url: "/engine/tests/oracle/surfel-gi-scenes-gpu.mjs",
+    entry: "runSurfelGiSponzaReplayGpu",
+    allowPrefixes: [".local/assets/", ".local/extreme-web-asset/", "engine/src/render/assets/"],
+    timeoutMs: 600000,
+    description:
+      "One complete Sponza preparation then frozen Integrate replay only; no repeated full-scene benchmark."
+  }),
+  Object.freeze({
+    name: "surfel-gi-integrate-replay",
+    file: "engine/tests/oracle/surfel-gi-renderer-gpu.mjs",
+    url: "/engine/tests/oracle/surfel-gi-renderer-gpu.mjs",
+    entry: "runSurfelGiIntegrateReplayGpu",
+    allowPrefixes: [".local/assets/scgi-cornell-box/", "engine/src/render/assets/"],
+    timeoutMs: 240000,
+    description:
+      "Frozen complete production Integrate with checked query/material tape and interleaved timestamp ablations."
+  }),
+  Object.freeze({
+    name: "surfel-gi-packed",
+    file: "engine/tests/oracle/surfel-gi-packed-gpu.mjs",
+    url: "/engine/tests/oracle/surfel-gi-packed-gpu.mjs",
+    entry: "runSurfelGiPackedGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description:
+      "Real canonical AS page fragmentation and complete packed tracing view, actual ray identities."
+  }),
+  Object.freeze({
+    name: "surfel-gi-parity",
+    file: "engine/tests/oracle/surfel-gi-parity-gpu.mjs",
+    url: "/engine/tests/oracle/surfel-gi-parity-gpu.mjs",
+    entry: "runSurfelGiParityGpu",
+    timeoutMs: 120000,
+    description:
+      "Pinned upstream WGSL/TSL lookup reference: thin walls, corners, stacked planes, tiny weights and importance."
+  }),
+  Object.freeze({
+    name: "surfel-gi-scenes",
+    file: "engine/tests/oracle/surfel-gi-scenes-gpu.mjs",
+    url: "/engine/tests/oracle/surfel-gi-scenes-gpu.mjs",
+    entry: "runSurfelGiScenesGpu",
+    allowPrefixes: [".local/assets/", ".local/extreme-web-asset/", "engine/src/render/assets/"],
+    timeoutMs: 900000,
+    description:
+      "Full Dungeon/Sponza releases, 1080p Balanced Surfel closure and bounded actual stage costs; not thermal qualification."
+  }),
+  Object.freeze({
+    name: "surfel-gi-renderer",
+    file: "engine/tests/oracle/surfel-gi-renderer-gpu.mjs",
+    url: "/engine/tests/oracle/surfel-gi-renderer-gpu.mjs",
+    entry: "runSurfelGiRendererGpu",
+    allowPrefixes: [".local/assets/scgi-cornell-box/", "engine/src/render/assets/"],
+    timeoutMs: 240000,
+    description:
+      "First complete Cornell production Surfel owner -> full-rate indirect texture -> cheap Native Surface, off/reenable lifecycle."
+  }),
+  Object.freeze({
+    name: "surfel-gi-pool-grid",
+    file: "engine/tests/oracle/surfel-gi-pool-grid-gpu.mjs",
+    url: "/engine/tests/oracle/surfel-gi-pool-grid-gpu.mjs",
+    entry: "runSurfelGiPoolGridGpu",
+    timeoutMs: 120000,
+    description:
+      "Donor pool lifecycle/slot reuse and complete cascaded grid memberships against independent AABB enumeration."
+  }),
+  Object.freeze({
+    name: "surfel-gi-inline",
+    file: "engine/tests/oracle/surfel-gi-inline-gpu.mjs",
+    url: "/engine/tests/oracle/surfel-gi-inline-gpu.mjs",
+    entry: "runSurfelGiInlineGpu",
+    allowPrefixes: ["engine/src/render/assets/surfel-gi/"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description:
+      "Tiny actual Product -> migrated BLAS/TLAS -> repeated inline WorldRay + lightweight native GI material; no old SCGI owner."
+  }),
+  Object.freeze({
+    name: "surfel-gi-bindings",
+    file: "engine/tests/oracle/surfel-gi-bindings-gpu.mjs",
+    url: "/engine/tests/oracle/surfel-gi-bindings-gpu.mjs",
+    entry: "runSurfelGiBindingsGpu",
+    allowPrefixes: [".local/assets/", ".local/extreme-web-asset/"],
+    requiredFeatures: ["texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 180000,
+    description:
+      "C0 complete current Cornell/Dungeon/Sponza native GI material resource union admission and pipeline binding; no full scene render."
+  }),
+  Object.freeze({
+    name: "surfel-gi-math",
+    file: "engine/tests/oracle/surfel-gi-math-gpu.mjs",
+    url: "/engine/tests/oracle/surfel-gi-math-gpu.mjs",
+    entry: "runSurfelGiMathGpu",
+    timeoutMs: 120000,
+    description:
+      "Pinned WebGIYA MSME intermediate states, guiding/PDF and full MSM4 radial math against independent f64 oracle."
+  }),
+  Object.freeze({
     name: "offline-semantic",
     file: "engine/tests/oracle/offline-semantic-gpu.mjs",
     url: "/engine/tests/oracle/offline-semantic-gpu.mjs",
@@ -20,23 +120,6 @@ export const oracles = Object.freeze([
     timeoutMs: 120000,
     description:
       "Aggregated prototype, 100 logical placements, three material/query domains, main/VSM and fenced reload."
-  }),
-  Object.freeze({
-    name: "scgi-influence",
-    file: "engine/tests/oracle/scgi-influence-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-influence-gpu.mjs",
-    entry: "runScgiInfluenceGpu",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 120000,
-    description: "Complete surfel influence lists against independent dense sphere/cell membership, incl empty/reset/halo."
-  }),
-  Object.freeze({
-    name: "scgi-visibility",
-    file: "engine/tests/oracle/scgi-visibility-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-visibility-gpu.mjs",
-    entry: "runScgiVisibilityGpu",
-    timeoutMs: 120000,
-    description: "Directional hemi-oct moments, occluder rejection and open-birth semantics against f64 reference."
   }),
   Object.freeze({
     name: "devtools-command-span",
@@ -58,7 +141,7 @@ export const oracles = Object.freeze([
       "Native Exact codec2 through shared Worker to GPU u32 readback and cold/cancel/reload/device replacement."
   }),
   Object.freeze({
-    name: "asset-release-vt-scgi",
+    name: "asset-release-vt-surfel-gi",
     file: "engine/tests/oracle/asset-release-gpu.mjs",
     url: "/engine/tests/oracle/asset-release-gpu.mjs",
     entry: "runAssetReleaseVtGpu",
@@ -71,7 +154,7 @@ export const oracles = Object.freeze([
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 180000,
     description:
-      "Unified Image5 VT/exact/normal/material with main, VSM, SCGI query and fenced cell lifecycle."
+      "Unified Image5 VT/exact/normal/material with main, VSM, Surfel GI query and fenced cell lifecycle."
   }),
   Object.freeze({
     name: "asset-release-dungeon",
@@ -128,15 +211,6 @@ export const oracles = Object.freeze([
       "Native Catalog/CAS/OEGPACK5 through actual Worker, prepared Model, ScenePublication, main/VSM and retained Query page."
   }),
   Object.freeze({
-    name: "scgi-continuation",
-    file: "engine/tests/oracle/scgi-continuation-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-continuation-gpu.mjs",
-    entry: "runScgiContinuationGpu",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    description:
-      "Nonconstant exact previous-A0 radial continuation, immutable numeric isolation, thin/identity/HDR rejection."
-  }),
-  Object.freeze({
     name: "multi-view",
     file: "engine/tests/oracle/multi-view-gpu.mjs",
     url: "/engine/tests/oracle/multi-view-gpu.mjs",
@@ -146,58 +220,6 @@ export const oracles = Object.freeze([
     timeoutMs: 180000,
     description:
       "Production explicit View camera/target/history ownership, same-frame transaction and retirement."
-  }),
-  Object.freeze({
-    name: "scgi-r8-demand",
-    file: "engine/tests/oracle/scgi-r8-demand-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-r8-demand-gpu.mjs",
-    entry: "runScgiR8DemandGpuOracle",
-    description:
-      "R8 exact spatially distributed demand priorities, complete-domain GPU bijection and bounded counts."
-  }),
-  Object.freeze({
-    name: "scgi-r7",
-    file: "engine/tests/oracle/scgi-r7-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-r7-gpu.mjs",
-    entry: "runScgiR7GpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 120000,
-    description:
-      "R7 compact valid probes, exact GPU counts, complete directions and cooperative signed HDR project vs independent oracle."
-  }),
-  Object.freeze({
-    name: "scgi-r6-production",
-    file: "engine/tests/oracle/scgi-production-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-production-gpu.mjs",
-    entry: "runScgiR6ProductionGpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 300000,
-    allowPrefixes: [
-      ".local/extreme-web-asset/",
-      "engine/src/render/assets/",
-      "engine/src/assets/web-cook/wasm/vendor/"
-    ],
-    description:
-      "R6 actual max-binding Native/material/VT/SSSR/sun and full/stripe/remap closure; not the independent 4K/full-fault matrix."
-  }),
-  Object.freeze({
-    name: "scgi-r6",
-    file: "engine/tests/oracle/scgi-r6-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-r6-gpu.mjs",
-    entry: "runScgiR6GpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    description:
-      "R6 compact references, independent nonconstant Native bilinear/shaded-normal/HDR, committed spatial seed and thin-surface rejection."
-  }),
-  Object.freeze({
-    name: "scgi-r5",
-    file: "engine/tests/oracle/scgi-r5-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-r5-gpu.mjs",
-    entry: "runScgiR5GpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 180000,
-    description:
-      "R5 independent f64 temporal streams and integer Kronecker sampling on real production GPU owners."
   }),
 
   Object.freeze({
@@ -239,7 +261,7 @@ export const oracles = Object.freeze([
     url: "/engine/tests/oracle/ao-lighting-consumers-gpu.mjs",
     entry: "runAoLightingConsumersGpu",
     description:
-      "Pinned XeGTAO bent micro visibility/min composition and SCGI transport appearance boundary vs independent f64."
+      "Pinned XeGTAO bent micro visibility/min composition and Surfel GI transport appearance boundary vs independent f64."
   }),
   Object.freeze({
     name: "devtools-ui",
@@ -257,9 +279,11 @@ export const oracles = Object.freeze([
     file: "engine/tests/oracle/devtools-work-gpu.mjs",
     url: "/engine/tests/oracle/devtools-work-gpu.mjs",
     entry: "runDevToolsWorkGpu",
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 120000,
-    description: "Actual VSM headers and Surface/LocalLight/SCGI/Temporal encode facts to query and Capture."
+    description:
+      "Actual VSM headers and Surface/LocalLight/SurfelGI/Temporal encode facts to query and Capture."
   }),
   Object.freeze({
     name: "devtools-resources",
@@ -405,135 +429,6 @@ export const oracles = Object.freeze([
     description:
       "E1 schema4 native AVIF, real shared Worker leases, faithful Spark BC7/BC5/BC4 and mip/abort/fence.",
     note: "Pinned local evaluation shaders only, not production vendor/adoption. Generate E1 fixtures first."
-  }),
-  Object.freeze({
-    name: "scgi-gather-materials",
-    file: "engine/tests/oracle/scgi-gather-materials-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-gather-materials-gpu.mjs",
-    entry: "runScgiGatherMaterialsGpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 300000,
-    allowPrefixes: [
-      ".local/extreme-web-asset/",
-      "engine/src/render/assets/",
-      "engine/src/assets/web-cook/wasm/vendor/"
-    ],
-    description: "SCGI gather on existing max-binding Native/VT/MASK/VSM production matrix."
-  }),
-  Object.freeze({
-    name: "scgi-gather",
-    file: "engine/tests/oracle/scgi-gather-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-gather-gpu.mjs",
-    entry: "runScgiGatherGpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 300000,
-    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
-    description: "SCGI-9 dedicated room, actual Native source, screen probes and signed residual."
-  }),
-  Object.freeze({
-    name: "scgi-production",
-    file: "engine/tests/oracle/scgi-production-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-production-gpu.mjs",
-    entry: "runScgiProductionGpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 180000,
-    allowPrefixes: [
-      ".local/extreme-web-asset/",
-      "engine/src/render/assets/",
-      "engine/src/assets/web-cook/wasm/vendor/"
-    ],
-    description: "SCGI-8 public Renderer, Product, transport, field and Native consumption."
-  }),
-  Object.freeze({
-    name: "scgi-filter",
-    file: "engine/tests/oracle/scgi-filter-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-filter-gpu.mjs",
-    entry: "runScgiFilterGpuOracle",
-    requiredFeatures: ["timestamp-query"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 180000,
-    description: "SCGI-7 actual A0/A1/A2 and field, independent moments, steps and quantization."
-  }),
-  Object.freeze({
-    name: "scgi-estimator",
-    file: "engine/tests/oracle/scgi-estimator-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-estimator-gpu.mjs",
-    entry: "runScgiEstimatorGpuOracle",
-    requiredFeatures: ["timestamp-query"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 180000,
-    description:
-      "SCGI-6 actual Product/native/query/light/cache estimator and independent transport expectations."
-  }),
-  Object.freeze({
-    name: "scgi-query-vt",
-    file: "engine/tests/oracle/scgi-query-vt-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-query-vt-gpu.mjs",
-    entry: "runScgiQueryVtGpuOracle",
-    allowPrefixes: [".local/extreme-web-asset/"],
-    requiredFeatures: ["texture-compression-bc"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 120000,
-    description:
-      "SCGI-5 actual Native query, independent VT feedback and ordinary coarse-to-fine mapping publication."
-  }),
-  Object.freeze({
-    name: "scgi-query",
-    file: "engine/tests/oracle/scgi-query-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-query-gpu.mjs",
-    entry: "runScgiQueryGpuOracle",
-    requiredFeatures: ["timestamp-query", "subgroups", "texture-compression-bc"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 180000,
-    description:
-      "SCGI-5 build/update, shared BLAS/affines, compact TLAS, GPU ray count, complete alpha and independent brute-force."
-  }),
-  Object.freeze({
-    name: "scgi-anchor-publication",
-    file: "engine/tests/oracle/scgi-anchor-publication-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-anchor-publication-gpu.mjs",
-    entry: "runScgiAnchorPublicationGpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 60000,
-    description: "SCGI-4 real scene/frame/Product/material anchor publication and seed abort/retry."
-  }),
-  Object.freeze({
-    name: "scgi-query-cut",
-    file: "engine/tests/oracle/scgi-query-cut-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-query-cut-gpu.mjs",
-    entry: "runScgiQueryCutGpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 60000,
-    description: "SCGI-2 GPU world-domain demand, bounded page cut, delayed streaming and current coverage."
-  }),
-  Object.freeze({
-    name: "scgi-anchor",
-    file: "engine/tests/oracle/scgi-anchor-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-anchor-gpu.mjs",
-    entry: "runScgiAnchorGpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 180000,
-    description: "SCGI-4 primary anchors, complete identity and committed world-only seed."
-  }),
-  Object.freeze({
-    name: "scgi-cache",
-    file: "engine/tests/oracle/scgi-cache-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-cache-gpu.mjs",
-    entry: "runScgiCacheGpuOracle",
-    requiredFeatures: ["timestamp-query"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 180000,
-    description: "SCGI-3 sparse cache allocation, R24 scroll, rank aging, capacity and transactional retry."
-  }),
-  Object.freeze({
-    name: "scgi-transaction",
-    file: "engine/tests/oracle/scgi-transaction-gpu.mjs",
-    url: "/engine/tests/oracle/scgi-transaction-gpu.mjs",
-    entry: "runScgiTransactionGpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 180000,
-    description:
-      "SCGI-1 typed ABI, actual Native descriptors and real command double-bank abort/retry/retirement."
   }),
   Object.freeze({
     name: "streaming-vt-feedback",

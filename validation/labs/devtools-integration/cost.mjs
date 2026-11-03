@@ -65,7 +65,7 @@ const conditions = (snapshot) => {
     ao: state.gtao, aoSettings: state.ambientOcclusionSettings ?? null,
     temporal: state.fsr3, temporalPolicy: state.temporal?.temporalPolicy ?? null,
     bloom: state.bloom, hzb: state.hzb, cone: state.cone, sse: state.sse,
-    ssr: state.ssr, gi: state.surfaceCacheGi ?? null,
+    ssr: state.ssr, gi: state.surfelGi ?? null,
     exposure: state.exposure, environment: state.environment,
     stages: state.stages,
     geometryResidentBytes: snapshot.geometryPages?.residentBytes ?? null,

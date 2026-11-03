@@ -1,6 +1,6 @@
 ---
 id: eengine-scgi-reconstruction-execution-2026-10
-state: current
+state: history
 verifies:
   files:
     - docs/design/eengine-scgi-reconstruction-2026-10.md

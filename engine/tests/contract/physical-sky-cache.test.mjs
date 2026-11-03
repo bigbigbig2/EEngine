@@ -73,12 +73,15 @@ test("sky revisit publishes immutable output without re-encoding; aborted hits p
   const f = await fixture();
   assert.equal(f.record([0, 0, 0]), 18);
   const a = f.owner.views;
+  assert.equal(a.radiance.texture.label, "PhysicalSkyIBL/source radiance");
+  assert.notEqual(a.radiance.texture, a.specular.texture, "GI radiance is not GGX prefiltered");
   f.owner.commit(Promise.resolve());
   assert.equal(f.record([25, 0, 0]), 17);
   const b = f.owner.views;
   f.owner.commit(Promise.resolve());
   assert.equal(f.record([0, 0, 0]), 0);
   assert.equal(f.owner.views.specular, a.specular);
+  assert.equal(f.owner.views.radiance, a.radiance);
   f.owner.abort();
   assert.equal(f.owner.views.specular, b.specular);
   assert.equal(a.specular.texture.destroyed, false);

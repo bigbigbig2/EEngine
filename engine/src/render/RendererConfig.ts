@@ -15,7 +15,7 @@ import {
   DEFAULT_FRAME_GEOMETRY_OWNER_MAX_BYTES
 } from "../gpu/GpuFrameGeometryArenaAbi.js";
 import { virtualTextureSettings, type VirtualTextureSettings } from "../gpu/VirtualTextureAbi.js";
-import { surfaceCacheGiSettings, type SurfaceCacheGiSettings } from "./gi/SurfaceCacheGiSettings.js";
+import { surfelGiSettings, type SurfelGiSettings } from "./gi/surfel/SurfelGiSettings.js";
 import type { ImageKernelSource } from "../gpu/ImageTextureTranscoder.js";
 import type { StoreBudget } from "../devtools/FrameStore.js";
 import type { NativeSurfaceCostSlice } from "../shaders/native_surface.js";
@@ -40,7 +40,7 @@ export interface RendererConfig {
   /** Pinned kernels supplied under the caller's applicable Spark rights. The engine
    * does not download evaluation shaders or imply production redistribution rights. */
   readonly imageTextureKernels?: ImageKernelSource;
-  readonly surfaceCacheGi?: Partial<SurfaceCacheGiSettings>;
+  readonly surfelGi?: Partial<SurfelGiSettings>;
   /** Immutable atlas/metadata/upload ceilings, admitted before VT allocation.
    * No VT resources are created until a tiled material actually needs them. */
   readonly virtualTextures?: Partial<VirtualTextureSettings>;
@@ -94,7 +94,7 @@ export function mergeRendererConfig(base: RendererConfig, override?: RendererCon
     devtoolsBudget: override.devtoolsBudget
       ? Object.freeze({ ...override.devtoolsBudget })
       : base.devtoolsBudget,
-    surfaceCacheGi: Object.freeze({ ...base.surfaceCacheGi, ...override.surfaceCacheGi }),
+    surfelGi: Object.freeze({ ...base.surfelGi, ...override.surfelGi }),
     virtualTextures: Object.freeze({ ...base.virtualTextures, ...override.virtualTextures }),
     screenSpaceReflections: Object.freeze({
       ...base.screenSpaceReflections,
@@ -134,7 +134,7 @@ export function validateRendererConfig(config: RendererConfig): void {
   ) {
     throw new RangeError("Unknown or retired Native diagnostic kernel slice");
   }
-  surfaceCacheGiSettings(config.surfaceCacheGi ?? {});
+  surfelGiSettings(config.surfelGi ?? {});
   virtualTextureSettings(config.virtualTextures);
   resolveScreenSpaceReflectionsSettings(
     SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,

@@ -80,7 +80,7 @@ export async function runMultiViewGpu() {
       }
       check(
         renderer.frame_count === start + 1,
-        `one logical multi-view frame must submit: ${JSON.stringify({ pending: renderer._scgiPending, error: String(renderer._scgiError), frame: renderer.frameSubmissionEvidence(), pipelines: renderer.pipelinePreparationEvidence() })}`
+        `one logical multi-view frame must submit: ${JSON.stringify({ pending: renderer._surfelGiPending, error: String(renderer._surfelGiError), frame: renderer.frameSubmissionEvidence(), pipelines: renderer.pipelinePreparationEvidence() })}`
       );
       check(
         renderer.frameSubmissionEvidence().submittedCount === submitted + 1,
@@ -184,63 +184,36 @@ export async function runMultiViewGpu() {
         "repeated View resizing must not accumulate fence-complete attachments"
       );
     }
-    renderer.setSurfaceCacheGiSettings({ enabled: true, gather: true });
+    renderer.setSurfelGiSettings({ enabled: true, capacity: 128 });
     await draw([a, b]);
     await draw([a, b]);
-    const gi = renderer.worldStates.get(scene).scgi;
-    check(
-      gi && gi.screens.size === 2 && gi.runtime.sampleSerial === 2,
-      "one shared GI world sample per logical frame with private screen gathers"
-    );
-    check(
-      gi.screens.get(renderer.views.peek(a)).gather !== gi.screens.get(renderer.views.peek(b)).gather,
-      "GI screen history must not alias between Views"
-    );
+    const gi = renderer.worldStates.get(scene).surfelGi;
+    const stateA = gi.views.get(renderer.views.peek(a));
+    const stateB = gi.views.get(renderer.views.peek(b));
+    check(gi.views.size === 2 && stateA.frame === 2 && stateB.frame === 2,
+      "each View advances its persistent cache once per logical frame");
+    check(stateA.pool !== stateB.pool && stateA.screen !== stateB.screen,
+      "View caches and full-rate products must not alias");
     let unchanged = 0;
-    let queryScene = gi.scenes.current;
+    let queryScene = gi.query;
     for (let frame = 0; frame < 24 && unchanged < 3; frame++) {
-      await draw([a,b]);
-      unchanged = queryScene === gi.scenes.current ? unchanged + 1 : 0;
-      queryScene = gi.scenes.current;
+      await draw([a, b]);
+      unchanged = queryScene === gi.query ? unchanged + 1 : 0;
+      queryScene = gi.query;
     }
     check(unchanged === 3, "world query/material publication must settle before PSO reuse assertion");
-    const estimator = gi.estimator;
-    const retired = [];
-    const retire = gi.retireEstimator.bind(gi);
-    gi.retireEstimator = () => {
-      retired.push(new Error("world transport retirement").stack);
-      return retire();
-    };
-    const refresh = estimator.refresh.bind(estimator);
-    let rejectedRefresh;
-    estimator.refresh = (input) => {
-      const accepted = refresh(input);
-      if (!accepted) rejectedRefresh = {
-        scene: input.scene === estimator.input.scene,
-        physical: input.physical === estimator.input.physical,
-        environment: input.environment === estimator.input.environment,
-        lights: input.lights.buffer_data === estimator.lightBuffer
-      };
-      return accepted;
-    };
-    const gatherA = gi.screens.get(renderer.views.peek(a)).gather;
-    const gatherB = gi.screens.get(renderer.views.peek(b)).gather;
-    for (const views of [
-      [b, a],
-      [a, b],
-      [b, a]
-    ]) {
+    const integralA = stateA.integrator;
+    const integralB = stateB.integrator;
+    for (const views of [[b, a], [a, b], [b, a]]) {
       await draw(views);
-      check(gi.estimator === estimator, "View ordering/extents must not rebuild world transport PSOs: " +
-        JSON.stringify({retired,rejectedRefresh,key:gi.estimatorKey,planMatches:estimator.matchesPlan(gi.runtime.currentPlan)}));
-      check(
-        gi.screens.get(renderer.views.peek(a)).gather === gatherA &&
-          gi.screens.get(renderer.views.peek(b)).gather === gatherB,
-        "View ordering must retain both independent committed Gather owners"
-      );
+      check(stateA.integrator === integralA && stateB.integrator === integralB,
+        "View ordering/extents must not rebuild integration pipelines");
+      check(stateA.integrator.scene === stateB.integrator.scene && gi.query === queryScene,
+        "per-View integrators share the same captured WorldRay scene");
+      check(gi.views.get(renderer.views.peek(a)) === stateA &&
+        gi.views.get(renderer.views.peek(b)) === stateB,
+        "View ordering retains both committed cache owners");
     }
-    gi.retireEstimator = retire;
-    estimator.refresh = refresh;
     renderer.setScreenSpaceReflectionsSettings({ enabled: true });
     await draw([a, b]);
     await draw([a, b]);
@@ -294,7 +267,7 @@ export async function runMultiViewGpu() {
     );
     // A later View can compile/allocate asynchronously after an earlier canvas
     // has encoded. Force that boundary across real presentation ticks.
-    const viewGi = renderer.worldStates.get(scene).scgi;
+    const viewGi = renderer.worldStates.get(scene).surfelGi;
     const originalPrepare = viewGi.prepare;
     let delayedCanvas = false;
     viewGi.prepare = function (input) {

@@ -3,6 +3,9 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - docs/design/eengine-surfel-gi-v2-2026-11.md
+    - docs/implementation/eengine-surfel-gi-v2-execution-2026-11.md
+    - engine/src/render/assets/surfel-gi/source.json
     - docs/design/eengine-user-world-runtime-boundaries-2026-10.md
     - docs/implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md
     - docs/design/eengine-offline-asset-compiler-2026-11.md
@@ -2547,3 +2550,24 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
 DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
 OR OTHER DEALINGS IN THE SOFTWARE.
+
+## 2026-11-03 Surfel GI V2 来源移植（targeted验证，完整资格未完成）
+
+本节登记已核对来源与实际新owner映射。生产入口已切换SurfelGI、旧行为已删除；不撤销其既有来源记录，也不将设计写入当成源码切换、画质/性能或adoption证据。唯一目标与实施入口：[设计评审](../design/eengine-surfel-gi-v2-2026-11.md) / [执行计划](../implementation/eengine-surfel-gi-v2-execution-2026-11.md)。正式hash与license见[source manifest](../../engine/src/render/assets/surfel-gi/source.json)及[MIT原文](../../engine/src/render/assets/surfel-gi/LICENSE.webgiya.txt)。
+
+| 固定来源/资格 | 源文件、函数或阶段 → 本地owner/消费者 | 保留与明确差异 |
+| --- | --- | --- |
+| WebGIYA `0cd7f96859adc34e181f34a5d804e53fa94799cb`，MIT，PORT implemented / math and Cornell production targeted validated | `surfelPool/Prepare/Age/Allocate/FindMissingPass.ts` → SurfelGiPool/Spawn → grid/integrator | 保留coverage/crowding/TTL/touched、parent guiding与GI seed；增加immutable seed snapshot、完整instance lifecycle、active lists，不保旧SCGI provenance |
+| 同pin，PORT/ADAPT implemented / targeted validated | `surfelHashGrid.ts::{get_surfel_grid_box_min_max,surfel_radius_for_pos,createSurfelHashGrid}` → SurfelGiGrid → find/bounce/resolve | 保留32³ cascades、snap/hysteresis、连续radius、squish与完整membership；256线程scan适配、overflow完整拒绝；不是per-cell64硬截断 |
+| 同pin，PORT implemented / targeted validated | `surfelIntegratePass.ts::{blueNoise4,sampleGuidedDirection,pdfSLG,slgUpdateFromSample,runMSME,compute}` → SurfelGiIntegrator → nextD/下一帧transport | 保留8×8/Jacobian/mixture/逐sample在线更新、4/16/32请求、startup/成熟MSME顺序、previous bounce；WorldRay/native GI-material/Physical Sun为ADAPT，不能预生成整帧ray后冻结guiding |
+| 同pin，PORT/ADAPT implemented / targeted validated | `surfelRadialDepth.ts::{update_surfel_depth2,compute_surfel_depth_weight,linear_sample_radial_depth,point_sample_radial_depth}` → `shaders/surfel_radial_depth.ts`、`surfel_lookup.ts` → bounce/resolve | 保留MSM4及全部退化分支、近远EMA、point/bilinear；previous/next消除donor同dispatch跨surfel读写竞争；probe四bin行为按真实代码记录，未擅改算法 |
+| 同pin，PORT/ADAPT implemented / targeted validated | `surfelGIResolvePass.ts::resolveIrradiance/run`、`main.ts` composite → SurfelGiScreen/`surfel_resolve.ts`/NativeSurface | full-res、first64、距离/法线/fade/confidence/radial权重；D=E/pi一次消费。Visibility代GBuffer，screen authored normal profile差异已确认 |
+| 同pin，Reference only / not copied | `diffuseArray.ts`、`sceneBvh.ts`、vendored `bvh_ray_functions.wgsl.js`、`content.ts/ui.ts/debug` | 研究真实hit材质/静态world BVH/场景调试；不移植three-mesh-bvh，不复制每材质1024²数组；模型/HDR逐asset许可未完成，不视根MIT为总授权 |
+| EA SEED GIBS 2021，Algorithm Reference | slides页19–20/35–40/53–57/75–78/90–108 → 设计对照 | GIBS动态附着、trapezoidal grid、二矩radial、6×6 guiding与total grant不等同WebGIYA；没有宣称完整Frostbite/GIBS移植 |
+| Ray Tracing Gems ch25，Reference | PDF页26–27 MSME listing → 独立核对WebGIYA `runMSME`顺序 | 实际拟移植代码来源为WebGIYA MIT；不从书中推断额外复制许可 |
+| Christoph Peters blue noise，CC0-1.0，Byte-verified | [官方来源](https://momentsingraphics.de/BlueNoise.html) ZIP `Data/1024_1024/LDR_RGBA_0.png` → Surfel GI采样资源 | 已与donor逐字节相同，SHA-256记manifest；已复制lossless RGBA8并hash-checked，保1024² raw/nearest与purpose索引，不拿SSSR序列替代 |
+| 既有RadeonRays `c8890b96b1f976bedd2cd280cc170dff5d655e0a`，MIT，existing ADAPT | 旧`scgi_query_scene/query_geometry/query_stack`提取至`world_ray_inline.ts`/`world_ray_intersection.ts`/`render/rayquery` → integrator | 保既有license与exact cut/coverage/unknown/fault/fence；inline有限资源view真实编译/绑定/命中与unknown/MASK/texture/VT/previous-bounce及Cornell生产通过；不因改名提升性能资格 |
+
+已存在CPU/WGSL数学、tiny实际查询/材质链、Cornell新生产消费者与完整Dungeon/Sponza1080p短实链证据。后续parity修正后，完整场景旧成本report对应历史source hash，不冒称当前效果重新跑过完整场景。完整donor场景画面、thermal稳定及R14同条件性能对照仍未完成，既有性能未达目标；具体失败/范围仅见执行记录。`source.json.status`/NOTICE已同步为唯一production owner已接通、完整parity/性能资格仍开放。
+
+2026-11-03正确性补齐：`tools/surfel-gi-reference.mjs`核验manifest源文件SHA-256，直接抽取`surfelIntegratePass.ts`和`surfelRadialDepth.ts`的33个WGSL block → `engine/tests/oracle/reference/webgiya-pinned-wgsl.mjs`。facade只替换资源/WorldRay接口、TSL void spelling和已批准radial时间域；全积分体与逐sample guiding/MSME数学来自pin。Screen原始TSL另做literal reference translation，不伪称上游WGSL。恢复screen tiny-weight normalization、radial tiny valid-weight sentinel、零indirectScale的importance副作用及原albedoBoost公式。环境绑定改为已有unfiltered radiance mip，非GGX specular mip；oct/equirect足迹与Physical Sun仍是ADAPT。直接GPU状态/线性Resolve图、跨WG历史、96帧灯光阶跃、grid overflow恢复、136stack与真实两页AS packed查询的结果见执行记录；这不等于完整独立donor renderer逐帧画面资格。

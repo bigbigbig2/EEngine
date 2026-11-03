@@ -176,7 +176,7 @@ try {
             imageTextureKernels: await evaluationImageKernels(),
             enableVsm: true,
             enablePhysicalEnvironment: true,
-            surfaceCacheGi: { enabled: false },
+            surfelGi: { enabled: false },
             screenSpaceReflections: { enabled: false },
             ambientOcclusion: { enabled: false },
             autoExposure: false

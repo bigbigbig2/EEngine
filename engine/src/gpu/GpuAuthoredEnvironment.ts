@@ -8,11 +8,11 @@ import { textureMipLevelCount } from "./GPUTextureContext.js";
 import {
   PHYSICAL_SKY_DFG_WGSL,
   PHYSICAL_SKY_MIP_WGSL,
-  PHYSICAL_SKY_PREFILTER_WGSL,
+  PHYSICAL_SKY_PREFILTER_WGSL
 } from "../shaders/physical_sky_ibl.js";
 import {
   ENVIRONMENT_PREFILTER_WGSL,
-  ENVIRONMENT_DIFFUSE_SAMPLE_COUNT,
+  ENVIRONMENT_DIFFUSE_SAMPLE_COUNT
 } from "../shaders/environment_prefilter.js";
 
 const filterLayout: GPUBindGroupLayoutDescriptor = {
@@ -22,26 +22,26 @@ const filterLayout: GPUBindGroupLayoutDescriptor = {
     {
       binding: 2,
       visibility: GPUShaderStage.COMPUTE,
-      storageTexture: { access: "write-only", format: "rgba16float" },
-    },
-  ],
+      storageTexture: { access: "write-only", format: "rgba16float" }
+    }
+  ]
 };
 const descriptor = (
   label: string,
   code: string,
   entryPoint: string,
-  group: GPUBindGroupLayoutDescriptor,
+  group: GPUBindGroupLayoutDescriptor
 ): CachedComputePipelineDescriptor => ({
   label,
   layout: { bindGroupLayouts: [group] },
-  compute: { module: { code, label }, entryPoint },
+  compute: { module: { code, label }, entryPoint }
 });
 const filter = descriptor("AuthoredIBL/GGX", PHYSICAL_SKY_PREFILTER_WGSL, "prefilter", filterLayout);
 const diffuse = descriptor(
   "AuthoredIBL/irradiance",
   ENVIRONMENT_PREFILTER_WGSL,
   "convolve_diffuse",
-  filterLayout,
+  filterLayout
 );
 const mip = descriptor("AuthoredIBL/source mip", PHYSICAL_SKY_MIP_WGSL, "downsample", {
   entries: [
@@ -49,18 +49,18 @@ const mip = descriptor("AuthoredIBL/source mip", PHYSICAL_SKY_MIP_WGSL, "downsam
     {
       binding: 1,
       visibility: GPUShaderStage.COMPUTE,
-      storageTexture: { access: "write-only", format: "rgba16float" },
-    },
-  ],
+      storageTexture: { access: "write-only", format: "rgba16float" }
+    }
+  ]
 });
 const dfg = descriptor("AuthoredIBL/DFG", PHYSICAL_SKY_DFG_WGSL, "dfg", {
   entries: [
     {
       binding: 0,
       visibility: GPUShaderStage.COMPUTE,
-      storageTexture: { access: "write-only", format: "rgba16float" },
-    },
-  ],
+      storageTexture: { access: "write-only", format: "rgba16float" }
+    }
+  ]
 });
 export async function prepareAuthoredEnvironmentPipelines(graphics: GraphicsContext): Promise<void> {
   await Promise.all([filter, diffuse, mip, dfg].map((value) => graphics.compute_pipelines.prepare(value)));
@@ -77,6 +77,7 @@ type AuthoredIblSet = {
   readonly allocations: Set<AuthoredIblAllocation>;
   readonly scratch: readonly AuthoredIblAllocation[];
   readonly views: {
+    readonly radiance: GPUTextureView;
     readonly diffuse: GPUTextureView;
     readonly specular: GPUTextureView;
     readonly dfg: GPUTextureView;
@@ -97,7 +98,7 @@ export class GpuAuthoredEnvironment {
   private revision = 0;
   constructor(
     private readonly graphics: GraphicsContext,
-    private readonly maxBytes = 256 * 1024 * 1024,
+    private readonly maxBytes = 256 * 1024 * 1024
   ) {
     this.sampler = graphics.samplers.obtain({
       label: "AuthoredIBL/DFG linear clamp",
@@ -105,7 +106,7 @@ export class GpuAuthoredEnvironment {
       magFilter: "linear",
       mipmapFilter: "nearest",
       addressModeU: "clamp-to-edge",
-      addressModeV: "clamp-to-edge",
+      addressModeV: "clamp-to-edge"
     });
   }
   get publicationRevision(): number {
@@ -178,14 +179,14 @@ export class GpuAuthoredEnvironment {
       count: number,
       textureFormat: GPUTextureFormat,
       usage: GPUTextureUsageFlags,
-      temporary = false,
+      temporary = false
     ): GPUTexture => {
       const texture = device.createTexture({
         label,
         size: [size, size],
         mipLevelCount: count,
         format: textureFormat,
-        usage,
+        usage
       });
       const bytes = textureBytes(size, count, textureFormat);
       const handle = this.graphics.resource_accounting.created({
@@ -193,7 +194,7 @@ export class GpuAuthoredEnvironment {
         category: temporary ? "work-cache" : "resident",
         owner: "Lighting/AuthoredEnvironment",
         bytes,
-        label,
+        label
       });
       const allocation = { texture, handle, bytes };
       allocations.add(allocation);
@@ -211,7 +212,7 @@ export class GpuAuthoredEnvironment {
           (typeof ImageBitmap !== "undefined" && image.source instanceof ImageBitmap
             ? GPUTextureUsage.RENDER_ATTACHMENT
             : 0),
-        true,
+        true
       );
       uploadTextureImage(image, raw, device.queue);
       const sourceMips = make(
@@ -220,28 +221,28 @@ export class GpuAuthoredEnvironment {
         levels,
         "rgba16float",
         GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-        false,
+        false
       );
       const filtered = make(
         "AuthoredIBL/filtered specular",
         image.width,
         levels,
         "rgba16float",
-        GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+        GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
       );
       const irradiance = make(
         "AuthoredIBL/diffuse irradiance",
         32,
         1,
         "rgba16float",
-        GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+        GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
       );
       const dfgTexture = make(
         "AuthoredIBL/DFG",
         64,
         1,
         "rgba16float",
-        GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+        GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
       );
       const params = (roughness: number, samples: number, resolution: number, maxMip: number): GPUBuffer => {
         const values = new ArrayBuffer(16),
@@ -255,14 +256,17 @@ export class GpuAuthoredEnvironment {
       const dispatch = (
         pipeline: CachedComputePipelineDescriptor,
         bindings: GPUBindingResource[],
-        size: number,
+        size: number
       ): void => {
-        const pass = command.constructComputePass({
-          prepared: true,
-          label: pipeline.label,
-          pipeline,
-          bindings: [bindings],
-        }, 213);
+        const pass = command.constructComputePass(
+          {
+            prepared: true,
+            label: pipeline.label,
+            pipeline,
+            bindings: [bindings]
+          },
+          213
+        );
         pass.dispatchWorkgroups(Math.ceil(size / 8), Math.ceil(size / 8));
         pass.end();
       };
@@ -273,18 +277,18 @@ export class GpuAuthoredEnvironment {
         [
           { buffer: params(0, 128, image.width, 0) },
           raw.createView(),
-          sourceMips.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
+          sourceMips.createView({ baseMipLevel: 0, mipLevelCount: 1 })
         ],
-        image.width,
+        image.width
       );
       for (let level = 1; level < levels; level++)
         dispatch(
           mip,
           [
             sourceMips.createView({ baseMipLevel: level - 1, mipLevelCount: 1 }),
-            sourceMips.createView({ baseMipLevel: level, mipLevelCount: 1 }),
+            sourceMips.createView({ baseMipLevel: level, mipLevelCount: 1 })
           ],
-          Math.max(1, image.width >> level),
+          Math.max(1, image.width >> level)
         );
       for (let level = 0; level < levels; level++) {
         const roughness = 1 - Math.sqrt(1 - level / Math.max(levels - 1, 1));
@@ -293,9 +297,9 @@ export class GpuAuthoredEnvironment {
           [
             { buffer: params(roughness, 128, image.width, levels - 1) },
             sourceMips.createView(),
-            filtered.createView({ baseMipLevel: level, mipLevelCount: 1 }),
+            filtered.createView({ baseMipLevel: level, mipLevelCount: 1 })
           ],
-          Math.max(1, image.width >> level),
+          Math.max(1, image.width >> level)
         );
       }
       dispatch(
@@ -303,9 +307,9 @@ export class GpuAuthoredEnvironment {
         [
           { buffer: params(0, ENVIRONMENT_DIFFUSE_SAMPLE_COUNT, image.width, 0) },
           sourceMips.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
-          irradiance.createView(),
+          irradiance.createView()
         ],
-        32,
+        32
       );
       dispatch(dfg, [dfgTexture.createView()], 64);
       const candidate: AuthoredIblSet = {
@@ -317,10 +321,11 @@ export class GpuAuthoredEnvironment {
         allocations,
         scratch,
         views: {
+          radiance: sourceMips.createView(),
           diffuse: irradiance.createView(),
           specular: filtered.createView(),
-          dfg: dfgTexture.createView(),
-        },
+          dfg: dfgTexture.createView()
+        }
       };
       const oldRevision = this.revision;
       this.pending = candidate;
@@ -339,8 +344,8 @@ export class GpuAuthoredEnvironment {
         this.active = candidate;
         this.pending = null;
         this.pendingCommand = null;
-        // Source upload and its unfiltered mip pyramid have no hot consumers.
-        // Retire only after this submission has finished filtering them.
+        // Only the raw upload is scratch. The unfiltered mip pyramid is a
+        // persistent radiance publication consumed by Surfel GI, not GGX IBL.
         const releaseScratch = () => this.releaseAllocations(candidate, candidate.scratch);
         void command.gpuDone.then(releaseScratch, releaseScratch);
         if (previous) {

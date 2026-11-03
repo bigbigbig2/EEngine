@@ -1,7 +1,7 @@
 import {
   planFinalPixelLightingDirectory,
   type FinalPixelLightingDirectoryPlan,
-  FINAL_PIXEL_LIGHTING_RANGES_BYTES,
+  FINAL_PIXEL_LIGHTING_RANGES_BYTES
 } from "../../gpu/FinalPixelAbi.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -11,7 +11,6 @@ export interface FinalPixelLightingFrame {
   readonly plan: FinalPixelLightingDirectoryPlan;
   readonly buffer: GPUBuffer;
   readonly ranges: GPUBuffer;
-  readonly nativeBuffer: GPUBuffer;
 }
 
 interface Allocation extends FinalPixelLightingFrame {
@@ -33,7 +32,7 @@ export class FinalPixelLightingPublication {
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly graphics?: GraphicsContext,
+    private readonly graphics?: GraphicsContext
   ) {
     void device.lost.then(() => {
       this.deviceLost = true;
@@ -48,10 +47,7 @@ export class FinalPixelLightingPublication {
     lookupCount: number,
     descriptorCount: number,
     command: GPUCommandContext,
-    filterData?: Uint8Array<ArrayBuffer>,
-    giExtent?: readonly [number, number],
-    residual = false,
-    giDivisor: 2 | 4 = 2,
+    filterData?: Uint8Array<ArrayBuffer>
   ): FinalPixelLightingFrame {
     if (this.destroyed || command.closed || command.device !== this.device) {
       throw new Error("Final lighting publication requires a live frame command on its device");
@@ -60,20 +56,14 @@ export class FinalPixelLightingPublication {
       this.device.limits,
       lookupCount,
       descriptorCount,
-      filterData?.byteLength ?? 0,
-      giExtent,
-      residual,
-      giDivisor,
+      filterData?.byteLength ?? 0
     );
     let allocation = this.allocations.find(
       (value) =>
         value.state === "free" &&
         value.plan.lookupCount === lookupCount &&
         value.plan.descriptorCount === descriptorCount &&
-        value.plan.giWidth === plan.giWidth &&
-        value.plan.giHeight === plan.giHeight &&
-        value.plan.residual === plan.residual &&
-        value.filterData === filterData,
+        value.filterData === filterData
     );
     if (!allocation) {
       for (const previous of [...this.allocations]) {
@@ -87,27 +77,16 @@ export class FinalPixelLightingPublication {
       const buffer = this.device.createBuffer({
         label: "Final Pixel/lighting directory",
         size: plan.bytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
       let ranges: GPUBuffer;
-      let nativeBuffer = buffer;
       try {
-        if (plan.remapped) {
-          nativeBuffer = this.device.createBuffer({
-            label: "Final Pixel/complete local VSM GI window",
-            size: plan.nativeBytes,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-          });
-        }
         ranges = this.device.createBuffer({
           label: "Final Pixel/lighting ranges",
           size: FINAL_PIXEL_LIGHTING_RANGES_BYTES,
-          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
         });
       } catch (error) {
-        if (nativeBuffer !== buffer) {
-          nativeBuffer.destroy();
-        }
         buffer.destroy();
         throw error;
       }
@@ -119,29 +98,26 @@ export class FinalPixelLightingPublication {
           this.device.queue.writeBuffer(buffer, plan.filterNoiseOffset, filterData);
         }
       } catch (error) {
-        if (nativeBuffer !== buffer) {
-          nativeBuffer.destroy();
-        }
         ranges.destroy();
         buffer.destroy();
         throw error;
       }
-      for (const resource of new Set([buffer, nativeBuffer, ranges])) {
+      for (const resource of [buffer, ranges]) {
         const handle = this.graphics?.resource_accounting.created(
           {
             kind: "buffer",
             category: "transient",
             owner: "FinalPixelLighting",
             bytes: resource.size,
-            label: resource.label,
+            label: resource.label
           },
-          resource,
+          resource
         );
         if (handle) {
           handles.push(handle);
         }
       }
-      allocation = { plan, buffer, nativeBuffer, ranges, handles, filterData, state: "free" };
+      allocation = { plan, buffer, ranges, handles, filterData, state: "free" };
       this.allocations.push(allocation);
     }
     const current = allocation;
@@ -182,19 +158,15 @@ export class FinalPixelLightingPublication {
       failed: () => {
         current.state = "poisoned";
         current.command = undefined;
-      },
+      }
     });
     return current;
   }
 
   get allocatedBytes(): number {
     return this.allocations.reduce(
-      (bytes, value) =>
-        bytes +
-        value.plan.bytes +
-        (value.nativeBuffer === value.buffer ? 0 : value.plan.nativeBytes) +
-        FINAL_PIXEL_LIGHTING_RANGES_BYTES,
-      0,
+      (bytes, value) => bytes + value.plan.bytes + FINAL_PIXEL_LIGHTING_RANGES_BYTES,
+      0
     );
   }
 
@@ -220,9 +192,6 @@ export class FinalPixelLightingPublication {
     }
     allocation.state = "destroyed";
     allocation.buffer.destroy();
-    if (allocation.nativeBuffer !== allocation.buffer) {
-      allocation.nativeBuffer.destroy();
-    }
     allocation.ranges.destroy();
     for (const handle of allocation.handles) {
       this.graphics?.resource_accounting.destroyed(handle);

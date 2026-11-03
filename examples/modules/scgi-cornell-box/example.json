@@ -1,6 +1,0 @@
-{
-  "id": "scgi-cornell-box",
-  "title": "SCGI / three.js Cornell Box",
-  "description": "Pinned three.js SSGI Cornell scene, exported and offline cooked; production SCGI wiring and composition diagnostics.",
-  "tags": ["module", "scgi", "gi", "cornell", "webgpu", "offline-cooked"]
-}

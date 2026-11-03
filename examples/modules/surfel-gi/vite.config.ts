@@ -1,0 +1,22 @@
+// @ts-expect-error Shared worker build tooling is plain ESM.
+import { imageWorkerAssets } from "../../../engine/tools/image-worker-assets-plugin.mjs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { defineConfig } from "vite";
+const root = fileURLToPath(new URL("../../", import.meta.url));
+export default defineConfig({
+  root,
+  publicDir: false,
+  worker: { format: "es", plugins: () => [imageWorkerAssets()] },
+  plugins: [imageWorkerAssets()],
+  server: {
+    port: 5183,
+    fs: { allow: [root, resolve(root, "../engine")] },
+    headers: { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp" }
+  },
+  build: {
+    outDir: resolve(root, "examples-static/modules/surfel-gi"),
+    emptyOutDir: true,
+    rollupOptions: { input: fileURLToPath(new URL("./index.html", import.meta.url)) }
+  }
+});

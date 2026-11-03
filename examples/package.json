@@ -16,9 +16,6 @@
     "cook:dungeon": "npm run cook:dungeon-base && node integrated/dungeon-warkarma-texture-compression/build-playground.mjs",
     "typecheck:dungeon": "tsc --noEmit -p integrated/dungeon-warkarma-texture-compression/tsconfig.json",
     "build:dungeon": "vite build --config integrated/dungeon-warkarma-texture-compression/vite.config.ts",
-    "demo:scgi": "vite --config integrated/surface-cache-gi-lab/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/surface-cache-gi-lab/index.html",
-    "typecheck:scgi": "tsc --noEmit -p integrated/surface-cache-gi-lab/tsconfig.json",
-    "build:scgi": "vite build --config integrated/surface-cache-gi-lab/vite.config.ts",
     "demo:hello-cube": "vite --config modules/hello-cube/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/hello-cube/index.html",
     "typecheck:hello-cube": "tsc --noEmit -p modules/hello-cube/tsconfig.json",
     "build:hello-cube": "vite build --config modules/hello-cube/vite.config.ts",
@@ -40,10 +37,7 @@
     "demo:sssr-kitchen": "vite --config modules/sssr-kitchen/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/sssr-kitchen/index.html",
     "typecheck:sssr-kitchen": "tsc --noEmit -p modules/sssr-kitchen/tsconfig.json",
     "build:sssr-kitchen": "vite build --config modules/sssr-kitchen/vite.config.ts",
-    "demo:scgi-cornell": "vite --config modules/scgi-cornell-box/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/scgi-cornell-box/index.html",
     "cook:scgi-cornell": "node modules/scgi-cornell-box/prepare.mjs",
-    "typecheck:scgi-cornell": "tsc --noEmit -p modules/scgi-cornell-box/tsconfig.json",
-    "build:scgi-cornell": "vite build --config modules/scgi-cornell-box/vite.config.ts",
     "demo:sponza": "vite --config integrated/sponza/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/sponza/index.html",
     "cook:sponza": "node integrated/sponza/prepare.mjs",
     "typecheck:sponza": "tsc --noEmit -p integrated/sponza/tsconfig.json",
@@ -51,7 +45,10 @@
     "cook:bistro": "node tools/cook-scene.mjs bistro",
     "cook:bistro-smoke": "node tools/cook-scene.mjs bistro-smoke",
     "assets:check": "node tools/check-local-assets.mjs",
-    "cook:hello-hdr-gltf": "node tools/cook-scene.mjs hello-hdr-gltf"
+    "cook:hello-hdr-gltf": "node tools/cook-scene.mjs hello-hdr-gltf",
+    "demo:surfel-gi": "vite --config modules/surfel-gi/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/surfel-gi/index.html",
+    "typecheck:surfel-gi": "tsc --noEmit -p modules/surfel-gi/tsconfig.json",
+    "build:surfel-gi": "vite build --config modules/surfel-gi/vite.config.ts"
   },
   "dependencies": {
     "astronomy-engine": "2.1.19",

@@ -1,7 +1,7 @@
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
-import { ScgiRenderer } from "../gi/ScgiRenderer.js";
-import type { ScgiRendererFrame } from "../gi/ScgiRenderer.js";
-import { surfaceCacheGiSettings, type SurfaceCacheGiSettings } from "../gi/SurfaceCacheGiSettings.js";
+import { SurfelGiRenderer } from "../gi/surfel/SurfelGiRenderer.js";
+import type { SurfelGiRendererFrame } from "../gi/surfel/SurfelGiRenderer.js";
+import { surfelGiSettings, type SurfelGiSettings } from "../gi/surfel/SurfelGiSettings.js";
 import { SssrRuntime } from "../reflections/SssrRuntime.js";
 import { SceneRefinement } from "../SceneRefinement.js";
 import { GeometryProductBytePool } from "../../gpu/GeometryProductBytePool.js";
@@ -531,9 +531,9 @@ export class Renderer {
         this._ambientOcclusionSettings,
         this._vsmSettings,
         this._screenSpaceReflectionsSettings,
-        this._scgiSettings
+        this._surfelGiSettings
       ];
-      const ids = ["ao", "vsm", "sssr", "scgi"];
+      const ids = ["ao", "vsm", "sssr", "surfel-gi"];
       if (input.values.length === 0 || settings.some((value, i) => value !== this.diagnosticSettings[i])) {
         input.values = settings.map((value, i) => ({
           id: ids[i]!,
@@ -562,7 +562,7 @@ export class Renderer {
       input.alteredWorkload =
         this._render_debug_view !== RenderDebugViewValue.None ||
         this._vsmSettings.debugView !== "none" ||
-        this._scgiSettings.debug !== "off" ||
+        this._surfelGiSettings.debug !== "off" ||
         alteredShader;
       input.alteredReasons.length = 0;
       if (input.alteredWorkload) {
@@ -604,7 +604,7 @@ export class Renderer {
     }
   }
   private onSceneDisposed(scene: Scene): void {
-    this.cancelScgiPreparation();
+    this.cancelSurfelGiPreparation();
     for (const view of [...this.ownedViews]) {
       if (view.scene === scene) {
         view.dispose();
@@ -692,7 +692,7 @@ export class Renderer {
       }
       const encoding = {};
       this._publicationEncoding = encoding;
-      this.cancelScgiPreparation();
+      this.cancelSurfelGiPreparation();
       let command: GPUCommandContext | undefined;
       try {
         const candidate = owner.build(this._frame_count);
@@ -722,7 +722,7 @@ export class Renderer {
           return false;
         }
         const completion = command.gpuDone;
-        const queries = this.worldStates.get(owner.scene)?.scgi;
+        const queries = this.worldStates.get(owner.scene)?.surfelGi;
         const retirement = previous
           ? completion.then(() => queries?.releaseWorld(previous, completion))
           : completion;
@@ -940,7 +940,7 @@ export class Renderer {
       return;
     }
     this._temporalJitterEnabled = enabled;
-    this.cancelScgiPreparation();
+    this.cancelSurfelGiPreparation();
     for (const state of new Set([this._defaultViewState, ...this.viewStates.values()])) {
       state?.invalidate();
     }
@@ -974,7 +974,7 @@ export class Renderer {
     if (enabled) {
       this._temporalJitterEnabled = true;
     }
-    this.cancelScgiPreparation();
+    this.cancelSurfelGiPreparation();
     for (const state of new Set([this._defaultViewState, ...this.viewStates.values()])) {
       state?.invalidate();
     }
@@ -984,7 +984,7 @@ export class Renderer {
   packed_visibility_current_hzb_late_recheck_enabled = true;
   packed_meshlet_work_candidate_capacity: number | undefined;
   packed_meshlet_work_compaction: "auto" | "portable" | "subgroup" = "auto";
-  /** Actual submitted Renderer frame count, including asynchronous SCGI resumes.
+  /** Actual submitted Renderer frame count, including asynchronous Surfel GI resumes.
    * Not a GPU-completion or presentation signal; observers must not throw. */
   onFrameFinished = new ChangeSignal<number>();
   private readonly frameAvailable = new ChangeSignal();
@@ -993,7 +993,7 @@ export class Renderer {
     this._rendererConfig = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, config);
     validateRendererConfig(this._rendererConfig);
     this._instrumentation = new RendererInstrumentation(this._rendererConfig.devtoolsBudget);
-    this.setSurfaceCacheGiSettings(this._rendererConfig.surfaceCacheGi ?? {});
+    this.setSurfelGiSettings(this._rendererConfig.surfelGi ?? {});
     this.setAmbientOcclusionSettings(this._rendererConfig.ambientOcclusion ?? {});
     this.setScreenSpaceReflectionsSettings(this._rendererConfig.screenSpaceReflections ?? {});
   }
@@ -1040,7 +1040,7 @@ export class Renderer {
   }
   /** Atomic desired settings; the next admitted frame owns reset and publication. */
   setScreenSpaceReflectionsSettings(patch: Partial<ScreenSpaceReflectionsSettings>): void {
-    this.cancelScgiPreparation();
+    this.cancelSurfelGiPreparation();
     this._screenSpaceReflectionsSettings = resolveScreenSpaceReflectionsSettings(
       this._screenSpaceReflectionsSettings,
       patch
@@ -1063,7 +1063,7 @@ export class Renderer {
     if (next === this._ambientOcclusionSettings) {
       return;
     }
-    this.cancelScgiPreparation();
+    this.cancelSurfelGiPreparation();
     this._ambientOcclusionSettings = next;
     this._ambientOcclusionKey = ambientOcclusionContentKey(next);
   }
@@ -1151,7 +1151,7 @@ export class Renderer {
   /** Drops color/identity temporal history after a diagnostic change or same-camera
    * teleport/cut. Ordinary camera motion is reprojected and must retain history. */
   invalidateTemporalHistory(): void {
-    this.cancelScgiPreparation();
+    this.cancelSurfelGiPreparation();
     for (const state of new Set([this._defaultViewState, ...this.viewStates.values()])) {
       state?.invalidate();
     }
@@ -1431,7 +1431,7 @@ export class Renderer {
       this._environmentRuntime !== null,
       reflectionProfile,
       this.recordImageBatch,
-      this._scgiSettings.enabled
+      this._surfelGiSettings.enabled
     );
   }
 
@@ -1480,7 +1480,7 @@ export class Renderer {
   }
 
   private async withdrawScene(scene: Scene): Promise<void> {
-    this.cancelScgiPreparation();
+    this.cancelSurfelGiPreparation();
     this._sceneRefinement.get(scene)?.cancel();
     this._sceneRefinement.delete(scene);
     if (this._destroyed) return;
@@ -1498,7 +1498,7 @@ export class Renderer {
         command.finish();
         fence = Promise.all([
           command.gpuDone,
-          this.worldStates.get(scene)?.scgi?.releaseWorld(runtime, command.gpuDone)
+          this.worldStates.get(scene)?.surfelGi?.releaseWorld(runtime, command.gpuDone)
         ]).then(() => undefined);
       } catch (error) {
         if (!command.closed) command.abort(error);
@@ -1548,7 +1548,7 @@ export class Renderer {
     validateRendererConfig(config);
     this.setAmbientOcclusionSettings(options.config?.ambientOcclusion ?? {});
     this.setScreenSpaceReflectionsSettings(options.config?.screenSpaceReflections ?? {});
-    this.setSurfaceCacheGiSettings(options.config?.surfaceCacheGi ?? {});
+    this.setSurfelGiSettings(options.config?.surfelGi ?? {});
     this._initializationConfig = config;
     this.resolutionScale = config.renderScale ?? 1;
     let context = options.context;
@@ -1808,7 +1808,7 @@ export class Renderer {
     ) {
       return;
     }
-    this.cancelScgiPreparation();
+    this.cancelSurfelGiPreparation();
     const outputWidth = Math.max(1, Math.round(nextWidth * ratio));
     const outputHeight = Math.max(1, Math.round(nextHeight * ratio));
     planNativeExecutionBins(this.device.limits, {
@@ -1934,45 +1934,51 @@ export class Renderer {
     return next;
   }
 
-  private _scgiPending = false;
-  private _scgiError: unknown;
-  private _scgiResume: (() => void) | null = null;
-  private _scgiPreparation: object | null = null;
-  private _scgiSettings = surfaceCacheGiSettings({});
+  private _surfelGiPending = false;
+  private _surfelGiError: unknown;
+  private _surfelGiResume: (() => void) | null = null;
+  private _surfelGiPreparation: object | null = null;
+  private _surfelGiSettings = surfelGiSettings({});
 
-  get surfaceCacheGiSettings(): SurfaceCacheGiSettings {
-    return this._scgiSettings;
+  get surfelGiSettings(): SurfelGiSettings {
+    return this._surfelGiSettings;
   }
 
   /** On-demand CPU bookkeeping snapshot for debug tools. Does not expose GPU
    * products, submit commands or read back data. Null before owner creation or
    * after retirement. Cost bounds are not executed ray counts or GPU timings;
-   * allocation exclusions are reported by the SCGI owner itself. */
-  surfaceCacheGiEvidence(scene?: Scene) {
+   * allocation exclusions are reported by the Surfel GI owner itself. */
+  surfelGiEvidence(scene?: Scene) {
     const selected = scene ?? this.defaultView?.scene;
     const world = selected
       ? this.worldStates.get(selected)
       : this.worldStates.size === 1
         ? this.worldStates.values().next().value
         : undefined;
-    return world?.scgi?.cost ?? null;
+    return world?.surfelGi?.cost ?? null;
   }
 
-  setSurfaceCacheGiSettings(patch: Partial<SurfaceCacheGiSettings>): void {
-    this.cancelScgiPreparation();
-    this._scgiSettings = surfaceCacheGiSettings(patch, this._scgiSettings);
-    if (!this._scgiSettings.enabled) {
+  async readSurfelGiDiagnostics(scene?: Scene): Promise<unknown> {
+    const selected = scene ?? this.defaultView?.scene;
+    if (selected) await this.worldStates.get(selected)?.surfelGi?.readDiagnostics();
+    return this.surfelGiEvidence(selected);
+  }
+
+  setSurfelGiSettings(patch: Partial<SurfelGiSettings>): void {
+    this.cancelSurfelGiPreparation();
+    this._surfelGiSettings = surfelGiSettings(patch, this._surfelGiSettings);
+    if (!this._surfelGiSettings.enabled) {
       for (const world of this.worldStates.values()) {
-        world.scgi?.retire(world.lastFence);
-        world.scgi = null;
+        world.surfelGi?.retire(world.lastFence);
+        world.surfelGi = null;
       }
     }
   }
 
   /** Cancel at an asynchronous preparation boundary before mutating resources.
    * The pending operation still settles; its result cannot resume encoding. */
-  private cancelScgiPreparation(): void {
-    this._scgiResume?.();
+  private cancelSurfelGiPreparation(): void {
+    this._surfelGiResume?.();
   }
 
   createView(options: ViewOptions): View {
@@ -1980,7 +1986,7 @@ export class Renderer {
       throw new Error("View creation requires an initialized Renderer");
     }
     const view = new View(options, (changed, reason, next) => {
-      this.cancelScgiPreparation();
+      this.cancelSurfelGiPreparation();
       if (reason === "cut") {
         return;
       }
@@ -2002,7 +2008,7 @@ export class Renderer {
         const context = this._views.peek(changed);
         if (context) {
           this._visibilityFeature.releaseView(context.camera.buffer, state.lastFence);
-          this.worldStates.get(changed.scene)?.scgi?.releaseView(context);
+          this.worldStates.get(changed.scene)?.surfelGi?.releaseView(context);
         }
         this._views.remove(changed, state.lastFence);
         if (state === this._defaultViewState && changed === this.defaultView && !this._explicitlyDestroyed) {
@@ -2183,10 +2189,6 @@ export class Renderer {
       state.seed.releaseHistory();
       state.surface.releaseFrameResources();
       state.reflection?.releaseHistory();
-      const context = this._views.peek(view);
-      if (context) {
-        this.worldStates.get(view.scene)?.scgi?.releaseView(context);
-      }
       const retirement = state.lastFence.then(() => {
         if (state.extentRetirement === retirement) {
           state.extentRetirement = null;
@@ -2313,7 +2315,7 @@ export class Renderer {
       this._shadowVisibilityEnabled,
       this._ambientOcclusionSettings,
       this._screenSpaceReflectionsSettings,
-      this._scgiSettings,
+      this._surfelGiSettings,
       this._vsmSettings,
       this._displayToneMapping,
       this.presentationExposure,
@@ -2364,15 +2366,15 @@ export class Renderer {
     camera?: PerspectiveCamera | number,
     timeDeltaSeconds = 1 / 60
   ): boolean {
-    if (this._scgiError !== undefined) {
-      const error = this._scgiError;
-      this._scgiError = undefined;
+    if (this._surfelGiError !== undefined) {
+      const error = this._surfelGiError;
+      this._surfelGiError = undefined;
       throw error;
     }
     if (this._destroyed || this._deviceLost) {
       return false;
     }
-    if (this._scgiPending || this._publicationEncoding) {
+    if (this._surfelGiPending || this._publicationEncoding) {
       return true;
     }
     if (typeof camera === "number") {
@@ -2485,12 +2487,12 @@ export class Renderer {
     if (step.done) {
       return step.value;
     }
-    this._scgiPending = true;
+    this._surfelGiPending = true;
     const preparation = {};
-    this._scgiPreparation = preparation;
+    this._surfelGiPreparation = preparation;
     let cancelled = false;
-    const cancellation = new Error("Renderer changed during SCGI preparation; retry the frame");
-    this._scgiResume = () => {
+    const cancellation = new Error("Renderer changed during Surfel GI preparation; retry the frame");
+    this._surfelGiResume = () => {
       if (cancelled) {
         return;
       }
@@ -2501,36 +2503,36 @@ export class Renderer {
         frame.throw(cancellation);
       } catch (error) {
         if (error !== cancellation) {
-          this._scgiError = error;
+          this._surfelGiError = error;
         }
       }
     };
     const fail = (error: unknown): void => {
-      if (this._scgiPreparation !== preparation) return;
-      this._scgiPending = false;
-      this._scgiResume = null;
-      this._scgiPreparation = null;
+      if (this._surfelGiPreparation !== preparation) return;
+      this._surfelGiPending = false;
+      this._surfelGiResume = null;
+      this._surfelGiPreparation = null;
       if (!cancelled || error !== cancellation) {
-        this._scgiError = error;
+        this._surfelGiError = error;
       }
       this._frameCoordinator.onFrameAvailable.send0();
     };
     const resume = (result: IteratorResult<Promise<void>, boolean>): void => {
-      if (this._scgiPreparation !== preparation) return;
+      if (this._surfelGiPreparation !== preparation) return;
       if (result.done) {
-        this._scgiPending = false;
-        this._scgiResume = null;
-        this._scgiPreparation = null;
+        this._surfelGiPending = false;
+        this._surfelGiResume = null;
+        this._surfelGiPreparation = null;
         this._frameCoordinator.onFrameAvailable.send0();
         return;
       }
       void result.value.then(
         () => {
-          if (this._scgiPreparation !== preparation) return;
+          if (this._surfelGiPreparation !== preparation) return;
           // Interactive camera motion during cold preparation is a normal frame
           // cancellation. Never submit the old view together with new CPU facts.
           if (!cancelled && !this.observationsCurrent(observations)) {
-            this.cancelScgiPreparation();
+            this.cancelSurfelGiPreparation();
           }
           if (cancelled) {
             resume({ done: true, value: true });
@@ -2543,7 +2545,7 @@ export class Renderer {
           }
         },
         (error) => {
-          if (this._scgiPreparation !== preparation) return;
+          if (this._surfelGiPreparation !== preparation) return;
           if (cancelled) {
             resume({ done: true, value: true });
             return;
@@ -2573,7 +2575,7 @@ export class Renderer {
     }
     // Resolve pending material edits before deciding whether any lit receiver
     // still exists. The second readiness check includes the resulting profile.
-    runtime.nativeMaterials!.setQueryProjectionEnabled(this._scgiSettings.enabled);
+    runtime.nativeMaterials!.setSurfelGiEnabled(this._surfelGiSettings.enabled);
     if (!runtime.nativeMaterials!.canPrepareFrame()) {
       this._lastFrameDeferral = "publication-ready";
       return false;
@@ -2850,30 +2852,14 @@ export class Renderer {
         view.invalidateHistory();
       }
       view.update(command);
-      const giSettings = this._scgiSettings;
-      let scgiFrame: ScgiRendererFrame | null = null;
+      const giSettings = this._surfelGiSettings;
+      let surfelGiFrame: SurfelGiRendererFrame | null = null;
       if (giSettings.enabled && hasLit) {
         const capturedCamera = Array.from(camera.worldMatrix);
         const capturedProjection = Array.from(camera.projectionMatrix);
-        world.scgi ??= new ScgiRenderer(this._graphics, this.deviceEpoch);
+        world.surfelGi ??= new SurfelGiRenderer(this._graphics, this.deviceEpoch);
         const products = this._publications.get(scene)?.products ?? [];
-        const pipelinePreparation = state.surface.prepareGiPipeline(runtime.virtualGeometry !== null);
-        if (viewPrepare) {
-          command.diagnostics!.endCpu(viewPrepare);
-        }
-        viewPrepare = null;
-        const pipelineWait = command.diagnostics?.beginCpu(15, null, 0);
-        try {
-          if (pipelinePreparation) {
-            yield pipelinePreparation;
-          }
-        } finally {
-          if (pipelineWait) {
-            command.diagnostics!.endCpu(pipelineWait);
-          }
-        }
-        viewPrepare = command.diagnostics?.beginCpu(11, null, 1);
-        const scenePreparation = world.scgi.prepare({
+        const scenePreparation = world.surfelGi.prepare({
           command,
           settings: giSettings,
           world: runtime,
@@ -2881,13 +2867,10 @@ export class Renderer {
           streaming: streaming ?? undefined,
           width,
           height,
-          sceneEpoch: world.sceneEpoch,
-          viewEpoch: Math.max(1, state.cameraRevision),
           view,
           lights: environment.lights,
           physical: world.physical,
-          authoredEnvironment: scene.lights.environment !== undefined,
-          previousValid: !cameraCut && !cameraChanged && view.frame_index > 0
+          authoredEnvironment: scene.lights.environment !== undefined
         });
         if (viewPrepare) {
           command.diagnostics!.endCpu(viewPrepare);
@@ -2897,10 +2880,10 @@ export class Renderer {
         try {
           if (scenePreparation instanceof Promise) {
             yield scenePreparation.then((prepared) => {
-              scgiFrame = prepared;
+              surfelGiFrame = prepared;
             });
           } else {
-            scgiFrame = scenePreparation;
+            surfelGiFrame = scenePreparation;
           }
         } finally {
           if (sceneWait) {
@@ -2912,7 +2895,7 @@ export class Renderer {
           capturedCamera.some((value, index) => value !== camera.worldMatrix[index]) ||
           capturedProjection.some((value, index) => value !== camera.projectionMatrix[index])
         ) {
-          throw new Error("Camera changed during SCGI preparation; retry the frame");
+          throw new Error("Camera changed during Surfel GI preparation; retry the frame");
         }
       }
       const hzb = view.hierarchical_z_buffer;
@@ -3156,10 +3139,7 @@ export class Renderer {
           lookupCount,
           descriptorCount,
           command,
-          undefined,
-          scgiFrame === null ? undefined : [width, height],
-          (scgiFrame as ScgiRendererFrame | null)?.gather != null,
-          scgiFrame?.transaction.publication.screenDivisor ?? 2
+          undefined
         );
         localLightWork = state.localLights.prepare({
           publication,
@@ -3195,7 +3175,7 @@ export class Renderer {
       const graphBindings: SceneFrameBindings = {
         kind: "scene",
         diagnosticsCounterBuffer: this._instrumentation.counterBuffer ?? runtime.counterSink,
-        scgi: scgiFrame,
+        surfelGi: surfelGiFrame,
         virtualTextures,
         ambientOcclusion,
         screenSpaceReflections: reflectionSettings,
@@ -3280,8 +3260,7 @@ export class Renderer {
         activeSets,
         textureBankMask,
         hasLit,
-        surfaceCacheGi: scgiFrame !== null,
-        surfaceCacheGiGather: (scgiFrame as ScgiRendererFrame | null)?.gather != null,
+        surfelGi: surfelGiFrame !== null,
         reflectionProfile,
         reflectionDebugLobe: this._reflectionDebugLobe,
         aoProfile:
@@ -3337,7 +3316,7 @@ export class Renderer {
       if (!localLightWork) {
         command.diagnostics?.hostFact("lighting.admittedLocalLights", null);
       }
-      if (!scgiFrame) {
+      if (!surfelGiFrame) {
         command.diagnostics?.hostFact("gi.queryRevision", null);
         command.diagnostics?.hostFact("gi.historyInputValid", null);
       }
@@ -3645,11 +3624,11 @@ export class Renderer {
 
   private shutdown(): void {
     if (this._destroyed) return;
-    this.cancelScgiPreparation();
-    this._scgiPreparation = null;
-    this._scgiResume = null;
-    this._scgiPending = false;
-    this._scgiError = undefined;
+    this.cancelSurfelGiPreparation();
+    this._surfelGiPreparation = null;
+    this._surfelGiResume = null;
+    this._surfelGiPending = false;
+    this._surfelGiError = undefined;
     this._destroyed = true;
     for (const progress of this._sceneRefinement.values()) {
       progress.cancel();
@@ -3741,7 +3720,7 @@ export class Renderer {
       scale = this.resolutionScale;
     const ao = this._ambientOcclusionSettings,
       ssr = this._screenSpaceReflectionsSettings,
-      gi = this._scgiSettings;
+      gi = this._surfelGiSettings;
     const scenes = (this._recoveryScenes ??= [...this._publications.keys()]);
     if (!this.recoveryContentRetains.length) {
       for (const publication of this._publications.values())
@@ -3777,7 +3756,7 @@ export class Renderer {
         await this.initialize({ ...options, context, config });
         this.setAmbientOcclusionSettings(ao);
         this.setScreenSpaceReflectionsSettings(ssr);
-        this.setSurfaceCacheGiSettings(gi);
+        this.setSurfelGiSettings(gi);
         this.resize(width, height);
         this.setResolutionScale(scale);
         for (const scene of scenes) if (!scene.disposed) await this.prepare(scene);

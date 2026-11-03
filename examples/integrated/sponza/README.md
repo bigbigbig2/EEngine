@@ -3,8 +3,10 @@
 Complete original Khronos Sponza on the production EEngine Renderer. Bistro
 defaults are reused: Stable PCF VSM, Ultra XeGTAO/3 denoise, Kitchen Balanced
 SSSR, Physical Sky, fixed exposure 5, FSR3 Native AA/jitter at scale 1. Bloom is
-off. SCGI Balanced transport is on; its explicit 24-cell/3-cascade/0.5-unit
-cache stays around the model center with 23-unit outer radius. Gather is opt-in.
+off. Surfel GI V2 Balanced is on: camera-centered 8 cascades, 32768
+surfel capacity, 4 base / 16 unstable / 32 newborn samples, 8x8 guiding,
+MSME and radial moments. Full-rate screen resolve feeds one Native read.
+Multi-bounce is controlled separately; no old Gather or SCGI branch exists.
 No material overrides, substitute meshes, baked light probes or extra lights.
 
 ## Run And Prepare
@@ -51,10 +53,10 @@ successful Vite build alone is not a runnable redistribution license.
 - Atrium starts from the reference camera; side arcade/upper gallery/full view
   are selectable. Model transforms and source scale are unchanged.
 - Restore Bistro disables GI; Restore Integrated enables world GI and leaves
-  Gather off. Both use the same Renderer and shared effect settings/controllers.
+  multi-bounce off. Both use the same Renderer and shared effect settings/controllers.
   Startup exposure remains the renderer-lifetime choice; restore does not
   silently replace an explicitly selected auto/fixed exposure configuration.
-- Pause/step uses real submit notifications, including async SCGI preparation.
+- Pause/step uses real submit notifications, including async Surfel GI preparation.
   Ready wakeups retry the last input state and do not advance controls twice.
 - Release aborts IO/preparation, withdraws the Scene, joins raster/query fences,
   closes source leases, releases model handles and destroys the device owners.
@@ -68,10 +70,10 @@ successful Vite build alone is not a runnable redistribution license.
 | Original source | 52686624 B, 262267 triangles / 103 primitives / 25 materials / 69 images |
 | Offline deployment | 1194 files / 51355199 B, fixed High; not exhaustive quality acceptance |
 | Geometry capacity | 512 MiB page ceiling, 32 MiB metadata ceiling; actual committed allocation grows with demand |
-| SCGI | Balanced 16384 patches, hemi 2, batch 1024, all-active; full query coverage, default 512 MiB query ceiling |
-| Cache domain | 24 cells, 3 cascades, 0.5 unit; explicit model center, outer radius 23; shading/query use the real camera |
-| Pixel work | VSM/AO/SSSR/FSR3 + SCGI private receiver/field and transport; resolution-dependent, no claimed net speedup |
-| Gather | Off by default; enabling adds its complete existing query/filter/temporal workload |
+| Surfel GI | Balanced capacity 32768, donor 4/16/32 adaptive samples; complete captured WorldRay domain |
+| Cache domain | Camera-centered 8 cascades, donor continuous radius and 32-cubed cells |
+| Pixel work | VSM/AO/SSSR/FSR3 + full-rate Surfel resolve; not a performance qualification |
+| Multi-bounce | Previous-frame cache transport, never recursive ray bounce |
 | Upload fix | Ready page credit is returned after durable artifact storage, including failure/cancellation; no added GPU work |
 | Staging cache | Power-of-two classes (<2x requested bytes); at most 64 completed buffers / 32 MiB cached, active/pending work is never discarded |
 
@@ -81,7 +83,7 @@ or guarantee 4 GB hardware. Scene withdrawal discards a queued patch only when
 withdrawal submits, preserving retry on abort. No shader/algorithm simplification,
 new frame submit, material quality reduction or current-frame readback control.
 
-SCGI still has low-frequency bias/noise and finite multi-bounce convergence.
+Surfel GI still has finite coverage, noise and multi-bounce convergence.
 SSSR still lacks screen-hidden information. Local-light shadows and full BLEND
 are not added. Formal thermal-stable performance, full-scene path-traced truth
 and cross-device/4 GB qualification remain outside this example.
@@ -98,10 +100,14 @@ $env:SPONZA_RUN = "my-lifecycle-run"
 node validation/labs/sponza/smoke.mjs
 ```
 
-The host records full-scene defaults, real canvas diagnostics, GI off/on, Gather,
+The host records full-scene defaults, real canvas diagnostics, GI off/on, multi-bounce,
 VSM/AO/SSSR/AA/Bloom toggles, motion, 1080p/mobile resize, release/reload and cold
 cancellation. Artifacts/failures remain under `.local/validation/sponza-*`.
-### Actual Results (2026-11-01)
+### Historical SCGI Results (2026-11-01; Not V2 Evidence)
+
+The following retained observations describe the retired implementation. They do
+not validate current Surfel GI V2. Current results and unresolved costs are in
+[the V2 execution record](../../../docs/implementation/eengine-surfel-gi-v2-execution-2026-11.md).
 
 - Download lock: 75 files (71 model dependencies + 4 notices), all SHA256 checked.
   Current package closure validated: 69 products / 1194 files / 51355199 B.

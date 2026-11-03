@@ -174,7 +174,7 @@ function liveReport() {
           vsmSettings: active.vsmSettings,
           ao: active.ambientOcclusionSettings,
           ssr: active.screenSpaceReflectionsSettings,
-          gi: active.surfaceCacheGiSettings,
+          gi: active.surfelGiSettings,
           fsr3: active.fsr3_enabled,
           jitter: active.temporal_jitter_enabled,
           bloom: active.bloom_enabled,
@@ -183,7 +183,7 @@ function liveReport() {
           fixedExposure
         }
       : null,
-    scgi: active?.surfaceCacheGiEvidence(scene) ?? null,
+    surfelGi: active?.surfelGiEvidence(scene) ?? null,
     refinement: active?.sceneRefinementEvidence(scene) ?? null,
     texture: active?.graphics.texture_residency_if_created?.evidence() ?? null,
     geometry: active ? geometryProductGpuBudgetEvidence(active.device) : null,
@@ -213,7 +213,7 @@ function liveReport() {
       completeCommandGpuMs: percentile(
         gpu.flatMap((scope) => (scope.commandSpanMs === null ? [] : [scope.commandSpanMs]))
       ),
-      note: "CPU render() calls exclude async resumes. GPU uses the complete command span, including SCGI/query loops and copies; serial samples are not wall FPS."
+      note: "CPU render() calls exclude async resumes. GPU uses the complete command span, including Surfel GI/query loops and copies; serial samples are not wall FPS."
     },
     budget: SPONZA_RESOURCE_BUDGET,
     exposureDiagnostic
@@ -273,9 +273,9 @@ function syncEffects(): void {
   renderer.shadowVisibilityEnabled = input("vsm").checked;
   renderer.setAmbientOcclusionSettings({ enabled: input("xegtao").checked });
   renderer.setScreenSpaceReflectionsSettings({ enabled: input("ssr").checked });
-  renderer.setSurfaceCacheGiSettings({
+  renderer.setSurfelGiSettings({
     enabled: input("gi").checked,
-    gather: input("gather").checked,
+    multiBounce: input("gather").checked,
     debug: select("gi-debug").value as typeof SPONZA_GI.debug
   });
   renderer.bloom_enabled = input("bloom").checked;
@@ -350,7 +350,7 @@ function restore(integrated: boolean): void {
     ["sse", 4]
   ] as const)
     input(id).value = String(value);
-  renderer?.setSurfaceCacheGiSettings({ ...SPONZA_GI, enabled: integrated });
+  renderer?.setSurfelGiSettings({ ...SPONZA_GI, enabled: integrated });
   element("ao-reset").click();
   element("ssr-reset").click();
   element("vsm-reset").click();
@@ -482,7 +482,7 @@ async function releaseAll(): Promise<void> {
       texture,
       geometry,
       textureOwnerZero,
-      sceneGi: initialized ? (active?.surfaceCacheGiEvidence(scene) ?? null) : null
+      sceneGi: initialized ? (active?.surfelGiEvidence(scene) ?? null) : null
     };
     if (!textureOwnerZero) throw new Error("Sponza texture owner did not retire after release fence");
     if (geometry && geometry.totalBytes !== 0)
@@ -531,7 +531,7 @@ async function start(): Promise<void> {
     enablePhysicalEnvironment: true,
     ambientOcclusion: AO_DEMO_PRESET,
     screenSpaceReflections: SSSR_KITCHEN_PRESET,
-    surfaceCacheGi: SPONZA_GI,
+    surfelGi: SPONZA_GI,
     autoExposure,
     fixedExposure,
     exposure,
@@ -653,7 +653,7 @@ function refresh(): void {
   const s = liveReport(),
     r = renderer;
   if (s.refinement?.phase === "view-settled")
-    setPhase("Current view settled / SCGI convergence remains finite");
+    setPhase("Current view settled / Surfel GI convergence remains finite");
   else if (ready) setPhase("Offline scene published / refinement active");
   const mib = (value: number | undefined) =>
     value === undefined ? "--" : `${(value / 1024 ** 2).toFixed(1)} MiB`;
@@ -669,11 +669,11 @@ function refresh(): void {
     "vsm-state/pages": String(shadow?.pendingPages ?? 0),
     "vsm-state/misses": String(shadow?.allocationMisses ?? 0),
     "vsm-state/rasterFailures": String(shadow?.rasterFailure ?? 0),
-    "render-state/effects": "VSM / XeGTAO / SSSR / SCGI / FSR3 (see switches)",
+    "render-state/effects": "VSM / XeGTAO / SSSR / Surfel GI / FSR3 (see switches)",
     "render-state/frame": String(s.frame),
     "render-state/viewport": `${s.viewport.width} x ${s.viewport.height}`,
     "render-state/refinement": s.refinement?.phase ?? "preparing",
-    "render-state/giBytes": mib(s.scgi?.currentOwnedBytes),
+    "render-state/giBytes": mib(s.surfelGi?.memoryBytes),
     "metrics/triangles": String(s.asset?.triangles ?? "--"),
     "metrics/materials": String(s.asset?.materials ?? "--"),
     "metrics/images": String(s.asset?.images ?? "--"),
@@ -685,7 +685,7 @@ function refresh(): void {
     "scope/asset": "Pinned Khronos Sponza; all original primitives and materials",
     "scope/runtime": "Offline AVIF/exact products; runtime BC7/BC5/BC4 + VT",
     "scope/license": "CryEngine asset terms / Spark explicit local evaluation rights",
-    "scope/limitations": "SCGI bias/noise/convergence; no local shadows or full BLEND; no formal FPS claim"
+    "scope/limitations": "Surfel GI bias/noise/convergence; no local shadows or full BLEND; no formal FPS claim"
   };
   for (const [key, value] of Object.entries(values)) cells.get(key)!.textContent = value;
   element("elapsed").textContent = `${Math.round(s.elapsedMs / 1000)} s`;
@@ -695,7 +695,7 @@ function refresh(): void {
   element("quick-cpu").textContent = s.timing.renderCallMs?.p50.toFixed(2) ?? "--";
   element("quick-gpu").textContent = s.timing.completeCommandGpuMs?.p50.toFixed(2) ?? "--";
   element("gi-state").textContent =
-    `${r?.surfaceCacheGiSettings.enabled ? "SCGI on" : "SCGI off"} / ${s.scgi?.runtime.sampleSerial ?? 0} world samples / ${mib(s.scgi?.currentOwnedBytes)}`;
+    `${r?.surfelGiSettings.enabled ? "Surfel GI on" : "Surfel GI off"} / ${s.surfelGi?.frames[0] ?? 0} frames / ${mib(s.surfelGi?.memoryBytes)}`;
   element("fsr3-generation").textContent = String(r?.temporalHistoryEvidence().fsr3Generation ?? 0);
   aoControls.refresh();
   sssrControls.refresh();

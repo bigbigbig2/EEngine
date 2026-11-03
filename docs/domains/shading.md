@@ -20,16 +20,12 @@ verifies:
     - engine/src/shaders/native_local_lighting.ts
     - engine/src/render/environment/PhysicalEnvironmentState.ts
     - engine/src/render/gi
+    - engine/src/render/rayquery
+    - engine/src/gpu/NativeGiMaterial.ts
+    - engine/src/shaders/surfel_integrate.ts
+    - engine/src/shaders/surfel_resolve.ts
     - engine/src/render/FrameInstanceTransforms.ts
-    - engine/src/shaders/scgi_anchor.ts
-    - engine/src/shaders/scgi_query_scene.ts
-    - engine/src/shaders/scgi_estimator.ts
-    - engine/src/shaders/scgi_filter.ts
-    - engine/src/shaders/scgi_native.ts
     - engine/src/shaders/specular_ambient_occlusion.ts
-    - engine/src/shaders/scgi_gather.ts
-    - engine/src/shaders/scgi_gather_source.ts
-    - engine/src/shaders/scgi_lighting_gather.ts
     - engine/src/render/environment/PhysicalEnvironmentRuntime.ts
     - engine/src/shaders/native_environment_brdf.ts
     - engine/src/shaders/native_environment_sample.ts
@@ -67,7 +63,7 @@ verifies:
 
 [LocalLightWorkGenerator](../../engine/src/render/lighting/LocalLightWorkGenerator.ts) 借用 Scene-owned LightDatabase staged-or-active publication 和最终 raw winner/depth，产生 128B parameters/header、8B cluster ranges 与 typed complete/compact IDs。零 local lights 使用 NONE；非零生产默认 SPARSE，预算溢出以完整 DIRECT 同数学求值，自动非零 DIRECT 阈值仍禁用。Renderer 拥有 device-local async pipelines 与 fenced frame allocations，Surface 只读 finalized 产品；cache 图逐帧绑定参数/资源/command，不捕获旧 Scene，Lighting 不再要求 HZB。Sun、VSM、IBL、AO 保持独立 provider。
 
-当前 native IBL 使用共享 `native_environment_brdf.ts`：physical/authored 的 DFG 均为 Fc/total visibility，消费系数 `mix(Fc,Total,F0)`；texel-centred NoV/roughness 做 clamp-to-edge 双线性。Clearcoat 以 Schlick NoV Fresnel 衰减 base lobes 并添加 coat，仍为既有 single-scatter profile。2026-10-29 方向性第一单元：单个 r32uint AO 产品在材质求值后准备一次局部 screen/material/effective visibility 与 world bent normal。环境 diffuse 保持 min 与 multi-bounce，并按 normalize(normal+bent) 转向采样；base/coat 镜面按各自 reflection、perceptual roughness 平方后的 alpha 计算 GTSO，同因子进入 IBL 和 SSSR response/baseline。AO 内容键变更拒绝反射历史，成功提交后才推进 committed key。无新 receiver ABI、pass、history 或全局 Surface cache；direct/emissive/sky 与 SCGI confidence 分支未改。PhysicalEnvironment 分项诊断不改变 IBL cache identity。
+当前 native IBL 使用共享 `native_environment_brdf.ts`：physical/authored 的 DFG 均为 Fc/total visibility，消费系数 `mix(Fc,Total,F0)`；texel-centred NoV/roughness 做 clamp-to-edge 双线性。Clearcoat 以 Schlick NoV Fresnel 衰减 base lobes 并添加 coat，仍为既有 single-scatter profile。2026-10-29 方向性第一单元：单个 r32uint AO 产品在材质求值后准备一次局部 screen/material/effective visibility 与 world bent normal。环境 diffuse 保持 min 与 multi-bounce，并按 normalize(normal+bent) 转向采样；base/coat 镜面按各自 reflection、perceptual roughness 平方后的 alpha 计算 GTSO，同因子进入 IBL 和 SSSR response/baseline。AO 内容键变更拒绝反射历史，成功提交后才推进 committed key。无新 receiver ABI、pass、history 或全局 Surface cache；direct/emissive/sky不变；GI后续由下述V2独立owner消费。PhysicalEnvironment 分项诊断不改变 IBL cache identity。
 
 分项观察共用既有 16B NativeShadingView 的第 4 个 word，authored/physical 环境均支持 diffuse、combined/base/coat specular、direct 与 emissive；没有 sidecar、额外 Surface invocation 或按模式编译新 program。SSSR receiver 随选择的 base/coat 分量发布，diffuse/direct/emissive 模式不发布有效镜面 response。direct-only 不包含 emissive；无 local-light provider 的正式 lit 路径仍输出材质自发光，不随 local-light 工作裁剪一并丢弃。unlit 表面保持既有显示行为，不属于 lit 分量求和域。实际场景验证覆盖与缺失资源见 AO 执行计划，不据此宣称两个场景均已验收。
 
@@ -89,9 +85,8 @@ verifies:
 
 2026-10-15 SSSR：Native publication按有效需求选择off/sssr-base-coat有限物理profile。Surface在完整winner域发布32B receiver，复用原IBL/DFG/coat计算的真实两套normal/α、响应W和baseline B；背景无效，unlit不作为receiver。SssrRuntime独立管理私有R32F depth、完整SSSR追踪及Reproject→Prefilter→Resolve、base/coat两套history和共享scratch；现有authored/physical specular texture提供屏外补缺。FrameProgram在Sky/Aerial前发布corrected opaque，以同lobe/颜色域的baseline replacement避免重复IBL，随后沿原颜色链显示；不创建opaque color pyramid或第二套材质求值。四个SSR debug读取真实阶段和所选lobe，旧SSR shader/null输入已删除。设置、验证及资源边界只读[SSSR执行§5](../implementation/eengine-sssr-execution-2026-10.md#5-ssr-2-生产接入与逐项复核2026-10-15)。
 
-当前FrameProgram仍没有GI、局部镜面probe、透明合成或局部体积光阶段，indirect diffuse/specular通用debug输入仍为null。GPUSceneEnvironmentContext的probe/Brick4/volumetrics惰性数据及MomentOitReference不能证明这些效果已接入。非零transmission仍被CanonicalMaterial明确拒绝，不能仅取消拒绝而宣称折射/透射可用。
+当前FrameProgram已由SurfelGI发布full-rate indirect-diffuse；局部镜面probe、透明合成与局部体积光仍未接入，通用indirect debug selector尚未接此产品。GPUSceneEnvironmentContext的probe/Brick4/volumetrics惰性数据及MomentOitReference不能证明这些效果已接入。非零transmission仍被CanonicalMaterial明确拒绝，不能仅取消拒绝而宣称折射/透射可用。
 
-2026-10-17 SCGI基础设施：`render/gi/ScgiRuntime.ts`提供每view独立双world bank、私有scratch/query batch、按binding limit分片的双screen history及submitted/abort/poison/fence退休事务；当前`ScgiAbi.ts`为64B identity、304B patch、112B field、128B anchor与64B continuation。`ScgiCapacity.ts`计算完整arena、有限AS shards、lighting-directory全量/窗口及Native/query descriptor inventory；`ScgiPublication.ts`复用FrameGraph晚绑定slot并验证compound field合同。世界域query cut/页租约与本地query publication消费GpuScene/GeometryProduct；`ScgiAnchors.encodeSceneAnchors`借用同command共享frame records、lineage、Native材质和Product bindings，编码及提交前校验当前publication，anchor产生rank0需求，new-patch seed只消费previous committed world-only field及原guide/scale，初始化A0/A2而不增加真实query样本。query侧已有共享affine、GPU compact分段TLAS、submitted静态BLAS复用、GPU dirty/refit/restructure/rebuild、同提交完整coverage continuation与Native diffuse/emissive projection；VT查询反馈独立通道，沿原atlas/IO/frame publication产生mapping generation，batch独立报告bytes/dispatch/descriptor。非Product或未支持形变为unknown，单面背向diffuse为不可信，不能当天空。ScgiEstimator现已消费真实query/native hit、LightDatabase全灯与PhysicalEnvironment，输出固定分母RGB L1 raw cohort、失败分类/序列与rank1需求；pool保持no-hit、重连接验证完整实例身份，多跳只读previous committed A0。ScgiFilter现已消费完整raw cohort，写A0/relative moments、独立A1/A2与GPU缩放归一half world-only field，真实anchor seed可消费。ScgiInvalidation在GPU比较同source snapshot的old/new bounds/identity/material/affine，overflow全dirty；filter按revision/age降confidence并由原cache轮转更新。lookup访问经原子归并后写candidate lastAccess。FrameProgram/RendererCore已接入生产基础GI，Native最终融合与目录stripe接线由SCGI-8完成。单元状态和验证限制只读[SCGI执行](../implementation/eengine-surface-cache-gi-execution-2026-10.md)。
 
 2026-10-13：Native 的 VSM 默认为4点旋转Vogel、1.5 shadow texel半径；可选择稳定raw gather 2×2或单点，零半径圆盘在CPU折叠成单点。每个receiver只调用一次含fine/coarse回退的页查询，所有tap复用结果；无效页及反向深度空零继续返回中性可见度。已有base/coat BRDF响应都为零时在查询前退出；Bias使用已有几何平面按实际读取texel中心修正，Depth/Angular默认1/1，重复Normal/Slope与per-axis配置、旧16点核、死`ShadowContract`已删除。深度/坐标保持f32，没有稀疏两点猜测、专用shadow history或新增GPU pass。成本与画质边界只读[V5执行§8.3](../implementation/eengine-v5-final-pixel-performance-execution-2026-10.md#83-vsm采样与bias优化2026-10-13)。
 
@@ -99,35 +94,20 @@ NativeVisibilityPass 和 VSM native alpha caster 消费同一 native material pu
 
 旧 SurfaceWorkRuntime、GPU Tape/ExactDag interpreter、Closure Cache、coherence、field/signal heap、global Signal History 和 generic opaque Reconstruct 已从本工作树删除；不保留 adapter 或第二条生产路径。资产 cook、Graph 数学/CPU oracle、Geometry、providers、FrameGraph 与 Registry 生命周期继续由真实 owner 持有。历史 B2 数值失败没有被追认为修复；存活语义由 native update/publication/abort-retry/HDR 测试承担。
 
-2026-11-01 开源运行时合并：GI owner跟随远程 `WorldRenderState`，同一command首个稳定View独占world/transport更新，其余View只读world并生成私有A1/field/Gather；screen/history/lease独立，不恢复Renderer全局GI facade。receiver publication用16B header＋112N紧凑记录＋4D physical→compact与4N compact→physical精确目录连接Raster物理槽与world-local query ordinal，无hash/截断/新binding；Gather current/previous staging与query admission按完整字节计入。异步configure候选明确保活，不能被旧frame fence collect提前销毁。完整结果与保留画质缺口见[合并记录](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#16-远程开源重构合并2026-11-01)。
 
-2026-11-01 SCGI R12当前实现：punctual transport整体切为hemisphere hit上的单CDF light NEE，保point/spot/radius/range/完整PDF与有限endpoint可见性、精确Native diffuse/normal/material/unknown；旧光源发射pool/重连接ABI、dispatch、lightSamples/connectionSamples设置及UI已退休，attempt serial只按实际hemi N推进。continuation完整27cell/9bin不减工作，先geometry后完整11lane读取，接受顺序/数值不变。A0保原source-derived数学；仅输出A2按short-minus-long均值的协方差缩放drift variance，0.91/0.995/0.25不变，无新history/blur/sample/binding/submit。filterEpoch6；A0激进响应/lagged候选因偏差撤回。固定点、配对时序、组合/失败与剩余块感见[执行§18](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#18-scgi-r12-固定点估计器与配对搜索2026-11-01)，非全场多跳truth或最终性能资格。
 
-2026-11-01 SCGI R11当前实现：query hit的compact ordinal在持久bounce request写入之前，经同immutable publication反向目录恢复真实physical slot；estimator复用binding8读取snapshot lineage/reverse，代表validator不再因compact/physical错位反复淘汰隐藏rank1。field跨cascade权使用实际radial support mass×maturity，不再按receiver到allocation sphere的距离强压fine；continuation在同半径1scale的27cell×9邻bin内归一读取已提交previous A0，保完整11依赖、lifetime/transport/epoch/normal/双plane，仍允许rank1。没有新增样本、binding、dispatch、submit或屏幕history，snapshot增加4N bytes；source temporal/A2保原数学，独立post moments候选实测恶化已撤回。画面仍有低频误差/静态噪声，实际结果见[执行§17](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#17-scgi-r11-合并后身份与支持修复2026-11-01)，不将coverage/有限收敛改进称完全修好。
 
-2026-11-01 SCGI R10当前实现：显式immutable `cacheFocus`（null=真实camera跟随）仅决定cache allocation/scroll/header和全部world读取的空间，Native材质/query锥/Gather/motion仍真实camera；committed focus/mode/maximumRadius在evidence可见，abort不发布候选。Cornell使用orbit target，不随zoom把观察对象移出46m有限工作域。A1改既有world patch域确定性radial半径2scale/5³cell近bin，读取A0、不反馈A0/previous；完整11lane/normal/原scale双plane，只有切向输出平滑范围扩大，A2统计不变，spatial开关保留、spatialTaps退休。64B screen/Native/Gather/全目录route不变，无新GPU产品/submit。来源Local与有限范围/偏差/成本只读[执行§15](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#15-scgi-r10-远近覆盖与粗场光斑2026-11-01)，不能称无限farGI或最终画质达标。
 
-2026-10-31 SCGI R9当前实现（取代下述R8 screen reconstruction规则）：field按每cascade邻接27cell/折叠oct近bin、有精确11lane依赖/normal/双plane/scale支持的compact radial SH归一，不依screen-index随机选tap；真实cohort成熟度只影响细粗支持归一交接，不乘暗照度。Native四点bilinear＋原geometry权，零支持才有界radius5/center/八邻，Gather同权有符号修正/所有full-stripe-remap和64B ABI不变。健康同cell同面代表只touch，tangent距离超过consumer半径不当owner失效；故障8帧重试/真实身份affine变化仍reset/退休。`ScgiAnchors`先新增一条GPU indirect sparse world seed从已提交A0初始化effective16/real0，不读本次seed；无支持再走原screen motion seed。没有新像素buffer/history/binding或frame submit；删除公开lookupTaps及无效示例UI。实际多视图/移动/数值/完整链检查与残余质量只读[执行§14](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#14-scgi-r9-连续运动质量闭包2026-11-01)，不以光滑截图宣称物理误差已达标。
 
-2026-10-31 SCGI R8当前实现：`ScgiDemand`完整half域互质仿射priority＋commit旋转，在相同Q预算下空间打散新表面需求；代表仅在显著cell-center改进或有界failed-origin retry时换位，任何换位重启transport数值并保attempt序列，兼容需求只续liveness/rank。field完全无支持时邻接27cell×16bin保原资格找最近支持，Native原2disk全miss才center/八邻恢复，精确slot/Visibility/normal/双plane/HDR与原5half halo不变。`availability`调试显示实际重建绿/红而非confidence，filterControl2/3统计补洞触发/成功、4计可用rank0，cache counter36为relocation；不新增buffer/binding/pass或改变64B ABI。原场景720p/1080p固定路径逐帧画质检查及全部route/动态/abort/退休结果见[SCGI执行§13](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#13-scgi-r8-画质闭包实施结果2026-10-31)。原脏边/条带铺光已大幅改善，剩余MC噪声/粗场/复杂场景成本和点光阴影不冒称已解决；来源仍Local/Reference，不提升源性能声明。
 
-2026-10-31 SCGI R7当前实现：Gather transport依赖比较unjittered view/projection提交快照，abort/晚变更不推进，reproject仍用实际jitter矩阵；GPU valid probe prefix、真实batch ray count与indirect query保全部D，方向映射8B＋active IDs4B/probe。project每probe工作组、`nextPow2(min(D,64))`lane合作归约，固定N/PDF/Gram/signed SH/missing-zero不变；probe word35复用reserved lane存scale、word36为归一variance，支持signed HDR1e30时域。Native exact source共享与合格visibility/missing软件ray、world/residual隔离不变，frame参数/group和稳定texture views复用。screen lookup每receiver/A1预取完整11lane支持依赖，删动态数组反复恢复和等价重复校验，没有降低half域、tap或薄面安全；同真实场输入whole-field逐byte一致。完整场景、生命周期、局部成本及残余噪声/边缘暗点只读[SCGI重构执行§12](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#12-scgi-r7-实施结果2026-10-31)；局部重构不证明AAA最终质量、源Compute性能或4GB复杂场景资格，低D合作project也并非净提速。
 
-2026-10-31 SCGI R6当前实现：receiver与world field/history分别64B/H与64B/H/role，保持ceil half域；16B完整reference＋112B/instance不可变发布快照无损恢复身份，query/screen独立lease、最后seed fence退休。cache新/reset代表压紧indirect seed，默认不再全H准备previous position/motion。lookup独立位置/cone寻址、中心0.01/rank0/有效归一；Native两tap/radius5盘状normal/plane重建，在实际shaded normal求值，保精确instance/双plane安全。full/stripe连续区间合并copy、remap完整5half halo；Gather/source/residual/debug/FrameProgram全部使用新ABI，既有满16SSBO/16sampled route不增加绑定。`surfaceCacheGiEvidence`公开screen strides与device级snapshot live/peak/retiring范围，不能把192H节省等同整个GI性能。55项合同、独立非恒定数值与真实主链局部接线结果见[SCGI重构执行§11](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#11-scgi-r6-实施结果2026-10-31)；后文旧112B/128B为历史时点，当前以本段为准。该段为R6时点，Gather执行和整链检查现见上文R7；正式全Renderer资格与未满足的画质目标不追认为完成。
 
-2026-10-31 SCGI R5当前实现：`ScgiSampling`稳定slot/lifetime独立Kronecker维度与完整attempt serial；`ScgiFiltering`short moments、effective32/seed16、A0/A2源数学，真实cohorts单独记录；A1采用patch/frame square采样。`SurfaceCacheGiSettings.updateMode`显式all-active/bounded，source-derived默认hemi2/connect2/pool128；Native有效transport替代diffuse IBL，统计confidence仅debug，invalid才fallback，Gather有效性不再由confidence0否决。HDR/unknown/inside/previous-only和完整材质能力保留；本段R5时点的112B屏幕产品与Native四tap已由上文R6替换。实际证据和限制见[SCGI重构执行§10](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#10-scgi-r5-实施结果2026-10-31)，不据局部通过宣称最终画质/源性能等价。
 
-2026-10-31 SCGI R4当前实现：`ScgiRuntime`单份queue-ordered world承载稳定slot、metadata、A2/stats，previous A0以独立64B/slot数值双角色发布；`ScgiCache`唯一winner刷新/替换代表，vector prefix共享free/live/category，persistent claims按touched IDs清理，无物理defrag或world bank copy。`ScgiInvalidation`核对当前instance/material/geometry/affine，`ScgiSpatial`统一旋转oct与球形cascade；Estimator通过current topology定位并验证previous numeric lifetime/transport，rank1需求同提交消费且成功continuation续命。screen仍112B，采样/能量/重建/Gather后续重构未完成。当前唯一步骤与证据见[SCGI重构执行](../implementation/eengine-scgi-reconstruction-execution-2026-10.md#9-scgi-r4-实施结果2026-10-31)；下文日期段落保留各历史时点，不把旧双bank/defrag描述当当前owner。
 
-2026-10-17 SCGI生产切换：`ScgiRenderer`组合真实query/cache/anchor/estimator/filter；公开`surfaceCacheGi`设置、preset与debug沿FrameProgram进入Surface前宏stage。GI私有112B half field/history分片经有序copy/halo供Native消费；96B lighting ranges保留全部local/VSM/solar/noise引用，单次window×bin partition，必要时GPU gather七个keyed VSM descriptor，无新增Native绑定。Native在真实shaded normal评价SH，以confidence混合environment×AO，材质occlusion仅一次，GI lighting response进入原Temporal；SSSR继续消费被GI照亮的Surface。默认关闭，启用后无旧GI选择器。旧probe/atlas/long-range/screen-diffuse与无consumer的旧BLAS/TLAS已删除，DynamicBvh cooker保留。缺页/非Product/不支持的形变保持unknown；不会把不完整AS当天空。近场residual未实施，完整画质与性能资格仍归后续单元。
 
-2026-10-17 SCGI近场接线：可选`ScgiGather`在同一SCGI owner下复用query scene、Native材质bin/几何与VT反馈，Surface后产生RGBA32F diffuse-only源、tile probe signed SH与下一代32B/H residual。Surface前按previous residual配对的world guide/identity重投影，Native通过112B lighting ranges与原目录读取，先合world+signed residual再非负处理。world seed/field/cache与screen残差独立；旧文的96B ranges及“residual未实施”是SCGI-8时点事实，现由该实现替代。专用场景与调试入口为`tools/scgi-lab.mjs`，测试覆盖与画质/成本限制只读执行§7.15；不宣称完整AAA资格。
 
-2026-10-18 SCGI query执行切换：`ScgiQueryArena`按有限storage范围聚合多Product BLAS与48B精确求交payload，以完整GpuScene实例构建scene TLAS；`ScgiQueryRouteWork`空间筛选实际ray，`scgi_query_scene`在invocation内完整遍历并内联Native MASK，最终material按Native Program bin求值。`ScgiGather` probe消费96B geometry closest，不运行diffuse graph；estimator与两类shadow共享同一query scene。旧per-asset实例TLAS、wavefront/quantum/tail控制和64B/ray continuation已删除；packed静态arena可跨刚体publication共享，candidate/fence/abort协议仍由原query publication持有。默认1080p实验屋已接通；R2 estimator批处理、R3 request-first Native源与SCGI-10仍未完成，不能将R1解读为GI质量或整Renderer性能资格。实际成本、诊断与限制只读执行§8.4。
 
-2026-10-18 SCGI estimator批处理：`ScgiEstimator`以GPU selected前缀组织patch×sample窗口，`scgi_estimator`用独占radiance、工作组prefix shadow队列、固定directional/sample顺序两级reduce产生原raw cohort；Native hit/完整MASK仍走R1 query。全局point/spot灯按稳定page/slot生成CDF，固定no-hit池、PDF/Jacobian、previous A0和abort/serial语义保留。示例batch1024不改变U128/hemi8/connect2/16方向；B7/64多patch及不同pool/shadow窗口真实GPU检查通过，默认1080p接通。R3 source仍全半屏准备；实际成本和验证边界见执行§8.5，不据R2关闭宣称整体实时或AAA画质合格。
 
-2026-10-18 SCGI Gather请求驱动切换：pre-Surface的geometry-only query经完整身份/双plane验证后，以GPU bitset产生exact anchor/sourcePixel请求。Native复用当前真实graph/VT/derivatives结果，只写请求的48B preparation；world-only SH独立于residual/IBL，invalid world仍保留emission/direct。`FinalPixelAbi` ranges当前128B，lighting binding2为read_write；world112B+residual32B+request8B+preparation48B组成200B/window half-pixel。full/stripe/remap在每窗口Native后drain到GI紧凑队列，再覆盖窗口，旧全H source材质分类/重求值已删除。Unlit可发布emission，无lighting owner时使用disabled ranges。post仅对真实缺失的非零visibility贡献compact软件shadow，太阳只复用实际合法fine/coarse VSM及有效receiver depth；source填充后保留原固定N/PDF/Gram/signed residual数学和下一帧消费。FrameProgram显式发布requests与preparation，GI仍拥有source/history；4 storage textures/16 sampled/16 SSBO最满route保持。实际资源增加、局部GPU验证、1080p成本及画质限制只读执行§8.6；前面96/112B与全H准备描述为各自历史时点，当前以本段为准。下一单元为SCGI-10。
 
 2026-10-25 XeGTAO源对齐：Preparation以单一padded r32float五级mip产品替换五纹理，
 Main/debug读取同一产品，保持逻辑floor-halved采样域与2/4输出能力档。
@@ -143,6 +123,16 @@ debug/bypass/denoise0固定0；AO不拥有独立history，既有abort/retry事�
 thin=0跳过额外length，动态thin公式完整保留；仍为8×8、原Medium/High采样数、FP32与96B常量。
 没有新增GPU图像、history、stage或PSO族，整数取样helper已删除。
 本轮实际成本、未采纳候选与数值覆盖只读[AO-3执行](../implementation/eengine-xegtao-quality-execution-2026-10.md#ao-3main源执行与实际瓶颈)。
+
+## Surfel GI V2 当前 Owner
+
+2026-11-03生产路径已替换旧SCGI。`WorldRenderState.surfelGi`拥有每View独立的persistent pool、cascaded grid、MSME/guiding/radial双角色与full-rate Resolve；捕获的WorldRay scene/材质/静态BLAS在同Scene共享。准备异步、编码借用既有command，成功提交才推进frame/parity，abort不发布，最后fence后退休。
+
+`GpuNativeMaterialScene`随native candidate冻结轻量baseColor/metallic/MASK alpha依赖与数字/资源，GI lease不能重读迟到CPU修改。`render/rayquery`拥有通用完整geometry/query cut、coverage unknown/fault、BLAS/TLAS和inline traversal；没有旧query transaction wrapper或完整Surface hit求值。太阳与环境、previous-only diffuse bounce为当前profile；local-light GI、skinning和透射不在其中。
+
+FrameProgram唯一`surfel-gi` stage发布rgba16float、linear Rec709、unexposed D=E/pi。NativeSurface一次texel读取并乘diffuse/material visibility，不再做cache/provenance/window lookup，不重复/pi或screen AO/environment diffuse。FinalPixelLighting目录回到32B的local/VSM/solar产品。旧SCGI owner/API/shaders/runtime示例已删除，历史细节只读[历史执行](../implementation/eengine-scgi-reconstruction-execution-2026-10.md)。
+
+源数学、适配差异、真实GPU验证及尚未达标的性能/画质只维护[Surfel GI设计](../design/eengine-surfel-gi-v2-2026-11.md)和[执行](../implementation/eengine-surfel-gi-v2-execution-2026-11.md)，不由本页晋级资格。
 
 ## 仍需验证
 

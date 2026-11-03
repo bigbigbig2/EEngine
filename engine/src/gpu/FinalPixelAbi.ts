@@ -1,12 +1,10 @@
-import { SCGI_ABI } from "../render/gi/ScgiAbi.js";
-import { VSM_RECEIVER_DESCRIPTOR_REFERENCES } from "./GpuVsmProjectionAbi.js";
 import { VSM_FILTER_DATA_BYTES } from "./GpuVsmFilterAbi.js";
 /** Internal V5 ABI used by the production Final Pixel frame program. */
 export const FINAL_PIXEL_DIRECTORY_WORDS = 8;
 export const FINAL_PIXEL_SOLAR_WIDTH = 256;
 export const FINAL_PIXEL_SOLAR_HEIGHT = 64;
 export const FINAL_PIXEL_SOLAR_BYTES = FINAL_PIXEL_SOLAR_WIDTH * FINAL_PIXEL_SOLAR_HEIGHT * 8;
-export const FINAL_PIXEL_LIGHTING_RANGES_BYTES = 128;
+export const FINAL_PIXEL_LIGHTING_RANGES_BYTES = 32;
 export const FINAL_PIXEL_DIRECTORY_WGSL = /* wgsl */ `
 struct NativeMaterialDirectoryEntry {
   constant_base: u32,
@@ -64,15 +62,6 @@ struct NativeTemporalSeedView {
 `;
 
 export interface FinalPixelLightingDirectoryPlan {
-  readonly residual: boolean;
-  readonly giOffset: number;
-  readonly giBytes: number;
-  readonly giWidth: number;
-  readonly giHeight: number;
-  readonly windowRows: number;
-  readonly windowWidth: number;
-  readonly remapped: boolean;
-  readonly nativeBytes: number;
   readonly lookupCount: number;
   readonly descriptorCount: number;
   readonly descriptorOffset: number;
@@ -98,14 +87,8 @@ export function planFinalPixelLightingDirectory(
   >,
   lookupCount: number,
   descriptorCount: number,
-  filterNoiseBytes = 0,
-  giExtent?: readonly [number, number],
-  residual = false,
-  giDivisor: 2 | 4 = 2
+  filterNoiseBytes = 0
 ): FinalPixelLightingDirectoryPlan {
-  if (giDivisor !== 2 && giDivisor !== 4) {
-    throw new RangeError("GI directory divisor must be two or four");
-  }
   for (const count of [lookupCount, descriptorCount]) {
     if (!Number.isSafeInteger(count) || count < 1 || count > 0xffffffff) {
       throw new RangeError("Final Pixel directory requires complete nonempty u32 domains");
@@ -127,59 +110,7 @@ export function planFinalPixelLightingDirectory(
   }
   const filterNoiseOffset = lookupOffset + lookupBytes;
   const baseBytes = filterNoiseOffset + filterNoiseBytes;
-  const giOffset = Math.ceil(baseBytes / alignment) * alignment;
-  const giWidth = giExtent === undefined ? 0 : Math.ceil(giExtent[0] / giDivisor);
-  const giHeight = giExtent === undefined ? 0 : Math.ceil(giExtent[1] / giDivisor);
-  if (giExtent !== undefined && giExtent.some((v) => !Number.isSafeInteger(v) || v < 1)) {
-    throw new RangeError("GI directory requires a complete internal extent");
-  }
-  const maximum = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
-  if (
-    giExtent !== undefined &&
-    (giExtent.some((v) => v > 0xffffffff) ||
-      !Number.isSafeInteger(giExtent[0] * giExtent[1]) ||
-      giExtent[0] * giExtent[1] > 0xffffffff)
-  ) {
-    throw new RangeError("GI directory source pixel identity exceeds u32");
-  }
-  const available = maximum - giOffset;
-  // Gather adds an 8B request and a disjoint 48B Native preparation per
-  // window half pixel. Include both before deciding full/stripe/remap.
-  const fieldStride = SCGI_ABI.halfField.stride + (residual ? 88 : 0);
-  const rowCapacity = giWidth === 0 ? 0 : Math.floor(available / (giWidth * fieldStride));
-  // Radius-five half-domain disk requires five complete rows on each side.
-  // Windows shade multiples of eight full rows, matching Native work tiles.
-  let windowRows =
-    giHeight <= rowCapacity ? (giExtent?.[1] ?? 0) : Math.floor(((rowCapacity - 10) * giDivisor) / 8) * 8;
-  const remapped = giWidth > 0 && windowRows < 1;
-  let windowWidth = giExtent?.[0] ?? 0;
-  let nativeBytes = 0;
-  if (remapped) {
-    // One receiver needs its exact local lookup and all bounded VSM fine/coarse
-    // descriptors, each with its original index. PCF taps
-    // stay inside the selected page and do not add descriptor references.
-    const fixed = solarBytes + filterNoiseBytes;
-    const windowBytes = (width: number, height: number) =>
-      fixed +
-      width * height * (8 + VSM_RECEIVER_DESCRIPTOR_REFERENCES * 20) +
-      (Math.ceil(width / giDivisor) + 10) * (Math.ceil(height / giDivisor) + 10) * fieldStride +
-      alignment * 3;
-    windowRows = 8;
-    while (windowWidth > 8 && windowBytes(windowWidth, windowRows) > maximum) {
-      windowWidth = Math.max(8, Math.floor(windowWidth / 16) * 8);
-    }
-    if (windowBytes(windowWidth, windowRows) > maximum) {
-      throw new RangeError("Complete GI work tile and local/VSM references exceed negotiated capacity");
-    }
-    while (windowRows + 8 <= giExtent![1] && windowBytes(windowWidth, windowRows + 8) <= maximum) {
-      windowRows += 8;
-    }
-    nativeBytes = windowBytes(windowWidth, windowRows);
-  }
-  const giBytes = remapped
-    ? 0
-    : giWidth * Math.min(giHeight, Math.ceil(windowRows / giDivisor) + 10) * fieldStride;
-  const bytes = giWidth === 0 || remapped ? baseBytes : giOffset + giBytes;
+  const bytes = baseBytes;
   if (
     !Number.isSafeInteger(bytes) ||
     bytes / 4 > 0xffffffff ||
@@ -188,15 +119,6 @@ export function planFinalPixelLightingDirectory(
     throw new RangeError("Final Pixel lighting directory exceeds negotiated capacity");
   }
   return Object.freeze({
-    residual,
-    giOffset,
-    giBytes,
-    giWidth,
-    giHeight,
-    windowRows,
-    windowWidth,
-    remapped,
-    nativeBytes: remapped ? nativeBytes : bytes,
     lookupCount,
     descriptorCount,
     descriptorOffset,
@@ -215,30 +137,6 @@ export function planFinalPixelLightingDirectory(
       descriptorCount,
       solarOffset / 4,
       filterNoiseOffset / 4,
-      giOffset / 4,
-      giBytes / 4,
-      giWidth,
-      giHeight,
-      0,
-      0,
-      0,
-      giExtent?.[0] ?? 0,
-      windowRows,
-      0,
-      giExtent?.[0] ?? 0,
-      giExtent?.[1] ?? 0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
       0,
       0
     ])
@@ -249,13 +147,8 @@ export const FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL = /* wgsl */ `
 @group(1) @binding(2) var<storage, read> lighting_directory: array<u32>;
 struct FinalPixelLightingRanges {
   local_vsm: vec4u,
-  segments: vec4u, // solar, noise, GI word offset, GI word length
-  gi: vec4u, // half width/height, window first half row, flags
-  window: vec4u, // first x, width, height, first y
-  extent_debug: vec4u,
-  remap: vec4u,
-  residual: vec4u, // signed coefficient word offset/length, enabled, screen divisor
-  source: vec4u, // request offset, preparation offset, half pixel count, enabled
+  segments: vec4u, // solar word offset, noise word offset, reserved, reserved
+
 }
 @group(1) @binding(9) var<uniform> lighting_ranges: FinalPixelLightingRanges;
 `;
@@ -269,33 +162,13 @@ fn final_pixel_local_lookup(index: u32) -> LocalLightLookup {
   return LocalLightLookup(lighting_directory[at], lighting_directory[at + 1u]);
 }
 var<private> final_pixel_receiver: vec2u;
-fn final_pixel_receiver_index() -> u32 {
-  return (final_pixel_receiver.y - lighting_ranges.window.w) * lighting_ranges.window.y +
-    final_pixel_receiver.x - lighting_ranges.window.x;
-}
 fn final_pixel_receiver_lookup(index: u32) -> LocalLightLookup {
-  if (lighting_ranges.remap.x == 0u) {
-    return final_pixel_local_lookup(index);
-  }
-  let at = lighting_ranges.local_vsm.x + final_pixel_receiver_index() * 2u;
-  return LocalLightLookup(lighting_directory[at], lighting_directory[at + 1u]);
+  return final_pixel_local_lookup(index);
 }
 fn final_pixel_vsm_descriptor_count() -> u32 {
   return lighting_ranges.local_vsm.w;
 }
 fn final_pixel_vsm_descriptor(index: u32) -> VsmSamplingDescriptor {
-  if (lighting_ranges.remap.x != 0u) {
-    let first = lighting_ranges.local_vsm.z + final_pixel_receiver_index() * ${VSM_RECEIVER_DESCRIPTOR_REFERENCES * 5}u;
-    for (var reference = 0u; reference < ${VSM_RECEIVER_DESCRIPTOR_REFERENCES}u; reference++) {
-      let at = first + reference * 5u;
-      if (lighting_directory[at] == index) {
-        return VsmSamplingDescriptor(lighting_directory[at + 1u], lighting_directory[at + 2u],
-          lighting_directory[at + 3u], lighting_directory[at + 4u]);
-      }
-    }
-    // Missing gather references are an implementation error, not a missing page.
-    return VsmSamplingDescriptor(0u, 0u, VSM_QUERY_MISSING, 0u);
-  }
   let at = lighting_ranges.local_vsm.z + index * 4u;
   if (index >= lighting_ranges.local_vsm.w || at + 3u >= arrayLength(&lighting_directory)) {
     return VsmSamplingDescriptor(0u, 0u, VSM_QUERY_MISSING, 0u);

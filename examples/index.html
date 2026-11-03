@@ -822,7 +822,7 @@
           <div class="tag-filters">
             <span class="tag-filters-label">技术标签:</span>
             <button class="tag-pill" data-tag="texture-compression">#texture-compression</button>
-            <button class="tag-pill" data-tag="scgi">#scgi</button>
+            <button class="tag-pill" data-tag="surfel-gi">#surfel-gi</button>
             <button class="tag-pill" data-tag="xegtao">#xegtao</button>
             <button class="tag-pill" data-tag="vsm">#vsm</button>
             <button class="tag-pill" data-tag="sssr">#sssr</button>
@@ -896,7 +896,7 @@
         </a>
 
         <!-- 3. Sponza -->
-        <a href="/integrated/sponza/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="integrated" data-subcategory="gi-ao" data-tags="integrated sponza scgi vsm vt sssr fsr3" data-search="sponza 综合全功能管线 vt 虚拟贴图 scgi vsm sssr yarn demo:sponza 5184">
+        <a href="/integrated/sponza/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="integrated" data-subcategory="gi-ao" data-tags="integrated sponza surfel-gi vsm vt sssr fsr3" data-search="sponza 综合全功能管线 vt 虚拟贴图 surfel-gi vsm sssr yarn demo:sponza 5184">
           <div class="card-header">
             <div class="card-badge-row">
               <span class="badge integrated">综合场景</span>
@@ -908,9 +908,9 @@
           </div>
           <div class="card-content">
             <div class="card-title">Sponza · 综合全功能渲染管线</div>
-            <p class="card-desc">经典 Sponza 宫殿大场景，贯通 Native WGSL 材质、Virtual Texture (VT) 虚拟贴图、VSM 阴影、XeGTAO、SSSR、SCGI 漫反射全局光照与 FSR3 抗锯齿。</p>
+            <p class="card-desc">经典 Sponza 宫殿大场景，贯通 Native WGSL 材质、Virtual Texture (VT) 虚拟贴图、VSM 阴影、XeGTAO、SSSR、Surfel GI 漫反射全局光照与 FSR3 抗锯齿。</p>
             <div class="card-tags">
-              <span class="tag">VT 虚拟贴图</span><span class="tag">VSM 阴影</span><span class="tag">SCGI 全局光</span><span class="tag">XeGTAO</span><span class="tag">FSR3</span>
+              <span class="tag">VT 虚拟贴图</span><span class="tag">VSM 阴影</span><span class="tag">Surfel GI 全局光</span><span class="tag">XeGTAO</span><span class="tag">FSR3</span>
             </div>
           </div>
           <div class="card-footer">
@@ -922,32 +922,8 @@
           </div>
         </a>
 
-        <!-- 4. SCGI Lab -->
-        <a href="/integrated/surface-cache-gi-lab/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="integrated" data-subcategory="gi-ao" data-tags="integrated webgpu gi surface-cache scgi debug procedural" data-search="surface cache gi 实验屋 scgi 程序化 全局光照 表面缓存 yarn demo:scgi 5173">
-          <div class="card-header">
-            <div class="card-badge-row">
-              <span class="badge integrated">综合场景</span>
-              <span class="card-route">integrated/surface-cache-gi</span>
-            </div>
-            <div class="card-open-arrow" title="在新标签页打开">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
-            </div>
-          </div>
-          <div class="card-content">
-            <div class="card-title">Surface Cache GI · 实验屋</div>
-            <p class="card-desc">纯程序化多连通房间与门窗遮挡场景，近场残差修复与 SCGI 漫反射光线追踪调试、同条件截图和探针/表面缓存数据导出，无需外部模型。</p>
-            <div class="card-tags">
-              <span class="tag">SCGI</span><span class="tag">表面缓存</span><span class="tag">近场残差</span><span class="tag">程序化场景</span>
-            </div>
-          </div>
-          <div class="card-footer">
-            <span class="open-link-text">打开示例 ↗</span>
-            <button class="cmd-btn" data-cmd="yarn demo:scgi" title="复制独立运行命令">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
-              <span>demo:scgi (5173)</span>
-            </button>
-          </div>
-        </a>
+        <!-- 4. Surfel GI Lab -->
+
 
         <!-- 5. XeGTAO Lab -->
         <a href="/integrated/xegtao-lab/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="integrated" data-subcategory="gi-ao" data-tags="integrated AO xegtao Dungeon webgpu diagnostics" data-search="xegtao dungeon 遮蔽实验室 深度金字塔 法线重建 环境遮蔽 yarn demo:ao 5173">
@@ -1031,28 +1007,28 @@
         </a>
 
         <!-- 8. Cornell Box -->
-        <a href="/modules/scgi-cornell-box/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="modules" data-subcategory="gi-ao" data-tags="module scgi gi cornell webgpu offline-cooked" data-search="scgi cornell box 经典色溢 color bleed three.js 离线 cooked yarn demo:scgi-cornell 5173">
+        <a href="/modules/surfel-gi/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="modules" data-subcategory="gi-ao" data-tags="module surfel-gi gi cornell webgpu guiding msme radial" data-search="surfel gi cornell box 经典色溢 color bleed three.js 离线 cooked yarn demo:surfel-gi 5183">
           <div class="card-header">
             <div class="card-badge-row">
               <span class="badge module">功能模块</span>
-              <span class="card-route">modules/scgi-cornell-box</span>
+              <span class="card-route">modules/surfel-gi</span>
             </div>
             <div class="card-open-arrow" title="在新标签页打开">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
             </div>
           </div>
           <div class="card-content">
-            <div class="card-title">SCGI · Cornell Box 经典色溢</div>
-            <p class="card-desc">经典 Cornell Box 场景导出与离线 Cook，验证漫反射多次反弹色溢 (Color Bleed) 现象、生产级 SCGI 接线与直接/间接光解耦合成。</p>
+            <div class="card-title">Surfel GI · Cornell Box 经典色溢</div>
+            <p class="card-desc">经典 Cornell / Room / Thin Geometry 程序化场景，验证漫反射多次反弹色溢 (Color Bleed) 现象、生产级 Surfel GI 接线与直接/间接光解耦合成。</p>
             <div class="card-tags">
-              <span class="tag">SCGI</span><span class="tag">Cornell Box</span><span class="tag">间接光色溢</span><span class="tag">离线 Cooked</span>
+              <span class="tag">Surfel GI</span><span class="tag">Cornell Box</span><span class="tag">间接光色溢</span><span class="tag">Persistent Surfels</span>
             </div>
           </div>
           <div class="card-footer">
             <span class="open-link-text">打开示例 ↗</span>
-            <button class="cmd-btn" data-cmd="yarn demo:scgi-cornell" title="复制独立运行命令">
+            <button class="cmd-btn" data-cmd="yarn demo:surfel-gi" title="复制独立运行命令">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
-              <span>demo:scgi-cornell (5173)</span>
+              <span>demo:surfel-gi (5183)</span>
             </button>
           </div>
         </a>

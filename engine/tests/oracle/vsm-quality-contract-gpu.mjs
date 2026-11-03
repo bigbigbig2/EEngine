@@ -13,7 +13,6 @@ import { SHADOW_TILE_QUERY_WGSL } from "../../.test-dist/shaders/shadow_tile_dom
 import { createHierarchicalWorkGenerationWgsl } from "../../.test-dist/shaders/hierarchical_work_generation.js";
 import { virtualGeometryShadowWorkWgsl } from "../../.test-dist/shaders/virtual_geometry_work.js";
 import { nativeVisibilityShader } from "../../.test-dist/shaders/native_visibility.js";
-import { scgiLightingGatherWgsl } from "../../.test-dist/shaders/scgi_lighting_gather.js";
 import {
   VSM_PROJECTION_CONSTANT_BYTES,
   VSM_DIMENSIONS_WORD,
@@ -217,8 +216,7 @@ ${SHADOW_TILE_QUERY_WGSL}
       }
     }
     for (const code of [
-      nativeVisibilityShader(null, [], { partitioned: true }).source,
-      scgiLightingGatherWgsl(false)
+      nativeVisibilityShader(null, [], { partitioned: true }).source
     ]) {
       const info = await device.createShaderModule({ code }).getCompilationInfo();
       check(!info.messages.some((m) => m.type === "error"), JSON.stringify(info.messages));

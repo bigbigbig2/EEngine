@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Surfel GI V2 / EEngine</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <canvas id="viewport"></canvas>
+    <aside>
+      <p class="eyebrow">EENGINE / LIGHT TRANSPORT</p>
+      <h1>Surfel GI <span>V2</span></h1>
+      <p id="phase">Preparing native GPU pipeline...</p>
+      <label
+        >Scene
+        <select id="scene">
+          <option value="cornell">Cornell / interior</option>
+          <option value="showcase">Room / showcase</option>
+          <option value="thin-geometry">Thin walls / stacked floors</option>
+        </select></label
+      >
+      <div class="switches">
+        <label><input id="gi" type="checkbox" checked /> GI</label
+        ><label><input id="guiding" type="checkbox" checked /> Guiding</label
+        ><label><input id="radial" type="checkbox" checked /> Radial visibility</label
+        ><label><input id="bounce" type="checkbox" checked /> Multi-bounce</label>
+      </div>
+      <label>Base samples <input id="samples" type="number" min="1" max="32" value="4" /></label
+      ><label
+        >Guiding probability <input id="strength" type="number" min="0" max="0.9" step="0.05" value="0.9"
+      /></label>
+      <label>Environment <input id="environment" type="number" min="0" step="0.1" value="1" /></label
+      ><label>GI direct scale <input id="direct" type="number" min="0" step="0.1" value="1" /></label
+      ><label>GI indirect scale <input id="indirect" type="number" min="0" step="0.1" value="1" /></label>
+      <label>Donor albedo boost <input id="albedo-boost" type="number" min="0" step="0.1" value="1" /></label>
+      <label
+        >Debug
+        <select id="debug"></select
+      ></label>
+      <div class="switches">
+        <label><input id="dynamic-light" type="checkbox" /> Dynamic Sun</label
+        ><label><input id="camera-motion" type="checkbox" /> Camera motion</label
+        ><label><input id="rigid-motion" type="checkbox" /> Rigid motion</label>
+      </div>
+      <details>
+        <summary>GPU cache counters</summary>
+        <pre id="stats">Waiting for first submitted cache</pre>
+      </details>
+      <button id="capture">Capture 24 GPU Frames</button>
+      <details>
+        <summary>GPU timings / P50, P95</summary>
+        <pre id="timings">Not captured</pre>
+      </details>
+      <p class="note">
+        Guiding / radial toggles are diagnostic alterations. Default retains both. Ray work belongs to
+        Surfels, never pixels. Timing: DevTools SurfelGI scopes; WorldRay and radial are inside Integrate.
+      </p>
+      <button id="release">Release GPU Resources</button>
+      <pre id="error"></pre>
+    </aside>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

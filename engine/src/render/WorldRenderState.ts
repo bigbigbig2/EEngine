@@ -1,5 +1,5 @@
 import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
-import type { ScgiRenderer } from "./gi/ScgiRenderer.js";
+import type { SurfelGiRenderer } from "./gi/surfel/SurfelGiRenderer.js";
 import type { PhysicalEnvironmentRuntime } from "./environment/PhysicalEnvironmentRuntime.js";
 import type { VsmResources } from "./vsm/VsmResources.js";
 import type { VsmDepthBoundsPass } from "./vsm/VsmDepthBoundsPass.js";
@@ -11,7 +11,7 @@ let nextWorldState = 1;
 export class WorldRenderState {
   readonly identity = nextWorldState++;
   readonly generation = new VsmGeneration();
-  scgi: ScgiRenderer | null = null;
+  surfelGi: SurfelGiRenderer | null = null;
   casterRevision = 0;
   motionRevision = 0;
   sceneEpoch = 0;
@@ -25,7 +25,7 @@ export class WorldRenderState {
   ) {}
 
   destroy(): void {
-    this.scgi?.retire(this.lastFence);
+    this.surfelGi?.retire(this.lastFence);
     this.vsm?.destroy();
     this.depthBounds?.destroy();
     this.physical?.destroy();

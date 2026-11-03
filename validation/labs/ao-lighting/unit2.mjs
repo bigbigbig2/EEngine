@@ -106,7 +106,7 @@ export async function runUnit2ContactChecks({ page, configure, capture, settle, 
   const visibility = await page.evaluate(() => {
     const { renderer } = window.__aoProbe;
     return { settings: renderer.ambientOcclusionSettings, sssr: renderer.screenSpaceReflectionsSettings,
-      geometry: window.dungeonDemo.report().load, scgi: renderer.surfaceCacheGiSettings };
+      geometry: window.dungeonDemo.report().load, surfelGi: renderer.surfelGiSettings };
   });
   record.finalState = visibility;
   record.costs = [];

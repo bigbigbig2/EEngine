@@ -1,4 +1,4 @@
-/** Shared exact raster CXY material semantics for Native and SCGI source projection. */
+/** Shared exact raster CXY material semantics for Native and Surfel GI source projection. */
 export const NATIVE_GEOMETRY_INPUTS_WGSL = /* wgsl */ `
 fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
   let length2 = dot(value, value);

@@ -1,15 +1,9 @@
-import { SURFACE_CACHE_GI_PRESETS, surfaceCacheGiSettings } from "../../../engine/src/index.ts";
+import { SURFEL_GI_PRESETS, surfelGiSettings } from "../../../engine/src/index.ts";
 
 export const SPONZA_CENTER = [-0.484151390183456, 5.211963168697533, -0.3095244287641208] as const;
 
-// Balanced transport, with a 23 m outer support radius covering the original
-// ~30 x 12 x 18 m model. Focus never substitutes for the real shading camera.
-export const SPONZA_GI = surfaceCacheGiSettings({
-  ...SURFACE_CACHE_GI_PRESETS.balanced,
-  resolution: 24,
-  cacheFocus: SPONZA_CENTER,
-  gather: false
-});
+// Complete donor core at the shared Balanced working-set capacity.
+export const SPONZA_GI = surfelGiSettings(SURFEL_GI_PRESETS.balanced);
 
 export const SPONZA_RESOURCE_BUDGET = Object.freeze({
   geometryCapacityBytes: 512 * 1024 ** 2,

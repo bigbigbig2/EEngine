@@ -146,11 +146,33 @@ export async function runDistributionConsumer() {
     check(Number(renderer.frame_count) === 3, "textured native frame must submit");
     await renderer.device.queue.onSubmittedWorkDone();
     check(errors.length === 0, errors.join("\n"));
+    // Installed-package Surfel GI exercises runtime noise URL, attribution,
+    // source-free WorldRay/material bindings and public breaking API exports.
+    const giMaterial = new StandardMaterial();
+    giMaterial.diffuse_color.set(0.7, 0.3, 0.1, 1);
+    const giMesh = Mesh.from(new BoxGeometry(2, 2, 2), giMaterial);
+    giMesh.position.x = 1;
+    scene.add(giMesh);
+    renderer.setSurfelGiSettings({ enabled: true, capacity: 128 });
+    await renderer.prepare(scene);
+    const target = renderer.frame_count + 3;
+    for (let tries = 0; tries < 3000 && renderer.frame_count < target; tries++) {
+      renderer.render(scene, camera);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    check(renderer.frame_count === target, "installed Surfel GI frame must submit");
+    await renderer.device.queue.onSubmittedWorkDone();
+    check(
+      renderer.surfelGiEvidence(scene)?.frames.some((frame) => frame > 0),
+      "installed cache consumer"
+    );
+    check(errors.length === 0, errors.join("\n"));
     return {
       frames: renderer.frame_count,
       workerProfiles: ["portable-single", "portable-pool", "isolated-pthreads"],
       dynamicWasm: true,
       imageGpu: true,
+      surfelGi: true,
       errors
     };
   } finally {

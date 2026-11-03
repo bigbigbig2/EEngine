@@ -270,7 +270,7 @@ async function start(): Promise<void> {
     renderScale: 1,
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: SSSR_KITCHEN_PRESET,
-    surfaceCacheGi: { enabled: false }
+    surfelGi: { enabled: false }
   });
   initializing = renderer.initialize({ context }).then(() => {
     initialized = true;

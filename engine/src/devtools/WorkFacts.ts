@@ -11,7 +11,7 @@ const FACTS = [
     "surface.dispatchCommands",
     "NativeSurface",
     "dispatch",
-    "Encoded native shading dispatch commands across actual GI windows, including zero-work indirect commands"
+    "Encoded native shading dispatch commands across actual program bins, including zero-work indirect commands"
   ],
   [
     "lighting.admittedLocalLights",
@@ -21,15 +21,15 @@ const FACTS = [
   ],
   [
     "gi.queryRevision",
-    "ScgiRenderer",
+    "SurfelGiRenderer",
     "revision",
-    "Exact query-scene revision used by the encoded SCGI transaction"
+    "Exact query-scene revision used by the encoded Surfel GI frame"
   ],
   [
     "gi.historyInputValid",
-    "ScgiRenderer",
+    "SurfelGiRenderer",
     "boolean",
-    "Input previous-valid flag of the encoded SCGI transaction, not a GPU cache hit ratio"
+    "Input previous-valid flag of the encoded Surfel GI frame, not a GPU cache hit ratio"
   ],
   [
     "temporal.historyInputValid",

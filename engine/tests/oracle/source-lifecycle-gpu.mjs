@@ -21,7 +21,7 @@ export async function runSourceLifecycleGpu() {
     enableVsm: true,
     enablePhysicalEnvironment: true,
     screenSpaceReflections: { enabled: false },
-    surfaceCacheGi: { enabled: false },
+    surfelGi: { enabled: false },
     ambientOcclusion: { enabled: false },
     autoExposure: false,
     fixedExposure: 1

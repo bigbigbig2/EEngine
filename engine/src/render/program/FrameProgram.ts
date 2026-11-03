@@ -18,9 +18,6 @@ export type FrameProduct =
   | "reflection-surface"
   | "reflection-depth"
   | "indirect-diffuse"
-  | "indirect-diffuse-residual"
-  | "gi-source-requests"
-  | "gi-source-preparation"
   | "indirect-specular"
   | "opaque-reflected-radiance"
   | "surface-radiance"
@@ -48,8 +45,7 @@ export type FrameProgramStage =
   | "local-light-work"
   | "xe-gtao"
   | "vsm"
-  | "surface-cache-gi"
-  | "surface-cache-gi-gather"
+  | "surfel-gi"
   | "sssr"
   | "surface"
   | "physical-sky"
@@ -106,8 +102,7 @@ export type FrameProgramRequest = FrameProgramBase &
         /** Union of the texture banks referenced by the active resident sets. */
         textureBankMask?: number;
         hasLit: boolean;
-        surfaceCacheGi?: boolean;
-        surfaceCacheGiGather?: boolean;
+        surfelGi?: boolean;
         reflectionProfile?: SssrProfile;
         reflectionDebugLobe?: 0 | 1;
         aoProfile?: FrameAoProfile;
@@ -222,39 +217,12 @@ const PRODUCT_SPEC: Readonly<
     version: "frame"
   },
   "indirect-diffuse": {
-    producer: "surface-cache-gi",
-    domain: "internal-half",
-    format: "structured-buffer",
-    value: "64B world-only directional irradiance, guide and exact immutable receiver reference",
-    coverage: "full ceil half internal",
-    invalid: "zero valid flags; confidence is not availability",
-    version: "history-role"
-  },
-  "indirect-diffuse-residual": {
-    producer: "surface-cache-gi-gather",
-    domain: "internal-half",
-    format: "structured-buffer",
-    value: "next-frame signed diffuse residual, probe guide and variance",
-    coverage: "bounded screen probes over full ceil half internal",
-    invalid: "zero correction; world-only remains valid",
-    version: "history-role"
-  },
-  "gi-source-requests": {
-    producer: "surface-cache-gi",
-    domain: "gpu-work",
-    format: "structured-buffer",
-    value: "exact anchor requests and validated direction mapping",
-    coverage: "GPU deduplicated requested sources",
-    invalid: "no source request",
-    version: "frame"
-  },
-  "gi-source-preparation": {
-    producer: "surface",
-    domain: "gpu-work",
-    format: "structured-buffer",
-    value: "Native diffuse preparation and qualified solar visibility",
-    coverage: "requested exact source pixels",
-    invalid: "unproduced source",
+    producer: "surfel-gi",
+    domain: "internal-full",
+    format: "rgba16float",
+    value: "unexposed linear Rec709 diffuse irradiance over pi",
+    coverage: "full internal",
+    invalid: "zero indirect diffuse",
     version: "frame"
   },
   "reflection-surface": {
@@ -521,7 +489,10 @@ const INPUT_CONTRACTS: Readonly<
   },
   "ao-preview-radiance": {
     depth: { domain: "internal-full", value: "reverse depth" },
-    "indirect-visibility": { domain: "internal-full", value: "packed view-space bent normal RGB8 + unexposed visibility A8" }
+    "indirect-visibility": {
+      domain: "internal-full",
+      value: "packed view-space bent normal RGB8 + unexposed visibility A8"
+    }
   },
   "debug-color": {
     "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" },
@@ -532,7 +503,10 @@ const INPUT_CONTRACTS: Readonly<
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     depth: { domain: "internal-full", value: "reverse depth" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
-    "indirect-visibility": { domain: "internal-full", value: "packed view-space bent normal RGB8 + unexposed visibility A8" }
+    "indirect-visibility": {
+      domain: "internal-full",
+      value: "packed view-space bent normal RGB8 + unexposed visibility A8"
+    }
   },
   "bloom-hdr": { "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" } },
   "adapted-exposure": {
@@ -546,28 +520,6 @@ const INPUT_CONTRACTS: Readonly<
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     depth: { domain: "internal-full", value: "reverse depth" }
-  },
-  "indirect-diffuse-residual": {
-    "gi-source-preparation": {
-      domain: "gpu-work",
-      value: "Native diffuse preparation and qualified solar visibility"
-    },
-    "indirect-diffuse": {
-      domain: "internal-half",
-      value: "64B world-only directional irradiance, guide and exact immutable receiver reference"
-    }
-  },
-  "gi-source-requests": {
-    "indirect-diffuse": {
-      domain: "internal-half",
-      value: "64B world-only directional irradiance, guide and exact immutable receiver reference"
-    }
-  },
-  "gi-source-preparation": {
-    "gi-source-requests": {
-      domain: "gpu-work",
-      value: "exact anchor requests and validated direction mapping"
-    }
   },
   "temporal-response": { visibility: { domain: "internal-full", value: "packed VisibilityKey" } },
   "temporal-seed": {
@@ -609,17 +561,16 @@ const INPUT_CONTRACTS: Readonly<
   },
   "surface-radiance": {
     "indirect-diffuse": {
-      domain: "internal-half",
-      value: "64B world-only directional irradiance, guide and exact immutable receiver reference"
-    },
-    "gi-source-requests": {
-      domain: "gpu-work",
-      value: "exact anchor requests and validated direction mapping"
+      domain: "internal-full",
+      value: "unexposed linear Rec709 diffuse irradiance over pi"
     },
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     "local-light-work": { domain: "gpu-work", value: "finalized bounded local-light work" },
-    "indirect-visibility": { domain: "internal-full", value: "packed view-space bent normal RGB8 + unexposed visibility A8" },
+    "indirect-visibility": {
+      domain: "internal-full",
+      value: "packed view-space bent normal RGB8 + unexposed visibility A8"
+    },
     "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
     depth: { domain: "internal-full", value: "reverse depth" }
   },
@@ -699,7 +650,11 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     throw new RangeError("Frame Program texture bank mask is invalid");
   }
   const reflectionProfile = request.reflectionProfile ?? "off";
-  if (request.reflectionDebugLobe !== undefined && request.reflectionDebugLobe !== 0 && request.reflectionDebugLobe !== 1) {
+  if (
+    request.reflectionDebugLobe !== undefined &&
+    request.reflectionDebugLobe !== 0 &&
+    request.reflectionDebugLobe !== 1
+  ) {
     throw new RangeError("SSSR debug lobe must be base or coat");
   }
   if (
@@ -709,7 +664,12 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     throw new RangeError("SSSR requires a lit Native consumer and a supported output profile");
   }
   const aoProfile = request.aoProfile ?? "off";
-  if (aoProfile !== "off" && aoProfile !== "directional-medium" && aoProfile !== "directional-high" && aoProfile !== "directional-ultra") {
+  if (
+    aoProfile !== "off" &&
+    aoProfile !== "directional-medium" &&
+    aoProfile !== "directional-high" &&
+    aoProfile !== "directional-ultra"
+  ) {
     throw new RangeError("Frame Program AO profile is invalid");
   }
   if (aoProfile !== "off" && (!request.hasLit || activeSets.length === 0)) {
@@ -780,8 +740,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.activeSets,
     request.textureBankMask ?? 0xffff,
     request.hasLit,
-    request.surfaceCacheGi === true,
-    request.surfaceCacheGiGather === true,
+    request.surfelGi === true,
     request.reflectionProfile ?? "off",
     request.reflectionProfile === "base" && request.reflectionDebugLobe === 1,
     request.aoProfile ?? "off",
@@ -798,12 +757,6 @@ function structuralKey(request: FrameProgramRequest): string {
 function dependencies(product: FrameProduct, request: FrameProgramRequest): readonly FrameProduct[] {
   if (request.kind === "empty") return [];
   switch (product) {
-    case "indirect-diffuse-residual":
-      return ["gi-source-preparation", "indirect-diffuse"];
-    case "gi-source-preparation":
-      return ["gi-source-requests"];
-    case "gi-source-requests":
-      return ["indirect-diffuse"];
     case "indirect-diffuse":
       return ["visibility", "meshlet-work", "depth"];
     case "reflection-surface":
@@ -901,8 +854,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         "meshlet-work",
         "depth",
         ...(request.hasLit ? ["local-light-work" as const] : []),
-        ...(request.surfaceCacheGi ? ["indirect-diffuse" as const] : []),
-        ...(request.surfaceCacheGiGather ? ["gi-source-requests" as const] : []),
+        ...(request.surfelGi ? ["indirect-diffuse" as const] : []),
         ...(request.physicalEnvironment &&
         (request.shadowProfile === "vsm-directional-high" ||
           request.shadowProfile === "vsm-directional-bounded")
@@ -1011,9 +963,6 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
   requireProduct("temporal-seed");
   requireProduct("temporal-response");
   requireProduct("temporal-identity");
-  if (request.surfaceCacheGiGather) {
-    requireProduct("indirect-diffuse-residual");
-  }
   const temporalDebug =
     request.debugView === RenderDebugViewValue.Velocity ||
     request.debugView === RenderDebugViewValue.HistoryValidity ||
@@ -1041,9 +990,8 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       ? ["vsm" as const]
       : []),
     ...(request.aoProfile !== "off" ? ["xe-gtao" as const] : []),
-    ...(request.surfaceCacheGi ? ["surface-cache-gi" as const] : []),
+    ...(request.surfelGi ? ["surfel-gi" as const] : []),
     "surface",
-    ...(request.surfaceCacheGiGather ? ["surface-cache-gi-gather" as const] : []),
     ...(isSssrProfile(request.reflectionProfile) ? ["sssr" as const] : []),
     ...(request.physicalEnvironment ? ["physical-sky" as const, "aerial" as const] : []),
     ...(request.authoredEnvironment ? ["authored-background" as const] : []),
@@ -1066,11 +1014,6 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       .filter((candidate) => dependencies(candidate, request).includes(product))
       .map((candidate) => productSpec(candidate, request).producer);
     if (product === "swapchain") consumers.push("canvas");
-    if (product === "indirect-diffuse-residual") {
-      // This is a committed role read by the next frame's pre-Surface GI
-      // stage, not a same-frame edge back from Surface to its producer.
-      consumers.push("surface-cache-gi");
-    }
     if (product === "hzb") {
       if (request.previousHzb || request.currentHzbLateRecheck) consumers.push("visibility");
     }
@@ -1080,9 +1023,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
         : spec.domain === "output-full"
           ? [request.outputWidth, request.outputHeight]
           : spec.domain === "internal-half"
-            ? product === "indirect-diffuse" || product === "indirect-diffuse-residual"
-              ? [Math.ceil(request.internalWidth / 2), Math.ceil(request.internalHeight / 2)]
-              : [Math.max(1, request.internalWidth >>> 1), Math.max(1, request.internalHeight >>> 1)]
+            ? [Math.max(1, request.internalWidth >>> 1), Math.max(1, request.internalHeight >>> 1)]
             : [request.internalWidth, request.internalHeight];
     return Object.freeze({
       ...spec,

@@ -18,7 +18,7 @@
       <header class="panel-header">
         <div>
           <h1>Sponza Integrated</h1>
-          <span>Native shading / SCGI / VSM / VT</span>
+          <span>Native shading / Surfel GI / VSM / VT</span>
         </div>
         <button
           id="panel-toggle"
@@ -71,7 +71,7 @@
           <div title="Synchronous render() call only; excludes async resumes and preparation callbacks">
             <span>Render call P50</span><strong id="quick-cpu">--</strong>
           </div>
-          <div title="Complete command GPU span, including SCGI/query work, copy and clear; not wall FPS">
+          <div title="Complete command GPU span, including Surfel GI/query work, copy and clear; not wall FPS">
             <span>GPU command P50</span><strong id="quick-gpu">--</strong>
           </div>
         </div>
@@ -99,7 +99,7 @@
           </details>
           <section class="effect section">
             <label class="effect-heading" for="gi"
-              ><span>SCGI <small>World diffuse GI / Balanced</small></span
+              ><span>Surfel GI <small>World diffuse GI / Balanced</small></span
               ><input
                 id="gi"
                 class="switch"
@@ -110,27 +110,24 @@
             /></label>
             <div id="gi-parameters" class="effect-parameters">
               <label class="toggle-row"
-                >Near-field Gather<input id="gather" class="switch" type="checkbox" role="switch"
+                >Multi-bounce<input id="gather" class="switch" type="checkbox" role="switch"
               /></label>
               <label class="control"
                 >GI view<select id="gi-debug">
                   <option value="off">Final shaded</option>
-                  <option value="world-only">World irradiance</option>
-                  <option value="appearance-world-only">World diffuse appearance</option>
-                  <option value="confidence">Confidence</option>
-                  <option value="availability">Coverage / availability</option>
                   <option value="irradiance">Irradiance</option>
-                  <option value="residual">Gather residual</option>
-                  <option value="gather-confidence">Gather confidence</option>
-                  <option value="gather-source">Gather source</option>
+                  <option value="availability">Coverage / availability</option>
+                  <option value="variance">MSME variance</option>
+                  <option value="inconsistency">MSME inconsistency</option>
+                  <option value="radial-depth">Radial depth</option>
+                  <option value="resolve-count">Resolve surfel count</option>
                 </select></label
               >
               <p class="note">
-                Balanced world GI is on; Gather is opt-in and adds transport work. The bounded cache stays
-                around the full model, not the view. Low-frequency bias, noise and multi-bounce convergence
-                remain open.
+                Balanced Surfel GI uses persistent world samples and full-resolution resolve. Multi-bounce
+                reuses previous-frame irradiance. Quality and thermal performance remain under validation.
               </p>
-              <output id="gi-state">Preparing SCGI</output>
+              <output id="gi-state">Preparing Surfel GI</output>
             </div>
             <div class="vsm-actions">
               <button id="restore-bistro" class="text-button">Restore Bistro (GI off)</button
@@ -346,7 +343,7 @@
                 AO 视图：白=可见，黑=遮蔽，仅显示屏幕 AO。最终材质使用 min(screen AO, material AO)：bent
                 normal 引导环境漫反射及 Base / Coat GTSO，也对每个直接光计算方向性 micro-shadow，与几何
                 visibility 取 min，不乘整张最终颜色。micro-shadow 不替代几何投影；关闭 XeGTAO 仍保留材质
-                AO。SCGI 已积分遮挡的输运不重复乘屏幕 AO。本示例 VSM 默认开启。
+                AO。Surfel GI 已积分遮挡的输运不重复乘屏幕 AO。本示例 VSM 默认开启。
               </p>
             </div>
             <p id="ao-state">XeGTAO enabled · Ultra · radius 1 m.</p>
@@ -772,7 +769,7 @@
           <summary>Material / current scope</summary>
           <div class="section-body">
             <p class="limitation">
-              Original Sponza materials. SCGI quality/convergence remains limited; no three.js light probes.
+              Original Sponza materials. Surfel GI quality/convergence remains limited; no three.js light probes.
             </p>
             <p class="limitation" id="importer-note">
               Pinned Khronos Sponza: 262,267 triangles / 25 materials / 69 source images.

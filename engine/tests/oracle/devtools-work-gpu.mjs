@@ -15,20 +15,7 @@ export async function runDevToolsWorkGpu() {
   const renderer = new Renderer({
     autoExposure: false,
     fixedExposure: 1,
-    surfaceCacheGi: {
-      enabled: true,
-      resolution: 4,
-      cascades: 2,
-      patches: 128,
-      updates: 16,
-      requests: 1024,
-      bounceRequests: 64,
-      voxelSize: 4,
-      hemisphereSamples: 2,
-      batchRays: 64,
-      primitiveCapacity: 32,
-      queryMaximumBytes: 32 * 1024 ** 2
-    }
+    surfelGi: { enabled: true, capacity: 128, diagnostics: true }
   });
   const errors = [];
   try {
@@ -92,8 +79,22 @@ export async function runDevToolsWorkGpu() {
     for (const id of ["vsm.invalidatedPages", "vsm.dirtyPages", "vsm.selectedPages", "vsm.pendingPages"])
       assert.equal(values[id].status, "available", id);
     assert.ok(values["vsm.selectedPages"].value <= values["vsm.dirtyPages"].value);
-    await tick();
-    const stable = readDevToolsFrames(runtime).at(-1);
+    let stable;
+    // VSM may still be settling its normal projection/coverage publication.
+    // Wait for the actual skipped producer, not one assumed warmup frame.
+    for (let attempt = 0; attempt < 32; attempt++) {
+      await tick();
+      stable = readDevToolsFrames(runtime).at(-1);
+      for (let attempt = 0; attempt < 1000 && stable.finalization !== "complete"; attempt++) {
+        await delay();
+        stable =
+          readDevToolsFrames(runtime).find((frame) => frame.key.attemptSerial === stable.key.attemptSerial) ??
+          stable;
+      }
+      assert.equal(stable.finalization, "complete", "readback must settle before inspecting applicability");
+      if (stable.metrics.find((m) => m.metricId === "vsm.invalidatedPages").status === "not-applicable")
+        break;
+    }
     assert.equal(stable.metrics.find((m) => m.metricId === "vsm.invalidatedPages").status, "not-applicable");
     const capacity = runtime.capacities;
     runtime.startCapture({
@@ -117,7 +118,7 @@ export async function runDevToolsWorkGpu() {
       }
     });
     runtime.capturePrepared();
-    renderer.setSurfaceCacheGiSettings({ enabled: false });
+    renderer.setSurfelGiSettings({ enabled: false });
     renderer.shadowVisibilityEnabled = false;
     await tick();
     await tick(new Scene());
@@ -138,7 +139,7 @@ export async function runDevToolsWorkGpu() {
     assert.equal(errors.length, 0);
     return {
       realVsmHeaders: true,
-      scgiEncodeFacts: true,
+      surfelGiEncodeFacts: true,
       localLights: 1,
       surface: values["surface.dispatchCommands"].value,
       disabledAndEmpty: true,

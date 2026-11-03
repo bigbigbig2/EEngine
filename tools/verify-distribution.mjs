@@ -24,7 +24,10 @@ for (const notice of [
   "tools/asset-core/THIRD_PARTY_NOTICES.md",
   "tools/web-geometry-cooker/THIRD_PARTY_NOTICES.md",
   "src/assets/codec/vendor/image-resample/LICENSE",
-  "src/render/ao/LICENSE-XeGTAO.txt"
+  "src/render/ao/LICENSE-XeGTAO.txt",
+  "src/render/assets/surfel-gi/LICENSE.webgiya.txt",
+  "src/render/assets/surfel-gi/NOTICE.txt",
+  "src/render/assets/surfel-gi/source.json"
 ]) {
   assert.ok((await readFile(resolve(installed, "notices", notice))).length > 0);
 }

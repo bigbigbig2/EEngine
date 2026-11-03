@@ -187,7 +187,7 @@ async function start(): Promise<void> {
     renderScale: 1,
     ambientOcclusion: { enabled: true, quality: "high", denoisePasses: 1 },
     screenSpaceReflections: { enabled: false },
-    surfaceCacheGi: { enabled: false },
+    surfelGi: { enabled: false },
   });
   initializing = renderer.initialize({ context }).then(() => { initialized = true; });
   await initializing;

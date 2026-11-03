@@ -53,7 +53,7 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   {
     id: 15,
     owner: "Renderer",
-    name: "SCGI preparation wait (async wall, not CPU busy)",
+    name: "Surfel GI preparation wait (async wall, not CPU busy)",
     domain: "cpu",
     role: "production"
   },
@@ -303,177 +303,30 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     role: "production"
   },
   {
-    id: 137,
-    owner: "ScgiAnchors",
-    name: "ScgiAnchors/encodeAnchors/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 138,
-    owner: "ScgiAnchors",
-    name: "ScgiAnchors/encodeSeeds/compute-2",
-    domain: "gpu",
-    role: "production"
-  },
-  {
     id: 139,
-    owner: "ScgiBvhBuild",
-    name: "ScgiBvhBuild/encodeBuild/compute-1",
+    owner: "WorldRayBvh",
+    name: "WorldRayBvh/encodeBuild/compute-1",
     domain: "gpu",
     role: "production"
   },
   {
     id: 140,
-    owner: "ScgiBvhBuild",
-    name: "ScgiBvhBuild/encodeBuild/compute-2",
+    owner: "WorldRayBvh",
+    name: "WorldRayBvh/encodeBuild/compute-2",
     domain: "gpu",
     role: "production"
   },
   {
     id: 141,
-    owner: "ScgiBvhBuild",
-    name: "ScgiBvhBuild/encodeBuild/compute-3",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 142,
-    owner: "ScgiCache",
-    name: "ScgiCache/encode/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 143,
-    owner: "ScgiCache",
-    name: "ScgiCache/encode/compute-2",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 144,
-    owner: "ScgiCache",
-    name: "ScgiCache/encode/compute-3",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 145,
-    owner: "ScgiEstimator",
-    name: "ScgiEstimator/encode/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 146,
-    owner: "ScgiFilter",
-    name: "ScgiFilter/encode/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 147,
-    owner: "ScgiGather",
-    name: "ScgiGather/dispatch/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 148,
-    owner: "ScgiGather",
-    name: "ScgiGather/encode/compute-2",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 149,
-    owner: "ScgiGather",
-    name: "ScgiGather/drainNativeWindow/compute-3",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 150,
-    owner: "ScgiGather",
-    name: "ScgiGather/encodeDebug/compute-4",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 151,
-    owner: "ScgiInvalidation",
-    name: "ScgiInvalidation/encode/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 152,
-    owner: "ScgiNativeWindow",
-    name: "ScgiNativeWindow/encodeScgiNativeWindow/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 153,
-    owner: "ScgiQueryArena",
-    name: "ScgiQueryArena/encode/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 154,
-    owner: "ScgiQueryExecution",
-    name: "ScgiQueryExecution/encode/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 155,
-    owner: "ScgiQueryExecution",
-    name: "ScgiQueryExecution/encode/compute-2",
+    owner: "WorldRayBvh",
+    name: "WorldRayBvh/encodeBuild/compute-3",
     domain: "gpu",
     role: "production"
   },
   {
     id: 156,
-    owner: "ScgiQueryGeometry",
-    name: "ScgiQueryGeometry/encodeBounds/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 157,
-    owner: "ScgiQueryHitWork",
-    name: "ScgiQueryHitWork/encode/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 158,
-    owner: "ScgiQueryRayCount",
-    name: "ScgiQueryRayCount/encode/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 159,
-    owner: "ScgiQueryRayCount",
-    name: "ScgiQueryRayCount/encode/compute-2",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 160,
-    owner: "ScgiQueryRouteWork",
-    name: "ScgiQueryRouteWork/encode/compute-1",
-    domain: "gpu",
-    role: "production"
-  },
-  {
-    id: 161,
-    owner: "ScgiQueryTraversal",
-    name: "ScgiQueryTraversal/encode/compute-1",
+    owner: "WorldRayGeometry",
+    name: "WorldRayGeometry/encodeBounds/compute-1",
     domain: "gpu",
     role: "production"
   },
@@ -834,6 +687,10 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     domain: "gpu",
     role: "instrumentation"
   },
-  { id: 226, owner: "ScgiSupport", name: "ScgiSupport/encode/influence", domain: "gpu", role: "production" },
-  { id: 227, owner: "Command", name: "Complete command GPU span", domain: "gpu", role: "instrumentation" }
+  { id: 227, owner: "Command", name: "Complete command GPU span", domain: "gpu", role: "instrumentation" },
+  ...["Initialize", "Prepare", "Find Missing", "Age", "Allocate", "Arguments",
+    "Grid Clear", "Grid Count", "Grid Scan", "Grid Collect", "Grid Prefix", "Grid Merge", "Grid Scatter",
+    "Integrate (WorldRay + Radial)", "Resolve", "Lifecycle"].map((name, index) => ({
+    id: 228 + index, owner: "SurfelGI", name: `SurfelGI/${name}`, domain: "gpu" as const, role: "production" as const
+  }))
 ];

@@ -57,37 +57,18 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
   assert.match(shader, /End attributes\/material\/local\/IBL|no second geometry or material load/);
 });
 
-test("SCGI requires transport visibility provenance, not confidence exemption", () => {
+test("Surfel GI is one texture read without provenance or repeated pi/AO", () => {
   const graph = new AppearanceGraphBuilder();
   graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
   const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
   const descriptor = nativeSurfaceDescriptor(program, [], {
-    compact: true,
-    productGeometry: true,
-    unlit: false,
-    reactive: true,
-    physicalSun: true,
-    finalPixel: true,
-    surfaceCacheGi: true
+    compact: true, productGeometry: true, unlit: false, reactive: true,
+    physicalSun: true, finalPixel: true, surfelGi: true
   });
-  assert.match(descriptor.source, /SCGI_TRANSPORT_VISIBILITY/);
-  assert.match(descriptor.source, /flags & \(3u \| SCGI_TRANSPORT_VISIBILITY\)/);
-  assert.match(descriptor.source, /if \(!scgi_has_transport_visibility\(flags\)\)/);
-  assert.match(
-    descriptor.source,
-    /scgi_compose_diffuse_irradiance\(irradiance, diffuse_ao, gi\.xyz, occlusion.material_visibility, gi\.w > 0\.0\)/
-  );
-  assert.match(descriptor.source, /visibility_integrated_transport \* material_visibility/);
-  assert.match(descriptor.source, /if \(transport_available\)/);
-  assert.doesNotMatch(descriptor.source, /mix\(fallback, transport/);
-  assert.match(
-    descriptor.source,
-    /scgi_native_source\(pixel, material.diffuse \* 0.3183098861837907, material.occlusion,/
-  );
-  assert.match(
-    descriptor.source,
-    /scgi_native_source_sun\(pixel, sun_visibility, vsm_visibility_qualified\)/
-  );
+  assert.match(descriptor.source, /let gi = textureLoad\(surfel_gi_diffuse, vec2i\(pixel\), 0\).rgb/);
+  assert.match(descriptor.source, /let diffuse = gi \* material.diffuse \* occlusion.material_visibility;/);
+  assert.doesNotMatch(descriptor.source, /scgi_|SCGI_|gi \* material.diffuse \* RECIPROCAL_PI/);
+  assert.ok(descriptor.groups[1].some(entry => entry.binding === 17 && entry.texture));
 });
 
 test("native Surface consumes the graph compiler's base and coat Product direction validity outputs", () => {

@@ -1,7 +1,6 @@
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
 import { nativeGeometryInputsWgsl } from "./native_geometry_inputs.js";
-import { SCGI_NATIVE_WGSL } from "./scgi_native.js";
 import { nativePublicationAccessors } from "../gpu/NativePublicationAbi.js";
 import { VIRTUAL_TEXTURE_FEEDBACK_WGSL } from "./virtual_texture.js";
 import { VT_FEEDBACK_MAILBOX_WORDS } from "../gpu/VirtualTextureAbi.js";
@@ -30,7 +29,6 @@ import { ENVIRONMENT_BRDF_WGSL } from "./native_environment_brdf.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "./working_color.js";
 import { SPECULAR_AMBIENT_OCCLUSION_WGSL } from "./specular_ambient_occlusion.js";
 import { NATIVE_SURFACE_OCCLUSION_WGSL } from "./surface_occlusion.js";
-import { SCGI_OCCLUSION_WGSL } from "./scgi_occlusion.js";
 
 import {
   nativeSurfacePhysicalSunLayoutEntries,
@@ -51,7 +49,7 @@ export interface NativeSurfaceShaderProfile {
   readonly costSlice?: NativeSurfaceCostSlice;
   /** Production Final Pixel profile; smaller profiles serve isolated fixtures. */
   readonly finalPixel?: boolean;
-  readonly surfaceCacheGi?: boolean;
+  readonly surfelGi?: boolean;
   readonly localLights?: boolean;
 }
 
@@ -212,6 +210,9 @@ export function nativeSurfaceBindingGroups(
       texture(10, "depth"),
       texture(11, "uint")
     );
+    if (profile.surfelGi) {
+      lighting.push(texture(17, "unfilterable-float"));
+    }
   }
   if (profile.unlit && profile.finalPixel) {
     lighting.push({ binding: 2, visibility: COMPUTE, buffer: { type: "storage" } }, uniform(9));
@@ -341,12 +342,9 @@ export function nativeSurfaceWgsl(
           .join(", ")})`;
   };
   const reflections = isSssrProfile(profile.reflections);
-  const gi = !!profile.finalPixel && !!profile.surfaceCacheGi;
+  const gi = !!profile.finalPixel && !!profile.surfelGi;
   const reactiveDeclaration = profile.finalPixel
-    ? nativeTemporalSeedWgsl(0, 6, 8, 9).replace(
-        "primary_motion.valid && entry.value_revision != 0u, 0.0, alpha_mask",
-        `primary_motion.valid && entry.value_revision != 0u, ${!gi || profile.unlit ? "0.0" : "scgi_reactivity"}, alpha_mask`
-      )
+    ? nativeTemporalSeedWgsl(0, 6, 8, 9)
     : nativeResponseWgsl(!!profile.reactive);
   const reactiveWrite =
     profile.reactive && !profile.finalPixel
@@ -398,7 +396,7 @@ ${vsmFilterNoiseWgsl("lighting_ranges.segments.y")}
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
 ${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
-${gi ? SCGI_OCCLUSION_WGSL : ""}
+${gi ? "@group(1) @binding(17) var surfel_gi_diffuse: texture_2d<f32>;" : ""}
 fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
   let at = vec2i(min(pixel, textureDimensions(ambient_occlusion) - vec2u(1u)));
   let decoded = xe_decode_directional(textureLoad(ambient_occlusion, at, 0).x);
@@ -423,7 +421,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
     diffuse_direction = native_safe_normal(normal + occlusion.bent_normal, normal);
   }
   let irradiance = sample_native_environment_mip(environment_diffuse, diffuse_direction, 0u);
-  ${gi ? "let gi = scgi_native_irradiance(normal, pixel);" : ""}
+  ${gi ? "let gi = textureLoad(surfel_gi_diffuse, vec2i(pixel), 0).rgb;" : ""}
   let reflection = reflect(-direction, normal);
   let radiance = sample_native_environment(environment_specular, reflection, material.roughness);
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, saturate(dot(normal, direction)), material.roughness);
@@ -448,8 +446,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   }
   ${
     gi
-      ? `let indirect = scgi_compose_diffuse_irradiance(irradiance, diffuse_ao, gi.xyz, occlusion.material_visibility, gi.w > 0.0);
-  let diffuse = indirect * material.diffuse * RECIPROCAL_PI;`
+      ? "let diffuse = gi * material.diffuse * occlusion.material_visibility;"
       : "let diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
   }
   let specular = radiance * environment_dfg_single_scatter(dfg, material.specularF0) * base_specular_ao;
@@ -536,12 +533,6 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
     ? /* wgsl */ `
   let color = ${vector("baseColor", "vec3f(0.0)")};
   ${
-    gi
-      ? `scgi_native_source(pixel, vec3f(0.0), 1.0, max(color, vec3f(0.0)), 1.0,
-    native_face_normal(resolved.world_plane.xyz, resolved_position), resolved.flags);`
-      : ""
-  }
-  ${
     reflections
       ? `let reflection_face = native_face_normal(resolved.world_plane.xyz, resolved_position);
   sssr_write_receiver(pixel.y * settings.dimensions.x + pixel.x, vec4f(reflection_face, 1.0), vec4f(reflection_face, 1.0), vec4f(0.0), vec4f(0.0, 0.0, 0.0, 1.0));`
@@ -572,13 +563,6 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   let geometry = SurfaceGeometry(mapped_normal, native_safe_normal(corners.world_plane.xyz, normal), position, direction);
   let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
   let occlusion = native_surface_occlusion(pixel, mapped_normal, material.occlusion);
-${
-  gi
-    ? `let source_underlayer = 1.0 - (0.04 + 0.96 * pow(1.0 - clamp(dot(material.coatNormal, direction), 0.0, 1.0), 5.0)) * material.coatFactor;
-  scgi_native_source(pixel, material.diffuse * 0.3183098861837907, material.occlusion,
-    material.emissive, source_underlayer, mapped_normal, resolved.flags);`
-    : ""
-}
 ${materialLighting}
   ${
     reflections
@@ -752,7 +736,6 @@ ${surfaceGeometryCompletionWgsl(profile.productGeometry, true, false, false, pro
 ${NATIVE_RESOLVED_POSITION_WGSL.replace("resolved: GeometryResolved", "resolved: GeometryCompletion")}
 ${lighting}
 ${NATIVE_DIFFUSE_AO_WGSL}
-${gi ? SCGI_NATIVE_WGSL : ""}
 ${LINEAR_REC709_TO_REC2020_WGSL}
 ${profile.finalPixel ? FINAL_PIXEL_DIRECTORY_WGSL : NATIVE_MATERIAL_DIRECTORY_WGSL}
 struct NativeSurfaceSettings {
@@ -911,19 +894,7 @@ ${
   ${
     profile.finalPixel && !profile.unlit
       ? `final_pixel_receiver = pixel;
-  ${
-    gi
-      ? `scgi_receiver_position = resolved_position;
-  scgi_receiver_normal = normalize(resolved.world_plane.xyz);
-  scgi_receiver_instance = instance_source;
-  scgi_receiver_slot = work.instance_slot;
-  if ((scgi_receiver_instance.flags & 16u) != 0u &&
-      dot(scgi_receiver_normal, settings.camera_position_exposure.xyz - resolved_position) < 0.0) {
-    scgi_receiver_normal = -scgi_receiver_normal;
-  }
-  scgi_material_revision = entry.value_revision;`
-      : ""
-  }`
+  `
       : ""
   }
 `
@@ -955,32 +926,18 @@ ${
   let color = (local_color + sun_color) + environment_color;`
     : ""
 }
-  ${gi && profile.physicalSun && !profile.unlit ? "scgi_native_source_sun(pixel, sun_visibility, vsm_visibility_qualified);" : ""}
   // P is the positive GPU exposure published by radiometry. An artistic lower
   // floor here would disagree with Sky/Aerial and HDR metering above L=1800.
   let contribution = eengine_linear_rec709_to_rec2020(color) * settings.camera_position_exposure.w;
   var output_radiance = contribution;
-${vsmDebug}
   ${
     gi && !profile.unlit
-      ? `if (lighting_ranges.extent_debug.z != 0u && lighting_ranges.extent_debug.z != 7u) {
-    let debug_gi = scgi_native_irradiance(scgi_receiver_normal, pixel);
-    output_radiance = select(eengine_linear_rec709_to_rec2020(debug_gi.xyz) * settings.camera_position_exposure.w,
-      vec3f(scgi_world_confidence), lighting_ranges.extent_debug.z == 2u);
-    if (lighting_ranges.extent_debug.z == 8u) {
-      output_radiance = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), debug_gi.w > 0.0);
-    }
-    if (lighting_ranges.extent_debug.z == 4u) {
-      // Signed diagnostic: red is positive energy, blue is negative correction.
-      let signed_value = dot(scgi_residual_irradiance, vec3f(0.2126, 0.7152, 0.0722));
-      output_radiance = vec3f(max(signed_value, 0.0), 0.0, max(-signed_value, 0.0));
-    }
-    if (lighting_ranges.extent_debug.z == 5u) {
-      output_radiance = vec3f(scgi_residual_confidence);
-    }
+      ? `if (settings.source_payload.y != 0u) {
+    output_radiance = textureLoad(surfel_gi_diffuse, vec2i(pixel), 0).rgb;
   }`
       : ""
   }
+${vsmDebug}
   textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));
   ${seedSurfaceBlock}
   ${reactiveWrite}

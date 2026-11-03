@@ -148,7 +148,7 @@ try {
   assert.equal(result.initial.asset.materials, 25);
   assert.equal(result.initial.asset.images, 69);
   assert.equal(result.initial.effects.gi.enabled, true);
-  assert.equal(result.initial.effects.gi.gather, false);
+  assert.equal(result.initial.effects.gi.multiBounce, false);
   assert.equal(result.initial.effects.ao.quality, "ultra");
   assert.equal(result.initial.effects.ao.denoisePasses, 3);
   assert.equal(result.initial.effects.ssr.varianceThreshold, 0.0016);
@@ -182,7 +182,7 @@ try {
         JSON.stringify({
           frame: warm.frame,
           refinement: warm.refinement,
-          gi: warm.scgi?.runtime,
+          gi: warm.surfelGi?.frames,
           vt: {
             pending: warm.texture?.virtual?.pending,
             resident: warm.texture?.virtual?.resident,
@@ -199,22 +199,22 @@ try {
         "view-settled",
         "Complete current-view geometry/textures/shadows must settle"
       );
-    assert(warm.scgi.runtime.sampleSerial > 0);
-    assert(warm.scgi.queryBytes > 0);
+    assert(warm.surfelGi.frames.some((frame) => frame > 0));
+    assert(warm.surfelGi.memoryBytes > 0);
     await capture("atrium-combined");
     await page.screenshot({ path: resolve(output, "desktop-panel.png") });
     stage("GI off / on image and retirement");
     await check("gi", false);
     const off = await frames(24);
-    assert.equal(off.scgi, null);
+    assert.equal(off.surfelGi, null);
     await capture("atrium-gi-off");
     await check("gi", true);
     await frames(64);
     await capture("atrium-gi-on");
     for (const [id, value, name] of [
       ["gi-debug", "availability", "gi-availability"],
-      ["gi-debug", "confidence", "gi-confidence"],
-      ["gi-debug", "world-only", "gi-world"],
+      ["gi-debug", "variance", "gi-variance"],
+      ["gi-debug", "radial-depth", "gi-radial"],
       ["gi-debug", "off", "gi-final"]
     ]) {
       await choose(id, value);
@@ -233,7 +233,7 @@ try {
     await frames(2);
     await capture("sssr-raw");
     await choose("debug-view", "none");
-    stage("independent effect toggles / Native AA bypass / opt-in Gather");
+    stage("independent effect toggles / Native AA bypass / previous-cache multi-bounce");
     for (const id of ["vsm", "xegtao", "ssr", "fsr3", "bloom"]) {
       const original = await page.locator(`#${id}`).isChecked();
       await check(id, !original);
@@ -249,7 +249,7 @@ try {
     }
     await check("gather", true);
     await frames(4);
-    await capture("gather-combined");
+    await capture("multi-bounce-combined");
     await check("gather", false);
     await frames(4);
     stage("side arcade / upper gallery / continuous motion");

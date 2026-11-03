@@ -1596,8 +1596,8 @@ export async function runSssrProductionGpuOracle() {
       fixtureAo.destroy();
       gradient.destroy();
     }
-    // Focus the changed ABI/finish boundary on actual Product + SCGI + AO +
-    // FSR3. The broad SCGI oracle has unrelated texture/stripe/recovery work;
+    // Focus the changed ABI/finish boundary on actual Product + SurfelGI + AO +
+    // FSR3. The broad SurfelGI oracle has unrelated texture/stripe/recovery work;
     // this fixture must consume real new owners without replacing a producer.
     renderer.destroy();
     // Readback staging belongs to the validation device epoch too. Texture
@@ -1628,26 +1628,13 @@ export async function runSssrProductionGpuOracle() {
     renderer.fsr3_enabled = true;
     renderer.temporal_jitter_enabled = true;
     renderer.setAmbientOcclusionSettings({ enabled: true });
-    renderer.setSurfaceCacheGiSettings({
-      enabled: true,
-      resolution: 4,
-      cascades: 2,
-      patches: 128,
-      updates: 64,
-      requests: 1024,
-      bounceRequests: 64,
-      voxelSize: 4,
-      hemisphereSamples: 2,
-      batchRays: 64,
-      primitiveCapacity: 32,
-      queryMaximumBytes: 32 * 1024 * 1024
-    });
+    renderer.setSurfelGiSettings({ enabled: true, capacity: 128 });
     await tick();
     await tick();
     const combinedStages = renderer.mainFrameGraphEvidence().program.stages;
     check(
-      renderer.worldStates.get(scene)?.scgi.runtime.activeGeneration > 0 && renderer.surfaceCacheGiEvidence() !== null,
-      "real SCGI world history committed alongside SSR"
+      renderer.surfelGiEvidence(combinedScene)?.frames.some((frame) => frame > 0),
+      "real SurfelGI world history committed alongside SSR"
     );
     check(
       combinedStages.includes("sssr") && combinedStages.includes("fsr3") && captured.geometry.productHeap,
@@ -1660,13 +1647,13 @@ export async function runSssrProductionGpuOracle() {
     const combinedHdr = await read("corrected");
     check(combinedHdr.every(Number.isFinite), "combined pre-FSR HDR is finite");
     const combinedEnergy = await inspectEnergy();
-    renderer.setSurfaceCacheGiSettings({ enabled: false });
+    renderer.setSurfelGiSettings({ enabled: false });
     await tick();
     check(
-      renderer.surfaceCacheGiEvidence() === null && (await read("corrected")).every(Number.isFinite),
+      renderer.surfelGiEvidence(combinedScene) === null && (await read("corrected")).every(Number.isFinite),
       "GI retirement retains finite corrected HDR and the SSR owner"
     );
-    results.push({ name: "Product-SCGI-VSM-AO-SSSR-native-AA-composition", combinedEnergy });
+    results.push({ name: "Product-SurfelGI-VSM-AO-SSSR-native-AA-composition", combinedEnergy });
     check(errors.length === 0, errors.join("\n"));
     return { ok: true, results, errors };
   } finally {

@@ -1,0 +1,114 @@
+@import url("https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;700&family=IBM+Plex+Mono:wght@400;500&display=swap");
+:root {
+  --ink: #e7e1cf;
+  --accent: #e0b55f;
+  --panel: #151e24e8;
+  --line: #4d575c;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: radial-gradient(ellipse at 65% 10%, #33434a, #10191e);
+  color: var(--ink);
+  font:
+    12px "IBM Plex Mono",
+    monospace;
+}
+canvas {
+  display: block;
+  width: 100vw;
+  height: 100vh;
+}
+aside {
+  position: fixed;
+  left: 20px;
+  top: 20px;
+  bottom: 20px;
+  width: 320px;
+  overflow: auto;
+  padding: 24px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  backdrop-filter: blur(16px);
+  animation: reveal 0.45s ease-out;
+}
+h1 {
+  font:
+    700 42px "Barlow Condensed",
+    sans-serif;
+  letter-spacing: -1px;
+  margin: 4px 0 10px;
+}
+h1 span,
+.eyebrow {
+  color: var(--accent);
+}
+.eyebrow {
+  font-size: 10px;
+  letter-spacing: 2px;
+}
+label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0;
+}
+.switches {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  margin: 16px 0;
+}
+.switches label {
+  justify-content: flex-start;
+}
+input[type="number"] {
+  width: 70px;
+}
+input,
+select,
+button {
+  accent-color: var(--accent);
+  background: #233039;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  padding: 6px;
+  font: inherit;
+}
+select {
+  max-width: 170px;
+}
+button {
+  width: 100%;
+  cursor: pointer;
+}
+pre {
+  white-space: pre-wrap;
+  font-size: 10px;
+}
+#error {
+  color: #ffac8d;
+}
+.note,
+#phase {
+  font-size: 10px;
+  line-height: 1.7;
+  color: #abb3b5;
+}
+details {
+  margin-top: 16px;
+}
+@keyframes reveal {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

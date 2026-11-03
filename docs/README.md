@@ -17,7 +17,8 @@ verifies:
 - 用户 API 与包消费先读 [仓库 README](../README.md#user-api)：一个包的 root / assets / integration / devtools；真实 dist 验证不由源码示例构建替代。
 - 用户世界与运行时边界：[设计](design/eengine-user-world-runtime-boundaries-2026-10.md) / [执行计划](implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md)。覆盖 Scene、可复用模型、批量实例、统一发布和 View；目标与源码事实分开，不替换渲染算法母稿。
 - 总体粗路线：[设计](design/eengine-feature-expansion-roadmap-2026-10.md) / [执行记录](implementation/eengine-feature-expansion-execution-2026-10.md)。
-- SCGI 重构：[设计](design/eengine-scgi-reconstruction-2026-10.md) / [执行记录](implementation/eengine-scgi-reconstruction-execution-2026-10.md)。保留本地算法闭包，运行时遵循统一场景发布与显式 View 所有权。
+- 旧 SCGI 重构（历史）：[设计](design/eengine-scgi-reconstruction-2026-10.md) / [执行记录](implementation/eengine-scgi-reconstruction-execution-2026-10.md)。旧owner已由SurfelGI替换，仅保留历史决策/失败记录。
+- Surfel GI V2：[设计评审](design/eengine-surfel-gi-v2-2026-11.md) / [执行计划](implementation/eengine-surfel-gi-v2-execution-2026-11.md)。以固定 WebGIYA donor 为核心；新生产owner已切换，实际正确性/集成/成本状态只读执行记录。
 - 已有 SSSR 重建入口：[设计](design/eengine-sssr-reconstruction-2026-10.md) / [执行记录](implementation/eengine-sssr-reconstruction-execution-2026-10.md)。用户世界专项不继续该算法的实施。
 - 当前图片传输与 GPU 驻留：[设计](design/eengine-extreme-web-asset-compression-2026-10.md) / [执行记录](implementation/eengine-extreme-web-asset-compression-execution-2026-10.md)。保留现有 Image/VT 合同、来源及实际实施证据；未来 Offline 编译与 transport 选择归下一项。
 - 统一 Offline Asset Compiler：[设计](design/eengine-offline-asset-compiler-2026-11.md) / [执行计划](implementation/eengine-offline-asset-compiler-execution-2026-11.md)。Exact 优先，统一 Geometry/Query/Image/Material/Instance 编译、增量 CAS 与 Range 发布，吸收原局部 Cook 方案；不替换 Native Shading 算法母稿。

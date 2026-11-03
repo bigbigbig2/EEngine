@@ -5,8 +5,6 @@ import {
   type PhysicalLightingDiagnostic
 } from "../environment/PhysicalEnvironmentState.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
-import { encodeScgiNativeWindow, type ScgiNativeWindowInput } from "../gi/ScgiNativeWindow.js";
-import { scgiLightingGatherWgsl } from "../../shaders/scgi_lighting_gather.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import { sssrReceiverStride, type SssrLobeCount } from "../reflections/SssrAbi.js";
@@ -54,7 +52,7 @@ export interface NativeSurfaceRoute {
 }
 
 export interface NativeSurfaceFrame {
-  readonly scgi?: ScgiNativeWindowInput;
+  readonly giDebug?: boolean;
   readonly virtualFeedback?: GPUBuffer;
   readonly reflections?: {
     readonly receivers: GPUBuffer;
@@ -165,28 +163,6 @@ interface ExtentAllocation {
  */
 export class NativeSurface {
   private readonly bindGroups = new GpuBindGroupCache();
-  private scgiFrame: NativeSurfaceFrame | null = null;
-  private readonly giGatherPipelines: Map<boolean, GPUComputePipeline>;
-  prepareGiPipeline(product: boolean): void | Promise<void> {
-    if (this.giGatherPipelines.has(product)) {
-      return;
-    }
-    return this.prepareGiGatherPipeline(product);
-  }
-  private async prepareGiGatherPipeline(product: boolean): Promise<void> {
-    if (this.giGatherPipelines.has(product)) {
-      return;
-    }
-    const module = this.device.createShaderModule({
-      label: "SCGI/lighting gather",
-      code: scgiLightingGatherWgsl(product)
-    });
-    const pipeline = await this.device.createComputePipelineAsync({
-      layout: "auto",
-      compute: { module, entryPoint: "main" }
-    });
-    this.giGatherPipelines.set(product, pipeline);
-  }
   get ready(): Promise<void> {
     return this.backgroundSeedPipeline?.prepare() ?? Promise.resolve();
   }
@@ -223,7 +199,6 @@ export class NativeSurface {
     private readonly finalPixel = false,
     programs?: NativeSurface
   ) {
-    this.giGatherPipelines = programs?.giGatherPipelines ?? new Map();
     if (finalPixel) {
       if (!reactive || device.limits.maxStorageTexturesPerShaderStage < 4) {
         throw new RangeError("Final Pixel requires HDR and all three Temporal products");
@@ -414,11 +389,7 @@ export class NativeSurface {
           width: frame.width,
           height: frame.height,
           bins: frame.publication.bins,
-          finalPixel: this.finalPixel,
-          window:
-            frame.scgi === undefined
-              ? undefined
-              : [frame.scgi.lighting.plan.windowWidth, frame.scgi.lighting.plan.windowRows]
+          finalPixel: this.finalPixel
         });
         await bins.ready;
       }
@@ -461,8 +432,6 @@ export class NativeSurface {
       const identity: unknown[] = [
         frame.width,
         frame.height,
-        frame.scgi?.lighting.plan.windowWidth,
-        frame.scgi?.lighting.plan.windowRows,
         frame.output,
         frame.reflections?.receivers,
         frame.publication,
@@ -516,6 +485,7 @@ export class NativeSurface {
       const floats = new Float32Array(data);
       words.set(frame.geometry.source, 0);
       words.set(frame.geometry.sourcePayload, 4);
+      words[5] = Number(frame.giDebug ?? false);
       words.set([frame.width, frame.height, frame.frameIndex, frame.generation], 8);
       floats.set([...frame.cameraPosition, 1], 12);
       for (let index = 0; index < 16; index++) {
@@ -543,15 +513,12 @@ export class NativeSurface {
         if (frame.reflections) {
           this.device.queue.writeBuffer(route.constants, 12, new Float32Array([frame.reflections.maxAlpha]));
         }
-        if (frame.scgi === undefined) {
-          this.device.queue.writeBuffer(route.constants, 4, new Uint32Array([0, 0]));
-        }
+        this.device.queue.writeBuffer(route.constants, 4, new Uint32Array([0, 0]));
         const values = frame.routes[index]!.frameInputs;
         this.device.queue.writeBuffer(route.inputs, 0, values);
       });
       // Preparation owns a candidate. Only the submitted frame can replace the
       // active extent; abort/retry must leave the previous extent usable.
-      this.scgiFrame = frame;
       this.preparedState = state;
       candidate = null;
       this.prepared = true;
@@ -948,10 +915,8 @@ export class NativeSurface {
       allocation !== undefined &&
       allocation.width === frame.width &&
       allocation.height === frame.height &&
-      allocation.bins.plan.windowTiles[0] ===
-        Math.ceil((frame.scgi?.lighting.plan.windowWidth ?? frame.width) / 8) &&
-      allocation.bins.plan.windowTiles[1] ===
-        Math.ceil((frame.scgi?.lighting.plan.windowRows ?? frame.height) / 8) &&
+      allocation.bins.plan.windowTiles[0] === Math.ceil(frame.width / 8) &&
+      allocation.bins.plan.windowTiles[1] === Math.ceil(frame.height / 8) &&
       allocation.publication === frame.publication &&
       allocation.borrowedOutput === (frame.output !== undefined)
     ) {
@@ -974,11 +939,7 @@ export class NativeSurface {
         width: frame.width,
         height: frame.height,
         bins: frame.publication.bins,
-        finalPixel: this.finalPixel,
-        window:
-          frame.scgi === undefined
-            ? undefined
-            : [frame.scgi.lighting.plan.windowWidth, frame.scgi.lighting.plan.windowRows]
+        finalPixel: this.finalPixel
       });
     const resources: GPUBuffer[] = previous?.resources ?? [];
     let allocation: ExtentAllocation | null = previous;
@@ -1291,68 +1252,20 @@ export class NativeSurface {
       });
       initialize.end();
     }
-    const frame = this.scgiFrame!;
-    const windowCount =
-      frame.scgi === undefined
-        ? 1
-        : Math.ceil(state.width / frame.scgi.lighting.plan.windowWidth) *
-          Math.ceil(state.height / frame.scgi.lighting.plan.windowRows);
-    for (let window = 0; window < windowCount; window++) {
-      let extent: readonly [number, number, number, number] = [0, 0, state.width, state.height];
-      if (frame.scgi !== undefined) {
-        extent = encodeScgiNativeWindow(
-          frame.scgi,
-          window,
-          frame.geometry,
-          frame.visibility,
-          frame.lightingEntries,
-          state.settings,
-          this.giGatherPipelines.get(frame.geometry.productHeap !== undefined)
-        );
-      }
-      for (const route of state.routes) {
-        if (frame.scgi !== undefined) {
-          const values = new Uint32Array([extent[0] | (extent[1] << 16), window * state.routes.length]);
-          frame.scgi.command.writeBuffer(route.constants, 4, values.buffer, 0, values.byteLength);
-        }
-      }
-      const pass = beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" });
-      for (const [bin, route] of state.routes.entries()) {
-        pass.setPipeline(route.pipeline);
-        route.groups.forEach((group, index) => pass.setBindGroup(index, group));
-        if (state.bins.queue !== null) {
-          pass.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.indirectOffset(bin, window));
-        } else {
-          pass.dispatchWorkgroups(Math.ceil(extent[2] / 8), Math.ceil(extent[3] / 8));
-        }
-      }
-      pass.end();
-      if (
-        frame.scgi?.gather != null &&
-        frame.scgi.gather.updateTransport &&
-        !(frame.scgi.gather.settings.gatherFreeze && frame.scgi.gather.previousValid)
-      ) {
-        const input = frame.scgi;
-        const divisor = input.publication.screenDivisor;
-        // Complete the owning window before the next window overwrites its
-        // shared directory. Gather owns the compact destination and its fence.
-        const halfWidth =
-          Math.min(input.publication.halfExtent[0], Math.ceil((extent[0] + extent[2]) / divisor) + 5) -
-          Math.max(0, Math.floor(extent[0] / divisor) - 5);
-        const halfHeight =
-          Math.min(input.publication.halfExtent[1], Math.ceil((extent[1] + extent[3]) / divisor) + 5) -
-          Math.max(0, Math.floor(extent[1] / divisor) - 5);
-        frame.scgi.gather.owner.drainNativeWindow(
-          input.command,
-          input.lighting.nativeBuffer,
-          input.lighting.ranges,
-          halfWidth * halfHeight
-        );
+    const pass = beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" });
+    for (const [bin, route] of state.routes.entries()) {
+      pass.setPipeline(route.pipeline);
+      route.groups.forEach((group, index) => pass.setBindGroup(index, group));
+      if (state.bins.queue !== null) {
+        pass.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.indirectOffset(bin, 0));
+      } else {
+        pass.dispatchWorkgroups(Math.ceil(state.width / 8), Math.ceil(state.height / 8));
       }
     }
+    pass.end();
     this.encoded = true;
     recordNativeFact(encoder, "surface.programRoutes", state.routes.length);
-    recordNativeFact(encoder, "surface.dispatchCommands", windowCount * state.routes.length);
+    recordNativeFact(encoder, "surface.dispatchCommands", state.routes.length);
   }
 
   /** Macro dependency seam; callers declare every upstream product, including provider writes. */

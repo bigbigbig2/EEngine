@@ -12,7 +12,7 @@ export async function runOfflineSemanticGpu() {
   const renderer = new Renderer({
     enableVsm: true,
     enablePhysicalEnvironment: true,
-    surfaceCacheGi: { enabled: false },
+    surfelGi: { enabled: false },
     screenSpaceReflections: { enabled: false },
     ambientOcclusion: { enabled: false },
     autoExposure: false,

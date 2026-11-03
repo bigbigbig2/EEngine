@@ -60,13 +60,16 @@ function fixture() {
   renderer._vsmAtlasRaster = { release() {}, destroy() {} };
   renderer._views = { releaseScene() {}, destroy() {} };
   renderer._environments = { release() {}, destroy() {} };
-  renderer.worldStates.set(scene, { destroy() {}, scgi: {
-    releaseWorld() {
-      events.push("query fence");
-      return query.promise;
-    },
-    retire() {}
-  } });
+  renderer.worldStates.set(scene, {
+    destroy() {},
+    surfelGi: {
+      releaseWorld() {
+        events.push("query fence");
+        return query.promise;
+      },
+      retire() {}
+    }
+  });
   renderer.device = {
     queue: {
       onSubmittedWorkDone() {
@@ -160,7 +163,7 @@ test("late old-world fences cannot release a replacement publication in the same
   }
 });
 
-test("a retired asynchronous frame cannot settle a new epoch's pending SCGI preparation", async () => {
+test("a retired asynchronous frame cannot settle a new epoch's pending Surfel GI preparation", async () => {
   const renderer = new Renderer();
   const old = deferred(),
     next = deferred();
@@ -168,32 +171,42 @@ test("a retired asynchronous frame cannot settle a new epoch's pending SCGI prep
   const install = (wait) => {
     renderer._graphics = { destroy() {} };
     renderer._frameCoordinator = { canBeginFrame: true, destroy() {}, onFrameAvailable: { send0() {} } };
-    renderer.captureObservation = () => ({ view: { disposed: false, revision: 1, options: {} }, revision: 1,
-      state: {}, scene: { changeRevision: 1, sources: [], instanceCount: 0 }, sceneRevision: 1, sources: [],
+    renderer.captureObservation = () => ({
+      view: { disposed: false, revision: 1, options: {} },
+      revision: 1,
+      state: {},
+      scene: { changeRevision: 1, sources: [], instanceCount: 0 },
+      sceneRevision: 1,
+      sources: [],
       authored: { worldMatrix: new Float32Array(16), projectionMatrix: new Float32Array(16) },
-      worldMatrix: new Float32Array(16), projection: new Float32Array(16) });
+      worldMatrix: new Float32Array(16),
+      projection: new Float32Array(16)
+    });
     renderer.canRenderObservation = () => true;
     renderer.observationsCurrent = () => true;
-    renderer.renderViewsFrame = function* () { yield wait.promise; return true; };
+    renderer.renderViewsFrame = function* () {
+      yield wait.promise;
+      return true;
+    };
   };
   install(old);
   renderer.render(observations);
-  assert.equal(renderer._scgiPending, true);
+  assert.equal(renderer._surfelGiPending, true);
   renderer.shutdown();
   renderer._destroyed = false;
   renderer._deviceLost = false;
   renderer.deviceEpoch++;
   install(next);
   renderer.render(observations);
-  const preparation = renderer._scgiPreparation;
+  const preparation = renderer._surfelGiPreparation;
   old.resolve();
   await Promise.resolve();
   await Promise.resolve();
-  assert.equal(renderer._scgiPreparation, preparation);
-  assert.equal(renderer._scgiPending, true);
+  assert.equal(renderer._surfelGiPreparation, preparation);
+  assert.equal(renderer._surfelGiPending, true);
   next.resolve();
   await Promise.resolve();
   await Promise.resolve();
-  assert.equal(renderer._scgiPending, false);
+  assert.equal(renderer._surfelGiPending, false);
   renderer.destroy();
 });

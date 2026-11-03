@@ -448,7 +448,7 @@ export class GpuRenderWorld {
     imageBatch: (
       record: (command: import("./ImageTextureTranscoder.js").ImageRecordCommand) => void
     ) => Promise<void>,
-    surfaceCacheGi = false,
+    surfelGi = false,
     localLights = true
   ): Promise<void> {
     const preparation = this.nativePreparation.get(handle);
@@ -466,7 +466,7 @@ export class GpuRenderWorld {
         this.stagedRuntimes.get(handle)!.virtualGeometry !== null,
         physicalSun,
         reflectionProfile,
-        surfaceCacheGi,
+        surfelGi,
         localLights
       );
       const publication = preparation.publication;

@@ -1,6 +1,6 @@
 ---
 id: eengine-scgi-reconstruction-2026-10
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/gi

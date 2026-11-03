@@ -23,108 +23,14 @@ import {
 } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GPU_GEOMETRY_ABI_VERSION } from "../../.test-dist/gpu/GpuGeometryAbi.js";
 import { GPU_COUNTER_BYTE_SIZE } from "../../.test-dist/debug/GpuFrameCounters.js";
-import { planScgiBvh } from "../../.test-dist/render/gi/ScgiBvhLayout.js";
-import { ScgiBvhBuild } from "../../.test-dist/render/gi/ScgiBvhBuild.js";
-import { ScgiQueryHitWork } from "../../.test-dist/render/gi/ScgiQueryHitWork.js";
+import { planWorldRayBvh } from "../../.test-dist/render/rayquery/WorldRayBvhLayout.js";
+import { WorldRayBvh } from "../../.test-dist/render/rayquery/WorldRayBvh.js";
 
 const MiB = 1024 * 1024;
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
-async function checkQueryHitWork(device, graphics) {
-  const rayCount = 1027;
-  const binCount = 257;
-  const source = device.createBuffer({
-    size: binCount * 176,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-  });
-  const directory = device.createBuffer({
-    size: binCount * 16,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-  });
-  const resultByteOffset = rayCount * 48;
-  const batch = device.createBuffer({
-    size: resultByteOffset + rayCount * 32,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-  });
-  let work;
-  let read;
-  try {
-    const instances = new Uint32Array(binCount * 44);
-    const routes = new Uint32Array(binCount * 4);
-    for (let bin = 0; bin < binCount; bin++) {
-      instances[bin * 44 + 1] = bin;
-      routes.set([0, bin, 0, 1], bin * 4);
-    }
-    work = await ScgiQueryHitWork.create(
-      device,
-      source,
-      directory,
-      batch,
-      rayCount,
-      resultByteOffset,
-      binCount
-    );
-    read = device.createBuffer({
-      size: work.buffer.size,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
-    });
-    for (const allMiss of [false, true]) {
-      const results = new Uint32Array(rayCount * 8);
-      const expected = Array.from({ length: binCount }, () => []);
-      for (let ray = 0; ray < rayCount; ray++) {
-        const bin = (ray * 17) % binCount;
-        const hit = !allMiss && ray % 7 !== 0 && ray % 11 !== 0;
-        results[ray * 8 + 3] = hit ? 0 : ray % 7 === 0 ? 2 : 1;
-        results[ray * 8 + 4] = bin;
-        if (hit) expected[bin].push(ray);
-      }
-      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
-      command.uploadRegions([
-        { destination: source, destinationOffset: 0, bytes: new Uint8Array(instances.buffer) },
-        { destination: directory, destinationOffset: 0, bytes: new Uint8Array(routes.buffer) },
-        { destination: batch, destinationOffset: resultByteOffset, bytes: new Uint8Array(results.buffer) }
-      ]);
-      work.encode(command);
-      command.copyBufferToBuffer(work.buffer, 0, read, 0, work.buffer.size);
-      command.finish();
-      await command.gpuDone;
-      await read.mapAsync(GPUMapMode.READ);
-      const actual = new Uint32Array(read.getMappedRange().slice(0));
-      read.unmap();
-      let begin = 0;
-      for (let bin = 0; bin < binCount; bin++) {
-        const count = expected[bin].length;
-        assert.deepEqual(
-          [...actual.subarray(bin * 8, bin * 8 + 7)],
-          [count, begin, count, 0, Math.ceil(count / 64), 1, 1]
-        );
-        const rays = [...actual.subarray(work.listWordOffset + begin, work.listWordOffset + begin + count)];
-        assert.deepEqual(
-          rays.sort((a, b) => a - b),
-          expected[bin]
-        );
-        begin += count;
-      }
-    }
-    return {
-      rayCount,
-      binCount,
-      hierarchicalPrefix: true,
-      allMissReset: true,
-      bytes: work.buffer.size + work.indirect.size
-    };
-  } finally {
-    await device.queue.onSubmittedWorkDone();
-    work?.destroy();
-    read?.destroy();
-    source.destroy();
-    directory.destroy();
-    batch.destroy();
-  }
-}
-
 export async function checkBvhBuild(device, graphics) {
-  const plan = planScgiBvh(device.limits, 513);
+  const plan = planWorldRayBvh(device.limits, 513);
   const hierarchy = device.createBuffer({
     size: plan.hierarchy.bytes,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
@@ -141,7 +47,7 @@ export async function checkBvhBuild(device, graphics) {
   const canonical = new Map();
   try {
     for (const subgroup of device.features.has("subgroups") ? [false, true] : [false]) {
-      const build = await ScgiBvhBuild.create(device, plan, subgroup, graphics.resource_accounting);
+      const build = await WorldRayBvh.create(device, plan, subgroup, graphics.resource_accounting);
       try {
         for (const scenario of [0, 1, 2, 7, 129, 513, "refit", "deep-rescue", "extreme", "invalid"]) {
           const count = scenario === "deep-rescue" ? 129 : typeof scenario === "number" ? scenario : 513;
@@ -567,7 +473,6 @@ async function checkPendingDemandDeviceLoss() {
 
 export async function runGeometryBudgetedResidencyGpuOracle(device) {
   const graphics = new GraphicsContext(device);
-  const queryHitWork = await checkQueryHitWork(device, graphics);
   const queryPageSnapshot = await checkQueryPageSnapshot(device, graphics);
   const bvhBuild = await checkBvhBuild(device, graphics);
   const adapter = await navigator.gpu.requestAdapter();
@@ -1051,7 +956,6 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
     return {
       queryPageSnapshot,
       bvhBuild,
-      queryHitWork,
       pendingDemandDeviceLoss,
       boundaries,
       frames,

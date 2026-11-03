@@ -34,22 +34,8 @@ export async function runAssetReleaseGpu(options = {}) {
     imageTextureKernels: { revision: identity.sources.spark.revision, scope: "local-evaluation", shaders },
     enableVsm: true,
     enablePhysicalEnvironment: true,
-    surfaceCacheGi: options.scgi
-      ? {
-          enabled: true,
-          updateMode: "bounded",
-          resolution: 4,
-          cascades: 2,
-          patches: 128,
-          updates: 64,
-          requests: 1024,
-          bounceRequests: 64,
-          voxelSize: 4,
-          hemisphereSamples: 2,
-          batchRays: 64,
-          primitiveCapacity: 32,
-          queryMaximumBytes: 32 * 1024 ** 2
-        }
+    surfelGi: options.surfelGi
+      ? { enabled: true, capacity: 128, diagnostics: true }
       : { enabled: false },
     screenSpaceReflections: { enabled: false },
     ambientOcclusion: { enabled: false },
@@ -157,7 +143,7 @@ export async function runAssetReleaseGpu(options = {}) {
       capture,
       JSON.stringify({
         refinement: renderer.sceneRefinementEvidence(scene),
-        gi: renderer.surfaceCacheGiEvidence(),
+        gi: renderer.surfelGiEvidence(scene),
         textures: renderer.graphics.texture_residency.evidence()
       })
     );
@@ -168,16 +154,16 @@ export async function runAssetReleaseGpu(options = {}) {
     assert.ok(queues.every((queue) => queue[1] > 0 && queue[4] + queue[6] === 0));
     const residency = renderer.graphics.texture_residency.evidence();
     let gi = null;
-    if (options.scgi) {
+    if (options.surfelGi) {
       for (let frame = 0; frame < 12; frame++) {
         renderer.render(scene, camera);
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
       await renderer.device.queue.onSubmittedWorkDone();
-      gi = renderer.surfaceCacheGiEvidence();
+      gi = renderer.surfelGiEvidence(scene);
       assert.ok(
-        renderer.worldStates.get(scene)?.scgi?.scenes.current,
-        "SCGI consumes the release geometry/material query product"
+        renderer.worldStates.get(scene)?.surfelGi?.query?.valid,
+        "Surfel GI consumes the release geometry/material query product"
       );
       assert.ok(
         residency.virtual && residency.virtual.residentBytes > 0,
@@ -235,7 +221,7 @@ export async function runAssetReleaseGpu(options = {}) {
   }
 }
 
-export const runAssetReleaseVtGpu = () => runAssetReleaseGpu({ scgi: true });
+export const runAssetReleaseVtGpu = () => runAssetReleaseGpu({ surfelGi: true });
 
 export async function runAssetReleaseDungeonGpu() {
   const { evaluationImageKernels } = await import("./texture-fixture.mjs");
@@ -245,7 +231,7 @@ export async function runAssetReleaseDungeonGpu() {
     imageTextureKernels: await evaluationImageKernels(),
     enableVsm: true,
     enablePhysicalEnvironment: true,
-    surfaceCacheGi: { enabled: false },
+    surfelGi: { enabled: false },
     screenSpaceReflections: { enabled: false },
     ambientOcclusion: { enabled: false },
     autoExposure: false
@@ -313,7 +299,7 @@ export async function runAssetReleaseSharingGpu() {
   const content = await loadAssetRelease("/.local/validation/offline-compiler-gpu/release.json"),
     scene = new Scene();
   const renderer = new Renderer({
-    surfaceCacheGi: { enabled: false },
+    surfelGi: { enabled: false },
     screenSpaceReflections: { enabled: false },
     ambientOcclusion: { enabled: false }
   });

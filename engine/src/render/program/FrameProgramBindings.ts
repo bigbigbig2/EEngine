@@ -1,4 +1,4 @@
-import type { ScgiRendererFrame } from "../gi/ScgiRenderer.js";
+import type { SurfelGiRendererFrame } from "../gi/surfel/SurfelGiRenderer.js";
 import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import type { SssrRuntime } from "../reflections/SssrRuntime.js";
 import type { FinalPixelLightingFrame } from "../lighting/FinalPixelLightingPublication.js";
@@ -24,7 +24,7 @@ import type { VirtualTextureResidency } from "../../gpu/VirtualTextureResidency.
 /** Only physical, frame-local objects belong here; none enter the topology key. */
 export type SceneFrameBindings = Readonly<{
   kind: "scene";
-  scgi?: ScgiRendererFrame | null;
+  surfelGi?: SurfelGiRendererFrame | null;
   virtualTextures?: VirtualTextureResidency | null;
   deviceEpoch: number;
   diagnosticsCounterBuffer?: GPUBuffer;
@@ -91,7 +91,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   if ((request.virtualTextureBanks ?? 0) !== (bindings.virtualTextures?.resources.length ?? 0)) {
     throw new Error("Frame Program virtual texture physical union changed");
   }
-  if ((request.surfaceCacheGi === true) !== (bindings.scgi != null)) {
+  if ((request.surfelGi === true) !== (bindings.surfelGi != null)) {
     throw new Error("FrameProgram GI producer and consumer are not atomically ready");
   }
   const reflections = bindings.screenSpaceReflections;

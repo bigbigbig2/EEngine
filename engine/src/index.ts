@@ -86,8 +86,10 @@ export {
 } from "./render/reflections/ScreenSpaceReflectionsSettings.js";
 export type { SssrMemorySettings } from "./render/reflections/SssrAbi.js";
 export {
-  SURFACE_CACHE_GI_DEFAULTS,
-  SURFACE_CACHE_GI_PRESETS,
-  surfaceCacheGiSettings,
-  type SurfaceCacheGiSettings
-} from "./render/gi/SurfaceCacheGiSettings.js";
+  SURFEL_GI_DEFAULTS,
+  SURFEL_GI_PRESETS,
+  SURFEL_GI_DEBUG_VIEWS,
+  surfelGiSettings,
+  type SurfelGiDebugView,
+  type SurfelGiSettings
+} from "./render/gi/surfel/SurfelGiSettings.js";

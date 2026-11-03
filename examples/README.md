@@ -10,7 +10,7 @@ examples/
   integrated/
     bistro-texture-compression/            index.html + main.ts + example.json + tsconfig.json + vite.config.ts
     dungeon-warkarma-texture-compression/  同结构，资源在示例自己的 assets/ 下
-    surface-cache-gi-lab/                  同结构，纯程序化场景，不挂载任何外部模型
+    # Surfel GI lives under modules/surfel-gi; no legacy SCGI runtime
   assets/                                 引擎与 validation 共用的测试资源（不属于任何单个示例）
   shared/  lib/                           共用交互、资源插件与资产 helper
   tests/                                  示例自有 helper 的定向测试
@@ -21,10 +21,10 @@ examples/
 
 | 示例 | 内容 | 独立命令 | 端口 |
 | --- | --- | --- | --- |
-| `integrated/sponza` | 完整离线 Sponza + Bistro 默认效果 + SCGI，Gather 可选；资产仅本地 | `yarn demo:sponza` | 5184 |
+| `integrated/sponza` | 完整离线 Sponza + Bistro 默认效果 + Surfel GI V2；资产仅本地 | `yarn demo:sponza` | 5184 |
 | `integrated/bistro-texture-compression` | Bistro Exterior + authored materials + BC texture product；默认 Cooked，`?mode=raw` 走浏览器 Raw cook | `yarn demo:bistro` | 5174 |
 | `integrated/dungeon-warkarma-texture-compression` | Dungeon Warkarma 离线 cook 几何与 BC 贴图；控件与渲染默认值与 Bistro 示例一致 | `yarn demo:dungeon` | 5176 |
-| `integrated/surface-cache-gi-lab` | 程序化连通房间与 SCGI 近场残差调试实验屋，不依赖外部模型 | `yarn demo:scgi` | 5173 |
+| `modules/surfel-gi` | 程序化 Cornell / room / thin geometry，WebGIYA Surfel GI V2 调试 | `yarn demo:surfel-gi` | 5183 |
 | `modules/hello-cube` | 普通 Mesh / Geometry + `renderer.prepare(scene)`；用户不操作 cooker / GPU publication | `yarn demo:hello-cube` | 5177 |
 | `modules/hello-hdr-gltf` | Venice Mask glTF + Venice Sunset authored HDR IBL / 可见背景，含运行时输出控制 | `yarn demo:hello-hdr-gltf` | 5178 |
 | `modules/forest` | 选择一个静态树 GLB，10 区 × 10k InstanceSet；100 条增量移动、中间区域卸载 / 重载，不缩规模 | `yarn dev` 后打开 `/modules/forest/` | 5173 |
@@ -44,7 +44,7 @@ yarn dev                 # 5173，一个 dev server 提供全部示例
 yarn demo:sponza         # 5184，离线 Sponza 综合效果
 yarn demo:bistro         # 5174，只启动 Bistro 示例
 yarn demo:dungeon        # 5176，只启动 Dungeon 示例
-yarn demo:scgi           # 5173，只启动 SCGI 实验屋
+yarn demo:surfel-gi      # 5183，只启动 Surfel GI V2
 yarn demo:hello-cube     # 5177，只启动 Hello Cube 模块
 yarn demo:hello-hdr-gltf # 5178，只启动 HDR + glTF 模块
 ```
@@ -54,7 +54,7 @@ yarn demo:hello-hdr-gltf # 5178，只启动 HDR + glTF 模块
 ```text
 http://localhost:5173/integrated/bistro-texture-compression/index.html
 http://localhost:5173/integrated/dungeon-warkarma-texture-compression/index.html
-http://localhost:5173/integrated/surface-cache-gi-lab/index.html
+http://localhost:5183/modules/surfel-gi/index.html
 http://localhost:5173/modules/hello-cube/index.html
 http://localhost:5173/modules/sky-atmosphere/index.html
 ```
@@ -65,7 +65,7 @@ http://localhost:5173/modules/sky-atmosphere/index.html
 
 ```powershell
 yarn typecheck      # 全库 typecheck
-yarn typecheck:scgi # 单个综合示例 typecheck
+yarn typecheck:surfel-gi # Surfel GI V2 typecheck
 yarn typecheck:sky  # 单个模块示例 typecheck
 yarn test           # 示例 helper 的定向测试
 yarn build          # typecheck + integrated/modules 示例一起构建到 examples-static/
