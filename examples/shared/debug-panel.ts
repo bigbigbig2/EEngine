@@ -71,6 +71,10 @@ export class ExampleDebugPanel {
         signal: this.abort.signal
       });
     }
+    this.element.addEventListener("wheel", (event) => event.stopPropagation(), {
+      passive: true,
+      signal: this.abort.signal
+    });
     this.element.addEventListener("focusout", () => this.invalidate(), { signal: this.abort.signal });
     document.addEventListener("visibilitychange", () => this.updateScheduler(), {
       signal: this.abort.signal
@@ -113,17 +117,35 @@ export class ExampleDebugPanel {
     this.updateScheduler();
   }
 
+  toggleCollapsed(): boolean {
+    this.setCollapsed(!this.collapsed);
+    return this.collapsed;
+  }
+
   setVisible(visible: boolean): void {
     this.element.hidden = !visible;
     this.updateScheduler();
   }
 
-  onRefresh(sync: () => void): () => void {
-    this.syncers.add(sync);
-    return () => this.syncers.delete(sync);
+  onRefresh(sync: () => void, options: { folder?: FolderApi; intervalMs?: number } = {}): () => void {
+    if (this.disposed) return () => {};
+    let next = 0;
+    const refresh = () => {
+      if (options.folder && !this.expanded(options.folder)) return;
+      const now = performance.now();
+      if (now < next) return;
+      next = now + (options.intervalMs ?? 0);
+      sync();
+    };
+    this.syncers.add(refresh);
+    return () => this.syncers.delete(refresh);
   }
 
   onDispose(cleanup: () => void): void {
+    if (this.disposed) {
+      cleanup();
+      return;
+    }
     this.cleanups.push(cleanup);
   }
 
@@ -153,10 +175,12 @@ export class ExampleDebugPanel {
       return;
     }
     this.refreshes++;
-    try {
-      for (const sync of this.syncers) sync();
-    } catch (error) {
-      this.showError(error);
+    for (const sync of this.syncers) {
+      try {
+        sync();
+      } catch (error) {
+        this.showError(error);
+      }
     }
   }
 
@@ -190,6 +214,22 @@ export class ExampleDebugPanel {
     let lastRead = draft.value;
     let needsRead = false;
     const binding = folder.addBinding(draft, "value", { ...setting.options, label: setting.label });
+    const numericInput = binding.element.querySelector<HTMLInputElement>('input[type="text"]');
+    const step = setting.options?.step;
+    if (typeof step === "number" && step > 0 && step < 0.01) {
+      numericInput?.parentElement?.classList.add("example-number-precision");
+    }
+    const showOutsideRange = (value: T) => {
+      if (typeof value !== "number") return;
+      const bounds = setting.options as { min?: number; max?: number } | undefined;
+      const outside =
+        (bounds?.min !== undefined && value < bounds.min) ||
+        (bounds?.max !== undefined && value > bounds.max);
+      if (!numericInput) return;
+      if (outside) numericInput.value = String(value);
+      numericInput.title = outside ? `Current value ${value} is outside this editor's range` : "";
+    };
+    showOutsideRange(lastRead);
     binding.element.classList.add("example-setting");
     for (const input of binding.element.querySelectorAll("input, select")) {
       input.setAttribute("aria-label", setting.label);
@@ -205,7 +245,8 @@ export class ExampleDebugPanel {
     let editing = false;
     const sync = () => {
       if (!this.expanded(folder)) return;
-      binding.disabled = !this.enabled || (setting.disabled?.() ?? false);
+      const disabled = !this.enabled || (setting.disabled?.() ?? false);
+      if (binding.disabled !== disabled) binding.disabled = disabled;
       if (editing || binding.element.contains(document.activeElement)) return;
       const value = setting.read();
       if (!needsRead && Object.is(value, lastRead)) return;
@@ -215,6 +256,7 @@ export class ExampleDebugPanel {
         needsRead = false;
         draft.value = value;
         binding.refresh();
+        showOutsideRange(value);
       } finally {
         syncing = false;
       }
@@ -280,11 +322,16 @@ export class ExampleDebugPanel {
     });
   }
 
-  action(folder: FolderApi, title: string, run: () => void | Promise<void>): void {
+  action(
+    folder: FolderApi,
+    title: string,
+    run: () => void | Promise<void>,
+    disabled: () => boolean = () => false
+  ): void {
     const button = folder.addButton({ title });
     let pending = false;
     button.on("click", () => {
-      if (!this.enabled || !this.active || !this.expanded(folder) || pending) return;
+      if (!this.enabled || !this.active || !this.expanded(folder) || disabled() || pending) return;
       pending = true;
       button.disabled = true;
       Promise.resolve()
@@ -296,9 +343,16 @@ export class ExampleDebugPanel {
         })
         .finally(() => {
           pending = false;
-          if (!this.stopped) button.disabled = false;
+          if (!this.stopped) button.disabled = disabled();
         });
     });
+    this.onRefresh(
+      () => {
+        const unavailable = pending || disabled();
+        if (button.disabled !== unavailable) button.disabled = unavailable;
+      },
+      { folder }
+    );
   }
 
   headerAction(label: string, run: () => void | Promise<void>): void {
@@ -306,16 +360,23 @@ export class ExampleDebugPanel {
     button.type = "button";
     button.textContent = label;
     this.actions.append(button);
+    let pending = false;
     button.addEventListener(
       "click",
       () => {
-        if (this.stopped) return;
+        if (this.stopped || pending) return;
+        pending = true;
+        button.disabled = true;
         Promise.resolve()
           .then(() => {
             if (!this.stopped) return run();
           })
           .catch((error) => {
             if (!this.stopped) this.showError(error);
+          })
+          .finally(() => {
+            pending = false;
+            if (!this.stopped) button.disabled = false;
           });
       },
       { signal: this.abort.signal }
@@ -330,10 +391,18 @@ export class ExampleDebugPanel {
     this.timer = undefined;
     cancelAnimationFrame(this.refreshFrame);
     this.refreshFrame = 0;
-    for (const cleanup of this.cleanups) cleanup();
+    const failures: unknown[] = [];
+    for (const cleanup of this.cleanups) {
+      try {
+        cleanup();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
     this.cleanups.length = 0;
     this.syncers.clear();
     this.pane.dispose();
     this.element.remove();
+    if (failures.length) throw new AggregateError(failures, "Example panel cleanup failed");
   }
 }

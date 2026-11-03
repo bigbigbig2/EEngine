@@ -1,3 +1,6 @@
+import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
+import { PANEL } from "./panel.ts";
+import { ExampleControls } from "../../shared/example-controls.ts";
 import {
   InstanceSet,
   DirectionalLight,
@@ -11,11 +14,13 @@ import {
 import { forestRegionTransforms } from "../../shared/forest.mjs";
 import { exampleImageKernels } from "../../shared/image-kernels";
 
+const ui = new ExampleControls(PANEL);
+document.getElementById("phase")!.textContent = "选择 GLB 模型，创建 100,000 个实例";
+
 const canvas = document.querySelector<HTMLCanvasElement>("#viewport")!;
-const input = document.querySelector<HTMLInputElement>("#model")!;
-const status = document.querySelector<HTMLOutputElement>("#status")!;
-const move = document.querySelector<HTMLButtonElement>("#move")!;
-const regionButton = document.querySelector<HTMLButtonElement>("#region")!;
+
+ui.output("status");
+
 const scene = new Scene();
 const sun = new DirectionalLight();
 sun.intensity = 3.2;
@@ -39,7 +44,7 @@ let loaded = true,
   disposed = false;
 const abort = new AbortController();
 const fail = (error: unknown) => {
-  status.textContent = String(error);
+  ui.text("status", String(error));
   console.error(error);
   dispose();
 };
@@ -47,14 +52,16 @@ function resize() {
   renderer?.resize(window.innerWidth, window.innerHeight);
 }
 
-input.onchange = () => {
-  void start().catch(fail);
-};
+ui.onChange("model", () => {
+  void start()
+    .then(() => observeRendererControls(ui, () => renderer))
+    .catch(fail);
+});
 async function start() {
-  const file = input.files?.[0];
+  const file = ui.files("model")?.[0];
   if (!file) return;
-  input.disabled = true;
-  status.textContent = "加载模型并准备 100,000 个 placement…";
+  ui.disable("model", true);
+  ui.text("status", "加载模型并准备 100,000 个 placement…");
   const kernels = await exampleImageKernels();
   if (disposed) return;
   renderer = new Renderer({
@@ -83,25 +90,25 @@ async function start() {
   }
   await renderer.prepare(scene);
   if (disposed) return;
-  move.disabled = regionButton.disabled = false;
-  status.textContent = "100,000 placements · 10 InstanceSets · 0 placement Nodes";
+  ui.disable("move", ui.disable("region", false));
+  ui.text("status", "100,000 placements · 10 InstanceSets · 0 placement Nodes");
 }
-move.onclick = () => {
+ui.onAction("move", () => {
   const transforms = forestRegionTransforms(3, 100);
   for (let i = 0; i < 100; i++) transforms[i * 16 + 12] += 10;
   regions[3].setTransforms(ids[3].subarray(0, 100), transforms);
-};
-regionButton.onclick = () => {
+});
+ui.onAction("region", () => {
   if (loaded) scene.remove(regions[4]);
   else scene.add(regions[4]);
   loaded = !loaded;
-  status.textContent = `${loaded ? "100,000" : "90,000"} placements · 中间区域 ${loaded ? "已加载" : "已卸载"}`;
-};
+  ui.text("status", `${loaded ? "100,000" : "90,000"} placements · 中间区域 ${loaded ? "已加载" : "已卸载"}`);
+});
 let last = performance.now();
 function frame(time: number) {
   if (disposed) return;
   requestAnimationFrame(frame);
-  if (!renderer || move.disabled) return;
+  if (!renderer || ui.isDisabled("move")) return;
   const dt = Math.min(0.1, (time - last) / 1000);
   last = time;
   controls.update(dt);
@@ -115,6 +122,7 @@ requestAnimationFrame(frame);
 function dispose() {
   if (disposed) return;
   disposed = true;
+  ui.dispose();
   abort.abort();
   controls.dispose();
   renderer?.destroy();
@@ -124,3 +132,5 @@ function dispose() {
 }
 window.addEventListener("resize", resize);
 window.addEventListener("pagehide", dispose, { once: true });
+
+window.addEventListener("pagehide", () => ui.dispose(), { once: true });

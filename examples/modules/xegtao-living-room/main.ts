@@ -1,3 +1,6 @@
+import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
+import { PANEL } from "./panel.ts";
+import { ExampleControls } from "../../shared/example-controls.ts";
 import {
   FirstPersonControls,
   PerspectiveCamera,
@@ -14,6 +17,8 @@ import { loadCookedScene } from "../../lib/cooked-scene";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { configureLabMaterials } from "./materials";
 import { configureAoLightingMaterialProbe } from "../../shared/ao-lighting-material-probe";
+
+const ui = new ExampleControls(PANEL);
 
 interface SceneInfo {
   sourceSha256: string;
@@ -34,8 +39,7 @@ function element<T extends HTMLElement = HTMLElement>(id: string): T {
   if (!value) throw new Error(`Missing living-room element #${id}`);
   return value as T;
 }
-const input = (id: string) => element<HTMLInputElement>(id);
-const select = (id: string) => element<HTMLSelectElement>(id);
+
 const canvas = element<HTMLCanvasElement>("viewport");
 const scene = new Scene();
 const camera = new PerspectiveCamera();
@@ -100,56 +104,61 @@ function resize(): void {
 
 function applySettings(): void {
   if (!renderer || disposed) return;
-  if (!element<HTMLFieldSetElement>("settings").reportValidity()) return;
-  const view = select("view").value;
+  if (!ui.validate("settings")) return;
+  const view = ui.value("view");
   const normalColor =
     view === "clay" || view === "material" || view === RenderDebugView.AmbientOcclusionTemporal;
-  const enabled = input("enabled").checked;
-  const active = enabled && Number(input("strength").value) > 0;
+  const enabled = ui.flag("enabled");
+  const active = enabled && Number(ui.value("strength")) > 0;
   // Inputs/intermediates do not exist when AO is inactive. Final AO has a
   // deliberate neutral-white path, which remains useful for ON/OFF checks.
-  if (!active && view.startsWith("ao-")) select("view").value = RenderDebugView.AmbientOcclusion;
-  for (const option of select("view").options) {
+  if (!active && view.startsWith("ao-")) ui.set("view", RenderDebugView.AmbientOcclusion);
+  for (const option of ui.options("view")) {
     option.disabled = !active && option.value.startsWith("ao-");
   }
-  const selectedView = select("view").value;
+  const selectedView = ui.value("view");
   setClay?.(selectedView !== "material");
   renderer.setAmbientOcclusionSettings({
     enabled,
-    radiusMeters: Number(input("radius").value),
-    metersPerWorldUnit: Number(input("scale").value),
-    quality: select("quality").value as "medium" | "high",
-    denoisePasses: Number(select("denoise").value) as 0 | 1 | 2 | 3,
-    strength: Number(input("strength").value),
-    finalValuePower: Number(input("power").value)
+    radiusMeters: Number(ui.value("radius")),
+    metersPerWorldUnit: Number(ui.value("scale")),
+    quality: ui.value("quality") as "medium" | "high",
+    denoisePasses: Number(ui.value("denoise")) as 0 | 1 | 2 | 3,
+    strength: Number(ui.value("strength")),
+    finalValuePower: Number(ui.value("power"))
   });
-  const temporal = normalColor && input("temporal").checked;
+  const temporal = normalColor && ui.flag("temporal");
   renderer.fsr3_enabled = temporal;
   renderer.temporal_jitter_enabled = temporal;
   renderer.render_debug_view =
     selectedView === "clay" || selectedView === "material"
       ? RenderDebugView.None
       : (selectedView as RenderDebugView);
-  renderer.setFixedExposure(Number(input("exposure").value));
-  renderer.setScreenSpaceReflectionsSettings({ enabled: input("ssr").checked });
+  renderer.setFixedExposure(Number(ui.value("exposure")));
+  renderer.setScreenSpaceReflectionsSettings({ enabled: ui.flag("ssr") });
   scene.physical_environment.setLightingDiagnostic(
-    select("lighting-contribution").value as PhysicalLightingDiagnostic,
+    ui.value("lighting-contribution") as PhysicalLightingDiagnostic,
     false
   );
   renderer.invalidateTemporalHistory();
-  input("temporal").disabled = !normalColor;
-  element("temporal-note").textContent = !normalColor
-    ? "单帧诊断 · 固定 AO 相位 / 无时域重建"
-    : temporal
-      ? "FSR3 Native AA · 原生输入 / 输出分辨率，相机抖动开启"
-      : "关闭 · 原生分辨率 / 无抖动";
-  element("hint").textContent =
+  ui.disable("temporal", !normalColor);
+  ui.text(
+    "temporal-note",
+    !normalColor
+      ? "单帧诊断 · 固定 AO 相位 / 无时域重建"
+      : temporal
+        ? "FSR3 Native AA · 原生输入 / 输出分辨率，相机抖动开启"
+        : "关闭 · 原生分辨率 / 无抖动"
+  );
+  ui.text(
+    "hint",
     selectedView === "clay"
       ? "浅灰白模 + 均匀中性环境光；无贴图纹理、高光或自发光干扰。"
       : selectedView === "material"
         ? "原材质观察：4 个透射材质已关闭透射。方向性 AO 消费于环境漫反射、Base/Coat 镜面与逐光源 micro-shadow；不乘最终颜色或自发光，不替代几何阴影。"
-        : getRenderDebugViewStatus(renderer.render_debug_view).reason;
-  element("radius-value").textContent = `${Number(input("radius").value).toFixed(2)} m`;
+        : getRenderDebugViewStatus(renderer.render_debug_view).reason
+  );
+  ui.text("radius-value", `${Number(ui.value("radius")).toFixed(2)} m`);
   settingsFrame = renderer.frame_count;
   ready = false;
   element("phase").textContent = "正在准备当前视图";
@@ -166,7 +175,7 @@ function report() {
     cook: cooked?.manifest.evidence ?? null,
     frame: renderer?.frame_count ?? 0,
     settingsFrame,
-    view: select("view").value,
+    view: ui.value("view"),
     camera: {
       position: camera.position.toArray(),
       forward: camera.forward.toArray(),
@@ -178,11 +187,11 @@ function report() {
     ao: renderer?.ambientOcclusionSettings ?? null,
     reflections: renderer?.screenSpaceReflectionsSettings ?? null,
     lighting: scene.physical_environment.lightingDiagnostic,
-    fixedExposure: Number(input("exposure").value),
+    fixedExposure: Number(ui.value("exposure")),
     viewport: { width: canvas.width, height: canvas.height, devicePixelRatio },
     resolution: initialized && !disposed ? (renderer?.resolutionEvidence() ?? null) : null,
     temporal: initialized && !disposed ? (renderer?.temporalHistoryEvidence() ?? null) : null,
-    temporalRequested: input("temporal").checked,
+    temporalRequested: ui.flag("temporal"),
     adapter: initialized ? (renderer?.adapter_info ?? null) : null,
     refinement: initialized && !disposed ? (renderer?.sceneRefinementEvidence(scene) ?? null) : null,
     memory: initialized && !disposed ? (renderer?.memoryEvidence() ?? null) : null,
@@ -202,15 +211,16 @@ function download(blob: Blob, filename: string): void {
 async function release(): Promise<void> {
   return (releasePromise ??= (async () => {
     disposed = true;
+    ui.dispose();
     ready = false;
     cancelAnimationFrame(raf);
-    clearInterval(metricsTimer);
+    metricsTimer();
     abort.abort();
     events.abort();
     controls.dispose();
     disposeDevTools?.();
     disposeDevTools = undefined;
-    element<HTMLFieldSetElement>("settings").disabled = true;
+    ui.disable("settings", true);
     if (initializing) await initializing.catch(() => undefined);
     if (loading) await loading.catch(() => undefined);
     try {
@@ -229,10 +239,10 @@ async function release(): Promise<void> {
 function fail(error: unknown): void {
   if (disposed) return;
   failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
-  element("error").textContent = failure;
+  ui.text("error", failure);
   console.error(error);
   void release().catch((releaseError) => {
-    element("error").textContent += `\n释放失败：${String(releaseError)}`;
+    ui.text("error", ui.text("error") + `\n释放失败：${String(releaseError)}`);
     console.error(releaseError);
   });
 }
@@ -281,7 +291,7 @@ async function start(): Promise<void> {
   const infoResponse = await fetch(base + "scene-info.json", { signal: abort.signal });
   if (!infoResponse.ok) throw new Error("缺少离线客厅资源，请先运行 npm run cook:ao-room");
   sceneInfo = (await infoResponse.json()) as SceneInfo;
-  input("scale").value = String(sceneInfo.metersPerWorldUnit);
+  ui.set("scale", String(sceneInfo.metersPerWorldUnit));
   const imageTextureKernels = await exampleImageKernels();
   if (disposed) return;
   renderer = new Renderer({
@@ -331,7 +341,7 @@ async function start(): Promise<void> {
     128 * 1024 ** 2,
     (materials) => {
       setClay = configureLabMaterials(materials);
-      setClay(select("view").value !== "material");
+      setClay(ui.value("view") !== "material");
       if (new URLSearchParams(location.search).get("aoLightingMaterialProbe") === "1") {
         configureAoLightingMaterialProbe(materials);
       }
@@ -341,7 +351,7 @@ async function start(): Promise<void> {
   if (disposed) return;
   if (cooked.manifest.source.sha256 !== sceneInfo.cookedSourceSha256)
     throw new Error("Camera metadata and cooked model source differ");
-  element<HTMLFieldSetElement>("settings").disabled = false;
+  ui.disable("settings", false);
   applySettings();
   // Heavy diagnostics are explicit; the observation page itself remains small.
   if (new URLSearchParams(location.search).get("devtools") === "1") {
@@ -355,17 +365,9 @@ async function start(): Promise<void> {
   if (!disposed) raf = requestAnimationFrame(frame);
 }
 
-function guarded(action: () => void): () => void {
-  return () => {
-    try {
-      action();
-    } catch (error) {
-      fail(error);
-    }
-  };
-}
-function on(id: string, action: () => void, type = "click"): void {
-  element(id).addEventListener(type, guarded(action), { signal: events.signal });
+function on(id: string, action: () => void, event = "click"): void {
+  if (event === "click") ui.onAction(id, action);
+  else ui.onChange(id, action);
 }
 for (const id of [
   "view",
@@ -383,23 +385,19 @@ for (const id of [
   on(id, applySettings, "change");
 }
 on("radius", applySettings, "input");
-for (const button of document.querySelectorAll<HTMLButtonElement>("[data-radius]")) {
-  button.addEventListener(
-    "click",
-    guarded(() => {
-      input("radius").value = button.dataset.radius!;
+for (const key of ui.keys())
+  if (key.startsWith("radius-preset-"))
+    ui.onAction(key, () => {
+      ui.set("radius", key.slice(14));
       applySettings();
-    }),
-    { signal: events.signal }
-  );
-}
+    });
 on("reset-camera", resetCamera);
 on("reset-settings", () => {
-  select("view").value = "clay";
-  select("quality").value = "high";
-  select("denoise").value = "1";
-  input("enabled").checked = true;
-  input("temporal").checked = false;
+  ui.set("view", "clay");
+  ui.set("quality", "high");
+  ui.set("denoise", "1");
+  ui.set("enabled", true);
+  ui.set("temporal", false);
   for (const [id, value] of Object.entries({
     radius: 0.5,
     scale: sceneInfo?.metersPerWorldUnit ?? 1,
@@ -407,7 +405,7 @@ on("reset-settings", () => {
     power: 2.2,
     exposure: 1
   })) {
-    input(id).value = String(value);
+    ui.set(id, String(value));
   }
   applySettings();
 });
@@ -427,10 +425,8 @@ on("dispose", () => {
   void release().catch(console.error);
 });
 function togglePanel(): void {
-  const hidden = element("panel").classList.toggle("hidden");
-  element("toggle-panel").textContent = hidden ? "显示面板 · H" : "隐藏面板 · H";
+  ui.panel.toggleCollapsed();
 }
-on("toggle-panel", togglePanel);
 window.addEventListener(
   "keydown",
   (event) => {
@@ -447,14 +443,7 @@ canvas.addEventListener(
   },
   { capture: true, signal: events.signal }
 );
-element("panel").addEventListener(
-  "pointerdown",
-  () => {
-    controls.stop();
-    controls.enabled = false;
-  },
-  { signal: events.signal }
-);
+
 window.addEventListener("resize", resize, { signal: events.signal });
 window.addEventListener(
   "pagehide",
@@ -463,26 +452,36 @@ window.addEventListener(
   },
   { once: true, signal: events.signal }
 );
-const metricsTimer = window.setInterval(() => {
-  if (!renderer || !initialized || disposed || !cooked) return;
-  const resolution = renderer.resolutionEvidence();
-  element("metrics").textContent = JSON.stringify(
-    {
-      frame: renderer.frame_count,
-      resolution,
-      source: cooked.manifest.source,
-      bounds: sceneInfo?.bounds,
-      geometryCapacityMiB: 128,
-      refinement: renderer.sceneRefinementEvidence(scene)?.phase,
-      gpuErrors
-    },
-    null,
-    2
-  );
-  element<HTMLButtonElement>("capture").disabled = !ready;
-}, 1000);
+ui.watch("capture", () => ui.disable("capture", !ready));
+const metricsTimer = ui.panel.onRefresh(
+  () => {
+    if (!renderer || !initialized || disposed || !cooked) return;
+    const resolution = renderer.resolutionEvidence();
+    ui.text(
+      "metrics",
+      JSON.stringify(
+        {
+          frame: renderer.frame_count,
+          resolution,
+          source: cooked.manifest.source,
+          bounds: sceneInfo?.bounds,
+          geometryCapacityMiB: 128,
+          refinement: renderer.sceneRefinementEvidence(scene)?.phase,
+          gpuErrors
+        },
+        null,
+        2
+      )
+    );
+  },
+  { folder: ui.section("Diagnostics"), intervalMs: 1000 }
+);
 Object.assign(window, { __aoRoom: { report, dispose: release } });
 if (new URLSearchParams(location.search).get("aoLightingValidation") === "1") {
   Object.assign(window, { __aoLightingValidation: { renderer: () => renderer, scene } });
 }
-void start().catch(fail);
+void start()
+  .then(() => observeRendererControls(ui, () => renderer))
+  .catch(fail);
+
+window.addEventListener("pagehide", () => ui.dispose(), { once: true });

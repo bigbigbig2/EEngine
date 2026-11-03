@@ -1,3 +1,6 @@
+import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
+import { PANEL } from "./panel.ts";
+import { ExampleControls } from "../../shared/example-controls.ts";
 import {
   createDevToolsHost,
   DEMO_CAPTURE_BUDGET,
@@ -31,26 +34,21 @@ import {
 import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialTextures.ts";
 import { TransparencyMode } from "../../../engine/src/material/enums.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
-import {
-  createElement,
-  createIcons,
-  ChevronRight,
-  Download,
-  PanelRightClose,
-  PanelRightOpen,
-  RotateCw,
-  Scan,
-  Square,
-  StepForward
-} from "lucide";
-import "./style.css";
+
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { VSM_DEMO_PRESET, setupVsmControls } from "../../shared/vsm-controls.ts";
 import { setupAoControls } from "../../shared/ao-controls.ts";
 import { setupSssrControls } from "../../shared/sssr-controls.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
-import { calendarSunDirection, formatSunDay, formatSunTime, SUN_CALENDAR_YEAR } from "../../shared/sun-calendar.ts";
+import {
+  calendarSunDirection,
+  formatSunDay,
+  formatSunTime,
+  SUN_CALENDAR_YEAR
+} from "../../shared/sun-calendar.ts";
+
+const ui = new ExampleControls(PANEL);
 
 const MiB = 1024 ** 2;
 const query = new URLSearchParams(location.search);
@@ -412,7 +410,7 @@ function snapshot() {
             autoForward: controls.autoForward
           }
         : null,
-      temporal: renderer?.temporalHistoryEvidence() ?? null,
+      temporal: renderer && renderer.frame_count > 0 ? renderer.temporalHistoryEvidence() : null,
       resolution: renderer?.resolutionEvidence() ?? null,
       exposure: {
         autoExposure,
@@ -422,7 +420,7 @@ function snapshot() {
       },
       environment: scene.physical_environment.snapshot(),
       sunCalendar: {
-        enabled: element<HTMLInputElement>("sun-calendar").checked,
+        enabled: ui.flag("sun-calendar"),
         year: SUN_CALENDAR_YEAR,
         ...readSunCalendar()
       },
@@ -502,7 +500,7 @@ const cells = new Map<string, HTMLElement>();
 for (const [label, key] of rows) {
   const dt = document.createElement("dt");
   dt.textContent = label;
-  element("metrics").append(dt);
+  ui.output("metrics").append(dt);
   if (!key) {
     dt.className = "group";
     continue;
@@ -510,7 +508,7 @@ for (const [label, key] of rows) {
   const dd = document.createElement("dd");
   dd.textContent = "UNKNOWN";
   cells.set(key, dd);
-  element("metrics").append(dd);
+  ui.output("metrics").append(dd);
 }
 const renderCells = new Map<string, HTMLElement>();
 for (const [key, label] of [
@@ -540,14 +538,14 @@ for (const [key, label] of [
   dt.textContent = label!;
   dd.textContent = "PENDING";
   renderCells.set(key!, dd);
-  element("render-state").append(dt, dd);
+  ui.output("render-state").append(dt, dd);
 }
 for (const [label, value] of scope) {
   const dt = document.createElement("dt"),
     dd = document.createElement("dd");
   dt.textContent = label!;
   dd.textContent = value!;
-  element("scope").append(dt, dd);
+  ui.output("scope").append(dt, dd);
 }
 const bytes = (n?: number | null) =>
   n === undefined || n === null ? "UNKNOWN" : `${(n / MiB).toFixed(2)} MiB`;
@@ -556,7 +554,7 @@ const time = (n?: number | null) =>
 const pair = (p: ReturnType<typeof percentile>) =>
   p ? `${p.p50.toFixed(2)} / ${p.p95.toFixed(2)} ms` : "UNKNOWN";
 
-function refresh(): void {
+function refreshDetails(): void {
   if (closing || !renderer) return;
   const s = snapshot();
   lastSnapshot = s;
@@ -592,14 +590,16 @@ function refresh(): void {
     lastGeometrySample = { uploaded: g.uploadedBytes, evicted: g.evicted, reloads: g.reloads };
   }
   const state = s.renderState;
-  element("quick-fps").textContent = s.stable.submissions.framesPerSecond?.toFixed(1) ?? "--";
+  ui.text("quick-fps", s.stable.submissions.framesPerSecond?.toFixed(1) ?? "--");
   const activeCpu = profiled ? s.stable.profiled.cpuFrameMs : s.stable.normal.cpuFrameMs;
-  element("quick-cpu").textContent = activeCpu ? `${activeCpu.p50.toFixed(1)} ms` : "--";
-  element("quick-gpu").textContent =
+  ui.text("quick-cpu", activeCpu ? `${activeCpu.p50.toFixed(1)} ms` : "--");
+  ui.text(
+    "quick-gpu",
     profiled && s.stable.profiled.nativeScopeSumMs
       ? `${s.stable.profiled.nativeScopeSumMs.p50.toFixed(1)} ms`
-      : "--";
-  element("fsr3-generation").textContent = String(state.temporal?.fsr3Generation ?? 0);
+      : "--"
+  );
+  ui.text("fsr3-generation", String(state.temporal?.fsr3Generation ?? 0));
   const vsm = renderer.vsmCapabilities;
   for (const [key, value] of Object.entries({
     profile: vsm?.profile ?? "Unavailable",
@@ -738,14 +738,17 @@ async function start(): Promise<void> {
   if (!navigator.gpu) throw new Error("WebGPU is unavailable");
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("WebGPU canvas context is unavailable");
-  element("mode-name").textContent = cookedMode ? "Cooked" : "Raw";
+  ui.text("mode-name", cookedMode ? "Cooked" : "Raw");
   const alternateMode = new URL(location.href);
   alternateMode.searchParams.set("mode", cookedMode ? "raw" : "cooked");
-  element<HTMLAnchorElement>("mode-switch").href = alternateMode.href;
-  element("mode-switch").textContent = cookedMode ? "Raw" : "Cooked";
-  element("importer-note").textContent = cookedMode
-    ? "glTF material importer: KHR_materials_specular factors/maps supported."
-    : "WebCook importer: KHR_materials_specular maps are not currently consumed.";
+  ui.link(cookedMode ? "Switch to Raw" : "Switch to Cooked", alternateMode.href);
+  ui.text("mode-switch", cookedMode ? "Raw" : "Cooked");
+  ui.text(
+    "importer-note",
+    cookedMode
+      ? "glTF material importer: KHR_materials_specular factors/maps supported."
+      : "WebCook importer: KHR_materials_specular maps are not currently consumed."
+  );
   if (!cookedMode) {
     const head = await fetch(sourceUrl, { method: "HEAD", signal: abort.signal });
     if (!head.ok) throw new Error(`Local GLB unavailable: HTTP ${head.status}`);
@@ -783,15 +786,15 @@ async function start(): Promise<void> {
   if (closing) return;
   renderer.setVsmSettings(VSM_DEMO_PRESET);
   vsmControls.sync();
-  for (const [id, set] of effectSwitches) set(renderer, element<HTMLInputElement>(id).checked);
+  for (const [id, set] of effectSwitches) set(renderer, ui.flag(id));
   aoControls.apply();
   sssrControls.apply();
   renderer.devtools.setMode("off");
   if (query.get("devtools") === "1") await devtoolsHost?.ui(true);
   applySunControls();
-  scene.physical_environment.setSkyLuminanceScale(Number(element<HTMLInputElement>("sky").value));
+  scene.physical_environment.setSkyLuminanceScale(Number(ui.value("sky")));
   setPhase("Reading / parsing GLB range catalog");
-  refreshId = window.setInterval(refresh, 500);
+  ui.panel.onRefresh(refresh, { intervalMs: 500 });
   if (cookedMode) {
     loading = loadCookedScene(
       renderer,
@@ -864,21 +867,17 @@ async function start(): Promise<void> {
   loaded = true;
   if (closing) return;
   controls = new FirstPersonControls(camera, canvas);
-  controls.movementSpeed = Number(element<HTMLInputElement>("move-speed")?.value ?? 3.0);
-  controls.lookSpeed = Number(element<HTMLInputElement>("look-speed")?.value ?? 0.15);
-  controls.dampingFactor = Number(element<HTMLInputElement>("damping-factor")?.value ?? 0.35);
-  controls.autoForward = element<HTMLInputElement>("auto-forward")?.checked ?? false;
+  controls.movementSpeed = Number(ui.value("move-speed") ?? 3.0);
+  controls.lookSpeed = Number(ui.value("look-speed") ?? 0.15);
+  controls.dampingFactor = Number(ui.value("damping-factor") ?? 0.35);
+  controls.autoForward = ui.flag("auto-forward") ?? false;
   controls.enableSpeedWheel = true;
   controls.addEventListener("change", () => {
     if (controls) {
-      const speedInput = element<HTMLInputElement>("move-speed");
-      const speedVal = element("move-speed-value");
-      if (speedInput && speedVal) {
-        const currentSpeed = Math.round(controls.movementSpeed * 10) / 10;
-        if (speedInput.value !== String(currentSpeed)) {
-          speedInput.value = String(currentSpeed);
-          speedVal.textContent = `${currentSpeed} u/s`;
-        }
+      const currentSpeed = Math.round(controls.movementSpeed * 10) / 10;
+      if (ui.value("move-speed") !== String(currentSpeed)) {
+        ui.set("move-speed", String(currentSpeed));
+        ui.text("move-speed-value", `${currentSpeed} u/s`);
       }
     }
   });
@@ -995,8 +994,8 @@ function frameScene(): void {
   const c = framing.center,
     r = framing.radius;
   camera.fovDegrees = 60;
-  element<HTMLInputElement>("fov").value = "60";
-  element("fov-value").textContent = "60 deg";
+  ui.set("fov", "60");
+  ui.text("fov-value", "60 deg");
   camera.near = Math.max(0.01, r / 5000);
   camera.far = r * 20;
   const halfFov = Math.atan(Math.tan(Math.PI / 6) * Math.min(1, camera.aspect));
@@ -1017,11 +1016,11 @@ function fail(error: unknown): void {
     message: error instanceof Error ? error.message : String(error),
     stack: error instanceof Error ? error.stack : undefined
   };
-  element("error").textContent = `${failure.phase}: ${failure.message}`;
+  ui.text("error", `${failure.phase}: ${failure.message}`);
   console.error(error);
   refresh();
   void release().catch((cleanupError) => {
-    element("error").textContent += `\nRelease: ${String(cleanupError)}`;
+    ui.text("error", ui.text("error") + `\nRelease: ${String(cleanupError)}`);
   });
 }
 
@@ -1030,8 +1029,9 @@ async function release(): Promise<void> {
   devtoolsHost?.disposeUi();
   lastSnapshot = renderer ? snapshot() : undefined;
   closing = true;
+  ui.dispose();
   exposureDiagnostic = null;
-  element("exposure-diagnostic").textContent = "Renderer released; previous exposure sample is stale";
+  ui.text("exposure-diagnostic", "Renderer released; previous exposure sample is stale");
   if (resumeFrame) renderer?.onFrameAvailable.remove(resumeFrame);
   resumeFrame = undefined;
   diagnosticControlsDisabled(true);
@@ -1040,7 +1040,7 @@ async function release(): Promise<void> {
   resizeObserver?.disconnect();
   controls?.dispose();
   abort.abort(new Error("Demo released"));
-  element<HTMLButtonElement>("release").disabled = true;
+  ui.disable("release", true);
   element("phase").textContent = "Releasing";
   const owner = renderer?.graphics?.texture_residency_if_created;
   try {
@@ -1104,24 +1104,8 @@ async function release(): Promise<void> {
   }
 }
 
-element("frame-scene").addEventListener("click", frameScene);
-createIcons({ icons: { Download, PanelRightClose, RotateCw, Scan, Square, StepForward } });
-for (const summary of document.querySelectorAll("summary")) {
-  summary.append(createElement(ChevronRight, { "aria-hidden": "true" }));
-}
-const panel = element("debug-panel");
-const panelBody = element("panel-body");
-const panelToggle = element<HTMLButtonElement>("panel-toggle");
-panelToggle.addEventListener("click", () => {
-  const collapsed = panel.classList.toggle("collapsed");
-  panelBody.hidden = collapsed;
-  panelToggle.setAttribute("aria-expanded", String(!collapsed));
-  panelToggle.title = collapsed ? "Expand panel" : "Collapse panel";
-  panelToggle.setAttribute("aria-label", panelToggle.title);
-  panelToggle.replaceChildren(
-    createElement(collapsed ? PanelRightOpen : PanelRightClose, { "aria-hidden": "true" })
-  );
-});
+ui.onAction("frame-scene", frameScene);
+
 const vsmCells = new Map<string, HTMLElement>();
 for (const [key, label] of [
   ["profile", "Profile"],
@@ -1147,78 +1131,71 @@ for (const [key, label] of [
   dt.textContent = label!;
   dd.textContent = "--";
   vsmCells.set(key!, dd);
-  element("vsm-state").append(dt, dd);
+  ui.output("vsm-state").append(dt, dd);
 }
-const vsmControls = setupVsmControls(() => renderer, resetFrameSamples);
+const vsmControls = setupVsmControls(ui, () => renderer, resetFrameSamples);
 const aoControls = setupAoControls(
+  ui,
   () => renderer,
   resetFrameSamples,
   (view) => {
-    element<HTMLSelectElement>("debug-view").value = view;
+    ui.set("debug-view", view);
     sssrControls.refresh();
     resetFrameSamples();
   }
 );
-const sssrControls = setupSssrControls(() => renderer, resetFrameSamples);
+const sssrControls = setupSssrControls(ui, () => renderer, resetFrameSamples);
 function diagnosticControlsDisabled(disabled: boolean): void {
-  for (const control of document.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(
-    ".diagnostic-controls input, .diagnostic-controls select, .diagnostic-controls button"
-  )) {
-    control.disabled = disabled || (control.id === "step" && !paused);
-  }
+  ui.panel.setEnabled(!disabled);
+  ui.disable("step", disabled || !paused);
 }
 diagnosticControlsDisabled(true);
 // FirstPersonControls listens globally; focused sidebar inputs own their keys.
-const aside = document.querySelector("aside")!;
-aside.addEventListener("keydown", (event) => event.stopPropagation());
-aside.addEventListener("keyup", (event) => event.stopPropagation());
-aside.addEventListener("wheel", (event) => event.stopPropagation());
-element<HTMLSelectElement>("exposure-mode").value = autoExposure ? "auto" : "fixed";
-element<HTMLInputElement>("fixed-exposure").value = String(fixedExposure);
-element<HTMLInputElement>("exposure-low").value = String(exposureSettings.lowPercentile * 100);
-element<HTMLInputElement>("exposure-high").value = String(exposureSettings.highPercentile * 100);
-element<HTMLInputElement>("exposure-headroom").value = String(exposureSettings.highlightHeadroom);
+
+ui.set("exposure-mode", autoExposure ? "auto" : "fixed");
+ui.set("fixed-exposure", String(fixedExposure));
+ui.set("exposure-low", String(exposureSettings.lowPercentile * 100));
+ui.set("exposure-high", String(exposureSettings.highPercentile * 100));
+ui.set("exposure-headroom", String(exposureSettings.highlightHeadroom));
 function applyLightingDiagnostic(): void {
   scene.physical_environment.setLightingDiagnostic(
-    element<HTMLSelectElement>("lighting-contribution").value as PhysicalLightingDiagnostic,
-    element<HTMLInputElement>("aerial-perspective").checked
+    ui.value("lighting-contribution") as PhysicalLightingDiagnostic,
+    ui.flag("aerial-perspective")
   );
   renderer?.invalidateTemporalHistory();
   resetFrameSamples();
 }
-element("lighting-contribution").addEventListener("change", applyLightingDiagnostic);
-element("aerial-perspective").addEventListener("change", applyLightingDiagnostic);
-element("read-exposure").addEventListener("click", async () => {
+ui.onChange("lighting-contribution", applyLightingDiagnostic);
+ui.onChange("aerial-perspective", applyLightingDiagnostic);
+ui.onAction("read-exposure", async () => {
   const active = renderer;
   if (!active) return;
-  const button = element<HTMLButtonElement>("read-exposure");
-  button.disabled = true;
+  ui.disable("read-exposure", true);
   try {
     const sample = await active.readExposureDiagnostics();
     if (renderer !== active) return;
     exposureDiagnostic = sample;
-    element("exposure-diagnostic").textContent = sample.autoExposure
-      ? `Exposure ${sample.exposure.toPrecision(5)} · Metered L ${sample.meteredLuminance.toPrecision(5)} · Adapted L ${sample.adaptedLuminance.toPrecision(5)} · Log L ${sample.adaptedLogLuminance.toFixed(3)} stops · Highlight L ${sample.highlightLuminance.toPrecision(5)} (one-shot)`
-      : `Fixed exposure ${sample.exposure.toPrecision(5)} · Meter disabled (one-shot)`;
+    ui.text(
+      "exposure-diagnostic",
+      sample.autoExposure
+        ? `Exposure ${sample.exposure.toPrecision(5)} · Metered L ${sample.meteredLuminance.toPrecision(5)} · Adapted L ${sample.adaptedLuminance.toPrecision(5)} · Log L ${sample.adaptedLogLuminance.toFixed(3)} stops · Highlight L ${sample.highlightLuminance.toPrecision(5)} (one-shot)`
+        : `Fixed exposure ${sample.exposure.toPrecision(5)} · Meter disabled (one-shot)`
+    );
   } catch (error) {
-    element("exposure-diagnostic").textContent = `Diagnostic unavailable: ${String(error)}`;
+    ui.text("exposure-diagnostic", `Diagnostic unavailable: ${String(error)}`);
   } finally {
-    button.disabled = renderer === null || closing;
+    ui.disable("read-exposure", renderer === null || closing);
   }
 });
-element("reset-exposure").addEventListener("click", () => {
+ui.onAction("reset-exposure", () => {
   renderer?.resetExposure();
   exposureDiagnostic = null;
-  element("exposure-diagnostic").textContent = "Exposure reset; read again after the next frame";
+  ui.text("exposure-diagnostic", "Exposure reset; read again after the next frame");
 });
-function syncExposureControls(): void {
-  element("fixed-exposure-control").hidden = element<HTMLSelectElement>("exposure-mode").value !== "fixed";
-}
-element("exposure-mode").addEventListener("change", syncExposureControls);
-syncExposureControls();
-element("debug-view").addEventListener("change", (event) => {
+
+ui.onChange("debug-view", () => {
   if (!renderer) return;
-  renderer.render_debug_view = (event.target as HTMLSelectElement).value as RenderDebugViewName;
+  renderer.render_debug_view = ui.value("debug-view") as RenderDebugViewName;
   aoControls.refresh();
   sssrControls.refresh();
   resetFrameSamples();
@@ -1248,7 +1225,7 @@ const effectSwitches = [
     "fsr3",
     (r: Renderer, v: boolean) => {
       r.fsr3_enabled = v;
-      if (v) element<HTMLInputElement>("jitter").checked = r.temporal_jitter_enabled;
+      if (v) ui.set("jitter", r.temporal_jitter_enabled);
     }
   ],
   [
@@ -1276,23 +1253,17 @@ const effectSwitches = [
     }
   ]
 ] as const;
-function syncEffectParameters(id: string): void {
-  const input = element<HTMLInputElement>(id);
-  const parameters = input.getAttribute("aria-controls");
-  if (parameters) element(parameters).hidden = !input.checked;
-}
+
 for (const [id, set] of effectSwitches) {
-  syncEffectParameters(id);
-  element<HTMLInputElement>(id).addEventListener("change", (event) => {
-    syncEffectParameters(id);
+  ui.onChange(id, () => {
     if (!renderer) return;
-    const enabled = (event.target as HTMLInputElement).checked;
+    const enabled = ui.flag(id);
     if (id === "fsr3" && !enabled) {
       // The production bypass requires equal internal/output extents.
       renderer.internal_resolution_scale = 1;
-      element<HTMLInputElement>("render-scale").value = "1";
-      element("render-scale-value").textContent = "100%";
-      element<HTMLInputElement>("jitter").checked = false;
+      ui.set("render-scale", "1");
+      ui.text("render-scale-value", "100%");
+      ui.set("jitter", false);
       renderer.temporal_jitter_enabled = false;
     }
     set(renderer, enabled);
@@ -1302,8 +1273,8 @@ for (const [id, set] of effectSwitches) {
     resetFrameSamples();
   });
 }
-element<HTMLInputElement>("auto-forward").addEventListener("change", (event) => {
-  if (controls) controls.autoForward = (event.target as HTMLInputElement).checked;
+ui.onChange("auto-forward", () => {
+  if (controls) controls.autoForward = ui.flag("auto-forward");
 });
 for (const [id, format, apply] of [
   [
@@ -1347,78 +1318,71 @@ for (const [id, format, apply] of [
     }
   ]
 ] as const) {
-  const input = element<HTMLInputElement>(id);
-  input.addEventListener("input", () => {
-    element(`${id}-value`).textContent = format(Number(input.value));
+  ui.onChange(id, () => {
+    ui.text(`${id}-value`, format(Number(ui.value(id))));
   });
-  input.addEventListener("change", () => {
-    if (!input.checkValidity()) return;
-    apply(Number(input.value));
+  ui.onChange(id, () => {
+    if (!ui.validate(id)) return;
+    apply(Number(ui.value(id)));
     renderer?.invalidateTemporalHistory();
     resetFrameSamples();
   });
 }
-element<HTMLInputElement>("sse").addEventListener("change", (event) => {
-  const input = event.target as HTMLInputElement;
-  if (!renderer || !input.checkValidity()) return;
-  renderer.packed_visibility_sse_threshold = Number(input.value);
+ui.onChange("sse", () => {
+  if (!renderer || !ui.validate("sse")) return;
+  renderer.packed_visibility_sse_threshold = Number(ui.value("sse"));
   renderer.invalidateTemporalHistory();
   resetFrameSamples();
 });
 function readSunCalendar() {
   return {
-    dayOfYear: Number(element<HTMLInputElement>("sun-day").value),
-    timeOfDay: Number(element<HTMLInputElement>("sun-time").value),
-    latitude: Number(element<HTMLInputElement>("sun-latitude").value),
-    longitude: Number(element<HTMLInputElement>("sun-longitude").value)
+    dayOfYear: Number(ui.value("sun-day")),
+    timeOfDay: Number(ui.value("sun-time")),
+    latitude: Number(ui.value("sun-latitude")),
+    longitude: Number(ui.value("sun-longitude"))
   };
 }
 function applySunControls(): void {
-  const enabled = element<HTMLInputElement>("sun-calendar").checked;
-  element("sun-calendar-parameters").hidden = !enabled;
+  const enabled = ui.flag("sun-calendar");
   if (enabled) {
-    const invalid = ["sun-day", "sun-time", "sun-latitude", "sun-longitude"]
-      .map((id) => element<HTMLInputElement>(id))
-      .find((input) => !input.checkValidity());
+    const invalid = ["sun-day", "sun-time", "sun-latitude", "sun-longitude"].find((id) => !ui.validate(id));
     if (invalid) {
-      invalid.reportValidity();
       return;
     }
   }
   const parameters = readSunCalendar();
-  element("sun-day-value").textContent = formatSunDay(parameters.dayOfYear);
-  element("sun-time-value").textContent = formatSunTime(parameters.timeOfDay);
+  ui.text("sun-day-value", formatSunDay(parameters.dayOfYear));
+  ui.text("sun-time-value", formatSunTime(parameters.timeOfDay));
   const position = enabled ? calendarSunDirection(parameters) : null;
-  element("sun-altitude-value").textContent = position ? `${position.altitudeDegrees.toFixed(1)}°` : "--";
-  const intensity = Number(element<HTMLInputElement>("sun").value);
+  ui.text("sun-altitude-value", position ? `${position.altitudeDegrees.toFixed(1)}°` : "--");
+  const intensity = Number(ui.value("sun"));
   scene.physical_environment.setSun(
     position?.direction ?? sunDirection,
     sunIrradiance.map((value) => value * intensity) as [number, number, number]
   );
 }
-element("sun-calendar").addEventListener("change", () => {
+ui.onChange("sun-calendar", () => {
   applySunControls();
   renderer?.invalidateTemporalHistory();
   resetFrameSamples();
 });
 for (const id of ["sun-day", "sun-time", "sun-latitude", "sun-longitude"] as const) {
-  element<HTMLInputElement>(id).addEventListener("input", () => {
-    const input = element<HTMLInputElement>(id);
-    if (!input.checkValidity()) {
+  ui.onChange(id, () => {
+    if (!ui.validate(id)) {
       return;
     }
     if (id === "sun-day") {
-      element("sun-day-value").textContent = formatSunDay(Number(input.value));
+      ui.text("sun-day-value", formatSunDay(Number(ui.value(id))));
     }
     if (id === "sun-time") {
-      element("sun-time-value").textContent = formatSunTime(Number(input.value));
+      ui.text("sun-time-value", formatSunTime(Number(ui.value(id))));
     }
   });
   // Commit on release, like the intensity controls. Dragging does not repeatedly
   // regenerate the physical sky IBL or restart temporal history each frame.
-  element<HTMLInputElement>(id).addEventListener("change", () => {
+  ui.onChange(id, () => {
     const valid = ["sun-day", "sun-time", "sun-latitude", "sun-longitude"].every((parameter) =>
-      element<HTMLInputElement>(parameter).checkValidity()
+      ui.validate(parameter)
     );
     if (!valid) {
       return;
@@ -1429,73 +1393,61 @@ for (const id of ["sun-day", "sun-time", "sun-latitude", "sun-longitude"] as con
   });
 }
 for (const id of ["sun", "sky"] as const) {
-  element<HTMLInputElement>(id).addEventListener("input", () => {
-    element(`${id}-value`).textContent = Number(element<HTMLInputElement>(id).value).toFixed(2);
+  ui.onChange(id, () => {
+    ui.text(`${id}-value`, Number(ui.value(id)).toFixed(2));
   });
-  element<HTMLInputElement>(id).addEventListener("change", () => {
-    const value = Number(element<HTMLInputElement>(id).value);
+  ui.onChange(id, () => {
+    const value = Number(ui.value(id));
     if (id === "sun") applySunControls();
     else scene.physical_environment.setSkyLuminanceScale(value);
-    element(`${id}-value`).textContent = value.toFixed(2);
+    ui.text(`${id}-value`, value.toFixed(2));
     renderer?.invalidateTemporalHistory();
     resetFrameSamples();
   });
 }
-element<HTMLInputElement>("pause").addEventListener("change", (event) => {
-  paused = (event.target as HTMLInputElement).checked;
-  element<HTMLButtonElement>("step").disabled = !paused;
+ui.onChange("pause", () => {
+  paused = ui.flag("pause");
+  ui.disable("step", !paused);
   stepFrames = 0;
   resetFrameSamples();
   renderer?.invalidateTemporalHistory();
 });
 document.addEventListener("visibilitychange", resetFrameSamples);
-element("step").addEventListener("click", () => {
+ui.onAction("step", () => {
   if (paused) stepFrames++;
 });
-element("apply-exposure").addEventListener("click", () => {
-  const input = element<HTMLInputElement>("fixed-exposure");
-  if (!input.checkValidity()) {
-    input.reportValidity();
+ui.onAction("apply-exposure", () => {
+  if (!ui.validate("fixed-exposure")) {
+    ui.validate("fixed-exposure");
     return;
   }
   const url = new URL(location.href);
-  url.searchParams.set("exposure", element<HTMLSelectElement>("exposure-mode").value);
-  const low = element<HTMLInputElement>("exposure-low");
-  const high = element<HTMLInputElement>("exposure-high");
-  const headroom = element<HTMLInputElement>("exposure-headroom");
-  low.setCustomValidity("");
-  for (const control of [low, high, headroom]) {
-    if (!control.checkValidity()) {
-      control.reportValidity();
-      return;
-    }
-  }
-  low.setCustomValidity(
-    Number(low.value) < Number(high.value) ? "" : "Low percentile must be below high percentile"
-  );
-  if (!low.reportValidity()) return;
-  url.searchParams.set("fixedExposure", input.value);
-  url.searchParams.set("exposureLow", String(Number(low.value) / 100));
-  url.searchParams.set("exposureHigh", String(Number(high.value) / 100));
-  url.searchParams.set("exposureHeadroom", headroom.value);
+  url.searchParams.set("exposure", ui.value("exposure-mode"));
+  if (!["exposure-low", "exposure-high", "exposure-headroom"].every((key) => ui.validate(key))) return;
+  if (ui.number("exposure-low") >= ui.number("exposure-high"))
+    throw new RangeError("Low percentile must be below high percentile");
+  url.searchParams.set("fixedExposure", ui.value("fixed-exposure"));
+  url.searchParams.set("exposureLow", String(Number(ui.value("exposure-low")) / 100));
+  url.searchParams.set("exposureHigh", String(Number(ui.value("exposure-high")) / 100));
+  url.searchParams.set("exposureHeadroom", ui.value("exposure-headroom"));
   void release()
     .then(() => location.assign(url.href))
     .catch(failCleanup);
 });
-element("release").addEventListener("click", () => {
+ui.onAction("release", () => {
   void release().catch(failCleanup);
 });
-element("reload").addEventListener("click", () => {
+ui.onAction("reload", () => {
   void release()
     .then(() => location.reload())
     .catch(failCleanup);
 });
 function failCleanup(error: unknown): void {
-  element("error").textContent += `\nRelease: ${String(error)}`;
+  ui.text("error", ui.text("error") + `\nRelease: ${String(error)}`);
   console.error(error);
 }
-element<HTMLInputElement>("profile").addEventListener("change", (event) => {
-  profiled = (event.target as HTMLInputElement).checked;
+ui.onChange("profile", () => {
+  profiled = ui.flag("profile");
   resetFrameSamples();
   if (renderer) {
     renderer.devtools.selectProfile(
@@ -1507,7 +1459,7 @@ element<HTMLInputElement>("profile").addEventListener("change", (event) => {
 function report() {
   return closing ? { ...lastSnapshot, teardown, failure } : snapshot();
 }
-element("export").addEventListener("click", () => {
+ui.onAction("export", () => {
   const url = URL.createObjectURL(
     new Blob([JSON.stringify(report(), null, 2)], { type: "application/json" })
   );
@@ -1563,4 +1515,25 @@ if (query.get("devtools") !== "0") {
 window.addEventListener("pagehide", () => {
   void release().catch(failCleanup);
 });
-void start().catch(fail);
+void start()
+  .then(() => observeRendererControls(ui, () => renderer))
+  .catch(fail);
+
+window.addEventListener("pagehide", () => ui.dispose(), { once: true });
+
+ui.panel.onRefresh(refreshDetails, { folder: ui.section("Diagnostics"), intervalMs: 2000 });
+
+function refresh(): void {
+  if (!renderer || !ui.panel.active) return;
+  const progress = renderer.sceneRefinementEvidence(scene);
+  if (progress)
+    setPhase(
+      progress.phase === "view-settled"
+        ? "当前视角已就绪"
+        : progress.phase === "limited"
+          ? "当前视角受容量限制"
+          : "场景精化中"
+    );
+  const timing = percentile(cpu[profiled ? "profiled" : "normal"]);
+  ui.text("quick-cpu", timing ? timing.p50.toFixed(2) + " ms" : "--");
+}

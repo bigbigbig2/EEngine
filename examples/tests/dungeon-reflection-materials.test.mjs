@@ -1,42 +1,51 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import "./helpers/engine-source-resolution.mjs";
+import { ControlProbe } from "./helpers/control-probe.mjs";
+const { PANEL } = await import("../integrated/dungeon-warkarma-texture-compression/panel.ts");
 import { setupReflectionMaterials } from "../integrated/dungeon-warkarma-texture-compression/reflection-materials.ts";
 
-class Control {
-  value = "";
-  checked = false;
-  disabled = false;
-  valid = true;
-  listeners = new Map();
-  reportValidity() {
-    return this.valid;
-  }
-  addEventListener(name, callback) {
-    this.listeners.set(name, callback);
-  }
-  emit(name = "change") {
-    this.listeners.get(name)?.();
-  }
-}
-
 function harness(run) {
-  const previous = globalThis.document;
-  const controls = new Map();
-  const get = (id) => {
-    if (!controls.has(id)) controls.set(id, new Control());
-    return controls.get(id);
-  };
-  globalThis.document = { getElementById: get };
+  const ui = new ControlProbe(PANEL.sections);
   let changes = 0;
-  try {
-    const panel = setupReflectionMaterials(() => changes++);
-    assert.equal(get("reflection-material-mode").disabled, true);
-    panel.setReady(true);
-    run(panel, get, () => changes);
-  } finally {
-    globalThis.document = previous;
-  }
+  const panel = setupReflectionMaterials(ui, () => changes++);
+  const controls = new Map();
+  const get = (key) => {
+    if (!controls.has(key))
+      controls.set(key, {
+        get value() {
+          return ui.value(key);
+        },
+        set value(value) {
+          ui.values.set(key, value);
+        },
+        get checked() {
+          return ui.flag(key);
+        },
+        set checked(value) {
+          ui.values.set(key, value);
+        },
+        get disabled() {
+          return ui.isDisabled(key);
+        },
+        set disabled(value) {
+          ui.disable(key, value);
+        },
+        get textContent() {
+          return ui.text(key);
+        },
+        valid: true,
+        emit(event = "change") {
+          if (event === "click") ui.run(key);
+          else if (this.valid) ui.edit(key, ui.draft(key));
+        }
+      });
+    return controls.get(key);
+  };
+  assert.equal(ui.isDisabled("reflection-material-mode"), true);
+  panel.setReady(true);
+  run(panel, get, () => changes);
 }
 
 function material(name, roughness = 1, normalScale = 0.8, unlit = false) {
@@ -145,18 +154,12 @@ test("Reflection material controls reject invalid edits atomically and accept la
   });
 });
 
-test("Cooked configuration runs after texture binding and before GPU material preparation", () => {
-  const source = readFileSync(
-    new URL("../integrated/dungeon-warkarma-texture-compression/cooked-scene.ts", import.meta.url),
-    "utf8"
-  );
-  const register = source.indexOf("onMaterials?.(materials, manifest.playground !== undefined)");
-  assert.ok(register > source.indexOf("material[property] = texture"));
+test("Cooked configuration runs after cell activation and before GPU material preparation", () => {
+  const source = readFileSync(new URL("../lib/cooked-scene.ts", import.meta.url), "utf8");
+  const register = source.indexOf("configureMaterials?.(source.materials)");
+  assert.ok(register > source.indexOf("await source.activateCell(cell, scene, signal)"));
   assert.ok(register < source.indexOf("renderer.prepare(scene)"));
-  const html = readFileSync(
-    new URL("../integrated/dungeon-warkarma-texture-compression/index.html", import.meta.url),
-    "utf8"
-  );
+  const keys = new Set(PANEL.sections.flatMap((section) => section.controls).map((field) => field.key));
   for (const id of [
     "reflection-material-mode",
     "reflection-dungeon-roughness",
@@ -164,6 +167,6 @@ test("Cooked configuration runs after texture binding and before GPU material pr
     "reflection-ground-mode",
     "reflection-ground-roughness"
   ]) {
-    assert.match(html, new RegExp(`id="${id}"`));
+    assert.ok(keys.has(id), `Missing ${id} control`);
   }
 });

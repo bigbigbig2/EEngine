@@ -1,10 +1,9 @@
+import "./helpers/engine-source-resolution.mjs";
+const { PANEL } = await import("../integrated/sponza/panel.ts");
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
-import {
-  SURFEL_GI_PRESETS,
-  surfelGiSettings
-} from "../../engine/src/render/gi/surfel/SurfelGiSettings.ts";
+import { SURFEL_GI_PRESETS, surfelGiSettings } from "../../engine/src/render/gi/surfel/SurfelGiSettings.ts";
 
 const read = (file) => readFile(new URL(`../integrated/sponza/${file}`, import.meta.url), "utf8");
 
@@ -23,26 +22,29 @@ test("Sponza selects the complete Balanced Surfel GI preset without quality over
 
 test("Sponza startup and restore controls cannot silently disable preset multi-bounce", async () => {
   const main = await read("main.ts");
-  const html = await read("index.html");
+  const fields = new Map(
+    PANEL.sections.flatMap((section) => section.controls).map((field) => [field.key, field])
+  );
   for (const id of ["gi", "gi-multi-bounce"]) {
-    const tag = html.match(new RegExp(`<input\\b(?=[^>]*id="${id}")[^>]*>`))?.[0];
-    assert.ok(tag, `Missing ${id} control`);
-    assert.match(tag, /\bchecked\b/);
+    assert.equal(fields.get(id)?.value, true, `Missing enabled ${id} control`);
   }
-  assert.match(main, /input\("gi"\)\.checked = SPONZA_GI\.enabled;/);
-  assert.match(main, /input\("gi-multi-bounce"\)\.checked = SPONZA_GI\.multiBounce;/);
+  assert.match(main, /ui\.set\("gi", SPONZA_GI\.enabled\);/);
+  assert.match(main, /ui\.set\("gi-multi-bounce", SPONZA_GI\.multiBounce\);/);
   const restore = main.slice(main.indexOf("function restore("), main.indexOf("function submitted("));
-  assert.match(restore, /input\("gi"\)\.checked = integrated;/);
-  assert.match(restore, /input\("gi-multi-bounce"\)\.checked = SPONZA_GI\.multiBounce;/);
+  assert.match(restore, /ui\.set\("gi", integrated\);/);
+  assert.match(restore, /ui\.set\("gi-multi-bounce", SPONZA_GI\.multiBounce\);/);
   assert.match(restore, /setSurfelGiSettings\(\{ \.\.\.SPONZA_GI, enabled: integrated \}\)/);
   assert.match(restore, /syncEffects\(\)/);
-  assert.match(main, /"restore-bistro"\)\.addEventListener\("click", \(\) => restore\(false\)\)/);
-  assert.match(main, /"restore-integrated"\)\.addEventListener\("click", \(\) => restore\(true\)\)/);
+  assert.match(main, /ui\.onAction\("restore-bistro", \(\) => restore\(false\)\)/);
+  assert.match(main, /ui\.onAction\("restore-integrated", \(\) => restore\(true\)\)/);
 });
 
 test("Sponza GI controls drive only the current production Surfel GI settings API", async () => {
   const main = await read("main.ts");
-  assert.match(main, /setSurfelGiSettings\(\{\s*enabled: input\("gi"\)\.checked,\s*multiBounce: input\("gi-multi-bounce"\)\.checked,/);
+  assert.match(
+    main,
+    /setSurfelGiSettings\(\{\s*enabled: ui\.flag\("gi"\),\s*multiBounce: ui\.flag\("gi-multi-bounce"\),/
+  );
   assert.match(main, /"gi",\s*"gi-multi-bounce",\s*"gi-debug"/);
   assert.doesNotMatch(main, /input\("gather"\)|setSurfaceCacheGiSettings|surfaceCacheGi:/);
   assert.doesNotMatch(await read("index.html"), /id="gather"/);

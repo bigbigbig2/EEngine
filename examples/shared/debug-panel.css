@@ -153,7 +153,7 @@ SOFTWARE.
 }
 .example-panel-metrics {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(75px, 1fr));
   gap: 8px;
   margin: 0 12px 10px;
   padding: 8px 10px;
@@ -206,6 +206,10 @@ SOFTWARE.
 .example-setting input,
 .example-setting select {
   font-variant-numeric: tabular-nums;
+}
+.example-setting .example-number-precision {
+  width: 58px;
+  flex-shrink: 0;
 }
 .example-setting-select > :last-child {
   width: 156px;

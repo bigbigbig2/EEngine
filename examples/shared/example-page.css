@@ -1,0 +1,105 @@
+:root {
+  font:
+    13px/1.45 "Segoe UI",
+    system-ui,
+    sans-serif;
+  color: #24333d;
+  background: #18232e;
+}
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+.viewport {
+  position: fixed;
+  inset: 0;
+}
+#viewport {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  outline: none;
+}
+#loading {
+  position: fixed;
+  left: 16px;
+  bottom: 56px;
+  max-width: calc(100% - 48px);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid #ffffff80;
+  border-radius: 7px;
+  background: #f5f8f9d4;
+  font-size: 12px;
+  pointer-events: none;
+}
+#phase {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+#elapsed {
+  color: #61747c;
+  font-variant-numeric: tabular-nums;
+}
+.example-file-input {
+  width: calc(100% - 20px);
+  margin: 8px 10px;
+  font: inherit;
+}
+.example-panel-output:empty {
+  display: none;
+}
+.example-panel-output dl {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px 10px;
+}
+.example-panel-output dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.example-panel-output dt {
+  color: #61747c;
+}
+.example-panel-output:has(> dt) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 5px 10px;
+}
+.example-panel-output > dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.example-panel-output .group {
+  grid-column: 1 / -1;
+  font-weight: 600;
+  border-top: 1px solid #8ca59e26;
+  padding-top: 7px;
+  margin-top: 5px;
+}
+.example-page-error {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  width: 288px;
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid #e6b9b0;
+  border-radius: 8px;
+  background: #fff4eef0;
+  color: #9a3737;
+  font:
+    12px/1.5 Consolas,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

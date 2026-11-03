@@ -1,6 +1,11 @@
+import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
+import { PANEL } from "./panel.ts";
+import { ExampleControls } from "../../shared/example-controls.ts";
 import { Mesh, OrbitControls, PerspectiveCamera, Renderer } from "../../../engine/src/index.ts";
 import { createBasicCubeScene } from "./scene.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
+
+const ui = new ExampleControls(PANEL);
 
 const element = <T extends HTMLElement>(id: string): T => {
   const value = document.getElementById(id);
@@ -12,10 +17,6 @@ const element = <T extends HTMLElement>(id: string): T => {
 
 const canvas = element<HTMLCanvasElement>("viewport");
 const phase = element("phase");
-const sceneState = element("scene-state");
-const fpsOutput = element("quick-fps");
-const errorOutput = element("error");
-const resetCamera = element<HTMLButtonElement>("reset-camera");
 
 const camera = new PerspectiveCamera();
 camera.near = 0.05;
@@ -38,8 +39,6 @@ let disposeDevTools = () => {};
 let running = false;
 let disposed = false;
 let lastTime = performance.now();
-let lastFpsTime = lastTime;
-let submittedFrameAtSample = 0;
 
 function setPhase(text: string): void {
   phase.textContent = text;
@@ -49,7 +48,7 @@ function fail(error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
   running = false;
   setPhase("初始化失败");
-  errorOutput.textContent = message;
+  ui.text("error", message);
   console.error(error);
 }
 
@@ -87,22 +86,14 @@ function frame(time: number): void {
   lastTime = time;
   orbit.update(delta);
   renderer.render(scene, camera, delta);
-
-  const sampleDuration = time - lastFpsTime;
-  if (sampleDuration >= 500) {
-    const submittedFrames = renderer.frame_count - submittedFrameAtSample;
-    fpsOutput.textContent = `${Math.round((submittedFrames * 1000) / sampleDuration)} FPS`;
-    submittedFrameAtSample = renderer.frame_count;
-    lastFpsTime = time;
-  }
 }
 
 const { scene, cube, metadata } = createBasicCubeScene();
 let extra: Mesh | undefined;
-element<HTMLButtonElement>("move-cube").onclick = () => {
+ui.onAction("move-cube", () => {
   cube.position.x = cube.position.x === 0 ? 1.5 : 0;
-};
-element<HTMLButtonElement>("toggle-cube").onclick = () => {
+});
+ui.onAction("toggle-cube", () => {
   if (extra) {
     scene.remove(extra);
     extra = undefined;
@@ -111,8 +102,8 @@ element<HTMLButtonElement>("toggle-cube").onclick = () => {
     extra.position.set(-2.5, 1, 0);
     scene.add(extra);
   }
-  sceneState.textContent = `${extra ? 3 : 2} meshes · shared immutable geometry`;
-};
+  ui.text("scene-state", `${extra ? 3 : 2} meshes · shared immutable geometry`);
+});
 
 async function start(): Promise<void> {
   if (!navigator.gpu) {
@@ -147,17 +138,15 @@ async function start(): Promise<void> {
   resize();
   setPhase("烘焙 GeometryProduct");
   await renderer.prepare(scene);
-  sceneState.textContent = `${metadata.instances} meshes · ${metadata.triangles} triangles`;
+  ui.text("scene-state", `${metadata.instances} meshes · ${metadata.triangles} triangles`);
   setPhase("就绪 · 拖动旋转，滚轮缩放");
   running = true;
   disposeDevTools = await mountDemoDevTools(renderer);
-  submittedFrameAtSample = renderer.frame_count;
   lastTime = performance.now();
-  lastFpsTime = lastTime;
   requestAnimationFrame(frame);
 }
 
-resetCamera.addEventListener("click", resetCameraView);
+ui.onAction("reset-camera", resetCameraView);
 window.addEventListener("resize", resize);
 window.addEventListener(
   "pagehide",
@@ -171,4 +160,8 @@ window.addEventListener(
   { once: true }
 );
 
-void start().catch(fail);
+void start()
+  .then(() => observeRendererControls(ui, () => renderer))
+  .catch(fail);
+
+window.addEventListener("pagehide", () => ui.dispose(), { once: true });

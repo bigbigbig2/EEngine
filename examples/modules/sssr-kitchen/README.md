@@ -17,7 +17,7 @@ npm run demo:sssr-kitchen
 - 勾选“移动青色目标”后沿地面左右移动发光小球，检查反射历史是否跟随、旧倒影是否消失。默认静止。
 - 关闭 SSSR 时保留同一场景、材质、光照与相机，仅观察屏幕反射对最终颜色的影响。Debug lobe 选择只影响调试信号，最终画面始终消费有效的 base 和 coat。
 
-默认 Balanced、全分辨率、固定曝光；一个无阴影方向光，常量线性 0.25 环境。AO、VSM、GI、Bloom、自动曝光关闭，FSR3 Native AA 默认开启；FSR3 可独立关闭，SSSR 本身有反射历史。面板显示实际提交 FPS 与画布尺寸，展开 GPU 状态可以看到 admission/deferred 计数。帧空位通知只重试渲染，控制器和目标动画仅在 RAF 更新。
+默认 Balanced、全分辨率、固定曝光；一个无阴影方向光，常量线性 0.25 环境。AO、VSM、GI、Bloom、自动曝光关闭，FSR3 Native AA 默认开启；FSR3 可独立关闭，SSSR 本身有反射历史。共享 Tweakpane 面板显示实际提交 FPS，展开 Diagnostics 可以看到画布尺寸和 admission/deferred 计数。帧空位通知只重试渲染，控制器和目标动画仅在 RAF 更新。
 
 屏幕外和被遮挡内容不能通过 SSSR 完整恢复，使用全局环境补缺；镜面球和镜墙也不是离屏反射探针。Hit/Miss 是当帧置信度，Temporal 是去噪后的入射辐射，不等于带材质响应的最终反射亮度。切换 SSSR 调试模式不再调用全局 camera-cut reset；颜色重建仍按自己的视图切换合同失效。观察面板等待 32 个提交帧，只表示观察预热，不宣称每像素反射历史已收敛。
 

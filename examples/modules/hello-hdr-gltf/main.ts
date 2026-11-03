@@ -1,3 +1,6 @@
+import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
+import { PANEL } from "./panel.ts";
+import { ExampleControls } from "../../shared/example-controls.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { createDevToolsHost, DEMO_CAPTURE_BUDGET } from "../../shared/devtools-host.ts";
 import {
@@ -10,6 +13,8 @@ import {
 } from "../../../engine/src/index.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 
+const ui = new ExampleControls(PANEL);
+
 const element = <T extends HTMLElement>(id: string): T => {
   const value = document.getElementById(id);
   if (!value) throw new Error(`Missing hello-hdr-gltf element #${id}`);
@@ -18,19 +23,6 @@ const element = <T extends HTMLElement>(id: string): T => {
 
 const canvas = element<HTMLCanvasElement>("viewport");
 const phase = element("phase");
-const sceneState = element("scene-state");
-const fpsOutput = element("quick-fps");
-const errorOutput = element("error");
-const panel = element("debug-panel");
-const panelToggle = element<HTMLButtonElement>("panel-toggle");
-const toneMapping = element<HTMLSelectElement>("tone-mapping");
-const exposure = element<HTMLInputElement>("exposure");
-const exposureValue = element("exposure-value");
-const backgroundIntensity = element<HTMLInputElement>("background-intensity");
-const backgroundIntensityValue = element("background-intensity-value");
-const backgroundBlur = element<HTMLInputElement>("background-blur");
-const backgroundBlurValue = element("background-blur-value");
-const resetCamera = element<HTMLButtonElement>("reset-camera");
 
 const scene = new Scene();
 const camera = new PerspectiveCamera();
@@ -52,8 +44,6 @@ let renderer: Renderer | undefined;
 let running = false;
 let disposed = false;
 let lastTime = performance.now();
-let lastFpsTime = lastTime;
-let submittedFrameAtSample = 0;
 let cookedScene: Awaited<ReturnType<typeof loadCookedScene>> | undefined;
 let defaultCameraPosition = [-0.06, 0.06, 0.085];
 let defaultCameraTarget = [0, 0.033, 0];
@@ -156,7 +146,7 @@ async function recoverDiagnostic(): Promise<{ previousSession: string; session: 
   renderer.fsr3_enabled = false;
   renderer.temporal_jitter_enabled = false;
   renderer.bloom_enabled = false;
-  renderer.setToneMapping(toneMapping.value as "engine" | "neutral" | "aces" | "reinhard");
+  renderer.setToneMapping(ui.value("tone-mapping") as "engine" | "neutral" | "aces" | "reinhard");
   updateExposure();
   updateBackground();
   resize();
@@ -197,23 +187,23 @@ function fail(reason: unknown): void {
   failure = reason instanceof Error ? reason.message : String(reason);
   releaseScene();
   setPhase("初始化失败");
-  errorOutput.textContent = reason instanceof Error ? reason.message : String(reason);
+  ui.text("error", reason instanceof Error ? reason.message : String(reason));
   console.error(reason);
 }
 
 function updateBackground(): void {
   if (!renderer) return;
-  const intensity = Number(backgroundIntensity.value);
-  const blur = Number(backgroundBlur.value);
-  backgroundIntensityValue.textContent = intensity.toFixed(2);
-  backgroundBlurValue.textContent = blur.toFixed(2);
+  const intensity = Number(ui.value("background-intensity"));
+  const blur = Number(ui.value("background-blur"));
+  ui.text("background-intensity-value", intensity.toFixed(2));
+  ui.text("background-blur-value", blur.toFixed(2));
   renderer.setAuthoredBackgroundSettings({ exposure: intensity, blur });
 }
 
 function updateExposure(): void {
   if (!renderer) return;
-  const value = Number(exposure.value);
-  exposureValue.textContent = value.toFixed(2);
+  const value = Number(ui.value("exposure"));
+  ui.text("exposure-value", value.toFixed(2));
   renderer.setFixedExposure(value);
 }
 
@@ -247,13 +237,6 @@ function frame(time: number): void {
       });
     }
   }
-  if (time - lastFpsTime >= 500) {
-    const elapsed = time - lastFpsTime;
-    const submitted = renderer.frame_count - submittedFrameAtSample;
-    fpsOutput.textContent = `${Math.round((submitted * 1000) / elapsed)} FPS`;
-    submittedFrameAtSample = renderer.frame_count;
-    lastFpsTime = time;
-  }
 }
 
 async function start(): Promise<void> {
@@ -275,7 +258,7 @@ async function start(): Promise<void> {
   renderer = new Renderer({
     imageTextureKernels: kernels,
     autoExposure: false,
-    fixedExposure: Number(exposure.value),
+    fixedExposure: Number(ui.value("exposure")),
     enableVsm: false,
     enablePhysicalEnvironment: false,
     ambientOcclusion: { enabled: false },
@@ -294,7 +277,7 @@ async function start(): Promise<void> {
     renderer.destroy();
     loadAbort.signal.throwIfAborted();
   }
-  renderer.setToneMapping(toneMapping.value as "engine" | "neutral" | "aces" | "reinhard");
+  renderer.setToneMapping(ui.value("tone-mapping") as "engine" | "neutral" | "aces" | "reinhard");
 
   resize();
 
@@ -336,8 +319,6 @@ async function start(): Promise<void> {
   void cookedScene.settled().then(() => undefined, fail);
   running = true;
   lastTime = performance.now();
-  lastFpsTime = lastTime;
-  submittedFrameAtSample = renderer.frame_count;
   const owner = renderer;
   owner.onFrameFinished.addOne(() => {
     void owner.device.queue.onSubmittedWorkDone().then(() => {
@@ -355,21 +336,16 @@ async function start(): Promise<void> {
   });
   requestAnimationFrame(frame);
   setPhase("就绪 · 拖动旋转，滚轮缩放");
-  sceneState.textContent = "Venice Mask (Cooked) · Venice Sunset HDR";
+  ui.text("scene-state", "Venice Mask (Cooked) · Venice Sunset HDR");
 }
 
-panelToggle.addEventListener("click", () => {
-  const collapsed = panel.classList.toggle("collapsed");
-  panelToggle.setAttribute("aria-expanded", String(!collapsed));
-  panelToggle.textContent = collapsed ? "+" : "−";
-});
-toneMapping.addEventListener("change", () =>
-  renderer?.setToneMapping(toneMapping.value as "engine" | "neutral" | "aces" | "reinhard")
+ui.onChange("tone-mapping", () =>
+  renderer?.setToneMapping(ui.value("tone-mapping") as "engine" | "neutral" | "aces" | "reinhard")
 );
-exposure.addEventListener("input", updateExposure);
-backgroundIntensity.addEventListener("input", updateBackground);
-backgroundBlur.addEventListener("input", updateBackground);
-resetCamera.addEventListener("click", resetView);
+ui.onChange("exposure", updateExposure);
+ui.onChange("background-intensity", updateBackground);
+ui.onChange("background-blur", updateBackground);
+ui.onAction("reset-camera", resetView);
 window.addEventListener("resize", resize);
 window.addEventListener(
   "pagehide",
@@ -406,4 +382,8 @@ if (diagnosticHost) {
   Object.assign(window, { rendererDevTools: { ...devtoolsHost, recoverDevice: recoverDiagnostic } });
 }
 
-void start().catch(fail);
+void start()
+  .then(() => observeRendererControls(ui, () => renderer))
+  .catch(fail);
+
+window.addEventListener("pagehide", () => ui.dispose(), { once: true });

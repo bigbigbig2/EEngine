@@ -1,116 +1,19 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>反射材质展厅</title>
     <link rel="icon" href="data:," />
-    <title>SSSR · Geometry Lab</title>
-    <style>
-      * { box-sizing: border-box; }
-      html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
-      body { background: #111719; color: #e9eee9; font: 13px/1.55 system-ui, sans-serif; }
-      #viewport { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; }
-      aside { position: fixed; top: 14px; right: 14px; width: 320px; max-height: calc(100vh - 28px); overflow-y: auto; padding: 17px; background: #151d1deF; border: 1px solid #53625b; border-radius: 10px; }
-      h1 { margin: 0; font-size: 18px; letter-spacing: .01em; }
-      p { margin: 8px 0; color: #b9c6bd; }
-      label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 10px 0; }
-      select, button, input[type="number"] { color: inherit; background: #273331; border: 1px solid #52635b; border-radius: 5px; padding: 6px 8px; }
-      select { width: 184px; }
-      input[type="number"] { width: 78px; }
-      input[type="range"] { width: 178px; accent-color: #d1a96e; }
-      button { cursor: pointer; }
-      button:disabled { opacity: .45; cursor: default; }
-      fieldset { border: 0; padding: 0; margin: 0; }
-      .buttons { display: flex; gap: 6px; margin: 9px 0; }
-      .buttons button { flex: 1; }
-      #phase { color: #d6b47a; }
-      #hint, #metrics, #error { font-size: 11px; }
-      #metrics, #error { white-space: pre-wrap; overflow-wrap: anywhere; }
-      #error { color: #ffa7a7; }
-      details { border-top: 1px solid #394741; margin-top: 12px; padding-top: 9px; }
-      summary { cursor: pointer; }
-      kbd { color: #f2ede2; }
-      #toggle-panel { position: fixed; right: 14px; bottom: 14px; }
-      .hidden { display: none; }
-      .eyebrow { color: #d6b47a; font-size: 10px; letter-spacing: .14em; text-transform: uppercase; }
-    </style>
+    <link rel="stylesheet" href="../../shared/example-page.css" />
   </head>
   <body>
-    <canvas id="viewport" tabindex="0" aria-label="SSSR 几何反射观察场景，自由相机"></canvas>
-    <aside id="panel">
-      <div class="eyebrow">Screen-Space Reflections</div>
-      <h1>反射材质展厅</h1>
-      <div id="phase">初始化</div>
-      <div id="fps">等待帧率</div>
-      <div id="pipeline">等待实际渲染路径</div>
-      <p>鼠标拖动环顾；<kbd>WASD</kbd> 移动，<kbd>Q/E</kbd> 升降，<kbd>Shift</kbd> 加速，<kbd>Ctrl</kbd> 慢行。</p>
-      <fieldset id="settings" disabled>
-        <label>显示<select id="view">
-          <option value="none">最终着色</option>
-          <option value="screen-space-reflection-hit-miss">Hit / Miss · 命中置信度</option>
-          <option value="screen-space-reflection-resolve">Prefilter · 空间预滤波</option>
-          <option value="screen-space-reflection-temporal">Temporal · 时域结果</option>
-          <option value="screen-space-reflection-history-confidence">History · 历史接受度</option>
-          <option value="screen-space-reflection-samples">Samples · 实际反射样本数</option>
-          <option value="screen-space-reflection-variance">Variance · 归一化方差</option>
-          <option value="screen-space-reflection-normal">Receiver · 世界法线</option>
-          <option value="screen-space-reflection-roughness">Receiver · 实际粗糙度</option>
-          <option value="screen-space-reflection-sampling">Sampling · 射线来源</option>
-          <option value="screen-space-reflection-reprojection-reason">Reproject · 接受/拒绝原因</option>
-          <option value="screen-space-reflection-raw">Raw · 降噪前追踪辐射</option>
-          <option value="screen-space-reflection-reprojected">Reprojected · 实际历史候选</option>
-          <option value="screen-space-reflection-endpoint">Endpoint · 终点有效性/长度</option>
-        </select></label>
-        <p id="hint">纯程序几何 + SSSR；AO、VSM、GI、Bloom 与自动曝光关闭。</p>
-        <label>启用 SSSR <input id="enabled" type="checkbox" checked /></label>
-        <label>移动青色目标 <input id="animate" type="checkbox" /></label>
-        <label>质量<select id="quality"><option value="balanced" selected>Balanced</option><option value="high">High</option></select></label>
-        <label>方差增发阈值<input id="variance" type="number" required min="0" max="0.01" step="0.0001" value="0.0016" /></label>
-        <label>Debug lobe<select id="lobe"><option value="0" selected>Base specular</option><option value="1">Clearcoat</option></select></label>
-        <label>最大粗糙度 <output id="roughness-value">0.60</output></label>
-        <input id="roughness" type="range" min="0.05" max="1" step="0.01" value="0.60" />
-        <label>反射强度 <output id="strength-value">1.00</output></label>
-        <input id="strength" type="range" min="0" max="1" step="0.05" value="1" />
-        <label>命中厚度<input id="thickness" type="number" required min="0.001" max="0.2" step="0.001" value="0.02" /></label>
-        <label>时域稳定度 <output id="stability-value">0.70</output></label>
-        <input id="stability" type="range" min="0" max="1" step="0.05" value="0.70" />
-        <div class="buttons">
-          <button id="reset-camera">恢复相机</button><button id="reset-settings">恢复参数</button>
-        </div>
-        <div class="buttons">
-          <button id="capture" disabled>保存画面 PNG</button><button id="export">导出参数</button>
-        </div>
-        <details>
-          <summary>观察什么</summary>
-          <p>① 三条地面：从左到右粗糙度 0.07 / 0.20 / 0.40，观察灯条倒影由清晰到模糊。</p>
-          <p>② 后排球体：铬、拉丝银、金，对比曲面反射；桌上的红球有独立 clearcoat。</p>
-          <p>③ 右侧细杆与亮板：边移动边观察断裂、漏反射、拖影；开启移动目标检查旧倒影是否及时消失。</p>
-          <p>④ 关闭 SSSR：保留相同材质和环境，检查哪些倒影来自屏幕追踪。Debug lobe 只选择调试信号，不切换最终画面的反射材质。</p>
-        </details>
-        <details>
-          <summary>高级观察</summary>
-          <label>光照分量<select id="lighting">
-            <option value="all">全部光照</option>
-            <option value="specular-only">全部环境镜面</option>
-            <option value="base-specular-only">Base specular</option>
-            <option value="coat-only">Clearcoat</option>
-            <option value="diffuse-only">Diffuse IBL</option>
-            <option value="direct-only">Direct</option>
-          </select></label>
-          <label>FSR3 Native AA <input id="fsr3" type="checkbox" checked /></label>
-          <label>固定曝光<input id="exposure" type="number" required min="0.1" max="16" step="0.1" value="1" /></label>
-          <p>FSR3 仅影响最终颜色重建；SSSR 有独立的反射历史。性能观察请关闭 FSR3 并选择最终着色。</p>
-        </details>
-      </fieldset>
-      <details>
-        <summary>场景 / GPU 状态</summary>
-        <pre id="metrics">等待场景</pre>
-        <button id="dispose">释放场景</button>
-      </details>
-      <p>屏幕空间反射只显示屏幕内可见内容，出屏部分回退到中性环境，不代表全局光追反射。</p>
-      <div id="error" role="alert"></div>
-    </aside>
-    <button id="toggle-panel">隐藏面板 · H</button>
+    <main class="viewport">
+      <canvas id="viewport" tabindex="0" aria-label="Scene viewport"></canvas>
+      <div id="loading" role="status">
+        <strong id="phase">Preparing scene…</strong><span id="elapsed"></span>
+      </div>
+    </main>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

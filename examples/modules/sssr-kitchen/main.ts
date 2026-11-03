@@ -1,3 +1,6 @@
+import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
+import { PANEL } from "./panel.ts";
+import { ExampleControls } from "../../shared/example-controls.ts";
 import {
   FirstPersonControls,
   PerspectiveCamera,
@@ -11,13 +14,14 @@ import { Sampler2D } from "../../../engine/src/texture/Sampler2D.ts";
 import { createSssrScene } from "./scene.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 
+const ui = new ExampleControls(PANEL);
+
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
   const value = document.getElementById(id);
   if (!value) throw new Error(`Missing SSSR lab element #${id}`);
   return value as T;
 }
-const input = (id: string) => element<HTMLInputElement>(id);
-const select = (id: string) => element<HTMLSelectElement>(id);
+
 const canvas = element<HTMLCanvasElement>("viewport");
 const { scene, meshCount, updateTarget } = createSssrScene();
 const camera = new PerspectiveCamera();
@@ -65,32 +69,32 @@ function neutralEnvironment(): Texture {
 scene.lights.environment = neutralEnvironment();
 
 function applySettings(): void {
-  if (!renderer || disposed || !element<HTMLFieldSetElement>("settings").reportValidity()) return;
-  const view = select("view").value;
-  const lighting = select("lighting").value as PhysicalLightingDiagnostic;
+  if (!renderer || disposed || !ui.validate("settings")) return;
+  const view = ui.value("view");
+  const lighting = ui.value("lighting") as PhysicalLightingDiagnostic;
   const lightingChanged = scene.physical_environment.lightingDiagnostic !== lighting;
   renderer.setScreenSpaceReflectionsSettings({
-    enabled: input("enabled").checked,
-    quality: select("quality").value as "balanced" | "high",
-    varianceThreshold: Number(input("variance").value),
-    maxRoughness: Number(input("roughness").value),
-    strength: Number(input("strength").value),
-    thicknessMeters: Number(input("thickness").value),
+    enabled: ui.flag("enabled"),
+    quality: ui.value("quality") as "balanced" | "high",
+    varianceThreshold: Number(ui.value("variance")),
+    maxRoughness: Number(ui.value("roughness")),
+    strength: Number(ui.value("strength")),
+    thicknessMeters: Number(ui.value("thickness")),
     metersPerWorldUnit: 1,
-    temporalStability: Number(input("stability").value)
+    temporalStability: Number(ui.value("stability"))
   });
-  renderer.screenSpaceReflectionDebugLobe = Number(select("lobe").value) as 0 | 1;
+  renderer.screenSpaceReflectionDebugLobe = Number(ui.value("lobe")) as 0 | 1;
   renderer.render_debug_view = view as RenderDebugView;
-  renderer.fsr3_enabled = input("fsr3").checked;
-  renderer.temporal_jitter_enabled = input("fsr3").checked;
-  renderer.setFixedExposure(Number(input("exposure").value));
+  renderer.fsr3_enabled = ui.flag("fsr3");
+  renderer.temporal_jitter_enabled = ui.flag("fsr3");
+  renderer.setFixedExposure(Number(ui.value("exposure")));
   scene.physical_environment.setLightingDiagnostic(lighting, false);
   if (lightingChanged) renderer.invalidateTemporalHistory();
   // Renderer setters own signal resets. Inspecting another SSSR product must
   // not turn a warm reflection history into a new camera cut.
-  element("roughness-value").textContent = Number(input("roughness").value).toFixed(2);
-  element("strength-value").textContent = Number(input("strength").value).toFixed(2);
-  element("stability-value").textContent = Number(input("stability").value).toFixed(2);
+  ui.text("roughness-value", Number(ui.value("roughness")).toFixed(2));
+  ui.text("strength-value", Number(ui.value("strength")).toFixed(2));
+  ui.text("stability-value", Number(ui.value("stability")).toFixed(2));
   const notes: Record<string, string> = {
     none: "最终着色。开关 SSSR 看地面彩色倒影；三条地面粗糙度从左到右为 0.07 / 0.20 / 0.40。",
     "screen-space-reflection-hit-miss": "Hit / Miss：黑色为没有屏幕内命中，白色为较高命中置信度。",
@@ -113,7 +117,7 @@ function applySettings(): void {
     "screen-space-reflection-endpoint":
       "黑=未追踪，紫=无效终点，橙=有效零长度；绿亮度=log2(1+世界长度)/8。终点有效不等于屏幕命中。"
   };
-  element("hint").textContent = notes[view] ?? notes.none;
+  ui.text("hint", notes[view] ?? notes.none);
   settingsFrame = renderer.frame_count;
   ready = false;
   element("phase").textContent = "正在准备反射视图";
@@ -148,15 +152,15 @@ function report() {
     frame: renderer?.frame_count ?? 0,
     settingsFrame,
     observationFrames: Math.max(0, (renderer?.frame_count ?? 0) - settingsFrame),
-    view: select("view").value,
+    view: ui.value("view"),
     camera: { position: camera.position.toArray(), forward: camera.forward.toArray() },
     reflections: renderer?.screenSpaceReflectionsSettings ?? null,
     reflectionLobe: renderer?.screenSpaceReflectionDebugLobe ?? 0,
     reflectionProfile,
     lighting: scene.physical_environment.lightingDiagnostic,
     temporal: initialized && !disposed ? (renderer?.temporalHistoryEvidence() ?? null) : null,
-    fsr3Enabled: input("fsr3").checked,
-    movingTarget: input("animate").checked,
+    fsr3Enabled: ui.flag("fsr3"),
+    movingTarget: ui.flag("animate"),
     submittedFps,
     submission: initialized && !disposed ? (renderer?.frameSubmissionEvidence() ?? null) : null,
     viewport: { width: canvas.width, height: canvas.height, devicePixelRatio },
@@ -176,16 +180,17 @@ function download(blob: Blob, filename: string): void {
 async function release(): Promise<void> {
   return (releasePromise ??= (async () => {
     disposed = true;
+    ui.dispose();
     ready = false;
     cancelAnimationFrame(raf);
     renderer?.onFrameAvailable.remove(resumeFrame);
-    clearInterval(metricsTimer);
+    metricsTimer();
     abort.abort();
     events.abort();
     controls.dispose();
     disposeDevTools?.();
     disposeDevTools = undefined;
-    element<HTMLFieldSetElement>("settings").disabled = true;
+    ui.disable("settings", true);
     if (initializing) await initializing.catch(() => undefined);
     if (publishing) await publishing.catch(() => undefined);
     try {
@@ -201,7 +206,7 @@ async function release(): Promise<void> {
 function fail(error: unknown): void {
   if (disposed) return;
   failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
-  element("error").textContent = failure;
+  ui.text("error", failure);
   console.error(error);
   void release().catch(console.error);
 }
@@ -240,7 +245,7 @@ function frame(): void {
   const delta = lastTime === 0 ? 1 / 60 : Math.min(Math.max((time - lastTime) / 1000, 0), 0.1);
   lastTime = time;
   controls.update(delta);
-  if (input("animate").checked) {
+  if (ui.flag("animate")) {
     animationTime += delta;
     updateTarget(animationTime);
   }
@@ -295,7 +300,7 @@ async function start(): Promise<void> {
   if (disposed) return;
   resetCamera();
   applySettings();
-  element<HTMLFieldSetElement>("settings").disabled = false;
+  ui.disable("settings", false);
   applySettings();
   if (new URLSearchParams(location.search).get("devtools") === "1") {
     const { createDevToolsHost } = await import("../../shared/devtools-host");
@@ -323,17 +328,9 @@ async function start(): Promise<void> {
   }
 }
 
-function guarded(action: () => void): () => void {
-  return () => {
-    try {
-      action();
-    } catch (error) {
-      fail(error);
-    }
-  };
-}
-function on(id: string, action: () => void, type = "click"): void {
-  element(id).addEventListener(type, guarded(action), { signal: events.signal });
+function on(id: string, action: () => void, event = "click"): void {
+  if (event === "click") ui.onAction(id, action);
+  else ui.onChange(id, action);
 }
 for (const id of [
   "view",
@@ -351,7 +348,7 @@ for (const id of ["roughness", "strength", "stability"]) {
   on(
     id,
     () => {
-      element(`${id}-value`).textContent = Number(input(id).value).toFixed(2);
+      ui.text(`${id}-value`, Number(ui.value(id)).toFixed(2));
     },
     "input"
   );
@@ -359,21 +356,21 @@ for (const id of ["roughness", "strength", "stability"]) {
 }
 on("reset-camera", resetCamera);
 on("reset-settings", () => {
-  select("view").value = "none";
-  select("quality").value = SSSR_KITCHEN_PRESET.quality;
-  input("variance").value = String(SSSR_KITCHEN_PRESET.varianceThreshold);
-  select("lobe").value = "0";
-  select("lighting").value = "all";
-  input("enabled").checked = true;
-  input("fsr3").checked = true;
-  input("animate").checked = false;
+  ui.set("view", "none");
+  ui.set("quality", SSSR_KITCHEN_PRESET.quality);
+  ui.set("variance", String(SSSR_KITCHEN_PRESET.varianceThreshold));
+  ui.set("lobe", "0");
+  ui.set("lighting", "all");
+  ui.set("enabled", true);
+  ui.set("fsr3", true);
+  ui.set("animate", false);
   animationTime = 0;
   updateTarget(0);
-  input("roughness").value = String(SSSR_KITCHEN_PRESET.maxRoughness);
-  input("strength").value = String(SSSR_KITCHEN_PRESET.strength);
-  input("thickness").value = String(SSSR_KITCHEN_PRESET.thicknessMeters);
-  input("stability").value = String(SSSR_KITCHEN_PRESET.temporalStability);
-  input("exposure").value = "1";
+  ui.set("roughness", String(SSSR_KITCHEN_PRESET.maxRoughness));
+  ui.set("strength", String(SSSR_KITCHEN_PRESET.strength));
+  ui.set("thickness", String(SSSR_KITCHEN_PRESET.thicknessMeters));
+  ui.set("stability", String(SSSR_KITCHEN_PRESET.temporalStability));
+  ui.set("exposure", "1");
   applySettings();
 });
 on("capture", () => {
@@ -393,10 +390,8 @@ on("dispose", () => {
   void release().catch(console.error);
 });
 function togglePanel(): void {
-  const hidden = element("panel").classList.toggle("hidden");
-  element("toggle-panel").textContent = hidden ? "显示面板 · H" : "隐藏面板 · H";
+  ui.panel.toggleCollapsed();
 }
-on("toggle-panel", togglePanel);
 window.addEventListener(
   "keydown",
   (event) => {
@@ -413,14 +408,7 @@ canvas.addEventListener(
   },
   { capture: true, signal: events.signal }
 );
-element("panel").addEventListener(
-  "pointerdown",
-  () => {
-    controls.stop();
-    controls.enabled = false;
-  },
-  { signal: events.signal }
-);
+
 window.addEventListener("resize", resize, { signal: events.signal });
 window.addEventListener(
   "pagehide",
@@ -429,41 +417,53 @@ window.addEventListener(
   },
   { once: true, signal: events.signal }
 );
-const metricsTimer = window.setInterval(() => {
-  if (!renderer || !initialized || disposed) return;
-  const now = performance.now();
-  submittedFps = ((renderer.frame_count - previousMetricsFrame) * 1000) / (now - previousMetricsTime);
-  previousMetricsFrame = renderer.frame_count;
-  previousMetricsTime = now;
-  element("fps").textContent = `${submittedFps.toFixed(1)} FPS · ${canvas.width} × ${canvas.height}`;
-  reflectionProfile =
-    renderer.graphics.render_world.runtime(scene)?.nativeMaterials?.reflectionProfile ?? "off";
-  const temporal = renderer.temporalHistoryEvidence();
-  const reconstruction =
-    temporal.reconstruction === "fsr3"
-      ? temporal.temporalPolicy === "native"
-        ? "FSR3 Native AA"
-        : "FSR3 Upscaling"
-      : "颜色时域关闭";
-  const lobes = reflectionProfile === "base-coat" ? 2 : reflectionProfile === "base" ? 1 : 0;
-  element("pipeline").textContent =
-    `${reconstruction} · ${lobes} 个反射 lobe · 方差阈值 ${renderer.screenSpaceReflectionsSettings.varianceThreshold}`;
-  element("metrics").textContent = JSON.stringify(
-    {
-      frame: renderer.frame_count,
-      geometry: { primitives: ["BoxGeometry", "UV sphere"], meshCount },
-      reflections: renderer.screenSpaceReflectionsSettings,
-      reflectionDebugLobe: renderer.screenSpaceReflectionDebugLobe,
-      reflectionProfile,
-      temporal,
-      resolution: renderer.resolutionEvidence(),
-      submission: renderer.frameSubmissionEvidence(),
-      gpuErrors
-    },
-    null,
-    2
-  );
-  element<HTMLButtonElement>("capture").disabled = !ready;
-}, 1000);
+ui.watch("capture", () => ui.disable("capture", !ready));
+const metricsTimer = ui.panel.onRefresh(
+  () => {
+    if (!renderer || !initialized || disposed) return;
+    const now = performance.now();
+    submittedFps = ((renderer.frame_count - previousMetricsFrame) * 1000) / (now - previousMetricsTime);
+    previousMetricsFrame = renderer.frame_count;
+    previousMetricsTime = now;
+    ui.text("fps", `${submittedFps.toFixed(1)} FPS · ${canvas.width} × ${canvas.height}`);
+    reflectionProfile =
+      renderer.graphics.render_world.runtime(scene)?.nativeMaterials?.reflectionProfile ?? "off";
+    const temporal = renderer.temporalHistoryEvidence();
+    const reconstruction =
+      temporal.reconstruction === "fsr3"
+        ? temporal.temporalPolicy === "native"
+          ? "FSR3 Native AA"
+          : "FSR3 Upscaling"
+        : "颜色时域关闭";
+    const lobes = reflectionProfile === "base-coat" ? 2 : reflectionProfile === "base" ? 1 : 0;
+    ui.text(
+      "pipeline",
+      `${reconstruction} · ${lobes} 个反射 lobe · 方差阈值 ${renderer.screenSpaceReflectionsSettings.varianceThreshold}`
+    );
+    ui.text(
+      "metrics",
+      JSON.stringify(
+        {
+          frame: renderer.frame_count,
+          geometry: { primitives: ["BoxGeometry", "UV sphere"], meshCount },
+          reflections: renderer.screenSpaceReflectionsSettings,
+          reflectionDebugLobe: renderer.screenSpaceReflectionDebugLobe,
+          reflectionProfile,
+          temporal,
+          resolution: renderer.resolutionEvidence(),
+          submission: renderer.frameSubmissionEvidence(),
+          gpuErrors
+        },
+        null,
+        2
+      )
+    );
+  },
+  { folder: ui.section("Diagnostics"), intervalMs: 1000 }
+);
 Object.assign(window, { __sssrKitchen: { report, dispose: release } });
-void start().catch(fail);
+void start()
+  .then(() => observeRendererControls(ui, () => renderer))
+  .catch(fail);
+
+window.addEventListener("pagehide", () => ui.dispose(), { once: true });

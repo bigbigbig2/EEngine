@@ -140,6 +140,10 @@ verifies:
     - examples/yarn.lock
     - examples/shared/debug-panel.ts
     - examples/shared/debug-panel.css
+    - examples/shared/example-controls.ts
+    - examples/shared/example-control-definitions.ts
+    - examples/shared/example-control-choices.ts
+    - examples/shared/renderer-control-observation.ts
     - examples/shared/physical-sky-controls.ts
     - examples/shared/surfel-gi-controls.ts
     - examples/integrated/bistro-texture-compression/main.ts
@@ -157,9 +161,9 @@ verifies:
 - Upstream：[cocopon/tweakpane](https://github.com/cocopon/tweakpane/tree/f3312dd5c61905611cce79d0bffa36b2e7340daa)，revision f3312dd5c61905611cce79d0bffa36b2e7340daa，MIT；完整许可保留在 examples/shared/TWEAKPANE-LICENSE.txt 和共享 CSS legal comment，随构建保留。
 - Source → local：packages/core/src/blade/binding/api/binding.ts、common/binding/value/input-binding.ts → debug-panel.ts 的只绑定 draft、refresh 来源保护和 gesture-end 提交；blade/folder/api/folder.ts / packages/tweakpane/src/main/ts/pane/pane.ts → 公共 Folder/Pane 与 dispose；packages/core/lib/sass/view/placeholder/_theme.scss → debug-panel.css 公开主题变量。
 - Retained invariants：直接使用完整上游控件/约束/事件/fold/dispose，不复制或简化内部算法。程序刷新可能触发 change，必须防止 setter 回写；不启用 listen 或默认 monitor timer。不使用插件、第二 GPU device 或当前帧 readback 控制工作。
-- Local integration/lifecycle：共享 host、scalar binder、GI/Sky sections 只管理 DOM/draft，实际参数继续由 Renderer/PhysicalEnvironmentInput 管理。可见时一个500ms timer核对有限标量；隐藏/后台停新刷新，销毁解绑 timer/events/DOM。详细 counters/exposure/capture 由明确用户动作触发，晚到结果核对 scene 与 panel 生命周期。
+- Local integration/lifecycle：11 个运行时示例共用 host/theme；Surfel GI 直接组合，其他10页以本地 panel.ts 声明，ExampleControls 管理每次挂载的 metadata/draft、同步预设批次与真实 owner 回读。无隐藏旧表单；Renderer/PhysicalEnvironmentInput 仍拥有实际参数。可见时一个500ms timer核对有限标量；隐藏/后台停新刷新，销毁解绑 timer/events/DOM 与 owner callback，单个 cleanup 失败不阻断其余清理。完整 CPU 报告仅展开 Diagnostics 时按1–2秒刷新；GPU counters/exposure/capture 仍由明确动作触发。晚到结果核对 scene 与 panel 生命周期。
 - Cost card：被动参数面板 GPU ADD 0 resources/query/readback/dispatch/submit；CPU/DOM O(控件数)，每次只刷新变化且未编辑的可见分组；隐藏仍保留有界 DOM，dispose 释放。删除逐帧 DOM 查询与每1500ms自动详细诊断/JSON；依赖下载/解析和 DOM/layout 成本仍存在，无净FPS资格声明。
-- Local validation：Surfel 示例 typecheck/build、物理输入/动画/释放的定向语义检查及真实页面接线检查；最小交互与更新证据见本地 .local/gui-research-2026-11-03。完整同条件 UI 自耗时、GC、FPS P50/P95 未评估，不因库采用或测试通过宣称性能提升。
+- Local validation：Surfel 原接入证据见 .local/gui-research-2026-11-03；其他页面迁移的类型检查、16个定向语义用例、真实开关/数值/恢复及独立 UI 同步/折叠/销毁检查见 .local/all-example-panels。客厅 AO 缺本地 cook release，整库 build 因该资源校验失败，未绕过；完整场景运行不冒称通过。完整同条件 UI 自耗时、GC、FPS P50/P95 未评估，不因库采用或功能测试通过宣称性能提升。
 
 ## 用户世界与运行时边界参考（2026-10-31）
 

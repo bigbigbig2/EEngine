@@ -1,81 +1,77 @@
 import type { Renderer, RenderDebugViewName } from "../../engine/src/index.ts";
 import type { AmbientOcclusionSettings } from "../../engine/src/render/ao/AmbientOcclusionSettings.ts";
 import { AO_DEMO_PRESET } from "./ao-preset.ts";
-
-const controls = [
-  ["ao-quality", "quality"],
-  ["ao-radius", "radiusMeters"],
-  ["ao-world-scale", "metersPerWorldUnit"],
-  ["ao-strength", "strength"],
-  ["ao-power", "finalValuePower"],
-  ["ao-denoise", "denoisePasses"],
-  ["ao-radius-multiplier", "radiusMultiplier"],
-  ["ao-falloff", "falloffRange"],
-  ["ao-distribution", "sampleDistributionPower"],
-  ["ao-thin-occluder", "thinOccluderCompensation"],
-  ["ao-mip-offset", "depthMipSamplingOffset"]
-] as const;
-
+import type { ExampleControls } from "./example-controls.ts";
 export function setupAoControls(
+  ui: ExampleControls,
   getRenderer: () => Renderer | undefined,
   onChange: () => void,
   onDebugViewChange: (view: RenderDebugViewName) => void
 ) {
-  const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-  const input = (id: string) => element<HTMLInputElement | HTMLSelectElement>(id);
-  const enabled = element<HTMLInputElement>("xegtao");
-  function refresh(): void {
-    const renderer = getRenderer();
-    if (!renderer) return;
-    const ao = renderer.ambientOcclusionSettings;
-    element("ao-state").textContent = ao.enabled && ao.strength > 0
-      ? `XeGTAO directional ${ao.quality} · ${ao.radiusMeters} m · strength ${ao.strength}. Authored material AO retained.`
-      : "Screen XeGTAO off · visibility 1. Authored material AO retained.";
-    element("ao-runtime").textContent =
-      `World radius ${(ao.radiusMeters / ao.metersPerWorldUnit).toPrecision(4)} · ` +
-      `power ${ao.finalValuePower} · denoise ${ao.denoisePasses} · ` +
-      (renderer.fsr3_enabled ? "FSR3 temporal reconstruction on." : "FSR3 off: spatial AO only.");
-    element<HTMLButtonElement>("ao-view-temporal").disabled = !renderer.fsr3_enabled;
+  const fields = [
+    ["ao-quality", "quality"],
+    ["ao-radius", "radiusMeters"],
+    ["ao-world-scale", "metersPerWorldUnit"],
+    ["ao-strength", "strength"],
+    ["ao-power", "finalValuePower"],
+    ["ao-denoise", "denoisePasses"],
+    ["ao-radius-multiplier", "radiusMultiplier"],
+    ["ao-falloff", "falloffRange"],
+    ["ao-distribution", "sampleDistributionPower"],
+    ["ao-thin-occluder", "thinOccluderCompensation"],
+    ["ao-mip-offset", "depthMipSamplingOffset"]
+  ] as const;
+  for (const [key, property] of fields) {
+    ui.set(key, AO_DEMO_PRESET[property]);
+    ui.connect(key, {
+      read: () => getRenderer()?.ambientOcclusionSettings[property] ?? ui.draft(key),
+      write: (value) => {
+        getRenderer()?.setAmbientOcclusionSettings({
+          [property]: property === "quality" ? value : Number(value)
+        });
+        onChange();
+      }
+    });
   }
   function apply(): void {
     const renderer = getRenderer();
-    if (!renderer) return;
-    for (const [id] of controls) {
-      if (!input(id).reportValidity()) return;
-    }
-    const patch = Object.fromEntries(controls.map(([id, key]) =>
-      [key, key === "quality" ? input(id).value : Number(input(id).value)]
-    )) as Partial<AmbientOcclusionSettings>;
-    renderer.setAmbientOcclusionSettings(patch);
-    refresh();
+    renderer?.setAmbientOcclusionSettings({
+      ...AO_DEMO_PRESET,
+      enabled: renderer.ambientOcclusionSettings.enabled
+    });
   }
-  function restoreInputs(): void {
-    for (const [id, key] of controls) input(id).value = String(AO_DEMO_PRESET[key]);
+  function refresh(): void {
+    ui.panel.invalidate();
   }
-  restoreInputs();
-  for (const [id] of controls) {
-    input(id).addEventListener("change", () => { apply(); onChange(); });
-  }
-  for (const [id, view] of [
+  ui.status("ao-state", "ao-quality", () => {
+    const r = getRenderer(),
+      ao = r?.ambientOcclusionSettings;
+    return ao
+      ? `${ao.enabled && ao.strength > 0 ? "XeGTAO on" : "XeGTAO off"} · ${ao.quality} · ${ao.radiusMeters} m · ${ao.denoisePasses} denoise passes. Authored material AO retained.`
+      : "Waiting for Renderer";
+  });
+  ui.status("ao-runtime", "ao-quality", () =>
+    getRenderer()?.fsr3_enabled ? "FSR3 temporal reconstruction on" : "FSR3 off: spatial AO only"
+  );
+  ui.watch("ao-quality", () => ui.disable("ao-view-temporal", !getRenderer()?.fsr3_enabled));
+  for (const [key, view] of [
     ["ao-view-final", "none"],
     ["ao-view-spatial", "ambient-occlusion"],
     ["ao-view-temporal", "ambient-occlusion-temporal"]
   ] as const) {
-    element(id).addEventListener("click", () => {
-      const renderer = getRenderer();
-      if (!renderer || (view === "ambient-occlusion-temporal" && !renderer.fsr3_enabled)) return;
-      renderer.render_debug_view = view;
+    ui.onAction(key, () => {
+      const r = getRenderer();
+      if (!r || (view === "ambient-occlusion-temporal" && !r.fsr3_enabled)) return;
+      r.render_debug_view = view;
       onDebugViewChange(view);
       onChange();
     });
   }
-  element("ao-reset").addEventListener("click", () => {
-    restoreInputs();
-    enabled.checked = true;
-    element("xegtao-parameters").hidden = false;
+  ui.onAction("ao-reset", () => {
+    ui.set("xegtao", true);
     getRenderer()?.setAmbientOcclusionSettings(AO_DEMO_PRESET);
-    refresh();
     onChange();
+    refresh();
   });
   return { apply, refresh };
 }

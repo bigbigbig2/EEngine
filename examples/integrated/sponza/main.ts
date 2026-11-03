@@ -1,3 +1,6 @@
+import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
+import { PANEL } from "./panel.ts";
+import { ExampleControls } from "../../shared/example-controls.ts";
 import {
   FirstPersonControls,
   PerspectiveCamera,
@@ -10,18 +13,7 @@ import {
 import { TransparencyMode } from "../../../engine/src/material/enums.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import { readDevToolsFrames, nativeScopeSummary } from "../../../engine/src/devtools/index.ts";
-import {
-  createElement,
-  createIcons,
-  ChevronRight,
-  Download,
-  PanelRightClose,
-  PanelRightOpen,
-  RotateCw,
-  Scan,
-  Square,
-  StepForward
-} from "lucide";
+
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { DEMO_CAPTURE_BUDGET, mountDemoDevTools } from "../../shared/devtools-host.ts";
@@ -33,15 +25,15 @@ import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { setupVsmControls, VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
 import { calendarSunDirection, formatSunDay, formatSunTime } from "../../shared/sun-calendar.ts";
 import { SPONZA_GI, SPONZA_PRESENTATION_EV, SPONZA_RESOURCE_BUDGET, SPONZA_VIEWS } from "./preset.ts";
-import "./style.css";
+
+const ui = new ExampleControls(PANEL);
 
 const element = <T extends HTMLElement = HTMLElement>(id: string): T => {
   const value = document.getElementById(id);
   if (!value) throw new Error(`Missing Sponza element #${id}`);
   return value as T;
 };
-const input = (id: string) => element<HTMLInputElement>(id);
-const select = (id: string) => element<HTMLSelectElement>(id);
+
 const query = new URLSearchParams(location.search);
 const canvas = element<HTMLCanvasElement>("viewport");
 const scene = new Scene();
@@ -181,7 +173,7 @@ function liveReport() {
           debug: active.render_debug_view,
           autoExposure,
           fixedExposure,
-          presentationEv: Number(input("display-exposure").value)
+          presentationEv: Number(ui.value("display-exposure"))
         }
       : null,
     surfelGi: active?.surfelGiEvidence(scene) ?? null,
@@ -225,16 +217,17 @@ function report() {
     ? { ...lastSnapshot, closing, ready: false, phase, failure, gpuErrors: [...gpuErrors], teardown }
     : liveReport();
 }
-const vsmControls = setupVsmControls(() => renderer, resetSamples);
+const vsmControls = setupVsmControls(ui, () => renderer, resetSamples);
 const aoControls = setupAoControls(
+  ui,
   () => renderer,
   resetSamples,
   (view) => {
-    select("debug-view").value = view;
+    ui.set("debug-view", view);
     sssrControls.refresh();
   }
 );
-const sssrControls = setupSssrControls(() => renderer, resetSamples);
+const sssrControls = setupSssrControls(ui, () => renderer, resetSamples);
 
 function setCamera(position: readonly number[], target: readonly number[], cut = true): void {
   controls?.stop();
@@ -266,74 +259,69 @@ function resize(): void {
   camera.update();
 }
 function syncEffects(): void {
-  for (const id of ["gi", "vsm", "xegtao", "ssr", "bloom", "fsr3"]) {
-    const target = input(id).getAttribute("aria-controls");
-    if (target) element(target).hidden = !input(id).checked;
-  }
   if (!renderer) return;
-  renderer.shadowVisibilityEnabled = input("vsm").checked;
-  renderer.setAmbientOcclusionSettings({ enabled: input("xegtao").checked });
-  renderer.setScreenSpaceReflectionsSettings({ enabled: input("ssr").checked });
+  renderer.shadowVisibilityEnabled = ui.flag("vsm");
+  renderer.setAmbientOcclusionSettings({ enabled: ui.flag("xegtao") });
+  renderer.setScreenSpaceReflectionsSettings({ enabled: ui.flag("ssr") });
   renderer.setSurfelGiSettings({
-    enabled: input("gi").checked,
-    multiBounce: input("gi-multi-bounce").checked,
-    debug: select("gi-debug").value as typeof SPONZA_GI.debug
+    enabled: ui.flag("gi"),
+    multiBounce: ui.flag("gi-multi-bounce"),
+    debug: ui.value("gi-debug") as typeof SPONZA_GI.debug
   });
-  renderer.bloom_enabled = input("bloom").checked;
-  renderer.fsr3_enabled = input("fsr3").checked;
+  renderer.bloom_enabled = ui.flag("bloom");
+  renderer.fsr3_enabled = ui.flag("fsr3");
   if (!renderer.fsr3_enabled) {
-    input("jitter").checked = false;
-    input("render-scale").value = "1";
+    ui.set("jitter", false);
+    ui.set("render-scale", "1");
   }
-  renderer.internal_resolution_scale = Number(input("render-scale").value);
-  renderer.temporal_jitter_enabled = input("jitter").checked;
-  renderer.packed_visibility_hzb_enabled = input("hzb").checked;
-  renderer.packed_visibility_cone_enabled = input("cone").checked;
-  element("render-scale-value").textContent = `${Math.round(renderer.internal_resolution_scale * 100)}%`;
+  renderer.internal_resolution_scale = Number(ui.value("render-scale"));
+  renderer.temporal_jitter_enabled = ui.flag("jitter");
+  renderer.packed_visibility_hzb_enabled = ui.flag("hzb");
+  renderer.packed_visibility_cone_enabled = ui.flag("cone");
+  ui.text("render-scale-value", `${Math.round(renderer.internal_resolution_scale * 100)}%`);
   aoControls.refresh();
   sssrControls.refresh();
   resetSamples();
 }
 function syncPresentationExposure(): void {
-  const ev = Number(input("display-exposure").value);
+  const ev = Number(ui.value("display-exposure"));
   renderer?.setPresentationExposure(2 ** ev);
-  element("display-exposure-value").textContent = `${ev >= 0 ? "+" : ""}${ev.toFixed(2)} EV`;
+  ui.text("display-exposure-value", `${ev >= 0 ? "+" : ""}${ev.toFixed(2)} EV`);
 }
 
 function compareGi(mode: "all" | "direct-only" | "irradiance"): void {
-  input("gi").checked = true;
-  select("debug-view").value = "none";
+  ui.set("gi", true);
+  ui.set("debug-view", "none");
   if (renderer) renderer.render_debug_view = "none";
-  select("gi-debug").value = mode === "irradiance" ? "irradiance" : "off";
-  select("lighting-contribution").value = mode === "direct-only" ? "direct-only" : "all";
+  ui.set("gi-debug", mode === "irradiance" ? "irradiance" : "off");
+  ui.set("lighting-contribution", mode === "direct-only" ? "direct-only" : "all");
   syncEffects();
   applySun();
 }
 function applySun(): void {
-  const position = input("sun-calendar").checked
+  const position = ui.flag("sun-calendar")
     ? calendarSunDirection({
-        dayOfYear: Number(input("sun-day").value),
-        timeOfDay: Number(input("sun-time").value),
-        latitude: Number(input("sun-latitude").value),
-        longitude: Number(input("sun-longitude").value)
+        dayOfYear: Number(ui.value("sun-day")),
+        timeOfDay: Number(ui.value("sun-time")),
+        latitude: Number(ui.value("sun-latitude")),
+        longitude: Number(ui.value("sun-longitude"))
       })
     : null;
-  const intensity = Number(input("sun").value);
+  const intensity = Number(ui.value("sun"));
   scene.physical_environment.setSun(position?.direction ?? [0.39036003, 0.8922514, 0.22306285], [
     1.474 * intensity,
     1.8504 * intensity,
     1.91198 * intensity
   ]);
-  scene.physical_environment.setSkyLuminanceScale(Number(input("sky").value));
+  scene.physical_environment.setSkyLuminanceScale(Number(ui.value("sky")));
   scene.physical_environment.setLightingDiagnostic(
-    select("lighting-contribution").value as PhysicalLightingDiagnostic,
-    input("aerial-perspective").checked
+    ui.value("lighting-contribution") as PhysicalLightingDiagnostic,
+    ui.flag("aerial-perspective")
   );
-  element("sun-calendar-parameters").hidden = !input("sun-calendar").checked;
-  element("sun-day-value").textContent = formatSunDay(Number(input("sun-day").value));
-  element("sun-time-value").textContent = formatSunTime(Number(input("sun-time").value));
-  element("sun-altitude-value").textContent = position ? `${position.altitudeDegrees.toFixed(1)} deg` : "--";
-  for (const id of ["sun", "sky"]) element(`${id}-value`).textContent = Number(input(id).value).toFixed(2);
+  ui.text("sun-day-value", formatSunDay(Number(ui.value("sun-day"))));
+  ui.text("sun-time-value", formatSunTime(Number(ui.value("sun-time"))));
+  ui.text("sun-altitude-value", position ? `${position.altitudeDegrees.toFixed(1)} deg` : "--");
+  for (const id of ["sun", "sky"]) ui.text(`${id}-value`, Number(ui.value(id)).toFixed(2));
   renderer?.invalidateTemporalHistory();
   resetSamples();
 }
@@ -349,14 +337,14 @@ function restore(integrated: boolean): void {
     "sun-calendar",
     "aerial-perspective"
   ])
-    input(id).checked = true;
-  input("gi").checked = integrated;
-  input("gi-multi-bounce").checked = SPONZA_GI.multiBounce;
-  input("bloom").checked = false;
-  input("render-scale").value = "1";
-  select("gi-debug").value = SPONZA_GI.debug;
-  select("debug-view").value = "none";
-  select("lighting-contribution").value = "all";
+    ui.set(id, true);
+  ui.set("gi", integrated);
+  ui.set("gi-multi-bounce", SPONZA_GI.multiBounce);
+  ui.set("bloom", false);
+  ui.set("render-scale", "1");
+  ui.set("gi-debug", SPONZA_GI.debug);
+  ui.set("debug-view", "none");
+  ui.set("lighting-contribution", "all");
   for (const [id, value] of [
     ["sun", 2.2],
     ["sky", 3],
@@ -366,13 +354,13 @@ function restore(integrated: boolean): void {
     ["sun-longitude", 0],
     ["sse", 4]
   ] as const)
-    input(id).value = String(value);
+    ui.set(id, String(value));
   renderer?.setSurfelGiSettings({ ...SPONZA_GI, enabled: integrated });
-  input("display-exposure").value = String(integrated ? SPONZA_PRESENTATION_EV : 0);
+  ui.set("display-exposure", String(integrated ? SPONZA_PRESENTATION_EV : 0));
   syncPresentationExposure();
-  element("ao-reset").click();
-  element("ssr-reset").click();
-  element("vsm-reset").click();
+  ui.run("ao-reset");
+  ui.run("ssr-reset");
+  ui.run("vsm-reset");
   if (renderer) {
     renderer.render_debug_view = "none";
     renderer.packed_visibility_sse_threshold = 4;
@@ -391,8 +379,8 @@ function submitted(): void {
 }
 function setPaused(value: boolean): void {
   paused = value;
-  input("pause").checked = value;
-  element<HTMLButtonElement>("step").disabled = !value;
+  ui.set("pause", value);
+  ui.disable("step", !value);
   pacing?.setPaused(value);
   controls?.stop();
   resetSamples();
@@ -437,10 +425,10 @@ function fail(error: unknown): void {
       : error && typeof error === "object" && "message" in error
         ? String(error.message)
         : String(error);
-  element("error").textContent = failure;
+  ui.text("error", failure);
   console.error(error);
   void release().catch((cleanupError) => {
-    element("error").textContent += `\nRelease: ${String(cleanupError)}`;
+    ui.text("error", ui.text("error") + `\nRelease: ${String(cleanupError)}`);
   });
 }
 function release(): Promise<void> {
@@ -449,6 +437,7 @@ function release(): Promise<void> {
 async function releaseAll(): Promise<void> {
   lastSnapshot = liveReport();
   closing = true;
+  ui.dispose();
   ready = false;
   phase = "Releasing";
   element("phase").textContent = phase;
@@ -642,7 +631,7 @@ async function start(): Promise<void> {
   };
   ready = true;
   frameId = requestAnimationFrame(animate);
-  refreshId = window.setInterval(refresh, 1000);
+  ui.panel.onRefresh(refresh, { intervalMs: 1000 });
   disposeDevTools = await mountDemoDevTools(renderer);
   if (closing) {
     disposeDevTools();
@@ -664,11 +653,11 @@ for (const [container, names] of [
       dd = document.createElement("dd");
     dt.textContent = name;
     dd.textContent = "--";
-    element(container).append(dt, dd);
+    ui.output(container).append(dt, dd);
     cells.set(`${container}/${name}`, dd);
   }
 }
-function refresh(): void {
+function refreshDetails(): void {
   if (closing) return;
   const s = liveReport(),
     r = renderer;
@@ -714,29 +703,21 @@ function refresh(): void {
     firstFrame == null
       ? `启动 ${Math.round(s.elapsedMs / 1000)} s`
       : `首帧 ${((firstFrame - started) / 1000).toFixed(1)} s`;
-  element("quick-fps").textContent = s.timing.submissionIntervalMs
-    ? (1000 / s.timing.submissionIntervalMs.p50).toFixed(1)
-    : "--";
-  element("quick-cpu").textContent = s.timing.renderCallMs?.p50.toFixed(2) ?? "--";
-  element("quick-gpu").textContent = s.timing.completeCommandGpuMs?.p50.toFixed(2) ?? "--";
-  element("gi-state").textContent =
-    `${r?.surfelGiSettings.enabled ? "Surfel GI on" : "Surfel GI off"} / ${s.surfelGi?.frames[0] ?? 0} frames / ${mib(s.surfelGi?.memoryBytes)}`;
-  element("fsr3-generation").textContent = String(r?.temporalHistoryEvidence().fsr3Generation ?? 0);
+  ui.text(
+    "quick-fps",
+    s.timing.submissionIntervalMs ? (1000 / s.timing.submissionIntervalMs.p50).toFixed(1) : "--"
+  );
+  ui.text("quick-cpu", s.timing.renderCallMs?.p50.toFixed(2) ?? "--");
+  ui.text("quick-gpu", s.timing.completeCommandGpuMs?.p50.toFixed(2) ?? "--");
+  ui.text(
+    "gi-state",
+    `${r?.surfelGiSettings.enabled ? "Surfel GI on" : "Surfel GI off"} / ${s.surfelGi?.frames[0] ?? 0} frames / ${mib(s.surfelGi?.memoryBytes)}`
+  );
+  ui.text("fsr3-generation", String(r?.temporalHistoryEvidence().fsr3Generation ?? 0));
   aoControls.refresh();
   sssrControls.refresh();
 }
 
-createIcons({ icons: { Download, PanelRightClose, RotateCw, Scan, Square, StepForward } });
-for (const summary of document.querySelectorAll("summary"))
-  summary.append(createElement(ChevronRight, { "aria-hidden": "true" }));
-element("panel-toggle").addEventListener("click", () => {
-  const collapsed = element("debug-panel").classList.toggle("collapsed");
-  element("panel-body").hidden = collapsed;
-  element("panel-toggle").setAttribute("aria-expanded", String(!collapsed));
-  element("panel-toggle").replaceChildren(createElement(collapsed ? PanelRightOpen : PanelRightClose));
-});
-for (const event of ["keydown", "keyup", "wheel"])
-  element("debug-panel").addEventListener(event, (e) => e.stopPropagation());
 for (const id of [
   "gi",
   "gi-multi-bounce",
@@ -751,7 +732,55 @@ for (const id of [
   "cone",
   "render-scale"
 ])
-  element(id).addEventListener("change", syncEffects);
+  ui.onChange(id, () => {
+    if (!renderer) return;
+    switch (id) {
+      case "gi":
+        renderer.setSurfelGiSettings({ enabled: ui.flag(id) });
+        break;
+      case "gi-multi-bounce":
+        renderer.setSurfelGiSettings({ multiBounce: ui.flag(id) });
+        break;
+      case "gi-debug":
+        renderer.setSurfelGiSettings({ debug: ui.value(id) as typeof SPONZA_GI.debug });
+        break;
+      case "vsm":
+        renderer.shadowVisibilityEnabled = ui.flag(id);
+        break;
+      case "xegtao":
+        renderer.setAmbientOcclusionSettings({ enabled: ui.flag(id) });
+        break;
+      case "ssr":
+        renderer.setScreenSpaceReflectionsSettings({ enabled: ui.flag(id) });
+        break;
+      case "bloom":
+        renderer.bloom_enabled = ui.flag(id);
+        break;
+      case "hzb":
+        renderer.packed_visibility_hzb_enabled = ui.flag(id);
+        break;
+      case "cone":
+        renderer.packed_visibility_cone_enabled = ui.flag(id);
+        break;
+      case "jitter":
+        renderer.temporal_jitter_enabled = ui.flag(id);
+        break;
+      case "render-scale":
+        renderer.setResolutionScale(ui.number(id));
+        break;
+      case "fsr3": {
+        renderer.fsr3_enabled = ui.flag(id);
+        if (!ui.flag(id)) {
+          renderer.setResolutionScale(1);
+          renderer.temporal_jitter_enabled = false;
+          ui.set("render-scale", 1);
+          ui.set("jitter", false);
+        }
+        break;
+      }
+    }
+    resetSamples();
+  });
 for (const id of [
   "sun-calendar",
   "sun-day",
@@ -763,28 +792,28 @@ for (const id of [
   "aerial-perspective",
   "lighting-contribution"
 ])
-  element(id).addEventListener("change", () => {
+  ui.onChange(id, () => {
     try {
       applySun();
     } catch (error) {
-      element("error").textContent = String(error);
+      ui.text("error", String(error));
     }
   });
-element("restore-bistro").addEventListener("click", () => restore(false));
-element("restore-integrated").addEventListener("click", () => restore(true));
-element("gi-compare-final").addEventListener("click", () => compareGi("all"));
-element("gi-compare-direct").addEventListener("click", () => compareGi("direct-only"));
-element("gi-compare-indirect").addEventListener("click", () => compareGi("irradiance"));
-input("display-exposure").value = String(SPONZA_PRESENTATION_EV);
-input("display-exposure").addEventListener("input", syncPresentationExposure);
+ui.onAction("restore-bistro", () => restore(false));
+ui.onAction("restore-integrated", () => restore(true));
+ui.onAction("gi-compare-final", () => compareGi("all"));
+ui.onAction("gi-compare-direct", () => compareGi("direct-only"));
+ui.onAction("gi-compare-indirect", () => compareGi("irradiance"));
+ui.set("display-exposure", String(SPONZA_PRESENTATION_EV));
+ui.onChange("display-exposure", syncPresentationExposure);
 syncPresentationExposure();
-element("viewpoint").addEventListener("change", () => viewpoint(select("viewpoint").value));
-element("frame-scene").addEventListener("click", () => {
-  select("viewpoint").value = "overview";
+ui.onChange("viewpoint", () => viewpoint(ui.value("viewpoint")));
+ui.onAction("frame-scene", () => {
+  ui.set("viewpoint", "overview");
   viewpoint("overview");
 });
-element("debug-view").addEventListener("change", () => {
-  if (renderer) renderer.render_debug_view = select("debug-view").value as RenderDebugViewName;
+ui.onChange("debug-view", () => {
+  if (renderer) renderer.render_debug_view = ui.value("debug-view") as RenderDebugViewName;
 });
 for (const [id, apply] of [
   [
@@ -814,27 +843,26 @@ for (const [id, apply] of [
     }
   ]
 ] as const)
-  element(id).addEventListener("input", () => {
-    const v = Number(input(id).value);
+  ui.onChange(id, () => {
+    const v = Number(ui.value(id));
     apply(v);
-    element(`${id}-value`).textContent = String(v);
+    ui.text(`${id}-value`, String(v));
   });
-element("sse").addEventListener("change", () => {
-  if (renderer && input("sse").reportValidity())
-    renderer.packed_visibility_sse_threshold = Number(input("sse").value);
+ui.onChange("sse", () => {
+  if (renderer && ui.validate("sse")) renderer.packed_visibility_sse_threshold = Number(ui.value("sse"));
 });
-element("auto-forward").addEventListener("change", () => {
-  if (controls) controls.autoForward = input("auto-forward").checked;
+ui.onChange("auto-forward", () => {
+  if (controls) controls.autoForward = ui.flag("auto-forward");
 });
-element("pause").addEventListener("change", () => setPaused(input("pause").checked));
-element("step").addEventListener("click", () => pacing?.step());
+ui.onChange("pause", () => setPaused(ui.flag("pause")));
+ui.onAction("step", () => pacing?.step());
 document.addEventListener("visibilitychange", () => {
   pacing?.setVisible(document.visibilityState === "visible");
   resetSamples();
 });
-input("pause").checked = paused;
-element<HTMLButtonElement>("step").disabled = !paused;
-element("profile").addEventListener("change", () => {
+ui.set("pause", paused);
+ui.disable("step", !paused);
+ui.onChange("profile", () => {
   if (!renderer) return;
   // Reserve the complete interval before potentially saturating native scopes.
   const id = "sponza-complete-command";
@@ -862,76 +890,74 @@ element("profile").addEventListener("change", () => {
     );
   }
   renderer.devtools.selectProfile(id);
-  renderer.devtools.setMode(input("profile").checked ? "live" : "off");
+  renderer.devtools.setMode(ui.flag("profile") ? "live" : "off");
   resetSamples();
 });
-select("exposure-mode").value = autoExposure ? "auto" : "fixed";
-input("fixed-exposure").value = String(fixedExposure);
+ui.set("exposure-mode", autoExposure ? "auto" : "fixed");
+ui.set("fixed-exposure", String(fixedExposure));
 for (const [id, value] of [
   ["exposure-low", exposure.lowPercentile * 100],
   ["exposure-high", exposure.highPercentile * 100],
   ["exposure-headroom", exposure.highlightHeadroom]
 ] as const)
-  input(id).value = String(value);
+  ui.set(id, String(value));
 const syncExposure = () => {
-  element("fixed-exposure-control").hidden = select("exposure-mode").value !== "fixed";
+  ui.disable("fixed-exposure", ui.value("exposure-mode") !== "fixed");
 };
-element("exposure-mode").addEventListener("change", syncExposure);
+ui.onChange("exposure-mode", syncExposure);
 syncExposure();
-element("apply-exposure").addEventListener("click", () => {
+ui.onAction("apply-exposure", () => {
   if (
-    !["fixed-exposure", "exposure-low", "exposure-high", "exposure-headroom"].every((id) =>
-      input(id).reportValidity()
-    )
+    !["fixed-exposure", "exposure-low", "exposure-high", "exposure-headroom"].every((id) => ui.validate(id))
   )
     return;
-  if (Number(input("exposure-low").value) >= Number(input("exposure-high").value)) {
-    element("error").textContent = "Exposure low percentile must be below high percentile";
+  if (Number(ui.value("exposure-low")) >= Number(ui.value("exposure-high"))) {
+    ui.text("error", "Exposure low percentile must be below high percentile");
     return;
   }
   const url = new URL(location.href);
   for (const [key, value] of [
-    ["exposure", select("exposure-mode").value],
-    ["fixedExposure", input("fixed-exposure").value],
-    ["exposureLow", Number(input("exposure-low").value) / 100],
-    ["exposureHigh", Number(input("exposure-high").value) / 100],
-    ["exposureHeadroom", input("exposure-headroom").value]
+    ["exposure", ui.value("exposure-mode")],
+    ["fixedExposure", ui.value("fixed-exposure")],
+    ["exposureLow", Number(ui.value("exposure-low")) / 100],
+    ["exposureHigh", Number(ui.value("exposure-high")) / 100],
+    ["exposureHeadroom", ui.value("exposure-headroom")]
   ] as const)
     url.searchParams.set(key, String(value));
   void release()
     .then(() => location.assign(url.href))
     .catch(failCleanup);
 });
-element("read-exposure").addEventListener("click", () => {
+ui.onAction("read-exposure", () => {
   if (!renderer || closing) return;
   void renderer
     .readExposureDiagnostics()
     .then((sample) => {
       if (!closing) {
         exposureDiagnostic = sample;
-        element("exposure-diagnostic").textContent = JSON.stringify(sample);
+        ui.text("exposure-diagnostic", JSON.stringify(sample));
       }
     })
     .catch(failCleanup);
 });
-element("reset-exposure").addEventListener("click", () => {
+ui.onAction("reset-exposure", () => {
   renderer?.resetExposure();
   exposureDiagnostic = null;
-  element("exposure-diagnostic").textContent = "Exposure reset";
+  ui.text("exposure-diagnostic", "Exposure reset");
 });
 function failCleanup(error: unknown): void {
-  element("error").textContent += `\n${String(error)}`;
+  ui.text("error", ui.text("error") + `\n${String(error)}`);
   console.error(error);
 }
-element("release").addEventListener("click", () => {
+ui.onAction("release", () => {
   void release().catch(failCleanup);
 });
-element("reload").addEventListener("click", () => {
+ui.onAction("reload", () => {
   void release()
     .then(() => location.reload())
     .catch(failCleanup);
 });
-element("export").addEventListener("click", () => {
+ui.onAction("export", () => {
   const url = URL.createObjectURL(
     new Blob([JSON.stringify(report(), null, 2)], { type: "application/json" })
   );
@@ -945,9 +971,30 @@ Object.assign(window, { sponzaDemo: { report, release, frames, setPaused, setCam
 window.addEventListener("pagehide", () => {
   void release().catch(failCleanup);
 });
-input("gi").checked = SPONZA_GI.enabled;
-input("gi-multi-bounce").checked = SPONZA_GI.multiBounce;
-select("gi-debug").value = SPONZA_GI.debug;
-void start().catch((error) => {
-  if (!closing) fail(error);
-});
+ui.set("gi", SPONZA_GI.enabled);
+ui.set("gi-multi-bounce", SPONZA_GI.multiBounce);
+ui.set("gi-debug", SPONZA_GI.debug);
+void start()
+  .then(() => observeRendererControls(ui, () => renderer))
+  .catch((error) => {
+    if (!closing) fail(error);
+  });
+
+window.addEventListener("pagehide", () => ui.dispose(), { once: true });
+
+ui.panel.onRefresh(refreshDetails, { folder: ui.section("Diagnostics"), intervalMs: 2000 });
+
+function refresh(): void {
+  if (!renderer || !ui.panel.active) return;
+  const progress = renderer.sceneRefinementEvidence(scene);
+  if (progress)
+    setPhase(
+      progress.phase === "view-settled"
+        ? "当前视角已就绪"
+        : progress.phase === "limited"
+          ? "当前视角受容量限制"
+          : "场景精化中"
+    );
+  const timing = percentile(cpu);
+  ui.text("quick-cpu", timing ? timing.p50.toFixed(2) + " ms" : "--");
+}

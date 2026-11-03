@@ -40,7 +40,10 @@ identify this as a fixture. It does not count as Bistro acceptance.
 
 The canvas fills the browser viewport. A translucent white panel overlays its
 right side; collapsing the panel leaves the render extent unchanged. Each effect
-has a separate switch and reveals its parameters or diagnostics when enabled.
+has a separate switch; its parameters and diagnostics live in foldable groups.
+The shared Tweakpane host and declarative `panel.ts` replace the old HTML form.
+Full CPU diagnostic reports refresh only while Diagnostics is expanded; GPU
+readbacks and captures remain explicit. See [shared panel](../../shared/debug-panel.md).
 VSM, XeGTAO, SSSR, FSR3 Native AA, camera jitter, HZB and cone culling start
 enabled; Bloom and profiling remain opt-in. Bistro keeps its first-person controls.
 

@@ -5,6 +5,14 @@ Use `ExampleDebugPanel` with `panel.folder`, `panel.bind`, `panel.action` and
 needed. The host/theme/binding is independent of scene choice. Engine DevTools
 remains a separate diagnostics/Views UI; this module adds no effect controls to it.
 
+All 11 runtime pages use this host. The ten pages other than Surfel GI declare
+their groups in a local `panel.ts` and mount `ExampleControls`; Surfel GI composes
+the same host directly. `example-control-definitions.ts` shares scalar metadata,
+`example-control-choices.ts` installs supported debug choices, and the AO/SSSR/VSM
+helpers connect changed fields to their real owners. Page-specific scene actions,
+assets and rendering policy stay in each example. There is no hidden HTML form
+or synthetic DOM-event compatibility layer.
+
 The shared light glass theme uses a 312px host, 13px parameter text and 24px
 control rows, with smaller switches and separate widths for numeric inputs and
 selects. Translucency and an 8px backdrop blur are scoped to the panel; filters
@@ -38,6 +46,9 @@ panel.setEnabled(true); // after actual owner initialization
 - A rejected setter keeps its actual value and displays the reason. Deferred
   engine application is not presented as GPU completion. Controls that require
   submission receipts must use the existing typed control port.
+- Authoritative numeric values outside an editor's bounds are displayed as-is,
+  with a tooltip. The editor does not silently claim its clipped bound is the
+  engine's actual value. Per-mount metadata/choice copies isolate availability.
 - Use `setCollapsed`, `setVisible`, and `dispose` rather than CSS-only hiding.
   Background visibility stops the scheduler. Detach is noticed at the next tick
   without reading settings; reattach through `setVisible(true)` or remount.
@@ -46,8 +57,29 @@ panel.setEnabled(true); // after actual owner initialization
   scene/renderer identity before publishing its result. Already submitted GPU
   work still completes normally; hidden/disposed UI does not control GPU drains.
 - `metric` is only for cheap current scalars. Detailed GPU counters, exposure,
-  resource snapshots, JSON and capture are explicit actions. Capture missing
-  timestamps are unavailable samples, not zero milliseconds.
+  resource snapshots, JSON and capture must stay out of scalar readback. Integrated
+  pages refresh full CPU reports only inside the expanded Diagnostics group,
+  at most once per two seconds; smaller labs use one second. GPU readbacks/capture
+  remain explicit actions. Missing timestamps are unavailable samples, not zero
+  milliseconds. Submitted FPS uses `Renderer.frame_count`, never RAF ticks.
+
+For declarative pages, `connect(key, {read, write})` binds one field;
+`observe(key, read)` can reuse an existing semantic `onChange` callback. Install
+`observeRendererControls` after the page has applied its startup preset, so
+intermediate Renderer defaults cannot overwrite the authored configuration.
+`set` is a programmatic update, not a synthetic DOM event. Synchronous preset
+actions batch secondary writes, expose editing drafts only while applying them,
+and skip setters already applied by the preset. Reset/validation and temporal
+history policy remain with the domain setters. Do not retain a batch across an
+`await`; async actions must validate their owner identity after awaiting.
+
+`watch` and `status` follow their control's folder visibility. `text` caches
+scalars without invalidating on each frame; the shared refresh flushes only
+changed visible outputs. Availability such as capture readiness needs a cheap
+watch in its own control group, not a side effect of opening Diagnostics.
+Dispose removes all refresh/event ownership and pending UI registries, including
+when one cleanup fails. Scalar report data may remain for terminal export;
+renderer callbacks and detached output nodes are released.
 
 Source: direct dependency Tweakpane 4.0.5 / type dependency @tweakpane/core 2.0.5,
 MIT. Fixed upstream revision/source mapping lives in

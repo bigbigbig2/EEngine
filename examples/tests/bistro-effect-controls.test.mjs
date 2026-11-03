@@ -1,180 +1,155 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
-
-// Engine sources use emitted .js specifiers; this source-only Node test resolves
-// those to TypeScript without changing browser/production module resolution.
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier.endsWith(".js") && context.parentURL?.includes("/engine/src/")) {
-      const source = new URL(specifier.slice(0, -3) + ".ts", context.parentURL);
-      if (existsSync(source)) return nextResolve(source.href, context);
-    }
-    return nextResolve(specifier, context);
-  }
-});
+import "./helpers/engine-source-resolution.mjs";
+import { ControlProbe } from "./helpers/control-probe.mjs";
 const { setupAoControls } = await import("../shared/ao-controls.ts");
 const { AO_DEMO_PRESET } = await import("../shared/ao-preset.ts");
-const { resolveAmbientOcclusionSettings } = await import("../../engine/src/render/ao/AmbientOcclusionSettings.ts");
+const { resolveAmbientOcclusionSettings } = await import(
+  "../../engine/src/render/ao/AmbientOcclusionSettings.ts"
+);
 const { setupVsmControls, VSM_DEMO_PRESET } = await import("../shared/vsm-controls.ts");
-const { VSM_DEFAULT_SETTINGS, resolveVsmSettings } = await import("../../engine/src/render/vsm/VsmSettings.ts");
-hooks.deregister();
+const { VSM_DEFAULT_SETTINGS, resolveVsmSettings } = await import(
+  "../../engine/src/render/vsm/VsmSettings.ts"
+);
+const { PANEL: bistro } = await import("../integrated/bistro-texture-compression/panel.ts");
+const { PANEL: dungeon } = await import("../integrated/dungeon-warkarma-texture-compression/panel.ts");
 
-const read = (scene, file) => readFileSync(new URL(`../integrated/${scene}-texture-compression/${file}`, import.meta.url), "utf8").replaceAll("\r\n", "\n");
-
-test("Both examples use the requested VSM defaults before initialization and after reset", () => {
-  assert.deepEqual(VSM_DEMO_PRESET, {
-    filterMode: "stable-pcf", debugView: "none", clipExtentScale: 0.25,
-    clipTransitionRatio: 0.11, filterRadiusTexels: 1.5,
-    depthBiasTexels: 8, angularBiasTexels: 0.45, dirtyPageBudget: 1287
-  });
-  const expected = resolveVsmSettings(VSM_DEFAULT_SETTINGS, VSM_DEMO_PRESET);
-  const values = {
-    "vsm-depth-bias": "8", "vsm-angular-bias": "0.45", "vsm-coverage": "0.25",
-    "vsm-transition": "0.11", "vsm-dirty-budget": "1287"
+test("Both example declarations preserve VSM defaults and use independent editing metadata", () => {
+  const expected = {
+    filterMode: "stable-pcf",
+    debugView: "none",
+    clipExtentScale: 0.25,
+    clipTransitionRatio: 0.11,
+    filterRadiusTexels: 1.5,
+    depthBiasTexels: 8,
+    angularBiasTexels: 0.45,
+    dirtyPageBudget: 1287
   };
-  for (const scene of ["bistro", "dungeon-warkarma"]) {
-    const html = read(scene, "index.html");
-    for (const [id, value] of Object.entries(values)) {
-      assert.equal(html.match(new RegExp(`<input id="${id}"[^>]*value="([^"]+)"`))?.[1], value);
+  assert.deepEqual(VSM_DEMO_PRESET, expected);
+  const fields = (panel) =>
+    new Map(panel.sections.flatMap((section) => section.controls).map((field) => [field.key, field]));
+  const a = fields(bistro),
+    b = fields(dungeon);
+  for (const [key, value] of [
+    ["vsm-depth-bias", 8],
+    ["vsm-angular-bias", 0.45],
+    ["vsm-coverage", 0.25],
+    ["vsm-transition", 0.11],
+    ["vsm-dirty-budget", 1287]
+  ]) {
+    assert.equal(a.get(key).value, value);
+    assert.equal(b.get(key).value, value);
+    assert.notEqual(a.get(key), b.get(key));
+  }
+  for (const [key, field] of a)
+    if (key.startsWith("ao-") || key.startsWith("ssr-") || key.startsWith("vsm-"))
+      assert.deepEqual(field, b.get(key), key);
+  assert.ok(a.size > 55);
+  assert.equal(
+    [...a.keys()].some((key) => key.startsWith("reflection-material")),
+    false
+  );
+});
+
+test("VSM edits only the changed owner field and restores its complete preset", () => {
+  const ui = new ControlProbe(bistro.sections);
+  let changes = 0;
+  const calls = [];
+  const renderer = {
+    vsmSettings: resolveVsmSettings(VSM_DEFAULT_SETTINGS, VSM_DEMO_PRESET),
+    setVsmSettings(patch) {
+      calls.push(patch);
+      this.vsmSettings = resolveVsmSettings(this.vsmSettings, patch);
     }
-  }
-  const oldDocument = globalThis.document;
-  const elements = new Map();
-  const get = (id) => {
-    if (!elements.has(id)) elements.set(id, {
-      value: "", textContent: "", disabled: false, listeners: new Map(),
-      addEventListener(name, fn) { this.listeners.set(name, fn); },
-      emit(name) { this.listeners.get(name)?.(); }
-    });
-    return elements.get(id);
   };
-  globalThis.document = { getElementById: get };
-  let renderer;
-  let changes = 0;
-  try {
-    const panel = setupVsmControls(() => renderer, () => changes++);
-    for (const [id, value] of Object.entries(values)) assert.equal(get(id).value, value);
-    assert.equal(get("vsm-radius-value").textContent, "Castano 9-tap");
-    assert.equal(get("vsm-radius").disabled, true);
-    renderer = {
-      vsmSettings: expected,
-      setVsmSettings(patch) { this.vsmSettings = resolveVsmSettings(this.vsmSettings, patch); }
-    };
-    panel.sync();
-    get("vsm-depth-bias").value = "2";
-    get("vsm-depth-bias").emit("input");
-    assert.equal(renderer.vsmSettings.depthBiasTexels, 8, "Only apply on release");
-    get("vsm-depth-bias").emit("change");
-    assert.equal(renderer.vsmSettings.depthBiasTexels, 2);
-    renderer.setVsmSettings({ filterMode: "point", debugView: "visibility", dirtyPageBudget: 1 });
-    get("vsm-reset").emit("click");
-    assert.deepEqual(renderer.vsmSettings, expected);
-    assert.equal(get("vsm-filter").value, "stable-pcf");
-    assert.equal(get("vsm-debug-view").value, "none");
-    assert.equal(get("vsm-dirty-budget-value").textContent, "1287");
-    assert.equal(changes, 2);
-  } finally {
-    globalThis.document = oldDocument;
-  }
+  setupVsmControls(
+    ui,
+    () => renderer,
+    () => changes++
+  );
+  ui.refresh();
+  assert.equal(ui.isDisabled("vsm-radius"), true);
+  ui.edit("vsm-depth-bias", 2);
+  assert.equal(renderer.vsmSettings.depthBiasTexels, 2);
+  assert.deepEqual(calls, [{ depthBiasTexels: 2 }]);
+  assert.equal(ui.edit("vsm-depth-bias", NaN), false);
+  assert.equal(calls.length, 1);
+  renderer.setVsmSettings({ filterMode: "point", debugView: "visibility", dirtyPageBudget: 1 });
+  ui.run("vsm-reset");
+  assert.deepEqual(renderer.vsmSettings, resolveVsmSettings(VSM_DEFAULT_SETTINGS, VSM_DEMO_PRESET));
+  assert.equal(changes, 2);
 });
 
-test("Bistro rendering panel matches Dungeon, excluding the intentionally absent material override", () => {
-  const dungeon = read("dungeon-warkarma", "index.html");
-  const bistro = read("bistro", "index.html");
-  const panel = (html) => html.slice(html.indexOf('<div class="diagnostic-controls">'), html.indexOf('<summary>Camera / controls</summary>'));
-  const controls = (html) => [...panel(html).matchAll(/<(input|select|button)\b[^>]*\bid="([^"]+)"[^>]*>/g)]
-    .filter(([, , id]) => !id.startsWith("reflection-"))
-    .map(([, type, id]) => {
-      const tag = html.match(new RegExp(`<${type}\\b(?=[^>]*id="${id}")[^>]*>`))[0];
-      const options = type === "select" ? html.slice(html.indexOf(tag) + tag.length).split("</select>")[0] : "";
-      return { id, type, value: tag.match(/\bvalue="([^"]*)"/)?.[1], checked: /\bchecked\b/.test(tag), options };
-    });
-  assert.deepEqual(controls(bistro), controls(dungeon));
-  assert.ok(controls(bistro).length > 55, "Compare the complete effect panel, not a small subset");
-  assert.doesNotMatch(bistro, /id="reflection-material|id="gtao"|id="sssr"/);
-  const main = read("bistro", "main.ts");
-  assert.match(main, /screenSpaceReflections: SSSR_KITCHEN_PRESET/);
-  assert.match(main, /ambientOcclusion: AO_DEMO_PRESET/);
-  assert.match(main, /renderer\.setVsmSettings\(VSM_DEMO_PRESET\)/);
-  assert.doesNotMatch(main, /setupReflectionMaterials|roughness_factor\s*=|normal_scale\s*=|texture_normal\s*=/);
-  for (const scene of ["bistro", "dungeon-warkarma"]) {
-    assert.match(read(scene, "main.ts"), /"\.\.\/\.\.\/shared\/sssr-controls\.ts"/);
-    assert.match(read(scene, "main.ts"), /"\.\.\/\.\.\/shared\/vsm-controls\.ts"/);
-  }
-});
-
-test("Bistro XeGTAO closes all tuning controls, debug selection and preset reset without redundant history reset", () => {
-  class Control {
-    value = ""; checked = true; hidden = false; disabled = false; valid = true;
-    listeners = new Map();
-    reportValidity() { return this.valid; }
-    addEventListener(name, fn) { this.listeners.set(name, fn); }
-    emit(name = "change") { this.listeners.get(name)?.(); }
-  }
-  const oldDocument = globalThis.document;
-  const elements = new Map();
-  const get = (id) => {
-    if (!elements.has(id)) elements.set(id, new Control());
-    return elements.get(id);
-  };
-  globalThis.document = { getElementById: get };
-  let changes = 0;
-  let settingsCalls = 0;
+test("XeGTAO tuning, debug selection and preset restore preserve owner invalidation", () => {
+  const ui = new ControlProbe(bistro.sections);
+  let calls = 0;
   const renderer = {
     ambientOcclusionSettings: AO_DEMO_PRESET,
     fsr3_enabled: true,
     render_debug_view: "none",
     setAmbientOcclusionSettings(patch) {
-      settingsCalls++;
+      calls++;
       this.ambientOcclusionSettings = resolveAmbientOcclusionSettings(this.ambientOcclusionSettings, patch);
     },
-    invalidateTemporalHistory() { assert.fail("Use the production effect owner's invalidation"); }
+    invalidateTemporalHistory() {
+      assert.fail("Use the effect owner");
+    }
   };
-  try {
-    const panel = setupAoControls(() => renderer, () => changes++, (view) => get("debug-view").value = view);
-    panel.apply();
-    assert.deepEqual(renderer.ambientOcclusionSettings, AO_DEMO_PRESET);
-    assert.equal(renderer.ambientOcclusionSettings.quality, "ultra");
-    assert.equal(renderer.ambientOcclusionSettings.denoisePasses, 3);
-    for (const [id, value] of [
-      ["ao-radius", "2"], ["ao-world-scale", "2"], ["ao-strength", "0.8"],
-      ["ao-power", "3"], ["ao-quality", "high"], ["ao-denoise", "2"],
-      ["ao-radius-multiplier", "1.5"], ["ao-falloff", "0.7"],
-      ["ao-distribution", "2.5"], ["ao-thin-occluder", "0.2"], ["ao-mip-offset", "4"]
-    ]) get(id).value = value;
-    get("ao-radius").emit();
-    assert.deepEqual(renderer.ambientOcclusionSettings, {
-      ...AO_DEMO_PRESET, radiusMeters: 2, metersPerWorldUnit: 2, strength: 0.8,
-      finalValuePower: 3, quality: "high", denoisePasses: 2, radiusMultiplier: 1.5,
-      falloffRange: 0.7, sampleDistributionPower: 2.5, thinOccluderCompensation: 0.2,
-      depthMipSamplingOffset: 4
-    });
-    const before = settingsCalls;
-    get("ao-falloff").valid = false;
-    get("ao-falloff").emit();
-    assert.equal(settingsCalls, before);
-    get("ao-view-spatial").emit("click");
-    assert.equal(renderer.render_debug_view, "ambient-occlusion");
-    assert.equal(get("debug-view").value, renderer.render_debug_view);
-    renderer.fsr3_enabled = false;
-    panel.refresh();
-    assert.equal(get("ao-view-temporal").disabled, true);
-    get("ao-view-temporal").emit("click");
-    assert.equal(renderer.render_debug_view, "ambient-occlusion");
-    assert.match(get("ao-runtime").textContent, /spatial AO only/);
-    get("ao-view-final").emit("click");
-    assert.equal(renderer.render_debug_view, "none");
-    get("xegtao").checked = false;
-    get("xegtao-parameters").hidden = true;
-    get("ao-reset").emit("click");
-    assert.deepEqual(renderer.ambientOcclusionSettings, AO_DEMO_PRESET);
-    assert.equal(get("xegtao").checked, true);
-    assert.equal(get("xegtao-parameters").hidden, false);
-    assert.equal(renderer.fsr3_enabled, false);
-    assert.ok(changes > 0);
-  } finally {
-    globalThis.document = oldDocument;
-  }
+  const panel = setupAoControls(
+    ui,
+    () => renderer,
+    () => {},
+    (view) => ui.set("debug-view", view)
+  );
+  panel.apply();
+  assert.deepEqual(renderer.ambientOcclusionSettings, AO_DEMO_PRESET);
+  assert.equal(renderer.ambientOcclusionSettings.quality, "ultra");
+  assert.equal(renderer.ambientOcclusionSettings.denoisePasses, 3);
+  for (const [key, value] of [
+    ["ao-radius", 2],
+    ["ao-world-scale", 2],
+    ["ao-strength", 0.8],
+    ["ao-power", 3],
+    ["ao-quality", "high"],
+    ["ao-denoise", "2"],
+    ["ao-radius-multiplier", 1.5],
+    ["ao-falloff", 0.7],
+    ["ao-distribution", 2.5],
+    ["ao-thin-occluder", 0.2],
+    ["ao-mip-offset", 4]
+  ])
+    ui.edit(key, value);
+  assert.deepEqual(renderer.ambientOcclusionSettings, {
+    ...AO_DEMO_PRESET,
+    radiusMeters: 2,
+    metersPerWorldUnit: 2,
+    strength: 0.8,
+    finalValuePower: 3,
+    quality: "high",
+    denoisePasses: 2,
+    radiusMultiplier: 1.5,
+    falloffRange: 0.7,
+    sampleDistributionPower: 2.5,
+    thinOccluderCompensation: 0.2,
+    depthMipSamplingOffset: 4
+  });
+  const before = calls;
+  assert.equal(ui.edit("ao-falloff", NaN), false);
+  assert.equal(calls, before);
+  ui.run("ao-view-spatial");
+  assert.equal(renderer.render_debug_view, "ambient-occlusion");
+  assert.equal(ui.value("debug-view"), renderer.render_debug_view);
+  renderer.fsr3_enabled = false;
+  ui.refresh();
+  assert.equal(ui.isDisabled("ao-view-temporal"), true);
+  ui.run("ao-view-temporal");
+  assert.equal(renderer.render_debug_view, "ambient-occlusion");
+  assert.match(ui.text("ao-runtime"), /spatial AO only/);
+  ui.run("ao-view-final");
+  assert.equal(renderer.render_debug_view, "none");
+  ui.set("xegtao", false);
+  ui.run("ao-reset");
+  assert.deepEqual(renderer.ambientOcclusionSettings, AO_DEMO_PRESET);
+  assert.equal(ui.flag("xegtao"), true);
+  assert.equal(renderer.fsr3_enabled, false);
 });

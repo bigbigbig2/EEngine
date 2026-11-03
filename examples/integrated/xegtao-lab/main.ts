@@ -1,10 +1,21 @@
+import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
+import { PANEL } from "./panel.ts";
+import { ExampleControls } from "../../shared/example-controls.ts";
 import { readDevToolsFrames, prepareRendererProfile } from "../../../engine/src/devtools/index.ts";
-import { OrbitControls, PerspectiveCamera, Renderer, Scene, RenderDebugView } from "../../../engine/src/index.ts";
+import {
+  OrbitControls,
+  PerspectiveCamera,
+  Renderer,
+  Scene,
+  RenderDebugView
+} from "../../../engine/src/index.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { getRenderDebugViewStatus } from "../../../engine/src/debug/RenderDebugView.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { loadCookedScene } from "../../lib/cooked-scene";
 import { dungeonResourceBudget } from "../dungeon-warkarma-texture-compression/resource-budget";
+
+const ui = new ExampleControls(PANEL);
 
 const element = <T extends HTMLElement>(id: string): T => {
   const value = document.getElementById(id);
@@ -12,8 +23,7 @@ const element = <T extends HTMLElement>(id: string): T => {
   return value as T;
 };
 const canvas = element<HTMLCanvasElement>("viewport");
-const select = (id: string) => element<HTMLSelectElement>(id);
-const input = (id: string) => element<HTMLInputElement>(id);
+
 const scene = new Scene();
 const camera = new PerspectiveCamera();
 camera.fovDegrees = 55;
@@ -40,14 +50,13 @@ let settingsFrame = 0;
 function resetCamera(): void {
   if (!cooked) return;
   const { center: c, radius: r } = cooked.framing;
-  const halfFov = Math.atan(Math.tan(camera.fovDegrees * Math.PI / 360) * Math.min(1, camera.aspect));
-  const distance = r / Math.sin(halfFov) * 1.12;
+  const halfFov = Math.atan(Math.tan((camera.fovDegrees * Math.PI) / 360) * Math.min(1, camera.aspect));
+  const distance = (r / Math.sin(halfFov)) * 1.12;
   camera.near = Math.max(0.01, r / 5000);
   camera.far = r * 20;
   orbit.minDistance = r / 1000;
   orbit.maxDistance = r * 15;
-  camera.position.set(c[0] + distance * 0.6, c[1] + distance * 0.5,
-    c[2] + distance * Math.sqrt(0.39));
+  camera.position.set(c[0] + distance * 0.6, c[1] + distance * 0.5, c[2] + distance * Math.sqrt(0.39));
   orbit.target.set(c[0], c[1], c[2]);
   camera.lookAt(orbit.target);
   orbit.reset();
@@ -67,65 +76,82 @@ function resize(): void {
 
 function applySettings(): void {
   if (!renderer || disposed) return;
-  const enabled = input("enabled").checked;
-  if (!enabled && select("view").value.startsWith("ao-")) {
-    select("view").value = RenderDebugView.AmbientOcclusion;
+  const enabled = ui.flag("enabled");
+  if (!enabled && ui.value("view").startsWith("ao-")) {
+    ui.set("view", RenderDebugView.AmbientOcclusion);
   }
-  for (const option of select("view").options) {
+  for (const option of ui.options("view")) {
     option.disabled = !enabled && option.value.startsWith("ao-");
   }
   renderer.setAmbientOcclusionSettings({
     enabled,
-    radiusMeters: Number(input("radius").value),
-    metersPerWorldUnit: Number(input("scale").value),
-    strength: Number(input("strength").value),
-    finalValuePower: Number(input("power").value),
-    quality: select("quality").value as "medium" | "high",
-    denoisePasses: Number(select("denoise").value) as 0 | 1 | 2 | 3,
+    radiusMeters: Number(ui.value("radius")),
+    metersPerWorldUnit: Number(ui.value("scale")),
+    strength: Number(ui.value("strength")),
+    finalValuePower: Number(ui.value("power")),
+    quality: ui.value("quality") as "medium" | "high",
+    denoisePasses: Number(ui.value("denoise")) as 0 | 1 | 2 | 3
   });
-  renderer.fsr3_enabled = input("temporal").checked;
-  renderer.temporal_jitter_enabled = input("temporal").checked;
-  renderer.render_debug_view = select("view").value as RenderDebugView;
-  element("hint").textContent = renderer.render_debug_view === RenderDebugView.None
-    ? "切换最终 AO 与完整画面，观察墙角、门框和地面接触处。"
-    : getRenderDebugViewStatus(renderer.render_debug_view).reason;
-  scene.physical_environment.setLightingDiagnostic(select("lighting").value as "all" | "diffuse-only", false);
+  renderer.fsr3_enabled = ui.flag("temporal");
+  renderer.temporal_jitter_enabled = ui.flag("temporal");
+  renderer.render_debug_view = ui.value("view") as RenderDebugView;
+  ui.text(
+    "hint",
+    renderer.render_debug_view === RenderDebugView.None
+      ? "切换最终 AO 与完整画面，观察墙角、门框和地面接触处。"
+      : getRenderDebugViewStatus(renderer.render_debug_view).reason
+  );
+  scene.physical_environment.setLightingDiagnostic(ui.value("lighting") as "all" | "diffuse-only", false);
   settingsFrame = renderer.frame_count;
 }
 
 function report() {
   return {
-    ready, disposed, failure,
+    ready,
+    disposed,
+    failure,
     source: "dungeon_warkarma.glb / offline cooked",
     sceneSource: cooked?.manifest.source ?? null,
     cook: cooked?.manifest.evidence ?? null,
     frame: renderer?.frame_count ?? 0,
     settingsFrame,
-    view: select("view").value,
+    view: ui.value("view"),
     viewport: { width: canvas.width, height: canvas.height, dpr: devicePixelRatio },
-    resolution: initialized && !disposed ? renderer?.resolutionEvidence() ?? null : null,
-    adapter: initialized ? renderer?.adapter_info ?? null : null,
-    capabilities: initialized ? renderer?.capabilities ?? null : null,
-    fixedExposure: Number(input("exposure").value),
-    temporal: initialized && !disposed ? renderer?.temporalHistoryEvidence() ?? null : null,
+    resolution: initialized && !disposed ? (renderer?.resolutionEvidence() ?? null) : null,
+    adapter: initialized ? (renderer?.adapter_info ?? null) : null,
+    capabilities: initialized ? (renderer?.capabilities ?? null) : null,
+    fixedExposure: Number(ui.value("exposure")),
+    temporal: initialized && !disposed ? (renderer?.temporalHistoryEvidence() ?? null) : null,
     camera: { position: camera.position.toArray(), target: orbit.target.toArray() },
     ao: renderer?.ambientOcclusionSettings ?? null,
-    refinement: initialized && !disposed ? renderer?.sceneRefinementEvidence(scene) ?? null : null,
-    diagnostics: renderer?{deviceLost:renderer.deviceLost,rejectedCallbacks:renderer.devtools.rejectedCallbacks}:null,
-    memory: initialized && !disposed ? renderer?.memoryEvidence() ?? null : null,
-    frames: renderer?readDevToolsFrames(renderer.devtools).filter(frame=>frame.context.rendererFrameIndex>settingsFrame+30):[],
+    refinement: initialized && !disposed ? (renderer?.sceneRefinementEvidence(scene) ?? null) : null,
+    diagnostics: renderer
+      ? { deviceLost: renderer.deviceLost, rejectedCallbacks: renderer.devtools.rejectedCallbacks }
+      : null,
+    memory: initialized && !disposed ? (renderer?.memoryEvidence() ?? null) : null,
+    frames: renderer
+      ? readDevToolsFrames(renderer.devtools).filter(
+          (frame) => frame.context.rendererFrameIndex > settingsFrame + 30
+        )
+      : []
   };
 }
 
 function status() {
-  return { ready, disposed, failure, frame: renderer?.frame_count ?? 0,
+  return {
+    ready,
+    disposed,
+    failure,
+    frame: renderer?.frame_count ?? 0,
     phase: element("phase").textContent,
-    refinement: initialized && !disposed ? renderer?.sceneRefinementEvidence(scene)?.phase : null };
+    refinement: initialized && !disposed ? renderer?.sceneRefinementEvidence(scene)?.phase : null
+  };
 }
 
 async function release(): Promise<void> {
-  return releasePromise ??= (async () => {
+  return (releasePromise ??= (async () => {
     disposed = true;
+    ui.dispose();
     ready = false;
     cancelAnimationFrame(raf);
     abort.abort();
@@ -141,17 +167,17 @@ async function release(): Promise<void> {
       renderer = undefined;
       element("phase").textContent = "已释放";
     }
-  })();
+  })());
 }
 
 function fail(error: unknown): void {
   if (disposed) return;
-  failure = error instanceof Error ? error.stack ?? error.message : String(error);
-  element("error").textContent = failure;
+  failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
+  ui.text("error", failure);
   element("phase").textContent = "失败";
   console.error(error);
   void release().catch((releaseError) => {
-    element("error").textContent += `\nRelease: ${String(releaseError)}`;
+    ui.text("error", ui.text("error") + `\nRelease: ${String(releaseError)}`);
     console.error(releaseError);
   });
 }
@@ -169,7 +195,9 @@ function frame(time: number): void {
       element("phase").textContent = "就绪 · 完整 Dungeon 场景";
     }
     raf = requestAnimationFrame(frame);
-  } catch (error) { fail(error); }
+  } catch (error) {
+    fail(error);
+  }
 }
 
 async function start(): Promise<void> {
@@ -187,9 +215,11 @@ async function start(): Promise<void> {
     renderScale: 1,
     ambientOcclusion: { enabled: true, quality: "high", denoisePasses: 1 },
     screenSpaceReflections: { enabled: false },
-    surfelGi: { enabled: false },
+    surfelGi: { enabled: false }
   });
-  initializing = renderer.initialize({ context }).then(() => { initialized = true; });
+  initializing = renderer.initialize({ context }).then(() => {
+    initialized = true;
+  });
   await initializing;
   if (disposed) return;
   renderer.fsr3_enabled = false;
@@ -198,12 +228,20 @@ async function start(): Promise<void> {
   renderer.temporal_jitter_enabled = false;
   renderer.bloom_enabled = false;
   renderer.devtools.setMode("off");
-  void mountDemoDevTools(renderer);
+  const disposeTools = await mountDemoDevTools(renderer);
+  ui.panel.onDispose(disposeTools);
   resize();
   applySettings();
-  loading = loadCookedScene(renderer, scene, new URL("/integrated/dungeon-warkarma-texture-compression/assets/cooked/", location.href).href,
-    abort.signal, (message) => { element("phase").textContent = message; },
-    dungeonResourceBudget(null).geometryCapacityBytes);
+  loading = loadCookedScene(
+    renderer,
+    scene,
+    new URL("/integrated/dungeon-warkarma-texture-compression/assets/cooked/", location.href).href,
+    abort.signal,
+    (message) => {
+      element("phase").textContent = message;
+    },
+    dungeonResourceBudget(null).geometryCapacityBytes
+  );
   cooked = await loading;
   if (disposed) return;
   resetCamera();
@@ -211,44 +249,90 @@ async function start(): Promise<void> {
   raf = requestAnimationFrame(frame);
 }
 
-for (const id of ["view", "enabled", "quality", "radius", "scale", "strength", "power", "denoise", "lighting", "temporal"]) {
-  element(id).addEventListener("change", () => { try { applySettings(); } catch (error) { fail(error); } });
+for (const id of [
+  "view",
+  "enabled",
+  "quality",
+  "radius",
+  "scale",
+  "strength",
+  "power",
+  "denoise",
+  "lighting",
+  "temporal"
+]) {
+  ui.onChange(id, () => {
+    try {
+      applySettings();
+    } catch (error) {
+      fail(error);
+    }
+  });
 }
-input("profile").addEventListener("change", () => {
-  const enabled = input("profile").checked;
-  if(renderer){renderer.devtools.selectProfile(prepareRendererProfile(renderer.devtools,{mode:"live",timestampEveryAttempts:1}));renderer.devtools.setMode(enabled?"live":"off");}
+ui.onChange("profile", () => {
+  const enabled = ui.flag("profile");
+  if (renderer) {
+    renderer.devtools.selectProfile(
+      prepareRendererProfile(renderer.devtools, { mode: "live", timestampEveryAttempts: 1 })
+    );
+    renderer.devtools.setMode(enabled ? "live" : "off");
+  }
   settingsFrame = renderer?.frame_count ?? 0;
 });
-element("reset").addEventListener("click", resetCamera);
-input("exposure").addEventListener("change", () => {
-  try { renderer?.setFixedExposure(Number(input("exposure").value)); } catch (error) { fail(error); }
+ui.onAction("reset", resetCamera);
+ui.onChange("exposure", () => {
+  try {
+    renderer?.setFixedExposure(Number(ui.value("exposure")));
+  } catch (error) {
+    fail(error);
+  }
 });
-element("dispose").addEventListener("click", () => {
+ui.onAction("dispose", () => {
   void release().catch((error) => {
     failure = `Release: ${String(error)}`;
-    element("error").textContent = failure;
+    ui.text("error", failure);
     console.error(error);
   });
 });
-element("capture").addEventListener("click", () => {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(report(), null, 2)], { type: "application/json" }));
+ui.watch("capture", () => ui.disable("capture", !ready));
+ui.onAction("capture", () => {
+  const url = URL.createObjectURL(
+    new Blob([JSON.stringify(report(), null, 2)], { type: "application/json" })
+  );
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = "xegtao-diagnostic.json";
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
-const refresh = window.setInterval(() => {
-  if (disposed) { clearInterval(refresh); return; }
-  const data = report();
-  element("metrics").textContent = JSON.stringify({ frame: data.frame, ao: data.ao,
-    refinement: data.refinement?.phase, diagnostics: data.diagnostics }, null, 2);
-}, 1000);
+const stopRefresh = ui.panel.onRefresh(
+  () => {
+    if (disposed) return;
+    const data = report();
+    ui.text(
+      "metrics",
+      JSON.stringify(
+        { frame: data.frame, ao: data.ao, refinement: data.refinement?.phase, diagnostics: data.diagnostics },
+        null,
+        2
+      )
+    );
+  },
+  { folder: ui.section("Diagnostics"), intervalMs: 1000 }
+);
 window.addEventListener("resize", resize);
-window.addEventListener("pagehide", () => { void release().catch(console.error); }, { once: true });
+window.addEventListener(
+  "pagehide",
+  () => {
+    void release().catch(console.error);
+  },
+  { once: true }
+);
 // Validation-only callback: pause RAF while diagnostics observe the real scene.
 // Algorithms and diagnostic pipelines remain in validation/, outside this example.
-async function inspect<T>(diagnostic: (renderer: Renderer, renderOnce: () => void, camera: PerspectiveCamera) => Promise<T>): Promise<T> {
+async function inspect<T>(
+  diagnostic: (renderer: Renderer, renderOnce: () => void, camera: PerspectiveCamera) => Promise<T>
+): Promise<T> {
   if (!renderer || !ready || disposed) throw new Error("AO diagnostics require a ready scene");
   cancelAnimationFrame(raf);
   try {
@@ -261,4 +345,8 @@ async function inspect<T>(diagnostic: (renderer: Renderer, renderOnce: () => voi
   }
 }
 Object.assign(window, { __aoLab: { report, status, dispose: release, inspect } });
-void start().catch(fail);
+void start()
+  .then(() => observeRendererControls(ui, () => renderer))
+  .catch(fail);
+
+window.addEventListener("pagehide", () => ui.dispose(), { once: true });

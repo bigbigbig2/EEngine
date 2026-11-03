@@ -34,6 +34,12 @@ examples/
 
 每个示例目录里的 `example.json` 只描述该示例本身（`id`/`title`/`description`/`tags`），不再有数字分类或全局排序字段。
 
+## 共享参数面板
+
+全部运行时示例统一使用 Tweakpane 的紧凑半透明面板。各示例的 `panel.ts` 只声明分组、控件和默认编辑值，公共样式、状态回读、刷新与销毁由 `shared/` 复用；Surfel GI 直接组合相同 host。详细诊断折叠时不采集完整报告，面板折叠或页面进入后台时停止刷新。引擎 DevTools 独立保留诊断与 Views，不放效果调参。
+
+新增示例与参数的接入约定见 [共享面板说明](shared/debug-panel.md)。`integrated/xegtao-lab` 也接入同一面板，继续使用完整 Dungeon 资产。
+
 ## 运行
 
 ```powershell
