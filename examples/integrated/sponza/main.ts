@@ -32,7 +32,7 @@ import { setupSssrControls } from "../../shared/sssr-controls.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { setupVsmControls, VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
 import { calendarSunDirection, formatSunDay, formatSunTime } from "../../shared/sun-calendar.ts";
-import { SPONZA_GI, SPONZA_RESOURCE_BUDGET, SPONZA_VIEWS } from "./preset.ts";
+import { SPONZA_GI, SPONZA_PRESENTATION_EV, SPONZA_RESOURCE_BUDGET, SPONZA_VIEWS } from "./preset.ts";
 import "./style.css";
 
 const element = <T extends HTMLElement = HTMLElement>(id: string): T => {
@@ -180,7 +180,8 @@ function liveReport() {
           bloom: active.bloom_enabled,
           debug: active.render_debug_view,
           autoExposure,
-          fixedExposure
+          fixedExposure,
+          presentationEv: Number(input("display-exposure").value)
         }
       : null,
     surfelGi: active?.surfelGiEvidence(scene) ?? null,
@@ -293,6 +294,21 @@ function syncEffects(): void {
   sssrControls.refresh();
   resetSamples();
 }
+function syncPresentationExposure(): void {
+  const ev = Number(input("display-exposure").value);
+  renderer?.setPresentationExposure(2 ** ev);
+  element("display-exposure-value").textContent = `${ev >= 0 ? "+" : ""}${ev.toFixed(2)} EV`;
+}
+
+function compareGi(mode: "all" | "direct-only" | "irradiance"): void {
+  input("gi").checked = true;
+  select("debug-view").value = "none";
+  if (renderer) renderer.render_debug_view = "none";
+  select("gi-debug").value = mode === "irradiance" ? "irradiance" : "off";
+  select("lighting-contribution").value = mode === "direct-only" ? "direct-only" : "all";
+  syncEffects();
+  applySun();
+}
 function applySun(): void {
   const position = input("sun-calendar").checked
     ? calendarSunDirection({
@@ -352,6 +368,8 @@ function restore(integrated: boolean): void {
   ] as const)
     input(id).value = String(value);
   renderer?.setSurfelGiSettings({ ...SPONZA_GI, enabled: integrated });
+  input("display-exposure").value = String(integrated ? SPONZA_PRESENTATION_EV : 0);
+  syncPresentationExposure();
   element("ao-reset").click();
   element("ssr-reset").click();
   element("vsm-reset").click();
@@ -554,6 +572,7 @@ async function start(): Promise<void> {
   renderer.setVsmSettings(VSM_DEMO_PRESET);
   renderer.devtools.setMode("off");
   syncEffects();
+  syncPresentationExposure();
   aoControls.apply();
   sssrControls.apply();
   vsmControls.sync();
@@ -653,9 +672,9 @@ function refresh(): void {
   if (closing) return;
   const s = liveReport(),
     r = renderer;
-  if (s.refinement?.phase === "view-settled")
-    setPhase("Current view settled / Surfel GI convergence remains finite");
-  else if (ready) setPhase("Offline scene published / refinement active");
+  if (s.refinement?.phase === "view-settled") setPhase("当前视角已就绪 · GI 持续更新");
+  else if (ready && s.frame === 0) setPhase("正在准备 GI / 阴影渲染管线");
+  else if (ready) setPhase("场景已显示 · 纹理与几何细化中");
   const mib = (value: number | undefined) =>
     value === undefined ? "--" : `${(value / 1024 ** 2).toFixed(1)} MiB`;
   const fmt = (value: { p50: number; p95: number } | null) =>
@@ -686,10 +705,15 @@ function refresh(): void {
     "scope/asset": "Pinned Khronos Sponza; all original primitives and materials",
     "scope/runtime": "Offline AVIF/exact products; runtime BC7/BC5/BC4 + VT",
     "scope/license": "CryEngine asset terms / Spark explicit local evaluation rights",
-    "scope/limitations": "Surfel GI bias/noise/convergence; no local shadows or full BLEND; no formal FPS claim"
+    "scope/limitations":
+      "Surfel GI bias/noise/convergence; no local shadows or full BLEND; no formal FPS claim"
   };
   for (const [key, value] of Object.entries(values)) cells.get(key)!.textContent = value;
-  element("elapsed").textContent = `${Math.round(s.elapsedMs / 1000)} s`;
+  const firstFrame = s.refinement?.firstCompletedAtMs;
+  element("elapsed").textContent =
+    firstFrame == null
+      ? `启动 ${Math.round(s.elapsedMs / 1000)} s`
+      : `首帧 ${((firstFrame - started) / 1000).toFixed(1)} s`;
   element("quick-fps").textContent = s.timing.submissionIntervalMs
     ? (1000 / s.timing.submissionIntervalMs.p50).toFixed(1)
     : "--";
@@ -748,6 +772,12 @@ for (const id of [
   });
 element("restore-bistro").addEventListener("click", () => restore(false));
 element("restore-integrated").addEventListener("click", () => restore(true));
+element("gi-compare-final").addEventListener("click", () => compareGi("all"));
+element("gi-compare-direct").addEventListener("click", () => compareGi("direct-only"));
+element("gi-compare-indirect").addEventListener("click", () => compareGi("irradiance"));
+input("display-exposure").value = String(SPONZA_PRESENTATION_EV);
+input("display-exposure").addEventListener("input", syncPresentationExposure);
+syncPresentationExposure();
 element("viewpoint").addEventListener("change", () => viewpoint(select("viewpoint").value));
 element("frame-scene").addEventListener("click", () => {
   select("viewpoint").value = "overview";

@@ -103,7 +103,6 @@ export async function replaySurfelIntegrate(device, world) {
     device.queue.writeBuffer(frame, 0, params);
     const source = surfelIntegrateWgsl(
       layout,
-      owner.query.plan,
       state.grid.cascades,
       owner.materials.source,
       owner.materials.virtualTextures,

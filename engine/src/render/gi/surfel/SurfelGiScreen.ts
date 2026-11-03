@@ -102,16 +102,18 @@ export class SurfelGiScreen {
       label: "SurfelGI/full-resolution resolve",
       code: surfelResolveWgsl(pool.layout, grid.cascades, product)
     });
-    const findPipeline = await device.createComputePipelineAsync({
-      label: "SurfelGI/find missing",
-      layout: device.createPipelineLayout({ bindGroupLayouts: [geometryLayout, findLayout] }),
-      compute: { module: findModule, entryPoint: "surfel_find_missing" }
-    });
-    const resolvePipeline = await device.createComputePipelineAsync({
-      label: "SurfelGI/full-resolution resolve",
-      layout: device.createPipelineLayout({ bindGroupLayouts: [geometryLayout, resolveLayout] }),
-      compute: { module: resolveModule, entryPoint: "surfel_resolve" }
-    });
+    const [findPipeline, resolvePipeline] = await Promise.all([
+      device.createComputePipelineAsync({
+        label: "SurfelGI/find missing",
+        layout: device.createPipelineLayout({ bindGroupLayouts: [geometryLayout, findLayout] }),
+        compute: { module: findModule, entryPoint: "surfel_find_missing" }
+      }),
+      device.createComputePipelineAsync({
+        label: "SurfelGI/full-resolution resolve",
+        layout: device.createPipelineLayout({ bindGroupLayouts: [geometryLayout, resolveLayout] }),
+        compute: { module: resolveModule, entryPoint: "surfel_resolve" }
+      })
+    ]);
     const allocated: (GPUBuffer | GPUTexture)[] = [];
     try {
       const frame = device.createBuffer({

@@ -177,7 +177,7 @@ export async function runSurfelGiInlineGpu(device) {
 @group(0) @binding(8) var<storage, read> material_directory: array<vec4u>;
 fn native_material_constant(base: u32, slot: u32) -> f32 { return material_constants[base + slot]; }
 ${material.source}
-${worldRayInlineWgsl(scene.plan)}
+${worldRayInlineWgsl()}
 ${SURFEL_SAMPLING_WGSL}
 ${SURFEL_MSME_WGSL}
 ${SURFEL_RADIAL_DEPTH_WGSL}

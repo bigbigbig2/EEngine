@@ -1,5 +1,8 @@
 /** Captured-publication indices remain full u32, never VisibilityKey identities. */
 export const WORLD_RAY_ABI = Object.freeze({
+  // Builder-owned TLAS offsets keep traversal independent of scene capacity.
+  // Relocated BLAS views instead get their offsets from the scene directory.
+  bvhHeader: Object.freeze({ stride: 64, nodes: 9, references: 10, payload: 11 }),
   node: Object.freeze({ stride: 64 }),
   links: Object.freeze({ stride: 8 }),
   ray: Object.freeze({ stride: 32, originTMin: 0, directionTMax: 16 }),

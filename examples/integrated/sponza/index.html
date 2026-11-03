@@ -71,7 +71,9 @@
           <div title="Synchronous render() call only; excludes async resumes and preparation callbacks">
             <span>Render call P50</span><strong id="quick-cpu">--</strong>
           </div>
-          <div title="Complete command GPU span, including Surfel GI/query work, copy and clear; not wall FPS">
+          <div
+            title="Complete command GPU span, including Surfel GI/query work, copy and clear; not wall FPS"
+          >
             <span>GPU command P50</span><strong id="quick-gpu">--</strong>
           </div>
         </div>
@@ -124,11 +126,21 @@
                 </select></label
               >
               <p class="note">
-                Balanced Surfel GI uses persistent world samples and full-resolution resolve. Multi-bounce
-                reuses previous-frame irradiance. Quality and thermal performance remain under validation.
+                GI 计算天空遮挡和间接反弹。对比「仅直射光」与「完整光照」可观察反弹贡献； 关闭 GI
+                会恢复环境贴图照明，画面不一定更暗。
               </p>
+              <div class="vsm-actions" role="group" aria-label="GI 光照对比">
+                <button id="gi-compare-direct" class="text-button">仅直射光</button>
+                <button id="gi-compare-final" class="text-button">完整光照</button>
+                <button id="gi-compare-indirect" class="text-button">间接光视图</button>
+              </div>
               <output id="gi-state">Preparing Surfel GI</output>
             </div>
+            <label class="control"
+              >显示曝光<output id="display-exposure-value">+1.00 EV</output
+              ><input id="display-exposure" type="range" min="-2" max="3" step="0.25" value="1"
+            /></label>
+            <p class="note">实时调整暗部可见度；不改变光源能量或 GI 计算，不重新加载场景。</p>
             <div class="vsm-actions">
               <button id="restore-bistro" class="text-button">Restore Bistro (GI off)</button
               ><button id="restore-integrated" class="text-button">Restore Integrated</button>
@@ -769,7 +781,8 @@
           <summary>Material / current scope</summary>
           <div class="section-body">
             <p class="limitation">
-              Original Sponza materials. Surfel GI quality/convergence remains limited; no three.js light probes.
+              Original Sponza materials. Surfel GI quality/convergence remains limited; no three.js light
+              probes.
             </p>
             <p class="limitation" id="importer-note">
               Pinned Khronos Sponza: 262,267 triangles / 25 materials / 69 source images.

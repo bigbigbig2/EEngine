@@ -10,6 +10,9 @@ Multi-bounce is on by default, matching the Balanced preset, and can be disabled
 separately; no old Gather or SCGI branch exists. Startup controls and Restore
 Integrated both use the same preset instead of overriding it with HTML defaults.
 No material overrides, substitute meshes, baked light probes or extra lights.
+The integrated display preset adds +1 EV after HDR reconstruction; physical
+lights, GI transport and the fixed exposure 5 remain the same. The live display
+exposure slider does not reload assets, reset GI or compile another pipeline.
 
 ## Run And Prepare
 
@@ -56,6 +59,7 @@ successful Vite build alone is not a runnable redistribution license.
   are selectable. Model transforms and source scale are unchanged.
 - Restore Bistro disables GI; Restore Integrated restores Balanced world GI,
   including multi-bounce. Both use the same Renderer and shared effect settings/controllers.
+  Bistro restores display compensation to 0 EV; Integrated restores +1 EV.
   Startup exposure remains the renderer-lifetime choice; restore does not
   silently replace an explicitly selected auto/fixed exposure configuration.
 - Pause/step uses real submit notifications, including async Surfel GI preparation.
@@ -64,6 +68,30 @@ successful Vite build alone is not a runnable redistribution license.
   closes source leases, releases model handles and destroys the device owners.
 - `window.sponzaDemo` exposes report/release/paused stepping/camera actions for
   independent validation; it does not select GPU work from readback.
+- The GI section compares direct-only, complete lighting and resolved indirect
+  light at the same display exposure. Turning GI off instead restores diffuse
+  environment IBL, so that toggle is not an indirect-light subtraction test.
+- Startup status distinguishes pipeline preparation, a displayed refining scene
+  and a settled view. The displayed first-frame duration stops increasing after
+  the first completed frame; it is separate from later texture refinement.
+
+## Startup Pipeline Reuse
+
+WorldRay BVH finalization publishes node/reference/payload offsets in the
+existing hierarchy header. Inline tracing reads that captured publication
+instead of specializing its shader for each TLAS capacity. Geometry refinement
+therefore rebinds the current scene without recompiling the 160 kB GI integrator
+for two changed offsets. Find and resolve pipelines also prepare concurrently.
+Sampling, guiding, radial visibility, material evaluation and full-resolution
+resolve retain the Balanced preset.
+
+On the local desktop development page at 929×861, one instrumented comparison
+recorded 10 integrator compilations before this fix and 1 after it. The initial
+view settled at about 93 s before; afterward it first settled at about 35 s,
+with subsequent texture demand settling at about 45 s. First output still took
+about 19 s, including the remaining roughly 7 s integrator compilation. These
+are local startup observations, not cold-cache, thermal, FPS or 1080p acceptance.
+The +1 EV display adjustment is separate from the pipeline reuse optimization.
 
 ## Cost And Limits
 

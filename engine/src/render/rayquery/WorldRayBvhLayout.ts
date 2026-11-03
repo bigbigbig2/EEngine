@@ -16,7 +16,7 @@ export function planWorldRayBvh(limits: WorldRayBufferLimits, primitiveCapacity:
     scanCounts.push(Math.ceil(scanCounts[scanCounts.length - 1]! / WORLD_RAY_BVH_WORKGROUP_SIZE));
   }
   const hierarchy = planWorldRayArena(limits, [
-    ["header", 16, 4],
+    ["header", 1, WORLD_RAY_ABI.bvhHeader.stride],
     ["nodes", nodes, WORLD_RAY_ABI.node.stride],
     ["links", nodes, WORLD_RAY_ABI.links.stride],
     ["references", primitiveCapacity, 4]

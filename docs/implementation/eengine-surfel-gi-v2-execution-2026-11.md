@@ -7,6 +7,12 @@ verifies:
     - engine/src/render/assets/surfel-gi/source.json
     - engine/src/render/assets/surfel-gi/LICENSE.webgiya.txt
     - engine/src/render/gi
+    - engine/src/render/rayquery/WorldRayAbi.ts
+    - engine/src/render/rayquery/WorldRayBvhLayout.ts
+    - engine/src/shaders/world_ray_bvh.ts
+    - engine/src/shaders/world_ray_inline.ts
+    - engine/src/shaders/surfel_integrate.ts
+    - examples/integrated/sponza
     - engine/src/render/program
     - engine/src/render/surface/NativeSurface.ts
     - engine/src/gpu/GpuAuthoredEnvironment.ts
@@ -266,3 +272,14 @@ shard run：Dungeon798instances/25materials、active926/GI15040/probe231/sun2480
 ### 用户范围纠正
 
 2026-11-03用户明确不需要手机适配。删除Surfel GI示例的移动端media query及smoke竖屏截图/断言；后续仅桌面横屏、1080p目标。之前竖屏图只是多余UI检查，不涉及GI算法、分辨率或采样质量降档。
+
+### 2026-11-03：Sponza 启动重复编译修复
+
+本地浏览器逐次截取实际 pipeline 源码后确认：几何逐步发布时，积分 WGSL 仅 TLAS references/payload 两个常量偏移变化，却导致整段约 160 kB 积分 shader 每次重新编译。一次基线记录 10 次，每次约 6–7 s；不是持续低 FPS 或下载耗时能单独解释的问题。
+
+- Local publication glue：BVH finalize 在既有 64 B header 的保留字中发布 nodes/references/payload 三个偏移。inline traversal 读取当前不可变 publication；移除 shader generator 的 scene-plan 参数并迁移生产与直接 oracle 调用方，积分 pipeline 复用现有 device cache。未修改 donor 采样、guiding、MSME、radial、hit/material 或 trace 域。
+- Cost Card：不新增 GPU 分配、binding、ray、pass 或 submit；BVH finalize 增加 3 个 u32 store，traversal 读取已绑定 header 的 3 个偏移字段。CPU/cache 避免为仅数据变化生成和编译不同的完整积分程序。Find/Resolve 两个独立 pipeline 同时准备。
+- 真实 GPU 回归：`surfel-gi-inline` 通过 producer→TLAS/BLAS→hit/material、pin 积分逐状态对比及 stack spill。新增同一 tracing pipeline 消费容量 40/64、相同 40-leaf 树但不同 references/payload 布局的检查，hot/storage 两种栈均命中正确，无 GPU/page errors。
+- 真实页面：929×861、原场景/相机、scale 1、完整 Balanced 与 VSM/Ultra AO/SSSR/FSR3。原基线约 93 s 首次 view-settled；修复后首次约 35 s，后续零星 texture demand 到约 45 s；积分编译 10→1。首次出图仍约 19 s，单次积分编译仍约 7 s。非 cold-cache/thermal/1080p 或稳态 FPS 资格。
+- GI 画面检查：覆盖视图大部分有效；关 GI 会恢复天空 IBL，不能据此期待关后必然更暗。示例增加 direct-only/完整/间接光对比与实时显示曝光，Integrated 默认 +1 EV、Bistro 0 EV，仅修改显示映射。0 EV 的回查保留既有输运效果；不把整体提亮称为 GI 算法精度改善。
+- 验证：engine typecheck / fresh build:test、Sponza typecheck / build、6 项直接 example 测试通过；当前页面对比与曝光切换无 reload、无新增积分编译、无 GPU errors。本地报告在 `.local/sponza-startup-optimization/`；先前完整模块性能/画质资格边界保持原记录。

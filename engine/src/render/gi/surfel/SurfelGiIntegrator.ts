@@ -129,7 +129,6 @@ export class SurfelGiIntegrator {
       const entries = [traceEntries, cacheEntries, lightEntries, materials.layoutEntries];
       const code = surfelIntegrateWgsl(
         pool.layout,
-        scene.plan,
         grid.cascades,
         materials.source,
         materials.virtualTextures,

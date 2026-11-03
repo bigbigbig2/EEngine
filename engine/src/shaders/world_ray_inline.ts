@@ -26,13 +26,12 @@
  */
 import { worldRaySourceWgsl } from "./world_ray_geometry.js";
 import { WORLD_RAY_INTERSECTION_WGSL } from "./world_ray_intersection.js";
-import { WORLD_RAY_ABI_WGSL } from "../render/rayquery/WorldRayAbi.js";
-import type { WorldRayBvhPlan } from "../render/rayquery/WorldRayBvhLayout.js";
+import { WORLD_RAY_ABI, WORLD_RAY_ABI_WGSL } from "../render/rayquery/WorldRayAbi.js";
 
 /** One invocation owns a complete ray and its checked stack. The caller can
  * issue successive queries inside a Surfel's sequential guiding sample loop.
  * Metadata and AS pages are immutable scene publications, never visible lists. */
-export function worldRayInlineWgsl(plan: WorldRayBvhPlan, coverage = false, workgroupLanes = 0): string {
+export function worldRayInlineWgsl(coverage = false, workgroupLanes = 0): string {
   if (workgroupLanes !== 0 && workgroupLanes !== 32) {
     throw new RangeError("Inline WorldRay hot stack requires the explicit 32-lane integration workgroup");
   }
@@ -162,7 +161,7 @@ fn worldRayClosest(ray: WorldRay, lane: u32, shadow: bool) -> WorldRayResult {
   }
   var top = true;
   var node = world_ray_top[1];
-  var nodes = ${plan.hierarchy.ranges.nodes!.offset / 4}u;
+  var nodes = world_ray_top[${WORLD_RAY_ABI.bvhHeader.nodes}u];
   var count = world_ray_top[0];
   var slot = 0xffffffffu;
   var descriptor = 0u;
@@ -183,7 +182,7 @@ fn worldRayClosest(ray: WorldRay, lane: u32, shadow: bool) -> WorldRayResult {
     }
     if (node == 0xfffffffeu) {
       top = true;
-      nodes = ${plan.hierarchy.ranges.nodes!.offset / 4}u;
+      nodes = world_ray_top[${WORLD_RAY_ABI.bvhHeader.nodes}u];
       count = world_ray_top[0];
       origin = ray.origin;
       direction = ray.direction;
@@ -233,8 +232,8 @@ fn worldRayClosest(ray: WorldRay, lane: u32, shadow: bool) -> WorldRayResult {
         result.status = 5u;
         break;
       }
-      let pair = world_ray_top[${plan.hierarchy.ranges.references!.offset / 4}u + primitive];
-      let leaf = ${plan.hierarchy.bytes / 4}u + pair * 4u;
+      let pair = world_ray_top[world_ray_top[${WORLD_RAY_ABI.bvhHeader.references}u] + primitive];
+      let leaf = world_ray_top[${WORLD_RAY_ABI.bvhHeader.payload}u] + pair * 4u;
       if (leaf + 4u > arrayLength(&world_ray_top)) {
         result.status = 5u;
         break;

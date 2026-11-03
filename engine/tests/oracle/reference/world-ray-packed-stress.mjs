@@ -109,7 +109,7 @@ export async function stressWorldRayPacked({ device, graphics, products, materia
     const code = `
 fn native_material_constant(base: u32, slot: u32) -> f32 { return 0.0; }
 ${material.source}
-${worldRayInlineWgsl(scene.plan, false, 32)}
+${worldRayInlineWgsl(false, 32)}
 @group(0) @binding(5) var<storage, read_write> output: array<vec4u>;
 @compute @workgroup_size(32)
 fn main(@builtin(global_invocation_id) id: vec3u) {

@@ -1,5 +1,4 @@
 import { surfelGiPoolWgsl, type SurfelGiPoolLayout } from "../render/gi/surfel/SurfelGiPool.js";
-import type { WorldRayBvhPlan } from "../render/rayquery/WorldRayBvhLayout.js";
 import { worldRayInlineWgsl } from "./world_ray_inline.js";
 import { SURFEL_SAMPLING_WGSL } from "./surfel_sampling.js";
 import { SURFEL_MSME_WGSL } from "./surfel_msme.js";
@@ -12,7 +11,6 @@ import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
 
 export function surfelIntegrateWgsl(
   pool: SurfelGiPoolLayout,
-  top: WorldRayBvhPlan,
   cascades: number,
   materialSource: string,
   virtualTextures: boolean,
@@ -66,7 +64,7 @@ fn surfel_material_route(slot: u32) -> vec4u {
 }
 ${virtualTextures ? VIRTUAL_TEXTURE_FEEDBACK_WGSL : ""}
 ${materialSource}
-${worldRayInlineWgsl(top, true, 32)}
+${worldRayInlineWgsl(true, 32)}
 ${sampling}
 var<workgroup> surfel_guiding_workgroup: array<SurfelGuiding, 32>;
 ${SURFEL_MSME_WGSL}

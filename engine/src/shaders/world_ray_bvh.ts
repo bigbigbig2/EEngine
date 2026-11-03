@@ -3,6 +3,7 @@ import {
   WORLD_RAY_BVH_WORKGROUP_SIZE as W,
   type WorldRayBvhPlan
 } from "../render/rayquery/WorldRayBvhLayout.js";
+import { WORLD_RAY_ABI } from "../render/rayquery/WorldRayAbi.js";
 
 /* Altered WGSL adaptation of RadeonRays c8890b96b1f976bedd2cd280cc170dff5d655e0a:
  * dx/kernels/build_hlbvh_fallback.hlsl ExpandBits, CalculateMortonCode,
@@ -511,6 +512,9 @@ fn finalize() {
   hierarchy[3] = atomicLoad(&scratch[S_control + 1u]);
   hierarchy[5] = select(hierarchy[5] + 1u, 0u, atomicLoad(&scratch[S_input + 1u]) == 3u);
   hierarchy[8] = atomicLoad(&scratch[S_input + 1u]);
+  hierarchy[${WORLD_RAY_ABI.bvhHeader.nodes}] = H_NODES;
+  hierarchy[${WORLD_RAY_ABI.bvhHeader.references}] = ${h.references!.offset / 4}u;
+  hierarchy[${WORLD_RAY_ABI.bvhHeader.payload}] = ${plan.hierarchy.bytes / 4}u;
 }
 `;
 }

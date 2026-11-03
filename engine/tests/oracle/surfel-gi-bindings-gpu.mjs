@@ -244,7 +244,7 @@ fn material_route(slot: u32) -> vec4u {
 }
 ${plan.virtualTextures ? VIRTUAL_TEXTURE_FEEDBACK_WGSL : ""}
 ${plan.source}
-${worldRayInlineWgsl(planWorldRayBvh(device.limits, 1))}
+${worldRayInlineWgsl()}
 ${SURFEL_SAMPLING_WGSL}
 ${SURFEL_MSME_WGSL}
 ${SURFEL_RADIAL_DEPTH_WGSL}

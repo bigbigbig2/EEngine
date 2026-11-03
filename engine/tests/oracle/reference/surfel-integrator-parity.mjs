@@ -86,7 +86,7 @@ fn native_material_constant(base: u32, slot: u32) -> f32 {
   return bitcast<f32>(world_ray_directory[world_ray_directory[4] + base + slot]);
 }
 ${material.source}
-${worldRayInlineWgsl(scene.plan, true)}
+${worldRayInlineWgsl(true)}
 fn bvhIntersectFirstHit(ray: Ray) -> DonorHit {
   let wr = WorldRay(ray.origin, 0.0, ray.direction, 3.402823466e38);
   let hit = worldRayClosest(wr, instanceIndex, false);

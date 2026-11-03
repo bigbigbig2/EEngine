@@ -5,6 +5,9 @@ export const SPONZA_CENTER = [-0.484151390183456, 5.211963168697533, -0.30952442
 // Complete donor core at the shared Balanced working-set capacity.
 export const SPONZA_GI = surfelGiSettings(SURFEL_GI_PRESETS.balanced);
 
+// Display adjustment only: the physical lighting and GI transport stay linear.
+export const SPONZA_PRESENTATION_EV = 1;
+
 export const SPONZA_RESOURCE_BUDGET = Object.freeze({
   geometryCapacityBytes: 512 * 1024 ** 2,
   metadataBytes: 32 * 1024 ** 2,
