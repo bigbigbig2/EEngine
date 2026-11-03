@@ -114,80 +114,129 @@ export function writeReleaseLocators(rows: readonly ReleaseLocator[]): Uint8Arra
   return bytes;
 }
 
-export function readReleaseLocators(bytes: Uint8Array, prefix: string): ReleaseLocator[] {
-  if (bytes.length < headerBytes || bytes.length > 512 * 1024 || !/^[a-f0-9]{2}$/.test(prefix)) {
-    throw new Error("Invalid locator page extent/prefix");
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (
-    view.getUint32(0, true) !== 0x434c454f ||
-    view.getUint32(4, true) !== 1 ||
-    bytes.subarray(16, 32).some(Boolean)
-  ) {
-    throw new Error("Invalid locator page header");
-  }
-  const count = view.getUint32(8, true),
-    objects = view.getUint32(12, true);
-  if (
-    !count ||
-    count > 4096 ||
-    !objects ||
-    objects > count ||
-    bytes.length !== headerBytes + objects * shardBytes + count * recordBytes
-  ) {
-    throw new Error("Invalid locator table capacity");
-  }
-  const shards: { uri: string; size: bigint }[] = [];
-  let previous = "";
-  for (let index = 0; index < objects; index++) {
-    const at = headerBytes + index * shardBytes;
-    const id = hex(bytes.subarray(at, at + 32)),
-      size = view.getBigUint64(at + 32, true);
-    if (id <= previous || size < 1n) {
-      throw new Error("Invalid/unsorted shard table");
+/** Validated immutable CPU table. Retains fixed records, not thousands of JS
+ * objects. Lookup decodes one row; all rows are validated before any lookup. */
+export class ReleaseLocatorPage {
+  readonly #bytes: Uint8Array;
+  readonly #view: DataView;
+  readonly #recordsBegin: number;
+  readonly count: number;
+  readonly retainedBytes: number;
+
+  constructor(input: Uint8Array, prefix: string) {
+    if (input.length < headerBytes || input.length > 512 * 1024 || !/^[a-f0-9]{2}$/.test(prefix)) {
+      throw new Error("Invalid locator page extent/prefix");
     }
-    previous = id;
-    shards.push({ uri: `shards/${id}.oepack`, size });
-  }
-  const rows: ReleaseLocator[] = [];
-  previous = "";
-  for (let index = 0; index < count; index++) {
-    const at = headerBytes + objects * shardBytes + index * recordBytes;
-    const id = hex(bytes.subarray(at, at + 32));
-    const offset = view.getBigUint64(at + 32, true),
-      shard = shards[view.getUint32(at + 40, true)];
-    const size = view.getUint32(at + 44, true),
-      decoded = view.getUint32(at + 48, true);
-    const mask = view.getUint32(at + 52, true),
-      kind = releaseKinds[view.getUint16(at + 56, true)];
-    const priority = bytes[at + 58]!;
+    const bytes = (this.#bytes = new Uint8Array(input));
+    const view = (this.#view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength));
     if (
-      !id.startsWith(prefix) ||
-      id <= previous ||
-      !shard ||
-      !size ||
-      size > 64 * 1024 ** 2 ||
-      offset + BigInt(size) > shard.size ||
-      !kind ||
-      !(mask & (1 << releaseKinds.indexOf(kind))) ||
-      mask >>> releaseKinds.length ||
-      priority > 1 ||
-      bytes.subarray(at + 59, at + 64).some(Boolean)
+      view.getUint32(0, true) !== 0x434c454f ||
+      view.getUint32(4, true) !== 1 ||
+      bytes.subarray(16, 32).some(Boolean)
     ) {
-      throw new Error("Invalid release locator record");
+      throw new Error("Invalid locator page header");
     }
-    rows.push({
-      id,
-      bytes: size,
-      decodedBytes: decoded,
-      uri: shard.uri,
-      offset: String(offset),
-      objectBytes: String(shard.size),
-      kind,
-      kinds: releaseKinds.filter((_, bit) => mask & (1 << bit)),
-      priority: priority as 0 | 1
-    });
-    previous = id;
+    const count = (this.count = view.getUint32(8, true));
+    const objects = view.getUint32(12, true);
+    if (
+      !count ||
+      count > 4096 ||
+      !objects ||
+      objects > count ||
+      bytes.length !== headerBytes + objects * shardBytes + count * recordBytes
+    ) {
+      throw new Error("Invalid locator table capacity");
+    }
+    this.#recordsBegin = headerBytes + objects * shardBytes;
+    // Covers the table/views, cache entry and prefix without per-record objects.
+    this.retainedBytes = bytes.byteLength + 512;
+    for (let index = 0; index < objects; index++) {
+      const at = headerBytes + index * shardBytes;
+      if (
+        (index > 0 && compareHash(bytes, at - shardBytes, bytes, at) >= 0) ||
+        view.getBigUint64(at + 32, true) < 1n
+      ) {
+        throw new Error("Invalid/unsorted shard table");
+      }
+    }
+    const prefixByte = Number.parseInt(prefix, 16);
+    for (let index = 0; index < count; index++) {
+      const at = this.#recordsBegin + index * recordBytes;
+      const shard = view.getUint32(at + 40, true);
+      const size = view.getUint32(at + 44, true);
+      const mask = view.getUint32(at + 52, true);
+      const kind = view.getUint16(at + 56, true);
+      if (
+        bytes[at] !== prefixByte ||
+        (index > 0 && compareHash(bytes, at - recordBytes, bytes, at) >= 0) ||
+        shard >= objects ||
+        !size ||
+        size > 64 * 1024 ** 2 ||
+        view.getBigUint64(at + 32, true) + BigInt(size) >
+          view.getBigUint64(headerBytes + shard * shardBytes + 32, true) ||
+        kind >= releaseKinds.length ||
+        !(mask & (1 << kind)) ||
+        mask >>> releaseKinds.length ||
+        bytes[at + 58]! > 1 ||
+        bytes.subarray(at + 59, at + 64).some(Boolean)
+      ) {
+        throw new Error("Invalid release locator record");
+      }
+    }
   }
-  return rows;
+
+  get(id: string): ReleaseLocator | undefined {
+    const hash = hashBytes(id);
+    let low = 0;
+    let high = this.count;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      const order = compareHash(this.#bytes, this.#recordsBegin + middle * recordBytes, hash, 0);
+      if (order < 0) {
+        low = middle + 1;
+      } else if (order > 0) {
+        high = middle;
+      } else {
+        return this.at(middle);
+      }
+    }
+    return undefined;
+  }
+
+  at(index: number): ReleaseLocator {
+    if (!Number.isInteger(index) || index < 0 || index >= this.count) {
+      throw new RangeError("Locator row is out of bounds");
+    }
+    const bytes = this.#bytes;
+    const view = this.#view;
+    const at = this.#recordsBegin + index * recordBytes;
+    const shard = headerBytes + view.getUint32(at + 40, true) * shardBytes;
+    const mask = view.getUint32(at + 52, true);
+    return {
+      id: hex(bytes.subarray(at, at + 32)),
+      bytes: view.getUint32(at + 44, true),
+      decodedBytes: view.getUint32(at + 48, true),
+      uri: `shards/${hex(bytes.subarray(shard, shard + 32))}.oepack`,
+      offset: String(view.getBigUint64(at + 32, true)),
+      objectBytes: String(view.getBigUint64(shard + 32, true)),
+      kind: releaseKinds[view.getUint16(at + 56, true)]!,
+      kinds: releaseKinds.filter((_, bit) => mask & (1 << bit)),
+      priority: bytes[at + 58] as 0 | 1
+    };
+  }
+}
+
+function compareHash(a: Uint8Array, aOffset: number, b: Uint8Array, bOffset: number): number {
+  for (let index = 0; index < 32; index++) {
+    const difference = a[aOffset + index]! - b[bOffset + index]!;
+    if (difference !== 0) {
+      return difference;
+    }
+  }
+  return 0;
+}
+
+export function readReleaseLocators(bytes: Uint8Array, prefix: string): ReleaseLocator[] {
+  const page = new ReleaseLocatorPage(bytes, prefix);
+  return Array.from({ length: page.count }, (_, index) => page.at(index));
 }

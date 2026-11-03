@@ -921,3 +921,37 @@ fresh test build、engine typecheck、validation完整tsc、engine production bu
 
 
 提交前补充：Model编译现在显式校验并消费Prototype `materialSlot`，相同slot出现不同concrete binding立即拒绝；既有正常Model字节不变，`slot-contracts.log`9/9通过。纯Geometry Provider的implicit manifest负断言及Image冷trace/缓存诊断`review-direct-contracts.log`4/4通过。观察lab不在默认validation tsconfig include中，因此额外将其加入同一tsconfig构建Program，`observer-typecheck-final.log`通过；同时修其历史错误类型导入并把UI入口改成release.json。最初临时ts host用相对config路径导致WebGPU ambient types解析失败的日志保留，不冒充源码失败或跳过类型验证。文档链接/frontmatter检查通过。用户原有未跟踪`prototypes/`保持原样，不纳入提交。
+
+## 22. Bistro Loader 后续单元（2026-11-03）
+
+用户授权优化 locator 重读及串行加载链，完整场景/材质效果不变、SCGI off。本单元不改 pipeline 编译并发、IO 四 credit、8 MiB locator 预算或 cell 发布原子性，不 recook/repack。Local integration：复用现有 OELC sorted fixed-record 格式与同一校验规则，改为紧凑验证后页查找；复用既有 16-block/8 MiB activation window 及 readMany，窗口内依赖准备与 payload 读取重叠。无新算法移植或外部依赖。
+
+Cost Card（实施前）：删除每页全 record Map/string/object 常驻展开，保留认证 binary、共享 shard 表，按需二分查找/解码；GPU bytes/ALU/samples/dispatch/submit 新增均为 0。CPU cold lookup 为 O(log N) hash 比较及一条记录解码；retained budget 保持 8 MiB，binary+shard 元数据明确计费。Bistro 256 页 binary 合计 1.70 MiB，对比旧 *8 计费 13.60 MiB；0/50/100% 重读消除对应固定诊断样本约 4571/2414/256 次 locator 请求，不承诺相同 wall 收益。模型窗口只重叠既有有界依赖，保留 IO=4、encoded<=64 MiB、payload window<=8 MiB；新增同时活跃模型任务<=16，失败必须等待窗口 drain 后释放引用，禁止半 cell publish。相较 sequential 必须验证峰值、abort/retry、共享 model/material reader、close 零 owner。
+
+实施完成：
+
+- `ReleaseLocatorPage` 复用原 OELC ABI、完整校验全部 shard/record（排序、prefix、u64 extent、kind mask、reserved、priority），持有独立 binary 副本；按需二分解码一条 locator，不常驻 per-record Map/URI/string/object。离线 `readReleaseLocators()` 复用同一 validator 后遍历，writer/planner 与 runtime 无第二套校验/格式。缓存按 binary bytes+512B 页/容器估算计费，保持 8MiB，并将命中刷新为 LRU；不是 measured JS heap。
+- `AssetRelease.readMany` 在原 <=64 blobs / <=8MiB 中先解析位置、合并严格相邻 Range，保留每 blob SHA 验证，使用原 IO 四 credit 调度有界请求前沿，不 overfetch、整 shard 下载或无界预取。任何失败取消本批非共享 Range 并等待 drain，所有认证成功后才返回 map/observer event；调用者不能撤销共享 locator waiter 或别的 batch。
+- `activateCell` 仍逐 cell 原子发布，原16-block窗口内先批量读取未加载的 Model Product，和 instance payload 并行；再准备至多16个模型依赖，按原 block 顺序建立 InstanceSets。窗口 allSettled 后统一检查、失败 rollback，保留 source ID/transform/flags、material/geometry 引用与 epoch 检查。**不增加** IO credit；这里是使用既有16-block前沿消除 model 逐个 await，不是无限加并发。Model JSON 在单独 readMany 内<=16x256KiB=4MiB，instance payload<=8MiB，两个完成 payload 合计上界12MiB（旧约8MiB+单个256KiB）；并发模型所需源 metadata 仍受原geometry/image各64MiB预算。以上额外短期存活成本明确，不称为零内存税。
+
+架构复查：保持唯一 release source/ModelAsset/ScenePublication/GPU owners；无新 GPU 缓存/submit/readback、无生产 A/B/fallback、无格式更改或 recook。紧凑查找以 O(log N) CPU 比较/单行解码换掉反复 I/O/全页对象展开，0%消除重读场景保留这项lookup税但省常驻展开；容量仍允许真实 LRU 淘汰。错误、共享取消、关闭、失败重试、retirement drain 都有直接回归。没有把 future native compile 提前实现到本单元。
+
+验证：fresh `node tools/test-build.mjs`及identity核对通过；examples完整tsc通过。locator/range/activation/products与SCGI默认关闭共 **17/17**（含超过8MiB后的真实淘汰、命中刷新与close归零）；额外现有 `offline-semantic-optimization` 的 compatible primitive/100 placements/3 slots消费者 **1/1**。新增重读/range回归用测试专用ESM loader替换本单元前3个冻结模块，原实现的4项当时范围检查中 **2/4失败**（prefix重读、range峰值只用1credit），当前对应4项通过；随后补充的淘汰测试当前也通过，未改生产切换路径。完整场景GPU两轮成功、155 pipelines/0 failed/0 SCGI、远近景截图检查；正常释放texture owner与geometry bytes归零。
+
+本机同探针/完整场景对比（1280x800 DPR1 scale1、相同source hash/132材质/1269 Products/2,829,226源三角形、相同相机与VSM/Ultra AO/SSSR/FSR3配置；SCGI off）：
+
+| 指标 | Before 1 | Before 2 | After 1 | After 2 |
+| --- | ---: | ---: | ---: | ---: |
+| firstUseful（秒） | 56.924 | 51.868 | 31.944 | 39.606 |
+| catalog ready -> cell全部激活（秒） | 29.174 | 25.601 | 7.073 | 7.791 |
+| Renderer.prepare（秒） | 24.594 | 24.202 | 22.066 | 29.555 |
+| 激活阶段locator requests | 4574 | 4574 | 256 | 256 |
+| 激活阶段locator body bytes | 32,015,944 | 32,015,944 | 1,782,824 | 1,782,824 |
+| 激活阶段shard Range | 5284 | 5284 | 5281 | 5281 |
+| 激活阶段shard body bytes | 7,929,452 | 7,929,452 | 7,929,452 | 7,929,452 |
+
+样本均值firstUseful 54.396->35.775秒（约34.2%减少），activation 27.387->7.432秒（约72.9%减少）。Locator全集只请求一次，binary合计1,782,824B+256x512B=1,913,896B（约1.83MiB）计账工作集即可保留，预算未扩大；模型批读取在现有physical layout仅多合并3个Range，不夸称其单独大幅减少shard请求。剩余5千多个小Range尚未消失。两项优化联合实施，未测各自独立wall贡献。
+
+限制：before-before-after-after、非驱动冷缓存隔离/交错多轮，后台应用未清空，不提升为正式performance qualification。四轮source/camera/effects/quality/fullGeometrySettled/0 errors/155 pipelines由`compare.mjs`自动等值检查；pipeline累积编译时间存在83.1-124.8秒波动，不能把prepare变化归给loader净收益。firstUseful不等于全质量settled或presented time，本单元不承诺完整settled加速；原两轮67/75秒仍留历史，不用它们当本次同条件baseline。
+
+原件在`.local/bistro-loader-2026-11-03/`：`before-{1,2}.json`、`after-{1,2}.json`、`comparison.json`、`after-release.json`、远近景PNG、测试/构建日志、`*.before.ts`冻结源及测试专用loader。最初新增test的Buffer.slice别名导致重试读坏、snapshot字段误用matrices分别归为fixture错误，改用独立Buffer/真实transforms+flags并重跑，原失败日志保留；没有放宽production断言。上轮浏览器加载中途Release的pending-mutation风险不属于这次正常释放通过，不宣称已解决。本单元到此停止，后续native pipeline编译优化未启动。

@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { writeReleaseLocators, readReleaseLocators } from "../../.test-dist/assets/ReleaseLocator.js";
+import {
+  writeReleaseLocators,
+  readReleaseLocators,
+  ReleaseLocatorPage
+} from "../../.test-dist/assets/ReleaseLocator.js";
 import { encodeExactMask } from "../../tools/exact-mask-transport.mjs";
 import { zstdDecompressSync } from "node:zlib";
 
@@ -20,6 +24,19 @@ test("binary locator shares shard identity, keeps full u64 extents and rejects m
   const bytes = writeReleaseLocators([row, other]);
   assert.equal(bytes.length, 32 + 40 + 2 * 64);
   assert.deepEqual(readReleaseLocators(bytes, "ab"), [row, other]);
+  const page = new ReleaseLocatorPage(bytes, "ab");
+  assert.equal(page.retainedBytes, bytes.length + 512);
+  assert.deepEqual(page.get(row.id), row);
+  assert.deepEqual(page.get(other.id), other);
+  assert.equal(page.get("ab" + "00".repeat(31)), undefined);
+  assert.equal(page.get("ab" + "ff".repeat(31)), undefined);
+  assert.throws(() => page.at(-1), /bounds/);
+  assert.throws(() => page.at(2), /bounds/);
+  assert.throws(() => page.get("invalid"), /hash/);
+  const alias = Buffer.from(bytes);
+  const immutable = new ReleaseLocatorPage(alias, "ab");
+  alias.fill(0);
+  assert.deepEqual(immutable.get(other.id), other, "validated bytes cannot alias mutable Buffer input");
   assert.throws(() => writeReleaseLocators([{ ...row, bytes: 2 ** 32 + 16 }]), /extent/);
   assert.throws(() => writeReleaseLocators([{ ...row, decodedBytes: -1 }]), /extent/);
   for (const at of [0, 4, 8, 12, 16, 72, 112, 116, 127, 128, 130, 131]) {

@@ -8,6 +8,241 @@ import { planAssetRelease } from "../../tools/asset-package-planner.mjs";
 import { AssetRelease } from "../../.test-dist/assets/AssetRelease.js";
 import { contentHash } from "../../tools/asset-compiler-store.mjs";
 import { writeReleaseLocators } from "../../.test-dist/assets/ReleaseLocator.js";
+import { canonicalJson } from "../../tools/asset-compiler-store.mjs";
+
+test("compact locator working set avoids prefix churn inside the unchanged 8MiB budget", async () => {
+  const pages = {};
+  const payloads = new Map();
+  for (let prefix = 0; prefix < 256; prefix++) {
+    const key = prefix.toString(16).padStart(2, "0");
+    const rows = Array.from({ length: 192 }, (_, index) => ({
+      id: key + index.toString(16).padStart(62, "0"),
+      bytes: 1,
+      decodedBytes: 1,
+      uri: `shards/${"12".repeat(32)}.oepack`,
+      offset: String(index),
+      objectBytes: "192",
+      kind: "model",
+      kinds: ["model"],
+      priority: 1
+    }));
+    const bytes = writeReleaseLocators(rows);
+    const id = contentHash(bytes);
+    pages[key] = { id, uri: `locators/${id}.oelc`, bytes: bytes.length };
+    payloads.set(`/${pages[key].uri}`, bytes);
+  }
+  const root = {
+    schema: "eengine-asset-release-v2",
+    profile: "exact-soa4-query4-image5-scene1",
+    scene: "00".repeat(32),
+    locatorPages: pages,
+    blobCount: 49152,
+    qualityEvaluated: false
+  };
+  const fetch = globalThis.fetch;
+  const counts = new Map();
+  globalThis.fetch = async (input) => {
+    const path = new URL(input).pathname;
+    if (path === "/release.json")
+      return new Response(canonicalJson({ ...root, releaseId: contentHash(canonicalJson(root)) }));
+    counts.set(path, (counts.get(path) ?? 0) + 1);
+    return new Response(payloads.get(path));
+  };
+  let release;
+  try {
+    release = await AssetRelease.open("https://compact.test/release.json");
+    for (let round = 0; round < 3; round++) {
+      for (let index = 0; index < 256; index++) {
+        const key = ((index * 73) % 256).toString(16).padStart(2, "0");
+        const id = key + (round * 83).toString(16).padStart(62, "0");
+        assert.equal((await release.location(id)).id, id);
+      }
+    }
+    assert.equal(counts.size, 256);
+    assert.ok(
+      [...counts.values()].every((count) => count === 1),
+      "each authenticated prefix loads once"
+    );
+    assert.ok(release.evidence().locatorRetainedBytes < 4 * 1024 ** 2);
+    release.close();
+    assert.equal(release.evidence().locatorRetainedBytes, 0);
+  } finally {
+    release?.close();
+    globalThis.fetch = fetch;
+  }
+});
+
+test("range frontier uses four existing IO credits and drains corrupt/cancelled batches without revoking siblings", async () => {
+  const bodies = Array.from({ length: 8 }, (_, index) => Buffer.from(`range-${index}-payload`));
+  const shard = Buffer.concat(bodies.flatMap((body) => [body, Buffer.from([0])]));
+  const shardId = contentHash(shard);
+  let offset = 0;
+  const rows = bodies.map((body) => {
+    const row = {
+      id: contentHash(body),
+      bytes: body.length,
+      decodedBytes: body.length,
+      uri: `shards/${shardId}.oepack`,
+      offset: String(offset),
+      objectBytes: String(shard.length),
+      kind: "instance",
+      kinds: ["instance"],
+      priority: 1
+    };
+    offset += body.length + 1;
+    return row;
+  });
+  const pages = {};
+  const locators = new Map();
+  for (const prefix of new Set(rows.map((row) => row.id.slice(0, 2)))) {
+    const bytes = writeReleaseLocators(
+      rows.filter((row) => row.id.startsWith(prefix)).sort((a, b) => a.id.localeCompare(b.id))
+    );
+    const id = contentHash(bytes);
+    pages[prefix] = { id, uri: `locators/${id}.oelc`, bytes: bytes.length };
+    locators.set(`/${pages[prefix].uri}`, bytes);
+  }
+  const root = {
+    schema: "eengine-asset-release-v2",
+    profile: "exact-soa4-query4-image5-scene1",
+    scene: rows[0].id,
+    locatorPages: pages,
+    blobCount: rows.length,
+    qualityEvaluated: false
+  };
+  const fetch = globalThis.fetch;
+  let active = 0,
+    peak = 0,
+    corrupt = false;
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(input).pathname;
+    if (path === "/release.json")
+      return new Response(canonicalJson({ ...root, releaseId: contentHash(canonicalJson(root)) }));
+    if (locators.has(path)) return new Response(locators.get(path));
+    const [, begin, end] = /bytes=(\d+)-(\d+)/.exec(new Headers(init?.headers).get("Range")).map(Number);
+    active++;
+    peak = Math.max(peak, active);
+    try {
+      await new Promise((resolve, reject) => {
+        const signal = init.signal;
+        const abort = () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        };
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", abort);
+          resolve();
+        }, 10);
+        signal.addEventListener("abort", abort, { once: true });
+      });
+      const bytes = Buffer.from(shard.subarray(begin, end + 1));
+      if (corrupt && begin === 0) bytes[0] ^= 1;
+      return new Response(bytes, {
+        status: 206,
+        headers: { "Content-Range": `bytes ${begin}-${end}/${shard.length}` }
+      });
+    } finally {
+      active--;
+    }
+  };
+  let release;
+  try {
+    const events = [];
+    release = await AssetRelease.open("https://frontier.test/release.json", undefined, (e) => events.push(e));
+    const ids = rows.map((row) => row.id);
+    const batch = await release.readMany(ids);
+    assert.equal(peak, 4);
+    for (let index = 0; index < rows.length; index++)
+      assert.deepEqual(Buffer.from(batch.get(ids[index])), bodies[index]);
+    const before = events.length;
+    corrupt = true;
+    const failed = release.readMany(ids);
+    const sibling = release.read(ids[7]);
+    await assert.rejects(failed, /hash mismatch/);
+    assert.deepEqual(Buffer.from(await sibling), bodies[7]);
+    assert.equal(events.length, before + 1, "failed batch never publishes partial authenticated evidence");
+    assert.equal(release.evidence().inFlight, 0);
+    corrupt = false;
+    const controller = new AbortController();
+    const cancelled = release.readMany(ids, controller.signal);
+    setTimeout(() => controller.abort(new Error("cancel frontier")), 5);
+    await assert.rejects(cancelled, /cancel frontier/);
+    assert.equal(release.evidence().inFlight, 0);
+    assert.equal(release.evidence().inFlightEncodedBytes, 0);
+    assert.equal(active, 0);
+    assert.ok(peak <= 4);
+    assert.equal((await release.readMany(ids)).size, 8, "retry succeeds after all credits drain");
+  } finally {
+    release?.close();
+    globalThis.fetch = fetch;
+  }
+});
+
+test("compact locator eviction stays bounded and refreshes hits without retaining evicted pages", async () => {
+  const pages = {};
+  const payloads = new Map();
+  const counts = new Map();
+  let pageCharge;
+  for (let prefix = 0; prefix < 136; prefix++) {
+    const key = prefix.toString(16).padStart(2, "0");
+    const bytes = writeReleaseLocators(
+      Array.from({ length: 1024 }, (_, index) => ({
+        id: key + index.toString(16).padStart(62, "0"),
+        bytes: 1,
+        decodedBytes: 1,
+        uri: `shards/${"12".repeat(32)}.oepack`,
+        offset: String(index),
+        objectBytes: "1024",
+        kind: "model",
+        kinds: ["model"],
+        priority: 1
+      }))
+    );
+    const id = contentHash(bytes);
+    pages[key] = { id, uri: `locators/${id}.oelc`, bytes: bytes.length };
+    payloads.set(`/${pages[key].uri}`, bytes);
+    pageCharge = bytes.length + 512;
+  }
+  const root = {
+    schema: "eengine-asset-release-v2",
+    profile: "exact-soa4-query4-image5-scene1",
+    scene: "00".repeat(32),
+    locatorPages: pages,
+    blobCount: 136 * 1024,
+    qualityEvaluated: false
+  };
+  const fetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const path = new URL(input).pathname;
+    if (path === "/release.json")
+      return new Response(canonicalJson({ ...root, releaseId: contentHash(canonicalJson(root)) }));
+    counts.set(path, (counts.get(path) ?? 0) + 1);
+    return new Response(payloads.get(path));
+  };
+  let release;
+  try {
+    release = await AssetRelease.open("https://eviction.test/release.json");
+    const lookup = (prefix) => release.location(prefix.toString(16).padStart(2, "0") + "00".repeat(31));
+    for (let prefix = 0; prefix < 136; prefix++) {
+      await lookup(prefix);
+      assert.ok(release.evidence().locatorRetainedBytes <= 8 * 1024 ** 2);
+    }
+    const capacity = Math.floor((8 * 1024 ** 2) / pageCharge);
+    const oldest = 136 - capacity;
+    const oldestPath = `/${pages[oldest.toString(16).padStart(2, "0")].uri}`;
+    await lookup(oldest);
+    await lookup(0);
+    assert.equal(counts.get(`/${pages["00"].uri}`), 2, "an evicted prefix is authenticated again");
+    await lookup(oldest);
+    assert.equal(counts.get(oldestPath), 1, "a hit refreshes LRU order before a new admission");
+    assert.equal(release.evidence().locatorRetainedBytes, capacity * pageCharge);
+    release.close();
+    assert.equal(release.evidence().locatorRetainedBytes, 0);
+  } finally {
+    release?.close();
+    globalThis.fetch = fetch;
+  }
+});
 
 test("adjacent cold batches share one Range and still authenticate every blob; corruption and capacity reject", async () => {
   const payloads = [Buffer.from("first payload"), Buffer.from("second payload")];

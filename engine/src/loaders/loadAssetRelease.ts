@@ -281,17 +281,21 @@ export class AssetReleaseScene {
     if (count !== this.product.cellCount) throw new Error("Cell directory count mismatch");
   }
 
-  async #model(index: number, signal: AbortSignal): Promise<ModelAsset> {
+  async #model(
+    index: number,
+    signal: AbortSignal,
+    modelProducts: ReadonlyMap<string, Uint8Array>
+  ): Promise<ModelAsset> {
     if (!Number.isInteger(index) || !this.product.models[index])
       throw new Error("Cell references an undeclared model");
     let pending = this.#models.get(index);
     if (!pending) {
       pending = (async () => {
-        const model = await this.release.json<ModelProduct>(
-          this.product.models[index]!,
-          256 * 1024,
-          this.#abort.signal
-        );
+        const bytes = modelProducts.get(this.product.models[index]!);
+        if (!bytes || bytes.length > 256 * 1024) {
+          throw new RangeError("Model Product is unavailable or exceeds read budget");
+        }
+        const model = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as ModelProduct;
         if (
           model.schema !== "eengine-model-product-v2" ||
           !Array.isArray(model.materials) ||
@@ -570,25 +574,76 @@ export class AssetReleaseScene {
       try {
         for (let first = 0; first < cell.blocks.length; first += 16) {
           const batch = cell.blocks.slice(first, first + 16);
-          const payloads = await this.release.readMany(
-            batch.map((block) => block.blob),
-            combined,
-            this.release.observeAccess ? { cell: entry.key } : undefined
-          );
+          const modelIds = new Set<string>();
           for (const block of batch) {
-            const bytes = payloads.get(block.blob)!;
-            if (bytes.length > 512 * 1024) throw new RangeError("Instance block exceeds read budget");
+            if (!Number.isInteger(block.model) || !this.product.models[block.model]) {
+              throw new Error("Cell references an undeclared model");
+            }
+            if (!this.#models.has(block.model)) {
+              modelIds.add(this.product.models[block.model]!);
+            }
+          }
+          const context = this.release.observeAccess ? { cell: entry.key } : undefined;
+          const modelLocations = await Promise.all(
+            [...modelIds].map((id) => this.release.location(id, combined))
+          );
+          if (modelLocations.some((location) => location.bytes > 256 * 1024)) {
+            throw new RangeError("Model Product exceeds read budget");
+          }
+          const reads = await Promise.allSettled([
+            this.release.readMany(
+              batch.map((block) => block.blob),
+              combined,
+              context
+            ),
+            this.release.readMany([...modelIds], combined, context)
+          ]);
+          const payloads = reads[0]!;
+          const products = reads[1]!;
+          if (payloads.status === "rejected") {
+            throw payloads.reason;
+          }
+          if (products.status === "rejected") {
+            throw products.reason;
+          }
+          const inputs = batch.map((block) => {
+            const bytes = payloads.value.get(block.blob)!;
+            if (bytes.length > 512 * 1024) {
+              throw new RangeError("Instance block exceeds read budget");
+            }
             const input = readInstanceProduct(bytes);
-            if (input.ids.length !== block.count) throw new Error("Cell instance count mismatch");
+            if (input.ids.length !== block.count) {
+              throw new Error("Cell instance count mismatch");
+            }
             for (const id of input.ids) {
-              if (id >= this.product.placements || identities.has(id))
+              if (id >= this.product.placements || identities.has(id)) {
                 throw new Error("Cell stable identity collision");
+              }
               identities.add(id);
             }
+            return input;
+          });
+          // Prepare the existing 16-block frontier under the same four IO
+          // credits. Drain every shared model reader before rollback releases.
+          const pendingModels: Promise<ModelAsset>[] = [];
+          for (const block of batch) {
             this.#modelUsers.set(block.model, (this.#modelUsers.get(block.model) ?? 0) + 1);
             models.push(block.model);
-            const model = await this.#model(block.model, combined),
-              set = new InstanceSet(model, { maxInstances: 4096 });
+            pendingModels.push(this.#model(block.model, combined, products.value));
+          }
+          const prepared = await Promise.allSettled(pendingModels);
+          for (const model of prepared) {
+            if (model.status === "rejected") {
+              throw model.reason;
+            }
+          }
+          for (let index = 0; index < batch.length; index++) {
+            const model = prepared[index]!;
+            if (model.status !== "fulfilled") {
+              throw new Error("Prepared Model Product is unavailable");
+            }
+            const set = new InstanceSet(model.value, { maxInstances: 4096 });
+            const input = inputs[index]!;
             sets.push(set);
             ids.push(input.ids);
             runtimeIds.push(set.addMany(input.matrices, input.flags));
