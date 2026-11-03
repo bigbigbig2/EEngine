@@ -6,7 +6,9 @@ SSSR, Physical Sky, fixed exposure 5, FSR3 Native AA/jitter at scale 1. Bloom is
 off. Surfel GI V2 Balanced is on: camera-centered 8 cascades, 32768
 surfel capacity, 4 base / 16 unstable / 32 newborn samples, 8x8 guiding,
 MSME and radial moments. Full-rate screen resolve feeds one Native read.
-Multi-bounce is controlled separately; no old Gather or SCGI branch exists.
+Multi-bounce is on by default, matching the Balanced preset, and can be disabled
+separately; no old Gather or SCGI branch exists. Startup controls and Restore
+Integrated both use the same preset instead of overriding it with HTML defaults.
 No material overrides, substitute meshes, baked light probes or extra lights.
 
 ## Run And Prepare
@@ -52,8 +54,8 @@ successful Vite build alone is not a runnable redistribution license.
 - WASD/arrows, drag to look, Shift sprint, Space up, F/Q down; wheel changes speed.
 - Atrium starts from the reference camera; side arcade/upper gallery/full view
   are selectable. Model transforms and source scale are unchanged.
-- Restore Bistro disables GI; Restore Integrated enables world GI and leaves
-  multi-bounce off. Both use the same Renderer and shared effect settings/controllers.
+- Restore Bistro disables GI; Restore Integrated restores Balanced world GI,
+  including multi-bounce. Both use the same Renderer and shared effect settings/controllers.
   Startup exposure remains the renderer-lifetime choice; restore does not
   silently replace an explicitly selected auto/fixed exposure configuration.
 - Pause/step uses real submit notifications, including async Surfel GI preparation.

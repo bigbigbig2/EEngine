@@ -275,7 +275,7 @@ function syncEffects(): void {
   renderer.setScreenSpaceReflectionsSettings({ enabled: input("ssr").checked });
   renderer.setSurfelGiSettings({
     enabled: input("gi").checked,
-    multiBounce: input("gather").checked,
+    multiBounce: input("gi-multi-bounce").checked,
     debug: select("gi-debug").value as typeof SPONZA_GI.debug
   });
   renderer.bloom_enabled = input("bloom").checked;
@@ -335,9 +335,10 @@ function restore(integrated: boolean): void {
   ])
     input(id).checked = true;
   input("gi").checked = integrated;
-  input("bloom").checked = input("gather").checked = false;
+  input("gi-multi-bounce").checked = SPONZA_GI.multiBounce;
+  input("bloom").checked = false;
   input("render-scale").value = "1";
-  select("gi-debug").value = "off";
+  select("gi-debug").value = SPONZA_GI.debug;
   select("debug-view").value = "none";
   select("lighting-contribution").value = "all";
   for (const [id, value] of [
@@ -714,7 +715,7 @@ for (const event of ["keydown", "keyup", "wheel"])
   element("debug-panel").addEventListener(event, (e) => e.stopPropagation());
 for (const id of [
   "gi",
-  "gather",
+  "gi-multi-bounce",
   "gi-debug",
   "vsm",
   "xegtao",
@@ -914,6 +915,9 @@ Object.assign(window, { sponzaDemo: { report, release, frames, setPaused, setCam
 window.addEventListener("pagehide", () => {
   void release().catch(failCleanup);
 });
+input("gi").checked = SPONZA_GI.enabled;
+input("gi-multi-bounce").checked = SPONZA_GI.multiBounce;
+select("gi-debug").value = SPONZA_GI.debug;
 void start().catch((error) => {
   if (!closing) fail(error);
 });
