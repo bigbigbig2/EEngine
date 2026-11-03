@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fixtureImageSource } from "../oracle/texture-fixture.mjs";
 
 globalThis.GPUBufferUsage ??= Object.freeze({
   COPY_DST: 1 << 3,
-  STORAGE: 1 << 7,
+  STORAGE: 1 << 7
 });
 
 const [
@@ -14,19 +15,19 @@ const [
     GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL,
     GPU_SHADING_TEXTURE_ROUTE_STRIDE,
     unpackGpuShadingMaterialHeader,
-    unpackGpuShadingTextureRoute,
+    unpackGpuShadingTextureRoute
   },
   { StandardMaterial },
   { Texture },
   { TextureImage },
-  { Sampler2D },
+  { Sampler2D }
 ] = await Promise.all([
   import("../../.test-dist/gpu/GpuMaterialStore.js"),
   import("../../.test-dist/gpu/GpuShadingMaterialAbi.js"),
   import("../../.test-dist/material/StandardMaterial.js"),
   import("../../.test-dist/texture/Texture.js"),
   import("../../.test-dist/texture/TextureImage.js"),
-  import("../../.test-dist/texture/Sampler2D.js"),
+  import("../../.test-dist/texture/Sampler2D.js")
 ]);
 
 test("material publication certifies only resident one-texel unlit base textures", () => {
@@ -36,7 +37,7 @@ test("material publication certifies only resident one-texel unlit base textures
     const result = new StandardMaterial();
     result.is_unlit = true;
     result.texture_albedo = Texture.from(
-      TextureImage.fromSampler2D(new Sampler2D(new Uint8Array(pixels), 4, width, 1)),
+      TextureImage.fromSampler2D(new Sampler2D(new Uint8Array(pixels), 4, width, 1))
     );
     return result;
   };
@@ -46,12 +47,12 @@ test("material publication certifies only resident one-texel unlit base textures
   const associations = [uniform, varying, missing].map((material) => ({
     material,
     programId: 2,
-    textureBindingSetId: 0,
+    textureBindingSetId: 0
   }));
   const refs = new Map([
     [uniform, new Map([[uniform.texture_albedo, 1]])],
     [varying, new Map([[varying.texture_albedo, 2]])],
-    [missing, new Map()],
+    [missing, new Map()]
   ]);
   const command = new FakeMaterialCommand(device);
   const stage = store.stage(associations, refs, command);
@@ -60,8 +61,8 @@ test("material publication certifies only resident one-texel unlit base textures
     (slot) =>
       unpackGpuShadingMaterialHeader(
         stage.bindings.materialRecords.bytes,
-        slot * GPU_SHADING_MATERIAL_RECORD_STRIDE,
-      ).flags,
+        slot * GPU_SHADING_MATERIAL_RECORD_STRIDE
+      ).flags
   );
   assert.deepEqual(flags, [GPU_SHADING_MATERIAL_FLAGS.UniformBaseTexture, 0, 0]);
   store.destroy();
@@ -75,7 +76,7 @@ test("material store publishes geometry-dependent association records in one gen
   material.is_unlit = true;
   const associations = [
     { material, programId: 0, textureBindingSetId: 0 },
-    { material, programId: 1, textureBindingSetId: 0 },
+    { material, programId: 1, textureBindingSetId: 0 }
   ];
   const routes = new Map([[material, new Map()]]);
 
@@ -96,7 +97,7 @@ test("material store publishes geometry-dependent association records in one gen
   assert.equal(
     stage.appearancePrograms[0],
     stage.appearancePrograms[1],
-    "geometry associations of one material share its immutable compile product",
+    "geometry associations of one material share its immutable compile product"
   );
   assert.deepEqual(Object.keys(stage.appearancePrograms[0].outputs).sort(), ["alpha", "baseColor"]);
   committed.finish();
@@ -105,9 +106,9 @@ test("material store publishes geometry-dependent association records in one gen
   assert.deepEqual(
     stage.associationSlots.map(
       (slot) =>
-        unpackGpuShadingMaterialHeader(materialBytes, slot * GPU_SHADING_MATERIAL_RECORD_STRIDE).programId,
+        unpackGpuShadingMaterialHeader(materialBytes, slot * GPU_SHADING_MATERIAL_RECORD_STRIDE).programId
     ),
-    [0, 1],
+    [0, 1]
   );
   for (const slot of stage.associationSlots) {
     const header = unpackGpuShadingMaterialHeader(materialBytes, slot * GPU_SHADING_MATERIAL_RECORD_STRIDE);
@@ -117,7 +118,7 @@ test("material store publishes geometry-dependent association records in one gen
     for (let routeIndex = 0; routeIndex < GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL; routeIndex++) {
       const route = unpackGpuShadingTextureRoute(
         stage.bindings.textureRouteRecords.bytes,
-        (slot * GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL + routeIndex) * GPU_SHADING_TEXTURE_ROUTE_STRIDE,
+        (slot * GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL + routeIndex) * GPU_SHADING_TEXTURE_ROUTE_STRIDE
       );
       assert.equal(route.textureGeneration, 1);
       assert.equal(route.publicationRevision, 1);
@@ -147,6 +148,47 @@ test("material store publishes geometry-dependent association records in one gen
   store.destroy();
 });
 
+test("folded image roles publish and abort/retry atomically without dead residency routes", async () => {
+  const { source, preparation } = await fixtureImageSource("color-rgba", [
+    {
+      width: 1,
+      height: 1,
+      rgba: new Uint8Array([64, 128, 192, 255])
+    }
+  ]);
+  const device = createDevice();
+  const store = new GpuMaterialStore(device);
+  try {
+    const material = new StandardMaterial();
+    material.texture_albedo = Texture.fromImageSource(source);
+    material.texture_specular_color = material.texture_albedo;
+    const associations = [{ material, programId: 3, textureBindingSetId: 0 }];
+    const refs = new Map([[material, new Map()]]);
+    const aborted = new FakeMaterialCommand(device);
+    store.stage(associations, refs, aborted);
+    aborted.abort();
+    assert.equal(store.evidence().freeMaterialSlotCount, GPU_MATERIAL_CAPACITY);
+    const command = new FakeMaterialCommand(device);
+    const staged = store.stage(associations, refs, command);
+    command.finish();
+    assert.equal(staged.materialGeneration, 1);
+    assert.equal(store.evidence().textureFallbackCount, 0);
+    for (const role of [0, 6]) {
+      const slot = staged.associationSlots[0] * GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL + role;
+      const route = unpackGpuShadingTextureRoute(
+        staged.bindings.textureRouteRecords.bytes,
+        slot * GPU_SHADING_TEXTURE_ROUTE_STRIDE
+      );
+      assert.equal(route.textureRef, 0xffffffff);
+      assert.equal(route.residencyRevision, 0);
+    }
+  } finally {
+    store.destroy();
+    source.close();
+    preparation.dispose();
+  }
+});
+
 test("material association preflight rejects invalid identity without reserving slots", () => {
   const device = createDevice();
   const store = new GpuMaterialStore(device);
@@ -158,9 +200,9 @@ test("material association preflight rejects invalid identity without reserving 
       store.stage(
         [{ material, programId: 16, textureBindingSetId: 0 }],
         new Map([[material, new Map()]]),
-        command,
+        command
       ),
-    /program id must be in \[0, 15\]/i,
+    /program id must be in \[0, 15\]/i
   );
   assert.equal(store.evidence().freeMaterialSlotCount, GPU_MATERIAL_CAPACITY);
   assert.equal(store.evidence().residentPublicationCount, 0);
@@ -173,7 +215,7 @@ test("field versions commit once per material association and abort never advanc
     material = new StandardMaterial();
   const associations = [
     { material, programId: 3, textureBindingSetId: 0 },
-    { material, programId: 3, textureBindingSetId: 0 },
+    { material, programId: 3, textureBindingSetId: 0 }
   ];
   const refs = new Map([[material, new Map()]]);
   const firstCommand = new FakeMaterialCommand(device),
@@ -192,7 +234,7 @@ test("field versions commit once per material association and abort never advanc
   assert.equal(
     committed.appearanceFieldVersions[0].get("roughness").version,
     2,
-    "aborted revision must not enter committed state",
+    "aborted revision must not enter committed state"
   );
   assert.equal(committed.appearanceFieldVersions[0].get("baseColor").version, 1);
   assert.equal(committed.appearanceFieldVersions[0].get("normalTS").version, 1);
@@ -245,7 +287,7 @@ function createDevice() {
   return {
     limits: {
       maxBufferSize: 128 * 1024 * 1024,
-      maxStorageBufferBindingSize: 128 * 1024 * 1024,
+      maxStorageBufferBindingSize: 128 * 1024 * 1024
     },
     createBuffer(descriptor) {
       const bytes = new Uint8Array(descriptor.size);
@@ -257,8 +299,8 @@ function createDevice() {
         unmap() {},
         destroy() {
           this.destroyed = true;
-        },
+        }
       };
-    },
+    }
   };
 }

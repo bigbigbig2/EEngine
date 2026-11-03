@@ -190,7 +190,8 @@ export function materialVisibilitySource(
     | number,
   materialSlot: number,
   textureBindingSetId = 0,
-  textureMipRanges?: ReadonlyMap<Texture, readonly [number, number]>
+  textureMipRanges?: ReadonlyMap<Texture, readonly [number, number]>,
+  liveTextures?: ReadonlySet<Texture>
 ): GpuMaterialVisibilitySource {
   checkedU32(materialSlot, "resident material slot");
   checkedU32(textureBindingSetId, "texture binding set id");
@@ -200,13 +201,15 @@ export function materialVisibilitySource(
   const ormTextureRef = refs.orm ?? GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE;
   const emissiveTextureRef = refs.emissive ?? GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE;
   const occlusionTextureRef = refs.occlusion ?? GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE;
-  const texture = material.texture_albedo ?? null;
-  const normalTexture = material.is_unlit ? undefined : material.texture_normal;
-  const ormTexture = material.is_unlit ? undefined : material.texture_orm;
-  const emissiveTexture = material.is_unlit ? undefined : material.texture_emissive;
-  const occlusionTexture = material.is_unlit ? undefined : material.texture_occlusion;
+  const liveTexture = (value: Texture | undefined): Texture | undefined =>
+    value !== undefined && (liveTextures === undefined || liveTextures.has(value)) ? value : undefined;
+  const texture = liveTexture(material.texture_albedo) ?? null;
+  const normalTexture = material.is_unlit ? undefined : liveTexture(material.texture_normal);
+  const ormTexture = material.is_unlit ? undefined : liveTexture(material.texture_orm);
+  const emissiveTexture = material.is_unlit ? undefined : liveTexture(material.texture_emissive);
+  const occlusionTexture = material.is_unlit ? undefined : liveTexture(material.texture_occlusion);
   const requestedTextures = [
-    [material.texture_albedo, textureRef],
+    [texture ?? undefined, textureRef],
     [normalTexture, normalTextureRef],
     [ormTexture, ormTextureRef],
     [emissiveTexture, emissiveTextureRef],

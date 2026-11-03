@@ -8,7 +8,7 @@ import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
 import type { Texture } from "../texture/Texture.js";
 import {
   GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE,
-  materialVisibilitySource,
+  materialVisibilitySource
 } from "./GpuMaterialVisibilityAbi.js";
 import {
   GPU_SHADING_MATERIAL_ABI_VERSION,
@@ -17,7 +17,7 @@ import {
   GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL,
   GPU_SHADING_TEXTURE_ROUTE_STRIDE,
   packGpuShadingMaterialRecord,
-  packGpuShadingTextureRoute,
+  packGpuShadingTextureRoute
 } from "./GpuShadingMaterialAbi.js";
 import { GPU_SHADING_PROGRAM } from "./GpuShadingProgramAbi.js";
 import { packGpuClosureMaterial } from "./GpuClosureMaterialAbi.js";
@@ -123,12 +123,12 @@ export class GpuMaterialStore {
       GPU_MATERIAL_CAPACITY * GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL * GPU_SHADING_TEXTURE_ROUTE_STRIDE;
     const storageLimit = Math.min(
       Number(device.limits.maxBufferSize),
-      Number(device.limits.maxStorageBufferBindingSize),
+      Number(device.limits.maxStorageBufferBindingSize)
     );
     if (materialBytes > storageLimit || routeBytes > storageLimit) {
       throw new RangeError(
         `GpuMaterialStore requires ${materialBytes} material bytes and ${routeBytes} route bytes ` +
-          `but the storage-buffer limit is ${storageLimit}`,
+          `but the storage-buffer limit is ${storageLimit}`
       );
     }
     this.materialRecords = createZeroBuffer(device, "GpuMaterialStore/shading-records", materialBytes);
@@ -141,7 +141,7 @@ export class GpuMaterialStore {
     textureRefsByMaterial: ReadonlyMap<StandardMaterial, ReadonlyMap<Texture, number>>,
     command: GPUCommandContext,
     textureMipRanges?: ReadonlyMap<Texture, readonly [number, number]>,
-    surfacePublications?: ReadonlyMap<Texture, TextureSurfacePublication>,
+    surfacePublications?: ReadonlyMap<Texture, TextureSurfacePublication>
   ): GpuMaterialStage {
     this.assertStageCommand(command);
     const canonicalMaterials = this.preflight(associations, textureRefsByMaterial);
@@ -152,8 +152,8 @@ export class GpuMaterialStore {
           association.material,
           updateAppearanceFieldVersions(
             canonicalMaterials[index]!.appearance,
-            this.appearanceVersions.get(association.material),
-          ),
+            this.appearanceVersions.get(association.material)
+          )
         );
     });
     const generation = nextGeneration(this.committedGeneration);
@@ -163,7 +163,7 @@ export class GpuMaterialStore {
       handle,
       slots,
       generation,
-      state: "pending",
+      state: "pending"
     };
     this.pendingPublication = publication;
     this.publications.add(publication);
@@ -189,10 +189,11 @@ export class GpuMaterialStore {
       for (let index = 0; index < associations.length; index++) {
         const association = associations[index]!;
         const canonical = canonicalMaterials[index]!;
+        const liveTextures = new Set(canonical.appearance.samples.map((sample) => sample.binding.texture));
         const slot = slots[index]!;
         const textureRefs = textureRefsByMaterial.get(association.material)!;
         const textureRef = (texture: Texture | undefined): number =>
-          texture === undefined
+          texture === undefined || !liveTextures.has(texture)
             ? GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE
             : (textureRefs.get(texture) ?? GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE);
         const source = materialVisibilitySource(
@@ -202,11 +203,12 @@ export class GpuMaterialStore {
             normal: textureRef(association.material.texture_normal),
             orm: textureRef(association.material.texture_orm),
             emissive: textureRef(association.material.texture_emissive),
-            occlusion: textureRef(association.material.texture_occlusion),
+            occlusion: textureRef(association.material.texture_occlusion)
           },
           slot,
           association.textureBindingSetId,
           textureMipRanges,
+          liveTextures
         );
         const baseImage = association.material.texture_albedo?.image;
         const uniformBaseTexture =
@@ -226,17 +228,17 @@ export class GpuMaterialStore {
             publicationRevision: generation,
             flags: uniformBaseTexture ? GPU_SHADING_MATERIAL_FLAGS.UniformBaseTexture : 0,
             family: canonical.family,
-            featureMask: canonical.featureMask,
+            featureMask: canonical.featureMask
           },
           source.packed,
-          packGpuClosureMaterial(association.material, canonical, textureRefs, textureMipRanges),
+          packGpuClosureMaterial(association.material, canonical, textureRefs, textureMipRanges)
         );
         command.writeBuffer(
           this.materialRecords,
           slot * GPU_SHADING_MATERIAL_RECORD_STRIDE,
           packed.buffer,
           packed.byteOffset,
-          packed.byteLength,
+          packed.byteLength
         );
         const routeRefs = [
           source.packed.textureRef,
@@ -246,15 +248,9 @@ export class GpuMaterialStore {
           source.packed.occlusionTextureRef,
           textureRef(association.material.texture_specular),
           textureRef(association.material.texture_specular_color),
-          canonical.coatFactor > 0
-            ? textureRef(association.material.texture_clearcoat)
-            : GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE,
-          canonical.coatFactor > 0
-            ? textureRef(association.material.texture_clearcoat_roughness)
-            : GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE,
-          canonical.coatFactor > 0
-            ? textureRef(association.material.texture_clearcoat_normal)
-            : GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE,
+          textureRef(association.material.texture_clearcoat),
+          textureRef(association.material.texture_clearcoat_roughness),
+          textureRef(association.material.texture_clearcoat_normal)
         ];
         const routeTextures = [
           association.material.texture_albedo,
@@ -266,8 +262,8 @@ export class GpuMaterialStore {
           association.material.texture_specular_color,
           association.material.texture_clearcoat,
           association.material.texture_clearcoat_roughness,
-          association.material.texture_clearcoat_normal,
-        ];
+          association.material.texture_clearcoat_normal
+        ].map((texture) => (texture !== undefined && liveTextures.has(texture) ? texture : undefined));
         for (let routeIndex = 0; routeIndex < routeRefs.length; routeIndex++) {
           const texture = routeTextures[routeIndex];
           const publication = texture === undefined ? undefined : surfacePublications?.get(texture);
@@ -282,7 +278,7 @@ export class GpuMaterialStore {
             textureBindingSetId: association.textureBindingSetId,
             residencySlot: publication?.slot ?? 0,
             residencyRevision: publication?.revision ?? 0,
-            samplingSignature: routeSignature,
+            samplingSignature: routeSignature
           });
           const routeSlot = slot * GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL + routeIndex;
           command.writeBuffer(
@@ -290,7 +286,7 @@ export class GpuMaterialStore {
             routeSlot * GPU_SHADING_TEXTURE_ROUTE_STRIDE,
             route.buffer,
             route.byteOffset,
-            route.byteLength,
+            route.byteLength
           );
         }
         writeSet(this.textureFallbackSlots, slot, source.textureFallback);
@@ -309,11 +305,11 @@ export class GpuMaterialStore {
         associationSlots: slots,
         appearancePrograms: Object.freeze(canonicalMaterials.map((material) => material.appearance)),
         appearanceFieldVersions: Object.freeze(
-          associations.map((association) => versions.get(association.material)!),
+          associations.map((association) => versions.get(association.material)!)
         ),
         materialGeneration: generation,
         textureGeneration: generation,
-        publicationRevision: generation,
+        publicationRevision: generation
       });
     } catch (error) {
       rollback();
@@ -349,7 +345,7 @@ export class GpuMaterialStore {
       abiVersion: GPU_SHADING_MATERIAL_ABI_VERSION,
       materialCapacity: GPU_MATERIAL_CAPACITY,
       materialRecords: this.materialRecords,
-      textureRouteRecords: this.textureRouteRecords,
+      textureRouteRecords: this.textureRouteRecords
     });
   }
 
@@ -381,7 +377,7 @@ export class GpuMaterialStore {
       allocatedBytes:
         GPU_MATERIAL_CAPACITY * GPU_SHADING_MATERIAL_RECORD_STRIDE +
         GPU_MATERIAL_CAPACITY * GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL * GPU_SHADING_TEXTURE_ROUTE_STRIDE,
-      privateSubmitCount: 0,
+      privateSubmitCount: 0
     });
   }
 
@@ -403,7 +399,7 @@ export class GpuMaterialStore {
 
   private preflight(
     associations: readonly GpuMaterialAssociationSource[],
-    textureRefsByMaterial: ReadonlyMap<StandardMaterial, ReadonlyMap<Texture, number>>,
+    textureRefsByMaterial: ReadonlyMap<StandardMaterial, ReadonlyMap<Texture, number>>
   ): readonly CanonicalMaterial[] {
     if (associations.length === 0) {
       throw new RangeError("GpuMaterialStore requires at least one shading association");
@@ -411,7 +407,7 @@ export class GpuMaterialStore {
     if (associations.length > this.freeSlots.length) {
       throw new RangeError(
         `GpuMaterialStore requires ${associations.length} association slots but only ` +
-          `${this.freeSlots.length} of ${GPU_MATERIAL_CAPACITY} are free`,
+          `${this.freeSlots.length} of ${GPU_MATERIAL_CAPACITY} are free`
       );
     }
     const compiled = new Map<StandardMaterial, CanonicalMaterial>();
@@ -419,14 +415,14 @@ export class GpuMaterialStore {
     for (const association of associations) {
       if (!textureRefsByMaterial.has(association.material)) {
         throw new Error(
-          `GpuMaterialStore is missing TextureBindingSet routing for '${association.material.name}'`,
+          `GpuMaterialStore is missing TextureBindingSet routing for '${association.material.name}'`
         );
       }
       const source = materialVisibilitySource(
         association.material,
         GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE,
         0,
-        association.textureBindingSetId,
+        association.textureBindingSetId
       );
       let canonical = compiled.get(association.material);
       if (canonical === undefined) {
@@ -444,9 +440,9 @@ export class GpuMaterialStore {
           publicationRevision: 1,
           flags: 0,
           family: canonical.family,
-          featureMask: canonical.featureMask,
+          featureMask: canonical.featureMask
         },
-        source.packed,
+        source.packed
       );
     }
     return Object.freeze(result);
@@ -484,7 +480,7 @@ function createZeroBuffer(device: GPUDevice, label: string, size: number): GPUBu
     label,
     size,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    mappedAtCreation: true,
+    mappedAtCreation: true
   });
   new Uint8Array(buffer.getMappedRange()).fill(0);
   buffer.unmap();
