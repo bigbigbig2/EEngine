@@ -19,6 +19,9 @@ verifies:
     - engine/src/gpu/GpuNativeMaterialScene.ts
     - engine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
     - engine/tests/oracle/vsm-quality-contract-gpu.mjs
+    - engine/src/gpu/GpuVsmGeometryAbi.ts
+    - engine/tests/oracle/vsm-geometry-fixture.mjs
+    - engine/tests/oracle/vsm-e9.test.mjs
 ---
 
 # Directional VSM：三步重构执行
@@ -37,6 +40,66 @@ verifies:
 | 3. 两档过滤、集成与调优交接 | completed；两档过滤与交接完成 | stable PCF、完整PCSS及Temporal消费；集中正确性/接线/容量/粗成本检查；用户手动调参入口与诊断 |
 
 设计不替代实现结果；source adopted、实际性能提升、整Renderer画质均不因设计被勾选。
+
+## 2026-11-03：Bistro chunk 调度局部优化
+
+用户授权运行时优化，不继续初始化优化；保留完整 Bistro、材质、阴影及其他原有效果，SCGI 全程关闭。
+本单元已实现并做集中验证；**108 个容量 chunk 仍存在**，没有宣称消除全部 pass 调度或完成整 Renderer 性能资格。
+设计与实施前 Cost Card 见[当前设计的 chunk 调度小节](../design/eengine-vsm-quality-2026-10.md#2026-11-03chunk-内调度优化-cost-card)。
+
+### 代码闭包与复核
+
+- `GpuVsmGeometryAbi::planVsmGeometryChunks` 显式计入每 bin 独立 source range 区间，保持原 scratch 总预算。
+  `VsmGeometryRaster` 按新容量建立设置、scratch、bind groups 和 bundle；不加缓存、并发或 GPU→CPU work control。
+- `vsmTriangleStreamWgsl::build_bins` 复用完整稳定 scan，一次生成 ranges/state/draw args；删除 count/prefix/scatter 三 dispatch 链。
+  每 bin 一 workgroup、64 lanes、原顺序 scan 与 workgroup barriers；写域为该 bin 的 `chunkSize` 区间，没有新全局原子或跨 workgroup 同步。
+- dispatch/clear args 与 draw args 分 buffer，字节总量不变，避免 build_bins 写 draw args 与 dispatchIndirect 同 buffer 的 WebGPU 冲突。
+  completion 合入下一 chunk begin，最后 finish 保留；commit 仍检查 generation、failure、expected/completed 全相等。
+- native route 命令一次录制，108 次 replay 读取本帧实际 GPU args；没有减少实际 432 个 bin indirect draw。
+  PSO/绑定/coverage camera、原生 MASK/梯度、triangle/page 位图、gutter、reverse-Z、两裁剪 profile 不变。
+  publication/source/scratch 变化仍重建 owner，旧 bundle 随 owner 在原 fence 后退休。FrameGraph/单帧 submit ownership 不变。
+- Architecture review：共享 scratch compute→raster 顺序保持；empty/failure 必写零 draw args，完整 source/bin 地址上界由 planner 承担；无新长期阴影结果缓存或退休 owner。
+
+### 实际验证与原失败
+
+- `npm --prefix engine run typecheck`、新鲜 `build:test`、`node --test engine/tests/oracle/vsm-e9.test.mjs`（7/7）通过。
+  planner 增加 1/2/7 属性向量、2/6/32 bins、64/1287/2048 pages 的预算、覆盖与 u32 上界检查。
+- `node tools/gpu-oracle.mjs vsm-quality-contract --json` 真实 NVIDIA/Turing、Chrome156、non-fallback 通过；无 GPU validation error/device loss。
+  同一 production owner 的普通/Product、MASK/梯度、镜像、巨三角/gutter、polygon/clip-distances、abort/retry、共享 scratch retirement、page commit/publication 全部保留。
+- 新增 131-source、六 bin、跨 64-lane scan tile、非整除尾 chunk 的独立 range/state/draw 精确核对；空 source、零 dirty、失败→恢复都验证不会 replay 陈旧 args。
+  旧夹具第二三角形错误地按 word 而非连续 3 bytes 打包，新增 incidence 断言发现其实际退化；修正夹具，不放宽断言或 shader 容差。
+  另一次初跑失败为新测试 readback shader 使用 WGSL 保留字 `target`，修正为 `output`。原失败 JSON 均保留，没有生产 fallback。
+- 完整 Bistro 从 far→固定 near 后 texturesFull/geometryTarget/vsmValid 均 true，采样期间 camera/effects 不变、无新 pipeline、无错误，SCGI pipeline count=0。
+  正常 release 后 textureOwnerZero=true、Geometry allocated/metadata/totalBytes 均0；report 中 resourceAccounting 是 release 前缓存快照，不冒称该快照为析构后即时数据。
+
+### 同条件运行时结果与限制
+
+RTX2060 SUPER 8GB，Chrome156，1280×800、DPR1/renderScale1，完整1269 Geometry Products/132材质，VSM + Ultra XeGTAO + Balanced SSSR + FSR3 native AA/jitter，Bloom/SCGI off。
+相机位置 `[34.761222500796535,28.32138478441035,32.70550864653607]`、forward `[-0.3233808248111748,-0.3233808248111748,-0.8892972980330529]`。
+每窗口10秒 diagnostics off 计 submitted/completed FPS，另8秒 GPU timestamps，只纳入 submitted/complete/无 incompleteReasons 的118–120帧；不累加嵌套 GPU scope。
+旧基线先直接测，再在独立浏览器导航中拦截回放改前的三个 VSM 文件快照作复测；工作树一直保留新实现，无生产 A/B 路径。之后移除全部拦截，复测当前源码并释放。
+
+| 项目 | 改前有效窗口 | 改后有效窗口 | 判断 |
+| --- | --- | --- | --- |
+| submitted FPS | 36.66、36.47 | 37.76、39.55、36.84 | 有小幅收益但波动明显，不承诺固定百分比 |
+| 完整 command GPU span P50/P95 ms | 18.87/20.05、19.60/20.51 | 18.02/19.33、17.63/18.55、18.22/19.40 | 同条件窗口均下降；不是 CPU/render wall time |
+| 108 chunk compute 合计 P50/P95 ms | 3.08/3.74、3.15/4.06 | 2.10/2.82、2.10/2.56、2.16/2.62 | 局部 P50 约减少0.9–1.0ms、约三成；不是整个 VSM 的 GPU 总时间 |
+| 整帧 CPU render call P50/P95 ms | 6.08/8.04、5.99/8.25 | 6.51/10.46、6.08/7.93、6.75/8.48 | **没有稳定整体 CPU 改善，部分窗口更慢** |
+| FrameGraph CPU execute P50 ms | 3.72、3.99 | 4.07、3.94、4.30 | 同样不能宣称整体 CPU 提速 |
+| 单独 VsmGeometryRaster.encode CPU P50/P95 ms | 0.76/1.02（536帧） | 0.76/0.96（418帧）、0.55/0.76（554帧） | 局部录制减少，CPU wall 仍有明显变动，不混作全帧收益 |
+
+实际 topology：workCapacity119174、pageCapacity1287、4 bins、41 page words；chunkSize1108→1106，chunkCount保持108。
+source/stream/index 为 9,662,016/23,783,424/70,784 bytes；VSM owner 总分配33,551,696→33,544,272 bytes，未扩大32MiB预算。
+整 Renderer API 实测：compute dispatch（direct+indirect）920→约597，即每帧少323次；
+render-pass drawIndirect 调用465→33，另108次 executeBundles 仍重放432个完整阴影draw；compute/render pass仍约207/115，submit仍1。
+计数窗口独立于FPS窗口，边界少数其它pass有小数偏差，不把计数器开销计入FPS收益。
+
+原始数据/脚本/源码快照/截图均在 `.local/vsm-scheduling-2026-11-03/`；有效比较 `comparison.json`，最终oracle `oracle-final.json`，释放 `release.json`。
+`before-a`/`after-a` 起点仍 refining，拒绝作为稳态对照；`before-replay-a` 的RAF只有约24.7Hz且与随后59.7Hz profile 窗口不一致，保留但拒绝其FPS。采样器随后增加view-settled gate。
+这是固定近景的局部探索，不是独占GPU/随机交错多进程/热稳定/多显卡/1080p/完整动态路径或正式参考画质资格；没有把一次窗口差值外推为保证。
+
+本单元停在此处。下一候选是保持完整覆盖与原 scratch 预算，减少108次 compute/raster 交替的 capacity tax；
+需要重新设计 scratch/工作表达而非简单合 pass。另有未动的 SSSR（约4.98ms）与NativeSurface（约4.39ms）热点，以及整帧CPU开销。
 
 ## 步骤 1：一次闭合页面、需求、资源和采样选级
 

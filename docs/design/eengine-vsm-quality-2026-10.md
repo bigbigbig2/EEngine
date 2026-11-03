@@ -4,6 +4,7 @@ state: current
 verifies:
   files:
     - engine/src/gpu/GpuVsmProjectionAbi.ts
+    - engine/src/gpu/GpuVsmGeometryAbi.ts
     - engine/src/gpu/FinalPixelAbi.ts
     - engine/src/shaders/scgi_lighting_gather.ts
     - engine/src/render/vsm
@@ -22,6 +23,32 @@ verifies:
 ---
 
 # Directional VSM：源算法对齐与硬件光栅重构
+
+## 2026-11-03：chunk 内调度优化 Cost Card
+
+本轮只优化运行时，SCGI 关闭，不改完整场景、dirty budget、LOD、覆盖、MASK、裁剪或过滤。
+共享 scratch 的 compute→raster 依赖仍要求逐 chunk 交替；浏览器 WebGPU 没有 compute bundle 或 GPU 控制的 pass 循环。
+
+- `count_bins → prefix_bins → scatter_bins` 改为每 bin 一个 workgroup 的完整稳定 scan，直接产出 ranges、state 和 draw args。
+  每 bin 独立预留 `chunkSize × 16B` ranges，消除跨 bin prefix 依赖；不引入新原子或跨 workgroup barrier。
+  原总预算不变，planner 按 `16 × bins` 而非 `16` bytes/source 扣除索引空间，必要时增加 chunk，绝不截断工作。
+- dispatch args（64B）与 draw args（16B/bin）分离，总字节不变，保证 build_bins 可写 draw args 而不与 dispatchIndirect 同 buffer 冲突。
+- 前一 chunk completion 合入下一 chunk 的 begin；最后一个仍有显式 finish，失败/空帧/abort/retry 合同不变。
+- native route 的 PSO、绑定和 drawIndirect 固定命令在 owner 创建时录入一个 depth32float render bundle；buffer 内容仍由本帧 GPU 更新。
+  publication/source/scratch 变化重建 bundle，与原 owner 一同 fence 退休；不缓存阴影结果，不扩大 GPU cache。
+
+令 C 为新 chunk 数，B 为 native bins，N 为 chunk 内 source 数：compute 每 chunk 从约 7 次降为 4 次（含前一 chunk finish）；
+总 dispatch 从 `7C+1` 降为 `4C+2`，相同 C 时减少 `3C−1` 次；
+删去一次 B×N source 扫描与 count reduction，保留 stable scan、triangle/page 位图和完整 incidence raster。
+新增索引预留为 `16×N×(B−1)` bytes，实际 source/stream/index 合计仍在原 32/64MiB 上界内；
+draw/纹理采样/triangle-page 数不变。CPU 每 chunk 的 B 次 pipeline、3B 次 bind、B 次 draw 变为一次 executeBundles。
+零/半/满有效工作都减少控制 dispatch 与 CPU 录制；0% 时不承诺有效几何吞吐收益，仍有 C 个 compute/raster pass。
+大量独特 coverage program 的最坏情形会增加索引占比与 chunk 数，应实测而非宣称普遍更快；本轮先验证 Bistro 的真实 B/C 和完整 GPU oracle。
+
+来源：核读 WebGPU Samples BSD-3-Clause `e040ec1a20dbbe01afed30c812e825b2639cfe5b` 的
+`sample/renderBundles/main.ts::renderScene/updateRenderBundle/frame`，参考命令一次录制、动态资源内容和重建边界；不复制示例场景或代码。
+核对 GPUWeb spec `4e829b310ba7381034b93b974eb1a6aabfb464f7` 的 Bundles/executeBundles（执行后绑定清空、usage scope 合并、pass layout 匹配）。
+scan 复用本地已有完整 CSR scatter 算法；固定 bin 区间、控制合并和资源分离为 Local integration，不冒称新的第三方 VSM 算法移植。
 
 2026-10-23 按用户最新要求重写。本文是**目标设计，不是当前实现完成声明**。
 替代旧 Q1-Q4 的推进方式；仅保留这一份设计与[三步执行计划](../implementation/eengine-vsm-quality-execution-2026-10.md)。

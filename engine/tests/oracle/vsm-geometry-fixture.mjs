@@ -55,6 +55,40 @@ export async function runVsmGeometryFixture(featureDevice) {
         staging.unmap();
         return value;
       };
+      // Inspect production scratch without adding COPY_SRC to the hot-path ABI.
+      const storageReadModule = device.createShaderModule({
+        code: `
+@group(0) @binding(0) var<storage, read> source: array<u32>;
+@group(0) @binding(1) var<storage, read_write> output: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if id.x < arrayLength(&source) { output[id.x] = source[id.x]; }
+}`
+      });
+      const storageReadPipeline = await device.createComputePipelineAsync({
+        layout: "auto",
+        compute: { module: storageReadModule, entryPoint: "main" }
+      });
+      const inspectStorage = async (buffer) => {
+        const output = make(buffer.size, storage);
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(storageReadPipeline);
+        pass.setBindGroup(
+          0,
+          device.createBindGroup({
+            layout: storageReadPipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer } },
+              { binding: 1, resource: { buffer: output } }
+            ]
+          })
+        );
+        pass.dispatchWorkgroups(Math.ceil(buffer.size / 256));
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+        return new Uint32Array(await read(output));
+      };
       const builder = new AppearanceGraphBuilder();
       builder.output("alpha", builder.swizzle(builder.input("uv0", 2, "geometry"), [0]));
       const program = lowerNativeMaterial(compileAppearanceGraph(builder.build()));
@@ -242,15 +276,16 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
       instanceWords[67] = 7;
       const instances = make(frameInstance.byteLength, storage, frameInstance),
         sourceInstances = make(176, storage, new Uint8Array(frameInstance.buffer, 0, 176));
-      const workWords = new Uint32Array(8 + 3 * 6);
-      workWords.set([3, 3, 3, 3, 0, 7, 0, 0]);
+      const sourceCapacity = 131;
+      const workWords = new Uint32Array(8 + sourceCapacity * 6);
+      workWords.set([3, 3, 3, sourceCapacity, 0, 7, 0, 0]);
       const work = make(workWords.byteLength, storage, workWords);
       const meshletBuffer = make(128, storage, new Uint32Array(metadata.buffer, 240, 32));
       const bounds = new ShadowMeshletBounds(
         device,
         {
           queue: work,
-          capacity: 3,
+          capacity: sourceCapacity,
           productMode: true,
           productBindings: { metadata: productHeap },
           productBanks
@@ -301,19 +336,36 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         invalid = false,
         product = false,
         gradient = false,
-        triangles = 1
+        triangles = 1,
+        sourceCount = 3,
+        mixedBins = false,
+        noDirty = false
       } = {}) => {
         instanceWords[2] = 3 | (mask ? 8 : 0) | (product ? 128 : 0);
         instanceWords[11] = product ? 3 : 0;
         frameInstance[16] = mirror ? -1 : 1;
         frameInstance[19] = (mirror ? 1 : 0) + (offpage ? 100 : 0);
         frameInstance[63] = mirror ? -1 : 1;
-        for (let i = 0; i < 3; i++)
-          workWords.set([0, 0, 0, gradient ? 2 : mask ? 1 : 0, mask ? 8 : 0, 0], 8 + i * 6);
+        for (let i = 0; i < sourceCount; i++)
+          workWords.set(
+            [
+              0,
+              0,
+              0,
+              mixedBins ? i % 3 : gradient ? 2 : mask ? 1 : 0,
+              (mask ? 8 : 0) | (mixedBins && i % 2 ? 16 : 0),
+              0
+            ],
+            8 + i * 6
+          );
+        workWords.set([sourceCount, sourceCount, sourceCount], 0);
         workWords[6] = invalid ? 1 : 0;
+        allocWords[0] = allocWords[1] = noDirty ? 0 : 2;
+        device.queue.writeBuffer(allocation, 0, allocWords);
         payloadWords[75] = backface ? 0x010200 : 0x020100;
         metadata[63] = triangles;
-        payloadWords[76] = 0x020100;
+        // Triangle indices are packed bytes, not one word per triangle.
+        payloadWords[76] = 0x0201;
         device.queue.writeBuffer(arena, 0, metadata);
         productRaw[27] = payloadWords[75];
         device.queue.writeBuffer(productBank, 0, productRaw);
@@ -356,15 +408,16 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         if (!abort && !invalid) {
           check(statistics[0] === 0, `Raster failed ${[...statistics.slice(0, 12)]}`);
           check(
-            statistics[1] === raster.plan.chunkCount && statistics[2] === raster.plan.chunkCount,
+            statistics[1] === Math.ceil(sourceCount / raster.plan.chunkSize) &&
+              statistics[2] === statistics[1],
             "Incomplete chunk terminal state"
           );
           check(
-            statistics[7] === (offpage ? 0 : 9),
+            statistics[7] === (offpage || noDirty ? 0 : sourceCount * 3),
             "Unique source vertices were repeated per page or dirty reject failed"
           );
           check(
-            statistics[8] === (offpage ? 0 : 3 * (product ? 1 : triangles)),
+            statistics[8] === (offpage || noDirty ? 0 : sourceCount * (product ? 1 : triangles)),
             "Prepared triangle count changed"
           );
         }
@@ -395,12 +448,18 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           for (let x = 0; x < extent; x++) {
             let expected = 0.125;
             const slot = x < pitch && y < pitch ? 0 : x >= 3 * pitch && y < pitch ? 3 : -1;
-            if (slot >= 0 && !abort) {
+            if (slot >= 0 && !abort && !noDirty) {
               const lx = (x - slot * pitch + 0.5 - 4) / 64 + (slot === 3 ? 2 : 0),
                 ly = (y + 0.5 - 4) / 64;
               const [u, v] = bary(lx, ly);
               const covered =
-                !backface && !offpage && u >= 0 && v >= 0 && u + v <= 1 && (!mask || gradient || u >= 0.35);
+                sourceCount > 0 &&
+                !backface &&
+                !offpage &&
+                u >= 0 &&
+                v >= 0 &&
+                u + v <= 1 &&
+                (!mask || gradient || u >= 0.35);
               expected = covered ? 0.75 : 0;
             }
             if (invalid && !abort) continue; // Commit rejection, not failed-frame atlas contents, is the validity contract.
@@ -453,6 +512,76 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         check(raster.plan.chunkCount === 1, "CSR fixture did not exercise multiple source ranges");
         await run({ triangles: 2 });
         await run({ mask: true, triangles: 2 });
+        raster.destroy();
+        raster = new VsmGeometryRaster(graphics, {
+          ...previous.input,
+          workCapacity: sourceCapacity,
+          maxBytes: 2 * 1024 * 1024
+        });
+        check(raster.plan.chunkCount === 1, "Large bin fixture must cross multiple scan tiles in one chunk");
+        const verifyBins = async () => {
+          await run({ triangles: 2, sourceCount: sourceCapacity, mixedBins: true });
+          const states = await inspectStorage(
+            raster.scratch.buffers.find((b) => b.label === "VSM/triangle bin counts and prefixes")
+          );
+          const indices = await inspectStorage(
+            raster.scratch.buffers.find((b) => b.label === "VSM/triangle bin indices")
+          );
+          const draws = await inspectStorage(raster.draws);
+          const firstSource = (raster.plan.chunkCount - 1) * raster.plan.chunkSize;
+          for (let bin = 0; bin < 6; bin++) {
+            const sources = [];
+            for (let source = firstSource; source < sourceCapacity; source++) {
+              if ((source % 3) * 2 + (source % 2) === bin) sources.push(source - firstSource);
+            }
+            const base = bin * raster.plan.chunkSize;
+            check(
+              JSON.stringify([...states.slice(bin * 4, bin * 4 + 4)]) ===
+                JSON.stringify([sources.length * 4, base, sources.length, 0]),
+              `Bin ${bin} counts/base mismatch: ${[...states.slice(bin * 4, bin * 4 + 4)]} expected ${[sources.length * 4, base, sources.length, 0]}`
+            );
+            check(
+              JSON.stringify([...draws.slice(bin * 4, bin * 4 + 4)]) ===
+                JSON.stringify([device.features.has("clip-distances") ? 3 : 15, sources.length * 4, 0, 0]),
+              `Bin ${bin} draw mismatch`
+            );
+            for (let rank = 0; rank < sources.length; rank++) {
+              const offset = (base + rank) * 4;
+              check(
+                JSON.stringify([...indices.slice(offset, offset + 4)]) ===
+                  JSON.stringify([sources[rank], rank * 4, (rank + 1) * 4, 0]),
+                `Bin ${bin} source rank ${rank} lost/reordered`
+              );
+            }
+          }
+        };
+        await verifyBins();
+        raster.destroy();
+        raster = new VsmGeometryRaster(graphics, {
+          ...previous.input,
+          workCapacity: sourceCapacity,
+          maxBytes: 800000
+        });
+        check(
+          raster.plan.chunkCount > 1 &&
+            raster.plan.chunkSize > 64 &&
+            sourceCapacity % raster.plan.chunkSize !== 0,
+          "Partial final chunk fixture must cross scan tiles"
+        );
+        await verifyBins();
+        await run({ sourceCount: 0 });
+        await run({ sourceCount: sourceCapacity, noDirty: true });
+        check(
+          [...(await inspectStorage(raster.draws))].every((word) => word === 0),
+          "Empty frame replayed stale bundle draw arguments"
+        );
+        await run({ sourceCount: sourceCapacity, mixedBins: true });
+        await run({ sourceCount: sourceCapacity, mixedBins: true, invalid: true });
+        check(
+          [...(await inspectStorage(raster.draws))].every((word) => word === 0),
+          "Invalid frame replayed stale bundle draw arguments"
+        );
+        await run({ sourceCount: sourceCapacity, mixedBins: true });
         results.push({
           clipDistances: device.features.has("clip-distances"),
           chunkCount,
@@ -462,6 +591,9 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           coverageGradients: true,
           sharedScratchRetirement: true,
           multiSourceTriangleCsr: true,
+          sixBinStableScan131Sources: true,
+          partialFinalChunk: true,
+          emptyFrameBundleRetry: true,
           abortRetry: true,
           invalidSource: true
         });

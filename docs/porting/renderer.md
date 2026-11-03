@@ -2214,6 +2214,16 @@ Kooch当前All Rights Reserved不可直接移植；Quasar/NullGraph/Render-Tech-
 - **证据**：当前execution步骤2记录的同一个GPU fixture，真实ordinary/Product source→新raster→depth、独立CPU coverage、两feature和生命周期通过；
   过滤、VT/full Renderer/Temporal最终集成与同条件性能资格留步骤3。以上仅提升列出的内核适配，不提升整个VSM/R07为adopted或Performance Improved。
 
+### 2026-11-03 chunk 调度参考与本地集成
+
+2026-11-03 chunk 调度补充（**Reference / Local integration，不新增 VSM donor adoption**）：
+核读 [WebGPU Samples BSD-3-Clause `e040ec1a20dbbe01afed30c812e825b2639cfe5b`](https://github.com/webgpu/webgpu-samples/blob/e040ec1a20dbbe01afed30c812e825b2639cfe5b/sample/renderBundles/main.ts)
+`renderScene/updateRenderBundle/frame`，参考命令一次录制、动态buffer内容及资源身份变化重建的完整机制，映射到 `VsmGeometryRaster` native bin bundle→每chunk executeBundles→原 depth atlas。
+未复制样例代码，不引入样例场景、instancing替代或新GPU缓存；[GPUWeb spec pin `4e829b310ba7381034b93b974eb1a6aabfb464f7`](https://github.com/gpuweb/gpuweb/blob/4e829b310ba7381034b93b974eb1a6aabfb464f7/spec/index.bs)
+核对 pass layout/usage scope/绑定清空语义。`GpuVsmGeometryAbi` bin区间、`vsmTriangleStreamWgsl::build_bins`沿用本地完整稳定scan、args分离和completion合并均属Local。
+保留全部triangle/page、MASK/梯度、clip/gutter、失败与提交合同；真实两裁剪profile GPU数值/生命周期和完整Bistro局部成本见[执行记录](../implementation/eengine-vsm-quality-execution-2026-10.md#2026-11-03bistro-chunk-调度局部优化)。
+本轮不提升Timberdoodle/Sundial/Colossus的既有来源范围，不将局部GPU改善冒称全Renderer或整体CPU提速。
+
 ### 步骤3实际映射与证据边界（2026-10-23）
 
 - **Adopt / Bevy 过滤与软阴影链**（同上MIT/Apache-2.0 pin）：

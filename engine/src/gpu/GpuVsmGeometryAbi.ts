@@ -27,16 +27,20 @@ export function planVsmGeometryChunks(
   workCapacity: number,
   pageCapacity: number,
   maxBytes: number,
-  vertexVectors = 1
+  vertexVectors = 1,
+  bins = 1
 ) {
   if (
-    ![workCapacity, pageCapacity, maxBytes, vertexVectors].every(Number.isSafeInteger) ||
+    ![workCapacity, pageCapacity, maxBytes, vertexVectors, bins].every(Number.isSafeInteger) ||
     workCapacity < 1 ||
+    workCapacity > 0xffffffff ||
     pageCapacity < 1 ||
     pageCapacity > 2048 ||
     maxBytes < 1 ||
     vertexVectors < 1 ||
-    vertexVectors > 7
+    vertexVectors > 7 ||
+    bins < 1 ||
+    bins > 65535
   ) {
     throw new RangeError("VSM geometry requires bounded source/page/attribute capacities");
   }
@@ -44,13 +48,15 @@ export function planVsmGeometryChunks(
   const sourceStride =
     (VSM_SOURCE_MESHLET_WORDS + VSM_SOURCE_VERTICES * vertexVectors * 4 + VSM_SOURCE_TRIANGLES) * 4;
   // CSR masks preserve all triangle/page hits without materializing 16/80B per
-  // incidence. One 16B source range indexes a bin, regardless of hit count.
+  // incidence. Independent bin segments remove the cross-bin prefix dispatch;
+  // each segment holds every source, irrespective of incidence count.
   const maskStride = (pageWords + 1) * 4;
-  const perSource = sourceStride + VSM_SOURCE_TRIANGLES * maskStride + 16;
+  const perSource = sourceStride + VSM_SOURCE_TRIANGLES * maskStride + bins * 16;
   const chunkSize = Math.min(
     workCapacity,
     Math.floor(maxBytes / perSource),
-    Math.floor(0xffffffff / (VSM_SOURCE_TRIANGLES * pageCapacity))
+    Math.floor(0xffffffff / (VSM_SOURCE_TRIANGLES * pageCapacity)),
+    Math.floor(0xffffffff / bins)
   );
   if (chunkSize < 1 || chunkSize * VSM_SOURCE_TRIANGLES * pageCapacity > 0xffffffff) {
     throw new RangeError("VSM scratch cannot hold even one complete source meshlet");
@@ -64,7 +70,7 @@ export function planVsmGeometryChunks(
     pageWords,
     maskStride,
     streamBytes: chunkSize * VSM_SOURCE_TRIANGLES * maskStride,
-    indexBytes: chunkSize * 16
+    indexBytes: chunkSize * bins * 16
   });
 }
 

@@ -252,6 +252,7 @@ ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(7) var<storage, read_write> states: array<vec4u>;
 @group(0) @binding(8) var<storage, read_write> indices: array<VsmSourceRange>;
 @group(1) @binding(0) var<storage, read_write> indirect: array<vec4u>;
+@group(1) @binding(1) var<storage, read_write> draws: array<vec4u>;
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
 var<workgroup> triangle_scan: array<u32, 128>;
 var<workgroup> source_scan: array<vec2u, 64>;
@@ -275,13 +276,18 @@ fn begin_frame() {
 }
 @compute @workgroup_size(1)
 fn begin_chunk() {
+  // The preceding raster pass has consumed its shared scratch before this
+  // dispatch. Only the final chunk needs a separate completion dispatch.
+  if settings.chunk.x != 0u && settings.chunk.x - settings.chunk.y < status.source_count {
+    atomicAdd(&status.completed_chunks, 1u);
+  }
   let active_count = select(vsm_chunk_count(), 0u, status.dirty_count == 0u || atomicLoad(&status.failure) != 0u);
   indirect[0] = vec4u(active_count, 1u, 1u, 0u);
   indirect[1] = vec4u(active_count, 1u, 1u, 0u);
   indirect[2] = vec4u(select(settings.control.x, 0u, active_count == 0u), 1u, 1u, 0u);
   for (var bin = 0u; bin < settings.control.x; bin++) {
     states[bin] = vec4u(0u);
-    indirect[4u + bin] = vec4u(0u);
+    draws[bin] = vec4u(0u);
   }
 }
 @compute @workgroup_size(128)
@@ -330,35 +336,9 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
   }
 }
 @compute @workgroup_size(64)
-fn count_bins(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+fn build_bins(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   let bin = group.x;
-  var total = vec2u(0u);
-  for (var meshlet = lane; meshlet < vsm_chunk_count(); meshlet += 64u) {
-    if prepared[meshlet].raster_bin == bin && prepared[meshlet].reserved != 0u {
-      total += vec2u(prepared[meshlet].reserved, 1u);
-    }
-  }
-  source_scan[lane] = total;
-  workgroupBarrier();
-  for (var offset = 32u; offset > 0u; offset >>= 1u) {
-    if lane < offset { source_scan[lane] += source_scan[lane + offset]; }
-    workgroupBarrier();
-  }
-  if lane == 0u { states[bin] = vec4u(source_scan[0].x, 0u, source_scan[0].y, 0u); }
-}
-@compute @workgroup_size(1)
-fn prefix_bins() {
-  var offset = 0u;
-  let failed = atomicLoad(&status.failure) != 0u;
-  for (var bin = 0u; bin < settings.control.x; bin++) {
-    states[bin].y = offset;
-    indirect[4u + bin] = vec4u(${clipDistances ? 3 : 15}u, select(states[bin].x, 0u, failed), 0u, 0u);
-    offset += states[bin].z;
-  }
-}
-@compute @workgroup_size(64)
-fn scatter_bins(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
-  let bin = group.x;
+  let first = bin * settings.chunk.y;
   if lane == 0u { uniform_chunk_count = vsm_chunk_count(); }
   let count = workgroupUniformLoad(&uniform_chunk_count);
   var carry = vec2u(0u);
@@ -381,10 +361,14 @@ fn scatter_bins(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_i
     }
     let inclusive = carry + source_scan[lane];
     if item.y != 0u {
-      indices[states[bin].y + inclusive.y - 1u] = VsmSourceRange(meshlet, inclusive.x - item.x, inclusive.x, 0u);
+      indices[first + inclusive.y - 1u] = VsmSourceRange(meshlet, inclusive.x - item.x, inclusive.x, 0u);
     }
     carry += source_scan[63];
     workgroupBarrier();
+  }
+  if lane == 0u {
+    states[bin] = vec4u(carry.x, first, carry.y, 0u);
+    draws[bin] = vec4u(${clipDistances ? 3 : 15}u, select(carry.x, 0u, atomicLoad(&status.failure) != 0u), 0u, 0u);
   }
 }
 @compute @workgroup_size(1)

@@ -224,13 +224,22 @@ test("directional clipmap keeps a world-fixed basis and camera-centered window",
 
 test("VSM CSR chunk planning bounds all hits and complete source chunks", () => {
   for (const vectors of [1, 2, 7]) {
-    const plan = planVsmGeometryChunks(131072, 64, 32 * 1024 * 1024, vectors);
-    assert.ok(plan.sourceBytes + plan.streamBytes + plan.indexBytes <= 32 * 1024 * 1024);
-    assert.ok(plan.chunkSize * plan.chunkCount >= 131072);
-    assert.equal(plan.streamBytes, plan.chunkSize * 128 * (2 + 1) * 4);
+    for (const bins of [2, 6, 32]) {
+      for (const pages of [64, 1287, 2048]) {
+        const plan = planVsmGeometryChunks(131072, pages, 32 * 1024 * 1024, vectors, bins);
+        assert.ok(plan.sourceBytes + plan.streamBytes + plan.indexBytes <= 32 * 1024 * 1024);
+        assert.ok(plan.chunkSize * plan.chunkCount >= 131072);
+        assert.equal(plan.streamBytes, plan.chunkSize * 128 * (Math.ceil(pages / 32) + 1) * 4);
+        assert.equal(plan.indexBytes, plan.chunkSize * bins * 16);
+        assert.ok((bins - 1) * plan.chunkSize + plan.chunkSize <= plan.indexBytes / 16);
+        assert.ok(plan.chunkSize * 128 * pages <= 0xffffffff);
+      }
+    }
   }
   assert.throws(() => planVsmGeometryChunks(1, 2048, 32), /scratch/);
   assert.throws(() => planVsmGeometryChunks(0, 64, 10000), /capacities/);
+  assert.throws(() => planVsmGeometryChunks(3, 64, 10000, 1, 0), /capacities/);
+  assert.throws(() => planVsmGeometryChunks(3, 64, 10000, 1, 65536), /capacities/);
 });
 
 test("rolling fine domain has independent unique addresses for every coarse guard cell", () => {
