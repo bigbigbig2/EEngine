@@ -44,6 +44,19 @@ export type CookedAssetTask = CookedTaskHeader & {
   readonly registration?: CookedGeometryRegistration;
 };
 
+/** Bounded transport envelope; each result keeps its original session/task identity. */
+export interface CookedGeometryBatch {
+  readonly version: 6;
+  readonly kind: "geometry-batch";
+  readonly tasks: readonly CookedAssetTask[];
+}
+
+export interface CookedGeometryBatchResult {
+  readonly kind: "geometry-batch";
+  readonly decoderMemoryBytes: number;
+  readonly results: readonly CookedAssetResult[];
+}
+
 export interface CookedPreparedPage {
   readonly pageId: number;
   readonly bytes: ArrayBuffer;

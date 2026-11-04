@@ -22,6 +22,137 @@ globalThis.GPUTextureUsage ??= {
 };
 const { Renderer } = await import("../../.test-dist/render/pipeline/RendererCore.js");
 const { GPUCommandContext } = await import("../../.test-dist/framegraph/GPUCommandContext.js");
+
+test("shutdown aborts cold publication mutations before destroying graphics owners", () => {
+  const renderer = new Renderer();
+  const events = [];
+  let pending = true;
+  renderer.publicationCommand = {
+    closed: false,
+    abort() {
+      pending = false;
+      events.push("publication abort");
+    }
+  };
+  renderer.imagePreparationCommand = {
+    closed: false,
+    abort() {
+      events.push("image abort");
+    }
+  };
+  renderer._graphics = {
+    destroy() {
+      assert.equal(pending, false);
+      events.push("graphics destroy");
+    }
+  };
+  renderer.destroy();
+  assert.deepEqual(events, ["publication abort", "image abort", "graphics destroy"]);
+});
+
+test("early publication keeps servicing late capacity without waiting on its own tail", async () => {
+  const renderer = new Renderer();
+  const ready = deferred();
+  renderer._graphics = { device: {} };
+  renderer._publicationTail = new Promise(() => {});
+  renderer._modelResidency = { capacityPending: false };
+  let growth = 0;
+  renderer.prepareContentCapacity = (epoch) => {
+    assert.equal(epoch, renderer.deviceEpoch);
+    growth++;
+    renderer._modelResidency.capacityPending = false;
+    ready.resolve();
+  };
+  const waiting = renderer.waitForPublicationContent({ whenContentReady: () => ready.promise }, renderer.deviceEpoch);
+  renderer._modelResidency.capacityPending = true;
+  await waiting;
+  assert.equal(growth, 1);
+});
+
+test("cold image recording batches sixteen inputs and drains scratch before retry", async () => {
+  const original = GPUCommandContext.create;
+  const commands = [];
+  GPUCommandContext.create = () => {
+    const command = {
+      closed: false,
+      records: 0,
+      gpuDone: Promise.resolve(),
+      finish() {
+        this.closed = true;
+      },
+      abort() {
+        this.closed = true;
+      }
+    };
+    commands.push(command);
+    return command;
+  };
+  const renderer = new Renderer();
+  renderer._graphics = {};
+  try {
+    const record = (command) => {
+      command.records++;
+      return "recorded";
+    };
+    for (let i = 0; i < 17; i++) await renderer.recordImageBatch(record);
+    assert.deepEqual(
+      commands.map((command) => command.records),
+      [16, 1]
+    );
+    assert.deepEqual(
+      commands.map((command) => command.closed),
+      [true, false]
+    );
+    let calls = 0;
+    await renderer.recordImageBatch((command) => {
+      if (calls++ === 0) return "needs-drain";
+      command.records++;
+      return "recorded";
+    });
+    assert.equal(commands[1].closed, true);
+    await renderer.drainImagePreparation();
+    assert.equal(commands[2].closed, true);
+    await assert.rejects(
+      renderer.recordImageBatch(() => "needs-drain"),
+      /empty preparation batch/
+    );
+    assert.equal(renderer.imagePreparationCommand, undefined);
+  } finally {
+    GPUCommandContext.create = original;
+  }
+});
+
+test("an old image drain cannot create or clear a new device epoch's batch", async () => {
+  const original = GPUCommandContext.create;
+  const fence = deferred();
+  const old = {
+    closed: false,
+    gpuDone: fence.promise,
+    finish() {
+      this.closed = true;
+    },
+    abort() {
+      this.closed = true;
+    }
+  };
+  const renderer = new Renderer();
+  renderer._graphics = {};
+  GPUCommandContext.create = () => old;
+  try {
+    await renderer.recordImageBatch(() => "recorded");
+    const pending = renderer.recordImageBatch(() => "needs-drain");
+    const failure = assert.rejects(pending, /expired Renderer device/);
+    await Promise.resolve();
+    renderer.deviceEpoch++;
+    const replacement = {};
+    renderer.imagePreparationCommand = replacement;
+    fence.resolve();
+    await failure;
+    assert.equal(renderer.imagePreparationCommand, replacement);
+  } finally {
+    GPUCommandContext.create = original;
+  }
+});
 function deferred() {
   let resolve, reject;
   const promise = new Promise((yes, no) => {

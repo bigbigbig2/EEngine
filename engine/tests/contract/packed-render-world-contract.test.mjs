@@ -291,6 +291,38 @@ test("GPU Render World publishes stage and release only when their command commi
   assert.equal(runtime.counterSink.destroyed, true);
 });
 
+test("binding-independent world preparation defers geometry and instances until finish, including abort", () => {
+  const fixture = createPackedRegistryFixture();
+  let bindingsRead = 0;
+  const bindings = () => {
+    bindingsRead++;
+    return { productTableSlot: 2, productGeneration: 1 };
+  };
+  const stage = (command) => fixture.registry.stagePublication(
+    fixture.scene,
+    publicationSource(fixture),
+    bindings,
+    new Int32Array(fixture.manifest.source.count).fill(-1),
+    0,
+    command
+  );
+  const aborted = new FakeCommand("deferred-abort");
+  stage(aborted);
+  aborted.abort(new Error("cancel during compilation"));
+  assert.equal(bindingsRead, 0);
+  assert.deepEqual(fixture.calls.stages, ["texture", "material", "texture-abort", "material-abort"]);
+  const command = new FakeCommand("deferred-finish");
+  const handle = stage(command);
+  const runtime = fixture.registry.previewStagedRuntime(handle);
+  assert.throws(() => runtime.virtualGeometry, /not ready/);
+  assert.throws(() => runtime.instanceHandle, /not ready/);
+  assert.equal(fixture.registry.runtime(fixture.scene), null);
+  command.finish();
+  assert.equal(bindingsRead, 1);
+  assert.equal(runtime.virtualGeometry.productTableSlot, 2);
+  assert.strictEqual(fixture.registry.runtime(fixture.scene), runtime);
+});
+
 test("RenderWorld retains Appearance programs and awaits GPU publication readiness before commit", async () => {
   const fixture = createPackedRegistryFixture();
   const programs = installAppearanceDevice(fixture.graphics);

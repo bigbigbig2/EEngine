@@ -42,6 +42,10 @@ verifies:
     - engine/src/gpu/TextureResidency.ts
     - engine/src/gpu/VirtualTextureResidency.ts
     - engine/src/gpu/ScenePublication.ts
+    - engine/src/gpu/GpuModelResidency.ts
+    - engine/src/gpu/GpuRenderWorld.ts
+    - engine/src/gpu/GeometryProductMultiRuntime.ts
+    - engine/src/render/pipeline/RendererCore.ts
 ---
 
 # EEngine Offline Asset Compiler：Exact 优先的统一资产编译与发布
@@ -409,3 +413,13 @@ Transport先资格后迁移：A保留AVIF→RGBA→原Spark BC；B固定Basis完
 真实冷访问observer是可关闭的IO诊断，不是新Manager/遥测平台。planner在stable buckets里比较三种有界布局；trace first-use可影响顺序，但无净收益时cost模式保留更低成本候选。Runtime访问采集、repack CLI、同trace认证IO replay和相同相机Renderer对照共用现有helper。没有新的每帧material lookup、decompression或prototype rebuilding。
 
 Transport加上PNG对照；AVIF/PNG/BC+Zstd的decode、准备、upload、首次/完整mip成本与质量一起比较。Basis候选仍固定既有pin，未通过完整质量/Web部署闭包者不升级ABI。整体未胜出则保留Image5 AVIF/PNG与exact raw/Zstd；局部tail或toy图胜出不授权所有texture切换。精确结果及不可测指标见[执行§21](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-final-results)。本轮不进入Compact Geometry。
+
+## 20. 默认启动优化边界（2026-11-04）
+
+用户授权A→B→C→D→E：保持完整场景与原画质，优化真实冷工作而非新增降质首屏。Loader以最多32个block、8MiB instance frontier分层批读model→Geometry Product→metadata，再原子激活cell；metadata仍受64MiB retained admission。Release metadata复用既有Image delivery区间规划，单批最多64 blobs、8MiB useful、9MiB fetched、4KiB gap、12.5% overfetch，逐blob认证不变；Compiler/composition/repack用同一activation locality提示，不改变任何Product/Scene内容身份。
+
+Cooked preparation按最多16个任务/8MiB估算工作集合并跨Product Worker消息，既有codec、query校验和prepared attributes不变；每项保留session/epoch/task与结果身份。几何范围只合并相邻/包含区间，不借用未预留的overfetch；descriptor clone与encoded副本纳入cold credit，取消共享任务不能提前释放仍在Worker消费的input credit。无长期payload cache，无新增稳态任务。
+
+Renderer仅在真实candidate descriptor/layout已成立后，并行启动material、必要view/VSM/AO及SSSR准备；不以未入驻Product发布GPU候选。所有activation页、mandatory textures与native program ready后才commit。纹理bootstrap最多16次record共用既有command，scratch不足先drain重试，最终publication前排空；不得删除fence或将未完成mapping提前公开。销毁先abort未提交world/image事务，再销毁GPU owners。
+
+初次admission区分metadata-ready与activation-ready：前者只允许生成真实material/layout和启动异步编译，不允许消费GPU页。GpuRenderWorld延迟获取geometry bindings和实例化，直到完整content及native准备成功后的command finish；等待期间仍服务原有capacity事务，不排到自身publication tail后。后续revision必须等activation成功才替换旧part，失败/取消先drain再归还源与allocation。实际完成范围、成本与残余关键路径只见[执行§23](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#startup-results)。不进入GI算法/BVH专项。

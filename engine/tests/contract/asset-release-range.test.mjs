@@ -74,7 +74,7 @@ test("compact locator working set avoids prefix churn inside the unchanged 8MiB 
 
 test("range frontier uses four existing IO credits and drains corrupt/cancelled batches without revoking siblings", async () => {
   const bodies = Array.from({ length: 8 }, (_, index) => Buffer.from(`range-${index}-payload`));
-  const shard = Buffer.concat(bodies.flatMap((body) => [body, Buffer.from([0])]));
+  const shard = Buffer.concat(bodies.flatMap((body) => [body, Buffer.alloc(8192)]));
   const shardId = contentHash(shard);
   let offset = 0;
   const rows = bodies.map((body) => {
@@ -89,7 +89,7 @@ test("range frontier uses four existing IO credits and drains corrupt/cancelled 
       kinds: ["instance"],
       priority: 1
     };
-    offset += body.length + 1;
+    offset += body.length + 8192;
     return row;
   });
   const pages = {};
@@ -244,16 +244,16 @@ test("compact locator eviction stays bounded and refreshes hits without retainin
   }
 });
 
-test("adjacent cold batches share one Range and still authenticate every blob; corruption and capacity reject", async () => {
+test("bounded-gap cold batches share one Range and still authenticate every blob; corruption and capacity reject", async () => {
   const payloads = [Buffer.from("first payload"), Buffer.from("second payload")];
   const ids = payloads.map(contentHash),
-    shard = Buffer.concat(payloads),
+    shard = Buffer.concat([payloads[0], Buffer.from([0]), payloads[1]]),
     shardId = contentHash(shard);
   const rows = payloads.map((bytes, index) => ({
     id: ids[index],
     bytes: bytes.length,
     decodedBytes: bytes.length,
-    offset: String(index ? payloads[0].length : 0),
+    offset: String(index ? payloads[0].length + 1 : 0),
     objectBytes: String(shard.length),
     uri: `shards/${shardId}.oepack`,
     kind: "instance",
@@ -307,6 +307,7 @@ test("adjacent cold batches share one Range and still authenticate every blob; c
     assert.equal(events.length, 1);
     assert.equal(events[0].ranges, requests);
     assert.equal(events[0].bytes, shard.length);
+    assert.equal(events[0].usefulBytes, payloads[0].length + payloads[1].length);
     assert.equal(events[0].cell, "0/0/0");
     assert.deepEqual([...events[0].ids].sort(), [...ids].sort());
     for (const [index, id] of ids.entries()) assert.deepEqual(Buffer.from(batch.get(id)), payloads[index]);

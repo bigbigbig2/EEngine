@@ -616,7 +616,7 @@ export class ScenePublication {
     return placements;
   }
   /** Preparation does not acknowledge source journals or change membership. */
-  async prepare(): Promise<void> {
+  async prepare(metadataOnly = false): Promise<void> {
     if (this.disposed || this.pending) {
       throw new Error("Scene publication is disposed or already preparing");
     }
@@ -634,7 +634,11 @@ export class ScenePublication {
           this.leases.set(identity, this.content.acquire(content));
         }
       }
-      await Promise.all([...wanted.keys()].map((identity) => this.leases.get(identity)!.ready));
+      await Promise.all(
+        [...wanted.keys()].map((identity) =>
+          metadataOnly ? this.leases.get(identity)!.metadataReady : this.leases.get(identity)!.ready
+        )
+      );
       if (this.disposed) {
         throw new Error("Scene was released during preparation");
       }
@@ -648,7 +652,11 @@ export class ScenePublication {
         }
       }
       await Promise.all(
-        [...this.contents(latest)].map((content) => this.leases.get(content.identity)!.ready)
+        [...this.contents(latest)].map((content) =>
+          metadataOnly
+            ? this.leases.get(content.identity)!.metadataReady
+            : this.leases.get(content.identity)!.ready
+        )
       );
     } catch (error) {
       this.fail(error);
@@ -656,6 +664,9 @@ export class ScenePublication {
     } finally {
       this.pending = false;
     }
+  }
+  async whenContentReady(): Promise<void> {
+    await Promise.all([...this.leases.values()].map((lease) => lease.ready));
   }
   private *placements(candidate: Candidate): Iterable<Placement> {
     yield* candidate.nodes.values();

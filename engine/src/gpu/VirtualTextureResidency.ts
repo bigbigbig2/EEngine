@@ -413,7 +413,7 @@ export class VirtualTextureResidency {
   async bootstrap(
     source: ImageTextureSource,
     publication: GPUCommandContext,
-    batch: (record: (command: ImageRecordCommand) => void) => Promise<void>,
+    batch: (record: (command: ImageRecordCommand) => "recorded" | "needs-drain" | void) => Promise<void>,
     signal?: AbortSignal
   ): Promise<void> {
     const record = this.sources.get(source);
@@ -439,12 +439,10 @@ export class VirtualTextureResidency {
             await batch((command) => {
               if (!record.live || publication.closed || this.stopped)
                 throw new Error("VT bootstrap was cancelled before recording");
-              if (this.transcoder.recordTailLevel(command, leases, level, destination) !== "recorded") {
-                throw new RangeError(
-                  "One complete protected tail level cannot fit an empty preparation batch"
-                );
-              }
+              const result = this.transcoder.recordTailLevel(command, leases, level, destination);
+              if (result !== "recorded") return result;
               this.countImageUpload(page, leases, level.width, level.height);
+              return result;
             });
           } finally {
             for (const lease of leases) lease.close();
@@ -951,7 +949,7 @@ export class VirtualTextureResidency {
         }
       }
     }
-    for (let index = 0; index < pending.length; ) {
+    for (let index = 0; index < pending.length;) {
       const page = pending[index]!;
       const slots = available.get(page.pool)!;
       if (slots <= 0) {

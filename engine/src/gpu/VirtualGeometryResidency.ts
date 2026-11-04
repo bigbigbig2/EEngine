@@ -200,6 +200,8 @@ export interface VirtualGeometryResidencyEvidenceV1 {
 export interface VirtualGeometryResidencyOptionsV1 extends GeometryProductResidencyProfileOptionsV1 {
   /** Scene directory owns GPU metadata; this owner retains CPU source and pages. */
   readonly directory?: GeometryProductPageLocationSinkV1;
+  /** Internal preparation notification, not permission to consume GPU pages. */
+  readonly onMetadataReady?: (owner: VirtualGeometryResidency) => void;
 }
 
 export interface GeometryProductGpuBindingsV1 {
@@ -508,6 +510,7 @@ export class VirtualGeometryResidency {
       const weakOwner = new WeakRef(owner);
       void device.lost?.then(() => weakOwner.deref()?.abandonForDeviceLoss());
       signal?.addEventListener("abort", cancel, { once: true });
+      options.onMetadataReady?.(owner);
       await owner.#fillActivationCut();
       return owner;
     } catch (error) {

@@ -7,6 +7,7 @@ import {
   type CookedGeometryRegistration,
   type CookedTaskHeader
 } from "./CookedAssetProtocol.js";
+import type { CookedGeometryBatch, CookedGeometryBatchResult } from "./CookedAssetProtocol.js";
 import { loadAssetBatch } from "../AssetLoadBatch.js";
 import {
   markPageIntegrityPreverifiedV1,
@@ -134,6 +135,32 @@ export class CookedAssetPreparation {
         if ((result as { version?: number } | null)?.version === 7) {
           closeImageTextureResult(result as ImageTextureResult);
         }
+      },
+      resultItems: (result, request) => {
+        const batch = result as CookedGeometryBatchResult;
+        const input = request as CookedGeometryBatch;
+        if (input?.kind !== "geometry-batch") return [];
+        if (
+          batch?.kind !== "geometry-batch" ||
+          !Array.isArray(batch.results) ||
+          batch.results.length !== input.tasks.length ||
+          batch.results.length > 16 ||
+          batch.results.some((value) => !value || value.version !== 6 || typeof value.ok !== "boolean")
+        ) {
+          throw new Error("Invalid geometry batch receipt");
+        }
+        for (let i = 0; i < input.tasks.length; i++) {
+          const expected = input.tasks[i]!,
+            actual = batch.results[i]!;
+          if (
+            expected.session !== actual.session ||
+            expected.epoch !== actual.epoch ||
+            expected.task !== actual.task
+          ) {
+            throw new Error("Cooked receipt protocol/session/task epoch mismatch");
+          }
+        }
+        return batch.results;
       },
       retainedBytes: (result) => {
         const bytes = (result as { decoderMemoryBytes?: unknown } | null)?.decoderMemoryBytes;
@@ -868,9 +895,16 @@ export class CookedAssetPreparation {
     const readyBytes = decodedBytes * 2;
     // Admit the entire result domain atomically. Partial ready reservations can
     // otherwise deadlock two bootstrap batches waiting on each other's tails.
+    const registrationBytes = Object.values(registration.descriptor).reduce<number>(
+      (sum, part) => sum + (ArrayBuffer.isView(part) ? part.byteLength : 0),
+      4096 +
+        registration.pages.length * 512 +
+        registration.groups.length * 128 +
+        registration.formats.length * 128
+    );
     const release = await this.#credit.acquire(
       {
-        total: encodedBytes * 2 + decodedBytes * 3,
+        total: encodedBytes * 3 + decodedBytes * 3 + registrationBytes * Math.min(4, spans.length),
         encoded: encodedBytes,
         ready: readyBytes
       },
@@ -952,6 +986,7 @@ export class CookedAssetPreparation {
         }
       });
       this.#assertSession(session, combined);
+      lease.drained();
       lease.imported();
       const ordered = Array.from(pageIds, (id) => pages.get(id)!);
       pages.clear();
@@ -960,6 +995,7 @@ export class CookedAssetPreparation {
       for (const page of pages.values()) {
         releasePreparedPage(page);
       }
+      lease.drained();
       lease.cancel();
       throw error;
     }
@@ -1013,6 +1049,109 @@ export class CookedAssetPreparation {
     this.#assertSession(session);
     return { version: 6, session, epoch: 1, task: ++this.#task };
   }
+  readonly #geometryFrontier: {
+    task: CookedAssetTask;
+    bytes: number;
+    priority: 0 | 1 | 2;
+    signal: AbortSignal;
+    resolve: (result: CookedAssetResult) => void;
+    reject: (error: unknown) => void;
+  }[] = [];
+  #geometryScheduled = false;
+
+  #geometryTask(
+    task: CookedAssetTask,
+    bytes: number,
+    priority: 0 | 1 | 2,
+    signal: AbortSignal,
+    registration?: { key: string; value: unknown }
+  ): Promise<CookedAssetResult> {
+    return new Promise((resolve, reject) => {
+      const value = registration?.value as CookedGeometryRegistration | undefined;
+      const metadataBytes = value
+        ? Object.values(value.descriptor).reduce<number>(
+            (sum, part) => sum + (ArrayBuffer.isView(part) ? part.byteLength : 0),
+            4096 + value.pages.length * 512 + value.groups.length * 128 + value.formats.length * 128
+          )
+        : 0;
+      this.#geometryFrontier.push({
+        task: { ...task, registration: value },
+        bytes: bytes + metadataBytes,
+        priority,
+        signal,
+        resolve,
+        reject
+      });
+      if (!this.#geometryScheduled) {
+        this.#geometryScheduled = true;
+        setTimeout(() => {
+          void this.#flushGeometry();
+        }, 0);
+      }
+    });
+  }
+
+  async #flushGeometry(): Promise<void> {
+    this.#geometryScheduled = false;
+    const pending = this.#geometryFrontier.splice(0);
+    while (pending.length) {
+      const first = pending.shift()!;
+      const batch = [first];
+      let bytes = first.bytes;
+      while (
+        pending.length &&
+        batch.length < 16 &&
+        pending[0]!.priority === first.priority &&
+        bytes + pending[0]!.bytes <= 8 * MiB
+      ) {
+        const next = pending.shift()!;
+        batch.push(next);
+        bytes += next.bytes;
+      }
+      // Independent source cancellation withdraws only its waiter. The physical
+      // envelope is cancelled when its last live consumer disappears.
+      const abort = new AbortController();
+      const check = () => {
+        if (batch.every((entry) => entry.signal.aborted)) abort.abort(first.signal.reason);
+      };
+      for (const entry of batch) entry.signal.addEventListener("abort", check, { once: true });
+      check();
+      const work = async () => {
+        let releaseIo: (() => void) | undefined;
+        try {
+          releaseIo = await this.#io.acquire(
+            { total: 1, encoded: 0, ready: 0 },
+            first.priority,
+            abort.signal
+          );
+          const result = await this.#pool.submit<CookedGeometryBatch, CookedGeometryBatchResult>({
+            request: { version: 6, kind: "geometry-batch", tasks: batch.map((entry) => entry.task) },
+            transfer: [],
+            estimatedPeakBytes: bytes,
+            priority: first.priority,
+            signal: abort.signal
+          });
+          if (result.kind !== "geometry-batch" || result.results.length !== batch.length) {
+            throw new Error("Geometry batch receipt domain mismatch");
+          }
+          for (let i = 0; i < batch.length; i++) {
+            const entry = batch[i]!;
+            if (entry.signal.aborted) entry.reject(entry.signal.reason);
+            else entry.resolve(result.results[i]!);
+          }
+        } finally {
+          releaseIo?.();
+        }
+      };
+      void work()
+        .catch((error) => {
+          for (const entry of batch) entry.reject(error);
+        })
+        .finally(() => {
+          for (const entry of batch) entry.signal.removeEventListener("abort", check);
+        });
+    }
+  }
   async #submit(
     task: CookedAssetTask,
     estimatedPeakBytes: number,
@@ -1021,16 +1160,8 @@ export class CookedAssetPreparation {
     registration?: { key: string; value: unknown }
   ): Promise<CookedAssetResult> {
     const combined = this.#signal(task.session, signal);
-    const releaseIo = await this.#io.acquire({ total: 1, encoded: 0, ready: 0 }, priority, combined);
-    try {
-      const result = await this.#pool.submit<CookedAssetTask, CookedAssetResult>({
-        request: task,
-        transfer: [],
-        estimatedPeakBytes,
-        priority,
-        signal: combined,
-        registration
-      });
+    {
+      const result = await this.#geometryTask(task, estimatedPeakBytes, priority, combined, registration);
       this.#assertSession(task.session, signal);
       assertAssetWorkerResult(result);
       if (
@@ -1054,8 +1185,6 @@ export class CookedAssetPreparation {
         metrics.ranges++;
       }
       return result;
-    } finally {
-      releaseIo();
     }
   }
 }
@@ -1069,6 +1198,16 @@ function geometryReadyLease(
   let remaining = decodedBytes;
   let imported = false;
   let active = true;
+  let inputPending = true;
+  let cancelled = false;
+  const cancel = () => {
+    cancelled = true;
+    if (active && !inputPending) {
+      active = false;
+      release();
+      finished();
+    }
+  };
   const shrink = () => {
     const bytes = remaining * 2;
     release({ total: bytes, encoded: 0, ready: bytes });
@@ -1078,6 +1217,10 @@ function geometryReadyLease(
     }
   };
   return {
+    drained() {
+      inputPending = false;
+      if (cancelled) cancel();
+    },
     releasePage(bytes: number) {
       if (!active) {
         return;
@@ -1093,13 +1236,7 @@ function geometryReadyLease(
         shrink();
       }
     },
-    cancel() {
-      if (active) {
-        active = false;
-        release();
-        finished();
-      }
-    }
+    cancel
   };
 }
 

@@ -15,6 +15,7 @@ interface SharedProduct {
   readonly cancel: AbortController;
   readonly releaseContent: () => void;
   readonly ready: Promise<GeometryProductShardHandleV1>;
+  readonly metadataReady: Promise<GeometryProductShardHandleV1>;
   references: number;
   released?: boolean;
 }
@@ -28,6 +29,7 @@ export interface ResidentModelPart {
 export interface ResidentModelLease {
   readonly content: ModelInstanceContent;
   readonly ready: Promise<void>;
+  readonly metadataReady: Promise<void>;
   readonly settled: Promise<void>;
   readonly parts: readonly ResidentModelPart[];
   readonly revision: number;
@@ -43,6 +45,7 @@ interface Entry {
   readonly cancel: AbortController;
   readonly parts: ResidentModelPart[];
   readonly ready: Promise<void>;
+  readonly metadataReady: Promise<void>;
   settled: Promise<void>;
   revision: number;
   references: number;
@@ -116,6 +119,13 @@ export class GpuModelResidency {
       }
       let resolve!: () => void;
       let reject!: (error: unknown) => void;
+      let metadataResolve!: () => void;
+      let metadataReject!: (error: unknown) => void;
+      const metadataReady = new Promise<void>((yes, no) => {
+        metadataResolve = yes;
+        metadataReject = no;
+      });
+      void metadataReady.catch(() => undefined);
       const ready = new Promise<void>((yes, no) => {
         resolve = yes;
         reject = no;
@@ -127,6 +137,7 @@ export class GpuModelResidency {
         cancel: new AbortController(),
         parts: [],
         ready,
+        metadataReady,
         settled: Promise.resolve(),
         revision: 0,
         references: 0,
@@ -141,9 +152,10 @@ export class GpuModelResidency {
       this.entries.set(content.identity, entry);
       this.ownedEntries.add(entry);
       const owned = entry;
-      owned.settled = this.consume(owned, resolve).catch((error: unknown) => {
+      owned.settled = this.consume(owned, resolve, metadataResolve).catch((error: unknown) => {
         owned.error = error;
         reject(error);
+        metadataReject(error);
         throw error;
       });
       void ready.catch(() => undefined);
@@ -157,6 +169,7 @@ export class GpuModelResidency {
     return Object.freeze({
       content,
       ready: owned.ready,
+      metadataReady: owned.metadataReady,
       settled: owned.settled,
       get parts() {
         return owned.parts;
@@ -172,12 +185,13 @@ export class GpuModelResidency {
     });
   }
 
-  private async consume(entry: Entry, ready: () => void): Promise<void> {
+  private async consume(entry: Entry, ready: () => void, metadataReady: () => void): Promise<void> {
     for await (const source of entry.provider.revisions(entry.cancel.signal)) {
       let transferred = false;
       let shard: GeometryProductShardHandleV1 | undefined;
       let products: GeometryProductMultiRuntimeV1 | undefined;
       let shared: SharedProduct | undefined;
+      let pendingPart: ResidentModelPart | undefined;
       try {
         entry.cancel.signal.throwIfAborted();
         products = this.products;
@@ -186,7 +200,7 @@ export class GpuModelResidency {
         void appearance.catch(() => undefined);
         transferred = true;
         shared = this.acquireSharedProduct(entry, source, products);
-        shard = await this.waitForShared(shared, entry.cancel.signal);
+        shard = await this.waitForShared(shared, entry.cancel.signal, true);
         const mapped = await appearance;
         entry.cancel.signal.throwIfAborted();
         if (mapped.profiles.length !== shard.assetCount) {
@@ -201,6 +215,12 @@ export class GpuModelResidency {
           appearance: mapped,
           geometryIndices: Object.freeze([...indices])
         });
+        // Only the initial admission exposes metadata early. Later revisions
+        // must preserve the currently usable part until activation succeeds.
+        const initial = entry.parts.length === 0;
+        if (!initial) {
+          await this.waitForShared(shared, entry.cancel.signal);
+        }
         this.sharedParts.set(part, shared);
         const replaces = source.descriptor.replaces;
         if (replaces) {
@@ -224,8 +244,17 @@ export class GpuModelResidency {
           entry.parts.push(part);
         }
         entry.revision++;
+        if (initial) pendingPart = part;
+        metadataReady();
+        if (initial) await this.waitForShared(shared, entry.cancel.signal);
+        pendingPart = undefined;
         ready();
       } catch (error) {
+        if (pendingPart) {
+          entry.parts.splice(entry.parts.indexOf(pendingPart), 1);
+          this.sharedParts.delete(pendingPart);
+          entry.revision++;
+        }
         if (shared) {
           await this.releaseSharedProduct(shared);
         } else if (shard && products && !this.destroyed && this.productsValue === products) {
@@ -245,6 +274,7 @@ export class GpuModelResidency {
       throw new Error("Model producer ended without an admissible Product");
     }
     ready();
+    metadataReady();
   }
 
   /** Geometry admission is keyed independently of the Model's concrete material
@@ -297,14 +327,24 @@ export class GpuModelResidency {
       this.closeProvider(entry);
       retainContent();
     };
-    const ready = products.load(source, { signal: cancel.signal }).then((shard) => {
-      if (this.destroyed) throw new Error("Shared geometry belongs to a destroyed device epoch");
-      this.streamingValue ??= new GeometryPageStreamingRuntimeV1(this.device, shard.residency);
-      this.streamingValue.registerProduct(source, shard.residency);
-      this.admissions++;
-      return shard;
+    let resolveMetadata!: (handle: GeometryProductShardHandleV1) => void;
+    let rejectMetadata!: (error: unknown) => void;
+    const metadataReady = new Promise<GeometryProductShardHandleV1>((yes, no) => {
+      resolveMetadata = yes;
+      rejectMetadata = no;
     });
-    const shared = { key, metadata, cancel, releaseContent, ready, references: 1 };
+    void metadataReady.catch(() => undefined);
+    const ready = products
+      .load(source, { signal: cancel.signal, onMetadataReady: resolveMetadata })
+      .then((shard) => {
+        if (this.destroyed) throw new Error("Shared geometry belongs to a destroyed device epoch");
+        this.streamingValue ??= new GeometryPageStreamingRuntimeV1(this.device, shard.residency);
+        this.streamingValue.registerProduct(source, shard.residency);
+        this.admissions++;
+        return shard;
+      });
+    void ready.catch(rejectMetadata);
+    const shared = { key, metadata, cancel, releaseContent, ready, metadataReady, references: 1 };
     this.sharedMetadataBytes += metadata.byteLength;
     this.sharedProducts.set(key, shared);
     this.ownedProducts.add(shared);
@@ -312,7 +352,11 @@ export class GpuModelResidency {
     return shared;
   }
 
-  private waitForShared(shared: SharedProduct, signal: AbortSignal): Promise<GeometryProductShardHandleV1> {
+  private waitForShared(
+    shared: SharedProduct,
+    signal: AbortSignal,
+    metadata = false
+  ): Promise<GeometryProductShardHandleV1> {
     signal.throwIfAborted();
     return new Promise((resolve, reject) => {
       const abort = () => {
@@ -320,7 +364,7 @@ export class GpuModelResidency {
         reject(signal.reason);
       };
       signal.addEventListener("abort", abort, { once: true });
-      void shared.ready.then(
+      void (metadata ? shared.metadataReady : shared.ready).then(
         (value) => {
           signal.removeEventListener("abort", abort);
           resolve(value);

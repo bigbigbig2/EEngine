@@ -12,7 +12,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function fixture(replacement) {
+function fixture(replacement, activation) {
   let retains = 0,
     starts = 0,
     cancels = 0,
@@ -30,7 +30,7 @@ function fixture(replacement) {
   const device = { queue: { onSubmittedWorkDone: () => Promise.resolve() } };
   const owner = new GpuModelResidency(device);
   owner.productsValue = {
-    async load(source) {
+    async load(source, options) {
       const slot = source.descriptor.productId[0];
       const shard = {
         productTableSlot: slot,
@@ -39,6 +39,8 @@ function fixture(replacement) {
         residency: {},
         descriptor: source.descriptor
       };
+      options.onMetadataReady(shard);
+      if (activation) await activation(slot, options.signal);
       active.set(slot, shard);
       return shard;
     },
@@ -81,6 +83,74 @@ function fixture(replacement) {
   };
   return { owner, content, released, active, counts: () => ({ retains, starts, cancels, destroyed }) };
 }
+
+test("metadata preparation cannot resolve activation; failed early parts release exactly once and retry", async () => {
+  const gate = deferred();
+  let fail = true;
+  const f = fixture(undefined, async () => {
+    if (fail) await gate.promise;
+  });
+  const lease = f.owner.acquire(f.content);
+  const directory = f.owner.productsValue;
+  await lease.metadataReady;
+  assert.equal(lease.parts.length, 1);
+  assert.equal(f.active.size, 0);
+  let ready = false;
+  void lease.ready.then(() => { ready = true; }, () => {});
+  await Promise.resolve();
+  assert.equal(ready, false);
+  gate.reject(new Error("activation failed"));
+  await assert.rejects(lease.ready, /activation failed/);
+  await assert.rejects(lease.settled, /activation failed/);
+  assert.equal(lease.parts.length, 0);
+  await lease.release(Promise.resolve());
+  assert.equal(f.owner.evidence().sharedGeometryProducts, 0);
+  assert.equal(f.counts().retains, 0);
+  fail = false;
+  f.owner.productsValue = directory;
+  f.owner.streamingValue = { registerProduct() {}, withdrawProduct() {}, destroy() {} };
+  const retry = f.owner.acquire(f.content);
+  await retry.ready;
+  assert.equal(retry.parts.length, 1);
+  await retry.release(Promise.resolve());
+  assert.equal(f.counts().retains, 0);
+  f.owner.destroy();
+});
+
+test("replacement metadata keeps the old part usable until its activation succeeds", async () => {
+  const replacement = deferred();
+  const gate = deferred();
+  const f = fixture(replacement, async (slot) => {
+    if (slot === 2) await gate.promise;
+  });
+  const lease = f.owner.acquire(f.content);
+  await lease.ready;
+  replacement.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(lease.revision, 1);
+  assert.equal(lease.parts[0].shard.productTableSlot, 1);
+  gate.reject(new Error("replacement activation failed"));
+  await assert.rejects(lease.settled, /replacement activation failed/);
+  assert.equal(lease.parts[0].shard.productTableSlot, 1);
+  await lease.release(Promise.resolve());
+  assert.deepEqual(f.released, [1]);
+  assert.equal(f.counts().retains, 0);
+  f.owner.destroy();
+});
+
+test("last reader can cancel after metadata without retaining a failed part or shared source", async () => {
+  const f = fixture(undefined, async (_slot, signal) => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  }));
+  const lease = f.owner.acquire(f.content);
+  await lease.metadataReady;
+  await lease.release(Promise.resolve());
+  await assert.rejects(lease.ready, /released/);
+  assert.equal(lease.parts.length, 0);
+  assert.equal(f.owner.evidence().sharedGeometryProducts, 0);
+  assert.equal(f.counts().retains, 0);
+  f.owner.destroy();
+});
 
 test("shared admission cancellation is per reader and each reader's own GPU fence retains the lease", async () => {
   const f = fixture();

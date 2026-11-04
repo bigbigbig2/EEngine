@@ -118,7 +118,10 @@ test("activation frontier preserves complete atomic cells across corruption, can
     assert.equal(source.evidence().instances, 9);
     assert.equal(source.evidence().models, 3);
     assert.equal(source.materials.length, 3);
-    assert.ok(peak > 1 && peak <= 4, "dependency frontier overlaps work without increasing IO credits");
+    const geometryMetadataRows = [...byExtent.values()].filter((row) => row.kind === "geometry-metadata");
+    const metadataRanges = new Set(geometryMetadataRows.map((row) => row.uri));
+    assert.ok(metadataRanges.size < geometryMetadataRows.length, "activation metadata is physically grouped");
+    assert.ok(peak >= 1 && peak <= 4, "coalesced frontiers retain the four-IO hard bound");
     const snapshot = placements.map((row) => [
       row.sourceId,
       ...row.source.snapshot().transforms,

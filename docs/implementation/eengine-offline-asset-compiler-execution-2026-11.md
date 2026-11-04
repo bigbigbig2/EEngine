@@ -38,11 +38,15 @@ verifies:
     - engine/src/scene/InstanceSet.ts
     - engine/src/gpu/ScenePublication.ts
     - engine/src/gpu/GpuModelResidency.ts
+    - engine/src/gpu/GpuRenderWorld.ts
+    - engine/src/gpu/GeometryProductMultiRuntime.ts
     - engine/src/gpu/VirtualGeometryResidency.ts
     - engine/src/gpu/GeometryQueryCut.ts
     - engine/src/gpu/GeometryQueryDirectory.ts
     - engine/src/gpu/TextureResidency.ts
     - engine/src/gpu/VirtualTextureResidency.ts
+    - engine/src/render/pipeline/RendererCore.ts
+    - examples/lib/cooked-scene.ts
     - engine/tests/contract
     - engine/tests/oracle
 ---
@@ -955,3 +959,34 @@ Cost Card（实施前）：删除每页全 record Map/string/object 常驻展开
 限制：before-before-after-after、非驱动冷缓存隔离/交错多轮，后台应用未清空，不提升为正式performance qualification。四轮source/camera/effects/quality/fullGeometrySettled/0 errors/155 pipelines由`compare.mjs`自动等值检查；pipeline累积编译时间存在83.1-124.8秒波动，不能把prepare变化归给loader净收益。firstUseful不等于全质量settled或presented time，本单元不承诺完整settled加速；原两轮67/75秒仍留历史，不用它们当本次同条件baseline。
 
 原件在`.local/bistro-loader-2026-11-03/`：`before-{1,2}.json`、`after-{1,2}.json`、`comparison.json`、`after-release.json`、远近景PNG、测试/构建日志、`*.before.ts`冻结源及测试专用loader。最初新增test的Buffer.slice别名导致重试读坏、snapshot字段误用matrices分别归为fixture错误，改用独立Buffer/真实transforms+flags并重跑，原失败日志保留；没有放宽production断言。上轮浏览器加载中途Release的pending-mutation风险不属于这次正常释放通过，不宣称已解决。本单元到此停止，后续native pipeline编译优化未启动。
+
+<a id="startup-results"></a>
+## 23. Dungeon 默认启动优化（2026-11-04）
+
+授权A→B→C→D→E；GI默认关闭，未改渲染算法、采样/材质/几何精度、效果配置或场景范围。基线HEAD `3085785c`，保留同会话已有GI面板改动。实现：
+
+- A：32-block/8MiB instance frontier，分层batch读取Geometry Product/metadata；Release复用`imageRanges`有界gap并逐blob hash，4 IO不变。Compiler、composition和repack的`assignActivationFrontiers`使model/descriptor/metadata/instance及bootstrap G/Q按消费批次聚集，G/Q access unit保留。普通`read()`不增加共享payload缓存。当前Dungeon通过release-only repack发布，无recook。
+- B：最多16任务/8MiB估算的跨Product Worker envelope，真实结果session/epoch/task逐项核对后才授予provenance；每页原decoder/query校验/resident attributes全部保留。decoded/input/descriptor clone credit、独立session取消、compound sibling drain及Worker重建有针对性检查。几何只合并相邻范围，metadata overfetch最多12.5%。
+- C：初次admission新增独立metadata-ready通知，只将已验证descriptor/appearance用于真实candidate编译；GpuRenderWorld延迟geometry bindings与实例化到最终finish，完整activation/native ready前不发布。material/view/VSM/AO/SSSR与activation IO重叠，不新增投机shader变体。后续revision仍等完整activation再替换旧part；提前part失败/取消必须撤回且只归还一次shared引用。等待content期间继续服务既有capacity事务，不排到自身publication tail后。早期试接曾因提前暴露bindings破坏容量边界，最终以延迟绑定闭合，不恢复该试接。
+- D：hidden image record最多16项/command，scratch满先完成fence后重试，最终publication前排空；submit从168降到11，不改Spark内核或mip/tail集合。Native准备失败先drain所有reader再abort，旧device epoch的异步drain不得创建/清除新batch。
+- E：framing/camera/resize在加载期建立，RAF只处理输入、不提交空画面，完成后保留最新camera；进度区分首帧等待与geometry/VT/VSM补齐；删除共享loader伪造的细分时间，保留真实catalog/activation/publication边界。
+
+来源/成本：本地工程集成，区间规划直接复用本仓库`ImageTextureDelivery.ts::imageRanges`，codec/LOD/Spark等既有pin与许可不变，不声称新算法移植。无新增每帧ALU/sample/atomics/readback/dispatch。Metadata useful≤8MiB/fetched≤9MiB，overfetch上限1MiB；无合并收益时仍支付有界sort/descriptor开销。Worker聚合增加有界clone与encoded副本，纳入原400MiB temporary/16MiB encoded/64MiB ready信用，最多4路envelope；无收益时不增worker并发。16-record batch提高同时busy scratch（本样本约11MiB RGBA、0.65MiB block scratch，原scratch硬上限未变），换掉157次submit/fence；无质量/净收益阈值推断。
+
+架构复查发现并实修：加载中destroy曾报`GpuScene cannot be destroyed during a pending mutation`，改为Renderer记录当前publication command并在shutdown先abort，再销毁GPU owners。metadata owner可提前存在后，Product release/retire不能再用owner存在推断activation已drain，现始终等待create结束再归还allocation；无active的bindings拒绝不得改变bootstrap容量状态。完整场景读取中/准备中取消复跑通过，geometry分配归零。新测试首次期待pageLocation=null实际为undefined、遗漏fixture abort事件归为测试错误；补断言后发现提前bindings副作用导致重试等待capacity，按上述生产根因修正，未放宽语义。
+
+验证：fresh `build:test`、engine与examples全量tsc、Dungeon production build通过（保留既有Zstd node:module browser externalization warning）。此前Range/activation/Worker/scene/texture/VT **26/26**；最终early-C相关五文件 **61/61**，另Range/activation/Worker/Model/GI面板 **27/27**（含重复Model测试，不相加为独立总数）。新增测试覆盖metadata不授予GPU-ready、初次activation失败/取消/retry、replacement保旧part、延迟实例化abort/finish及late capacity无自锁。真实`source-lifecycle` GPU oracle最新通过（publication/frame abort、late withdrawal、prepare期间release、same-facade device recovery；保留host favicon403，runFailure null）。`image-texture-residency` oracle未通过，原因旧`.local/extreme-web-asset/e1-fixtures/*`目录缺失/transport失败，无GPU错误，未删断言或改fixture路径掩盖。完整Dungeon最终两轮正常、相机/resize/释放通过；额外加载期drag/resize保留到ready、Appearance编译3.76/3.81s启动而activation Worker约6.56s仍完成，证明重叠确实发生，不等于所有texture数值/完整画质资格。
+
+| 指标（导航起点） | 默认GI-off优化前1/2 | 当前1/2 |
+| --- | --- | --- |
+| catalog ready→cell activation（duration） | 本轮详细探针9.65/7.70s | 1.49/1.42s |
+| 首个完成帧（navigation clock） | 轻量探针19.84/16.65s | 10.07/9.69s |
+| view-settled（navigation clock） | 22.98/19.83s | 14.36/13.99s |
+| activation Worker消息/页 | 801/801 | 51/801 |
+| hidden image submit | 168 | 11 |
+| geometry Product | 801 | 801 |
+| API resource accounting peak | 约505MB | 505,066,241/505,065,761B |
+
+Chrome156 headless/GTX1650Ti4GB/1280x720 DPR1/scale1；source hash `c46457ba...8613c00`、86,875 triangles、完整Dungeon+playground、主相机及VSM/Ultra AO/SSSR/FSR3一致。最终两轮asset响应2062/2065，body约5.77/5.86MB；窗口含settled后交互，不当严格同窗网络速度。Scene BlobID保持`0d804a3e...126d75a`，release repack ID `33aa848d...58b04`；所有blobs/product identity不变。没有清驱动shader缓存、冷热隔离或正式P50/P95，前后探针不同，时间仅诊断趋势，不给正式提速百分比。最长main longtask469/491ms，未发生GI-on的秒级BVH任务。117条pipeline累计compile约51.4/51.0s是并发任务时长之和，不是51秒wall；view准备约3.74/3.51s启动，约9.62/9.28s完成，编译仍是剩余关键成本，未声称秒开。
+
+原件`.local/startup-analysis-2026-11-04/final/`保留前段结果及失败image oracle；`final-early-c/`保存最终source-lifecycle GPU、取消、加载期输入/编译重叠、61项测试及production build，`final-stable/`保存无并行build干扰的最终两轮JSON/PNG/summary。此前最短8.75s样本不挑作最终代表；另一次HMR期间导航前置延迟较大仍保留。A→E工程单元至此闭合，不代表所有启动成本清零；GI启用/BVH/编译OOM仍在下一专项边界，未启动算法修改。

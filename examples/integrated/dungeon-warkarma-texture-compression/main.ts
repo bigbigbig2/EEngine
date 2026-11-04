@@ -30,11 +30,11 @@ import {
   type RenderDebugViewName,
   type ExposureDiagnostics,
   type PhysicalLightingDiagnostic,
-  Scene,
-  SURFEL_GI_PRESETS
+  Scene
 } from "../../../engine/src/index.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { createTextureQualityReader } from "./texture-quality.ts";
+import { connectDungeonGiControls, dungeonGiStartup } from "./surfel-gi-controls.ts";
 import { dungeonResourceBudget } from "./resource-budget.ts";
 import { TransparencyMode } from "../../../engine/src/material/enums.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
@@ -53,7 +53,7 @@ const ui = new ExampleControls(PANEL);
 const MiB = 1024 ** 2;
 const query = new URLSearchParams(location.search);
 
-ui.set("gi-profile", query.get("gi") === "quality" ? "quality" : query.get("gi") === "0" ? "off" : "1");
+const initialGi = dungeonGiStartup(query);
 const performanceCapture = query.get("performanceCapture") === "1";
 const textureQuality = createTextureQualityReader();
 const fixture = false;
@@ -816,12 +816,7 @@ async function start(): Promise<void> {
     autoExposure,
     fixedExposure,
     exposure: exposureSettings,
-    surfelGi:
-      ui.value("gi-profile") === "quality"
-        ? SURFEL_GI_PRESETS.quality
-        : ui.value("gi-profile") === "1"
-          ? SURFEL_GI_PRESETS.balanced
-          : { enabled: false },
+    surfelGi: initialGi,
     renderScale: 1
   });
   for (const [id, set] of effectSwitches) set(renderer, ui.flag(id));
@@ -829,6 +824,26 @@ async function start(): Promise<void> {
   sssrControls.apply();
   await renderer.initialize({ context });
   if (closing) return;
+  controls = new OrbitControls(camera, canvas);
+  controls.enableDamping = true;
+  if (performanceCapture) controls.dispose();
+  resizeObserver = new ResizeObserver(resize);
+  resizeObserver.observe(canvas.parentElement!);
+  resize();
+  let inputAt = performance.now();
+  const loadingInput = () => {
+    if (closing || loaded) return;
+    const now = performance.now();
+    controls?.update(Math.min(0.1, (now - inputAt) / 1000));
+    inputAt = now;
+    frameId = requestAnimationFrame(loadingInput);
+  };
+  frameId = requestAnimationFrame(loadingInput);
+  connectDungeonGiControls(ui, renderer, resetFrameSamples, () => {
+    ui.set("lighting-contribution", "all");
+    applyLightingDiagnostic();
+    sssrControls.refresh();
+  });
   renderer.setVsmSettings(VSM_DEMO_PRESET);
   vsmControls.sync();
   renderer.devtools.setMode("off");
@@ -845,7 +860,11 @@ async function start(): Promise<void> {
       abort.signal,
       setPhase,
       geometryCapacityBytes,
-      reflectionMaterials.register
+      reflectionMaterials.register,
+      (value) => {
+        framing = value;
+        frameScene();
+      }
     ).then((value) => {
       cooked = value;
       sourceBytes = value.manifest.source.bytes;
@@ -889,6 +908,7 @@ async function start(): Promise<void> {
           framing = webCookCatalogSceneFraming(value);
           if (webCookCatalogSceneFraming(value).unknownBoundPrimitives)
             throw new Error("Cannot frame the complete source catalog");
+          frameScene();
           setPhase("Mapping scene/materials / preparing Geometry Products");
         },
 
@@ -909,19 +929,11 @@ async function start(): Promise<void> {
   }
   await loading;
   loaded = true;
+  cancelAnimationFrame(frameId);
   if (closing) return;
-  controls = new OrbitControls(camera, canvas);
-  controls.enableDamping = true;
-  if (performanceCapture) {
-    // Keep the fixed benchmark camera isolated from user input.
-    controls.dispose();
-  }
   diagnosticControlsDisabled(false);
   reflectionMaterials.setReady(true);
-  resizeObserver = new ResizeObserver(resize);
-  resizeObserver.observe(canvas.parentElement!);
   resize();
-  frameScene();
   if (performanceCapture && query.has("performanceCamera")) {
     const values = query.get("performanceCamera")!.split(",").map(Number);
     if (values.length !== 6 || !values.every(Number.isFinite))
@@ -1254,6 +1266,9 @@ ui.set("exposure-low", String(exposureSettings.lowPercentile * 100));
 ui.set("exposure-high", String(exposureSettings.highPercentile * 100));
 ui.set("exposure-headroom", String(exposureSettings.highlightHeadroom));
 function applyLightingDiagnostic(): void {
+  if (renderer && ui.value("lighting-contribution") !== "all" && renderer.surfelGiSettings.debug !== "off") {
+    renderer.setSurfelGiSettings({ debug: "off" });
+  }
   scene.physical_environment.setLightingDiagnostic(
     ui.value("lighting-contribution") as PhysicalLightingDiagnostic,
     ui.flag("aerial-perspective")
@@ -1294,10 +1309,14 @@ ui.onAction("reset-exposure", () => {
 
 ui.onChange("debug-view", () => {
   if (!renderer) return;
+  if (ui.value("debug-view") !== "none" && renderer.surfelGiSettings.debug !== "off") {
+    renderer.setSurfelGiSettings({ debug: "off" });
+  }
   renderer.render_debug_view = ui.value("debug-view") as RenderDebugViewName;
   sssrControls.refresh();
   resetFrameSamples();
 });
+ui.observe("debug-view", () => renderer?.render_debug_view ?? ui.draft("debug-view"));
 const effectSwitches = [
   ["ssr", (r: Renderer, v: boolean) => r.setScreenSpaceReflectionsSettings({ enabled: v })],
   [
@@ -1637,20 +1656,6 @@ ui.onAction("export", () => {
 });
 // Read-only browser inspection and the same lifecycle action as the Release button.
 Object.assign(window, { dungeonDemo: { report, release } });
-ui.onChange("gi-profile", () => {
-  renderer?.setSurfelGiSettings(
-    ui.value("gi-profile") === "quality"
-      ? SURFEL_GI_PRESETS.quality
-      : ui.value("gi-profile") === "1"
-        ? SURFEL_GI_PRESETS.balanced
-        : { enabled: false }
-  );
-  const url = new URL(location.href);
-  if (ui.value("gi-profile") === "off") url.searchParams.set("gi", "0");
-  else url.searchParams.set("gi", ui.value("gi-profile"));
-  history.replaceState(null, "", url);
-  resetFrameSamples();
-});
 
 if (query.get("devtools") !== "0") {
   const host = createDevToolsHost({
@@ -1714,7 +1719,13 @@ function refresh(): void {
         ? "当前视角已就绪"
         : progress.phase === "limited"
           ? "当前视角受容量限制"
-          : "场景精化中"
+          : progress.phase === "bootstrap-ready"
+            ? "等待首帧：准备管线与资源"
+            : progress.phase === "failed"
+              ? "场景准备失败"
+              : progress.phase === "cancelled"
+                ? "场景准备已取消"
+                : "当前视角：补齐几何、纹理与阴影"
     );
   const timing = percentile(cpu[profiled ? "profiled" : "normal"]);
   ui.text("quick-cpu", timing ? timing.p50.toFixed(2) + " ms" : "--");

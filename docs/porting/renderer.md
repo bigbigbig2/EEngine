@@ -3,6 +3,9 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/assets/codec/ImageTextureDelivery.ts
+    - engine/src/assets/codec/CookedAssetPreparation.ts
+    - engine/tools/repack-asset-release.mjs
     - docs/design/eengine-surfel-gi-v2-2026-11.md
     - docs/implementation/eengine-surfel-gi-v2-execution-2026-11.md
     - engine/src/render/assets/surfel-gi/source.json
@@ -151,6 +154,7 @@ verifies:
     - docs/design/eengine-v4-vt-transport-transcode-2026-10.md
     - docs/implementation/eengine-v4-vt-transport-transcode-execution-2026-10.md
 ---
+
 # EEngine Next：开源迁移来源与采用边界
 
 > 当前SCGI来源决定只读[2026-10-17记录](#surface-cache-gi-2026-10-17)。本文较早的Atlas DDGI、独立Screen GI、Surface C缓存研究保留原始来源与采用身份，不再作为当前GI施工顺序。研究记录与生产adoption分开，不能据历史候选恢复旧owner。
@@ -2601,3 +2605,8 @@ OR OTHER DEALINGS IN THE SOFTWARE.
 已存在CPU/WGSL数学、tiny实际查询/材质链、Cornell新生产消费者与完整Dungeon/Sponza1080p短实链证据。后续parity修正后，完整场景旧成本report对应历史source hash，不冒称当前效果重新跑过完整场景。完整donor场景画面、thermal稳定及R14同条件性能对照仍未完成，既有性能未达目标；具体失败/范围仅见执行记录。`source.json.status`/NOTICE已同步为唯一production owner已接通、完整parity/性能资格仍开放。
 
 2026-11-03正确性补齐：`tools/surfel-gi-reference.mjs`核验manifest源文件SHA-256，直接抽取`surfelIntegratePass.ts`和`surfelRadialDepth.ts`的33个WGSL block → `engine/tests/oracle/reference/webgiya-pinned-wgsl.mjs`。facade只替换资源/WorldRay接口、TSL void spelling和已批准radial时间域；全积分体与逐sample guiding/MSME数学来自pin。Screen原始TSL另做literal reference translation，不伪称上游WGSL。恢复screen tiny-weight normalization、radial tiny valid-weight sentinel、零indirectScale的importance副作用及原albedoBoost公式。环境绑定改为已有unfiltered radiance mip，非GGX specular mip；oct/equirect足迹与Physical Sun仍是ADAPT。直接GPU状态/线性Resolve图、跨WG历史、96帧灯光阶跃、grid overflow恢复、136stack与真实两页AS packed查询的结果见执行记录；这不等于完整独立donor renderer逐帧画面资格。
+
+
+## Default startup batching integration (2026-11-04)
+
+Local engineering integration, not a new external algorithm port. `assets/codec/ImageTextureDelivery.ts::imageRanges` is directly reused by `AssetRelease.readMany` for authenticated metadata ranges and by `workers/cooked-asset-worker.ts::prepareBatch` for adjacent geometry ranges. `loadAssetRelease.activateCell` and `repack-asset-release.mjs::assignActivationFrontiers` align bounded logical dependency frontiers with physical layout. `GpuModelResidency` separates initial metadata preparation from full activation; `GpuRenderWorld` defers geometry binding and instance ownership until finish, while `RendererCore` overlaps exact candidate compilers and batches existing image records. Existing meshoptimizer/Zstd, Spark, Image5 mip/tail, Geometry/Query kernels and their pinned licenses are unchanged; no new source adoption claim. Capacity, cancellation, validation and remaining compilation costs are recorded in [Offline execution section 23](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#startup-results).

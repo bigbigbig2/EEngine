@@ -10,13 +10,21 @@ VSM 和日期太阳默认开启：2026 年第 44 天（2 月 13 日）、13:00�
 引擎和 npm 依赖仍使用工作区版本；模型资源不引用 Bistro。SSSR 参数预设与
 `sssr-kitchen` 共用 `examples/shared/sssr-preset.ts`，不修改引擎全局默认值。
 
-## SCGI
+## Surfel GI V2
 
-本页现显式默认启用 Balanced SCGI：bounded U2048/hemi2、quarter diffuse field、半径1重建；Native几何和完整材质能力不降采样。页面 SCGI 选择器可切 Off / Balanced / Quality；`?gi=0`关闭，`?gi=1`开启Balanced，`?gi=quality`为U4096/hemi4、K32768和half field。Quality是更高工作量，不保证该场景实时。关闭GI仍保留原其他效果，不将其整帧成本冒称GI成本。
+本页默认关闭 GI；旧 SCGI 已由当前 Surfel GI V2 替换。`?gi=0` 关闭，`?gi=1` 开启 Balanced（32768 surfels），`?gi=quality` 开启 Quality（65536），`?gi=donor` 开启 Donor（262144）。更高容量不保证实时，也不保证任意设备可满足实际资源限制。关闭 GI 保留其他效果，不把关闭效果称为同质量算法优化。
 
-DevTools的GPU总数使用两marker完整command span，包含SCGI/query、copy/clear/Present；饱和的子pass scope不再使总数漏尾。首帧前的报告没有View历史，返回null而不是让加载面板抛错。完整Release V2包通过原Range/Worker/材质链加载；没有旧包fallback或省略模型。原加载/整场资格与本轮数据见仓库SCGI执行记录。
+独立展开的 Surfel GI V2 分组提供启停、预设、容量、cascades、base samples、multi-bounce、guiding/probability、radial visibility、environment/direct/indirect scale、albedo boost，以及引擎当前全部 GI debug views。每项只写对应的现有 Renderer setting，不修改算法。关闭时编辑参数或视图不会自动开启；Off 保留参数，Reset GI 恢复默认并关闭。预设完整替换参数；自定义参数不会全部保存到 URL。容量与 cascades 变化会重建资源，启用 GI 仍可能触发昂贵的 WorldRay 准备。
+
+GPU diagnostic counters 默认关闭；Read counters once 仅在显式请求时读取，需启用计数器和 GI 并保持帧未暂停，不增加每帧 readback。GI debug view 与 Display/光照分解视图互斥，避免被另一诊断输出遮蔽。完整 Release V2 包仍通过原 Range/Worker/材质链加载，无旧包 fallback 或模型省略；实现与验收边界见 `docs/implementation/eengine-surfel-gi-v2-execution-2026-11.md`。
 
 ## SSSR 默认与调试
+
+### 启动与发布
+
+默认 GI 关闭。当前启动使用统一 Release 的32-block依赖frontier和最多16-task几何Worker envelope；所有原始geometry/query校验、完整activation页和protected texture tails保留。Renderer将独立view/VSM/AO/SSSR管线与材质准备并行，纹理bootstrap按最多16次record合并提交，最终仍在完整候选ready后原子发布，不显示缺模型的占位首屏。旧离线包仍可正确加载，但要取得物理请求合并收益需release-only repack；新cook/composition/repack自动写相同locality，无需重新LOD或改纹理质量。
+
+相机输入与framing在加载时建立；进度区分首帧准备和当前视角的几何/纹理/阴影补齐。`initialization`只记录真实catalog、cell activation和scene publication边界，不再将一个时间冒充多个细分阶段。真实material/layout在metadata-ready后即可编译，与geometry activation IO重叠，但geometry绑定/实例化与场景发布仍等待完整ready。默认启动改造与实际测量见仓库 `docs/implementation/eengine-offline-asset-compiler-execution-2026-11.md` §23；GI开启后的BVH/编译OOM专项没有在这里修改。
 
 SSSR、VSM、XeGTAO 与 FSR3 默认开启。SSSR 使用 Kitchen 参数：Balanced、variance threshold
 0.0016、最大感知粗糙度 0.6、strength 1、thickness 0.02 m、1 m/world unit、temporal stability 0.7。

@@ -10,7 +10,8 @@ export async function loadCookedScene(
   signal: AbortSignal,
   phase: (value: string) => void,
   _geometryCapacityBytes = 1024 ** 3,
-  configureMaterials?: (materials: readonly StandardMaterial[]) => void
+  configureMaterials?: (materials: readonly StandardMaterial[]) => void,
+  onFraming?: (framing: { center: [number, number, number]; radius: number }) => void
 ) {
   const started = performance.now();
   phase("Reading immutable asset release");
@@ -21,28 +22,27 @@ export async function loadCookedScene(
     framing?: { center: [number, number, number]; radius: number };
     playground?: unknown;
   };
+  const bounds = source.product.bounds;
+  const center = [0, 1, 2].map((axis) => (bounds[axis]! + bounds[axis + 3]!) / 2) as [number, number, number];
+  const framing = manifest.framing ?? {
+    center,
+    radius: Math.hypot(...[0, 1, 2].map((axis) => (bounds[axis + 3]! - bounds[axis]!) / 2))
+  };
   try {
+    onFraming?.(framing);
     for await (const cell of source.cells(signal)) {
       await source.activateCell(cell, scene, signal);
       attached.push(cell.key);
     }
     configureMaterials?.(source.materials);
+    const activationReady = performance.now();
     phase("Preparing shared models, materials and resident textures");
     await renderer.prepare(scene);
-    const ready = performance.now(),
-      bounds = source.product.bounds;
-    const center = [0, 1, 2].map((axis) => (bounds[axis]! + bounds[axis + 3]!) / 2) as [
-      number,
-      number,
-      number
-    ];
+    const ready = performance.now();
     return {
       manifest,
       materials: source.materials,
-      framing: manifest.framing ?? {
-        center,
-        radius: Math.hypot(...[0, 1, 2].map((axis) => (bounds[axis + 3]! - bounds[axis]!) / 2))
-      },
+      framing,
       dispose: async () => {
         for (const key of attached) source.deactivateCell(key);
         await renderer.releaseScene(scene);
@@ -53,12 +53,9 @@ export async function loadCookedScene(
         catalogStartedAtMs: started,
         catalogReadyAtMs: catalogReady,
         navigationTimeOriginMs: performance.timeOrigin,
-        textureProductsReadyAtMs: catalogReady,
-        materialPreparationStartedAtMs: catalogReady,
-        necessaryPipelinesReadyAtMs: ready,
-        materialPipelinesReadyAtMs: ready,
-        mandatoryTexturesReadyAtMs: ready,
-        rootsReadyAtMs: ready,
+        cellActivationReadyAtMs: activationReady,
+        scenePreparationStartedAtMs: activationReady,
+        scenePublicationReadyAtMs: ready,
         bootstrapReadyAtMs: ready,
         textureAliases: source.product.images.length,
         uniqueTextureProducts: source.product.images.length

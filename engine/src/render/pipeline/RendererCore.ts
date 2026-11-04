@@ -292,7 +292,7 @@ export class Renderer {
       jobs.push(
         this._visibilityFeature.preparePipelines(
           {
-            product: runtime.virtualGeometry !== null,
+            product: true,
             hierarchyMaxDepth: runtime.hierarchyMaxDepth
           },
           this.packed_visibility_hzb_enabled,
@@ -309,7 +309,7 @@ export class Renderer {
       }
       if (
         this.packed_visibility_hzb_enabled ||
-        (this.packed_visibility_current_hzb_late_recheck_enabled && runtime.virtualGeometry !== null)
+        this.packed_visibility_current_hzb_late_recheck_enabled
       ) {
         jobs.push(HierarchicalZBuffer.preparePipelines(this._graphics));
       }
@@ -653,7 +653,7 @@ export class Renderer {
     const content = this._modelResidency!;
     const epoch = this.deviceEpoch;
     let settled = false;
-    const preparation = owner.prepare().finally(() => {
+    const preparation = owner.prepare(true).finally(() => {
       settled = true;
     });
     void preparation.catch(() => undefined);
@@ -662,16 +662,7 @@ export class Renderer {
     while (!settled) {
       if (content.capacityPending || GeometryProductBytePool.capacityPending(this.device)) {
         const growth = this._publicationTail.then(() => {
-          if (this._destroyed || this._deviceLost || this.deviceEpoch !== epoch)
-            throw new Error("Device changed during content admission");
-          const command = GPUCommandContext.create(this._graphics, "Renderer/content capacity");
-          try {
-            GeometryProductBytePool.prepareDeviceFrame(this.device, command);
-            command.finish();
-          } catch (error) {
-            if (!command.closed) command.abort(error);
-            throw error;
-          }
+          this.prepareContentCapacity(epoch);
         });
         this._publicationTail = growth.catch(() => undefined);
         await growth;
@@ -705,16 +696,34 @@ export class Renderer {
         if (this.deviceEpoch !== epoch || this._publications.get(owner.scene) !== owner)
           throw new Error("Device/source epoch changed during material preparation");
         command = GPUCommandContext.create(this._graphics, "Renderer/world publication");
+        this.publicationCommand = command;
         const previous = this._graphics.render_world.runtime(owner.scene);
         const handle = this._graphics.render_world.stagePublication(
           owner.scene,
           candidate.source,
-          content.products.bindings(),
+          () => content.products.bindings(),
           candidate.retained,
           this._frame_count,
           command
         );
-        await this.prepareNativeScenePipelines(handle, command);
+        const nativeReady = this.prepareNativeScenePipelines(handle, command);
+        void nativeReady.catch(() => undefined);
+        const contentReady = this.waitForPublicationContent(owner, epoch);
+        void contentReady.catch(() => undefined);
+        const staged = this._graphics.render_world.previewStagedRuntime(handle);
+        try {
+          this.canPreparePipelines(staged, owner.scene);
+          if (this.initialReflectionProfile(staged.materials) !== "off") {
+            this.startReflectionPreparation();
+          }
+        } catch (error) {
+          await Promise.allSettled([nativeReady, contentReady]);
+          throw error;
+        }
+        // Only binding-independent compilers start before Product activation.
+        // Instance/GPU geometry ownership is attached at the final commit.
+        const results = await Promise.allSettled([nativeReady, contentReady]);
+        for (const result of results) if (result.status === "rejected") throw result.reason;
         if (this._publications.get(owner.scene) !== owner || owner.scene.disposed)
           throw new Error("Scene was withdrawn during publication");
         if (!candidate.isCurrent()) {
@@ -745,6 +754,7 @@ export class Renderer {
         owner.fail(error, command?.wasSubmitted ? command.gpuDone : Promise.resolve());
         throw error;
       } finally {
+        if (this.publicationCommand === command) this.publicationCommand = undefined;
         if (this._publicationEncoding === encoding) this._publicationEncoding = null;
       }
     });
@@ -753,6 +763,38 @@ export class Renderer {
       () => undefined
     );
     if (!(await publish)) await this.preparePublication(owner);
+  }
+
+  private prepareContentCapacity(epoch: number): void {
+    if (this._destroyed || this._deviceLost || this.deviceEpoch !== epoch) {
+      throw new Error("Device changed during content admission");
+    }
+    const command = GPUCommandContext.create(this._graphics, "Renderer/content capacity");
+    try {
+      GeometryProductBytePool.prepareDeviceFrame(this.device, command);
+      command.finish();
+    } catch (error) {
+      if (!command.closed) command.abort(error);
+      throw error;
+    }
+  }
+
+  private async waitForPublicationContent(owner: ScenePublication, epoch: number): Promise<void> {
+    let settled = false;
+    const ready = owner.whenContentReady().finally(() => {
+      settled = true;
+    });
+    void ready.catch(() => undefined);
+    // This publication already owns the serialized tail. Its material encoder
+    // has no geometry bindings yet, so capacity transactions can finish here
+    // without queueing behind ourselves or freezing incomplete activation.
+    while (!settled) {
+      if (this._modelResidency!.capacityPending || GeometryProductBytePool.capacityPending(this.device)) {
+        this.prepareContentCapacity(epoch);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    await ready;
   }
 
   sourcePublicationEvidence() {
@@ -858,25 +900,63 @@ export class Renderer {
     }
   }
   private imagePreparationTail: Promise<void> = Promise.resolve();
+  private publicationCommand: GPUCommandContext | undefined;
+  private imagePreparationCommand: GPUCommandContext | undefined;
+  private imagePreparationCount = 0;
+
+  private async drainImagePreparation(): Promise<void> {
+    const command = this.imagePreparationCommand;
+    this.imagePreparationCommand = undefined;
+    this.imagePreparationCount = 0;
+    if (!command) return;
+    try {
+      command.finish();
+      await command.gpuDone;
+    } catch (error) {
+      if (!command.closed) command.abort(error);
+      throw error;
+    }
+  }
 
   /** Hidden scene work is serialized here, not privately submitted by a resource
    * owner. The fence releases scratch before the next bounded image batch. */
   private recordImageBatch = (
-    record: (command: import("../../gpu/ImageTextureTranscoder.js").ImageRecordCommand) => void
+    record: (
+      command: import("../../gpu/ImageTextureTranscoder.js").ImageRecordCommand
+    ) => "recorded" | "needs-drain" | void
   ): Promise<void> => {
-    const uploadJob = this.devtools.beginObservedJob("Renderer", "image-upload-submit-complete", null, true);
+    const epoch = this.deviceEpoch;
+    const uploadJob = this.devtools.beginObservedJob("Renderer", "image-bootstrap-record", null, true);
     const ready = this.imagePreparationTail.then(async () => {
       this.devtools.startObservedJob(uploadJob);
-      if (this._destroyed || this._deviceLost) {
+      if (this._destroyed || this._deviceLost || this.deviceEpoch !== epoch) {
         this.devtools.endObservedJob(uploadJob, "cancelled", "Renderer device unavailable");
         throw new Error("Image preparation belongs to an expired Renderer device");
       }
       let command: GPUCommandContext | undefined;
       try {
-        command = GPUCommandContext.create(this._graphics, "Renderer/hidden-image-batch");
-        record(command);
-        command.finish();
-        await command.gpuDone;
+        command = this.imagePreparationCommand ??= GPUCommandContext.create(
+          this._graphics,
+          "Renderer/hidden-image-batch"
+        );
+        if (record(command) === "needs-drain") {
+          if (this.imagePreparationCount === 0) {
+            throw new RangeError("Image cannot fit an empty preparation batch");
+          }
+          await this.drainImagePreparation();
+          if (this._destroyed || this._deviceLost || this.deviceEpoch !== epoch) {
+            throw new Error("Image preparation belongs to an expired Renderer device");
+          }
+          command = this.imagePreparationCommand = GPUCommandContext.create(
+            this._graphics,
+            "Renderer/hidden-image-batch"
+          );
+          if (record(command) === "needs-drain") {
+            throw new RangeError("Image cannot fit an empty preparation batch");
+          }
+        }
+        this.imagePreparationCount++;
+        if (this.imagePreparationCount >= 16) await this.drainImagePreparation();
         this.devtools.endObservedJob(uploadJob, "succeeded");
       } catch (error) {
         this.devtools.endObservedJob(
@@ -886,6 +966,10 @@ export class Renderer {
         );
         if (command && !command.closed) {
           command.abort(error);
+        }
+        if (this.deviceEpoch === epoch) {
+          this.imagePreparationCommand = undefined;
+          this.imagePreparationCount = 0;
         }
         throw error;
       }
@@ -1431,14 +1515,27 @@ export class Renderer {
     const world = this._graphics.render_world;
     const runtime = world.previewStagedRuntime(handle);
     const reflectionProfile = this.initialReflectionProfile(runtime.materials);
-    await world.prepareNativeMaterials(
-      handle,
-      command,
-      this._environmentRuntime !== null,
-      reflectionProfile,
-      this.recordImageBatch,
-      this._surfelGiSettings.enabled
-    );
+    const epoch = this.deviceEpoch;
+    try {
+      await world.prepareNativeMaterials(
+        handle,
+        command,
+        this._environmentRuntime !== null,
+        reflectionProfile,
+        this.recordImageBatch,
+        this._surfelGiSettings.enabled
+      );
+      await this.imagePreparationTail;
+      await this.drainImagePreparation();
+    } catch (error) {
+      await this.imagePreparationTail;
+      if (this.deviceEpoch === epoch) {
+        this.imagePreparationCommand?.abort(error);
+        this.imagePreparationCommand = undefined;
+        this.imagePreparationCount = 0;
+      }
+      throw error;
+    }
   }
 
   gpuRenderWorldEvidence(): GpuRenderWorldEvidence {
@@ -2582,6 +2679,7 @@ export class Renderer {
     // Resolve pending material edits before deciding whether any lit receiver
     // still exists. The second readiness check includes the resulting profile.
     runtime.nativeMaterials!.setSurfelGiEnabled(this._surfelGiSettings.enabled);
+    const pipelinesReady = this.canPreparePipelines(runtime, scene, state, world);
     if (!runtime.nativeMaterials!.canPrepareFrame()) {
       this._lastFrameDeferral = "publication-ready";
       return false;
@@ -2637,7 +2735,7 @@ export class Renderer {
       this._publicationDeferredTicks++;
       return false;
     }
-    if (!this.canPreparePipelines(runtime, scene, state, world)) {
+    if (!pipelinesReady || !this.canPreparePipelines(runtime, scene, state, world)) {
       this._lastFrameDeferral = "publication-ready";
       this._publicationDeferredTicks++;
       return false;
@@ -3636,6 +3734,10 @@ export class Renderer {
     this._surfelGiPending = false;
     this._surfelGiError = undefined;
     this._destroyed = true;
+    if (this.publicationCommand && !this.publicationCommand.closed) {
+      this.publicationCommand.abort(new Error("Renderer destroyed during world publication"));
+    }
+    this.publicationCommand = undefined;
     for (const progress of this._sceneRefinement.values()) {
       progress.cancel();
     }
@@ -3646,6 +3748,11 @@ export class Renderer {
     this.observedScenes.clear();
     this.sceneRetirements.clear();
     this.texturePreparationAbort.abort(new Error("Renderer destroyed during texture preparation"));
+    if (this.imagePreparationCommand && !this.imagePreparationCommand.closed) {
+      this.imagePreparationCommand.abort(new Error("Renderer destroyed during image bootstrap"));
+    }
+    this.imagePreparationCommand = undefined;
+    this.imagePreparationCount = 0;
     this._deviceLost = true;
     for (const state of new Set([
       this._defaultViewState,

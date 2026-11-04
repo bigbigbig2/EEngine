@@ -7,6 +7,7 @@ import {
   contentHash
 } from "./asset-compiler-store.mjs";
 import { planAssetRelease, imageBootstrapPayloads } from "./asset-package-planner.mjs";
+import { assignReleaseLocality } from "./repack-asset-release.mjs";
 import { compileMaterialProduct, productBytes } from "../.test-dist/assets/MaterialProduct.js";
 import { writeInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
 import { MemoryRangeReadablePackV5, openOegPackV5 } from "../.test-dist/assets/OegPackV5.js";
@@ -337,6 +338,11 @@ export async function compileAssetRelease({
     dependencies: [materialId, ...cellPages]
   });
   await catalog.assertSnapshot();
+  await assignReleaseLocality(blobs, scene, async (id, limit = 8 * 1024 ** 2) => {
+    const blob = blobs.find((blob) => blob.id === id);
+    if (!blob || blob.bytes > limit) throw new RangeError("Release locality dependency exceeds read budget");
+    return readFile(await store.blob(id, blob.bytes));
+  });
   const result = await planAssetRelease({
     output,
     store,

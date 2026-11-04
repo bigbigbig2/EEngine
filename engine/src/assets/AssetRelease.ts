@@ -1,6 +1,7 @@
 import { imageTextureHash, checkedImageHash } from "./ImageTextureProduct.js";
 import { HttpRangeReadablePackV5 } from "./OegPackV5.js";
 import { productBytes } from "./MaterialProduct.js";
+import { imageRanges } from "./codec/ImageTextureDelivery.js";
 
 import { ReleaseLocatorPage, type ReleaseLocator } from "./ReleaseLocator.js";
 export type ReleaseBlobLocation = ReleaseLocator;
@@ -230,8 +231,8 @@ export class AssetRelease {
       new TextDecoder("utf-8", { fatal: true }).decode(await this.read(id, maxBytes, signal, context))
     ) as T;
   }
-  /** Cold activation only: exact adjacent spans share one Range request. No
-   * overfetch/cache and no per-frame work. At most 64 blobs / 8MiB per batch. */
+  /** Cold activation only. Bounded gaps share the existing Image delivery planner;
+   * every requested blob is independently authenticated. No payload cache. */
   async readMany(
     ids: readonly string[],
     signal?: AbortSignal,
@@ -257,40 +258,34 @@ export class AssetRelease {
     );
     const result = new Map<string, Uint8Array<ArrayBuffer>>();
     const startedMs = this.observeAccess ? performance.now() : 0;
-    const ranges: { first: number; last: number; bytes: number }[] = [];
-    for (let first = 0; first < locations.length; ) {
-      const begin = locations[first]!;
-      let last = first + 1;
-      let bytes = begin.bytes;
-      while (
-        last < locations.length &&
-        locations[last]!.uri === begin.uri &&
-        BigInt(locations[last]!.offset) === BigInt(begin.offset) + BigInt(bytes)
-      ) {
-        bytes += locations[last]!.bytes;
-        last++;
-      }
-      ranges.push({ first, last, bytes });
-      first = last;
-    }
+    const ranges = imageRanges(
+      locations.map((location, id) => ({
+        ...location,
+        id,
+        priority: location.priority ?? 1
+      })),
+      { maxBytes: 8 * 1024 ** 2, maxGapBytes: 4096, maxOverfetchRatio: 0.125 }
+    );
+    const fetchedBytes = ranges.reduce((sum, range) => sum + range.fetchedBytes, 0);
+    if (fetchedBytes > 9 * 1024 ** 2) throw new RangeError("Release overfetch exceeds batch capacity");
     const abort = new AbortController();
     const combined = AbortSignal.any([abort.signal, ...(signal ? [signal] : [])]);
-    // The existing four IO credits schedule this frontier. Total ready payload
-    // remains bounded by the same 8MiB batch, regardless of range count.
+    // Four IO credits schedule the frontier: <=8MiB useful and <=9MiB fetched,
+    // including gaps. Every borrowed view stays within its authenticated blob.
     const reads = await Promise.allSettled(
-      ranges.map(async ({ first, last, bytes }) => {
-        const begin = locations[first]!;
+      ranges.map(async (range) => {
+        const bytes = range.fetchedBytes;
         try {
           return await this.#io(
             async (bounded) => {
               const payload = new Uint8Array(
-                await new HttpRangeReadablePackV5(begin.uri).read(BigInt(begin.offset), bytes, bounded)
+                await new HttpRangeReadablePackV5(range.uri).read(BigInt(range.start), bytes, bounded)
               );
               this.#reads++;
               this.#fetchedBytes += payload.length;
-              for (let index = first; index < last; index++) {
+              for (const index of range.items) {
                 const location = locations[index]!;
-                const offset = Number(BigInt(location.offset) - BigInt(begin.offset));
+                const offset = Number(BigInt(location.offset) - BigInt(range.start));
                 const view = payload.subarray(offset, offset + location.bytes);
                 if ((await imageTextureHash(view)) !== location.id) {
                   throw new Error("Release batch blob hash mismatch");
@@ -319,10 +314,9 @@ export class AssetRelease {
       if (read.status !== "fulfilled") {
         throw new Error("Authenticated release range is unavailable");
       }
-      const begin = locations[range.first]!;
-      for (let item = range.first; item < range.last; item++) {
+      for (const item of range.items) {
         const location = locations[item]!;
-        const offset = Number(BigInt(location.offset) - BigInt(begin.offset));
+        const offset = Number(BigInt(location.offset) - BigInt(range.start));
         result.set(location.id, read.value.subarray(offset, offset + location.bytes));
       }
     }
@@ -337,7 +331,7 @@ export class AssetRelease {
         kind: locations[0]!.kind,
         priority: Math.min(...locations.map((location) => location.priority ?? 1)),
         cacheHit: false,
-        bytes: totalBytes,
+        bytes: fetchedBytes,
         usefulBytes: totalBytes,
         ranges: ranges.length,
         startedMs,

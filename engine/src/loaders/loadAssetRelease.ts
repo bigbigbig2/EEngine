@@ -284,7 +284,9 @@ export class AssetReleaseScene {
   async #model(
     index: number,
     signal: AbortSignal,
-    modelProducts: ReadonlyMap<string, Uint8Array>
+    modelProducts: ReadonlyMap<string, Uint8Array>,
+    geometryProducts: ReadonlyMap<string, Uint8Array>,
+    geometryMetadata: ReadonlyMap<string, Uint8Array>
   ): Promise<ModelAsset> {
     if (!Number.isInteger(index) || !this.product.models[index])
       throw new Error("Cell references an undeclared model");
@@ -326,11 +328,11 @@ export class AssetReleaseScene {
           let geometry = this.#geometry.get(model.geometry);
           if (!geometry) {
             geometry = (async () => {
-              const product = await this.release.json<GeometryProduct>(
-                model.geometry,
-                8 * 1024 ** 2,
-                this.#abort.signal
-              );
+              const encoded = geometryProducts.get(model.geometry);
+              if (!encoded) throw new Error("Geometry dependency is missing from activation frontier");
+              const product = JSON.parse(
+                new TextDecoder("utf-8", { fatal: true }).decode(encoded)
+              ) as GeometryProduct;
               if (product.schema !== "eengine-geometry-release-v1")
                 throw new Error("Invalid geometry release product");
               const location = await this.release.location(product.metadata, this.#abort.signal);
@@ -342,11 +344,8 @@ export class AssetReleaseScene {
               this.#metadataBytes += charge;
               this.#geometryCharges.set(model.geometry, charge);
               try {
-                const metadata = await this.release.read(
-                  product.metadata,
-                  64 * 1024 ** 2,
-                  this.#abort.signal
-                );
+                const metadata = geometryMetadata.get(product.metadata);
+                if (!metadata) throw new Error("Geometry metadata is missing from activation frontier");
                 const pack = await openOegPackV5(new MemoryRangeReadablePackV5(metadata));
                 if (
                   pack.header.productId !== product.productId ||
@@ -572,8 +571,21 @@ export class AssetReleaseScene {
         identities = new Set<number>();
       let publishing = false;
       try {
-        for (let first = 0; first < cell.blocks.length; first += 16) {
-          const batch = cell.blocks.slice(first, first + 16);
+        for (let first = 0; first < cell.blocks.length;) {
+          const frontier = cell.blocks.slice(first, first + 32);
+          const instanceLocations = await Promise.all(
+            frontier.map((block) => this.release.location(block.blob, combined))
+          );
+          let count = 0,
+            instanceBytes = 0;
+          for (const location of instanceLocations) {
+            if (location.bytes > 512 * 1024) throw new RangeError("Instance block exceeds read budget");
+            if (instanceBytes + location.bytes > 8 * 1024 ** 2) break;
+            instanceBytes += location.bytes;
+            count++;
+          }
+          const batch = frontier.slice(0, count);
+          first += count;
           const modelIds = new Set<string>();
           for (const block of batch) {
             if (!Number.isInteger(block.model) || !this.product.models[block.model]) {
@@ -606,6 +618,57 @@ export class AssetReleaseScene {
           if (products.status === "rejected") {
             throw products.reason;
           }
+          const geometryIds = new Set<string>();
+          for (const bytes of products.value.values()) {
+            const model = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as ModelProduct;
+            if (model.schema !== "eengine-model-product-v2" || typeof model.geometry !== "string") {
+              throw new Error("Invalid Model Product dependency");
+            }
+            if (!this.#geometry.has(model.geometry)) geometryIds.add(model.geometry);
+          }
+          const geometryProducts = await this.release.readMany([...geometryIds], combined, context);
+          const metadataIds = new Set<string>();
+          for (const bytes of geometryProducts.values()) {
+            const product = JSON.parse(
+              new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+            ) as GeometryProduct;
+            if (product.schema !== "eengine-geometry-release-v1" || typeof product.metadata !== "string") {
+              throw new Error("Invalid Geometry Product dependency");
+            }
+            metadataIds.add(product.metadata);
+          }
+          // The retained-metadata ledger also bounds this temporary frontier.
+          const geometryMetadata = new Map<string, Uint8Array>();
+          const locations = await Promise.all(
+            [...metadataIds].map((id) => this.release.location(id, combined))
+          );
+          let metadataBatch: string[] = [],
+            metadataBytes = 0;
+          const flush = async () => {
+            for (const [id, bytes] of await this.release.readMany(metadataBatch, combined, context))
+              geometryMetadata.set(id, bytes);
+            metadataBatch = [];
+            metadataBytes = 0;
+          };
+          let frontierBytes = 0;
+          for (const location of locations) {
+            frontierBytes += location.bytes;
+            if (this.#metadataBytes + frontierBytes * 6 > 64 * 1024 ** 2) {
+              throw new RangeError("Activation metadata frontier exceeds CPU capacity");
+            }
+            if (location.bytes > 8 * 1024 ** 2) {
+              await flush();
+              geometryMetadata.set(
+                location.id,
+                await this.release.read(location.id, 64 * 1024 ** 2, combined, context)
+              );
+              continue;
+            }
+            if (metadataBytes + location.bytes > 8 * 1024 ** 2) await flush();
+            metadataBatch.push(location.id);
+            metadataBytes += location.bytes;
+          }
+          await flush();
           const inputs = batch.map((block) => {
             const bytes = payloads.value.get(block.blob)!;
             if (bytes.length > 512 * 1024) {
@@ -623,13 +686,15 @@ export class AssetReleaseScene {
             }
             return input;
           });
-          // Prepare the existing 16-block frontier under the same four IO
+          // Prepare the complete bounded frontier under the same four IO
           // credits. Drain every shared model reader before rollback releases.
           const pendingModels: Promise<ModelAsset>[] = [];
           for (const block of batch) {
             this.#modelUsers.set(block.model, (this.#modelUsers.get(block.model) ?? 0) + 1);
             models.push(block.model);
-            pendingModels.push(this.#model(block.model, combined, products.value));
+            pendingModels.push(
+              this.#model(block.model, combined, products.value, geometryProducts, geometryMetadata)
+            );
           }
           const prepared = await Promise.allSettled(pendingModels);
           for (const model of prepared) {

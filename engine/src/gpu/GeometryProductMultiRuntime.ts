@@ -345,16 +345,16 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
 
   bindings(): GeometryProductGpuBindingsV1 {
     this.assertAlive();
+    const active = [...this.#current.values()].find(
+      (entry) => entry.state === "active" && entry.residency !== undefined
+    );
+    if (!active?.residency) throw new Error("Geometry Product multi-runtime has no active Product bindings");
     this.#bindingsExposed = true;
     this.#pool.exposeBindings();
     if (!this.#pool.frozen && this.#bankHeaderBytes !== this.#pool.bankBytes) {
       this.#bankHeaderBytes = this.#pool.bankBytes;
       this.#device.queue.writeBuffer(this.#metadata, 48, new Uint32Array([this.#bankHeaderBytes]));
     }
-    const active = [...this.#current.values()].find(
-      (entry) => entry.state === "active" && entry.residency !== undefined
-    );
-    if (!active?.residency) throw new Error("Geometry Product multi-runtime has no active Product bindings");
     const owner = this;
     return Object.freeze({
       productTableSlot: active.slot,
@@ -438,6 +438,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       readonly productGeneration?: number;
       readonly assetReferenceBegin?: number;
       readonly signal?: AbortSignal;
+      readonly onMetadataReady?: (handle: GeometryProductShardHandleV1) => void;
     }> = {}
   ): Promise<GeometryProductShardHandleV1> {
     return this.loadSource(source, options);
@@ -450,6 +451,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       productGeneration?: number;
       assetReferenceBegin?: number;
       signal?: AbortSignal;
+      onMetadataReady?: (handle: GeometryProductShardHandleV1) => void;
     }>
   ): Promise<GeometryProductShardHandleV1> {
     try {
@@ -475,7 +477,13 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       if (this.slotOccupied(slot)) {
         throw new Error(`Geometry Product table slot ${slot} is already occupied`);
       }
-      const entry = this.createEntry(slot, source, options.productGeneration, options.assetReferenceBegin);
+      const entry = this.createEntry(
+        slot,
+        source,
+        options.productGeneration,
+        options.assetReferenceBegin,
+        options.onMetadataReady
+      );
       this.#current.set(slot, entry);
       this.#usedSlots[slot] = 1;
       return entry;
@@ -678,9 +686,9 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     this.#candidates.get(entry.slot)?.abort.abort(new Error("Product released during replacement"));
     this.#retiring.set(entryKey(entry.slot, entry.generation), entry);
     await (completion ?? this.#device.queue.onSubmittedWorkDone());
-    if (entry.residency === undefined) {
-      await entry.ready.catch(() => undefined); // create() owns failed admission/source cleanup.
-    }
+    // Metadata may already expose the owner while activation IO is in flight.
+    // Drain create() before returning its allocation or source ownership.
+    await entry.ready.catch(() => undefined);
     entry.residency?.destroy();
     this.freeMetadata(entry);
     entry.state = "released";
@@ -701,9 +709,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     const entry = this.#retiring.get(key);
     if (!entry) return false;
     await (completion ?? this.#device.queue.onSubmittedWorkDone());
-    if (entry.residency === undefined) {
-      await entry.ready.catch(() => undefined); // create() owns failed admission/source cleanup.
-    }
+    await entry.ready.catch(() => undefined);
     entry.residency?.destroy();
     this.freeMetadata(entry);
     entry.state = "released";
@@ -897,7 +903,8 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     slot: number,
     source: GeometryProductRevisionSourceV1,
     preservedGeneration?: number,
-    assetReferenceBegin?: number
+    assetReferenceBegin?: number,
+    onMetadataReady?: (handle: GeometryProductShardHandleV1) => void
   ): ProductEntry {
     const generation = preservedGeneration ?? this.allocateGeneration();
     if (
@@ -924,7 +931,11 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     };
     entry.ready = VirtualGeometryResidency.create(this.#device, source, generation, slot, abort.signal, {
       ...this.#residencyOptions,
-      directory: this
+      directory: this,
+      onMetadataReady: (residency) => {
+        entry.residency = residency;
+        onMetadataReady?.(this.handle(entry));
+      }
     }).then(
       (residency) => {
         entry.residency = residency;

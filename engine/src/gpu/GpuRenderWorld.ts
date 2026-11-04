@@ -234,7 +234,7 @@ export class GpuRenderWorld {
   stagePublication(
     scene: Scene,
     source: VirtualGeometrySceneSource,
-    bindings: GeometryProductGpuBindingsV1,
+    productBindings: GeometryProductGpuBindingsV1 | (() => GeometryProductGpuBindingsV1),
     retained: Int32Array,
     frameId: number,
     command: GPUCommandContext
@@ -248,7 +248,7 @@ export class GpuRenderWorld {
     ) {
       throw new Error("Scene already has a GPU Render World registration");
     }
-    validateVirtualSource(source, bindings);
+    validateVirtualSource(source);
     validateGeometryProductSceneWorkLimits(source, source.count, this.graphics.device.limits);
     const hierarchyCapacity = {
       maxHierarchyDepth: source.hierarchyMaxDepth,
@@ -308,13 +308,6 @@ export class GpuRenderWorld {
       count: source.count,
       motionFrameId: frameId,
       geometryHandles: [],
-      virtualGeometry: {
-        productTableSlot: bindings.productTableSlot,
-        productGeneration: bindings.productGeneration,
-        assetCount: source.assetCount,
-        productTableSlots: source.productTableSlots,
-        productGenerations: source.productGenerations
-      },
       geometryIndices: source.geometryIndices,
       materialHandles,
       currentTransforms: source.currentTransforms,
@@ -327,32 +320,50 @@ export class GpuRenderWorld {
       flags: normalizedFlags,
       debugIds: source.debugIds
     };
-    let instanceHandle: InstanceSetHandle;
-    let activeSlots: GPUBuffer;
-    let counterSink: GPUBuffer;
-    if (previousWorld === undefined) {
-      instanceHandle = this.graphics.gpu_scene.instantiate(instanceSource, command);
-      activeSlots = this.graphics.gpu_scene.domain(instanceHandle).activeSlots;
-      counterSink = this.createCounterSink({
-        label: "GpuRenderWorld/disabled-counter-sink",
-        size: GPU_COUNTER_BYTE_SIZE,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-      });
-    } else {
-      instanceHandle = previousWorld.runtime.instanceHandle;
-      counterSink = previousWorld.runtime.counterSink;
-      this.graphics.gpu_scene.reconcile(
-        instanceHandle,
-        instanceSource,
-        previousWorld.retained,
-        previousWorld.frameId!,
-        command
-      );
-      activeSlots = this.graphics.gpu_scene.domain(instanceHandle).activeSlots;
-      this.graphics.material_store.release(previousWorld.runtime.materialPublication, command);
-      this.graphics.texture_residency.release(previousWorld.runtime.materials, command);
-      previousWorld.runtime.nativeMaterials?.release(command);
-    }
+    let instanceHandle: InstanceSetHandle | undefined;
+    let activeSlots: GPUBuffer | undefined;
+    let counterSink: GPUBuffer | undefined;
+    let bindings: GeometryProductGpuBindingsV1 | undefined;
+    const prepareInstances = () => {
+      if (instanceHandle !== undefined) return;
+      bindings = typeof productBindings === "function" ? productBindings() : productBindings;
+      validateVirtualSource(source, bindings);
+      const boundSource: InstanceSource = {
+        ...instanceSource,
+        virtualGeometry: {
+          productTableSlot: bindings.productTableSlot,
+          productGeneration: bindings.productGeneration,
+          assetCount: source.assetCount,
+          productTableSlots: source.productTableSlots,
+          productGenerations: source.productGenerations
+        }
+      };
+      if (previousWorld === undefined) {
+        instanceHandle = this.graphics.gpu_scene.instantiate(boundSource, command);
+        activeSlots = this.graphics.gpu_scene.domain(instanceHandle).activeSlots;
+        counterSink = this.createCounterSink({
+          label: "GpuRenderWorld/disabled-counter-sink",
+          size: GPU_COUNTER_BYTE_SIZE,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        });
+      } else {
+        instanceHandle = previousWorld.runtime.instanceHandle;
+        counterSink = previousWorld.runtime.counterSink;
+        this.graphics.gpu_scene.reconcile(
+          instanceHandle,
+          boundSource,
+          previousWorld.retained,
+          previousWorld.frameId!,
+          command
+        );
+        activeSlots = this.graphics.gpu_scene.domain(instanceHandle).activeSlots;
+        this.graphics.material_store.release(previousWorld.runtime.materialPublication, command);
+        this.graphics.texture_residency.release(previousWorld.runtime.materials, command);
+        previousWorld.runtime.nativeMaterials?.release(command);
+      }
+    };
+    if (typeof productBindings !== "function") prepareInstances();
+    command.onBeforeFinish.addOne(prepareInstances);
     const handle = Object.freeze({}) as GpuRenderWorldHandle;
     let uploaded = false;
     const appearance = {
@@ -379,7 +390,10 @@ export class GpuRenderWorld {
     const runtime: GpuRenderWorldRuntime = Object.freeze({
       handle,
       scene,
-      instanceHandle,
+      get instanceHandle() {
+        if (!instanceHandle) throw new Error("World candidate instances are not ready");
+        return instanceHandle;
+      },
       materials: Object.freeze([...source.materials]),
       opaqueMaterialCount: associationPlan.sources.filter(
         (association) => association.material.transparency_mode !== TransparencyMode.Transparent
@@ -395,7 +409,10 @@ export class GpuRenderWorld {
         return appearance.publication;
       },
       materialResources: composeGpuPackedMaterialBindings(materialStage.bindings, textureStage.bindings),
-      activeSlots,
+      get activeSlots() {
+        if (!activeSlots) throw new Error("World candidate instances are not ready");
+        return activeSlots;
+      },
       instanceCount: source.count,
       get transparentInstanceCount() {
         return classification.transparentInstanceCount;
@@ -410,8 +427,14 @@ export class GpuRenderWorld {
       hierarchyVisibleClusterCapacity: hierarchyCapacity.visibleClusterCapacity,
       hierarchyRasterWorkCapacity: hierarchyCapacity.rasterWorkCapacity,
       hierarchyMaxDepth: hierarchyCapacity.maxHierarchyDepth,
-      counterSink,
-      virtualGeometry: bindings
+      get counterSink() {
+        if (!counterSink) throw new Error("World candidate instances are not ready");
+        return counterSink;
+      },
+      get virtualGeometry() {
+        if (!bindings) throw new Error("World candidate geometry is not ready");
+        return bindings;
+      }
     });
     this.stagedRuntimes.set(handle, runtime);
     command.observeSubmission({
@@ -425,7 +448,7 @@ export class GpuRenderWorld {
       aborted: () => {
         this.stagedRuntimes.delete(handle);
         this.nativePreparation.delete(handle);
-        if (previousWorld === undefined) this.destroyCounterSink(counterSink);
+        if (previousWorld === undefined && counterSink) this.destroyCounterSink(counterSink);
       },
       failed: () => {}
     });
@@ -446,7 +469,9 @@ export class GpuRenderWorld {
     physicalSun: boolean,
     reflectionProfile: SssrProfile,
     imageBatch: (
-      record: (command: import("./ImageTextureTranscoder.js").ImageRecordCommand) => void
+      record: (
+        command: import("./ImageTextureTranscoder.js").ImageRecordCommand
+      ) => "recorded" | "needs-drain" | void
     ) => Promise<void>,
     surfelGi = false,
     localLights = true
@@ -463,7 +488,7 @@ export class GpuRenderWorld {
         preparation.mipRanges,
         preparation.texturePublications,
         command,
-        this.stagedRuntimes.get(handle)!.virtualGeometry !== null,
+        true,
         physicalSun,
         reflectionProfile,
         surfelGi,
@@ -476,13 +501,16 @@ export class GpuRenderWorld {
     }
     const runtime = this.stagedRuntimes.get(handle);
     if (!runtime) throw new Error("Scene pipeline preparation requires its staged runtime");
-    await Promise.all([
+    const results = await Promise.allSettled([
       this.graphics.texture_residency.uploadImages(runtime.materials, command, imageBatch),
       preparation.ready,
       this.graphics.frame_instances.ready,
-      this.graphics.frame_vertices.preparePipelines(runtime.virtualGeometry !== null),
-      ...(runtime.virtualGeometry ? [this.graphics.current_hzb_recheck.ready] : [])
+      this.graphics.frame_vertices.preparePipelines(true),
+      this.graphics.current_hzb_recheck.ready
     ]);
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
   }
 
   runtime(scene: Scene): GpuRenderWorldRuntime | null {
@@ -1277,7 +1305,7 @@ function materialClassificationFlags(
 
 function validateVirtualSource(
   source: VirtualGeometrySceneSource,
-  bindings: GeometryProductGpuBindingsV1
+  bindings?: GeometryProductGpuBindingsV1
 ): void {
   const product = source;
   if (!Number.isSafeInteger(source.count) || source.count <= 0) {
@@ -1307,10 +1335,11 @@ function validateVirtualSource(
     }
   }
   if (
-    bindings.productGeneration === 0 ||
-    bindings.productGeneration >= 0xffffffff ||
-    bindings.productTableSlot < 0 ||
-    bindings.productTableSlot >= 0xffffffff
+    bindings &&
+    (bindings.productGeneration === 0 ||
+      bindings.productGeneration >= 0xffffffff ||
+      bindings.productTableSlot < 0 ||
+      bindings.productTableSlot >= 0xffffffff)
   ) {
     throw new RangeError("Virtual Product GPU identity is invalid");
   }

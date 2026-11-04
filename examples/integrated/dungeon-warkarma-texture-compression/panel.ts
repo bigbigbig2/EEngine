@@ -1,5 +1,6 @@
 import { diagnosticChoices } from "../../shared/example-control-choices.ts";
 import { control } from "../../shared/example-control-definitions.ts";
+import { dungeonGiControls } from "./surfel-gi-controls.ts";
 
 export const PANEL = {
   title: "Dungeon Warkarma",
@@ -8,23 +9,13 @@ export const PANEL = {
       title: "Scene",
       expanded: false,
       controls: [
-        {
-          key: "gi-profile",
-          label: "Off Balanced / quarter field Quality / half field",
-          kind: "select",
-          choices: [
-            { value: "off", label: "Off" },
-            { value: "1", label: "Balanced / quarter field" },
-            { value: "quality", label: "Quality / half field" }
-          ],
-          value: "off"
-        },
         control("frame-scene"),
         control("reload"),
         control("release"),
         control("export")
       ]
     },
+    { title: "Surfel GI V2", expanded: true, controls: dungeonGiControls() },
     { title: "Display", expanded: true, controls: [control("debug-view")] },
     {
       title: "VSM",

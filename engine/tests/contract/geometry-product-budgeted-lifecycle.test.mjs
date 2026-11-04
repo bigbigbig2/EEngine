@@ -614,10 +614,15 @@ test("late cancelled activation and failed replacement cannot republish into a r
         startedRead();
       }),
   };
-  const pending = runtime.load(source, { productTableSlot: 0 });
+  let metadata;
+  const pending = runtime.load(source, { productTableSlot: 0, onMetadataReady: (handle) => { metadata = handle; } });
   const failure = assert.rejects(pending, /released|cancelled|destroyed/);
   const generation = 1;
   await reading;
+  assert.ok(metadata, "metadata notification precedes blocked activation IO");
+  assert.equal(runtime.evidence().active, 0);
+  assert.equal(metadata.residency.pageLocation(0), undefined);
+  assert.throws(() => runtime.bindings(), /no active Product/);
   const retirement = runtime.release(0, generation);
   await finishRead();
   await failure;

@@ -9,7 +9,7 @@ import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAsse
 import { cookedGeometrySpans } from "../../.test-dist/assets/codec/CookedAssetProtocol.js";
 import {
   releasePreparedPage,
-  preparedResidentPage,
+  preparedResidentPage
 } from "../../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js";
 import { isPageIntegrityPreverifiedV1 } from "../../.test-dist/assets/geometry-product/GeometryProductV1.js";
 import { VirtualGeometryResidency } from "../../.test-dist/gpu/VirtualGeometryResidency.js";
@@ -24,12 +24,12 @@ function device() {
     limits: {
       maxBufferSize: 256 * 1024 * 1024,
       maxStorageBufferBindingSize: 256 * 1024 * 1024,
-      maxStorageBuffersPerShaderStage: 16,
+      maxStorageBuffersPerShaderStage: 16
     },
     createBuffer(descriptor) {
       return { ...descriptor, destroy() {} };
     },
-    queue: { writeBuffer() {}, async onSubmittedWorkDone() {} },
+    queue: { writeBuffer() {}, async onSubmittedWorkDone() {} }
   };
 }
 
@@ -52,6 +52,9 @@ class DedicatedWorker {
   }
   postMessage(message, transfer) {
     if (message.registration) this.registrations.push(message.session);
+    for (const task of message.tasks ?? []) {
+      if (task.registration) this.registrations.push(task.session);
+    }
     this.inner.postMessage(message, transfer);
   }
   terminate() {
@@ -75,13 +78,33 @@ async function fixture() {
   const f = await streamingProductFixture(2);
   const pages = await Promise.all([0, 1].map((id) => f.source.readPage(id)));
   const payload = new Uint8Array(520);
-  const directories = pages.map((page,id)=>{
-    const geometry=new Uint8Array(page.bytes),query=new Uint8Array(page.queryBytes);
-    payload.set(geometry,id*260);payload.set(query,id*260+176);
-    const block=(bytes,kind,offset)=>({blobId:createHash("sha256").update(bytes).digest("hex"),offset:BigInt(offset),encodedBytes:bytes.length,decodedBytes:bytes.length,codec:0,checksum:crc32(bytes),kind,logicalId:id});
-    return {compressedFileOffset:BigInt(id*260),compressedBytes:176,decodedBytes:176,codec:0,firstGroup:id,groupCount:1,
-      compressedChecksum:crc32(geometry),decodedContentHash128:"00".repeat(16),
-      geometry:block(geometry,0,id*260),query:block(query,1,id*260+176)};
+  const directories = pages.map((page, id) => {
+    const geometry = new Uint8Array(page.bytes),
+      query = new Uint8Array(page.queryBytes);
+    payload.set(geometry, id * 260);
+    payload.set(query, id * 260 + 176);
+    const block = (bytes, kind, offset) => ({
+      blobId: createHash("sha256").update(bytes).digest("hex"),
+      offset: BigInt(offset),
+      encodedBytes: bytes.length,
+      decodedBytes: bytes.length,
+      codec: 0,
+      checksum: crc32(bytes),
+      kind,
+      logicalId: id
+    });
+    return {
+      compressedFileOffset: BigInt(id * 260),
+      compressedBytes: 176,
+      decodedBytes: 176,
+      codec: 0,
+      firstGroup: id,
+      groupCount: 1,
+      compressedChecksum: crc32(geometry),
+      decodedContentHash128: "00".repeat(16),
+      geometry: block(geometry, 0, id * 260),
+      query: block(query, 1, id * 260 + 176)
+    };
   });
   const registration = {
     descriptor: f.descriptor,
@@ -89,7 +112,7 @@ async function fixture() {
     groups: [0, 1].map((pageId) => ({ pageId, offsetInDecodedPage: 0, payloadBytes: 176, meshletCount: 1 })),
     formats: [geometryVertexFormat(3, 0)],
     init: {},
-    verifyPageSha256: true,
+    verifyPageSha256: true
   };
   return { payload, registration };
 }
@@ -122,7 +145,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
         end = Number(match[2]);
       response.writeHead(206, {
         "content-range": "bytes " + start + "-" + end + "/" + data.length,
-        "content-length": end - start + 1,
+        "content-length": end - start + 1
       });
       response.end(data.subarray(start, end + 1));
     } else {
@@ -139,7 +162,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
       const worker = new DedicatedWorker();
       workers.push(worker);
       return worker;
-    },
+    }
   });
   const session = preparation.openSession();
   const registration = { ...f.registration, url: url + "/geometry" };
@@ -147,7 +170,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     const pages = await preparation.readGeometry(session, registration, [1, 0]);
     assert.deepEqual(
       pages.map((page) => page.pageId),
-      [1, 0],
+      [1, 0]
     );
     assert.equal(requests.length, 1, "adjacent pages share one HTTP range");
     assert.ok(pages.every(isPageIntegrityPreverifiedV1));
@@ -158,7 +181,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     await waitUntil(() => workers[0].detached.length >= 1);
     assert.ok(
       workers[0].detached.flat().every((length) => length === 0),
-      "sender buffers really detach",
+      "sender buffers really detach"
     );
     assert.equal(workers[0].registrations.length, 1);
 
@@ -167,15 +190,15 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     for (const [offset, value, pattern, updateCrc] of [
       [12, 1, /identity mismatch/, false],
       [48, 0, /offset|section|header/, true],
-      [116, 0x7f800000, /nonfinite/, true],
+      [116, 0x7f800000, /nonfinite/, true]
     ]) {
       bytes = f.payload.slice();
       new DataView(bytes.buffer).setUint32(offset, value, true);
       const corrupt = structuredClone(registration);
       if (updateCrc) {
-        corrupt.pages[0].compressedChecksum = crc32(bytes.subarray(0,176));
+        corrupt.pages[0].compressedChecksum = crc32(bytes.subarray(0, 176));
         corrupt.pages[0].geometry.checksum = corrupt.pages[0].compressedChecksum;
-        corrupt.pages[0].geometry.blobId = createHash("sha256").update(bytes.subarray(0,176)).digest("hex");
+        corrupt.pages[0].geometry.blobId = createHash("sha256").update(bytes.subarray(0, 176)).digest("hex");
       }
       corrupt.verifyPageSha256 = false;
       const badSession = preparation.openSession();
@@ -215,15 +238,15 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
       descriptor: registration.descriptor,
       readPages: (ids) => preparation.readGeometry(session, registration, ids),
       readPage: async (id) => (await preparation.readGeometry(session, registration, [id]))[0],
-      release: () => preparation.closeSession(session),
+      release: () => preparation.closeSession(session)
     };
     const owner = await VirtualGeometryResidency.create(device(), source, 9, 0, undefined, {
-      configuredCapacityBytes: 2 * 1024 * 1024,
+      configuredCapacityBytes: 2 * 1024 * 1024
     });
     assert.equal(preparation.evidence().credit.used.total, 0, "bootstrap consumes the ready lease");
     const checkpoint = owner.checkpointForDeviceLoss();
     const replay = await VirtualGeometryResidency.create(device(), checkpoint, 10, 0, undefined, {
-      configuredCapacityBytes: 2 * 1024 * 1024,
+      configuredCapacityBytes: 2 * 1024 * 1024
     });
     assert.ok(replay.pageLocation(0), "device-independent Worker source replays into the replacement device");
     replay.destroy();
@@ -235,7 +258,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     assert.equal(
       preparation.evidence().credit.used.total,
       0,
-      "source release revokes outstanding ready credit",
+      "source release revokes outstanding ready credit"
     );
     discarded.forEach(releasePreparedPage);
     preparation.closeSession(session);
@@ -252,13 +275,13 @@ test("Worker creation failure is explicit and releases Cooked task credit", asyn
   const preparation = new CookedAssetPreparation({
     createWorker() {
       throw new Error("Dedicated Worker unavailable");
-    },
+    }
   });
   try {
     const session = preparation.openSession();
     await assert.rejects(
       preparation.readGeometry(session, { ...registration, url: "http://unused/" }, [0]),
-      /Dedicated Worker unavailable/,
+      /Dedicated Worker unavailable/
     );
     assert.equal(preparation.evidence().credit.used.total, 0);
     assert.equal(preparation.evidence().inFlightEstimatedBytes, 0);
@@ -276,36 +299,106 @@ test("a delivered result with the wrong session epoch cannot gain a prepared-pag
         if (task.forget) {
           return;
         }
+        const child = task.tasks[0];
         queueMicrotask(() =>
           this.onmessage?.({
             data: {
-              version: task.version,
-              session: task.session,
-              epoch: task.epoch + 1,
-              task: task.task,
-              ok: true,
+              kind: "geometry-batch",
               decoderMemoryBytes: 0,
-              kind: "geometry",
-              pages: [],
-              encodedBytes: 0,
-              ioMs: 0,
-              busyMs: 0,
-            },
-          }),
+              results: [
+                {
+                  version: child.version,
+                  session: child.session,
+                  epoch: child.epoch + 1,
+                  task: child.task,
+                  ok: true,
+                  decoderMemoryBytes: 0,
+                  kind: "geometry",
+                  pages: [],
+                  encodedBytes: 0,
+                  ioMs: 0,
+                  busyMs: 0
+                }
+              ]
+            }
+          })
         );
       },
-      terminate() {},
-    }),
+      terminate() {}
+    })
   });
   try {
     const session = preparation.openSession();
     await assert.rejects(
       preparation.readGeometry(session, { ...registration, url: "http://unused/" }, [0]),
-      /protocol\/session\/task epoch mismatch/,
+      /protocol\/session\/task epoch mismatch/
     );
     assert.equal(preparation.evidence().credit.used.total, 0);
   } finally {
     preparation.dispose();
+  }
+});
+
+test("cross-Product envelope retains cancelled input credit until its sibling drains", async () => {
+  const f = await fixture();
+  let entered, unblock;
+  const waiting = new Promise((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise((resolve) => {
+    unblock = resolve;
+  });
+  const server = createServer(async (request, response) => {
+    entered();
+    await gate;
+    const [, begin, end] = /bytes=(\d+)-(\d+)/.exec(request.headers.range).map(Number);
+    response.writeHead(206, {
+      "Content-Range": `bytes ${begin}-${end}/${f.payload.length}`,
+      "Content-Length": end - begin + 1
+    });
+    response.end(f.payload.subarray(begin, end + 1));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}/geometry`;
+  const envelopes = [];
+  const preparation = new CookedAssetPreparation({
+    maxWorkers: 1,
+    createWorker: () => {
+      const worker = new DedicatedWorker();
+      const post = worker.postMessage.bind(worker);
+      worker.postMessage = (message, transfer) => {
+        if (message.kind === "geometry-batch") envelopes.push(message);
+        post(message, transfer);
+      };
+      return worker;
+    }
+  });
+  const a = preparation.openSession(),
+    b = preparation.openSession();
+  const registration = { ...f.registration, url };
+  try {
+    const first = preparation.readGeometry(a, registration, [0]);
+    const rejected = assert.rejects(first, /closed|abort/i);
+    const second = preparation.readGeometry(b, registration, [0]);
+    await waiting;
+    assert.equal(envelopes.length, 1);
+    assert.equal(envelopes[0].tasks.length, 2);
+    const held = preparation.evidence().credit.used.total;
+    preparation.closeSession(a);
+    assert.equal(preparation.evidence().credit.used.total, held, "cancel cannot release live compound input");
+    unblock();
+    await rejected;
+    const pages = await second;
+    assert.equal(preparedResidentPage(pages[0]).triangleCount, 1);
+    pages.forEach(releasePreparedPage);
+    preparation.closeSession(b);
+    assert.equal(preparation.evidence().credit.used.total, 0);
+    assert.equal(preparation.evidence().io.used.total, 0);
+  } finally {
+    unblock();
+    preparation.dispose();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
   }
 });
 
@@ -319,7 +412,10 @@ test("range coalescing preserves its caller-selected domain and encoded bound", 
 
 test("decoder heaps are reserved before task admission, not hidden in per-task credit", () => {
   const MiB = 1024 * 1024;
-  assert.throws(() => new CookedAssetPreparation({ maxWorkers: 4, maxTemporaryBytes: 19 * MiB }), /decoder reservations/);
+  assert.throws(
+    () => new CookedAssetPreparation({ maxWorkers: 4, maxTemporaryBytes: 19 * MiB }),
+    /decoder reservations/
+  );
   const preparation = new CookedAssetPreparation({ maxWorkers: 4 });
   try {
     assert.equal(preparation.evidence().decoderReservedBytes, 16 * MiB);

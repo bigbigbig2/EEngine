@@ -137,6 +137,53 @@ export async function assignReleaseLocality(blobs, sceneId, read) {
       dependencies: [model.geometry, scene.material]
     });
   }
+  await assignActivationFrontiers(blobs, scene, json);
+}
+
+/** Match physical metadata runs to the loader's bounded 32-model frontier.
+ * Blob/Product identity is untouched; G/Q access units remain inseparable. */
+export async function assignActivationFrontiers(blobs, scene, json) {
+  const byId = new Map();
+  for (const blob of blobs) {
+    let rows = byId.get(blob.id);
+    if (!rows) byId.set(blob.id, (rows = []));
+    rows.push(blob);
+  }
+  const assigned = new Set();
+  const set = (id, group, order) => {
+    if (assigned.has(id)) return;
+    assigned.add(id);
+    for (const blob of byId.get(id) ?? []) {
+      Object.assign(blob, { dependencyGroup: group, affinity: group, firstUseClass: order, order });
+    }
+  };
+  for (const page of scene.cellPages) {
+    for (const cell of await json(page)) {
+      const product = await json(cell.blob);
+      for (let first = 0; first < product.blocks.length; first += 32) {
+        const group = `activation/${cell.key}/${first / 32}`;
+        for (const block of product.blocks.slice(first, first + 32)) {
+          const modelId = scene.models[block.model];
+          const model = await json(modelId);
+          const geometry = await json(model.geometry);
+          set(modelId, group, 0);
+          set(model.geometry, group, 1);
+          set(geometry.metadata, group, 2);
+          set(block.blob, group, 3);
+          for (const pair of geometry.pages) {
+            for (const id of [pair.geometry, pair.query]) {
+              for (const blob of byId.get(id) ?? []) {
+                if (blob.priority === 0 && !assigned.has(id)) {
+                  Object.assign(blob, { dependencyGroup: group, firstUseClass: 4 });
+                }
+              }
+              if ((byId.get(id) ?? []).some((blob) => blob.priority === 0)) assigned.add(id);
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

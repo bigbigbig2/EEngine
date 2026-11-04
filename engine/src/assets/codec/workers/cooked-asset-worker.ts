@@ -9,14 +9,18 @@ import {
 import type {
   CookedAssetTask,
   CookedAssetResult,
-  CookedGeometryRegistration
+  CookedGeometryRegistration,
+  CookedGeometryBatch
 } from "../CookedAssetProtocol.js";
 import { prepareImageTextureTask, type ImageTextureTask } from "../ImageTexturePreparation.js";
+import { imageRanges } from "../ImageTextureDelivery.js";
 import { importImageTexture, type ImageTextureImportTask } from "../ImageTextureImport.js";
 
 const scope = self as unknown as {
   onmessage: (
-    event: MessageEvent<CookedAssetTask | ImageTextureTask | ImageTextureImportTask | { forget: string }>
+    event: MessageEvent<
+      CookedGeometryBatch | CookedAssetTask | ImageTextureTask | ImageTextureImportTask | { forget: string }
+    >
   ) => void;
   postMessage: (value: unknown, transfer: Transferable[]) => void;
 };
@@ -61,12 +65,99 @@ scope.onmessage = (event) => {
         );
       }
     });
+  } else if (event.data.kind === "geometry-batch") {
+    void prepareBatch(event.data);
   } else {
-    void prepare(event.data);
+    void prepare(event.data).then(({ result, transfer }) => {
+      scope.postMessage({ ...result, decoderMemoryBytes: geometryZstdMemoryBytes() }, [...transfer]);
+    });
   }
 };
 
-async function prepare(task: CookedAssetTask): Promise<void> {
+async function prepareBatch(batch: CookedGeometryBatch): Promise<void> {
+  const transfer = new Set<ArrayBuffer>();
+  const results: CookedAssetResult[] = [];
+  const inputs = new Map<string, Uint8Array<ArrayBuffer>>();
+  let error: unknown;
+  let ioMs = 0;
+  try {
+    if (!batch.tasks.length || batch.tasks.length > 16) throw new Error("Geometry batch capacity exceeded");
+    const items: {
+      id: number;
+      uri: string;
+      offset: string;
+      bytes: number;
+      objectBytes: string;
+      priority: number;
+    }[] = [];
+    const keys: string[] = [];
+    for (const task of batch.tasks) {
+      for (const location of task.span.locations ?? []) {
+        const ranges = location.queryUrl
+          ? ([
+              [location.url, location.offset, location.geometryBytes!],
+              [location.queryUrl, location.queryOffset!, location.bytes - location.geometryBytes!]
+            ] as const)
+          : ([[location.url, location.offset, location.bytes]] as const);
+        for (const [uri, offset, bytes] of ranges) {
+          const key = `${uri}/${offset}/${bytes}`;
+          keys.push(key);
+          items.push({ id: items.length, uri, offset, bytes, objectBytes: uri, priority: 0 });
+        }
+      }
+    }
+    const ranges = imageRanges(items, {
+      maxBytes: 8 * 1024 ** 2,
+      maxGapBytes: 4096,
+      // Page input credits reserve exact encoded extents. Repacked access units
+      // are adjacent; unlike metadata, geometry never borrows overfetch credit.
+      maxOverfetchRatio: 0
+    });
+    const total = ranges.reduce((sum, range) => sum + range.fetchedBytes, 0);
+    if (total > 16 * 1024 ** 2) throw new RangeError("Geometry batch encoded capacity exceeded");
+    const started = performance.now();
+    for (const range of ranges) {
+      const payload = new Uint8Array(
+        await new HttpRangeReadablePackV5(range.uri).read(BigInt(range.start), range.fetchedBytes)
+      );
+      for (const id of range.items) {
+        const item = items[id]!;
+        const offset = Number(BigInt(item.offset) - BigInt(range.start));
+        inputs.set(keys[id]!, payload.subarray(offset, offset + item.bytes));
+      }
+    }
+    ioMs = performance.now() - started;
+  } catch (cause) {
+    error = cause;
+  }
+  for (const task of batch.tasks) {
+    if (error !== undefined) {
+      results.push({
+        version: 6,
+        session: task.session,
+        epoch: task.epoch,
+        task: task.task,
+        decoderMemoryBytes: geometryZstdMemoryBytes(),
+        ok: false,
+        message: String(error)
+      });
+      continue;
+    }
+    const output = await prepare(task, inputs);
+    registrations.delete(task.session);
+    const result = output.result;
+    results.push(result.ok ? { ...result, ioMs: result.ioMs + ioMs / batch.tasks.length } : result);
+    for (const buffer of output.transfer) transfer.add(buffer);
+  }
+  scope.postMessage({ kind: "geometry-batch", results, decoderMemoryBytes: geometryZstdMemoryBytes() }, [
+    ...transfer
+  ]);
+}
+
+async function prepare(
+  task: CookedAssetTask,
+  inputs?: ReadonlyMap<string, Uint8Array<ArrayBuffer>>
+): Promise<{ result: CookedAssetResult; transfer: Set<ArrayBuffer> }> {
   const header = {
     version: task.version,
     session: task.session,
@@ -94,8 +185,16 @@ async function prepare(task: CookedAssetTask): Promise<void> {
       const encoded = task.span.locations
         ? new Uint8Array()
         : new Uint8Array(await source.read(task.span.offset, task.span.bytes));
-      const ioMs = performance.now() - started;
-      const busyStart = performance.now();
+      let ioMs = performance.now() - started;
+      let busyMs = 0;
+      const read = async (url: string, offset: string, bytes: number) => {
+        const cached = inputs?.get(`${url}/${offset}/${bytes}`);
+        if (cached) return cached;
+        const at = performance.now();
+        const payload = new Uint8Array(await new HttpRangeReadablePackV5(url).read(BigInt(offset), bytes));
+        ioMs += performance.now() - at;
+        return payload;
+      };
       const pages = [];
       for (const pageId of task.span.pageIds) {
         const entry = registration.pages[pageId];
@@ -114,29 +213,16 @@ async function prepare(task: CookedAssetTask): Promise<void> {
             if (location.geometryBytes !== entry.compressedBytes || location.queryOffset === undefined)
               throw new Error("Release separate block extent mismatch");
             payload = new Uint8Array(location.bytes);
+            payload.set(await read(location.url, location.offset, entry.compressedBytes));
             payload.set(
-              new Uint8Array(
-                await new HttpRangeReadablePackV5(location.url).read(
-                  BigInt(location.offset),
-                  entry.compressedBytes
-                )
-              )
-            );
-            payload.set(
-              new Uint8Array(
-                await new HttpRangeReadablePackV5(location.queryUrl).read(
-                  BigInt(location.queryOffset),
-                  entry.query.encodedBytes
-                )
-              ),
+              await read(location.queryUrl, location.queryOffset, entry.query.encodedBytes),
               entry.compressedBytes
             );
           } else {
-            payload = new Uint8Array(
-              await new HttpRangeReadablePackV5(location.url).read(BigInt(location.offset), location.bytes)
-            );
+            payload = await read(location.url, location.offset, location.bytes);
           }
         }
+        const busyStart = performance.now();
         const offset = location ? 0 : Number(entry.compressedFileOffset - task.span.offset);
         if (offset < 0 || offset + entry.compressedBytes + entry.query.encodedBytes > payload.byteLength) {
           throw new Error("Cooked span does not contain its full page domain");
@@ -166,6 +252,7 @@ async function prepare(task: CookedAssetTask): Promise<void> {
         transfer.add(prepared.queryGeometry.buffer as ArrayBuffer);
         transfer.add(prepared.groupBounds.buffer as ArrayBuffer);
         transfer.add(prepared.refineEdges.buffer as ArrayBuffer);
+        busyMs += performance.now() - busyStart;
         pages.push({
           pageId,
           bytes,
@@ -184,7 +271,7 @@ async function prepare(task: CookedAssetTask): Promise<void> {
           ? task.span.locations.reduce((sum, location) => sum + location.bytes, 0)
           : encoded.byteLength,
         ioMs,
-        busyMs: performance.now() - busyStart
+        busyMs
       };
     } else {
       throw new Error("Retired Cooked texture protocol; recook schema4 images");
@@ -193,5 +280,5 @@ async function prepare(task: CookedAssetTask): Promise<void> {
     result = { ...header, ok: false, message: error instanceof Error ? error.message : String(error) };
     transfer.clear();
   }
-  scope.postMessage({ ...result, decoderMemoryBytes: geometryZstdMemoryBytes() }, [...transfer]);
+  return { result: { ...result, decoderMemoryBytes: geometryZstdMemoryBytes() }, transfer };
 }

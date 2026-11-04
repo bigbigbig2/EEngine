@@ -17,6 +17,9 @@ export interface AssetWorkerPoolOptions {
   readonly retainedBytes?: (result: unknown) => number;
   /** Close transferred objects delivered after task retirement, including a late terminated Worker. */
   readonly discardResult?: (result: unknown) => void;
+  /** Explicit compound receipt protocol. Only actual Worker-delivered children
+   * receive provenance, never arbitrary caller-created objects. */
+  readonly resultItems?: (result: unknown, request: unknown) => readonly object[];
 }
 
 export interface AssetWorkerTask<TRequest> {
@@ -62,7 +65,7 @@ export class AssetWorkerPool {
   private readonly queues: [QueueEntry<any, any>[], QueueEntry<any, any>[], QueueEntry<any, any>[]] = [
     [],
     [],
-    [],
+    []
   ];
   private readonly workers: WorkerSlot[] = [];
   private creatingWorkers = 0;
@@ -88,8 +91,8 @@ export class AssetWorkerPool {
     if (task.estimatedPeakBytes > this.options.maxInFlightEstimatedBytes) {
       return Promise.reject(
         new RangeError(
-          `Asset worker task requires ${task.estimatedPeakBytes} estimated bytes, budget is ${this.options.maxInFlightEstimatedBytes}`,
-        ),
+          `Asset worker task requires ${task.estimatedPeakBytes} estimated bytes, budget is ${this.options.maxInFlightEstimatedBytes}`
+        )
       );
     }
     if (task.priority !== 0 && task.priority !== 1 && task.priority !== 2) {
@@ -104,7 +107,7 @@ export class AssetWorkerPool {
         task,
         resolve,
         reject,
-        abort: () => this.cancelEntry(entry),
+        abort: () => this.cancelEntry(entry)
       };
       task.signal?.addEventListener("abort", entry.abort, { once: true });
       this.queues[task.priority].push(entry);
@@ -121,7 +124,7 @@ export class AssetWorkerPool {
       queuedTasks: this.queuedCount(),
       workerFailures: this.workerFailures,
       retainedWorkerBytes: this.workers.reduce((sum, slot) => sum + slot.retainedBytes, 0),
-      peakRetainedWorkerBytes: this.peakRetainedWorkerBytes,
+      peakRetainedWorkerBytes: this.peakRetainedWorkerBytes
     });
   }
 
@@ -177,7 +180,7 @@ export class AssetWorkerPool {
               busy: false,
               entry: null,
               registrations: new Set(),
-              retainedBytes: 0,
+              retainedBytes: 0
             };
             worker.onmessage = (event: MessageEvent<unknown>) => this.finish(slot, event.data);
             worker.onerror = (event: ErrorEvent) => {
@@ -196,12 +199,12 @@ export class AssetWorkerPool {
             this.consecutiveWorkerFailures++;
             if (this.consecutiveWorkerFailures >= (this.options.maxConsecutiveWorkerFailures ?? 3)) {
               this.rejectAll(
-                new Error(`Asset codec Worker initialization failed repeatedly: ${errorMessage(error)}`),
+                new Error(`Asset codec Worker initialization failed repeatedly: ${errorMessage(error)}`)
               );
             } else {
               this.pump();
             }
-          },
+          }
         );
     }
   }
@@ -246,10 +249,17 @@ export class AssetWorkerPool {
       slot.retainedBytes = retainedBytes;
       this.peakRetainedWorkerBytes = Math.max(
         this.peakRetainedWorkerBytes,
-        this.workers.reduce((sum, worker) => sum + worker.retainedBytes, 0),
+        this.workers.reduce((sum, worker) => sum + worker.retainedBytes, 0)
       );
     } catch (error) {
       this.options.discardResult?.(result);
+      this.failWorker(slot, error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    let resultItems: readonly object[];
+    try {
+      resultItems = this.options.resultItems?.(result, entry.task.request) ?? [];
+    } catch (error) {
       this.failWorker(slot, error instanceof Error ? error : new Error(String(error)));
       return;
     }
@@ -257,6 +267,7 @@ export class AssetWorkerPool {
     if (entry.task.retireWorker) this.removeWorker(slot, true);
     this.consecutiveWorkerFailures = 0;
     if (typeof result === "object" && result !== null) successfulResults.add(result);
+    for (const item of resultItems) successfulResults.add(item);
     entry.resolve(result);
     this.pump();
   }

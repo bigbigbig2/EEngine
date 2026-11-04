@@ -214,7 +214,7 @@ export class TextureResidency {
   async uploadImages(
     materials: readonly StandardMaterial[],
     command: GPUCommandContext,
-    batch: (record: (command: ImageRecordCommand) => void) => Promise<void>
+    batch: (record: (command: ImageRecordCommand) => "recorded" | "needs-drain" | void) => Promise<void>
   ): Promise<void> {
     const entries = new Set(materials.flatMap((material) => this.materials.get(material)?.entries ?? []));
     if (entries.size === 0) return;
@@ -266,9 +266,7 @@ export class TextureResidency {
                   throw new Error("Image bootstrap was cancelled before recording");
                 if (profile.target === "r8") {
                   this.transcoder!.recordExact(hidden, lease, destinations[0]!);
-                } else if (this.transcoder!.record(hidden, lease, destinations) !== "recorded") {
-                  throw new RangeError("Complete resident image cannot fit an empty hidden batch");
-                }
+                } else return this.transcoder!.record(hidden, lease, destinations);
               });
               this.mipUploads += destinations.length;
               const block = profile.target === "r8" ? 1 : 4;
