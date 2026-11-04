@@ -402,8 +402,10 @@ WriteSceneResultV4 CookAndWriteSceneV4(
             if (path.find_first_of("/\\:") != std::string::npos || path == "." || path == "..")
                 throw std::runtime_error("Prototype domain must be a local canonical file");
             path = JoinPath(std::filesystem::path(inputPath).parent_path().string(), path);
-            domainBytes += FileSize(path);
-            if (domainBytes > 512ull * 1024u * 1024u) throw std::runtime_error("Prototype cooked working set exceeds capacity");
+            const auto bytes = FileSize(path);
+            if (bytes > selection.cookedDomainCapacityBytes - domainBytes)
+                throw std::runtime_error("Prototype cooked input exceeds domain capacity");
+            domainBytes += bytes;
             SceneInstanceV4 instance;
             instance.sourceMesh = 0u;
             instance.sourcePrimitive = std::uint32_t(domainPaths.size());
@@ -443,7 +445,7 @@ WriteSceneResultV4 CookAndWriteSceneV4(
         CookedAssetV4 asset;
         std::string identity;
         if (selection.domainList) {
-            asset = ReadCookedGeometryDomain(domainPaths.at(task.second));
+            asset = ReadCookedGeometryDomain(domainPaths.at(task.second), selection.cookedDomainCapacityBytes);
             if (asset.recipeHash != Sha256(CanonicalRecipeJson(recipe))) throw std::runtime_error("Cooked domain recipe mismatch");
             identity = Hex(asset.assetId);
         } else {

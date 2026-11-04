@@ -43,6 +43,7 @@ void PrintUsage() {
         << "Options:\n"
         << "  --threads N                 bounded geometry build concurrency\n"
         << "  --memory-limit N            hard process commit limit in bytes (Windows)\n"
+        << "  --domain-bytes N            maximum LOD intermediate / assembly input bytes\n"
         << "  --shard-bytes N             target compressed pack shard size\n"
         << "  --meshlet-vertices N        cook profile, maximum 128\n"
         << "  --meshlet-triangles N       cook profile, maximum 128\n"
@@ -88,6 +89,7 @@ int main(int argc, char** argv) {
             else if (option == "--domain-output") domainOutput = value;
             else if (option == "--threads") threads = ParseU32(value, "threads");
             else if (option == "--memory-limit") memoryLimit = ParseU64(value, "memory-limit");
+            else if (option == "--domain-bytes") selection.cookedDomainCapacityBytes = ParseU64(value, "domain-bytes");
             else if (option == "--mesh") selection.mesh = ParseU32(value, "mesh");
             else if (option == "--primitive") selection.primitive = ParseU32(value, "primitive");
             else if (option == "--prototype") selection.prototypeOnly = ParseU64(value, "prototype") == 1u;
@@ -109,6 +111,9 @@ int main(int argc, char** argv) {
         }
         if (output.empty() && canonicalOutput.empty() && domainOutput.empty()) throw std::runtime_error("--out, --domain-output or --canonical-output is required");
         if (threads == 0u) throw std::runtime_error("--threads must be positive");
+        if (selection.cookedDomainCapacityBytes == 0u || selection.cookedDomainCapacityBytes > SIZE_MAX ||
+            (memoryLimit != 0u && selection.cookedDomainCapacityBytes > memoryLimit))
+            throw std::runtime_error("Cooked domain capacity must fit the host and process memory limit");
         struct JobHandle {
             HANDLE value = nullptr;
             ~JobHandle() { if (value) CloseHandle(value); }
@@ -128,7 +133,7 @@ int main(int argc, char** argv) {
         if (!domainOutput.empty()) {
             const auto canonical = eengine::asset::ReadCanonicalPrototype(input);
             const auto domain = eengine::asset::CookGeometryAssetV4(canonical, recipe, domainEvidence);
-            eengine::asset::WriteCookedGeometryDomain(domainOutput, domain);
+            eengine::asset::WriteCookedGeometryDomain(domainOutput, domain, selection.cookedDomainCapacityBytes);
             PROCESS_MEMORY_COUNTERS_EX counters{}; counters.cb = sizeof(counters);
             if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
                 throw std::runtime_error("Cannot read domain process peak");

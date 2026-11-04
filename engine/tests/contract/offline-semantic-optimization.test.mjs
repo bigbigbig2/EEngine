@@ -349,6 +349,59 @@ test("changing one primitive rebuilds assembly but reuses sibling LOD domains", 
   }
 });
 
+test("domain capacity admits oversized singletons without changing LOD bytes and rejects cached oversize inputs", async () => {
+  const a = await compile("domain-capacity");
+  const smallest = Math.min(...a.compiled.jobs.map((job) => job.lodBytes));
+  const largest = Math.max(...a.compiled.jobs.map((job) => job.lodBytes));
+  const common = { input: a.input, catalog: a.catalog, cas: join(root, "cas") };
+  const b = await compileOfflineGeometry({
+    ...common,
+    output: join(root, "domain-singletons"),
+    domainCapacityBytes: largest,
+    prototypeTargetBytes: 1
+  });
+  assert.equal(b.prototypes.length, 3, "domains above the grouping target remain complete singleton prototypes");
+  assert.equal(b.sourceTriangles, a.compiled.sourceTriangles);
+  assert.deepEqual(b.jobs.map((job) => job.lodBlob), a.compiled.jobs.map((job) => job.lodBlob));
+  assert.ok(b.jobs.every((job) => job.canonicalExecutions === 0 && job.lodExecutions === 0));
+  for (const pack of b.packs) {
+    await runNative(NATIVE_COOKER_PATH, ["validate", join(root, "domain-singletons", pack.uri)]);
+  }
+  await assert.rejects(
+    compileOfflineGeometry({ ...common, output: join(root, "capacity-cache-reject"), domainCapacityBytes: smallest - 1 }),
+    /Cooked domain exceeds capacity/
+  );
+  const first = a.compiled.jobs[0];
+  const canonical = join(root, "cas", "blobs", first.canonicalBlob.slice(0, 2), first.canonicalBlob);
+  const lod = join(root, "cas", "blobs", first.lodBlob.slice(0, 2), first.lodBlob);
+  const rejected = join(root, "domain-writer-rejected.oelod");
+  for (const bytes of ["0", "2147483649"]) {
+    await assert.rejects(
+      runNative(NATIVE_COOKER_PATH, [canonical, "--domain-output", rejected, "--domain-bytes", bytes]),
+      /Cooked domain capacity must fit/
+    );
+  }
+  await assert.rejects(
+    runNative(NATIVE_COOKER_PATH, [canonical, "--domain-output", rejected, "--domain-bytes", String(first.lodBytes - 1)]),
+    /Cooked domain exceeds capacity/
+  );
+  await assert.rejects(stat(rejected), { code: "ENOENT" }, "writer preflight rejects before creating a partial file");
+  const exact = join(root, "domain-exact.oelod");
+  await runNative(NATIVE_COOKER_PATH, [canonical, "--domain-output", exact, "--domain-bytes", String(first.lodBytes)]);
+  assert.deepEqual(await readFile(exact), await readFile(lod), "capacity does not change serialized bytes");
+  const list = join(root, "domain-capacity-list.txt");
+  await writeFile(list, "domain-exact.oelod\n");
+  await assert.rejects(
+    runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "domain-reader-rejected"), "--domain-bytes", String(first.lodBytes - 1)]),
+    /Prototype cooked input exceeds domain capacity/
+  );
+  await writeFile(list, "domain-exact.oelod\ndomain-exact.oelod\n");
+  await assert.rejects(
+    runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "domain-sum-rejected"), "--domain-bytes", String(first.lodBytes)]),
+    /Prototype cooked input exceeds domain capacity/
+  );
+});
+
 test("semantic import keys ignore placements while full snapshots detect dead data and reject publication races", async () => {
   const a = await compile("transform-a");
   const b = await compile("transform-b", {

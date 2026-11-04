@@ -93,7 +93,7 @@ function sourceSpan(input, source, view) {
 }
 
 /** The Native inspector is the sole mesh/primitive/instance membership owner. */
-export async function readOfflineCatalog(input, { cooker = NATIVE_COOKER_PATH, signal } = {}) {
+export async function readOfflineCatalog(input, { cooker = NATIVE_COOKER_PATH, signal, onProgress } = {}) {
   input = resolve(input);
   const source = await metadata(input);
   const sourcePaths = new Set([input]);
@@ -111,7 +111,11 @@ export async function readOfflineCatalog(input, { cooker = NATIVE_COOKER_PATH, s
   for (const path of sourcePaths) {
     const info = await stat(path, { bigint: true });
     closureBytes += Number(info.size);
-    snapshots.set(path, { info, hash: await hashFile(path, signal) });
+    snapshots.set(path, {
+      info,
+      hash: await hashFile(path, signal, onProgress && ((progress) =>
+        onProgress({ phase: "source-hash", path, totalBytes: Number(info.size), ...progress })))
+    });
     metrics.sourceHashBytes += Number(info.size);
     metrics.sourceHashReads++;
   }
@@ -122,7 +126,9 @@ export async function readOfflineCatalog(input, { cooker = NATIVE_COOKER_PATH, s
   // not to an earlier version read before hashing the source closure.
   if ((await metadata(input)).metadataHash !== source.metadataHash)
     throw new Error("Source metadata changed during catalog construction");
+  onProgress?.({ phase: "native-catalog", complete: false });
   const catalog = JSON.parse(await runNative(cooker, ["catalog", input], { signal }));
+  onProgress?.({ phase: "native-catalog", complete: true });
   if (catalog.schema !== "eengine-offline-catalog-v1") throw new Error("Unsupported Offline Catalog");
   for (const task of catalog.tasks) {
     if (source.document.meshes?.[task.mesh]?.primitives?.[task.primitive]?.extensions?.KHR_materials_variants)
@@ -147,7 +153,8 @@ export async function readOfflineCatalog(input, { cooker = NATIVE_COOKER_PATH, s
     for (const [path, snapshot] of snapshots) {
       metrics.sourceHashBytes += Number(snapshot.info.size);
       metrics.sourceHashReads++;
-      if ((await hashFile(path, signal)) !== snapshot.hash)
+      if ((await hashFile(path, signal, onProgress && ((progress) =>
+        onProgress({ phase: "source-recheck", path, totalBytes: Number(snapshot.info.size), ...progress })))) !== snapshot.hash)
         throw new Error("Source dependency changed during compile");
     }
     await assertUnchanged();

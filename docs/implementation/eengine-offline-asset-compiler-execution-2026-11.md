@@ -990,3 +990,27 @@ Cost Card（实施前）：删除每页全 record Map/string/object 常驻展开
 Chrome156 headless/GTX1650Ti4GB/1280x720 DPR1/scale1；source hash `c46457ba...8613c00`、86,875 triangles、完整Dungeon+playground、主相机及VSM/Ultra AO/SSSR/FSR3一致。最终两轮asset响应2062/2065，body约5.77/5.86MB；窗口含settled后交互，不当严格同窗网络速度。Scene BlobID保持`0d804a3e...126d75a`，release repack ID `33aa848d...58b04`；所有blobs/product identity不变。没有清驱动shader缓存、冷热隔离或正式P50/P95，前后探针不同，时间仅诊断趋势，不给正式提速百分比。最长main longtask469/491ms，未发生GI-on的秒级BVH任务。117条pipeline累计compile约51.4/51.0s是并发任务时长之和，不是51秒wall；view准备约3.74/3.51s启动，约9.62/9.28s完成，编译仍是剩余关键成本，未声称秒开。
 
 原件`.local/startup-analysis-2026-11-04/final/`保留前段结果及失败image oracle；`final-early-c/`保存最终source-lifecycle GPU、取消、加载期输入/编译重叠、61项测试及production build，`final-stable/`保存无并行build干扰的最终两轮JSON/PNG/summary。此前最短8.75s样本不挑作最终代表；另一次HMR期间导航前置延迟较大仍保留。A→E工程单元至此闭合，不代表所有启动成本清零；GI启用/BVH/编译OOM仍在下一专项边界，未启动算法修改。
+
+## 24. 大 LOD domain 离线容量闭包（2026-11-04）
+
+完整 Zorah 重 Cook 的真实失败：最大 primitive mesh 2018/primitive 0，32,054,609 triangles，在 `WriteCookedGeometryDomain` 的固定 512 MiB 文件门限失败；当时 Native peak working 16,482,590,720 B、peak commit 18,365,177,856 B，没有触及其 22 GiB 进程限额。2,219 个任务完成后调度器停止，旧模型、旧发布包和原始失败保留在 `.local/zorah-recook-20261104/`，不能把这些任务计为完整发布成功。
+
+Local engineering integration：复用当前 `CookGeometryAssetV4`、`OELOD001` reader/writer、`WritePack` 以及既有 Windows Job Object，没有新增/简化 LOD、压缩、页或 query 算法。增加显式 `--domain-bytes`（Native）/`domainCapacityBytes`（Offline API）/`--domain-gib`（range CLI）；默认单域容量仍为不超过 Native 预算的 512 MiB。`prototypeTargetBytes` 是常规聚合目标，默认不超过域容量的 512 MiB；大于目标但不超显式域容量的 domain 独立成组，不再被 Native 聚合门限二次拒绝。三处执行点共同消费显式容量；缓存命中也校验当前容量。进程 commit limit 与文件字节准入分开，文件字节不冒称 RSS 上界。
+
+Writer 在创建输出文件前按 64 位受检加法计算完整序列化长度，逐数组保留 u32 数量约束；reader 保留文件 extent、truncation、格式、层级、meshlet、source correspondence 与尾部校验，修正 group 的最小序列化 stride 为 24 B。`OELOD001` 和 OEGPACK5 的字节布局、page size、材质/实例语义不变。`geometry-cook.json` 记录 memory/domain/grouping 三项准入值。Runtime GPU/CPU metadata、frame capacity 和模型质量均未改。
+
+Cost Card：GPU bytes/ALU/samples/atomics/dispatch/submit 新增均为 0；合法 domain 的磁盘/产物字节新增为 0。Writer 新增 O(groups) 的长度预检，删除超过门限时无效写出的最多 512 MiB 中间文件；新增少量标量配置。大 domain 必需工作由显式准入允许执行，不宣称性能优化。其组装仍有 decoded/encoded/output 暂存，保留独立 Native hard process limit 和整机内存调度，不能通过无上限并发规避。Native binary hash 正常失效旧 CAS action，不伪造旧 receipt 以复用；不同限额下的合法结果 byte identity 保持，不把限额加入几何 recipe。
+
+验证：本次新 Native 构建通过；`offline-semantic-optimization.test.mjs` 9/9 通过，覆盖既有 Model/LOD/源身份语义和新增 capacity singleton/cache-hit/writer preflight/assembly aggregate 断言；随后补充零容量、超进程容量用例的 targeted test 1/1 通过。字节对照验证容量不改变 domain payload，最小损坏输入检查未放宽。没有更改 TS/WGSL，不重复全 Renderer build/GPU 性能验证。
+
+大输入验证和全量重 Cook 由 `.local/zorah-capacity-fix-20261104/` 串联：先 mesh 2018，24 GiB Native commit/4 GiB domain file 准入；正式 assembly 回读与 Native 全页验证、统一发布/size accounting，再由 `verify-offline-scene.mjs` 通过真实 WASM/生产 resident validator 检查所有页、完整源叶三角形和 placement 覆盖。只有该阶段通过且 producer hash 未变，才允许 8-worker 全场景前处理及正式发布；最后独立全页验证后才标记 complete。任务有整机约 70% 内存目标，其他应用已占用过高时等待，不关闭用户程序。本文记录代码与小输入验证，**不预先声明最大 primitive 或完整 Zorah 已通过**；真实结果读取该目录 gate-status/largest-verified/status/原始日志。没有运行当前完整场景 GPU 加载或帧率验证。
+
+### 24.1 源读取慢诊断与续跑（2026-11-04）
+
+用户随后要求用机期间最多两个计算进程、直接启动而不再等 70% 准入：本地调度改为最多 2 worker、BelowNormal、4/16 logical CPU affinity，最大输入先单任务；保留 24 GiB Native commit 和资源危险水位保护，不关闭其他用户程序。旧的 canonical-only 重复读源进程已停止，原日志保留。此前 `largest-cooking` 标签包含 catalog 阶段，不能据该标签冒称已进入 LOD。
+
+源码核对 `hashFile` 原来使用 Node 默认 64 KiB read stream；catalog 构建先完整 SHA-256，再由 `assertSnapshot` 重新完整扫描。硬件核对 D 为 ST2000DM005 SATA HDD，诊断时磁盘忙碌度约 97%，另有 Rust 编译等进程 IO；不把它们关闭或更改优先级。Local engineering fix 将顺序 hash 分块改为有界 4 MiB，按 AbortSignal 取消，完整字节和 SHA-256 保持；增加可选 source-hash/native-catalog/source-recheck 阶段、bytes/elapsed/EOF 观测，不删除第二次校验，不增加缓存或跨阶段信任路径。每个活跃 stream 暂存从默认约 64 KiB 增到约 4 MiB 级；调用方并发有界，GPU 成本 0，不能当整 Renderer FPS 改善。
+
+同一首 64 MiB 暖缓存、同低优先级/affinity 的四次观测：64 KiB 分块 96.46/100.91 ms，4 MiB 分块 46.93/50.16 ms，四个 SHA-256 完全一致。修复后完整 10,001,629,940 B BIN 的 initial hash 8.418 s、recheck 8.658 s，已进入最大输入 Native canonical，随后进入 `--domain-output` LOD。原二十多分钟窗口受文件缓存、重复 reader 和 HDD 外部写入影响，不将这些不受控条件折算为新实现的净提速倍数，也不能据此定位所有延迟为某一个原因。原始诊断和新鲜进度在 `.local/zorah-capacity-fix-20261104/logs/`；尚未产生完整最大输入成功资格。
+
+`asset-compiler-store.test.mjs` 和 `offline-catalog.test.mjs` 合计 9 tests 全通过，包含跨 4 MiB 尾块/空文件/二进制 SHA 一致、EOF progress、取消、缺文件错误，以及源更改/实例依赖拒绝和已有 CAS 生命周期。Native 没有重建，内容 key/receipt/格式不变；已有本次合法 action 可直接复用，未伪造上轮其他 cooker 身份的 receipt。

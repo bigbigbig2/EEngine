@@ -145,6 +145,7 @@ struct GltfImportSelection {
     bool prototypeOnly = false;
     bool canonicalInput = false;
     bool domainList = false;
+    std::uint64_t cookedDomainCapacityBytes = 512ull * 1024u * 1024u;
     std::uint32_t emissionMask = kInvalidId;
     std::uint32_t cookMask = kInvalidId;
     std::int32_t normalUvSet = -1;

@@ -24,12 +24,24 @@ export function canonicalJson(value) {
 export const contentHash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 export const actionKey = (descriptor) => contentHash(canonicalJson(descriptor));
 
-export async function hashFile(path, signal) {
+export async function hashFile(path, signal, onProgress) {
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path)) {
+  // Large offline assets must not turn a sequential HDD scan into hundreds
+  // of thousands of 64KiB reads. This is a bounded buffer, not a file cache.
+  let bytes = 0;
+  let reportedAt = performance.now();
+  const startedAt = reportedAt;
+  for await (const chunk of createReadStream(path, { highWaterMark: 4 * 1024 ** 2, signal })) {
     signal?.throwIfAborted();
     hash.update(chunk);
+    bytes += chunk.length;
+    if (onProgress && performance.now() - reportedAt >= 1000) {
+      reportedAt = performance.now();
+      onProgress({ bytes, elapsedMs: reportedAt - startedAt, complete: false });
+    }
   }
+  signal?.throwIfAborted();
+  onProgress?.({ bytes, elapsedMs: performance.now() - startedAt, complete: true });
   return hash.digest("hex");
 }
 

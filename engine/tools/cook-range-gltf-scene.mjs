@@ -87,7 +87,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const [input, output, ...args] = process.argv.slice(2);
   if (!input || !output)
     throw new Error(
-      "Usage: node cook-range-gltf-scene.mjs <scene.gltf> <output> [--mesh largest|index] [--memory-gib N]"
+      "Usage: node cook-range-gltf-scene.mjs <scene.gltf> <output> [--mesh largest|index] [--memory-gib N] [--domain-gib N]"
     );
   const options = { input, output };
   for (let index = 0; index < args.length; index++) {
@@ -96,6 +96,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (value === undefined) throw new Error(`Missing value for ${option}`);
     if (option === "--mesh") options.mesh = value;
     else if (option === "--memory-gib") options.memoryLimit = Number(value) * GiB;
+    else if (option === "--domain-gib") options.domainCapacityBytes = Number(value) * GiB;
     else if (option === "--trace") options.trace = JSON.parse(await readFile(resolve(value), "utf8"));
     else if (option === "--layout") options.layout = value;
     else throw new Error(`Unknown option ${option}`);

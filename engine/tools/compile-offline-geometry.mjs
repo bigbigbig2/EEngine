@@ -30,6 +30,14 @@ export async function compileOfflineGeometry(options) {
   const memoryLimit = options.memoryLimit ?? 2 * 1024 ** 3;
   if (!Number.isSafeInteger(memoryLimit) || memoryLimit < 256 * 1024 ** 2)
     throw new Error("Invalid Native memory budget");
+  // File admission is not a resident-memory estimate. Native process commit
+  // remains independently bounded; large single domains never attract siblings.
+  const domainCapacityBytes = options.domainCapacityBytes ?? Math.min(memoryLimit, 512 * 1024 ** 2);
+  const prototypeTargetBytes = options.prototypeTargetBytes ?? Math.min(domainCapacityBytes, 512 * 1024 ** 2);
+  if (!Number.isSafeInteger(domainCapacityBytes) || domainCapacityBytes < 1 || domainCapacityBytes > memoryLimit)
+    throw new Error("Invalid cooked domain capacity; it must fit the Native memory budget");
+  if (!Number.isSafeInteger(prototypeTargetBytes) || prototypeTargetBytes < 1 || prototypeTargetBytes > domainCapacityBytes)
+    throw new Error("Invalid prototype input target; it must fit the cooked domain capacity");
   const packs = [],
     assets = [],
     jobs = [],
@@ -132,7 +140,9 @@ export async function compileOfflineGeometry(options) {
               "--threads",
               "1",
               "--memory-limit",
-              String(memoryLimit)
+              String(memoryLimit),
+              "--domain-bytes",
+              String(domainCapacityBytes)
             ],
             { signal: options.signal }
           )
@@ -142,6 +152,9 @@ export async function compileOfflineGeometry(options) {
     );
     const lodBlob = lod.outputs[0],
       lodPath = await store.blob(lodBlob.id, lodBlob.bytes);
+    // A cache hit must obey this invocation's admission just like a fresh write.
+    if (lodBlob.bytes > domainCapacityBytes)
+      throw new Error(`Cooked domain exceeds capacity: ${lodBlob.bytes} > ${domainCapacityBytes}`);
     domains.push({
       task,
       usage,
@@ -188,7 +201,7 @@ export async function compileOfflineGeometry(options) {
       group.length >= 8 ||
       separated ||
       group.reduce((sum, item) => sum + item.canonicalBlob.bytes, 0) + canonicalBlob.bytes > 32 * 1024 ** 2 ||
-      group.reduce((sum, item) => sum + item.lodBlob.bytes, 0) + domain.lodBlob.bytes > 512 * 1024 ** 2
+      group.reduce((sum, item) => sum + item.lodBlob.bytes, 0) + domain.lodBlob.bytes > prototypeTargetBytes
     ) {
       group = [];
       groups.push(group);
@@ -226,7 +239,9 @@ export async function compileOfflineGeometry(options) {
               "--threads",
               "1",
               "--memory-limit",
-              String(memoryLimit)
+              String(memoryLimit),
+              "--domain-bytes",
+              String(domainCapacityBytes)
             ],
             { signal: options.signal }
           )
@@ -372,6 +387,7 @@ export async function compileOfflineGeometry(options) {
   await atomicJson(join(output, "geometry-cook.json"), {
     jobs,
     prototypes,
+    limits: { memoryLimit, domainCapacityBytes, prototypeTargetBytes },
     sourceTriangles: result.sourceTriangles,
     peakWorkingBytes: result.peakWorkingBytes
   });

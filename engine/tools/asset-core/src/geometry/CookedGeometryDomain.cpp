@@ -5,18 +5,49 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 
 namespace eengine::asset {
 namespace {
-constexpr std::uint64_t kDomainCapacity = 512ull * 1024u * 1024u;
+void ValidateCapacity(std::uint64_t capacityBytes) {
+    if (capacityBytes == 0u || capacityBytes > std::uint64_t(std::numeric_limits<std::streamsize>::max()) ||
+        capacityBytes > SIZE_MAX) throw std::runtime_error("Cooked domain capacity is outside host stream limits");
+}
+
+std::uint32_t CheckedCount(std::size_t count) {
+    if (count >= kInvalidId) throw std::runtime_error("Cooked domain count exceeds u32");
+    return std::uint32_t(count);
+}
+
+std::uint64_t SerializedBytes(const CookedAssetV4& asset, std::uint64_t capacityBytes) {
+    std::uint64_t bytes = 0u;
+    const auto add = [&](std::uint64_t count, std::uint64_t stride) {
+        if (count > (capacityBytes - bytes) / stride) throw std::runtime_error("Cooked domain exceeds capacity");
+        bytes += count * stride;
+    };
+    // Fixed header followed by counted arrays; no padding or format change.
+    add(128u, 1u);
+    add(CheckedCount(asset.rootNodeIndices.size()), 4u);
+    add(4u, 1u); add(CheckedCount(asset.hierarchy.size()), 48u);
+    add(4u, 1u); add(CheckedCount(asset.vertexFormats.size()), 16u);
+    add(4u, 1u); add(CheckedCount(asset.groups.size()), 24u);
+    for (const auto& group : asset.groups) {
+        add(CheckedCount(group.bytes.size()), 1u);
+        add(CheckedCount(group.stablePrimitiveIds.size()), 4u);
+        add(CheckedCount(group.sourceVertexIds.size()), 4u);
+    }
+    return bytes;
+}
 
 struct DomainWriter {
     std::ofstream output;
     std::uint64_t written = 0u;
-    explicit DomainWriter(const std::string& path) : output(path, std::ios::binary | std::ios::trunc) {}
+    const std::uint64_t capacity;
+    DomainWriter(const std::string& path, std::uint64_t capacityBytes)
+        : output(path, std::ios::binary | std::ios::trunc), capacity(capacityBytes) {}
     void Bytes(const void* bytes, std::size_t count) {
-        if (count > kDomainCapacity - written) throw std::runtime_error("Cooked domain exceeds capacity");
+        if (count > capacity - written) throw std::runtime_error("Cooked domain exceeds capacity");
         output.write(static_cast<const char*>(bytes), count);
         if (!output) throw std::runtime_error("Cannot write cooked domain");
         written += count;
@@ -28,8 +59,7 @@ struct DomainWriter {
         std::uint32_t bits; std::memcpy(&bits, &value, 4u); Word(bits);
     }
     void Words(const std::vector<std::uint32_t>& values) {
-        if (values.size() >= kInvalidId) throw std::runtime_error("Cooked domain count exceeds u32");
-        Word(std::uint32_t(values.size()));
+        Word(CheckedCount(values.size()));
         for (auto value : values) Word(value);
     }
 };
@@ -37,8 +67,9 @@ struct DomainWriter {
 struct DomainReader {
     std::ifstream input;
     std::uint64_t remaining;
-    explicit DomainReader(const std::string& path) : input(path, std::ios::binary), remaining(std::filesystem::file_size(path)) {
-        if (remaining > kDomainCapacity) throw std::runtime_error("Cooked domain exceeds capacity");
+    DomainReader(const std::string& path, std::uint64_t capacityBytes)
+        : input(path, std::ios::binary), remaining(std::filesystem::file_size(path)) {
+        if (remaining > capacityBytes) throw std::runtime_error("Cooked domain exceeds capacity");
     }
     void Bytes(void* bytes, std::size_t count) {
         if (count > remaining) throw std::runtime_error("Truncated cooked domain");
@@ -65,8 +96,10 @@ struct DomainReader {
 };
 }
 
-void WriteCookedGeometryDomain(const std::string& path, const CookedAssetV4& asset) {
-    DomainWriter file(path);
+void WriteCookedGeometryDomain(const std::string& path, const CookedAssetV4& asset, std::uint64_t capacityBytes) {
+    ValidateCapacity(capacityBytes);
+    const auto expectedBytes = SerializedBytes(asset, capacityBytes);
+    DomainWriter file(path, capacityBytes);
     file.Bytes("OELOD001", 8u);
     file.Bytes(asset.assetId.data(), 32u); file.Bytes(asset.recipeHash.data(), 32u);
     for (float value : asset.boundsSphere) file.Real(value);
@@ -88,10 +121,14 @@ void WriteCookedGeometryDomain(const std::string& path, const CookedAssetV4& ass
         file.Word(std::uint32_t(group.bytes.size())); file.Bytes(group.bytes.data(), group.bytes.size());
         file.Words(group.stablePrimitiveIds); file.Words(group.sourceVertexIds);
     }
+    if (file.written != expectedBytes) throw std::runtime_error("Cooked domain serialization extent mismatch");
+    file.output.flush();
+    if (!file.output) throw std::runtime_error("Cannot finish cooked domain");
 }
 
-CookedAssetV4 ReadCookedGeometryDomain(const std::string& path) {
-    DomainReader file(path);
+CookedAssetV4 ReadCookedGeometryDomain(const std::string& path, std::uint64_t capacityBytes) {
+    ValidateCapacity(capacityBytes);
+    DomainReader file(path, capacityBytes);
     char magic[8]; file.Bytes(magic, 8u);
     if (std::memcmp(magic, "OELOD001", 8u)) throw std::runtime_error("Invalid cooked domain version");
     CookedAssetV4 asset;
@@ -112,7 +149,7 @@ CookedAssetV4 ReadCookedGeometryDomain(const std::string& path) {
         std::uint8_t bytes[16]; file.Bytes(bytes, sizeof(bytes)); DecodeRecordV4(bytes, &format);
         if (!IsGeometryVertexFormatV4(format)) throw std::runtime_error("Cooked domain vertex format is invalid");
     }
-    asset.groups.resize(file.Count(20u));
+    asset.groups.resize(file.Count(24u));
     for (auto& group : asset.groups) {
         group.flags = file.Word();
         const auto lod = file.Word();

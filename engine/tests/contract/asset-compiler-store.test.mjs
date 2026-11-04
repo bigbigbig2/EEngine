@@ -6,9 +6,24 @@ import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { AssetCompilerStore, actionKey, canonicalJson, contentHash } from "../../tools/asset-compiler-store.mjs";
+import { AssetCompilerStore, actionKey, canonicalJson, contentHash, hashFile } from "../../tools/asset-compiler-store.mjs";
 
 const recipe = { stage: "test-v1", tools: { encoder: "a" }, profile: "exact", inputs: ["source"], dependencies: [] };
+test("bounded sequential hashing preserves exact bytes, EOF progress and cancellation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "eengine-hash-"));
+  const path = join(root, "source");
+  for (const bytes of [Buffer.alloc(0), Buffer.from([0, 255, 13, 10]), Buffer.alloc(4 * 1024 ** 2 + 137, 173)]) {
+    await writeFile(path, bytes);
+    const events = [];
+    assert.equal(await hashFile(path, undefined, event => events.push(event)), contentHash(bytes));
+    assert.equal(events.at(-1).bytes, bytes.length);
+    assert.equal(events.at(-1).complete, true);
+  }
+  const controller = new AbortController();
+  controller.abort(new Error("hash cancelled"));
+  await assert.rejects(hashFile(path, controller.signal), /abort|hash cancelled/i);
+  await assert.rejects(hashFile(join(root, "missing")), { code: "ENOENT" });
+});
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "eengine-cas-"));
   return { root, store: new AssetCompilerStore(root) };
