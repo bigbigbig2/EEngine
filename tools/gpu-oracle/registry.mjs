@@ -11,6 +11,14 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "queue-ordered-scratch",
+    file: "engine/tests/oracle/framegraph-lifecycle-gpu.mjs",
+    url: "/engine/tests/oracle/framegraph-lifecycle-gpu.mjs",
+    entry: "runQueueOrderedScratchGpuOracle",
+    description: "Three submitted frames share 144MiB scratch before fence settlement; exact upload/clear/compute/texture readbacks.",
+    timeoutMs: 120000
+  }),
+  Object.freeze({
     name: "surfel-gi-sponza-replay",
     file: "engine/tests/oracle/surfel-gi-scenes-gpu.mjs",
     url: "/engine/tests/oracle/surfel-gi-scenes-gpu.mjs",

@@ -40,8 +40,7 @@ export class FrameCoordinator {
   private completedCount = 0;
   private failedCompletionCount = 0;
   private peakInFlight = 0;
-  private transientInFlightBytes = 0;
-  private nextTransientBytes = 0;
+
   private readonly transientOverlapBudget = 256 * 1024 ** 2;
   /** Bounded desktop admission policy; changing it never releases resources. */
   get maxFramesInFlight(): number {
@@ -65,21 +64,37 @@ export class FrameCoordinator {
       admissionProfile: this.profile,
       frameContextCapacity: this.slots.length,
       peakInFlight: this.peakInFlight,
-      transientInFlightBytes: this.transientInFlightBytes,
-      predictedNextTransientBytes: this.nextTransientBytes,
+      transientPhysical: this.transientPhysical(),
       transientOverlapBudget: this.transientOverlapBudget
     });
   }
 
-  /** Queue-completion backpressure bounds fence-retained transient resources.
-   * This observes completion only; it never reads GPU work/visibility data. */
+  /** Reusable submitted scratch is a single physical baseline. Only active
+   * leases, retired generations and uploads add exclusive overlap pressure.
+   * This is CPU resource metadata, never GPU work/visibility readback. */
+  private transientPhysical() {
+    const buffers = this.graphics.buffer_allocator_main?.evidence();
+    const textures = this.graphics.allocator_textures?.evidence();
+    const reusableBytes = (buffers?.cachedBytes ?? 0) + (textures?.cachedBytes ?? 0);
+    const activeBytes = (buffers?.activeBytes ?? 0) + (textures?.activeBytes ?? 0);
+    const pendingBytes = (buffers?.pendingBytes ?? 0) + (textures?.pendingBytes ?? 0);
+    const uploadBytes = this.graphics.buffer_allocator_staging?.gpu_memory_usage ?? 0;
+    return {
+      allocatedBytes: reusableBytes + activeBytes + pendingBytes + uploadBytes,
+      reusableBytes,
+      activeBytes,
+      pendingBytes,
+      uploadBytes,
+      exclusiveBytes: activeBytes + pendingBytes + uploadBytes
+    };
+  }
+
   get canBeginFrame(): boolean {
     return (
       !this.destroyed &&
       this.active === null &&
       this.inFlight.size < FRAME_ADMISSION_LIMITS[this.profile] &&
-      (this.inFlight.size === 0 ||
-        this.transientInFlightBytes + this.nextTransientBytes <= this.transientOverlapBudget)
+      (this.inFlight.size === 0 || this.transientPhysical().exclusiveBytes <= this.transientOverlapBudget)
     );
   }
 
@@ -176,13 +191,9 @@ export class FrameCoordinator {
     if (this.inFlight.has(frame)) return;
     this.submittedCount++;
     this.inFlight.add(frame);
-    const transientBytes = frame.command.submittedTransientBytes ?? 0;
-    this.nextTransientBytes = transientBytes;
-    this.transientInFlightBytes += transientBytes;
     this.peakInFlight = Math.max(this.peakInFlight, this.inFlight.size);
     const completed = () => {
       this.inFlight.delete(frame);
-      this.transientInFlightBytes -= transientBytes;
       if (this.slots[frame.slotIndex] === frame) this.slots[frame.slotIndex] = null;
       if (this.destroyed) return;
       this.completedCount++;
@@ -199,7 +210,6 @@ export class FrameCoordinator {
     };
     void frame.command.gpuDone.then(completed, () => {
       this.inFlight.delete(frame);
-      this.transientInFlightBytes -= transientBytes;
       if (this.slots[frame.slotIndex] === frame) this.slots[frame.slotIndex] = null;
       if (!this.destroyed) this.failedCompletionCount++;
     });

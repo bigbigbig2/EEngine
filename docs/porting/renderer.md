@@ -3,6 +3,10 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/gpu/GPUBufferAllocator.ts
+    - engine/src/gpu/GPUTextureAllocator.ts
+    - engine/src/framegraph/GPUCommandContext.ts
+    - engine/src/render/FrameCoordinator.ts
     - engine/src/assets/codec/ImageTextureDelivery.ts
     - engine/src/assets/codec/CookedAssetPreparation.ts
     - engine/tools/repack-asset-release.mjs
@@ -2610,3 +2614,24 @@ OR OTHER DEALINGS IN THE SOFTWARE.
 ## Default startup batching integration (2026-11-04)
 
 Local engineering integration, not a new external algorithm port. `assets/codec/ImageTextureDelivery.ts::imageRanges` is directly reused by `AssetRelease.readMany` for authenticated metadata ranges and by `workers/cooked-asset-worker.ts::prepareBatch` for adjacent geometry ranges. `loadAssetRelease.activateCell` and `repack-asset-release.mjs::assignActivationFrontiers` align bounded logical dependency frontiers with physical layout. `GpuModelResidency` separates initial metadata preparation from full activation; `GpuRenderWorld` defers geometry binding and instance ownership until finish, while `RendererCore` overlaps exact candidate compilers and batches existing image records. Existing meshoptimizer/Zstd, Spark, Image5 mip/tail, Geometry/Query kernels and their pinned licenses are unchanged; no new source adoption claim. Capacity, cancellation, validation and remaining compilation costs are recorded in [Offline execution section 23](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#startup-results).
+
+
+## 2026-11-05 Queue-ordered scratch
+
+**Local integration / direct reuse**：本地基线 `202e65698521b407006557eb80f07a1c516996b8`，
+既有 `FrameGraphResourceManager.get/release/finish` → command-local aliases →
+`GPUCommandContext.finish/abort` → `GPUBufferAllocator/GPUTextureAllocator.releaseSubmitted`
+→ shared pool → 下一提交 GPU consumer；沿用原资源账本、compatible descriptor、clear/copy、
+单submit与exact fence，不改变任何渲染算法。最后使用fence与编码租约分离；epoch/trim/destroy
+按最后使用退休；mapped/readback/upload source仍隔离。FrameCoordinator读物理池，不累加租约。
+
+**Specification Reference**：GPUWeb `4e829b310ba7381034b93b974eb1a6aabfb464f7`，W3C Software
+and Document License，`spec/index.bs` queue timeline、`GPUQueue.submit/onSubmittedWorkDone`、
+buffer/texture availability。**Reference only**：three.js r180
+`0af9729d0c143a86a1d725d6e2c3ad83301f3f34` / MIT，
+`src/renderers/common/Renderer.js` render flow、`common/Textures.js::updateRenderTarget`、
+`webgpu/WebGPUBackend.js::finishRender/finishCompute/waitForGPU` 的顺序提交与target/query-resolve复用，
+readback独立映射。不复制其框架或源码，不声称算法port/adoption。
+本地适配是提交事务与abort隔离；未覆盖其他API多queue、跨device、driver heap驻留。
+验证入口为 `queue-ordered-scratch`、`framegraph-lifecycle` 与 `native-surface-production` GPU oracle；
+本次验证不授予整 Renderer FPS 或 OS VRAM 驻留结论。

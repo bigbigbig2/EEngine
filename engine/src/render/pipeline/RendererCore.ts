@@ -2205,7 +2205,7 @@ export class Renderer {
       return;
     }
     if (state.scratchExtent !== "") {
-      this._graphics.discardCompletedFrameScratch();
+      this._graphics.discardFrameScratch();
     }
     state.scratchExtent = extent;
   }

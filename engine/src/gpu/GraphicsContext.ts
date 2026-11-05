@@ -350,11 +350,11 @@ export class GraphicsContext {
     this.buffer_allocator_main.update();
   }
 
-  /** Reclaim completed frame scratch before an extent transition allocates
-   * replacements. No submit/wait/readback, histories and active leases untouched. */
-  discardCompletedFrameScratch(): void {
-    this.allocator_textures.discardCompletedCache();
-    this.buffer_allocator_main.discardCompletedCache();
+  /** Evict shared frame scratch at an extent transition. Submitted resources
+   * retire behind their last fence; histories and encoding leases stay owned. */
+  discardFrameScratch(): void {
+    this.allocator_textures.discardCache();
+    this.buffer_allocator_main.discardCache();
   }
 
   /** Explicit one-shot maintenance for tools that do not own a render frame. */
@@ -466,8 +466,8 @@ export class GraphicsContext {
     const reclaimableBytes =
       (assets?.reclaimableBytes ?? 0) +
       (scene?.reclaimableBytes ?? 0) +
-      buffers.cachedBytes +
-      textures.cachedBytes;
+      buffers.reclaimableBytes +
+      textures.reclaimableBytes;
     const transientPoolBytes =
       this.imageEncodingAllocatedBytes() +
       buffers.allocatedBytes +

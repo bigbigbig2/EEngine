@@ -215,7 +215,6 @@ test("compiled lifetime events alias nonoverlap, retain overlap, and finish behi
   assert.equal(made.length, 2);
   assert.equal(seen[3], seen[0]);
   assert.equal(allocator.evidence().pendingBytes, 128);
-  assert.equal(manager.leasedBytes, 128, "admission counts unique physical leases after graph cleanup, not logical aliases");
   assert.equal(ledger.snapshot().retiredBytes, 128);
   allocator.destroy();
   assert(

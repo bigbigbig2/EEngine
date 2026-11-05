@@ -23,6 +23,7 @@ export interface GPUBufferAllocatorEvidence {
   readonly activeBytes: number;
   readonly pendingBytes: number;
   readonly cachedBytes: number;
+  readonly reclaimableBytes: number;
   readonly activeCount: number;
   readonly pendingCount: number;
   readonly cachedCount: number;
@@ -36,6 +37,7 @@ export class GPUBufferAllocator {
   private agedBytes = 0;
   private readonly active = new Set<GPUBuffer>();
   private readonly pending = new Set<GPUBuffer>();
+  private readonly lastSubmission = new WeakMap<GPUBuffer, Promise<void>>();
   private destroyed = false;
   private cacheEpoch = 0;
   private readonly resourceEpoch = new WeakMap<GPUBuffer, number>();
@@ -118,12 +120,51 @@ export class GPUBufferAllocator {
       }
       void reuseAfter.then(
         () => this.finishPendingRelease(buffer),
-        () => this.finishPendingRelease(buffer)
+        () => this.finishPendingRelease(buffer, true)
       );
       return true;
     }
     this.cacheReleased(buffer);
     return true;
+  }
+
+  /** Only after queue.submit. Later leases encode GPU writes/copies on this
+   * device queue; completion callbacks never release an encoding lease. */
+  releaseSubmitted(buffer: GPUBuffer, fence: Promise<void>): void {
+    if (!this.active.has(buffer)) {
+      return;
+    }
+    if ((buffer.usage & (GPUBufferUsage.MAP_READ | GPUBufferUsage.MAP_WRITE)) !== 0) {
+      this.release(buffer, fence);
+      return;
+    }
+    this.lastSubmission.set(buffer, fence);
+    void fence.then(
+      () => this.completeSubmission(buffer, fence, false),
+      () => this.completeSubmission(buffer, fence, true)
+    );
+    this.release(buffer);
+  }
+
+  private completeSubmission(buffer: GPUBuffer, fence: Promise<void>, failed: boolean): void {
+    if (this.lastSubmission.get(buffer) !== fence) {
+      return;
+    }
+    this.lastSubmission.delete(buffer);
+    if (failed) {
+      this.resourceEpoch.set(buffer, -1);
+      const recentIndex = this.recent.findIndex((entry) => entry.buffer === buffer);
+      const agedIndex = this.aged.findIndex((entry) => entry.buffer === buffer);
+      if (recentIndex >= 0) {
+        this.recent.splice(recentIndex, 1);
+        this.recentBytes -= buffer.size;
+        this.destroyBuffer(buffer);
+      } else if (agedIndex >= 0) {
+        this.aged.splice(agedIndex, 1);
+        this.agedBytes -= buffer.size;
+        this.destroyBuffer(buffer);
+      }
+    }
   }
 
   update(): void {
@@ -156,11 +197,19 @@ export class GPUBufferAllocator {
     for (const buffer of this.active) activeBytes += buffer.size;
     for (const buffer of this.pending) pendingBytes += buffer.size;
     const cachedBytes = this.recentBytes + this.agedBytes;
+    let reclaimableBytes = 0;
+    for (const entry of this.recent) {
+      if (!this.lastSubmission.has(entry.buffer)) reclaimableBytes += entry.buffer.size;
+    }
+    for (const entry of this.aged) {
+      if (!this.lastSubmission.has(entry.buffer)) reclaimableBytes += entry.buffer.size;
+    }
     return Object.freeze({
       allocatedBytes: activeBytes + pendingBytes + cachedBytes,
       activeBytes,
       pendingBytes,
       cachedBytes,
+      reclaimableBytes,
       activeCount: this.active.size,
       pendingCount: this.pending.size,
       cachedCount: this.recent.length + this.aged.length,
@@ -183,7 +232,7 @@ export class GPUBufferAllocator {
 
   /** Called at an extent transition, never as a steady-frame scan. A resource
    * already leased by an encoder remains alive until its normal release fence. */
-  discardCompletedCache(): void {
+  discardCache(): void {
     this.cacheEpoch++;
     for (const entry of this.recent) {
       this.destroyBuffer(entry.buffer);
@@ -199,7 +248,7 @@ export class GPUBufferAllocator {
   }
 
   private cacheReleased(buffer: GPUBuffer): void {
-    if (this.resourceEpoch.get(buffer) !== this.cacheEpoch) {
+    if (this.destroyed || this.resourceEpoch.get(buffer) !== this.cacheEpoch) {
       this.destroyBuffer(buffer);
       return;
     }
@@ -208,11 +257,11 @@ export class GPUBufferAllocator {
     this.recentBytes += buffer.size;
   }
 
-  private finishPendingRelease(buffer: GPUBuffer): void {
+  private finishPendingRelease(buffer: GPUBuffer, failed = false): void {
     if (!this.pending.delete(buffer)) {
       return;
     }
-    if (this.destroyed) {
+    if (this.destroyed || failed) {
       this.destroyBuffer(buffer);
       return;
     }
@@ -285,6 +334,19 @@ export class GPUBufferAllocator {
   }
 
   private destroyBuffer(buffer: GPUBuffer): void {
+    const fence = this.lastSubmission.get(buffer);
+    if (fence !== undefined) {
+      this.lastSubmission.delete(buffer);
+      this.pending.add(buffer);
+      const handle = this.accountingHandles.get(buffer);
+      if (handle) this.resourceAccounting!.setRetired(handle, true);
+      const retire = (): void => {
+        this.pending.delete(buffer);
+        this.destroyBuffer(buffer);
+      };
+      void fence.then(retire, retire);
+      return;
+    }
     const handle = this.accountingHandles.get(buffer);
     if (handle !== undefined) {
       this.accountingHandles.delete(buffer);

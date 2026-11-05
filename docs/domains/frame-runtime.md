@@ -10,6 +10,10 @@ verifies:
     - engine/src/gpu/GPUDescriptorCaches.ts
     - engine/src/render/SceneRefinement.ts
     - engine/src/render/FrameCoordinator.ts
+    - engine/src/framegraph/FrameGraph.ts
+    - engine/src/framegraph/GPUCommandContext.ts
+    - engine/src/gpu/GPUBufferAllocator.ts
+    - engine/src/gpu/GPUTextureAllocator.ts
     - engine/src/render/pipeline/RendererCore.ts
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/src/render/lighting/FinalPixelLightingPublication.ts
@@ -38,6 +42,14 @@ verifies:
 # Frame Runtime
 
 ## 当前源码接线
+
+2026-11-05：FrameGraph scratch 在 command 编码期间独占，last-use 仅归还局部 alias 列表；
+`GPUCommandContext` 成功 submit 后一次归还共享 buffer/texture allocator，后续同队列提交无需
+等待 fence 即可复用物理对象。allocator 独立保存最后 submitted fence；extent/trim/destroy
+将未完成对象转退休，旧 fence 不改变新租约。staging/upload source、mapped/readback 和
+persistent/history 保留原生命周期。FrameCoordinator 保留2/3帧slot上界，按共享池物理
+active/pending/upload占用做额外overlap背压；可复用scratch只计一份基线，删除逐帧lease字节
+累加预测。cached与可立即reclaimable已分开。
 
 2026-10-16：生产PSO由各owner持有准确descriptor并显式异步准备；Appearance、Native raster、SSSR及固定compute/render共享device级最多16个编译credit。Renderer按实际场景与启用profile在history/FrameCoordinator事务前gate，pending不提交帧，失败保留最后已提交状态并由`retryPipelinePreparation(scene)`显式重试；device loss撤销等待和进行中结果，旧代late resolve不回填。生产encode只消费`requirePrepared`，没有同步miss补编译。初始化可与Cooked目录/mandatory IO重叠；Native材质初始snapshot按实际SSSR设置及lit需求选择reflection profile，避免首帧从off重复准备；SSSR owner仍按真实scene需求创建/退休。`initializationEvidence(scene)`区分真实首completed、scene/view、lower、encode、finish、submit、queue completion与编译/cache统计，queue/compile累计wall观察不是GPU timestamp。准确范围、集中完整场景测量、原失败与剩余限制只读[GRS执行](../implementation/eengine-geometry-residency-startup-execution-2026-10.md)。
 

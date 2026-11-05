@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import "../webgpu-test-globals.mjs";
+import { FrameGraph } from "../../.test-dist/framegraph/FrameGraph.js";
+import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
+import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
+import { GPUStagingBufferAllocator } from "../../.test-dist/gpu/GPUStagingBufferAllocator.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 
 function fixture() {
@@ -109,8 +114,19 @@ test("submitted owner failure still commits all legacy publications before repor
     () => command.finish(),
     (error) => error === cause
   );
-  assert.deepEqual(events, ["first", "second", "persistent-commit", "legacy-commit", "poison-first", "poison-second"]);
-  assert.equal(command.onFinished.hasHandlers(), false, "closed commands cannot keep persistent callback captures alive");
+  assert.deepEqual(events, [
+    "first",
+    "second",
+    "persistent-commit",
+    "legacy-commit",
+    "poison-first",
+    "poison-second"
+  ]);
+  assert.equal(
+    command.onFinished.hasHandlers(),
+    false,
+    "closed commands cannot keep persistent callback captures alive"
+  );
   assert.equal(command.wasSubmitted, true);
   f.fences[0].resolve();
   await command.gpuDone;
@@ -203,4 +219,87 @@ test("unsubmitted abort rejects completion and protects resources used by prior 
   f.fences[0].resolve();
   await Promise.resolve();
   assert.equal(destroyed, true);
+});
+
+test("commands retain unsubmitted graph and early-release leases, then reuse only after submit", async () => {
+  globalThis.GPUBufferUsage = {
+    MAP_READ: 1,
+    MAP_WRITE: 2,
+    COPY_SRC: 4,
+    COPY_DST: 8,
+    UNIFORM: 64,
+    STORAGE: 128
+  };
+  const fences = [],
+    native = [];
+  let submitFailure;
+  const device = {
+    limits: { maxBufferSize: 1024 },
+    createBuffer(d) {
+      const b = {
+        ...d,
+        destroys: 0,
+        destroy() {
+          this.destroys++;
+        }
+      };
+      native.push(b);
+      return b;
+    },
+    createCommandEncoder: () => ({ clearBuffer() {}, finish: () => ({}) }),
+    queue: {
+      submit() {
+        if (submitFailure) throw submitFailure;
+      },
+      onSubmittedWorkDone() {
+        return new Promise((resolve) => fences.push(resolve));
+      }
+    }
+  };
+  const graphics = {
+    device,
+    buffer_allocator_main: new GPUBufferAllocator(device),
+    allocator_textures: new GPUTextureAllocator(device),
+    buffer_allocator_staging: new GPUStagingBufferAllocator(device)
+  };
+  const create = () => GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+  const graph = new FrameGraph("unsubmitted isolation");
+  let work;
+  const seen = [];
+  const p = graph.add("producer", {}, (_, r) => seen.push(r.get(work)));
+  work = p.create("work", { kind: "transient_buffer", size: 64, usage: GPUBufferUsage.STORAGE });
+  p.make_side_effect();
+  const first = create(),
+    second = create();
+  first.encodeGraph(graph);
+  second.encodeGraph(graph);
+  assert.notEqual(seen[0], seen[1]);
+  second.abort();
+  first.finish();
+  assert.equal(graphics.buffer_allocator_main.evidence().pendingCount, 0);
+  const third = create();
+  third.encodeGraph(graph);
+  assert(seen[2] === seen[0] || seen[2] === seen[1]);
+  const buffer = third.allocateTransientBuffer(GPUBufferUsage.UNIFORM, 4);
+  assert.equal(third.releaseTransientBuffer(buffer), true);
+  assert.equal(third.releaseTransientBuffer(buffer), false);
+  const fourth = create();
+  assert.notEqual(fourth.allocateTransientBuffer(GPUBufferUsage.UNIFORM, 4), buffer);
+  fourth.abort();
+  third.onFinished.addOne(() => {
+    throw new Error("publication failed");
+  });
+  assert.throws(() => third.finish(), /publication failed/);
+  assert.equal(third.wasSubmitted, true);
+  const failed = create();
+  failed.encodeGraph(graph);
+  submitFailure = new Error("queue submit failed");
+  assert.throws(() => failed.finish(), /queue submit failed/);
+  assert.equal(failed.wasSubmitted, false);
+  graphics.buffer_allocator_main.destroy();
+  fences.forEach((resolve) => resolve());
+  await first.gpuDone;
+  await third.gpuDone;
+  await Promise.resolve();
+  assert(native.every((b) => b.destroys === 1));
 });

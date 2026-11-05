@@ -19,6 +19,7 @@ export interface GPUTextureAllocatorEvidence {
   readonly allocatedBytes: number;
   readonly pendingBytes: number;
   readonly cachedBytes: number;
+  readonly reclaimableBytes: number;
   readonly pendingCount: number;
   readonly cachedCount: number;
   readonly activeBytes: number;
@@ -29,6 +30,7 @@ export class GPUTextureAllocator {
   private readonly active = new Set<GPUTextureContext>();
   readonly texture_cache: GPUTextureContext[] = [];
   private readonly pending = new Set<GPUTextureContext>();
+  private readonly lastSubmission = new WeakMap<GPUTextureContext, Promise<void>>();
   private destroyed = false;
   private cacheEpoch = 0;
   private readonly resourceEpoch = new WeakMap<GPUTextureContext, number>();
@@ -90,27 +92,71 @@ export class GPUTextureAllocator {
       context.setRetired(true);
       void reuseAfter.then(
         () => this.finishPendingRelease(context),
-        () => this.finishPendingRelease(context)
+        () => this.finishPendingRelease(context, true)
       );
       return;
     }
     this.cacheReleased(context);
   }
 
-  /** Extent transitions discard only completed scratch. Pending/active readers
-   * keep their resources until their fence, then obsolete epochs are destroyed. */
-  discardCompletedCache(): void {
+  /** Submitted scratch can be reused by later commands on the same queue. */
+  releaseSubmitted(context: GPUTextureContext, fence: Promise<void>): void {
+    if (!this.active.has(context)) {
+      return;
+    }
+    this.lastSubmission.set(context, fence);
+    void fence.then(
+      () => this.completeSubmission(context, fence, false),
+      () => this.completeSubmission(context, fence, true)
+    );
+    this.release(context);
+  }
+
+  private completeSubmission(context: GPUTextureContext, fence: Promise<void>, failed: boolean): void {
+    if (this.lastSubmission.get(context) !== fence) {
+      return;
+    }
+    this.lastSubmission.delete(context);
+    if (failed) {
+      this.resourceEpoch.set(context, -1);
+      const index = this.texture_cache.indexOf(context);
+      if (index >= 0) {
+        this.texture_cache.splice(index, 1);
+        this.destroyTexture(context);
+      }
+    }
+  }
+
+  private destroyTexture(context: GPUTextureContext): void {
+    const fence = this.lastSubmission.get(context);
+    if (fence !== undefined) {
+      this.lastSubmission.delete(context);
+      this.pending.add(context);
+      context.setRetired(true);
+      const retire = (): void => {
+        this.pending.delete(context);
+        context.destroy();
+      };
+      void fence.then(retire, retire);
+      return;
+    }
+    context.destroy();
+  }
+
+  /** Extent transitions evict reusable scratch; unfinished last users retire
+   * behind their fence. Encoding leases retain their epoch until release. */
+  discardCache(): void {
     this.cacheEpoch++;
     for (const context of this.texture_cache) {
-      context.destroy();
+      this.destroyTexture(context);
     }
     this.texture_cache.length = 0;
     this.scanIndex = 0;
   }
 
   private cacheReleased(context: GPUTextureContext): void {
-    if (this.resourceEpoch.get(context) !== this.cacheEpoch) {
-      context.destroy();
+    if (this.destroyed || this.resourceEpoch.get(context) !== this.cacheEpoch) {
+      this.destroyTexture(context);
       return;
     }
     const descriptor = descriptorFromContext(context);
@@ -145,6 +191,10 @@ export class GPUTextureAllocator {
 
   evidence(): GPUTextureAllocatorEvidence {
     const cachedBytes = this.texture_cache.reduce((sum, texture) => sum + texture.gpu_memory_usage, 0);
+    let reclaimableBytes = 0;
+    for (const texture of this.texture_cache) {
+      if (!this.lastSubmission.has(texture)) reclaimableBytes += texture.gpu_memory_usage;
+    }
     let pendingBytes = 0;
     let activeBytes = 0;
     for (const texture of this.active) {
@@ -159,6 +209,7 @@ export class GPUTextureAllocator {
       activeCount: this.active.size,
       pendingBytes,
       cachedBytes,
+      reclaimableBytes,
       pendingCount: this.pending.size,
       cachedCount: this.texture_cache.length
     });
@@ -170,21 +221,21 @@ export class GPUTextureAllocator {
     }
     this.destroyed = true;
     for (const context of this.active) {
-      context.destroy();
+      this.destroyTexture(context);
     }
     this.active.clear();
     for (const context of this.texture_cache) {
-      context.destroy();
+      this.destroyTexture(context);
     }
     this.texture_cache.length = 0;
   }
 
-  private finishPendingRelease(context: GPUTextureContext): void {
+  private finishPendingRelease(context: GPUTextureContext, failed = false): void {
     if (!this.pending.delete(context)) {
       return;
     }
-    if (this.destroyed) {
-      context.destroy();
+    if (this.destroyed || failed) {
+      this.destroyTexture(context);
       return;
     }
     context.setRetired(false);
@@ -235,7 +286,7 @@ export class GPUTextureAllocator {
 
   private destroyAt(index: number): void {
     const [context] = this.texture_cache.splice(index, 1);
-    context?.destroy();
+    if (context) this.destroyTexture(context);
   }
 }
 

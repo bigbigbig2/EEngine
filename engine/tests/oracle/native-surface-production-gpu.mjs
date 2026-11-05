@@ -824,6 +824,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     );
     renderer.setAmbientOcclusionSettings({ quality: "high" });
     await tick();
+    materials[4].clearcoat_factor = 0;
     materials[4].is_unlit = true;
     await tick();
     const unlitPublication = renderer.graphics.render_world.runtime(scene).nativeMaterials;
@@ -838,6 +839,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     );
     await inspect();
     materials[4].is_unlit = false;
+    materials[4].clearcoat_factor = 0.4;
     materials[0].diffuse_color.r = 0.7;
     materials[2].appearance_inputs.set("tint", [0.8, 0.2, 0.1]);
     const publication = renderer.graphics.render_world.runtime(scene).nativeMaterials.active;
@@ -1266,14 +1268,22 @@ export async function runNativeSurfaceProductionGpuOracle(
     };
     try {
       let rejected = false;
-      try {
-        renderer.render(new Scene(), camera);
-      } catch (error) {
-        check(
-          error.message.includes("injected empty replacement abort"),
-          `Unexpected empty abort: ${error.message}`
-        );
-        rejected = true;
+      const empty = new Scene();
+      const deadline = performance.now() + 60_000;
+      while (!rejected && performance.now() < deadline) {
+        try {
+          renderer.render(empty, camera);
+        } catch (error) {
+          check(
+            error.message.includes("injected empty replacement abort"),
+            `Unexpected empty abort: ${error.message}`
+          );
+          rejected = true;
+        }
+        if (!rejected) {
+          await device.queue.onSubmittedWorkDone();
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
       }
       check(rejected, "Empty replacement abort was not exercised");
     } finally {
@@ -1332,12 +1342,21 @@ export async function runNativeSurfaceProductionGpuOracle(
     await Promise.resolve();
     renderer.frameAdmissionProfile = "throughput";
     const burstBegin = renderer.frame_count;
+    const sharedScratchBytes = () =>
+      renderer.graphics.buffer_allocator_main.gpu_memory_usage +
+      renderer.graphics.allocator_textures.gpu_memory_usage;
+    const scratchBeforeBurst = sharedScratchBytes();
     for (let i = 0; i < 3; i++) {
       renderer.render(scene, camera);
       check(renderer.frame_count === burstBegin + i + 1, "Three-frame production burst deferred prematurely");
     }
     const burstAdmission = renderer.frameSubmissionEvidence();
     check(burstAdmission.inFlight === 3, "Production burst did not retain all three bounded slots");
+    const scratchAfterBurst = sharedScratchBytes();
+    check(
+      scratchAfterBurst === scratchBeforeBurst,
+      `Production burst duplicated shared scratch: ${scratchBeforeBurst} -> ${scratchAfterBurst}`
+    );
     const deferredSeedIndex = renderer._defaultViewState.seed.readIndex;
     const deferredTemporalIndex = renderer._defaultViewState.fsr3.readIndex;
     const deferredTemporalJitter = renderer._defaultViewState.fsr3.jitterEvidence();
@@ -1711,7 +1730,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         releaseBytes: audit.bytes,
         scope: audit.scope
       },
-      burstAdmission: {
+      burstAdmission: { scratchBeforeBurst, scratchAfterBurst,
         capacity: burstAdmission.frameContextCapacity,
         inFlight: burstAdmission.inFlight,
         burst

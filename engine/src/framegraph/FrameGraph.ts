@@ -428,28 +428,10 @@ export class FrameGraphResourceManager {
   private readonly pooledTextures = new Set<GPUTextureContext>();
   private readonly availableBuffers: GPUBuffer[] = [];
   private readonly availableTextures: GPUTextureContext[] = [];
-  private completedLeaseBytes = 0;
-
-  get leasedBytes(): number {
-    let bytes = this.completedLeaseBytes;
-    for (const buffer of this.pooledBuffers) {
-      bytes += buffer.size;
-    }
-    for (const texture of this.pooledTextures) {
-      bytes += texture.gpu_memory_usage;
-    }
-    for (const buffer of this.availableBuffers) {
-      bytes += buffer.size;
-    }
-    for (const texture of this.availableTextures) {
-      bytes += texture.gpu_memory_usage;
-    }
-    return bytes;
-  }
-
   constructor(
     device?: GPUDevice | null,
-    private readonly reuseAfter?: Promise<void>
+    private readonly reuseAfter?: Promise<void>,
+    private readonly commandOwned = false
   ) {
     this.device = device ?? null;
   }
@@ -657,7 +639,7 @@ export class FrameGraphResourceManager {
   }
 
   destroy(): void {
-    this.finish();
+    this.settle();
     for (const r of this.fallbackOwned) {
       const o = r as { destroy?: () => void };
       o.destroy?.();
@@ -665,12 +647,28 @@ export class FrameGraphResourceManager {
     this.fallbackOwned.clear();
   }
 
-  /** Publishes command-local aliases to shared pools behind the submit fence. */
+  /** Standalone executors retain completion-only release. Command-owned pools
+   * remain private until GPUCommandContext settles submit or abort. */
   finish(): void {
+    if (!this.commandOwned) {
+      this.settle();
+    }
+  }
+
+  settle(submissionFence?: Promise<void>, completionFence?: Promise<void>): void {
+    for (const buffer of this.pooledBuffers) {
+      this.availableBuffers.push(buffer);
+    }
+    for (const texture of this.pooledTextures) {
+      this.availableTextures.push(texture);
+    }
+    this.pooledBuffers.clear();
+    this.pooledTextures.clear();
+    const completion = completionFence ?? this.reuseAfter;
     for (const object of this.fallbackOwned) {
       const resource = object as { destroy?: () => void };
-      if (this.reuseAfter) {
-        void this.reuseAfter.then(
+      if (completion) {
+        void completion.then(
           () => resource.destroy?.(),
           () => resource.destroy?.()
         );
@@ -685,13 +683,25 @@ export class FrameGraphResourceManager {
       return;
     }
     for (const buffer of this.availableBuffers) {
-      this.completedLeaseBytes += buffer.size;
-      this.graphics.buffer_allocator_main.release(buffer, this.reuseAfter);
+      if (submissionFence) {
+        this.graphics.buffer_allocator_main.releaseSubmitted(buffer, submissionFence);
+      } else {
+        this.graphics.buffer_allocator_main.release(
+          buffer,
+          completionFence ?? (this.commandOwned ? undefined : this.reuseAfter)
+        );
+      }
     }
     this.availableBuffers.length = 0;
     for (const texture of this.availableTextures) {
-      this.completedLeaseBytes += texture.gpu_memory_usage;
-      this.graphics.allocator_textures.release(texture, this.reuseAfter);
+      if (submissionFence) {
+        this.graphics.allocator_textures.releaseSubmitted(texture, submissionFence);
+      } else {
+        this.graphics.allocator_textures.release(
+          texture,
+          completionFence ?? (this.commandOwned ? undefined : this.reuseAfter)
+        );
+      }
     }
     this.availableTextures.length = 0;
   }

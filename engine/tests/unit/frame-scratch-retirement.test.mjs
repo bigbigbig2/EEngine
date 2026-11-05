@@ -5,6 +5,8 @@ import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 
+globalThis.GPUBufferUsage ??= { MAP_READ: 1, MAP_WRITE: 2 };
+
 function fixture(kind) {
   const ledger = new ResourceAccounting();
   const native = [];
@@ -53,7 +55,7 @@ for (const kind of ["buffer", "texture"]) {
     });
     allocator.release(cached);
     allocator.release(pending, fence);
-    allocator.discardCompletedCache();
+    allocator.discardCache();
     assert.deepEqual(
       native.map((v) => v.destroys),
       [1, 0, 0]
@@ -85,10 +87,10 @@ for (const kind of ["buffer", "texture"]) {
     });
     const pending = get();
     allocator.release(pending, fence);
-    allocator.discardCompletedCache();
+    allocator.discardCache();
     const second = get(128);
     allocator.release(second);
-    allocator.discardCompletedCache();
+    allocator.discardCache();
     allocator.destroy();
     assert.deepEqual(
       native.map((v) => v.destroys),
@@ -104,3 +106,84 @@ for (const kind of ["buffer", "texture"]) {
     assert.equal(ledger.snapshot().totalBytes, 0);
   });
 }
+
+for (const kind of ["buffer", "texture"]) {
+  test(`${kind} submitted reuse survives stale fences, abort, epoch retirement and teardown`, async () => {
+    const { allocator, get, native, ledger } = fixture(kind);
+    let finishFirst, finishSecond;
+    const first = new Promise((r) => {
+      finishFirst = r;
+    });
+    const second = new Promise((r) => {
+      finishSecond = r;
+    });
+    const resource = get();
+    allocator.releaseSubmitted(resource, first);
+    assert.equal(allocator.evidence().pendingCount, 0);
+    assert.equal(allocator.evidence().reclaimableBytes, 0);
+    assert.equal(get(), resource, "submitted object reused before first fence");
+    allocator.releaseSubmitted(resource, second);
+    finishFirst();
+    await first;
+    const leased = get();
+    assert.equal(leased, resource);
+    allocator.release(leased); // Next encoder aborts: retain previous submitted use.
+    allocator.discardCache();
+    assert.equal(native[0].destroys, 0);
+    assert.equal(allocator.evidence().pendingCount, 1);
+    assert.equal(ledger.snapshot().retiredBytes, 64 * 64 * 4);
+    allocator.destroy();
+    finishSecond();
+    await second;
+    assert.equal(native[0].destroys, 1);
+    assert.equal(ledger.snapshot().totalBytes, 0);
+  });
+
+  test(`${kind} earlier completion cannot free an active encoding lease`, async () => {
+    const { allocator, get } = fixture(kind);
+    let finish;
+    const fence = new Promise((r) => {
+      finish = r;
+    });
+    const resource = get();
+    allocator.releaseSubmitted(resource, fence);
+    assert.equal(get(), resource);
+    finish();
+    await fence;
+    assert.equal(allocator.evidence().activeCount, 1);
+    assert.notEqual(get(), resource, "unsubmitted commands cannot share an object");
+    allocator.destroy();
+  });
+
+  test(`${kind} rejected submission removes cached backing instead of recycling it`, async () => {
+    const { allocator, get, native } = fixture(kind);
+    let fail;
+    const fence = new Promise((_, r) => {
+      fail = r;
+    });
+    allocator.releaseSubmitted(get(), fence);
+    fail(new Error("device lost"));
+    await fence.catch(() => {});
+    assert.equal(native[0].destroys, 1);
+    assert.equal(allocator.evidence().cachedCount, 0);
+    allocator.destroy();
+  });
+}
+
+test("mapped scratch buffers stay completion-isolated after submit", async () => {
+  const { allocator, native } = fixture("buffer");
+  const descriptor = { size: 64, usage: GPUBufferUsage.MAP_READ };
+  const resource = allocator.get(descriptor);
+  let finish;
+  const fence = new Promise((r) => {
+    finish = r;
+  });
+  allocator.releaseSubmitted(resource, fence);
+  assert.equal(allocator.evidence().pendingCount, 1);
+  assert.notEqual(allocator.get(descriptor), resource);
+  finish();
+  await fence;
+  assert.equal(allocator.get(descriptor), resource);
+  allocator.destroy();
+  assert(native.every((v) => v.destroys === 1));
+});
