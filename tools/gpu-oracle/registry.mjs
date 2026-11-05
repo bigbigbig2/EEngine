@@ -11,6 +11,47 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "vsm-page-chain-performance",
+    file: "engine/tests/oracle/vsm-pipeline-performance-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-pipeline-performance-gpu.mjs",
+    entry: "runVsmPageChainPerformanceGpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 180000,
+    description: "1080p complete demand producer through residency command span, exact state and ABBA."
+  }),
+  Object.freeze({
+    name: "vsm-demand-performance",
+    file: "engine/tests/oracle/vsm-pipeline-performance-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-pipeline-performance-gpu.mjs",
+    entry: "runVsmDemandPerformanceGpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 180000,
+    description: "1080p complete receiver/reset/coarse old/current command span and exact bits/scores."
+  }),
+  Object.freeze({
+    name: "vsm-filter-performance",
+    file: "engine/tests/oracle/native-surface-production-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-production-gpu.mjs",
+    entry: "runVsmFilterPerformanceGpuOracle",
+    requiredFeatures: ["timestamp-query", "texture-compression-bc", "texture-formats-tier1"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/", "engine/src/assets/web-cook/wasm/vendor/", "validation/tools/dungeon-gpu-audit.mjs"],
+    timeoutMs: 240000,
+    description: "1080p Native Surface dynamic/specialized VSM profiles, exact HDR and interleaved timestamps."
+  }),
+  Object.freeze({
+    name: "vsm-allocation-performance",
+    file: "engine/tests/oracle/vsm-pipeline-performance-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-pipeline-performance-gpu.mjs",
+    entry: "runVsmAllocationPerformanceGpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 180000,
+    description: "Frozen full residency versus current, exact states and interleaved ABBA timestamps."
+  }),
+  Object.freeze({
     name: "queue-ordered-scratch",
     file: "engine/tests/oracle/framegraph-lifecycle-gpu.mjs",
     url: "/engine/tests/oracle/framegraph-lifecycle-gpu.mjs",

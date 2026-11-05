@@ -1,4 +1,4 @@
-import { VSM_SAMPLING_WGSL } from "../../.test-dist/shaders/vsm_sampling.js";
+import { VSM_SAMPLING_WGSL, vsmSamplingWgsl } from "../../.test-dist/shaders/vsm_sampling.js";
 import {
   VSM_PROJECTION_CONSTANT_BYTES,
   VSM_DIMENSIONS_WORD,
@@ -219,8 +219,7 @@ export async function runVsmFilterLoopGpuOracle(device) {
       fragment: { module: shader, entryPoint: "fs", targets: [] },
       depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" }
     });
-    const module = device.createShaderModule({
-      code: `
+    const source = `
 struct GpuPrimitiveTypeTable { direction:vec3f, color:vec3f, }
 ${VSM_SAMPLING_WGSL}
 @group(0) @binding(0) var<uniform> vsm_constants: VsmSamplingConstants;
@@ -237,8 +236,8 @@ struct Input { point:vec4f, gradient:vec4f, }
   output[id.x]=vec4f(vsm_sample_castano_thirteen(query,light,reference,input.gradient.xy),
     vsm_bilinear_tap(query,light,receiver+vec2f(5.25,-4.75),receiver,reference,input.gradient.xy),
     vsm_sample_query(query,light,vec3f(input.gradient.xy,1),reference,0,vec2f(0),false),0);
-}`
-    });
+}`;
+    const module = device.createShaderModule({ code: source });
     const pipeline = await device.createComputePipelineAsync({
       layout: "auto",
       compute: { module, entryPoint: "main" }
@@ -254,6 +253,28 @@ struct Input { point:vec4f, gradient:vec4f, }
         { binding: 5, resource: { buffer: output } }
       ]
     });
+    const variants = new Map();
+    for (const mode of ["point", "stable-pcf", "soft-pcss"]) {
+      const module = device.createShaderModule({
+        code: source.replace(VSM_SAMPLING_WGSL, vsmSamplingWgsl(false, mode))
+      });
+      const specialized = await device.createComputePipelineAsync({
+        layout: "auto",
+        compute: { module, entryPoint: "main" }
+      });
+      const entries = [
+        { binding: 0, resource: { buffer: uniform } },
+        { binding: 1, resource: { buffer: directory } },
+        { binding: 2, resource: atlas.createView() },
+        { binding: 3, resource: device.createSampler() },
+        { binding: 4, resource: { buffer: positions } },
+        { binding: 5, resource: { buffer: output } }
+      ];
+      variants.set(mode, {
+        pipeline: specialized,
+        group: device.createBindGroup({ layout: specialized.getBindGroupLayout(0), entries })
+      });
+    }
     const initial = device.createCommandEncoder();
     const pass = initial.beginRenderPass({
       colorAttachments: [],
@@ -279,28 +300,31 @@ struct Input { point:vec4f, gradient:vec4f, }
       words[VSM_CONTROL_WORD + 2] = mode;
       constants[VSM_FOOTPRINT_WORD] = footprint;
       device.queue.writeBuffer(uniform, 0, constants);
-      const encoder = device.createCommandEncoder(),
-        compute = encoder.beginComputePass();
-      compute.setPipeline(pipeline);
-      compute.setBindGroup(0, group);
-      compute.dispatchWorkgroups(Math.ceil(expected.length / 64));
-      compute.end();
-      encoder.copyBufferToBuffer(output, 0, readback, 0, output.size);
-      device.queue.submit([encoder.finish()]);
-      await readback.mapAsync(GPUMapMode.READ);
-      const actual = new Float32Array(readback.getMappedRange().slice(0));
-      readback.unmap();
-      expected.forEach((e, i) =>
-        [e.stable, e.bilinear, e.query[caseIndex]].forEach((value, lane) => {
-          const error = Math.abs(actual[i * 4 + lane] - value);
-          maxError = Math.max(maxError, error);
-          comparisons++;
-          if (!(error < 2e-5))
-            throw new Error(
-              `VSM filter mode=${mode} sample=${i} lane=${lane}: ${actual[i * 4 + lane]} != ${value}`
-            );
-        })
-      );
+      const modeName = ["point", "stable-pcf", "soft-pcss"][mode];
+      for (const variant of [{ pipeline, group }, variants.get(modeName)]) {
+        const encoder = device.createCommandEncoder(),
+          compute = encoder.beginComputePass();
+        compute.setPipeline(variant.pipeline);
+        compute.setBindGroup(0, variant.group);
+        compute.dispatchWorkgroups(Math.ceil(expected.length / 64));
+        compute.end();
+        encoder.copyBufferToBuffer(output, 0, readback, 0, output.size);
+        device.queue.submit([encoder.finish()]);
+        await readback.mapAsync(GPUMapMode.READ);
+        const actual = new Float32Array(readback.getMappedRange().slice(0));
+        readback.unmap();
+        expected.forEach((e, i) =>
+          [e.stable, e.bilinear, e.query[caseIndex]].forEach((value, lane) => {
+            const error = Math.abs(actual[i * 4 + lane] - value);
+            maxError = Math.max(maxError, error);
+            comparisons++;
+            if (!(error < 2e-5))
+              throw new Error(
+                `VSM filter mode=${mode} sample=${i} lane=${lane}: ${actual[i * 4 + lane]} != ${value}`
+              );
+          })
+        );
+      }
     }
     return {
       samples: expected.length,

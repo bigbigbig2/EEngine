@@ -1,3 +1,4 @@
+import { VSM_RESIDENCY_INDIRECT } from "../../gpu/GpuVsmAdmissionAbi.js";
 import { beginNativeRenderPass, beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { VSM_DEFAULT_SETTINGS } from "./VsmSettings.js";
 import {
@@ -326,6 +327,9 @@ export class VsmAtlasRasterPass {
       { kind: "imported", label: "VSM content commit constants" },
       this.commitConstants
     );
+    const dirtyIndirect = graph.import_resource(
+      "VSM/selected dirty dispatch", { kind: "imported" }, input.resources.demandIndirect!
+    );
     const commit = graph.add("VSM/commit complete dirty pages", input, (data, resolved, context) => {
       const command = context.encoder as GPUCommandContext;
       command.writeBuffer(
@@ -355,7 +359,7 @@ export class VsmAtlasRasterPass {
       const pass = beginNativeComputePass(command, 200, { label: "VSM/content commit" });
       pass.setPipeline(this.commitPipeline.requirePrepared());
       pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(Math.ceil(data.resources.capabilities.residentSlots / 64));
+      pass.dispatchWorkgroupsIndirect(data.resources.demandIndirect!, VSM_RESIDENCY_INDIRECT.dirtyCommit);
       pass.end();
       // Publication amplification denominator inputs, read after the residency
       // pass wrote this frame's selection: word 0 is the dirty candidate count,
@@ -379,6 +383,7 @@ export class VsmAtlasRasterPass {
       publishedMetaTable = commit.write(input.metaTable);
     const dirtyContent = commit.write(input.contentVersion);
     commit.read(input.allocation);
+    commit.read(dirtyIndirect);
     commit.make_side_effect();
     commit.dependsOn(raster);
     const publishContent = graph.add(

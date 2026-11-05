@@ -184,6 +184,7 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
       metas.set([index, c.mip, 17, 13, currentState.generation, slot, 0, 0], slot * 8);
       slot++;
     }
+    device.queue.writeBuffer(resources.getBuffer("descriptorMutations"), 0, new Uint32Array(resources.getBuffer("descriptorMutations").size / 4));
     device.queue.writeBuffer(resources.pageTable, 0, pages);
     device.queue.writeBuffer(resources.metaTable, 0, metas);
     return coordinates.filter((c) => c.index !== undefined);
@@ -209,6 +210,8 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
   const compare = async (seeded, damaged) => {
     const pages = new Uint32Array(await inspect(resources.pageTable));
     const metas = new Uint32Array(await inspect(resources.metaTable));
+    const mutations = new Uint32Array(await inspect(resources.getBuffer("descriptorMutations")));
+    const dirtyOffset = 4 + Math.ceil(caps.virtualEntryCount / 32);
     for (const c of seeded) {
       const world = clips[c.level][2] / Math.max(1, caps.virtualPagesPerAxis >> c.mip);
       const gutter = (world * caps.border) / caps.pageSize;
@@ -219,6 +222,7 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
       );
       check(pages[c.index * 12 + 3] === (dirty ? 11 : 13), `incorrect dirty/ready ${JSON.stringify(c)}`);
       check(metas[c.slot * 8 + 3] === (dirty ? 11 : 13), "meta ready must agree");
+      check(((mutations[dirtyOffset + (c.slot >>> 5)] >>> (c.slot & 31)) & 1) === Number(dirty), "dirty scheduler membership differs");
       check(
         pages[c.index * 12 + 6] === 123 && pages[c.index * 12 + 4] === currentState.generation,
         "content invalidation cannot replace identity or content version"

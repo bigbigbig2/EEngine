@@ -8,6 +8,13 @@ import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
  * Footprints may exceed the hash capacity: probe exhaustion publishes both
  * the bit and score directly, without dropping demand. */
 export const VSM_RECEIVER_AGGREGATION_WGSL = /* wgsl */ `
+fn mark_requested_page(page: u32) {
+  let word = page / 32u;
+  let prior = atomicOr(&requested[word], 1u << (page % 32u));
+  if (prior == 0u) {
+    atomicOr(&demand_words[4u + word / 32u], 1u << (word % 32u));
+  }
+}
 var<workgroup> receiver_keys: array<atomic<u32>, 128>;
 var<workgroup> receiver_scores: array<atomic<u32>, 128>;
 
@@ -27,7 +34,7 @@ fn record_receiver_page(page: u32, weight: u32) {
       slot = (slot + 1u) & 127u;
     }
   }
-  atomicOr(&requested[page / 32u], 1u << (page % 32u));
+  mark_requested_page(page);
   atomicAdd(&receiver_priority[page], weight);
 }
 
@@ -39,7 +46,7 @@ fn publish_receiver_pages(pair: vec2u, lane: u32) {
     let key = atomicLoad(&receiver_keys[slot]);
     if (key != 0u) {
       let page = key - 1u;
-      atomicOr(&requested[page / 32u], 1u << (page % 32u));
+      mark_requested_page(page);
       atomicAdd(&receiver_priority[page], atomicLoad(&receiver_scores[slot]));
     }
   }
@@ -87,6 +94,7 @@ struct Constants {
 @group(0) @binding(5) var<storage, read> meshlet_work: EEngineMeshletWorkQueueRead;
 @group(0) @binding(6) var<storage, read> instances: array<EEngineInstanceRecord>;
 @group(0) @binding(8) var<storage, read_write> receiver_priority: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read_write> demand_words: array<atomic<u32>>;
 
 fn world_from_depth(pixel: vec2u, depth: f32) -> vec3f {
   let uv = (vec2f(pixel) + vec2f(0.5)) * constants.viewport.xy;
@@ -196,7 +204,7 @@ fn mark_coarse(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let entry = vsm_world_page_entry_index(level, 5u, world, pages);
-  atomicOr(&requested[entry / 32u], 1u << (entry % 32u));
+  mark_requested_page(entry);
 }
 
 `;
@@ -258,8 +266,31 @@ fn main(@builtin(global_invocation_id) id: vec3u,
   // specialization is absent from timed/production shaders.
   const aggregation = VSM_RECEIVER_AGGREGATION_WGSL.replaceAll(
     "atomicOr(&requested[",
-    "atomicAdd(&diagnostic_totals[3], 1u);\n    atomicOr(&requested[",
+    "atomicAdd(&diagnostic_totals[3], 1u);\n    atomicOr(&requested["
   );
   const prefix = VSM_RECEIVER_DEMAND_WGSL.slice(0, begin).replace(VSM_RECEIVER_AGGREGATION_WGSL, aggregation);
   return prefix + main + VSM_RECEIVER_DEMAND_WGSL.slice(end);
 }
+
+/** Previous submitted demand owns the sorted active list until the first View
+ * clears it. Read-only storage and indirect use share this buffer safely. */
+export const VSM_RESET_DEMAND_WGSL = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> active_words: array<u32>;
+@group(0) @binding(1) var<storage, read_write> requested: array<u32>;
+@group(0) @binding(2) var<storage, read_write> priority: array<u32>;
+@group(0) @binding(3) var<storage, read_write> admitted: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= active_words[3]) { return; }
+  let summaries = (arrayLength(&requested) + 31u) / 32u;
+  let word = active_words[4u + summaries + id.x];
+  var bits = requested[word];
+  requested[word] = 0u;
+  admitted[word] = 0u;
+  while (bits != 0u) {
+    let bit = firstTrailingBit(bits);
+    bits &= bits - 1u;
+    priority[word * 32u + bit] = 0u;
+  }
+}
+`;

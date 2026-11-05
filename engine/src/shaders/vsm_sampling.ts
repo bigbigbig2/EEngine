@@ -1,10 +1,11 @@
 import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
 import {
   VSM_FILTER_MODES,
+  type VsmFilterMode,
   VSM_FILTER_NOISE_BYTES,
   VSM_FILTER_NOISE_WIDTH,
   VSM_FILTER_NOISE_HEIGHT,
-  VSM_FILTER_ROTATIONS,
+  VSM_FILTER_ROTATIONS
 } from "../gpu/GpuVsmFilterAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 
@@ -58,7 +59,36 @@ fn vsm_sampling_index(level: u32, mip: u32, world: vec2i, pages: u32) -> u32 {
 }
 `;
 
-export function vsmSamplingWgsl(finalPixel = false): string {
+export function vsmSamplingWgsl(finalPixel = false, filterMode?: VsmFilterMode): string {
+  // Omitted only by standalone diagnostic callers that exercise all profiles.
+  const point = "return vsm_sample_point(query, light_xy, reference, plane_gradient);";
+  const stable = "return vsm_sample_castano_thirteen(query, light_xy, reference, plane_gradient);";
+  const soft = /* wgsl */ `
+    let light_size = vsm_constants.filter_params.w;
+    let blocker_info = vsm_search_for_blockers(query, light_xy, reference, plane_gradient, texel_size, light_size);
+    if (blocker_info.y == 0.0) {
+      return 1.0;
+    }
+    let z_blocker = blocker_info.x / blocker_info.y;
+    let safe_depth = max(reference, 1e-3);
+    let blur_size = max((z_blocker - reference) * light_size / safe_depth, 0.5);
+    let filter_radius_texels = vsm_calculate_uv_offset_scale_jimenez(texel_size, blur_size);
+    if (!(filter_radius_texels > vsm_constants.footprint.x && vsm_constants.footprint.x > 0.0)) {
+      return vsm_sample_jimenez_fourteen(query, light_xy, reference, plane_gradient,
+        pixel_xy, texel_size, blur_size, temporal);
+    }
+`;
+  const filter =
+    filterMode === "point"
+      ? point
+      : filterMode === "stable-pcf"
+        ? stable
+        : filterMode === "soft-pcss"
+          ? soft + stable
+          : `let mode = vsm_constants.control.z;
+  if (mode == ${VSM_FILTER_MODES.point}u) { ${point} }
+  if (mode == ${VSM_FILTER_MODES["soft-pcss"]}u) { ${soft} }
+  ${stable}`;
   const count = finalPixel ? "final_pixel_vsm_descriptor_count()" : "arrayLength(&vsm_sampling_descriptors)";
   const descriptor = finalPixel ? "final_pixel_vsm_descriptor(index)" : "vsm_sampling_descriptors[index]";
   return /* wgsl */ `
@@ -367,27 +397,7 @@ fn vsm_sample_query(query: VsmPageQuery, light_xy: vec2f, normal_ws: vec3f,
   let depth_per_texel = texel_size * vsm_constants.depth_range.z;
   let plane_gradient = vsm_receiver_plane_gradient(normal_ws, depth_per_texel);
   let reference = reference_depth + (vsm_constants.filter_params.y + angular_bias) * depth_per_texel;
-  let mode = vsm_constants.control.z;
-  if (mode == ${VSM_FILTER_MODES.point}u) {
-    return vsm_sample_point(query, light_xy, reference, plane_gradient);
-  }
-  if (mode == ${VSM_FILTER_MODES["soft-pcss"]}u) {
-    let light_size = vsm_constants.filter_params.w;
-    let blocker_info = vsm_search_for_blockers(query, light_xy, reference, plane_gradient, texel_size, light_size);
-    if (blocker_info.y == 0.0) {
-      return 1.0;
-    }
-    let z_blocker = blocker_info.x / blocker_info.y;
-    let safe_depth = max(reference, 1e-3);
-    let blur_size = max((z_blocker - reference) * light_size / safe_depth, 0.5);
-    let filter_radius_texels = vsm_calculate_uv_offset_scale_jimenez(texel_size, blur_size);
-    if (!(filter_radius_texels > vsm_constants.footprint.x && vsm_constants.footprint.x > 0.0)) {
-      return vsm_sample_jimenez_fourteen(query, light_xy, reference, plane_gradient,
-        pixel_xy, texel_size, blur_size, temporal);
-    }
-  }
-  // Stable PCF and the bounded PCSS fallback share the same complete kernel.
-  return vsm_sample_castano_thirteen(query, light_xy, reference, plane_gradient);
+  ${filter}
 }
 
 var<private> vsm_visibility_qualified: bool;

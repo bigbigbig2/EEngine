@@ -23,14 +23,18 @@ fn vsm_mark_descriptor(page: u32) {
 }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= arrayLength(&pages)) {
+  if (id.x >= arrayLength(&metas)) {
     return;
   }
-  var entry = pages[id.x];
+  let owner = metas[id.x];
+  if ((owner.flags & 9u) != 9u || owner.owner != id.x || owner.virtual_page >= arrayLength(&pages)) { return; }
+  let page = owner.virtual_page;
+  var entry = pages[page];
+  if (entry.slot_y * constants.dimensions.y + entry.slot_x != id.x) { return; }
   if ((entry.flags & VSM_PAGE_ALLOCATED) == 0u) {
     return;
   }
-  let coordinate = vsm_page_entry_coordinates(id.x, constants.dimensions.x);
+  let coordinate = vsm_page_entry_coordinates(page, constants.dimensions.x);
   let world = vec2i(entry.world_x, entry.world_y);
   let minimum = vsm_window_minimum(constants.clips[coordinate.x], coordinate.y, constants.dimensions.x);
   let local = world - minimum;
@@ -41,14 +45,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // Only the reverse mapping owner may release a physical slot.
     if (slot < arrayLength(&metas)) {
       var slot_meta = metas[slot];
-      if (slot_meta.virtual_page == id.x && slot_meta.generation == entry.generation) {
+      if (slot_meta.virtual_page == page && slot_meta.generation == entry.generation) {
         slot_meta.flags = 0u;
         metas[slot] = slot_meta;
       }
     }
     entry.flags = 0u;
-    pages[id.x] = entry;
-    vsm_mark_descriptor(id.x);
+    pages[page] = entry;
+    let dirty_offset = 4u + (arrayLength(&pages) + 31u) / 32u;
+    atomicAnd(&descriptor_mutations[dirty_offset + id.x / 32u], ~(1u << (id.x % 32u)));
+    vsm_mark_descriptor(page);
     atomicStore(&content[1u], 1u);
   }
 }

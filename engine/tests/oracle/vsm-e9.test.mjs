@@ -101,8 +101,8 @@ test("VSM profile preflight covers complete demand, coarse reserve and device li
   assert.equal(negotiateVsmCapabilities(largeDevice).atlasDimension, 4096);
   assert.equal(negotiateVsmCapabilities(largeDevice, { atlasMiB: 256 }).atlasDimension, 8192);
   assert.equal(negotiateVsmCapabilities(highDevice, { atlasMiB: 16 }).atlasDimension, 2048);
-  assert.equal(high.demandCapacity, high.virtualEntryCount);
-  assert.equal(resources.demand.size, 41120 * 16 + 16);
+  assert.equal(high.demandCapacity, high.residentSlots + high.clipLevels * 16);
+  assert.equal(resources.demand.size, high.demandCapacity * 16 + 16);
   assert.equal(resources.requestedPages.size, 5140);
   assert.equal(high.coarseReservedSlots, 90);
   assert.equal(resources.pageLocks, undefined);

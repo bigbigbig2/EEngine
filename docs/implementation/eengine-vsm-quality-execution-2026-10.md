@@ -3,6 +3,13 @@ id: eengine-vsm-quality-execution-2026-10
 state: current
 verifies:
   files:
+    - engine/src/gpu/GpuVsmAdmissionAbi.ts
+    - engine/src/shaders/vsm_admission.ts
+    - engine/src/shaders/vsm_allocate_pages.ts
+    - engine/src/shaders/vsm_demand_scan.ts
+    - engine/src/shaders/vsm_receiver_demand.ts
+    - engine/src/shaders/vsm_page_commit.ts
+    - engine/src/shaders/vsm_invalidation.ts
     - docs/design/eengine-vsm-quality-2026-10.md
     - docs/porting/renderer.md
     - engine/src/gpu/GpuVsmProjectionAbi.ts
@@ -482,3 +489,103 @@ No complete Renderer visual, streaming/MASK/solar-motion integration or same-sce
 P50/P95 qualification yet. Q1 adds bounded necessary ranking/request work; it is
 not declared a net optimization. Those obligations belong to Q2-Q4 integration,
 not evidence that current images have already reached the desired quality.
+
+
+## 2026-11-05 VSM Pipeline 优化收口
+
+本次按用户授权全链路审查并实施，两个方向独立计收益。没有新设计/执行文件，没有自动提交。
+当前代码：Native filter结构特化与candidate/commit/retire；receiver active-word producer与reset；
+parallel stable admission；touch融合miss prefix；resident-bounded request/miss/scan；
+dirty membership producer→publish→commit全闭包；slot-domain roll、selected indirect commit。
+源算法及quality profile不改，来源映射见既有[来源账本](../porting/renderer.md#2026-11-05-vsm-pipeline-优化)。
+
+### 最终验证与归因
+
+源码hash `cc77c6aaa7b2de3a571380c783bbf0d3b8b0aefa908f6d6b53a8ac3ca757e0f6`。
+`npm --prefix engine run build`（含typecheck）、新鲜`build:test`通过；7个显式测试文件共39项，
+零失败/skip。CPU覆盖Native publication/registry、filter abort/retry/cache identity、settings、
+instance语义、capacity和sampling publication。9个串行真实GPU oracle全部通过：
+`vsm-quality-contract`、`vsm-local-invalidation`、`vsm-receiver-aggregation`、`vsm-filter-loop`、
+`vsm-allocation-performance`、`vsm-demand-performance`、`vsm-page-chain-performance`、
+`vsm-filter-performance`、`native-surface-production`。
+
+Windows / Chrome156.0.8078.82 / NVIDIA Turing hardware，非fallback；全部scoped/uncaptured GPU
+errors为空。filter独立CPU315输入×dynamic/specialized等7560比较，最大误差1.47221e-7；
+PCSS无blocker/bounded fallback/Jimenez、跨页/缺页/反向深度/plane保留。
+quality oracle独立ranking及8种容量/压力、16clip、原始需求不变、active列表完整排序、
+receiver空/最大footprint/reset、页滚动/相邻fine→coarse、完整commit及dirty位清理通过。
+local invalidation新增dirty membership核对；production覆盖native HDR、MASK、AO/VSM/Bloom、
+AA/FSR3、mode切换、resize、abort/retry、3在途frame和设备恢复，退出资源计账0。
+
+### 方向一：Filter Profile Specialization
+
+实际Renderer scene准备并验证后升至1920×1080，从其真实winner/geometry/material/VSM atlas/
+lighting重放完整NativeSurface；dynamic与specialized同inputs及dispatch，ABBA 7轮，弃前2轮，
+每variant10 timestamp样本；全部HDR bytes相同，program/bin数量不变（3程序）。
+
+| mode | dynamic P50/P95 ms | specialized P50/P95 ms | P50结论 |
+| --- | --- | --- | --- |
+| point | 0.737152 / 0.743584 | 0.618496 / 0.644864 | -16.1%，1.192倍 |
+| stable-pcf | 0.790528 / 0.798720 | 0.649216 / 0.682144 | -17.9%，1.218倍 |
+| soft-pcss | 0.829664 / 0.839264 | 0.826304 / 0.836832 | -0.4%，不授予明确提速 |
+
+成本：有限3种程序profile，registry仍128程序上限、4并发/设备16credit；无新增GPU采样/缓冲。
+首次新point/PCSS family本机编译约2.56/3.10秒，缓存命中约3ms；首次统一dynamic约3.17秒。
+不是可比cold compile benchmark，不能声称编译加速；模式首次切换会正常defer，旧active保留，
+不在encode同步编译，不盲目扩大程序预算。数值变化不新增profile。
+
+### 方向二：Page demand / allocation / dirty
+
+冻结基线`ca994897`的真实owner/shader在test-only reference，独立资源布局，非production fallback。
+相同输入ABBA8轮，弃前2轮，12样本/variant。12种residency输入逐字节比较page/meta/admitted/
+dirty allocation/overflow/statistics；包含dirty backlog oldest语义。下列为GPU原生P50毫秒：
+
+| atlas预算 | workload | baseline | current | 比率 |
+| --- | --- | --- | --- | --- |
+| 16MiB | empty | .102752 | .069376 | 1.48x |
+| 16MiB | sparse-cold | .158784 | .160224 | 0.99x，约0.9%回退 |
+| 16MiB | sparse-resident | .156736 | .155808 | 1.01x |
+| 16MiB | capacity-resident | .629024 | .208576 | 3.02x |
+| 16MiB | pressure-cold | .871488 | .287264 | 3.03x |
+| 16MiB | dirty-backlog | .862688 | .299040 | 2.88x |
+| 64MiB | empty | .180000 | .070976 | 2.54x |
+| 64MiB | sparse-cold | .296800 | .229056 | 1.30x |
+| 64MiB | sparse-resident | .252096 | .186272 | 1.35x |
+| 64MiB | capacity-resident | 1.037920 | .248288 | 4.18x |
+| 64MiB | pressure-cold | 1.160064 | .472928 | 2.45x |
+| 64MiB | dirty-backlog | 1.161312 | .476544 | 2.44x |
+
+buffers物理容量（16clip，不含不变atlas）：16MiB profile 5,634,312→4,649,512B；
+64MiB profile 5,803,656→4,933,196B。净减少984,800/870,460B；不表示driver heap。
+稀疏冷布局16MiB回退如实保留，不用净内存减少冒称该输入更快。
+
+1080p producer完整command span（包含clear/copy/reset/coarse/compact，marker间）单独付税：
+22/207/72 active word输入P50分别1.537632→1.546240、1.485088→1.499136、.327680→.342752ms，
+新增.0086/.0140/.0151ms。raw bitset和所有scores逐字节一致，摘要/排队不是免费工作。
+
+完整demand→residency的相同输入/稳态P50/P95：
+
+| active words | baseline P50/P95 ms | current P50/P95 ms | P50 |
+| --- | --- | --- | --- |
+| 22 | 1.863680 / 1.869824 | 1.804832 / 1.819232 | -3.2% |
+| 207 | 2.629472 / 2.642464 | 1.984480 / 2.005152 | -24.5% |
+| 72 | 1.022112 / 1.037120 | .833024 / .840512 | -18.5% |
+
+receiver已是per-pixel真实工作，未减像素/footprint/score，新增税已计总区间；实际收益来自
+移除capacity扫描、单workgroup串行ranking和无关slot/dirty访问。sampling/geometry/raster算法
+没有本轮新性能claim；新indirect commit的实际正确性由生产场景覆盖。
+
+### 保留的失败与修复
+
+- 第一版活动list同时storage write/indirect触发WebGPU usage错误；根因是consumer声明
+  read_write。compact生产与read-only消费分module，无新submit/wait，原例复跑通过。
+- reset shader用WGSL保留字active，模块编译失败；改名active_bits，原例通过。
+- 旧Surface隔离fixture依赖retired GI入口/256B旧projection/AO ABI，未作为本次性能证据；
+  未恢复旧owner、未放宽正确性，撤掉夹具迁移尝试，转真实Renderer provider重放。
+- replay publication首次未commit便retire；按现有publication生命周期commit后测、fence后retire。
+- 首版单workgroup sparse reset付约6%producer税，未保留；改复用sorted active list并行reset。
+- baseline literal demand byte测试已按新有界存储迁移；完整raw demand容量/overflow语义不删。
+
+本地全量raw samples、source/build身份与原失败保留 `.local/research/vsm-pipeline/*-final.json`。
+冻结reference及可重跑oracles在engine/tests。没有正式Dungeon/Bistro长稳态、跨GPU/browser matrix、
+整帧FPS/P50/P95或OS驻留测量；不把子系统GPU收益提升为全Renderer净性能结论。

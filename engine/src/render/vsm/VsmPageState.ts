@@ -12,7 +12,7 @@ export const VSM_PAGE_FLAGS = Object.freeze({
   allocated: 1 << 0,
   dirty: 1 << 1,
   inFlight: 1 << 2,
-  generationValid: 1 << 3,
+  generationValid: 1 << 3
 } as const);
 
 export interface VsmPageEntry {
@@ -80,7 +80,7 @@ export function vsmPageTableEntryIndex(
   mip: number,
   pageX: number,
   pageY: number,
-  pagesPerAxis: number,
+  pagesPerAxis: number
 ): number {
   const perLevel = vsmEntriesPerClipLevel(pagesPerAxis);
   const axis = vsmMipStorageAxis(pagesPerAxis, mip);
@@ -110,7 +110,7 @@ export function vsmPageTableEntryByteOffset(
   mip: number,
   pageX: number,
   pageY: number,
-  pagesPerAxis: number,
+  pagesPerAxis: number
 ): number {
   return vsmPageTableEntryIndex(level, mip, pageX, pageY, pagesPerAxis) * VSM_PAGE_ENTRY_WORDS * 4;
 }
@@ -122,7 +122,7 @@ export function vsmMetaEntryByteOffset(slot: number): number {
 
 export function vsmPageGenerationMatches(
   entry: Pick<VsmPageEntry, "flags" | "generation">,
-  generation: number,
+  generation: number
 ): boolean {
   return (
     (entry.flags & VSM_PAGE_FLAGS.allocated) !== 0 &&
@@ -137,7 +137,7 @@ export function vsmWorldPageEntryIndex(
   mip: number,
   worldX: number,
   worldY: number,
-  pages: number,
+  pages: number
 ): number {
   const axis = vsmMipStorageAxis(pages, mip);
   for (const value of [worldX, worldY]) {
@@ -159,8 +159,9 @@ export function vsmMipStorageAxis(pages: number, mip: number): number {
   return mip === 5 ? axis * 2 : axis;
 }
 
-export function vsmScanBytes(entries: number): number {
+export function vsmScanBytes(entries: number, requestCapacity: number): number {
   const words = Math.ceil(entries / 32);
   const groups = Math.ceil(words / VSM_SCAN_LANES);
-  return (words + groups * 2 + 1) * 8;
+  const missGroups = Math.ceil(requestCapacity / VSM_SCAN_LANES);
+  return (words + groups * 2 + 1 + requestCapacity + missGroups * 2) * 16;
 }

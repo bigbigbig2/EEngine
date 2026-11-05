@@ -614,3 +614,65 @@ test("authored numeric edits publish changes, detach replaced values and preserv
   material.appearance_inputs.set("phase", [0.75]);
   assert.equal(changes, afterInput + 1);
 });
+
+test("VSM filter profile publishes native code atomically and reuses cached mode programs", async () => {
+  const f = fixture();
+  const material = new StandardMaterial();
+  const graph = compileAppearanceGraph(lowerStandardAppearanceGraph(material, []));
+  const upload = f.command();
+  const scene = new GpuNativeMaterialScene(
+    f.graphics,
+    [{ materialSlot: 0, material, graph, textureBindingSetId: 0, textureRefs: new Map() }],
+    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
+    new Map(),
+    new Map(),
+    upload,
+    false,
+    true
+  );
+  try {
+    await scene.ready;
+    upload.onBeforeFinish.send1(upload);
+    upload.onFinished.send1(upload);
+    const initial = scene.active;
+    const key = initial.publication.descriptor(0).source;
+    checkMode(key, "stable-pcf");
+    scene.setVsmFilterProfile("point");
+    assert.equal(scene.canPrepareFrame(), false);
+    await tick();
+    assert.equal(scene.canPrepareFrame(), true);
+    const candidate = scene.candidate;
+    assert.notEqual(candidate.publication.descriptor(0).source, key);
+    checkMode(candidate.publication.descriptor(0).source, "point");
+    const abort = f.command();
+    scene.prepareFrame(abort);
+    abort.onAborted.send2(abort, new Error("abort"));
+    assert.equal(scene.active, initial);
+    assert.equal(scene.candidate, candidate);
+    const retry = f.command();
+    scene.prepareFrame(retry);
+    retry.onFinished.send1(retry);
+    assert.equal(scene.active, candidate);
+    scene.setVsmFilterProfile("stable-pcf");
+    assert.equal(scene.canPrepareFrame(), false);
+    await tick();
+    assert.equal(scene.canPrepareFrame(), true);
+    assert.equal(scene.candidate.publication.descriptor(0).source, key);
+    scene.setVsmFilterProfile("soft-pcss");
+    assert.equal(scene.canPrepareFrame(), false);
+    await tick();
+    assert.equal(scene.canPrepareFrame(), true);
+    checkMode(scene.candidate.publication.descriptor(0).source, "soft-pcss");
+  } finally {
+    scene.destroy();
+    f.registry.destroy();
+  }
+  function checkMode(source, mode) {
+    const begin = source.indexOf("fn vsm_sample_query("),
+      end = source.indexOf("var<private> vsm_visibility_qualified", begin);
+    const body = source.slice(begin, end);
+    assert(!body.includes("vsm_constants.control.z"));
+    assert.equal(body.includes("vsm_search_for_blockers"), mode === "soft-pcss");
+    assert.equal(body.includes("vsm_sample_point("), mode === "point");
+  }
+});

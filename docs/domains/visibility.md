@@ -81,3 +81,10 @@ VSM atlas/page完成后发布fine/coarse采样descriptor，完整world/mip/gener
 VSM、Geometry/Surface 的日期化实施和原验证范围分别见 [VSM历史执行记录](../implementation/eengine-v4-vsm-execution-2026-10.md)、[Geometry/Surface历史执行记录](../implementation/eengine-v4-native-shading-execution-2026-10.md)。当前模块和延期责任由 [文档导航](../README.md) 导航；这些旧记录不继续原施工顺序，也不自动证明最新源码所有 corner cases、画质或性能。
 
 目标见[V4 母稿](../architecture/native-shading.md)；历史 cache/proof 身份不约束 winner contract。来源记录见[porting ledger](../porting/renderer.md)，旧结果通过历史与 Git 追溯。
+
+
+2026-11-05 VSM：receiver输出完整raw demand并标记活动word，排序list同时服务下一帧sparse reset
+和实际数量indirect admission；touch融合miss计数，miss scatter只遍历准入请求。
+resident request/miss/scan存储有界且保coarse plane，dirty位图由allocation/caster写、完整commit/roll清，
+publish保原tier/oldest/budget，commit以selected数量间接派发。Native filter mode进入既有shader
+publication身份；bias/lightSize继续uniform，不减少filter samples。结果只读既有VSM执行记录。

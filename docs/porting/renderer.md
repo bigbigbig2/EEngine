@@ -3,6 +3,11 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/shaders/vsm_admission.ts
+    - engine/src/shaders/vsm_allocate_pages.ts
+    - engine/src/shaders/vsm_demand_scan.ts
+    - engine/src/shaders/vsm_receiver_demand.ts
+    - engine/src/shaders/vsm_sampling.ts
     - engine/src/gpu/GPUBufferAllocator.ts
     - engine/src/gpu/GPUTextureAllocator.ts
     - engine/src/framegraph/GPUCommandContext.ts
@@ -2635,3 +2640,29 @@ readback独立映射。不复制其框架或源码，不声称算法port/adoptio
 本地适配是提交事务与abort隔离；未覆盖其他API多queue、跨device、driver heap驻留。
 验证入口为 `queue-ordered-scratch`、`framegraph-lifecycle` 与 `native-surface-production` GPU oracle；
 本次验证不授予整 Renderer FPS 或 OS VRAM 驻留结论。
+
+
+## 2026-11-05 VSM Pipeline 优化
+
+**Local integration / direct reuse**：固定本地基线`ca994897`。完整receiver raw bitset/score→
+`demandWords`摘要/排序list→`vsm_admission` parallel stable ranking/direct request→
+`vsm_allocate_pages::touch`融合miss counts→`vsm_demand_scan` actual admitted prefix/scatter→
+原allocate/free-unvisited-cold分区→dirty membership→原tier/oldest/budget→selected indirect commit。
+沿原FrameGraph/单submit/Native publication/registry/retire，非新算法port。
+
+**Reference重读**：Timberdoodle Apache-2.0
+`1987cf3b8ddda42585d2470bb5806efbc96c6cae`，
+`src/rendering/virtual_shadow_maps/find_free_pages.glsl::count_pages_and_reserve_buffer_slots/main`、
+`allocate_pages.hlsl::main`：保free-first/unvisited-next与实际work indirect思想；不照搬固定wave32、
+64位原子和arrival-order。现有local收益tier/稳定page-key/coarse/oldest语义完整保留。
+Bevy MIT/Apache-2.0 `fd98063564218bd210308675602a3e9643014c31`，
+`crates/bevy_pbr/src/render/shadow_sampling.wesl::sample_shadow_map/sample_shadow_map_pcss`的
+compile-time filter分支，以及Castano13、blocker8/Jimenez8完整kernel；映射为
+`vsmSamplingWgsl(filterMode)`→nativeSurfaceDescriptor→GpuNativeMaterialScene snapshot→
+AppearanceProgramRegistry精确source identity。uniform数值/PCSS fallback/跨页/plane/反向深度保留，
+无采样数变化。不新增source adoption；旧Bevy/Timberdoodle许可与采用边界不变。
+
+GPUWeb `4e829b310ba7381034b93b974eb1a6aabfb464f7` 既有规范引用：indirect参数只能和read-only
+storage同dispatch使用；写producer与read consumer分阶段。所有queue-ordered scratch/abort与GPU
+完成退休沿原owner，不按CPU读回选择页。验证和两个方向的独立成本见
+[VSM既有执行记录](../implementation/eengine-vsm-quality-execution-2026-10.md#2026-11-05-vsm-pipeline-优化收口)。

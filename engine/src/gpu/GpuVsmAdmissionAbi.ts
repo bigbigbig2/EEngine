@@ -5,5 +5,20 @@ export const VSM_ADMISSION_ABI = Object.freeze({
   cutoffAllowanceWord: 33,
   rawFineCountWord: 34,
   admittedFineCountWord: 35,
-  byteLength: 36 * 4,
+  byteLength: 36 * 4
+});
+
+/** Header: indirect XYZ, active-word count. Then one bit per demand word and
+ * a sorted active-word list. Every domain word fits; no append overflow. */
+export function vsmDemandWordsBytes(entries: number): number {
+  const words = Math.ceil(entries / 32);
+  return (4 + Math.ceil(words / 32) + words) * 4;
+}
+
+export const VSM_RESIDENCY_INDIRECT = Object.freeze({
+  misses: 0,
+  requests: 16,
+  collectSlots: 32,
+  dirtyCommit: 48,
+  byteLength: 64
 });

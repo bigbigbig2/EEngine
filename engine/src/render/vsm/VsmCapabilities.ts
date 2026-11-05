@@ -1,3 +1,4 @@
+import { vsmDemandWordsBytes } from "../../gpu/GpuVsmAdmissionAbi.js";
 /**
  * Device-local VSM profile negotiation.  The negotiated profile is immutable
  * for a device epoch; per-frame demand and residency never participate in it.
@@ -30,6 +31,7 @@ export interface VsmCapabilities {
   readonly requestedPagesBytes: number;
   readonly receiverPriorityBytes: number;
   readonly demandScanBytes: number;
+  readonly demandWordsBytes: number;
   readonly slotCandidatesBytes: number;
   readonly coarseReservedSlots: number;
   readonly allocationBytes: number;
@@ -87,11 +89,14 @@ function makeCapabilities(
   const virtualEntryCount = clipLevels * vsmEntriesPerClipLevel(VSM_VIRTUAL_PAGES_PER_AXIS);
   const pageTableBytes = virtualEntryCount * VSM_PAGE_ENTRY_WORDS * 4;
   const metaTableBytes = Math.max(256, residentSlots * 32);
-  const demandCapacity = virtualEntryCount;
+  // Fine admission is bounded by resident capacity. Preserve every coarse bit
+  // even for a complete plane fixture; allocation still enforces its partition.
+  const coarseAxis = (VSM_VIRTUAL_PAGES_PER_AXIS / 32) * 2;
+  const demandCapacity = residentSlots + clipLevels * coarseAxis * coarseAxis;
   const demandBytes = Math.max(256, demandCapacity * VSM_DEMAND_RECORD_WORDS * 4 + 16);
   const requestedPagesBytes = Math.max(256, Math.ceil(virtualEntryCount / 32) * 4);
   const receiverPriorityBytes = virtualEntryCount * 4;
-  const demandScanBytes = Math.max(256, vsmScanBytes(virtualEntryCount));
+  const demandScanBytes = Math.max(256, vsmScanBytes(virtualEntryCount, demandCapacity));
   const slotCandidatesBytes = Math.max(256, residentSlots * 8 + 16);
   const coarseReservedSlots = clipLevels * (VSM_VIRTUAL_PAGES_PER_AXIS / 32 + 1) ** 2;
   const allocationBytes = Math.max(256, residentSlots * 32 + 16);
@@ -113,6 +118,7 @@ function makeCapabilities(
     requestedPagesBytes,
     receiverPriorityBytes,
     demandScanBytes,
+    demandWordsBytes: vsmDemandWordsBytes(virtualEntryCount),
     slotCandidatesBytes,
     coarseReservedSlots,
     allocationBytes,
@@ -160,6 +166,8 @@ function profileFits(device: GPUDevice, atlasDimension: number, clipLevels: numb
     candidate.requestedPagesBytes,
     candidate.receiverPriorityBytes,
     candidate.demandScanBytes,
+    candidate.demandWordsBytes,
+    candidate.demandCapacity * 16,
     candidate.slotCandidatesBytes
   ].every((bytes) => fitsBuffer(bytes, limits));
 }

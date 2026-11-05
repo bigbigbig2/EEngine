@@ -143,7 +143,7 @@ export class VsmInvalidationPass {
         const pass = beginNativeComputePass(command, 208, { label: "VSM/revoke departed world pages" });
         pass.setPipeline(this.pipeline.requirePrepared());
         pass.setBindGroup(0, group);
-        pass.dispatchWorkgroups(Math.ceil(capabilities.virtualEntryCount / 64));
+        pass.dispatchWorkgroups(Math.ceil(capabilities.residentSlots / 64));
         pass.end();
       }
     });

@@ -22,7 +22,7 @@ import {
   VSM_SELECTOR_WORD
 } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
 import { packVsmProjection } from "../../.test-dist/render/vsm/VsmProjection.js";
-import { VSM_ADMISSION_WGSL } from "../../.test-dist/shaders/vsm_admission.js";
+import { VSM_ADMISSION_WGSL, VSM_COMPACT_DEMAND_WORDS_WGSL } from "../../.test-dist/shaders/vsm_admission.js";
 import { VSM_SAMPLING_WGSL } from "../../.test-dist/shaders/vsm_sampling.js";
 import {
   VsmAllocatePagesPass,
@@ -223,6 +223,13 @@ ${SHADOW_TILE_QUERY_WGSL}
     }
     await allocate.preparePipelines();
     device.queue.writeBuffer(resources.requestedPages, 0, raw);
+    const initialActivity = new Uint32Array(profile.demandWordsBytes / 4);
+    for (let word = 0; word < raw.length; word++) if (raw[word]) initialActivity[4 + (word >>> 5)] |= 1 << (word & 31);
+    const initialList = [];
+    for (let word = 0; word < raw.length; word++) if (raw[word]) initialList.push(word);
+    initialActivity.set([Math.ceil(initialList.length / 64), 1, 1, initialList.length]);
+    initialActivity.set(initialList, 4 + Math.ceil(raw.length / 32));
+    device.queue.writeBuffer(resources.getBuffer("demandWords"), 0, initialActivity);
     device.queue.writeBuffer(resources.getBuffer("receiverPriority"), 0, scores);
     const table = new Uint32Array(profile.virtualEntryCount * 12);
     const metas = new Uint32Array(profile.residentSlots * 8);
@@ -256,7 +263,16 @@ ${SHADOW_TILE_QUERY_WGSL}
     }
     device.queue.writeBuffer(resources.pageTable, 0, table);
     device.queue.writeBuffer(resources.metaTable, 0, metas);
-    const encode = async (serial, abort = false, owner = resources, projection = frame) => {
+    const activeWordData = (bits) => {
+    const result = new Uint32Array(profile.demandWordsBytes / 4);
+    for (let word = 0; word < bits.length; word++) if (bits[word]) result[4 + (word >>> 5)] |= 1 << (word & 31);
+    const list = [];
+    for (let word = 0; word < bits.length; word++) if (bits[word]) list.push(word);
+    result.set([Math.ceil(list.length / 64), 1, 1, list.length]);
+    result.set(list, 4 + Math.ceil(bits.length / 32));
+    return result;
+  };
+  const encode = async (serial, abort = false, owner = resources, projection = frame) => {
       const graph = new FrameGraph("VSM quality contract/production admission");
       const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       const imported = (name, buffer) => graph.import_resource(name, { kind: "imported" }, buffer);
@@ -359,6 +375,12 @@ ${SHADOW_TILE_QUERY_WGSL}
     check((rejectedOwner[victimPage * 12 + 3] & 2) !== 0, "Revoked reverse owner published ready");
     device.queue.writeBuffer(resources.metaTable, victimSlot * 32 + 20, new Uint32Array([victimSlot]));
     const complete = await commitOnce();
+    const membership = new Uint32Array(await inspect(resources.getBuffer("descriptorMutations")));
+    const dirtyOffset = 4 + Math.ceil(profile.virtualEntryCount / 32);
+    for (let i = 0; i < workWords[1]; i++) {
+      const slot = workWords[5 + i * 8];
+      check((membership[dirtyOffset + (slot >>> 5)] & (1 << (slot & 31))) === 0, "Committed page retained dirty scheduler membership");
+    }
     for (let i = 0; i < workWords[1]; i++)
       check((complete[workWords[4 + i * 8] * 12 + 3] & 6) === 0, "Complete page stayed dirty");
     check(
@@ -442,6 +464,7 @@ ${SHADOW_TILE_QUERY_WGSL}
           }
       }
       device.queue.writeBuffer(bounded.requestedPages, 0, bits);
+      device.queue.writeBuffer(bounded.getBuffer("demandWords"), 0, activeWordData(bits));
       device.queue.writeBuffer(bounded.getBuffer("receiverPriority"), 0, weights);
       const rolledFrame = {
         ...frame,
@@ -465,8 +488,8 @@ ${SHADOW_TILE_QUERY_WGSL}
     // Exercise both capacity profiles and empty/under/full-pressure histogram
     // cutoffs independently, including two levels with overlapping receivers.
     const admissionPipelines = {};
-    for (const entry of ["histogram", "cutoff", "admit"])
-      admissionPipelines[entry] = await compile(VSM_ADMISSION_WGSL, entry);
+    for (const entry of ["compact_words", "histogram", "cutoff", "count_admitted", "prefix_admitted", "admit"])
+      admissionPipelines[entry] = await compile(entry === "compact_words" ? VSM_COMPACT_DEMAND_WORDS_WGSL : VSM_ADMISSION_WGSL, entry);
     for (const capacity of [125, 750])
       for (const count of [0, 7, capacity, capacity + 257]) {
         const constants = packVsmResidencyConstants({ resources, frame, generation: 7, frameSerial: 1 });
@@ -485,13 +508,21 @@ ${SHADOW_TILE_QUERY_WGSL}
           inputScores = make(weights.byteLength, storage, weights);
         const output = make(bits.byteLength, storage),
           statsBuffer = make(144, storage);
-        const bindings = [uniform, inputBits, inputScores, output, statsBuffer];
+        const scanBuffer = make(profile.demandScanBytes, storage);
+        const requestBuffer = make(profile.demandBytes, storage);
+        const indirectBuffer = make(64, storage);
+        const activity = make(profile.demandWordsBytes, storage | GPUBufferUsage.INDIRECT, activeWordData(bits));
+        const bindings = [uniform, inputBits, inputScores, output, statsBuffer, scanBuffer, requestBuffer, indirectBuffer, activity];
         const encoder = device.createCommandEncoder();
         const pass = encoder.beginComputePass();
-        for (const entry of ["histogram", "cutoff", "admit"]) {
+        for (const entry of ["compact_words", "histogram", "cutoff", "count_admitted", "prefix_admitted", "admit"]) {
           const pipeline = admissionPipelines[entry];
           const indices =
-            entry === "cutoff" ? [0, 4] : entry === "histogram" ? [0, 1, 2, 4] : [0, 1, 2, 3, 4];
+            entry === "compact_words" ? [0, 8] : entry === "cutoff" ? [0, 4]
+              : entry === "histogram" ? [0, 1, 2, 4, 8]
+              : entry === "count_admitted" ? [0, 1, 2, 4, 5, 8]
+              : entry === "prefix_admitted" ? [0, 4, 5, 6, 7, 8]
+              : [0, 1, 2, 3, 4, 5, 6, 8];
           pass.setPipeline(pipeline);
           pass.setBindGroup(
             0,
@@ -500,7 +531,8 @@ ${SHADOW_TILE_QUERY_WGSL}
               entries: indices.map((binding) => ({ binding, resource: { buffer: bindings[binding] } }))
             })
           );
-          pass.dispatchWorkgroups(entry === "histogram" ? Math.ceil(bits.length / 64) : 1);
+          if (["histogram", "count_admitted", "admit"].includes(entry)) pass.dispatchWorkgroupsIndirect(activity, 0);
+          else pass.dispatchWorkgroups(1);
         }
         pass.end();
         device.queue.submit([encoder.finish()]);
@@ -589,6 +621,12 @@ ${SHADOW_TILE_QUERY_WGSL}
         await command.gpuDone;
         const bits = new Uint32Array(await inspect(resources.requestedPages));
         const weights = new Uint32Array(await inspect(resources.getBuffer("receiverPriority")));
+        const active = new Uint32Array(await inspect(resources.getBuffer("demandWords")));
+        const expectedWords = [];
+        for (let word = 0; word < bits.length; word++) if (bits[word]) expectedWords.push(word);
+        check(active[3] === expectedWords.length && active[0] === Math.ceil(expectedWords.length / 64), "Active demand dispatch/count differs");
+        const listStart = 4 + Math.ceil(bits.length / 32);
+        check(expectedWords.every((word,index) => active[listStart+index] === word), "Active demand words not complete/sorted");
         const expectedBits = new Uint32Array(bits.length),
           expectedScores = new Uint32Array(weights.length);
         const set = (page, score) => {

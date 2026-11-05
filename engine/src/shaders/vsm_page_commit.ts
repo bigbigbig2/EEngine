@@ -65,6 +65,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   slot_meta.flags &= ~6u;
   slot_meta.reserved_0 = entry.reserved_0;
   slot_meta.dirty_since = 0u;
+  let dirty_offset = 4u + (arrayLength(&pages) + 31u) / 32u;
+  atomicAnd(&descriptor_mutations[dirty_offset + work.slot / 32u], ~(1u << (work.slot % 32u)));
   pages[work.virtual_page] = entry;
   vsm_mark_descriptor(work.virtual_page);
   metas[work.slot] = slot_meta;

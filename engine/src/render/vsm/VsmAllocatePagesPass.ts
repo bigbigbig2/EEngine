@@ -1,3 +1,4 @@
+import { VSM_RESIDENCY_INDIRECT } from "../../gpu/GpuVsmAdmissionAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
@@ -25,25 +26,25 @@ export interface VsmAllocatePagesInputs {
 type Stage =
   | "histogram"
   | "cutoff"
+  | "count_admitted"
+  | "prefix_admitted"
   | "admit"
-  | "count_words"
-  | "prefix_requests"
-  | "prefix_misses"
-  | "scatter"
   | "touch"
   | "collect_slots"
+  | "prefix_misses"
+  | "scatter_misses"
   | "allocate"
   | "publish_dirty";
 const STAGES: readonly Stage[] = [
   "histogram",
   "cutoff",
+  "count_admitted",
+  "prefix_admitted",
   "admit",
-  "count_words",
-  "prefix_requests",
-  "prefix_misses",
-  "scatter",
   "touch",
   "collect_slots",
+  "prefix_misses",
+  "scatter_misses",
   "allocate",
   "publish_dirty"
 ];
@@ -103,12 +104,10 @@ export class VsmAllocatePagesPass {
       code: VSM_ADMISSION_WGSL
     });
     for (const entryPoint of STAGES) {
-      const admissionStage = entryPoint === "histogram" || entryPoint === "cutoff" || entryPoint === "admit";
-      const scanStage =
-        entryPoint === "count_words" ||
-        entryPoint === "prefix_requests" ||
-        entryPoint === "prefix_misses" ||
-        entryPoint === "scatter";
+      const admissionStage = ["histogram", "cutoff", "count_admitted", "prefix_admitted", "admit"].includes(
+        entryPoint
+      );
+      const scanStage = ["prefix_misses", "scatter_misses"].includes(entryPoint);
       this.pipelines.set(
         entryPoint,
         new PreparedComputePipeline(device, {
@@ -121,13 +120,13 @@ export class VsmAllocatePagesPass {
     }
   }
 
-  private group(stage: Stage, resources: VsmResources, misses: boolean): GPUBindGroup {
+  private group(stage: Stage, resources: VsmResources): GPUBindGroup {
     let groups = this.bindings.get(resources);
     if (groups === undefined) {
       groups = new Map();
       this.bindings.set(resources, groups);
     }
-    const name = `${stage}/${misses ? "misses" : "requests"}`;
+    const name = stage;
     const prior = groups.get(name);
     if (prior !== undefined) {
       return prior;
@@ -140,44 +139,50 @@ export class VsmAllocatePagesPass {
       }
       entries.push({ binding, resource: { buffer } });
     };
-    const bits: VsmBufferKey = misses ? "missingPages" : "admittedPages";
-    if (stage === "histogram") {
-      bind(1, "requestedPages");
-      bind(2, "receiverPriority");
+    if (["histogram", "cutoff", "count_admitted", "prefix_admitted", "admit"].includes(stage)) {
       bind(4, "admissionStatistics");
-    } else if (stage === "cutoff") {
-      bind(4, "admissionStatistics");
-    } else if (stage === "admit") {
-      bind(1, "requestedPages");
-      bind(2, "receiverPriority");
-      bind(3, "admittedPages");
-      bind(4, "admissionStatistics");
-    } else if (stage === "count_words" || stage === "scatter") {
-      bind(1, bits);
-      bind(2, "demandScan");
-      if (stage === "scatter") {
-        bind(3, "demand");
+      if (stage !== "cutoff") {
+        bind(8, "demandWords");
       }
-    } else if (stage === "prefix_requests" || stage === "prefix_misses") {
-      bind(2, "demandScan");
-      if (stage === "prefix_requests") {
-        bind(3, "demand");
+      if (stage === "histogram" || stage === "count_admitted" || stage === "admit") {
+        bind(1, "requestedPages");
+        bind(2, "receiverPriority");
       }
-      bind(4, "demandIndirect");
+      if (stage === "admit") {
+        bind(3, "admittedPages");
+      }
+      if (stage === "count_admitted" || stage === "prefix_admitted" || stage === "admit") {
+        bind(5, "demandScan");
+      }
+      if (stage === "prefix_admitted" || stage === "admit") {
+        bind(6, "demand");
+      }
+      if (stage === "prefix_admitted") {
+        bind(7, "demandIndirect");
+      }
+    } else if (stage === "prefix_misses" || stage === "scatter_misses") {
+      bind(2, "demandScan");
+      bind(3, "demand");
+      if (stage === "scatter_misses") {
+        bind(1, "missingPages");
+      }
+      if (stage === "prefix_misses") {
+        bind(4, "demandIndirect");
+      }
     } else if (stage === "touch") {
-      bind(2, "missingPages");
       bind(3, "demand");
       bind(4, "pageTable");
       bind(5, "metaTable");
       bind(8, "overflowCounters");
       bind(9, "contentVersion");
       bind(11, "descriptorMutations");
+      bind(10, "demandScan");
     } else if (stage === "collect_slots") {
       bind(1, "admittedPages");
       bind(5, "metaTable");
       bind(7, "slotCandidates");
     } else if (stage === "allocate") {
-      bind(3, "demand");
+      bind(2, "missingPages");
       bind(4, "pageTable");
       bind(5, "metaTable");
       bind(7, "slotCandidates");
@@ -191,6 +196,8 @@ export class VsmAllocatePagesPass {
       bind(5, "metaTable");
       bind(6, "allocation");
       bind(8, "overflowCounters");
+      bind(11, "descriptorMutations");
+      bind(12, "demandIndirect");
     }
     const group = this.device.createBindGroup({
       label: `VSM/${name}`,
@@ -216,6 +223,7 @@ export class VsmAllocatePagesPass {
       "metaTable",
       "demand",
       "missingPages",
+      "demandWords",
       "demandScan",
       "demandIndirect",
       "slotCandidates",
@@ -246,37 +254,34 @@ export class VsmAllocatePagesPass {
           0,
           VSM_RESIDENCY_CONSTANT_BYTES
         );
-        command.clearBuffer(owner.missingPages!);
         command.clearBuffer(owner.getBuffer("admissionStatistics")!);
         command.clearBuffer(owner.overflowCounters!, 0, 16);
-        const wordGroups = Math.ceil(Math.ceil(owner.capabilities.virtualEntryCount / 32) / 64);
-        const pass = beginNativeComputePass(command, 198, { label: "VSM/complete demand and ordered residency" });
-        const encode = (stage: Stage, misses: boolean, indirect = false) => {
+        const pass = beginNativeComputePass(command, 198, {
+          label: "VSM/complete demand and ordered residency"
+        });
+        const encode = (stage: Stage, groups = 1, indirectOffset?: number, active = false) => {
           pass.setPipeline(this.pipelines.get(stage)!.requirePrepared());
-          pass.setBindGroup(0, this.group(stage, owner, misses));
-          if (indirect) {
-            pass.dispatchWorkgroupsIndirect(owner.demandIndirect!, 0);
-          } else {
-            pass.dispatchWorkgroups(
-              stage === "count_words" || stage === "scatter" || stage === "histogram" ? wordGroups : 1
+          pass.setBindGroup(0, this.group(stage, owner));
+          if (indirectOffset !== undefined) {
+            pass.dispatchWorkgroupsIndirect(
+              active ? owner.getBuffer("demandWords")! : owner.demandIndirect!,
+              indirectOffset
             );
+          } else {
+            pass.dispatchWorkgroups(groups);
           }
         };
-        encode("histogram", false);
-        encode("cutoff", false);
-        encode("admit", false);
-        encode("count_words", false);
-        encode("prefix_requests", false);
-        encode("scatter", false);
-        encode("touch", false, true);
-        encode("collect_slots", false);
-        // Reuse request records after touch. The admitted bitset protects all
-        // accepted hits; separate statistics preserve complete raw fine counts.
-        encode("count_words", true);
-        encode("prefix_misses", true);
-        encode("scatter", true);
-        encode("allocate", true, true);
-        encode("publish_dirty", false);
+        encode("histogram", 1, 0, true);
+        encode("cutoff");
+        encode("count_admitted", 1, 0, true);
+        encode("prefix_admitted");
+        encode("admit", 1, 0, true);
+        encode("touch", 1, VSM_RESIDENCY_INDIRECT.requests);
+        encode("prefix_misses");
+        encode("collect_slots", 1, VSM_RESIDENCY_INDIRECT.collectSlots);
+        encode("scatter_misses", 1, VSM_RESIDENCY_INDIRECT.requests);
+        encode("allocate", 1, VSM_RESIDENCY_INDIRECT.misses);
+        encode("publish_dirty");
         pass.end();
       }
     );

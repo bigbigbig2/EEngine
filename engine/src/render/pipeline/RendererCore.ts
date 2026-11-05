@@ -1523,7 +1523,9 @@ export class Renderer {
         this._environmentRuntime !== null,
         reflectionProfile,
         this.recordImageBatch,
-        this._surfelGiSettings.enabled
+        this._surfelGiSettings.enabled,
+        true,
+        this._vsmSettings.filterMode
       );
       await this.imagePreparationTail;
       await this.drainImagePreparation();
@@ -2679,6 +2681,7 @@ export class Renderer {
     // Resolve pending material edits before deciding whether any lit receiver
     // still exists. The second readiness check includes the resulting profile.
     runtime.nativeMaterials!.setSurfelGiEnabled(this._surfelGiSettings.enabled);
+    runtime.nativeMaterials!.setVsmFilterProfile(this._vsmSettings.filterMode);
     const pipelinesReady = this.canPreparePipelines(runtime, scene, state, world);
     if (!runtime.nativeMaterials!.canPrepareFrame()) {
       this._lastFrameDeferral = "publication-ready";

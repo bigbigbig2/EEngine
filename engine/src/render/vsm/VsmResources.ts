@@ -1,7 +1,7 @@
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import type { VsmCapabilities } from "./VsmCapabilities.js";
 import { VSM_RASTER_STATUS_BYTES, VSM_RASTER_STATUS_LIVE_BYTES } from "../../gpu/GpuVsmGeometryAbi.js";
-import { VSM_ADMISSION_ABI } from "../../gpu/GpuVsmAdmissionAbi.js";
+import { VSM_ADMISSION_ABI, VSM_RESIDENCY_INDIRECT } from "../../gpu/GpuVsmAdmissionAbi.js";
 
 export type VsmBufferKey =
   | "pageTable"
@@ -17,6 +17,7 @@ export type VsmBufferKey =
   | "admittedPages"
   | "admissionStatistics"
   | "missingPages"
+  | "demandWords"
   | "demandScan"
   | "demandIndirect"
   | "slotCandidates"
@@ -108,7 +109,7 @@ export class VsmResources {
     );
     this.createBuffer(
       "descriptorMutations",
-      16 + capabilities.requestedPagesBytes,
+      16 + capabilities.requestedPagesBytes + Math.ceil(capabilities.residentSlots / 32) * 4,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     );
     this.createBuffer(
@@ -147,13 +148,18 @@ export class VsmResources {
       VSM_PROJECTION_CONSTANT_BYTES,
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     );
-    for (const key of ["requestedPages", "admittedPages", "missingPages"] as const) {
+    for (const key of ["requestedPages", "admittedPages"] as const) {
       this.createBuffer(
         key,
         capabilities.requestedPagesBytes,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       );
     }
+    this.createBuffer(
+      "missingPages",
+      capabilities.demandCapacity * 16,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    );
     this.createBuffer(
       "receiverPriority",
       capabilities.receiverPriorityBytes,
@@ -165,13 +171,18 @@ export class VsmResources {
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     );
     this.createBuffer(
+      "demandWords",
+      capabilities.demandWordsBytes,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+    );
+    this.createBuffer(
       "demandScan",
       capabilities.demandScanBytes,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     );
     this.createBuffer(
       "demandIndirect",
-      16,
+      VSM_RESIDENCY_INDIRECT.byteLength,
       GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
     );
     this.createBuffer(

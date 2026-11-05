@@ -308,7 +308,8 @@ export async function authoredTexture(semantic, texel, extent = 16) {
 export async function runNativeSurfaceProductionGpuOracle(
   _device,
   productGeometry = false,
-  authoredEnvironment = false
+  authoredEnvironment = false,
+  filterPerformance = false
 ) {
   const { installDungeonGpuAudit } = await import("../../../validation/tools/dungeon-gpu-audit.mjs");
   installDungeonGpuAudit();
@@ -717,6 +718,16 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
     await tick();
     const first = await inspect();
+    if (filterPerformance) {
+      renderer.resize(1920, 1080);
+      camera.aspect = 1920 / 1080;
+      await tick();
+      await inspect();
+      const { compareNativeVsmFilters } = await import("./vsm-native-filter-performance.mjs");
+      return await compareNativeVsmFilters(device, actualFrame,
+        renderer.graphics.render_world.runtime(scene).nativeMaterials.active.sources,
+        renderer.graphics.appearance_programs);
+    }
     if (productGeometry === "multi") {
       const world = renderer.graphics.render_world.runtime(scene);
       // Exercise actual scheduler IO/staging and ordinary frame publication.
@@ -1454,6 +1465,15 @@ export async function runNativeSurfaceProductionGpuOracle(
       const words = new Uint32Array(filterReadback.getMappedRange()),
         floats = new Float32Array(words.buffer);
       const effectiveMode = effectiveVsmFilterMode(renderer.vsmSettings);
+      const publication = renderer.graphics.render_world.runtime(scene).nativeMaterials.active.publication;
+      for (const program of new Set(publication.bins.map(bin => bin.programIndex))) {
+        const source = publication.descriptor(program).source;
+        const begin = source.indexOf("fn vsm_sample_query(");
+        if (begin < 0) continue;
+        const body = source.slice(begin, source.indexOf("var<private> vsm_visibility_qualified", begin));
+        check(!body.includes("vsm_constants.control.z"), "Native filter remained runtime dynamic");
+        check(body.includes("vsm_search_for_blockers") === (effectiveMode === "soft-pcss"), "Wrong native filter publication");
+      }
       check(
         words[VSM_CONTROL_WORD + 2] === VSM_FILTER_MODES[effectiveMode],
         "Cached graph retained the old VSM filter mode"
@@ -1781,3 +1801,5 @@ export async function runNativeSurfaceAuthoredIblProductionGpuOracle(device) {
 export async function runNativeSurfaceMultiProductProductionGpuOracle(device) {
   return runNativeSurfaceProductionGpuOracle(device, "multi");
 }
+
+export const runVsmFilterPerformanceGpuOracle = (device) => runNativeSurfaceProductionGpuOracle(device, false, false, true);

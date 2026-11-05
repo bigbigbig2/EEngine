@@ -1,3 +1,4 @@
+import type { VsmFilterMode } from "./GpuVsmFilterAbi.js";
 import type { SssrProfile } from "../render/reflections/SssrAbi.js";
 import { DEFAULT_INSTANCE_SHADOW_FLAGS } from "../core/InstanceShadowSemantics.js";
 import { validateGeometryProductSceneWorkLimits } from "../assets/geometry-product/GeometryProductWorkload.js";
@@ -474,7 +475,8 @@ export class GpuRenderWorld {
       ) => "recorded" | "needs-drain" | void
     ) => Promise<void>,
     surfelGi = false,
-    localLights = true
+    localLights = true,
+    vsmFilter: VsmFilterMode = "stable-pcf"
   ): Promise<void> {
     const preparation = this.nativePreparation.get(handle);
     if (preparation === undefined || preparation.command !== command || command.closed) {
@@ -492,7 +494,8 @@ export class GpuRenderWorld {
         physicalSun,
         reflectionProfile,
         surfelGi,
-        localLights
+        localLights,
+        vsmFilter
       );
       const publication = preparation.publication;
       this.nativeMaterialOwners.add(publication);

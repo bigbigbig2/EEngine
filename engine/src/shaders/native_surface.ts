@@ -23,6 +23,7 @@ import {
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
 } from "../gpu/FinalPixelAbi.js";
 import { nativeTemporalSeedWgsl, nativeResponseWgsl } from "./native_temporal_seed.js";
+import type { VsmFilterMode } from "../gpu/GpuVsmFilterAbi.js";
 import { vsmSamplingWgsl, vsmFilterNoiseWgsl } from "./vsm_sampling.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native_environment_brdf.js";
@@ -46,6 +47,7 @@ export interface NativeSurfaceShaderProfile {
   readonly unlit: boolean;
   readonly reactive: boolean;
   readonly physicalSun?: boolean;
+  readonly vsmFilter?: VsmFilterMode;
   readonly costSlice?: NativeSurfaceCostSlice;
   /** Production Final Pixel profile; smaller profiles serve isolated fixtures. */
   readonly finalPixel?: boolean;
@@ -366,7 +368,7 @@ export function nativeSurfaceWgsl(
       : ""
     : /* wgsl */ `
 ${localLighting.source}
-${vsmSamplingWgsl(true)}
+${vsmSamplingWgsl(true, profile.vsmFilter ?? "stable-pcf")}
 ${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(costSlice === "G" || costSlice === "K") : ""}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}

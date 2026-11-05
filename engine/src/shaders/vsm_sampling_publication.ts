@@ -58,7 +58,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if atomicLoad(&mutations[0]) == 0u { vsm_publish_descriptor(id.x); }
   } else {
     let word = id.x + 4u;
-    if word >= arrayLength(&mutations) { return; }
+    let words = (min(${VSM_MAX_CLIP_LEVELS}u, constants.control.x) *
+      vsm_sampling_entries_per_clip(max(1u, constants.dimensions.x)) + 31u) / 32u;
+    if id.x >= words { return; }
     var bits = atomicExchange(&mutations[word], 0u);
     while bits != 0u {
       let bit = firstTrailingBit(bits);

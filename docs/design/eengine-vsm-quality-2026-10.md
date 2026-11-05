@@ -3,6 +3,11 @@ id: eengine-vsm-quality-2026-10
 state: current
 verifies:
   files:
+    - engine/src/gpu/GpuVsmAdmissionAbi.ts
+    - engine/src/shaders/vsm_admission.ts
+    - engine/src/shaders/vsm_allocate_pages.ts
+    - engine/src/shaders/vsm_demand_scan.ts
+    - engine/src/shaders/vsm_receiver_demand.ts
     - engine/src/gpu/GpuVsmProjectionAbi.ts
     - engine/src/gpu/GpuVsmGeometryAbi.ts
     - engine/src/gpu/FinalPixelAbi.ts
@@ -23,6 +28,42 @@ verifies:
 ---
 
 # Directional VSM：源算法对齐与硬件光栅重构
+
+## 2026-11-05：过滤 profile 与实际需求驱动
+
+本轮不改选级、过滤核/采样数量、coarse安全覆盖、收益分层、稳定页键排序、dirty budget、
+最老页防饥饿、完整raster commit或Temporal质量。源码基线 `ca994897`。
+
+- Native filter mode是代码profile：point、stable-pcf、soft-pcss进入现有Native候选snapshot；
+  WGSL source自然进入AppearanceProgramRegistry完整identity。mode变更异步准备并随frame submit
+  原子切换；abort保留旧active和可重试candidate。bias/lightSize/transition仍是数值，
+  不做笛卡尔积特化。PCSS保留8 blocker、8 spiral、无blocker和有界PCF fallback。
+- receiver原bitset去重atomic返回旧word，首次非零才标记活动word摘要；结束时按页键顺序压紧
+  活动word，下一帧按该列表并行reset实际请求/score/admitted。每frame只clear摘要/小统计，
+  不clear完整priority；多View accumulate保留union且每次重建sorted list；abort不执行GPU写。
+- histogram/count/admit只间接遍历活动word，直接输出coarse-first且fine页键递增的准入请求。
+  touch融合hit/miss计数；miss prefix/scatter只遍历已准入请求，删除第二次全域bitset扫描。
+  collect_slots只在存在miss时派发，保free-first/unvisited-next/cold优先和coarse分区。
+- dirty membership位图附着原descriptorMutations尾段；allocation/caster dirty置位，完整commit/
+  roll撤销清位。publish_dirty只解析dirty槽位，保原tier、oldest与稳定slot序；commit按选中数量
+  间接派发。clip滚动撤销遍历physical slot而非virtual page，唯一reverse owner检查保留。
+- bounded resident request存储替代virtual-domain存储，容量保全部coarse plane；没有截断需求。
+  采样descriptor初始化/后续mutation发布及FinalLighting完整copy保原owner，不引入第二cache。
+
+Cost Card（默认10clip、4096atlas）：请求storage由virtual pages×16收紧为
+`(residentSlots + clipLevels×16)×16 + 16`；另有同容量miss records和vec4 scan，
+活动word约5.2KiB、dirty membership约396B。16clip对比实际buffers净减少约0.83MiB（64MiB atlas）
+或0.94MiB（16MiB atlas），atlas不变。receiver新增每个首次非零word一次global atomicOr；
+其余receiver sample/score与全部filter samples不变。新增reset/compact各1 dispatch，residency
+13→11 dispatch；零请求阶段可0-group，slot collect无miss不运行；最大domain只扫描1-bit/word
+摘要（16clip为65个u32）及dirty-slot摘要，不让GPU工作跟virtual capacity同比增长。
+Ideal/expected/worst：0/50/100%活动word时histogram/count/admit分别处理0/半数/全部word；
+miss按实际准入规模且不超过容量。新增小摘要与排序前缀是固定税；稀疏16MiB可接近持平或小幅
+回退，不能由结构推断总性能。break-even与实际成本由既有执行记录末尾实测给出。
+
+未选：receiver直接全局append ticket（热点/顺序不稳定）、atomic任意页到达序分配（改变tie
+语义）、新manager/history/proof、每种numeric setting生成pipeline、减samples、缩场景换性能。
+原Timberdoodle/Bevy来源profile保持；本地调度/布局适配而非新算法port。
 
 ## 2026-11-03：chunk 内调度优化 Cost Card
 

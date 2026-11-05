@@ -111,6 +111,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     pass.end();
     encoder.copyBufferToBuffer(scoreOutput, 0, readback, requested.size, scoreOutput.size);
   };
+  const activeWords = device.createBuffer({ size: 16 + Math.ceil(requested.size / 4 / 32) * 4 + requested.size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   const cases = [];
   try {
     // Use the production fragment unchanged, then inject 1/0 attempt limits
@@ -126,6 +127,7 @@ const VSM_INVALID_SLOT: u32 = 0xffffffffu;
 @group(0) @binding(1) var<storage, read> input_pages: array<vec2u>;
 @group(0) @binding(4) var<storage, read_write> requested: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read_write> receiver_priority: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read_write> demand_words: array<atomic<u32>>;
 ${fragment}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u,
@@ -151,11 +153,13 @@ fn main(@builtin(global_invocation_id) id: vec3u,
           { binding: 1, resource: { buffer: input } },
           { binding: 4, resource: { buffer: requested } },
           { binding: 8, resource: { buffer: priorities } },
+          { binding: 9, resource: { buffer: activeWords } },
         ],
       });
       for (let repeat = 0; repeat < 3; repeat++) {
         const encoder = device.createCommandEncoder();
         encoder.clearBuffer(requested);
+        encoder.clearBuffer(activeWords);
         encoder.clearBuffer(priorities);
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipeline);
@@ -195,6 +199,7 @@ fn main(@builtin(global_invocation_id) id: vec3u,
 const VSM_INVALID_SLOT: u32 = 0xffffffffu;
 @group(0) @binding(4) var<storage, read_write> requested: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read_write> receiver_priority: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read_write> demand_words: array<atomic<u32>>;
 ${VSM_RECEIVER_AGGREGATION_WGSL}
 @compute @workgroup_size(64)
 fn main(@builtin(local_invocation_index) lane: u32) { publish_receiver_pages(vec2u(VSM_INVALID_SLOT), lane); }
@@ -209,6 +214,7 @@ fn main(@builtin(local_invocation_index) lane: u32) { publish_receiver_pages(vec
       entries: [
         { binding: 4, resource: { buffer: requested } },
         { binding: 8, resource: { buffer: priorities } },
+        { binding: 9, resource: { buffer: activeWords } },
       ],
     });
     const encoder = device.createCommandEncoder();
@@ -227,6 +233,7 @@ fn main(@builtin(local_invocation_index) lane: u32) { publish_receiver_pages(vec
       throw new Error("Empty reset retained requests");
     readback.unmap();
   } finally {
+    activeWords.destroy();
     if (readback.mapState === "mapped") readback.unmap();
     readback.destroy();
     requested.destroy();

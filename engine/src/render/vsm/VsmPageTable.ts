@@ -66,6 +66,7 @@ export class VsmPageTable {
       this.resources.getBuffer("admissionStatistics"),
       this.resources.missingPages,
       this.resources.demandScan,
+      this.resources.getBuffer("demandWords"),
       this.resources.demandIndirect,
       this.resources.slotCandidates
     ]) {

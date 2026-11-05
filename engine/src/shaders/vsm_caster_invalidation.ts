@@ -62,6 +62,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if ((slot_meta.flags & 2u) == 0u) {
       metas[id.x].dirty_since = constants.control.z;
     }
+    let dirty_offset = 4u + (arrayLength(&pages) + 31u) / 32u;
+    atomicOr(&descriptor_mutations[dirty_offset + id.x / 32u], 1u << (id.x % 32u));
     vsm_mark_descriptor(slot_meta.virtual_page);
     pages[slot_meta.virtual_page].flags = (entry.flags | 2u) & ~4u;
     metas[id.x].flags = (slot_meta.flags | 2u) & ~4u;

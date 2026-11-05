@@ -1,3 +1,4 @@
+import { VSM_RESIDENCY_INDIRECT } from "../gpu/GpuVsmAdmissionAbi.js";
 import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 
@@ -49,15 +50,16 @@ struct Candidates {
 };
 @group(0) @binding(0) var<uniform> constants: Constants;
 @group(0) @binding(1) var<storage, read> requested: array<u32>;
-@group(0) @binding(2) var<storage, read_write> missing: array<atomic<u32>>;
-@group(0) @binding(3) var<storage, read> requests: Requests;
+@group(0) @binding(2) var<storage, read> missing: array<Request>;
+@group(0) @binding(3) var<storage, read_write> requests: Requests;
 @group(0) @binding(4) var<storage, read_write> pages: array<VsmPageEntry>;
 @group(0) @binding(5) var<storage, read_write> metas: array<VsmMetaEntry>;
 @group(0) @binding(6) var<storage, read_write> allocation: Allocation;
 @group(0) @binding(7) var<storage, read_write> candidates: Candidates;
 @group(0) @binding(8) var<storage, read_write> telemetry: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> content: array<atomic<u32>>;
-@group(0) @binding(10) var<storage, read> scan: array<vec2u>;
+@group(0) @binding(10) var<storage, read_write> scan: array<vec4u>;
+@group(0) @binding(12) var<storage, read_write> indirect: array<u32>;
 var<workgroup> prefix: array<vec4u, 64>;
 var<workgroup> oldest_slot: u32;
 
@@ -79,34 +81,50 @@ fn is_requested(page: u32) -> bool {
   return page < constants.dimensions.z && (requested[page / 32u] & (1u << (page % 32u))) != 0u;
 }
 @group(0) @binding(11) var<storage, read_write> descriptor_mutations: array<atomic<u32>>;
+fn dirty_word_offset() -> u32 { return 4u + (constants.dimensions.z + 31u) / 32u; }
+fn mark_dirty_slot(slot: u32) {
+  atomicOr(&descriptor_mutations[dirty_word_offset() + slot / 32u], 1u << (slot % 32u));
+}
 fn vsm_mark_descriptor(page: u32) {
   atomicOr(&descriptor_mutations[4u + page / 32u], 1u << (page % 32u));
 }
 @compute @workgroup_size(64)
-fn touch(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= requests.written) {
-    return;
+fn touch(@builtin(global_invocation_id) id: vec3u,
+  @builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3u) {
+  var missing_count = vec4u(0u);
+  if (id.x < requests.written) {
+    let request = requests.records[id.x];
+    let entry = pages[request.virtual_page];
+    let slot = entry.slot_y * constants.dimensions.y + entry.slot_x;
+    let mapped = (entry.flags & 9u) == 9u && slot < constants.control.z;
+    if (mapped && metas[slot].virtual_page == request.virtual_page &&
+        (metas[slot].flags & 9u) == 9u && metas[slot].generation == constants.control.x &&
+        metas[slot].owner == slot && metas[slot].mip == entry.mip &&
+        vsm_key_matches(entry, request.world, constants.identity) && entry.generation == constants.control.x) {
+      requests.records[id.x].slot = slot;
+      metas[slot].last_visited = constants.dimensions.w;
+      atomicAdd(&telemetry[2], 1u);
+    } else {
+      if (mapped && metas[slot].virtual_page == request.virtual_page) {
+        metas[slot].flags = 0u;
+        atomicStore(&content[1], 1u);
+      }
+      pages[request.virtual_page].flags = 0u;
+      vsm_mark_descriptor(request.virtual_page);
+    }
+    if (requests.records[id.x].slot == VSM_INVALID_SLOT) {
+      let coarse = id.x < requests.written - requests.fine_count;
+      missing_count = select(vec4u(0u, 1u, 0u, 0u), vec4u(1u, 0u, 0u, 0u), coarse);
+    }
   }
-  let request = requests.records[id.x];
-  var entry = pages[request.virtual_page];
-  let slot = entry.slot_y * constants.dimensions.y + entry.slot_x;
-  let mapped = (entry.flags & 9u) == 9u && slot < constants.control.z;
-  if (mapped && metas[slot].virtual_page == request.virtual_page &&
-      (metas[slot].flags & 9u) == 9u && metas[slot].generation == constants.control.x &&
-      metas[slot].owner == slot && metas[slot].mip == entry.mip &&
-      vsm_key_matches(entry, request.world, constants.identity) && entry.generation == constants.control.x) {
-    metas[slot].last_visited = constants.dimensions.w;
-    atomicAdd(&telemetry[2], 1u);
-    return;
-  }
-  if (mapped && metas[slot].virtual_page == request.virtual_page) {
-    metas[slot].flags = 0u;
-    atomicStore(&content[1], 1u);
-  }
-  pages[request.virtual_page].flags = 0u;
-  vsm_mark_descriptor(request.virtual_page);
-  atomicOr(&missing[request.virtual_page / 32u], 1u << (request.virtual_page % 32u));
+  let words = (constants.dimensions.z + 31u) / 32u;
+  let groups = (words + 63u) / 64u;
+  let offset = words + groups * 2u + 1u;
+  let base = scan_lanes(lane, missing_count);
+  if (id.x < requests.written) { scan[offset + id.x] = base; }
+  if (lane == 63u) { scan[offset + constants.control.y + group.x] = base + missing_count; }
 }
+
 fn slot_class(slot: u32) -> u32 {
   let slot_meta = metas[slot];
   let coarse = slot < constants.identity.z;
@@ -192,7 +210,7 @@ fn allocate(@builtin(global_invocation_id) id: vec3u) {
     }
     return;
   }
-  let request = requests.records[id.x];
+  let request = missing[id.x];
   let slot = candidates.indices[select(constants.control.z + ordinal, ordinal, coarse)];
   let old_meta = metas[slot];
   if ((old_meta.flags & 9u) == 9u && old_meta.virtual_page < constants.dimensions.z) {
@@ -209,6 +227,7 @@ fn allocate(@builtin(global_invocation_id) id: vec3u) {
   pages[request.virtual_page] = VsmPageEntry(slot % constants.dimensions.y,
     slot / constants.dimensions.y, coordinate.y, flags, constants.control.x,
     5u, 0u, constants.identity.x, request.world.x, request.world.y, constants.identity.y, 0u);
+  mark_dirty_slot(slot);
   metas[slot] = VsmMetaEntry(request.virtual_page, coordinate.y, constants.dimensions.w,
     flags, constants.control.x, slot, 0u, constants.dimensions.w);
   atomicStore(&content[1], 1u);
@@ -239,21 +258,30 @@ fn dirty_tier(slot: u32) -> u32 {
 }
 @compute @workgroup_size(64)
 fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
-  let span = (constants.control.z + 63u) / 64u;
+  let words = (constants.control.z + 31u) / 32u;
+  let span = (words + 63u) / 64u;
   let begin = lane * span;
-  let end = min(begin + span, constants.control.z);
+  let end = min(begin + span, words);
 
   // One oldest dirty page is guaranteed service independently of current
   // demand. Continuous re-invalidation of low slots cannot starve the backlog.
   // dirty_since is dirty-since frame serial, set on the clean -> dirty edge.
   var oldest = vec2u(0xffffffffu);
-  for (var slot = begin; slot < end; slot++) {
-    if (dirty_tier(slot) >= 3u) {
-      continue;
-    }
-    let age = metas[slot].dirty_since;
-    if (age < oldest.x || (age == oldest.x && slot < oldest.y)) {
-      oldest = vec2u(age, slot);
+  for (var word = begin; word < end; word++) {
+    var dirty_bits = atomicLoad(&descriptor_mutations[dirty_word_offset() + word]);
+    while (dirty_bits != 0u) {
+      let bit = firstTrailingBit(dirty_bits);
+      dirty_bits &= dirty_bits - 1u;
+      let slot = word * 32u + bit;
+      if (slot >= constants.control.z) { continue; }
+
+      if (dirty_tier(slot) >= 3u) {
+        continue;
+      }
+      let age = metas[slot].dirty_since;
+      if (age < oldest.x || (age == oldest.x && slot < oldest.y)) {
+        oldest = vec2u(age, slot);
+      }
     }
   }
   prefix[lane] = vec4u(oldest, 0u, 0u);
@@ -275,10 +303,18 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
   let reserved = select(0u, 1u, oldest_selected != 0xffffffffu);
 
   var counts = vec4u(0u);
-  for (var slot = begin; slot < end; slot++) {
-    let tier = dirty_tier(slot);
-    if (tier < 3u && slot != oldest_selected) {
-      counts[tier]++;
+  for (var word = begin; word < end; word++) {
+    var dirty_bits = atomicLoad(&descriptor_mutations[dirty_word_offset() + word]);
+    while (dirty_bits != 0u) {
+      let bit = firstTrailingBit(dirty_bits);
+      dirty_bits &= dirty_bits - 1u;
+      let slot = word * 32u + bit;
+      if (slot >= constants.control.z) { continue; }
+
+      let tier = dirty_tier(slot);
+      if (tier < 3u && slot != oldest_selected) {
+        counts[tier]++;
+      }
     }
   }
 
@@ -298,6 +334,9 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
     allocation.written = total_selected;
     allocation.overflow = 0u;
     allocation.generation = constants.control.x;
+    indirect[${VSM_RESIDENCY_INDIRECT.dirtyCommit / 4}] = (total_selected + 63u) / 64u;
+    indirect[${VSM_RESIDENCY_INDIRECT.dirtyCommit / 4 + 1}] = 1u;
+    indirect[${VSM_RESIDENCY_INDIRECT.dirtyCommit / 4 + 2}] = 1u;
     atomicStore(&telemetry[7], total_dirty - total_selected);
   }
 
@@ -305,43 +344,52 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
   var at1 = reserved + take0 + base.y;
   var at2 = reserved + take0 + take1 + base.z;
 
-  for (var slot = begin; slot < end; slot++) {
-    let tier = dirty_tier(slot);
-    let slot_meta = metas[slot];
-    if (tier >= 3u) {
-      if ((slot_meta.flags & 4u) != 0u) {
+  for (var word = begin; word < end; word++) {
+    var dirty_bits = atomicLoad(&descriptor_mutations[dirty_word_offset() + word]);
+    while (dirty_bits != 0u) {
+      let bit = firstTrailingBit(dirty_bits);
+      dirty_bits &= dirty_bits - 1u;
+      let slot = word * 32u + bit;
+      if (slot >= constants.control.z) { continue; }
+
+      let tier = dirty_tier(slot);
+      let slot_meta = metas[slot];
+      if (tier >= 3u) {
+        atomicAnd(&descriptor_mutations[dirty_word_offset() + slot / 32u], ~(1u << (slot % 32u)));
+        if ((slot_meta.flags & 4u) != 0u) {
+          metas[slot].flags = slot_meta.flags & ~4u;
+        }
+        continue;
+      }
+      var entry = pages[slot_meta.virtual_page];
+      var selected = slot == oldest_selected;
+      var at = 0u;
+      if (!selected && tier == 0u && at0 < reserved + take0) {
+        at = at0;
+        at0++;
+        selected = true;
+      } else if (!selected && tier == 1u && at1 < reserved + take0 + take1) {
+        at = at1;
+        at1++;
+        selected = true;
+      } else if (!selected && tier == 2u && at2 < total_selected) {
+        at = at2;
+        at2++;
+        selected = true;
+      }
+      if (slot_meta.dirty_since == 0u) {
+        metas[slot].dirty_since = constants.dimensions.w;
+      }
+
+      if (selected) {
+        pages[slot_meta.virtual_page].flags = entry.flags | 4u;
+        metas[slot].flags = slot_meta.flags | 4u;
+        allocation.records[at] = PageWork(slot_meta.virtual_page, slot, tier, constants.control.x,
+        entry.flags | 4u, 5u, vec2i(entry.world_x, entry.world_y));
+      } else {
+        pages[slot_meta.virtual_page].flags = entry.flags & ~4u;
         metas[slot].flags = slot_meta.flags & ~4u;
       }
-      continue;
-    }
-    var entry = pages[slot_meta.virtual_page];
-    var selected = slot == oldest_selected;
-    var at = 0u;
-    if (!selected && tier == 0u && at0 < reserved + take0) {
-      at = at0;
-      at0++;
-      selected = true;
-    } else if (!selected && tier == 1u && at1 < reserved + take0 + take1) {
-      at = at1;
-      at1++;
-      selected = true;
-    } else if (!selected && tier == 2u && at2 < total_selected) {
-      at = at2;
-      at2++;
-      selected = true;
-    }
-    if (slot_meta.dirty_since == 0u) {
-      metas[slot].dirty_since = constants.dimensions.w;
-    }
-
-    if (selected) {
-      pages[slot_meta.virtual_page].flags = entry.flags | 4u;
-      metas[slot].flags = slot_meta.flags | 4u;
-      allocation.records[at] = PageWork(slot_meta.virtual_page, slot, tier, constants.control.x,
-        entry.flags | 4u, 5u, vec2i(entry.world_x, entry.world_y));
-    } else {
-      pages[slot_meta.virtual_page].flags = entry.flags & ~4u;
-      metas[slot].flags = slot_meta.flags & ~4u;
     }
   }
 }
