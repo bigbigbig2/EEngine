@@ -9,9 +9,9 @@ import {
 } from "../../gpu/ResourceAccounting.js";
 import { sssrClassifyWgsl } from "../../shaders/sssr_classify.js";
 import { SSSR_INTERSECT_WGSL } from "../../shaders/sssr_intersect.js";
-import { SSSR_REPROJECT_WGSL } from "../../shaders/sssr_reproject.js";
-import { SSSR_PREFILTER_WGSL } from "../../shaders/sssr_prefilter.js";
-import { SSSR_RESOLVE_TEMPORAL_WGSL } from "../../shaders/sssr_resolve_temporal.js";
+import { SSSR_WORK_PREPARE_WGSL } from "../../shaders/sssr_work_prepare.js";
+import { SSSR_TEMPORAL_WGSL } from "../../shaders/sssr_temporal.js";
+import { SSSR_SPATIAL_WGSL } from "../../shaders/sssr_spatial.js";
 import { SSSR_FINISH_WGSL } from "../../shaders/sssr_composite.js";
 import {
   SSSR_DEPTH_COPY_WGSL,
@@ -25,6 +25,7 @@ import {
   resolveSssrMemorySettings,
   SSSR_NOISE_BYTES,
   SSSR_UNIFORM_BYTES,
+  SSSR_WORK_SURFACE_BYTES,
   type SssrCapacity,
   type SssrLobeCount,
   type SssrDiagnosticMode,
@@ -75,8 +76,8 @@ export interface SssrFrameInput {
     readonly lobe: 0 | 1;
     readonly buffer: GPUBuffer;
   };
-  /** FrameGraph-owned debug snapshot, copied before raw/scratch aliasing.
-   * Reprojected values are valid only on this lobe's current eligible domain. */
+  /** FrameGraph-owned rate-sized raw or accumulated temporal snapshot.
+   * No capture allocation or copy exists without this explicit consumer. */
   readonly capture?: {
     readonly mode: SssrSignalCaptureMode;
     readonly lobe: 0 | 1;
@@ -91,15 +92,14 @@ type Stage =
   | "args"
   | "classify"
   | "intersect"
-  | "reproject"
-  | "prefilter"
-  | "resolve"
+  | "workPrepare"
+  | "temporal"
+  | "spatial"
   | "finish";
 
 interface LobeResources {
   readonly radiance: readonly [GPUTexture, GPUTexture];
   readonly statistics: readonly [GPUTexture, GPUTexture];
-  readonly average: readonly [GPUTexture, GPUTexture];
 }
 
 interface Workset {
@@ -112,15 +112,12 @@ interface Workset {
   readonly uniforms: readonly GPUBuffer[];
   readonly depth: GPUTexture;
   readonly depthViews: GPUTextureView[];
-  readonly normalHistory: GPUTexture;
-  readonly depthHistory: GPUTexture;
+  readonly surfaces: readonly [GPUBuffer, GPUBuffer];
   readonly lobes: readonly LobeResources[];
-  readonly reprojected: GPUTexture;
-  readonly reprojectionStatistics: GPUTexture;
-  readonly prefilterVariance: GPUTexture;
+  readonly raw: GPUTexture;
+  readonly temporal: GPUTexture;
   readonly rayLength: GPUTexture;
   readonly rays: GPUBuffer;
-  readonly tiles: GPUBuffer;
   readonly counts: GPUBuffer;
   readonly args: GPUBuffer;
   readonly output: GPUTexture | undefined;
@@ -155,7 +152,6 @@ export class SssrRuntime {
   private readonly noiseTables: GPUBuffer;
   private readonly noise: GPUTexture;
   private readonly dummyDiagnostic: GPUBuffer;
-  private readonly sampler: GPUSampler;
   private readonly commonLayout: GPUBindGroupLayout;
   private readonly initializationFence: Promise<void>;
   private pipelines!: Record<Stage, GPUComputePipeline>;
@@ -207,7 +203,9 @@ export class SssrRuntime {
           storage(1, false),
           sampled(2, "unfilterable-float"),
           storage(3, false),
-          storage(4, false)
+          storage(4, false),
+          storage(5, false),
+          sampled(6, "uint")
         ]
       });
     this.noiseTables = device.createBuffer({
@@ -231,12 +229,6 @@ export class SssrRuntime {
       usage: GPUBufferUsage.STORAGE
     });
     this.track(this.dummyDiagnostic, "buffer", 4);
-    this.sampler = device.createSampler({
-      minFilter: "linear",
-      magFilter: "linear",
-      addressModeU: "clamp-to-edge",
-      addressModeV: "clamp-to-edge"
-    });
   }
 
   static async create(
@@ -293,19 +285,26 @@ export class SssrRuntime {
       ["noise", SSSR_BLUE_NOISE_WGSL, [uniform(0), storage(1, false), output(2, "rg8unorm")], false],
       ["args", SSSR_INDIRECT_WGSL, [uniform(0), storage(1, false), storage(2, true)], false],
       [
+        "workPrepare",
+        SSSR_WORK_PREPARE_WGSL,
+        [
+          uniform(0),
+          storage(1, false),
+          sampled(2, "unfilterable-float"),
+          sampled(3, "uint"),
+          storage(4, true)
+        ],
+        false
+      ],
+      [
         "classify",
         sssrClassifyWgsl(this.device.features.has("subgroups")),
         [
-          sampled(0),
+          storage(0, true),
           storage(1, true),
-          storage(2, true),
-          storage(3, true),
-          output(4, "rgba16float"),
-          output(5, "rg16float"),
-          output(6, "rgba16float"),
-          output(7, "r32float"),
-          sampled(8),
-          storage(9, true)
+          output(2, "rgba16float"),
+          output(3, "r32float"),
+          storage(4, true)
         ],
         true
       ],
@@ -325,71 +324,28 @@ export class SssrRuntime {
         true
       ],
       [
-        "reproject",
-        SSSR_REPROJECT_WGSL,
-        [
-          storage(0, false),
-          storage(1, false),
-          sampled(2),
-          sampled(4),
-          sampled(5),
-          sampled(6, "float", "2d-array"),
-          sampled(7, "unfilterable-float"),
-          sampled(9, "unfilterable-float"),
-          sampled(10, "unfilterable-float"),
-          sampled(11),
-          sampled(12, "uint"),
-          sampled(13, "uint"),
-          storage(15, true),
-          output(17, "rgba16float"),
-          output(18, "rg16float"),
-          output(19, "rgba16float")
-        ],
-        true
-      ],
-      [
-        "prefilter",
-        SSSR_PREFILTER_WGSL,
-        [
-          storage(0, false),
-          storage(1, false),
-          sampled(2),
-          sampled(3),
-          sampled(8),
-          filteringSampler(16),
-          output(17, "rgba16float"),
-          output(20, "r16float")
-        ],
-        true
-      ],
-      [
-        "resolve",
-        SSSR_RESOLVE_TEMPORAL_WGSL,
-        [
-          storage(0, false),
-          storage(1, false),
-          sampled(2),
-          sampled(3),
-          sampled(5),
-          sampled(8),
-          sampled(14),
-          filteringSampler(16),
-          output(17, "rgba16float"),
-          output(18, "rg16float")
-        ],
-        true
-      ],
-      [
-        "finish",
-        SSSR_FINISH_WGSL,
+        "temporal",
+        SSSR_TEMPORAL_WGSL,
         [
           sampled(0),
           sampled(1),
           sampled(2),
-          output(3, "rgba16float"),
-          output(4, "rgba16float", "2d-array"),
-          output(5, "r32float")
+          storage(3, false),
+          sampled(4, "unfilterable-float"),
+          sampled(5, "unfilterable-float"),
+          sampled(6),
+          sampled(7, "uint"),
+          output(8, "rgba16float"),
+          output(9, "rgba16float"),
+          storage(10, true)
         ],
+        true
+      ],
+      ["spatial", SSSR_SPATIAL_WGSL, [sampled(0), sampled(1), output(2, "rgba16float")], true],
+      [
+        "finish",
+        SSSR_FINISH_WGSL,
+        [sampled(0), sampled(1), sampled(2), output(3, "rgba16float"), sampled(4, "uint")],
         true
       ]
     ];
@@ -425,7 +381,8 @@ export class SssrRuntime {
     height: number,
     diagnostic = false,
     lobeCount: SssrLobeCount = 2,
-    signalCapture = false
+    signalCapture = false,
+    reflectionResolution: ScreenSpaceReflectionsSettings["reflectionResolution"] = "low-rate"
   ): boolean {
     this.assertLive();
     const capacity = planSssrCapacity(
@@ -435,15 +392,17 @@ export class SssrRuntime {
       this.memory,
       diagnostic,
       lobeCount,
-      signalCapture
+      signalCapture,
+      reflectionResolution
     );
-    const debugBytes = ((diagnostic ? 4 : 0) + (signalCapture ? 8 : 0)) * capacity.pixels;
+    const debugBytes = (diagnostic ? 4 * capacity.pixels : 0) + (signalCapture ? 8 * capacity.workPixels : 0);
     const active = this.active;
     const replacement =
       !active ||
       active.capacity.width !== width ||
       active.capacity.height !== height ||
-      active.capacity.lobeCount !== lobeCount;
+      active.capacity.lobeCount !== lobeCount ||
+      active.capacity.rate !== capacity.rate;
     const charge = capacity.activeBytes - SSSR_NOISE_BYTES - debugBytes;
     const required = SSSR_NOISE_BYTES + (active?.charge ?? 0) + (replacement ? charge : 0) + debugBytes;
     if (required > this.memory.ownerMaxBytes) {
@@ -468,10 +427,12 @@ export class SssrRuntime {
       this.memory,
       input.diagnostic !== undefined,
       input.lobeCount,
-      input.capture !== undefined
+      input.capture !== undefined,
+      settings.reflectionResolution
     );
     this.validateInputs(input, capacity);
-    const debugBytes = ((input.diagnostic ? 4 : 0) + (input.capture ? 8 : 0)) * capacity.pixels;
+    const debugBytes =
+      (input.diagnostic ? 4 * capacity.pixels : 0) + (input.capture ? 8 * capacity.workPixels : 0);
     const historyKey = screenSpaceReflectionsHistoryKey(settings);
     let set = this.active;
     if (
@@ -479,6 +440,7 @@ export class SssrRuntime {
       set.capacity.width !== input.width ||
       set.capacity.height !== input.height ||
       set.capacity.lobeCount !== input.lobeCount ||
+      set.capacity.rate !== capacity.rate ||
       set.borrowedOutput !== (input.output !== undefined)
     ) {
       const charge = capacity.activeBytes - SSSR_NOISE_BYTES - debugBytes;
@@ -519,7 +481,6 @@ export class SssrRuntime {
   private validateInputs(input: SssrFrameInput, capacity: SssrCapacity): void {
     const textures: readonly (readonly [GPUTexture, GPUTextureFormat])[] = [
       ...(input.output ? [[input.output, "rgba16float"] as const] : []),
-      ...(input.capture ? [[input.capture.texture, "rgba16float"] as const] : []),
       [input.depth, "depth32float"],
       [input.opaqueRadiance, "rgba16float"],
       [input.seed, "rgba32float"],
@@ -581,7 +542,12 @@ export class SssrRuntime {
     }
     if (
       input.capture &&
-      (!["raw", "reprojected"].includes(input.capture.mode) ||
+      (input.capture.texture.width !== capacity.workWidth ||
+        input.capture.texture.height !== capacity.workHeight ||
+        input.capture.texture.format !== "rgba16float" ||
+        input.capture.texture.depthOrArrayLayers !== 1 ||
+        input.capture.texture.sampleCount !== 1 ||
+        !["raw", "reprojected"].includes(input.capture.mode) ||
         !Number.isInteger(input.capture.lobe) ||
         input.capture.lobe < 0 ||
         input.capture.lobe >= input.lobeCount ||
@@ -637,7 +603,7 @@ export class SssrRuntime {
     uints.set(
       [
         this.submittedPhase,
-        input.settings.quality === "balanced" ? 1 : 4,
+        1,
         Number(historyValid),
         input.diagnostic
           ? input.diagnostic.mode === "hit-confidence"
@@ -662,10 +628,8 @@ export class SssrRuntime {
       ],
       12
     );
-    floats.set(
-      [input.settings.metersPerWorldUnit, input.settings.varianceThreshold, set.capacity.lobeCount, 0],
-      16
-    );
+    floats.set([input.settings.metersPerWorldUnit, 0, set.capacity.lobeCount, 0], 16);
+    uints.set([set.capacity.workWidth, set.capacity.workHeight, set.capacity.rate, 0], 20);
     const matrices = [
       input.camera.inverseProjection,
       input.camera.projection,
@@ -676,7 +640,7 @@ export class SssrRuntime {
       historyValid ? this.previousInverseProjection : input.camera.inverseProjection
     ];
     for (let matrix = 0; matrix < matrices.length; matrix++) {
-      floats.set(matrices[matrix]!, 20 + matrix * 16);
+      floats.set(matrices[matrix]!, 24 + matrix * 16);
     }
     this.device.queue.writeBuffer(set.uniforms[lobe]!, 0, memory);
     set.unsubmittedUploads = true;
@@ -721,20 +685,16 @@ export class SssrRuntime {
     try {
       const lobes = Array.from({ length: capacity.lobeCount }, (_, lobe): LobeResources => ({
         radiance: [
-          texture(`lobe${lobe}/radiance0`, "rgba16float"),
-          texture(`lobe${lobe}/radiance1`, "rgba16float")
+          texture(`lobe${lobe}/radiance0`, "rgba16float", capacity.workWidth, capacity.workHeight),
+          texture(`lobe${lobe}/radiance1`, "rgba16float", capacity.workWidth, capacity.workHeight)
         ],
         statistics: [
-          texture(`lobe${lobe}/statistics0`, "rg16float"),
-          texture(`lobe${lobe}/statistics1`, "rg16float")
-        ],
-        average: [
-          texture(`lobe${lobe}/average0`, "rgba16float", capacity.tilesX, capacity.tilesY),
-          texture(`lobe${lobe}/average1`, "rgba16float", capacity.tilesX, capacity.tilesY)
+          texture(`lobe${lobe}/statistics0`, "rgba16float", capacity.workWidth, capacity.workHeight),
+          texture(`lobe${lobe}/statistics1`, "rgba16float", capacity.workWidth, capacity.workHeight)
         ]
       }));
       const depth = texture(
-        "full precision nearest depth",
+        "full reverse-Z hierarchy",
         "r32float",
         capacity.width,
         capacity.height,
@@ -744,62 +704,70 @@ export class SssrRuntime {
       const depthViews = Array.from({ length: capacity.mipCount }, (_, mip) =>
         depth.createView({ baseMipLevel: mip, mipLevelCount: 1 })
       );
+      const surfaces = [0, 1].map((index) =>
+        buffer(
+          `work surface ${index}`,
+          capacity.workPixels * SSSR_WORK_SURFACE_BYTES,
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+        )
+      ) as [GPUBuffer, GPUBuffer];
+      const uniforms = Array.from({ length: capacity.lobeCount }, (_, lobe) =>
+        buffer(`lobe${lobe} constants`, SSSR_UNIFORM_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
+      );
+      const raw = texture("shared raw", "rgba16float", capacity.workWidth, capacity.workHeight);
+      const temporal = texture("shared temporal", "rgba16float", capacity.workWidth, capacity.workHeight);
+      const rayLength = texture(
+        "shared endpoint length",
+        "r32float",
+        capacity.workWidth,
+        capacity.workHeight
+      );
+      const rays = buffer(
+        "work ray capacity",
+        capacity.rayBytes,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      );
+      const counts = buffer(
+        "ray and active tile counters",
+        8,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      );
+      const args = buffer(
+        "indirect trace",
+        12,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC
+      );
+      const outputTexture = borrowedOutput ? undefined : texture("corrected opaque", "rgba16float");
+      let gpuBytes = buffers.reduce((bytes, resource) => bytes + resource.size, 0);
+      for (const resource of textures) {
+        gpuBytes += estimateTextureBytes({
+          format: resource.format,
+          width: resource.width,
+          height: resource.height,
+          depthOrArrayLayers: resource.depthOrArrayLayers,
+          mipLevelCount: resource.mipLevelCount
+        });
+      }
       return {
-        capacity,
         borrowedOutput: borrowedOutput !== undefined,
+        capacity,
         unsubmittedUploads: false,
         charge: capacity.ownedBytes + capacity.receiverBytes - SSSR_NOISE_BYTES,
-        gpuBytes:
-          (32 * capacity.lobeCount + (borrowedOutput ? 30 : 38)) * capacity.pixels +
-          capacity.depthBytes +
-          (16 * capacity.lobeCount + 4) * capacity.tiles +
-          SSSR_UNIFORM_BYTES * capacity.lobeCount +
-          32,
+        gpuBytes,
         textures,
         buffers,
         lobes,
         depth,
         depthViews,
-        uniforms: Array.from({ length: capacity.lobeCount }, (_, lobe) =>
-          buffer(
-            `lobe${lobe} constants`,
-            SSSR_UNIFORM_BYTES,
-            GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-          )
-        ),
-        normalHistory: texture(
-          "previous normals and alpha",
-          "rgba16float",
-          capacity.width,
-          capacity.height,
-          capacity.lobeCount
-        ),
-        depthHistory: texture("previous depth", "r32float"),
-        reprojected: texture("shared reprojected radiance", "rgba16float"),
-        reprojectionStatistics: texture("shared reprojection statistics", "rg16float"),
-        prefilterVariance: texture("shared prefilter variance", "r16float"),
-        rayLength: texture("shared full precision ray length", "r32float"),
-        rays: buffer(
-          "full pixel ray capacity",
-          capacity.rayBytes,
-          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
-        ),
-        tiles: buffer(
-          "full tile capacity",
-          capacity.tiles * 4,
-          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
-        ),
-        counts: buffer(
-          "ray and tile counters",
-          8,
-          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
-        ),
-        args: buffer(
-          "trace and denoiser indirect",
-          24,
-          GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC
-        ),
-        output: borrowedOutput ? undefined : texture("corrected opaque", "rgba16float")
+        surfaces,
+        uniforms,
+        raw,
+        temporal,
+        rayLength,
+        rays,
+        counts,
+        args,
+        output: outputTexture
       };
     } catch (error) {
       for (const resource of [...textures, ...buffers]) {
@@ -862,6 +830,21 @@ export class SssrRuntime {
       // The graph consumer owns this transient output; initialize all pixels.
       encoder.clearBuffer(input.diagnostic.buffer, 0, set.capacity.pixels * 4);
     }
+    this.dispatch(
+      encoder,
+      "workPrepare",
+      [
+        { buffer: set.uniforms[0]! },
+        { buffer: input.receivers, size: set.capacity.receiverBytes },
+        set.depthViews[0]!,
+        this.view(input.identity),
+        { buffer: set.surfaces[write] }
+      ],
+      set.capacity.workWidth,
+      set.capacity.workHeight
+    );
+    const diagnostic = input.diagnostic?.buffer ?? this.dummyDiagnostic;
+    const debug = { buffer: diagnostic, size: input.diagnostic ? set.capacity.pixels * 4 : 4 };
     for (let lobe = 0; lobe < set.capacity.lobeCount; lobe++) {
       const resources = set.lobes[lobe]!;
       const common = this.commonGroup(set, input, lobe);
@@ -871,22 +854,11 @@ export class SssrRuntime {
         "classify",
         common,
         [
-          [0, this.view(resources.statistics[this.readIndex])],
-          [1, { buffer: set.rays }],
-          [2, { buffer: set.tiles }],
-          [3, { buffer: set.counts }],
-          [4, this.view(resources.radiance[write])],
-          [5, this.view(resources.statistics[write])],
-          [6, this.view(resources.average[write])],
-          [7, this.view(set.rayLength)],
-          [8, this.view(input.environment)],
-          [
-            9,
-            {
-              buffer: input.diagnostic?.buffer ?? this.dummyDiagnostic,
-              size: input.diagnostic ? set.capacity.pixels * 4 : 4
-            }
-          ]
+          [0, { buffer: set.rays }],
+          [1, { buffer: set.counts }],
+          [2, this.view(set.raw)],
+          [3, this.view(set.rayLength)],
+          [4, debug]
         ],
         set.capacity.tilesX,
         set.capacity.tilesY
@@ -899,7 +871,6 @@ export class SssrRuntime {
         1,
         1
       );
-      const diagnostic = input.diagnostic?.buffer ?? this.dummyDiagnostic;
       this.dispatchCommon(
         encoder,
         "intersect",
@@ -910,115 +881,69 @@ export class SssrRuntime {
           [2, this.view(this.noise)],
           [3, this.view(input.opaqueRadiance)],
           [4, this.view(input.environment)],
-          [5, this.view(resources.radiance[write])],
+          [5, this.view(set.raw)],
           [6, this.view(set.rayLength)],
-          [7, { buffer: diagnostic, size: input.diagnostic ? set.capacity.pixels * 4 : 4 }]
+          [7, debug]
         ],
         0,
         0,
-        set.args,
-        0
+        set.args
       );
       if (input.capture?.lobe === lobe && input.capture.mode === "raw") {
-        encoder.copyTextureToTexture(
-          { texture: resources.radiance[write] },
-          { texture: input.capture.texture },
-          [input.width, input.height]
-        );
-      }
-      this.dispatchCommon(
-        encoder,
-        "reproject",
-        common,
-        [
-          [0, { buffer: set.tiles }],
-          [1, { buffer: set.counts }],
-          [2, this.view(resources.radiance[write])],
-          [4, this.view(resources.radiance[this.readIndex])],
-          [5, this.view(resources.statistics[this.readIndex])],
-          [6, this.view(set.normalHistory, true)],
-          [7, this.view(set.depthHistory)],
-          [9, this.view(set.rayLength)],
-          [10, this.view(input.seed)],
-          [11, this.view(input.response)],
-          [12, this.view(input.identity)],
-          [13, this.view(input.previousIdentity)],
-          [15, { buffer: diagnostic, size: input.diagnostic ? set.capacity.pixels * 4 : 4 }],
-          [17, this.view(set.reprojected)],
-          [18, this.view(set.reprojectionStatistics)],
-          [19, this.view(resources.average[write])]
-        ],
-        0,
-        0,
-        set.args,
-        12
-      );
-      if (input.capture?.lobe === lobe && input.capture.mode === "reprojected") {
-        encoder.copyTextureToTexture({ texture: set.reprojected }, { texture: input.capture.texture }, [
-          input.width,
-          input.height
+        encoder.copyTextureToTexture({ texture: set.raw }, { texture: input.capture.texture }, [
+          set.capacity.workWidth,
+          set.capacity.workHeight
         ]);
       }
-      // Old history is dead only now. Initialize the complete prefilter image
-      // from CURRENT raw radiance: inactive tiles still supply environment halo.
-      encoder.copyTextureToTexture(
-        { texture: resources.radiance[write] },
-        { texture: resources.radiance[this.readIndex] },
-        [input.width, input.height]
-      );
       this.dispatchCommon(
         encoder,
-        "prefilter",
+        "temporal",
         common,
         [
-          [0, { buffer: set.tiles }],
-          [1, { buffer: set.counts }],
-          [2, this.view(resources.radiance[write])],
-          [3, this.view(set.reprojectionStatistics)],
-          [8, this.view(resources.average[write])],
-          [16, this.sampler],
-          [17, this.view(resources.radiance[this.readIndex])],
-          [20, this.view(set.prefilterVariance)]
+          [0, this.view(set.raw)],
+          [1, this.view(resources.radiance[this.readIndex])],
+          [2, this.view(resources.statistics[this.readIndex])],
+          [3, { buffer: set.surfaces[this.readIndex] }],
+          [4, this.view(set.rayLength)],
+          [5, this.view(input.seed)],
+          [6, this.view(input.response)],
+          [7, this.view(input.previousIdentity)],
+          [8, this.view(set.temporal)],
+          [9, this.view(resources.statistics[write])],
+          [10, debug]
         ],
-        0,
-        0,
-        set.args,
-        12
+        set.capacity.tilesX,
+        set.capacity.tilesY
       );
+      if (input.capture?.lobe === lobe && input.capture.mode === "reprojected") {
+        encoder.copyTextureToTexture({ texture: set.temporal }, { texture: input.capture.texture }, [
+          set.capacity.workWidth,
+          set.capacity.workHeight
+        ]);
+      }
       this.dispatchCommon(
         encoder,
-        "resolve",
+        "spatial",
         common,
         [
-          [0, { buffer: set.tiles }],
-          [1, { buffer: set.counts }],
-          [2, this.view(resources.radiance[this.readIndex])],
-          [3, this.view(set.prefilterVariance)],
-          [5, this.view(set.reprojectionStatistics)],
-          [8, this.view(resources.average[write])],
-          [14, this.view(set.reprojected)],
-          [16, this.sampler],
-          [17, this.view(resources.radiance[write])],
-          [18, this.view(resources.statistics[write])]
+          [0, this.view(set.temporal)],
+          [1, this.view(resources.statistics[write])],
+          [2, this.view(resources.radiance[write])]
         ],
-        0,
-        0,
-        set.args,
-        12
+        set.capacity.tilesX,
+        set.capacity.tilesY
       );
     }
-    const common = this.commonGroup(set, input, 0);
     this.dispatchCommon(
       encoder,
       "finish",
-      common,
+      this.commonGroup(set, input, 0),
       [
         [0, this.view(input.opaqueRadiance)],
         [1, this.view(set.lobes[0]!.radiance[write])],
         [2, this.view((set.lobes[1] ?? set.lobes[0]!).radiance[write])],
         [3, this.view(input.output ?? set.output!)],
-        [4, this.view(set.normalHistory, true)],
-        [5, this.view(set.depthHistory)]
+        [4, this.view(input.identity)]
       ],
       Math.ceil(input.width / 8),
       Math.ceil(input.height / 8)
@@ -1035,7 +960,9 @@ export class SssrRuntime {
         { binding: 1, resource: { buffer: input.receivers, size: set.capacity.receiverBytes } },
         { binding: 2, resource: this.view(set.depth) },
         { binding: 3, resource: { buffer: input.currentExposure, size: 4 } },
-        { binding: 4, resource: { buffer: input.previousExposure, size: 4 } }
+        { binding: 4, resource: { buffer: input.previousExposure, size: 4 } },
+        { binding: 5, resource: { buffer: set.surfaces[this.requirePending().write] } },
+        { binding: 6, resource: this.view(input.identity) }
       ]
     });
   }
@@ -1195,8 +1122,6 @@ export class SssrRuntime {
     readonly output: GPUTexture;
     readonly base: GPUTexture;
     readonly coat: GPUTexture | undefined;
-    readonly basePrefilter: GPUTexture;
-    readonly coatPrefilter: GPUTexture | undefined;
     readonly baseStatistics: GPUTexture;
     readonly coatStatistics: GPUTexture | undefined;
     readonly depth: GPUTexture;
@@ -1216,8 +1141,6 @@ export class SssrRuntime {
       output: pending.input.output ?? set.output!,
       base: set.lobes[0]!.radiance[write],
       coat: set.lobes[1]?.radiance[write],
-      basePrefilter: set.lobes[0]!.radiance[this.readIndex],
-      coatPrefilter: set.lobes[1]?.radiance[this.readIndex],
       baseStatistics: set.lobes[0]!.statistics[write],
       coatStatistics: set.lobes[1]?.statistics[write],
       depth: set.depth,
@@ -1337,7 +1260,4 @@ function output(
     visibility: GPUShaderStage.COMPUTE,
     storageTexture: { format, viewDimension, access: "write-only" }
   };
-}
-function filteringSampler(binding: number): GPUBindGroupLayoutEntry {
-  return { binding, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } };
 }

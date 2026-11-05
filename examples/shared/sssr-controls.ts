@@ -11,13 +11,12 @@ export function setupSssrControls(
   onChange: () => void
 ) {
   const fields = [
-    ["ssr-variance", "varianceThreshold"],
     ["ssr-roughness", "maxRoughness"],
     ["ssr-thickness", "thicknessMeters"],
     ["ssr-world-scale", "metersPerWorldUnit"],
     ["ssr-stability", "temporalStability"],
     ["ssr-strength", "strength"],
-    ["ssr-quality", "quality"]
+    ["ssr-resolution", "reflectionResolution"]
   ] as const;
   for (const [key, property] of fields) {
     ui.set(key, SSSR_KITCHEN_PRESET[property]);
@@ -25,7 +24,7 @@ export function setupSssrControls(
       read: () => getRenderer()?.screenSpaceReflectionsSettings[property] ?? ui.draft(key),
       write: (value) => {
         getRenderer()?.setScreenSpaceReflectionsSettings({
-          [property]: property === "quality" ? value : Number(value)
+          [property]: property === "reflectionResolution" ? value : Number(value)
         });
         onChange();
       }
@@ -67,7 +66,7 @@ export function setupSssrControls(
   ui.status("ssr-runtime", "ssr-strength", () => {
     const s = getRenderer()?.screenSpaceReflectionsSettings;
     return s
-      ? `${s.enabled && s.strength > 0 ? "SSSR on" : "SSSR off"} · ${s.quality} · roughness < ${s.maxRoughness.toFixed(2)}`
+      ? `${s.enabled && s.strength > 0 ? "SSSR on" : "SSSR off"} · ${s.reflectionResolution} · roughness < ${s.maxRoughness.toFixed(2)}`
       : "Waiting for Renderer";
   });
   ui.status("ssr-world-thickness", "ssr-thickness", () => {

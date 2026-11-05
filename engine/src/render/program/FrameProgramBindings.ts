@@ -101,6 +101,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
       : "off";
   if (
     request.reflectionProfile !== reflectionProfile ||
+    (reflectionProfile !== "off" && (request.reflectionResolution ?? "low-rate") !== reflections.reflectionResolution) ||
     (reflectionProfile === "base" && (request.reflectionDebugLobe ?? 0) !== bindings.reflectionDebugLobe) ||
     bindings.runtime.nativeMaterials?.reflectionProfile !== reflectionProfile ||
     (reflectionProfile !== "off" && bindings.reflections === null)

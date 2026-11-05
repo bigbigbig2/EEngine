@@ -1,6 +1,6 @@
 ---
 id: eengine-sssr-reconstruction-execution-2026-10
-state: current
+state: history
 verifies:
   files:
     - docs/design/eengine-sssr-reconstruction-2026-10.md
@@ -25,6 +25,9 @@ verifies:
     - examples/modules/sssr-kitchen
     - validation/labs/sssr-kitchen
 ---
+
+> 2026-11-05：本全率三段降噪运行架构已由 [Fixed-Rate V4 设计](../design/eengine-sssr-v4-fixed-rate-2026-11.md) / [执行记录](../implementation/eengine-sssr-v4-fixed-rate-execution-2026-11.md) 替换；以下只保留历史事实。
+
 
 # SSSR 重构执行：三个完整架构单元
 

@@ -104,6 +104,7 @@ export type FrameProgramRequest = FrameProgramBase &
         hasLit: boolean;
         surfelGi?: boolean;
         reflectionProfile?: SssrProfile;
+        reflectionResolution?: "low-rate" | "full-rate";
         reflectionDebugLobe?: 0 | 1;
         aoProfile?: FrameAoProfile;
         aoDenoisePasses?: 0 | 1 | 2 | 3;
@@ -742,6 +743,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.hasLit,
     request.surfelGi === true,
     request.reflectionProfile ?? "off",
+    request.reflectionResolution ?? "low-rate",
     request.reflectionProfile === "base" && request.reflectionDebugLobe === 1,
     request.aoProfile ?? "off",
     request.aoDenoisePasses ?? 0,

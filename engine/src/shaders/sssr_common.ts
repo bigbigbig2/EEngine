@@ -1,4 +1,4 @@
-import { SSSR_RECEIVER_WGSL } from "../render/reflections/SssrAbi.js";
+import { SSSR_RECEIVER_WGSL, SSSR_WORK_SURFACE_WGSL } from "../render/reflections/SssrAbi.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "./working_color.js";
 
 // FidelityFX SDK c6efa6bf7f2027b3ec94f28578bb5965eabb9e55, MIT.
@@ -32,9 +32,10 @@ ${SSSR_LICENSE_WGSL}
 struct SssrFrame {
   dimensions: vec4u, // width, height, last depth mip, lobe
   settings: vec4f, // alpha threshold, world thickness, stability, strength
-  state: vec4u, // submitted phase, samples/quad, history valid, diagnostic mode
+  state: vec4u, // submitted phase, fixed SPP, history valid, diagnostic mode
   capacity: vec4u, // tiles X, max groups/axis, traversal limit, diagnostic lobe
-  physical: vec4f, // metres/world unit, normalized variance threshold, lobe count, reserved
+  physical: vec4f, // metres/world unit, reserved, lobe count, reserved
+  work: vec4u, // work width, work height, fixed scale, reserved
   inv_projection: mat4x4f,
   projection: mat4x4f,
   view: mat4x4f,
@@ -65,6 +66,25 @@ ${SSSR_FRAME_WGSL}
 @group(0) @binding(2) var depth_hierarchy: texture_2d<f32>;
 @group(0) @binding(3) var<storage, read> current_exposure: array<f32>;
 @group(0) @binding(4) var<storage, read> previous_exposure: array<f32>;
+${SSSR_WORK_SURFACE_WGSL}
+@group(0) @binding(5) var<storage, read> work_surface: array<SssrWorkSurface>;
+@group(0) @binding(6) var work_identity: texture_2d<u32>;
+fn sssr_work_index(pixel: vec2u) -> u32 {
+  return pixel.y * frame.work.x + pixel.x;
+}
+fn sssr_work_clamp(pixel: vec2i) -> vec2i {
+  return clamp(pixel, vec2i(0), vec2i(frame.work.xy) - vec2i(1));
+}
+fn sssr_work_guide(surface: SssrWorkSurface) -> vec4f {
+  let packed = select(surface.base, surface.coat, frame.dimensions.w == 1u);
+  return vec4f(unpack2x16float(packed.x), unpack2x16float(packed.y));
+}
+fn sssr_work_pixel(surface: SssrWorkSurface) -> vec2u {
+  return vec2u(surface.pixel % frame.dimensions.x, surface.pixel / frame.dimensions.x);
+}
+fn sssr_work_identity(surface: SssrWorkSurface) -> vec4u {
+  return textureLoad(work_identity, vec2i(sssr_work_pixel(surface)), 0);
+}
 ${SSSR_RECEIVER_WGSL}
 ${SSSR_COLOR_WGSL}
 
@@ -94,16 +114,6 @@ fn sssr_eligible(receiver: SssrReceiver) -> bool {
   return (flags & 1u) != 0u && (flags & (2u << frame.dimensions.w)) != 0u &&
     sssr_lobe(receiver).w < frame.settings.x;
 }
-// Source ffxRemapForWaveReduction. Low two lane bits are the logical quad;
-// workgroup memory, not subgroup operations, implements cross-quad access.
-fn sssr_remap(lane: u32) -> vec2u {
-  return vec2u((lane & 1u) | ((lane >> 2u) & 6u),
-    ((lane >> 1u) & 3u) | ((lane >> 3u) & 4u));
-}
-fn sssr_lane(pixel: vec2u) -> u32 {
-  return (pixel.x & 1u) | ((pixel.y & 3u) << 1u) |
-    ((pixel.x & 6u) << 2u) | ((pixel.y & 4u) << 3u);
-}
 fn sssr_project(position: vec3f, matrix: mat4x4f) -> vec3f {
   let clip = matrix * vec4f(position, 1.0);
   let ndc = clip.xyz / clip.w;
@@ -124,12 +134,6 @@ fn sssr_uv(pixel: vec2i) -> vec2f {
 }
 fn sssr_luma(radiance: vec3f) -> f32 {
   return max(dot(radiance / current_exposure[0], vec3f(0.299, 0.587, 0.114)), 0.001);
-}
-fn sssr_temporal_variance(a: vec3f, b: vec3f) -> f32 {
-  let la = sssr_luma(a);
-  let lb = sssr_luma(b);
-  let difference = abs(la - lb) / max(max(la, lb), 0.5);
-  return difference * difference;
 }
 fn sssr_bilinear_weights(fraction: vec2f) -> vec4f {
   return vec4f((1.0 - fraction.x) * (1.0 - fraction.y),

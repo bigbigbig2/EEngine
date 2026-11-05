@@ -151,7 +151,7 @@ try {
   assert.equal(result.initial.effects.gi.multiBounce, false);
   assert.equal(result.initial.effects.ao.quality, "ultra");
   assert.equal(result.initial.effects.ao.denoisePasses, 3);
-  assert.equal(result.initial.effects.ssr.varianceThreshold, 0.0016);
+  assert.equal(result.initial.effects.ssr.reflectionResolution, "low-rate");
   assert.equal(result.initial.effects.vsmSettings.dirtyPageBudget, 1287);
   assert.equal(result.initial.effects.fixedExposure, 5);
   assert.equal(result.initial.quality.maskMaterials, 3);

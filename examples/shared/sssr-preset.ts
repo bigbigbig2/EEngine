@@ -3,8 +3,7 @@ import type { ScreenSpaceReflectionsSettings } from "../../engine/src/render/ref
 /** Shared by the reflection gallery and Dungeon; engine-wide defaults are unchanged. */
 export const SSSR_KITCHEN_PRESET: Readonly<ScreenSpaceReflectionsSettings> = Object.freeze({
   enabled: true,
-  quality: "balanced",
-  varianceThreshold: 0.0016,
+  reflectionResolution: "low-rate",
   maxRoughness: 0.6,
   strength: 1,
   thicknessMeters: 0.02,

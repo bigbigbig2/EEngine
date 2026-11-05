@@ -61,20 +61,12 @@ ${SSSR_FRAME_WGSL}
 @compute @workgroup_size(1)
 fn main() {
   let ray_groups = counts[0] / 64u + select(0u, 1u, counts[0] % 64u != 0u);
-  let tile_groups = counts[1];
   var ray_x = min(ray_groups, frame.capacity.y);
-  var tile_x = min(tile_groups, frame.capacity.y);
   if (ray_groups > frame.capacity.y) {
     ray_x = min(u32(ceil(sqrt(f32(ray_groups)))), frame.capacity.y);
-  }
-  if (tile_groups > frame.capacity.y) {
-    tile_x = min(u32(ceil(sqrt(f32(tile_groups)))), frame.capacity.y);
   }
   args[0] = ray_x;
   args[1] = (ray_groups + max(ray_x, 1u) - 1u) / max(ray_x, 1u);
   args[2] = 1u;
-  args[3] = tile_x;
-  args[4] = (tile_groups + max(tile_x, 1u) - 1u) / max(tile_x, 1u);
-  args[5] = 1u;
 }
 `;

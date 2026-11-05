@@ -1,5 +1,6 @@
 // Serial diagnostics against the existing full Dungeon host. No production shader changes.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -69,6 +70,7 @@ const report = {
     facts: args.includes("--facts"),
     nativeReplay: args.includes("--native-replay"),
     settledInterior: args.includes("--settled-interior"),
+    reflectionResolution: option("reflection-resolution", "low-rate"),
     admissionProfile: option("admission-profile", "latency"),
   },
   startedAt: new Date().toISOString(),
@@ -82,6 +84,9 @@ const sourcePaths = execFileSync(
   "git",
   [
     "ls-files",
+    "--cached",
+    "--others",
+    "--exclude-standard",
     "engine/src",
     "examples/lib",
     "examples/shared",
@@ -91,7 +96,7 @@ const sourcePaths = execFileSync(
 )
   .trim()
   .split(/\r?\n/)
-  .filter((p) => /\.(ts|wgsl|mjs|html|json)$/.test(p));
+  .filter((p) => /\.(ts|wgsl|mjs|html|json)$/.test(p) && existsSync(resolve(root, p)));
 const fingerprints = Object.fromEntries(
   await Promise.all(
     sourcePaths.map(async (p) => [
@@ -297,6 +302,10 @@ try {
         !r.geometryPages?.retiring)
     );
   });
+  if (option("reflection-resolution", null)) {
+    await page.evaluate((reflectionResolution) => window.rendererDevTools.setEffects({ reflectionResolution }),
+      option("reflection-resolution"));
+  }
   report.loaded = await page.evaluate(() => window.rendererDevTools.report());
   assert.equal(report.loaded.failure, null);
   assert.equal(report.loaded.fixture, false);
@@ -321,13 +330,14 @@ try {
     },
     { commit: report.revision, version: null, dirty: report.dirtyPaths.length > 0 },
   );
-  if (["profile", "motion", "span", "overlap", "recheck"].includes(suite)) {
+  if (["profile", "motion", "span", "overlap", "recheck", "facts"].includes(suite)) {
     await page.evaluate(
       async (moduleUrl) => {
-        const { Renderer } = await import(moduleUrl);
-        const original = Renderer.prototype.render;
+        const renderer = window.rendererDevTools.inspectRenderer();
+        window.runtimeProbe.renderer = renderer;
+        const original = renderer.render;
         window.runtimeProbe.renderCalls = [];
-        Renderer.prototype.render = function (...a) {
+        renderer.render = function (...a) {
           window.runtimeProbe.renderer = this;
           const begin = performance.now(),
             first = this.frame_count;
@@ -732,7 +742,18 @@ try {
             })
           : [];
         const vsm = worlds.find((world) => world.vsm)?.vsm;
-        if (!vsm) return { shaders };
+        const reflection = r._defaultViewState.reflection;
+        const reflectionEvidence = reflection ? {
+          allocatedBytes: reflection.allocatedBytes,
+          reservedBytes: reflection.reservedBytes,
+          capacity: reflection.active.capacity,
+          textures: reflection.active.textures.map((texture) => ({ label: texture.label,
+            width: texture.width, height: texture.height, format: texture.format,
+            mipLevelCount: texture.mipLevelCount, layers: texture.depthOrArrayLayers })),
+          buffers: reflection.active.buffers.map((buffer) => ({ label: buffer.label, bytes: buffer.size })),
+          phase: reflection.phase
+        } : null;
+        if (!vsm) return { shaders, reflectionEvidence };
         // Cold diagnostic copy only after ordinary performance windows. Uses
         // an independent readback submit and never steers production work.
         await r.device.queue.onSubmittedWorkDone();
@@ -757,7 +778,7 @@ try {
           reads[i].unmap();
           reads[i].destroy();
         }
-        return { shaders, values, capabilities: vsm.capabilities };
+        return { shaders, reflectionEvidence, values, capabilities: vsm.capabilities };
       });
     }
     if (args.includes("--native-replay")) {
@@ -942,11 +963,11 @@ try {
   if (suite === "facts") {
     await page.evaluate(
       async (moduleUrl) => {
-        const { SssrRuntime } = await import(moduleUrl);
-        const original = SssrRuntime.prototype.dispatchCommon;
+        const owner = window.rendererDevTools.inspectRenderer()._defaultViewState.reflection;
+        const original = owner.dispatchCommon;
         window.runtimeProbe.reflections = [];
         window.runtimeProbe.factRemaining = 0;
-        SssrRuntime.prototype.dispatchCommon = function (encoder, stage, ...a) {
+        owner.dispatchCommon = function (encoder, stage, ...a) {
           const value = original.call(this, encoder, stage, ...a);
           if (stage === "intersect" && window.runtimeProbe.factRemaining > 0) {
             const p = this.pending;
@@ -962,6 +983,9 @@ try {
               width: p.input.width,
               height: p.input.height,
               lobes: p.input.lobeCount,
+              lobe: a[0] === this.commonGroup(p.set, p.input, 0) ? 0 : 1,
+              workWidth: p.set.capacity.workWidth ?? p.input.width,
+              workHeight: p.set.capacity.workHeight ?? p.input.height,
               counts: null,
             };
             window.runtimeProbe.reflections.push(record);

@@ -162,16 +162,16 @@ fn sssr_endpoint_length(hit: SssrHit, view_origin: vec3f) -> f32 {
 }
 
 fn sssr_store_ray(pixel: vec2u, radiance: vec3f, distance: f32, confidence: f32) {
-  if (!sssr_valid_pixel(pixel)) {
+  if (any(pixel >= frame.work.xy)) {
     return;
   }
-  textureStore(raw, vec2i(pixel), vec4f(sssr_to2020(radiance), 0.0));
+  textureStore(raw, vec2i(pixel), vec4f(clamp(sssr_to2020(radiance), vec3f(-65504.0), vec3f(65504.0)), confidence));
   textureStore(ray_length, vec2i(pixel), vec4f(distance));
   if (frame.state.w == 1u && frame.capacity.w == frame.dimensions.w) {
-    debug_values[sssr_index(pixel)] = confidence;
+    debug_values[sssr_work_index(pixel)] = confidence;
   }
   if (frame.state.w == 5u && frame.capacity.w == frame.dimensions.w) {
-    debug_values[sssr_index(pixel)] = distance;
+    debug_values[sssr_work_index(pixel)] = distance;
   }
 }
 
@@ -188,11 +188,13 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
     return;
   }
   let ray = rays[index];
-  let pixel = vec2u(ray.x % frame.dimensions.x, ray.x / frame.dimensions.x);
-  let receiver = sssr_receiver(ray.x);
+  let pixel = vec2u(ray.x % frame.work.x, ray.x / frame.work.x);
+  let surface = work_surface[ray.x];
+  let full_pixel = sssr_work_pixel(surface);
+  let receiver = sssr_receiver(surface.pixel);
   let lobe = sssr_lobe(receiver);
-  let uv = sssr_uv(vec2i(pixel));
-  let origin = vec3f(uv, sssr_depth(vec2i(pixel)));
+  let uv = sssr_uv(vec2i(full_pixel));
+  let origin = vec3f(uv, surface.z);
   let view_origin = sssr_unproject(origin, frame.inv_projection);
   let view_normal = sssr_normalize((frame.view * vec4f(lobe.xyz, 0.0)).xyz);
   let random = textureLoad(blue_noise, vec2i(pixel & vec2u(127u)), 0).xy;
@@ -216,14 +218,5 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
   let environment_radiance = sample_native_environment_mip(environment, world_direction, 0u) * current_exposure[0];
   let radiance = mix(environment_radiance, hit_radiance, confidence);
   sssr_store_ray(pixel, radiance, distance, confidence);
-  if ((ray.y & 1u) != 0u) {
-    sssr_store_ray(pixel ^ vec2u(1u, 0u), radiance, distance, confidence);
-  }
-  if ((ray.y & 2u) != 0u) {
-    sssr_store_ray(pixel ^ vec2u(0u, 1u), radiance, distance, confidence);
-  }
-  if ((ray.y & 4u) != 0u) {
-    sssr_store_ray(pixel ^ vec2u(1u, 1u), radiance, distance, confidence);
-  }
 }
 `;

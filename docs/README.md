@@ -19,7 +19,7 @@ verifies:
 - 总体粗路线：[设计](design/eengine-feature-expansion-roadmap-2026-10.md) / [执行记录](implementation/eengine-feature-expansion-execution-2026-10.md)。
 - 旧 SCGI 重构（历史）：[设计](design/eengine-scgi-reconstruction-2026-10.md) / [执行记录](implementation/eengine-scgi-reconstruction-execution-2026-10.md)。旧owner已由SurfelGI替换，仅保留历史决策/失败记录。
 - Surfel GI V2：[设计评审](design/eengine-surfel-gi-v2-2026-11.md) / [执行计划](implementation/eengine-surfel-gi-v2-execution-2026-11.md)。以固定 WebGIYA donor 为核心；新生产owner已切换，实际正确性/集成/成本状态只读执行记录。
-- 已有 SSSR 重建入口：[设计](design/eengine-sssr-reconstruction-2026-10.md) / [执行记录](implementation/eengine-sssr-reconstruction-execution-2026-10.md)。用户世界专项不继续该算法的实施。
+- SSSR V4 Fixed-Rate：[设计](design/eengine-sssr-v4-fixed-rate-2026-11.md) / [执行记录](implementation/eengine-sssr-v4-fixed-rate-execution-2026-11.md)。默认 Low-Rate、手动 Full-Rate，共用单一新管线；旧全率三段链只留历史。
 - 当前图片传输与 GPU 驻留：[设计](design/eengine-extreme-web-asset-compression-2026-10.md) / [执行记录](implementation/eengine-extreme-web-asset-compression-execution-2026-10.md)。保留现有 Image/VT 合同、来源及实际实施证据；未来 Offline 编译与 transport 选择归下一项。
 - 统一 Offline Asset Compiler：[设计](design/eengine-offline-asset-compiler-2026-11.md) / [执行计划](implementation/eengine-offline-asset-compiler-execution-2026-11.md)。Exact 优先，统一 Geometry/Query/Image/Material/Instance 编译、增量 CAS 与 Range 发布，吸收原局部 Cook 方案；不替换 Native Shading 算法母稿。
 - [实现与 owner 边界](domains/README.md)、[合同](contracts/README.md)、[验证要求](VALIDATION.md)、[来源与移植](porting/README.md)。

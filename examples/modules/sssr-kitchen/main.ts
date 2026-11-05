@@ -75,8 +75,7 @@ function applySettings(): void {
   const lightingChanged = scene.physical_environment.lightingDiagnostic !== lighting;
   renderer.setScreenSpaceReflectionsSettings({
     enabled: ui.flag("enabled"),
-    quality: ui.value("quality") as "balanced" | "high",
-    varianceThreshold: Number(ui.value("variance")),
+    reflectionResolution: ui.value("ssr-resolution") as "low-rate" | "full-rate",
     maxRoughness: Number(ui.value("roughness")),
     strength: Number(ui.value("strength")),
     thicknessMeters: Number(ui.value("thickness")),
@@ -102,7 +101,7 @@ function applySettings(): void {
     "screen-space-reflection-temporal": "Temporal：反射重投影、历史裁剪与累积后的信号。",
     "screen-space-reflection-history-confidence": "History：显示反射历史重投影的接受程度。",
     "screen-space-reflection-samples": "真实反射样本数：黑=0，红=1，绿≈16，青≈32；不含 FSR3 颜色历史。",
-    "screen-space-reflection-variance": "最终归一化方差：sqrt(clamp(v,0,1))；亮区容易触发下一帧独立射线。",
+    "screen-space-reflection-variance": "最终归一化方差：sqrt(clamp(v,0,1))；不改变固定射线预算。",
     "screen-space-reflection-normal":
       "实际 Receiver 的 world-space 法线；来自生产 packed normal，非重建示意图。",
     "screen-space-reflection-roughness": "实际 Receiver 的感知粗糙度 sqrt(alpha)，越白越粗糙。",
@@ -335,8 +334,7 @@ function on(id: string, action: () => void, event = "click"): void {
 for (const id of [
   "view",
   "enabled",
-  "quality",
-  "variance",
+  "ssr-resolution",
   "lobe",
   "thickness",
   "lighting",
@@ -357,8 +355,7 @@ for (const id of ["roughness", "strength", "stability"]) {
 on("reset-camera", resetCamera);
 on("reset-settings", () => {
   ui.set("view", "none");
-  ui.set("quality", SSSR_KITCHEN_PRESET.quality);
-  ui.set("variance", String(SSSR_KITCHEN_PRESET.varianceThreshold));
+  ui.set("ssr-resolution", SSSR_KITCHEN_PRESET.reflectionResolution);
   ui.set("lobe", "0");
   ui.set("lighting", "all");
   ui.set("enabled", true);
@@ -438,7 +435,7 @@ const metricsTimer = ui.panel.onRefresh(
     const lobes = reflectionProfile === "base-coat" ? 2 : reflectionProfile === "base" ? 1 : 0;
     ui.text(
       "pipeline",
-      `${reconstruction} · ${lobes} 个反射 lobe · 方差阈值 ${renderer.screenSpaceReflectionsSettings.varianceThreshold}`
+      `${reconstruction} · ${lobes} 个反射 lobe · 固定工作域 ${renderer.screenSpaceReflectionsSettings.reflectionResolution}`
     );
     ui.text(
       "metrics",

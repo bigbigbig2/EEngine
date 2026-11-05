@@ -38,8 +38,7 @@ test("SSSR defaults, single-field edits, lobe/debug selection and restore preser
   assert.equal(Object.isFrozen(SSSR_KITCHEN_PRESET), true);
   assert.deepEqual(renderer.screenSpaceReflectionsSettings, {
     enabled: true,
-    quality: "balanced",
-    varianceThreshold: 0.0016,
+    reflectionResolution: "low-rate",
     maxRoughness: 0.6,
     strength: 1,
     thicknessMeters: 0.02,
@@ -47,8 +46,7 @@ test("SSSR defaults, single-field edits, lobe/debug selection and restore preser
     temporalStability: 0.7
   });
   for (const [key, value] of Object.entries({
-    "ssr-quality": "high",
-    "ssr-variance": 0.003,
+    "ssr-resolution": "full-rate",
     "ssr-roughness": 0.8,
     "ssr-thickness": 0.04,
     "ssr-world-scale": 2,
@@ -59,8 +57,7 @@ test("SSSR defaults, single-field edits, lobe/debug selection and restore preser
     ui.edit(key, value);
   assert.deepEqual(renderer.screenSpaceReflectionsSettings, {
     enabled: true,
-    quality: "high",
-    varianceThreshold: 0.003,
+    reflectionResolution: "full-rate",
     maxRoughness: 0.8,
     strength: 0.5,
     thicknessMeters: 0.04,
@@ -70,7 +67,7 @@ test("SSSR defaults, single-field edits, lobe/debug selection and restore preser
   assert.equal(renderer.screenSpaceReflectionDebugLobe, 1);
   assert.equal(ui.text("ssr-world-thickness"), "0.02000 world units");
   const before = calls;
-  assert.equal(ui.edit("ssr-variance", NaN), false);
+  assert.equal(ui.edit("ssr-roughness", NaN), false);
   assert.equal(calls, before);
   ui.set("ssr-debug-view", "screen-space-reflection-temporal");
   assert.equal(renderer.render_debug_view, "screen-space-reflection-temporal");
@@ -95,7 +92,7 @@ test("Dungeon flags and Kitchen declarations retain the shared reflection preset
     room = fields(kitchen);
   for (const key of ["vsm", "ssr"]) assert.equal(dungeon.get(key).value, true);
   for (const [key, property] of [
-    ["variance", "varianceThreshold"],
+    ["ssr-resolution", "reflectionResolution"],
     ["roughness", "maxRoughness"],
     ["thickness", "thicknessMeters"],
     ["stability", "temporalStability"],

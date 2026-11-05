@@ -1103,8 +1103,8 @@ function compileSceneGraph(
     ) {
       reflectionCapture = reflectionPass.create("SSSR/selected signal capture", {
         kind: "transient_texture",
-        width: request.internalWidth,
-        height: request.internalHeight,
+        width: Math.ceil(request.internalWidth / (request.reflectionResolution === "full-rate" ? 1 : 2)),
+        height: Math.ceil(request.internalHeight / (request.reflectionResolution === "full-rate" ? 1 : 2)),
         format: "rgba16float",
         domain: "internal-full",
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC

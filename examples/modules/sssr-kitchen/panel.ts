@@ -11,16 +11,7 @@ export const PANEL = {
         control("view"),
         control("enabled", { label: "启用 SSSR" }),
         { key: "animate", label: "移动青色目标", kind: "boolean", value: false },
-        control("quality"),
-        {
-          key: "variance",
-          label: "方差增发阈值",
-          kind: "number",
-          value: 0.0016,
-          min: 0,
-          max: 0.01,
-          step: 0.0001
-        },
+        control("ssr-resolution"),
         {
           key: "lobe",
           label: "Debug lobe",

@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
-import { compileAppearanceGraph, appearanceCoatIsAbsent } from "../../.test-dist/material/AppearanceGraphCompiler.js";
+import {
+  compileAppearanceGraph,
+  appearanceCoatIsAbsent
+} from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS as defaults,
   resolveScreenSpaceReflectionsSettings as resolve,
@@ -35,11 +38,19 @@ test("SSSR coat capability uses immutable graph/range proof and retains live zer
   const absent = new AppearanceGraphBuilder();
   absent.output("baseColor", absent.constant([1, 1, 1]));
   assert.equal(appearanceCoatIsAbsent(compileAppearanceGraph(absent.build())), true);
-  for (const [kind, expected] of [["constant", true], ["parameter", false], ["bounded", true], ["dynamic", false]]) {
+  for (const [kind, expected] of [
+    ["constant", true],
+    ["parameter", false],
+    ["bounded", true],
+    ["dynamic", false]
+  ]) {
     const graph = new AppearanceGraphBuilder();
-    const value = kind === "constant" ? graph.constant(0) : kind === "parameter"
-      ? graph.parameter("live coat", 0, { low: 0, high: 1 })
-      : graph.input("animated coat", 1, "dynamic", { low: 0, high: kind === "bounded" ? 0 : 1 });
+    const value =
+      kind === "constant"
+        ? graph.constant(0)
+        : kind === "parameter"
+          ? graph.parameter("live coat", 0, { low: 0, high: 1 })
+          : graph.input("animated coat", 1, "dynamic", { low: 0, high: kind === "bounded" ? 0 : 1 });
     graph.output("coatWeight", value);
     assert.equal(appearanceCoatIsAbsent(compileAppearanceGraph(graph.build())), expected, kind);
   }
@@ -47,13 +58,12 @@ test("SSSR coat capability uses immutable graph/range proof and retains live zer
 
 test("SSSR settings are atomic, f32 safe and do not mix strength with signal history", () => {
   assert.equal(defaults.enabled, false);
-  assert.equal(defaults.varianceThreshold, 0.0016);
+  assert.equal(defaults.reflectionResolution, "low-rate");
   assert.equal(resolve(defaults, {}), defaults);
   for (const patch of [
     { strength: NaN },
-    { varianceThreshold: -1 },
-    { varianceThreshold: Infinity },
-    { varianceThreshold: 1e-40 },
+    { varianceThreshold: 0 },
+    { reflectionResolution: "adaptive" },
     { maxRoughness: 0 },
     { quality: "low" },
     { enabled: 1 },
@@ -66,8 +76,7 @@ test("SSSR settings are atomic, f32 safe and do not mix strength with signal his
     assert.throws(() => resolve(defaults, patch), RangeError);
   }
   assert.equal(key(defaults), key(resolve(defaults, { strength: 0.5 })));
-  assert.notEqual(key(defaults), key(resolve(defaults, { quality: "high" })));
-  assert.notEqual(key(defaults), key(resolve(defaults, { varianceThreshold: 0 })));
+  assert.notEqual(key(defaults), key(resolve(defaults, { reflectionResolution: "full-rate" })));
   assert.notEqual(key(defaults), key(resolve(defaults, { thicknessMeters: 0.03, metersPerWorldUnit: 2 })));
 });
 
@@ -76,10 +85,14 @@ test("SSSR complete viewport capacities include both lobes and skinny mip chains
   assert.equal(p.receiverBytes, 66355200);
   const base = planSssrCapacity(1920, 1080, limits, {}, false, 1);
   assert.equal(base.receiverBytes, 1920 * 1080 * 24);
-  assert.equal(p.activeBytes - base.activeBytes, 40 * p.pixels + 16 * p.tiles);
+  assert.equal(p.activeBytes - base.activeBytes, 8 * p.pixels + 32 * p.workPixels + 544);
   assert.throws(() => planSssrCapacity(16, 16, limits, {}, false, 0), /lobes/);
-  assert.equal(p.rayBytes, 16588800);
-  assert.equal(p.tiles, 32400);
+  assert.equal(p.rayBytes, 4147200);
+  assert.equal(p.workWidth, 960);
+  assert.equal(p.workHeight, 540);
+  const full = planSssrCapacity(1920, 1080, limits, {}, false, 2, false, "full-rate");
+  assert.equal(full.workPixels, p.workPixels * 4);
+  assert.equal(p.tiles, 8160);
   assert.equal(p.mipCount, 7);
   assert.ok(p.activeBytes <= 143 * p.pixels + 40 * p.tiles + 1048576);
   const narrow = planSssrCapacity(1, 2048, limits);
@@ -90,8 +103,11 @@ test("SSSR complete viewport capacities include both lobes and skinny mip chains
     planSssrCapacity(17, 19, limits, {}, true).activeBytes - planSssrCapacity(17, 19, limits).activeBytes,
     17 * 19 * 4
   );
-  assert.equal(planSssrCapacity(17, 19, limits, {}, false, 2, true).activeBytes -
-    planSssrCapacity(17, 19, limits).activeBytes, 17 * 19 * 8);
+  assert.equal(
+    planSssrCapacity(17, 19, limits, {}, false, 2, true).activeBytes -
+      planSssrCapacity(17, 19, limits).activeBytes,
+    9 * 10 * 8
+  );
   assert.throws(() => planSssrCapacity(3840, 2160, limits), /binding capacity/);
   const large = planSssrCapacity(
     3840,
@@ -102,7 +118,7 @@ test("SSSR complete viewport capacities include both lobes and skinny mip chains
   assert.equal(large.receiverBytes, 265420800);
   assert.throws(() => planSssrCapacity(1920, 1080, limits, { maxBytes: 1024 ** 2 }), /memory ceiling/);
   assert.throws(
-    () => planSssrCapacity(16, 16, { ...limits, maxStorageTexturesPerShaderStage: 3 }),
+    () => planSssrCapacity(16, 16, { ...limits, maxStorageTexturesPerShaderStage: 1 }),
     /complete profile/
   );
   assert.throws(() => resolveSssrMemorySettings({ maxBytes: 1024, ownerMaxBytes: 512 }), /owner/);
@@ -132,7 +148,9 @@ test("SSSR record preserves all normals, responses, baseline and flags; failure 
     assert.ok(Math.abs(value - values[index]) <= Math.max(2 ** -24, Math.abs(values[index]) / 1024))
   );
   assert.equal(decoded[15], 7);
-  words.forEach((word, index) => { if (!written.has(index)) assert.equal(word, 0xdeadbeef); });
+  words.forEach((word, index) => {
+    if (!written.has(index)) assert.equal(word, 0xdeadbeef);
+  });
   const before = words.slice();
   assert.throws(() => packSssrReceiver([...values.slice(0, 15), Infinity], words, 1));
   assert.deepEqual(words, before);

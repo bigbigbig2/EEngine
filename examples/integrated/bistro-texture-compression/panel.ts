@@ -54,10 +54,9 @@ export const PANEL = {
       expanded: false,
       controls: [
         control("ssr"),
-        control("ssr-quality"),
+        control("ssr-resolution"),
         control("ssr-roughness"),
         control("ssr-strength"),
-        control("ssr-variance"),
         control("ssr-thickness"),
         control("ssr-world-scale"),
         control("ssr-reset")

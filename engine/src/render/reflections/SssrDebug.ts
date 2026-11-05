@@ -2,31 +2,40 @@ import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
 import { FULLSCREEN_TRIANGLE_VERTEX_WGSL } from "../../shaders/fullscreen_triangle.js";
 import { SSSR_COLOR_WGSL, SSSR_FRAME_WGSL } from "../../shaders/sssr_common.js";
-import { SSSR_RECEIVER_WGSL, SSSR_UNIFORM_BYTES, type SssrDiagnosticMode, type SssrSignalCaptureMode } from "./SssrAbi.js";
+import { SSSR_RECEIVER_WGSL, type SssrDiagnosticMode, type SssrSignalCaptureMode } from "./SssrAbi.js";
 import { RenderDebugView } from "../../debug/RenderDebugView.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { SssrRuntime } from "./SssrRuntime.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 
-type DebugPipeline = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
+type DebugPipeline = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
 
 export function sssrDiagnosticMode(view: string | undefined): SssrDiagnosticMode | undefined {
   switch (view) {
-    case RenderDebugView.ScreenSpaceReflectionHitMiss: return "hit-confidence";
-    case RenderDebugView.ScreenSpaceReflectionHistoryConfidence: return "history-acceptance";
-    case RenderDebugView.ScreenSpaceReflectionSampling: return "sampling";
-    case RenderDebugView.ScreenSpaceReflectionReprojectionReason: return "reprojection-reason";
-    case RenderDebugView.ScreenSpaceReflectionEndpoint: return "endpoint-length";
-    default: return undefined;
+    case RenderDebugView.ScreenSpaceReflectionHitMiss:
+      return "hit-confidence";
+    case RenderDebugView.ScreenSpaceReflectionHistoryConfidence:
+      return "history-acceptance";
+    case RenderDebugView.ScreenSpaceReflectionSampling:
+      return "sampling";
+    case RenderDebugView.ScreenSpaceReflectionReprojectionReason:
+      return "reprojection-reason";
+    case RenderDebugView.ScreenSpaceReflectionEndpoint:
+      return "endpoint-length";
+    default:
+      return undefined;
   }
 }
 
 export function sssrSignalCaptureMode(view: string | undefined): SssrSignalCaptureMode | undefined {
   switch (view) {
-    case RenderDebugView.ScreenSpaceReflectionRaw: return "raw";
-    case RenderDebugView.ScreenSpaceReflectionReprojected: return "reprojected";
-    default: return undefined;
+    case RenderDebugView.ScreenSpaceReflectionRaw:
+      return "raw";
+    case RenderDebugView.ScreenSpaceReflectionReprojected:
+      return "reprojected";
+    default:
+      return undefined;
   }
 }
 
@@ -56,17 +65,27 @@ export function sssrDebugPipeline(view: string, enabled: boolean): DebugPipeline
   }
   switch (view) {
     case RenderDebugView.ScreenSpaceReflectionHitMiss:
-    case RenderDebugView.ScreenSpaceReflectionHistoryConfidence: return 2;
-    case RenderDebugView.ScreenSpaceReflectionSamples: return 3;
-    case RenderDebugView.ScreenSpaceReflectionVariance: return 4;
-    case RenderDebugView.ScreenSpaceReflectionNormal: return 5;
-    case RenderDebugView.ScreenSpaceReflectionRoughness: return 6;
-    case RenderDebugView.ScreenSpaceReflectionSampling: return 7;
-    case RenderDebugView.ScreenSpaceReflectionReprojectionReason: return 8;
+    case RenderDebugView.ScreenSpaceReflectionHistoryConfidence:
+      return 2;
+    case RenderDebugView.ScreenSpaceReflectionSamples:
+      return 3;
+    case RenderDebugView.ScreenSpaceReflectionVariance:
+      return 4;
+    case RenderDebugView.ScreenSpaceReflectionNormal:
+      return 5;
+    case RenderDebugView.ScreenSpaceReflectionRoughness:
+      return 6;
+    case RenderDebugView.ScreenSpaceReflectionSampling:
+      return 7;
+    case RenderDebugView.ScreenSpaceReflectionReprojectionReason:
+      return 8;
     case RenderDebugView.ScreenSpaceReflectionRaw:
-    case RenderDebugView.ScreenSpaceReflectionReprojected: return 9;
-    case RenderDebugView.ScreenSpaceReflectionEndpoint: return 10;
-    default: return 1;
+    case RenderDebugView.ScreenSpaceReflectionReprojected:
+      return 1;
+    case RenderDebugView.ScreenSpaceReflectionEndpoint:
+      return 9;
+    default:
+      return 1;
   }
 }
 
@@ -85,7 +104,18 @@ export class SssrDebug {
   }
 
   constructor(device: GPUDevice) {
-    this.pipelines = ["inactive", "signal", "diagnostic", "samples", "variance", "normal", "roughness", "sampling", "reprojection-reason", "qualified-signal", "endpoint"].map((mode) => {
+    this.pipelines = [
+      "inactive",
+      "signal",
+      "diagnostic",
+      "samples",
+      "variance",
+      "normal",
+      "roughness",
+      "sampling",
+      "reprojection-reason",
+      "endpoint"
+    ].map((mode) => {
       let declarations = "@group(0) @binding(0) var signal: texture_2d<f32>;";
       let body = "let rgb = vec3f(values[u32(coordinate.y) * extent.x + u32(coordinate.x)]);";
       let coordinates = `let extent = textureDimensions(signal);
@@ -102,26 +132,6 @@ export class SssrDebug {
 ${SSSR_COLOR_WGSL}`;
           body = `let radiance = max(sssr_to709(textureLoad(signal, coordinate, 0).rgb) / max(exposure[0], 1e-20), vec3f(0.0));
   let rgb = radiance / (vec3f(1.0) + radiance);`;
-          break;
-        case "qualified-signal":
-          declarations += `
-@group(0) @binding(1) var<storage, read> exposure: array<f32>;
-${SSSR_FRAME_WGSL}
-@group(0) @binding(2) var<storage, read> receivers: array<u32>;
-@group(0) @binding(3) var<uniform> frame: SssrFrame;
-@group(0) @binding(4) var depth: texture_2d<f32>;
-${SSSR_RECEIVER_WGSL}
-${SSSR_COLOR_WGSL}`;
-          body = `let index = u32(coordinate.y) * extent.x + u32(coordinate.x);
-  let guide = sssr_receiver_guide(index, frame.dimensions.w);
-  let flags = sssr_receiver_flags(index);
-  let valid = (flags & 1u) != 0u && (flags & (2u << frame.dimensions.w)) != 0u &&
-    guide.w < frame.settings.x && textureLoad(depth, coordinate, 0).x > 0.0;
-  var rgb = vec3f(0.0);
-  if (valid) {
-    let radiance = max(sssr_to709(textureLoad(signal, coordinate, 0).rgb) / max(exposure[0], 1e-20), vec3f(0.0));
-    rgb = radiance / (vec3f(1.0) + radiance);
-  }`;
           break;
         case "diagnostic":
         case "sampling":
@@ -179,9 +189,10 @@ ${SSSR_RECEIVER_WGSL}`;
   let receiver = sssr_receiver(coordinate.y * extent.x + coordinate.x);
   let lobe = select(receiver.base, receiver.coat, frame.dimensions.w == 1u);
   let valid = (u32(receiver.baseline.w) & 1u) != 0u;`;
-          body = mode === "normal"
-            ? "let rgb = select(vec3f(0.0), lobe.xyz * inverseSqrt(max(dot(lobe.xyz, lobe.xyz), 1e-20)) * 0.5 + vec3f(0.5), valid);"
-            : "let rgb = select(vec3f(0.0), vec3f(sqrt(max(lobe.w, 0.0))), valid);";
+          body =
+            mode === "normal"
+              ? "let rgb = select(vec3f(0.0), lobe.xyz * inverseSqrt(max(dot(lobe.xyz, lobe.xyz), 1e-20)) * 0.5 + vec3f(0.5), valid);"
+              : "let rgb = select(vec3f(0.0), vec3f(sqrt(max(lobe.w, 0.0))), valid);";
           break;
       }
       const code = `${FULLSCREEN_TRIANGLE_VERTEX_WGSL.replace("fn main(", "fn vs_main(")}
@@ -192,22 +203,9 @@ ${declarations}
   return vec4f(rgb, 1.0);
 }`;
       const module = device.createShaderModule({ code, label: `SSSR/debug ${mode}` });
-      let layout: GPUPipelineLayout | "auto" = "auto";
-      if (mode === "qualified-signal") {
-        const products = device.createBindGroupLayout({
-          entries: [
-            { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-            { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
-            { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
-            { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: SSSR_UNIFORM_BYTES } },
-            { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } }
-          ]
-        });
-        layout = device.createPipelineLayout({ bindGroupLayouts: [products] });
-      }
       return new PreparedRenderPipeline(device, {
         label: `SSSR/debug ${mode}`,
-        layout,
+        layout: "auto",
         vertex: { module, entryPoint: "vs_main" },
         fragment: { module, entryPoint: "fs_main", targets: [{ format: "rgba16float" }] },
         primitive: { topology: "triangle-list" }
@@ -215,13 +213,24 @@ ${declarations}
     });
   }
 
-  encode(command: GPUCommandContext, output: unknown, view: string, lobe: 0 | 1,
-    runtime: SssrRuntime | null, diagnostic?: GPUBuffer): void {
+  encode(
+    command: GPUCommandContext,
+    output: unknown,
+    view: string,
+    lobe: 0 | 1,
+    runtime: SssrRuntime | null,
+    diagnostic?: GPUBuffer
+  ): void {
     if (runtime !== null && lobe >= runtime.frame.capacity.lobeCount) {
       runtime = null;
     }
     const index = sssrDebugPipeline(view, runtime !== null);
-    if (index === 9 && !runtime?.frame.capturedSignal) {
+    if (
+      (view === RenderDebugView.ScreenSpaceReflectionRaw ||
+        view === RenderDebugView.ScreenSpaceReflectionReprojected) &&
+      runtime &&
+      !runtime.frame.capturedSignal
+    ) {
       throw new Error("SSSR selected signal view lacks its producer capture");
     }
     const pipeline = this.pipelines[index]!.requirePrepared();
@@ -239,39 +248,40 @@ ${declarations}
           { binding: 1, resource: { buffer: frame.uniforms[lobe]! } }
         ];
       } else {
-        const signal = index === 9 ? frame.capturedSignal! : index === 3 || index === 4
-          ? lobe === 0 ? frame.baseStatistics : frame.coatStatistics!
-          : view === RenderDebugView.ScreenSpaceReflectionResolve
-            ? lobe === 0 ? frame.basePrefilter : frame.coatPrefilter!
-            : lobe === 0 ? frame.base : frame.coat!;
+        const signal =
+          view === RenderDebugView.ScreenSpaceReflectionRaw ||
+          view === RenderDebugView.ScreenSpaceReflectionReprojected
+            ? frame.capturedSignal!
+            : index === 3 || index === 4
+              ? lobe === 0
+                ? frame.baseStatistics
+                : frame.coatStatistics!
+              : view === RenderDebugView.ScreenSpaceReflectionResolve
+                ? lobe === 0
+                  ? frame.base
+                  : frame.coat!
+                : lobe === 0
+                  ? frame.base
+                  : frame.coat!;
         let signalView = this.views.get(signal);
         if (!signalView) {
           signalView = signal.createView();
           this.views.set(signal, signalView);
         }
         entries = [{ binding: 0, resource: signalView }];
-        if (index === 2 || index === 7 || index === 8 || index === 10) {
+        if (index === 2 || index === 7 || index === 8 || index === 9) {
           if (!diagnostic) {
             throw new Error("SSSR diagnostic view lacks its producer buffer");
           }
           entries.push({ binding: 1, resource: { buffer: diagnostic } });
-        } else if (index === 1 || index === 9) {
+        } else if (index === 1) {
           entries.push({ binding: 1, resource: { buffer: frame.currentExposure, size: 4 } });
-          if (index === 9) {
-            let depthView = this.views.get(frame.depth);
-            if (!depthView) {
-              depthView = frame.depth.createView({ baseMipLevel: 0, mipLevelCount: 1 });
-              this.views.set(frame.depth, depthView);
-            }
-            entries.push(
-              { binding: 2, resource: { buffer: frame.receivers, size: frame.capacity.receiverBytes } },
-              { binding: 3, resource: { buffer: frame.uniforms[lobe]! } },
-              { binding: 4, resource: depthView }
-            );
-          }
         }
       }
-      pass.setBindGroup(0, this.groups.create(command.device, { layout: pipeline.getBindGroupLayout(0), entries }));
+      pass.setBindGroup(
+        0,
+        this.groups.create(command.device, { layout: pipeline.getBindGroupLayout(0), entries })
+      );
     }
     pass.draw(3);
     pass.end();

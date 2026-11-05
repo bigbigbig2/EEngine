@@ -1084,6 +1084,21 @@ SR3实际映射：`ffx_sssr_classify_tiles.h::ClassifyTiles`的wave prefix/count
 
 SR3真实展厅拒绝了SR1的全候选repair-mask预计算与大candidate坐标/权重缓存；现在仅保存普通mask/插值guide，最终选中候选才计算四tap repair统计资格，坐标/权重从UV重建。完整9×9协作矩的两组水平累计使用显式vec3，数学/求和顺序不变。34项algorithm与28项真实production GPU（含subgroup准确ray/copy/tile单writer、全部三种新debug、fused HDR/geometry、base-only、事务及真实SCGI/VSM/AO/FSR3组合）支持这个新执行Adapt。未取得ISA，不宣称测得spill数量。最终画质、热降频背景与真实成本只读重构执行，不把源名称或测试通过当作性能证明。
 
+### SSSR V4 Fixed-Rate（2026-11-05，替换上面的历史三阶段生产合同）
+
+当前authority：[设计](../design/eengine-sssr-v4-fixed-rate-2026-11.md) / [执行](../implementation/eengine-sssr-v4-fixed-rate-execution-2026-11.md)。AMD固定revision `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` / MIT不变，本轮重新取回核对`ffx_sssr_intersect.h`与`ffx_denoiser_reflections_reproject.h`真实源码；manifest保留原始文件hash用于追溯。
+
+| Original Source / 分类 | 本地 owner → 产品 → consumer | 保留与变化 |
+| --- | --- | --- |
+| AMD `ffx_sssr_intersect.h::{SampleGGXVNDF, FFX_SSSR_HierarchicalRaymarch, FFX_SSSR_ValidateHit, Intersect}`，保留移植内核 | `sssr_intersect.ts` → rate raw/confidence + R32F endpoint → V4 temporal | VNDF、Hi-Z推进、自命中/背面/边缘/thickness、NPOT depth、miss环境、confidence/endpoint独立资格不删；输入由精确全率WorkSurface pixel取得，输出改工作域，旧quad copy已退休 |
+| AMD `ffx_sssr_prepare_blue_noise_texture.h`与固定noise资产，保留移植 | `sssr_prepare.ts` / noise table → Intersect | Sobol/scrambling、golden-ratio phase、128²RG8不变；indirect改为实际work rays的12B二维dispatch |
+| AMD Classify prefix/reservation，保留压缩primitive；完整Classify profile退休 | `sssr_classify.ts` → bounded ray queue → Intersect | 可选subgroups与portable64lane前缀保留；移除variance增发、mirror/balanced四像素copy，固定每eligible工作像素一ray，无adaptive/例外队列 |
+| AMD reflections Reproject/Prefilter/Resolve，生产profile退休 | 文件直接删除 | 不继续宣称完整denoiser Adapt；旧source/oracle数值只供Git/历史记录，不把新小核称为旧算法同值 |
+| Wicked Engine `d2fa9019e315ba69f20a3330a59036ddb45d0120` / MIT，Source-reviewed reference only | 实际研究 `shaders/ssr_raytraceCS.hlsl`、`ssr_temporalCS.hlsl`、`ssr_upsampleCS.hlsl` | 比较half domain、motion/virtual候选和重建数据流；cheap/expensive ray分类、variance驱动半径违反本轮固定预算，未复制/移植其完整profile |
+| Local V4 | `sssr_work_prepare` →24B双缓冲几何映射；`sssr_temporal` →rate temporal/statistics；`sssr_spatial` →rate history；`sssr_composite` →full HDR | 精确Native Identity借读、Seed.xy方向/Seed.z预期深度、GPU exposure、固定9tap/4tap重建、Native baseline once；全部为本地算法与接线，不归为AMD/Wicked完整降噪adoption |
+
+独立GPU oracle保留VNDF/Hi-Z/ValidateHit/endpoint旧语义，新增奇数工作域、固定SPP、非恒定信号重建能量、身份拒绝、曝光与切档abort；生产Oracle覆盖Native普通/Product/MASK与多lobe、motion/departure、device loss和组合。最终结果、失败分类和全Dungeon净成本只读V4执行记录；通过不代表源denoiser数值等价或无热降频的普适速度资格。
+
 ## 4. Virtual Shadow 与世界 GI
 
 ### VSM V4 Design Source Map（2026-10-10，reference only）

@@ -2713,7 +2713,9 @@ export class Renderer {
         this.device.limits,
         this._initializationConfig?.screenSpaceReflectionsMemory,
         false,
-        reflectionLobes
+        reflectionLobes,
+        false,
+        reflectionSettings.reflectionResolution
       );
       if (state.reflectionError !== undefined) throw state.reflectionError;
       if (state.reflection === null) {
@@ -2727,7 +2729,7 @@ export class Renderer {
       const signalCapture =
         this._reflectionDebugLobe < reflectionLobes &&
         sssrSignalCaptureMode(this._render_debug_view) !== undefined;
-      if (!state.reflection.canAdmit(state.width, state.height, diagnostic, reflectionLobes, signalCapture)) {
+      if (!state.reflection.canAdmit(state.width, state.height, diagnostic, reflectionLobes, signalCapture, reflectionSettings.reflectionResolution)) {
         this._lastFrameDeferral = "gpu-completion";
         this._frameCoordinator.deferFrame();
         return false;
@@ -3369,6 +3371,7 @@ export class Renderer {
         hasLit,
         surfelGi: surfelGiFrame !== null,
         reflectionProfile,
+        reflectionResolution: reflectionSettings.reflectionResolution,
         reflectionDebugLobe: this._reflectionDebugLobe,
         aoProfile:
           ambientOcclusion.enabled && ambientOcclusion.strength > 0 && hasLit && activeSets.length > 0

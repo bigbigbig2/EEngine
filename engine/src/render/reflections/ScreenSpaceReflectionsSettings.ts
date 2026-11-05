@@ -1,11 +1,10 @@
-/** Full-resolution opaque reflections. Settings are device independent; changes
+/** Fixed-rate opaque reflections. Low-rate uses ceil(internal extent / 2); full-rate is an explicit setting. Allocation failure throws without changing rate. Settings are device independent; changes
  * are applied to a submitted frame atomically. Invalid patches throw and leave
  * the caller's immutable snapshot intact. Cost scales with eligible ray/tile work. */
 export interface ScreenSpaceReflectionsSettings {
   readonly enabled: boolean;
   readonly strength: number;
-  readonly quality: "balanced" | "high";
-  readonly varianceThreshold: number;
+  readonly reflectionResolution: "low-rate" | "full-rate";
   readonly maxRoughness: number;
   readonly thicknessMeters: number;
   readonly metersPerWorldUnit: number;
@@ -16,8 +15,7 @@ export const SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS: Readonly<ScreenSpaceRefl
   Object.freeze({
     enabled: false,
     strength: 1,
-    quality: "balanced",
-    varianceThreshold: 0.0016,
+    reflectionResolution: "low-rate",
     maxRoughness: Math.sqrt(0.2),
     thicknessMeters: 0.015,
     metersPerWorldUnit: 1,
@@ -36,16 +34,16 @@ export function resolveScreenSpaceReflectionsSettings(
     }
   }
   const next = { ...current, ...patch };
-  if (typeof next.enabled !== "boolean" || (next.quality !== "balanced" && next.quality !== "high")) {
-    throw new RangeError("Reflections require boolean enabled and balanced/high quality");
+  if (
+    typeof next.enabled !== "boolean" ||
+    (next.reflectionResolution !== "low-rate" && next.reflectionResolution !== "full-rate")
+  ) {
+    throw new RangeError("Reflections require boolean enabled and low-rate/full-rate resolution");
   }
-  for (const name of ["strength", "temporalStability", "varianceThreshold"] as const) {
+  for (const name of ["strength", "temporalStability"] as const) {
     if (!Number.isFinite(next[name]) || next[name] < 0 || next[name] > 1) {
       throw new RangeError(`Reflections ${name} must be finite in [0, 1]`);
     }
-  }
-  if (next.varianceThreshold > 0 && Math.fround(next.varianceThreshold) < MIN_NORMAL_F32) {
-    throw new RangeError("Reflections varianceThreshold must be zero or normal finite f32");
   }
   for (const name of ["maxRoughness", "thicknessMeters", "metersPerWorldUnit"] as const) {
     if (
@@ -76,8 +74,7 @@ export function resolveScreenSpaceReflectionsSettings(
 /** Strength is a final color correction, independent of the accumulated signal. */
 export function screenSpaceReflectionsHistoryKey(settings: ScreenSpaceReflectionsSettings): string {
   return JSON.stringify([
-    settings.quality,
-    Math.fround(settings.varianceThreshold),
+    settings.reflectionResolution,
     Math.fround(settings.maxRoughness ** 2),
     Math.fround(settings.thicknessMeters / settings.metersPerWorldUnit),
     Math.fround(settings.metersPerWorldUnit),

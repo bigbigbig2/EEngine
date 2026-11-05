@@ -63,6 +63,9 @@ FrameProgram的实际stage/product及lowering决定当前功能依赖；未接�
 
 2026-10-15：Renderer按有效lit/非空/正strength需求惰性创建SssrRuntime，等待整Native物理profile和算法PSO就绪再admit帧。FrameProgram将最终Depth、Native receiver/H、Seed/response/完整identity及GPU曝光连接到同一encoder中的SSSR宏，宏版本化其真实私有depth/history owner；corrected opaque由FrameGraph持有并借给SSR，进入Sky/Aerial及Native/FSR/bypass后续链。数值设置晚绑定，strength正值编辑仅reset颜色、保SSR累计，其他反射参数/cut/extent变化重置相应历史；成功submit才提交SSR phase、矩阵与配置签名。off/empty/all-unlit成功切换后退休资源并释放debug绑定，abort/retry不前移角色，恢复保desired设置。实际验证及成本只读[SSSR执行§5](../implementation/eengine-sssr-execution-2026-10.md#5-ssr-2-生产接入与逐项复核2026-10-15)。
 
+2026-11-05：上述SSSR外部Native/HDR合同保留，内部已由[Fixed-Rate V4](../design/eengine-sssr-v4-fixed-rate-2026-11.md)替换。默认low-rate（ceil内部宽高/2），手动full-rate共用同管线；24B双缓冲work mapping、rate raw/temporal/九tap spatial及rate radiance/statistics history，全率identity-qualified HDR重建；旧Reproject/Prefilter/Resolve、normal/depth全率快照与整图copy已删。rate进入workset与FrameProgram identity，提交/中止/退休仍由ordinary frame控制；实际验证与成本只读[V4执行](../implementation/eengine-sssr-v4-fixed-rate-execution-2026-11.md)。
+
+
 2026-10-14：AO设置是Renderer设备无关desired快照，普通帧捕获后通过SceneFrameBindings晚绑定；图key仅增加有效quality/denoise，off归一化。实际AO内容签名与最后成功submit的签名分开，变化只失效color/当前颜色后端，不标camera cut、不动Seed identity/HZB/VSM/曝光；abort/defer不提交新签名，retry仍处理颜色reset。empty成功提交清空AO签名，unlit不要求AO工作；device recovery checkpoint保存运行期七项设置，replacement首次准备前恢复。无新history、owner容器或独立submit。具体验证范围只读[AO执行](../implementation/eengine-ao-functionality-execution-2026-10.md#5-ao-1-实施与核对2026-10-14)。
 
 `SurfacePresentPass` 已在当前主图消费 DisplayColorGrading 生成的 SDR/HDR LUT、GT7 与曝光/去预曝光比例；内部 setGrade 可重建 LUT，但 RendererConfig 未提供对应完整公开调色设置。无生产或验证消费者的旧独立 ColorGradingPass、MotionBlurPass 与 SharedColorPyramidPass 已删除；不能从独立 ColorGradingPass 未调度推断现行显示没有调色/色调映射，也不能从旧 color pyramid 存在推断 SSR/SSGI 已有可直接消费的颜色版本。

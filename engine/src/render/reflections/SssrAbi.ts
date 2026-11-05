@@ -2,7 +2,8 @@ import { encodeFloat16 } from "../../core/Float16.js";
 
 export type SssrProfile = "off" | "base" | "base-coat";
 export type SssrLobeCount = 1 | 2;
-export type SssrDiagnosticMode = "hit-confidence" | "history-acceptance" | "sampling" | "reprojection-reason" | "endpoint-length";
+export type SssrDiagnosticMode =
+  "hit-confidence" | "history-acceptance" | "sampling" | "reprojection-reason" | "endpoint-length";
 export type SssrSignalCaptureMode = "raw" | "reprojected";
 
 export function isSssrProfile(profile: SssrProfile | undefined): boolean {
@@ -15,7 +16,10 @@ export function sssrReceiverStride(lobes: SssrLobeCount): number {
   }
   return 16 + 8 * lobes;
 }
-export const SSSR_UNIFORM_BYTES = 528;
+export const SSSR_UNIFORM_BYTES = 544;
+/** Scalar/vec2 storage layout, 24 bytes: pixel, reverse-Z, packed base/coat.
+ * Exact identity is borrowed from current/previous full Native identity at the mapped pixel. */
+export const SSSR_WORK_SURFACE_BYTES = 24;
 export const SSSR_RAY_BYTES = 8;
 export const SSSR_NOISE_BYTES = 819200;
 export const SSSR_SOURCE_REVISION = "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55";
@@ -42,6 +46,10 @@ export interface SssrCapacity {
   readonly width: number;
   readonly height: number;
   readonly pixels: number;
+  readonly workWidth: number;
+  readonly workHeight: number;
+  readonly workPixels: number;
+  readonly rate: 1 | 2;
   readonly tilesX: number;
   readonly tilesY: number;
   readonly tiles: number;
@@ -76,7 +84,8 @@ export function planSssrCapacity(
   memory: SssrMemorySettings = {},
   debug = false,
   lobeCount: SssrLobeCount = 2,
-  signalCapture = false
+  signalCapture = false,
+  reflectionResolution: "low-rate" | "full-rate" = "low-rate"
 ): SssrCapacity {
   if (
     ![width, height].every(
@@ -89,15 +98,23 @@ export function planSssrCapacity(
     throw new RangeError("SSSR requires one or two independent lobes");
   }
   const pixels = width * height;
-  const tilesX = Math.ceil(width / 8);
-  const tilesY = Math.ceil(height / 8);
+  if (reflectionResolution !== "low-rate" && reflectionResolution !== "full-rate") {
+    throw new RangeError("SSSR requires an explicit fixed resolution");
+  }
+  const rate = reflectionResolution === "low-rate" ? 2 : 1;
+  const workWidth = Math.ceil(width / rate);
+  const workHeight = Math.ceil(height / rate);
+  const workPixels = workWidth * workHeight;
+  const tilesX = Math.ceil(workWidth / 8);
+  const tilesY = Math.ceil(workHeight / 8);
   const tiles = tilesX * tilesY;
-  const rayBytes = pixels * SSSR_RAY_BYTES;
+  const rayBytes = workPixels * SSSR_RAY_BYTES;
   const receiverBytes = pixels * sssrReceiverStride(lobeCount);
   if (
     !Number.isSafeInteger(pixels) ||
     pixels > 0xffffffff ||
-    receiverBytes > Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize)
+    Math.max(receiverBytes, workPixels * SSSR_WORK_SURFACE_BYTES, rayBytes) >
+      Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize)
   ) {
     throw new RangeError("SSSR full receiver/ray identity exceeds storage binding capacity");
   }
@@ -106,19 +123,18 @@ export function planSssrCapacity(
     throw new RangeError("SSSR dispatch exceeds two-dimensional capacity");
   }
   if (
-    limits.maxStorageTexturesPerShaderStage < 4 ||
+    limits.maxStorageTexturesPerShaderStage < 2 ||
     limits.maxStorageBuffersPerShaderStage < 7 ||
-    limits.maxSampledTexturesPerShaderStage < 11 ||
-    limits.maxComputeWorkgroupStorageSize < 10240 ||
+    limits.maxSampledTexturesPerShaderStage < 9 ||
+    limits.maxComputeWorkgroupStorageSize < 1600 ||
     limits.maxComputeInvocationsPerWorkgroup < 64 ||
     limits.maxComputeWorkgroupSizeX < 64 ||
     limits.maxComputeWorkgroupSizeY < 8 ||
     limits.maxUniformBufferBindingSize < SSSR_UNIFORM_BYTES ||
-    limits.maxTextureDimension2D < 128 ||
-    limits.maxTextureArrayLayers < 2
+    limits.maxTextureDimension2D < 128
   ) {
     throw new RangeError(
-      "SSSR complete profile requires four storage textures, seven buffers and 10 KiB shared memory"
+      "SSSR complete profile requires two storage textures, seven buffers, nine sampled textures and 1600 B shared memory"
     );
   }
   const mipCount = Math.min(7, Math.floor(Math.log2(Math.max(width, height))) + 1);
@@ -126,10 +142,18 @@ export function planSssrCapacity(
   for (let mip = 0; mip < mipCount; mip++) {
     depthBytes += 4 * Math.max(1, width >> mip) * Math.max(1, height >> mip);
   }
-  // L independent radiance/statistics/normal/average histories; queues and
-  // 18P scratch are sequentially shared. Borrowed receiver is in admission.
-  const ownedBytes = (32 * lobeCount + 38) * pixels + depthBytes + (16 * lobeCount + 4) * tiles + SSSR_NOISE_BYTES + 4096;
-  const activeBytes = ownedBytes + receiverBytes + (debug ? 4 * pixels : 0) + (signalCapture ? 8 * pixels : 0);
+  // Per lobe: two RGBA16F radiance + two RGBA16F statistics histories (32B/work).
+  // Shared: two 24B work surfaces, raw+temporal RGBA16F (16), ray length (4), rays (8).
+  // Output stays full rate. No tile averages, full-rate geometry history or radiance copies.
+  const ownedBytes =
+    (32 * lobeCount + 76) * workPixels +
+    8 * pixels +
+    depthBytes +
+    SSSR_NOISE_BYTES +
+    SSSR_UNIFORM_BYTES * lobeCount +
+    20;
+  const activeBytes =
+    ownedBytes + receiverBytes + (debug ? 4 * pixels : 0) + (signalCapture ? 8 * workPixels : 0);
   if (activeBytes > resolveSssrMemorySettings(memory).maxBytes) {
     throw new RangeError("SSSR active working set exceeds its memory ceiling");
   }
@@ -138,6 +162,10 @@ export function planSssrCapacity(
     width,
     height,
     pixels,
+    workWidth,
+    workHeight,
+    workPixels,
+    rate,
     tilesX,
     tilesY,
     tiles,
@@ -152,13 +180,20 @@ export function planSssrCapacity(
 
 /** Three/four planar half-vec4 regions; canonical input has sixteen fields.
  * Alpha is shared across stages, flags are exact and never carry an ID. */
-export function packSssrReceiver(values: readonly number[], target: Uint32Array, pixel = 0, lobes: SssrLobeCount = 2): void {
+export function packSssrReceiver(
+  values: readonly number[],
+  target: Uint32Array,
+  pixel = 0,
+  lobes: SssrLobeCount = 2
+): void {
   const wordsPerPixel = sssrReceiverStride(lobes) / 4;
   const pixels = target.length / wordsPerPixel;
   if (
     values.length !== 16 ||
     !Number.isInteger(pixels) ||
-    !Number.isSafeInteger(pixel) || pixel < 0 || pixel >= pixels
+    !Number.isSafeInteger(pixel) ||
+    pixel < 0 ||
+    pixel >= pixels
   ) {
     throw new RangeError("SSSR receiver requires sixteen values, a planar target and a valid pixel");
   }
@@ -185,6 +220,15 @@ export function packSssrReceiver(values: readonly number[], target: Uint32Array,
       encodeFloat16(values[pair * 2]!) | (encodeFloat16(values[pair * 2 + 1]!) << 16);
   }
 }
+
+export const SSSR_WORK_SURFACE_WGSL = /* wgsl */ `
+struct SssrWorkSurface {
+  pixel: u32,
+  z: f32,
+  base: vec2u,
+  coat: vec2u,
+}
+`;
 
 export const SSSR_RECEIVER_WGSL = /* wgsl */ `
 struct SssrReceiver {
@@ -230,8 +274,12 @@ fn sssr_write_receiver(index: u32, base: vec4f, coat: vec4f, response: vec4f, ba
   let offset = index * 2u;
   reflection_receivers[offset] = pack2x16float(base.xy);
   reflection_receivers[offset + 1u] = pack2x16float(base.zw);
-  ${lobes === 2 ? `reflection_receivers[pixels * 2u + offset] = pack2x16float(coat.xy);
-  reflection_receivers[pixels * 2u + offset + 1u] = pack2x16float(coat.zw);` : ""}
+  ${
+    lobes === 2
+      ? `reflection_receivers[pixels * 2u + offset] = pack2x16float(coat.xy);
+  reflection_receivers[pixels * 2u + offset + 1u] = pack2x16float(coat.zw);`
+      : ""
+  }
   let response_offset = pixels * ${lobes * 2}u + offset;
   reflection_receivers[response_offset] = pack2x16float(response.xy);
   reflection_receivers[response_offset + 1u] = pack2x16float(response.zw);

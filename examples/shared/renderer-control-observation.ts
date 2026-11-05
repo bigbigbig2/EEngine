@@ -45,12 +45,11 @@ export function observeRendererControls(ui: ExampleControls, renderer: () => Ren
     "debug-view": (r) => r.render_debug_view,
     exposure: (r) => r.fixedExposure
   };
-  const reflection = ui.has("variance");
+  const reflection = ui.has("ssr-resolution");
   const shortSettings = reflection
     ? ({
         enabled: "enabled",
-        quality: "quality",
-        variance: "varianceThreshold",
+        "ssr-resolution": "reflectionResolution",
         roughness: "maxRoughness",
         strength: "strength",
         thickness: "thicknessMeters",

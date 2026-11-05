@@ -498,6 +498,7 @@ export const oracles = Object.freeze([
     allowPrefixes: [
       "engine/src/render/assets/textures/",
       "engine/src/render/assets/sssr/",
+        "engine/src/render/assets/surfel-gi/",
       "engine/src/assets/web-cook/wasm/vendor/"
     ],
     timeoutMs: 180000,
@@ -512,7 +513,7 @@ export const oracles = Object.freeze([
     requiredFeatures: ["texture-formats-tier1"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 8 },
     description:
-      "Selected full SSSR and reflection denoiser, bounded two-lobe nonproduction closure and independent small numeric fixtures.",
+      "Fixed-rate SSSR V4, dual-lobe energy, identity, exposure and transactional rate history.",
     timeoutMs: 180000
   }),
   Object.freeze({

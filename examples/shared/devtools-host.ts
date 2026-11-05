@@ -119,6 +119,10 @@ export function createDevToolsHost(options: {
     uiStats() {
       return panel?.viewStats ?? null;
     },
+    /** Local validation host access; not part of the engine public API. */
+    inspectRenderer() {
+      return owner();
+    },
     status() {
       const renderer = options.renderer();
       if (!renderer?.device) {
@@ -270,6 +274,7 @@ export function createDevToolsHost(options: {
     setEffects(settings: {
       ao?: boolean;
       sssr?: boolean;
+      reflectionResolution?: "low-rate" | "full-rate";
       temporal?: boolean;
       bloom?: boolean;
       shadows?: boolean;
@@ -284,6 +289,9 @@ export function createDevToolsHost(options: {
       }
       if (settings.sssr !== undefined) {
         renderer.setScreenSpaceReflectionsSettings({ enabled: settings.sssr });
+      }
+      if (settings.reflectionResolution !== undefined) {
+        renderer.setScreenSpaceReflectionsSettings({ reflectionResolution: settings.reflectionResolution });
       }
       if (settings.temporal !== undefined) {
         renderer.fsr3_enabled = settings.temporal;

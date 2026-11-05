@@ -679,21 +679,15 @@ const definitions: Record<string, ControlDefinition> = {
     label: "Reset XeGTAO",
     kind: "action"
   },
-  "ssr-quality": {
-    key: "ssr-quality",
-    label: "Quality",
+  "ssr-resolution": {
+    key: "ssr-resolution",
+    label: "Reflection resolution",
     kind: "select",
     choices: [
-      {
-        value: "balanced",
-        label: "Balanced"
-      },
-      {
-        value: "high",
-        label: "High"
-      }
+      { value: "low-rate", label: "Low rate (half width / height)" },
+      { value: "full-rate", label: "Full rate" }
     ],
-    value: "balanced"
+    value: "low-rate"
   },
   "ssr-roughness": {
     key: "ssr-roughness",
@@ -711,14 +705,6 @@ const definitions: Record<string, ControlDefinition> = {
     min: 0,
     max: 1,
     step: 0.05
-  },
-  "ssr-variance": {
-    key: "ssr-variance",
-    label: "Variance threshold",
-    kind: "number",
-    value: 0.0016,
-    min: 0,
-    max: 1
   },
   "ssr-thickness": {
     key: "ssr-thickness",

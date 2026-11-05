@@ -81,5 +81,40 @@
     "sha256": "11b613c467f85e4ad558dc7d3e5b046f0fc3207c607dbb289623fdff922cf612",
     "encoding": "little-endian u32: 65536 Sobol values followed by 131072 scrambling values; ranking is unused in the selected 1spp profile"
   },
-  "profile": "SSSR 1.5 and Reflections Denoiser 1.3 FP32 algorithm with documented WebGPU storage/execution adaptations"
+  "profile": "V4 fixed low-rate/full-rate: retained FidelityFX GGX VNDF/Hi-Z/ValidateHit/blue-noise kernels; local fixed one-SPP classifier, temporal-first denoiser, nine-tap spatial filter and full-rate identity-qualified reconstruction. The FidelityFX Reflections Denoiser three-stage profile is retired.",
+  "v4": {
+    "classification": "Local fixed one ray per eligible work pixel; retained subgroup prefix/reservation primitive, no variance/copy/adaptive sampling.",
+    "retained": {
+      "sssr_intersect.ts": [
+        "SampleGGXVNDF",
+        "FFX_SSSR_HierarchicalRaymarch",
+        "FFX_SSSR_ValidateHit",
+        "finite endpoint length independent of hit confidence"
+      ],
+      "sssr_prepare.ts": [
+        "pinned Sobol/scrambling",
+        "blue-noise phase",
+        "bounded two-dimensional indirect arguments"
+      ]
+    },
+    "local": [
+      "sssr_work_prepare.ts",
+      "sssr_temporal.ts",
+      "sssr_spatial.ts",
+      "sssr_composite.ts",
+      "SssrRuntime.ts"
+    ],
+    "reviewedReference": {
+      "upstream": "https://github.com/turanszkij/WickedEngine",
+      "revision": "d2fa9019e315ba69f20a3330a59036ddb45d0120",
+      "license": "MIT",
+      "files": [
+        "WickedEngine/shaders/ssr_raytraceCS.hlsl",
+        "WickedEngine/shaders/ssr_temporalCS.hlsl",
+        "WickedEngine/shaders/ssr_upsampleCS.hlsl"
+      ],
+      "use": "Source comparison only; not copied/ported. Variable cheap/expensive ray work and variance-driven filter radius rejected for this explicitly fixed-rate profile."
+    },
+    "notCovered": "No claim of FidelityFX denoiser numerical parity, Wicked SSR complete adoption, vendor ISA or universal image parity."
+  }
 }
