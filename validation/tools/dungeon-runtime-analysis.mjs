@@ -6,10 +6,11 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { chromium } from "../node_modules/playwright-core/index.mjs";
 import { launchChrome } from "../../tools/gpu-oracle/browser.mjs";
+import { installDungeonGpuAudit } from "./dungeon-gpu-audit.mjs";
 
-const root = resolve(import.meta.dirname, "../..");
 const args = process.argv.slice(2);
 const option = (key, fallback) => (args.includes(`--${key}`) ? args[args.indexOf(`--${key}`) + 1] : fallback);
+const root = resolve(option("source-root", resolve(import.meta.dirname, "../..")));
 const suite = option("suite", "baseline");
 const rounds = Number(option("rounds", "3"));
 const frames = Number(option("frames", "128"));
@@ -23,7 +24,7 @@ const url = new URL(
   option("url", "http://localhost:5173/integrated/dungeon-warkarma-texture-compression/index.html"),
 );
 url.searchParams.set("devtools", "1");
-if (suite === "gi") url.searchParams.set("gi", "1");
+if (suite === "gi" || args.includes("--gi")) url.searchParams.set("gi", "1");
 if (option("native-slice", null)) url.searchParams.set("nativeCostSlice", option("native-slice"));
 assert.ok(
   [
@@ -39,6 +40,7 @@ assert.ok(
     "facts",
     "overlap",
     "vsm",
+    "recheck",
   ].includes(suite),
 );
 assert.ok(frames >= 16 && frames <= 128 && rounds >= 1 && rounds <= 4);
@@ -60,6 +62,14 @@ const report = {
     headless: !args.includes("--headed"),
     audit: args.includes("--audit"),
     vsmSpecialize,
+    sourceRoot: root,
+    gi: suite === "gi" || args.includes("--gi"),
+    resourceAudit: args.includes("--resource-audit"),
+    reuseProof: args.includes("--reuse-proof"),
+    facts: args.includes("--facts"),
+    nativeReplay: args.includes("--native-replay"),
+    settledInterior: args.includes("--settled-interior"),
+    admissionProfile: option("admission-profile", "latency"),
   },
   startedAt: new Date().toISOString(),
   windows: [],
@@ -156,6 +166,8 @@ try {
     if (m.type() === "error") report.errors.push({ phase, kind: "console", message: m.text() });
   });
   await page.setViewportSize({ width, height });
+  if (args.includes("--resource-audit"))
+    await page.addInitScript(installDungeonGpuAudit, { readbackUsage: false });
   await page.addInitScript(
     ({ audit, vsmSpecialize }) => {
       window.runtimeProbe = {
@@ -289,7 +301,7 @@ try {
   assert.equal(report.loaded.failure, null);
   assert.equal(report.loaded.fixture, false);
   assert.equal(report.loaded.asset.triangles, 86875);
-  assert.equal(report.loaded.renderState.surfelGi.enabled, suite === "gi");
+  assert.equal(report.loaded.renderState.surfelGi.enabled, suite === "gi" || args.includes("--gi"));
   if (vsmSpecialize) assert.equal(report.loaded.renderState.vsmSettings.filterMode, "stable-pcf");
   report.page = await page.evaluate(() => ({
     dpr: devicePixelRatio,
@@ -309,7 +321,7 @@ try {
     },
     { commit: report.revision, version: null, dirty: report.dirtyPaths.length > 0 },
   );
-  if (["profile", "motion", "span", "overlap"].includes(suite)) {
+  if (["profile", "motion", "span", "overlap", "recheck"].includes(suite)) {
     await page.evaluate(
       async (moduleUrl) => {
         const { Renderer } = await import(moduleUrl);
@@ -331,6 +343,146 @@ try {
         };
       },
       `/@fs/${root.replaceAll("\\", "/")}/engine/src/render/pipeline/RendererCore.ts`,
+    );
+  }
+  if (suite === "recheck") {
+    await page.evaluate(
+      async ({ base, reuseProof }) => {
+        const p = window.runtimeProbe;
+        p.submissions = [];
+        p.poolGets = { buffer: 0, bufferReuse: 0, texture: 0, textureReuse: 0 };
+        p.vsmSamples = [];
+        p.vsmReadbacks = [];
+        p.poolSeen = { buffer: new WeakSet(), texture: new WeakSet() };
+        p.queueReuse = { buffer: 0, texture: 0 };
+        const { GPUCommandContext } = await import(base + "/framegraph/GPUCommandContext.ts");
+        const finish = GPUCommandContext.prototype.finish;
+        GPUCommandContext.prototype.finish = function (...args) {
+          const start = performance.now();
+          const result = finish.apply(this, args);
+          if (this.wasSubmitted && p.vsmReadbacks.length) {
+            const reads = p.vsmReadbacks.splice(0);
+            for (const read of reads)
+              void read.buffer.mapAsync(GPUMapMode.READ).then(
+                () => {
+                  read.record.words = Array.from(new Uint32Array(read.buffer.getMappedRange()));
+                  read.buffer.unmap();
+                  read.buffer.destroy();
+                },
+                (error) => {
+                  read.record.error = String(error);
+                  read.buffer.destroy();
+                },
+              );
+          }
+          if (p.active && this.wasSubmitted && this.label === "Renderer/visibility-frame") {
+            const renderer = p.renderer;
+            const entry = {
+              at: this.submittedAtMs,
+              finishMs: this.finishCpuMs,
+              submitMs: this.submitCpuMs,
+              closeMs: performance.now() - start,
+              completedAt: null,
+              coordinator: renderer._frameCoordinator.evidence(),
+            };
+            p.submissions.push(entry);
+            void this.gpuDone.then(
+              () => {
+                entry.completedAt = performance.now();
+              },
+              (error) => {
+                entry.failure = String(error);
+              },
+            );
+            if (p.submissions.length % 16 === 0)
+              entry.pools = {
+                buffer: renderer.graphics.buffer_allocator_main.evidence(),
+                texture: renderer.graphics.allocator_textures.evidence(),
+                stagingBytes: renderer.graphics.buffer_allocator_staging.gpu_memory_usage,
+              };
+          }
+          return result;
+        };
+        for (const [kind, file, name] of [
+          ["buffer", "GPUBufferAllocator", "GPUBufferAllocator"],
+          ["texture", "GPUTextureAllocator", "GPUTextureAllocator"],
+        ]) {
+          const type = (await import(base + "/gpu/" + file + ".ts"))[name];
+          const pending = new WeakMap();
+          if (reuseProof && type.prototype.releaseSubmitted) {
+            const release = type.prototype.releaseSubmitted;
+            type.prototype.releaseSubmitted = function (resource, fence) {
+              const token = {};
+              pending.set(resource, token);
+              void fence.then(
+                () => {
+                  if (pending.get(resource) === token) pending.delete(resource);
+                },
+                () => {
+                  if (pending.get(resource) === token) pending.delete(resource);
+                },
+              );
+              return release.call(this, resource, fence);
+            };
+          }
+          const get = type.prototype.get;
+          type.prototype.get = function (...args) {
+            const resource = get.apply(this, args);
+            if (p.active) {
+              p.poolGets[kind]++;
+              if (p.poolSeen[kind].has(resource)) p.poolGets[kind + "Reuse"]++;
+              if (reuseProof && pending.has(resource)) p.queueReuse[kind]++;
+            }
+            p.poolSeen[kind].add(resource);
+            return resource;
+          };
+        }
+        if (reuseProof) {
+          // Copies are enabled only by a --facts window, after performance sampling.
+          // They share the production encoder and never determine visible work.
+          const begin = GPUCommandEncoder.prototype.beginComputePass;
+          GPUCommandEncoder.prototype.beginComputePass = function (descriptor) {
+            const pass = begin.call(this, descriptor);
+            if (descriptor?.label === "VSM/complete demand and ordered residency") {
+              const end = pass.end.bind(pass),
+                encoder = this;
+              pass.end = () => {
+                end();
+                if (!p.vsmFactsEnabled || !p.active || p.vsmSamples.length >= 32) return;
+                const vsm = [...p.renderer.worldStates.values()].find((world) => world.vsm)?.vsm;
+                if (!vsm) return;
+                const sources = [
+                  ["raw", vsm.requestedPages, vsm.requestedPages.size],
+                  ["demand", vsm.demand, 16],
+                  ["admission", vsm.getBuffer("admissionStatistics"), 144],
+                  ["allocation", vsm.allocation, 16],
+                  ["overflow", vsm.overflowCounters, 32],
+                  ["activeWords", vsm.getBuffer("demandWords"), 16],
+                ].filter((item) => item[1] && item[1].usage & GPUBufferUsage.COPY_SRC);
+                let size = 0;
+                const fields = sources.map(([name, buffer, bytes]) => {
+                  const field = { name, offset: size, bytes };
+                  size += bytes;
+                  return field;
+                });
+                const buffer = p.renderer.device.createBuffer({
+                  label: "Diagnostic/VSM frame facts",
+                  size,
+                  usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+                });
+                sources.forEach((source, index) =>
+                  encoder.copyBufferToBuffer(source[1], 0, buffer, fields[index].offset, source[2]),
+                );
+                const record = { at: performance.now(), fields, words: null };
+                p.vsmSamples.push(record);
+                p.vsmReadbacks.push({ buffer, record });
+              };
+            }
+            return pass;
+          };
+        }
+      },
+      { base: `/@fs/${root.replaceAll("\\", "/")}/engine/src`, reuseProof: args.includes("--reuse-proof") },
     );
   }
   const defaultCamera = report.loaded.renderState.camera;
@@ -357,6 +509,11 @@ try {
         const p = window.runtimeProbe;
         p.raf = [];
         p.renderCalls = [];
+        if (p.submissions) p.submissions = [];
+        if (p.poolGets) for (const key in p.poolGets) p.poolGets[key] = 0;
+        if (p.queueReuse) for (const key in p.queueReuse) p.queueReuse[key] = 0;
+        if (p.vsmSamples) p.vsmSamples = [];
+        p.vsmFactsEnabled = facts;
         p.active = true;
         if (mode === "capture")
           h.beginCapture({
@@ -392,6 +549,21 @@ try {
         longTasks: p.longTasks,
         observations: structuredClone(window.rendererDevTools.observations()),
         status: window.rendererDevTools.status(),
+        submissions: p.submissions,
+        poolGets: p.poolGets,
+        queueReuse: p.queueReuse,
+        vsmSamples: p.vsmSamples,
+        resourceAudit: window.dungeonGpuAudit?.snapshot(),
+        diagnosticState: p.renderer
+          ? {
+              coordinator: p.renderer._frameCoordinator.evidence(),
+              bufferPool: p.renderer.graphics.buffer_allocator_main.evidence(),
+              texturePool: p.renderer.graphics.allocator_textures.evidence(),
+              memory: p.renderer.memoryEvidence(),
+              graph: p.renderer.mainFrameGraphEvidence(),
+              programs: p.renderer.graphics.appearance_programs.evidence(),
+            }
+          : null,
       };
     });
     const afterMetrics = await metrics();
@@ -424,7 +596,7 @@ try {
   const measure = async (name, mode = "capture", facts = false, motion = false) => {
     const w = await startWindow(name, mode, facts);
     if (motion) {
-      await page.evaluate(
+      w.motion = await page.evaluate(
         async ({ duration, camera }) => {
           const start = performance.now();
           const target = camera.target;
@@ -446,6 +618,7 @@ try {
             );
           }
           window.rendererDevTools.setCamera(camera.position, target, false);
+          return { start, end: performance.now(), duration };
         },
         { duration: windowMs, camera: defaultCamera },
       );
@@ -466,6 +639,13 @@ try {
   };
   await page.evaluate(() => window.rendererDevTools.select({ enabled: false }));
   await waitFrames();
+  if (option("admission-profile", null)) {
+    await page.evaluate(
+      (profile) => window.rendererDevTools.setEffects({ admissionProfile: profile }),
+      option("admission-profile"),
+    );
+    await waitFrames();
+  }
   await page.screenshot({ path: resolve(out, "default.png") });
   if (["pilot", "baseline", "throughput", "gi"].includes(suite)) {
     for (let i = 0; i < rounds; i++) {
@@ -492,6 +672,135 @@ try {
         await waitFrames(90);
         await measure(`post-motion-gpu-${i}`);
       }
+    }
+  }
+  if (suite === "recheck") {
+    const quick = args.includes("--static-only");
+    for (let i = 0; i < rounds; i++) {
+      await measure(`default-off-${i}`, "off");
+      await measure(`default-gpu-${i}`);
+      if (quick) continue;
+      await page.evaluate(() => window.rendererDevTools.setCamera([6, 9, 12], [2.336, 7.058, -0.518]));
+      await measure(`interior-inflow-${i}`, "off");
+      if (args.includes("--inflow-capture")) await measure(`interior-inflow-work-${i}`, "capture", true);
+      await waitFrames();
+      if (args.includes("--settled-interior"))
+        await waitUntil(() => {
+          const report = window.rendererDevTools.report();
+          return (
+            report.failure ||
+            (report.load.refinement?.phase === "view-settled" && !report.texture?.virtual?.pending)
+          );
+        });
+      await page.screenshot({ path: resolve(out, `interior-${i}.png`) });
+      await measure(`interior-off-${i}`, "off");
+      await measure(`interior-gpu-${i}`);
+      if (args.includes("--facts")) await measure(`interior-work-${i}`, "capture", true);
+      await page.evaluate((c) => window.rendererDevTools.setCamera(c.position, c.target), defaultCamera);
+      await waitFrames();
+      await measure(`motion-gpu-${i}`, "capture", false, true);
+      if (args.includes("--inflow-capture")) await measure(`motion-work-${i}`, "capture", true, true);
+      await measure(`post-motion-immediate-${i}`, "off");
+      await waitFrames();
+      await measure(`post-motion-gpu-${i}`);
+      await page.evaluate(() => window.rendererDevTools.setCamera([2.3, 7, -90], [2.3, 7, -180]));
+      await measure(`look-away-${i}`, "off");
+      await page.evaluate((c) => window.rendererDevTools.setCamera(c.position, c.target), defaultCamera);
+      await measure(`return-inflow-${i}`, "off");
+      if (args.includes("--inflow-capture")) await measure(`return-inflow-work-${i}`, "capture", true);
+      await waitFrames();
+      await measure(`return-stable-gpu-${i}`);
+    }
+    if (args.includes("--facts")) {
+      await measure("default-work", "capture", true);
+      report.productionFacts = await page.evaluate(async () => {
+        const r = window.runtimeProbe.renderer;
+        const worlds = [...r.worldStates.values()];
+        const scene = [...r.worldStates.keys()][0];
+        const native = r.graphics.render_world.runtime(scene)?.nativeMaterials;
+        const shaders = native
+          ? native.publication.bins.map((bin) => {
+              const source = native.publication.descriptor(bin.programIndex).source;
+              const begin = source.indexOf("fn vsm_sample_query(");
+              const end = source.indexOf("var<private> vsm_visibility_qualified", begin);
+              return {
+                programIndex: bin.programIndex,
+                bindingSet: bin.bindingSet,
+                sourceBytes: source.length,
+                filterEntry: begin >= 0 ? source.slice(begin, end) : null,
+              };
+            })
+          : [];
+        const vsm = worlds.find((world) => world.vsm)?.vsm;
+        if (!vsm) return { shaders };
+        // Cold diagnostic copy only after ordinary performance windows. Uses
+        // an independent readback submit and never steers production work.
+        await r.device.queue.onSubmittedWorkDone();
+        const entries = [
+          ["raw", vsm.requestedPages, 0, vsm.requestedPages.size],
+          ["demand", vsm.demand, 0, 16],
+          ["admission", vsm.getBuffer("admissionStatistics"), 0, 144],
+          ["allocation", vsm.allocation, 0, 16],
+          ["overflow", vsm.overflowCounters, 0, 32],
+          ["activeWords", vsm.getBuffer("demandWords"), 0, 16],
+        ].filter((entry) => entry[1] && entry[1].usage & GPUBufferUsage.COPY_SRC);
+        const reads = entries.map((entry) =>
+          r.device.createBuffer({ size: entry[3], usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
+        );
+        const encoder = r.device.createCommandEncoder();
+        entries.forEach((entry, i) => encoder.copyBufferToBuffer(entry[1], entry[2], reads[i], 0, entry[3]));
+        r.device.queue.submit([encoder.finish()]);
+        const values = {};
+        for (let i = 0; i < entries.length; i++) {
+          await reads[i].mapAsync(GPUMapMode.READ);
+          values[entries[i][0]] = Array.from(new Uint32Array(reads[i].getMappedRange()));
+          reads[i].unmap();
+          reads[i].destroy();
+        }
+        return { shaders, values, capabilities: vsm.capabilities };
+      });
+    }
+    if (args.includes("--native-replay")) {
+      // Supplemental frozen full-Dungeon replay. Ordinary performance windows
+      // above remain untouched; reuse the existing exact-HDR comparison oracle.
+      await page.evaluate(
+        async (base) => {
+          const p = window.runtimeProbe;
+          const { NativeSurface } = await import(base + "/render/surface/NativeSurface.ts");
+          const prepare = NativeSurface.prototype.prepareFrameNow;
+          NativeSurface.prototype.prepareFrameNow = function (frame, ...rest) {
+            p.nativeReplayFrame = frame;
+            return prepare.call(this, frame, ...rest);
+          };
+        },
+        `/@fs/${root.replaceAll("\\", "/")}/engine/src`,
+      );
+      await waitFrames(4);
+      report.nativeReplay = await page.evaluate(
+        async (base) => {
+          const p = window.runtimeProbe,
+            r = p.renderer;
+          const render = r.render;
+          r.render = () => {};
+          try {
+            await r.device.queue.onSubmittedWorkDone();
+            const scene = [...r.worldStates.keys()][0];
+            const native = r.graphics.render_world.runtime(scene).nativeMaterials;
+            const { compareNativeVsmFilters } = await import(
+              base + "/engine/tests/oracle/vsm-native-filter-performance.mjs"
+            );
+            return await compareNativeVsmFilters(
+              r.device,
+              p.nativeReplayFrame,
+              native.active.sources,
+              r.graphics.appearance_programs,
+            );
+          } finally {
+            r.render = render;
+          }
+        },
+        `/@fs/${root.replaceAll("\\", "/")}`,
+      );
     }
   }
   if (suite === "isolation") {
@@ -712,6 +1021,35 @@ try {
       await waitFrames();
       await measure(`${mode}-${i}`);
     }
+  }
+  if (suite === "recheck" && args.includes("--profile")) {
+    const events = [];
+    cdp.on("Tracing.dataCollected", ({ value }) => events.push(...value));
+    await cdp.send("Profiler.enable");
+    await cdp.send("Profiler.setSamplingInterval", { interval: 1000 });
+    await cdp.send("Profiler.start");
+    await cdp.send("HeapProfiler.startSampling", {
+      samplingInterval: 32768,
+      includeObjectsCollectedByMajorGC: true,
+      includeObjectsCollectedByMinorGC: true,
+    });
+    await cdp.send("Tracing.start", {
+      categories: "v8,disabled-by-default-v8.gc,devtools.timeline",
+      options: "record-as-much-as-possible",
+    });
+    await measure("cpu-allocation-profile", "off");
+    const done = new Promise((resolve) => cdp.once("Tracing.tracingComplete", resolve));
+    await cdp.send("Tracing.end");
+    await done;
+    await writeFile(resolve(out, "trace.json"), JSON.stringify({ traceEvents: events }));
+    await writeFile(
+      resolve(out, "cpu.cpuprofile"),
+      JSON.stringify((await cdp.send("Profiler.stop")).profile),
+    );
+    await writeFile(
+      resolve(out, "allocations.json"),
+      JSON.stringify((await cdp.send("HeapProfiler.stopSampling")).profile),
+    );
   }
   phase = "release";
   report.beforeRelease = await page.evaluate(() => {

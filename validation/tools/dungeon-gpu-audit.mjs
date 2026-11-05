@@ -136,7 +136,7 @@ export function installDungeonGpuAudit(options = {}) {
       device = this;
       // Diagnostic-only readback of query identity and invalidation facts.
       let observedDesc =
-        method === "createBuffer" && /(?:\/pageConstants$|^VSM\/[^/]+\/generation$)/.test(desc.label ?? "")
+        options.readbackUsage !== false && method === "createBuffer" && /(?:\/pageConstants$|^VSM\/[^/]+\/generation$)/.test(desc.label ?? "")
           ? { ...desc, usage: desc.usage | GPUBufferUsage.COPY_SRC }
           : desc;
       if (temporalCaptureEnabled) {

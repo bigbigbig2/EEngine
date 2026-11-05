@@ -8,6 +8,7 @@ export function distribution(values) {
   const q = (p) => v[Math.max(0, Math.ceil(v.length * p) - 1)] ?? null;
   return {
     n: v.length,
+    min: v[0] ?? null,
     mean: v.length ? v.reduce((a, b) => a + b, 0) / v.length : null,
     p50: q(0.5),
     p95: q(0.95),
@@ -16,7 +17,7 @@ export function distribution(values) {
   };
 }
 const delta = (values) => values.slice(1).map((v, i) => v - values[i]);
-function summarizeCapture(c) {
+export function summarizeCapture(c) {
   const scopes = new Map(c.catalogs.scopes.map((s) => [s.id, s]));
   const topologies = new Map(
     c.catalogs.topologies.map((t) => [t.id, new Map(t.passes.map((p) => [p.id, p]))]),
@@ -128,6 +129,7 @@ function summarizeCapture(c) {
     auxiliaryDropped: c.capture.auxiliaryDroppedRecords,
   };
 }
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
 const result = {};
 for (const entry of await readdir(base, { withFileTypes: true })) {
   if (!entry.isDirectory()) continue;
@@ -336,3 +338,5 @@ for (const [name, suite] of Object.entries(result))
       })),
     }),
   );
+
+}
