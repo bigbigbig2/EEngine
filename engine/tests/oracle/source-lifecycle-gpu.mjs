@@ -164,6 +164,14 @@ export async function runSourceLifecycleGpu() {
     scene.add(withdrawn);
     const preparing = renderer.prepare(scene);
     await entered;
+    const committed = world.runtime(scene);
+    const framesBeforePreparation = renderer.frame_count;
+    await draw();
+    await draw();
+    check(renderer.frame_count >= framesBeforePreparation + 2,
+      "committed frames must continue while the new native publication is awaiting readiness");
+    check(world.runtime(scene) === committed && committed.instanceCount === 2,
+      "in-flight candidate must not expose its third instance to old-world readers");
     scene.remove(withdrawn);
     resume();
     await preparing;
@@ -308,6 +316,7 @@ export async function runSourceLifecycleGpu() {
       pass: true,
       forcedPublicationAbort: true,
       forcedFrameAbort: true,
+      committedFramesDuringPreparation: true,
       lateWithdrawal: true,
       releaseDuringPreparation: true,
       worldQueryIsolation: true,

@@ -112,6 +112,7 @@ export type {
 export { load_usd } from "./loaders/load_usd.js";
 export { loadProductModel } from "./loaders/loadProductModel.js";
 export { loadAssetRelease, AssetReleaseScene } from "./loaders/loadAssetRelease.js";
+export type { AssetReleaseCellEntry, AssetReleaseSceneOptions } from "./loaders/loadAssetRelease.js";
 export { AssetRelease } from "./assets/AssetRelease.js";
 export type { AssetAccessEvent, AssetAccessObserver } from "./assets/AssetRelease.js";
 export type { LoadProductModelOptions } from "./loaders/loadProductModel.js";

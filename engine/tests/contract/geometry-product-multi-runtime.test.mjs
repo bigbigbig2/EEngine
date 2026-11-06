@@ -56,7 +56,7 @@ function fakeDevice() {
 }
 
 function makeFixture(revision = 0) {
-  const payloads = [writeTriangleProductPage(new Uint8Array(262144)), writeTriangleProductPage(new Uint8Array(262144).fill((revision + 1) & 0xff))];
+  const payloads = [writeTriangleProductPage(new Uint8Array(TRIANGLE_PRODUCT_PAYLOAD_BYTES)), writeTriangleProductPage(new Uint8Array(TRIANGLE_PRODUCT_PAYLOAD_BYTES))];
   const pageRecords = new Uint8Array(64);
   const pageView = new DataView(pageRecords.buffer);
   for (let pageId = 0; pageId < payloads.length; pageId++) {
@@ -129,7 +129,17 @@ function makeFixture(revision = 0) {
     activationPageIds: new Uint32Array([0]),
   };
   addTriangleProductPages(descriptor, 2);
-  attachTriangleQuerySection(descriptor);
+  // One coarse-to-fine cut: only page zero is a bootstrap root. Independent
+  // triangle leaves on both pages would require both pages pinned at startup.
+  new DataView(payloads[0].buffer).setUint8(46, 1);
+  new DataView(payloads[0].buffer).setUint32(76, 1, true);
+  new DataView(assetRecords.buffer).setUint32(104, 1, true);
+  new DataView(assetRecords.buffer).setUint32(108, 1, true);
+  attachTriangleQuerySection(descriptor, payloads);
+  for (let pageId = 0; pageId < payloads.length; pageId++) {
+    const digest = createHash("sha256").update(payloads[pageId]).digest();
+    descriptor.pageRecords.set(digest.subarray(0, 16), pageId * 32);
+  }
   const source = {
     descriptor,
     async readPage(pageId, signal) {
@@ -144,6 +154,7 @@ function makeFixture(revision = 0) {
         decodedHash128: descriptor.pageRecords.slice(pageId * 32, pageId * 32 + 16),
         decodedPageHash128: hash.subarray(0, 16),
         bytes: bytes.slice().buffer,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer,
       };
     },
     released: 0,

@@ -2737,3 +2737,22 @@ Native静态布局、FrameProgram、debug、生命周期与设置删除是Local 
 原verify-offline-scene的WASM decode→Query verify→resident属性→source primitive唯一性/完整性→placement stable IDs与实例总量，分别映射到offline-geometry-verifier、offline-geometry-worker-pool和唯一主线程汇总；独立产品拥有独立leafCoverage，无共享coverage竞争。asset-size-geometry::inspectGeometryPack原算法直接复用，经offline-geometry-inspector的有界range reader并行执行，全部numeric统计/remarks按原产品顺序合并。没有省略分支、降精度或用便宜检查代替decode。test-only offline-verifier-oracle保留原串行完整检查作为调度回归oracle，不作为生产fallback；原单文件SHA256为 f381fb0fa439f9b46cb1adfce6a506a6f6d24567d72c3c686142cba0ac5bf432。
 
 适配：最多13CPU workers、4路发布I/O、每worker最多128MiB/4MiB窗口、失效/异常时取消并排空；既有group/prototype/placement算法抽到offline-geometry-products供producer与发布恢复共同使用。格式/BlockID/逻辑产品与物理发布结果的小输入字节一致通过；完整Zorah发布与全页验证已于2026-11-06完成；没有同条件基线，不声明净提速。来源状态仍为Local集成，不晋级上游adoption，见[执行§26](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-parallel-publication-execution)。
+
+## 2026-11-06 Zorah 视角流式运行时修复（Local）
+
+Local 工程集成：`loadAssetRelease.ts` 的离散块激活/逐块退休直接复用本仓库 AssetRelease.readMany、认证链、Model/InstanceSet 和引用计数；`ScenePublication.ts` / `RendererCore.ts` / `GpuRenderWorld.ts` 复用既有 staged publication、稀疏 reconcile 与提交/退休栅栏。新增的是有界目录 LRU、示例可见工作集/预取顺序及协作 CPU 构建，不复制外部算法，无新的 upstream revision/license 或 adoption 声明。原 Geometry/Query/LOD/压缩/页调度算法与其来源许可保持原账本。范围与未运行的 GPU/性能验证见[运行时执行第17节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#17-zorah-运行时流式流程修复2026-11-06)。
+
+<a id="geometry-reconstruction-20261106"></a>
+## 2026-11-06 Geometry 离线与运行时统一重构：来源研究与拟采用
+
+状态：只读研究/设计，**没有新 production 移植、算法采用资格或性能证明**。唯一目标与执行边界见[设计](../design/eengine-geometry-cook-runtime-reconstruction-2026-11.md) / [执行计划](../implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md)。文章 [Billions of triangles redux](https://zeux.io/2026/09/30/billions-of-triangles-redux/)用于解释误差、属性、覆盖和压缩，作者机器的离线时间不作为本机承诺。
+
+| 固定来源 / license / 具体源入口 | 拟本地映射与采用方式 | 保留、差异和未覆盖项 |
+|---|---|---|
+| [meshoptimizer](https://github.com/zeux/meshoptimizer/tree/9e1f07b159d3cb777f1c67ed31fc11fd117986f4)，`9e1f07b159d3cb777f1c67ed31fc11fd117986f4`，MIT；`demo/clusterlod.h::{clodBuild,clodBuildHierarchy,clodLocalIndices}`，内部 `partition/lockBoundary/simplify/boundsMerge`；既有 meshlet codec | **拟直接复用**固定原版内核，替换 GeometryCooker 本地 DAG 主循环；本地输入域/产品/Query 接入 | 保边界锁、属性保护、误差单调、终止/空输出、完整 refine。显式光栅 profile：ErrorClamped/Permissive、merge1/add0、Sloppy关闭、dilation仅指定资产；不是复制上游全部默认。Query4/Surface lineage 无上游等价产物，必须在新产品闭包中独立解决，不能删语义。 |
+| [vk_lod_clusters](https://github.com/nvpro-samples/vk_lod_clusters/tree/20352f04a5bce46938ca63871c1389b0fac921fa)，`20352f04a5bce46938ca63871c1389b0fac921fa`，Apache-2.0（衍生 meshopt 文件保 MIT）；`scene_cluster_lod.cpp::buildGeometryLod/storeGroup`；`scene_streaming.cpp::cmdBeginFrame/handleCompletedRequest/cmdPreTraversal/cmdEndFrame`；`stream_update_scene.comp.glsl::main` | **参考组织与拟语义适配**：持久场景、bootstrap、request/storage/update/resident、局部地址补丁、完成后回收 | 不复制 Vulkan/CLAS/设备地址框架；用 u32 bank/offset/generation 和本地统一 submit；persistent 粗层纳入本地总预算。其主要 RAM→VRAM 边界不覆盖 HTTP/磁盘/Worker。NVIDIA clusterlod 副本增加人工 terminal group，拟采用上游原版多 roots 而非该增补。 |
+| 同 NVIDIA pin；`traversal_run.comp.glsl` / `traversal_run_groups.comp.glsl`、`streaming.glsl` / `stream_agefilter_groups.comp.glsl` | **参考并拟移植必要 cut 语义**：node/group 阶段、父子互补、missing-page 保 coarse、request 去重/usage | WebGPU multi-pass；拒绝 persistent poll、u64 atomic 地址时间复用与固定 subgroup 假设；本地 bounded candidate overflow 属原创容量机制，必须单独 oracle，不归因上游。 |
+| 同 NVIDIA pin；`scene_cluster_compression.cpp::{compressGroupTriangles,decompressGroupTriangles,compressGroup,decompressGroup}` | **参考** CPU 解码和上传分离；meshlet 无损 codec 继续直接使用本地固定库 | 不移植其位置/UV 有损量化，不因压缩率好而改变精度；Raw/codec profitability、size/alignment、失败拒绝保留。 |
+| [nanite-webgpu](https://github.com/Scthe/nanite-webgpu/tree/b9cd33f65bb3cdba0464717e0fa621d330d2116f)，`b9cd33f65bb3cdba0464717e0fa621d330d2116f`，MIT；`cullMeshletsPass.wgsl.ts`、`drawnMeshletsBuffer.ts`、`rasterizeSwPass.wgsl.ts` | **仅对照研究** WebGPU cull/indirect/布局，不作完整替代 | 拒绝全 leaf meshlet×instance 预分配、16-bit depth/压缩normal软件光栅与 billboard 替代生产几何；重复实例三角形数量不代表本包独特几何驻留能力。 |
+
+Local original：磁盘 Range/Worker 有界流水线、增量世界与材质事务、完整候选溢出处理、consumer epoch 合并、WebGPU映射/abort/fence/device 生命周期。上述本地方案尚无新 oracle/真实生产 GPU 消费证据；实施后才逐项更新 Adopt/Adapt 与未覆盖列表。旧来源及原失败记录保持原状态。

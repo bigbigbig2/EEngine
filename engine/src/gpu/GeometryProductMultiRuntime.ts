@@ -170,6 +170,7 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
   readonly #pool: GeometryProductBytePool;
   readonly #removePoolListener: () => void;
   readonly #metadataLimit: number;
+  readonly #metadataReservationLimit: number;
   #metadataEpoch = 0;
   #metadataSerial = 0;
   #bankHeaderBytes = 0;
@@ -224,6 +225,9 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
       limits.maxBufferSize,
       limits.maxStorageBufferBindingSize
     );
+    this.#metadataReservationLimit = options.metadataBytes === undefined
+      ? 256 * 1024 ** 2
+      : Math.max(256 * 1024 ** 2, this.#metadataLimit * 3);
     this.#profile = selectGeometryProductResidencyProfileV1(
       {
         maxBufferSize: Number(device.limits.maxBufferSize),
@@ -272,7 +276,8 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
     }
     const releaseMetadataReservation = reserveGeometryProductMetadataBytes(
       device,
-      this.#metadataLayout.byteLength
+      this.#metadataLayout.byteLength,
+      this.#metadataReservationLimit
     );
     this.#ranges = {};
     for (const name of ["asset", "root", "hierarchy", "group", "page", "vertexFormat"] as const) {
@@ -1173,7 +1178,9 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
   }
 
   private createMetadataBuffer(layout: MultiMetadataLayout): { buffer: GPUBuffer; release: () => void } {
-    const releaseBudget = reserveGeometryProductMetadataBytes(this.#device, layout.byteLength);
+    const releaseBudget = reserveGeometryProductMetadataBytes(
+      this.#device, layout.byteLength, this.#metadataReservationLimit
+    );
     try {
       const buffer = this.#device.createBuffer({
         label: "EEngine Geometry metadata capacity candidate",

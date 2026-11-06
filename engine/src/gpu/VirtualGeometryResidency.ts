@@ -198,6 +198,8 @@ export interface VirtualGeometryResidencyEvidenceV1 {
 }
 
 export interface VirtualGeometryResidencyOptionsV1 extends GeometryProductResidencyProfileOptionsV1 {
+  /** Shared device CPU Query roots/pages. Omitted preserves the 64 MiB default. */
+  readonly queryCpuBytes?: number;
   /** Scene directory owns GPU metadata; this owner retains CPU source and pages. */
   readonly directory?: GeometryProductPageLocationSinkV1;
   /** Internal preparation notification, not permission to consume GPU pages. */
@@ -325,6 +327,7 @@ export class VirtualGeometryResidency {
   readonly #pageInfluence = new Map<number, ProductResidentPage>();
   #queryRootBytes = 0;
   #queryCpuBytes = 0;
+  #queryCpuLimit = QUERY_CPU_CAPACITY_BYTES;
   /** Asset changes whose tighten bounds are waiting for the frame that carries
    * their content revision. Drained by the VSM damage owner. */
   readonly #pendingInfluences = new Map<number, GeometryResidencyInfluenceV1>();
@@ -477,8 +480,12 @@ export class VirtualGeometryResidency {
         query.incomingOffsets.byteLength +
         query.incomingClusters.byteLength +
         query.roots.byteLength;
-      if (queryRootBytes > QUERY_CPU_CAPACITY_BYTES - (queryCpuLedgers.get(device)?.bytes ?? 0)) {
-        throw new RangeError("Geometry query CPU working set exceeds the shared 64 MiB admission capacity");
+      const queryLimit = options.queryCpuBytes ?? QUERY_CPU_CAPACITY_BYTES;
+      if (!Number.isSafeInteger(queryLimit) || queryLimit < 1 || queryLimit > 8 * 1024 ** 3) {
+        throw new RangeError("Query CPU budget must be in 1 byte..8 GiB");
+      }
+      if (queryRootBytes > queryLimit - (queryCpuLedgers.get(device)?.bytes ?? 0)) {
+        throw new RangeError("Geometry query CPU working set exceeds its configured shared admission capacity");
       }
       if (!Number.isInteger(productGeneration) || productGeneration <= 0 || productGeneration === 0xffffffff)
         throw new RangeError("productGeneration must be a non-zero u32");
@@ -504,6 +511,7 @@ export class VirtualGeometryResidency {
         options.directory
       );
       owner.#queryRootBytes = queryRootBytes;
+      owner.#queryCpuLimit = queryLimit;
       owner.#reserveQueryCpu(owner.#queryRootBytes);
       // Replaced Products can remain alive only through a query snapshot. They
       // no longer occur in the runtime's current directory at device loss.
@@ -1599,8 +1607,8 @@ export class VirtualGeometryResidency {
       ledger = { bytes: 0 };
       queryCpuLedgers.set(this.device, ledger);
     }
-    if (bytes > QUERY_CPU_CAPACITY_BYTES - ledger.bytes) {
-      throw new RangeError("Geometry query CPU working set exceeds the shared 64 MiB admission capacity");
+    if (bytes > this.#queryCpuLimit - ledger.bytes) {
+      throw new RangeError("Geometry query CPU working set exceeds its configured shared admission capacity");
     }
     ledger.bytes += bytes;
     this.#queryCpuBytes += bytes;

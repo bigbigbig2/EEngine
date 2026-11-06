@@ -85,6 +85,7 @@ export class GpuModelResidency {
     private readonly options?: Readonly<{
       residency?: VirtualGeometryResidencyOptionsV1;
       metadataBytes?: number;
+      cpuMetadataBytes?: number;
     }>
   ) {}
 
@@ -295,8 +296,8 @@ export class GpuModelResidency {
         (sum, value) => sum + (ArrayBuffer.isView(value) ? value.byteLength : 0),
         4096
       );
-      if (estimate > 32 * 1024 ** 2)
-        throw new RangeError("Shared Model Geometry descriptor exceeds its 32MiB CPU budget");
+      if (estimate > (this.options?.cpuMetadataBytes ?? 32 * 1024 ** 2))
+        throw new RangeError("Shared Model Geometry descriptor exceeds its configured CPU budget");
       metadata = new Uint8Array(encodeGeometryProductDescriptorBinaryV1(descriptor));
     } catch (error) {
       source.release();
@@ -315,9 +316,9 @@ export class GpuModelResidency {
       source.release();
       return existing;
     }
-    if (this.sharedMetadataBytes + metadata.byteLength > 32 * 1024 ** 2) {
+    if (this.sharedMetadataBytes + metadata.byteLength > (this.options?.cpuMetadataBytes ?? 32 * 1024 ** 2)) {
       source.release();
-      throw new RangeError("Shared Model Geometry metadata exceeds its 32MiB CPU budget");
+      throw new RangeError("Shared Model Geometry metadata exceeds its configured CPU budget");
     }
     const cancel = new AbortController(),
       retainContent = entry.content.retain();

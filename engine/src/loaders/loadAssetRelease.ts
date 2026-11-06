@@ -56,11 +56,16 @@ interface GeometryProduct {
   metadata: string;
   pages: { geometry: string; query: string }[];
 }
-interface CellEntry {
+export interface AssetReleaseCellEntry {
   key: string;
   blob: string;
   count: number;
   bounds: number[];
+}
+type CellEntry = AssetReleaseCellEntry;
+export interface AssetReleaseSceneOptions {
+  /** CPU metadata admission, including the loader's conservative expansion charge. */
+  readonly geometryMetadataBytes?: number;
 }
 interface CellProduct {
   schema: "eengine-cell-product-v1";
@@ -92,16 +97,21 @@ export class AssetReleaseScene {
   readonly #geometry = new Map<string, Promise<{ product: GeometryProduct; pack: OegPackV5 }>>();
   readonly #active = new Map<
     string,
-    { scene: Scene; sets: InstanceSet[]; ids: Uint32Array[]; runtimeIds: Float64Array[]; models: number[] }
+    { scene: Scene; sets: InstanceSet[]; ids: Uint32Array[]; runtimeIds: Float64Array[]; models: number[]; blocks: number[] }
   >();
   readonly #epochs = new Map<string, number>();
   readonly #activeIds = new Set<number>();
   readonly #loading = new Map<string, Promise<void>>();
+  // Authenticated cell directories are immutable for this release. Bound the
+  // cache by bytes; aborted reads never become a shared pending cache entry.
+  readonly #cellDirectories = new Map<string, { value: CellProduct; bytes: number }>();
+  #cellDirectoryBytes = 0;
   #closed = false;
   private constructor(
     readonly release: AssetRelease,
     readonly product: SceneProduct,
-    readonly materialProduct: MaterialProduct
+    readonly materialProduct: MaterialProduct,
+    private readonly geometryMetadataLimit: number
   ) {}
   get materials(): readonly StandardMaterial[] {
     return [...this.#materialInstances].sort(([a], [b]) => a - b).map(([, material]) => material);
@@ -110,8 +120,13 @@ export class AssetReleaseScene {
   static async open(
     url: string,
     signal?: AbortSignal,
-    observeAccess?: AssetAccessObserver
+    observeAccess?: AssetAccessObserver,
+    options: AssetReleaseSceneOptions = {}
   ): Promise<AssetReleaseScene> {
+    const metadataLimit = options.geometryMetadataBytes ?? 64 * 1024 ** 2;
+    if (!Number.isSafeInteger(metadataLimit) || metadataLimit < 1 || metadataLimit > 8 * 1024 ** 3) {
+      throw new RangeError("Release geometry CPU metadata budget must be in 1 byte..8 GiB");
+    }
     const release = await AssetRelease.open(url, signal, observeAccess);
     try {
       const scene = await release.json<SceneProduct>(release.root.scene, 8 * 1024 ** 2, signal);
@@ -131,7 +146,7 @@ export class AssetReleaseScene {
       const material = await release.json<MaterialProduct>(scene.material, 8 * 1024 ** 2, signal);
       if (material.schema !== "eengine-material-product-v1" || material.instances.length > 65536)
         throw new Error("Invalid Material Product");
-      return new AssetReleaseScene(release, scene, material);
+      return new AssetReleaseScene(release, scene, material, metadataLimit);
     } catch (error) {
       release.close();
       throw error;
@@ -337,15 +352,18 @@ export class AssetReleaseScene {
                 throw new Error("Invalid geometry release product");
               const location = await this.release.location(product.metadata, this.#abort.signal);
               const charge = location.bytes * 6;
-              if (this.#metadataBytes + charge > 64 * 1024 ** 2)
+              if (this.#metadataBytes + charge > this.geometryMetadataLimit)
                 throw new RangeError(
-                  "Release Geometry CPU metadata exceeds 64MiB; reduce active cell/model working set"
+                  `Release Geometry CPU metadata exceeds configured ${this.geometryMetadataLimit} byte budget`
                 );
               this.#metadataBytes += charge;
               this.#geometryCharges.set(model.geometry, charge);
               try {
                 const metadata = geometryMetadata.get(product.metadata);
                 if (!metadata) throw new Error("Geometry metadata is missing from activation frontier");
+                // Multiple models can finish IO together. Do not parse an
+                // entire frontier in one microtask chain on the UI thread.
+                await new Promise<void>((resolve) => setTimeout(resolve, 0));
                 const pack = await openOegPackV5(new MemoryRangeReadablePackV5(metadata));
                 if (
                   pack.header.productId !== product.productId ||
@@ -544,26 +562,118 @@ export class AssetReleaseScene {
   }
 
   async activateCell(entry: CellEntry, scene: Scene, signal?: AbortSignal): Promise<void> {
-    if (this.#closed) throw new Error("Release scene closed");
-    if (this.#active.has(entry.key) || this.#loading.has(entry.key))
-      throw new Error("Cell already active or loading");
-    const epoch = (this.#epochs.get(entry.key) ?? 0) + 1;
-    this.#epochs.set(entry.key, epoch);
-    const pending = (async () => {
-      const combined = AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]);
-      const cell = await this.release.json<CellProduct>(
-        entry.blob,
-        1024 * 1024,
-        combined,
+    await this.#activate(entry, entry.key, scene, signal);
+  }
+
+  /** Activate an authenticated contiguous block range without admitting the
+   * entire cell. The returned key owns the same retirement/placement lifetime
+   * as a full cell. Overlapping ranges reject duplicate stable IDs atomically. */
+  async activateCellRange(
+    entry: CellEntry,
+    firstBlock: number,
+    blockCount: number,
+    scene: Scene,
+    signal?: AbortSignal
+  ): Promise<string> {
+    if (!Number.isSafeInteger(firstBlock) || firstBlock < 0 ||
+        !Number.isSafeInteger(blockCount) || blockCount < 1 || blockCount > 32) {
+      throw new RangeError("Cell activation range must contain 1..32 blocks");
+    }
+    const key = `${entry.key}/blocks/${firstBlock}/${blockCount}`;
+    await this.#activate(entry, key, scene, signal, { firstBlock, blockCount });
+    return key;
+  }
+
+  /** A visibility-ordered frontier need not be contiguous in the cell. Keep
+   * its authenticated reads and scene attachment in one atomic activation. */
+  async activateCellBlocks(
+    entry: CellEntry,
+    blockIndices: readonly number[],
+    scene: Scene,
+    signal?: AbortSignal
+  ): Promise<string> {
+    const indices = [...blockIndices].sort((a, b) => a - b);
+    if (
+      indices.length < 1 || indices.length > 32 ||
+      indices.some((value, i) => !Number.isSafeInteger(value) || value < 0 || value === indices[i - 1])
+    ) {
+      throw new RangeError("Cell activation must select 1..32 distinct block indices");
+    }
+    const key = `${entry.key}/selected/${indices.join(",")}`;
+    await this.#activate(entry, key, scene, signal, indices);
+    return key;
+  }
+
+  async #cellDirectory(entry: CellEntry, signal: AbortSignal): Promise<CellProduct> {
+    let cached = this.#cellDirectories.get(entry.blob);
+    if (!cached) {
+      const location = await this.release.location(entry.blob, signal);
+      const value = await this.release.json<CellProduct>(
+        entry.blob, 1024 * 1024, signal,
         this.release.observeAccess ? { cell: entry.key } : undefined
       );
-      if (
-        cell.schema !== "eengine-cell-product-v1" ||
-        cell.key !== entry.key ||
-        cell.blocks.length > 65536 ||
-        cell.blocks.reduce((sum, block) => sum + block.count, 0) !== entry.count
-      )
-        throw new Error("Cell product domain mismatch");
+      if (value.schema !== "eengine-cell-product-v1" || !Array.isArray(value.blocks) || value.blocks.length > 65536) {
+        throw new Error("Invalid cell product directory");
+      }
+      signal.throwIfAborted();
+      // A concurrent successful reader may already have populated this entry.
+      cached = this.#cellDirectories.get(entry.blob);
+      if (!cached) {
+        const bytes = location.bytes * 4;
+        while (this.#cellDirectoryBytes + bytes > 8 * 1024 ** 2 && this.#cellDirectories.size) {
+          const oldest = this.#cellDirectories.keys().next().value!;
+          this.#cellDirectoryBytes -= this.#cellDirectories.get(oldest)!.bytes;
+          this.#cellDirectories.delete(oldest);
+        }
+        cached = { value, bytes };
+        this.#cellDirectories.set(entry.blob, cached);
+        this.#cellDirectoryBytes += bytes;
+      }
+    }
+    const cell = cached.value;
+    if (cell.key !== entry.key || cell.blocks.reduce((sum, block) => sum + block.count, 0) !== entry.count) {
+      throw new Error("Cell product domain mismatch");
+    }
+    this.#cellDirectories.delete(entry.blob);
+    this.#cellDirectories.set(entry.blob, cached);
+    return cell;
+  }
+
+  async #activate(
+    entry: CellEntry,
+    activationKey: string,
+    scene: Scene,
+    signal?: AbortSignal,
+    range?: { firstBlock: number; blockCount: number } | readonly number[]
+  ): Promise<void> {
+    if (this.#closed) throw new Error("Release scene closed");
+    if (this.#active.has(activationKey) || this.#loading.has(activationKey))
+      throw new Error("Cell already active or loading");
+    const epoch = (this.#epochs.get(activationKey) ?? 0) + 1;
+    this.#epochs.set(activationKey, epoch);
+    const pending = (async () => {
+      const combined = AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]);
+      const cell = await this.#cellDirectory(entry, combined);
+      let blocks = cell.blocks;
+      let blockIndices = cell.blocks.map((_, index) => index);
+      if (range) {
+        if ("firstBlock" in range) {
+          if (range.firstBlock + range.blockCount > cell.blocks.length) {
+            throw new RangeError("Cell activation range escapes the authenticated directory");
+          }
+          blocks = cell.blocks.slice(range.firstBlock, range.firstBlock + range.blockCount);
+          blockIndices = blockIndices.slice(range.firstBlock, range.firstBlock + range.blockCount);
+        } else {
+          blockIndices = [...range];
+          blocks = range.map((index) => {
+            const block = cell.blocks[index];
+            if (!block) {
+              throw new RangeError("Cell activation selection escapes the authenticated directory");
+            }
+            return block;
+          });
+        }
+      }
       const sets: InstanceSet[] = [],
         ids: Uint32Array[] = [],
         runtimeIds: Float64Array[] = [],
@@ -571,8 +681,8 @@ export class AssetReleaseScene {
         identities = new Set<number>();
       let publishing = false;
       try {
-        for (let first = 0; first < cell.blocks.length;) {
-          const frontier = cell.blocks.slice(first, first + 32);
+        for (let first = 0; first < blocks.length;) {
+          const frontier = blocks.slice(first, first + 32);
           const instanceLocations = await Promise.all(
             frontier.map((block) => this.release.location(block.blob, combined))
           );
@@ -653,7 +763,7 @@ export class AssetReleaseScene {
           let frontierBytes = 0;
           for (const location of locations) {
             frontierBytes += location.bytes;
-            if (this.#metadataBytes + frontierBytes * 6 > 64 * 1024 ** 2) {
+            if (this.#metadataBytes + frontierBytes * 6 > this.geometryMetadataLimit) {
               throw new RangeError("Activation metadata frontier exceeds CPU capacity");
             }
             if (location.bytes > 8 * 1024 ** 2) {
@@ -715,7 +825,7 @@ export class AssetReleaseScene {
           }
         }
         combined.throwIfAborted();
-        if (this.#closed || this.#epochs.get(entry.key) !== epoch)
+        if (this.#closed || this.#epochs.get(activationKey) !== epoch)
           throw new Error("Cell activation retired during IO");
         if (
           this.#activeIds.size + identities.size > 1_048_576 ||
@@ -725,7 +835,7 @@ export class AssetReleaseScene {
         publishing = true;
         for (const id of identities) this.#activeIds.add(id);
         scene.add(...sets);
-        this.#active.set(entry.key, { scene, sets, ids, runtimeIds, models });
+        this.#active.set(activationKey, { scene, sets, ids, runtimeIds, models, blocks: blockIndices });
       } catch (error) {
         if (publishing) {
           scene.remove(...sets);
@@ -736,11 +846,11 @@ export class AssetReleaseScene {
         throw error;
       }
     })();
-    this.#loading.set(entry.key, pending);
+    this.#loading.set(activationKey, pending);
     try {
       await pending;
     } finally {
-      if (this.#loading.get(entry.key) === pending) this.#loading.delete(entry.key);
+      if (this.#loading.get(activationKey) === pending) this.#loading.delete(activationKey);
     }
   }
   deactivateCell(key: string): void {
@@ -752,6 +862,40 @@ export class AssetReleaseScene {
       for (const set of active.sets) set.dispose();
       for (const model of active.models) this.#releaseModel(model);
       this.#active.delete(key);
+    }
+  }
+
+  /** Retire individual members of an IO batch without keeping unrelated
+   * model metadata alive or changing surviving placement identities. */
+  deactivateCellBlocks(key: string, blockIndices: readonly number[]): void {
+    const active = this.#active.get(key);
+    if (!active) {
+      return;
+    }
+    const removed = new Set(blockIndices);
+    if (removed.size !== blockIndices.length || blockIndices.some(index => !active.blocks.includes(index))) {
+      throw new RangeError("Cannot retire an undeclared or duplicate active block");
+    }
+    for (let i = active.blocks.length - 1; i >= 0; i--) {
+      if (!removed.has(active.blocks[i]!)) {
+        continue;
+      }
+      const set = active.sets[i]!;
+      active.scene.remove(set);
+      for (const id of active.ids[i]!) {
+        this.#activeIds.delete(id);
+      }
+      set.dispose();
+      this.#releaseModel(active.models[i]!);
+      active.blocks.splice(i, 1);
+      active.sets.splice(i, 1);
+      active.ids.splice(i, 1);
+      active.runtimeIds.splice(i, 1);
+      active.models.splice(i, 1);
+    }
+    if (!active.blocks.length) {
+      this.#active.delete(key);
+      this.#epochs.set(key, (this.#epochs.get(key) ?? 0) + 1);
     }
   }
   #releaseModel(index: number): void {
@@ -813,6 +957,8 @@ export class AssetReleaseScene {
     this.#imageLoads.clear();
     this.#imageCharges.clear();
     this.#imageMetadataBytes = 0;
+    this.#cellDirectories.clear();
+    this.#cellDirectoryBytes = 0;
     this.release.close();
     if (this.#retirementErrors.length)
       throw new AggregateError(this.#retirementErrors, "Asset release Model retirement failed");
@@ -823,6 +969,8 @@ export class AssetReleaseScene {
       loading: this.#loading.size,
       models: this.#models.size,
       geometryMetadataBytes: this.#metadataBytes,
+      geometryMetadataLimit: this.geometryMetadataLimit,
+      cellDirectoryBytes: this.#cellDirectoryBytes,
       imageMetadataBytes: this.#imageMetadataBytes,
       retiringModels: this.#retirements.size,
       instances: [...this.#active.values()].reduce(
@@ -837,5 +985,6 @@ export class AssetReleaseScene {
 export const loadAssetRelease = (
   url: string,
   signal?: AbortSignal,
-  observeAccess?: AssetAccessObserver
-): Promise<AssetReleaseScene> => AssetReleaseScene.open(url, signal, observeAccess);
+  observeAccess?: AssetAccessObserver,
+  options?: AssetReleaseSceneOptions
+): Promise<AssetReleaseScene> => AssetReleaseScene.open(url, signal, observeAccess, options);

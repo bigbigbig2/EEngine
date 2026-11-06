@@ -684,12 +684,19 @@ export class Renderer {
         throw new Error("Scene was withdrawn before publication");
       }
       const encoding = {};
-      this._publicationEncoding = encoding;
       this.cancelSurfelGiPreparation();
       let command: GPUCommandContext | undefined;
       try {
-        const candidate = owner.build(this._frame_count);
+        const candidate = await owner.build(() => this._frame_count);
+        if (this.deviceEpoch !== epoch || this._publications.get(owner.scene) !== owner) {
+          throw new Error("Device/source epoch changed during publication construction");
+        }
         if (candidate.source.count === 0) {
+          // A failed initial Product may withdraw its provisional part after
+          // metadataReady. It must reject preparation, not publish an empty
+          // world as if the authored scene had no geometry.
+          await owner.whenContentReady();
+          this._publicationEncoding = encoding;
           await this.withdrawScene(owner.scene);
           candidate.commitEmpty(Promise.resolve());
           return true;
@@ -697,6 +704,7 @@ export class Renderer {
         await this.prepareTextureProducts(candidate.source.materials);
         if (this.deviceEpoch !== epoch || this._publications.get(owner.scene) !== owner)
           throw new Error("Device/source epoch changed during material preparation");
+        this.cancelSurfelGiPreparation();
         command = GPUCommandContext.create(this._graphics, "Renderer/world publication");
         this.publicationCommand = command;
         const previous = this._graphics.render_world.runtime(owner.scene);
@@ -705,7 +713,7 @@ export class Renderer {
           candidate.source,
           () => content.products.bindings(),
           candidate.retained,
-          this._frame_count,
+          () => this._frame_count,
           command
         );
         const nativeReady = this.prepareNativeScenePipelines(handle, command);
@@ -732,6 +740,10 @@ export class Renderer {
           command.abort(new Error("Authoring changed during world preparation"));
           return false;
         }
+        // Instance mutation and submit are synchronous. Before this boundary
+        // frames keep using committed ownership, never the staged candidate.
+        this._publicationEncoding = encoding;
+        this.cancelSurfelGiPreparation();
         const completion = command.gpuDone;
         const queries = this.worldStates.get(owner.scene)?.surfelGi;
         const retirement = previous
@@ -744,6 +756,9 @@ export class Renderer {
           this._vsmAtlasRaster?.release(previous, command);
         }
         command.finish();
+        if (this._publicationEncoding === encoding) {
+          this._publicationEncoding = null;
+        }
         // Cold publications are serialized through their complete reader fence.
         // Repeated unload/reload cannot accumulate unbounded candidate owners.
         await retirement;
@@ -771,6 +786,7 @@ export class Renderer {
     if (this._destroyed || this._deviceLost || this.deviceEpoch !== epoch) {
       throw new Error("Device changed during content admission");
     }
+    this.cancelSurfelGiPreparation();
     const command = GPUCommandContext.create(this._graphics, "Renderer/content capacity");
     try {
       GeometryProductBytePool.prepareDeviceFrame(this.device, command);
@@ -2544,7 +2560,8 @@ export class Renderer {
     let pending = false;
     for (const scene of new Set(observations.map((o) => o.scene))) {
       if (this._preparingScenes.has(scene)) {
-        pending = true;
+        pending ||= !this._graphics.render_world.runtime(scene);
+        this._publications.get(scene)?.capturePublishedMotion(this._frame_count);
         continue;
       }
       const publication = this._publications.get(scene);
@@ -2556,7 +2573,8 @@ export class Renderer {
         (!publication && (scene.instanceCount || scene.hasModelInstances || scene.sources.length))
       ) {
         void this.prepare(scene).catch(() => undefined);
-        pending = true;
+        pending ||= !this._graphics.render_world.runtime(scene);
+        publication?.capturePublishedMotion(this._frame_count);
       }
     }
     for (const observation of observations) {

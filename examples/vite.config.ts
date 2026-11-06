@@ -3,6 +3,7 @@ import { imageWorkerAssets } from "../engine/tools/image-worker-assets-plugin.mj
 import { imageKernelsPlugin } from "./shared/image-kernels-plugin";
 import { helloImageAssetsPlugin } from "./shared/hello-image-assets-plugin";
 import { sponzaAssets } from "./integrated/sponza/assets-plugin";
+import { zorahAssets } from "./integrated/zorah-virtual-geometry/assets-plugin";
 import { livingRoomAssets } from "./modules/xegtao-living-room/assets-plugin";
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
@@ -36,7 +37,7 @@ function collectExamplePages(directory: string): Record<string, string> {
 export default defineConfig({
   root: examplesRoot,
   worker: { format: "es", plugins: () => [imageWorkerAssets()] },
-  plugins: [sponzaAssets(examplesRoot), imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), dungeonLocalModel(examplesRoot)],
+  plugins: [zorahAssets(), sponzaAssets(examplesRoot), imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), dungeonLocalModel(examplesRoot)],
   server: {
     port: 5173,
     headers: {
