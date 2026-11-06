@@ -149,8 +149,8 @@ try {
   assert.equal(result.initial.asset.images, 69);
   assert.equal(result.initial.effects.gi.enabled, true);
   assert.equal(result.initial.effects.gi.multiBounce, false);
-  assert.equal(result.initial.effects.ao.quality, "ultra");
-  assert.equal(result.initial.effects.ao.denoisePasses, 3);
+  assert.equal(result.initial.effects.ao.mode, "fast");
+  assert.equal(result.initial.effects.ao.mode, "fast");
   assert.equal(result.initial.effects.ssr.reflectionResolution, "low-rate");
   assert.equal(result.initial.effects.vsmSettings.dirtyPageBudget, 1287);
   assert.equal(result.initial.effects.fixedExposure, 5);

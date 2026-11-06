@@ -5,19 +5,18 @@ import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { GPUCameraState } from "../GPUCameraState.js";
-import { XE_GTAO_PREP_BYTES, packXeGtaoPreparation, type XeGtaoTuning } from "./XeGtaoPreparationAbi.js";
+import { XE_GTAO_PREP_BYTES, packXeGtaoPreparation } from "./XeGtaoPreparationAbi.js";
 import {
-  XE_GTAO_NORMAL_WGSL,
   XE_GTAO_PREFILTER_2_WGSL,
   XE_GTAO_PREFILTER_4_WGSL,
-  XE_GTAO_PREFILTER_REDUCE_WGSL,
+  XE_GTAO_PREFILTER_REDUCE_WGSL
 } from "../../shaders/xegtao_preparation.js";
 
 export interface XeGtaoPreparationFrame {
   readonly camera: GPUCameraState;
   readonly radiusMeters: number;
   readonly metersPerWorldUnit: number;
-  readonly tuning?: XeGtaoTuning;
+  readonly finalValuePower?: number;
   readonly noiseIndex?: number;
   readonly strength?: number;
 }
@@ -36,27 +35,19 @@ export interface XeGtaoPreparedFields {
   readonly depth: ResourceId;
   /** Graph version of the shared constants; every preparation/Main read depends on this upload. */
   readonly constants: ResourceId;
-  /** XeGTAO private packed view-space normal, not a material normal sidecar. */
-  readonly normal: ResourceId;
   /** One r32float texture with five source-equivalent weighted depth mips.
    * Physical extents include the final 16x16 tile's clamped gutter; consumers
    * must use the viewport-derived, floor-halved donor mip extent for point samples. */
   readonly viewDepth: ResourceId;
 }
 
-/** Production depth normals and complete source-equivalent weighted depth mips. */
+/** V3 full-source weighted depth hierarchy; rate Main reconstructs its own geometry. */
 export class XeGtaoPreparationPass {
   async preparePipelines(): Promise<void> {
-    await Promise.all([
-      this.normalPipeline.prepare(),
-      this.prefilterPipeline.prepare(),
-      this.reducePipeline.prepare(),
-    ]);
+    await Promise.all([this.prefilterPipeline.prepare(), this.reducePipeline.prepare()]);
   }
 
   private readonly constants: GPUBuffer;
-  private readonly normalLayout: GPUBindGroupLayout;
-  private readonly normalPipeline: PreparedComputePipeline;
   private readonly prefilterLayout: GPUBindGroupLayout;
   private readonly prefilterPipeline: PreparedComputePipeline;
   private readonly reduceLayout: GPUBindGroupLayout;
@@ -71,63 +62,54 @@ export class XeGtaoPreparationPass {
     this.constants = device.createBuffer({
       label: "XeGTAO/preparation constants",
       size: XE_GTAO_PREP_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
     const uniform: GPUBindGroupLayoutEntry = {
       binding: 0,
       visibility: GPUShaderStage.COMPUTE,
-      buffer: { type: "uniform" },
+      buffer: { type: "uniform" }
     };
     const depth: GPUBindGroupLayoutEntry = {
       binding: 1,
       visibility: GPUShaderStage.COMPUTE,
-      texture: { sampleType: "depth" },
+      texture: { sampleType: "depth" }
     };
     const storage = (binding: number, format: GPUTextureFormat): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: GPUShaderStage.COMPUTE,
-      storageTexture: { access: "write-only", format },
-    });
-    this.normalLayout = device.createBindGroupLayout({ entries: [uniform, depth, storage(2, "r32uint")] });
-    this.normalPipeline = new PreparedComputePipeline(device, {
-      label: "XeGTAO/GenerateNormals",
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.normalLayout] }),
-      compute: {
-        module: device.createShaderModule({ code: XE_GTAO_NORMAL_WGSL }),
-        entryPoint: "generate_normals",
-      },
+      storageTexture: { access: "write-only", format }
     });
     this.prefilterLayout = device.createBindGroupLayout({
       entries: [
         uniform,
         depth,
-        ...Array.from({ length: this.firstMipCount }, (_, mip) => storage(2 + mip, "r32float")),
-      ],
+        ...Array.from({ length: this.firstMipCount }, (_, mip) => storage(2 + mip, "r32float"))
+      ]
     });
     this.prefilterPipeline = new PreparedComputePipeline(device, {
       label: "XeGTAO/PrefilterDepths16x16",
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.prefilterLayout] }),
       compute: {
         module: device.createShaderModule({
-          code: this.firstMipCount === 4 ? XE_GTAO_PREFILTER_4_WGSL : XE_GTAO_PREFILTER_2_WGSL,
+          code: this.firstMipCount === 4 ? XE_GTAO_PREFILTER_4_WGSL : XE_GTAO_PREFILTER_2_WGSL
         }),
-        entryPoint: "prefilter",
-      },
+        entryPoint: "prefilter"
+      }
     });
     this.reduceLayout = device.createBindGroupLayout({
       entries: [
         uniform,
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        storage(2, "r32float"),
-      ],
+        storage(2, "r32float")
+      ]
     });
     this.reducePipeline = new PreparedComputePipeline(device, {
       label: "XeGTAO/WeightedDepthMIPFilter",
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.reduceLayout] }),
       compute: {
         module: device.createShaderModule({ code: XE_GTAO_PREFILTER_REDUCE_WGSL }),
-        entryPoint: "reduce_mip",
-      },
+        entryPoint: "reduce_mip"
+      }
     });
   }
 
@@ -153,7 +135,7 @@ export class XeGtaoPreparationPass {
     const uniform = graph.import_resource(
       "XeGTAO/preparation constants",
       { kind: "imported", label: "XeGTAO preparation constants" },
-      this.constants,
+      this.constants
     );
     const upload = graph.add(
       "XeGTAO/update preparation constants",
@@ -166,42 +148,14 @@ export class XeGtaoPreparationPass {
           projection: frame.camera.projectionMatrix,
           radiusMeters: frame.radiusMeters,
           metersPerWorldUnit: frame.metersPerWorldUnit,
-          tuning: frame.tuning,
+          finalValuePower: frame.finalValuePower,
           noiseIndex: frame.noiseIndex,
-          strength: frame.strength,
+          strength: frame.strength
         });
         command.writeBuffer(this.constants, 0, values, 0, XE_GTAO_PREP_BYTES);
-      },
+      }
     );
     const currentUniform = upload.write(uniform);
-    const normalPass = graph.add("XeGTAO/generate view normals", {}, (_data, resources, context) => {
-      const group = this.device.createBindGroup({
-        layout: this.normalLayout,
-        entries: [
-          { binding: 0, resource: { buffer: resources.get(currentUniform) as GPUBuffer } },
-          { binding: 1, resource: resolveTextureView(resources.get(input.depth)) },
-          { binding: 2, resource: resolveTextureView(resources.get(normal)) },
-        ],
-      });
-      this.dispatch(
-        context.encoder as GPUCommandContext,
-        "XeGTAO/generate view normals",
-        this.normalPipeline,
-        group,
-        Math.ceil(input.width / 8),
-        Math.ceil(input.height / 8),
-      );
-    });
-    normalPass.read(input.depth);
-    normalPass.read(currentUniform);
-    const normal = normalPass.create("XeGTAO/view normal", {
-      kind: "transient_texture",
-      width: input.width,
-      height: input.height,
-      format: "r32uint",
-      domain: "internal-full",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-    });
     const first = graph.add("XeGTAO/prefilter weighted view depth", {}, (_data, resources, context) => {
       const group = this.device.createBindGroup({
         layout: this.prefilterLayout,
@@ -212,10 +166,10 @@ export class XeGtaoPreparationPass {
             binding: index + 2,
             resource: resolveTextureView(resources.get(firstDepth), {
               baseMipLevel: index,
-              mipLevelCount: 1,
-            }),
-          })),
-        ],
+              mipLevelCount: 1
+            })
+          }))
+        ]
       });
       this.dispatch(
         context.encoder as GPUCommandContext,
@@ -223,7 +177,7 @@ export class XeGtaoPreparationPass {
         this.prefilterPipeline,
         group,
         paddedWidth / 16,
-        paddedHeight / 16,
+        paddedHeight / 16
       );
     });
     first.read(input.depth);
@@ -238,7 +192,7 @@ export class XeGtaoPreparationPass {
       height: paddedHeight,
       mipLevelCount: 5,
       format: "r32float",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
     });
     let depthMips = firstDepth;
     for (let mip = this.firstMipCount; mip < 5; mip++) {
@@ -252,17 +206,17 @@ export class XeGtaoPreparationPass {
               binding: 1,
               resource: resolveTextureView(resources.get(previous), {
                 baseMipLevel: mip - 1,
-                mipLevelCount: 1,
-              }),
+                mipLevelCount: 1
+              })
             },
             {
               binding: 2,
               resource: resolveTextureView(resources.get(output), {
                 baseMipLevel: mip,
-                mipLevelCount: 1,
-              }),
-            },
-          ],
+                mipLevelCount: 1
+              })
+            }
+          ]
         });
         const dimensions = size(mip);
         this.dispatch(
@@ -271,7 +225,7 @@ export class XeGtaoPreparationPass {
           this.reducePipeline,
           group,
           Math.ceil(dimensions.width / 8),
-          Math.ceil(dimensions.height / 8),
+          Math.ceil(dimensions.height / 8)
         );
       });
       stage.read(previous);
@@ -284,8 +238,7 @@ export class XeGtaoPreparationPass {
       height: input.height,
       depth: input.depth,
       constants: currentUniform,
-      normal,
-      viewDepth: depthMips,
+      viewDepth: depthMips
     };
   }
 
@@ -295,7 +248,7 @@ export class XeGtaoPreparationPass {
     pipeline: PreparedComputePipeline,
     group: GPUBindGroup,
     x: number,
-    y: number,
+    y: number
   ): void {
     const pass = beginNativeComputePass(command, 134, { label });
     pass.setPipeline(pipeline.requirePrepared());

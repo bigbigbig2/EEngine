@@ -1,6 +1,6 @@
 /** XeGTAO a5b1686c (MIT), Encode/DecodeVisibilityBentNormal.
  * One r32uint texel: view-space bent normal in RGB8, visibility in A8.
- * Working visibility is divided by 1.5; only the final denoise restores it.
+ * V3 visibility is normalized in Main; Resolve applies strength exactly once.
  */
 export const XE_GTAO_DIRECTIONAL_FORMAT = "r32uint" as const;
 export const XE_GTAO_NEUTRAL_DIRECTIONAL = 0xffffffff;
@@ -18,3 +18,7 @@ fn xe_decode_directional(bits: u32) -> vec4f {
   return vec4f(q.xyz * 2.0 - 1.0, q.w);
 }
 `;
+
+/** RGBA32Uint work guide: source linear pixel, view-depth f32 bits, RGB11/11/10 normal, packed four edges plus bit8 valid. */
+export const XE_GTAO_WORK_GUIDE_FORMAT = "rgba32uint" as const;
+export const XE_GTAO_WORK_GUIDE_BYTES = 16;

@@ -80,7 +80,7 @@ try {
       renderer.fsr3_enabled = false;
       renderer.temporal_jitter_enabled = false;
       renderer.bloom_enabled = false;
-      renderer.setAmbientOcclusionSettings({ enabled: true, quality: "high", radiusMeters: name === "dungeon" ? 1 : 0.5, strength: 1, finalValuePower: 2.2, denoisePasses: 1 });
+      renderer.setAmbientOcclusionSettings({ enabled: true, mode: "fast", radiusMeters: name === "dungeon" ? 1 : 0.5, strength: 1, finalValuePower: 2.2 });
       renderer.setScreenSpaceReflectionsSettings({ enabled: false });
       scene.physical_environment.setLightingDiagnostic("all", false);
       if (name === "living-room") {
@@ -419,7 +419,7 @@ try {
       renderer.shadowVisibilityEnabled = !directional;
       if (name === "living-room") { const e = document.getElementById("view"); e.value = "material"; e.dispatchEvent(new Event("change", { bubbles: true })); }
       renderer.fsr3_enabled = true; renderer.temporal_jitter_enabled = true; renderer.bloom_enabled = false;
-      renderer.setAmbientOcclusionSettings({ enabled: true, quality: "high", radiusMeters: name === "dungeon" ? 1 : 0.5, strength: 1, finalValuePower: 2.2, denoisePasses: 1 });
+      renderer.setAmbientOcclusionSettings({ enabled: true, mode: "fast", radiusMeters: name === "dungeon" ? 1 : 0.5, strength: 1, finalValuePower: 2.2 });
       scene.physical_environment.setLightingDiagnostic("all", false);
     }, {name,directional});
     for (const ssr of [false, true]) {

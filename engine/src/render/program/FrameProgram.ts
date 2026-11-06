@@ -1,3 +1,4 @@
+import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
 import { isSssrProfile, type SssrProfile } from "../reflections/SssrAbi.js";
 /** The finite set of products with real Module A producers and consumers. */
 import type { RenderDebugView } from "../../debug/RenderDebugView.js";
@@ -60,7 +61,7 @@ export type FrameProgramStage =
   | "present";
 
 /** Finite physical AO profiles; numeric tuning stays in frame bindings. */
-export type FrameAoProfile = "off" | "directional-medium" | "directional-high" | "directional-ultra";
+export type FrameAoProfile = "off" | AmbientOcclusionMode;
 export type FrameVsmProfile = "off" | "vsm-directional-high" | "vsm-directional-bounded" | "shadow-disabled";
 
 export type FrameProductFact = Readonly<{
@@ -107,7 +108,6 @@ export type FrameProgramRequest = FrameProgramBase &
         reflectionResolution?: "low-rate" | "full-rate";
         reflectionDebugLobe?: 0 | 1;
         aoProfile?: FrameAoProfile;
-        aoDenoisePasses?: 0 | 1 | 2 | 3;
         shadowProfile?: FrameVsmProfile;
         physicalEnvironment: boolean;
         authoredEnvironment?: boolean;
@@ -337,8 +337,8 @@ const PRODUCT_SPEC: Readonly<
   "indirect-visibility": {
     producer: "xe-gtao",
     domain: "internal-full",
-    format: "r32uint",
-    value: "packed view-space bent normal RGB8 + unexposed visibility A8",
+    format: "r8unorm",
+    value: "profile-specific scalar R8 or packed directional R32 unexposed visibility",
     coverage: "visible opaque surface",
     invalid: "visibility one",
     version: "frame"
@@ -492,7 +492,7 @@ const INPUT_CONTRACTS: Readonly<
     depth: { domain: "internal-full", value: "reverse depth" },
     "indirect-visibility": {
       domain: "internal-full",
-      value: "packed view-space bent normal RGB8 + unexposed visibility A8"
+      value: "profile-specific scalar R8 or packed directional R32 unexposed visibility"
     }
   },
   "debug-color": {
@@ -506,7 +506,7 @@ const INPUT_CONTRACTS: Readonly<
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     "indirect-visibility": {
       domain: "internal-full",
-      value: "packed view-space bent normal RGB8 + unexposed visibility A8"
+      value: "profile-specific scalar R8 or packed directional R32 unexposed visibility"
     }
   },
   "bloom-hdr": { "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" } },
@@ -570,7 +570,7 @@ const INPUT_CONTRACTS: Readonly<
     "local-light-work": { domain: "gpu-work", value: "finalized bounded local-light work" },
     "indirect-visibility": {
       domain: "internal-full",
-      value: "packed view-space bent normal RGB8 + unexposed visibility A8"
+      value: "profile-specific scalar R8 or packed directional R32 unexposed visibility"
     },
     "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
     depth: { domain: "internal-full", value: "reverse depth" }
@@ -665,20 +665,11 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     throw new RangeError("SSSR requires a lit Native consumer and a supported output profile");
   }
   const aoProfile = request.aoProfile ?? "off";
-  if (
-    aoProfile !== "off" &&
-    aoProfile !== "directional-medium" &&
-    aoProfile !== "directional-high" &&
-    aoProfile !== "directional-ultra"
-  ) {
-    throw new RangeError("Frame Program AO profile is invalid");
+  if (aoProfile !== "off" && !Object.hasOwn(AO_PROFILES, aoProfile)) {
+    throw new RangeError("AO requires a supported manual fixed profile");
   }
   if (aoProfile !== "off" && (!request.hasLit || activeSets.length === 0)) {
     throw new RangeError("XeGTAO requires a lit Surface consumer");
-  }
-  const aoDenoisePasses = request.aoDenoisePasses ?? 1;
-  if (!Number.isInteger(aoDenoisePasses) || aoDenoisePasses < 0 || aoDenoisePasses > 3) {
-    throw new RangeError("Frame Program AO denoise count is invalid");
   }
   const shadowProfile = request.shadowProfile ?? "off";
   if (
@@ -708,7 +699,6 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     textureBankMask: request.textureBankMask ?? 0xffff,
     reflectionProfile,
     aoProfile,
-    aoDenoisePasses: aoProfile === "off" ? 0 : aoDenoisePasses,
     shadowProfile,
     fsr3Enabled: request.fsr3Enabled !== false,
     bloomEnabled: request.bloomEnabled !== false,
@@ -746,7 +736,6 @@ function structuralKey(request: FrameProgramRequest): string {
     request.reflectionResolution ?? "low-rate",
     request.reflectionProfile === "base" && request.reflectionDebugLobe === 1,
     request.aoProfile ?? "off",
-    request.aoDenoisePasses ?? 0,
     request.shadowProfile ?? "off",
     request.physicalEnvironment,
     request.authoredEnvironment === true,
@@ -906,6 +895,10 @@ export function frameTemporalPolicy(request: {
 
 function productSpec(product: FrameProduct, request: Extract<FrameProgramRequest, { kind: "scene" }>) {
   const spec = PRODUCT_SPEC[product];
+  if (product === "indirect-visibility") {
+    const mode = request.aoProfile === "off" ? "fast" : request.aoProfile ?? "fast";
+    return { ...spec, format: AO_PROFILES[mode].format };
+  }
   if (product !== "reconstructed-color") {
     return spec;
   }

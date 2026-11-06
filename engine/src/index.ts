@@ -36,7 +36,8 @@ export type { RendererConfig } from "./render/RendererConfig.js";
 export {
   AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   resolveAmbientOcclusionSettings,
-  type AmbientOcclusionSettings
+  type AmbientOcclusionSettings,
+  type AmbientOcclusionMode
 } from "./render/ao/AmbientOcclusionSettings.js";
 export { DEFAULT_EXPOSURE_SETTINGS } from "./render/temporal/ExposureSettings.js";
 export type { ExposureSettings, ExposureDiagnostics } from "./render/temporal/ExposureSettings.js";

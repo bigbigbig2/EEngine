@@ -1,4 +1,3 @@
-import { XE_GTAO_NEUTRAL_DIRECTIONAL } from "../ao/XeGtaoDirectionalAbi.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import {
   PHYSICAL_LIGHTING_DIAGNOSTICS,
@@ -236,27 +235,13 @@ export class NativeSurface {
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
     });
     const sampler = this.device.createSampler({ label: "NativeSurface/VSM point sampler" });
-    const ao = this.device.createTexture({
-      label: "NativeSurface/neutral directional AO",
-      size: [1, 1],
-      format: "r32uint",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
-    });
-    this.device.queue.writeTexture(
-      { texture: ao },
-      new Uint32Array([XE_GTAO_NEUTRAL_DIRECTIONAL]),
-      { bytesPerRow: 4 },
-      [1, 1]
-    );
     this.neutralBuffers = [shadowConstants];
     this.neutralBuffers.forEach((buffer) => this.track(buffer, "buffer", buffer.size));
     this.track(shadowVisibility, "texture", 4);
-    this.track(ao, "texture", 4);
-    this.neutralTextures = [shadowVisibility, ao];
+    this.neutralTextures = [shadowVisibility];
     this.neutralEntries = [
       { binding: 8, resource: { buffer: shadowConstants } },
       { binding: 10, resource: createNativeTextureView(shadowVisibility) },
-      { binding: 11, resource: createNativeTextureView(ao) },
       { binding: 16, resource: sampler }
     ];
     return this.neutralEntries;
@@ -328,7 +313,7 @@ export class NativeSurface {
     let total =
       this.neutralBuffers.reduce((total, buffer) => total + buffer.size, 0) +
       (this.neutralSourceBuffers?.reduce((sum, buffer) => sum + buffer.size, 0) ?? 0) +
-      (this.neutralEntries === null ? 0 : 8) +
+      (this.neutralEntries === null ? 0 : 4) +
       (this.neutralEnvironmentTexture === null ? 0 : 8);
     for (const allocation of allocations) {
       total += allocation.width * allocation.height * Number(allocation.ownedHdr !== null) * 8;

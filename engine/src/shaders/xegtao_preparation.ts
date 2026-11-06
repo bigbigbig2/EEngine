@@ -16,7 +16,7 @@ fn xe_edges(center: f32, left: f32, right: f32, top: f32, bottom: f32) -> vec4f 
 }
 `;
 
-const NORMAL_MATH = /* wgsl */ `
+export const XE_GTAO_NORMAL_MATH_WGSL = /* wgsl */ `
 ${XE_GTAO_EDGES_WGSL}
 fn xe_normal(center: vec3f, left: vec3f, right: vec3f,
   top: vec3f, bottom: vec3f, edges: vec4f) -> vec3f {
@@ -35,40 +35,6 @@ fn xe_pack_normal(normal: vec3f) -> u32 {
   return u32(value.x * 2047.0 + 0.5) |
     (u32(value.y * 2047.0 + 0.5) << 11u) |
     (u32(value.z * 1023.0 + 0.5) << 22u);
-}
-`;
-
-export const XE_GTAO_NORMAL_WGSL = /* wgsl */ `
-${XE_GTAO_PREP_UNIFORM_WGSL}
-${NORMAL_MATH}
-@group(0) @binding(1) var raw_depth: texture_depth_2d;
-@group(0) @binding(2) var normal_output: texture_storage_2d<r32uint, write>;
-fn xe_raw(coord: vec2i) -> f32 {
-  let hi = vec2i(textureDimensions(raw_depth)) - vec2i(1);
-  return textureLoad(raw_depth, clamp(coord, vec2i(0), hi), 0);
-}
-@compute @workgroup_size(8, 8)
-fn generate_normals(@builtin(global_invocation_id) id: vec3u) {
-  let pixel = id.xy;
-  if (any(pixel >= textureDimensions(normal_output))) { return; }
-  let pos = vec2i(pixel);
-  if (xe_raw(pos) <= 0.0) {
-    textureStore(normal_output, pos, vec4u(xe_pack_normal(vec3f(0.0, 0.0, -1.0))));
-    return;
-  }
-  let z = xe_view_depth(xe_raw(pos));
-  let zl = xe_view_depth(xe_raw(pos + vec2i(-1, 0)));
-  let zr = xe_view_depth(xe_raw(pos + vec2i(1, 0)));
-  let zt = xe_view_depth(xe_raw(pos + vec2i(0, -1)));
-  let zb = xe_view_depth(xe_raw(pos + vec2i(0, 1)));
-  let edges = xe_edges(z, zl, zr, zt, zb);
-  let uv = (vec2f(pixel) + vec2f(0.5)) * xe.viewport.zw;
-  let c = xe_view_position(uv, z);
-  let l = xe_view_position(uv + vec2f(-xe.viewport.z, 0.0), zl);
-  let r = xe_view_position(uv + vec2f(xe.viewport.z, 0.0), zr);
-  let t = xe_view_position(uv + vec2f(0.0, -xe.viewport.w), zt);
-  let b = xe_view_position(uv + vec2f(0.0, xe.viewport.w), zb);
-  textureStore(normal_output, pos, vec4u(xe_pack_normal(xe_normal(c, l, r, t, b, edges))));
 }
 `;
 

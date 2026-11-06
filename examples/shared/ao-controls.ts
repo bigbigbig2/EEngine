@@ -9,17 +9,11 @@ export function setupAoControls(
   onDebugViewChange: (view: RenderDebugViewName) => void
 ) {
   const fields = [
-    ["ao-quality", "quality"],
+    ["ao-mode", "mode"],
     ["ao-radius", "radiusMeters"],
     ["ao-world-scale", "metersPerWorldUnit"],
     ["ao-strength", "strength"],
     ["ao-power", "finalValuePower"],
-    ["ao-denoise", "denoisePasses"],
-    ["ao-radius-multiplier", "radiusMultiplier"],
-    ["ao-falloff", "falloffRange"],
-    ["ao-distribution", "sampleDistributionPower"],
-    ["ao-thin-occluder", "thinOccluderCompensation"],
-    ["ao-mip-offset", "depthMipSamplingOffset"]
   ] as const;
   for (const [key, property] of fields) {
     ui.set(key, AO_DEMO_PRESET[property]);
@@ -27,7 +21,7 @@ export function setupAoControls(
       read: () => getRenderer()?.ambientOcclusionSettings[property] ?? ui.draft(key),
       write: (value) => {
         getRenderer()?.setAmbientOcclusionSettings({
-          [property]: property === "quality" ? value : Number(value)
+          [property]: property === "mode" ? value : Number(value)
         });
         onChange();
       }
@@ -43,17 +37,17 @@ export function setupAoControls(
   function refresh(): void {
     ui.panel.invalidate();
   }
-  ui.status("ao-state", "ao-quality", () => {
+  ui.status("ao-state", "ao-mode", () => {
     const r = getRenderer(),
       ao = r?.ambientOcclusionSettings;
     return ao
-      ? `${ao.enabled && ao.strength > 0 ? "XeGTAO on" : "XeGTAO off"} · ${ao.quality} · ${ao.radiusMeters} m · ${ao.denoisePasses} denoise passes. Authored material AO retained.`
+      ? `${ao.enabled && ao.strength > 0 ? "XeGTAO on" : "XeGTAO off"} · ${ao.mode} · ${ao.radiusMeters} m. Authored material AO retained.`
       : "Waiting for Renderer";
   });
-  ui.status("ao-runtime", "ao-quality", () =>
+  ui.status("ao-runtime", "ao-mode", () =>
     getRenderer()?.fsr3_enabled ? "FSR3 temporal reconstruction on" : "FSR3 off: spatial AO only"
   );
-  ui.watch("ao-quality", () => ui.disable("ao-view-temporal", !getRenderer()?.fsr3_enabled));
+  ui.watch("ao-mode", () => ui.disable("ao-view-temporal", !getRenderer()?.fsr3_enabled));
   for (const [key, view] of [
     ["ao-view-final", "none"],
     ["ao-view-spatial", "ambient-occlusion"],

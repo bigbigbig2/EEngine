@@ -1,3 +1,4 @@
+import { ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import type { SurfelGiRendererFrame } from "../gi/surfel/SurfelGiRenderer.js";
 import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import type { SssrRuntime } from "../reflections/SssrRuntime.js";
@@ -111,11 +112,11 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   const ao = bindings.ambientOcclusion;
   const aoProfile =
     ao.enabled && ao.strength > 0 && request.hasLit && request.activeSets.length > 0
-      ? `directional-${ao.quality}`
+      ? ao.mode
       : "off";
   if (
-    request.aoProfile !== aoProfile ||
-    request.aoDenoisePasses !== (aoProfile === "off" ? 0 : ao.denoisePasses)
+    bindings.runtime.nativeMaterials?.ambientOcclusionProfile !== ambientOcclusionConsumer(ao) ||
+    request.aoProfile !== aoProfile
   ) {
     throw new Error("Frame Program AO settings no longer match its structural profile");
   }

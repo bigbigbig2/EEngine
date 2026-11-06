@@ -628,7 +628,15 @@ export async function runSssrProductionGpuOracle() {
         const delta = captured.cameraPosition.map((v, c) => v - world[c] / world[3]);
         const length = Math.hypot(...delta),
           direction = delta.map((v) => v / length);
-        const decoded = decodeDirectional(ao.length === 1 ? ao[0] : ao[p]);
+        const aoConsumer =
+          renderer.graphics.render_world.runtime(currentScene).nativeMaterials.ambientOcclusionProfile;
+        const sample = ao.length === 1 ? ao[0] : ao[p];
+        const decoded =
+          aoConsumer === "off"
+            ? [0, 0, -1, 1]
+            : aoConsumer === "scalar"
+              ? [0, 0, -1, sample]
+              : decodeDirectional(sample);
         const visibility = Math.min(decoded[3], materialAo);
         const view = captured.viewMatrix;
         const cameraBent = [decoded[0], decoded[1], -decoded[2]];
@@ -652,6 +660,18 @@ export async function runSssrProductionGpuOracle() {
             );
           const nv = direction.reduce((sum, v, c) => sum + v * normal[c], 0);
           const reflection = normal.map((v, c) => 2 * nv * v - direction[c]);
+          if (aoConsumer !== "directional") {
+            const roughness = lobe === 0 ? 0.13 : 0.22;
+            return Math.min(
+              1,
+              Math.max(
+                0,
+                Math.pow(Math.max(0, Math.min(1, nv)) + visibility, 2 ** (-16 * roughness * roughness - 1)) -
+                  1 +
+                  visibility
+              )
+            );
+          }
           return sourceSpecularCone(
             reflection,
             decoded[3] < 1 ? worldBent : actual.slice(at, at + 3),
@@ -682,7 +702,17 @@ export async function runSssrProductionGpuOracle() {
       const energy = await inspectEnergy();
       results.push({ name, checked, darkenedBase, darkenedCoat, maxError, energy });
     };
-    renderer.setAmbientOcclusionSettings({ enabled: true });
+    renderer.setAmbientOcclusionSettings({ enabled: true, mode: "fast" });
+    await tick();
+    check(!lastHistory && colorReset, "scalar AO enable rejects reflection/color history");
+    await checkAoReceivers("scalar-screen-AO-base-coat-response-baseline");
+    materialAo = 0.35;
+    ground.appearance_inputs.set("test occlusion", [materialAo]);
+    await tick();
+    await checkAoReceivers("scalar-screen-and-material-AO-min");
+    materialAo = 1;
+    ground.appearance_inputs.set("test occlusion", [materialAo]);
+    renderer.setAmbientOcclusionSettings({ enabled: true, mode: "directional" });
     await tick();
     check(!lastHistory && colorReset, "AO enable rejects reflection/color history");
     await checkAoReceivers("screen-AO-base-coat-response-baseline");
@@ -706,7 +736,7 @@ export async function runSssrProductionGpuOracle() {
     await tick();
     const aoCommitted = renderer._defaultViewState.aoKey,
       aoPhase = owner.phase;
-    renderer.setAmbientOcclusionSettings({ enabled: true, radiusMeters: 1.25 });
+    renderer.setAmbientOcclusionSettings({ enabled: true, mode: "directional", radiusMeters: 1.25 });
     abortAfter = true;
     try {
       const deadline = performance.now() + 45000;
@@ -1288,7 +1318,7 @@ export async function runSssrProductionGpuOracle() {
     await tick();
     await inspectEnergy();
     neutralRecords = await receiver();
-    renderer.setAmbientOcclusionSettings({ enabled: true });
+    renderer.setAmbientOcclusionSettings({ enabled: true, mode: "directional" });
     await tick();
     await checkAoReceivers("physical-IBL-base-coat-AO");
     const directDomain = await receiver();
@@ -1340,7 +1370,7 @@ export async function runSssrProductionGpuOracle() {
     });
     renderer.fsr3_enabled = false;
     renderer.temporal_jitter_enabled = false;
-    renderer.setAmbientOcclusionSettings({ enabled: true });
+    renderer.setAmbientOcclusionSettings({ enabled: true, mode: "directional" });
     physicalScene.physical_environment.setLightingDiagnostic("all", false);
     await tick();
     const allLobes = await read("H"),
@@ -1621,7 +1651,7 @@ export async function runSssrProductionGpuOracle() {
     currentScene = combinedScene;
     renderer.fsr3_enabled = true;
     renderer.temporal_jitter_enabled = true;
-    renderer.setAmbientOcclusionSettings({ enabled: true });
+    renderer.setAmbientOcclusionSettings({ enabled: true, mode: "directional" });
     renderer.setSurfelGiSettings({ enabled: true, capacity: 128 });
     await tick();
     await tick();

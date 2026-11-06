@@ -1,6 +1,6 @@
 ---
 id: eengine-ao-lighting-consumption-execution
-state: current
+state: history
 verifies:
   files:
     - docs/design/eengine-ao-lighting-consumption-2026-10.md

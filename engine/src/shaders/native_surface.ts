@@ -1,3 +1,4 @@
+import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
 import { nativeGeometryInputsWgsl } from "./native_geometry_inputs.js";
@@ -28,7 +29,10 @@ import { vsmSamplingWgsl, vsmFilterNoiseWgsl } from "./vsm_sampling.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native_environment_brdf.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "./working_color.js";
-import { SPECULAR_AMBIENT_OCCLUSION_WGSL } from "./specular_ambient_occlusion.js";
+import {
+  SPECULAR_AMBIENT_OCCLUSION_WGSL,
+  DIRECTIONAL_SPECULAR_AMBIENT_OCCLUSION_WGSL
+} from "./specular_ambient_occlusion.js";
 import { NATIVE_SURFACE_OCCLUSION_WGSL } from "./surface_occlusion.js";
 
 import {
@@ -48,6 +52,7 @@ export interface NativeSurfaceShaderProfile {
   readonly reactive: boolean;
   readonly physicalSun?: boolean;
   readonly vsmFilter?: VsmFilterMode;
+  readonly ambientOcclusion?: AmbientOcclusionConsumer;
   readonly costSlice?: NativeSurfaceCostSlice;
   /** Production Final Pixel profile; smaller profiles serve isolated fixtures. */
   readonly finalPixel?: boolean;
@@ -210,7 +215,9 @@ export function nativeSurfaceBindingGroups(
       texture(7, "float"),
       uniform(8),
       texture(10, "depth"),
-      texture(11, "uint")
+      ...((profile.ambientOcclusion ?? "off") === "off"
+        ? []
+        : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")])
     );
     if (profile.surfelGi) {
       lighting.push(texture(17, "unfilterable-float"));
@@ -394,23 +401,31 @@ ${vsmFilterNoiseWgsl("lighting_ranges.segments.y")}
 @group(1) @binding(6) var environment_specular: texture_2d<f32>;
 @group(1) @binding(7) var environment_dfg: texture_2d<f32>;
 @group(1) @binding(15) var environment_sampler: sampler;
-@group(1) @binding(11) var ambient_occlusion: texture_2d<u32>;
+${(profile.ambientOcclusion ?? "off") === "off" ? "" : `@group(1) @binding(11) var ambient_occlusion: texture_2d<${profile.ambientOcclusion === "directional" ? "u32" : "f32"}>;`}
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
+${profile.ambientOcclusion === "directional" ? DIRECTIONAL_SPECULAR_AMBIENT_OCCLUSION_WGSL : ""}
 ${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
 ${gi ? "@group(1) @binding(17) var surfel_gi_diffuse: texture_2d<f32>;" : ""}
 fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
-  let at = vec2i(min(pixel, textureDimensions(ambient_occlusion) - vec2u(1u)));
+  ${
+    (profile.ambientOcclusion ?? "off") === "off"
+      ? `return NativeSurfaceOcclusion(1.0, material_visibility, material_visibility, normal, normal);`
+      : profile.ambientOcclusion !== "directional"
+        ? `let at = vec2i(min(pixel, textureDimensions(ambient_occlusion) - vec2u(1u)));
+  let visibility = textureLoad(ambient_occlusion, at, 0).x;
+  return NativeSurfaceOcclusion(visibility, material_visibility, min(visibility, material_visibility), normal, normal);`
+        : `let at = vec2i(min(pixel, textureDimensions(ambient_occlusion) - vec2u(1u)));
   let decoded = xe_decode_directional(textureLoad(ambient_occlusion, at, 0).x);
   var bent_normal = normal;
   if (decoded.w < 1.0) {
-    // XeGTAO uses +Z view depth; EEngine's camera looks along -Z.
     let camera_bent = vec3f(decoded.xy, -decoded.z);
     let rotation = mat3x3f(settings.view_matrix[0].xyz, settings.view_matrix[1].xyz, settings.view_matrix[2].xyz);
     bent_normal = native_safe_normal(transpose(rotation) * camera_bent, normal);
   }
-  return NativeSurfaceOcclusion(decoded.w, material_visibility,
-    min(decoded.w, material_visibility), bent_normal, normal);
+  return NativeSurfaceOcclusion(decoded.w, material_visibility, min(decoded.w, material_visibility), bent_normal, normal);`
+  }
+
 }
 fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3f, pixel: vec2u, occlusion: NativeSurfaceOcclusion) -> vec3f {
   let lighting_mode = shading_view.lighting_mode;
@@ -419,8 +434,12 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   }
   // XeGTAO sample evaluateIBL: steer only diffuse IBL, not resolved GI.
   var diffuse_direction = normal;
-  if (occlusion.screen_visibility < 1.0) {
+  ${
+    profile.ambientOcclusion === "directional"
+      ? `if (occlusion.screen_visibility < 1.0) {
     diffuse_direction = native_safe_normal(normal + occlusion.bent_normal, normal);
+  }`
+      : ""
   }
   let irradiance = sample_native_environment_mip(environment_diffuse, diffuse_direction, 0u);
   ${gi ? "let gi = textureLoad(surfel_gi_diffuse, vec2i(pixel), 0).rgb;" : ""}
@@ -440,11 +459,9 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   }
   let ao = occlusion.effective_visibility;
   let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
-  let base_specular_ao = eengine_specular_ao_cones(
-    reflection, occlusion.bent_normal, ao, material.roughness);
+  let base_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflection, occlusion.bent_normal, ao, material.roughness)" : "eengine_specular_ao_lagarde(dot(normal, direction), ao, material.roughness)"};
   if material.coatFactor > 0.0 {
-    coat_specular_ao = eengine_specular_ao_cones(
-      reflect(-direction, material.coatNormal), occlusion.bent_normal, ao, material.coatRoughness);
+    coat_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflect(-direction, material.coatNormal), occlusion.bent_normal, ao, material.coatRoughness)" : "eengine_specular_ao_lagarde(dot(material.coatNormal, direction), ao, material.coatRoughness)"};
   }
   ${
     gi

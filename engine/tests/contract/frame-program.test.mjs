@@ -128,7 +128,7 @@ test("local-light occupancy depends on raw winner/depth and cannot force Geometr
 });
 
 test("lit scalar AO closes a same-frame producer while off and unlit omit it", () => {
-  const high = buildFrameProgram({ ...scene, aoProfile: "directional-high" });
+  const high = buildFrameProgram({ ...scene, aoProfile: "directional" });
   const off = buildFrameProgram({ ...scene, aoProfile: "off" });
   assert.ok(high.stages.includes("xe-gtao"));
   assert.ok(high.products.includes("indirect-visibility"));
@@ -138,33 +138,24 @@ test("lit scalar AO closes a same-frame producer while off and unlit omit it", (
   assert.ok(!off.products.includes("indirect-visibility"));
   assert.notEqual(high.key, off.key);
   assert.throws(
-    () => buildFrameProgram({ ...scene, hasLit: false, aoProfile: "directional-high" }),
+    () => buildFrameProgram({ ...scene, hasLit: false, aoProfile: "directional" }),
     /lit Surface consumer/u,
   );
   const unlit = buildFrameProgram({ ...scene, hasLit: false, aoProfile: "off" });
   assert.ok(!unlit.stages.includes("xe-gtao"));
 });
 
-test("AO quality and denoise are structural while disabled AO canonicalizes its unused shape", () => {
-  const medium = buildFrameProgram({ ...scene, aoProfile: "directional-medium", aoDenoisePasses: 0 });
-  const soft = buildFrameProgram({ ...scene, aoProfile: "directional-medium", aoDenoisePasses: 3 });
-  const ultra = buildFrameProgram({ ...scene, aoProfile: "directional-ultra", aoDenoisePasses: 3 });
-  assert.ok(medium.stages.includes("xe-gtao"));
-  assert.notEqual(medium.key, soft.key);
-  assert.notEqual(soft.key, ultra.key);
-  assert.equal(medium.request.aoDenoisePasses, 0);
-  assert.equal(
-    buildFrameProgram({ ...scene, aoProfile: "off", aoDenoisePasses: 3 }).key,
-    buildFrameProgram({ ...scene, aoProfile: "off", aoDenoisePasses: 0 }).key,
-  );
-  assert.throws(
-    () => buildFrameProgram({ ...scene, aoProfile: "directional-high", aoDenoisePasses: 4 }),
-    /denoise/i,
-  );
+test("manual AO profiles select strict full output formats and structural identities", () => {
+  const fast = buildFrameProgram({ ...scene, aoProfile: "fast" });
+  const reference = buildFrameProgram({ ...scene, aoProfile: "reference" });
+  assert.notEqual(fast.key, reference.key);
+  assert.equal(fast.facts.find((fact) => fact.product === "indirect-visibility").format, "r8unorm");
+  assert.equal(reference.facts.find((fact) => fact.product === "indirect-visibility").format, "r32uint");
+  assert.throws(() => buildFrameProgram({ ...scene, aoProfile: "adaptive" }), /manual fixed profile/);
 });
 
 test("AO debug declares its actual scalar consumer and disabled debug stays neutral", () => {
-  const enabled = buildFrameProgram({ ...scene, aoProfile: "directional-high", debugView: "ambient-occlusion" });
+  const enabled = buildFrameProgram({ ...scene, aoProfile: "directional", debugView: "ambient-occlusion" });
   assert.ok(
     enabled.facts.find((fact) => fact.product === "indirect-visibility").consumers.includes("debug-view"),
   );
@@ -258,7 +249,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
       standardSetRefCounts: new Uint32Array([1]),
       coatedSetRefCounts: new Uint32Array([0]),
     },
-    nativeMaterials: { reflectionProfile: "off", hasLit: false, publication: { materialSlotCount: 16 } },
+    nativeMaterials: { reflectionProfile: "off", ambientOcclusionProfile: "off", hasLit: false, publication: { materialSlotCount: 16 } },
     materialResources: {
       materialRecords: resource,
       textureRouteRecords: resource,
@@ -809,7 +800,7 @@ test("SSSR declares finite opaque correction and selected debug dependencies", (
 
 test("AO temporal preview declares an internal color producer before reconstruction, unlike single-frame debug", () => {
   for (const internalWidth of [1280, 640]) {
-    const request = { ...scene, internalWidth, internalHeight: internalWidth * 9 / 16, aoProfile: "directional-high" };
+    const request = { ...scene, internalWidth, internalHeight: internalWidth * 9 / 16, aoProfile: "directional" };
     const preview = buildFrameProgram({ ...request, debugView: "ambient-occlusion-temporal" });
     assert.ok(preview.products.includes("ao-preview-radiance"));
     assert.deepEqual(preview.facts.find((f) => f.product === "ao-preview-radiance").extent,

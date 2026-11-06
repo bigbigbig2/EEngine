@@ -1,5 +1,5 @@
 /** Independent CPU expression of GameTechDev/XeGTAO a5b1686c (MIT).
- * Source: XeGTAO.hlsli MainPass, CalculateEdges, Denoise and Output.
+ * Source: XeGTAO.hlsli MainPass, CalculateEdges, directional codec and Filament cone math.
  * This is a CPU reference, not an execution of the upstream D3D binary.
  */
 const clamp = (x, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, x));
@@ -52,50 +52,16 @@ export function sourceEdges(z, neighbours) {
   const adjusted = [delta[0] + slope[0], delta[1] - slope[0], delta[2] + slope[1], delta[3] - slope[1]];
   return delta.map((v, i) => clamp(1.25 - Math.min(Math.abs(v), Math.abs(adjusted[i])) / (z * 0.011)));
 }
-export function sourceDenoise(input, packedEdges, width, height, finalApply, beta = 1.2, strength = 1) {
-  const at = (data, x, y) => data[clamp(y, 0, height - 1) * width + clamp(x, 0, width - 1)];
-  const edge = (x, y) => {
-    const value = at(packedEdges, x, y);
-    return [6, 4, 2, 0].map((shift) => ((value >>> shift) & 3) / 3);
-  };
-  const output = new Uint8Array(width * height);
-  for (let y = 0; y < height; y++)
-    for (let x = 0; x < width; x++) {
-      const [l, r, t, b] = [edge(x - 1, y), edge(x + 1, y), edge(x, y - 1), edge(x, y + 1)];
-      let c = edge(x, y).map((v, i) => v * [l[1], r[0], t[3], b[2]][i]);
-      // Donor saturates the numerator BEFORE dividing by (4 - leak_threshold).
-      const leak = (clamp(1.5 - c.reduce((a, v) => a + v, 0)) / 1.5) * 0.5;
-      c = c.map((v) => clamp(v + leak));
-      const w = [
-        ...c,
-        0.425 * (c[0] * l[2] + c[2] * t[0]),
-        0.425 * (c[2] * t[1] + c[1] * r[2]),
-        0.425 * (c[3] * b[0] + c[0] * l[3]),
-        0.425 * (c[1] * r[3] + c[3] * b[1])
-      ];
-      const offsets = [
-        [-1, 0],
-        [1, 0],
-        [0, -1],
-        [0, 1],
-        [-1, -1],
-        [1, -1],
-        [-1, 1],
-        [1, 1]
-      ];
-      let weight = finalApply ? beta : beta / 5;
-      let sum = (at(input, x, y) / 255) * weight;
-      for (let i = 0; i < 8; i++) {
-        sum += (w[i] * at(input, x + offsets[i][0], y + offsets[i][1])) / 255;
-        weight += w[i];
-      }
-      const donor = quantize((sum / weight) * (finalApply ? 1.5 : 1));
-      output[y * width + x] = finalApply ? quantize(1 - strength * (1 - donor / 255)) : donor;
-    }
-  return output;
-}
-
-export function sourceMain({ width, height, constants, mips, normals, rawDepth, quality, noiseIndex = 0 }) {
+export function sourceMain({
+  width,
+  height,
+  constants,
+  mips,
+  normals,
+  rawDepth,
+  mode = "reference",
+  noiseIndex = 0
+}) {
   const c = constants;
   const position = (uv, z) => [(c[8] * uv[0] + c[10]) * z, (c[9] * uv[1] + c[11]) * z, z];
   const load = (x, y, mip = 0) => {
@@ -109,8 +75,8 @@ export function sourceMain({ width, height, constants, mips, normals, rawDepth, 
       Math.floor(f(uv[1] * Math.max(1, height >> mip))),
       mip
     );
-  const slices = quality === "ultra" ? 9 : quality === "high" ? 3 : 2,
-    steps = quality === "medium" ? 2 : 3;
+  const slices = mode === "reference" ? 9 : mode === "performance" ? 2 : 3,
+    steps = mode === "performance" || mode === "fast" ? 2 : 3;
   const out = new Uint8Array(width * height),
     edges = new Uint8Array(out.length),
     directional = new Uint32Array(out.length);
@@ -118,9 +84,9 @@ export function sourceMain({ width, height, constants, mips, normals, rawDepth, 
     for (let x = 0; x < width; x++) {
       const index = y * width + x;
       if (rawDepth[index] <= 0) {
-        out[index] = 170;
+        out[index] = 255;
         edges[index] = 255;
-        directional[index] = encodeDirectional(1 / 1.5, [0, 0, -1]);
+        directional[index] = encodeDirectional(1, [0, 0, -1]);
         continue;
       }
       const z = load(x, y);
@@ -130,17 +96,25 @@ export function sourceMain({ width, height, constants, mips, normals, rawDepth, 
       const centre = position(uv, f(z * f(0.99999))),
         view = normalize(mul(centre, -1));
       const packed = normals[index];
-      const normal = normalize([
-        ((packed & 2047) / 2047) * 2 - 1,
-        (((packed >>> 11) & 2047) / 2047) * 2 - 1,
-        ((packed >>> 22) / 1023) * 2 - 1
-      ]);
+      const normal = Array.isArray(packed)
+        ? packed
+        : normalize([
+            ((packed & 2047) / 2047) * 2 - 1,
+            (((packed >>> 11) & 2047) / 2047) * 2 - 1,
+            ((packed >>> 22) / 1023) * 2 - 1
+          ]);
       const radius = c[12] * c[14],
         range = c[13] * radius;
       const falloffMul = -1 / range,
         falloffAdd = (radius * (1 - c[13])) / range + 1;
       const screenRadius = radius / (centre[2] * c[8] * c[2]);
-      const noise = sourceNoise(x, y, noiseIndex);
+      // Local fixed work-grid Latin strata for scalar profiles; donor R2 for bent.
+      const wx = Math.floor(x / 2) % 3,
+        wy = Math.floor(y / 2) % 3;
+      const noise =
+        mode === "fast" || mode === "performance"
+          ? [(((wx + wy) % 3) + 0.5) / 3, (((wx + 2 * wy) % 3) + 0.5) / 3]
+          : sourceNoise(x, y, noiseIndex);
       let visibility = clamp((10 - screenRadius) / 100) * 0.5;
       let bent = [0, 0, 0];
       for (let slice = 0; slice < slices; slice++) {
@@ -206,10 +180,30 @@ export function sourceMain({ width, height, constants, mips, normals, rawDepth, 
         const rotated = Math.abs(e) > 1 - 0.0003 ? local : matrix.map((row) => dot(row, local));
         bent = add(bent, mul(rotated, projectedLength));
       }
-      out[index] = quantize(Math.max(0.03, Math.pow(Math.max(visibility / slices, 0), c[18])) / 1.5);
+      out[index] = quantize(Math.max(0.03, Math.pow(Math.max(visibility / slices, 0), c[18])));
       directional[index] = encodeDirectional(out[index] / 255, normalize(bent));
     }
-  return { raw: out, edges, directional };
+  const rate = mode === "reference" ? 1 : 2;
+  const workWidth = Math.ceil(width / rate),
+    workHeight = Math.ceil(height / rate);
+  const raw = new Uint8Array(workWidth * workHeight),
+    workDirectional = new Uint32Array(raw.length);
+  for (let wy = 0; wy < workHeight; wy++)
+    for (let wx = 0; wx < workWidth; wx++) {
+      let px = wx * rate,
+        py = wy * rate;
+      let selected = py * width + px;
+      for (let y = 0; y < rate; y++)
+        for (let x = 0; x < rate; x++) {
+          const sx = wx * rate + x,
+            sy = wy * rate + y;
+          if (sx < width && sy < height && rawDepth[selected] <= 0 && rawDepth[sy * width + sx] > 0)
+            selected = sy * width + sx;
+        }
+      raw[wy * workWidth + wx] = out[selected];
+      workDirectional[wy * workWidth + wx] = directional[selected];
+    }
+  return { raw, edges, directional: workDirectional };
 }
 
 export function byteDifference(a, b) {
@@ -237,71 +231,6 @@ export function decodeDirectional(word) {
 export function directionalBytes(words) {
   return Uint8Array.from({ length: words.length * 4 }, (_, i) => (words[i >>> 2] >>> ((i & 3) * 8)) & 255);
 }
-export function sourceDirectionalDenoise(
-  input,
-  packedEdges,
-  width,
-  height,
-  finalApply,
-  beta = 1.2,
-  strength = 1,
-  normals = null
-) {
-  // Reuse the independent scalar filter for each decoded Cartesian channel;
-  // its weights are strictly edge-derived, not visibility-derived.
-  const at = (data, x, y) => data[clamp(y, 0, height - 1) * width + clamp(x, 0, width - 1)];
-  const edge = (x, y) => [6, 4, 2, 0].map((shift) => ((at(packedEdges, x, y) >>> shift) & 3) / 3);
-  const output = new Uint32Array(width * height);
-  for (let y = 0; y < height; y++)
-    for (let x = 0; x < width; x++) {
-      const [l, r, t, b] = [edge(x - 1, y), edge(x + 1, y), edge(x, y - 1), edge(x, y + 1)];
-      let c = edge(x, y).map((v, i) => v * [l[1], r[0], t[3], b[2]][i]);
-      const leak = (clamp(1.5 - c.reduce((a, v) => a + v, 0)) / 1.5) * 0.5;
-      c = c.map((v) => clamp(v + leak));
-      const weights = [
-        ...c,
-        0.425 * (c[0] * l[2] + c[2] * t[0]),
-        0.425 * (c[2] * t[1] + c[1] * r[2]),
-        0.425 * (c[3] * b[0] + c[0] * l[3]),
-        0.425 * (c[1] * r[3] + c[3] * b[1])
-      ];
-      const offsets = [
-        [-1, 0],
-        [1, 0],
-        [0, -1],
-        [0, 1],
-        [-1, -1],
-        [1, -1],
-        [-1, 1],
-        [1, 1]
-      ];
-      let weight = finalApply ? beta : beta / 5,
-        sum = mul(decodeDirectional(at(input, x, y)), weight);
-      for (let i = 0; i < 8; i++) {
-        sum = add(sum, mul(decodeDirectional(at(input, x + offsets[i][0], y + offsets[i][1])), weights[i]));
-        weight += weights[i];
-      }
-      let normal = normalize(sum.slice(0, 3));
-      const donor = encodeDirectional((sum[3] / weight) * (finalApply ? 1.5 : 1), normal);
-      if (!finalApply) {
-        output[y * width + x] = donor;
-        continue;
-      }
-      if (strength < 1) {
-        const bits = normals[y * width + x];
-        const geometric = normalize([
-          ((bits & 2047) / 2047) * 2 - 1,
-          (((bits >>> 11) & 2047) / 2047) * 2 - 1,
-          ((bits >>> 22) / 1023) * 2 - 1
-        ]);
-        normal = normalize(add(mul(geometric, 1 - strength), mul(normal, strength)));
-      }
-      output[y * width + x] = encodeDirectional(1 - strength * (1 - decodeDirectional(donor)[3]), normal);
-    }
-  return output;
-}
-
-// Independent source cone expression; input roughness is perceptual at this API.
 export function sourceSpecularCone(reflection, bent, visibility, perceptual) {
   const ao = clamp(visibility),
     roughness = clamp(perceptual) ** 2;

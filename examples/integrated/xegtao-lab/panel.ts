@@ -25,26 +25,12 @@ export const PANEL = {
           value: "ambient-occlusion"
         }),
         control("enabled"),
-        control("quality", {
-          choices: [
-            { value: "high", label: "High · 3×3×2" },
-            { value: "medium", label: "Medium · 2×2×2" }
-          ],
-          value: "high"
-        }),
+        control("ao-mode"),
         control("radius", { label: "半径（米）", value: 1, min: 0.01, max: 10, step: 0.05 }),
         control("scale", { step: 0.1 }),
         control("strength"),
         control("power"),
-        control("denoise", {
-          label: "降噪次数",
-          choices: [
-            { value: "0", label: "0 · 仅输出转换" },
-            { value: "1", label: "1" },
-            { value: "2", label: "2" },
-            { value: "3", label: "3" }
-          ]
-        }),
+
         control("lighting", {
           label: "照明",
           choices: [

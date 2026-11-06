@@ -16,6 +16,11 @@ fn eengine_specular_ao_lagarde(
 ) -> f32 {
   let nv = clamp(no_v, 0.0, 1.0);
   let ao = clamp(visibility, 0.0, 1.0);
+  // The clamped Lagarde result is exactly one for neutral visibility. Avoid
+  // evaluating the power on unoccluded surfaces, including AO-off materials.
+  if (ao == 1.0) {
+    return 1.0;
+  }
   // Filament PixelParams uses alpha = perceptualRoughness^2 for Lagarde AO.
   let perceptual = clamp(perceptual_roughness, 0.0, 1.0);
   let roughness = perceptual * perceptual;
@@ -26,6 +31,9 @@ fn eengine_specular_ao_lagarde(
   );
 }
 
+`;
+
+export const DIRECTIONAL_SPECULAR_AMBIENT_OCCLUSION_WGSL = /* wgsl */ `
 fn eengine_spherical_caps_intersection(
   cos_cap_1: f32,
   cos_cap_2: f32,

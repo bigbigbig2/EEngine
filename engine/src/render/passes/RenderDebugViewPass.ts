@@ -1,3 +1,4 @@
+import type { AmbientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 /** 将统一的 Render Debug View 覆盖写入主管线最终 HDR 输入。 */
 
 import type { RenderDebugView } from "../../debug/RenderDebugView.js";
@@ -10,7 +11,7 @@ import type { CachedRenderPipelineDescriptor } from "../../gpu/GPUDescriptorCach
 import {
   GPU_SHADING_SURFACE_LITE_PROFILE,
   type GpuShadingSurfaceLiteProfile,
-  gpuShadingSurfaceNormalPipelineConstants,
+  gpuShadingSurfaceNormalPipelineConstants
 } from "../../gpu/GpuComputeMaterialAbi.js";
 import { GPU_VISIBILITY_DEBUG_SETTINGS_SIZE } from "../../gpu/GpuVisibilityDebugResolve.js";
 import type { PackedVisibilityDebugSource } from "./PackedVisibilityPass.js";
@@ -32,7 +33,7 @@ import {
   SURFACE_PBR_DEBUG_WGSL,
   VELOCITY_DEBUG_WGSL,
   VISIBILITY_KEY_DEBUG_WGSL,
-  LINEAR_HDR_DEBUG_WGSL,
+  LINEAR_HDR_DEBUG_WGSL
 } from "../../shaders/render_debug_view.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 
@@ -41,6 +42,7 @@ export type RenderDebugViewResources = {
   packedVisibility: PackedVisibilityDebugSource | null;
   depth: ResourceId;
   ambientOcclusion: ResourceId | null;
+  aoConsumer?: AmbientOcclusionConsumer;
   aoIntermediates?: { prepared: XeGtaoPreparedFields; main: XeGtaoMainProducts };
   velocity: ResourceId | null;
   gPbr: ResourceId | null;
@@ -55,15 +57,25 @@ export type RenderDebugViewResources = {
 };
 
 export class RenderDebugViewPass {
-  async preparePipelines(view: RenderDebugView, ambientOcclusion: boolean): Promise<void> {
-    await this.graphics.render_pipelines.prepare(this.selectPipeline(view, ambientOcclusion, true));
+  async preparePipelines(
+    view: RenderDebugView,
+    ambientOcclusion: boolean,
+    aoConsumer: AmbientOcclusionConsumer = "scalar"
+  ): Promise<void> {
+    await this.graphics.render_pipelines.prepare(
+      this.selectPipeline(view, ambientOcclusion, true, aoConsumer)
+    );
   }
 
   private selectPipeline(
     view: RenderDebugView,
     ambientOcclusion: boolean,
     packed: boolean,
+    aoConsumer: AmbientOcclusionConsumer = "scalar"
   ): CachedRenderPipelineDescriptor {
+    if (aoConsumer !== "directional" && ambientOcclusion && this.scalarAoPipelines.has(view)) {
+      return this.scalarAoPipelines.get(view)!;
+    }
     const pipeline =
       view === RenderDebugViewValue.AmbientOcclusion && !ambientOcclusion
         ? this.inactiveAmbientOcclusionPipeline
@@ -78,6 +90,7 @@ export class RenderDebugViewPass {
     }
     return pipeline;
   }
+  private readonly scalarAoPipelines = new Map<RenderDebugView, CachedRenderPipelineDescriptor>();
   private readonly pipelines: ReadonlyMap<RenderDebugView, CachedRenderPipelineDescriptor>;
   private readonly packedVisibilityPipeline: CachedRenderPipelineDescriptor;
   private readonly meshletIdPipeline: CachedRenderPipelineDescriptor;
@@ -85,27 +98,50 @@ export class RenderDebugViewPass {
 
   constructor(
     private readonly graphics: GraphicsContext,
-    surfaceProfile: GpuShadingSurfaceLiteProfile = GPU_SHADING_SURFACE_LITE_PROFILE,
+    surfaceProfile: GpuShadingSurfaceLiteProfile = GPU_SHADING_SURFACE_LITE_PROFILE
   ) {
     if (graphics.device === null) {
       throw new Error("RenderDebugViewPass: GraphicsContext has no device");
     }
-    this.pipelines = new Map([
-      ...aoDiagnosticModes.map(({ view, mode, mip }) => [
+    this.scalarAoPipelines.set(
+      RenderDebugViewValue.AmbientOcclusion,
+      createPipeline("Render debug/Scalar AO", ambientOcclusionDebugWgsl(true, false), [
+        floatTextureEntry(0),
+        depthTextureEntry(1),
+        uniformEntry(2)
+      ])
+    );
+    for (const { view, mode, mip } of aoDiagnosticModes) {
+      this.scalarAoPipelines.set(
         view,
-        createPipeline(`Render debug/${view}`, xeGtaoIntermediateDebugWgsl(mode, mip), [
-          mode === "normal" || mode === "raw" ? uintTextureEntry(0) : floatTextureEntry(0),
+        createPipeline(`Render debug/V3 scalar ${view}`, xeGtaoIntermediateDebugWgsl(mode, mip, false), [
+          mode === "normal" || mode === "edges" ? uintTextureEntry(0) : floatTextureEntry(0),
           depthTextureEntry(1),
-          uniformEntry(2),
-        ]),
-      ] as [RenderDebugView, CachedRenderPipelineDescriptor]),
+          uniformEntry(2)
+        ])
+      );
+    }
+    this.pipelines = new Map([
+      ...aoDiagnosticModes.map(
+        ({ view, mode, mip }) =>
+          [
+            view,
+            createPipeline(`Render debug/${view}`, xeGtaoIntermediateDebugWgsl(mode, mip), [
+              mode === "normal" || mode === "raw" || mode === "edges"
+                ? uintTextureEntry(0)
+                : floatTextureEntry(0),
+              depthTextureEntry(1),
+              uniformEntry(2)
+            ])
+          ] as [RenderDebugView, CachedRenderPipelineDescriptor]
+      ),
       [
         RenderDebugViewValue.AmbientOcclusion,
         createPipeline("Render debug/Screen AO", ambientOcclusionDebugWgsl(true), [
           uintTextureEntry(0),
           depthTextureEntry(1),
-          uniformEntry(2),
-        ]),
+          uniformEntry(2)
+        ])
       ],
       [
         RenderDebugViewValue.VisibilityKey,
@@ -113,8 +149,8 @@ export class RenderDebugViewPass {
           "Render debug/Visibility key",
           VISIBILITY_KEY_DEBUG_WGSL,
           [uintTextureEntry(0), uintTextureEntry(1), uniformEntry(2)],
-          surfaceProfile,
-        ),
+          surfaceProfile
+        )
       ],
       [
         RenderDebugViewValue.Depth,
@@ -122,8 +158,8 @@ export class RenderDebugViewPass {
           "Render debug/Reverse-Z depth",
           DEPTH_DEBUG_WGSL,
           [depthTextureEntry(0), uniformEntry(1)],
-          surfaceProfile,
-        ),
+          surfaceProfile
+        )
       ],
       [
         RenderDebugViewValue.Velocity,
@@ -131,8 +167,8 @@ export class RenderDebugViewPass {
           "Render debug/Velocity",
           VELOCITY_DEBUG_WGSL,
           [floatTextureEntry(0), floatTextureEntry(1), depthTextureEntry(2), uniformEntry(3)],
-          surfaceProfile,
-        ),
+          surfaceProfile
+        )
       ],
       [
         RenderDebugViewValue.BaseColor,
@@ -140,8 +176,8 @@ export class RenderDebugViewPass {
           "Render debug/Base color",
           SURFACE_COLOR_DEBUG_WGSL,
           [floatTextureEntry(0), uintTextureEntry(1), depthTextureEntry(2), uniformEntry(3)],
-          surfaceProfile,
-        ),
+          surfaceProfile
+        )
       ],
       [
         RenderDebugViewValue.ShadingNormal,
@@ -149,8 +185,8 @@ export class RenderDebugViewPass {
           "Render debug/Shading normal",
           SURFACE_NORMAL_DEBUG_WGSL,
           [uintTextureEntry(0), uintTextureEntry(1), depthTextureEntry(2), uniformEntry(3)],
-          surfaceProfile,
-        ),
+          surfaceProfile
+        )
       ],
       [
         RenderDebugViewValue.Metallic,
@@ -162,10 +198,10 @@ export class RenderDebugViewPass {
             uintTextureEntry(1),
             depthTextureEntry(2),
             uniformEntry(3),
-            uniformEntry(4, 16),
+            uniformEntry(4, 16)
           ],
-          surfaceProfile,
-        ),
+          surfaceProfile
+        )
       ],
       [
         RenderDebugViewValue.Roughness,
@@ -177,10 +213,10 @@ export class RenderDebugViewPass {
             uintTextureEntry(1),
             depthTextureEntry(2),
             uniformEntry(3),
-            uniformEntry(4, 16),
+            uniformEntry(4, 16)
           ],
-          surfaceProfile,
-        ),
+          surfaceProfile
+        )
       ],
       [
         RenderDebugViewValue.Occlusion,
@@ -188,8 +224,8 @@ export class RenderDebugViewPass {
           "Render debug/Occlusion",
           SURFACE_AO_DEBUG_WGSL,
           [floatTextureEntry(0), uintTextureEntry(1), depthTextureEntry(2), uniformEntry(3)],
-          surfaceProfile,
-        ),
+          surfaceProfile
+        )
       ],
       [
         RenderDebugViewValue.Emissive,
@@ -197,8 +233,8 @@ export class RenderDebugViewPass {
           "Render debug/Emissive",
           SURFACE_EMISSIVE_DEBUG_WGSL,
           [uintTextureEntry(0), uintTextureEntry(1), depthTextureEntry(2), uniformEntry(3)],
-          surfaceProfile,
-        ),
+          surfaceProfile
+        )
       ],
       [
         RenderDebugViewValue.MaterialId,
@@ -206,8 +242,8 @@ export class RenderDebugViewPass {
           "Render debug/Material ID",
           SURFACE_FLAGS_DEBUG_WGSL,
           [uintTextureEntry(0), depthTextureEntry(1), uniformEntry(2), uniformEntry(3, 16)],
-          surfaceProfile,
-        ),
+          surfaceProfile
+        )
       ],
       [
         RenderDebugViewValue.HistoryValidity,
@@ -215,8 +251,8 @@ export class RenderDebugViewPass {
           "Render debug/History validity",
           NATIVE_TEMPORAL_MASK_DEBUG_WGSL,
           [floatTextureEntry(0), depthTextureEntry(1), uniformEntry(2), uniformEntry(3, 16)],
-          surfaceProfile,
-        ),
+          surfaceProfile
+        )
       ],
       [
         RenderDebugViewValue.Reactive,
@@ -231,23 +267,23 @@ export class RenderDebugViewPass {
         RenderDebugViewValue.IndirectDiffuse,
         createPipeline("Render debug/Diffuse IBL", LINEAR_HDR_DEBUG_WGSL, [
           floatTextureEntry(0),
-          uniformEntry(1),
-        ]),
+          uniformEntry(1)
+        ])
       ],
       [
         RenderDebugViewValue.IndirectSpecular,
         createPipeline("Render debug/Specular IBL", LINEAR_HDR_DEBUG_WGSL, [
           floatTextureEntry(0),
-          uniformEntry(1),
-        ]),
+          uniformEntry(1)
+        ])
       ],
       [
         RenderDebugViewValue.LinearHdr,
         createPipeline("Render debug/Linear HDR", LINEAR_HDR_DEBUG_WGSL, [
           floatTextureEntry(0),
-          uniformEntry(1),
-        ]),
-      ],
+          uniformEntry(1)
+        ])
+      ]
     ]);
     this.packedVisibilityPipeline = createPipeline(
       "Render debug/Packed Visibility resolve",
@@ -256,20 +292,20 @@ export class RenderDebugViewPass {
         uintTextureEntry(0),
         storageBufferEntry(1),
         storageBufferEntry(2),
-        uniformEntry(3, GPU_VISIBILITY_DEBUG_SETTINGS_SIZE),
+        uniformEntry(3, GPU_VISIBILITY_DEBUG_SETTINGS_SIZE)
       ],
-      surfaceProfile,
+      surfaceProfile
     );
     this.meshletIdPipeline = createPipeline(
       "Render debug/Meshlet ID",
       MESHLET_ID_DEBUG_WGSL,
       [uintTextureEntry(0), storageBufferEntry(1), uniformEntry(2, 16)],
-      surfaceProfile,
+      surfaceProfile
     );
     this.inactiveAmbientOcclusionPipeline = createPipeline(
       "Render debug/Screen AO inactive",
       ambientOcclusionDebugWgsl(false),
-      [depthTextureEntry(0), uniformEntry(1)],
+      [depthTextureEntry(0), uniformEntry(1)]
     );
   }
 
@@ -278,7 +314,7 @@ export class RenderDebugViewPass {
     view: RenderDebugView,
     resources: RenderDebugViewResources,
     outputWidth: number,
-    outputHeight: number,
+    outputHeight: number
   ): ResourceId {
     const packedVisibility =
       (view === RenderDebugViewValue.VisibilityKey ||
@@ -294,6 +330,7 @@ export class RenderDebugViewPass {
       view,
       resources.ambientOcclusion !== null,
       packedVisibility !== null,
+      resources.aoConsumer
     );
     if (pipeline === undefined) {
       throw new Error(`RenderDebugViewPass cannot render '${view}'`);
@@ -307,7 +344,7 @@ export class RenderDebugViewPass {
         outputHeight,
         packedVisibility,
         packedMaterialOnly: view === RenderDebugViewValue.MaterialId,
-        meshletId: view === RenderDebugViewValue.MeshletId,
+        meshletId: view === RenderDebugViewValue.MeshletId
       },
       (data, resolved, context) => {
         const command = requireGPUCommandContext(context.encoder);
@@ -324,10 +361,10 @@ export class RenderDebugViewPass {
                   lookup.geometryRecordCount,
                   lookup.materialCapacity,
                   data.packedMaterialOnly ? 1 : 0,
-                  0,
-                ],
+                  0
+                ]
           ).buffer,
-          GPUBufferUsage.UNIFORM,
+          GPUBufferUsage.UNIFORM
         );
         const bindings: GPUBindingResource[] = inputIds.map((id) => resolveTextureView(resolved.get(id)));
         if (data.meshletId && lookup !== null) {
@@ -340,27 +377,30 @@ export class RenderDebugViewPass {
         if (mode !== null) {
           const modeBuffer = command.allocateTransientBufferAndLoad(
             new Uint32Array([mode, 0, 0, 0]).buffer,
-            GPUBufferUsage.UNIFORM,
+            GPUBufferUsage.UNIFORM
           );
           bindings.push({ buffer: modeBuffer });
         }
-        const pass = command.constructRenderPass({
-          prepared: true,
-          label: `Render debug/${view}`,
-          pipeline,
-          bindings: [bindings],
-          colorAttachments: [
-            {
-              view: resolveTextureView(resolved.get(output)),
-              clearValue: { r: 0, g: 0, b: 0, a: 1 },
-              loadOp: "clear",
-              storeOp: "store",
-            },
-          ],
-        }, 222);
+        const pass = command.constructRenderPass(
+          {
+            prepared: true,
+            label: `Render debug/${view}`,
+            pipeline,
+            bindings: [bindings],
+            colorAttachments: [
+              {
+                view: resolveTextureView(resolved.get(output)),
+                clearValue: { r: 0, g: 0, b: 0, a: 1 },
+                loadOp: "clear",
+                storeOp: "store"
+              }
+            ]
+          },
+          222
+        );
         pass.draw(3, 1, 0, 0);
         pass.end();
-      },
+      }
     );
     for (const input of inputIds) builder.read(input);
     output = builder.create(`Render debug/${view} output`, {
@@ -369,7 +409,7 @@ export class RenderDebugViewPass {
       width: outputWidth,
       height: outputHeight,
       format: RENDER_DEBUG_VIEW_FORMAT,
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
     });
     return output;
   }
@@ -380,7 +420,7 @@ export class RenderDebugViewPass {
 function inputResourceIds(
   view: RenderDebugView,
   resources: RenderDebugViewResources,
-  packedVisibility: boolean,
+  packedVisibility: boolean
 ): ResourceId[] {
   const diagnostic = aoDiagnosticModes.find((entry) => entry.view === view);
   if (diagnostic) {
@@ -388,13 +428,14 @@ function inputResourceIds(
     if (!products) {
       throw new Error(`RenderDebugViewPass '${view}' requires enabled XeGTAO`);
     }
-    const source = diagnostic.mode === "raw"
-      ? products.main.rawAo
-      : diagnostic.mode === "edges"
-        ? products.main.edges
-        : diagnostic.mode === "normal"
-          ? products.prepared.normal
-          : products.prepared.viewDepth;
+    const source =
+      diagnostic.mode === "raw"
+        ? products.main.rawAo
+        : diagnostic.mode === "edges"
+          ? products.main.guide
+          : diagnostic.mode === "normal"
+            ? products.main.guide
+            : products.prepared.viewDepth;
     return [source, resources.depth];
   }
   switch (view) {
@@ -419,26 +460,26 @@ function inputResourceIds(
       return [
         requireOptionalTexture(view, resources.gAlbedo),
         requireSurfaceMetadata(view, resources),
-        resources.depth,
+        resources.depth
       ];
     case RenderDebugViewValue.ShadingNormal:
       return [
         requireOptionalTexture(view, resources.gNormal),
         requireSurfaceMetadata(view, resources),
-        resources.depth,
+        resources.depth
       ];
     case RenderDebugViewValue.Metallic:
     case RenderDebugViewValue.Roughness:
       return [
         requireOptionalTexture(view, resources.gPbr),
         requireSurfaceMetadata(view, resources),
-        resources.depth,
+        resources.depth
       ];
     case RenderDebugViewValue.Emissive:
       return [
         requireOptionalTexture(view, resources.gEmissive),
         requireSurfaceMetadata(view, resources),
-        resources.depth,
+        resources.depth
       ];
     case RenderDebugViewValue.HistoryValidity:
     case RenderDebugViewValue.Reactive:
@@ -466,7 +507,7 @@ const aoDiagnosticModes: readonly {
   { view: RenderDebugViewValue.AoDepthMip1, mode: "depth", mip: 1 },
   { view: RenderDebugViewValue.AoDepthMip2, mode: "depth", mip: 2 },
   { view: RenderDebugViewValue.AoDepthMip3, mode: "depth", mip: 3 },
-  { view: RenderDebugViewValue.AoDepthMip4, mode: "depth", mip: 4 },
+  { view: RenderDebugViewValue.AoDepthMip4, mode: "depth", mip: 4 }
 ];
 
 function requireOptionalTexture(view: RenderDebugView, resource: ResourceId | null): ResourceId {
@@ -478,12 +519,12 @@ function createPipeline(
   label: string,
   code: string,
   entries: GPUBindGroupLayoutEntry[],
-  surfaceProfile?: GpuShadingSurfaceLiteProfile,
+  surfaceProfile?: GpuShadingSurfaceLiteProfile
 ): CachedRenderPipelineDescriptor {
   const module = { label, code };
   const constants = code.includes("EENGINE_SURFACE_NORMAL_MAX_VALUE")
     ? gpuShadingSurfaceNormalPipelineConstants(
-        surfaceProfile?.normalEncoding ?? GPU_SHADING_SURFACE_LITE_PROFILE.normalEncoding,
+        surfaceProfile?.normalEncoding ?? GPU_SHADING_SURFACE_LITE_PROFILE.normalEncoding
       )
     : undefined;
   return {
@@ -497,9 +538,9 @@ function createPipeline(
       module,
       entryPoint: "fs_main",
       ...(constants === undefined ? {} : { constants }),
-      targets: [{ format: RENDER_DEBUG_VIEW_FORMAT }],
+      targets: [{ format: RENDER_DEBUG_VIEW_FORMAT }]
     },
-    primitive: { topology: "triangle-list", cullMode: "none" },
+    primitive: { topology: "triangle-list", cullMode: "none" }
   };
 }
 
@@ -507,7 +548,7 @@ function uintTextureEntry(binding: number): GPUBindGroupLayoutEntry {
   return {
     binding,
     visibility: GPUShaderStage.FRAGMENT,
-    texture: { sampleType: "uint", viewDimension: "2d" },
+    texture: { sampleType: "uint", viewDimension: "2d" }
   };
 }
 
@@ -515,7 +556,7 @@ function floatTextureEntry(binding: number): GPUBindGroupLayoutEntry {
   return {
     binding,
     visibility: GPUShaderStage.FRAGMENT,
-    texture: { sampleType: "unfilterable-float", viewDimension: "2d" },
+    texture: { sampleType: "unfilterable-float", viewDimension: "2d" }
   };
 }
 
@@ -523,7 +564,7 @@ function depthTextureEntry(binding: number): GPUBindGroupLayoutEntry {
   return {
     binding,
     visibility: GPUShaderStage.FRAGMENT,
-    texture: { sampleType: "depth", viewDimension: "2d" },
+    texture: { sampleType: "depth", viewDimension: "2d" }
   };
 }
 
@@ -531,7 +572,7 @@ function uniformEntry(binding: number, minBindingSize?: number): GPUBindGroupLay
   return {
     binding,
     visibility: GPUShaderStage.FRAGMENT,
-    buffer: { type: "uniform", minBindingSize },
+    buffer: { type: "uniform", minBindingSize }
   };
 }
 
@@ -560,7 +601,7 @@ function storageBufferEntry(binding: number): GPUBindGroupLayoutEntry {
   return {
     binding,
     visibility: GPUShaderStage.FRAGMENT,
-    buffer: { type: "read-only-storage" },
+    buffer: { type: "read-only-storage" }
   };
 }
 

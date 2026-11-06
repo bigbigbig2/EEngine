@@ -407,7 +407,7 @@ export const oracles = Object.freeze([
     entry: "runXeGtaoSamplingGpu",
     requiredFeatures: ["texture-formats-tier1"],
     timeoutMs: 60000,
-    description: "XeGTAO directional Main, RGBA8 codec and joint denoise vs pinned independent CPU fixtures."
+    description: "XeGTAO V3 four fixed profiles, weighted mips, rate Main and independent fixed filter/resolve fixtures."
   }),
   Object.freeze({
     name: "offline-material-alpha",
@@ -523,10 +523,10 @@ export const oracles = Object.freeze([
     entry: "runAoFunctionalityGpuOracle",
     requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    allowPrefixes: ["engine/src/render/assets/textures/"],
+    allowPrefixes: ["engine/src/render/assets/textures/", "engine/src/render/assets/sssr/", "engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs: 180000,
     description:
-      "Small real Renderer AO tuning, directional visibility/debug/HDR and abort/resize/recovery closure."
+      "Real Renderer V3 scalar/directional AO, fixed filters, debug/HDR, abort/resize/recovery and memory closure."
   }),
   Object.freeze({
     name: "product-attribute-decode",

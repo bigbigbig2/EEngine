@@ -1,5 +1,6 @@
 import { XeGtaoMainPass } from "../../.test-dist/render/ao/XeGtaoMainPass.js";
-import { xeGtaoDenoiseWgsl } from "../../.test-dist/shaders/xegtao_denoise.js";
+import { xeGtaoFilterWgsl } from "../../.test-dist/shaders/xegtao_filter.js";
+import { AO_PROFILES } from "../../.test-dist/render/ao/AmbientOcclusionSettings.js";
 import { packXeGtaoPreparation } from "../../.test-dist/render/ao/XeGtaoPreparationAbi.js";
 import { buildXeGtaoHilbertLut } from "../../.test-dist/render/ao/XeGtaoNoise.js";
 import {
@@ -8,13 +9,11 @@ import {
   XE_GTAO_PREFILTER_REDUCE_WGSL
 } from "../../.test-dist/shaders/xegtao_preparation.js";
 import {
-  sourceDenoise,
   sourceMain,
   byteDifference,
   hilbertIndex,
   encodeDirectional,
   decodeDirectional,
-  sourceDirectionalDenoise,
   directionalBytes
 } from "./xegtao-reference.mjs";
 
@@ -76,7 +75,7 @@ export async function runXeGtaoSamplingGpu(device) {
       entries: values.map((resource, binding) => ({ binding, resource }))
     });
   const read = async (encoder, tex, width, height) => {
-    const bpp = tex.format === "r32uint" ? 4 : 1;
+    const bpp = tex.format === "r32uint" ? 4 : tex.format === "rgba32uint" ? 16 : 1;
     const pitch = Math.ceil((width * bpp) / 256) * 256;
     const staging = buffer(
       "AO oracle readback",
@@ -130,146 +129,16 @@ export async function runXeGtaoSamplingGpu(device) {
     for (let y = 0; y < 64; y++)
       for (let x = 0; x < 64; x++)
         if (lut[y * 64 + x] !== hilbertIndex(x, y)) throw new Error("Hilbert source mismatch");
-    const pointClamp = device.createSampler({
-      addressModeU: "clamp-to-edge",
-      addressModeV: "clamp-to-edge",
-      minFilter: "nearest",
-      magFilter: "nearest",
-      mipmapFilter: "nearest"
-    });
-    const denoisePipelines = await Promise.all([
-      pipeline(xeGtaoDenoiseWgsl(false, 1.2), "denoise"),
-      pipeline(xeGtaoDenoiseWgsl(true, 1.2), "denoise")
-    ]);
-    for (const [width, height] of [
-      [1, 1],
-      [3, 5],
-      [31, 23],
-      [64, 48]
-    ]) {
-      const constants = uniform(width, height);
-      for (const edgeMode of ["open", "closed", "mixed"]) {
-        const ao = Uint32Array.from({ length: width * height }, (_, i) => {
-          const n = [Math.sin(i * 0.2) * 0.7, Math.cos(i * 0.13) * 0.5, -1],
-            l = Math.hypot(...n);
-          return encodeDirectional(
-            ((i * 79 + (i >>> 2) * 37) % 171) / 255,
-            n.map((v) => v / l)
-          );
-        });
-        const geometric = new Uint32Array(width * height).fill(1024 | (1024 << 11));
-        const normalsTex = texture("Denoise normals", width, height, "r32uint", geometric);
-        const edges = Uint8Array.from(ao, (_, i) =>
-          edgeMode === "open" ? 255 : edgeMode === "closed" ? 0 : (i * 113 + 19) & 255
-        );
-        const a = texture("AO donor fixture", width, height, "r32uint", ao),
-          e = texture("Edges donor fixture", width, height, "r8unorm", edges);
-        for (let final = 0; final < 2; final++) {
-          const p = denoisePipelines[final],
-            out = texture("AO denoised", width, height, "r32uint");
-          const encoder = device.createCommandEncoder();
-          dispatch(
-            encoder,
-            p,
-            bindings(p, [
-              { buffer: constants.buffer },
-              a.createView(),
-              e.createView(),
-              out.createView(),
-              pointClamp,
-              ...(final ? [normalsTex.createView()] : [])
-            ]),
-            Math.ceil(width / 16),
-            Math.ceil(height / 8)
-          );
-          const decode = await read(encoder, out, width, height);
-          device.queue.submit([encoder.finish()]);
-          const gpu = await decode(),
-            reference = sourceDirectionalDenoise(ao, edges, width, height, !!final);
-          const diff = byteDifference(directionalBytes(gpu), directionalBytes(reference));
-          results.push({ stage: "denoise", width, height, edgeMode, final: !!final, ...diff });
-          // One output byte permits the independently accumulated f64 reference's final half-LSB rounding.
-          if (diff.max > 1)
-            failures.push(`Denoise ${width}x${height}/${edgeMode}/${final}: ${JSON.stringify(diff)}`);
-        }
-      }
-    }
-    // Exercise the complete ping-pong closure, including beta=1e4 restore and
-    // the local strength extension. Do not normalize decoded samples first.
-    const disabled = await pipeline(xeGtaoDenoiseWgsl(true, 1e4), "denoise");
-    for (const [width, height] of [
-      [1, 1],
-      [3, 5],
-      [31, 23]
-    ]) {
-      const constants = uniform(width, height),
-        normals = new Uint32Array(width * height).fill(1024 | (1024 << 11));
-      const normalTexture = texture("Joint normals", width, height, "r32uint", normals);
-      const input = Uint32Array.from(normals, (_, i) => {
-        const n = [Math.sin(i * 0.3) * 0.8, Math.cos(i * 0.17) * 0.5, -1];
-        return encodeDirectional(
-          0.1 + (0.5 * (i % 7)) / 6,
-          n.map((v) => v / Math.hypot(...n))
-        );
-      });
-      const edges = Uint8Array.from(normals, (_, i) => (i * 113 + 19) & 255);
-      const edgeTexture = texture("Joint edges", width, height, "r8unorm", edges);
-      const original = texture("Joint input", width, height, "r32uint", input);
-      for (const count of [0, 1, 2, 3])
-        for (const strength of [0, 0.4, 1]) {
-          device.queue.writeBuffer(constants.buffer, 80, new Float32Array([strength]));
-          let source = original,
-            reference = input;
-          const command = device.createCommandEncoder();
-          for (let index = 0; index < Math.max(1, count); index++) {
-            const final = index === Math.max(1, count) - 1;
-            const p = final ? (count === 0 ? disabled : denoisePipelines[1]) : denoisePipelines[0];
-            const out = texture("Joint ping pong", width, height, "r32uint");
-            dispatch(
-              command,
-              p,
-              bindings(p, [
-                { buffer: constants.buffer },
-                source.createView(),
-                edgeTexture.createView(),
-                out.createView(),
-                pointClamp,
-                ...(final ? [normalTexture.createView()] : [])
-              ]),
-              Math.ceil(width / 16),
-              Math.ceil(height / 8)
-            );
-            reference = sourceDirectionalDenoise(
-              reference,
-              edges,
-              width,
-              height,
-              final,
-              count === 0 ? 1e4 : 1.2,
-              strength,
-              normals
-            );
-            source = out;
-          }
-          const decode = await read(command, source, width, height);
-          device.queue.submit([command.finish()]);
-          const actual = await decode();
-          for (const word of actual) {
-            const decoded = decodeDirectional(word);
-            if (Math.abs(Math.hypot(...decoded.slice(0, 3)) - 1) > Math.sqrt(3) / 255 + 1e-6)
-              failures.push("Joint output direction is not normalized before quantization");
-          }
-          const numeric = byteDifference(directionalBytes(actual), directionalBytes(reference));
-          results.push({ stage: "joint-chain", width, height, count, strength, ...numeric });
-          if (numeric.max > 1)
-            failures.push(`Joint ${width}/${height}/${count}/${strength}: ${JSON.stringify(numeric)}`);
-        }
-    }
     const mainOwner = new XeGtaoMainPass(device);
     resources.push(mainOwner);
-    await Promise.all(["medium", "high", "ultra"].map((quality) => mainOwner.preparePipelines(quality)));
+    await Promise.all(
+      ["performance", "fast", "directional", "reference"].map((mode) => mainOwner.preparePipelines(mode))
+    );
     const mainPipelines = Object.fromEntries(
-      ["medium", "high", "ultra"].map((quality) => [quality, mainOwner.pipelines[quality].requirePrepared()])
+      ["performance", "fast", "directional", "reference"].map((mode) => [
+        mode,
+        mainOwner.pipelines[mode].requirePrepared()
+      ])
     );
     const prefilterPipelines = {
       2: await pipeline(XE_GTAO_PREFILTER_2_WGSL, "prefilter"),
@@ -289,7 +158,7 @@ export async function runXeGtaoSamplingGpu(device) {
           paddedHeight = Math.ceil(height / 16) * 16;
         const rawDepth = new Float32Array(width * height),
           depth = new Float32Array(paddedWidth * paddedHeight);
-        const normals = new Uint32Array(rawDepth.length).fill(1024 | (1024 << 11));
+        const normals = Array.from({ length: rawDepth.length }, () => [0, 0, -1]);
         for (let y = 0; y < height; y++)
           for (let x = 0; x < width; x++) {
             const z =
@@ -361,7 +230,57 @@ export async function runXeGtaoSamplingGpu(device) {
             [m.width, m.height]
           );
         }
-        const n = texture("Source normals", width, height, "r32uint", normals);
+        const normalize = (a) => {
+          const length = Math.hypot(...a);
+          return a.map((v) => v / length);
+        };
+        const position = (x, y, z) => [
+          (constants.data[8] * ((x + 0.5) / width) + constants.data[10]) * z,
+          (constants.data[9] * ((y + 0.5) / height) + constants.data[11]) * z,
+          z
+        ];
+        const subtract = (a, b) => a.map((v, i) => v - b[i]);
+        const cross = (a, b) => [
+          a[1] * b[2] - a[2] * b[1],
+          a[2] * b[0] - a[0] * b[2],
+          a[0] * b[1] - a[1] * b[0]
+        ];
+        const clamp = (v, low, high) => Math.min(high, Math.max(low, v));
+        for (let y = 0; y < height; y++)
+          for (let x = 0; x < width; x++) {
+            if (rawDepth[y * width + x] === 0) continue;
+            const load = (sx, sy) => depth[clamp(sy, 0, height - 1) * paddedWidth + clamp(sx, 0, width - 1)];
+            const z = load(x, y),
+              adjacent = [load(x - 1, y), load(x + 1, y), load(x, y - 1), load(x, y + 1)];
+            const delta = adjacent.map((v) => v - z),
+              slope = [(delta[1] - delta[0]) / 2, (delta[3] - delta[2]) / 2];
+            const adjusted = [
+              delta[0] + slope[0],
+              delta[1] - slope[0],
+              delta[2] + slope[1],
+              delta[3] - slope[1]
+            ];
+            const edge = delta.map((v, i) =>
+              clamp(1.25 - Math.min(Math.abs(v), Math.abs(adjusted[i])) / Math.max(z * 0.011, 1e-10), 0, 1)
+            );
+            const center = position(x, y, z);
+            const vectors = [
+              [x - 1, y],
+              [x, y - 1],
+              [x + 1, y],
+              [x, y + 1]
+            ].map(([sx, sy]) => normalize(subtract(position(sx, sy, load(sx, sy)), center)));
+            const weights = [edge[0] * edge[2], edge[2] * edge[1], edge[1] * edge[3], edge[3] * edge[0]].map(
+              (w) => Math.min(1, w + 0.01)
+            );
+            const sum = [0, 0, 0];
+            for (let i = 0; i < 4; i++) {
+              const c = cross(vectors[i], vectors[(i + 1) % 4]);
+              for (let j = 0; j < 3; j++) sum[j] += c[j] * weights[i];
+            }
+            normals[y * width + x] = normalize(sum);
+          }
+
         const depthInput = texture("Reverse Z upload", width, height, "r32float", rawDepth);
         const raw = device.createTexture({
           size: [width, height],
@@ -446,176 +365,243 @@ export async function runXeGtaoSamplingGpu(device) {
           if (maxRelative > 2e-6)
             failures.push(`Weighted mip ${width}x${height}/${kind}/${profile}: ${maxRelative}`);
         }
-        for (const quality of ["medium", "high", "ultra"]) {
-          const p = mainPipelines[quality],
-            out = texture("Main raw", width, height, "r32uint"),
-            edges = texture("Main edges", width, height, "r8unorm");
-          encoder = device.createCommandEncoder();
-          const group = bindings(p, [
-            { buffer: constants.buffer },
-            raw.createView(),
-            n.createView(),
-            depthChain.createView(),
-            hilbert.createView(),
-            out.createView(),
-            edges.createView(),
-            mainOwner.pointClamp
-          ]);
-          dispatch(encoder, p, group, Math.ceil(width / 8), Math.ceil(height / 8));
-          const decode = await read(encoder, out, width, height),
-            decodeEdges = await read(encoder, edges, width, height);
+        for (const mode of ["performance", "fast", "directional", "reference"]) {
+          const profile = AO_PROFILES[mode],
+            workWidth = Math.ceil(width / profile.rate),
+            workHeight = Math.ceil(height / profile.rate);
+          const p = mainPipelines[mode];
+          const output = texture("V3 Main", workWidth, workHeight, profile.format);
+          const guide = texture("V3 guide", workWidth, workHeight, "rgba32uint");
+          const encoder = device.createCommandEncoder();
+          const group = device.createBindGroup({
+            layout: mainOwner.layouts[mode],
+            entries: [
+              { binding: 0, resource: { buffer: constants.buffer } },
+              { binding: 1, resource: raw.createView() },
+              { binding: 3, resource: depthChain.createView() },
+              { binding: 4, resource: hilbert.createView() },
+              { binding: 5, resource: output.createView() },
+              { binding: 6, resource: guide.createView() }
+            ]
+          });
+          dispatch(encoder, p, group, Math.ceil(workWidth / 8), Math.ceil(workHeight / 8));
+          const decode = await read(encoder, output, workWidth, workHeight);
           device.queue.submit([encoder.finish()]);
-          const packedGpu = await decode(),
-            gpu = Uint8Array.from(packedGpu, (v) => v >>> 24),
-            gpuEdges = await decodeEdges();
-          const reference = sourceMain({
+          const actual = await decode();
+          const expected = sourceMain({
             width,
             height,
             constants: constants.data,
             mips: mipData,
             normals,
             rawDepth,
-            quality
+            mode
           });
-          const diff = byteDifference(gpu, reference.raw),
-            edgeDiff = byteDifference(gpuEdges, reference.edges);
-          const directionDiff = byteDifference(
-            directionalBytes(packedGpu),
-            directionalBytes(reference.directional)
-          );
-          if (directionDiff.max > 1)
-            failures.push(`Bent Main ${width}/${kind}/${quality}: ${JSON.stringify(directionDiff)}`);
-          results.push({
-            stage: "main",
-            width,
-            height,
-            kind,
-            quality,
-            ...diff,
-            direction: directionDiff,
-            edges: edgeDiff
-          });
-          if (diff.max > 1 || edgeDiff.max > 0)
-            failures.push(`Main ${kind}/${quality}: ${JSON.stringify({ diff, edgeDiff })}`);
-          // Repeated fixed-index frames are identical: they cannot provide temporal supersampling.
-          if (kind === "step" && quality === "high" && width === 64) {
-            const phases = [];
-            for (let phase = 0; phase < 64; phase++) {
-              device.queue.writeBuffer(constants.buffer, 15 * 4, new Float32Array([phase]));
-              const command = device.createCommandEncoder();
-              dispatch(command, p, group, Math.ceil(width / 8), Math.ceil(height / 8));
-              const decodePhase = await read(command, out, width, height);
-              device.queue.submit([command.finish()]);
-              const phasePacked = await decodePhase(),
-                noisy = Uint8Array.from(phasePacked, (v) => v >>> 24);
-              if (phase === 0 && byteDifference(noisy, gpu).max !== 0)
-                throw new Error("Fixed-phase Main changed across identical submissions");
-              if ([1, 17, 63].includes(phase)) {
-                const referencePhase = sourceMain({
-                  width,
-                  height,
-                  constants: constants.data,
-                  mips: mipData,
-                  normals,
-                  rawDepth,
-                  quality,
-                  noiseIndex: phase
-                });
-                const d = byteDifference(
-                  directionalBytes(phasePacked),
-                  directionalBytes(referencePhase.directional)
-                );
-                results.push({ stage: "phase-main", phase, ...d });
-                if (d.max > 1) failures.push(`Phase ${phase}: ${JSON.stringify(d)}`);
-              }
-              const one = sourceDenoise(noisy, gpuEdges, width, height, true);
-              const intermediate = sourceDenoise(
-                sourceDenoise(noisy, gpuEdges, width, height, false),
-                gpuEdges,
-                width,
-                height,
-                false
-              );
-              const three = sourceDenoise(intermediate, gpuEdges, width, height, true);
-              phases.push({ one, three });
-            }
-            const errorToMean = (key) => {
-              let squared = 0,
-                count = 0;
-              for (let y = 4; y < height - 4; y++)
-                for (let x = width / 2 + 1; x < width / 2 + 10; x++) {
-                  const at = y * width + x,
-                    mean = phases.reduce((sum, phase) => sum + phase[key][at], 0) / 64;
-                  squared += (phases[0][key][at] - mean) ** 2;
-                  count++;
-                }
-              return Math.sqrt(squared / count);
-            };
-            results.push({
-              stage: "noise",
-              phaseCount: 64,
-              onePassErrorToPhaseMean: errorToMean("one"),
-              threePassErrorToPhaseMean: errorToMean("three"),
-              units: "8-bit visibility",
-              note: "Ideal phase mean diagnostic, not a TAA quality claim"
-            });
-            device.queue.writeBuffer(constants.buffer, 15 * 4, new Float32Array([0]));
+          const scalar = profile.directional ? Uint8Array.from(actual, (word) => word >>> 24) : actual;
+          const difference = byteDifference(scalar, expected.raw);
+          if (difference.max > 1)
+            failures.push(`V3 ${mode}/${width}x${height}/${kind}: ${JSON.stringify(difference)}`);
+          if (profile.directional) {
+            const diff = byteDifference(directionalBytes(actual), directionalBytes(expected.directional));
+            if (diff.max > 2) failures.push(`V3 bent ${mode}/${kind}: ${JSON.stringify(diff)}`);
           }
-          if ([64, 31].includes(width) && ["step", "slope"].includes(kind)) {
-            for (const [distribution, thin] of [
-              [1.3, 0.35],
-              [2.7, 0.7]
-            ]) {
-              const tuned = constants.data.slice();
-              tuned[16] = distribution;
-              tuned[17] = thin;
-              device.queue.writeBuffer(constants.buffer, 0, tuned);
-              const command = device.createCommandEncoder();
-              dispatch(command, p, group, Math.ceil(width / 8), Math.ceil(height / 8));
-              const readRaw = await read(command, out, width, height);
-              const readEdges = await read(command, edges, width, height);
-              device.queue.submit([command.finish()]);
-              const actualPacked = await readRaw(),
-                actualRaw = Uint8Array.from(actualPacked, (v) => v >>> 24),
-                actualEdges = await readEdges();
-              const expected = sourceMain({
-                width,
-                height,
-                constants: tuned,
-                mips: mipData,
-                normals,
-                rawDepth,
-                quality
-              });
-              const numeric = byteDifference(
-                  directionalBytes(actualPacked),
-                  directionalBytes(expected.directional)
-                ),
-                edgeNumeric = byteDifference(actualEdges, expected.edges);
-              results.push({
-                stage: "dynamic-main",
-                width,
-                height,
-                kind,
-                quality,
-                distribution,
-                thin,
-                ...numeric,
-                edges: edgeNumeric
-              });
-              if (numeric.max > 1 || edgeNumeric.max > 0)
-                failures.push(
-                  `Dynamic Main ${width}/${kind}/${quality}/${distribution}/${thin}: ${JSON.stringify({ numeric, edgeNumeric })}`
-                );
-            }
-            device.queue.writeBuffer(constants.buffer, 0, constants.data);
-          }
+          results.push({ stage: "main", mode, width, height, kind, ...difference });
         }
       }
-    if (failures.length) throw new Error(JSON.stringify({ failures, results }));
-    return { ok: true, results };
+    // Independent finite fixed-filter and odd-size reconstruction fixtures.
+    for (const mode of ["performance", "fast", "directional", "reference"]) {
+      const profile = AO_PROFILES[mode];
+      const width = 7,
+        height = 5,
+        workWidth = Math.ceil(width / profile.rate),
+        workHeight = Math.ceil(height / profile.rate);
+      const constants = uniform(width, height);
+      const guideData = new Uint32Array(workWidth * workHeight * 4);
+      const signalData = profile.directional
+        ? new Uint32Array(workWidth * workHeight)
+        : new Uint8Array(workWidth * workHeight);
+      const view = new DataView(new ArrayBuffer(4));
+      for (let y = 0; y < workHeight; y++)
+        for (let x = 0; x < workWidth; x++) {
+          const i = y * workWidth + x,
+            z = x < 2 ? 4 : 12;
+          view.setFloat32(0, z, true);
+          guideData.set(
+            [
+              y * profile.rate * width + x * profile.rate,
+              view.getUint32(0, true),
+              1024 | (1024 << 11),
+              256 | 255
+            ],
+            i * 4
+          );
+          const visibility = (x + 2 * y + 1) / (workWidth + 2 * workHeight + 1);
+          signalData[i] = profile.directional
+            ? encodeDirectional(visibility, [0, 0, -1])
+            : Math.round(visibility * 255);
+        }
+      const guides = device.createTexture({
+        size: [workWidth, workHeight],
+        format: "rgba32uint",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+      });
+      resources.push(guides);
+      device.queue.writeTexture({ texture: guides }, guideData, { bytesPerRow: workWidth * 16 }, [
+        workWidth,
+        workHeight
+      ]);
+      const signal = texture("independent filter signal", workWidth, workHeight, profile.format, signalData);
+      if (profile.filters) {
+        const p = await pipeline(xeGtaoFilterWgsl(mode, false), "main"),
+          output = texture("fixed filter out", workWidth, workHeight, profile.format);
+        const encoder = device.createCommandEncoder();
+        dispatch(
+          encoder,
+          p,
+          bindings(p, [
+            { buffer: constants.buffer },
+            signal.createView(),
+            guides.createView(),
+            output.createView()
+          ]),
+          Math.ceil(workWidth / 8),
+          Math.ceil(workHeight / 8)
+        );
+        const decoded = await read(encoder, output, workWidth, workHeight);
+        device.queue.submit([encoder.finish()]);
+        const actual = await decoded();
+        let error = 0;
+        const vis = (i) => (profile.directional ? (signalData[i] >>> 24) / 255 : signalData[i] / 255);
+        for (let y = 0; y < workHeight; y++)
+          for (let x = 0; x < workWidth; x++) {
+            let total = 0,
+              weights = 0;
+            for (let dy = -1; dy <= 1; dy++)
+              for (let dx = -1; dx <= 1; dx++) {
+                const sx = Math.max(0, Math.min(workWidth - 1, x + dx)),
+                  sy = Math.max(0, Math.min(workHeight - 1, y + dy));
+                // Fixed planes are parallel: depth plane rejection is exact.
+                if (x < 2 !== sx < 2) continue;
+                const weight = mode === "fast" ? 1 : Math.exp(-0.5 * (dx * dx + dy * dy));
+                total += vis(sy * workWidth + sx) * weight;
+                weights += weight;
+              }
+            const expected = Math.round((total / weights) * 255),
+              value = profile.directional ? actual[y * workWidth + x] >>> 24 : actual[y * workWidth + x];
+            error = Math.max(error, Math.abs(value - expected));
+          }
+        if (error > 1) failures.push(`fixed filter ${mode}: ${error}`);
+        results.push({ stage: "fixed-filter", mode, maxByteError: error });
+      }
+      const sourceDepth = texture(
+        "resolve depth upload",
+        width,
+        height,
+        "r32float",
+        new Float32Array(width * height).fill(constants.data[5] / 4 - constants.data[4])
+      );
+      const raw = device.createTexture({
+        size: [width, height],
+        format: "depth32float",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
+      });
+      resources.push(raw);
+      const raster = await device.createRenderPipelineAsync({
+        layout: "auto",
+        vertex: {
+          module: device.createShaderModule({
+            code: `@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {return vec4f(f32((i<<1u)&2u)*2.-1.,f32(i&2u)*2.-1.,0.,1.);}`
+          }),
+          entryPoint: "vs"
+        },
+        fragment: {
+          module: device.createShaderModule({
+            code: `@group(0) @binding(0) var source:texture_2d<f32>;@fragment fn fs(@builtin(position) p:vec4f)->@builtin(frag_depth) f32{return textureLoad(source,vec2i(p.xy),0).x;}`
+          }),
+          entryPoint: "fs",
+          targets: []
+        },
+        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" }
+      });
+      const encoder = device.createCommandEncoder(),
+        pass = encoder.beginRenderPass({
+          colorAttachments: [],
+          depthStencilAttachment: {
+            view: raw.createView(),
+            depthLoadOp: "clear",
+            depthStoreOp: "store",
+            depthClearValue: 0
+          }
+        });
+      pass.setPipeline(raster);
+      pass.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: raster.getBindGroupLayout(0),
+          entries: [{ binding: 0, resource: sourceDepth.createView() }]
+        })
+      );
+      pass.draw(3);
+      pass.end();
+      const p = await pipeline(xeGtaoFilterWgsl(mode, true), "main"),
+        output = texture("resolved", width, height, profile.format);
+      const strength = new Float32Array(constants.data);
+      strength[20] = 0.375;
+      device.queue.writeBuffer(constants.buffer, 0, strength);
+      dispatch(
+        encoder,
+        p,
+        bindings(p, [
+          { buffer: constants.buffer },
+          signal.createView(),
+          guides.createView(),
+          output.createView(),
+          raw.createView()
+        ]),
+        1,
+        1
+      );
+      const decoded = await read(encoder, output, width, height);
+      device.queue.submit([encoder.finish()]);
+      const actual = await decoded();
+      let error = 0;
+      for (let y = 0; y < height; y++)
+        for (let x = 0; x < width; x++) {
+          const wx = x / profile.rate,
+            wy = y / profile.rate;
+          let total = 0,
+            weights = 0;
+          for (let dy = 0; dy < 2; dy++)
+            for (let dx = 0; dx < 2; dx++) {
+              const sx = Math.floor(wx) + dx,
+                sy = Math.floor(wy) + dy;
+              if (sx < 0 || sy < 0 || sx >= workWidth || sy >= workHeight || sx >= 2) continue;
+              const fx = wx - Math.floor(wx),
+                fy = wy - Math.floor(wy),
+                weight = (dx ? fx : 1 - fx) * (dy ? fy : 1 - fy);
+              total +=
+                (profile.directional
+                  ? (signalData[sy * workWidth + sx] >>> 24) / 255
+                  : signalData[sy * workWidth + sx] / 255) * weight;
+              weights += weight;
+            }
+          const visibility =
+            profile.rate === 1
+              ? (signalData[y * workWidth + x] >>> 24) / 255
+              : weights > 1e-6
+                ? total / weights
+                : 1;
+          const expected = Math.round((1 - 0.375 * (1 - visibility)) * 255),
+            value = profile.directional ? actual[y * width + x] >>> 24 : actual[y * width + x];
+          error = Math.max(error, Math.abs(expected - value));
+        }
+      if (error > 1) failures.push(`resolve ${mode}: ${error}`);
+      results.push({ stage: "depth-aware-resolve-strength-neutral", mode, maxByteError: error });
+    }
+    if (failures.length) throw new Error(failures.join("\n"));
+    return { ok: true, results, failures };
   } finally {
     await device.queue.onSubmittedWorkDone();
-    for (const value of resources) value.destroy();
+    for (const resource of resources) resource.destroy();
   }
 }

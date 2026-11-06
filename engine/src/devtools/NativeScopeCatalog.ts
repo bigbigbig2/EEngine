@@ -262,15 +262,15 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   },
   {
     id: 131,
-    owner: "XeGtaoDenoisePass",
-    name: "XeGtaoDenoisePass/addToGraph/compute-1",
+    owner: "XeGtaoFilterPass",
+    name: "XeGtaoFilterPass/fixedFilter",
     domain: "gpu",
     role: "production"
   },
   {
     id: 132,
-    owner: "XeGtaoDenoisePass",
-    name: "XeGtaoDenoisePass/addToGraph/compute-2",
+    owner: "XeGtaoFilterPass",
+    name: "XeGtaoFilterPass/fullResolve",
     domain: "gpu",
     role: "production"
   },

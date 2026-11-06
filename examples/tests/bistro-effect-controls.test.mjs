@@ -103,20 +103,13 @@ test("XeGTAO tuning, debug selection and preset restore preserve owner invalidat
   );
   panel.apply();
   assert.deepEqual(renderer.ambientOcclusionSettings, AO_DEMO_PRESET);
-  assert.equal(renderer.ambientOcclusionSettings.quality, "ultra");
-  assert.equal(renderer.ambientOcclusionSettings.denoisePasses, 3);
+  assert.equal(renderer.ambientOcclusionSettings.mode, "fast");
   for (const [key, value] of [
     ["ao-radius", 2],
     ["ao-world-scale", 2],
     ["ao-strength", 0.8],
     ["ao-power", 3],
-    ["ao-quality", "high"],
-    ["ao-denoise", "2"],
-    ["ao-radius-multiplier", 1.5],
-    ["ao-falloff", 0.7],
-    ["ao-distribution", 2.5],
-    ["ao-thin-occluder", 0.2],
-    ["ao-mip-offset", 4]
+    ["ao-mode", "directional"],
   ])
     ui.edit(key, value);
   assert.deepEqual(renderer.ambientOcclusionSettings, {
@@ -125,16 +118,10 @@ test("XeGTAO tuning, debug selection and preset restore preserve owner invalidat
     metersPerWorldUnit: 2,
     strength: 0.8,
     finalValuePower: 3,
-    quality: "high",
-    denoisePasses: 2,
-    radiusMultiplier: 1.5,
-    falloffRange: 0.7,
-    sampleDistributionPower: 2.5,
-    thinOccluderCompensation: 0.2,
-    depthMipSamplingOffset: 4
+    mode: "directional"
   });
   const before = calls;
-  assert.equal(ui.edit("ao-falloff", NaN), false);
+  assert.equal(ui.edit("ao-radius", NaN), false);
   assert.equal(calls, before);
   ui.run("ao-view-spatial");
   assert.equal(renderer.render_debug_view, "ambient-occlusion");

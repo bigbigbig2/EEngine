@@ -1,127 +1,109 @@
 import {
+  xeGtaoRadiusIsRepresentable,
   XE_GTAO_DEFAULT_RADIUS_MULTIPLIER,
-  XE_GTAO_DEFAULT_FALLOFF_RANGE,
-  XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER,
-  XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION,
-  XE_GTAO_DEFAULT_DEPTH_MIP_SAMPLING_OFFSET,
-  xeGtaoRadiusIsRepresentable
+  XE_GTAO_DEFAULT_FALLOFF_RANGE
 } from "./XeGtaoPreparationAbi.js";
 
-/** Device-independent scalar AO controls. Changes apply on the next ordinary
- * frame, retain the selected full-resolution XeGTAO algorithm and reset only
- * affected color accumulation. Invalid patches throw without changing state. */
+export type AmbientOcclusionMode = "performance" | "fast" | "directional" | "reference";
+export type AmbientOcclusionConsumer = "off" | "scalar" | "directional";
+
+/** Manual fixed work profiles. A change is published with the ordinary frame;
+ * invalid settings throw atomically. Fast/performance trade directional quality
+ * for bounded scalar work. No automatic rate or sample-count selection. */
 export interface AmbientOcclusionSettings {
   readonly enabled: boolean;
+  readonly mode: AmbientOcclusionMode;
   readonly radiusMeters: number;
   readonly metersPerWorldUnit: number;
-  /** Linear blend from neutral visibility (0) to full screen AO (1). */
   readonly strength: number;
-  /** Donor visibility curve, independent of linear strength. */
   readonly finalValuePower: number;
-  readonly quality: "medium" | "high" | "ultra";
-  readonly denoisePasses: 0 | 1 | 2 | 3;
-  /** Advanced XeGTAO source-profile tuning; not extra shading multipliers. */
-  readonly radiusMultiplier: number;
-  readonly falloffRange: number;
-  readonly sampleDistributionPower: number;
-  readonly thinOccluderCompensation: number;
-  readonly depthMipSamplingOffset: number;
 }
-
+export const AO_MODES = ["performance", "fast", "directional", "reference"] as const;
+export const AO_PROFILES = Object.freeze({
+  performance: Object.freeze({
+    rate: 2,
+    slices: 2,
+    steps: 2,
+    filters: 0,
+    directional: false,
+    format: "r8unorm"
+  }),
+  fast: Object.freeze({ rate: 2, slices: 3, steps: 2, filters: 1, directional: false, format: "r8unorm" }),
+  directional: Object.freeze({
+    rate: 2,
+    slices: 3,
+    steps: 3,
+    filters: 1,
+    directional: true,
+    format: "r32uint"
+  }),
+  reference: Object.freeze({ rate: 1, slices: 9, steps: 3, filters: 3, directional: true, format: "r32uint" })
+} as const);
+export function ambientOcclusionConsumer(settings: AmbientOcclusionSettings): AmbientOcclusionConsumer {
+  return !settings.enabled || settings.strength === 0
+    ? "off"
+    : AO_PROFILES[settings.mode].directional
+      ? "directional"
+      : "scalar";
+}
 export const AMBIENT_OCCLUSION_DEFAULT_SETTINGS: Readonly<AmbientOcclusionSettings> = Object.freeze({
   enabled: true,
+  mode: "fast",
   radiusMeters: 1,
   metersPerWorldUnit: 1,
   strength: 1,
-  finalValuePower: 2.2,
-  quality: "high",
-  denoisePasses: 1,
-  radiusMultiplier: XE_GTAO_DEFAULT_RADIUS_MULTIPLIER,
-  falloffRange: XE_GTAO_DEFAULT_FALLOFF_RANGE,
-  sampleDistributionPower: XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER,
-  thinOccluderCompensation: XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION,
-  depthMipSamplingOffset: XE_GTAO_DEFAULT_DEPTH_MIP_SAMPLING_OFFSET
+  finalValuePower: 2.2
 });
-
 export function resolveAmbientOcclusionSettings(
   current: AmbientOcclusionSettings,
   patch: Partial<AmbientOcclusionSettings>
 ): Readonly<AmbientOcclusionSettings> {
   for (const key of Object.keys(patch)) {
-    if (!Object.prototype.hasOwnProperty.call(AMBIENT_OCCLUSION_DEFAULT_SETTINGS, key)) {
+    if (!Object.hasOwn(AMBIENT_OCCLUSION_DEFAULT_SETTINGS, key)) {
       throw new RangeError(`Unknown ambient occlusion setting '${key}'`);
     }
   }
   const next = { ...current, ...patch };
-  if (typeof next.enabled !== "boolean") {
-    throw new RangeError("Ambient occlusion enabled must be boolean");
+  if (typeof next.enabled !== "boolean" || !AO_MODES.includes(next.mode)) {
+    throw new RangeError("Ambient occlusion requires boolean enabled and a manual fixed mode");
   }
   for (const name of ["radiusMeters", "metersPerWorldUnit"] as const) {
     if (!Number.isFinite(next[name]) || next[name] <= 0) {
-      throw new RangeError(`Ambient occlusion ${name} must be positive and finite`);
+      throw new RangeError(`Ambient occlusion ${name} must be positive finite`);
     }
-  }
-  for (const [name, minimum, maximum] of [
-    ["radiusMultiplier", 0.3, 3],
-    ["sampleDistributionPower", 1, 3],
-    ["thinOccluderCompensation", 0, 0.7],
-    ["depthMipSamplingOffset", 2, 6]
-  ] as const) {
-    if (!Number.isFinite(next[name]) || next[name] < minimum || next[name] > maximum) {
-      throw new RangeError(`Ambient occlusion ${name} must be finite in [${minimum}, ${maximum}]`);
-    }
-  }
-  if (!Number.isFinite(next.falloffRange) || next.falloffRange <= 0 || next.falloffRange > 1) {
-    throw new RangeError("Ambient occlusion falloffRange must be finite in (0, 1]");
   }
   if (
     !xeGtaoRadiusIsRepresentable(
       next.radiusMeters / next.metersPerWorldUnit,
-      next.radiusMultiplier,
-      next.falloffRange
+      XE_GTAO_DEFAULT_RADIUS_MULTIPLIER,
+      XE_GTAO_DEFAULT_FALLOFF_RANGE
     )
   ) {
-    throw new RangeError("Ambient occlusion world radius is outside f32 capacity");
-  }
-  if (!Number.isFinite(next.strength) || next.strength < 0 || next.strength > 1) {
-    throw new RangeError("Ambient occlusion strength must be finite in [0, 1]");
-  }
-  if (!Number.isFinite(next.finalValuePower) || next.finalValuePower < 0.5 || next.finalValuePower > 5) {
-    throw new RangeError("Ambient occlusion finalValuePower must be finite in [0.5, 5]");
-  }
-  if (next.quality !== "medium" && next.quality !== "high" && next.quality !== "ultra") {
-    throw new RangeError("Ambient occlusion quality must be medium, high or ultra");
-  }
-  if (!Number.isInteger(next.denoisePasses) || next.denoisePasses < 0 || next.denoisePasses > 3) {
-    throw new RangeError("Ambient occlusion denoisePasses must be an integer in [0, 3]");
+    throw new RangeError("Ambient occlusion radius exceeds normal f32 capacity");
   }
   if (
-    Object.keys(next).every(
-      (key) => next[key as keyof AmbientOcclusionSettings] === current[key as keyof AmbientOcclusionSettings]
-    )
+    !Number.isFinite(next.strength) ||
+    next.strength < 0 ||
+    next.strength > 1 ||
+    !Number.isFinite(next.finalValuePower) ||
+    next.finalValuePower < 0.5 ||
+    next.finalValuePower > 5
   ) {
-    return current;
+    throw new RangeError("Ambient occlusion strength or final power exceeds its range");
   }
-  return Object.freeze(next);
+  return Object.keys(next).every(
+    (key) => next[key as keyof AmbientOcclusionSettings] === current[key as keyof AmbientOcclusionSettings]
+  )
+    ? current
+    : Object.freeze(next);
 }
-
-/** Content identity, computed only when settings change. Inactive parameters
- * cannot invalidate color or create graph variants. Physical GPU values define
- * equality, including equivalent conversions between metres and world units. */
 export function ambientOcclusionContentKey(settings: AmbientOcclusionSettings): string | null {
-  if (!settings.enabled || settings.strength === 0) {
-    return null;
-  }
-  return JSON.stringify([
-    Math.fround(settings.radiusMeters / settings.metersPerWorldUnit),
-    Math.fround(settings.strength),
-    Math.fround(settings.finalValuePower),
-    settings.quality,
-    settings.denoisePasses,
-    Math.fround(settings.radiusMultiplier),
-    Math.fround(settings.falloffRange),
-    Math.fround(settings.sampleDistributionPower),
-    Math.fround(settings.thinOccluderCompensation),
-    Math.fround(settings.depthMipSamplingOffset)
-  ]);
+  return ambientOcclusionConsumer(settings) === "off"
+    ? null
+    : JSON.stringify([
+        settings.mode,
+        Math.fround(settings.radiusMeters / settings.metersPerWorldUnit),
+        Math.fround(settings.strength),
+        Math.fround(settings.finalValuePower)
+      ]);
 }

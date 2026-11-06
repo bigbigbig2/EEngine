@@ -2681,3 +2681,24 @@ GPUWeb `4e829b310ba7381034b93b974eb1a6aabfb464f7` 既有规范引用：indirect�
 storage同dispatch使用；写producer与read consumer分阶段。所有queue-ordered scratch/abort与GPU
 完成退休沿原owner，不按CPU读回选择页。验证和两个方向的独立成本见
 [VSM既有执行记录](../implementation/eengine-vsm-quality-execution-2026-10.md#2026-11-05-vsm-pipeline-优化收口)。
+
+
+### 2026-11-05 · XeGTAO V3 Fixed-Rate
+
+本条取代 R05 与 2026-10-29 条目的当前执行组织；历史质量/性能数字不追认为本轮结果。Intel XeGTAO `a5b1686c7ea37788eeb3576b5be47f7c03db532c`，MIT，重新核对 `XeGTAO.hlsli` SHA256 `30faf4f5013916c14694db20fe9ec7f0c786f2edac7610968f9391987115064e`，notice继续在 `engine/src/render/ao/LICENSE-XeGTAO.txt`。
+
+| Source / 固定 revision | 本地 owner→产物→consumer | 采用与适配边界 |
+| --- | --- | --- |
+| Intel上述revision，`XeGTAO_PrefilterDepths16x16/DepthMIPFilter` | Preparation→五级weighted view depth→Main | 复用完整已移植FP32 reduction、权重与padded gutters；不与SSSR最近值HZB共享 |
+| Intel `XeGTAO_MainPass`、`ComputeViewspaceNormal`、Algorithm2、RotFromTo、Hilbert/R2 | Main shader generator→rate raw+WorkGuide→Filter/Resolve | 核心horizon/falloff/near-field/双侧/曲线、Directional完整t0/t1及旋转/codec保留；Scalar编译掉Bent。固定8/12/18/54 taps为授权profile变化，不冒称Fast等同Ultra。2×2代表选择与全率坐标guide是Local；逻辑mip point-clamp改等效整数Load |
+| Intel旧`XeGTAO_Denoise/Output` | **不再采用该执行阶段** | 旧gather/edge leak/beta/1.5 working scale明确退休，非忠实移植声明；新固定3×3 Filter/4邻Resolve是Local。Raw归一化与最后一次strength已独立GPU验证 |
+| CACAO `0ddca95e6714727a252ead345591ca8f2598f261`，MIT，`ffx-cacao/src/ffx_cacao.hlsl`固定bilateral upsample/apply | 参考→Local Filter/Resolve | 研究固定低率几何重建；没有移植整CACAO，不引入adaptive importance/map/质量队列；本地plane/normal权重不声称源同数值 |
+| Filament `d45158c6f175726a33b1236858fa3948c5d8dbb5`，Apache2，`surface_ambient_occlusion.fs` Lagarde与SpecularAO_Cones | Native scalar / directional→HDR与SSSR response/baseline | 复用既有单lobe数学：Scalar仅Lagarde，Directional保留GTSO；各自base/coat roughness、material min/neutral语义由实际生产GPU独立核对 |
+
+Native静态布局、FrameProgram、debug、生命周期与设置删除是Local integration。未运行Intel/CACAO原生应用，不声称整框架移植或与上游全profile等价。实际完整生产GPU消费、CPU oracle与场景结果见[V3执行](../implementation/eengine-xegtao-v3-fixed-rate-execution-2026-11.md)。
+
+
+2026-11-06 Scalar时间稳定性修正：同一Intel固定revision重新检查`XeGTAO_Denoise` center beta1.2、轴权重1和两条同面路径对角总权重.85，V3 Fast固定3×3空间权重参考该平衡，仍以本地plane/normal资格为准，不恢复源Denoise/gather/leak/profile。Scalar相位固定0是经客厅GPU控制变量验证的Local policy；Directional的donor64帧相位保持。没有更改Main horizon/power/编码/Native消费，没有独立AO history，固定12tap/1filter及3200B LDS不变。线性域先filter再power实验改变暗部且无足够质量收益，已撤回。验证见V3执行“跳动修复”。
+
+
+2026-11-06 空间画质修正：Intel horizon/Algorithm2/weighted mips不变；Scalar噪声改为本地固定work-grid正交Latin3×3，u=(x+y)%3、v=(x+2y)%3，九个组合在固定3×3窗口完整覆盖。此为明确Local sampling policy，不是Intel原R2或CACAO整个profile移植；已有Three.js固定revision的interleavedGradientNoise候选出现斜纹，未采纳。Fast固定Filter九个空间权重改1，plane/normal资格保留。Resolve以full_pixel/rate对齐preferred top-left代表表面，修正原cell-center映射的.25工作像素相位误差；invalid候选与fallback规则不变。CPU独立Main/Filter/Resolve oracle与生产GPU/SSSR/客厅时域已验证；不声称等同54tap参考档。

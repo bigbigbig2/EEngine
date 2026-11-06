@@ -1,3 +1,4 @@
+import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
 import type { VsmFilterMode } from "./GpuVsmFilterAbi.js";
 import type { SssrProfile } from "../render/reflections/SssrAbi.js";
 import { prepareVsmGeometryProfile } from "../render/vsm/VsmGeometryRaster.js";
@@ -66,6 +67,7 @@ export interface NativeSceneMaterialSource {
 interface Snapshot {
   readonly reflections: SssrProfile;
   readonly vsmFilter: VsmFilterMode;
+  readonly ambientOcclusion: AmbientOcclusionConsumer;
   readonly revision: number;
   readonly publication: GpuNativeMaterialPublication;
   readonly sources: readonly NativeMaterialPublicationSource[];
@@ -145,6 +147,7 @@ export class GpuNativeMaterialScene {
   private dirty = true;
   private reflections: SssrProfile = "off";
   private vsmFilter: VsmFilterMode = "stable-pcf";
+  private ambientOcclusion: AmbientOcclusionConsumer = "scalar";
   private readonly detachMutations: (() => void)[] = [];
   private queryReferences = 0;
   private readonly querySnapshots = new Map<Snapshot, number>();
@@ -165,7 +168,8 @@ export class GpuNativeMaterialScene {
     initialReflectionProfile: SssrProfile = "off",
     surfelGi = false,
     private readonly localLights = true,
-    initialVsmFilter: VsmFilterMode = "stable-pcf"
+    initialVsmFilter: VsmFilterMode = "stable-pcf",
+    initialAmbientOcclusion: AmbientOcclusionConsumer = "scalar"
   ) {
     if (command.closed || command.device !== graphics.device) {
       throw new Error("Native scene publication requires its open upload transaction");
@@ -194,6 +198,7 @@ export class GpuNativeMaterialScene {
         this.detachMutations.push(residency.onPublicationChanged.subscribe(changed));
       this.reflections = initialReflectionProfile;
       this.vsmFilter = initialVsmFilter;
+      this.ambientOcclusion = initialAmbientOcclusion;
       this.surfelGiEnabled = surfelGi;
       const initial = this.snapshot();
       this.dirty = false;
@@ -380,6 +385,19 @@ export class GpuNativeMaterialScene {
       this.reflections = profile;
       this.dirty = true;
     }
+  }
+
+  setAmbientOcclusionProfile(profile: AmbientOcclusionConsumer): void {
+    if (this.prepared !== null || this.stopped) {
+      throw new Error("AO consumer profile changes require a live frame boundary");
+    }
+    if (this.ambientOcclusion !== profile) {
+      this.ambientOcclusion = profile;
+      this.dirty = true;
+    }
+  }
+  get ambientOcclusionProfile(): AmbientOcclusionConsumer {
+    return (this.prepared ?? this.candidate ?? this.active)?.ambientOcclusion ?? "off";
   }
 
   setVsmFilterProfile(mode: VsmFilterMode): void {
@@ -713,6 +731,7 @@ export class GpuNativeMaterialScene {
       }) &&
       previous.reflections === reflections &&
       previous.vsmFilter === this.vsmFilter &&
+      previous.ambientOcclusion === this.ambientOcclusion &&
       previous.bindings.length === bindings.length &&
       // obtainMaterialBindings preserves identity only after exact resource and
       // route checks. Stable frames need neither physical-set deduplication nor
@@ -767,6 +786,7 @@ export class GpuNativeMaterialScene {
           surfelGi: this.surfelGiEnabled,
           localLights: this.localLights,
           vsmFilter: this.vsmFilter,
+          ambientOcclusion: this.ambientOcclusion,
           physicalSun: this.physicalSun && !this.materialSources[index]!.material.is_unlit,
           costSlice: this.graphics.diagnosticExperiment.nativeCostSlice
         },
@@ -794,6 +814,7 @@ export class GpuNativeMaterialScene {
       giMaterials: Object.freeze(giMaterials),
       reflections,
       vsmFilter: this.vsmFilter,
+      ambientOcclusion: this.ambientOcclusion,
       publication,
       sources: complete,
       bindings,

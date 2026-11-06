@@ -538,25 +538,14 @@ const definitions: Record<string, ControlDefinition> = {
     kind: "boolean",
     value: true
   },
-  "ao-quality": {
-    key: "ao-quality",
-    label: "Quality",
-    kind: "select",
+  "ao-mode": {
+    key: "ao-mode", label: "AO mode", kind: "select", value: "fast",
     choices: [
-      {
-        value: "medium",
-        label: "Medium · 8 taps"
-      },
-      {
-        value: "high",
-        label: "High · 18 taps"
-      },
-      {
-        value: "ultra",
-        label: "Ultra · 54 taps"
-      }
-    ],
-    value: "ultra"
+      { value: "performance", label: "Performance · 8 taps scalar" },
+      { value: "fast", label: "Fast · 12 taps scalar" },
+      { value: "directional", label: "Directional · 18 taps bent" },
+      { value: "reference", label: "Reference · full 54 taps bent" }
+    ]
   },
   "ao-radius": {
     key: "ao-radius",
@@ -591,73 +580,6 @@ const definitions: Record<string, ControlDefinition> = {
     min: 0.5,
     max: 5,
     step: 0.1
-  },
-  "ao-denoise": {
-    key: "ao-denoise",
-    label: "Denoise passes",
-    kind: "select",
-    choices: [
-      {
-        value: "0",
-        label: "0 (final restore only)"
-      },
-      {
-        value: "1",
-        label: "1 (Sharp)"
-      },
-      {
-        value: "2",
-        label: "2 (Medium)"
-      },
-      {
-        value: "3",
-        label: "3 (Soft)"
-      }
-    ],
-    value: "3"
-  },
-  "ao-radius-multiplier": {
-    key: "ao-radius-multiplier",
-    label: "Radius multiplier",
-    kind: "number",
-    value: 1.457,
-    min: 0.3,
-    max: 3
-  },
-  "ao-falloff": {
-    key: "ao-falloff",
-    label: "Falloff range",
-    kind: "number",
-    value: 0.615,
-    min: 0.001,
-    max: 1
-  },
-  "ao-distribution": {
-    key: "ao-distribution",
-    label: "Sample distribution",
-    kind: "number",
-    value: 2,
-    min: 1,
-    max: 3,
-    step: 0.05
-  },
-  "ao-thin-occluder": {
-    key: "ao-thin-occluder",
-    label: "Thin occluder compensation",
-    kind: "number",
-    value: 0,
-    min: 0,
-    max: 0.7,
-    step: 0.01
-  },
-  "ao-mip-offset": {
-    key: "ao-mip-offset",
-    label: "Depth mip offset",
-    kind: "number",
-    value: 3.3,
-    min: 2,
-    max: 6,
-    step: 0.05
   },
   "ao-view-final": {
     key: "ao-view-final",

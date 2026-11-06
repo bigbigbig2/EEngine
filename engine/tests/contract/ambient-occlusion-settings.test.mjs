@@ -29,21 +29,15 @@ test("AO defaults, immutable snapshots and atomic pre-initialization edits", () 
     metersPerWorldUnit: 1,
     strength: 1,
     finalValuePower: 2.2,
-    quality: "high",
-    denoisePasses: 1,
-    radiusMultiplier: 1.457,
-    falloffRange: 0.615,
-    sampleDistributionPower: 2,
-    thinOccluderCompensation: 0,
-    depthMipSamplingOffset: 3.3
+    mode: "fast"
   });
-  const renderer = new Renderer({ ambientOcclusion: { quality: "medium" } });
-  renderer.setAmbientOcclusionSettings({ strength: 0.5, denoisePasses: 3 });
+  const renderer = new Renderer({ ambientOcclusion: { mode: "performance" } });
+  renderer.setAmbientOcclusionSettings({ strength: 0.5 });
   const snapshot = renderer.ambientOcclusionSettings;
   assert.equal(Object.isFrozen(snapshot), true);
-  assert.equal(snapshot.quality, "medium");
-  const ultra = resolve(defaults, { quality: "ultra" });
-  assert.equal(ultra.quality, "ultra");
+  assert.equal(snapshot.mode, "performance");
+  const ultra = resolve(defaults, { mode: "reference" });
+  assert.equal(ultra.mode, "reference");
   assert.notEqual(key(ultra), key(defaults));
   renderer.setAmbientOcclusionSettings({ strength: 0.5 });
   assert.equal(renderer.ambientOcclusionSettings, snapshot);
@@ -89,48 +83,19 @@ test("AO defaults, immutable snapshots and atomic pre-initialization edits", () 
   assert.equal(renderer.viewStates.size, 0);
 });
 
-test("advanced XeGTAO controls change physical identity and preserve the 96-byte GPU layout", () => {
-  const patch = {
-    radiusMultiplier: 1.8,
-    falloffRange: 0.8,
-    sampleDistributionPower: 2.5,
-    thinOccluderCompensation: 0.4,
-    depthMipSamplingOffset: 4.5
-  };
-  for (const [name, value] of Object.entries(patch)) {
-    const next = resolve(defaults, { [name]: value });
-    assert.notEqual(key(next), key(defaults), name);
-    assert.equal(key(resolve(defaults, { enabled: false, [name]: value })), null);
-    assert.equal(key(resolve(defaults, { [name]: Math.fround(defaults[name]) })), key(defaults));
-  }
-  const projection = new Float32Array(16);
-  projection[0] = 1.5;
-  projection[5] = 2;
-  projection[14] = 0.1;
-  const next = resolve(defaults, patch);
-  const packed = new Float32Array(packXeGtaoPreparation({
-    width: 193, height: 129, projection,
-    radiusMeters: next.radiusMeters, metersPerWorldUnit: next.metersPerWorldUnit,
-    tuning: next, strength: next.strength
-  }));
-  assert.equal(packed.byteLength, 96);
-  assert.deepEqual([...packed.slice(12, 19)], [1, 0.8, 1.8, 0, 2.5, 0.4, 2.2].map(Math.fround));
-  assert.equal(packed[19], 4.5);
-  assert.equal(packed[20], 1);
-});
 
 test("AO physical content identity ignores inactive edits and equivalent unit conversions", () => {
   assert.equal(key(resolve(defaults, { radiusMeters: 10, metersPerWorldUnit: 10 })), key(defaults));
   assert.notEqual(key(resolve(defaults, { strength: 0.5 })), key(defaults));
   assert.notEqual(key(resolve(defaults, { finalValuePower: 1 })), key(defaults));
-  assert.equal(key(resolve(defaults, { enabled: false, quality: "medium" })), null);
-  assert.equal(key(resolve(defaults, { strength: 0, denoisePasses: 3 })), null);
+  assert.equal(key(resolve(defaults, { enabled: false, mode: "performance" })), null);
+  assert.equal(key(resolve(defaults, { strength: 0, mode: "reference" })), null);
   const config = mergeRendererConfig(
-    { ambientOcclusion: { strength: 0.4, quality: "medium" } },
+    { ambientOcclusion: { strength: 0.4, mode: "performance" } },
     { ambientOcclusion: { radiusMeters: 2 } }
   );
   validateRendererConfig(config);
-  assert.deepEqual(config.ambientOcclusion, { strength: 0.4, quality: "medium", radiusMeters: 2 });
+  assert.deepEqual(config.ambientOcclusion, { strength: 0.4, mode: "performance", radiusMeters: 2 });
   assert.throws(() => validateRendererConfig({ ambientOcclusion: { strength: -1 } }), RangeError);
 });
 

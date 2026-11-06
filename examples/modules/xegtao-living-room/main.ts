@@ -1,3 +1,4 @@
+import { createDevToolsHost } from "../../shared/devtools-host.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
@@ -122,8 +123,7 @@ function applySettings(): void {
     enabled,
     radiusMeters: Number(ui.value("radius")),
     metersPerWorldUnit: Number(ui.value("scale")),
-    quality: ui.value("quality") as "medium" | "high",
-    denoisePasses: Number(ui.value("denoise")) as 0 | 1 | 2 | 3,
+    mode: ui.value("ao-mode") as "performance" | "fast" | "directional" | "reference",
     strength: Number(ui.value("strength")),
     finalValuePower: Number(ui.value("power"))
   });
@@ -306,7 +306,7 @@ async function start(): Promise<void> {
     autoExposure: false,
     fixedExposure: 1,
     renderScale: 1,
-    ambientOcclusion: { enabled: true, quality: "high", radiusMeters: 0.5, denoisePasses: 1 },
+    ambientOcclusion: { enabled: true, mode: "fast", radiusMeters: 0.5 },
     screenSpaceReflections: { enabled: false },
     surfelGi: { enabled: false }
   });
@@ -372,8 +372,7 @@ function on(id: string, action: () => void, event = "click"): void {
 for (const id of [
   "view",
   "enabled",
-  "quality",
-  "denoise",
+  "ao-mode",
   "temporal",
   "ssr",
   "lighting-contribution",
@@ -394,8 +393,7 @@ for (const key of ui.keys())
 on("reset-camera", resetCamera);
 on("reset-settings", () => {
   ui.set("view", "clay");
-  ui.set("quality", "high");
-  ui.set("denoise", "1");
+  ui.set("ao-mode", "fast");
   ui.set("enabled", true);
   ui.set("temporal", false);
   for (const [id, value] of Object.entries({
@@ -476,6 +474,25 @@ const metricsTimer = ui.panel.onRefresh(
   },
   { folder: ui.section("Diagnostics"), intervalMs: 1000 }
 );
+if (new URLSearchParams(location.search).get("devtools") === "1") {
+  Object.assign(window, {
+    rendererDevTools: createDevToolsHost({
+      renderer: () => renderer,
+      report,
+      release,
+      closeView: () => {
+        void release().catch(console.error);
+      },
+      setCamera(position, target, cut) {
+        camera.position.set(...position);
+        controls.lookAt(...target);
+        controls.stop();
+        camera.update();
+        if (cut) renderer?.invalidateTemporalHistory();
+      }
+    })
+  });
+}
 Object.assign(window, { __aoRoom: { report, dispose: release } });
 if (new URLSearchParams(location.search).get("aoLightingValidation") === "1") {
   Object.assign(window, { __aoLightingValidation: { renderer: () => renderer, scene } });

@@ -70,6 +70,7 @@ const report = {
     facts: args.includes("--facts"),
     nativeReplay: args.includes("--native-replay"),
     settledInterior: args.includes("--settled-interior"),
+    aoMode: option("ao-mode", null),
     reflectionResolution: option("reflection-resolution", "low-rate"),
     admissionProfile: option("admission-profile", "latency"),
   },
@@ -302,6 +303,9 @@ try {
         !r.geometryPages?.retiring)
     );
   });
+  if (option("ao-mode", null)) {
+    await page.evaluate((aoMode) => window.rendererDevTools.setEffects({ aoMode }), option("ao-mode"));
+  }
   if (option("reflection-resolution", null)) {
     await page.evaluate((reflectionResolution) => window.rendererDevTools.setEffects({ reflectionResolution }),
       option("reflection-resolution"));

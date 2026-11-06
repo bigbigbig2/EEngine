@@ -1,3 +1,4 @@
+import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { isSssrProfile, sssrReceiverStride } from "../reflections/SssrAbi.js";
 import {
@@ -30,7 +31,7 @@ import type { AuthoredEnvironmentBackgroundPass } from "../passes/AuthoredEnviro
 import type { AerialPerspectivePass } from "../passes/AerialPerspectivePass.js";
 import type { XeGtaoPreparationPass } from "../ao/XeGtaoPreparationPass.js";
 import type { XeGtaoMainPass } from "../ao/XeGtaoMainPass.js";
-import type { XeGtaoDenoisePass } from "../ao/XeGtaoDenoisePass.js";
+import type { XeGtaoFilterPass } from "../ao/XeGtaoFilterPass.js";
 import { xeGtaoNoiseIndex } from "../ao/XeGtaoNoise.js";
 import type { VsmDepthBoundsPass } from "../vsm/VsmDepthBoundsPass.js";
 import type { VsmReceiverDemandPass } from "../vsm/VsmReceiverDemandPass.js";
@@ -60,7 +61,7 @@ export type FrameProgramOwners = Readonly<{
   localLightWork: LocalLightWorkGenerator;
   xeGtaoPreparation: XeGtaoPreparationPass;
   xeGtaoMain: XeGtaoMainPass;
-  xeGtaoDenoise: XeGtaoDenoisePass;
+  xeGtaoFilter: XeGtaoFilterPass;
   vsmDepthBounds: VsmDepthBoundsPass;
   vsmReceiverDemand: VsmReceiverDemandPass;
   vsmAllocatePages: VsmAllocatePagesPass;
@@ -564,18 +565,11 @@ function compileSceneGraph(
                 radiusMeters: bindings.ambientOcclusion.radiusMeters,
                 metersPerWorldUnit: bindings.ambientOcclusion.metersPerWorldUnit,
                 strength: bindings.ambientOcclusion.strength,
-                tuning: {
-                  finalValuePower: bindings.ambientOcclusion.finalValuePower,
-                  radiusMultiplier: bindings.ambientOcclusion.radiusMultiplier,
-                  falloffRange: bindings.ambientOcclusion.falloffRange,
-                  sampleDistributionPower: bindings.ambientOcclusion.sampleDistributionPower,
-                  thinOccluderCompensation: bindings.ambientOcclusion.thinOccluderCompensation,
-                  depthMipSamplingOffset: bindings.ambientOcclusion.depthMipSamplingOffset
-                },
+                finalValuePower: bindings.ambientOcclusion.finalValuePower,
                 noiseIndex: xeGtaoNoiseIndex(
                   bindings.frameIndex,
                   temporalAoConsumer,
-                  bindings.ambientOcclusion.denoisePasses
+                  bindings.ambientOcclusion.mode
                 )
               }))
             })
@@ -583,25 +577,19 @@ function compileSceneGraph(
           const main = graph.withStage("xe-gtao", "xeGtaoMain", () =>
             owners.xeGtaoMain.addToGraph(graph, {
               prepared,
-              quality:
-                request.aoProfile === "directional-medium"
-                  ? "medium"
-                  : request.aoProfile === "directional-ultra"
-                    ? "ultra"
-                    : "high"
+              mode: request.aoProfile === "off" ? "fast" : request.aoProfile ?? "fast"
             })
           );
-          const visibility = graph.withStage("xe-gtao", "xeGtaoDenoise", () =>
-            owners.xeGtaoDenoise.addToGraph(graph, {
+          const visibility = graph.withStage("xe-gtao", "xeGtaoFilter", () =>
+            owners.xeGtaoFilter.addToGraph(graph, {
               prepared,
-              main,
-              denoisePasses: request.aoDenoisePasses
+              main
             })
           );
-          const descriptor = graph.getDescriptor(visibility.directionalTexture);
+          const descriptor = graph.getDescriptor(visibility.texture);
           if (
             descriptor?.kind !== "transient_texture" ||
-            descriptor.format !== "r32uint" ||
+            descriptor.format !== AO_PROFILES[main.mode].format ||
             visibility.width !== result.frame.domain.width ||
             visibility.height !== result.frame.domain.height
           ) {
@@ -610,7 +598,7 @@ function compileSceneGraph(
           return { prepared, main, visibility };
         })()
       : undefined;
-  const directionalAo = aoProducts?.visibility.directionalTexture;
+  const directionalAo = aoProducts?.visibility.texture;
   const bindRadiometry = (
     name: string,
     resolve: (runtime: import("../temporal/GpuRadiometryPass.js").GpuRadiometryPass) => GPUBuffer
@@ -790,15 +778,13 @@ function compileSceneGraph(
                     : frame.environment!.ibl.sampler
                 }
               ]),
+          ...(directionalAo === undefined ? [] : [{ binding: 11, resource: resolveTextureView(resources.get(directionalAo)) }]),
           ...owners.surface.neutralLightingEntries.map((entry) => {
             if (entry.binding === 8 && vsmSamplingConstants !== null) {
               return { binding: 8, resource: { buffer: resources.get(vsmSamplingConstants) as GPUBuffer } };
             }
             if (entry.binding === 10 && vsmAtlasDepth !== null) {
               return { binding: 10, resource: resolveTextureView(resources.get(vsmAtlasDepth)) };
-            }
-            if (entry.binding === 11 && directionalAo !== undefined) {
-              return { binding: 11, resource: resolveTextureView(resources.get(directionalAo)) };
             }
             return entry;
           })
@@ -1208,6 +1194,7 @@ function compileSceneGraph(
           packedVisibility: null,
           depth: result.frame.depth,
           ambientOcclusion: directionalAo ?? null,
+              aoConsumer: request.aoProfile === "off" ? "off" : AO_PROFILES[request.aoProfile ?? "fast"].directional ? "directional" : "scalar",
           velocity: null,
           gPbr: null,
           gNormal: null,
@@ -1336,6 +1323,7 @@ function compileSceneGraph(
               packedVisibility: result.debugResolve,
               depth: result.frame.depth,
               ambientOcclusion: directionalAo ?? null,
+              aoConsumer: request.aoProfile === "off" ? "off" : AO_PROFILES[request.aoProfile ?? "fast"].directional ? "directional" : "scalar",
               aoIntermediates: aoProducts,
               velocity: seed,
               gPbr: null,

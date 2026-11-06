@@ -40,7 +40,7 @@ verifies:
     - engine/src/render/reflections
     - engine/src/render/pipeline/RendererCore.ts
     - engine/src/render/RendererConfig.ts
-    - engine/src/shaders/xegtao_denoise.ts
+    - engine/src/shaders/xegtao_filter.ts
     - engine/src/shaders/xegtao_main.ts
     - engine/src/render/program/FrameProgram.ts
     - engine/src/material/CanonicalMaterial.ts
@@ -81,7 +81,7 @@ verifies:
 
 2026-10-30 SSSR SR3：Classify仅在已协商subgroups设备使用硬件prefix/count与每非空subgroup范围预留，无能力设备保同owner portable压缩；quad/copy使用显式屏幕坐标交换，不依赖wave大小或lane映射。最终颜色baseline replacement和全部normal/alpha/depth快照由唯一finish dispatch写入，排在两个Reproject读旧guide之后；独立Snapshot已删除。Raw/Reprojected仅在选择对应有效lobe视图时由FrameGraph创建8P临时纹理，在scratch覆盖前复制；Endpoint按需4P buffer区分未追踪/invalid/zero/finite。debug直接显示生产产品，不经过最终FSR3，不反馈材质；正常路径无这些capture/copy。
 
-2026-10-29 AO产品：Renderer 的不可变设置沿既有绑定晚绑定，FrameProgram 唯一启用 directional-medium/high/ultra 和0..3遍空间降噪。Dungeon示例采用 XeGTAO Ultra 9 slices×3 steps/side（54 taps）+3遍联合降噪（Soft）作为画质优先默认，通用Renderer默认仍为High18/1遍（Sharp）；配置与管线key包含实际profile，不是FSR temporal history。Preparation仍为深度重建法线+完整五级weighted深度；Main按上游Algorithm2积分 bent direction，所有工作/最终产品为RGB8方向+A8可见度打包r32uint，每一遍联合降噪均在方向空间加权后normalize/编码，最终仅visibility恢复1.5。无consumer时整链裁剪，中性binding11同为uint；旧四像素/u32 scalar pack和scalar生产profile退休。既有strength在最终源量化之后应用，并同步插值方向，strength0不生产AO。灰度debug只解码A字节，depth-normal debug不冒称bent。没有专属AO history，final颜色仍交FSR3重建，AO temporal preview不回流材质。late-Sun仍保持材质/local/IBL作用域结束后只携带RGB与sun_response，无二次材质求值。执行与验证范围见[AO光照消费执行](../implementation/eengine-ao-lighting-consumption-execution-2026-10.md)。
+2026-11-05 AO产品：唯一 XeGTAO V3 Fixed-Rate 管线，默认 Fast（half12tap Scalar R8/1次固定Filter），显式 Performance（half8/0）、Directional（half18 Bent/1）、Reference（full54 Bent/3）。Preparation只产五级Weighted View Depth；Main在真实全率代表像素重建法线并输出工作域guide与归一化raw，无全率normal pass。固定Filter后Resolve为全率R8或R32；strength只在Resolve一次。Native静态off/scalar/directional消费分别无binding11、float R8+Lagarde、uint R32+完整Bent/GTSO，SSSR response/baseline同源，颜色时域/提交相位由既有consumer决定，无AO history。无Adaptive/局部升档/例外队列，旧Denoise与旧public tuning ABI已删除。实际资源、原失败、质量取舍与性能范围只读[V3执行](../implementation/eengine-xegtao-v3-fixed-rate-execution-2026-11.md)。
 
 2026-10-15 SSSR：Native publication按有效需求选择off/sssr-base-coat有限物理profile。Surface在完整winner域发布32B receiver，复用原IBL/DFG/coat计算的真实两套normal/α、响应W和baseline B；背景无效，unlit不作为receiver。SssrRuntime独立管理私有R32F depth、完整SSSR追踪及Reproject→Prefilter→Resolve、base/coat两套history和共享scratch；现有authored/physical specular texture提供屏外补缺。FrameProgram在Sky/Aerial前发布corrected opaque，以同lobe/颜色域的baseline replacement避免重复IBL，随后沿原颜色链显示；不创建opaque color pyramid或第二套材质求值。四个SSR debug读取真实阶段和所选lobe，旧SSR shader/null输入已删除。设置、验证及资源边界只读[SSSR执行§5](../implementation/eengine-sssr-execution-2026-10.md#5-ssr-2-生产接入与逐项复核2026-10-15)。
 
@@ -109,20 +109,7 @@ NativeVisibilityPass 和 VSM native alpha caster 消费同一 native material pu
 
 
 
-2026-10-25 XeGTAO源对齐：Preparation以单一padded r32float五级mip产品替换五纹理，
-Main/debug读取同一产品，保持逻辑floor-halved采样域与2/4输出能力档。
-Denoise使用源两像素lane与七次gather，修正受限leak的saturate顺序，完整边缘/对角/量化与末遍strength保留。
-实际Native Temporal/FSR颜色消费者且denoise>0时使用submitted frameIndex%64，
-debug/bypass/denoise0固定0；AO不拥有独立history，既有abort/retry事务保持。
-原2026-10-14段的noise0为当时事实。中间debug显示实际raw/edges/normal/depth0–4，
-无消费者不延长产品寿命。数值覆盖、残余单帧噪声与实测成本见[AO执行](../implementation/eengine-xegtao-quality-execution-2026-10.md#ao-2后续源内核质量与成本修正)。
-
-2026-10-25 Main执行优化：`xegtao_main`以source两次gather取得中心/四邻深度，
-双侧horizon使用设备期nearest point-clamp sampler；对齐16域用源UV，
-非对齐域映射logical/padded footprint并保留原UV用于几何重建。
-thin=0跳过额外length，动态thin公式完整保留；仍为8×8、原Medium/High采样数、FP32与96B常量。
-没有新增GPU图像、history、stage或PSO族，整数取样helper已删除。
-本轮实际成本、未采纳候选与数值覆盖只读[AO-3执行](../implementation/eengine-xegtao-quality-execution-2026-10.md#ao-3main源执行与实际瓶颈)。
+XeGTAO 的固定来源与旧迭代结果保留于[来源账本](../porting/renderer.md#2026-11-05--xegtao-v3-fixed-rate)和历史执行记录。V3 当前不再采用旧 Denoise gather/beta/1.5 working-scale 与 denoise 驱动的噪声条件；当前算法/实际产品以[设计](../design/eengine-xegtao-v3-fixed-rate-2026-11.md)及源码为准。
 
 ## Surfel GI V2 当前 Owner
 

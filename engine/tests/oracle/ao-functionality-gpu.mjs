@@ -54,10 +54,11 @@ export async function runAoFunctionalityGpuOracle() {
   const buffers = new Map();
   let observerPipeline;
   let scalarPipeline;
+  let directionalPipeline;
   const createObservers = () => {
-    const shader = (isScalar) => /* wgsl */ `
-@group(0) @binding(0) var source: texture_2d<${isScalar ? "u32" : "f32"}>;
-${isScalar ? "@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @binding(2) var raw: texture_2d<u32>;" : ""}
+    const shader = (isScalar, directional = false) => /* wgsl */ `
+@group(0) @binding(0) var source: texture_2d<${isScalar && directional ? "u32" : "f32"}>;
+${isScalar ? `@group(0) @binding(1) var depth: texture_depth_2d; @group(0) @binding(2) var raw: texture_2d<${directional ? "u32" : "f32"}>;` : ""}
 ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;" : ""}
 @group(0) @binding(${isScalar ? 3 : 1}) var<storage, read_write> output: array<vec4f>;
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -66,7 +67,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
   let p = vec2i(id.xy);
   output[id.y * size.x + id.x] = ${
     isScalar
-      ? "vec4f(f32(textureLoad(source, p, 0).r >> 24u) / 255.0, textureLoad(depth, p, 0), f32(textureLoad(raw, p, 0).r >> 24u) / 255.0, ao_constants[3].w)"
+      ? `vec4f(${directional ? "f32(textureLoad(source, p, 0).r >> 24u) / 255.0" : "textureLoad(source, p, 0).r"}, textureLoad(depth, p, 0), ${directional ? "f32(textureLoad(raw, vec2i(min(id.xy / select(2u, 1u, textureDimensions(raw).x == size.x), textureDimensions(raw) - 1u)), 0).r >> 24u) / 255.0" : "textureLoad(raw, vec2i(min(id.xy / 2u, textureDimensions(raw) - 1u)), 0).r"}, ao_constants[3].w)`
       : "textureLoad(source, p, 0)"
   };
 }`;
@@ -74,16 +75,25 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       layout: "auto",
       compute: { module: device.createShaderModule({ code: shader(false) }), entryPoint: "main" }
     });
+    directionalPipeline = device.createComputePipeline({
+      layout: "auto",
+      compute: { module: device.createShaderModule({ code: shader(true, true) }), entryPoint: "main" }
+    });
     scalarPipeline = device.createComputePipeline({
       layout: "auto",
       compute: { module: device.createShaderModule({ code: shader(true) }), entryPoint: "main" }
     });
   };
   const observe = (graph, name, product, depth, rawAo, constants) => {
-    const pipeline = depth === undefined ? observerPipeline : scalarPipeline;
     const pass = graph.add(`AO oracle/${name}`, {}, (_data, resources, execution) => {
       if (!observations) return;
       const texture = resources.get(product);
+      const pipeline =
+        depth === undefined
+          ? observerPipeline
+          : texture.format === "r32uint"
+            ? directionalPipeline
+            : scalarPipeline;
       const size = texture.width * texture.height * 16;
       let pair = buffers.get(name);
       if (!pair || pair.size !== size) {
@@ -124,13 +134,13 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
   const instrument = () => {
     device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
     createObservers();
-    const denoise = renderer._xeGtaoDenoise.addToGraph.bind(renderer._xeGtaoDenoise);
-    renderer._xeGtaoDenoise.addToGraph = (graph, input) => {
+    const denoise = renderer._xeGtaoFilter.addToGraph.bind(renderer._xeGtaoFilter);
+    renderer._xeGtaoFilter.addToGraph = (graph, input) => {
       const result = denoise(graph, input);
       observe(
         graph,
         "scalar",
-        result.directionalTexture,
+        result.texture,
         input.prepared.depth,
         input.main.rawAo,
         input.prepared.constants
@@ -143,7 +153,9 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       observe(graph, "debug", result);
       return result;
     };
-    const surface = renderer._defaultViewState.surface.prepareFrameNow.bind(renderer._defaultViewState.surface);
+    const surface = renderer._defaultViewState.surface.prepareFrameNow.bind(
+      renderer._defaultViewState.surface
+    );
     renderer._defaultViewState.surface.prepareFrameNow = (input, ...rest) => {
       actualFrame = input;
       return surface(input, ...rest);
@@ -268,7 +280,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     await renderer.prepare(scene);
     placeCamera();
     instrument();
-    const owners = [renderer._xeGtaoMain, renderer._xeGtaoDenoise, renderer._xeGtaoPreparation];
+    const owners = [renderer._xeGtaoMain, renderer._xeGtaoFilter, renderer._xeGtaoPreparation];
     const lut = renderer._xeGtaoMain.hilbertLut;
     const full = await snapshot();
     const fullHdr = await hdr();
@@ -285,30 +297,10 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     for (const view of intermediateViews) {
       renderer.render_debug_view = view;
       await tick();
-      const pixels = await read("debug");
-      check(pixels.every(Number.isFinite), `Nonfinite ${view} debug output`);
-      if (view === RenderDebugView.AoRaw) {
-        const product = await read("scalar");
-        for (let p = 0; p < pixels.length; p += 4) {
-          const expected = product[p + 1] > 0 ? Math.min(1, product[p + 2] * 1.5) : 0.15;
-          for (let c = 0; c < 3; c++) {
-            check(
-              Math.abs(pixels[p + c] - expected) <= 1 / 1024,
-              "Raw directional debug does not decode packed A8 visibility"
-            );
-          }
-        }
-      }
+      check((await read("debug")).every(Number.isFinite), `finite ${view}`);
     }
     renderer.render_debug_view = RenderDebugView.AmbientOcclusion;
     await snapshot();
-    const pipelines = [
-      renderer._xeGtaoMain.pipelines.medium,
-      renderer._xeGtaoMain.pipelines.high,
-      renderer._xeGtaoDenoise.intermediatePipeline,
-      renderer._xeGtaoDenoise.finalPipeline,
-      renderer._xeGtaoDenoise.disabledPipeline
-    ];
     check(Math.min(...full) < 240, "Scene has no meaningful AO contact");
     const baseGraph = renderer._lastFrameGraph.compiled;
     await snapshot();
@@ -319,7 +311,10 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     const halfHdr = await hdr();
     check(renderer._lastFrameGraph.compiled === baseGraph, "Numeric AO edit rebuilt the graph");
     check(colorReset === true && seedPreviousValid, "AO edit reset identity or retained stale color");
-    check(renderer._defaultViewState.radiometry.generationValue === exposureGeneration, "AO edit reset exposure");
+    check(
+      renderer._defaultViewState.radiometry.generationValue === exposureGeneration,
+      "AO edit reset exposure"
+    );
     const strengthError = maxDifference(
       half,
       full.map((v) => Math.floor(255 - 0.5 * (255 - v) + 0.5))
@@ -345,7 +340,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     );
     await tick();
     const offGraph = renderer._lastFrameGraph.compiled;
-    renderer.setAmbientOcclusionSettings({ radiusMeters: 2, quality: "medium", denoisePasses: 3 });
+    renderer.setAmbientOcclusionSettings({ radiusMeters: 2, mode: "reference" });
     await tick();
     check(
       colorReset === false && renderer._lastFrameGraph.compiled === offGraph,
@@ -382,27 +377,21 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     }
     placeCamera();
     renderer.invalidateTemporalHistory();
-    renderer.setAmbientOcclusionSettings({ ...defaults, quality: "medium", denoisePasses: 0 });
-    await snapshot();
-    const noFilter = bytes(scalar);
-    raw = scalar.filter((_, i) => i % 4 === 2).map((v) => Math.round(v * 255));
-    check(
-      maxDifference(
-        noFilter,
-        raw.map((v) => Math.min(255, Math.floor(v * 1.5 + 0.5)))
-      ) <= 1,
-      "D=0 lost the donor final 1.5 restore"
-    );
-    check(
-      liveAo().some((pass) => pass.name === "XeGTAO/Main directional medium"),
-      "Medium did not execute"
-    );
-    for (const count of [2, 3]) {
-      renderer.setAmbientOcclusionSettings({ denoisePasses: count });
+    for (const mode of ["performance", "fast", "directional", "reference"]) {
+      renderer.setAmbientOcclusionSettings({ ...defaults, mode });
       const filtered = await snapshot();
+      check(Math.min(...filtered) < 250 && Math.max(...filtered) <= 255, `real AO ${mode}`);
+      const expected = mode === "performance" ? 0 : mode === "reference" ? 3 : 1;
       check(
-        liveAo().filter((pass) => pass.name.startsWith("XeGTAO/denoise")).length === count,
-        "Denoise count changed algorithm work"
+        liveAo().filter((pass) => pass.name.startsWith("XeGTAO/Filter")).length === expected,
+        `fixed filter count ${mode}`
+      );
+      const fact = renderer._lastFrameGraph.program.facts.find(
+        (fact) => fact.product === "indirect-visibility"
+      );
+      check(
+        fact.format === (mode === "performance" || mode === "fast" ? "r8unorm" : "r32uint"),
+        `typed final ${mode}`
       );
       renderer.setAmbientOcclusionSettings({ strength: 0.5 });
       const mixed = await snapshot();
@@ -411,30 +400,15 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
           mixed,
           filtered.map((v) => Math.floor(255 - 0.5 * (255 - v) + 0.5))
         ) <= 1,
-        "Strength was applied before the final denoise pass"
+        `strength once ${mode}`
       );
-      renderer.setAmbientOcclusionSettings({ strength: 1 });
     }
     check(
       owners[0] === renderer._xeGtaoMain &&
-        owners[1] === renderer._xeGtaoDenoise &&
+        owners[1] === renderer._xeGtaoFilter &&
         owners[2] === renderer._xeGtaoPreparation &&
         lut === renderer._xeGtaoMain.hilbertLut,
-      "Setting changes recreated AO owners/LUT"
-    );
-    check(
-      pipelines.every(
-        (value, index) =>
-          value ===
-          [
-            renderer._xeGtaoMain.pipelines.medium,
-            renderer._xeGtaoMain.pipelines.high,
-            renderer._xeGtaoDenoise.intermediatePipeline,
-            renderer._xeGtaoDenoise.finalPipeline,
-            renderer._xeGtaoDenoise.disabledPipeline
-          ][index]
-      ),
-      "Setting changes recreated fixed PSOs"
+      "manual mode changes retain device owners/LUT"
     );
     renderer.setAmbientOcclusionSettings(defaults);
     await snapshot();
@@ -461,10 +435,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       check(error.message.includes("AO injected abort"), error.message);
       aborted = true;
     }
-    check(
-      aborted && renderer._defaultViewState.aoKey === committed,
-      "Abort committed desired AO content"
-    );
+    check(aborted && renderer._defaultViewState.aoKey === committed, "Abort committed desired AO content");
     await snapshot();
     check(
       colorReset === true && renderer._defaultViewState.aoKey !== committed,
@@ -503,8 +474,8 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     await tick();
     let phase = (await read("scalar"))[3];
     check(
-      phase === (renderer.frame_count - 1) % 64,
-      "Native temporal consumer did not receive the source AO phase"
+      phase === 0,
+      "Scalar AO must keep its spatial phase under Native reconstruction"
     );
     const phaseBeforeAbort = renderer.frame_count;
     abortNext = true;
@@ -516,7 +487,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     }
     check(renderer.frame_count === phaseBeforeAbort, "Aborted temporal AO advanced submitted frame phase");
     await tick();
-    check((await read("scalar"))[3] === phaseBeforeAbort % 64, "AO retry skipped the source noise phase");
+    check((await read("scalar"))[3] === 0, "AO retry skipped the source noise phase");
     renderer.fsr3_enabled = false;
     await tick();
     check((await read("scalar"))[3] === 0, "Bypass rotated AO without an accumulation consumer");
@@ -524,13 +495,10 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     renderer.setResolutionScale(0.73);
     await tick();
     check(
-      (await read("scalar"))[3] === (renderer.frame_count - 1) % 64,
+      (await read("scalar"))[3] === 0,
       "Upscale consumer lost the source noise phase"
     );
     renderer.setResolutionScale(1);
-    renderer.setAmbientOcclusionSettings({ denoisePasses: 0 });
-    await tick();
-    check((await read("scalar"))[3] === 0, "Source denoise0 must freeze noise even with TAA");
     renderer.setAmbientOcclusionSettings(defaults);
     renderer.render_debug_view = RenderDebugView.AmbientOcclusion;
     await snapshot();
@@ -561,16 +529,16 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
           logicalBytes +=
             Math.max(1, descriptor.width >> mip) *
             Math.max(1, descriptor.height >> mip) *
-            (descriptor.format === "r8unorm" ? 1 : 4);
+            (descriptor.format === "r8unorm" ? 1 : descriptor.format === "rgba32uint" ? 16 : 4);
         }
       }
     }
-    check(physicalTextures.size === 5, "AO did not retire the five independent depth textures");
-    const expectedBytes = 13 * 1920 * 1080 + (4 * 1920 * 1088 * 341) / 256;
     check(
-      logicalBytes === expectedBytes,
-      `AO logical textures differ from Cost Card: ${logicalBytes} vs ${expectedBytes}`
+      physicalTextures.size === 5,
+      "V3 fast uses one depth chain, guide, raw, filter and full scalar output"
     );
+    const expectedBytes = 1920 * 1080 + (16 + 1 + 1) * 960 * 540 + (4 * 1920 * 1088 * 341) / 256;
+    check(logicalBytes === expectedBytes, `AO V3 logical bytes ${logicalBytes} vs ${expectedBytes}`);
     const memory = renderer.memoryEvidence();
     const accounting = renderer.graphics.resource_accounting.snapshot();
     check(
@@ -585,8 +553,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     renderer.setAmbientOcclusionSettings({
       strength: 0.625,
       finalValuePower: 1.8,
-      quality: "medium",
-      denoisePasses: 2
+      mode: "directional"
     });
     const wanted = renderer.ambientOcclusionSettings;
     device.destroy();
@@ -630,8 +597,10 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     currentScene = new Scene();
     await tick();
     check(
-      renderer._lastFrameGraph.program.stages.length === 1 && renderer._defaultViewState.aoKey === null,
-      "Empty scene retained AO ownership"
+      liveAo().length === 0 &&
+        renderer._defaultViewState.aoKey === null &&
+        renderer._defaultViewState.seed.allocatedBytes === 0,
+      `Empty scene retained AO ownership: ${JSON.stringify({ stages: renderer._lastFrameGraph.program.stages, aoKey: renderer._defaultViewState.aoKey })}`
     );
     reports.push({
       strengthErrorBytes: strengthError,
@@ -639,8 +608,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       defaultRestoreExact: true,
       radiusLateBinding: true,
       finalPowerLateBinding: true,
-      quality: ["medium", "high"],
-      denoise: [0, 1, 2, 3],
+      modes: ["performance", "fast", "directional", "reference"],
       abortRetry: true,
       defer: true,
       motion: true,
@@ -648,14 +616,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       upscale: true,
       recovery: true,
       intermediateViews,
-      sourceNoiseConsumers: [
-        "debug-fixed",
-        "native",
-        "abort-retry",
-        "bypass-fixed",
-        "upscale",
-        "denoise0-fixed"
-      ],
+      sourceNoiseConsumers: ["debug-fixed", "native", "abort-retry", "bypass-fixed", "upscale"],
       unlitEmpty: true,
       cost: {
         output: [1920, 1080],

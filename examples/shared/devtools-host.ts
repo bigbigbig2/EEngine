@@ -273,6 +273,7 @@ export function createDevToolsHost(options: {
     },
     setEffects(settings: {
       ao?: boolean;
+      aoMode?: "performance" | "fast" | "directional" | "reference";
       sssr?: boolean;
       reflectionResolution?: "low-rate" | "full-rate";
       temporal?: boolean;
@@ -286,6 +287,9 @@ export function createDevToolsHost(options: {
       const renderer = owner();
       if (settings.ao !== undefined) {
         renderer.setAmbientOcclusionSettings({ enabled: settings.ao });
+      }
+      if (settings.aoMode !== undefined) {
+        renderer.setAmbientOcclusionSettings({ mode: settings.aoMode });
       }
       if (settings.sssr !== undefined) {
         renderer.setScreenSpaceReflectionsSettings({ enabled: settings.sssr });

@@ -31,14 +31,7 @@ export const PANEL = {
         { key: "radius-preset-0.5", label: "0.5 m", kind: "action" },
         { key: "radius-preset-1", label: "1 m", kind: "action" },
         { key: "radius-preset-2", label: "2 m", kind: "action" },
-        control("quality", {
-          choices: [
-            { value: "high", label: "High · 18 样本" },
-            { value: "medium", label: "Medium · 8 样本" }
-          ],
-          value: "high"
-        }),
-        control("denoise"),
+        control("ao-mode"),
         control("temporal"),
         control("ssr", { value: false }),
         control("lighting-contribution", {

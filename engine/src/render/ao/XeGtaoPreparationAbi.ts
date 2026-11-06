@@ -10,7 +10,6 @@ export const XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER = 2;
 export const XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION = 0;
 export const XE_GTAO_DEFAULT_FINAL_VALUE_POWER = 2.2;
 export const XE_GTAO_DEFAULT_DEPTH_MIP_SAMPLING_OFFSET = 3.3;
-export const XE_GTAO_OCCLUSION_TERM_SCALE = 1.5;
 
 /** WGSL may flush subnormal operands/results to zero. Main divides by the
  * falloff range, so every radius stage must be a finite normal f32. */
@@ -20,19 +19,13 @@ export function xeGtaoRadiusIsRepresentable(radius: number, multiplier: number, 
   const scaled = Math.fround(world * Math.fround(multiplier));
   const range = Math.fround(scaled * Math.fround(falloff));
   return (
-    Number.isFinite(world) && world >= minNormal &&
-    Number.isFinite(scaled) && scaled >= minNormal &&
-    Number.isFinite(range) && range >= minNormal
+    Number.isFinite(world) &&
+    world >= minNormal &&
+    Number.isFinite(scaled) &&
+    scaled >= minNormal &&
+    Number.isFinite(range) &&
+    range >= minNormal
   );
-}
-
-export interface XeGtaoTuning {
-  readonly radiusMultiplier?: number;
-  readonly falloffRange?: number;
-  readonly sampleDistributionPower?: number;
-  readonly thinOccluderCompensation?: number;
-  readonly finalValuePower?: number;
-  readonly depthMipSamplingOffset?: number;
 }
 
 export const XE_GTAO_PREP_UNIFORM_WGSL = /* wgsl */ `
@@ -72,7 +65,7 @@ export interface XeGtaoPreparationValues {
   readonly projection: ArrayLike<number>;
   readonly radiusMeters: number;
   readonly metersPerWorldUnit: number;
-  readonly tuning?: XeGtaoTuning;
+  readonly finalValuePower?: number;
   /** 0 until a temporal owner guarantees matching accumulation/history. */
   readonly noiseIndex?: number;
   readonly strength?: number;
@@ -103,13 +96,13 @@ export function packXeGtaoPreparation(input: XeGtaoPreparationValues): ArrayBuff
     throw new RangeError("XeGTAO requires the current perspective reverse-Z projection");
   }
   const radius = input.radiusMeters / input.metersPerWorldUnit;
-  const tuning = input.tuning;
-  const radiusMultiplier = tuning?.radiusMultiplier ?? XE_GTAO_DEFAULT_RADIUS_MULTIPLIER;
-  const falloffRange = tuning?.falloffRange ?? XE_GTAO_DEFAULT_FALLOFF_RANGE;
-  const distribution = tuning?.sampleDistributionPower ?? XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER;
-  const thinCompensation = tuning?.thinOccluderCompensation ?? XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION;
-  const finalPower = tuning?.finalValuePower ?? XE_GTAO_DEFAULT_FINAL_VALUE_POWER;
-  const mipOffset = tuning?.depthMipSamplingOffset ?? XE_GTAO_DEFAULT_DEPTH_MIP_SAMPLING_OFFSET;
+
+  const radiusMultiplier = XE_GTAO_DEFAULT_RADIUS_MULTIPLIER;
+  const falloffRange = XE_GTAO_DEFAULT_FALLOFF_RANGE;
+  const distribution = XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER;
+  const thinCompensation = XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION;
+  const finalPower = input.finalValuePower ?? XE_GTAO_DEFAULT_FINAL_VALUE_POWER;
+  const mipOffset = XE_GTAO_DEFAULT_DEPTH_MIP_SAMPLING_OFFSET;
   const noiseIndex = input.noiseIndex ?? 0;
   const strength = input.strength ?? 1;
   if (
@@ -117,24 +110,9 @@ export function packXeGtaoPreparation(input: XeGtaoPreparationValues): ArrayBuff
     !Number.isFinite(strength) ||
     strength < 0 ||
     strength > 1 ||
-    !Number.isFinite(radiusMultiplier) ||
-    radiusMultiplier < 0.3 ||
-    radiusMultiplier > 3 ||
-    !Number.isFinite(falloffRange) ||
-    falloffRange <= 0 ||
-    falloffRange > 1 ||
-    !Number.isFinite(distribution) ||
-    distribution < 1 ||
-    distribution > 3 ||
-    !Number.isFinite(thinCompensation) ||
-    thinCompensation < 0 ||
-    thinCompensation > 0.7 ||
     !Number.isFinite(finalPower) ||
     finalPower < 0.5 ||
     finalPower > 5 ||
-    !Number.isFinite(mipOffset) ||
-    mipOffset < 2 ||
-    mipOffset > 6 ||
     !Number.isInteger(noiseIndex) ||
     noiseIndex < 0 ||
     noiseIndex >= 64
@@ -154,14 +132,14 @@ export function packXeGtaoPreparation(input: XeGtaoPreparationValues): ArrayBuff
 /** Source XeGTAO_DepthMIPFilter in f64 for focused CPU comparison. */
 export function xeGtaoWeightedDepth4(
   depths: readonly [number, number, number, number],
-  radiusWorldUnits: number,
+  radiusWorldUnits: number
 ): number {
   const maxDepth = Math.max(...depths);
   const radius = 0.75 * radiusWorldUnits * XE_GTAO_DEFAULT_RADIUS_MULTIPLIER;
   const range = Math.max(XE_GTAO_DEFAULT_FALLOFF_RANGE * radius, 1e-10);
   const from = radius * (1 - XE_GTAO_DEFAULT_FALLOFF_RANGE);
   const weights = depths.map((depth) =>
-    Math.min(1, Math.max(0, (maxDepth - depth) * (-1 / range) + from / range + 1)),
+    Math.min(1, Math.max(0, (maxDepth - depth) * (-1 / range) + from / range + 1))
   );
   const sum = weights.reduce((value, weight) => value + weight, 0);
   return depths.reduce((value, depth, index) => value + depth * weights[index]!, 0) / Math.max(sum, 1e-10);

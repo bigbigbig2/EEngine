@@ -1,37 +1,39 @@
+import { XE_GTAO_WORK_GUIDE_FORMAT } from "./XeGtaoDirectionalAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
-import { xeGtaoMainWgsl, type XeGtaoQuality } from "../../shaders/xegtao_main.js";
+import { xeGtaoMainWgsl } from "../../shaders/xegtao_main.js";
 import type { XeGtaoPreparedFields } from "./XeGtaoPreparationPass.js";
 import { buildXeGtaoHilbertLut } from "./XeGtaoNoise.js";
-import { XE_GTAO_DIRECTIONAL_FORMAT } from "./XeGtaoDirectionalAbi.js";
+import { AO_MODES, AO_PROFILES, type AmbientOcclusionMode } from "./AmbientOcclusionSettings.js";
 
 export interface XeGtaoMainInputs {
   readonly prepared: XeGtaoPreparedFields;
-  readonly quality?: XeGtaoQuality;
+  readonly mode: AmbientOcclusionMode;
 }
 
 export interface XeGtaoMainProducts {
-  /** Packed RGB8 bent direction + A8 working visibility / 1.5. */
+  /** Normalized scalar R8 or packed bent RGB8/visibility A8. */
   readonly rawAo: ResourceId;
-  /** L/R/T/B 2-bit edge strengths packed in an r8unorm texel.
-   * Denoise recovers the source byte with round(textureLoad(...).x * 255). */
-  readonly edges: ResourceId;
+  /** RGBA32Uint work guide: exact full pixel, view-depth bits, packed normal, edges+valid. */
+  readonly guide: ResourceId;
+  readonly workWidth: number;
+  readonly workHeight: number;
+  readonly mode: AmbientOcclusionMode;
 }
 
-/** Complete directional source profiles sharing one device-period Hilbert LUT. */
+/** Fixed V3 scalar/directional profiles sharing one device-period Hilbert LUT. */
 export class XeGtaoMainPass {
-  async preparePipelines(quality: XeGtaoQuality): Promise<void> {
-    await this.pipelines[quality].prepare();
+  async preparePipelines(mode: AmbientOcclusionMode): Promise<void> {
+    await this.pipelines[mode].prepare();
   }
 
-  private readonly layout: GPUBindGroupLayout;
-  private readonly pipelines: Readonly<Record<XeGtaoQuality, PreparedComputePipeline>>;
+  private readonly layouts: Record<AmbientOcclusionMode, GPUBindGroupLayout>;
+  private readonly pipelines: Readonly<Record<AmbientOcclusionMode, PreparedComputePipeline>>;
   private readonly hilbertLut: GPUTexture;
-  private readonly pointClamp: GPUSampler;
 
   constructor(private readonly device: GPUDevice) {
     if (!device.features.has("texture-formats-tier1")) {
@@ -39,18 +41,10 @@ export class XeGtaoMainPass {
     }
     if (
       Number(device.limits.maxStorageTexturesPerShaderStage) < 2 ||
-      Number(device.limits.maxSampledTexturesPerShaderStage) < 4
+      Number(device.limits.maxSampledTexturesPerShaderStage) < 3
     ) {
-      throw new RangeError("XeGTAO MainPass requires two storage and four sampled textures");
+      throw new RangeError("XeGTAO MainPass requires two storage and three sampled textures");
     }
-    this.pointClamp = device.createSampler({
-      label: "XeGTAO/Main depth point clamp",
-      addressModeU: "clamp-to-edge",
-      addressModeV: "clamp-to-edge",
-      minFilter: "nearest",
-      magFilter: "nearest",
-      mipmapFilter: "nearest"
-    });
     this.hilbertLut = device.createTexture({
       label: "XeGTAO/Hilbert 64x64",
       size: { width: 64, height: 64 },
@@ -73,40 +67,46 @@ export class XeGtaoMainPass {
       visibility: GPUShaderStage.COMPUTE,
       storageTexture: { access: "write-only", format }
     });
-    this.layout = device.createBindGroupLayout({
-      label: "XeGTAO/Main directional layout",
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        sampled(1, "depth"),
-        sampled(2, "uint"),
-        sampled(3, "unfilterable-float"),
-        sampled(4, "uint"),
-        storage(5, XE_GTAO_DIRECTIONAL_FORMAT),
-        storage(6, "r8unorm"),
-        { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "non-filtering" } }
-      ]
-    });
-    const pipeline = (quality: XeGtaoQuality): PreparedComputePipeline =>
+    this.layouts = Object.fromEntries(
+      AO_MODES.map((mode) => [
+        mode,
+        device.createBindGroupLayout({
+          label: "XeGTAO/Main directional layout",
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+            sampled(1, "depth"),
+            sampled(3, "unfilterable-float"),
+            sampled(4, "uint"),
+            storage(5, AO_PROFILES[mode].format),
+            storage(6, XE_GTAO_WORK_GUIDE_FORMAT)
+          ]
+        })
+      ])
+    ) as Record<AmbientOcclusionMode, GPUBindGroupLayout>;
+    const pipeline = (mode: AmbientOcclusionMode): PreparedComputePipeline =>
       new PreparedComputePipeline(device, {
-        label: `XeGTAO/Main directional ${quality}`,
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
+        label: `XeGTAO/Main ${mode}`,
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.layouts[mode]] }),
         compute: {
           module: device.createShaderModule({
-            label: `XeGTAO/Main directional ${quality} WGSL`,
-            code: xeGtaoMainWgsl(quality)
+            label: `XeGTAO/Main ${mode} WGSL`,
+            code: xeGtaoMainWgsl(mode)
           }),
           entryPoint: "main"
         }
       });
-    this.pipelines = { medium: pipeline("medium"), high: pipeline("high"), ultra: pipeline("ultra") };
+    this.pipelines = Object.fromEntries(AO_MODES.map((mode) => [mode, pipeline(mode)])) as Record<
+      AmbientOcclusionMode,
+      PreparedComputePipeline
+    >;
   }
 
   addToGraph(graph: FrameGraph, input: XeGtaoMainInputs): XeGtaoMainProducts {
     const { width, height, depth } = input.prepared;
-    const quality = input.quality ?? "high";
-    if (quality !== "medium" && quality !== "high" && quality !== "ultra") {
-      throw new RangeError("XeGTAO directional quality must be medium, high or ultra");
-    }
+    const mode = input.mode;
+    const profile = AO_PROFILES[mode];
+    const workWidth = Math.ceil(width / profile.rate);
+    const workHeight = Math.ceil(height / profile.rate);
     if (
       !Number.isSafeInteger(width) ||
       width < 1 ||
@@ -124,45 +124,42 @@ export class XeGtaoMainPass {
       { kind: "imported", label: "XeGTAO/Hilbert 64x64" },
       this.hilbertLut
     );
-    const pass = graph.add(`XeGTAO/Main directional ${quality}`, {}, (_data, resources, context) => {
+    const pass = graph.add(`XeGTAO/Main ${mode}`, {}, (_data, resources, context) => {
       const prepared = input.prepared;
       const group = this.device.createBindGroup({
-        label: `XeGTAO/Main ${quality} bindings`,
-        layout: this.layout,
+        label: `XeGTAO/Main ${mode} bindings`,
+        layout: this.layouts[mode],
         entries: [
           { binding: 0, resource: { buffer: resources.get(prepared.constants) as GPUBuffer } },
           { binding: 1, resource: resolveTextureView(resources.get(depth)) },
-          { binding: 2, resource: resolveTextureView(resources.get(prepared.normal)) },
           { binding: 3, resource: resolveTextureView(resources.get(prepared.viewDepth)) },
           { binding: 4, resource: resolveTextureView(resources.get(lut)) },
           { binding: 5, resource: resolveTextureView(resources.get(rawAo)) },
-          { binding: 6, resource: resolveTextureView(resources.get(edges)) },
-          { binding: 7, resource: this.pointClamp }
+          { binding: 6, resource: resolveTextureView(resources.get(guide)) }
         ]
       });
       const command = context.encoder as GPUCommandContext;
-      const encoder = beginNativeComputePass(command, 133, { label: `XeGTAO/Main directional ${quality}` });
-      encoder.setPipeline(this.pipelines[quality].requirePrepared());
+      const encoder = beginNativeComputePass(command, 133, { label: `XeGTAO/Main ${mode}` });
+      encoder.setPipeline(this.pipelines[mode].requirePrepared());
       encoder.setBindGroup(0, group);
-      encoder.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+      encoder.dispatchWorkgroups(Math.ceil(workWidth / 8), Math.ceil(workHeight / 8));
       encoder.end();
     });
     pass.read(depth);
     pass.read(input.prepared.constants);
-    pass.read(input.prepared.normal);
     pass.read(input.prepared.viewDepth);
     pass.read(lut);
     const descriptor = (format: GPUTextureFormat) => ({
       kind: "transient_texture" as const,
-      width,
-      height,
+      width: workWidth,
+      height: workHeight,
       format,
-      domain: "internal-full" as const,
+      domain: profile.rate === 1 ? ("internal-full" as const) : ("internal-half" as const),
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
     });
-    const rawAo = pass.create("XeGTAO/raw directional AO", descriptor(XE_GTAO_DIRECTIONAL_FORMAT));
-    const edges = pass.create("XeGTAO/packed edges", descriptor("r8unorm"));
-    return { rawAo, edges };
+    const rawAo = pass.create("XeGTAO/raw AO", descriptor(profile.format));
+    const guide = pass.create("XeGTAO/work guide", descriptor(XE_GTAO_WORK_GUIDE_FORMAT));
+    return { rawAo, guide, workWidth, workHeight, mode };
   }
 
   destroy(): void {

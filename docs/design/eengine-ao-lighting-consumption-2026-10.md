@@ -1,6 +1,6 @@
 ---
 id: eengine-ao-lighting-consumption
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/ao

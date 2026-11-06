@@ -1,3 +1,4 @@
+import { ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
 import { SurfelGiRenderer } from "../gi/surfel/SurfelGiRenderer.js";
 import type { SurfelGiRendererFrame } from "../gi/surfel/SurfelGiRenderer.js";
@@ -46,7 +47,7 @@ import type { FrameEncoding } from "../FrameCoordinator.js";
 import { VisibilityFeature, type PackedVisibilityJob } from "../features/VisibilityFeature.js";
 import { XeGtaoPreparationPass } from "../ao/XeGtaoPreparationPass.js";
 import { XeGtaoMainPass } from "../ao/XeGtaoMainPass.js";
-import { XeGtaoDenoisePass } from "../ao/XeGtaoDenoisePass.js";
+import { XeGtaoFilterPass } from "../ao/XeGtaoFilterPass.js";
 import { SurfacePresentPass } from "../surface/SurfacePresentPass.js";
 import { NativeExecutionBins, planNativeExecutionBins } from "../surface/NativeExecutionBins.js";
 import { NativeRasterWorkPartitions } from "../surface/NativeRasterWorkPartitions.js";
@@ -275,7 +276,7 @@ export class Renderer {
     const compact = native.publication.bins.length > 1;
     const lightRecords = lit && scene.lights.elements.length > 0;
     const visibilityDiagnostics = this._instrumentation.visibilityDiagnostics;
-    const key = `${world.identity}/${native.identity}/${native.revision}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.quality}/${ao.denoisePasses}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/visibility-${visibilityDiagnostics}`;
+    const key = `${world.identity}/${native.identity}/${native.revision}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/visibility-${visibilityDiagnostics}`;
     const current = this.pipelineReadiness.get(state);
     if (current?.key === key) {
       if (current.error !== undefined) {
@@ -332,8 +333,8 @@ export class Renderer {
       if (aoEnabled) {
         jobs.push(
           this._xeGtaoPreparation.preparePipelines(),
-          this._xeGtaoMain.preparePipelines(ao.quality),
-          this._xeGtaoDenoise.preparePipelines(ao.denoisePasses)
+          this._xeGtaoMain.preparePipelines(ao.mode),
+          this._xeGtaoFilter.preparePipelines(ao.mode)
         );
       }
       if (policy !== "bypass") {
@@ -378,7 +379,8 @@ export class Renderer {
             debug === RenderDebugViewValue.AmbientOcclusionTemporal
               ? RenderDebugViewValue.AmbientOcclusion
               : debug,
-            aoEnabled
+            aoEnabled,
+            ambientOcclusionConsumer(ao)
           )
         );
       }
@@ -461,7 +463,7 @@ export class Renderer {
   private _visibilityCounter!: VisibilityCounterPass;
   private _xeGtaoPreparation!: XeGtaoPreparationPass;
   private _xeGtaoMain!: XeGtaoMainPass;
-  private _xeGtaoDenoise!: XeGtaoDenoisePass;
+  private _xeGtaoFilter!: XeGtaoFilterPass;
   private _physicalSky: PhysicalSkyPass | null = null;
   private _aerialPerspective: AerialPerspectivePass | null = null;
   private _authoredBackground!: AuthoredEnvironmentBackgroundPass;
@@ -1525,7 +1527,8 @@ export class Renderer {
         this.recordImageBatch,
         this._surfelGiSettings.enabled,
         true,
-        this._vsmSettings.filterMode
+        this._vsmSettings.filterMode,
+        ambientOcclusionConsumer(this._ambientOcclusionSettings)
       );
       await this.imagePreparationTail;
       await this.drainImagePreparation();
@@ -1837,7 +1840,7 @@ export class Renderer {
     }
     this._xeGtaoPreparation = new XeGtaoPreparationPass(device);
     this._xeGtaoMain = new XeGtaoMainPass(device);
-    this._xeGtaoDenoise = new XeGtaoDenoisePass(device);
+    this._xeGtaoFilter = new XeGtaoFilterPass(device);
     this._present = new SurfacePresentPass(device, this._format, this._displayProfile);
     this.presents.set(this._format, this._present);
     this._authoredBackground = new AuthoredEnvironmentBackgroundPass(this._graphics);
@@ -1986,7 +1989,7 @@ export class Renderer {
       debug: this._renderDebugViewPass,
       xeGtaoPreparation: this._xeGtaoPreparation,
       xeGtaoMain: this._xeGtaoMain,
-      xeGtaoDenoise: this._xeGtaoDenoise,
+      xeGtaoFilter: this._xeGtaoFilter,
       present: this.presentFor(state.format),
       sky: this._physicalSky,
       authoredBackground: this._authoredBackground,
@@ -2682,6 +2685,7 @@ export class Renderer {
     // still exists. The second readiness check includes the resulting profile.
     runtime.nativeMaterials!.setSurfelGiEnabled(this._surfelGiSettings.enabled);
     runtime.nativeMaterials!.setVsmFilterProfile(this._vsmSettings.filterMode);
+    runtime.nativeMaterials!.setAmbientOcclusionProfile(ambientOcclusionConsumer(this._ambientOcclusionSettings));
     const pipelinesReady = this.canPreparePipelines(runtime, scene, state, world);
     if (!runtime.nativeMaterials!.canPrepareFrame()) {
       this._lastFrameDeferral = "publication-ready";
@@ -3375,9 +3379,8 @@ export class Renderer {
         reflectionDebugLobe: this._reflectionDebugLobe,
         aoProfile:
           ambientOcclusion.enabled && ambientOcclusion.strength > 0 && hasLit && activeSets.length > 0
-            ? `directional-${ambientOcclusion.quality}`
+            ? ambientOcclusion.mode
             : "off",
-        aoDenoisePasses: ambientOcclusion.denoisePasses,
         shadowProfile: vsmEnabled ? world.vsm!.profile : hasLit ? "shadow-disabled" : "off",
         physicalEnvironment: world.physical !== null,
         authoredEnvironment: hasLit && scene.lights.environment !== undefined,
@@ -3606,6 +3609,8 @@ export class Renderer {
     batch.commits.push((fence) => {
       state.invalidate();
       state.historyRuntime = null;
+      state.aoKey = null;
+      state.reflectionColorKey = null;
       state.fsr3.releaseHistory();
       state.seed.releaseHistory();
       state.surface.releaseFrameResources();

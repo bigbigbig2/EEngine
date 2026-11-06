@@ -9,7 +9,7 @@ import {
   Scene,
   RenderDebugView
 } from "../../../engine/src/index.ts";
-import { mountDemoDevTools } from "../../shared/devtools-host.ts";
+import { createDevToolsHost, mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { getRenderDebugViewStatus } from "../../../engine/src/debug/RenderDebugView.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import { loadCookedScene } from "../../lib/cooked-scene";
@@ -89,8 +89,7 @@ function applySettings(): void {
     metersPerWorldUnit: Number(ui.value("scale")),
     strength: Number(ui.value("strength")),
     finalValuePower: Number(ui.value("power")),
-    quality: ui.value("quality") as "medium" | "high",
-    denoisePasses: Number(ui.value("denoise")) as 0 | 1 | 2 | 3
+    mode: ui.value("ao-mode") as "performance" | "fast" | "directional" | "reference"
   });
   renderer.fsr3_enabled = ui.flag("temporal");
   renderer.temporal_jitter_enabled = ui.flag("temporal");
@@ -213,7 +212,7 @@ async function start(): Promise<void> {
     autoExposure: false,
     fixedExposure: 5,
     renderScale: 1,
-    ambientOcclusion: { enabled: true, quality: "high", denoisePasses: 1 },
+    ambientOcclusion: { enabled: true, mode: "fast" },
     screenSpaceReflections: { enabled: false },
     surfelGi: { enabled: false }
   });
@@ -252,12 +251,11 @@ async function start(): Promise<void> {
 for (const id of [
   "view",
   "enabled",
-  "quality",
+  "ao-mode",
   "radius",
   "scale",
   "strength",
   "power",
-  "denoise",
   "lighting",
   "temporal"
 ]) {
@@ -343,6 +341,25 @@ async function inspect<T>(
       raf = requestAnimationFrame(frame);
     }
   }
+}
+if (new URLSearchParams(location.search).get("devtools") === "1") {
+  Object.assign(window, {
+    rendererDevTools: createDevToolsHost({
+      renderer: () => renderer,
+      report,
+      release,
+      closeView: () => {
+        void release().catch(console.error);
+      },
+      setCamera(position, target, cut) {
+        camera.position.set(...position);
+        orbit.target.set(...target);
+        orbit.reset();
+        camera.update();
+        if (cut) renderer?.invalidateTemporalHistory();
+      }
+    })
+  });
 }
 Object.assign(window, { __aoLab: { report, status, dispose: release, inspect } });
 void start()

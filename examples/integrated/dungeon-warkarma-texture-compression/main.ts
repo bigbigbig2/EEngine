@@ -655,14 +655,14 @@ function refreshDetails(): void {
   ui.text(
     "ao-state",
     ao.enabled && ao.strength > 0
-      ? `XeGTAO directional ${ao.quality} · ${ao.radiusMeters} m · strength ${ao.strength}.${materialAoNote}`
+      ? `XeGTAO V3 ${ao.mode} · ${ao.radiusMeters} m · strength ${ao.strength}.${materialAoNote}`
       : `Screen XeGTAO off · visibility 1.${materialAoNote}`
   );
   const temporalAo = renderer.fsr3_enabled;
   ui.text(
     "ao-runtime",
     `World radius ${(ao.radiusMeters / ao.metersPerWorldUnit).toPrecision(4)} · ` +
-      `power ${ao.finalValuePower} · denoise ${ao.denoisePasses} · ` +
+      `power ${ao.finalValuePower} · ` +
       (temporalAo ? "FSR3 temporal reconstruction on." : "FSR3 off: spatial AO only.")
   );
   ui.disable("ao-view-temporal", !temporalAo);
@@ -1370,13 +1370,7 @@ const aoControlIds = [
   "ao-world-scale",
   "ao-strength",
   "ao-power",
-  "ao-quality",
-  "ao-denoise",
-  "ao-radius-multiplier",
-  "ao-falloff",
-  "ao-distribution",
-  "ao-thin-occluder",
-  "ao-mip-offset"
+  "ao-mode",
 ] as const;
 function applyAmbientOcclusionControls(): void {
   if (!renderer) return;
@@ -1388,13 +1382,7 @@ function applyAmbientOcclusionControls(): void {
     metersPerWorldUnit: Number(ui.value("ao-world-scale")),
     strength: Number(ui.value("ao-strength")),
     finalValuePower: Number(ui.value("ao-power")),
-    quality: ui.value("ao-quality") as AmbientOcclusionSettings["quality"],
-    denoisePasses: Number(ui.value("ao-denoise")) as 0 | 1 | 2 | 3,
-    radiusMultiplier: Number(ui.value("ao-radius-multiplier")),
-    falloffRange: Number(ui.value("ao-falloff")),
-    sampleDistributionPower: Number(ui.value("ao-distribution")),
-    thinOccluderCompensation: Number(ui.value("ao-thin-occluder")),
-    depthMipSamplingOffset: Number(ui.value("ao-mip-offset"))
+    mode: ui.value("ao-mode") as AmbientOcclusionSettings["mode"],
   });
 }
 for (const id of aoControlIds) {
@@ -1419,17 +1407,11 @@ for (const [id, view] of aoViewButtons) {
 }
 ui.onAction("ao-reset", () => {
   for (const [id, key] of [
-    ["ao-quality", "quality"],
+    ["ao-mode", "mode"],
     ["ao-radius", "radiusMeters"],
     ["ao-world-scale", "metersPerWorldUnit"],
     ["ao-strength", "strength"],
     ["ao-power", "finalValuePower"],
-    ["ao-denoise", "denoisePasses"],
-    ["ao-radius-multiplier", "radiusMultiplier"],
-    ["ao-falloff", "falloffRange"],
-    ["ao-distribution", "sampleDistributionPower"],
-    ["ao-thin-occluder", "thinOccluderCompensation"],
-    ["ao-mip-offset", "depthMipSamplingOffset"]
   ] as const) {
     ui.set(id, String(DUNGEON_AO_DEFAULT_SETTINGS[key]));
   }

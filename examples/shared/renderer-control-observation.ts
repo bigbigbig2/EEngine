@@ -57,12 +57,11 @@ export function observeRendererControls(ui: ExampleControls, renderer: () => Ren
       } as const)
     : ({
         enabled: "enabled",
-        quality: "quality",
+        "ao-mode": "mode",
         radius: "radiusMeters",
         scale: "metersPerWorldUnit",
         strength: "strength",
         power: "finalValuePower",
-        denoise: "denoisePasses"
       } as const);
   for (const [key, property] of Object.entries(shortSettings)) {
     if (!ui.has(key)) continue;
