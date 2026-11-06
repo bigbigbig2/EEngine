@@ -12,6 +12,10 @@ verifies:
     - engine/src/gpu/GPUTextureAllocator.ts
     - engine/src/framegraph/GPUCommandContext.ts
     - engine/src/render/FrameCoordinator.ts
+    - engine/tools/offline-geometry-checkpoint.mjs
+    - engine/tools/offline-assembly-scheduler.mjs
+    - engine/tools/compile-offline-geometry.mjs
+    - engine/tools/asset-compiler-store.mjs
     - engine/src/assets/codec/ImageTextureDelivery.ts
     - engine/src/assets/codec/CookedAssetPreparation.ts
     - engine/tools/repack-asset-release.mjs
@@ -162,6 +166,21 @@ verifies:
     - examples/tests/sun-calendar.test.mjs
     - docs/design/eengine-v4-vt-transport-transcode-2026-10.md
     - docs/implementation/eengine-v4-vt-transport-transcode-execution-2026-10.md
+    - engine/tools/asset-package-planner.mjs
+    - engine/tools/compile-asset-release.mjs
+    - engine/tools/asset-release-accounting.mjs
+    - engine/tools/asset-size-accounting.mjs
+    - engine/tools/verify-offline-scene.mjs
+    - engine/tools/offline-work.mjs
+    - engine/tools/offline-release-verifier.mjs
+    - engine/tools/offline-release-reader.mjs
+    - engine/tools/offline-geometry-verifier.mjs
+    - engine/tools/offline-geometry-inspector.mjs
+    - engine/tools/offline-geometry-worker-pool.mjs
+    - engine/tools/offline-geometry-verify-worker.mjs
+    - engine/tools/offline-geometry-products.mjs
+    - engine/tools/offline-assembled-geometry.mjs
+    - engine/tests/contract/offline-publication-concurrency.test.mjs
 ---
 
 # EEngine Next：开源迁移来源与采用边界
@@ -2702,3 +2721,19 @@ Native静态布局、FrameProgram、debug、生命周期与设置删除是Local 
 
 
 2026-11-06 空间画质修正：Intel horizon/Algorithm2/weighted mips不变；Scalar噪声改为本地固定work-grid正交Latin3×3，u=(x+y)%3、v=(x+2y)%3，九个组合在固定3×3窗口完整覆盖。此为明确Local sampling policy，不是Intel原R2或CACAO整个profile移植；已有Three.js固定revision的interleavedGradientNoise候选出现斜纹，未采纳。Fast固定Filter九个空间权重改1，plane/normal资格保留。Resolve以full_pixel/rate对齐preferred top-left代表表面，修正原cell-center映射的.25工作像素相位误差；invalid候选与fallback规则不变。CPU独立Main/Filter/Resolve oracle与生产GPU/SSSR/客厅时域已验证；不声称等同54tap参考档。
+<a id="prepared-checkpoint-local"></a>
+## 2026-11-05 Offline preparation checkpoint（Local工程修复）
+
+`offline-geometry-checkpoint.mjs`、`compile-offline-geometry.mjs::{prepareOfflineGeometry,assembleOfflineGeometry}` 和 `AssetCompilerStore.actionMetadata` 是本地阶段衔接；直接复用现有source snapshot、内容寻址receipt及Native `CookedGeometryDomain.cpp::DomainReader`只读入口→`--domain-list`→prototype pack→`compileAssetRelease`→独立WASM/resident全页验证。Native canonical/LOD/Query/编码算法与现有固定revision/license保持原有边界；没有另选或简化几何算法，也没有新外部代码复制或adoption晋级。适配仅为完整source/tool/task绑定的checkpoint、按consumer验证LOD、同CAS只读hard link和分阶段进度；canonical payload无组装consumer。source失效、错recipe、缺任务、腐败LOD、capacity、abort/retry与最终leaf/placement覆盖保留。具体失败、20项targeted验证及后续全场阶段见[执行§25](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#prepared-assembly-repair)。
+
+11:53续跑补充：独立prototype级并发是本地调度glue，仍直接调用同一个固定Native `WritePack`与全部校验，没有改其Zstd/pages/Query算法或内部worker语义。`offline-assembly-scheduler.mjs`拥有预留上限、取消排空和有界pilot；最终产品merge/publish仍在既有compiler owner。真实并发和串行pack字节一致通过；完整Zorah结论仅按[执行§25](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#prepared-assembly-repair)的实际阶段记录。
+
+
+<a id="offline-parallel-publication-local"></a>
+## 2026-11-05 Offline发布与校验并行（Local）
+
+本轮直接复用固定Native OEGPACK5/Query4/Exact payload、原CAS SHA/receipt和现有Material/Instance/ReleaseLocator ABI；没有新增外部算法或更换其既有revision/license。改动属于本地I/O/调度glue。compile-asset-release::pack页范围→AssetCompilerStore::{admitPackedSource,registerSlice,blobSource}→asset-package-planner shard stream→offline-release-verifier；保留完整parent hash、实际slice length/SHA、shard所有权/整文件hash、全部typed依赖和root原子发布，只删除中间逐页文件往返及重复扫描。
+
+原verify-offline-scene的WASM decode→Query verify→resident属性→source primitive唯一性/完整性→placement stable IDs与实例总量，分别映射到offline-geometry-verifier、offline-geometry-worker-pool和唯一主线程汇总；独立产品拥有独立leafCoverage，无共享coverage竞争。asset-size-geometry::inspectGeometryPack原算法直接复用，经offline-geometry-inspector的有界range reader并行执行，全部numeric统计/remarks按原产品顺序合并。没有省略分支、降精度或用便宜检查代替decode。test-only offline-verifier-oracle保留原串行完整检查作为调度回归oracle，不作为生产fallback；原单文件SHA256为 f381fb0fa439f9b46cb1adfce6a506a6f6d24567d72c3c686142cba0ac5bf432。
+
+适配：最多13CPU workers、4路发布I/O、每worker最多128MiB/4MiB窗口、失效/异常时取消并排空；既有group/prototype/placement算法抽到offline-geometry-products供producer与发布恢复共同使用。格式/BlockID/逻辑产品与物理发布结果的小输入字节一致通过；完整Zorah发布与全页验证已于2026-11-06完成；没有同条件基线，不声明净提速。来源状态仍为Local集成，不晋级上游adoption，见[执行§26](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-parallel-publication-execution)。

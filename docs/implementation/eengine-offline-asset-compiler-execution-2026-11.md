@@ -9,6 +9,9 @@ verifies:
     - engine/tools/cook-range-gltf-scene.mjs
     - engine/tools/offline-asset-catalog.mjs
     - engine/tools/compile-offline-geometry.mjs
+    - engine/tools/offline-geometry-checkpoint.mjs
+    - engine/tools/offline-assembly-scheduler.mjs
+    - engine/tests/contract/offline-geometry-checkpoint.test.mjs
     - engine/tools/asset-compiler-store.mjs
     - engine/tools/compile-asset-release.mjs
     - engine/tools/asset-package-planner.mjs
@@ -49,6 +52,18 @@ verifies:
     - examples/lib/cooked-scene.ts
     - engine/tests/contract
     - engine/tests/oracle
+    - engine/tools/asset-release-accounting.mjs
+    - engine/tools/verify-offline-scene.mjs
+    - engine/tools/offline-work.mjs
+    - engine/tools/offline-release-verifier.mjs
+    - engine/tools/offline-release-reader.mjs
+    - engine/tools/offline-geometry-verifier.mjs
+    - engine/tools/offline-geometry-inspector.mjs
+    - engine/tools/offline-geometry-worker-pool.mjs
+    - engine/tools/offline-geometry-verify-worker.mjs
+    - engine/tools/offline-geometry-products.mjs
+    - engine/tools/offline-assembled-geometry.mjs
+    - engine/tests/contract/offline-publication-concurrency.test.mjs
 ---
 
 # EEngine Offline Asset Compiler：执行计划与研究记录
@@ -1014,3 +1029,57 @@ Cost Card：GPU bytes/ALU/samples/atomics/dispatch/submit 新增均为 0；合�
 同一首 64 MiB 暖缓存、同低优先级/affinity 的四次观测：64 KiB 分块 96.46/100.91 ms，4 MiB 分块 46.93/50.16 ms，四个 SHA-256 完全一致。修复后完整 10,001,629,940 B BIN 的 initial hash 8.418 s、recheck 8.658 s，已进入最大输入 Native canonical，随后进入 `--domain-output` LOD。原二十多分钟窗口受文件缓存、重复 reader 和 HDD 外部写入影响，不将这些不受控条件折算为新实现的净提速倍数，也不能据此定位所有延迟为某一个原因。原始诊断和新鲜进度在 `.local/zorah-capacity-fix-20261104/logs/`；尚未产生完整最大输入成功资格。
 
 `asset-compiler-store.test.mjs` 和 `offline-catalog.test.mjs` 合计 9 tests 全通过，包含跨 4 MiB 尾块/空文件/二进制 SHA 一致、EOF progress、取消、缺文件错误，以及源更改/实例依赖拒绝和已有 CAS 生命周期。Native 没有重建，内容 key/receipt/格式不变；已有本次合法 action 可直接复用，未伪造上轮其他 cooker 身份的 receipt。
+
+<a id="prepared-assembly-repair"></a>
+## 25. Zorah 准备完成后的重复扫描修复（2026-11-05）
+
+原始结果保留：本地 run 的3163个 canonical/LOD preparation task 于07:03完成，随后 supervisor 调回完整 `compileOfflineGeometry`，在真正 prototype assembly 之前串行重算源 accessor semantic hashes，并通过 action load + 显式 blob 调用对 canonical/LOD 各完整读两遍。09:09暂停时主进程累计读取302,305,216,508B，release目录仍空；累计读取包含此前 catalog 阶段，不能全算作本次组装。先前EPERM与PowerShell/WMI监控失败仍保留在原日志，不能由这次修复追认为成功。
+
+暂停保留全部 `.local/zorah-capacity-fix-20261104/jobs/`、CAS、Native binary与原状态归档。旧run supervisor、start/resume入口已明确拒绝重新执行。一次性本地 metadata converter核对旧manifest、原任务membership、固定Native/policy与任务引用，转换为v1 checkpoint；转换计划不重复读取CAS receipt或payload。CAS receipt、recipe与canonical→LOD引用由正式恢复consumer在新鲜source验证后统一认证。新恢复仍由普通 `readOfflineCatalog` 获得新鲜sourceSnapshot，严格匹配checkpoint后进入同一生产assembler，不再调用import/LOD producer或逐accessor语义哈希。
+
+生产变更：`AssetCompilerStore.actionMetadata` 明确只读取并校验receipt、ActionKey与输出extent/identity；原 `action()` 仍验证所有输出，不改变常规cache-hit拒腐败语义。`prepareOfflineGeometry`输出完整绑定的checkpoint；`assembleOfflineGeometry`消费它并拒绝task/source/cooker/recipe/LOD依赖或容量不匹配。Canonical只消费元数据；LOD在实际消费处全哈希，Native只读同CAS hard link，保留原分组、native pack与全量发布路径。metadata、LOD bytes与prototype完成数均有进度回调。新run工具默认只展示成本计划，`--run`才启动组装；停止标记、20GiB磁盘余量、86%整机物理内存保护和Native 24GiB/4GiB domain上界保留，不增加每任务PowerShell监控。
+
+复用/来源：本轮为Local阶段衔接，直接复用既有Native canonical/LOD/`--domain-list` assembler、source snapshot、CAS receipt和最终WASM/resident验证；不新增或简化几何算法。具体既有来源与许可证沿用[来源账本](../porting/renderer.md#prepared-checkpoint-local)，没有新来源adoption声明。Cost Card见[设计§21](../design/eengine-offline-asset-compiler-2026-11.md#prepared-assembly-contract)。不对尚未完成的Zorah发布、I/O总量或墙钟提升授予资格。
+
+集中验证：3个直接相关contract文件20 tests，0 fail/cancel/skip，约59.08s，原日志 `.local/zorah-capacity-fix-20261104/logs/checkpoint-repair-tests.log`。checkpoint恢复与独立fresh编译的全部pack字节、prototype与placements一致，并由独立 `verify-offline-scene` 完整WASM Geometry/Query/leaf/placement链通过；删除无组装consumer的canonical payload后仍通过。覆盖source/cooker变更、缺失/错序task、篡改checkpoint、消费LOD同长度损坏与恢复、校验中abort及retry；原store跨进程kill recovery、完整6 live streams/parent LOD、属性DCE、material/placement隔离、分组/capacity与source publication race回归通过。JS syntax检查通过。未改TS/WGSL/C++，未重建全Renderer或运行GPU/FPS；未启动修复后的全Zorah，不能把小输入验证或metadata计划记为全场成功。
+
+2026-11-05 11:53继续授权：先前小输入和metadata计划不改变暂停事实；本次才启动修复后的完整Zorah。新增独立prototype有界并发与memory admission，默认API仍1，显式assemblyConcurrency/`--assembly-workers`可设置上限。相同CAS现存assembly key只改变资源预留分类，不省略输出验证；消失时fail closed。并发任务由独立signal-bound store/Natives执行，失败取消并排空，按原group顺序确定性合并，无部分场景发布。新run采用24GiB总Native预留、13/16 affinity、BelowNormal、86%物理内存stop与20GiB磁盘余量；来源快照只由这一个owner构建，不再每worker重复全源hash。state区分preparedCompleted、实际组装completed/total、active groups、LOD完成字节、pilot与后续publishing/verifying，prepared100%不冒充cook complete。
+
+本轮最终四个直接相关contract文件28 tests，0 fail/cancel/skip，36.48s（`logs/assembly-concentrated-final.log`）；包括真实2 Native工作重叠且与串行pack逐字节一致、scheduler ordered结果/commit上限/失败drain、pilot输入预算与有效产物复用、缓存action消失禁止低预算重建。先前3项Range测试Windows启动码0xC0000142的失败原日志保留；同一冻结Native binary本轮三项全部通过，不据此捏造OS根因修复。syntax和`git diff --check`通过。无TS/WGSL/C++修改，不为本轮重建全Renderer或运行GPU/FPS。
+
+完整任务PID27220于11:53启动，首先新鲜校验source，之后认证全部checkpoint/action metadata。11:56已完成source校验、进入metadata阶段；此时没有宣称pilot、最终pack或完整Zorah通过。pilot最多256MiB LOD/10分钟，生成的CAS产物留给同一完整组装，按实测选择1/2并发。profile只能给Native+CAS阶段观测估计，物化/发布/独立最终全页验证仍待实际完成，不给整流程固定结束时间。实际结果以该run的status、原日志与最终verification为准；旧cooked完整包48,816,885,070B仍保留，95,188,880,132B canonical和79,423,979,724B LOD是本轮中间产物，不冒称最终包大小。
+
+### 25.1 撤销后的恢复与续跑（2026-11-05 下午）
+
+用户确认误撤销了上午未提交的改动；15:30 的启动在 producer 文件身份检查处因 checkpoint 模块缺失退出，未启动 Native assembly。该次失败和之前停止于 681/3152 的状态均保留，没有删除已完成 CAS。按原操作记录恢复 store 元数据接口、完整 checkpoint 校验、唯一 geometry assembler、bounded scheduler、官方 Range CLI 与对应测试；没有重写 Native 算法、改 producer binary 或降低最终验证要求。
+
+恢复后同四个 contract 文件重新运行 28/28 通过，0 fail/cancel/skip，35.23s；新日志为 `.local/zorah-capacity-fix-20261104/logs/restored-assembly-tests-20261105.log`。测试重新覆盖双 Native 任务重叠与串行产物字节一致、损坏输入、源身份、取消重试、内存预留与缓存消失拒绝重建。未改 TS/WGSL/C++，未运行全 Renderer/GPU 验证。
+
+本地恢复入口保留已有通过资格的 1/2-worker pilot 作为最多 2 个并行任务的配置依据，不用已缓存的四个 pilot action 再做冷吞吐比较；这不是新的性能测量。仍受 24GiB 总 Native 预留、13/16 affinity、BelowNormal、整机内存和磁盘余量保护；`retainedCompleted` 区分此前保留的任务数与本进程重新认证的完成数。完整源重新认证、消费 LOD 与已有 pack 校验、发布及独立全页验证仍执行；完整任务完成与 ETA 仅由实际运行结果决定。
+
+20:15 用户明确要求闲置电脑期间提高并发，按约 80% 逻辑 CPU 上限运行。旧进程于 3083/3152 时通过 STOP 主动取消并排空在途 Native；该次 AbortError 属于配置切换取消，原状态与 CAS 保留。仅将本地启动配置改为最多 13 个独立组装任务、Normal priority 与原有 13/16 affinity；24GiB 总 Native 预留、单进程上界和整机保护继续约束实际准入。Native `WritePack` 内部仍单线程，没有改算法、binary、recipe 或生产模块；不将亲和性/任务数上限冒称实际 80% CPU 利用率或已证实提速。续跑仍从新鲜源/检查点及已有 action 输出认证开始，保留全部已提交缓存与最终发布/验证。此配置修改只做脚本语法/参数检查，不重复已通过的算法测试；实际加速程度与完成情况以新运行观测为准。
+
+
+<a id="offline-parallel-publication-execution"></a>
+## 26. 发布与最终校验并行闭包（2026-11-05 夜间）
+
+完整Zorah的3152/3152组装已完成；geometry-cook.json/source-map.json于20:46写出，旧PID29912进入publishing。用户21:17再次指出后续串行：assemblyConcurrency只约束Native assembly，compileAssetRelease仍逐页await“scratch→put→hash/copy/fsync”，verifyAssetRelease逐blob随机读且重复整shard哈希，accounting和最终解码也都串行。现场6/15秒短采样分别约1.4/15.1MiB读取、0.69/7.57MiB写入，CPU时间很少；这些短窗口不是完整阶段吞吐，也不能据它们线性给全场ETA。发布确实有IO和临时文件更新，原任务不是死进程。
+
+在隔离副本构建并核对新闭包，原任务继续运行至切换前。只改离线工程调度/数据来源：持久Native pack的build-scoped CAS slice→有界并行shard copy→单遍每shard且逐block完整SHA/ownership校验→原子root；putBytes保留CAS落盘完整性。最终完整统计和验证按独立Geometry Product分给最多13个真正Worker，完整WASM解码、Query、resident attributes、每个source leaf的唯一/完整覆盖及全局placement/stable IDs均保留。具体owner与Cost Card见[设计§22](../design/eengine-offline-asset-compiler-2026-11.md#offline-parallel-publication)，来源映射见[本地账本](../porting/renderer.md#offline-parallel-publication-local)。没有改C++/WGSL/TS、cooker binary、codec/profile或质量范围。
+
+readAssembledOfflineGeometry共享唯一分组/字典/placement逻辑，从已完成receipt和producer JSON恢复发布输入，不再回到Native assembly或重验全部canonical/LOD payload。source、tool、recipe、task顺序/完整覆盖、材质slot、pack字典和source-map仍核对；pack内容在发布实际消费时认证。新本地resume-publication入口仅接收已停止且完全组装的run；保留3152完成数、原CAS、旧partial和失败日志，配置4路I/O与最多13CPU workers、13/16 affinity、Normal priority、86%整机内存和20GiB磁盘余量保护，source/producer复核仍在唯一root提交前。
+
+验证：既有store/checkpoint/semantic/Range与新增发布并行合计34个唯一测试，另2个planner/physical-layout测试，共36项相关用例已分别通过。新6项覆盖1/4并发发布全部runtime文件字节一致、durable slice与独立blob的release字节一致、篡改parent payload拒绝并保留旧root、13个真实线程与原串行WASM/resident/Query/leaf/placement结果一致、完整统计串并行一致、worker取消/排空/retry、跨4MiB窗口、已组装恢复字典一致与篡改/缺placement拒绝。原始集中日志publication-concentrated-candidate.log保留33/34及隔离junction下vendor路径断言失败；该原断言未放宽，使用--preserve-symlinks单独重跑原六live streams用例1/1通过。新13线程/窗口用例6/6见publication-13worker-final.log，planner 2/2见publication-planner-final.log。最初candidate路径/参数错误及修复前失败也保留，不能把它们追认为通过。
+
+语法、集中架构review与直接链接核对按最终部署代码完成；没有重建全Renderer或运行GPU/FPS。小输入通过不代表完整Zorah发布/统计/最终验证已完成；真实当前状态只由run/status.json、阶段进度和logs/full-verification.json记录。发布阶段现在明确区分pack认证/页范围登记、实际shard bytesWritten、物理closure校验与CPU统计/解码进度，不能用页范围登记或assembly100%冒称cook complete。
+
+
+### 26.1 完整 Zorah 发布结果（2026-11-06）
+
+本次 publication-only 恢复进程于 2026-11-05 22:35 启动，2026-11-06 02:13:34 完成，约 3 小时 38 分钟；不含此前 Native 前处理、组装和旧发布尝试。3152/3152 Geometry Products、254235 页、19055 个实例、141 个 cell 全部完成。最终 WASM 解码、Query/resident 检查、1627207159 个源叶三角形完整覆盖及全局 placement/stable IDs 通过；accounting 与最终校验各实际使用过 13 个 Worker。原件为 `.local/zorah-capacity-fix-20261104/status.json`、`logs/full-verification.json` 与 `logs/publication-20261105-223521.out.log`。
+
+Release ID 为 `4040a784928c4ae97acd3cf53510cf69510ec19f6595f0c032c57d97474999a0`。最终运行闭包为 42681354305 B（约 39.75 GiB）：2571 个 shard 共 42633707729 B、256 个 locator 共 47599944 B、root 46632 B；共 2828 个运行文件、521293 个去重内容块。几何/Query 页范围登记的实际编码字节为 42049877297 B，不能把旧 compressedPageBytes 指标当成 G+Q 总量。报告、Native pack、CAS、canonical/LOD 中间产物不是运行依赖。
+
+此次完整运行证明发布与数据校验完成，不构成净提速或 GPU 画质/工作集资格。Model/Instance/Cell 等小产品写 CAS 的循环仍串行，曾造成长时间等待，不能称所有发布阶段均已并行。`qualityEvaluated=false`；没有重跑全 Renderer、场景加载/画面或 FPS 验证。
+
+合并验证（2026-11-06）：拉取远端 master `5f977cc0` 后，cook 代码逐文件恢复；唯一冲突为来源账本的并行追加，保留两边记录。使用与完整 Zorah 相同且 SHA 已核对的冻结 Native 程序，store/checkpoint/publication/semantic/Range 五个 contract 文件共 34/34 通过，0 fail/cancel/skip，46.47s；日志 `.local/git-sync-2026-11-06T01-16-18-928Z/merged-cook-tests-frozen-native.log`。首轮误用默认目录旧 Native，因不支持 `--domain-bytes` 失败，原日志保留为 `merged-cook-tests.log`，未修改断言或 production 行为规避。远端未更改资产/加载器及 Native 源码，本轮未重建或重新验证其无关 Renderer/GPU 改动。

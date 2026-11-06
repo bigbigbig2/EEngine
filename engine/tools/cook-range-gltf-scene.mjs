@@ -1,8 +1,8 @@
-import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rename, stat } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readOfflineCatalog } from "./offline-asset-catalog.mjs";
-import { compileOfflineGeometry } from "./compile-offline-geometry.mjs";
+import { compileOfflineGeometry, prepareOfflineGeometry } from "./compile-offline-geometry.mjs";
 import { canonicalJson, hashFile } from "./asset-compiler-store.mjs";
 import { writeAssetSizeReport } from "./asset-size-accounting.mjs";
 import { compileAssetRelease } from "./compile-asset-release.mjs";
@@ -15,6 +15,8 @@ async function atomicJson(path, value) {
 }
 
 export async function cookRangeScene(options) {
+  if (options.checkpoint && options.prepareCheckpoint)
+    throw new Error("Choose checkpoint assembly or preparation, not both");
   const input = resolve(options.input),
     output = resolve(options.output);
   await mkdir(output, { recursive: true });
@@ -34,6 +36,12 @@ export async function cookRangeScene(options) {
   } else if (mesh !== undefined) mesh = Number(mesh);
   if (mesh !== undefined && (!Number.isSafeInteger(mesh) || !meshes.includes(mesh)))
     throw new Error("Invalid mesh selection");
+  if (options.prepareCheckpoint) {
+    const checkpoint = await prepareOfflineGeometry({ ...options, input, output, catalog, mesh });
+    const path = resolve(options.prepareCheckpoint);
+    await atomicJson(path, checkpoint);
+    return { phase: "prepared", checkpoint: path, tasks: checkpoint.tasks.length, checkpointHash: checkpoint.checkpointHash };
+  }
   const compiled = await compileOfflineGeometry({ ...options, input, output, catalog, mesh });
   const tasks = catalog.tasks.filter((task) => mesh === undefined || task.mesh === mesh);
   const source = {
@@ -87,7 +95,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const [input, output, ...args] = process.argv.slice(2);
   if (!input || !output)
     throw new Error(
-      "Usage: node cook-range-gltf-scene.mjs <scene.gltf> <output> [--mesh largest|index] [--memory-gib N] [--domain-gib N]"
+      "Usage: node cook-range-gltf-scene.mjs <scene.gltf> <output> [--mesh largest|index] [--memory-gib N] [--domain-gib N] [--cas directory] [--prepare-checkpoint file | --checkpoint file]"
     );
   const options = { input, output };
   for (let index = 0; index < args.length; index++) {
@@ -97,6 +105,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (option === "--mesh") options.mesh = value;
     else if (option === "--memory-gib") options.memoryLimit = Number(value) * GiB;
     else if (option === "--domain-gib") options.domainCapacityBytes = Number(value) * GiB;
+    else if (option === "--prepare-checkpoint") options.prepareCheckpoint = value;
+    else if (option === "--cas") options.cas = resolve(value);
+    else if (option === "--assembly-workers") options.assemblyConcurrency = Number(value);
+    else if (option === "--assembly-memory-gib") options.assemblyMemoryBudget = Number(value) * GiB;
+    else if (option === "--checkpoint") {
+      if ((await stat(resolve(value))).size > 64 * 1024 ** 2) throw new Error("Geometry checkpoint exceeds 64MiB admission");
+      options.checkpoint = JSON.parse(await readFile(resolve(value), "utf8"));
+    }
     else if (option === "--trace") options.trace = JSON.parse(await readFile(resolve(value), "utf8"));
     else if (option === "--layout") options.layout = value;
     else throw new Error(`Unknown option ${option}`);

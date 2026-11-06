@@ -1,116 +1,22 @@
-import assert from "node:assert/strict";
-import { open, readFile } from "node:fs/promises";
-import { resolve, join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
-import { zstdDecompressSync } from "node:zlib";
-import { verifyAssetRelease } from "./asset-package-planner.mjs";
-import {
-  openOegPackV5,
-  MemoryRangeReadablePackV5,
-  decodeOegPackPageV5
-} from "../.test-dist/assets/OegPackV5.js";
-import { descriptorFromOegPack } from "../.test-dist/assets/geometry-product/OegPackProductProvider.js";
-import { prepareProductResidentAttributes } from "../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js";
-import {
-  geometryQueryIndex,
-  verifyGeometryQueryPage,
-  decodeGeometryQueryPage,
-  geometryQueryClusterGroup,
-  geometryQueryPrimitiveIdentity
-} from "../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
-import { readInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
+import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { zstdDecompressSync } from 'node:zlib';
+import { verifyAssetRelease } from './asset-package-planner.mjs';
+import { runGeometryWorkers, offlineWorkerCount } from './offline-geometry-worker-pool.mjs';
+import { readReleaseExtent } from './offline-release-reader.mjs';
+import { readInstanceProduct } from '../.test-dist/assets/InstanceProduct.js';
 
-const directory = resolve(process.argv[2] ?? ".local/validation/asset-release-gpu");
-const { root, rows } = await verifyAssetRelease(directory),
-  entries = new Map(rows.map((row) => [row.id, row]));
-const read = async (id, max = 64 * 1024 ** 2) => {
-  const row = entries.get(id);
-  if (!row || row.bytes > max) throw new Error("Verification blob capacity/membership failure");
-  const file = await open(join(directory, row.uri), "r");
-  try {
-    const bytes = new Uint8Array(row.bytes);
-    let used = 0;
-    while (used < bytes.length) {
-      const result = await file.read(bytes, used, bytes.length - used, Number(BigInt(row.offset)) + used);
-      if (!result.bytesRead) throw new Error("Verification EOF");
-      used += result.bytesRead;
-    }
-    return bytes;
-  } finally {
-    await file.close();
-  }
-};
-const json = async (id) => JSON.parse(new TextDecoder().decode(await read(id, 8 * 1024 ** 2)));
-const originalFetch = globalThis.fetch,
-  vendor = fileURLToPath(new URL("../.test-dist/assets/codec/vendor/geometry-zstd/", import.meta.url));
-globalThis.fetch = async (input, init) => {
-  if (input instanceof URL && input.protocol === "file:") {
-    const child = relative(vendor, fileURLToPath(input));
-    if (!["source.json", "geometry_zstd.wasm"].includes(child))
-      throw new Error("Node decoder resource outside pinned vendor");
-    return new Response(await readFile(input));
-  }
-  return originalFetch(input, init);
-};
-const counts = {
-  geometryProducts: 0,
-  pages: 0,
-  decodedGeometryBytes: 0,
-  decodedQueryBytes: 0,
-  leafTriangles: 0,
-  exactBytes: 0,
-  imageItems: 0,
-  instances: 0,
-  cells: 0
-};
-try {
-  const scene = await json(root.scene),
-    stableIds = new Set();
-  for (const row of rows.filter((row) => row.kind === "geometry-product")) {
-    const product = await json(row.id),
-      pack = await openOegPackV5(new MemoryRangeReadablePackV5(await read(product.metadata)));
-    assert.equal(product.productId, pack.header.productId);
-    const descriptor = descriptorFromOegPack(pack),
-      index = geometryQueryIndex(descriptor);
-    const leafCoverage = pack.assets.map((asset) => new Uint8Array(asset.sourceTriangleCount));
-    for (let pageId = 0; pageId < pack.pages.length; pageId++) {
-      const entry = pack.pages[pageId],
-        refs = product.pages[pageId];
-      const decoded = await decodeOegPackPageV5(
-        pageId,
-        await read(refs.geometry, 512 * 1024),
-        await read(refs.query, 512 * 1024),
-        entry,
-        pack.groups,
-        pack.vertexFormats,
-        true
-      );
-      await verifyGeometryQueryPage(descriptor, pageId, decoded.queryBytes);
-      prepareProductResidentAttributes(descriptor, pageId, decoded.bytes.buffer, decoded.queryBytes);
-      const page = decodeGeometryQueryPage(descriptor, pageId, decoded.queryBytes);
-      for (let record = 0; record < page.clusterCount; record++) {
-        const cluster = page.view.getUint32(64 + record * 20, true);
-        if (index.view.getUint32(index.clusters + cluster * 8, true) !== 0xffffffff) continue;
-        const group = geometryQueryClusterGroup(index, cluster),
-          owner = index.view.getUint32(index.groups + group * 64 + 4, true);
-        const triangles = index.view.getUint32(index.clusters + cluster * 8 + 4, true) & 65535;
-        for (let triangle = 0; triangle < triangles; triangle++) {
-          const source = geometryQueryPrimitiveIdentity(page, cluster, triangle);
-          assert.equal(leafCoverage[owner][source], 0, "duplicate source primitive");
-          leafCoverage[owner][source] = 1;
-          counts.leafTriangles++;
-        }
-      }
-      counts.pages++;
-      counts.decodedGeometryBytes += decoded.bytes.length;
-      counts.decodedQueryBytes += decoded.queryBytes.byteLength;
-    }
-    assert.ok(
-      leafCoverage.every((values) => values.every((value) => value === 1)),
-      "complete source leaf primitive bijection"
-    );
-    counts.geometryProducts++;
-  }
+export async function verifyOfflineScene(directory, { workers, ioConcurrency = 4, onProgress, signal } = {}) {
+  directory = resolve(directory);
+  const { root, rows } = await verifyAssetRelease(directory, null, signal, { ioConcurrency, onProgress });
+  const entries = new Map(rows.map(row => [row.id, row]));
+  const read = (id, max = 64 * 1024 ** 2) => readReleaseExtent(directory, entries.get(id), max, signal);
+  const json = async id => JSON.parse(new TextDecoder().decode(await read(id, 8 * 1024 ** 2)));
+  const counts = { geometryProducts: 0, pages: 0, decodedGeometryBytes: 0, decodedQueryBytes: 0, leafTriangles: 0, exactBytes: 0, imageItems: 0, instances: 0, cells: 0 };
+  const scene = await json(root.scene), stableIds = new Set();
+  const results = await runGeometryWorkers(directory, rows, { workers, mode: 'verify', signal, onProgress });
+  for (const result of results) for (const [key, value] of Object.entries(result)) counts[key] += value;
   for (const row of rows.filter((row) => row.kind === "image-product")) {
     const product = await json(row.id);
     for (const item of product.items) {
@@ -142,20 +48,22 @@ try {
     }
   assert.equal(counts.instances, scene.placements);
   assert.equal(counts.cells, scene.cellCount);
-  console.log(
-    JSON.stringify(
-      {
-        releaseId: root.releaseId,
-        source: scene.source,
-        qualityEvaluated: root.qualityEvaluated,
-        ...counts,
-        contract:
-          "All release blobs + all geometry/query pages through pinned WASM and resident validation; complete source leaf and placement coverage"
-      },
-      null,
-      2
-    )
-  );
-} finally {
-  globalThis.fetch = originalFetch;
+
+  return {
+    releaseId: root.releaseId, source: scene.source, qualityEvaluated: root.qualityEvaluated, ...counts,
+    contract: 'All release blobs + all geometry/query pages through pinned WASM and resident validation; complete source leaf and placement coverage'
+  };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const args = process.argv.slice(2), directory = args.shift() ?? '.local/validation/asset-release-gpu';
+  const options = {};
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--workers') options.workers = offlineWorkerCount(args[++i]);
+    else if (args[i] === '--io-workers') options.ioConcurrency = Number(args[++i]);
+    else if (args[i] === '--progress') options.onProgress = event => process.stderr.write(JSON.stringify(event) + '\n');
+    else throw new Error('Unknown verification option ' + args[i]);
+  }
+  try { console.log(JSON.stringify(await verifyOfflineScene(directory, options), null, 2)); }
+  catch (error) { console.error(error); process.exitCode = 1; }
 }

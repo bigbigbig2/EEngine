@@ -6,6 +6,10 @@ verifies:
     - engine/tools/cook-offline-scene.mjs
     - engine/tools/cook-range-gltf-scene.mjs
     - engine/tools/offline-asset-catalog.mjs
+    - engine/tools/compile-offline-geometry.mjs
+    - engine/tools/offline-geometry-checkpoint.mjs
+    - engine/tools/offline-assembly-scheduler.mjs
+    - engine/tools/asset-compiler-store.mjs
     - engine/tools/asset-core/src/import/GltfImporter.cpp
     - engine/tools/asset-core/src/geometry/CanonicalGeometry.cpp
     - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
@@ -46,6 +50,19 @@ verifies:
     - engine/src/gpu/GpuRenderWorld.ts
     - engine/src/gpu/GeometryProductMultiRuntime.ts
     - engine/src/render/pipeline/RendererCore.ts
+    - engine/tools/asset-release-accounting.mjs
+    - engine/tools/asset-size-accounting.mjs
+    - engine/tools/verify-offline-scene.mjs
+    - engine/tools/offline-work.mjs
+    - engine/tools/offline-release-verifier.mjs
+    - engine/tools/offline-release-reader.mjs
+    - engine/tools/offline-geometry-verifier.mjs
+    - engine/tools/offline-geometry-inspector.mjs
+    - engine/tools/offline-geometry-worker-pool.mjs
+    - engine/tools/offline-geometry-verify-worker.mjs
+    - engine/tools/offline-geometry-products.mjs
+    - engine/tools/offline-assembled-geometry.mjs
+    - engine/tests/contract/offline-publication-concurrency.test.mjs
 ---
 
 # EEngine Offline Asset Compiler：Exact 优先的统一资产编译与发布
@@ -423,3 +440,34 @@ Cooked preparation按最多16个任务/8MiB估算工作集合并跨Product Worke
 Renderer仅在真实candidate descriptor/layout已成立后，并行启动material、必要view/VSM/AO及SSSR准备；不以未入驻Product发布GPU候选。所有activation页、mandatory textures与native program ready后才commit。纹理bootstrap最多16次record共用既有command，scratch不足先drain重试，最终publication前排空；不得删除fence或将未完成mapping提前公开。销毁先abort未提交world/image事务，再销毁GPU owners。
 
 初次admission区分metadata-ready与activation-ready：前者只允许生成真实material/layout和启动异步编译，不允许消费GPU页。GpuRenderWorld延迟获取geometry bindings和实例化，直到完整content及native准备成功后的command finish；等待期间仍服务原有capacity事务，不排到自身publication tail后。后续revision必须等activation成功才替换旧part，失败/取消先drain再归还源与allocation。实际完成范围、成本与残余关键路径只见[执行§23](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#startup-results)。不进入GI算法/BVH专项。
+
+<a id="prepared-assembly-contract"></a>
+## 21. 准备检查点与直接组装（2026-11-05）
+
+离线闭包分为 `prepareOfflineGeometry` → v1 preparation checkpoint → `assembleOfflineGeometry`，普通 `compileOfflineGeometry` 继续组合这两个阶段的唯一 import/LOD 与 prototype assembler。检查点绑定完整 `sourceSnapshot`、Native cooker SHA-256、按 catalog 顺序的全部 task、canonical/LOD action key 与 output 身份。只允许完整准备覆盖；组装不能回退为重新 import/LOD。对应实现为 [checkpoint](../../engine/tools/offline-geometry-checkpoint.mjs) 和 [compiler](../../engine/tools/compile-offline-geometry.mjs)，验证见[执行§25](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#prepared-assembly-repair)。
+
+新进程仍须获得新鲜完整 source snapshot，并保留组装结束及发布前的 source recheck。恢复阶段只校验 action 元数据的 receipt hash、ActionKey、原生 producer、精确 recipe、task 顺序/完整性与 canonical→LOD 依赖。Canonical payload 无组装 consumer，不读取；LOD 在真正被未命中 assembly action 消费时完整 SHA-256 校验。命中已组装 pack 由既有 store 校验其输出。最终 release 全页 Geometry/Query/leaf/placement 验证不删减；checkpoint 内容哈希不冒充 payload 校验或来源 adoption 证据。
+
+Native DomainReader 以只读 `ifstream` 消费同一 CAS 文件系统的 LOD hard link，删除 work 只移除临时链接，避免全量输入副本；分组、72B canonical、LOD、Query、pages、数值和容量参数均不改。进度区分 metadata checkpoint、实际 LOD 校验字节和已完成 prototype，不将 prepared task 100% 称为整场发布完成。
+
+Cost Card：记所有 task 的 canonical/LOD 字节总和为 C/L，checkpoint/action metadata 为 M。旧恢复前段重算 source semantic input，并进行约 2(C+L) 的缓存 SHA 读取；直接组装前段为 O(M) 元数据，未命中组装产物才需实际 LOD 校验，读取上界 L，Native 消费上界另计 L。临时 domain 副本的最多 L 读取及 L 写入删除。source identity/recheck、pack/CAS/materialization、发布与独立最终验证仍按实际闭包计费，不能从该局部修复声称全流程只需 M 字节或几分钟完成。0/50% 完成的 checkpoint 均拒绝，不以缺任务换成本；完整准备才适用恢复。元数据成本须低于省去的扫描才有收益。GPU bytes/ALU/samples/dispatch 增量为0，无 runtime hot-path/history/cache 新税，无新增压缩或降质算法。大模型真实总时间资格仍见执行记录。
+
+独立prototype组装通过 `offline-assembly-scheduler.mjs` 有界并发，结果按原group顺序合并，commit容量按已记录的LOD producer峰值与输入字节保守预留，上界仍为调用者Native limit；总预留另受assemblyMemoryBudget约束，并在82%整机目标下准入。一个任务失败时取消并排空兄弟任务，已提交CAS action保留、最终场景不提前发布。已存在assembly action只按256MiB以内的校验读取工作预留，所有pack仍完整认证；该action若在准入后消失则拒绝回退大规模重建。Native `WritePack`内部仍单线程，不伪称`--threads`已经并行化其page循环。
+
+可选pilot只消费本轮真正需要的四个相近规模group，LOD输入合计不超过256MiB，期限10分钟；1/2并发各处理两个group，产物直接进入同一CAS并由本轮继续使用。缓存命中不能资格化冷工作吞吐；两并发实测字节吞吐至少提升10%才选择2，否则选1。0%收益保留1，接近50/100%收益只依实际观测选择，最大CPU理想加速2倍不当保证。线程亲和性13/16是上限，不能将它当作整流程CPU利用率目标。pilot不替代全量正确性、同条件P50/P95或物化/发布/最终验证成本测量。
+
+
+<a id="offline-parallel-publication"></a>
+## 22. 有界发布与独立产品校验（2026-11-05）
+
+Native geometry assembly、发布 I/O 和解码/统计是三个独立执行域。发布读写以 publicationConcurrency（默认4，允许1～13）控制；完整 geometry 统计与最终 WASM/resident 校验由最多13个真正的 Node Worker 按独立 Geometry Product 执行。一个产品的全部页和 source leaf coverage 留在同一 worker，跨产品只按原顺序合并整数统计；实例 stable ID/coverage 仍由唯一主线程全局核对。最终 root 仍只在完整物理/typed closure 校验、source snapshot 与 producer identity 复核之后原子切换，不增加临时可见 release 或并行 root writer。
+
+已生成 Native pack 本身是持久 CAS blob。AssetCompilerStore.admitPackedSource 完整认证其 SHA/extent 后，registerSlice 只登记有界的 build-scoped 页范围，blobSource 为实际 shard consumer 提供范围；不把该登记当成页内容校验。每个 slice 在拷入最终 shard 时独立核对长度与 SHA，发布前再次验证每个 block hash、shard ownership 与 typed dependencies。页不再经过“临时独立文件→独立CAS文件→重新合并shard”；metadata/material/model 等小产品通过 putBytes 直接写一个pending CAS文件，保留读回校验、fsync、原子提交、取消与拒腐败语义。普通大文件 put 和既有 action receipt/recipe/key 不变，slice 不是持久 CAS locator，也不新增全局信任缓存；构建/发布期间不进行CAS GC。
+
+物理校验的唯一 owner 是 [offline-release-verifier](../../engine/tools/offline-release-verifier.mjs)：按 shard 范围排序，先拒绝重叠、缺口、未拥有尾部与不一致extent，然后顺序读取一次，同步计算每个逻辑block与整shard哈希。保留全部原 typed schema/dependency 检查。打包和物理校验使用有界异步 I/O；CPU Worker 运行原完整 [Geometry verifier](../../engine/tools/offline-geometry-verifier.mjs) 和 [accounting inspector](../../engine/tools/offline-geometry-inspector.mjs)，不是用 Promise 并发冒充CPU并行。每worker仅保留最多128MiB的4MiB编码窗口；不因只需少量页而读取整pack或无上限缓存。CPU worker的512MiB JS heap limit不冒称覆盖WASM/ArrayBuffer RSS，整机内存保护仍保留。
+
+完整组装后的恢复使用 [assembled reader](../../engine/tools/offline-assembled-geometry.mjs)，共享原 [分组/产品/placement owner](../../engine/tools/offline-geometry-products.mjs)。先认证 fresh source/tool/preparation checkpoint、每个 assembly receipt/recipe、prototype JSON、完整 task/材质/placement 对应，再恢复发布所需字典；不执行Native import/LOD/assembly，也不依赖序列化的隐式全局状态。pack payload在真正被发布消费时完整认证。恢复文件不能删掉输入、降低容量或缩小场景来通过。
+
+Cost Card：N为逻辑页数，L为G/Q编码字节，P为已有Native pack字节。Zorah当前记录N=254235，L=42049877297B，2N=508470次逻辑页入库调用；独立页物理文件数受去重影响，不能把调用数当文件数。删除全部逐页scratch写入及最多L的独立页CAS副本；0/50/100%页CAS已命中时，分别最多省去L/0.5L/0的新增CAS payload写入，三种情况都省去L的scratch写入。父pack认证仍读P，最终shard payload读写L和所有必需SHA/解码/coverage保留；发布前检查由多次随机block读取改为每shard一次完整顺序读取，同时维护所有block/whole哈希。同步次数从逐个新页文件转为既有durable pack与最终shard/metadata，不通过删持久化保证获得收益。
+
+新增内存为O(unique page references)元数据（最多100万条）和最多4路有界shard读写buffer（每路4MiB），另有每CPU worker最多128MiB编码窗口与其原完整decoder/coverage工作集；本模型最大primitive约3205万source triangles。新调度不保证CPU保持80%，I/O并发不等于吞吐提升。GPU bytes/ALU/samples/dispatch/submit新增为0；Native压缩、布局、Query/数值和runtime ABI不变。实际完整Zorah耗时、峰值与完成资格只读[执行§26](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-parallel-publication-execution)，不以小输入或开启13 workers冒称净提速。
