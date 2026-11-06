@@ -69,7 +69,7 @@ const scenarios = args.includes("--load-only")
   ? []
   : option(
       "scenarios",
-      "normal-1,normal-2,normal-3,coarse,full,no-vsm,pcf-1,no-fsr,scale-75,scale-50,ao-on,bloom-on,baseline-repeat"
+      "normal-1,normal-2,normal-3,coarse,full,no-vsm,vsm-quality,no-fsr,scale-75,scale-50,ao-on,bloom-on,baseline-repeat"
     )
       .split(",")
       .filter(Boolean);
@@ -536,7 +536,7 @@ try {
         "full",
         "counters",
         "no-vsm",
-        "pcf-1",
+        "vsm-quality",
         "no-fsr",
         "scale-75",
         "scale-50",
@@ -556,8 +556,8 @@ try {
       ...(name === "bloom-on" ? { bloom: true } : {})
     });
     await run.page.evaluate(
-      (filterMode) => window.rendererDevTools.setVsm({ filterMode }),
-      name === "pcf-1" ? "point" : (report.load.report.renderState.vsmSettings?.filterMode ?? "stable-pcf")
+      (quality) => window.rendererDevTools.setVsm({ quality }),
+      name === "vsm-quality" ? "quality" : (report.load.report.renderState.vsmSettings?.quality ?? "fast")
     );
     await run.page.evaluate(() => window.rendererDevTools.select({ enabled: false }));
     const beforeFrame = await run.page.evaluate(() => window.rendererDevTools.status().frame);

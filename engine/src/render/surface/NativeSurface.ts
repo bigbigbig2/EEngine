@@ -234,15 +234,30 @@ export class NativeSurface {
       format: "depth32float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
     });
-    const sampler = this.device.createSampler({ label: "NativeSurface/VSM point sampler" });
+    const sampler = this.device.createSampler({
+      label: "NativeSurface/VSM hardware comparison",
+      compare: "greater-equal", minFilter: "linear", magFilter: "linear"
+    });
+    const spatial = this.device.createTexture({
+      label: "NativeSurface/disabled VSM spatial", size: [1, 1], format: "rgba32uint",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    const lowVisibility = this.device.createTexture({
+      label: "NativeSurface/disabled VSM visibility", size: [1, 1], format: "r8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
     this.neutralBuffers = [shadowConstants];
     this.neutralBuffers.forEach((buffer) => this.track(buffer, "buffer", buffer.size));
     this.track(shadowVisibility, "texture", 4);
-    this.neutralTextures = [shadowVisibility];
+    this.neutralTextures = [shadowVisibility, spatial, lowVisibility];
+    this.track(spatial, "texture", 16);
+    this.track(lowVisibility, "texture", 1);
     this.neutralEntries = [
       { binding: 8, resource: { buffer: shadowConstants } },
       { binding: 10, resource: createNativeTextureView(shadowVisibility) },
-      { binding: 16, resource: sampler }
+      { binding: 16, resource: sampler },
+      { binding: 18, resource: createNativeTextureView(spatial) },
+      { binding: 19, resource: createNativeTextureView(lowVisibility) }
     ];
     return this.neutralEntries;
   }
@@ -313,7 +328,7 @@ export class NativeSurface {
     let total =
       this.neutralBuffers.reduce((total, buffer) => total + buffer.size, 0) +
       (this.neutralSourceBuffers?.reduce((sum, buffer) => sum + buffer.size, 0) ?? 0) +
-      (this.neutralEntries === null ? 0 : 4) +
+      (this.neutralEntries === null ? 0 : 21) +
       (this.neutralEnvironmentTexture === null ? 0 : 8);
     for (const allocation of allocations) {
       total += allocation.width * allocation.height * Number(allocation.ownedHdr !== null) * 8;

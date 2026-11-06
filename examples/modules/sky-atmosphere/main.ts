@@ -209,7 +209,6 @@ function wireControls(): void {
   bindRange("sun-elevation", sceneState, "sunElevation", 1);
   bindRange("sun", sceneState, "sunScale");
   bindRange("sky", sceneState, "skyScale");
-  bindVsmRange("vsm-radius", "filterRadiusTexels");
   bindVsmRange("vsm-depth-bias", "depthBiasTexels");
   bindVsmRange("vsm-angular-bias", "angularBiasTexels");
   bindVsmRange("vsm-coverage", "clipExtentScale");
@@ -227,9 +226,8 @@ function wireControls(): void {
   });
   ui.onChange("fsr3", () => setQuality("antiAliasing", ui.flag("fsr3")));
   ui.onChange("jitter", () => setQuality("cameraJitter", ui.flag("jitter")));
-  ui.watch("vsm-radius", () => ui.disable("vsm-radius", renderer?.vsmSettings.filterMode !== "soft-pcss"));
-  ui.onChange("vsm-filter", () => {
-    vsmState.filterMode = ui.value("vsm-filter") as VsmSettings["filterMode"];
+  ui.onChange("vsm-quality", () => {
+    vsmState.quality = ui.value("vsm-quality") as VsmSettings["quality"];
     syncRendererSettings();
   });
   ui.onChange("vsm-debug-view", () => {
@@ -289,7 +287,6 @@ function wireControls(): void {
 
 function syncVsmInputs(): void {
   for (const [id, value, digits] of [
-    ["vsm-radius", vsmState.filterRadiusTexels, 2],
     ["vsm-depth-bias", vsmState.depthBiasTexels, 2],
     ["vsm-angular-bias", vsmState.angularBiasTexels, 2],
     ["vsm-coverage", vsmState.clipExtentScale, 2]
@@ -297,7 +294,7 @@ function syncVsmInputs(): void {
     ui.set(id, String(value));
     updateRange(id, value, digits);
   }
-  ui.set("vsm-filter", vsmState.filterMode);
+  ui.set("vsm-quality", vsmState.quality);
   ui.set("vsm-debug-view", vsmState.debugView);
 }
 

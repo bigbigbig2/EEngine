@@ -1,3 +1,4 @@
+import { VSM_RECONSTRUCTION_WGSL } from "./vsm_reconstruction.js";
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
@@ -24,8 +25,8 @@ import {
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
 } from "../gpu/FinalPixelAbi.js";
 import { nativeTemporalSeedWgsl, nativeResponseWgsl } from "./native_temporal_seed.js";
-import type { VsmFilterMode } from "../gpu/GpuVsmFilterAbi.js";
-import { vsmSamplingWgsl, vsmFilterNoiseWgsl } from "./vsm_sampling.js";
+import type { VsmQuality } from "../gpu/GpuVsmFilterAbi.js";
+import { vsmSamplingWgsl } from "./vsm_sampling.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native_environment_brdf.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "./working_color.js";
@@ -51,7 +52,7 @@ export interface NativeSurfaceShaderProfile {
   readonly unlit: boolean;
   readonly reactive: boolean;
   readonly physicalSun?: boolean;
-  readonly vsmFilter?: VsmFilterMode;
+  readonly vsmQuality?: VsmQuality;
   readonly ambientOcclusion?: AmbientOcclusionConsumer;
   readonly costSlice?: NativeSurfaceCostSlice;
   /** Production Final Pixel profile; smaller profiles serve isolated fixtures. */
@@ -214,11 +215,14 @@ export function nativeSurfaceBindingGroups(
       texture(6, "unfilterable-float"),
       texture(7, "float"),
       uniform(8),
-      texture(10, "depth"),
+      ...((profile.vsmQuality ?? "fast") === "quality" ? [texture(10, "depth")] : []),
       ...((profile.ambientOcclusion ?? "off") === "off"
         ? []
         : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")])
     );
+    if ((profile.vsmQuality ?? "fast") === "fast") {
+      lighting.push(texture(18, "uint"), texture(19, "float"));
+    }
     if (profile.surfelGi) {
       lighting.push(texture(17, "unfilterable-float"));
     }
@@ -234,7 +238,10 @@ export function nativeSurfaceBindingGroups(
     // filtering; oct radiance keeps exact f32 interpolation and seam support.
     lighting.push({ binding: 15, visibility: COMPUTE, sampler: { type: "filtering" } });
     if (fusedSun) {
-      lighting.push(uniform(9), { binding: 16, visibility: COMPUTE, sampler: { type: "non-filtering" } });
+      lighting.push(uniform(9));
+      if ((profile.vsmQuality ?? "fast") === "quality") {
+        lighting.push({ binding: 16, visibility: COMPUTE, sampler: { type: "comparison" } });
+      }
     }
   }
   const material: GPUBindGroupLayoutEntry[] = [read(0), uniform(3), uniform(4)];
@@ -375,7 +382,8 @@ export function nativeSurfaceWgsl(
       : ""
     : /* wgsl */ `
 ${localLighting.source}
-${vsmSamplingWgsl(true, profile.vsmFilter ?? "stable-pcf")}
+${vsmSamplingWgsl(true, profile.vsmQuality ?? "fast")}
+${(profile.vsmQuality ?? "fast") === "fast" ? VSM_RECONSTRUCTION_WGSL : ""}
 ${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(costSlice === "G" || costSlice === "K") : ""}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}
@@ -390,10 +398,9 @@ ${localLighting.declarations}
 ${
   fusedSun
     ? `${profile.finalPixel ? FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL.replace("var<storage, read> lighting_directory", "var<storage, read_write> lighting_directory") : FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL}
-${vsmFilterNoiseWgsl("lighting_ranges.segments.y")}
 @group(1) @binding(8) var<uniform> vsm_constants: VsmSamplingConstants;
-@group(1) @binding(10) var vsm_atlas_depth: texture_depth_2d;
-@group(1) @binding(16) var vsm_atlas_sampler: sampler;`
+${(profile.vsmQuality ?? "fast") === "quality" ? `@group(1) @binding(10) var vsm_atlas_depth: texture_depth_2d;
+@group(1) @binding(16) var vsm_atlas_sampler: sampler_comparison;` : ""}`
     : ""
 }
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
@@ -599,6 +606,10 @@ ${materialLighting}
   if (vsm_constants.identity.z != 0u) {
     output_radiance = eengine_linear_rec709_to_rec2020(vsm_debug_color(resolved_position,
       (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u, sun_visibility));
+    ${(profile.vsmQuality ?? "fast") === "fast" ? `if (vsm_constants.identity.z == 4u) {
+      output_radiance = vec3f(textureLoad(vsm_low_visibility,
+        vec2i(min(pixel / 2u, textureDimensions(vsm_low_visibility) - vec2u(1u))), 0).x);
+    }` : ""}
   }
 `
       : "";
@@ -934,7 +945,9 @@ ${
     var incident: GpuPrimitiveTypeTable;
     incident.direction = normalize(native_physical_sun.sun_direction_world);
     incident.color = vec3f(1.0);
-    sun_visibility = vsm_sample_directional(resolved_position, face, incident, pixel);
+    sun_visibility = ${(profile.vsmQuality ?? "fast") === "fast"
+      ? "vsm_reconstruct_visibility(pixel, resolved_position, face, work.instance_slot)"
+      : "vsm_sample_directional(resolved_position, face, incident, pixel)"};
   }`
       : ""
   }

@@ -15,8 +15,8 @@ import { FRAME_GEOMETRY_MESHLET_STRIDE } from "../../.test-dist/gpu/GpuWinnerInt
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
 
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
-import { VSM_FILTER_MODES } from "../../.test-dist/gpu/GpuVsmFilterAbi.js";
-import { VSM_DEFAULT_SETTINGS, effectiveVsmFilterMode } from "../../.test-dist/render/vsm/VsmSettings.js";
+import { VSM_PROFILES } from "../../.test-dist/gpu/GpuVsmFilterAbi.js";
+import { VSM_DEFAULT_SETTINGS } from "../../.test-dist/render/vsm/VsmSettings.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
@@ -308,8 +308,7 @@ export async function authoredTexture(semantic, texel, extent = 16) {
 export async function runNativeSurfaceProductionGpuOracle(
   _device,
   productGeometry = false,
-  authoredEnvironment = false,
-  filterPerformance = false
+  authoredEnvironment = false
 ) {
   const { installDungeonGpuAudit } = await import("../../../validation/tools/dungeon-gpu-audit.mjs");
   installDungeonGpuAudit();
@@ -718,16 +717,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
     await tick();
     const first = await inspect();
-    if (filterPerformance) {
-      renderer.resize(1920, 1080);
-      camera.aspect = 1920 / 1080;
-      await tick();
-      await inspect();
-      const { compareNativeVsmFilters } = await import("./vsm-native-filter-performance.mjs");
-      return await compareNativeVsmFilters(device, actualFrame,
-        renderer.graphics.render_world.runtime(scene).nativeMaterials.active.sources,
-        renderer.graphics.appearance_programs);
-    }
+
     if (productGeometry === "multi") {
       const world = renderer.graphics.render_world.runtime(scene);
       // Exercise actual scheduler IO/staging and ordinary frame publication.
@@ -1442,14 +1432,8 @@ export async function runNativeSurfaceProductionGpuOracle(
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     buffers.push(filterReadback);
-    for (const [filterMode, temporal, radius] of [
-      ["stable-pcf", true, 1.5],
-      ["soft-pcss", true, 1.5],
-      ["point", true, 1.5],
-      ["stable-pcf", false, 1.5],
-      ["soft-pcss", false, 1.5]
-    ]) {
-      renderer.setVsmSettings({ ...VSM_DEFAULT_SETTINGS, filterMode, filterRadiusTexels: radius });
+    for (const [quality, temporal] of [["fast", true], ["quality", true], ["fast", false], ["quality", false]]) {
+      renderer.setVsmSettings({ ...VSM_DEFAULT_SETTINGS, quality });
       renderer.fsr3_enabled = temporal;
       await tick();
       const encoder = device.createCommandEncoder({ label: "oracle/VSM filter publication" });
@@ -1464,18 +1448,15 @@ export async function runNativeSurfaceProductionGpuOracle(
       await filterReadback.mapAsync(GPUMapMode.READ);
       const words = new Uint32Array(filterReadback.getMappedRange()),
         floats = new Float32Array(words.buffer);
-      const effectiveMode = effectiveVsmFilterMode(renderer.vsmSettings);
+      const effectiveMode = renderer.vsmSettings.quality;
       const publication = renderer.graphics.render_world.runtime(scene).nativeMaterials.active.publication;
       for (const program of new Set(publication.bins.map(bin => bin.programIndex))) {
         const source = publication.descriptor(program).source;
-        const begin = source.indexOf("fn vsm_sample_query(");
-        if (begin < 0) continue;
-        const body = source.slice(begin, source.indexOf("var<private> vsm_visibility_qualified", begin));
-        check(!body.includes("vsm_constants.control.z"), "Native filter remained runtime dynamic");
-        check(body.includes("vsm_search_for_blockers") === (effectiveMode === "soft-pcss"), "Wrong native filter publication");
+        check(source.includes("vsm_reconstruct_visibility") === (effectiveMode === "fast"), "Wrong fixed native quality publication");
+        check(source.includes("textureSampleCompareLevel(vsm_atlas_depth") === (effectiveMode === "quality"), "Fast retained atlas sampling");
       }
       check(
-        words[VSM_CONTROL_WORD + 2] === VSM_FILTER_MODES[effectiveMode],
+        words[VSM_CONTROL_WORD + 2] === VSM_PROFILES[effectiveMode],
         "Cached graph retained the old VSM filter mode"
       );
       check(
@@ -1485,14 +1466,13 @@ export async function runNativeSurfaceProductionGpuOracle(
       const directory = actualFrame.lightingEntries.find((entry) => entry.binding === 2).resource.buffer;
       const allocation = renderer._defaultViewState.lighting.allocations.find((value) => value.buffer === directory);
       check(allocation, "Actual Native did not consume the current lighting container");
-      check(allocation.plan.filterNoiseBytes === 0, "Retired noise segment unexpectedly allocated bytes");
+      check(allocation.plan.bytes === allocation.plan.lookupOffset + allocation.plan.lookupBytes, "Lighting directory has a retired segment");
       filterTransitions.push({
-        filterMode,
+        quality,
         effectiveMode,
-        radius,
         temporal,
         temporalEnabled: words[VSM_CONTROL_WORD + 3],
-        noiseBytes: allocation.plan.filterNoiseBytes
+        noiseBytes: 0
       });
       filterReadback.unmap();
     }
@@ -1801,5 +1781,3 @@ export async function runNativeSurfaceAuthoredIblProductionGpuOracle(device) {
 export async function runNativeSurfaceMultiProductProductionGpuOracle(device) {
   return runNativeSurfaceProductionGpuOracle(device, "multi");
 }
-
-export const runVsmFilterPerformanceGpuOracle = (device) => runNativeSurfaceProductionGpuOracle(device, false, false, true);

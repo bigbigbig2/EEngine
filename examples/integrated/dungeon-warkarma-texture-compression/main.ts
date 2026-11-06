@@ -623,7 +623,7 @@ function refreshDetails(): void {
     clips: String(vsm?.clipLevels ?? 0),
     page: vsm ? `${vsm.pageSize} px + ${vsm.border} px border` : "--",
     slots: String(vsm?.residentSlots ?? 0),
-    filter: renderer.vsmSettings.filterMode
+    filter: renderer.vsmSettings.quality
   }))
     vsmCells.get(key)!.textContent = value;
   const shadow = s.streaming?.publication;

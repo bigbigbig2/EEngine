@@ -1,7 +1,9 @@
+import { surfaceGeometryCompletionWgsl } from "./surface_geometry_completion.js";
+import { PRIMARY_SURFACE_POSITION_WGSL } from "./native_resolved_position.js";
+import { VSM_RECEIVER_GUIDE_WGSL } from "../gpu/GpuVsmReceiverAbi.js";
+
 import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
-import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
-import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
-import { GPU_MESHLET_RASTER_WORK_WGSL } from "../gpu/GpuMeshletRasterWorkAbi.js";
+import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 
 /** Complete two-level demand, aggregated into 128 slots per 64-lane group.
@@ -56,9 +58,26 @@ fn publish_receiver_pages(pair: vec2u, lane: u32) {
 /** Receiver-driven directional VSM demand. GPU allocation consumes this bounded buffer next. */
 export const VSM_RECEIVER_DEMAND_WGSL = /* wgsl */ `
 ${VSM_PAGE_TABLE_WGSL}
-${GPU_INSTANCE_RECORD_WGSL}
-${GPU_VISIBILITY_KEY_WGSL}
-${GPU_MESHLET_RASTER_WORK_WGSL}
+${VSM_RECEIVER_GUIDE_WGSL}
+${surfaceGeometryCompletionWgsl(true, true, false, false, false, 1 << 7)}
+${PRIMARY_SURFACE_POSITION_WGSL}
+struct ReceiverSettings {
+  source: vec4u,
+  source_payload: vec4u,
+  dimensions: vec4u,
+}
+@group(0) @binding(10) var<uniform> settings: ReceiverSettings;
+@group(0) @binding(11) var<storage, read> source_heap: array<u32>;
+@group(0) @binding(12) var<storage, read> vertex_payload: array<u32>;
+@group(0) @binding(13) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
+@group(0) @binding(14) var<storage, read> product_heap: array<u32>;
+@group(0) @binding(15) var<storage, read> product_bank_0: array<u32>;
+@group(0) @binding(16) var<storage, read> product_bank_1: array<u32>;
+@group(0) @binding(17) var<storage, read> product_bank_2: array<u32>;
+@group(0) @binding(18) var<storage, read> product_bank_3: array<u32>;
+const geometry_needs: u32 = 128u;
+@group(0) @binding(19) var receiver_guide: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(20) var receiver_spatial: texture_storage_2d<rgba32uint, write>;
 
 struct Camera {
   transform: mat4x4f,
@@ -96,21 +115,11 @@ struct Constants {
 @group(0) @binding(8) var<storage, read_write> receiver_priority: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> demand_words: array<atomic<u32>>;
 
-fn world_from_depth(pixel: vec2u, depth: f32) -> vec3f {
-  let uv = (vec2f(pixel) + vec2f(0.5)) * constants.viewport.xy;
-  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-  let projected = camera.view_projection_matrix_inverse * vec4f(ndc, depth, 1.0);
-  return projected.xyz / projected.w;
-}
-
-var<private> receiver_light_xy: vec2f;
-fn project_pixel_depth_to_pages(pixel: vec2u, depth: f32) -> vec2u {
-  let world = world_from_depth(pixel, depth);
+fn project_world_to_pages(world: vec3f) -> vec2u {
   if (any(world != world) || any(abs(world) > vec3f(3.4028234663852886e38))) {
     return vec2u(VSM_INVALID_SLOT);
   }
   let light = constants.light_view * vec4f(world, 1.0);
-  receiver_light_xy = light.xy;
   let selected = vsm_select_clip(length(world - constants.selector.xyz),
     constants.clip_origin_extent[0].z, constants.selector.w, constants.control.x, constants.dimensions.w);
   var result = vec2u(VSM_INVALID_SLOT);
@@ -126,66 +135,91 @@ fn project_pixel_depth_to_pages(pixel: vec2u, depth: f32) -> vec2u {
   return result;
 }
 
-// Distance selection is discontinuous across clip shells. Equal corner
-// indices do not prove that an interior pixel selects the same finer level.
-// Only exact per-receiver requests are merged by the page-key aggregation below.
+// Exactly one receiver per fixed cell. Largest same-instance/depth cluster wins;
+// ties prefer the nearest reverse-Z foreground, then the fixed pixel order.
 fn receiver_pages(id: vec3u) -> vec2u {
-  if (id.x >= constants.dimensions.x || id.y >= constants.dimensions.y) {
+  let rate = max(1u, constants.control.w);
+  let extent = (constants.dimensions.xy + vec2u(rate - 1u)) / rate;
+  if (any(id.xy >= extent)) {
     return vec2u(VSM_INVALID_SLOT);
   }
-  let pixel = vec2i(id.xy);
-  let depth = textureLoad(receiver_depth, pixel, 0);
-  if (!(depth > 0.0 && depth <= 1.0)) {
-    return vec2u(VSM_INVALID_SLOT);
+  if (rate == 2u) {
+    textureStore(receiver_guide, vec2i(id.xy), vec4f(0.0));
+    textureStore(receiver_spatial, vec2i(id.xy), vec4u(0u, 0u, VSM_INVALID_SLOT, 0u));
   }
-  let key = textureLoad(visibility_key, pixel, 0).x;
-  let decoded = eengine_visibility_key_resolve(key, meshlet_work.header.generation, meshlet_work.header.written_count);
-  if (decoded.valid == 0u || decoded.meshlet_work_slot >= min(meshlet_work.header.capacity, arrayLength(&meshlet_work.elements))) {
-    return vec2u(VSM_INVALID_SLOT);
+  var depths: array<f32, 4>;
+  var keys: array<u32, 4>;
+  var slots: array<u32, 4>;
+  var pixels: array<vec2u, 4>;
+  let count = rate * rate;
+  for (var i = 0u; i < count; i++) {
+    slots[i] = VSM_INVALID_SLOT;
+    let pixel = id.xy * rate + vec2u(i % rate, i / rate);
+    pixels[i] = pixel;
+    if (any(pixel >= constants.dimensions.xy)) { continue; }
+    let depth = textureLoad(receiver_depth, vec2i(pixel), 0);
+    if (!(depth > 0.0 && depth <= 1.0)) { continue; }
+    let key = textureLoad(visibility_key, vec2i(pixel), 0).x;
+    let decoded = eengine_visibility_key_resolve(key, meshlet_work.header.generation, meshlet_work.header.written_count);
+    if (decoded.valid == 0u || decoded.meshlet_work_slot >= min(meshlet_work.header.capacity, arrayLength(&meshlet_work.elements))) { continue; }
+    let slot = meshlet_work.elements[decoded.meshlet_work_slot].instance_slot;
+    if (slot >= arrayLength(&instances) || slot >= arrayLength(&frame_instances)) { continue; }
+    let flags = instances[slot].flags;
+    if ((flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.ReceivesShadow}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.ReceivesShadow}u ||
+        (flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u || eengine_instance_shading_bin_id(flags) < 4u) { continue; }
+    depths[i] = depth;
+    keys[i] = key;
+    slots[i] = slot;
   }
-  let instance_slot = meshlet_work.elements[decoded.meshlet_work_slot].instance_slot;
-  if (instance_slot >= arrayLength(&instances)) {
-    return vec2u(VSM_INVALID_SLOT);
+  var selected = VSM_INVALID_SLOT;
+  var best_count = 0u;
+  var best_depth = 0.0;
+  for (var i = 0u; i < count; i++) {
+    if (slots[i] == VSM_INVALID_SLOT) { continue; }
+    var cluster = 0u;
+    for (var j = 0u; j < count; j++) {
+      if (slots[j] == slots[i] && abs(depths[i] - depths[j]) <= max(depths[i], depths[j]) * 0.01) {
+        cluster++;
+      }
+    }
+    if (cluster > best_count || (cluster == best_count && depths[i] > best_depth)) {
+      selected = i;
+      best_count = cluster;
+      best_depth = depths[i];
+    }
   }
-  let flags = instances[instance_slot].flags;
-  if ((flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.ReceivesShadow}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.ReceivesShadow}u ||
-      (flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u || eengine_instance_shading_bin_id(flags) < 4u) {
-    return vec2u(VSM_INVALID_SLOT);
+  if (selected == VSM_INVALID_SLOT) { return vec2u(VSM_INVALID_SLOT); }
+  let pixel = pixels[selected];
+  // Recover only the selected triangle's position/plane once, never material
+  // attributes. This exact ray/plane position matches NativeSurface at page
+  // boundaries; depth-only quantization cannot select a different virtual page.
+  let selected_key = eengine_visibility_key_resolve(keys[selected], meshlet_work.header.generation, meshlet_work.header.written_count);
+  let selected_work = meshlet_work.elements[selected_key.meshlet_work_slot];
+  let instance = frame_instances[selected_work.instance_slot];
+  if (instance.generation != meshlet_work.header.generation) { return vec2u(VSM_INVALID_SLOT); }
+  let geometry = geometry_complete_resolved(selected_key, selected_work, instance);
+  let world = primary_surface_position(geometry.world_plane, camera.view_projection_matrix_inverse,
+    pixel, constants.dimensions.xy, geometry.position.p0, geometry.position.p1,
+    geometry.position.p2, geometry.coefficients);
+  if (!winner_finite3(world)) { return vec2u(VSM_INVALID_SLOT); }
+  let raw_normal = geometry.world_plane.xyz;
+  let normal = select(raw_normal, -raw_normal, dot(raw_normal, constants.selector.xyz - world) < 0.0);
+  let packed = vsm_pack_normal(normal);
+  if (rate == 2u) {
+    textureStore(receiver_guide, vec2i(id.xy), vec4f(world, 0.0));
+    let plane_offset = -dot(vsm_unpack_normal(packed), world - constants.selector.xyz);
+    textureStore(receiver_spatial, vec2i(id.xy), vec4u(bitcast<u32>(plane_offset), packed,
+      slots[selected], pixel.x | (pixel.y << 16u)));
   }
-  return project_pixel_depth_to_pages(id.xy, depth);
+  return project_world_to_pages(world);
 }
 
 ${VSM_RECEIVER_AGGREGATION_WGSL}
-
-// Bound is negotiated by the CPU before encoding; each endpoint visits <= 3x3
-// pages. Gutter-covered taps need no neighbour residency; larger kernels expand demand.
-fn record_receiver_footprint(id: vec3u, pair: vec2u) {
-  if (all(pair == vec2u(VSM_INVALID_SLOT)) || constants.footprint.x <= constants.footprint.w) { return; }
-  let light = receiver_light_xy;
-  let pages = constants.dimensions.w;
-  for (var endpoint = 0u; endpoint < 2u; endpoint++) {
-    if (pair[endpoint] == VSM_INVALID_SLOT) { continue; }
-    let level = vsm_page_entry_coordinates(pair[endpoint], pages).x;
-    let clip = constants.clip_origin_extent[level];
-    let radius_world = constants.footprint.x * clip.w;
-    let lo = vsm_world_page(light - vec2f(radius_world), clip, 0u, pages);
-    let hi = vsm_world_page(light + vec2f(radius_world), clip, 0u, pages);
-    for (var y = lo.y; y <= hi.y; y++) {
-      for (var x = lo.x; x <= hi.x; x++) {
-        let world = vec2i(x, y);
-        if (!vsm_world_in_window(world, clip, 0u, pages)) { continue; }
-        let page = vsm_world_page_entry_index(level, 0u, world, pages);
-        if (page != pair[endpoint]) { record_receiver_page(page, select(2u, 1u, endpoint == 1u)); }
-      }
-    }
-  }
-}
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lane: u32) {
   let pair = receiver_pages(id);
-  record_receiver_footprint(id, pair);
   publish_receiver_pages(pair, lane);
 }
 @compute @workgroup_size(64)
@@ -231,7 +265,6 @@ fn main(@builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3u,
   @builtin(num_workgroups) groups: vec3u) {
   let pair = receiver_pages(id);
-  record_receiver_footprint(id, pair);
   let page = pair.x;
   diagnostic_pages[lane] = page;
   publish_receiver_pages(pair, lane);
@@ -266,7 +299,7 @@ fn main(@builtin(global_invocation_id) id: vec3u,
   // specialization is absent from timed/production shaders.
   const aggregation = VSM_RECEIVER_AGGREGATION_WGSL.replaceAll(
     "atomicOr(&requested[",
-    "atomicAdd(&diagnostic_totals[3], 1u);\n    atomicOr(&requested["
+    "atomicAdd(&diagnostic_totals[3], 1u);\n    atomicOr(&requested[",
   );
   const prefix = VSM_RECEIVER_DEMAND_WGSL.slice(0, begin).replace(VSM_RECEIVER_AGGREGATION_WGSL, aggregation);
   return prefix + main + VSM_RECEIVER_DEMAND_WGSL.slice(end);

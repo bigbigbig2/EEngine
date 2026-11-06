@@ -1,3 +1,4 @@
+import { VsmLowRateShadowPass } from "../vsm/VsmLowRateShadowPass.js";
 import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
 import { SurfelGiRenderer } from "../gi/surfel/SurfelGiRenderer.js";
@@ -367,6 +368,7 @@ export class Renderer {
           ),
           world.depthBounds!.preparePipelines(),
           this._vsmReceiverDemand.preparePipelines(),
+          this._vsmLowRateShadow.preparePipelines(),
           this._vsmAllocatePages.preparePipelines(),
           this._vsmAtlasRaster.preparePipelines(),
           this._vsmInvalidation.preparePipelines()
@@ -1000,6 +1002,7 @@ export class Renderer {
    * always-zero value as live GPU pressure. */
   private _vsm: VsmResources | null = null;
   private _vsmDepthBounds!: VsmDepthBoundsPass;
+  private _vsmLowRateShadow!: VsmLowRateShadowPass;
   private _vsmReceiverDemand!: VsmReceiverDemandPass;
   private _vsmAllocatePages!: VsmAllocatePagesPass;
   private _vsmAtlasRaster!: VsmAtlasRasterPass;
@@ -1470,6 +1473,7 @@ export class Renderer {
         ? [
             this._vsmDepthBounds.preparePipelines(),
             this._vsmReceiverDemand.preparePipelines(),
+          this._vsmLowRateShadow.preparePipelines(),
             this._vsmAllocatePages.preparePipelines(),
             this._vsmAtlasRaster.preparePipelines(),
             this._vsmInvalidation.preparePipelines()
@@ -1529,7 +1533,7 @@ export class Renderer {
         this.recordImageBatch,
         this._surfelGiSettings.enabled,
         true,
-        this._vsmSettings.filterMode,
+        this._vsmSettings.quality,
         ambientOcclusionConsumer(this._ambientOcclusionSettings)
       );
       await this.imagePreparationTail;
@@ -1807,6 +1811,7 @@ export class Renderer {
         config.diagnosticExperiment?.vsmReceiverDemand
       );
       this._vsmAllocatePages = new VsmAllocatePagesPass(device);
+      this._vsmLowRateShadow = new VsmLowRateShadowPass(device);
       this._vsmAtlasRaster = new VsmAtlasRasterPass(this._graphics);
       this._vsmInvalidation = new VsmInvalidationPass(device);
     }
@@ -1999,6 +2004,7 @@ export class Renderer {
       localLightWork: state.localLights,
       vsmDepthBounds: world?.depthBounds ?? this._vsmDepthBounds,
       vsmReceiverDemand: this._vsmReceiverDemand,
+      vsmLowRateShadow: this._vsmLowRateShadow,
       vsmAllocatePages: this._vsmAllocatePages,
       vsmAtlasRaster: this._vsmAtlasRaster,
       vsmInvalidation: this._vsmInvalidation
@@ -2687,7 +2693,7 @@ export class Renderer {
     // Resolve pending material edits before deciding whether any lit receiver
     // still exists. The second readiness check includes the resulting profile.
     runtime.nativeMaterials!.setSurfelGiEnabled(this._surfelGiSettings.enabled);
-    runtime.nativeMaterials!.setVsmFilterProfile(this._vsmSettings.filterMode);
+    runtime.nativeMaterials!.setVsmQualityProfile(this._vsmSettings.quality);
     runtime.nativeMaterials!.setAmbientOcclusionProfile(ambientOcclusionConsumer(this._ambientOcclusionSettings));
     const pipelinesReady = this.canPreparePipelines(runtime, scene, state, world);
     if (!runtime.nativeMaterials!.canPrepareFrame()) {
@@ -3269,8 +3275,7 @@ export class Renderer {
         finalPixelLighting = state.lighting.prepare(
           lookupCount,
           descriptorCount,
-          command,
-          undefined
+          command
         );
         localLightWork = state.localLights.prepare({
           publication,
@@ -3401,6 +3406,7 @@ export class Renderer {
           ambientOcclusion.enabled && ambientOcclusion.strength > 0 && hasLit && activeSets.length > 0
             ? ambientOcclusion.mode
             : "off",
+        shadowQuality: this._vsmSettings.quality,
         shadowProfile: vsmEnabled ? world.vsm!.profile : hasLit ? "shadow-disabled" : "off",
         physicalEnvironment: world.physical !== null,
         authoredEnvironment: hasLit && scene.lights.environment !== undefined,
@@ -3821,6 +3827,7 @@ export class Renderer {
     this._vsmDepthBounds?.destroy();
     this._vsmInvalidation?.destroy();
     this._vsmReceiverDemand?.destroy();
+    this._vsmLowRateShadow?.destroy();
     this._vsmAllocatePages?.destroy();
     this._vsmAtlasRaster?.destroy();
     this._views?.destroy();

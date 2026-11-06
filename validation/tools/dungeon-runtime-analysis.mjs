@@ -18,6 +18,7 @@ const frames = Number(option("frames", "128"));
 const windowMs = Number(option("window-ms", "6000"));
 const warmup = Number(option("warmup", "90"));
 const vsmSpecialize = args.includes("--vsm-specialize");
+if (vsmSpecialize) throw new Error("--vsm-specialize is retired; VSM V5 uses fixed fast/quality pipelines");
 const width = Number(option("width", "1920"));
 const height = Number(option("height", "1080"));
 const out = resolve(root, option("out", `.local/validation/dungeon-runtime-2026-11-04/${suite}`));
@@ -193,23 +194,6 @@ try {
         requestAnimationFrame(tick);
       };
       requestAnimationFrame(tick);
-      if (vsmSpecialize) {
-        // Controlled compiler experiment, stable-pcf only, in this disposable page.
-        // Same selected algorithm; delete unreachable point/PCSS branches at compile time.
-        p.specializedModules = [];
-        const create = GPUDevice.prototype.createShaderModule;
-        GPUDevice.prototype.createShaderModule = function (descriptor) {
-          const marker = "let mode = vsm_constants.control.z;";
-          if (descriptor.code.includes(marker)) {
-            p.specializedModules.push({ label: descriptor.label, at: performance.now() });
-            return create.call(this, {
-              ...descriptor,
-              code: descriptor.code.replace(marker, "let mode = 1u;"),
-            });
-          }
-          return create.call(this, descriptor);
-        };
-      }
       if (!audit) return;
       const count = (key) => {
         p.counts[key] = (p.counts[key] ?? 0) + 1;
@@ -319,7 +303,7 @@ try {
   assert.equal(report.loaded.fixture, false);
   assert.equal(report.loaded.asset.triangles, 86875);
   assert.equal(report.loaded.renderState.surfelGi.enabled, suite === "gi" || args.includes("--gi"));
-  if (vsmSpecialize) assert.equal(report.loaded.renderState.vsmSettings.filterMode, "stable-pcf");
+  if (vsmSpecialize) assert.equal(report.loaded.renderState.vsmSettings.quality, "fast");
   report.page = await page.evaluate(() => ({
     dpr: devicePixelRatio,
     visibility: document.visibilityState,
@@ -1048,8 +1032,8 @@ try {
     }
   }
   if (suite === "vsm") {
-    for (const [i, mode] of ["stable-pcf", "point", "point", "stable-pcf"].entries()) {
-      await page.evaluate((mode) => window.rendererDevTools.setVsm({ filterMode: mode }), mode);
+    for (const [i, mode] of ["fast", "quality", "quality", "fast"].entries()) {
+      await page.evaluate((mode) => window.rendererDevTools.setVsm({ quality: mode }), mode);
       await waitFrames();
       await measure(`${mode}-${i}`);
     }

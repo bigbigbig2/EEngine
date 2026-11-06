@@ -1,6 +1,6 @@
 ---
 id: eengine-vsm-quality-execution-2026-10
-state: current
+state: history
 verifies:
   files:
     - engine/src/gpu/GpuVsmAdmissionAbi.ts
@@ -32,6 +32,9 @@ verifies:
 ---
 
 # Directional VSM：三步重构执行
+
+> 2026-11-06：接收/采样架构已由[VSM V5设计](../design/eengine-vsm-v5-fixed-rate-performance.md)与[执行记录](../implementation/eengine-vsm-v5-execution.md)替代；本文保留此前页面算法和原验证历史。
+
 
 唯一目标依据：[当前设计](../design/eengine-vsm-quality-2026-10.md)。
 2026-10-23 用户先要求重写设计/执行，随后授权**实施步骤1并提交代码**，其提交后继续授权步骤2；不自动实施步骤3。

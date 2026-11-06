@@ -1,7 +1,8 @@
 import { FrameGeometryArena } from "../../.test-dist/render/FrameGeometryArena.js";
 import { VSM_SAMPLING_PUBLICATION_WGSL } from "../../.test-dist/shaders/vsm_sampling_publication.js";
 import { planFinalPixelLightingDirectory } from "../../.test-dist/gpu/FinalPixelAbi.js";
-import { VSM_FILTER_MODES } from "../../.test-dist/gpu/GpuVsmFilterAbi.js";
+// Frozen S3 oracle input ABI only.
+const VSM_FILTER_MODES = { point: 0, "stable-pcf": 1, "soft-pcss": 2 };
 import { VsmShadowResolvePass } from "./reference/s3/VsmShadowResolvePass.mjs";
 import { FrameGeometryVertices } from "../../.test-dist/render/FrameGeometryVertices.js";
 import {
@@ -350,14 +351,12 @@ export async function createNativeSurfaceFixture(
     const lightingPlan = planFinalPixelLightingDirectory(
       device.limits,
       1,
-      16 * 16 + 4,
-      filterData?.length ?? 0
+      16 * 16 + 4
     );
     const lightingDirectory = storage(lightingPlan.bytes, "V5/fixture lighting directory");
     new Uint32Array(vsmValues.buffer)[46] = VSM_FILTER_MODES[filterMode];
-    new Uint32Array(vsmValues.buffer)[59] = lightingPlan.filterNoiseOffset / 4;
+    new Uint32Array(vsmValues.buffer)[59] = 0;
     const vsmConstants = uniform(vsmValues, "S1/VSM constants");
-    if (filterData) device.queue.writeBuffer(lightingDirectory, lightingPlan.filterNoiseOffset, filterData);
     const lightingRanges = uniform(lightingPlan.words, "V5/fixture lighting ranges");
     const samplingPipeline = await device.createComputePipelineAsync({
       layout: "auto",

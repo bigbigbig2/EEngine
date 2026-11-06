@@ -110,6 +110,7 @@ const definitions: Record<string, ControlDefinition> = {
         value: "visibility",
         label: "Shadow visibility"
       },
+      { value: "low-rate-visibility", label: "Raw low-rate visibility (Fast)" },
       {
         value: "clip-level",
         label: "Clip levels"
@@ -121,35 +122,12 @@ const definitions: Record<string, ControlDefinition> = {
     ],
     value: "none"
   },
-  "vsm-filter": {
-    key: "vsm-filter",
-    label: "Shadow filter",
+  "vsm-quality": {
+    key: "vsm-quality",
+    label: "Shadow quality",
     kind: "select",
-    choices: [
-      {
-        value: "stable-pcf",
-        label: "Stable PCF (Castano 13)"
-      },
-      {
-        value: "soft-pcss",
-        label: "Soft PCSS (Jimenez 14)"
-      },
-      {
-        value: "point",
-        label: "Hard shadow: 1 sample"
-      }
-    ],
-    value: "stable-pcf"
-  },
-  "vsm-radius": {
-    key: "vsm-radius",
-    label: "Filter radius (texels)",
-    kind: "number",
-    value: 1.5,
-    min: 0,
-    max: 3,
-    step: 0.05,
-    disabled: true
+    choices: [{ value: "fast", label: "Fast / fixed 2x2" }, { value: "quality", label: "Quality / full rate" }],
+    value: "fast"
   },
   "vsm-depth-bias": {
     key: "vsm-depth-bias",

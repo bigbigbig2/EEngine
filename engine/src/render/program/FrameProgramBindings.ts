@@ -114,6 +114,9 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   ) {
     throw new Error("Frame Program reflection profile is not atomically ready");
   }
+  if (bindings.vsmFrame !== null && (request.shadowQuality ?? "fast") !== (bindings.vsmFrame.settings?.quality ?? "fast")) {
+    throw new Error("Frame Program VSM quality changed without a pipeline/graph rebuild");
+  }
   const ao = bindings.ambientOcclusion;
   const aoProfile =
     ao.enabled && ao.strength > 0 && request.hasLit && request.activeSets.length > 0 ? ao.mode : "off";

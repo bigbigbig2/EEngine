@@ -1,5 +1,5 @@
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
-import type { VsmFilterMode } from "./GpuVsmFilterAbi.js";
+import type { VsmQuality } from "./GpuVsmFilterAbi.js";
 import type { SssrProfile } from "../render/reflections/SssrAbi.js";
 import { DEFAULT_INSTANCE_SHADOW_FLAGS } from "../core/InstanceShadowSemantics.js";
 import { validateGeometryProductSceneWorkLimits } from "../assets/geometry-product/GeometryProductWorkload.js";
@@ -477,7 +477,7 @@ export class GpuRenderWorld {
     ) => Promise<void>,
     surfelGi = false,
     localLights = true,
-    vsmFilter: VsmFilterMode = "stable-pcf",
+    vsmQuality: VsmQuality = "fast",
     ambientOcclusion: AmbientOcclusionConsumer = "scalar"
   ): Promise<void> {
     const preparation = this.nativePreparation.get(handle);
@@ -497,7 +497,7 @@ export class GpuRenderWorld {
         reflectionProfile,
         surfelGi,
         localLights,
-        vsmFilter,
+        vsmQuality,
         ambientOcclusion
       );
       const publication = preparation.publication;

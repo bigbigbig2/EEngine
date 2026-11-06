@@ -39,3 +39,18 @@ Local changes add full gutter, native compiled MASK, shared source transforms,
 CSR indirect instances, reverse-Z and equivalent four-plane polygon clipping
 on devices without clip-distances. The upstream fragment-discard backend,
 cluster/page duplicate transforms and material/allocator policies are not used.
+
+Filament PCF Low mathematical kernel adaptation
+Source: https://github.com/google/filament
+Revision: f840f1e6aa65ec915f6bc8a2c67869f5ad631e35
+License: Apache-2.0, reproduced in Filament-LICENSE.txt.
+Copyright (C) 2017 The Android Open Source Project
+
+shaders/src/surface_shadowing.fs::ShadowSample_PCF_Low Gaussian weights,
+subtexel offsets, four comparison samples and 1/16 normalization are translated
+to vsm_sampling.ts::vsm_sample_hardware_pcf. Local adaptations use WGSL
+textureSampleCompareLevel, reverse-Z greater-equal, a complete physical page
+gutter instead of scissor-clamping, per-center receiver-plane correction and
+half-texel slope compensation. EEngine's fixed-rate receiver selection,
+geometry-aware reconstruction, page lifecycle and frame graph are local code;
+this is not a port of Filament's full shadow framework or its other profiles.

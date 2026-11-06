@@ -1,10 +1,16 @@
-import { VSM_FILTER_MODES, type VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
-export type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
+import { VSM_PROFILES, type VsmQuality } from "../../gpu/GpuVsmFilterAbi.js";
+export type { VsmQuality } from "../../gpu/GpuVsmFilterAbi.js";
 
-export const VSM_DEBUG_VIEWS = { none: 0, visibility: 1, "clip-level": 2, "page-state": 3 } as const;
+export const VSM_DEBUG_VIEWS = {
+  none: 0,
+  visibility: 1,
+  "clip-level": 2,
+  "page-state": 3,
+  "low-rate-visibility": 4,
+} as const;
 export type VsmDebugView = keyof typeof VSM_DEBUG_VIEWS;
 
-/** Device-independent tuning. Bias/radius use actual shadow texels, not world units.
+/** Device-independent tuning. Biases use actual shadow texels, not world units.
  * Changes apply on the next ordinary frame. Filtering never changes depth content;
  * extent changes use the existing projection epoch transaction and rebuild pages.
  * Device-negotiated capacities, page size and border stay fixed. */
@@ -12,11 +18,9 @@ export interface VsmSettings {
   /** Depth comparison offset scaled by 1-NdotL; not a normal-position offset. */
   readonly angularBiasTexels: number;
   readonly depthBiasTexels: number;
-  readonly filterMode: VsmFilterMode;
-  /** Diagnostic/legacy radius in shadow texels. */
-  readonly filterRadiusTexels: number;
-  /** Directional light source size for soft-pcss penumbra scaling. */
-  readonly lightSize: number;
+  /** Manual fixed execution profile, default fast. Changes rebuild material
+   * pipelines and the frame graph at the existing publication boundary. */
+  readonly quality: VsmQuality;
   readonly clipExtentScale: number;
   /** Donor distance multiplier. >=1 retains the window containment guarantee. */
   readonly clipSelectionBias: number;
@@ -34,21 +38,14 @@ export interface VsmSettings {
 export const VSM_DEFAULT_SETTINGS: Readonly<VsmSettings> = Object.freeze({
   angularBiasTexels: 1,
   depthBiasTexels: 1,
-  filterMode: "stable-pcf",
-  filterRadiusTexels: 1.5,
-  lightSize: 1,
+  quality: "fast",
   clipExtentScale: 1,
   clipSelectionBias: 1,
   clipTransitionRatio: 0.16,
   debugView: "none",
   shadowLodErrorTexels: 1,
-  dirtyPageBudget: 64
+  dirtyPageBudget: 64,
 });
-
-/** Return the active filter profile. */
-export function effectiveVsmFilterMode(settings: VsmSettings): VsmFilterMode {
-  return settings.filterMode;
-}
 
 export function resolveVsmSettings(current: VsmSettings, patch: Partial<VsmSettings>): Readonly<VsmSettings> {
   for (const key of Object.keys(patch)) {
@@ -72,22 +69,8 @@ export function resolveVsmSettings(current: VsmSettings, patch: Partial<VsmSetti
       throw new RangeError(`VSM ${key} must be finite in [0, 16]`);
     }
   }
-  if (!Object.prototype.hasOwnProperty.call(VSM_FILTER_MODES, next.filterMode)) {
-    throw new RangeError("VSM filter mode must be point, stable-pcf or soft-pcss");
-  }
-  if (
-    !Number.isFinite(next.filterRadiusTexels) ||
-    next.filterRadiusTexels < 0 ||
-    next.filterRadiusTexels > 3
-  ) {
-    throw new RangeError("VSM filter radius must be finite in [0, 3] shadow texels");
-  }
-  if (
-    !Number.isFinite(next.lightSize) ||
-    next.lightSize < 0 ||
-    next.lightSize > 16
-  ) {
-    throw new RangeError("VSM light size must be finite in [0, 16]");
+  if (!Object.prototype.hasOwnProperty.call(VSM_PROFILES, next.quality)) {
+    throw new RangeError("VSM quality must be fast or quality");
   }
   if (!Number.isFinite(next.clipExtentScale) || next.clipExtentScale < 0.25 || next.clipExtentScale > 4) {
     throw new RangeError("VSM clip extent scale must be finite in [0.25, 4]");

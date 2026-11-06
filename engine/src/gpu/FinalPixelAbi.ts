@@ -1,4 +1,3 @@
-import { VSM_FILTER_DATA_BYTES } from "./GpuVsmFilterAbi.js";
 /** Internal V5 ABI used by the production Final Pixel frame program. */
 export const FINAL_PIXEL_DIRECTORY_WORDS = 8;
 export const FINAL_PIXEL_SOLAR_WIDTH = 256;
@@ -70,8 +69,6 @@ export interface FinalPixelLightingDirectoryPlan {
   readonly descriptorBytes: number;
   readonly solarOffset: number;
   readonly solarBytes: number;
-  readonly filterNoiseOffset: number;
-  readonly filterNoiseBytes: number;
   readonly bytes: number;
   readonly words: Uint32Array<ArrayBuffer>;
 }
@@ -86,8 +83,7 @@ export function planFinalPixelLightingDirectory(
     "minStorageBufferOffsetAlignment" | "maxBufferSize" | "maxStorageBufferBindingSize"
   >,
   lookupCount: number,
-  descriptorCount: number,
-  filterNoiseBytes = 0
+  descriptorCount: number
 ): FinalPixelLightingDirectoryPlan {
   for (const count of [lookupCount, descriptorCount]) {
     if (!Number.isSafeInteger(count) || count < 1 || count > 0xffffffff) {
@@ -105,12 +101,7 @@ export function planFinalPixelLightingDirectory(
   const solarOffset = descriptorBytes;
   const solarBytes = FINAL_PIXEL_SOLAR_BYTES;
   const lookupOffset = Math.ceil((solarOffset + solarBytes) / alignment) * alignment;
-  if (filterNoiseBytes !== 0 && filterNoiseBytes !== VSM_FILTER_DATA_BYTES) {
-    throw new RangeError("Final Pixel requires a complete VSM noise sequence and rotation table");
-  }
-  const filterNoiseOffset = lookupOffset + lookupBytes;
-  const baseBytes = filterNoiseOffset + filterNoiseBytes;
-  const bytes = baseBytes;
+  const bytes = lookupOffset + lookupBytes;
   if (
     !Number.isSafeInteger(bytes) ||
     bytes / 4 > 0xffffffff ||
@@ -127,8 +118,6 @@ export function planFinalPixelLightingDirectory(
     descriptorBytes,
     solarOffset,
     solarBytes,
-    filterNoiseOffset,
-    filterNoiseBytes,
     bytes,
     words: new Uint32Array([
       lookupOffset / 4,
@@ -136,7 +125,7 @@ export function planFinalPixelLightingDirectory(
       descriptorOffset / 4,
       descriptorCount,
       solarOffset / 4,
-      filterNoiseOffset / 4,
+      0,
       0,
       0
     ])
@@ -147,7 +136,7 @@ export const FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL = /* wgsl */ `
 @group(1) @binding(2) var<storage, read> lighting_directory: array<u32>;
 struct FinalPixelLightingRanges {
   local_vsm: vec4u,
-  segments: vec4u, // solar word offset, noise word offset, reserved, reserved
+  segments: vec4u, // solar word offset, reserved, reserved, reserved
 
 }
 @group(1) @binding(9) var<uniform> lighting_ranges: FinalPixelLightingRanges;

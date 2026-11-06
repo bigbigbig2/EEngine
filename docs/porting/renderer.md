@@ -2753,3 +2753,11 @@ PBRT真实源码与LICENSE、Falcor两个stage及许可均在本轮核对，下�
 原verify-offline-scene的WASM decode→Query verify→resident属性→source primitive唯一性/完整性→placement stable IDs与实例总量，分别映射到offline-geometry-verifier、offline-geometry-worker-pool和唯一主线程汇总；独立产品拥有独立leafCoverage，无共享coverage竞争。asset-size-geometry::inspectGeometryPack原算法直接复用，经offline-geometry-inspector的有界range reader并行执行，全部numeric统计/remarks按原产品顺序合并。没有省略分支、降精度或用便宜检查代替decode。test-only offline-verifier-oracle保留原串行完整检查作为调度回归oracle，不作为生产fallback；原单文件SHA256为 f381fb0fa439f9b46cb1adfce6a506a6f6d24567d72c3c686142cba0ac5bf432。
 
 适配：最多13CPU workers、4路发布I/O、每worker最多128MiB/4MiB窗口、失效/异常时取消并排空；既有group/prototype/placement算法抽到offline-geometry-products供producer与发布恢复共同使用。格式/BlockID/逻辑产品与物理发布结果的小输入字节一致通过；完整Zorah发布与全页验证已于2026-11-06完成；没有同条件基线，不声明净提速。来源状态仍为Local集成，不晋级上游adoption，见[执行§26](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-parallel-publication-execution)。
+
+
+<a id="2026-11-06-vsm-v5-fixed-rate"></a>
+## 2026-11-06 VSM V5 Fixed-Rate
+
+**Adapt / Local integration**：Filament `f840f1e6aa65ec915f6bc8a2c67869f5ad631e35`，Apache-2.0，[surface_shadowing.fs::ShadowSample_PCF_Low](https://github.com/google/filament/blob/f840f1e6aa65ec915f6bc8a2c67869f5ad631e35/shaders/src/surface_shadowing.fs#L35)→`shaders/vsm_sampling::vsm_sample_hardware_pcf`→Fast `VsmLowRateShadowPass` / Quality NativeSurface→Direct Physical Sun。保留3×3 Gaussian两轴权重/offset、四比较、1/16；WGSL CompareLevel/greater-equal、per-center plane bias+半texel斜率补偿、完整物理gutter替代scissor clamp为已声明平台/质量适配，不宣称旧手动plane compare数值等价。未移植Filament PCSS/EVSM或完整框架。license/notice在`engine/src/render/assets/vsm/`。
+
+Local：固定2×2代表选择、32B split Guide、camera-relative plane重建、R8产品和图依赖；Direct reuse：当前`surfaceGeometryCompletion` position-only、`primary_surface_position`、Timberdoodle来源页系统/本地GPU admission与Sundial来源完整gutter raster，既有revision/license保持。126 CPU数学/真实hardware comparison、7种query state、真实Renderer producer→R8→Native与abort/resize/device回归通过；完整Dungeon/Sponza短ABBA已跑，不能晋级40%–60%完整阴影性能目标。映射、遗漏语义和原失败只见[V5执行](../implementation/eengine-vsm-v5-execution.md)。
