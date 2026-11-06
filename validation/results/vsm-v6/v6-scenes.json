@@ -1,0 +1,2512 @@
+{
+  "oracle": "vsm-v6-scenes",
+  "status": "passed",
+  "error": null,
+  "buildIdentity": {
+    "schemaVersion": 1,
+    "recipe": "tsc -p tsconfig.test.json + pinned codec vendor + exact VSM, SSSR and Surfel GI assets",
+    "node": "v24.14.0",
+    "dependencyScope": "conservative: engine src, configs, lock and compiler identity",
+    "sourceSha256": "19fa271cb4d3ffd3677a0d997a0bac5f55810c75f6cb25c69b9a9df02bbdee3c",
+    "outputSha256": "9e3eead79188ca7ba66dbf39359ec83f4b185dd4c66267904344fc841b00600b",
+    "completedAt": "2026-11-06T17:20:53.778Z"
+  },
+  "oracleSha256": "bb4aebf018f9adcf19977aadacf6f088cfefce539a3ce8af0649c4930a06c842",
+  "summary": {
+    "scenes": [
+      {
+        "images": [
+          {
+            "quality": "fast",
+            "debugView": "visibility",
+            "shadowPixels": 309695
+          },
+          {
+            "quality": "quality",
+            "debugView": "visibility",
+            "shadowPixels": 309560
+          },
+          {
+            "quality": "fast",
+            "debugView": "none",
+            "shadowPixels": 517942
+          },
+          {
+            "quality": "quality",
+            "debugView": "none",
+            "shadowPixels": 517942
+          }
+        ],
+        "scene": "dungeon",
+        "instances": 798,
+        "materials": 25,
+        "width": 1920,
+        "height": 1080,
+        "rows": [
+          {
+            "nativeCost": {
+              "actualMs": 4.887552,
+              "neutralMs": 3.82784,
+              "incrementMs": 1.0597120000000002,
+              "pairedIncrementP50Ms": 0.8464480000000001,
+              "pairedIncrementMs": [
+                0.6964160000000001,
+                0.916496,
+                1.03952,
+                1.1186719999999997,
+                0.8464480000000001,
+                0.8430399999999998,
+                0.8131359999999994,
+                0.7471840000000003
+              ],
+              "samples": [
+                [
+                  5.332608,
+                  5.02784,
+                  5.357568,
+                  5.373952,
+                  5.271296,
+                  4.947872,
+                  4.88448,
+                  4.904832,
+                  4.887552,
+                  4.427808,
+                  4.782816,
+                  4.837376,
+                  4.734976,
+                  4.772288,
+                  4.718592,
+                  4.415488
+                ],
+                [
+                  4.285728,
+                  4.681888,
+                  4.608,
+                  4.290528,
+                  4.338848,
+                  3.80128,
+                  3.768704,
+                  3.783264,
+                  3.81952,
+                  3.802944,
+                  4.159648,
+                  3.774464,
+                  4.089088,
+                  3.791904,
+                  3.811872,
+                  3.82784
+                ]
+              ],
+              "scope": "Same captured complete NativeSurface frame, interleaved actual/neutral/neutral/actual; differential includes compiler/register effects, no FPS inference"
+            },
+            "coverage": {
+              "receivers": 1002375,
+              "endpoints": 2004750,
+              "omitted": 0,
+              "missingKeys": [],
+              "statusCounts": {
+                "0": 2004750
+              }
+            },
+            "quality": "fast",
+            "refinement": {
+              "epoch": 2,
+              "phase": "view-settled",
+              "firstCompletedAtMs": 10055.100000023842,
+              "settledAtMs": 20851.5,
+              "completedFrame": 601,
+              "texturesFull": true,
+              "geometryTarget": true,
+              "vsmValid": true,
+              "error": null
+            },
+            "vsm": {
+              "p50": 1.0893439999999999,
+              "p95": 1.2465600000000001,
+              "n": 16
+            },
+            "surface": {
+              "p50": 5.1238399999999995,
+              "p95": 5.758304,
+              "n": 16
+            },
+            "frame": {
+              "p50": 8.520608,
+              "p95": 9.221536,
+              "n": 16
+            },
+            "submittedFps": 74.66168919579926,
+            "stages": {
+              "VsmAllocatePagesPass/addToGraph/compute-1": {
+                "p50": 0.13516799999999998,
+                "p95": 0.14128,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/render-1": {
+                "p50": 0.007743999999999999,
+                "p95": 0.28287999999999996,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-2": {
+                "p50": 0.008224,
+                "p95": 0.009311999999999999,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-3": {
+                "p50": 0.005344,
+                "p95": 0.0057599999999999995,
+                "n": 16
+              },
+              "VsmReceiverDemandPass/addToGraph/compute-1": {
+                "p50": 0.60048,
+                "p95": 0.6246079999999999,
+                "n": 16
+              },
+              "VsmSamplingPublicationPass/addToGraph/compute-1": {
+                "p50": 0.007552,
+                "p95": 0.009568,
+                "n": 16
+              }
+            },
+            "metrics": [
+              {
+                "metricId": "vsm.invalidationReasonMask",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 618
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 21070.5
+              },
+              {
+                "metricId": "vsm.fullInvalidation",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 618
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 21070.5
+              },
+              {
+                "metricId": "vsm.rebuildDepth",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 618
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 21070.5
+              },
+              {
+                "metricId": "vsm.sourceRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 618
+                  }
+                },
+                "status": "available",
+                "value": 143,
+                "reason": null,
+                "observedAtHostMs": 21070.5
+              },
+              {
+                "metricId": "vsm.casterRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 618
+                  }
+                },
+                "status": "available",
+                "value": 1,
+                "reason": null,
+                "observedAtHostMs": 21070.5
+              },
+              {
+                "metricId": "vsm.invalidatedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 618
+                  }
+                },
+                "status": "not-applicable",
+                "value": null,
+                "reason": "Unchanged caster source: invalidation producer intentionally skipped",
+                "observedAtHostMs": 21068.799999952316
+              },
+              {
+                "metricId": "vsm.dirtyPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 618
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 21086.799999952316
+              },
+              {
+                "metricId": "vsm.selectedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 618
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 21086.799999952316
+              },
+              {
+                "metricId": "vsm.pendingPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 618
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 21086.799999952316
+              }
+            ]
+          },
+          {
+            "nativeCost": {
+              "actualMs": 5.140192,
+              "neutralMs": 4.13696,
+              "incrementMs": 1.0032319999999997,
+              "pairedIncrementP50Ms": 1.0748319999999998,
+              "pairedIncrementMs": [
+                0.9190240000000003,
+                1.1719519999999997,
+                1.0898399999999993,
+                1.019584,
+                0.8609760000000004,
+                0.8090080000000008,
+                1.216768,
+                1.0748319999999998
+              ],
+              "samples": [
+                [
+                  5.01952,
+                  5.357184,
+                  5.656224,
+                  5.244928,
+                  5.308224,
+                  5.04224,
+                  5.114368,
+                  5.140192,
+                  5.149888,
+                  5.126144,
+                  5.052416,
+                  5.013728,
+                  5.138432,
+                  5.367808,
+                  5.17328,
+                  5.078368
+                ],
+                [
+                  4.289312,
+                  4.249344,
+                  4.283648,
+                  4.2736,
+                  4.033824,
+                  4.13696,
+                  4.073472,
+                  4.14192,
+                  4.425856,
+                  4.128224,
+                  4.395136,
+                  4.052992,
+                  4.03376,
+                  4.038944,
+                  4.079712,
+                  4.022272
+                ]
+              ],
+              "scope": "Same captured complete NativeSurface frame, interleaved actual/neutral/neutral/actual; differential includes compiler/register effects, no FPS inference"
+            },
+            "coverage": {
+              "receivers": 1002375,
+              "endpoints": 2004750,
+              "omitted": 0,
+              "missingKeys": [],
+              "statusCounts": {
+                "0": 2004750
+              }
+            },
+            "quality": "quality",
+            "refinement": {
+              "epoch": 3,
+              "phase": "view-settled",
+              "firstCompletedAtMs": 10055.100000023842,
+              "settledAtMs": 28129.100000023842,
+              "completedFrame": 635,
+              "texturesFull": true,
+              "geometryTarget": true,
+              "vsmValid": true,
+              "error": null
+            },
+            "vsm": {
+              "p50": 0.868768,
+              "p95": 1.1236800000000002,
+              "n": 16
+            },
+            "surface": {
+              "p50": 4.338016,
+              "p95": 4.688,
+              "n": 16
+            },
+            "frame": {
+              "p50": 7.095872,
+              "p95": 7.70048,
+              "n": 16
+            },
+            "submittedFps": 86.81497560574965,
+            "stages": {
+              "VsmAllocatePagesPass/addToGraph/compute-1": {
+                "p50": 0.11244799999999999,
+                "p95": 0.137376,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/render-1": {
+                "p50": 0.006144,
+                "p95": 0.008192,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-2": {
+                "p50": 0.007359999999999999,
+                "p95": 0.00928,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-3": {
+                "p50": 0.004096,
+                "p95": 0.004992,
+                "n": 16
+              },
+              "VsmReceiverDemandPass/addToGraph/compute-1": {
+                "p50": 0.469536,
+                "p95": 0.626528,
+                "n": 16
+              },
+              "VsmSamplingPublicationPass/addToGraph/compute-1": {
+                "p50": 0.006176,
+                "p95": 0.008192,
+                "n": 16
+              }
+            },
+            "metrics": [
+              {
+                "metricId": "vsm.invalidationReasonMask",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 652
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 28337.199999928474
+              },
+              {
+                "metricId": "vsm.fullInvalidation",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 652
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 28337.199999928474
+              },
+              {
+                "metricId": "vsm.rebuildDepth",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 652
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 28337.199999928474
+              },
+              {
+                "metricId": "vsm.sourceRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 652
+                  }
+                },
+                "status": "available",
+                "value": 143,
+                "reason": null,
+                "observedAtHostMs": 28337.199999928474
+              },
+              {
+                "metricId": "vsm.casterRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 652
+                  }
+                },
+                "status": "available",
+                "value": 1,
+                "reason": null,
+                "observedAtHostMs": 28337.199999928474
+              },
+              {
+                "metricId": "vsm.invalidatedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 652
+                  }
+                },
+                "status": "not-applicable",
+                "value": null,
+                "reason": "Unchanged caster source: invalidation producer intentionally skipped",
+                "observedAtHostMs": 28334.600000023842
+              },
+              {
+                "metricId": "vsm.dirtyPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 652
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 28348.699999928474
+              },
+              {
+                "metricId": "vsm.selectedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 652
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 28348.899999976158
+              },
+              {
+                "metricId": "vsm.pendingPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 652
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 28348.899999976158
+              }
+            ]
+          },
+          {
+            "nativeCost": {
+              "actualMs": 4.512576,
+              "neutralMs": 3.40992,
+              "incrementMs": 1.102656,
+              "pairedIncrementP50Ms": 1.1224640000000001,
+              "pairedIncrementMs": [
+                1.2579040000000001,
+                1.1019039999999996,
+                1.240416,
+                0.96208,
+                1.1224640000000001,
+                0.9772959999999997,
+                1.0200479999999992,
+                1.2415200000000004
+              ],
+              "samples": [
+                [
+                  4.713216,
+                  4.391008,
+                  4.505536,
+                  4.376576,
+                  4.486016,
+                  4.808704,
+                  4.035776,
+                  4.695936,
+                  4.545664,
+                  4.444704,
+                  4.387904,
+                  4.419328,
+                  4.512576,
+                  5.244864,
+                  5.24384,
+                  5.816224
+                ],
+                [
+                  3.291136,
+                  3.29728,
+                  3.340192,
+                  3.338112,
+                  3.383488,
+                  3.4304,
+                  3.40992,
+                  3.397632,
+                  3.341984,
+                  3.403456,
+                  3.41456,
+                  3.43808,
+                  3.436512,
+                  4.280832,
+                  4.302848,
+                  4.274176
+                ]
+              ],
+              "scope": "Same captured complete NativeSurface frame, interleaved actual/neutral/neutral/actual; differential includes compiler/register effects, no FPS inference"
+            },
+            "coverage": {
+              "receivers": 1002375,
+              "endpoints": 2004750,
+              "omitted": 0,
+              "missingKeys": [],
+              "statusCounts": {
+                "0": 2004750
+              }
+            },
+            "quality": "quality",
+            "refinement": {
+              "epoch": 3,
+              "phase": "view-settled",
+              "firstCompletedAtMs": 10055.100000023842,
+              "settledAtMs": 28129.100000023842,
+              "completedFrame": 652,
+              "texturesFull": true,
+              "geometryTarget": true,
+              "vsmValid": true,
+              "error": null
+            },
+            "vsm": {
+              "p50": 1.1330560000000005,
+              "p95": 1.1414080000000002,
+              "n": 16
+            },
+            "surface": {
+              "p50": 5.276992,
+              "p95": 5.651584,
+              "n": 16
+            },
+            "frame": {
+              "p50": 8.742784,
+              "p95": 9.117728,
+              "n": 16
+            },
+            "submittedFps": 87.86381108130239,
+            "stages": {
+              "VsmAllocatePagesPass/addToGraph/compute-1": {
+                "p50": 0.14096,
+                "p95": 0.14540799999999998,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/render-1": {
+                "p50": 0.008,
+                "p95": 0.014303999999999999,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-2": {
+                "p50": 0.008224,
+                "p95": 0.009568,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-3": {
+                "p50": 0.004896,
+                "p95": 0.0060799999999999995,
+                "n": 16
+              },
+              "VsmReceiverDemandPass/addToGraph/compute-1": {
+                "p50": 0.6237119999999998,
+                "p95": 0.630304,
+                "n": 16
+              },
+              "VsmSamplingPublicationPass/addToGraph/compute-1": {
+                "p50": 0.00784,
+                "p95": 0.009408,
+                "n": 16
+              }
+            },
+            "metrics": [
+              {
+                "metricId": "vsm.invalidationReasonMask",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 670
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 33409.299999952316
+              },
+              {
+                "metricId": "vsm.fullInvalidation",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 670
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 33409.299999952316
+              },
+              {
+                "metricId": "vsm.rebuildDepth",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 670
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 33409.299999952316
+              },
+              {
+                "metricId": "vsm.sourceRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 670
+                  }
+                },
+                "status": "available",
+                "value": 143,
+                "reason": null,
+                "observedAtHostMs": 33409.299999952316
+              },
+              {
+                "metricId": "vsm.casterRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 670
+                  }
+                },
+                "status": "available",
+                "value": 1,
+                "reason": null,
+                "observedAtHostMs": 33409.39999997616
+              },
+              {
+                "metricId": "vsm.invalidatedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 670
+                  }
+                },
+                "status": "not-applicable",
+                "value": null,
+                "reason": "Unchanged caster source: invalidation producer intentionally skipped",
+                "observedAtHostMs": 33408.10000002384
+              },
+              {
+                "metricId": "vsm.dirtyPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 670
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 33421.199999928474
+              },
+              {
+                "metricId": "vsm.selectedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 670
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 33421.199999928474
+              },
+              {
+                "metricId": "vsm.pendingPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 670
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 33421.199999928474
+              }
+            ]
+          },
+          {
+            "nativeCost": {
+              "actualMs": 5.281792,
+              "neutralMs": 4.286912,
+              "incrementMs": 0.9948800000000002,
+              "pairedIncrementP50Ms": 0.976928,
+              "pairedIncrementMs": [
+                0.9857439999999995,
+                1.0158240000000003,
+                0.8300959999999997,
+                0.863712,
+                1.0468160000000002,
+                0.7547999999999999,
+                0.6650240000000003,
+                0.976928
+              ],
+              "samples": [
+                [
+                  5.214624,
+                  5.355264,
+                  5.274688,
+                  5.308608,
+                  5.401088,
+                  4.94384,
+                  5.314112,
+                  5.28064,
+                  5.281792,
+                  5.30896,
+                  5.273248,
+                  5.23312,
+                  5.300224,
+                  4.968448,
+                  4.972544,
+                  5.548032
+                ],
+                [
+                  4.339968,
+                  4.258432,
+                  4.286912,
+                  4.264736,
+                  4.38976,
+                  4.294976,
+                  4.616096,
+                  4.251232,
+                  4.282368,
+                  4.214752,
+                  4.267712,
+                  4.729056,
+                  4.653056,
+                  4.285568,
+                  4.292608,
+                  4.274112
+                ]
+              ],
+              "scope": "Same captured complete NativeSurface frame, interleaved actual/neutral/neutral/actual; differential includes compiler/register effects, no FPS inference"
+            },
+            "coverage": {
+              "receivers": 1002375,
+              "endpoints": 2004750,
+              "omitted": 0,
+              "missingKeys": [],
+              "statusCounts": {
+                "0": 2004750
+              }
+            },
+            "quality": "fast",
+            "refinement": {
+              "epoch": 4,
+              "phase": "view-settled",
+              "firstCompletedAtMs": 10055.100000023842,
+              "settledAtMs": 34144.10000002384,
+              "completedFrame": 687,
+              "texturesFull": true,
+              "geometryTarget": true,
+              "vsmValid": true,
+              "error": null
+            },
+            "vsm": {
+              "p50": 1.1370239999999998,
+              "p95": 1.1437440000000003,
+              "n": 16
+            },
+            "surface": {
+              "p50": 5.346272,
+              "p95": 5.653695999999999,
+              "n": 16
+            },
+            "frame": {
+              "p50": 8.816224,
+              "p95": 9.134079999999999,
+              "n": 16
+            },
+            "submittedFps": 90.85746733579664,
+            "stages": {
+              "VsmAllocatePagesPass/addToGraph/compute-1": {
+                "p50": 0.141312,
+                "p95": 0.14518399999999998,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/render-1": {
+                "p50": 0.007807999999999999,
+                "p95": 0.009696,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-2": {
+                "p50": 0.008192,
+                "p95": 0.009472,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-3": {
+                "p50": 0.004672,
+                "p95": 0.006176,
+                "n": 16
+              },
+              "VsmReceiverDemandPass/addToGraph/compute-1": {
+                "p50": 0.628864,
+                "p95": 0.630176,
+                "n": 16
+              },
+              "VsmSamplingPublicationPass/addToGraph/compute-1": {
+                "p50": 0.007871999999999999,
+                "p95": 0.009056,
+                "n": 16
+              }
+            },
+            "metrics": [
+              {
+                "metricId": "vsm.invalidationReasonMask",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 704
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 34385.60000002384
+              },
+              {
+                "metricId": "vsm.fullInvalidation",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 704
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 34385.60000002384
+              },
+              {
+                "metricId": "vsm.rebuildDepth",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 704
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 34385.60000002384
+              },
+              {
+                "metricId": "vsm.sourceRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 704
+                  }
+                },
+                "status": "available",
+                "value": 143,
+                "reason": null,
+                "observedAtHostMs": 34385.60000002384
+              },
+              {
+                "metricId": "vsm.casterRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 704
+                  }
+                },
+                "status": "available",
+                "value": 1,
+                "reason": null,
+                "observedAtHostMs": 34385.60000002384
+              },
+              {
+                "metricId": "vsm.invalidatedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 704
+                  }
+                },
+                "status": "not-applicable",
+                "value": null,
+                "reason": "Unchanged caster source: invalidation producer intentionally skipped",
+                "observedAtHostMs": 34384.5
+              },
+              {
+                "metricId": "vsm.dirtyPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 704
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 34398.89999997616
+              },
+              {
+                "metricId": "vsm.selectedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 704
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 34398.89999997616
+              },
+              {
+                "metricId": "vsm.pendingPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-eca92d34-824b-4f49-b0ad-31fe0ff1b631",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 704
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 34398.89999997616
+              }
+            ]
+          }
+        ],
+        "memory": {
+          "revision": 6009,
+          "resources": [],
+          "totalBytes": 254008449,
+          "peakBytes": 269821417,
+          "liveBytes": 254008449,
+          "retiredBytes": 0,
+          "livePeakBytes": 269799225,
+          "retiredPeakBytes": 145520,
+          "createdCount": 3060,
+          "destroyedCount": 2857,
+          "counts": {
+            "buffer": 192,
+            "texture": 11,
+            "sampler": 0,
+            "bindGroup": 0,
+            "pipeline": 0
+          },
+          "categories": {
+            "history": {
+              "bytes": 593,
+              "peakBytes": 593,
+              "count": 4
+            },
+            "resident": {
+              "bytes": 167193004,
+              "peakBytes": 167464980,
+              "count": 56
+            },
+            "transient": {
+              "bytes": 71440052,
+              "peakBytes": 71620132,
+              "count": 49
+            },
+            "upload": {
+              "bytes": 14080,
+              "peakBytes": 397888,
+              "count": 64
+            },
+            "work-cache": {
+              "bytes": 15360720,
+              "peakBytes": 30721440,
+              "count": 30
+            },
+            "profiler": {
+              "bytes": 0,
+              "peakBytes": 37732,
+              "count": 0
+            },
+            "readback": {
+              "bytes": 0,
+              "peakBytes": 2604,
+              "count": 0
+            }
+          },
+          "owners": {
+            "XeGtaoTemporal": {
+              "buffer": 416
+            },
+            "Fsr3UpscalerRuntime": {
+              "buffer": 176,
+              "texture": 1
+            },
+            "VirtualTextureResidency": {
+              "texture": 56164352
+            },
+            "VirtualTextureFeedback": {
+              "buffer": 2752996
+            },
+            "GPUStagingBufferAllocator": {
+              "buffer": 14080
+            },
+            "GpuAssetStore": {
+              "buffer": 1412
+            },
+            "GpuScene": {
+              "buffer": 156600
+            },
+            "GpuRenderWorld": {
+              "buffer": 848
+            },
+            "NativeTemporalSeed": {
+              "texture": 107827200
+            },
+            "FinalPixelLighting": {
+              "buffer": 1578064
+            },
+            "LocalLightWork": {
+              "buffer": 640
+            },
+            "VsmGeometryRaster": {
+              "buffer": 28209680
+            },
+            "NativeSurface": {
+              "buffer": 1248,
+              "texture": 4
+            },
+            "VisibilityWorkSet": {
+              "buffer": 135988
+            },
+            "Geometry/ProductMeshletWork": {
+              "buffer": 218288
+            },
+            "Geometry/FrameInstanceTransforms": {
+              "buffer": 473104
+            },
+            "Geometry/FrameGeometryArena": {
+              "buffer": 14650880
+            },
+            "Geometry/FrameGeometryVertices": {
+              "buffer": 128
+            },
+            "Visibility/TemporalOcclusion": {
+              "buffer": 18320
+            },
+            "ShadowGeometryWork": {
+              "buffer": 148100
+            },
+            "ShadowMeshletBounds": {
+              "buffer": 145520
+            },
+            "GPUTextureAllocator": {
+              "texture": 41472000
+            },
+            "GpuNativeMaterialPublication": {
+              "buffer": 17620
+            },
+            "NativeRasterWorkPartitions": {
+              "buffer": 20576
+            },
+            "NativeVisibilityPass": {
+              "buffer": 208
+            }
+          }
+        },
+        "adapter": {
+          "vendor": "nvidia",
+          "architecture": "turing",
+          "device": "",
+          "description": "",
+          "driver": null
+        },
+        "scope": "16 frames per ABBA leg, bounded diagnostic; VSM + Physical Sun, AO/SSR/GI disabled, FSR3/bloom/jitter disabled; no thermal qualification"
+      },
+      {
+        "images": [
+          {
+            "quality": "fast",
+            "debugView": "visibility",
+            "shadowPixels": 508669
+          },
+          {
+            "quality": "quality",
+            "debugView": "visibility",
+            "shadowPixels": 508653
+          },
+          {
+            "quality": "fast",
+            "debugView": "none",
+            "shadowPixels": 518400
+          },
+          {
+            "quality": "quality",
+            "debugView": "none",
+            "shadowPixels": 518400
+          }
+        ],
+        "scene": "sponza",
+        "instances": 103,
+        "materials": 25,
+        "width": 1920,
+        "height": 1080,
+        "rows": [
+          {
+            "nativeCost": {
+              "actualMs": 15.921152,
+              "neutralMs": 13.892192,
+              "incrementMs": 2.0289599999999997,
+              "pairedIncrementP50Ms": 2.0231839999999996,
+              "pairedIncrementMs": [
+                1.715536000000001,
+                1.9499679999999993,
+                2.7161600000000004,
+                2.4060639999999998,
+                2.0231839999999996,
+                1.6445119999999998,
+                2.0644159999999987,
+                2.013904000000001
+              ],
+              "samples": [
+                [
+                  16.244928,
+                  16.115712,
+                  14.215168,
+                  13.038112,
+                  13.35104,
+                  15.984864,
+                  15.921152,
+                  15.463072,
+                  15.370464,
+                  14.73472,
+                  15.16544,
+                  16.34304,
+                  16.20992,
+                  15.781888,
+                  16.09728,
+                  16.044032
+                ],
+                [
+                  14.41008,
+                  14.519488,
+                  11.636736,
+                  11.716608,
+                  11.732992,
+                  12.170592,
+                  13.327008,
+                  13.245088,
+                  13.11968,
+                  12.939136,
+                  14.241856,
+                  13.9776,
+                  13.895648,
+                  13.967328,
+                  14.221312,
+                  13.892192
+                ]
+              ],
+              "scope": "Same captured complete NativeSurface frame, interleaved actual/neutral/neutral/actual; differential includes compiler/register effects, no FPS inference"
+            },
+            "coverage": {
+              "receivers": 2073600,
+              "endpoints": 4147200,
+              "omitted": 0,
+              "missingKeys": [],
+              "statusCounts": {
+                "0": 4147200
+              }
+            },
+            "quality": "fast",
+            "refinement": {
+              "epoch": 2,
+              "phase": "view-settled",
+              "firstCompletedAtMs": 45121.799999952316,
+              "settledAtMs": 59027.299999952316,
+              "completedFrame": 489,
+              "texturesFull": true,
+              "geometryTarget": true,
+              "vsmValid": true,
+              "error": null
+            },
+            "vsm": {
+              "p50": 1.6296959999999998,
+              "p95": 1.873375999999999,
+              "n": 16
+            },
+            "surface": {
+              "p50": 16.793376000000002,
+              "p95": 19.188992,
+              "n": 16
+            },
+            "frame": {
+              "p50": 20.926464,
+              "p95": 23.798783999999998,
+              "n": 16
+            },
+            "submittedFps": 44.5310325692274,
+            "stages": {
+              "VsmAllocatePagesPass/addToGraph/compute-1": {
+                "p50": 0.13830399999999998,
+                "p95": 0.368608,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/render-1": {
+                "p50": 0.013984,
+                "p95": 0.016832,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-2": {
+                "p50": 0.008352,
+                "p95": 0.010208,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-3": {
+                "p50": 0.004928,
+                "p95": 0.005952,
+                "n": 16
+              },
+              "VsmReceiverDemandPass/addToGraph/compute-1": {
+                "p50": 1.041216,
+                "p95": 1.284768,
+                "n": 16
+              },
+              "VsmSamplingPublicationPass/addToGraph/compute-1": {
+                "p50": 0.007744,
+                "p95": 0.008192,
+                "n": 16
+              }
+            },
+            "metrics": [
+              {
+                "metricId": "vsm.invalidationReasonMask",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 506
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 59379.60000002384
+              },
+              {
+                "metricId": "vsm.fullInvalidation",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 506
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 59379.60000002384
+              },
+              {
+                "metricId": "vsm.rebuildDepth",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 506
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 59379.60000002384
+              },
+              {
+                "metricId": "vsm.sourceRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 506
+                  }
+                },
+                "status": "available",
+                "value": 75,
+                "reason": null,
+                "observedAtHostMs": 59379.60000002384
+              },
+              {
+                "metricId": "vsm.casterRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 506
+                  }
+                },
+                "status": "available",
+                "value": 1,
+                "reason": null,
+                "observedAtHostMs": 59379.60000002384
+              },
+              {
+                "metricId": "vsm.invalidatedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 506
+                  }
+                },
+                "status": "not-applicable",
+                "value": null,
+                "reason": "Unchanged caster source: invalidation producer intentionally skipped",
+                "observedAtHostMs": 59377.799999952316
+              },
+              {
+                "metricId": "vsm.dirtyPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 506
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 59415.10000002384
+              },
+              {
+                "metricId": "vsm.selectedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 506
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 59415.10000002384
+              },
+              {
+                "metricId": "vsm.pendingPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 506
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 59415.199999928474
+              }
+            ]
+          },
+          {
+            "nativeCost": {
+              "actualMs": 14.451072,
+              "neutralMs": 12.466176,
+              "incrementMs": 1.984895999999999,
+              "pairedIncrementP50Ms": 2.0270399999999986,
+              "pairedIncrementMs": [
+                2.0060160000000025,
+                1.1138879999999984,
+                2.053584,
+                1.804208000000001,
+                1.9274239999999994,
+                2.0270399999999986,
+                2.643776000000001,
+                2.3868959999999984
+              ],
+              "samples": [
+                [
+                  16.181536,
+                  16.53616,
+                  16.467968,
+                  13.576192,
+                  13.250976,
+                  13.494272,
+                  13.253888,
+                  13.299136,
+                  14.043136,
+                  14.684128,
+                  14.265312,
+                  14.451072,
+                  14.113248,
+                  15.569504,
+                  16.228352,
+                  16.492544
+                ],
+                [
+                  14.158848,
+                  14.546816,
+                  14.162496,
+                  13.653888,
+                  11.305472,
+                  11.332608,
+                  11.608576,
+                  11.336032,
+                  12.55424,
+                  12.318176,
+                  12.466176,
+                  12.196128,
+                  12.235232,
+                  12.159968,
+                  14.055328,
+                  13.891776
+                ]
+              ],
+              "scope": "Same captured complete NativeSurface frame, interleaved actual/neutral/neutral/actual; differential includes compiler/register effects, no FPS inference"
+            },
+            "coverage": {
+              "receivers": 2073600,
+              "endpoints": 4147200,
+              "omitted": 0,
+              "missingKeys": [],
+              "statusCounts": {
+                "0": 4147200
+              }
+            },
+            "quality": "quality",
+            "refinement": {
+              "epoch": 3,
+              "phase": "view-settled",
+              "firstCompletedAtMs": 45121.799999952316,
+              "settledAtMs": 74177.10000002384,
+              "completedFrame": 523,
+              "texturesFull": true,
+              "geometryTarget": true,
+              "vsmValid": true,
+              "error": null
+            },
+            "vsm": {
+              "p50": 1.6374079999999998,
+              "p95": 1.6503359999999996,
+              "n": 16
+            },
+            "surface": {
+              "p50": 17.083008000000003,
+              "p95": 17.465856,
+              "n": 16
+            },
+            "frame": {
+              "p50": 21.301247999999998,
+              "p95": 21.653696,
+              "n": 16
+            },
+            "submittedFps": 44.943820224719104,
+            "stages": {
+              "VsmAllocatePagesPass/addToGraph/compute-1": {
+                "p50": 0.139104,
+                "p95": 0.144416,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/render-1": {
+                "p50": 0.014112,
+                "p95": 0.015648,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-2": {
+                "p50": 0.00832,
+                "p95": 0.009504,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-3": {
+                "p50": 0.005216,
+                "p95": 0.008192,
+                "n": 16
+              },
+              "VsmReceiverDemandPass/addToGraph/compute-1": {
+                "p50": 1.0520639999999999,
+                "p95": 1.0593919999999997,
+                "n": 16
+              },
+              "VsmSamplingPublicationPass/addToGraph/compute-1": {
+                "p50": 0.007808,
+                "p95": 0.008544,
+                "n": 16
+              }
+            },
+            "metrics": [
+              {
+                "metricId": "vsm.invalidationReasonMask",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 540
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 74571.89999997616
+              },
+              {
+                "metricId": "vsm.fullInvalidation",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 540
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 74571.89999997616
+              },
+              {
+                "metricId": "vsm.rebuildDepth",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 540
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 74571.89999997616
+              },
+              {
+                "metricId": "vsm.sourceRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 540
+                  }
+                },
+                "status": "available",
+                "value": 75,
+                "reason": null,
+                "observedAtHostMs": 74571.89999997616
+              },
+              {
+                "metricId": "vsm.casterRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 540
+                  }
+                },
+                "status": "available",
+                "value": 1,
+                "reason": null,
+                "observedAtHostMs": 74571.89999997616
+              },
+              {
+                "metricId": "vsm.invalidatedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 540
+                  }
+                },
+                "status": "not-applicable",
+                "value": null,
+                "reason": "Unchanged caster source: invalidation producer intentionally skipped",
+                "observedAtHostMs": 74570.69999992847
+              },
+              {
+                "metricId": "vsm.dirtyPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 540
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 74611.19999992847
+              },
+              {
+                "metricId": "vsm.selectedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 540
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 74611.19999992847
+              },
+              {
+                "metricId": "vsm.pendingPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 540
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 74611.29999995232
+              }
+            ]
+          },
+          {
+            "nativeCost": {
+              "actualMs": 16.37456,
+              "neutralMs": 13.9216,
+              "incrementMs": 2.452959999999999,
+              "pairedIncrementP50Ms": 2.3921600000000005,
+              "pairedIncrementMs": [
+                2.2025760000000005,
+                2.216432,
+                2.3921600000000005,
+                2.297311999999999,
+                2.4355519999999986,
+                2.3950559999999985,
+                2.1190399999999983,
+                2.5015519999999993
+              ],
+              "samples": [
+                [
+                  15.75936,
+                  16.203776,
+                  16.191488,
+                  16.231552,
+                  16.440992,
+                  16.40672,
+                  16.137024,
+                  16.422144,
+                  16.441472,
+                  16.165568,
+                  16.449952,
+                  16.37456,
+                  16.070816,
+                  16.13392,
+                  16.428576,
+                  16.410624
+                ],
+                [
+                  13.9216,
+                  13.636384,
+                  14.064992,
+                  13.925184,
+                  14.164448,
+                  13.898944,
+                  14.099296,
+                  13.865248,
+                  13.846688,
+                  13.889248,
+                  14.16944,
+                  13.86496,
+                  13.82928,
+                  14.137376,
+                  14.010016,
+                  13.82608
+                ]
+              ],
+              "scope": "Same captured complete NativeSurface frame, interleaved actual/neutral/neutral/actual; differential includes compiler/register effects, no FPS inference"
+            },
+            "coverage": {
+              "receivers": 2073600,
+              "endpoints": 4147200,
+              "omitted": 0,
+              "missingKeys": [],
+              "statusCounts": {
+                "0": 4147200
+              }
+            },
+            "quality": "quality",
+            "refinement": {
+              "epoch": 3,
+              "phase": "view-settled",
+              "firstCompletedAtMs": 45121.799999952316,
+              "settledAtMs": 74177.10000002384,
+              "completedFrame": 540,
+              "texturesFull": true,
+              "geometryTarget": true,
+              "vsmValid": true,
+              "error": null
+            },
+            "vsm": {
+              "p50": 1.6389759999999998,
+              "p95": 1.6500480000000002,
+              "n": 16
+            },
+            "surface": {
+              "p50": 17.002335999999996,
+              "p95": 17.561568,
+              "n": 16
+            },
+            "frame": {
+              "p50": 21.179872,
+              "p95": 21.678079999999998,
+              "n": 16
+            },
+            "submittedFps": 45.44163589581536,
+            "stages": {
+              "VsmAllocatePagesPass/addToGraph/compute-1": {
+                "p50": 0.139264,
+                "p95": 0.14227199999999998,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/render-1": {
+                "p50": 0.014559999999999998,
+                "p95": 0.01568,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-2": {
+                "p50": 0.008192,
+                "p95": 0.009375999999999999,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-3": {
+                "p50": 0.00496,
+                "p95": 0.006016,
+                "n": 16
+              },
+              "VsmReceiverDemandPass/addToGraph/compute-1": {
+                "p50": 1.050784,
+                "p95": 1.05504,
+                "n": 16
+              },
+              "VsmSamplingPublicationPass/addToGraph/compute-1": {
+                "p50": 0.007744,
+                "p95": 0.009439999999999999,
+                "n": 16
+              }
+            },
+            "metrics": [
+              {
+                "metricId": "vsm.invalidationReasonMask",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 558
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 82962.89999997616
+              },
+              {
+                "metricId": "vsm.fullInvalidation",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 558
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 82962.89999997616
+              },
+              {
+                "metricId": "vsm.rebuildDepth",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 558
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 82962.89999997616
+              },
+              {
+                "metricId": "vsm.sourceRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 558
+                  }
+                },
+                "status": "available",
+                "value": 75,
+                "reason": null,
+                "observedAtHostMs": 82962.89999997616
+              },
+              {
+                "metricId": "vsm.casterRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 558
+                  }
+                },
+                "status": "available",
+                "value": 1,
+                "reason": null,
+                "observedAtHostMs": 82962.89999997616
+              },
+              {
+                "metricId": "vsm.invalidatedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 558
+                  }
+                },
+                "status": "not-applicable",
+                "value": null,
+                "reason": "Unchanged caster source: invalidation producer intentionally skipped",
+                "observedAtHostMs": 82961.69999992847
+              },
+              {
+                "metricId": "vsm.dirtyPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 558
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 82998
+              },
+              {
+                "metricId": "vsm.selectedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 558
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 82998.10000002384
+              },
+              {
+                "metricId": "vsm.pendingPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 558
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 82998.19999992847
+              }
+            ]
+          },
+          {
+            "nativeCost": {
+              "actualMs": 16.001024,
+              "neutralMs": 14.078048,
+              "incrementMs": 1.9229760000000002,
+              "pairedIncrementP50Ms": 1.8729600000000017,
+              "pairedIncrementMs": [
+                2.1205119999999997,
+                1.7804640000000003,
+                1.614992,
+                1.7088799999999997,
+                2.0863999999999994,
+                1.9027839999999987,
+                1.8105599999999997,
+                1.8729600000000017
+              ],
+              "samples": [
+                [
+                  16.041984,
+                  16.0256,
+                  15.761248,
+                  15.906784,
+                  15.820448,
+                  15.747776,
+                  16.001024,
+                  15.857664,
+                  15.814112,
+                  16.089088,
+                  15.845952,
+                  16.130048,
+                  16.103424,
+                  15.73264,
+                  16.026848,
+                  16.030112
+                ],
+                [
+                  13.902432,
+                  13.924128,
+                  14.219264,
+                  13.88784,
+                  14.260192,
+                  14.078048,
+                  14.259968,
+                  14.18096,
+                  13.868416,
+                  13.861984,
+                  14.20096,
+                  13.969472,
+                  14.338784,
+                  13.87616,
+                  13.8872,
+                  14.42384
+                ]
+              ],
+              "scope": "Same captured complete NativeSurface frame, interleaved actual/neutral/neutral/actual; differential includes compiler/register effects, no FPS inference"
+            },
+            "coverage": {
+              "receivers": 2073600,
+              "endpoints": 4147200,
+              "omitted": 0,
+              "missingKeys": [],
+              "statusCounts": {
+                "0": 4147200
+              }
+            },
+            "quality": "fast",
+            "refinement": {
+              "epoch": 4,
+              "phase": "view-settled",
+              "firstCompletedAtMs": 45121.799999952316,
+              "settledAtMs": 84471.5,
+              "completedFrame": 575,
+              "texturesFull": true,
+              "geometryTarget": true,
+              "vsmValid": true,
+              "error": null
+            },
+            "vsm": {
+              "p50": 1.6410239999999996,
+              "p95": 1.7155200000000006,
+              "n": 16
+            },
+            "surface": {
+              "p50": 16.982336000000004,
+              "p95": 17.221663999999997,
+              "n": 16
+            },
+            "frame": {
+              "p50": 21.171968,
+              "p95": 21.669567999999998,
+              "n": 16
+            },
+            "submittedFps": 45.81901490056481,
+            "stages": {
+              "VsmAllocatePagesPass/addToGraph/compute-1": {
+                "p50": 0.138848,
+                "p95": 0.14336,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/render-1": {
+                "p50": 0.014143999999999999,
+                "p95": 0.016735999999999997,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-2": {
+                "p50": 0.00832,
+                "p95": 0.008832,
+                "n": 16
+              },
+              "VsmAtlasRasterPass/addToGraph/compute-3": {
+                "p50": 0.004992,
+                "p95": 0.005728,
+                "n": 16
+              },
+              "VsmReceiverDemandPass/addToGraph/compute-1": {
+                "p50": 1.0510719999999998,
+                "p95": 1.054112,
+                "n": 16
+              },
+              "VsmSamplingPublicationPass/addToGraph/compute-1": {
+                "p50": 0.007776,
+                "p95": 0.018944,
+                "n": 16
+              }
+            },
+            "metrics": [
+              {
+                "metricId": "vsm.invalidationReasonMask",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 592
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 84922.29999995232
+              },
+              {
+                "metricId": "vsm.fullInvalidation",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 592
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 84922.29999995232
+              },
+              {
+                "metricId": "vsm.rebuildDepth",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 592
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 84922.29999995232
+              },
+              {
+                "metricId": "vsm.sourceRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 592
+                  }
+                },
+                "status": "available",
+                "value": 75,
+                "reason": null,
+                "observedAtHostMs": 84922.29999995232
+              },
+              {
+                "metricId": "vsm.casterRevision",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 592
+                  }
+                },
+                "status": "available",
+                "value": 1,
+                "reason": null,
+                "observedAtHostMs": 84922.29999995232
+              },
+              {
+                "metricId": "vsm.invalidatedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 592
+                  }
+                },
+                "status": "not-applicable",
+                "value": null,
+                "reason": "Unchanged caster source: invalidation producer intentionally skipped",
+                "observedAtHostMs": 84921.19999992847
+              },
+              {
+                "metricId": "vsm.dirtyPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 592
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 84956.69999992847
+              },
+              {
+                "metricId": "vsm.selectedPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 592
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 84956.69999992847
+              },
+              {
+                "metricId": "vsm.pendingPages",
+                "source": {
+                  "kind": "frame",
+                  "key": {
+                    "sessionId": "renderer-3a9253c2-c928-4b35-ba9e-1cd79564bf66",
+                    "deviceEpoch": 0,
+                    "attemptSerial": 592
+                  }
+                },
+                "status": "available",
+                "value": 0,
+                "reason": null,
+                "observedAtHostMs": 84956.69999992847
+              }
+            ]
+          }
+        ],
+        "memory": {
+          "revision": 5622,
+          "resources": [],
+          "totalBytes": 453100257,
+          "peakBytes": 475140161,
+          "liveBytes": 453100257,
+          "retiredBytes": 0,
+          "livePeakBytes": 475100209,
+          "retiredPeakBytes": 1636932,
+          "createdCount": 2841,
+          "destroyedCount": 2618,
+          "counts": {
+            "buffer": 209,
+            "texture": 14,
+            "sampler": 0,
+            "bindGroup": 0,
+            "pipeline": 0
+          },
+          "categories": {
+            "history": {
+              "bytes": 593,
+              "peakBytes": 593,
+              "count": 4
+            },
+            "resident": {
+              "bytes": 352965324,
+              "peakBytes": 353041788,
+              "count": 59
+            },
+            "transient": {
+              "bytes": 78468580,
+              "peakBytes": 80063348,
+              "count": 66
+            },
+            "upload": {
+              "bytes": 14720,
+              "peakBytes": 179904,
+              "count": 64
+            },
+            "work-cache": {
+              "bytes": 21651040,
+              "peakBytes": 43302080,
+              "count": 30
+            },
+            "profiler": {
+              "bytes": 0,
+              "peakBytes": 37732,
+              "count": 0
+            },
+            "readback": {
+              "bytes": 0,
+              "peakBytes": 2604,
+              "count": 0
+            }
+          },
+          "owners": {
+            "XeGtaoTemporal": {
+              "buffer": 416
+            },
+            "Fsr3UpscalerRuntime": {
+              "buffer": 176,
+              "texture": 1
+            },
+            "TextureResidency": {
+              "texture": 5592404
+            },
+            "VirtualTextureResidency": {
+              "texture": 236650496
+            },
+            "VirtualTextureFeedback": {
+              "buffer": 2752996
+            },
+            "GPUStagingBufferAllocator": {
+              "buffer": 14720
+            },
+            "GpuAssetStore": {
+              "buffer": 1412
+            },
+            "GpuScene": {
+              "buffer": 20380
+            },
+            "GpuRenderWorld": {
+              "buffer": 848
+            },
+            "NativeTemporalSeed": {
+              "texture": 107827200
+            },
+            "FinalPixelLighting": {
+              "buffer": 1578064
+            },
+            "LocalLightWork": {
+              "buffer": 640
+            },
+            "VsmGeometryRaster": {
+              "buffer": 33551824
+            },
+            "NativeSurface": {
+              "buffer": 1376,
+              "texture": 4
+            },
+            "VisibilityWorkSet": {
+              "buffer": 38232
+            },
+            "Geometry/ProductMeshletWork": {
+              "buffer": 389552
+            },
+            "Geometry/FrameInstanceTransforms": {
+              "buffer": 61664
+            },
+            "Geometry/FrameGeometryArena": {
+              "buffer": 21167104
+            },
+            "Geometry/FrameGeometryVertices": {
+              "buffer": 128
+            },
+            "Visibility/TemporalOcclusion": {
+              "buffer": 32592
+            },
+            "ShadowGeometryWork": {
+              "buffer": 50344
+            },
+            "ShadowMeshletBounds": {
+              "buffer": 259696
+            },
+            "GPUTextureAllocator": {
+              "texture": 41472000
+            },
+            "GpuNativeMaterialPublication": {
+              "buffer": 43124
+            },
+            "NativeRasterWorkPartitions": {
+              "buffer": 37152
+            },
+            "NativeVisibilityPass": {
+              "buffer": 240
+            },
+            "NativeExecutionBins": {
+              "buffer": 1555472
+            }
+          }
+        },
+        "adapter": {
+          "vendor": "nvidia",
+          "architecture": "turing",
+          "device": "",
+          "description": "",
+          "driver": null
+        },
+        "scope": "16 frames per ABBA leg, bounded diagnostic; VSM + Physical Sun, AO/SSR/GI disabled, FSR3/bloom/jitter disabled; no thermal qualification"
+      }
+    ]
+  },
+  "adapter": {
+    "vendor": "nvidia",
+    "architecture": "turing",
+    "device": "",
+    "description": "",
+    "isFallbackAdapter": false,
+    "subgroupMinSize": 32,
+    "subgroupMaxSize": 32
+  },
+  "environment": {
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36",
+    "webgpuExposed": true,
+    "wgslLanguageFeatures": [
+      "buffer_view",
+      "fragment_depth",
+      "immediate_address_space",
+      "linear_indexing",
+      "packed_4x8_integer_dot_product",
+      "pointer_composite_access",
+      "readonly_and_readwrite_storage_textures",
+      "subgroup_id",
+      "subgroup_uniformity",
+      "swizzle_assignment",
+      "texture_and_sampler_let",
+      "texture_formats_tier1",
+      "uniform_buffer_standard_layout",
+      "unrestricted_pointer_parameters"
+    ]
+  },
+  "timings": {
+    "oracleMs": 87829.1,
+    "browserLaunchMs": 386,
+    "navigationMs": 88323,
+    "totalMs": 90027
+  }
+}

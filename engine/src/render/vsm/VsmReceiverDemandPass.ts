@@ -1,4 +1,3 @@
-import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import { VSM_COMPACT_DEMAND_WORDS_WGSL } from "../../shaders/vsm_admission.js";
 import { VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
@@ -6,7 +5,6 @@ import {
   VSM_DIMENSIONS_WORD,
   VSM_CONTROL_WORD,
   VSM_PARAMETERS_WORD,
-  VSM_FOOTPRINT_WORD,
 } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import {
@@ -44,19 +42,10 @@ export interface VsmReceiverDemandInputs {
   readonly visibilityKey: ResourceId;
   readonly resources: VsmResources;
   readonly generation: number;
-  readonly geometry: NativeSurfaceGeometry;
-  readonly frameGeometry: ResourceId;
-  readonly frameInstances: ResourceId;
-  readonly source: ResourceId;
-  readonly payload: ResourceId;
-  readonly product: ResourceId;
-  readonly banks: readonly ResourceId[];
   readonly accumulate?: boolean;
 }
 
 export interface VsmDemandFrame {
-  readonly guide: ResourceId;
-  readonly spatial: ResourceId;
   readonly demand: ResourceId;
   readonly priority: ResourceId;
   readonly samplingConstants: ResourceId;
@@ -65,9 +54,8 @@ export interface VsmDemandFrame {
 }
 
 const CONSTANT_BYTES = VSM_PROJECTION_CONSTANT_BYTES;
-export function vsmReceiverDispatch(width: number, height: number, rate = 2): readonly [number, number] {
+export function vsmReceiverDispatch(width: number, height: number): readonly [number, number] {
   if (
-    (rate !== 1 && rate !== 2) ||
     !Number.isSafeInteger(width) ||
     width < 1 ||
     !Number.isSafeInteger(height) ||
@@ -75,7 +63,7 @@ export function vsmReceiverDispatch(width: number, height: number, rate = 2): re
   ) {
     throw new RangeError("VSM receiver demand extent is invalid");
   }
-  return [Math.ceil(width / (8 * rate)), Math.ceil(height / (8 * rate))];
+  return [Math.ceil(width / 8), Math.ceil(height / 8)];
 }
 
 function packConstants(input: VsmReceiverDemandInputs, resources: VsmResources): ArrayBuffer {
@@ -97,17 +85,11 @@ function packConstants(input: VsmReceiverDemandInputs, resources: VsmResources):
       resources.capabilities.clipLevels,
       input.generation >>> 0,
       resources.capabilities.demandCapacity,
-      (input.frame.settings ?? VSM_DEFAULT_SETTINGS).quality === "fast" ? 2 : 1,
+      0,
     ],
     VSM_CONTROL_WORD,
   );
   floats.set([1 / input.width, 1 / input.height, 1, 0], VSM_PARAMETERS_WORD);
-  const settings = input.frame.settings ?? VSM_DEFAULT_SETTINGS;
-  const activeRadius = 2;
-  floats.set(
-    [activeRadius, activeRadius, settings.clipTransitionRatio, resources.capabilities.border],
-    VSM_FOOTPRINT_WORD,
-  );
   return data;
 }
 
@@ -145,7 +127,6 @@ export class VsmReceiverDemandPass {
   }
 
   private readonly constants: GPUBuffer;
-  private readonly geometryConstants: GPUBuffer;
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedComputePipeline;
   private readonly coarsePipeline: PreparedComputePipeline;
@@ -160,17 +141,6 @@ export class VsmReceiverDemandPass {
     private readonly device: GPUDevice,
     private readonly demandDiagnostics = false,
   ) {
-    if (
-      device.limits.maxStorageBuffersPerShaderStage < (demandDiagnostics ? 14 : 13) ||
-      device.limits.maxStorageTexturesPerShaderStage < 2
-    ) {
-      throw new RangeError("VSM receiver requires complete geometry/demand bindings and two guide outputs");
-    }
-    this.geometryConstants = device.createBuffer({
-      label: "VSM/receiver geometry addresses",
-      size: 48,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
     this.constants = device.createBuffer({
       label: "VSM/receiver demand constants",
       size: CONSTANT_BYTES,
@@ -190,22 +160,6 @@ export class VsmReceiverDemandPass {
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        ...[11, 12, 13, 14, 15, 16, 17, 18].map((binding) => ({
-          binding,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "read-only-storage" as const },
-        })),
-        {
-          binding: 19,
-          visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { format: "rgba32float", access: "write-only" },
-        },
-        {
-          binding: 20,
-          visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { format: "rgba32uint", access: "write-only" },
-        },
         ...(this.demandDiagnostics
           ? [{ binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" as const } }]
           : []),
@@ -272,12 +226,9 @@ export class VsmReceiverDemandPass {
     if (!demandBuffer) {
       throw new Error("VSM demand buffer is unavailable");
     }
-    const rate = (input.frame.settings ?? VSM_DEFAULT_SETTINGS).quality === "fast" ? 2 : 1;
-    const workWidth = Math.ceil(input.width / rate);
-    const workHeight = Math.ceil(input.height / rate);
     let diagnostic: ResourceId | undefined;
     if (this.demandDiagnostics) {
-      const [groupsX, groupsY] = vsmReceiverDispatch(input.width, input.height, rate);
+      const [groupsX, groupsY] = vsmReceiverDispatch(input.width, input.height);
       const size = 16 + groupsX * groupsY * 16;
       if (size > this.device.limits.maxStorageBufferBindingSize || size > this.device.limits.maxBufferSize) {
         throw new RangeError("VSM demand diagnostic capacity exceeds device limits");
@@ -329,17 +280,7 @@ export class VsmReceiverDemandPass {
       { kind: "imported" },
       input.resources.pageConstants,
     );
-    const geometryConstants = graph.import_resource(
-      "VSM/receiver geometry addresses",
-      { kind: "imported" },
-      this.geometryConstants,
-    );
     const update = graph.add("VSM/update receiver demand constants", input, (data, _resources, context) => {
-      const addresses = new Uint32Array(12);
-      addresses.set(data.geometry.source);
-      addresses.set(data.geometry.sourcePayload, 4);
-      addresses.set([data.width, data.height, 0, data.generation], 8);
-      (context.encoder as GPUCommandContext).writeBuffer(this.geometryConstants, 0, addresses.buffer, 0, 48);
       (context.encoder as GPUCommandContext).writeBuffer(
         this.constants,
         0,
@@ -370,7 +311,6 @@ export class VsmReceiverDemandPass {
       );
     });
     update.read(input.depthRange);
-    const currentGeometry = update.write(geometryConstants);
     const currentConstants = update.write(constants);
     const samplingConstants = update.write(sampling);
     const produce = graph.add("VSM/receiver demand", {}, (_data, resources, context) => {
@@ -412,15 +352,6 @@ export class VsmReceiverDemandPass {
           { binding: 6, resource: { buffer: resources.get(input.instances) as GPUBuffer } },
           { binding: 8, resource: { buffer: priorityBuffer } },
           { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
-          { binding: 10, resource: { buffer: resources.get(currentGeometry) as GPUBuffer } },
-          ...[input.source, input.payload, input.frameInstances, input.product, ...input.banks].map(
-            (id, index) => ({
-              binding: 11 + index,
-              resource: { buffer: resources.get(id) as GPUBuffer },
-            }),
-          ),
-          { binding: 19, resource: resolveTextureView(resources.get(guide)) },
-          { binding: 20, resource: resolveTextureView(resources.get(spatial)) },
           ...(diagnostic === undefined
             ? []
             : [{ binding: 7, resource: { buffer: resources.get(diagnostic) as GPUBuffer } }]),
@@ -429,7 +360,7 @@ export class VsmReceiverDemandPass {
       const pass = beginNativeComputePass(command, 209, { label: "VSM/receiver demand" });
       pass.setPipeline(this.pipeline.requirePrepared());
       pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(...vsmReceiverDispatch(input.width, input.height, rate));
+      pass.dispatchWorkgroups(...vsmReceiverDispatch(input.width, input.height));
       pass.setPipeline(this.coarsePipeline.requirePrepared());
       pass.dispatchWorkgroups(profile.clipLevels);
       pass.end();
@@ -457,31 +388,6 @@ export class VsmReceiverDemandPass {
       compact.dispatchWorkgroups(1);
       compact.end();
     });
-    const guide = produce.create("VSM/receiver guide", {
-      kind: "transient_texture",
-      width: rate === 2 ? workWidth : 1,
-      height: rate === 2 ? workHeight : 1,
-      format: "rgba32float",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-    });
-    const spatial = produce.create("VSM/receiver spatial", {
-      kind: "transient_texture",
-      width: rate === 2 ? workWidth : 1,
-      height: rate === 2 ? workHeight : 1,
-      format: "rgba32uint",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
-    });
-    for (const id of [
-      currentGeometry,
-      input.source,
-      input.payload,
-      input.frameGeometry,
-      input.frameInstances,
-      input.product,
-      ...input.banks,
-    ]) {
-      produce.read(id);
-    }
     produce.read(currentConstants);
     produce.read(input.camera);
     produce.read(input.depth);
@@ -497,8 +403,6 @@ export class VsmReceiverDemandPass {
     }
     produce.make_side_effect();
     return {
-      guide,
-      spatial,
       demand: producedDemand,
       priority: producedPriority,
       samplingConstants,
@@ -509,7 +413,6 @@ export class VsmReceiverDemandPass {
 
   destroy(): void {
     this.bindGroups.clear();
-    this.geometryConstants.destroy();
     this.constants.destroy();
     this.compactConstants.destroy();
     this.diagnosticWorkgroups?.destroy();

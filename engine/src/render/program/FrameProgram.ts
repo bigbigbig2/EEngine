@@ -367,7 +367,7 @@ const PRODUCT_SPEC: Readonly<
     domain: "gpu-work",
     format: "structured-buffer",
     value: "bounded directional VSM receiver demand",
-    coverage: "fixed-profile representative opaque receivers (2x2 fast / full-rate quality)",
+    coverage: "full-coverage depth-driven opaque receivers",
     invalid: "zero demand header",
     version: "frame"
   },

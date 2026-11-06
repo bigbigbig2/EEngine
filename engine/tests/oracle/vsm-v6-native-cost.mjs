@@ -10,10 +10,6 @@ export async function nativeShadowCost(device, frame, sources, registry) {
     const original = source.descriptor.source;
     const changed = original
       .replace(
-        "sun_visibility = vsm_reconstruct_visibility(pixel, resolved_position, face, work.instance_slot);",
-        "sun_visibility = 1.0;"
-      )
-      .replace(
         "sun_visibility = vsm_sample_directional(resolved_position, face, incident, pixel);",
         "sun_visibility = 1.0;"
       );

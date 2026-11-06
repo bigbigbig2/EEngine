@@ -2,20 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { vsmReceiverDispatch } from "../../.test-dist/render/vsm/VsmReceiverDemandPass.js";
 import { vsmSamplingWgsl } from "../../.test-dist/shaders/vsm_sampling.js";
-import { VSM_RECEIVER_GUIDE_BYTES } from "../../.test-dist/gpu/GpuVsmReceiverAbi.js";
-
-test("fixed execution domains cover odd tails, reject adaptive rates and exclude native atlas sampling", () => {
-  assert.deepEqual(vsmReceiverDispatch(1920, 1080), [120, 68]);
-  assert.deepEqual(vsmReceiverDispatch(65, 49), [5, 4]);
-  assert.deepEqual(vsmReceiverDispatch(65, 49, 1), [9, 7]);
-  for (const rate of [0, 3, 0.5, NaN]) assert.throws(() => vsmReceiverDispatch(65, 49, rate), RangeError);
-  assert.equal(VSM_RECEIVER_GUIDE_BYTES, 32);
-  assert.doesNotMatch(
-    vsmSamplingWgsl(true, "fast"),
-    /textureSampleCompareLevel|textureGather|vsm_sample_directional/,
-  );
-  assert.match(vsmSamplingWgsl(true, "quality"), /textureSampleCompareLevel/);
-  assert.doesNotMatch(vsmSamplingWgsl(), /textureGather|vsm_bilinear_tap|vsm_search_for_blockers/);
+test("full-rate receiver domain and compile-time fixed PCF profiles", () => {
+  assert.deepEqual(vsmReceiverDispatch(1920, 1080), [240, 135]);
+  assert.deepEqual(vsmReceiverDispatch(65, 49), [9, 7]);
+  for (const width of [0, -1, 0.5, NaN]) assert.throws(() => vsmReceiverDispatch(width, 49), RangeError);
+  const fast = vsmSamplingWgsl(true, "fast");
+  const quality = vsmSamplingWgsl(true, "quality");
+  assert.match(fast, /vsm_sample_directional/);
+  assert.match(fast, /textureSampleCompareLevel/);
+  assert.doesNotMatch(fast, /for \(var tap|vsm_reconstruct|textureGather/);
+  assert.match(quality, /tap < 4u/);
 });
 
 test("all Gaussian bilinear texels stay inside the complete 4-texel physical gutter", () => {

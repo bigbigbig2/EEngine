@@ -28,7 +28,6 @@ struct VsmGeometryConstants {
   depth_range: vec4f,
   identity: vec4u,
   selector: vec4f,
-  footprint: vec4f,
 }
 `;
 

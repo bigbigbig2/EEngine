@@ -7,7 +7,6 @@ import {
   VSM_DEPTH_RANGE_BYTE_OFFSET,
   VSM_IDENTITY_BYTE_OFFSET,
   VSM_SELECTOR_WORD,
-  VSM_FOOTPRINT_WORD,
 } from "../../gpu/GpuVsmProjectionAbi.js";
 export { VSM_PROJECTION_CONSTANT_BYTES, VSM_DEPTH_RANGE_BYTE_OFFSET, VSM_IDENTITY_BYTE_OFFSET };
 export const VSM_DEPTH_RANGE_BYTES = 16;
@@ -126,8 +125,6 @@ export function packVsmProjection(frame: VsmDirectionalFrameConstants): ArrayBuf
     f.set(frame.clipOriginExtent[level] ?? [0, 0, 0, 0], 16 + level * 4);
   }
   f.set([...frame.cameraPosition, (frame.settings ?? VSM_DEFAULT_SETTINGS).clipSelectionBias], VSM_SELECTOR_WORD);
-  // Future PCSS must publish its maximum footprint here before enabling taps.
-  f.set([0, 0, 0, 0], VSM_FOOTPRINT_WORD);
   u.set([frame.projectionEpoch, frame.namespace, 0, 0], VSM_IDENTITY_BYTE_OFFSET / 4);
   return data;
 }

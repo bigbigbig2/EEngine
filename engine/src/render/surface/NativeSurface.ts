@@ -238,26 +238,14 @@ export class NativeSurface {
       label: "NativeSurface/VSM hardware comparison",
       compare: "greater-equal", minFilter: "linear", magFilter: "linear"
     });
-    const spatial = this.device.createTexture({
-      label: "NativeSurface/disabled VSM spatial", size: [1, 1], format: "rgba32uint",
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
-    const lowVisibility = this.device.createTexture({
-      label: "NativeSurface/disabled VSM visibility", size: [1, 1], format: "r8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
     this.neutralBuffers = [shadowConstants];
     this.neutralBuffers.forEach((buffer) => this.track(buffer, "buffer", buffer.size));
     this.track(shadowVisibility, "texture", 4);
-    this.neutralTextures = [shadowVisibility, spatial, lowVisibility];
-    this.track(spatial, "texture", 16);
-    this.track(lowVisibility, "texture", 1);
+    this.neutralTextures = [shadowVisibility];
     this.neutralEntries = [
       { binding: 8, resource: { buffer: shadowConstants } },
       { binding: 10, resource: createNativeTextureView(shadowVisibility) },
-      { binding: 16, resource: sampler },
-      { binding: 18, resource: createNativeTextureView(spatial) },
-      { binding: 19, resource: createNativeTextureView(lowVisibility) }
+      { binding: 16, resource: sampler }
     ];
     return this.neutralEntries;
   }

@@ -1,6 +1,6 @@
-import { reconstructionOracle } from "./vsm-v5-reconstruction.mjs";
-import { queryStateOracle } from "./vsm-v5-query-state.mjs";
-import { hardwareCompareOracle } from "./vsm-v5-hardware-compare.mjs";
+import { nativePageCoverage } from "./vsm-v6-coverage.mjs";
+import { queryStateOracle } from "./vsm-v6-query-state.mjs";
+import { hardwareCompareOracle } from "./vsm-v6-hardware-compare.mjs";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
@@ -8,23 +8,18 @@ import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { VsmReceiverDemandPass } from "../../.test-dist/render/vsm/VsmReceiverDemandPass.js";
-import { VsmLowRateShadowPass } from "../../.test-dist/render/vsm/VsmLowRateShadowPass.js";
 const check = (v, m) => {
   if (!v) throw new Error(m);
 };
-export async function runVsmV5GpuOracle(device) {
-  const receiver = new VsmReceiverDemandPass(device),
-    resolve = new VsmLowRateShadowPass(device);
+export async function runVsmV6GpuOracle(device) {
+  const receiver = new VsmReceiverDemandPass(device);
   try {
     await receiver.preparePipelines();
-    await resolve.preparePipelines();
   } finally {
     receiver.destroy();
-    resolve.destroy();
   }
   const numeric = await hardwareCompareOracle(device);
   const queryStates = await queryStateOracle(device);
-  const reconstruction = await reconstructionOracle(device);
   let renderer = new Renderer({ autoExposure: false, fixedExposure: 1 });
   const adapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
   // Renderer needs its full admitted capability closure; this independent
@@ -96,17 +91,29 @@ export async function runVsmV5GpuOracle(device) {
       const resolvePass = dump.passes.find(
         (p) => p.name === "VSM/fixed low-rate shadow resolve" && !p.culled,
       );
-      check(!!resolvePass === (quality === "fast"), "Wrong fixed profile graph");
+      check(!resolvePass, "Retired low-rate resolve is still executable");
       cases.push({ quality, frame: renderer.frame_count, passCount: dump.executablePassOrder.length });
     }
     const surface = renderer._defaultViewState.surface;
+    let observedFrame;
+    const prepareFrame = surface.prepareFrameNow.bind(surface);
+    surface.prepareFrameNow = (frame, ...rest) => { observedFrame = frame; return prepareFrame(frame, ...rest); };
+    const coverage = [];
+    const checkCoverage = async label => {
+      const runtime = renderer.graphics.render_world.runtime(scene);
+      coverage.push({ label, ...await nativePageCoverage(renderer.device, observedFrame,
+        runtime.nativeMaterials.active.sources, renderer.graphics.appearance_programs,
+        renderer.worldStates.get(scene).vsm) });
+    };
+    await tick();
+    await checkCoverage("mirrored thin geometry");
     const encode = surface.encode.bind(surface);
     let abortOnce = true;
     surface.encode = (encoder) => {
       encode(encoder);
       if (abortOnce) {
         abortOnce = false;
-        throw new Error("VSM V5 deliberate after-consumer abort");
+        throw new Error("VSM V6 deliberate after-consumer abort");
       }
     };
     const beforeAbort = renderer.frame_count;
@@ -115,7 +122,7 @@ export async function runVsmV5GpuOracle(device) {
       renderer.render(scene, camera);
       throw new Error("Expected abort");
     } catch (error) {
-      check(error.message.includes("VSM V5 deliberate"), error.message);
+      check(error.message.includes("VSM V6 deliberate"), error.message);
     }
     check(renderer.frame_count === beforeAbort, "Abort advanced submitted frame");
     check(
@@ -126,14 +133,76 @@ export async function runVsmV5GpuOracle(device) {
     box.position.x += 0.2;
     await tick();
     await tick();
+    await checkCoverage("moving caster");
+    camera.position.set(2.8, 1.8, 4.5);
+    camera.update();
+    renderer.temporal_jitter_enabled = true;
+    await tick();
+    await checkCoverage("moving jittered camera");
+    // Supported Camera base accepts custom finite/orthographic projection.
+    const infiniteProjection = camera.updateProjection.bind(camera);
+    camera.updateProjection = () => {
+      infiniteProjection();
+      camera.projectionMatrix[10] = camera.near / (camera.far - camera.near);
+      camera.projectionMatrix[14] = camera.near * camera.far / (camera.far - camera.near);
+    };
+    camera.update();
+    await tick();
+    await checkCoverage("finite reverse-Z perspective");
+    camera.updateProjection = () => {
+      camera.projectionMatrix.fill(0);
+      camera.projectionMatrix[0] = 0.25;
+      camera.projectionMatrix[5] = 0.25 * camera.aspect;
+      camera.projectionMatrix[10] = 1 / (camera.far - camera.near);
+      camera.projectionMatrix[14] = camera.far / (camera.far - camera.near);
+      camera.projectionMatrix[15] = 1;
+    };
+    camera.update();
+    await tick();
+    await checkCoverage("orthographic reverse-Z");
+    camera.updateProjection = infiniteProjection;
+    const offset = 10000;
+    for (const mesh of [box, floor, mirror]) mesh.position.x += offset;
+    camera.position.x += offset;
+    camera.lookAt({ x: offset, y: 0, z: 0 });
+    camera.update();
+    await tick();
+    await tick();
+    await checkCoverage("large world offset");
+    const dirtyCounts = async () => {
+      const metas = renderer.worldStates.get(scene).vsm.getBuffer("metaTable");
+      const read = renderer.device.createBuffer({ size: metas.size,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const encoder = renderer.device.createCommandEncoder();
+      encoder.copyBufferToBuffer(metas, 0, read, 0, metas.size);
+      renderer.device.queue.submit([encoder.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const words = new Uint32Array(read.getMappedRange());
+      let count = 0;
+      for (let i = 0; i < words.length; i += 8) if (words[i + 3] & 2) count++;
+      read.unmap(); read.destroy();
+      return count;
+    };
+    const backlog = [await dirtyCounts()];
+    for (let i = 0; i < 128 && backlog.at(-1); i++) { await tick(); backlog.push(await dirtyCounts()); }
+    check(backlog.at(-1) === 0, "Stationary dirty backlog failed to drain: " + backlog);
+    const beforeSun = renderer.worldStates.get(scene).generation.currentProjectionEpoch;
+    scene.physical_environment.setSun([0, 1, 0], [1.474, 1.8504, 1.91198]);
+    await tick();
+    check(renderer.worldStates.get(scene).generation.currentProjectionEpoch > beforeSun, "Sun did not invalidate projection");
+    await checkCoverage("sun projection changed");
+    for (const mesh of [box, floor, mirror]) mesh.position.x -= offset;
+    camera.position.x -= offset;
+    camera.lookAt({ x: 0, y: 0, z: 0 });
+    camera.update();
     renderer.resize(67, 51);
     camera.aspect = 67 / 51;
     camera.update();
     await tick();
     const resized = renderer._lastFrameGraph.compiled.dump();
     check(
-      resized.resources.some((r) => r.name === "VSM/low-rate visibility"),
-      "Resize lost low-rate product",
+      !resized.resources.some((r) => /VSM\/(low-rate visibility|receiver guide|receiver spatial)/.test(r.name)),
+      "Resize resurrected retired shadow products",
     );
     const alternate = new Scene();
     alternate.add(Mesh.from(geometry, material));
@@ -158,9 +227,10 @@ export async function runVsmV5GpuOracle(device) {
     await renderer.prepare(scene);
     await tick();
     check(renderer.deviceEpoch === 2, "Device recovery did not rebuild epoch");
+    renderer.fsr3_enabled = true;
     renderer.setAmbientOcclusionSettings({ enabled: true, mode: "fast" });
     renderer.setScreenSpaceReflectionsSettings({ enabled: true });
-    renderer.setVsmSettings({ debugView: "low-rate-visibility" });
+    renderer.setVsmSettings({ debugView: "visibility" });
     await tick();
     await tick();
     renderer.setVsmSettings({ debugView: "none" });
@@ -171,7 +241,8 @@ export async function runVsmV5GpuOracle(device) {
       assertions: 17,
       cases,
       numeric,
-      reconstruction,
+      coverage,
+      backlog,
       queryStates,
       lifecycle: [
         "after-consumer abort/retry",

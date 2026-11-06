@@ -1,4 +1,5 @@
-import { nativeShadowCost } from "./vsm-v5-native-cost.mjs";
+import { nativePageCoverage } from "./vsm-v6-coverage.mjs";
+import { nativeShadowCost } from "./vsm-v6-native-cost.mjs";
 import { prepareRendererProfile } from "../../.test-dist/devtools/RendererInstrumentation.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
@@ -15,7 +16,7 @@ const dist = (a) => {
   const b = [...a].sort((a, b) => a - b);
   return { p50: b[Math.ceil(b.length * 0.5) - 1], p95: b[Math.ceil(b.length * 0.95) - 1], n: b.length };
 };
-export async function runVsmV5ReviewGpu() {
+export async function runVsmV6ReviewGpu() {
   const results = [];
   for (const name of ["dungeon"]) {
     const scene = new Scene(),
@@ -45,18 +46,6 @@ export async function runVsmV5ReviewGpu() {
         await source.activateCell(cell, scene);
         active.push(cell.key);
       }
-      const texturesByView = new WeakMap();
-      const createTexture = renderer.device.createTexture.bind(renderer.device);
-      renderer.device.createTexture = (descriptor) => {
-        const texture = createTexture(descriptor),
-          createView = texture.createView.bind(texture);
-        texture.createView = (...args) => {
-          const view = createView(...args);
-          texturesByView.set(view, texture);
-          return view;
-        };
-        return texture;
-      };
       await renderer.prepare(scene);
       camera.aspect = 1920 / 1080;
       camera.fovDegrees = 60;
@@ -84,8 +73,6 @@ export async function runVsmV5ReviewGpu() {
       let observedFrame,
         captureImage = false,
         imageReadback = null;
-      let lowReadback = null,
-        guideReadback = null;
       const nativePrepare = surface.prepareFrameNow.bind(surface),
         nativeEncode = surface.encode.bind(surface);
       surface.prepareFrameNow = (frame, ...rest) => {
@@ -99,34 +86,6 @@ export async function runVsmV5ReviewGpu() {
             size: 1920 * 1080 * 8,
             usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
           });
-          if (observedFrame.lightingEntries.some((e) => e.binding === 19)) {
-            const low = texturesByView.get(
-              observedFrame.lightingEntries.find((e) => e.binding === 19).resource
-            );
-            const spatial = texturesByView.get(
-              observedFrame.lightingEntries.find((e) => e.binding === 18).resource
-            );
-            if (low && spatial) {
-              lowReadback = renderer.device.createBuffer({
-                size: 1024 * 540,
-                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
-              });
-              guideReadback = renderer.device.createBuffer({
-                size: 960 * 540 * 16,
-                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
-              });
-              encoder.copyTextureToBuffer(
-                { texture: low },
-                { buffer: lowReadback, bytesPerRow: 1024 },
-                [960, 540]
-              );
-              encoder.copyTextureToBuffer(
-                { texture: spatial },
-                { buffer: guideReadback, bytesPerRow: 960 * 16 },
-                [960, 540]
-              );
-            }
-          }
           encoder.copyTextureToBuffer(
             { texture: observedFrame.output },
             { buffer: imageReadback, bytesPerRow: 1920 * 8 },
@@ -176,7 +135,6 @@ export async function runVsmV5ReviewGpu() {
           await new Promise((resolve) => setTimeout(resolve, 5));
         }
       };
-      const retainedLow = [];
       let fullFast = null;
       const captures = [
         { label: "combined", quality: "fast", bias: 8, mode: "all", debug: "none", roughness: 0.3 },
@@ -320,17 +278,6 @@ export async function runVsmV5ReviewGpu() {
         let compared = 0,
           mismatched = 0,
           maxDifference = 0;
-        if (label === "quality-mask" && retainedLow.length) {
-          for (const a of retainedLow) {
-            const x = a.pixel & 65535,
-              y = a.pixel >>> 16;
-            const v = decodeFloat16(bits[(y * 1920 + x) * 4]);
-            const diff = Math.abs(v - a.visibility);
-            compared++;
-            if (diff > 0.02) mismatched++;
-            maxDifference = Math.max(maxDifference, diff);
-          }
-        }
         let fullComparison = null;
         if (label === "fast-mask") fullFast = bits.slice();
         if (label === "quality-mask" && fullFast) {
@@ -370,50 +317,9 @@ export async function runVsmV5ReviewGpu() {
           fullComparison,
           png: btoa(binary)
         });
-        if (lowReadback) {
-          await lowReadback.mapAsync(GPUMapMode.READ);
-          await guideReadback.mapAsync(GPUMapMode.READ);
-          const low = new Uint8Array(lowReadback.getMappedRange()),
-            guide = new Uint32Array(guideReadback.getMappedRange());
-          const small = new OffscreenCanvas(960, 540),
-            sc = small.getContext("2d"),
-            si = sc.createImageData(960, 540);
-          let valid = 0,
-            shadowed = 0;
-          for (let y = 0; y < 540; y++)
-            for (let x = 0; x < 960; x++) {
-              const v = low[y * 1024 + x],
-                at = (y * 960 + x) * 4;
-              si.data.set([v, v, v, 255], at);
-              if (guide[at + 2] !== 0xffffffff) {
-                if (label === "fast-mask") retainedLow.push({ pixel: guide[at + 3], visibility: v / 255 });
-                valid++;
-                if (v < 128) shadowed++;
-              }
-            }
-          sc.putImageData(si, 0, 0);
-          const raw = new Uint8Array(await (await small.convertToBlob({ type: "image/png" })).arrayBuffer());
-          let bin = "";
-          for (const b of raw) bin += String.fromCharCode(b);
-          images.push({
-            label: label + "-raw",
-            quality,
-            debugView: "raw-low-rate",
-            validGuideCells: valid,
-            shadowedCells: shadowed,
-            png: btoa(bin)
-          });
-          lowReadback.unmap();
-          guideReadback.unmap();
-          lowReadback.destroy();
-          guideReadback.destroy();
-          lowReadback = null;
-          guideReadback = null;
-        }
         imageReadback.unmap();
         imageReadback.destroy();
       }
-      check(retainedLow.length > 0, "Raw Guide readback was not captured");
       const lowSpecular = images.find((i) => i.label === "specular-low");
       const qualitySpecular = images.find((i) => i.label === "specular-low-quality");
       check(lowSpecular.png === qualitySpecular.png, "VSM profile changed isolated environment specular");
@@ -427,7 +333,7 @@ export async function runVsmV5ReviewGpu() {
         await draw(16);
         const capture = await finishRendererCapture(renderer);
         const stages = {};
-        for (const id of [198, 199, 200, 201, 209, 210, 211]) {
+        for (const id of [198, 199, 200, 201, 209, 210]) {
           const scope = renderer.devtools.catalog.scope(id);
           if (scope)
             stages[scope.name] = dist(
@@ -449,7 +355,11 @@ export async function runVsmV5ReviewGpu() {
           runtime.nativeMaterials.active.sources,
           renderer.graphics.appearance_programs
         );
+        const coverage = await nativePageCoverage(renderer.device, observedFrame,
+          runtime.nativeMaterials.active.sources, renderer.graphics.appearance_programs,
+          renderer.worldStates.get(scene).vsm);
         attribution.push({
+          coverage,
           quality,
           refinement,
           stages,

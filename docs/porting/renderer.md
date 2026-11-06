@@ -2783,3 +2783,13 @@ Local 工程集成：`loadAssetRelease.ts` 的离散块激活/逐块退休直接
 | [nanite-webgpu](https://github.com/Scthe/nanite-webgpu/tree/b9cd33f65bb3cdba0464717e0fa621d330d2116f)，`b9cd33f65bb3cdba0464717e0fa621d330d2116f`，MIT；`cullMeshletsPass.wgsl.ts`、`drawnMeshletsBuffer.ts`、`rasterizeSwPass.wgsl.ts` | **仅对照研究** WebGPU cull/indirect/布局，不作完整替代 | 拒绝全 leaf meshlet×instance 预分配、16-bit depth/压缩normal软件光栅与 billboard 替代生产几何；重复实例三角形数量不代表本包独特几何驻留能力。 |
 
 Local original：磁盘 Range/Worker 有界流水线、增量世界与材质事务、完整候选溢出处理、consumer epoch 合并、WebGPU映射/abort/fence/device 生命周期。上述本地方案尚无新 oracle/真实生产 GPU 消费证据；实施后才逐项更新 Adopt/Adapt 与未覆盖列表。旧来源及原失败记录保持原状态。
+
+
+<a id="2026-11-07-vsm-v6-full-rate"></a>
+## 2026-11-07 VSM V6 Full-Rate Fast
+
+Reference（未复制源码）：Graphics Programming博客 `b6c8eef5f75095e2886976a76cf1faa1431ee344`，`blog/2026/2026-10-12-virtual-shadow-maps/index.md::2.1.2 Mark Visible Pages`及Page Caching→本地全率Depth/Visibility扫描。保留每有效receiver标页和cache思想，64页面、GPU allocation/dirty/raster保持本仓库所有权；未采用文章128页/allocator，未核定文章代码许可，不声明代码移植。
+
+Retained Adapt：Filament `f840f1e6aa65ec915f6bc8a2c67869f5ad631e35` Apache-2.0，`surface_shadowing.fs::ShadowSample_PCF_Low`→`vsm_sampling` Quality PCF4→Native Direct Sun；保留Gaussian weights/offsets、4 compare/16，WGSL comparison、Reverse-Z、per-center bias和finite capped slope为已声明适配。Fast PCF1是本地新固定profile，不能称为Filament PCF Low的忠实移植。Timberdoodle `1987cf3b8ddda42585d2470bb5806efbc96c6cae` Apache-2.0 selector/page语义与Sundial `c262b6f16bc1cf9ee41ac9c796d29fa5053e0d3d` MIT完整gutter raster适配保留；license/notice仍在`engine/src/render/assets/vsm/`。
+
+Local：依据仓库`04e32ee`实际Depth反投影，新增数值区间跨页/clip覆盖、连续行run加权聚合，删除V5 Guide/Resolve/Reconstruction。两档168+168硬件数值例、真实Native对照Demand位集和Renderer生命周期通过。覆盖包络尚非任意病态矩阵的形式化证明；真实成本未达到比V5 Fast降低15%–20%目标。[设计](../design/eengine-vsm-v6-full-rate-fast.md) / [执行与实测](../implementation/eengine-vsm-v6-execution.md)。

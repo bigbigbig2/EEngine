@@ -653,13 +653,6 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     role: "production"
   },
   {
-    id: 211,
-    owner: "VsmLowRateShadowPass",
-    name: "VSM/fixed low-rate shadow resolve",
-    domain: "gpu",
-    role: "production"
-  },
-  {
     id: 213,
     owner: "GpuAuthoredEnvironment",
     name: "GpuAuthoredEnvironment/constructComputePass/213",

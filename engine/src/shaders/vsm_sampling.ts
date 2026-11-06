@@ -17,7 +17,6 @@ struct VsmSamplingConstants {
   depth_range: vec4f, // GPU caster min/max Z, inverse range, validity
   identity: vec4u, // projection epoch, owner namespace, debug view, reserved
   selector: vec4f, // camera world position, distance multiplier
-  footprint: vec4f, // bounded maximum filter radius (texels), active radius, clip transition ratio, border
 };
 
 const VSM_QUERY_FINE: u32 = 0u;
@@ -183,10 +182,8 @@ fn vsm_sample_query(query: VsmPageQuery, light_xy: vec2f, normal_ws: vec3f,
   return vsm_sample_hardware_pcf(query, light_xy, reference, plane_gradient, depth_per_texel);
 }
 
-var<private> vsm_visibility_qualified: bool;
 fn vsm_sample_directional(position_ws: vec3f, normal_ws: vec3f,
   incident: GpuPrimitiveTypeTable, receiver: ${finalPixel ? "vec2u" : "vec2f"}) -> f32 {
-  vsm_visibility_qualified = false;
   if (vsm_constants.depth_range.w == 0.0) {
     return 1.0;
   }
@@ -203,7 +200,6 @@ fn vsm_sample_directional(position_ws: vec3f, normal_ws: vec3f,
   let receiver_cosine = clamp(dot(normal_ws, incident.direction), 1e-3, 1.0);
   let angular_bias = vsm_constants.filter_params.x * (1.0 - receiver_cosine);
   let reference_depth = (vsm_constants.depth_range.y - light.z) * vsm_constants.depth_range.z;
-  vsm_visibility_qualified = reference_depth >= 0.0 && reference_depth <= 1.0;
   var endpoint_query = query;
   var current = 1.0;
   var blend = 0.0;
@@ -261,10 +257,19 @@ fn vsm_debug_color(position_ws: vec3f, receives_shadow: bool, visibility: f32) -
   return vec3f(visibility);
 }
 `;
-  if (finalPixel && quality === "fast") {
-    const start = source.indexOf("fn vsm_page_local_uv(");
-    const end = source.indexOf("fn vsm_debug_color(", start);
-    return source.slice(0, start) + source.slice(end);
+  if (quality === "fast") {
+    const start = source.indexOf("  let uv = receiver + vec2f(0.5);");
+    const end = source.indexOf("\nfn vsm_clip_transition_weight", start);
+    return source.slice(0, start) + /* wgsl */ `
+  let atlas_base = vec2f(vec2u(query.entry.slot_x, query.entry.slot_y) * stride + vec2u(border));
+  let inverse_atlas = vec2f(1.0) / vec2f(textureDimensions(vsm_atlas_depth));
+  // Use the existing bounded half-texel approximation at the receiver center.
+  // Preserve the finite one-texel cap from PCF4, without offset-kernel bias.
+  let slope_error = min(0.5 * dot(abs(plane_gradient), vec2f(1.0)), depth_per_texel);
+  return textureSampleCompareLevel(vsm_atlas_depth, vsm_atlas_sampler,
+    (atlas_base + receiver) * inverse_atlas, max(0.0, reference + slope_error));
+}
+` + source.slice(end);
   }
   return source;
 }

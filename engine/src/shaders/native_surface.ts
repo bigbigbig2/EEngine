@@ -1,4 +1,3 @@
-import { VSM_RECONSTRUCTION_WGSL } from "./vsm_reconstruction.js";
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
@@ -215,14 +214,11 @@ export function nativeSurfaceBindingGroups(
       texture(6, "unfilterable-float"),
       texture(7, "float"),
       uniform(8),
-      ...((profile.vsmQuality ?? "fast") === "quality" ? [texture(10, "depth")] : []),
+      texture(10, "depth"),
       ...((profile.ambientOcclusion ?? "off") === "off"
         ? []
         : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")])
     );
-    if ((profile.vsmQuality ?? "fast") === "fast") {
-      lighting.push(texture(18, "uint"), texture(19, "float"));
-    }
     if (profile.surfelGi) {
       lighting.push(texture(17, "unfilterable-float"));
     }
@@ -239,9 +235,7 @@ export function nativeSurfaceBindingGroups(
     lighting.push({ binding: 15, visibility: COMPUTE, sampler: { type: "filtering" } });
     if (fusedSun) {
       lighting.push(uniform(9));
-      if ((profile.vsmQuality ?? "fast") === "quality") {
-        lighting.push({ binding: 16, visibility: COMPUTE, sampler: { type: "comparison" } });
-      }
+      lighting.push({ binding: 16, visibility: COMPUTE, sampler: { type: "comparison" } });
     }
   }
   const material: GPUBindGroupLayoutEntry[] = [read(0), uniform(3), uniform(4)];
@@ -383,7 +377,6 @@ export function nativeSurfaceWgsl(
     : /* wgsl */ `
 ${localLighting.source}
 ${vsmSamplingWgsl(true, profile.vsmQuality ?? "fast")}
-${(profile.vsmQuality ?? "fast") === "fast" ? VSM_RECONSTRUCTION_WGSL : ""}
 ${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(costSlice === "G" || costSlice === "K") : ""}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}
@@ -399,8 +392,8 @@ ${
   fusedSun
     ? `${profile.finalPixel ? FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL.replace("var<storage, read> lighting_directory", "var<storage, read_write> lighting_directory") : FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL}
 @group(1) @binding(8) var<uniform> vsm_constants: VsmSamplingConstants;
-${(profile.vsmQuality ?? "fast") === "quality" ? `@group(1) @binding(10) var vsm_atlas_depth: texture_depth_2d;
-@group(1) @binding(16) var vsm_atlas_sampler: sampler_comparison;` : ""}`
+@group(1) @binding(10) var vsm_atlas_depth: texture_depth_2d;
+@group(1) @binding(16) var vsm_atlas_sampler: sampler_comparison;`
     : ""
 }
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
@@ -606,10 +599,7 @@ ${materialLighting}
   if (vsm_constants.identity.z != 0u) {
     output_radiance = eengine_linear_rec709_to_rec2020(vsm_debug_color(resolved_position,
       (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u, sun_visibility));
-    ${(profile.vsmQuality ?? "fast") === "fast" ? `if (vsm_constants.identity.z == 4u) {
-      output_radiance = vec3f(textureLoad(vsm_low_visibility,
-        vec2i(min(pixel / 2u, textureDimensions(vsm_low_visibility) - vec2u(1u))), 0).x);
-    }` : ""}
+
   }
 `
       : "";
@@ -945,9 +935,7 @@ ${
     var incident: GpuPrimitiveTypeTable;
     incident.direction = normalize(native_physical_sun.sun_direction_world);
     incident.color = vec3f(1.0);
-    sun_visibility = ${(profile.vsmQuality ?? "fast") === "fast"
-      ? "vsm_reconstruct_visibility(pixel, resolved_position, face, work.instance_slot)"
-      : "vsm_sample_directional(resolved_position, face, incident, pixel)"};
+    sun_visibility = vsm_sample_directional(resolved_position, face, incident, pixel);
   }`
       : ""
   }

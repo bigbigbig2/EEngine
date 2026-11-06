@@ -1,0 +1,19 @@
+{
+  "status": "failed",
+  "error": {
+    "kind": "assertion-or-throw",
+    "name": "Error",
+    "code": null,
+    "message": "Unknown scope 211",
+    "stack": "Error: Unknown scope 211\n    at MetricCatalog.scope (http://127.0.0.1:10310/engine/.test-dist/devtools/MetricCatalog.js:53:19)\n    at runVsmV6ReviewGpu (http://127.0.0.1:10310/engine/tests/oracle/vsm-v6-review-gpu.mjs:361:51)\n    at async run (http://127.0.0.1:10310/__gpu-oracle/page/host.mjs:214:15)\n    at async http://127.0.0.1:10310/__gpu-oracle/page/host.mjs:266:11"
+  },
+  "buildIdentity": {
+    "schemaVersion": 1,
+    "recipe": "tsc -p tsconfig.test.json + pinned codec vendor + exact VSM, SSSR and Surfel GI assets",
+    "node": "v24.14.0",
+    "dependencyScope": "conservative: engine src, configs, lock and compiler identity",
+    "sourceSha256": "58a6f9ceb3deb5073a301c323775d18734a954e87c22d2c00ef393edfb2cb41e",
+    "outputSha256": "d7091b57336af8f5618f6da61b1b88c63a2f320002650801d7f2862e960e8094",
+    "completedAt": "2026-11-06T17:11:14.477Z"
+  }
+}

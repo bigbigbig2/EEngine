@@ -1,23 +1,10 @@
 ---
 id: eengine-vsm-v5-execution
-state: current
-verifies:
-  files:
-    - engine/src/render/vsm
-    - engine/src/shaders/vsm_receiver_demand.ts
-    - engine/src/shaders/vsm_sampling.ts
-    - engine/src/shaders/vsm_reconstruction.ts
-    - engine/src/shaders/native_surface.ts
-    - engine/src/render/program
-    - engine/tests/oracle/vsm-v5-fixed-rate-gpu.mjs
-    - engine/tests/oracle/vsm-v5-hardware-compare.mjs
-    - engine/tests/oracle/vsm-v5-query-state.mjs
-    - engine/tests/oracle/vsm-v5-scenes-gpu.mjs
-    - engine/tests/oracle/vsm-v5-review-gpu.mjs
-    - engine/tests/oracle/vsm-v5-native-cost.mjs
-    - engine/tests/oracle/vsm-v5-reconstruction.mjs
+state: history
 ---
 # VSM V5 实施与实际验证
+
+历史记录：当前生产实现和新验证见[VSM V6执行](eengine-vsm-v6-execution.md)，V5算法/测试引用只供对应Git revision追溯。
 
 日期2026-11-06，基线 `3abfa913bb1cffb421980a2012cf9325376a74db`，开工工作树干净。实际架构和 Cost Card 见[设计](../design/eengine-vsm-v5-fixed-rate-performance.md)。本轮已实施单一生产链；**性能挑战目标未获完整达标证据，不能宣称完整阴影GPU节省40%–60%**。
 

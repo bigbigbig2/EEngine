@@ -45,9 +45,7 @@ export function setupVsmControls(
     const s = getRenderer()?.vsmSettings;
     if (!s) return "Waiting for Renderer";
     return s.debugView === "none"
-      ? `${s.quality === "fast" ? "Fast 2x2 + 4 compare" : "Quality full-rate + 4 compare"}. Debug off: no extra visualization samples.`
-      : s.debugView === "low-rate-visibility"
-        ? "Fast raw 2x2 visibility: no geometry reconstruction or blur. Quality displays full-rate visibility."
+      ? `${s.quality === "fast" ? "Fast full-rate + 1 compare" : "Quality full-rate + 4 compare"}. Debug off: no extra visualization samples.`
       : s.debugView === "visibility"
         ? "White: lit; black: shadow; purple: missing page; cyan: no caster / receiver."
         : s.debugView === "clip-level"

@@ -1,4 +1,4 @@
-import { VSM_SAMPLING_WGSL } from "../../.test-dist/shaders/vsm_sampling.js";
+import { vsmSamplingWgsl } from "../../.test-dist/shaders/vsm_sampling.js";
 import {
   VSM_PROJECTION_CONSTANT_BYTES,
   VSM_DIMENSIONS_WORD,
@@ -10,6 +10,9 @@ const check = (v, m) => {
   if (!v) throw new Error(m);
 };
 export async function hardwareCompareOracle(device) {
+  return { fast: await compareKernel(device, "fast"), quality: await compareKernel(device, "quality") };
+}
+async function compareKernel(device, quality) {
   const owned = [];
   const buffer = (size, usage, data) => {
     const b = device.createBuffer({ size, usage });
@@ -76,7 +79,7 @@ export async function hardwareCompareOracle(device) {
   const module = device.createShaderModule({
     code: `
 struct GpuPrimitiveTypeTable { direction:vec3f, color:vec3f, }
-${VSM_SAMPLING_WGSL}
+${vsmSamplingWgsl(false, quality)}
 @group(0) @binding(0) var<uniform> vsm_constants:VsmSamplingConstants;
 @group(0) @binding(1) var vsm_atlas_depth:texture_depth_2d;
 @group(0) @binding(2) var vsm_atlas_sampler:sampler_comparison;
@@ -153,10 +156,10 @@ ${VSM_SAMPLING_WGSL}
       const us = [(2 - sx) / uw[0] - 1, sx / uw[1] + 1],
         vs = [(2 - sy) / vw[0] - 1, sy / vw[1] + 1];
       let expected = 0;
-      for (let y = 0; y < 2; y++)
-        for (let x = 0; x < 2; x++) {
-          const cx = bx + us[x],
-            cy = by + vs[y],
+      for (let y = 0; y < (quality === "fast" ? 1 : 2); y++)
+        for (let x = 0; x < (quality === "fast" ? 1 : 2); x++) {
+          const cx = quality === "fast" ? rx : bx + us[x],
+            cy = quality === "fast" ? ry : by + vs[y],
             px = 4 + cx - 0.5,
             py = 4 + cy - 0.5,
             x0 = Math.floor(px),
@@ -172,7 +175,7 @@ ${VSM_SAMPLING_WGSL}
             c = reference >= depth(x0, y0 + 1) ? 1 : 0,
             d = reference >= depth(x0 + 1, y0 + 1) ? 1 : 0;
           expected +=
-            (uw[x] * vw[y] * ((a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy)) / 16;
+            (quality === "fast" ? 1 : uw[x] * vw[y] / 16) * ((a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy);
         }
       const error = Math.abs(actual[i] - expected);
       maxError = Math.max(maxError, error);

@@ -1,18 +1,10 @@
 ---
 id: eengine-vsm-v5-fixed-rate-performance
-state: current
-verifies:
-  files:
-    - engine/src/render/vsm
-    - engine/src/gpu/GpuVsmReceiverAbi.ts
-    - engine/src/gpu/GpuVsmFilterAbi.ts
-    - engine/src/shaders/vsm_receiver_demand.ts
-    - engine/src/shaders/vsm_sampling.ts
-    - engine/src/shaders/vsm_reconstruction.ts
-    - engine/src/shaders/native_surface.ts
-    - engine/src/render/program
+state: history
 ---
 # VSM V5：固定低率阴影与硬件 PCF
+
+历史记录：生产低率链已由[VSM V6](eengine-vsm-v6-full-rate-fast.md)删除；以下“当前”均指V5实施时状态。
 
 本轮实施基线 `3abfa913bb1cffb421980a2012cf9325376a74db`。本设计描述当前生产代码；实际验证、原失败和未覆盖项见[执行记录](../implementation/eengine-vsm-v5-execution.md)。替代旧 VSM Quality 设计的接收/采样决策，继续保留既有页面、Meshlet Raster 和提交生命周期。
 

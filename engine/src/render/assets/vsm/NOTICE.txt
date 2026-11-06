@@ -51,6 +51,8 @@ subtexel offsets, four comparison samples and 1/16 normalization are translated
 to vsm_sampling.ts::vsm_sample_hardware_pcf. Local adaptations use WGSL
 textureSampleCompareLevel, reverse-Z greater-equal, a complete physical page
 gutter instead of scissor-clamping, per-center receiver-plane correction and
-half-texel slope compensation. EEngine's fixed-rate receiver selection,
-geometry-aware reconstruction, page lifecycle and frame graph are local code;
+finite, one-shadow-texel-capped bilinear slope compensation. V6 retains this
+kernel only for manual Quality; default Fast uses one hardware bilinear compare.
+EEngine's full-coverage depth demand, numeric page interval, run aggregation,
+page lifecycle and frame graph are local code;
 this is not a port of Filament's full shadow framework or its other profiles.

@@ -11,10 +11,10 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
-    name: "vsm-v5-review",
-    file: "engine/tests/oracle/vsm-v5-review-gpu.mjs",
-    url: "/engine/tests/oracle/vsm-v5-review-gpu.mjs",
-    entry: "runVsmV5ReviewGpu",
+    name: "vsm-v6-review",
+    file: "engine/tests/oracle/vsm-v6-review-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-v6-review-gpu.mjs",
+    entry: "runVsmV6ReviewGpu",
     allowPrefixes: [
       ".local/assets/",
       ".local/extreme-web-asset/",
@@ -26,24 +26,24 @@ export const oracles = Object.freeze([
   }),
 
   Object.freeze({
-    name: "vsm-v5-scenes",
-    file: "engine/tests/oracle/vsm-v5-scenes-gpu.mjs",
-    url: "/engine/tests/oracle/vsm-v5-scenes-gpu.mjs",
-    entry: "runVsmV5ScenesGpu",
+    name: "vsm-v6-scenes",
+    file: "engine/tests/oracle/vsm-v6-scenes-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-v6-scenes-gpu.mjs",
+    entry: "runVsmV6ScenesGpu",
     allowPrefixes: [".local/assets/", ".local/extreme-web-asset/", "engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
     timeoutMs: 600000,
     description: "Full Dungeon and Sponza VSM fixed Fast/Quality ABBA bounded diagnostic."
   }),
   Object.freeze({
-    name: "vsm-v5-fixed-rate",
-    file: "engine/tests/oracle/vsm-v5-fixed-rate-gpu.mjs",
-    url: "/engine/tests/oracle/vsm-v5-fixed-rate-gpu.mjs",
-    entry: "runVsmV5GpuOracle",
+    name: "vsm-v6-fixed-rate",
+    file: "engine/tests/oracle/vsm-v6-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-v6-gpu.mjs",
+    entry: "runVsmV6GpuOracle",
     allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
     requiredFeatures: ["texture-formats-tier1"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 120000,
-    description: "V5 production receiver/resolve pipelines and hardware compare semantics."
+    description: "V6 full-rate demand/PCF1/PCF4, exact Native page coverage and renderer lifecycle."
   }),
   Object.freeze({
     name: "vsm-page-chain-performance",
@@ -416,13 +416,6 @@ export const oracles = Object.freeze([
     entry: "runImageDataDecodeGpu",
     description:
       "Production identity-matrix AVIF decode/upload vs authored numeric RGB, in window and Worker."
-  }),
-  Object.freeze({
-    name: "vsm-filter-loop",
-    file: "engine/tests/oracle/vsm-filter-loop-gpu.mjs",
-    url: "/engine/tests/oracle/vsm-filter-loop-gpu.mjs",
-    entry: "runVsmFilterLoopGpuOracle",
-    description: "Looped PCF/bilinear and PCSS against an independent scalar patterned-atlas sampler."
   }),
   Object.freeze({
     name: "xegtao-temporal",

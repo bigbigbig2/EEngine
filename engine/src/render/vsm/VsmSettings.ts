@@ -6,7 +6,6 @@ export const VSM_DEBUG_VIEWS = {
   visibility: 1,
   "clip-level": 2,
   "page-state": 3,
-  "low-rate-visibility": 4,
 } as const;
 export type VsmDebugView = keyof typeof VSM_DEBUG_VIEWS;
 

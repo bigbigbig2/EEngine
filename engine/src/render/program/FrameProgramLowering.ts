@@ -8,7 +8,6 @@ import {
   type SssrDebug
 } from "../reflections/SssrDebug.js";
 import { addFinalPixelSolarPublication } from "../environment/FinalPixelSolarPublication.js";
-import type { VsmLowRateShadowPass } from "../vsm/VsmLowRateShadowPass.js";
 import { nativeWinnerGeometry } from "../MeshletBucketRaster.js";
 import { nativeSurfacePhysicalSunEntries } from "../../shaders/native_surface_lighting.js";
 import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
@@ -64,7 +63,6 @@ export type FrameProgramOwners = Readonly<{
   xeGtaoFilter: XeGtaoFilterPass;
   vsmDepthBounds: VsmDepthBoundsPass;
   vsmReceiverDemand: VsmReceiverDemandPass;
-  vsmLowRateShadow: VsmLowRateShadowPass;
   vsmAllocatePages: VsmAllocatePagesPass;
   vsmAtlasRaster: VsmAtlasRasterPass;
   vsmInvalidation: VsmInvalidationPass;
@@ -237,9 +235,6 @@ function compileSceneGraph(
   let vsmFrameBinding: NonNullable<SceneFrameBindings["vsmFrame"]> | null = null;
   let vsmAllocation: VsmAllocationFrame | null = null;
   let vsmRequested: ResourceId | null = null;
-  let vsmGuide: ResourceId | null = null;
-  let vsmSpatial: ResourceId | null = null;
-  let vsmLowVisibility: ResourceId | null = null;
   let vsmAtlasDepth: ResourceId | null = null;
   let vsmSamplingConstants: ResourceId | null = null;
   let vsmDepthRange: ResourceId | null = null;
@@ -308,21 +303,10 @@ function compileSceneGraph(
           frame: vsmFrame,
           resources: vsmOwner,
           generation: bindings.vsmFrame!.generation,
-          geometry: nativeWinnerGeometry(bindings.job.assets, bindings.job.prepared.workSet.frameVertices,
-            bindings.job.prepared.workSet.meshletWorkCandidate!.queue,
-            bindings.job.prepared.workSet.frameInstances.records, bindings.runtime),
-          source: result.frame.frameGeometry,
-          payload: vertexPayload,
-          frameGeometry: result.frame.frameGeometry,
-          frameInstances: result.frame.frameInstances,
-          product: virtualMetadata ?? result.frame.frameGeometry,
-          banks: virtualBanks ?? [vertexPayload, vertexPayload, vertexPayload, vertexPayload],
           accumulate: !bindings.vsmFirstView
         }))
       )
     );
-    vsmGuide = demand.guide;
-    vsmSpatial = demand.spatial;
     vsmSamplingConstants = demand.samplingConstants;
     vsmRequested = demand.demand;
     if (plan.products.includes("shadow-allocation")) {
@@ -487,16 +471,6 @@ function compileSceneGraph(
     );
     vsmAtlasDepth = atlas.atlasDepth;
     vsmContentVersion = atlas.contentVersion;
-    if ((request.shadowQuality ?? "fast") === "fast") {
-      const descriptors = atlas.samplingDescriptors;
-      vsmLowVisibility = graph.withStage("vsm", "vsmLowRateShadow", () => owners.vsmLowRateShadow.addToGraph(graph, {
-        width: request.internalWidth,
-        height: request.internalHeight,
-        guide: vsmGuide!, spatial: vsmSpatial!, constants: vsmSamplingConstants!,
-        descriptors, atlas: atlas.atlasDepth, contentVersion: atlas.samplingDescriptors,
-        descriptorBytes: initial.finalPixelLighting!.plan.descriptorBytes
-      }));
-    }
     if (finalLighting !== undefined) {
       // With a target, the publication pass returns the new version of the
       // Final Pixel directory after copying the VSM descriptor segment. Keep
@@ -814,17 +788,7 @@ function compileSceneGraph(
           ...(directionalAo === undefined
             ? []
             : [{ binding: 11, resource: resolveTextureView(resources.get(directionalAo)) }]),
-          ...owners.surface.neutralLightingEntries.filter((entry) =>
-            (request.shadowQuality ?? "fast") === "fast"
-              ? entry.binding !== 10 && entry.binding !== 16
-              : entry.binding !== 18 && entry.binding !== 19
-          ).map((entry) => {
-            if (entry.binding === 18 && vsmSpatial !== null) {
-              return { binding: 18, resource: resolveTextureView(resources.get(vsmSpatial)) };
-            }
-            if (entry.binding === 19 && vsmLowVisibility !== null) {
-              return { binding: 19, resource: resolveTextureView(resources.get(vsmLowVisibility)) };
-            }
+          ...owners.surface.neutralLightingEntries.map((entry) => {
             if (entry.binding === 8 && vsmSamplingConstants !== null) {
               return { binding: 8, resource: { buffer: resources.get(vsmSamplingConstants) as GPUBuffer } };
             }
@@ -925,8 +889,6 @@ function compileSceneGraph(
     surfaceEnvironment?.dfg,
     directionalAo,
     vsmSamplingConstants,
-    vsmSpatial,
-    vsmLowVisibility,
     vsmAtlasDepth,
     vsmContentVersion,
     lightingRanges,

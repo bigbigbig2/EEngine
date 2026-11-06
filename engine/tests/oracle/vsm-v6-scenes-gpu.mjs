@@ -1,3 +1,5 @@
+import { nativePageCoverage } from "./vsm-v6-coverage.mjs";
+import { nativeShadowCost } from "./vsm-v6-native-cost.mjs";
 import { prepareRendererProfile } from "../../.test-dist/devtools/RendererInstrumentation.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
@@ -14,7 +16,7 @@ const dist = (a) => {
   const b = [...a].sort((a, b) => a - b);
   return { p50: b[Math.ceil(b.length * 0.5) - 1], p95: b[Math.ceil(b.length * 0.95) - 1], n: b.length };
 };
-export async function runVsmV5ScenesGpu() {
+export async function runVsmV6ScenesGpu() {
   const results = [];
   for (const name of ["dungeon", "sponza"]) {
     const scene = new Scene(),
@@ -84,20 +86,6 @@ export async function runVsmV5ScenesGpu() {
       let observedFrame,
         captureImage = false,
         imageReadback = null;
-      const texturesByView = new WeakMap();
-      const createTexture = renderer.device.createTexture.bind(renderer.device);
-      renderer.device.createTexture = (descriptor) => {
-        const texture = createTexture(descriptor),
-          createView = texture.createView.bind(texture);
-        texture.createView = (...args) => {
-          const view = createView(...args);
-          texturesByView.set(view, texture);
-          return view;
-        };
-        return texture;
-      };
-      let lowReadback = null,
-        guideReadback = null;
       const nativePrepare = surface.prepareFrameNow.bind(surface),
         nativeEncode = surface.encode.bind(surface);
       surface.prepareFrameNow = (frame, ...rest) => {
@@ -111,34 +99,6 @@ export async function runVsmV5ScenesGpu() {
             size: 1920 * 1080 * 8,
             usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
           });
-          if (observedFrame.lightingEntries.some((e) => e.binding === 19)) {
-            const low = texturesByView.get(
-              observedFrame.lightingEntries.find((e) => e.binding === 19).resource,
-            );
-            const spatial = texturesByView.get(
-              observedFrame.lightingEntries.find((e) => e.binding === 18).resource,
-            );
-            if (low && spatial) {
-              lowReadback = renderer.device.createBuffer({
-                size: 1024 * 540,
-                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-              });
-              guideReadback = renderer.device.createBuffer({
-                size: 960 * 540 * 16,
-                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-              });
-              encoder.copyTextureToBuffer(
-                { texture: low },
-                { buffer: lowReadback, bytesPerRow: 1024 },
-                [960, 540],
-              );
-              encoder.copyTextureToBuffer(
-                { texture: spatial },
-                { buffer: guideReadback, bytesPerRow: 960 * 16 },
-                [960, 540],
-              );
-            }
-          }
           encoder.copyTextureToBuffer(
             { texture: observedFrame.output },
             { buffer: imageReadback, bytesPerRow: 1920 * 8 },
@@ -186,7 +146,7 @@ export async function runVsmV5ScenesGpu() {
           "Incomplete scopes",
         );
         const stages = {};
-        for (const id of [198, 199, 200, 201, 209, 210, 211]) {
+        for (const id of [198, 199, 200, 201, 209, 210]) {
           const scope = renderer.devtools.catalog.scope(id);
           if (!scope) continue;
           stages[scope.name] = dist(
@@ -197,7 +157,14 @@ export async function runVsmV5ScenesGpu() {
             ),
           );
         }
+        const nativeCost = await nativeShadowCost(renderer.device, observedFrame,
+          runtime.nativeMaterials.active.sources, renderer.graphics.appearance_programs);
+        const coverage = await nativePageCoverage(renderer.device, observedFrame,
+          runtime.nativeMaterials.active.sources, renderer.graphics.appearance_programs,
+          renderer.worldStates.get(scene).vsm);
         rows.push({
+          nativeCost,
+          coverage,
           quality,
           refinement,
           vsm: dist(costs.map((c) => c.stageScopeSumMs.vsm ?? 0)),
@@ -244,44 +211,6 @@ export async function runVsmV5ScenesGpu() {
         let binary = "";
         for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
         images.push({ quality, debugView, shadowPixels, png: btoa(binary) });
-        if (lowReadback) {
-          await lowReadback.mapAsync(GPUMapMode.READ);
-          await guideReadback.mapAsync(GPUMapMode.READ);
-          const low = new Uint8Array(lowReadback.getMappedRange()),
-            guide = new Uint32Array(guideReadback.getMappedRange());
-          const small = new OffscreenCanvas(960, 540),
-            sc = small.getContext("2d"),
-            si = sc.createImageData(960, 540);
-          let valid = 0,
-            shadowed = 0;
-          for (let y = 0; y < 540; y++)
-            for (let x = 0; x < 960; x++) {
-              const v = low[y * 1024 + x],
-                at = (y * 960 + x) * 4;
-              si.data.set([v, v, v, 255], at);
-              if (guide[at + 2] !== 0xffffffff) {
-                valid++;
-                if (v < 128) shadowed++;
-              }
-            }
-          sc.putImageData(si, 0, 0);
-          const raw = new Uint8Array(await (await small.convertToBlob({ type: "image/png" })).arrayBuffer());
-          let bin = "";
-          for (const b of raw) bin += String.fromCharCode(b);
-          images.push({
-            quality,
-            debugView: "raw-low-rate",
-            validGuideCells: valid,
-            shadowedCells: shadowed,
-            png: btoa(bin),
-          });
-          lowReadback.unmap();
-          guideReadback.unmap();
-          lowReadback.destroy();
-          guideReadback.destroy();
-          lowReadback = null;
-          guideReadback = null;
-        }
         imageReadback.unmap();
         imageReadback.destroy();
       }

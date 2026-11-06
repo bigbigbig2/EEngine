@@ -110,7 +110,6 @@ const definitions: Record<string, ControlDefinition> = {
         value: "visibility",
         label: "Shadow visibility"
       },
-      { value: "low-rate-visibility", label: "Raw low-rate visibility (Fast)" },
       {
         value: "clip-level",
         label: "Clip levels"
@@ -126,7 +125,7 @@ const definitions: Record<string, ControlDefinition> = {
     key: "vsm-quality",
     label: "Shadow quality",
     kind: "select",
-    choices: [{ value: "fast", label: "Fast / fixed 2x2" }, { value: "quality", label: "Quality / full rate" }],
+    choices: [{ value: "fast", label: "Fast / full rate PCF1" }, { value: "quality", label: "Quality / full rate PCF4" }],
     value: "fast"
   },
   "vsm-depth-bias": {
