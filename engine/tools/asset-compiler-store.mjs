@@ -62,18 +62,85 @@ function childPath(root, name) {
 /** Local immutable blobs and one action cache. No daemon or runtime resources. */
 export class AssetCompilerStore {
   #pending = new Map();
+  #pendingBytes = new Map();
+  #packedSources = new WeakSet();
+  #slices = new Map();
   constructor(root, signal) {
     this.root = resolve(root);
     this.signal = signal;
   }
 
-  async blob(id, bytes) {
+  async blob(id, bytes, onProgress) {
     if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid blob identity");
     const path = childPath(this.root, `blobs/${id.slice(0, 2)}/${id}`);
     const info = await stat(path);
-    if (info.size !== bytes || (await hashFile(path, this.signal)) !== id)
+    if (info.size !== bytes || (await hashFile(path, this.signal, onProgress)) !== id)
       throw new Error(`Corrupt CAS blob ${id}`);
     return path;
+  }
+
+  /** A build-scoped view of an already durable, fully authenticated CAS pack. */
+  async admitPackedSource(blob, onProgress) {
+    const path = await this.blob(blob.id, blob.bytes, onProgress);
+    const source = Object.freeze({ id: blob.id, bytes: blob.bytes, path });
+    this.#packedSources.add(source);
+    return source;
+  }
+
+  registerSlice(source, id, bytes, offset) {
+    this.signal?.throwIfAborted();
+    if (!this.#packedSources.has(source) || !/^[a-f0-9]{64}$/.test(id) ||
+      !Number.isSafeInteger(bytes) || bytes < 1 || typeof offset !== 'bigint' ||
+      offset < 0n || offset + BigInt(bytes) > BigInt(source.bytes) ||
+      offset > BigInt(Number.MAX_SAFE_INTEGER))
+      throw new Error('Invalid immutable CAS slice');
+    const prior = this.#slices.get(id);
+    if (prior && prior.bytes !== bytes) throw new Error('Conflicting CAS slice extent');
+    if (!prior) {
+      if (this.#slices.size >= 1_000_000) throw new Error('CAS slice capacity exceeded');
+      this.#slices.set(id, { id, bytes, path: source.path, offset });
+    }
+    return { id, bytes };
+  }
+
+  /** Content must be checked by the consuming stream before publication. */
+  async blobSource(id, bytes) {
+    this.signal?.throwIfAborted();
+    const slice = this.#slices.get(id);
+    if (slice) {
+      if (slice.bytes !== bytes) throw new Error('CAS slice extent mismatch');
+      return slice;
+    }
+    if (!/^[a-f0-9]{64}$/.test(id) || !Number.isSafeInteger(bytes) || bytes < 0)
+      throw new Error('Invalid CAS source identity/extent');
+    const path = childPath(this.root, `blobs/${id.slice(0, 2)}/${id}`);
+    if ((await stat(path)).size !== bytes) throw new Error(`Corrupt CAS blob ${id}`);
+    return { id, bytes, path, offset: 0n };
+  }
+
+  /** Authenticated action metadata only. Consumers must verify consumed blobs. */
+  async actionMetadata(key) {
+    this.signal?.throwIfAborted();
+    if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid action identity");
+    const path = childPath(this.root, `actions/${key}.json`);
+    if ((await stat(path)).size > 32 * 1024 ** 2)
+      throw new Error("Action record exceeds metadata capacity");
+    const value = JSON.parse(await readFile(path, "utf8"));
+    const { receiptHash, reused, ...record } = value;
+    if (receiptHash !== contentHash(canonicalJson(record)))
+      throw new Error("Action receipt content hash mismatch");
+    if (value.key !== key || actionKey({ schema: "eengine-action-v1", ...value.descriptor }) !== key)
+      throw new Error("Action identity mismatch");
+    if (!Array.isArray(value.outputs)) throw new Error("Invalid action outputs");
+    const names = new Set();
+    for (const output of value.outputs) {
+      childPath(this.root, output.name);
+      if (names.has(output.name) || !/^[a-f0-9]{64}$/.test(output.id) ||
+        !Number.isSafeInteger(output.bytes) || output.bytes < 0)
+        throw new Error("Invalid action output identity/extent");
+      names.add(output.name);
+    }
+    return { ...value, reused: true };
   }
 
   async put(path) {
@@ -119,16 +186,49 @@ export class AssetCompilerStore {
     }
   }
 
+  /** Bounded in-memory producer input; the published blob keeps normal CAS validation/durability. */
+  async putBytes(input) {
+    this.signal?.throwIfAborted();
+    if (!(input instanceof Uint8Array) || input.byteLength > 64 * 1024 ** 2)
+      throw new RangeError('CAS byte input exceeds 64MiB admission');
+    // Capture ownership before the first await; callers may reuse their buffer.
+    const bytes = Buffer.from(input), id = contentHash(bytes);
+    if (this.#pendingBytes.has(id)) return this.#pendingBytes.get(id);
+    const pending = this.#putBytes(id, bytes);
+    this.#pendingBytes.set(id, pending);
+    try { return await pending; }
+    finally { this.#pendingBytes.delete(id); }
+  }
+
+  async #putBytes(id, bytes) {
+    const target = childPath(this.root, `blobs/${id.slice(0, 2)}/${id}`);
+    await mkdir(dirname(target), { recursive: true });
+    try { await this.blob(id, bytes.length); return { id, bytes: bytes.length }; }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const pending = target + `.${randomUUID()}.partial`;
+    try {
+      const file = await open(pending, 'wx');
+      try {
+        await file.writeFile(bytes);
+        if (await hashFile(pending, this.signal) !== id) throw new Error('CAS byte source changed during write');
+        await file.sync();
+      } finally { await file.close(); }
+      this.signal?.throwIfAborted();
+      try { await rename(pending, target); }
+      catch (error) {
+        // Another immutable writer may already have published this same blob.
+        try { await this.blob(id, bytes.length); }
+        catch { throw error; }
+      }
+      return { id, bytes: bytes.length };
+    } finally { await rm(pending, { force: true }); }
+  }
+
   async #action(key, descriptor, build) {
     const path = childPath(this.root, `actions/${key}.json`);
     const load = async () => {
-      if ((await stat(path)).size > 32 * 1024 ** 2)
-        throw new Error("Action record exceeds metadata capacity");
-      const value = JSON.parse(await readFile(path, "utf8"));
-      const { receiptHash, reused, ...record } = value;
-      if (receiptHash !== contentHash(canonicalJson(record)))
-        throw new Error("Action receipt content hash mismatch");
-      if (value.key !== key || canonicalJson(value.descriptor) !== canonicalJson(descriptor))
+      const value = await this.actionMetadata(key);
+      if (canonicalJson(value.descriptor) !== canonicalJson(descriptor))
         throw new Error("Action identity mismatch");
       for (const output of value.outputs) {
         try {
@@ -148,7 +248,7 @@ export class AssetCompilerStore {
     const lock = childPath(this.root, `locks/${key}`);
     await mkdir(dirname(lock), { recursive: true });
     let incompleteOwnerReads = 0;
-    for (;;) {
+    for (; ;) {
       this.signal?.throwIfAborted();
       try {
         await mkdir(lock);

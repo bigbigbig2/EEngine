@@ -39,7 +39,7 @@ function memberBytes(bytes) {
   space();
   if (bytes[at++] !== 123) throw new Error("Accounting expects a JSON object");
   const result = {};
-  for (;;) {
+  for (; ;) {
     space();
     if (bytes[at] === 125) break;
     const keyAt = at;
@@ -75,14 +75,14 @@ function memberBytes(bytes) {
  * quality, schema or Runtime change is performed by this function. */
 export async function accountScene(
   directory,
-  { manifestName = "scene.oescene", signal, producerEvidence = null } = {}
+  { manifestName = "scene.oescene", signal, producerEvidence = null, workers, onProgress } = {}
 ) {
   const root = resolve(directory),
     started = performance.now();
   {
     try {
       await stat(resolve(root, "release.json"));
-      return await accountAssetRelease(root, { signal, producerEvidence });
+      return await accountAssetRelease(root, { signal, producerEvidence, workers, onProgress });
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
@@ -346,19 +346,19 @@ export async function accountScene(
     build: {
       compilerCache: producerEvidence?.jobs
         ? {
-            actions: producerEvidence.jobs.length,
-            lodHits: producerEvidence.jobs.filter((job) => job.reused).length,
-            canonicalLogicalBytes: producerEvidence.jobs.reduce(
-              (sum, job) => sum + (job.canonicalBytes ?? 0),
-              0
-            ),
-            canonicalUniqueBytes: [
-              ...new Map(
-                producerEvidence.jobs.map((job) => [job.canonicalBlob, job.canonicalBytes ?? 0])
-              ).values()
-            ].reduce((a, b) => a + b, 0),
-            scope: "geometry canonical intermediates, excluding action receipts and unrelated CAS entries"
-          }
+          actions: producerEvidence.jobs.length,
+          lodHits: producerEvidence.jobs.filter((job) => job.reused).length,
+          canonicalLogicalBytes: producerEvidence.jobs.reduce(
+            (sum, job) => sum + (job.canonicalBytes ?? 0),
+            0
+          ),
+          canonicalUniqueBytes: [
+            ...new Map(
+              producerEvidence.jobs.map((job) => [job.canonicalBlob, job.canonicalBytes ?? 0])
+            ).values()
+          ].reduce((a, b) => a + b, 0),
+          scope: "geometry canonical intermediates, excluding action receipts and unrelated CAS entries"
+        }
         : null,
       producerEvidence,
       accountingWallMs: performance.now() - started,

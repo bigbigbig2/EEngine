@@ -12,6 +12,7 @@ import { compileMaterialProduct, productBytes } from "../.test-dist/assets/Mater
 import { writeInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
 import { MemoryRangeReadablePackV5, openOegPackV5 } from "../.test-dist/assets/OegPackV5.js";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
+import { mapOfflineWork } from "./offline-work.mjs";
 
 /** Whole-scene products and global package assembly. Geometry and image Cook
  * outputs are compiler intermediates, never another deployment layout. */
@@ -27,20 +28,24 @@ export async function compileAssetRelease({
   signal,
   shardBytes,
   trace = [],
-  layout: packageLayout = "cost"
+  layout: packageLayout = "cost",
+  publicationConcurrency = 4,
+  onProgress,
+  beforePublish
 }) {
   output = resolve(output);
   const store = new AssetCompilerStore(cas, signal),
     blobs = [];
-  const scratch = join(output, ".compiler-products");
-  await mkdir(scratch, { recursive: true });
-  const put = async (bytes, kind, priority = 1, affinity = null, order = 0, decodedBytes = bytes.length) => {
-    const id = contentHash(bytes),
-      path = join(scratch, id);
-    await writeFile(path, bytes);
-    const blob = await store.put(path);
-    blobs.push({ ...blob, kind, priority, affinity: affinity ?? id, order, decodedBytes });
-    return id;
+  if (!Number.isInteger(publicationConcurrency) || publicationConcurrency < 1 || publicationConcurrency > 13)
+    throw new Error('Invalid publication concurrency');
+  const record = async (bytes, kind, priority = 1, affinity = null, order = 0, decodedBytes = bytes.length) => {
+    const blob = await store.putBytes(bytes);
+    return { ...blob, kind, priority, affinity: affinity ?? blob.id, order, decodedBytes };
+  };
+  const put = async (...args) => {
+    const blob = await record(...args);
+    blobs.push(blob);
+    return blob.id;
   };
   const layout = (id, hints) =>
     Object.assign(
@@ -49,8 +54,18 @@ export async function compileAssetRelease({
     );
   const geometry = [],
     geometryBounds = [];
-  for (const sourcePack of compiled.packs) {
-    const file = await open(join(output, sourcePack.uri), "r");
+  let pagesCompleted = 0, pageBytesCompleted = 0;
+  const pageRecords = new Map();
+  for (const job of compiled.jobs ?? [])
+    pageRecords.set(job.actionKey, Math.max(pageRecords.get(job.actionKey) ?? 0, job.pageCount ?? 0));
+  const pagesTotal = pageRecords.size ? [...pageRecords.values()].reduce((sum, n) => sum + n, 0) : null;
+  for (const [packIndex, sourcePack] of compiled.packs.entries()) {
+    const parent = sourcePack.blob ?? await store.put(join(output, sourcePack.uri));
+    const source = await store.admitPackedSource(parent, event => onProgress?.({
+      phase: 'verify-publication-pack',
+      packsCompleted: packIndex, packsTotal: compiled.packs.length, totalBytes: parent.bytes, ...event
+    }));
+    const file = await open(source.path, "r");
     const read = async (offset, length) => {
       if (offset > BigInt(Number.MAX_SAFE_INTEGER) || length > 64 * 1024 ** 2)
         throw new Error("Geometry package slice exceeds bounded file read");
@@ -74,20 +89,39 @@ export async function compileAssetRelease({
       layout(metadata, { dependencyGroup, firstUseClass: 1 });
       const pages = [];
       const bootstrap = [];
-      for (let pageId = 0; pageId < pack.pages.length; pageId++) {
-        const page = pack.pages[pageId],
-          affinity = `${pack.header.productId}/${pageId}`;
+      const pageResults = await mapOfflineWork(pack.pages, publicationConcurrency, async (page, pageId, workSignal) => {
+        workSignal.throwIfAborted();
+        const affinity = `${pack.header.productId}/${pageId}`;
         const priority = pack.bootstrapPageIds.includes(pageId) ? 0 : 1;
-        const g = await read(page.geometry.offset, page.geometry.encodedBytes),
-          q = await read(page.query.offset, page.query.encodedBytes);
-        const geometryId = await put(g, "geometry", priority, affinity, 0, page.geometry.decodedBytes);
-        const queryId = await put(q, "query", priority, affinity, 1, page.query.decodedBytes);
-        layout(geometryId, { dependencyGroup, accessUnit: affinity, firstUseClass: priority === 0 ? 2 : 5 });
-        layout(queryId, { dependencyGroup, accessUnit: affinity, firstUseClass: priority === 0 ? 2 : 5 });
-        if (priority === 0) bootstrap.push(geometryId, queryId);
+        const geometryBlob = {
+          ...store.registerSlice(source, page.geometry.blobId,
+            page.geometry.encodedBytes, page.geometry.offset), kind: 'geometry', priority, affinity, order: 0,
+          decodedBytes: page.geometry.decodedBytes
+        };
+        const queryBlob = {
+          ...store.registerSlice(source, page.query.blobId,
+            page.query.encodedBytes, page.query.offset), kind: 'query', priority, affinity, order: 1,
+          decodedBytes: page.query.decodedBytes
+        };
+        const geometryId = geometryBlob.id, queryId = queryBlob.id;
+        for (const blob of [geometryBlob, queryBlob])
+          Object.assign(blob, { dependencyGroup, accessUnit: affinity, firstUseClass: priority === 0 ? 2 : 5 });
         if (geometryId !== page.geometry.blobId || queryId !== page.query.blobId)
           throw new Error("Native block digest mismatch");
-        pages.push({ geometry: geometryId, query: queryId });
+        pagesCompleted++;
+        pageBytesCompleted += geometryBlob.bytes + queryBlob.bytes;
+        onProgress?.({
+          phase: 'prepare-publication-geometry', pagesCompleted, pagesTotal,
+          pageBytesCompleted, packsCompleted: packIndex, packsTotal: compiled.packs.length,
+          concurrency: publicationConcurrency
+        });
+        return { geometryBlob, queryBlob, priority };
+      }, signal);
+      // Completion order never changes product dictionaries, hints or layout.
+      for (const { geometryBlob, queryBlob, priority } of pageResults) {
+        blobs.push(geometryBlob, queryBlob);
+        if (priority === 0) bootstrap.push(geometryBlob.id, queryBlob.id);
+        pages.push({ geometry: geometryBlob.id, query: queryBlob.id });
       }
       geometry.push(
         await put(
@@ -104,6 +138,10 @@ export async function compileAssetRelease({
         )
       );
       layout(geometry.at(-1), { dependencyGroup, firstUseClass: 0, dependencies: [metadata, ...bootstrap] });
+      onProgress?.({
+        phase: 'prepare-publication-geometry', pagesCompleted, pagesTotal, pageBytesCompleted,
+        packsCompleted: packIndex + 1, packsTotal: compiled.packs.length, concurrency: publicationConcurrency
+      });
     } finally {
       await file.close();
     }
@@ -352,8 +390,10 @@ export async function compileAssetRelease({
     shardBytes,
     trace,
     layout: packageLayout,
-    beforePublish: () => catalog.assertSnapshot(),
-    signal
+    beforePublish: async () => { await catalog.assertSnapshot(); await beforePublish?.(); },
+    signal,
+    ioConcurrency: publicationConcurrency,
+    onProgress
   });
   await writeFile(join(output, "compiler-release.json"), canonicalJson({ sceneProduct, ...result }) + "\n");
   return result;

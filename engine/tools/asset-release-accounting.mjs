@@ -4,10 +4,12 @@ import { verifyAssetRelease } from "./asset-package-planner.mjs";
 import { inspectGeometryPack, geometryCounts, addCounts } from "./asset-size-geometry.mjs";
 import { openOegPackV5, MemoryRangeReadablePackV5 } from "../.test-dist/assets/OegPackV5.js";
 import { imagePlaneConstant } from "../.test-dist/assets/ImageTextureProduct.js";
+import { runGeometryWorkers } from "./offline-geometry-worker-pool.mjs";
 
 /** Mutually exclusive physical accounting of the release, never compiler scratch. */
-export async function accountAssetRelease(directory, { signal, producerEvidence } = {}) {
-  const { root, rows, files } = await verifyAssetRelease(directory, null, signal);
+export async function accountAssetRelease(directory, { signal, producerEvidence, workers, onProgress } = {}) {
+  const { root, rows, files } = await verifyAssetRelease(directory, null, signal, { onProgress });
+  const entries = new Map(rows.map(row => [row.id, row]));
   const rootBytes = (await readFile(join(directory, "release.json"))).length;
   const total = {
     geometry: 0,
@@ -56,9 +58,9 @@ export async function accountAssetRelease(directory, { signal, producerEvidence 
   const physicalBytes = rootBytes + [...files.values()].reduce((sum, file) => sum + file.bytes, 0);
   if (Object.values(total).reduce((sum, n) => sum + n, 0) !== physicalBytes)
     throw new Error("Release physical size does not reconcile");
-  const manifest = await readBlob(directory, rows, root.scene);
+  const manifest = await readBlob(directory, entries, root.scene);
   const scene = JSON.parse(manifest),
-    material = JSON.parse(await readBlob(directory, rows, scene.material));
+    material = JSON.parse(await readBlob(directory, entries, scene.material));
   const remarks = [],
     geometry = {
       sourceTriangles: 0,
@@ -70,47 +72,10 @@ export async function accountAssetRelease(directory, { signal, producerEvidence 
       decodedBytes: kinds.geometry?.decodedBytes ?? 0
     },
     query = {};
-  const entries = new Map(rows.map((row) => [row.id, row]));
-  for (const row of rows.filter((row) => row.kind === "geometry-product")) {
-    const product = JSON.parse(await readBlob(directory, rows, row.id));
-    const metadata = await readBlob(directory, rows, product.metadata, 64 * 1024 ** 2);
-    const pack = await openOegPackV5(new MemoryRangeReadablePackV5(metadata));
-    const spans = [{ at: 0, bytes: metadata.length, id: product.metadata }];
-    for (let page = 0; page < pack.pages.length; page++)
-      for (const kind of ["geometry", "query"]) {
-        const block = pack.pages[page][kind];
-        spans.push({ at: Number(block.offset), bytes: block.encodedBytes, id: product.pages[page][kind] });
-      }
-    const detail = await inspectGeometryPack(null, {
-      signal,
-      remark: (remark) => remarks.push(remark),
-      fileBytes: Number(pack.header.fileBytes),
-      readRange: async (at, count) => {
-        let low = 0,
-          high = spans.length;
-        while (low + 1 < high) {
-          const middle = (low + high) >>> 1;
-          if (spans[middle].at <= at) low = middle;
-          else high = middle;
-        }
-        const span = spans[low];
-        if (!span || at < span.at || at + count > span.at + span.bytes)
-          throw new Error("Accounting virtual geometry range is not declared");
-        const location = entries.get(span.id),
-          file = await open(join(directory, location.uri), "r");
-        try {
-          const bytes = Buffer.alloc(count);
-          if (
-            (await file.read(bytes, 0, count, Number(BigInt(location.offset)) + at - span.at)).bytesRead !==
-            count
-          )
-            throw new Error("Short accounting Range");
-          return bytes;
-        } finally {
-          await file.close();
-        }
-      }
-    });
+  const details = await runGeometryWorkers(directory, rows, { workers, mode: 'inspect', signal, onProgress });
+  for (const result of details) {
+    const { detail } = result, product = { productId: result.productId };
+    for (const remark of result.remarks) remarks.push(remark);
     geometry.packs.push({ productId: product.productId, ...detail });
     geometry.sourceTriangles += detail.sourceTriangles;
     total.geometry -= detail.directoryBytes + detail.packagingBytes;
@@ -132,7 +97,7 @@ export async function accountAssetRelease(directory, { signal, producerEvidence 
     logicalPayloadBytes: 0
   };
   for (const row of rows.filter((row) => row.kind === "image-product")) {
-    const directoryProduct = JSON.parse(await readBlob(directory, rows, row.id));
+    const directoryProduct = JSON.parse(await readBlob(directory, entries, row.id));
     for (const plane of directoryProduct.planes)
       if (imagePlaneConstant(plane)) {
         image.constants++;
@@ -248,10 +213,10 @@ export async function accountAssetRelease(directory, { signal, producerEvidence 
       paddingBytes: 0,
       bootstrapBytes: rows.every((row) => row.priority !== undefined)
         ? rootBytes +
-          [...files]
-            .filter(([uri]) => uri.startsWith("locators/"))
-            .reduce((sum, [, file]) => sum + file.bytes, 0) +
-          rows.filter((row) => row.priority === 0).reduce((sum, row) => sum + row.bytes, 0)
+        [...files]
+          .filter(([uri]) => uri.startsWith("locators/"))
+          .reduce((sum, [, file]) => sum + file.bytes, 0) +
+        rows.filter((row) => row.priority === 0).reduce((sum, row) => sum + row.bytes, 0)
         : null,
       requestedBytes: null,
       overfetchBytes: null
@@ -282,7 +247,7 @@ export async function accountAssetRelease(directory, { signal, producerEvidence 
 }
 
 export async function readBlob(directory, rows, id, maxBytes = 8 * 1024 ** 2) {
-  const row = rows.find((row) => row.id === id);
+  const row = rows instanceof Map ? rows.get(id) : rows.find((row) => row.id === id);
   if (!row || row.bytes > maxBytes) throw new Error("Metadata blob missing/too large");
   const file = await open(join(directory, row.uri), "r");
   try {

@@ -29,6 +29,23 @@ async function fixture() {
   return { root, store: new AssetCompilerStore(root) };
 }
 
+test("action metadata authenticates identity without claiming payload validation", async () => {
+  const { root, store } = await fixture();
+  const action = await store.action(recipe, async work => {
+    await writeFile(join(work, "bytes"), "data");
+    return { files: ["bytes"] };
+  });
+  const path = await store.blob(action.outputs[0].id, 4);
+  await writeFile(path, "xxxx");
+  assert.equal((await store.actionMetadata(action.key)).key, action.key);
+  await assert.rejects(store.blob(action.outputs[0].id, 4), /Corrupt CAS blob/);
+  const receiptPath = join(root, "actions", action.key + ".json");
+  const receipt = JSON.parse(await readFile(receiptPath));
+  receipt.value = { tampered: true };
+  await writeFile(receiptPath, JSON.stringify(receipt));
+  await assert.rejects(store.actionMetadata(action.key), /receipt content hash/);
+});
+
 test("ActionKey is canonical and invalidates only its explicit dependencies", () => {
   assert.equal(actionKey({ b: 2, a: 1 }), actionKey({ a: 1, b: 2 }));
   assert.notEqual(actionKey(recipe), actionKey({ ...recipe, tools: { encoder: "b" } }));

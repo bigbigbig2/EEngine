@@ -1,0 +1,71 @@
+import { readFile, stat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { AssetCompilerStore, canonicalJson, actionKey } from './asset-compiler-store.mjs';
+import { loadOfflineGeometryCheckpoint } from './offline-geometry-checkpoint.mjs';
+import { offlineMaterialInputs } from './offline-material-usage.mjs';
+import { groupOfflineGeometry, mergeOfflineGeometryPrototype, offlineGeometryPlacements } from './offline-geometry-products.mjs';
+
+async function json(path) {
+  if ((await stat(path)).size > 64 * 1024 ** 2) throw new Error('Assembled metadata exceeds 64MiB admission');
+  return JSON.parse(await readFile(path, 'utf8'));
+}
+
+/** Authenticate an already assembled scene and resume publication without Native work. */
+export async function readAssembledOfflineGeometry({ output, cas, catalog, checkpoint, cookerHash,
+  domainCapacityBytes, prototypeTargetBytes, signal, onProgress }) {
+  output = resolve(output);
+  const report = await json(join(output, 'geometry-cook.json'));
+  domainCapacityBytes ??= report.limits?.domainCapacityBytes;
+  prototypeTargetBytes ??= Math.min(domainCapacityBytes, 512 * 1024 ** 2);
+  if (!Number.isSafeInteger(domainCapacityBytes) || domainCapacityBytes < 1 ||
+    !Number.isSafeInteger(prototypeTargetBytes) || prototypeTargetBytes < 1 || prototypeTargetBytes > domainCapacityBytes ||
+    report.limits.domainCapacityBytes !== domainCapacityBytes || report.limits.prototypeTargetBytes !== prototypeTargetBytes)
+    throw new Error('Assembled geometry capacity/grouping changed');
+  const store = new AssetCompilerStore(cas, signal), materialInputs = offlineMaterialInputs(catalog.document);
+  const domains = await loadOfflineGeometryCheckpoint(checkpoint, { catalog, cookerHash, materialInputs, store, domainCapacityBytes, signal, onProgress });
+  const groups = groupOfflineGeometry(domains, prototypeTargetBytes);
+  if (!Array.isArray(report.jobs) || report.jobs.length !== domains.length || !Array.isArray(report.prototypes) || report.prototypes.length !== groups.length)
+    throw new Error('Assembled geometry coverage mismatch');
+  const state = { packs: [], assets: [], prototypes: [], packIds: new Map(), assetIds: new Map() };
+  let ordinal = 0;
+  for (const [index, group] of groups.entries()) {
+    signal?.throwIfAborted();
+    const descriptor = { stage: 'geometry-prototype-assembly-v4', tools: { cooker: cookerHash }, profile: 'exact', inputs: group.map(d => d.lodBlob.id), recipe: {}, dependencies: [] };
+    const key = actionKey({ schema: 'eengine-action-v1', ...descriptor });
+    const action = await store.actionMetadata(key);
+    if (canonicalJson(action.descriptor) !== canonicalJson(descriptor)) throw new Error('Assembled action recipe mismatch');
+    const metadata = action.outputs.find(row => row.name === 'prototype.json');
+    if (!metadata) throw new Error('Assembled product dictionary missing');
+    const local = await json(await store.blob(metadata.id, metadata.bytes));
+    mergeOfflineGeometryPrototype(state, group, action, local, catalog.document.materials?.length ?? 0);
+    for (const [slot, domain] of group.entries()) {
+      const job = report.jobs[ordinal++];
+      const expected = {
+        mesh: domain.task.mesh, primitive: domain.task.primitive,
+        importActionKey: domain.canonical.key, canonicalBlob: domain.canonicalBlob.id, canonicalBytes: domain.canonicalBlob.bytes,
+        lodActionKey: domain.lod.key, lodBlob: domain.lodBlob.id, lodBytes: domain.lodBlob.bytes, actionKey: key,
+        cookAttributeMask: domain.liveMask, runtimeAttributeMask: domain.liveMask,
+        peakWorkingBytes: Math.max(action.value.peakWorkingBytes, domain.canonical.value.peakWorkingBytes, domain.lod.value.peakWorkingBytes)
+      };
+      for (const [field, value] of Object.entries(expected)) if (job[field] !== value) throw new Error(`Assembled job ${field} mismatch`);
+      for (const field of ['pageCount', 'compressedPageBytes', 'decodedPageBytes', 'bootstrapPageCount', 'bootstrapGeometryBytes', 'wastedPaddingBytes']) {
+        if (field in action.value && job[field] !== ((slot === 0 || typeof action.value[field] !== 'number') ? action.value[field] : 0))
+          throw new Error(`Assembled job ${field} evidence mismatch`);
+      }
+    }
+    onProgress?.({ phase: 'restore-assembled', completed: index + 1, total: groups.length });
+  }
+  if (canonicalJson(state.prototypes) !== canonicalJson(report.prototypes)) throw new Error('Assembled material/source dictionary mismatch');
+  const modelPlacements = offlineGeometryPlacements(state.prototypes, catalog.placements);
+  const sourceMap = await json(join(output, 'source-map.json'));
+  const expectedMap = modelPlacements.map(({ prototype, node, ordinal }, id) => ({ id, prototype, node, ordinal }));
+  if (sourceMap.schema !== 'eengine-offline-source-map-v1' || canonicalJson(sourceMap.placements) !== canonicalJson(expectedMap)) throw new Error('Assembled placement coverage mismatch');
+  const sourceTriangles = domains.reduce((sum, d) => sum + d.task.triangles, 0);
+  if (report.sourceTriangles !== sourceTriangles) throw new Error('Assembled source triangle coverage mismatch');
+  await catalog.assertUnchanged();
+  return {
+    packs: state.packs, assets: state.assets, prototypes: state.prototypes, jobs: report.jobs, modelPlacements,
+    sourceTriangles, sourceCanonicalVertices: domains.reduce((sum, d) => sum + d.task.vertices, 0),
+    peakWorkingBytes: report.jobs.reduce((peak, job) => Math.max(peak, job.peakWorkingBytes), 0)
+  };
+}
