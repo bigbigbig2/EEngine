@@ -28,6 +28,8 @@ verifies:
 
 # EEngine 用户世界、可复用内容与运行时边界设计
 
+2026-11-06 范围补充：本轮 Geometry 内容准备、持久 GPU 驻留、增量发布与直接消费者迁移统一由[离线 cook 与运行时虚拟几何重构设计](eengine-geometry-cook-runtime-reconstruction-2026-11.md)及[执行计划](../implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md)定义目标，尚未实施。本文 Scene/Model/Instance/View 的外部语义与其他模块职责继续有效，不因重构 VG 重新定义用户世界。
+
 ## 1. 状态与范围
 
 日期：2026-10-31。源码基线：`7c9d552ae166be97e7f2ee37b134fed92621ce4c`。
@@ -500,3 +502,15 @@ active-list 在 0% 卸载时增加索引读，是生命周期/多 source 支持�
 不把 host mock 通过当真实 GPU 验证，不删除 motion/normal/LOD/coverage/publication/fence 数值语义。表示性旧测试可迁移，未支持的 skinning、XR/depth-only、world partition 等不生成占位通过项。详细测试分组、集中运行时点、已知环境缺口与完成记录只在执行计划。
 
 本设计选择的是明确的 owner 与第一版 API 语义，不冻结每个私有字段、ID 位布局或未来高级材质/变形系统。若实施发现必须改变质量、最低能力或主算法，先说明依据并调整设计；不得以实现方便默改这些边界。
+
+## 20. Zorah 视角工作集与非阻塞发布（2026-11-06）
+
+默认启动读取完整空间目录；目录可访问性、实例/模型描述激活、GPU 几何页驻留分别管理。Zorah 示例以视锥内块为必需项，优先当前画面，再在 32 场景单位内预取；近期工作集在 128 单位内保留至多 10 秒，预取与保留受去重 Geometry 描述的 3 GiB 保守记账目标约束。可见内容不按固定模型数截断，超过实际能力时明确报容量错误。几何页需求仍由现有 GPU 可见性/LOD 与页调度 owner 生成，不引入本帧 GPU→CPU→GPU 控制。
+
+同 cell 的可见请求合为最多 32 块/32 MiB 原始描述提示的有界前沿，大单模型独占一批；视角改变后重新选取下一前沿。Loader 复用既有认证、readMany 范围合并、模型引用计数与 stable-ID 校验；一个批次原子挂接，但每块可独立撤回。批次挂接后等待既有 prepare/publication/retirement 闭包结束，不在准备期间持续改变同一 Scene 结构。
+
+Renderer 有已提交世界时，异步 CPU/内容/管线准备期间继续绘制该世界。候选材质槽、列数据、实例绑定在原发布命令中保持私有；实例 reconcile、身份切换和提交之间没有 await。实际切换前取消未完成的帧编码；资源仍由原提交栅栏退休。新生实例的 motion frame 使用实际提交时的帧号。没有已提交世界的首次加载仍须等待首批就绪。
+
+Cost Card：GPU 几何/Query 算法、页上传限额、绘制 dispatch 与 steady-state submit 数不变。新增 cell 目录缓存按展开估算限额 8 MiB；工作集仅遍历现有空间索引。结构发布仍需 O(当前实例行数) 的完整 CPU 列快照，约 124 B/行及 4 B/行 retained 映射，另有既有 JS 行/材质字典；不是完整增量列架构。CPU 行构建按约 2 ms 检查点让出线程，每 128 项检查一次，单项/同步 stage 不承诺 2 ms 硬上界。删除无变化时第二次全场景 capture、按实例重复写相同 Product profile，以及每块读取/发布。0% 工作集变化不做结构发布；50%/100% 可见需求变化的收益取决于重叠率、机械盘布局和原主线程成本，不声明实测提速。
+
+这是现有 Loader/Publication/Residency 的本地工程调整，不替换或移植新的 LOD、压缩、可见性、驻留算法；没有外部依赖或新的来源 adoption。默认 SSE 2 px、输出 DPR 1/100%，已有基础光照且高级效果关闭。GPU 几何池保持 4 GiB 配置上限，512 MiB 元数据为单代上限；显式容量下的元数据账本还包括候选/退休代峰值，不能把单代配置当显存总占用。

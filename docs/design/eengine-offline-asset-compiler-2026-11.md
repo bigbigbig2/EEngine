@@ -67,6 +67,8 @@ verifies:
 
 # EEngine Offline Asset Compiler：Exact 优先的统一资产编译与发布
 
+2026-11-06 范围补充：Geometry/Query 生成、Geometry 发布/恢复及其运行时消费的本轮目标统一转至[离线 cook 与运行时虚拟几何重构设计](eengine-geometry-cook-runtime-reconstruction-2026-11.md)及[执行计划](../implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md)。该重构尚未实施；本文既有事实与原执行记录保留，纹理、材质及通用 Offline/CAS 职责继续有效。不得据新设计假定旧包已迁移或立即重跑全场景。
+
 日期：2026-11-01。源码基线：`bc50a6398d1328c959c13d8373aa3defaf910293`，北京时间14:44:19。本文定义目标与取舍，不证明实现、移植、画质或性能通过；唯一实施状态见[执行计划](../implementation/eengine-offline-asset-compiler-execution-2026-11.md)，固定来源与采用边界见[来源账本](../porting/renderer.md#offline-asset-compiler-research-2026-11-01)。
 
 本文完整吸收原《离线 Cook：实例语义、查询数据与无损几何传输》及C1–C4计划，旧二文件删除，不保留平行设计。编译、产品身份、离线优化、CAS、发布布局及未来transport选择由本文负责；全局不变量仍由[Native Shading母稿](../architecture/native-shading.md)负责。现有[图片传输/驻留设计](eengine-extreme-web-asset-compression-2026-10.md)保留当前Runtime合同与算法说明，其执行记录保留原失败与结果；其中AVIF唯一路线不再冻结未来Offline codec选择。尚未发生生产切换时，当前AVIF与SoA4链仍是源码事实。

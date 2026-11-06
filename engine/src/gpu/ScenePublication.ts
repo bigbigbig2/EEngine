@@ -145,6 +145,39 @@ export class ScenePublication {
     }
     return [...result];
   }
+  /** A structural candidate must not consume authoring journals in old-world
+   * frames. Its committed motion can still settle after the first sample. */
+  capturePublishedMotion(frameId: number): void {
+    const indices: number[] = [];
+    const transforms: number[] = [];
+    const settled: [string, number][] = [];
+    for (const [key, changedFrame] of this.unsettledMotion) {
+      if (changedFrame === frameId) {
+        continue;
+      }
+      const index = this.rowByKey.get(key)!;
+      indices.push(index);
+      for (const value of this.rows[index]!.primitive.transform) {
+        transforms.push(value);
+      }
+      settled.push([key, changedFrame]);
+    }
+    this.fields = {
+      batch: {
+        frameId,
+        transforms: indices.length
+          ? { indices: Uint32Array.from(indices), transforms: Float32Array.from(transforms) }
+          : undefined
+      },
+      commit: () => {
+        for (const [key, changedFrame] of settled) {
+          if (this.unsettledMotion.get(key) === changedFrame) {
+            this.unsettledMotion.delete(key);
+          }
+        }
+      }
+    };
+  }
   /** Hot path reads only journal deltas. New identities/content/visibility
    * changes go through cold preparation; no source snapshot or recook on move. */
   captureFields(frameId: number): boolean {
@@ -642,7 +675,12 @@ export class ScenePublication {
       if (this.disposed) {
         throw new Error("Scene was released during preparation");
       }
-      // Merge latest fields/membership after cook without cancelling shared work.
+      // Streaming frontiers normally stay immutable until publication. Avoid
+      // traversing/retaining the same world a second time in that common case.
+      if (this.isCurrent(this.candidate)) {
+        return;
+      }
+      // Merge actual authoring edits without cancelling shared content work.
       const latest = this.capture();
       this.candidate.release();
       this.candidate = latest;
@@ -681,7 +719,27 @@ export class ScenePublication {
       }
     }
   }
-  build(frameId: number): PreparedPublication {
+  private isCurrent(candidate: Candidate): boolean {
+    return (
+      !this.disposed &&
+      !this.scene.disposed &&
+      this.scene.changeRevision === candidate.revision &&
+      this.scene.sources.length === candidate.sources.size &&
+      this.scene.sources.every((source) => {
+        const cursor = candidate.sources.get(source);
+        return (
+          cursor &&
+          !source.disposed &&
+          cursor.generation === source.generation &&
+          cursor.revision === source.revision
+        );
+      })
+    );
+  }
+
+  /** Complete immutable columns feed the existing sparse GPU reconcile. Yield
+   * CPU construction while the committed world keeps drawing between slices. */
+  async build(frameId: () => number): Promise<PreparedPublication> {
     const candidate = this.candidate;
     if (!candidate || this.pending || this.disposed) {
       throw new Error("Scene publication is not prepared");
@@ -692,6 +750,9 @@ export class ScenePublication {
     const materials: StandardMaterial[] = [];
     const materialIndices = new Map<StandardMaterial, number>();
     const retained = [];
+    const profiledParts = new Set<ResidentModelPart>();
+    let sliceAt = performance.now();
+    let visited = 0;
     let maxDepth = 0,
       traversal = 0,
       visible = 0,
@@ -701,8 +762,11 @@ export class ScenePublication {
         const lease = this.leases.get((primitive.content ?? placement.content).identity)!;
         for (const part of lease.parts) {
           const workload = geometryProductWorkload(part.shard.descriptor);
-          for (let asset = 0; asset < part.shard.assetCount; asset++) {
-            profiles[part.shard.assetReferenceBegin + asset] = part.appearance.profiles[asset]!;
+          if (!profiledParts.has(part)) {
+            profiledParts.add(part);
+            for (let asset = 0; asset < part.shard.assetCount; asset++) {
+              profiles[part.shard.assetReferenceBegin + asset] = part.appearance.profiles[asset]!;
+            }
           }
           if ((primitive.flags & 1) === 0) {
             continue;
@@ -727,6 +791,13 @@ export class ScenePublication {
               materialIndices.set(material, materials.length);
               materials.push(material);
             }
+          }
+        }
+        if (++visited % 128 === 0 && performance.now() - sliceAt >= 2) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          sliceAt = performance.now();
+          if (this.disposed) {
+            throw new Error("Scene was released during publication construction");
           }
         }
       }
@@ -784,6 +855,13 @@ export class ScenePublication {
         boundsMin[i * 3 + k] = record.getFloat32(48 + k * 4, true);
         boundsMax[i * 3 + k] = record.getFloat32(60 + k * 4, true);
       }
+      if (i % 128 === 127 && performance.now() - sliceAt >= 2) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        sliceAt = performance.now();
+        if (this.disposed) {
+          throw new Error("Scene was released during publication construction");
+        }
+      }
     }
     const source: VirtualGeometrySceneSource = {
       count,
@@ -817,7 +895,7 @@ export class ScenePublication {
           old === undefined ||
           row.primitive.transform.some((v, i) => v !== this.rows[old]!.primitive.transform[i])
         ) {
-          this.unsettledMotion.set(row.key, frameId);
+          this.unsettledMotion.set(row.key, frameId());
         }
       }
       this.revision = candidate.revision;
@@ -862,18 +940,8 @@ export class ScenePublication {
       source,
       retained: Int32Array.from(retained),
       isCurrent: () =>
-        !this.scene.disposed &&
-        this.scene.changeRevision === candidate.revision &&
-        this.scene.sources.length === candidate.sources.size &&
-        this.scene.sources.every((source) => {
-          const cursor = candidate.sources.get(source);
-          return (
-            cursor &&
-            !source.disposed &&
-            cursor.generation === source.generation &&
-            cursor.revision === source.revision
-          );
-        }),
+        this.isCurrent(candidate) &&
+        [...this.leases].every(([id, lease]) => lease.revision === contentRevisions.get(id)),
       commitEmpty: (retirement) => {
         if (source.count) {
           throw new Error("Nonempty publication requires a GPU transaction");

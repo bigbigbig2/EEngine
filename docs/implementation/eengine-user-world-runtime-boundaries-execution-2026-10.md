@@ -480,3 +480,23 @@ main visibility/LOD/frame geometry按实际View需求生成，world content admi
 - 逐份对照实际ABI、shader及submission owner复核最终diff；没有删除测试、改数值预期或生产算法。`git diff --check`通过。构建和诊断记录保存在ignored `.codex-temp/test-repair-*`。
 
 本批仅修测试，没有重新运行dist分发、examples全库build、全部GPU/effect矩阵或正式性能/画质资格；它们不由Node全绿代替。第15节的缺失living-room cooked资产、完整Dungeon图像容量和发布license事项未在本批处理，不冒称已解决。
+
+## 17. Zorah 运行时流式流程修复（2026-11-06）
+
+按用户本轮授权修复 [设计第20节](../design/eengine-user-world-runtime-boundaries-2026-10.md#20-zorah-视角工作集与非阻塞发布2026-11-06) 的现有加载流程；保留原发布包，不重新 cook。`examples/integrated/zorah-virtual-geometry/streaming.ts` 改为完整可见集→附近预取→近期保留，250 ms 重算，每批重新取最新需求；取消已过时的前沿，不再迭代全场景旧 Set。同 cell 最多 32 块批量读取/挂接，前沿描述提示 32 MiB。`loadAssetRelease.ts` 增加已认证目录的有界 LRU，以及离散块批量激活/逐块退休；继续使用既有 readMany、rollback、共享模型引用计数和 stable IDs。
+
+`RendererCore.ts` 在已有 GPU world 时允许其在候选准备期间继续绘制；候选提交前仍检查 Scene/device/source epoch，取消未提交帧编码，再同步 reconcile/submit；退休栅栏继续串行约束候选数量。`ScenePublication.ts` 对未改变的 capture 不再二次遍历，按唯一 Product 填 profile，结构列构建协作让出主线程。`GpuRenderWorld.ts` 在实际提交时采样 motion frame。结构发布仍构建完整 CPU 列，并复用原稀疏 GPU reconcile；没有宣称实现完整增量 CPU 列或将全部解析移入 Worker。
+
+示例使用原 ExampleControls、全窗 canvas、SSE 2 px、DPR 1/输出 100%；几何上限 4 GiB、GPU 元数据单代 512 MiB、CPU 源描述/共享描述/Query 上限 4/1/2 GiB。高级效果继续关闭。面板区分同步 render 调用、异步批次耗时、当前工作集与非需求目录，几何账本报告实际元数据峰值容量。未显式设置元数据容量的调用方保持原 256 MiB 全局预留上限。
+
+来源：Local 工程集成，复用原 AssetRelease 范围合并与认证、InstanceSet、ScenePublication、GPU world 稀疏 reconcile 和 fence；不新增第三方算法或提升旧算法 adoption。已迁移异步 build 的直接 contract consumer，并补充延迟提交 motion、准备期间旧世界 motion settling 不消费新 membership，以及批次逐块撤回/重新激活断言。
+
+验证边界：按用户持续要求不运行测试、不打开模型、不做 browser/GPU/FPS 压测。仅进行示例入口的 TypeScript 静态检查和差异复核；新旧 contract 均未在本轮执行，不能把此前结果当作本轮 GPU 生命周期或性能通过。待后续用户实际运行验证启动、转向、卸载/重载及异常场景；无实测帧率改善结论。
+
+### 17.1 本轮真实验证与未达标结果（2026-11-06）
+
+用户随后明确授权运行测试及近景性能/加载/画面检查。新鲜 build:test 后六个直接 contract 文件 61/61、profile 5/5、cell 选择/逐块退休 1/1、示例工作集 3/3，共70项通过。旧Native unknown --domain-bytes、旧Query夹具失败及GPU初始world缺失的原始日志保留在 `.local/zorah-streaming-validation-20261106/`；改用原cook冻结Native、修复夹具的当前Query/页长度语义后重跑，不放宽校验。初始Product失败可能落到空candidate路径的问题已在Renderer空发布分支补充 whenContentReady，确保传播错误。
+
+硬件GPU source-publication通过100k/100变换/10k卸载与共享producer；source-lifecycle通过abort/retry/late withdrawal/query/recovery/GLB Worker，新增native barrier期间连续两帧且不提前暴露新实例的检查通过。测试浏览器退出后Zorah source/model/GPU几何账本归零。
+
+真实完整Zorah：Chrome156无头硬件GPU、1920×1080/DPR1/SSE2/基础光照，两轮首提交约1.54/0.87秒，不代表几何完整；未清OS缓存，第二轮不算物理冷盘。第二轮约292.69秒细化收敛，工作集3399块/2354模型/16161实例，累计Range返回4,614,632,319B；稳定30秒463提交=15.42FPS，帧间隔P50/P95=64.87/67.44ms。转到另一侧再回近景约15.71秒仅10提交，性能未达标，不能宣称流畅。CPU采样最大有名JS self热点captureFields；结构列仍完整重建，不应通过加预算掩盖。近景浮雕可见但黑线/高频锯齿尚无参考对照定位，画质未资格化。完整报告、截图、CPU profile、原失败与重跑见该目录report.md。未启动另一轮性能架构或自动后台测试。

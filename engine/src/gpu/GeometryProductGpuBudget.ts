@@ -16,6 +16,7 @@ interface Ledger {
   allocations: number;
   metadataAllocations: number;
   capacityLimitBytes: number;
+  metadataLimitBytes: number;
 }
 const ledgers = new WeakMap<GPUDevice, Ledger>();
 
@@ -39,7 +40,8 @@ export function reserveGeometryProductGpuBytes(
       totalPeakBytes: 0,
       allocations: 0,
       metadataAllocations: 0,
-      capacityLimitBytes: GEOMETRY_PRODUCT_GPU_CAPACITY_LIMIT
+      capacityLimitBytes: GEOMETRY_PRODUCT_GPU_CAPACITY_LIMIT,
+      metadataLimitBytes: GEOMETRY_PRODUCT_METADATA_OVERHEAD_LIMIT
     };
     ledgers.set(device, ledger);
   }
@@ -63,7 +65,14 @@ export function reserveGeometryProductGpuBytes(
   };
 }
 
-export function reserveGeometryProductMetadataBytes(device: GPUDevice, bytes: number): () => void {
+export function reserveGeometryProductMetadataBytes(
+  device: GPUDevice,
+  bytes: number,
+  capacityBytes = GEOMETRY_PRODUCT_METADATA_OVERHEAD_LIMIT
+): () => void {
+  if (!Number.isSafeInteger(capacityBytes) || capacityBytes < 1 || capacityBytes > 8 * 1024 ** 3) {
+    throw new RangeError("Geometry metadata allocation budget must be in 1 byte..8 GiB");
+  }
   if (!Number.isSafeInteger(bytes) || bytes <= 0)
     throw new RangeError("Geometry Product metadata allocation size is invalid");
   let ledger = ledgers.get(device);
@@ -76,12 +85,14 @@ export function reserveGeometryProductMetadataBytes(device: GPUDevice, bytes: nu
       totalPeakBytes: 0,
       allocations: 0,
       metadataAllocations: 0,
-      capacityLimitBytes: GEOMETRY_PRODUCT_GPU_CAPACITY_LIMIT
+      capacityLimitBytes: GEOMETRY_PRODUCT_GPU_CAPACITY_LIMIT,
+      metadataLimitBytes: GEOMETRY_PRODUCT_METADATA_OVERHEAD_LIMIT
     };
     ledgers.set(device, ledger);
   }
-  if (ledger.metadataBytes + bytes > GEOMETRY_PRODUCT_METADATA_OVERHEAD_LIMIT)
+  if (ledger.metadataBytes + bytes > capacityBytes)
     throw new RangeError("Geometry Product metadata overhead budget exceeded");
+  ledger.metadataLimitBytes = capacityBytes;
   ledger.metadataBytes += bytes;
   ledger.metadataAllocations++;
   ledger.metadataPeakBytes = Math.max(ledger.metadataPeakBytes, ledger.metadataBytes);
@@ -92,6 +103,9 @@ export function reserveGeometryProductMetadataBytes(device: GPUDevice, bytes: nu
     released = true;
     ledger!.metadataBytes -= bytes;
     ledger!.metadataAllocations--;
+    if (ledger!.metadataAllocations === 0) {
+      ledger!.metadataLimitBytes = GEOMETRY_PRODUCT_METADATA_OVERHEAD_LIMIT;
+    }
   };
 }
 
@@ -118,6 +132,6 @@ export function geometryProductGpuBudgetEvidence(device: GPUDevice): Readonly<{
     allocations: ledger?.allocations ?? 0,
     metadataAllocations: ledger?.metadataAllocations ?? 0,
     limitBytes: ledger?.capacityLimitBytes ?? GEOMETRY_PRODUCT_GPU_CAPACITY_LIMIT,
-    metadataLimitBytes: GEOMETRY_PRODUCT_METADATA_OVERHEAD_LIMIT
+    metadataLimitBytes: ledger?.metadataLimitBytes ?? GEOMETRY_PRODUCT_METADATA_OVERHEAD_LIMIT
   });
 }

@@ -82,8 +82,12 @@ function fixture() {
         aborted ? observer.aborted(new Error("abort")) : observer.submitted(Promise.resolve());
       }
     });
-  const fields = (frame, aborted = false) => {
-    assert.equal(publication.captureFields(frame), true);
+  const fields = (frame, aborted = false, committedOnly = false) => {
+    if (committedOnly) {
+      publication.capturePublishedMotion(frame);
+    } else {
+      assert.equal(publication.captureFields(frame), true);
+    }
     let batch;
     publication.encodeFields(
       {
@@ -142,12 +146,12 @@ test("one source owner publishes compact models and arbitrary typed producers wi
     f.scene.remove(f.set);
     f.scene.add(external, model);
     await f.publication.prepare();
-    const first = f.publication.build(0);
+    const first = await f.publication.build(() => 0);
     assert.equal(first.source.count, 6);
     f.commit(first);
     f.set.removeMany(ids.subarray(2, 3));
     await f.publication.prepare();
-    const next = f.publication.build(1);
+    const next = await f.publication.build(() => 1);
     assert.equal(next.source.count, 5);
     assert.equal([...next.retained].filter((old, i) => old !== i).length, 1);
     assert.equal(new Set(next.retained).size, 5);
@@ -165,7 +169,7 @@ test("newborn and moved motion settle once on a later successful sample; abort p
   try {
     const ids = f.set.addMany(mat4.create());
     await f.publication.prepare();
-    f.commit(f.publication.build(5));
+    f.commit(await f.publication.build(() => 5));
     assert.equal(f.fields(5).transforms, undefined, "same logical frame must retain newborn invalid motion");
     assert.deepEqual([...f.fields(6, true).transforms.indices], [0]);
     assert.deepEqual([...f.fields(6).transforms.indices], [0], "aborted settling must retry");
@@ -204,15 +208,52 @@ test("capture failure clears pending state and a corrected source can prepare wi
     assert.equal(f.publication.preparing, false);
     f.scene.remove(external);
     await f.publication.prepare();
-    const candidate = f.publication.build(1);
+    const candidate = await f.publication.build(() => 1);
     f.scene.remove(f.set);
     assert.equal(candidate.isCurrent(), false);
     f.commit(candidate, true);
     await f.publication.prepare();
-    const empty = f.publication.build(1);
+    const empty = await f.publication.build(() => 1);
     assert.equal(empty.source.count, 0);
     empty.commitEmpty(Promise.resolve());
     assert.equal(f.publication.error, undefined);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("publication motion uses the submit frame after asynchronous preparation", async () => {
+  const f = fixture();
+  try {
+    f.set.addMany(mat4.create());
+    await f.publication.prepare();
+    let frame = 4;
+    const candidate = await f.publication.build(() => frame);
+    frame = 9;
+    f.commit(candidate);
+    assert.equal(f.fields(9).transforms, undefined);
+    assert.deepEqual([...f.fields(10).transforms.indices], [0]);
+    assert.equal(f.fields(11).transforms, undefined);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("old-world motion settles without admitting a pending structural placement", async () => {
+  const f = fixture();
+  try {
+    f.set.addMany(mat4.create());
+    await f.publication.prepare();
+    f.commit(await f.publication.build(() => 3));
+    f.set.addMany(mat4.fromTranslation(mat4.create(), [7, 0, 0]));
+    assert.equal(f.publication.captureFields(4), false);
+    assert.deepEqual([...f.fields(4, true, true).transforms.indices], [0]);
+    assert.deepEqual([...f.fields(4, false, true).transforms.indices], [0]);
+    assert.equal(f.fields(5, false, true).transforms, undefined);
+    assert.equal(f.publication.captureFields(5), false, "motion settling cannot acknowledge new membership");
+    await f.publication.prepare();
+    const candidate = await f.publication.build(() => 5);
+    assert.equal(candidate.source.count, 2);
   } finally {
     await f.dispose();
   }

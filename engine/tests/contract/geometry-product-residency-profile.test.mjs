@@ -16,7 +16,7 @@ function limits(maxBufferSize, maxStorageBufferBindingSize = maxBufferSize) {
 }
 
 function fixture() {
-  const page = writeTriangleProductPage(new Uint8Array(262144));
+  const page = writeTriangleProductPage(new Uint8Array(TRIANGLE_PRODUCT_PAYLOAD_BYTES));
   const hash = createHash("sha256").update(page).digest();
   const assetRecords = new Uint8Array(128);
   const assetView = new DataView(assetRecords.buffer);
@@ -53,6 +53,8 @@ function fixture() {
   const pageRecords = new Uint8Array(32);
   pageRecords.set(hash.subarray(0, 16));
   new DataView(pageRecords.buffer).setUint32(20, 1, true);
+  new DataView(pageRecords.buffer).setUint32(24, page.length, true);
+  new DataView(pageRecords.buffer).setUint32(28, 1, true);
   const vertexFormats = new Uint8Array(16);
   const formatView = new DataView(vertexFormats.buffer);
   formatView.setUint16(0, 16, true);
@@ -81,7 +83,7 @@ function fixture() {
     vertexFormats,
     activationPageIds: new Uint32Array([0]),
   };
-  attachTriangleQuerySection(descriptor);
+  attachTriangleQuerySection(descriptor, page);
   return {
     descriptor,
     source: {
@@ -94,6 +96,7 @@ function fixture() {
           decodedHash128: descriptor.pageRecords.slice(0, 16),
           decodedPageHash128: hash.subarray(0, 16),
           bytes: page.slice().buffer,
+          queryBytes: descriptor.queryPages[pageId].slice().buffer,
         };
       },
       release() {},

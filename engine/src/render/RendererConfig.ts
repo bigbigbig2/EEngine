@@ -32,6 +32,8 @@ export interface RendererConfig {
   readonly geometryProducts?: Readonly<{
     readonly residency?: VirtualGeometryResidencyOptionsV1;
     readonly metadataBytes?: number;
+    /** CPU descriptors shared by all Models on this device. */
+    readonly cpuMetadataBytes?: number;
   }>;
   /** CPU diagnostics reservation only; no query/readback resources exist until enabled. */
   readonly devtoolsBudget?: StoreBudget;
@@ -121,6 +123,14 @@ export function mergeRendererConfig(base: RendererConfig, override?: RendererCon
 }
 
 export function validateRendererConfig(config: RendererConfig): void {
+  for (const [name, bytes] of Object.entries({
+    cpuMetadataBytes: config.geometryProducts?.cpuMetadataBytes,
+    queryCpuBytes: config.geometryProducts?.residency?.queryCpuBytes
+  })) {
+    if (bytes !== undefined && (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > 8 * 1024 ** 3)) {
+      throw new RangeError(`geometryProducts.${name} must be in 1 byte..8 GiB`);
+    }
+  }
   const metadataBytes = config.geometryProducts?.metadataBytes;
   if (
     metadataBytes !== undefined &&

@@ -238,7 +238,7 @@ export class GpuRenderWorld {
     source: VirtualGeometrySceneSource,
     productBindings: GeometryProductGpuBindingsV1 | (() => GeometryProductGpuBindingsV1),
     retained: Int32Array,
-    frameId: number,
+    frameId: number | (() => number),
     command: GPUCommandContext
   ): GpuRenderWorldHandle {
     const prior = this.byScene.get(scene);
@@ -308,7 +308,7 @@ export class GpuRenderWorld {
     }
     const instanceSource: InstanceSource = {
       count: source.count,
-      motionFrameId: frameId,
+      motionFrameId: typeof frameId === "function" ? frameId() : frameId,
       geometryHandles: [],
       geometryIndices: source.geometryIndices,
       materialHandles,
@@ -328,10 +328,12 @@ export class GpuRenderWorld {
     let bindings: GeometryProductGpuBindingsV1 | undefined;
     const prepareInstances = () => {
       if (instanceHandle !== undefined) return;
+      const publicationFrame = typeof frameId === "function" ? frameId() : frameId;
       bindings = typeof productBindings === "function" ? productBindings() : productBindings;
       validateVirtualSource(source, bindings);
       const boundSource: InstanceSource = {
         ...instanceSource,
+        motionFrameId: publicationFrame,
         virtualGeometry: {
           productTableSlot: bindings.productTableSlot,
           productGeneration: bindings.productGeneration,
@@ -355,7 +357,7 @@ export class GpuRenderWorld {
           instanceHandle,
           boundSource,
           previousWorld.retained,
-          previousWorld.frameId!,
+          publicationFrame,
           command
         );
         activeSlots = this.graphics.gpu_scene.domain(instanceHandle).activeSlots;

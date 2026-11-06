@@ -17,6 +17,9 @@ import { verifyOfflineScene } from '../../tools/verify-offline-scene.mjs';
 import { accountAssetRelease } from '../../tools/asset-release-accounting.mjs';
 import { createReleaseReader } from '../../tools/offline-release-reader.mjs';
 import { offlineSemanticFixture } from '../helpers/offline-semantic-fixture.mjs';
+import { AssetReleaseScene } from '../../.test-dist/loaders/loadAssetRelease.js';
+import { Scene } from '../../.test-dist/scene/Scene.js';
+import { readBlob } from '../../tools/asset-release-accounting.mjs';
 
 test('bounded byte CAS snapshots input, deduplicates concurrent writes and rejects corrupt hits', async () => {
   const root = await mkdtemp(join(tmpdir(), 'offline-byte-cas-')), store = new AssetCompilerStore(root);
@@ -98,9 +101,77 @@ async function geometryScene() {
     assert.equal(serial.root.releaseId, parallel.root.releaseId);
     const closure = await verifyAssetRelease(output);
     for (const [uri] of closure.files) assert.deepEqual(await readFile(join(output, uri)), await readFile(join(parallelOutput, uri)));
-    return { root, input, cas, output, catalog, compiled, parallelOutput, closure, checkpoint };
+    return { root, input, cas, output, catalog, compiled, parallelOutput, closure, checkpoint, serial };
   })();
 }
+
+test('cell ranges preserve full stable coverage, reject overlap and escaped ranges, and retire independently', async () => {
+  const f = await geometryScene(), originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const bytes = await readFile(join(f.output, new URL(input).pathname));
+    const range = new Headers(init?.headers).get('Range');
+    if (!range) return new Response(bytes);
+    const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+    assert.ok(match);
+    const begin = Number(match[1]), end = Number(match[2]);
+    return new Response(bytes.subarray(begin, end + 1), {
+      status: 206,
+      headers: { 'Content-Range': `bytes ${begin}-${end}/${bytes.length}`, 'Content-Length': String(end - begin + 1) }
+    });
+  };
+  let source;
+  try {
+    source = await AssetReleaseScene.open('https://fixture.test/release.json');
+    const scene = new Scene(), ids = new Set(), attached = [];
+    for await (const cell of source.cells()) {
+      const product = JSON.parse(await readBlob(f.output, f.serial.rows, cell.blob));
+      await assert.rejects(source.activateCellRange(cell, product.blocks.length, 1, scene), /escapes/);
+      await assert.rejects(source.activateCellRange(cell, 0, 0, scene), /1\.\.32/);
+      for (let block = 0; block < product.blocks.length; block++) {
+        const key = await source.activateCellRange(cell, block, 1, scene);
+        attached.push(key);
+        for (const placement of source.placements(key)) {
+          assert.ok(!ids.has(placement.sourceId));
+          ids.add(placement.sourceId);
+        }
+      }
+      const before = source.evidence().instances;
+      await assert.rejects(source.activateCellRange(cell, 0, Math.min(2, product.blocks.length), scene), /collision|already/);
+      assert.equal(source.evidence().instances, before);
+    }
+    assert.equal(ids.size, f.compiled.modelPlacements.length);
+    assert.equal(source.evidence().instances, ids.size);
+    const first = attached.shift(), retired = source.placements(first).length;
+    source.deactivateCell(first);
+    assert.equal(source.evidence().instances, ids.size - retired);
+    assert.equal(source.placements(first).length, 0);
+    for (const key of attached) source.deactivateCell(key);
+    assert.equal(source.evidence().instances, 0);
+    const cell = (await source.cells().next()).value;
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(source.activateCellRange(cell, 0, 1, scene, controller.signal));
+    const key = await source.activateCellRange(cell, 0, 1, scene);
+    assert.ok(source.placements(key).length > 0);
+    source.deactivateCell(key);
+    const directory = JSON.parse(await readBlob(f.output, f.serial.rows, cell.blob));
+    const selection = Array.from({ length: Math.min(2, directory.blocks.length) }, (_, i) => i);
+    const batch = await source.activateCellBlocks(cell, [...selection].reverse(), scene);
+    const count = selection.reduce((sum, index) => sum + directory.blocks[index].count, 0);
+    assert.equal(source.placements(batch).length, count);
+    assert.throws(() => source.deactivateCellBlocks(batch, [directory.blocks.length]), /undeclared/);
+    source.deactivateCellBlocks(batch, [0]);
+    assert.equal(source.placements(batch).length, count - directory.blocks[0].count);
+    const replacement = await source.activateCellBlocks(cell, [0], scene);
+    assert.equal(source.evidence().instances, count);
+    source.deactivateCell(replacement);
+    source.deactivateCell(batch);
+    assert.equal(source.evidence().instances, 0);
+  } finally {
+    await source?.close();
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test('publication concurrency preserves all runtime bytes; real CPU workers match original full verifier', async () => {
   const f = await geometryScene(), threads = new Set();

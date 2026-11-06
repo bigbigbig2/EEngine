@@ -52,7 +52,8 @@ export async function runSourcePublicationGpu(device) {
                   pageId,
                   decodedHash128: digest.subarray(0, 16),
                   decodedPageHash128: digest.subarray(0, 16),
-                  bytes: page.slice().buffer
+                  bytes: page.slice().buffer,
+                  queryBytes: descriptor.queryPages[pageId].slice().buffer
                 };
               },
               release() {
@@ -99,6 +100,7 @@ export async function runSourcePublicationGpu(device) {
     }
     await renderer.prepare(scene);
     let world = renderer.graphics.render_world.runtime(scene);
+    check(world !== null, `initial world missing: ${JSON.stringify(renderer.sourcePublicationEvidence())}`);
     check(world.instanceCount === 100_000, "all forest placements must be published");
     check(producerCalls === 1 && producerReads === 1, "instances must share one cook/materialization");
     check(renderer.sourcePublicationEvidence().admissions === 1, "one shared device admission");

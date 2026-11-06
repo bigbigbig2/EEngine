@@ -1,0 +1,7 @@
+/* Drawing-buffer resolution and the CSS viewport have independent sizes. */
+#viewport {
+  position: fixed;
+  inset: 0;
+  width: 100vw !important;
+  height: 100vh !important;
+}
