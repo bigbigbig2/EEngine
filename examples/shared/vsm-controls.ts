@@ -7,7 +7,7 @@ export const VSM_DEMO_PRESET = Object.freeze({
   debugView: "none",
   clipExtentScale: 0.25,
   clipTransitionRatio: 0.11,
-  depthBiasTexels: 8,
+  depthBiasTexels: 1,
   angularBiasTexels: 0.45,
   dirtyPageBudget: 1287
 } satisfies Partial<VsmSettings>);

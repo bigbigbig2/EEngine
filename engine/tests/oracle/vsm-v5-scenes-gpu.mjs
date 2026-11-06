@@ -63,6 +63,18 @@ export async function runVsmV5ScenesGpu() {
         await renderer.device.queue.onSubmittedWorkDone();
         check(!errors.length, errors.join("\n"));
       };
+      const settle = async () => {
+        await draw(2);
+        const deadline = performance.now() + 120000;
+        for (;;) {
+          const evidence = renderer.sceneRefinementEvidence(scene);
+          if (evidence?.phase === "view-settled") return evidence;
+          check(evidence?.phase !== "failed", "Scene convergence failed: " + JSON.stringify(evidence));
+          check(performance.now() < deadline, "Scene convergence deadline: " + JSON.stringify(evidence));
+          await draw(8);
+          await new Promise(resolve => setTimeout(resolve, 5));
+        }
+      };
       await draw(40);
       const runtime = renderer.graphics.render_world.runtime(scene);
       check(runtime.materials.length === 25, "Full authored materials");
@@ -162,7 +174,7 @@ export async function runVsmV5ScenesGpu() {
       };
       for (const quality of ["fast", "quality", "quality", "fast"]) {
         renderer.setVsmSettings({ quality });
-        await draw(80);
+        const refinement = await settle();
         startCapture();
         const start = performance.now();
         await draw(16);
@@ -187,6 +199,7 @@ export async function runVsmV5ScenesGpu() {
         }
         rows.push({
           quality,
+          refinement,
           vsm: dist(costs.map((c) => c.stageScopeSumMs.vsm ?? 0)),
           surface: dist(costs.map((c) => c.stageScopeSumMs.surface ?? 0)),
           frame: dist(costs.map((c) => c.commandSpanMs)),
@@ -202,7 +215,7 @@ export async function runVsmV5ScenesGpu() {
         ["quality", "none"],
       ]) {
         renderer.setVsmSettings({ quality, debugView });
-        await draw(40);
+        await settle();
         captureImage = true;
         await draw(1);
         captureImage = false;

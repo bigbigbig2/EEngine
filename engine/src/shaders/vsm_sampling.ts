@@ -132,7 +132,7 @@ fn vsm_receiver_plane_gradient(normal_ws: vec3f, depth_per_texel: f32) -> vec2f 
 // receiver. Raster writes the whole four-texel gutter, so no per-tap lookup,
 // descriptor load, interior clamp, or neighbouring-page residency is needed.
 fn vsm_sample_hardware_pcf(query: VsmPageQuery, light_xy: vec2f,
-  reference: f32, plane_gradient: vec2f) -> f32 {
+  reference: f32, plane_gradient: vec2f, depth_per_texel: f32) -> f32 {
   let size = vsm_constants.dimensions.y;
   let border = vsm_constants.dimensions.z;
   let stride = size + border * 2u;
@@ -148,7 +148,10 @@ fn vsm_sample_hardware_pcf(query: VsmPageQuery, light_xy: vec2f,
   let inverse_atlas = vec2f(1.0) / vec2f(textureDimensions(vsm_atlas_depth));
   // One reference per hardware bilinear comparison. Bound the half-texel
   // slope mismatch to prevent acne; no per-component manual comparison.
-  let slope_error = 0.5 * dot(abs(plane_gradient), vec2f(1.0));
+  // The half-texel approximation must not turn a grazing plane into an
+  // arbitrarily large positive visibility bias. Preserve per-center plane
+  // correction, but bound its bilinear uncertainty to one shadow texel.
+  let slope_error = min(0.5 * dot(abs(plane_gradient), vec2f(1.0)), depth_per_texel);
   var sum = 0.0;
   for (var tap = 0u; tap < 4u; tap++) {
     let x = tap & 1u;
@@ -177,7 +180,7 @@ fn vsm_sample_query(query: VsmPageQuery, light_xy: vec2f, normal_ws: vec3f,
   let depth_per_texel = texel_size * vsm_constants.depth_range.z;
   let plane_gradient = vsm_receiver_plane_gradient(normal_ws, depth_per_texel);
   let reference = reference_depth + (vsm_constants.filter_params.y + angular_bias) * depth_per_texel;
-  return vsm_sample_hardware_pcf(query, light_xy, reference, plane_gradient);
+  return vsm_sample_hardware_pcf(query, light_xy, reference, plane_gradient, depth_per_texel);
 }
 
 var<private> vsm_visibility_qualified: bool;

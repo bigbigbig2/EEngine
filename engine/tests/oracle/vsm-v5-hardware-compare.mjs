@@ -55,6 +55,7 @@ export async function hardwareCompareOracle(device) {
         [0, 0],
         [0.003, -0.002],
         [-0.005, 0.004],
+        [0.2, -0.1],
       ])
         cases.push([...xy, reference, 0, ...gradient, 0, 0]);
   const inputs = buffer(
@@ -86,7 +87,7 @@ ${VSM_SAMPLING_WGSL}
   if(id.x>=${cases.length}u){return;}
   let a=input[id.x*2u]; let b=input[id.x*2u+1u];
   let q=VsmPageQuery(vsm_zero_entry(),0u,VSM_QUERY_FINE,VSM_QUERY_FINE);
-  output[id.x]=vsm_sample_hardware_pcf(q,a.xy,a.z,b.xy);
+  output[id.x]=vsm_sample_hardware_pcf(q,a.xy,a.z,b.xy,0.01);
 }`,
   });
   const pipeline = await device.createComputePipelineAsync({
@@ -164,7 +165,7 @@ ${VSM_SAMPLING_WGSL}
             fy = fract(py);
           const reference = Math.max(
             0,
-            ref + (cx - rx) * gx + (cy - ry) * gy + 0.5 * (Math.abs(gx) + Math.abs(gy)),
+            ref + (cx - rx) * gx + (cy - ry) * gy + Math.min(0.5 * (Math.abs(gx) + Math.abs(gy)), Math.fround(0.01)),
           );
           const a = reference >= depth(x0, y0) ? 1 : 0,
             b = reference >= depth(x0 + 1, y0) ? 1 : 0,

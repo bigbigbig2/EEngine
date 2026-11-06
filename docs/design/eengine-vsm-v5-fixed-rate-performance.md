@@ -43,10 +43,10 @@ Fast 尺寸 `ceil(width/2) × ceil(height/2)`。每个 cell 固定读四个候�
 | 产品 | 格式 | 内容 | consumer |
 | --- | --- | --- | --- |
 | Resolve Guide | rgba32float，16 B | 精确 world xyz，padding | LowRateShadow |
-| Spatial Guide | rgba32uint，16 B | camera-relative plane offset f32 bits、oct snorm16 normal、完整 instance slot、representative xy16 | Resolve、Native |
+| Spatial Guide | rgba32uint，16 B | selector-relative plane offset f32 bits、oct snorm16 normal、完整 instance slot、representative xy16 | Resolve、Native |
 | Visibility | r8unorm，1 B | 标量 visibility | Native |
 
-plane offset 用**解码后的量化 normal**计算，并以 camera-relative position 表达，避免 oct 误差在大坐标产生巨大误差。position、inverse VP 和 jitter 使用当前同帧 GPU camera；Finite/Infinite/透视/正交复用已有 homogeneous ray/plane 数学，不新增另一套相机恢复。当前生产集成验证用透视相机，正交独立 GPU 回归仍未覆盖。
+plane offset 用**解码后尚未归一化的 oct normal**计算，并以相对于 view-family selector 的 position 表达，避免 oct 误差在大坐标产生巨大误差。Consumer 使用同一 selector，而不是各视图 camera；平方距离/normal 条件显式保留 normal 长度尺度。Resolve 仍归一化 normal 后查询 PCF。position、inverse VP 和 jitter 使用当前同帧 GPU camera；Finite/Infinite/透视/正交复用已有 homogeneous ray/plane 数学，不新增另一套相机恢复。当前生产集成验证用透视相机，正交独立 GPU 回归仍未覆盖。
 
 Guide 与 Demand 融合一个 8×8 dispatch，所有 lane 在页面发布 barrier 前不退出。复用原 hash overflow 直接原子发布、priority、requested bits、active summaries、coarse coverage、GPU admission/allocation。固定核完整 footprint 不超过 gutter，不再生成通用跨页 footprint 循环。Demand 请求 selected/adjacent Fine，并保留各层完整 Coarse；邻层 Fine fallback 只能消费已发布 ready 描述符。
 
@@ -56,7 +56,7 @@ Guide 与 Demand 融合一个 8×8 dispatch，所有 lane 在页面发布 barrie
 
 生产使用 `textureSampleCompareLevel`，comparison sampler 为 `greater-equal` + linear min/mag。Reverse-Z 关系为 **reference >= stored 则可见**；stored > reference 则遮挡。Reference 下界 `max(0, corrected)` 使 clear=0 在负 Reference 时仍中性可见，保留正常范围外正 Reference 的可见语义。合法 raster depth32float 写域有限；nonfinite 世界位置被拒绝，未把非法 NaN Atlas 当合法存储值。
 
-保留 depth/angular bias texel 参数，每 tap 中心做 `dot(center-receiver, plane_gradient)`，再加半 texel `0.5*(abs(gx)+abs(gy))` 的双线性 slope mismatch 补偿。这是用户授权的低成本近似，不能称与旧四分量 plane reference 完全等价。
+保留 depth/angular bias texel 参数，每 tap 中心做 `dot(center-receiver, plane_gradient)`，再加 `min(0.5*(abs(gx)+abs(gy)), depth_per_texel)` 的双线性 slope mismatch 补偿。误差补偿有一shadow texel上界，防止掠射角产生任意大的正偏置；每中心plane修正保持。这是用户授权的低成本近似，不能称与旧四分量plane reference完全等价。极端斜面仍需注意hardware共用reference造成的acne与panning取舍。
 
 64 interior + 4×2 border，pitch=72。独立穷举确认全核 texel 局部索引落在 `[-2,65]`，完整四 texel gutter 足够。`vsm_geometry::vsm_page_rect` 将几何 culling bounds 扩至 gutter，`vsm_atlas_position` 和 prepared raster 将完整 page rect 光栅到物理 slot；不存在 interior clamp 或每 tap 跨页 descriptor 查询。Raster 的完整几何覆盖属于已有 owner，代码和数值/生产画面共同检查；没有单独逐 texel gutter raster golden。
 
@@ -66,7 +66,7 @@ Clip selection 每 query 一次，resolved query 保留 Fine/Coarse/target statu
 
 `VsmLowRateShadowPass` 仅 Fast 存在，固定 8×8，一个 dispatch。输入 Guide、Spatial、当前 sampling constants、发布后的 descriptor segment、depth Atlas；输出 R8。`texture-formats-tier1` 和 WGSL `texture_formats_tier1` 已由现有 Renderer 初始化协商，真实 Chrome/Dawn 编译与执行通过。
 
-Fast Native WGSL 不含 `vsm_sample_directional`、hardware compare 指令，也不绑定 Atlas/sampler。四邻居读取 Spatial/R8；先比较完整 instance slot，再以 normal agreement≥0.95、camera-relative plane residual、screen distance 和 bilinear spatial 权重重建。跨 Meshlet/Primitive 连续平面可兼容，无需完整 VisibilityKey 相等。不同实例、墙/地面折角和不同平面会拒绝。没有兼容邻居时返回1；未采样薄表面可能变亮，这是明确的质量限制，无隐藏全率查询或 blur。
+Fast Native WGSL 不含 `vsm_sample_directional`、hardware compare 指令，也不绑定 Atlas/sampler。固定四邻居在生成的 WGSL 中常量展开；先比较完整 instance slot，代表像素直接保留查询值；其它像素以 normal agreement≥0.95、selector-relative plane residual 拒绝不兼容表面，再按 bilinear screen-distance 权重归一化。距离判断用平方形式，无四次 oct normalization 和额外 rational proximity 权重。跨 Meshlet/Primitive 连续平面可兼容，无需完整 VisibilityKey 相等。不同实例、墙/地面折角和不同平面会拒绝。没有兼容邻居时返回1；未采样薄表面可能变亮，这是明确的质量限制，无隐藏全率查询或 blur。
 
 只替换 Direct Physical Sun visibility 输入，沿用 BRDF、Receive Flags、material AO、XeGTAO micro-shadow、SSSR response、GI、HDR/FSR3 的既有组合边界。Quality 全率直接 query，使用共同新 PCF，不生成全率 mask。
 

@@ -11,6 +11,21 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "vsm-v5-review",
+    file: "engine/tests/oracle/vsm-v5-review-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-v5-review-gpu.mjs",
+    entry: "runVsmV5ReviewGpu",
+    allowPrefixes: [
+      ".local/assets/",
+      ".local/extreme-web-asset/",
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/render/assets/"
+    ],
+    timeoutMs: 600000,
+    description: "Full Dungeon direct shadow and low-roughness IBL diagnostic."
+  }),
+
+  Object.freeze({
     name: "vsm-v5-scenes",
     file: "engine/tests/oracle/vsm-v5-scenes-gpu.mjs",
     url: "/engine/tests/oracle/vsm-v5-scenes-gpu.mjs",

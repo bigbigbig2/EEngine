@@ -20,7 +20,7 @@ test("Both example declarations preserve VSM defaults and use independent editin
     debugView: "none",
     clipExtentScale: 0.25,
     clipTransitionRatio: 0.11,
-    depthBiasTexels: 8,
+    depthBiasTexels: 1,
     angularBiasTexels: 0.45,
     dirtyPageBudget: 1287
   };
@@ -30,7 +30,7 @@ test("Both example declarations preserve VSM defaults and use independent editin
   const a = fields(bistro),
     b = fields(dungeon);
   for (const [key, value] of [
-    ["vsm-depth-bias", 8],
+    ["vsm-depth-bias", 1],
     ["vsm-angular-bias", 0.45],
     ["vsm-coverage", 0.25],
     ["vsm-transition", 0.11],

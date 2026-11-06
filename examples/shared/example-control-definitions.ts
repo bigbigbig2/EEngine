@@ -133,7 +133,7 @@ const definitions: Record<string, ControlDefinition> = {
     key: "vsm-depth-bias",
     label: "Depth bias (texels)",
     kind: "number",
-    value: 8,
+    value: 1,
     min: 0,
     max: 8,
     step: 0.05

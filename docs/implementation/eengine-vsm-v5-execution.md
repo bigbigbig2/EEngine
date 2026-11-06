@@ -13,6 +13,9 @@ verifies:
     - engine/tests/oracle/vsm-v5-hardware-compare.mjs
     - engine/tests/oracle/vsm-v5-query-state.mjs
     - engine/tests/oracle/vsm-v5-scenes-gpu.mjs
+    - engine/tests/oracle/vsm-v5-review-gpu.mjs
+    - engine/tests/oracle/vsm-v5-native-cost.mjs
+    - engine/tests/oracle/vsm-v5-reconstruction.mjs
 ---
 # VSM V5 实施与实际验证
 
@@ -43,7 +46,9 @@ Filament `f840f1e6aa65ec915f6bc8a2c67869f5ad631e35`，Apache-2.0，`surface_shad
 
 最终生产source SHA256 `4bd3c3a4549f9d21ad939110a0da36c238ed61e5acb20d4dd16e427cf20338b4`，test output SHA256 `ce08fe845fa3e21a97e538a5719e42167711065b176d334593aa75a39af10cb1`。GPU日志：`gpu-delivery.json`（最终oracle格式化后）、`gpu-query-final.json`、`scenes-final.json`。图像为`*-visibility-final.png`、`*-raw-low-rate-final.png`与`*-none-final.png`。本地raw artifacts不提交。
 
-## 最终成本样本
+## 初轮成本样本（后续复核发现收敛条件不足）
+
+**2026-11-07更正：以下初轮数字保留追溯，不再作为严格同工作量ABBA。固定80帧预热未保证geometry streaming收敛，诊断复核观察到早期Fast画面与后续Quality几何完整度不同。下面百分比仅为原始算术，不具有性能验收资格；新结果见本页末尾。**
 
 固定镜头：Dungeon(10,7,12)看向(0,3,0)；Sponza(-9,1.5,3.5)看向(8,1.8,3.5)，fov60、near0.05、far300、固定曝光1。VSM+Physical Sun开启，AO/SSR/GI/FSR3/Bloom/Jitter关闭；组合正确性另测。无旧生产Renderer回切，无跨设备历史当ABBA，短样本无热稳态资格。下表是**两条同profile腿各自P50/P95的均值**，不是合并原始样本的分位数。
 
@@ -84,3 +89,64 @@ Guide+Spatial+R8逻辑16.315MiB/域，三个全独立域48.94MiB，再加pool保
 已完成代码生产闭环、基本实际页面收敛、profile/resize/abort/device生命周期和两个完整场景；没有Adaptive、旧链adapter或full-rate resolve。未完成：完整动态camera/caster长时画质与dirty压力、正交相机GPU专例、极端斜面contact/panning独立golden、逐texel production gutter raster golden、独立reconstruction GPU归因与实际query/transition计数、热稳态P50/P95和全效果FSR3/GI组合性能。既有其它退休ABI oracle没有全套迁移或重跑，不能冒称整个测试库通过。
 
 本轮结果是可运行重构和有界成本证据，性能挑战目标保持未达标/未证实；不把理论88.9%过滤调用下降写成实测GPU收益，也不依据不同条件历史数字补齐目标。
+
+## 2026-11-07 用户截图复核与重建返工
+
+复核基线 `dcdb5bb6eb7be4150f2066b86b4b34b8ab919a52`。用户报告木桶接触漏光、低粗糙度泛蓝及性能收益不足。本轮没有把“架构已切换”当作“效果与性能已验收”。
+
+### 实际修改
+
+- Spatial plane原本相对view-family selector，Native却相对单视图camera。单视图二者通常相同，多视图不同；现在统一selector。独立GPU fixture明确制造不同anchor，修复后正确；不能冒称它是用户单相机截图漏光的已证实主因。
+- exact representative像素直接保留查询值，不被邻域平均稀释或量化plane拒绝。只有exact pixel+instance成立时直取，没有跨面的同实例fallback。
+- PCF的half-texel slope uncertainty原来无上界，掠射角可能变成很大的正深度偏置；现在上限为一shadow texel，仅限制双线性误差补偿，保留每tap中心plane correction。新增gradient=(.2,-.1)极端数值例，168比较用例最大误差.0009765625、原容差.006通过。此上限不等同于随意截断plane gradient，偏置/角度设置仍按原语义叠加。
+- Spatial plane改用未归一化oct decode，normal/plane eligibility以平方长度缩放，省去四次normalize。兼容后仅bilinear spatial权重；保留实例、0.95 normal和plane容差拒绝。四邻居常量展开，避免动态tap loop状态跨纹理操作存活。无新纹理、绑定、Dispatch或Query。
+- 示例depth bias从8 shadow texels降为1，控件/reset同步；原coverage=.25、angular=.45、transition=.11、dirty budget=1287保持。Bias8会扩大接触分离，但不能只凭调小bias宣布截图问题修复。
+- `vsm-v5-scenes`改为等真实`view-settled`后采样；新增review记录每次截图/性能腿收敛证据。中途limited允许继续收敛，最终未settled则超时失败。
+- 测试专用完整Native replay仅将visibility调用替换为1，其余完整材质/几何/绑定保持；10周期ABBA，前2周期预热，逐周期算配对增量。替换不进入production。差分包含编译器寄存器/指令重排影响，不是独立硬件指令计时。
+
+### 正确性与图像证据
+
+`verified-gpu.json`：126 hardware comparison、7 query-state、8独立reconstruction例及既有profile/odd resize/abort/retry/moving mirror thin caster/scene replacement/device recovery/AO+SSR组合通过。新增例覆盖view/selector不同、大anchor、exact代表、不同instance、同instance不同面、平面分离、非单位oct平面尺度。原比较方向、负reference与clear语义未改；没有保留试验性gradient clamp、reference范围直接放行或跨面fallback。
+
+`verified-review.json`：全Dungeon798实例/25材质，1920×1080，camera=(2,2,-10)看向(.6,.6,-7.4)，fov60、near .05、far300；原太阳、固定曝光1，AO/SSR/GI/FSR3/Bloom/Jitter关闭。每次截图/性能腿记录view-settled。HDR以固定x/(1+x)、gamma2.2降采样展示，不是最终present截图。
+
+- 437,891有效代表位置与Quality比较，5处差值>.02、最大.1351；oct normal量化和两档需求不同仍可能有局部差异，不能宣称逐像素等价。
+- 全率灰度可比2,073,282像素：Fast比Quality亮>.25的10,382像素，暗>.25的1,848像素，平均绝对差.007057。这是差异诊断，不是质量通过阈值；薄边界/未采样表面仍有真实亮点。
+- 同一低粗糙度(.1)、SSSR关闭、“仅base环境镜面”下，Fast/Quality输出PNG字节完全一致。天空亮度设0后蓝色反射消失。VSM提交未改`native_environment`环境反射/DFG；反射来自无场景遮挡的global sky IBL，低粗糙度反射更清晰，SSSR命中会替换它。没有证据证明泛蓝由本次VSM引入，也未建立更早版本同条件回归点。
+- 分层图显示接触暗投影会被环境反射填亮。用户可见问题包含直接阴影和间接镜面可见性两个作用域，不能把VSM乘进IBL掩盖。当前没有局部反射探针/场景镜面遮挡，泛蓝不能标记为已修复。
+
+### 实际成本归因
+
+同一NVIDIA Turing、Chrome156/Dawn，完整收敛场景；下面为两条同profile腿P50均值，短测试，无热稳态资格，不与不同镜头初轮数字作提速结论。Native replay采用逐周期配对差值P50再跨腿平均。
+
+| 项目 ms | Fast | Quality |
+| --- | ---: | ---: |
+| Guide/Demand（含reset/coarse/compact） | .7582 | 2.1126 |
+| Allocation | .1521 | .1513 |
+| Raster scope（静态几乎无dirty） | .01517 | .01558 |
+| Content Commit | .00846 | .00848 |
+| Content Version | .00514 | .00472 |
+| Sampling Descriptor Publication | .00784 | .00776 |
+| Low-rate Resolve | .1723 | 0 |
+| Native阴影消费配对增量 | .8178 | 1.0546 |
+| 完整VSM producer stage | 1.5350 | 2.7086 |
+| Native整体 | 7.2988 | 7.6592 |
+| 完整command span | 10.7672 | 12.3009 |
+
+新Fast对新Quality：producer下降43.3%；producer+Native阴影差分估算2.3528/3.7632ms，下降约37.5%；整帧span下降12.5%。**这不是相对旧9-Gather系统40%–60%的合格证据。** 原历史Renderer未重启。Fast重建约.82ms+Resolve约.17ms，接近Quality查询约1.05ms，解释Native收益为何小；Guide精确几何仍有.76ms，页面/Shadow work等producer成本也未消失。
+
+常量展开版两次短run Fast增量约.68–.85ms，之前动态loop约.84–1.05ms；方向改善，但设备时钟波动明显，不据跨run差值宣称严格20%提速。全亮R8预读短路试验反而变慢，已删除；平方门限/简化权重单独未测出明确收益，常量展开组合才保留。
+
+日志在`.local/vsm-v5-followup/`：保留失败`native-cost.json`（过早将暂时limited当终态）及`weight-cost.json`、`plane-gate-cost.json`、`lit-cost.json`、`unroll-cost.json`；最终`verified-review.json`、`verified-gpu.json`。GPU错误为空。测试专用readback/replay submit不进入生产。Typecheck engine/examples、9项VSM Node、3项示例控制测试通过；示例测试原先固定bias8的表示断言已按新默认更新，没有放宽数值容差。
+
+### 尚未解决
+
+本轮修复已证实的anchor/representative正确性缺口，并补上成本归因。用户原截图精确相机/太阳/材质/AO状态未复现；严重接触漏光还没有足够证据声明修复。固定2×2对未采样薄表面和折角的亮点仍存在，global sky IBL缺局部遮挡仍存在。相对旧版40%–60%整链目标未证实；新Fast对新Quality约37.5%的阴影成本估算仍低于挑战区间下限。不能将本轮记录读作全部问题已解决。
+
+### 最后复核和数据边界
+
+`bounded-bias-gpu.json`及`bounded-bias-review.json`验证最终PCF上限；168比较、8重建例、7页面例和Renderer组合生命周期通过，实际Dungeon两档画面检查未发现大面积新增acne。掠射角完整golden尚缺，不能宣称彻底无acne。最终两档差异可比2,072,693像素，亮>.25为9,951、暗>.25为1,695，MAE=.008078；与先前未限制PCF版本的差异下降不能等同于用户截图问题已修复，因为Quality参考也改变了。最终near-view producer两条Fast腿P50=1.5498/1.5428ms、Quality=2.7229/2.7443ms；Native配对增量Fast=.7769/1.1261ms、Quality=1.1422/1.5460ms，GPU span也有明显时钟/负载波动。因此上表保留其对应revision的归因，不冒充最后PCF改动后的精确37.5%结论；最终的整链收益仍未达到稳定资格。
+
+最终GPU对应source SHA256 `4fca663625387e314d6361fc7de22501867d6363f759e7ff1afdd350229c418a`、output `5e9402484a81636baa6a9cd87a906669dd26403edb1e8b9345dd1c1726217aa7`；最终完整build `bounded-build-final.log`、新鲜test build `bounded-build-test-final.log`，9项VSM/3项示例控制测试通过。后续只给测试replay新增“必须替换到真实shadow call”断言，无生产数值改动。
+
+`settled-scenes-final.json`是重建返工后、最后PCF上限之前的原广角双场景复核，全部view-settled：Dungeon Fast/Quality producer=1.0279/1.4348ms、Native=4.4223/4.3545ms、frame=7.5360/7.6851ms；Sponza producer=1.6367/3.0118ms、Native=16.2839/17.2142ms、frame=20.5834/22.8034ms。分别整帧约1.94%/9.74%下降，说明近景12.5%不能外推到原广角镜头。完整build通过，日志`build-final.log`。放宽plane tolerance从.03到.5的试验仅减少51个亮差像素，已撤回，保留`tolerance-review.json`。尝试读取用户浏览器时宿主返回native pipe与browser access host不可用，无法从当前会话提取原截图镜头参数。

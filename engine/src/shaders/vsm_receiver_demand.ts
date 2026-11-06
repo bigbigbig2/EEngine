@@ -207,7 +207,7 @@ fn receiver_pages(id: vec3u) -> vec2u {
   let packed = vsm_pack_normal(normal);
   if (rate == 2u) {
     textureStore(receiver_guide, vec2i(id.xy), vec4f(world, 0.0));
-    let plane_offset = -dot(vsm_unpack_normal(packed), world - constants.selector.xyz);
+    let plane_offset = -dot(vsm_unpack_plane_normal(packed), world - constants.selector.xyz);
     textureStore(receiver_spatial, vec2i(id.xy), vec4u(bitcast<u32>(plane_offset), packed,
       slots[selected], pixel.x | (pixel.y << 16u)));
   }

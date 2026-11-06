@@ -1,3 +1,4 @@
+import { reconstructionOracle } from "./vsm-v5-reconstruction.mjs";
 import { queryStateOracle } from "./vsm-v5-query-state.mjs";
 import { hardwareCompareOracle } from "./vsm-v5-hardware-compare.mjs";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
@@ -23,6 +24,7 @@ export async function runVsmV5GpuOracle(device) {
   }
   const numeric = await hardwareCompareOracle(device);
   const queryStates = await queryStateOracle(device);
+  const reconstruction = await reconstructionOracle(device);
   let renderer = new Renderer({ autoExposure: false, fixedExposure: 1 });
   const adapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
   // Renderer needs its full admitted capability closure; this independent
@@ -169,6 +171,7 @@ export async function runVsmV5GpuOracle(device) {
       assertions: 17,
       cases,
       numeric,
+      reconstruction,
       queryStates,
       lifecycle: [
         "after-consumer abort/retry",
