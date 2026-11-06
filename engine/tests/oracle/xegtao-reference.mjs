@@ -46,6 +46,34 @@ export function sourceNoise(x, y, noiseIndex = 0) {
     return value - Math.floor(value);
   });
 }
+function reverse32(v) {
+  v = ((v >>> 1) & 0x55555555) | ((v & 0x55555555) << 1);
+  v = ((v >>> 2) & 0x33333333) | ((v & 0x33333333) << 2);
+  v = ((v >>> 4) & 0x0f0f0f0f) | ((v & 0x0f0f0f0f) << 4);
+  v = ((v >>> 8) & 0x00ff00ff) | ((v & 0x00ff00ff) << 8);
+  return ((v >>> 16) | (v << 16)) >>> 0;
+}
+export function scalarSampleSequence(x, y, frame) {
+  const seed = (Math.imul(x, 1597334677) ^ Math.imul(y, 3812015801) ^ 0x68bc21eb) >>> 0;
+  const scramble = (v, s) => {
+    v = reverse32(v);
+    v ^= Math.imul(v, 0x3d20adea);
+    v = (v + s) >>> 0;
+    v = Math.imul(v, (s >>> 16) | 1);
+    v ^= Math.imul(v, 0x05526c56);
+    v ^= Math.imul(v, 0x53a22864);
+    return reverse32(v);
+  };
+  let sobol = 0,
+    direction = 0x80000000;
+  for (let bit = 0; bit < 6; bit++) {
+    if (frame & (1 << bit)) sobol ^= direction;
+    direction ^= direction >>> 1;
+  }
+  return [scramble(reverse32(frame), seed), scramble(sobol, seed ^ 0x02e5be93)].map((v) =>
+    f(f((v >>> 8) + 0.5) / 16777216)
+  );
+}
 export function sourceEdges(z, neighbours) {
   const delta = neighbours.map((v) => v - z);
   const slope = [(delta[1] - delta[0]) / 2, (delta[3] - delta[2]) / 2];
@@ -77,14 +105,14 @@ export function sourceMain({
     );
   const slices = mode === "reference" ? 9 : mode === "performance" ? 2 : 3,
     steps = mode === "performance" || mode === "fast" ? 2 : 3;
-  const out = new Uint8Array(width * height),
+  const out = new Float32Array(width * height),
     edges = new Uint8Array(out.length),
     directional = new Uint32Array(out.length);
   for (let y = 0; y < height; y++)
     for (let x = 0; x < width; x++) {
       const index = y * width + x;
       if (rawDepth[index] <= 0) {
-        out[index] = 255;
+        out[index] = mode === "fast" || mode === "performance" ? 1 : 255;
         edges[index] = 255;
         directional[index] = encodeDirectional(1, [0, 0, -1]);
         continue;
@@ -108,12 +136,9 @@ export function sourceMain({
       const falloffMul = -1 / range,
         falloffAdd = (radius * (1 - c[13])) / range + 1;
       const screenRadius = radius / (centre[2] * c[8] * c[2]);
-      // Local fixed work-grid Latin strata for scalar profiles; donor R2 for bent.
-      const wx = Math.floor(x / 2) % 3,
-        wy = Math.floor(y / 2) % 3;
       const noise =
         mode === "fast" || mode === "performance"
-          ? [(((wx + wy) % 3) + 0.5) / 3, (((wx + 2 * wy) % 3) + 0.5) / 3]
+          ? scalarSampleSequence(Math.floor(x / 2), Math.floor(y / 2), noiseIndex)
           : sourceNoise(x, y, noiseIndex);
       let visibility = clamp((10 - screenRadius) / 100) * 0.5;
       let bent = [0, 0, 0];
@@ -180,18 +205,30 @@ export function sourceMain({
         const rotated = Math.abs(e) > 1 - 0.0003 ? local : matrix.map((row) => dot(row, local));
         bent = add(bent, mul(rotated, projectedLength));
       }
-      out[index] = quantize(Math.max(0.03, Math.pow(Math.max(visibility / slices, 0), c[18])));
+      out[index] =
+        mode === "fast" || mode === "performance"
+          ? clamp(visibility / slices)
+          : quantize(Math.max(0.03, Math.pow(Math.max(visibility / slices, 0), c[18])));
       directional[index] = encodeDirectional(out[index] / 255, normalize(bent));
     }
   const rate = mode === "reference" ? 1 : 2;
   const workWidth = Math.ceil(width / rate),
     workHeight = Math.ceil(height / rate);
-  const raw = new Uint8Array(workWidth * workHeight),
+  const raw =
+      mode === "fast" || mode === "performance"
+        ? new Float32Array(workWidth * workHeight)
+        : new Uint8Array(workWidth * workHeight),
     workDirectional = new Uint32Array(raw.length);
   for (let wy = 0; wy < workHeight; wy++)
     for (let wx = 0; wx < workWidth; wx++) {
-      let px = wx * rate,
-        py = wy * rate;
+      let px = Math.min(
+          width - 1,
+          wx * rate + (mode === "fast" || mode === "performance" ? noiseIndex & 1 : 0)
+        ),
+        py = Math.min(
+          height - 1,
+          wy * rate + (mode === "fast" || mode === "performance" ? (noiseIndex >> 1) & 1 : 0)
+        );
       let selected = py * width + px;
       for (let y = 0; y < rate; y++)
         for (let x = 0; x < rate; x++) {

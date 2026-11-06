@@ -576,6 +576,7 @@ const INPUT_CONTRACTS: Readonly<
     depth: { domain: "internal-full", value: "reverse depth" }
   },
   "indirect-visibility": {
+    "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     depth: { domain: "internal-full", value: "reverse depth" }
   },
@@ -854,7 +855,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         ...(request.aoProfile !== "off" ? ["indirect-visibility" as const] : [])
       ];
     case "indirect-visibility":
-      return ["visibility", "depth"];
+      return ["visibility", "depth", "meshlet-work"];
     case "shadow-demand":
       return [];
     case "shadow-allocation":
@@ -896,7 +897,7 @@ export function frameTemporalPolicy(request: {
 function productSpec(product: FrameProduct, request: Extract<FrameProgramRequest, { kind: "scene" }>) {
   const spec = PRODUCT_SPEC[product];
   if (product === "indirect-visibility") {
-    const mode = request.aoProfile === "off" ? "fast" : request.aoProfile ?? "fast";
+    const mode = request.aoProfile === "off" ? "fast" : (request.aoProfile ?? "fast");
     return { ...spec, format: AO_PROFILES[mode].format };
   }
   if (product !== "reconstructed-color") {

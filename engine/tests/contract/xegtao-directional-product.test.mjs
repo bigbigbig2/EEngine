@@ -28,3 +28,18 @@ test("fixed modes define all work budgets and scalar/native formats without adap
     assert.equal(code.includes("pow((f32(step)"), false);
   }
 });
+
+test("scrambled scalar prefixes cover both dimensions without a spatial Latin period", async () => {
+  const { scalarSampleSequence } = await import("../oracle/xegtao-reference.mjs");
+  for (const pixel of [
+    [0, 0],
+    [2, 5],
+    [97, 113]
+  ]) {
+    const values = Array.from({ length: 64 }, (_, frame) => scalarSampleSequence(...pixel, frame));
+    for (let dimension = 0; dimension < 2; dimension++) {
+      assert.equal(new Set(values.map((value) => Math.floor(value[dimension] * 64))).size, 64);
+    }
+    assert.notDeepEqual(values[0], scalarSampleSequence(pixel[0] + 3, pixel[1], 0));
+  }
+});

@@ -1,4 +1,4 @@
-import { ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
+import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
 import { SurfelGiRenderer } from "../gi/surfel/SurfelGiRenderer.js";
 import type { SurfelGiRendererFrame } from "../gi/surfel/SurfelGiRenderer.js";
@@ -334,7 +334,8 @@ export class Renderer {
         jobs.push(
           this._xeGtaoPreparation.preparePipelines(),
           this._xeGtaoMain.preparePipelines(ao.mode),
-          this._xeGtaoFilter.preparePipelines(ao.mode)
+          this._xeGtaoFilter.preparePipelines(ao.mode),
+          ...(!AO_PROFILES[ao.mode].directional ? [state.ao.preparePipelines()] : [])
         );
       }
       if (policy !== "bypass") {
@@ -1316,6 +1317,7 @@ export class Renderer {
       color: state.temporal.histories.state("color"),
       identity: state.temporal.histories.state("identity"),
       fsr3Generation: state.fsr3?.generation ?? 0,
+      ao: state.ao.evidence(),
       seedAllocatedBytes: state.seed?.allocatedBytes ?? 0,
       fsr3AllocatedBytes: state.fsr3?.allocatedBytes ?? 0,
       reconstruction: this.fsr3_enabled ? "fsr3" : "off",
@@ -2295,6 +2297,7 @@ export class Renderer {
       // them before replacement allocation, while retaining the GI world/AS.
       state.fsr3.releaseHistory();
       state.seed.releaseHistory();
+      state.ao.releaseHistory();
       state.surface.releaseFrameResources();
       state.reflection?.releaseHistory();
       const retirement = state.lastFence.then(() => {
@@ -2838,6 +2841,7 @@ export class Renderer {
       }
       activeHzb?.invalidate("explicit");
       state.fsr3.abort();
+      state.ao.abort();
       state.seed.abort();
       state.surface.abort();
       if (localLightWork !== null) {
@@ -3168,6 +3172,20 @@ export class Renderer {
         state.temporal.histories.alignReadIndex("color", state.seed.frame.historyReadIndex);
       }
       state.seed.attach(command, temporalPolicy === "bypass" ? "surface-writer" : "classification");
+      const scalarAo = ambientOcclusionKey !== null && !AO_PROFILES[ambientOcclusion.mode].directional;
+      if (scalarAo) {
+        state.ao.prepare(
+          command,
+          width,
+          height,
+          state.seed.frame.view,
+          ambientOcclusionChanged || cameraCut || cameraChanged || !state.seed.frame.previousValid,
+          state.seed.previousCamera.inverseProjection,
+          state.seed.previousCamera.inverseView
+        );
+      } else {
+        state.ao.releaseHistory();
+      }
       if (temporalPolicy !== "bypass") {
         state.fsr3.prepareFrame(command, {
           renderWidth: width,
@@ -3313,6 +3331,8 @@ export class Renderer {
         preExposure,
         fsr3: state.fsr3,
         temporalSeed: state.seed,
+        aoTemporal: state.ao,
+        aoSampleIndex: sampleIndex,
         radiometry: state.exposure,
         authoredBackground: Object.freeze({
           exposure: this._authoredBackgroundExposure,
@@ -3613,6 +3633,7 @@ export class Renderer {
       state.reflectionColorKey = null;
       state.fsr3.releaseHistory();
       state.seed.releaseHistory();
+      state.ao.releaseHistory();
       state.surface.releaseFrameResources();
       state.temporalPolicy = null;
       this.retireReflections(fence, state);

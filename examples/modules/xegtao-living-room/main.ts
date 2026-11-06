@@ -145,7 +145,7 @@ function applySettings(): void {
   ui.text(
     "temporal-note",
     !normalColor
-      ? "单帧诊断 · 固定 AO 相位 / 无时域重建"
+      ? "生产 AO 诊断 · Scalar 独立历史 / 无颜色时域重建"
       : temporal
         ? "FSR3 Native AA · 原生输入 / 输出分辨率，相机抖动开启"
         : "关闭 · 原生分辨率 / 无抖动"

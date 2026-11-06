@@ -1,3 +1,4 @@
+import type { XeGtaoTemporal } from "../ao/XeGtaoTemporal.js";
 import { ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import type { SurfelGiRendererFrame } from "../gi/surfel/SurfelGiRenderer.js";
 import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
@@ -47,6 +48,9 @@ export type SceneFrameBindings = Readonly<{
   reflectionDebugLobe: 0 | 1;
   fsr3: Fsr3UpscalerRuntime;
   temporalSeed: NativeTemporalSeed;
+  aoTemporal: XeGtaoTemporal;
+  /** Successful submissions for this View, independent of other View renders. */
+  aoSampleIndex: number;
   radiometry: GpuRadiometryPass;
   /** Visible authored HDR background controls; independent from material IBL. */
   authoredBackground?: Readonly<{ exposure: number; blur: number }>;
@@ -102,7 +106,8 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
       : "off";
   if (
     request.reflectionProfile !== reflectionProfile ||
-    (reflectionProfile !== "off" && (request.reflectionResolution ?? "low-rate") !== reflections.reflectionResolution) ||
+    (reflectionProfile !== "off" &&
+      (request.reflectionResolution ?? "low-rate") !== reflections.reflectionResolution) ||
     (reflectionProfile === "base" && (request.reflectionDebugLobe ?? 0) !== bindings.reflectionDebugLobe) ||
     bindings.runtime.nativeMaterials?.reflectionProfile !== reflectionProfile ||
     (reflectionProfile !== "off" && bindings.reflections === null)
@@ -111,9 +116,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   }
   const ao = bindings.ambientOcclusion;
   const aoProfile =
-    ao.enabled && ao.strength > 0 && request.hasLit && request.activeSets.length > 0
-      ? ao.mode
-      : "off";
+    ao.enabled && ao.strength > 0 && request.hasLit && request.activeSets.length > 0 ? ao.mode : "off";
   if (
     bindings.runtime.nativeMaterials?.ambientOcclusionProfile !== ambientOcclusionConsumer(ao) ||
     request.aoProfile !== aoProfile

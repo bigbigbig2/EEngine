@@ -43,7 +43,11 @@ export type RenderDebugViewResources = {
   depth: ResourceId;
   ambientOcclusion: ResourceId | null;
   aoConsumer?: AmbientOcclusionConsumer;
-  aoIntermediates?: { prepared: XeGtaoPreparedFields; main: XeGtaoMainProducts };
+  aoIntermediates?: {
+    prepared: XeGtaoPreparedFields;
+    main: XeGtaoMainProducts;
+    visibility: { spatial: ResourceId; temporal: ResourceId };
+  };
   velocity: ResourceId | null;
   gPbr: ResourceId | null;
   gNormal: ResourceId | null;
@@ -429,13 +433,17 @@ function inputResourceIds(
       throw new Error(`RenderDebugViewPass '${view}' requires enabled XeGTAO`);
     }
     const source =
-      diagnostic.mode === "raw"
-        ? products.main.rawAo
-        : diagnostic.mode === "edges"
-          ? products.main.guide
-          : diagnostic.mode === "normal"
-            ? products.main.guide
-            : products.prepared.viewDepth;
+      view === RenderDebugViewValue.AoSpatial
+        ? products.visibility.spatial
+        : view === RenderDebugViewValue.AoTemporal
+          ? products.visibility.temporal
+          : diagnostic.mode === "raw"
+            ? products.main.rawAo
+            : diagnostic.mode === "edges"
+              ? products.main.guide
+              : diagnostic.mode === "normal"
+                ? products.main.guide
+                : products.prepared.viewDepth;
     return [source, resources.depth];
   }
   switch (view) {
@@ -500,6 +508,8 @@ const aoDiagnosticModes: readonly {
   mode: "raw" | "edges" | "normal" | "depth";
   mip: number;
 }[] = [
+  { view: RenderDebugViewValue.AoSpatial, mode: "raw", mip: 0 },
+  { view: RenderDebugViewValue.AoTemporal, mode: "raw", mip: 0 },
   { view: RenderDebugViewValue.AoRaw, mode: "raw", mip: 0 },
   { view: RenderDebugViewValue.AoEdges, mode: "edges", mip: 0 },
   { view: RenderDebugViewValue.AoNormal, mode: "normal", mip: 0 },

@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { chromium } from "../node_modules/playwright-core/index.mjs";
 import { launchChrome } from "../../tools/gpu-oracle/browser.mjs";
-const out = resolve(".local/validation/xegtao-v3/manual-modes");
+const out = resolve(process.env.EENGINE_AO_MODE_OUT ?? ".local/validation/xegtao-v3/manual-modes");
 await mkdir(out, { recursive: true });
 const run = await launchChrome({
   chromium,
@@ -31,6 +31,19 @@ try {
     null,
     { timeout: 180000 }
   );
+  if (process.env.EENGINE_AO_RADIUS || process.env.EENGINE_AO_POWER) {
+    await page.evaluate(
+      ({ radius, power }) => {
+        const renderer = window.rendererDevTools.inspectRenderer();
+        renderer.setAmbientOcclusionSettings({
+          ...renderer.ambientOcclusionSettings,
+          ...(radius ? { radiusMeters: Number(radius) } : {}),
+          ...(power ? { finalValuePower: Number(power) } : {})
+        });
+      },
+      { radius: process.env.EENGINE_AO_RADIUS, power: process.env.EENGINE_AO_POWER }
+    );
+  }
   for (const view of ["default", "interior"]) {
     if (view === "interior")
       await page.evaluate(() => window.rendererDevTools.setCamera([6, 9, 12], [2.336, 7.058, -0.518]));

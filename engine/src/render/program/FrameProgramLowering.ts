@@ -567,7 +567,7 @@ function compileSceneGraph(
                 strength: bindings.ambientOcclusion.strength,
                 finalValuePower: bindings.ambientOcclusion.finalValuePower,
                 noiseIndex: xeGtaoNoiseIndex(
-                  bindings.frameIndex,
+                  bindings.aoSampleIndex,
                   temporalAoConsumer,
                   bindings.ambientOcclusion.mode
                 )
@@ -577,13 +577,23 @@ function compileSceneGraph(
           const main = graph.withStage("xe-gtao", "xeGtaoMain", () =>
             owners.xeGtaoMain.addToGraph(graph, {
               prepared,
-              mode: request.aoProfile === "off" ? "fast" : request.aoProfile ?? "fast"
+              mode: request.aoProfile === "off" ? "fast" : (request.aoProfile ?? "fast")
             })
           );
           const visibility = graph.withStage("xe-gtao", "xeGtaoFilter", () =>
             owners.xeGtaoFilter.addToGraph(graph, {
               prepared,
-              main
+              main,
+              temporal: !AO_PROFILES[main.mode].directional
+                ? {
+                    owner: initial.aoTemporal,
+                    bind: (name, resolve) =>
+                      bind(`ao-history/${name}`, (bindings) => resolve(bindings.aoTemporal)),
+                    visibility: result.frame.visibilityKey,
+                    instances,
+                    work: result.frame.meshletWork.records
+                  }
+                : undefined
             })
           );
           const descriptor = graph.getDescriptor(visibility.texture);
@@ -778,7 +788,9 @@ function compileSceneGraph(
                     : frame.environment!.ibl.sampler
                 }
               ]),
-          ...(directionalAo === undefined ? [] : [{ binding: 11, resource: resolveTextureView(resources.get(directionalAo)) }]),
+          ...(directionalAo === undefined
+            ? []
+            : [{ binding: 11, resource: resolveTextureView(resources.get(directionalAo)) }]),
           ...owners.surface.neutralLightingEntries.map((entry) => {
             if (entry.binding === 8 && vsmSamplingConstants !== null) {
               return { binding: 8, resource: { buffer: resources.get(vsmSamplingConstants) as GPUBuffer } };
@@ -1194,7 +1206,12 @@ function compileSceneGraph(
           packedVisibility: null,
           depth: result.frame.depth,
           ambientOcclusion: directionalAo ?? null,
-              aoConsumer: request.aoProfile === "off" ? "off" : AO_PROFILES[request.aoProfile ?? "fast"].directional ? "directional" : "scalar",
+          aoConsumer:
+            request.aoProfile === "off"
+              ? "off"
+              : AO_PROFILES[request.aoProfile ?? "fast"].directional
+                ? "directional"
+                : "scalar",
           velocity: null,
           gPbr: null,
           gNormal: null,
@@ -1323,7 +1340,12 @@ function compileSceneGraph(
               packedVisibility: result.debugResolve,
               depth: result.frame.depth,
               ambientOcclusion: directionalAo ?? null,
-              aoConsumer: request.aoProfile === "off" ? "off" : AO_PROFILES[request.aoProfile ?? "fast"].directional ? "directional" : "scalar",
+              aoConsumer:
+                request.aoProfile === "off"
+                  ? "off"
+                  : AO_PROFILES[request.aoProfile ?? "fast"].directional
+                    ? "directional"
+                    : "scalar",
               aoIntermediates: aoProducts,
               velocity: seed,
               gPbr: null,

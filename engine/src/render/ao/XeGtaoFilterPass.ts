@@ -7,9 +7,11 @@ import { resolveTextureView } from "../RenderTargetViews.js";
 import { AO_MODES, AO_PROFILES, type AmbientOcclusionMode } from "./AmbientOcclusionSettings.js";
 import type { XeGtaoPreparedFields } from "./XeGtaoPreparationPass.js";
 import type { XeGtaoMainProducts } from "./XeGtaoMainPass.js";
+import type { XeGtaoTemporal, XeGtaoTemporalBinder } from "./XeGtaoTemporal.js";
 import { xeGtaoFilterWgsl } from "../../shaders/xegtao_filter.js";
 
-/** Fixed profile filters and final full-resolution reconstruction. No history. */
+/** Fixed geometry filters and full-resolution reconstruction; scalar temporal
+ * ownership is supplied by the current View, never kept by this device pass. */
 export class XeGtaoFilterPass {
   private readonly layouts = new Map<string, GPUBindGroupLayout>();
   private readonly pipelines = new Map<string, PreparedComputePipeline>();
@@ -37,7 +39,7 @@ export class XeGtaoFilterPass {
             {
               binding: 3,
               visibility: GPUShaderStage.COMPUTE,
-              storageTexture: { access: "write-only", format: profile.format }
+              storageTexture: { access: "write-only", format: resolve ? profile.format : profile.rawFormat }
             },
             ...(resolve
               ? [
@@ -73,11 +75,23 @@ export class XeGtaoFilterPass {
   }
   addToGraph(
     graph: FrameGraph,
-    input: { prepared: XeGtaoPreparedFields; main: XeGtaoMainProducts }
+    input: {
+      prepared: XeGtaoPreparedFields;
+      main: XeGtaoMainProducts;
+      temporal?: {
+        owner: XeGtaoTemporal;
+        bind: XeGtaoTemporalBinder;
+        visibility: ResourceId;
+        instances: ResourceId;
+        work: ResourceId;
+      };
+    }
   ): {
     texture: ResourceId;
     width: number;
     height: number;
+    spatial: ResourceId;
+    temporal: ResourceId;
   } {
     const { prepared, main } = input;
     for (const extent of [prepared.width, prepared.height, main.workWidth, main.workHeight]) {
@@ -92,8 +106,29 @@ export class XeGtaoFilterPass {
     }
     const profile = AO_PROFILES[main.mode];
     let source = main.rawAo;
+    let temporal = source;
+    if (!profile.directional && input.temporal) {
+      const history = input.temporal;
+      temporal = history.owner.addToGraph(
+        graph,
+        {
+          prepared,
+          main,
+          signal: source,
+          visibility: history.visibility,
+          instances: history.instances,
+          work: history.work
+        },
+        history.bind
+      );
+      source = temporal;
+    }
+    let spatial = source;
     for (let stage = 0; stage <= profile.filters; stage++) {
       const resolve = stage === profile.filters;
+      if (resolve) {
+        spatial = source;
+      }
       const sourceId = source;
       const key = `${main.mode}/${resolve}`;
       const width = resolve ? prepared.width : main.workWidth;
@@ -133,12 +168,12 @@ export class XeGtaoFilterPass {
         kind: "transient_texture",
         width,
         height,
-        format: profile.format,
+        format: resolve ? profile.format : profile.rawFormat,
         domain: resolve || profile.rate === 1 ? "internal-full" : "internal-half",
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
       });
       source = output;
     }
-    return { texture: source, width: prepared.width, height: prepared.height };
+    return { texture: source, width: prepared.width, height: prepared.height, spatial, temporal };
   }
 }

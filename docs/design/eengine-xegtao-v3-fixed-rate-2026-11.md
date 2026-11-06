@@ -6,48 +6,62 @@ verifies:
     - engine/src/render/ao
     - engine/src/shaders/xegtao_main.ts
     - engine/src/shaders/xegtao_filter.ts
-    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/xegtao_temporal.ts
+    - engine/src/render/ViewRenderState.ts
     - engine/src/render/program
+    - engine/src/shaders/native_surface.ts
 ---
-# XeGTAO V3 Fixed-Rate Fast AO
+# XeGTAO V3.1：固定工作率的空间估计与独立 AO 重建
 
-本轮授权替换基线 `588beb52f07a1398cff18a91b0447fcd600e3330` 的全率 Ultra/多遍 Denoise。设计依据用户提供的 `EEngine_XeGTAO_V3_FixedRate_Design_and_Execution.md`，实现事实以本地源码为准；实际结果只读[执行记录](../implementation/eengine-xegtao-v3-fixed-rate-execution-2026-11.md)。
+本设计取代V3“固定Latin+无AO history”的当前决策；旧实现/原失败与数值留[同一执行记录](../implementation/eengine-xegtao-v3-fixed-rate-execution-2026-11.md)。实施基线`5f977cc0f3778e594038b2e0fd2413429bfaa797`。用户本轮允许AO专用历史，但固定预算、无Adaptive和唯一生产路径仍为不变量。
 
-## 固定产品与执行
+## 固定profile
 
-| 手动 mode | 工作宽高 | slices × steps × 双侧 | Bent Algorithm 2 | 独立 Filter | 最终产品 / Native |
-| --- | --- | --- | --- | --- | --- |
-| performance | ceil(W/2), ceil(H/2) | 2×2×2 = 8 | 无 | 0 | r8unorm / scalar Lagarde |
-| **fast（默认）** | ceil(W/2), ceil(H/2) | 3×2×2 = 12 | 无 | 1 | r8unorm / scalar Lagarde |
-| directional | ceil(W/2), ceil(H/2) | 3×3×2 = 18 | 完整 | 1 | r32uint / GTSO |
-| reference | W,H | 9×3×2 = 54 | 完整 | 3 | r32uint / GTSO |
+| mode | 工作率 | slices×steps×双侧 | Raw/空间格式 | AO Temporal | Filter | 最终/Native |
+| --- | --- | --- | --- | --- | --- | --- |
+| performance | ceil(W/2)×ceil(H/2) | 2×2×2=8 | R16F线性 | 低率Scalar | 0 | R8/Lagarde |
+| **fast默认** | ceil(W/2)×ceil(H/2) | 3×2×2=12 | R16F线性 | 低率Scalar | 一次3×3 | R8/Lagarde |
+| directional | ceil(W/2)×ceil(H/2) | 3×3×2=18 | R32Uint Bent+Visibility | 不增Bent history | 一次3×3 | R32/GTSO |
+| reference | W×H | 9×3×2=54 | R32Uint Bent+Visibility | 不增Bent history | 三次3×3 | R32/GTSO |
 
-W,H 是当前 internal render extent。四档共用 Preparation→Main→固定 Filter→全率 Resolve 的唯一生产链。只有用户显式 mode 决定静态算法、工作率、类型与次数；没有 Adaptive、局部升档、例外队列、AO 自有 history 或本帧 CPU 控制。背景/无效深度退出、几何权重拒绝和无消费者裁剪不改变固定预算。
+同一Preparation/Main/Filter/Resolve生成体系，无旧Fast并行链或质量自动选择。背景/几何/历史接受拒绝只作正确性，不增加积分tap。W/H始终是当前internal分辨率。未升18tap，质量改善来自估计覆盖、合法积累与几何重建。
 
-Preparation 保留 Intel Weighted View Depth mip0–4、完整 padded16 reduction 与 2/4 storage 实现；不使用 SSSR 最近值 Hi-Z 替代。Main 的 preferred representative 为 2×2 左上，若为背景则固定候选中第一个有效实际全率像素。Source UV、radius、NDC/view position 与逻辑 floor-halved mip footprint 均用原全率坐标。`textureLoad(floor(uv*logicalMipSize))` 后 clamp 与旧 point-clamp 等效，物理 padded gutters 不扩大采样域。
+## 生产顺序与空间产品
 
-不创建全率 normal pass/texture。Main 在实际 representative 的四邻深度上复用 donor edge/normal 数学。WorkGuide 是 rgba32uint（16B/work pixel）：x=完整线性源像素，y=positive view depth 的 f32 bits，z=11/11/10 几何 normal，w=2bit×4 edges + bit8 valid。Guide 供固定 Filter、Resolve 和 debug 使用，不是 SurfaceRecord 或 Receiver 的副本。
+`Depth+Visibility → WeightedDepth → Main → Scalar Temporal → 固定空间Filter → Full Surface-Aware Resolve → Native → SSSR/FSR3`。
 
-Main Raw 是归一化 Visibility（Scalar R8；Directional RGB8 Bent/A8 Visibility）。无旧 `/1.5` working 编码；power 只在 Main，strength 只在最终 Resolve：`clamp(1-strength*(1-AO),0,1)`。Scalar Main 静态删除 Algorithm2 t0/t1 和 Bent 旋转/归一化，固定 distribution²、thin compensation0。Directional 保留完整同 horizon 的方向积分及坐标/codec。
+Preparation完整保留Intel FP32 Weighted View Depth mip0–4、padded16 reduction与2/4 storage执行档；不同于SSSR closest-value Hi-Z，不共享错语义产品。Main全率UV、NDC、radius/LOD与point-clamp floor逻辑mip不变。
 
-固定 Filter 为工作域 3×3，8×8 group 以 10×10 signal+guide shared tile 运行，3200B/group，所有 lane 在越界退出前通过唯一 barrier。几何权重用代表表面的 depth-plane error、normal dot；Fast固定九个空间权重均为1，完整覆盖每个3×3邻域的正交Latin角度/距离分层，避免随机低频聚团；Directional 在解码向量空间过滤，归一化后重新打包。多轮普通 dispatch，不引入更大 halo/高 LDS megakernel。性能档完全无独立 Filter。
+Scalar每个低率2×2 cell只积分一个实际表面，preferred按提交帧固定四相位覆盖四个subpixel；背景选同cell固定候选第一个有效表面，不平均跨层depth、不增加Main工作。odd尺寸裁剪。Guide16B：x=完整源线性pixel，y=positive view depth f32 bits，z=11/11/10视空间normal，w=四方向2bit工作域edge+bit8有效。Main法线由实际全率四邻深度重建，不创建完整全率normal texture。Guide工作edge读取rate间距的邻接深度，避免把full1px edge误当work边。
 
-低率 Resolve 的坐标是full_pixel/rate（代表像素中心为rate*work+.5，不能误用cell中心），每个全率像素固定考察四个工作邻居，以真实全率 depth/view position、guide plane、固定双线性空间权重重建。Directional 同时重建目标全率几何 normal 并做一致性权重；无可信邻居为 Visibility1、Bent回到目标几何 normal。不同几何层不借 AO，不追加全率 Main。Reference 的 1:1 Resolve 直接载入/归一化/strength/store，无四邻上采样；其三次 Filter 仍需要完整全率 guide，故本实现明确保留该资源成本。
+Scalar移除3×3周期Latin。PBRT FastOwen算术移植用于独立pixel scramble的前两维Sobol64帧序列（完整映射见[来源账本](../porting/renderer.md)），固定每View成功提交帧相位，其他View不推进本View的序列，abort重试复用。不是每帧白噪声或随场景调预算。Directional仍保留原Hilbert/R2和完整Algorithm2，只有真实颜色时域consumer时轮换。
 
-## Native / SSSR / temporal 合同
+Scalar Raw为线性R16F，不提前power/floor或R8量化；AO Temporal保存线性累计，空间Filter后full Resolve精确一次`max(.03,pow(clamp(v,0,1),finalValuePower))`，最后一次`clamp(1-strength*(1-v),0,1)`。Directional原curve/codec保留，strength仍只在最后。
 
-Native material publication 中的 consumer 是 `off|scalar|directional`，进入 descriptor/layout/source key，通过现有 candidate/commit/fence 发布，不创建第二套 Renderer。Scalar binding11 是 float texture，最终产品始终全率 R8，无 R32 bridge；Directional binding11 是 uint，保持 Bent camera/world transform、Diffuse IBL steering、Filament GTSO。Off 静态删除 binding11，不创建中性全屏 AO 图。
+Filter固定3×3 Gaussian邻域，10×10共享signal+guide=3200B/8×8group，所有lane在越界退出前过barrier。权重为工作几何的双向平面、normal^16、双向edge连接与空间距离；不按AO差值把随机噪声当边保护，不跨不同平面抹AO。零可信邻域保持中心，不加多轮Blur。
 
-Scalar 用 material/shading normal 和既有 Lagarde specular AO，无 Bent steering 与 cone/cap 库；Base/Coat 分别使用各自 roughness/NoV。`min(materialAO, screenAO)`、diffuse multi-bounce、direct micro-shadow/VSM min、SurfelGI 的材质 AO 作用域保留。SSSR receiver 的 response/baseline 由同一个 Native 公式写出，Finish 不能二次遮蔽。AO mode/content 改变使既有反射/颜色 history 正确失效；AO 无独立 history。
+Resolve每full像素固定四个低率候选，用真实代表源坐标计算空间权重。重建full目标位置/一侧连续depth导数的几何法线（单cross/normalize），资格为双向plane+normal^16+软edge连接；depth-plane超过四倍容差硬拒绝，edge只作软抑制，避免有效同面因量化edge0变白线。平面核为有限支持平方：`max(0,1-error/(4*tolerance))²`，tolerance=max(.002*radius, .002*viewDepth)，无exp长尾；normal^16用连续平方。四相位代表偏移进入坐标；Reference1:1直接整理，无四邻上采样。无可信同面仍neutral1，不能借错表面或伪造额外全率Main；薄几何当前代表缺失只能在之后覆盖帧获得，信息限制不隐藏。
 
-Scalar performance/fast 使用真实work坐标的固定3×3正交Latin分层：u=(x+y)%3、v=(x+2y)%3，noise=(vec2(u,v)+.5)/3，每个3×3邻域覆盖全部九组角度/距离组合；不以全率偶数坐标子采样Hilbert。FSR3 raster jitter仍提供亚像素变化；不再叠加独立64帧随机跳换。Directional/reference 只有真实颜色 temporal consumer 启用时使用 submitted frame%64，否则固定0。中止/重试复用同一 submitted identity。FSR3/RenderScale 改变 internal extent 后按当前固定 mode 重建，不能自动升降 AO 档位。
+## AO Temporal：真实输入、历史与拒绝
 
-## 生命周期与成本卡
+现有Native Seed写于Surface，AO在Surface前，不能读取同帧Seed。低率Temporal直接借VisibilityKey→当帧MeshletWork→published Instance；用guide全率实际depth位置、现有Seed已准备camera与实例`previous_from_current`重投影，支持刚体/非奇异仿射运动。法线用inverse-transpose变换，世界空间存history；位置用上一帧真实inverse projection/view恢复，验证上一帧表面plane距离，避免斜面仅因subpixel变动拒绝。
 
-GPU extent/dispatch/storage/feature 在创建/执行前验证，R8 storage 要求 texture-formats-tier1。所有工作 texel 全写（背景写 neutral+invalid guide），全率最终像素全写；odd尺寸裁剪到实际 source。Scratch 由既有 FrameGraph transient pool/alias/retirement 管理，Hilbert LUT 与有限 PSO 属设备期。Mode/enable/strength0/空场景/unlit/resize/retry/device loss 均由原事务与资源生命期闭合，不新增 submit。
+完整4×u32 lineage=(instance slot+1,lifetime generation,geometry generation,geometry slot)，不截断身份。四个bilinear候选逐个inside/valid/lineage/plane/normal检查，合法权重归一化。无previous位置的形变或dynamic_revision非零全部拒绝history；本实现没有逐顶点previous deformation输入，不冒称完整蒙皮/形变历史复用。新显露/背景/clip非法/运动无效/extent变化拒绝。
 
-1080p Fast 逻辑资源（未扣 alias，不等同整卡显存）：padded 1920×1088 mip0–4 R32 = 11,130,240B；WorkGuide 8,294,400B；Raw/Filter 各518,400B；Final2,073,600B，合计22,535,040B，另有16,384B Hilbert与96B uniform。池保留与退休资源单列，不用最终图的75%缩小冒称整个 AO/Renderer 内存缩小75%。
+每像素保存mean、second moment、count、accepted weight于RGBA16F；合格同面3×3当前Raw估计min/max/mean/sigma，clamp历史到有界3σ envelope并保留small slack。clamp大幅变化时count≤4，处理动态遮挡造成的间接AO变化；正常count≤64、alpha≥1/64。统计在linear域，时域后才空间过滤，不把逐帧空间偏差再强行拉回history。没有修改FSR3拒绝/锁定/锐化规则。
 
-Main horizon 深度 tap 上界 Performance4.15M、Fast6.22M、Directional9.33M、Reference111.97M/1080p；不含 weighted mip、法线与重建查询。有效背景0/50/100%时该项约0/3.11/6.22M（Fast），Prep/全率Resolve固定税仍存在。Fast删 Bent与全率 normal/write，但增加 guide与四邻 full resolve；Main无 atomics/barriers，Filter3200B与一次barrier，Resolve无group共享。Pipeline/dispatch分别为 prep(设备2/4 storage固定数量)+Main+profile.filters+Resolve。带宽包含 R8/R32 signal、16B guide与全率depth，不能由 tap 比例推断耗时收益。
+## owner与事务
 
-质量取舍是授权的一部分：Fast/Performance 缺失真实 Bent 方向、较少 slice/taps、薄/亚像素接触与边界中性缺口，单帧噪声更明显；不宣称 Ultra 等质量。Directional/Reference 为显式高质量选项。完整场景图像、Owner/Native/GPU Span/FPS/实际资源账分别验收，不通过关闭 SSSR/VSM/FSR3 等换取收益。
+每View一个`XeGtaoTemporal`，共用设备pipeline/layout，不共享可变uniform/history。两组低率signal8B、guide16B、identity16B（80B/work pixel两角色总和），相机416B。frame准备时选择候选资源与read/write，command完成提交才换role，abort不发布；旧尺寸/device资源按last-use fence退休并登记账。mode/radius/units/power/strength内容变更、camera cut/world/scene切换、resize/render scale、off/unlit/empty、device loss接入原Renderer/View事务。AO off及Directional退休Scalar历史，无每帧额外submit或CPU读回控制。完整internal extent进入reuse条件，即使相邻odd尺寸ceil-half相同也不误复用。
+
+## Native、FSR与调试
+
+Native最终Scalar R8 float binding11/Lagarde，Directional R32 uint/Bent/GTSO和off静态布局不改；material min、diffuse multi-bounce、direct micro/VSM min、SurfelGI材质AO作用域、SSSR response/baseline同源保持。FSR3只重建已正确遮蔽的颜色，不承担AO积分/专用去噪。
+
+真实debug：`ao-raw`=Main，`ao-temporal`=低率AO history，`ao-spatial`=时域后空间结果，`ambient-occlusion`=生产Full Resolve，`ambient-occlusion-temporal`=该AO灰度输入现有FSR3后的输出，`none`=最终着色。Raw/temporal/spatial为Scalar线性值，Resolve含curve/strength，不能直接比较它们的灰度当重复遮蔽。所有debug读生产resource，不造额外AO producer。
+
+## Cost Card与范围
+
+1080p Scalar transient逻辑23571840B，较V3 +1036800B（Raw/Filter各R8→R16）。低率history两组80×518400+416=41472416B≈39.55MiB，是本轮明确ADD；Guide/lineage保留完整精度/身份，不能仅算R8最终图。新增Temporal一dispatch、Main固定额外work-edge深度查询，Resolvefull4邻+几何normal读取；无新增atomics、private submit或大LDS。PSO设备期prepare，能力至少3 storage texture/6 sampled/2 scene storage buffer。实际pool alias与退休账单列。
+
+理想稳定同面得到64帧12tap序列覆盖，冷启动/拒绝0%复用时仍付Temporal固定税，只使用本帧样本；50%复用约一半受益，100%也不减少Main tap，不宣称时域节省积分成本。加history是画质成本，不以相对关闭效果净提速作完成标准；挑战1.5–2ms未保证，实测与未达项只读执行记录。Reference非raytraced真值，不能把其差值命名物理误差。剩余边界包括新显露噪声、薄表面单代表不足、形变拒绝和最大64帧有效窗口的动态拖影取舍。

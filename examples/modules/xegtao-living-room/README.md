@@ -1,7 +1,7 @@
 # XeGTAO / Living Room
 
 完整 `examples/assets/living_room_2_extended.glb` 客厅的离线 cooked 观察示例。
-默认浅灰白模、均匀中性环境漫反射、High / 18 样本、半径 0.5 m、1 次降噪。
+默认浅灰白模、均匀中性环境漫反射、Fast / 12 样本、半径 0.5 m、1 次降噪。
 关闭物理天空、VSM、SSR、GI、Bloom、自动曝光和时域重建，原生输入/输出分辨率、pixel ratio 1。
 
 ```powershell
@@ -26,13 +26,13 @@ SSSR 的 receiver response 与被替换的环境 baseline 使用对应同一个 
 原始 GLB 不修改，原始与派生 source hash 均记录在 scene-info 中。
 白模中的原材质纹理采样仍然存活，因此白模不代表更低成本的渲染基准。
 
-诊断视图直接读取当前生产 XeGTAO 法线、weighted depth mip 0–4、Raw、Edges、Final。
-Raw 已包含 finalValuePower，显示时还原内部 1.5 编码缩放；它不是未施加曲线的积分。
+诊断视图直接读取当前生产 XeGTAO 法线、weighted depth mip 0–4、Raw、Temporal、Spatial、Edges、Final。
+Scalar Raw/Temporal/Spatial 为线性可见度；Full-Rate Resolve 才应用 finalValuePower 和 strength。Directional Raw 保留源曲线。
 关闭 AO 后 Final 为中性白；中间产品选项不可用。
 时域开关作用于白模/原材质正常照明和“纯 AO · FSR3 时域重建”视图，
 保持 renderScale=1，使用统一 FSR3 owner 的 Native AA 模式。
-纯 AO 时域预览在重建前输入灰度，复用同一颜色历史；没有独立 AO 历史或 Intel TAA。
-“纯 AO · 单帧空间降噪”和中间视图固定相位、关闭抖动与时域重建。
+纯 AO 的 FSR3 预览在重建前输入灰度，复用同一颜色历史。Scalar 自身始终使用低率 AO 专用历史，独立于颜色时域开关。
+“纯 AO · 全率 Resolve”和中间视图关闭颜色抖动/重建，但仍读取真实 Scalar AO 时域链；ao-temporal 是专用 AO 历史结果。
 
 保存 PNG 在实际提交帧的画布上执行，保存完整视口而非 UI。
 随后的“导出参数 JSON”对应最近保存的那张 PNG（文件名有相同 frame）；

@@ -1,9 +1,7 @@
 import { AO_PROFILES, type AmbientOcclusionMode } from "./AmbientOcclusionSettings.js";
 
-/** Scalar profiles keep a fixed work-grid stratification: their low sample count
- * cannot hide an independent 64-frame random sequence in color reconstruction.
- * Raster jitter still provides subpixel variation. Directional profiles retain
- * the donor sequence only with a real color temporal consumer. No AO history. */
+/** Scalar owns low-rate AO accumulation independently of color reconstruction.
+ * All sequences use submitted frame identity, so abort/retry never skips a phase. */
 export function xeGtaoNoiseIndex(
   frameIndex: number,
   temporalConsumer: boolean,
@@ -12,7 +10,7 @@ export function xeGtaoNoiseIndex(
   if (!Number.isSafeInteger(frameIndex) || frameIndex < 0) {
     throw new RangeError("XeGTAO noise requires a non-negative submitted frame index");
   }
-  return temporalConsumer && AO_PROFILES[mode].directional ? frameIndex % 64 : 0;
+  return !AO_PROFILES[mode].directional || temporalConsumer ? frameIndex % 64 : 0;
 }
 
 /** XeGTAO.h::HilbertIndex, fixed revision a5b1686c7ea37788eeb3576b5be47f7c03db532c. */
