@@ -16,7 +16,7 @@ export interface XeGtaoMainInputs {
 }
 
 export interface XeGtaoMainProducts {
-  /** Normalized scalar R8 or packed bent RGB8/visibility A8. */
+  /** Linear scalar R16F or packed bent RGB8/visibility A8. */
   readonly rawAo: ResourceId;
   /** RGBA32Uint work guide: exact full pixel, view-depth bits, packed normal, edges+valid. */
   readonly guide: ResourceId;
@@ -77,7 +77,7 @@ export class XeGtaoMainPass {
             sampled(1, "depth"),
             sampled(3, "unfilterable-float"),
             sampled(4, "uint"),
-            storage(5, AO_PROFILES[mode].format),
+            storage(5, AO_PROFILES[mode].rawFormat),
             storage(6, XE_GTAO_WORK_GUIDE_FORMAT)
           ]
         })
@@ -157,7 +157,7 @@ export class XeGtaoMainPass {
       domain: profile.rate === 1 ? ("internal-full" as const) : ("internal-half" as const),
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
     });
-    const rawAo = pass.create("XeGTAO/raw AO", descriptor(profile.format));
+    const rawAo = pass.create("XeGTAO/raw AO", descriptor(profile.rawFormat));
     const guide = pass.create("XeGTAO/work guide", descriptor(XE_GTAO_WORK_GUIDE_FORMAT));
     return { rawAo, guide, workWidth, workHeight, mode };
   }

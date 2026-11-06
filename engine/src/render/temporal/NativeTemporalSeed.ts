@@ -292,6 +292,14 @@ export class NativeTemporalSeed {
     this.classified = true;
   }
 
+  /** Previous submitted camera, shared read-only with pre-Surface effects. */
+  get previousCamera(): NativeTemporalSeedCamera {
+    if (!this.current) {
+      throw new Error("Seed camera requires a prepared frame");
+    }
+    return this.prepared?.previousValid && this.previous ? this.previous : this.current;
+  }
+
   get frame(): NativeTemporalSeedFrame {
     if (!this.prepared) {
       throw new Error("Seed frame is not prepared");

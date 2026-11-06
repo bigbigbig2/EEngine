@@ -3,6 +3,9 @@
  * a5b1686c7ea37788eeb3576b5be47f7c03db532c, MIT.
  * Source: XeGTAO.hlsli::XeGTAO_MainPass and vaGTAO.hlsl::SpatioTemporalNoise.
  * 8x8 compute, full-source point-clamped FP32 weighted depth mip sampling and rate geometry.
+ * Scalar sampling uses PBRT FastOwenScrambler, b0bdf461ba5dd6504b70ebf0932acc0fe7aa744f,
+ * Copyright 1998-2020 Matt Pharr, Wenzel Jakob, Greg Humphreys, Apache-2.0.
+ * License: render/ao/LICENSE-PBRT.txt. Scalar reconstruction is local integration.
  * No atomics or barriers; logical mip footprints exclude padded reduction tiles.
  */
 import { XE_GTAO_PREP_UNIFORM_WGSL } from "../render/ao/XeGtaoPreparationAbi.js";
@@ -12,7 +15,7 @@ import { AO_PROFILES, type AmbientOcclusionMode } from "../render/ao/AmbientOccl
 
 /** V3 fixed rate/slices/steps; scalar source emits no Algorithm 2 code. */
 export function xeGtaoMainWgsl(mode: AmbientOcclusionMode): string {
-  const { rate, slices, steps, directional, format } = AO_PROFILES[mode];
+  const { rate, slices, steps, directional, rawFormat: format } = AO_PROFILES[mode];
   return /* wgsl */ `
 ${XE_GTAO_PREP_UNIFORM_WGSL}
 ${XE_GTAO_NORMAL_MATH_WGSL}
@@ -28,12 +31,6 @@ const XE_STEPS: u32 = ${steps}u;
 @group(0) @binding(5) var out_raw_ao: texture_storage_2d<${format}, write>;
 @group(0) @binding(6) var work_guide: texture_storage_2d<rgba32uint, write>;
 
-fn xe_normal_unpack(packed: u32) -> vec3f {
-  let decoded = vec3f(f32(packed & 2047u) / 2047.0,
-    f32((packed >> 11u) & 2047u) / 2047.0,
-    f32((packed >> 22u) & 1023u) / 1023.0);
-  return normalize(decoded * 2.0 - vec3f(1.0));
-}
 fn xe_pack_edges(edges: vec4f) -> u32 {
   let q = vec4u(round(clamp(edges, vec4f(0.0), vec4f(1.0)) * 2.9));
   return (q.x << 6u) | (q.y << 4u) | (q.z << 2u) | q.w;
@@ -91,6 +88,30 @@ fn xe_rotate_bent(local: vec3f, view: vec3f) -> vec3f {
     : ""
 }
 
+// PBRT-v4 FastOwenScrambler (Apache-2.0), with two Sobol dimensions.
+// No Latin tile or per-frame white noise. Each work pixel has independent
+// scrambled low-discrepancy prefixes over the fixed 64-frame sequence.
+fn xe_scramble(input: u32, seed: u32) -> u32 {
+  var v = reverseBits(input);
+  v ^= v * 0x3d20adeau;
+  v += seed;
+  v *= (seed >> 16u) | 1u;
+  v ^= v * 0x05526c56u;
+  v ^= v * 0x53a22864u;
+  return reverseBits(v);
+}
+fn xe_sample_sequence(pixel: vec2u, frame: u32) -> vec2f {
+  let seed = (pixel.x * 1597334677u) ^ (pixel.y * 3812015801u) ^ 0x68bc21ebu;
+  var sobol = 0u;
+  var direction = 0x80000000u;
+  for (var bit = 0u; bit < 6u; bit++) {
+    if ((frame & (1u << bit)) != 0u) { sobol ^= direction; }
+    direction ^= direction >> 1u;
+  }
+  return (vec2f(vec2u(xe_scramble(reverseBits(frame), seed),
+    xe_scramble(sobol, seed ^ 0x02e5be93u)) >> vec2u(8u)) + 0.5) / 16777216.0;
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let work_size = (vec2u(xe.viewport.xy) + vec2u(${rate - 1}u)) / ${rate}u;
@@ -98,8 +119,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let first = id.xy * ${rate}u;
-  var pixel = first;
-  var selected_depth = xe_raw_depth(vec2i(first));
+  // Fixed four-frame subpixel coverage. Selection never adds work; background
+  // falls through to a valid candidate in the same bounded cell.
+  let phase = u32(xe.effect.w) & 3u;
+  let preferred = min(first + ${directional ? "vec2u(0u)" : "vec2u(phase & 1u, phase >> 1u)"}, vec2u(xe.viewport.xy) - vec2u(1u));
+  var pixel = preferred;
+  var selected_depth = xe_raw_depth(vec2i(preferred));
   // Fixed preferred sample; background picks the nearest valid alternative.
   // Valid preferred geometry is never averaged or replaced by another layer.
   for (var y = 0u; y < ${rate}u; y++) {
@@ -135,8 +160,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     xe_view_position(uv_center + vec2f(xe.viewport.z, 0.0), right_depth),
     xe_view_position(uv_center - vec2f(0.0, xe.viewport.w), top_depth),
     xe_view_position(uv_center + vec2f(0.0, xe.viewport.w), bottom_depth), edges);
+  // Guide edges connect work-domain representatives, not one full pixel.
+  let work_edges = xe_edges(center_depth, xe_source_depth(at + vec2i(-${rate}, 0)),
+    xe_source_depth(at + vec2i(${rate}, 0)), xe_source_depth(at + vec2i(0, -${rate})),
+    xe_source_depth(at + vec2i(0, ${rate})));
   textureStore(work_guide, output_at, vec4u(pixel.y * u32(xe.viewport.x) + pixel.x,
-    bitcast<u32>(center_depth), xe_pack_normal(normal), xe_pack_edges(edges) | 256u));
+    bitcast<u32>(center_depth), xe_pack_normal(normal), xe_pack_edges(work_edges) | 256u));
   // XeGTAO_FP32_DEPTHS: the selected working depth format is r32float.
   let view_z = center_depth * 0.99999;
   let uv = (vec2f(pixel) + vec2f(0.5)) * xe.viewport.zw;
@@ -150,14 +179,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let pixel_size_at_z = view_z * xe.ndc_to_view.x * xe.viewport.z;
   let screen_radius = radius / pixel_size_at_z;
   let min_s = 1.3 / screen_radius;
-  ${
-    !directional
-      ? `// A fixed 3x3 work-grid orthogonal Latin pattern covers all nine
-  // angular/radial pairs in the existing filter footprint.
-  let cell = id.xy % vec2u(3u);
-  let noise = (vec2f(f32((cell.x + cell.y) % 3u), f32((cell.x + 2u * cell.y) % 3u)) + 0.5) / 3.0;`
-      : "let noise = xe_noise(pixel);"
-  }
+  let noise = ${directional ? "xe_noise(pixel)" : "xe_sample_sequence(id.xy, u32(xe.effect.w))"};
   var visibility = clamp((10.0 - screen_radius) / 100.0, 0.0, 1.0) * 0.5;
   ${directional ? "var bent_normal = vec3f(0.0);" : ""}
 
@@ -224,7 +246,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
   }
   visibility /= f32(XE_SLICES);
-  visibility = max(0.03, pow(max(visibility, 0.0), xe.main.z));
+  ${directional ? "visibility = max(0.03, pow(max(visibility, 0.0), xe.main.z));" : "// Scalar remains linear FP16 until full-rate Resolve applies the curve once."}
   textureStore(out_raw_ao, output_at, ${directional ? "vec4u(xe_encode_directional(clamp(visibility, 0.0, 1.0), normalize(bent_normal)))" : "vec4f(clamp(visibility, 0.0, 1.0))"});
 }
 `;

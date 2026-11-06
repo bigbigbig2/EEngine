@@ -25,6 +25,8 @@ export const RenderDebugView = {
   AmbientOcclusion: "ambient-occlusion",
   AmbientOcclusionTemporal: "ambient-occlusion-temporal",
   AoRaw: "ao-raw",
+  AoSpatial: "ao-spatial",
+  AoTemporal: "ao-temporal",
   AoEdges: "ao-edges",
   AoNormal: "ao-normal",
   AoViewDepth: "ao-view-depth",
@@ -147,21 +149,33 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
   ),
   descriptor(
     RenderDebugView.AmbientOcclusion,
-    "AO · 单帧空间降噪",
+    "AO · Full-Rate Resolve",
     "supported",
-    "当前帧 AO，固定噪声相位；不经过颜色时域重建，白色表示无遮挡/关闭"
+    "全率表面感知Resolve后的实际生产AO，白色表示无遮挡/关闭"
   ),
   descriptor(
     RenderDebugView.AmbientOcclusionTemporal,
     "AO · 颜色时域重建",
     "supported",
-    "AO 灰度作为重建输入；使用同一 FSR3 Native AA/超分历史，不是独立 AO history"
+    "生产AO灰度作为FSR3输入；此视图展示颜色重建输出，独立AO历史见AO · Temporal"
+  ),
+  descriptor(
+    RenderDebugView.AoSpatial,
+    "AO · Spatial",
+    "supported",
+    "真实低率几何过滤结果，Scalar为线性可见度"
+  ),
+  descriptor(
+    RenderDebugView.AoTemporal,
+    "AO · Temporal",
+    "supported",
+    "真实低率AO history积累结果，Scalar为线性可见度；不经过FSR3"
   ),
   descriptor(
     RenderDebugView.AoRaw,
     "AO raw",
     "supported",
-    "降噪前可见性 ×1.5 解码；已包含 finalValuePower，需开启 AO"
+    "Main真实输出，Scalar为R16F线性可见度，Directional包含源曲线"
   ),
   descriptor(
     RenderDebugView.AoEdges,

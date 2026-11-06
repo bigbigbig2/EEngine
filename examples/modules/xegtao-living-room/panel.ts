@@ -11,7 +11,7 @@ export const PANEL = {
         control("view", {
           choices: [
             { value: "clay", label: "白模 + AO" },
-            { value: "ambient-occlusion", label: "纯 AO · 单帧空间降噪" },
+            { value: "ambient-occlusion", label: "纯 AO · 全率 Resolve" },
             { value: "ambient-occlusion-temporal", label: "纯 AO · FSR3 时域重建" },
             { value: "material", label: "原材质 + AO" },
             { value: "ao-normal", label: "AO 重建视空间法线" },
@@ -20,6 +20,8 @@ export const PANEL = {
             { value: "ao-depth-mip2", label: "线性深度 mip 2" },
             { value: "ao-depth-mip3", label: "线性深度 mip 3" },
             { value: "ao-depth-mip4", label: "线性深度 mip 4" },
+            { value: "ao-spatial", label: "AO Spatial · 低率过滤后" },
+            { value: "ao-temporal", label: "AO Temporal · 独立历史" },
             { value: "ao-raw", label: "Raw AO · 降噪前" },
             { value: "ao-edges", label: "Edges · 边缘连通性" }
           ],

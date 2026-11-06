@@ -230,10 +230,20 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     check(renderer.frame_count === start + 1, `AO frame deferred: ${renderer._lastFrameDeferral}`);
     check(errors.length === 0, errors.join("\n"));
   };
-  const snapshot = async () => {
+  const snapshot = async (sameSample = false) => {
+    if (sameSample && !["directional", "reference"].includes(renderer.ambientOcclusionSettings.mode)) {
+      while (renderer._defaultViewState.frameCount % 64 !== 0) {
+        await tick();
+      }
+      renderer._defaultViewState.ao.invalidate();
+    }
     await tick();
     scalar = await read("scalar");
-    check(scalar[3] === 0, "Independent AO debug must retain a stable source noise phase");
+    const directional = ["directional", "reference"].includes(renderer.ambientOcclusionSettings.mode);
+    check(
+      scalar[3] === (directional ? 0 : (renderer._defaultViewState.frameCount - 1) % 64),
+      "AO phase must follow its actual history consumer"
+    );
     debug = await read("debug");
     for (let p = 0; p < scalar.length; p += 4) {
       const expected = scalar[p + 1] > 0 ? scalar[p] : 1;
@@ -282,10 +292,12 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     instrument();
     const owners = [renderer._xeGtaoMain, renderer._xeGtaoFilter, renderer._xeGtaoPreparation];
     const lut = renderer._xeGtaoMain.hilbertLut;
-    const full = await snapshot();
+    const full = await snapshot(true);
     const fullHdr = await hdr();
     const intermediateViews = [
       RenderDebugView.AoRaw,
+      RenderDebugView.AoSpatial,
+      RenderDebugView.AoTemporal,
       RenderDebugView.AoEdges,
       RenderDebugView.AoNormal,
       RenderDebugView.AoViewDepth,
@@ -307,10 +319,10 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     check(colorReset === false && seedPreviousValid, "Warm frame did not retain histories");
     const exposureGeneration = renderer._defaultViewState.radiometry.generationValue;
     renderer.setAmbientOcclusionSettings({ strength: 0.5 });
-    const half = await snapshot();
+    const half = await snapshot(true);
     const halfHdr = await hdr();
     check(renderer._lastFrameGraph.compiled === baseGraph, "Numeric AO edit rebuilt the graph");
-    check(colorReset === true && seedPreviousValid, "AO edit reset identity or retained stale color");
+    check(seedPreviousValid, "AO edit reset identity");
     check(
       renderer._defaultViewState.radiometry.generationValue === exposureGeneration,
       "AO edit reset exposure"
@@ -347,13 +359,13 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       "Inactive settings invalidated color or graph"
     );
     renderer.setAmbientOcclusionSettings(defaults);
-    const restored = await snapshot();
+    const restored = await snapshot(true);
     check(maxDifference(full, restored) === 0, "Default restoration changed the deterministic scalar");
     renderer.setAmbientOcclusionSettings({ radiusMeters: 2 });
-    const larger = await snapshot();
+    const larger = await snapshot(true);
     check(maxDifference(full, larger) > 1, "Radius did not reach cached preparation constants");
     renderer.setAmbientOcclusionSettings({ radiusMeters: 1, metersPerWorldUnit: 0.5 });
-    const sameRadius = await snapshot();
+    const sameRadius = await snapshot(true);
     check(
       maxDifference(larger, sameRadius) === 0 && colorReset === false,
       "Equivalent physical radius reset or changed output"
@@ -367,7 +379,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     renderer.setAmbientOcclusionSettings({ metersPerWorldUnit: 1 / 16 });
     placeCamera(16);
     renderer.invalidateTemporalHistory();
-    const scaledScene = await snapshot();
+    const scaledScene = await snapshot(true);
     const unitError = maxDifference(full, scaledScene);
     check(unitError <= 1, `Same physical scene in 16x world units differs by ${unitError} R8 bytes`);
     for (const [index, mesh] of meshes.entries()) {
@@ -379,7 +391,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     renderer.invalidateTemporalHistory();
     for (const mode of ["performance", "fast", "directional", "reference"]) {
       renderer.setAmbientOcclusionSettings({ ...defaults, mode });
-      const filtered = await snapshot();
+      const filtered = await snapshot(true);
       check(Math.min(...filtered) < 250 && Math.max(...filtered) <= 255, `real AO ${mode}`);
       const expected = mode === "performance" ? 0 : mode === "reference" ? 3 : 1;
       check(
@@ -394,7 +406,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
         `typed final ${mode}`
       );
       renderer.setAmbientOcclusionSettings({ strength: 0.5 });
-      const mixed = await snapshot();
+      const mixed = await snapshot(true);
       check(
         maxDifference(
           mixed,
@@ -413,6 +425,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     renderer.setAmbientOcclusionSettings(defaults);
     await snapshot();
     const committed = renderer._defaultViewState.aoKey;
+    const aoRoleBeforeAbort = renderer._defaultViewState.ao.evidence().readIndex;
     renderer.setAmbientOcclusionSettings({ strength: 0.375, finalValuePower: 1.7 });
     const runtime = renderer.graphics.render_world.runtime(scene);
     const canPrepare = runtime.nativeMaterials.canPrepareFrame;
@@ -436,6 +449,10 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       aborted = true;
     }
     check(aborted && renderer._defaultViewState.aoKey === committed, "Abort committed desired AO content");
+    check(
+      renderer._defaultViewState.ao.evidence().readIndex === aoRoleBeforeAbort,
+      "AO aborted frame published history role"
+    );
     await snapshot();
     check(
       colorReset === true && renderer._defaultViewState.aoKey !== committed,
@@ -474,7 +491,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     await tick();
     let phase = (await read("scalar"))[3];
     check(
-      phase === 0,
+      phase === (renderer._defaultViewState.frameCount - 1) % 64,
       "Scalar AO must keep its spatial phase under Native reconstruction"
     );
     const phaseBeforeAbort = renderer.frame_count;
@@ -487,15 +504,18 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     }
     check(renderer.frame_count === phaseBeforeAbort, "Aborted temporal AO advanced submitted frame phase");
     await tick();
-    check((await read("scalar"))[3] === 0, "AO retry skipped the source noise phase");
+    check((await read("scalar"))[3] === phaseBeforeAbort % 64, "AO retry skipped the source noise phase");
     renderer.fsr3_enabled = false;
     await tick();
-    check((await read("scalar"))[3] === 0, "Bypass rotated AO without an accumulation consumer");
+    check(
+      (await read("scalar"))[3] === (renderer._defaultViewState.frameCount - 1) % 64,
+      "Bypass rotated AO without an accumulation consumer"
+    );
     renderer.fsr3_enabled = true;
     renderer.setResolutionScale(0.73);
     await tick();
     check(
-      (await read("scalar"))[3] === 0,
+      (await read("scalar"))[3] === (renderer._defaultViewState.frameCount - 1) % 64,
       "Upscale consumer lost the source noise phase"
     );
     renderer.setResolutionScale(1);
@@ -503,13 +523,40 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     renderer.render_debug_view = RenderDebugView.AmbientOcclusion;
     await snapshot();
     observations = false;
+    // Real dynamic occluder: move a rigid box away without clearing history.
+    // At the same submitted sample phase, compare warm reprojection with an
+    // independently cold AO history to detect residual shadows.
+    renderer.setAmbientOcclusionSettings(defaults);
+    for (let warm = 0; warm < 96; warm++) {
+      await tick();
+    }
+    const moving = meshes[1];
+    moving.setLocalMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2.5, 0, 0, 1]);
+    moving.updateMatrices();
+    for (let warm = 0; warm < 96; warm++) {
+      await tick();
+    }
+    const dynamicWarm = bytes(await read("scalar"));
+    const warmPhase = (renderer._defaultViewState.frameCount - 1) % 64;
+    while (renderer._defaultViewState.frameCount % 64 !== warmPhase) {
+      await tick();
+    }
+    renderer._defaultViewState.ao.invalidate();
+    await tick();
+    const dynamicCold = bytes(await read("scalar"));
+    const dynamicMeanError =
+      dynamicWarm.reduce((sum, value, i) => sum + Math.abs(value - dynamicCold[i]), 0) / dynamicWarm.length;
+    check(dynamicMeanError < 8, `Moved occluder left a persistent AO shadow: ${dynamicMeanError}`);
+    moving.setLocalMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    moving.updateMatrices();
+    renderer.invalidateTemporalHistory();
     renderer.resize(1920, 1080);
     placeCamera();
     const start = performance.now();
     await tick();
     const costMs = performance.now() - start;
     const costPasses = liveAo().map((pass) => pass.name);
-    check(costPasses.length === 5, `Default AO dispatch count is ${costPasses.length}`);
+    check(costPasses.length === 6, `Default AO dispatch count is ${costPasses.length}`);
     check(!costPasses.some((name) => name.includes("pack")), "Unused packed consumer survived");
     const costGraph = renderer._lastFrameGraph.compiled.graph;
     const liveWrites = new Set(
@@ -529,7 +576,13 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
           logicalBytes +=
             Math.max(1, descriptor.width >> mip) *
             Math.max(1, descriptor.height >> mip) *
-            (descriptor.format === "r8unorm" ? 1 : descriptor.format === "rgba32uint" ? 16 : 4);
+            (descriptor.format === "r8unorm"
+              ? 1
+              : descriptor.format === "r16float"
+                ? 2
+                : descriptor.format === "rgba32uint"
+                  ? 16
+                  : 4);
         }
       }
     }
@@ -537,8 +590,13 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       physicalTextures.size === 5,
       "V3 fast uses one depth chain, guide, raw, filter and full scalar output"
     );
-    const expectedBytes = 1920 * 1080 + (16 + 1 + 1) * 960 * 540 + (4 * 1920 * 1088 * 341) / 256;
+    const expectedBytes = 1920 * 1080 + (16 + 2 + 2) * 960 * 540 + (4 * 1920 * 1088 * 341) / 256;
     check(logicalBytes === expectedBytes, `AO V3 logical bytes ${logicalBytes} vs ${expectedBytes}`);
+    const aoHistoryBytes = renderer._defaultViewState.ao.evidence().allocatedBytes;
+    check(
+      aoHistoryBytes === 960 * 540 * 80 + 416,
+      "AO history capacity must include both roles and camera ABI"
+    );
     const memory = renderer.memoryEvidence();
     const accounting = renderer.graphics.resource_accounting.snapshot();
     check(
@@ -583,6 +641,47 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     buffers.clear();
     instrument();
     await snapshot();
+    renderer.setAmbientOcclusionSettings({ mode: "fast" });
+    await snapshot();
+    check(
+      renderer.temporalHistoryEvidence().ao.valid &&
+        renderer.temporalHistoryEvidence().ao.allocatedBytes === 96 * 64 * 80 + 416,
+      "Recovered device failed to create and publish fresh scalar AO history"
+    );
+    observations = false;
+    const secondaryTarget = device.createTexture({
+      size: [192, 128],
+      format: renderer._format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    });
+    const secondary = renderer.createView({ scene, camera, target: secondaryTarget });
+    const submitView = async (view) => {
+      const start = renderer.frame_count;
+      const deadline = performance.now() + 60_000;
+      while (renderer.frame_count === start && performance.now() < deadline) {
+        renderer.render(view);
+        await device.queue.onSubmittedWorkDone();
+        if (renderer.frame_count === start) await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      check(renderer.frame_count === start + 1, "Secondary AO View did not submit");
+    };
+    await submitView(secondary);
+    const secondaryState = renderer.viewStates.get(secondary);
+    check(
+      secondaryState.ao !== renderer._defaultViewState.ao && secondaryState.ao.evidence().valid,
+      "AO Views must publish independent history owners"
+    );
+    const secondaryFrames = secondaryState.frameCount;
+    observations = true;
+    await tick();
+    scalar = await read("scalar");
+    check(
+      scalar[3] === (renderer._defaultViewState.frameCount - 1) % 64 &&
+        secondaryState.frameCount === secondaryFrames,
+      "AO sampling phase advanced because another View rendered"
+    );
+    secondary.dispose();
+    secondaryTarget.destroy();
     const unlitScene = new Scene();
     const unlit = new StandardMaterial();
     unlit.is_unlit = true;
@@ -612,9 +711,11 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       abortRetry: true,
       defer: true,
       motion: true,
+      dynamicOccluderMeanErrorBytes: dynamicMeanError,
       oddResize: true,
       upscale: true,
       recovery: true,
+      independentViewHistory: true,
       intermediateViews,
       sourceNoiseConsumers: ["debug-fixed", "native", "abort-retry", "bypass-fixed", "upscale"],
       unlitEmpty: true,
@@ -622,6 +723,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
         output: [1920, 1080],
         dispatches: costPasses,
         logicalBytes,
+        aoHistoryBytes,
         registeredBytes: accounting.totalBytes,
         registeredPeakBytes: accounting.peakBytes,
         registeredRetiredBytes: accounting.retiredBytes,

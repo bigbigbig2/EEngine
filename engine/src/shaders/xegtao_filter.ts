@@ -3,7 +3,7 @@ import { XE_GTAO_PREP_UNIFORM_WGSL } from "../render/ao/XeGtaoPreparationAbi.js"
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { AO_PROFILES, type AmbientOcclusionMode } from "../render/ao/AmbientOcclusionSettings.js";
 
-const GUIDE = /* wgsl */ `
+export const XE_GTAO_GUIDE_WGSL = /* wgsl */ `
 fn xe_guide_normal(bits: u32) -> vec3f {
   return normalize(vec3f(f32(bits & 2047u) / 2047.0, f32((bits >> 11u) & 2047u) / 2047.0,
     f32(bits >> 22u) / 1023.0) * 2.0 - 1.0);
@@ -12,13 +12,27 @@ fn xe_guide_uv(guide: vec4u) -> vec2f {
   let pixel = vec2u(guide.x % u32(xe.viewport.x), guide.x / u32(xe.viewport.x));
   return (vec2f(pixel) + 0.5) * xe.viewport.zw;
 }
+fn xe_edge_connection(a: u32, b: u32, delta: vec2i) -> f32 {
+  let ea = vec4f(f32((a >> 6u) & 3u), f32((a >> 4u) & 3u),
+    f32((a >> 2u) & 3u), f32(a & 3u)) / 3.0;
+  let eb = vec4f(f32((b >> 6u) & 3u), f32((b >> 4u) & 3u),
+    f32((b >> 2u) & 3u), f32(b & 3u)) / 3.0;
+  var weight = 1.0;
+  if (delta.x < 0) { weight *= ea.x * eb.y; }
+  if (delta.x > 0) { weight *= ea.y * eb.x; }
+  if (delta.y < 0) { weight *= ea.z * eb.w; }
+  if (delta.y > 0) { weight *= ea.w * eb.z; }
+  return weight;
+}
 fn xe_plane_weight(a: vec3f, b: vec3f, normal: vec3f) -> f32 {
   let error = abs(dot(b - a, normal));
-  let tolerance = max(0.001 * xe.effect.x, a.z * 0.005);
+  let tolerance = max(0.002 * xe.effect.x, a.z * 0.002);
   if (error > tolerance * 4.0) {
     return 0.0;
   }
-  return exp(-error / max(tolerance, 1e-10));
+  let relative = error / max(tolerance, 1e-10);
+  let weight = max(0.0, 1.0 - relative * 0.25);
+  return weight * weight;
 }
 `;
 export function xeGtaoFilterWgsl(mode: AmbientOcclusionMode, resolve: boolean): string {
@@ -26,6 +40,7 @@ export function xeGtaoFilterWgsl(mode: AmbientOcclusionMode, resolve: boolean): 
   const load = profile.directional
     ? "xe_decode_directional(textureLoad(signal, pixel, 0).x)"
     : "vec4f(0.0, 0.0, 0.0, textureLoad(signal, pixel, 0).x)";
+  const outputFormat = resolve ? profile.format : profile.rawFormat;
   const store = profile.directional ? "vec4u(xe_encode_directional(value.w, direction))" : "vec4f(value.w)";
   const shared = resolve
     ? ""
@@ -45,29 +60,31 @@ var<workgroup> shared_guide: array<vec4u, 100>;
   if (source_depth > 0.0) {
     let z = xe_view_depth(source_depth);
     let position = xe_view_position((vec2f(full_pixel) + 0.5) * xe.viewport.zw, z);
-    ${
-      profile.directional
-        ? `let at = vec2i(full_pixel);
+    let at = vec2i(full_pixel);
     let hi = vec2i(xe.viewport.xy) - vec2i(1);
     let left = xe_view_depth(textureLoad(raw_depth, clamp(at + vec2i(-1, 0), vec2i(0), hi), 0));
     let right = xe_view_depth(textureLoad(raw_depth, clamp(at + vec2i(1, 0), vec2i(0), hi), 0));
     let top = xe_view_depth(textureLoad(raw_depth, clamp(at + vec2i(0, -1), vec2i(0), hi), 0));
     let bottom = xe_view_depth(textureLoad(raw_depth, clamp(at + vec2i(0, 1), vec2i(0), hi), 0));
-    let uv = (vec2f(full_pixel) + 0.5) * xe.viewport.zw;
-    let full_normal = xe_normal(position,
-      xe_view_position(uv - vec2f(xe.viewport.z, 0.0), left),
-      xe_view_position(uv + vec2f(xe.viewport.z, 0.0), right),
-      xe_view_position(uv - vec2f(0.0, xe.viewport.w), top),
-      xe_view_position(uv + vec2f(0.0, xe.viewport.w), bottom), xe_edges(z, left, right, top, bottom));
-    direction = full_normal;`
-        : ""
-    }
-    // Main representatives are the top-left full pixel of each rate cell.
-    // Their centers are rate*w + .5, not rate*(w + .5): avoid a quarter
-    // work-texel phase error that blurs contacts under reconstruction.
-    let coordinate = vec2f(full_pixel) / ${profile.rate}.0;
+    let full_edges = xe_edges(z, left, right, top, bottom);
+    // Select the continuous one-sided derivatives before taking a single
+    // cross product. Exact on a plane, edge preserving across depth jumps;
+    // no four per-pixel tangent normalizations or extra normal texture.
+    let center_uv = (vec2f(full_pixel) + 0.5) * xe.viewport.zw;
+    let dx = select(position - xe_view_position(center_uv - vec2f(xe.viewport.z, 0.0), left),
+      xe_view_position(center_uv + vec2f(xe.viewport.z, 0.0), right) - position, full_edges.y >= full_edges.x);
+    let dy = select(position - xe_view_position(center_uv - vec2f(0.0, xe.viewport.w), top),
+      xe_view_position(center_uv + vec2f(0.0, xe.viewport.w), bottom) - position, full_edges.w >= full_edges.z);
+    let cross_normal = cross(dx, dy);
+    let full_normal = cross_normal * inverseSqrt(max(dot(cross_normal, cross_normal), 1e-20));
+    ${profile.directional ? "direction = full_normal;" : ""}
+    // Scalar representatives follow the submitted four-phase cell offset;
+    // directional representatives use the preferred top-left source.
+    // Map full pixel centers to their actual source lattice before gathering.
+    let phase = u32(xe.effect.w) & 3u;
+    let offset = ${profile.directional ? "vec2f(0.0)" : "vec2f(f32(phase & 1u), f32(phase >> 1u))"};
+    let coordinate = (vec2f(full_pixel) - offset) / ${profile.rate}.0;
     let lower = vec2i(floor(coordinate));
-    let fraction = fract(coordinate);
     var total = vec4f(0.0);
     var weight_sum = 0.0;
     ${profile.directional ? "var fallback = vec3f(0.0, 0.0, -1.0);" : ""}
@@ -82,9 +99,21 @@ var<workgroup> shared_guide: array<vec4u, 100>;
       }
       let normal = xe_guide_normal(guide.z);
       let representative = xe_view_position(xe_guide_uv(guide), bitcast<f32>(guide.y));
-      let spatial = select(1.0 - fraction.x, fraction.x, (tap & 1u) != 0u) *
-        select(1.0 - fraction.y, fraction.y, (tap & 2u) != 0u);
-      let weight = spatial * xe_plane_weight(position, representative, normal)${profile.directional ? " * pow(max(dot(full_normal, normal), 0.0), 8.0)" : ""};
+      let source_xy = vec2f(f32(guide.x % u32(xe.viewport.x)), f32(guide.x / u32(xe.viewport.x)));
+      let distance = (source_xy - vec2f(full_pixel)) / ${profile.rate}.0;
+      let spatial = max(0.0, 1.0 - abs(distance.x)) * max(0.0, 1.0 - abs(distance.y));
+      let full_edge_bits = (u32(round(full_edges.x * 2.9)) << 6u) |
+        (u32(round(full_edges.y * 2.9)) << 4u) |
+        (u32(round(full_edges.z * 2.9)) << 2u) | u32(round(full_edges.w * 2.9));
+      let connection = xe_edge_connection(full_edge_bits, guide.w, vec2i(sign(distance)));
+      let normal_dot = max(dot(full_normal, normal), 0.0);
+      let normal2 = normal_dot * normal_dot;
+      let normal4 = normal2 * normal2;
+      let normal8 = normal4 * normal4;
+      let normal_weight = normal8 * normal8;
+      let target_plane = xe_plane_weight(position, representative, full_normal);
+      let source_plane = xe_plane_weight(representative, position, normal);
+      let weight = spatial * min(target_plane, source_plane) * normal_weight * mix(0.25, 1.0, connection);
       total += ${load} * weight;
       ${profile.directional ? "fallback += normal * weight;" : ""}
       weight_sum += weight;
@@ -94,7 +123,8 @@ var<workgroup> shared_guide: array<vec4u, 100>;
       ${profile.directional ? "direction = normalize(select(fallback, value.xyz, dot(value.xyz, value.xyz) > 1e-8));" : ""}
     }
   }
-  // Raw and all filters use normalized visibility. Strength is applied once.
+  ${!profile.directional ? "value.w = max(0.03, pow(clamp(value.w, 0.0, 1.0), xe.main.z));" : ""}
+  // Linear scalar accumulation precedes the contrast curve and strength.
   value.w = clamp(1.0 - xe.output_control.x * (1.0 - value.w), 0.0, 1.0);
   textureStore(output_ao, vec2i(full_pixel), ${store});
 `
@@ -131,8 +161,11 @@ var<workgroup> shared_guide: array<vec4u, 100>;
           let distance = vec2f(f32(x) - 1.0, f32(y) - 1.0);
           // Equal weights integrate the nine fixed scalar strata; geometry
           // qualification remains depth-plane/normal aware.
-          weight = ${mode === "fast" ? "1.0" : "exp(-0.5 * dot(distance, distance))"} *
-            xe_plane_weight(position, sample_position, normal) * pow(max(dot(normal, sample_normal), 0.0), 8.0);
+          weight = exp(-0.5 * dot(distance, distance)) *
+            min(xe_plane_weight(position, sample_position, normal),
+              xe_plane_weight(sample_position, position, sample_normal)) *
+            pow(max(dot(normal, sample_normal), 0.0), 16.0) *
+            xe_edge_connection(center_guide.w, guide.w, vec2i(i32(x) - 1, i32(y) - 1));
         }
         total += sample_value * weight;
         weight_sum += weight;
@@ -160,11 +193,11 @@ var<workgroup> shared_guide: array<vec4u, 100>;
   return /* wgsl */ `
 ${XE_GTAO_PREP_UNIFORM_WGSL}
 ${profile.directional ? XE_GTAO_DIRECTIONAL_WGSL : ""}
-${GUIDE}
-${profile.directional && resolve ? XE_GTAO_NORMAL_MATH_WGSL : ""}
+${XE_GTAO_GUIDE_WGSL}
+${resolve ? XE_GTAO_NORMAL_MATH_WGSL : ""}
 @group(0) @binding(1) var signal: texture_2d<${profile.directional ? "u32" : "f32"}>;
 @group(0) @binding(2) var guides: texture_2d<u32>;
-@group(0) @binding(3) var output_ao: texture_storage_2d<${profile.format}, write>;
+@group(0) @binding(3) var output_ao: texture_storage_2d<${outputFormat}, write>;
 ${resolve ? "@group(0) @binding(4) var raw_depth: texture_depth_2d;" : ""}
 ${shared}
 @compute @workgroup_size(8, 8)

@@ -687,6 +687,7 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     domain: "gpu",
     role: "instrumentation"
   },
+  { id: 244, owner: "XeGtaoTemporal", name: "XeGTAO/Temporal scalar", domain: "gpu", role: "production" },
   { id: 227, owner: "Command", name: "Complete command GPU span", domain: "gpu", role: "instrumentation" },
   ...["Initialize", "Prepare", "Find Missing", "Age", "Allocate", "Arguments",
     "Grid Clear", "Grid Count", "Grid Scan", "Grid Collect", "Grid Prefix", "Grid Merge", "Grid Scatter",

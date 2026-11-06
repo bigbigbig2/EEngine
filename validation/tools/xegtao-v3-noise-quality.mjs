@@ -38,7 +38,7 @@ try {
   });
   await p.evaluate(() => {
     const r = window.rendererDevTools.inspectRenderer();
-    r.setAmbientOcclusionSettings({ radiusMeters: 0.5, finalValuePower: 2.2 });
+    r.setAmbientOcclusionSettings({ radiusMeters: 2, finalValuePower: 2 });
     r.setFixedExposure(1);
     r.fsr3_enabled = true;
     r.temporal_jitter_enabled = true;

@@ -11,8 +11,10 @@ export const PANEL = {
         control("view", {
           choices: [
             { value: "none", label: "完整画面" },
-            { value: "ambient-occlusion", label: "AO · 单帧空间降噪" },
+            { value: "ambient-occlusion", label: "AO · 全率 Resolve" },
             { value: "ambient-occlusion-temporal", label: "AO · FSR3 时域重建" },
+            { value: "ao-spatial", label: "AO Spatial · 低率过滤后" },
+            { value: "ao-temporal", label: "AO Temporal · 独立历史" },
             { value: "ao-raw", label: "原始 AO（降噪前）" },
             { value: "ao-edges", label: "边缘连通性" },
             { value: "ao-normal", label: "AO 重建视空间法线" },

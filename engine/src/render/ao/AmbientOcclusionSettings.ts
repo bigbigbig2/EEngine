@@ -26,18 +26,36 @@ export const AO_PROFILES = Object.freeze({
     steps: 2,
     filters: 0,
     directional: false,
+    rawFormat: "r16float",
     format: "r8unorm"
   }),
-  fast: Object.freeze({ rate: 2, slices: 3, steps: 2, filters: 1, directional: false, format: "r8unorm" }),
+  fast: Object.freeze({
+    rate: 2,
+    slices: 3,
+    steps: 2,
+    filters: 1,
+    directional: false,
+    rawFormat: "r16float",
+    format: "r8unorm"
+  }),
   directional: Object.freeze({
     rate: 2,
     slices: 3,
     steps: 3,
     filters: 1,
     directional: true,
+    rawFormat: "r32uint",
     format: "r32uint"
   }),
-  reference: Object.freeze({ rate: 1, slices: 9, steps: 3, filters: 3, directional: true, format: "r32uint" })
+  reference: Object.freeze({
+    rate: 1,
+    slices: 9,
+    steps: 3,
+    filters: 3,
+    directional: true,
+    rawFormat: "r32uint",
+    format: "r32uint"
+  })
 } as const);
 export function ambientOcclusionConsumer(settings: AmbientOcclusionSettings): AmbientOcclusionConsumer {
   return !settings.enabled || settings.strength === 0

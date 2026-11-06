@@ -53,12 +53,15 @@ const definitions: Record<string, ControlDefinition> = {
       },
       {
         value: "ambient-occlusion",
-        label: "XeGTAO · 单帧空间降噪（无时域）"
+        label: "XeGTAO · Full Resolve（实际生产）"
       },
       {
         value: "ambient-occlusion-temporal",
         label: "XeGTAO · 经 FSR3 时域重建"
       },
+      { value: "ao-raw", label: "AO Raw" },
+      { value: "ao-spatial", label: "AO Spatial" },
+      { value: "ao-temporal", label: "AO Temporal History" },
       {
         value: "velocity",
         label: "Temporal motion (UV)"

@@ -6,6 +6,10 @@ verifies:
     - engine/src/render/ao
     - engine/src/shaders/xegtao_main.ts
     - engine/src/shaders/xegtao_filter.ts
+    - engine/src/shaders/xegtao_temporal.ts
+    - engine/tests/oracle/xegtao-temporal-gpu.mjs
+    - validation/tools/xegtao-v31-quality.mjs
+    - validation/tools/xegtao-v31-temporal-study.mjs
     - engine/src/shaders/native_surface.ts
     - engine/src/gpu/GpuNativeMaterialScene.ts
     - engine/src/render/program
@@ -134,3 +138,75 @@ Fast单次固定3×3 Filter把Gaussian center/axis/diagonal约1/.607/.368改为1
 
 
 最终完整Dungeon静态集中检查`clean-dungeon`：completed/sourceUnchanged=true，errors0，64帧AO mean.917609ms、完整GPU Span23.6635765ms、Submitted FPS42.1879（完整原模型/其他效果保持）；非锁频正式收益资格。20项相关合同与完整engine build、examples typecheck通过，`git diff --check`通过。当前本地5173正常提供最终源码。
+
+
+## 2026-11-06 · V3.1完整空间/独立时域重构
+
+新授权允许AO history；当前设计已整体重写为V3.1，本文之前的no-history/Latin结论仅记录当时事实。本轮基线`5f977cc0`，先连续完成A/B再集中GPU/场景验证，未在逐Pass开发期间反复跑Dungeon。
+
+### 根因与最终实现
+
+真实源码确认：Scalar3×3 Latin周期噪声固定为屏幕图案；等权Filter可压随机量却不能去有偏周期估计；ScalarResolve缺full normal资格、work edge未消费，2×2只有固定preferred表面；Main先power/R8量化；FSR3读的是已经带固定误差的finalAO或Native颜色，不是AO多样本历史。
+
+A块改Scalar为R16F linear Raw、PBRT FastOwen scrambled二维Sobol64提交帧序列、四帧轮换2×2 representative，保持half12tap。Main workGuide edge改为rate间距连接。B块新增View-local`XeGtaoTemporal`与shader，合法pre-Surface实例motion/完整lineage/世界plane/normal资格、四邻bilinear、mean/moment/count/clamp；最终顺序Raw→Temporal→一次3×3几何Filter→full Surface-Aware Resolve→Native。最后Resolve才一次power/floor+strength。没有新的Renderer、旧Fast桥接或Adaptive；三种手动档继续同体系。Raw/Temporal/Spatial/Resolve/FSR/最终颜色真实debug全部接通。
+
+第一次候选Filter→Temporal仍在大半径近景留污斑，实读平均history count30/32说明并非历史全丢；改为Raw先积累再空间过滤，count上限64/alpha1/64，局部3σ clipping并对大变化降到4有效样本。该候选后背板刷痕显著减少，不加第二遍Blur。Resolve初次硬edge乘法清空可信邻居产生细白线，改为geometry hard reject+edge软权重.25..1；保留薄/无同面信息时neutral，不跨层借AO。最后用连续一侧depth导数single-cross重建full normal、normal^16连续平方和有限支持平方plane核削减ALU；非同数值exp替换有明确几何上界，GPU边界fixture复核通过。
+
+### 生命周期、动态能力、容量
+
+Native Surface产生motion晚于AO，新增Temporal直接借VisibilityKey、GPU MeshletWork与published Instance current→previous affine，并复用Seed准备的current/previous camera。正常刚体/仿射运动准确；geometry generation/lifetime完整4×u32，单独plane/normal拒绝。dynamic_revision非零或motion invalid拒绝，不用camera-only冒称deformation支持。形变表面用本帧样本，有噪声限制；完整蒙皮history未实现。
+
+owner在View上，共享immutable PSO/布局；history/readIndex只随原command成功提交切换，abort/retry不跳相位/角色。内容key/reset/camera cut、scene/view切换、off/unlit/empty、resize/scale、device loss均接原事务，retire按last-use fence。完整internal extent进reuse，即使odd尺寸ceil-half相同也失效。收尾发现全局Renderer帧号与View私有history不一致，改为每View成功提交计数；真实交错View oracle通过，device recovery数值测试也相应改用View相位，原失败保留。新增history80B/workpixel双角色+416B camera：1080p41472416B=39.55MiB；Scalar transient23571840B（较V3 +1036800B），R8 Final不变。无额外frame submit/CPU读回work控制；Temporal新增一dispatch，8×8无LDS/atomics，Filter仍3200B+1barrier。
+
+### 集中正确性
+
+- engine完整build/build:test/typecheck、Dungeon build、examples/validation typecheck通过；24项相关合同通过，最后仅重跑受影响21项仍通过。新序列CPU检查64帧每维64 strata完整覆盖、空间无3pixel Latin周期。
+- `xegtao-sampling`103项通过，CPU独立PBRT scramble/Scalar线性Main、FP16读回、fixedFilter/odd Resolve与power一次输出，原byte tolerance不放宽。WeightedMip2/4storage、plane/step/slope/clear-hole与odd1×1等原覆盖保留。
+- `xegtao-temporal`8个真实GPU fixture通过：qualified/clamp、完整lifetime拒绝、disocclusion plane、normal、motion invalid、deformation拒绝、rigid translation、reset。无shader替换/CPU伪输出。
+- `ao-functionality`真实Renderer通过四mode格式/dispatch、strength一次、相同phase独立numeric/物理单位、三阶段debug、普通motion/odd resize/upscale、abort/defer/retry、off/unlit/empty、device loss与恢复后的Scalar重新分配、交错View独立相位/历史；新增history role abort不发布、容量41472416B精确断言、动态遮挡移走后96帧与同phase冷history均值差0B（该小fixture范围，不冒称所有动态无ghost）。
+- `sssr-production`30项通过，Scalar/Directions Base/Coat HDR response/baseline/min及SSSR finish合同不变。Native/VSM/SurfelGI光照数学无本轮改写。
+- 集中视觉host旧Fast18组、新Fast/Reference与中间产品27组；完整Dungeon86,875 authored triangles+playground，默认/内部同camera、radius2m/power2/strength1/1920×1080/原效果。客厅book同相机/同参数对照。旧独立worktree5f977cc0，生产不留旧链。最终截图组`quality-cost-final`；此前失败`quality-new/quality-final`及候选`quality-reordered`保留。
+
+原失败：Naga独立WASM未安装（无法运行离线静态CLI，真实WebGPU所有PSO编译已验证）、旧Oracle绑定R8而新rawR16、旧“debugphase0”断言、新host闭包漏传count、FrameProgram加MeshletWork依赖却漏expectation map。均原始log保存后局部修正。没有放宽必需断言、吞GPU异常或恢复旧production。与独立AO history冲突的旧phase/deterministic ABI表示已直接迁移，保留numeric/提交/恢复语义。
+
+### 质量、时间与ghosting观察
+
+同相机旧Fast→新Fast→当前Reference：Dungeon中央平地和墙根周期条纹显著减轻，木桶/箱体接地、墙柱底与台阶连接更连续，接触结构没有仅靠更宽Blur变平。客厅背板/层板的新Temporal→Spatial可见单帧noise被积累后减轻，full重建增加几何资格；薄书脊仍有缺口，FSR3只是最后颜色重建。Reference同样增强了公共Surface-Aware Resolve，因此是当前高质量对照，不是RT ground truth。
+
+局部屏幕ROI（8bit截图，不能作物理误差）：旧/新相对Reference RMSE：Dungeon木桶接地32.68→29.00，中央地砖19.63→17.70，墙根25.43→24.87；客厅背板29.51→23.78、下背板45.51→31.29、墙柱7.00→2.38，**书脊接触27.30→29.45反而退步**（最终cost版本`spatial-analysis.json`）。薄书脊和雕字边缘仍有neutral缺口/alias，不能宣称所有接触结构达标。高频并非全降低：接触ROI恢复边缘能量，高频接近Reference而非抹平。背板mean仍比Reference亮，12tap/horizon有限覆盖/Scalar方向性差异没有消失，不能称同Reference等质量。
+
+客厅Radius2/Power2、4096稀疏像素48次真实GPU观察、预热128帧：最终cost版本同新sampler但diagnostic bypass AO Temporal输出RMS.012099→生产.001704（约-85.9%）；AO自身full产品RMS.052086→.021921。慢移输出.032053、快移.060338包含真实视野变化，不能当纯noise；停止32帧.002012、快停.003480，无jitter.001930（`temporal-study-final/report.json`）。全部采集reset0/history有效；实际动态能力由GPUfixture及移动遮挡scene另外核对。新序列在冷/拒绝帧仍有噪声，不用降低radius/strength隐瞒。
+
+### 实际成本与未达目标
+
+同完整Dungeon串行旧A/新B（GTX1650Ti、Chrome156、1920×1080、radius2/power2，VSM/SSSR low-rate/FSR3/Atmosphere原效果保持；GI沿默认off）。每窗口64提交帧，Owner先逐帧sum再统计，不sum各Pass中位数。
+
+| run/视角 | Prep合计ms | Main | Temporal | Filter | Resolve | AO mean | Native | GPU Span | Submitted FPS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 旧V3 默认 | .149 | .308 | 0 | .289 | .417 | 1.163 | 6.858 | 26.893 | 37.24 |
+| 新V3.1 默认首轮 | .244 | .522 | .724 | .484 | 1.165 | 3.138 | 9.214 | 38.040 | 25.91 |
+| 旧V3 内部 | .122 | .294 | 0 | .262 | .400 | 1.078 | 8.131 | 29.349 | 34.21 |
+| 新V3.1 内部 | .159 | .421 | .637 | .387 | 1.014 | 2.620 | 10.412 | 37.568 | 26.60 |
+| 新V3.1 默认cost-final | .177 | .456 | .668 | .428 | 1.064 | 2.792 | 9.173 | 36.413 | 27.90 |
+
+不同热状态Native本身显著波动，因此不能把整帧差值全部归因AO，但新增阶段是真实成本。**1.5–2ms挑战未达到**，不能冒称不降FPS或性能提升。没有为该目标升18tap/关闭其他效果。最终高画质Reference/其他档成本边界由mode检查及图像记录，Reference长期正式PERF未跑；另有同宿主手动切档64帧补测（见下）。
+
+完整GPU登记live默认旧592658265B→新633613301B，增加40955036B≈39.06MiB（history+linear工作产品与共享pool alias共同结果），history owner精确41472416B另列，不能重复相加；稳定retired0。估算不含驱动heap/pipeline/物理resident。工具与raw报告在`.local/validation/xegtao-v31/`，不提交本机产物。
+
+未做raytraced Ground Truth（本轮没有可直接复用且不扩框架的离线场景/trace接口），未做跨GPU/浏览器资格和锁频长期正式PERF。新显露/极薄不同表面仍受单代表信息限制；形变history明确拒绝；快速移动可见有限重建噪声，未宣称全场景无ghost。已完成本轮功能、正确性、场景和成本闭环；平面条纹/污斑明显改善，但薄书脊接触对照退步且1.5–2ms预算未达，后续应只在同质量下进一步减少full Resolve与低率history带宽，不能恢复旧污斑实现。
+
+
+同宿主手动档补测 `manual-modes-delivery/report.json` 完整12窗口/errors0；每窗64 GPU帧、随后3s无采样FPS，半径2/power2、完整效果保持。以下为各档首次窗口，后续Fast返回窗口暴露热态波动，不能按采样次数宣称净收益：
+
+| 视角/手动档 | AO Owner ms | Native ms | GPU Span ms | FPS |
+| --- | --- | --- | --- | --- |
+| default/fast | 1.819 | 6.520 | 26.272 | 37.92 |
+| default/reference | 8.402 | 7.354 | 34.490 | 28.88 |
+| default/directional | 1.707 | 7.290 | 27.759 | 36.23 |
+| default/performance | 1.718 | 7.238 | 28.567 | 34.21 |
+| interior/fast | 2.172 | 8.883 | 31.994 | 25.16 |
+| interior/reference | 10.856 | 11.000 | 46.558 | 19.29 |
+| interior/directional | 2.442 | 11.364 | 40.065 | 24.97 |
+| interior/performance | 2.381 | 11.234 | 40.118 | 25.23 |
+
+默认Fast三个窗口Owner分别1.819/1.939/2.489ms；内部三个窗口2.172/2.619/2.843ms。1.5–2ms未稳定达到。原补测`manual-modes-final`在10窗后因开发宿主HMR使全局观察接口暂不可用而中断，保留该failure，没有冒称通过；静止源码后的完整重跑如上。

@@ -2721,6 +2721,22 @@ Native静态布局、FrameProgram、debug、生命周期与设置删除是Local 
 
 
 2026-11-06 空间画质修正：Intel horizon/Algorithm2/weighted mips不变；Scalar噪声改为本地固定work-grid正交Latin3×3，u=(x+y)%3、v=(x+2y)%3，九个组合在固定3×3窗口完整覆盖。此为明确Local sampling policy，不是Intel原R2或CACAO整个profile移植；已有Three.js固定revision的interleavedGradientNoise候选出现斜纹，未采纳。Fast固定Filter九个空间权重改1，plane/normal资格保留。Resolve以full_pixel/rate对齐preferred top-left代表表面，修正原cell-center映射的.25工作像素相位误差；invalid候选与fallback规则不变。CPU独立Main/Filter/Resolve oracle与生产GPU/SSSR/客厅时域已验证；不声称等同54tap参考档。
+
+
+### 2026-11-06 · XeGTAO V3.1 Scalar temporal reconstruction
+
+本条替代此前V3 Scalar Latin/no-history的当前适用范围，旧来源与结果保留原验证时点。
+
+| 固定来源与许可 | Source→本地owner/consumer | 保留与适配边界 |
+| --- | --- | --- |
+| Intel XeGTAO `a5b1686c7ea37788eeb3576b5be47f7c03db532c`，MIT | WeightedMip/Main horizon/normal→Preparation/Main→Temporal/Filter/Resolve | 复用完整weighted/falloff/双侧积分与Directional Algorithm2，不重写成SSAO；Scalar固定12tap仍保留。Scalar线性R16F、曲线后移/四相位代表/edge资格是明确Local profile变化，不再称原Intel完整Denoise |
+| PBRT-v4 `b0bdf461ba5dd6504b70ebf0932acc0fe7aa744f`，Apache2，`src/pbrt/util/lowdiscrepancy.h::FastOwenScrambler` | `xegtao_main::xe_scramble`→Scalar二维Sobol序列→低率AO history | 直接算术移植reverseBits、三个multiply-xor、seed/odd multiply与最终reverseBits；未引入PBRT框架。两维方向向量/像素seed/64帧窗口是Local固定采样映射。版权与完整license在`engine/src/render/ao/LICENSE-PBRT.txt`及shader头 |
+| Falcor `95b516307065216b67aa6700c27e3777b3ad3811`，BSD3，`Source/RenderPasses/SVGFPass/SVGFReproject.ps.slang::isReprjValid/loadPrevData/main`、`SVGFAtrous.ps.slang` | 研究→`xegtao_temporal`四邻qualified bilinear、count/moments、geometry rejection；Filter/Resolve | **Reference-only/Local reconstruction，不是完整SVGF移植**：不采用atrous多轮/illumination demodulation/3×3 history search。四邻逐tap资格/合法权重归一化/有限count思路保留；本地完整lineage、实例仿射motion、世界plane与3σ clamp是AO合同。没有拷贝Falcor源码表达，不提升整SVGF adoption |
+| 现有EEngine `primary_surface_motion`、Instance ABI9、NativeSeed camera事务 | 复用Visibility→MeshletWork→Instance previous_from_current与camera→AO pre-Surface Temporal | 同帧NativeSeed Surface输出太晚，绝不循环读。不是相机-only动态支持；affine准确、无previous vertices形变拒绝。Native/SSSR/FSR3公式未改 |
+
+PBRT真实源码与LICENSE、Falcor两个stage及许可均在本轮核对，下载原件/hash留`.local/xegtao-v31-sources`。CPU独立序列/Main和真实新生产GPU消费、history拒绝、生命周期已跑；物理真值/跨GPU资格未跑，不宣称这些完成。详细原失败/性能/质量限制只读[V3执行](../implementation/eengine-xegtao-v3-fixed-rate-execution-2026-11.md)。
+
+
 <a id="prepared-checkpoint-local"></a>
 ## 2026-11-05 Offline preparation checkpoint（Local工程修复）
 

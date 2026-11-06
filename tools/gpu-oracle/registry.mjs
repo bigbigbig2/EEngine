@@ -401,6 +401,14 @@ export const oracles = Object.freeze([
     description: "Looped PCF/bilinear and PCSS against an independent scalar patterned-atlas sampler."
   }),
   Object.freeze({
+    name: "xegtao-temporal",
+    file: "engine/tests/oracle/xegtao-temporal-gpu.mjs",
+    url: "/engine/tests/oracle/xegtao-temporal-gpu.mjs",
+    entry: "runXeGtaoTemporalGpu",
+    requiredFeatures: ["texture-formats-tier1"],
+    description: "Low-rate AO history geometry/identity/motion rejection, qualified reprojection and reset."
+  }),
+  Object.freeze({
     name: "xegtao-sampling",
     file: "engine/tests/oracle/xegtao-sampling-gpu.mjs",
     url: "/engine/tests/oracle/xegtao-sampling-gpu.mjs",

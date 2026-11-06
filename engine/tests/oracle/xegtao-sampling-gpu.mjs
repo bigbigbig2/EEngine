@@ -1,3 +1,4 @@
+import { decodeFloat16, encodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { XeGtaoMainPass } from "../../.test-dist/render/ao/XeGtaoMainPass.js";
 import { xeGtaoFilterWgsl } from "../../.test-dist/shaders/xegtao_filter.js";
 import { AO_PROFILES } from "../../.test-dist/render/ao/AmbientOcclusionSettings.js";
@@ -75,7 +76,8 @@ export async function runXeGtaoSamplingGpu(device) {
       entries: values.map((resource, binding) => ({ binding, resource }))
     });
   const read = async (encoder, tex, width, height) => {
-    const bpp = tex.format === "r32uint" ? 4 : tex.format === "rgba32uint" ? 16 : 1;
+    const bpp =
+      tex.format === "r32uint" ? 4 : tex.format === "rgba32uint" ? 16 : tex.format === "r16float" ? 2 : 1;
     const pitch = Math.ceil((width * bpp) / 256) * 256;
     const staging = buffer(
       "AO oracle readback",
@@ -89,7 +91,12 @@ export async function runXeGtaoSamplingGpu(device) {
       const flat = new Uint8Array(width * height * bpp);
       for (let y = 0; y < height; y++)
         flat.set(bytes.subarray(y * pitch, y * pitch + width * bpp), y * width * bpp);
-      const out = bpp === 4 ? new Uint32Array(flat.buffer) : flat;
+      const out =
+        bpp === 4
+          ? new Uint32Array(flat.buffer)
+          : bpp === 2
+            ? Float32Array.from(new Uint16Array(flat.buffer), decodeFloat16)
+            : flat;
       staging.unmap();
       return out;
     };
@@ -370,7 +377,7 @@ export async function runXeGtaoSamplingGpu(device) {
             workWidth = Math.ceil(width / profile.rate),
             workHeight = Math.ceil(height / profile.rate);
           const p = mainPipelines[mode];
-          const output = texture("V3 Main", workWidth, workHeight, profile.format);
+          const output = texture("V3 Main", workWidth, workHeight, profile.rawFormat);
           const guide = texture("V3 guide", workWidth, workHeight, "rgba32uint");
           const encoder = device.createCommandEncoder();
           const group = device.createBindGroup({
@@ -397,7 +404,11 @@ export async function runXeGtaoSamplingGpu(device) {
             rawDepth,
             mode
           });
-          const scalar = profile.directional ? Uint8Array.from(actual, (word) => word >>> 24) : actual;
+          const scalar = profile.directional
+            ? Uint8Array.from(actual, (word) => word >>> 24)
+            : Float32Array.from(actual, (v) => Math.round(v * 255));
+          if (!profile.directional)
+            expected.raw = Float32Array.from(expected.raw, (v) => Math.round(v * 255));
           const difference = byteDifference(scalar, expected.raw);
           if (difference.max > 1)
             failures.push(`V3 ${mode}/${width}x${height}/${kind}: ${JSON.stringify(difference)}`);
@@ -419,7 +430,7 @@ export async function runXeGtaoSamplingGpu(device) {
       const guideData = new Uint32Array(workWidth * workHeight * 4);
       const signalData = profile.directional
         ? new Uint32Array(workWidth * workHeight)
-        : new Uint8Array(workWidth * workHeight);
+        : new Uint16Array(workWidth * workHeight);
       const view = new DataView(new ArrayBuffer(4));
       for (let y = 0; y < workHeight; y++)
         for (let x = 0; x < workWidth; x++) {
@@ -438,7 +449,7 @@ export async function runXeGtaoSamplingGpu(device) {
           const visibility = (x + 2 * y + 1) / (workWidth + 2 * workHeight + 1);
           signalData[i] = profile.directional
             ? encodeDirectional(visibility, [0, 0, -1])
-            : Math.round(visibility * 255);
+            : encodeFloat16(visibility);
         }
       const guides = device.createTexture({
         size: [workWidth, workHeight],
@@ -450,10 +461,16 @@ export async function runXeGtaoSamplingGpu(device) {
         workWidth,
         workHeight
       ]);
-      const signal = texture("independent filter signal", workWidth, workHeight, profile.format, signalData);
+      const signal = texture(
+        "independent filter signal",
+        workWidth,
+        workHeight,
+        profile.rawFormat,
+        signalData
+      );
       if (profile.filters) {
         const p = await pipeline(xeGtaoFilterWgsl(mode, false), "main"),
-          output = texture("fixed filter out", workWidth, workHeight, profile.format);
+          output = texture("fixed filter out", workWidth, workHeight, profile.rawFormat);
         const encoder = device.createCommandEncoder();
         dispatch(
           encoder,
@@ -471,7 +488,8 @@ export async function runXeGtaoSamplingGpu(device) {
         device.queue.submit([encoder.finish()]);
         const actual = await decoded();
         let error = 0;
-        const vis = (i) => (profile.directional ? (signalData[i] >>> 24) / 255 : signalData[i] / 255);
+        const vis = (i) =>
+          profile.directional ? (signalData[i] >>> 24) / 255 : decodeFloat16(signalData[i]);
         for (let y = 0; y < workHeight; y++)
           for (let x = 0; x < workWidth; x++) {
             let total = 0,
@@ -482,12 +500,14 @@ export async function runXeGtaoSamplingGpu(device) {
                   sy = Math.max(0, Math.min(workHeight - 1, y + dy));
                 // Fixed planes are parallel: depth plane rejection is exact.
                 if (x < 2 !== sx < 2) continue;
-                const weight = mode === "fast" ? 1 : Math.exp(-0.5 * (dx * dx + dy * dy));
+                const weight = Math.exp(-0.5 * (dx * dx + dy * dy));
                 total += vis(sy * workWidth + sx) * weight;
                 weights += weight;
               }
             const expected = Math.round((total / weights) * 255),
-              value = profile.directional ? actual[y * workWidth + x] >>> 24 : actual[y * workWidth + x];
+              value = profile.directional
+                ? actual[y * workWidth + x] >>> 24
+                : Math.round(actual[y * workWidth + x] * 255);
             error = Math.max(error, Math.abs(value - expected));
           }
         if (error > 1) failures.push(`fixed filter ${mode}: ${error}`);
@@ -582,7 +602,7 @@ export async function runXeGtaoSamplingGpu(device) {
               total +=
                 (profile.directional
                   ? (signalData[sy * workWidth + sx] >>> 24) / 255
-                  : signalData[sy * workWidth + sx] / 255) * weight;
+                  : decodeFloat16(signalData[sy * workWidth + sx])) * weight;
               weights += weight;
             }
           const visibility =
@@ -591,7 +611,13 @@ export async function runXeGtaoSamplingGpu(device) {
               : weights > 1e-6
                 ? total / weights
                 : 1;
-          const expected = Math.round((1 - 0.375 * (1 - visibility)) * 255),
+          const expected = Math.round(
+              (1 -
+                0.375 *
+                  (1 -
+                    (profile.directional ? visibility : Math.max(0.03, visibility ** constants.data[18])))) *
+                255
+            ),
             value = profile.directional ? actual[y * width + x] >>> 24 : actual[y * width + x];
           error = Math.max(error, Math.abs(expected - value));
         }

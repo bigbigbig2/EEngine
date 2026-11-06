@@ -1,3 +1,4 @@
+import { XeGtaoTemporal } from "./ao/XeGtaoTemporal.js";
 import { FinalPixelLightingPublication } from "./lighting/FinalPixelLightingPublication.js";
 import { LocalLightWorkGenerator } from "./lighting/LocalLightWorkGenerator.js";
 import { PerspectiveCamera } from "../camera/PerspectiveCamera.js";
@@ -30,6 +31,7 @@ export class ViewRenderState {
   readonly radiometry = new RadiometryRuntime();
   readonly targets = new RenderTargets();
   readonly seed: NativeTemporalSeed;
+  readonly ao: XeGtaoTemporal;
   readonly exposure: GpuRadiometryPass;
   readonly fsr3: Fsr3UpscalerRuntime;
   readonly surface: NativeSurface;
@@ -77,6 +79,7 @@ export class ViewRenderState {
   ) {
     const device = graphics.device!;
     this.accounting = graphics.resource_accounting;
+    this.ao = new XeGtaoTemporal(device, graphics.resource_accounting, programs?.ao);
     this.seed = new NativeTemporalSeed(device, graphics.resource_accounting, programs?.seed);
     this.exposure = new GpuRadiometryPass(
       device,
@@ -97,6 +100,7 @@ export class ViewRenderState {
     this.temporal.invalidate();
     this.fsr3.invalidate();
     this.seed.invalidate();
+    this.ao.invalidate();
   }
 
   trackOutput(texture: GPUTexture): void {
@@ -134,6 +138,7 @@ export class ViewRenderState {
     this.stopped = true;
     this.fsr3.destroy();
     this.seed.destroy();
+    this.ao.destroy();
     this.surface.destroy();
     this.exposure.destroy();
     this.lighting.destroy();

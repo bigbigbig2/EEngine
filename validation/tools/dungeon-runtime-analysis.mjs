@@ -310,6 +310,10 @@ try {
     await page.evaluate((reflectionResolution) => window.rendererDevTools.setEffects({ reflectionResolution }),
       option("reflection-resolution"));
   }
+  if (option("ao-radius", null)) {
+    await page.evaluate(({radius,power}) => window.rendererDevTools.inspectRenderer().setAmbientOcclusionSettings({radiusMeters:radius,finalValuePower:power}),
+      {radius:Number(option("ao-radius")),power:Number(option("ao-power","2"))});
+  }
   report.loaded = await page.evaluate(() => window.rendererDevTools.report());
   assert.equal(report.loaded.failure, null);
   assert.equal(report.loaded.fixture, false);
