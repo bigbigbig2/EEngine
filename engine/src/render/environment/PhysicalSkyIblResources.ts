@@ -1,16 +1,18 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { cloudEntries, type CloudSelection } from "./CloudResources.js";
+import { physicalSkyRadianceWgsl } from "../../shaders/physical_sky_ibl.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { AtmosphereLutName } from "./AtmosphereLutResources.js";
 import {
   PHYSICAL_SKY_DFG_WGSL,
   PHYSICAL_SKY_MIP_WGSL,
   PHYSICAL_SKY_PREFILTER_WGSL,
-  PHYSICAL_SKY_RADIANCE_WGSL
+  PHYSICAL_SKY_RADIANCE_WGSL,
 } from "../../shaders/physical_sky_ibl.js";
 import type { PhysicalEnvironmentSnapshot } from "./PhysicalEnvironmentState.js";
 import {
   ENVIRONMENT_PREFILTER_WGSL,
-  ENVIRONMENT_DIFFUSE_SAMPLE_COUNT
+  ENVIRONMENT_DIFFUSE_SAMPLE_COUNT,
 } from "../../shaders/environment_prefilter.js";
 
 const SKY_RESOLUTION = 128;
@@ -63,13 +65,14 @@ export class PhysicalSkyIblResources {
         this.mipPipeline,
         this.prefilterPipeline,
         this.dfgPipeline,
-        this.diffusePipeline
-      ].map((pipeline) => pipeline.prepare())
+        this.diffusePipeline,
+      ].map((pipeline) => pipeline.prepare()),
     );
   }
 
   readonly sampler: GPUSampler;
   private readonly radiancePipeline: PreparedComputePipeline;
+  private readonly cloudRadiancePipeline: PreparedComputePipeline;
   private readonly mipPipeline: PreparedComputePipeline;
   private readonly prefilterPipeline: PreparedComputePipeline;
   private readonly dfgPipeline: PreparedComputePipeline;
@@ -103,7 +106,7 @@ export class PhysicalSkyIblResources {
       magFilter: "linear",
       mipmapFilter: "nearest",
       addressModeU: "clamp-to-edge",
-      addressModeV: "clamp-to-edge"
+      addressModeV: "clamp-to-edge",
     });
     const pipeline = (label: string, code: string, entryPoint: string): PreparedComputePipeline =>
       new PreparedComputePipeline(device, {
@@ -111,21 +114,26 @@ export class PhysicalSkyIblResources {
         layout: "auto",
         compute: {
           module: device.createShaderModule({ label, code }),
-          entryPoint
-        }
+          entryPoint,
+        },
       });
     this.radiancePipeline = pipeline("PhysicalSkyIBL/radiance", PHYSICAL_SKY_RADIANCE_WGSL, "radiance");
+    this.cloudRadiancePipeline = pipeline(
+      "PhysicalSkyIBL/cloud radiance",
+      physicalSkyRadianceWgsl(true),
+      "radiance",
+    );
     this.mipPipeline = pipeline("PhysicalSkyIBL/source mips", PHYSICAL_SKY_MIP_WGSL, "downsample");
     this.prefilterPipeline = pipeline(
       "PhysicalSkyIBL/GGX prefilter",
       PHYSICAL_SKY_PREFILTER_WGSL,
-      "prefilter"
+      "prefilter",
     );
     this.dfgPipeline = pipeline("PhysicalSkyIBL/DFG", PHYSICAL_SKY_DFG_WGSL, "dfg");
     this.diffusePipeline = pipeline(
       "PhysicalSkyIBL/diffuse convolution",
       ENVIRONMENT_PREFILTER_WGSL,
-      "convolve_diffuse"
+      "convolve_diffuse",
     );
     let dfg = dfgByDevice.get(device);
     if (!dfg) {
@@ -133,7 +141,7 @@ export class PhysicalSkyIblResources {
         label: "PhysicalSkyIBL/DFG",
         size: [DFG_RESOLUTION, DFG_RESOLUTION],
         format: "rgba16float",
-        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
       });
       dfg = { texture, view: texture.createView(), users: 0, ready: false, recorded: new WeakSet() };
       dfgByDevice.set(device, dfg);
@@ -156,7 +164,7 @@ export class PhysicalSkyIblResources {
       radiance: selected.radiance,
       specular: selected.specular,
       diffuse: selected.diffuse,
-      dfg: this.dfgView
+      dfg: this.dfgView,
     });
   }
   get specularTexture(): GPUTexture {
@@ -170,7 +178,8 @@ export class PhysicalSkyIblResources {
     luts: Readonly<Record<AtmosphereLutName, GPUTextureView>>,
     lutSampler: GPUSampler,
     snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
-    cameraPosition: readonly [number, number, number]
+    cameraPosition: readonly [number, number, number],
+    clouds: CloudSelection | null = null,
   ): PhysicalSkyIblSelection {
     if (this.destroyed) {
       throw new Error("Physical sky IBL resources are destroyed");
@@ -179,17 +188,17 @@ export class PhysicalSkyIblResources {
       ...snapshot.sunDirectionWorld,
       snapshot.skyLuminanceScale,
       ...cameraPosition,
-      snapshot.worldToUnit
+      snapshot.worldToUnit,
     ]);
     // Match every bit of the actual producer uniform, including signed zero.
     // LUT resource identity also separates pending replacements and device epochs.
-    const key = `${snapshot.lutGeneration}:${new Uint32Array(probeData.buffer).join(",")}`;
+    const key = `${snapshot.lutGeneration}:${new Uint32Array(probeData.buffer).join(",")}:${clouds?.key ?? "clear"}`;
     const lutViews = [luts.transmittance, luts.scattering, luts.higherOrderScattering];
     const existing = [...this.pending, ...this.cached].find(
       (set) =>
         set.key === key &&
         set.lutSampler === lutSampler &&
-        set.lutViews.every((view, index) => view === lutViews[index])
+        set.lutViews.every((view, index) => view === lutViews[index]),
     );
     if (existing !== undefined) {
       // Immutable completed-or-queue-ordered output: no upload or dispatch.
@@ -212,10 +221,10 @@ export class PhysicalSkyIblResources {
         label,
         size: Math.max(16, data.byteLength),
         usage: GPUBufferUsage.UNIFORM,
-        mappedAtCreation: true
+        mappedAtCreation: true,
       });
       new Uint8Array(buffer.getMappedRange()).set(
-        new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
       );
       buffer.unmap();
       set.temporary.push(buffer);
@@ -225,12 +234,12 @@ export class PhysicalSkyIblResources {
       label: string,
       pipeline: PreparedComputePipeline,
       resources: readonly GPUBindingResource[],
-      size: number
+      size: number,
     ): void => {
       const group = this.device.createBindGroup({
         label,
         layout: pipeline.requirePrepared().getBindGroupLayout(0),
-        entries: resources.map((resource, binding) => ({ binding, resource }))
+        entries: resources.map((resource, binding) => ({ binding, resource })),
       });
       const pass = beginNativeComputePass(encoder, 136, { label });
       pass.setPipeline(pipeline.requirePrepared());
@@ -241,26 +250,27 @@ export class PhysicalSkyIblResources {
     const probe = uniform("PhysicalSkyIBL/probe", probeData);
     dispatch(
       "PhysicalSkyIBL/sky radiance",
-      this.radiancePipeline,
+      clouds ? this.cloudRadiancePipeline : this.radiancePipeline,
       [
         { buffer: probe },
         luts.transmittance,
         luts.scattering,
         luts.higherOrderScattering,
         lutSampler,
-        set.source.createView({ baseMipLevel: 0, mipLevelCount: 1 })
+        set.source.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
+        ...(clouds ? cloudEntries(clouds, 6).map((entry) => entry.resource) : []),
       ],
-      SKY_RESOLUTION
+      SKY_RESOLUTION,
     );
     const diffuseParams = uniform(
       "PhysicalSkyIBL/diffuse parameters",
-      new Uint32Array([0, ENVIRONMENT_DIFFUSE_SAMPLE_COUNT, SKY_RESOLUTION, 0])
+      new Uint32Array([0, ENVIRONMENT_DIFFUSE_SAMPLE_COUNT, SKY_RESOLUTION, 0]),
     );
     dispatch(
       "PhysicalSkyIBL/diffuse convolution",
       this.diffusePipeline,
       [{ buffer: diffuseParams }, set.source.createView({ baseMipLevel: 0, mipLevelCount: 1 }), set.diffuse],
-      32
+      32,
     );
     for (let mip = 1; mip < SKY_MIP_COUNT; mip++) {
       dispatch(
@@ -270,9 +280,9 @@ export class PhysicalSkyIblResources {
           // Bind a disjoint source subresource. Sampling an all-mips view while
           // storing another mip of the same texture is an invalid WebGPU scope.
           set.source.createView({ baseMipLevel: mip - 1, mipLevelCount: 1 }),
-          set.source.createView({ baseMipLevel: mip, mipLevelCount: 1 })
+          set.source.createView({ baseMipLevel: mip, mipLevelCount: 1 }),
         ],
-        SKY_RESOLUTION >> mip
+        SKY_RESOLUTION >> mip,
       );
     }
     for (let mip = 0; mip < SKY_MIP_COUNT; mip++) {
@@ -292,9 +302,9 @@ export class PhysicalSkyIblResources {
         [
           { buffer },
           set.source.createView(),
-          set.filtered.createView({ baseMipLevel: mip, mipLevelCount: 1 })
+          set.filtered.createView({ baseMipLevel: mip, mipLevelCount: 1 }),
         ],
-        SKY_RESOLUTION >> mip
+        SKY_RESOLUTION >> mip,
       );
     }
     if (!this.dfg.ready && !this.dfg.recorded.has(encoder)) {
@@ -302,6 +312,10 @@ export class PhysicalSkyIblResources {
       this.dfg.recorded.add(encoder);
     }
     return this.selection(set);
+  }
+
+  async prepareCloudPipelines(): Promise<void> {
+    await this.cloudRadiancePipeline.prepare();
   }
 
   commit(done: Promise<unknown>): void {
@@ -393,10 +407,10 @@ export class PhysicalSkyIblResources {
         radiance: set.radiance,
         specular: set.specular,
         diffuse: set.diffuse,
-        dfg: this.dfgView
+        dfg: this.dfgView,
       }),
       specularTexture: set.filtered,
-      sampler: this.sampler
+      sampler: this.sampler,
     });
   }
 
@@ -408,7 +422,7 @@ export class PhysicalSkyIblResources {
         size: [SKY_RESOLUTION, SKY_RESOLUTION],
         mipLevelCount: SKY_MIP_COUNT,
         format: "rgba16float",
-        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
       });
       allocated.push(texture);
       return texture;
@@ -420,7 +434,7 @@ export class PhysicalSkyIblResources {
         label: "PhysicalSkyIBL/diffuse irradiance",
         size: [32, 32],
         format: "rgba16float",
-        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
       });
       allocated.push(diffuseTexture);
       return {
@@ -434,7 +448,7 @@ export class PhysicalSkyIblResources {
         diffuseTexture,
         diffuse: diffuseTexture.createView(),
         temporary: [],
-        destroyed: false
+        destroyed: false,
       };
     } catch (error) {
       allocated.forEach((texture) => texture.destroy());

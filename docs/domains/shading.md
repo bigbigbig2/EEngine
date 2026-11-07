@@ -142,3 +142,10 @@ FrameProgram唯一`surfel-gi` stage发布rgba16float、linear Rec709、unexposed
 ## Native Forward Transparency
 
 BLEND由`NativeTransparency`消费最终GPU MeshletWork独立route，硬件fragment使用与Native Surface共享的material/PBR/IBL/VSM数学，经一次partition、两遍透明raster输出四近层packed storage + Near RGBA16F + FP32 weighted tail/总Reveal（完整算法见联合设计§5）。透明不写winner/主depth/HZB/SSSR receiver，不消费opaque屏幕AO/GI；Local/VSM需求在其原producer中合并透明source meshlet bounds。VT使用同全局反馈owner，最后writer后finalize。唯一`EnvironmentResolvePass`完成空气后与OIT合成，并写FSR实际使用的reactive/T&C；opaque motion/depth保持配对。含BLEND的Geometry Product通过原activation固定完整group页，缺预算拒绝准入。资源/成本与实际验证范围只读[联合设计](../design/transparency-environment-final-design.md)和[执行记录M2](../implementation/transparency-environment-execution-plan.md#2026-11-07--m2-实施结果)。
+
+
+### Weather / Cloud当前生产链（2026-11-08）
+
+`Scene.physical_environment.weather`为显式输入，绝对时间只由用户推进。World `CloudResources`持Takram固定noise/field、3cascade256²分层太阳tau节点，current与10Hz IBL snapshot按相容time/anchor分别生产；太阳图与几何VSM相乘。`PhysicalSkyIblResources`一次完整捕获/卷积所有方向mip，View tick内保持自身实际capture anchor，cut/source/sun/weather变化换代，未曝光资源不串View曝光。
+
+View `CloudDemand`消费最终GPU work保守bounds和最远receiver，`CloudView`发布half-grid联合air/cloud光学、opaque终点及32checkpoint完整ray页。页满走同内核完整query；hit及overflow demand区域不混旧history。`CloudTemporal`只持cloud光学，camera+wind重投影/variance clip/revision和终点拒绝，submit才切role。Native transparent按自身z消费prefix，SSSR hit沿反射线段查询，miss用cloud IBL；唯一Resolve复用opaque终点并输出FinalHDR/FSR masks。来源、误差和未完成资格见[执行记录](../implementation/transparency-environment-execution-plan.md#2026-11-08--m3-实施与集中验证)，不声称任意整屏多层miss已具备目标性能或完整donor/AAA资格。

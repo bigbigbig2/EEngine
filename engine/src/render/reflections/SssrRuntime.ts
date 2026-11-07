@@ -1,3 +1,4 @@
+import { cloudLayoutEntries, cloudEntries } from "../environment/CloudResources.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -5,7 +6,7 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import {
   estimateTextureBytes,
   type ResourceAccounting,
-  type ResourceHandle
+  type ResourceHandle,
 } from "../../gpu/ResourceAccounting.js";
 import { sssrClassifyWgsl } from "../../shaders/sssr_classify.js";
 import { SSSR_INTERSECT_WGSL, sssrIntersectWgsl } from "../../shaders/sssr_intersect.js";
@@ -17,7 +18,7 @@ import {
   SSSR_DEPTH_COPY_WGSL,
   SSSR_DEPTH_REDUCE_WGSL,
   SSSR_BLUE_NOISE_WGSL,
-  SSSR_INDIRECT_WGSL
+  SSSR_INDIRECT_WGSL,
 } from "../../shaders/sssr_prepare.js";
 import { loadSssrNoiseTables } from "./SssrNoiseData.js";
 import {
@@ -30,12 +31,12 @@ import {
   type SssrLobeCount,
   type SssrDiagnosticMode,
   type SssrSignalCaptureMode,
-  type SssrMemorySettings
+  type SssrMemorySettings,
 } from "./SssrAbi.js";
 import {
   resolveScreenSpaceReflectionsSettings,
   screenSpaceReflectionsHistoryKey,
-  type ScreenSpaceReflectionsSettings
+  type ScreenSpaceReflectionsSettings,
 } from "./ScreenSpaceReflectionsSettings.js";
 
 export interface SssrCamera {
@@ -92,6 +93,7 @@ type Stage =
   | "noise"
   | "args"
   | "classify"
+  | "intersectCloud"
   | "intersectAir"
   | "intersect"
   | "workPrepare"
@@ -182,7 +184,7 @@ export class SssrRuntime {
     tables: ArrayBuffer,
     memory: SssrMemorySettings,
     programs?: SssrPrograms,
-    private readonly accounting?: ResourceAccounting
+    private readonly accounting?: ResourceAccounting,
   ) {
     this.stageLayouts = programs?.stages ?? new Map();
     if (programs) {
@@ -207,13 +209,13 @@ export class SssrRuntime {
           storage(3, false),
           storage(4, false),
           storage(5, false),
-          sampled(6, "uint")
-        ]
+          sampled(6, "uint"),
+        ],
       });
     this.noiseTables = device.createBuffer({
       label: "SSSR/pinned Sobol and scrambling",
       size: tables.byteLength,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this.track(this.noiseTables, "buffer", tables.byteLength);
     device.queue.writeBuffer(this.noiseTables, 0, tables);
@@ -222,13 +224,13 @@ export class SssrRuntime {
       label: "SSSR/128x128 blue noise",
       size: [128, 128],
       format: "rg8unorm",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
     this.track(this.noise, "texture", 128 * 128 * 2);
     this.dummyDiagnostic = device.createBuffer({
       label: "SSSR/no diagnostic consumer",
       size: 4,
-      usage: GPUBufferUsage.STORAGE
+      usage: GPUBufferUsage.STORAGE,
     });
     this.track(this.dummyDiagnostic, "buffer", 4);
   }
@@ -236,7 +238,7 @@ export class SssrRuntime {
   static async create(
     device: GPUDevice,
     memory: SssrMemorySettings = {},
-    accounting?: ResourceAccounting
+    accounting?: ResourceAccounting,
   ): Promise<SssrRuntime> {
     // Preflight the complete profile BEFORE allocating even device-local tables.
     planSssrCapacity(1, 1, device.limits, memory);
@@ -250,14 +252,14 @@ export class SssrRuntime {
       tables,
       memory,
       existing ? await existing : undefined,
-      accounting
+      accounting,
     );
     let programs = existing;
     if (!programs) {
       programs = runtime.initializePipelines().then(() => ({
         commonLayout: runtime.commonLayout,
         stages: runtime.stageLayouts,
-        pipelines: runtime.pipelines
+        pipelines: runtime.pipelines,
       }));
       programsByDevice.set(device, programs);
       void programs.catch(() => {
@@ -282,7 +284,7 @@ export class SssrRuntime {
         "depthReduce",
         SSSR_DEPTH_REDUCE_WGSL,
         [sampled(0, "unfilterable-float"), output(1, "r32float")],
-        false
+        false,
       ],
       ["noise", SSSR_BLUE_NOISE_WGSL, [uniform(0), storage(1, false), output(2, "rg8unorm")], false],
       ["args", SSSR_INDIRECT_WGSL, [uniform(0), storage(1, false), storage(2, true)], false],
@@ -294,9 +296,9 @@ export class SssrRuntime {
           storage(1, false),
           sampled(2, "unfilterable-float"),
           sampled(3, "uint"),
-          storage(4, true)
+          storage(4, true),
         ],
-        false
+        false,
       ],
       [
         "classify",
@@ -306,9 +308,9 @@ export class SssrRuntime {
           storage(1, true),
           output(2, "rgba16float"),
           output(3, "r32float"),
-          storage(4, true)
+          storage(4, true),
         ],
-        true
+        true,
       ],
       [
         "intersect",
@@ -321,9 +323,9 @@ export class SssrRuntime {
           sampled(4),
           output(5, "rgba16float"),
           output(6, "r32float"),
-          storage(7, true)
+          storage(7, true),
         ],
-        true
+        true,
       ],
       [
         "intersectAir",
@@ -341,9 +343,30 @@ export class SssrRuntime {
           sampled(9),
           sampled(10, "float", "3d"),
           sampled(11, "float", "3d"),
-          { binding: 12, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
+          { binding: 12, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
         ],
-        true
+        true,
+      ],
+      [
+        "intersectCloud",
+        sssrIntersectWgsl(true, true),
+        [
+          storage(0, false),
+          storage(1, false),
+          sampled(2),
+          sampled(3),
+          sampled(4),
+          output(5, "rgba16float"),
+          output(6, "r32float"),
+          storage(7, true),
+          uniform(8),
+          sampled(9),
+          sampled(10, "float", "3d"),
+          sampled(11, "float", "3d"),
+          { binding: 12, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+          ...cloudLayoutEntries(13, 4),
+        ],
+        true,
       ],
       [
         "temporal",
@@ -359,39 +382,39 @@ export class SssrRuntime {
           sampled(7, "uint"),
           output(8, "rgba16float"),
           output(9, "rgba16float"),
-          storage(10, true)
+          storage(10, true),
         ],
-        true
+        true,
       ],
       ["spatial", SSSR_SPATIAL_WGSL, [sampled(0), sampled(1), output(2, "rgba16float")], true],
       [
         "finish",
         SSSR_FINISH_WGSL,
         [sampled(0), sampled(1), sampled(2), output(3, "rgba16float"), sampled(4, "uint")],
-        true
-      ]
+        true,
+      ],
     ];
     const entries = await Promise.all(
       definitions.map(async ([stage, code, bindings, common]) => {
         const layout = this.device.createBindGroupLayout({
           label: `SSSR/${stage} products`,
-          entries: bindings
+          entries: bindings,
         });
         this.stageLayouts.set(stage, layout);
         const pipeline = await PipelineCompilationQueue.forDevice(this.device).run(() =>
           this.device.createComputePipelineAsync({
             label: `SSSR/${stage}`,
             layout: this.device.createPipelineLayout({
-              bindGroupLayouts: common ? [this.commonLayout, layout] : [layout]
+              bindGroupLayouts: common ? [this.commonLayout, layout] : [layout],
             }),
             compute: {
               module: this.device.createShaderModule({ label: `SSSR/${stage}`, code }),
-              entryPoint: "main"
-            }
-          })
+              entryPoint: "main",
+            },
+          }),
         );
         return [stage, pipeline] as const;
-      })
+      }),
     );
     this.pipelines = Object.fromEntries(entries) as Record<Stage, GPUComputePipeline>;
   }
@@ -404,7 +427,7 @@ export class SssrRuntime {
     diagnostic = false,
     lobeCount: SssrLobeCount = 2,
     signalCapture = false,
-    reflectionResolution: ScreenSpaceReflectionsSettings["reflectionResolution"] = "low-rate"
+    reflectionResolution: ScreenSpaceReflectionsSettings["reflectionResolution"] = "low-rate",
   ): boolean {
     this.assertLive();
     const capacity = planSssrCapacity(
@@ -415,7 +438,7 @@ export class SssrRuntime {
       diagnostic,
       lobeCount,
       signalCapture,
-      reflectionResolution
+      reflectionResolution,
     );
     const debugBytes = (diagnostic ? 4 * capacity.pixels : 0) + (signalCapture ? 8 * capacity.workPixels : 0);
     const active = this.active;
@@ -450,7 +473,7 @@ export class SssrRuntime {
       input.diagnostic !== undefined,
       input.lobeCount,
       input.capture !== undefined,
-      settings.reflectionResolution
+      settings.reflectionResolution,
     );
     this.validateInputs(input, capacity);
     const debugBytes =
@@ -489,7 +512,7 @@ export class SssrRuntime {
       historyValid,
       historyKey,
       encoded: false,
-      attached: false
+      attached: false,
     };
     this.pending = pending;
     this.pendingViewProjection.set(input.camera.viewProjection);
@@ -508,7 +531,7 @@ export class SssrRuntime {
       [input.seed, "rgba32float"],
       [input.response, "rgba8unorm"],
       [input.identity, "rgba32uint"],
-      [input.previousIdentity, "rgba32uint"]
+      [input.previousIdentity, "rgba32uint"],
     ];
     for (const [texture, format] of textures) {
       if (
@@ -540,7 +563,7 @@ export class SssrRuntime {
     for (const [buffer, bytes] of [
       [input.receivers, capacity.receiverBytes],
       [input.currentExposure, 4],
-      [input.previousExposure, 4]
+      [input.previousExposure, 4],
     ] as const) {
       if (buffer.size < bytes || (buffer.usage & GPUBufferUsage.STORAGE) === 0) {
         throw new RangeError("SSSR borrowed buffer has insufficient size/usage");
@@ -557,7 +580,7 @@ export class SssrRuntime {
           "history-acceptance",
           "sampling",
           "reprojection-reason",
-          "endpoint-length"
+          "endpoint-length",
         ].includes(input.diagnostic.mode))
     ) {
       throw new RangeError("SSSR diagnostic consumer must supply a full 4P buffer and valid mode/lobe");
@@ -581,7 +604,7 @@ export class SssrRuntime {
           (GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING))
     ) {
       throw new RangeError(
-        "SSSR signal capture requires a distinct complete writable texture and a demanded lobe"
+        "SSSR signal capture requires a distinct complete writable texture and a demanded lobe",
       );
     }
     for (const key of [
@@ -590,7 +613,7 @@ export class SssrRuntime {
       "view",
       "inverseView",
       "inverseViewProjection",
-      "viewProjection"
+      "viewProjection",
     ] as const) {
       const matrix = input.camera[key];
       if (!matrix) {
@@ -618,9 +641,9 @@ export class SssrRuntime {
         input.settings.maxRoughness ** 2,
         input.settings.thicknessMeters / input.settings.metersPerWorldUnit,
         input.settings.temporalStability,
-        input.settings.strength
+        input.settings.strength,
       ],
-      4
+      4,
     );
     uints.set(
       [
@@ -637,18 +660,18 @@ export class SssrRuntime {
                 : input.diagnostic.mode === "reprojection-reason"
                   ? 4
                   : 5
-          : 0
+          : 0,
       ],
-      8
+      8,
     );
     uints.set(
       [
         set.capacity.tilesX,
         this.device.limits.maxComputeWorkgroupsPerDimension,
         128,
-        input.diagnostic?.lobe ?? 0
+        input.diagnostic?.lobe ?? 0,
       ],
-      12
+      12,
     );
     floats.set([input.settings.metersPerWorldUnit, 0, set.capacity.lobeCount, 0], 16);
     uints.set([set.capacity.workWidth, set.capacity.workHeight, set.capacity.rate, 0], 20);
@@ -659,7 +682,7 @@ export class SssrRuntime {
       input.camera.inverseView,
       input.camera.inverseViewProjection,
       historyValid ? this.previousViewProjection : input.camera.viewProjection,
-      historyValid ? this.previousInverseProjection : input.camera.inverseProjection
+      historyValid ? this.previousInverseProjection : input.camera.inverseProjection,
     ];
     for (let matrix = 0; matrix < matrices.length; matrix++) {
       floats.set(matrices[matrix]!, 24 + matrix * 16);
@@ -677,7 +700,7 @@ export class SssrRuntime {
       width = capacity.width,
       height = capacity.height,
       layers = 1,
-      mipLevelCount = 1
+      mipLevelCount = 1,
     ): GPUTexture => {
       const resource = this.device.createTexture({
         label: `SSSR/${name}`,
@@ -688,13 +711,13 @@ export class SssrRuntime {
           GPUTextureUsage.STORAGE_BINDING |
           GPUTextureUsage.TEXTURE_BINDING |
           GPUTextureUsage.COPY_SRC |
-          (format === "rgba16float" ? GPUTextureUsage.COPY_DST : 0)
+          (format === "rgba16float" ? GPUTextureUsage.COPY_DST : 0),
       });
       textures.push(resource);
       this.track(
         resource,
         "texture",
-        estimateTextureBytes({ format, width, height, depthOrArrayLayers: layers, mipLevelCount })
+        estimateTextureBytes({ format, width, height, depthOrArrayLayers: layers, mipLevelCount }),
       );
       return resource;
     };
@@ -708,12 +731,12 @@ export class SssrRuntime {
       const lobes = Array.from({ length: capacity.lobeCount }, (_, lobe): LobeResources => ({
         radiance: [
           texture(`lobe${lobe}/radiance0`, "rgba16float", capacity.workWidth, capacity.workHeight),
-          texture(`lobe${lobe}/radiance1`, "rgba16float", capacity.workWidth, capacity.workHeight)
+          texture(`lobe${lobe}/radiance1`, "rgba16float", capacity.workWidth, capacity.workHeight),
         ],
         statistics: [
           texture(`lobe${lobe}/statistics0`, "rgba16float", capacity.workWidth, capacity.workHeight),
-          texture(`lobe${lobe}/statistics1`, "rgba16float", capacity.workWidth, capacity.workHeight)
-        ]
+          texture(`lobe${lobe}/statistics1`, "rgba16float", capacity.workWidth, capacity.workHeight),
+        ],
       }));
       const depth = texture(
         "full reverse-Z hierarchy",
@@ -721,20 +744,20 @@ export class SssrRuntime {
         capacity.width,
         capacity.height,
         1,
-        capacity.mipCount
+        capacity.mipCount,
       );
       const depthViews = Array.from({ length: capacity.mipCount }, (_, mip) =>
-        depth.createView({ baseMipLevel: mip, mipLevelCount: 1 })
+        depth.createView({ baseMipLevel: mip, mipLevelCount: 1 }),
       );
       const surfaces = [0, 1].map((index) =>
         buffer(
           `work surface ${index}`,
           capacity.workPixels * SSSR_WORK_SURFACE_BYTES,
-          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
-        )
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+        ),
       ) as [GPUBuffer, GPUBuffer];
       const uniforms = Array.from({ length: capacity.lobeCount }, (_, lobe) =>
-        buffer(`lobe${lobe} constants`, SSSR_UNIFORM_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
+        buffer(`lobe${lobe} constants`, SSSR_UNIFORM_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
       );
       const raw = texture("shared raw", "rgba16float", capacity.workWidth, capacity.workHeight);
       const temporal = texture("shared temporal", "rgba16float", capacity.workWidth, capacity.workHeight);
@@ -742,22 +765,22 @@ export class SssrRuntime {
         "shared endpoint length",
         "r32float",
         capacity.workWidth,
-        capacity.workHeight
+        capacity.workHeight,
       );
       const rays = buffer(
         "work ray capacity",
         capacity.rayBytes,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
       );
       const counts = buffer(
         "ray and active tile counters",
         8,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
       );
       const args = buffer(
         "indirect trace",
         12,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC
+        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
       );
       const outputTexture = borrowedOutput ? undefined : texture("corrected opaque", "rgba16float");
       let gpuBytes = buffers.reduce((bytes, resource) => bytes + resource.size, 0);
@@ -767,7 +790,7 @@ export class SssrRuntime {
           width: resource.width,
           height: resource.height,
           depthOrArrayLayers: resource.depthOrArrayLayers,
-          mipLevelCount: resource.mipLevelCount
+          mipLevelCount: resource.mipLevelCount,
         });
       }
       return {
@@ -789,7 +812,7 @@ export class SssrRuntime {
         rays,
         counts,
         args,
-        output: outputTexture
+        output: outputTexture,
       };
     } catch (error) {
       for (const resource of [...textures, ...buffers]) {
@@ -830,7 +853,7 @@ export class SssrRuntime {
       "depthCopy",
       [this.view(input.depth), set.depthViews[0]!],
       set.capacity.width,
-      set.capacity.height
+      set.capacity.height,
     );
     for (let mip = 1; mip < set.capacity.mipCount; mip++) {
       this.dispatch(
@@ -838,7 +861,7 @@ export class SssrRuntime {
         "depthReduce",
         [set.depthViews[mip - 1]!, set.depthViews[mip]!],
         Math.max(1, input.width >> mip),
-        Math.max(1, input.height >> mip)
+        Math.max(1, input.height >> mip),
       );
     }
     this.dispatch(
@@ -846,7 +869,7 @@ export class SssrRuntime {
       "noise",
       [{ buffer: set.uniforms[0]! }, { buffer: this.noiseTables }, this.view(this.noise)],
       128,
-      128
+      128,
     );
     if (input.diagnostic) {
       // The graph consumer owns this transient output; initialize all pixels.
@@ -860,10 +883,10 @@ export class SssrRuntime {
         { buffer: input.receivers, size: set.capacity.receiverBytes },
         set.depthViews[0]!,
         this.view(input.identity),
-        { buffer: set.surfaces[write] }
+        { buffer: set.surfaces[write] },
       ],
       set.capacity.workWidth,
-      set.capacity.workHeight
+      set.capacity.workHeight,
     );
     const diagnostic = input.diagnostic?.buffer ?? this.dummyDiagnostic;
     const debug = { buffer: diagnostic, size: input.diagnostic ? set.capacity.pixels * 4 : 4 };
@@ -880,10 +903,10 @@ export class SssrRuntime {
           [1, { buffer: set.counts }],
           [2, this.view(set.raw)],
           [3, this.view(set.rayLength)],
-          [4, debug]
+          [4, debug],
         ],
         set.capacity.tilesX,
-        set.capacity.tilesY
+        set.capacity.tilesY,
       );
       this.dispatch(
         encoder,
@@ -891,11 +914,11 @@ export class SssrRuntime {
         [{ buffer: set.uniforms[lobe]! }, { buffer: set.counts }, { buffer: set.args }],
         1,
         1,
-        1
+        1,
       );
       this.dispatchCommon(
         encoder,
-        input.atmosphere ? "intersectAir" : "intersect",
+        input.atmosphere?.clouds ? "intersectCloud" : input.atmosphere ? "intersectAir" : "intersect",
         common,
         [
           [0, { buffer: set.rays }],
@@ -906,24 +929,29 @@ export class SssrRuntime {
           [5, this.view(set.raw)],
           [6, this.view(set.rayLength)],
           [7, debug],
+          ...(input.atmosphere?.clouds
+            ? cloudEntries(input.atmosphere.clouds, 13).map(
+                (entry) => [entry.binding, entry.resource] as const,
+              )
+            : []),
           ...(input.atmosphere
             ? ([
                 [8, { buffer: input.atmosphere.parameters }],
                 [9, input.atmosphere.luts.views.transmittance],
                 [10, input.atmosphere.luts.views.scattering],
                 [11, input.atmosphere.luts.views.higherOrderScattering],
-                [12, input.atmosphere.luts.sampler]
+                [12, input.atmosphere.luts.sampler],
               ] as const)
-            : [])
+            : []),
         ],
         0,
         0,
-        set.args
+        set.args,
       );
       if (input.capture?.lobe === lobe && input.capture.mode === "raw") {
         encoder.copyTextureToTexture({ texture: set.raw }, { texture: input.capture.texture }, [
           set.capacity.workWidth,
-          set.capacity.workHeight
+          set.capacity.workHeight,
         ]);
       }
       this.dispatchCommon(
@@ -941,15 +969,15 @@ export class SssrRuntime {
           [7, this.view(input.previousIdentity)],
           [8, this.view(set.temporal)],
           [9, this.view(resources.statistics[write])],
-          [10, debug]
+          [10, debug],
         ],
         set.capacity.tilesX,
-        set.capacity.tilesY
+        set.capacity.tilesY,
       );
       if (input.capture?.lobe === lobe && input.capture.mode === "reprojected") {
         encoder.copyTextureToTexture({ texture: set.temporal }, { texture: input.capture.texture }, [
           set.capacity.workWidth,
-          set.capacity.workHeight
+          set.capacity.workHeight,
         ]);
       }
       this.dispatchCommon(
@@ -959,10 +987,10 @@ export class SssrRuntime {
         [
           [0, this.view(set.temporal)],
           [1, this.view(resources.statistics[write])],
-          [2, this.view(resources.radiance[write])]
+          [2, this.view(resources.radiance[write])],
         ],
         set.capacity.tilesX,
-        set.capacity.tilesY
+        set.capacity.tilesY,
       );
     }
     this.dispatchCommon(
@@ -974,10 +1002,10 @@ export class SssrRuntime {
         [1, this.view(set.lobes[0]!.radiance[write])],
         [2, this.view((set.lobes[1] ?? set.lobes[0]!).radiance[write])],
         [3, this.view(input.output ?? set.output!)],
-        [4, this.view(input.identity)]
+        [4, this.view(input.identity)],
       ],
       Math.ceil(input.width / 8),
-      Math.ceil(input.height / 8)
+      Math.ceil(input.height / 8),
     );
     pending.encoded = true;
     return input.output ?? set.output!;
@@ -993,8 +1021,8 @@ export class SssrRuntime {
         { binding: 3, resource: { buffer: input.currentExposure, size: 4 } },
         { binding: 4, resource: { buffer: input.previousExposure, size: 4 } },
         { binding: 5, resource: { buffer: set.surfaces[this.requirePending().write] } },
-        { binding: 6, resource: this.view(input.identity) }
-      ]
+        { binding: 6, resource: this.view(input.identity) },
+      ],
     });
   }
 
@@ -1002,7 +1030,7 @@ export class SssrRuntime {
     let view = this.views.get(texture);
     if (!view) {
       view = texture.createView({
-        dimension: !array && texture.depthOrArrayLayers === 1 ? "2d" : "2d-array"
+        dimension: !array && texture.depthOrArrayLayers === 1 ? "2d" : "2d-array",
       });
       this.views.set(texture, view);
     }
@@ -1015,12 +1043,12 @@ export class SssrRuntime {
     resources: readonly GPUBindingResource[],
     width: number,
     height: number,
-    workgroupSize = 8
+    workgroupSize = 8,
   ): void {
     const pipeline = this.pipelines[stage];
     const group = this.groups.create(this.device, {
       layout: this.stageLayouts.get(stage)!,
-      entries: resources.map((resource, binding) => ({ binding, resource }))
+      entries: resources.map((resource, binding) => ({ binding, resource })),
     });
     const pass = beginNativeComputePass(encoder, 184, { label: `SSSR/${stage}` });
     pass.setPipeline(pipeline);
@@ -1037,12 +1065,12 @@ export class SssrRuntime {
     x: number,
     y: number,
     indirect?: GPUBuffer,
-    offset = 0
+    offset = 0,
   ): void {
     const pipeline = this.pipelines[stage];
     const group = this.groups.create(this.device, {
       layout: this.stageLayouts.get(stage)!,
-      entries: bindings.map(([binding, resource]) => ({ binding, resource }))
+      entries: bindings.map(([binding, resource]) => ({ binding, resource })),
     });
     const pass = beginNativeComputePass(encoder, 185, { label: `SSSR/${stage}` });
     pass.setPipeline(pipeline);
@@ -1183,7 +1211,7 @@ export class SssrRuntime {
       receivers: pending.input.receivers,
       uniforms: set.uniforms,
       currentExposure: pending.input.currentExposure,
-      capturedSignal: pending.input.capture?.texture
+      capturedSignal: pending.input.capture?.texture,
     };
   }
 
@@ -1241,8 +1269,8 @@ export class SssrRuntime {
         resource,
         this.accounting.created(
           { owner: "SSSR", category: "history", kind, bytes, label: resource.label },
-          resource
-        )
+          resource,
+        ),
       );
     }
   }
@@ -1271,24 +1299,24 @@ function storage(binding: number, writable: boolean): GPUBindGroupLayoutEntry {
   return {
     binding,
     visibility: GPUShaderStage.COMPUTE,
-    buffer: { type: writable ? "storage" : "read-only-storage" }
+    buffer: { type: writable ? "storage" : "read-only-storage" },
   };
 }
 function sampled(
   binding: number,
   sampleType: GPUTextureSampleType = "float",
-  viewDimension: GPUTextureViewDimension = "2d"
+  viewDimension: GPUTextureViewDimension = "2d",
 ): GPUBindGroupLayoutEntry {
   return { binding, visibility: GPUShaderStage.COMPUTE, texture: { sampleType, viewDimension } };
 }
 function output(
   binding: number,
   format: GPUTextureFormat,
-  viewDimension: GPUTextureViewDimension = "2d"
+  viewDimension: GPUTextureViewDimension = "2d",
 ): GPUBindGroupLayoutEntry {
   return {
     binding,
     visibility: GPUShaderStage.COMPUTE,
-    storageTexture: { format, viewDimension, access: "write-only" }
+    storageTexture: { format, viewDimension, access: "write-only" },
   };
 }

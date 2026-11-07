@@ -1,3 +1,5 @@
+import type { CloudView } from "../environment/CloudView.js";
+import type { CloudSelection } from "../environment/CloudResources.js";
 import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
@@ -9,6 +11,8 @@ import type { BloomPass } from "../passes/BloomPass.js";
 import type { SurfacePresentPass } from "../surface/SurfacePresentPass.js";
 
 export interface ZeroGeometryEnvironmentBindings {
+  cloudView: CloudView;
+  cloudSelection: CloudSelection | null;
   camera: GPUBuffer;
   physical: PhysicalEnvironmentRuntime | null;
   authored: GPUTexture | null;
@@ -27,25 +31,25 @@ export function lowerZeroGeometryEnvironment(
     bloom: boolean;
     toneMapping: "engine" | "neutral" | "aces" | "reinhard";
   },
-  owners: { environmentResolve: EnvironmentResolvePass; bloom: BloomPass; present: SurfacePresentPass }
+  owners: { environmentResolve: EnvironmentResolvePass; bloom: BloomPass; present: SurfacePresentPass },
 ): CompiledFrameGraph {
   const { policy } = options;
   const source = zeroBindings.settings.source;
   const layout = new FrameGraphBindingLayout<ZeroGeometryEnvironmentBindings>();
   const bind = <T extends object>(
     name: string,
-    resolve: (bindings: ZeroGeometryEnvironmentBindings) => T
+    resolve: (bindings: ZeroGeometryEnvironmentBindings) => T,
   ): T => layout.slot(name, zeroBindings, resolve);
   const graph = new FrameGraph("Renderer/zero-geometry environment");
   const cameraId = graph.import_resource(
     "camera",
     { kind: "imported" },
-    bind("camera", (bindings) => bindings.camera)
+    bind("camera", (bindings) => bindings.camera),
   );
   const target = graph.import_resource(
     "target",
     { kind: "imported" },
-    bind("output", (bindings) => bindings.output)
+    bind("output", (bindings) => bindings.output),
   );
   const clear = graph.add("Environment/zero geometry inputs", {}, (_data, resources, context) => {
     const encoder = (context.encoder as GPUCommandContext).gpu_encoder;
@@ -55,15 +59,15 @@ export function lowerZeroGeometryEnvironment(
           view: resolveTextureView(resources.get(black)),
           loadOp: "clear",
           storeOp: "store",
-          clearValue: [0, 0, 0, 1]
-        }
+          clearValue: [0, 0, 0, 1],
+        },
       ],
       depthStencilAttachment: {
         view: resolveTextureView(resources.get(depth)),
         depthClearValue: 0,
         depthLoadOp: "clear",
-        depthStoreOp: "store"
-      }
+        depthStoreOp: "store",
+      },
     });
     pass.end();
   });
@@ -72,34 +76,93 @@ export function lowerZeroGeometryEnvironment(
     width: state.width,
     height: state.height,
     format: "rgba16float",
-    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
   });
   const depth = clear.create("Environment/empty depth", {
     kind: "transient_texture",
     width: state.width,
     height: state.height,
     format: "depth32float",
-    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
   });
   clear.write(black);
   clear.write(depth);
   const bindExposure = (
     name: string,
-    resolve: (owner: import("../temporal/GpuRadiometryPass.js").GpuRadiometryPass) => GPUBuffer
+    resolve: (owner: import("../temporal/GpuRadiometryPass.js").GpuRadiometryPass) => GPUBuffer,
   ) =>
     graph.import_resource(
       name,
       { kind: "imported" },
-      bind(`exposure/${name}`, () => resolve(state.exposure))
+      bind(`exposure/${name}`, () => resolve(state.exposure)),
     );
   const exposure = state.exposure.importPreviousExposure(graph, bindExposure);
   const prior = state.exposure.importPriorExposure(graph, bindExposure);
   const physical = options.physical;
   const imported = <T extends object>(
     name: string,
-    resolve: (bindings: ZeroGeometryEnvironmentBindings) => T
+    resolve: (bindings: ZeroGeometryEnvironmentBindings) => T,
   ): number => graph.import_resource(name, { kind: "imported" }, bind(name, resolve));
+  let clouds:
+    | {
+        luminance: number;
+        transmission: number;
+        table: number;
+        prefix: number;
+        parameters: number;
+        selection: CloudSelection;
+      }
+    | undefined;
+  if (zeroBindings.cloudSelection) {
+    const products = zeroBindings.cloudView.allocate(state.width, state.height, false);
+    const resource = (name: string, key: keyof typeof products) =>
+      imported(name, (b) => b.cloudView.allocate(state.width, state.height, false)[key]);
+    clouds = {
+      luminance: resource("cloud L", "luminance"),
+      transmission: resource("cloud T", "transmission"),
+      table: resource("cloud table", "table"),
+      prefix: resource("cloud prefix", "prefix"),
+      parameters: resource("cloud params", "parameters"),
+      selection: bind("cloud selection", (b) => b.cloudSelection!),
+    };
+    const node = graph.add(
+      "Cloud/zero geometry integration",
+      bind("cloud-frame", (b) => b),
+      (data, r, c) => {
+        const d = r.get(depth) as GPUTexture & { gpu_texture?: GPUTexture };
+        data.cloudView.encode(
+          c.encoder as GPUCommandContext,
+          data.cloudSelection!,
+          r.get(cameraId) as GPUBuffer,
+          d.gpu_texture ?? d,
+          [
+            data.physical!.luts.views.transmittance,
+            data.physical!.luts.views.scattering,
+            data.physical!.luts.views.higherOrderScattering,
+          ],
+          data.physical!.luts.sampler,
+          () => {},
+          data.cloudSelection!.sampledTime,
+          String(data.cloudSelection!.revision),
+          state.resetPending,
+        );
+      },
+    );
+    node.read(depth);
+    node.read(cameraId);
+    for (const id of [clouds.luminance, clouds.transmission, clouds.table, clouds.prefix]) node.write(id);
+  }
+  const bindSeed = <T extends object>(
+    name: string,
+    resolve: (owner: import("../temporal/NativeTemporalSeed.js").NativeTemporalSeed) => T,
+  ): T => bind(`seed/${name}`, () => resolve(state.seed));
+  const products = state.seed.importProducts(graph, bindSeed);
+  state.seed.addSkyToGraph(graph, products, policy === "bypass");
+  const mask = policy !== "bypass" ? state.seed.addClassification(graph, products, bindSeed) : null;
+  const temporal = clouds && mask !== null ? { opaque: mask, output: -1, transparency: -1 } : undefined;
   let color = owners.environmentResolve.addToGraph(graph, {
+    clouds,
+    temporal,
     scene: black,
     depth,
     camera: cameraId,
@@ -119,33 +182,26 @@ export function lowerZeroGeometryEnvironment(
       : undefined,
     width: state.width,
     height: state.height,
-    settings: bind("settings", (bindings) => bindings.settings)
+    settings: bind("settings", (bindings) => bindings.settings),
   });
-  const bindSeed = <T extends object>(
-    name: string,
-    resolve: (owner: import("../temporal/NativeTemporalSeed.js").NativeTemporalSeed) => T
-  ): T => bind(`seed/${name}`, () => resolve(state.seed));
-  const products = state.seed.importProducts(graph, bindSeed);
-  state.seed.addSkyToGraph(graph, products, policy === "bypass");
   if (policy !== "bypass") {
-    const mask = state.seed.addClassification(graph, products, bindSeed);
     color = state.fsr3.addToGraph(
       graph,
       {
         color,
         depth,
         motion: products.seed,
-        reactiveMask: mask,
-        validityMask: mask,
-        transparencyMask: null,
+        reactiveMask: temporal?.output ?? mask!,
+        validityMask: temporal?.output ?? mask!,
+        transparencyMask: temporal?.transparency ?? null,
         preExposure: exposure,
         priorExposure: prior,
         width: state.width,
         height: state.height,
         outputWidth: state.outputWidth,
-        outputHeight: state.outputHeight
+        outputHeight: state.outputHeight,
       },
-      (name, resolve) => bind(`fsr/${name}`, () => resolve(state.fsr3))
+      (name, resolve) => bind(`fsr/${name}`, () => resolve(state.fsr3)),
     );
   }
   const radiometry = state.exposure.addToGraph(
@@ -155,16 +211,16 @@ export function lowerZeroGeometryEnvironment(
       width: state.outputWidth,
       height: state.outputHeight,
       previousExposure: exposure,
-      priorExposure: prior
+      priorExposure: prior,
     },
-    bindExposure
+    bindExposure,
   );
   const bloom = owners.bloom.addToGraph(graph, {
     scene: color,
     preExposure: exposure,
     width: state.outputWidth,
     height: state.outputHeight,
-    enabled: options.bloom
+    enabled: options.bloom,
   });
   owners.present.addToGraph(
     graph,
@@ -175,7 +231,7 @@ export function lowerZeroGeometryEnvironment(
     state.outputWidth,
     state.outputHeight,
     false,
-    options.toneMapping
+    options.toneMapping,
   );
   return graph.compile();
 }

@@ -11,6 +11,23 @@ import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import "../webgpu-test-globals.mjs";
 globalThis.GPUBufferUsage = { STORAGE: 128, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64 };
 
+test("diagnostic topology follows the executable schedule when a late producer precedes an early consumer", () => {
+  const graph = new FrameGraph("late producer diagnostics");
+  const consumer = graph.add("consumer", {}, () => {});
+  consumer.make_side_effect();
+  const producer = graph.add("producer", {}, () => {});
+  consumer.dependsOn(producer);
+  graph.add("culled", {}, () => {});
+  const compiled = graph.compile();
+  assert.deepEqual(compiled.diagnostics().passes.map((pass) => pass.id), compiled.dump().executablePassOrder);
+  const preceding = new Set();
+  for (const pass of compiled.diagnostics().passes) {
+    assert.ok(pass.dependencies.every((id) => preceding.has(id)));
+    preceding.add(pass.id);
+  }
+  assert.equal(preceding.size, 2);
+});
+
 test("instrumentation stages keep their role without changing the following production pass", () => {
   const graph = new FrameGraph("diagnostic stage role");
   graph.withStage(

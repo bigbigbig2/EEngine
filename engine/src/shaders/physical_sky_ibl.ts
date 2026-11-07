@@ -1,4 +1,28 @@
 import { ATMOSPHERE_RUNTIME_WGSL } from "./atmosphere/runtime.js";
+import { cloudBindingsWgsl, CLOUD_TRANSPORT_WGSL } from "./clouds.js";
+
+export function physicalSkyRadianceWgsl(clouds = false): string {
+  return PHYSICAL_SKY_RADIANCE_WGSL.replace(
+    "@compute @workgroup_size(8,8,1)",
+    `${clouds ? cloudBindingsWgsl(0, 6) + CLOUD_TRANSPORT_WGSL : ""}\n@compute @workgroup_size(8,8,1)`,
+  )
+    .replace("let value=atmosphere_sky", "var value=atmosphere_sky")
+    .replace(
+      "  textureStore(output_radiance",
+      clouds
+        ? `
+  let start=cloud_planet(probe.camera_world,cloud_parameters);
+  let intervals=cloud_intervals(start,direction,200000.0,cloud_parameters);
+  if intervals.count>0u {
+    let end=intervals.ranges[intervals.count-1u].y;
+    let optics=cloud_segment(start,direction,end,transmittance,scattering,higher_order,lut_sampler);
+    let remaining=atmosphere_sky((start+direction*end)*.001,direction,normalize(probe.sun_direction),transmittance,scattering,higher_order,lut_sampler);
+    value=(optics.luminance+optics.transmittance*remaining)*probe.sky_scale;
+  }
+  textureStore(output_radiance`
+        : "  textureStore(output_radiance",
+    );
+}
 
 /** Physical sky radiance, evaluated at the current quantized probe location. */
 export const PHYSICAL_SKY_RADIANCE_WGSL = /* wgsl */ `

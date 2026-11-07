@@ -14,6 +14,8 @@ export type FrameProduct =
   | "reconstructed-color"
   | "bloom-hdr"
   | "adapted-exposure"
+  | "cloud-optics"
+  | "cloud-prefix"
   | "transparency-accum"
   | "transparency-reveal"
   | "transparency-near"
@@ -54,6 +56,7 @@ export type FrameProgramStage =
   | "surfel-gi"
   | "sssr"
   | "surface"
+  | "clouds"
   | "transparency"
   | "environment-resolve"
   | "temporal-classification"
@@ -115,6 +118,7 @@ export type FrameProgramRequest = FrameProgramBase &
         aoProfile?: FrameAoProfile;
         shadowProfile?: FrameVsmProfile;
         physicalEnvironment: boolean;
+        clouds?: boolean;
         environmentSource: EnvironmentSource;
         /** Perf-host diagnostic: keep the semantic reconstruction edge but bypass FSR3 passes. */
         fsr3Enabled?: boolean;
@@ -194,6 +198,24 @@ const PRODUCT_SPEC: Readonly<
     coverage: "full output",
     invalid: "history reset",
     version: "history-role",
+  },
+  "cloud-optics": {
+    producer: "clouds",
+    domain: "internal-half",
+    format: "rgba16float",
+    value: "unexposed joint cloud air L and T",
+    coverage: "current half grid",
+    invalid: "identity",
+    version: "frame",
+  },
+  "cloud-prefix": {
+    producer: "clouds",
+    domain: "internal-half",
+    format: "structured-buffer",
+    value: "current complete depth prefix ray pages",
+    coverage: "demand rays or complete direct query",
+    invalid: "miss",
+    version: "frame",
   },
   "transparency-accum": {
     producer: "transparency",
@@ -466,6 +488,11 @@ const INPUT_CONTRACTS: Readonly<
     Readonly<Partial<Record<FrameProduct, Readonly<Pick<FrameProductFact, "domain" | "value">>>>>
   >
 > = {
+  "cloud-optics": {
+    depth: { domain: "internal-full", value: "reverse depth" },
+    "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
+  },
+  "cloud-prefix": {},
   "transparency-accum": {
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     depth: { domain: "internal-full", value: "reverse depth" },
@@ -481,9 +508,11 @@ const INPUT_CONTRACTS: Readonly<
       value: "opaque reactive, motion validity, identity mismatch, local change bits",
     },
     "transparency-reveal": { domain: "internal-full", value: "product of one minus fragment alpha" },
+    "cloud-optics": { domain: "internal-half", value: "unexposed joint cloud air L and T" },
   },
   "final-transparency-mask": {
     "transparency-reveal": { domain: "internal-full", value: "product of one minus fragment alpha" },
+    "cloud-optics": { domain: "internal-half", value: "unexposed joint cloud air L and T" },
   },
   "reflection-surface": {
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
@@ -614,6 +643,8 @@ const INPUT_CONTRACTS: Readonly<
     depth: { domain: "internal-full", value: "reverse depth" },
   },
   "environment-resolved-hdr": {
+    "cloud-optics": { domain: "internal-half", value: "unexposed joint cloud air L and T" },
+    "cloud-prefix": { domain: "internal-half", value: "current complete depth prefix ray pages" },
     "transparency-accum": {
       domain: "internal-full",
       value: "weighted pre-exposed premultiplied radiance and coverage sum",
@@ -814,6 +845,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.aoProfile ?? "off",
     request.shadowProfile ?? "off",
     request.physicalEnvironment,
+    !!request.clouds,
     request.environmentSource,
     request.fsr3Enabled !== false,
     request.bloomEnabled !== false,
@@ -824,6 +856,10 @@ function structuralKey(request: FrameProgramRequest): string {
 function dependencies(product: FrameProduct, request: FrameProgramRequest): readonly FrameProduct[] {
   if (request.kind === "empty") return [];
   switch (product) {
+    case "cloud-optics":
+      return ["depth", "meshlet-work"];
+    case "cloud-prefix":
+      return [];
     case "indirect-diffuse":
       return ["visibility", "meshlet-work", "depth"];
     case "reflection-surface":
@@ -896,7 +932,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         radiance,
         "depth",
         "temporal-seed",
-        ...(request.hasTransparency
+        ...(request.hasTransparency || request.clouds
           ? ["final-temporal-mask" as const, "final-transparency-mask" as const]
           : ["temporal-mask" as const]),
       ];
@@ -917,9 +953,16 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
     case "transparency-layers":
       return [];
     case "final-temporal-mask":
-      return ["temporal-mask", "transparency-reveal"];
+      return [
+        "temporal-mask",
+        ...(request.hasTransparency ? ["transparency-reveal" as const] : []),
+        ...(request.clouds ? ["cloud-optics" as const] : []),
+      ];
     case "final-transparency-mask":
-      return ["transparency-reveal"];
+      return [
+        ...(request.hasTransparency ? ["transparency-reveal" as const] : []),
+        ...(request.clouds ? ["cloud-optics" as const] : []),
+      ];
     case "temporal-seed":
       return ["visibility", "meshlet-work", "depth"];
     case "temporal-mask":
@@ -930,6 +973,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       return [
         isSssrProfile(request.reflectionProfile) ? "opaque-reflected-radiance" : "surface-radiance",
         "depth",
+        ...(request.clouds ? ["cloud-optics" as const, "cloud-prefix" as const] : []),
         ...(request.hasTransparency
           ? [
               "transparency-accum" as const,
@@ -1088,6 +1132,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       : []),
     ...(request.aoProfile !== "off" ? ["xe-gtao" as const] : []),
     ...(request.surfelGi ? ["surfel-gi" as const] : []),
+    ...(request.clouds ? ["clouds" as const] : []),
     "surface",
     ...(frameTemporalPolicy(request) !== "bypass" || temporalDebug
       ? ["temporal-classification" as const]

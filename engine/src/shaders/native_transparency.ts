@@ -1,4 +1,12 @@
 import type { NativeMaterialProgram } from "./native_material.js";
+import {
+  cloudBindingsWgsl,
+  CLOUD_TRANSPORT_WGSL,
+  CLOUD_DENSITY_WGSL,
+  CLOUD_LIGHTING_WGSL,
+} from "./clouds.js";
+import { CLOUD_PREFIX_QUERY_WGSL } from "../render/environment/CloudView.js";
+import { cloudLayoutEntries } from "../render/environment/CloudResources.js";
 import { nativeVisibilityShader } from "./native_visibility.js";
 import { nativeSurfaceBindingGroups, nativeSurfaceShadingWgsl } from "./native_surface.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
@@ -76,6 +84,7 @@ export function nativeTransparencyDescriptor(
     productGeometry: boolean;
     vsmFilter: VsmFilterMode;
     layers: "insert" | "shade";
+    clouds?: boolean;
   },
 ): AppearanceRenderDescriptor {
   const shading = {
@@ -86,6 +95,7 @@ export function nativeTransparencyDescriptor(
     finalPixel: false,
     vsmFilter: profile.vsmFilter,
     physicalSun: profile.physical && !profile.unlit,
+    clouds: profile.clouds,
     ambientOcclusion: "off" as const,
     reflections: "off" as const,
     costSlice: "G" as const,
@@ -93,13 +103,15 @@ export function nativeTransparencyDescriptor(
   // Explicit forward specialization reuses eager Sun and complete material math,
   // without compute diagnostic, screen AO/GI, SSSR or temporal side effects.
   const shared = nativeSurfaceShadingWgsl(program, { ...shading, forward: true });
-  const layout = nativeSurfaceBindingGroups([], shading)[1]!.map((entry) => ({
-    ...entry,
-    visibility: GPUShaderStage.FRAGMENT,
-    ...(entry.buffer?.type === "storage"
-      ? { buffer: { ...entry.buffer, type: "read-only-storage" as const } }
-      : {}),
-  }));
+  const layout = nativeSurfaceBindingGroups([], shading)[1]!
+    .filter((entry) => !profile.clouds || entry.binding < 21)
+    .map((entry) => ({
+      ...entry,
+      visibility: GPUShaderStage.FRAGMENT,
+      ...(entry.buffer?.type === "storage"
+        ? { buffer: { ...entry.buffer, type: "read-only-storage" as const } }
+        : {}),
+    }));
   const physicalBindings: GPUBindGroupLayoutEntry[] = profile.physical
     ? [
         ...[14, 18, 19].map((binding) => ({
@@ -122,7 +134,18 @@ export function nativeTransparencyDescriptor(
     forward: {
       lit: !profile.unlit,
       feedback: !!program.virtualTextures,
-      lightingLayout: [...layout, ...physicalBindings],
+      lightingLayout: [
+        ...layout,
+        ...physicalBindings,
+        ...(profile.clouds
+          ? [
+              ...cloudLayoutEntries(21, 2),
+              { binding: 28, visibility: 2, buffer: { type: "uniform" as const } },
+              { binding: 29, visibility: 2, buffer: { type: "read-only-storage" as const } },
+              { binding: 30, visibility: 2, buffer: { type: "read-only-storage" as const } },
+            ]
+          : []),
+      ],
       geometryLayout: [
         { binding: 13, visibility: 2, texture: { sampleType: "depth" } },
         { binding: 14, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
@@ -153,6 +176,23 @@ ${profile.unlit ? ATMOSPHERE_RUNTIME_WGSL + "@group(1) @binding(12) var<uniform>
     : ""
 }
 ${shared.lighting}
+${
+  profile.clouds
+    ? (profile.unlit
+        ? cloudBindingsWgsl(1, 21)
+        : `
+@group(1) @binding(23) var cloud_weather:texture_2d<f32>;
+@group(1) @binding(24) var cloud_shape:texture_3d<f32>;
+@group(1) @binding(25) var cloud_detail:texture_3d<f32>;
+@group(1) @binding(26) var cloud_sampler:sampler;
+@group(1) @binding(27) var cloud_irradiance:texture_2d<f32>;
+${CLOUD_DENSITY_WGSL}
+${CLOUD_LIGHTING_WGSL}
+`) +
+      CLOUD_TRANSPORT_WGSL +
+      CLOUD_PREFIX_QUERY_WGSL
+    : ""
+}
 ${NATIVE_DIFFUSE_AO_WGSL}
 ${OPTICAL_TRANSPORT_WGSL}
 ${program.virtualTextures ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
@@ -221,7 +261,13 @@ ${shared.material}
   var radiance = eengine_linear_rec709_to_rec2020(color) * forward_parameters.x;
   ${
     profile.physical
-      ? `if native_physical_sun.aerial_disabled == 0u &&
+      ? `${
+          profile.clouds
+            ? `{
+    let optics=cloud_to_depth(pixel,view.camera_position.xyz,position,air_transmittance,air_scattering,air_higher,air_sampler);
+    radiance=eengine_apply_optical_transport(radiance,optics.luminance*forward_parameters.x,optics.transmittance);
+  }`
+            : `if native_physical_sun.aerial_disabled == 0u &&
       (native_physical_sun.diagnostic_mode == 0u || native_physical_sun.diagnostic_mode == 5u) {
     let transport = atmosphere_to_point(
       atmosphere_world_to_planet(view.camera_position.xyz, native_physical_sun.world_to_unit),
@@ -230,6 +276,7 @@ ${shared.material}
     radiance = eengine_apply_optical_transport(radiance,
       transport.inscattering * native_physical_sun.sky_luminance_scale * forward_parameters.x, transport.transmittance);
   }`
+        }`
       : ""
   }
   let weight = native_oit_weight(alpha, (view.view_matrix * vec4f(position, 1.0)).z, forward_parameters.y);

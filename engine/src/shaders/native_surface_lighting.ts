@@ -1,6 +1,7 @@
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { atmosphereRuntimeWgsl } from "./atmosphere/runtime.js";
 import { FINAL_PIXEL_SOLAR_SAMPLING_WGSL } from "../gpu/FinalPixelAbi.js";
+import { cloudBindingsWgsl } from "./clouds.js";
 
 export interface NativeSurfacePhysicalSunProvider {
   /** PhysicalEnvironmentRuntime.parameters; the existing 64-byte uniform. */
@@ -29,13 +30,14 @@ export function nativeSurfacePhysicalSunEntries(
  * four raw half-texel reads plus decode/interpolation replace hardware filtering.
  * No additional storage binding or sampler; VSM visibility is invocation-local.
  */
-export function nativeSurfacePhysicalSunWgsl(shadowed: boolean): string {
+export function nativeSurfacePhysicalSunWgsl(shadowed: boolean, clouds = false): string {
   // Retain the upstream provider's coordinate, horizon and photometry math;
   // replace only its single texture sample with exact half-buffer interpolation.
   return /* wgsl */ `
 ${FINAL_PIXEL_SOLAR_SAMPLING_WGSL}
 ${atmosphereRuntimeWgsl(true)}
 @group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
+${clouds ? cloudBindingsWgsl(1, 21, true) : ""}
 
 fn native_surface_physical_sun(response: DirectPhysicalResponse, position: vec3f, instance_flags: u32, sun_visibility: f32) -> vec3f {
   if (!direct_physical_can_contribute(response)) {
@@ -51,6 +53,7 @@ fn native_surface_physical_sun(response: DirectPhysicalResponse, position: vec3f
       : ""
   }
   var incident_color = atmosphere_sun_irradiance(position, native_physical_sun);
+  ${clouds ? "incident_color *= cloud_solar_world(position);" : ""}
   // The caller composes receiver-qualified geometric and micro visibility.
   // Micro visibility is material-local, not conditional on ReceivesShadow/VSM.
   incident_color *= sun_visibility;

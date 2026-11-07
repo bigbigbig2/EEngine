@@ -1,3 +1,4 @@
+import { cloudBindingsWgsl, CLOUD_TRANSPORT_WGSL } from "./clouds.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "./atmosphere/runtime.js";
 import { SSSR_COMMON_WGSL } from "./sssr_common.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
@@ -38,12 +39,13 @@ fn sssr_reflection(view: vec3f, normal: vec3f, alpha: f32, random: vec2f) -> vec
 }
 `;
 
-export function sssrIntersectWgsl(air = false): string {
+export function sssrIntersectWgsl(air = false, clouds = false): string {
   return /* wgsl */ `
 ${SSSR_COMMON_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${SSSR_VNDF_WGSL}
 ${air ? ATMOSPHERE_RUNTIME_WGSL : ""}
+${clouds ? cloudBindingsWgsl(1, 13) + CLOUD_TRANSPORT_WGSL : ""}
 @group(1) @binding(0) var<storage, read> rays: array<vec2u>;
 @group(1) @binding(1) var<storage, read> counts: array<u32>;
 @group(1) @binding(2) var blue_noise: texture_2d<f32>;
@@ -52,13 +54,17 @@ ${air ? ATMOSPHERE_RUNTIME_WGSL : ""}
 @group(1) @binding(5) var raw: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(6) var ray_length: texture_storage_2d<r32float, write>;
 @group(1) @binding(7) var<storage, read_write> debug_values: array<f32>;
-${air ? `
+${
+  air
+    ? `
 @group(1) @binding(8) var<uniform> atmosphere: PhysicalEnvironmentParameters;
 @group(1) @binding(9) var air_transmittance: texture_2d<f32>;
 @group(1) @binding(10) var air_scattering: texture_3d<f32>;
 @group(1) @binding(11) var air_higher: texture_3d<f32>;
 @group(1) @binding(12) var air_sampler: sampler;
-` : ""}
+`
+    : ""
+}
 
 
 struct SssrHit {
@@ -225,17 +231,27 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
   if (confidence > 0.0) {
     hit_radiance = sssr_to709(textureLoad(opaque_radiance,
       vec2i(hit.position.xy * vec2f(frame.dimensions.xy)), 0).rgb);
-    ${air ? `if (atmosphere.aerial_disabled == 0u && atmosphere.diagnostic_mode == 0u) {
+    ${
+      air
+        ? `if (atmosphere.aerial_disabled == 0u && atmosphere.diagnostic_mode == 0u) {
       let start = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
       let endpoint = frame.inv_view_projection * vec4f(
         hit.position.xy * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), hit.position.z, 1.0);
-      let transport = atmosphere_to_point(
+      ${
+        clouds
+          ? `let delta=(endpoint.xyz/endpoint.w-start)*(cloud_parameters.control.w*1000.0);
+      let transport=cloud_segment(cloud_planet(start,cloud_parameters),normalize(delta),length(delta),air_transmittance,air_scattering,air_higher,air_sampler);
+      hit_radiance=transport.luminance*current_exposure[0]+transport.transmittance*hit_radiance;`
+          : `let transport = atmosphere_to_point(
         atmosphere_world_to_planet(start, atmosphere.world_to_unit),
         atmosphere_world_to_planet(endpoint.xyz / endpoint.w, atmosphere.world_to_unit),
         normalize(atmosphere.sun_direction_world), air_transmittance, air_scattering, air_higher, air_sampler);
       hit_radiance = transport.inscattering * atmosphere.sky_luminance_scale * current_exposure[0] +
-        transport.transmittance * hit_radiance;
-    }` : ""}
+        transport.transmittance * hit_radiance;`
+      }
+    }`
+        : ""
+    }
 
   }
   let environment_radiance = sample_native_environment_mip(environment, world_direction, 0u) * current_exposure[0];

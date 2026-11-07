@@ -22,13 +22,13 @@ verifies:
 
 # Transparency × Physical Environment 执行计划
 
-2026-11-07。本计划对应[最终设计](../design/transparency-environment-final-design.md)，只供后续用户授权后的逐大模块实施。**用户已授权实施M1与M2；改造、集中验证与限制见下方日期化记录。M3～M5未开始。** 输入联合稿保留原样。
+2026-11-07。本计划对应[最终设计](../design/transparency-environment-final-design.md)，只供后续用户授权后的逐大模块实施。**用户已授权实施M1～M3；改造、集中验证与限制见下方日期化记录。M4～M5未开始。** 输入联合稿保留原样。
 
 ## 1. 工作方式与依赖
 
 一个模块包括 producer→实际产品→全部当前直接 consumers→绑定、reset、capacity、commit/abort/retry、retire。模块内可以连续重构、短暂断链；完成时只留一个生产 owner。不造空产品、兼容桥、第二套 renderer 或长期 A/B 算法。Git 负责追溯，不能为了跑旧表示测试恢复 retired owner。
 
-执行使用仓库 `.agents/skills/` 内的相关 skill，不使用子 agent。每个模块开始先复核当时源码及近目录 AGENTS，沿本设计补充局部必要细节；不重新投票已确定方向，不自动跨越下一大模块。用户若只授权一个模块，完成、集中验证并汇报后停在下一边界。当前授权覆盖M2，闭合后停在M3边界，不自动开始天气实现。
+执行使用仓库 `.agents/skills/` 内的相关 skill，不使用子 agent。每个模块开始先复核当时源码及近目录 AGENTS，沿本设计补充局部必要细节；不重新投票已确定方向，不自动跨越下一大模块。用户若只授权一个模块，完成、集中验证并汇报后停在下一边界。当前授权覆盖M3，结束停在M4边界，不自动开始Fog实现。
 
 ```mermaid
 flowchart LR
@@ -71,7 +71,7 @@ flowchart LR
 
 不能靠简化丢身份、层/像素、尾段、缺页/溢出工作、正确写域或提交/退休语义。donor不适配时，先按以上授权比较并修正本模块方案、继续闭合；确需缩功能范围或代表资产有明显质量损失时，再在模块边界报告具体差异和依据，请求调整目标。不能把一般profile变化解释成一律停止实施。
 
-设计中的Cloud半率/500主步/200 km、BSM3×512²/50步、IBL10 Hz、prefix16 MiB/32点、Fog8×8×64均是**初始实施profile**，非最优参数或已验证画质。每个模块收口时据实际结果固定自己的最终数值并更新Cost Card，不保持多候选生产路径。
+设计中的Cloud半率/500主步/200 km、太阳图3×256²/48步（M3修订）、IBL10 Hz、prefix16 MiB/32点、Fog8×8×64均是**初始实施profile**，非最优参数或已验证画质。每个模块收口时据实际结果固定自己的最终数值并更新Cost Card，不保持多候选生产路径。
 
 以下新测试名是**待新增的验证职责**，不是仓库已经存在的命令；现有入口以 `engine/package.json`、`tools/gpu-oracle.mjs` 和 validation runner 为准。增加测试应在模块收口时覆盖独立语义，避免镜像实现的伪测试。
 
@@ -247,14 +247,14 @@ flowchart LR
 | --- | --- |
 | `Scene.ts`、environment状态/公开入口、World/Renderer batch publication | 确定性绝对时间，authored/procedural weather同字段；两层体积+薄云、高度/密度/风/内容revision，统一sun/坐标；snapshot/abort/retry不推进time |
 | 新World WeatherField/CloudDensity与shaders | 固定Takram noise/weather/profile/remap，2体积层同ray有序区间；明确Y-up映射/units、细节LOD与noise生成生命周期；沿planet曲率求云壳交点，切平面只作field坐标；不建未证明的Coverage MaxMip |
-| 新CloudSolarTransport owner/BSM kernels | 固定3cascade512²/50步初始profile；SVS/front/mean/tau/tail、local2sun/ground3、filter/transition、scope/coverage/revision；为IBL snapshot选择相容BSM；不把地面tau当云内深度 |
+| 新CloudSolarTransport owner/BSM kernels | 固定3cascade256²/48步实际profile；分层8tau节点、local2sun/ground3、filter/transition、scope/coverage/revision；为IBL snapshot选择相容BSM；不把地面tau当云内深度 |
 | `PhysicalSkyIblResources.ts`、scoped环境publication、`physical_sky_ibl.ts` | 128²source cloud capture，现有diffuse/GGX/DFG；10Hz确定性lighting时刻；全方向全mipgeneration原子发布；突变更新；scope与双View容量、峰值、退休 |
 | 新View CloudIntegrator/History、FrameProgram | half-rate current rays、完整bounded march、解析step积分/early stop、风motion/rejection/clamp；背景光学不预混opaque HDR；current/deep区与history明确分工 |
 | 新deep-prefix atlas与demand、Transparent shader、M1Resolve | GPU透明bounds→demand rays→初始16MiB/32checkpoints/完整raypages；cloud既有march顺写prefix；partial-cell reconstruction；miss由同内核完整查询，不丢层/尾段；分别验证满容量时Fmiss×query成本，不能以有界或罕见代替性能结论 |
 | `native_surface_lighting`、transparent light、`sssr_intersect`/`SssrRuntime`、启用GI时原solar/environment消费者 | 所有solar读同源BSM、所有IBL读同完整publication；SSSR hit用真实receiver→hit transport，miss不重复云sky；GI保持可选，只迁移既有消费 |
 | optical helpers/UnifiedResolve/FSR final facts | 空气与cloud联合段系数；sun disk正确遮挡；cloud evidence→finalmasks；不恢复旧Sky/Aerial，也不新增整帧TAA |
 
-**算法闭包与允许适配**：Cloud density/lighting/BSM以 `Faithful kernel port` 为起点，整体为明确选定的 `Adapted profile`；按design§6/§12先保留density、phase8octave、sun2/ground3、powder/skygradient、BSM local-offset/tail、完整光程与camera-in-layer边界。Cloud temporal移植具名variance clip/基础reprojection，再记录half-grid spatial/wind/depth/snapshot差异，不从效果名自行发明内核。联合空气系数、无banding跳步、deep-prefix、World/View publication属于本地设计，prefix没有直接匹配donor，理由在design§7。后续为性能可按§2化简并验证，行为变化改标Adapted；不能假称完整CloudsEffect/high preset移植，也不因一般profile变化自动停工。
+**算法闭包与允许适配**：Cloud density/lighting/BSM以 `Faithful kernel port` 为起点，整体为明确选定的 `Adapted profile`；按design§6/§12先保留density、phase8octave、sun2/ground3、powder/skygradient、solar local-offset（tail拟合经M3实际失败已替换）、完整光程与camera-in-layer边界。Cloud temporal移植具名variance clip/基础reprojection，再记录half-grid spatial/wind/depth/snapshot差异，不从效果名自行发明内核。联合空气系数、无banding跳步、deep-prefix、World/View publication属于本地设计，prefix没有直接匹配donor，理由在design§7。后续为性能可按§2化简并验证，行为变化改标Adapted；不能假称完整CloudsEffect/high preset移植，也不因一般profile变化自动停工。
 
 **完成条件**：
 
@@ -274,6 +274,32 @@ flowchart LR
 * 粗成本收口：密度/shape/detail、sun/ground样本、CloudGPU、BSMGPU、IBL更新帧/摊销、prefix命中/直接查询尾部、SSSRtransport、history/resolve与峰值。分别代入prefix/BSM0/50/100%收益；理想也不赚钱的优化在此模块删除。prefix满时过多fragment重复march、镜面长ray或BSM/IBL更新尖峰不可接受时，在M3内重定profile/存储调度并验证，不能留给M5，也不能丢光程或缩测试场景。
 
 **稳定边界**：完整Cloud闭合后停止；不顺手增加雨雪粒子、水体或全球天气模拟。
+
+### 2026-11-08 — M3 实施与集中验证
+
+本轮用户授权Weather/Cloud/Solar/动态IBL/透明联合消费，禁止跨M4。基线M2提交`9b491e9d`。实际完成：`PhysicalWeatherInput` immutable输入、authored RGBA field/三层/wind/time；World `CloudResources`噪声/太阳scope；View `CloudDemand/CloudView/CloudTemporal`；全方向完整10Hz IBL；Native opaque/transparent、SSSR hit/miss及可选GI太阳/环境binding；唯一Resolve/FSR final masks。无新submit、CPU当帧work控制、第二天空/透明owner。云关闭释放View optical，不更新solar/cloud IBL；静态noise仍World缓存。
+
+**设计修订**：采用Takram内核的具名Adapted profile，未自行重写另一套density/phase。原BSM front/mean/tau/tail在薄云层内点最大透射误差0.09631，替换为三层各8tau nodes；3cascade由512²降256²，48density samples/texel，正确半texel双线性过滤，固定完整写域，原尾部拟合删除。最终相同薄云8深度点最大透射差0.00338347（原阈值0.02未改）。CPU mip补齐explicit LOD；50m名义主步长、长路径最多500步覆盖尾段；demand主march同时写32点，opaque终点光学复用避免Resolve重复整段march；overflow单独sentinel禁止混旧history；View内10Hz捕获anchor保持，cut等立即换，abort不发布候选。来源/具体差异见[账本](../porting/renderer.md#2026-11-08--m3-weather--cloud--solar--ibl)。
+
+**实际验证**：相关45项合同（weather输入/来源hash、physical publication、M2、FrameProgram、SSSR、FrameGraph）通过；新鲜build:test与完整typecheck/Vite/declaration build通过。真实NVIDIA Turing/Chrome156：`weather-m3`、`weather-m3-renderer`、`transparency-m2-renderer`通过。所有GPU作业串行。最终source SHA256 `86d940fad42930632ab8a356b4e530c0fb204fa9c87d7188626fa3dfdad020c9`（`numeric-release.json`、`renderer-release.json`、`transparency-release.json`同身份），原日志保存在`.local/weather-m3/`。
+
+| 真实验证输入→consumer | 实际结果 / 适用限制 |
+| --- | --- |
+| RGB slab step / quarter partial→production WGSL | 对独立double解析解每通道误差<2e-6；finite；零路径identity |
+| 固定低光学厚度density、8个高度receiver→solar knots与每区间1024步参考 | 最大透射差0.00338347；并非全空间/低太阳/cascade误差保证；reference共享density，不是独立donor语言数值对照 |
+| 实际CloudView GPU写页→cloud_to_depth六深度(0～10km)→1024步每区间参考 | T单调；最大T差0.00149310、未曝光L差约0.000298；包括节点内/间隙，但尚非广域斜射线/层overlap穷举 |
+| 10Hz时刻.01/.09/.1，tick内移动capture camera | 前两帧复用原完整IBL，.1换代；abort保持环境generation；current/lighting scope分别生成并fence退休 |
+| 256×192真实Renderer | scattered/overcast、near/inside transparent、wind sequence、云内cut、.75renderScale、双View不同曝光/位置、VSM×solar、SSSR、FSR、可选GI启用/关闭、日落/夜间、none source及关闭，67帧输入通过，无GPU错误；abort在透明实际写后抛错并原frame retry |
+| prefix一页真实压力 | 放大透明几何，10339 rays requested、1hit、10338miss；不丢像素或光程；不是只把budget参数调小而没有真实overflow |
+| FrameGraph诊断 | 原依添加顺序输出导致Missing/nonpreceding；改为实际compiled schedule，仅含可执行节点；late producer与culled节点独立合同通过 |
+
+**Cost Card / 实测**：最终每太阳scope 3×256²×18×8=9,437,184B+320B，current+lighting约18MiB；4View最坏8scope约72MiB，另retiring≤16scope、noise/field/IBL。静态noise含普通mips约3.65MiB（原PNG/未使用turbulence不上传）。1080p current16Pc+history32Pc≈23.73MiB，table≈1.98MiB，默认prefix16MiB；无透明只留512B空prefix绑定。GPU timestamp为局部输入粗成本，非正式P50/P95/整帧优化：512²试验current solar约9.76～10.91ms；256²约2.72～2.82ms；完整更新含solar+128²cloud IBL/全部mips/diffuse/GGX约17.47ms，首次约17.10ms（含DFG）。不同运行含首代成本与热状态差，不能宣称同条件净提速或外推FPS。
+
+整屏透明一页压力在256×192下第二遍透明约3.8～3.9ms、cloud current约1.2～1.5ms、demand约0.36～0.61ms、Resolve约0.05ms；代表稀疏输入透明约0.29ms/current约1.4～1.8ms。当前硬件上的有界但明显长尾已实测；默认16MiB下1080p只覆盖约6.3%half rays，不能称任意整屏多层有实用性能资格。prefix节省成本模型：H命中query，税为demand+table clear+32点写/读/插值；0%命中纯税，50%/100%分别节约.5Q/Q完整query扣除税。已新增同场景容量0/50/100%命中实验（结果见下方收口）；尚无多层P50矩阵，不能外推全域break-even。
+
+**原失败与修复**：全部`.local/weather-m3/*first..eleventh*`等原日志保留；包括WGSL/bindings/limits接线、source freshness、oracle变量重复声明、FrameGraph诊断顺序、场景移动后无实际overflow、薄云BSM失败、256²等权filter失败、Chrome随机6666unsafe port（工具失败，重试通过）。未吞异常、未放宽容差。实际最大工作/容量不是最终性能资格。
+
+**停止边界与未完成资格**：生产链已闭合并通过本轮目标测试，停M4前。尚未完成phase/density独立CPU/donor全对照、低太阳/cascade/overlap广域numeric、长序列和复杂资产/跨GPU、真实device loss重建，以及完整prefix 0/50/100%/整屏多层与IBL更新峰值性能资格。不能把这些写成已通过；尤其prefix长尾和IBL约17ms更新尖峰是已知成本，后续仍需在M3 owner内优化/验证，不以Fog来掩盖。M4未开始，本轮不宣称整个设计全部完成条件已满足。进入M4前仍建议先在M3内补齐下列成本资格，不将已发现的17ms更新尖峰/满页长尾仅归为M5待测。
 
 ## 6. M4 — Fog、Local Media 与按需体积光照
 
@@ -333,6 +359,19 @@ flowchart LR
 
 ## 8. 授权、交付与当前状态
 
-设计审查阶段交付[最终设计](../design/transparency-environment-final-design.md)和本计划；随后用户单独授权M1。当前M1/M2已实施且集中验证，M3～M5仍待授权；未创建commit。开始后在对应模块下追加日期、真实改造范围、实际验证、失败分类/修正和未运行原因，不再新建重复progress/status文档。
+设计审查阶段交付[最终设计](../design/transparency-environment-final-design.md)和本计划；随后用户单独授权M1。当前M1/M2已提交；M3已实施并完成下述集中验证，但不把未覆盖项改为通过。M4～M5仍待授权；用户已授权将M3实现、来源、验证与文档提交保存。开始后在对应模块下追加日期、真实改造范围、实际验证、失败分类/修正和未运行原因，不再新建重复progress/status文档。
 
-下一次用户授权从M2开始；若用户指定其它模块，按本节依赖说明明确可独立闭包和需要先满足的实际产品，不以旧V5性能资格或GI为启动条件。每个大模块完成即停在下一模块边界，等待连续授权。
+下一边界为M4；当前优先仍应完成M3剩余资格，再决定是否授权M4。若用户明确授权可从M4开始；若用户指定其它模块，按本节依赖说明明确可独立闭包和需要先满足的实际产品，不以旧V5性能资格或GI为启动条件。每个大模块完成即停在下一模块边界，等待连续授权。
+
+
+M3最终收口复跑（2026-11-08）：`numeric-release`、`renderer-release`、`transparency-release`全部passed，67帧联合输入含可选GI云binding实际执行；45合同全过，完整build通过。最终timestamp首次solar+IBL18.122752ms、current scope2.686784/2.707968ms、tick更新17.59232ms；整屏一页压力透明第二遍3.462976/3.981312ms、cloud current1.181216/1.407008ms、demand0.356352/0.425312ms、Resolve0.05232/0.063488ms。它们是少量粗粒度局部样本，非P50/P95或正式同条件对比。Renderer的updateTimings为空，不冒称测得该通道；IBL成本来自独立GPU oracle在实际production select前后使用timestamp marker测量。PNG/JSON及原失败保留`.local/weather-m3/`。本轮未创建commit。
+
+
+M3 prefix成本收口修复：同一256×192整屏透明/固定相机/固定time，分别6,291,456B（全部hit）、2,646,528B（约50%hit）、512B（一页）运行10帧，实际scope粗样本见`renderer-cache-cost.json`及修复后`renderer-cache-early.json`。原全hit云生产5.84～5.97ms，超过近全miss约1.14～1.19ms，判定优化实现失败；根因是达到早停T阈值后仍为每checkpoint重新积分。修复为达到全通道T≤.001后保持相同光学早停结果、完整写剩余节点，避免遗漏写域且符合direct kernel早停语义。
+
+修复后：全hit云0.804～1.113ms、透明shade1.189～1.215ms；50%云0.778～1.130ms、shade2.649～2.863ms；近全miss云0.661～1.083ms、shade3.338～3.483ms。另加相同demand/clear/history/Resolve税，只有该固定输入证明hit可获收益，不把少量样本称正式benchmark。97帧Renderer全部passed（含0/50/100%容量、可选GI），`numeric-cache-early`在同source身份下passed，原高步数/analytic容差未改。
+
+最终生产source SHA256 `449378f1bb0bb7c3c5b6c56fbdbb5ae0233906f463a83c3df0f4b6813a950693`；前面86d940记录为该次已通过身份，后续仅修复prefix早停并重跑受影响数值/Renderer与最终build/45合同，未重复未受影响的M2完整Renderer。M4未启动。M3基础生产闭包已存在，完整数值矩阵/长期画质/更新峰值和多层成本资格仍按本节未完成项处理。
+
+
+2026-11-08 提交保存：用户授权提交当前M3与Weather Valley示例，按生产实现/示例两个连贯意图分别保存。示例1080p完整command、CPU/准入、off/span/full与效果开关对照详见[示例README](../../examples/modules/weather-transparency/README.md)。该示例复现播放约14.7FPS、GPU command平均约68ms，未宣称M3达到最终性能目标；M4未开始。原始本地JSON/PNG/build日志不加入版本库。

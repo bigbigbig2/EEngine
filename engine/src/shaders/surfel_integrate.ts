@@ -1,3 +1,4 @@
+import { cloudBindingsWgsl } from "./clouds.js";
 import { surfelGiPoolWgsl, type SurfelGiPoolLayout } from "../render/gi/surfel/SurfelGiPool.js";
 import { worldRayInlineWgsl } from "./world_ray_inline.js";
 import { SURFEL_SAMPLING_WGSL } from "./surfel_sampling.js";
@@ -15,14 +16,15 @@ export function surfelIntegrateWgsl(
   materialSource: string,
   virtualTextures: boolean,
   physical = false,
-  diagnostics = true
+  diagnostics = true,
+  clouds = false,
 ): string {
   // Same donor math, different address space. Dynamic indexing a 72-float
   // function array can spill each lane's guiding state to device memory.
   // Thirty-two disjoint workgroup records use 9216B, within the 16KiB baseline.
   const sampling = SURFEL_SAMPLING_WGSL.replaceAll(
     "ptr<function, SurfelGuiding>",
-    "ptr<workgroup, SurfelGuiding>"
+    "ptr<workgroup, SurfelGuiding>",
   );
   return /* wgsl */ `
 ${surfelGiPoolWgsl(pool)}
@@ -48,7 +50,8 @@ ${
     ? `@group(2) @binding(5) var<uniform> surfel_physical: PhysicalEnvironmentParameters;
 @group(2) @binding(6) var surfel_transmittance: texture_2d<f32>;
 @group(2) @binding(7) var surfel_atmosphere_sampler: sampler;
-${atmosphereRuntimeWgsl()}`
+${atmosphereRuntimeWgsl()}
+${clouds ? cloudBindingsWgsl(2, 8, true) : ""}`
     : ""
 }
 fn native_material_constant(base: u32, slot: u32) -> f32 {
@@ -203,7 +206,7 @@ fn surfel_integrate(@builtin(global_invocation_id) id: vec3u, @builtin(local_inv
           complete = false;
         } else if (shadow.status == 1u) {
           let incident = ${physical ? "atmosphere_sun_irradiance(point.position, surfel_physical, surfel_transmittance, surfel_atmosphere_sampler)" : "integrate_frame.sun_irradiance.xyz"};
-          radiance += incident * albedo * n_dot_l / PI * integrate_frame.scales.y;
+          radiance += incident * ${clouds ? "cloud_solar_world(point.position) * " : ""}albedo * n_dot_l / PI * integrate_frame.scales.y;
         }
       }
       // Donor lookup also pays importance to the previous cache. Keep that

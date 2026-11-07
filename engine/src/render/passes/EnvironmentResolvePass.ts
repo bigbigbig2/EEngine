@@ -1,3 +1,6 @@
+import { cloudBindingsWgsl, CLOUD_TRANSPORT_WGSL } from "../../shaders/clouds.js";
+import { CLOUD_PREFIX_QUERY_WGSL } from "../environment/CloudView.js";
+import { cloudLayoutEntries, cloudEntries, type CloudSelection } from "../environment/CloudResources.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -15,7 +18,12 @@ import { NATIVE_LAYERED_OIT_WGSL } from "../../shaders/native_transparency.js";
 
 /** One output writer; existing atmosphere and octahedral kernels are reused.
  * 8x8 independent pixels, sequential image reads/writes, no atomics/barriers. */
-export function environmentResolveWgsl(physical: boolean, oit = false, masks = false): string {
+export function environmentResolveWgsl(
+  physical: boolean,
+  oit = false,
+  masks = false,
+  clouds = false,
+): string {
   return /* wgsl */ `
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${OPTICAL_TRANSPORT_WGSL}
@@ -27,6 +35,15 @@ ${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereSunWgsl(true) : ""}
 @group(0) @binding(3) var<uniform> settings: vec4f; // source, authored P, blur, reserved
 @group(0) @binding(4) var<storage, read> pre_exposure: array<f32>;
 @group(0) @binding(5) var source_environment: texture_2d<f32>;
+${
+  clouds
+    ? `${cloudBindingsWgsl(0, 21)}
+${CLOUD_TRANSPORT_WGSL}
+${CLOUD_PREFIX_QUERY_WGSL.replaceAll("@group(1)", "@group(0)")}
+@group(0) @binding(19) var cloud_l:texture_2d<f32>;
+@group(0) @binding(20) var cloud_t:texture_2d<f32>;`
+    : ""
+}
 @group(0) @binding(6) var output: texture_storage_2d<rgba16float, write>;
 ${
   physical
@@ -47,15 +64,15 @@ ${
 ${NATIVE_LAYERED_OIT_WGSL}
 @group(0) @binding(17) var oit_near: texture_2d<f32>;
 @group(0) @binding(18) var<storage, read> oit_layers: array<u32>;
+`
+    : ""
+}
 ${
   masks
     ? `
 @group(0) @binding(14) var opaque_mask: texture_2d<f32>;
 @group(0) @binding(15) var final_mask: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(16) var final_transparency: texture_storage_2d<r8unorm, write>;
-`
-    : ""
-}
 `
     : ""
 }
@@ -92,7 +109,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       result = eengine_linear_rec709_to_rec2020(radiance * settings.y * exposure);
     }
     ${
-      physical
+      physical && !clouds
         ? `else if (settings.x == 1.0 &&
       (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 1u)) {
       let position = atmosphere_world_to_planet(origin, environment.world_to_unit);
@@ -120,7 +137,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         : ""
     }
   } ${
-    physical
+    physical && !clouds
       ? `else if (environment.aerial_disabled == 0u &&
     (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 5u)) {
     let point = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
@@ -131,6 +148,45 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     result = eengine_apply_optical_transport(color.rgb,
       transport.inscattering * environment.sky_luminance_scale * exposure, transport.transmittance);
   }`
+      : ""
+  }
+  ${
+    clouds
+      ? `
+  let cloud_pixel=clamp(pixel/2,vec2i(0),vec2i(textureDimensions(cloud_l))-1);
+  let optical_l=textureLoad(cloud_l,cloud_pixel,0);
+  let optical_endpoint=textureLoad(cloud_t,cloud_pixel,0);
+  let optical_t=optical_endpoint.rgb;
+  if z > 0.0 {
+    let point=camera.view_projection_matrix_inverse*vec4f(ndc,z,1.0);
+    let distance=length(point.xyz/point.w-origin)*environment.world_to_unit;
+    var transport=CloudOptics(optical_l.rgb,optical_t);
+    if optical_endpoint.a<=0.0||abs(distance-optical_endpoint.a)>max(.01,distance*.01) {
+      transport=cloud_to_depth(id.xy,origin,point.xyz/point.w,transmittance,scattering,higher_order,lut_sampler);
+    }
+    result=eengine_apply_optical_transport(color.rgb,transport.luminance*exposure,transport.transmittance);
+  } else if settings.x==1.0 {
+    let start=cloud_planet(origin,cloud_parameters);
+
+    var disk=0.0;
+    if environment.solar_disabled==0u {
+      let sun=normalize(environment.sun_direction_world);
+      let quad=id.xy&vec2u(0xfffffffeu);
+      let q00=resolve_direction(vec2f(quad),vec2f(size));
+      let q10=resolve_direction(vec2f(quad+vec2u(1u,0u)),vec2f(size));
+      let q01=resolve_direction(vec2f(quad+vec2u(0u,1u)),vec2f(size));
+      let q11=resolve_direction(vec2f(quad+vec2u(1u,1u)),vec2f(size));
+      let nx=select(select(q10,q00,(id.x&1u)!=0u),select(q11,q01,(id.x&1u)!=0u),(id.y&1u)!=0u);
+      let ny=select(select(q01,q11,(id.x&1u)!=0u),select(q00,q10,(id.x&1u)!=0u),(id.y&1u)!=0u);
+      disk=atmosphere_sun_coverage(direction,sun,nx,ny);
+    }
+    let far_sun=atmosphere_solar_luminance(environment.sun_irradiance)*disk;
+    result=eengine_linear_rec709_to_rec2020((optical_l.rgb*environment.sky_luminance_scale+optical_t*far_sun)*exposure);
+  } else {
+    result=eengine_apply_optical_transport(result,optical_l.rgb*exposure,optical_t);
+  }
+
+  `
       : ""
   }
   ${
@@ -159,12 +215,22 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let prior = textureLoad(opaque_mask, pixel, 0);
   // Opaque depth/motion stay paired. Coverage reduces accumulation and boosts
   // reactivity; no fictitious blended transparent motion/average depth.
-  textureStore(final_mask, pixel, vec4f(max(prior.r, coverage), prior.g, prior.ba));
-  textureStore(final_transparency, pixel, vec4f(coverage));
+  textureStore(final_mask, pixel, vec4f(${clouds ? "max(prior.r,max(coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)))" : "max(prior.r,coverage)"}, prior.g, prior.ba));
+  textureStore(final_transparency, pixel, vec4f(${clouds ? "max(coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0))" : "coverage"}));
   `
       : ""
   }
   `
+      : ""
+  }
+  ${
+    clouds && masks && !oit
+      ? `
+  let prior=textureLoad(opaque_mask,pixel,0);
+  let coverage=clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0);
+  textureStore(final_mask,pixel,vec4f(max(prior.r,coverage),prior.g,prior.ba));
+  textureStore(final_transparency,pixel,vec4f(coverage));
+`
       : ""
   }
   textureStore(output, pixel, vec4f(result, color.a));
@@ -194,8 +260,8 @@ export class EnvironmentResolvePass {
     });
   }
 
-  private pipeline(physical: boolean, oit: boolean, masks: boolean): PreparedComputePipeline {
-    const key = `${physical}/${oit}/${masks}`;
+  private pipeline(physical: boolean, oit: boolean, masks: boolean, clouds = false): PreparedComputePipeline {
+    const key = `${physical}/${oit}/${masks}/${clouds}`;
     let pipeline = this.pipelines.get(key);
     if (pipeline) {
       return pipeline;
@@ -234,6 +300,16 @@ export class EnvironmentResolvePass {
     if (oit) {
       entries.push(texture(17, "float"), buffer(18, "read-only-storage"));
     }
+    if (clouds) {
+      entries.push(
+        texture(19, "float"),
+        texture(20, "float"),
+        ...cloudLayoutEntries(21, 4),
+        buffer(28, "uniform"),
+        buffer(29, "read-only-storage"),
+        buffer(30, "read-only-storage"),
+      );
+    }
     if (masks) {
       entries.push(
         texture(14, "float"),
@@ -247,7 +323,7 @@ export class EnvironmentResolvePass {
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: {
         module: this.device.createShaderModule({
-          code: environmentResolveWgsl(physical, oit, masks),
+          code: environmentResolveWgsl(physical, oit, masks, clouds),
         }),
         entryPoint: "main",
       },
@@ -259,6 +335,11 @@ export class EnvironmentResolvePass {
   async preparePipelines(): Promise<void> {
     const jobs: Promise<unknown>[] = [];
     for (const physical of [false, true]) {
+      if (physical)
+        for (const oit of [false, true])
+          for (const masks of [false, true]) {
+            jobs.push(this.pipeline(true, oit, masks, true).prepare());
+          }
       jobs.push(this.pipeline(physical, false, false).prepare());
       if (this.device.features.has("float32-blendable")) {
         jobs.push(
@@ -274,6 +355,14 @@ export class EnvironmentResolvePass {
     graph: FrameGraph,
     input: {
       oit?: { accumulation: ResourceId; reveal: ResourceId; nearColor: ResourceId; layers: ResourceId };
+      clouds?: {
+        luminance: ResourceId;
+        transmission: ResourceId;
+        table: ResourceId;
+        prefix: ResourceId;
+        parameters: ResourceId;
+        selection: CloudSelection;
+      };
       temporal?: { opaque: ResourceId; output: ResourceId; transparency: ResourceId };
       scene: ResourceId;
       depth: ResourceId;
@@ -290,7 +379,7 @@ export class EnvironmentResolvePass {
     },
   ): ResourceId {
     const physical = input.environment !== undefined;
-    const pipeline = this.pipeline(physical, !!input.oit, !!input.temporal);
+    const pipeline = this.pipeline(physical, !!input.oit, !!input.temporal, !!input.clouds);
     const node = graph.add("Environment/Unified Resolve", input, (data, resources, context) => {
       const command = context.encoder as GPUCommandContext;
       const settings = data.settings;
@@ -323,6 +412,15 @@ export class EnvironmentResolvePass {
           { binding: 11, resource: this.sampler },
         );
       }
+      if (data.clouds)
+        entries.push(
+          ...cloudEntries(data.clouds.selection, 21),
+          { binding: 28, resource: { buffer: resources.get(data.clouds.parameters) as GPUBuffer } },
+          { binding: 29, resource: { buffer: resources.get(data.clouds.table) as GPUBuffer } },
+          { binding: 30, resource: { buffer: resources.get(data.clouds.prefix) as GPUBuffer } },
+          { binding: 19, resource: resolveTextureView(resources.get(data.clouds.luminance)) },
+          { binding: 20, resource: resolveTextureView(resources.get(data.clouds.transmission)) },
+        );
       if (data.oit) {
         entries.push(
           { binding: 12, resource: resolveTextureView(resources.get(data.oit.accumulation)) },
@@ -372,6 +470,11 @@ export class EnvironmentResolvePass {
       input.transmittance,
       input.scattering,
       input.higherOrder,
+      input.clouds?.table,
+      input.clouds?.prefix,
+      input.clouds?.parameters,
+      input.clouds?.luminance,
+      input.clouds?.transmission,
       input.oit?.accumulation,
       input.oit?.reveal,
       input.oit?.nearColor,

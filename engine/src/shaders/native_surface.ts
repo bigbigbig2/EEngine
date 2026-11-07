@@ -1,4 +1,5 @@
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
+import { cloudLayoutEntries } from "../render/environment/CloudResources.js";
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
 import { nativeGeometryInputsWgsl } from "./native_geometry_inputs.js";
@@ -53,6 +54,7 @@ export interface NativeSurfaceShaderProfile {
   readonly unlit: boolean;
   readonly reactive: boolean;
   readonly physicalSun?: boolean;
+  readonly clouds?: boolean;
   readonly vsmFilter?: VsmFilterMode;
   readonly ambientOcclusion?: AmbientOcclusionConsumer;
   readonly costSlice?: NativeSurfaceCostSlice;
@@ -250,6 +252,7 @@ export function nativeSurfaceBindingGroups(
   }
   if (!profile.unlit && profile.physicalSun) {
     lighting.push(...nativeSurfacePhysicalSunLayoutEntries());
+    if (profile.clouds) lighting.push(...cloudLayoutEntries(21, 4, true));
   }
   if (profile.compact) {
     material.push(read(2));
@@ -334,7 +337,7 @@ export function nativeSurfaceShadingWgsl(
     : /* wgsl */ `
 ${localLighting.source}
 ${vsmSamplingWgsl(true, profile.vsmFilter ?? "stable-pcf")}
-${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(costSlice === "G" || costSlice === "K") : ""}
+${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(costSlice === "G" || costSlice === "K", profile.clouds) : ""}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}
 struct NativeShadingView {

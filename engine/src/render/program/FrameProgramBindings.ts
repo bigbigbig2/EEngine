@@ -67,6 +67,8 @@ export type SceneFrameBindings = Readonly<{
   localLightCounters: GPUBuffer;
   lightingSunRevision: number;
   environment: PhysicalEnvironmentView | null;
+  clouds?: import("../environment/CloudView.js").CloudView;
+  cloudDemand?: import("../environment/CloudDemand.js").CloudDemand;
   /** Persistent VSM owner; null is valid for the explicit shadow-disabled profile. */
   vsm: VsmResources | null;
   /** Frame-local directional light/clipmap constants published by the environment owner. */

@@ -140,6 +140,7 @@ interface ViewObservation {
   readonly sceneRevision: number;
   readonly lightRevision: number;
   readonly environmentRevision: number;
+  readonly weatherRevision: number;
   readonly sources: readonly (readonly [object, number, number])[];
 }
 interface ViewFrameBatch {
@@ -281,7 +282,7 @@ export class Renderer {
     const compact = native.publication.bins.length > 1;
     const lightRecords = lit && scene.lights.elements.length > 0;
     const visibilityDiagnostics = this._instrumentation.visibilityDiagnostics;
-    const key = `${world.identity}/${native.identity}/${native.revision}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${scene.physical_environment.source}/${Boolean(scene.lights.environment)}/native/${lightRecords}/visibility-${visibilityDiagnostics}`;
+    const key = `${scene.physical_environment.weather.snapshot().enabled}/${world.identity}/${native.identity}/${native.revision}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${scene.physical_environment.source}/${Boolean(scene.lights.environment)}/native/${lightRecords}/visibility-${visibilityDiagnostics}`;
     const current = this.pipelineReadiness.get(state);
     if (current?.key === key) {
       if (current.error !== undefined) {
@@ -360,6 +361,14 @@ export class Renderer {
           );
         }
         jobs.push(this._environmentResolve.preparePipelines(), state.transparency.preparePipelines());
+      }
+      if (world.physical && scene.physical_environment.weather.snapshot().enabled) {
+        jobs.push(
+          world.physical.clouds.prepare(),
+          world.physical.ibl.prepareCloudPipelines(),
+          state.clouds.prepare(),
+          state.cloudDemand.prepare(),
+        );
       }
       if (world.physical) {
         jobs.push(world.physical.preparePipelines(), this._environmentResolve.preparePipelines());
@@ -2319,6 +2328,7 @@ export class Renderer {
       state.ao.releaseHistory();
       state.surface.releaseFrameResources();
       state.transparency.releaseFrameResources(state.lastFence);
+      state.clouds.release(state.lastFence);
       state.reflection?.releaseHistory();
       const retirement = state.lastFence.then(() => {
         if (state.extentRetirement === retirement) {
@@ -2404,6 +2414,7 @@ export class Renderer {
       sceneRevision: view.scene.changeRevision,
       lightRevision: view.scene.lights.version,
       environmentRevision: view.scene.physical_environment.revision,
+      weatherRevision: view.scene.physical_environment.weather.snapshot().revision,
       sources: view.scene.sources.map((source) => [source, source.generation, source.revision] as const),
     };
   }
@@ -2481,6 +2492,7 @@ export class Renderer {
         o.scene.changeRevision === o.sceneRevision &&
         o.scene.lights.version === o.lightRevision &&
         o.scene.physical_environment.revision === o.environmentRevision &&
+        o.scene.physical_environment.weather.snapshot().revision === o.weatherRevision &&
         !o.scene.disposed &&
         o.sources.every(([source, generation, revision]) => {
           const current = source as { generation: number; revision: number };
@@ -2705,7 +2717,7 @@ export class Renderer {
     const runtime = this._graphics.render_world_if_created?.runtime(scene);
     if (!runtime) {
       const source = scene.physical_environment.source;
-      const key = `empty/${world.identity}/${state.format}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${source}/${this.fsr3_enabled}/${this.bloom_enabled}`;
+      const key = `empty/${scene.physical_environment.weather.snapshot().enabled}/${world.identity}/${state.format}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${source}/${this.fsr3_enabled}/${this.bloom_enabled}`;
       let entry = this.pipelineReadiness.get(state);
       if (entry?.key !== key) {
         entry = { key, ready: false, error: undefined as unknown };
@@ -2719,6 +2731,14 @@ export class Renderer {
           state.exposure.preparePipelines(),
           this.presentFor(state.format).preparePipelines(false),
         ];
+        if (world.physical && scene.physical_environment.weather.snapshot().enabled) {
+          jobs.push(
+            world.physical.clouds.prepare(),
+            world.physical.ibl.prepareCloudPipelines(),
+            state.clouds.prepare(),
+            state.cloudDemand.prepare(),
+          );
+        }
         if (world.physical) {
           jobs.push(world.physical.preparePipelines());
         }
@@ -2748,6 +2768,7 @@ export class Renderer {
     // Resolve pending material edits before deciding whether any lit receiver
     // still exists. The second readiness check includes the resulting profile.
     runtime.nativeMaterials!.setSurfelGiEnabled(this._surfelGiSettings.enabled);
+    runtime.nativeMaterials!.setCloudProfile(scene.physical_environment.weather.snapshot().enabled);
     runtime.nativeMaterials!.setVsmFilterProfile(this._vsmSettings.filterMode);
     runtime.nativeMaterials!.setAmbientOcclusionProfile(
       ambientOcclusionConsumer(this._ambientOcclusionSettings),
@@ -2941,7 +2962,7 @@ export class Renderer {
         batch.devicePrepared.add(streaming);
       }
       command.diagnostics?.add(RendererMetric.PublishedGeometryPages, publishedGeometryPages);
-      const environmentSourceKey = `${scene.physical_environment.source}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
+      const environmentSourceKey = `${scene.physical_environment.weather.snapshot().enabled}/${scene.physical_environment.source}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
       if (state.environmentSourceKey !== environmentSourceKey) {
         state.invalidate();
         state.reflection?.invalidate();
@@ -3008,10 +3029,12 @@ export class Renderer {
       }
       const environmentView =
         world.physical?.selectView(
-          command.gpu_encoder,
+          command,
           batch.environmentSnapshots.get(scene)!,
           [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
           environmentSource === "physical" && runtime.nativeMaterials!.hasLit,
+          state,
+          cameraCut || cameraChanged || state.resetPending,
         ) ?? null;
       if (firstWorldView && environmentGeneration !== undefined && environmentGeneration !== null) {
         world.physical!.writeParameters((buffer, data) =>
@@ -3436,6 +3459,8 @@ export class Renderer {
         localLightCounters: runtime.counterSink,
         lightingSunRevision: environmentGeneration ?? world.physical?.state.active?.snapshot.generation ?? 0,
         environment: environmentView,
+        clouds: state.clouds,
+        cloudDemand: state.cloudDemand,
         vsm: world.vsm,
         vsmFrame:
           vsmPreview === null
@@ -3494,6 +3519,7 @@ export class Renderer {
             : "off",
         shadowProfile: vsmEnabled ? world.vsm!.profile : hasLit ? "shadow-disabled" : "off",
         physicalEnvironment: world.physical !== null,
+        clouds: scene.physical_environment.weather.snapshot().enabled,
         environmentSource,
         fsr3Enabled: this.fsr3_enabled && descriptor.options.temporal !== false,
         bloomEnabled: this.bloom_enabled,
@@ -3616,6 +3642,7 @@ export class Renderer {
           state.lighting.releaseFrameResources();
         }
         state.environmentSourceKey = environmentSourceKey;
+        if (!scene.physical_environment.weather.snapshot().enabled) state.clouds.release(command.gpuDone);
         state.exposure.commit(command.gpuDone);
         state.temporal.commit(sampleIndex);
         temporalActive = false;
@@ -3756,7 +3783,7 @@ export class Renderer {
       outputHeight: state.outputHeight,
       fsr3Enabled: this.fsr3_enabled && descriptor.options.temporal !== false,
     });
-    const sourceKey = `${source}/${scene.lights.version}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
+    const sourceKey = `${scene.physical_environment.weather.snapshot().enabled}/${source}/${scene.lights.version}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
     if (state.historyRuntime !== null || state.environmentSourceKey !== sourceKey) {
       state.invalidate();
     }
@@ -3805,11 +3832,19 @@ export class Renderer {
     const zeroBindings = {
       camera: camera.buffer,
       physical: world.physical,
+      cloudView: state.clouds,
+      cloudSelection:
+        world.physical?.selectView(
+          command,
+          snapshot,
+          [state.camera.worldMatrix[12]!, state.camera.worldMatrix[13]!, state.camera.worldMatrix[14]!],
+          false,
+        ).clouds ?? null,
       authored: source === "authored" ? environment.lights.authoredIbl.backgroundTexture : null,
       output: this.observationOutput(observation, batch).createView(),
       settings: { source, exposure: this._authoredBackgroundExposure, blur: this._authoredBackgroundBlur },
     };
-    const graphKey = `zero/${descriptor.id}/${state.identity}/${world.identity}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${state.format}/${source}/${policy}/${this.bloom_enabled}`;
+    const graphKey = `zero/${scene.physical_environment.weather.snapshot().enabled}/${descriptor.id}/${state.identity}/${world.identity}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${state.format}/${source}/${policy}/${this.bloom_enabled}`;
     const compiled = this._graphCache.getOrCreate(
       graphKey,
       () => {
@@ -3848,6 +3883,7 @@ export class Renderer {
       state.ao.releaseHistory();
       state.surface.releaseFrameResources();
       state.transparency.releaseFrameResources(fence);
+      if (!scene.physical_environment.weather.snapshot().enabled) state.clouds.release(fence);
       state.localLights.releaseFrameResources();
       state.lighting.releaseFrameResources();
       this.retireReflections(fence, state);
@@ -3918,8 +3954,9 @@ export class Renderer {
         for (const observation of observations) {
           if (
             observation.scene === scene &&
-            scene.physical_environment.source === "physical" &&
-            this._graphics.render_world_if_created?.runtime(scene)?.nativeMaterials?.hasLit
+            ((scene.physical_environment.source === "physical" &&
+              this._graphics.render_world_if_created?.runtime(scene)?.nativeMaterials?.hasLit) ||
+              scene.physical_environment.weather.snapshot().enabled)
           ) {
             const matrix = observation.state.camera.worldMatrix;
             probes.add([matrix[12]!, matrix[13]!, matrix[14]!].map(Math.fround).join(","));

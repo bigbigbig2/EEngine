@@ -1,3 +1,4 @@
+import { cloudLayoutEntries, cloudEntries } from "../../environment/CloudResources.js";
 import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import type { WorldRayScene } from "../../rayquery/WorldRayScene.js";
@@ -43,7 +44,7 @@ export class SurfelGiIntegrator {
     private readonly pipeline: GPUComputePipeline,
     private readonly groups: readonly GPUBindGroup[],
     private readonly frame: GPUBuffer,
-    private readonly stack: GPUBuffer
+    private readonly stack: GPUBuffer,
   ) {
     pool.account(frame, "resident");
     pool.account(stack, "transient");
@@ -59,13 +60,13 @@ export class SurfelGiIntegrator {
     sampler: GPUSampler,
     feedback?: GPUBuffer,
     physical?: PhysicalEnvironmentView,
-    diagnostics = true
+    diagnostics = true,
   ): Promise<SurfelGiIntegrator> {
     const device = pool.device;
     const storage = (binding: number, writable = false): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: GPUShaderStage.COMPUTE,
-      buffer: { type: writable ? "storage" : "read-only-storage" }
+      buffer: { type: writable ? "storage" : "read-only-storage" },
     });
     const traceBindings = [0, 1, 2, 3, 4, 6, 9, 10, 11, 12];
     const traceEntries = traceBindings.map((binding) => storage(binding, binding === 3));
@@ -73,19 +74,20 @@ export class SurfelGiIntegrator {
       storage(0, true),
       storage(1),
       storage(2, true),
-      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } }
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
     ];
     const lightEntries: GPUBindGroupLayoutEntry[] = [
+      ...(physical?.clouds ? cloudLayoutEntries(8, 4, true) : []),
       ...(materials.virtualTextures ? [storage(1, true)] : []),
       {
         binding: 2,
         visibility: GPUShaderStage.COMPUTE,
-        texture: { sampleType: "float", viewDimension: "2d" }
+        texture: { sampleType: "float", viewDimension: "2d" },
       },
       {
         binding: 3,
         visibility: GPUShaderStage.COMPUTE,
-        texture: { sampleType: "float", viewDimension: "2d" }
+        texture: { sampleType: "float", viewDimension: "2d" },
       },
       { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
       ...(physical === undefined
@@ -93,14 +95,14 @@ export class SurfelGiIntegrator {
         : [
             { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" as const } },
             { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" as const } },
-            { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" as const } }
-          ])
+            { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" as const } },
+          ]),
     ];
     if (materials.virtualTextures && feedback === undefined)
       throw new Error("Surfel GI requires the real VT feedback owner");
     validateWorldRayBindings(
       device.limits,
-      [traceEntries, cacheEntries, lightEntries, materials.layoutEntries].map((entries) => ({ entries }))
+      [traceEntries, cacheEntries, lightEntries, materials.layoutEntries].map((entries) => ({ entries })),
     );
     const stackBytes = pool.layout.capacity * 136 * 4;
     if (device.limits.maxComputeWorkgroupStorageSize < 11264) {
@@ -112,7 +114,7 @@ export class SurfelGiIntegrator {
     const frame = device.createBuffer({
       label: "SurfelGI/integration frame",
       size: 112,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     let stack: GPUBuffer | undefined;
     let retained = false;
@@ -120,7 +122,7 @@ export class SurfelGiIntegrator {
       stack = device.createBuffer({
         label: "SurfelGI/inline traversal stack",
         size: stackBytes,
-        usage: GPUBufferUsage.STORAGE
+        usage: GPUBufferUsage.STORAGE,
       });
       // Hold the captured scene across asynchronous compilation, including frame
       // cancellation while no completed integrator owner exists yet.
@@ -133,7 +135,8 @@ export class SurfelGiIntegrator {
         materials.source,
         materials.virtualTextures,
         physical !== undefined,
-        diagnostics
+        diagnostics,
+        !!physical?.clouds,
       );
       const key = JSON.stringify(entries) + code;
       let programs = this.programs.get(device);
@@ -149,7 +152,7 @@ export class SurfelGiIntegrator {
           const pipeline = await device.createComputePipelineAsync({
             label: "SurfelGI/donor guided integration",
             layout: device.createPipelineLayout({ bindGroupLayouts: layouts }),
-            compute: { module, entryPoint: "surfel_integrate" }
+            compute: { module, entryPoint: "surfel_integrate" },
           });
           return { pipeline, layouts };
         })();
@@ -165,23 +168,24 @@ export class SurfelGiIntegrator {
         stack,
         scene.instances,
         scene.coverage,
-        ...scene.banks
+        ...scene.banks,
       ];
       const groups = [
         device.createBindGroup({
           layout: layouts[0]!,
-          entries: traceResources.map((buffer, i) => ({ binding: traceBindings[i]!, resource: { buffer } }))
+          entries: traceResources.map((buffer, i) => ({ binding: traceBindings[i]!, resource: { buffer } })),
         }),
         device.createBindGroup({
           layout: layouts[1]!,
           entries: [pool.buffer, grid.buffer, pool.control, frame].map((buffer, binding) => ({
             binding,
-            resource: { buffer }
-          }))
+            resource: { buffer },
+          })),
         }),
         device.createBindGroup({
           layout: layouts[2]!,
           entries: [
+            ...(physical?.clouds ? cloudEntries(physical.clouds, 8, true) : []),
             ...(materials.virtualTextures ? [{ binding: 1, resource: { buffer: feedback! } }] : []),
             { binding: 2, resource: noise },
             { binding: 3, resource: environment },
@@ -191,11 +195,11 @@ export class SurfelGiIntegrator {
               : [
                   { binding: 5, resource: { buffer: physical.parameters } },
                   { binding: 6, resource: physical.luts.views.transmittance },
-                  { binding: 7, resource: physical.luts.sampler }
-                ])
-          ]
+                  { binding: 7, resource: physical.luts.sampler },
+                ]),
+          ],
         }),
-        device.createBindGroup({ layout: layouts[3]!, entries: materials.entries })
+        device.createBindGroup({ layout: layouts[3]!, entries: materials.entries }),
       ];
       return new SurfelGiIntegrator(pool, scene, pipeline, groups, frame, stack);
     } catch (error) {
@@ -215,7 +219,7 @@ export class SurfelGiIntegrator {
     f.set(input.camera, 0);
     f.set(
       input.camera.map((v) => Math.floor(v / 0.2) * 0.2 + 0.001),
-      4
+      4,
     );
     f.set(input.sunDirection, 8);
     f.set(input.sunIrradiance, 12);

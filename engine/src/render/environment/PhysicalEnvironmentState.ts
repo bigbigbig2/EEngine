@@ -1,3 +1,4 @@
+import { PhysicalWeatherInput, type PhysicalWeatherSnapshot } from "./PhysicalWeather.js";
 export type EnvironmentSource = "physical" | "authored" | "none";
 
 export const PHYSICAL_LIGHTING_DIAGNOSTICS = Object.freeze({
@@ -9,7 +10,7 @@ export const PHYSICAL_LIGHTING_DIAGNOSTICS = Object.freeze({
   "aerial-only": 5,
   "base-specular-only": 6,
   "coat-only": 7,
-  "emissive-only": 8
+  "emissive-only": 8,
 });
 export type PhysicalLightingDiagnostic = keyof typeof PHYSICAL_LIGHTING_DIAGNOSTICS;
 
@@ -25,6 +26,7 @@ export interface PhysicalEnvironmentSnapshot {
   readonly solarEnabled: boolean;
   readonly source: EnvironmentSource;
   readonly timeSeconds: number;
+  readonly weather?: PhysicalWeatherSnapshot;
   readonly lutGeneration: number;
   readonly worldToUnit: number;
   /** Unit vector from a world point toward the sun, not light travel direction. */
@@ -38,6 +40,7 @@ export interface PhysicalEnvironmentSnapshot {
 
 /** Authoritative scene/world input for the pinned Earth atmosphere profile. */
 export class PhysicalEnvironmentInput {
+  readonly weather = new PhysicalWeatherInput();
   /** Background and IBL share this source. Authored requires Scene.lights.environment.
    * Source changes invalidate View color histories; no GPU resources are owned here. */
   private sourceValue: EnvironmentSource = "physical";
@@ -147,6 +150,7 @@ export class PhysicalEnvironmentInput {
       solarEnabled: this.solarEnabled,
       source: this.source,
       timeSeconds: this.timeSeconds,
+      weather: this.weather.snapshot(),
       lutGeneration: 1,
       worldToUnit: this.worldToUnit,
       sunDirectionWorld: Object.freeze([...this.sunDirectionWorld]) as readonly [number, number, number],
@@ -154,7 +158,7 @@ export class PhysicalEnvironmentInput {
       skyLuminanceScale: this.skyLuminanceScale,
       lightingDiagnostic: this.lightingDiagnostic,
       aerialPerspectiveEnabled: this.aerialPerspectiveEnabled,
-      shadowLength: Object.freeze([...this.shadowLength]) as readonly [number, number]
+      shadowLength: Object.freeze([...this.shadowLength]) as readonly [number, number],
     });
   }
 }
@@ -188,7 +192,7 @@ export class PhysicalEnvironmentState {
       generation: this.nextGeneration,
       sunDirectionWorld: Object.freeze([...snapshot.sunDirectionWorld]) as readonly [number, number, number],
       sunIrradiance: Object.freeze([...snapshot.sunIrradiance]) as readonly [number, number, number],
-      shadowLength: Object.freeze([...snapshot.shadowLength]) as readonly [number, number]
+      shadowLength: Object.freeze([...snapshot.shadowLength]) as readonly [number, number],
     });
     this.pending = { snapshot: immutable, lutReady };
     return this.nextGeneration;

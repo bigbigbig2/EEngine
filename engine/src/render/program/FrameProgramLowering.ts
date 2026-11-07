@@ -1,4 +1,5 @@
 import type { NativeTransparency } from "../surface/NativeTransparency.js";
+import { cloudEntries } from "../environment/CloudResources.js";
 import { PHYSICAL_LIGHTING_DIAGNOSTICS } from "../environment/PhysicalEnvironmentState.js";
 import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
@@ -150,6 +151,101 @@ function compileSceneGraph(
   graph.programKey = plan.key;
   graph.diagnosticLayoutKey = owners.diagnosticLayoutKey ?? "none";
   const { result, cameraBuffer, builtHzb } = lowerVisibility(plan, graph, bind, owners);
+  let cloudProducts:
+    | {
+        luminance: ResourceId;
+        transmission: ResourceId;
+        table: ResourceId;
+        prefix: ResourceId;
+        parameters: ResourceId;
+      }
+    | undefined;
+  if (request.clouds) {
+    const owner = initial.clouds!;
+    const products = owner.allocate(
+      request.internalWidth,
+      request.internalHeight,
+      !!request.hasTransparency,
+      initial.environment!.clouds!.prefixBudgetBytes,
+    );
+    const imported = (name: string, select: (p: typeof products) => GPUBuffer | GPUTexture): ResourceId =>
+      graph.import_resource(
+        name,
+        { kind: "imported" },
+        bind(name, (bindings) =>
+          select(
+            bindings.clouds!.allocate(
+              request.internalWidth,
+              request.internalHeight,
+              !!request.hasTransparency,
+              bindings.environment!.clouds!.prefixBudgetBytes,
+            ),
+          ),
+        ),
+      );
+    cloudProducts = {
+      luminance: imported("Cloud/current L", (p) => p.luminance),
+      transmission: imported("Cloud/current T", (p) => p.transmission),
+      table: imported("Cloud/current ray pages", (p) => p.table),
+      prefix: imported("Cloud/current prefix", (p) => p.prefix),
+      parameters: imported("Cloud/view parameters", (p) => p.parameters),
+    };
+    const node = graph.add(
+      "Cloud/current integration and transparent prefix",
+      bind("cloud-frame", (bindings) => ({ bindings })),
+      (data, resources, context) => {
+        const f = data.bindings;
+        const command = context.encoder as GPUCommandContext;
+        const depth = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
+        const geometry = nativeWinnerGeometry(
+          f.job.assets,
+          f.job.prepared.workSet.frameVertices,
+          resources.get(result.frame.meshletWork.records) as GPUBuffer,
+          resources.get(result.frame.frameInstances) as GPUBuffer,
+          f.runtime,
+        );
+        f.clouds!.encode(
+          command,
+          f.environment!.clouds!,
+          resources.get(cameraBuffer) as GPUBuffer,
+          depth.gpu_texture ?? depth,
+          [
+            f.environment!.luts.views.transmittance,
+            f.environment!.luts.views.scattering,
+            f.environment!.luts.views.higherOrderScattering,
+          ],
+          f.environment!.luts.sampler,
+          (table) => {
+            if (request.hasTransparency)
+              f.cloudDemand!.encode(
+                command,
+                geometry,
+                f.job.prepared.workSet.meshletWorkCandidate!.capacity,
+                resources.get(cameraBuffer) as GPUBuffer,
+                table,
+                resources.get(cloudProducts!.parameters) as GPUBuffer,
+              );
+          },
+          f.environment!.clouds!.sampledTime,
+          String(f.environment!.clouds!.revision),
+          f.reflectionReset,
+        );
+      },
+    );
+    node.read(cameraBuffer);
+    node.read(result.frame.depth);
+    node.read(result.frame.meshletWork.records);
+    node.read(result.frame.frameInstances);
+    node.read(result.frame.frameGeometry);
+    node.read(cloudProducts.parameters);
+    for (const id of [
+      cloudProducts.luminance,
+      cloudProducts.transmission,
+      cloudProducts.table,
+      cloudProducts.prefix,
+    ])
+      node.write(id);
+  }
   if (owners.visibilityDiagnostics) {
     const counter = owners.visibilityCounter;
     if (!counter) throw new Error("Visibility diagnostic reducer owner is unavailable");
@@ -879,6 +975,7 @@ function compileSceneGraph(
             parameters: frame.environment.parameters,
           }),
         );
+        if (request.clouds) entries.push(...cloudEntries(frame.environment.clouds!, 21, true));
       }
     }
     return entries;
@@ -1199,6 +1296,15 @@ function compileSceneGraph(
           return value.gpu_texture ?? value;
         };
         const entries = nativeLightingEntries(frame, resources).filter((entry) => entry.binding !== 11);
+        if (request.clouds) {
+          entries.splice(0, entries.length, ...entries.filter((e) => e.binding < 21));
+          entries.push(
+            ...cloudEntries(frame.environment!.clouds!, 21),
+            { binding: 28, resource: { buffer: resources.get(cloudProducts!.parameters) as GPUBuffer } },
+            { binding: 29, resource: { buffer: resources.get(cloudProducts!.table) as GPUBuffer } },
+            { binding: 30, resource: { buffer: resources.get(cloudProducts!.prefix) as GPUBuffer } },
+          );
+        }
         if (frame.environment) {
           const sampler = owners.transparency.airSampler;
           entries.push(
@@ -1284,6 +1390,7 @@ function compileSceneGraph(
       virtualMetadata,
       ...(virtualBanks ?? []),
       ...vtResources,
+      ...(cloudProducts ? Object.values(cloudProducts) : []),
     ]) {
       if (id !== undefined && id !== null) {
         transparent.read(id);
@@ -1308,7 +1415,7 @@ function compileSceneGraph(
     finish.make_side_effect();
   }
   const finalTemporal =
-    oit && temporalMask !== null
+    (oit || cloudProducts) && temporalMask !== null
       ? {
           opaque: temporalMask,
           output: -1,
@@ -1342,6 +1449,9 @@ function compileSceneGraph(
           width: request.internalWidth,
           height: request.internalHeight,
           oit,
+          clouds: cloudProducts
+            ? { ...cloudProducts, selection: bind("cloud-selection", (f) => f.environment!.clouds!) }
+            : undefined,
           temporal: finalTemporal,
           settings: bind("environment-resolve-settings", (bindings) => bindings.authoredBackground!),
         });

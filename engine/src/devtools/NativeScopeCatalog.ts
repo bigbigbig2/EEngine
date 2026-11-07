@@ -700,5 +700,9 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     role: "production" as const,
   })),
   { id: 246, owner: "Transparency", name: "Transparency/receiver demand", domain: "gpu", role: "production" },
-  { id: 247, owner: "Transparency", name: "Transparency/forward WBOIT", domain: "gpu", role: "production" },
+  { id: 247, owner: "Transparency", name: "Transparency/layered OIT", domain: "gpu", role: "production" },
+  { id: 248, owner: "Cloud", name: "Cloud/solar BSM", domain: "gpu", role: "production" },
+  { id: 249, owner: "Cloud", name: "Cloud/view integration", domain: "gpu", role: "production" },
+  { id: 250, owner: "Cloud", name: "Cloud/reconstruction", domain: "gpu", role: "production" },
+  { id: 251, owner: "Cloud", name: "Cloud/demand", domain: "gpu", role: "production" },
 ];

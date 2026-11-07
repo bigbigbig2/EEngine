@@ -67,6 +67,7 @@ export interface NativeSceneMaterialSource {
 }
 
 interface Snapshot {
+  readonly clouds: boolean;
   readonly reflections: SssrProfile;
   readonly vsmFilter: VsmFilterMode;
   readonly ambientOcclusion: AmbientOcclusionConsumer;
@@ -133,6 +134,13 @@ export class GpuNativeMaterialScene {
   }
   readonly ready: Promise<void>;
   readonly products: NativeMaterialProducts | null;
+  private clouds = false;
+  setCloudProfile(enabled: boolean): void {
+    if (enabled !== this.clouds) {
+      this.clouds = enabled;
+      this.dirty = true;
+    }
+  }
   private active: Snapshot | null = null;
   private candidate: Snapshot | null = null;
   private prepared: Snapshot | null = null;
@@ -530,6 +538,7 @@ export class GpuNativeMaterialScene {
         finalPixel: true,
         unlit: source.material.is_unlit,
         physicalSun: this.physicalSun && !source.material.is_unlit,
+        clouds: this.clouds,
       });
       const providers = groups.reduce((sum, group) => sum + group.filter((entry) => entry.texture).length, 0);
       const productTextures = graph.productReads?.some((read) => read.field.constant === undefined) ? 1 : 0;
@@ -541,6 +550,7 @@ export class GpuNativeMaterialScene {
           this.graphics.device.limits.maxSampledTexturesPerShaderStage -
             providers -
             (source.material.transparency_mode === TransparencyMode.Transparent && this.physicalSun ? 3 : 0) -
+            (this.clouds && source.material.transparency_mode === TransparencyMode.Transparent ? 4 : 0) -
             productTextures -
             nativeMaterialVirtualTextures(graph, this.texturePublications).length,
         ),
@@ -739,6 +749,7 @@ export class GpuNativeMaterialScene {
           : "base";
     if (
       previous !== undefined &&
+      previous.clouds === this.clouds &&
       previous.surfelGiEnabled === this.surfelGiEnabled &&
       giMaterials.every((material, index) => {
         const old = previous.giMaterials[index];
@@ -806,6 +817,7 @@ export class GpuNativeMaterialScene {
                 productGeometry: this.productGeometry,
                 vsmFilter: this.vsmFilter,
                 layers: "shade",
+                clouds: this.clouds,
               }),
               insertion: nativeTransparencyDescriptor(source.program, bindings[index]!.layoutEntries, {
                 unlit: true,
@@ -833,6 +845,7 @@ export class GpuNativeMaterialScene {
               vsmFilter: this.vsmFilter,
               ambientOcclusion: this.ambientOcclusion,
               physicalSun: this.physicalSun && !this.materialSources[index]!.material.is_unlit,
+              clouds: this.clouds,
               costSlice: this.graphics.diagnosticExperiment.nativeCostSlice,
             },
             this.graphics.device.limits,
@@ -855,6 +868,7 @@ export class GpuNativeMaterialScene {
     });
     return {
       revision: this.nextRevision++,
+      clouds: this.clouds,
       surfelGiEnabled: this.surfelGiEnabled,
       giMaterials: Object.freeze(giMaterials),
       reflections,

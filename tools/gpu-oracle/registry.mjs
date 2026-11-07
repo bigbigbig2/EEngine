@@ -10,6 +10,12 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({name:"weather-m3-renderer",file:"engine/tests/oracle/weather-m3-renderer-gpu.mjs",url:"/engine/tests/oracle/weather-m3-renderer-gpu.mjs",entry:"runWeatherM3RendererGpu",
+    requiredFeatures:["float32-blendable","texture-formats-tier1","texture-compression-bc"],requiredLimits:{maxStorageBuffersPerShaderStage:16},allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/",".local/extreme-web-asset/"],timeoutMs:300000,
+    description:"M3 real Renderer cloud sky and native transparent consumption."}),
+  Object.freeze({name:"weather-m3",file:"engine/tests/oracle/weather-m3-gpu.mjs",url:"/engine/tests/oracle/weather-m3-gpu.mjs",entry:"runWeatherM3Gpu",
+    requiredFeatures:["texture-formats-tier1","timestamp-query"],requiredLimits:{maxStorageBuffersPerShaderStage:16},allowPrefixes:["engine/src/render/assets/"],timeoutMs:300000,
+    description:"M3 cloud production kernels, solar and complete IBL publication."}),
   Object.freeze({ name: "transparency-working-set", file: "engine/tests/oracle/transparency-working-set-gpu.mjs",
     url: "/engine/tests/oracle/transparency-working-set-gpu.mjs", entry: "runTransparencyWorkingSetGpu",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },

@@ -91,7 +91,7 @@ export class NativeTransparency {
       frame.nearColor.format !== "rgba16float" ||
       frame.nearColor.width !== frame.depth.width ||
       frame.nearColor.height !== frame.depth.height ||
-      frame.layers.size !== frame.depth.width * frame.depth.height * NATIVE_OIT_LAYER_COUNT * 4 ||
+      frame.layers.size < frame.depth.width * frame.depth.height * NATIVE_OIT_LAYER_COUNT * 4 ||
       frame.depth.format !== "depth32float" ||
       frame.accumulation.width !== frame.depth.width ||
       frame.accumulation.height !== frame.depth.height ||
