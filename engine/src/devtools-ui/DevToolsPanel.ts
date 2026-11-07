@@ -1,3 +1,4 @@
+import { gpuFrameIntervals } from "../devtools/FrameQueries.js";
 import type { DevToolsPort, RendererControlRequest } from "../devtools/DevToolsPort.js";
 import type { FrameKey } from "../devtools/FrameIdentity.js";
 import type { CaptureDocument, CapturedFrame, CapturedMetricSample } from "../devtools/CaptureSchema.js";
@@ -1360,7 +1361,7 @@ export class DevToolsPanel {
     };
 
     const cpuCard = createStatCard("Attempt wall");
-    const gpuCard = createStatCard("GPU Scope Sum", true);
+    const gpuCard = createStatCard("GPU command elapsed", true);
     const subCard = createStatCard("Submission");
     const covCard = createStatCard("Coverage");
 
@@ -1750,7 +1751,7 @@ export class DevToolsPanel {
         <span class="rail-serial-tag">#${row.key.attemptSerial}</span>
         <div class="rail-metrics-col">
           <span class="wall">wall ${this.ms(row.attemptWallMs)}</span>
-          <span class="gpu">gpu ${this.ms(row.gpuScopeSumMs)}</span>
+          <span class="gpu">gpu ${this.ms(row.gpuCommandMs)}</span>
         </div>
         <span class="${dotClass}" title="${row.dropped ? "dropped" : row.pending ? "pending" : "ok"}"></span>
       `;
@@ -1772,7 +1773,7 @@ export class DevToolsPanel {
     // 更新侧栏 KPI 看板卡片
     const selectedRow = rows.find((r) => frame && frameKeyString(r.key) === frameKeyString(frame.key));
     this.statCpuVal.textContent = this.ms(selectedRow?.attemptWallMs ?? null);
-    this.statGpuVal.textContent = this.ms(selectedRow?.gpuScopeSumMs ?? null);
+    this.statGpuVal.textContent = this.ms(selectedRow?.gpuCommandMs ?? null);
     this.statSubmitVal.textContent = frame ? String(frame.context.submissionSerial ?? "n/a") : "—";
     this.statCoverageVal.textContent = frame ? frame.finalization + " / " + frame.outcome : "—";
 
@@ -1907,13 +1908,13 @@ export class DevToolsPanel {
       const x0 = Math.floor(idx * barWidth);
       const x1 = Math.floor((idx + 1) * barWidth);
       const bw = Math.max(1, x1 - x0);
-      const gpuMs = row.gpuScopeSumMs ?? 0;
-      const barH = Math.min(h - 4, Math.max(2, (gpuMs / 16.6) * (h - 8)));
+      const gpuMs = row.gpuCommandMs;
+      const barH = gpuMs === null ? 3 : Math.min(h - 4, Math.max(2, (gpuMs / 16.6) * (h - 8)));
       const y = h - barH;
 
-      let color = green;
-      if (gpuMs > 16.6) color = red;
-      else if (gpuMs > 8.3) color = blue;
+      let color = gpuMs === null ? "#94a3b8" : green;
+      if (gpuMs !== null && gpuMs > 16.6) color = red;
+      else if (gpuMs !== null && gpuMs > 8.3) color = blue;
 
       ctx.fillStyle = color;
       ctx.fillRect(x0, y, bw, barH);
@@ -1978,14 +1979,28 @@ export class DevToolsPanel {
     // 2. 耗时排行榜 (带微进度条)
     this.renderRankings(frame);
 
-    // 3. 详细分层树状结构
+    const workload = frame.metrics.filter((m) => m.metricId.startsWith("weather."));
+    if (workload.length) {
+      const card = this.node("div");
+      card.className = "card";
+      card.append(this.node("div", "WEATHER WORKLOAD · exact source frame"));
+      for (const metric of workload) {
+        card.append(
+          this.node(
+            "div",
+            `${metric.metricId}: ${metric.status === "available" ? metric.value : metric.status}`,
+          ),
+        );
+      }
+      this.content.append(card);
+    }
     this.renderScopeTree(frame);
 
     // 4. 精巧的注释
     this.content.append(
       this.notice(
-        "¹ Not elapsed GPU frame time. Copies, gaps and uncovered work are excluded. Parent/child scopes are never added together. CPU/GPU clocks are not aligned. ² Includes asynchronous suspension; not CPU busy."
-      )
+        "Command elapsed covers the marked command, excluding query resolve/readback and browser presentation. Production coverage is an interval union; unattributed includes unmeasured work and gaps. CPU/GPU clocks are not aligned. Attempt wall includes suspension.",
+      ),
     );
   }
 
@@ -2004,10 +2019,8 @@ export class DevToolsPanel {
     ctx.clearRect(0, 0, w, h);
 
     const isDark = this.element.getAttribute("data-theme") === "dark";
-    const gpu = frame.timings.filter(
-      (timing) => this.port.read.catalog.scope(timing.scopeId).domain === "gpu"
-    );
-
+    const summary = gpuFrameIntervals(this.port.read.catalog, frame);
+    const gpu = summary.intervals;
     // 背景微网格
     ctx.strokeStyle = isDark ? "rgba(255, 255, 255, 0.05)" : "rgba(15, 23, 42, 0.05)";
     ctx.lineWidth = 1;
@@ -2026,11 +2039,9 @@ export class DevToolsPanel {
       return;
     }
 
-    const totalDuration = gpu.reduce((acc, cur) => acc + (cur.durationMs ?? 0), 0) || 1;
-    let currentX = this.timelinePanX + 16;
+    const totalDuration = summary.observedSpanMs || 1;
     const availableW = (w - 32) * this.timelineZoom;
-    const trackY = 28;
-    const trackH = 44;
+    const trackH = 24;
 
     this.renderedScopeBoxes = [];
 
@@ -2038,11 +2049,27 @@ export class DevToolsPanel {
     ctx.fillStyle = isDark ? "#64748b" : "#94a3b8";
     ctx.font = "10px 'JetBrains Mono', monospace";
     ctx.fillText("0.00 ms", this.timelinePanX + 16, 16);
-    ctx.fillText(totalDuration.toFixed(3) + " ms (Total)", this.timelinePanX + availableW - 70, 16);
+    ctx.fillText(
+      totalDuration.toFixed(3) + (summary.commandMs === null ? " ms (observed only)" : " ms (command)"),
+      this.timelinePanX + availableW - 70,
+      16,
+    );
 
-    for (const timing of gpu) {
+    const lanes: number[] = [];
+    for (const interval of [...gpu].sort((a, b) => a.startMs - b.startMs)) {
+      const timing = interval.timing;
+      let lane = 0;
+      if (timing.scopeId !== 227) {
+        lane = lanes.findIndex((end) => end <= interval.startMs);
+        if (lane < 0) {
+          lane = lanes.length;
+        }
+        lanes[lane] = interval.endMs;
+      }
+      const trackY = timing.scopeId === 227 ? 24 : 58 + lane * 28;
+      const currentX = this.timelinePanX + 16 + (interval.startMs / totalDuration) * availableW;
       const scope = this.port.read.catalog.scope(timing.scopeId);
-      const boxW = Math.max(3, ((timing.durationMs ?? 0) / totalDuration) * availableW);
+      const boxW = Math.max(0.25, ((interval.endMs - interval.startMs) / totalDuration) * availableW);
       const isHighlighted = this.activeHighlightScopeId === scope.name;
 
       let color = isDark ? "#38bdf8" : "#2563eb";
@@ -2058,7 +2085,7 @@ export class DevToolsPanel {
       else ctx.globalAlpha = 0.92;
 
       ctx.beginPath();
-      ctx.roundRect(currentX, trackY, Math.max(2, boxW - 2), trackH, 4);
+      ctx.roundRect(currentX, trackY, boxW, trackH, Math.min(3, boxW / 2));
       ctx.fill();
 
       if (isHighlighted) {
@@ -2070,7 +2097,7 @@ export class DevToolsPanel {
       if (boxW > 45) {
         ctx.fillStyle = "#ffffff";
         ctx.font = "600 11px Inter, sans-serif";
-        ctx.fillText(scope.name.split("/")[0] ?? scope.name, currentX + 6, trackY + 26);
+        ctx.fillText(scope.name, currentX + 6, trackY + 16);
       }
 
       this.renderedScopeBoxes.push({
@@ -2083,28 +2110,33 @@ export class DevToolsPanel {
         w: boxW,
         h: trackH
       });
-
-      currentX += boxW;
     }
 
     ctx.globalAlpha = 1.0;
   }
 
   private renderRankings(frame: CapturedFrame): void {
-    const gpu = frame.timings.filter(
-      (timing) =>
-        this.port.read.catalog.scope(timing.scopeId).domain === "gpu" && timing.status === "available"
-    );
-    const totalDuration = gpu.reduce((acc, cur) => acc + (cur.durationMs ?? 0), 0);
+    const summary = gpuFrameIntervals(this.port.read.catalog, frame);
+    const gpu = frame.timings.filter((timing) => {
+      const scope = this.port.read.catalog.scope(timing.scopeId);
+      const parent = timing.parentTimingIndex === null ? null : frame.timings[timing.parentTimingIndex];
+      return (
+        scope.domain === "gpu" &&
+        scope.role === "production" &&
+        timing.status === "available" &&
+        (!parent || this.port.read.catalog.scope(parent.scopeId).domain !== "gpu")
+      );
+    });
+    const totalDuration = summary.commandMs ?? 0;
     const sorted = [...gpu].sort((a, b) => (b.durationMs ?? -1) - (a.durationMs ?? -1)).slice(0, 5);
 
     const rankingCard = this.node("div");
     rankingCard.className = "card";
     rankingCard.innerHTML = `
       <div style="display: flex; justify-content: space-between; align-items: center;">
-        <span class="section-title">Largest Measured GPU Scopes (Inclusive)</span>
+        <span class="section-title">Largest production GPU scopes (% of command)</span>
         <span style="font-size: 11px; font-family: 'JetBrains Mono', monospace; color: var(--text-muted);">
-          GPU SUM: ${totalDuration.toFixed(3)} ms
+          Command: ${this.ms(summary.commandMs)} · Coverage: ${summary.productionUnionMs.toFixed(3)} ms · Unattributed: ${this.ms(summary.unattributedMs)} · Missing: ${summary.missing}
         </span>
       </div>
     `;

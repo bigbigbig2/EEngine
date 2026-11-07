@@ -1,3 +1,4 @@
+import { WEATHER_METRICS, WEATHER_FIELDS, WEATHER_SAMPLE_OFFSET } from "./WeatherMetrics.js";
 import { DevToolsRuntime } from "./DevToolsRuntime.js";
 import { RendererObservations, OBSERVATION_METRICS } from "./RendererObservations.js";
 import { WORK_FACTS } from "./WorkFacts.js";
@@ -236,7 +237,7 @@ export const DEFAULT_RENDERER_DEVTOOLS_BUDGET: StoreBudget = Object.freeze({
   liveFrames: 120,
   captureFrames: 64,
   spansPerFrame: 512,
-  metricsPerFrame: 48,
+  metricsPerFrame: 128,
   maxJobs: 32,
   maxObservations: 32,
   maxTopologyVersions: 128,
@@ -304,7 +305,7 @@ export function prepareRendererProfile(
         maxGpuIntervals: 384,
         maxReadbackBytesPerSample:
           384 * 16 +
-          (selectedGroups.some((group) => ["vsm", "geometry", "visibility"].includes(group))
+          (selectedGroups.some((group) => ["vsm", "geometry", "visibility", "weather"].includes(group))
             ? GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE
             : 0),
         experimentId: null
@@ -464,7 +465,8 @@ export class RendererInstrumentation {
         source: "GPUDevice event monitor"
       })),
       ...OBSERVATION_METRICS,
-      ...WORK_FACTS
+      ...WORK_FACTS,
+      ...WEATHER_METRICS,
     ];
     const catalog = new MetricCatalog(metrics, NATIVE_SCOPE_CATALOG);
     assertRendererMetricCatalogOrder(catalog);
@@ -731,7 +733,8 @@ export class RendererInstrumentation {
     if (
       (profile.groups.includes("vsm") ||
         profile.groups.includes("geometry") ||
-        profile.groups.includes("visibility")) &&
+        profile.groups.includes("visibility") ||
+        profile.groups.includes("weather")) &&
       !this.counterBuffer
     ) {
       const buffer = this.device.createBuffer({
@@ -753,9 +756,14 @@ export class RendererInstrumentation {
             ...SHADOW_GEOMETRY_COUNTERS.map(({ metric, byteOffset }) => ({
               metric,
               byteOffset,
-              encoding: "u32" as const
-            }))
-          ]
+              encoding: "u32" as const,
+            })),
+            ...WEATHER_FIELDS.map(([name], index) => ({
+              metric: this.runtime.catalog.metricIndex(`weather.${name}`),
+              byteOffset: WEATHER_SAMPLE_OFFSET + index * 4,
+              encoding: "u32" as const,
+            })),
+          ],
         });
         this.counterHandle = this.accounting.created(
           {

@@ -10,6 +10,7 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({name:"weather-diagnostics",file:"engine/tests/oracle/weather-diagnostics-gpu.mjs",url:"/engine/tests/oracle/weather-diagnostics-gpu.mjs",entry:"runWeatherDiagnosticsGpu", allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/",".local/extreme-web-asset/"], requiredLimits:{maxStorageBuffersPerShaderStage:16}, requiredFeatures:["float32-blendable","timestamp-query","texture-formats-tier1","texture-compression-bc"], timeoutMs:240000, description:"Weather diagnostic variants preserve output and reconcile real GPU work/lifecycle"}),
   Object.freeze({name:"weather-m3-renderer",file:"engine/tests/oracle/weather-m3-renderer-gpu.mjs",url:"/engine/tests/oracle/weather-m3-renderer-gpu.mjs",entry:"runWeatherM3RendererGpu",
     requiredFeatures:["float32-blendable","texture-formats-tier1","texture-compression-bc"],requiredLimits:{maxStorageBuffersPerShaderStage:16},allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/",".local/extreme-web-asset/"],timeoutMs:300000,
     description:"M3 real Renderer cloud sky and native transparent consumption."}),
@@ -353,6 +354,7 @@ export const oracles = Object.freeze([
     file: "engine/tests/oracle/devtools-ui-gpu.mjs",
     url: "/engine/tests/oracle/devtools-ui-gpu.mjs",
     entry: "runDevToolsUiGpu",
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 120000,
     description:

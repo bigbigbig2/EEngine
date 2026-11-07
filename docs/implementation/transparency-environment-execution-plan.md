@@ -13,6 +13,8 @@ verifies:
     - engine/src/render/lighting/LocalLightWorkGenerator.ts
     - engine/src/render/vsm
     - engine/src/render/reflections
+    - engine/src/devtools
+    - engine/src/devtools-ui/DevToolsPanel.ts
     - engine/src/render/passes/fsr3
     - engine/src/gpu
     - engine/src/shaders
@@ -410,6 +412,19 @@ Build前两次Vite/esbuild因系统TEMP文件删除`Access is denied`失败，�
 旧68.04ms/14.67FPS与本轮40.12ms/24.86FPS只是相同输出/feature的先后诊断窗口：天气采样相位/热状态未固定、IBL发布profile改变，无严格ABBA，因此不标正式同质量41%提速或Performance Improved。首轮较宽历史策略曾约36.82ms，边界误差修正后变40.12ms，旧更快数字不追认为最终。当前原生30FPS仍未达，剩余主要Surface、云、SSSR/FSR；不自动进入M4或开启下一基础优化模块。
 
 **完成范围与未取得资格**：三个生产模块已切换并通过上述集中检查；尚无完整广域低太阳/cascade数值矩阵、长时间复杂资产/跨GPU、真实device loss恢复注入及锁条件最终性能资格。每步density/air计数诊断变体未建设，当前实际work计数为队列初始/repair、scope/stage及资源账本；不冒称已拿硬件带宽/ALU/寄存器占用。数值reference补足独立density/phase，但不提升整体Takram忠实移植。随后用户授权将本轮P1～P3代码与文档提交保存；提交不扩展验证资格，继续停M4边界。
+
+### 2026-11-08 — 性能诊断闭环与当前云产品接线修复
+
+用户单独授权统一计时、真实时间线、云阶段与工作量，再明确授权修复发现的生产接线错误。本轮完成，不进入M4；完整数据、方法与局限读[详细诊断报告](../performance/weather-transparency-diagnostics-2026-11-08.md)。
+
+* 沿用GPU query/readback/Capture收据，新增同钟raw interval并集/未归属/重叠核算。UI主口径为command elapsed，CPU attempt wall和提交率独立。pending/abort/混钟/缺失/截断不算完整帧；更新阶段同时报告条件成本与全帧摊销。
+* Cloud拆分reset/classify/initial args/integrate/reconstruct/repair args/integrate/finish，保留IBL四类scope。仅work模式启用private/workgroup归约统计，原生产shader保留；counter ABI868→988B、metrics容量48→128。实际统计rays/steps/air/source/history拒绝与opaque Resolve分流；透明fragment内部查询尚未覆盖。
+* 真实错误：普通FrameProgram丢弃四个node.write返回版本，导致cloud积分排在透明/Resolve之后；普通/零几何图已将当前版本传给全部消费者。零几何同时改读reconstructed history role。新GPU断言验证两链的当前cloud早于消费者；未加第二生产链或人为顺序barrier。
+* 集中验证：新鲜build:test、engine完整build、weather typecheck/默认minify build通过；45项DevTools unit通过；独立weather-diagnostics42帧byte equal/计数守恒/多View/overflow/abort-retry/关闭通过；devtools-ui真实DOM与Capture/Compare/Trace/recovery通过；weather-m3-renderer97帧组合通过。首次Renderer300秒超时保留，原场景原断言复跑52.09秒完成，根因未唯一确定。示例初次Node Zone Allocation失败，无minify检查通过，再设进程heap上限后默认build通过；未改项目配置。
+* 修复后1920×912、Turing/Chrome156：2340采样提交，1980有效GPU时间戳帧、0 invalid；off360帧不报GPU时间。展示视角关闭SSSR/VSM/FSR静止两窗均值20.859/25.009ms；天空重视角同开关43.812ms，其中cloud36.436ms、Solar/IBL无更新。默认静止47.282/48.825ms，风动52.365/67.085ms；长尾保留，非锁频ABBA，不宣称正式提速。
+* 实际work：展示约293万主循环/251万air更新，天空1211万/872万；repair集中昂贵像素。IBL风动摊销1.46～1.64ms，并非主要总瓶颈。下一优化先研究相机云每ray/air/source和repair，再评审Surface/FSR/SSSR/Solar；本轮未开始该优化或改变profile。
+
+来源为Local integration，复用WebGPU timestamps与原DevTools/Trace；无新算法移植声明。尚缺锁频长窗口、硬件计数器、呈现率、跨GPU与完整动态画质矩阵；原M3未覆盖项仍保留，不提升AAA/Performance Improved资格。当前稳定边界仍为M4前。
 
 ## 6. M4 — Fog、Local Media 与按需体积光照
 

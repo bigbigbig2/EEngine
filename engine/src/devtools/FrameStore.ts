@@ -36,6 +36,7 @@ export interface FrameOverview {
   /** Admitted attempt wall interval, including suspension; not CPU busy or GPU elapsed. */
   readonly attemptWallMs: number | null;
   readonly gpuScopeSumMs: number | null;
+  readonly gpuCommandMs: number | null;
   readonly pending: number;
   readonly dropped: number;
   readonly open: boolean;
@@ -739,6 +740,7 @@ export class FrameStore {
     const end = Math.max(0, handles.length - offset);
     return handles.slice(Math.max(0, end - limit), end).map((handle) => {
       const slot = handle.slot;
+      let commandMs: number | null = null;
       let sum = 0,
         count = 0,
         complete = true;
@@ -746,6 +748,9 @@ export class FrameStore {
         const sample = this.timingOffset(slot, index),
           base = sample * T.Count;
         const scope = this.catalog.scope(this.timings[base + T.Scope]!);
+        if (scope.id === 227 && SAMPLE_STATUSES[this.timingStatus[sample]!] === "available") {
+          commandMs = this.timings[base + T.Duration]!;
+        }
         if (scope.domain !== "gpu" || scope.role !== "production") {
           continue;
         }
@@ -766,6 +771,7 @@ export class FrameStore {
         revision: this.get(slot, H.Revision),
         attemptWallMs: this.get(slot, H.End) < 0 ? null : this.get(slot, H.End) - this.get(slot, H.Begin),
         gpuScopeSumMs: count && complete ? sum : null,
+        gpuCommandMs: commandMs,
         pending: this.get(slot, H.Pending),
         dropped: this.get(slot, H.Dropped),
         open: this.get(slot, H.Open) !== 0
@@ -904,6 +910,12 @@ export class FrameStore {
       for (const id of this.observationIds[slot]!) {
         observations.add(id);
       }
+      for (let i = 0; i < this.get(slot, H.TimingCount); i++) {
+        const id = this.timings[this.timingOffset(slot, i) * T.Count + T.Topology]!;
+        if (id >= 0) {
+          topologies.add(id);
+        }
+      }
       const topology = this.get(slot, H.Topology);
       if (topology >= 0) {
         topologies.add(topology);
@@ -939,10 +951,10 @@ export class FrameStore {
       throw new Error("Topology association needs an open attempt");
     }
     const previous = this.get(handle.slot, H.Topology);
-    if (previous !== -1 && previous !== topologyId) {
-      throw new Error("Attempt already owns another topology");
+    // Context retains the primary graph; each timing carries its actual graph.
+    if (previous === -1) {
+      this.put(handle.slot, H.Topology, topologyId);
     }
-    this.put(handle.slot, H.Topology, topologyId);
     this.publish(handle.slot);
   }
   associateTemporal(handle: FrameHandle, revision: number, index: number): void {

@@ -1,3 +1,4 @@
+import { WEATHER_REDUCTION_WGSL, weatherWord } from "../../devtools/WeatherMetrics.js";
 import { cloudBindingsWgsl, CLOUD_TRANSPORT_WGSL } from "../../shaders/clouds.js";
 import { CLOUD_PREFIX_QUERY_WGSL } from "../environment/CloudView.js";
 import { cloudLayoutEntries, cloudEntries, type CloudSelection } from "../environment/CloudResources.js";
@@ -23,8 +24,9 @@ export function environmentResolveWgsl(
   oit = false,
   masks = false,
   clouds = false,
+  diagnostic = false,
 ): string {
-  return /* wgsl */ `
+  let source = /* wgsl */ `
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${OPTICAL_TRANSPORT_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
@@ -236,6 +238,39 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   textureStore(output, pixel, vec4f(result, color.a));
 }
 `;
+  if (diagnostic && clouds) {
+    for (const anchor of ["@compute @workgroup_size(8, 8)\nfn main", "      transport=cloud_to_depth",
+      "if intervals.count==0u { return cloud_air", "return cloud_segment(start,direction,maximum,trans,scattering,higher,s);",
+      "  let full_intervals="]) {
+      if (!source.includes(anchor)) { throw new Error(`Resolve diagnostic shader anchor missing: ${anchor}`); }
+    }
+    source = source
+      .replace(
+        "@compute @workgroup_size(8, 8)\nfn main(@builtin(global_invocation_id) id: vec3u)",
+        "fn resolve_pixel(id: vec3u)",
+      )
+      .replace("      transport=cloud_to_depth", "      resolve_work.x++;\n      transport=cloud_to_depth")
+      .replace(
+        "if intervals.count==0u { return cloud_air",
+        "if intervals.count==0u { resolve_work.w++; return cloud_air",
+      )
+      .replaceAll(
+        "return cloud_segment(start,direction,maximum,trans,scattering,higher,s);",
+        "resolve_work.y++; return cloud_segment(start,direction,maximum,trans,scattering,higher,s);",
+      )
+      .replace("  let full_intervals=", "  resolve_work.z++;\n  let full_intervals=");
+    source +=
+      WEATHER_REDUCTION_WGSL +
+      `
+var<private> resolve_work: vec4u;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+  resolve_pixel(id);
+  weather_publish(lane, ${weatherWord("resolveDepthFallback")}u, resolve_work);
+}
+`;
+  }
+  return source;
 }
 
 export class EnvironmentResolvePass {
@@ -260,8 +295,14 @@ export class EnvironmentResolvePass {
     });
   }
 
-  private pipeline(physical: boolean, oit: boolean, masks: boolean, clouds = false): PreparedComputePipeline {
-    const key = `${physical}/${oit}/${masks}/${clouds}`;
+  private pipeline(
+    physical: boolean,
+    oit: boolean,
+    masks: boolean,
+    clouds = false,
+    diagnostic = false,
+  ): PreparedComputePipeline {
+    const key = `${physical}/${oit}/${masks}/${clouds}/${diagnostic}`;
     let pipeline = this.pipelines.get(key);
     if (pipeline) {
       return pipeline;
@@ -317,13 +358,16 @@ export class EnvironmentResolvePass {
         { binding: 16, visibility: 4, storageTexture: { format: "r8unorm", access: "write-only" } },
       );
     }
+    if (diagnostic) {
+      entries.push(buffer(33, "storage"));
+    }
     const layout = this.device.createBindGroupLayout({ entries });
     pipeline = new PreparedComputePipeline(this.device, {
       label: `Environment/Resolve ${key}`,
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: {
         module: this.device.createShaderModule({
-          code: environmentResolveWgsl(physical, oit, masks, clouds),
+          code: environmentResolveWgsl(physical, oit, masks, clouds, diagnostic),
         }),
         entryPoint: "main",
       },
@@ -338,7 +382,10 @@ export class EnvironmentResolvePass {
       if (physical)
         for (const oit of [false, true])
           for (const masks of [false, true]) {
-            jobs.push(this.pipeline(true, oit, masks, true).prepare());
+            jobs.push(
+              this.pipeline(true, oit, masks, true).prepare(),
+              this.pipeline(true, oit, masks, true, true).prepare(),
+            );
           }
       jobs.push(this.pipeline(physical, false, false).prepare());
       if (this.device.features.has("float32-blendable")) {
@@ -380,6 +427,9 @@ export class EnvironmentResolvePass {
   ): ResourceId {
     const physical = input.environment !== undefined;
     const pipeline = this.pipeline(physical, !!input.oit, !!input.temporal, !!input.clouds);
+    const diagnosticPipeline = input.clouds
+      ? this.pipeline(physical, !!input.oit, !!input.temporal, true, true)
+      : null;
     const node = graph.add("Environment/Unified Resolve", input, (data, resources, context) => {
       const command = context.encoder as GPUCommandContext;
       const settings = data.settings;
@@ -440,7 +490,11 @@ export class EnvironmentResolvePass {
           { binding: 16, resource: resolveTextureView(resources.get(data.temporal.transparency)) },
         );
       }
-      const gpu = pipeline.requirePrepared();
+      const diagnosticBuffer = data.clouds ? command.diagnostics?.weatherCounterBuffer : null;
+      if (diagnosticBuffer) {
+        entries.push({ binding: 33, resource: { buffer: diagnosticBuffer } });
+      }
+      const gpu = (diagnosticBuffer ? diagnosticPipeline! : pipeline).requirePrepared();
       const group = this.groups.create(this.device, {
         label: "Environment/Resolve",
         layout: gpu.getBindGroupLayout(0),

@@ -55,6 +55,34 @@ const FACTS = [
     "boolean",
     "Input identity-history validity after complete frame encoding, not per-pixel acceptance",
   ],
+  ["weather.gridPixels", "CloudView", "pixel", "Encoded half-grid pixels summed over views"],
+  ["weather.historyValid", "CloudTemporal", "boolean", "Last encoded view global history validity"],
+  [
+    "weather.historyResetMask",
+    "CloudTemporal",
+    "bits",
+    "Invalid bits: 1 uninitialized, 2 renderer reset, 4 key changed, 8 backwards time, 16 gap > 0.5s",
+  ],
+  ["weather.time", "CloudTemporal", "second", "Last encoded view sampled weather time"],
+  ["weather.solarUpdated", "CloudResources", "boolean", "Last solar selection generated a new product"],
+  [
+    "weather.iblStage",
+    "PhysicalSkyIblResources",
+    "stage",
+    "Last cloud IBL stage: -2 reuse, -1 bootstrap all, 0..5 stage, 6 urgent completion",
+  ],
+  [
+    "weather.iblAge",
+    "PhysicalSkyIblResources",
+    "second",
+    "Selected published cloud IBL age in weather seconds",
+  ],
+  [
+    "weather.iblPublishPending",
+    "PhysicalSkyIblResources",
+    "boolean",
+    "Complete IBL publication staged; effective only on submit",
+  ],
 ] as const;
 
 export const WORK_FACTS: readonly MetricDescriptor[] = FACTS.map(([id, owner, unit, definition]) => ({

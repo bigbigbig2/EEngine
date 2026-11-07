@@ -1,4 +1,4 @@
-import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import {
   cloudBindingsWgsl,
@@ -332,6 +332,7 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
     ]);
     const existing = [...this.pending, ...this.active].find((s) => s.key === key);
     if (existing) {
+      recordNativeFact(command.gpu_encoder, "weather.solarUpdated", 0);
       if (!this.pending.includes(existing)) this.pending.push(existing);
       return existing.selection;
     }
@@ -428,6 +429,7 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
       (e) => e.binding !== 1 && e.binding !== 6 && e.binding !== 31,
     );
     entries.push({ binding: 6, resource: selection.shadow }, { binding: 7, resource: selection.totalTau });
+    recordNativeFact(command.gpu_encoder, "weather.solarUpdated", 1);
     const pass = beginNativeComputePass(command, 248, { label: "Cloud/solar BSM" });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));

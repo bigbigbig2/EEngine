@@ -1,4 +1,4 @@
-import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import { cloudEntries, type CloudSelection, type CloudResources } from "./CloudResources.js";
 import { physicalSkyRadianceWgsl } from "../../shaders/physical_sky_ibl.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
@@ -328,11 +328,17 @@ export class PhysicalSkyIblResources {
       created = true;
     }
     if (!job) {
+      recordNativeFact(encoder, "weather.iblStage", -2);
+      recordNativeFact(encoder, "weather.iblAge", snapshot.timeSeconds - state.time);
+      recordNativeFact(encoder, "weather.iblPublishPending", 0);
       if (!this.pending.includes(state.active!)) this.pending.push(state.active!);
       return this.selection(state.active!);
     }
     const urgent = !!state.active && snapshot.timeSeconds - job.time > 0.25;
     const complete = !state.active || job.stage === 5 || urgent;
+    recordNativeFact(encoder, "weather.iblStage", urgent ? 6 : state.active ? job.stage : -1);
+    recordNativeFact(encoder, "weather.iblAge", state.active ? snapshot.timeSeconds - state.time : 0);
+    recordNativeFact(encoder, "weather.iblPublishPending", Number(complete));
     this.steps.push({ scope, state, job, created, complete, cancelled });
     if (urgent) {
       for (let stage = job.stage; stage <= 5; stage++)

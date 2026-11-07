@@ -8,7 +8,9 @@
 
 只保留材质展示取景，鼠标左拖旋转、右拖平移、滚轮缩放。低层云底默认3300m、厚1600m，中层7200m、薄云11000m；山顶约2km，地形中心海拔0，展示台和物体统一抬高20m，相机/target同步上移20m。面板逐层支持云底、厚度、密度、shape/detail、高度轮廓、weather contrast、覆盖柔度，并提供风、时间、吸收/散射、太阳与透明控制。时钟默认暂停；透明运动独立于天气时钟。
 
-复用 `ExampleDebugPanel` 和独立DevTools。顶部显示实际提交FPS；Diagnostics的“采样 GPU 分布（90帧）”按需开启既有timestamp读取，保存每owner/云阶段的P50/P95与有效sample数；完成后恢复诊断mode。只统计有timestamp的native scopes，不能把owner的P50相加当整帧，也不能将未采样/缺失项记0。IBL行仅统计发生更新的采样帧。首次shader/cook/LUT生成与稳定帧分开看。
+复用 `ExampleDebugPanel` 和独立DevTools。顶部显示实际提交FPS；Diagnostics按需采90帧并等待准确GPU收据，提供full分项、command-only、diagnostics-off和work诊断变体。full使用正常shader，work才统计实际rays/steps/air/source与拒绝原因；work耗时不能代表正常性能。更新阶段同时给出发生频率、条件分布和全帧摊销；真实未执行帧可计0，缺失/失败绝不补0。整帧用command elapsed和区间并集对账，不能把owner的P50/P95相加。UI按raw GPU起止位置画时间线；提交FPS不是呈现FPS。首次shader/cook/LUT生成与稳定帧分开看。
+
+当前诊断与cloud版本/零几何接线修复读[2026-11-08详细性能报告](../../../docs/performance/weather-transparency-diagnostics-2026-11-08.md)。后面的早期窗口保留追溯，不代表修复后预算。最新1920×912实测：天空占比大、关闭SSSR/VSM/FSR、暂停天气仍43.81ms，cloud36.44ms、Solar/IBL没有更新；不能继续主要归因IBL。完整方法、长尾、实际工作量与未覆盖项以报告为准。
 
 这是M1–M3观察场景，不含M4 Fog、雨雪或物理折射；BLEND是覆盖混合，透明不作为SSSR hit。Surfel GI默认关闭。
 

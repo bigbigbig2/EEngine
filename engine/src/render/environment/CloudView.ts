@@ -1,4 +1,5 @@
-import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { WEATHER_REDUCTION_WGSL, weatherWord } from "../../devtools/WeatherMetrics.js";
+import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import { CloudTemporal } from "./CloudTemporal.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { CLOUD_TRANSPORT_WGSL, cloudBindingsWgsl } from "../../shaders/clouds.js";
@@ -86,6 +87,7 @@ export class CloudView {
   }
   private readonly stages = new Map<string, PreparedComputePipeline>();
   private readonly clear: PreparedComputePipeline;
+  private readonly diagnosticStages = new Map<string, PreparedComputePipeline>();
   private stopped = false;
   private lastFence: Promise<unknown> = Promise.resolve();
   get evidence() {
@@ -337,6 +339,131 @@ fn endpoint(pixel: vec2u) -> f32 {
         }),
       );
     }
+    for (const anchor of ["  let distance = max(high - low, 1e-5);", "    let middle = distance + .5 * ds;",
+      "      source += cloud_source", "  let intervals=cloud_intervals(origin,direction,maximum,cloud_parameters);",
+      "@compute @workgroup_size(8,8) fn classify", "  var history_index = 0xffffffffu;",
+      "    let estimate = textureLoad", "      if textureLoad(previous_age, vec2i(coord), 0).x < 3u",
+      "  let demand = bitcast<f32>", "  let refresh = phase ==", "@compute @workgroup_size(8,8) fn reconstruct",
+      "  if rejected {", "@compute @workgroup_size(1) fn prepare_queue()"] ) {
+      if (!source.includes(anchor)) { throw new Error(`Cloud diagnostic shader anchor missing: ${anchor}`); }
+    }
+    // Same algorithm body. Private counters and workgroup reductions only exist in this variant.
+    let diagnostic =
+      source +
+      WEATHER_REDUCTION_WGSL +
+      `
+var<private> ray_work: vec4u;
+var<private> classify_work: array<vec4u, 3>;
+var<private> repair_work: array<vec4u, 2>;
+`;
+    diagnostic = diagnostic
+      .replace(
+        "  let distance = max(high - low, 1e-5);",
+        "  ray_work.y++;\n  let distance = max(high - low, 1e-5);",
+      )
+      .replace(
+        "    let middle = distance + .5 * ds;",
+        "    ray_work.x++;\n    let middle = distance + .5 * ds;",
+      )
+      .replace("      source += cloud_source", "      ray_work.z++;\n      source += cloud_source")
+      .replace(
+        "  let intervals=cloud_intervals(origin,direction,maximum,cloud_parameters);",
+        "  let intervals=cloud_intervals(origin,direction,maximum,cloud_parameters);\n  ray_work.w += select(0u, 1u, intervals.count == 0u);",
+      )
+      .replace(
+        "@compute @workgroup_size(8,8) fn classify(@builtin(global_invocation_id) id: vec3u)",
+        "fn classify_pixel(id: vec3u)",
+      )
+      .replace(
+        "  var history_index = 0xffffffffu;",
+        "  var history_index = 0xffffffffu;\n  var reason = select(1u, 2u, settings.x > 0.0);",
+      )
+      .replace("    let estimate = textureLoad", "    reason = 3u;\n    let estimate = textureLoad")
+      .replace(
+        "      if textureLoad(previous_age, vec2i(coord), 0).x < 3u",
+        "      reason = select(select(6u, 5u, !same_endpoint), 4u, textureLoad(previous_age, vec2i(coord), 0).x >= 3u);\n      if textureLoad(previous_age, vec2i(coord), 0).x < 3u",
+      )
+      .replace(
+        "  let demand = bitcast<f32>",
+        "  if history_index != 0xffffffffu { reason = 0u; }\n  classify_work[reason / 4u][reason % 4u] = 1u;\n  let demand = bitcast<f32>",
+      )
+      .replace(
+        "  let refresh = phase ==",
+        "  classify_work[1].w = select(0u, 1u, phase == u32(settings.z));\n  classify_work[2].x = select(0u, 1u, current_demand);\n  let refresh = phase ==",
+      )
+      .replace(
+        "@compute @workgroup_size(8,8) fn reconstruct(@builtin(global_invocation_id) id: vec3u)",
+        "fn reconstruct_pixel(id: vec3u)",
+      )
+      .replace(
+        "  if rejected {",
+        "  if rejected {\n    var reason = 4u;\n    if support == 0u { reason = 0u; }\n    else if any(high_t - low_t > vec3f(.015)) { reason = 1u; }\n    else if any(high_l - low_l > max(vec3f(.003), abs(history_l.rgb) * .02)) { reason = 2u; }\n    else if any(history_l.rgb < low_l - tolerance) || any(history_l.rgb > high_l + tolerance) { reason = 3u; }\n    repair_work[reason / 4u][reason % 4u] = 1u;",
+      );
+    diagnostic = diagnostic.replace(
+      "@compute @workgroup_size(1) fn prepare_queue()",
+      "fn prepare_queue_body()",
+    );
+    diagnostic += `
+@compute @workgroup_size(1)
+fn initial_arguments_diagnostic() {
+  prepare_queue_body();
+  atomicAdd(&weather_stats[${weatherWord("initialRays")}], atomicLoad(&queue.count));
+}
+@compute @workgroup_size(1)
+fn repair_arguments_diagnostic() {
+  prepare_queue_body();
+  atomicAdd(&weather_stats[${weatherWord("repairRays")}], atomicLoad(&queue.count));
+  atomicAdd(&weather_stats[${weatherWord("prefixAllocated")}], atomicLoad(&pages[view.size.x * view.size.y]));
+}
+
+@compute @workgroup_size(8, 8)
+fn classify_diagnostic(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+  classify_pixel(id);
+  weather_publish(lane, ${weatherWord("historyAccepted")}u, classify_work[0]);
+  weather_publish(lane, ${weatherWord("ageRejected")}u, classify_work[1]);
+  weather_publish(lane, ${weatherWord("demandRefresh")}u, classify_work[2]);
+}
+@compute @workgroup_size(8, 8)
+fn reconstruct_diagnostic(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+  reconstruct_pixel(id);
+  weather_publish(lane, ${weatherWord("repairNoSupport")}u, repair_work[0]);
+  weather_publish(lane, ${weatherWord("repairTransmissionOutside")}u, repair_work[1]);
+}
+@compute @workgroup_size(64)
+fn integrate_diagnostic(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let slot = id.x + id.y * 65535u * 64u;
+  if slot < atomicLoad(&queue.count) {
+    let index = queue.items[slot];
+    integrate_pixel(vec2u(index % view.size.x, index / view.size.x));
+  }
+  weather_publish(lane, ${weatherWord("initialSteps")}u, ray_work);
+}
+@compute @workgroup_size(64)
+fn integrate_repair_diagnostic(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let slot = id.x + id.y * 65535u * 64u;
+  if slot < atomicLoad(&queue.count) {
+    let index = queue.items[slot];
+    integrate_pixel(vec2u(index % view.size.x, index / view.size.x));
+  }
+  weather_publish(lane, ${weatherWord("repairSteps")}u, ray_work);
+}
+`;
+    for (const [name, entryPoint] of [
+      ["classify", "classify_diagnostic"],
+      ["reconstruct", "reconstruct_diagnostic"],
+      ["integrate", "integrate_diagnostic"],
+      ["integrate_repair", "integrate_repair_diagnostic"],
+      ["prepare_queue", "initial_arguments_diagnostic"],
+      ["prepare_repair", "repair_arguments_diagnostic"],
+    ]) {
+      this.diagnosticStages.set(
+        name!,
+        new PreparedComputePipeline(device, {
+          layout: "auto",
+          compute: { entryPoint: entryPoint!, module: device.createShaderModule({ code: diagnostic }) },
+        }),
+      );
+    }
     const clearLayout = device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: 4, buffer: { type: "storage" } }],
     });
@@ -356,7 +483,9 @@ fn endpoint(pixel: vec2u) -> f32 {
     });
   }
   async prepare(): Promise<void> {
-    await Promise.all([...this.stages.values()].map((stage) => stage.prepare()));
+    await Promise.all(
+      [...this.stages.values(), ...this.diagnosticStages.values()].map((stage) => stage.prepare()),
+    );
     await this.clear.prepare();
   }
   allocate(
@@ -451,7 +580,7 @@ fn endpoint(pixel: vec2u) -> f32 {
       },
     });
     const clear = this.clear.requirePrepared();
-    let pass = beginNativeComputePass(command, 249, { label: "Cloud/reset demand" });
+    let pass = beginNativeComputePass(command, 256, { label: "Cloud/reset demand" });
     pass.setPipeline(clear);
     pass.setBindGroup(
       0,
@@ -465,7 +594,10 @@ fn endpoint(pixel: vec2u) -> f32 {
     pass.end();
     demand(p.table);
     const history = this.temporal.begin(command, camera, time, `${key}:${selection.historyKey}`, reset);
+    const diagnosticBuffer = command.diagnostics?.weatherCounterBuffer;
+    recordNativeFact(command.gpu_encoder, "weather.gridPixels", p.luminance.width * p.luminance.height);
     const entries: GPUBindGroupEntry[] = [
+      ...(diagnosticBuffer ? [{ binding: 33, resource: { buffer: diagnosticBuffer } }] : []),
       ...cloudEntries(selection, 0).map((e) => (e.binding === 6 ? { ...e, binding: 17 } : e)),
       { binding: 6, resource: { buffer: camera } },
       ...luts.map((resource, i) => ({ binding: 7 + i, resource })),
@@ -490,9 +622,14 @@ fn endpoint(pixel: vec2u) -> f32 {
       { binding: 29, resource: history.previousAge.createView() },
       { binding: 32, resource: history.outputAge.createView() },
     ];
-    const run = (name: string, bindings: number[], indirect = false) => {
-      const pipeline = this.stages.get(name)!.requirePrepared();
-      const stage = beginNativeComputePass(command, name === "integrate" ? 249 : 250, {
+    const run = (name: string, bindings: number[], indirect = false, scope = 257, repair = false) => {
+      const diagnosticPipeline = diagnosticBuffer
+        ? this.diagnosticStages.get(
+            repair ? (name === "integrate" ? "integrate_repair" : "prepare_repair") : name,
+          )
+        : null;
+      const pipeline = (diagnosticPipeline ?? this.stages.get(name)!).requirePrepared();
+      const stage = beginNativeComputePass(command, scope, {
         label: `Cloud/${name}`,
       });
       stage.setPipeline(pipeline);
@@ -500,7 +637,9 @@ fn endpoint(pixel: vec2u) -> f32 {
         0,
         this.device.createBindGroup({
           layout: pipeline.getBindGroupLayout(0),
-          entries: entries.filter((e) => bindings.includes(e.binding)),
+          entries: entries.filter(
+            (e) => bindings.includes(e.binding) || (!!diagnosticPipeline && e.binding === 33),
+          ),
         }),
       );
       if (indirect) stage.dispatchWorkgroupsIndirect(p.indirect, 0);
@@ -511,13 +650,13 @@ fn endpoint(pixel: vec2u) -> f32 {
     const integration = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 22, 31];
     command.gpu_encoder.clearBuffer(p.queue, 0, 16);
     run("classify", [0, 6, 11, 14, 16, 18, 19, 20, 21, 22, 23, 29]);
-    run("prepare_queue", [22, 24]);
-    run("integrate", integration, true);
+    run("prepare_queue", [22, 24], false, 258);
+    run("integrate", integration, true, 259);
     command.gpu_encoder.clearBuffer(p.queue, 0, 4);
-    run("reconstruct", [0, 6, 11, 16, 20, 21, 22, 23, 25, 26, 27, 28, 29, 32]);
-    run("prepare_queue", [22, 24]);
-    run("integrate", integration, true);
-    run("repair_finish", [16, 22, 25, 26, 27, 28, 32], true);
+    run("reconstruct", [0, 6, 11, 16, 20, 21, 22, 23, 25, 26, 27, 28, 29, 32], false, 260);
+    run("prepare_queue", diagnosticBuffer ? [14, 16, 22, 24] : [22, 24], false, 261, true);
+    run("integrate", integration, true, 262, true);
+    run("repair_finish", [16, 22, 25, 26, 27, 28, 32], true, 263);
     this.resolved = history.output;
     this.temporal.finish(command, camera);
   }

@@ -709,4 +709,21 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 254, owner: "CloudIBL", name: "CloudIBL/source mips", domain: "gpu", role: "production" },
   { id: 255, owner: "CloudIBL", name: "CloudIBL/GGX", domain: "gpu", role: "production" },
   { id: 251, owner: "Cloud", name: "Cloud/demand", domain: "gpu", role: "production" },
+  ...[
+    [256, "Cloud/demand reset"],
+    [257, "Cloud/history classify"],
+    [258, "Cloud/initial queue arguments"],
+    [259, "Cloud/initial integration"],
+    [260, "Cloud/reconstruction"],
+    [261, "Cloud/repair queue arguments"],
+    [262, "Cloud/repair integration"],
+    [263, "Cloud/repair finish"],
+    [264, "Environment/empty input clear"],
+  ].map(([id, name]) => ({
+    id: id as number,
+    name: name as string,
+    owner: "Cloud",
+    domain: "gpu" as const,
+    role: "production" as const,
+  })),
 ];

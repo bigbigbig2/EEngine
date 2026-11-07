@@ -77,6 +77,7 @@ export async function runWeatherM3RendererGpu() {
           (c) => bytes.filter((_, i) => i % 4 === c).reduce((a, b) => a + b, 0) / (width * height),
         ),
       });
+      console.info(`weather-m3-renderer: ${name}, submitted ${renderer.frame_count}`);
     };
     await renderer.prepare(scene);
     await draw();
@@ -243,7 +244,7 @@ export async function runWeatherM3RendererGpu() {
     samples.push({
       timings: readDevToolsFrames(renderer.devtools, 16).flatMap((f) =>
         f.timings
-          .filter((t) => t.status === "available" && [136, 164, 248, 249, 250, 251, 247].includes(t.scopeId))
+          .filter((t) => t.status === "available" && [136, 164, 248, 251, 247, 256, 257, 258, 259, 260, 261, 262, 263].includes(t.scopeId))
           .map((t) => ({ scope: t.scopeId, ms: t.durationMs })),
       ),
     });
@@ -261,7 +262,7 @@ export async function runWeatherM3RendererGpu() {
       scene.physical_environment.weather.configure({prefixBudgetBytes:budget});
       await draw(10);
       const costs=readDevToolsFrames(renderer.devtools,256).filter(f=>!before.has(JSON.stringify(f.key))).flatMap(f=>
-        f.timings.filter(t=>t.status==="available"&&[247,249,250,251,164].includes(t.scopeId)).map(t=>({scope:t.scopeId,ms:t.durationMs})));
+        f.timings.filter(t=>t.status==="available"&&[247,251,164,256,257,258,259,260,261,262,263].includes(t.scopeId)).map(t=>({scope:t.scopeId,ms:t.durationMs})));
       cacheCosts.push({name,budget,costs});
       await capture(`prefix-${name}`);
     }

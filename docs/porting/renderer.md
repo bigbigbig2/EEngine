@@ -3,6 +3,8 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/devtools/WeatherMetrics.ts
+    - engine/src/devtools/FrameQueries.ts
     - engine/src/shaders/native_transparency.ts
     - engine/src/shaders/native_visibility.ts
     - engine/src/shaders/transparent_receiver_bounds.ts
@@ -2837,3 +2839,6 @@ source/time选择、immutable snapshot、多scope/admission、commit/abort/fence
 
 
 2026-11-08 P1～P3已实际切换：上段“拟适配/未实施”为方案阶段记录，由本条及[执行收口](../implementation/transparency-environment-execution-plan.md#2026-11-08--p1p3实施与集中验证结果)更新状态。固定Takram revision/license不变；`cloud_ray_state/cloud_advance`对应phase8/secondary/解析积分及透视采样，200m joint-air+endpoint carry为Bruneton本地Adapt；`CloudTemporal/CloudView`以四相位/age/queue/repair替换原全half-grid混合，非完整donor temporalUpscale；`CloudResources/PhysicalSkyIblResources`同快照太阳/总tau/有界版本池/六stage冻结generation为Local。独立double phase8、CPU固定纹理重叠density（误差1.071e-7）、air carry及真实prefix/Renderer消费已验证；未取得全域/跨GPU/长序列与正式性能资格，不将整体提升为忠实port或Performance Improved。保sun2/ground3/8octave/三层节点，prefix LOD0、macro子步上界与约4Hz IBL完成频率差异见实际profile，不隐藏为同质量10Hz实现。
+
+
+2026-11-08诊断闭环为 **Local integration**：复用WebGPU timestamp query与既有DevTools QuerySet/ring/receipt、Capture/Trace，新增同钟区间并集、真实timeline、云阶段和workgroup统计；没有引入第三方性能框架或新渲染算法移植。诊断WGSL从原生产body插入计数，42帧真实GPU检查输出byte equal/守恒/生命周期；988B统计ABI仅work模式消费。FrameProgram四个cloud写版本和零几何reconstructed role修复为本地接线，不改变Takram/Bruneton算法adoption。原始数据、测试失败与最终范围见[详细诊断报告](../performance/weather-transparency-diagnostics-2026-11-08.md)；不提升Performance Improved或整体忠实port资格。

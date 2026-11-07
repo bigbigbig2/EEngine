@@ -1,3 +1,4 @@
+import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import type { CloudView } from "../environment/CloudView.js";
 import type { CloudSelection } from "../environment/CloudResources.js";
 import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
@@ -53,7 +54,7 @@ export function lowerZeroGeometryEnvironment(
   );
   const clear = graph.add("Environment/zero geometry inputs", {}, (_data, resources, context) => {
     const encoder = (context.encoder as GPUCommandContext).gpu_encoder;
-    const pass = encoder.beginRenderPass({
+    const pass = beginNativeRenderPass(encoder, 264, {
       colorAttachments: [
         {
           view: resolveTextureView(resources.get(black)),
@@ -118,8 +119,14 @@ export function lowerZeroGeometryEnvironment(
     const resource = (name: string, key: keyof typeof products) =>
       imported(name, (b) => b.cloudView.allocate(state.width, state.height, false)[key]);
     clouds = {
-      luminance: resource("cloud L", "luminance"),
-      transmission: resource("cloud T", "transmission"),
+      luminance: imported("cloud L", (b) => {
+        b.cloudView.allocate(state.width, state.height, false);
+        return b.cloudView.output[0];
+      }),
+      transmission: imported("cloud T", (b) => {
+        b.cloudView.allocate(state.width, state.height, false);
+        return b.cloudView.output[1];
+      }),
       table: resource("cloud table", "table"),
       prefix: resource("cloud prefix", "prefix"),
       parameters: resource("cloud params", "parameters"),
@@ -150,7 +157,12 @@ export function lowerZeroGeometryEnvironment(
     );
     node.read(depth);
     node.read(cameraId);
-    for (const id of [clouds.luminance, clouds.transmission, clouds.table, clouds.prefix]) node.write(id);
+    // Resolve consumes reconstructed history roles, with a dependency on this
+    // command's integration, not sparse raw scratch or previous contents.
+    clouds.luminance = node.write(clouds.luminance);
+    clouds.transmission = node.write(clouds.transmission);
+    clouds.table = node.write(clouds.table);
+    clouds.prefix = node.write(clouds.prefix);
   }
   const bindSeed = <T extends object>(
     name: string,

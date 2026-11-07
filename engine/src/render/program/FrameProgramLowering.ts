@@ -239,13 +239,12 @@ function compileSceneGraph(
     node.read(result.frame.frameInstances);
     node.read(result.frame.frameGeometry);
     node.read(cloudProducts.parameters);
-    for (const id of [
-      cloudProducts.luminance,
-      cloudProducts.transmission,
-      cloudProducts.table,
-      cloudProducts.prefix,
-    ])
-      node.write(id);
+    // Consumers must read the published versions; imported writes otherwise
+    // order after old-version readers and expose stale optical products.
+    cloudProducts.luminance = node.write(cloudProducts.luminance);
+    cloudProducts.transmission = node.write(cloudProducts.transmission);
+    cloudProducts.table = node.write(cloudProducts.table);
+    cloudProducts.prefix = node.write(cloudProducts.prefix);
   }
   if (owners.visibilityDiagnostics) {
     const counter = owners.visibilityCounter;

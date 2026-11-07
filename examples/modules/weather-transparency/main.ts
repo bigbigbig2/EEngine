@@ -8,7 +8,11 @@ import {
 } from "../../../engine/src/index.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
-import { readDevToolsFrames, prepareRendererProfile } from "../../../engine/src/devtools.ts";
+import {
+  readDevToolsFrames,
+  prepareRendererProfile,
+  gpuFrameIntervals,
+} from "../../../engine/src/devtools.ts";
 import { GALLERY_CAMERA, createWeatherScene } from "./scene.ts";
 
 const canvas = document.querySelector<HTMLCanvasElement>("#viewport")!;
@@ -37,6 +41,9 @@ let playing = false,
   moving = false,
   speed = 1;
 let motionTime = 0;
+// Explicit diagnostic trajectory: weather advances once per submitted frame, independent of RAF/FPS.
+let diagnosticTimeStep: number | null = null;
+let diagnosticTimeFrame = -1;
 let density = 1,
   azimuth = 125,
   elevation = 42,
@@ -410,8 +417,8 @@ const distribution = (values: number[]) => {
   return {
     samples: samples.length,
     mean: samples.length ? samples.reduce((a, b) => a + b, 0) / samples.length : null,
-    p50: samples.length ? samples[Math.floor((samples.length - 1) * 0.5)] : null,
-    p95: samples.length ? samples[Math.floor((samples.length - 1) * 0.95)] : null,
+    p50: samples.length ? samples[Math.ceil(samples.length * 0.5) - 1] : null,
+    p95: samples.length ? samples[Math.ceil(samples.length * 0.95) - 1] : null,
     max: samples.at(-1) ?? null,
   };
 };
@@ -419,13 +426,15 @@ let profiling = false;
 let performanceResult: Record<string, unknown> | null = null;
 function performanceSummary(): Record<string, unknown> | null {
   if (!performanceResult) return null;
-  const { perFrame, ...summary } = performanceResult;
+  const { perFrame, graph, ...summary } = performanceResult;
   return summary;
 }
 async function capturePerformance(
   frames = 90,
-  instrumentation: "full" | "span" | "off" = "full",
+  instrumentation: "full" | "work" | "span" | "off" = "full",
 ): Promise<unknown> {
+  if (!Number.isSafeInteger(frames) || frames < 1 || frames > 90)
+    throw new RangeError("采样帧数须为 1..90（Live 保留 120 帧）");
   if (!renderer || !ready || profiling) throw new Error("Renderer未就绪或正在采样");
   const owner = renderer,
     mode = owner.devtoolsPort.read.status().mode;
@@ -443,6 +452,9 @@ async function capturePerformance(
         mode: "live",
         timestampEveryAttempts: 1,
         commandSpan: true,
+        geometryHeaders: instrumentation === "work",
+        vsmHeaders: instrumentation === "work",
+        producerGroups: instrumentation === "work" ? ["work", "weather"] : instrumentation === "full" ? ["work"] : [],
       });
       if (instrumentation === "span") {
         const id = "weather-command-span-only";
@@ -461,6 +473,7 @@ async function capturePerformance(
     const submitted = () => submissionTimes.push(performance.now());
     owner.onFrameFinished.add(submitted);
     unsubscribe = () => owner.onFrameFinished.remove(submitted);
+    const inputStart = { scene: report(), graph: owner.mainFrameGraphEvidence()?.cacheKey, playing, diagnosticTimeStep };
     const startFrame = owner.frame_count,
       started = performance.now();
     const admissionBefore = owner.frameSubmissionEvidence();
@@ -476,7 +489,22 @@ async function capturePerformance(
     const admissionAfter = owner.frameSubmissionEvidence();
     await owner.device.queue.onSubmittedWorkDone();
     // Let the existing asynchronous timestamp reader publish; no scene work readback.
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    // Wait for the exact submitted range to settle, not an assumed readback delay.
+    const drainDeadline = performance.now() + 10000;
+    while (
+      instrumentation !== "off" &&
+      readDevToolsFrames(owner.devtools, 256).some(
+        (f) =>
+          f.context.rendererFrameIndex >= startFrame &&
+          f.context.rendererFrameIndex < endFrame &&
+          (f.timings.some((t) => t.status === "pending") || f.metrics.some((m) => m.status === "pending")),
+      )
+    ) {
+      if (performance.now() > drainDeadline) {
+        throw new Error("诊断回读未在期限内完成");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     const captured = readDevToolsFrames(owner.devtools, 256).filter(
       (f) =>
         !keys.has(JSON.stringify(f.key)) &&
@@ -485,12 +513,18 @@ async function capturePerformance(
         f.outcome === "submitted",
     );
     const groups = new Map<string, number[]>();
+    const validGpuFrames: typeof captured = [];
     const perFrame: Record<string, unknown>[] = [];
     const normal: number[] = [],
       iblUpdate: number[] = [],
       residual: number[] = [];
     const cpuGroups = new Map<string, number[]>();
     for (const frame of captured) {
+      const accounting = gpuFrameIntervals(owner.devtools.catalog, frame);
+      const valid = instrumentation === "span" ? accounting.commandMs !== null : accounting.complete;
+      if (valid) {
+        validGpuFrames.push(frame);
+      }
       const sums = new Map<string, number>();
       const cpuSums = new Map<string, number>();
       let command: number | null = null,
@@ -508,7 +542,7 @@ async function capturePerformance(
           continue;
         }
         if (t.scopeId === 227) command = t.durationMs;
-        if (scope.role === "production") totalNative += t.durationMs;
+        if (scope.role === "production" && t.parentTimingIndex === null) totalNative += t.durationMs;
         if (t.scopeId === 136 || (t.scopeId >= 252 && t.scopeId <= 255)) ibl += t.durationMs;
         const key =
           (
@@ -523,7 +557,7 @@ async function capturePerformance(
               250: "Cloud temporal reconstruction",
               251: "Cloud demand",
             } as Record<number, string>
-          )[t.scopeId] ?? (t.scopeId === 227 ? "Command span" : scope.owner);
+          )[t.scopeId] ?? (t.scopeId === 227 ? "Command span" : scope.name);
         if (scope.role !== "production" && t.scopeId !== 227) continue;
         sums.set(key, (sums.get(key) ?? 0) + t.durationMs);
       }
@@ -532,9 +566,10 @@ async function capturePerformance(
         values.push(value);
         cpuGroups.set(key, values);
       }
-      if (command !== null) {
+      if (command !== null && valid) {
         (ibl > 0 ? iblUpdate : normal).push(command);
-        if (instrumentation === "full") residual.push(command - totalNative);
+        if (instrumentation !== "span" && accounting.unattributedMs !== null)
+          residual.push(accounting.unattributedMs);
       }
       perFrame.push({
         frame: frame.context.rendererFrameIndex,
@@ -544,13 +579,20 @@ async function capturePerformance(
         wall: frame.cpuEndMs === null ? null : frame.cpuEndMs - frame.cpuBeginMs,
         command,
         nativeSum: totalNative,
-        uncovered: command === null ? null : command - totalNative,
+        uncovered: accounting.unattributedMs,
+        accounting: { ...accounting, intervals: undefined },
+        valid,
+        metrics: frame.metrics,
+
+        key: frame.key,
+        timings: frame.timings,
         iblUpdate: ibl > 0,
         gpu: Object.fromEntries(sums),
         cpu: Object.fromEntries(cpuSums),
         unavailable,
         gaps: frame.incompleteReasons,
       });
+      if (!valid) continue;
       for (const [key, value] of sums) {
         const samples = groups.get(key) ?? [];
         samples.push(value);
@@ -558,6 +600,8 @@ async function capturePerformance(
       }
     }
     performanceResult = {
+      inputStart,
+      inputEnd: { scene: report(), graph: owner.mainFrameGraphEvidence()?.cacheKey },
       output: owner.resolutionEvidence(),
       configuration: {
         clouds: environment.weather.snapshot().enabled,
@@ -570,7 +614,13 @@ async function capturePerformance(
       },
       playing,
       time: environment.timeSeconds,
+      diagnosticTimeStep,
       frames: captured.length,
+      validGpuFrames: validGpuFrames.length,
+      invalidGpuFrames: captured.length - validGpuFrames.length,
+      graph: owner.mainFrameGraphEvidence(),
+      temporal: owner.temporalHistoryEvidence(),
+      camera: report().camera,
       instrumentation,
       host: {
         submitted: endFrame - startFrame,
@@ -586,24 +636,28 @@ async function capturePerformance(
       },
       total: {
         allCommand: distribution([...normal, ...iblUpdate]),
-        regularCommand: instrumentation === "full" ? distribution(normal) : null,
-        iblUpdateCommand: instrumentation === "full" ? distribution(iblUpdate) : null,
-        uncovered: instrumentation === "full" ? distribution(residual) : null,
+        regularCommand: instrumentation !== "span" && instrumentation !== "off" ? distribution(normal) : null,
+        iblUpdateCommand:
+          instrumentation !== "span" && instrumentation !== "off" ? distribution(iblUpdate) : null,
+        uncovered: instrumentation !== "span" && instrumentation !== "off" ? distribution(residual) : null,
       },
       cpu: [...cpuGroups].map(([scope, values]) => ({ scope, ...distribution(values) })),
       perFrame,
 
       rows: [...groups]
-        .map(([owner, samples]) => {
-          samples.sort((a, b) => a - b);
+        .map(([name, executed]) => {
+          const values = perFrame
+            .filter((f) => f.valid)
+            .map((f) => (f.gpu as Record<string, number>)[name] ?? 0);
           return {
-            owner,
-            samples: samples.length,
-            p50: samples[Math.floor((samples.length - 1) * 0.5)],
-            p95: samples[Math.floor((samples.length - 1) * 0.95)],
+            owner: name,
+            executedFrames: executed.length,
+            frequency: executed.length / Math.max(1, validGpuFrames.length),
+            conditional: distribution(executed),
+            ...distribution(values),
           };
         })
-        .sort((a, b) => (b.p50 ?? 0) - (a.p50 ?? 0)),
+        .sort((a, b) => (b.mean ?? 0) - (a.mean ?? 0)),
     };
     reportElement.textContent = JSON.stringify(performanceSummary(), null, 2);
     return performanceResult;
@@ -619,6 +673,14 @@ panel.action(
   "采样 GPU 分布（90帧）",
   async () => {
     await capturePerformance();
+  },
+  () => profiling,
+);
+panel.action(
+  diagnostics,
+  "采样云工作量（诊断变体，90帧）",
+  async () => {
+    await capturePerformance(90, "work");
   },
   () => profiling,
 );
@@ -670,7 +732,14 @@ function frame(now: number): void {
   if (!ready || !renderer) return;
   try {
     orbit.update(delta);
-    if (playing) environment.setTimeSeconds(environment.timeSeconds + delta * speed);
+    if (playing) {
+      if (diagnosticTimeStep === null) {
+        environment.setTimeSeconds(environment.timeSeconds + delta * speed);
+      } else if (renderer.frame_count !== diagnosticTimeFrame) {
+        diagnosticTimeFrame = renderer.frame_count;
+        environment.setTimeSeconds(environment.timeSeconds + diagnosticTimeStep);
+      }
+    }
     if (moving) {
       motionTime += delta;
       world.updateMotion(motionTime, true);
@@ -731,11 +800,34 @@ Object.assign(window, {
     report,
     resetCamera,
     capturePerformance,
-    configureDisplay: (input: { scale?: number; sssr?: boolean; vsm?: boolean; sse?: number }) => {
+    diagnosticFrames: () => (renderer ? readDevToolsFrames(renderer.devtools, 256) : []),
+    setDiagnosticCamera: (position: [number, number, number], target: [number, number, number]) => {
+      if (![...position, ...target].every(Number.isFinite)) { throw new RangeError("Invalid diagnostic camera"); }
+      camera.position.set(...position);
+      orbit.target.set(...target);
+      camera.lookAt({ x: target[0], y: target[1], z: target[2] });
+      camera.update(); orbit.reset(); renderer?.invalidateTemporalHistory();
+    },
+    setDiagnosticTimeStep: (step: number | null) => {
+      if (step !== null && (!Number.isFinite(step) || step <= 0 || step > 0.1)) {
+        throw new RangeError("Diagnostic step must be null or 0 < step <= 0.1 seconds");
+      }
+      diagnosticTimeStep = step;
+      diagnosticTimeFrame = -1;
+    },
+    setDiagnosticTime: (time: number) => environment.setTimeSeconds(time),
+    configureDisplay: (input: {
+      scale?: number;
+      sssr?: boolean;
+      vsm?: boolean;
+      sse?: number;
+      fsr?: boolean;
+    }) => {
       if (!renderer) throw new Error("Renderer未就绪");
       if (input.scale !== undefined) renderer.setResolutionScale(input.scale);
       if (input.sssr !== undefined) renderer.setScreenSpaceReflectionsSettings({ enabled: input.sssr });
       if (input.vsm !== undefined) renderer.shadowVisibilityEnabled = input.vsm;
+      if (input.fsr !== undefined) renderer.fsr3_enabled = input.fsr;
       if (input.sse !== undefined) renderer.packed_visibility_sse_threshold = input.sse;
     },
     setPlaying: (value: boolean) => {

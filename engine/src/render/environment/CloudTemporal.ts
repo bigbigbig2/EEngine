@@ -1,3 +1,4 @@
+import { recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 
 /** View-local optical history. Roles advance only on a submitted command. */
@@ -44,6 +45,15 @@ export class CloudTemporal {
   begin(command: GPUCommandContext, camera: GPUBuffer, time: number, key: string, reset: boolean) {
     if (this.pending) throw new Error("Cloud history already staged");
     const valid = this.valid && !reset && key === this.key && time >= this.time && time - this.time <= 0.5;
+    const resetMask =
+      Number(!this.valid) |
+      (Number(reset) << 1) |
+      (Number(key !== this.key) << 2) |
+      (Number(time < this.time) << 3) |
+      (Number(time - this.time > 0.5) << 4);
+    recordNativeFact(command.gpu_encoder, "weather.historyValid", Number(valid));
+    recordNativeFact(command.gpu_encoder, "weather.historyResetMask", resetMask);
+    recordNativeFact(command.gpu_encoder, "weather.time", time);
     const settings = command.allocateTransientBufferAndLoad(
       new Float32Array([Number(valid), time - this.time, this.phase, 0]).buffer,
       GPUBufferUsage.UNIFORM,

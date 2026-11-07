@@ -137,10 +137,11 @@ export class RendererDevToolsPort {
     return prepareRendererProfile(this.renderer.devtools, {
       mode,
       timestampEveryAttempts: mode === "capture" ? 1 : 4,
+      commandSpan: true,
       geometryHeaders: profile === "work",
       vsmHeaders: profile === "work",
       visibilityCounters: mode === "capture" && profile === "visibility",
-      producerGroups: profile === "work" ? ["work"] : []
+      producerGroups: profile === "work" ? ["work", "weather"] : [],
     });
   }
   private aoProductsAvailable(): boolean {
