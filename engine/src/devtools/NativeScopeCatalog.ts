@@ -704,5 +704,9 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 248, owner: "Cloud", name: "Cloud/solar BSM", domain: "gpu", role: "production" },
   { id: 249, owner: "Cloud", name: "Cloud/view integration", domain: "gpu", role: "production" },
   { id: 250, owner: "Cloud", name: "Cloud/reconstruction", domain: "gpu", role: "production" },
+  { id: 252, owner: "CloudIBL", name: "CloudIBL/capture", domain: "gpu", role: "production" },
+  { id: 253, owner: "CloudIBL", name: "CloudIBL/diffuse", domain: "gpu", role: "production" },
+  { id: 254, owner: "CloudIBL", name: "CloudIBL/source mips", domain: "gpu", role: "production" },
+  { id: 255, owner: "CloudIBL", name: "CloudIBL/GGX", domain: "gpu", role: "production" },
   { id: 251, owner: "Cloud", name: "Cloud/demand", domain: "gpu", role: "production" },
 ];

@@ -18,8 +18,10 @@ export interface CloudSelection {
   readonly detail: GPUTextureView;
   readonly sampler: GPUSampler;
   readonly key: string;
+  readonly totalTau: GPUTextureView;
   readonly shadowTexture: GPUTexture;
   readonly sampledTime: number;
+  readonly historyKey: string;
   readonly revision: number;
   readonly prefixBudgetBytes: number;
   readonly irradiance: GPUTextureView;
@@ -30,6 +32,11 @@ export function cloudLayoutEntries(
   solarOnly = false,
 ): GPUBindGroupLayoutEntry[] {
   return [
+    {
+      binding: 31,
+      visibility: stage,
+      texture: { sampleType: "unfilterable-float", viewDimension: "2d-array" },
+    },
     { binding: first, visibility: stage, buffer: { type: "uniform" } },
     {
       binding: first + 1,
@@ -65,6 +72,7 @@ export function cloudEntries(
   solarOnly = false,
 ): GPUBindGroupEntry[] {
   return [
+    { binding: 31, resource: selection.totalTau },
     { binding: first, resource: { buffer: selection.parameters } },
     { binding: first + 1, resource: selection.shadow },
     ...(solarOnly
@@ -84,6 +92,8 @@ interface SolarSet {
   selection: CloudSelection;
   buffers: GPUBuffer[];
   textures: GPUTexture[];
+  holds: number;
+  reusable: boolean;
 }
 /** World-scoped immutable weather/BSM publication. Up to four current scopes
  * plus four IBL snapshots; committed outputs retire only after queue completion. */
@@ -94,13 +104,17 @@ export class CloudResources {
   private pending: SolarSet[] = [];
   private destroyed = false;
   private readonly retired = new Set<SolarSet>();
+  private readonly pool: SolarSet[] = [];
+  private readonly bySelection = new WeakMap<CloudSelection, SolarSet>();
   private readonly lastUse = new WeakMap<SolarSet, Promise<unknown>>();
   get evidence() {
-    const all = new Set([...this.active, ...this.pending, ...this.retired]);
+    const all = new Set([...this.active, ...this.pending, ...this.retired, ...this.pool]);
     return {
       active: this.active.length,
       pending: this.pending.length,
       retiring: this.retired.size,
+      pooled: this.pool.length,
+      held: [...all].filter((set) => set.holds > 0).length,
       bytes: [...all].reduce(
         (n, s) =>
           n +
@@ -142,6 +156,7 @@ export class CloudResources {
 @group(0) @binding(3) var cloud_shape: texture_3d<f32>;
 @group(0) @binding(4) var cloud_detail: texture_3d<f32>;
 @group(0) @binding(5) var cloud_sampler: sampler;
+@group(0) @binding(7) var output_total: texture_storage_2d_array<r32float, write>;
 @group(0) @binding(6) var output_shadow: texture_storage_2d_array<rgba16float, write>;
 ${CLOUD_DENSITY_WGSL}
 ${CLOUD_STRUCTURED_SAMPLING_WGSL}
@@ -150,7 +165,7 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
   if any(id.xy>=resolution) || id.z>=3u { return; }
   let p=cloud_parameters;
   let uv=(vec2f(id.xy)+.5)/vec2f(resolution)*2.0-1.0;
-  let world=p.anchor.xyz+(p.light_x.xyz*uv.x+p.light_y.xyz*uv.y)*p.extents[id.z];
+  let world=p.cascade_anchors[id.z].xyz+(p.light_x.xyz*uv.x+p.light_y.xyz*uv.y)*p.extents[id.z];
   let point=world+vec3f(0.0,6360000.0,0.0);
   let top=max(max(p.layers[0].y,p.layers[1].y),p.layers[2].y);
   let to_top=cloud_sphere(point,p.sun_scattering.xyz,6360000.0+top).y;
@@ -163,6 +178,7 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
   let phase=fract(strata.x/max(strata.y,1e-5));
   // Independent depth-aware record for each authored shell. Equal shell
   // sampling preserves thin layers;48 density samples/cascade feed8 knots/layer.
+  var total_tau = 0.0;
   for(var layer=0u;layer<3u;layer++) {
     let high=cloud_sphere(origin,direction,6360000.0+p.layers[layer].y).x;
     let low=cloud_sphere(origin,direction,6360000.0+p.layers[layer].x).x;
@@ -171,21 +187,30 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
     var tau=0.0;var knots:array<f32,8>;
     for(var i=0u;i<count;i++) {
       let distance=begin+(f32(i)+phase)*ds;
-      let media=cloud_media(origin+direction*distance,f32(id.z)*.5);
+      let media=cloud_media_selected(origin+direction*distance,f32(id.z)*.5,layer);
       // Extract this layer's contribution from the shared overlapping kernel.
-      let extinction=media.extinction*media.weight[layer];
+      let extinction=media.extinction;
       tau+=extinction*ds;
       if (i&1u)==1u {knots[i/2u]=min(tau,65504.0);}
     }
+    total_tau += knots[7];
     textureStore(output_shadow,vec2i(id.xy),i32((id.z*3u+layer)*2u),vec4f(knots[0],knots[1],knots[2],knots[3]));
     textureStore(output_shadow,vec2i(id.xy),i32((id.z*3u+layer)*2u+1u),vec4f(knots[4],knots[5],knots[6],knots[7]));
   }
+  textureStore(output_total, vec2i(id.xy), i32(id.z), vec4f(total_tau));
 }`;
-    const entries = cloudLayoutEntries(0, 4).filter((e) => e.binding !== 1 && e.binding !== 6);
+    const entries = cloudLayoutEntries(0, 4).filter(
+      (e) => e.binding !== 1 && e.binding !== 6 && e.binding !== 31,
+    );
     entries.push({
       binding: 6,
       visibility: 4,
       storageTexture: { access: "write-only", format: "rgba16float", viewDimension: "2d-array" },
+    });
+    entries.push({
+      binding: 7,
+      visibility: 4,
+      storageTexture: { access: "write-only", format: "r32float", viewDimension: "2d-array" },
     });
     const layout = device.createBindGroupLayout({ entries });
     this.pipeline = new PreparedComputePipeline(device, {
@@ -280,10 +305,25 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
     if (this.destroyed || !this.assets) throw new Error("Cloud selection requires prepared live resources");
     if (!irradiance) throw new Error("Cloud solar selection requires atmosphere irradiance");
     const meters = anchor.map((v) => v * snapshot.worldToUnit * 1000);
+    const z = snapshot.sunDirectionWorld;
+    const up = Math.abs(z[1]) > 0.99 ? [1, 0, 0] : [0, 1, 0];
+    const x = [up[1]! * z[2] - up[2]! * z[1], up[2]! * z[0] - up[0]! * z[2], up[0]! * z[1] - up[1]! * z[0]];
+    const length = Math.hypot(...x);
+    for (let i = 0; i < 3; i++) x[i] = x[i]! / length;
+    const y = [z[1] * x[2]! - z[2] * x[1]!, z[2] * x[0]! - z[0] * x[2]!, z[0] * x[1]! - z[1] * x[0]!];
+    const extents = [8000, 40000, 200000];
+    const along = 0;
+    const anchors = extents.map((extent) => {
+      const texel = (extent * 2) / 256;
+      const sx = Math.round(meters.reduce((sum, value, i) => sum + value * x[i]!, 0) / texel) * texel;
+      const sy = Math.round(meters.reduce((sum, value, i) => sum + value * y[i]!, 0) / texel) * texel;
+      // Fixed world light plane; only the snapped in-plane projection changes.
+      return x.map((value, i) => value * sx + y[i]! * sy + z[i]! * along);
+    });
     const key = JSON.stringify([
       weather.revision,
       time,
-      meters,
+      anchors,
       snapshot.sunDirectionWorld,
       snapshot.sunIrradiance,
       snapshot.solarEnabled,
@@ -306,32 +346,40 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
       snapshot.solarEnabled ? snapshot.sunIrradiance : [0, 0, 0],
       meters,
     );
-    const z = snapshot.sunDirectionWorld;
-    const up = Math.abs(z[1]) > 0.99 ? [1, 0, 0] : [0, 1, 0];
-    const x = [up[1]! * z[2] - up[2]! * z[1], up[2]! * z[0] - up[0]! * z[2], up[0]! * z[1] - up[1]! * z[0]];
-    const length = Math.hypot(...x);
-    x.forEach((v, i) => (x[i] = v / length));
-    const y = [z[1] * x[2]! - z[2] * x[1]!, z[2] * x[0]! - z[0] * x[2]!, z[0] * x[1]! - z[1] * x[0]!];
     data.set(x, 56);
     data.set(y, 60);
     data.set(z, 64);
     data.set([8000, 40000, 200000, 0], 68);
     data[72] = Number(snapshot.source === "physical");
-    const parameters = this.device.createBuffer({
-      label: "Cloud/scoped immutable parameters",
-      size: data.byteLength,
-      usage: GPUBufferUsage.UNIFORM,
-      mappedAtCreation: true,
-    });
-    new Float32Array(parameters.getMappedRange()).set(data);
-    parameters.unmap();
-    const shadow = this.device.createTexture({
-      label: "Cloud/depth-aware optical knots",
-      size: [256, 256, 18],
-      format: "rgba16float",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
-    });
-    const textures = [shadow];
+    for (let i = 0; i < 3; i++) data.set(anchors[i]!, 80 + i * 4);
+    const reused = this.pool.pop();
+    if (!reused && new Set([...this.active, ...this.pending, ...this.retired]).size >= 16)
+      throw new RangeError("Cloud solar version pool exceeds sixteen admitted roles");
+    const parameters =
+      reused?.selection.parameters ??
+      this.device.createBuffer({
+        label: "Cloud/scoped immutable parameters",
+        size: data.byteLength,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+    command.writeBuffer(parameters, 0, data.buffer, 0, data.byteLength);
+    const shadow =
+      reused?.selection.shadowTexture ??
+      this.device.createTexture({
+        label: "Cloud/depth-aware optical knots",
+        size: [256, 256, 18],
+        format: "rgba16float",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+      });
+    const totalTauTexture =
+      reused?.textures[1] ??
+      this.device.createTexture({
+        label: "Cloud/total solar optical depth",
+        size: [256, 256, 3],
+        format: "r32float",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      });
+    const textures = [shadow, totalTauTexture];
     let field = this.assets[2]!;
     if (weather.field) {
       field = this.device.createTexture({
@@ -350,8 +398,17 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
     const selection: CloudSelection = {
       key,
       sampledTime: time,
+      historyKey: JSON.stringify([
+        weather.revision,
+        snapshot.sunDirectionWorld,
+        snapshot.sunIrradiance,
+        snapshot.solarEnabled,
+        snapshot.worldToUnit,
+        snapshot.source,
+      ]),
       revision: weather.revision,
       prefixBudgetBytes: weather.prefixBudgetBytes,
+      totalTau: totalTauTexture.createView({ dimension: "2d-array" }),
       shadowTexture: shadow,
       irradiance,
       parameters,
@@ -361,11 +418,16 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
       detail: this.assets[1]!.createView(),
       sampler: this.sampler,
     };
-    const set = { key, selection, buffers: [parameters], textures };
+    const set: SolarSet = { key, selection, buffers: [parameters], textures, holds: 0, reusable: false };
+    // Retire authored field views with their old immutable generation.
+    reused?.textures.slice(2).forEach((texture) => texture.destroy());
+    this.bySelection.set(selection, set);
     this.pending.push(set);
     const pipeline = this.pipeline.requirePrepared();
-    const entries = cloudEntries(selection, 0).filter((e) => e.binding !== 1 && e.binding !== 6);
-    entries.push({ binding: 6, resource: selection.shadow });
+    const entries = cloudEntries(selection, 0).filter(
+      (e) => e.binding !== 1 && e.binding !== 6 && e.binding !== 31,
+    );
+    entries.push({ binding: 6, resource: selection.shadow }, { binding: 7, resource: selection.totalTau });
     const pass = beginNativeComputePass(command, 248, { label: "Cloud/solar BSM" });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
@@ -373,25 +435,56 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
     pass.end();
     return selection;
   }
+  retain(selection: CloudSelection): void {
+    const set = this.bySelection.get(selection);
+    if (!set || set.reusable) throw new Error("Cannot retain retired solar selection");
+    set.holds++;
+  }
+  releaseSelection(selection: CloudSelection, done: Promise<unknown>): void {
+    const set = this.bySelection.get(selection);
+    if (!set || set.holds === 0) throw new Error("Unbalanced solar snapshot release");
+    set.holds--;
+    this.lastUse.set(set, done);
+    this.recycle(set, done);
+  }
+  private recycle(set: SolarSet, done: Promise<unknown>): void {
+    this.lastUse.set(set, done);
+    this.retired.add(set);
+    const settle = () => {
+      if (
+        this.lastUse.get(set) !== done ||
+        set.holds ||
+        this.active.includes(set) ||
+        this.pending.includes(set)
+      )
+        return;
+      this.retired.delete(set);
+      if (set.reusable) return;
+      set.reusable = true;
+      if (this.destroyed) this.release(set);
+      else this.pool.push(set);
+    };
+    void done.then(settle, settle);
+  }
   commit(done: Promise<unknown>): void {
     const keep = this.pending.splice(0);
     const previous = this.active;
     this.active = keep;
-    keep.forEach((set) => this.lastUse.set(set, done));
-    const retired = previous.filter((s) => !keep.includes(s));
-    retired.forEach((s) => this.retired.add(s));
-    const release = () =>
-      retired.forEach((s) => {
-        this.retired.delete(s);
-        this.release(s);
-      });
-    void done.then(release, release);
+    keep.forEach((set) => {
+      this.lastUse.set(set, done);
+      this.retired.delete(set);
+    });
+    for (const set of previous) if (!keep.includes(set)) this.recycle(set, done);
   }
   abort(): void {
-    this.pending
-      .splice(0)
-      .filter((s) => !this.active.includes(s))
-      .forEach((s) => this.release(s));
+    const unused = this.pending.splice(0).filter((set) => !this.active.includes(set));
+    for (const set of unused) {
+      if (!set.holds) {
+        set.reusable = true;
+        if (this.destroyed) this.release(set);
+        else this.pool.push(set);
+      }
+    }
   }
   private release(set: SolarSet): void {
     set.textures.forEach((t) => t.destroy());
@@ -401,11 +494,9 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
     if (this.destroyed) return;
     this.destroyed = true;
     this.abort();
-    for (const set of this.active) {
-      const release = () => this.release(set);
-      void (this.lastUse.get(set) ?? Promise.resolve()).then(release, release);
-    }
-    this.active = [];
+    const active = this.active.splice(0);
+    for (const set of active) this.recycle(set, this.lastUse.get(set) ?? Promise.resolve());
+    this.pool.splice(0).forEach((set) => this.release(set));
     this.assets?.forEach((t) => t.destroy());
   }
 }

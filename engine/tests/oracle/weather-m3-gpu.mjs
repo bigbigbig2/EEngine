@@ -11,6 +11,8 @@ import { cloudEntries } from "../../.test-dist/render/environment/CloudResources
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../.test-dist/shaders/atmosphere/runtime.js";
 import { GPUCameraState } from "../../.test-dist/render/GPUCameraState.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
+import { packCloudParameters } from "../../.test-dist/render/environment/PhysicalWeather.js";
+import { CLOUD_DENSITY_WGSL, CLOUD_TYPES_WGSL } from "../../.test-dist/shaders/clouds.js";
 import { CLOUD_PREFIX_QUERY_WGSL } from "../../.test-dist/render/environment/CloudView.js";
 
 export async function runWeatherM3Gpu(device) {
@@ -72,6 +74,10 @@ export async function runWeatherM3Gpu(device) {
     // independent high-step solar reference in the same fixed density field.
     const module = device.createShaderModule({
       code: `${ATMOSPHERE_RUNTIME_WGSL}\n${cloudBindingsWgsl(0, 0)}\n${CLOUD_TRANSPORT_WGSL}
+@group(0) @binding(8) var check_t:texture_2d<f32>;
+@group(0) @binding(9) var check_s:texture_3d<f32>;
+@group(0) @binding(10) var check_h:texture_3d<f32>;
+@group(0) @binding(11) var check_sampler:sampler;
 @group(0) @binding(7) var<storage,read_write> output:array<vec4f>;
 @compute @workgroup_size(1) fn main(){
  for(var i=0u;i<8u;i++){
@@ -85,6 +91,18 @@ export async function runWeatherM3Gpu(device) {
   }
   output[i]=vec4f(media.extinction,cloud_solar_tau(world,0.0),tau,cloud_multiple(tau,.2));
  }
+ output[12]=vec4f(cloud_solar_world(vec3f(0.0)),exp(-cloud_solar_tau(vec3f(0.0),0.0)),cloud_phase(.2,1.0),cloud_multiple(1.3,.2));
+ var carried=cloud_ray_state(vec3f(0.0,1.0,0.0));var error_t=0.0;var error_l=0.0;
+ let origin=vec3f(0.0,6360000.0,0.0);
+ for(var segment=0u;segment<10u;segment++) {
+  let low=1000.0+f32(segment)*200.0;let high=low+200.0;
+  cloud_update_air(&carried,origin,vec3f(0.0,1.0,0.0),low,high,check_t,check_s,check_h,check_sampler);
+  let equivalent=cloud_step(carried.sigma_air,carried.air_source,200.0);
+  let exact=cloud_air(origin+vec3f(0.0,low,0.0),origin+vec3f(0.0,high,0.0),check_t,check_s,check_h,check_sampler);
+  error_t=max(error_t,max(max(abs(equivalent.transmittance.x-exact.transmittance.x),abs(equivalent.transmittance.y-exact.transmittance.y)),abs(equivalent.transmittance.z-exact.transmittance.z)));
+  error_l=max(error_l,max(max(abs(equivalent.luminance.x-exact.luminance.x),abs(equivalent.luminance.y-exact.luminance.y)),abs(equivalent.luminance.z-exact.luminance.z)));
+ }
+ output[13]=vec4f(error_t,error_l,0.0,0.0);
  let optics=cloud_step(vec3f(.2,.4,.8),vec3f(.3,.5,.7),3.0);
  output[8]=vec4f(optics.luminance,0.0);output[9]=vec4f(optics.transmittance,0.0);
  let partial=cloud_partial(cloud_identity(),optics,.25);
@@ -96,23 +114,30 @@ export async function runWeatherM3Gpu(device) {
       compute: { module, entryPoint: "main" },
     });
     const output = device.createBuffer({
-      size: 12 * 16,
+      size: 14 * 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
     });
     const read = device.createBuffer({
-      size: 12 * 16,
+      size: 14 * 16,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
     const e = device.createCommandEncoder();
     const pass = e.beginComputePass();
     pass.setPipeline(pipeline);
     // Auto layout eliminates unused air/irradiance and sampler declarations.
-    const entries = cloudEntries(selection, 0).filter((entry) => entry.binding <= 5);
-    entries.push({ binding: 7, resource: { buffer: output } });
+    const entries = cloudEntries(selection, 0).filter((entry) => entry.binding <= 5 || entry.binding === 31);
+    entries.push(
+      { binding: 7, resource: { buffer: output } },
+      { binding: 8, resource: environment.luts.views.transmittance },
+      { binding: 9, resource: environment.luts.views.scattering },
+      { binding: 10, resource: environment.luts.views.higherOrderScattering },
+      { binding: 11, resource: environment.luts.sampler },
+      { binding: 6, resource: selection.irradiance },
+    );
     pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
     pass.dispatchWorkgroups(1);
     pass.end();
-    e.copyBufferToBuffer(output, 0, read, 0, 12 * 16);
+    e.copyBufferToBuffer(output, 0, read, 0, 14 * 16);
     device.queue.submit([e.finish()]);
     await read.mapAsync(GPUMapMode.READ);
     const values = [...new Float32Array(read.getMappedRange())];
@@ -132,6 +157,29 @@ export async function runWeatherM3Gpu(device) {
       );
     }
     assert.ok(values.every(Number.isFinite));
+    assert.ok(
+      values[52] < 0.0001 && values[53] < 0.0001,
+      "carried atmosphere endpoints agree with existing interval mathematics",
+    );
+    assert.ok(
+      Math.abs(values[48] - values[49]) < 0.001,
+      "total solar agrees with full depth nodes below clouds",
+    );
+    const phase = (cosine, attenuation) =>
+      [0.7, -0.2].reduce((sum, base) => {
+        const g = base * attenuation;
+        return (
+          sum +
+          ((0.5 / (4 * Math.PI)) * (1 - g * g)) / Math.max(1e-7, Math.pow(1 + g * g - 2 * g * cosine, 1.5))
+        );
+      }, 0);
+    assert.ok(Math.abs(values[50] - phase(0.2, 1)) < 1e-7, "independent dual HG phase");
+    let multiple = 0;
+    for (let octave = 0; octave < 8; octave++) {
+      const c = Math.pow(0.5, octave);
+      multiple += c * Math.exp(-1.3 * c) * phase(0.2, c);
+    }
+    assert.ok(Math.abs(values[51] - multiple) < 1e-7, "independent eight-octave scattering");
     const transmissionErrors = Array.from({ length: 8 }, (_, i) =>
       Math.abs(Math.exp(-values[i * 4 + 1]) - Math.exp(-values[i * 4 + 2])),
     );
@@ -140,7 +188,7 @@ export async function runWeatherM3Gpu(device) {
       `selected BSM profile transmission error at sampled depths ${JSON.stringify({ transmissionErrors, values: values.slice(0, 32) })}`,
     );
     const lifecycle = [];
-    for (const time of [0.01, 0.09, 0.1]) {
+    for (const time of [0.01, 0.09, 0.1, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16]) {
       input.setTimeSeconds(time);
       const c = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       const frame = input.snapshot();
@@ -179,7 +227,8 @@ export async function runWeatherM3Gpu(device) {
     }
     assert.equal(lifecycle[0].sameIbl, true);
     assert.equal(lifecycle[1].sameIbl, true);
-    assert.equal(lifecycle[2].sameIbl, false);
+    for (let i = 2; i < 8; i++) assert.equal(lifecycle[i].sameIbl, true, "incomplete IBL stays unpublished");
+    assert.equal(lifecycle[8].sameIbl, false, "complete generation published on following submission");
     const before = environment.queryGeneration;
     input.setTimeSeconds(0.2);
     const aborted = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
@@ -265,6 +314,23 @@ export async function runWeatherM3Gpu(device) {
 @group(0) @binding(9) var air_h:texture_3d<f32>;
 @group(0) @binding(10) var air_sampler:sampler;
 @group(0) @binding(11) var<storage,read_write> result:array<vec4f>;
+fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
+ var result=cloud_identity(); let ds=(high-low)/1024.0;
+ let phases=cloud_ray_state(direction).phases;
+ for(var sample=0u;sample<1024u;sample++) {
+  let start=origin+direction*(low+f32(sample)*ds);let end=start+direction*ds;let point=(start+end)*.5;
+  let air=cloud_air(start,end,air_t,air_s,air_h,air_sampler);
+  let sigma=-log(max(air.transmittance,vec3f(1e-20)))/ds;
+  let air_source=select(air.luminance/ds,air.luminance*sigma/max(1.0-air.transmittance,vec3f(1e-20)),sigma>vec3f(1e-7));
+  let media=cloud_media(point,0.0);
+  var lighting=cloud_ray_state(direction);
+  cloud_update_air(&lighting,origin,direction,low+f32(sample)*ds,low+f32(sample+1u)*ds,air_t,air_s,air_h,air_sampler);
+  var source=air_source;
+  if media.extinction>1e-5 {source+=cloud_source(point,phases,media,lighting.sunlight,lighting.skylight,0.0);}
+  result=cloud_compose(result,cloud_step(sigma+vec3f(media.extinction),source,ds));
+ }
+ return result;
+}
 @compute @workgroup_size(1) fn main(){
  let origin=cloud_planet(vec3f(0.0),cloud_parameters);let direction=vec3f(0.0,1.0,0.0);
  for(var i=0u;i<6u;i++){
@@ -274,7 +340,7 @@ export async function runWeatherM3Gpu(device) {
   let intervals=cloud_intervals(origin,direction,distance,cloud_parameters);var reference=cloud_identity();var last=0.0;
   for(var j=0u;j<intervals.count;j++){
     let range=intervals.ranges[j];reference=cloud_compose(reference,cloud_air(origin+direction*last,origin+direction*range.x,air_t,air_s,air_h,air_sampler));
-    reference=cloud_compose(reference,cloud_integrate_span(origin,direction,range.x,range.y,1024u,air_t,air_s,air_h,air_sampler));last=range.y;
+    reference=cloud_compose(reference,reference_span(origin,direction,range.x,range.y));last=range.y;
   }
   reference=cloud_compose(reference,cloud_air(origin+direction*last,origin+direction*distance,air_t,air_s,air_h,air_sampler));
   result[i*4u+2u]=vec4f(reference.luminance,0.0);result[i*4u+3u]=vec4f(reference.transmittance,0.0);
@@ -322,8 +388,7 @@ export async function runWeatherM3Gpu(device) {
     readback.unmap();
     readback.destroy();
     result.destroy();
-    depth.destroy();
-    gpuCamera.destroy();
+
     assert.ok(prefixValues.every(Number.isFinite));
     const prefixErrors = Array.from({ length: 6 }, (_, i) => ({
       distance: i * 2000,
@@ -344,7 +409,13 @@ export async function runWeatherM3Gpu(device) {
           prefixValues[i * 16 + 4 + k] <= prefixValues[(i - 1) * 16 + 4 + k] + 0.001,
           "prefix transmission monotonic",
         );
+    const densityOracle = await verifyDensity(device, input);
+    const sparseClosure = await verifySparseClosure(device, environment, graphics, input);
+    depth.destroy();
+    gpuCamera.destroy();
     return {
+      densityOracle,
+      sparseClosure,
       initialSolarIblMs,
       prefixErrors,
       transmissionErrors,
@@ -365,5 +436,345 @@ export async function runWeatherM3Gpu(device) {
     view.destroy();
     environment.destroy();
     graphics.destroy();
+  }
+}
+
+async function verifySparseClosure(device, environment, graphics, input) {
+  const sparse = new CloudView(device),
+    reference = new CloudView(device);
+  await sparse.prepare();
+  await reference.prepare();
+  const width = 512,
+    height = 384,
+    halfWidth = width / 2,
+    halfHeight = height / 2;
+  const p = sparse.allocate(width, height, true, halfWidth * halfHeight * 512);
+  reference.allocate(width, height, true, halfWidth * halfHeight * 512);
+  const camera = new PerspectiveCamera({ aspect: width / height });
+  camera.position.set(0, 0, 0);
+  camera.lookAt({ x: 0.3, y: 1, z: 0.1 });
+  camera.update();
+  const gpu = new GPUCameraState(device, camera);
+  const depth = device.createTexture({
+    size: [width, height],
+    format: "depth32float",
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+  const mark = await device.createComputePipelineAsync({
+    layout: "auto",
+    compute: {
+      entryPoint: "main",
+      module: device.createShaderModule({
+        code: `
+    @group(0) @binding(0) var<storage,read_write> table:array<u32>;
+    @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {if id.x<${halfWidth * halfHeight}u {table[id.x]=0x7f7fffffu;}}
+  `,
+      }),
+    },
+  });
+  const unpackHalf = (bits) => {
+    const sign = bits & 32768 ? -1 : 1,
+      exp = (bits >> 10) & 31,
+      m = bits & 1023;
+    return (
+      sign *
+      (exp === 0
+        ? (Math.pow(2, -14) * m) / 1024
+        : exp === 31
+          ? m
+            ? NaN
+            : Infinity
+          : Math.pow(2, exp - 15) * (1 + m / 1024))
+    );
+  };
+  const rows = [];
+  try {
+    for (let frame = 0; frame < 16; frame++) {
+      input.setTimeSeconds(0.3 + frame / 60);
+      if (frame >= 8 && frame < 12) {
+        camera.position.set((frame - 7) * 3, 0, 0);
+        camera.lookAt({ x: 100, y: 4000, z: 100 });
+        camera.update();
+      }
+      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const snapshot = input.snapshot();
+      const generation = environment.record(command.gpu_encoder, snapshot);
+      if (generation !== null)
+        environment.writeParameters((b, d) => command.writeBuffer(b, 0, d, 0, d.byteLength));
+      const cloud = environment.selectView(
+        command,
+        snapshot,
+        [camera.position.x, camera.position.y, camera.position.z],
+        false,
+      ).clouds;
+      gpu.update(command);
+      command.gpu_encoder
+        .beginRenderPass({
+          colorAttachments: [],
+          depthStencilAttachment: {
+            view: depth.createView(),
+            depthLoadOp: "clear",
+            depthStoreOp: "store",
+            depthClearValue: 0,
+          },
+        })
+        .end();
+      const luts = [
+        environment.luts.views.transmittance,
+        environment.luts.views.scattering,
+        environment.luts.views.higherOrderScattering,
+      ];
+      const forced = frame === 14;
+      const demand = (table) => {
+        if (!forced) return;
+        const pass = command.gpu_encoder.beginComputePass();
+        pass.setPipeline(mark);
+        pass.setBindGroup(
+          0,
+          device.createBindGroup({
+            layout: mark.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: table } }],
+          }),
+        );
+        pass.dispatchWorkgroups(Math.ceil((halfWidth * halfHeight) / 64));
+        pass.end();
+      };
+      sparse.encode(
+        command,
+        cloud,
+        gpu.buffer,
+        depth,
+        luts,
+        environment.luts.sampler,
+        demand,
+        snapshot.timeSeconds,
+        String(snapshot.weather.revision),
+        frame === 0 || frame === 12,
+      );
+      reference.encode(
+        command,
+        cloud,
+        gpu.buffer,
+        depth,
+        luts,
+        environment.luts.sampler,
+        demand,
+        snapshot.timeSeconds,
+        String(snapshot.weather.revision),
+        true,
+      );
+      const images = [sparse.luminance, sparse.transmission, reference.luminance, reference.transmission];
+      const bytes = halfWidth * halfHeight * 8;
+      const read = device.createBuffer({
+        size: 16 + images.length * bytes,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      command.gpu_encoder.copyBufferToBuffer(p.queue, 0, read, 0, 16);
+      images.forEach((texture, i) =>
+        command.gpu_encoder.copyTextureToBuffer(
+          { texture },
+          { buffer: read, offset: 16 + i * bytes, bytesPerRow: halfWidth * 8 },
+          [halfWidth, halfHeight],
+        ),
+      );
+      command.finish();
+      await command.gpuDone;
+      if (generation !== null) environment.commit(generation, command.gpuDone);
+      environment.commitViews(command.gpuDone);
+      await read.mapAsync(GPUMapMode.READ);
+      const mapped = read.getMappedRange();
+      const header = [...new Uint32Array(mapped, 0, 4)];
+      const values = new Uint16Array(mapped, 16);
+      let maxL = 0,
+        maxT = 0,
+        meanL = 0,
+        meanT = 0;
+      for (let pixel = 0; pixel < halfWidth * halfHeight; pixel++)
+        for (let k = 0; k < 3; k++) {
+          const index = pixel * 4 + k,
+            stride = halfWidth * halfHeight * 4;
+          const l = Math.abs(unpackHalf(values[index]) - unpackHalf(values[stride * 2 + index]));
+          const t = Math.abs(unpackHalf(values[stride + index]) - unpackHalf(values[stride * 3 + index]));
+          assert.ok(Number.isFinite(l) && Number.isFinite(t));
+          maxL = Math.max(maxL, l);
+          maxT = Math.max(maxT, t);
+          meanL += l;
+          meanT += t;
+        }
+      read.unmap();
+      read.destroy();
+      const row = {
+        frame,
+        initial: header[1],
+        repair: header[0],
+        rays: halfWidth * halfHeight,
+        maxL,
+        maxT,
+        meanL: meanL / (halfWidth * halfHeight * 3),
+        meanT: meanT / (halfWidth * halfHeight * 3),
+        forced,
+      };
+      rows.push(row);
+      assert.ok(header[0] + header[1] <= halfWidth * halfHeight, "one current integration per ray");
+      if (frame === 0 || frame === 12 || forced)
+        assert.equal(header[1], halfWidth * halfHeight, "cut and transparent demand force current work");
+      assert.ok(maxT < 0.03, `sparse transmission error ${JSON.stringify(row)}`);
+      assert.ok(maxL < 0.01, `sparse luminance error ${JSON.stringify(row)}`);
+    }
+    assert.ok(
+      rows.slice(1, 8).some((row) => row.initial + row.repair < row.rays * 0.75),
+      "stable cloud actually skips integration " + JSON.stringify(rows),
+    );
+    assert.ok(
+      environment.clouds.evidence.bytes < 5 * 1024 * 1024 * 10,
+      "solar pool remains bounded under repeated frames",
+    );
+    return rows;
+  } finally {
+    sparse.destroy();
+    reference.destroy();
+    gpu.destroy();
+    depth.destroy();
+  }
+}
+
+async function verifyDensity(device, input) {
+  const original = input.weather.snapshot();
+  const layers = original.layers.map((layer, i) => ({
+    ...layer,
+    altitude: 1000 + i * 250,
+    thickness: 2500,
+    density: 0.05 * (i + 1),
+    profile: [0.2, 0.3, 0.4, 0.5],
+  }));
+  const weather = { ...original, layers, coverage: 0.65 };
+  const data = packCloudParameters(weather, 0, 0.001, [0, 1, 0], [1, 1, 1], [0, 0, 0]);
+  const parameters = device.createBuffer({
+    size: data.byteLength,
+    usage: GPUBufferUsage.UNIFORM,
+    mappedAtCreation: true,
+  });
+  new Float32Array(parameters.getMappedRange()).set(data);
+  parameters.unmap();
+  const texture = (dimension, value) => {
+    const t = device.createTexture({
+      size: [1, 1, 1],
+      dimension,
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture(
+      { texture: t },
+      new Uint8Array(value),
+      { bytesPerRow: 4, rowsPerImage: 1 },
+      [1, 1, 1],
+    );
+    return t;
+  };
+  const field = texture("2d", [170, 190, 210, 255]),
+    shape = texture("3d", [160, 0, 0, 255]),
+    detail = texture("3d", [90, 0, 0, 255]);
+  const output = device.createBuffer({
+    size: 32 * 32,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+  });
+  const read = device.createBuffer({
+    size: output.size,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  try {
+    const pipeline = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: {
+        entryPoint: "main",
+        module: device.createShaderModule({
+          code: `
+   ${CLOUD_TYPES_WGSL}
+   @group(0) @binding(0) var<uniform> cloud_parameters:CloudParameters;
+   @group(0) @binding(1) var cloud_weather:texture_2d<f32>;
+   @group(0) @binding(2) var cloud_shape:texture_3d<f32>;
+   @group(0) @binding(3) var cloud_detail:texture_3d<f32>;
+   @group(0) @binding(4) var cloud_sampler:sampler;
+   @group(0) @binding(5) var<storage,read_write> output:array<vec4f>;
+   ${CLOUD_DENSITY_WGSL}
+   @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3u){
+    let height=800.0+f32(id.x)*100.0;let point=vec3f(0.0,6360000.0+height,0.0);
+    let media=cloud_media(point,0.0);var selected=vec3f(0.0);
+    for(var layer=0u;layer<3u;layer++){selected[layer]=cloud_media_selected(point,0.0,layer).extinction;}
+    output[id.x*2u]=vec4f(media.extinction,media.weight);output[id.x*2u+1u]=vec4f(selected,height);
+   }`,
+        }),
+      },
+    });
+    const e = device.createCommandEncoder();
+    const pass = e.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(
+      0,
+      device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: parameters } },
+          { binding: 1, resource: field.createView() },
+          { binding: 2, resource: shape.createView() },
+          { binding: 3, resource: detail.createView() },
+          { binding: 4, resource: device.createSampler({ minFilter: "linear", magFilter: "linear" }) },
+          { binding: 5, resource: { buffer: output } },
+        ],
+      }),
+    );
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    e.copyBufferToBuffer(output, 0, read, 0, output.size);
+    device.queue.submit([e.finish()]);
+    await read.mapAsync(GPUMapMode.READ);
+    const values = [...new Float32Array(read.getMappedRange())];
+    read.unmap();
+    const clamp = (x) => Math.min(1, Math.max(0, x)),
+      remap = (x, a, b) => clamp((x - a) / Math.max(b - a, 1e-6));
+    let error = 0,
+      selectedError = 0;
+    for (let sample = 0; sample < 32; sample++) {
+      const h = 800 + sample * 100;
+      const density = layers.map((l, i) => {
+        if (h < l.altitude || h > l.altitude + l.thickness) return 0;
+        const fraction = remap(h, l.altitude, l.altitude + l.thickness),
+          biased = Math.pow(fraction, l.heightBias),
+          cap = 1 - Math.pow(Math.max(-1, Math.min(1, biased * 2 - 1)), 2),
+          factor = 1 - weather.coverage * cap;
+        const w = [170, 190, 210][i] / 255;
+        let d = remap(
+          Math.pow(w, l.weatherExponent) * (1 - l.filterWidth) + l.filterWidth,
+          factor,
+          factor + l.filterWidth,
+        );
+        d = remap(d, (1 - 160 / 255) * l.shape, 1);
+        const n = 90 / 255,
+          mix = remap(fraction, 0.2, 0.4),
+          modifier = (Math.pow(n, 6) * (1 - mix) + (1 - n) * mix) * l.detail;
+        d = remap(d * 2, modifier * 0.5, 1);
+        const profile = l.profile;
+        return clamp(
+          d * l.density * (profile[0] * Math.exp(profile[1] * fraction) + profile[2] * fraction + profile[3]),
+        );
+      });
+      const sigma = density.map((d) => d * (weather.scattering + weather.absorption)),
+        sum = sigma.reduce((a, b) => a + b, 0);
+      error = Math.max(error, Math.abs(values[sample * 8] - sum));
+      for (let i = 0; i < 3; i++)
+        selectedError = Math.max(selectedError, Math.abs(values[sample * 8 + 4 + i] - sigma[i]));
+    }
+    assert.ok(
+      error < 1e-6 && selectedError < 1e-6,
+      `independent overlapping density ${JSON.stringify({ error, selectedError })}`,
+    );
+    return { samples: 32, error, selectedError };
+  } finally {
+    parameters.destroy();
+    field.destroy();
+    shape.destroy();
+    detail.destroy();
+    output.destroy();
+    read.destroy();
   }
 }

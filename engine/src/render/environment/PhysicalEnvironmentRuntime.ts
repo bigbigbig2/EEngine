@@ -30,15 +30,6 @@ export class PhysicalEnvironmentRuntime {
   private pendingGeneration: number | null = null;
   private pendingParameters: ArrayBuffer | null = null;
   private destroyed = false;
-  private readonly lightingAnchors = new WeakMap<
-    object,
-    { key: string; position: readonly [number, number, number] }
-  >();
-  private readonly pendingAnchors = new Map<
-    object,
-    { key: string; position: readonly [number, number, number] }
-  >();
-
   /** Current same-encoder generation, usable before the frame commits. */
   get queryGeneration(): number {
     return this.pendingGeneration ?? this.state.active?.generation ?? 0;
@@ -116,61 +107,34 @@ export class PhysicalEnvironmentRuntime {
       snapshot.timeSeconds,
       this.luts.views.irradiance,
     );
-    let lightingPosition = cameraPosition;
-    if (physicalSky && clouds && scope) {
-      const key = JSON.stringify([
-        Math.floor(snapshot.timeSeconds * 10),
-        snapshot.weather!.revision,
-        snapshot.sunDirectionWorld,
-        snapshot.sunIrradiance,
-        snapshot.solarEnabled,
-        snapshot.worldToUnit,
-        snapshot.skyLuminanceScale,
-        snapshot.lutGeneration,
-      ]);
-      let anchor = resetLighting
-        ? undefined
-        : (this.pendingAnchors.get(scope) ?? this.lightingAnchors.get(scope));
-      if (anchor?.key !== key) anchor = { key, position: [...cameraPosition] };
-      this.pendingAnchors.set(scope, anchor);
-      lightingPosition = anchor.position;
-    }
-    const lightingClouds =
-      physicalSky && clouds
-        ? this.clouds.select(
-            command,
-            snapshot,
-            lightingPosition,
-            Math.floor(snapshot.timeSeconds * 10) / 10,
-            this.luts.views.irradiance,
-          )
-        : null;
     const ibl = physicalSky
       ? this.ibl.record(
           encoder,
           this.luts.views,
           this.luts.sampler,
           snapshot,
-          lightingPosition,
-          lightingClouds,
+          cameraPosition,
+          clouds,
+          scope,
+          this.clouds,
+          resetLighting,
         )
       : null;
     return Object.freeze({ parameters: this.parameters, luts: this.luts, ibl, clouds });
   }
 
   commitViews(gpuDone: Promise<unknown>): void {
-    for (const [scope, anchor] of this.pendingAnchors) this.lightingAnchors.set(scope, anchor);
-    this.pendingAnchors.clear();
     this.clouds.commit(gpuDone);
     if (this.ibl.hasPending) {
       this.ibl.commit(gpuDone);
+    } else {
+      this.ibl.retireUnusedScopes(gpuDone);
     }
   }
 
   abortViews(): void {
-    this.pendingAnchors.clear();
-    this.clouds.abort();
     this.ibl.abortIfPending();
+    this.clouds.abort();
   }
 
   /** Uploads staged environment parameters through the owning frame encoder. */
@@ -195,10 +159,9 @@ export class PhysicalEnvironmentRuntime {
   abort(generation: number): void {
     if (this.pendingGeneration !== generation || this.ticket === null)
       throw new Error("Stale physical environment generation");
-    this.pendingAnchors.clear();
     if (this.ticket !== 0) this.luts.abort(this.ticket);
-    this.clouds.abort();
     this.ibl.abortIfPending();
+    this.clouds.abort();
     this.ticket = null;
     this.pendingGeneration = null;
     this.pendingParameters = null;
@@ -208,12 +171,11 @@ export class PhysicalEnvironmentRuntime {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.pendingAnchors.clear();
     if (this.ticket !== null && this.ticket !== 0) this.luts.abort(this.ticket);
     this.pendingParameters = null;
+    this.ibl.destroy();
     this.clouds.destroy();
     this.luts.destroy();
-    this.ibl.destroy();
     this.parameters.destroy();
   }
 }

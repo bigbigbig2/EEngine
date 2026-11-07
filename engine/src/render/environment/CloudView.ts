@@ -13,6 +13,9 @@ export interface CloudViewProducts {
   readonly table: GPUBuffer;
   readonly prefix: GPUBuffer;
   readonly parameters: GPUBuffer;
+  readonly queue: GPUBuffer;
+  readonly status: GPUBuffer;
+  readonly indirect: GPUBuffer;
 }
 export const CLOUD_PREFIX_QUERY_WGSL = /* wgsl */ `
 struct CloudViewParameters { size:vec4u, origin:vec4f }
@@ -65,7 +68,7 @@ fn cloud_to_depth(pixel:vec2u,origin:vec3f,endpoint:vec3f,
 }
 `;
 
-/** View-owned optical scratch. Current rays always computed; bounded complete
+/** View-owned sparse optical scratch. Four-phase rays and current demand are computed; bounded complete
  * ray pages are allocated from GPU demand and shared with transparent shading.
  * A miss evaluates the identical transport kernel, never substitutes a sky
  * endpoint or truncates a ray. Resource roles change only on submitted frames. */
@@ -81,7 +84,7 @@ export class CloudView {
     if (!this.resolved) throw new Error("Cloud reconstruction is not encoded");
     return this.resolved[1];
   }
-  private readonly integrate: PreparedComputePipeline;
+  private readonly stages = new Map<string, PreparedComputePipeline>();
   private readonly clear: PreparedComputePipeline;
   private stopped = false;
   private lastFence: Promise<unknown> = Promise.resolve();
@@ -94,25 +97,13 @@ export class CloudView {
           currentBytes: p.luminance.width * p.luminance.height * 16,
           prefixBytes: p.prefix.size,
           tableBytes: p.table.size,
-          historyBytes: p.luminance.width * p.luminance.height * 32,
+          historyBytes: p.luminance.width * p.luminance.height * 34,
+          schedulingBytes: p.queue.size + p.status.size + p.indirect.size,
         }
       : null;
   }
   constructor(private readonly device: GPUDevice) {
     this.temporal = new CloudTemporal(device);
-    const extra: GPUBindGroupLayoutEntry[] = [
-      { binding: 6, visibility: 4, buffer: { type: "uniform" } },
-      { binding: 7, visibility: 4, texture: { sampleType: "float" } },
-      { binding: 8, visibility: 4, texture: { sampleType: "float", viewDimension: "3d" } },
-      { binding: 9, visibility: 4, texture: { sampleType: "float", viewDimension: "3d" } },
-      { binding: 10, visibility: 4, sampler: { type: "filtering" } },
-      { binding: 11, visibility: 4, texture: { sampleType: "depth" } },
-      { binding: 12, visibility: 4, storageTexture: { access: "write-only", format: "rgba16float" } },
-      { binding: 13, visibility: 4, storageTexture: { access: "write-only", format: "rgba16float" } },
-      { binding: 14, visibility: 4, buffer: { type: "storage" } },
-      { binding: 15, visibility: 4, buffer: { type: "storage" } },
-      { binding: 16, visibility: 4, buffer: { type: "uniform" } },
-    ];
     const source = `${ATMOSPHERE_RUNTIME_WGSL}\n${cloudBindingsWgsl(0, 0).replace("@binding(6) var cloud_irradiance", "@binding(17) var cloud_irradiance")}\n${CLOUD_TRANSPORT_WGSL}\n${PACKED_CAMERA_TYPE.wgsl_declaration}
 @group(0) @binding(6) var<uniform> camera:CommandEncoder;
 @group(0) @binding(7) var air_t:texture_2d<f32>;
@@ -125,14 +116,28 @@ export class CloudView {
 @group(0) @binding(14) var<storage,read_write> pages:array<atomic<u32>>;
 @group(0) @binding(15) var<storage,read_write> prefix:array<vec4u>;
 struct View { size:vec4u, origin:vec4f }
+@group(0) @binding(18) var<uniform> previous: CommandEncoder;
+@group(0) @binding(19) var<uniform> settings: vec4f;
+@group(0) @binding(20) var previous_l: texture_2d<f32>;
+@group(0) @binding(21) var previous_t: texture_2d<f32>;
+struct Queue { count: atomic<u32>, initial_count: u32, reserved: vec2u, items: array<u32> }
+@group(0) @binding(22) var<storage, read_write> queue: Queue;
+@group(0) @binding(23) var<storage, read_write> status: array<vec2u>;
+@group(0) @binding(24) var<storage, read_write> indirect: array<u32>;
+@group(0) @binding(25) var resolved_l: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(26) var resolved_t: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(29) var previous_age: texture_2d<u32>;
+@group(0) @binding(32) var output_age: texture_storage_2d<r8uint, write>;
+@group(0) @binding(27) var current_l: texture_2d<f32>;
+@group(0) @binding(28) var current_t: texture_2d<f32>;
 @group(0) @binding(16) var<uniform> view:View;
 fn ray(pixel:vec2u)->vec3f {
   let uv=(vec2f(pixel*2u)+1.0)/vec2f(textureDimensions(depth));
   let point=camera.view_projection_matrix_inverse*vec4f(uv*vec2f(2.0,-2.0)+vec2f(-1.0,1.0),1.0,1.0);
   return normalize(point.xyz/point.w-camera.transform[3].xyz);
 }
-@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id:vec3u) {
-  if any(id.xy>=view.size.xy) { return; }
+fn integrate_pixel(pixel: vec2u) {
+  let id = vec3u(pixel, 0u);
   let origin=cloud_planet(camera.transform[3].xyz,cloud_parameters);
   let direction=ray(id.xy);
   let ground=cloud_sphere(origin,direction,6360000.0);
@@ -158,63 +163,180 @@ fn ray(pixel:vec2u)->vec3f {
     if allocation<view.size.z { page=allocation; }
   }
   atomicStore(&pages[index],page);
-  var result=cloud_identity();var previous=0.0;
+  var state = cloud_ray_state(direction);
+  var result=cloud_identity();var previous_distance=0.0;
   if page<view.size.z {
     // One integration stream writes every checkpoint; interval boundaries are
     // explicit, including gaps. Steps cover all32 cells without discarded tail.
     for(var node=0u;node<32u;node++) {
       let distance=cloud_checkpoint_distance(intervals,node);
-      let middle=.5*(previous+distance);
+      let middle=.5*(previous_distance+distance);
       let height=length(origin+direction*middle)-6360000.0;
       var inside=false;
       for(var layer=0u;layer<3u;layer++) { inside=inside||(height>=cloud_parameters.layers[layer].x&&height<=cloud_parameters.layers[layer].y); }
-      if distance>previous && any(result.transmittance>vec3f(.001)) {
+      if distance>previous_distance && any(result.transmittance>vec3f(.001)) {
         if inside {
-          let steps=clamp(u32(ceil((distance-previous)/50.0)),1u,15u);
-          result=cloud_compose(result,cloud_integrate_span(origin,direction,previous,distance,steps,air_t,air_s,air_h,air_sampler));
+          state.optics = result;
+          state.air_end = -1.0;
+          cloud_advance(&state, origin, direction, previous_distance, distance, max(50.0, intervals.length / 494.0), 0.0, air_t, air_s, air_h, air_sampler);
+          result = state.optics;
         }
-        else { result=cloud_compose(result,cloud_air(origin+direction*previous,origin+direction*distance,air_t,air_s,air_h,air_sampler)); }
+        else { result=cloud_compose(result,cloud_air(origin+direction*previous_distance,origin+direction*distance,air_t,air_s,air_h,air_sampler)); }
       }
       prefix[page*32u+node]=vec4u(pack2x16float(result.luminance.xy),pack2x16float(vec2f(result.luminance.z,result.transmittance.x)),pack2x16float(result.transmittance.yz),bitcast<u32>(direction[min(node,2u)]));
-      previous=distance;
+      previous_distance=distance;
     }
     prefix[page*32u+3u].w=bitcast<u32>(maximum);
     if z==0.0 && cloud_parameters.reserved.x>0.0 {
-      let tail=atmosphere_sky_transport((origin+direction*previous)*.001,direction,cloud_parameters.sun_scattering.xyz,air_t,air_s,air_h,air_sampler);
+      let tail=atmosphere_sky_transport((origin+direction*previous_distance)*.001,direction,cloud_parameters.sun_scattering.xyz,air_t,air_s,air_h,air_sampler);
       result=cloud_compose(result,CloudOptics(tail.luminance,tail.transmittance));
     } else if z>0.0 {
-      result=cloud_compose(result,cloud_air(origin+direction*previous,origin+direction*endpoint_distance,air_t,air_s,air_h,air_sampler));
+      result=cloud_compose(result,cloud_air(origin+direction*previous_distance,origin+direction*endpoint_distance,air_t,air_s,air_h,air_sampler));
     } else {
-      result=cloud_compose(result,cloud_air(origin+direction*previous,origin+direction*maximum,air_t,air_s,air_h,air_sampler));
+      result=cloud_compose(result,cloud_air(origin+direction*previous_distance,origin+direction*maximum,air_t,air_s,air_h,air_sampler));
     }
   } else {
-    if z>0.0 {
-      result=cloud_segment(origin,direction,endpoint_distance,air_t,air_s,air_h,air_sampler);
-    } else if cloud_parameters.reserved.x==0.0 {
-      result=cloud_segment(origin,direction,maximum,air_t,air_s,air_h,air_sampler);
-    } else if intervals.count>0u {
-      let end=intervals.ranges[intervals.count-1u].y;
-      result=cloud_segment(origin,direction,end,air_t,air_s,air_h,air_sampler);
-      let tail=atmosphere_sky_transport((origin+direction*end)*.001,direction,cloud_parameters.sun_scattering.xyz,air_t,air_s,air_h,air_sampler);
-      result=cloud_compose(result,CloudOptics(tail.luminance,tail.transmittance));
-    } else {
-      let sky=atmosphere_sky_transport(origin*.001,direction,cloud_parameters.sun_scattering.xyz,air_t,air_s,air_h,air_sampler);
-      result=CloudOptics(sky.luminance,sky.transmittance);
+    var last = 0.0;
+    for (var span = 0u; span < intervals.count; span++) {
+      let range = intervals.ranges[span];
+      state.optics = cloud_compose(state.optics, cloud_air(origin + direction * last, origin + direction * range.x, air_t, air_s, air_h, air_sampler));
+      state.air_end = -1.0;
+      cloud_advance(&state, origin, direction, range.x, range.y, max(50.0, intervals.length / 494.0), 2.0 / f32(view.size.x), air_t, air_s, air_h, air_sampler);
+      last = range.y;
+      if all(state.optics.transmittance <= vec3f(.001)) { break; }
+    }
+    result = state.optics;
+    if any(result.transmittance > vec3f(.001)) {
+      if z == 0.0 && cloud_parameters.reserved.x > 0.0 {
+        let tail = atmosphere_sky_transport((origin + direction * last) * .001, direction, cloud_parameters.sun_scattering.xyz, air_t, air_s, air_h, air_sampler);
+        result = cloud_compose(result, CloudOptics(tail.luminance, tail.transmittance));
+      } else {
+        result = cloud_compose(result, cloud_air(origin + direction * last, origin + direction * select(maximum, endpoint_distance, z > 0.0), air_t, air_s, air_h, air_sampler));
+      }
     }
   }
-  textureStore(output_l,vec2i(id.xy),vec4f(result.luminance,select(200.0,.0005*(intervals.ranges[0].x+intervals.ranges[0].y),intervals.count>0u)));
+  textureStore(output_l,vec2i(id.xy),vec4f(result.luminance,select(200.0, .001 * state.weighted_depth / max(state.depth_weight, 1e-20), state.depth_weight > 1e-6) * select(1.0, -1.0, page != 0xffffffffu)));
   textureStore(output_t,vec2i(id.xy),vec4f(result.transmittance,endpoint_distance*.001));
+}
+fn enqueue(index: u32) {
+  let slot = atomicAdd(&queue.count, 1u);
+  queue.items[slot] = index;
+}
+fn endpoint(pixel: vec2u) -> f32 {
+  let full_pixel = min(pixel * 2u, textureDimensions(depth) - 1u);
+  let z = textureLoad(depth, vec2i(full_pixel), 0);
+  if z == 0.0 { return 0.0; }
+  let uv = (vec2f(full_pixel) + .5) / vec2f(textureDimensions(depth));
+  let p = camera.view_projection_matrix_inverse * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), z, 1.0);
+  return length(p.xyz / p.w - camera.transform[3].xyz) * cloud_parameters.control.w;
+}
+@compute @workgroup_size(8,8) fn classify(@builtin(global_invocation_id) id: vec3u) {
+  if any(id.xy >= view.size.xy) { return; }
+  let index = id.y * view.size.x + id.x;
+  let current_endpoint = endpoint(id.xy);
+  var history_index = 0xffffffffu;
+  let camera_delta = length(camera.transform[3].xyz - previous.transform[3].xyz) * cloud_parameters.control.w * 1000.0;
+  let camera_cosine = dot(normalize(camera.transform[2].xyz), normalize(previous.transform[2].xyz));
+  if settings.x > 0.0 && camera_delta < 1.0 && camera_cosine > .99999 {
+    let estimate = textureLoad(previous_l, vec2i(id.xy), 0).a;
+    let world = camera.transform[3].xyz + ray(id.xy) * estimate / cloud_parameters.control.w;
+    let wind = vec3f(cloud_parameters.wind.x, 0.0, cloud_parameters.wind.y) * settings.y / (cloud_parameters.control.w * 1000.0);
+    let old = previous.view_projection_matrix * vec4f(world - wind, 1.0);
+    let uv = old.xy / old.w * vec2f(.5, -.5) + .5;
+    if old.w > 0.0 && all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0)) {
+      let coord = min(vec2u(uv * vec2f(view.size.xy)), view.size.xy - 1u);
+      let old_l = textureLoad(previous_l, vec2i(coord), 0);
+      let old_t = textureLoad(previous_t, vec2i(coord), 0);
+      let distance = length(world - wind - previous.transform[3].xyz) * cloud_parameters.control.w;
+      let same_endpoint = (current_endpoint == 0.0 && old_t.a == 0.0) ||
+        (current_endpoint > 0.0 && old_t.a > 0.0 && abs(current_endpoint - old_t.a) < max(.01, current_endpoint * .01));
+      if textureLoad(previous_age, vec2i(coord), 0).x < 3u && estimate > 0.0 && old_l.a > 0.0 && same_endpoint && abs(old_l.a - distance) < max(.1, distance * .02) { history_index = coord.y * view.size.x + coord.x; }
+    }
+  }
+  let demand = bitcast<f32>(atomicLoad(&pages[index])) * cloud_parameters.control.w * 1000.0;
+  var current_demand = false;
+  if demand > 0.0 {
+    let origin = cloud_planet(camera.transform[3].xyz, cloud_parameters);
+    let spans = cloud_intervals(origin, ray(id.xy), demand, cloud_parameters);
+    current_demand = spans.count > 0u;
+  }
+  let phase = (id.x & 1u) | ((id.y & 1u) << 1u);
+  let refresh = phase == u32(settings.z) || history_index == 0xffffffffu || current_demand;
+  status[index] = vec2u(select(0u, 1u, refresh), history_index);
+  if refresh { enqueue(index); } else { atomicStore(&pages[index], 0xffffffffu); }
+}
+@compute @workgroup_size(1) fn prepare_queue() {
+  let groups = (atomicLoad(&queue.count) + 63u) / 64u;
+  if queue.initial_count == 0u { queue.initial_count = atomicLoad(&queue.count); }
+  indirect[0] = min(groups, 65535u);
+  indirect[1] = (groups + 65534u) / 65535u;
+  indirect[2] = 1u;
+}
+@compute @workgroup_size(64) fn integrate(@builtin(global_invocation_id) id: vec3u) {
+  let slot = id.x + id.y * 65535u * 64u;
+  if slot >= atomicLoad(&queue.count) { return; }
+  let index = queue.items[slot];
+  integrate_pixel(vec2u(index % view.size.x, index / view.size.x));
+}
+@compute @workgroup_size(8,8) fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
+  if any(id.xy >= view.size.xy) { return; }
+  let index = id.y * view.size.x + id.x;
+  let pixel = vec2i(id.xy);
+  if status[index].x == 1u {
+    textureStore(output_age, pixel, vec4u(0u));
+    textureStore(resolved_l, pixel, textureLoad(current_l, pixel, 0));
+    textureStore(resolved_t, pixel, textureLoad(current_t, pixel, 0));
+    return;
+  }
+  let history_index = status[index].y;
+  let at = vec2i(i32(history_index % view.size.x), i32(history_index / view.size.x));
+  let history_l = textureLoad(previous_l, at, 0);
+  let history_t = textureLoad(previous_t, at, 0);
+  var low_l = vec3f(1e30); var high_l = vec3f(-1e30);
+  var low_t = vec3f(1e30); var high_t = vec3f(-1e30);
+  var support = 0u;
+  let distance = endpoint(id.xy);
+  for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
+    let coord = pixel + vec2i(x, y);
+    if any(coord < vec2i(0)) || any(coord >= vec2i(view.size.xy)) { continue; }
+    let neighbor = u32(coord.y) * view.size.x + u32(coord.x);
+    if status[neighbor].x != 1u { continue; }
+    let l = textureLoad(current_l, coord, 0); let t = textureLoad(current_t, coord, 0);
+    let same_endpoint = (distance == 0.0 && t.a == 0.0) || (distance > 0.0 && t.a > 0.0 && abs(distance - t.a) < max(.01, distance * .01));
+    if !same_endpoint || abs(l.a - history_l.a) > max(.1, history_l.a * .05) { continue; }
+    low_l = min(low_l, l.rgb); high_l = max(high_l, l.rgb);
+    low_t = min(low_t, t.rgb); high_t = max(high_t, t.rgb); support++;
+  }}
+  let tolerance = max(vec3f(.0005), abs(history_l.rgb) * .03);
+  let rejected = support == 0u || any(high_t - low_t > vec3f(.015)) || any(high_l - low_l > max(vec3f(.003), abs(history_l.rgb) * .02)) || any(history_l.rgb < low_l - tolerance) || any(history_l.rgb > high_l + tolerance) ||
+    any(history_t.rgb < low_t - vec3f(.01)) || any(history_t.rgb > high_t + vec3f(.01));
+  if rejected {
+    // One repair pass only; status uses atomic-free one-writer per pixel.
+    // Do not change status here: neighboring invocations read the initial flags.
+    enqueue(index);
+  } else {
+    textureStore(output_age, pixel, vec4u(textureLoad(previous_age, at, 0).x + 1u));
+    textureStore(resolved_l, pixel, vec4f(clamp(history_l.rgb, low_l, high_l), history_l.a));
+    textureStore(resolved_t, pixel, vec4f(clamp(history_t.rgb, low_t, high_t), distance));
+  }
+}
+@compute @workgroup_size(64) fn repair_finish(@builtin(global_invocation_id) id: vec3u) {
+  let slot = id.x + id.y * 65535u * 64u;
+  if slot >= atomicLoad(&queue.count) { return; }
+  let index = queue.items[slot]; let pixel = vec2i(i32(index % view.size.x), i32(index / view.size.x));
+  textureStore(output_age, pixel, vec4u(0u));
+    textureStore(resolved_l, pixel, textureLoad(current_l, pixel, 0));
+  textureStore(resolved_t, pixel, textureLoad(current_t, pixel, 0));
 }`;
-    const layout = device.createBindGroupLayout({
-      entries: [
-        ...cloudLayoutEntries(0, 4).map((e) => (e.binding === 6 ? { ...e, binding: 17 } : e)),
-        ...extra,
-      ],
-    });
-    this.integrate = new PreparedComputePipeline(device, {
-      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-      compute: { entryPoint: "main", module: device.createShaderModule({ code: source }) },
-    });
+    for (const entryPoint of ["classify", "prepare_queue", "integrate", "reconstruct", "repair_finish"]) {
+      this.stages.set(
+        entryPoint,
+        new PreparedComputePipeline(device, {
+          layout: "auto",
+          compute: { entryPoint, module: device.createShaderModule({ code: source }) },
+        }),
+      );
+    }
     const clearLayout = device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: 4, buffer: { type: "storage" } }],
     });
@@ -234,7 +356,8 @@ fn ray(pixel:vec2u)->vec3f {
     });
   }
   async prepare(): Promise<void> {
-    await Promise.all([this.integrate.prepare(), this.clear.prepare(), this.temporal.prepare()]);
+    await Promise.all([...this.stages.values()].map((stage) => stage.prepare()));
+    await this.clear.prepare();
   }
   allocate(
     width: number,
@@ -259,6 +382,7 @@ fn ray(pixel:vec2u)->vec3f {
       (w * h + 1) * 4 > this.device.limits.maxStorageBufferBindingSize
     )
       throw new RangeError("Cloud prefix exceeds negotiated capacity");
+    this.temporal.allocate(w, h, PACKED_CAMERA_TYPE.size);
     const texture = () =>
       this.device.createTexture({
         size: [w, h],
@@ -281,7 +405,25 @@ fn ray(pixel:vec2u)->vec3f {
       size: 32,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
-    this.products = { luminance: texture(), transmission: texture(), table, prefix, parameters };
+    const queue = this.device.createBuffer({
+      size: Math.ceil((w * h * 4 + 16) / 8) * 8,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    const status = this.device.createBuffer({ size: w * h * 8, usage: GPUBufferUsage.STORAGE });
+    const indirect = this.device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+    });
+    this.products = {
+      luminance: texture(),
+      transmission: texture(),
+      table,
+      prefix,
+      parameters,
+      queue,
+      status,
+      indirect,
+    };
     this.device.queue.writeBuffer(parameters, 0, new Uint32Array([w, h, budget / 512, 0, 0, 0, 0, 0]));
     return this.products;
   }
@@ -322,8 +464,8 @@ fn ray(pixel:vec2u)->vec3f {
     pass.dispatchWorkgroups(Math.min(groups, 65535), Math.ceil(groups / 65535));
     pass.end();
     demand(p.table);
-    const pipeline = this.integrate.requirePrepared();
-    const entries = [
+    const history = this.temporal.begin(command, camera, time, `${key}:${selection.historyKey}`, reset);
+    const entries: GPUBindGroupEntry[] = [
       ...cloudEntries(selection, 0).map((e) => (e.binding === 6 ? { ...e, binding: 17 } : e)),
       { binding: 6, resource: { buffer: camera } },
       ...luts.map((resource, i) => ({ binding: 7 + i, resource })),
@@ -334,29 +476,55 @@ fn ray(pixel:vec2u)->vec3f {
       { binding: 14, resource: { buffer: p.table } },
       { binding: 15, resource: { buffer: p.prefix } },
       { binding: 16, resource: { buffer: p.parameters } },
+      { binding: 18, resource: { buffer: history.camera } },
+      { binding: 19, resource: { buffer: history.settings } },
+      { binding: 20, resource: history.previous[0].createView() },
+      { binding: 21, resource: history.previous[1].createView() },
+      { binding: 22, resource: { buffer: p.queue } },
+      { binding: 23, resource: { buffer: p.status } },
+      { binding: 24, resource: { buffer: p.indirect } },
+      { binding: 25, resource: history.output[0].createView() },
+      { binding: 26, resource: history.output[1].createView() },
+      { binding: 27, resource: p.luminance.createView() },
+      { binding: 28, resource: p.transmission.createView() },
+      { binding: 29, resource: history.previousAge.createView() },
+      { binding: 32, resource: history.outputAge.createView() },
     ];
-    pass = beginNativeComputePass(command, 249, { label: "Cloud/current optical integration and prefix" });
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
-    pass.dispatchWorkgroups(Math.ceil(p.luminance.width / 8), Math.ceil(p.luminance.height / 8));
-    pass.end();
-    this.resolved = this.temporal.encode(
-      command,
-      [p.luminance, p.transmission],
-      p.table,
-      camera,
-      selection,
-      time,
-      key,
-      reset,
-    );
-    for (let i = 0; i < 2; i++)
-      command.gpu_encoder.copyTextureToTexture(
-        { texture: this.resolved[i]! },
-        { texture: i === 0 ? p.luminance : p.transmission },
-        [p.luminance.width, p.luminance.height],
+    const run = (name: string, bindings: number[], indirect = false) => {
+      const pipeline = this.stages.get(name)!.requirePrepared();
+      const stage = beginNativeComputePass(command, name === "integrate" ? 249 : 250, {
+        label: `Cloud/${name}`,
+      });
+      stage.setPipeline(pipeline);
+      stage.setBindGroup(
+        0,
+        this.device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: entries.filter((e) => bindings.includes(e.binding)),
+        }),
       );
+      if (indirect) stage.dispatchWorkgroupsIndirect(p.indirect, 0);
+      else if (name === "prepare_queue") stage.dispatchWorkgroups(1);
+      else stage.dispatchWorkgroups(Math.ceil(p.luminance.width / 8), Math.ceil(p.luminance.height / 8));
+      stage.end();
+    };
+    const integration = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 22, 31];
+    command.gpu_encoder.clearBuffer(p.queue, 0, 16);
+    run("classify", [0, 6, 11, 14, 16, 18, 19, 20, 21, 22, 23, 29]);
+    run("prepare_queue", [22, 24]);
+    run("integrate", integration, true);
+    command.gpu_encoder.clearBuffer(p.queue, 0, 4);
+    run("reconstruct", [0, 6, 11, 16, 20, 21, 22, 23, 25, 26, 27, 28, 29, 32]);
+    run("prepare_queue", [22, 24]);
+    run("integrate", integration, true);
+    run("repair_finish", [16, 22, 25, 26, 27, 28, 32], true);
+    this.resolved = history.output;
+    this.temporal.finish(command, camera);
   }
+  get output(): readonly [GPUTexture, GPUTexture] {
+    return this.temporal.output;
+  }
+
   release(done: Promise<unknown>): void {
     const p = this.products;
     this.products = null;
@@ -373,6 +541,9 @@ fn ray(pixel:vec2u)->vec3f {
     p.table.destroy();
     p.prefix.destroy();
     p.parameters.destroy();
+    p.queue.destroy();
+    p.status.destroy();
+    p.indirect.destroy();
   }
   destroy(): void {
     this.stopped = true;

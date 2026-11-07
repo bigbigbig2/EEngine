@@ -1,5 +1,5 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-import { cloudEntries, type CloudSelection } from "./CloudResources.js";
+import { cloudEntries, type CloudSelection, type CloudResources } from "./CloudResources.js";
 import { physicalSkyRadianceWgsl } from "../../shaders/physical_sky_ibl.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { AtmosphereLutName } from "./AtmosphereLutResources.js";
@@ -56,6 +56,24 @@ type SkySet = {
   destroyed: boolean;
 };
 
+type SkyJob = {
+  set: SkySet;
+  clouds: CloudSelection;
+  snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">;
+  position: readonly [number, number, number];
+  stage: number;
+  time: number;
+};
+type SkyScope = { active: SkySet | null; job: SkyJob | null; hard: string; time: number; cloudKey: string };
+type SkyStep = {
+  scope: object;
+  state: SkyScope;
+  job: SkyJob;
+  created: boolean;
+  complete: boolean;
+  cancelled: SkyJob | null;
+};
+
 /** Device-local sky radiance, Filament GGX prefilter and DFG publication. */
 export class PhysicalSkyIblResources {
   async preparePipelines(): Promise<void> {
@@ -85,6 +103,22 @@ export class PhysicalSkyIblResources {
   private readonly retired = new Set<SkySet>();
   private readonly dfg: NonNullable<ReturnType<typeof dfgByDevice.get>>;
   private destroyed = false;
+  private readonly scopes = new Map<object, SkyScope>();
+  private readonly steps: SkyStep[] = [];
+  private readonly selectedScopes = new Set<object>();
+  private cloudOwner: CloudResources | null = null;
+  private lastDone: Promise<unknown> = Promise.resolve();
+  get evidence() {
+    return {
+      scopes: this.scopes.size,
+      pending: [...this.scopes.values()].filter((s) => s.job).length,
+      generations: [...this.scopes.values()].map((s) => ({
+        time: s.time,
+        stage: s.job?.stage ?? null,
+        sampledTime: s.job?.time ?? null,
+      })),
+    };
+  }
 
   get ready(): boolean {
     return this.active !== null || this.pending.length > 0;
@@ -180,7 +214,22 @@ export class PhysicalSkyIblResources {
     snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
     cameraPosition: readonly [number, number, number],
     clouds: CloudSelection | null = null,
+    scope?: object,
+    cloudOwner?: CloudResources,
+    reset = false,
   ): PhysicalSkyIblSelection {
+    if (clouds && scope && cloudOwner)
+      return this.recordCloud(
+        encoder,
+        luts,
+        lutSampler,
+        snapshot,
+        cameraPosition,
+        clouds,
+        scope,
+        cloudOwner,
+        reset,
+      );
     if (this.destroyed) {
       throw new Error("Physical sky IBL resources are destroyed");
     }
@@ -189,6 +238,10 @@ export class PhysicalSkyIblResources {
       snapshot.skyLuminanceScale,
       ...cameraPosition,
       snapshot.worldToUnit,
+      0,
+      0,
+      0,
+      0,
     ]);
     // Match every bit of the actual producer uniform, including signed zero.
     // LUT resource identity also separates pending replacements and device epochs.
@@ -216,6 +269,101 @@ export class PhysicalSkyIblResources {
     }
     const set = this.createSet(key, lutViews, lutSampler);
     this.pending.push(set);
+    this.encodeSet(encoder, set, luts, lutSampler, snapshot, cameraPosition, clouds, -1);
+    return this.selection(set);
+  }
+
+  private recordCloud(
+    encoder: GPUCommandEncoder,
+    luts: Readonly<Record<AtmosphereLutName, GPUTextureView>>,
+    lutSampler: GPUSampler,
+    snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
+    position: readonly [number, number, number],
+    clouds: CloudSelection,
+    scope: object,
+    owner: CloudResources,
+    reset: boolean,
+  ): PhysicalSkyIblSelection {
+    if (this.steps.some((s) => s.scope === scope))
+      throw new Error("Cloud IBL scope selected twice in one command");
+    this.cloudOwner = owner;
+    this.selectedScopes.add(scope);
+    const hard = JSON.stringify([
+      snapshot.lutGeneration,
+      snapshot.source,
+      snapshot.weather?.revision,
+      snapshot.sunDirectionWorld,
+      snapshot.sunIrradiance,
+      snapshot.solarEnabled,
+      snapshot.skyLuminanceScale,
+      snapshot.worldToUnit,
+    ]);
+    const old = this.scopes.get(scope);
+    const compatible =
+      !reset &&
+      old?.hard === hard &&
+      snapshot.timeSeconds >= old.time &&
+      old.active !== null &&
+      old.active.lutSampler === lutSampler &&
+      old.active.lutViews[0] === luts.transmittance;
+    const state: SkyScope = compatible
+      ? old!
+      : { active: null, job: null, hard, time: -Infinity, cloudKey: "" };
+    let job = state.job;
+    let created = false;
+    const cancelled = compatible ? null : (old?.job ?? null);
+    if (
+      !job &&
+      (!state.active || (snapshot.timeSeconds - state.time >= 0.1 && state.cloudKey !== clouds.key))
+    ) {
+      if (!this.scopes.has(scope) && this.scopes.size >= SKY_CACHE_CAPACITY)
+        throw new RangeError("Cloud IBL exceeds four admitted View scopes");
+      const set = this.createSet(
+        clouds.key,
+        [luts.transmittance, luts.scattering, luts.higherOrderScattering],
+        lutSampler,
+      );
+      job = { set, clouds, snapshot, position: [...position], stage: 0, time: snapshot.timeSeconds };
+      owner.retain(clouds);
+      created = true;
+    }
+    if (!job) {
+      if (!this.pending.includes(state.active!)) this.pending.push(state.active!);
+      return this.selection(state.active!);
+    }
+    const urgent = !!state.active && snapshot.timeSeconds - job.time > 0.25;
+    const complete = !state.active || job.stage === 5 || urgent;
+    this.steps.push({ scope, state, job, created, complete, cancelled });
+    if (urgent) {
+      for (let stage = job.stage; stage <= 5; stage++)
+        this.encodeSet(encoder, job.set, luts, lutSampler, job.snapshot, job.position, job.clouds, stage);
+    } else {
+      this.encodeSet(
+        encoder,
+        job.set,
+        luts,
+        lutSampler,
+        job.snapshot,
+        job.position,
+        job.clouds,
+        state.active ? job.stage : -1,
+      );
+    }
+    const selected = state.active ?? job.set;
+    if (!this.pending.includes(selected)) this.pending.push(selected);
+    return this.selection(selected);
+  }
+
+  private encodeSet(
+    encoder: GPUCommandEncoder,
+    set: SkySet,
+    luts: Readonly<Record<AtmosphereLutName, GPUTextureView>>,
+    lutSampler: GPUSampler,
+    snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
+    cameraPosition: readonly [number, number, number],
+    clouds: CloudSelection | null,
+    stage: number,
+  ): void {
     const uniform = (label: string, data: Float32Array | Uint32Array): GPUBuffer => {
       const buffer = this.device.createBuffer({
         label,
@@ -239,86 +387,173 @@ export class PhysicalSkyIblResources {
       const group = this.device.createBindGroup({
         label,
         layout: pipeline.requirePrepared().getBindGroupLayout(0),
-        entries: resources.map((resource, binding) => ({ binding, resource })),
+        entries: [
+          ...resources.map((resource, binding) => ({ binding, resource })),
+          ...(clouds && pipeline === this.cloudRadiancePipeline
+            ? [{ binding: 31, resource: clouds.totalTau }]
+            : []),
+        ],
       });
-      const pass = beginNativeComputePass(encoder, 136, { label });
+      const id =
+        pipeline === this.cloudRadiancePipeline || pipeline === this.radiancePipeline
+          ? 252
+          : pipeline === this.diffusePipeline
+            ? 253
+            : pipeline === this.mipPipeline
+              ? 254
+              : pipeline === this.prefilterPipeline
+                ? 255
+                : 136;
+      const pass = beginNativeComputePass(encoder, id, { label });
       pass.setPipeline(pipeline.requirePrepared());
       pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(Math.ceil(size / 8), Math.ceil(size / 8));
+      const tileRows = stage >= 0 && stage < 4 && pipeline === this.cloudRadiancePipeline ? 32 : size;
+      pass.dispatchWorkgroups(Math.ceil(size / 8), Math.ceil(tileRows / 8));
       pass.end();
     };
-    const probe = uniform("PhysicalSkyIBL/probe", probeData);
-    dispatch(
-      "PhysicalSkyIBL/sky radiance",
-      clouds ? this.cloudRadiancePipeline : this.radiancePipeline,
-      [
-        { buffer: probe },
-        luts.transmittance,
-        luts.scattering,
-        luts.higherOrderScattering,
-        lutSampler,
-        set.source.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
-        ...(clouds ? cloudEntries(clouds, 6).map((entry) => entry.resource) : []),
-      ],
-      SKY_RESOLUTION,
-    );
-    const diffuseParams = uniform(
-      "PhysicalSkyIBL/diffuse parameters",
-      new Uint32Array([0, ENVIRONMENT_DIFFUSE_SAMPLE_COUNT, SKY_RESOLUTION, 0]),
-    );
-    dispatch(
-      "PhysicalSkyIBL/diffuse convolution",
-      this.diffusePipeline,
-      [{ buffer: diffuseParams }, set.source.createView({ baseMipLevel: 0, mipLevelCount: 1 }), set.diffuse],
-      32,
-    );
-    for (let mip = 1; mip < SKY_MIP_COUNT; mip++) {
+    const probeData = new Float32Array([
+      ...snapshot.sunDirectionWorld,
+      snapshot.skyLuminanceScale,
+      ...cameraPosition,
+      snapshot.worldToUnit,
+      0,
+      0,
+      0,
+      0,
+    ]);
+    const tile = new Uint32Array(probeData.buffer);
+    tile[8] = stage >= 0 && stage < 4 ? stage * 32 : 0;
+    tile[9] = stage >= 0 && stage < 4 ? (stage + 1) * 32 : 128;
+    if (stage < 4) {
+      const probe = uniform("PhysicalSkyIBL/probe", probeData);
       dispatch(
-        `PhysicalSkyIBL/source mip ${mip}`,
-        this.mipPipeline,
+        "PhysicalSkyIBL/sky radiance",
+        clouds ? this.cloudRadiancePipeline : this.radiancePipeline,
         [
-          // Bind a disjoint source subresource. Sampling an all-mips view while
-          // storing another mip of the same texture is an invalid WebGPU scope.
-          set.source.createView({ baseMipLevel: mip - 1, mipLevelCount: 1 }),
-          set.source.createView({ baseMipLevel: mip, mipLevelCount: 1 }),
+          { buffer: probe },
+          luts.transmittance,
+          luts.scattering,
+          luts.higherOrderScattering,
+          lutSampler,
+          set.source.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
+          ...(clouds
+            ? cloudEntries(clouds, 6)
+                .filter((entry) => entry.binding !== 31)
+                .map((entry) => entry.resource)
+            : []),
         ],
-        SKY_RESOLUTION >> mip,
+        SKY_RESOLUTION,
       );
     }
-    for (let mip = 0; mip < SKY_MIP_COUNT; mip++) {
-      // Inverse of Filament's perceptualRoughnessToLod quadratic mapping.
-      const level = mip / (SKY_MIP_COUNT - 1);
-      const roughness = 1 - Math.sqrt(1 - level);
-      const params = new ArrayBuffer(16);
-      const view = new DataView(params);
-      view.setFloat32(0, roughness, true);
-      view.setUint32(4, FILTER_SAMPLES, true);
-      view.setUint32(8, SKY_RESOLUTION, true);
-      view.setUint32(12, SKY_MIP_COUNT - 1, true);
-      const buffer = uniform(`PhysicalSkyIBL/filter mip ${mip}`, new Uint32Array(params));
-      dispatch(
-        `PhysicalSkyIBL/filter mip ${mip}`,
-        this.prefilterPipeline,
-        [
-          { buffer },
-          set.source.createView(),
-          set.filtered.createView({ baseMipLevel: mip, mipLevelCount: 1 }),
-        ],
-        SKY_RESOLUTION >> mip,
+    if (stage === -1 || stage === 4) {
+      const diffuseParams = uniform(
+        "PhysicalSkyIBL/diffuse parameters",
+        new Uint32Array([0, ENVIRONMENT_DIFFUSE_SAMPLE_COUNT, SKY_RESOLUTION, 0]),
       );
+      dispatch(
+        "PhysicalSkyIBL/diffuse convolution",
+        this.diffusePipeline,
+        [
+          { buffer: diffuseParams },
+          set.source.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
+          set.diffuse,
+        ],
+        32,
+      );
+      for (let mip = 1; mip < SKY_MIP_COUNT; mip++) {
+        dispatch(
+          `PhysicalSkyIBL/source mip ${mip}`,
+          this.mipPipeline,
+          [
+            // Bind a disjoint source subresource. Sampling an all-mips view while
+            // storing another mip of the same texture is an invalid WebGPU scope.
+            set.source.createView({ baseMipLevel: mip - 1, mipLevelCount: 1 }),
+            set.source.createView({ baseMipLevel: mip, mipLevelCount: 1 }),
+          ],
+          SKY_RESOLUTION >> mip,
+        );
+      }
+    }
+    if (stage === -1 || stage === 5) {
+      for (let mip = 0; mip < SKY_MIP_COUNT; mip++) {
+        // Inverse of Filament's perceptualRoughnessToLod quadratic mapping.
+        const level = mip / (SKY_MIP_COUNT - 1);
+        const roughness = 1 - Math.sqrt(1 - level);
+        const params = new ArrayBuffer(16);
+        const view = new DataView(params);
+        view.setFloat32(0, roughness, true);
+        view.setUint32(4, FILTER_SAMPLES, true);
+        view.setUint32(8, SKY_RESOLUTION, true);
+        view.setUint32(12, SKY_MIP_COUNT - 1, true);
+        const buffer = uniform(`PhysicalSkyIBL/filter mip ${mip}`, new Uint32Array(params));
+        dispatch(
+          `PhysicalSkyIBL/filter mip ${mip}`,
+          this.prefilterPipeline,
+          [
+            { buffer },
+            set.source.createView(),
+            set.filtered.createView({ baseMipLevel: mip, mipLevelCount: 1 }),
+          ],
+          SKY_RESOLUTION >> mip,
+        );
+      }
     }
     if (!this.dfg.ready && !this.dfg.recorded.has(encoder)) {
       dispatch("PhysicalSkyIBL/DFG", this.dfgPipeline, [this.dfgView], DFG_RESOLUTION);
       this.dfg.recorded.add(encoder);
     }
-    return this.selection(set);
   }
 
   async prepareCloudPipelines(): Promise<void> {
     await this.cloudRadiancePipeline.prepare();
   }
 
+  retireUnusedScopes(done: Promise<unknown>): void {
+    this.lastDone = done;
+    for (const [scope, state] of this.scopes) {
+      if (this.selectedScopes.has(scope)) continue;
+      if (state.job) {
+        this.cloudOwner!.releaseSelection(state.job.clouds, done);
+        const set = state.job.set;
+        void done.then(
+          () => this.destroySet(set),
+          () => this.destroySet(set),
+        );
+      }
+      this.scopes.delete(scope);
+    }
+    this.selectedScopes.clear();
+  }
+
   commit(done: Promise<unknown>): void {
+    this.retireUnusedScopes(done);
+    for (const step of this.steps.splice(0)) {
+      if (step.cancelled) {
+        this.cloudOwner!.releaseSelection(step.cancelled.clouds, done);
+        void done.then(
+          () => this.destroySet(step.cancelled!.set),
+          () => this.destroySet(step.cancelled!.set),
+        );
+      }
+      if (step.complete) {
+        step.state.active = step.job.set;
+        step.state.job = null;
+        step.state.time = step.job.time;
+        step.state.cloudKey = step.job.clouds.key;
+        this.cloudOwner!.releaseSelection(step.job.clouds, done);
+        if (!this.pending.includes(step.job.set)) this.pending.push(step.job.set);
+      } else {
+        step.job.stage++;
+        step.state.job = step.job;
+        const temporary = step.job.set.temporary.splice(0);
+        void done.then(
+          () => temporary.forEach((b) => b.destroy()),
+          () => temporary.forEach((b) => b.destroy()),
+        );
+      }
+      this.scopes.set(step.scope, step.state);
+    }
+
     if (this.pending.length === 0) {
       throw new Error("Physical sky IBL has no pending generation");
     }
@@ -345,7 +580,9 @@ export class PhysicalSkyIblResources {
       }
     }
     while (this.cached.length > SKY_CACHE_CAPACITY) {
-      const index = this.cached.findIndex((set) => !borrowed.includes(set));
+      const index = this.cached.findIndex(
+        (set) => set !== selected && ![...this.scopes.values()].some((scope) => scope.active === set),
+      );
       if (index < 0) {
         throw new Error("Physical sky batch capacity was not admitted");
       }
@@ -368,6 +605,16 @@ export class PhysicalSkyIblResources {
   }
 
   abort(): void {
+    this.selectedScopes.clear();
+    for (const step of this.steps.splice(0)) {
+      const temporary = step.job.set.temporary.splice(0);
+      temporary.forEach((b) => b.destroy());
+      if (step.created) {
+        this.cloudOwner!.releaseSelection(step.job.clouds, this.lastDone);
+        this.destroySet(step.job.set);
+      }
+    }
+
     if (this.pending.length === 0) {
       throw new Error("Physical sky IBL has no pending generation");
     }
@@ -388,6 +635,16 @@ export class PhysicalSkyIblResources {
     }
     this.destroyed = true;
     this.abortIfPending();
+    for (const scope of this.scopes.values())
+      if (scope.job) {
+        this.cloudOwner!.releaseSelection(scope.job.clouds, this.lastDone);
+        const set = scope.job.set;
+        void this.lastDone.then(
+          () => this.destroySet(set),
+          () => this.destroySet(set),
+        );
+      }
+    this.scopes.clear();
     this.cached.forEach((set) => this.destroySet(set));
     this.retired.forEach((set) => this.destroySet(set));
     this.pending.length = 0;

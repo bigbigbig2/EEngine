@@ -168,7 +168,7 @@ function compileSceneGraph(
       !!request.hasTransparency,
       initial.environment!.clouds!.prefixBudgetBytes,
     );
-    const imported = (name: string, select: (p: typeof products) => GPUBuffer | GPUTexture): ResourceId =>
+    const imported = (name: string, select: (p: typeof products, owner: typeof initial.clouds) => GPUBuffer | GPUTexture): ResourceId =>
       graph.import_resource(
         name,
         { kind: "imported" },
@@ -180,12 +180,13 @@ function compileSceneGraph(
               !!request.hasTransparency,
               bindings.environment!.clouds!.prefixBudgetBytes,
             ),
+            bindings.clouds,
           ),
         ),
       );
     cloudProducts = {
-      luminance: imported("Cloud/current L", (p) => p.luminance),
-      transmission: imported("Cloud/current T", (p) => p.transmission),
+      luminance: imported("Cloud/current L", (_p, owner) => owner!.output[0]),
+      transmission: imported("Cloud/current T", (_p, owner) => owner!.output[1]),
       table: imported("Cloud/current ray pages", (p) => p.table),
       prefix: imported("Cloud/current prefix", (p) => p.prefix),
       parameters: imported("Cloud/view parameters", (p) => p.parameters),

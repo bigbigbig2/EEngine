@@ -137,8 +137,8 @@ export class PhysicalWeatherInput {
   }
 }
 
-/** Shared cloud ABI: twenty vec4s, padded/aligned for every shader stage. */
-export const CLOUD_PARAMETERS_BYTES = 320;
+/** Shared cloud ABI: twenty-three vec4s, padded/aligned for every shader stage. */
+export const CLOUD_PARAMETERS_BYTES = 368;
 export function packCloudParameters(
   weather: PhysicalWeatherSnapshot,
   time: number,
@@ -159,5 +159,6 @@ export function packCloudParameters(
     data.set(l.profile, 40 + i * 4);
   }
   data.set([...anchor, 0], 52);
+  for (let i = 0; i < 3; i++) data.set([...anchor, 0], 80 + i * 4);
   return data;
 }

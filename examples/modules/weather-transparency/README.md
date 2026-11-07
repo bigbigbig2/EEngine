@@ -63,3 +63,6 @@ CPU/队列：播放比例1时实际编码并提交的render call P50 3.525/P95 5
 本轮没有修改生产算法。优先方向是减少相机云实际sample/昂贵空气与光照重复工作，其次solar每sample读取/构建和IBL完整更新；需要独立数值/动态画质再决定profile，不为提高帧率暗改质量。维持精细几何默认1比例；用户可手动选.7。完整原始数据：`.local/weather-m3/example-total-performance.json`（off/span/full）与`example-ablation-performance.json`（对照、逐帧、CPU、准入、resolution），预览`raised-gallery-final.png`。
 
 面板新增完整分项采样、command-only、diagnostics-off实际FPS三种显式按钮以及JSON导出；采样结束恢复mode，平时不常驻GPU读回。逐帧JSON包含same-frame nativeSum/command/uncovered、有效状态、CPU scope与提交序号；span-only不猜IBL分类，不把整段当未覆盖差额。FPS为提交率，尚未取得浏览器displayed frames/compositor trace、跨GPU、GPU clocks/功耗与OS实际驻留，不能将此本机复现等同用户机器精确耗时。
+
+
+2026-11-08 P1～P3后续诊断：当前生产已改四相位/repair、200m空气macro与carry、地面total tau、current太阳供分帧IBL，上述“未修改生产算法”是前一轮记录。最终1080p90帧暂停GPU均值37.28ms/P95 38.39、26.72提交FPS；播放40.12ms/P95 41.77、24.86FPS，诊断off25.11FPS。IBL scope252～255分别capture/diffuse/mips/GGX，全部纳入逐帧统计；`iblUpdate`现在表示有IBL构建工作，不等于完整generation发布。实际完整更新约4.14Hz、非旧10Hz。边界画质修正前36.82ms不是最终结果。两轮天气相位/热状态和IBL频率不同，不作正式同质量速度对比。详细改造/失败/验证范围读[执行记录](../../../docs/implementation/transparency-environment-execution-plan.md#2026-11-08--p1p3实施与集中验证结果)，原始JSON/PNG在`.local/weather-m3/p123-*`；仍未达原生30FPS，不进入M4。

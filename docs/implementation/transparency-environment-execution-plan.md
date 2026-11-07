@@ -22,7 +22,7 @@ verifies:
 
 # Transparency × Physical Environment 执行计划
 
-2026-11-07。本计划对应[最终设计](../design/transparency-environment-final-design.md)，只供后续用户授权后的逐大模块实施。**用户已授权实施M1～M3；改造、集中验证与限制见下方日期化记录。M4～M5未开始。** 输入联合稿保留原样。
+2026-11-07；性能计划修订于2026-11-08。本计划对应[最终设计](../design/transparency-environment-final-design.md)，只供后续用户授权后的逐大模块实施。**用户已授权实施M1～M3；改造、集中验证与限制见下方日期化记录。用户已连续授权§5.1的P1～P3；本轮实现与集中验证结果见该节收口记录。M4～M5未开始。** 输入联合稿保留原样。
 
 ## 1. 工作方式与依赖
 
@@ -301,6 +301,116 @@ flowchart LR
 
 **停止边界与未完成资格**：生产链已闭合并通过本轮目标测试，停M4前。尚未完成phase/density独立CPU/donor全对照、低太阳/cascade/overlap广域numeric、长序列和复杂资产/跨GPU、真实device loss重建，以及完整prefix 0/50/100%/整屏多层与IBL更新峰值性能资格。不能把这些写成已通过；尤其prefix长尾和IBL约17ms更新尖峰是已知成本，后续仍需在M3 owner内优化/验证，不以Fog来掩盖。M4未开始，本轮不宣称整个设计全部完成条件已满足。进入M4前仍建议先在M3内补齐下列成本资格，不将已发现的17ms更新尖峰/满页长尾仅归为M5待测。
 
+## 5.1 M3性能优化模块（已实施；验证范围见收口记录）
+
+2026-11-08。先按用户要求对比外部评审并修订方案，随后获连续实施P1～P3授权。下方原计划与日期化实际结果分开。目标设计与成本推算以[最终设计§14](../design/transparency-environment-final-design.md#14-m3性能最终修订减少积分工作与重复环境生产2026-11-08)为准；此前完整half-grid、独立lighting太阳图和单帧whole IBL是当前实现事实，不再作为未来优化目标。原失败和原验证继续保留，不重新标成新profile通过。
+
+采用三个完整模块，不把诊断、每个shader helper或资源ABI拆成独立Phase；按P1→P2→P3实施。每个模块开始复核实际source，只补该模块需要的计时/诊断，然后连续完成producer→产品→全部直接consumer及资源生命周期，再集中测试。未经后续授权不从方案分析自动开始编码。完成一个授权模块停在下一模块边界；全部优化完成仍停M4前。用户已明确连续授权三项后再逐一集中闭合验证，本轮按该授权执行。
+
+### P1 — 光学内核与太阳查询完整优化
+
+**目标**：降低每条Cloud/IBL/反射/透明miss光线成本，降低全率地面太阳查询；保持一个density/lighting/transport模型。
+
+**依赖**：现有M3生产闭包。P2/P3都复用本模块内核，无Fog或GI依赖。
+
+**源码与闭包**：
+
+* `shaders/clouds.ts`、`shaders/atmosphere/runtime.ts`：ray常量/8阶phase提取；端点carry；200m起始宏区间air与sun/sky复用；按footprint步长/LOD；完整区间、层边界、薄层和早停。density-only按consumer输出裁剪，不改变重叠层数学。
+* `CloudView.ts`与`cloud_to_depth`：32checkpoint发布使用同一stateful integrator，保所有写域和完整miss；`sssr_intersect.ts`、`physical_sky_ibl.ts`、native透明均转同一内核，不能只优化主画面而留下昂贵旧query。
+* `CloudResources.ts`与`PhysicalWeather.ts`参数打包：同producer增加总tau0.75MiB/scope；`cloud_solar_world/cloud_solar_tau`保云内节点，新增满足球面路径资格的地面4tap查询；UV/球面/node在tap外算一次。
+* `native_surface_lighting.ts`、native fragment、已启用GI、FrameProgram bindings：同一个solar selection/layout，完整consumer同步切换；无地面消费者不分配总tau。不改光照BRDF和GI算法。
+
+**复用/差异**：固定Takram `b012ad06…` MIT的phase8、secondary、透视采样与irradiance组织；现有Bruneton空气端点数学。宏区间联合积分和stateful prefix为Local/Adapted，不声称原donor无损。参考与独立double保留于验证侧，production不留旧profile开关。
+
+**必要诊断**：每ray用寄存器累计primary/density/air/lighting步数，诊断变体每ray写一次（或抽样）；不得每步全局atomic。Solar区分current/lighting，IBL区分capture/diffuse/mip/GGX。稳定版去除诊断变体时的额外存储/分支。
+
+**完成条件与集中验证**：
+
+1. 新鲜typecheck/build:test/build；实际编译所有direct consumer shader。独立phase/density oracle不再只和共享density高步数reference互证；端点carry对原数学；200m air/辐照对高步数联合光学reference，验证ground分支、低太阳/地平线、RGB/HDR、零路径、重叠薄层和分段连续性。
+2. 太阳总tau vs原节点末端，below/inside/above、local offset、cascade overlap、低太阳球面交点；实际Surface/透明/GI binding，开启/关闭、source变化和abort/retry。
+3. CloudView→prefix→真实fragment/Resolve，0/50/100%命中和溢出长尾；新stateful checkpoint不能改变direct earlystop或丢尾段。
+4. 固定相机/时间与匹配的移动/风动序列，集中比较整帧与consumer时间，报告macro间距、步数、样本、L/T误差、条带/银边。寄存器增加或总tau无break-even在本模块修正；不把相函数读取少直接称整体提速。不重复未受影响M2全套。
+
+### P2 — 四相位云、历史补算与透明联合输出
+
+**目标**：让Temporal实际减少积分数量，并完整关闭稀疏current、历史、当前prefix、Resolve和FSR facts消费链。
+
+**依赖**：P1优化内核；与P3太阳/IBL生命周期算法独立，但本计划顺序实施。
+
+**源码与闭包**：`CloudView/CloudTemporal/CloudDemand`、`ViewRenderState`及真实`FrameProgram/Bindings/Lowering`、`EnvironmentResolvePass`。采用半率2×2四相位，phase+已知失效+真实透明需求去重→GPU queue/indirect→current积分→重建与拒绝→一次repair→最终optical product。移除原全half-grid current生产和3×3全current假设。depth/风/age资格在积分前可用；颜色资格由本帧真实sample在后续确定，不能循环依赖未写current。
+
+代表深度采用积分贡献，云/opaque端点区分；前景边界引导及L/T各自clip；cut/resize/time reversal/revision当帧完整。prefix保当前且背景同源，溢出完整miss，SSSR不读取camera history。每ray最多一个初始任务或repair任务、无重复积分，repair不能递归。删除history输出回拷current，command-local产品角色明确绑定。phase/history/age仅提交后更新，abort/retry/reset/device epoch闭合。
+
+**Cost Card**：新增任务/分类/置信数据最多16Pc bytes（1080p约7.91MiB），另少量indirect/counter；现有history不另复制。记录q、步数加权r和全失效税，不能只报131k基础光线并忽略repair。默认prefix16MiB不扩大。
+
+**完成条件与集中验证**：完整current/resolved写域及非计算像素有效性；q=0/50/100%、reset首次、fast camera/风动、薄云银边、明暗突变/曝光变化；固定运动路径长序列与透明腾空/进入云层、prefix容量0/50/100%、深度边界Resolve fallback；双View、resize、abort/retry、device epoch，确认不串history。对固定输入高质量reference比较运动残留与光学误差。报告完整command P50/P95、q/r/repair、所有query尾部及工作集，不以静态复用代替动态收益。光线积分减少但总成本无收益时，在本模块消除固定税，不追加泛化历史缓存。
+
+### P3 — 稳定太阳版本与同快照分帧IBL
+
+**目标**：删除每tick独立lighting solar生成，减少分配和重复density；通过capture profile减少IBL总work，通过分帧削峰并完整原子发布。
+
+**依赖**：P1太阳查询/总tau/optical kernel；不依赖P2时域数学，按顺序复核两者同时消费的current selection。World owner不移入View或Renderer。
+
+**源码与闭包**：`CloudResources/PhysicalEnvironmentRuntime/PhysicalSkyIblResources`、`PhysicalWeather`ABI与`WorldRenderState`、FrameProgram实际资源身份及所有环境selection消费者。每cascade texel-snapped sun-space anchor和覆盖guard；天气/太阳/field/time仍显式依赖。将每scope create/destroy改为有界版本池，active/pending/retiring与在途fence唯一。保留给pending IBL的current太阳版本禁止覆盖。
+
+10Hz仅控制新代启动；开始时引用精确current solar时间/捕获点，删除`floor(time*10)/10`第二次solar select及独立lighting太阳owner职责。一个scope至多一个pending，跳过已过时未启动tick；后续tile固定同一代source/时间/锚点。capture按oct angular footprint采样原模型；完成capture→既有diffuse/source mips→GGX各依赖stage；保持128²/8mips/128 GGX samples与device DFG。首代完整初始化；突变取消pending并新建，旧active只有同source等语义仍有效才可用。普通动态pending不得每帧重启。
+
+所有阶段在既有frame encoder内，无独立submit或GPU→CPU工作控制；最后stage实际提交后才允许后续frame选新代，同queue保证消费先后，销毁等fence。abort不推进tile/publication。source/太阳突变、失效source下旧代不可用、首次无active的行为必须明确，不能为了平滑复用语义无效环境。
+
+**Cost Card**：单solar scope9.75MiB；单View按真实并发准入初始最多四角色（current在途+IBL保留），四View约156MiB，另retired epoch/noise/IBL；不无条件为全部View满配。报告实际active/pending/retiring/pool峰值、capture/过滤总work和generation age。分帧税及额外publication延迟单独报告，不能声称仍≤100ms或用少更新冒充同质量净提速。
+
+**完成条件与集中验证**：暂停天气微移/跨texel、持续风动、太阳与weather突变，检查重建次数/覆盖/transition；确认一次IBL启动没有第二BSM dispatch。active完整和pending未完成产品隔离；abort每stage/retry、取消、超时age、首次、双View/fence/device loss；所有mip/地面/透明/SSSR miss/可选GI消费同一完整版本。固定路径与天空镜面长序列检查滞后/阶跃，报告每代capture/filter总时间、平均/更新峰值P50/P95和完整command，区分真减少工作与仅调度削峰。
+
+### 三模块收口与后续边界
+
+同输入固定camera/weather路径、native1080p、同feature/profile、热状态记录；诊断full/span/off相互核对，GPU作业串行。补充云内整屏透明/页满、地平线、moving camera与持续风动，不靠缩场景、暂停时间或降低全局分辨率通过。每模块保留失败与局部修正，已有未受影响结果不重跑。示例用于诊断，正式性能资格仍依[VALIDATION](../VALIDATION.md)由真实validation宿主取得。
+
+验收后用实际k/q/S/I/A重算§14组合模型，更新本节实现状态与既有来源账本；尚未实施不得写Performance Improved。若目标30FPS仍未达到，依据新数据启动Surface/SSSR/FSR基础成本模块：地面tau节省计入Surface，SSSR看有效反射工作与介质段，FSR看同owner原生AA/读写，不能无证据新增第二套TAA。本轮优化计划不把它们写成已选新算法。60FPS需要另闭合整帧基础成本，不承诺本天气专项单独完成。M4仍未授权，不自动开发Fog。
+
+### 2026-11-08 · P1～P3实施与集中验证结果
+
+**生产闭包**：P1统一`clouds.ts`光学内核，phase8沿ray提取、air端点carry、200m起始宏区间与sun/sky复用、透视步长和footprint LOD、对应层density-only；太阳总tau在同producer写，地面4tap与云内深度查询同selection，binding31同步经现有helper到Surface/Forward/SSSR/Resolve/可选GI。P2为GPU classify/queue→indirect积分→当前sample支持的重建→一次repair→最终history角色；FrameProgram import绑定本帧write-role，无两张history回拷。P3删除独立lighting solar select，太阳每cascade固定光空间平面/snapped anchor、有界16角色池；IBL保留current太阳快照并分四tile capture、diffuse/mips、GGX六stage，完整提交后下一帧发布。
+
+**实际profile与计划细化**：
+
+* 保三层节点、sun2/ground3/phase8/powder；footprint LOD对secondary仍有原lod条件，不称全部sample无条件执行。prefix不能沿用极低屏幕分辨率的footprint LOD，保LOD0密度查询；camera/IBL按足迹选LOD。prefix共享积分状态但在checkpoint重新限定宏区间端点，不承诺与direct逐bit一致。
+* 200m是macro起点，最低主步按路径预算伸展时macro至少同大；macro/checkpoint边界拆步会使实际step数超过原“500”名义主budget。保完整200km内路径、不截尾，保守约1000主子步加有限checkpoint拆分；不能再把500称严格shader循环上限。未增加跨ray空气/光照cache；空密度仍在已有macro内联合空气积分，没有新增density support层级。
+* 独立动态验证发现边缘历史误差后，增加邻域高变化repair、每pixel最多3次历史沿用（两张R8Uint年龄图）、每帧位移≥1m或转向余弦≤.99999强制完整当前。camera jitter仍由投影/endpoint判断。受透明需求的光学代表深度以负号标记，下一帧不把该prefix采样历史当普通背景历史。该profile重视边界正确性，运动/低尺寸/高云边覆盖的收益会下降。
+* 调度存储实际约14Pc+header，1080p约6.92MiB（queue4Pc、status8Pc、两张age2Pc），低于原16Pc预算。新增地面总tau每scope.75MiB，knots+total+parameters共10,223,984B；实际数值序列最终1active+2pooled、retiring0、held0，30,671,952B。常驻noise另计；不是OS驻留数字。
+* IBL100ms为**最小启动间隔**，pending不排队tick；六stage导致约25FPS时完整发布实测约4.14Hz，明显低于旧10Hz。快照age>250ms时同一frame完成剩余stage以免无限老化，但实际可见age还含提交/下次选择与frame间隔，非硬250ms保证。旧active必须与source/sun/weather等hard key相容；突变/首代完整初始化。此为明确更新profile变化，不能将IBL全部节省称同更新频率收益。
+
+**集中验证，最终production source SHA256 `ac1c50f47edafb9b2647260183dee67ca80882f0dbb12f202b716e3bcf84ed00`**：
+
+| 模块 / 实际检查 | 结果与边界 |
+| --- | --- |
+| P1独立dual-HG与8octave double、Beer/partial解析 | 通过，原phase与Beer容差未改 |
+| P1独立CPU density，固定纹理、32个高度、三层重叠/非零exp profile；GPU完整与selected-layer | 最大消光差1.071e-7；不是全部随机资产/LOD穷举 |
+| P1 air carry与既有区间数学10段对照 | 最大T差5.96e-8、L差4.75e-8；不等于200m联合介质全域无误差 |
+| P1太阳8高度vs1024步；总tau地面vs完整节点 | 原太阳透射误差阈值.02通过，最大约.003384；地面差约4.77e-5 |
+| P1 prefix six depths→真正固定1024步reference | 最大T差.002523、未曝光L差.000359；共享density，独立步进，原.03阈值未放宽 |
+| P2 production CloudView稀疏/强制完整双owner验证侧对照，512×384、16帧风动/平移/cut/透明需求 | 稳定段49152rays中初始12288+约8025～8086repair，约41.3～41.5%；最大T差.009766，L差.001526；快速移动/cut/需求全部当前且匹配。小尺寸128×96同质量补算较高，只省约17%，不以放宽阈值伪称四倍 |
+| P3 frozen太阳、完整发布、逐stage abort/retry、removed View释放 | 合同通过；真实GPU验证构建时旧代不换，完成后换；最终pool有界、无第二lighting BSM |
+| 真实`weather-m3-renderer` | 97帧passed、errors空，含Cloud×透明/SSSR/FSR、多View、太阳变化、0/50/100%prefix容量与overflow、abort/retry、resize、可选GI、none/关闭 |
+| 编译与合同 | 新鲜build:test；engine typecheck；examples typecheck；显式weather/physical-sky/environment/SSSR/FSR lifetime共28合同通过；完整engine build通过 |
+
+Build前两次Vite/esbuild因系统TEMP文件删除`Access is denied`失败，为工具环境错误；改本进程TEMP/TMP到仓库`.local/weather-build-temp`后同源码完整build通过，未改依赖或绕过typecheck。数值与Renderer最终复跑为同一source身份；1080p性能采样在最终纯格式/账本收口之前的9871cbb身份，GPU算法相同。GPU作业串行；没有重跑未受影响M2整套。
+
+**原失败与修正**：保留`.local/weather-m3/p123-*`初次日志，包括新增total binding遗漏、旧立即IBL断言迁移、版本池回收错误、prefix不合适LOD、最小queue24B对齐、四相位边缘误差、受需求历史资格和小尺寸补算高。修正接线/生命周期/历史策略，未吞GPU错误、未放宽原数值容差。新增独立reference不再复用自适应生产`cloud_integrate_span`冒充1024步。
+
+**1080p最终示例诊断**（NVIDIA Turing/Chrome156、原生比例、SSE.5、相同效果开关，每窗口warm20+90实际提交；数据`.local/weather-m3/p123-example-final.json`）：
+
+| 条件 | GPU均值 / P50 / P95 ms | 实际提交FPS |
+| --- | --- | ---: |
+| 暂停天气 | 37.27974 / 37.08291 / 38.39437 | 26.72 |
+| 播放天气 | 40.12041 / 40.20822 / 41.76867 | 24.86 |
+| 播放天气、诊断off | 无timestamps | 25.11 |
+
+播放全帧平均：Surface9.52850、cloud integration/reset8.58826、demand.27485、reconstruction.71805、Solar2.36524、IBL全部stage摊销.97314、SSSR4.59462、FSR4.82524、Transparency1.12707、Resolve1.23253ms；其余含未覆盖约5.89291ms（其中uncovered1.69787ms）。CPU成功render P50 3.305ms。90帧15代IBL过滤/发布，约4.14Hz；capture60个tile，分项已纳入示例计时。
+
+旧68.04ms/14.67FPS与本轮40.12ms/24.86FPS只是相同输出/feature的先后诊断窗口：天气采样相位/热状态未固定、IBL发布profile改变，无严格ABBA，因此不标正式同质量41%提速或Performance Improved。首轮较宽历史策略曾约36.82ms，边界误差修正后变40.12ms，旧更快数字不追认为最终。当前原生30FPS仍未达，剩余主要Surface、云、SSSR/FSR；不自动进入M4或开启下一基础优化模块。
+
+**完成范围与未取得资格**：三个生产模块已切换并通过上述集中检查；尚无完整广域低太阳/cascade数值矩阵、长时间复杂资产/跨GPU、真实device loss恢复注入及锁条件最终性能资格。每步density/air计数诊断变体未建设，当前实际work计数为队列初始/repair、scope/stage及资源账本；不冒称已拿硬件带宽/ALU/寄存器占用。数值reference补足独立density/phase，但不提升整体Takram忠实移植。随后用户授权将本轮P1～P3代码与文档提交保存；提交不扩展验证资格，继续停M4边界。
+
 ## 6. M4 — Fog、Local Media 与按需体积光照
 
 **目标**：Global/Local Fog、彩色RGBextinction/scattering、局部volume变化与按需太阳/Point/Spot散射全部进入现有Cloud/Transparent/SSSR光学链，无第二套雾后处理或重复空气。
@@ -361,7 +471,7 @@ flowchart LR
 
 设计审查阶段交付[最终设计](../design/transparency-environment-final-design.md)和本计划；随后用户单独授权M1。当前M1/M2已提交；M3已实施并完成下述集中验证，但不把未覆盖项改为通过。M4～M5仍待授权；用户已授权将M3实现、来源、验证与文档提交保存。开始后在对应模块下追加日期、真实改造范围、实际验证、失败分类/修正和未运行原因，不再新建重复progress/status文档。
 
-下一边界为M4；当前优先仍应完成M3剩余资格，再决定是否授权M4。若用户明确授权可从M4开始；若用户指定其它模块，按本节依赖说明明确可独立闭包和需要先满足的实际产品，不以旧V5性能资格或GI为启动条件。每个大模块完成即停在下一模块边界，等待连续授权。
+功能模块边界仍为M4；2026-11-08用户要求的性能方案已固定为§5.1的P1→P2→P3，本轮已获实施授权并完成下述范围，继续停M4前，再决定M4。若用户明确授权可从M4开始；若用户指定其它模块，按本节依赖说明明确可独立闭包和需要先满足的实际产品，不以旧V5性能资格或GI为启动条件。每个大模块完成即停在下一模块边界，等待连续授权。
 
 
 M3最终收口复跑（2026-11-08）：`numeric-release`、`renderer-release`、`transparency-release`全部passed，67帧联合输入含可选GI云binding实际执行；45合同全过，完整build通过。最终timestamp首次solar+IBL18.122752ms、current scope2.686784/2.707968ms、tick更新17.59232ms；整屏一页压力透明第二遍3.462976/3.981312ms、cloud current1.181216/1.407008ms、demand0.356352/0.425312ms、Resolve0.05232/0.063488ms。它们是少量粗粒度局部样本，非P50/P95或正式同条件对比。Renderer的updateTimings为空，不冒称测得该通道；IBL成本来自独立GPU oracle在实际production select前后使用timestamp marker测量。PNG/JSON及原失败保留`.local/weather-m3/`。本轮未创建commit。

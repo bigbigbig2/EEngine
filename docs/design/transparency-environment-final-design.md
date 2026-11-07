@@ -29,7 +29,7 @@ verifies:
 
 # Transparency × Physical Environment 最终推荐设计
 
-2026-11-07。本文是本轮联合项目的唯一目标设计，与[执行计划](../implementation/transparency-environment-execution-plan.md)配套。**M1 已按用户授权切换生产实现；其验证、失败和限制见执行计划的 M1 实施记录。M2 已实施并完成本轮画质修订；M3 已实施，具体通过范围与限制见执行记录；M4～M5 尚未实施，本设计不代表联合全效果已通过。** 用户授权本轮独立修订原稿，包括其候选算法；原稿及附录供追溯，不再以其中“冻结”字样阻止本次纠正。
+2026-11-07；性能目标修订于2026-11-08。本文是本轮联合项目的唯一目标设计，与[执行计划](../implementation/transparency-environment-execution-plan.md)配套。**M1 已按用户授权切换生产实现；其验证、失败和限制见执行计划的 M1 实施记录。M2 已实施并完成本轮画质修订；M3 已实施，具体通过范围与限制见执行记录；M4～M5 尚未实施，本设计不代表联合全效果已通过。§14固定M3性能优化目标，P1～P3现已实施，实际profile与验证边界见执行记录，覆盖前文作为初始profile的全half-grid积分、独立lighting solar和整代同步IBL更新安排。** 用户授权本轮独立修订原稿，包括其候选算法；原稿及附录供追溯，不再以其中“冻结”字样阻止本次纠正。
 
 ## 1. 结论、范围与证据边界
 
@@ -516,3 +516,143 @@ flowchart TD
 半率图同时保存opaque终点，Resolve深度一致时复用，深度边界不匹配时完整query；背景与透明demand区域必须使用本帧光学，不混旧history。prefix满页使用专门miss sentinel并禁用该ray的history；漏页不丢层或截尾。完整query仍贵：这是有容量上界的缓存，并非任意整屏N层透明的性能保证。半率nearest重建、32深度点、太阳图有限节点、clear-air LUT等效系数、10Hz视点保持均是显式近似；长时域/银边/复杂资产/跨GPU资格与M5总体性能尚未完成。M3的已测输入及未覆盖项读执行记录，不能把本节当作全部完成条件自动通过。
 
 当前View基础光学容量为48Pc（current16Pc+history32Pc）+4(Pc+1)+prefix；1080p约23.73MiB光学+1.98MiB页表+默认16MiB prefix，另camera/参数及在途资源。一个current与一个lighting太阳scope约18MiB；四View不同scope约72MiB，不含retiring/IBL/noise。IBL每generation source+filtered约349,520B，diffuse8,192B，DFG device32,768B。OS实际驻留不可由这些逻辑字节推断。
+
+## 14. M3性能最终修订：减少积分工作与重复环境生产（2026-11-08）
+
+### 14.1 评审裁决与真实基线
+
+用户提供的《weather-transparency性能专项审查》与当前`bac2e4f9`生产源码的主判断一致：不是Geometry/VSM/透明主导，而是Cloud View、Solar、IBL及其全率消费者。其毫秒来自同一份[示例记录](../../examples/modules/weather-transparency/README.md)，不是独立复测。本文再次从逐帧JSON复算；没有新增GPU测量，以下预测不能写成已实现收益。
+
+1080p、renderScale1、NVIDIA Turing、Chrome156、天气播放、90个实际提交帧：完整command均值68.03998ms，P50 70.98778ms、P95 74.18669ms，宿主14.67次提交/秒。关闭计时另一窗口14.84次/秒，CPU成功render P50 3.525ms。窗口串行、未锁GPU频率，天气相位变化；适合定位，不具正式同条件速度对比资格。
+
+| 不重叠计时分组 | 全90帧均值ms | 实际解释 |
+| --- | ---: | --- |
+| Cloud integration/reset | 26.52703 | 全half-grid dispatch；包括不穿云及提前终止，不是每ray都500步 |
+| Cloud demand + temporal | 0.48396 | 现有调度/滤波税，不含未来稀疏调度新增税 |
+| Solar所有scope | 5.39015 | current与lighting合计；不能当成单scope成本 |
+| IBL所有帧摊销 | 7.10077 | 62/90帧更新；更新条件均值10.30757ms |
+| Native Surface | 10.77093 | 含云太阳查询，未细分PBR/重建/查询占比 |
+| SSSR / FSR整链 | 4.59463 / 4.78790 | FSR代表帧6.17ms不能替代均值 |
+| Transparency / Resolve | 1.18812 / 1.21893 | 当前示例低于主云成本，不能外推整屏N层 |
+| 其余已计时及未覆盖 | 5.97756 | 含几何/VSM/seed/present；未覆盖部分1.80392ms |
+
+外部评审的低频计算方向采纳；不采纳直接新增3D光照缓存、散射拟合LUT、独立原生TAA作为本轮必做。它们缺少采样占比、生产成本与break-even，且地面遮蔽、银边与原生AA能力不能无依据删减。相函数常量提取与散射LUT不是同一优化；前者可保持公式，后者会引入插值误差和纹理依赖。稳定anchor只消除相机微移重建；持续风动仍需更新。IBL分帧只削峰；不减少总工作时，不计平均提速。
+
+### 14.2 最终选择与GPU数据流
+
+选定一条生产方案：**原Takram密度与光照模型 + 光线内分段空气/辐照复用 + 像素足迹采样 + 四相位当前积分与显式补算 + 分层太阳节点/地面总厚度 + current太阳快照供分帧IBL捕获 + 原子发布**。复用World/View、现有FrameProgram和唯一Resolve，不增加通用缓存框架；Surfel GI可关闭。
+
+```mermaid
+flowchart TD
+  W[World weather / exact current time] --> S[Stable sun-space scoped knots + total tau]
+  S --> N[Native Surface / Forward solar queries]
+  S --> K[Cloud optical kernel: per-ray constants / coarse air anchors]
+  Z[Current depth / camera / cloud history] --> C[Reproject validity and four-phase classification]
+  D[Existing GPU transparent bounds demand] --> C
+  C --> Q[Deduplicated current ray queue + GPU indirect args]
+  Q --> K
+  K --> P[Current demanded prefix + current optical samples]
+  P --> T[Reconstruct unexposed L/T and validate confidence]
+  T --> B[Rejected uncomputed rays: compact and complete once]
+  B --> K2[Same optical kernel repair]
+  K2 --> R[Final View optical product]
+  T --> R
+  P --> F[Transparent depth query / complete miss]
+  S --> I[Retain same actual-time solar snapshot for pending IBL]
+  I --> CAP[Footprint-aware tiled capture / frozen generation]
+  CAP --> FIL[Existing diffuse / mip / GGX stages over submissions]
+  FIL --> PUB[Publish only complete IBL generation]
+  PUB --> N
+  PUB --> SSR[Existing SSSR / own reflection segment kernel]
+  K --> SSR
+  R --> E[Unique Environment Resolve + final temporal facts]
+  F --> E
+  N --> SSR
+  SSR --> E
+  E --> OUT[Existing FSR / Post]
+```
+
+图中repair是有界的一轮补算，不是反复收敛循环；首次分类可判定失效的ray直接入队。Resolve没有新背景HDR中间图。宏观producer/consumer/lifetime仍归FrameGraph，光线内部采样调度归Cloud owner。
+
+### 14.3 光学内核：保模型，分离高低频工作
+
+1. `cloud_integrate_span/cloud_source/cloud_multiple`沿ray提取`dot(view,sun)`及8阶dual-HG系数，不删除任何octave；每步仍求依赖tau的Beer项。8个标量常量可能增加寄存器压力，需看真实GPU结果，不为减少`pow`宣称等比例提速。
+2. 从`atmosphere_to_point`提取端点状态，在相邻步carry；保ground分支、Mie fade、clamp和颜色基。N步的散射3D读取由约8N降至4(N+1)，透射率端点采样同样复用；这只代表查询数量，不代表总内核减半。浮点重排必须独立核对。
+3. 最终采用**光线内200m宏区间起始profile**复用空气等效sigma/source及sun/sky辐照，云密度仍按自己的主步采样；在云层边界、prefix checkpoint、真实终点处拆段。宏区间端点求同源LUT传输，再与云sigma/source联合Beer积分；不把云和空气事后简单叠色，不缓存跨ray的directional source。低太阳、地平线和长斜路径需数值/画质集中核对；200m是实施起点，结果不合格时在本模块调整间距，不能暗中替换成一次全云段aerial叠加。空密度段连续合并为空气区间，不能省略空气。
+4. 采用既有Takram `marchClouds`的透视步长与footprint LOD组织；保50m近处起点、500/200km已声明完整路径边界。不得沿用达到循环预算后遗漏尾段的语义；先分配完整区间采样，再按footprint放大步长，薄层/层边界需有样本。当前prefix按32区间各自最多15步，与direct采样不同；改为同一个有状态积分器在checkpoint发布，避免32次重启端点、phase和采样序列。
+5. 保shape/detail、sun2/ground3、8octave、powder及所有三层重叠。仅消光consumer用等价的density-only输出，太阳每层积分可直接求对应层消光，避免先求全部weight再乘回；不以跨层不重叠为前提。空区跳跃只使用可证明保守的support，当前不新增稀疏密度层级，也不复制donor已知banding跳步。
+
+空气宏区间与footprint采样为`Adapted profile`；端点carry/phase提取为同公式消重；地面二次遮蔽不能被低频环境缓存替代。源码调用和实际编译指令可能不同，DCE/CSE后的收益要实测。
+
+### 14.4 四相位调度与透明闭包
+
+半宽半高输出网格保留，每帧每2×2位置选一相位，另将失效/新显露/需本帧prefix的ray合并入同一队列。计数和indirect在GPU完成，不读回决定本帧工作；队列容量为Pc，去重后每ray最多一个任务，容量失败必须完整处理，不截断。
+
+先重投影旧的代表云深度与置信度，结合当前opaque终点、相机/风、revision、age作分类；代表深度来自实际积分贡献，不再用首个云层区间中点替代云前沿。不能在尚未计算当前L/T前假称已做当前颜色拒绝；第一轮只能做几何/历史资格判定。后续用真实当前phase样本作几何引导空间重建、moment/variance clip，对缺乏支持的非计算像素生成一次repair。旧3×3全current邻域协议删除，不能读取未写像素。reset/cut/time reversal/resize/weather突变当帧完整计算；连续快速运动允许退化为完整当前工作，以成本增长保画质。
+
+透明需求按完整当前光学处理：CloudDemand保守bounds先转实际云交点/深度需求，不因bounds覆盖但没有云交叉而全量强制更新。页命中与溢出需求都禁旧history；同一ray的背景与prefix来自同一积分状态。页仍32×16B、默认16MiB，不靠放大atlas掩盖问题。无页完整direct query、SSSR反射路径都复用新内核；相机history不能用于不同方向反射。Resolve因opaque深度不匹配的完整query需要计数，不能假定这些query随四相位一起减少。
+
+最终光学纹理以command-local明确角色绑定给Resolve，不再将两张history输出复制回current。保未曝光Rec.709 L/T、View独立、提交后才切history；abort/retry不推进phase/age/publication。
+
+### 14.5 太阳与IBL：同一快照，不重复生产
+
+太阳仍保3cascade×256²、每层8深度节点、每层16密度样本。另由同一producer将三层末tau相加，写入**单张256²×3层R32F总厚度图**（0.75MiB/scope），地面4tap手动双线性只需4次标量load，替代24次RGBA节点load；cascade transition仍双查询。仅在沿太阳路径已通过全部有效云层的几何条件成立时用总厚度路径，云内与低太阳特殊交点仍完整节点。不能只用平面世界y比较代替球面资格。实际少读多少DRAM由cache决定，不把指令字节当显存带宽实测。
+
+`cloud_filtered_shadow`把uv、球面交点和各层node定位提到tap外。每cascade太阳空间anchor按自身texel对齐，近级联16km/256=62.5m，另外两级312.5m/1562.5m；保覆盖guard和超域完整策略，不把超域clamp当有效采样。太阳方向/field/time仍为真实依赖，风动不能靠anchor获得静态复用。多cascade独立anchor需要调整参数ABI，仍是一个CloudResources owner。
+
+**删除第二个向下取整time的lighting solar生产。** IBL到期启动时直接保留该View本帧已生成的current太阳版本、实际时间和实际捕获点；10Hz仅决定启动资格，不把快照时间强制改成floor(t×10)/10。后续分帧全部冻结该版本，主View继续消费新的current。不同View仅在时间/覆盖/所有依赖真实相同时共享，不强迫全World一个probe。静态天气加稳定anchor可复用；动态单scope每帧最多一张新current场，IBL不再另造同类场。
+
+IBL保128²、8mips、现有Filament diffuse/GGX和device DFG。capture按oct角像素footprint选择同模型采样/LOD，不照抄主相机近处密度步长，不先减少128个GGX样本。mip0已是copy，真正GGX循环约699,008次sample iteration/代，diffuse约262,144次；不能按128²×8×128夸大过滤工作，也不能尚未细分就认定GGX占10ms大头。
+
+调度固定为active完整generation + 每scope至多一个pending generation；capture分tile，全部capture完成后diffuse/source mip/GGX依真实依赖推进。启动间隔至少100ms且pending时不堆积tick，完成后才启动最新输入；突变取消未完成代，创建新代，首次无active时完整初始化。一次提交使用此前完整active，generation最后一阶段提交后才能在后续提交选择新代；同queue顺序保障，资源释放等fence。pending期间不能持续重启导致永不完成。慢风可见滞后为tick等待加构建时间，须报告实际generation age，不能仍声称≤100ms。持续突变或高负载造成超画质允许age时，在当前模块增加该代工作以闭合，不能无限延迟。generation复用现有radiance allocation，不额外常驻新3D光照cache。
+
+### 14.6 Cost Card、盈亏与组合推算
+
+四相位强制当前集合占比q，包含去重后的历史失败、repair、有效透明需求；基础计算比例`r=q+(1-q)/4`。不是全屏ray都等价，最终以步数加权比例校核。q=0/0.1/0.2/0.5/1时，r=.25/.325/.4/.625/1；全失效仍有调度税，不许承诺全场景4倍。
+
+| 选择 | 减少工作 | 新增或保留的税 / 上界 |
+| --- | --- | --- |
+| endpoint carry + 200m空气宏区间 | 细步空气查询与不变量重算；camera/IBL/SSSR共用 | ray局部状态和寄存器；宏区间插值误差；不增加persistent空气体纹理 |
+| 四相位 + repair | 稳定区域积分数量下降 | full-grid分类/重建、一次repair dispatch；紧凑任务/状态最多16Pc bytes≈7.91MiB/1080p，含队列索引、flags/confidence/depth，不再额外复制第二套；indirect/counters另小量 |
+| 删除两次half-grid optical copy | 避免约32Pc bytes读写，1080p15.82MiB/frame逻辑流量 | command-local输出binding；不是16ms级主要收益 |
+| 总tau图 | 地面24 RGBA load→4 scalar load/查询 | 新0.75MiB/scope，约同量producer store；4View×每View3角色预分配新增9MiB，不含未释放旧epoch |
+| current供IBL太阳快照 | 去掉新IBL tick的第二太阳场生产 | 必须保留捕获代的不可变太阳版本，不能覆盖 |
+| tiled IBL | 降更新峰值；capture footprint降低实际步骤 | 分帧本身不减少总work；pending age、active旧环境近似 |
+
+Solar steady pool按实际准入角色创建：每View current可写角色至少覆盖在途帧与一个pending IBL保留版本，四角色为单View初始上界；无pending可复用。单scope knots9MiB+tau.75MiB，四View×四角色约156MiB，另旧epoch fence退休；不通过每帧create/destroy逃避记账，不把池容量当所有设备最优。超预算在创建前按总预算拒绝或协商质量/能力，不能覆盖在途版本。精确角色数量在实施按command的并发模型固定，不复制四份每View cache。
+
+总tau的break-even：`groundQueries×(C_nodeQuery−C_totalQuery)>C_extraStore`；0个地面消费者时纯税，图按真实consumer裁剪。稀疏调度break-even：`(1-r)×C_march>新增classification/repair/reconstruct税`；q=1无收益。IBL单次capture节省按实测capture占比算，不能把过滤时间一起乘缩减比例。
+
+组合模型使用同90帧均值：`C=26.52703`、旧demand/temporal `H=.48396`、其余全部工作`B=28.53807`ms。令k为新内核在实际新采样profile下每条积分的成本比（已包含步数变化，禁止再次乘一遍），S为新solar每帧成本，I为每代IBL总成本，A为新增调度/重建税，ΔB为基础着色等其余工作实际减少量。稳定完成10代/秒且GPU饱和时：
+
+`T = (B−ΔB+C×r×k+H+A+S)/(1−0.01×I)`。
+
+分母来自IBL每帧更新比例约`10×T/1000`，而不是固定沿用62/90；若一代耗时或age限制导致达不到10Hz，应使用实际完成频率并报告质量差异，不能偷偷用更少更新换数字。公式是线性近似，不含占用率、cache、热状态和采样相位变化。
+
+| 敏感性情形；非性能预测 | q / k | A / S / I / ΔB（ms） | 解得T（ms） |
+| --- | --- | --- | ---: |
+| 只改四相位，其余内核不变 | .10 / 1 | 1 / 5.39015 / 10.30757 / 0 | 49.09 |
+| 组合假设一 | .20 / .70 | 1 / 2.7 / 5 / 0 | 42.26 |
+| 组合假设二 | .10 / .50 | .75 / 1.8 / 3 / 0 | 36.99 |
+| 组合二再降低基础成本4ms | .10 / .50 | .75 / 1.8 / 3 / 4 | 32.87 |
+
+这些k、S、I、A是**有意变化的未知量**，不是源码已经证明可达到的范围，更不是承诺从68ms变成33ms。该表说明单做低率仍不够；即使内核/太阳/IBL取得较强收益，30FPS通常还需要Surface等基础工作下降。60FPS的16.67ms甚至低于B，天气专项不可能单独保证原生1080p60。优化后必须重新分组，Surface地面tau收益记在ΔB，不能又从S里扣同一次查询。
+
+### 14.7 实施裁决与验收
+
+三个完整模块依次为 **P1光学内核与太阳查询 → P2当前ray调度/Temporal/prefix/Resolve → P3太阳版本池与分帧IBL共享快照**；P1给两个消费者提供唯一优化内核，P2移除最大逐帧积分数量，P3收拢World生命周期与更新峰值。P2/P3算法独立但按单人顺序做，不能在边界遗留两套owner。每模块开始只补直接需要的低扰动诊断，不建独立profiling项目；完整实现后集中验证。源码范围、完成条件见[执行计划§5.1](../implementation/transparency-environment-execution-plan.md#51-m3性能优化模块待单独授权实施)。
+
+完成P1～P3后仍停M4前，重新评估Surface/SSSR/FSR；本轮不批准引入新原生TAA、替换SSSR或重做OIT。FSR在1:1仍承担时域AA/抖动重建，不能作为纯无用pass删除。需要60FPS时后续基于新成本决定同owner原生优化及基础着色模块，不能用关效果或70%scale冒充原生达标。
+
+来源继续固定Takram `b012ad06d858fc035d88aacfd73f092f93c994e4` MIT：`clouds.frag::marchClouds/getCloudsSunSkyIrradiance/phaseFunction`、`cloudsResolve.frag::temporalUpscale`、`varianceClipping.glsl`；保留8octave、sun2/ground3，适配四相位、footprint、200m joint-air和透明当前需求。现有Bruneton空气、Filament过滤直接复用。ray队列、repair、太阳snapshot引用和发布是Local integration，未获新adoption资格。没有选中新的完整云算法或未核许可源码。
+
+
+### 14.8 P1～P3实际profile与证据（2026-11-08）
+
+P1～P3已实施，具体结果以[执行计划收口](../implementation/transparency-environment-execution-plan.md#2026-11-08--p1p3实施与集中验证结果)为准，前文敏感性表仍只是规划假设。实际空气macro起点200m，端点carry；macro/checkpoint拆步使500是名义预算而非严格子步上限，保守约1000子步加有限checkpoint边界，不漏200km admitted尾段。prefix保持LOD0查询精度，不采用低屏幕尺寸的camera footprint；同积分state在checkpoint限定macro边界。没有实现跨ray光照cache或空区层级。
+
+四相位实际附一次repair、两张R8Uint age（≤3次沿用），1m/frame位移或方向余弦≤.99999当帧完整；受透明需求的负代表深度标记防止下一帧误用prefix历史。额外调度约14Pc而非16Pc上界。512×384对照中稳定段实际约41%ray，fast motion/切换/真实透明需求可100%，小尺寸或边缘多时高补算是明确成本。
+
+太阳固定world light plane、各cascade texel-snapped anchor；总tau固定binding31，全部直接consumer同selection。单scope9.75MiB加368B参数；16角色总pool上界（4View准入），fence退休另依实际epoch，无每帧无限新建。IBL current太阳冻结代按4tile+diffuse/mips+GGX推进，pending不积累tick，启动最短100ms而实际完成受帧率约束；最终示例约4.14Hz，不再声称10Hz完整发布或≤100ms滞后。age>250ms同帧补完剩余stage；首代/不相容突变完整初始化；取消/离开View释放引用。
+
+最终示例播放GPU均值40.12ms、P95 41.77ms、24.86提交FPS；关闭诊断25.11。旧68.04ms窗口和本轮没有固定天气相位/热状态且更新profile不同，只作定位，非正式同质量收益资格，原生30/60均未承诺达到。后续瓶颈已转向Surface9.53、Cloud8.59及SSSR4.59/FSR4.83ms；M4不自动开始。

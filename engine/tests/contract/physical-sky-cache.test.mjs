@@ -29,17 +29,17 @@ async function fixture() {
         destroy() {
           this.destroyed = true;
           this.destroyCalls++;
-        }
+        },
       };
       textures.push(texture);
       return texture;
-    }
+    },
   };
   const encoder = {
     beginComputePass(descriptor) {
       passes.push(descriptor.label);
       return { setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} };
-    }
+    },
   };
   const luts = { transmittance: {}, scattering: {}, higherOrderScattering: {} };
   const sampler = {};
@@ -47,7 +47,7 @@ async function fixture() {
     lutGeneration: 1,
     worldToUnit: 0.001,
     sunDirectionWorld: [0, 1, 0],
-    skyLuminanceScale: 1
+    skyLuminanceScale: 1,
   };
   const owner = new PhysicalSkyIblResources(device);
   await owner.preparePipelines();
@@ -63,9 +63,10 @@ async function fixture() {
       owner.record(encoder, sources, sampling, input, position);
       return passes.length - before;
     },
+    encoder,
     fail(label) {
       failTexture = label;
-    }
+    },
   };
 }
 
@@ -108,7 +109,7 @@ test("sky cache is four-entry LRU; eviction waits for the covering submission fe
   f.owner.commit(
     new Promise((resolve) => {
       complete = resolve;
-    })
+    }),
   );
   assert.ok(outputs.every((texture) => !texture.destroyed));
   complete();
@@ -133,7 +134,7 @@ test("sky cache key includes exact producer values, LUT identity and sampler", a
     [[0, 0, 0], { ...f.snapshot, lutGeneration: 2 }, f.luts, f.sampler],
     [[0, 0, 0], f.snapshot, { ...f.luts, scattering: {} }, f.sampler],
     [[0, 0, 0], f.snapshot, f.luts, {}],
-    [[-0, 0, 0], f.snapshot, f.luts, f.sampler]
+    [[-0, 0, 0], f.snapshot, f.luts, f.sampler],
   ]) {
     assert.equal(f.record(position, snapshot, luts, sampler), 17);
     f.owner.abort();
@@ -178,7 +179,6 @@ test("destroy includes cached, pending and fence-retired probes exactly once", a
   assert.throws(() => f.record([0, 0, 0]), /destroyed/);
 });
 
-
 test("same-command probes retain independent immutable products and capacity rejects before allocation", async () => {
   const f = await fixture();
   f.record([0, 0, 0]);
@@ -203,13 +203,128 @@ test("same-command probes retain independent immutable products and capacity rej
   f.owner.destroy();
 });
 
-
 test("DFG is shared per device and remains alive while another world owns it", async () => {
   const f = await fixture();
   const second = new PhysicalSkyIblResources(f.owner.device);
   await second.preparePipelines();
-  f.record([0,0,0]); f.owner.commit(Promise.resolve());
+  f.record([0, 0, 0]);
+  f.owner.commit(Promise.resolve());
   const dfg = f.owner.views.dfg.texture;
-  f.owner.destroy(); assert.equal(dfg.destroyed, false);
-  second.destroy(); assert.equal(dfg.destroyCalls, 1);
+  f.owner.destroy();
+  assert.equal(dfg.destroyed, false);
+  second.destroy();
+  assert.equal(dfg.destroyCalls, 1);
+});
+
+test("cloud IBL freezes solar, publishes only complete generations and retries aborted stages", async () => {
+  const f = await fixture();
+  await f.owner.prepareCloudPipelines();
+  const scope = {};
+  const cloud = (key, time) => ({
+    key,
+    sampledTime: time,
+    parameters: {},
+    shadow: {},
+    totalTau: {},
+    weather: {},
+    shape: {},
+    detail: {},
+    sampler: {},
+    irradiance: {},
+  });
+  const holds = new Set();
+  const solar = {
+    retain(value) {
+      assert.ok(!holds.has(value));
+      holds.add(value);
+    },
+    releaseSelection(value) {
+      assert.ok(holds.delete(value));
+    },
+  };
+  const snap = {
+    ...f.snapshot,
+    source: "physical",
+    weather: { revision: 1 },
+    sunIrradiance: [1, 1, 1],
+    solarEnabled: true,
+    timeSeconds: 0,
+  };
+  const record = (time, c) =>
+    f.owner.record(f.encoder, f.luts, f.sampler, { ...snap, timeSeconds: time }, [0, 0, 0], c, scope, solar);
+  const first = record(0, cloud("initial", 0));
+  f.owner.commit(Promise.resolve());
+  assert.equal(holds.size, 0);
+  const frozen = cloud("frozen", 0.1);
+  const before = f.passes.length;
+  assert.equal(record(0.1, frozen).specularTexture, first.specularTexture);
+  f.owner.abort();
+  assert.equal(holds.size, 0);
+  assert.equal(record(0.1, frozen).specularTexture, first.specularTexture);
+  f.owner.commit(Promise.resolve());
+  assert.equal(holds.size, 1);
+  record(0.11, cloud("ignored-current", 0.11));
+  f.owner.abort();
+  assert.equal(holds.size, 1, "aborted continuation preserves frozen generation");
+  for (const time of [0.11, 0.12, 0.13, 0.14, 0.15]) {
+    assert.equal(record(time, cloud(String(time), time)).specularTexture, first.specularTexture);
+    f.owner.commit(Promise.resolve());
+  }
+  assert.equal(holds.size, 0);
+  const complete = record(0.16, cloud("latest", 0.16));
+  assert.notEqual(complete.specularTexture, first.specularTexture);
+  assert.equal(
+    f.passes.slice(before).filter((label) => label.includes("sky radiance")).length,
+    6,
+    "two aborted capture attempts plus four committed tiles",
+  );
+  f.owner.commit(Promise.resolve());
+  f.owner.destroy();
+});
+
+test("removed cloud View releases a frozen pending solar snapshot after the frame boundary", async () => {
+  const f = await fixture();
+  await f.owner.prepareCloudPipelines();
+  const scope = {},
+    holds = new Set();
+  const solar = {
+    retain(value) {
+      holds.add(value);
+    },
+    releaseSelection(value) {
+      assert.ok(holds.delete(value));
+    },
+  };
+  const clouds = (time) => ({
+    key: String(time),
+    sampledTime: time,
+    parameters: {},
+    shadow: {},
+    totalTau: {},
+    weather: {},
+    shape: {},
+    detail: {},
+    sampler: {},
+    irradiance: {},
+  });
+  const record = (time) =>
+    f.owner.record(
+      f.encoder,
+      f.luts,
+      f.sampler,
+      { ...f.snapshot, timeSeconds: time, weather: { revision: 1 } },
+      [0, 0, 0],
+      clouds(time),
+      scope,
+      solar,
+    );
+  record(0);
+  f.owner.commit(Promise.resolve());
+  record(0.1);
+  f.owner.commit(Promise.resolve());
+  assert.equal(holds.size, 1);
+  f.owner.retireUnusedScopes(Promise.resolve());
+  assert.equal(holds.size, 0);
+  assert.equal(f.owner.evidence.scopes, 0);
+  f.owner.destroy();
 });
