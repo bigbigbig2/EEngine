@@ -171,6 +171,7 @@ test("FSR3 graph roles follow the prepared frame and retired histories wait for 
       motion: imported("motion"),
       reactiveMask: imported("reactive"),
       validityMask: imported("validity"),
+      transparencyMask: imported("final-TC"),
       preExposure: imported("pre-exposure"),
       priorExposure: imported("prior-exposure"),
       width: 640,
@@ -209,6 +210,9 @@ test("FSR3 graph roles follow the prepared frame and retired histories wait for 
     dump.resources.some((entry) => entry.name === "FSR3/upscaled color"),
     false,
   );
+  const tc = dump.resources.find((entry) => entry.name === "final-TC").logicalSlot;
+  const reactivity = dump.passes.find((entry) => entry.name === "FSR3/Prepare Reactivity");
+  assert.ok(reactivity.reads.includes(tc), "real T&C input is independent of reactive/validity");
   const accumulate = dump.passes.find((entry) => entry.name === "FSR3/Accumulate");
   const rcas = dump.passes.find((entry) => entry.name === "FSR3/RCAS");
   const writtenColor = accumulate.writes[0];

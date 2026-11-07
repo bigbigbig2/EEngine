@@ -5,7 +5,7 @@ import type { NativeSceneGiLease } from "../../../gpu/GpuNativeMaterialScene.js"
 import type { VirtualGeometryResidency } from "../../../gpu/VirtualGeometryResidency.js";
 import type { GeometryPageStreamingRuntimeV1 } from "../../../gpu/GeometryPageStreamingRuntime.js";
 import type { GPULightCollection } from "../../../gpu/LightDatabase.js";
-import type { PhysicalEnvironmentRuntime } from "../../environment/PhysicalEnvironmentRuntime.js";
+import type { PhysicalEnvironmentView } from "../../environment/PhysicalEnvironmentRuntime.js";
 import type { GPUViewContext } from "../../ViewContext.js";
 import type { PackedVisibilityJob } from "../../passes/PackedVisibilityPass.js";
 import { nativeWinnerGeometry } from "../../MeshletBucketRaster.js";
@@ -179,7 +179,7 @@ export class SurfelGiRenderer {
     height: number;
     view: GPUViewContext;
     lights: GPULightCollection;
-    physical: PhysicalEnvironmentRuntime | null;
+    physical: PhysicalEnvironmentView | null;
     authoredEnvironment: boolean;
   }): Promise<SurfelGiRendererFrame> {
     const preparation = this.prepareFrame(input);
@@ -205,7 +205,7 @@ export class SurfelGiRenderer {
     height: number;
     view: GPUViewContext;
     lights: GPULightCollection;
-    physical: PhysicalEnvironmentRuntime | null;
+    physical: PhysicalEnvironmentView | null;
     authoredEnvironment: boolean;
   }): Promise<SurfelGiRendererFrame> {
     if (this.stopped) throw new Error("Surfel GI owner has retired");
@@ -416,11 +416,12 @@ export class SurfelGiRenderer {
     }
     const environment = input.authoredEnvironment
       ? input.lights.authoredIbl.views.radiance
-      : (input.physical?.ibl.views.radiance ?? this.blackView);
+      : (input.physical?.ibl?.views.radiance ?? this.blackView);
     const feedback = this.materials!.virtualTextures
       ? this.graphics.texture_residency.virtualTextures?.frameFeedback
       : undefined;
-    const key = [this.query, this.materials, environment, feedback, input.physical, settings.diagnostics];
+    const key = [this.query, this.materials, environment, feedback, input.physical?.parameters,
+      input.physical?.luts.views.transmittance, settings.diagnostics];
     if (state.integrator === null || key.some((value, i) => value !== state!.integralKey[i])) {
       try {
         const candidate = await SurfelGiIntegrator.create(
@@ -564,7 +565,7 @@ export class SurfelGiRenderer {
     frame.integrator.encode(command, {
       camera: frame.camera,
       sunDirection: sun.sunDirectionWorld,
-      sunIrradiance: sun.sunIrradiance,
+      sunIrradiance: sun.solarEnabled ? sun.sunIrradiance : [0, 0, 0],
       environmentScale: settings.environmentScale,
       directScale: settings.directScale,
       indirectScale: settings.multiBounce ? settings.indirectScale : 0,

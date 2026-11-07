@@ -73,7 +73,7 @@ export type {
   RenderDebugViewStatus,
   RenderDebugView as RenderDebugViewName
 } from "./debug/RenderDebugView.js";
-export type { PhysicalLightingDiagnostic } from "./render/environment/PhysicalEnvironmentState.js";
+export type { PhysicalLightingDiagnostic, EnvironmentSource } from "./render/environment/PhysicalEnvironmentState.js";
 export type { VsmResourceBudget } from "./render/vsm/VsmCapabilities.js";
 export {
   VSM_DEFAULT_SETTINGS,

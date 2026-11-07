@@ -3,7 +3,7 @@ import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import {
   GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE,
-  GPU_MESHLET_RASTER_WORK_RECORD_STRIDE
+  GPU_MESHLET_RASTER_WORK_RECORD_STRIDE,
 } from "../../gpu/GpuMeshletRasterWorkAbi.js";
 import { nativeRasterPartitionsWgsl } from "../../shaders/native_raster_partitions.js";
 import { GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS } from "../../gpu/GpuMeshletRasterWorkAbi.js";
@@ -14,17 +14,18 @@ function partitionLayouts() {
       ...Array.from({ length: 6 }, (_, binding) => ({
         binding,
         visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: (binding < 3 ? "read-only-storage" : "storage") as GPUBufferBindingType }
+        buffer: { type: (binding < 3 ? "read-only-storage" : "storage") as GPUBufferBindingType },
       })),
-      { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } }
-    ]
+      { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+    ],
   };
   const dispatchDescriptor: GPUBindGroupLayoutDescriptor = {
-    entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }]
+    entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }],
   };
   return { layoutDescriptor, dispatchDescriptor };
 }
 export interface NativeRasterPartitionInput {
+  readonly transparent?: boolean;
   readonly work: GPUBuffer;
   readonly metadata: GPUBuffer;
   readonly publication: GpuNativeMaterialPublication;
@@ -46,17 +47,17 @@ export interface NativeRasterPartitionInput {
  * avoid this management tax; this owner never selects a second shading path.
  */
 export class NativeRasterWorkPartitions {
-  static async preparePipelines(graphics: GraphicsContext): Promise<void> {
+  static async preparePipelines(graphics: GraphicsContext, transparent = false): Promise<void> {
     const { layoutDescriptor, dispatchDescriptor } = partitionLayouts();
     await Promise.all(
       ["begin", "count", "prefix", "scatter"].map((entryPoint, index) =>
         graphics.compute_pipelines.prepare({
           layout: {
-            bindGroupLayouts: index === 0 ? [layoutDescriptor, dispatchDescriptor] : [layoutDescriptor]
+            bindGroupLayouts: index === 0 ? [layoutDescriptor, dispatchDescriptor] : [layoutDescriptor],
           },
-          compute: { module: { code: nativeRasterPartitionsWgsl() }, entryPoint }
-        })
-      )
+          compute: { module: { code: nativeRasterPartitionsWgsl(transparent) }, entryPoint },
+        }),
+      ),
     );
   }
   readonly ready: Promise<void>;
@@ -80,11 +81,14 @@ export class NativeRasterWorkPartitions {
   private retiring = false;
   constructor(
     private readonly device: GPUDevice,
-    readonly input: NativeRasterPartitionInput
+    readonly input: NativeRasterPartitionInput,
   ) {
     const limits = device.limits;
 
-    this.count = input.publication.rasterClasses.length * 8;
+    this.count =
+      (input.transparent
+        ? input.publication.transparentRoutes.length
+        : input.publication.rasterClasses.length) * 8;
     this.partitionStride = Math.max(16, limits.minUniformBufferOffsetAlignment);
     const sizes = [
       input.capacity * 4,
@@ -93,7 +97,7 @@ export class NativeRasterWorkPartitions {
       this.count * this.partitionStride,
       32,
       16,
-      32
+      32,
     ];
     if (
       !Number.isSafeInteger(input.capacity) ||
@@ -123,7 +127,11 @@ export class NativeRasterWorkPartitions {
     ) {
       throw new RangeError("Native raster partitions exceed complete queue, dispatch or resource capacity");
     }
-    for (const buffer of [input.work, input.metadata, input.publication.rasterDirectory]) {
+    for (const buffer of [
+      input.work,
+      input.metadata,
+      input.transparent ? input.publication.transparentDirectory : input.publication.rasterDirectory,
+    ]) {
       if (
         (buffer.usage & GPUBufferUsage.STORAGE) === 0 ||
         buffer.size < 4 ||
@@ -137,7 +145,7 @@ export class NativeRasterWorkPartitions {
       this.buffers.push(buffer);
       const handle = input.graphics?.resource_accounting.created(
         { kind: "buffer", category: "transient", owner: "NativeRasterWorkPartitions", bytes: size, label },
-        buffer
+        buffer,
       );
       if (handle) {
         this.accountingHandles.push(handle);
@@ -151,33 +159,33 @@ export class NativeRasterWorkPartitions {
       this.indices = make(
         "Native raster/indices",
         sizes[0]!,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
       );
       this.states = make(
         "Native raster/states and diagnostics",
         sizes[1]!,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
       );
       this.draws = make(
         "Native raster/draws",
         sizes[2]!,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC
+        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
       );
       this.partitionSettings = make(
         "Native raster/partition uniforms",
         sizes[3]!,
-        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       );
       this.settings = make("Native raster/settings", 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       this.recoverySettings = make(
         "Native raster/recovery settings",
         32,
-        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       );
       this.dispatch = make(
         "Native raster/source dispatch",
         16,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT
+        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
       );
       const values = new Uint32Array(sizes[3]! / 4);
       for (let partition = 0; partition < this.count; partition++) {
@@ -195,20 +203,20 @@ export class NativeRasterWorkPartitions {
           input.meshletWordBase,
           input.frameGeometryHeader ?? 0,
           input.frameGeometryHeader !== undefined ? 1 : 0,
-          0
-        ])
+          0,
+        ]),
       );
       this.group = device.createBindGroup({
         layout,
         entries: [
           input.work,
-          input.publication.rasterDirectory,
+          input.transparent ? input.publication.transparentDirectory : input.publication.rasterDirectory,
           input.metadata,
           this.states,
           this.indices,
           this.draws,
-          this.settings
-        ].map((buffer, binding) => ({ binding, resource: { buffer } }))
+          this.settings,
+        ].map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
       const recoveryValues = new Uint32Array([
         input.capacity,
@@ -218,46 +226,46 @@ export class NativeRasterWorkPartitions {
         input.meshletWordBase,
         input.frameGeometryHeader ?? 0,
         input.frameGeometryHeader !== undefined ? 1 : 0,
-        1
+        1,
       ]);
       device.queue.writeBuffer(this.recoverySettings, 0, recoveryValues);
       this.recoveryGroup = device.createBindGroup({
         layout,
         entries: [
           input.work,
-          input.publication.rasterDirectory,
+          input.transparent ? input.publication.transparentDirectory : input.publication.rasterDirectory,
           input.metadata,
           this.states,
           this.indices,
           this.draws,
-          this.recoverySettings
-        ].map((buffer, binding) => ({ binding, resource: { buffer } }))
+          this.recoverySettings,
+        ].map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
       this.dispatchGroup = device.createBindGroup({
         layout: dispatchLayout,
-        entries: [{ binding: 0, resource: { buffer: this.dispatch } }]
+        entries: [{ binding: 0, resource: { buffer: this.dispatch } }],
       });
       if (input.graphics !== undefined) {
         this.pipelines = ["begin", "count", "prefix", "scatter"].map((entryPoint, index) =>
           input.graphics!.compute_pipelines.requirePrepared({
             layout: {
-              bindGroupLayouts: index === 0 ? [layoutDescriptor, dispatchDescriptor] : [layoutDescriptor]
+              bindGroupLayouts: index === 0 ? [layoutDescriptor, dispatchDescriptor] : [layoutDescriptor],
             },
-            compute: { module: { code: nativeRasterPartitionsWgsl() }, entryPoint }
-          })
+            compute: { module: { code: nativeRasterPartitionsWgsl(!!input.transparent) }, entryPoint },
+          }),
         );
         this.ready = Promise.resolve();
       } else {
-        const module = device.createShaderModule({ code: nativeRasterPartitionsWgsl() });
+        const module = device.createShaderModule({ code: nativeRasterPartitionsWgsl(!!input.transparent) });
         const mainLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
         const beginLayout = device.createPipelineLayout({ bindGroupLayouts: [layout, dispatchLayout] });
         this.ready = Promise.all(
           ["begin", "count", "prefix", "scatter"].map((entryPoint, index) =>
             device.createComputePipelineAsync({
               layout: index === 0 ? beginLayout : mainLayout,
-              compute: { module, entryPoint }
-            })
-          )
+              compute: { module, entryPoint },
+            }),
+          ),
         )
           .then((pipelines) => {
             if (this.destroyed) {
@@ -285,7 +293,7 @@ export class NativeRasterWorkPartitions {
       GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.generation,
       this.recoverySettings,
       12,
-      4
+      4,
     );
   }
   updateGeneration(generation: number): void {
@@ -323,11 +331,11 @@ export class NativeRasterWorkPartitions {
   retire(completion: Promise<void>): Promise<void> {
     this.retiring = true;
     this.accountingHandles.forEach((handle) =>
-      this.input.graphics?.resource_accounting.setRetired(handle, true)
+      this.input.graphics?.resource_accounting.setRetired(handle, true),
     );
     return completion.then(
       () => this.destroy(),
-      () => this.destroy()
+      () => this.destroy(),
     );
   }
   /** Only unsubmitted candidate cancellation or device loss may destroy immediately. */

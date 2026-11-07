@@ -6,7 +6,7 @@ import { validateWorldRayBindings } from "../../rayquery/WorldRayBindings.js";
 import { surfelIntegrateWgsl } from "../../../shaders/surfel_integrate.js";
 import type { SurfelGiPool } from "./SurfelGiPool.js";
 import type { SurfelGiGrid } from "./SurfelGiGrid.js";
-import type { PhysicalEnvironmentRuntime } from "../../environment/PhysicalEnvironmentRuntime.js";
+import type { PhysicalEnvironmentView } from "../../environment/PhysicalEnvironmentRuntime.js";
 
 export interface SurfelGiIntegrationFrame {
   readonly camera: readonly [number, number, number];
@@ -58,7 +58,7 @@ export class SurfelGiIntegrator {
     environment: GPUTextureView,
     sampler: GPUSampler,
     feedback?: GPUBuffer,
-    physical?: PhysicalEnvironmentRuntime,
+    physical?: PhysicalEnvironmentView,
     diagnostics = true
   ): Promise<SurfelGiIntegrator> {
     const device = pool.device;
@@ -191,7 +191,7 @@ export class SurfelGiIntegrator {
               : [
                   { binding: 5, resource: { buffer: physical.parameters } },
                   { binding: 6, resource: physical.luts.views.transmittance },
-                  { binding: 7, resource: physical.ibl.sampler }
+                  { binding: 7, resource: physical.luts.sampler }
                 ])
           ]
         }),

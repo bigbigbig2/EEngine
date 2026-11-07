@@ -228,10 +228,13 @@ fn generate_virtual_geometry_work(@builtin(workgroup_id) group: vec3u,
           let projected_error = hierarchy_projected_error_at_anchor(error,
             hierarchy_transform_sphere(sphere, transform), hierarchy_conservative_scale(transform),
             product_lod_anchors[visible.instance_record_index], &product_view);
-          keep = projected_error <= product_view.sse.x;
+          keep = (instance.flags & 64u) == 0u && projected_error <= product_view.sse.x;
         } else {
-          // Can't read refine metadata - keep coarse
-          keep = true;
+          // Opaque retains its resident fallback. BLEND requires the exact
+          // source cut; incomplete residency fails publication instead of
+          // drawing an alpha/topology-changing coarse approximation.
+          keep = (instance.flags & 64u) == 0u;
+          if !keep { atomicAdd(&product_work.header.invalid_count, 1u); }
         }
       }
     }

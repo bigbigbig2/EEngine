@@ -10,6 +10,27 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({ name: "transparency-partitions", file: "engine/tests/oracle/transparency-partitions-gpu.mjs",
+    url: "/engine/tests/oracle/transparency-partitions-gpu.mjs", entry: "runTransparencyPartitionsGpu",
+    requiredLimits: {maxStorageBuffersPerShaderStage:16}, description: "Final transparent native compact includes early+recovered, excludes deferred/opaque, preserves slots and generation." }),
+  Object.freeze({ name: "transparency-fragment-feedback", file: "engine/tests/oracle/transparency-fragment-feedback-gpu.mjs",
+    url: "/engine/tests/oracle/transparency-fragment-feedback-gpu.mjs", entry: "runTransparencyFragmentFeedbackGpu",
+    description: "Actual fragment global VT wanted/used/union/append, 65537 pages and overflow with duplicate writes." }),
+  Object.freeze({ name: "transparency-wboit", file: "engine/tests/oracle/transparency-wboit-gpu.mjs",
+    url: "/engine/tests/oracle/transparency-wboit-gpu.mjs", entry: "runTransparencyWboitGpu",
+    requiredFeatures: ["float32-blendable", "texture-formats-tier1"], description: "Production paper weight and FP32 blend against double analytic, 1000 low-alpha layers, HDR and order error." }),
+  Object.freeze({ name: "transparency-m2-renderer", file: "engine/tests/oracle/transparency-m2-renderer-gpu.mjs",
+    url: "/engine/tests/oracle/transparency-m2-renderer-gpu.mjs", entry: "runTransparencyM2RendererGpu",
+    requiredFeatures: ["float32-blendable", "texture-compression-bc"], requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/", ".local/extreme-web-asset/"],
+    timeoutMs: 300000, description: "M2 native transparent Renderer publication, indirect raster, OIT, FSR and classification." }),
+  Object.freeze({ name: "environment-optical", file: "engine/tests/oracle/environment-optical-gpu.mjs",
+    url: "/engine/tests/oracle/environment-optical-gpu.mjs", entry: "runEnvironmentOpticalGpu",
+    description: "Production optical color transport against independent double matrix math and negative control." }),
+  Object.freeze({ name: "environment-m1-renderer", file: "engine/tests/oracle/environment-m1-renderer-gpu.mjs",
+    url: "/engine/tests/oracle/environment-m1-renderer-gpu.mjs", entry: "runEnvironmentM1RendererGpu",
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    timeoutMs: 120000, description: "M1 real Renderer empty physical/authored/none, two Views, FSR/bypass, abort retry and resize." }),
   Object.freeze({
     name: "vsm-page-chain-performance",
     file: "engine/tests/oracle/vsm-pipeline-performance-gpu.mjs",

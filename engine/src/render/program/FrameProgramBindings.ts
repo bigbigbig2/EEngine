@@ -13,7 +13,7 @@ import type { PackedVisibilityJob } from "../features/VisibilityFeature.js";
 import type { Fsr3UpscalerRuntime } from "../passes/fsr3/Fsr3UpscalerRuntime.js";
 import type { NativeTemporalSeed } from "../temporal/NativeTemporalSeed.js";
 import type { GpuRadiometryPass } from "../temporal/GpuRadiometryPass.js";
-import type { PhysicalEnvironmentRuntime } from "../environment/PhysicalEnvironmentRuntime.js";
+import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { PreExposureContract } from "../RadiometryContract.js";
 import { frameTemporalPolicy, type FrameProgram } from "./FrameProgram.js";
 import type { LocalLightWorkFrame } from "../lighting/LocalLightWorkGenerator.js";
@@ -53,7 +53,11 @@ export type SceneFrameBindings = Readonly<{
   aoSampleIndex: number;
   radiometry: GpuRadiometryPass;
   /** Visible authored HDR background controls; independent from material IBL. */
-  authoredBackground?: Readonly<{ exposure: number; blur: number }>;
+  authoredBackground: Readonly<{
+    source: import("../environment/PhysicalEnvironmentState.js").EnvironmentSource;
+    exposure: number;
+    blur: number;
+  }>;
   displayToneMapping?: "engine" | "neutral" | "aces" | "reinhard";
   lightingEnvironmentRevision: number;
   /** GPU light collection publication revision; independent from sky/IBL revision. */
@@ -62,7 +66,7 @@ export type SceneFrameBindings = Readonly<{
   finalPixelLighting: FinalPixelLightingFrame | null;
   localLightCounters: GPUBuffer;
   lightingSunRevision: number;
-  environment: PhysicalEnvironmentRuntime | null;
+  environment: PhysicalEnvironmentView | null;
   /** Persistent VSM owner; null is valid for the explicit shadow-disabled profile. */
   vsm: VsmResources | null;
   /** Frame-local directional light/clipmap constants published by the environment owner. */
@@ -99,6 +103,9 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   if ((request.surfelGi === true) !== (bindings.surfelGi != null)) {
     throw new Error("FrameProgram GI producer and consumer are not atomically ready");
   }
+  if (!!request.hasTransparency !== (bindings.runtime.nativeMaterials?.hasTransparency ?? false)) {
+    throw new Error("Frame Program transparency publication changed");
+  }
   const reflections = bindings.screenSpaceReflections;
   const reflectionProfile =
     reflections.enabled && reflections.strength > 0 && request.hasLit && request.activeSets.length > 0
@@ -116,7 +123,12 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   }
   const ao = bindings.ambientOcclusion;
   const aoProfile =
-    ao.enabled && ao.strength > 0 && request.hasLit && request.activeSets.length > 0 ? ao.mode : "off";
+    ao.enabled &&
+    ao.strength > 0 &&
+    (bindings.runtime.nativeMaterials?.hasOpaqueLit ?? request.hasLit) &&
+    request.activeSets.length > 0
+      ? ao.mode
+      : "off";
   if (
     bindings.runtime.nativeMaterials?.ambientOcclusionProfile !== ambientOcclusionConsumer(ao) ||
     request.aoProfile !== aoProfile
@@ -236,7 +248,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   }
   const summary = bindings.runtime.activeShadingSummary;
   const activeSets = Array.from(summary.standardSetRefCounts, (_, setId) => setId).filter(
-    (setId) => summary.standardSetRefCounts[setId]! + summary.coatedSetRefCounts[setId]! > 0
+    (setId) => summary.standardSetRefCounts[setId]! + summary.coatedSetRefCounts[setId]! > 0,
   );
   if (bindings.runtime.nativeMaterials === null) {
     throw new Error("Frame Program requires a native material publication");
@@ -267,6 +279,12 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   }
   if ((bindings.environment !== null) !== request.physicalEnvironment) {
     throw new Error("Frame Program environment profile changed");
+  }
+  if (request.hasLit && request.environmentSource === "physical" && !bindings.environment?.ibl) {
+    throw new Error("Physical sky requires an explicit per-View IBL selection");
+  }
+  if (bindings.authoredBackground?.source !== request.environmentSource) {
+    throw new Error("Frame Program background/IBL source mismatch");
   }
   const shadowProfile = request.shadowProfile ?? "off";
   if (shadowProfile !== "off" && shadowProfile !== "shadow-disabled" && bindings.vsm === null) {
@@ -313,7 +331,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
       request.internalWidth,
       request.internalHeight,
       request.outputWidth,
-      request.outputHeight
+      request.outputHeight,
     );
   }
   bindings.temporalSeed.assertPreparedFrame(request.internalWidth, request.internalHeight);

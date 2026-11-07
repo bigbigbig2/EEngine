@@ -1,0 +1,310 @@
+---
+id: transparency-environment-execution-plan
+state: current
+verifies:
+  files:
+    - engine/src/scene/Scene.ts
+    - engine/src/render/WorldRenderState.ts
+    - engine/src/render/ViewRenderState.ts
+    - engine/src/render/program
+    - engine/src/render/pipeline/RendererCore.ts
+    - engine/src/render/environment
+    - engine/src/render/surface
+    - engine/src/render/lighting/LocalLightWorkGenerator.ts
+    - engine/src/render/vsm
+    - engine/src/render/reflections
+    - engine/src/render/passes/fsr3
+    - engine/src/gpu
+    - engine/src/shaders
+    - engine/tests
+    - validation
+---
+
+# Transparency × Physical Environment 执行计划
+
+2026-11-07。本计划对应[最终设计](../design/transparency-environment-final-design.md)，只供后续用户授权后的逐大模块实施。**用户已授权实施M1与M2；改造、集中验证与限制见下方日期化记录。M3～M5未开始。** 输入联合稿保留原样。
+
+## 1. 工作方式与依赖
+
+一个模块包括 producer→实际产品→全部当前直接 consumers→绑定、reset、capacity、commit/abort/retry、retire。模块内可以连续重构、短暂断链；完成时只留一个生产 owner。不造空产品、兼容桥、第二套 renderer 或长期 A/B 算法。Git 负责追溯，不能为了跑旧表示测试恢复 retired owner。
+
+执行使用仓库 `.agents/skills/` 内的相关 skill，不使用子 agent。每个模块开始先复核当时源码及近目录 AGENTS，沿本设计补充局部必要细节；不重新投票已确定方向，不自动跨越下一大模块。用户若只授权一个模块，完成、集中验证并汇报后停在下一边界。当前授权覆盖M2，闭合后停在M3边界，不自动开始天气实现。
+
+```mermaid
+flowchart LR
+    M1[M1 唯一环境成像与快照生命周期] --> M2[M2 完整 GPU-Driven 透明]
+    M1 --> M3[M3 Weather / Cloud / Solar / IBL]
+    M2 --> J[M3 内关闭透明与云的实际消费链]
+    M3 --> J
+    J --> M4[M4 Fog / Local Media / Volumetric Lighting]
+    M4 --> M5[M5 联合画质 / 资源 / GPU 成本收口]
+```
+
+推荐顺序 **M1→M2→M3→M4→M5**。M2 的透明算法与 M3 的天气/云算法在 M1 后可独立开发：透明可在无云场景完整成像，云可在无透明场景完整成像；但本仓库按单人连续授权顺序推进，M3 关闭时必须消费已完成的 M2 fragment/receiver/prefix 接口。M4 需要 M3 的云太阳传输和真实 optical kernel，避免为雾复制云光照。Surfel GI、未来 Geometry cook 重构、Refraction/Water/Particles、Local Shadows 均非依赖。
+
+不设独立“Unit 0 产品契约壳”。M1 必须产出真实 clear-sky/authored 成像；每个后续模块在自己的边界内完成画面、时域和必要成本，不把漏灯、VT非法 shader、无效阴影页或失控容量推给 M5。
+
+## 2. 共同完成与验证规则
+
+开发期间按需要执行 typecheck、目标 shader compile、极小 CPU/GPU oracle；不按每个 helper 跑浏览器/完整 benchmark。大模块连通后集中执行：
+
+1. architecture review：核对真实 producer、完整写域、direct consumers、sole owner、图依赖、能力协商、容量、缺页/overflow、reset 与退休，删除本模块替换的旧依赖。
+2. `npm --prefix engine run typecheck`、`npm --prefix engine run build`，使用新鲜 `npm --prefix engine run build:test` 后执行**显式选定**的 targeted tests；不按宽泛文件名扫全部类似测试。
+3. 与该模块直接相关的独立数值/生命周期验证；GPU算法以最小真实输入→production shader→实际 consumer 输出核对。GPU 作业串行。
+4. 模块自己的实际渲染闭环、开关/调节、动态画质、能力/容量/生命周期、粗粒度成本一次集中验收。功能不以比关闭效果更快为条件；优化候选仍算 break-even。
+
+失败保存原输入、输出、日志、source/build 身份，依[VALIDATION](../VALIDATION.md#validation-failure-contract)先分类，再在当前 owner 修正并重跑受影响验证。不吞异常、不跳必需断言、不放宽容差、不缩最终场景、不藏未写像素。旧 ABI 表示测试删/迁移；材质数值、梯度/LOD、normal、HDR、motion、publication atomicity、abort/retry、device loss、唯一 writer 与 fence 语义转给新 owner。
+
+各模块更新本文件对应的实际结果和[既有来源账本](../porting/renderer.md)：Local/Reference/拟移植/实际移植、固定 revision、license、具体函数、保留分支、适配差异、未覆盖项。禁止根据论文名或测试通过晋升 adoption；必须同时有来源核对、独立 oracle 和真实新生产消费。
+
+### 每个模块的来源闸门
+
+来源优先，并采用用户本轮明确允许的性能/架构适配：维持承诺功能与代表场景画质目标时，可自主调整采样、有限表示、重建和更新频率，不为每个修改重复请求确认。把具体差异、成本收益来源、误差/时域风险写入最终设计和本模块实施结果，模块闭合后集中验证；改变行为就改标Adapted profile，不能继续称完整忠实移植。没有证据不称无损或提速；不为每个小改动增加独立评审阶段。
+
+| 模式 | 允许做什么 | 进入生产前必须具备 |
+| --- | --- | --- |
+| `Faithful algorithm port` | 按固定 donor 逐函数移植算法内核；只适配坐标、颜色、深度、WGSL、绑定和 dispatch | donor revision/license/source map；保留步骤核对；独立 CPU/WGSL 数值 oracle；真实生产 consumer；资源 abort/retry/retire |
+| `Scoped algorithm port` | 只移植 donor 中与本模块匹配的完整阶段，明确排除 donor 宿主框架 | 同上，另加排除项和差异对照；不能把局部移植称成整个上游系统采用 |
+| `Adapted algorithm/profile` | 以已读完的donor内核为起点，按成本与既定画质目标修改采样/表示/重建/频率等行为 | 逐项donor→本地差异、节省工作与新增固定税、适用范围/质量风险；模块集中独立reference与production验证。只保留一条生产实现 |
+| `Reuse existing local owner` | 复用仓库已经存在的 Atmosphere、BRDF、FSR、SSSR、VT、VSM 数学/owner | 当前源码 direct consumer、ABI/lifetime 检查；不复制第二实现 |
+| `Local integration / Original` | 实现 EEngine 独有的 FrameGraph、publication、ABI、receiver 合并、prefix 组织和 glue | 记录无匹配 donor 的具体否决原因；独立数学/生命周期/容量验证；不能用“参考实现”掩盖原创 |
+
+不能靠简化丢身份、层/像素、尾段、缺页/溢出工作、正确写域或提交/退休语义。donor不适配时，先按以上授权比较并修正本模块方案、继续闭合；确需缩功能范围或代表资产有明显质量损失时，再在模块边界报告具体差异和依据，请求调整目标。不能把一般profile变化解释成一律停止实施。
+
+设计中的Cloud半率/500主步/200 km、BSM3×512²/50步、IBL10 Hz、prefix16 MiB/32点、Fog8×8×64均是**初始实施profile**，非最优参数或已验证画质。每个模块收口时据实际结果固定自己的最终数值并更新Cost Card，不保持多候选生产路径。
+
+以下新测试名是**待新增的验证职责**，不是仓库已经存在的命令；现有入口以 `engine/package.json`、`tools/gpu-oracle.mjs` 和 validation runner 为准。增加测试应在模块收口时覆盖独立语义，避免镜像实现的伪测试。
+
+## 3. M1 — 唯一环境成像、来源与 World/View 生命周期
+
+**目标**：不用 Cloud/Fog/BLEND 就能完成一条真实 clear-sky/authored/none→Native/SSSR→EnvironmentResolvedHDR→FSR3/Post。一次替换旧 Sky/Aerial/Authored 成像职责；同时修正来源与光学色域，提供后续模块唯一出口。
+
+**依赖**：当前已存在的 Atmosphere、Native Surface、SSSR、FSR3、World/View 和 command lifecycle。无新功能前置。
+
+**主要源码与连续工作**：
+
+| 位置 | 改造闭包 |
+| --- | --- |
+| `engine/src/scene/Scene.ts`、`engine/src/render/environment/PhysicalEnvironmentState.ts`、`engine/src/index.ts` | 显式天空 source 与独立 solar/air 输入、绝对时间/immutable snapshot seam；只导出真正用户能力，说明修改、错误与生命周期，不预建 Weather 框架 |
+| `PhysicalEnvironmentRuntime.ts`、`PhysicalSkyIblResources.ts`、`WorldRenderState.ts`、`ViewRenderState.ts` | World 管有界 scoped lighting publication、View 选择；修 firstWorldView probe 独占；完整 active/pending/retiring/fence、失败清理、同 encoder 多 View uniform ranges |
+| `shaders/atmosphere/runtime.ts`、`working_color.ts`、新局部 optical helper | 保现有 LUT/sun 数学；Rec.709 optical 基和 Rec.2020 HDR 的正确双向转换；段组合/identity/零距离稳定处理；不重写 Atmosphere LUT 算法 |
+| `FrameProgram.ts/Bindings.ts/Lowering.ts`、`RendererCore.ts`、新 `EnvironmentResolve` owner | 有限 source key、唯一 FinalHDR、早期 opaque facts 与最终 facts 分工；真实 compute resolve，恒等路径裁剪，空几何仍可有 sky |
+| `sssr_intersect.ts`、`SssrRuntime.ts`及其FrameProgram bindings | 本模块已启用空气时，对hit的receiver→hit段复用既有LUT；miss仍取完整sky IBL，不重复空气；在confidence融合前分别处理，清空介质时无额外query。不等M3才纠正clear-air反射 |
+| `PhysicalSkyPass.ts`、`AerialPerspectivePass.ts`、`AuthoredEnvironmentBackgroundPass.ts` | 保可复用数学到 helper 后，删除旧生产成像调用、产品、pipeline preparation/dispose 和失效表示测试；不保双输出开关 |
+| `Fsr3UpscalerRuntime.ts` 及真实 mask消费者 | Final color/facts 入口；T&C 入参接通，无新贡献可常量零；保持既有 FSR donor stages/曝光时序；Radiometry/Bloom 消费新最终色 |
+| 已启用 `SurfelGiRenderer` 环境 binding | 选择同一完整环境 publication；此模块只迁移现有消费者，不改 GI 算法或让 GI 成为完成条件 |
+
+**来源与算法要求**：这是 `Reuse existing local owner` + `Local integration / Original` 的组合模块。直接复用既有 Takram/Bruneton、Filament GGX/DFG、FSR 数学和许可证；source ownership、scoped cache、事务接线和颜色纠正没有匹配 donor，必须作为本地集成单独验证，不能宣称新增完整上游移植。
+
+**模块完成条件**：
+
+* 物理天空、太阳、opaque/SSSR、authored HDR、none/debug 均由同一合法图出图；背景/IBL/SSSR miss 来源一致。authored 下显式太阳/空气行为明确。
+* 旧三个成像 owner 无生产调用；无第二张 EnvironmentBaselineHDR。Clear air 到几何、天空和太阳 disk 的贡献仅计一次。
+* 两 View 的 probe/曝光/history 不串用；scope admission、source change、resize、Scene dispose、device loss、abort/retry 有完整资源处理。一次 World snapshot、每 View 独立选择，不共享被后一个 View 覆写的 uniform。
+* 最终 HDR 的完整写域含天空、零几何和 unlit-only scene；early facts 保持 SSSR 无环，最终 FSR/Post 实际读新输出。
+
+**集中验证**：
+
+* 独立 double 颜色矩阵 oracle：彩色 RGB T 下验证 `M·diag(T)·M^-1`，检出旧的跨基底逐通道乘法；零距离/identity/分段组合/高低 P。
+* 现有 `physical-environment`、`physical-sky-cache`、`frame-program`、`fsr3-frame-lifetime` 中直接受影响语义定点迁移；相关 sky-radiometry、sky-ibl-dfg、native-surface integration GPU例按受影响分支选取，不整类重跑。
+* 真实 clear-sky/夕阳/彩色 opaque/authored/空世界，两相机不同位置与曝光、source切换、abort后retry、resize和device epoch。clear air 新旧差异若来自已证明色域修复，保留旧失败与独立数学依据。
+* 粗成本记录删除的 Sky/Aerial 全屏读写、FinalHDR必要输出、IBL scope更新数与 active/pending/retiring峰值。没有 timestamp 时明确不提供时间结论。
+
+### 2026-11-07 — M1 实施结果
+
+**生产切换**：新增`EnvironmentResolvePass`，替换并删除`PhysicalSkyPass/AerialPerspectivePass/AuthoredEnvironmentBackgroundPass`及其stage/product/prepare/dispose/诊断scope。FrameProgram仅声明`environment-resolved-hdr`，Opaque/SSSR→一次Resolve→FSR3/Radiometry/Bloom/Present。RGB T在Rec.709 optical基作用，非零Reverse-Z一律视为几何，不再按0.0001漏远处像素；infinite Reverse-Z用近面有限点重建ray。
+
+**来源/World/View**：公开`EnvironmentSource`、`source/setSource`、独立`solarEnabled/setSolarEnabled`与绝对`timeSeconds/setTimeSeconds`，snapshot冻结数组/source/time。固定Earth LUT依赖不扩大；每batch一份snapshot/参数，逐View按精确f32 capture anchor选不可变IBL，不使用25m舍入或firstView产品。已有4-entry cache扩为最多4个同批借用scope，全部commit/abort；借用项不得LRU驱逐，五scope在候选创建/编码前拒绝。物理World之间共享同device DFG；authored已有owner/DFG保持原实现。无受光consumer时不生产物理IBL。临时settings/uniform走command-local upload，cached graph late bind曝光/identity/LUT/目标，避免后一View覆盖前一View数值。IBL/fixed LUT按原queue完成fence退休。
+
+**消费者闭合**：SSSR新增同owner的air specialization，在confidence融合前，仅hit用真实receiver→endpoint空气LUT；miss读完整选定IBL，不重复空气。原VNDF/trace/history/filter/composite保持。FSR3增加独立T&C输入，M1明确null=常量零，没有凭空分配全屏mask；reactive/validity沿现有分类。Surfel GI仅迁移到选定IBL/太阳binding，不成为运行前置。零几何通过`ZeroGeometryEnvironment`复用同Resolve/sky motion Seed/FSR/Post与缓存，不伪造Geometry owner；empty→geometry、unlit-only和关闭GI均可出图。
+
+**来源映射**：复用仓库固定Takram/Bruneton atmosphere runtime、SunNode、Filament GGX/DFG、native oct sampling和AMD FSR/SSSR；source/scope/事务、色域纠正及zero-geometry lowering为Local integration。太阳盘compute显式quad差分替fragment fwidth，保角半径/向内smoothstep与photometry；没有重写LUT、多散射、BRDF或上游FSR阶段。既有来源账本同步本轮范围；没有新增完整外部系统adoption声明。
+
+**集中验证**：
+
+- `npm --prefix engine run typecheck`、`npm --prefix engine run build`与新鲜`build:test`；最终结果以下方收尾记录为准。
+- 显式Node：`physical-environment`、`physical-sky-cache`、`atmosphere-lut`、`frame-program`、`fsr3-frame-lifetime`共40项通过，0 skip。覆盖snapshot/非法输入、来源、scope/cache多借用、DFG共享、容量前置、abort/retry、LUT/IBL fence、FrameGraph和真实T&C edge。
+- NVIDIA Turing硬件、Chrome156：`physical-sun-disk`通过11种条件，708 lit pixels/108 edge pixels，最大归一化误差约0.0007253，沿原0.002容差；非零chromatic T、P、空间/地表遮挡/diagnostic均覆盖。
+- `environment-optical`通过：production WGSL对独立double `M·(L+T·M^-1 C)`，彩色T/identity/P；错误跨基逐通道乘法负对照明确失败预期。
+- `ibl-publication`通过：真实physical/authored生产→native采样、精确probe/sun、abort/retry、临时buffer与退休；`physical-sky-motion`通过全mip+diffuse回访逐bit相等（比较3293136 bytes），9个cache revisit均0producer pass。
+- `sssr-algorithm`8组通过（原无介质数学/energy/identity/exposure/abort/rate回归）；M1真实Renderer执行air specialization并实际消费，未宣称独立高精度大气反射图像真值已完成。
+- 新`environment-m1-renderer`真实Renderer：双View不同高度/曝光、无几何physical/authored/none、FSR/直通、编码中止后retry、resize；随后真Box+镜面地面/native material/SSSR（读回103个有效命中，实际执行air hit分支）、日落/source切换、五scope拒绝、device loss/new epoch recovery/重新出图。最终图只有一个Environment/Unified Resolve，零GPU validation error；25帧通过（含设备恢复后的2帧），最终扩展记录以JSON为准。保存PNG并人工检查天空/几何/authored输出，无云雾或透明资格外推。
+
+**原失败与修正**：原日志留`.local/transparency-environment-m1/`。build:test尚在运行/源码更新后提前启动的两次oracle被新鲜度闸门拒绝，为tooling时序，不算GPU失败；新测试最初使用host不支持的assert.throws、缓存后在build-time注入无法触发、WASM/SSSR asset allowPrefix缺项，分别修正oracle并重跑原场景。新增hit覆盖fixture最初检查最后lobe raw但未提供有效coat，得到0hit；补齐镜面地面/coat的真实输入后103个有效hit，未放宽断言或生产数学。综合`native-surface-production`在既有AO `quality`退休参数处失败，发生前GPU errors为空；记为retired ABI test，不恢复旧AO、不宣称该综合oracle通过。实际M1主链由新专用Renderer oracle独立验证。
+
+**架构/成本复核**：一queue、原frame submit；无本帧visible回读、无额外production submit、无BaselineHDR、无Cloud/Fog/BLEND占位。物理Sky+Aerial原两步变一次全屏read/write，消除其中间HDR读写；1080p可避免约8P read+8P write的逻辑访问，是否转为DRAM/时间收益未测。新FinalHDR为8P=15.82MiB；zero-geometry clear输入HDR+depth另12P，生命周期由FrameGraph池管理。每IBL set source+specular完整128²八mip与diffuse约357712B，4cached约1.365MiB，另加pending/retiring；初始LUT约16.164MiB，替换时active+pending另计。DFG32KiB在物理World间共用。最终component timestamp首次LUT+IBL约16.92ms，新probe完整IBL约2.05–2.07ms、命中0producer pass；仅短component测量，**不是Renderer P50/P95或提速证据**，移动相机连续新probe仍可能频繁更新，是本方案明确成本。
+
+**最终收尾身份**：最终`build:test` source SHA256 `6d7912e5b392adff4e3b7934b57bfd30b9f15e6a8acc284d262d51bf54e7c1d3`，六个GPU oracle均以此生产输入身份通过；完整JSON/PNG/Node输出保存在`.local/transparency-environment-m1/`。最终`npm --prefix engine run build`成功；一次默认Windows TEMP下esbuild删除临时文件被拒绝，归类environment/tooling，改为本workspace临时目录后原完整build成功，未改源码或构建算法。Vite既有vendor `node:module` browser-external提示保留。`git diff --check`通过，未创建commit，未进入M2。
+
+**边界**：M1功能/资源闭环已切换并通过以上集中检查。未做大场景全Renderer画质序列/同条件benchmark、跨GPU资格或新启用GI完整场景；M5仍负责最终组合，不把M1数值/画面结果提升为AAA全效果/性能资格。M2未开始；本轮停在其边界。
+
+**稳定边界**：M1 完成即停止，等待 M2 授权。没有天气字段/云纹理占位分配。
+
+## 4. M2 — 完整 GPU-Driven Forward WBOIT 透明
+
+**目标**：在 M1 的晴空、authored 或无环境中，真实 glTF BLEND 从 publication→GPU meshlet→fragment material/light/air→WBOIT→FinalHDR/masks→FSR3 全闭合。该模块不依赖 Weather，不能把光照、VT和时域留待 M3。
+
+**主要源码与连续工作**：
+
+| 位置 | 改造闭包 |
+| --- | --- |
+| `GpuRenderWorld.ts`、`CanonicalMaterial.ts`、`StandardAppearanceGraph.ts`、`gltfMaterials.ts` | 复核 BLEND/alpha/DoubleSided/receivesShadow/透明-only需求；保留 transmission 拒绝；材质分类动态修改与计数同步 |
+| `AppearanceProgramRegistry.ts`、`GpuNativeMaterialScene.ts/Publication.ts`、`NativeMaterialBindings.ts`、render pipeline cache | 引入有限 render descriptor/lease，保 compute 明确类型；透明完整 graph 含 alpha；现有 banks/产品/CXY/纹理身份；所有变体完整 ready 后原子 publication |
+| `NativeRasterWorkPartitions.ts`、`native_raster_partitions.ts`、`NativeVisibilityPass.ts`、`PackedVisibilityPass.ts`、`TemporalOcclusionWork.ts`、hierarchy shader | 保一次 hierarchy；透明在 opaque recovery 后 compact 全部存活 Work；独立 radiance route key；不借被覆写早期 index；双面 cone与LOD exact source cut闭合 |
+| `frame_geometry_vertices`、`surface_geometry_completion`、`native_material.ts`、`native_surface.ts` 的纯数学 helpers、新 transparent raster shader/owner | 硬件插值与合法 dpdx/dpdy→CXY，BRDF/PBR/Coat/Unlit、背面normal；Reverse-Z只读depth；没有VB winner与额外DenseSurface |
+| `virtual_texture.ts`、`VirtualTextureResidency.ts`、`FrameProgramLowering.ts` | fragment合法global feedback；wanted/used/overflow/tail语义；手动depth判断位于副作用之前；最后opaque/transparent/GI/query writer后finalize |
+| `LocalLightWorkGenerator.ts`、`local_light_work.ts`、VSM receiver demand/Lowering | 透明meshlet保守receiver占用与opaque并集，一次light build；透明VSM page footprint在allocation前；保有效coarse/overflow语义 |
+| 新 TransparentRaster/OIT targets、M1 Resolve、FrameProgram/Bindings、FSR runtime | FP32 Accum+R32F Reveal，单采样；`float32-blendable`、2个attachments、20B/sample及完整bindings/limits先协商；两者读layout为unfilterable-float；不需要storage或format-tier feature；无BaselineHDR；真实reactive/T&C/validity，保持opaque depth/motion配对 |
+
+**算法来源**：最终设计§5/§12固定McGuire/Bavoil 2013的2014勘误版式(6)/(9)与Listing 3为数学来源；保留公式中的alpha乘法，明确camera-space米制距离与1/3000统一归一化。具体附件/resolve代码局部移植固定Apache-2.0 Diligent；不采用其color-dependent weight，也不采用已发现饱和的2015示例clip-depth权重。论文文档许可不冒称源码许可，不复制改写论文listing；权重按具名公式实现。FP32格式、零除分支、Rec.2020/pre-exposure、compute resolve、native材料接线为明确适配，不称完整Diligent Tutorial移植。
+
+**完成条件**：
+
+* OPAQUE/MASK原链保持，BLEND不进入winner、主depth、HZB或opaque SSSR。透明only/unlit-only世界、动态alpha、材料publication替换真实显示。
+* 支持现有合法图/纹理/VT/normal/coat与alpha；图变体不随instance数字增长。编译失败/缺能力在publication前显式报告，无暗设FP16或测试专用替代shader。
+* Point/Spot按自身fragment位置不漏灯；Physical Sun有效VSM需求与页采样闭合；透明不投不受支持的彩色阴影。
+* GPU indirect/count/overflow、geometry缺页、previous-HZB恢复、BLEND↔MASK分类切换、VT请求与最后consumer fence都正确。无本帧GPU→CPU排序，无每instance draw。
+* FinalHDR/FSR3真实读OIT结果与masks。无BLEND Scene不分配/清理OIT；有BLEND但本View不可见的固定税如实记录。
+
+**集中验证**：
+
+* CPU严格source-over/排序参考仅验证使用；真实GPU单层alpha=0/很小/0.5/1、HDR/P、Reveal色通道、Reverse-Z近远、背面normal/负尺度、非线性UV/LOD/normal-moment与已知材质数值。用解析 `1-(1-alpha)^N` 和shader附件核对低alpha多层Reveal，覆盖N=1000/alpha=0.0001，不能以“大概肉眼看不见”接受覆盖丢失。额外核对式(9)的alpha乘法、worldToUnit与米制尺度、near/FOV/正交改变时距离语义；距离权重单调/夹值及多层误差独立验证，不能仅证明没NaN。
+* 2/3层彩板、高alpha凹面/交叉片、前后建筑、相机快速移动和透明UV动画；保存WBOIT固有误差热图，不能只assert出图。关键资产不可接受时停在M2纠正整体设计，不保双透明算法。
+* 多纹理/VT压力、tail/eviction/反馈溢出、只透明受局部灯照明、opaque深度很远而透明近处有灯、VSM filter边界与page不足、HZB early reject后recovery。
+* 能力缺 `float32-blendable`、大量uniquePrograms、queue满、candidate编译失败、abort/retry、resize、Scene切换、device loss；透明资源/lease无泄漏，FSR masks非空且实际被使用。
+* 模块集中timestamp/资源账：work分类、route/空draw/PSO、fragment overdraw、MRT blend、final resolve、VT原子量、light-index放大、VSM新需求。比较无BLEND/有BLEND必要增量，不要求净提速。
+
+**稳定边界**：M2完整透明闭合后停止；不提前开发Refraction/Water/Particles或Cloud cache。
+
+### 2026-11-07 — M2 实施结果
+
+**生产切换**：`NativeTransparency`→FP32 Accum/Reveal→唯一`EnvironmentResolvePass`→FinalHDR/最终mask/T&C→FSR3已接通。`GpuNativeMaterialScene/Publication`拥有完整alpha+radiance graph、明确render descriptor/lease和atomic readiness；opaque compute类型保留，BLEND不进opaque execution bins/visibility winner/depth/HZB/SSSR。最终recovery后复用四段GPU compact，没有二次hierarchy/排序/逐instance draw/效果submit。
+
+**共享消费者**：抽出原`native_surface.ts`的lighting/material数学同时给compute和fragment，完整normal/coat/Unlit/native texture/VT路径保留。fragment先取得硬件derivatives，再在VT/material副作用前手动Reverse-Z深度reject。VT使用相同wanted/used/union/append/overflow，去掉workgroup mailbox；finalize移至透明最后writer。LocalLightWork与VSM allocation前均从现有source meshlet AABB生产保守receiver并集，actual-count indirect；无额外light builder。透明-only保留lit需求，AO/SSSR/屏幕GI只认opaque receiver；GI关闭全流程仍成立。
+
+**实际纠正/准入**：实例DoubleSided关闭cone；负尺度winding/tangent沿共享raster。BLEND强制源切面，同时`GpuModelResidency`将含BLEND Product完整group页纳入现有activation固定驻留，包含refine header；仅强制细化而保bootstrap会漏面，已一并修正。初次pool按descriptor容量预规划；后续沿现有growth/abort/fence。128个完整route硬上界（最多1024分区），超出publication拒绝；不宣称大材质库性能资格。`float32-blendable`按adapter/device协商，无能力BLEND在publication前拒绝；两附件20B/sample，读unfilterable-float，无FP16替代或float32-filterable要求。
+
+**来源**：固定Diligent `41fdf49f7a11a2424794f47ae16281a3fef377b7` Apache-2.0 weighted blend/resolve局部glue；原文件、许可、SHA账保存在`engine/tests/oracle/reference/wboit/`。权重数学为修订McGuire/Bavoil式(6)/(9)，不是Diligent颜色权重；distance单位、1/3000、FP32、compute Resolve为明确Adapted。论文文档CC BY-ND不作源码许可，不复制listing。PBR/IBL/VSM/VT沿既有成熟移植本地owner复用，不宣称重移植完整Tutorial。
+
+**集中验证结果**：最终`build:test` source SHA256 `2367906937b1698f4f1964e63a8a0f80336c0b7cdd0441e49f450b04012f95cb`。最终完整JSON、Node/build输出及PNG保存在`.local/transparency-environment-m2/`。57项Node合同、4项M2真实GPU oracle及M1 Renderer回归全部通过；每项GPU结果都对应这个生产输入身份。已完成的验证包含：
+
+- Node forward publication原子ready/半编译禁止commit、instance去重、query fence退休、compile失败/重试、缺feature在buffer前拒绝、route容量、device loss释放；alpha graph与exact source activation不修改provider；FrameProgram实际OIT/FSR产品；旧publication/Scene/Model lifetime/Native灯光合同回归。
+- `transparency-wboit`真实FP32附件：alpha=0/0.0001/0.5/1、1000层低alpha、多HDR层与反序、米/厘米缩放；独立double公式及source-over误差。真实FinalResolve输出[1.5,0.5,0.25]、reactive/T&C约0.5且opaque validity=1。1000层Reveal真实约0.90481818，解析0.90483289，绝对差约1.47e-5。
+- `transparency-partitions`真实最终work输入保原slot，early/recovered选中[0,1,4]，opaque/deferred/stale generation排除；以生产24B arena meshlet stride检查分桶。
+- `transparency-fragment-feedback`真实fragment写65537个不同page和重复wanted/used，完整bitset、union唯一append、65536队列overflow=1；未将overflow当作完整append成功。
+- `transparency-m2-renderer`真实96×64 Renderer：透明-only、lit/太阳/IBL/VSM、native albedo alpha+normal moment+coat、真实VT材质与finalize次序、BLEND↔MASK、动态alpha、单层radiance独立矩阵/Reveal=0.75/opaque depth=0、opaque前reject/后保留、负尺度/双面背视、abort/retry不推进frame、resize、FSR/bypass、无BLEND退休scratch且无OIT。透明近处Point sparse与完整DIRECT溢出路径数值一致。纯太阳遮挡对照中shadowed RGB=0、unshadowed非零，证明透明实际消费VSM；不是只编译或固定白。
+- M1原双View/环境切换/几何SSSR/恢复oracle回归，保既有ownership语义。
+
+**原失败保留与分类**：`.local/transparency-m2-*.json`与WBOIT/feedback日志保留原始失败。实现问题：FrameGraph新mask误用write导致v0未初始化；main hierarchy仍排除Transparent导致零work；VSM/Local receiver pass内上传uniform锁住encoder；分别修正create ownership、main selection和pass外upload。fixture问题：浏览器assert shim无throws、depth copy未覆盖整subresource、重复getMappedRange、constant纹理被合法DCE成常量、live immutable材质修改texture违反既有API、Spark测试kernel未显式注入、DIRECT强制mode与共享lookup尺寸不合；均改合法输入/使用原overflow DIRECT，并保原断言语义。稀疏/DIRECT首次使用连续jitter帧产生约0.1%差，切换bypass固定像素后数值完全一致，未放宽容差。原Native灯光两项依赖隐式AO默认，改为明确directional profile验证既有语义；没有恢复旧AO默认。
+
+**成本与边界**：附件20WH B、最终mask5WH B、透明source几何固定驻留、route空draw、fragment overdraw/PBR/air LUT、tile/page原子并集与灯索引/VSM demand放大是本模块主要增量。采集96×64功能输入的透明raster/Resolve真实timestamp，仅作kernel接通与粗成本观察；没有FPS、正式P50/P95或相对关闭效果提速claim。WBOIT高alpha交叉/强色分离的误差仍是已选算法性质，完整AAA资产误差热图、长时域序列、VT多资产持续eviction/高路由吞吐、跨GPU与组合性能属于M5正式资格；不把本轮未测项目写成通过。
+
+**最终收尾**：`npm --prefix engine run build:test`、完整`npm --prefix engine run build`（含typecheck/Vite/declaration）、上述57项显式Node用例、`transparency-m2-renderer` / `transparency-wboit` / `transparency-fragment-feedback` / `transparency-partitions` / `environment-m1-renderer`全部成功，GPU串行运行。使用workspace TEMP避免既有Windows工具临时目录问题；保留Vite既有vendor node:module提示。文档直接链接核对、`git diff --check`通过。
+
+**画质诚实边界**：HDR压力输入（层alpha 0.35/0.6/0.2，距离10/100/1000m）生产WBOIT RGB约[6.33121,0.08035,0.15853]，有序source-over约[2.8442,0.8254,0.434]，明确存在较大颜色/高光偏差。原始GPU值与误差保存在`wboit-final.json`，独立可查看对照为`wboit-hdr-error.svg`；不能将其数值验证通过表述为与排序透明等价。选定无排序、无节点存储的WBOIT仍只有一套生产实现；这个质量风险必须在M5实际AAA资产评审中判断，不隐瞒、不声称已通过完整高alpha交叉资产验收。正式执行后如关键资产不可接受，须回到设计整体纠正，不能添加长期双算法。
+
+**小输入成本实测**：本机Turing/Chrome156，96×64混合功能场景采到两次native transparent raster约0.0287/0.0300ms，统一Resolve约0.0138/0.0200ms；shared raster partitions各次约0.0274～0.0432ms（scope187包含opaque/recovery/transparent，不能全归透明）。不是同条件benchmark，不外推1080p或复杂大场景，不构成净收益声明。
+
+**稳定边界**：M2生产闭包与本轮集中功能/数值/生命周期检查已完成，停在M3边界。不分配Weather/Cloud/Fog、不开发M3，不创建commit。
+
+## 5. M3 — Weather、Cloud、Solar Transport、动态 IBL 的完整成像
+
+**目标**：World天气→共享density/solar/IBL→opaque/transparent/SSSR→云成像/深度prefix→FinalHDR/FSR，真实动态画面闭合。CloudView、Solar、IBL属于一个大模块一起完成，避免“云出图但光照永远晴空”的中间产品被宣称完成。
+
+**依赖**：M1；推荐M2已完成。若用户独立授权先做M3，必须在无透明图关闭本模块自己的全部消费者，M2后来接入时仍要做实际联合消费；不能以空prefix接口冒称已验证交叉透明。
+
+**主要源码与连续工作**：
+
+| 位置 | 改造闭包 |
+| --- | --- |
+| `Scene.ts`、environment状态/公开入口、World/Renderer batch publication | 确定性绝对时间，authored/procedural weather同字段；两层体积+薄云、高度/密度/风/内容revision，统一sun/坐标；snapshot/abort/retry不推进time |
+| 新World WeatherField/CloudDensity与shaders | 固定Takram noise/weather/profile/remap，2体积层同ray有序区间；明确Y-up映射/units、细节LOD与noise生成生命周期；沿planet曲率求云壳交点，切平面只作field坐标；不建未证明的Coverage MaxMip |
+| 新CloudSolarTransport owner/BSM kernels | 固定3cascade512²/50步初始profile；SVS/front/mean/tau/tail、local2sun/ground3、filter/transition、scope/coverage/revision；为IBL snapshot选择相容BSM；不把地面tau当云内深度 |
+| `PhysicalSkyIblResources.ts`、scoped环境publication、`physical_sky_ibl.ts` | 128²source cloud capture，现有diffuse/GGX/DFG；10Hz确定性lighting时刻；全方向全mipgeneration原子发布；突变更新；scope与双View容量、峰值、退休 |
+| 新View CloudIntegrator/History、FrameProgram | half-rate current rays、完整bounded march、解析step积分/early stop、风motion/rejection/clamp；背景光学不预混opaque HDR；current/deep区与history明确分工 |
+| 新deep-prefix atlas与demand、Transparent shader、M1Resolve | GPU透明bounds→demand rays→初始16MiB/32checkpoints/完整raypages；cloud既有march顺写prefix；partial-cell reconstruction；miss由同内核完整查询，不丢层/尾段；分别验证满容量时Fmiss×query成本，不能以有界或罕见代替性能结论 |
+| `native_surface_lighting`、transparent light、`sssr_intersect`/`SssrRuntime`、启用GI时原solar/environment消费者 | 所有solar读同源BSM、所有IBL读同完整publication；SSSR hit用真实receiver→hit transport，miss不重复云sky；GI保持可选，只迁移既有消费 |
+| optical helpers/UnifiedResolve/FSR final facts | 空气与cloud联合段系数；sun disk正确遮挡；cloud evidence→finalmasks；不恢复旧Sky/Aerial，也不新增整帧TAA |
+
+**算法闭包与允许适配**：Cloud density/lighting/BSM以 `Faithful kernel port` 为起点，整体为明确选定的 `Adapted profile`；按design§6/§12先保留density、phase8octave、sun2/ground3、powder/skygradient、BSM local-offset/tail、完整光程与camera-in-layer边界。Cloud temporal移植具名variance clip/基础reprojection，再记录half-grid spatial/wind/depth/snapshot差异，不从效果名自行发明内核。联合空气系数、无banding跳步、deep-prefix、World/View publication属于本地设计，prefix没有直接匹配donor，理由在design§7。后续为性能可按§2化简并验证，行为变化改标Adapted；不能假称完整CloudsEffect/high preset移植，也不因一般profile变化自动停工。
+
+**完成条件**：
+
+* 晴空/多云/厚云/两层/薄云、云前云后建筑、层内相机、日夜和风动均真实可调出图；云关闭没有Cloud/BSM/IBL动态更新工作。
+* 地面和透明直射读CloudSolarTransport×几何VSM；云内部深度截取和近太阳查询真实非零，不能固定tau或晴空常量。
+* dynamic cloud IBL被Surface/Transparent/SSSR miss/可选GI消费；低频更新有明确age、快照和scope，更新帧完整，曝光不串View。太阳disk未双入IBL。
+* 透明位于云前/云内/云后均有真实depth查询；atlas命中、page满miss、partialcell、层间gap、天空/opaque终点完整；当前demand区域不把旧backgroundhistory与currentprefix混接。
+* SSSR命中反射线段跨云/空气正确，miss使用独立cloud IBL，不读取foggedcameraHDR或本帧FinalHDR造成环。
+* history/IBL/BSM在abort/retry/resize/cut/source切换/device loss/多View上完整，容量包括active+pending+retiring，GPU作业仍在原submit。
+
+**集中验证**：
+
+* 固定noise/field的CPUdouble或高步数离线reference→productionWGSL：density/remap/重叠层、phase、sun/ground光程、单步积分、earlystop、最大步数尾段；不能只有截图。
+* BSM每个receiver深度对direct长太阳光程oracle，覆盖空云、多空洞、上下分离层、低太阳角、cascade边界/tail、云内点；偏差属于表示近似还是移植bug分开保存。
+* opticalprefix的identity、T单调、节点/节点内query、同ray不同z、空气×云重叠、低率边缘，atlas强制小容量触发真实miss且图像完整。miss不是测试专用fallback。
+* clear-to-cloud天气过渡、风动/相机旋转/平移、cut、地平线银边、云内透明与高alpha叠层、镜面SSSR/cloud IBL、双View不同位置/曝光。画质对10Hz滞后和WBOIT误差分别判定。
+* 粗成本收口：密度/shape/detail、sun/ground样本、CloudGPU、BSMGPU、IBL更新帧/摊销、prefix命中/直接查询尾部、SSSRtransport、history/resolve与峰值。分别代入prefix/BSM0/50/100%收益；理想也不赚钱的优化在此模块删除。prefix满时过多fragment重复march、镜面长ray或BSM/IBL更新尖峰不可接受时，在M3内重定profile/存储调度并验证，不能留给M5，也不能丢光程或缩测试场景。
+
+**稳定边界**：完整Cloud闭合后停止；不顺手增加雨雪粒子、水体或全球天气模拟。
+
+## 6. M4 — Fog、Local Media 与按需体积光照
+
+**目标**：Global/Local Fog、彩色RGBextinction/scattering、局部volume变化与按需太阳/Point/Spot散射全部进入现有Cloud/Transparent/SSSR光学链，无第二套雾后处理或重复空气。
+
+**依赖**：M1/M3；联合透明验收需要M2。真实复用同一LightDatabase/receiver builder、BSM、VSM和Resolve。GI关闭仍完整。
+
+**主要源码与连续工作**：
+
+| 位置 | 改造闭包 |
+| --- | --- |
+| `Scene.ts::SceneVolumetrics`、`GPUVolumetrics.ts`、`GPUSceneEnvironmentContext.ts`、public types | add/update/remove/transform/particle/density版本；不再只靠add触发upload；保RGBsigma/g/单位、缩放、fade、逆矩阵和GPUrecordABI；显式拒绝非法值/超容量 |
+| 新Fog coefficients/columnprefix owner与shaders | pure-height解析tau/固定源项求积；复杂Fog8×8screen/64depth初始profile；先生产不依赖light的介质/activecells→共享receiver→light/VSM ready→qRGB/sigmaRGB与columnprefix；真实rayds、解析积分、partialcell、尾段，不能形成Fog→light→同一Fog图环 |
+| LocalLightWork receiver domains、VSM demand、CloudSolar | 活跃Fogcells并入共享lightoccupancy；体积自身位置的phase/light/有效shadow；保留sun/sky/local源项分离，不取opaque受光点列表 |
+| CloudIntegrator/deep-prefix、optical helper、Transparent/SSSR segment | 重叠点合并系数；cloud march采Fog系数而非已积分prefix；fragment读同源combinedprefix/按段query；SSSR用反射方向重求phase/source，不复用camera q；保多volume不同g，网格外查询worldvolumes而非clamp/漏雾 |
+| Foghistory、World/View/FrameProgram/Resolve/FSR | view-owned coefficient/sourcehistory的reprojection/rejection，volume/light变化invalidate；最终cloud/fog/transparentfacts，pureheight不付3Dlighting成本 |
+
+**来源要求**：Fog 的系数→column analytic integration 是 `Scoped algorithm port`，固定 Godot revision 的对应阶段为移植点；不复制 RD/Vulkan 宿主、scalar extinction 假设或 view-Z 距离近似，RGB 与斜射线是明确 Adapt。空气 LUT 等效系数、Fog/Cloud 叠加、EEngine prefix/publication 是 `Local integration / Original`，必须做独立数学验证，不能以“参考 Godot”代替。
+
+**完成条件**：
+
+* 普通高度雾、局部彩雾、overlap、多灯光束、云影/几何阴影雾均真实成像；无local/shadowlighting时不注入不必要灯光网格。
+* 透明在雾前/雾内/雾后正确，近透明不被opaque远深度雾化；云层重叠Fog不重复空气；Cloudprefix/currentbackground/partialcell一致。
+* 修改/移除volume立即对应GPU变化；不依赖Renderer renderDelta推进物理天气；mono/多View、相机在体内、极大/很薄volume与容量边界明确。
+* 启停Fog不改变opaque depth/SSSRgeometry/材质语义；SSSR反射穿局部雾按其反射路径衰减；最终FSR响应可用。
+
+**集中验证**：
+
+* homogeneous RGBslab解析解、heighttau水平极限、零extinction/薄段、两重叠介质联合解、partialcell、真实斜射线长度及色域；productionGPUproducer→transparent/resolveconsumer，不只测CPUpack。g非零/不同g混合时，用camera与反射两方向、网格内/外同点检出错误q复用。
+* 一束太阳/Point/Spot、带几何VSM与云BSM的Fog、opaque深度不占用但有Fog的cell、灯/volume移动与版本更新，DIRECToverflow完整性。
+* 浓雾+厚云+BLEND+SSSR镜面、风/相机/volume运动、historyreject和局部闪光、cut/resize/abort/retry/deviceepoch、两个View不同froxeldomain。
+* 粗成本：activecells/volumeoverlap/lightcandidates、注入/积分/temporal、prefix读写、Cloud读取系数的增量、SSSRsegment、63.28MiB基础coeff+prefix及history/in-flight同时峰值；pureheight与复杂Fog必要ADD分别报告。
+
+**稳定边界**：Fog模块闭合后停止，等待M5；不扩展复杂烟流体模拟或粒子双计贡献。
+
+## 7. M5 — 联合真实场景、架构终检与整体性能优化
+
+**目标**：所有生产模块已能独立出图和组合后，集中判断实际画质、资源工作集、总GPU成本与改进机会。这个单元不是补M2漏灯/M3假光照/M4漏volume更新的兜底。
+
+**输入**：M1～M4实际源码、独立数值结果和失败记录、同一新鲜build。最终矩阵按[VALIDATION](../VALIDATION.md)执行；不要求每个早期模块先做全部全Renderer资格。
+
+| 组合 | 实际场景与画质重点 | 成本/生命周期重点 |
+| --- | --- | --- |
+| 无透明/无新增介质 | 现有opaque/MASK、clear sky/authored、SSSR、FSR | 最短拓扑、删除旧全屏链、无OIT/Fog/Cloud资源 |
+| 透明独立 | glTF单层/多层/凹面、HDR emission、VT、多材质大量实例 | F/route/PSO、MRT、feedback、light与VSM需求 |
+| Weather独立 | 晴/多云/厚云/两层/地平线、风、太阳变化 | density/sun/ground、BSM、IBL尖峰/摊销、history |
+| Fog独立 | 高度雾/彩色局部雾/光束、volume移动 | cells、lightindex、shadowpage、coeff/prefix |
+| 联合常见 | 近透明/远云、晨雾建筑、镜面云、风和相机一起移动 | 重复density、FinalResolve带宽、FSR响应、曝光 |
+| 联合压力 | 云内/云后整屏多层BLEND、浓彩雾、SSSR长路径、高材料多灯 | prefix满/完整miss、fragmentoverdraw、DIRECT/页压力、峰值与有界长尾 |
+| 多View/资源变化 | 同Scene不同位置/曝光、不同Scene、render-scale/resize、streaming缺页、device loss | scopes/旧epoch/retire、统一snapshot、abort/retry、在途峰值 |
+
+最终必须有动态帧序列，不能只取静帧；用固定相机路径、天气时间/风、材质/光源、分辨率、feature/质量、曝光与热状态比较。GPU timestamps不可用时报告可获得工作量与限制，不从CPU耗时/利用率编造GPU毫秒。保存P50/P95（必要时P99）、更新帧峰值、CPU编码/PSO尾部、整帧与各owner时间、资源active/pending/retiring工作集和OS实际驻留。
+
+优化优先次序：删除重复生产/全屏读写→减少真实无效ray/fragment/light工作→有依据的算法/profile化简与缓存/低频更新break-even→调度/绑定及局部微优化。保持承诺功能、完整工作和生命周期；按§2允许小幅画质取舍，具体记录并集中验证，不将原profile或逐行donor永久冻结。不能为benchmark降低最终场景。既有未受影响结果不重复重跑；修改影响哪个owner就回到哪个模块局部修正和相关验证。
+
+**最终完成条件**：所有已承诺功能、能力/容量/生命周期和联合画质通过；原失败、修复与未运行项如实记录；无第二条透明/环境生产owner、空consumer、无用永久资源、同帧CPUvisible控制或独立submit。性能结论只在同条件数据支持范围内表述；4GB设备按真实工作集/profile报告，不作复杂大场景全效果承诺。
+
+## 8. 授权、交付与当前状态
+
+设计审查阶段交付[最终设计](../design/transparency-environment-final-design.md)和本计划；随后用户单独授权M1。当前M1已实施且集中验证，M2～M5仍待授权；未创建commit。开始后在对应模块下追加日期、真实改造范围、实际验证、失败分类/修正和未运行原因，不再新建重复progress/status文档。
+
+下一次用户授权从M2开始；若用户指定其它模块，按本节依赖说明明确可独立闭包和需要先满足的实际产品，不以旧V5性能资格或GI为启动条件。每个大模块完成即停在下一模块边界，等待连续授权。

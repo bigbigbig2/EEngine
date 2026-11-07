@@ -18,6 +18,27 @@ const SKY_MIP_COUNT = 8;
 const DFG_RESOLUTION = 64;
 const FILTER_SAMPLES = 128;
 const SKY_CACHE_CAPACITY = 4;
+const dfgByDevice = new WeakMap<
+  GPUDevice,
+  {
+    texture: GPUTexture;
+    view: GPUTextureView;
+    users: number;
+    ready: boolean;
+    recorded: WeakSet<GPUCommandEncoder>;
+  }
+>();
+
+export type PhysicalSkyIblSelection = Readonly<{
+  views: Readonly<{
+    radiance: GPUTextureView;
+    specular: GPUTextureView;
+    diffuse: GPUTextureView;
+    dfg: GPUTextureView;
+  }>;
+  specularTexture: GPUTexture;
+  sampler: GPUSampler;
+}>;
 
 type SkySet = {
   readonly key: string;
@@ -56,17 +77,17 @@ export class PhysicalSkyIblResources {
   private readonly dfgTexture: GPUTexture;
   private readonly dfgView: GPUTextureView;
   private active: SkySet | null = null;
-  private pending: SkySet | null = null;
+  private readonly pending: SkySet[] = [];
   private readonly cached: SkySet[] = [];
   private readonly retired = new Set<SkySet>();
-  private dfgReady = false;
+  private readonly dfg: NonNullable<ReturnType<typeof dfgByDevice.get>>;
   private destroyed = false;
 
   get ready(): boolean {
-    return this.active !== null || this.pending !== null;
+    return this.active !== null || this.pending.length > 0;
   }
   get hasPending(): boolean {
-    return this.pending !== null;
+    return this.pending.length > 0;
   }
 
   constructor(private readonly device: GPUDevice) {
@@ -106,13 +127,21 @@ export class PhysicalSkyIblResources {
       ENVIRONMENT_PREFILTER_WGSL,
       "convolve_diffuse"
     );
-    this.dfgTexture = device.createTexture({
-      label: "PhysicalSkyIBL/DFG",
-      size: [DFG_RESOLUTION, DFG_RESOLUTION],
-      format: "rgba16float",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
-    this.dfgView = this.dfgTexture.createView();
+    let dfg = dfgByDevice.get(device);
+    if (!dfg) {
+      const texture = device.createTexture({
+        label: "PhysicalSkyIBL/DFG",
+        size: [DFG_RESOLUTION, DFG_RESOLUTION],
+        format: "rgba16float",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+      });
+      dfg = { texture, view: texture.createView(), users: 0, ready: false, recorded: new WeakSet() };
+      dfgByDevice.set(device, dfg);
+    }
+    dfg.users++;
+    this.dfg = dfg;
+    this.dfgTexture = dfg.texture;
+    this.dfgView = dfg.view;
   }
 
   get views(): Readonly<{
@@ -121,7 +150,7 @@ export class PhysicalSkyIblResources {
     diffuse: GPUTextureView;
     dfg: GPUTextureView;
   }> {
-    const selected = this.pending ?? this.active;
+    const selected = this.pending.at(-1) ?? this.active;
     if (selected === null) throw new Error("Physical sky IBL has no recorded generation");
     return Object.freeze({
       radiance: selected.radiance,
@@ -131,7 +160,7 @@ export class PhysicalSkyIblResources {
     });
   }
   get specularTexture(): GPUTexture {
-    const selected = this.pending ?? this.active;
+    const selected = this.pending.at(-1) ?? this.active;
     if (!selected) throw new Error("Physical sky IBL has no recorded generation");
     return selected.filtered;
   }
@@ -142,12 +171,9 @@ export class PhysicalSkyIblResources {
     lutSampler: GPUSampler,
     snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
     cameraPosition: readonly [number, number, number]
-  ): void {
+  ): PhysicalSkyIblSelection {
     if (this.destroyed) {
       throw new Error("Physical sky IBL resources are destroyed");
-    }
-    if (this.pending !== null) {
-      throw new Error("Physical sky IBL generation is already pending");
     }
     const probeData = new Float32Array([
       ...snapshot.sunDirectionWorld,
@@ -159,7 +185,7 @@ export class PhysicalSkyIblResources {
     // LUT resource identity also separates pending replacements and device epochs.
     const key = `${snapshot.lutGeneration}:${new Uint32Array(probeData.buffer).join(",")}`;
     const lutViews = [luts.transmittance, luts.scattering, luts.higherOrderScattering];
-    const existing = this.cached.find(
+    const existing = [...this.pending, ...this.cached].find(
       (set) =>
         set.key === key &&
         set.lutSampler === lutSampler &&
@@ -168,11 +194,19 @@ export class PhysicalSkyIblResources {
     if (existing !== undefined) {
       // Immutable completed-or-queue-ordered output: no upload or dispatch.
       // Record alone does not change LRU order or the active publication.
-      this.pending = existing;
-      return;
+      if (!this.pending.includes(existing)) {
+        if (this.pending.length >= SKY_CACHE_CAPACITY) {
+          throw new RangeError("Physical sky batch exceeds four admitted probe scopes");
+        }
+        this.pending.push(existing);
+      }
+      return this.selection(existing);
+    }
+    if (this.pending.length >= SKY_CACHE_CAPACITY) {
+      throw new RangeError("Physical sky batch exceeds four admitted probe scopes");
     }
     const set = this.createSet(key, lutViews, lutSampler);
-    this.pending = set;
+    this.pending.push(set);
     const uniform = (label: string, data: Float32Array | Uint32Array): GPUBuffer => {
       const buffer = this.device.createBuffer({
         label,
@@ -263,45 +297,52 @@ export class PhysicalSkyIblResources {
         SKY_RESOLUTION >> mip
       );
     }
-    if (!this.dfgReady) {
+    if (!this.dfg.ready && !this.dfg.recorded.has(encoder)) {
       dispatch("PhysicalSkyIBL/DFG", this.dfgPipeline, [this.dfgView], DFG_RESOLUTION);
+      this.dfg.recorded.add(encoder);
     }
+    return this.selection(set);
   }
 
   commit(done: Promise<unknown>): void {
-    if (this.pending === null) {
+    if (this.pending.length === 0) {
       throw new Error("Physical sky IBL has no pending generation");
     }
-    const selected = this.pending;
-    const previousIndex = this.cached.indexOf(selected);
-    if (previousIndex >= 0) {
-      this.cached.splice(previousIndex, 1);
+    const selected = this.pending.at(-1)!;
+    const borrowed = this.pending.splice(0);
+    for (const set of borrowed) {
+      const previousIndex = this.cached.indexOf(set);
+      if (previousIndex >= 0) {
+        this.cached.splice(previousIndex, 1);
+      }
+      this.cached.push(set);
     }
-    this.cached.push(selected);
     this.active = selected;
-    this.pending = null;
-    this.dfgReady = true;
-    // A LUT replacement retires the prior LUT resources on this fence. Cached
-    // probes must not retain bindings to those destroyed source textures.
+    this.dfg.ready = true;
     const evicted: SkySet[] = [];
     for (let index = this.cached.length - 1; index >= 0; index--) {
       const cached = this.cached[index]!;
       if (
-        cached.lutSampler !== selected.lutSampler ||
-        cached.lutViews.some((view, lane) => view !== selected.lutViews[lane])
+        !borrowed.includes(cached) &&
+        (cached.lutSampler !== selected.lutSampler ||
+          cached.lutViews.some((view, lane) => view !== selected.lutViews[lane]))
       ) {
         evicted.push(...this.cached.splice(index, 1));
       }
     }
-    if (this.cached.length > SKY_CACHE_CAPACITY) {
-      evicted.push(this.cached.shift()!);
+    while (this.cached.length > SKY_CACHE_CAPACITY) {
+      const index = this.cached.findIndex((set) => !borrowed.includes(set));
+      if (index < 0) {
+        throw new Error("Physical sky batch capacity was not admitted");
+      }
+      evicted.push(...this.cached.splice(index, 1));
     }
     for (const set of evicted) {
       this.retired.add(set);
     }
     // This submission follows all earlier uses on the same queue. Its completion
     // covers the evicted probe even when another frame still sampled it.
-    const temporary = selected.temporary.splice(0);
+    const temporary = borrowed.flatMap((set) => set.temporary.splice(0));
     const release = (): void => {
       for (const set of evicted) {
         this.retired.delete(set);
@@ -313,17 +354,18 @@ export class PhysicalSkyIblResources {
   }
 
   abort(): void {
-    if (this.pending === null) {
+    if (this.pending.length === 0) {
       throw new Error("Physical sky IBL has no pending generation");
     }
-    if (!this.cached.includes(this.pending)) {
-      this.destroySet(this.pending);
+    for (const set of this.pending.splice(0)) {
+      if (!this.cached.includes(set)) {
+        this.destroySet(set);
+      }
     }
-    this.pending = null;
   }
 
   abortIfPending(): void {
-    if (this.pending !== null) this.abort();
+    if (this.pending.length > 0) this.abort();
   }
 
   destroy(): void {
@@ -331,16 +373,31 @@ export class PhysicalSkyIblResources {
       return;
     }
     this.destroyed = true;
-    if (this.pending !== null && !this.cached.includes(this.pending)) {
-      this.destroySet(this.pending);
-    }
+    this.abortIfPending();
     this.cached.forEach((set) => this.destroySet(set));
     this.retired.forEach((set) => this.destroySet(set));
-    this.pending = null;
+    this.pending.length = 0;
     this.active = null;
     this.cached.length = 0;
     this.retired.clear();
-    this.dfgTexture.destroy();
+    this.dfg.users--;
+    if (this.dfg.users === 0) {
+      this.dfgTexture.destroy();
+      dfgByDevice.delete(this.device);
+    }
+  }
+
+  private selection(set: SkySet): PhysicalSkyIblSelection {
+    return Object.freeze({
+      views: Object.freeze({
+        radiance: set.radiance,
+        specular: set.specular,
+        diffuse: set.diffuse,
+        dfg: this.dfgView
+      }),
+      specularTexture: set.filtered,
+      sampler: this.sampler
+    });
   }
 
   private createSet(key: string, lutViews: readonly GPUTextureView[], lutSampler: GPUSampler): SkySet {

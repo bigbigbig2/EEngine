@@ -177,3 +177,39 @@ test("destroy includes cached, pending and fence-retired probes exactly once", a
   assert.ok(f.textures.every((texture) => texture.destroyCalls === 1));
   assert.throws(() => f.record([0, 0, 0]), /destroyed/);
 });
+
+
+test("same-command probes retain independent immutable products and capacity rejects before allocation", async () => {
+  const f = await fixture();
+  f.record([0, 0, 0]);
+  const first = f.owner.views;
+  f.record([1, 0, 0]);
+  const second = f.owner.views;
+  assert.notEqual(first.specular, second.specular);
+  assert.notEqual(first.diffuse, second.diffuse);
+  f.record([2, 0, 0]);
+  f.record([3, 0, 0]);
+  const allocated = f.textures.length;
+  assert.throws(() => f.record([4, 0, 0]), /four admitted/);
+  assert.equal(f.textures.length, allocated);
+  f.owner.abort();
+  assert.equal(f.owner.ready, false);
+  for (const x of [0, 1, 2, 3]) f.record([x, 0, 0]);
+  f.owner.commit(Promise.resolve());
+  const passes = f.passes.length;
+  for (const x of [0, 1, 2, 3]) f.record([x, 0, 0]);
+  assert.equal(f.passes.length, passes);
+  f.owner.commit(Promise.resolve());
+  f.owner.destroy();
+});
+
+
+test("DFG is shared per device and remains alive while another world owns it", async () => {
+  const f = await fixture();
+  const second = new PhysicalSkyIblResources(f.owner.device);
+  await second.preparePipelines();
+  f.record([0,0,0]); f.owner.commit(Promise.resolve());
+  const dfg = f.owner.views.dfg.texture;
+  f.owner.destroy(); assert.equal(dfg.destroyed, false);
+  second.destroy(); assert.equal(dfg.destroyCalls, 1);
+});

@@ -498,7 +498,7 @@ export class PackedVisibilityPass {
       job.hierarchyView,
       {
         coneEnabled: job.coneEnabled,
-        excludedInstanceFlags: GPU_INSTANCE_FLAGS.Transparent,
+        excludedInstanceFlags: 0,
         // A changing refine cut cannot safely reject against the previous cut
         // without Nyx's disocclusion recovery pass. Current-HZB recheck stays live.
         previousHzb: job.virtualGeometry === undefined ? job.previousHzb : null,

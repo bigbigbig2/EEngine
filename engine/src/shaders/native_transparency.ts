@@ -1,0 +1,188 @@
+import type { NativeMaterialProgram } from "./native_material.js";
+import { nativeVisibilityShader } from "./native_visibility.js";
+import { nativeSurfaceBindingGroups, nativeSurfaceShadingWgsl } from "./native_surface.js";
+import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
+import { OPTICAL_TRANSPORT_WGSL } from "./working_color.js";
+import { ATMOSPHERE_RUNTIME_WGSL } from "./atmosphere/runtime.js";
+import { VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL } from "./virtual_texture.js";
+import type { VsmFilterMode } from "../gpu/GpuVsmFilterAbi.js";
+import type { AppearanceRenderDescriptor } from "../gpu/AppearanceProgramRegistry.js";
+
+/** McGuire/Bavoil corrected 2014 paper, equations (6)/(9). Mathematical
+ * expression, not copied listing code. worldToUnit converts world units to km. */
+export const NATIVE_OIT_WEIGHT_WGSL = /* wgsl */ `
+fn native_oit_weight(alpha: f32, camera_z: f32, world_to_unit: f32) -> f32 {
+  let meters = abs(camera_z) * world_to_unit * 1000.0;
+  let distance = meters / 200.0;
+  let squared = distance * distance;
+  return alpha * clamp(0.03 / (1e-5 + squared * squared), 1e-2, 3e3) / 3e3;
+}
+`;
+
+/** DiligentSamples 41fdf49f, Tutorial29_OIT (Apache-2.0): adapted additive
+ * accumulation + multiplicative reveal blend. Weight is the named paper profile;
+ * FP32 attachments preserve low-alpha coverage. See docs/porting/renderer.md. */
+export const NATIVE_OIT_TARGETS: readonly GPUColorTargetState[] = [
+  {
+    format: "rgba32float",
+    blend: {
+      color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+    },
+  },
+  {
+    format: "r32float",
+    blend: {
+      color: { srcFactor: "zero", dstFactor: "one-minus-src", operation: "add" },
+      alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+    },
+  },
+];
+
+export function nativeTransparencyDescriptor(
+  program: NativeMaterialProgram,
+  materialLayout: readonly GPUBindGroupLayoutEntry[],
+  profile: { unlit: boolean; physical: boolean; productGeometry: boolean; vsmFilter: VsmFilterMode },
+): AppearanceRenderDescriptor {
+  const shading = {
+    compact: false,
+    productGeometry: profile.productGeometry,
+    unlit: profile.unlit,
+    reactive: false,
+    finalPixel: false,
+    vsmFilter: profile.vsmFilter,
+    physicalSun: profile.physical && !profile.unlit,
+    ambientOcclusion: "off" as const,
+    reflections: "off" as const,
+    costSlice: "G" as const,
+  };
+  // Explicit forward specialization reuses eager Sun and complete material math,
+  // without compute diagnostic, screen AO/GI, SSSR or temporal side effects.
+  const shared = nativeSurfaceShadingWgsl(program, { ...shading, forward: true });
+  const layout = nativeSurfaceBindingGroups([], shading)[1]!.map((entry) => ({
+    ...entry,
+    visibility: GPUShaderStage.FRAGMENT,
+    ...(entry.buffer?.type === "storage"
+      ? { buffer: { ...entry.buffer, type: "read-only-storage" as const } }
+      : {}),
+  }));
+  const physicalBindings: GPUBindGroupLayoutEntry[] = profile.physical
+    ? [
+        ...[14, 18, 19].map((binding) => ({
+          binding,
+          visibility: 2,
+          texture: {
+            sampleType: "float" as const,
+            viewDimension: binding === 14 ? ("2d" as const) : ("3d" as const),
+          },
+        })),
+        { binding: 20, visibility: 2, sampler: { type: "filtering" } },
+        ...(profile.unlit ? [{ binding: 12, visibility: 2, buffer: { type: "uniform" as const } }] : []),
+      ]
+    : [];
+  const scalar = (name: string, fallback: string): string =>
+    program.outputs[name] ? `values[${program.outputs[name]![0]}u]` : fallback;
+  const shader = nativeVisibilityShader(program, materialLayout, {
+    partitioned: true,
+    productGeometry: profile.productGeometry,
+    forward: {
+      lit: !profile.unlit,
+      feedback: !!program.virtualTextures,
+      lightingLayout: [...layout, ...physicalBindings],
+      geometryLayout: [
+        { binding: 13, visibility: 2, texture: { sampleType: "depth" } },
+        { binding: 14, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
+      ],
+      declarations: /* wgsl */ `
+struct NativeForwardSettings { camera_position_exposure: vec4f, view_matrix: mat4x4f }
+var<private> settings: NativeForwardSettings;
+@group(0) @binding(13) var opaque_depth: texture_depth_2d;
+@group(0) @binding(14) var<uniform> forward_parameters: vec4f; // P, km/world, frame, diagnostic
+${
+  profile.physical
+    ? `
+${profile.unlit ? ATMOSPHERE_RUNTIME_WGSL + "@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;" : ""}
+@group(1) @binding(14) var air_transmittance: texture_2d<f32>;
+@group(1) @binding(18) var air_scattering: texture_3d<f32>;
+@group(1) @binding(19) var air_higher: texture_3d<f32>;
+@group(1) @binding(20) var air_sampler: sampler;
+`
+    : ""
+}
+${shared.lighting}
+${NATIVE_DIFFUSE_AO_WGSL}
+${OPTICAL_TRANSPORT_WGSL}
+${program.virtualTextures ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
+${NATIVE_OIT_WEIGHT_WGSL}
+fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
+  let squared = dot(value, value);
+  if squared > 1e-20 { return value * inverseSqrt(squared); }
+  return fallback;
+}
+struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32 }
+`,
+      body: /* wgsl */ `
+  // All C/X/Y derivatives above precede discard. Reject occluded fragments
+  // before evaluating material/VT, since writable feedback disables early-Z.
+  let pixel = vec2u(fragment.position.xy);
+  if fragment.position.z <= textureLoad(opaque_depth, vec2i(pixel), 0) { discard; }
+  settings.camera_position_exposure = vec4f(view.camera_position.xyz, forward_parameters.x);
+  settings.view_matrix = view.view_matrix;
+  let values = native_material_evaluate(entry.constant_base, inputs);
+  let alpha = clamp(${scalar("alpha", "1.0")}, 0.0, 1.0);
+  if alpha == 0.0 { discard; }
+  let position = fragment.world_position.xyz;
+  ${
+    profile.unlit
+      ? ""
+      : `
+  let basis = mat3x3f(tangent, cross(normal, tangent) * fragment.tangent.w, normal);
+  let resolved_position = position;
+  let resolved = NativeForwardReceiver(fragment.flags);
+  let corners = NativeForwardPlane(vec4f(geometric, 0.0));
+  var sun_visibility = 1.0;
+  ${
+    profile.physical
+      ? `if (fragment.flags & 4u) != 0u {
+    var incident: GpuPrimitiveTypeTable;
+    incident.direction = normalize(native_physical_sun.sun_direction_world);
+    incident.color = vec3f(1.0);
+    sun_visibility = vsm_sample_directional(position, geometric, incident, pixel);
+  }`
+      : ""
+  }
+  `
+  }
+${shared.material}
+  var radiance = eengine_linear_rec709_to_rec2020(color) * forward_parameters.x;
+  ${
+    profile.physical
+      ? `if native_physical_sun.aerial_disabled == 0u &&
+      (native_physical_sun.diagnostic_mode == 0u || native_physical_sun.diagnostic_mode == 5u) {
+    let transport = atmosphere_to_point(
+      atmosphere_world_to_planet(view.camera_position.xyz, native_physical_sun.world_to_unit),
+      atmosphere_world_to_planet(position, native_physical_sun.world_to_unit),
+      normalize(native_physical_sun.sun_direction_world), air_transmittance, air_scattering, air_higher, air_sampler);
+    radiance = eengine_apply_optical_transport(radiance,
+      transport.inscattering * native_physical_sun.sky_luminance_scale * forward_parameters.x, transport.transmittance);
+  }`
+      : ""
+  }
+  let weight = native_oit_weight(alpha, (view.view_matrix * vec4f(position, 1.0)).z, forward_parameters.y);
+  return NativeOitOutput(vec4f(radiance * alpha, alpha) * weight, alpha);
+`,
+    },
+  });
+  return {
+    source:
+      shader.source +
+      `
+struct NativeForwardReceiver { flags: u32 }
+struct NativeForwardPlane { world_plane: vec4f }
+`,
+    groups: shader.groups,
+    vertexEntryPoint: shader.vertexEntryPoint,
+    fragmentEntryPoint: shader.fragmentEntryPoint,
+    targets: NATIVE_OIT_TARGETS,
+  };
+}

@@ -1,0 +1,16 @@
+{
+  "upstream": "https://github.com/DiligentGraphics/DiligentSamples",
+  "revision": "41fdf49f7a11a2424794f47ae16281a3fef377b7",
+  "license": "Apache-2.0",
+  "files": {
+    "License.txt": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9",
+    "weighted_blend.psh": "d4ee38671ac562d6cb62de0ac39dde42098bb69e2e5c69c036a7bf1d041b42fc",
+    "weighted_resolve.psh": "9dd45e475056be24a77acc32e1a7be08758d9c56f40016caa405579b4a90f251"
+  },
+  "scope": "Adapted blend/resolve glue only; weight math from McGuire/Bavoil corrected 2014 equations (6)/(9); native shading reused locally",
+  "paper": {
+    "url": "https://jcgt.org/published/0002/02/09/paper.pdf",
+    "sha256": "3472477725e1f84e604f0c91e53c03e20b7158a07576aa26f38668189f858c32",
+    "license": "CC BY-ND 3.0 (document only); formulas implemented, no copied listing"
+  }
+}

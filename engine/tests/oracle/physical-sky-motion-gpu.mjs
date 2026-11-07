@@ -55,6 +55,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   const snapshot = {
     worldToUnit: 0.001,
     lutGeneration: 1,
+    solarEnabled: true, source: "physical", timeSeconds: 0,
     sunDirectionWorld: [0, 1, 0],
     sunIrradiance: [1.474, 1.8504, 1.91198],
     skyLuminanceScale: 1,
@@ -90,9 +91,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         }
       };
       const begin = performance.now();
-      const generation = physical.record(observed, snapshot, positions[index]);
+      const generation = physical.record(observed, snapshot);
       const cpuMs = performance.now() - begin;
-      assert.notEqual(generation, null);
+      physical.selectView(observed, snapshot, positions[index], true);
       const views = physical.ibl.views;
       const pass = encoder.beginComputePass();
       pass.setPipeline(consumer);
@@ -116,7 +117,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       }
       device.queue.submit([encoder.finish()]);
       const done = device.queue.onSubmittedWorkDone();
-      physical.commit(generation, done);
+      physical.commitViews(done);
+      if (generation !== null) physical.commit(generation, done);
       await done;
       await readback.mapAsync(GPUMapMode.READ);
       const field = new Uint32Array(readback.getMappedRange().slice(0));

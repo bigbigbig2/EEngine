@@ -1,0 +1,377 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import type { FrameGraph } from "../../framegraph/FrameGraph.js";
+import type { ResourceId } from "../../framegraph/ResourceHandle.js";
+import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
+import { resolveTextureView } from "../RenderTargetViews.js";
+import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
+import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
+import { atmosphereSunWgsl } from "../../shaders/atmosphere/sun.js";
+import { OPTICAL_TRANSPORT_WGSL } from "../../shaders/working_color.js";
+import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native_environment_sample.js";
+import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
+
+/** One output writer; existing atmosphere and octahedral kernels are reused.
+ * 8x8 independent pixels, sequential image reads/writes, no atomics/barriers. */
+export function environmentResolveWgsl(physical: boolean, oit = false, masks = false): string {
+  return /* wgsl */ `
+${PACKED_CAMERA_TYPE.wgsl_declaration}
+${OPTICAL_TRANSPORT_WGSL}
+${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
+${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereSunWgsl(true) : ""}
+@group(0) @binding(0) var scene_color: texture_2d<f32>;
+@group(0) @binding(1) var depth: texture_depth_2d;
+@group(0) @binding(2) var<uniform> camera: CommandEncoder;
+@group(0) @binding(3) var<uniform> settings: vec4f; // source, authored P, blur, reserved
+@group(0) @binding(4) var<storage, read> pre_exposure: array<f32>;
+@group(0) @binding(5) var source_environment: texture_2d<f32>;
+@group(0) @binding(6) var output: texture_storage_2d<rgba16float, write>;
+${
+  physical
+    ? `
+@group(0) @binding(7) var<uniform> environment: PhysicalEnvironmentParameters;
+@group(0) @binding(8) var transmittance: texture_2d<f32>;
+@group(0) @binding(9) var scattering: texture_3d<f32>;
+@group(0) @binding(10) var higher_order: texture_3d<f32>;
+@group(0) @binding(11) var lut_sampler: sampler;
+`
+    : ""
+}
+${
+  oit
+    ? `
+@group(0) @binding(12) var oit_accum: texture_2d<f32>;
+@group(0) @binding(13) var oit_reveal: texture_2d<f32>;
+${
+  masks
+    ? `
+@group(0) @binding(14) var opaque_mask: texture_2d<f32>;
+@group(0) @binding(15) var final_mask: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(16) var final_transparency: texture_storage_2d<r8unorm, write>;
+`
+    : ""
+}
+`
+    : ""
+}
+fn resolve_direction(pixel: vec2f, size: vec2f) -> vec3f {
+  let ndc = (pixel + 0.5) / size * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+  let point = camera.view_projection_matrix_inverse * vec4f(ndc, 1.0, 1.0);
+  return normalize(point.xyz / point.w - camera.transform[3].xyz);
+}
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let size = textureDimensions(scene_color);
+  if (any(id.xy >= size)) { return; }
+  let pixel = vec2i(id.xy);
+  let color = textureLoad(scene_color, pixel, 0);
+  let z = textureLoad(depth, pixel, 0);
+  let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
+  let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+  let origin = camera.transform[3].xyz;
+  // Near-plane point stays finite under infinite Reverse-Z (far w may be zero).
+  let near_point = camera.view_projection_matrix_inverse * vec4f(ndc, 1.0, 1.0);
+  let direction = normalize(near_point.xyz / near_point.w - origin);
+  let exposure = max(pre_exposure[0], 1e-6);
+  var result = color.rgb;
+  if (z == 0.0) {
+    if (settings.x == 2.0) {
+      let roughness = clamp(settings.z, 0.0, 1.0);
+      let lod = (1.0 - (1.0 - roughness) * (1.0 - roughness)) *
+        f32(textureNumLevels(source_environment) - 1u);
+      let low = u32(floor(lod));
+      let high = min(low + 1u, textureNumLevels(source_environment) - 1u);
+      // Authored texture and current native environment are linear Rec.709.
+      let radiance = mix(sample_native_environment_mip(source_environment, direction, low),
+        sample_native_environment_mip(source_environment, direction, high), fract(lod));
+      result = eengine_linear_rec709_to_rec2020(radiance * settings.y * exposure);
+    }
+    ${
+      physical
+        ? `else if (settings.x == 1.0 &&
+      (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 1u)) {
+      let position = atmosphere_world_to_planet(origin, environment.world_to_unit);
+      let sun = normalize(environment.sun_direction_world);
+      let sky = atmosphere_sky_transport(position, direction, sun,
+        transmittance, scattering, higher_order, lut_sampler);
+      var disk = 0.0;
+      let chord = direction - sun;
+      if (dot(chord, chord) < ATMOSPHERE_SUN_CHORD_THRESHOLD && environment.solar_disabled == 0u) {
+      let quad = id.xy & vec2u(0xfffffffeu);
+      let q00 = resolve_direction(vec2f(quad), vec2f(size));
+      let q10 = resolve_direction(vec2f(quad + vec2u(1u, 0u)), vec2f(size));
+      let q01 = resolve_direction(vec2f(quad + vec2u(0u, 1u)), vec2f(size));
+      let q11 = resolve_direction(vec2f(quad + vec2u(1u, 1u)), vec2f(size));
+      let neighbor_x = select(select(q10, q00, (id.x & 1u) != 0u),
+        select(q11, q01, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
+      let neighbor_y = select(select(q01, q11, (id.x & 1u) != 0u),
+        select(q00, q10, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
+      disk = atmosphere_sun_coverage(direction, sun, neighbor_x, neighbor_y);
+      }
+      let radiance = sky.luminance * environment.sky_luminance_scale +
+        atmosphere_solar_luminance(environment.sun_irradiance) * disk * sky.transmittance;
+      result = eengine_linear_rec709_to_rec2020(radiance * exposure);
+    }`
+        : ""
+    }
+  } ${
+    physical
+      ? `else if (environment.aerial_disabled == 0u &&
+    (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 5u)) {
+    let point = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
+    let transport = atmosphere_to_point(
+      atmosphere_world_to_planet(origin, environment.world_to_unit),
+      atmosphere_world_to_planet(point.xyz / point.w, environment.world_to_unit),
+      normalize(environment.sun_direction_world), transmittance, scattering, higher_order, lut_sampler);
+    result = eengine_apply_optical_transport(color.rgb,
+      transport.inscattering * environment.sky_luminance_scale * exposure, transport.transmittance);
+  }`
+      : ""
+  }
+  ${
+    oit
+      ? `
+  let accumulation = textureLoad(oit_accum, pixel, 0);
+  let reveal = clamp(textureLoad(oit_reveal, pixel, 0).r, 0.0, 1.0);
+  let coverage = 1.0 - reveal;
+  if accumulation.a > 0.0 {
+    result = coverage * (accumulation.rgb / accumulation.a) + reveal * result;
+  }
+  ${
+    masks
+      ? `
+  let prior = textureLoad(opaque_mask, pixel, 0);
+  // Opaque depth/motion stay paired. Coverage reduces accumulation and boosts
+  // reactivity; no fictitious blended transparent motion/average depth.
+  textureStore(final_mask, pixel, vec4f(max(prior.r, coverage), prior.g, prior.ba));
+  textureStore(final_transparency, pixel, vec4f(coverage));
+  `
+      : ""
+  }
+  `
+      : ""
+  }
+  textureStore(output, pixel, vec4f(result, color.a));
+}
+`;
+}
+
+export class EnvironmentResolvePass {
+  private readonly groups = new GpuBindGroupCache();
+  private readonly pipelines = new Map<string, PreparedComputePipeline>();
+  private readonly black: GPUTexture;
+  private readonly blackView: GPUTextureView;
+  private readonly sampler: GPUSampler;
+
+  constructor(private readonly device: GPUDevice) {
+    this.black = device.createTexture({
+      label: "Environment/unused authored source",
+      size: [1, 1],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.blackView = this.black.createView();
+    this.sampler = device.createSampler({
+      label: "Environment/optical LUT",
+      minFilter: "linear",
+      magFilter: "linear",
+    });
+  }
+
+  private pipeline(physical: boolean, oit: boolean, masks: boolean): PreparedComputePipeline {
+    const key = `${physical}/${oit}/${masks}`;
+    let pipeline = this.pipelines.get(key);
+    if (pipeline) {
+      return pipeline;
+    }
+    const texture = (
+      binding: number,
+      sampleType: GPUTextureSampleType,
+      viewDimension: GPUTextureViewDimension = "2d",
+    ): GPUBindGroupLayoutEntry => ({ binding, visibility: 4, texture: { sampleType, viewDimension } });
+    const buffer = (binding: number, type: GPUBufferBindingType): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: 4,
+      buffer: { type },
+    });
+    const entries: GPUBindGroupLayoutEntry[] = [
+      texture(0, "unfilterable-float"),
+      texture(1, "depth"),
+      buffer(2, "uniform"),
+      buffer(3, "uniform"),
+      buffer(4, "read-only-storage"),
+      texture(5, "unfilterable-float"),
+      { binding: 6, visibility: 4, storageTexture: { format: "rgba16float", access: "write-only" } },
+    ];
+    if (physical) {
+      entries.push(
+        buffer(7, "uniform"),
+        texture(8, "float"),
+        texture(9, "float", "3d"),
+        texture(10, "float", "3d"),
+        { binding: 11, visibility: 4, sampler: { type: "filtering" } },
+      );
+    }
+    if (oit) {
+      entries.push(texture(12, "unfilterable-float"), texture(13, "unfilterable-float"));
+    }
+    if (masks) {
+      entries.push(
+        texture(14, "float"),
+        { binding: 15, visibility: 4, storageTexture: { format: "rgba8unorm", access: "write-only" } },
+        { binding: 16, visibility: 4, storageTexture: { format: "r8unorm", access: "write-only" } },
+      );
+    }
+    const layout = this.device.createBindGroupLayout({ entries });
+    pipeline = new PreparedComputePipeline(this.device, {
+      label: `Environment/Resolve ${key}`,
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      compute: {
+        module: this.device.createShaderModule({ code: environmentResolveWgsl(physical, oit, masks) }),
+        entryPoint: "main",
+      },
+    });
+    this.pipelines.set(key, pipeline);
+    return pipeline;
+  }
+
+  async preparePipelines(): Promise<void> {
+    const jobs: Promise<unknown>[] = [];
+    for (const physical of [false, true]) {
+      jobs.push(this.pipeline(physical, false, false).prepare());
+      if (this.device.features.has("float32-blendable")) {
+        jobs.push(
+          this.pipeline(physical, true, false).prepare(),
+          this.pipeline(physical, true, true).prepare(),
+        );
+      }
+    }
+    await Promise.all(jobs);
+  }
+
+  addToGraph(
+    graph: FrameGraph,
+    input: {
+      oit?: { accumulation: ResourceId; reveal: ResourceId };
+      temporal?: { opaque: ResourceId; output: ResourceId; transparency: ResourceId };
+      scene: ResourceId;
+      depth: ResourceId;
+      camera: ResourceId;
+      preExposure: ResourceId;
+      source?: ResourceId;
+      environment?: ResourceId;
+      transmittance?: ResourceId;
+      scattering?: ResourceId;
+      higherOrder?: ResourceId;
+      width: number;
+      height: number;
+      settings: { source: EnvironmentSource; exposure: number; blur: number };
+    },
+  ): ResourceId {
+    const physical = input.environment !== undefined;
+    const pipeline = this.pipeline(physical, !!input.oit, !!input.temporal);
+    const node = graph.add("Environment/Unified Resolve", input, (data, resources, context) => {
+      const command = context.encoder as GPUCommandContext;
+      const settings = data.settings;
+      const values = new Float32Array([
+        settings.source === "physical" ? 1 : settings.source === "authored" ? 2 : 0,
+        settings.exposure,
+        settings.blur,
+        0,
+      ]);
+      const parameters = command.allocateTransientBufferAndLoad(values.buffer, GPUBufferUsage.UNIFORM);
+      const entries: GPUBindGroupEntry[] = [
+        { binding: 0, resource: resolveTextureView(resources.get(data.scene)) },
+        { binding: 1, resource: resolveTextureView(resources.get(data.depth)) },
+        { binding: 2, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
+        { binding: 3, resource: { buffer: parameters } },
+        { binding: 4, resource: { buffer: resources.get(data.preExposure) as GPUBuffer } },
+        {
+          binding: 5,
+          resource:
+            data.source === undefined ? this.blackView : resolveTextureView(resources.get(data.source)),
+        },
+        { binding: 6, resource: resolveTextureView(resources.get(output)) },
+      ];
+      if (physical) {
+        entries.push(
+          { binding: 7, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
+          { binding: 8, resource: resolveTextureView(resources.get(data.transmittance!)) },
+          { binding: 9, resource: resolveTextureView(resources.get(data.scattering!)) },
+          { binding: 10, resource: resolveTextureView(resources.get(data.higherOrder!)) },
+          { binding: 11, resource: this.sampler },
+        );
+      }
+      if (data.oit) {
+        entries.push(
+          { binding: 12, resource: resolveTextureView(resources.get(data.oit.accumulation)) },
+          { binding: 13, resource: resolveTextureView(resources.get(data.oit.reveal)) },
+        );
+      }
+      if (data.temporal) {
+        entries.push(
+          { binding: 14, resource: resolveTextureView(resources.get(data.temporal.opaque)) },
+          { binding: 15, resource: resolveTextureView(resources.get(data.temporal.output)) },
+          { binding: 16, resource: resolveTextureView(resources.get(data.temporal.transparency)) },
+        );
+      }
+      const gpu = pipeline.requirePrepared();
+      const group = this.groups.create(this.device, {
+        label: "Environment/Resolve",
+        layout: gpu.getBindGroupLayout(0),
+        entries,
+      });
+      const pass = beginNativeComputePass(command, 164, { label: "Environment/Unified Resolve" });
+      pass.setPipeline(gpu);
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+      pass.end();
+    });
+    const output = node.create("Environment/FinalHDR", {
+      kind: "transient_texture",
+      width: input.width,
+      height: input.height,
+      format: "rgba16float",
+      domain: "internal-full",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+    });
+    for (const resource of [
+      input.scene,
+      input.depth,
+      input.camera,
+      input.preExposure,
+      input.source,
+      input.environment,
+      input.transmittance,
+      input.scattering,
+      input.higherOrder,
+      input.oit?.accumulation,
+      input.oit?.reveal,
+      input.temporal?.opaque,
+    ]) {
+      if (resource !== undefined) {
+        node.read(resource);
+      }
+    }
+    if (input.temporal) {
+      const target = (name: string, format: GPUTextureFormat): ResourceId =>
+        node.create(name, {
+          kind: "transient_texture",
+          width: input.width,
+          height: input.height,
+          format,
+          domain: "internal-full",
+          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+        });
+      input.temporal.output = target("Transparency/final temporal facts", "rgba8unorm");
+      input.temporal.transparency = target("Transparency/final T&C", "r8unorm");
+    }
+    return node.write(output);
+  }
+
+  destroy(): void {
+    this.groups.clear();
+    this.black.destroy();
+  }
+}

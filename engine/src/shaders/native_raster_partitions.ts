@@ -14,7 +14,7 @@ import {
  * Four 32-triangle buckets and two draw sides per OPAQUE/coverage class.
  * Work slots are preserved; queue headers remain the authoritative generation.
  * No material records/old coverage directory/Tape or CPU-visible work control. */
-export function nativeRasterPartitionsWgsl(): string {
+export function nativeRasterPartitionsWgsl(transparent = false): string {
   return /* wgsl */ `
 ${GPU_MESHLET_RASTER_WORK_WGSL}
 ${NATIVE_RASTER_DIRECTORY_WGSL}
@@ -38,7 +38,7 @@ fn native_raster_partition(slot: u32) -> u32 {
   if record.material_slot_or_range >= arrayLength(&directory) {
     return 0xffffffffu;
   }
-  if (record.packed_raster_flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u { return 0xffffffffu; }
+  if (record.packed_raster_flags & ${GPU_INSTANCE_FLAGS.Transparent}u) ${transparent ? "==" : "!="} 0u { return 0xffffffffu; }
   let material = directory[record.material_slot_or_range];
   if material.raster_class >= settings[0].y / 8u || material.valid == 0u {
     return 0xffffffffu;
@@ -122,7 +122,7 @@ fn count(@builtin(global_invocation_id) id: vec3u) {
   let key = native_raster_partition(slot);
   if key != 0xffffffffu {
     atomicAdd(&states[key * 4u], 1u);
-  } else if (work.elements[slot].packed_raster_flags & ${GPU_INSTANCE_FLAGS.Transparent}u) == 0u {
+  } else if (work.elements[slot].packed_raster_flags & ${GPU_INSTANCE_FLAGS.Transparent}u) ${transparent ? "!=" : "=="} 0u {
     atomicAdd(&states[settings[0].y * 4u + 1u], 1u);
   }
 }

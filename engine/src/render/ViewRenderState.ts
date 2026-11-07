@@ -1,3 +1,4 @@
+import { NativeTransparency } from "./surface/NativeTransparency.js";
 import { XeGtaoTemporal } from "./ao/XeGtaoTemporal.js";
 import { FinalPixelLightingPublication } from "./lighting/FinalPixelLightingPublication.js";
 import { LocalLightWorkGenerator } from "./lighting/LocalLightWorkGenerator.js";
@@ -35,6 +36,7 @@ export class ViewRenderState {
   readonly exposure: GpuRadiometryPass;
   readonly fsr3: Fsr3UpscalerRuntime;
   readonly surface: NativeSurface;
+  readonly transparency: NativeTransparency;
   readonly lighting: FinalPixelLightingPublication;
   readonly localLights: LocalLightWorkGenerator;
   reflection: SssrRuntime | null = null;
@@ -44,6 +46,7 @@ export class ViewRenderState {
   reflectionError: unknown;
   reflectionColorKey: string | null = null;
   aoKey: string | null = null;
+  environmentSourceKey: string | null = null;
   temporalPolicy: "native" | "upscale" | "bypass" | null = null;
   historyRuntime: GpuRenderWorldRuntime | null = null;
   sceneEpoch = 0;
@@ -90,6 +93,7 @@ export class ViewRenderState {
     );
     this.fsr3 = new Fsr3UpscalerRuntime(device, graphics.resource_accounting, programs?.fsr3);
     this.surface = new NativeSurface(device, true, graphics, true, programs?.surface);
+    this.transparency = new NativeTransparency(graphics);
     this.lighting = new FinalPixelLightingPublication(device, graphics);
     this.localLights = new LocalLightWorkGenerator(device, deviceEpoch, graphics, programs?.localLights);
     this.targets.initializeDepth(graphics.textures, 1, 1);
@@ -140,6 +144,7 @@ export class ViewRenderState {
     this.seed.destroy();
     this.ao.destroy();
     this.surface.destroy();
+    this.transparency.destroy();
     this.exposure.destroy();
     this.lighting.destroy();
     this.localLights.destroy();

@@ -1,10 +1,11 @@
+import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
 import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
 import { isSssrProfile, type SssrProfile } from "../reflections/SssrAbi.js";
 /** The finite set of products with real Module A producers and consumers. */
 import type { RenderDebugView } from "../../debug/RenderDebugView.js";
 import {
   isRenderableRenderDebugView,
-  RenderDebugView as RenderDebugViewValue
+  RenderDebugView as RenderDebugViewValue,
 } from "../../debug/RenderDebugView.js";
 
 export type FrameProduct =
@@ -13,9 +14,11 @@ export type FrameProduct =
   | "reconstructed-color"
   | "bloom-hdr"
   | "adapted-exposure"
-  | "aerial-radiance"
-  | "sky-radiance"
-  | "authored-sky-radiance"
+  | "transparency-accum"
+  | "transparency-reveal"
+  | "final-temporal-mask"
+  | "final-transparency-mask"
+  | "environment-resolved-hdr"
   | "reflection-surface"
   | "reflection-depth"
   | "indirect-diffuse"
@@ -49,9 +52,8 @@ export type FrameProgramStage =
   | "surfel-gi"
   | "sssr"
   | "surface"
-  | "physical-sky"
-  | "authored-background"
-  | "aerial"
+  | "transparency"
+  | "environment-resolve"
   | "temporal-classification"
   | "fsr3"
   | "temporal-bypass"
@@ -103,6 +105,7 @@ export type FrameProgramRequest = FrameProgramBase &
         /** Union of the texture banks referenced by the active resident sets. */
         textureBankMask?: number;
         hasLit: boolean;
+        hasTransparency?: boolean;
         surfelGi?: boolean;
         reflectionProfile?: SssrProfile;
         reflectionResolution?: "low-rate" | "full-rate";
@@ -110,7 +113,7 @@ export type FrameProgramRequest = FrameProgramBase &
         aoProfile?: FrameAoProfile;
         shadowProfile?: FrameVsmProfile;
         physicalEnvironment: boolean;
-        authoredEnvironment?: boolean;
+        environmentSource: EnvironmentSource;
         /** Perf-host diagnostic: keep the semantic reconstruction edge but bypass FSR3 passes. */
         fsr3Enabled?: boolean;
         /** Perf-host diagnostic: keep the semantic bloom edge but bypass Bloom passes. */
@@ -152,7 +155,7 @@ const PRODUCT_SPEC: Readonly<
     value: "display color",
     coverage: "full output",
     invalid: "clear color",
-    version: "frame"
+    version: "frame",
   },
   "display-color": {
     producer: "present",
@@ -161,7 +164,7 @@ const PRODUCT_SPEC: Readonly<
     value: "tone-mapped display color",
     coverage: "full output",
     invalid: "clear color",
-    version: "frame"
+    version: "frame",
   },
   "adapted-exposure": {
     producer: "radiometry",
@@ -170,7 +173,7 @@ const PRODUCT_SPEC: Readonly<
     value: "GPU adapted exposure E_t",
     coverage: "one scalar",
     invalid: "bootstrap 1",
-    version: "history-role"
+    version: "history-role",
   },
   "bloom-hdr": {
     producer: "bloom",
@@ -179,7 +182,7 @@ const PRODUCT_SPEC: Readonly<
     value: "scene HDR plus Filament-profile bloom",
     coverage: "full output",
     invalid: "scene HDR",
-    version: "frame"
+    version: "frame",
   },
   "reconstructed-color": {
     producer: "fsr3",
@@ -188,34 +191,52 @@ const PRODUCT_SPEC: Readonly<
     value: "working-linear pre-exposed",
     coverage: "full output",
     invalid: "history reset",
-    version: "history-role"
+    version: "history-role",
   },
-  "aerial-radiance": {
-    producer: "aerial",
+  "transparency-accum": {
+    producer: "transparency",
     domain: "internal-full",
-    format: "rgba16float",
-    value: "working-linear pre-exposed",
+    format: "rgba32float",
+    value: "weighted pre-exposed premultiplied radiance and coverage sum",
     coverage: "full internal",
-    invalid: "surface fallback",
-    version: "frame"
+    invalid: "zero",
+    version: "frame",
   },
-  "sky-radiance": {
-    producer: "physical-sky",
+  "transparency-reveal": {
+    producer: "transparency",
+    domain: "internal-full",
+    format: "r32float",
+    value: "product of one minus fragment alpha",
+    coverage: "full internal",
+    invalid: "one",
+    version: "frame",
+  },
+  "final-temporal-mask": {
+    producer: "environment-resolve",
+    domain: "internal-full",
+    format: "rgba8unorm",
+    value: "final reactive and opaque motion validity under transparency",
+    coverage: "full internal",
+    invalid: "opaque classification",
+    version: "frame",
+  },
+  "final-transparency-mask": {
+    producer: "environment-resolve",
+    domain: "internal-full",
+    format: "r8unorm",
+    value: "final transparency and composition coverage",
+    coverage: "full internal",
+    invalid: "zero",
+    version: "frame",
+  },
+  "environment-resolved-hdr": {
+    producer: "environment-resolve",
     domain: "internal-full",
     format: "rgba16float",
     value: "working-linear pre-exposed",
-    coverage: "background plus surface",
-    invalid: "surface fallback",
-    version: "frame"
-  },
-  "authored-sky-radiance": {
-    producer: "authored-background",
-    domain: "internal-full",
-    format: "rgba16float",
-    value: "working-linear pre-exposed",
-    coverage: "full internal background plus surface",
-    invalid: "surface radiance preserved",
-    version: "frame"
+    coverage: "full internal including background",
+    invalid: "opaque radiance preserved",
+    version: "frame",
   },
   "indirect-diffuse": {
     producer: "surfel-gi",
@@ -224,7 +245,7 @@ const PRODUCT_SPEC: Readonly<
     value: "unexposed linear Rec709 diffuse irradiance over pi",
     coverage: "full internal",
     invalid: "zero indirect diffuse",
-    version: "frame"
+    version: "frame",
   },
   "reflection-surface": {
     producer: "surface",
@@ -233,7 +254,7 @@ const PRODUCT_SPEC: Readonly<
     value: "packed Native base/coat receiver and baseline",
     coverage: "full internal",
     invalid: "zero invalid record",
-    version: "frame"
+    version: "frame",
   },
   "reflection-depth": {
     producer: "sssr",
@@ -242,7 +263,7 @@ const PRODUCT_SPEC: Readonly<
     value: "full precision nearest reverse depth pyramid",
     coverage: "all depth mips",
     invalid: "zero reverse depth",
-    version: "frame"
+    version: "frame",
   },
   "indirect-specular": {
     producer: "sssr",
@@ -251,7 +272,7 @@ const PRODUCT_SPEC: Readonly<
     value: "two lobe incident radiance in pre-exposed working color",
     coverage: "full internal",
     invalid: "environment miss",
-    version: "history-role"
+    version: "history-role",
   },
   "opaque-reflected-radiance": {
     producer: "sssr",
@@ -260,7 +281,7 @@ const PRODUCT_SPEC: Readonly<
     value: "working-linear pre-exposed",
     coverage: "full internal",
     invalid: "Native baseline",
-    version: "frame"
+    version: "frame",
   },
   "surface-radiance": {
     producer: "surface",
@@ -269,7 +290,7 @@ const PRODUCT_SPEC: Readonly<
     value: "working-linear pre-exposed",
     coverage: "full internal",
     invalid: "clear color",
-    version: "frame"
+    version: "frame",
   },
   "ao-preview-radiance": {
     producer: "debug-view",
@@ -278,7 +299,7 @@ const PRODUCT_SPEC: Readonly<
     value: "linear diagnostic visibility at unit exposure",
     coverage: "full internal",
     invalid: "visibility one",
-    version: "frame"
+    version: "frame",
   },
   "debug-color": {
     producer: "debug-view",
@@ -287,7 +308,7 @@ const PRODUCT_SPEC: Readonly<
     value: "geometry diagnostic resolve",
     coverage: "full output",
     invalid: "black background",
-    version: "frame"
+    version: "frame",
   },
   "temporal-response": {
     producer: "surface",
@@ -296,7 +317,7 @@ const PRODUCT_SPEC: Readonly<
     value: "native reactive, motion validity, coverage, invalid byte",
     coverage: "full internal",
     invalid: "sky rotation validity or invalid byte16",
-    version: "frame"
+    version: "frame",
   },
   "temporal-seed": {
     producer: "surface",
@@ -305,7 +326,7 @@ const PRODUCT_SPEC: Readonly<
     value: "jittered current-minus-previous UV, expected previous and current positive view depth",
     coverage: "full internal",
     invalid: "zero motion and response validity; retain view depths when known",
-    version: "frame"
+    version: "frame",
   },
   "temporal-mask": {
     producer: "temporal-classification",
@@ -314,7 +335,7 @@ const PRODUCT_SPEC: Readonly<
     value: "opaque reactive, motion validity, identity mismatch, local change bits",
     coverage: "full internal",
     invalid: "reactive zero, validity zero, change byte bit16",
-    version: "frame"
+    version: "frame",
   },
   "temporal-identity": {
     producer: "surface",
@@ -323,7 +344,7 @@ const PRODUCT_SPEC: Readonly<
     value: "instance slot+1, geometry change signature, material change signature, material slot+1",
     coverage: "full internal",
     invalid: "zero unresolved identity; sky instance marker 0xffffffff",
-    version: "history-role"
+    version: "history-role",
   },
   "local-light-work": {
     producer: "local-light-work",
@@ -332,7 +353,7 @@ const PRODUCT_SPEC: Readonly<
     value: "finalized bounded local-light work",
     coverage: "lit surface",
     invalid: "zero lights",
-    version: "frame"
+    version: "frame",
   },
   "indirect-visibility": {
     producer: "xe-gtao",
@@ -341,7 +362,7 @@ const PRODUCT_SPEC: Readonly<
     value: "profile-specific scalar R8 or packed directional R32 unexposed visibility",
     coverage: "visible opaque surface",
     invalid: "visibility one",
-    version: "frame"
+    version: "frame",
   },
   "shadow-sampling": {
     producer: "vsm",
@@ -350,7 +371,7 @@ const PRODUCT_SPEC: Readonly<
     value: "post-content VSM sampling contract",
     coverage: "complete fine/coarse page domain",
     invalid: "unavailable content is neutral visibility",
-    version: "frame"
+    version: "frame",
   },
   "shadow-geometry-work": {
     producer: "visibility",
@@ -359,7 +380,7 @@ const PRODUCT_SPEC: Readonly<
     value: "independent light-view MeshletWork and instance transforms",
     coverage: "conservative directional clipmap caster volume",
     invalid: "observable overflow; never complete partial caster coverage",
-    version: "frame"
+    version: "frame",
   },
   "shadow-demand": {
     producer: "vsm",
@@ -368,7 +389,7 @@ const PRODUCT_SPEC: Readonly<
     value: "bounded directional VSM receiver demand",
     coverage: "visible opaque receivers",
     invalid: "zero demand header",
-    version: "frame"
+    version: "frame",
   },
   "shadow-allocation": {
     producer: "vsm",
@@ -377,7 +398,7 @@ const PRODUCT_SPEC: Readonly<
     value: "bounded directional VSM page allocation and work records",
     coverage: "requested directional pages",
     invalid: "allocation overflow with coarse fallback",
-    version: "frame"
+    version: "frame",
   },
   visibility: {
     producer: "visibility",
@@ -386,7 +407,7 @@ const PRODUCT_SPEC: Readonly<
     value: "packed VisibilityKey",
     coverage: "visible geometry",
     invalid: "background sentinel",
-    version: "frame"
+    version: "frame",
   },
   depth: {
     producer: "visibility",
@@ -395,7 +416,7 @@ const PRODUCT_SPEC: Readonly<
     value: "reverse depth",
     coverage: "visible geometry",
     invalid: "depth clear",
-    version: "frame"
+    version: "frame",
   },
   "meshlet-work": {
     producer: "visibility",
@@ -404,7 +425,7 @@ const PRODUCT_SPEC: Readonly<
     value: "bounded GPU MeshletWork",
     coverage: "candidate geometry",
     invalid: "queue count zero",
-    version: "frame"
+    version: "frame",
   },
   hzb: {
     producer: "hzb",
@@ -413,8 +434,8 @@ const PRODUCT_SPEC: Readonly<
     value: "hierarchical depth range",
     coverage: "full internal pyramid",
     invalid: "history invalid",
-    version: "history-role"
-  }
+    version: "history-role",
+  },
 });
 
 /** Finite semantic input contracts. A new edge must name its domain and value
@@ -425,8 +446,25 @@ const INPUT_CONTRACTS: Readonly<
     Readonly<Partial<Record<FrameProduct, Readonly<Pick<FrameProductFact, "domain" | "value">>>>>
   >
 > = {
+  "transparency-accum": {
+    "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
+    depth: { domain: "internal-full", value: "reverse depth" },
+    "local-light-work": { domain: "gpu-work", value: "finalized bounded local-light work" },
+    "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
+  },
+  "transparency-reveal": {},
+  "final-temporal-mask": {
+    "temporal-mask": {
+      domain: "internal-full",
+      value: "opaque reactive, motion validity, identity mismatch, local change bits",
+    },
+    "transparency-reveal": { domain: "internal-full", value: "product of one minus fragment alpha" },
+  },
+  "final-transparency-mask": {
+    "transparency-reveal": { domain: "internal-full", value: "product of one minus fragment alpha" },
+  },
   "reflection-surface": {
-    "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" }
+    "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
   },
   "reflection-depth": { depth: { domain: "internal-full", value: "reverse depth" } },
   "indirect-specular": {
@@ -435,177 +473,180 @@ const INPUT_CONTRACTS: Readonly<
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "temporal-seed": {
       domain: "internal-full",
-      value: "jittered current-minus-previous UV, expected previous and current positive view depth"
+      value: "jittered current-minus-previous UV, expected previous and current positive view depth",
     },
     "temporal-response": {
       domain: "internal-full",
-      value: "native reactive, motion validity, coverage, invalid byte"
+      value: "native reactive, motion validity, coverage, invalid byte",
     },
     "temporal-identity": {
       domain: "internal-full",
-      value: "instance slot+1, geometry change signature, material change signature, material slot+1"
-    }
+      value: "instance slot+1, geometry change signature, material change signature, material slot+1",
+    },
   },
   "opaque-reflected-radiance": {
     "indirect-specular": {
       domain: "internal-full",
-      value: "two lobe incident radiance in pre-exposed working color"
+      value: "two lobe incident radiance in pre-exposed working color",
     },
-    "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" }
+    "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
   },
   swapchain: {
-    "display-color": { domain: "output-full", value: "tone-mapped display color" }
+    "display-color": { domain: "output-full", value: "tone-mapped display color" },
   },
   "reconstructed-color": {
+    "final-temporal-mask": {
+      domain: "internal-full",
+      value: "final reactive and opaque motion validity under transparency",
+    },
+    "final-transparency-mask": {
+      domain: "internal-full",
+      value: "final transparency and composition coverage",
+    },
     "ao-preview-radiance": {
       domain: "internal-full",
-      value: "linear diagnostic visibility at unit exposure"
+      value: "linear diagnostic visibility at unit exposure",
     },
-    "authored-sky-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "opaque-reflected-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
-    "aerial-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
+    "environment-resolved-hdr": { domain: "internal-full", value: "working-linear pre-exposed" },
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     depth: { domain: "internal-full", value: "reverse depth" },
     "temporal-seed": {
       domain: "internal-full",
-      value: "jittered current-minus-previous UV, expected previous and current positive view depth"
+      value: "jittered current-minus-previous UV, expected previous and current positive view depth",
     },
     "temporal-mask": {
       domain: "internal-full",
-      value: "opaque reactive, motion validity, identity mismatch, local change bits"
+      value: "opaque reactive, motion validity, identity mismatch, local change bits",
     },
     "temporal-response": {
       domain: "internal-full",
-      value: "native reactive, motion validity, coverage, invalid byte"
+      value: "native reactive, motion validity, coverage, invalid byte",
     },
     "temporal-identity": {
       domain: "internal-full",
-      value: "instance slot+1, geometry change signature, material change signature, material slot+1"
-    }
+      value: "instance slot+1, geometry change signature, material change signature, material slot+1",
+    },
   },
   "display-color": {
     "bloom-hdr": { domain: "output-full", value: "scene HDR plus Filament-profile bloom" },
     "debug-color": { domain: "output-full", value: "geometry diagnostic resolve" },
-    "adapted-exposure": { domain: "gpu-work", value: "GPU adapted exposure E_t" }
+    "adapted-exposure": { domain: "gpu-work", value: "GPU adapted exposure E_t" },
   },
   "ao-preview-radiance": {
     depth: { domain: "internal-full", value: "reverse depth" },
     "indirect-visibility": {
       domain: "internal-full",
-      value: "profile-specific scalar R8 or packed directional R32 unexposed visibility"
-    }
+      value: "profile-specific scalar R8 or packed directional R32 unexposed visibility",
+    },
   },
   "debug-color": {
     "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" },
     "indirect-specular": {
       domain: "internal-full",
-      value: "two lobe incident radiance in pre-exposed working color"
+      value: "two lobe incident radiance in pre-exposed working color",
     },
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     depth: { domain: "internal-full", value: "reverse depth" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     "indirect-visibility": {
       domain: "internal-full",
-      value: "profile-specific scalar R8 or packed directional R32 unexposed visibility"
-    }
+      value: "profile-specific scalar R8 or packed directional R32 unexposed visibility",
+    },
   },
   "bloom-hdr": { "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" } },
   "adapted-exposure": {
     "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" },
-    "authored-sky-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "opaque-reflected-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
-    "aerial-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
-    "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" }
+    "environment-resolved-hdr": { domain: "internal-full", value: "working-linear pre-exposed" },
+    "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
   },
   "indirect-diffuse": {
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
-    depth: { domain: "internal-full", value: "reverse depth" }
+    depth: { domain: "internal-full", value: "reverse depth" },
   },
   "temporal-response": { visibility: { domain: "internal-full", value: "packed VisibilityKey" } },
   "temporal-seed": {
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
-    depth: { domain: "internal-full", value: "reverse depth" }
+    depth: { domain: "internal-full", value: "reverse depth" },
   },
   "temporal-mask": {
     "temporal-response": {
       domain: "internal-full",
-      value: "native reactive, motion validity, coverage, invalid byte"
+      value: "native reactive, motion validity, coverage, invalid byte",
     },
     "temporal-seed": {
       domain: "internal-full",
-      value: "jittered current-minus-previous UV, expected previous and current positive view depth"
+      value: "jittered current-minus-previous UV, expected previous and current positive view depth",
     },
     "temporal-identity": {
       domain: "internal-full",
-      value: "instance slot+1, geometry change signature, material change signature, material slot+1"
-    }
+      value: "instance slot+1, geometry change signature, material change signature, material slot+1",
+    },
   },
   "temporal-identity": {
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
-    depth: { domain: "internal-full", value: "reverse depth" }
+    depth: { domain: "internal-full", value: "reverse depth" },
   },
-  "aerial-radiance": {
-    "sky-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
-    depth: { domain: "internal-full", value: "reverse depth" }
-  },
-  "sky-radiance": {
+  "environment-resolved-hdr": {
+    "transparency-accum": {
+      domain: "internal-full",
+      value: "weighted pre-exposed premultiplied radiance and coverage sum",
+    },
+    "transparency-reveal": { domain: "internal-full", value: "product of one minus fragment alpha" },
     "opaque-reflected-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
-    depth: { domain: "internal-full", value: "reverse depth" }
-  },
-  "authored-sky-radiance": {
-    "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
-    depth: { domain: "internal-full", value: "reverse depth" }
+    depth: { domain: "internal-full", value: "reverse depth" },
   },
   "surface-radiance": {
     "indirect-diffuse": {
       domain: "internal-full",
-      value: "unexposed linear Rec709 diffuse irradiance over pi"
+      value: "unexposed linear Rec709 diffuse irradiance over pi",
     },
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     "local-light-work": { domain: "gpu-work", value: "finalized bounded local-light work" },
     "indirect-visibility": {
       domain: "internal-full",
-      value: "profile-specific scalar R8 or packed directional R32 unexposed visibility"
+      value: "profile-specific scalar R8 or packed directional R32 unexposed visibility",
     },
     "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
-    depth: { domain: "internal-full", value: "reverse depth" }
+    depth: { domain: "internal-full", value: "reverse depth" },
   },
   "indirect-visibility": {
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
-    depth: { domain: "internal-full", value: "reverse depth" }
+    depth: { domain: "internal-full", value: "reverse depth" },
   },
   "shadow-sampling": {
     "shadow-geometry-work": {
       domain: "gpu-work",
-      value: "independent light-view MeshletWork and instance transforms"
+      value: "independent light-view MeshletWork and instance transforms",
     },
     "shadow-allocation": {
       domain: "gpu-work",
-      value: "bounded directional VSM page allocation and work records"
-    }
+      value: "bounded directional VSM page allocation and work records",
+    },
   },
   "shadow-demand": {},
   "shadow-allocation": {
-    "shadow-demand": { domain: "gpu-work", value: "bounded directional VSM receiver demand" }
+    "shadow-demand": { domain: "gpu-work", value: "bounded directional VSM receiver demand" },
   },
   "local-light-work": {
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
-    depth: { domain: "internal-full", value: "reverse depth" }
+    depth: { domain: "internal-full", value: "reverse depth" },
   },
   visibility: {
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
-    depth: { domain: "internal-full", value: "reverse depth" }
+    depth: { domain: "internal-full", value: "reverse depth" },
   },
   hzb: { depth: { domain: "internal-full", value: "reverse depth" } },
   depth: {},
   "meshlet-work": {},
-  "shadow-geometry-work": {}
+  "shadow-geometry-work": {},
 };
 
 function positiveInteger(value: number, name: string): void {
@@ -650,6 +691,12 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     ((request.textureBankMask ?? 0xffff) & ~0xffff) !== 0
   ) {
     throw new RangeError("Frame Program texture bank mask is invalid");
+  }
+  if (!["physical", "authored", "none"].includes(request.environmentSource)) {
+    throw new RangeError("Frame Program requires one explicit environment source");
+  }
+  if (request.environmentSource === "physical" && !request.physicalEnvironment) {
+    throw new RangeError("Physical sky requires the atmosphere owner");
   }
   const reflectionProfile = request.reflectionProfile ?? "off";
   if (
@@ -703,7 +750,7 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     shadowProfile,
     fsr3Enabled: request.fsr3Enabled !== false,
     bloomEnabled: request.bloomEnabled !== false,
-    debugView
+    debugView,
   });
 }
 
@@ -717,7 +764,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.outputWidth,
     request.outputHeight,
     request.outputFormat,
-    request.capabilityProfile
+    request.capabilityProfile,
   ];
   if (request.kind === "empty") return JSON.stringify(base);
   return JSON.stringify([
@@ -732,6 +779,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.activeSets,
     request.textureBankMask ?? 0xffff,
     request.hasLit,
+    !!request.hasTransparency,
     request.surfelGi === true,
     request.reflectionProfile ?? "off",
     request.reflectionResolution ?? "low-rate",
@@ -739,10 +787,10 @@ function structuralKey(request: FrameProgramRequest): string {
     request.aoProfile ?? "off",
     request.shadowProfile ?? "off",
     request.physicalEnvironment,
-    request.authoredEnvironment === true,
+    request.environmentSource,
     request.fsr3Enabled !== false,
     request.bloomEnabled !== false,
-    request.debugView ?? RenderDebugViewValue.None
+    request.debugView ?? RenderDebugViewValue.None,
   ]);
 }
 
@@ -762,7 +810,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         "surface-radiance",
         "temporal-seed",
         "temporal-response",
-        "temporal-identity"
+        "temporal-identity",
       ];
     case "opaque-reflected-radiance":
       return ["indirect-specular", "surface-radiance"];
@@ -790,19 +838,17 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         ...(isSssrProfile(request.reflectionProfile) &&
         request.debugView?.startsWith("screen-space-reflection-")
           ? ["indirect-specular" as const]
-          : [])
+          : []),
       ];
     case "adapted-exposure":
       if (request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal) {
         // Preview is unit-exposure grayscale. Meter the actual scene instead.
         return [
-          request.physicalEnvironment
-            ? "aerial-radiance"
-            : request.authoredEnvironment
-              ? "authored-sky-radiance"
-              : isSssrProfile(request.reflectionProfile)
-                ? "opaque-reflected-radiance"
-                : "surface-radiance"
+          request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
+            ? "environment-resolved-hdr"
+            : isSssrProfile(request.reflectionProfile)
+              ? "opaque-reflected-radiance"
+              : "surface-radiance",
         ];
       }
       return ["reconstructed-color"];
@@ -810,34 +856,53 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       const radiance: FrameProduct =
         request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal
           ? "ao-preview-radiance"
-          : request.physicalEnvironment
-            ? "aerial-radiance"
-            : request.authoredEnvironment
-              ? "authored-sky-radiance"
-              : isSssrProfile(request.reflectionProfile)
-                ? "opaque-reflected-radiance"
-                : "surface-radiance";
+          : request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
+            ? "environment-resolved-hdr"
+            : isSssrProfile(request.reflectionProfile)
+              ? "opaque-reflected-radiance"
+              : "surface-radiance";
       const policy = frameTemporalPolicy(request);
       if (policy === "bypass") {
         return [radiance];
       }
-      return [radiance, "depth", "temporal-seed", "temporal-mask"];
+      return [
+        radiance,
+        "depth",
+        "temporal-seed",
+        ...(request.hasTransparency
+          ? ["final-temporal-mask" as const, "final-transparency-mask" as const]
+          : ["temporal-mask" as const]),
+      ];
     }
+    case "transparency-accum":
+      return [
+        "meshlet-work",
+        "depth",
+        ...(request.hasLit ? ["local-light-work" as const] : []),
+        ...(request.physicalEnvironment &&
+        (request.shadowProfile === "vsm-directional-high" ||
+          request.shadowProfile === "vsm-directional-bounded")
+          ? ["shadow-sampling" as const]
+          : []),
+      ];
+    case "transparency-reveal":
+      return [];
+    case "final-temporal-mask":
+      return ["temporal-mask", "transparency-reveal"];
+    case "final-transparency-mask":
+      return ["transparency-reveal"];
     case "temporal-seed":
       return ["visibility", "meshlet-work", "depth"];
     case "temporal-mask":
       return ["temporal-seed", "temporal-response", "temporal-identity"];
     case "temporal-identity":
       return ["visibility", "meshlet-work", "depth"];
-    case "aerial-radiance":
-      return ["sky-radiance", "depth"];
-    case "sky-radiance":
+    case "environment-resolved-hdr":
       return [
         isSssrProfile(request.reflectionProfile) ? "opaque-reflected-radiance" : "surface-radiance",
-        "depth"
+        "depth",
+        ...(request.hasTransparency ? ["transparency-accum" as const, "transparency-reveal" as const] : []),
       ];
-    case "authored-sky-radiance":
-      return ["surface-radiance", "depth"];
     case "temporal-response":
       return ["visibility"];
     case "surface-radiance":
@@ -852,7 +917,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
           request.shadowProfile === "vsm-directional-bounded")
           ? ["shadow-sampling" as const]
           : []),
-        ...(request.aoProfile !== "off" ? ["indirect-visibility" as const] : [])
+        ...(request.aoProfile !== "off" ? ["indirect-visibility" as const] : []),
       ];
     case "indirect-visibility":
       return ["visibility", "depth", "meshlet-work"];
@@ -916,7 +981,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       producer: "clear-present",
       consumers: Object.freeze(["canvas"] as const),
       extent: Object.freeze([request.outputWidth, request.outputHeight] as const),
-      format: request.outputFormat
+      format: request.outputFormat,
     });
     return Object.freeze({
       request,
@@ -926,7 +991,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       stages: Object.freeze(["clear-present"] as FrameProgramStage[]),
       bindingRoles: Object.freeze(["swapchain"]),
       directLighting: false,
-      buildHzb: false
+      buildHzb: false,
     });
   }
   const directLighting = request.hasLit;
@@ -988,11 +1053,13 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     ...(request.aoProfile !== "off" ? ["xe-gtao" as const] : []),
     ...(request.surfelGi ? ["surfel-gi" as const] : []),
     "surface",
-    ...(isSssrProfile(request.reflectionProfile) ? ["sssr" as const] : []),
-    ...(request.physicalEnvironment ? ["physical-sky" as const, "aerial" as const] : []),
-    ...(request.authoredEnvironment ? ["authored-background" as const] : []),
     ...(frameTemporalPolicy(request) !== "bypass" || temporalDebug
       ? ["temporal-classification" as const]
+      : []),
+    ...(isSssrProfile(request.reflectionProfile) ? ["sssr" as const] : []),
+    ...(request.hasTransparency ? ["transparency" as const] : []),
+    ...(request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
+      ? ["environment-resolve" as const]
       : []),
     frameTemporalPolicy(request) === "bypass" ? "temporal-bypass" : "fsr3",
     "radiometry",
@@ -1000,7 +1067,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     ...(request.debugView !== undefined && request.debugView !== RenderDebugViewValue.None
       ? ["debug-view" as const]
       : []),
-    "present"
+    "present",
   ];
   const facts = ordered.map((product): FrameProductFact => {
     const spec = productSpec(product, request);
@@ -1026,7 +1093,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       product,
       consumers: Object.freeze([...new Set(consumers)]),
       extent: extent === null ? null : Object.freeze(extent),
-      format: product === "swapchain" ? request.outputFormat : spec.format
+      format: product === "swapchain" ? request.outputFormat : spec.format,
     });
   });
   return Object.freeze({
@@ -1051,10 +1118,12 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       request.shadowProfile !== "shadow-disabled"
         ? ["vsm"]
         : []),
-      ...(request.physicalEnvironment || request.authoredEnvironment ? ["environment"] : [])
+      ...(request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
+        ? ["environment"]
+        : []),
     ]),
     directLighting,
-    buildHzb
+    buildHzb,
   });
 }
 

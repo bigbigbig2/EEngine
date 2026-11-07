@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { PhysicalEnvironmentState } from "../../.test-dist/render/environment/PhysicalEnvironmentState.js";
+import { PhysicalEnvironmentState, PhysicalEnvironmentInput } from "../../.test-dist/render/environment/PhysicalEnvironmentState.js";
 
 const snapshot = Object.freeze({
   worldToUnit: 0.001,
+  solarEnabled: true, source: "physical", timeSeconds: 0,
   lutGeneration: 4,
   sunDirectionWorld: [0, 1, 0],
   sunIrradiance: [1.474, 1.8504, 1.91198],
@@ -38,4 +39,21 @@ test("atmosphere boundary rejects non-normalized sun and negative shadow lengths
   assert.throws(() => state.stage({ ...snapshot, sunDirectionWorld: [0, 2, 0] }, true), /normalized/);
   assert.throws(() => state.stage({ ...snapshot, shadowLength: [-1, 0] }, true), /non-negative/);
   assert.throws(() => state.stage({ ...snapshot, shadowLength: [1, 0] }, true), /VSM producer/);
+});
+
+
+test("source, solar and absolute time are independent immutable CPU facts", () => {
+  const input = new PhysicalEnvironmentInput();
+  const initial = input.snapshot();
+  input.source = "authored";
+  input.solarEnabled = false;
+  input.timeSeconds = 123.5;
+  const next = input.snapshot();
+  assert.equal(initial.source, "physical"); assert.equal(initial.solarEnabled, true);
+  assert.equal(initial.timeSeconds, 0);
+  assert.equal(next.source, "authored"); assert.equal(next.solarEnabled, false);
+  assert.equal(next.timeSeconds, 123.5); assert.equal(input.revision, 3);
+  assert.throws(() => input.setSource("mixed"), /Unknown/);
+  assert.throws(() => input.setTimeSeconds(NaN), /finite/);
+  assert.equal(next.timeSeconds, 123.5);
 });

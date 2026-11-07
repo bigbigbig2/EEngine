@@ -8,7 +8,7 @@ import {
   type ResourceHandle
 } from "../../gpu/ResourceAccounting.js";
 import { sssrClassifyWgsl } from "../../shaders/sssr_classify.js";
-import { SSSR_INTERSECT_WGSL } from "../../shaders/sssr_intersect.js";
+import { SSSR_INTERSECT_WGSL, sssrIntersectWgsl } from "../../shaders/sssr_intersect.js";
 import { SSSR_WORK_PREPARE_WGSL } from "../../shaders/sssr_work_prepare.js";
 import { SSSR_TEMPORAL_WGSL } from "../../shaders/sssr_temporal.js";
 import { SSSR_SPATIAL_WGSL } from "../../shaders/sssr_spatial.js";
@@ -60,6 +60,7 @@ export interface SssrFrameInput {
   readonly depth: GPUTexture;
   readonly opaqueRadiance: GPUTexture;
   readonly environment: GPUTexture;
+  readonly atmosphere?: import("../environment/PhysicalEnvironmentRuntime.js").PhysicalEnvironmentView | null;
   readonly seed: GPUTexture;
   readonly response: GPUTexture;
   readonly identity: GPUTexture;
@@ -91,6 +92,7 @@ type Stage =
   | "noise"
   | "args"
   | "classify"
+  | "intersectAir"
   | "intersect"
   | "workPrepare"
   | "temporal"
@@ -320,6 +322,26 @@ export class SssrRuntime {
           output(5, "rgba16float"),
           output(6, "r32float"),
           storage(7, true)
+        ],
+        true
+      ],
+      [
+        "intersectAir",
+        sssrIntersectWgsl(true),
+        [
+          storage(0, false),
+          storage(1, false),
+          sampled(2),
+          sampled(3),
+          sampled(4),
+          output(5, "rgba16float"),
+          output(6, "r32float"),
+          storage(7, true),
+          uniform(8),
+          sampled(9),
+          sampled(10, "float", "3d"),
+          sampled(11, "float", "3d"),
+          { binding: 12, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
         ],
         true
       ],
@@ -873,7 +895,7 @@ export class SssrRuntime {
       );
       this.dispatchCommon(
         encoder,
-        "intersect",
+        input.atmosphere ? "intersectAir" : "intersect",
         common,
         [
           [0, { buffer: set.rays }],
@@ -883,7 +905,16 @@ export class SssrRuntime {
           [4, this.view(input.environment)],
           [5, this.view(set.raw)],
           [6, this.view(set.rayLength)],
-          [7, debug]
+          [7, debug],
+          ...(input.atmosphere
+            ? ([
+                [8, { buffer: input.atmosphere.parameters }],
+                [9, input.atmosphere.luts.views.transmittance],
+                [10, input.atmosphere.luts.views.scattering],
+                [11, input.atmosphere.luts.views.higherOrderScattering],
+                [12, input.atmosphere.luts.sampler]
+              ] as const)
+            : [])
         ],
         0,
         0,

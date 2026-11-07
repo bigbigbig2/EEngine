@@ -6,7 +6,10 @@ import { resolveGpuEncoder } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { packNativeTemporalSeedView, NATIVE_TEMPORAL_ALLOCATION_BYTES } from "../../gpu/FinalPixelAbi.js";
-import { NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL } from "../../shaders/native_temporal_seed.js";
+import {
+  NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL,
+  nativeTemporalSeedWgsl
+} from "../../shaders/native_temporal_seed.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
@@ -54,10 +57,11 @@ export type NativeTemporalSeedGraphBinder = <T extends object>(
  * FSR3 consumes classification in Native AA and upscale modes on that command. */
 export class NativeTemporalSeed {
   async preparePipelines(): Promise<void> {
-    await Promise.all([this.pipeline.prepare()]);
+    await Promise.all([this.pipeline.prepare(), this.skyPipeline.prepare()]);
   }
 
   private readonly pipeline: PreparedComputePipeline;
+  private readonly skyPipeline: PreparedComputePipeline;
   private readonly groups = new GpuBindGroupCache();
   private active: SeedAllocation | null = null;
   private pending: SeedAllocation | null = null;
@@ -113,6 +117,28 @@ export class NativeTemporalSeed {
         layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
         compute: {
           module: device.createShaderModule({ code: NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL }),
+          entryPoint: "main"
+        }
+      });
+    this.skyPipeline =
+      programs?.skyPipeline ??
+      new PreparedComputePipeline(device, {
+        label: "Temporal/empty sky Seed",
+        layout: "auto",
+        compute: {
+          module: device.createShaderModule({
+            label: "Temporal/empty sky Seed",
+            code: `
+${nativeTemporalSeedWgsl(0, 1, 2, 3, false)}
+@group(0) @binding(0) var<uniform> view: NativeTemporalSeedView;
+fn seed_view() -> NativeTemporalSeedView { return view; }
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= view.control.xy)) { return; }
+  seed_unassigned(id.xy, true);
+}
+`
+          }),
           entryPoint: "main"
         }
       });
@@ -336,6 +362,40 @@ export class NativeTemporalSeed {
         bind("identity", (runtime) => runtime.frame.identity)
       )
     };
+  }
+
+  /** Zero-geometry specialization of the existing sky-motion producer. */
+  addSkyToGraph(
+    graph: FrameGraph,
+    products: { seed: ResourceId; response: ResourceId; identity: ResourceId },
+    bypass: boolean
+  ): void {
+    const pass = graph.add("Temporal/empty sky Seed", {}, (_data, resources, context) => {
+      const command = context.encoder as GPUCommandContext;
+      const uniform = command.allocateTransientBufferAndLoad(this.frame.view.buffer, GPUBufferUsage.UNIFORM);
+      const pipeline = this.skyPipeline.requirePrepared();
+      const group = this.groups.create(this.device, {
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: uniform } },
+          { binding: 1, resource: resolveTextureView(resources.get(products.seed)) },
+          { binding: 2, resource: resolveTextureView(resources.get(products.response)) },
+          { binding: 3, resource: resolveTextureView(resources.get(products.identity)) }
+        ]
+      });
+      const compute = beginNativeComputePass(command, 196, { label: "Temporal/empty sky Seed" });
+      compute.setPipeline(pipeline);
+      compute.setBindGroup(0, group);
+      compute.dispatchWorkgroups(Math.ceil(this.pending!.width / 8), Math.ceil(this.pending!.height / 8));
+      compute.end();
+      if (bypass) {
+        this.acceptSurfaceWrite(command, this.frame);
+      }
+    });
+    pass.write(products.seed);
+    pass.write(products.response);
+    pass.write(products.identity);
+    pass.make_side_effect();
   }
 
   addClassification(

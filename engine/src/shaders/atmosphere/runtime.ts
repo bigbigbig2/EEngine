@@ -21,7 +21,7 @@ struct PhysicalEnvironmentParameters {
   sky_luminance_scale: f32,
   diagnostic_mode: u32,
   aerial_disabled: u32,
-  _pad: u32,
+  solar_disabled: u32,
 };
 struct AtmosphereScatteringSample { rayleigh: vec3f, mie: vec3f, higher_order: vec3f };
 struct AtmosphereTransport { transmittance: vec3f, inscattering: vec3f };
@@ -41,6 +41,7 @@ fn atmosphere_transmittance_uv(r: f32, mu: f32) -> vec2f {
 // b012ad06d858fc035d88aacfd73f092f93c994e4. Preserve finite solar disk at horizon.
 // Copyright/conditions: tools/atmosphere-port/upstream/atmosphere/LICENSE (MIT/BSD).
 fn atmosphere_sun_irradiance(world: vec3f, environment: PhysicalEnvironmentParameters${bufferSolar ? "" : ",\n  trans: texture_2d<f32>, s: sampler"}) -> vec3f {
+  if (environment.solar_disabled != 0u) { return vec3f(0.0); }
   let point=atmosphere_world_to_planet(world,environment.world_to_unit);
   let radius=atmosphere_clamp_radius(length(point));
   let cosine=clamp(dot(normalize(point),normalize(environment.sun_direction_world)),-1.0,1.0);

@@ -1,8 +1,10 @@
+import { planGeometryProductCapacity } from "./GeometryProductCapacity.js";
+import { TransparencyMode } from "../material/enums.js";
 import type { ModelInstanceContent } from "../scene/ModelInstance.js";
 import type { ModelProductAppearance } from "../assets/ModelAsset.js";
 import {
   GeometryProductMultiRuntimeV1,
-  type GeometryProductShardHandleV1
+  type GeometryProductShardHandleV1,
 } from "./GeometryProductMultiRuntime.js";
 import { GeometryPageStreamingRuntimeV1 } from "./GeometryPageStreamingRuntime.js";
 import type { VirtualGeometryResidencyOptionsV1 } from "./VirtualGeometryResidency.js";
@@ -86,7 +88,7 @@ export class GpuModelResidency {
       residency?: VirtualGeometryResidencyOptionsV1;
       metadataBytes?: number;
       cpuMetadataBytes?: number;
-    }>
+    }>,
   ) {}
 
   get products(): GeometryProductMultiRuntimeV1 {
@@ -148,7 +150,7 @@ export class GpuModelResidency {
         retirements: new Set(),
         sourceOwners: 0,
         providerClosing: false,
-        providerReleased: false
+        providerReleased: false,
       };
       this.entries.set(content.identity, entry);
       this.ownedEntries.add(entry);
@@ -182,7 +184,7 @@ export class GpuModelResidency {
         return owned.error;
       },
       publish: (revision: number, fence: Promise<void>) => this.acknowledge(owned, reader, revision, fence),
-      release: (fence: Promise<void>) => (released ??= this.release(owned, reader, fence))
+      release: (fence: Promise<void>) => (released ??= this.release(owned, reader, fence)),
     });
   }
 
@@ -195,14 +197,35 @@ export class GpuModelResidency {
       let pendingPart: ResidentModelPart | undefined;
       try {
         entry.cancel.signal.throwIfAborted();
+        // Resolve appearance classification before choosing the exact source residency cut.
+        const mapped = await entry.content.mapProduct(source);
+        // BLEND has no alpha/topology-preserving coarse proof. Complete source
+        // and refine header pages are pinned by the existing activation owner,
+        // admitted against its real capacity before GPU publication. A custom
+        // material override conservatively pins this Product's complete cut.
+        const exactSource = mapped.materials.some(
+          (material) => material.transparency_mode === TransparencyMode.Transparent,
+        )
+          ? transparentActivationSource(source)
+          : source;
+        if (!this.productsValue) {
+          // Size the very first pinned cut before exposing banks. Subsequent
+          // Products use the existing fenced capacity growth transaction.
+          const planned = planGeometryProductCapacity(
+            [exactSource.descriptor],
+            this.device.limits,
+            this.options?.residency,
+          );
+          this.productsValue = new GeometryProductMultiRuntimeV1(this.device, {
+            ...this.options,
+            descriptors: [exactSource.descriptor],
+            residency: { ...this.options?.residency, initialBankBytes: planned.residency.initialBankBytes },
+          });
+        }
         products = this.products;
-        // Image/material preparation can overlap actual activation-cut IO.
-        const appearance = entry.content.mapProduct(source);
-        void appearance.catch(() => undefined);
         transferred = true;
-        shared = this.acquireSharedProduct(entry, source, products);
+        shared = this.acquireSharedProduct(entry, exactSource, products);
         shard = await this.waitForShared(shared, entry.cancel.signal, true);
-        const mapped = await appearance;
         entry.cancel.signal.throwIfAborted();
         if (mapped.profiles.length !== shard.assetCount) {
           throw new Error("Model profiles do not match admitted Product assets");
@@ -214,7 +237,7 @@ export class GpuModelResidency {
         const part = Object.freeze({
           shard,
           appearance: mapped,
-          geometryIndices: Object.freeze([...indices])
+          geometryIndices: Object.freeze([...indices]),
         });
         // Only the initial admission exposes metadata early. Later revisions
         // must preserve the currently usable part until activation succeeds.
@@ -228,7 +251,7 @@ export class GpuModelResidency {
           const prior = entry.parts.findIndex(
             (value) =>
               value.shard.descriptor.revision === replaces.revision &&
-              value.shard.descriptor.productId.every((byte, i) => byte === replaces.productId[i])
+              value.shard.descriptor.productId.every((byte, i) => byte === replaces.productId[i]),
           );
           if (prior === -1) {
             throw new Error("Model replacement does not identify an active content revision");
@@ -239,7 +262,7 @@ export class GpuModelResidency {
             part: previous,
             revision: entry.revision + 1,
             readers: new Set(entry.readers),
-            fences: []
+            fences: [],
           });
         } else {
           entry.parts.push(part);
@@ -263,7 +286,7 @@ export class GpuModelResidency {
           await products.release(
             shard.productTableSlot,
             shard.productGeneration,
-            this.device.queue.onSubmittedWorkDone()
+            this.device.queue.onSubmittedWorkDone(),
           );
         } else if (!transferred) {
           source.release();
@@ -284,17 +307,17 @@ export class GpuModelResidency {
   private acquireSharedProduct(
     entry: Entry,
     source: GeometryProductRevisionSourceV1,
-    products: GeometryProductMultiRuntimeV1
+    products: GeometryProductMultiRuntimeV1,
   ): SharedProduct {
     const descriptor = source.descriptor;
     const key =
       [...descriptor.productId].map((byte) => byte.toString(16).padStart(2, "0")).join("") +
-      `/${descriptor.revision}`;
+      `/${descriptor.revision}/activation=${Array.from(descriptor.activationPageIds).join(",")}`;
     let metadata: Uint8Array;
     try {
       const estimate = Object.values(descriptor).reduce<number>(
         (sum, value) => sum + (ArrayBuffer.isView(value) ? value.byteLength : 0),
-        4096
+        4096,
       );
       if (estimate > (this.options?.cpuMetadataBytes ?? 32 * 1024 ** 2))
         throw new RangeError("Shared Model Geometry descriptor exceeds its configured CPU budget");
@@ -356,7 +379,7 @@ export class GpuModelResidency {
   private waitForShared(
     shared: SharedProduct,
     signal: AbortSignal,
-    metadata = false
+    metadata = false,
   ): Promise<GeometryProductShardHandleV1> {
     signal.throwIfAborted();
     return new Promise((resolve, reject) => {
@@ -373,7 +396,7 @@ export class GpuModelResidency {
         (error) => {
           signal.removeEventListener("abort", abort);
           reject(error);
-        }
+        },
       );
     });
   }
@@ -397,7 +420,7 @@ export class GpuModelResidency {
         () => {
           admitted = true;
         },
-        () => {}
+        () => {},
       );
       if (admitted && !this.destroyed) {
         throw error;
@@ -455,7 +478,7 @@ export class GpuModelResidency {
         () => entry.retirements.delete(retirement),
         (error) => {
           entry.error = error;
-        }
+        },
       );
     }
   }
@@ -527,7 +550,7 @@ export class GpuModelResidency {
       retirements: this.retirements,
       sharedGeometryProducts: this.sharedProducts.size,
       sharedGeometryMetadataBytes: this.sharedMetadataBytes,
-      products: this.productsValue?.evidence() ?? null
+      products: this.productsValue?.evidence() ?? null,
     });
   }
 
@@ -554,4 +577,39 @@ export class GpuModelResidency {
     this.sharedProducts.clear();
     this.sharedMetadataBytes = 0;
   }
+}
+
+/** Publication-only BLEND exact-cut admission. No frame readback or second
+ * streaming path. Native/WEB Product lineage and original release remain intact. */
+export function transparentActivationSource(
+  source: GeometryProductRevisionSourceV1,
+): GeometryProductRevisionSourceV1 {
+  const descriptor = source.descriptor;
+  const directory = new DataView(
+    descriptor.groupDirectory.buffer,
+    descriptor.groupDirectory.byteOffset,
+    descriptor.groupDirectory.byteLength,
+  );
+  const selected = new Set<number>(descriptor.activationPageIds);
+  // Material graphs and overrides do not carry a per-meshlet topology proof.
+  // Pin all referenced groups in this Product. Ordinary opaque Products keep
+  // their normal bootstrap/streaming policy and pay no additional residency.
+  for (let group = 0; group < directory.byteLength / 16; group++) {
+    selected.add(directory.getUint32(group * 16, true));
+  }
+  return Object.freeze({
+    descriptor: Object.freeze({
+      ...descriptor,
+      activationPageIds: Uint32Array.from([...selected].sort((a, b) => a - b)),
+    }),
+    ...(source.sceneAssetIndices ? { sceneAssetIndices: source.sceneAssetIndices } : {}),
+    readPage: (page: number, signal?: AbortSignal) => source.readPage(page, signal),
+    ...(source.readPages
+      ? {
+          readPages: (pages: ArrayLike<number>, signal?: AbortSignal, priority?: 0 | 1 | 2) =>
+            source.readPages!(pages, signal, priority),
+        }
+      : {}),
+    release: () => source.release(),
+  });
 }

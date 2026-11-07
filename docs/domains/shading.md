@@ -5,6 +5,9 @@ owner: shading
 state: current
 verifies:
   files:
+    - engine/src/render/surface/NativeTransparency.ts
+    - engine/src/shaders/native_transparency.ts
+    - engine/src/gpu/GpuNativeMaterialPublication.ts
     - engine/src/material/AppearanceGraphCompiler.ts
     - engine/src/render/reflections
     - engine/src/shaders/sssr_intersect.ts
@@ -18,6 +21,8 @@ verifies:
     - engine/src/shaders/native_material.ts
     - engine/src/shaders/native_surface.ts
     - engine/src/shaders/native_local_lighting.ts
+    - engine/src/render/passes/EnvironmentResolvePass.ts
+    - engine/src/render/program/ZeroGeometryEnvironment.ts
     - engine/src/render/environment/PhysicalEnvironmentState.ts
     - engine/src/render/gi
     - engine/src/render/rayquery
@@ -50,6 +55,12 @@ verifies:
 ---
 
 # Shading
+
+## 环境成像当前入口（2026-11-07）
+
+`Scene.physical_environment.source`显式选择physical/authored/none并统一背景与IBL；solar/air独立。`PhysicalEnvironmentRuntime`拥有World LUT/参数与有界probe cache，View借用精确anchor的不可变IBL；所有同batch借用scope在同一submit后发布或全部abort。`EnvironmentResolvePass`在SSSR后一次生产FinalHDR，以Rec.709 optical基处理RGB透射，再转工作Rec.2020；旧PhysicalSky/Aerial/Authored background生产owner已经删除。零几何同样复用该Resolve、sky Seed与既有FSR/Post，不再清黑屏替代环境。
+
+SSSR的air specialization只对真实receiver→hit段消费原LUT，miss仍使用完整选定IBL；原SSSR算法和历史保留。FSR3接独立T&C入口，M1无新增透明/介质贡献时显式常量零。SurfelGI保持可选，仅迁移环境/太阳bindings。实际验证、容量、来源、原失败及成本限制见[联合执行M1](../implementation/transparency-environment-execution-plan.md#2026-11-07--m1-实施结果)，目标范围见[最终设计](../design/transparency-environment-final-design.md)；下文较早Sky/Aerial职责描述为其历史接线，不能覆盖当前入口。
 
 ## 当前源码接线
 
@@ -126,3 +137,8 @@ FrameProgram唯一`surfel-gi` stage发布rgba16float、linear Rec709、unexposed
 当前单机完整authored场景、streamed多Product、Lighting矩阵和受控恢复/释放的实际覆盖读执行记录；跨浏览器/GPU、完整AAA画质、超出本轮窗口的长序列/极值峰值与正式evidence/claims仍未完成。小场景闭包或预算有界不能证明这些结果，非Surface基线失败继续留在对应执行计划。
 
 未来接口见[V4 母稿](../architecture/native-shading.md)，来源与 adoption 边界见[porting ledger](../porting/renderer.md)。算法 history/cache 属于算法 owner，Surface 不恢复通用记录或 reuse 操作系统。
+
+
+## Native Forward Transparency
+
+BLEND由`NativeTransparency`消费最终GPU MeshletWork独立route，硬件fragment使用与Native Surface共享的material/PBR/IBL/VSM数学，输出FP32 WBOIT Accum+Reveal。透明不写winner/主depth/HZB/SSSR receiver，不消费opaque屏幕AO/GI；Local/VSM需求在其原producer中合并透明source meshlet bounds。VT使用同全局反馈owner，最后writer后finalize。唯一`EnvironmentResolvePass`完成空气后与OIT合成，并写FSR实际使用的reactive/T&C；opaque motion/depth保持配对。含BLEND的Geometry Product通过原activation固定完整group页，缺预算拒绝准入。资源/成本与实际验证范围只读[联合设计](../design/transparency-environment-final-design.md)和[执行记录M2](../implementation/transparency-environment-execution-plan.md#2026-11-07--m2-实施结果)。

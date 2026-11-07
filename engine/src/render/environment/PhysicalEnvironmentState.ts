@@ -1,3 +1,5 @@
+export type EnvironmentSource = "physical" | "authored" | "none";
+
 export const PHYSICAL_LIGHTING_DIAGNOSTICS = Object.freeze({
   all: 0,
   "background-only": 1,
@@ -7,7 +9,7 @@ export const PHYSICAL_LIGHTING_DIAGNOSTICS = Object.freeze({
   "aerial-only": 5,
   "base-specular-only": 6,
   "coat-only": 7,
-  "emissive-only": 8,
+  "emissive-only": 8
 });
 export type PhysicalLightingDiagnostic = keyof typeof PHYSICAL_LIGHTING_DIAGNOSTICS;
 
@@ -20,6 +22,9 @@ export type PhysicalLightingDiagnostic = keyof typeof PHYSICAL_LIGHTING_DIAGNOST
  */
 export interface PhysicalEnvironmentSnapshot {
   readonly generation: number;
+  readonly solarEnabled: boolean;
+  readonly source: EnvironmentSource;
+  readonly timeSeconds: number;
   readonly lutGeneration: number;
   readonly worldToUnit: number;
   /** Unit vector from a world point toward the sun, not light travel direction. */
@@ -33,6 +38,55 @@ export interface PhysicalEnvironmentSnapshot {
 
 /** Authoritative scene/world input for the pinned Earth atmosphere profile. */
 export class PhysicalEnvironmentInput {
+  /** Background and IBL share this source. Authored requires Scene.lights.environment.
+   * Source changes invalidate View color histories; no GPU resources are owned here. */
+  private sourceValue: EnvironmentSource = "physical";
+  get source(): EnvironmentSource {
+    return this.sourceValue;
+  }
+  set source(source: EnvironmentSource) {
+    this.setSource(source);
+  }
+  private solarValue = true;
+  get solarEnabled(): boolean {
+    return this.solarValue;
+  }
+  set solarEnabled(enabled: boolean) {
+    this.setSolarEnabled(enabled);
+  }
+  /** Absolute simulation time in seconds; rendering never advances this clock. */
+  private timeValue = 0;
+  get timeSeconds(): number {
+    return this.timeValue;
+  }
+  set timeSeconds(value: number) {
+    this.setTimeSeconds(value);
+  }
+
+  setSource(source: EnvironmentSource): void {
+    if (source !== "physical" && source !== "authored" && source !== "none") {
+      throw new RangeError("Unknown environment source");
+    }
+    this.sourceValue = source;
+    this.revision++;
+  }
+
+  setTimeSeconds(timeSeconds: number): void {
+    if (!Number.isFinite(timeSeconds)) {
+      throw new RangeError("Environment time must be finite");
+    }
+    this.timeValue = timeSeconds;
+    this.revision++;
+  }
+
+  setSolarEnabled(enabled: boolean): void {
+    if (typeof enabled !== "boolean") {
+      throw new TypeError("Solar enabled must be boolean");
+    }
+    this.solarValue = enabled;
+    this.revision++;
+  }
+
   readonly profile = "takram-earth-default" as const;
   worldToUnit = 0.001;
   sunDirectionWorld: [number, number, number] = [0.39036003, 0.8922514, 0.22306285];
@@ -90,6 +144,9 @@ export class PhysicalEnvironmentInput {
 
   snapshot(): Omit<PhysicalEnvironmentSnapshot, "generation"> {
     return Object.freeze({
+      solarEnabled: this.solarEnabled,
+      source: this.source,
+      timeSeconds: this.timeSeconds,
       lutGeneration: 1,
       worldToUnit: this.worldToUnit,
       sunDirectionWorld: Object.freeze([...this.sunDirectionWorld]) as readonly [number, number, number],
@@ -97,7 +154,7 @@ export class PhysicalEnvironmentInput {
       skyLuminanceScale: this.skyLuminanceScale,
       lightingDiagnostic: this.lightingDiagnostic,
       aerialPerspectiveEnabled: this.aerialPerspectiveEnabled,
-      shadowLength: Object.freeze([...this.shadowLength]) as readonly [number, number],
+      shadowLength: Object.freeze([...this.shadowLength]) as readonly [number, number]
     });
   }
 }
@@ -123,7 +180,17 @@ export class PhysicalEnvironmentState {
     if (!Number.isInteger(snapshot.lutGeneration) || snapshot.lutGeneration < 0) {
       throw new RangeError("Environment LUT generation must be non-negative");
     }
-    this.pending = { snapshot: Object.freeze({ ...snapshot, generation: this.nextGeneration }), lutReady };
+    if (this.pending !== null) {
+      throw new Error("Environment publication is already staged");
+    }
+    const immutable = Object.freeze({
+      ...snapshot,
+      generation: this.nextGeneration,
+      sunDirectionWorld: Object.freeze([...snapshot.sunDirectionWorld]) as readonly [number, number, number],
+      sunIrradiance: Object.freeze([...snapshot.sunIrradiance]) as readonly [number, number, number],
+      shadowLength: Object.freeze([...snapshot.shadowLength]) as readonly [number, number]
+    });
+    this.pending = { snapshot: immutable, lutReady };
     return this.nextGeneration;
   }
 
@@ -147,6 +214,9 @@ export class PhysicalEnvironmentState {
 
 function validateSnapshot(snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">): void {
   if (
+    typeof snapshot.solarEnabled !== "boolean" ||
+    !["physical", "authored", "none"].includes(snapshot.source) ||
+    !Number.isFinite(snapshot.timeSeconds) ||
     !Object.hasOwn(PHYSICAL_LIGHTING_DIAGNOSTICS, snapshot.lightingDiagnostic) ||
     typeof snapshot.aerialPerspectiveEnabled !== "boolean"
   ) {

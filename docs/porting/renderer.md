@@ -3,6 +3,14 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/shaders/native_transparency.ts
+    - engine/src/shaders/native_visibility.ts
+    - engine/src/shaders/transparent_receiver_bounds.ts
+    - engine/src/render/surface/NativeTransparency.ts
+    - engine/src/gpu/GpuModelResidency.ts
+    - engine/src/render/passes/EnvironmentResolvePass.ts
+    - engine/src/render/program/ZeroGeometryEnvironment.ts
+    - engine/src/render/environment/PhysicalSkyIblResources.ts
     - engine/src/shaders/vsm_admission.ts
     - engine/src/shaders/vsm_allocate_pages.ts
     - engine/src/shaders/vsm_demand_scan.ts
@@ -2772,3 +2780,28 @@ Local 工程集成：`loadAssetRelease.ts` 的离散块激活/逐块退休直接
 | [nanite-webgpu](https://github.com/Scthe/nanite-webgpu/tree/b9cd33f65bb3cdba0464717e0fa621d330d2116f)，`b9cd33f65bb3cdba0464717e0fa621d330d2116f`，MIT；`cullMeshletsPass.wgsl.ts`、`drawnMeshletsBuffer.ts`、`rasterizeSwPass.wgsl.ts` | **仅对照研究** WebGPU cull/indirect/布局，不作完整替代 | 拒绝全 leaf meshlet×instance 预分配、16-bit depth/压缩normal软件光栅与 billboard 替代生产几何；重复实例三角形数量不代表本包独特几何驻留能力。 |
 
 Local original：磁盘 Range/Worker 有界流水线、增量世界与材质事务、完整候选溢出处理、consumer epoch 合并、WebGPU映射/abort/fence/device 生命周期。上述本地方案尚无新 oracle/真实生产 GPU 消费证据；实施后才逐项更新 Adopt/Adapt 与未覆盖列表。旧来源及原失败记录保持原状态。
+
+
+## 2026-11-07 — Transparency × Environment M1 环境成像
+
+本轮不是新增完整外部算法采用。固定来源/许可沿既有Takram `b012ad06d858fc035d88aacfd73f092f93c994e4`与仓库`tools/atmosphere-port/upstream/atmosphere/LICENSE`的MIT/Bruneton BSD；Filament GGX/DFG与AMD FidelityFX SDK `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` MIT保留原NOTICE与采用范围。
+
+| 来源阶段 | 本地owner→产品→消费者 | 模式/差异 |
+| --- | --- | --- |
+| 既有Takram/Bruneton LUT、`atmosphere_sky_transport/atmosphere_to_point` | `PhysicalEnvironmentRuntime`→LUT/scoped IBL；`EnvironmentResolvePass`→FinalHDR→FSR/Post；`sssr_intersect`→hit段辐射→原SSSR filtering | Reuse existing local kernels；无LUT/多散射简化。Rec.709 optical→Rec.2020正确传输是Local math integration；SSSR不复用camera光程 |
+| Takram SunNode/getSolarLuminance，既有`sun.ts` | `atmosphereSunWgsl(true)`→唯一Resolve太阳盘 | Adapt：fragment fwidth改为同2×2pixel quad的显式chord差分；保angular radius、向内smoothstep、太阳photometry、sky transmission。原11case真实GPU pixel oracle沿原容差通过 |
+| 既有Filament GGX/DFG和native oct采样 | `PhysicalSkyIblResources.record`→每View不可变selection；Surface/SSSR/可选GI | Reuse既有128²/8mip/diffuse/GGX采样；精确anchor与四scope同batch/LRU/DFG device共享是Local ownership，未降低卷积样本。authored保原owner |
+| 既有AMD FSR/SSSR与native sky motion | Seed→final mask/独立T&C→FSR，真实hit空气段→SSSR | Reuse既有阶段；增加T&C参数与air specialization，M1无介质新增贡献T&C=0。未改VNDF/trace/history/filter/locks算法 |
+
+source/time选择、immutable snapshot、多scope/admission、commit/abort/fence、zero-geometry FrameGraph specialization与一次Resolve是Local integration；没有从成熟项目虚称移植这些宿主结构。CPU合同、独立GPU光学/太阳oracle、IBL production消费与双View真实Renderer/recovery已执行；详细原失败、数值/画面范围和尚未运行的最终性能资格只读[执行计划M1](../implementation/transparency-environment-execution-plan.md#2026-11-07--m1-实施结果)。M2～M5的来源映射仍属未来设计，不在本账本提升adoption。
+
+
+## 2026-11-07 — Transparency M2 局部移植与本地集成
+
+| 固定来源/revision/license、具体阶段 | 实际本地owner→产品→consumer | 保留/差异/验证范围 |
+| --- | --- | --- |
+| DiligentSamples `41fdf49f7a11a2424794f47ae16281a3fef377b7` Apache-2.0，`Tutorial29_OIT/assets/weighted_blend.psh`、`weighted_resolve.psh`、`src/Tutorial29_OIT.cpp::BS_WeightedBlend/BS_WeightedResolve` | `native_transparency.NATIVE_OIT_TARGETS`→FP32 Accum/Reveal；`EnvironmentResolvePass`→FinalHDR→FSR/Post | **Adapted scoped port**：保additive premultiplied estimator、reveal product、clear0/1、只读深度和一次resolve。Reveal输出R+one-minus-src等价于donor alpha因子；FP32替代FP16/compute合成，A>0零分支替代donor固定1e-5避免低alpha压暗。未采用donor颜色相关weight/ComputeLighting，也非完整Tutorial移植。原文件/Apache许可/哈希见`engine/tests/oracle/reference/wboit/sources.json` |
+| McGuire/Bavoil JCGT2013，2014-05-23修订PDF SHA256 `3472477725e1f84e604f0c91e53c03e20b7158a07576aa26f38668189f858c32`，式(6)/(9) | `NATIVE_OIT_WEIGHT_WGSL`→native forward片元→Accumulator/Reveal→唯一Resolve | **Mathematical implementation**，保alpha乘法、camera-space绝对z、米制profile；全局1/3000归一化在比值抵消。论文文档CC BY-ND 3.0不作源码许可，无复制listing。真实GPU vs independent double含1000×1e-4，多层同时输出source-over误差 |
+| 既有Filament BRDF/DFG、Takram/Bruneton空气与solar、Castano/Jimenez VSM、LibVT/Wicked采样等本仓库固定来源（见原账） | `nativeSurfaceShadingWgsl`共享纯数学→forward radiance/air；`nativeVisibilityShader`→CXY；VT global feedback→原residency；source AABB→原Local/VSM | **Reuse existing kernels + Local integration**，未减少PBR/Coat/normal-moment/VT tail/overflow/air阶段。fragment反馈仅移除compute mailbox；硬件derivative、发布/分流/fence、geometry activation和FSR coverage事实为本地适配，非虚称donor实现 |
+
+模块对应production GPU消费、局部数值/生命周期通过范围和原失败读[执行记录M2](../implementation/transparency-environment-execution-plan.md#2026-11-07--m2-实施结果)。这不晋升完整AAA画质/Performance Improved。M3～M5仍为未来设计。

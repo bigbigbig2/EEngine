@@ -24,6 +24,7 @@ verifies:
 - 当前图片传输与 GPU 驻留：[设计](design/eengine-extreme-web-asset-compression-2026-10.md) / [执行记录](implementation/eengine-extreme-web-asset-compression-execution-2026-10.md)。保留现有 Image/VT 合同、来源及实际实施证据；未来 Offline 编译与 transport 选择归下一项。
 - 统一 Offline Asset Compiler：[设计](design/eengine-offline-asset-compiler-2026-11.md) / [执行计划](implementation/eengine-offline-asset-compiler-execution-2026-11.md)。Exact 优先，统一 Geometry/Query/Image/Material/Instance 编译、增量 CAS 与 Range 发布，吸收原局部 Cook 方案；不替换 Native Shading 算法母稿。
 - Geometry 离线 cook 与运行时虚拟几何统一重构：[设计](design/eengine-geometry-cook-runtime-reconstruction-2026-11.md) / [执行计划](implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md)。2026-11-06 仅完成设计整理、尚未实施；统一覆盖固定 clusterlod 内核、Geometry/Query 产品、发布恢复、持久场景/驻留、全部直接消费者和原包保留。此次 Geometry 重构目标以该设计为准，既有 Offline/用户世界的其他职责保持各自 authority。
+- Transparency × Physical Environment：[最终设计](design/transparency-environment-final-design.md) / [执行计划](implementation/transparency-environment-execution-plan.md)。环境成像、GPU透明与天气介质联合项目；详细模块状态与验证只读执行计划。
 - [实现与 owner 边界](domains/README.md)、[合同](contracts/README.md)、[验证要求](VALIDATION.md)、[来源与移植](porting/README.md)。
 
 详细单元状态、原失败和未完成验证保留在对应执行记录，不由导航页重复维护。其他模块按用户授权启动；暂停不撤销已有实现，也不把未完成资格改写为通过。新模块从当时源码和成熟实现出发，只维护其实际需要的一对设计/执行文档。

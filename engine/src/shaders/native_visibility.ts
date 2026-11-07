@@ -9,10 +9,18 @@ import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
 import {
   FRAME_GEOMETRY_ARENA_HEADER_WORDS as H,
-  FRAME_GEOMETRY_ARENA_VERSION
+  FRAME_GEOMETRY_ARENA_VERSION,
 } from "../gpu/GpuFrameGeometryArenaAbi.js";
 export const NATIVE_VISIBILITY_VIEW_BYTES = 192;
 export const SOFT_VISIBILITY_MAX_FOOTPRINT_PIXELS = 16;
+export interface NativeForwardFragment {
+  readonly lit: boolean;
+  readonly declarations: string;
+  readonly body: string;
+  readonly lightingLayout: readonly GPUBindGroupLayoutEntry[];
+  readonly geometryLayout: readonly GPUBindGroupLayoutEntry[];
+  readonly feedback: boolean;
+}
 export interface NativeVisibilityShader {
   readonly source: string;
   readonly groups: readonly (readonly GPUBindGroupLayoutEntry[])[];
@@ -50,7 +58,7 @@ export function nativeVisibilityView(
     filtered?: boolean;
     source: readonly [number, number, number, number];
     sourcePayload: readonly [number, number, number, number];
-  }>
+  }>,
 ): Uint8Array<ArrayBuffer> {
   if (
     !Number.isInteger(generation) ||
@@ -81,7 +89,7 @@ export function nativeVisibilityView(
   }
   new Uint32Array(bytes.buffer).set(
     [prepared.layout.header.offset / 4, Number(view.filtered ?? false), generation, 0],
-    36
+    36,
   );
   new Uint32Array(bytes.buffer).set(view.source, 40);
   new Uint32Array(bytes.buffer).set(view.sourcePayload, 44);
@@ -96,16 +104,19 @@ export function nativeVisibilityShader(
   materialLayout: readonly GPUBindGroupLayoutEntry[],
   {
     partitioned = false,
-    productGeometry = false
+    productGeometry = false,
+    forward,
   }: Readonly<{
     partitioned?: boolean;
     productGeometry?: boolean;
-  }> = {}
+    forward?: NativeForwardFragment;
+  }> = {},
 ): NativeVisibilityShader {
   if (program === null && materialLayout.length !== 0) {
     throw new RangeError("OPAQUE visibility cannot bind material textures");
   }
   if (
+    !forward &&
     program !== null &&
     (program.outputs.alpha?.length !== 1 || Object.keys(program.outputs).length !== 1)
   ) {
@@ -114,19 +125,18 @@ export function nativeVisibilityShader(
   const dependencies = new Set(
     program?.inputs
       .filter((input) => input.domain !== "dynamic" && input.domain !== "nonlocal")
-      .map((input) => input.name)
+      .map((input) => input.name),
   );
-  const needsNormal = [
-    "normal",
-    "worldNormal",
-    "viewNormal",
-    "tangent",
-    "worldTangent",
-    "viewDirection"
-  ].some((name) => dependencies.has(name));
-  const needsTangent = dependencies.has("tangent") || dependencies.has("worldTangent");
+  const needsNormal =
+    !!forward?.lit ||
+    ["normal", "worldNormal", "viewNormal", "tangent", "worldTangent", "viewDirection"].some((name) =>
+      dependencies.has(name),
+    );
+  const needsTangent = !!forward?.lit || dependencies.has("tangent") || dependencies.has("worldTangent");
   const needsPosition =
-    needsNormal || ["position", "worldPosition", "viewPosition"].some((name) => dependencies.has(name));
+    !!forward ||
+    needsNormal ||
+    ["position", "worldPosition", "viewPosition"].some((name) => dependencies.has(name));
   const fields: string[] = [];
   const vertexInputs: string[] = [];
   const expressions: Record<string, string> = {
@@ -140,7 +150,7 @@ export function nativeVisibilityShader(
       "vec4f(native_visibility_normal(view.camera_position.xyz - fragment.world_position.xyz, normal), 0.0)",
     cameraPosition: "vec4f(view.camera_position.xyz, 1.0)",
     viewPosition: "view.view_matrix * fragment.world_position",
-    viewNormal: "view.view_matrix * vec4f(normal, 0.0)"
+    viewNormal: "view.view_matrix * vec4f(normal, 0.0)",
   };
   for (const [index, name] of ["uv0", "uv1", "uv2"].entries()) {
     if (!dependencies.has(name)) {
@@ -204,14 +214,14 @@ struct NativeVisibilityView {
 @group(0) @binding(2) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(3) var<uniform> view: NativeVisibilityView;
 @group(0) @binding(4) var<storage, read> vertex_payload: array<u32>;
-@group(2) @binding(1) var<storage, read> native_directory: array<NativeRasterDirectoryEntry>;
+@group(2) @binding(${forward ? 5 : 1}) var<storage, read> native_directory: array<NativeRasterDirectoryEntry>;
 @group(2) @binding(3) var<uniform> route: vec4u;
 ${
   program === null
     ? ""
-    : `@group(2) @binding(0) var<storage, read> native_constants: array<f32>;
+    : `@group(2) @binding(0) var<storage, read> native_constants: array<${forward ? "u32" : "f32"}>;
 @group(2) @binding(4) var<uniform> native_frame_inputs: array<vec4f, ${Math.max(program.inputCount, 1)}>;
-fn native_material_constant(base: u32, slot: u32) -> f32 { return native_constants[base + slot]; }`
+fn native_material_constant(base: u32, slot: u32) -> f32 { return ${forward ? "bitcast<f32>(native_constants[native_constants[2u] + base + slot])" : "native_constants[base + slot]"}; }`
 }
 ${
   partitioned
@@ -228,7 +238,8 @@ ${Array.from({ length: 4 }, (_, index) => `@group(0) @binding(${index + 9}) var<
 }
 ${surfaceGeometryDecodeWgsl(productGeometry, "arena").replaceAll("settings.source", "view.source")}
 
-${program === null ? "" : program.source + nativeCoverageEvaluationWgsl(program)}
+${forward?.declarations ?? ""}
+${program === null ? "" : program.source + (forward ? "" : nativeCoverageEvaluationWgsl(program))}
 struct NativeVisibilityVertex {
   @builtin(position) position: vec4f,
   @location(0) @interpolate(flat) work: u32,
@@ -257,7 +268,7 @@ fn native_visibility_vertex(@builtin(vertex_index) vertex: u32, @builtin(instanc
   if work.instance_slot >= arrayLength(&frame_instances) || work.material_slot_or_range >= arrayLength(&native_directory) { return output; }
   let instance = frame_instances[work.instance_slot];
   let material = native_directory[work.material_slot_or_range];
-  if instance.generation != generation || (instance.source.flags & 64u) != 0u ||
+  if instance.generation != generation || (instance.source.flags & 64u) ${forward ? "==" : "!="} 0u ||
     material.raster_class != route.x || material.valid == 0u { return output; }
   let header = view.arena.x;
   if arena[header + ${H.version}u] != ${FRAME_GEOMETRY_ARENA_VERSION}u { return output; }
@@ -308,11 +319,12 @@ ${
     : ""
 }
 @fragment
-fn native_visibility_fragment(fragment: NativeVisibilityVertex) -> @location(0) u32 {
+fn native_visibility_fragment(fragment: NativeVisibilityVertex) -> ${forward ? "NativeOitOutput" : "@location(0) u32"} {
   ${program === null ? "" : "let entry = native_directory[fragment.material];"}
   ${
     needsNormal
-      ? `let geometric = native_visibility_normal(cross(dpdx(fragment.world_position.xyz), dpdy(fragment.world_position.xyz)), vec3f(0.0, 0.0, 1.0));
+      ? `let derivative_face = native_visibility_normal(cross(dpdx(fragment.world_position.xyz), dpdy(fragment.world_position.xyz)), vec3f(0.0, 0.0, 1.0));
+  let geometric = select(derivative_face, -derivative_face, dot(derivative_face, view.camera_position.xyz - fragment.world_position.xyz) < 0.0);
   let unflipped = native_visibility_normal(fragment.normal.xyz, geometric);
   let flip = (fragment.flags & 16u) != 0u && dot(unflipped, view.camera_position.xyz - fragment.world_position.xyz) < 0.0;
   let normal = select(unflipped, -unflipped, flip);`
@@ -328,26 +340,32 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex) -> @location(0) 
   ${program === null ? "" : `var inputs: NativeMaterialInputs;\n${inputs}`}
 
   ${
-    program === null
-      ? ""
-      : `// Derivatives are evaluated before any coverage discard.
+    forward
+      ? forward.body
+      : program === null
+        ? ""
+        : `// Derivatives are evaluated before any coverage discard.
   let alpha = native_coverage_alpha(entry.constant_base, inputs);
   if alpha < native_coverage_cutoff(entry.constant_base) { discard; }`
   }
-  let key = eengine_visibility_key_try_encode(fragment.work, fragment.primitive);
+  ${
+    forward
+      ? ""
+      : `let key = eengine_visibility_key_try_encode(fragment.work, fragment.primitive);
   if key.valid == 0u { discard; }
-  return key.key;
+  return key.key;`
+  }
 }
 `;
   const read = (binding: number, visibility: number): GPUBindGroupLayoutEntry => ({
     binding,
     visibility,
-    buffer: { type: "read-only-storage" }
+    buffer: { type: "read-only-storage" },
   });
   const uniform = (binding: number, visibility: number, size: number): GPUBindGroupLayoutEntry => ({
     binding,
     visibility,
-    buffer: { type: "uniform", minBindingSize: size }
+    buffer: { type: "uniform", minBindingSize: size },
   });
   const groups = [
     [
@@ -357,21 +375,23 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex) -> @location(0) 
       read(4, 1),
       uniform(3, 3, NATIVE_VISIBILITY_VIEW_BYTES),
       ...(partitioned ? [read(5, 1), read(6, 1), uniform(7, 1, 16)] : []),
-      ...(productGeometry ? [read(8, 1), read(9, 1), read(10, 1), read(11, 1), read(12, 1)] : [])
+      ...(forward?.geometryLayout ?? []),
+      ...(productGeometry ? [read(8, 1), read(9, 1), read(10, 1), read(11, 1), read(12, 1)] : []),
     ],
-    [],
+    forward?.lightingLayout ?? [],
     [
-      read(1, program === null ? 1 : 3),
+      ...(forward?.feedback ? [{ binding: 1, visibility: 2, buffer: { type: "storage" as const } }] : []),
+      read(forward ? 5 : 1, program === null ? 1 : 3),
       uniform(3, 1, 16),
-      ...(program === null ? [] : [read(0, 2), uniform(4, 2, Math.max(program.inputCount, 1) * 16)])
+      ...(program === null ? [] : [read(0, 2), uniform(4, 2, Math.max(program.inputCount, 1) * 16)]),
     ],
-    materialLayout.map((entry) => ({ ...entry, visibility: 2 }))
+    materialLayout.map((entry) => ({ ...entry, visibility: 2 })),
   ];
   return Object.freeze({
     source,
     groups: Object.freeze(groups),
     vertexEntryPoint: "native_visibility_vertex",
-    fragmentEntryPoint: "native_visibility_fragment"
+    fragmentEntryPoint: "native_visibility_fragment",
   });
 }
 /** Nanite-style compute software rasterizer for sub-pixel and micro-polygon OPAQUE
@@ -385,8 +405,8 @@ export function nativeSoftVisibilityWgsl(productGeometry = false): string {
         ...Array.from(
           { length: 4 },
           (_, index) =>
-            `@group(0) @binding(${index + 9}) var<storage, read> product_bank_${index}: array<u32>;`
-        )
+            `@group(0) @binding(${index + 9}) var<storage, read> product_bank_${index}: array<u32>;`,
+        ),
       ].join("\n")
     : "";
   return /* wgsl */ `

@@ -22,6 +22,29 @@ export interface AppearanceProgramLease {
   release(): void;
 }
 
+/** Finite native forward raster profile, kept distinct from compute programs. */
+export interface AppearanceRenderDescriptor {
+  readonly source: string;
+  readonly vertexEntryPoint: string;
+  readonly fragmentEntryPoint: string;
+  readonly groups: readonly (readonly GPUBindGroupLayoutEntry[])[];
+  readonly targets: readonly GPUColorTargetState[];
+}
+export interface AppearanceRenderLease {
+  readonly key: string;
+  readonly ready: Promise<
+    Readonly<{
+      layouts: readonly GPUBindGroupLayout[];
+      pipelines: readonly [GPURenderPipeline, GPURenderPipeline];
+    }>
+  >;
+  release(): void;
+}
+interface RenderEntry {
+  readonly ready: AppearanceRenderLease["ready"];
+  refs: number;
+}
+
 export interface AppearanceProgramBudget {
   readonly maxPrograms: number;
   readonly maxConcurrentCompiles: number;
@@ -45,6 +68,7 @@ interface Entry {
  * No encoder, submit, readback, or material-instance numeric values in the key.
  */
 export class AppearanceProgramRegistry {
+  private readonly renderEntries = new Map<string, RenderEntry>();
   private readonly entries = new Map<string, Entry>();
   private readonly queue: Entry[] = [];
   private readonly stopListeners = new Set<(reason: Error) => void>();
@@ -162,6 +186,166 @@ export class AppearanceProgramRegistry {
     });
   }
 
+  acquireRender(descriptor: AppearanceRenderDescriptor): AppearanceRenderLease {
+    if (this.failure !== null) {
+      throw this.failure;
+    }
+    const snapshot = structuredClone(descriptor);
+    this.preflightRender(snapshot);
+    const key = JSON.stringify(snapshot);
+    let entry = this.renderEntries.get(key);
+    if (!entry) {
+      if (this.renderEntries.size >= this.budget.maxPrograms) {
+        const victim = [...this.renderEntries].find(([, value]) => value.refs === 0);
+        if (!victim) {
+          throw new RangeError("Appearance render program capacity exhausted before publication");
+        }
+        this.renderEntries.delete(victim[0]);
+      }
+      const ready = PipelineCompilationQueue.forDevice(this.device).run(async () => {
+        if (this.failure) {
+          throw this.failure;
+        }
+        const module = this.device.createShaderModule({ code: snapshot.source });
+        const info = await module.getCompilationInfo();
+        const errors = info.messages.filter((message) => message.type === "error");
+        if (errors.length) {
+          throw new Error(
+            errors
+              .map(
+                (message) => `Native forward WGSL ${message.lineNum}:${message.linePos}: ${message.message}`,
+              )
+              .join("\n"),
+          );
+        }
+        const layouts = snapshot.groups.map((entries) => this.device.createBindGroupLayout({ entries }));
+        const layout = this.device.createPipelineLayout({ bindGroupLayouts: layouts });
+        const pipelines = await Promise.all(
+          (["back", "none"] as const).map((cullMode) =>
+            this.device.createRenderPipelineAsync({
+              label: "Native forward/WBOIT",
+              layout,
+              vertex: { module, entryPoint: snapshot.vertexEntryPoint },
+              fragment: { module, entryPoint: snapshot.fragmentEntryPoint, targets: snapshot.targets },
+              primitive: { topology: "triangle-list", frontFace: "ccw", cullMode },
+              depthStencil: {
+                format: "depth32float",
+                depthWriteEnabled: false,
+                depthCompare: "greater",
+              },
+            }),
+          ),
+        );
+        if (this.failure) {
+          throw this.failure;
+        }
+        return Object.freeze({ layouts, pipelines: pipelines as [GPURenderPipeline, GPURenderPipeline] });
+      });
+      void ready.catch(() => undefined);
+      entry = { ready, refs: 0 };
+      this.renderEntries.set(key, entry);
+    }
+    const owned = entry;
+    owned.refs++;
+    let released = false;
+    return Object.freeze({
+      key,
+      ready: owned.ready,
+      release: () => {
+        if (!released) {
+          released = true;
+          owned.refs--;
+          // No render cache retains failed/retired candidates. Active publications
+          // pin their pair; already encoded draws retain their own GPU references.
+          if (owned.refs === 0 && this.renderEntries.get(key) === owned) {
+            this.renderEntries.delete(key);
+          }
+        }
+      },
+    });
+  }
+
+  preflightRender(value: AppearanceRenderDescriptor): void {
+    if (this.failure) {
+      throw this.failure;
+    }
+    const limits = this.device.limits;
+    if (
+      !this.device.features.has("float32-blendable") ||
+      limits.maxColorAttachments < 2 ||
+      limits.maxColorAttachmentBytesPerSample < 20 ||
+      value.targets.length !== 2 ||
+      new TextEncoder().encode(value.source).byteLength > this.budget.maxSourceBytes ||
+      value.groups.length > limits.maxBindGroups
+    ) {
+      throw new RangeError("BLEND requires the complete FP32 WBOIT render profile before publication");
+    }
+    for (const stage of [GPUShaderStage.VERTEX, GPUShaderStage.FRAGMENT]) {
+      let storage = 0,
+        uniforms = 0,
+        textures = 0,
+        samplers = 0;
+      for (const group of value.groups) {
+        const seen = new Set<number>();
+        for (const entry of group) {
+          if (
+            !Number.isInteger(entry.binding) ||
+            entry.binding < 0 ||
+            entry.binding >= limits.maxBindingsPerBindGroup ||
+            seen.has(entry.binding) ||
+            entry.visibility === 0 ||
+            (entry.visibility & ~3) !== 0 ||
+            [entry.buffer, entry.texture, entry.sampler, entry.storageTexture].filter(
+              (kind) => kind !== undefined,
+            ).length !== 1
+          ) {
+            throw new RangeError("Native forward binding profile exceeds negotiated limits");
+          }
+          seen.add(entry.binding);
+          if (entry.buffer) {
+            const minimum = entry.buffer.minBindingSize ?? 0;
+            const maximum =
+              entry.buffer.type === "uniform"
+                ? limits.maxUniformBufferBindingSize
+                : limits.maxStorageBufferBindingSize;
+            if (
+              entry.buffer.hasDynamicOffset ||
+              !Number.isSafeInteger(minimum) ||
+              minimum < 0 ||
+              minimum > maximum
+            ) {
+              throw new RangeError("Native forward buffer binding violates negotiated limits");
+            }
+          }
+          if ((entry.visibility & stage) === 0) {
+            continue;
+          }
+          if (entry.buffer) {
+            if (entry.buffer.type === "uniform") {
+              uniforms++;
+            } else {
+              storage++;
+            }
+          }
+          if (entry.texture) {
+            textures++;
+          }
+          if (entry.sampler) {
+            samplers++;
+          }
+        }
+      }
+      if (
+        storage > limits.maxStorageBuffersPerShaderStage ||
+        uniforms > limits.maxUniformBuffersPerShaderStage ||
+        textures > limits.maxSampledTexturesPerShaderStage ||
+        samplers > limits.maxSamplersPerShaderStage
+      ) {
+        throw new RangeError("Native forward stage resources exceed negotiated limits");
+      }
+    }
+  }
+
   /** Negotiate a complete resource profile before any publication resources are created. */
   preflight(descriptor: AppearanceProgramDescriptor): void {
     if (this.failure !== null) throw this.failure;
@@ -174,6 +358,8 @@ export class AppearanceProgramRegistry {
     queued: number;
     compiling: number;
     stopped: boolean;
+    renderPrograms: number;
+    referencedRenderPrograms: number;
   }> {
     return Object.freeze({
       programs: this.entries.size,
@@ -181,6 +367,8 @@ export class AppearanceProgramRegistry {
       queued: this.queue.length,
       compiling: this.compiling,
       stopped: this.failure !== null,
+      renderPrograms: this.renderEntries.size,
+      referencedRenderPrograms: [...this.renderEntries.values()].filter((entry) => entry.refs > 0).length,
     });
   }
 
@@ -281,6 +469,7 @@ export class AppearanceProgramRegistry {
     for (const entry of this.entries.values()) if (entry.state !== "ready") entry.reject(reason);
     this.queue.length = 0;
     this.entries.clear();
+    this.renderEntries.clear();
     for (const callback of this.stopListeners) callback(reason);
     this.stopListeners.clear();
   }

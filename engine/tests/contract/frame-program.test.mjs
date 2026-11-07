@@ -30,6 +30,7 @@ const scene = {
   activeSets: [0],
   hasLit: true,
   physicalEnvironment: true,
+  environmentSource: "physical",
 };
 
 test("Surfel GI publishes one full-rate diffuse product before Surface", () => {
@@ -95,8 +96,7 @@ test("Frame Program closes the current scene product demand with a structural ke
     "local-light-work",
     "surface-radiance",
     "temporal-seed",
-    "sky-radiance",
-    "aerial-radiance",
+    "environment-resolved-hdr",
     "reconstructed-color",
     "swapchain",
   ])
@@ -105,9 +105,9 @@ test("Frame Program closes the current scene product demand with a structural ke
   assert.deepEqual(first.facts.find((fact) => fact.product === "local-light-work").consumers, ["surface"]);
   assert.deepEqual(first.facts.find((fact) => fact.product === "hzb").consumers, ["visibility"]);
   assert.notEqual(first.key, buildFrameProgram({ ...scene, internalWidth: 800 }).key);
-  const noEnvironment = buildFrameProgram({ ...scene, physicalEnvironment: false });
+  const noEnvironment = buildFrameProgram({ ...scene, physicalEnvironment: false, environmentSource: "none" });
   assert.ok(!noEnvironment.products.includes("sky-radiance"));
-  assert.ok(!noEnvironment.products.includes("aerial-radiance"));
+  assert.ok(!noEnvironment.products.includes("environment-resolved-hdr"));
   const unlit = buildFrameProgram({ ...scene, hasLit: false });
   assert.ok(!unlit.products.includes("local-light-work"));
   assert.deepEqual(first.facts.find((fact) => fact.product === "temporal-seed").consumers, [
@@ -167,7 +167,7 @@ test("AO debug declares its actual scalar consumer and disabled debug stays neut
 test("directional shadows demand independent Geometry only for an enabled lit consumer", () => {
   for (const shadowProfile of ["vsm-directional-high", "vsm-directional-bounded"]) {
     assert.throws(
-      () => buildFrameProgram({ ...scene, physicalEnvironment: false, shadowProfile }),
+      () => buildFrameProgram({ ...scene, physicalEnvironment: false, environmentSource: "none", shadowProfile }),
       /Physical Sun consumer/,
     );
     const plan = buildFrameProgram({ ...scene, shadowProfile });
@@ -188,7 +188,7 @@ test("directional shadows demand independent Geometry only for an enabled lit co
   );
   const unlit = buildFrameProgram({ ...scene, hasLit: false, shadowProfile: "off" });
   assert.ok(!unlit.products.includes("shadow-geometry-work"));
-  const noSun = buildFrameProgram({ ...scene, physicalEnvironment: false, shadowProfile: "shadow-disabled" });
+  const noSun = buildFrameProgram({ ...scene, physicalEnvironment: false, environmentSource: "none", shadowProfile: "shadow-disabled" });
   assert.ok(!noSun.stages.includes("vsm"));
   assert.ok(!noSun.products.includes("shadow-sampling"));
 });
@@ -202,7 +202,7 @@ test("Shadow sampling is a committed work-domain product with a real Physical Su
   assert.deepEqual(mask.consumers, ["surface"]);
   const noSun = buildFrameProgram({
     ...scene,
-    physicalEnvironment: false,
+    physicalEnvironment: false, environmentSource: "none",
     shadowProfile: "shadow-disabled",
   });
   assert.ok(!noSun.products.includes("shadow-sampling"));
@@ -236,7 +236,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     previousHzb: false,
     activeSets: [0],
     hasLit: false,
-    physicalEnvironment: false,
+    physicalEnvironment: false, environmentSource: "none",
     capabilityProfile: "7",
   };
   const plan = buildFrameProgram(request);
@@ -364,6 +364,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
   };
   const bindings = {
     kind: "scene",
+    authoredBackground: { source: "none", exposure: 1, blur: 0 },
     deviceEpoch: 7,
     job,
     runtime,
@@ -614,42 +615,21 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     luts: { views: lut },
     ibl: { specularTexture: {}, views: { diffuse: {}, specular: {}, dfg: {} } },
   };
-  const environmentPlan = buildFrameProgram({ ...request, physicalEnvironment: true });
+  const environmentPlan = buildFrameProgram({ ...request, physicalEnvironment: true, environmentSource: "physical" });
   const environmentOwners = {
     ...owners,
-    sky: {
+    environmentResolve: {
       addToGraph(graph, input) {
-        const pass = graph.add("test/Sky", {}, () => {});
-        pass.read(input.hdr);
-        pass.read(input.depth);
-        pass.read(input.transmittance);
-        pass.read(input.scattering);
-        pass.read(input.higherOrder);
-        pass.read(input.environment);
-        return pass.write(input.hdr);
-      },
-    },
-    aerial: {
-      addToGraph(graph, input) {
-        const pass = graph.add("test/Aerial", {}, () => {});
-        pass.read(input.scene);
-        pass.read(input.depth);
-        pass.read(input.transmittance);
-        pass.read(input.scattering);
-        pass.read(input.higherOrder);
-        pass.read(input.environment);
-        return pass.create("test/aerial", {
-          kind: "transient_texture",
-          width: 640,
-          height: 360,
-          format: "rgba16float",
-          domain: "internal-full",
-          usage: 7,
-        });
-      },
-    },
+        const pass = graph.add("test/Environment Resolve", {}, () => {});
+        for (const resource of [input.scene, input.depth, input.transmittance, input.scattering, input.higherOrder, input.environment]) {
+          pass.read(resource);
+        }
+        return pass.create("test/final hdr", { kind: "transient_texture", width: 640, height: 360,
+          format: "rgba16float", domain: "internal-full", usage: 7 });
+      }
+    }
   };
-  const environmentBindings = { ...bindings, environment };
+  const environmentBindings = { ...bindings, environment, authoredBackground: { source: "physical", exposure: 1, blur: 0 } };
   assertFrameProgramBindings(environmentPlan, environmentBindings);
   const withEnvironment = lowerFrameProgram(environmentPlan, environmentBindings, environmentOwners).dump();
   assert.deepEqual(
@@ -658,8 +638,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
       "test/Visibility",
       "NativeSurface/native opaque",
       "test/Seed classification",
-      "test/Sky",
-      "test/Aerial",
+      "test/Environment Resolve",
       "test/FSR3",
       "test/Radiometry",
       "test/Bloom",
@@ -782,7 +761,7 @@ test("SSSR declares finite opaque correction and selected debug dependencies", (
     assert.ok(!off.products.includes(product));
   }
   assert.ok(on.stages.indexOf("surface") < on.stages.indexOf("sssr"));
-  assert.ok(on.stages.indexOf("sssr") < on.stages.indexOf("physical-sky"));
+  assert.ok(on.stages.indexOf("sssr") < on.stages.indexOf("environment-resolve"));
   const debug = buildFrameProgram({
     ...scene,
     reflectionProfile: "base-coat",
@@ -807,7 +786,7 @@ test("AO temporal preview declares an internal color producer before reconstruct
       [request.internalWidth, request.internalHeight]);
     assert.deepEqual(preview.facts.find((f) => f.product === "ao-preview-radiance").consumers, ["fsr3"]);
     assert.ok(preview.products.includes("temporal-mask"));
-    assert.ok(preview.facts.find((f) => f.product === "aerial-radiance").consumers.includes("radiometry"));
+    assert.ok(preview.facts.find((f) => f.product === "environment-resolved-hdr").consumers.includes("radiometry"));
     assert.ok(!preview.facts.find((f) => f.product === "reconstructed-color").consumers.includes("radiometry"));
     const raw = buildFrameProgram({ ...request, debugView: "ambient-occlusion" });
     assert.ok(!raw.products.includes("ao-preview-radiance"));

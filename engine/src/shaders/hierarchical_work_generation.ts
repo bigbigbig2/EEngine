@@ -321,6 +321,7 @@ fn hierarchy_cluster_cone_backfacing(
   instance: EEngineInstanceRecord,
   camera_position: vec3f
 ) -> bool {
+  if (instance.flags & 16u) != 0u { return false; }
   if (cluster.flags & R3_CLUSTER_CONE_VALID) == 0u ||
     (cluster.flags & R3_CLUSTER_DOUBLE_SIDED) != 0u {
     return false;
@@ -566,7 +567,7 @@ ${
           );
           if cluster.child_count == 0u ||
             !hierarchy_refinement_allowed(geometry, cluster) ||
-            projected_error <= hierarchy_view.sse.x {
+            ((instance.flags & 64u) == 0u && projected_error <= hierarchy_view.sse.x) {
             selected = hierarchy_shadow_selected(sphere);
           } else {
             expand = true;
@@ -826,7 +827,7 @@ ${
           traversal_lod_anchors[work.instance_record_index], &traversal_view
         );
         if hierarchy_shadow_requested(sphere) && hierarchy_sphere_in_frustum(sphere, &traversal_view) &&
-          projected_error > traversal_view.sse.x {
+          ((instance.flags & 64u) != 0u || projected_error > traversal_view.sse.x) {
           if (traversal_view.hzb.w & R3_FEATURE_HZB) != 0u &&
             hierarchy_virtual_traversal_hzb_occluded(node, instance) {
             atomicAdd(&hierarchy_wg_rejected_hzb, 1u);
@@ -914,7 +915,7 @@ ${
         );
         if cluster.child_count == 0u ||
           !hierarchy_refinement_allowed(geometry, cluster) ||
-          projected_error <= traversal_view.sse.x {
+          ((instance.flags & 64u) == 0u && projected_error <= traversal_view.sse.x) {
           selected = hierarchy_shadow_selected(sphere);
         } else {
           expand = true;

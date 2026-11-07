@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { PhysicalSkyPass } from "../../.test-dist/render/passes/PhysicalSkyPass.js";
+import { EnvironmentResolvePass } from "../../.test-dist/render/passes/EnvironmentResolvePass.js";
 import { PACKED_CAMERA_TYPE } from "../../.test-dist/shaders/packed_camera.js";
 import { decodeFloat16, encodeFloat16 } from "../../.test-dist/core/Float16.js";
 
@@ -36,7 +36,7 @@ export async function runPhysicalSunDiskGpuOracle(device) {
   const environment = buffer(64, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
   const exposure = buffer(16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
   const hdr = texture({ size: [width, height], format: "rgba16float",
-    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
   const depth = texture({ size: [width, height], format: "depth32float",
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
   const trans = texture({ size: [256, 64], format: "rgba16float",
@@ -51,44 +51,29 @@ export async function runPhysicalSunDiskGpuOracle(device) {
   }
   device.queue.writeTexture({ texture: trans }, transValues, { bytesPerRow: 256 * 8 }, [256, 64]);
   const readback = buffer(width * height * 8, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
-  const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
-  let descriptor;
-  let pipeline;
-  const graphics = {
-    render_pipelines: {
-      async prepare(value) {
-        descriptor = value;
-        const layouts = value.layout.bindGroupLayouts.map((v) => device.createBindGroupLayout(v));
-        pipeline = await device.createRenderPipelineAsync({
-          ...value,
-          layout: device.createPipelineLayout({ bindGroupLayouts: layouts }),
-          vertex: { ...value.vertex, module: device.createShaderModule(value.vertex.module) },
-          fragment: { ...value.fragment, module: device.createShaderModule(value.fragment.module) },
-        });
-      },
-      requirePrepared(value) {
-        assert.equal(value, descriptor);
-        return pipeline;
-      },
-    },
-    samplers: { obtain: () => sampler },
-    setPipelineBindings(pass, value, groups) {
-      assert.equal(value, descriptor);
-      groups.forEach((entries, index) => pass.setBindGroup(index, device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(index),
-        entries: entries.map((resource, binding) => ({ binding, resource })),
-      })));
-    },
-  };
-  const owner = new PhysicalSkyPass(graphics);
-  const bindings = { hdr, depth, camera, transmittance: trans, scattering,
-    higherOrder: higher, environment, preExposure: exposure };
+  const owner = new EnvironmentResolvePass(device);
+  const output = texture({ size: [width, height], format: "rgba16float",
+    usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
+  const settings = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  resources.push(settings);
+  const bindings = { scene: hdr, depth, camera, transmittance: trans, scattering,
+    higherOrder: higher, environment, preExposure: exposure, width, height,
+    settings: { source: "physical", exposure: 1, blur: 0 } };
   let encode;
   const graph = {
     add(_name, data, callback) {
-      encode = (encoder) => callback(data, { get: (id) => id }, { gpu_encoder: encoder });
-      return { write: (id) => id, read() {} };
-    },
+      encode = (encoder) => callback(data, { get: (id) => id }, { encoder: {
+        gpu_encoder: encoder,
+        allocateTransientBufferAndLoad(data, usage) {
+          const value = buffer(data.byteLength, usage | GPUBufferUsage.COPY_DST);
+          device.queue.writeBuffer(value, 0, data);
+          return value;
+        }, writeBuffer(buffer, offset, data, start, bytes) {
+          device.queue.writeBuffer(buffer, offset, data, start, bytes);
+        }
+      } });
+      return { create: () => output, write: (id) => id, read() {} };
+    }
   };
   const normalize = (v) => {
     const length = Math.hypot(...v);
@@ -123,6 +108,7 @@ export async function runPhysicalSunDiskGpuOracle(device) {
     const parameters = new Float32Array(16);
     parameters.set([...sun, 0.001, ...solar, 1, skyScale]);
     new Uint32Array(parameters.buffer)[9] = diagnostic;
+    new Uint32Array(parameters.buffer)[10] = 1;
     device.queue.writeBuffer(environment, 0, parameters);
     device.queue.writeBuffer(exposure, 0, new Float32Array([preExposure, 0, 0, 0]));
     const encoder = device.createCommandEncoder();
@@ -133,7 +119,7 @@ export async function runPhysicalSunDiskGpuOracle(device) {
     });
     clear.end();
     encode(encoder);
-    encoder.copyTextureToBuffer({ texture: hdr }, { buffer: readback, bytesPerRow: width * 8 }, [width, height]);
+    encoder.copyTextureToBuffer({ texture: output }, { buffer: readback, bytesPerRow: width * 8 }, [width, height]);
     device.queue.submit([encoder.finish()]);
     await readback.mapAsync(GPUMapMode.READ);
     const pixels = Array.from(new Uint16Array(readback.getMappedRange()), decodeFloat16);

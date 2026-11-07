@@ -136,6 +136,31 @@ fn native_vt_record(page: u32, kind: u32) {
 }
 `;
 
+/** Fragment-safe feedback: exact global wanted/used/union append, no workgroup state. */
+export const VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL = /* wgsl */ `
+@group(2) @binding(1) var<storage, read_write> native_vt_feedback: array<atomic<u32>>;
+fn native_vt_record(page: u32, kind: u32) {
+  // Reject out-of-domain IDs before forming a nonzero, nonwrapping key.
+  if page >= ${VT_PAGE_CAPACITY}u { return; }
+  if atomicLoad(&native_vt_feedback[0u]) == 0u || page >= atomicLoad(&native_vt_feedback[1u]) { return; }
+  let word = page >> 5u;
+  let mask = 1u << (page & 31u);
+  let bits = atomicLoad(&native_vt_feedback[select(6u, 7u, kind == 2u)]);
+  // Bits only grow until all Surface readers complete. A repeated texel can
+  // skip the contended RMW; racing first writers still merge without loss.
+  if (atomicLoad(&native_vt_feedback[bits + word]) & mask) != 0u { return; }
+  if (atomicOr(&native_vt_feedback[bits + word], mask) & mask) != 0u { return; }
+  let union_offset = atomicLoad(&native_vt_feedback[8u]);
+  if (atomicOr(&native_vt_feedback[union_offset + word], mask) & mask) != 0u { return; }
+  let at = atomicAdd(&native_vt_feedback[4u], 1u);
+  if at < atomicLoad(&native_vt_feedback[3u]) {
+    atomicStore(&native_vt_feedback[atomicLoad(&native_vt_feedback[9u]) + at], page);
+  } else {
+    atomicStore(&native_vt_feedback[5u], 1u);
+  }
+}
+`;
+
 /** First dispatch writes actual append count to indirect args; the second
  * decorates only actual queue entries with wanted/used transport bits. */
 export const VIRTUAL_TEXTURE_FINALIZE_WGSL = /* wgsl */ `

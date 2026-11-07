@@ -129,6 +129,7 @@ test("sun and sky edits publish parameters without regenerating the fixed Earth 
   await environment.preparePipelines();
   const initial = {
     lutGeneration: 1,
+    solarEnabled: true, source: "physical", timeSeconds: 0,
     worldToUnit: 0.001,
     sunDirectionWorld: [0, 1, 0],
     sunIrradiance: [1, 1, 1],
@@ -137,7 +138,7 @@ test("sun and sky edits publish parameters without regenerating the fixed Earth 
     aerialPerspectiveEnabled: true,
     shadowLength: [0, 0],
   };
-  const first = environment.record(h.encoder, initial, [0, 0, 0]);
+  const first = environment.record(h.encoder, initial);
   environment.commit(first, Promise.resolve());
   const lutDispatches = () => h.dispatches.filter(([label]) => label.startsWith("Atmosphere/"));
   assert.equal(lutDispatches().length, 4);
@@ -162,7 +163,7 @@ test("sun and sky edits publish parameters without regenerating the fixed Earth 
     lightingDiagnostic: "specular-only",
     aerialPerspectiveEnabled: false,
   };
-  const diagnostic = environment.record(h.encoder, isolated, [0, 0, 0]);
+  const diagnostic = environment.record(h.encoder, isolated);
   environment.writeParameters((_buffer, data) => {
     parameters = new DataView(data);
   });
@@ -170,7 +171,7 @@ test("sun and sky edits publish parameters without regenerating the fixed Earth 
   assert.equal(parameters.getUint32(40, true), 1);
   environment.abort(diagnostic);
   assert.equal(environment.state.active.snapshot.lightingDiagnostic, "all");
-  environment.commit(environment.record(h.encoder, isolated, [0, 0, 0]), Promise.resolve());
+  environment.commit(environment.record(h.encoder, isolated), Promise.resolve());
   assert.equal(h.dispatches.length, dispatchCount, "diagnostic must not regenerate LUT/IBL");
   environment.destroy();
 });
@@ -188,6 +189,7 @@ test("replaced LUT generation retires only after the submitted frame completes",
   await environment.preparePipelines();
   const snapshot = {
     lutGeneration: 1,
+    solarEnabled: true, source: "physical", timeSeconds: 0,
     worldToUnit: 0.001,
     sunDirectionWorld: [0, 1, 0],
     sunIrradiance: [1, 1, 1],
@@ -200,15 +202,15 @@ test("replaced LUT generation retires only after the submitted frame completes",
   const submitted = new Promise((resolve) => {
     submittedComplete = resolve;
   });
-  environment.commit(environment.record(h.encoder, snapshot, [0, 0, 0]), submitted);
+  environment.commit(environment.record(h.encoder, snapshot), submitted);
   const firstTextures = h.textures.slice();
-  environment.commit(environment.record(h.encoder, { ...snapshot, lutGeneration: 2 }, [0, 0, 0]), submitted);
+  environment.commit(environment.record(h.encoder, { ...snapshot, lutGeneration: 2 }), submitted);
   await Promise.resolve();
   assert.equal(h.destroyed(), 0);
-  complete();
+  complete?.();
   submittedComplete();
   await Promise.resolve();
-  // Five Earth LUTs plus source, filtered specular and diffuse irradiance retire.
+  // World LUT replacement alone retires five Earth LUTs on the submitted fence.
   // DFG is shared across generations and must remain alive.
   const retiredLabels = [
     "Atmosphere/transmittance",
@@ -216,9 +218,6 @@ test("replaced LUT generation retires only after the submitted frame completes",
     "Atmosphere/scattering",
     "Atmosphere/higherOrderScattering",
     "Atmosphere/irradiance",
-    "PhysicalSkyIBL/source radiance",
-    "PhysicalSkyIBL/prefiltered specular",
-    "PhysicalSkyIBL/diffuse irradiance",
   ];
   assert.deepEqual(
     firstTextures
@@ -227,7 +226,7 @@ test("replaced LUT generation retires only after the submitted frame completes",
       .sort(),
     retiredLabels.sort(),
   );
-  assert.equal(h.destroyedTextures(), 8);
+  assert.equal(h.destroyedTextures(), 5);
   assert.equal(firstTextures.find((texture) => texture.label === "PhysicalSkyIBL/DFG").destroyed, false);
   assert.ok(h.textures.slice(firstTextures.length).every((texture) => !texture.destroyed));
   environment.destroy();
