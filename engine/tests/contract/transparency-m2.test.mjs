@@ -74,13 +74,25 @@ function fixture() {
     physical: false,
     productGeometry: false,
     vsmFilter: "stable-pcf",
+    layers: "shade",
   });
   const registry = new AppearanceProgramRegistry(device);
   const source = {
     materialSlot: 0,
     bindingSet: 0,
     program,
-    forward: { descriptor, materialEntries: [], unlit: true },
+    forward: {
+      descriptor,
+      insertion: nativeTransparencyDescriptor(program, [], {
+        unlit: true,
+        physical: false,
+        productGeometry: false,
+        vsmFilter: "stable-pcf",
+        layers: "insert",
+      }),
+      materialEntries: [],
+      unlit: true,
+    },
   };
   return { device, compiles, buffers, registry, source, loss, compiled };
 }
@@ -97,11 +109,13 @@ test("forward publication is atomic, deduplicates material instances and retires
   assert.equal(p.entries[0].programIndex, 0xffffffff);
   assert.throws(() => p.commit(), /complete/);
   await tick();
-  assert.equal(f.compiles.length, 2);
+  assert.equal(f.compiles.length, 4);
   f.compiles[0].resolve({ cull: "back" });
   await tick();
   assert.throws(() => p.commit(), /complete/);
   f.compiles[1].resolve({ cull: "none" });
+  f.compiles[2].resolve({});
+  f.compiles[3].resolve({});
   await p.ready;
   p.commit();
   const q = p.retainQuery();
@@ -110,6 +124,43 @@ test("forward publication is atomic, deduplicates material instances and retires
   q.release();
   assert.ok(f.buffers.every((b) => b.destroyed));
   assert.equal(f.registry.renderEntries.size, 0);
+  f.registry.destroy();
+});
+
+test("layer insertion and shading publish atomically and failed insertion retires both leases", async () => {
+  const f = fixture();
+  const source = {
+    ...f.source,
+    forward: {
+      ...f.source.forward,
+      descriptor: nativeTransparencyDescriptor(f.source.program, [], {
+        unlit: true,
+        physical: false,
+        productGeometry: false,
+        vsmFilter: "stable-pcf",
+        layers: "shade",
+      }),
+      insertion: nativeTransparencyDescriptor(f.source.program, [], {
+        unlit: true,
+        physical: false,
+        productGeometry: false,
+        vsmFilter: "stable-pcf",
+        layers: "insert",
+      }),
+    },
+  };
+  const p = new GpuNativeMaterialPublication(f.device, f.registry, [source]);
+  await tick();
+  assert.equal(f.compiles.length, 4);
+  f.compiles[0].resolve({});
+  f.compiles[1].resolve({});
+  await tick();
+  assert.throws(() => p.commit(), /complete/);
+  f.compiles[2].reject(new Error("insertion failed"));
+  f.compiles[3].resolve({});
+  await assert.rejects(p.ready, /insertion failed/);
+  assert.equal(f.registry.renderEntries.size, 0);
+  assert.ok(f.buffers.every((b) => b.destroyed));
   f.registry.destroy();
 });
 
@@ -123,13 +174,14 @@ test("forward capability, capacity, compile failure and device loss reject a par
   await tick();
   f.compiles[0].reject(new Error("driver compile failure"));
   f.compiles[1].resolve({});
+  f.compiles[2].resolve({});
+  f.compiles[3].resolve({});
   await assert.rejects(p.ready, /driver compile failure/);
   assert.ok(f.buffers.every((b) => b.destroyed));
   assert.equal(f.registry.renderEntries.size, 0);
   const retry = new GpuNativeMaterialPublication(f.device, f.registry, [f.source]);
   await tick();
-  f.compiles[2].resolve({});
-  f.compiles[3].resolve({});
+  for (const job of f.compiles.slice(4)) job.resolve({});
   await retry.ready;
   retry.commit();
   f.loss.resolve({ reason: "destroyed", message: "oracle" });
@@ -142,6 +194,7 @@ test("forward route capacity rejects before allocating another candidate", async
   const f = fixture();
   const registry = new AppearanceProgramRegistry(f.device, {
     maxPrograms: 1,
+    maxRenderPrograms: 2,
     maxConcurrentCompiles: 1,
     maxSourceBytes: 512 * 1024,
   });
@@ -167,6 +220,8 @@ test("forward route capacity rejects before allocating another candidate", async
   await tick();
   f.compiles[0].resolve({});
   f.compiles[1].resolve({});
+  f.compiles[2].resolve({});
+  f.compiles[3].resolve({});
   await first.ready;
   first.abort();
   assert.equal(registry.evidence().renderPrograms, 0);
@@ -225,6 +280,8 @@ test("FrameProgram has real OIT and final FSR products even without an environme
   for (const product of [
     "transparency-accum",
     "transparency-reveal",
+    "transparency-near",
+    "transparency-layers",
     "final-temporal-mask",
     "final-transparency-mask",
   ])

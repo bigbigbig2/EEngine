@@ -29,11 +29,11 @@ verifies:
 
 # Transparency × Physical Environment 最终推荐设计
 
-2026-11-07。本文是本轮联合项目的唯一目标设计，与[执行计划](../implementation/transparency-environment-execution-plan.md)配套。**M1 已按用户授权切换生产实现；其验证、失败和限制见执行计划的 M1 实施记录。M2～M5 尚未实施，本设计不代表联合全效果已通过。** 用户授权本轮独立修订原稿，包括其候选算法；原稿及附录供追溯，不再以其中“冻结”字样阻止本次纠正。
+2026-11-07。本文是本轮联合项目的唯一目标设计，与[执行计划](../implementation/transparency-environment-execution-plan.md)配套。**M1 已按用户授权切换生产实现；其验证、失败和限制见执行计划的 M1 实施记录。M2 已实施并完成本轮画质修订；M3～M5 尚未实施，本设计不代表联合全效果已通过。** 用户授权本轮独立修订原稿，包括其候选算法；原稿及附录供追溯，不再以其中“冻结”字样阻止本次纠正。
 
 ## 1. 结论、范围与证据边界
 
-选择一条主链：**现有 GPU Geometry/VB/Native Opaque → 既有 SSSR → 一次 Environment/Transparency Resolve → 既有 FSR3 → Radiometry/Post**。BLEND 使用 GPU meshlet 分流、native fragment forward shading 和 WBOIT；Atmosphere 保留现有 Takram/Bruneton 数值内核；Cloud 采用 Takram 云密度、光照和 Beer Shadow Map 算法内核的明确选定组合；Fog 采用按需系数网格及光学前缀。World 共享物理输入和有作用域的光照资源，View 拥有观察计算与历史。Surfel GI 始终可关闭。
+选择一条主链：**现有 GPU Geometry/VB/Native Opaque → 既有 SSSR → 一次 Environment/Transparency Resolve → 既有 FSR3 → Radiometry/Post**。BLEND 使用 GPU meshlet 分流、native fragment forward shading 和四近层分层 OIT（加权远尾）；Atmosphere 保留现有 Takram/Bruneton 数值内核；Cloud 采用 Takram 云密度、光照和 Beer Shadow Map 算法内核的明确选定组合；Fog 采用按需系数网格及光学前缀。World 共享物理输入和有作用域的光照资源，View 拥有观察计算与历史。Surfel GI 始终可关闭。
 
 不建立第二套材质语言、Geometry publication、Texture/VT 驻留、全场景 Temporal 或 Renderer 框架。没有 BLEND 不生成透明队列/附件；没有新增介质不建立介质网格；普通纯高度雾不执行局部灯光注入。新增功能允许必要 ADD，不能把“相对关闭效果没有净提速”作为拒绝理由。
 
@@ -53,7 +53,7 @@ verifies:
 
 | 复杂部分 | 后续模式 | 忠实移植内容 | 本地实现/适配内容 |
 | --- | --- | --- | --- |
-| WBOIT | `Algorithm port + scoped code port` | McGuire/Bavoil 2013 §3.4 式(6)/(9) 与 Listing 3 的数学；Diligent Apache-2.0 附件 blend/resolve 实现组织 | 距离单位、权重统一缩放、FP32 admission、Rec.2020/pre-exposure、EEngine fragment/material/FrameGraph/FSR 接线；不混用不同 donor 权重 |
+| 分层OIT/加权远尾 | `Adapted algorithm/kernel port` | Diligent Tutorial29 packed atomicMin近层/透射；McGuire/Bavoil修订式(6)/(9)远尾 | §5明确Reverse-Z/量化/阈值/远尾/归一化差异，FP32总Reveal、Native材质/lighting/air与唯一Resolve |
 | Cloud density / lighting / BSM | `Faithful kernel port`，整体为 `Adapted profile` | Takram `sampleWeather`、`sampleMedia`、phase、多散射、局部太阳光程、BSM front/mean/tau/tail、解析单步积分和早停 | Y-up 场坐标、WGSL compute、显式 LOD、双层 interval、publication、prefix demand；后续行为简化按上面的差异/成本/画质规则记录 |
 | Fog column integration | `Scoped algorithm port` | Godot 系数到沿深度积分的数学阶段与连续 Beer 组合 | RGB sigma/source、斜射线 ds、WebGPU 资源和 EEngine Light/VSM/History；不搬 RD/Vulkan 宿主 |
 | Atmosphere / FSR / BRDF | `Reuse existing local owner` | 仓库已有固定来源和本地生产数学 | 本轮做 source selection、颜色域和最终消费者接线，不重写算法 |
@@ -131,7 +131,7 @@ flowchart TD
     SOL --> OPT
     ATM --> OPT
     FOG --> OPT
-    TW --> TR[Forward fragment + FP32 WBOIT]
+    TW --> TR[Layer insertion + native forward layered OIT]
     LW --> TR
     SKY --> TR
     SOL --> TR
@@ -168,7 +168,7 @@ flowchart TD
 
 同一 Geometry publication、instance slot/generation、LOD/residency、FrameGeometryArena 和 decode helpers。opaque early/recovery 不被透明修改。recovery 完成后，从原队列选择所有有效 Transparent 且不再 deferred 的 Work，count/scan/scatter 到透明 route，包含 early 和 recovered；不再次 hierarchy traverse。分桶依据完整 `(Program/layout、BindingSet/physical banks、geometry ABI、cull state)`，不按 instance 或深度切片排列 CPU draws。
 
-复用 count/prefix/scatter 组织与三角桶，但**透明 class 不能沿用只区分 OPAQUE/MASK alpha 程序的 raster class**。透明使用完整 radiance+alpha program。CPU 命令随发布 route×有限 triangle bucket/cull 增长；记录空 draw 数和 PSO 数。M2明确准入最多128个完整program/physical binding route，即1024个triangle/cull分区，超出在publication前拒绝。prefix的单invocation循环因此有1024项硬上界；不声称这个上界已取得大材质库性能资格。增加route能力时需替换为现有并行scan并集中验证，不无限增长lane-0循环。
+复用 count/prefix/scatter 组织与三角桶，但**透明 class 不能沿用只区分 OPAQUE/MASK alpha 程序的 raster class**。透明使用完整 radiance+alpha program。CPU 命令随发布 route×有限 triangle bucket/cull 增长；记录空 draw 数和 PSO 数。M2明确准入最多128个完整program/physical binding route，即1024个triangle/cull分区；每route有insertion/shading两份描述符和各2个cull PSO，超出在publication前拒绝。prefix的单invocation循环因此有1024项硬上界；不声称这个上界已取得大材质库性能资格。增加route能力时需替换为现有并行scan并集中验证，不无限增长lane-0循环。
 
 透明只读 `depth32float`，Reverse-Z `greater`、禁 depth write；主 HZB 只来自 OPAQUE/MASK。previous-HZB reject 必须经过 current-HZB recovery；透明不会成为遮挡者。DoubleSided 必须同时关闭对应 cone/backface culling 并修正背面法线；当前 cone 判断读 cluster 标志，不能只改 raster pipeline。负尺度和退化 transform 保留保守处理。
 
@@ -194,45 +194,66 @@ fragment VT 使用现有 wanted/used 全局 bitset、append、overflow、protect
 
 VSM 独立增加 selected transparent receiver bounds 的 light-space page footprint demand，合入原 allocation 前；无需为了需求再绘制一遍完整透明材质。保留 filter footprint、clip shell、valid coarse page、priority/overflow 合同，显式核算保守需求放大。透明不作为几何 shadow caster；体积光需要独立有效 receiver 覆盖。页面不足遵循当前 VSM 的完整 coarse/缺页语义，不能拿无效 fine 页或固定白值掩盖。Point/Spot 继续当前无影模型。
 
-## 5. WBOIT 的最终选择与质量边界
+## 5. 最终选择：四近层分层 OIT 与加权远尾
 
-传统排序 source-over 更适合可排序少量薄层，但 WebGPU 无通用 GPU 变 PSO/资源执行的 ExecuteIndirect；在 material bins 中单独排序不构成全局排序。PPLL/A-buffer 有随机 atomics 和无法预测的节点容量；Diligent layered OIT 需要 opacity prepass、逐层 atomics、第二次透明几何/材质遍历，且其 8-bit alpha packing 和同深度合并也非精确。随机覆盖要求时域收敛，与细边/动态云/FSR3 不合适。本项目选择 **单一 WBOIT**，不保留并行通用 sorting/K-buffer 实现。
+**2026-11-07 画质复核修订。** 真实 256×192 Renderer 三层红绿蓝、alpha=1 时，原 WBOIT 输出 Rec.2020 约 `[0.333596,0.333385,0.332927]`，source-over 应为 `[0.627404,0.069097,0.016392]`。完全不透明的前层仍被混灰，不接受以调整距离权重或延期 M5 处理。生产只保留以下**单一四近层分层算法**；加权估计成为其远尾阶段，纯 WBOIT shader/resolve 生产路径已删除。
 
-对每个 fragment，在统一 optical 基计算到相机的 `F_i=L(0,z_i)+T(0,z_i)·C_i`，再转 View Rec.2020/pre-exposed：
+固定参考为 DiligentSamples `41fdf49f7a11a2424794f47ae16281a3fef377b7`、Apache-2.0、Tutorial29 的 `update_oit_layers.psh / oit.fxh / layered_oit_blend.psh / attenuate_background.psh`。保留 bounded atomicMin 携带插入、packed duplicate 停止、近层前方透射相乘、第二次 native 着色。明确选为 **Adapted profile**：正 Reverse-Z IEEE 有序位的高24bit排序，透射8bit四舍五入，所有非零alpha插入，独立FP32总Reveal，donor量化tail count/平均颜色替换为论文加权远尾，最终按贡献和归一化。不是原样移植或精确OIT；逐项映射读[来源账本](../porting/renderer.md)。
 
-```text
-A.rgb = Σ alpha_i * w_i * F_i
-A.a   = Σ alpha_i * w_i
-R     = Π (1-alpha_i)
-Cout  = (1-R) * A.rgb/A.a + R * B     (A.a>0)
-Cout  = B                            (A.a=0)
+```mermaid
+flowchart LR
+  W[最终 MeshletWork / 一次 partition] --> I[第一遍 raster: material alpha / opaque reject / atomicMin K4]
+  C[clear 4P u32 sentinel] --> I
+  I --> L[四 packed depth/transmission]
+  W --> S[第二遍 native material + lighting/air]
+  L --> S
+  S --> N[Near RGBA16F: ordered radiance / contribution weight]
+  S --> A[Tail RGBA32F: weighted color / alpha]
+  S --> R[Reveal R32F: all fragments]
+  L --> E[唯一 Environment Resolve]
+  N --> E
+  A --> E
+  R --> E
+  B[opaque/sky + optical transport] --> E
+  E --> F[FinalHDR + existing FSR masks]
 ```
 
-`B` 是 resolve 内计算的环境背景。surface radiance 按 coverage 预乘一次；权重内另外的 alpha 是论文的显式 estimator，不是误重复预乘。Reveal 与介质 T 不混淆。**最终数学 donor 固定为 McGuire/Bavoil 2013 §3.4 式(6)、式(9) 和 Listing 3**，不用 Diligent 的颜色相关权重，也不用作者 2015 示例中的 clip-depth 权重。选定：
+第一遍复用相同vertex pulling/CXY/material constants/physical bindings，在手动opaque Reverse-Z reject之后求alpha，不做BRDF/light/VSM/air。当前调用完整native material evaluator，编译器可消去无副作用的非alpha计算，但VT反馈有副作用，不能称alpha-only samples：复杂VT材质可能付两次采样。两遍共享一次partition的indirect work，第二遍只做一次完整lighting/air。第一遍近色附件writeMask=0、store discard，第二遍clear重写；两render pass提供storage writer→reader同步，无软件全局barrier或独立submit。
+
+正Reverse-Z排序key为 `(~bitcast<u32>(depth))>>8`，避免 `1-depth` 线性量化在远处丢精度。低8bit存`round((1-alpha)*255)`。同深度采用donor的`+1` packed容差及exact packed duplicate合并；所有原fragment仍在第二遍着色并参与实际Reveal，不因K溢出丢像素。每fragment的`F`仍为完整optical transport到相机后的Rec.2020/pre-exposed颜色。
+
+```text
+N.rgb = Σnear alpha*Tfront*F; N.a = Σnear alpha*Tfront
+TN = Πstored quantized transmission
+A.rgb = Σtail alpha*w*F; A.a = Σtail alpha*w
+R = Πall (1-alpha)
+q = A.a>0 ? max(TN-R,0) : 0
+U = N.rgb + (A.a>0 ? q*A.rgb/A.a : 0); D = N.a+q
+Final = R*Background + (D>0 ? (1-R)*U/D : 0)
+```
+
+归一化为明确本地适配：同色任意层由真实FP32 Reveal控制覆盖，避免量化/duplicate导致亮度消失或增亮。它不恢复同深度异色层的物理层序。远尾权重仍为下文修订论文式(6)/(9)，不再用于近层平均。
+
+| 产品 | 大小/写域 | 生命周期和能力 |
+| --- | --- | --- |
+| nearest layers | `4*u32=16P B`；完整clear `0xffffffff`，fragment atomicMin→readonly | FrameGraph transient；`16P≤min(maxBufferSize,maxStorageBufferBindingSize)`，View准备前拒绝超限 |
+| Near | `rgba16float=8P B`；clear0/additive radiance+weight | 第二遍写→Resolve读 |
+| Tail Accum | `rgba32float=16P B`；clear0/additive | 仅尾部写；保完整FP32低alpha/HDR estimator |
+| Reveal | `r32float=4P B`；clear1/multiplicative | 所有fragment写；coverage/masks共用 |
+| opaque depth | 原depth | 只读；不改HZB/SSSR receiver或opaque motion |
+
+合计**44P B**，比旧20P增加24P。第二遍三个MRT按WebGPU格式对齐计算为**32 B/sample**（附件实际28P），要求`maxColorAttachments≥3`、`maxColorAttachmentBytesPerSample≥32`、`float32-blendable`。FP32仍使用unfilterable-float loads。fragment增加一个storage绑定，publication前核对全部资源；128完整route→至多256 render descriptors/512 cull PSO，每帧16 indirect draws/route。不以降低分辨率、截断层数或漏片元适配容量。无BLEND不分配这些产品。
+
+近四个分离深度层恢复强色/高alpha遮挡及交叉两侧换序；透射8bit单层量化≤0.5/255，FP16颜色/贡献求和与多个前层乘积再累积误差。四层之后仍近似，近乎共面异色层受深度量化/duplicate/+1容差影响；不承诺任意source-over精确。正Reverse-Z高24bit保指数但仍丢低8mantissa bit。Near FP16沿既有pre-exposed HDR范围，仍要避免极端同深度高HDR累加溢出，不以变灰补救。PPLL随机列表容量、跨material bins排序的WebGPU执行约束、随机覆盖时域噪声仍不合目标；不引入第二套算法或K次depth peeling生产遍历。
+
+远尾权重沿 McGuire/Bavoil 修订论文式(6)/(9)：
 
 ```text
 z_m = abs(cameraSpaceZ_world) * worldToUnit * 1000
-x   = z_m / 200
-w   = alpha * clamp(0.03 / (1e-5 + x*x*x*x), 1e-2, 3e3) / 3e3
+w = alpha * clamp(0.03 / (1e-5 + (z_m/200)^4), 1e-2, 3e3) / 3e3
 ```
 
-论文式(9)的距离范围是其场景数值 profile，本地显式解释为米；`worldToUnit` 沿已有 Earth/km 参数化转换，`200` 是 200 m 的调节尺度，不是另一份世界单位。数学权重完整保留；全部权重除以 3000 在精确算术下不改变归一化比值，保证 `0≤w≤1`，不引入颜色、亮度或曝光依赖。Reverse-Z 只用于遮挡；透视/正交都从实际 camera-space 位置取得距离，不能把非线性 hardware depth 当米。
-
-拒绝前版 2015 示例 profile 的具体原因：`alpha=0.5` 时即便取 `d=1`，未夹权重也约为 8.06×10⁵，始终大于 300，因此近远层都变成 `w=1`。本地 infinite Reverse-Z、near=0.1 时，10 m 和100 m的常见中alpha层无法得到有效区分。式(9)在相同米制下、alpha=0.5时分别约为 0.3077 和 0.0000800，恢复一个明确的有限距离区分 profile；这些是公式推导，**不是视觉质量通过或 GPU 性能提升证据**。小于调节尺度与远距离 clamp floor 仍有区分能力边界，多层高 alpha 错误也不会因此消失。M2 用代表资产验证并在同一 WBOIT 方案内调节距离尺度，不引入权重运行时竞选或第二透明路径。
-
-| 附件 | 初始化及固定功能 | 生命周期/能力 |
-| --- | --- | --- |
-| Accum `rgba32float` | clear 0；color/alpha 均 `one + one` | `RENDER_ATTACHMENT \| TEXTURE_BINDING`，本 View 当前帧；要求 `float32-blendable` |
-| Reveal `r32float` | clear 1；fragment输出单通道alpha；color `srcFactor=zero,dstFactor=one-minus-src` | 仅R写入；`RENDER_ATTACHMENT \| TEXTURE_BINDING`，共用`float32-blendable`；不需要storage usage |
-| Depth | 已完成的 opaque depth，read only | 不写、不 resolve 到其它深度、不改变 SSSR/HZB |
-
-基线单采样，明确要求`maxColorAttachments≥2`、`maxColorAttachmentBytesPerSample≥20`：按规范从Accum(16 B、4 B alignment)再Reveal(4 B、4 B alignment)计算，不泛化为任意MRT组合都等于显存字节相加。还需协商完整fragment bindings/varyings、buffer/texture/dispatch容量与合法usage/layout。`rgba32float/r32float`的render usage是基础能力，**blend**需显式请求`float32-blendable`；读取两者的layout使用`unfilterable-float`和`textureLoad`，不要求`float32-filterable`。实际运行时须完成同格式/同blend/layout的pipeline validation。能力不足在BLEND publication/资源创建前报告不支持完整profile；opaque/clear-sky仍可用。**没有暗设FP16快路径**，接受设备覆盖面与带宽代价，避免以HDR裁亮或限制层数换稳定性。
-
-拒绝前版R16F Reveal的依据不是“不允许任何画质近似”：对每次blend后做binary16舍入的独立算术模拟，单次`1-0.0001`会舍回1，1000层alpha=0.0001的期望覆盖约0.095167，R16乘积可仍为1；1000层alpha=0.001时模拟覆盖约0.62256，对比解析0.63230。低alpha fading与密集细层可能形成系统性消失，超出本次认可的小幅质量取舍。改R32F使Reveal多2P bytes：1080p约3.96 MiB，并增加对应blend/resolve带宽；feature需求不额外增加。这是算术风险评估，**没有声称实际GPU混合已验证**，M2须用生产附件验证低alpha/高层数误差及其带宽成本。
-
-FP32仍有舍入和有限范围；从受支持pre-exposed HDR上界、最大admitted primitive/fragment数和`w≤1`推导累积上界并验证。最终HDR继续已有RGBA16F域，不能以FP32 Accum宣称扩大整引擎HDR范围。除数为零分支后再除，不以大epsilon改变低alpha单层结果；任何Inf/NaN为失败，不使用“变灰”修补。没有选用log-reveal以保R16格式：它会改变数值表示、alpha=1分支和exp/log成本，目前无本地成本/画质证据，故不增加第二方案。
-
-多层高 alpha、交叉彩板和凹面颜色顺序是**已知算法限制**，不是实现缺陷的豁免。单层须与 source-over 独立 oracle 一致；多层保留排序参考图和误差热图，并由用户认可代表资产的观感。不能承诺任意 glTF BLEND 严格层序或物理玻璃。若关键资产质量不接受，停在透明模块边界提交替换设计，不把两套路径常驻，也不通过加 alpha clip 隐藏误差。
+权重全局缩放在比值中抵消，不引入颜色/曝光依赖。未选作者2015 clip-depth示例：当前Reverse-Z常用alpha/距离下会饱和，且调权无法恢复高alpha近层序。FP32 Reveal保留依据为1000×alpha=0.0001时FP16可每步舍回1，导致覆盖消失；真实FP32乘积误差约1.47e-5。总Reveal不是介质T，不混淆两个语义。尾部GPU公式测试仍保留，但它不能证明完整分层OIT或AAA资产资格。
 
 ## 6. Weather、Cloud Solar Transport 与动态 IBL
 
@@ -347,7 +368,7 @@ miss 使用 cloud-aware IBL，IBL 已含 probe→天空云/空气，不再重复
 
 早期 opaque seed/identity/response 和 classification 继续服务 SSSR/AO 等原消费者。最终 facts 为 `OpaqueDepth + OpaqueMotion + FinalReactive + FinalTransparencyComposition + FinalValidity`；final classification 从 opaque facts 与环境/透明 evidence 合并，不回写 opaque 身份。
 
-WBOIT 无唯一物理 motion/depth。基线保留配对 opaque depth/motion；由 `1-R` 作为透明 reactive 的覆盖代理，结合材质变化、亮度响应、invalid 等，按 AMD 建议的约 0.9 常规上界调校，不能把 coverage=1 简单变成永远完全拒绝历史。T&C 是 locks/clamp 的独立语义，不是 reactive 的别名。Cloud/Fog 的局部历史已经用自身 motion，最终 FSR 对不受 opaque motion 描述的成分接收相应 masks，避免伪造平均速度。
+分层OIT合成仍无唯一物理 motion/depth。基线保留配对 opaque depth/motion；由 `1-R` 作为透明 reactive 的覆盖代理，结合材质变化、亮度响应、invalid 等，按 AMD 建议的约 0.9 常规上界调校，不能把 coverage=1 简单变成永远完全拒绝历史。T&C 是 locks/clamp 的独立语义，不是 reactive 的别名。Cloud/Fog 的局部历史已经用自身 motion，最终 FSR 对不受 opaque motion 描述的成分接收相应 masks，避免伪造平均速度。
 
 不添加常驻 TransparentMotion MRT。高覆盖运动透明可能比有专用 motion/depth 的精确层差，必须作为画质风险实测，不能宣称 masks 足以修复任意场景。若验收需要 dominant-surface motion，须同时设计 FSR 专用的匹配深度与置信度、保留主 geometric depth，另在本模块修订后整体替换；本方案不预建该第二路径。
 
@@ -362,7 +383,7 @@ WBOIT 无唯一物理 motion/depth。基线保留配对 opaque depth/motion；�
 | BSM / 完整 IBL generation | World scoped publication | coverage/time/sun/probe/epoch key；active/pending/retiring 计峰值；scope 数编码前协商 |
 | Transparent route leases/banks | 现有 material publication | 与 opaque 变体同一原子候选；last consumer fence 退休 |
 | Work indices/indirect、receiver occupancy | View frame scratch | 完整队列容量；共享原 Work 身份；GPU reset→count→publish→consumer |
-| OIT Accum/Reveal | View FrameGraph | clear 完整写域，所有 fragment blend writers 属同一 attachment accumulation；resolve 后释放 |
+| OIT Near/Layers/Tail/Reveal | View FrameGraph | clear 完整写域，所有 fragment blend writers 属同一 attachment accumulation；resolve 后释放 |
 | Cloud image/history | View cloud owner | current/committed 分开；wind/camera/epoch/resize rejection；提交才换 history role |
 | Cloud prefix atlas/table | View/frame scratch | 16 MiB 初始 budget + table；完整 ray page 或 miss；每帧映射 reset，无旧帧可见缓存 |
 | Fog coefficients/prefix/history | View fog owner | 仅复杂 Fog；cells×格式×实际并发角色；完整写域含未激活零系数 |
@@ -377,8 +398,8 @@ WBOIT 无唯一物理 motion/depth。基线保留配对 opaque depth/motion；�
 | 机制 | bytes / 访问 / ALU、同步与工作 | ideal / expected / worst |
 | --- | --- | --- |
 | 透明工作 | 新 index 4W 上界 + partition metadata/indirect；两次 O(W) 分类、count/scatter atomics、prefix；一次最终透明 compact，无第二 hierarchy | 无 BLEND 为零；少量 routes；大量 unique Programs 的 PSO/空 draws 增长 |
-| Forward/OIT | F×material samples、BRDF、light candidates、介质查询；MRT blend读改写；Accum16+Reveal4=20P bytes | 稀疏简单透明；多层有贴图PBR；整屏N层F≈NP，存储反馈可能阻止高效early-Z |
-| 联合 Resolve | opaque HDR 8P read + OIT20P read + final8P write + masks；全屏一次 | 无环境/透明恒等可无pass；常见一次；附加prefix/多View带宽 |
+| Forward/OIT | 两遍geometry/material，一次BRDF/light/air；≤4F atomicMin与≤4F layer读取；28P附件+16P layer buffer=44P bytes | 稀疏简单透明；多层有贴图PBR；整屏N层F≈NP，存储反馈可能阻止高效early-Z |
+| 联合 Resolve | opaque HDR 8P read + OIT44P read + final8P write + masks；全屏一次 | 无环境/透明恒等可无pass；常见一次；附加prefix/多View带宽 |
 | 删除 Baseline | 不建立额外 RGBA16F 背景 | 相对原两阶段设计可避免约 8P store+8P load 与 8P 同时容量；是否转为时间收益待测 |
 | Cloud view | Pc×主有效样本×(weather/shape/detail + 局部 sun2 + ground3 + BSM/phase8)；随机 3D fetch；输出/局部 history | 无云 zero；有效云段/早停；近厚云+地平线最多 admitted 500 步且覆盖尾段 |
 | BSM | 3×512²×至多50 density steps + filter reads/发布；每风 tick 更新 | 静态匹配 scope 复用；动态每帧；多 scope 全部更新，不能只报单 view |
@@ -387,7 +408,7 @@ WBOIT 无唯一物理 motion/depth。基线保留配对 opaque depth/motion；�
 | Cloud prefix | 初始每ray32×16=512B，atlas16MiB+page table；demand/compact/scan、GPUpage atomics及barrier；同主march附带顺序写，fragment多点读 | 无交叉无atlas；命中后固定查询；全屏交叉超budget触发 `Fmiss×Squery×每步density/lighting`，须在M3证明尾部成本可接受 |
 | SSSR transport | 每条有效反射ray的segment LUT/volume/cloud query；反射方向phase/light/BSM/VSM；原SSSR history/filter不变 | 无介质identity；空气少量LUT；大量长反射穿云，增加另一组density/sun查询，不能只给camera march预算 |
 
-1080p：OIT20P=**39.55 MiB**；FinalHDR另15.82 MiB（可能复用已结束lifetime资源，不能先扣）；相比原FP16+R16F的19.78 MiB，多19.78 MiB；比前版FP32+R16F多3.96 MiB。4K OIT为158.20 MiB。若F=4P，仅按blend目标一次load+store粗估为40F≈316 MiB/frame，**不含**纹理/灯光，也不等于DRAM实际流量，tile/cache可改变它。
+1080p：OIT44P=**87.01 MiB**，比原20P增加**47.46 MiB**；FinalHDR另15.82 MiB，final masks约9.89 MiB。4K OIT348.05 MiB，其中layer buffer126.56 MiB接近常见128MiB binding上限。Layers增加16P全屏clear、第一遍原子、第二遍随机层读取及Resolve16P读取；附件28B/fragment读改写为粗界，不能当实际DRAM流量。两render pass、一次clear compute，复用原partition。峰值另计frame pool、resize/in-flight/retiring，不把逻辑分配当OS实际VRAM驻留。
 
 1080p Cloud half rays=518,400；48 次有效主 density≈2488万，尚未计 sun/ground 二次取样。3×512²×50 的 BSM 上界≈3932万次 density。Fog 240×135×64=2,073,600 cells，coeff+prefix 约 **63.28 MiB**，每个双纹理 history role 再加31.64 MiB。初始格式不能被“低分辨率很小”掩盖。多 View、resizing、in-flight 和 retired epochs 加到同时峰值；不承诺4GB复杂全效果可运行。
 
@@ -397,13 +418,13 @@ WBOIT 无唯一物理 motion/depth。基线保留配对 opaque depth/motion；�
 * BSM：`C_bsm+ΣNj*C_read+局部段 < ΣNj*C_fullSun`。0/50/100%被替代远程查询都计；阴天厚云、静态 scope 与多消费者收益来源明确，少消费者有固定税，不能以“cache”命名当收益。
 * IBL 10Hz：稳定输入0更新；动态正常比每帧全卷积少更新，付出≤一个 tick照明滞后；突变100%更新无摊销收益。更新帧峰值与平均值都要报告。
 
-**最大成本与首要风险排序是负载相关的**：常见户外先关注Cloud主march×sun/ground二次采样，之后是动态BSM与完整IBL更新尖峰；复杂Fog关注全网格coeff/prefix/history容量和灯光/阴影查询；高overdraw透明关注完整native fragment与FP32 blend带宽。透明穿云的prefix miss和长SSSR反射段可能反过来支配整帧。两者目前缺直接成熟产品donor与EEngine实测，是本设计最高的实现/性能风险，不能只用有界循环或缓存名称背书。相应模块不通过就局部改正同一方案，不能把“最终集中优化”解释为可带已知乘法爆炸进入下一模块。
+**最大成本与首要风险排序是负载相关的**：常见户外先关注Cloud主march×sun/ground二次采样，之后是动态BSM与完整IBL更新尖峰；复杂Fog关注全网格coeff/prefix/history容量和灯光/阴影查询；高overdraw透明关注两遍material、layer原子竞争、完整native lighting与FP32 blend带宽。透明穿云的prefix miss和长SSSR反射段可能反过来支配整帧。两者目前缺直接成熟产品donor与EEngine实测，是本设计最高的实现/性能风险，不能只用有界循环或缓存名称背书。相应模块不通过就局部改正同一方案，不能把“最终集中优化”解释为可带已知乘法爆炸进入下一模块。
 
 诊断沿现有 GPU timestamp/resource accounting；新增 work/route、fragment 抽样、prefix demand/hit/miss/direct-step、cloud density/sun/ground、BSM scope/update、IBL tick/update、light candidates/overflow、VSM新增需求、history rejection 和 peak/retiring bytes。production 不常驻每 fragment/每 ray-step atomics。
 
 ## 11. 画质约束、替换范围与实施顺序
 
-必须分别验证：单层 source-over、WBOIT 多层误差、RGB 光学与色域、介质重叠、云太阳深度、IBL 时间/空间近似、反射路径、FSR 动态响应。不存在“编译通过所以 AAA”的结论。高 alpha 彩色玻璃、全屏多层透明、云内透明、强局部彩雾、镜面动态云是显式压力用例。
+必须分别验证：单层 source-over、四近层/远尾/共面量化误差、RGB 光学与色域、介质重叠、云太阳深度、IBL 时间/空间近似、反射路径、FSR 动态响应。不存在“编译通过所以 AAA”的结论。高 alpha 彩色玻璃、全屏多层透明、云内透明、强局部彩雾、镜面动态云是显式压力用例。
 
 主要改造 owner：Scene/World/View；FrameProgram request/facts/bindings/lowering；material graph 输出选择与 render lease；shared geometry decode/最终透明分桶；VT fragment writer 与 finalize；LocalLightWork receiver 并集；VSM demand；PhysicalEnvironmentRuntime/IBL scoped publication；新 Cloud/Fog optical producers；SSSR segment consumer；unified resolve；FSR3真实 masks。新增 owner 只对应这些真实资源，不新造 Manager/Registry 平台。
 
@@ -417,7 +438,7 @@ WBOIT 无唯一物理 motion/depth。基线保留配对 opaque depth/motion；�
 
 | 来源、固定 revision、license | 本轮读取的阶段→拟本地 owner/consumer | 保留/适配/不覆盖 |
 | --- | --- | --- |
-| [DiligentSamples](https://github.com/DiligentGraphics/DiligentSamples/tree/41fdf49f7a11a2424794f47ae16281a3fef377b7)，`41fdf49f7a11a2424794f47ae16281a3fef377b7`，[Apache-2.0](https://github.com/DiligentGraphics/DiligentSamples/blob/41fdf49f7a11a2424794f47ae16281a3fef377b7/License.txt) | `Tutorials/Tutorial29_OIT/assets/weighted_blend.psh/weighted_resolve.psh`、`src/Tutorial29_OIT.cpp::BS_WeightedBlend/BS_WeightedResolve`→M2附件/resolve局部源码移植；`update_oit_layers.psh/oit.fxh`→layered OIT否决比较 | M2 Adapted scoped port：保累积与reveal乘积、只读depth、clear与resolve等价关系；其weight/ComputeLighting不是donor，改用下一行数学来源和本地native lighting。Reveal从输出alpha+one-minus-src-alpha改成输出R+one-minus-src为明确等价适配；FP32/compute resolve为Adapt。不称完整Tutorial或其weight profile移植 |
+| [DiligentSamples](https://github.com/DiligentGraphics/DiligentSamples/tree/41fdf49f7a11a2424794f47ae16281a3fef377b7)，`41fdf49f7a11a2424794f47ae16281a3fef377b7`，[Apache-2.0](https://github.com/DiligentGraphics/DiligentSamples/blob/41fdf49f7a11a2424794f47ae16281a3fef377b7/License.txt) | `Tutorials/Tutorial29_OIT/assets/weighted_blend.psh/weighted_resolve.psh`、`src/Tutorial29_OIT.cpp::BS_WeightedBlend/BS_WeightedResolve`→M2附件/resolve局部源码移植；`update_oit_layers.psh/oit.fxh/layered_oit_blend.psh/attenuate_background.psh`→§5四近层Adapted profile | M2 Adapted scoped port：保累积与reveal乘积、只读depth、clear与resolve等价关系；其weight/ComputeLighting不是donor，改用下一行数学来源和本地native lighting。Reveal从输出alpha+one-minus-src-alpha改成输出R+one-minus-src为明确等价适配；FP32/compute resolve为Adapt。不称完整Tutorial或其weight profile移植 |
 | [McGuire/Bavoil JCGT 2(2), 2013](https://jcgt.org/published/0002/02/09/)的[修订PDF](https://jcgt.org/published/0002/02/09/paper.pdf)，2014-05-23勘误版，SHA256 `3472477725e1f84e604f0c91e53c03e20b7158a07576aa26f38668189f858c32` | §3.4式(6)/(9)、Listing 3→M2权重/累积/reveal/resolve的数学权威 | M2 mathematical implementation；论文文档CC BY-ND 3.0，不把文档许可冒称源码许可，不复制改写论文正文/代码listing；具体glue代码来自Apache-2.0 Diligent，权重按具名公式表达。保2014修正的alpha乘法，不用错误首版的加法；米制profile与1/3000归一化见§5 |
 | [作者2015实现说明](https://casual-effects.blogspot.com/2015/03/implemented-weighted-blended-order.html)，2026-11-07读取 | `writePixel`、composite和FP16失败说明→M2来源比较 | Reference only：正文推荐式与示例代码本就使用不同常数；本方案均未选为最终weight，不混拼两者。借其数值失败经验，不复制无独立许可确认的代码、overflow变灰补丁或KHR transmission语义 |
 | [Takram three-geospatial](https://github.com/takram-design-engineering/three-geospatial/tree/b012ad06d858fc035d88aacfd73f092f93c994e4)，`b012ad06d858fc035d88aacfd73f092f93c994e4`，[MIT](https://github.com/takram-design-engineering/three-geospatial/blob/b012ad06d858fc035d88aacfd73f092f93c994e4/LICENSE) | `packages/clouds/src/shaders/clouds.glsl::sampleWeather/sampleMedia/getLayerDensity`，`clouds.frag::phaseFunction/marchOpticalDepth/approximateMultipleScattering/approximateRadianceFromGround/marchClouds`，`CloudsMaterial.ts/qualityPresets.ts`→M3 density/lighting kernels→View cloud、IBL、SSSR segment、prefix miss | 拟忠实移植具名 density/lighting 子内核；保 shape/detail/profile、phase8octave、sun2/ground3、powder 和解析单步积分。compute 显式 LOD 替 GLSL implicit derivatives；Y-up scene field 替 globe UV；修零 density 归一化无效值；不照搬其 banding 跳步和最大步数截尾。整体系统为 Adapt，不能称完整 CloudsEffect/high preset 移植 |
@@ -426,7 +447,7 @@ WBOIT 无唯一物理 motion/depth。基线保留配对 opaque depth/motion；�
 | 同 Takram revision / MIT | `cloudsResolve.frag/varianceClipping.glsl`、`CloudsPass.ts/ShadowPass.ts`→M3 effect-local reconstruction | Adapted scoped port：移植具名variance clip/基础reprojection内核，替换Bayer4×4采样为每帧half-grid current与spatial reconstruction，补wind/depth/snapshot rejection；明列替换输入和时域差异，不能凭“效果局部history”自行发明整套temporal。无法直接复用的confidence glue为Local；MJP Catmull-Rom未选入热路径，不额外复制 |
 | [Godot 4.5-stable](https://github.com/godotengine/godot/tree/876b290332ec6f2e6d173d08162a02aa7e6ca46d)，`876b290332ec6f2e6d173d08162a02aa7e6ca46d`，[MIT](https://github.com/godotengine/godot/blob/876b290332ec6f2e6d173d08162a02aa7e6ca46d/LICENSE.txt) | `servers/rendering/renderer_rd/shaders/environment/volumetric_fog_process.glsl::MODE_DENSITY/MODE_FOG`，`volumetric_fog.glsl`→M4 coefficients/integration/prefix | 拟移植解析 cell 积分；参考 local injection/reprojection，RGB sigma、斜射线长度、native lights、WebGPU buffers 为 Adapt。拒绝直接带入 RD/Vulkan/cluster/atomics 的宿主框架，不复制 Godot 全部 GI/SDFGI 分支 |
 | [Frostbite 2016 PBS](https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/s2016-pbs-frostbite-sky-clouds-new.pdf) §5.6.3/5.9.1 | energy-conserving integration/云与 aerial 的限制→M3/M4 optical review | 论文 Reference；沿用上面开源 kernels，不能以论文代替具体源码 provenance。prefix 物化、联合等效系数为本地设计 |
-| [WebGPU living spec](https://gpuweb.github.io/gpuweb/)（2026-11-07读取，非浏览器支持保证） | color formats/blendable、resource usage scope、color-attachment byte算法、limits→M1/M2 admission | FP32 blend为显式feature；两个target20 B/sample，无float32-filterable需求。核读原始表确认r16float的format-tier条件只涉及storage，不涉及基础render/blend；本方案改R32是精度决策。不假设mesh shader/bindless/multi-draw-indirect/全局barrier；OIT后续要采样，不能套render-pass-local transient-attachment |
+| [WebGPU living spec](https://gpuweb.github.io/gpuweb/)（2026-11-07读取，非浏览器支持保证） | color formats/blendable、resource usage scope、color-attachment byte算法、limits→M1/M2 admission | FP32 blend为显式feature；三个target32 B/sample，无float32-filterable需求。核读原始表确认r16float的format-tier条件只涉及storage，不涉及基础render/blend；本方案改R32是精度决策。不假设mesh shader/bindless/multi-draw-indirect/全局barrier；OIT后续要采样，不能套render-pass-local transient-attachment |
 | [AMD FSR integration guide](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/super-resolution-upscaler/)；本地已移植 SDK1.1.4 的 `Fsr3*Pass` | motion/depth/reactive/T&C；本地 `Fsr3PrepareReactivityPass`/`Fsr3UpscalerRuntime`→M1/M2/M3/M4 | 直接复用既有算法内核与其原固定来源，不新增 SDK migration；文档是语义核对，不因网页更新覆盖本地已选 profile |
 
 本地原创部分包括receiver域合并、native fragment数据绑定、sparse deep-prefix budget/page mapping、LUT等效系数融合、一次最终resolve、World scoped publication和事务接线。它们没有一份许可适配且ABI/语义匹配的完整donor可直接搬入，缺口与拒绝理由见上表及§7；成熟子内核仍优先移植。允许按§1记录并验证性能化简，改变部分明确标Adapted profile。所有未验证风险均由执行计划对应模块闭合，不能提前提高adoption或性能结论。
@@ -447,19 +468,19 @@ M1使用 `scene.physical_environment.source`（`physical | authored | none`，�
 
 实际owner为`NativeTransparency`，shader由`nativeVisibilityShader`的有限forward profile复用vertex pulling、Product decode、镜像winding与硬件CXY，`nativeSurfaceShadingWgsl`同时生成opaque/transparent完整PBR数学。没有复制Opaque compute主函数、dense SurfaceRecord、屏幕GI/AO或SSSR receiver。`hasOpaqueLit`决定AO/SSSR/GI screen需求，`hasLit`保留透明local/solar/IBL需求。
 
-`NativeRasterWorkPartitions(transparent=true)`仅在最终recovery之后执行begin/count/prefix/scatter。raw queue身份保持，材质slot映射到透明独立directory中的constant base和route；BLEND不占opaque execution bin，混合一opaque+一BLEND仍保持opaque dense profile。0 route不分配OIT/分流资源；有BLEND但当前View为空仍清理两附件，并执行有界route命令，不误称zero-cost culling。
+`NativeRasterWorkPartitions(transparent=true)`仅在最终recovery之后执行begin/count/prefix/scatter。raw queue身份保持，材质slot映射到透明独立directory中的constant base和route；BLEND不占opaque execution bin，混合一opaque+一BLEND仍保持opaque dense profile。0 route不分配OIT/分流资源；有BLEND但当前View为空仍清理layer buffer和三个附件，并执行有界route命令，不误称zero-cost culling。
 
 共享LocalLightWork在opaque occupancy之后、count之前增加actual-count header prepare与透明meshlet bounds union。直接读现有ordinary/Product source AABB，无新全屏或meshlet bounds buffer；非uniform/shear使用保守半径，近裁面交叉放宽到全屏。VSM同样在allocation前读source AABB，按世界距离区间覆盖所有可能clip及相邻transition级，并扩filter footprint；保留原coarse/admission/sampling。二者各增加一header dispatch和一actual-work dispatch；不按capacity扫空lanes，不再建light list或shadow材质prepass。
 
 | 资源/执行 | 无BLEND | 有BLEND的必要新增与最坏来源 |
 | --- | --- | --- |
-| OIT附件 | 不分配/不clear | 20WH B逻辑存储；clear写20WH、Resolve读20WH；每个通过深度片元FP32 blend潜在20B读+20B写，实际缓存/压缩量需测 |
+| OIT附件 | 不分配/不clear | 44WH B逻辑存储（layer16+Near8+Tail16+Reveal4）；layer完整clear和原子/读取、第二遍MRT blend及Resolve读44WH，实际缓存/压缩量需测 |
 | Final masks（有FSR/debug消费者） | 保opaque分类 | RGBA8+R8共5WH B输出；Resolve额外读opaque mask 4WH B；与FinalHDR同dispatch，不另写BaselineHDR |
 | 分流 | 无透明目录/partitions | 透明directory 16S B；4W B indices；P=8R≤1024，32P B states/draw+aligned16P uniform；4dispatch、2次O(W)分类与每透明work两次atomic |
-| 顶点/fragment | 无 | 每route8个indirect draw，2个cull PSO；完整source attributes、native material CXY/VT、实际灯与太阳/VSM/IBL；physical空气每fragment按原LUT核查询 |
+| 顶点/fragment | 无 | 每route16个indirect draw，insertion/shading各2个cull PSO；两遍source attributes/material CXY/VT，一次实际灯与太阳/VSM/IBL/physical空气LUT |
 | receiver union | 无 | Local/VSM各actual-work2dispatch；source metadata读取，tile/page范围atomic OR/max；高overdraw/大meshlet/近裁面/长光程可放大灯表或VSM页，原DIRECT/coarse上界保持 |
 | exact geometry | 原opaque streaming | 含BLEND Product完整group页固定驻留，allocation前验证；active/pending/retiring都由原Geometry owner计账 |
 
-FP32 Reveal保证低alpha不被FP16舍为1；仍有f32累乘误差，1000×0.0001的独立解析coverage为0.09516710644，真实GPU为约0.09518182，绝对误差约1.47e-5。不能称精确source-over：不同深度/颜色/高alpha重叠仍有WBOIT estimator误差；GPU oracle同时输出有序source-over数值与误差。10/100/1000m强色HDR三层压力例出现RGB最大绝对误差约3.49（source HDR红约2.84），这属于实测的显著偏差，不可仅以公式符合便宣称画质合格。M2实现保持单一算法且暴露此风险，M5关键资产仍需真实验收。最终AAA资产级审美验收和大场景长序列/跨GPU资格未由这些小输入取得。
+FP32 Reveal保证低alpha不被FP16舍为1；仍有f32累乘误差，1000×0.0001的独立解析coverage为0.09516710644，真实GPU为约0.09518182，绝对误差约1.47e-5。不能称精确source-over：不同深度/颜色/高alpha重叠仍有WBOIT estimator误差；GPU oracle同时输出有序source-over数值与误差。10/100/1000m强色HDR三层压力例出现RGB最大绝对误差约3.49（source HDR红约2.84），这属于实测的显著偏差，不可仅以公式符合便宣称画质合格。原纯WBOIT已被本轮真实关键画质失败否决，§5四近层Adapted profile取代它；M5复杂资产仍需真实验收。最终AAA资产级审美验收和大场景长序列/跨GPU资格未由这些小输入取得。
 
 M2不分配cloud/fog/cache/prefix，也未改M3算法。已选M3应直接扩展此forward transport与唯一Resolve；不得恢复旧环境pass或另造透明renderer。详细验证、失败与实施边界只读[执行计划M2](../implementation/transparency-environment-execution-plan.md#2026-11-07--m2-实施结果)。

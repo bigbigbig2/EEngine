@@ -2798,6 +2798,17 @@ source/time选择、immutable snapshot、多scope/admission、commit/abort/fence
 
 ## 2026-11-07 — Transparency M2 局部移植与本地集成
 
+**本轮画质复核修订**：纯WBOIT关键高alpha强色失败，生产切为四近层分层+加权远尾（联合设计§5）；下表原weighted来源现在只承担远尾数学与历史比对。
+
+| 固定来源 / 原阶段 | 本地owner→产品→consumer | 保留与明确适配 |
+| --- | --- | --- |
+| DiligentSamples `41fdf49f7a11a2424794f47ae16281a3fef377b7` Apache-2.0；`Tutorial29_OIT/assets/update_oit_layers.psh::main` | `native_transparency` insertion fragment、`NativeTransparency`第一遍→四packed layer buffer→第二遍fragment/Resolve | 保atomicMin carry-chain、empty/exact duplicate停止、K有界；Reverse-Z IEEE高24bit代替linear depth24bit，T8取round；删除低alpha排除阈值，所有非零alpha插入。丢出的layer不输出donor tail count；原fragment下一遍仍全着色并更新Reveal，不漏溢出 |
+| 同revision `oit.fxh::PackOITLayer/GetOITLayerTransmittance/GetOITLayerDataOffset` | `NATIVE_LAYERED_OIT_WGSL`→相同pixel-major K4 u32布局与读解码 | 保24+8 packed布局、T解码除255与offset；明确不同的Reverse-Z/round表示。正Reverse-Z保指数仍舍低8mantissa bit |
+| 同revision `layered_oit_blend.psh::main` | native第二遍→Near RGBA16F / Tail RGBA32F / all Reveal R32F→统一Resolve | 保nearer transmission乘积、depth+1比较、premultiplied additive shading。替换donor尾层等权除count为已选论文weight；本地native PBR/air代替示例lighting；Near.a存贡献和，最终coverage归一化为Local adaptation |
+| 同revision `attenuate_background.psh::main` 与Tutorial29 C++ blend/pass组织 | `EnvironmentResolvePass`一次合成→FinalHDR/FSR | 保背景透射+近层/远尾颜色关系；改用全fragment FP32 Reveal作最终背景透射与masks（不是量化T乘积）；合并到原唯一Resolve，没有单独背景attenuation全屏pass |
+
+以上为**Adapted algorithm/kernel port**，不是完整donor的忠实复刻。原donor的OPACITY_THRESHOLD、8bit截断、等权tail、只靠量化T衰减均未采用，原因是低alpha总覆盖/重复层亮度与既有HDR要求；规范化公式和误差限制见[最终设计§5](../design/transparency-environment-final-design.md#5-最终选择四近层分层-oit-与加权远尾)。固定原文件及SHA256在`engine/tests/oracle/reference/wboit/sources.json`，Apache许可同目录。真实production FinalHDR vs独立解析source-over、交叉、HDR、低alpha/溢出/同色共面、FSR动态已验证；远尾异色/近共面异色依然近似，未提升精确OIT或全AAA资格。没有上游框架依赖、同帧readback控制或新增submit。
+
 | 固定来源/revision/license、具体阶段 | 实际本地owner→产品→consumer | 保留/差异/验证范围 |
 | --- | --- | --- |
 | DiligentSamples `41fdf49f7a11a2424794f47ae16281a3fef377b7` Apache-2.0，`Tutorial29_OIT/assets/weighted_blend.psh`、`weighted_resolve.psh`、`src/Tutorial29_OIT.cpp::BS_WeightedBlend/BS_WeightedResolve` | `native_transparency.NATIVE_OIT_TARGETS`→FP32 Accum/Reveal；`EnvironmentResolvePass`→FinalHDR→FSR/Post | **Adapted scoped port**：保additive premultiplied estimator、reveal product、clear0/1、只读深度和一次resolve。Reveal输出R+one-minus-src等价于donor alpha因子；FP32替代FP16/compute合成，A>0零分支替代donor固定1e-5避免低alpha压暗。未采用donor颜色相关weight/ComputeLighting，也非完整Tutorial移植。原文件/Apache许可/哈希见`engine/tests/oracle/reference/wboit/sources.json` |

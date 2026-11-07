@@ -8,6 +8,8 @@ import { GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS } from "../../gpu/GpuMeshletRaste
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { beginNativeRenderPass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import { NATIVE_OIT_LAYER_COUNT } from "../../shaders/native_transparency.js";
+import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 
 export interface NativeTransparencyFrame {
   readonly geometry: NativeSurfaceGeometry;
@@ -21,6 +23,8 @@ export interface NativeTransparencyFrame {
   readonly depth: GPUTexture;
   readonly accumulation: GPUTexture;
   readonly reveal: GPUTexture;
+  readonly nearColor: GPUTexture;
+  readonly layers: GPUBuffer;
   readonly lightingEntries: readonly GPUBindGroupEntry[];
   readonly virtualFeedback?: GPUBuffer;
 }
@@ -38,7 +42,7 @@ interface Allocation {
 
 /** One native forward owner per View. Borrowed geometry/publication/attachments;
  * 4W partition indices, 32P states/draws and aligned uniforms, no dense Surface.
- * All final non-deferred work is compacted after current-HZB recovery. Render
+ * All final non-deferred work is compacted once after current-HZB recovery. Render
  * commands grow with unique program+physical bindings, never instance count. */
 export class NativeTransparency {
   private state: Allocation | null = null;
@@ -48,8 +52,30 @@ export class NativeTransparency {
   private stopped = false;
 
   readonly airSampler: GPUSampler;
+  private readonly clearLayers: PreparedComputePipeline;
   constructor(private readonly graphics: GraphicsContext) {
     this.airSampler = graphics.samplers.obtain({ minFilter: "linear", magFilter: "linear" });
+    const layout = graphics.device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: 4, buffer: { type: "storage" } }],
+    });
+    this.clearLayers = new PreparedComputePipeline(graphics.device, {
+      layout: graphics.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      compute: {
+        entryPoint: "main",
+        module: graphics.device.createShaderModule({
+          code: `
+@group(0) @binding(0) var<storage, read_write> layers: array<u32>;
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let index = id.y * 65535u * 256u + id.x;
+  if index < arrayLength(&layers) { layers[index] = 0xffffffffu; }
+}`,
+        }),
+      },
+    });
+  }
+
+  async preparePipelines(): Promise<void> {
+    await this.clearLayers.prepare();
   }
 
   encode(command: GPUCommandContext, frame: NativeTransparencyFrame): void {
@@ -62,6 +88,10 @@ export class NativeTransparency {
       frame.worldToUnit <= 0 ||
       frame.accumulation.format !== "rgba32float" ||
       frame.reveal.format !== "r32float" ||
+      frame.nearColor.format !== "rgba16float" ||
+      frame.nearColor.width !== frame.depth.width ||
+      frame.nearColor.height !== frame.depth.height ||
+      frame.layers.size !== frame.depth.width * frame.depth.height * NATIVE_OIT_LAYER_COUNT * 4 ||
       frame.depth.format !== "depth32float" ||
       frame.accumulation.width !== frame.depth.width ||
       frame.accumulation.height !== frame.depth.height ||
@@ -127,93 +157,134 @@ export class NativeTransparency {
     );
     state.partitions.copyGeneration(encoder, frame.geometry.meshletWork);
     state.partitions.encode(encoder);
-    const pass = beginNativeRenderPass(command, 247, {
-      label: "Transparency/native forward FP32 WBOIT",
-      colorAttachments: [
-        {
-          view: createNativeTextureView(frame.accumulation),
-          loadOp: "clear",
-          storeOp: "store",
-          clearValue: [0, 0, 0, 0],
-        },
-        {
-          view: createNativeTextureView(frame.reveal),
-          loadOp: "clear",
-          storeOp: "store",
-          clearValue: [1, 1, 1, 1],
-        },
-      ],
-      depthStencilAttachment: { view: createNativeTextureView(frame.depth), depthReadOnly: true },
-    });
-    for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
-      const compiled = frame.publication.forwardPipeline(bin);
-      const lightingEntries = [
-        ...frame.lightingEntries,
-        { binding: 4, resource: { buffer: state.shadingView } },
-      ];
-      const lighting = route.descriptor.groups[1]!.map((layout) => {
-        const entry = lightingEntries.find((entry) => entry.binding === layout.binding);
-        if (!entry) {
-          throw new Error(`Native transparency missing lighting binding ${layout.binding}`);
-        }
-        return entry;
+    const clear = encoder.beginComputePass({ label: "Transparency/clear bounded layers" });
+    const clearPipeline = this.clearLayers.requirePrepared();
+    clear.setPipeline(clearPipeline);
+    clear.setBindGroup(
+      0,
+      this.groups.create(device, {
+        layout: clearPipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: frame.layers } }],
+      }),
+    );
+    const groups = Math.ceil(frame.layers.size / 4 / 256);
+    clear.dispatchWorkgroups(Math.min(groups, 65535), Math.ceil(groups / 65535));
+    clear.end();
+    for (const insertion of [true, false]) {
+      const pass = beginNativeRenderPass(command, 247, {
+        label: insertion ? "Transparency/near layer insertion" : "Transparency/native layered shading",
+        ...(insertion
+          ? {
+              colorAttachments: [
+                {
+                  view: createNativeTextureView(frame.nearColor),
+                  loadOp: "clear" as const,
+                  storeOp: "discard" as const,
+                  clearValue: [0, 0, 0, 0],
+                },
+              ],
+            }
+          : {
+              colorAttachments: [
+                {
+                  view: createNativeTextureView(frame.accumulation),
+                  loadOp: "clear",
+                  storeOp: "store",
+                  clearValue: [0, 0, 0, 0],
+                },
+                {
+                  view: createNativeTextureView(frame.reveal),
+                  loadOp: "clear",
+                  storeOp: "store",
+                  clearValue: [1, 1, 1, 1],
+                },
+                {
+                  view: createNativeTextureView(frame.nearColor),
+                  loadOp: "clear",
+                  storeOp: "store",
+                  clearValue: [0, 0, 0, 0],
+                },
+              ],
+            }),
+        depthStencilAttachment: { view: createNativeTextureView(frame.depth), depthReadOnly: true },
       });
-      pass.setBindGroup(1, this.groups.create(device, { layout: compiled.layouts[1]!, entries: lighting }));
-      pass.setBindGroup(
-        2,
-        this.groups.create(device, {
-          layout: compiled.layouts[2]!,
-          entries: [
-            { binding: 0, resource: { buffer: frame.publication.data } },
-            { binding: 5, resource: { buffer: frame.publication.transparentDirectory } },
-            { binding: 3, resource: { buffer: state.routes[bin]! } },
-            { binding: 4, resource: { buffer: state.inputs[bin]! } },
-            ...(route.program.virtualTextures
-              ? [{ binding: 1, resource: { buffer: frame.virtualFeedback! } }]
-              : []),
-          ],
-        }),
-      );
-      pass.setBindGroup(
-        3,
-        this.groups.create(device, { layout: compiled.layouts[3]!, entries: route.materialEntries }),
-      );
-      for (let partition = 0; partition < 8; partition++) {
-        pass.setPipeline(compiled.pipelines[partition & 1]!);
-        const geometry = frame.geometry;
-        const entries: GPUBindGroupEntry[] = [
-          { binding: 0, resource: { buffer: geometry.meshletWork } },
-          { binding: 1, resource: { buffer: geometry.arena } },
-          { binding: 2, resource: { buffer: geometry.instances } },
-          { binding: 3, resource: { buffer: state.view } },
-          { binding: 4, resource: { buffer: geometry.vertexPayload } },
-          { binding: 5, resource: { buffer: state.partitions.indices } },
-          { binding: 6, resource: { buffer: state.partitions.states } },
-          {
-            binding: 7,
-            resource: {
-              buffer: state.partitions.partitionSettings,
-              offset: (bin * 8 + partition) * state.partitions.partitionStride,
-              size: 16,
-            },
-          },
-          { binding: 13, resource: createNativeTextureView(frame.depth) },
-          { binding: 14, resource: { buffer: state.parameters } },
+      for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
+        const compiled = insertion
+          ? frame.publication.insertionPipeline(bin)
+          : frame.publication.forwardPipeline(bin);
+        const lightingEntries = [
+          ...frame.lightingEntries,
+          { binding: 4, resource: { buffer: state.shadingView } },
         ];
-        if (geometry.productHeap) {
-          entries.push({ binding: 8, resource: { buffer: geometry.productHeap } });
-          geometry.productBanks!.forEach((buffer, index) =>
-            entries.push({ binding: 9 + index, resource: { buffer } }),
-          );
+        const lighting = (insertion ? route.insertion! : route.descriptor).groups[1]!.map((layout) => {
+          const entry = lightingEntries.find((entry) => entry.binding === layout.binding);
+          if (!entry) {
+            throw new Error(`Native transparency missing lighting binding ${layout.binding}`);
+          }
+          return entry;
+        });
+        pass.setBindGroup(1, this.groups.create(device, { layout: compiled.layouts[1]!, entries: lighting }));
+        pass.setBindGroup(
+          2,
+          this.groups.create(device, {
+            layout: compiled.layouts[2]!,
+            entries: [
+              { binding: 0, resource: { buffer: frame.publication.data } },
+              { binding: 5, resource: { buffer: frame.publication.transparentDirectory } },
+              { binding: 3, resource: { buffer: state.routes[bin]! } },
+              { binding: 4, resource: { buffer: state.inputs[bin]! } },
+              ...(route.program.virtualTextures
+                ? [{ binding: 1, resource: { buffer: frame.virtualFeedback! } }]
+                : []),
+            ],
+          }),
+        );
+        pass.setBindGroup(
+          3,
+          this.groups.create(device, { layout: compiled.layouts[3]!, entries: route.materialEntries }),
+        );
+        for (let partition = 0; partition < 8; partition++) {
+          pass.setPipeline(compiled.pipelines[partition & 1]!);
+          const geometry = frame.geometry;
+          const entries: GPUBindGroupEntry[] = [
+            { binding: 0, resource: { buffer: geometry.meshletWork } },
+            { binding: 1, resource: { buffer: geometry.arena } },
+            { binding: 2, resource: { buffer: geometry.instances } },
+            { binding: 3, resource: { buffer: state.view } },
+            { binding: 4, resource: { buffer: geometry.vertexPayload } },
+            { binding: 5, resource: { buffer: state.partitions.indices } },
+            { binding: 6, resource: { buffer: state.partitions.states } },
+            {
+              binding: 7,
+              resource: {
+                buffer: state.partitions.partitionSettings,
+                offset: (bin * 8 + partition) * state.partitions.partitionStride,
+                size: 16,
+              },
+            },
+            { binding: 13, resource: createNativeTextureView(frame.depth) },
+            { binding: 14, resource: { buffer: state.parameters } },
+            { binding: 15, resource: { buffer: frame.layers } },
+          ];
+          if (geometry.productHeap) {
+            entries.push({ binding: 8, resource: { buffer: geometry.productHeap } });
+            geometry.productBanks!.forEach((buffer, index) =>
+              entries.push({ binding: 9 + index, resource: { buffer } }),
+            );
+          }
+          pass.setBindGroup(0, this.groups.create(device, { layout: compiled.layouts[0]!, entries }));
+          pass.drawIndirect(state.partitions.draws, (bin * 8 + partition) * 16);
         }
-        pass.setBindGroup(0, this.groups.create(device, { layout: compiled.layouts[0]!, entries }));
-        pass.drawIndirect(state.partitions.draws, (bin * 8 + partition) * 16);
       }
+      pass.end();
     }
-    pass.end();
     recordNativeFact(encoder, "transparency.routes", frame.publication.transparentRoutes.length);
-    recordNativeFact(encoder, "transparency.indirectDraws", frame.publication.transparentRoutes.length * 8);
-    recordNativeFact(encoder, "transparency.attachmentBytes", frame.depth.width * frame.depth.height * 20);
+    recordNativeFact(encoder, "transparency.indirectDraws", frame.publication.transparentRoutes.length * 16);
+    recordNativeFact(
+      encoder,
+      "transparency.attachmentBytes",
+      frame.depth.width * frame.depth.height * (28 + NATIVE_OIT_LAYER_COUNT * 4),
+    );
   }
 
   private allocate(frame: NativeTransparencyFrame): Allocation {

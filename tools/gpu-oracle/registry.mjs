@@ -10,6 +10,15 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({ name: "transparency-working-set", file: "engine/tests/oracle/transparency-working-set-gpu.mjs",
+    url: "/engine/tests/oracle/transparency-working-set-gpu.mjs", entry: "runTransparencyWorkingSetGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/tests/helpers/"], description: "Real 24-level Product opaque/BLEND payload admission, shared lease and fenced retirement." }),
+  Object.freeze({ name: "transparency-quality", file: "engine/tests/oracle/transparency-quality-gpu.mjs",
+    url: "/engine/tests/oracle/transparency-quality-gpu.mjs", entry: "runTransparencyQualityGpu",
+    requiredFeatures: ["float32-blendable", "texture-compression-bc"], requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/", ".local/extreme-web-asset/"],
+    timeoutMs: 300000, description: "Production 256x192 strong-color/high-alpha planes, intersections and moving BLEND over static opaque history." }),
   Object.freeze({ name: "transparency-partitions", file: "engine/tests/oracle/transparency-partitions-gpu.mjs",
     url: "/engine/tests/oracle/transparency-partitions-gpu.mjs", entry: "runTransparencyPartitionsGpu",
     requiredLimits: {maxStorageBuffersPerShaderStage:16}, description: "Final transparent native compact includes early+recovered, excludes deferred/opaque, preserves slots and generation." }),

@@ -5,9 +5,13 @@
   "files": {
     "License.txt": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9",
     "weighted_blend.psh": "d4ee38671ac562d6cb62de0ac39dde42098bb69e2e5c69c036a7bf1d041b42fc",
-    "weighted_resolve.psh": "9dd45e475056be24a77acc32e1a7be08758d9c56f40016caa405579b4a90f251"
+    "weighted_resolve.psh": "9dd45e475056be24a77acc32e1a7be08758d9c56f40016caa405579b4a90f251",
+    "oit.fxh": "038405a7821771e9efe7254c83cd2b75ea2723196e3530bef31e623be1118878",
+    "update_oit_layers.psh": "8ed603349c4a308af3d8424656beff067b646668dbac2688d2779cd92b8aebe6",
+    "layered_oit_blend.psh": "83a8b2db449f4d30c51ce5b9f616267989714d04dae64793793776d66b61df0e",
+    "attenuate_background.psh": "8b6c93444474e97a6d661b5f82d16d031fd19b04d41fe54d2d9ac61881f68d6c"
   },
-  "scope": "Adapted blend/resolve glue only; weight math from McGuire/Bavoil corrected 2014 equations (6)/(9); native shading reused locally",
+  "scope": "Adapted bounded four-near-layer OIT with weighted tail and FP32 total reveal; donor atomicMin/near-transmission kernel, explicit Reverse-Z/rounding/normalization/tail differences in docs/porting/renderer.md. Weighted reference retained only for tail numeric oracle.",
   "paper": {
     "url": "https://jcgt.org/published/0002/02/09/paper.pdf",
     "sha256": "3472477725e1f84e604f0c91e53c03e20b7158a07576aa26f38668189f858c32",

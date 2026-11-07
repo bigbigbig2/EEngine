@@ -22,6 +22,7 @@ export interface NativeMaterialPublicationSource {
   readonly descriptor?: AppearanceProgramDescriptor;
   readonly forward?: Readonly<{
     descriptor: AppearanceRenderDescriptor;
+    insertion: AppearanceRenderDescriptor;
     materialEntries: readonly GPUBindGroupEntry[];
     unlit: boolean;
   }>;
@@ -77,6 +78,7 @@ export interface NativeTransparentRoute {
   readonly materialEntries: readonly GPUBindGroupEntry[];
   readonly unlit: boolean;
   readonly lease: AppearanceRenderLease;
+  readonly insertion: AppearanceRenderDescriptor;
 }
 
 /** Pins immutable constants/programs while an already encoded query finishes.
@@ -128,6 +130,7 @@ export class GpuNativeMaterialPublication {
   private readonly leases: AppearanceProgramLease[] = [];
   private renderPipelines: readonly Awaited<AppearanceRenderLease["ready"]>[] = [];
   private readonly renderLeases: AppearanceRenderLease[] = [];
+  private readonly renderRouteIndices: number[] = [];
   private readonly descriptors: AppearanceProgramDescriptor[] = [];
   private readonly primaryLeaseIndices: number[] = [];
   private stopListening: (() => void) | null = null;
@@ -179,6 +182,7 @@ export class GpuNativeMaterialPublication {
       }
       if (source.forward) {
         registry.preflightRender(source.forward.descriptor);
+        registry.preflightRender(source.forward.insertion);
       } else if (source.descriptor) {
         registry.preflight(source.descriptor);
       } else {
@@ -345,6 +349,7 @@ export class GpuNativeMaterialPublication {
           let route = transparentRoutes.findIndex(
             (candidate) =>
               JSON.stringify(candidate.descriptor) === JSON.stringify(forward.descriptor) &&
+              JSON.stringify(candidate.insertion) === JSON.stringify(forward.insertion) &&
               candidate.materialEntries.length === forward.materialEntries.length &&
               candidate.materialEntries.every(
                 (entry, i) => entry.resource === forward.materialEntries[i]!.resource,
@@ -356,12 +361,15 @@ export class GpuNativeMaterialPublication {
             }
             route = transparentRoutes.length;
             const lease = registry.acquireRender(forward.descriptor);
+            this.renderRouteIndices.push(this.renderLeases.length);
             this.renderLeases.push(lease);
+            this.renderLeases.push(registry.acquireRender(forward.insertion));
             transparentRoutes.push(
               Object.freeze({
                 program: source.program,
                 ...forward,
                 descriptor: structuredClone(forward.descriptor),
+                insertion: structuredClone(forward.insertion),
                 materialEntries: Object.freeze([...forward.materialEntries]),
                 lease,
               }),
@@ -545,9 +553,20 @@ export class GpuNativeMaterialPublication {
     if (this.state !== "ready" && this.state !== "committed") {
       throw new Error("Native forward publication is not ready");
     }
-    const result = this.renderPipelines[route];
+    const index = this.renderRouteIndices[route]!;
+    const result = this.renderPipelines[index];
     if (!result) {
       throw new RangeError("Unknown native forward route");
+    }
+    return result;
+  }
+
+  insertionPipeline(route: number): Awaited<AppearanceRenderLease["ready"]> {
+    this.forwardPipeline(route);
+    const index = this.renderRouteIndices[route]!;
+    const result = this.renderPipelines[index + 1];
+    if (!this.transparentRoutes[route]?.insertion || !result) {
+      throw new Error("Native transparency requires a complete insertion publication");
     }
     return result;
   }

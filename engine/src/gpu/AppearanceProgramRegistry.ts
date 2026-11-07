@@ -47,6 +47,7 @@ interface RenderEntry {
 
 export interface AppearanceProgramBudget {
   readonly maxPrograms: number;
+  readonly maxRenderPrograms?: number;
   readonly maxConcurrentCompiles: number;
   readonly maxSourceBytes: number;
 }
@@ -84,6 +85,7 @@ export class AppearanceProgramRegistry {
     private readonly device: GPUDevice,
     budget: AppearanceProgramBudget = {
       maxPrograms: 128,
+      maxRenderPrograms: 256,
       // Native families compile asynchronously in the driver. Keep the
       // frontend at four jobs so a large material publication cannot create a
       // driver-side compiler working set proportional to the whole scene.
@@ -195,7 +197,7 @@ export class AppearanceProgramRegistry {
     const key = JSON.stringify(snapshot);
     let entry = this.renderEntries.get(key);
     if (!entry) {
-      if (this.renderEntries.size >= this.budget.maxPrograms) {
+      if (this.renderEntries.size >= (this.budget.maxRenderPrograms ?? this.budget.maxPrograms)) {
         const victim = [...this.renderEntries].find(([, value]) => value.refs === 0);
         if (!victim) {
           throw new RangeError("Appearance render program capacity exhausted before publication");
@@ -223,7 +225,7 @@ export class AppearanceProgramRegistry {
         const pipelines = await Promise.all(
           (["back", "none"] as const).map((cullMode) =>
             this.device.createRenderPipelineAsync({
-              label: "Native forward/WBOIT",
+              label: "Native transparency",
               layout,
               vertex: { module, entryPoint: snapshot.vertexEntryPoint },
               fragment: { module, entryPoint: snapshot.fragmentEntryPoint, targets: snapshot.targets },
@@ -272,13 +274,14 @@ export class AppearanceProgramRegistry {
     const limits = this.device.limits;
     if (
       !this.device.features.has("float32-blendable") ||
-      limits.maxColorAttachments < 2 ||
-      limits.maxColorAttachmentBytesPerSample < 20 ||
-      value.targets.length !== 2 ||
+      limits.maxColorAttachments < value.targets.length ||
+      limits.maxColorAttachmentBytesPerSample < (value.targets.length === 3 ? 32 : 20) ||
+      value.targets.length < 1 ||
+      value.targets.length > 3 ||
       new TextEncoder().encode(value.source).byteLength > this.budget.maxSourceBytes ||
       value.groups.length > limits.maxBindGroups
     ) {
-      throw new RangeError("BLEND requires the complete FP32 WBOIT render profile before publication");
+      throw new RangeError("BLEND requires the complete FP32 transparency render profile before publication");
     }
     for (const stage of [GPUShaderStage.VERTEX, GPUShaderStage.FRAGMENT]) {
       let storage = 0,

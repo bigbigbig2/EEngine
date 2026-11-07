@@ -39,10 +39,44 @@ export const NATIVE_OIT_TARGETS: readonly GPUColorTargetState[] = [
   },
 ];
 
+export const NATIVE_OIT_LAYER_COUNT = 4;
+/** Adapted Diligent Tutorial29 layered OIT: bounded atomicMin insertion and
+ * ordered near-layer transmission. The overflow tail uses the
+ * existing weighted estimator, with unquantized FP32 total revealage. */
+export const NATIVE_LAYERED_OIT_WGSL = /* wgsl */ `
+const NATIVE_OIT_LAYERS: u32 = ${NATIVE_OIT_LAYER_COUNT}u;
+fn native_oit_pack(depth: f32, alpha: f32) -> u32 {
+  // Positive Reverse-Z IEEE order, retain exponent and high mantissa. Avoid
+  // catastrophic far-plane quantization from computing 1 - reverse_depth.
+  let d = (~bitcast<u32>(clamp(depth, 0.0, 1.0))) >> 8u;
+  return (d << 8u) | u32(round(clamp(1.0 - alpha, 0.0, 1.0) * 255.0));
+}
+fn native_oit_transmission(layer: u32) -> f32 {
+  return f32(layer & 255u) / 255.0;
+}
+`;
+
+export const NATIVE_LAYERED_OIT_TARGETS: readonly GPUColorTargetState[] = [
+  ...NATIVE_OIT_TARGETS,
+  {
+    format: "rgba16float",
+    blend: {
+      color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+    },
+  },
+];
+
 export function nativeTransparencyDescriptor(
   program: NativeMaterialProgram,
   materialLayout: readonly GPUBindGroupLayoutEntry[],
-  profile: { unlit: boolean; physical: boolean; productGeometry: boolean; vsmFilter: VsmFilterMode },
+  profile: {
+    unlit: boolean;
+    physical: boolean;
+    productGeometry: boolean;
+    vsmFilter: VsmFilterMode;
+    layers: "insert" | "shade";
+  },
 ): AppearanceRenderDescriptor {
   const shading = {
     compact: false,
@@ -92,6 +126,15 @@ export function nativeTransparencyDescriptor(
       geometryLayout: [
         { binding: 13, visibility: 2, texture: { sampleType: "depth" } },
         { binding: 14, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
+        ...[
+          {
+            binding: 15,
+            visibility: 2,
+            buffer: {
+              type: profile.layers === "insert" ? ("storage" as const) : ("read-only-storage" as const),
+            },
+          },
+        ],
       ],
       declarations: /* wgsl */ `
 struct NativeForwardSettings { camera_position_exposure: vec4f, view_matrix: mat4x4f }
@@ -114,12 +157,18 @@ ${NATIVE_DIFFUSE_AO_WGSL}
 ${OPTICAL_TRANSPORT_WGSL}
 ${program.virtualTextures ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
 ${NATIVE_OIT_WEIGHT_WGSL}
+${
+  NATIVE_LAYERED_OIT_WGSL +
+  (profile.layers === "insert"
+    ? "@group(0) @binding(15) var<storage, read_write> oit_layers: array<atomic<u32>>;"
+    : "@group(0) @binding(15) var<storage, read> oit_layers: array<u32>;")
+}
 fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
   let squared = dot(value, value);
   if squared > 1e-20 { return value * inverseSqrt(squared); }
   return fallback;
 }
-struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32 }
+${profile.layers === "insert" ? "alias NativeOitOutput = vec4f;" : `struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }`}
 `,
       body: /* wgsl */ `
   // All C/X/Y derivatives above precede discard. Reject occluded fragments
@@ -131,6 +180,21 @@ struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: 
   let values = native_material_evaluate(entry.constant_base, inputs);
   let alpha = clamp(${scalar("alpha", "1.0")}, 0.0, 1.0);
   if alpha == 0.0 { discard; }
+${
+  profile.layers === "insert"
+    ? `
+  {
+    let offset = (pixel.y * textureDimensions(opaque_depth).x + pixel.x) * NATIVE_OIT_LAYERS;
+    var layer = native_oit_pack(fragment.position.z, alpha);
+    for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
+      let original = atomicMin(&oit_layers[offset + i], layer);
+      if original == 0xffffffffu || original == layer { break; }
+      layer = max(layer, original);
+    }
+  }
+  return vec4f(0.0);
+`
+    : `
   let position = fragment.world_position.xyz;
   ${
     profile.unlit
@@ -169,13 +233,33 @@ ${shared.material}
       : ""
   }
   let weight = native_oit_weight(alpha, (view.view_matrix * vec4f(position, 1.0)).z, forward_parameters.y);
-  return NativeOitOutput(vec4f(radiance * alpha, alpha) * weight, alpha);
+  let offset = (pixel.y * textureDimensions(opaque_depth).x + pixel.x) * NATIVE_OIT_LAYERS;
+  let packed = native_oit_pack(fragment.position.z, alpha);
+  var transmission = 1.0;
+  var near_layer = false;
+  for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
+    let layer = oit_layers[offset + i];
+    if (packed >> 8u) <= (layer >> 8u) + 1u {
+      near_layer = layer != 0xffffffffu;
+      break;
+    }
+    if layer != 0xffffffffu { transmission *= native_oit_transmission(layer); }
+  }
+  if near_layer {
+    return NativeOitOutput(vec4f(0.0), alpha, vec4f(radiance * alpha * transmission, alpha * transmission));
+  }
+  return NativeOitOutput(vec4f(radiance * alpha, alpha) * weight, alpha, vec4f(0.0));
+`
+}
 `,
     },
   });
   return {
     source:
-      shader.source +
+      shader.source.replace(
+        "-> NativeOitOutput {",
+        profile.layers === "insert" ? "-> @location(0) NativeOitOutput {" : "-> NativeOitOutput {",
+      ) +
       `
 struct NativeForwardReceiver { flags: u32 }
 struct NativeForwardPlane { world_plane: vec4f }
@@ -183,6 +267,7 @@ struct NativeForwardPlane { world_plane: vec4f }
     groups: shader.groups,
     vertexEntryPoint: shader.vertexEntryPoint,
     fragmentEntryPoint: shader.fragmentEntryPoint,
-    targets: NATIVE_OIT_TARGETS,
+    targets:
+      profile.layers === "insert" ? [{ format: "rgba16float", writeMask: 0 }] : NATIVE_LAYERED_OIT_TARGETS,
   };
 }

@@ -100,10 +100,15 @@ struct O { @location(0) a: vec4f, @location(1) r: f32 }
     assert.ok(Math.abs(r - product) < 2e-5, `${name} Reveal ${r} vs ${product}`);
     uniforms.forEach((b) => b.destroy());
     const composite = a[3] > 0 ? a.slice(0, 3).map((v) => ((1 - r) * v) / a[3]) : [0, 0, 0];
-    const ordered = layers.reduceRight((background, layer) => {
-      const transmission = (1 - layer.alpha) ** (layer.count ?? 1);
-      return layer.color.map((color, channel) => (1 - transmission) * color + transmission * background[channel]);
-    }, [0, 0, 0]);
+    const ordered = layers.reduceRight(
+      (background, layer) => {
+        const transmission = (1 - layer.alpha) ** (layer.count ?? 1);
+        return layer.color.map(
+          (color, channel) => (1 - transmission) * color + transmission * background[channel],
+        );
+      },
+      [0, 0, 0],
+    );
     cases.push({
       name,
       accumulation: a,
@@ -148,6 +153,17 @@ struct O { @location(0) a: vec4f, @location(1) r: f32 }
       format: "depth32float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
     });
+    const near = device.createTexture({
+      size: [1, 1],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture({ texture: near }, new Uint16Array(4), { bytesPerRow: 8 }, [1, 1]);
+    const layersBuffer = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(layersBuffer, 0, new Uint32Array(4).fill(0xffffffff));
     const mask = device.createTexture({
       size: [1, 1],
       format: "rgba8unorm",
@@ -192,7 +208,12 @@ struct O { @location(0) a: vec4f, @location(1) r: f32 }
       depth: imported("depth", depth),
       camera: imported("camera", camera),
       preExposure: imported("exposure", exposure),
-      oit: { accumulation: imported("accum", accum), reveal: imported("reveal", reveal) },
+      oit: {
+        accumulation: imported("accum", accum),
+        reveal: imported("reveal", reveal),
+        nearColor: imported("near", near),
+        layers: imported("layers", layersBuffer),
+      },
       temporal,
       width: 1,
       height: 1,
@@ -239,7 +260,7 @@ struct O { @location(0) a: vec4f, @location(1) r: f32 }
     target.destroy();
     compiled.destroy();
     graphics.destroy();
-    [scene, depth, mask, camera, exposure].forEach((r) => r.destroy());
+    [scene, depth, mask, camera, exposure, near, layersBuffer].forEach((r) => r.destroy());
     resolve.destroy();
     const incapable = new AppearanceProgramRegistry({
       ...device,

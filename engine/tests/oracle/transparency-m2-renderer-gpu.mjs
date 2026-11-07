@@ -1,4 +1,5 @@
 import { readDevToolsFrames } from "../../.test-dist/devtools/FrameQueries.js";
+import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { Geometry } from "../../.test-dist/geometry/Geometry.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
 import {
@@ -126,7 +127,7 @@ export async function runTransparencyM2RendererGpu() {
           usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
         });
         command.gpu_encoder.copyTextureToBuffer(
-          { texture: frame.accumulation, origin: [48, 32] },
+          { texture: frame.nearColor, origin: [48, 32] },
           { buffer, bytesPerRow: 256 },
           [1, 1],
         );
@@ -137,7 +138,7 @@ export async function runTransparencyM2RendererGpu() {
       let result;
       for (const buffer of outputs) {
         await buffer.mapAsync(GPUMapMode.READ);
-        result = [...new Float32Array(buffer.getMappedRange(), 0, 4)];
+        result = [...new Uint16Array(buffer.getMappedRange(), 0, 4)].map(decodeFloat16);
         buffer.unmap();
         buffer.destroy();
       }
@@ -184,7 +185,7 @@ export async function runTransparencyM2RendererGpu() {
           usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
         });
         command.gpu_encoder.copyTextureToBuffer(
-          { texture: frame.accumulation, origin: [48, 32] },
+          { texture: frame.nearColor, origin: [48, 32] },
           { buffer: read, bytesPerRow: 256 },
           [1, 1],
         );
@@ -195,7 +196,7 @@ export async function runTransparencyM2RendererGpu() {
       let value;
       for (const read of outputs) {
         await read.mapAsync(GPUMapMode.READ);
-        value = [...new Float32Array(read.getMappedRange(), 0, 4)];
+        value = [...new Uint16Array(read.getMappedRange(), 0, 4)].map(decodeFloat16);
         read.unmap();
         read.destroy();
       }
@@ -281,7 +282,7 @@ export async function runTransparencyM2RendererGpu() {
     const active = vtGraph.passes.filter((p) => !p.culled).map((p) => p.name);
     assert.ok(
       active.indexOf("VT/feedback finalize and delayed readback") >
-        active.indexOf("Transparency/native forward WBOIT"),
+        active.indexOf("Transparency/native layered OIT"),
     );
     summaries.push("virtual-texture native fragment feedback");
     material = replacement();
@@ -331,6 +332,7 @@ export async function runTransparencyM2RendererGpu() {
         encode.call(this, command, frame);
         for (const [name, t, bpp] of [
           ["accum", frame.accumulation, 16],
+          ["near", frame.nearColor, 8],
           ["reveal", frame.reveal, 4],
           ["depth", frame.depth, 4],
         ]) {
@@ -352,14 +354,17 @@ export async function runTransparencyM2RendererGpu() {
     const numeric = {};
     for (const { name, buffer, bpp, offset } of samples) {
       await buffer.mapAsync(GPUMapMode.READ);
-      numeric[name] = [...new Float32Array(buffer.getMappedRange(), offset, bpp / 4)];
+      numeric[name] =
+        name === "near"
+          ? [...new Uint16Array(buffer.getMappedRange(), offset, 4)].map(decodeFloat16)
+          : [...new Float32Array(buffer.getMappedRange(), offset, bpp / 4)];
       buffer.unmap();
       buffer.destroy();
     }
     owners.forEach((owner, i) => (owner.transparency.encode = originals[i]));
     assert.ok(Math.abs(numeric.reveal[0] - 0.75) < 1e-6, `single layer Reveal ${numeric.reveal}`);
     assert.equal(numeric.depth[0], 0, "BLEND never writes opaque depth");
-    assert.ok(numeric.accum[3] > 0);
+    assert.equal(numeric.accum[3], 0, "single near layer is excluded from weighted tail");
     const source = [0.8, 0.2, 0.1],
       M = [
         [0.627404, 0.329282, 0.0433136],
@@ -368,7 +373,10 @@ export async function runTransparencyM2RendererGpu() {
       ];
     const expected = M.map((row) => row.reduce((v, c, i) => v + c * source[i], 0));
     expected.forEach((v, i) =>
-      assert.ok(Math.abs(numeric.accum[i] / numeric.accum[3] - v) < 1e-4, "native unlit numeric radiance"),
+      assert.ok(
+        Math.abs(numeric.near[i] / 0.25 - v) < 0.001,
+        "native unlit numeric radiance with FP16 target rounding",
+      ),
     );
     summaries.push(numeric);
     const capture = async (label, expectedReveal, expectedDepth) => {

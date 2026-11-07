@@ -1188,10 +1188,11 @@ function compileSceneGraph(
     }
     reflectedHdr = corrected;
   }
-  let oit: { accumulation: ResourceId; reveal: ResourceId } | undefined;
+  let oit:
+    { accumulation: ResourceId; reveal: ResourceId; nearColor: ResourceId; layers: ResourceId } | undefined;
   if (request.hasTransparency) {
     const transparent = graph.withStage("transparency", "NativeTransparency", () =>
-      graph.add("Transparency/native forward WBOIT", nativeFrame, (data, resources, context) => {
+      graph.add("Transparency/native layered OIT", nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
         const texture = (id: ResourceId): GPUTexture => {
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
@@ -1231,6 +1232,8 @@ function compileSceneGraph(
           depth: texture(result.frame.depth),
           accumulation: texture(oit!.accumulation),
           reveal: texture(oit!.reveal),
+          nearColor: texture(oit!.nearColor),
+          layers: resources.get(oit!.layers) as GPUBuffer,
           lightingEntries: entries,
           virtualFeedback: frame.virtualTextures?.frameFeedback,
         });
@@ -1248,6 +1251,12 @@ function compileSceneGraph(
     oit = {
       accumulation: target("Transparency/FP32 Accum", "rgba32float"),
       reveal: target("Transparency/FP32 Reveal", "r32float"),
+      nearColor: target("Transparency/near radiance", "rgba16float"),
+      layers: transparent.create("Transparency/nearest layers", {
+        kind: "transient_buffer",
+        size: request.internalWidth * request.internalHeight * 16,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+      }),
     };
     for (const id of [
       cameraBuffer,

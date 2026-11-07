@@ -140,9 +140,9 @@ flowchart LR
 
 **稳定边界**：M1 完成即停止，等待 M2 授权。没有天气字段/云纹理占位分配。
 
-## 4. M2 — 完整 GPU-Driven Forward WBOIT 透明
+## 4. M2 — 完整 GPU-Driven Forward 分层透明
 
-**目标**：在 M1 的晴空、authored 或无环境中，真实 glTF BLEND 从 publication→GPU meshlet→fragment material/light/air→WBOIT→FinalHDR/masks→FSR3 全闭合。该模块不依赖 Weather，不能把光照、VT和时域留待 M3。
+**目标**：在 M1 的晴空、authored 或无环境中，真实 glTF BLEND 从 publication→GPU meshlet→fragment material/light/air→四近层+加权远尾→FinalHDR/masks→FSR3 全闭合。该模块不依赖 Weather，不能把光照、VT和时域留待 M3。
 
 **主要源码与连续工作**：
 
@@ -207,6 +207,34 @@ flowchart LR
 
 **稳定边界**：M2生产闭包与本轮集中功能/数值/生命周期检查已完成，停在M3边界。不分配Weather/Cloud/Fog、不开发M3，不创建commit。
 
+### 2026-11-07 — M2 透明画质与实际工作集复核修订
+
+**授权与结论**：按用户要求停在M3前，复核强色WBOIT、高alpha交叉、运动拖影与真实工作集。纯WBOIT关键质量失败成立，已原子替换为[最终设计§5](../design/transparency-environment-final-design.md#5-最终选择四近层分层-oit-与加权远尾)的**四近层分层+加权远尾**。上方初次M2结果是原提交事实；其“高alpha风险留M5”的安排被本次修订覆盖。没有开始Weather/Cloud/Fog，没有新增另一套长期透明算法或history。
+
+**改造闭包**：`NativeTransparency`一次partition后clear K4 buffer→插入raster→native lighting/air raster；`native_transparency`移植Diligent bounded atomicMin近层内核并按具名profile适配。材质publication同时持有两组PSO，缺一不可commit，失败同时退还leases；`FrameProgram`声明Near/Layers，`FrameProgramLowering`创建scratch，`EnvironmentResolvePass`一次合成并沿原FSR facts输出。128 routes的descriptor预算相应256，完整fragment limits和16WH layer buffer在准入前核对。旧纯WBOIT shader/resolve生产分支删除。BRDF/light/air仅第二遍一次；第一遍目前调用完整material evaluator，VT副作用可能导致重复纹理采样，不能称已完成alpha依赖裁剪优化。
+
+**来源**：DiligentSamples `41fdf49f7a11a2424794f47ae16281a3fef377b7` Apache-2.0，原四个shader/许可/hash保存在`engine/tests/oracle/reference/wboit`。保持携带插入、duplicate、near transmission、两次raster；明确改变Reverse-Z表示、T8 round、低alpha阈值、weighted tail、coverage归一化，详[来源账本](../porting/renderer.md)。称Adapted algorithm/kernel port，不称忠实完整donor移植；按新公式验证低alpha/共面/溢出/HDR。
+
+**集中验证**：生产`build:test` source SHA256 `40fba8eabb671b8ec6a1cc6a6a8a3a3237d36e3815e9fddc9635a81583e3f02e`。16项显式publication/model lease合同全部通过；`transparency-quality`、`transparency-working-set`、`transparency-m2-renderer`、`transparency-wboit`（现为远尾公式/Resolve验证）、`environment-m1-renderer`均在该生产身份下真实GPU通过，GPU串行执行。新鲜build:test及完整build（typecheck/Vite/declaration）成功，保留vendor node:module browser-external提示。未改变的partition/VT原子kernel独立oracle本轮未重复，完整M2 Renderer仍覆盖实际VT接线与finalize。
+
+| 输入 / 实际consumer | 结果 |
+| --- | --- |
+| 256×192真实Renderer三层RGB、alpha=.5/.9/.99/1；source-over→Rec.2020→FinalHDR | 旧alpha1最大通道误差约0.31654，新约0.000451；新alpha.99最大约0.001408。不是只检查near中间附件 |
+| alpha=.95两交叉片+后方蓝片 | 独立ray/plane逐像素reference：40,990像素（含背景）最大线性通道误差0.00170817、均值0.000350572；数学silhouette两侧2% guard与交线6px单独排除，避免将边缘覆盖混入层序错误；保存完整图和100倍误差热图 |
+| 12层同色alpha=.0001/.001/.2、12层强色高alpha远尾、HDR三近层、同深度同色三层 | 生产FinalHDR与独立解析解通过；HDR最大通道误差约0.000981；微小alpha不消失，overflow不丢片元。不是严格异色远尾/共面精确性证明 |
+| 32帧warm后跳变12帧、连续object移动12帧、camera平移12帧，opaque灰背景 | 距silhouette至少6px的腾空内部红色残留最大0/255（断言≤2/255）；保存显示序列。没有新增透明motion/previous coverage history。复杂背景/纹理动画/长序列/非native upscale/跨GPU尚未取得资格 |
+| 原M2完整Renderer | PBR/normal/coat、VT、Local sparse与DIRECT、太阳VSM、BLEND↔MASK、alpha0/1、opaque遮挡、双面/负尺度、FSR/bypass、abort/retry、resize、无BLEND退休回归通过。单层数值改读Near而非空tail，误差界按FP16格式调整 |
+| 同一真实24级Product，经GpuModelResidency opaque与BLEND admission | pinned1→24页，live payload176→4224 B（24倍）；实际bank容量同为5312 B、metadata5280 B、query retained0，active staged/retiring0。两个lease共享同part，不重读；最后lease延迟fence期间bank保留，fence后Product归零，owner销毁后预算total0 |
+| 1920×1080实际Renderer resize后资源 | layers33,177,600 B、三个附件58,060,800 B，OIT合计91,238,400 B=87.01MiB；全Renderer账本409,370,122 B、retired0，含FSR/depth/frame pool等，非透明独占/非OS实际驻留 |
+
+**Cost Card**：OIT20→44 B/pixel，1080p增加47.46MiB；多一遍geometry/material、至多4次atomicMin与4层读取/fragment、16P clear、Resolve额外读取，不重复lighting/air。256×192功能输入timestamp：插入约0.0286～0.0288ms、着色约0.0310～0.0318ms、Resolve约0.0389～0.0395ms；非同条件baseline benchmark，不外推1080p/FPS/净提速，clear无独立timestamp。这是修复关键画质失败的有界必要ADD。
+
+**工作集判断**：当前GPU refine消费仍读取中间group header，直接只pin最细source页会断链；混合opaque/BLEND Product也保守固定全group。本轮保留真实capacity fail-closed和fenced生命周期，不另造Geometry管理器或缺页时退粗层。大型混合Product的紧凑source工作集需要Geometry owner完整producer/consumer切换，作为后续独立任务，不伪称已解决。数据是实际GPUBuffer/live payload/lease，WebGPU未提供本轮OS显存驻留，未作4GB复杂场景承诺。
+
+**失败留存**：`.local/transparency-m2-quality/`保留baseline、全部中间失败、最终JSON/PNG/build。新oracle漏evaluation codec路径导致JSON解析失败（tooling）；working-set fixture漏请求16storage而被准入拒绝；首次clear pipeline漏scene readiness（实现，补实际准备链）；旧readback仍用空tail比值得到NaN（oracle，改真实FinalHDR及finite断言）；源码更新后过早oracle被freshness拒绝（tooling）。各项修复后原输入重跑。量化/尾部覆盖通过明确profile修订与低alpha/同色独立解验证，不冒称同一donor原样算法通过。
+
+**稳定边界**：本轮M2修订与集中验证完成，保持唯一透明/环境链；四层后异色tail、近共面异色仍显式近似。完整AAA资产/长时域/跨GPU、组合P50/P95归M5。后续授权可开始M3，直接扩展现有第二遍fragment optical transport与唯一Resolve。用户随后授权将本轮代码、测试、来源和文档作为一个连贯提交保存；不进入M3。
+
 ## 5. M3 — Weather、Cloud、Solar Transport、动态 IBL 的完整成像
 
 **目标**：World天气→共享density/solar/IBL→opaque/transparent/SSSR→云成像/深度prefix→FinalHDR/FSR，真实动态画面闭合。CloudView、Solar、IBL属于一个大模块一起完成，避免“云出图但光照永远晴空”的中间产品被宣称完成。
@@ -242,7 +270,7 @@ flowchart LR
 * 固定noise/field的CPUdouble或高步数离线reference→productionWGSL：density/remap/重叠层、phase、sun/ground光程、单步积分、earlystop、最大步数尾段；不能只有截图。
 * BSM每个receiver深度对direct长太阳光程oracle，覆盖空云、多空洞、上下分离层、低太阳角、cascade边界/tail、云内点；偏差属于表示近似还是移植bug分开保存。
 * opticalprefix的identity、T单调、节点/节点内query、同ray不同z、空气×云重叠、低率边缘，atlas强制小容量触发真实miss且图像完整。miss不是测试专用fallback。
-* clear-to-cloud天气过渡、风动/相机旋转/平移、cut、地平线银边、云内透明与高alpha叠层、镜面SSSR/cloud IBL、双View不同位置/曝光。画质对10Hz滞后和WBOIT误差分别判定。
+* clear-to-cloud天气过渡、风动/相机旋转/平移、cut、地平线银边、云内透明与高alpha叠层、镜面SSSR/cloud IBL、双View不同位置/曝光。画质对10Hz滞后和OIT远尾/共面误差分别判定。
 * 粗成本收口：密度/shape/detail、sun/ground样本、CloudGPU、BSMGPU、IBL更新帧/摊销、prefix命中/直接查询尾部、SSSRtransport、history/resolve与峰值。分别代入prefix/BSM0/50/100%收益；理想也不赚钱的优化在此模块删除。prefix满时过多fragment重复march、镜面长ray或BSM/IBL更新尖峰不可接受时，在M3内重定profile/存储调度并验证，不能留给M5，也不能丢光程或缩测试场景。
 
 **稳定边界**：完整Cloud闭合后停止；不顺手增加雨雪粒子、水体或全球天气模拟。
@@ -305,6 +333,6 @@ flowchart LR
 
 ## 8. 授权、交付与当前状态
 
-设计审查阶段交付[最终设计](../design/transparency-environment-final-design.md)和本计划；随后用户单独授权M1。当前M1已实施且集中验证，M2～M5仍待授权；未创建commit。开始后在对应模块下追加日期、真实改造范围、实际验证、失败分类/修正和未运行原因，不再新建重复progress/status文档。
+设计审查阶段交付[最终设计](../design/transparency-environment-final-design.md)和本计划；随后用户单独授权M1。当前M1/M2已实施且集中验证，M3～M5仍待授权；未创建commit。开始后在对应模块下追加日期、真实改造范围、实际验证、失败分类/修正和未运行原因，不再新建重复progress/status文档。
 
 下一次用户授权从M2开始；若用户指定其它模块，按本节依赖说明明确可独立闭包和需要先满足的实际产品，不以旧V5性能资格或GI为启动条件。每个大模块完成即停在下一模块边界，等待连续授权。

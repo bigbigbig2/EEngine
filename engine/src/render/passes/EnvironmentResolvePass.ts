@@ -11,6 +11,7 @@ import { atmosphereSunWgsl } from "../../shaders/atmosphere/sun.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../../shaders/working_color.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native_environment_sample.js";
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
+import { NATIVE_LAYERED_OIT_WGSL } from "../../shaders/native_transparency.js";
 
 /** One output writer; existing atmosphere and octahedral kernels are reused.
  * 8x8 independent pixels, sequential image reads/writes, no atomics/barriers. */
@@ -43,6 +44,9 @@ ${
     ? `
 @group(0) @binding(12) var oit_accum: texture_2d<f32>;
 @group(0) @binding(13) var oit_reveal: texture_2d<f32>;
+${NATIVE_LAYERED_OIT_WGSL}
+@group(0) @binding(17) var oit_near: texture_2d<f32>;
+@group(0) @binding(18) var<storage, read> oit_layers: array<u32>;
 ${
   masks
     ? `
@@ -135,9 +139,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let accumulation = textureLoad(oit_accum, pixel, 0);
   let reveal = clamp(textureLoad(oit_reveal, pixel, 0).r, 0.0, 1.0);
   let coverage = 1.0 - reveal;
-  if accumulation.a > 0.0 {
-    result = coverage * (accumulation.rgb / accumulation.a) + reveal * result;
+  let offset = (id.y * size.x + id.x) * NATIVE_OIT_LAYERS;
+  var transmission = 1.0;
+  for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
+    let layer = oit_layers[offset + i];
+    if layer != 0xffffffffu { transmission *= native_oit_transmission(layer); }
   }
+  let near = textureLoad(oit_near, pixel, 0);
+  let tail_coverage = select(0.0, max(0.0, transmission - reveal), accumulation.a > 0.0);
+  var contribution = near.rgb;
+  if accumulation.a > 0.0 { contribution += tail_coverage * accumulation.rgb / accumulation.a; }
+  let weight_sum = near.a + tail_coverage;
+  result = reveal * result;
+  if weight_sum > 0.0 { result += coverage * contribution / weight_sum; }
+
   ${
     masks
       ? `
@@ -216,6 +231,9 @@ export class EnvironmentResolvePass {
     if (oit) {
       entries.push(texture(12, "unfilterable-float"), texture(13, "unfilterable-float"));
     }
+    if (oit) {
+      entries.push(texture(17, "float"), buffer(18, "read-only-storage"));
+    }
     if (masks) {
       entries.push(
         texture(14, "float"),
@@ -228,7 +246,9 @@ export class EnvironmentResolvePass {
       label: `Environment/Resolve ${key}`,
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: {
-        module: this.device.createShaderModule({ code: environmentResolveWgsl(physical, oit, masks) }),
+        module: this.device.createShaderModule({
+          code: environmentResolveWgsl(physical, oit, masks),
+        }),
         entryPoint: "main",
       },
     });
@@ -253,7 +273,7 @@ export class EnvironmentResolvePass {
   addToGraph(
     graph: FrameGraph,
     input: {
-      oit?: { accumulation: ResourceId; reveal: ResourceId };
+      oit?: { accumulation: ResourceId; reveal: ResourceId; nearColor: ResourceId; layers: ResourceId };
       temporal?: { opaque: ResourceId; output: ResourceId; transparency: ResourceId };
       scene: ResourceId;
       depth: ResourceId;
@@ -308,6 +328,12 @@ export class EnvironmentResolvePass {
           { binding: 12, resource: resolveTextureView(resources.get(data.oit.accumulation)) },
           { binding: 13, resource: resolveTextureView(resources.get(data.oit.reveal)) },
         );
+        if (data.oit.layers !== undefined) {
+          entries.push(
+            { binding: 17, resource: resolveTextureView(resources.get(data.oit.nearColor!)) },
+            { binding: 18, resource: { buffer: resources.get(data.oit.layers) as GPUBuffer } },
+          );
+        }
       }
       if (data.temporal) {
         entries.push(
@@ -348,6 +374,8 @@ export class EnvironmentResolvePass {
       input.higherOrder,
       input.oit?.accumulation,
       input.oit?.reveal,
+      input.oit?.nearColor,
+      input.oit?.layers,
       input.temporal?.opaque,
     ]) {
       if (resource !== undefined) {

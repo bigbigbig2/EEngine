@@ -16,6 +16,8 @@ export type FrameProduct =
   | "adapted-exposure"
   | "transparency-accum"
   | "transparency-reveal"
+  | "transparency-near"
+  | "transparency-layers"
   | "final-temporal-mask"
   | "final-transparency-mask"
   | "environment-resolved-hdr"
@@ -209,6 +211,24 @@ const PRODUCT_SPEC: Readonly<
     value: "product of one minus fragment alpha",
     coverage: "full internal",
     invalid: "one",
+    version: "frame",
+  },
+  "transparency-near": {
+    producer: "transparency",
+    domain: "internal-full",
+    format: "rgba16float",
+    value: "ordered near-layer premultiplied radiance",
+    coverage: "full internal",
+    invalid: "zero",
+    version: "frame",
+  },
+  "transparency-layers": {
+    producer: "transparency",
+    domain: "internal-full",
+    format: "structured-buffer",
+    value: "four packed near depth and transmission layers",
+    coverage: "full internal",
+    invalid: "0xffffffff",
     version: "frame",
   },
   "final-temporal-mask": {
@@ -453,6 +473,8 @@ const INPUT_CONTRACTS: Readonly<
     "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
   },
   "transparency-reveal": {},
+  "transparency-near": {},
+  "transparency-layers": {},
   "final-temporal-mask": {
     "temporal-mask": {
       domain: "internal-full",
@@ -597,6 +619,11 @@ const INPUT_CONTRACTS: Readonly<
       value: "weighted pre-exposed premultiplied radiance and coverage sum",
     },
     "transparency-reveal": { domain: "internal-full", value: "product of one minus fragment alpha" },
+    "transparency-near": { domain: "internal-full", value: "ordered near-layer premultiplied radiance" },
+    "transparency-layers": {
+      domain: "internal-full",
+      value: "four packed near depth and transmission layers",
+    },
     "opaque-reflected-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     depth: { domain: "internal-full", value: "reverse depth" },
@@ -886,6 +913,8 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
           : []),
       ];
     case "transparency-reveal":
+    case "transparency-near":
+    case "transparency-layers":
       return [];
     case "final-temporal-mask":
       return ["temporal-mask", "transparency-reveal"];
@@ -901,7 +930,14 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       return [
         isSssrProfile(request.reflectionProfile) ? "opaque-reflected-radiance" : "surface-radiance",
         "depth",
-        ...(request.hasTransparency ? ["transparency-accum" as const, "transparency-reveal" as const] : []),
+        ...(request.hasTransparency
+          ? [
+              "transparency-accum" as const,
+              "transparency-reveal" as const,
+              "transparency-near" as const,
+              "transparency-layers" as const,
+            ]
+          : []),
       ];
     case "temporal-response":
       return ["visibility"];

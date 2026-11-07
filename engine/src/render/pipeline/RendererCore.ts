@@ -350,7 +350,16 @@ export class Renderer {
         jobs.push(this._bloom.preparePipelines());
       }
       if (native.hasTransparency) {
-        jobs.push(this._environmentResolve.preparePipelines());
+        const layerBytes = state.width * state.height * 16;
+        if (
+          layerBytes > this.device.limits.maxStorageBufferBindingSize ||
+          layerBytes > this.device.limits.maxBufferSize
+        ) {
+          throw new RangeError(
+            "Transparency nearest layers exceed negotiated full-resolution storage capacity",
+          );
+        }
+        jobs.push(this._environmentResolve.preparePipelines(), state.transparency.preparePipelines());
       }
       if (world.physical) {
         jobs.push(world.physical.preparePipelines(), this._environmentResolve.preparePipelines());
@@ -2706,6 +2715,7 @@ export class Renderer {
           this.initialPipelinePreparation,
           this._environmentResolve.preparePipelines(),
           state.seed.preparePipelines(),
+          state.transparency.preparePipelines(),
           state.exposure.preparePipelines(),
           this.presentFor(state.format).preparePipelines(false),
         ];
