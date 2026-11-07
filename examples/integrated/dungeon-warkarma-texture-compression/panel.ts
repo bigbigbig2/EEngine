@@ -23,7 +23,8 @@ export const PANEL = {
       controls: [
         control("vsm"),
         control("vsm-debug-view"),
-        control("vsm-quality"),
+        control("vsm-filter"),
+        control("vsm-radius"),
         control("vsm-depth-bias"),
         control("vsm-angular-bias"),
         control("vsm-coverage"),

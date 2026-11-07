@@ -20,7 +20,8 @@ export const PANEL = {
       controls: [
         control("vsm"),
         control("vsm-debug-view"),
-        control("vsm-quality"),
+        control("vsm-filter"),
+        control("vsm-radius", { disabled: false }),
         control("vsm-depth-bias", { value: 1 }),
         control("vsm-angular-bias", { label: "Angular bias (texels)", value: 1 }),
         control("vsm-coverage", { value: 1 }),

@@ -121,18 +121,41 @@ const definitions: Record<string, ControlDefinition> = {
     ],
     value: "none"
   },
-  "vsm-quality": {
-    key: "vsm-quality",
-    label: "Shadow quality",
+  "vsm-filter": {
+    key: "vsm-filter",
+    label: "Shadow filter",
     kind: "select",
-    choices: [{ value: "fast", label: "Fast / full rate PCF1" }, { value: "quality", label: "Quality / full rate PCF4" }],
-    value: "fast"
+    choices: [
+      {
+        value: "stable-pcf",
+        label: "Stable PCF (Castano 13)"
+      },
+      {
+        value: "soft-pcss",
+        label: "Soft PCSS (Jimenez 14)"
+      },
+      {
+        value: "point",
+        label: "Hard shadow: 1 sample"
+      }
+    ],
+    value: "stable-pcf"
+  },
+  "vsm-radius": {
+    key: "vsm-radius",
+    label: "Filter radius (texels)",
+    kind: "number",
+    value: 1.5,
+    min: 0,
+    max: 3,
+    step: 0.05,
+    disabled: true
   },
   "vsm-depth-bias": {
     key: "vsm-depth-bias",
     label: "Depth bias (texels)",
     kind: "number",
-    value: 1,
+    value: 8,
     min: 0,
     max: 8,
     step: 0.05

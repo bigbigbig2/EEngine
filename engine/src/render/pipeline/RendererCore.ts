@@ -1545,7 +1545,7 @@ export class Renderer {
         this.recordImageBatch,
         this._surfelGiSettings.enabled,
         true,
-        this._vsmSettings.quality,
+        this._vsmSettings.filterMode,
         ambientOcclusionConsumer(this._ambientOcclusionSettings)
       );
       await this.imagePreparationTail;
@@ -2705,7 +2705,7 @@ export class Renderer {
     // Resolve pending material edits before deciding whether any lit receiver
     // still exists. The second readiness check includes the resulting profile.
     runtime.nativeMaterials!.setSurfelGiEnabled(this._surfelGiSettings.enabled);
-    runtime.nativeMaterials!.setVsmQualityProfile(this._vsmSettings.quality);
+    runtime.nativeMaterials!.setVsmFilterProfile(this._vsmSettings.filterMode);
     runtime.nativeMaterials!.setAmbientOcclusionProfile(ambientOcclusionConsumer(this._ambientOcclusionSettings));
     const pipelinesReady = this.canPreparePipelines(runtime, scene, state, world);
     if (!runtime.nativeMaterials!.canPrepareFrame()) {
@@ -3287,7 +3287,8 @@ export class Renderer {
         finalPixelLighting = state.lighting.prepare(
           lookupCount,
           descriptorCount,
-          command
+          command,
+          undefined
         );
         localLightWork = state.localLights.prepare({
           publication,
@@ -3418,7 +3419,6 @@ export class Renderer {
           ambientOcclusion.enabled && ambientOcclusion.strength > 0 && hasLit && activeSets.length > 0
             ? ambientOcclusion.mode
             : "off",
-        shadowQuality: this._vsmSettings.quality,
         shadowProfile: vsmEnabled ? world.vsm!.profile : hasLit ? "shadow-disabled" : "off",
         physicalEnvironment: world.physical !== null,
         authoredEnvironment: hasLit && scene.lights.environment !== undefined,

@@ -234,10 +234,7 @@ export class NativeSurface {
       format: "depth32float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
     });
-    const sampler = this.device.createSampler({
-      label: "NativeSurface/VSM hardware comparison",
-      compare: "greater-equal", minFilter: "linear", magFilter: "linear"
-    });
+    const sampler = this.device.createSampler({ label: "NativeSurface/VSM point sampler" });
     this.neutralBuffers = [shadowConstants];
     this.neutralBuffers.forEach((buffer) => this.track(buffer, "buffer", buffer.size));
     this.track(shadowVisibility, "texture", 4);
@@ -316,7 +313,7 @@ export class NativeSurface {
     let total =
       this.neutralBuffers.reduce((total, buffer) => total + buffer.size, 0) +
       (this.neutralSourceBuffers?.reduce((sum, buffer) => sum + buffer.size, 0) ?? 0) +
-      (this.neutralEntries === null ? 0 : 21) +
+      (this.neutralEntries === null ? 0 : 4) +
       (this.neutralEnvironmentTexture === null ? 0 : 8);
     for (const allocation of allocations) {
       total += allocation.width * allocation.height * Number(allocation.ownedHdr !== null) * 8;

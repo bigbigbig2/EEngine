@@ -16,6 +16,7 @@ export interface FinalPixelLightingFrame {
 interface Allocation extends FinalPixelLightingFrame {
   state: "free" | "prepared" | "submitted" | "poisoned" | "destroyed";
   readonly handles: readonly ResourceHandle[];
+  readonly filterData?: Uint8Array<ArrayBuffer>;
   retired?: boolean;
   command?: GPUCommandContext;
 }
@@ -45,7 +46,8 @@ export class FinalPixelLightingPublication {
   prepare(
     lookupCount: number,
     descriptorCount: number,
-    command: GPUCommandContext
+    command: GPUCommandContext,
+    filterData?: Uint8Array<ArrayBuffer>
   ): FinalPixelLightingFrame {
     if (this.destroyed || command.closed || command.device !== this.device) {
       throw new Error("Final lighting publication requires a live frame command on its device");
@@ -53,13 +55,15 @@ export class FinalPixelLightingPublication {
     const plan = planFinalPixelLightingDirectory(
       this.device.limits,
       lookupCount,
-      descriptorCount
+      descriptorCount,
+      filterData?.byteLength ?? 0
     );
     let allocation = this.allocations.find(
       (value) =>
         value.state === "free" &&
         value.plan.lookupCount === lookupCount &&
-        value.plan.descriptorCount === descriptorCount
+        value.plan.descriptorCount === descriptorCount &&
+        value.filterData === filterData
     );
     if (!allocation) {
       for (const previous of [...this.allocations]) {
@@ -89,7 +93,10 @@ export class FinalPixelLightingPublication {
       const handles: ResourceHandle[] = [];
       try {
         this.device.queue.writeBuffer(ranges, 0, plan.words);
-
+        if (filterData) {
+          // Immutable VSM segment; no command-dependent data and no per-frame copy.
+          this.device.queue.writeBuffer(buffer, plan.filterNoiseOffset, filterData);
+        }
       } catch (error) {
         ranges.destroy();
         buffer.destroy();
@@ -110,7 +117,7 @@ export class FinalPixelLightingPublication {
           handles.push(handle);
         }
       }
-      allocation = { plan, buffer, ranges, handles, state: "free" };
+      allocation = { plan, buffer, ranges, handles, filterData, state: "free" };
       this.allocations.push(allocation);
     }
     const current = allocation;

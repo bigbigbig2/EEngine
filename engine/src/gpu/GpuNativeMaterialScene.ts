@@ -1,5 +1,5 @@
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
-import type { VsmQuality } from "./GpuVsmFilterAbi.js";
+import type { VsmFilterMode } from "./GpuVsmFilterAbi.js";
 import type { SssrProfile } from "../render/reflections/SssrAbi.js";
 import { prepareVsmGeometryProfile } from "../render/vsm/VsmGeometryRaster.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
@@ -66,7 +66,7 @@ export interface NativeSceneMaterialSource {
 
 interface Snapshot {
   readonly reflections: SssrProfile;
-  readonly vsmQuality: VsmQuality;
+  readonly vsmFilter: VsmFilterMode;
   readonly ambientOcclusion: AmbientOcclusionConsumer;
   readonly revision: number;
   readonly publication: GpuNativeMaterialPublication;
@@ -146,7 +146,7 @@ export class GpuNativeMaterialScene {
   private nextRevision = 1;
   private dirty = true;
   private reflections: SssrProfile = "off";
-  private vsmQuality: VsmQuality = "fast";
+  private vsmFilter: VsmFilterMode = "stable-pcf";
   private ambientOcclusion: AmbientOcclusionConsumer = "scalar";
   private readonly detachMutations: (() => void)[] = [];
   private queryReferences = 0;
@@ -168,7 +168,7 @@ export class GpuNativeMaterialScene {
     initialReflectionProfile: SssrProfile = "off",
     surfelGi = false,
     private readonly localLights = true,
-    initialVsmQuality: VsmQuality = "fast",
+    initialVsmFilter: VsmFilterMode = "stable-pcf",
     initialAmbientOcclusion: AmbientOcclusionConsumer = "scalar"
   ) {
     if (command.closed || command.device !== graphics.device) {
@@ -197,7 +197,7 @@ export class GpuNativeMaterialScene {
       if (residency?.onPublicationChanged)
         this.detachMutations.push(residency.onPublicationChanged.subscribe(changed));
       this.reflections = initialReflectionProfile;
-      this.vsmQuality = initialVsmQuality;
+      this.vsmFilter = initialVsmFilter;
       this.ambientOcclusion = initialAmbientOcclusion;
       this.surfelGiEnabled = surfelGi;
       const initial = this.snapshot();
@@ -400,12 +400,12 @@ export class GpuNativeMaterialScene {
     return (this.prepared ?? this.candidate ?? this.active)?.ambientOcclusion ?? "off";
   }
 
-  setVsmQualityProfile(mode: VsmQuality): void {
+  setVsmFilterProfile(mode: VsmFilterMode): void {
     if (this.prepared !== null || this.stopped) {
       throw new Error("VSM shader profile changes require a live frame boundary");
     }
-    if (this.vsmQuality !== mode) {
-      this.vsmQuality = mode;
+    if (this.vsmFilter !== mode) {
+      this.vsmFilter = mode;
       this.dirty = true;
     }
   }
@@ -730,7 +730,7 @@ export class GpuNativeMaterialScene {
         );
       }) &&
       previous.reflections === reflections &&
-      previous.vsmQuality === this.vsmQuality &&
+      previous.vsmFilter === this.vsmFilter &&
       previous.ambientOcclusion === this.ambientOcclusion &&
       previous.bindings.length === bindings.length &&
       // obtainMaterialBindings preserves identity only after exact resource and
@@ -785,7 +785,7 @@ export class GpuNativeMaterialScene {
           finalPixel: true,
           surfelGi: this.surfelGiEnabled,
           localLights: this.localLights,
-          vsmQuality: this.vsmQuality,
+          vsmFilter: this.vsmFilter,
           ambientOcclusion: this.ambientOcclusion,
           physicalSun: this.physicalSun && !this.materialSources[index]!.material.is_unlit,
           costSlice: this.graphics.diagnosticExperiment.nativeCostSlice
@@ -813,7 +813,7 @@ export class GpuNativeMaterialScene {
       surfelGiEnabled: this.surfelGiEnabled,
       giMaterials: Object.freeze(giMaterials),
       reflections,
-      vsmQuality: this.vsmQuality,
+      vsmFilter: this.vsmFilter,
       ambientOcclusion: this.ambientOcclusion,
       publication,
       sources: complete,

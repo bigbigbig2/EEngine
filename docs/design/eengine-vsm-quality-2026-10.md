@@ -1,6 +1,6 @@
 ---
 id: eengine-vsm-quality-2026-10
-state: history
+state: current
 verifies:
   files:
     - engine/src/gpu/GpuVsmAdmissionAbi.ts
@@ -28,9 +28,6 @@ verifies:
 ---
 
 # Directional VSM：源算法对齐与硬件光栅重构
-
-> 2026-11-06：接收/采样架构已由[VSM V5设计](../design/eengine-vsm-v5-fixed-rate-performance.md)与[执行记录](../implementation/eengine-vsm-v5-execution.md)替代；本文保留此前页面算法和原验证历史。
-
 
 ## 2026-11-05：过滤 profile 与实际需求驱动
 

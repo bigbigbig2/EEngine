@@ -109,7 +109,6 @@ export type FrameProgramRequest = FrameProgramBase &
         reflectionDebugLobe?: 0 | 1;
         aoProfile?: FrameAoProfile;
         shadowProfile?: FrameVsmProfile;
-        shadowQuality?: "fast" | "quality";
         physicalEnvironment: boolean;
         authoredEnvironment?: boolean;
         /** Perf-host diagnostic: keep the semantic reconstruction edge but bypass FSR3 passes. */
@@ -367,7 +366,7 @@ const PRODUCT_SPEC: Readonly<
     domain: "gpu-work",
     format: "structured-buffer",
     value: "bounded directional VSM receiver demand",
-    coverage: "full-coverage depth-driven opaque receivers",
+    coverage: "visible opaque receivers",
     invalid: "zero demand header",
     version: "frame"
   },
@@ -673,9 +672,6 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
   if (aoProfile !== "off" && (!request.hasLit || activeSets.length === 0)) {
     throw new RangeError("XeGTAO requires a lit Surface consumer");
   }
-  if (request.shadowQuality !== undefined && request.shadowQuality !== "fast" && request.shadowQuality !== "quality") {
-    throw new RangeError("VSM requires a supported manual fixed quality");
-  }
   const shadowProfile = request.shadowProfile ?? "off";
   if (
     shadowProfile !== "off" &&
@@ -705,7 +701,6 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     reflectionProfile,
     aoProfile,
     shadowProfile,
-    shadowQuality: request.shadowQuality ?? "fast",
     fsr3Enabled: request.fsr3Enabled !== false,
     bloomEnabled: request.bloomEnabled !== false,
     debugView
@@ -743,7 +738,6 @@ function structuralKey(request: FrameProgramRequest): string {
     request.reflectionProfile === "base" && request.reflectionDebugLobe === 1,
     request.aoProfile ?? "off",
     request.shadowProfile ?? "off",
-    request.shadowQuality ?? "fast",
     request.physicalEnvironment,
     request.authoredEnvironment === true,
     request.fsr3Enabled !== false,

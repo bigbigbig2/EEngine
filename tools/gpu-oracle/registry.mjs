@@ -11,41 +11,6 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
-    name: "vsm-v6-review",
-    file: "engine/tests/oracle/vsm-v6-review-gpu.mjs",
-    url: "/engine/tests/oracle/vsm-v6-review-gpu.mjs",
-    entry: "runVsmV6ReviewGpu",
-    allowPrefixes: [
-      ".local/assets/",
-      ".local/extreme-web-asset/",
-      "engine/src/assets/web-cook/wasm/vendor/",
-      "engine/src/render/assets/"
-    ],
-    timeoutMs: 600000,
-    description: "Full Dungeon direct shadow and low-roughness IBL diagnostic."
-  }),
-
-  Object.freeze({
-    name: "vsm-v6-scenes",
-    file: "engine/tests/oracle/vsm-v6-scenes-gpu.mjs",
-    url: "/engine/tests/oracle/vsm-v6-scenes-gpu.mjs",
-    entry: "runVsmV6ScenesGpu",
-    allowPrefixes: [".local/assets/", ".local/extreme-web-asset/", "engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
-    timeoutMs: 600000,
-    description: "Full Dungeon and Sponza VSM fixed Fast/Quality ABBA bounded diagnostic."
-  }),
-  Object.freeze({
-    name: "vsm-v6-fixed-rate",
-    file: "engine/tests/oracle/vsm-v6-gpu.mjs",
-    url: "/engine/tests/oracle/vsm-v6-gpu.mjs",
-    entry: "runVsmV6GpuOracle",
-    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
-    requiredFeatures: ["texture-formats-tier1"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 120000,
-    description: "V6 full-rate demand/PCF1/PCF4, exact Native page coverage and renderer lifecycle."
-  }),
-  Object.freeze({
     name: "vsm-page-chain-performance",
     file: "engine/tests/oracle/vsm-pipeline-performance-gpu.mjs",
     url: "/engine/tests/oracle/vsm-pipeline-performance-gpu.mjs",
@@ -64,6 +29,17 @@ export const oracles = Object.freeze([
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 180000,
     description: "1080p complete receiver/reset/coarse old/current command span and exact bits/scores."
+  }),
+  Object.freeze({
+    name: "vsm-filter-performance",
+    file: "engine/tests/oracle/native-surface-production-gpu.mjs",
+    url: "/engine/tests/oracle/native-surface-production-gpu.mjs",
+    entry: "runVsmFilterPerformanceGpuOracle",
+    requiredFeatures: ["timestamp-query", "texture-compression-bc", "texture-formats-tier1"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/", "engine/src/assets/web-cook/wasm/vendor/", "validation/tools/dungeon-gpu-audit.mjs"],
+    timeoutMs: 240000,
+    description: "1080p Native Surface dynamic/specialized VSM profiles, exact HDR and interleaved timestamps."
   }),
   Object.freeze({
     name: "vsm-allocation-performance",
@@ -416,6 +392,13 @@ export const oracles = Object.freeze([
     entry: "runImageDataDecodeGpu",
     description:
       "Production identity-matrix AVIF decode/upload vs authored numeric RGB, in window and Worker."
+  }),
+  Object.freeze({
+    name: "vsm-filter-loop",
+    file: "engine/tests/oracle/vsm-filter-loop-gpu.mjs",
+    url: "/engine/tests/oracle/vsm-filter-loop-gpu.mjs",
+    entry: "runVsmFilterLoopGpuOracle",
+    description: "Looped PCF/bilinear and PCSS against an independent scalar patterned-atlas sampler."
   }),
   Object.freeze({
     name: "xegtao-temporal",

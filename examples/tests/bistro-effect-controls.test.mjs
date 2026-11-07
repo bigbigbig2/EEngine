@@ -16,11 +16,12 @@ const { PANEL: dungeon } = await import("../integrated/dungeon-warkarma-texture-
 
 test("Both example declarations preserve VSM defaults and use independent editing metadata", () => {
   const expected = {
-    quality: "fast",
+    filterMode: "stable-pcf",
     debugView: "none",
     clipExtentScale: 0.25,
     clipTransitionRatio: 0.11,
-    depthBiasTexels: 1,
+    filterRadiusTexels: 1.5,
+    depthBiasTexels: 8,
     angularBiasTexels: 0.45,
     dirtyPageBudget: 1287
   };
@@ -30,7 +31,7 @@ test("Both example declarations preserve VSM defaults and use independent editin
   const a = fields(bistro),
     b = fields(dungeon);
   for (const [key, value] of [
-    ["vsm-depth-bias", 1],
+    ["vsm-depth-bias", 8],
     ["vsm-angular-bias", 0.45],
     ["vsm-coverage", 0.25],
     ["vsm-transition", 0.11],
@@ -67,13 +68,13 @@ test("VSM edits only the changed owner field and restores its complete preset", 
     () => changes++
   );
   ui.refresh();
-  assert.equal(ui.value("vsm-quality"), "fast");
+  assert.equal(ui.isDisabled("vsm-radius"), true);
   ui.edit("vsm-depth-bias", 2);
   assert.equal(renderer.vsmSettings.depthBiasTexels, 2);
   assert.deepEqual(calls, [{ depthBiasTexels: 2 }]);
   assert.equal(ui.edit("vsm-depth-bias", NaN), false);
   assert.equal(calls.length, 1);
-  renderer.setVsmSettings({ quality: "quality", debugView: "visibility", dirtyPageBudget: 1 });
+  renderer.setVsmSettings({ filterMode: "point", debugView: "visibility", dirtyPageBudget: 1 });
   ui.run("vsm-reset");
   assert.deepEqual(renderer.vsmSettings, resolveVsmSettings(VSM_DEFAULT_SETTINGS, VSM_DEMO_PRESET));
   assert.equal(changes, 2);

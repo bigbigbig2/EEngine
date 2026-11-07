@@ -38,24 +38,9 @@ fn record_receiver_page(page: u32, weight: u32) {
   atomicAdd(&receiver_priority[page], weight);
 }
 
-var<workgroup> receiver_pairs: array<vec2u, 64>;
 fn publish_receiver_pages(pair: vec2u, lane: u32) {
-  receiver_pairs[lane] = pair;
-  workgroupBarrier();
-  // Collapse horizontal equal-key runs before hash atomics. Count every
-  // receiver in the priority score; roots publish the complete run weight.
-  let column = lane & 7u;
-  for (var endpoint = 0u; endpoint < 2u; endpoint++) {
-    let page = pair[endpoint];
-    if (page == VSM_INVALID_SLOT) { continue; }
-    if (column != 0u && receiver_pairs[lane - 1u][endpoint] == page) { continue; }
-    var count = 1u;
-    for (var next = column + 1u; next < 8u; next++) {
-      if (receiver_pairs[lane + next - column][endpoint] != page) { break; }
-      count++;
-    }
-    record_receiver_page(page, count * select(2u, 1u, endpoint == 1u));
-  }
+  record_receiver_page(pair.x, 2u);
+  record_receiver_page(pair.y, 1u);
   workgroupBarrier();
   for (var slot = lane; slot < 128u; slot += 64u) {
     let key = atomicLoad(&receiver_keys[slot]);
@@ -98,6 +83,7 @@ struct Constants {
   depth_range: vec4f,
   identity: vec4u,
   selector: vec4f, // camera world position, distance multiplier
+  footprint: vec4f, // bounded maximum filter radius (texels), reserved
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -110,30 +96,23 @@ struct Constants {
 @group(0) @binding(8) var<storage, read_write> receiver_priority: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> demand_words: array<atomic<u32>>;
 
+fn world_from_depth(pixel: vec2u, depth: f32) -> vec3f {
+  let uv = (vec2f(pixel) + vec2f(0.5)) * constants.viewport.xy;
+  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  let projected = camera.view_projection_matrix_inverse * vec4f(ndc, depth, 1.0);
+  return projected.xyz / projected.w;
+}
+
 var<private> receiver_light_xy: vec2f;
-var<private> receiver_world: vec3f;
-var<private> receiver_h: vec4f;
-var<private> receiver_ndc: vec2f;
-var<private> receiver_depth_value: f32;
-var<private> receiver_distance: f32;
-var<private> receiver_level: u32;
 fn project_pixel_depth_to_pages(pixel: vec2u, depth: f32) -> vec2u {
-  let ndc = (vec2f(pixel) + vec2f(0.5)) / vec2f(constants.dimensions.xy) * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
-  let h = camera.view_projection_matrix_inverse * vec4f(ndc, depth, 1.0);
-  let world = h.xyz / h.w;
-  receiver_world = world;
-  receiver_h = h;
-  receiver_ndc = ndc;
-  receiver_depth_value = depth;
+  let world = world_from_depth(pixel, depth);
   if (any(world != world) || any(abs(world) > vec3f(3.4028234663852886e38))) {
     return vec2u(VSM_INVALID_SLOT);
   }
   let light = constants.light_view * vec4f(world, 1.0);
   receiver_light_xy = light.xy;
-  receiver_distance = length(world - constants.selector.xyz);
-  let selected = vsm_select_clip(receiver_distance,
+  let selected = vsm_select_clip(length(world - constants.selector.xyz),
     constants.clip_origin_extent[0].z, constants.selector.w, constants.control.x, constants.dimensions.w);
-  receiver_level = selected;
   var result = vec2u(VSM_INVALID_SLOT);
   for (var endpoint = 0u; endpoint < 2u; endpoint++) {
     let level = selected + endpoint;
@@ -178,56 +157,25 @@ fn receiver_pages(id: vec3u) -> vec2u {
 
 ${VSM_RECEIVER_AGGREGATION_WGSL}
 
-// Bound inverse projection roundoff and depth quantization in homogeneous space.
-// gamma(32) is a conservative arithmetic envelope for the f32 operations;
-// only intervals crossing a discrete page/clip boundary emit extra requests.
-fn record_receiver_coverage(id: vec3u, pair: vec2u) {
-  if (all(pair == vec2u(VSM_INVALID_SLOT))) { return; }
-  let depth = receiver_depth_value;
-  let ndc = receiver_ndc;
-  let inverse = camera.view_projection_matrix_inverse;
-  let h = receiver_h;
-  let gamma = 32.0 * 1.192092896e-7;
-  let he = (abs(inverse[0]) * abs(ndc.x) + abs(inverse[1]) * abs(ndc.y) +
-    abs(inverse[2]) * abs(depth) + abs(inverse[3])) * gamma;
-  let world = receiver_world;
-  let error = (he.xyz + abs(world) * he.w) / max(abs(h.w) - he.w, 1e-30) + abs(world) * gamma;
-  // Matrix columns, not rows: each world component contributes to both axes.
-  let radius = abs(constants.light_view[0].xy) * error.x +
-    abs(constants.light_view[1].xy) * error.y + abs(constants.light_view[2].xy) * error.z +
-    abs(receiver_light_xy) * gamma;
-  let distance = receiver_distance;
-  let distance_error = length(error) + distance * gamma;
-  let base_scale = constants.clip_origin_extent[0].z * 0.5 *
-    f32(constants.dimensions.w - 2u) / f32(constants.dimensions.w) / constants.selector.w;
-  var first = receiver_level;
-  var last = receiver_level;
-  if (first > 1u && distance - distance_error <= base_scale * exp2(f32(first - 1u))) {
-    first = vsm_select_clip(max(0.0, distance - distance_error), constants.clip_origin_extent[0].z,
-      constants.selector.w, constants.control.x, constants.dimensions.w);
-  }
-  if (last + 1u < constants.control.x && distance + distance_error >= base_scale * exp2(f32(last))) {
-    last = vsm_select_clip(distance + distance_error, constants.clip_origin_extent[0].z,
-      constants.selector.w, constants.control.x, constants.dimensions.w);
-  }
-  for (var level = first; level <= min(last + 1u, constants.control.x - 1u); level++) {
+// Bound is negotiated by the CPU before encoding; each endpoint visits <= 3x3
+// pages. Gutter-covered taps need no neighbour residency; larger kernels expand demand.
+fn record_receiver_footprint(id: vec3u, pair: vec2u) {
+  if (all(pair == vec2u(VSM_INVALID_SLOT)) || constants.footprint.x <= constants.footprint.w) { return; }
+  let light = receiver_light_xy;
+  let pages = constants.dimensions.w;
+  for (var endpoint = 0u; endpoint < 2u; endpoint++) {
+    if (pair[endpoint] == VSM_INVALID_SLOT) { continue; }
+    let level = vsm_page_entry_coordinates(pair[endpoint], pages).x;
     let clip = constants.clip_origin_extent[level];
-    let page_width = clip.z / f32(constants.dimensions.w);
-    let local = fract(receiver_light_xy / page_width) * page_width;
-    if (level >= receiver_level && level <= receiver_level + 1u &&
-        all(local > radius) && all(page_width - local > radius)) {
-      continue;
-    }
-    let minimum = vsm_window_minimum(clip, 0u, constants.dimensions.w);
-    let maximum = minimum + vec2i(i32(constants.dimensions.w) - 1);
-    let lo = max(minimum, vsm_world_page(receiver_light_xy - radius, clip, 0u, constants.dimensions.w));
-    let hi = min(maximum, vsm_world_page(receiver_light_xy + radius, clip, 0u, constants.dimensions.w));
+    let radius_world = constants.footprint.x * clip.w;
+    let lo = vsm_world_page(light - vec2f(radius_world), clip, 0u, pages);
+    let hi = vsm_world_page(light + vec2f(radius_world), clip, 0u, pages);
     for (var y = lo.y; y <= hi.y; y++) {
       for (var x = lo.x; x <= hi.x; x++) {
-        let page = vsm_world_page_entry_index(level, 0u, vec2i(x, y), constants.dimensions.w);
-        if (page != pair.x && page != pair.y) {
-          record_receiver_page(page, select(1u, 2u, level == first));
-        }
+        let world = vec2i(x, y);
+        if (!vsm_world_in_window(world, clip, 0u, pages)) { continue; }
+        let page = vsm_world_page_entry_index(level, 0u, world, pages);
+        if (page != pair[endpoint]) { record_receiver_page(page, select(2u, 1u, endpoint == 1u)); }
       }
     }
   }
@@ -237,7 +185,7 @@ fn record_receiver_coverage(id: vec3u, pair: vec2u) {
 fn main(@builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lane: u32) {
   let pair = receiver_pages(id);
-  record_receiver_coverage(id, pair);
+  record_receiver_footprint(id, pair);
   publish_receiver_pages(pair, lane);
 }
 @compute @workgroup_size(64)
@@ -283,7 +231,7 @@ fn main(@builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3u,
   @builtin(num_workgroups) groups: vec3u) {
   let pair = receiver_pages(id);
-  record_receiver_coverage(id, pair);
+  record_receiver_footprint(id, pair);
   let page = pair.x;
   diagnostic_pages[lane] = page;
   publish_receiver_pages(pair, lane);

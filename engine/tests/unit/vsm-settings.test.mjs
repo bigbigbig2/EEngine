@@ -1,11 +1,5 @@
-import {
-  VSM_PARAMETERS_WORD,
-  VSM_CONTROL_WORD,
-  VSM_IDENTITY_BYTE_OFFSET,
-  VSM_DEPTH_RANGE_BYTE_OFFSET,
-  VSM_PROJECTION_CONSTANT_BYTES,
-  VSM_SELECTOR_WORD,
-} from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
+import { VSM_PARAMETERS_WORD, VSM_CONTROL_WORD, VSM_IDENTITY_BYTE_OFFSET, VSM_DEPTH_RANGE_BYTE_OFFSET,
+  VSM_PROJECTION_CONSTANT_BYTES, VSM_SELECTOR_WORD } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { VSM_DEFAULT_SETTINGS, resolveVsmSettings } from "../../.test-dist/render/vsm/VsmSettings.js";
@@ -35,72 +29,68 @@ function packed(settings, profile = resources) {
     frame: frame(settings),
     resources: profile,
     generation: 7,
+    filterNoiseWordOffset: 2048,
+    filterPhase: 63,
   });
 }
 
-test("default fixed fast publishes the shared PCF profile and no temporal/noise state", () => {
-  const bytes = packed(VSM_DEFAULT_SETTINGS),
-    floats = new Float32Array(bytes),
+test("default stable-pcf has 9-tap Castano kernel, a bounded level transition and merged angular depth bias", () => {
+  const bytes = packed(VSM_DEFAULT_SETTINGS);
+  const floats = new Float32Array(bytes),
     words = new Uint32Array(bytes);
-  assert.equal(VSM_DEFAULT_SETTINGS.quality, "fast");
-  assert.deepEqual(Array.from(floats.subarray(VSM_PARAMETERS_WORD, VSM_PARAMETERS_WORD + 4)), [
-    1,
-    1,
-    Math.fround(0.16),
-    0,
-  ]);
-  assert.deepEqual(Array.from(words.subarray(VSM_CONTROL_WORD + 2, VSM_CONTROL_WORD + 4)), [0, 0]);
-  assert.deepEqual(
-    Array.from(words.subarray(VSM_IDENTITY_BYTE_OFFSET / 4, VSM_IDENTITY_BYTE_OFFSET / 4 + 4)),
-    [43, 19, 0, 0],
-  );
+  assert.deepEqual(Array.from(floats.subarray(VSM_PARAMETERS_WORD, VSM_PARAMETERS_WORD + 4)), [1, 1, Math.fround(0.16), 1]);
+  assert.equal(words[VSM_CONTROL_WORD + 2], 1);
+  assert.equal(words[VSM_CONTROL_WORD + 3], 1);
+  assert.deepEqual(Array.from(words.subarray(VSM_IDENTITY_BYTE_OFFSET / 4, VSM_IDENTITY_BYTE_OFFSET / 4 + 4)), [43, 19, 0, 2048]);
   assert.equal(bytes.byteLength, VSM_PROJECTION_CONSTANT_BYTES);
   assert.equal(frame().clipOriginExtent[0][2], 4);
 });
 
 test("distance profile is camera-centered and preserves effective finest texel", () => {
   const value = frame();
-  assert.deepEqual(value.clipOriginExtent[0], [-2, -2, 4, 1 / 1024]);
-  assert.equal(value.clipOriginExtent[1][3], 32 / 16384);
-  assert.ok(value.clipOriginExtent.at(-1)[2] >= 32 * 32);
-  assert.deepEqual(
-    Array.from(
-      new Float32Array(packed(VSM_DEFAULT_SETTINGS)).subarray(VSM_SELECTOR_WORD, VSM_SELECTOR_WORD + 4),
-    ),
-    [0, 0, 0, 1],
-  );
+  assert.deepEqual(value.clipOriginExtent[0], [-2, -2, 4, 1/1024]);
+  assert.equal(value.clipOriginExtent[1][3], 32/16384);
+  assert.ok(value.clipOriginExtent.at(-1)[2] >= 32*32);
+  assert.deepEqual(Array.from(new Float32Array(packed(VSM_DEFAULT_SETTINGS)).subarray(VSM_SELECTOR_WORD,VSM_SELECTOR_WORD+4)),[0,0,0,1]);
 });
 
-test("fixed fast/quality share projection, depth identity and finite bias controls", () => {
-  for (const [quality, code] of [
-    ["fast", 0],
-    ["quality", 1],
+test("all kernels retain projection/depth identity and disk offsets stay within rasterized gutter", () => {
+  for (const [filterMode, code] of [
+    ["point", 0],
+    ["stable-pcf", 1],
+    ["soft-pcss", 2],
   ]) {
     const settings = resolveVsmSettings(VSM_DEFAULT_SETTINGS, {
-      quality,
       angularBiasTexels: 0.75,
       depthBiasTexels: 4,
+      lightSize: 2,
+      filterMode,
       debugView: "page-state",
     });
-    const bytes = packed(settings),
-      words = new Uint32Array(bytes),
-      floats = new Float32Array(bytes);
-    assert.deepEqual(Array.from(floats.subarray(VSM_PARAMETERS_WORD, VSM_PARAMETERS_WORD + 4)), [
-      0.75,
-      4,
-      Math.fround(0.16),
-      0,
-    ]);
-    assert.equal(words[VSM_CONTROL_WORD + 2], code);
-    assert.deepEqual(
-      Array.from(words.subarray(VSM_IDENTITY_BYTE_OFFSET / 4, VSM_IDENTITY_BYTE_OFFSET / 4 + 4)),
-      [43, 19, 3, 0],
-    );
-    assert.deepEqual(
-      Array.from(floats.subarray(VSM_DEPTH_RANGE_BYTE_OFFSET / 4, VSM_DEPTH_RANGE_BYTE_OFFSET / 4 + 4)),
-      [0, 0, 0, 0],
-    );
+    const bytes = packed(settings);
+    assert.deepEqual(Array.from(new Float32Array(bytes).subarray(VSM_PARAMETERS_WORD, VSM_PARAMETERS_WORD + 4)), [0.75, 4, Math.fround(0.16), 2]);
+    assert.equal(new Uint32Array(bytes)[VSM_CONTROL_WORD + 2], code);
+    assert.deepEqual(Array.from(new Uint32Array(bytes).subarray(VSM_IDENTITY_BYTE_OFFSET / 4, VSM_IDENTITY_BYTE_OFFSET / 4 + 4)), [43, 19, 3, 2048]);
+    assert.deepEqual(Array.from(new Float32Array(bytes).subarray(VSM_DEPTH_RANGE_BYTE_OFFSET / 4, VSM_DEPTH_RANGE_BYTE_OFFSET / 4 + 4)), [0, 0, 0, 0]);
   }
+  for (const radius of [0, 0.75, 1.5, 3])
+    for (let angle = 0; angle < 360; angle++)
+      for (const uv of [0, 1 - 1e-7]) {
+        const texel = Math.floor(uv * 64 + Math.cos((angle * Math.PI) / 180) * radius + 0.5);
+        assert.ok(texel >= -4 && texel < 68);
+      }
+});
+
+test("stable-pcf and soft-pcss operate without requiring an external noise publication", () => {
+  const bytes = packVsmSamplingConstants({
+    resources,
+    frame: frame(),
+    width: 16,
+    height: 16,
+    generation: 7,
+  });
+  assert.equal(new Uint32Array(bytes)[VSM_CONTROL_WORD + 2], 1);
+  assert.equal(new Uint32Array(bytes)[VSM_IDENTITY_BYTE_OFFSET / 4 + 3], 0);
 });
 
 test("coverage changes rebuild transactionally while sampling changes do not redraw depth", () => {
@@ -147,8 +137,6 @@ test("invalid or nonfinite tuning cannot mutate the frozen live settings", () =>
     { depthBiasTexels: -1 },
     { angularBiasTexels: NaN },
     { angularBiasTexels: 17 },
-    { quality: "adaptive" },
-    { quality: "ultra" },
     { filterMode: "grid16" },
     { filterMode: "disk4" },
     { filterMode: "gather2x2" },

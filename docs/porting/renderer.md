@@ -2754,17 +2754,6 @@ PBRT真实源码与LICENSE、Falcor两个stage及许可均在本轮核对，下�
 
 适配：最多13CPU workers、4路发布I/O、每worker最多128MiB/4MiB窗口、失效/异常时取消并排空；既有group/prototype/placement算法抽到offline-geometry-products供producer与发布恢复共同使用。格式/BlockID/逻辑产品与物理发布结果的小输入字节一致通过；完整Zorah发布与全页验证已于2026-11-06完成；没有同条件基线，不声明净提速。来源状态仍为Local集成，不晋级上游adoption，见[执行§26](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-parallel-publication-execution)。
 
-
-<a id="2026-11-06-vsm-v5-fixed-rate"></a>
-## 2026-11-06 VSM V5 Fixed-Rate
-
-**Adapt / Local integration**：Filament `f840f1e6aa65ec915f6bc8a2c67869f5ad631e35`，Apache-2.0，[surface_shadowing.fs::ShadowSample_PCF_Low](https://github.com/google/filament/blob/f840f1e6aa65ec915f6bc8a2c67869f5ad631e35/shaders/src/surface_shadowing.fs#L35)→`shaders/vsm_sampling::vsm_sample_hardware_pcf`→Fast `VsmLowRateShadowPass` / Quality NativeSurface→Direct Physical Sun。保留3×3 Gaussian两轴权重/offset、四比较、1/16；WGSL CompareLevel/greater-equal、per-center plane bias+半texel斜率补偿、完整物理gutter替代scissor clamp为已声明平台/质量适配，不宣称旧手动plane compare数值等价。未移植Filament PCSS/EVSM或完整框架。license/notice在`engine/src/render/assets/vsm/`。
-
-Local：固定2×2代表选择、32B split Guide、camera-relative plane重建、R8产品和图依赖；Direct reuse：当前`surfaceGeometryCompletion` position-only、`primary_surface_position`、Timberdoodle来源页系统/本地GPU admission与Sundial来源完整gutter raster，既有revision/license保持。126 CPU数学/真实hardware comparison、7种query state、真实Renderer producer→R8→Native与abort/resize/device回归通过；完整Dungeon/Sponza短ABBA已跑，不能晋级40%–60%完整阴影性能目标。映射、遗漏语义和原失败只见[V5执行](../implementation/eengine-vsm-v5-execution.md)。
-
-2026-11-07复核适配：Filament四比较Gaussian内核保持；本地hardware bilinear的half-texel slope uncertainty限制为一shadow texel，per-center plane gradient保留，避免掠射角无限正偏置。168独立比较用例和最终production消费通过。Local Spatial plane统一selector anchor，使用未归一化oct平面及平方eligibility、exact代表保值、固定四tap常量展开；不是新的上游移植。8独立GPU几何拒绝例通过。初轮固定帧数预热不足的ABBA不再作为同工作量证据；更正、真实成本归因、未修复的边缘/天空IBL问题见[V5执行复核](../implementation/eengine-vsm-v5-execution.md#2026-11-07-用户截图复核与重建返工)，不据理论调用数量晋级性能声明。
-
-
 ## 2026-11-06 Zorah 视角流式运行时修复（Local）
 
 Local 工程集成：`loadAssetRelease.ts` 的离散块激活/逐块退休直接复用本仓库 AssetRelease.readMany、认证链、Model/InstanceSet 和引用计数；`ScenePublication.ts` / `RendererCore.ts` / `GpuRenderWorld.ts` 复用既有 staged publication、稀疏 reconcile 与提交/退休栅栏。新增的是有界目录 LRU、示例可见工作集/预取顺序及协作 CPU 构建，不复制外部算法，无新的 upstream revision/license 或 adoption 声明。原 Geometry/Query/LOD/压缩/页调度算法与其来源许可保持原账本。范围与未运行的 GPU/性能验证见[运行时执行第17节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#17-zorah-运行时流式流程修复2026-11-06)。
@@ -2783,13 +2772,3 @@ Local 工程集成：`loadAssetRelease.ts` 的离散块激活/逐块退休直接
 | [nanite-webgpu](https://github.com/Scthe/nanite-webgpu/tree/b9cd33f65bb3cdba0464717e0fa621d330d2116f)，`b9cd33f65bb3cdba0464717e0fa621d330d2116f`，MIT；`cullMeshletsPass.wgsl.ts`、`drawnMeshletsBuffer.ts`、`rasterizeSwPass.wgsl.ts` | **仅对照研究** WebGPU cull/indirect/布局，不作完整替代 | 拒绝全 leaf meshlet×instance 预分配、16-bit depth/压缩normal软件光栅与 billboard 替代生产几何；重复实例三角形数量不代表本包独特几何驻留能力。 |
 
 Local original：磁盘 Range/Worker 有界流水线、增量世界与材质事务、完整候选溢出处理、consumer epoch 合并、WebGPU映射/abort/fence/device 生命周期。上述本地方案尚无新 oracle/真实生产 GPU 消费证据；实施后才逐项更新 Adopt/Adapt 与未覆盖列表。旧来源及原失败记录保持原状态。
-
-
-<a id="2026-11-07-vsm-v6-full-rate"></a>
-## 2026-11-07 VSM V6 Full-Rate Fast
-
-Reference（未复制源码）：Graphics Programming博客 `b6c8eef5f75095e2886976a76cf1faa1431ee344`，`blog/2026/2026-10-12-virtual-shadow-maps/index.md::2.1.2 Mark Visible Pages`及Page Caching→本地全率Depth/Visibility扫描。保留每有效receiver标页和cache思想，64页面、GPU allocation/dirty/raster保持本仓库所有权；未采用文章128页/allocator，未核定文章代码许可，不声明代码移植。
-
-Retained Adapt：Filament `f840f1e6aa65ec915f6bc8a2c67869f5ad631e35` Apache-2.0，`surface_shadowing.fs::ShadowSample_PCF_Low`→`vsm_sampling` Quality PCF4→Native Direct Sun；保留Gaussian weights/offsets、4 compare/16，WGSL comparison、Reverse-Z、per-center bias和finite capped slope为已声明适配。Fast PCF1是本地新固定profile，不能称为Filament PCF Low的忠实移植。Timberdoodle `1987cf3b8ddda42585d2470bb5806efbc96c6cae` Apache-2.0 selector/page语义与Sundial `c262b6f16bc1cf9ee41ac9c796d29fa5053e0d3d` MIT完整gutter raster适配保留；license/notice仍在`engine/src/render/assets/vsm/`。
-
-Local：依据仓库`04e32ee`实际Depth反投影，新增数值区间跨页/clip覆盖、连续行run加权聚合，删除V5 Guide/Resolve/Reconstruction。两档168+168硬件数值例、真实Native对照Demand位集和Renderer生命周期通过。覆盖包络尚非任意病态矩阵的形式化证明；真实成本未达到比V5 Fast降低15%–20%目标。[设计](../design/eengine-vsm-v6-full-rate-fast.md) / [执行与实测](../implementation/eengine-vsm-v6-execution.md)。

@@ -294,21 +294,33 @@ try {
   }
   if (args.includes("--review-vsm")) {
     report.filterReview = [];
-    for (const mode of ["fast", "quality", "quality", "fast"]) {
-      await run.page.locator("#vsm-quality").evaluate((input, value) => {
+    for (const [mode, radius] of [
+      ["disk4", 1.5],
+      ["gather2x2", 1.5],
+      ["point", 1.5],
+      ["disk4", 0],
+      ["disk4", 1.5],
+    ]) {
+      await run.page.locator("#vsm-filter").evaluate((input, value) => {
         input.value = value;
         input.dispatchEvent(new Event("change", { bubbles: true }));
       }, mode);
+      if (mode === "disk4")
+        await run.page.locator("#vsm-radius").evaluate((input, value) => {
+          input.value = String(value);
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+        }, radius);
       const at = await run.page.evaluate(() => window.dungeonDemo.report().renderState.frame);
       await run.page.waitForFunction((at) => window.dungeonDemo.report().renderState.frame >= at + 64, at);
       const sample = await run.page.evaluate(() => ({
         settings: window.dungeonDemo.report().renderState.vsmSettings,
+        radiusDisabled: document.querySelector("#vsm-radius").disabled,
         audit: structuredClone(window.__cameraMotionAudit),
       }));
-      if (sample.settings.quality !== mode)
+      if (sample.settings.filterMode !== mode || sample.radiusDisabled !== (mode !== "disk4"))
         throw new Error("VSM controls disagree with the Renderer");
-      report.filterReview.push({ mode, ...sample });
-      await run.page.screenshot({ path: resolve(out, `quality-${mode}.png`) });
+      report.filterReview.push({ mode, radius, ...sample });
+      await run.page.screenshot({ path: resolve(out, `filter-${mode}-${radius}.png`) });
     }
   }
   await run.page.evaluate(() => window.dungeonDemo.release());

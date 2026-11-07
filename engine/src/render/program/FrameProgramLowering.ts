@@ -8,6 +8,7 @@ import {
   type SssrDebug
 } from "../reflections/SssrDebug.js";
 import { addFinalPixelSolarPublication } from "../environment/FinalPixelSolarPublication.js";
+import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
 import { nativeWinnerGeometry } from "../MeshletBucketRaster.js";
 import { nativeSurfacePhysicalSunEntries } from "../../shaders/native_surface_lighting.js";
 import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
@@ -203,34 +204,6 @@ function compileSceneGraph(
           { kind: "imported" },
           bind("final-lighting-ranges", (bindings) => bindings.finalPixelLighting!.ranges)
         );
-  const vertexPayload = graph.import_resource(
-    "vertex-payload",
-    { kind: "imported", label: "geometry vertex payload" },
-    bind("vertex-payload", (bindings) => bindings.job.assets.sparseShading.vertexPayloadHeap)
-  );
-  const virtualMetadata = request.virtualGeometry
-    ? graph.import_resource(
-        "virtual-geometry-metadata",
-        { kind: "imported", label: "virtual geometry metadata" },
-        bind("virtual-geometry-metadata", (bindings) => {
-          if (!bindings.runtime.virtualGeometry) throw new Error("Virtual geometry publication changed");
-          return bindings.runtime.virtualGeometry.metadata;
-        })
-      )
-    : undefined;
-  const virtualBanks = request.virtualGeometry
-    ? Array.from({ length: request.virtualBankCount }, (_, bank) =>
-        graph.import_resource(
-          `virtual-geometry-bank-${bank}`,
-          { kind: "imported", label: `virtual geometry bank ${bank}` },
-          bind(`virtual-geometry-bank-${bank}`, (bindings) => {
-            const resource = bindings.runtime.virtualGeometry?.banks[bank];
-            if (!resource) throw new Error(`Virtual geometry bank ${bank} is not resident`);
-            return resource;
-          })
-        )
-      )
-    : undefined;
   let vsmOwnerBinding: NonNullable<SceneFrameBindings["vsm"]> | null = null;
   let vsmFrameBinding: NonNullable<SceneFrameBindings["vsmFrame"]> | null = null;
   let vsmAllocation: VsmAllocationFrame | null = null;
@@ -303,7 +276,9 @@ function compileSceneGraph(
           frame: vsmFrame,
           resources: vsmOwner,
           generation: bindings.vsmFrame!.generation,
-          accumulate: !bindings.vsmFirstView
+          filterNoiseWordOffset: bindings.finalPixelLighting!.plan.filterNoiseOffset / 4,
+          accumulate: !bindings.vsmFirstView,
+          filterPhase: temporalFilterEnabled ? bindings.frameIndex % VSM_FILTER_NOISE_PHASES : 0
         }))
       )
     );
@@ -336,6 +311,34 @@ function compileSceneGraph(
     bind("material-records", (bindings) => bindings.runtime.materialResources.materialRecords)
   );
   const needsDirectLight = plan.stages.includes("local-light-work");
+  const vertexPayload = graph.import_resource(
+    "vertex-payload",
+    { kind: "imported", label: "geometry vertex payload" },
+    bind("vertex-payload", (bindings) => bindings.job.assets.sparseShading.vertexPayloadHeap)
+  );
+  const virtualMetadata = request.virtualGeometry
+    ? graph.import_resource(
+        "virtual-geometry-metadata",
+        { kind: "imported", label: "virtual geometry metadata" },
+        bind("virtual-geometry-metadata", (bindings) => {
+          if (!bindings.runtime.virtualGeometry) throw new Error("Virtual geometry publication changed");
+          return bindings.runtime.virtualGeometry.metadata;
+        })
+      )
+    : undefined;
+  const virtualBanks = request.virtualGeometry
+    ? Array.from({ length: request.virtualBankCount }, (_, bank) =>
+        graph.import_resource(
+          `virtual-geometry-bank-${bank}`,
+          { kind: "imported", label: `virtual geometry bank ${bank}` },
+          bind(`virtual-geometry-bank-${bank}`, (bindings) => {
+            const resource = bindings.runtime.virtualGeometry?.banks[bank];
+            if (!resource) throw new Error(`Virtual geometry bank ${bank} is not resident`);
+            return resource;
+          })
+        )
+      )
+    : undefined;
   if (vsmAllocation !== null && vsmOwnerBinding !== null && vsmFrameBinding !== null) {
     const geometryRecords = graph.import_resource(
       "vsm-geometry-records",

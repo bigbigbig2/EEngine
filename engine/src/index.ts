@@ -79,7 +79,7 @@ export {
   VSM_DEFAULT_SETTINGS,
   type VsmSettings,
   type VsmDebugView,
-  type VsmQuality
+  type VsmFilterMode
 } from "./render/vsm/VsmSettings.js";
 export {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
