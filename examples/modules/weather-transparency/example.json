@@ -1,0 +1,6 @@
+{
+  "id": "weather-transparency",
+  "title": "Weather Valley · 天气与透明",
+  "description": "24 km程序化地形，粗糙/光滑球体、交叉透明片、云影与动态IBL的M1–M3综合示例。",
+  "tags": ["module", "sky", "weather", "cloud", "transparency", "vsm", "sssr", "fsr3", "procedural"]
+}

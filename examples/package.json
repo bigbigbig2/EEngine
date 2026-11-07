@@ -52,7 +52,10 @@
     "cook:hello-hdr-gltf": "node tools/cook-scene.mjs hello-hdr-gltf",
     "demo:surfel-gi": "vite --config modules/surfel-gi/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/surfel-gi/index.html",
     "typecheck:surfel-gi": "tsc --noEmit -p modules/surfel-gi/tsconfig.json",
-    "build:surfel-gi": "vite build --config modules/surfel-gi/vite.config.ts"
+    "build:surfel-gi": "vite build --config modules/surfel-gi/vite.config.ts",
+    "demo:weather": "vite --config modules/weather-transparency/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/weather-transparency/index.html",
+    "typecheck:weather": "tsc --noEmit -p modules/weather-transparency/tsconfig.json",
+    "build:weather": "vite build --config modules/weather-transparency/vite.config.ts"
   },
   "dependencies": {
     "astronomy-engine": "2.1.19",
