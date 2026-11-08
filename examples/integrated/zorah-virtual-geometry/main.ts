@@ -20,11 +20,12 @@ import { PANEL } from "./panel.ts";
 
 const ui = new ExampleControls(PANEL);
 const canvas = document.querySelector<HTMLCanvasElement>("#viewport")!;
-const camera = new PerspectiveCamera({ fovDegrees: 55, near: 0.1, far: 200000 });
+const camera = new PerspectiveCamera({ fovDegrees: 60, near: 0.02, far: 2000 });
 const scene = new Scene();
 const orbit = new OrbitControls(camera, canvas);
 const fly = new FirstPersonControls(camera, canvas);
-fly.enabled = false;
+fly.enabled = true;
+orbit.enabled = false;
 fly.movementSpeed = 8;
 fly.enableSpeedWheel = true;
 orbit.minDistance = 0.5;
@@ -41,9 +42,9 @@ const budgets = Object.freeze({
   bankBytes: GiB
 });
 const views = {
-  overview: { position: [90, 48, -105], target: [18, 12, 0] },
-  detail: { position: [26, 5, -18], target: [18, 5, 0] },
-  travel: { position: [-72, 22, 55], target: [8, 10, 0] }
+  overview: { position: [46, 6.45, 0.32], target: [38, 5.8, 0.53] },
+  detail: { position: [40, 3, 7], target: [35, 5, 0] },
+  travel: { position: [90, 48, -105], target: [18, 12, 0] }
 };
 let renderer: Renderer | undefined;
 let rendererReady = false;
@@ -368,7 +369,7 @@ ui.status(
   "completeness",
   "加载与容量",
   () =>
-    "场景成员持续完整。GPU 需求只改变模型准备和页面驻留。Render call 只统计同步渲染调用；旧包缺少轻量边界时按无界需求处理，不能把未知边界当不可见。"
+    "16988 个原始节点（含山体），场景成员持续完整。GPU 需求只改变模型准备和页面驻留。Render call 只统计同步渲染调用。点击画面后鼠标转向、WASD 移动、Shift 加速、Q/E 升降、Esc 释放鼠标。"
 );
 window.addEventListener("resize", resize);
 document.addEventListener("visibilitychange", () =>

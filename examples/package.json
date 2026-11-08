@@ -9,6 +9,7 @@
     "test": "node --test \"tests/*.test.mjs\"",
     "build": "npm run typecheck && vite build",
     "prepare:zorah": "node integrated/zorah-virtual-geometry/prepare.mjs",
+    "cook:zorah": "node integrated/zorah-virtual-geometry/cook.mjs",
     "demo:zorah": "npm run prepare:zorah && vite --config integrated/zorah-virtual-geometry/vite.config.ts --host 127.0.0.1 --strictPort",
     "typecheck:zorah": "tsc --noEmit -p integrated/zorah-virtual-geometry/tsconfig.json",
     "build:zorah": "npm run typecheck:zorah && vite build --config integrated/zorah-virtual-geometry/vite.config.ts",

@@ -1,0 +1,6 @@
+{
+  "id": "zorah-virtual-geometry",
+  "title": "Zorah · Complete Scene",
+  "description": "完整公开 Zorah v2：16.27 亿唯一源面、16988 个原始节点，含山体。原生虚拟几何、按需流式、基础双方向光与 WASD 自由漫游。",
+  "tags": ["integrated", "zorah", "virtual-geometry", "streaming"]
+}

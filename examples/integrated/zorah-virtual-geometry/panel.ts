@@ -2,7 +2,7 @@ import type { ControlSection } from "../../shared/example-controls.ts";
 
 const sections: ControlSection[] = [
   {
-    title: "Zorah · 视角流式加载",
+    title: "Zorah · 完整公开场景",
     expanded: true,
     controls: [
       { key: "overview", label: "主体概览", kind: "action" },
@@ -12,7 +12,7 @@ const sections: ControlSection[] = [
         key: "navigation",
         label: "导航",
         kind: "select",
-        value: "orbit",
+        value: "fly",
         choices: [
           { value: "orbit", label: "环绕观察" },
           { value: "fly", label: "自由漫游" }
@@ -60,6 +60,6 @@ const sections: ControlSection[] = [
 
 export const PANEL = {
   title: "Zorah · Virtual Geometry",
-  subtitle: "完整轻目录 / GPU 按需流式 / 基础光照",
+  subtitle: "16.27 亿源面 / 16988 原始节点 / SSE 2 / 双方向光",
   sections
 };
