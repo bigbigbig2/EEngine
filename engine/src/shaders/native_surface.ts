@@ -1,4 +1,5 @@
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
+import { cloudLayoutEntries } from "../render/environment/CloudResources.js";
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
 import { nativeGeometryInputsWgsl } from "./native_geometry_inputs.js";
@@ -45,11 +46,14 @@ export type NativeSurfaceCostSlice = "A" | "B0" | "B" | "C" | "D" | "E" | "F" | 
 
 export interface NativeSurfaceShaderProfile {
   readonly virtualTextures?: boolean;
+  /** Hardware forward profile shares eager material/light math without diagnostics. */
+  readonly forward?: boolean;
   readonly reflections?: SssrProfile;
   readonly compact: boolean;
   readonly unlit: boolean;
   readonly reactive: boolean;
   readonly physicalSun?: boolean;
+  readonly clouds?: boolean;
   readonly vsmFilter?: VsmFilterMode;
   readonly ambientOcclusion?: AmbientOcclusionConsumer;
   readonly costSlice?: NativeSurfaceCostSlice;
@@ -62,16 +66,18 @@ export interface NativeSurfaceShaderProfile {
 export const NATIVE_SURFACE_SETTINGS_BYTES = 208;
 export const FINAL_PIXEL_SURFACE_SETTINGS_BYTES =
   NATIVE_SURFACE_SETTINGS_BYTES + NATIVE_TEMPORAL_SEED_VIEW_BYTES;
-const SURFACE_GRAPHS = new WeakMap<CompiledAppearanceGraph, Map<boolean, CompiledAppearanceGraph>>();
+const SURFACE_GRAPHS = new WeakMap<CompiledAppearanceGraph, Map<string, CompiledAppearanceGraph>>();
 
 /** Native Surface consumes radiance inputs only. Alpha belongs to the independent
  * coverage raster program; retaining it here would issue samples with no consumer. */
 export function nativeSurfaceMaterialGraph(
   graph: CompiledAppearanceGraph,
-  unlit: boolean
+  unlit: boolean,
+  transparent = false
 ): CompiledAppearanceGraph {
   let variants = SURFACE_GRAPHS.get(graph);
-  const cached = variants?.get(unlit);
+  const key = `${unlit}/${transparent}`;
+  const cached = variants?.get(key);
   if (cached) {
     return cached;
   }
@@ -97,6 +103,9 @@ export function nativeSurfaceMaterialGraph(
           "normalTSValidity"
         ]
   );
+  if (transparent) {
+    consumed.add("alpha");
+  }
   const selected = selectAppearanceProductProgram(
     graph,
     Object.fromEntries(Object.entries(graph.outputs).filter(([name]) => consumed.has(name)))
@@ -105,7 +114,7 @@ export function nativeSurfaceMaterialGraph(
     variants = new Map();
     SURFACE_GRAPHS.set(graph, variants);
   }
-  variants.set(unlit, selected);
+  variants.set(key, selected);
   return selected;
 }
 
@@ -239,6 +248,7 @@ export function nativeSurfaceBindingGroups(
   }
   if (!profile.unlit && profile.physicalSun) {
     lighting.push(...nativeSurfacePhysicalSunLayoutEntries());
+    if (profile.clouds) lighting.push(...cloudLayoutEntries(21, 4, true));
   }
   if (profile.compact) {
     material.push(read(2));
@@ -281,58 +291,19 @@ export const GEOMETRY_INPUTS: Readonly<Record<string, number>> = Object.freeze({
   viewNormal: 14
 });
 
-/** Native straight-line material + real winner recovery and provider math, invocation-private. */
-export function nativeSurfaceWgsl(
+/** Shared native PBR/IBL/solar math. Raster profiles supply geometry and inputs;
+ * compute profiles retain their winner recovery and temporal writes. */
+export function nativeSurfaceShadingWgsl(
   program: NativeMaterialProgram,
   profile: NativeSurfaceShaderProfile
-): string {
+): { lighting: string; material: string } {
   const costSlice = profile.costSlice ?? "G";
   const fusedSun = true;
   const lateSun =
-    profile.physicalSun && !profile.unlit && (costSlice === "F" || costSlice === "G" || costSlice === "K");
-  if (costSlice === "Q0") {
-    throw new RangeError("Q0 embedded VSM query slice is retired; use the Native Sun consumer timing");
-  }
-  if (!/^(?:[A-G]|B0|Q0|K)$/.test(costSlice)) {
-    throw new RangeError("Native cost slice must be A through G, B0 or K (Resolve query keys)");
-  }
-  let needs = profile.unlit ? (profile.finalPixel ? 1 << 7 : 0) : (1 << 7) | (1 << 5) | (1 << 6);
-  const inputs: string[] = [];
-  const geometryKinds = new Set<number>([5, 6]);
-  program.inputs.forEach((input, index) => {
-    let expression: string;
-    if (input.domain === "dynamic" || input.domain === "nonlocal") {
-      expression = program.instanceInputs
-        ? `vec4f(${Array.from(
-            { length: 4 },
-            (_, channel) =>
-              `native_material_constant(entry.constant_base, ${program.constants.length + 2 + index * 4 + channel}u)`
-          ).join(", ")})`
-        : `native_frame_inputs[${index}u]`;
-    } else {
-      const kind = GEOMETRY_INPUTS[input.name];
-      if (kind === undefined) {
-        throw new Error(`Native Surface input '${input.name}' requires an explicit geometry semantic`);
-      }
-      needs |= 1 << kind;
-      geometryKinds.add(kind);
-      expression = `native_geometry_input_${kind}(corners, weights)`;
-    }
-    for (const [point, weights] of [
-      ["center", "interpolation.weights"],
-      ["x", "interpolation.weights + interpolation.dx"],
-      ["y", "interpolation.weights + interpolation.dy"]
-    ]) {
-      inputs.push(
-        `  inputs.${point}[${index}u] = ${expression.replace("corners, weights", `corners, ${weights}`)};`
-      );
-    }
-  });
-  // Tangent orthogonalization, normal orientation and view-direction fallback
-  // require normal/position even when only that derived input is authored.
-  if ((needs & ((1 << 5) | (1 << 6) | (1 << 8) | (1 << 11) | (1 << 12) | (1 << 14))) !== 0) {
-    needs |= (1 << 5) | (1 << 7);
-  }
+    !profile.forward &&
+    profile.physicalSun &&
+    !profile.unlit &&
+    (costSlice === "F" || costSlice === "G" || costSlice === "K");
   const scalar = (name: string, fallback: string): string => {
     const output = program.outputs[name];
     return output === undefined ? fallback : `values[${output[0]}u]`;
@@ -348,15 +319,6 @@ export function nativeSurfaceWgsl(
   };
   const reflections = isSssrProfile(profile.reflections);
   const gi = !!profile.finalPixel && !!profile.surfelGi;
-  const reactiveDeclaration = profile.finalPixel
-    ? nativeTemporalSeedWgsl(0, 6, 8, 9)
-    : nativeResponseWgsl(!!profile.reactive);
-  const reactiveWrite =
-    profile.reactive && !profile.finalPixel
-      ? `native_response_write(vec2i(pixel), (raster_flags & 1u) != 0u);`
-      : "";
-  const productBindings = Array.from({ length: 4 }, (_, index) =>
-    `@group(0) @binding(${11 + index}) var<storage, read> product_bank_${index}: array<u32>;`).join("\n");
   const localLighting =
     profile.localLights === false
       ? { declarations: "", source: nativeLightingCoreWgsl() }
@@ -371,7 +333,7 @@ export function nativeSurfaceWgsl(
     : /* wgsl */ `
 ${localLighting.source}
 ${vsmSamplingWgsl(true, profile.vsmFilter ?? "stable-pcf")}
-${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(costSlice === "G" || costSlice === "K") : ""}
+${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(costSlice === "G" || costSlice === "K", profile.clouds) : ""}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}
 struct NativeShadingView {
@@ -526,7 +488,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   }
   environment_color = native_environment(material, mapped_normal, direction, pixel, occlusion);`;
   }
-  if ((costSlice === "D" || costSlice === "E") && !profile.unlit) {
+  if (!profile.forward && (costSlice === "D" || costSlice === "E") && !profile.unlit) {
     // One real shared BRDF evaluation under unit irradiance. F replaces this
     // incident with the actual atmosphere Sun; it does not add a second BRDF.
     const direction = profile.physicalSun
@@ -587,6 +549,76 @@ ${materialLighting}
       : ""
   }
 `;
+  return { lighting, material };
+}
+
+/** Native straight-line material + real winner recovery and provider math, invocation-private. */
+export function nativeSurfaceWgsl(
+  program: NativeMaterialProgram,
+  profile: NativeSurfaceShaderProfile
+): string {
+  const costSlice = profile.costSlice ?? "G";
+  const fusedSun = true;
+  const lateSun =
+    profile.physicalSun && !profile.unlit && (costSlice === "F" || costSlice === "G" || costSlice === "K");
+  if (costSlice === "Q0") {
+    throw new RangeError("Q0 embedded VSM query slice is retired; use the Native Sun consumer timing");
+  }
+  if (!/^(?:[A-G]|B0|Q0|K)$/.test(costSlice)) {
+    throw new RangeError("Native cost slice must be A through G, B0 or K (Resolve query keys)");
+  }
+  let needs = profile.unlit ? (profile.finalPixel ? 1 << 7 : 0) : (1 << 7) | (1 << 5) | (1 << 6);
+  const inputs: string[] = [];
+  const geometryKinds = new Set<number>([5, 6]);
+  program.inputs.forEach((input, index) => {
+    let expression: string;
+    if (input.domain === "dynamic" || input.domain === "nonlocal") {
+      expression = program.instanceInputs
+        ? `vec4f(${Array.from(
+            { length: 4 },
+            (_, channel) =>
+              `native_material_constant(entry.constant_base, ${program.constants.length + 2 + index * 4 + channel}u)`
+          ).join(", ")})`
+        : `native_frame_inputs[${index}u]`;
+    } else {
+      const kind = GEOMETRY_INPUTS[input.name];
+      if (kind === undefined) {
+        throw new Error(`Native Surface input '${input.name}' requires an explicit geometry semantic`);
+      }
+      needs |= 1 << kind;
+      geometryKinds.add(kind);
+      expression = `native_geometry_input_${kind}(corners, weights)`;
+    }
+    for (const [point, weights] of [
+      ["center", "interpolation.weights"],
+      ["x", "interpolation.weights + interpolation.dx"],
+      ["y", "interpolation.weights + interpolation.dy"]
+    ]) {
+      inputs.push(
+        `  inputs.${point}[${index}u] = ${expression.replace("corners, weights", `corners, ${weights}`)};`
+      );
+    }
+  });
+  // Tangent orthogonalization, normal orientation and view-direction fallback
+  // require normal/position even when only that derived input is authored.
+  if ((needs & ((1 << 5) | (1 << 6) | (1 << 8) | (1 << 11) | (1 << 12) | (1 << 14))) !== 0) {
+    needs |= (1 << 5) | (1 << 7);
+  }
+  const reflections = isSssrProfile(profile.reflections);
+  const gi = !!profile.finalPixel && !!profile.surfelGi;
+  const reactiveDeclaration = profile.finalPixel
+    ? nativeTemporalSeedWgsl(0, 6, 8, 9)
+    : nativeResponseWgsl(!!profile.reactive);
+  const reactiveWrite =
+    profile.reactive && !profile.finalPixel
+      ? `native_response_write(vec2i(pixel), (raster_flags & 1u) != 0u);`
+      : "";
+  const productBindings = Array.from(
+    { length: 4 },
+    (_, index) => `@group(0) @binding(${11 + index}) var<storage, read> product_bank_${index}: array<u32>;`
+  ).join("\n");
+  const { lighting, material } = nativeSurfaceShadingWgsl(program, profile);
+  const directEnabled = "shading_view.lighting_mode == 0u || shading_view.lighting_mode == 4u";
   // Debug sampling uses the existing invocation facts; no cross-pass mask.
   const vsmDebug =
     costSlice === "G" && profile.physicalSun && !profile.unlit

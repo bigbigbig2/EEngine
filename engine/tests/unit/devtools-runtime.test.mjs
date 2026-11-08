@@ -707,7 +707,7 @@ test("renderer geometry counter profiles are opt-in and bounded to one ABI readb
     assert.notEqual(productBytes.index, geometryBytes.index);
     assert.equal(counterByteOffset("geometryProductQueueBytes") + 4 <= 848, true);
     assert.equal(GEOMETRY_SHADOW_SAMPLE_OFFSET, 848);
-    assert.equal(GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE, 868);
+    assert.equal(GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE, 1100);
     for (const { id } of SHADOW_GEOMETRY_HEADER_FIELDS) {
       const descriptor = owner.runtime.catalog.metrics[owner.runtime.catalog.metricIndex(id)];
       assert.equal(descriptor.owner, "ShadowGeometryWork");
@@ -808,5 +808,20 @@ test("Capture control saturation preserves terminal capacity and frozen metadata
   const id = runtime.requestControl("bloom", true, []); runtime.controlPhase(id, "rejected", "after freeze");
   assert.deepEqual(runtime.captureDocument().controls, before.controls);
   assert.throws(() => runtime.requestControl("bloom", undefined, []), TypeError);
+  runtime.dispose();
+});
+
+test("one command retains both view topologies and explicit CPU pass provenance", () => {
+  const { runtime } = fixture();
+  runtime.registerTopology({ id: 1, programKey: "first", diagnosticLayoutKey: "none", passes: [{ id: 0, logicalId: "a", stage: "surface", owner: "fixture", role: "production", dependencies: [] }] });
+  runtime.registerTopology({ id: 2, programKey: "second", diagnosticLayoutKey: "none", passes: [{ id: 0, logicalId: "b", stage: "clouds", owner: "fixture", role: "production", dependencies: [] }] });
+  runtime.setMode("live"); const frame = runtime.beginAttempt(context());
+  runtime.associateTopology(frame, 1); let cpu = runtime.beginCpuScope(frame, 1, null, 0, 0, 1); runtime.endCpuScope(cpu);
+  runtime.associateTopology(frame, 2); cpu = runtime.beginCpuScope(frame, 1, null, 0, 1, 2); runtime.endCpuScope(cpu);
+  closeCpu(runtime, frame); submitted(runtime, frame);
+  const snapshot = runtime.snapshot(frame);
+  assert.equal(snapshot.context.topologyId, 1);
+  assert.deepEqual(snapshot.timings.map(t => t.topologyId), [1, 2]);
+  assert.throws(() => runtime.beginCpuScope(frame, 1, null, 0, 0, 99), /physical pass/);
   runtime.dispose();
 });

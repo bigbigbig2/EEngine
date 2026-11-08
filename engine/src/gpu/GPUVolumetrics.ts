@@ -99,12 +99,17 @@ export class GPUVolumetrics {
     if (this.version === this.source.version) return false;
 
     const transformInverse = new Float32Array(16);
-    this.source.volumes.forEach((volume, index) => {
+    const snapshot = this.source.snapshot();
+    const previousVersion = this.version;
+    for (let index = snapshot.volumes.length; index < this.gpuTable.occupancy.size(); index++) { this.gpuTable.remove(index); }
+    snapshot.volumes.forEach((volume, index) => {
       this.queueVolume(index, volume, transformInverse);
     });
     this.gpuTable.update(command);
-    this.metadataBuffer.upload({ instance_count: this.source.volumes.length }, this.device.queue);
-    this.version = this.source.version;
+    const count = new Uint32Array([snapshot.volumes.length]);
+    command.writeBuffer(this.metadataBuffer.buffer, 0, count.buffer, 0, 4);
+    this.version = snapshot.revision;
+    command.onAborted.addOne(() => { this.version = previousVersion; });
     return true;
   }
 

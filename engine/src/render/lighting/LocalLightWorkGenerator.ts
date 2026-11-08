@@ -1,3 +1,6 @@
+import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
+import { FOG_GRID_PIXEL_SIZE, FOG_DEPTH_SLICES } from "../../shaders/fog.js";
+import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -13,7 +16,12 @@ import {
   LOCAL_LIGHT_PEAK_BUDGET,
   localLightId
 } from "../../gpu/GpuLocalLightWorkAbi.js";
-import { LOCAL_LIGHT_SCAN_WGSL, LOCAL_LIGHT_WORK_WGSL } from "../../shaders/local_light_work.js";
+import {
+  LOCAL_LIGHT_SCAN_WGSL,
+  LOCAL_LIGHT_WORK_WGSL,
+  LOCAL_LIGHT_TRANSPARENT_OCCUPANCY_WGSL,
+  LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL
+} from "../../shaders/local_light_work.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { localLightWorkProduct, type LocalLightWorkProduct } from "../pipeline/FrameProducts.js";
@@ -78,6 +86,7 @@ export interface LocalLightWorkRequest {
   readonly mode: 0 | 1 | 2;
   readonly indexCapacity?: number;
   readonly taskBudget?: number;
+  readonly media?: boolean;
 }
 
 interface ScanStage {
@@ -183,6 +192,43 @@ export class LocalLightWorkGenerator {
   }
 
   private async createPipelines(): Promise<void> {
+    const mediaModule = this.device.createShaderModule({ code: LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL });
+    this.pipelines.set(
+      "media_occupancy",
+      await PipelineCompilationQueue.forDevice(this.device).run(
+        () =>
+          this.device.createComputePipelineAsync({
+            layout: "auto",
+            compute: { module: mediaModule, entryPoint: "main" }
+          }),
+        "Fog/media receiver"
+      )
+    );
+    const transparentModule = this.device.createShaderModule({
+      code: LOCAL_LIGHT_TRANSPARENT_OCCUPANCY_WGSL
+    });
+    this.pipelines.set(
+      "transparent_prepare",
+      await PipelineCompilationQueue.forDevice(this.device).run(
+        () =>
+          this.device.createComputePipelineAsync({
+            layout: "auto",
+            compute: { module: transparentModule, entryPoint: "transparent_prepare" }
+          }),
+        "LocalLightWork/transparent prepare"
+      )
+    );
+    this.pipelines.set(
+      "transparent_occupancy",
+      await PipelineCompilationQueue.forDevice(this.device).run(
+        () =>
+          this.device.createComputePipelineAsync({
+            layout: "auto",
+            compute: { module: transparentModule, entryPoint: "transparent_occupancy" }
+          }),
+        "LocalLightWork/transparent occupancy"
+      )
+    );
     const stages = [
       "bounds",
       "occupancy",
@@ -202,7 +248,11 @@ export class LocalLightWorkGenerator {
         { binding: 1, visibility: 4, buffer: { type: "uniform" } },
         { binding: 2, visibility: 4, buffer: { type: "read-only-storage" } },
         ...[3, 4, 5, 6].map(
-          (binding): GPUBindGroupLayoutEntry => ({ binding, visibility: 4, buffer: { type: "storage" } })
+          (binding): GPUBindGroupLayoutEntry => ({
+            binding,
+            visibility: 4,
+            buffer: { type: "storage" }
+          })
         ),
         { binding: 7, visibility: 4, texture: { sampleType: "uint" } },
         { binding: 8, visibility: 4, texture: { sampleType: "depth" } }
@@ -218,7 +268,11 @@ export class LocalLightWorkGenerator {
             { binding: 1, visibility: 4, buffer: { type: "uniform" } },
             { binding: 2, visibility: 4, buffer: { type: "read-only-storage" } },
             ...[3, 4, 5].map(
-              (binding): GPUBindGroupLayoutEntry => ({ binding, visibility: 4, buffer: { type: "storage" } })
+              (binding): GPUBindGroupLayoutEntry => ({
+                binding,
+                visibility: 4,
+                buffer: { type: "storage" }
+              })
             )
           ]
         })
@@ -458,7 +512,7 @@ export class LocalLightWorkGenerator {
         cursors,
         occupancy,
         this.device.limits.maxComputeWorkgroupsPerDimension,
-        0
+        Number(request.media)
       ])
     );
     const scans = scanStages.map((stage, index) => {
@@ -513,7 +567,12 @@ export class LocalLightWorkGenerator {
   encode(
     command: GPUCommandContext,
     frame: LocalLightWorkFrame,
-    inputs?: { visibility: GPUTextureView; depth: GPUTextureView }
+    inputs?: {
+      visibility: GPUTextureView;
+      depth: GPUTextureView;
+      media?: GPUBuffer;
+      transparent?: { geometry: NativeSurfaceGeometry; capacity: number; execution: ViewGeometryExecution };
+    }
   ): void {
     const state = this.frames.get(frame);
     if (
@@ -612,6 +671,80 @@ export class LocalLightWorkGenerator {
       Math.ceil(frame.request.view.width / 32),
       Math.ceil(frame.request.view.height / 32)
     );
+    if (inputs?.media) {
+      const pipeline = this.pipelines.get("media_occupancy")!;
+      const pass = beginNativeComputePass(encoder, 267, { label: "Fog/local light receiver union" });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(
+        0,
+        this.bindGroups.create(this.device, {
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: allocation.parameters } },
+            { binding: 1, resource: { buffer: allocation.settings } },
+            { binding: 2, resource: { buffer: allocation.scratch } },
+            { binding: 34, resource: { buffer: inputs.media } }
+          ]
+        })
+      );
+      pass.dispatchWorkgroups(
+        Math.ceil(frame.request.view.width / FOG_GRID_PIXEL_SIZE / 8),
+        Math.ceil(frame.request.view.height / FOG_GRID_PIXEL_SIZE / 8),
+        FOG_DEPTH_SLICES
+      );
+      pass.end();
+    }
+    if (inputs?.transparent) {
+      const receiver = inputs.transparent;
+      receiver.execution.selectBatches(command, () => {
+        const dispatchBuffer = command.allocateTransientBuffer(
+          GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+          16
+        );
+        const prepare = this.pipelines.get("transparent_prepare")!;
+        const preparePass = beginNativeComputePass(encoder, 286, {
+          label: "LocalLightWork/transparent actual count"
+        });
+        preparePass.setPipeline(prepare);
+        preparePass.setBindGroup(
+          0,
+          this.bindGroups.create(this.device, {
+            layout: prepare.getBindGroupLayout(0),
+            entries: [{ binding: 2, resource: { buffer: receiver.geometry.completion } }]
+          })
+        );
+        preparePass.setBindGroup(
+          1,
+          this.bindGroups.create(this.device, {
+            layout: prepare.getBindGroupLayout(1),
+            entries: [{ binding: 0, resource: { buffer: dispatchBuffer } }]
+          })
+        );
+        preparePass.dispatchWorkgroups(1);
+        preparePass.end();
+        const pipeline = this.pipelines.get("transparent_occupancy")!;
+        const pass = beginNativeComputePass(encoder, 286, {
+          label: "LocalLightWork/transparent receiver union"
+        });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(
+          0,
+          this.bindGroups.create(this.device, {
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [
+              allocation.parameters,
+              allocation.settings,
+              receiver.geometry.completion,
+              receiver.geometry.instances,
+              allocation.scratch,
+              receiver.geometry.residentClusters
+            ].map((buffer, binding) => ({ binding, resource: { buffer } }))
+          })
+        );
+        pass.dispatchWorkgroupsIndirect(dispatchBuffer, 0);
+        pass.end();
+      });
+    }
     dispatch("count", 0, 1, true);
     scan(state.taskScanCount, state.scans.length);
     dispatch("allocate", Math.ceil(state.clusters / 64));
@@ -638,7 +771,23 @@ export class LocalLightWorkGenerator {
     graph: FrameGraph,
     job: { frame: LocalLightWorkFrame },
     products: { parameters: GPUBuffer; lookup: GPUBuffer; data: GPUBuffer },
-    inputs: { visibility: ResourceId; depth: ResourceId; database: ResourceId; lookup?: ResourceId }
+    inputs: {
+      visibility: ResourceId;
+      depth: ResourceId;
+      database: ResourceId;
+      lookup?: ResourceId;
+      media?: ResourceId;
+      transparent?: {
+        work: ResourceId;
+        instances: ResourceId;
+        metadata: ResourceId;
+        product?: ResourceId;
+        banks?: readonly ResourceId[];
+        geometry: () => NativeSurfaceGeometry;
+        execution: () => ViewGeometryExecution;
+        capacity: number;
+      };
+    }
   ): LocalLightWorkProduct {
     const parameters = graph.import_resource(
       "LocalLightWork/parameters",
@@ -651,10 +800,32 @@ export class LocalLightWorkGenerator {
     const node = graph.add("LocalLightWork/generate", job, (current, resources, context) => {
       this.encode(context.encoder as GPUCommandContext, current.frame, {
         visibility: resolveTextureView(resources.get(inputs.visibility)),
-        depth: resolveTextureView(resources.get(inputs.depth))
+        depth: resolveTextureView(resources.get(inputs.depth)),
+        media: inputs.media === undefined ? undefined : (resources.get(inputs.media) as GPUBuffer),
+        transparent: inputs.transparent
+          ? {
+              geometry: inputs.transparent.geometry(),
+              execution: inputs.transparent.execution(),
+              capacity: inputs.transparent.capacity
+            }
+          : undefined
       });
     });
-    for (const input of [inputs.visibility, inputs.depth, inputs.database]) {
+    for (const input of [
+      inputs.visibility,
+      inputs.depth,
+      inputs.database,
+      ...(inputs.media === undefined ? [] : [inputs.media]),
+      ...(inputs.transparent
+        ? [
+            inputs.transparent.work,
+            inputs.transparent.instances,
+            inputs.transparent.metadata,
+            ...(inputs.transparent.product === undefined ? [] : [inputs.transparent.product]),
+            ...(inputs.transparent.banks ?? [])
+          ]
+        : [])
+    ]) {
       node.read(input);
     }
     node.read(parameters);

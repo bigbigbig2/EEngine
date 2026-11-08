@@ -6,6 +6,7 @@ import {
   geometryAnalysisResidentBytes
 } from "../assets/geometry-product/GeometryProductAnalysis.js";
 import { snapshotGeometryProductSourceV1 } from "../assets/geometry-product/GeometryProductV1.js";
+import { TransparencyMode } from "../material/enums.js";
 import type { ModelInstanceContent } from "../scene/ModelInstance.js";
 import type { ModelProductAppearance } from "../assets/ModelAsset.js";
 import {
@@ -34,6 +35,7 @@ export interface ResidentModelPart {
   readonly shard: GeometryProductShardHandleV1;
   readonly geometryIndices: readonly number[];
   readonly localAssets: readonly number[];
+  readonly exact: boolean;
   readonly appearance: ModelProductAppearance;
 }
 
@@ -245,7 +247,11 @@ export class GpuModelResidency {
       const resumed = entry;
       resumed.ready = (async () => {
         for (const part of resumed.parts) {
-          const release = await part.shard.residency.retainAssets(part.localAssets, resumed.cancel.signal);
+          const release = await part.shard.residency.retainAssets(
+            part.localAssets,
+            resumed.cancel.signal,
+            part.exact
+          );
           this.assetReleases.set(part, release);
         }
         resumed.complete = true;
@@ -319,15 +325,21 @@ export class GpuModelResidency {
       let releaseAssets: (() => void) | undefined;
       try {
         entry.cancel.signal.throwIfAborted();
-        await cookedAssetPreparation().prepareGeometryDescriptor(source.descriptor, entry.cancel.signal);
+        const mapped = await entry.content.mapProduct(source);
+        const exact = mapped.materials.some(
+          (material) => material.transparency_mode === TransparencyMode.Transparent
+        );
+        const admittedSource = exact
+          ? snapshotGeometryProductSourceV1(transparentActivationSource(source))
+          : source;
+        await cookedAssetPreparation().prepareGeometryDescriptor(
+          admittedSource.descriptor,
+          entry.cancel.signal
+        );
         products = this.products;
-        // Image/material preparation can overlap actual activation-cut IO.
-        const appearance = entry.content.mapProduct(source);
-        void appearance.catch(() => undefined);
         transferred = true;
-        shared = await this.acquireSharedProduct(entry, source, products);
+        shared = await this.acquireSharedProduct(entry, admittedSource, products);
         shard = await this.waitForShared(shared, entry.cancel.signal, true);
-        const mapped = await appearance;
         entry.cancel.signal.throwIfAborted();
         if (mapped.profiles.length !== shard.assetCount) {
           throw new Error("Model profiles do not match admitted Product assets");
@@ -340,12 +352,13 @@ export class GpuModelResidency {
         const initial = entry.parts.length === 0;
         if (!initial) {
           await this.waitForShared(shared, entry.cancel.signal);
-          releaseAssets = await shard.residency.retainAssets(assets, entry.cancel.signal);
+          releaseAssets = await shard.residency.retainAssets(assets, entry.cancel.signal, exact);
         }
         const part = Object.freeze({
           shard,
           appearance: mapped,
           localAssets: Object.freeze(assets),
+          exact,
           geometryIndices: Object.freeze([...indices])
         });
         // Only the initial admission exposes metadata early. Later revisions
@@ -382,7 +395,7 @@ export class GpuModelResidency {
         metadataReady();
         if (initial) {
           await this.waitForShared(shared, entry.cancel.signal);
-          releaseAssets = await shard.residency.retainAssets(assets, entry.cancel.signal);
+          releaseAssets = await shard.residency.retainAssets(assets, entry.cancel.signal, exact);
           this.assetReleases.set(part, releaseAssets);
           releaseAssets = undefined;
         }
@@ -434,7 +447,7 @@ export class GpuModelResidency {
     const descriptor = source.descriptor;
     const key =
       [...descriptor.productId].map((byte) => byte.toString(16).padStart(2, "0")).join("") +
-      `/${descriptor.revision}`;
+      `/${descriptor.revision}/activation=${Array.from(descriptor.activationPageIds).join(",")}`;
     let metadata: Uint8Array;
     try {
       const estimate = Object.values(descriptor).reduce<number>(
@@ -740,4 +753,31 @@ export class GpuModelResidency {
     this.sharedProducts.clear();
     this.sharedMetadataBytes = 0;
   }
+}
+
+/** Publication-only BLEND exact-cut admission. No frame readback or second
+ * streaming path. Native/WEB Product lineage and original release remain intact. */
+export function transparentActivationSource(
+  source: GeometryProductRevisionSourceV1
+): GeometryProductRevisionSourceV1 {
+  const descriptor = source.descriptor;
+  const directory = new DataView(
+    descriptor.groupDirectory.buffer,
+    descriptor.groupDirectory.byteOffset,
+    descriptor.groupDirectory.byteLength
+  );
+  const selected = new Set<number>(descriptor.activationPageIds);
+  // Material graphs and overrides do not carry a per-meshlet topology proof.
+  // Pin all referenced groups in this Product. Ordinary opaque Products keep
+  // their normal bootstrap/streaming policy and pay no additional residency.
+  for (let group = 0; group < directory.byteLength / 16; group++) {
+    selected.add(directory.getUint32(group * 16, true));
+  }
+  return Object.freeze({
+    ...source,
+    descriptor: Object.freeze({
+      ...descriptor,
+      activationPageIds: Uint32Array.from([...selected].sort((a, b) => a - b))
+    })
+  });
 }

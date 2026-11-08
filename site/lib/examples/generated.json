@@ -78,22 +78,6 @@
     "source": "examples/modules/hello-hdr-gltf"
   },
   {
-    "id": "scgi-cornell-box",
-    "title": "SCGI / three.js Cornell Box",
-    "description": "Pinned three.js SSGI Cornell scene, exported and offline cooked; production SCGI wiring and composition diagnostics.",
-    "tags": [
-      "module",
-      "scgi",
-      "gi",
-      "cornell",
-      "webgpu",
-      "offline-cooked"
-    ],
-    "kind": "module",
-    "route": "/modules/scgi-cornell-box/index.html",
-    "source": "examples/modules/scgi-cornell-box"
-  },
-  {
     "id": "sky-atmosphere",
     "title": "Mesa Commons · Sky & Atmosphere",
     "description": "A new procedural outdoor scene for Physical Sky, VSM shadows and temporal anti-aliasing.",
@@ -141,18 +125,48 @@
     "source": "examples/modules/sssr-kitchen"
   },
   {
-    "id": "surface-cache-gi-lab",
-    "title": "Surface Cache GI · 实验屋",
-    "description": "程序化连通房间、门窗与离屏遮挡实验、SCGI 与近场残差调试、同条件截图和数据导出。不依赖外部模型。",
+    "id": "surfel-gi",
+    "title": "Surfel GI V2 / Sparse Transport",
+    "description": "WebGIYA donor core, procedural Cornell/interior/thin geometry, Physical Sun, guided surfel sampling and radial visibility.",
     "tags": [
-      "webgpu",
+      "module",
+      "surfel-gi",
       "gi",
-      "surface-cache",
-      "debug"
+      "webgpu"
     ],
-    "kind": "integrated",
-    "route": "/integrated/surface-cache-gi-lab/index.html",
-    "source": "examples/integrated/surface-cache-gi-lab"
+    "kind": "module",
+    "route": "/modules/surfel-gi/index.html",
+    "source": "examples/modules/surfel-gi"
+  },
+  {
+    "id": "transparency",
+    "title": "Layered Transparency",
+    "description": "独立 Alpha Blend / K=4 OIT 材质展厅，层叠、交叉与高 alpha 压力观察。",
+    "tags": [
+      "module",
+      "webgpu",
+      "transparency",
+      "vsm",
+      "gpu-driven"
+    ],
+    "kind": "module",
+    "route": "/modules/transparency/index.html",
+    "source": "examples/modules/transparency"
+  },
+  {
+    "id": "weather",
+    "title": "Atmospheric Valley",
+    "description": "电影感物理大气山谷，离线地形、云影、空间雾与太阳体积散射。",
+    "tags": [
+      "module",
+      "webgpu",
+      "weather",
+      "vsm",
+      "gpu-driven"
+    ],
+    "kind": "module",
+    "route": "/modules/weather/index.html",
+    "source": "examples/modules/weather"
   },
   {
     "id": "xegtao-lab",

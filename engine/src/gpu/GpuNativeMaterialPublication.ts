@@ -2,7 +2,12 @@ import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js
 import type { NativeMaterialProgram } from "../shaders/native_material.js";
 import { nativeMaterialParameters } from "../shaders/native_material.js";
 import { AppearanceProgramRegistry } from "./AppearanceProgramRegistry.js";
-import type { AppearanceProgramDescriptor, AppearanceProgramLease } from "./AppearanceProgramRegistry.js";
+import type {
+  AppearanceProgramDescriptor,
+  AppearanceProgramLease,
+  AppearanceRenderDescriptor,
+  AppearanceRenderLease
+} from "./AppearanceProgramRegistry.js";
 import { nativeMaterialRevision } from "./NativeMaterialBindings.js";
 import { FINAL_PIXEL_DIRECTORY_WORDS, FINAL_PIXEL_DIRECTORY_WGSL } from "./FinalPixelAbi.js";
 import { NATIVE_PUBLICATION_HEADER_WORDS } from "./NativePublicationAbi.js";
@@ -14,7 +19,13 @@ export interface NativeMaterialPublicationSource {
   readonly bindingSet: number;
   readonly program: NativeMaterialProgram;
   /** Full composed native shader and explicit resource layout, including route callbacks. */
-  readonly descriptor: AppearanceProgramDescriptor;
+  readonly descriptor?: AppearanceProgramDescriptor;
+  readonly forward?: Readonly<{
+    descriptor: AppearanceRenderDescriptor;
+    insertion: AppearanceRenderDescriptor;
+    materialEntries: readonly GPUBindGroupEntry[];
+    unlit: boolean;
+  }>;
   readonly parameters?: Readonly<Record<string, readonly number[]>>;
   readonly inputs?: Float32Array<ArrayBuffer>;
   /** Scene-owned monotonic nonzero value revision, when available. */
@@ -61,6 +72,15 @@ export interface NativeRasterClass {
   readonly frameInputs: Float32Array<ArrayBuffer>;
 }
 
+export interface NativeTransparentRoute {
+  readonly program: NativeMaterialProgram;
+  readonly descriptor: AppearanceRenderDescriptor;
+  readonly materialEntries: readonly GPUBindGroupEntry[];
+  readonly unlit: boolean;
+  readonly lease: AppearanceRenderLease;
+  readonly insertion: AppearanceRenderDescriptor;
+}
+
 /** Pins immutable constants/programs while an already encoded query finishes.
  * Texture allocations are retained independently by their residency owner. */
 export interface NativeMaterialQueryLease {
@@ -97,6 +117,8 @@ export class GpuNativeMaterialPublication {
   readonly bins: readonly NativeMaterialExecutionBin[];
   readonly data: GPUBuffer;
   readonly rasterClasses: readonly NativeRasterClass[];
+  readonly transparentRoutes: readonly NativeTransparentRoute[];
+  readonly transparentDirectory: GPUBuffer;
   readonly rasterConstants: GPUBuffer;
   readonly rasterDirectory: GPUBuffer;
   readonly materialSlotCount: number;
@@ -106,6 +128,9 @@ export class GpuNativeMaterialPublication {
   private pipelines: readonly Awaited<AppearanceProgramLease["ready"]>[] | null = null;
   private state: "preparing" | "ready" | "committed" | "retiring" | "destroyed" = "preparing";
   private readonly leases: AppearanceProgramLease[] = [];
+  private renderPipelines: readonly Awaited<AppearanceRenderLease["ready"]>[] = [];
+  private readonly renderLeases: AppearanceRenderLease[] = [];
+  private readonly renderRouteIndices: number[] = [];
   private readonly descriptors: AppearanceProgramDescriptor[] = [];
   private readonly primaryLeaseIndices: number[] = [];
   private stopListening: (() => void) | null = null;
@@ -136,6 +161,8 @@ export class GpuNativeMaterialPublication {
     ];
     const rasterEntries: number[][] = [];
     const checkedDescriptors = new Set<AppearanceProgramDescriptor>();
+    const transparentEntries: number[][] = [];
+    const transparentRoutes: NativeTransparentRoute[] = [];
     let directoryCount = 1;
     // Validate every source and total allocation before acquiring or creating resources.
     for (const source of sources) {
@@ -154,9 +181,17 @@ export class GpuNativeMaterialPublication {
       ) {
         throw new RangeError("Native material binding set must be a finite u32 index");
       }
-      if (!checkedDescriptors.has(source.descriptor)) {
-        registry.preflight(source.descriptor);
-        checkedDescriptors.add(source.descriptor);
+      if (source.forward) {
+        registry.preflightRender(source.forward.descriptor);
+        registry.preflightRender(source.forward.insertion);
+      } else {
+        if (!source.descriptor) {
+          throw new Error("Opaque publication requires its compute descriptor");
+        }
+        if (!checkedDescriptors.has(source.descriptor)) {
+          registry.preflight(source.descriptor);
+          checkedDescriptors.add(source.descriptor);
+        }
       }
       for (const revision of [source.valueRevision, source.resourceRevision]) {
         if (
@@ -308,13 +343,57 @@ export class GpuNativeMaterialPublication {
       NATIVE_PUBLICATION_HEADER_WORDS * 4 +
       constantBytes +
       directoryBytes +
-      rasterDirectoryBytes +
+      (sources.some((source) => source.forward) ? 2 : 1) * rasterDirectoryBytes +
       rasterConstantBytes;
     this.materialSlotCount = directoryCount;
     const buffers: GPUBuffer[] = [];
     const descriptorPrograms = new Map<AppearanceProgramDescriptor, number>();
     try {
       sources.forEach((source, index) => {
+        if (source.forward) {
+          const forward = source.forward;
+          let route = transparentRoutes.findIndex(
+            (candidate) =>
+              JSON.stringify(candidate.descriptor) === JSON.stringify(forward.descriptor) &&
+              JSON.stringify(candidate.insertion) === JSON.stringify(forward.insertion) &&
+              candidate.materialEntries.length === forward.materialEntries.length &&
+              candidate.materialEntries.every(
+                (entry, i) => entry.resource === forward.materialEntries[i]!.resource
+              )
+          );
+          if (route < 0) {
+            if (transparentRoutes.length >= 128) {
+              throw new RangeError("Native transparency admits at most 128 complete program/binding routes");
+            }
+            route = transparentRoutes.length;
+            const lease = registry.acquireRender(forward.descriptor);
+            this.renderRouteIndices.push(this.renderLeases.length);
+            this.renderLeases.push(lease);
+            this.renderLeases.push(registry.acquireRender(forward.insertion));
+            transparentRoutes.push(
+              Object.freeze({
+                program: source.program,
+                ...forward,
+                descriptor: structuredClone(forward.descriptor),
+                insertion: structuredClone(forward.insertion),
+                materialEntries: Object.freeze([...forward.materialEntries]),
+                lease
+              })
+            );
+          }
+          entries[index] = Object.freeze({
+            ...entries[index]!,
+            programIndex: 0xffffffff,
+            executionBin: 0xffffffff
+          });
+          transparentEntries[index] = [entries[index]!.constantBase, route, 0, 1];
+          // Opaque visibility rejects the instance flag; invalid directory is a second guard.
+          rasterEntries[index]![3] = 0;
+          return;
+        }
+        if (!source.descriptor) {
+          throw new Error("Opaque publication requires its compute descriptor");
+        }
         let programIndex = descriptorPrograms.get(source.descriptor);
         if (programIndex === undefined) {
           const lease = registry.acquire(source.descriptor);
@@ -357,6 +436,7 @@ export class GpuNativeMaterialPublication {
       this.entries = Object.freeze(entries);
       this.bins = Object.freeze(bins);
       this.rasterClasses = Object.freeze(rasterClasses);
+      this.transparentRoutes = Object.freeze(transparentRoutes);
       this.rasterConstants = device.createBuffer({
         label: "Visibility/coverage constants",
         size: rasterConstantBytes,
@@ -376,6 +456,24 @@ export class GpuNativeMaterialPublication {
       const rasterDirectory = new Uint32Array(this.rasterDirectory.getMappedRange());
       sources.forEach((source, index) => rasterDirectory.set(rasterEntries[index]!, source.materialSlot * 4));
       this.rasterDirectory.unmap();
+      if (transparentRoutes.length) {
+        this.transparentDirectory = device.createBuffer({
+          label: "Transparency/native raster directory",
+          size: rasterDirectoryBytes,
+          usage: GPUBufferUsage.STORAGE,
+          mappedAtCreation: true
+        });
+        buffers.push(this.transparentDirectory);
+        const transparentDirectory = new Uint32Array(this.transparentDirectory.getMappedRange());
+        sources.forEach((source, index) => {
+          if (transparentEntries[index]) {
+            transparentDirectory.set(transparentEntries[index]!, source.materialSlot * 4);
+          }
+        });
+        this.transparentDirectory.unmap();
+      } else {
+        this.transparentDirectory = this.rasterDirectory;
+      }
       this.data = device.createBuffer({
         label: "Native/material publication",
         size: NATIVE_PUBLICATION_HEADER_WORDS * 4 + directoryBytes + constantBytes,
@@ -418,13 +516,18 @@ export class GpuNativeMaterialPublication {
     } catch (error) {
       buffers.forEach((buffer) => buffer.destroy());
       this.leases.forEach((lease) => lease.release());
+      this.renderLeases.forEach((lease) => lease.release());
       throw error;
     }
-    this.ready = Promise.all(this.leases.map((lease) => lease.ready))
-      .then((pipelines) => {
+    this.ready = Promise.all([
+      Promise.all(this.leases.map((lease) => lease.ready)),
+      Promise.all(this.renderLeases.map((lease) => lease.ready))
+    ])
+      .then(([pipelines, renderPipelines]) => {
         if (this.state !== "preparing") {
           throw new Error("Native material publication was cancelled");
         }
+        this.renderPipelines = Object.freeze(renderPipelines);
         this.pipelines = Object.freeze(this.primaryLeaseIndices.map((index) => pipelines[index]!));
 
         this.state = "ready";
@@ -459,6 +562,28 @@ export class GpuNativeMaterialPublication {
     return result;
   }
 
+  forwardPipeline(route: number): Awaited<AppearanceRenderLease["ready"]> {
+    if (this.state !== "ready" && this.state !== "committed") {
+      throw new Error("Native forward publication is not ready");
+    }
+    const index = this.renderRouteIndices[route]!;
+    const result = this.renderPipelines[index];
+    if (!result) {
+      throw new RangeError("Unknown native forward route");
+    }
+    return result;
+  }
+
+  insertionPipeline(route: number): Awaited<AppearanceRenderLease["ready"]> {
+    this.forwardPipeline(route);
+    const index = this.renderRouteIndices[route]!;
+    const result = this.renderPipelines[index + 1];
+    if (!this.transparentRoutes[route]?.insertion || !result) {
+      throw new Error("Native transparency requires a complete insertion publication");
+    }
+    return result;
+  }
+
   /** Immutable publication-time layout/source snapshot, with the same encoding availability as pipeline(). */
   descriptor(programIndex: number): AppearanceProgramDescriptor {
     this.pipeline(programIndex);
@@ -479,15 +604,18 @@ export class GpuNativeMaterialPublication {
     }
     this.state = "retiring";
     this.accountingHandles.forEach((handle) => this.accounting?.setRetired(handle, true));
-    return completion.then(() => {
-      this.retirementComplete = true;
-      if (this.queryReferences === 0 && !this.queryPoisoned) {
-        this.destroy();
+    return completion.then(
+      () => {
+        this.retirementComplete = true;
+        if (this.queryReferences === 0 && !this.queryPoisoned) {
+          this.destroy();
+        }
+      },
+      (error: unknown) => {
+        this.queryPoisoned = true;
+        throw error;
       }
-    }, (error: unknown) => {
-      this.queryPoisoned = true;
-      throw error;
-    });
+    );
   }
 
   retainQuery(): NativeMaterialQueryLease {
@@ -521,7 +649,7 @@ export class GpuNativeMaterialPublication {
           throw error;
         }
         release();
-      },
+      }
     });
   }
 
@@ -536,9 +664,14 @@ export class GpuNativeMaterialPublication {
     this.data.destroy();
     this.rasterConstants.destroy();
     this.rasterDirectory.destroy();
+    if (this.transparentDirectory !== this.rasterDirectory) {
+      this.transparentDirectory.destroy();
+    }
     this.accountingHandles.forEach((handle) => this.accounting?.destroyed(handle));
     this.accountingHandles.length = 0;
     this.leases.forEach((lease) => lease.release());
+    this.renderLeases.forEach((lease) => lease.release());
     this.pipelines = null;
+    this.renderPipelines = [];
   }
 }

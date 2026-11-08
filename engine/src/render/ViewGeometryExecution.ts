@@ -14,11 +14,18 @@ import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
 import { GeometryDemandSnapshot, prepareGeometryDemandSnapshot } from "../gpu/GeometryDemandSnapshot.js";
 import type { GeometryTraversalAsset } from "../assets/geometry-product/GeometryControlIndex.js";
-import { geometryTraversalPlan, geometryTraversalClusterUpperBound, geometryTraversalNodeUpperBound,
-  type GeometryTraversalPlan } from "./GeometryTraversalPlan.js";
+import {
+  geometryTraversalPlan,
+  geometryTraversalClusterUpperBound,
+  geometryTraversalNodeUpperBound,
+  type GeometryTraversalPlan
+} from "./GeometryTraversalPlan.js";
 import { packHierarchyViewUniform, HIERARCHICAL_VIEW_OFFSETS } from "./GeometryViewUniform.js";
-import { GeometryTraversalCertificateBuilder, GeometryTraversalCertificateView,
-  type GeometryFrustumCertificate } from "./GeometryTraversalFrustum.js";
+import {
+  GeometryTraversalCertificateBuilder,
+  GeometryTraversalCertificateView,
+  type GeometryFrustumCertificate
+} from "./GeometryTraversalFrustum.js";
 import {
   viewGeometryCapacity,
   VIEW_GEOMETRY_CONTROL_BYTES,
@@ -135,12 +142,18 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
       compute: { module, entryPoint }
     });
   const instance = compute("Geometry/instance snapshot", instanceModule, "main", [instanceLayout]);
-  const selection = ["begin_packet_selection", "seed_tasks", "select_nodes", "advance_wave", "select_groups", "finish_traversal"].map((entry) =>
-    compute(`Geometry/${entry}`, selectionModule, entry, [selectionLayout, hzbLayout])
-  );
+  const selection = [
+    "begin_packet_selection",
+    "seed_tasks",
+    "select_nodes",
+    "advance_wave",
+    "select_groups",
+    "finish_traversal"
+  ].map((entry) => compute(`Geometry/${entry}`, selectionModule, entry, [selectionLayout, hzbLayout]));
   const windowModule = device.createShaderModule({ code: VIEW_GEOMETRY_WINDOW_WGSL });
   const window = ["publish_window", "finish_window"].map((entry) =>
-    compute(`Geometry/${entry}`, windowModule, entry, [windowLayout]));
+    compute(`Geometry/${entry}`, windowModule, entry, [windowLayout])
+  );
   const packet = [
     "prepare_packet_dispatch",
     "count_packet_bins",
@@ -224,9 +237,15 @@ export class ViewGeometryExecution {
 
   readonly capacity: ViewGeometryCapacity;
   plan!: GeometryTraversalPlan;
-  readonly #planInputs: Array<{ instance: number; geometry: number; ordinal: number;
-    asset: GeometryTraversalAsset; proof: GeometryTraversalCertificateBuilder;
-    certifiedEmpty?: boolean; certificate?: GeometryFrustumCertificate }>;
+  readonly #planInputs: Array<{
+    instance: number;
+    geometry: number;
+    ordinal: number;
+    asset: GeometryTraversalAsset;
+    proof: GeometryTraversalCertificateBuilder;
+    certifiedEmpty?: boolean;
+    certificate?: GeometryFrustumCertificate;
+  }>;
   readonly #certificatePlanes = new Float64Array(24).fill(NaN);
   readonly #certificateProjection = new Float64Array(21).fill(NaN);
   #certificateRevision = -1;
@@ -242,12 +261,19 @@ export class ViewGeometryExecution {
   readonly resident: GPUBuffer;
   readonly payload: GPUBuffer;
   readonly packetControl: GPUBuffer;
+  readonly transparent: ViewGeometryExecution | null;
   readonly #dispatchArguments: GPUBuffer;
   readonly demand: GeometryDemandSnapshot;
   readonly feedback: GPUBuffer;
   get allocatedBytes(): number {
-    return this.#destroyed ? 0 : this.#buffers.reduce((sum, buffer) => sum + buffer.size, 0) +
-      (this.#payloadAllocation?.owners.values().next().value === this ? this.#payloadAllocation.buffer.size : 0) + 4;
+    return this.#destroyed
+      ? 0
+      : this.#buffers.reduce((sum, buffer) => sum + buffer.size, 0) +
+          (this.#payloadAllocation?.owners.values().next().value === this
+            ? this.#payloadAllocation.buffer.size
+            : 0) +
+          4 +
+          (this.transparent?.allocatedBytes ?? 0);
   }
   // One allocation and accounting lease across immutable world publications.
   // Earlier command buffers keep the old execution alive until their fence;
@@ -286,7 +312,8 @@ export class ViewGeometryExecution {
     readonly camera: GPUBuffer,
     maxPacketBytes = 128 * 1024 ** 2,
     readonly raster = true,
-    previous?: ViewGeometryExecution
+    previous?: ViewGeometryExecution,
+    readonly role: "opaque" | "transparent" = "opaque"
   ) {
     const device = graphics.device,
       product = runtime.virtualGeometry;
@@ -297,12 +324,16 @@ export class ViewGeometryExecution {
     this.#pack.selection.forEach((pipeline) => pipeline.requirePrepared());
     this.#pack.packet.forEach((pipeline) => pipeline.requirePrepared());
     const publication = runtime.nativeMaterials.publication;
-    const bins = publication.rasterClasses.length * 2;
+    const bins =
+      (role === "transparent" ? publication.transparentRoutes.length : publication.rasterClasses.length) * 2;
     const members = graphics.gpu_scene.geometryTraversalMembers(runtime.instanceHandle);
     this.#planInputs = [];
-    const previousProofs = new Map(previous ? previous.#planInputs.map(input => [input.instance, input]) : []);
+    const previousProofs = new Map(
+      previous ? previous.#planInputs.map((input) => [input.instance, input]) : []
+    );
     const traversalAssets = new Map<number, GeometryTraversalAsset>();
-    let potentialRefs = 0, potentialNodes = 0;
+    let potentialRefs = 0,
+      potentialNodes = 0;
     for (const member of members) {
       let asset = traversalAssets.get(member.geometry);
       if (!asset) {
@@ -311,15 +342,22 @@ export class ViewGeometryExecution {
       }
       if (!asset) throw new Error("Admitted instance is missing G5 traversal metadata");
       const prior = previousProofs.get(member.instance);
-      const reusable = prior?.geometry === member.geometry && prior.asset.descriptor === asset.descriptor &&
-        prior.asset.asset === asset.asset && prior.asset.bounds === asset.bounds &&
+      const reusable =
+        prior?.geometry === member.geometry &&
+        prior.asset.descriptor === asset.descriptor &&
+        prior.asset.asset === asset.asset &&
+        prior.asset.bounds === asset.bounds &&
         prior.asset.hierarchyRelocation === asset.hierarchyRelocation;
-      this.#planInputs.push({ ...member, asset,
-        proof: reusable ? prior.proof : new GeometryTraversalCertificateBuilder(asset) });
+      this.#planInputs.push({
+        ...member,
+        asset,
+        proof: reusable ? prior.proof : new GeometryTraversalCertificateBuilder(asset)
+      });
       if (potentialRefs < VIEW_GEOMETRY_REF_QUEUE_CAPACITY) {
         potentialRefs += geometryTraversalClusterUpperBound(asset);
       }
-      if (potentialNodes < VIEW_GEOMETRY_NODE_CAPACITY) potentialNodes += geometryTraversalNodeUpperBound(asset);
+      if (potentialNodes < VIEW_GEOMETRY_NODE_CAPACITY)
+        potentialNodes += geometryTraversalNodeUpperBound(asset);
     }
     const boundedCapacity = (needed: number, maximum: number) => {
       let value = 128;
@@ -355,19 +393,27 @@ export class ViewGeometryExecution {
         VIEW_GEOMETRY_CONTROL_BYTES + this.capacity.refs * VIEW_CLUSTER_REF_BYTES,
         storage | GPUBufferUsage.INDIRECT
       );
-      this.#selected = buffer("View complete compact traversal references",
-        VIEW_GEOMETRY_CONTROL_BYTES + this.#refCapacity * VIEW_CLUSTER_REF_BYTES);
+      this.#selected = buffer(
+        "View complete compact traversal references",
+        VIEW_GEOMETRY_CONTROL_BYTES + this.#refCapacity * VIEW_CLUSTER_REF_BYTES
+      );
       const windows = Math.ceil(this.#refCapacity / this.capacity.refs);
-      const windowSettings = buffer("View ref window slices", windows * 256,
-        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+      const windowSettings = buffer(
+        "View ref window slices",
+        windows * 256,
+        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      );
       const windowWords = new Uint32Array(windows * 64);
       this.#windowGroups = Array.from({ length: windows }, (_, index) => {
         windowWords.set([index * this.capacity.refs, this.capacity.refs, 0, 0], index * 64);
-        return device.createBindGroup({ layout: this.#pack.windowLayout, entries: [
-          { binding: 0, resource: { buffer: windowSettings, offset: index * 256, size: 16 } },
-          { binding: 1, resource: { buffer: this.#selected } },
-          { binding: 2, resource: { buffer: this.refs } }
-        ] });
+        return device.createBindGroup({
+          layout: this.#pack.windowLayout,
+          entries: [
+            { binding: 0, resource: { buffer: windowSettings, offset: index * 256, size: 16 } },
+            { binding: 1, resource: { buffer: this.#selected } },
+            { binding: 2, resource: { buffer: this.refs } }
+          ]
+        });
       });
       device.queue.writeBuffer(windowSettings, 0, windowWords);
       this.instances = buffer(
@@ -375,8 +421,14 @@ export class ViewGeometryExecution {
         Math.max(1, scene.highWaterCount) * GPU_FRAME_INSTANCE_STRIDE
       );
       const payloadBytes = raster ? this.capacity.payloadBytes : 16;
-      const reusable = previous && previous.graphics === graphics && previous.camera === camera &&
-        previous.raster === raster && !previous.#destroyed ? previous.#payloadAllocation : undefined;
+      const reusable =
+        previous &&
+        previous.graphics === graphics &&
+        previous.camera === camera &&
+        previous.raster === raster &&
+        !previous.#destroyed
+          ? previous.#payloadAllocation
+          : undefined;
       if (reusable && reusable.buffer.size >= payloadBytes) {
         reusable.owners.add(this);
         this.#payloadAllocation = reusable;
@@ -462,13 +514,26 @@ export class ViewGeometryExecution {
           this.refs,
           this.resident,
           this.instances,
-          publication.rasterDirectory,
+          role === "transparent" ? publication.transparentDirectory : publication.rasterDirectory,
           this.payload,
           this.packetControl,
           ...product.banks
         ].map((value, binding) => ({ binding, resource: { buffer: value } }))
       });
-      this.#routes = raster ? this.createRoutes(publication, product.banks) : [];
+      this.#routes = raster && role === "opaque" ? this.createRoutes(publication, product.banks) : [];
+      this.transparent =
+        role === "opaque" && publication.transparentRoutes.length > 0
+          ? new ViewGeometryExecution(
+              graphics,
+              runtime,
+              scene,
+              camera,
+              maxPacketBytes,
+              true,
+              previous?.transparent ?? undefined,
+              "transparent"
+            )
+          : null;
     } catch (error) {
       this.destroy();
       throw error;
@@ -491,16 +556,28 @@ export class ViewGeometryExecution {
       let viewChanged = revision !== this.#certificateRevision;
       for (let plane = 0; plane < 6; plane++) {
         for (let lane = 0; lane < 4; lane++) {
-          const index = plane * 4 + lane, value = view.frustumPlanes[plane]![lane]!;
+          const index = plane * 4 + lane,
+            value = view.frustumPlanes[plane]![lane]!;
           viewChanged ||= this.#certificatePlanes[index] !== value;
           this.#certificatePlanes[index] = value;
         }
       }
       this.#certificateRevision = revision;
       for (let i = 0; i < 21; i++) {
-        const value = i < 16 ? frame?.worldToClipMatrix?.[i] ?? NaN : i === 16 ? frame!.viewportWidth :
-          i === 17 ? view.viewportHeight : i === 18 ? frame!.sse : i === 19 ?
-            (view.kind === "orthographic" ? view.verticalWorldSize : view.nearPlane) : Number(view.kind === "orthographic");
+        const value =
+          i < 16
+            ? (frame?.worldToClipMatrix?.[i] ?? NaN)
+            : i === 16
+              ? frame!.viewportWidth
+              : i === 17
+                ? view.viewportHeight
+                : i === 18
+                  ? frame!.sse
+                  : i === 19
+                    ? view.kind === "orthographic"
+                      ? view.verticalWorldSize
+                      : view.nearPlane
+                    : Number(view.kind === "orthographic");
         viewChanged ||= !Object.is(this.#certificateProjection[i], value);
         this.#certificateProjection[i] = value;
       }
@@ -516,7 +593,9 @@ export class ViewGeometryExecution {
           input.certificate = undefined;
         }
         this.#certificateRefinement = 0;
-        command?.onAborted.addOne(() => { this.#certificateRevision = -1; });
+        command?.onAborted.addOne(() => {
+          this.#certificateRevision = -1;
+        });
         changed = true;
       } else if (this.#certificateRefinement < this.#planInputs.length) {
         // Stable views can finish the optional capacity proof over several
@@ -525,8 +604,14 @@ export class ViewGeometryExecution {
         // every proof before it can affect the new frame's complete budget.
         const budget = { remaining: 16384 };
         const records = this.graphics.gpu_scene.geometryTraversalRecords(this.runtime.instanceHandle);
-        const certificateView = new GeometryTraversalCertificateView(view, frame?.worldToClipMatrix ?
-          { matrix: frame.worldToClipMatrix, width: frame.viewportWidth, sse: frame.sse } : undefined);
+        // Transparent traversal ignores SSE, including zero-error groups. Its
+        // capacity proof may reject frustum bounds but never a metric branch.
+        const certificateView = new GeometryTraversalCertificateView(
+          view,
+          this.role === "opaque" && frame?.worldToClipMatrix
+            ? { matrix: frame.worldToClipMatrix, width: frame.viewportWidth, sse: frame.sse }
+            : undefined
+        );
         while (this.#certificateRefinement < this.#planInputs.length && budget.remaining > 0) {
           const input = this.#planInputs[this.#certificateRefinement++]!;
           if (input.certifiedEmpty) continue;
@@ -534,7 +619,9 @@ export class ViewGeometryExecution {
           input.certificate = input.proof.prove(budget, 4096);
           changed = true;
         }
-        command?.onAborted.addOne(() => { this.#certificateRevision = -1; });
+        command?.onAborted.addOne(() => {
+          this.#certificateRevision = -1;
+        });
       }
     }
     if (!changed && this.#settings) return;
@@ -561,8 +648,10 @@ export class ViewGeometryExecution {
     const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     let hierarchyEnd = 0;
     for (const input of this.#planInputs) {
-      hierarchyEnd = Math.max(hierarchyEnd,
-        input.asset.hierarchyRelocation + input.asset.bounds.queueNodes.length);
+      hierarchyEnd = Math.max(
+        hierarchyEnd,
+        input.asset.hierarchyRelocation + input.asset.bounds.queueNodes.length
+      );
     }
     // One bit per Product node, shared across all instances. This is a frozen
     // residency/demand-frontier certificate, never a CPU camera/visibility cut.
@@ -603,7 +692,10 @@ export class ViewGeometryExecution {
       storage
     );
     device.queue.writeBuffer(this.#seeds, 64 + this.#nodeCapacity * 3 * 16, this.plan.seeds);
-    if (frontier.length && (frontierChanged || previousSeeds !== this.#seeds || previousFrontierWord !== this.#frontierWord)) {
+    if (
+      frontier.length &&
+      (frontierChanged || previousSeeds !== this.#seeds || previousFrontierWord !== this.#frontierWord)
+    ) {
       device.queue.writeBuffer(this.#seeds, 64 + this.#frontierWord * 4, frontier);
     }
     const batchCount = Math.max(1, this.plan.batches.length);
@@ -620,8 +712,10 @@ export class ViewGeometryExecution {
     const maximumWords = (32 * 1024 ** 2) / 4;
     const recordBudget = Math.floor((maximumWords - rejectionWords) / 8);
     const rejects = this.plan.batches.map((batch, index) => {
-      const capacity = Math.min(batch.nodeBound,
-        Math.floor(recordBudget * batch.nodeBound / Math.max(1, this.plan.nodeBound)));
+      const capacity = Math.min(
+        batch.nodeBound,
+        Math.floor((recordBudget * batch.nodeBound) / Math.max(1, this.plan.nodeBound))
+      );
       const value = { ...batch, rejectionWords, rejectionCapacity: capacity, countWord: index };
       rejectionWords += capacity * 8;
       return value;
@@ -649,12 +743,20 @@ export class ViewGeometryExecution {
           ].map((buffer, index) => ({ binding: index + 2, resource: { buffer } }))
         ]
       });
-    const stableBindings = previousSeeds === this.#seeds && previousSettings === this.#settings &&
+    const stableBindings =
+      previousSeeds === this.#seeds &&
+      previousSettings === this.#settings &&
       previousRejects === this.#rejects;
     this.#batches = rejects.map((batch, index) => ({
       ...batch,
-      firstGroup: stableBindings && this.#batches[index] ? this.#batches[index]!.firstGroup : selectionGroup(index * 512),
-      recoveryGroup: stableBindings && this.#batches[index] ? this.#batches[index]!.recoveryGroup : selectionGroup(index * 512 + 256)
+      firstGroup:
+        stableBindings && this.#batches[index]
+          ? this.#batches[index]!.firstGroup
+          : selectionGroup(index * 512),
+      recoveryGroup:
+        stableBindings && this.#batches[index]
+          ? this.#batches[index]!.recoveryGroup
+          : selectionGroup(index * 512 + 256)
     }));
     for (const input of this.#planInputs) {
       this.#boundsRevisions.set(input.asset.bounds, input.asset.bounds.revision);
@@ -778,6 +880,13 @@ export class ViewGeometryExecution {
     if (!Number.isFinite(frame.viewportWidth) || frame.viewportWidth < 1) {
       throw new RangeError("View geometry requires its actual viewport width");
     }
+    this.transparent?.begin(command, {
+      ...frame,
+      sse: 0,
+      previousHzb: null,
+      requiredFlags: GPU_INSTANCE_FLAGS.Transparent,
+      excludedFlags: 0
+    });
     this.configureTraversal(command, frame);
     this.#frame = frame;
     const encoder = command.gpu_encoder,
@@ -831,12 +940,7 @@ export class ViewGeometryExecution {
     device.queue.writeBuffer(
       this.#rasterView,
       144,
-      new Uint32Array([
-        this.capacity.indexWord,
-        this.capacity.primitiveWord,
-        0,
-        0
-      ])
+      new Uint32Array([this.capacity.indexWord, this.capacity.primitiveWord, 0, 0])
     );
     const settings = new DataView(this.#settingsBytes.buffer);
     for (let index = 0; index < this.#batches.length; index++) {
@@ -987,7 +1091,9 @@ export class ViewGeometryExecution {
       pass.end();
       encoder.copyBufferToBuffer(this.#seeds, 16, this.#dispatchArguments, 0, 12);
       for (let wave = 0; wave < batch.maxDepth; wave++) {
-        pass = beginNativeComputePass(encoder, recovery ? 248 : 247, { label: "Geometry/parallel node wave" });
+        pass = beginNativeComputePass(encoder, recovery ? 248 : 247, {
+          label: "Geometry/parallel node wave"
+        });
         pass.setBindGroup(0, selectionGroup);
         pass.setBindGroup(1, hzbGroup);
         pass.setPipeline(this.#pack.selection[2]!.requirePrepared());
@@ -998,7 +1104,9 @@ export class ViewGeometryExecution {
         encoder.copyBufferToBuffer(this.#seeds, 16, this.#dispatchArguments, 0, 12);
       }
       encoder.copyBufferToBuffer(this.#seeds, 32, this.#dispatchArguments, 16, 12);
-      pass = beginNativeComputePass(encoder, recovery ? 248 : 247, { label: "Geometry/parallel group clusters" });
+      pass = beginNativeComputePass(encoder, recovery ? 248 : 247, {
+        label: "Geometry/parallel group clusters"
+      });
       pass.setBindGroup(0, selectionGroup);
       pass.setBindGroup(1, hzbGroup);
       pass.setPipeline(this.#pack.selection[5]!.requirePrepared());
@@ -1027,6 +1135,17 @@ export class ViewGeometryExecution {
       pass.end();
     }
     if (first && !recovery) consume(true);
+  }
+
+  /** Consume each exact transparent packet before its shared payload is overwritten. */
+  encodePackets(command: GPUCommandContext, consume: (first: boolean) => void): void {
+    if (this.role !== "transparent") {
+      throw new Error("Forward packets require the transparent selection profile");
+    }
+    this.selectBatches(command, (first) => {
+      this.encodePacket(command.gpu_encoder);
+      consume(first);
+    });
   }
 
   private encodePacket(encoder: GPUCommandEncoder): void {
@@ -1069,11 +1188,15 @@ export class ViewGeometryExecution {
   }
 
   retire(completion = this.#lastCompletion): Promise<void> {
-    return completion.then(() => this.destroy(), () => this.destroy());
+    return completion.then(
+      () => this.destroy(),
+      () => this.destroy()
+    );
   }
   destroy(): void {
     if (this.#destroyed) return;
     this.#destroyed = true;
+    this.transparent?.destroy();
     this.#frame = undefined;
     for (const buffer of this.#buffers) buffer.destroy();
     for (const handle of this.#handles) this.graphics.resource_accounting.destroyed(handle);

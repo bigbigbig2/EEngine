@@ -418,11 +418,7 @@ function validateFrame(
     }
     if (timing.topologyId !== null) {
       const topology = topologies.get(timing.topologyId);
-      if (
-        timing.topologyId !== frame.context.topologyId ||
-        timing.passId === null ||
-        !topology?.passes.some((pass) => pass.id === timing.passId)
-      ) {
+      if (timing.passId === null || !topology?.passes.some((pass) => pass.id === timing.passId)) {
         throw new Error("Dangling physical GPU/CPU pass");
       }
     } else if (timing.passId !== null) {

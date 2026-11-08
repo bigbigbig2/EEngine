@@ -4,19 +4,34 @@ import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { VIEW_GEOMETRY_WGSL } from "../gpu/ViewGeometryAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
+import { nativePublicationConstantAccessor } from "../gpu/NativePublicationAbi.js";
 
+export interface NativePacketForwardFragment {
+  readonly lit: boolean;
+  readonly declarations: string;
+  readonly body: string;
+  readonly lightingLayout: readonly GPUBindGroupLayoutEntry[];
+  readonly geometryLayout: readonly GPUBindGroupLayoutEntry[];
+  readonly feedback: boolean;
+}
 export interface NativePacketVisibilityShader {
   readonly source: string;
   readonly groups: readonly (readonly GPUBindGroupLayoutEntry[])[];
   readonly vertexEntryPoint: "native_visibility_vertex";
   readonly fragmentEntryPoint: "native_visibility_fragment";
 }
-export function nativePacketVisibilityShader(program: NativeMaterialProgram | null,
-  materialLayout: readonly GPUBindGroupLayoutEntry[], banks: number, provoking: boolean): NativePacketVisibilityShader {
+export function nativePacketVisibilityShader(
+  program: NativeMaterialProgram | null,
+  materialLayout: readonly GPUBindGroupLayoutEntry[],
+  banks: number,
+  provoking: boolean,
+  forward?: NativePacketForwardFragment
+): NativePacketVisibilityShader {
   if (program === null && materialLayout.length !== 0) {
     throw new RangeError("OPAQUE visibility cannot bind material textures");
   }
   if (
+    !forward &&
     program !== null &&
     (program.outputs.alpha?.length !== 1 || Object.keys(program.outputs).length !== 1)
   ) {
@@ -27,17 +42,16 @@ export function nativePacketVisibilityShader(program: NativeMaterialProgram | nu
       .filter((input) => input.domain !== "dynamic" && input.domain !== "nonlocal")
       .map((input) => input.name)
   );
-  const needsNormal = [
-    "normal",
-    "worldNormal",
-    "viewNormal",
-    "tangent",
-    "worldTangent",
-    "viewDirection"
-  ].some((name) => dependencies.has(name));
-  const needsTangent = dependencies.has("tangent") || dependencies.has("worldTangent");
+  const needsNormal =
+    !!forward?.lit ||
+    ["normal", "worldNormal", "viewNormal", "tangent", "worldTangent", "viewDirection"].some((name) =>
+      dependencies.has(name)
+    );
+  const needsTangent = !!forward?.lit || dependencies.has("tangent") || dependencies.has("worldTangent");
   const needsPosition =
-    needsNormal || ["position", "worldPosition", "viewPosition"].some((name) => dependencies.has(name));
+    !!forward ||
+    needsNormal ||
+    ["position", "worldPosition", "viewPosition"].some((name) => dependencies.has(name));
   const fields: string[] = [];
   const vertexInputs: string[] = [];
   const expressions: Record<string, string> = {
@@ -121,17 +135,22 @@ struct NativeVisibilityView {
 @group(0) @binding(4) var<uniform> view: NativeVisibilityView;
 @group(0) @binding(5) var<uniform> route: vec4u;
 @group(0) @binding(6) var<storage, read> packet_control: array<u32>;
-@group(2) @binding(1) var<storage, read> native_directory: array<NativeRasterDirectoryEntry>;
-${program === null ? "" : `@group(2) @binding(0) var<storage, read> native_constants: array<f32>;
+@group(2) @binding(${forward ? 5 : 1}) var<storage, read> native_directory: array<NativeRasterDirectoryEntry>;
+${
+  program === null
+    ? ""
+    : `@group(2) @binding(0) var<storage, read> native_constants: array<${forward ? "u32" : "f32"}>;
 @group(2) @binding(4) var<uniform> native_frame_inputs: array<vec4f, ${Math.max(program.inputCount, 1)}>;
-fn native_material_constant(base: u32, slot: u32) -> f32 { return native_constants[base + slot]; }
+${forward ? nativePublicationConstantAccessor("native_constants") : "fn native_material_constant(base: u32, slot: u32) -> f32 { return native_constants[base + slot]; }"}
 ${program.source}
 fn native_coverage_alpha(material_base: u32, inputs: NativeMaterialInputs) -> f32 {
   return native_material_evaluate(material_base, inputs)[${program.outputs.alpha![0]}u];
 }
 fn native_coverage_cutoff(material_base: u32) -> f32 {
   return native_material_constant(material_base, ${program.constants.length}u);
-}`}
+}`
+}
+${forward?.declarations ?? ""}
 var<private> raster_cluster: ResidentCluster;
 fn surface_source_vertex_position(vertex: u32) -> vec3f { return resident_position(raster_cluster, vertex); }
 fn surface_source_vertex_normal(vertex: u32) -> vec4f { return vec4f(resident_normal(raster_cluster, vertex), 0.0); }
@@ -156,49 +175,98 @@ fn native_visibility_vertex(@builtin(vertex_index) vertex: u32) -> NativeVisibil
   output.position = instance.object_to_clip * vec4f(resident_position(raster_cluster, local_vertex), 1.0);
   output.identity = vec2u(cluster_ref.instance_slot, cluster_ref.descriptor_slot);
   output.primitive = alias_index;
-  ${program === null ? "" : `output.material = instance.source.material_handle;
+  ${
+    program === null
+      ? ""
+      : `output.material = instance.source.material_handle;
   ${needsPosition || needsTangent ? "let transform = eengine_instance_current_object_to_world(instance.source);" : ""}
   ${needsPosition ? "let world_position = transform * vec4f(surface_source_vertex_position(local_vertex), 1.0); output.world_position = world_position;" : ""}
-  ${vertexInputs.join("\n")}`}
+  ${vertexInputs.join("\n")}`
+  }
   return output;
 }
-${needsNormal ? `fn native_visibility_normal(value: vec3f, fallback: vec3f) -> vec3f {
+${
+  needsNormal
+    ? `fn native_visibility_normal(value: vec3f, fallback: vec3f) -> vec3f {
   let squared = dot(value, value);
   if squared > 1e-20 { return value * inverseSqrt(squared); }
   return fallback;
-}` : ""}
+}`
+    : ""
+}
 @fragment
-fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" : ", @builtin(primitive_index) primitive_index: u32"}) -> @location(0) vec2u {
+fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" : ", @builtin(primitive_index) primitive_index: u32"}) -> ${forward ? "NativeOitOutput" : "@location(0) vec2u"} {
   ${program === null ? "" : "let entry = native_directory[fragment.material];"}
-  ${needsNormal ? `let geometric = native_visibility_normal(cross(dpdx(fragment.world_position.xyz), dpdy(fragment.world_position.xyz)), vec3f(0.0, 0.0, 1.0));
+  ${
+    needsNormal
+      ? `let geometric = native_visibility_normal(cross(dpdx(fragment.world_position.xyz), dpdy(fragment.world_position.xyz)), vec3f(0.0, 0.0, 1.0));
   let unflipped = native_visibility_normal(fragment.normal.xyz, geometric);
   let flip = (fragment.flags & 16u) != 0u && dot(unflipped, view.camera_position.xyz - fragment.world_position.xyz) < 0.0;
-  let normal = select(unflipped, -unflipped, flip);` : ""}
-  ${needsTangent ? `let fallback = native_visibility_normal(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
+  let normal = select(unflipped, -unflipped, flip);`
+      : ""
+  }
+  ${
+    needsTangent
+      ? `let fallback = native_visibility_normal(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
   let unflipped_tangent = native_visibility_normal(fragment.tangent.xyz - unflipped * dot(unflipped, fragment.tangent.xyz), fallback);
-  let tangent = select(unflipped_tangent, -unflipped_tangent, flip);` : ""}
-  ${program === null ? "" : `var inputs: NativeMaterialInputs;
+  let tangent = select(unflipped_tangent, -unflipped_tangent, flip);`
+      : ""
+  }
+  ${
+    program === null
+      ? ""
+      : `var inputs: NativeMaterialInputs;
   ${inputs}
-  let alpha = native_coverage_alpha(entry.constant_base, inputs);
-  if alpha < native_coverage_cutoff(entry.constant_base) { discard; }`}
-  let primitive = ${provoking ? "fragment.primitive" : "packet[view.payload.y + packet_control[16u + route.y * 12u + 3u] + primitive_index]"};
-  return view_geometry_key_encode(fragment.identity.x, fragment.identity.y, primitive);
+  ${
+    forward
+      ? ""
+      : `let alpha = native_coverage_alpha(entry.constant_base, inputs);
+  if alpha < native_coverage_cutoff(entry.constant_base) { discard; }`
+  }`
+  }
+  ${
+    forward
+      ? forward.body
+      : `let primitive = ${provoking ? "fragment.primitive" : "packet[view.payload.y + packet_control[16u + route.y * 12u + 3u] + primitive_index]"};
+  return view_geometry_key_encode(fragment.identity.x, fragment.identity.y, primitive);`
+  }
 }
 `;
   const read = (binding: number, visibility: number): GPUBindGroupLayoutEntry => ({
-    binding, visibility, buffer: { type: "read-only-storage" }
+    binding,
+    visibility,
+    buffer: { type: "read-only-storage" }
   });
   const uniform = (binding: number, visibility: number, size: number): GPUBindGroupLayoutEntry => ({
-    binding, visibility, buffer: { type: "uniform", minBindingSize: size }
+    binding,
+    visibility,
+    buffer: { type: "uniform", minBindingSize: size }
   });
   const geometry: GPUBindGroupLayoutEntry[] = [
-    read(0, provoking ? 1 : 3), read(1, 1), read(2, 1), read(3, 1),
-    uniform(4, 3, 160), uniform(5, 3, 16), read(6, provoking ? 1 : 3)
+    read(0, provoking ? 1 : 3),
+    read(1, 1),
+    read(2, 1),
+    read(3, 1),
+    uniform(4, 3, 160),
+    uniform(5, 3, 16),
+    read(6, provoking ? 1 : 3)
   ];
   for (let bank = 0; bank < banks; bank++) geometry.push(read(7 + bank, 1));
-  const groups = [geometry, [], [read(1, program === null ? 1 : 3),
-    ...(program === null ? [] : [read(0, 2), uniform(4, 2, Math.max(program.inputCount, 1) * 16)])],
-    materialLayout.map((entry) => ({ ...entry, visibility: 2 }))];
-  return Object.freeze({ source, groups: Object.freeze(groups),
-    vertexEntryPoint: "native_visibility_vertex", fragmentEntryPoint: "native_visibility_fragment" });
+  geometry.push(...(forward?.geometryLayout ?? []));
+  const groups = [
+    geometry,
+    [...(forward?.lightingLayout ?? [])],
+    [
+      read(forward ? 5 : 1, program === null ? 1 : 3),
+      ...(forward?.feedback ? [{ binding: 1, visibility: 2, buffer: { type: "storage" as const } }] : []),
+      ...(program === null ? [] : [read(0, 2), uniform(4, 2, Math.max(program.inputCount, 1) * 16)])
+    ],
+    materialLayout.map((entry) => ({ ...entry, visibility: 2 }))
+  ];
+  return Object.freeze({
+    source,
+    groups: Object.freeze(groups),
+    vertexEntryPoint: "native_visibility_vertex",
+    fragmentEntryPoint: "native_visibility_fragment"
+  });
 }

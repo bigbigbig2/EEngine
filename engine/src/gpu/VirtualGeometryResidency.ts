@@ -303,7 +303,9 @@ const EVICTION_THRASH_WINDOW_FRAMES = 60;
 /** Product-owned bootstrap admission and decoded-page heap. Later demand/eviction extends this owner. */
 export class VirtualGeometryResidency {
   readonly #readiness: GeometryGroupReadiness;
-  get traversalBounds() { return this.#readiness.traversal; }
+  get traversalBounds() {
+    return this.#readiness.traversal;
+  }
   #contentRevision = 0;
   #candidateState?: GeometryPublication;
   readonly #assetContentRevisions: Uint32Array;
@@ -832,7 +834,7 @@ export class VirtualGeometryResidency {
   /** Metadata is shared; each Model retains only its complete asset root cuts.
    * Cancellation rolls back its references, never a sibling's source or pins.
    * Call release only after the last publication/query consumer fence. */
-  async retainAssets(assets: readonly number[], signal?: AbortSignal): Promise<() => void> {
+  async retainAssets(assets: readonly number[], signal?: AbortSignal, exact = false): Promise<() => void> {
     if (this.#destroyed) throw new Error("Geometry Product is destroyed");
     const unique = [...new Set(assets)];
     const records = new DataView(
@@ -841,6 +843,19 @@ export class VirtualGeometryResidency {
       this.#descriptor.assetRecords.byteLength
     );
     const pages = new Set<number>();
+    // Metadata-only admission deliberately defers activation. A BLEND lease
+    // must pin its exact render cut here, including reactivation from idle,
+    // rather than relying on the source's eager activationPageIds policy.
+    if (exact) {
+      const groups = new DataView(
+        this.#descriptor.groupDirectory.buffer,
+        this.#descriptor.groupDirectory.byteOffset,
+        this.#descriptor.groupDirectory.byteLength
+      );
+      for (let group = 0; group < groups.byteLength / 16; group++) {
+        pages.add(groups.getUint32(group * 16, true));
+      }
+    }
     for (const asset of unique) {
       if (!Number.isInteger(asset) || asset < 0 || asset >= records.byteLength / 128)
         throw new Error("Asset activation escaped its Product");
@@ -1000,9 +1015,15 @@ export class VirtualGeometryResidency {
       },
       productTableSlot: this.#productTableSlot,
       residentClusters: this.#bytePool!.residentClusters.buffer,
-      traversalAsset: (geometrySlot: number) => geometrySlot < this.#descriptor.assetRecords.length / 128
-        ? { descriptor: this.#descriptor, asset: geometrySlot, hierarchyRelocation: 0,
-          bounds: this.#readiness.traversal } : undefined,
+      traversalAsset: (geometrySlot: number) =>
+        geometrySlot < this.#descriptor.assetRecords.length / 128
+          ? {
+              descriptor: this.#descriptor,
+              asset: geometrySlot,
+              hierarchyRelocation: 0,
+              bounds: this.#readiness.traversal
+            }
+          : undefined,
       productGeneration: this.#productGeneration,
       pageCount: this.#descriptor.pageRecords.byteLength / GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE,
       metadata: this.#metadata!,
@@ -1447,8 +1468,12 @@ export class VirtualGeometryResidency {
   async preparePageForUpload(page: GeometryPageProductV1): Promise<void> {
     const prepared = this.#prepareResidentPage(page);
     if (prepared.draw) return;
-    const draw = await prepareResidentDrawPage(this.#descriptor, page.pageId, page.bytes,
-      !this.device.features.has("primitive-index" as GPUFeatureName));
+    const draw = await prepareResidentDrawPage(
+      this.#descriptor,
+      page.pageId,
+      page.bytes,
+      !this.device.features.has("primitive-index" as GPUFeatureName)
+    );
     if (this.#destroyed || page.revision !== this.#descriptor.revision) {
       throw new Error("Resident draw preparation completed for an obsolete owner");
     }
@@ -2058,8 +2083,8 @@ export class VirtualGeometryResidency {
       byteOffset: lease.byteOffset,
       payloadBytes: prepared.rawPayloadBytes,
       productGeneration: this.#productGeneration,
-      flags
-      ,descriptorFirst: clusters.first,
+      flags,
+      descriptorFirst: clusters.first,
       descriptorCount: clusters.count,
       descriptorGeneration: clusters.generation
     });

@@ -1,0 +1,17 @@
+{
+  "revision": "45a1c6c1bb9fd38b3680fd120795ff4c32df68ff",
+  "license": "MIT",
+  "assets": {
+    "local_weather.png": "b84daef855dc5eebcc9b174fe832ba75a98e44b846dde201bce354417cc08031",
+    "local_weather.rgba": "a06c4f30bcc1b8221ef101a763df13a7bfa957dd929073200aa0c2dcdacb3627",
+    "shape.bin": "ef65cf6156894720c00bf572c49e3e254f8899c4b5158246e5a35a1922e2519c",
+    "shape_detail.bin": "c09112199c6e0281b74ff5283c11c2943ae082650b9b67978cf5d59ed2956e4f",
+    "turbulence.png": "ec2b1b0af4a6a6104102b21e58beb300b0a3d334c0281d84fde8c91d322910f9",
+    "turbulence.rgba": "153a1124ac3f30fb0db88a056df5da16afcf5d95b391821f94863c81edafb608"
+  },
+  "weatherSize": [
+    512,
+    512
+  ],
+  "decoded": "PNG unfilter + RGB to RGBA, unchanged 8-bit values"
+}

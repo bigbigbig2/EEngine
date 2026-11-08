@@ -1,3 +1,5 @@
+import { FOG_DENSITY_QUERY_WGSL } from "./fog.js";
+import { transparentReceiverBoundsWgsl } from "./transparent_receiver_bounds.js";
 import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
@@ -57,6 +59,7 @@ export const VSM_RECEIVER_DEMAND_WGSL = /* wgsl */ `
 ${VSM_PAGE_TABLE_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
+${transparentReceiverBoundsWgsl(10)}
 
 struct Camera {
   transform: mat4x4f,
@@ -103,7 +106,9 @@ fn world_from_depth(pixel: vec2u, depth: f32) -> vec3f {
 
 var<private> receiver_light_xy: vec2f;
 fn project_pixel_depth_to_pages(pixel: vec2u, depth: f32) -> vec2u {
-  let world = world_from_depth(pixel, depth);
+  return project_world_to_pages(world_from_depth(pixel, depth));
+}
+fn project_world_to_pages(world:vec3f)->vec2u {
   if (any(world != world) || any(abs(world) > vec3f(3.4028234663852886e38))) {
     return vec2u(VSM_INVALID_SLOT);
   }
@@ -184,7 +189,81 @@ fn main(@builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lane: u32) {
   let pair = receiver_pages(id);
   record_receiver_footprint(id, pair);
+
   publish_receiver_pages(pair, lane);
+}
+${FOG_DENSITY_QUERY_WGSL}
+@compute @workgroup_size(8,8)
+fn media_receivers(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+ let h=fog_header();var pair=vec2u(VSM_INVALID_SLOT);
+ if h.control.w>0u && h.domain.w>0.0 && all(id<h.grid.xyz){
+   let at=h.offsets.z+(id.x+(id.y+id.z*h.grid.y)*h.grid.x)*FOG_CELL_VECTORS;
+   if any(fog_words[at].rgb>vec3f(0.0)){
+     let point=(fog_cell_point(id)-vec3f(0.0,6360000.0,0.0))/h.domain.z;
+     pair=project_world_to_pages(point);record_receiver_footprint(id,pair);
+   }
+ }
+ publish_receiver_pages(pair,lane);
+}
+// Conservative receiver bounds union before allocation. Every live transparent
+// meshlet reads its source AABB; the distance interval includes both clip
+// endpoints and filter expansion. No pixel-depth approximation.
+@group(1) @binding(0) var<storage, read_write> receiver_dispatch: array<u32>;
+@compute @workgroup_size(1)
+fn transparent_prepare() {
+  let count = min(meshlet_work.control.count, arrayLength(&meshlet_work.refs));
+  let groups = (count + 63u) / 64u;
+  receiver_dispatch[0] = min(groups, 65535u);
+  receiver_dispatch[1] = (groups + 65534u) / 65535u;
+  receiver_dispatch[2] = 1u;
+}
+@compute @workgroup_size(64)
+fn transparent_bounds(@builtin(global_invocation_id) id: vec3u) {
+  let slot = id.x + id.y * 65535u * 64u;
+  if slot >= min(meshlet_work.control.count, arrayLength(&meshlet_work.refs)) { return; }
+  let work = meshlet_work.refs[slot];
+  if work.instance_slot >= arrayLength(&instances) { return; }
+  let instance = instances[work.instance_slot];
+  if (instance.flags & 5u) != 5u || eengine_instance_shading_bin_id(instance.flags) < 4u { return; }
+  let bound = transparent_receiver_bounds(work, instance);
+  let transform = constants.light_view * eengine_instance_current_object_to_world(instance);
+  var minimum = vec2f(1e30);
+  var maximum = vec2f(-1e30);
+  for (var corner = 0u; corner < 8u; corner++) {
+    let point = vec3f(select(bound.low.x, bound.high.x, (corner & 1u) != 0u),
+      select(bound.low.y, bound.high.y, (corner & 2u) != 0u),
+      select(bound.low.z, bound.high.z, (corner & 4u) != 0u));
+    let light = (transform * vec4f(point, 1.0)).xy;
+    minimum = min(minimum, light); maximum = max(maximum, light);
+  }
+  let margin = (max(abs(minimum), abs(maximum)) + vec2f(1.0)) * 0.000004;
+  minimum -= margin; maximum += margin;
+  let world_transform = eengine_instance_current_object_to_world(instance);
+  let center = (world_transform * vec4f((bound.low + bound.high) * 0.5, 1.0)).xyz;
+  let half_extent = (bound.high - bound.low) * 0.5;
+  let world_radius = abs(world_transform[0].xyz) * half_extent.x + abs(world_transform[1].xyz) * half_extent.y + abs(world_transform[2].xyz) * half_extent.z;
+  let distance = length(center - constants.selector.xyz);
+  let radius = length(world_radius);
+  let pages = constants.dimensions.w;
+  let first = vsm_select_clip(max(0.0, distance - radius - (distance + radius + 1.0) * 0.000004), constants.clip_origin_extent[0].z,
+    constants.selector.w, constants.control.x, pages);
+  let last = min(constants.control.x - 1u, 1u + vsm_select_clip(distance + radius + (distance + radius + 1.0) * 0.000004,
+    constants.clip_origin_extent[0].z, constants.selector.w, constants.control.x, pages));
+  for (var level = first; level <= last; level++) {
+    let clip = constants.clip_origin_extent[level];
+    let radius = constants.footprint.x * clip.w;
+    let window = vsm_window_minimum(clip, 0u, pages);
+    let lo = max(window, vsm_world_page(minimum - vec2f(radius), clip, 0u, pages));
+    let hi = min(window + vec2i(i32(pages) - 1), vsm_world_page(maximum + vec2f(radius), clip, 0u, pages));
+    for (var y = lo.y; y <= hi.y; y++) {
+      for (var x = lo.x; x <= hi.x; x++) {
+        let page = vsm_world_page_entry_index(level, 0u, vec2i(x, y), pages);
+        mark_requested_page(page);
+        // Saturating benefit avoids wrap from repeated bounds on huge meshes.
+        atomicMax(&receiver_priority[page], 1u);
+      }
+    }
+  }
 }
 @compute @workgroup_size(64)
 fn mark_coarse(@builtin(global_invocation_id) id: vec3u) {

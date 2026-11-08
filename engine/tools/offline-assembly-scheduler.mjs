@@ -1,8 +1,9 @@
 import os from "node:os";
 
 /** Total commit allowance, sampled before the job owns Native allocations. */
-export function offlineMemoryBudget(requested, memory = os) {
-  return Math.max(0, Math.min(requested, Math.floor(memory.freemem() - memory.totalmem() * 0.18)));
+export function offlineMemoryBudget(requested, memory = os, systemReserveBytes = Math.floor(memory.totalmem() * 0.18)) {
+  if (!Number.isSafeInteger(systemReserveBytes) || systemReserveBytes < 0) throw new Error("Invalid assembly system memory reserve");
+  return Math.max(0, Math.min(requested, Math.floor(memory.freemem() - systemReserveBytes)));
 }
 
 /** Ordered results; compute credits may return before bounded output settlement. */
@@ -23,7 +24,8 @@ export async function scheduleOfflineAssembly(items, options, build) {
   )
     throw new Error("Invalid assembly concurrency/memory budget");
   const memory = options.memory ?? os;
-  const commitBudget = offlineMemoryBudget(memoryBudget, memory);
+  const reserve = options.systemReserveBytes ?? Math.floor(memory.totalmem() * 0.18);
+  const commitBudget = offlineMemoryBudget(memoryBudget, memory, reserve);
   const queue = items.map((item, index) => ({
     item,
     index,
@@ -74,7 +76,7 @@ export async function scheduleOfflineAssembly(items, options, build) {
         computing < concurrency &&
         active.size < outputTasks &&
         queue.length &&
-        memory.freemem() >= memory.totalmem() * 0.18
+        memory.freemem() >= reserve
       ) {
         // Real-time free already includes active resident pages. Charge complete
         // reservations against the initial total allowance, never against it twice.

@@ -1,42 +1,90 @@
 import type { MetricDescriptor } from "./MetricCatalog.js";
 
 const FACTS = [
+  ["fog.cells","FogView","cell","Encoded complex media grid cells; simple height is zero"],
+  ["fog.bytes","FogView","byte","Encoded view media records and current coefficient/source bytes"],
+  [
+    "transparency.routes",
+    "NativeTransparency",
+    "program",
+    "Unique native forward program and physical binding routes",
+  ],
+  [
+    "transparency.indirectDraws",
+    "NativeTransparency",
+    "draw",
+    "Encoded indirect commands including empty buckets",
+  ],
+  [
+    "transparency.attachmentBytes",
+    "NativeTransparency",
+    "byte",
+    "FP32 accumulation plus Reveal logical image bytes",
+  ],
   [
     "surface.programRoutes",
     "NativeSurface",
     "program",
-    "Prepared native program routes, not material instances or executed GPU lanes"
+    "Prepared native program routes, not material instances or executed GPU lanes",
   ],
   [
     "surface.dispatchCommands",
     "NativeSurface",
     "dispatch",
-    "Encoded native shading dispatch commands across actual program bins, including zero-work indirect commands"
+    "Encoded native shading dispatch commands across actual program bins, including zero-work indirect commands",
   ],
   [
     "lighting.admittedLocalLights",
     "LocalLightWorkGenerator",
     "light",
-    "Published point/spot IDs admitted to this encoded work product, not visible lights or shading evaluations"
+    "Published point/spot IDs admitted to this encoded work product, not visible lights or shading evaluations",
   ],
   [
     "gi.queryRevision",
     "SurfelGiRenderer",
     "revision",
-    "Exact query-scene revision used by the encoded Surfel GI frame"
+    "Exact query-scene revision used by the encoded Surfel GI frame",
   ],
   [
     "gi.historyInputValid",
     "SurfelGiRenderer",
     "boolean",
-    "Input previous-valid flag of the encoded Surfel GI frame, not a GPU cache hit ratio"
+    "Input previous-valid flag of the encoded Surfel GI frame, not a GPU cache hit ratio",
   ],
   [
     "temporal.historyInputValid",
     "NativeTemporalSeed",
     "boolean",
-    "Input identity-history validity after complete frame encoding, not per-pixel acceptance"
-  ]
+    "Input identity-history validity after complete frame encoding, not per-pixel acceptance",
+  ],
+  ["weather.gridPixels", "CloudView", "pixel", "Encoded half-grid pixels summed over views"],
+  ["weather.historyValid", "CloudTemporal", "boolean", "Last encoded view global history validity"],
+  [
+    "weather.historyResetMask",
+    "CloudTemporal",
+    "bits",
+    "Invalid bits: 1 uninitialized, 2 renderer reset, 4 key changed, 8 backwards time, 16 gap > 0.5s",
+  ],
+  ["weather.time", "CloudTemporal", "second", "Last encoded view sampled weather time"],
+  ["weather.solarUpdated", "CloudResources", "boolean", "Last solar selection generated a new product"],
+  [
+    "weather.iblStage",
+    "PhysicalSkyIblResources",
+    "stage",
+    "Last cloud IBL stage: -2 reuse, -1 bootstrap all, 0..5 stage, 6 urgent completion",
+  ],
+  [
+    "weather.iblAge",
+    "PhysicalSkyIblResources",
+    "second",
+    "Selected published cloud IBL age in weather seconds",
+  ],
+  [
+    "weather.iblPublishPending",
+    "PhysicalSkyIblResources",
+    "boolean",
+    "Complete IBL publication staged; effective only on submit",
+  ],
 ] as const;
 
 export const WORK_FACTS: readonly MetricDescriptor[] = FACTS.map(([id, owner, unit, definition]) => ({
@@ -50,5 +98,5 @@ export const WORK_FACTS: readonly MetricDescriptor[] = FACTS.map(([id, owner, un
   origin: "cpu",
   scalar: "f64",
   aggregation: "last",
-  semanticVersion: 1
+  semanticVersion: 1,
 }));

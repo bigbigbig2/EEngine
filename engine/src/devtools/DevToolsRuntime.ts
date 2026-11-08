@@ -391,7 +391,8 @@ export class DevToolsRuntime {
     scopeId: number,
     parentTimingIndex: number | null = null,
     passId: number | null = null,
-    occurrence = 0
+    occurrence = 0,
+    topologyId?: number | null,
   ): AsyncSampleTicket | null {
     this.assertFrame(frame);
     if (this.catalog.scope(scopeId).domain !== "cpu") {
@@ -402,7 +403,7 @@ export class DevToolsRuntime {
     const timing: TimingRequest = {
       scopeId,
       occurrence,
-      topologyId: passId === null ? null : context.topologyId,
+      topologyId: passId === null ? null : (topologyId ?? context.topologyId),
       passId,
       parentTimingIndex,
       clockDomain: "performance.now-ms",
@@ -1238,10 +1239,7 @@ export class DevToolsRuntime {
     this.assertFrame(frame);
     if (timing.passId !== null) {
       const topology = timing.topologyId === null ? undefined : this.topologies.get(timing.topologyId);
-      if (
-        !topology?.passes.some((pass) => pass.id === timing.passId) ||
-        this.store!.getContext(frame)!.topologyId !== timing.topologyId
-      ) {
+      if (!topology?.passes.some((pass) => pass.id === timing.passId)) {
         throw new Error("Invalid physical pass parent");
       }
     } else if (timing.topologyId !== null) {

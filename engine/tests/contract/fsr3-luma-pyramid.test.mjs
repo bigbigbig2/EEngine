@@ -10,7 +10,7 @@ test("1080p luma retains depth and the fp16 boundary with six executable stages"
     createBindGroupLayout: () => ({}),
     createShaderModule: () => ({}),
     createPipelineLayout: () => ({}),
-    createComputePipeline: () => ({}),
+    createComputePipeline: () => ({})
   };
   const owner = new Fsr3LumaPyramidPass(device);
   const graph = new FrameGraph("luma products");
@@ -22,7 +22,7 @@ test("1080p luma retains depth and the fp16 boundary with six executable stages"
     previousFrameInfo: imported("previous"),
     currentFrameInfo: imported("current"),
     width: 1920,
-    height: 1080,
+    height: 1080
   });
   const consumer = graph.add("consume", {}, () => {});
   consumer.read(products.frameInfo);
@@ -35,4 +35,31 @@ test("1080p luma retains depth and the fp16 boundary with six executable stages"
   const depth = graph.getDescriptor(products.farthestDepthMip1);
   assert.equal(depth.width, 960);
   assert.equal(depth.height, 540);
+});
+
+test("unconfigured 1x1 View can prepare shared programs while execution retains its 2x2 minimum", async () => {
+  const device = {
+    lost: new Promise(() => {}),
+    createBindGroupLayout: () => ({}),
+    createShaderModule: () => ({}),
+    createPipelineLayout: () => ({}),
+    createComputePipelineAsync: async () => ({})
+  };
+  const owner = new Fsr3LumaPyramidPass(device);
+  await owner.preparePipelines(1, 1);
+  const graph = new FrameGraph("single-pixel luma");
+  const imported = (name) => graph.import_resource(name, { kind: "imported" }, {});
+  assert.throws(
+    () =>
+      owner.addToGraph(graph, {
+        currentLuma: imported("luma"),
+        farthestDepth: imported("depth"),
+        constants: imported("constants"),
+        previousFrameInfo: imported("previous"),
+        currentFrameInfo: imported("current"),
+        width: 1,
+        height: 1
+      }),
+    /requires at least 2x2/
+  );
 });

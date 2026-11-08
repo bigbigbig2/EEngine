@@ -72,3 +72,79 @@ export function nativeScopeSummary(
     )
   };
 }
+
+/** Cold same-clock interval accounting. Diagnostic spans never enter production totals. */
+export function gpuFrameIntervals(catalog: Pick<DevToolsRuntime["catalog"], "scope">, frame: CapturedFrame) {
+  const gpu = frame.timings.filter((t) => catalog.scope(t.scopeId).domain === "gpu");
+  const command = gpu.find(
+    (t) => t.scopeId === 227 && t.status === "available" && t.rawStartNs !== null && t.rawEndNs !== null,
+  );
+  const domain =
+    command?.clockDomain ?? gpu.find((t) => t.status === "available" && t.rawStartNs !== null)?.clockDomain;
+  const available = gpu.filter(
+    (t) =>
+      t.status === "available" && t.rawStartNs !== null && t.rawEndNs !== null && t.clockDomain === domain,
+  );
+  const origin = command
+    ? BigInt(command.rawStartNs!)
+    : available.reduce<bigint | null>(
+        (low, t) => (low === null || BigInt(t.rawStartNs!) < low ? BigInt(t.rawStartNs!) : low),
+        null,
+      );
+  const end = command
+    ? BigInt(command.rawEndNs!)
+    : available.reduce<bigint | null>(
+        (high, t) => (high === null || BigInt(t.rawEndNs!) > high ? BigInt(t.rawEndNs!) : high),
+        null,
+      );
+  const intervals = available.map((timing) => ({
+    timing,
+    startMs: Number(BigInt(timing.rawStartNs!) - origin!) * 1e-6,
+    endMs: Number(BigInt(timing.rawEndNs!) - origin!) * 1e-6,
+    production: catalog.scope(timing.scopeId).role === "production",
+  }));
+  const span = origin !== null && end !== null ? Number(end - origin) * 1e-6 : null;
+  const production = intervals.filter((i) => i.production).sort((a, b) => a.startMs - b.startMs);
+  let covered = 0;
+  let right = 0;
+  let sum = 0;
+  let outside = false;
+  for (const i of production) {
+    const start = Math.max(0, i.startMs);
+    const finish = Math.min(span ?? i.endMs, i.endMs);
+    outside ||= i.startMs < 0 || (span !== null && i.endMs > span) || i.endMs < i.startMs;
+    covered += Math.max(0, finish - Math.max(start, right));
+    right = Math.max(right, finish);
+    sum += Math.max(0, i.endMs - i.startMs);
+  }
+  const missing = gpu.filter(
+    (t) =>
+      catalog.scope(t.scopeId).role === "production" &&
+      (t.status !== "available" || t.rawStartNs === null || t.rawEndNs === null),
+  ).length;
+  const mixedClocks =
+    available.length !==
+    gpu.filter((t) => t.status === "available" && t.rawStartNs !== null && t.rawEndNs !== null).length;
+  const complete =
+    frame.finalization === "complete" &&
+    frame.outcome === "submitted" &&
+    !!command &&
+    production.length > 0 &&
+    missing === 0 &&
+    !outside &&
+    !mixedClocks &&
+    frame.incompleteReasons.length === 0;
+  return {
+    intervals,
+    clockDomain: domain ?? null,
+    commandMs: command ? span : null,
+    observedSpanMs: span,
+    productionUnionMs: covered,
+    unattributedMs: command && !outside && !mixedClocks ? Math.max(0, span! - covered) : null,
+    overlapMs: Math.max(0, sum - covered),
+    missing,
+    mixedClocks,
+    outside,
+    complete,
+  };
+}

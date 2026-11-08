@@ -1,3 +1,6 @@
+import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
+import { FOG_GRID_PIXEL_SIZE, FOG_DEPTH_SLICES } from "../../shaders/fog.js";
+import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import { VSM_COMPACT_DEMAND_WORDS_WGSL } from "../../shaders/vsm_admission.js";
 import { VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
@@ -32,6 +35,11 @@ import { VSM_DEFAULT_SETTINGS, VSM_DEBUG_VIEWS, effectiveVsmFilterMode } from ".
 import { VSM_FILTER_MODES, VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
 
 export interface VsmReceiverDemandInputs {
+  readonly media?: ResourceId;
+  readonly transparentCapacity?: number;
+  readonly transparentExecution?: ViewGeometryExecution;
+  readonly transparentGeometry?: NativeSurfaceGeometry;
+  readonly transparentResources?: readonly ResourceId[];
   readonly width: number;
   readonly height: number;
   readonly camera: ResourceId;
@@ -145,15 +153,22 @@ export class VsmReceiverDemandPass {
   async preparePipelines(): Promise<void> {
     await Promise.all([
       this.pipeline.prepare(),
+      this.mediaPipeline.prepare(),
       this.coarsePipeline.prepare(),
+      this.transparentPipeline.prepare(),
+      this.transparentPrepare.prepare(),
       this.resetPipeline.prepare(),
       this.compactPipeline.prepare()
     ]);
   }
 
+  private readonly mediaPipeline: PreparedComputePipeline;
   private readonly constants: GPUBuffer;
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedComputePipeline;
+  private readonly transparentPrepare: PreparedComputePipeline;
+  private readonly transparentLayout: GPUBindGroupLayout;
+  private readonly transparentPipeline: PreparedComputePipeline;
   private readonly coarsePipeline: PreparedComputePipeline;
   private readonly resetPipeline: PreparedComputePipeline;
   private readonly compactPipeline: PreparedComputePipeline;
@@ -198,6 +213,54 @@ export class VsmReceiverDemandPass {
           code: this.demandDiagnostics ? vsmReceiverDemandDiagnosticWgsl() : VSM_RECEIVER_DEMAND_WGSL
         }),
         entryPoint: "main"
+      }
+    });
+    this.mediaPipeline = new PreparedComputePipeline(device, {
+      layout: "auto",
+      compute: {
+        module: device.createShaderModule({ code: VSM_RECEIVER_DEMAND_WGSL }),
+        entryPoint: "media_receivers"
+      }
+    });
+    this.transparentPrepare = new PreparedComputePipeline(device, {
+      label: "VSM/transparent actual count",
+      layout: "auto",
+      compute: {
+        module: device.createShaderModule({ code: VSM_RECEIVER_DEMAND_WGSL }),
+        entryPoint: "transparent_prepare"
+      }
+    });
+    this.transparentLayout = device.createBindGroupLayout({
+      entries: [
+        ...[0, 3].map(
+          (binding): GPUBindGroupLayoutEntry => ({
+            binding,
+            visibility: 4,
+            buffer: { type: "uniform" }
+          })
+        ),
+        ...[4, 8, 9].map(
+          (binding): GPUBindGroupLayoutEntry => ({
+            binding,
+            visibility: 4,
+            buffer: { type: "storage" }
+          })
+        ),
+        ...[5, 6, 10].map(
+          (binding): GPUBindGroupLayoutEntry => ({
+            binding,
+            visibility: 4,
+            buffer: { type: "read-only-storage" }
+          })
+        )
+      ]
+    });
+    this.transparentPipeline = new PreparedComputePipeline(device, {
+      label: "VSM/transparent receiver bounds",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.transparentLayout] }),
+      compute: {
+        module: device.createShaderModule({ code: VSM_RECEIVER_DEMAND_WGSL }),
+        entryPoint: "transparent_bounds"
       }
     });
     this.compactConstants = device.createBuffer({
@@ -382,15 +445,95 @@ export class VsmReceiverDemandPass {
             : [{ binding: 7, resource: { buffer: resources.get(diagnostic) as GPUBuffer } }])
         ]
       });
-      const pass = beginNativeComputePass(command, 209, { label: "VSM/receiver demand" });
+      let pass = beginNativeComputePass(command, 209, { label: "VSM/receiver demand" });
       pass.setPipeline(this.pipeline.requirePrepared());
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(...vsmReceiverDispatch(input.width, input.height));
+      pass.end();
+      if (input.transparentExecution) {
+        const execution = input.transparentExecution;
+        const geometry = input.transparentGeometry!;
+        const dispatch = command.allocateTransientBuffer(
+          GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+          16
+        );
+        execution.selectBatches(command, () => {
+          const preparePipeline = this.transparentPrepare.requirePrepared();
+          const prepare = beginNativeComputePass(command, 209, { label: "VSM/transparent window count" });
+          prepare.setPipeline(preparePipeline);
+          prepare.setBindGroup(
+            0,
+            this.bindGroups.create(this.device, {
+              layout: preparePipeline.getBindGroupLayout(0),
+              entries: [{ binding: 5, resource: { buffer: geometry.completion } }]
+            })
+          );
+          prepare.setBindGroup(
+            1,
+            this.bindGroups.create(this.device, {
+              layout: preparePipeline.getBindGroupLayout(1),
+              entries: [{ binding: 0, resource: { buffer: dispatch } }]
+            })
+          );
+          prepare.dispatchWorkgroups(1);
+          prepare.end();
+          const receiver = beginNativeComputePass(command, 209, { label: "VSM/transparent receiver window" });
+          receiver.setPipeline(this.transparentPipeline.requirePrepared());
+          receiver.setBindGroup(
+            0,
+            this.bindGroups.create(this.device, {
+              layout: this.transparentLayout,
+              entries: [
+                { binding: 0, resource: { buffer: resources.get(input.camera) as GPUBuffer } },
+                { binding: 3, resource: { buffer: resources.get(currentConstants) as GPUBuffer } },
+                { binding: 4, resource: { buffer: demandBuffer } },
+                { binding: 5, resource: { buffer: geometry.completion } },
+                { binding: 6, resource: { buffer: resources.get(input.instances) as GPUBuffer } },
+                { binding: 8, resource: { buffer: priorityBuffer } },
+                { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
+                { binding: 10, resource: { buffer: geometry.residentClusters } }
+              ]
+            })
+          );
+          receiver.dispatchWorkgroupsIndirect(dispatch, 0);
+          receiver.end();
+        });
+      }
+      pass = beginNativeComputePass(command, 209, { label: "VSM/media and coarse demand" });
+      if (input.media !== undefined) {
+        const media = this.mediaPipeline.requirePrepared();
+        pass.setPipeline(media);
+        pass.setBindGroup(
+          0,
+          this.bindGroups.create(this.device, {
+            layout: media.getBindGroupLayout(0),
+            entries: [
+              { binding: 3, resource: { buffer: resources.get(currentConstants) as GPUBuffer } },
+              { binding: 4, resource: { buffer: demandBuffer } },
+              { binding: 8, resource: { buffer: priorityBuffer } },
+              { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
+              { binding: 34, resource: { buffer: resources.get(input.media) as GPUBuffer } }
+            ]
+          })
+        );
+        pass.dispatchWorkgroups(
+          Math.ceil(input.width / FOG_GRID_PIXEL_SIZE / 8),
+          Math.ceil(input.height / FOG_GRID_PIXEL_SIZE / 8),
+          FOG_DEPTH_SLICES
+        );
+      }
+      pass.setBindGroup(0, group);
       pass.setPipeline(this.coarsePipeline.requirePrepared());
       pass.dispatchWorkgroups(profile.clipLevels);
       pass.end();
       this.compactWords[6] = profile.virtualEntryCount;
-      command.writeBuffer(this.compactConstants, 0, this.compactWords.buffer, 0, this.compactWords.byteLength);
+      command.writeBuffer(
+        this.compactConstants,
+        0,
+        this.compactWords.buffer,
+        0,
+        this.compactWords.byteLength
+      );
       const compact = beginNativeComputePass(command, 209, { label: "VSM/compact active demand" });
       const pipeline = this.compactPipeline.requirePrepared();
       compact.setPipeline(pipeline);
@@ -413,6 +556,12 @@ export class VsmReceiverDemandPass {
     produce.read(input.visibilityKey);
     produce.read(input.meshletWork);
     produce.read(input.instances);
+    if (input.media !== undefined) {
+      produce.read(input.media);
+    }
+    for (const resource of input.transparentResources ?? []) {
+      produce.read(resource);
+    }
     produce.write(activeWords);
     produce.write(admitted);
     const producedDemand = produce.write(demand);

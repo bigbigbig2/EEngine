@@ -20,7 +20,10 @@ export class PreparedComputePipeline {
       return Promise.resolve();
     }
     return (this.pending ??= this.queue
-      .run(() => this.device.createComputePipelineAsync(this.descriptor))
+      .run(
+        () => this.device.createComputePipelineAsync(this.descriptor),
+        this.descriptor.label ?? this.descriptor.compute.entryPoint ?? "compute"
+      )
       .then((pipeline) => {
         this.queue.assertAlive();
         this.pipeline = pipeline;
@@ -74,7 +77,10 @@ export class PreparedRenderPipeline {
       return Promise.resolve();
     }
     return (this.pending ??= this.queue
-      .run(() => this.device.createRenderPipelineAsync(this.descriptor))
+      .run(
+        () => this.device.createRenderPipelineAsync(this.descriptor),
+        this.descriptor.label ?? this.descriptor.vertex.entryPoint ?? "render"
+      )
       .then((pipeline) => {
         this.queue.assertAlive();
         this.pipeline = pipeline;

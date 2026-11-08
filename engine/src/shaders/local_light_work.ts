@@ -1,3 +1,8 @@
+import { FOG_DENSITY_QUERY_WGSL } from "./fog.js";
+import { transparentReceiverBoundsWgsl } from "./transparent_receiver_bounds.js";
+import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
+import { VIEW_GEOMETRY_WGSL } from "../gpu/ViewGeometryAbi.js";
 import {
   LIGHT_DATABASE_READ_CHUNK,
   POINT_LIGHT_DESCRIPTOR,
@@ -6,6 +11,77 @@ import {
 import { LOCAL_LIGHT_TYPES_WGSL } from "../gpu/GpuLocalLightWorkAbi.js";
 
 /** Portable count/scan/scatter. No subgroup, private light array or global reservation loop. */
+export const LOCAL_LIGHT_TRANSPARENT_OCCUPANCY_WGSL = /* wgsl */ `
+${LOCAL_LIGHT_TYPES_WGSL}
+${GPU_INSTANCE_RECORD_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
+${VIEW_GEOMETRY_WGSL}
+${transparentReceiverBoundsWgsl(5)}
+struct WorkSettings {
+  bounds: u32, task_counts: u32, task_prefix: u32, counts: u32,
+  cursors: u32, occupancy: u32, indirect_width: u32, reserved: u32,
+}
+@group(0) @binding(0) var<uniform> parameters: LocalLightParameters;
+@group(0) @binding(1) var<uniform> settings: WorkSettings;
+@group(0) @binding(2) var<storage, read> work: ViewClusterQueueRead;
+@group(0) @binding(3) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
+@group(0) @binding(4) var<storage, read_write> scratch: array<atomic<u32>>;
+@group(1) @binding(0) var<storage, read_write> receiver_dispatch: array<u32>;
+@compute @workgroup_size(1)
+fn transparent_prepare() {
+  let count = min(work.control.count, arrayLength(&work.refs));
+  let groups = (count + 63u) / 64u;
+  receiver_dispatch[0] = min(groups, 65535u);
+  receiver_dispatch[1] = (groups + 65534u) / 65535u;
+  receiver_dispatch[2] = 1u;
+}
+@compute @workgroup_size(64)
+fn transparent_occupancy(@builtin(global_invocation_id) id: vec3u) {
+  let slot = id.x + id.y * 65535u * 64u;
+  if slot >= min(work.control.count, arrayLength(&work.refs)) { return; }
+  let record = work.refs[slot];
+  if record.instance_slot >= arrayLength(&instances) { return; }
+  let instance = instances[record.instance_slot];
+  if instance.generation != work.control.generation { return; }
+  let transform = eengine_instance_current_object_to_world(instance.source);
+  let bound = transparent_receiver_bounds(record, instance.source);
+  let local_center = (bound.low + bound.high) * 0.5;
+  let local_radius = length((bound.high - bound.low) * 0.5);
+  let center = (parameters.view * transform * vec4f(local_center, 1.0)).xyz;
+  // Frobenius bound remains conservative under shear/nonuniform scale.
+  let transformed_radius = local_radius * sqrt(dot(transform[0].xyz, transform[0].xyz) +
+    dot(transform[1].xyz, transform[1].xyz) + dot(transform[2].xyz, transform[2].xyz));
+  let radius = transformed_radius + (length(center) + transformed_radius + 1.0) * 0.000004;
+  let distance = -center.z;
+  if distance + radius <= 0.0 { return; }
+  var lo = vec2u(0u);
+  var hi = parameters.grid.zw;
+  if distance - radius > parameters.depth.x {
+    var minimum = vec2f(1e30);
+    var maximum = vec2f(-1e30);
+    for (var corner = 0u; corner < 8u; corner++) {
+      let signs = vec3f(select(-1.0, 1.0, (corner & 1u) != 0u),
+        select(-1.0, 1.0, (corner & 2u) != 0u), select(-1.0, 1.0, (corner & 4u) != 0u));
+      let point = center + signs * radius;
+      let ndc = point.xy * parameters.projection.xy / -point.z + parameters.projection.zw;
+      minimum = min(minimum, ndc); maximum = max(maximum, ndc);
+    }
+    let lower = (vec2f(minimum.x, -maximum.y) * 0.5 + 0.5) * vec2f(parameters.grid.xy) - 1.0;
+    let upper = (vec2f(maximum.x, -minimum.y) * 0.5 + 0.5) * vec2f(parameters.grid.xy) + 1.0;
+    lo = vec2u(clamp(floor(lower / 32.0), vec2f(0.0), vec2f(parameters.grid.zw)));
+    hi = vec2u(clamp(floor(upper / 32.0) + 1.0, vec2f(0.0), vec2f(parameters.grid.zw)));
+  }
+  let first = local_light_slice(max(0.0, distance - radius), parameters);
+  let last = local_light_slice(distance + radius, parameters);
+  let mask = ((1u << (last - first + 1u)) - 1u) << first;
+  for (var y = lo.y; y < hi.y; y++) {
+    for (var x = lo.x; x < hi.x; x++) {
+      atomicOr(&scratch[settings.occupancy + x + y * parameters.grid.z], mask);
+    }
+  }
+}
+`;
+
 export const LOCAL_LIGHT_WORK_WGSL = /* wgsl */ `
 ${LOCAL_LIGHT_TYPES_WGSL}
 fn saturate(value: f32) -> f32 {
@@ -355,5 +431,24 @@ fn add(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) group: v
   if id.x < parameters.count {
     words[parameters.destination + id.x] += words[parameters.source + group.x];
   }
+}
+`;
+
+/** Light-independent current fog cells extend the same occupancy bitfield. */
+export const LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL = `
+${LOCAL_LIGHT_TYPES_WGSL}
+${FOG_DENSITY_QUERY_WGSL}
+@group(0) @binding(0) var<uniform> parameters:LocalLightParameters;
+@group(0) @binding(1) var<uniform> settings:array<vec4u,2>;
+@group(0) @binding(2) var<storage,read_write> scratch:array<atomic<u32>>;
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id:vec3u){
+ let h=fog_header();if h.control.w==0u || any(id>=h.grid.xyz){return;}
+ let at=h.offsets.z+(id.x+(id.y+id.z*h.grid.y)*h.grid.x)*FOG_CELL_VECTORS;
+ if all(fog_words[at].rgb==vec3f(0.0)){return;}
+ let point=(fog_cell_point(id)-vec3f(0.0,6360000.0,0.0))/h.domain.z;
+ let depth=-(parameters.view*vec4f(point,1.0)).z;
+ let pixel=min(vec2u((vec2f(id.xy)+.5)/vec2f(h.grid.xy)*vec2f(parameters.grid.xy)),parameters.grid.xy-1u);
+ let tile=pixel/32u;let slice=local_light_slice(depth,parameters);
+ atomicOr(&scratch[settings[1].y+tile.x+tile.y*parameters.grid.z],1u<<slice);
 }
 `;

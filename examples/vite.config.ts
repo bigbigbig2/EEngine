@@ -1,3 +1,4 @@
+import { localCookedAssets } from "./lib/local-assets-plugin.mjs";
 // @ts-expect-error Shared build tooling is plain ESM.
 import { imageWorkerAssets } from "../engine/tools/image-worker-assets-plugin.mjs";
 import { imageKernelsPlugin } from "./shared/image-kernels-plugin";
@@ -37,7 +38,7 @@ function collectExamplePages(directory: string): Record<string, string> {
 export default defineConfig({
   root: examplesRoot,
   worker: { format: "es", plugins: () => [imageWorkerAssets()] },
-  plugins: [zorahAssets(), sponzaAssets(examplesRoot), imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), dungeonLocalModel(examplesRoot)],
+  plugins: [localCookedAssets(examplesRoot, ["weather"]), zorahAssets(), sponzaAssets(examplesRoot), imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), dungeonLocalModel(examplesRoot)],
   server: {
     port: 5173,
     headers: {

@@ -129,10 +129,10 @@ export interface Fsr3LumaPyramidOutput {
 
 export class Fsr3LumaPyramidPass {
   async preparePipelines(width: number, height: number): Promise<void> {
-    const mipCount = Math.min(12, Math.ceil(Math.log2(Math.max(width, height))));
+    const mipCount = Math.max(1, Math.min(12, Math.ceil(Math.log2(Math.max(width, height)))));
     const sourceLevels = Math.min(mipCount, 4);
     const stages = [this.source[sourceLevels - 1]!, this.frameInfo];
-    for (let nextMip = sourceLevels; nextMip < mipCount;) {
+    for (let nextMip = sourceLevels; nextMip < mipCount; ) {
       const levels = Math.min(4, mipCount - nextMip, nextMip <= 5 ? 6 - nextMip : 4);
       const mip = nextMip + levels - 1;
       nextMip += levels;
@@ -154,17 +154,17 @@ export class Fsr3LumaPyramidPass {
     const texture = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: GPUShaderStage.COMPUTE,
-      texture: { sampleType: "unfilterable-float" },
+      texture: { sampleType: "unfilterable-float" }
     });
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: GPUShaderStage.COMPUTE,
-      buffer: { type: "uniform" },
+      buffer: { type: "uniform" }
     });
     const storage = (binding: number, format: GPUTextureFormat): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: GPUShaderStage.COMPUTE,
-      storageTexture: { access: "write-only", format },
+      storageTexture: { access: "write-only", format }
     });
     const make = (label: string, code: string, entries: GPUBindGroupLayoutEntry[]): PipelinePair => {
       const layout = device.createBindGroupLayout({ label, entries });
@@ -174,8 +174,8 @@ export class Fsr3LumaPyramidPass {
         pipeline: new PreparedComputePipeline(device, {
           label,
           layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-          compute: { module, entryPoint: "main" },
-        }),
+          compute: { module, entryPoint: "main" }
+        })
       };
     };
     this.source = Array.from({ length: 4 }, (_, index) => ({
@@ -184,26 +184,26 @@ export class Fsr3LumaPyramidPass {
         texture(1),
         uniform(2),
         storage(3, "rgba32float"),
-        storage(4, "r16float"),
+        storage(4, "r16float")
       ]),
-      outputSide: 8 >> index,
+      outputSide: 8 >> index
     }));
     this.reduceF32 = Array.from({ length: 4 }, (_, index) => ({
       ...make(`FSR3 Luma SPD f32/${index + 1} levels`, reductionWgsl(false, index + 1), [
         texture(0),
-        storage(1, "rgba32float"),
+        storage(1, "rgba32float")
       ]),
-      outputSide: 8 >> index,
+      outputSide: 8 >> index
     }));
     this.quantize = make("FSR3 Luma SPD mip5 quantize", QUANTIZE_MIP5_WGSL, [
       texture(0),
-      storage(1, "rg16float"),
+      storage(1, "rg16float")
     ]);
     this.frameInfo = make("FSR3 Luma SPD frame info", FRAME_INFO_WGSL, [
       texture(0),
       texture(1),
       uniform(2),
-      storage(3, "rgba32float"),
+      storage(3, "rgba32float")
     ]);
   }
 
@@ -217,11 +217,11 @@ export class Fsr3LumaPyramidPass {
       currentFrameInfo: ResourceId;
       width: number;
       height: number;
-    },
+    }
   ): Fsr3LumaPyramidOutput {
     if (input.width < 2 || input.height < 2)
       throw new RangeError("FSR3 SPD requires at least 2x2 render size");
-    const mipCount = Math.min(12, Math.ceil(Math.log2(Math.max(input.width, input.height))));
+    const mipCount = Math.max(1, Math.min(12, Math.ceil(Math.log2(Math.max(input.width, input.height)))));
     let width = Math.ceil(input.width / 2);
     let height = Math.ceil(input.height / 2);
     const sourceWidth = width;
@@ -242,10 +242,10 @@ export class Fsr3LumaPyramidPass {
           resolveTextureView(resources.get(data.farthestDepth)),
           { buffer: resources.get(data.constants) as GPUBuffer },
           resolveTextureView(resources.get(firstMip)),
-          resolveTextureView(resources.get(farthestDepthMip1)),
+          resolveTextureView(resources.get(farthestDepthMip1))
         ],
         firstWidth,
-        firstHeight,
+        firstHeight
       );
     });
     const firstMip = this.createTexture(
@@ -253,14 +253,14 @@ export class Fsr3LumaPyramidPass {
       `FSR3/luma SPD mip${sourceLevels - 1}`,
       width,
       height,
-      "rgba32float",
+      "rgba32float"
     );
     const farthestDepthMip1 = this.createTexture(
       source,
       "FSR3/farthest depth mip1",
       sourceWidth,
       sourceHeight,
-      "r16float",
+      "r16float"
     );
     source.read(input.currentLuma);
     source.read(input.farthestDepth);
@@ -284,7 +284,7 @@ export class Fsr3LumaPyramidPass {
           context.encoder as GPUCommandContext,
           [resolveTextureView(resources.get(data.from)), resolveTextureView(resources.get(target))],
           targetWidth,
-          targetHeight,
+          targetHeight
         );
       });
       const target = this.createTexture(builder, `FSR3/luma SPD mip${mip}`, width, height, "rgba32float");
@@ -301,9 +301,9 @@ export class Fsr3LumaPyramidPass {
               context.encoder as GPUCommandContext,
               [resolveTextureView(resources.get(data.from)), resolveTextureView(resources.get(halfMip))],
               targetWidth,
-              targetHeight,
+              targetHeight
             );
-          },
+          }
         );
         const halfMip = this.createTexture(quantize, "FSR3/luma SPD mip5 fp16", width, height, "rg16float");
         quantize.read(quantizeSource);
@@ -322,12 +322,12 @@ export class Fsr3LumaPyramidPass {
             resolveTextureView(resources.get(data.finalMip)),
             resolveTextureView(resources.get(data.previousFrameInfo)),
             { buffer: resources.get(data.constants) as GPUBuffer },
-            resolveTextureView(resources.get(data.currentFrameInfo)),
+            resolveTextureView(resources.get(data.currentFrameInfo))
           ],
           1,
-          1,
+          1
         );
-      },
+      }
     );
     finish.read(finalMip);
     finish.read(input.previousFrameInfo);
@@ -341,14 +341,14 @@ export class Fsr3LumaPyramidPass {
     label: string,
     width: number,
     height: number,
-    format: GPUTextureFormat,
+    format: GPUTextureFormat
   ): ResourceId {
     return builder.create(label, {
       kind: "transient_texture",
       width,
       height,
       format,
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
     });
   }
 
@@ -357,11 +357,11 @@ export class Fsr3LumaPyramidPass {
     command: GPUCommandContext,
     resources: GPUBindingResource[],
     width: number,
-    height: number,
+    height: number
   ): void {
     const bind = this.bindGroups.create(this.device, {
       layout: pair.layout,
-      entries: resources.map((resource, binding) => ({ binding, resource })),
+      entries: resources.map((resource, binding) => ({ binding, resource }))
     });
     const pass = beginNativeComputePass(command, 174, { label: "FSR3 Luma SPD" });
     pass.setPipeline(pair.pipeline.requirePrepared());

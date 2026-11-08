@@ -376,6 +376,7 @@ try {
   page = launched.page;
   chromeProcess = launched;
   page.on("console", (message) => {
+    if (message.text().startsWith("oracle-progress ")) process.stderr.write(message.text()+"\n");
     if (consoleLines.length < 2000) consoleLines.push({ type: message.type(), text: message.text() });
     if (options.verbose) process.stderr.write(`[browser ${message.type()}] ${message.text()}\n`);
   });

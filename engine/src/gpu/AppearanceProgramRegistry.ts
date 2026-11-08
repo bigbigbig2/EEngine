@@ -22,8 +22,32 @@ export interface AppearanceProgramLease {
   release(): void;
 }
 
+/** Finite native forward raster profile, kept distinct from compute programs. */
+export interface AppearanceRenderDescriptor {
+  readonly source: string;
+  readonly vertexEntryPoint: string;
+  readonly fragmentEntryPoint: string;
+  readonly groups: readonly (readonly GPUBindGroupLayoutEntry[])[];
+  readonly targets: readonly GPUColorTargetState[];
+}
+export interface AppearanceRenderLease {
+  readonly key: string;
+  readonly ready: Promise<
+    Readonly<{
+      layouts: readonly GPUBindGroupLayout[];
+      pipelines: readonly [GPURenderPipeline, GPURenderPipeline];
+    }>
+  >;
+  release(): void;
+}
+interface RenderEntry {
+  readonly ready: AppearanceRenderLease["ready"];
+  refs: number;
+}
+
 export interface AppearanceProgramBudget {
   readonly maxPrograms: number;
+  readonly maxRenderPrograms?: number;
   readonly maxConcurrentCompiles: number;
   readonly maxSourceBytes: number;
 }
@@ -45,6 +69,7 @@ interface Entry {
  * No encoder, submit, readback, or material-instance numeric values in the key.
  */
 export class AppearanceProgramRegistry {
+  private readonly renderEntries = new Map<string, RenderEntry>();
   private readonly entries = new Map<string, Entry>();
   private readonly queue: Entry[] = [];
   private readonly stopListeners = new Set<(reason: Error) => void>();
@@ -60,13 +85,14 @@ export class AppearanceProgramRegistry {
     private readonly device: GPUDevice,
     budget: AppearanceProgramBudget = {
       maxPrograms: 128,
+      maxRenderPrograms: 256,
       // Native families compile asynchronously in the driver. Keep the
       // frontend at four jobs so a large material publication cannot create a
       // driver-side compiler working set proportional to the whole scene.
       // Runtime rendering is unaffected after the publication is ready.
       maxConcurrentCompiles: 4,
-      maxSourceBytes: 512 * 1024,
-    },
+      maxSourceBytes: 512 * 1024
+    }
   ) {
     for (const [name, value] of Object.entries(budget)) {
       if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`Invalid Appearance ${name}`);
@@ -77,7 +103,7 @@ export class AppearanceProgramRegistry {
     this.budget = Object.freeze({ ...budget });
     void device.lost.then(
       (info) => this.stop(new Error(`Appearance GPUDevice lost: ${info.reason}: ${info.message}`)),
-      (cause) => this.stop(new Error("Appearance GPUDevice loss promise failed", { cause })),
+      (cause) => this.stop(new Error("Appearance GPUDevice loss promise failed", { cause }))
     );
   }
 
@@ -133,7 +159,7 @@ export class AppearanceProgramRegistry {
         reject,
         refs: 0,
         age: ++this.age,
-        state: "queued",
+        state: "queued"
       };
       this.entries.set(key, entry);
       this.queue.push(entry);
@@ -158,8 +184,170 @@ export class AppearanceProgramRegistry {
           owned.state = "failed";
           owned.reject(new Error("Appearance publication cancelled before compilation"));
         } else if (owned.refs === 0 && owned.state === "failed") this.entries.delete(key);
-      },
+      }
     });
+  }
+
+  acquireRender(descriptor: AppearanceRenderDescriptor): AppearanceRenderLease {
+    if (this.failure !== null) {
+      throw this.failure;
+    }
+    const snapshot = structuredClone(descriptor);
+    this.preflightRender(snapshot);
+    const key = JSON.stringify(snapshot);
+    let entry = this.renderEntries.get(key);
+    if (!entry) {
+      if (this.renderEntries.size >= (this.budget.maxRenderPrograms ?? this.budget.maxPrograms)) {
+        const victim = [...this.renderEntries].find(([, value]) => value.refs === 0);
+        if (!victim) {
+          throw new RangeError("Appearance render program capacity exhausted before publication");
+        }
+        this.renderEntries.delete(victim[0]);
+      }
+      const ready = PipelineCompilationQueue.forDevice(this.device).run(async () => {
+        if (this.failure) {
+          throw this.failure;
+        }
+        const module = this.device.createShaderModule({ code: snapshot.source });
+        const info = await module.getCompilationInfo();
+        const errors = info.messages.filter((message) => message.type === "error");
+        if (errors.length) {
+          throw new Error(
+            errors
+              .map(
+                (message) => `Native forward WGSL ${message.lineNum}:${message.linePos}: ${message.message}`
+              )
+              .join("\n")
+          );
+        }
+        const layouts = snapshot.groups.map((entries) => this.device.createBindGroupLayout({ entries }));
+        const layout = this.device.createPipelineLayout({ bindGroupLayouts: layouts });
+        const pipelines: GPURenderPipeline[] = [];
+        for (const cullMode of ["back", "none"] as const) {
+          pipelines.push(
+            await this.device.createRenderPipelineAsync({
+              label: "Native transparency",
+              layout,
+              vertex: { module, entryPoint: snapshot.vertexEntryPoint },
+              fragment: { module, entryPoint: snapshot.fragmentEntryPoint, targets: snapshot.targets },
+              primitive: { topology: "triangle-list", frontFace: "ccw", cullMode },
+              depthStencil: {
+                format: "depth32float",
+                depthWriteEnabled: false,
+                depthCompare: "greater"
+              }
+            })
+          );
+        }
+        if (this.failure) {
+          throw this.failure;
+        }
+        return Object.freeze({ layouts, pipelines: pipelines as [GPURenderPipeline, GPURenderPipeline] });
+      });
+      void ready.catch(() => undefined);
+      entry = { ready, refs: 0 };
+      this.renderEntries.set(key, entry);
+    }
+    const owned = entry;
+    owned.refs++;
+    let released = false;
+    return Object.freeze({
+      key,
+      ready: owned.ready,
+      release: () => {
+        if (!released) {
+          released = true;
+          owned.refs--;
+          // No render cache retains failed/retired candidates. Active publications
+          // pin their pair; already encoded draws retain their own GPU references.
+          if (owned.refs === 0 && this.renderEntries.get(key) === owned) {
+            this.renderEntries.delete(key);
+          }
+        }
+      }
+    });
+  }
+
+  preflightRender(value: AppearanceRenderDescriptor): void {
+    if (this.failure) {
+      throw this.failure;
+    }
+    const limits = this.device.limits;
+    if (
+      !this.device.features.has("float32-blendable") ||
+      limits.maxColorAttachments < value.targets.length ||
+      limits.maxColorAttachmentBytesPerSample < (value.targets.length === 3 ? 32 : 20) ||
+      value.targets.length < 1 ||
+      value.targets.length > 3 ||
+      new TextEncoder().encode(value.source).byteLength > this.budget.maxSourceBytes ||
+      value.groups.length > limits.maxBindGroups
+    ) {
+      throw new RangeError("BLEND requires the complete FP32 transparency render profile before publication");
+    }
+    for (const stage of [GPUShaderStage.VERTEX, GPUShaderStage.FRAGMENT]) {
+      let storage = 0,
+        uniforms = 0,
+        textures = 0,
+        samplers = 0;
+      for (const group of value.groups) {
+        const seen = new Set<number>();
+        for (const entry of group) {
+          if (
+            !Number.isInteger(entry.binding) ||
+            entry.binding < 0 ||
+            entry.binding >= limits.maxBindingsPerBindGroup ||
+            seen.has(entry.binding) ||
+            entry.visibility === 0 ||
+            (entry.visibility & ~3) !== 0 ||
+            [entry.buffer, entry.texture, entry.sampler, entry.storageTexture].filter(
+              (kind) => kind !== undefined
+            ).length !== 1
+          ) {
+            throw new RangeError("Native forward binding profile exceeds negotiated limits");
+          }
+          seen.add(entry.binding);
+          if (entry.buffer) {
+            const minimum = entry.buffer.minBindingSize ?? 0;
+            const maximum =
+              entry.buffer.type === "uniform"
+                ? limits.maxUniformBufferBindingSize
+                : limits.maxStorageBufferBindingSize;
+            if (
+              entry.buffer.hasDynamicOffset ||
+              !Number.isSafeInteger(minimum) ||
+              minimum < 0 ||
+              minimum > maximum
+            ) {
+              throw new RangeError("Native forward buffer binding violates negotiated limits");
+            }
+          }
+          if ((entry.visibility & stage) === 0) {
+            continue;
+          }
+          if (entry.buffer) {
+            if (entry.buffer.type === "uniform") {
+              uniforms++;
+            } else {
+              storage++;
+            }
+          }
+          if (entry.texture) {
+            textures++;
+          }
+          if (entry.sampler) {
+            samplers++;
+          }
+        }
+      }
+      if (
+        storage > limits.maxStorageBuffersPerShaderStage ||
+        uniforms > limits.maxUniformBuffersPerShaderStage ||
+        textures > limits.maxSampledTexturesPerShaderStage ||
+        samplers > limits.maxSamplersPerShaderStage
+      ) {
+        throw new RangeError("Native forward stage resources exceed negotiated limits");
+      }
+    }
   }
 
   /** Negotiate a complete resource profile before any publication resources are created. */
@@ -174,6 +362,8 @@ export class AppearanceProgramRegistry {
     queued: number;
     compiling: number;
     stopped: boolean;
+    renderPrograms: number;
+    referencedRenderPrograms: number;
   }> {
     return Object.freeze({
       programs: this.entries.size,
@@ -181,6 +371,8 @@ export class AppearanceProgramRegistry {
       queued: this.queue.length,
       compiling: this.compiling,
       stopped: this.failure !== null,
+      renderPrograms: this.renderEntries.size,
+      referencedRenderPrograms: [...this.renderEntries.values()].filter((entry) => entry.refs > 0).length
     });
   }
 
@@ -223,7 +415,7 @@ export class AppearanceProgramRegistry {
       entry.state = "compiling";
       this.compiling++;
       void PipelineCompilationQueue.forDevice(this.device)
-        .run(() => this.compile(entry))
+        .run(() => this.compile(entry), "Appearance/native compute")
         .then(
           (value) => {
             if (this.failure !== null) return;
@@ -234,7 +426,7 @@ export class AppearanceProgramRegistry {
             entry.state = "failed";
             entry.reject(error);
             if (entry.refs === 0) this.entries.delete(entry.key);
-          },
+          }
         )
         .finally(() => {
           this.compiling--;
@@ -263,13 +455,13 @@ export class AppearanceProgramRegistry {
       throw new Error(
         errors
           .map((message) => `Appearance WGSL ${message.lineNum}:${message.linePos}: ${message.message}`)
-          .join("\n"),
+          .join("\n")
       );
     if (this.failure !== null) throw this.failure;
     const pipeline = await this.device.createComputePipelineAsync({
       label: "Appearance/program",
       layout: pipelineLayout,
-      compute: { module, entryPoint: entry.descriptor.entryPoint },
+      compute: { module, entryPoint: entry.descriptor.entryPoint }
     });
     if (this.failure !== null) throw this.failure;
     return Object.freeze({ pipeline, layouts: Object.freeze(layouts) });
@@ -281,6 +473,7 @@ export class AppearanceProgramRegistry {
     for (const entry of this.entries.values()) if (entry.state !== "ready") entry.reject(reason);
     this.queue.length = 0;
     this.entries.clear();
+    this.renderEntries.clear();
     for (const callback of this.stopListeners) callback(reason);
     this.stopListeners.clear();
   }
@@ -300,10 +493,10 @@ function snapshotDescriptor(value: AppearanceProgramDescriptor): AppearanceProgr
             ...(entry.texture === undefined ? {} : { texture: Object.freeze({ ...entry.texture }) }),
             ...(entry.storageTexture === undefined
               ? {}
-              : { storageTexture: Object.freeze({ ...entry.storageTexture }) }),
-          }),
-        ),
-    ),
+              : { storageTexture: Object.freeze({ ...entry.storageTexture }) })
+          })
+        )
+    )
   );
   return Object.freeze({
     source: value.source,
@@ -312,14 +505,14 @@ function snapshotDescriptor(value: AppearanceProgramDescriptor): AppearanceProgr
     ...(value.workgroupStorageBytes === undefined
       ? {}
       : { workgroupStorageBytes: value.workgroupStorageBytes }),
-    groups: Object.freeze(groups),
+    groups: Object.freeze(groups)
   });
 }
 
 function validateProfile(
   limits: GPUSupportedLimits,
   value: AppearanceProgramDescriptor,
-  maxSourceBytes: number,
+  maxSourceBytes: number
 ): void {
   if (new TextEncoder().encode(value.source).byteLength > maxSourceBytes)
     throw new RangeError("Appearance WGSL source budget exceeded");
@@ -375,7 +568,7 @@ function validateProfile(
         else storage++;
         const maximum = Math.min(
           Number(limits.maxBufferSize),
-          Number(isUniform ? limits.maxUniformBufferBindingSize : limits.maxStorageBufferBindingSize),
+          Number(isUniform ? limits.maxUniformBufferBindingSize : limits.maxStorageBufferBindingSize)
         );
         const minimum = entry.buffer.minBindingSize ?? 0;
         if (!Number.isSafeInteger(minimum) || minimum < 0 || minimum > maximum)
@@ -390,7 +583,7 @@ function validateProfile(
     [uniform, limits.maxUniformBuffersPerShaderStage, "uniform buffers"],
     [textures, limits.maxSampledTexturesPerShaderStage, "textures"],
     [samplers, limits.maxSamplersPerShaderStage, "samplers"],
-    [storageTextures, limits.maxStorageTexturesPerShaderStage, "storage textures"],
+    [storageTextures, limits.maxStorageTexturesPerShaderStage, "storage textures"]
   ] as const) {
     if (used > maximum)
       throw new RangeError(`Appearance ${name} exceed negotiated device limit (${used}/${maximum})`);

@@ -210,8 +210,8 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
       (instance.source.flags & selection.frame.y) == selection.frame.y && (instance.source.flags & selection.frame.z) == 0u;
     if !asset.valid || !node.valid { atomicOr(&output.control.status, 1u); }
     else if valid && selection_frontier_node(seed.z) && selection_bounds_visible(node.bounds_min, node.bounds_max, transform) &&
-      hierarchy_projected_error_pixels(node.max_parent_error, hierarchy_transform_sphere(node.bounds_sphere, transform),
-        hierarchy_conservative_scale(transform), &view) > view.sse.x {
+      (((instance.source.flags & 64u) != 0u) || hierarchy_projected_error_pixels(node.max_parent_error, hierarchy_transform_sphere(node.bounds_sphere, transform),
+        hierarchy_conservative_scale(transform), &view) > view.sse.x) {
       var visible = true;
       if (selection.batch.w != 0u || selection.reject.w != 0u) && selection_occluded(node.bounds_min, node.bounds_max, instance) {
         if selection.batch.w != 0u { visible = false; }
@@ -222,7 +222,7 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
           let group_id = eengine_virtual_node_group_id_v1(node);
           let group = eengine_virtual_group_v1(&metadata, asset, group_id);
           if !group.valid { atomicOr(&output.control.status, 1u); }
-          else if selection_group_error(asset, group_id, transform) > view.sse.x {
+          else if (instance.source.flags & 64u) != 0u || selection_group_error(asset, group_id, transform) > view.sse.x {
             let location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, group.page_id);
             if (group.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u && location.valid {
               group_task = 1u;
@@ -328,7 +328,7 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
             let fine_location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, fine.page_id);
             if fine_location.valid && (fine.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u {
               let table = metadata[4u] + asset.product_table_slot * 16u;
-              selected = selection_group_error(asset, metadata[table + 8u] + fine_local, transform) <= view.sse.x;
+              selected = (instance.source.flags & 64u) == 0u && selection_group_error(asset, metadata[table + 8u] + fine_local, transform) <= view.sse.x;
             }
           }
         }

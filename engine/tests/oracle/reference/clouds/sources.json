@@ -1,0 +1,31 @@
+{
+  "upstream": "https://github.com/takram-design-engineering/three-geospatial",
+  "revision": "b012ad06d858fc035d88aacfd73f092f93c994e4",
+  "license": "MIT",
+  "files": {
+    "packages/clouds/src/shaders/catmullRomSampling.glsl": "1934d33aa226ca2da34be3bce4af287ca9d2dcaa858ab4c996bae870e9d5980d",
+    "packages/clouds/src/shaders/clouds.frag": "9bdbae45569399ed43728a374583f75f1ef2e873deab65fa79131e2bfd825994",
+    "packages/clouds/src/shaders/clouds.glsl": "bbb3f037e55aed6c989d77d197af33f44ee5565b0ca7988eab44f52ddd509eb5",
+    "packages/clouds/src/shaders/clouds.vert": "5c18ec6948b49764cae6a2498278cea45feeb7a92e703c32ac393fa0839e5947",
+    "packages/clouds/src/shaders/cloudsEffect.frag": "a204544e5e17f239d1037506badc9e628e38a2406c9747b90c5b3cdd3d947950",
+    "packages/clouds/src/shaders/cloudShape.frag": "0a2e83960f2aa8f29488699c2ba266fdfb3f2c23ff05d930c5792c37df33f764",
+    "packages/clouds/src/shaders/cloudShapeDetail.frag": "0d75842283971b40004919bc5d124e057099ee95a76a2850a66bce4ee297861f",
+    "packages/clouds/src/shaders/cloudsResolve.frag": "ed36ccbf85ac017f3e220bd89ed65cfc73a74c40f2e2013439360eaf9421f67c",
+    "packages/clouds/src/shaders/cloudsResolve.vert": "9b2a5730178336f17216545f68c51bd4eb0877563999293bcc43747c15b4169c",
+    "packages/clouds/src/shaders/localWeather.frag": "b2108dd56f3aa1790e885892aa761f0d134463dbda717f8217a9681dd8045fac",
+    "packages/clouds/src/shaders/parameters.glsl": "2e09f0951d1e9312424bc0b3fe916024e8109bcb5b6856e11044364c61e8226f",
+    "packages/clouds/src/shaders/perlin.glsl": "eb5523c83dd86a848cf61ac2659113df185c561290abc2e2c26cb2e7e68f917d",
+    "packages/clouds/src/shaders/shadow.frag": "7c80aceb815e56a639ff8709fc3969eff67cff3ac50894966811d6e39e449c35",
+    "packages/clouds/src/shaders/shadow.vert": "9b2a5730178336f17216545f68c51bd4eb0877563999293bcc43747c15b4169c",
+    "packages/clouds/src/shaders/shadowResolve.frag": "b23889a2bc99631bb29b721588e09a0cacc5b571b6618b9b27d35daf5d447926",
+    "packages/clouds/src/shaders/shadowResolve.vert": "9b2a5730178336f17216545f68c51bd4eb0877563999293bcc43747c15b4169c",
+    "packages/clouds/src/shaders/structuredSampling.glsl": "057e53764ffb6cc2dd510316f62aedc6821baf9b4d14acba7c1812e2c93756d7",
+    "packages/clouds/src/shaders/tileableNoise.glsl": "7746f7ec38efbe4e547fe7140838d3fea67e87228176e8a68ff1a3c3c397146c",
+    "packages/clouds/src/shaders/turbulence.frag": "417c19cfa5541eed068ec93538636c9b7c279a815be11101797f139fe1885978",
+    "packages/clouds/src/shaders/types.glsl": "c7c351a59bf3b58648de4447cb1d9a3a8317a713c83fc6f5e804866d7c4fe397",
+    "packages/clouds/src/shaders/varianceClipping.glsl": "b7ef065e7e7b9e8069ea3f6a3597f4e25e3ca4809b0ad2aa1bdae10abcbeaba6",
+    "LICENSE": "00846a358b3d0c38070523fc09e8bb2996d4515ca83b4cc18612e8a362398ffb",
+    "packages/clouds/src/qualityPresets.ts": "b60588de42b80614e083a32fc4d26d479a266db7bc272c0d9fead2aeaf7091e9",
+    "packages/clouds/src/constants.ts": "1341d55de83f45b1db5937c854845a8f8fdf31431b324625016621eae0e4e95b"
+  }
+}

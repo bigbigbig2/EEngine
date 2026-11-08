@@ -1,3 +1,7 @@
+import {FogView} from "./environment/FogView.js";
+import { CloudView } from "./environment/CloudView.js";
+import { CloudDemand } from "./environment/CloudDemand.js";
+import { NativeTransparency } from "./surface/NativeTransparency.js";
 import { XeGtaoTemporal } from "./ao/XeGtaoTemporal.js";
 import { FinalPixelLightingPublication } from "./lighting/FinalPixelLightingPublication.js";
 import { LocalLightWorkGenerator } from "./lighting/LocalLightWorkGenerator.js";
@@ -6,7 +10,7 @@ import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import {
   estimateTextureBytes,
   type ResourceAccounting,
-  type ResourceHandle
+  type ResourceHandle,
 } from "../gpu/ResourceAccounting.js";
 import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
 import type { RendererConfig } from "./RendererConfig.js";
@@ -35,6 +39,10 @@ export class ViewRenderState {
   readonly exposure: GpuRadiometryPass;
   readonly fsr3: Fsr3UpscalerRuntime;
   readonly surface: NativeSurface;
+  readonly transparency: NativeTransparency;
+  readonly clouds: CloudView;
+  readonly fog:FogView;
+  readonly cloudDemand: CloudDemand;
   readonly lighting: FinalPixelLightingPublication;
   readonly localLights: LocalLightWorkGenerator;
   reflection: SssrRuntime | null = null;
@@ -44,6 +52,7 @@ export class ViewRenderState {
   reflectionError: unknown;
   reflectionColorKey: string | null = null;
   aoKey: string | null = null;
+  environmentSourceKey: string | null = null;
   temporalPolicy: "native" | "upscale" | "bypass" | null = null;
   historyRuntime: GpuRenderWorldRuntime | null = null;
   sceneEpoch = 0;
@@ -75,7 +84,7 @@ export class ViewRenderState {
     config: RendererConfig,
     programs?: ViewRenderState,
     view?: View,
-    deviceEpoch = 1
+    deviceEpoch = 1,
   ) {
     const device = graphics.device!;
     this.accounting = graphics.resource_accounting;
@@ -86,10 +95,14 @@ export class ViewRenderState {
       view?.options.fixedExposure === undefined ? config.autoExposure : false,
       view?.options.fixedExposure ?? config.fixedExposure,
       config.exposure,
-      programs?.exposure
+      programs?.exposure,
     );
     this.fsr3 = new Fsr3UpscalerRuntime(device, graphics.resource_accounting, programs?.fsr3);
     this.surface = new NativeSurface(device, true, graphics, true, programs?.surface);
+    this.transparency = new NativeTransparency(graphics);
+    this.clouds = new CloudView(device);
+    this.fog=new FogView(device);
+    this.cloudDemand = new CloudDemand(device);
     this.lighting = new FinalPixelLightingPublication(device, graphics);
     this.localLights = new LocalLightWorkGenerator(device, deviceEpoch, graphics, programs?.localLights);
     this.targets.initializeDepth(graphics.textures, 1, 1);
@@ -114,11 +127,11 @@ export class ViewRenderState {
           bytes: estimateTextureBytes({
             width: texture.width,
             height: texture.height,
-            format: texture.format
-          })
+            format: texture.format,
+          }),
         },
-        texture
-      )
+        texture,
+      ),
     );
   }
 
@@ -140,6 +153,10 @@ export class ViewRenderState {
     this.seed.destroy();
     this.ao.destroy();
     this.surface.destroy();
+    this.transparency.destroy();
+    this.clouds.destroy();
+    this.fog.destroy();
+    this.cloudDemand.destroy();
     this.exposure.destroy();
     this.lighting.destroy();
     this.localLights.destroy();

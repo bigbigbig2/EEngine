@@ -4,6 +4,16 @@ state: current
 verifies:
   files:
     - engine/tools/asset-core/src/geometry/GeometryCoverageError.h
+    - engine/src/devtools/WeatherMetrics.ts
+    - engine/src/devtools/FrameQueries.ts
+    - engine/src/shaders/native_transparency.ts
+    - engine/src/shaders/native_packet_visibility.ts
+    - engine/src/shaders/transparent_receiver_bounds.ts
+    - engine/src/render/surface/NativeTransparency.ts
+    - engine/src/gpu/GpuModelResidency.ts
+    - engine/src/render/passes/EnvironmentResolvePass.ts
+    - engine/src/render/program/ZeroGeometryEnvironment.ts
+    - engine/src/render/environment/PhysicalSkyIblResources.ts
     - engine/src/shaders/vsm_admission.ts
     - engine/src/shaders/vsm_allocate_pages.ts
     - engine/src/shaders/vsm_demand_scan.ts
@@ -62,16 +72,7 @@ verifies:
     - engine/src/gpu/GeometryQueryCut.ts
     - engine/src/gpu/GeometryQueryWorkingSet.ts
     - engine/src/gpu/GeometryQueryCoverage.ts
-    - engine/src/render/gi/ScgiQueryScenePublication.ts
-    - engine/src/render/gi/ScgiGather.ts
-    - engine/src/render/gi/ScgiSupport.ts
-    - engine/src/render/gi/ScgiVisibility.ts
-    - engine/src/render/gi/ScgiReconstruction.ts
-    - engine/src/shaders/scgi_influence.ts
-    - validation/labs/scgi-cornell/path-reference.cpp
     - examples/modules/scgi-cornell-box
-    - engine/src/shaders/scgi_gather.ts
-    - engine/src/shaders/scgi_gather_source.ts
     - engine/src/gpu/GPUDescriptorCaches.ts
     - engine/src/render/surface
     - engine/src/framegraph/FrameGraph.ts
@@ -83,7 +84,6 @@ verifies:
     - engine/src/render/vsm/VsmFilterNoise.ts
     - engine/src/shaders/atmosphere/runtime.ts
     - engine/src/shaders/atmosphere/sun.ts
-    - engine/src/render/passes/PhysicalSkyPass.ts
     - engine/tests/oracle/physical-sun-disk-gpu.mjs
     - engine/src/render/environment/FinalPixelSolarPublication.ts
     - engine/tests/oracle/final-pixel-solar-gpu.mjs
@@ -121,9 +121,6 @@ verifies:
     - engine/src/shaders/sssr_prepare.ts
     - engine/src/shaders/sssr_classify.ts
     - engine/src/shaders/sssr_intersect.ts
-    - engine/src/shaders/sssr_reproject.ts
-    - engine/src/shaders/sssr_prefilter.ts
-    - engine/src/shaders/sssr_resolve_temporal.ts
     - engine/tests/oracle/sssr-algorithm-gpu.mjs
     - engine/tests/oracle/sssr-production-gpu.mjs
     - engine/src/gpu/VirtualGeometryResidency.ts
@@ -131,9 +128,7 @@ verifies:
     - engine/src/gpu/GeometryPageScheduler.ts
     - engine/src/gpu/GeometryPageStreamingRuntime.ts
     - engine/src/gpu/GeometryProductGpuAbiV1.ts
-    - engine/src/shaders/hierarchical_work_generation.ts
     - engine/src/gpu/GeometryProductMultiRuntime.ts
-    - engine/src/render/HierarchicalWorkGenerator.ts
     - engine/src/shaders/environment_ibl.ts
     - engine/src/render/environment/PhysicalSkyIblResources.ts
     - engine/src/gpu/GpuAuthoredEnvironment.ts
@@ -144,13 +139,11 @@ verifies:
     - engine/src/render/passes/fsr3/Fsr3AccumulateShader.ts
     - docs/design/eengine-v4-performance-optimization-2026-10.md
     - engine/src/render/ShadowGeometryWork.ts
-    - engine/src/render/FrameGeometryArena.ts
     - engine/src/assets/geometry-product/GeometryProductWorkload.ts
     - engine/tests/oracle/geometry-product-scale-gpu.mjs
     - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
     - engine/tools/cook-range-gltf-scene.mjs
     - engine/tools/asset-core/src/import/GltfImporter.cpp
-    - engine/tools/asset-core/include/eengine_asset/SurfaceMetadata.h
     - engine/tests/contract/range-offline-cook.test.mjs
     - docs/porting/geometry-function-map.json
     - examples/shared/sun-calendar.ts
@@ -2884,3 +2877,136 @@ Local新机制：`ResidentClusterHeap`的80B descriptor、8B View ref、ABI5 `rg
 2026-11-08 移动/残差续修：meshoptimizer pin、MIT、`clodBuild/simplify/dilateBorders` 字节不变；本地补计从“source净位移+单调max”改为实际 fine/coarse snapshot 的逐次位移及 DAG 累计。新增 `GeometryCoverageError.h::DistanceSquared` **Adapt** [three.js Triangle.js::closestPointToPoint](https://github.com/mrdoob/three.js/blob/0af9729d0c143a86a1d725d6e2c3ad83301f3f34/src/math/Triangle.js)（r180 commit `0af9729d0c143a86a1d725d6e2c3ad83301f3f34`，MIT，许可保留在 header）。保留七个 Voronoi region 分支；用 double 标量表达，退化/极细目标以边距离保守处理。median BVH、同一凸三角形的连续上界/有限细分、沿 clod DAG 的 directed coverage 累计是 **Local** 数学与产品集成，不声称 three.js 或 meshoptimizer 原生提供这个算法。只消费既有双面 snapshots；不改源叶、属性、拓扑编码、Exact Query、Render bounds 或必要简化步骤。Native/WASM 共用唯一 kernel，recipe v7；主/恢复/独立 light-view 的两端都消费同一序列化 metric。该界不是 symmetric Hausdorff 或完整材质画质资格。CPU proof scratch/view projection 复用、material upload slot-run 合并也是 Local 工程优化；GPU cut、readiness、ABI5 和 fence owner 不变。
 
 同包实测否决 `clodConfig::simplify_regularize=true` 双面候选：实际盆栽placement的远缺失7→1，但total missing397→484、三角形117489→152619，不能提供离散coverage保证且成本明显，生产恢复原donor配置/v7，不提升为Adopt。剩余actual-triangle readback表明小于2px连续几何距离仍可能没有邻域像素中心命中；不再把光栅采样残差称HZB误拒或错误distance metric，亦未通过扩大容差/隐藏像素宣称画质通过。CPU移动容量证明零节点、稳定后细化、完整forest直接入队与bounded纯材质编码memo为Local成本纠正，证据/限制归执行记录。
+Local original：磁盘 Range/Worker 有界流水线、增量世界与材质事务、完整候选溢出处理、consumer epoch 合并、WebGPU映射/abort/fence/device 生命周期。上述本地方案尚无新 oracle/真实生产 GPU 消费证据；实施后才逐项更新 Adopt/Adapt 与未覆盖列表。旧来源及原失败记录保持原状态。
+
+
+## 2026-11-07 — Transparency × Environment M1 环境成像
+
+本轮不是新增完整外部算法采用。固定来源/许可沿既有Takram `b012ad06d858fc035d88aacfd73f092f93c994e4`与仓库`tools/atmosphere-port/upstream/atmosphere/LICENSE`的MIT/Bruneton BSD；Filament GGX/DFG与AMD FidelityFX SDK `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` MIT保留原NOTICE与采用范围。
+
+| 来源阶段 | 本地owner→产品→消费者 | 模式/差异 |
+| --- | --- | --- |
+| 既有Takram/Bruneton LUT、`atmosphere_sky_transport/atmosphere_to_point` | `PhysicalEnvironmentRuntime`→LUT/scoped IBL；`EnvironmentResolvePass`→FinalHDR→FSR/Post；`sssr_intersect`→hit段辐射→原SSSR filtering | Reuse existing local kernels；无LUT/多散射简化。Rec.709 optical→Rec.2020正确传输是Local math integration；SSSR不复用camera光程 |
+| Takram SunNode/getSolarLuminance，既有`sun.ts` | `atmosphereSunWgsl(true)`→唯一Resolve太阳盘 | Adapt：fragment fwidth改为同2×2pixel quad的显式chord差分；保angular radius、向内smoothstep、太阳photometry、sky transmission。原11case真实GPU pixel oracle沿原容差通过 |
+| 既有Filament GGX/DFG和native oct采样 | `PhysicalSkyIblResources.record`→每View不可变selection；Surface/SSSR/可选GI | Reuse既有128²/8mip/diffuse/GGX采样；精确anchor与四scope同batch/LRU/DFG device共享是Local ownership，未降低卷积样本。authored保原owner |
+| 既有AMD FSR/SSSR与native sky motion | Seed→final mask/独立T&C→FSR，真实hit空气段→SSSR | Reuse既有阶段；增加T&C参数与air specialization，M1无介质新增贡献T&C=0。未改VNDF/trace/history/filter/locks算法 |
+
+source/time选择、immutable snapshot、多scope/admission、commit/abort/fence、zero-geometry FrameGraph specialization与一次Resolve是Local integration；没有从成熟项目虚称移植这些宿主结构。CPU合同、独立GPU光学/太阳oracle、IBL production消费与双View真实Renderer/recovery已执行；详细原失败、数值/画面范围和尚未运行的最终性能资格只读[执行计划M1](../implementation/transparency-environment-execution-plan.md#2026-11-07--m1-实施结果)。M2～M5的来源映射仍属未来设计，不在本账本提升adoption。
+
+
+## 2026-11-07 — Transparency M2 局部移植与本地集成
+
+**本轮画质复核修订**：纯WBOIT关键高alpha强色失败，生产切为四近层分层+加权远尾（联合设计§5）；下表原weighted来源现在只承担远尾数学与历史比对。
+
+| 固定来源 / 原阶段 | 本地owner→产品→consumer | 保留与明确适配 |
+| --- | --- | --- |
+| DiligentSamples `41fdf49f7a11a2424794f47ae16281a3fef377b7` Apache-2.0；`Tutorial29_OIT/assets/update_oit_layers.psh::main` | `native_transparency` insertion fragment、`NativeTransparency`第一遍→四packed layer buffer→第二遍fragment/Resolve | 保atomicMin carry-chain、empty/exact duplicate停止、K有界；Reverse-Z IEEE高24bit代替linear depth24bit，T8取round；删除低alpha排除阈值，所有非零alpha插入。丢出的layer不输出donor tail count；原fragment下一遍仍全着色并更新Reveal，不漏溢出 |
+| 同revision `oit.fxh::PackOITLayer/GetOITLayerTransmittance/GetOITLayerDataOffset` | `NATIVE_LAYERED_OIT_WGSL`→相同pixel-major K4 u32布局与读解码 | 保24+8 packed布局、T解码除255与offset；明确不同的Reverse-Z/round表示。正Reverse-Z保指数仍舍低8mantissa bit |
+| 同revision `layered_oit_blend.psh::main` | native第二遍→Near RGBA16F / Tail RGBA32F / all Reveal R32F→统一Resolve | 保nearer transmission乘积、depth+1比较、premultiplied additive shading。替换donor尾层等权除count为已选论文weight；本地native PBR/air代替示例lighting；Near.a存贡献和，最终coverage归一化为Local adaptation |
+| 同revision `attenuate_background.psh::main` 与Tutorial29 C++ blend/pass组织 | `EnvironmentResolvePass`一次合成→FinalHDR/FSR | 保背景透射+近层/远尾颜色关系；改用全fragment FP32 Reveal作最终背景透射与masks（不是量化T乘积）；合并到原唯一Resolve，没有单独背景attenuation全屏pass |
+
+以上为**Adapted algorithm/kernel port**，不是完整donor的忠实复刻。原donor的OPACITY_THRESHOLD、8bit截断、等权tail、只靠量化T衰减均未采用，原因是低alpha总覆盖/重复层亮度与既有HDR要求；规范化公式和误差限制见[最终设计§5](../design/transparency-environment-final-design.md#5-最终选择四近层分层-oit-与加权远尾)。固定原文件及SHA256在`engine/tests/oracle/reference/wboit/sources.json`，Apache许可同目录。真实production FinalHDR vs独立解析source-over、交叉、HDR、低alpha/溢出/同色共面、FSR动态已验证；远尾异色/近共面异色依然近似，未提升精确OIT或全AAA资格。没有上游框架依赖、同帧readback控制或新增submit。
+
+| 固定来源/revision/license、具体阶段 | 实际本地owner→产品→consumer | 保留/差异/验证范围 |
+| --- | --- | --- |
+| DiligentSamples `41fdf49f7a11a2424794f47ae16281a3fef377b7` Apache-2.0，`Tutorial29_OIT/assets/weighted_blend.psh`、`weighted_resolve.psh`、`src/Tutorial29_OIT.cpp::BS_WeightedBlend/BS_WeightedResolve` | `native_transparency.NATIVE_OIT_TARGETS`→FP32 Accum/Reveal；`EnvironmentResolvePass`→FinalHDR→FSR/Post | **Adapted scoped port**：保additive premultiplied estimator、reveal product、clear0/1、只读深度和一次resolve。Reveal输出R+one-minus-src等价于donor alpha因子；FP32替代FP16/compute合成，A>0零分支替代donor固定1e-5避免低alpha压暗。未采用donor颜色相关weight/ComputeLighting，也非完整Tutorial移植。原文件/Apache许可/哈希见`engine/tests/oracle/reference/wboit/sources.json` |
+| McGuire/Bavoil JCGT2013，2014-05-23修订PDF SHA256 `3472477725e1f84e604f0c91e53c03e20b7158a07576aa26f38668189f858c32`，式(6)/(9) | `NATIVE_OIT_WEIGHT_WGSL`→native forward片元→Accumulator/Reveal→唯一Resolve | **Mathematical implementation**，保alpha乘法、camera-space绝对z、米制profile；全局1/3000归一化在比值抵消。论文文档CC BY-ND 3.0不作源码许可，无复制listing。真实GPU vs independent double含1000×1e-4，多层同时输出source-over误差 |
+| 既有Filament BRDF/DFG、Takram/Bruneton空气与solar、Castano/Jimenez VSM、LibVT/Wicked采样等本仓库固定来源（见原账） | `nativeSurfaceShadingWgsl`共享纯数学→forward radiance/air；`nativeVisibilityShader`→CXY；VT global feedback→原residency；source AABB→原Local/VSM | **Reuse existing kernels + Local integration**，未减少PBR/Coat/normal-moment/VT tail/overflow/air阶段。fragment反馈仅移除compute mailbox；硬件derivative、发布/分流/fence、geometry activation和FSR coverage事实为本地适配，非虚称donor实现 |
+
+模块对应production GPU消费、局部数值/生命周期通过范围和原失败读[执行记录M2](../implementation/transparency-environment-execution-plan.md#2026-11-07--m2-实施结果)。这不晋升完整AAA画质/Performance Improved。M3实际范围见后续日期化记录；M4～M5仍为未来设计。
+
+
+### 2026-11-08 · M3 Weather / Cloud / Solar / IBL
+
+固定donor为Takram [three-geospatial b012ad06d858fc035d88aacfd73f092f93c994e4](https://github.com/takram-design-engineering/three-geospatial/tree/b012ad06d858fc035d88aacfd73f092f93c994e4)，MIT（Shota Matsuda）；原shader、quality/constants、许可及逐文件SHA256保存于`engine/tests/oracle/reference/clouds/sources.json`。实际noise按同revision的`constants.ts`指向asset revision `45a1c6c1bb9fd38b3680fd120795ff4c32df68ff`；原始shape/detail及decoded weather和hash在`engine/src/render/assets/clouds/sources.json`。该revision的MIT notice进入dist。weather PNG→RGBA为无颜色变换解码；未使用的turbulence资产不参与生产，不能称启用其算法。
+
+| 固定源文件/函数/阶段 | 本地owner→产品→真实consumer | 保留与明确差异 |
+| --- | --- | --- |
+| `clouds.glsl::shapeAlteringFunction/sampleWeather/getLayerDensity/sampleMedia` | `shaders/clouds.ts::cloud_media`，World静态noise+field→View/solar/IBL/SSSR density | Scoped kernel Adapt：保高度bias/圆顶、coverage remap、shape/detail remap、profile、overlap sigma/weight；Y-up米制局部field替代globe UV，3层代替4通道，平移wind替代donor evolution，去turbulence；mip普通box在load生成。不是完整CloudsEffect/high preset移植 |
+| `clouds.frag::phaseFunction/approximateMultipleScattering/marchOpticalDepth/approximateRadianceFromGround/marchClouds` | `cloud_phase/cloud_multiple/cloud_local_tau/cloud_source/cloud_integrate_span`→current optical/prefix、cloud IBL、SSSR hit | 保双HG(.7,-.2,.5)、8octave(.5)、sun2/ground3、100m二次起步及×2、powder(.8,150)、skygradient与解析step；固定midpoint与有界完整分层步长替代jitter/LOD iteration fudge；ground辐照复用当前点近似而非单独地表LUT查询，需列为画质近似；joint air等效系数为Local Original，非donor原样air blending |
+| `structuredSampling.glsl`及`shadow.frag`光空间组织，`clouds.frag::readShadowOpticalDepth` | `CloudResources`→3cascade256²、3层×8tau节点→所有太阳consumer | Adapted representation：移植icosahedral方向/权重/固定相位思路；每层16sample完整覆盖；原front/mean/tau/tail和earlystop已删除，因薄云层内点误差失败。8knots替代原线性拟合，FP16、正确双线性tau与cascade transition；保local-offset，不称原BSM忠实采用 |
+| `varianceClipping.glsl::clipAABB/varianceClipping`、`cloudsResolve.frag`基础重投影 | `CloudTemporal`→4history textures→唯一Resolve/current optical consumer | Scoped clip内核；完整half-grid current取代Bayer16帧upsample；camera+wind、endpoint/revision/cut/resize/time reversal拒绝；未曝光history无曝光比值；nearest history、gamma1、current权重.15，非Catmull-Rom全profile；demand hit/overflow不混history |
+| 已有Takram/Bruneton atmosphere、Filament convolution/GGX/DFG、AMD SSSR/FSR（固定来源见原账） | `PhysicalEnvironmentRuntime/PhysicalSkyIblResources`→10Hz whole publication→Surface/Transparent/SSSR miss/启用GI | Reuse existing local kernels；不重复太阳盘，tick内View capture anchor保持，cut/source/sun/weather立即更新；SSSR hit用自己的反射段，不读FinalHDR；GI只迁移solar/environment bindings，不成为前置 |
+| EEngine GPU bounds demand、complete ray pages、optical composition、snapshot/fence/FrameProgram | `CloudDemand/CloudView/PhysicalWeather`→同encoder产品→native fragment/Resolve | Local integration / Original；donor不提供任意透明z与有限页溢出协议。32checkpoint、显式miss完整query、opaque终点复用与GPU最远receiver筛选；无CPU当帧work读回，无独立submit |
+
+通过范围为本次独立解析step/partial、同密度1024步solar/prefix reference、真实Renderer消费及生命周期，见[执行结果](../implementation/transparency-environment-execution-plan.md#2026-11-08--m3-实施与集中验证)。高步数reference共享production density，不是独立donor GLSL→WGSL全数值对照；phase/density尚缺完整独立CPU oracle、低太阳/cascade/全域误差矩阵，不能提升完整忠实算法adoption或AAA/Performance Improved资格。
+
+2026-11-08性能修订仅为**拟适配/未实施**，不覆盖上表当前生产事实或提升adoption：同Takram revision/MIT的`clouds.frag::marchClouds/getCloudsSunSkyIrradiance/phaseFunction`→P1 footprint步长/辐照复用/phase常量；`cloudsResolve.frag::temporalUpscale`与`varianceClipping.glsl`→P2四相位、显式补算与当前透明需求。200m光线内joint-air来自既有Bruneton区间数学的本地Adapt，非donor现成内核；总tau地面查询、稳定太阳版本池、current快照供IBL分帧与原子发布为Local integration。保sun2/ground3/8octave/三层深度节点，未选新的散射拟合LUT或3D光照cache。详细保留项、成本和待验证项见[最终设计§14](../design/transparency-environment-final-design.md#14-m3性能最终修订减少积分工作与重复环境生产2026-11-08)与[执行计划§5.1](../implementation/transparency-environment-execution-plan.md#51-m3性能优化模块待单独授权实施)。
+
+
+2026-11-08 P1～P3已实际切换：上段“拟适配/未实施”为方案阶段记录，由本条及[执行收口](../implementation/transparency-environment-execution-plan.md#2026-11-08--p1p3实施与集中验证结果)更新状态。固定Takram revision/license不变；`cloud_ray_state/cloud_advance`对应phase8/secondary/解析积分及透视采样，200m joint-air+endpoint carry为Bruneton本地Adapt；`CloudTemporal/CloudView`以四相位/age/queue/repair替换原全half-grid混合，非完整donor temporalUpscale；`CloudResources/PhysicalSkyIblResources`同快照太阳/总tau/有界版本池/六stage冻结generation为Local。独立double phase8、CPU固定纹理重叠density（误差1.071e-7）、air carry及真实prefix/Renderer消费已验证；未取得全域/跨GPU/长序列与正式性能资格，不将整体提升为忠实port或Performance Improved。保sun2/ground3/8octave/三层节点，prefix LOD0、macro子步上界与约4Hz IBL完成频率差异见实际profile，不隐藏为同质量10Hz实现。
+
+
+2026-11-08诊断闭环为 **Local integration**：复用WebGPU timestamp query与既有DevTools QuerySet/ring/receipt、Capture/Trace，新增同钟区间并集、真实timeline、云阶段和workgroup统计；没有引入第三方性能框架或新渲染算法移植。诊断WGSL从原生产body插入计数，42帧真实GPU检查输出byte equal/守恒/生命周期；988B统计ABI仅work模式消费。FrameProgram四个cloud写版本和零几何reconstructed role修复为本地接线，不改变Takram/Bruneton算法adoption。原始数据、测试失败与最终范围见[详细诊断报告](../performance/weather-transparency-diagnostics-2026-11-08.md)；不提升Performance Improved或整体忠实port资格。
+
+<a id="cloud-optimization-20261108"></a>
+## 2026-11-08 准确诊断后的云积分/空气/repair优化研究（Q1/Q2，未实施）
+
+状态：本轮只研究固定源码/许可与论文、修订[最终设计§15](../design/transparency-environment-final-design.md#15-准确诊断后的最终优化方案联合积分器与时域重建2026-11-08)和[执行计划§5.2](../implementation/transparency-environment-execution-plan.md#cloud-optimization-execution-20261108)。没有新生产移植、GPU结果、adoption或Performance Improved资格。既有P1～P3实现不撤销，原失败/验证保留；本轮不进入M4。
+
+| 固定来源 / revision / license / 实际读取入口 | 拟本地owner→产物→consumer / 采用类型 | 必须保留与明确差异 / 否决项 |
+| --- | --- | --- |
+| [Takram three-geospatial](https://github.com/takram-design-engineering/three-geospatial/tree/b012ad06d858fc035d88aacfd73f092f93c994e4)，`b012ad06d858fc035d88aacfd73f092f93c994e4`，[MIT](https://github.com/takram-design-engineering/three-geospatial/blob/b012ad06d858fc035d88aacfd73f092f93c994e4/LICENSE)，`packages/clouds/src/shaders/clouds.frag::{marchClouds,getCloudsSunSkyIrradiance}`、`clouds.vert::sampleSunSkyIrradiance`与`qualityPresets.ts` | Q1 `shaders/clouds.ts`→View/prefix/direct/反射/IBL的唯一transport；**复用既有具名density/lighting内核，Reference采样组织** | 保三层overlap、shape/detail、sun2/ground3、phase8、powder、解析step。非accurate sun/sky层高两端插值与单代表深度aerial只研究，不选入生产；不将medium/low删除阶段冒充high |
+| 同Takram pin/MIT，`packages/clouds/src/shaders/varianceClipping.glsl::{clipAABB,varianceClipping}`、`cloudsResolve.frag::{temporalUpscale,getClosestFragment,main}` | Q2 `CloudView`/`CloudTemporal`→当前reconstructed RGB L/T→普通/零几何Resolve与最终Temporal；**Pending scoped kernel port + Adapted profile** | 拟保一二阶moment、非负方差、mean±gamma·std、AABB ray clip、当前phase直出与projection有效性。稠密low-res输入适配到2×2四相位logical lattice，RGB T独立clip、opaque硬分离、age/wind/prefix/一次必要repair为Local；不称完整Bayer16/CloudsEffect移植。原本地源文件/逐文件hash在`engine/tests/oracle/reference/clouds/sources.json`；仍需新输入下独立oracle及真实GPU消费才能晋升采用 |
+| [WickedEngine](https://github.com/turanszkij/WickedEngine/tree/754848e403986314cf49a038793ae9b62aebb74a)，`754848e403986314cf49a038793ae9b62aebb74a`，[MIT](https://github.com/turanszkij/WickedEngine/blob/754848e403986314cf49a038793ae9b62aebb74a/LICENSE.txt)，`WickedEngine/shaders/volumetricCloud_renderCS.hlsl::{RenderClouds,main}`、`volumetricCloud_reprojectCS.hlsl::{main,cloudmap_fallback}`、`volumetricCloud_upsamplePS.hlsl`、`volumetricCloudsHF.hlsli` | Q2四相位与opaque终点校验的**Reference**，没有直接源码复制计划 | 当前sample/opaque depth/history/moment及四相位是实读依据；不移植bindless、cloudmap退路、灰度T、maxMarchingDistance截尾、代表深度aerial或整个宿主框架。源内第三方notice不能因顶层MIT遗漏，若未来复制须逐段保留 |
+| 同Wicked pin，`skyAtmosphere_cameraVolumeLutCS.hlsl::main`、`skyAtmosphere.hlsli::{SampleMediumRGB,IntegrateScatteredLuminance}` | 空气volume成本/可适配性**对照研究** | camera volume生产每slice完整求积并带地面修正/平方depth与多散射近似；本轮不选新3D volume，不把已积分AP当局部q，不采用scalar空气T替代本地RGB |
+| [UnrealEngineSkyAtmosphere](https://github.com/sebh/UnrealEngineSkyAtmosphere/tree/183ead5bdacc701b3b626347a680a2f3cd3d4fbd)，`183ead5bdacc701b3b626347a680a2f3cd3d4fbd`，[MIT / Epic Games 2020](https://github.com/sebh/UnrealEngineSkyAtmosphere/blob/183ead5bdacc701b3b626347a680a2f3cd3d4fbd/LICENSE)，`Resources/RenderSkyCommon.hlsl::sampleMediumRGB`、`RenderSkyRayMarching.hlsl::IntegrateScatteredLuminance`、`SkyAtmosphereCommon.hlsl` | Q1局部sigma/q与解析step组织的**Reference**；原本地Bruneton kernel继续直接复用 | 保留本地高阶散射/颜色/Mie/ground数学，不选择该donor另一套多散射拟合LUT与camera volume；没有“移植Hillaire大气完成”声明 |
+| [Frostbite 2016 PBS](https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/s2016-pbs-frostbite-sky-clouds-new.pdf) §5.6.3/5.9.1；[Salvi GDC2016 Temporal Supersampling](https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf)，variance clipping段 | **Paper Reference**：解析step、代表深度AP收益/局限、gamma与ghosting/薄特征闪烁取舍 | 论文不作为任意源码复制许可证。AP单深度不满足当前任意透明z/重叠联合光学；variance clip从已有许可Takram内核拟移植，非从PDF虚构源码port |
+
+Local/Original：strict-zero连续格空气合并、density cell与air/checkpoint子段脱钩、ray-local误差检查Bruneton macro、phase格opaque硬分离与真实缺口repair、WebGPU队列/间接参数/版本/提交退休。没有现成donor同时提供任意透明深度、32prefix、完整miss、RGB联合空气、高阶Bruneton与反射自身方向语义，因此只局部复用成熟内核并明确组合差异，不复制C++/D3D12/Vulkan宿主或借论文名掩盖原创。
+
+固定Wicked/Sky源与实际LICENSE、tree/revision JSON及论文原件留本地忽略目录`.local/research/cloud-optimization-2026-11-08/`；Takram原件已在既有reference目录。实施开始时依据上表固定commit逐段核对并保留notice，若实际复制新增源码，在已有reference清单补文件hash；本轮仅研究不增加一套未使用第三方production依赖。Q1/Q2的算法误差、动态画质、生产GPU消费与全部生命周期尚未运行，不能将候选参数/成本模型标成已采用/已加速。
+
+
+2026-11-08 Q1/Q2用户授权后的实际切换：上表“未实施”保留为研究时点记录。`clouds.ts::{cloud_advance_limit,cloud_select_air,cloud_next_boundary}`为Local联合求积/采样适配；同内核已生成到View/prefix/transparent miss/SSSR/IBL capture。Takram density、secondary sun2/ground3、phase8/powder仍复用既有固定版本；未移植Hillaire另一套多散射LUT或Wicked cloudmap/宿主。
+
+`CloudView::CLOUD_VARIANCE_CLIP_WGSL/cloud_clip_aabb`为固定Takram具名clip的RGB scoped port，独立double四case最大差约1e-7；一二阶moment按真实phase lattice统计，L/T独立。整体Temporal为Adapted profile：保四相位、age≤3、opaque端点/各tap资格、当前prefix，增加高对比空间权重/有界clip创新和真实运动视差repair。初版高密度最大T约.1003失败保留，未放宽.03/.01阈值；三组64帧（低密度、示例密度、低太阳）及真实Renderer/诊断GPU消费通过范围见执行收口。普通移动1m/.256°限制退休，单帧>5°为cut；投影jitter不能单独触发实体视差repair。
+
+没有完整Takram temporalUpscale或完整联合云算法的忠实adoption声明；新的macro层级未缓存整棵二分树端点，采用小局部状态并计被拒候选/未收敛叶。无新第三方生产依赖，无空气volume/新增全屏纹理/额外submit。跨GPU、完整资产/极值长期画质及正式同条件净提速资格未完成，不能因上述局部正确性提升为AAA或Performance Improved。
+
+
+Q1/Q2最终查漏补充：half-grid宽<128且有真实风/相机运动时采用同kernel全current，保原误差要求，不建立第二pipeline；65×49奇数格8帧L/T差0。最终source `96f209ada92e9a5b7b12cbd37e32008220ec2287134d278fbf1c354d96aa8a2a`的数值200帧/诊断42帧/Renderer97帧及68合同unit通过，采用边界仍为具名clip scoped port、整体Temporal/联合积分Local/Adapt。完整细化树端点复用、独立物理全域/长时质量/跨GPU不冒称覆盖。
+
+
+## 2026-11-08 M4 Fog / Local Media 来源映射
+
+固定 [Godot 4.5 stable](https://github.com/godotengine/godot/tree/876b290332ec6f2e6d173d08162a02aa7e6ca46d)，revision `876b290332ec6f2e6d173d08162a02aa7e6ca46d`，MIT（Godot Engine contributors、Juan Linietsky、Ariel Manzur）。读取 `servers/rendering/renderer_rd/shaders/environment/volumetric_fog_process.glsl::{henyey_greenstein,MODE_DENSITY,MODE_FOG}`、`volumetric_fog.glsl` 与 `fog.cpp`；原件/完整LICENSE留`.local/research/fog-m4/`，生产notice见`engine/src/render/assets/fog/LICENSE`。
+
+| 上游阶段 | 本地owner/实际consumer | 保留与适配 |
+| --- | --- | --- |
+| `henyey_greenstein`（约248行） | `shaders/fog.ts::fog_phase` → 每个高度/盒介质太阳和Point/Spot source | Scoped mathematical port：保留归一化HG，不把不同g平均；两方向GPU检查 |
+| `MODE_FOG`（约693～722行）Beer步与连续累积 | `fog_beer` / 现有`cloud_step,cloud_compose` → CloudView / transparent arbitrary depth / Resolve / SSSR | Scoped mathematical port：保留透射与前向source累积；RGB适配、sigma→0解析极限、实际ray ds。既有cloud_step相同数学直接复用，不再新增独立column prefix |
+| `MODE_DENSITY`光照组织、local shape注入 | Reference → `FogView` density先于共享receiver、q后于lights/VSM | 本地集成，不称忠实移植Godot的cluster/RD布局、scalar extinction/view-Z、Halton/reprojection/history、local shadows/filter/fullscatter profile |
+| 现有EEngine VSM point kernel | `fogShadowWgsl`命名隔离现有`vsmSamplingWgsl(false,"point")` → 相机注入和world/reflection solar | Direct reuse/adapt：固定生产数学与fine/coarse/missing/clip过渡；descriptor/常量打包在View同帧buffer、同atlas，无额外submit |
+| 现有Takram/Bruneton和LightDatabase | 复用sun transmittance、irradiance/BSM、Point/Spot衰减和锥角 → Fog source | 不复制Godot光照宿主；天空半球近似、current coefficient+联合光学history是明确本地profile |
+
+Local/Original：Scene media版本/快照、View三角色fence池、RGB盒边界和fade、有限球域、共享LocalLightWork/VSM占用扩展、world方向重求、多介质重叠、与Cloud深度前缀的单流联合积分。当前基础高度tau/Beer/RGB重叠与真实生产march有独立GPU解析对照；生产Renderer、动态和生命周期结果只以执行计划§6日期化收口为准，不凭源码或编译晋级完整AAA/Performance Improved。
+
+
+### 2026-11-08 M4太阳体积光性能profile修订
+
+用户授权A→B→C重构并明确太阳光柱与光晕必须保留。Godot固定876b2903/MIT不变，实读MODE_DENSITY的directional shadow attenuation→HG source、MODE_FOG Beer组织：本轮**Reference + Local Adapt**为`FogView`16×16×48近场FP32 incident生产，现有VSM point kernel与cloud BSM仅在注入求值，`fog_incident/fog_world_value`空间插值后逐介质太阳HG；局部灯选等方profile。删除`fogShadowWgsl`及consumer每步VSM/全灯/1%精确memoization退路。远域高度雾解析tau/低频incident，近域几何体积阴影1500m上界。没有移植Godot完整RD/temporal/filter，也不将相机q用于任意反射方向。
+
+Takram b012ad06/MIT density、sun2/ground3、phase8与具名clip继续复用；joint support真实union、prefix实际请求/正代表深度/独立cloud wind标记、quarter尺寸与完整miss、RGB固定200..1600m空气宏段、opaque邻域重建和反射16步Fog为Local Adapt。明确改变前轮adaptive refinement质量profile；不称同质量或完整donor移植。光晕复用已存在大气前向散射和Filament来源Bloom，没有新增假光束mesh。示例石肋柱是普通VSM遮挡几何。
+
+首次21项Fog GPU数值与32帧Renderer组合通过范围已记录本轮日志；最终修正后的新鲜结果归执行计划，不以旧结果覆盖后续修改。完整AAA、跨GPU与正式性能资格仍不声明。
+
+
+本轮最终新GPU证据：Fog共享太阳incident/双方向HG等30项、云200帧原误差阈值、42帧diagnostic byte equal/零几何Fog无假prefix、32帧Renderer+太阳遮挡field min0/max1。stage/source限定的数学与既有内核复用声明成立，整体仍是本地适配profile；局部等方与1500m几何体积阴影范围不冒称Godot完整port。pre-cook仍未交付、启动几十秒/未达60FPS见执行计划，不晋升正式Performance Improved/AAA。
+
+### 2026-11-08 M5接线及需求范围修订
+
+Local integration：`SssrRuntime`共享stage preparation Promise；`fog_project/fog_incident`保留相机后方语义并在Cloud/SSSR consumer更新离屏incident；`CloudView`前缀覆盖最远透明需求并继续背景，fragment二分查同一节点区间，超范围完整direct。没有新增第三方算法或新donor归属。Takram b012ad06 / Godot876b2903 / Diligent既有pin/license和来源分类不变，不能把这些本地调度与lookup改动称为上游完整移植。
+
+新增真实GPU回归：10km有效前缀元数据、12km端点完整direct及1024步参考、Fog前/后投影与后向查询不读前向网格。完整renderer宿主位于`validation/cases/transparency-environment`，组合图像、动态、prefix overflow、真实device loss与资源销毁证据归执行计划M5记录；未授予跨GPU/AAA总资格。
+
+M5地平线数值修正：实读同一Takram pin `atmosphere/src/webgpu/common.ts::getTransmittance`、`runtime.ts::getScatteringParams`及`AtmosphereParameters.ts`默认剖面，保留LUT比值和整射线ground语义。本地原1e-5分母保护与半精度小值引发蓝色消光尖峰；`atmosphere_transmittance_ratio`低值通道改用同Earth消光剖面midpoint求积（8～128步），为**Local numeric adaptation**，没有冒称完整上游函数直接port。云球面因式分解、macro初始ground固定及planet终止无sky tail同属Local。`weather-m3`新增100条地平线读回/原蓝色spike回归、16条消光输入CPU4096对照；普通density/phase/散射阶数、Mie外推及来源notice不变。
+
+
+## 2026-11-09 天气透明移植到当前驻留几何
+
+直接来源为同仓库远端7327186c3a5b9b79f251a81f5becabd7f83b55df；原Diligent Tutorial29 OIT、Takram three-geospatial b012ad06d858fc035d88aacfd73f092f93c994e4 MIT、Fog Godot MIT及各自固定函数/notice继续归上面的来源映射。完整insertion/shading/tail、Cloud/BSM/IBL/prefix/repair、Fog介质及统一Resolve保留，不新增第三方算法或改换许可。
+
+Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输入改为ViewGeometryExecution/native_packet_visibility的驻留indexed pulling；CloudDemand/LocalLight/VSM receiver读取当前resident bounds并逐窗口累积；BLEND在本地metadata-only后实际asset lease激活/idle恢复时完整pin，选择强制exact。必须全窗口near insertion后再全窗口shade。主/透明profile共享同一算法和产品owner，不恢复已退休arena/partition ABI，不使用兼容桥。forward常量复用NativePublicationAbi，MASK裸coverage常量保留；材质/实例分类沿本地alpha-one证明一致。
+
+本次stage复用的WGSL/CPU参考及真实production消费者已由独立数值、14项GPU oracle和1080p联合宿主复核，具体profile、固定source身份和失败见[本地移植收口](../implementation/transparency-environment-execution-plan.md#g5-weather-port-20261109)。130层多窗口覆盖有/无primitive-index；24级exact source lease覆盖fence/idle/reload；真实device loss与最终显式GPU资源归零。整体仍是上述既有具名来源+本地适配，不将同仓库移植或diagnostic-only运行晋升成完整上游算法adoption、AAA或Performance Improved。

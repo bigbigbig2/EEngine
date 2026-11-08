@@ -1,3 +1,4 @@
+import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
 import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
 import { SurfelGiRenderer } from "../gi/surfel/SurfelGiRenderer.js";
@@ -54,9 +55,7 @@ import { NativeExecutionBins, planNativeExecutionBins } from "../surface/NativeE
 import { prepareAuthoredEnvironmentPipelines } from "../../gpu/GpuAuthoredEnvironment.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { localLightPublication, type LocalLightWorkFrame } from "../lighting/LocalLightWorkGenerator.js";
-import { PhysicalSkyPass } from "../passes/PhysicalSkyPass.js";
-import { AuthoredEnvironmentBackgroundPass } from "../passes/AuthoredEnvironmentBackgroundPass.js";
-import { AerialPerspectivePass } from "../passes/AerialPerspectivePass.js";
+import { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
 import { FrameProgramCache, type FrameProgram } from "../program/FrameProgram.js";
 import { assertFrameProgramBindings, type SceneFrameBindings } from "../program/FrameProgramBindings.js";
 import { lowerFrameProgram, type FrameProgramOwners } from "../program/FrameProgramLowering.js";
@@ -102,9 +101,12 @@ import {
   type AmbientOcclusionSettings
 } from "../ao/AmbientOcclusionSettings.js";
 import { prepareMaterialTextureProducts } from "../../assets/PcMaterialTextures.js";
-import { compileCanonicalMaterial } from "../../material/CanonicalMaterial.js";
+import { compileCanonicalMaterial, materialCoverageMode } from "../../material/CanonicalMaterial.js";
 import type { GraphicsMemoryEvidence, GraphicsOwnerCreationEvidence } from "../../gpu/GraphicsContext.js";
-import { PhysicalEnvironmentRuntime } from "../environment/PhysicalEnvironmentRuntime.js";
+import {
+  PhysicalEnvironmentRuntime,
+  type PhysicalEnvironmentView
+} from "../environment/PhysicalEnvironmentRuntime.js";
 import { type PreExposureContract } from "../RadiometryContract.js";
 import { negotiateVsmCapabilities, type VsmResourceBudget } from "../vsm/VsmCapabilities.js";
 import { VsmResources, type VsmDiagnostics } from "../vsm/VsmResources.js";
@@ -138,6 +140,8 @@ interface ViewObservation {
   readonly lightRevision: number;
   readonly environmentRevision: number;
   readonly sourceRevision: number;
+  readonly weatherRevision: number;
+  readonly sources: readonly (readonly [object, number, number])[];
 }
 interface ViewFrameBatch {
   readonly frame: FrameEncoding;
@@ -152,6 +156,8 @@ interface ViewFrameBatch {
   readonly observations: readonly ViewObservation[];
   readonly motion: Map<Scene, number>;
   readonly worldEnvironment: Map<Scene, number | null | undefined>;
+  readonly mediaSnapshots: Map<Scene, ReturnType<Scene["volumetrics"]["snapshot"]>>;
+  readonly environmentSnapshots: Map<Scene, ReturnType<Scene["physical_environment"]["snapshot"]>>;
   readonly devicePrepared: Set<object>;
 }
 
@@ -245,16 +251,15 @@ export class Renderer {
     state = this._defaultViewState,
     world = this.obtainWorldState(scene)
   ): boolean {
-    if (runtime.transparentInstanceCount !== 0) {
-      throw new Error("Non-constant BLEND requires a transparency composition provider; geometry cannot silently omit its instances");
-    }
     const native = runtime.nativeMaterials!;
-    const lit = native.hasLit;
+    const lit = native.hasLit || scene.volumetrics.enabled;
     const ao = this._ambientOcclusionSettings;
-    const aoEnabled = lit && ao.enabled && ao.strength > 0 && native.publication.bins.length > 0;
+    const aoEnabled =
+      native.hasOpaqueLit && ao.enabled && ao.strength > 0 && native.publication.bins.length > 0;
     const shadow =
       lit &&
       world.physical !== null &&
+      scene.physical_environment.solarEnabled &&
       this._shadowVisibilityEnabled &&
       world.vsm !== null &&
       world.vsm.profile !== "shadow-disabled";
@@ -271,7 +276,7 @@ export class Renderer {
       debug === RenderDebugViewValue.HistoryValidity ||
       debug === RenderDebugViewValue.Reactive;
     const reflectionEnabled =
-      lit &&
+      native.hasOpaqueLit &&
       runtime.instanceCount > 0 &&
       this._screenSpaceReflectionsSettings.enabled &&
       this._screenSpaceReflectionsSettings.strength > 0;
@@ -287,7 +292,7 @@ export class Renderer {
     // the identity of every streamed material directory. VSM retains its
     // actual publication dependency because it prepares caster classes here.
     const nativeProfile = shadow ? `${native.identity}/${native.revision}` : String(native.publication.bins.length === 0);
-    const key = `${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
+    const key = `${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${scene.physical_environment.source}/${native.hasTransparency}/${scene.volumetrics.enabled}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
     const current = this.pipelineReadiness.get(state);
     if (current?.key === key) {
       if (current.error !== undefined) {
@@ -297,6 +302,7 @@ export class Renderer {
     }
     const candidate = { key, ready: false, error: undefined as unknown };
     const preparationJob = this.devtools.beginObservedJob("Renderer", "scene-pipeline-prepare");
+
     this.pipelineReadiness.set(state, candidate);
     this.startup.firstPrepareStartedAtMs ??= performance.now();
     const jobs: Promise<unknown>[] = [this.initialPipelinePreparation];
@@ -330,6 +336,18 @@ export class Renderer {
       if (lightRecords) {
         jobs.push(GPUDatabase.preparePipelines(this._graphics));
       }
+      if (reflectionEnabled && state.reflection) {
+        jobs.push(
+          state.reflection.prepareOpticalProfile(
+            world.physical &&
+              (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
+              ? "cloud"
+              : world.physical
+                ? "air"
+                : "none"
+          )
+        );
+      }
       if (aoEnabled) {
         jobs.push(
           this._xeGtaoPreparation.preparePipelines(),
@@ -347,18 +365,48 @@ export class Renderer {
       if (this.bloom_enabled) {
         jobs.push(this._bloom.preparePipelines());
       }
-      if (world.physical) {
+      jobs.push(
+        this._environmentResolve.preparePipelines({
+          physical: world.physical !== null,
+          oit: native.hasTransparency,
+          masks:
+            policy !== "bypass" &&
+            (native.hasTransparency ||
+              scene.physical_environment.weather.snapshot().enabled ||
+              scene.volumetrics.enabled),
+          clouds: scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled,
+          diagnostic: this.weatherDiagnosticsEnabled()
+        })
+      );
+      if (native.hasTransparency) {
+        const layerBytes = state.width * state.height * 16;
+        if (
+          layerBytes > this.device.limits.maxStorageBufferBindingSize ||
+          layerBytes > this.device.limits.maxBufferSize
+        ) {
+          throw new RangeError(
+            "Transparency nearest layers exceed negotiated full-resolution storage capacity"
+          );
+        }
+        jobs.push(state.transparency.preparePipelines());
+      }
+      if (
+        world.physical &&
+        (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
+      ) {
         jobs.push(
-          world.physical.preparePipelines(),
-          this._physicalSky!.preparePipelines(),
-          this._aerialPerspective!.preparePipelines()
+          world.physical.clouds.prepare(),
+          world.physical.ibl.prepareCloudPipelines(),
+          state.clouds.prepare(this.weatherDiagnosticsEnabled()),
+          state.cloudDemand.prepare(),
+          ...(scene.volumetrics.enabled ? [state.fog.prepare()] : [])
         );
       }
-      if (lit && scene.lights.environment) {
-        jobs.push(
-          prepareAuthoredEnvironmentPipelines(this._graphics),
-          this._authoredBackground.preparePipelines()
-        );
+      if (world.physical) {
+        jobs.push(world.physical.preparePipelines());
+      }
+      if (scene.physical_environment.source === "authored" && scene.lights.environment) {
+        jobs.push(prepareAuthoredEnvironmentPipelines(this._graphics));
       }
       if (shadow) {
         jobs.push(
@@ -465,9 +513,7 @@ export class Renderer {
   private _xeGtaoPreparation!: XeGtaoPreparationPass;
   private _xeGtaoMain!: XeGtaoMainPass;
   private _xeGtaoFilter!: XeGtaoFilterPass;
-  private _physicalSky: PhysicalSkyPass | null = null;
-  private _aerialPerspective: AerialPerspectivePass | null = null;
-  private _authoredBackground!: AuthoredEnvironmentBackgroundPass;
+  private _environmentResolve!: EnvironmentResolvePass;
   private _authoredBackgroundExposure = 1;
   private _authoredBackgroundBlur = 0;
   private presentationExposure = 1;
@@ -765,7 +811,11 @@ export class Renderer {
           () => this._frame_count,
           command
         );
-        const nativeReady = this.prepareNativeScenePipelines(handle, command);
+        const nativeReady = this.prepareNativeScenePipelines(
+          handle,
+          command,
+          owner.scene.physical_environment.weather.snapshot().enabled || owner.scene.volumetrics.enabled
+        );
         void nativeReady.catch(() => undefined);
         const contentReady = this.waitForPublicationContent(owner, epoch, frameOwned);
         void contentReady.catch(() => undefined);
@@ -783,7 +833,7 @@ export class Renderer {
           );
           this.canPreparePipelines(staged, owner.scene);
           if (this.initialReflectionProfile(staged.materials) !== "off") {
-            this.startReflectionPreparation();
+            this.startReflectionPreparation(this._defaultViewState, owner.scene);
           }
         } catch (error) {
           await Promise.allSettled([nativeReady, contentReady]);
@@ -1431,7 +1481,6 @@ export class Renderer {
     }
     this._authoredBackgroundExposure = exposure;
     this._authoredBackgroundBlur = blur;
-    this._authoredBackground?.setSettings({ exposure, blur });
   }
   setToneMapping(mode: "engine" | "neutral" | "aces" | "reinhard"): void {
     this._displayToneMapping = mode;
@@ -1590,7 +1639,9 @@ export class Renderer {
   }
   private initialReflectionProfile(materials: readonly StandardMaterial[]): SssrProfile {
     const settings = this._screenSpaceReflectionsSettings;
-    return settings.enabled && settings.strength > 0 && materials.some((material) => !material.is_unlit)
+    return settings.enabled &&
+      settings.strength > 0 &&
+      materials.some((material) => !material.is_unlit && materialCoverageMode(material) !== "transparent")
       ? "base-coat"
       : "off";
   }
@@ -1630,7 +1681,7 @@ export class Renderer {
 
   /** Real SSSR owner creation stays behind scene demand and retirement.
    * Native material output preparation does not own this effect's lifetime. */
-  private startReflectionPreparation(state = this._defaultViewState): void {
+  private startReflectionPreparation(state = this._defaultViewState, scene?: Scene): void {
     if (state.reflection !== null || state.reflectionReady !== null || state.reflectionError !== undefined) {
       return;
     }
@@ -1639,7 +1690,12 @@ export class Renderer {
     state.reflectionReady = SssrRuntime.create(
       device,
       this._initializationConfig?.screenSpaceReflectionsMemory,
-      this._graphics.resource_accounting
+      this._graphics.resource_accounting,
+      scene && (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
+        ? "cloud"
+        : scene && scene.physical_environment.source === "physical"
+          ? "air"
+          : "none"
     ).then(
       (owner) => {
         if (
@@ -1664,7 +1720,8 @@ export class Renderer {
 
   private async prepareNativeScenePipelines(
     handle: GpuRenderWorldHandle,
-    command: GPUCommandContext
+    command: GPUCommandContext,
+    clouds: boolean
   ): Promise<void> {
     const world = this._graphics.render_world;
     const runtime = world.previewStagedRuntime(handle);
@@ -1680,7 +1737,8 @@ export class Renderer {
         this._surfelGiSettings.enabled,
         true,
         this._vsmSettings.filterMode,
-        ambientOcclusionConsumer(this._ambientOcclusionSettings)
+        ambientOcclusionConsumer(this._ambientOcclusionSettings),
+        clouds
       );
       await this.imagePreparationTail;
       await this.drainImagePreparation();
@@ -1878,6 +1936,7 @@ export class Renderer {
       "primitive-index",
       "subgroups",
       "timestamp-query",
+      "float32-blendable",
       ...(options.device === undefined ? ["clip-distances" as const] : [])
     ] as const) {
       if ((options.device?.features ?? adapter.features).has(feature)) requiredFeatures.add(feature);
@@ -2015,7 +2074,7 @@ export class Renderer {
     this._xeGtaoFilter = new XeGtaoFilterPass(device);
     this._present = new SurfacePresentPass(device, this._format, this._displayProfile);
     this.presents.set(this._format, this._present);
-    this._authoredBackground = new AuthoredEnvironmentBackgroundPass(this._graphics);
+    this._environmentResolve = new EnvironmentResolvePass(device);
     this._defaultViewState = new ViewRenderState(
       this._graphics,
       config,
@@ -2033,8 +2092,6 @@ export class Renderer {
     // generation without owning the LUT lifetime.
     if (config.enablePhysicalEnvironment !== false) {
       this._environmentRuntime = new PhysicalEnvironmentRuntime(device);
-      this._physicalSky = new PhysicalSkyPass(this._graphics);
-      this._aerialPerspective = new AerialPerspectivePass(device);
     }
 
     this.resize(this._width, this._height, true);
@@ -2053,11 +2110,7 @@ export class Renderer {
       this._defaultViewState.exposure.preparePipelines(),
       ...(this.bloom_enabled ? [this._bloom.preparePipelines()] : []),
       ...(this._environmentRuntime
-        ? [
-            this._environmentRuntime.preparePipelines(),
-            this._physicalSky!.preparePipelines(),
-            this._aerialPerspective!.preparePipelines()
-          ]
+        ? [this._environmentRuntime.preparePipelines(), this._environmentResolve.preparePipelines()]
         : []),
       ...(initialPolicy !== "bypass"
         ? [
@@ -2136,6 +2189,15 @@ export class Renderer {
     });
   }
 
+  private weatherDiagnosticsEnabled(): boolean {
+    const runtime = this._instrumentation.runtime;
+    return (
+      runtime.mode !== "off" &&
+      runtime.profileId !== null &&
+      (runtime.profile(runtime.profileId)?.groups.includes("weather") ?? false)
+    );
+  }
+
   private diagnosticLayoutKey(visibilityDiagnostics: boolean): string {
     return (
       (this._rendererConfig.diagnosticExperiment?.vsmReceiverDemand ? "vsm-receiver-workgroups-v1" : "none") +
@@ -2155,6 +2217,7 @@ export class Renderer {
       visibility: this._visibilityFeature,
       temporalSeed: state.seed,
       surface: state.surface,
+      transparency: state.transparency,
       sssrDebug: this._sssrDebug,
       radiometry: state.exposure,
       bloom: this._bloom,
@@ -2163,9 +2226,7 @@ export class Renderer {
       xeGtaoMain: this._xeGtaoMain,
       xeGtaoFilter: this._xeGtaoFilter,
       present: this.presentFor(state.format),
-      sky: this._physicalSky,
-      authoredBackground: this._authoredBackground,
-      aerial: this._aerialPerspective,
+      environmentResolve: this._environmentResolve,
       localLightWork: state.localLights,
       vsmDepthBounds: world?.depthBounds ?? this._vsmDepthBounds,
       vsmReceiverDemand: this._vsmReceiverDemand,
@@ -2472,6 +2533,8 @@ export class Renderer {
       state.seed.releaseHistory();
       state.ao.releaseHistory();
       state.surface.releaseFrameResources();
+      state.transparency.releaseFrameResources(state.lastFence);
+      state.clouds.release(state.lastFence);
       state.reflection?.releaseHistory();
       const retirement = state.lastFence.then(() => {
         if (state.extentRetirement === retirement) {
@@ -2557,7 +2620,9 @@ export class Renderer {
       sceneRevision: view.scene.changeRevision,
       lightRevision: view.scene.lights.version,
       environmentRevision: view.scene.physical_environment.revision,
-      sourceRevision: view.scene.renderSourceRevision
+      sourceRevision: view.scene.renderSourceRevision,
+      weatherRevision: view.scene.physical_environment.weather.snapshot().revision,
+      sources: view.scene.sources.map((source) => [source, source.generation, source.revision] as const)
     };
   }
 
@@ -2630,6 +2695,7 @@ export class Renderer {
         o.scene.changeRevision === o.sceneRevision &&
         o.scene.lights.version === o.lightRevision &&
         o.scene.physical_environment.revision === o.environmentRevision &&
+        o.scene.physical_environment.weather.snapshot().revision === o.weatherRevision &&
         !o.scene.disposed &&
         o.sourceRevision === o.scene.renderSourceRevision
       );
@@ -2863,7 +2929,70 @@ export class Renderer {
     }
     const runtime = this._graphics.render_world_if_created?.runtime(scene);
     if (!runtime) {
-      return true;
+      const source = scene.physical_environment.source;
+      const key = `empty/${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${world.identity}/${state.format}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${source}/${this.fsr3_enabled}/${this.bloom_enabled}/fog-${scene.volumetrics.enabled}/${scene.volumetrics.heightFog.localLighting}/weatherDiagnostics-${this.weatherDiagnosticsEnabled()}`;
+      let entry = this.pipelineReadiness.get(state);
+      if (entry?.key !== key) {
+        entry = { key, ready: false, error: undefined as unknown };
+        this.pipelineReadiness.set(state, entry);
+        const pending = entry;
+        const jobs = [
+          this.initialPipelinePreparation,
+          state.seed.preparePipelines(),
+          state.transparency.preparePipelines(),
+          state.exposure.preparePipelines(),
+          this.presentFor(state.format).preparePipelines(false)
+        ];
+        if (scene.volumetrics.enabled && scene.volumetrics.heightFog.localLighting) {
+          jobs.push(state.localLights.ready);
+        }
+        const clouds = scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled;
+        jobs.push(
+          this._environmentResolve.preparePipelines({
+            physical: world.physical !== null,
+            oit: false,
+            masks: this.fsr3_enabled && observation.view.options.temporal !== false && clouds,
+            clouds,
+            diagnostic: this.weatherDiagnosticsEnabled()
+          })
+        );
+        if (
+          world.physical &&
+          (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
+        ) {
+          jobs.push(
+            world.physical.clouds.prepare(),
+            world.physical.ibl.prepareCloudPipelines(),
+            state.clouds.prepare(this.weatherDiagnosticsEnabled()),
+            state.cloudDemand.prepare(),
+            ...(scene.volumetrics.enabled ? [state.fog.prepare()] : [])
+          );
+        }
+        if (world.physical) {
+          jobs.push(world.physical.preparePipelines());
+        }
+        if (source === "authored") {
+          jobs.push(prepareAuthoredEnvironmentPipelines(this._graphics));
+        }
+        if (this.fsr3_enabled && observation.view.options.temporal !== false) {
+          jobs.push(state.fsr3.preparePipelines(state.width, state.height));
+        }
+        if (this.bloom_enabled) {
+          jobs.push(this._bloom.preparePipelines());
+        }
+        void Promise.all(jobs).then(
+          () => {
+            pending.ready = true;
+          },
+          (error) => {
+            pending.error = error;
+          }
+        );
+      }
+      if (entry.error !== undefined) {
+        throw entry.error;
+      }
+      return entry.ready;
     }
     if (this._surfelGiSettings.enabled && (this._publications.get(scene)?.pendingModels ?? 0) > 0) {
       // Infinite donor rays require the complete source domain. Preparing a
@@ -2875,6 +3004,9 @@ export class Renderer {
     // Resolve pending material edits before deciding whether any lit receiver
     // still exists. The second readiness check includes the resulting profile.
     runtime.nativeMaterials!.setSurfelGiEnabled(this._surfelGiSettings.enabled);
+    runtime.nativeMaterials!.setCloudProfile(
+      scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled
+    );
     runtime.nativeMaterials!.setVsmFilterProfile(this._vsmSettings.filterMode);
     runtime.nativeMaterials!.setAmbientOcclusionProfile(
       ambientOcclusionConsumer(this._ambientOcclusionSettings)
@@ -2888,7 +3020,7 @@ export class Renderer {
     const reflectionEnabled =
       reflectionSettings.enabled &&
       reflectionSettings.strength > 0 &&
-      runtime.nativeMaterials!.hasLit &&
+      runtime.nativeMaterials!.hasOpaqueLit &&
       runtime.instanceCount > 0;
     if (reflectionEnabled && state.reflectionRetirement !== null) {
       this._lastFrameDeferral = "gpu-completion";
@@ -2916,7 +3048,7 @@ export class Renderer {
       );
       if (state.reflectionError !== undefined) throw state.reflectionError;
       if (state.reflection === null) {
-        this.startReflectionPreparation(state);
+        this.startReflectionPreparation(state, scene);
         this._lastFrameDeferral = "publication-ready";
         return false;
       }
@@ -2995,13 +3127,13 @@ export class Renderer {
       );
     const runtime = this._graphics.render_world_if_created?.runtime(scene);
     if (!runtime) {
-      return this.renderEmptyScene(observation, batch);
+      return this.renderEmptyScene(observation, batch, timeDeltaSeconds);
     }
     const reflectionSettings = this._screenSpaceReflectionsSettings;
     const reflectionEnabled =
       reflectionSettings.enabled &&
       reflectionSettings.strength > 0 &&
-      runtime.nativeMaterials!.hasLit &&
+      runtime.nativeMaterials!.hasOpaqueLit &&
       runtime.instanceCount > 0;
     const reflectionProfile = runtime.nativeMaterials!.reflectionProfile;
     const firstWorldView = !batch.worlds.has(scene);
@@ -3055,7 +3187,7 @@ export class Renderer {
     });
     const cameraCut = state.resetPending || state.worldBaseline !== world.motionRevision;
     const ambientOcclusion = this._ambientOcclusionSettings;
-    const ambientOcclusionKey = runtime.nativeMaterials!.hasLit ? this._ambientOcclusionKey : null;
+    const ambientOcclusionKey = runtime.nativeMaterials!.hasOpaqueLit ? this._ambientOcclusionKey : null;
     const ambientOcclusionChanged = ambientOcclusionKey !== state.aoKey;
     const reflectionColorKey = reflectionEnabled
       ? JSON.stringify([
@@ -3105,6 +3237,11 @@ export class Renderer {
         batch.devicePrepared.add(streaming);
       }
       command.diagnostics?.add(RendererMetric.PublishedGeometryPages, publishedGeometryPages);
+      const environmentSourceKey = `${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${scene.physical_environment.source}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
+      if (state.environmentSourceKey !== environmentSourceKey) {
+        state.invalidate();
+        state.reflection?.invalidate();
+      }
       if (ambientOcclusionKey !== state.aoKey || reflectionColorKey !== state.reflectionColorKey) {
         state.temporal.histories.invalidateNames(["color"], "explicit");
         state.fsr3.invalidate();
@@ -3149,17 +3286,32 @@ export class Renderer {
       }
 
       state.targets.setFrameIndex(sampleIndex);
+      const environmentSource =
+        scene.physical_environment.source === "physical" && world.physical === null
+          ? "none"
+          : scene.physical_environment.source;
+      if (environmentSource === "authored" && scene.lights.environment === undefined) {
+        throw new Error("Authored environment source requires Scene.lights.environment");
+      }
       if (firstWorldView) {
-        environmentGeneration = world.physical?.record(
-          command.gpu_encoder,
-          scene.physical_environment.snapshot(),
-          [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!]
-        );
+        const snapshot = batch.environmentSnapshots.get(scene)!;
+        environmentGeneration = world.physical?.record(command.gpu_encoder, snapshot);
         batch.worldEnvironment.set(scene, environmentGeneration);
+        batch.aborts.push(() => world.physical?.abortViews());
+        batch.commits.push((fence) => world.physical?.commitViews(fence));
       } else {
         environmentGeneration = batch.worldEnvironment.get(scene);
       }
-      if (environmentGeneration !== undefined && environmentGeneration !== null) {
+      const environmentView =
+        world.physical?.selectView(
+          command,
+          batch.environmentSnapshots.get(scene)!,
+          [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
+          environmentSource === "physical" && runtime.nativeMaterials!.hasLit,
+          state,
+          cameraCut || cameraChanged || state.resetPending
+        ) ?? null;
+      if (firstWorldView && environmentGeneration !== undefined && environmentGeneration !== null) {
         world.physical!.writeParameters((buffer, data) =>
           command.writeBuffer(buffer, 0, data, 0, data.byteLength)
         );
@@ -3167,8 +3319,11 @@ export class Renderer {
       const environment = this._environments.obtain(scene);
       const { activeSets, textureBankMask } = this.obtainShadingFacts(runtime);
       const hasLit = runtime.nativeMaterials!.hasLit;
-      if (hasLit && firstWorldView) {
-        environment.lights.update(command);
+      if (
+        (hasLit || scene.volumetrics.enabled || scene.physical_environment.source === "authored") &&
+        firstWorldView
+      ) {
+        environment.lights.update(command, false, environmentSource === "authored");
       }
       if (scenePrepare) command.diagnostics!.endCpu(scenePrepare);
       viewPrepare = command.diagnostics?.beginCpu(11);
@@ -3207,7 +3362,7 @@ export class Renderer {
       view.update(command);
       const giSettings = this._surfelGiSettings;
       let surfelGiFrame: SurfelGiRendererFrame | null = null;
-      if (giSettings.enabled && hasLit) {
+      if (giSettings.enabled && runtime.nativeMaterials!.hasOpaqueLit) {
         const capturedCamera = Array.from(camera.worldMatrix);
         const capturedProjection = Array.from(camera.projectionMatrix);
         world.surfelGi ??= new SurfelGiRenderer(this._graphics, this.deviceEpoch);
@@ -3222,8 +3377,8 @@ export class Renderer {
           height,
           view,
           lights: environment.lights,
-          physical: world.physical,
-          authoredEnvironment: scene.lights.environment !== undefined
+          physical: environmentView,
+          authoredEnvironment: environmentSource === "authored"
         });
         if (viewPrepare) {
           command.diagnostics!.endCpu(viewPrepare);
@@ -3261,8 +3416,9 @@ export class Renderer {
       const colorHistory = state.temporal.histories.state("color");
       const sunDirection = scene.physical_environment.snapshot().sunDirectionWorld;
       const vsmEnabled =
-        hasLit &&
+        (hasLit || (scene.volumetrics.enabled && scene.volumetrics.heightFog.shadows)) &&
         world.physical !== null &&
+        scene.physical_environment.solarEnabled &&
         this._shadowVisibilityEnabled &&
         world.vsm !== null &&
         world.vsm.profile !== "shadow-disabled";
@@ -3509,9 +3665,8 @@ export class Renderer {
         )
       };
       let finalPixelLighting:
-        | import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame
-        | null = null;
-      if (hasLit) {
+        import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame | null = null;
+      if (hasLit || scene.volumetrics.enabled) {
         const publication = localLightPublication(environment.lights);
         const lookupCount =
           publication.ids.length === 0 ? 1 : Math.ceil(width / 32) * Math.ceil(height / 32) * 24;
@@ -3550,9 +3705,31 @@ export class Renderer {
           },
           frameIndex,
           deviceEpoch: this.deviceEpoch,
-          mode: publication.ids.length === 0 ? 0 : 2
+          mode: publication.ids.length === 0 ? 0 : 2,
+          media: scene.volumetrics.enabled
         });
       }
+      const fogFrame = state.fog.stage(
+        command,
+        scene,
+        camera,
+        width,
+        height,
+        localLightWork,
+        batch.mediaSnapshots.get(scene)!,
+        finalPixelLighting?.plan.descriptorCount ?? 1
+      );
+      const frameEnvironment =
+        environmentView && fogFrame && environmentView.clouds
+          ? {
+              ...environmentView,
+              clouds: {
+                ...environmentView.clouds,
+                fogBuffer: fogFrame.buffer,
+                fogShadow: vsmEnabled ? world.vsm!.atlasDepthView! : environmentView.clouds.fogShadow
+              }
+            }
+          : environmentView;
       const graphBindings: SceneFrameBindings = {
         kind: "scene",
         diagnosticsCounterBuffer: this._instrumentation.counterBuffer ?? runtime.counterSink,
@@ -3585,12 +3762,13 @@ export class Renderer {
         aoSampleIndex: sampleIndex,
         radiometry: state.exposure,
         authoredBackground: Object.freeze({
+          source: environmentSource,
           exposure: this._authoredBackgroundExposure,
           blur: this._authoredBackgroundBlur
         }),
         displayToneMapping: this._displayToneMapping,
         lightingEnvironmentRevision:
-          scene.lights.environment !== undefined
+          environmentSource === "authored"
             ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
             : (environmentGeneration ?? world.physical?.state.active?.snapshot.generation ?? 0),
         lightingLightRevision: environment.lights.publicationRevision,
@@ -3598,7 +3776,11 @@ export class Renderer {
         finalPixelLighting,
         localLightCounters: runtime.counterSink,
         lightingSunRevision: environmentGeneration ?? world.physical?.state.active?.snapshot.generation ?? 0,
-        environment: world.physical,
+        environment: frameEnvironment,
+        fog: fogFrame,
+        fogOwner: state.fog,
+        clouds: state.clouds,
+        cloudDemand: state.cloudDemand,
         vsm: world.vsm,
         vsmFrame:
           vsmPreview === null
@@ -3643,17 +3825,23 @@ export class Renderer {
         activeSets,
         textureBankMask,
         hasLit,
+        hasTransparency: runtime.nativeMaterials?.hasTransparency ?? false,
         surfelGi: surfelGiFrame !== null,
         reflectionProfile,
         reflectionResolution: reflectionSettings.reflectionResolution,
         reflectionDebugLobe: this._reflectionDebugLobe,
         aoProfile:
-          ambientOcclusion.enabled && ambientOcclusion.strength > 0 && hasLit && activeSets.length > 0
+          ambientOcclusion.enabled &&
+          ambientOcclusion.strength > 0 &&
+          runtime.nativeMaterials!.hasOpaqueLit &&
+          activeSets.length > 0
             ? ambientOcclusion.mode
             : "off",
         shadowProfile: vsmEnabled ? world.vsm!.profile : hasLit ? "shadow-disabled" : "off",
         physicalEnvironment: world.physical !== null,
-        authoredEnvironment: hasLit && scene.lights.environment !== undefined,
+        clouds: scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled,
+        fog: scene.volumetrics.enabled,
+        environmentSource,
         fsr3Enabled: this.fsr3_enabled && descriptor.options.temporal !== false,
         bloomEnabled: this.bloom_enabled,
         debugView: this._render_debug_view
@@ -3762,15 +3950,24 @@ export class Renderer {
         }
         state.temporalPolicy = temporalPolicy;
         state.surface.commit(command.gpuDone);
+        if (!runtime.nativeMaterials!.hasTransparency) {
+          state.transparency.releaseFrameResources(command.gpuDone);
+        }
         if (!reflectionEnabled) {
           this.retireReflections(command.gpuDone, state);
           state.reflectionReady = null;
           state.reflectionInitialization++;
           this._sssrDebug.releaseBindings();
         }
-        if (!hasLit) {
+        if (!hasLit && !scene.volumetrics.enabled) {
           state.localLights.releaseFrameResources();
           state.lighting.releaseFrameResources();
+        }
+        state.environmentSourceKey = environmentSourceKey;
+        if (!(scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled))
+          state.clouds.release(command.gpuDone);
+        if (!scene.volumetrics.enabled) {
+          state.fog.release(command.gpuDone);
         }
         state.exposure.commit(command.gpuDone);
         state.temporal.commit(sampleIndex);
@@ -3864,38 +4061,209 @@ export class Renderer {
     }
   }
 
-  private renderEmptyScene(observation: ViewObservation, batch: ViewFrameBatch): boolean {
+  private renderEmptyScene(
+    observation: ViewObservation,
+    batch: ViewFrameBatch,
+    deltaSeconds: number
+  ): boolean {
     const command = batch.frame.command;
     if (!batch.devicePrepared.has(this.device)) {
       GeometryProductBytePool.prepareDeviceFrame(this.device, command);
       this._graphics.encodeFrameMaintenance(command);
       batch.devicePrepared.add(this.device);
     }
-    const { state } = observation;
-    const pass = command.gpu_encoder.beginRenderPass({
-      label: "View/empty color",
-      colorAttachments: [
-        {
-          view: this.observationOutput(observation, batch).createView(),
-          loadOp: "clear",
-          storeOp: "store",
-          clearValue: [0, 0, 0, 1]
+    const { state, scene, world, view: descriptor } = observation;
+    const source =
+      scene.physical_environment.source === "physical" && world.physical === null
+        ? "none"
+        : scene.physical_environment.source;
+    if (source === "authored" && !scene.lights.environment) {
+      throw new Error("Authored environment source requires Scene.lights.environment");
+    }
+    const first = !batch.worlds.has(scene);
+    batch.worlds.add(scene);
+    const snapshot = batch.environmentSnapshots.get(scene)!;
+    if (first) {
+      const generation = world.physical?.record(command.gpu_encoder, snapshot);
+      batch.worldEnvironment.set(scene, generation);
+      batch.aborts.push(() => {
+        world.physical?.abortViews();
+        if (generation != null) {
+          world.physical?.abort(generation);
         }
-      ]
+      });
+      batch.commits.push((fence) => {
+        world.physical?.commitViews(fence);
+        if (generation != null) {
+          world.physical?.commit(generation, fence);
+        }
+      });
+      if (generation != null) {
+        world.physical!.writeParameters((buffer, data) =>
+          command.writeBuffer(buffer, 0, data, 0, data.byteLength)
+        );
+      }
+    }
+    const environment = this._environments.obtain(scene);
+    if (first && (source === "authored" || scene.volumetrics.enabled)) {
+      environment.lights.update(command, false, true);
+    }
+    const gpuView = this._views.obtain(descriptor, environment, state.camera);
+    const policy = frameTemporalPolicy({
+      internalWidth: state.width,
+      internalHeight: state.height,
+      outputWidth: state.outputWidth,
+      outputHeight: state.outputHeight,
+      fsr3Enabled: this.fsr3_enabled && descriptor.options.temporal !== false
     });
-    pass.end();
-    batch.commits.push((fence) => {
+    const sourceKey = `${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${source}/${scene.lights.version}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
+    if (state.historyRuntime !== null || state.environmentSourceKey !== sourceKey) {
       state.invalidate();
+    }
+    state.radiometry.beginFrame(scene.physical_environment.revision);
+    state.exposure.prepareFrame(deltaSeconds);
+    gpuView.setViewportSize(state.width, state.height, state.lastFence);
+    gpuView.setJitter(0, 0);
+    gpuView.update(command);
+    const camera = gpuView.gpu_camera_state;
+    batch.aborts.push(() => {
+      state.fsr3.abort();
+      state.seed.abort();
+      state.exposure.abort();
+    });
+    state.seed.prepare(
+      state.width,
+      state.height,
+      policy === "upscale" ? "upscale" : "native",
+      {
+        view: state.camera.viewMatrix,
+        projection: camera.projectionMatrix,
+        inverseView: camera.view_matrix_inverse,
+        inverseProjection: camera.projection_matrix_inverse,
+        jitter: [0, 0],
+        preExposure: 1
+      },
+      state.resetPending
+    );
+    state.seed.attach(command, policy === "bypass" ? "surface-writer" : "classification");
+    if (policy !== "bypass") {
+      state.fsr3.prepareFrame(command, {
+        renderWidth: state.width,
+        renderHeight: state.height,
+        outputWidth: state.outputWidth,
+        outputHeight: state.outputHeight,
+        jitter: [0, 0],
+        cameraNear: state.camera.near,
+        cameraFar: state.camera.far,
+        cameraFovY: state.camera.fovRadians,
+        cameraInfiniteFar: state.camera.isInfiniteFar,
+        frameTimeMs: deltaSeconds * 1000,
+        reset: state.resetPending || !state.seed.frame.previousValid,
+        historyReadIndex: state.seed.frame.historyReadIndex
+      });
+    }
+    const zeroPublication =
+      scene.volumetrics.enabled && scene.volumetrics.heightFog.localLighting
+        ? localLightPublication(environment.lights)
+        : null;
+    const zeroLocal = zeroPublication
+      ? state.localLights.prepare({
+          publication: zeroPublication,
+          view: {
+            width: state.width,
+            height: state.height,
+            near: state.camera.near,
+            far: state.camera.far,
+            depthConversion: [0, state.camera.near],
+            projection: [camera.projectionMatrix[0]!, camera.projectionMatrix[5]!, 0, 0],
+            view: state.camera.viewMatrix
+          },
+          frameIndex: this.frame_count,
+          deviceEpoch: this.deviceEpoch,
+          mode: zeroPublication.ids.length ? 1 : 0
+        })
+      : null;
+    if (zeroLocal) {
+      state.localLights.encode(command, zeroLocal);
+    }
+    const zeroFog = state.fog.stage(
+      command,
+      scene,
+      state.camera,
+      state.width,
+      state.height,
+      zeroLocal,
+      batch.mediaSnapshots.get(scene)!
+    );
+    const zeroSelection =
+      world.physical?.selectView(
+        command,
+        snapshot,
+        [state.camera.worldMatrix[12]!, state.camera.worldMatrix[13]!, state.camera.worldMatrix[14]!],
+        false
+      ).clouds ?? null;
+    const zeroBindings = {
+      fog: zeroFog,
+      fogOwner: state.fog,
+      localLights: zeroLocal,
+      camera: camera.buffer,
+      physical: world.physical,
+      cloudView: state.clouds,
+      cloudSelection:
+        zeroSelection && zeroFog ? { ...zeroSelection, fogBuffer: zeroFog.buffer } : zeroSelection,
+      authored: source === "authored" ? environment.lights.authoredIbl.backgroundTexture : null,
+      output: this.observationOutput(observation, batch).createView(),
+      settings: { source, exposure: this._authoredBackgroundExposure, blur: this._authoredBackgroundBlur }
+    };
+    const graphKey = `zero/${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${descriptor.id}/${state.identity}/${world.identity}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${state.format}/${source}/${policy}/${this.bloom_enabled}`;
+    const compiled = this._graphCache.getOrCreate(
+      graphKey,
+      () => {
+        return lowerZeroGeometryEnvironment(
+          state,
+          zeroBindings,
+          {
+            policy,
+            physical: world.physical,
+            bloom: this.bloom_enabled,
+            toneMapping: this._displayToneMapping
+          },
+          {
+            environmentResolve: this._environmentResolve,
+            bloom: this._bloom,
+            present: this.presentFor(state.format)
+          }
+        );
+      },
+      { hit: () => {}, miss: () => {}, evict: () => {} }
+    );
+    command.encodeCompiledGraph(compiled, zeroBindings);
+    batch.commits.push((fence) => {
+      if (policy !== "bypass") {
+        state.fsr3.commit(fence);
+      } else {
+        state.fsr3.releaseHistory();
+      }
+      state.exposure.commit(fence);
       state.historyRuntime = null;
+      state.environmentSourceKey = sourceKey;
+      state.resetPending = false;
+      state.temporalPolicy = policy;
       state.aoKey = null;
       state.reflectionColorKey = null;
-      state.fsr3.releaseHistory();
-      state.seed.releaseHistory();
       state.ao.releaseHistory();
       state.surface.releaseFrameResources();
-      state.temporalPolicy = null;
+      state.transparency.releaseFrameResources(fence);
+      if (!(scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled))
+        state.clouds.release(fence);
+      if (!scene.volumetrics.enabled) {
+        state.fog.release(fence);
+      }
+      state.localLights.releaseFrameResources();
+      state.lighting.releaseFrameResources();
       this.retireReflections(fence, state);
       state.lastFence = fence;
+      world.lastFence = fence;
       state.frameCount++;
     });
     return true;
@@ -3926,6 +4294,8 @@ export class Renderer {
       vsm: new Map(),
       motion: new Map(),
       worldEnvironment: new Map(),
+      environmentSnapshots: new Map(),
+      mediaSnapshots: new Map(),
       devicePrepared: new Set(),
       observations
     };
@@ -3953,6 +4323,30 @@ export class Renderer {
     });
     try {
       this._devtoolsPort?.observeCommand(command, diagnosticFrame);
+      // Admission precedes any LUT/IBL candidate creation or scene encoding.
+      for (const scene of new Set(observations.map((observation) => observation.scene))) {
+        batch.mediaSnapshots.set(scene, scene.volumetrics.snapshot());
+        batch.environmentSnapshots.set(scene, {
+          ...scene.physical_environment.snapshot(),
+          mediaEnabled: scene.volumetrics.enabled
+        });
+        const probes = new Set<string>();
+        for (const observation of observations) {
+          if (
+            observation.scene === scene &&
+            ((scene.physical_environment.source === "physical" &&
+              this._graphics.render_world_if_created?.runtime(scene)?.nativeMaterials?.hasLit) ||
+              scene.physical_environment.weather.snapshot().enabled ||
+              scene.volumetrics.enabled)
+          ) {
+            const matrix = observation.state.camera.worldMatrix;
+            probes.add([matrix[12]!, matrix[13]!, matrix[14]!].map(Math.fround).join(","));
+          }
+        }
+        if (probes.size > 4) {
+          throw new RangeError("Physical sky batch exceeds four admitted probe scopes");
+        }
+      }
       for (const observation of observations) {
         yield* this.renderFrame(observation, batch, timeDeltaSeconds);
       }
@@ -4072,9 +4466,7 @@ export class Renderer {
     this._visibilityFeature?.destroy();
     this._xeGtaoMain?.destroy();
     this._xeGtaoPreparation?.destroy();
-    this._physicalSky?.destroy();
-    this._authoredBackground?.destroy();
-    this._aerialPerspective?.destroy();
+    this._environmentResolve?.destroy();
     this._sssrDebug?.releaseBindings();
     this._bloom?.destroy();
     this._renderDebugViewPass?.destroy();

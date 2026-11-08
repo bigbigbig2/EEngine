@@ -5,26 +5,30 @@ owner: shading
 state: current
 verifies:
   files:
+    - engine/src/render/surface/NativeTransparency.ts
+    - engine/src/shaders/native_transparency.ts
+    - engine/src/gpu/GpuNativeMaterialPublication.ts
     - engine/src/material/AppearanceGraphCompiler.ts
     - engine/src/render/reflections
+    - engine/src/shaders/sssr_temporal.ts
     - engine/src/shaders/sssr_intersect.ts
-    - engine/src/shaders/sssr_reproject.ts
     - engine/src/shaders/sssr_classify.ts
     - engine/src/shaders/sssr_composite.ts
-    - engine/src/shaders/sssr_denoiser_common.ts
-    - engine/src/shaders/sssr_resolve_temporal.ts
-    - engine/src/render/surface/SurfaceV4.ts
+    - engine/src/render/surface/NativeSurface.ts
+    - engine/src/render/ViewGeometryExecution.ts
     - engine/src/gpu/GpuNativeMaterialScene.ts
     - engine/src/shaders/native_material.ts
     - engine/src/shaders/native_surface.ts
     - engine/src/shaders/native_local_lighting.ts
+    - engine/src/render/passes/EnvironmentResolvePass.ts
+    - engine/src/render/program/ZeroGeometryEnvironment.ts
     - engine/src/render/environment/PhysicalEnvironmentState.ts
     - engine/src/render/gi
     - engine/src/render/rayquery
     - engine/src/gpu/NativeGiMaterial.ts
     - engine/src/shaders/surfel_integrate.ts
     - engine/src/shaders/surfel_resolve.ts
-    - engine/src/render/FrameInstanceTransforms.ts
+    - engine/src/shaders/view_geometry_instances.ts
     - engine/src/shaders/specular_ambient_occlusion.ts
     - engine/src/render/environment/PhysicalEnvironmentRuntime.ts
     - engine/src/shaders/native_environment_brdf.ts
@@ -51,6 +55,12 @@ verifies:
 
 # Shading
 
+## 环境成像当前入口（2026-11-07）
+
+`Scene.physical_environment.source`显式选择physical/authored/none并统一背景与IBL；solar/air独立。`PhysicalEnvironmentRuntime`拥有World LUT/参数与有界probe cache，View借用精确anchor的不可变IBL；所有同batch借用scope在同一submit后发布或全部abort。`EnvironmentResolvePass`在SSSR后一次生产FinalHDR，以Rec.709 optical基处理RGB透射，再转工作Rec.2020；旧PhysicalSky/Aerial/Authored background生产owner已经删除。零几何同样复用该Resolve、sky Seed与既有FSR/Post，不再清黑屏替代环境。
+
+SSSR的air specialization只对真实receiver→hit段消费原LUT，miss仍使用完整选定IBL；原SSSR算法和历史保留。FSR3接独立T&C入口，M1无新增透明/介质贡献时显式常量零。SurfelGI保持可选，仅迁移环境/太阳bindings。实际验证、容量、来源、原失败及成本限制见[联合执行M1](../implementation/transparency-environment-execution-plan.md#2026-11-07--m1-实施结果)，目标范围见[最终设计](../design/transparency-environment-final-design.md)；下文较早Sky/Aerial职责描述为其历史接线，不能覆盖当前入口。
+
 ## 当前源码接线
 
 核对日期：2026-10-15，底座复查基线`2caf5fe2`，后续AO/SSSR增量以本文直接消费者段及模块执行记录为准。Surface 和 LocalLightWork 使用唯一生产入口；Lighting阶段结果与原验收范围只读 [M3 执行计划](../implementation/eengine-v4-lighting-execution-2026-10.md)。未来功能方向从workstream读取，本页不把目标能力写成生产事实。
@@ -59,7 +69,7 @@ verifies:
 
 每个 authored material source 只保留一份当前 CPU code/binding snapshot。复用依据是 immutable compiled graph/Product、物理 bank view、set generation、texture route、mip 与 live publication 的精确身份和值；资源改变重新建立绑定，Scene resync/device loss 仍由原 owner 处理。材质字段/分量和RuntimeInputs变更事件、TextureResidency publication通知标记dirty；`canPrepareFrame()`稳定路径只检查已选snapshot的ready，dirty时才重新构造/验证数值与物理资源快照，保留candidate/active/abort/retry语义。Canonical编译缓存按scalar/UV/texture/sampler/content等实际依赖精确比较，不以32位hash等于内容相等。该CPU快照不拥有GPU资源或shading结果。
 
-[NativeSurface](../../engine/src/render/surface/NativeSurface.ts) 消费 r32 Visibility、MeshletWork、FrameGeometryArena/vertex sources、frame instances、native publication 与真实 LocalLightWork/VSM/IBL/AO/environment providers。Dense one-route 无 pixel queue；multi-route 在 GPU 构造 compact pixel bins 并 indirect native dispatch。winner geometry、C/X/Y、material、BRDF、lighting 默认在同一 shader 内求值，直接写 pre-exposed working-color HDR 和 demanded reactive。
+[NativeSurface](../../engine/src/render/surface/NativeSurface.ts) 消费 ABI5 rg32uint VisibilityKey、驻留 cluster descriptors/banks、有界 View refs 与 frame instances、native publication 与真实 LocalLightWork/VSM/IBL/AO/environment providers。Dense one-route 无 pixel queue；multi-route 在 GPU 构造 compact pixel bins 并 indirect native dispatch。winner geometry、C/X/Y、material、BRDF、lighting 默认在同一 shader 内求值，直接写 pre-exposed working-color HDR 和 demanded reactive。
 
 [LocalLightWorkGenerator](../../engine/src/render/lighting/LocalLightWorkGenerator.ts) 借用 Scene-owned LightDatabase staged-or-active publication 和最终 raw winner/depth，产生 128B parameters/header、8B cluster ranges 与 typed complete/compact IDs。零 local lights 使用 NONE；非零生产默认 SPARSE，预算溢出以完整 DIRECT 同数学求值，自动非零 DIRECT 阈值仍禁用。Renderer 拥有 device-local async pipelines 与 fenced frame allocations，Surface 只读 finalized 产品；cache 图逐帧绑定参数/资源/command，不捕获旧 Scene，Lighting 不再要求 HZB。Sun、VSM、IBL、AO 保持独立 provider。
 
@@ -69,7 +79,7 @@ verifies:
 
 2026-10-11 P3：`native_environment_sample.ts` 的 diffuse/specular/coat radiance保持四点f32权重和原roughness整数mip blend，利用neighbor∈[-1,N]的范围删除通用oct wrap的division/modulo，seam/corner/NPOT不变。DFG使用两个IBL owner稳定linear/clamp sampler，Native group1 binding7为float、binding15为filtering sampler；FrameProgram逐帧绑定当前authored或physical owner。环境GGX128/diffuse256、texture尺寸/mips/格式/预算与publication commit/abort/fence不变，无新增GPU pass/texture/history。radiance硬件bilinear候选因HDR精度失败已拒绝，成本与缺项只读[性能执行§5](../implementation/eengine-v4-performance-optimization-execution-2026-10.md#5-p3ibl完整publication优化)。
 
-旧 LightClusterPass、cluster-centric kernels、16B metadata/CAS/private256、legacy lighting_direct 和不可达的 PackedTransparentOitPass/wrapper 已删除；透明并非当前 production producer。GpuFrameCounters schema29 封存旧 local-light 槽位，追加 finalized header 的按需采样复制，不能把这些字段解释为 BRDF evaluations 或真实 DRAM traffic。
+旧 LightClusterPass、cluster-centric kernels、16B metadata/CAS/private256、legacy lighting_direct 和不可达的 PackedTransparentOitPass/wrapper 已删除；透明当前 producer 见下文 Native Forward Transparency。GpuFrameCounters schema29 封存旧 local-light 槽位，追加 finalized header 的按需采样复制，不能把这些字段解释为 BRDF evaluations 或真实 DRAM traffic。
 
 生产 Native 使用完整 Final Pixel profile，单 invocation 共用 primary position 完成 Sun 与 Temporal Seed；不保留 Sun continuation/第二 HDR。完整资源 profile 在创建前按协商 limits 校验；超限明确拒绝，不恢复旧路径。FrameGraph 管宏依赖及借给 Surface 的最终 HDR；Surface 只拥有执行 scratch，不 submit。
 
@@ -81,11 +91,11 @@ verifies:
 
 2026-10-30 SSSR SR3：Classify仅在已协商subgroups设备使用硬件prefix/count与每非空subgroup范围预留，无能力设备保同owner portable压缩；quad/copy使用显式屏幕坐标交换，不依赖wave大小或lane映射。最终颜色baseline replacement和全部normal/alpha/depth快照由唯一finish dispatch写入，排在两个Reproject读旧guide之后；独立Snapshot已删除。Raw/Reprojected仅在选择对应有效lobe视图时由FrameGraph创建8P临时纹理，在scratch覆盖前复制；Endpoint按需4P buffer区分未追踪/invalid/zero/finite。debug直接显示生产产品，不经过最终FSR3，不反馈材质；正常路径无这些capture/copy。
 
-2026-11-06 AO产品：唯一 XeGTAO V3.1 Fixed-Rate 管线，默认 Fast（half12tap Scalar），另有 Performance（half8）、Directional（half18 Bent）、Reference（full54 Bent）。Preparation完整Weighted View Depth；Scalar Main用固定64帧scrambled Sobol与四相位2×2代表，线性R16F→View私有低率AO Temporal→固定0/1次3×3几何Filter→全率Surface-Aware Resolve，curve/strength各一次，最终R8/Lagarde。Directional保留Algorithm2、R32/Bent/GTSO及1/3次Filter。AO在Native前借Visibility/MeshletWork/Instance仿射motion和Seed camera重投影，完整lineage/plane/normal拒绝，形变拒绝history；提交/中止/退休接原View事务。FSR3只重建最终AO灰度或着色颜色。Native、SSSR response/baseline与SurfelGI遮蔽作用域不改。无Adaptive/局部升档/例外队列；实际39.55MiB history ADD、画质局限及未达1.5–2ms目标见[V3.1执行](../implementation/eengine-xegtao-v3-fixed-rate-execution-2026-11.md#2026-11-06--v31完整空间独立时域重构)。
+2026-11-06 AO产品：唯一 XeGTAO V3.1 Fixed-Rate 管线，默认 Fast（half12tap Scalar），另有 Performance（half8）、Directional（half18 Bent）、Reference（full54 Bent）。Preparation完整Weighted View Depth；Scalar Main用固定64帧scrambled Sobol与四相位2×2代表，线性R16F→View私有低率AO Temporal→固定0/1次3×3几何Filter→全率Surface-Aware Resolve，curve/strength各一次，最终R8/Lagarde。Directional保留Algorithm2、R32/Bent/GTSO及1/3次Filter。AO在Native前借VisibilityKey/驻留几何/Instance仿射motion和Seed camera重投影，完整lineage/plane/normal拒绝，形变拒绝history；提交/中止/退休接原View事务。FSR3只重建最终AO灰度或着色颜色。Native、SSSR response/baseline与SurfelGI遮蔽作用域不改。无Adaptive/局部升档/例外队列；实际39.55MiB history ADD、画质局限及未达1.5–2ms目标见[V3.1执行](../implementation/eengine-xegtao-v3-fixed-rate-execution-2026-11.md#2026-11-06--v31完整空间独立时域重构)。
 
 2026-10-15 SSSR：Native publication按有效需求选择off/sssr-base-coat有限物理profile。Surface在完整winner域发布32B receiver，复用原IBL/DFG/coat计算的真实两套normal/α、响应W和baseline B；背景无效，unlit不作为receiver。SssrRuntime独立管理私有R32F depth、完整SSSR追踪及Reproject→Prefilter→Resolve、base/coat两套history和共享scratch；现有authored/physical specular texture提供屏外补缺。FrameProgram在Sky/Aerial前发布corrected opaque，以同lobe/颜色域的baseline replacement避免重复IBL，随后沿原颜色链显示；不创建opaque color pyramid或第二套材质求值。四个SSR debug读取真实阶段和所选lobe，旧SSR shader/null输入已删除。设置、验证及资源边界只读[SSSR执行§5](../implementation/eengine-sssr-execution-2026-10.md#5-ssr-2-生产接入与逐项复核2026-10-15)。
 
-当前FrameProgram已由SurfelGI发布full-rate indirect-diffuse；局部镜面probe、透明合成与局部体积光仍未接入，通用indirect debug selector尚未接此产品。GPUSceneEnvironmentContext的probe/Brick4/volumetrics惰性数据及MomentOitReference不能证明这些效果已接入。非零transmission仍被CanonicalMaterial明确拒绝，不能仅取消拒绝而宣称折射/透射可用。
+当前FrameProgram已由SurfelGI发布full-rate indirect-diffuse；局部镜面probe仍未接入；透明合成与局部体积光已由下文联合环境链提供，通用indirect debug selector尚未接此产品。GPUSceneEnvironmentContext的probe/Brick4/volumetrics惰性数据及MomentOitReference不能证明这些效果已接入。非零transmission仍被CanonicalMaterial明确拒绝，不能仅取消拒绝而宣称折射/透射可用。
 
 
 2026-10-13：Native 的 VSM 默认为4点旋转Vogel、1.5 shadow texel半径；可选择稳定raw gather 2×2或单点，零半径圆盘在CPU折叠成单点。每个receiver只调用一次含fine/coarse回退的页查询，所有tap复用结果；无效页及反向深度空零继续返回中性可见度。已有base/coat BRDF响应都为零时在查询前退出；Bias使用已有几何平面按实际读取texel中心修正，Depth/Angular默认1/1，重复Normal/Slope与per-axis配置、旧16点核、死`ShadowContract`已删除。深度/坐标保持f32，没有稀疏两点猜测、专用shadow history或新增GPU pass。成本与画质边界只读[V5执行§8.3](../implementation/eengine-v5-final-pixel-performance-execution-2026-10.md#83-vsm采样与bias优化2026-10-13)。
@@ -126,3 +136,25 @@ FrameProgram唯一`surfel-gi` stage发布rgba16float、linear Rec709、unexposed
 当前单机完整authored场景、streamed多Product、Lighting矩阵和受控恢复/释放的实际覆盖读执行记录；跨浏览器/GPU、完整AAA画质、超出本轮窗口的长序列/极值峰值与正式evidence/claims仍未完成。小场景闭包或预算有界不能证明这些结果，非Surface基线失败继续留在对应执行计划。
 
 未来接口见[V4 母稿](../architecture/native-shading.md)，来源与 adoption 边界见[porting ledger](../porting/renderer.md)。算法 history/cache 属于算法 owner，Surface 不恢复通用记录或 reuse 操作系统。
+
+
+## Native Forward Transparency
+
+BLEND由`NativeTransparency`消费`ViewGeometryExecution.transparent`的精确驻留几何indexed packet独立route，硬件fragment使用与Native Surface共享的material/PBR/IBL/VSM数学，先遍历全部窗口插层、再遍历全部窗口着色，输出四近层packed storage + Near RGBA16F + FP32 weighted tail/总Reveal（完整算法见联合设计§5）。透明不写winner/主depth/HZB/SSSR receiver，不消费opaque屏幕AO/GI；Local/VSM需求在其原producer中逐窗口合并透明resident cluster bounds。VT使用同全局反馈owner，最后writer后finalize。唯一`EnvironmentResolvePass`完成空气后与OIT合成，并写FSR实际使用的reactive/T&C；opaque motion/depth保持配对。含BLEND的Geometry Product在实际asset lease激活及idle恢复时固定完整group页，缺预算拒绝准入。资源/成本与实际验证范围只读[联合设计](../design/transparency-environment-final-design.md)和[本地G5移植执行记录](../implementation/transparency-environment-execution-plan.md#g5-weather-port-20261109)。
+
+
+### Weather / Cloud当前生产链（2026-11-08）
+
+`Scene.physical_environment.weather`为显式输入，绝对时间只由用户推进。World `CloudResources`持Takram固定noise/field、3cascade256²分层太阳tau节点，current太阳版本由分帧IBL capture冻结引用，不另造lighting太阳图；太阳图与几何VSM相乘。`PhysicalSkyIblResources`按4tile capture、diffuse/mips、GGX六stage完成整代后发布，100ms仅为最短启动间隔，View代内保持自身实际capture anchor，cut/source/sun/weather变化换代，未曝光资源不串View曝光。
+
+View `CloudDemand`逐透明窗口消费resident bounds和最远receiver，`CloudView`发布quarter-grid联合air/cloud光学、opaque终点及32checkpoint完整ray页。页满走同内核完整query；hit及overflow demand区域不混旧history。`CloudTemporal`只持cloud光学，camera+wind重投影/variance clip/revision和终点拒绝，submit才切role。Native transparent按自身z消费prefix，SSSR hit沿反射线段查询，miss用cloud IBL；唯一Resolve复用opaque终点并输出FinalHDR/FSR masks。来源、误差和未完成资格见[执行记录](../implementation/transparency-environment-execution-plan.md#2026-11-08--m3-实施与集中验证)，不声称任意整屏多层miss已具备目标性能或完整donor/AAA资格。
+
+
+2026-11-08 Q1/Q2已切换：`clouds.ts`使用density cell独立于空气子段、strict-zero连续空气合并和ray-local自适应Bruneton macro；同kernel服务相机、prefix、透明miss、IBL capture与SSSR反射自身方向。`CloudView`使用phase lattice当前邻域、RGB L/T moment/clip和有界年龄；普通移动逐像素重投影，>5°单帧cut完整当前，运动高对比边界的代表深度视差不确定性保一次repair。R8 age携带cloud-hit，只有真实云历史补偿风。FrameProgram当前版本、零几何reconstructed角色、透明当前prefix和overflow完整miss保持原合同。无新增空气volume/全屏纹理或生产dispatch；结果与取舍只读[执行§5.2](../implementation/transparency-environment-execution-plan.md#cloud-optimization-execution-20261108)，不由本页提升AAA/跨设备资格。
+
+
+### Fog / Local Media 当前生产链（2026-11-08）
+
+`SceneVolumetrics`保留RGB每米介质、HG、仿射盒/fade，直接字段变化进入batch snapshot。View `FogView`按需完整生产当前sigma，再进入共享LocalLightWork/VSM receiver和受光q；当前近场16×16像素×48深度、FP32 64B/cell共享incident，实际点逐介质HG，1500m内几何体积阴影与远域低频profile。没有独立Fog prefix/history owner，现有CloudView联合air/cloud/fog积分发布background和需求深度prefix，transparent/Resolve消费同源产品；SSSR hit/miss按反射实际点/方向求Fog，几何太阳阴影复用同帧VSM point atlas/descriptor。最多3buffer角色、GPU fence退休、abort/retry，关闭Fog释放系数；GI可关闭。具体profile、来源、资源上界、失败与已通过范围见[联合设计§7.3](../design/transparency-environment-final-design.md)和[执行计划M4](../implementation/transparency-environment-execution-plan.md)，不由本页提升AAA/性能资格。
+
+GPU pipeline编译统一经现有device串行queue，Cloud诊断仅按实际profile准备，Resolve准备实际组合；冷编译可观测但不属于GPU frame毫秒。Windows GPU测试使用`tools/run-gpu-oracle.ps1`限制测试进程CPU，正式GPU性能仍按固定条件评估。

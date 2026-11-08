@@ -1,3 +1,4 @@
+import { weatherWord } from "./WeatherMetrics.js";
 import {
   GpuReadbackRing,
   type GpuReadbackTicket,
@@ -130,6 +131,20 @@ export class GpuMetricReadback {
     for (const { field, ticket } of batch.samples) {
       if (!issued || issued.deviceEpoch !== ticket.deviceEpoch) {
         this.runtime.completeMetric(ticket, "invalid", null, "readback-missing-issued-identity");
+        continue;
+      }
+      const descriptor = this.runtime.catalog.metrics[field.metric]!;
+      if (
+        descriptor.group === "weather" &&
+        view.byteLength >= (weatherWord("counterOverflow") + 1) * 4 &&
+        view.getUint32(weatherWord("counterOverflow") * 4, true) !== 0
+      ) {
+        this.runtime.completeMetric(
+          { ...ticket, issuedSerial: issued.serial },
+          "invalid",
+          null,
+          "weather-counter-u32-overflow",
+        );
         continue;
       }
       const value =

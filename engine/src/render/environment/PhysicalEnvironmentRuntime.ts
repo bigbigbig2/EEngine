@@ -1,3 +1,5 @@
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { CloudResources, type CloudSelection } from "./CloudResources.js";
 import { PHYSICAL_LIGHTING_DIAGNOSTICS } from "./PhysicalEnvironmentState.js";
 import { AtmosphereLutResources } from "./AtmosphereLutResources.js";
 import {
@@ -5,13 +7,21 @@ import {
   type EnvironmentPublication,
   type PhysicalEnvironmentSnapshot,
 } from "./PhysicalEnvironmentState.js";
-import { PhysicalSkyIblResources } from "./PhysicalSkyIblResources.js";
+import { PhysicalSkyIblResources, type PhysicalSkyIblSelection } from "./PhysicalSkyIblResources.js";
+
+export type PhysicalEnvironmentView = Readonly<{
+  parameters: GPUBuffer;
+  luts: AtmosphereLutResources;
+  ibl: PhysicalSkyIblSelection | null;
+  clouds: CloudSelection | null;
+}>;
 
 /** Production owner for the pinned Takram Earth profile. It never submits. */
 export class PhysicalEnvironmentRuntime {
   async preparePipelines(): Promise<void> {
     await Promise.all([this.luts.preparePipelines(), this.ibl.preparePipelines()]);
   }
+  readonly clouds: CloudResources;
   readonly state = new PhysicalEnvironmentState();
   readonly luts: AtmosphereLutResources;
   readonly ibl: PhysicalSkyIblResources;
@@ -19,16 +29,14 @@ export class PhysicalEnvironmentRuntime {
   private ticket: number | null = null;
   private pendingGeneration: number | null = null;
   private pendingParameters: ArrayBuffer | null = null;
-  private activeSkyKey: string | null = null;
-  private pendingSkyKey: string | null = null;
   private destroyed = false;
-
   /** Current same-encoder generation, usable before the frame commits. */
   get queryGeneration(): number {
     return this.pendingGeneration ?? this.state.active?.generation ?? 0;
   }
 
   constructor(private readonly device: GPUDevice) {
+    this.clouds = new CloudResources(device);
     this.luts = new AtmosphereLutResources(device);
     this.ibl = new PhysicalSkyIblResources(device);
     this.parameters = device.createBuffer({
@@ -41,47 +49,24 @@ export class PhysicalEnvironmentRuntime {
   record(
     encoder: GPUCommandEncoder,
     snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
-    cameraPosition: readonly [number, number, number],
   ): number | null {
     if (this.destroyed) throw new Error("Physical environment runtime is destroyed");
     if (this.ticket !== null) throw new Error("Physical environment submission is already recorded");
     const active = this.state.active?.snapshot;
-    const probePosition = cameraPosition.map((value) => Math.round(value / 25) * 25) as unknown as readonly [
-      number,
-      number,
-      number,
-    ];
-    const skyKey = JSON.stringify([
-      snapshot.lutGeneration,
-      snapshot.worldToUnit,
-      snapshot.sunDirectionWorld.map((value) => Math.round(value / 0.002)),
-      Math.round(snapshot.skyLuminanceScale / 0.001),
-      probePosition,
-    ]);
-    if (
-      active !== undefined &&
-      this.luts.ready &&
-      this.ibl.ready &&
-      sameEnvironment(active, snapshot) &&
-      skyKey === this.activeSkyKey
-    )
+    if (active !== undefined && this.luts.ready && sameEnvironment(active, snapshot)) {
       return null;
-    // The Earth LUT depends on the pinned atmospheric profile, not the sun,
-    // scene scale or shadow inputs. Rebuild it only when that profile changes.
-    this.ticket =
-      this.luts.record(encoder, active !== undefined && active.lutGeneration !== snapshot.lutGeneration) ?? 0;
-    try {
-      if (!this.ibl.ready || skyKey !== this.activeSkyKey) {
-        this.ibl.record(encoder, this.luts.views, this.luts.sampler, snapshot, probePosition);
-        this.pendingSkyKey = skyKey;
-      }
-    } catch (error) {
-      this.ibl.abortIfPending();
-      if (this.ticket !== 0) this.luts.abort(this.ticket);
-      this.ticket = null;
-      throw error;
     }
     const generation = this.state.stage(snapshot, true);
+    // The Earth LUT depends on the pinned atmospheric profile, not the sun,
+    // scene scale or shadow inputs. Rebuild it only when that profile changes.
+    try {
+      this.ticket =
+        this.luts.record(encoder, active !== undefined && active.lutGeneration !== snapshot.lutGeneration) ??
+        0;
+    } catch (error) {
+      this.state.abort(generation);
+      throw error;
+    }
     this.pendingParameters = new Float32Array([
       snapshot.sunDirectionWorld[0],
       snapshot.sunDirectionWorld[1],
@@ -99,8 +84,57 @@ export class PhysicalEnvironmentRuntime {
     const flags = new Uint32Array(this.pendingParameters);
     flags[9] = PHYSICAL_LIGHTING_DIAGNOSTICS[snapshot.lightingDiagnostic];
     flags[10] = Number(!snapshot.aerialPerspectiveEnabled);
+    flags[11] = Number(!snapshot.solarEnabled);
     this.pendingGeneration = generation;
     return generation;
+  }
+
+  /** Immutable per-View selection. Cloud lighting captures its own actual
+   * anchor once per10Hz tick; no anchor is borrowed from another View. */
+  selectView(
+    command: GPUCommandContext,
+    snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
+    cameraPosition: readonly [number, number, number],
+    physicalSky: boolean,
+    scope?: object,
+    resetLighting = false,
+  ): PhysicalEnvironmentView {
+    const encoder = command.gpu_encoder;
+    const clouds = this.clouds.select(
+      command,
+      snapshot,
+      cameraPosition,
+      snapshot.timeSeconds,
+      this.luts.views.irradiance,
+    );
+    const ibl = physicalSky
+      ? this.ibl.record(
+          encoder,
+          this.luts.views,
+          this.luts.sampler,
+          snapshot,
+          cameraPosition,
+          clouds,
+          scope,
+          this.clouds,
+          resetLighting,
+        )
+      : null;
+    return Object.freeze({ parameters: this.parameters, luts: this.luts, ibl, clouds });
+  }
+
+  commitViews(gpuDone: Promise<unknown>): void {
+    this.clouds.commit(gpuDone);
+    if (this.ibl.hasPending) {
+      this.ibl.commit(gpuDone);
+    } else {
+      this.ibl.retireUnusedScopes(gpuDone);
+    }
+  }
+
+  abortViews(): void {
+    this.ibl.abortIfPending();
+    this.clouds.abort();
   }
 
   /** Uploads staged environment parameters through the owning frame encoder. */
@@ -114,13 +148,8 @@ export class PhysicalEnvironmentRuntime {
       throw new Error("Stale physical environment generation");
     if (this.ticket !== 0) {
       this.luts.commit(this.ticket);
-      if (this.luts.hasRetired) this.luts.retireCompleted(this.device.queue.onSubmittedWorkDone());
+      if (this.luts.hasRetired) this.luts.retireCompleted(gpuDone);
     }
-    if (this.ibl.hasPending) {
-      this.ibl.commit(gpuDone);
-      this.activeSkyKey = this.pendingSkyKey;
-    }
-    this.pendingSkyKey = null;
     this.ticket = null;
     this.pendingGeneration = null;
     this.pendingParameters = null;
@@ -132,7 +161,7 @@ export class PhysicalEnvironmentRuntime {
       throw new Error("Stale physical environment generation");
     if (this.ticket !== 0) this.luts.abort(this.ticket);
     this.ibl.abortIfPending();
-    this.pendingSkyKey = null;
+    this.clouds.abort();
     this.ticket = null;
     this.pendingGeneration = null;
     this.pendingParameters = null;
@@ -144,8 +173,9 @@ export class PhysicalEnvironmentRuntime {
     this.destroyed = true;
     if (this.ticket !== null && this.ticket !== 0) this.luts.abort(this.ticket);
     this.pendingParameters = null;
-    this.luts.destroy();
     this.ibl.destroy();
+    this.clouds.destroy();
+    this.luts.destroy();
     this.parameters.destroy();
   }
 }
@@ -155,6 +185,10 @@ function sameEnvironment(
   next: Omit<PhysicalEnvironmentSnapshot, "generation">,
 ): boolean {
   return (
+    active.source === next.source &&
+    active.weather?.revision === next.weather?.revision &&
+    active.timeSeconds === next.timeSeconds &&
+    active.solarEnabled === next.solarEnabled &&
     active.lutGeneration === next.lutGeneration &&
     active.worldToUnit === next.worldToUnit &&
     active.skyLuminanceScale === next.skyLuminanceScale &&

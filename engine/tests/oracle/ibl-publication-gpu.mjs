@@ -145,6 +145,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   const snapshot = {
     worldToUnit: 0.001,
     lutGeneration: 1,
+    solarEnabled: true, source: "physical", timeSeconds: 0,
     sunDirectionWorld: [0, 1, 0],
     sunIrradiance: [1.474, 1.8504, 1.91198],
     skyLuminanceScale: 1,
@@ -188,7 +189,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       results.push({ owner: "authored", format, values, bytes: authored.allocatedBytes });
     }
     let encoder = device.createCommandEncoder();
-    let generation = physical.record(encoder, snapshot, [0, 0, 0]);
+    let generation = physical.record(encoder, snapshot);
+    physical.selectView(encoder, snapshot, [0, 0, 0], true);
     physical.abort(generation);
     assert.equal(physical.state.active, null);
     for (const [camera, sun] of [
@@ -206,17 +208,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       ]
     ]) {
       encoder = device.createCommandEncoder();
-      generation = physical.record(encoder, { ...snapshot, sunDirectionWorld: sun }, camera);
-      assert.notEqual(generation, null);
+      generation = physical.record(encoder, { ...snapshot, sunDirectionWorld: sun });
+      physical.selectView(encoder, { ...snapshot, sunDirectionWorld: sun }, camera, true);
       const values = await consume(encoder, physical.ibl.views, physical.ibl.sampler, () => {
         device.queue.submit([encoder.finish()]);
         const done = device.queue.onSubmittedWorkDone();
-        physical.commit(generation, done);
+        physical.commitViews(done);
+        if (generation !== null) physical.commit(generation, done);
         return done;
       });
       results.push({ owner: "physical", camera, sun, generation, values });
       assert.equal(
-        physical.record(device.createCommandEncoder(), { ...snapshot, sunDirectionWorld: sun }, camera),
+        physical.record(device.createCommandEncoder(), { ...snapshot, sunDirectionWorld: sun }),
         null
       );
     }

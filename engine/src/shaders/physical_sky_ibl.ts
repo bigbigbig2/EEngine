@@ -1,4 +1,28 @@
 import { ATMOSPHERE_RUNTIME_WGSL } from "./atmosphere/runtime.js";
+import { cloudBindingsWgsl, CLOUD_TRANSPORT_WGSL } from "./clouds.js";
+
+export function physicalSkyRadianceWgsl(clouds = false): string {
+  return PHYSICAL_SKY_RADIANCE_WGSL.replace(
+    "@compute @workgroup_size(8,8,1)",
+    `${clouds ? cloudBindingsWgsl(0, 6) + CLOUD_TRANSPORT_WGSL : ""}\n@compute @workgroup_size(8,8,1)`,
+  )
+    .replace("let value=atmosphere_sky", "var value=atmosphere_sky")
+    .replace(
+      "  textureStore(output_radiance",
+      clouds
+        ? `
+  let start=cloud_planet(probe.camera_world,cloud_parameters);
+  let intervals=cloud_intervals(start,direction,200000.0,cloud_parameters);
+  if intervals.count>0u {
+    let end=intervals.ranges[intervals.count-1u].y;
+    let optics=cloud_segment_footprint(start,direction,end,2.0 / 128.0,transmittance,scattering,higher_order,lut_sampler);
+    let remaining=atmosphere_sky((start+direction*end)*.001,direction,normalize(probe.sun_direction),transmittance,scattering,higher_order,lut_sampler);
+    value=(optics.luminance+optics.transmittance*remaining)*probe.sky_scale;
+  }
+  textureStore(output_radiance`
+        : "  textureStore(output_radiance",
+    );
+}
 
 /** Physical sky radiance, evaluated at the current quantized probe location. */
 export const PHYSICAL_SKY_RADIANCE_WGSL = /* wgsl */ `
@@ -6,6 +30,7 @@ ${ATMOSPHERE_RUNTIME_WGSL}
 struct SkyProbe {
   sun_direction: vec3f, sky_scale: f32,
   camera_world: vec3f, world_to_unit: f32,
+  tile: vec4u,
 };
 @group(0) @binding(0) var<uniform> probe: SkyProbe;
 @group(0) @binding(1) var transmittance: texture_2d<f32>;
@@ -22,9 +47,10 @@ fn oct_decode(uv: vec2f) -> vec3f {
   return normalize(d);
 }
 @compute @workgroup_size(8,8,1)
-fn radiance(@builtin(global_invocation_id) id: vec3u) {
+fn radiance(@builtin(global_invocation_id) raw_id: vec3u) {
+  let id = raw_id + vec3u(0u, probe.tile.x, 0u);
   let dimensions=textureDimensions(output_radiance);
-  if any(id.xy>=dimensions) { return; }
+  if any(id.xy>=dimensions) || id.y < probe.tile.x || id.y >= probe.tile.y { return; }
   let direction=oct_decode((vec2f(id.xy)+0.5)/vec2f(dimensions));
   let position=atmosphere_world_to_planet(probe.camera_world,probe.world_to_unit);
   let value=atmosphere_sky(position,direction,normalize(probe.sun_direction),

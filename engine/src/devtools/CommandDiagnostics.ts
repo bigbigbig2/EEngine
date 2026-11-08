@@ -1,3 +1,4 @@
+import { WEATHER_METRICS } from "./WeatherMetrics.js";
 import type { FrameHandle } from "./FrameIdentity.js";
 import type { AsyncSampleTicket } from "./FrameStore.js";
 import type { CompiledFrameGraph } from "../framegraph/FrameGraph.js";
@@ -25,6 +26,11 @@ export class CommandDiagnostics {
   private readonly sums: Float64Array;
   private readonly producedCounters = new Set<GpuCounterFieldName>();
   readonly geometryCountersEnabled: boolean;
+  readonly weatherCountersEnabled: boolean;
+  /** Diagnostic storage is command-owned and retired with the existing counter ring. */
+  get weatherCounterBuffer(): GPUBuffer | null {
+    return this.weatherCountersEnabled ? this.owner.counterBuffer : null;
+  }
   readonly visibilityCountersEnabled: boolean;
   readonly visibilityDiagnostics: boolean;
   private geometryProductPath: boolean | null = null;
@@ -46,6 +52,9 @@ export class CommandDiagnostics {
     this.timer = owner.timing!.beginFrame(frame);
     this.counterReadback = owner.readback;
     this.geometryCountersEnabled = owner.sampleGeometryCounters(frame);
+    this.weatherCountersEnabled =
+      owner.counterBuffer !== null &&
+      WEATHER_METRICS.some((m) => owner.runtime.requestMetric(frame, m.id) !== null);
     this.visibilityCountersEnabled = owner.sampleVisibilityCounters(frame);
     const profile = owner.runtime.frameProfile(frame)!;
     this.visibilityDiagnostics = profile.mode === "capture" && profile.groups.includes("visibility");
@@ -59,7 +68,7 @@ export class CommandDiagnostics {
       fact: (id, value) => this.hostFact(id, value)
     });
     this.timer.begin(encoder);
-    if (owner.sampleCounters(frame) || this.visibilityCountersEnabled) {
+    if (owner.sampleCounters(frame) || this.visibilityCountersEnabled || this.weatherCountersEnabled) {
       encoder.clearBuffer(owner.counterBuffer!);
     }
   }
@@ -108,7 +117,7 @@ export class CommandDiagnostics {
     if (scopeId === 12 && this.owner.runtime.gpuIntervalLimit(this.frame) === 0) {
       return null;
     }
-    return this.owner.runtime.beginCpuScope(this.frame, scopeId, null, passId, occurrence);
+    return this.owner.runtime.beginCpuScope(this.frame, scopeId, null, passId, occurrence, this.topologyId);
   }
   endCpu(ticket: AsyncSampleTicket): void {
     this.owner.runtime.endCpuScope(ticket);
@@ -125,7 +134,18 @@ export class CommandDiagnostics {
       this.owner.runtime.recordMetric(this.frame, counter.metric, "not-applicable", null, reason);
     }
   }
+  private readonly weatherFacts = new Map<string, number | null>();
   hostFact(id: string, value: number | null): void {
+    if (!this.owner.runtime.requestMetric(this.frame, id)) {
+      return;
+    }
+    if (id.startsWith("weather.")) {
+      if (id === "weather.gridPixels" && value !== null) {
+        value += this.weatherFacts.get(id) ?? 0;
+      }
+      this.weatherFacts.set(id, value);
+      return;
+    }
     if (this.owner.runtime.requestMetric(this.frame, id)) {
       this.owner.runtime.recordMetric(
         this.frame, id, value === null ? "not-applicable" : "available", value,
@@ -322,6 +342,15 @@ export class CommandDiagnostics {
     }
     for (let metric = 0; metric < RendererMetric.VsmInvalidatedPages; metric++) {
       this.owner.runtime.recordMetric(this.frame, metric, "available", this.sums[metric]!);
+    }
+    for (const [id, value] of this.weatherFacts) {
+      this.owner.runtime.recordMetric(
+        this.frame,
+        id,
+        value === null ? "not-applicable" : "available",
+        value,
+        value === null ? "No weather product" : null,
+      );
     }
     for (const fact of WORK_FACTS) {
       if (this.owner.runtime.requestMetric(this.frame, fact.id)) {

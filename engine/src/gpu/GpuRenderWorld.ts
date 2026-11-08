@@ -601,7 +601,8 @@ export class GpuRenderWorld {
     surfelGi = false,
     localLights = true,
     vsmFilter: VsmFilterMode = "stable-pcf",
-    ambientOcclusion: AmbientOcclusionConsumer = "scalar"
+    ambientOcclusion: AmbientOcclusionConsumer = "scalar",
+    clouds = false
   ): Promise<void> {
     const preparation = this.nativePreparation.get(handle);
     if (preparation === undefined || preparation.command !== command || command.closed) {
@@ -637,7 +638,8 @@ export class GpuRenderWorld {
         surfelGi,
         localLights,
         vsmFilter,
-        ambientOcclusion
+        ambientOcclusion,
+        clouds
       );
       const publication = preparation.publication;
       this.nativeMaterialOwners.add(publication);

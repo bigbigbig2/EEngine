@@ -1,3 +1,4 @@
+import { cloudLayoutEntries, cloudEntries } from "../environment/CloudResources.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -8,7 +9,7 @@ import {
   type ResourceHandle
 } from "../../gpu/ResourceAccounting.js";
 import { sssrClassifyWgsl } from "../../shaders/sssr_classify.js";
-import { SSSR_INTERSECT_WGSL } from "../../shaders/sssr_intersect.js";
+import { SSSR_INTERSECT_WGSL, sssrIntersectWgsl } from "../../shaders/sssr_intersect.js";
 import { SSSR_WORK_PREPARE_WGSL } from "../../shaders/sssr_work_prepare.js";
 import { SSSR_TEMPORAL_WGSL } from "../../shaders/sssr_temporal.js";
 import { SSSR_SPATIAL_WGSL } from "../../shaders/sssr_spatial.js";
@@ -60,6 +61,7 @@ export interface SssrFrameInput {
   readonly depth: GPUTexture;
   readonly opaqueRadiance: GPUTexture;
   readonly environment: GPUTexture;
+  readonly atmosphere?: import("../environment/PhysicalEnvironmentRuntime.js").PhysicalEnvironmentView | null;
   readonly seed: GPUTexture;
   readonly response: GPUTexture;
   readonly identity: GPUTexture;
@@ -91,6 +93,8 @@ type Stage =
   | "noise"
   | "args"
   | "classify"
+  | "intersectCloud"
+  | "intersectAir"
   | "intersect"
   | "workPrepare"
   | "temporal"
@@ -142,8 +146,9 @@ interface SssrPrograms {
   readonly commonLayout: GPUBindGroupLayout;
   readonly stages: Map<Stage, GPUBindGroupLayout>;
   readonly pipelines: Record<Stage, GPUComputePipeline>;
+  readonly preparation: Map<Stage, Promise<GPUComputePipeline>>;
 }
-const programsByDevice = new WeakMap<GPUDevice, Promise<SssrPrograms>>();
+const programsByDevice = new WeakMap<GPUDevice, Map<string, Promise<SssrPrograms>>>();
 
 export class SssrRuntime {
   private readonly groups = new GpuBindGroupCache(128);
@@ -156,6 +161,8 @@ export class SssrRuntime {
   private readonly initializationFence: Promise<void>;
   private pipelines!: Record<Stage, GPUComputePipeline>;
   private readonly stageLayouts: Map<Stage, GPUBindGroupLayout>;
+  private readonly stagePreparation: Map<Stage, Promise<GPUComputePipeline>>;
+  private readonly opticalPreparation = new Map<string, Promise<void>>();
   private readonly scratch = [new ArrayBuffer(SSSR_UNIFORM_BYTES), new ArrayBuffer(SSSR_UNIFORM_BYTES)];
   private readonly previousViewProjection = new Float32Array(16);
   private readonly previousInverseProjection = new Float32Array(16);
@@ -183,6 +190,7 @@ export class SssrRuntime {
     private readonly accounting?: ResourceAccounting
   ) {
     this.stageLayouts = programs?.stages ?? new Map();
+    this.stagePreparation = programs?.preparation ?? new Map();
     if (programs) {
       this.pipelines = programs.pipelines;
     }
@@ -234,7 +242,8 @@ export class SssrRuntime {
   static async create(
     device: GPUDevice,
     memory: SssrMemorySettings = {},
-    accounting?: ResourceAccounting
+    accounting?: ResourceAccounting,
+    opticalProfile: "none" | "air" | "cloud" = "none"
   ): Promise<SssrRuntime> {
     // Preflight the complete profile BEFORE allocating even device-local tables.
     planSssrCapacity(1, 1, device.limits, memory);
@@ -242,7 +251,12 @@ export class SssrRuntime {
       throw new Error("SSSR requires texture-formats-tier1 for RG8/R16/RG16 storage formats");
     }
     const tables = await loadSssrNoiseTables();
-    const existing = programsByDevice.get(device);
+    let profiles = programsByDevice.get(device);
+    if (!profiles) {
+      profiles = new Map();
+      programsByDevice.set(device, profiles);
+    }
+    const existing = profiles.get(opticalProfile);
     const runtime = new SssrRuntime(
       device,
       tables,
@@ -252,15 +266,16 @@ export class SssrRuntime {
     );
     let programs = existing;
     if (!programs) {
-      programs = runtime.initializePipelines().then(() => ({
+      programs = runtime.initializePipelines(opticalProfile).then(() => ({
         commonLayout: runtime.commonLayout,
         stages: runtime.stageLayouts,
-        pipelines: runtime.pipelines
+        pipelines: runtime.pipelines,
+        preparation: runtime.stagePreparation
       }));
-      programsByDevice.set(device, programs);
+      profiles.set(opticalProfile, programs);
       void programs.catch(() => {
-        if (programsByDevice.get(device) === programs) {
-          programsByDevice.delete(device);
+        if (profiles.get(opticalProfile) === programs) {
+          profiles.delete(opticalProfile);
         }
       });
     }
@@ -273,7 +288,7 @@ export class SssrRuntime {
     }
   }
 
-  private async initializePipelines(): Promise<void> {
+  private async initializePipelines(opticalProfile: "none" | "air" | "cloud"): Promise<void> {
     const definitions: readonly [Stage, string, readonly GPUBindGroupLayoutEntry[], boolean][] = [
       ["depthCopy", SSSR_DEPTH_COPY_WGSL, [sampled(0, "depth"), output(1, "r32float")], false],
       [
@@ -324,6 +339,49 @@ export class SssrRuntime {
         true
       ],
       [
+        "intersectAir",
+        sssrIntersectWgsl(true),
+        [
+          storage(0, false),
+          storage(1, false),
+          sampled(2),
+          sampled(3),
+          sampled(4),
+          output(5, "rgba16float"),
+          output(6, "r32float"),
+          storage(7, true),
+          uniform(8),
+          sampled(9),
+          sampled(10, "float", "3d"),
+          sampled(11, "float", "3d"),
+          { binding: 12, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
+        ],
+        true
+      ],
+      [
+        "intersectCloud",
+        sssrIntersectWgsl(true, true),
+        [
+          storage(0, false),
+          storage(1, false),
+          sampled(2),
+          sampled(3),
+          sampled(4),
+          output(5, "rgba16float"),
+          output(6, "r32float"),
+          storage(7, true),
+          uniform(8),
+          sampled(9),
+          sampled(10, "float", "3d"),
+          sampled(11, "float", "3d"),
+          { binding: 12, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+          ...cloudLayoutEntries(13, 4, true),
+          storage(34, false),
+          sampled(19)
+        ],
+        true
+      ],
+      [
         "temporal",
         SSSR_TEMPORAL_WGSL,
         [
@@ -350,28 +408,50 @@ export class SssrRuntime {
       ]
     ];
     const entries = await Promise.all(
-      definitions.map(async ([stage, code, bindings, common]) => {
-        const layout = this.device.createBindGroupLayout({
-          label: `SSSR/${stage} products`,
-          entries: bindings
-        });
-        this.stageLayouts.set(stage, layout);
-        const pipeline = await PipelineCompilationQueue.forDevice(this.device).run(() =>
-          this.device.createComputePipelineAsync({
-            label: `SSSR/${stage}`,
-            layout: this.device.createPipelineLayout({
-              bindGroupLayouts: common ? [this.commonLayout, layout] : [layout]
-            }),
-            compute: {
-              module: this.device.createShaderModule({ label: `SSSR/${stage}`, code }),
-              entryPoint: "main"
-            }
-          })
-        );
-        return [stage, pipeline] as const;
-      })
+      definitions
+        .filter(([stage]) => {
+          if (stage === "intersect") return opticalProfile === "none";
+          if (stage === "intersectAir") return opticalProfile === "air";
+          if (stage === "intersectCloud") return opticalProfile === "cloud";
+          return true;
+        })
+        .map(async ([stage, code, bindings, common]) => {
+          let pending = this.stagePreparation.get(stage);
+          if (!pending) {
+            const layout = this.device.createBindGroupLayout({
+              label: `SSSR/${stage} products`, entries: bindings
+            });
+            this.stageLayouts.set(stage, layout);
+            pending = PipelineCompilationQueue.forDevice(this.device).run(() =>
+              this.device.createComputePipelineAsync({
+                label: `SSSR/${stage}`,
+                layout: this.device.createPipelineLayout({
+                  bindGroupLayouts: common ? [this.commonLayout, layout] : [layout]
+                }),
+                compute: {
+                  module: this.device.createShaderModule({label: `SSSR/${stage}`, code}),
+                  entryPoint: "main"
+                }
+              })
+            );
+            this.stagePreparation.set(stage, pending);
+          }
+          const pipeline = await pending;
+          return [stage, pipeline] as const;
+        })
     );
-    this.pipelines = Object.fromEntries(entries) as Record<Stage, GPUComputePipeline>;
+    this.pipelines ??= {} as Record<Stage, GPUComputePipeline>;
+    Object.assign(this.pipelines, Object.fromEntries(entries));
+  }
+
+  /** Scene optical profile changes are prepared before frame admission. */
+  prepareOpticalProfile(profile: "none" | "air" | "cloud"): Promise<void> {
+    let pending = this.opticalPreparation.get(profile);
+    if (!pending) {
+      pending = this.initializePipelines(profile);
+      this.opticalPreparation.set(profile, pending);
+    }
+    return pending;
   }
 
   /** False means only fence-retired work prevents admission. A real capacity or
@@ -873,7 +953,7 @@ export class SssrRuntime {
       );
       this.dispatchCommon(
         encoder,
-        "intersect",
+        input.atmosphere?.clouds ? "intersectCloud" : input.atmosphere ? "intersectAir" : "intersect",
         common,
         [
           [0, { buffer: set.rays }],
@@ -883,7 +963,23 @@ export class SssrRuntime {
           [4, this.view(input.environment)],
           [5, this.view(set.raw)],
           [6, this.view(set.rayLength)],
-          [7, debug]
+          [7, debug],
+          ...(input.atmosphere?.clouds
+            ? [
+                ...cloudEntries(input.atmosphere.clouds, 13, true),
+                { binding: 34, resource: { buffer: input.atmosphere.clouds.fogBuffer } },
+                { binding: 19, resource: input.atmosphere.clouds.irradiance }
+              ].map((entry) => [entry.binding, entry.resource] as const)
+            : []),
+          ...(input.atmosphere
+            ? ([
+                [8, { buffer: input.atmosphere.parameters }],
+                [9, input.atmosphere.luts.views.transmittance],
+                [10, input.atmosphere.luts.views.scattering],
+                [11, input.atmosphere.luts.views.higherOrderScattering],
+                [12, input.atmosphere.luts.sampler]
+              ] as const)
+            : [])
         ],
         0,
         0,

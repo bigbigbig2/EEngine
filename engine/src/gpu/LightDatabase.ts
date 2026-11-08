@@ -682,9 +682,9 @@ export class GPULightCollection {
     return this.database.get("shadow_directional") as GPUTypedTable<ShadowSpotRecord[]>;
   }
 
-  update(command: GPUCommandContext, sceneChanged = false): boolean {
+  update(command: GPUCommandContext, sceneChanged = false, authoredEnvironment = true): boolean {
     const environmentChanged =
-      this.source.environment === undefined
+      !authoredEnvironment || this.source.environment === undefined
         ? false
         : this.authoredIbl.record(command, this.source.environment);
     if (!sceneChanged && this.lastSourceVersion === this.source.version) {

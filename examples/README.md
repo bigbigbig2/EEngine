@@ -32,6 +32,8 @@ examples/
 | `modules/xegtao-living-room` | 完整离线客厅；白模 / 原材质 / XeGTAO 诊断视图，自由第一人称观察 | `yarn demo:ao-room` | 5179 |
 | `modules/sssr-kitchen` | 程序几何反射展厅；金属球、三档粗糙度地面、Clearcoat、移动目标与 SSSR 调试 | `yarn demo:sssr-kitchen` | 5182 |
 | `modules/sky-atmosphere` | Mesa Commons 程序化户外场景；Physical Sky + VSM + FSR3 时域抗锯齿 | `yarn demo:sky` | 5175 |
+| `modules/weather` | 离线程序化山谷、物理天空、云影与空间雾的五组预设 | `npm run demo:weather` | 5187 |
+| `modules/transparency` | 独立 K=4 OIT 材质展厅与手动层叠压力预设 | `npm run demo:transparency` | 5188 |
 
 每个示例目录里的 `example.json` 只描述该示例本身（`id`/`title`/`description`/`tags`），不再有数字分类或全局排序字段。
 

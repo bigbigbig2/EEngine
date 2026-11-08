@@ -7,7 +7,7 @@ import type { NativeSceneGiLease } from "../../../gpu/GpuNativeMaterialScene.js"
 import type { VirtualGeometryResidency } from "../../../gpu/VirtualGeometryResidency.js";
 import type { GeometryPageStreamingRuntimeV1 } from "../../../gpu/GeometryPageStreamingRuntime.js";
 import type { GPULightCollection } from "../../../gpu/LightDatabase.js";
-import type { PhysicalEnvironmentRuntime } from "../../environment/PhysicalEnvironmentRuntime.js";
+import type { PhysicalEnvironmentView } from "../../environment/PhysicalEnvironmentRuntime.js";
 import type { GPUViewContext } from "../../ViewContext.js";
 import type { PackedVisibilityJob } from "../../passes/PackedVisibilityPass.js";
 import { nativeWinnerGeometry } from "../../ResidentWinnerGeometry.js";
@@ -100,7 +100,7 @@ export class SurfelGiRenderer {
   private retireScene(
     query: WorldRayScene,
     lease: NativeSceneGiLease | null,
-    directory: GPUBuffer | null
+    directory: GPUBuffer | null,
   ): void {
     const retirement = query.retire().then(() => {
       lease?.release();
@@ -112,13 +112,13 @@ export class SurfelGiRenderer {
 
   constructor(
     private readonly graphics: GraphicsContext,
-    readonly deviceEpoch: number
+    readonly deviceEpoch: number,
   ) {
     this.black = graphics.device.createTexture({
       label: "SurfelGI/black environment",
       size: [1, 1],
       format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING
+      usage: GPUTextureUsage.TEXTURE_BINDING,
     });
     this.sampler = graphics.samplers.obtain({ minFilter: "linear", magFilter: "linear" });
     this.blackView = this.black.createView();
@@ -130,7 +130,7 @@ export class SurfelGiRenderer {
   private accountResource(
     resource: GPUBuffer | GPUTexture,
     category: AccountedResourceCategory,
-    textureBytes?: number
+    textureBytes?: number,
   ): void {
     const handle = this.graphics.resource_accounting.created(
       {
@@ -138,9 +138,9 @@ export class SurfelGiRenderer {
         category,
         owner: "SurfelGI/World",
         label: resource.label,
-        bytes: textureBytes ?? (resource as GPUBuffer).size
+        bytes: textureBytes ?? (resource as GPUBuffer).size,
       },
-      resource
+      resource,
     );
     this.handles.set(resource, handle);
   }
@@ -168,14 +168,14 @@ export class SurfelGiRenderer {
         label: "SurfelGI/WebGIYA CC0 blue noise",
         size: [1024, 1024],
         format: "rgba8unorm",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
       });
       this.accountResource(this.noise, "resident", 4 * 1024 * 1024);
       this.graphics.device.queue.writeTexture(
         { texture: this.noise },
         bytes,
         { bytesPerRow: 4096 },
-        [1024, 1024]
+        [1024, 1024],
       );
       this.noiseView = this.noise.createView();
     })());
@@ -191,14 +191,14 @@ export class SurfelGiRenderer {
     height: number;
     view: GPUViewContext;
     lights: GPULightCollection;
-    physical: PhysicalEnvironmentRuntime | null;
+    physical: PhysicalEnvironmentView | null;
     authoredEnvironment: boolean;
   }): Promise<SurfelGiRendererFrame> {
     const preparation = this.prepareFrame(input);
     this.preparations.add(preparation);
     void preparation.then(
       () => this.preparations.delete(preparation),
-      () => this.preparations.delete(preparation)
+      () => this.preparations.delete(preparation),
     );
     return preparation;
   }
@@ -217,7 +217,7 @@ export class SurfelGiRenderer {
     height: number;
     view: GPUViewContext;
     lights: GPULightCollection;
-    physical: PhysicalEnvironmentRuntime | null;
+    physical: PhysicalEnvironmentView | null;
     authoredEnvironment: boolean;
   }): Promise<SurfelGiRendererFrame> {
     if (this.stopped) throw new Error("Surfel GI owner has retired");
@@ -230,7 +230,7 @@ export class SurfelGiRenderer {
       const candidate = await SurfelGiLifecycle.create(
         command.device,
         Math.max(1, source.highWaterCount),
-        this.graphics.resource_accounting
+        this.graphics.resource_accounting,
       );
       if (command.closed || this.stopped) {
         candidate.destroy();
@@ -243,7 +243,7 @@ export class SurfelGiRenderer {
           if (previous !== null)
             void fence.then(
               () => previous.destroy(),
-              () => previous.destroy()
+              () => previous.destroy(),
             );
         },
         aborted: () => {
@@ -254,9 +254,9 @@ export class SurfelGiRenderer {
           this.lifecycle = previous;
           void command.device.queue.onSubmittedWorkDone().then(
             () => candidate.destroy(),
-            () => candidate.destroy()
+            () => candidate.destroy(),
           );
-        }
+        },
       });
     }
     if (this.pendingScene !== null && this.pendingScene !== command)
@@ -365,11 +365,11 @@ export class SurfelGiRenderer {
         directory = command.device.createBuffer({
           label: "WorldRay/material coverage directory",
           size: materials.directory.byteLength,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
         this.accountResource(directory, "resident");
         command.uploadRegions([
-          { destination: directory, destinationOffset: 0, bytes: new Uint8Array(materials.directory.buffer) }
+          { destination: directory, destinationOffset: 0, bytes: new Uint8Array(materials.directory.buffer) },
         ]);
         query = await WorldRayScene.create(
           command.device,
@@ -413,7 +413,7 @@ export class SurfelGiRenderer {
             if (old !== null) this.retireScene(old, oldLease, oldDirectory);
           },
           aborted: rollback,
-          failed: rollback
+          failed: rollback,
         });
       } catch (error) {
         if (query !== null) {
@@ -469,7 +469,7 @@ export class SurfelGiRenderer {
           origin: [0.001, 0.001, 0.001],
           completion: Promise.resolve(),
           poisoned: false,
-          pending: null
+          pending: null,
         };
         this.views.set(view, state);
       } catch (error) {
@@ -497,11 +497,20 @@ export class SurfelGiRenderer {
     }
     const environment = input.authoredEnvironment
       ? input.lights.authoredIbl.views.radiance
-      : (input.physical?.ibl.views.radiance ?? this.blackView);
+      : (input.physical?.ibl?.views.radiance ?? this.blackView);
     const feedback = this.materials!.virtualTextures
       ? this.graphics.texture_residency.virtualTextures?.frameFeedback
       : undefined;
-    const key = [this.query, this.materials, environment, feedback, input.physical, settings.diagnostics];
+    const key = [
+      this.query,
+      this.materials,
+      environment,
+      feedback,
+      input.physical?.parameters,
+      input.physical?.luts.views.transmittance,
+      input.physical?.clouds?.parameters,
+      settings.diagnostics,
+    ];
     if (state.integrator === null || key.some((value, i) => value !== state!.integralKey[i])) {
       try {
         const candidate = await SurfelGiIntegrator.create(
@@ -514,7 +523,7 @@ export class SurfelGiRenderer {
           this.sampler,
           feedback,
           input.physical ?? undefined,
-          settings.diagnostics
+          settings.diagnostics,
         );
         if (command.closed || this.stopped || state.poisoned) {
           candidate.destroy();
@@ -531,7 +540,7 @@ export class SurfelGiRenderer {
     const camera = [
       view.camera.camera.worldMatrix[12]!,
       view.camera.camera.worldMatrix[13]!,
-      view.camera.camera.worldMatrix[14]!
+      view.camera.camera.worldMatrix[14]!,
     ] as const;
     const captured = state,
       screen = state.screen,
@@ -552,12 +561,12 @@ export class SurfelGiRenderer {
         if (screen !== previousScreen)
           void fence.then(
             () => previousScreen.destroy(),
-            () => previousScreen.destroy()
+            () => previousScreen.destroy(),
           );
         if (previousIntegrator !== null && integrator !== previousIntegrator)
           void fence.then(
             () => previousIntegrator.destroy(),
-            () => previousIntegrator.destroy()
+            () => previousIntegrator.destroy(),
           );
         void fence.catch(() => {
           captured.poisoned = true;
@@ -574,7 +583,7 @@ export class SurfelGiRenderer {
           if (previousIntegrator !== null && integrator !== previousIntegrator) previousIntegrator.destroy();
         };
         void command.device.queue.onSubmittedWorkDone().then(retireReplaced, retireReplaced);
-      }
+      },
     });
     return {
       owner: this,
@@ -587,7 +596,7 @@ export class SurfelGiRenderer {
       command,
       camera,
       integrator,
-      screen
+      screen,
     };
   }
 
@@ -613,7 +622,7 @@ export class SurfelGiRenderer {
       previousParity,
       parity,
       state.screen.tiles,
-      frame.lifecycle.capacity
+      frame.lifecycle.capacity,
     );
     const geometry = nativeWinnerGeometry(job.prepared.execution, job.runtime);
     const screen = {
@@ -630,7 +639,7 @@ export class SurfelGiRenderer {
       parity,
       radialDepth: settings.radialDepth,
       debug: SURFEL_GI_DEBUG_VIEWS.indexOf(settings.debug),
-      diagnostics: settings.diagnostics
+      diagnostics: settings.diagnostics,
     };
     state.screen.find(command, screen);
     state.spawn.allocate(command, state.screen.candidates, frame.lifecycle.buffer, state.screen.tiles);
@@ -639,7 +648,7 @@ export class SurfelGiRenderer {
     frame.integrator.encode(command, {
       camera: frame.camera,
       sunDirection: sun.sunDirectionWorld,
-      sunIrradiance: sun.sunIrradiance,
+      sunIrradiance: sun.solarEnabled ? sun.sunIrradiance : [0, 0, 0],
       environmentScale: settings.environmentScale,
       directScale: settings.directScale,
       indirectScale: settings.multiBounce ? settings.indirectScale : 0,
@@ -650,7 +659,7 @@ export class SurfelGiRenderer {
       parity,
       baseSamples: settings.baseSamples,
       guidingStrength: settings.guiding ? settings.guidingStrength : 0,
-      radialDepth: settings.radialDepth
+      radialDepth: settings.radialDepth,
     });
     state.screen.resolve(command, screen);
     this.encodeDiagnostics(command, state, view);
@@ -668,7 +677,7 @@ export class SurfelGiRenderer {
       aborted: () => {},
       failed: () => {
         state.poisoned = true;
-      }
+      },
     });
   }
 
@@ -691,11 +700,11 @@ export class SurfelGiRenderer {
             state.screen.candidates.size +
             state.screen.width * state.screen.height * 8 +
             state.pool.layout.capacity * 544,
-          0
+          0,
         ) + [...this.views.values()].reduce((bytes, state) => bytes + 64 + 64 + 224 + 112, 0),
       memoryScope:
         "View working set only; shared WorldRay/geometry/material/VT, lifecycle, noise and retiring resources are in resourceAccounting",
-      resourceAccounting: this.graphics.resource_accounting.snapshot()
+      resourceAccounting: this.graphics.resource_accounting.snapshot(),
     };
   }
 
@@ -719,7 +728,7 @@ export class SurfelGiRenderer {
     this.diagnosticRequest = null;
     const read = command.device.createBuffer({
       size: 512 + (state.grid.cells + 1) * 4,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
     });
     this.accountResource(read, "readback");
     command.copyBufferToBuffer(state.pool.control, 0, read, 0, 512);
@@ -774,8 +783,8 @@ export class SurfelGiRenderer {
                   averageSurfelsPerPixel: words[28]! / Math.max(1, words[27]!),
                   p50SurfelsPerPixel: percentile(0.5),
                   p95SurfelsPerPixel: percentile(0.95),
-                  maximumSurfelsPerPixel: words[29]!
-                })
+                  maximumSurfelsPerPixel: words[29]!,
+                }),
               );
               read.unmap();
               request.resolve();
@@ -788,7 +797,7 @@ export class SurfelGiRenderer {
           (error) => {
             this.releaseResource(read);
             request.reject(error);
-          }
+          },
         );
       },
       aborted: () => {
@@ -798,7 +807,7 @@ export class SurfelGiRenderer {
       failed: (error) => {
         this.releaseResource(read);
         request.reject(error);
-      }
+      },
     });
   }
 

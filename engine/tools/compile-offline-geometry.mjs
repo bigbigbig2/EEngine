@@ -74,7 +74,9 @@ export async function compileOfflineGeometry(options) {
     };
     const memory = new NativeCookerMemory(
       offlineMemoryBudget(
-        options.prepareMemoryBudget ?? options.assemblyMemoryBudget ?? options.memoryLimit ?? 2 * 1024 ** 3
+        options.prepareMemoryBudget ?? options.assemblyMemoryBudget ?? options.memoryLimit ?? 2 * 1024 ** 3,
+        undefined,
+        options.systemReserveBytes
       )
     );
     let domainCommitted = async () => {};
@@ -159,7 +161,7 @@ export async function compileOfflineGeometry(options) {
               task.views.reduce((sum, view) => sum + view.decodedBytes, 0)
           );
         const workerBytes = Math.max(256 * 1024 ** 2, ...tasks.map(estimate));
-        const prepareBudget = offlineMemoryBudget(options.prepareMemoryBudget ?? assemblyMemoryBudget);
+        const prepareBudget = offlineMemoryBudget(options.prepareMemoryBudget ?? assemblyMemoryBudget, undefined, options.systemReserveBytes);
         if (workerBytes > memoryLimit || workerBytes > prepareBudget) {
           throw new Error(`Native working set cannot be admitted: ${workerBytes} bytes required`);
         }
@@ -183,6 +185,7 @@ export async function compileOfflineGeometry(options) {
             {
               concurrency,
               memoryBudget: prepareBudget,
+              systemReserveBytes: options.systemReserveBytes,
               signal: options.signal,
               weight: estimate,
               order: estimate,

@@ -3,6 +3,7 @@ export {
   DevToolsRuntime,
   readDevToolsFrames,
   nativeScopeSummary,
+  gpuFrameIntervals,
   prepareRendererProfile,
   DEFAULT_RENDERER_DEVTOOLS_BUDGET,
   CAPTURE_FORMAT,

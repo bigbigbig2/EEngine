@@ -18,7 +18,7 @@ export { FirstPersonControls } from "./camera/FirstPersonControls.js";
 export type {
   FirstPersonControlsEvent,
   FirstPersonControlsListener,
-  LookInteractionStyle
+  LookInteractionStyle,
 } from "./camera/FirstPersonControls.js";
 export { OrbitControls } from "./camera/OrbitControls.js";
 export { PerspectiveCamera } from "./camera/PerspectiveCamera.js";
@@ -30,18 +30,25 @@ export { Renderer, type RendererCapabilities, type RendererInitializeOptions } f
 export {
   DEFAULT_RENDERER_CONFIG,
   mergeRendererConfig,
-  validateRendererConfig
+  validateRendererConfig,
 } from "./render/RendererConfig.js";
 export type { RendererConfig } from "./render/RendererConfig.js";
 export {
   AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   resolveAmbientOcclusionSettings,
   type AmbientOcclusionSettings,
-  type AmbientOcclusionMode
+  type AmbientOcclusionMode,
 } from "./render/ao/AmbientOcclusionSettings.js";
 export { DEFAULT_EXPOSURE_SETTINGS } from "./render/temporal/ExposureSettings.js";
 export type { ExposureSettings, ExposureDiagnostics } from "./render/temporal/ExposureSettings.js";
-export { Scene } from "./scene/Scene.js";
+export { Scene, SceneVolumetrics } from "./scene/Scene.js";
+export type { HeightFogSettings, ParticipatingMediaVolume, ParticipatingMediaParticleSpec } from "./scene/Scene.js";
+export { PhysicalWeatherInput } from "./render/environment/PhysicalWeather.js";
+export type {
+  CloudLayerInput,
+  AuthoredWeatherField,
+  PhysicalWeatherSnapshot,
+} from "./render/environment/PhysicalWeather.js";
 export { AnimationChannel } from "./animation/AnimationChannel.js";
 export { AnimationClip } from "./animation/AnimationClip.js";
 export { Material } from "./material/Material.js";
@@ -59,7 +66,7 @@ export type {
   AppearanceNode,
   AppearanceRef,
   AppearanceRange,
-  AppearanceTextureBinding
+  AppearanceTextureBinding,
 } from "./material/AppearanceGraph.js";
 export { load_environment_avif } from "./loaders/load_environment_avif.js";
 export { load_environment_map } from "./loaders/load_environment_map.js";
@@ -67,23 +74,26 @@ export {
   RENDER_DEBUG_VIEW_OPTIONS,
   RenderDebugView,
   getRenderDebugViewStatus,
-  isRenderableRenderDebugView
+  isRenderableRenderDebugView,
 } from "./debug/RenderDebugView.js";
 export type {
   RenderDebugViewStatus,
-  RenderDebugView as RenderDebugViewName
+  RenderDebugView as RenderDebugViewName,
 } from "./debug/RenderDebugView.js";
-export type { PhysicalLightingDiagnostic } from "./render/environment/PhysicalEnvironmentState.js";
+export type {
+  PhysicalLightingDiagnostic,
+  EnvironmentSource,
+} from "./render/environment/PhysicalEnvironmentState.js";
 export type { VsmResourceBudget } from "./render/vsm/VsmCapabilities.js";
 export {
   VSM_DEFAULT_SETTINGS,
   type VsmSettings,
   type VsmDebugView,
-  type VsmFilterMode
+  type VsmFilterMode,
 } from "./render/vsm/VsmSettings.js";
 export {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
-  type ScreenSpaceReflectionsSettings
+  type ScreenSpaceReflectionsSettings,
 } from "./render/reflections/ScreenSpaceReflectionsSettings.js";
 export type { SssrMemorySettings } from "./render/reflections/SssrAbi.js";
 export {
@@ -92,5 +102,5 @@ export {
   SURFEL_GI_DEBUG_VIEWS,
   surfelGiSettings,
   type SurfelGiDebugView,
-  type SurfelGiSettings
+  type SurfelGiSettings,
 } from "./render/gi/surfel/SurfelGiSettings.js";

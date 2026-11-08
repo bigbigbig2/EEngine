@@ -1,0 +1,71 @@
+#include "common.fxh"
+#include "oit.fxh"
+
+cbuffer cbConstants
+{
+    Constants g_Constants;
+}
+
+// WebGPU does not support the earlydepthstencil attribute, so we have
+// to manually perform the depth test in the shader.
+#if USE_MANUAL_DEPTH_TEST
+Texture2D<float> g_DepthBuffer;
+#endif
+
+RWStructuredBuffer<uint> g_rwOITLayers;
+
+#if !USE_MANUAL_DEPTH_TEST
+// Force early depth testing before UAV writes when the shader does not test depth manually.
+#   if defined(DESKTOP_GL) || defined(GL_ES)
+// The HLSL-to-GLSL converter does not recognize attributes separated from the function by #endif.
+layout(early_fragment_tests) in;
+#   else
+[earlydepthstencil]
+#   endif
+#endif
+float4 main(in PSInput PSIn) : SV_Target
+{
+    float D = PSIn.Pos.z;
+#if USE_MANUAL_DEPTH_TEST
+    if (D >= g_DepthBuffer.Load(int3(PSIn.Pos.xy, 0)))
+    {
+        discard;
+    }
+#endif
+
+    float A = lerp(g_Constants.MinOpacity, g_Constants.MaxOpacity, PSIn.Color.a);
+    uint Layer = 0xFFFFFFFFu;
+    if (A > OPACITY_THRESHOLD)
+    {
+        float T = 1.0 - A;
+        Layer = PackOITLayer(D, T);
+        uint Offset = GetOITLayerDataOffset(uint2(PSIn.Pos.xy), g_Constants.ScreenSize);
+        for (uint i = 0; i < uint(NUM_OIT_LAYERS); ++i)
+        {
+            uint OrigLayer;
+            InterlockedMin(g_rwOITLayers[Offset + i], Layer, OrigLayer);
+            if (OrigLayer == 0xFFFFFFFFu || // Empty space
+                OrigLayer == Layer)         // Layer matches another one exactly
+            {
+                // Do not update tail transmittance
+                Layer = 0xFFFFFFFFu;
+                break;
+            }
+            // Layer > OrigLayer: we did not insert the layer
+            // Layer < OrigLayer: we inserted the layer, so now we need to insert the original layer
+            Layer = max(Layer, OrigLayer);
+        }
+    }
+    
+    // RGB Blend: Src * 1 + Dst * 1
+    // A   Blend: Src * 0 + Dst * SrcA
+    if (Layer == 0xFFFFFFFFu)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    else
+    {
+        float TailT = GetOITLayerTransmittance(Layer);
+        return float4(1.0 / 255.0, 0.0, 0.0, TailT);
+    }
+}

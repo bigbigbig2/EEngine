@@ -1,3 +1,4 @@
+import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GpuScene, InstanceSetHandle } from "../../gpu/GpuScene.js";
 import { GeometryQueryInstanceSnapshot } from "../../gpu/GeometryQueryInstanceSnapshot.js";
@@ -316,11 +317,11 @@ export class WorldRayScene {
       certificate = await GeometryQueryCoverage.create(device, source, leases, materialDirectory, accounting);
       const code = worldRayTopBoundsWgsl(plan, source.count, pairs.length / 4);
       const module = device.createShaderModule({ label: "WorldRay/TLAS complete pair bounds", code });
-      const preparePipeline = await device.createComputePipelineAsync({
+      const preparePipeline = await PipelineCompilationQueue.forDevice(device).run(() => device.createComputePipelineAsync({
         label: "WorldRay/TLAS complete pair bounds",
         layout: "auto",
         compute: { module, entryPoint: "main" }
-      });
+      }));
       const prepareGroup = device.createBindGroup({
         layout: preparePipeline.getBindGroupLayout(0),
         entries: [

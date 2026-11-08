@@ -24,7 +24,8 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
     reactive: true,
     physicalSun: true,
     finalPixel: true,
-    reflections: "base-coat"
+    reflections: "base-coat",
+    ambientOcclusion: "directional"
   });
   const shader = descriptor.source;
   assert.equal(descriptor.groups[1].find((entry) => entry.binding === 11).texture.sampleType, "uint");
@@ -98,7 +99,7 @@ test("full ten-material-texture profile retains all providers in one legal Nativ
     visibility: 4,
     texture: { sampleType: "float", viewDimension: "2d-array" }
   }));
-  const profile = { compact: true, productGeometry: true, unlit: false, reactive: true, physicalSun: true };
+  const profile = { compact: true, productGeometry: true, unlit: false, reactive: true, physicalSun: true, ambientOcclusion: "directional" };
   const plan = nativeSurfacePublicationDescriptors(program, material, profile, {
     maxSampledTexturesPerShaderStage: 16
   });
